@@ -605,11 +605,11 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
                         // add the per-block mask with broadcast, in place: no [n_comp, tokens] mask tensor
                         // fill a computed node, not a new leaf: a leaf stays allocated for the whole graph
                         ggml_tensor * bm = ggml_cont(ctx0, ggml_view_3d(ctx0, score, 1, n_blk, nc*n_stream, bs*ggml_element_size(score), score->nb[1], 0));
-                        bm = ggml_fill_inplace(ctx0, bm, -INFINITY);
+                        bm = ggml_fill(ctx0, bm, -INFINITY);
                         bm = ggml_set_rows(ctx0, bm, zeros, ggml_reshape_3d(ctx0, bsel, k_b, nc*n_stream, 1));
                         bm = ggml_reshape_4d(ctx0, bm, 1, n_blk, nc, n_stream);
                         cb(bm, "cand_mask", il);
-                        score = ggml_add_inplace(ctx0, ggml_reshape_4d(ctx0, score, bs, n_blk, nc, n_stream), bm);
+                        score = ggml_add(ctx0, ggml_reshape_4d(ctx0, score, bs, n_blk, nc, n_stream), bm);
                         score = ggml_reshape_4d(ctx0, score, n_comp, nc, 1, n_stream);
                     } else {
                         ggml_tensor * bm = ggml_fill(ctx0, ggml_new_tensor_4d(ctx0, GGML_TYPE_F32, 1, n_blk, nc*n_stream, 1), -INFINITY);

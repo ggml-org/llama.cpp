@@ -42,6 +42,7 @@ class llama_moe_cache {
 public:
     // backends are all the backends of the context, each GPU gets its own cache of the given size for the layers assigned to it
     // cpu_share is the share of the misses computed on the CPU instead of uploaded
+    // when the mmap'd experts do not fit in the RAM, the uploaded experts are read from the model files with direct I/O instead of through mmap
     llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share);
     ~llama_moe_cache();
 
@@ -68,6 +69,13 @@ public:
     // for large batches: copy the experts of w that are in the cache, starting at expert e and up to expert last, to the copy dst of w
     // returns the number of experts copied, 0 if expert e is not in the cache
     int64_t copy_experts(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, int64_t e, int64_t last);
+
+    // for large batches: queue an upload of size bytes at offset of the host experts w to the copy dst of w with direct I/O
+    // returns false if direct I/O is not enabled
+    bool upload_experts(const ggml_tensor * w, ggml_tensor * dst, size_t offset, size_t size);
+
+    // issue the queued uploads, so that the reads of all of them are pipelined with their uploads
+    void flush_uploads(ggml_backend_t backend);
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
 

@@ -94,6 +94,9 @@ export { default as ChatAttachmentsListItemVoice } from './ChatAttachments/ChatA
  */
 export { default as ChatAttachmentsListItemThumbnailImage } from './ChatAttachments/ChatAttachmentsList/ChatAttachmentsListItem/ChatAttachmentsListItemThumbnailImage.svelte';
 
+/** An image of the thread shown in place; a click opens the conversation's slideshow at it. */
+export { default as ChatAttachmentsGalleryImage } from './ChatAttachments/ChatAttachmentsGalleryImage.svelte';
+
 /**
  * Unified attachment preview component for dialog display. Shows a single file
  * preview without carousel, or a gallery/carousel view when multiple items exist.
@@ -214,26 +217,14 @@ export { default as ChatFormActionSubmit } from './ChatForm/ChatFormActions/Chat
 export { default as ChatFormActionReasoning } from './ChatForm/ChatFormActions/ChatFormActionReasoning.svelte';
 
 /**
- * Dropdown submenu for managing tool permissions in the chat form.
+ * **ChatFormActionAddToolsSubmenu** - The + menu's Tools row
  *
- * Displays a collapsible list of available tools organized by group (Built-in / JSON Schema).
- * Each group can be expanded to show individual tools with checkboxes for enabling/disabling.
- * Provides bulk enable/disable controls per group and shows enabled/total tool counts.
- * Opens the tools panel on the server when the menu opens.
- *
- * Features:
- * - Grouped tools with collapsible sections
- * - Group favicon display (MCP server icons)
- * - Per-group and per-tool toggle checkboxes
- * - Loading/error states for tool discovery
- * - Integration with toolsPanel for state management
- *
- * @example
- * ```svelte
- * <ChatFormActionAddToolsSubmenu />
- * ```
+ * Shows how many tools are on and opens the tools panel under the chat form.
  */
 export { default as ChatFormActionAddToolsSubmenu } from './ChatForm/ChatFormActions/ChatFormActionAdd/ChatFormActionAddToolsSubmenu.svelte';
+
+/** The + menu's MCP Servers row: a switch per connected server, while Enable MCP is on. */
+export { default as ChatFormActionAddMcpServersSubmenu } from './ChatForm/ChatFormActions/ChatFormActionAdd/ChatFormActionAddMcpServersSubmenu.svelte';
 
 /**
  * Compact context-usage gauge with per-turn and cumulative breakdown in the tooltip.
@@ -269,6 +260,9 @@ export { default as ChatFormInput } from './ChatForm/ChatFormInput/ChatFormInput
  */
 export { default as ChatFormBackgroundTasks } from './ChatForm/ChatFormBackgroundTasks/ChatFormBackgroundTasks.svelte';
 export { default as ChatFormCurrentWorkingDirectory } from './ChatForm/ChatFormCurrentWorkingDirectory/ChatFormCurrentWorkingDirectory.svelte';
+
+/** The tools panel the + menu's Tools row opens under the chat form, as wide as it. */
+export { default as ChatFormToolsPopover } from './ChatForm/ChatFormTools/ChatFormToolsPopover.svelte';
 
 /**
  * **ChatFormPickerMcpPrompts** - MCP prompt selection interface

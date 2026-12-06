@@ -1012,6 +1012,74 @@ void quantize_mmq_few_nvfp4_cuda(
     });
 }
 
+// A warp converts one unit of 256 values of one column, each thread 8 values. Columns beyond ne1 are zero.
+// The scale is a power of 2, so the FP16 values are the src1 values rounded to 11 bits, without overflow.
+template <typename src_t>
+static __global__ void quantize_mmq_few_f16(
+        const src_t * x_ptr, void * vy_ptr, const int64_t ne00, const int64_t s01, const int64_t s02, const int64_t s03,
+        const int ne1, const int ne2) {
+    ggml_cuda_pdl_lc();
+    const src_t * GGML_CUDA_RESTRICT x  = x_ptr;
+    int4        * GGML_CUDA_RESTRICT vy = (int4 *) vy_ptr;
+    const int64_t i0 = ((int64_t)blockDim.x*blockIdx.y + threadIdx.x)*8;
+
+    if (i0 >= ne00) { // ne00 % QK_K == 0, so all threads of a warp return
+        return;
+    }
+    ggml_cuda_pdl_sync();
+
+    const int64_t i2 = blockIdx.z % ne2;
+    const int64_t i3 = blockIdx.z / ne2;
+    float4 lo = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float4 hi = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    if ((int) blockIdx.x < ne1) {
+        const src_t * xc = x + i3*s03 + i2*s02 + blockIdx.x*s01;
+        lo = quantize_load4(xc + i0, 0);
+        hi = quantize_load4(xc + i0, 1);
+    }
+
+    float amax = fmaxf(fmaxf(fmaxf(fabsf(lo.x), fabsf(lo.y)), fmaxf(fabsf(lo.z), fabsf(lo.w))),
+                       fmaxf(fmaxf(fabsf(hi.x), fabsf(hi.y)), fmaxf(fabsf(hi.z), fabsf(hi.w))));
+    amax = warp_reduce_max<WARP_SIZE>(amax);
+
+    // amax/d in [2^14, 2^15) for amax in [2^-110, 2^128), e is the exponent of amax
+    const int   e     = min(max((__float_as_int(amax) >> 23) - 127, -110), 127);
+    const float d_inv = amax > 0.0f ? __int_as_float((127 + 14 - e) << 23) : 0.0f;
+    const float d     = amax > 0.0f ? __int_as_float((127 - 14 + e) << 23) : 0.0f;
+
+    __align__(16) half2 h[4];
+    h[0] = __floats2half2_rn(lo.x*d_inv, lo.y*d_inv);
+    h[1] = __floats2half2_rn(lo.z*d_inv, lo.w*d_inv);
+    h[2] = __floats2half2_rn(hi.x*d_inv, hi.y*d_inv);
+    h[3] = __floats2half2_rn(hi.z*d_inv, hi.w*d_inv);
+
+    const int g  = blockIdx.x % MMQ_FEW_NCOLS; // column in group
+    const int iv = threadIdx.x % WARP_SIZE;    // the values [8iv, 8iv + 8) of the unit
+    const int b  = iv / 8;                     // block of 64 values
+    const int t  = (iv % 8) / 2;
+    const int q  = iv % 2;
+    int4 * yg = vy + ((blockIdx.z*(ne00/QK_K) + i0/QK_K)*(gridDim.x/MMQ_FEW_NCOLS) + blockIdx.x/MMQ_FEW_NCOLS)*MMQ_FEW_F16_INT4;
+    yg[(2*b + q)*WARP_SIZE + 4*g + t] = *(const int4 *) h;
+    if (iv == 0) {
+        ((float *) (yg + 8*WARP_SIZE))[g] = d;
+    }
+}
+
+void quantize_mmq_few_f16_cuda(
+        const void * x, const ggml_type type_src1, void * vy, const int64_t ne00, const int64_t s01, const int64_t s02, const int64_t s03,
+        const int64_t ne1, const int64_t ne2, const int64_t ne3, cudaStream_t stream) {
+    GGML_ASSERT(ne00 % QK_K == 0);
+
+    const int64_t block_num_y = (ne00 + 8*CUDA_QUANTIZE_BLOCK_SIZE_MMQ - 1) / (8*CUDA_QUANTIZE_BLOCK_SIZE_MMQ);
+    const dim3 num_blocks(GGML_PAD(ne1, MMQ_FEW_NCOLS), block_num_y, ne2*ne3);
+    const dim3 block_size(CUDA_QUANTIZE_BLOCK_SIZE_MMQ, 1, 1);
+    const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(num_blocks, block_size, 0, stream);
+    quantize_launch_typed(x, type_src1, [&](auto * x_t) {
+        using src_t = std::remove_cv_t<std::remove_pointer_t<decltype(x_t)>>;
+        ggml_cuda_kernel_launch(quantize_mmq_few_f16<src_t>, launch_params, x_t, vy, ne00, s01, s02, s03, (int) ne1, (int) ne2);
+    });
+}
+
 void quantize_mmq_few_q8_1_cuda(
         const void * x, const ggml_type type_src1, void * vy, const mmq_q8_1_ds_layout ds_layout, const bool nvfp4_order, const int64_t ne00, const int64_t s01, const int64_t s02, const int64_t s03,
         const int64_t ne1, const int64_t ne2, const int64_t ne3, cudaStream_t stream) {

@@ -6,10 +6,13 @@
 
 	import { describeToolActivity, summarizeToolCalls } from './parsers/tool-call-phrasing';
 	import ToolCallElapsed from './ToolCallElapsed.svelte';
-	import { CollapsibleContentBlock } from '#lib/components/app/index.ts';
-	import { ScrollCarousel } from '#lib/components/app/index.ts';
+	import {
+		ChatAttachmentsGalleryImage,
+		CollapsibleContentBlock,
+		ScrollCarousel
+	} from '#lib/components/app/index.ts';
 	import { ScrollCarouselVariant } from '#lib/enums/index.ts';
-	import { mediaGalleryStore, settingsStore } from '#lib/stores/index.ts';
+	import { settingsStore } from '#lib/stores/index.ts';
 	import type { AgenticSection } from '#lib/types/index.ts';
 	import { imageExtras, toolCallShownArg } from '#lib/utils/index.ts';
 	import type { Snippet } from 'svelte';
@@ -86,19 +89,11 @@
 		<div transition:fade={{ duration: 150 }} class="tool-call-media">
 			<ScrollCarousel gapSize="2" variant={ScrollCarouselVariant.CENTER}>
 				{#each images as image, i (i)}
-					<button
-						aria-label={image.name ? `Preview ${image.name}` : 'Preview image'}
+					<ChatAttachmentsGalleryImage
 						class="h-16 shrink-0 overflow-hidden rounded-md border border-border/60 transition-opacity hover:opacity-80"
-						onclick={() => mediaGalleryStore.show(image)}
-						type="button"
-					>
-						<img
-							alt=""
-							class="h-full w-auto max-w-60 object-cover"
-							loading="lazy"
-							src={image.base64Url}
-						/>
-					</button>
+						{image}
+						imageClass="h-full w-auto max-w-60 object-cover"
+					/>
 				{/each}
 			</ScrollCarousel>
 		</div>

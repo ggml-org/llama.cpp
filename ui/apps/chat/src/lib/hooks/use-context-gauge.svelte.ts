@@ -36,6 +36,7 @@ export interface UseContextGaugeReturn {
 	readonly cumulativeOutput: number;
 	readonly cumulativeCacheTotal: number;
 	readonly averageTokensPerSecond: number | null;
+	readonly averagePrefillTokensPerSecond: number | null;
 	readonly contextPercent: number | null;
 	readonly colorLevel: ColorLevel;
 	readonly transientDetails: string[];
@@ -116,6 +117,9 @@ export function useContextGauge(): UseContextGaugeReturn {
 	return {
 		get activeModelId() {
 			return contextStatsStore.activeModelId;
+		},
+		get averagePrefillTokensPerSecond() {
+			return contextStatsStore.averagePrefillTokensPerSecond;
 		},
 		get averageTokensPerSecond() {
 			return contextStatsStore.averageTokensPerSecond;

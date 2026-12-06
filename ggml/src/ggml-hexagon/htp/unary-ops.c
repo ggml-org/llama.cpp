@@ -8,6 +8,7 @@
 #include "dma-pipeline.h"
 #include "hex-fastdiv.h"
 #include "hvx-exp.h"
+#include "hvx-glu.h"
 #include "hvx-sigmoid.h"
 #include "hvx-utils.h"
 #include "unary-ops.h"
@@ -159,44 +160,44 @@ static inline uint32_t unary_block_size(uint32_t ir,
     return limit;
 }
 
-static inline void unary_push_src0_dma(dma_queue * dma_q,
-                                       void * dst_vtcm,
-                                       dma_addr_t data_src,
-                                       uint32_t ir,
-                                       uint32_t block_size,
-                                       bool src0_contig,
-                                       bool src0_slice_dma,
-                                       uint32_t ne01,
-                                       uint32_t ne02,
-                                       const struct fastdiv_values * div_ne01,
-                                       const struct fastdiv_values * div_ne02,
-                                       const struct fastdiv_values * div_ne012,
-                                       size_t nb01,
-                                       size_t nb02,
-                                       size_t nb03,
-                                       size_t src0_row_size_aligned,
-                                       size_t src0_data_row_size) {
-    if (src0_contig) {
+static inline void unary_push_src_dma(dma_queue * dma_q,
+                                      void * dst_vtcm,
+                                      dma_addr_t data_src,
+                                      uint32_t ir,
+                                      uint32_t block_size,
+                                      bool src_contig,
+                                      bool src_slice_dma,
+                                      uint32_t ne01,
+                                      uint32_t ne02,
+                                      const struct fastdiv_values * div_ne01,
+                                      const struct fastdiv_values * div_ne02,
+                                      const struct fastdiv_values * div_ne012,
+                                      size_t nb1,
+                                      size_t nb2,
+                                      size_t nb3,
+                                      size_t row_size_aligned,
+                                      size_t data_row_size) {
+    if (src_contig) {
         dma_queue_push(dma_q,
-            dma_make_data(dst_vtcm, data_src + (size_t) ir * nb01),
-            src0_row_size_aligned, nb01, src0_data_row_size, block_size);
+            dma_make_data(dst_vtcm, data_src + (size_t) ir * nb1),
+            row_size_aligned, nb1, data_row_size, block_size);
         return;
     }
-    if (src0_slice_dma) {
+    if (src_slice_dma) {
         const uint32_t slice_idx = fastdiv(ir, div_ne01);
         if (ir == slice_idx * ne01 && block_size >= ne01) {
-            const size_t   slice_bytes = (size_t) ne01 * src0_data_row_size;
+            const size_t   slice_bytes = (size_t) ne01 * data_row_size;
             const uint32_t n_slices    = fastdiv(block_size, div_ne01);
             dma_queue_push(dma_q,
-                dma_make_data(dst_vtcm, data_src + (size_t) slice_idx * nb02),
-                slice_bytes, nb02, slice_bytes, n_slices);
+                dma_make_data(dst_vtcm, data_src + (size_t) slice_idx * nb2),
+                slice_bytes, nb2, slice_bytes, n_slices);
             return;
         }
     }
-    const size_t src0_off = unary_row_offset(ir, ne01, ne02, div_ne01, div_ne02, div_ne012, nb01, nb02, nb03);
+    const size_t src_off = unary_row_offset(ir, ne01, ne02, div_ne01, div_ne02, div_ne012, nb1, nb2, nb3);
     dma_queue_push(dma_q,
-        dma_make_data(dst_vtcm, data_src + src0_off),
-        src0_row_size_aligned, nb01, src0_data_row_size, block_size);
+        dma_make_data(dst_vtcm, data_src + src_off),
+        row_size_aligned, nb1, data_row_size, block_size);
 }
 
 #define htp_unary_preamble                                       \
@@ -1530,6 +1531,311 @@ static const unary_compute_fn_t rms_norm_rows_table[2][2] = {
     { rms_norm_rows_f16_f32, rms_norm_rows_f16_f16 },
 };
 
+static inline HVX_Vector rms_norm_128_row_sum_sq_f16(const uint8_t * restrict sp) {
+    HVX_Vector a = *(const HVX_Vector *) (sp + 0);
+    HVX_Vector b = *(const HVX_Vector *) (sp + VLEN);
+    HVX_VectorPair acc = hvx_vec_mpyacc_f32_f16(hvx_vec_mpy_f32_f16(a, a), b, b);
+    return hvx_vec_add_f32_f32(Q6_V_lo_W(acc), Q6_V_hi_W(acc));
+}
+
+static inline HVX_Vector rms_norm_256_row_sum_sq_f16(const uint8_t * restrict sp) {
+    HVX_Vector a = *(const HVX_Vector *) (sp + 0);
+    HVX_Vector b = *(const HVX_Vector *) (sp + VLEN);
+    HVX_Vector c = *(const HVX_Vector *) (sp + 2 * VLEN);
+    HVX_Vector d = *(const HVX_Vector *) (sp + 3 * VLEN);
+    HVX_VectorPair acc = hvx_vec_mpy_f32_f16(a, a);
+    acc = hvx_vec_mpyacc_f32_f16(acc, b, b);
+    acc = hvx_vec_mpyacc_f32_f16(acc, c, c);
+    acc = hvx_vec_mpyacc_f32_f16(acc, d, d);
+    return hvx_vec_add_f32_f32(Q6_V_lo_W(acc), Q6_V_hi_W(acc));
+}
+
+#define DEFINE_RMS_NORM_128_8ROWS_F16(NAME, HAS_MUL)                                                                   \
+static __attribute__((noinline)) void NAME(const uint8_t * restrict src,                                               \
+                                           size_t src_stride,                                                          \
+                                           uint8_t * restrict dst,                                                     \
+                                           size_t dst_stride,                                                          \
+                                           uint32_t num_rows_8,                                                        \
+                                           HVX_Vector eps_v,                                                           \
+                                           HVX_Vector scale_param_v,                                                   \
+                                           HVX_Vector wh0,                                                             \
+                                           HVX_Vector wh1) {                                                           \
+    (void) wh0;                                                                                                        \
+    (void) wh1;                                                                                                        \
+    const HVX_Vector inv_ne0_v = hvx_vec_splat_f32(1.0f / 128.0f);                                                     \
+    const HVX_Vector f16_max   = hvx_vec_splat_f32(65504.0f);                                                          \
+    const HVX_Vector f16_min   = hvx_vec_splat_f32(-65504.0f);                                                         \
+    const uint8_t * restrict s = src;                                                                                  \
+    uint8_t * restrict       d = dst;                                                                                  \
+    _Pragma("clang loop unroll(disable) pipeline(disable)")                                                            \
+    for (uint32_t ir = 0; ir < num_rows_8; ir += 8) {                                                                  \
+        const uint8_t * restrict sp = s;                                                                               \
+        HVX_Vector sum0 = rms_norm_128_row_sum_sq_f16(sp); sp += src_stride;                                           \
+        HVX_Vector sum1 = rms_norm_128_row_sum_sq_f16(sp); sp += src_stride;                                           \
+        HVX_Vector sum2 = rms_norm_128_row_sum_sq_f16(sp); sp += src_stride;                                           \
+        HVX_Vector sum3 = rms_norm_128_row_sum_sq_f16(sp); sp += src_stride;                                           \
+        HVX_Vector_x4 sums_a = { .v = { sum0, sum1, sum2, sum3 } };                                                    \
+        HVX_Vector sum4_a    = hvx_vec_reduce_sum_f32x4(sums_a);                                                       \
+                                                                                                                       \
+        HVX_Vector sum4 = rms_norm_128_row_sum_sq_f16(sp); sp += src_stride;                                           \
+        HVX_Vector sum5 = rms_norm_128_row_sum_sq_f16(sp); sp += src_stride;                                           \
+        HVX_Vector sum6 = rms_norm_128_row_sum_sq_f16(sp); sp += src_stride;                                           \
+        HVX_Vector sum7 = rms_norm_128_row_sum_sq_f16(sp);                                                             \
+        HVX_Vector_x4 sums_b = { .v = { sum4, sum5, sum6, sum7 } };                                                    \
+        HVX_Vector sum4_b    = hvx_vec_reduce_sum_f32x4(sums_b);                                                       \
+                                                                                                                       \
+        HVX_Vector mean_eps_a = hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32(sum4_a, inv_ne0_v), eps_v);                    \
+        HVX_Vector mean_eps_b = hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32(sum4_b, inv_ne0_v), eps_v);                    \
+        HVX_Vector scale4_a   = hvx_vec_mul_f32_f32(hvx_vec_rsqrt_f32(mean_eps_a), scale_param_v);                     \
+        HVX_Vector scale4_b   = hvx_vec_mul_f32_f32(hvx_vec_rsqrt_f32(mean_eps_b), scale_param_v);                     \
+                                                                                                                       \
+        scale4_a = Q6_Vsf_vmax_VsfVsf(Q6_Vsf_vmin_VsfVsf(scale4_a, f16_max), f16_min);                                 \
+        scale4_b = Q6_Vsf_vmax_VsfVsf(Q6_Vsf_vmin_VsfVsf(scale4_b, f16_max), f16_min);                                 \
+                                                                                                                       \
+        HVX_Vector     vh   = hvx_vec_f32_to_f16_shuff(scale4_a, scale4_b);                                            \
+        HVX_VectorPair p1   = Q6_W_vshuff_VVR(vh, vh, 2);                                                              \
+        HVX_VectorPair pa1  = Q6_W_vshuff_VVR(Q6_V_lo_W(p1), Q6_V_lo_W(p1), 4);                                        \
+        HVX_VectorPair pa02 = Q6_W_vshuff_VVR(Q6_V_lo_W(pa1), Q6_V_lo_W(pa1), 8);                                      \
+        HVX_VectorPair pa13 = Q6_W_vshuff_VVR(Q6_V_hi_W(pa1), Q6_V_hi_W(pa1), 8);                                      \
+        HVX_Vector sh_a[4]  = { Q6_V_lo_W(pa02), Q6_V_lo_W(pa13), Q6_V_hi_W(pa02), Q6_V_hi_W(pa13) };                  \
+                                                                                                                       \
+        /* Reload from VTCM rather than CSE-spilling 16 input vectors across rsqrt */                                  \
+        const uint8_t * restrict sa = s;                                                                               \
+        uint8_t * restrict       da = d;                                                                               \
+        asm("" : "+r"(sa));                                                                                            \
+                                                                                                                       \
+        _Pragma("unroll(4)")                                                                                           \
+        for (uint32_t r = 0; r < 4; r++) {                                                                             \
+            const HVX_Vector * restrict vr_src = (const HVX_Vector *) sa;                                              \
+            HVX_Vector * restrict       vr_dst = (HVX_Vector *) da;                                                    \
+            if (HAS_MUL) {                                                                                             \
+                vr_dst[0] = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_Vqf16Vhf(Q6_Vqf16_vmpy_VhfVhf(vr_src[0], sh_a[r]), wh0));\
+                vr_dst[1] = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_Vqf16Vhf(Q6_Vqf16_vmpy_VhfVhf(vr_src[1], sh_a[r]), wh1));\
+            } else {                                                                                                   \
+                vr_dst[0] = hvx_vec_mul_f16_f16(vr_src[0], sh_a[r]);                                                   \
+                vr_dst[1] = hvx_vec_mul_f16_f16(vr_src[1], sh_a[r]);                                                   \
+            }                                                                                                          \
+            sa += src_stride;                                                                                          \
+            da += dst_stride;                                                                                          \
+        }                                                                                                              \
+                                                                                                                       \
+        HVX_VectorPair pb1  = Q6_W_vshuff_VVR(Q6_V_hi_W(p1), Q6_V_hi_W(p1), 4);                                        \
+        HVX_VectorPair pb46 = Q6_W_vshuff_VVR(Q6_V_lo_W(pb1), Q6_V_lo_W(pb1), 8);                                      \
+        HVX_VectorPair pb57 = Q6_W_vshuff_VVR(Q6_V_hi_W(pb1), Q6_V_hi_W(pb1), 8);                                      \
+        HVX_Vector sh_b[4]  = { Q6_V_lo_W(pb46), Q6_V_lo_W(pb57), Q6_V_hi_W(pb46), Q6_V_hi_W(pb57) };                  \
+                                                                                                                       \
+        _Pragma("unroll(4)")                                                                                           \
+        for (uint32_t r = 0; r < 4; r++) {                                                                             \
+            const HVX_Vector * restrict vr_src = (const HVX_Vector *) sa;                                              \
+            HVX_Vector * restrict       vr_dst = (HVX_Vector *) da;                                                    \
+            if (HAS_MUL) {                                                                                             \
+                vr_dst[0] = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_Vqf16Vhf(Q6_Vqf16_vmpy_VhfVhf(vr_src[0], sh_b[r]), wh0));\
+                vr_dst[1] = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_Vqf16Vhf(Q6_Vqf16_vmpy_VhfVhf(vr_src[1], sh_b[r]), wh1));\
+            } else {                                                                                                   \
+                vr_dst[0] = hvx_vec_mul_f16_f16(vr_src[0], sh_b[r]);                                                   \
+                vr_dst[1] = hvx_vec_mul_f16_f16(vr_src[1], sh_b[r]);                                                   \
+            }                                                                                                          \
+            sa += src_stride;                                                                                          \
+            da += dst_stride;                                                                                          \
+        }                                                                                                              \
+                                                                                                                       \
+        s += 8 * src_stride;                                                                                           \
+        d += 8 * dst_stride;                                                                                           \
+    }                                                                                                                  \
+}
+
+DEFINE_RMS_NORM_128_8ROWS_F16(rms_norm_128_8rows_f16_nomul, false)
+DEFINE_RMS_NORM_128_8ROWS_F16(rms_norm_128_8rows_f16_mul,   true)
+#undef DEFINE_RMS_NORM_128_8ROWS_F16
+
+#define DEFINE_RMS_NORM_256_4ROWS_F16(NAME, HAS_MUL)                                                                   \
+static __attribute__((noinline)) void NAME(const uint8_t * restrict src,                                               \
+                                           size_t src_stride,                                                          \
+                                           uint8_t * restrict dst,                                                     \
+                                           size_t dst_stride,                                                          \
+                                           uint32_t num_rows_4,                                                        \
+                                           HVX_Vector eps_v,                                                           \
+                                           HVX_Vector scale_param_v,                                                   \
+                                           HVX_Vector wh0,                                                             \
+                                           HVX_Vector wh1,                                                             \
+                                           HVX_Vector wh2,                                                             \
+                                           HVX_Vector wh3) {                                                           \
+    (void) wh0;                                                                                                        \
+    (void) wh1;                                                                                                        \
+    (void) wh2;                                                                                                        \
+    (void) wh3;                                                                                                        \
+    const HVX_Vector inv_ne0_v = hvx_vec_splat_f32(1.0f / 256.0f);                                                     \
+    const HVX_Vector f16_max   = hvx_vec_splat_f32(65504.0f);                                                          \
+    const HVX_Vector f16_min   = hvx_vec_splat_f32(-65504.0f);                                                         \
+    const uint8_t * restrict s = src;                                                                                  \
+    uint8_t * restrict       d = dst;                                                                                  \
+    _Pragma("clang loop unroll(disable) pipeline(disable)")                                                            \
+    for (uint32_t ir = 0; ir < num_rows_4; ir += 4) {                                                                  \
+        const uint8_t * restrict sp = s;                                                                               \
+        HVX_Vector sum0 = rms_norm_256_row_sum_sq_f16(sp); sp += src_stride;                                           \
+        HVX_Vector sum1 = rms_norm_256_row_sum_sq_f16(sp); sp += src_stride;                                           \
+        HVX_Vector sum2 = rms_norm_256_row_sum_sq_f16(sp); sp += src_stride;                                           \
+        HVX_Vector sum3 = rms_norm_256_row_sum_sq_f16(sp);                                                             \
+        HVX_Vector_x4 sums = { .v = { sum0, sum1, sum2, sum3 } };                                                      \
+        HVX_Vector sum4    = hvx_vec_reduce_sum_f32x4(sums);                                                           \
+                                                                                                                       \
+        HVX_Vector mean_eps = hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32(sum4, inv_ne0_v), eps_v);                        \
+        HVX_Vector scale4   = hvx_vec_mul_f32_f32(hvx_vec_rsqrt_f32(mean_eps), scale_param_v);                         \
+        scale4              = Q6_Vsf_vmax_VsfVsf(Q6_Vsf_vmin_VsfVsf(scale4, f16_max), f16_min);                        \
+                                                                                                                       \
+        HVX_Vector     vh   = hvx_vec_f32_to_f16_shuff(scale4, scale4);                                                \
+        HVX_VectorPair pa1  = Q6_W_vshuff_VVR(vh, vh, 4);                                                              \
+        HVX_VectorPair pa02 = Q6_W_vshuff_VVR(Q6_V_lo_W(pa1), Q6_V_lo_W(pa1), 8);                                      \
+        HVX_VectorPair pa13 = Q6_W_vshuff_VVR(Q6_V_hi_W(pa1), Q6_V_hi_W(pa1), 8);                                      \
+        HVX_Vector sh[4]    = { Q6_V_lo_W(pa02), Q6_V_lo_W(pa13), Q6_V_hi_W(pa02), Q6_V_hi_W(pa13) };                  \
+                                                                                                                       \
+        /* Reload from VTCM rather than CSE-spilling 16 input vectors across rsqrt */                                  \
+        const uint8_t * restrict sa = s;                                                                               \
+        uint8_t * restrict       da = d;                                                                               \
+        asm("" : "+r"(sa));                                                                                            \
+                                                                                                                       \
+        _Pragma("unroll(4)")                                                                                           \
+        for (uint32_t r = 0; r < 4; r++) {                                                                             \
+            const HVX_Vector * restrict vr_src = (const HVX_Vector *) sa;                                              \
+            HVX_Vector * restrict       vr_dst = (HVX_Vector *) da;                                                    \
+            if (HAS_MUL) {                                                                                             \
+                vr_dst[0] = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_Vqf16Vhf(Q6_Vqf16_vmpy_VhfVhf(vr_src[0], sh[r]), wh0));  \
+                vr_dst[1] = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_Vqf16Vhf(Q6_Vqf16_vmpy_VhfVhf(vr_src[1], sh[r]), wh1));  \
+                vr_dst[2] = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_Vqf16Vhf(Q6_Vqf16_vmpy_VhfVhf(vr_src[2], sh[r]), wh2));  \
+                vr_dst[3] = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_Vqf16Vhf(Q6_Vqf16_vmpy_VhfVhf(vr_src[3], sh[r]), wh3));  \
+            } else {                                                                                                   \
+                vr_dst[0] = hvx_vec_mul_f16_f16(vr_src[0], sh[r]);                                                     \
+                vr_dst[1] = hvx_vec_mul_f16_f16(vr_src[1], sh[r]);                                                     \
+                vr_dst[2] = hvx_vec_mul_f16_f16(vr_src[2], sh[r]);                                                     \
+                vr_dst[3] = hvx_vec_mul_f16_f16(vr_src[3], sh[r]);                                                     \
+            }                                                                                                          \
+            sa += src_stride;                                                                                          \
+            da += dst_stride;                                                                                          \
+        }                                                                                                              \
+                                                                                                                       \
+        s += 4 * src_stride;                                                                                           \
+        d += 4 * dst_stride;                                                                                           \
+    }                                                                                                                  \
+}
+
+DEFINE_RMS_NORM_256_4ROWS_F16(rms_norm_256_4rows_f16_nomul, false)
+DEFINE_RMS_NORM_256_4ROWS_F16(rms_norm_256_4rows_f16_mul,   true)
+#undef DEFINE_RMS_NORM_256_4ROWS_F16
+
+static __attribute__((noinline)) void rms_norm_rows_f16_f16_ne128(const void * restrict src,
+                                                                  void * restrict dst,
+                                                                  const uint32_t num_rows,
+                                                                  const uint32_t ne0,
+                                                                  const struct htp_unary_context * uctx) {
+    htp_unary_op_preamble;
+    float epsilon = 0.f;
+    float scale   = 0.f;
+    memcpy(&epsilon, &op_params[0], sizeof(float));
+    memcpy(&scale,   &op_params[1], sizeof(float));
+
+    const uint32_t num_rows_8 = num_rows & ~7u;
+    if (num_rows_8 > 0) {
+        const HVX_Vector eps_v         = hvx_vec_splat_f32(epsilon);
+        const HVX_Vector scale_param_v = hvx_vec_splat_f32((scale != 0.0f) ? scale : 1.0f);
+        rms_norm_128_8rows_f16_nomul((const uint8_t *) src, src0_row_size_aligned,
+                                     (uint8_t *) dst, dst_row_size_aligned,
+                                     num_rows_8, eps_v, scale_param_v,
+                                     Q6_V_vzero(), Q6_V_vzero());
+    }
+    if (num_rows > num_rows_8) {
+        rms_norm_rows_f16_f16((const uint8_t *) src + (size_t) num_rows_8 * src0_row_size_aligned,
+                              (uint8_t *) dst + (size_t) num_rows_8 * dst_row_size_aligned,
+                              num_rows - num_rows_8, ne0, uctx);
+    }
+}
+
+static __attribute__((noinline)) void rms_norm_rows_f16_f16_ne256(const void * restrict src,
+                                                                  void * restrict dst,
+                                                                  const uint32_t num_rows,
+                                                                  const uint32_t ne0,
+                                                                  const struct htp_unary_context * uctx) {
+    htp_unary_op_preamble;
+    float epsilon = 0.f;
+    float scale   = 0.f;
+    memcpy(&epsilon, &op_params[0], sizeof(float));
+    memcpy(&scale,   &op_params[1], sizeof(float));
+
+    const uint32_t num_rows_4 = num_rows & ~3u;
+    if (num_rows_4 > 0) {
+        const HVX_Vector eps_v         = hvx_vec_splat_f32(epsilon);
+        const HVX_Vector scale_param_v = hvx_vec_splat_f32((scale != 0.0f) ? scale : 1.0f);
+        rms_norm_256_4rows_f16_nomul((const uint8_t *) src, src0_row_size_aligned,
+                                     (uint8_t *) dst, dst_row_size_aligned,
+                                     num_rows_4, eps_v, scale_param_v,
+                                     Q6_V_vzero(), Q6_V_vzero(), Q6_V_vzero(), Q6_V_vzero());
+    }
+    if (num_rows > num_rows_4) {
+        rms_norm_rows_f16_f16((const uint8_t *) src + (size_t) num_rows_4 * src0_row_size_aligned,
+                              (uint8_t *) dst + (size_t) num_rows_4 * dst_row_size_aligned,
+                              num_rows - num_rows_4, ne0, uctx);
+    }
+}
+
+static __attribute__((noinline)) void rms_norm_mul_rows_f16_f16_f16_ne128_bc(const void * restrict src,
+                                                                             const void * restrict mul,
+                                                                             void * restrict dst,
+                                                                             const uint32_t num_rows,
+                                                                             const uint32_t src1_row_start,
+                                                                             const struct htp_unary_context * uctx) {
+    htp_unary_op_preamble;
+    float epsilon = 0.f;
+    float scale   = 0.f;
+    memcpy(&epsilon, &op_params[0], sizeof(float));
+    memcpy(&scale,   &op_params[1], sizeof(float));
+
+    const uint32_t num_rows_8 = num_rows & ~7u;
+    if (num_rows_8 > 0) {
+        const HVX_Vector * restrict v_w = (const HVX_Vector *) mul;
+        const HVX_Vector eps_v          = hvx_vec_splat_f32(epsilon);
+        const HVX_Vector scale_param_v  = hvx_vec_splat_f32((scale != 0.0f) ? scale : 1.0f);
+        rms_norm_128_8rows_f16_mul((const uint8_t *) src, src0_row_size_aligned,
+                                   (uint8_t *) dst, dst_row_size_aligned,
+                                   num_rows_8, eps_v, scale_param_v,
+                                   v_w[0], v_w[1]);
+    }
+    if (num_rows > num_rows_8) {
+        rms_norm_mul_rows_f16_f16_f16((const uint8_t *) src + (size_t) num_rows_8 * src0_row_size_aligned,
+                                      mul,
+                                      (uint8_t *) dst + (size_t) num_rows_8 * dst_row_size_aligned,
+                                      num_rows - num_rows_8, src1_row_start, uctx);
+    }
+}
+
+static __attribute__((noinline)) void rms_norm_mul_rows_f16_f16_f16_ne256_bc(const void * restrict src,
+                                                                             const void * restrict mul,
+                                                                             void * restrict dst,
+                                                                             const uint32_t num_rows,
+                                                                             const uint32_t src1_row_start,
+                                                                             const struct htp_unary_context * uctx) {
+    htp_unary_op_preamble;
+    float epsilon = 0.f;
+    float scale   = 0.f;
+    memcpy(&epsilon, &op_params[0], sizeof(float));
+    memcpy(&scale,   &op_params[1], sizeof(float));
+
+    const uint32_t num_rows_4 = num_rows & ~3u;
+    if (num_rows_4 > 0) {
+        const HVX_Vector * restrict v_w = (const HVX_Vector *) mul;
+        const HVX_Vector eps_v          = hvx_vec_splat_f32(epsilon);
+        const HVX_Vector scale_param_v  = hvx_vec_splat_f32((scale != 0.0f) ? scale : 1.0f);
+        rms_norm_256_4rows_f16_mul((const uint8_t *) src, src0_row_size_aligned,
+                                   (uint8_t *) dst, dst_row_size_aligned,
+                                   num_rows_4, eps_v, scale_param_v,
+                                   v_w[0], v_w[1], v_w[2], v_w[3]);
+    }
+    if (num_rows > num_rows_4) {
+        rms_norm_mul_rows_f16_f16_f16((const uint8_t *) src + (size_t) num_rows_4 * src0_row_size_aligned,
+                                      mul,
+                                      (uint8_t *) dst + (size_t) num_rows_4 * dst_row_size_aligned,
+                                      num_rows - num_rows_4, src1_row_start, uctx);
+    }
+}
+
 static void rms_norm_mul_rows_f16_f32_f16_ne128_bc(const void * restrict src,
                                                    const void * restrict mul,
                                                    void * restrict dst,
@@ -1542,8 +1848,26 @@ static void rms_norm_mul_rows_f16_f32_f16_ne128_bc(const void * restrict src,
     float scale   = 0.f;
     memcpy(&epsilon, &op_params[0], sizeof(float));
     memcpy(&scale,   &op_params[1], sizeof(float));
+    uint32_t rem = num_rows;
+    const uint32_t num_rows_8 = num_rows & ~7u;
+    if (num_rows_8 > 0) {
+        const HVX_Vector * restrict v_w = (const HVX_Vector *) mul;
+        const HVX_Vector wh0           = hvx_vec_f32_to_f16_clamped(v_w[0], v_w[1]);
+        const HVX_Vector wh1           = hvx_vec_f32_to_f16_clamped(v_w[2], v_w[3]);
+        const HVX_Vector eps_v         = hvx_vec_splat_f32(epsilon);
+        const HVX_Vector scale_param_v = hvx_vec_splat_f32((scale != 0.0f) ? scale : 1.0f);
+        rms_norm_128_8rows_f16_mul((const uint8_t *) src, uctx->src0_row_size_aligned,
+                                   (uint8_t *) dst, uctx->dst_row_size_aligned,
+                                   num_rows_8, eps_v, scale_param_v, wh0, wh1);
+        rem -= num_rows_8;
+        if (rem == 0) {
+            return;
+        }
+        src = (const uint8_t *) src + (size_t) num_rows_8 * uctx->src0_row_size_aligned;
+        dst = (uint8_t *) dst       + (size_t) num_rows_8 * uctx->dst_row_size_aligned;
+    }
     hvx_rms_norm_mul_f16_w32_ne128_bcast_rows((const uint8_t *) src, (const uint8_t *) mul, (uint8_t *) dst,
-                                              num_rows, uctx->src0_row_size_aligned, uctx->dst_row_size_aligned,
+                                              rem, uctx->src0_row_size_aligned, uctx->dst_row_size_aligned,
                                               epsilon, scale);
 }
 
@@ -1559,8 +1883,28 @@ static void rms_norm_mul_rows_f16_f32_f16_ne256_bc(const void * restrict src,
     float scale   = 0.f;
     memcpy(&epsilon, &op_params[0], sizeof(float));
     memcpy(&scale,   &op_params[1], sizeof(float));
+    uint32_t rem = num_rows;
+    const uint32_t num_rows_4 = num_rows & ~3u;
+    if (num_rows_4 > 0) {
+        const HVX_Vector * restrict v_w = (const HVX_Vector *) mul;
+        const HVX_Vector wh0           = hvx_vec_f32_to_f16_clamped(v_w[0], v_w[1]);
+        const HVX_Vector wh1           = hvx_vec_f32_to_f16_clamped(v_w[2], v_w[3]);
+        const HVX_Vector wh2           = hvx_vec_f32_to_f16_clamped(v_w[4], v_w[5]);
+        const HVX_Vector wh3           = hvx_vec_f32_to_f16_clamped(v_w[6], v_w[7]);
+        const HVX_Vector eps_v         = hvx_vec_splat_f32(epsilon);
+        const HVX_Vector scale_param_v = hvx_vec_splat_f32((scale != 0.0f) ? scale : 1.0f);
+        rms_norm_256_4rows_f16_mul((const uint8_t *) src, uctx->src0_row_size_aligned,
+                                   (uint8_t *) dst, uctx->dst_row_size_aligned,
+                                   num_rows_4, eps_v, scale_param_v, wh0, wh1, wh2, wh3);
+        rem -= num_rows_4;
+        if (rem == 0) {
+            return;
+        }
+        src = (const uint8_t *) src + (size_t) num_rows_4 * uctx->src0_row_size_aligned;
+        dst = (uint8_t *) dst       + (size_t) num_rows_4 * uctx->dst_row_size_aligned;
+    }
     hvx_rms_norm_mul_f16_w32_ne256_bcast_rows((const uint8_t *) src, (const uint8_t *) mul, (uint8_t *) dst,
-                                              num_rows, uctx->src0_row_size_aligned, uctx->dst_row_size_aligned,
+                                              rem, uctx->src0_row_size_aligned, uctx->dst_row_size_aligned,
                                               epsilon, scale);
 }
 
@@ -1597,6 +1941,254 @@ static const unary_rms_norm_mul_add_compute_fn_t rms_norm_mul_add_rows_table[2][
         },
     },
 };
+
+#define DEFINE_HVX_SIG_GLU_F16_INPLACE(NAME, ARG_F16, MUL_X)                                                           \
+static __attribute__((noinline)) void hvx_##NAME##_f16_inplace_vec(HVX_Vector * restrict vdst,                         \
+                                                                   const HVX_Vector * restrict vz,                     \
+                                                                   uint32_t nvec) {                                    \
+    _Pragma("clang loop pipeline(disable) unroll(disable)")                                                            \
+    for (uint32_t i = 0; i + 1 < nvec; i += 2) {                                                                       \
+        HVX_Vector     x0   = vz[i + 0];                                                                               \
+        HVX_Vector     x1   = vz[i + 1];                                                                               \
+        HVX_VectorPair sigp = hvx_vec_fast_sigmoid_f16_pair(ARG_F16(x0), ARG_F16(x1));                                 \
+        if (MUL_X) {                                                                                                   \
+            vdst[i + 0] = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_Vqf16Vhf(Q6_Vqf16_vmpy_VhfVhf(x0, Q6_V_lo_W(sigp)),        \
+                                                                     vdst[i + 0]));                                    \
+            vdst[i + 1] = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_Vqf16Vhf(Q6_Vqf16_vmpy_VhfVhf(x1, Q6_V_hi_W(sigp)),        \
+                                                                     vdst[i + 1]));                                    \
+        } else {                                                                                                       \
+            vdst[i + 0] = hvx_vec_mul_f16_f16(Q6_V_lo_W(sigp), vdst[i + 0]);                                           \
+            vdst[i + 1] = hvx_vec_mul_f16_f16(Q6_V_hi_W(sigp), vdst[i + 1]);                                           \
+        }                                                                                                              \
+    }                                                                                                                  \
+}                                                                                                                      \
+                                                                                                                       \
+static __attribute__((noinline)) void hvx_##NAME##_f16_inplace_tail(HVX_Vector * restrict vdst,                        \
+                                                                    const HVX_Vector * restrict vz,                    \
+                                                                    uint32_t nloe) {                                   \
+    HVX_Vector x   = vz[0];                                                                                            \
+    HVX_Vector sig = hvx_vec_fast_sigmoid_f16(ARG_F16(x));                                                             \
+    HVX_Vector res = MUL_X                                                                                             \
+        ? Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_Vqf16Vhf(Q6_Vqf16_vmpy_VhfVhf(x, sig), vdst[0]))                           \
+        : hvx_vec_mul_f16_f16(sig, vdst[0]);                                                                           \
+    hvx_vec_store_a((void *) vdst, nloe * sizeof(_Float16), res);                                                      \
+}
+
+DEFINE_HVX_SIG_GLU_F16_INPLACE(swiglu,      HVX_GLU_ARG_SWIGLU_F16,      true)
+DEFINE_HVX_SIG_GLU_F16_INPLACE(sigglu,      HVX_GLU_ARG_SWIGLU_F16,      false)
+DEFINE_HVX_SIG_GLU_F16_INPLACE(geglu,       HVX_GLU_ARG_GEGLU_F16,       true)
+DEFINE_HVX_SIG_GLU_F16_INPLACE(geglu_quick, HVX_GLU_ARG_GEGLU_QUICK_F16, true)
+#undef DEFINE_HVX_SIG_GLU_F16_INPLACE
+
+static __attribute__((noinline)) void hvx_reglu_f16_inplace_vec(HVX_Vector * restrict vdst,
+                                                                const HVX_Vector * restrict vz,
+                                                                uint32_t nvec) {
+    const HVX_Vector v_zero = Q6_V_vzero();
+    for (uint32_t i = 0; i < nvec; i++) {
+        vdst[i] = hvx_vec_mul_f16_f16(Q6_Vhf_vmax_VhfVhf(vz[i], v_zero), vdst[i]);
+    }
+}
+
+static __attribute__((noinline)) void hvx_reglu_f16_inplace_tail(HVX_Vector * restrict vdst,
+                                                                 const HVX_Vector * restrict vz,
+                                                                 uint32_t nloe) {
+    HVX_Vector res = hvx_vec_mul_f16_f16(Q6_Vhf_vmax_VhfVhf(vz[0], Q6_V_vzero()), vdst[0]);
+    hvx_vec_store_a((void *) vdst, nloe * sizeof(_Float16), res);
+}
+
+static inline void hvx_glu_f16_inplace_aa(uint8_t * restrict dst, const uint8_t * restrict z, uint32_t n, uint32_t glu_op) {
+    HVX_Vector * restrict       vdst = (HVX_Vector *) dst;
+    const HVX_Vector * restrict vz   = (const HVX_Vector *) z;
+
+    const uint32_t epv  = 128 / sizeof(_Float16);
+    const uint32_t nvec = n / epv;
+    const uint32_t nloe = n % epv;
+
+    if (glu_op == HTP_OP_GLU_REGLU) {
+        if (nvec > 0) {
+            hvx_reglu_f16_inplace_vec(vdst, vz, nvec);
+        }
+        if (nloe) {
+            hvx_reglu_f16_inplace_tail(vdst + nvec, vz + nvec, nloe);
+        }
+        return;
+    }
+
+    void (*vec_fn)(HVX_Vector * restrict, const HVX_Vector * restrict, uint32_t)  = hvx_swiglu_f16_inplace_vec;
+    void (*tail_fn)(HVX_Vector * restrict, const HVX_Vector * restrict, uint32_t) = hvx_swiglu_f16_inplace_tail;
+    switch (glu_op) {
+        case HTP_OP_GLU_SIGMOID:
+            vec_fn  = hvx_sigglu_f16_inplace_vec;
+            tail_fn = hvx_sigglu_f16_inplace_tail;
+            break;
+        case HTP_OP_GLU_GEGLU:
+            vec_fn  = hvx_geglu_f16_inplace_vec;
+            tail_fn = hvx_geglu_f16_inplace_tail;
+            break;
+        case HTP_OP_GLU_GEGLU_QUICK:
+            vec_fn  = hvx_geglu_quick_f16_inplace_vec;
+            tail_fn = hvx_geglu_quick_f16_inplace_tail;
+            break;
+        default:
+            break;
+    }
+
+    uint32_t i = 0;
+    if (nvec >= 2) {
+        const uint32_t nvec2 = nvec & ~1u;
+        vec_fn(vdst, vz, nvec2);
+        i = nvec2;
+    }
+    if (i < nvec) {
+        tail_fn(vdst + i, vz + i, epv);
+    }
+    if (nloe) {
+        tail_fn(vdst + nvec, vz + nvec, nloe);
+    }
+}
+
+static inline HVX_Vector hvx_glu_act_f32(HVX_Vector z, uint32_t glu_op,
+                                         HVX_Vector v_one, HVX_Vector v_max_exp, HVX_Vector v_min_exp) {
+    if (glu_op == HTP_OP_GLU_REGLU) {
+        return Q6_Vsf_vmax_VsfVsf(z, Q6_V_vzero());
+    }
+    HVX_Vector arg = z;
+    if (glu_op == HTP_OP_GLU_GEGLU) {
+        arg = HVX_GLU_ARG_GEGLU_F32(z);
+    } else if (glu_op == HTP_OP_GLU_GEGLU_QUICK) {
+        arg = HVX_GLU_ARG_GEGLU_QUICK_F32(z);
+    }
+    HVX_Vector sig = hvx_vec_fast_sigmoid_f32_guard(arg, v_one, v_max_exp, v_min_exp);
+    return (glu_op == HTP_OP_GLU_SIGMOID) ? sig : hvx_vec_mul_f32_f32(z, sig);
+}
+
+static __attribute__((noinline)) void hvx_glu_f32_inplace_row(uint8_t * restrict dst, const uint8_t * restrict z, uint32_t n, uint32_t glu_op) {
+    HVX_Vector * restrict       vdst      = (HVX_Vector *) dst;
+    const HVX_Vector * restrict vz        = (const HVX_Vector *) z;
+    const HVX_Vector            v_one     = hvx_vec_splat_f32(1.0f);
+    const HVX_Vector            v_max_exp = hvx_vec_splat_f32(87.0f);
+    const HVX_Vector            v_min_exp = hvx_vec_splat_f32(-87.0f);
+    const uint32_t              nvec      = n / 32;
+    const uint32_t              nloe      = n % 32;
+
+    _Pragma("clang loop unroll(disable)")
+    for (uint32_t i = 0; i < nvec; i++) {
+        HVX_Vector act = hvx_glu_act_f32(vz[i], glu_op, v_one, v_max_exp, v_min_exp);
+        vdst[i]        = hvx_vec_mul_f32_f32(act, vdst[i]);
+    }
+    if (nloe) {
+        HVX_Vector act = hvx_glu_act_f32(vz[nvec], glu_op, v_one, v_max_exp, v_min_exp);
+        HVX_Vector res = hvx_vec_mul_f32_f32(act, vdst[nvec]);
+        hvx_vec_store_a((void *) (vdst + nvec), nloe * sizeof(float), res);
+    }
+}
+
+static __attribute__((noinline)) void hvx_glu_f16z_f32d_inplace_row(uint8_t * restrict dst, const uint8_t * restrict z, uint32_t n, uint32_t glu_op) {
+    HVX_Vector * restrict       vdst      = (HVX_Vector *) dst;
+    const HVX_Vector * restrict vz        = (const HVX_Vector *) z;
+    const HVX_Vector            v_one     = hvx_vec_splat_f32(1.0f);
+    const HVX_Vector            v_max_exp = hvx_vec_splat_f32(87.0f);
+    const HVX_Vector            v_min_exp = hvx_vec_splat_f32(-87.0f);
+    const uint32_t              nvec      = n / 64;
+    const uint32_t              rem       = n % 64;
+
+    _Pragma("clang loop unroll(disable)")
+    for (uint32_t i = 0; i < nvec; i++) {
+        HVX_VectorPair zp = hvx_vec_f16_to_f32(vz[i]);
+        HVX_Vector     a0 = hvx_glu_act_f32(Q6_V_lo_W(zp), glu_op, v_one, v_max_exp, v_min_exp);
+        HVX_Vector     a1 = hvx_glu_act_f32(Q6_V_hi_W(zp), glu_op, v_one, v_max_exp, v_min_exp);
+        vdst[2 * i + 0]   = hvx_vec_mul_f32_f32(a0, vdst[2 * i + 0]);
+        vdst[2 * i + 1]   = hvx_vec_mul_f32_f32(a1, vdst[2 * i + 1]);
+    }
+    if (rem) {
+        HVX_VectorPair zp = hvx_vec_f16_to_f32(vz[nvec]);
+        HVX_Vector     a0 = hvx_glu_act_f32(Q6_V_lo_W(zp), glu_op, v_one, v_max_exp, v_min_exp);
+        HVX_Vector     r0 = hvx_vec_mul_f32_f32(a0, vdst[2 * nvec + 0]);
+        hvx_vec_store_a((void *) (vdst + 2 * nvec + 0), MIN(rem, 32u) * sizeof(float), r0);
+        if (rem > 32u) {
+            HVX_Vector a1 = hvx_glu_act_f32(Q6_V_hi_W(zp), glu_op, v_one, v_max_exp, v_min_exp);
+            HVX_Vector r1 = hvx_vec_mul_f32_f32(a1, vdst[2 * nvec + 1]);
+            hvx_vec_store_a((void *) (vdst + 2 * nvec + 1), (rem - 32u) * sizeof(float), r1);
+        }
+    }
+}
+
+static __attribute__((noinline)) void hvx_glu_f32z_f16d_inplace_row(uint8_t * restrict dst, const uint8_t * restrict z, uint32_t n, uint32_t glu_op) {
+    HVX_Vector * restrict       vdst      = (HVX_Vector *) dst;
+    const HVX_Vector * restrict vz        = (const HVX_Vector *) z;
+    const HVX_Vector            v_one     = hvx_vec_splat_f32(1.0f);
+    const HVX_Vector            v_max_exp = hvx_vec_splat_f32(87.0f);
+    const HVX_Vector            v_min_exp = hvx_vec_splat_f32(-87.0f);
+    const uint32_t              nvec      = n / 64;
+    const uint32_t              rem       = n % 64;
+
+    _Pragma("clang loop unroll(disable)")
+    for (uint32_t i = 0; i < nvec; i++) {
+        HVX_Vector a0 = hvx_glu_act_f32(vz[2 * i + 0], glu_op, v_one, v_max_exp, v_min_exp);
+        HVX_Vector a1 = hvx_glu_act_f32(vz[2 * i + 1], glu_op, v_one, v_max_exp, v_min_exp);
+        vdst[i]       = hvx_vec_mul_f16_f16(hvx_vec_f32_to_f16_clamped(a0, a1), vdst[i]);
+    }
+    if (rem) {
+        HVX_Vector z1  = (rem > 32u) ? vz[2 * nvec + 1] : Q6_V_vzero();
+        HVX_Vector a0  = hvx_glu_act_f32(vz[2 * nvec + 0], glu_op, v_one, v_max_exp, v_min_exp);
+        HVX_Vector a1  = hvx_glu_act_f32(z1, glu_op, v_one, v_max_exp, v_min_exp);
+        HVX_Vector res = hvx_vec_mul_f16_f16(hvx_vec_f32_to_f16_clamped(a0, a1), vdst[nvec]);
+        hvx_vec_store_a((void *) (vdst + nvec), rem * sizeof(_Float16), res);
+    }
+}
+
+static void rms_norm_mul_glu_rows(const void * restrict src,
+                                  const void * restrict mul,
+                                  const void * restrict z,
+                                  void * restrict dst,
+                                  const uint32_t num_rows,
+                                  const uint32_t src1_row_start,
+                                  const struct htp_unary_context * uctx) {
+    const uint32_t nc     = uctx->nc;
+    const uint32_t glu_op = uctx->kparams->glu_op;
+    unary_rms_norm_mul_compute_fn_t rms_fn = rms_norm_mul_rows_table[uctx->src0_f16][uctx->src1_f16][uctx->dst_f16];
+    if (uctx->broadcast_src1 && uctx->src1_nrows == 1 && uctx->src0_f16 && uctx->dst_f16) {
+        if (!uctx->src1_f16) {
+            if (nc == 128) {
+                rms_fn = rms_norm_mul_rows_f16_f32_f16_ne128_bc;
+            } else if (nc == 256) {
+                rms_fn = rms_norm_mul_rows_f16_f32_f16_ne256_bc;
+            }
+        } else {
+            if (nc == 128) {
+                rms_fn = rms_norm_mul_rows_f16_f16_f16_ne128_bc;
+            } else if (nc == 256) {
+                rms_fn = rms_norm_mul_rows_f16_f16_f16_ne256_bc;
+            }
+        }
+    }
+
+    rms_fn(src, mul, dst, num_rows, src1_row_start, uctx);
+
+    if (uctx->src2_f16 && uctx->dst_f16) {
+        if ((size_t) nc * sizeof(_Float16) == uctx->dst_row_size_aligned) {
+            hvx_glu_f16_inplace_aa((uint8_t *) dst, (const uint8_t *) z, num_rows * nc, glu_op);
+            return;
+        }
+        for (uint32_t ib = 0; ib < num_rows; ib++) {
+            hvx_glu_f16_inplace_aa((uint8_t *) dst + ib * uctx->dst_row_size_aligned,
+                                   (const uint8_t *) z + ib * uctx->src2_row_size_aligned, nc, glu_op);
+        }
+        return;
+    }
+
+    for (uint32_t ib = 0; ib < num_rows; ib++) {
+        uint8_t *       dst_ptr = (uint8_t *) dst + ib * uctx->dst_row_size_aligned;
+        const uint8_t * z_ptr   = (const uint8_t *) z + ib * uctx->src2_row_size_aligned;
+        if (!uctx->src2_f16 && !uctx->dst_f16) {
+            hvx_glu_f32_inplace_row(dst_ptr, z_ptr, nc, glu_op);
+        } else if (uctx->src2_f16) {
+            hvx_glu_f16z_f32d_inplace_row(dst_ptr, z_ptr, nc, glu_op);
+        } else {
+            hvx_glu_f32z_f16d_inplace_row(dst_ptr, z_ptr, nc, glu_op);
+        }
+    }
+}
 
 static __attribute__((noinline)) void rms_norm_apply_tile(const uint8_t * restrict src,
                                                           const uint8_t * restrict mul,
@@ -3120,8 +3712,11 @@ struct unary_row_pipe_state {
     uint32_t                         block;
     bool                             src0_contig;
     bool                             src1_contig;
+    bool                             src2_contig;
     bool                             block_contig;
     bool                             src0_slice_dma;
+    bool                             src2_slice_dma;
+    bool                             block_slice_dma;
     uint32_t                         ir;
     uint32_t                         ir_end;
 };
@@ -3131,7 +3726,7 @@ static bool unary_row_next_task(void * ctx, struct dma_pipe_task * task) {
     if (s->ir >= s->ir_end) {
         return false;
     }
-    const uint32_t block_size = unary_block_size(s->ir, s->ir_end, s->block, s->block_contig, s->src0_slice_dma,
+    const uint32_t block_size = unary_block_size(s->ir, s->ir_end, s->block, s->block_contig, s->block_slice_dma,
                                                  s->ne01, &s->uctx->kparams->div_ne01);
     task->row = s->ir;
     task->off = 0;
@@ -3144,10 +3739,10 @@ static bool unary_row_next_task(void * ctx, struct dma_pipe_task * task) {
 static void unary_row_push_in(dma_queue * dma_q, void * ctx, const struct dma_pipe_task * task, void * in_spad) {
     struct unary_row_pipe_state * s = (struct unary_row_pipe_state *) ctx;
     const struct htp_unary_context * uctx = s->uctx;
-    unary_push_src0_dma(dma_q, (uint8_t *) in_spad, s->data_src0,
-                        task->row, task->len, s->src0_contig, s->src0_slice_dma, s->ne01, s->ne02,
-                        &uctx->kparams->div_ne01, &uctx->kparams->div_ne02, &uctx->kparams->div_ne012,
-                        s->nb01, s->nb02, s->nb03, uctx->src0_row_size_aligned, uctx->src0_data_row_size);
+    unary_push_src_dma(dma_q, (uint8_t *) in_spad, s->data_src0,
+                       task->row, task->len, s->src0_contig, s->src0_slice_dma, s->ne01, s->ne02,
+                       &uctx->kparams->div_ne01, &uctx->kparams->div_ne02, &uctx->kparams->div_ne012,
+                       s->nb01, s->nb02, s->nb03, uctx->src0_row_size_aligned, uctx->src0_data_row_size);
 }
 
 static void unary_row_push_out(dma_queue * dma_q, void * ctx, const struct dma_pipe_task * task, void * out_spad) {
@@ -3203,15 +3798,14 @@ static void unary_rms_norm_mul_add_push_in(dma_queue * dma_q, void * ctx, const 
     const struct fastdiv_values * div_ne02  = &uctx->kparams->div_ne02;
     const struct fastdiv_values * div_ne012 = &uctx->kparams->div_ne012;
 
-    const size_t src0_off = s->src0_contig ? ((size_t) task->row * s->nb01) :
-        unary_row_offset(task->row, s->ne01, s->ne02, div_ne01, div_ne02, div_ne012, s->nb01, s->nb02, s->nb03);
-    const size_t src2_off = s->src0_contig ? ((size_t) task->row * s->nb21) :
-        unary_row_offset(task->row, s->ne01, s->ne02, div_ne01, div_ne02, div_ne012, s->nb21, s->nb22, s->nb23);
-
-    dma_queue_push(dma_q, dma_make_data(in0_spad, s->data_src0 + src0_off),
-                   uctx->src0_row_size_aligned, s->nb01, uctx->src0_data_row_size, task->len);
-    dma_queue_push(dma_q, dma_make_data(in2_spad, s->data_src2 + src2_off),
-                   uctx->src2_row_size_aligned, s->nb21, uctx->src2_data_row_size, task->len);
+    unary_push_src_dma(dma_q, (uint8_t *) in0_spad, s->data_src0,
+                       task->row, task->len, s->src0_contig, s->src0_slice_dma, s->ne01, s->ne02,
+                       div_ne01, div_ne02, div_ne012,
+                       s->nb01, s->nb02, s->nb03, uctx->src0_row_size_aligned, uctx->src0_data_row_size);
+    unary_push_src_dma(dma_q, (uint8_t *) in2_spad, s->data_src2,
+                       task->row, task->len, s->src2_contig, s->src2_slice_dma, s->ne01, s->ne02,
+                       div_ne01, div_ne02, div_ne012,
+                       s->nb21, s->nb22, s->nb23, uctx->src2_row_size_aligned, uctx->src2_data_row_size);
 }
 
 static void unary_rms_norm_mul_add_compute(void * ctx, const struct dma_pipe_task * task, void * out_spad, void * in0_spad, void * in2_spad) {
@@ -3250,11 +3844,12 @@ static void unary_thread_row_block(const htp_thread_t * th, unsigned int nth, un
         .nb01 = nb01, .nb02 = nb02, .nb03 = nb03,
         .nb1            = nb1,
         .block          = uctx->block,
-        .src0_contig    = (uctx->kparams->flags & HTP_UNARY_FLAG_SRC0_CONTIG) != 0,
-        .block_contig   = (uctx->kparams->flags & HTP_UNARY_FLAG_SRC0_CONTIG) != 0,
-        .src0_slice_dma = (uctx->kparams->flags & HTP_UNARY_FLAG_SRC0_SLICE_DMA) != 0,
-        .ir             = src0_start_row,
-        .ir_end         = src0_end_row,
+        .src0_contig     = (uctx->kparams->flags & HTP_UNARY_FLAG_SRC0_CONTIG) != 0,
+        .block_contig    = (uctx->kparams->flags & HTP_UNARY_FLAG_SRC0_CONTIG) != 0,
+        .src0_slice_dma  = (uctx->kparams->flags & HTP_UNARY_FLAG_SRC0_SLICE_DMA) != 0,
+        .block_slice_dma = (uctx->kparams->flags & HTP_UNARY_FLAG_SRC0_SLICE_DMA) != 0,
+        .ir              = src0_start_row,
+        .ir_end          = src0_end_row,
     };
 
     dma_pipe_io_run(th->dma_q, th->trace, &s, in_buf, out_buf,
@@ -3297,11 +3892,12 @@ static void unary_thread_rms_norm_mul_bc(const htp_thread_t * th, unsigned int n
         .nb01 = nb01, .nb02 = nb02, .nb03 = nb03,
         .nb1            = nb1,
         .block          = uctx->block,
-        .src0_contig    = (uctx->kparams->flags & HTP_UNARY_FLAG_SRC0_CONTIG) != 0,
-        .block_contig   = (uctx->kparams->flags & HTP_UNARY_FLAG_SRC0_CONTIG) != 0,
-        .src0_slice_dma = (uctx->kparams->flags & HTP_UNARY_FLAG_SRC0_SLICE_DMA) != 0,
-        .ir             = src0_start_row,
-        .ir_end         = src0_end_row,
+        .src0_contig     = (uctx->kparams->flags & HTP_UNARY_FLAG_SRC0_CONTIG) != 0,
+        .block_contig    = (uctx->kparams->flags & HTP_UNARY_FLAG_SRC0_CONTIG) != 0,
+        .src0_slice_dma  = (uctx->kparams->flags & HTP_UNARY_FLAG_SRC0_SLICE_DMA) != 0,
+        .block_slice_dma = (uctx->kparams->flags & HTP_UNARY_FLAG_SRC0_SLICE_DMA) != 0,
+        .ir              = src0_start_row,
+        .ir_end          = src0_end_row,
     };
 
     dma_pipe_io_run(dma_q, th->trace, &s, in_buf, out_buf,
@@ -3341,12 +3937,13 @@ static void unary_thread_rms_norm_mul(const htp_thread_t * th, unsigned int nth,
         .nb11 = src1->nb[1], .nb12 = src1->nb[2], .nb13 = src1->nb[3],
         .nb1            = nb1,
         .block          = uctx->block,
-        .src0_contig    = (uctx->kparams->flags & HTP_UNARY_FLAG_SRC0_CONTIG) != 0,
-        .src1_contig    = (uctx->kparams->flags & HTP_UNARY_FLAG_SRC1_CONTIG) != 0,
-        .block_contig   = (uctx->kparams->flags & (HTP_UNARY_FLAG_SRC0_CONTIG | HTP_UNARY_FLAG_SRC1_CONTIG)) == (HTP_UNARY_FLAG_SRC0_CONTIG | HTP_UNARY_FLAG_SRC1_CONTIG),
-        .src0_slice_dma = false,
-        .ir             = src0_start_row,
-        .ir_end         = src0_end_row,
+        .src0_contig     = (uctx->kparams->flags & HTP_UNARY_FLAG_SRC0_CONTIG) != 0,
+        .src1_contig     = (uctx->kparams->flags & HTP_UNARY_FLAG_SRC1_CONTIG) != 0,
+        .block_contig    = (uctx->kparams->flags & (HTP_UNARY_FLAG_SRC0_CONTIG | HTP_UNARY_FLAG_SRC1_CONTIG)) == (HTP_UNARY_FLAG_SRC0_CONTIG | HTP_UNARY_FLAG_SRC1_CONTIG),
+        .src0_slice_dma  = false,
+        .block_slice_dma = false,
+        .ir              = src0_start_row,
+        .ir_end          = src0_end_row,
     };
 
     dma_pipe_io2_run(th->dma_q, th->trace, &s, in0_buf, in1_buf, out_buf,
@@ -3383,22 +3980,31 @@ static void unary_thread_rms_norm_mul_add(const htp_thread_t * th, unsigned int 
                    uctx->src1_row_size_aligned, src1->nb[1], uctx->src1_data_row_size, uctx->src1_nrows);
     dma_queue_flush(dma_q);
 
+    const bool src0_contig    = (uctx->kparams->flags & HTP_UNARY_FLAG_SRC0_CONTIG) != 0;
+    const bool src2_contig    = (uctx->kparams->flags & HTP_UNARY_FLAG_SRC2_CONTIG) != 0;
+    const bool src0_slice_dma = (uctx->kparams->flags & HTP_UNARY_FLAG_SRC0_SLICE_DMA) != 0;
+    const bool src2_slice_dma = (uctx->kparams->flags & HTP_UNARY_FLAG_SRC2_SLICE_DMA) != 0;
+    const bool block_contig   = src0_contig && src2_contig;
+
     struct unary_row_pipe_state s = {
-        .uctx           = uctx,
-        .data_src0      = uctx->data_src0,
-        .data_src2      = uctx->data_src2,
-        .data_dst       = uctx->data_dst,
-        .src1_vtcm_bc   = src1_vtcm_data,
+        .uctx            = uctx,
+        .data_src0       = uctx->data_src0,
+        .data_src2       = uctx->data_src2,
+        .data_dst        = uctx->data_dst,
+        .src1_vtcm_bc    = src1_vtcm_data,
         .ne0 = ne0, .ne01 = ne01, .ne02 = ne02,
         .nb01 = nb01, .nb02 = nb02, .nb03 = nb03,
         .nb21 = src2->nb[1], .nb22 = src2->nb[2], .nb23 = src2->nb[3],
-        .nb1            = nb1,
-        .block          = uctx->block,
-        .src0_contig    = (uctx->kparams->flags & HTP_UNARY_FLAG_SRC0_CONTIG) != 0,
-        .block_contig   = (uctx->kparams->flags & HTP_UNARY_FLAG_SRC0_CONTIG) != 0,
-        .src0_slice_dma = false,
-        .ir             = src0_start_row,
-        .ir_end         = src0_end_row,
+        .nb1             = nb1,
+        .block           = uctx->block,
+        .src0_contig     = src0_contig,
+        .src2_contig     = src2_contig,
+        .block_contig    = block_contig,
+        .src0_slice_dma  = src0_slice_dma,
+        .src2_slice_dma  = src2_slice_dma,
+        .block_slice_dma = !block_contig && (src0_contig || src0_slice_dma) && (src2_contig || src2_slice_dma),
+        .ir              = src0_start_row,
+        .ir_end          = src0_end_row,
     };
 
     dma_pipe_io2_run(dma_q, th->trace, &s, in0_buf, in2_buf, out_buf,
@@ -3465,6 +4071,7 @@ static void unary_thread_tiled_rms_norm(const htp_thread_t * th, unsigned int nt
     const uint32_t tiles_per_row = uctx->kparams->tiles_per_row;
     const bool     src0_contig   = (uctx->kparams->flags & HTP_UNARY_FLAG_SRC0_CONTIG) != 0;
     const bool     src1_contig   = (uctx->kparams->flags & HTP_UNARY_FLAG_SRC1_CONTIG) != 0;
+    const bool     src2_contig   = (uctx->kparams->flags & HTP_UNARY_FLAG_SRC2_CONTIG) != 0;
 
     float epsilon = 0.f;
     float scale   = 0.f;
@@ -3484,7 +4091,7 @@ static void unary_thread_tiled_rms_norm(const htp_thread_t * th, unsigned int nt
              (src1_contig ? ((size_t) row * nb11) :
               unary_row_offset(row, ne01, ne02, div_ne01, div_ne02, div_ne012, nb11, nb12, nb13)));
         const size_t src2_row_off = !has_src2_add ? 0 :
-            (src0_contig ? ((size_t) row * nb21) :
+            (src2_contig ? ((size_t) row * nb21) :
              unary_row_offset(row, ne01, ne02, div_ne01, div_ne02, div_ne012, nb21, nb22, nb23));
         const size_t dst_row_off  = (size_t) row * nb1;
 
@@ -3620,11 +4227,12 @@ static void unary_thread_tri_f32(const htp_thread_t * th, unsigned int nth, unsi
         .nb01 = nb01, .nb02 = nb02, .nb03 = nb03,
         .nb1            = nb1,
         .block          = uctx->block,
-        .src0_contig    = true,
-        .block_contig   = true,
-        .src0_slice_dma = false,
-        .ir             = src0_start_row,
-        .ir_end         = src0_end_row,
+        .src0_contig     = true,
+        .block_contig    = true,
+        .src0_slice_dma  = false,
+        .block_slice_dma = false,
+        .ir              = src0_start_row,
+        .ir_end          = src0_end_row,
     };
 
     dma_pipe_io_run(th->dma_q, th->trace, &s, in_buf, out_buf,
@@ -3805,6 +4413,7 @@ static int execute_op_unary(struct htp_ops_context * octx) {
         case HTP_OP_RMS_NORM:         op_type = is_f16 ? "rmsnorm-f16"         : "rmsnorm-f32";         break;
         case HTP_OP_RMS_NORM_MUL:     op_type = is_f16 ? "rmsnorm-mul-f16"     : "rmsnorm-mul-f32";     break;
         case HTP_OP_RMS_NORM_MUL_ADD: op_type = is_f16 ? "rmsnorm-mul-add-f16" : "rmsnorm-mul-add-f32"; break;
+        case HTP_OP_RMS_NORM_MUL_GLU: op_type = is_f16 ? "rmsnorm-mul-glu-f16" : "rmsnorm-mul-glu-f32"; break;
         case HTP_OP_SCALE:            op_type = is_f16 ? "scale-f16"           : "scale-f32";           break;
         case HTP_OP_CLAMP:            op_type = is_f16 ? "clamp-f16"           : "clamp-f32";           break;
         case HTP_OP_LEAKY_RELU:       op_type = is_f16 ? "leaky-relu-f16"      : "leaky-relu-f32";      break;
@@ -3839,22 +4448,22 @@ static int execute_op_unary(struct htp_ops_context * octx) {
         return HTP_STATUS_INVAL_PARAMS;
     }
 
-    const bool has_src1_mul = (octx->op == HTP_OP_RMS_NORM_MUL || octx->op == HTP_OP_RMS_NORM_MUL_ADD);
-    const bool has_src2_add = (octx->op == HTP_OP_RMS_NORM_MUL_ADD);
+    const bool has_src1_mul = (octx->op == HTP_OP_RMS_NORM_MUL || octx->op == HTP_OP_RMS_NORM_MUL_ADD || octx->op == HTP_OP_RMS_NORM_MUL_GLU);
+    const bool has_src2     = (octx->op == HTP_OP_RMS_NORM_MUL_ADD || octx->op == HTP_OP_RMS_NORM_MUL_GLU);
 
     const struct htp_tensor * src1 = has_src1_mul ? octx->src[1] : NULL;
-    const struct htp_tensor * src2 = has_src2_add ? octx->src[2] : NULL;
+    const struct htp_tensor * src2 = has_src2 ? octx->src[2] : NULL;
 
     const size_t src0_elem_size = is_f16 ? sizeof(_Float16) : sizeof(float);
     const size_t dst_elem_size  = (dst->type == HTP_TYPE_F16) ? sizeof(_Float16) : sizeof(float);
     const size_t src1_elem_size = (has_src1_mul && src1->type == HTP_TYPE_F16) ? sizeof(_Float16) : sizeof(float);
-    const size_t src2_elem_size = (has_src2_add && src2->type == HTP_TYPE_F16) ? sizeof(_Float16) : sizeof(float);
+    const size_t src2_elem_size = (has_src2 && src2->type == HTP_TYPE_F16) ? sizeof(_Float16) : sizeof(float);
 
     const uint32_t src0_nrows = src0->ne[1] * src0->ne[2] * src0->ne[3];
     const size_t src0_data_row_size = src0->ne[0] * src0_elem_size;
     const size_t dst_data_row_size  = dst->ne[0]  * dst_elem_size;
     const size_t src1_data_row_size = has_src1_mul ? (src1->ne[0] * src1_elem_size) : 0;
-    const size_t src2_data_row_size = has_src2_add ? (src2->ne[0] * src2_elem_size) : 0;
+    const size_t src2_data_row_size = has_src2 ? (src2->ne[0] * src2_elem_size) : 0;
 
     uint32_t row_start = 0;
     uint32_t nrows     = src0_nrows;
@@ -3901,7 +4510,7 @@ static int execute_op_unary(struct htp_ops_context * octx) {
 
         .data_src0             = src0->data,
         .data_src1             = has_src1_mul ? src1->data : 0,
-        .data_src2             = has_src2_add ? src2->data : 0,
+        .data_src2             = has_src2 ? src2->data : 0,
         .data_dst              = dst->data,
 
         .src0_data_row_size    = src0_data_row_size,
@@ -3927,7 +4536,7 @@ static int execute_op_unary(struct htp_ops_context * octx) {
         .broadcast_src1        = broadcast_src1,
         .src0_f16              = is_f16,
         .src1_f16              = has_src1_mul && (src1->type == HTP_TYPE_F16),
-        .src2_f16              = has_src2_add && (src2->type == HTP_TYPE_F16),
+        .src2_f16              = has_src2 && (src2->type == HTP_TYPE_F16),
         .dst_f16               = (dst->type == HTP_TYPE_F16),
 
         .vtcm_src0             = VTCM_LAYOUT_PTR(uint8_t, base, L.off_src0),
@@ -3950,17 +4559,32 @@ static int execute_op_unary(struct htp_ops_context * octx) {
         case HTP_OP_RMS_NORM:
             task_func               = col_tile ? unary_thread_tiled_rms_norm : unary_thread_row_block;
             compute_func            = (void *) rms_norm_rows_table[is_f16][uctx.dst_f16];
+            if (!col_tile && is_f16 && uctx.dst_f16) {
+                if (src0->ne[0] == 128) {
+                    compute_func = (void *) rms_norm_rows_f16_f16_ne128;
+                } else if (src0->ne[0] == 256) {
+                    compute_func = (void *) rms_norm_rows_f16_f16_ne256;
+                }
+            }
             uctx.rms_tile_sum_sq_fn = is_f16 ? rms_norm_tile_sum_sq_f16 : rms_norm_tile_sum_sq_f32;
             uctx.rms_apply_row_fn   = rms_norm_apply_row_table[is_f16][uctx.dst_f16];
             break;
         case HTP_OP_RMS_NORM_MUL:
             task_func               = col_tile ? unary_thread_tiled_rms_norm : (broadcast_src1 ? unary_thread_rms_norm_mul_bc : unary_thread_rms_norm_mul);
             compute_func            = (void *) rms_norm_mul_rows_table[is_f16][uctx.src1_f16][uctx.dst_f16];
-            if (!col_tile && broadcast_src1 && uctx.src1_nrows == 1 && is_f16 && !uctx.src1_f16 && uctx.dst_f16) {
-                if (src0->ne[0] == 128) {
-                    compute_func = (void *) rms_norm_mul_rows_f16_f32_f16_ne128_bc;
-                } else if (src0->ne[0] == 256) {
-                    compute_func = (void *) rms_norm_mul_rows_f16_f32_f16_ne256_bc;
+            if (!col_tile && broadcast_src1 && uctx.src1_nrows == 1 && is_f16 && uctx.dst_f16) {
+                if (!uctx.src1_f16) {
+                    if (src0->ne[0] == 128) {
+                        compute_func = (void *) rms_norm_mul_rows_f16_f32_f16_ne128_bc;
+                    } else if (src0->ne[0] == 256) {
+                        compute_func = (void *) rms_norm_mul_rows_f16_f32_f16_ne256_bc;
+                    }
+                } else {
+                    if (src0->ne[0] == 128) {
+                        compute_func = (void *) rms_norm_mul_rows_f16_f16_f16_ne128_bc;
+                    } else if (src0->ne[0] == 256) {
+                        compute_func = (void *) rms_norm_mul_rows_f16_f16_f16_ne256_bc;
+                    }
                 }
             }
             uctx.rms_tile_sum_sq_fn = is_f16 ? rms_norm_tile_sum_sq_f16 : rms_norm_tile_sum_sq_f32;
@@ -3971,6 +4595,15 @@ static int execute_op_unary(struct htp_ops_context * octx) {
             compute_func            = (void *) rms_norm_mul_add_rows_table[is_f16][uctx.src1_f16][uctx.src2_f16][uctx.dst_f16];
             uctx.rms_tile_sum_sq_fn = is_f16 ? rms_norm_tile_sum_sq_f16 : rms_norm_tile_sum_sq_f32;
             uctx.rms_apply_row_fn   = rms_norm_mul_add_apply_row_table[is_f16][uctx.src1_f16][uctx.src2_f16][uctx.dst_f16];
+            break;
+        case HTP_OP_RMS_NORM_MUL_GLU:
+            if (kparams->glu_op != HTP_OP_GLU_SWIGLU && kparams->glu_op != HTP_OP_GLU_SIGMOID &&
+                kparams->glu_op != HTP_OP_GLU_GEGLU  && kparams->glu_op != HTP_OP_GLU_GEGLU_QUICK &&
+                kparams->glu_op != HTP_OP_GLU_REGLU) {
+                return HTP_STATUS_NO_SUPPORT;
+            }
+            task_func               = unary_thread_rms_norm_mul_add;
+            compute_func            = (void *) rms_norm_mul_glu_rows;
             break;
         default:
             break;

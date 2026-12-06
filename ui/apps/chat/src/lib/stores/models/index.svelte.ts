@@ -93,7 +93,15 @@ function loadRecentModels(): string[] {
 
 class ModelsStore implements ModelPropsHost, ModelStatusHost {
 	error = $state<string | null>(null);
+	/**
+	 * The models a press on a heart covers, as repos: the heart belongs to the model, not to the one
+	 * quant it was pressed on, so every file of that model is a favorite with it. Stored ids are
+	 * read through repoOf, so the files earlier versions saved still read as their model.
+	 */
 	favoriteModelIds = $state<Set<string>>(this.loadFavoritesFromStorage());
+	readonly favoriteRepoIds = $derived(
+		new SvelteSet([...this.favoriteModelIds].map((id) => repoOf(id)))
+	);
 	groupOpenState = $state<SvelteMap<string, boolean>>(loadGroupOpenState());
 	hiddenModelIds = $state<Set<string>>(loadHiddenModels());
 	loading = $state(false);
@@ -265,11 +273,8 @@ class ModelsStore implements ModelPropsHost, ModelStatusHost {
 			return;
 		}
 
-		// favorites are shared across backends, so a stored id may belong to another one
-		const favorite = this.favoriteModelIds.values().next()?.value;
-		const favoriteOption = favorite
-			? availableModels.find((m) => m.id === favorite || m.model === favorite)
-			: undefined;
+		// favorites are shared across backends, so a stored favorite may belong to another one
+		const favoriteOption = availableModels.find((m) => this.isFavorite(m.model));
 
 		if (favoriteOption) {
 			await this.selectModelById(favoriteOption.id);
@@ -395,8 +400,9 @@ class ModelsStore implements ModelPropsHost, ModelStatusHost {
 		return this.models.some((model) => model.model === modelName);
 	}
 
+	/** Whether a model is a favorite, whichever of its quants the heart was pressed on. */
 	isFavorite(modelId: string): boolean {
-		return this.favoriteModelIds.has(modelId);
+		return this.favoriteRepoIds.has(repoOf(modelId));
 	}
 
 	isGroupOpen(id: string, fallbackOpen: boolean): boolean {
@@ -529,15 +535,17 @@ class ModelsStore implements ModelPropsHost, ModelStatusHost {
 		}
 	}
 
-	/** Add or remove several models at once, e.g. every quant of a family. */
+	/** Add or remove several models at once; each id stands for its model, whichever quant it names. */
 	setFavorites(modelIds: string[], favorite: boolean): void {
 		const next = new SvelteSet(this.favoriteModelIds);
 
 		for (const modelId of modelIds) {
+			const repo = repoOf(modelId);
+
 			if (favorite) {
-				next.add(modelId);
+				next.add(repo);
 			} else {
-				next.delete(modelId);
+				next.delete(repo);
 			}
 		}
 
@@ -590,7 +598,7 @@ class ModelsStore implements ModelPropsHost, ModelStatusHost {
 	}
 
 	toggleFavorite(modelId: string): void {
-		this.setFavorites([modelId], !this.favoriteModelIds.has(modelId));
+		this.setFavorites([modelId], !this.isFavorite(modelId));
 	}
 
 	/** Models hidden from the selector stay in the manager, flagged and unhideable. */

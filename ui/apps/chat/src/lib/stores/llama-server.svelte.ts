@@ -13,6 +13,8 @@ import { ApiError } from '#lib/utils/index.ts';
 const LOADING_RETRY_INTERVAL_MS = 1000;
 
 class ServerStore {
+	/** Whether llama-server turns away a request without an API key (`--api-key`); null until checked. */
+	asksForApiKey = $state<boolean | null>(null);
 	error = $state<string | null>(null);
 	loading = $state(false);
 	props = $state<ApiLlamaCppServerProps | null>(null);

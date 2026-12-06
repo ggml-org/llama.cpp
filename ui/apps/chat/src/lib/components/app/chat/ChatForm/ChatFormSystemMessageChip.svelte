@@ -1,8 +1,11 @@
 <script lang="ts">
-	import { Chip } from '@ggml-org/llama-ui/ui/chip';
+	import { buttonVariants } from '@ggml-org/llama-ui/ui/button';
 	import { MessageSquareText } from '@lucide/svelte';
 	import { DialogSystemMessageEdit } from '#lib/components/app/index.ts';
-	import { SYSTEM_MESSAGE_PLACEHOLDER } from '#lib/constants/index.ts';
+	import {
+		CHAT_FORM_CONTROL_TEXT_CLASS,
+		SYSTEM_MESSAGE_PLACEHOLDER
+	} from '#lib/constants/index.ts';
 	import { chatStore } from '#lib/stores/index.ts';
 
 	interface Props {
@@ -20,11 +23,20 @@
 
 {#if hasContent}
 	<div class="grid">
-		<Chip class="mt-1.5" {disabled} onclick={() => (isOpen = true)} title={content}>
-			<MessageSquareText />
+		<button
+			class={[
+				buttonVariants({ class: CHAT_FORM_CONTROL_TEXT_CLASS, size: 'xs', variant: 'ghost' }),
+				'min-w-0 text-muted-foreground'
+			]}
+			{disabled}
+			onclick={() => (isOpen = true)}
+			title={content}
+			type="button"
+		>
+			<MessageSquareText class="size-icon-sm" />
 
 			<span class="truncate">Custom system message</span>
-		</Chip>
+		</button>
 	</div>
 
 	<DialogSystemMessageEdit

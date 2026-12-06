@@ -859,7 +859,7 @@ MAKE_TEST(test_audio_log_mel_blocks) {
     const int n_mel    = 80;
     const int n_fft    = 400;
     const int hop      = 160;
-    const int n_frames = 8192 + 100; // long audio is split into blocks of 8192 frames
+    const int n_frames = 8192 + 100; // long audio is split into blocks, 8192 is a block boundary
 
     mtmd_audio_cache cache;
     cache.fill_sin_cos_table(n_fft);
