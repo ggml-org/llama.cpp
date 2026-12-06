@@ -20563,11 +20563,6 @@ bool ggml_vk_device_is_supported(const vk::PhysicalDevice & vkdev) {
 bool ggml_vk_khr_cooperative_matrix_support(const vk::PhysicalDeviceProperties& props, const vk::PhysicalDeviceDriverProperties& driver_props, vk_device_architecture arch) {
     switch (props.vendorID) {
     case VK_VENDOR_ID_INTEL:
-        // GGML_VK_INTEL_COOPMAT=1 / 0 forces cooperative matrices on / off for any Intel GPU (29 Oct 2026: to measure the
-        // A770's matrix engines; Xe2 such as the B70 has them on by default)
-        if (const char * e = getenv("GGML_VK_INTEL_COOPMAT")) {
-            return atoi(e) != 0;
-        }
         // Discrete Xe1 (A770): on since 29 Oct 2026; the regressions came from tiles that spill (the tuned 8-lane tile is
         // the default there now): f16 prompt matmul 3.4 -> 11.9 TFLOPS, quants +22-26%, experts +22%.
         if (arch == vk_device_architecture::INTEL_XE1 && props.deviceType == vk::PhysicalDeviceType::eDiscreteGpu) {
