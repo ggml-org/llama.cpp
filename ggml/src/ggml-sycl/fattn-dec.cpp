@@ -312,8 +312,7 @@ static void fa_dec2_partial(const char * Q_all, size_t nbq1, size_t nbq2, const 
                             const char * V, size_t nbv1, size_t nbv2, const sycl::half * mask_all, size_t mask_s1,
                             float * part, sycl::float2 * meta, int n_kv, int chunk, int n_split, int n_head_kv,
                             const int32_t * tiles_all, int n_live,
-                            int gqa, int R_all, float scale, dpct::queue_ptr stream,
-                            const int32_t * ginfo = nullptr, int G_max = 1) {
+                            int gqa, int R_all, float scale, dpct::queue_ptr stream) {
     constexpr int D   = 256;
     constexpr int NB  = D / 32;
     constexpr int SG  = 16;
@@ -328,21 +327,16 @@ static void fa_dec2_partial(const char * Q_all, size_t nbq1, size_t nbq2, const 
         sycl::local_accessor<float, 1> st_acc(sycl::range<1>(3 * NR), cgh);     // running max, sum, tile rescale
         sycl::local_accessor<int, 1>   qs_acc(sycl::range<1>(KQ4 ? NR * NB * 2 : 1), cgh);  // q4_0: Q code sums per half block
         cgh.parallel_for(
-            sycl::nd_range<2>(sycl::range<2>((size_t) n_head_kv * (ginfo ? G_max : 1), (size_t) n_split * FA2_WG),
+            sycl::nd_range<2>(sycl::range<2>((size_t) n_head_kv, (size_t) n_split * FA2_WG),
                               sycl::range<2>(1, FA2_WG)),
             [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(16)]] {
                 const int  g0    = (int) it.get_group(0);
-                const int  hkv   = ginfo ? g0 % n_head_kv : g0;
-                const int  grp   = ginfo ? g0 / n_head_kv : 0;
-                if (ginfo && grp >= ginfo[0]) {
-                    return;  // unused group slot: the whole work-group leaves before any barrier
-                }
-                const int          tq0   = ginfo ? ginfo[1 + grp] : 0;
-                const int          R     = ginfo ? ginfo[1 + G_max + grp] * gqa : R_all;
+                const int  hkv   = g0;
+                const int          R     = R_all;
                 const int          nq    = (R + gqa - 1) / gqa;  // distinct mask rows (query tokens)
-                const char *       Q     = Q_all + (size_t) tq0 * nbq1;
-                const sycl::half * mask  = mask_all + (size_t) tq0 * mask_s1;
-                const int32_t *    tiles = ginfo ? tiles_all + (size_t) grp * (n_live + 1) : tiles_all;
+                const char *       Q     = Q_all;
+                const sycl::half * mask  = mask_all;
+                const int32_t *    tiles = tiles_all;
                 const int  split = (int) it.get_group(1);
                 const int  tid   = (int) it.get_local_id(1);
                 const auto sg    = it.get_sub_group();
@@ -401,8 +395,6 @@ static void fa_dec2_partial(const char * Q_all, size_t nbq1, size_t nbq2, const 
                 }
                 sycl::group_barrier(it.get_group());
 
-                const int    c_begin = split * chunk;
-                const int    c_end   = sycl::min(c_begin + chunk, n_kv);
                 const char * Kh      = K + (size_t) hkv * nbk2;
                 const char * Vh      = V + (size_t) hkv * nbv2;
 
@@ -417,16 +409,15 @@ static void fa_dec2_partial(const char * Q_all, size_t nbq1, size_t nbq2, const 
                 const int voff = KQ4 ? BS * vb + 2 + vi % 16 : 34 * vb + 2 + vi;
                 const int vsh  = KQ4 && vi >= 16 ? 4 : 0;  // q4_0: high nibbles hold dims 16-31
 
-                // tiles != nullptr: chunk counts live tiles, each work-group takes chunk entries of the list
-                // the same number of tiles per work-group as the contiguous split (chunk / FA2_T), over the live list
-                const int n_lv    = tiles ? tiles[n_live] : 0;
+                // the work-groups share the live-tile list (never null: dec2 needs n_kv >= 512)
+                const int n_lv    = tiles[n_live];
                 // all tiles live: exactly the contiguous split's shares, so the result is bit-identical
-                const int tpw     = !tiles ? 0 : n_lv == n_live ? chunk / FA2_T : sycl::max(1, (n_lv + n_split - 1) / n_split);
-                const int t_begin = tiles ? split * tpw : 0;
-                const int t_end   = tiles ? sycl::min(t_begin + tpw, n_lv) : (c_end - c_begin + FA2_T - 1) / FA2_T;
+                const int tpw     = n_lv == n_live ? chunk / FA2_T : sycl::max(1, (n_lv + n_split - 1) / n_split);
+                const int t_begin = split * tpw;
+                const int t_end   = sycl::min(t_begin + tpw, n_lv);
                 for (int ti = t_begin; ti < t_end; ++ti) {
-                    const int c0      = tiles ? tiles[ti] * FA2_T : c_begin + ti * FA2_T;
-                    const int c_end_t = sycl::min(c0 + FA2_T, tiles ? n_kv : c_end);
+                    const int c0      = tiles[ti] * FA2_T;
+                    const int c_end_t = sycl::min(c0 + FA2_T, n_kv);
                     // the whole work-group takes the same branch, so the barriers below stay matched
                     bool live = false;
                     for (int i = tid; i < FA2_T * nq; i += FA2_WG) {
@@ -565,7 +556,7 @@ static void fa_dec2_partial(const char * Q_all, size_t nbq1, size_t nbq2, const 
                     sycl::group_barrier(it.get_group());
                 }
 
-                const size_t base = ((size_t) (grp * n_head_kv + hkv) * n_split + split) * NR;
+                const size_t base = ((size_t) hkv * n_split + split) * NR;
 #pragma unroll
                 for (int r = 0; r < NR; ++r) {
 #pragma unroll
