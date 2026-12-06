@@ -1491,11 +1491,6 @@ static void ggml_backend_sycl_buffer_set_tensor_2d(ggml_backend_buffer_t buffer,
             }
             r = { dst, stride_tensor, n_copies, size, zero };
         }
-        static std::atomic<int> n_dbg{0};
-        if (n_dbg.fetch_add(1) < 6) {
-            fprintf(stderr, "[SYCL] LLAMA_KQ_MASK_TAIL=2: device %d 2-D write %zu rows x %zu bytes, pitch %zu, %s\n", ctx->device,
-                    n_copies, size, stride_tensor, stride_data == 0 ? "one row to all (device broadcast)" : "strided rows (staged)");
-        }
         return;
     }
 
@@ -6204,19 +6199,9 @@ static bool ggml_sycl_mul_mat_f32_gemv(ggml_backend_sycl_context & ctx, const gg
         !ggml_is_contiguous(src1) || !ggml_is_contiguous(dst) || src0->ne[1] > INT_MAX || src0->ne[0] > INT_MAX) {
         return false;
     }
-    static bool announced = false;
-    if (!announced) {
-        announced = true;
-        fprintf(stderr, "[sycl] F32-weight mat-vec in use (first: %s, k=%lld rows=%lld cols=%lld)\n",
-                dst->name, (long long) src0->ne[0], (long long) src0->ne[1], (long long) ny);
-    }
     const float * x = (const float *) src0->data;
     const float * y = (const float *) src1->data;
     float *       d = (float *) dst->data;
-    if (ny > 8) {
-        static bool said = false;
-        if (!said) { said = true; fprintf(stderr, "[sycl] GGML_SYCL_F32_GEMV_MAXCOLS: in use (first: %s k=%lld rows=%lld cols=%lld)\n", dst->name, (long long) src0->ne[0], (long long) src0->ne[1], (long long) ny); }
-    }
     if (ny >= 2 && ((rc_mode >= 1 && src0->ne[1] < 16) || (rc_mode >= 2 && src0->ne[1] < 128))) {
         launch_mul_mat_f32_gemv_rc<256>(x, y, d, (int) src0->ne[0], (int) src0->ne[1], (int) ny, ctx.stream());
     } else if (ny > 8 && src0->ne[1] < 16) {
@@ -6296,20 +6281,10 @@ static void ggml_sycl_mul_mat(ggml_backend_sycl_context & ctx, const ggml_tensor
                                                                       (int) ncols, padded, ctx.stream());
                 if (ggml_sycl_mmvq_reorder_wide(src0->type, src0->data, q8.get(), (float *) dst->data, (int) ne00,
                                                 (int) src0->ne[1], (int) ncols, scy, (int) dst->ne[0], ctx.stream())) {
-                    static bool said = false;
-                    if (!said) { said = true; fprintf(stderr, "[sycl] GGML_SYCL_MMVQ_WIDE: in use (first: %s %s k=%lld rows=%lld cols=%lld)\n", dst->name, ggml_type_name(src0->type), (long long) ne00, (long long) src0->ne[1], (long long) ncols); }
                     return;
                 }
             }
             const int64_t step    = slice_w;
-            if (ncols > 256) {
-                static std::atomic<int> said{0};
-                if (said.fetch_add(1) < 20) { fprintf(stderr, "[sycl] GGML_SYCL_MMVQ_SLICE_MAX: %s %s rows=%lld cols=%lld on the slice path\n", dst->name, ggml_type_name(src0->type), (long long) src0->ne[1], (long long) ncols); }
-            }
-            if (small_batch && src0->ne[0] * src0->ne[1] * (int64_t) sizeof(sycl::half) < slice_min) {
-                static bool said = false;
-                if (!said) { said = true; fprintf(stderr, "[sycl] GGML_SYCL_MMVQ_SLICE_ALL: in use (first: %s %s k=%lld rows=%lld cols=%lld, step %lld)\n", dst->name, ggml_type_name(src0->type), (long long) src0->ne[0], (long long) src0->ne[1], (long long) ncols, (long long) step); }
-            }
             for (int64_t c = 0; c < ncols; c += step) {
                 const int64_t n = std::min<int64_t>(step, ncols - c);
                 ggml_tensor s1 = *src1;
@@ -6696,12 +6671,6 @@ static int ggml_sycl_stream_mean_fused(ggml_backend_sycl_context & ctx, ggml_cgr
         return 0;
     }
 
-    static bool announced = false;
-    if (!announced) {
-        announced = true;
-        fprintf(stderr, "[sycl] GGML_SYCL_HC_MEAN: fused stream mean in use (first: %s, %d streams, %lld x %lld)\n",
-                scale->name, nv, (long long) E, (long long) T);
-    }
     float sc;
     float bias;
     memcpy(&sc, (const float *) scale->op_params + 0, sizeof(float));
@@ -6997,8 +6966,6 @@ static bool ggml_sycl_mul_mat_id_mmvq_fused_tokens(
     // GGML_SYCL_MMID_TOKENS_ONE=1 (17 Nov 2026): one launch for all ne12 tokens (same kernel body per row)
     static const bool tokens_one = [] { const char * e = getenv("GGML_SYCL_MMID_TOKENS_ONE"); return e && atoi(e) != 0; }();
     if (tokens_one && ids->nb[1] % sizeof(int32_t) == 0) {
-        static bool said = false;
-        if (!said) { said = true; fprintf(stderr, "[sycl] GGML_SYCL_MMID_TOKENS_ONE: in use (first: %s %s tokens=%lld reorder %d)\n", dst->name, ggml_type_name(src0->type), (long long) ne12, (int) use_reorder); }
         const int    its = (int) (ids->nb[1] / sizeof(int32_t));
         const size_t yts = (size_t) ne11 * bytes_per_qrow;
         if (use_reorder) {
@@ -7135,15 +7102,6 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
         static const int64_t fused_tokens = [] { const char * e = getenv("GGML_SYCL_MMID_FUSED_TOKENS"); return (int64_t) (e ? atoi(e) : 0); }();
         if (ne12 <= fused_tokens) {
             const bool ok = ggml_sycl_mul_mat_id_mmvq_fused_tokens(ctx, src0, src1, ids, dst);
-            static int said = 0;
-            if (said < 6) {
-                said++;
-                fprintf(stderr, "[sycl] MMID_FUSED_TOKENS: %s %s src0=%s[%lld,%lld,%lld] src1=[%lld,%lld,%lld,%lld] ids=%s[%lld,%lld,%lld] dst=[%lld,%lld,%lld] contig %d%d%d\n",
-                        ok ? "used" : "NOT used", dst->name, ggml_type_name(src0->type), (long long) ne00, (long long) ne01, (long long) ne02,
-                        (long long) ne10, (long long) ne11, (long long) ne12, (long long) ne13, ggml_type_name(ids->type), (long long) ids->ne[0],
-                        (long long) ids->ne[1], (long long) ids->ne[2], (long long) ne0, (long long) ne1, (long long) ne2,
-                        (int) ggml_is_contiguous(src1), (int) ggml_is_contiguous(dst), (int) ggml_is_contiguous(ids));
-            }
             if (ok) {
                 return;
             }
@@ -9079,12 +9037,6 @@ static int ggml_sycl_moe_weighted_sum_fused(ggml_backend_sycl_context & ctx, ggm
     if (k != NE || last < 0) {
         return 0;
     }
-    static bool announced = false;
-    if (!announced) {
-        announced = true;
-        fprintf(stderr, "[sycl] GGML_SYCL_MOE_SUM: fused MoE weighted sum in use (first: %s, %lld experts, %lld x %lld)\n",
-                acc->name, (long long) NE, (long long) D, (long long) T);
-    }
     const char *  a   = (const char *) A->data;
     const char *  w   = (const char *) W->data;
     float *       out = (float *) acc->data;
@@ -9099,12 +9051,6 @@ static int ggml_sycl_moe_weighted_sum_fused(ggml_backend_sycl_context & ctx, ggm
         return ob < tb + ggml_nbytes(t) && tb < ob + obn;
     };
     const bool    alias = ovl(A) || ovl(W);
-    static bool   alias_announced = false;
-    if (alias && !alias_announced) {
-        alias_announced = true;
-        fprintf(stderr, "[sycl] GGML_SYCL_MOE_SUM: output overlaps its input (T=%lld): using a temporary buffer\n",
-                (long long) T);
-    }
     ggml_sycl_pool_alloc<float> tmp(ctx.pool());
     float *       dst = alias ? tmp.alloc(n) : out;
     const int     ne  = (int) NE;
@@ -9299,12 +9245,6 @@ static int ggml_sycl_ew_fused(ggml_backend_sycl_context & ctx, ggml_cgraph * cgr
                         const float p = xd[k] * g;
                         out[k]        = c_first ? cd[k] + p : p + cd[k];
                     });
-    static bool announced_b = false, announced_c = false;
-    bool & ann = sig ? announced_b : announced_c;
-    if (!ann) {
-        ann = true;
-        fprintf(stderr, "[sycl] GGML_SYCL_EW_FUSE: %s fused (first: %s)\n", sig ? "SIGMOID-MUL-ADD" : "MUL-ADD", add->name);
-    }
     return ja - i;
 }
 
