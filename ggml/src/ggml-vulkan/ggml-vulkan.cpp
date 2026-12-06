@@ -155,16 +155,6 @@ static vk_device_architecture get_device_architecture(const vk::PhysicalDevice& 
     return vk_device_architecture::OTHER;
 }
 
-// G11: the direct indexer kernel (lightning_indexer_direct.comp). GGML_VK_LID_DIRECT: unset = on for Intel and AMD,
-// 0 = off, n = on for any vendor with local size n
-static int ggml_vk_lid_direct_env() {
-    static const int v = [] { const char * e = getenv("GGML_VK_LID_DIRECT"); return e ? atoi(e) : -1; }();
-    return v;
-}
-static uint32_t ggml_vk_lid_direct() {
-    return ggml_vk_lid_direct_env() > 0 ? (uint32_t) ggml_vk_lid_direct_env() : 64u;
-}
-
 bool ggml_vk_lightning_indexer_k_type_supported(ggml_type type) {
     return std::find(lightning_indexer_k_types.begin(), lightning_indexer_k_types.end(), type) != lightning_indexer_k_types.end();
 }
@@ -4633,20 +4623,19 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
 
     ggml_vk_create_pipeline(device, device->pipeline_gated_linear_attn_f32, "gated_linear_attn_f32", gated_linear_attn_f32_len, gated_linear_attn_f32_data, "main", 6, sizeof(vk_op_gated_linear_attn_push_constants), {1, 1, 1}, {}, 1);
 
-    // 28 Oct 2026: skip key tiles the mask hides (other slots' cells); GGML_VK_LI_SKIP_MASKED=0 = off
-    const uint32_t li_skip_masked = [] { const char * e = getenv("GGML_VK_LI_SKIP_MASKED"); return e ? (uint32_t) atoi(e) : 1u; }();
+    // 28 Oct 2026: skip key tiles the mask hides (other slots' cells)
+    const uint32_t li_skip_masked = 1u;
     for (ggml_type k_type : lightning_indexer_k_types) {
         const std::string name = "lightning_indexer_" + std::string(ggml_type_name(k_type)) + "_k_f32";
         ggml_vk_create_pipeline(device, device->pipeline_lightning_indexer_f32[k_type], name.c_str(), lightning_indexer_f32_len, lightning_indexer_f32_data, "main", 5, sizeof(vk_op_lightning_indexer_push_constants), {1, 1, 1}, {(uint32_t)k_type, fa_block_bytes(k_type), li_skip_masked}, 1, true);
     }
-    if (ggml_vk_lid_direct_env() > 0 ||
-        (ggml_vk_lid_direct_env() < 0 && (device->vendor_id == VK_VENDOR_ID_INTEL || device->vendor_id == VK_VENDOR_ID_AMD))) {
+    // G11: the direct indexer kernel (lightning_indexer_direct.comp)
+    if (device->vendor_id == VK_VENDOR_ID_INTEL || device->vendor_id == VK_VENDOR_ID_AMD) {
         // key row as f32 on Intel (mode 6), as f16 on AMD (mode 4); one vec4 accumulator on both
-        const uint32_t lid_mode_env = [] { const char * e = getenv("GGML_VK_LID_DIRECT_MODE"); return e ? (uint32_t) atoi(e) : 0u; }();
-        const uint32_t lid_mode = lid_mode_env > 0 ? lid_mode_env : (device->vendor_id == VK_VENDOR_ID_INTEL ? 6u : 4u);
+        const uint32_t lid_mode = (device->vendor_id == VK_VENDOR_ID_INTEL ? 6u : 4u);
         for (ggml_type k_type : { GGML_TYPE_F32, GGML_TYPE_F16 }) {
             const std::string name = "lightning_indexer_direct_" + std::string(ggml_type_name(k_type)) + "_k_f32";
-            ggml_vk_create_pipeline(device, device->pipeline_lightning_indexer_direct_f32[k_type], name.c_str(), lightning_indexer_direct_f32_len, lightning_indexer_direct_f32_data, "main", 5, sizeof(vk_op_lightning_indexer_push_constants), {1, 1, 1}, {(uint32_t)(k_type == GGML_TYPE_F16 ? 1 : 0), li_skip_masked, lid_mode, ggml_vk_lid_direct()}, 1, true);
+            ggml_vk_create_pipeline(device, device->pipeline_lightning_indexer_direct_f32[k_type], name.c_str(), lightning_indexer_direct_f32_len, lightning_indexer_direct_f32_data, "main", 5, sizeof(vk_op_lightning_indexer_push_constants), {1, 1, 1}, {(uint32_t)(k_type == GGML_TYPE_F16 ? 1 : 0), li_skip_masked, lid_mode, 64u}, 1, true);
         }
     }
 
@@ -13135,7 +13124,7 @@ void ggml_vk_lightning_indexer(ggml_backend_vk_context * ctx, vk_context& subctx
     ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
 
     // one workgroup per tile of 64 keys and 8 tokens, see lightning_indexer.comp; the direct kernel: its local size in keys
-    const uint32_t n_tiles_kv = direct ? CEIL_DIV(n_kv, ggml_vk_lid_direct()) : CEIL_DIV(n_kv, 64);
+    const uint32_t n_tiles_kv = CEIL_DIV(n_kv, 64);
     const uint32_t n_tiles_t  = direct ? 1 : CEIL_DIV(n_tokens, 8);
 
     // q, w and dst are f32 and m is f16, so their strides are passed in elements;
