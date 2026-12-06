@@ -1663,9 +1663,12 @@ bool value_compare(const value & a, const value & b, value_compare_op op) {
                 throw std::runtime_error("Unsupported comparison operator for bool type");
             }
         }
-        // compare by type
-        if (a->type() != b->type()) {
-            return false;
+        // any other pair: equality follows the == and != operators, ordering is not defined
+        if (op == value_compare_op::eq) {
+            return *a == *b;
+        }
+        if (op == value_compare_op::ne) {
+            return !(*a == *b);
         }
         return false;
     };
