@@ -11064,8 +11064,6 @@ struct test_flash_attn_ext : public test_case {
     }
 
     double max_nmse_err() override {
-        // TBO_FA_NMSE=0 prints every case NMSE as a failure (5 Nov 2026, accuracy at depth)
-        { const char * e = getenv("TBO_FA_NMSE"); if (e) { return atof(e); } }
         return 5e-4;
     }
 
