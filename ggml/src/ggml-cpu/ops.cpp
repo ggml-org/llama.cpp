@@ -5997,7 +5997,8 @@ static void ggml_compute_forward_soft_max_f32(
                 ggml_fp16_t * mp_f16 = src1 ? (ggml_fp16_t *)((char *) src1->data + i11*nb11 + i12*nb12 + i13*nb13) : NULL;
                 float       * mp_f32 = src1 ? (float       *)((char *) src1->data + i11*nb11 + i12*nb12 + i13*nb13) : NULL;
 
-                // scale src0 and add the mask/ALiBi bias straight into dst, saving the per-thread workspace and one to two sweeps per row. The f32 paths use the same GGML_F32_VEC macros as ggml_vec_scale_f32, so every arch keeps hand-SIMD quality.
+                // scale src0 and add the mask/ALiBi bias straight into dst, saving the per-thread workspace and one to two sweeps per row.
+                // The f32 paths use the same GGML_F32_VEC macros as ggml_vec_scale_f32, so every arch keeps hand-SIMD quality.
                 if (mp_f32) {
                     if (use_f16) {
                         // f16 mask: f16->f32 blocks SIMD, keep scalar
