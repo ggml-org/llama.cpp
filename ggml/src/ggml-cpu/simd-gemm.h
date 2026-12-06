@@ -244,6 +244,189 @@ static void simd_gemm(
 #pragma GCC diagnostic pop
 #endif
 
+#elif defined(GGML_SIMD) && defined(__ARM_FEATURE_SVE)
+
+// SVE sizeless-vector GEMM microkernels: C[M x N] += A[M x K] * B[K x N]
+// Uses explicit register variables (sizeless svfloat32_t cannot be placed in C arrays)
+// and works across any SVE vector length (128/256/512-bit).
+static inline void sve_simd_gemm_ukernel_4x4(
+    float       * GGML_RESTRICT C,
+    const float * GGML_RESTRICT A,
+    const float * GGML_RESTRICT B,
+    int K, int N, int64_t vl)
+{
+    const svbool_t pg = svptrue_b32();
+    svfloat32_t c00 = svld1_f32(pg, C + 0 * N + 0 * vl);
+    svfloat32_t c01 = svld1_f32(pg, C + 0 * N + 1 * vl);
+    svfloat32_t c02 = svld1_f32(pg, C + 0 * N + 2 * vl);
+    svfloat32_t c03 = svld1_f32(pg, C + 0 * N + 3 * vl);
+
+    svfloat32_t c10 = svld1_f32(pg, C + 1 * N + 0 * vl);
+    svfloat32_t c11 = svld1_f32(pg, C + 1 * N + 1 * vl);
+    svfloat32_t c12 = svld1_f32(pg, C + 1 * N + 2 * vl);
+    svfloat32_t c13 = svld1_f32(pg, C + 1 * N + 3 * vl);
+
+    svfloat32_t c20 = svld1_f32(pg, C + 2 * N + 0 * vl);
+    svfloat32_t c21 = svld1_f32(pg, C + 2 * N + 1 * vl);
+    svfloat32_t c22 = svld1_f32(pg, C + 2 * N + 2 * vl);
+    svfloat32_t c23 = svld1_f32(pg, C + 2 * N + 3 * vl);
+
+    svfloat32_t c30 = svld1_f32(pg, C + 3 * N + 0 * vl);
+    svfloat32_t c31 = svld1_f32(pg, C + 3 * N + 1 * vl);
+    svfloat32_t c32 = svld1_f32(pg, C + 3 * N + 2 * vl);
+    svfloat32_t c33 = svld1_f32(pg, C + 3 * N + 3 * vl);
+
+    for (int64_t kk = 0; kk < K; kk++) {
+        const float * bk = B + kk * N;
+        const svfloat32_t b0 = svld1_f32(pg, bk + 0 * vl);
+        const svfloat32_t b1 = svld1_f32(pg, bk + 1 * vl);
+        const svfloat32_t b2 = svld1_f32(pg, bk + 2 * vl);
+        const svfloat32_t b3 = svld1_f32(pg, bk + 3 * vl);
+
+        const svfloat32_t a0 = svdup_n_f32(A[0 * K + kk]);
+        c00 = svmla_f32_x(pg, c00, b0, a0);
+        c01 = svmla_f32_x(pg, c01, b1, a0);
+        c02 = svmla_f32_x(pg, c02, b2, a0);
+        c03 = svmla_f32_x(pg, c03, b3, a0);
+
+        const svfloat32_t a1 = svdup_n_f32(A[1 * K + kk]);
+        c10 = svmla_f32_x(pg, c10, b0, a1);
+        c11 = svmla_f32_x(pg, c11, b1, a1);
+        c12 = svmla_f32_x(pg, c12, b2, a1);
+        c13 = svmla_f32_x(pg, c13, b3, a1);
+
+        const svfloat32_t a2 = svdup_n_f32(A[2 * K + kk]);
+        c20 = svmla_f32_x(pg, c20, b0, a2);
+        c21 = svmla_f32_x(pg, c21, b1, a2);
+        c22 = svmla_f32_x(pg, c22, b2, a2);
+        c23 = svmla_f32_x(pg, c23, b3, a2);
+
+        const svfloat32_t a3 = svdup_n_f32(A[3 * K + kk]);
+        c30 = svmla_f32_x(pg, c30, b0, a3);
+        c31 = svmla_f32_x(pg, c31, b1, a3);
+        c32 = svmla_f32_x(pg, c32, b2, a3);
+        c33 = svmla_f32_x(pg, c33, b3, a3);
+    }
+
+    svst1_f32(pg, C + 0 * N + 0 * vl, c00);
+    svst1_f32(pg, C + 0 * N + 1 * vl, c01);
+    svst1_f32(pg, C + 0 * N + 2 * vl, c02);
+    svst1_f32(pg, C + 0 * N + 3 * vl, c03);
+
+    svst1_f32(pg, C + 1 * N + 0 * vl, c10);
+    svst1_f32(pg, C + 1 * N + 1 * vl, c11);
+    svst1_f32(pg, C + 1 * N + 2 * vl, c12);
+    svst1_f32(pg, C + 1 * N + 3 * vl, c13);
+
+    svst1_f32(pg, C + 2 * N + 0 * vl, c20);
+    svst1_f32(pg, C + 2 * N + 1 * vl, c21);
+    svst1_f32(pg, C + 2 * N + 2 * vl, c22);
+    svst1_f32(pg, C + 2 * N + 3 * vl, c23);
+
+    svst1_f32(pg, C + 3 * N + 0 * vl, c30);
+    svst1_f32(pg, C + 3 * N + 1 * vl, c31);
+    svst1_f32(pg, C + 3 * N + 2 * vl, c32);
+    svst1_f32(pg, C + 3 * N + 3 * vl, c33);
+}
+
+static inline void sve_simd_gemm_ukernel_4x1(
+    float       * GGML_RESTRICT C,
+    const float * GGML_RESTRICT A,
+    const float * GGML_RESTRICT B,
+    int K, int N, svbool_t pg)
+{
+    svfloat32_t c0 = svld1_f32(pg, C + 0 * N);
+    svfloat32_t c1 = svld1_f32(pg, C + 1 * N);
+    svfloat32_t c2 = svld1_f32(pg, C + 2 * N);
+    svfloat32_t c3 = svld1_f32(pg, C + 3 * N);
+
+    for (int64_t kk = 0; kk < K; kk++) {
+        const svfloat32_t b0 = svld1_f32(pg, B + kk * N);
+        c0 = svmla_f32_x(pg, c0, b0, svdup_n_f32(A[0 * K + kk]));
+        c1 = svmla_f32_x(pg, c1, b0, svdup_n_f32(A[1 * K + kk]));
+        c2 = svmla_f32_x(pg, c2, b0, svdup_n_f32(A[2 * K + kk]));
+        c3 = svmla_f32_x(pg, c3, b0, svdup_n_f32(A[3 * K + kk]));
+    }
+
+    svst1_f32(pg, C + 0 * N, c0);
+    svst1_f32(pg, C + 1 * N, c1);
+    svst1_f32(pg, C + 2 * N, c2);
+    svst1_f32(pg, C + 3 * N, c3);
+}
+
+static inline void sve_simd_gemm_ukernel_1x4(
+    float       * GGML_RESTRICT C,
+    const float * GGML_RESTRICT A,
+    const float * GGML_RESTRICT B,
+    int K, int N, int64_t vl)
+{
+    const svbool_t pg = svptrue_b32();
+    svfloat32_t c0 = svld1_f32(pg, C + 0 * vl);
+    svfloat32_t c1 = svld1_f32(pg, C + 1 * vl);
+    svfloat32_t c2 = svld1_f32(pg, C + 2 * vl);
+    svfloat32_t c3 = svld1_f32(pg, C + 3 * vl);
+
+    for (int64_t kk = 0; kk < K; kk++) {
+        const float * bk = B + kk * N;
+        const svfloat32_t a0 = svdup_n_f32(A[kk]);
+        c0 = svmla_f32_x(pg, c0, svld1_f32(pg, bk + 0 * vl), a0);
+        c1 = svmla_f32_x(pg, c1, svld1_f32(pg, bk + 1 * vl), a0);
+        c2 = svmla_f32_x(pg, c2, svld1_f32(pg, bk + 2 * vl), a0);
+        c3 = svmla_f32_x(pg, c3, svld1_f32(pg, bk + 3 * vl), a0);
+    }
+
+    svst1_f32(pg, C + 0 * vl, c0);
+    svst1_f32(pg, C + 1 * vl, c1);
+    svst1_f32(pg, C + 2 * vl, c2);
+    svst1_f32(pg, C + 3 * vl, c3);
+}
+
+static inline void sve_simd_gemm_ukernel_1x1(
+    float       * GGML_RESTRICT C,
+    const float * GGML_RESTRICT A,
+    const float * GGML_RESTRICT B,
+    int K, int N, svbool_t pg)
+{
+    svfloat32_t c0 = svld1_f32(pg, C);
+    for (int64_t kk = 0; kk < K; kk++) {
+        const svfloat32_t b0 = svld1_f32(pg, B + kk * N);
+        c0 = svmla_f32_x(pg, c0, b0, svdup_n_f32(A[kk]));
+    }
+    svst1_f32(pg, C, c0);
+}
+
+static void simd_gemm(
+    float       * GGML_RESTRICT C,
+    const float * GGML_RESTRICT A,
+    const float * GGML_RESTRICT B,
+    int M, int K, int N)
+{
+    const int64_t vl = (int64_t)svcntw();
+    int64_t ii = 0;
+    for (; ii + 4 <= M; ii += 4) {
+        int64_t jj = 0;
+        for (; jj + 4 * vl <= N; jj += 4 * vl) {
+            sve_simd_gemm_ukernel_4x4(C + jj, A, B + jj, K, N, vl);
+        }
+        for (; jj < N; jj += vl) {
+            sve_simd_gemm_ukernel_4x1(C + jj, A, B + jj, K, N, svwhilelt_b32(jj, (int64_t)N));
+        }
+        A += 4 * K;
+        C += 4 * N;
+    }
+    for (; ii < M; ii++) {
+        int64_t jj = 0;
+        for (; jj + 4 * vl <= N; jj += 4 * vl) {
+            sve_simd_gemm_ukernel_1x4(C + jj, A, B + jj, K, N, vl);
+        }
+        for (; jj < N; jj += vl) {
+            sve_simd_gemm_ukernel_1x1(C + jj, A, B + jj, K, N, svwhilelt_b32(jj, (int64_t)N));
+        }
+        A += K;
+        C += N;
+    }
+}
+
 #else // scalar path
 
 static void simd_gemm(
