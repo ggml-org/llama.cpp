@@ -460,6 +460,7 @@ struct common_sampler * common_sampler_init(
         params.backend_sampling = false;
     } else if (grmr && params.backend_sampling) {
         samplers.insert(samplers.begin(), grmr_clone = llama_sampler_clone(grmr));
+        LOG_INF("%s: grammar sampling on device (LLAMA_GRAMMAR_DEVICE): vocab=%d\n", __func__, llama_vocab_n_tokens(vocab));
     }
 
     for (auto * smpl : samplers) {

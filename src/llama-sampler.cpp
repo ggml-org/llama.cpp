@@ -3247,6 +3247,13 @@ static void llama_sampler_grammar_backend_set_input(struct llama_sampler * smpl)
     auto * sctx = (llama_sampler_grammar *) smpl->ctx;
 
     if (!sctx->grammar || sctx->vocab == nullptr || sctx->rows.empty()) {
+        // correctness trap: no mask is applied at all - say so once instead of staying silent
+        static bool warned = false;
+        if (!warned) {
+            warned = true;
+            LLAMA_LOG_WARN("grammar_device: set_input skipped (grammar=%s vocab=%s n_rows=%zu) - no device mask applied\n",
+                          sctx->grammar ? "yes" : "no", sctx->vocab ? "yes" : "no", sctx->rows.size());
+        }
         return;
     }
 
@@ -3259,22 +3266,41 @@ static void llama_sampler_grammar_backend_set_input(struct llama_sampler * smpl)
 
     const size_t n_masks = sctx->row_masks.size();
 
-    // debug: LLAMA_GRAMMAR_DEBUG=1 prints what each row allows (word count + first ids)
+    // debug: LLAMA_GRAMMAR_DEBUG=1 prints per row: how many tokens the grammar allows,
+    // a fingerprint of the full mask (FNV-1a over the bitmap words) and the ids of the
+    // first few allowed tokens. identical n_allowed+hash on every step = frozen mask
     static const bool dbg = [] {
         const char * env = ::getenv("LLAMA_GRAMMAR_DEBUG");
         return env && *env && strcmp(env, "0") != 0;
     }();
     if (dbg) {
+        std::string s;
         for (size_t k = 0; k < sctx->rows.size(); ++k) {
             const auto & words = sctx->row_masks[(k < n_masks) ? k : 0];
-            char buf[128] = "";
-            char * p = buf;
-            const size_t n = std::min<size_t>(words.size(), 6);
-            for (size_t j = 0; j < n; ++j) {
-                p += snprintf(p, buf + sizeof(buf) - p, "%s%u", j ? " " : "", words[j]);
+            uint64_t h = 1469598103934665603ull; // FNV-1a
+            for (uint32_t word : words) {
+                h = (h ^ word) * 1099511628211ull;
             }
-            LLAMA_LOG_INFO("%s: row %zu: allowed=%zu first=[%s]\n", __func__, k, words.size(), buf);
+            size_t n_allowed = 0;
+            size_t n_first = 0;
+            std::string first;
+            for (size_t w_i = 0; w_i < words.size(); ++w_i) {
+                for (int b = 0; b < 32; ++b) {
+                    if (words[w_i] & (1u << b)) {
+                        ++n_allowed;
+                        if (n_first < 6) {
+                            if (n_first++) {
+                                first += " ";
+                            }
+                            first += std::to_string(w_i * 32 + b);
+                        }
+                    }
+                }
+            }
+            s += "row " + std::to_string(k) + ": n_allowed=" + std::to_string(n_allowed)
+               + " hash=" + std::to_string(h) + " first=[" + first + "] ";
         }
+        LLAMA_LOG_INFO("grammar_device: %s\n", s.c_str());
     }
     for (size_t k = 0; k < sctx->rows.size(); ++k) {
         const auto & words = sctx->row_masks[(k < n_masks) ? k : 0];
