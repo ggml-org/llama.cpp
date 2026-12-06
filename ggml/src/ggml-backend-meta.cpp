@@ -2297,7 +2297,8 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
 
         {
             // For MoE models it may make sense to delay the AllReduce in order to reduce I/O:
-            auto get_i_delayed_branch = [&](const int i) -> int {
+            // i_sum: set to the index of the expert sum if the AllReduce is delayed past a projection of the sum
+            auto get_i_delayed_branch = [&](const int i, int * i_sum = nullptr) -> int {
                 int id = i; // i_delayed
                 int idr = i; // i_delayed return, last safe return value
 
@@ -2414,6 +2415,9 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
                         }
                         if (next->op == GGML_OP_MUL_MAT && next->src[1] == sum &&
                                 ggml_backend_meta_get_split_state(next->src[0], false).axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED) {
+                            if (i_sum != nullptr) {
+                                *i_sum = id;
+                            }
                             id = ic;
                             break;
                         }
@@ -2434,21 +2438,25 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
 
             // AllReduce(a) + AllReduce(b) == AllReduce(a + b) for independent partial branches.
             auto get_i_delayed = [&](const int i) -> int {
-                const int i_delayed = get_i_delayed_branch(i);
+                int i_sum = -1;
+                const int i_delayed = get_i_delayed_branch(i, &i_sum);
                 ggml_tensor * node = cgraph->nodes[i_delayed];
 
+                // past a projection the AllReduce is only worth it if it is shared with another branch, it is larger than on the sum
+                const int i_unshared = i_sum >= 0 ? i_sum : i_delayed;
+
                 if (ggml_node_get_use_count(cgraph, i_delayed) != 1) {
-                    return i_delayed;
+                    return i_unshared;
                 }
 
                 for (int id = i_delayed + 1; id < cgraph->n_nodes; id++) {
                     ggml_tensor * next = cgraph->nodes[id];
                     if (next->view_src == node) {
-                        return i_delayed;
+                        return i_unshared;
                     }
                     for (int s = 0; s < GGML_MAX_SRC; s++) {
                         if (next->src[s] == node) {
-                            return i_delayed;
+                            return i_unshared;
                         }
                     }
 
@@ -2463,7 +2471,7 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
                     const int i_other_delayed = get_i_delayed_branch(i_other);
                     ggml_tensor * other = cgraph->nodes[i_other_delayed];
                     if (ggml_node_get_use_count(cgraph, i_other_delayed) != 1 || i_other_delayed + 1 >= cgraph->n_nodes) {
-                        return i_delayed;
+                        return i_unshared;
                     }
 
                     ggml_tensor * sum = cgraph->nodes[i_other_delayed + 1];
@@ -2472,7 +2480,7 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
                             !((sum->src[0] == node && sum->src[1] == other) ||
                               (sum->src[0] == other && sum->src[1] == node)) ||
                             ggml_backend_meta_get_split_state(sum, false).axis != GGML_BACKEND_SPLIT_AXIS_MIRRORED) {
-                        return i_delayed;
+                        return i_unshared;
                     }
 
                     for (size_t j = 0; j < n_backends; j++) {
@@ -2480,12 +2488,12 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
                         const bool compute       = bcj.nodes[i]->flags       & GGML_TENSOR_FLAG_COMPUTE;
                         const bool compute_other = bcj.nodes[i_other]->flags & GGML_TENSOR_FLAG_COMPUTE;
                         if (compute != compute_other) {
-                            return i_delayed;
+                            return i_unshared;
                         }
                     }
                     return i_other_delayed + 1;
                 }
-                return i_delayed;
+                return i_unshared;
             };
 
             int i_start = 0;
@@ -2504,6 +2512,10 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
                 }
 
                 const int i_delayed = get_i_delayed(i);
+                if (split_state.axis == GGML_BACKEND_SPLIT_AXIS_PARTIAL) {
+                    // the AllReduce runs on the last node of the subgraph, which can be larger than the PARTIAL node
+                    max_tmp_size = std::max(max_tmp_size, ggml_nbytes(cgraph->nodes[i_delayed]));
+                }
 
                 // If we can delay the AllReduce we need to consider the interaction with zero-sized tensor slices.
                 // A backend with such a slice would normally have valid data after participating in the AllReduce with a node that has
