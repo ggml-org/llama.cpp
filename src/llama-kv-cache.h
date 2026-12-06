@@ -249,9 +249,6 @@ public:
 
     void set_input_attn_mask (const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn) const;
 
-    // arc/prompt-attn: leading cells [0, n) of stream 0 that every token of the ubatch sees (non-empty, in each of the
-    // ubatch's sequences, at a position before that sequence's first token in the ubatch); 0 when not applicable
-    uint32_t get_mask_visible_prefix(const llama_ubatch & ubatch, uint32_t n_kv) const;
     uint32_t get_mask_uniform_prefix(const llama_ubatch & ubatch, uint32_t n_kv, uint32_t limit, ggml_fp16_t * row, bool * all_visible) const;
     void set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch * ubatch) const;
 
@@ -433,9 +430,6 @@ public:
 
     uint32_t get_n_kv() const;
     uint32_t get_n_kv_rows() const;
-
-    // arc/prompt-attn: number of leading cells visible to every token of the ubatch (LLAMA_KQ_MASK_TAIL)
-    uint32_t get_mask_visible_prefix(const llama_ubatch & ubatch) const;
 
     // arc/prompt-attn: leading cells whose mask value is the same for every token of the ubatch (visible or hidden);
     // optionally writes that value per cell to row (up to limit cells) and whether all of them are visible

@@ -110,7 +110,7 @@ static bool can_reuse_attn_mask(
 // KQ mask over the cell lists of kv_rows, or over the whole cache if kv_rows is not used
 // arc/prompt-attn: LLAMA_KQ_MASK_TAIL=1 (off by default). For a prompt-size ubatch (>= LLAMA_KQ_MASK_TAIL_MIN_TOKENS,
 // 256) with flash attention, causal, one KV stream: the first mask column not visible to every token of the ubatch,
-// from the cells (llama_kv_cache::get_mask_visible_prefix), rounded down to 256; 0 = keep the full mask.
+// from the cells (get_mask_uniform_prefix), rounded down to 256; 0 = keep the full mask.
 static uint32_t llama_kq_mask_tail_col0(const llama_kv_cache_context * mctx, const llama_ubatch & ubatch, const llama_cparams & cparams,
                                         bool * all_visible) {
     static const int on      = [] { const char * e = getenv("LLAMA_KQ_MASK_TAIL"); return e ? atoi(e) : 0; }();

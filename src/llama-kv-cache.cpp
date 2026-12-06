@@ -3250,10 +3250,6 @@ uint32_t llama_kv_cache_context::get_n_kv_rows() const {
     return n_kv_rows;
 }
 
-uint32_t llama_kv_cache_context::get_mask_visible_prefix(const llama_ubatch & ubatch) const {
-    return kv->get_mask_visible_prefix(ubatch, n_kv);
-}
-
 uint32_t llama_kv_cache_context::get_mask_uniform_prefix(const llama_ubatch & ubatch, uint32_t limit, ggml_fp16_t * row, bool * all_visible) const {
     return kv->get_mask_uniform_prefix(ubatch, n_kv, limit, row, all_visible);
 }
@@ -3312,42 +3308,6 @@ uint32_t llama_kv_cache::get_mask_uniform_prefix(const llama_ubatch & ubatch, ui
         }
         if (all_visible && v != 1) {
             *all_visible = false;
-        }
-    }
-    return j;
-}
-
-uint32_t llama_kv_cache::get_mask_visible_prefix(const llama_ubatch & ubatch, uint32_t n_kv) const {
-    if (n_stream != 1 || swa_type != LLAMA_SWA_TYPE_NONE || hparams.use_alibi || ubatch.n_tokens == 0) {
-        return 0;
-    }
-    llama_pos pmin[LLAMA_MAX_SEQ];
-    std::fill(pmin, pmin + LLAMA_MAX_SEQ, INT32_MAX);
-    std::vector<llama_seq_id> seqs;
-    for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
-        const llama_seq_id s = ubatch.seq_id[i][0];
-        if (pmin[s] == INT32_MAX) {
-            seqs.push_back(s);
-        }
-        pmin[s] = std::min(pmin[s], ubatch.pos[i]);
-    }
-    const auto & cells = v_cells[0];
-    const uint32_t n = std::min<uint32_t>(n_kv, cells.size());
-    uint32_t j = 0;
-    for (; j < n; ++j) {
-        if (cells.is_empty(j)) {
-            break;
-        }
-        const llama_pos p0 = cells.pos_get(j);
-        bool ok = true;
-        for (const llama_seq_id s : seqs) {
-            if (!cells.seq_has(j, s) || p0 >= pmin[s]) {
-                ok = false;
-                break;
-            }
-        }
-        if (!ok) {
-            break;
         }
     }
     return j;
