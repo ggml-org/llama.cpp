@@ -1547,20 +1547,7 @@ __dpct_inline__ static float q4k_v2_dot(const q4k_v2_unit & u, const int * a, co
            u.dmin * (d8_lo * u.m_lo * (float) s_lo + d8_hi * u.m_hi * (float) s_hi);
 }
 
-// as q4k_v2_dot, with the activation block sums given as floats (d8 * sum of the block)
-__dpct_inline__ static float q4k_v2_dot_presum(const q4k_v2_unit & u, const int * a, const float fs_lo, const float fs_hi,
-                                               const float d8_lo, const float d8_hi) {
-    int dlo = 0, dhi = 0;
-#pragma unroll
-    for (int t = 0; t < 8; ++t) {
-        dlo = ggml_sycl_dp4a(u.q[t] & 0x0F0F0F0F, a[t], dlo);
-        dhi = ggml_sycl_dp4a((u.q[t] >> 4) & 0x0F0F0F0F, a[8 + t], dhi);
-    }
-    return u.d * (d8_lo * u.sc_lo * (float) dlo + d8_hi * u.sc_hi * (float) dhi) -
-           u.dmin * (u.m_lo * fs_lo + u.m_hi * fs_hi);
-}
-
-template <int ncols_dst, bool glu, bool presum>
+template <int ncols_dst, bool glu>
 static void mul_mat_vec_q4_k_v2(const void * __restrict__ vx, const void * __restrict__ vgate,
                                 const void * __restrict__ vy, float * __restrict__ dst, const int ncols,
                                 const int nrows, const int stride_col_y_bytes, const int stride_col_dst,
@@ -1608,25 +1595,15 @@ static void mul_mat_vec_q4_k_v2(const void * __restrict__ vx, const void * __res
             const sycl::half2 * ds = (const sycl::half2 *) (yc + ncols) + k0 / QK8_1;
             const float d8_lo = (float) ds[0][0];
             const float d8_hi = (float) ds[1][0];
-            if constexpr (presum) {
-                // the q8_1 header holds the block's float sum next to d
-                const float fs_lo = (float) ds[0][1];
-                const float fs_hi = (float) ds[1][1];
-                acc[c] += q4k_v2_dot_presum(wu, a, fs_lo, fs_hi, d8_lo, d8_hi);
-                if constexpr (glu) {
-                    accg[c] += q4k_v2_dot_presum(wg, a, fs_lo, fs_hi, d8_lo, d8_hi);
-                }
-            } else {
-                int s_lo = 0, s_hi = 0;
+            int s_lo = 0, s_hi = 0;
 #pragma unroll
-                for (int t = 0; t < 8; ++t) {
-                    s_lo = ggml_sycl_dp4a(0x01010101, a[t], s_lo);
-                    s_hi = ggml_sycl_dp4a(0x01010101, a[8 + t], s_hi);
-                }
-                acc[c] += q4k_v2_dot(wu, a, s_lo, s_hi, d8_lo, d8_hi);
-                if constexpr (glu) {
-                    accg[c] += q4k_v2_dot(wg, a, s_lo, s_hi, d8_lo, d8_hi);
-                }
+            for (int t = 0; t < 8; ++t) {
+                s_lo = ggml_sycl_dp4a(0x01010101, a[t], s_lo);
+                s_hi = ggml_sycl_dp4a(0x01010101, a[8 + t], s_hi);
+            }
+            acc[c] += q4k_v2_dot(wu, a, s_lo, s_hi, d8_lo, d8_hi);
+            if constexpr (glu) {
+                accg[c] += q4k_v2_dot(wg, a, s_lo, s_hi, d8_lo, d8_hi);
             }
         }
     }
@@ -1653,23 +1630,11 @@ static void launch_mul_mat_vec_q4_k_v2(const void * vx, const void * vgate, cons
     const int            block_num_y   = ceil_div(nrows, (int) num_subgroups);
     const sycl::range<3> block_nums(1, 1, block_num_y);
     const sycl::range<3> block_dims(1, 1, num_subgroups * WARP_SIZE);
-    // GGML_SYCL_Q4K_V2_PRESUM=N: from N columns on (1 = always); 0 / unset = off
-    static const int presum_min = [] { const char * e = getenv("GGML_SYCL_Q4K_V2_PRESUM"); return e ? atoi(e) : 0; }();
-    if (presum_min > 0 && ncols_dst >= presum_min) {
-        stream->submit([&](sycl::handler & cgh) {
-            cgh.parallel_for(sycl::nd_range<3>(block_nums * block_dims, block_dims),
-                             [=](sycl::nd_item<3> nd_item) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
-                                 mul_mat_vec_q4_k_v2<ncols_dst, glu, true>(vx, vgate, vy, dst, ncols, nrows, stride_col_y_bytes,
-                                                                           stride_col_dst, glu_op, nd_item);
-                             });
-        });
-        return;
-    }
     stream->submit([&](sycl::handler & cgh) {
         cgh.parallel_for(sycl::nd_range<3>(block_nums * block_dims, block_dims),
                          [=](sycl::nd_item<3> nd_item) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
-                             mul_mat_vec_q4_k_v2<ncols_dst, glu, false>(vx, vgate, vy, dst, ncols, nrows, stride_col_y_bytes,
-                                                                        stride_col_dst, glu_op, nd_item);
+                             mul_mat_vec_q4_k_v2<ncols_dst, glu>(vx, vgate, vy, dst, ncols, nrows, stride_col_y_bytes,
+                                                                   stride_col_dst, glu_op, nd_item);
                          });
     });
 }
