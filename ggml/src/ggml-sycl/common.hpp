@@ -316,18 +316,6 @@ extern thread_local int g_sycl_current_device_id;
 
 int get_current_device_id();
 
-// fa27-up16 all-reduce mirror: if [dst, dst + nbytes) lies in a tensor announced for the next all-reduce, returns the
-// matching address in that card's pinned host slot (the kernel must then write its result to both) and counts the
-// bytes as mirrored; nullptr otherwise
-float * ggml_sycl_tp_mirror_take(const float * dst, size_t nbytes);
-// the op that computes `node` into dst_data opens the scope; take() only answers inside the scope of an announced node
-void ggml_sycl_tp_mirror_begin(const struct ggml_tensor * node, const void * dst_data);
-void ggml_sycl_tp_mirror_end();
-struct ggml_sycl_tp_mirror_scope {
-    ggml_sycl_tp_mirror_scope(const struct ggml_tensor * node, const void * dst_data) { ggml_sycl_tp_mirror_begin(node, dst_data); }
-    ~ggml_sycl_tp_mirror_scope() { ggml_sycl_tp_mirror_end(); }
-};
-
 inline int ggml_sycl_get_device() {
     return get_current_device_id();
 }

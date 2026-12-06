@@ -11606,54 +11606,6 @@ static bool ggml_sycl_comm_allreduce_hostev(ggml_backend_sycl_comm_context * com
 }
 
 
-// fa27-up16 all-reduce mirror registry: one entry per card, set by ggml_backend_sycl_comm_allreduce_prepare on the
-// main thread before a segment is submitted and cleared by the all-reduce. The MUL_MAT op that computes an announced
-// node opens a scope on its submission thread (ggml_sycl_tp_mirror_begin); inside it the kernels that can write a
-// second destination ask for it with ggml_sycl_tp_mirror_take. Matching is by node, not by address: the graph
-// allocator reuses addresses within a segment.
-struct ggml_sycl_tp_mirror_entry {
-    std::atomic<const ggml_tensor *> node{ nullptr };   // the announced tensor
-    size_t                           nbytes = 0;
-    uint8_t *                        host   = nullptr;  // this card's host slot
-    std::atomic<size_t>              done{ 0 };         // bytes the matmul kernels mirrored
-};
-static ggml_sycl_tp_mirror_entry g_sycl_tp_mirror[16];
-static std::atomic<int>          g_sycl_tp_mirror_n{ 0 };
-static thread_local struct {
-    ggml_sycl_tp_mirror_entry * e    = nullptr;
-    const uint8_t *             base = nullptr;
-} t_sycl_tp_mirror;
-
-void ggml_sycl_tp_mirror_begin(const struct ggml_tensor * node, const void * dst_data) {
-    t_sycl_tp_mirror.e = nullptr;
-    const int n = g_sycl_tp_mirror_n.load(std::memory_order_acquire);
-    for (int j = 0; j < n; ++j) {
-        if (g_sycl_tp_mirror[j].node.load(std::memory_order_acquire) == node) {
-            t_sycl_tp_mirror.e    = &g_sycl_tp_mirror[j];
-            t_sycl_tp_mirror.base = (const uint8_t *) dst_data;
-            return;
-        }
-    }
-}
-
-void ggml_sycl_tp_mirror_end() {
-    t_sycl_tp_mirror.e = nullptr;
-}
-
-float * ggml_sycl_tp_mirror_take(const float * dst, size_t nbytes) {
-    ggml_sycl_tp_mirror_entry * e = t_sycl_tp_mirror.e;
-    if (e == nullptr) {
-        return nullptr;
-    }
-    const uint8_t * b = t_sycl_tp_mirror.base;
-    const uint8_t * d = (const uint8_t *) dst;
-    if (d < b || d + nbytes > b + e->nbytes) {
-        return nullptr;
-    }
-    e->done.fetch_add(nbytes, std::memory_order_relaxed);
-    return (float *) (e->host + (d - b));
-}
-
 // v11 small all-reduce: device -> host slot copies (no deps), host waits, add kernels read host slots (no deps)
 static bool ggml_sycl_comm_native_init(ggml_backend_sycl_comm_context * comm) {
     const size_t n = comm->backends.size();

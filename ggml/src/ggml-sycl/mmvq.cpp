@@ -1674,7 +1674,7 @@ int ggml_sycl_mmvq_max_cols(enum ggml_type type) {
 
 template <int ncols_dst, bool split>
 static void mul_mat_vec_q4_k_v3(const void * __restrict__ vx, const void * __restrict__ vy, float * __restrict__ dst,
-                                float * __restrict__ dst2, const int ncols, const int nrows,
+                                const int ncols, const int nrows,
                                 const int stride_col_y_bytes, const int stride_col_dst, const int nparts, float * lm,
                                 const sycl::nd_item<3> & nd_item) {
     const auto sg   = nd_item.get_sub_group();
@@ -1774,9 +1774,6 @@ static void mul_mat_vec_q4_k_v3(const void * __restrict__ vx, const void * __res
                     sum += lm[(p * WARP_SIZE + lane) * ncols_dst + c];
                 }
                 dst[(size_t) c * stride_col_dst + row] = sum;
-                if (dst2) {
-                    dst2[(size_t) c * stride_col_dst + row] = sum;
-                }
             }
         }
     } else {
@@ -1784,9 +1781,6 @@ static void mul_mat_vec_q4_k_v3(const void * __restrict__ vx, const void * __res
 #pragma unroll
             for (int c = 0; c < ncols_dst; ++c) {
                 dst[(size_t) c * stride_col_dst + row] = acc[c];
-                if (dst2) {
-                    dst2[(size_t) c * stride_col_dst + row] = acc[c];
-                }
             }
         }
     }
@@ -1796,8 +1790,6 @@ template <int ncols_dst>
 static void launch_mul_mat_vec_q4_k_v3(const void * vx, const void * vy, float * dst, const int ncols, const int nrows,
                                        const int stride_col_y_bytes, const int stride_col_dst, dpct::queue_ptr stream) {
     GGML_ASSERT(ncols % QK_K == 0);
-    // all-reduce mirror: this pass's columns also go to the card's host slot (columns are contiguous in dst)
-    float * dst2 = stride_col_dst == nrows ? ggml_sycl_tp_mirror_take(dst, (size_t) ncols_dst * nrows * sizeof(float)) : nullptr;
     // sub-groups per 16 rows, each on 1/P of the weight columns (1, 2, 4, 8 or 16; default 8,
     // the best or near it on every 27B shape; 1 = no split, 3-7x slower on matrices with few rows)
     constexpr int parts_max = 8;
@@ -1813,7 +1805,7 @@ static void launch_mul_mat_vec_q4_k_v3(const void * vx, const void * vy, float *
     if (nparts == 1) {
         stream->submit([&](sycl::handler & cgh) {
             auto k = [=](sycl::nd_item<3> nd_item) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
-                mul_mat_vec_q4_k_v3<ncols_dst, false>(vx, vy, dst, dst2, ncols, nrows, stride_col_y_bytes, stride_col_dst,
+                mul_mat_vec_q4_k_v3<ncols_dst, false>(vx, vy, dst, ncols, nrows, stride_col_y_bytes, stride_col_dst,
                                                       1, nullptr, nd_item);
             };
             cgh.parallel_for(sycl::nd_range<3>(block_nums * block_dims, block_dims), props256, k);
@@ -1823,7 +1815,7 @@ static void launch_mul_mat_vec_q4_k_v3(const void * vx, const void * vy, float *
     stream->submit([&](sycl::handler & cgh) {
         sycl::local_accessor<float, 1> lm(sycl::range<1>((size_t) nparts * WARP_SIZE * ncols_dst), cgh);
         auto k = [=](sycl::nd_item<3> nd_item) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
-            mul_mat_vec_q4_k_v3<ncols_dst, true>(vx, vy, dst, dst2, ncols, nrows, stride_col_y_bytes, stride_col_dst,
+            mul_mat_vec_q4_k_v3<ncols_dst, true>(vx, vy, dst, ncols, nrows, stride_col_y_bytes, stride_col_dst,
                                                  nparts, &lm[0], nd_item);
         };
         cgh.parallel_for(sycl::nd_range<3>(block_nums * block_dims, block_dims), props256, k);
@@ -2176,7 +2168,7 @@ static int ggml_sycl_q6k_v3() {
 
 template <int ncols_dst, bool split>
 static void mul_mat_vec_q6_k_v3(const void * __restrict__ vx, const void * __restrict__ vy, float * __restrict__ dst,
-                                float * __restrict__ dst2, const int ncols, const int nrows,
+                                const int ncols, const int nrows,
                                 const int stride_col_y_bytes, const int stride_col_dst, const int nparts, float * lm,
                                 const sycl::nd_item<3> & nd_item) {
     const auto sg   = nd_item.get_sub_group();
@@ -2270,9 +2262,6 @@ static void mul_mat_vec_q6_k_v3(const void * __restrict__ vx, const void * __res
                     sum += lm[(p * WARP_SIZE + lane) * ncols_dst + c];
                 }
                 dst[(size_t) c * stride_col_dst + row] = sum;
-                if (dst2) {
-                    dst2[(size_t) c * stride_col_dst + row] = sum;
-                }
             }
         }
     } else {
@@ -2280,9 +2269,6 @@ static void mul_mat_vec_q6_k_v3(const void * __restrict__ vx, const void * __res
 #pragma unroll
             for (int c = 0; c < ncols_dst; ++c) {
                 dst[(size_t) c * stride_col_dst + row] = acc[c];
-                if (dst2) {
-                    dst2[(size_t) c * stride_col_dst + row] = acc[c];
-                }
             }
         }
     }
@@ -2292,8 +2278,6 @@ template <int ncols_dst>
 static void launch_mul_mat_vec_q6_k_v3(const void * vx, const void * vy, float * dst, const int ncols, const int nrows,
                                        const int stride_col_y_bytes, const int stride_col_dst, dpct::queue_ptr stream) {
     GGML_ASSERT(ncols % QK_K == 0);
-    // all-reduce mirror: this pass's columns also go to the card's host slot (columns are contiguous in dst)
-    float * dst2 = stride_col_dst == nrows ? ggml_sycl_tp_mirror_take(dst, (size_t) ncols_dst * nrows * sizeof(float)) : nullptr;
     constexpr int parts_max = 8;
     const int blocks_per_row = ncols / QK_K;
     const int nsg            = ceil_div(nrows, (int) WARP_SIZE);
@@ -2307,7 +2291,7 @@ static void launch_mul_mat_vec_q6_k_v3(const void * vx, const void * vy, float *
     if (nparts == 1) {
         stream->submit([&](sycl::handler & cgh) {
             auto k = [=](sycl::nd_item<3> nd_item) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
-                mul_mat_vec_q6_k_v3<ncols_dst, false>(vx, vy, dst, dst2, ncols, nrows, stride_col_y_bytes, stride_col_dst,
+                mul_mat_vec_q6_k_v3<ncols_dst, false>(vx, vy, dst, ncols, nrows, stride_col_y_bytes, stride_col_dst,
                                                       1, nullptr, nd_item);
             };
             cgh.parallel_for(sycl::nd_range<3>(block_nums * block_dims, block_dims), props256, k);
@@ -2317,7 +2301,7 @@ static void launch_mul_mat_vec_q6_k_v3(const void * vx, const void * vy, float *
     stream->submit([&](sycl::handler & cgh) {
         sycl::local_accessor<float, 1> lm(sycl::range<1>((size_t) nparts * WARP_SIZE * ncols_dst), cgh);
         auto k = [=](sycl::nd_item<3> nd_item) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
-            mul_mat_vec_q6_k_v3<ncols_dst, true>(vx, vy, dst, dst2, ncols, nrows, stride_col_y_bytes, stride_col_dst,
+            mul_mat_vec_q6_k_v3<ncols_dst, true>(vx, vy, dst, ncols, nrows, stride_col_y_bytes, stride_col_dst,
                                                  nparts, &lm[0], nd_item);
         };
         cgh.parallel_for(sycl::nd_range<3>(block_nums * block_dims, block_dims), props256, k);
@@ -2986,8 +2970,6 @@ void ggml_sycl_op_mul_mat_vec_q(ggml_backend_sycl_context & ctx, const ggml_tens
 
     const int64_t ne00     = src0->ne[0];
     const int64_t row_diff = row_high - row_low;
-    // fa27-up16: if dst is the node of an announced all-reduce, the wide kernels also write the card's host slot
-    ggml_sycl_tp_mirror_scope tp_mirror_scope(dst, dst_dd_i);
 
 #ifdef GGML_SYCL_MMVQ_HAS_XMX
     if (ggml_sycl_mul_mat_vec_q_xmx(ctx.device, src0, dst, src0_dd_i, src1_ddq_i, dst_dd_i, row_diff, src1_ncols,
