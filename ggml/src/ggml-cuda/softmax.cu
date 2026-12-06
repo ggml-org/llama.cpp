@@ -227,7 +227,7 @@ static __device__ void soft_max_f32_parallelize_cols_single_row(const float * __
             local_max     = fmaxf(local_max, local_vals[i]);
         }
 
-        local_max = block_reduce<block_reduce_method::MAX, 0, true>(local_max, shared_vals_max);
+        local_max = block_reduce<block_reduce_method::MAX, 8*WARP_SIZE, true>(local_max, shared_vals_max);
 
         if (tid == 0) {
             tmp_maxs[blockIdx.x] = local_max;
@@ -238,7 +238,7 @@ static __device__ void soft_max_f32_parallelize_cols_single_row(const float * __
         for (int i = tid; i < (int) gridDim.x; i += blockDim.x) {
             local_max = fmaxf(local_max, tmp_maxs[i]);
         }
-        local_max = block_reduce<block_reduce_method::MAX>(local_max, shared_vals_max);
+        local_max = block_reduce<block_reduce_method::MAX, 8*WARP_SIZE>(local_max, shared_vals_max);
 
         float tmp_expf = 0.0f;
 #pragma unroll
@@ -251,7 +251,7 @@ static __device__ void soft_max_f32_parallelize_cols_single_row(const float * __
             }
         }
 
-        tmp_expf = block_reduce<block_reduce_method::SUM, 0, true>(tmp_expf, shared_vals_sum);
+        tmp_expf = block_reduce<block_reduce_method::SUM, 8*WARP_SIZE, true>(tmp_expf, shared_vals_sum);
 
         if (tid == 0) {
             tmp_sums[blockIdx.x] = tmp_expf;
@@ -262,7 +262,7 @@ static __device__ void soft_max_f32_parallelize_cols_single_row(const float * __
         for (int i = tid; i < (int) gridDim.x; i += blockDim.x) {
             tmp_expf += tmp_sums[i];
         }
-        tmp_expf = block_reduce<block_reduce_method::SUM>(tmp_expf, shared_vals_sum);
+        tmp_expf = block_reduce<block_reduce_method::SUM, 8*WARP_SIZE>(tmp_expf, shared_vals_sum);
 
         const float inv_sum = 1.0f / tmp_expf;
 
@@ -293,7 +293,7 @@ static __device__ void soft_max_f32_parallelize_cols_single_row(const float * __
         }
 
         // Compute CTA-level max
-        local_max = block_reduce<block_reduce_method::MAX, 0, true>(local_max, shared_vals_max);
+        local_max = block_reduce<block_reduce_method::MAX, 8*WARP_SIZE, true>(local_max, shared_vals_max);
 
         // Store CTA-level max to GMEM
         if (tid == 0) {
@@ -306,7 +306,7 @@ static __device__ void soft_max_f32_parallelize_cols_single_row(const float * __
         for (int i = tid; i < (int) gridDim.x; i += blockDim.x) {
             local_max = fmaxf(local_max, tmp_maxs[i]);
         }
-        local_max = block_reduce<block_reduce_method::MAX>(local_max, shared_vals_max);
+        local_max = block_reduce<block_reduce_method::MAX, 8*WARP_SIZE>(local_max, shared_vals_max);
 
         // Compute softmax dividends, accumulate divisor
         float tmp_expf = 0.0f;
@@ -329,7 +329,7 @@ static __device__ void soft_max_f32_parallelize_cols_single_row(const float * __
         }
 
         // Reduce divisor within CTA
-        tmp_expf = block_reduce<block_reduce_method::SUM, 0, true>(tmp_expf, shared_vals_sum);
+        tmp_expf = block_reduce<block_reduce_method::SUM, 8*WARP_SIZE, true>(tmp_expf, shared_vals_sum);
 
         // Store CTA-level sum to GMEM
         if (tid == 0) {
@@ -342,7 +342,7 @@ static __device__ void soft_max_f32_parallelize_cols_single_row(const float * __
         for (int i = tid; i < (int) gridDim.x; i += blockDim.x) {
             tmp_expf += tmp_sums[i];
         }
-        tmp_expf = block_reduce<block_reduce_method::SUM>(tmp_expf, shared_vals_sum);
+        tmp_expf = block_reduce<block_reduce_method::SUM, 8*WARP_SIZE>(tmp_expf, shared_vals_sum);
 
         // Divide dividend by global sum + store data
         for (int col = col_start; col < p.ncols;) {
