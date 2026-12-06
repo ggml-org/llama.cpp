@@ -935,14 +935,16 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
         // for better performance it may make sense to round up blck_size to a higher power of 2 so that more efficient kernels can be used
         if (is_mamba2 && (tensor_name.find(".ssm_") != std::string::npos ||
                 std::regex_match(tensor_name, pattern_r_cache) || std::regex_match(tensor_name, pattern_s_cache))) {
-            // every tensor of the layer splits on the same group boundaries, sized so that ssm_out splits on whole blocks
+            // every tensor of the layer splits on the same group boundaries, sized so that ssm_out splits on whole blocks and the conv channels of a device are a multiple of 128 (CUDA ssm_conv)
             const ggml_tensor * ssm_out = ud->model->get_tensor(("blk." + std::to_string(il) + ".ssm_out.weight").c_str());
             GGML_ASSERT(ssm_out != nullptr);
             const int64_t d_state  = hparams.ssm_d_state;
             const int64_t group_ch = hparams.ssm_d_inner / hparams.ssm_n_group;
             const int64_t group_nh = hparams.ssm_dt_rank / hparams.ssm_n_group;
             const int64_t n_cols   = hparams.ssm_d_conv - 1;
-            const int64_t g        = std::lcm(group_ch, int64_t(ggml_blck_size(ssm_out->type))) / group_ch; // groups per unit
+            const int64_t g_blck   = std::lcm(group_ch, int64_t(ggml_blck_size(ssm_out->type))) / group_ch;
+            const int64_t g_conv   = 128 / std::gcd(int64_t(128), group_ch + 2*d_state);
+            const int64_t g        = std::lcm(g_blck, g_conv); // groups per unit
             if (std::regex_match(tensor_name, pattern_ssm_in)) {
                 GGML_ASSERT(segments.size() == 3);
                 return {g*group_ch, g*d_state, g*group_nh};
