@@ -1206,13 +1206,10 @@ llama_model_glm5_next::graph::build_dsa_layer(
     if (glm5n_sel_fa()) {
         // index-list selection: sel is [n_sel, n_tokens] I32, the live flags (0 / -inf) come from the kpool input
         fa_sel_idx  = sel;
-        // copied to a device tensor (GLM5N_SEL_LIVE_COPY, default on): the FA nodes run late in the graph, and reading the
+        // copied to a device tensor: the FA nodes run late in the graph, and reading the
         // host input there raced with the next ubatch writing it (index-list runs differed from themselves 7x more than dense)
-        static const bool live_copy = [] { const char * e = getenv("GLM5N_SEL_LIVE_COPY"); return !e || atoi(e) != 0; }();
         fa_sel_live = ggml_reshape_2d(ctx0, inp_kpool->sel_mask, inp_kpool->sel_mask->ne[0], n_tokens);
-        if (live_copy) {
-            fa_sel_live = ggml_cont(ctx0, ggml_scale(ctx0, fa_sel_live, 1.0f));
-        }
+        fa_sel_live = ggml_cont(ctx0, ggml_scale(ctx0, fa_sel_live, 1.0f));
     } else {
         // The scatter selection already includes the causal mask.
         mask = sel;
