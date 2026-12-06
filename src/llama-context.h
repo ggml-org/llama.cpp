@@ -67,7 +67,6 @@ struct llama_context {
     bool set_lanes(int32_t n_lanes, int32_t n_rows);
     int32_t h_nextn_seq_row0() const;
     bool set_lane(int32_t lane);
-    int32_t get_lane() const { return lane_cur; }
     void set_logits_host(bool on) { logits_host = on; } // llama_set_logits_host: the active lane
     void set_backend_direct(bool direct);
 

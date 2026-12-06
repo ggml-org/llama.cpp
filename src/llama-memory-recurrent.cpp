@@ -1808,23 +1808,6 @@ int32_t llama_memory_recurrent::tape_alloc(uint32_t n_rows) {
     return TAPE_OK;
 }
 
-size_t llama_memory_recurrent::tape_bytes_per_seq(std::map<ggml_backend_buffer_type_t, size_t> * per_buft) const {
-    size_t total = 0;
-    for (const auto & t : tape) {
-        for (ggml_tensor * x : { t.x, t.g, t.b, t.p }) {
-            if (x == nullptr) {
-                continue;
-            }
-            const size_t nb = ggml_nbytes(x) / n_seq_max;
-            total += nb;
-            if (per_buft && x->buffer) {
-                (*per_buft)[ggml_backend_buffer_get_type(x->buffer)] += nb;
-            }
-        }
-    }
-    return total;
-}
-
 int32_t llama_memory_recurrent::tape_arm(llama_seq_id seq_id, llama_pos pos0, uint32_t n_rows, uint32_t rows_max) {
     if (seq_id < 0 || (uint32_t) seq_id >= n_seq_max) {
         return TAPE_E_UNSUPPORTED;

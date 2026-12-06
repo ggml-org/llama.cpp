@@ -1173,7 +1173,6 @@ extern "C" {
     // Per lane (set it with the lane active, clear it afterwards); no effect without llama_set_ids_readback; off by
     // default, then nothing changes. Rows past the read-back rows of the lane and 1-output decodes are copied anyway.
     LLAMA_API void llama_set_logits_host(struct llama_context * ctx, bool on);
-    LLAMA_API int32_t llama_get_lane(const struct llama_context * ctx);
 
     // gen-overlap r2: run this context's device work on the calling thread instead of the per-card worker queues
     // (backends that support it: SYCL "ggml_backend_set_direct"); used for the MTP draft context so that its small
@@ -1198,18 +1197,6 @@ extern "C" {
     // n_keep - 1 (position pos0 + n_keep - 1), rollback snapshots cleared; the attention cells are not touched (seq_rm
     // the rejected rows as usual). keep_armed: leave the tape armed (to rebuild again, self-check)
     LLAMA_API int32_t llama_spec_tape_rebuild(struct llama_context * ctx, llama_seq_id seq_id, int32_t n_keep, bool keep_armed);
-
-    // copy the recurrent rows of seq_id at rollback plane `plane` (0 = current) into dst; returns the byte count
-    // (dst == NULL: only the size), 0 if not available
-    LLAMA_API size_t  llama_spec_tape_read_state(struct llama_context * ctx, llama_seq_id seq_id, int32_t plane, uint8_t * dst, size_t size);
-
-    // tape bytes per sequence (0 before the allocation)
-    LLAMA_API size_t  llama_spec_tape_bytes_per_seq(const struct llama_context * ctx);
-
-    // rebuild counters since the context was made, into out5: rebuilds done, graph parts run, segments (verify ubatches)
-    // rebuilt over, rebuilds that needed more than one graph part, most segments of one rebuild. A rebuild over many
-    // ubatches runs as several graph computes instead of one oversized graph (B70-C43)
-    LLAMA_API void    llama_spec_tape_stats(const struct llama_context * ctx, int64_t * out5);
 
     // device checkpoint (opt-in, server LLAMA_SRV_SPEC_TAPE_DEVCKPT): with the tape armed, copy the current recurrent
     // rows of seq_id into a per-sequence buffer on the same devices (allocated on the first call). A later

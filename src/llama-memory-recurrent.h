@@ -265,8 +265,6 @@ public:
     // after the rebuild graph ran: the cell now holds the state after tape row n_keep - 1
     void    tape_commit(llama_seq_id seq_id, uint32_t cell, uint32_t n_keep, bool keep_armed);
 
-    size_t  tape_bytes_per_seq(std::map<ggml_backend_buffer_type_t, size_t> * per_buft = nullptr) const;
-
     const llama_hparams & get_hparams() const { return hparams; }
     uint32_t get_n_seq_max() const { return n_seq_max; }
 

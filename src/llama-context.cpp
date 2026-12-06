@@ -6068,10 +6068,6 @@ void llama_set_logits_host(llama_context * ctx, bool on) {
     ctx->set_logits_host(on);
 }
 
-int32_t llama_get_lane(const llama_context * ctx) {
-    return ctx->get_lane();
-}
-
 void llama_set_backend_direct(llama_context * ctx, bool direct) {
     ctx->set_backend_direct(direct);
 }
@@ -6309,10 +6305,6 @@ int32_t llama_spec_tape_rebuild(llama_context * ctx, llama_seq_id seq_id, int32_
         return llama_memory_recurrent::TAPE_E_INCOMPLETE;
     }
     return ctx->spec_tape_rebuild(seq_id, (uint32_t) n_keep, keep_armed);
-}
-
-size_t llama_spec_tape_bytes_per_seq(const llama_context * ctx) {
-    return ctx->spec_tape_mr != nullptr ? ctx->spec_tape_mr->tape_bytes_per_seq() : 0;
 }
 
 int32_t llama_spec_tape_save(llama_context * ctx, llama_seq_id seq_id) {
