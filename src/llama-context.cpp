@@ -578,20 +578,6 @@ llama_context::llama_context(
             !model.has_tensor_overrides() &&
             cparams.moe_cache_size == 0; // not supported by the MoE cache
 
-        // LLAMA_PIPELINE_PARALLEL=1: force pipeline parallelism for a layer split over several devices even when the
-        // placement was made by --fit / tensor overrides (some tensors on the host), =0: never. The device checks
-        // below still apply. (3 x Arc Pro B70 system, 16 Nov 2026: three cards, one working at a time without it.)
-        {
-            const char * e = getenv("LLAMA_PIPELINE_PARALLEL");
-            if (e != nullptr) {
-                const bool before = pipeline_parallel;
-                pipeline_parallel = atoi(e) != 0 && model.n_devices() > 1 && model.split_mode() == LLAMA_SPLIT_MODE_LAYER;
-                LLAMA_LOG_INFO("%s: LLAMA_PIPELINE_PARALLEL=%s: pipeline parallelism %s (default would be %s; n_devices %zu, n_gpu_layers %d, n_layer_all %d, overrides %d)\n",
-                        __func__, e, pipeline_parallel ? "forced on" : "off", before ? "on" : "off", (size_t) model.n_devices(),
-                        (int) model.n_gpu_layers(), (int) model.hparams.n_layer_all, (int) model.has_tensor_overrides());
-            }
-        }
-
         // pipeline parallelism requires support for async compute and events in all devices
         if (pipeline_parallel) {
             for (auto & backend : backends) {
@@ -2386,10 +2372,9 @@ bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
         const auto it = sampling.sampler_sigs.find(seq_id);
         if (it == sampling.sampler_sigs.end() || it->second != sig) {
             // G7 step 4: only a structure this sequence has not had before needs a reserve (buffers only grow)
-            static const bool every_change = [] { const char * e = getenv("LLAMA_RESERVE_ON_EVERY_CHAIN_CHANGE"); return e && atoi(e) != 0; }();
             static thread_local std::map<std::pair<const void *, llama_seq_id>, std::set<std::string>> seen;
             auto & s_seen = seen[{ (const void *) this, seq_id }];
-            if (every_change || s_seen.count(sig) == 0) {
+            if (s_seen.count(sig) == 0) {
                 sched_need_reserve = true;
             }
             s_seen.insert(sig);
@@ -2656,8 +2641,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         // with pipeline parallelism, the previous graph_compute_async may still be running
         // on the GPU. we must synchronize before set_inputs to avoid overwriting input tensors
         // that the previous compute is still reading.
-        static const bool pp_reuse_nosync = [] { const char * e = getenv("LLAMA_PP_REUSE_NOSYNC"); return e && atoi(e) != 0; }();
-        if (cparams.pipeline_parallel && !pp_reuse_nosync) {
+        if (cparams.pipeline_parallel) {
             ggml_backend_sched_synchronize(sched.get());
         }
 
