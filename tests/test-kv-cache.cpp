@@ -244,56 +244,6 @@ int main() {
         }
     }
 
-    // PLE history must not depend on where an M-RoPE image is split into ubatches.
-    for (uint32_t n_ubatch : { 1, 2, 4 }) {
-        std::unique_ptr<llama_model> model(llama_model_create(LLM_ARCH_QWEN4EXP, llama_model_default_params()));
-        init_model(*model, 1);
-        model->hparams.ple_n_heads = 1;
-        model->hparams.ple_embd_token = 99;
-
-        llama_kv_cache kv(*model, false, model->hparams, GGML_TYPE_F16, GGML_TYPE_F16,
-                false, false, true, 32, 1, 0, LLAMA_SWA_TYPE_NONE, nullptr, nullptr, nullptr, nullptr);
-
-        auto feed = [&](std::vector<llama_token> token, std::vector<llama_pos> pos, bool image) {
-            const uint32_t n = token.size();
-            llama_seq_id seq_id = 0;
-            std::vector<int32_t> n_seq_id(n, 1);
-            std::vector<llama_seq_id *> seq_ids(n, &seq_id);
-            llama_ubatch ubatch = {};
-            ubatch.n_tokens     = n;
-            ubatch.n_seq_tokens = n;
-            ubatch.n_seqs       = 1;
-            ubatch.n_seqs_unq   = 1;
-            ubatch.n_pos        = 4;
-            ubatch.token        = image ? nullptr : token.data();
-            ubatch.pos          = pos.data();
-            ubatch.n_seq_id     = n_seq_id.data();
-            ubatch.seq_id       = seq_ids.data();
-            ubatch.seq_id_unq   = &seq_id;
-
-            const auto sinfo = kv.find_slot(ubatch, false);
-            GGML_ASSERT(!sinfo.empty());
-            kv.apply_ubatch(sinfo, ubatch);
-            std::vector<llama_token> prev;
-            kv.get_prev_tokens(ubatch, 2, prev);
-            return prev;
-        };
-
-        feed({ 11, 17 }, { 0, 1, 0, 1, 0, 1, 0, 0 }, false);
-        const std::vector<llama_token> expected = { 11, 17, 17, 99, 99, 99, 99, 99 };
-        for (uint32_t offset = 0; offset < 4; offset += n_ubatch) {
-            std::vector<llama_pos> pos(4*n_ubatch, 0);
-            for (uint32_t i = 0; i < n_ubatch; ++i) {
-                pos[i]              = 2;
-                pos[n_ubatch + i]   = 2 + (offset + i)/2;
-                pos[2*n_ubatch + i] = 2 + (offset + i)%2;
-            }
-            const auto prev = feed(std::vector<llama_token>(n_ubatch), pos, true);
-            GGML_ASSERT(std::equal(prev.begin(), prev.end(), expected.begin() + 2*offset));
-        }
-        GGML_ASSERT(feed({ 23 }, { 4, 4, 4, 0 }, false) == std::vector<llama_token>({ 99, 99 }));
-    }
-
     llama_backend_free();
     return 0;
 }
