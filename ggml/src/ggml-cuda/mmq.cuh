@@ -1018,19 +1018,19 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
 
 // Output tile index t -> tile indices it, wt, zt, jt.
 enum mmq_iter_order {
-    IWZJ=0,
-    JIWZ=1
+    MMQ_ITER_ORDER_IWZJ = 0,
+    MMQ_ITER_ORDER_JIWZ = 1
 };
 
 template <mmq_iter_order iter_order>
 static __device__ __forceinline__ void mmq_get_tile_indices(
         const int t, const uint3 ntj, const uint3 nchannels_y, const uint3 nsamples_y, const uint3 ntizw, int & it, int & wt, int & zt, int & jt) {
     uint2 tmp2;
-    if constexpr (iter_order == JIWZ) {
+    if constexpr (iter_order == MMQ_ITER_ORDER_JIWZ) {
         tmp2 = fast_div_modulo(t, ntizw);
         jt   = tmp2.x;
         tmp2 = fast_div_modulo(tmp2.y, nchannels_y);
-    } else if (iter_order == IWZJ) {
+    } else if (iter_order == MMQ_ITER_ORDER_IWZJ) {
         tmp2 = fast_div_modulo(t, ntj);
         jt   = tmp2.y;
         tmp2 = fast_div_modulo(tmp2.x, nchannels_y);
@@ -1044,7 +1044,7 @@ static __device__ __forceinline__ void mmq_get_tile_indices(
 // The mul_mat_q kernel implements "stream-k" work partitioning as described in https://arxiv.org/abs/2301.03598
 // force_tiling lets the host use the native tiled path for configs that normally use Stream-K.
 
-template <ggml_type type, int J, bool fallback, ggml_prec prec_src1, bool has_fusion, bool force_tiling = false, mmq_iter_order iter_order = IWZJ>
+template <ggml_type type, int J, bool fallback, ggml_prec prec_src1, bool has_fusion, bool force_tiling = false, mmq_iter_order iter_order = MMQ_ITER_ORDER_IWZJ>
 __launch_bounds__(ggml_cuda_mmq_get_nthreads(type, J, fallback, prec_src1), ggml_cuda_mmq_get_occupancy(type, J, fallback, prec_src1))
 static __global__ void mul_mat_q(
         const char * __restrict__ x, const char * __restrict__ x_gate, const int * __restrict__ y, const int32_t * __restrict__ ids_dst,
@@ -1077,7 +1077,7 @@ static __global__ void mul_mat_q(
     // and the JIWZ order on GB10):
     if (ggml_cuda_mmq_get_config(type, J, fallback, prec_src1).type == GGML_TYPE_COUNT ||
             (has_fusion && (!fusion_available || (prec_src1 == GGML_PREC_Q4 && !native_fp4_available))) ||
-            (iter_order == mmq_iter_order::JIWZ && !jiwz_available)) {
+            (iter_order == MMQ_ITER_ORDER_JIWZ && !jiwz_available)) {
         NO_DEVICE_CODE;
         return;
     }
@@ -1410,9 +1410,9 @@ static __global__ void mul_mat_q_stream_k_fixup(
 
     int it, wt, zt, jt;
     if (ntizw.z != 0) {
-        mmq_get_tile_indices<mmq_iter_order::JIWZ>(fastdiv(kbc0, blocks_per_ne00), ntj, nchannels_y, nsamples_y, ntizw, it, wt, zt, jt);
+        mmq_get_tile_indices<MMQ_ITER_ORDER_JIWZ>(fastdiv(kbc0, blocks_per_ne00), ntj, nchannels_y, nsamples_y, ntizw, it, wt, zt, jt);
     } else {
-        mmq_get_tile_indices<mmq_iter_order::IWZJ>(fastdiv(kbc0, blocks_per_ne00), ntj, nchannels_y, nsamples_y, ntizw, it, wt, zt, jt);
+        mmq_get_tile_indices<MMQ_ITER_ORDER_IWZJ>(fastdiv(kbc0, blocks_per_ne00), ntj, nchannels_y, nsamples_y, ntizw, it, wt, zt, jt);
     }
 
     if (!ids_dst) {
@@ -1587,8 +1587,8 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
     // This only helped on GB10. Only the widest tiles get this kernel variant, to limit the compile time.
     const bool use_jiwz = J == 128 && GGML_CUDA_CC_IS_NVIDIA(cc) && ggml_cuda_highest_compiled_arch(cc) == GGML_CUDA_CC_GB10 &&
         args.ids_dst == nullptr && ntiles_dst > nblocks_stream_k;
-    const mmq_iter_order iter_order = use_jiwz ? mmq_iter_order::JIWZ : mmq_iter_order::IWZJ;
-    const uint3 ntizw_fd = (iter_order == mmq_iter_order::JIWZ) ? init_fastdiv_values(nti*ntzw) : make_uint3(0, 0, 0);
+    const mmq_iter_order iter_order = use_jiwz ? MMQ_ITER_ORDER_JIWZ : MMQ_ITER_ORDER_IWZJ;
+    const uint3 ntizw_fd = (iter_order == MMQ_ITER_ORDER_JIWZ) ? init_fastdiv_values(nti*ntzw) : make_uint3(0, 0, 0);
 
     const bool fixup_needed = ntiles_dst % block_nums_stream_k.x != 0;
 
@@ -1607,9 +1607,9 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
     auto kernel = mul_mat_q<type, J, fallback, prec_src1, has_fusion>;
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
     if constexpr (!has_fusion && J == 128) {
-        if (iter_order == mmq_iter_order::JIWZ) {
-            CUDA_SET_SHARED_MEMORY_LIMIT((mul_mat_q<type, J, fallback, prec_src1, false, false, mmq_iter_order::JIWZ>), nbytes_shared);
-            kernel = mul_mat_q<type, J, fallback, prec_src1, false, false, mmq_iter_order::JIWZ>;
+        if (iter_order == MMQ_ITER_ORDER_JIWZ) {
+            CUDA_SET_SHARED_MEMORY_LIMIT((mul_mat_q<type, J, fallback, prec_src1, false, false, MMQ_ITER_ORDER_JIWZ>), nbytes_shared);
+            kernel = mul_mat_q<type, J, fallback, prec_src1, false, false, MMQ_ITER_ORDER_JIWZ>;
         }
     }
 #endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
