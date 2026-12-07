@@ -16,6 +16,7 @@ import {
 	DISABLED_TOOL_CATEGORIES_LOCALSTORAGE_KEY,
 	DISABLED_TOOL_KEYS_LOCALSTORAGE_KEY,
 	HOME_TILDE,
+	HTTP_STATUS,
 	TOOL_GROUP_LABELS,
 	TOOL_SERVER_LABELS
 } from '#lib/constants/index.ts';
@@ -268,7 +269,7 @@ class ToolsStore {
 			this._error = err instanceof Error ? err.message : String(err);
 
 			// 403 from /tools means the server was started without --tools
-			if (err instanceof ApiError && err.status === 403) {
+			if (err instanceof ApiError && err.status === HTTP_STATUS.FORBIDDEN) {
 				this._toolsEndpointUnreachable = true;
 				console.info('[ToolsStore] Server tools are disabled on the server');
 			} else {

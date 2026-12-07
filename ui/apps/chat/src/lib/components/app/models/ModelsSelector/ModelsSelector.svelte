@@ -78,15 +78,17 @@
 	);
 
 	// one setting for every model id in the selector: the trigger, the dropdown's rows and the
-	// sheet's. A phone, where the selector is narrow, needs its own setting too
+	// sheet's. A phone, where the selector is narrow, needs its own setting too; raw model names
+	// already carry the org, so the name stays out of their way
 	let showOrgName = $derived(
-		(settingsStore.config[SETTINGS_KEYS.SHOW_MODEL_ORG_NAME] ?? false) &&
+		settingsStore.config[SETTINGS_KEYS.SHOW_RAW_MODEL_NAMES] !== true &&
+			(settingsStore.config[SETTINGS_KEYS.SHOW_MODEL_ORG_NAME] ?? false) &&
 			(!isMobile || settingsStore.config[SETTINGS_KEYS.SHOW_MODEL_ORG_NAME_ON_MOBILE] === true)
 	);
 	let isOffline = $derived(!!serverStore.error);
 
-	// the button carries the model's name alone unless asked for more: the draft badges stay in
-	// the list, where there is room for them
+	// the button carries the model's name alone unless asked for more: quantization and draft
+	// badges as a pair, the list keeps them regardless
 	let showTriggerBadges = $derived(
 		(settingsStore.config[SETTINGS_KEYS.SHOW_MODEL_BADGES_IN_SELECTOR] ?? false) === true
 	);
@@ -286,9 +288,10 @@
 				class="min-w-0 overflow-hidden"
 				draftSidecars={showTriggerBadges ? selectedOption.draftSidecars : []}
 				hideOrgName={!showOrgName || isDefaultOrgModel(selectedOption.model)}
-				hideQuantization={showTriggerBadges ? undefined : true}
+				hideQuantization={!showTriggerBadges}
 				hideTags
 				modelId={selectedOption.model}
+				showDraftQuant
 			/>
 
 			<!-- in the model's column -->
@@ -436,9 +439,10 @@
 							class="{MODEL_TRIGGER_CONTENT_CLASS} min-w-0 overflow-hidden"
 							draftSidecars={showTriggerBadges ? selectedOption.draftSidecars : []}
 							hideOrgName={!showOrgName || isDefaultOrgModel(selectedOption.model)}
-							hideQuantization={showTriggerBadges ? undefined : true}
+							hideQuantization={!showTriggerBadges}
 							hideTags
 							modelId={selectedOption.model}
+							showDraftQuant
 						/>
 					{/if}
 				</button>

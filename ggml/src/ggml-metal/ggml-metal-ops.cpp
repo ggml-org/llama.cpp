@@ -1410,7 +1410,8 @@ int ggml_metal_op_lightning_indexer(ggml_metal_op_t ctx, int idx) {
                 k->type == GGML_TYPE_Q4_1 ||
                 k->type == GGML_TYPE_Q5_0 ||
                 k->type == GGML_TYPE_Q5_1 ||
-                k->type == GGML_TYPE_Q8_0);
+                k->type == GGML_TYPE_Q8_0 ||
+                k->type == GGML_TYPE_F8_E4M3);
     GGML_ASSERT(w->type == GGML_TYPE_F32);
     GGML_ASSERT(m->type == GGML_TYPE_F16);
     GGML_ASSERT(op->type == GGML_TYPE_F32);
@@ -3427,6 +3428,7 @@ static int ggml_metal_op_flash_attn_ext_n_kv_max_sparse(const ggml_tensor * op) 
         case GGML_TYPE_F16:
         case GGML_TYPE_BF16:
         case GGML_TYPE_F32:
+        case GGML_TYPE_F8_E4M3:
         case GGML_TYPE_Q4_0:
         case GGML_TYPE_Q4_1:
         case GGML_TYPE_Q5_0:
@@ -3645,7 +3647,16 @@ size_t ggml_metal_op_flash_attn_ext_extra_tmp(const ggml_tensor * op) {
 size_t ggml_metal_op_flash_attn_ext_extra_kv_f16(const ggml_tensor * op) {
     assert(op->op == GGML_OP_FLASH_ATTN_EXT);
 
-    // note: always reserve the temp buffer to avoid graph reallocations
+    if (!ggml_is_quantized(op->src[1]->type)) {
+        return 0;
+    }
+
+    // the sparse path dequantizes the KV inline for all batch sizes
+    if (ggml_metal_op_flash_attn_ext_n_kv_max_sparse(op) != 0) {
+        return 0;
+    }
+
+    // note: always reserve the temp buffer for quantized KV on the dense path to avoid graph reallocations
 
     GGML_TENSOR_LOCALS( int32_t, ne2, op->src[2], ne);
 
@@ -4356,12 +4367,17 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
         //   attn + mask:  NSG*4*Q*C
         //   results:      2*NSG*Q*PAD2(ne20, 128)
         //   sparse idx:   NSG*C ints (when use_sparse, or when gathering K/V rows)
+        //   f8_e4m3 lut:  256 halfs (when kv_type == GGML_TYPE_F8_E4M3)
         const int64_t dk_pad = GGML_PAD(ne00, 128);
         const int64_t dv_pad = GGML_PAD(ne20, 128);
 
         auto fa_vec_smem = [&](int64_t nsg, int32_t nqptg) -> size_t {
             const size_t smem_half = (size_t) (dk_pad + 4*ncpsg + 2*dv_pad)*nqptg*nsg;
-            return GGML_PAD(smem_half*sizeof(ggml_fp16_t) + ((use_sparse || has_rows) ? (size_t) nsg*ncpsg*sizeof(int) : 0), 16);
+            return GGML_PAD(
+                smem_half*sizeof(ggml_fp16_t) +
+                ((use_sparse || has_rows) ? (size_t) nsg*ncpsg*sizeof(int) : 0) +
+                (kv_type == GGML_TYPE_F8_E4M3 ? 256*sizeof(ggml_fp16_t) : 0),
+                16);
         };
 
         int64_t nsg = 1;

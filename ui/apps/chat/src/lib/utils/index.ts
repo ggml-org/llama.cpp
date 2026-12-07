@@ -2,8 +2,8 @@
  * Unified exports for all utility functions
  * Import utilities from '#lib/utils/index.ts' for cleaner imports
  *
- * For browser-only utilities (pdf-processing, audio-recording, svg-to-png,
- * webp-to-png, process-uploaded-files, convert-files-to-extra), use:
+ * For browser-only utilities (pdf-processing, audio-recording, image-to-png,
+ * process-uploaded-files, convert-files-to-extra), use:
  * import { ... } from '#lib/utils/browser-only.ts'
  */
 
@@ -96,7 +96,6 @@ export { modelLoadFraction, modelLoadProgressText } from './progress';
 // Conversation utilities
 export {
 	createMessageCountMap,
-	getMessageCount,
 	getConversationModel,
 	buildConversationTree,
 	collectForkFamily,
@@ -148,11 +147,7 @@ export { shouldTypeToFocus } from './type-to-focus';
 export { maskInlineLaTeX, preprocessLaTeX } from './latex-protection';
 
 // Modality file validation utilities
-export {
-	isFileTypeSupportedByModel,
-	filterFilesByModalities,
-	generateModalityErrorMessage
-} from './modality-file-validation';
+export { filterFilesByModalities } from './modality-file-validation';
 
 // Model name utilities
 export {
@@ -173,21 +168,18 @@ export {
 	sidecarFromTag
 } from './sidecars';
 
-// Portal utilities
-export { portalToBody } from './portal-to-body';
-
 // Haptic utilities
 export { hapticTap } from './haptics';
 
 // Precision utilities
-export { normalizeFloatingPoint, normalizeNumber } from './precision';
+export { normalizeFloatingPoint } from './precision';
 
 // Syntax highlighting utilities
 export { loadHighlightTheme } from './highlight-theme';
 export { getLanguageFromFilename } from './syntax-highlight-language';
 
 // Text file utilities
-export { isTextFileByName, readFileAsText, isLikelyTextFile } from './text-files';
+export { readFileAsText, isLikelyTextFile } from './text-files';
 
 // Debounce utilities
 export { debounce } from './debounce';
@@ -316,10 +308,7 @@ export {
 } from './mention-badge';
 
 // Chat template utilities
-export {
-	detectThinkingSupport,
-	detectThinkingSupportWithReason
-} from './chat-template-thinking-detector';
+export { detectThinkingSupport } from './chat-template-thinking-detector';
 
 // Agentic content utilities (structured section derivation)
 export {
@@ -338,7 +327,6 @@ export {
 export { computeLineDiff, prefixFor, renderUnifiedDiff, type DiffLine } from './compute-line-diff';
 
 // Partial-incremental JSON parser for streaming tool arguments
-export { memoizeBounded } from './memoize-bounded';
 
 // `exec_shell_command` result parsing
 export { parseExecShellCommandError } from './parse-exec-shell-error';
@@ -359,7 +347,7 @@ export {
 } from './search-results';
 
 // Cache utilities
-export { TTLCache, ReactiveTTLMap } from './cache-ttl';
+export { TTLCache } from './cache-ttl';
 
 // Redaction utilities
 export { redactValue } from './redact';
@@ -404,14 +392,22 @@ export { getChatCommands } from './chat-commands';
 export {
 	canCompactMessages,
 	compactionCut,
+	compactionThreshold,
 	compactionTokensBefore,
+	contextTokensOf,
+	estimateTokens,
+	keptSteps,
 	lastContextBearingMessage,
-	sliceAtLastCompaction
+	overflowKeptSteps,
+	percentOfContext,
+	shouldAutoCompact,
+	sliceAtLastCompaction,
+	timingsTokens,
+	toolActivityOf
 } from './compaction';
 
 // Sandbox tool definition
-// SANDBOX_TOOL_DEFINITION is deprecated; kept for backward compatibility.
-export { buildSandboxToolDefinition, SANDBOX_TOOL_DEFINITION } from './sandbox-tool';
+export { buildSandboxToolDefinition } from './sandbox-tool';
 
 // Browser `get_datetime` executor (the browser clock, not the server's)
 export { executeGetDatetimeTool } from './get-datetime';

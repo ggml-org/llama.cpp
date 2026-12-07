@@ -88,22 +88,6 @@ export interface MCPPromptInfo {
 }
 
 /**
- * Full connection details for visualization
- */
-export interface MCPConnectionDetails {
-	phase: MCPConnectionPhase;
-	transportType?: MCPTransportType;
-	protocolVersion?: string;
-	serverInfo?: MCPServerInfo;
-	capabilities?: MCPCapabilitiesInfo;
-	instructions?: string;
-	tools: MCPToolInfo[];
-	connectionTimeMs?: number;
-	error?: string;
-	logs: MCPConnectionLog[];
-}
-
-/**
  * Callback for connection phase changes
  */
 export type MCPPhaseCallback = (
@@ -246,12 +230,6 @@ export interface RecommendedMCPServer {
 	needsAuthorization?: boolean;
 }
 
-export interface MCPHostManagerConfig {
-	servers: MCPClientConfig['servers'];
-	clientInfo?: Implementation;
-	capabilities?: ClientCapabilities;
-}
-
 export interface OpenAIToolDefinition {
 	type: 'function';
 	function: {
@@ -266,13 +244,6 @@ export interface ServerStatus {
 	isConnected: boolean;
 	toolCount: number;
 	error?: string;
-}
-
-export interface MCPServerConnectionConfig {
-	name: string;
-	server: MCPServerConfig;
-	clientInfo?: Implementation;
-	capabilities?: ClientCapabilities;
 }
 
 export interface ToolCallParams {
@@ -294,19 +265,6 @@ export interface ServerToolInfo {
 	};
 	uses_cwd: boolean;
 	definition: OpenAIToolDefinition;
-}
-
-/**
- * Progress tracking state for a specific operation
- */
-export interface MCPProgressState {
-	progressToken: string | number;
-	serverName: string;
-	progress: number;
-	total?: number;
-	message?: string;
-	startTime: Date;
-	lastUpdate: Date;
 }
 
 /**

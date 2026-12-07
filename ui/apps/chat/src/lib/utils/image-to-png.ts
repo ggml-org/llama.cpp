@@ -1,13 +1,13 @@
-import { MimeTypeImage } from '#lib/enums/index.ts';
+import { FileExtensionImage, MimeTypeImage } from '#lib/enums/index.ts';
 
 /**
- * Convert an SVG base64 data URL to a PNG data URL
- * @param base64UrlSvg - The SVG base64 data URL to convert
+ * Convert an image (WebP, SVG) base64 data URL to a PNG data URL
+ * @param base64Url - The image base64 data URL to convert
  * @param backgroundColor - Background color for the PNG (default: 'white')
  * @returns Promise resolving to PNG data URL
  */
-export function svgBase64UrlToPngDataURL(
-	base64UrlSvg: string,
+export function imageBase64UrlToPngDataUrl(
+	base64Url: string,
 	backgroundColor: string = 'white'
 ): Promise<string> {
 	return new Promise((resolve, reject) => {
@@ -41,18 +41,38 @@ export function svgBase64UrlToPngDataURL(
 			};
 
 			img.onerror = () => {
-				reject(new Error('Failed to load SVG image. Ensure the SVG data is valid.'));
+				reject(new Error('Failed to load image. Ensure the image data is valid.'));
 			};
 
-			img.src = base64UrlSvg;
+			img.src = base64Url;
 		} catch (error) {
 			const message = error instanceof Error ? error.message : String(error);
-			const errorMessage = `Error converting SVG to PNG: ${message}`;
+			const errorMessage = `Error converting image to PNG: ${message}`;
 
 			console.error(errorMessage, error);
 			reject(new Error(errorMessage));
 		}
 	});
+}
+
+/**
+ * Check if a file is a WebP based on its MIME type
+ * @param file - The file to check
+ * @returns True if the file is a WebP
+ */
+export function isWebpFile(file: File): boolean {
+	return (
+		file.type === MimeTypeImage.WEBP || file.name.toLowerCase().endsWith(FileExtensionImage.WEBP)
+	);
+}
+
+/**
+ * Check if a MIME type represents a WebP
+ * @param mimeType - The MIME type to check
+ * @returns True if the MIME type is image/webp
+ */
+export function isWebpMimeType(mimeType: string): boolean {
+	return mimeType === MimeTypeImage.WEBP;
 }
 
 /**

@@ -12,8 +12,7 @@
 	import ModelId from '../ModelId.svelte';
 	import ModelLoadControl from '../ModelLoadControl.svelte';
 	import ModelRowActions from '../ModelRowActions.svelte';
-	import { ModelDraftSidecars } from '@ggml-org/llama-ui/models';
-	import { Badge } from '@ggml-org/llama-ui/ui/badge';
+	import { MODEL_QUANT_BADGE_CLASS, ModelDraftSidecars } from '@ggml-org/llama-ui/models';
 	import { ChevronDown, ChevronRight } from '@lucide/svelte';
 	import { MODELS_SELECTOR_NAME_CLASS, SETTINGS_KEYS } from '#lib/constants/index.ts';
 	import { KeyboardKey, ServerModelStatus } from '#lib/enums/index.ts';
@@ -119,9 +118,7 @@
 		{#if !expanded && badgeFile}
 			<!-- folded, the line is an ordinary option again: the quant and the drafts of the one file
 			     the conversation is using, or the one of them that is up -->
-			<Badge class="h-5 shrink-0 px-1.5 text-caption-sm" variant="secondary">
-				{quantOf(badgeFile)}
-			</Badge>
+			<span class={MODEL_QUANT_BADGE_CLASS}>{quantOf(badgeFile)}</span>
 
 			<ModelDraftSidecars draftSidecars={badgedDraftSidecars(badgeFile)} showQuant />
 		{/if}
