@@ -1272,9 +1272,16 @@ static bool ggml_opencl_can_fuse(const ggml_backend_opencl_context * backend_ctx
         if (ggml_get_op_params_i32(glu, 1) /* swapped */) {
             return false;
         }
-        // SWIGLU_OAI carries extra alpha/limit params -> not handled by the fused kernel
-        if (ggml_get_glu_op(glu) == GGML_GLU_OP_SWIGLU_OAI) {
-            return false;
+        // only the GLU ops implemented by glu_apply in gemv_noshuffle_q4_k_f32.cl
+        switch (ggml_get_glu_op(glu)) {
+            case GGML_GLU_OP_REGLU:
+            case GGML_GLU_OP_GEGLU:
+            case GGML_GLU_OP_SWIGLU:
+            case GGML_GLU_OP_GEGLU_ERF:
+            case GGML_GLU_OP_GEGLU_QUICK:
+                break;
+            default:
+                return false;
         }
         // the fused kernel reads the standard noshuffle image layout; the tiled
         // layout packs weights differently -> defer those to the per-op path
