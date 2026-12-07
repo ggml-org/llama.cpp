@@ -14,18 +14,18 @@
 <AlertDialog.Root bind:open {onOpenChange}>
 	<AlertDialog.Content>
 		<AlertDialog.Header>
-			<AlertDialog.Title>Delete Server</AlertDialog.Title>
+			<AlertDialog.Title>Remove MCP server</AlertDialog.Title>
 
 			<AlertDialog.Description>
-				Are you sure you want to delete <strong>{displayName}</strong>? This action cannot be
-				undone.
+				Remove <strong>{displayName}</strong>? Its tools, prompts and resources leave your chats.
+				This cannot be undone.
 			</AlertDialog.Description>
 		</AlertDialog.Header>
 
 		<AlertDialog.Footer>
 			<AlertDialog.Cancel>Cancel</AlertDialog.Cancel>
 
-			<AlertDialog.Action onclick={onConfirm} variant="destructive">Delete</AlertDialog.Action>
+			<AlertDialog.Action onclick={onConfirm} variant="destructive">Remove</AlertDialog.Action>
 		</AlertDialog.Footer>
 	</AlertDialog.Content>
 </AlertDialog.Root>

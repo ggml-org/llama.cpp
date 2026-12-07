@@ -72,7 +72,12 @@ export { revealSetting, searchSettingsSections, SETTING_ROW_ATTRIBUTE } from './
 export { buildProxiedUrl } from './cors-proxy';
 
 // URL utilities
-export { extractRootDomain, sanitizeExternalUrl, canonicalizeServerUrl } from './url';
+export {
+	extractRootDomain,
+	sanitizeExternalUrl,
+	canonicalizeServerUrl,
+	urlWithoutScheme
+} from '#lib/utils/url.ts';
 
 // Model list helpers
 export {

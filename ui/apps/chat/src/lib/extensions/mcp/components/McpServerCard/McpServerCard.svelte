@@ -1,221 +1,115 @@
 <script lang="ts">
-	import * as Card from '@ggml-org/llama-ui/ui/card';
-	import { Skeleton } from '@ggml-org/llama-ui/ui/skeleton';
-	import { ICON_CLASS_DEFAULT } from '#lib/constants/index.ts';
+	import McpServerTransportBadge from '#lib/extensions/mcp/components/McpServerTransportBadge.svelte';
+	import { useMcpServerView } from '#lib/extensions/mcp/components/McpServerCard/mcp-server-view.svelte.ts';
 	import {
-		McpConnectionLogs,
 		McpServerCardActions,
 		McpServerCardDeleteDialog,
-		McpServerCardEditForm,
-		McpServerCardHeader,
-		McpServerCardToolsList,
-		McpServerInfo
+		McpServerCardHeader
 	} from '#lib/extensions/mcp/components/index.ts';
+	import McpServerCardHuggingFace from '#lib/extensions/mcp/components/McpServerCard/McpServerCardHuggingFace.svelte';
 	import McpServerCardSignIn from '#lib/extensions/mcp/components/McpServerCard/McpServerCardSignIn.svelte';
-	import { MCP_SERVER_CARD_SURFACE_CLASS } from '#lib/extensions/mcp/constants/index.ts';
-	import { HealthCheckStatus } from '#lib/extensions/mcp/enums.ts';
-	import { mcpOAuthFlow } from '#lib/extensions/mcp/oauth/flow.svelte.ts';
-	import { mcpStore } from '#lib/extensions/mcp/stores/index.svelte.ts';
-	import type { HealthCheckState } from '#lib/extensions/mcp/types.ts';
+	import McpServerCardToken from '#lib/extensions/mcp/components/McpServerCard/McpServerCardToken.svelte';
+	import { Badge } from '@ggml-org/llama-ui/ui/badge';
+	import * as Card from '@ggml-org/llama-ui/ui/card';
+	import { Skeleton } from '@ggml-org/llama-ui/ui/skeleton';
+	import {
+		MCP_AUTH_REJECTED_PATTERN,
+		MCP_SERVER_CARD_SURFACE_CLASS,
+		MCP_TRANSPORT_ICONS,
+		MCP_TRANSPORT_LABELS
+	} from '#lib/extensions/mcp/constants/index.ts';
 	import type { MCPServerSettingsEntry } from '#lib/types/index.ts';
-	import { tick } from 'svelte';
 
 	interface Props {
 		server: MCPServerSettingsEntry;
 		enabled?: boolean;
 		onToggle: (enabled: boolean) => void;
-		onUpdate: (updates: Partial<MCPServerSettingsEntry>) => void;
 		onDelete: () => void;
-		onBrowseResources?: () => void;
+		/** Opens the server's details, where everything the card leaves out is. */
+		onDetails: () => void;
+		/** Opens the details with the server's form: the card itself never turns into one. */
+		onEdit: () => void;
 	}
 
-	let { enabled, onBrowseResources, onDelete, onToggle, onUpdate, server }: Props = $props();
+	let { enabled, onDelete, onDetails, onEdit, onToggle, server }: Props = $props();
 
-	let healthState = $derived<HealthCheckState>(mcpStore.getHealthCheckState(server.id));
-	let displayName = $derived(mcpStore.getServerLabel(server));
-	let faviconUrl = $derived(mcpStore.getServerFavicon(server.id));
-	let isIdle = $derived(healthState.status === HealthCheckStatus.IDLE);
-	let isHealthChecking = $derived(healthState.status === HealthCheckStatus.CONNECTING);
-	let isConnected = $derived(healthState.status === HealthCheckStatus.SUCCESS);
-	let isError = $derived(healthState.status === HealthCheckStatus.ERROR);
-	// Disabled servers stay IDLE (no startup health check), so the body
-	// skeleton only applies while a check is running or expected to run.
-	let showSkeleton = $derived(isHealthChecking || (isIdle && server.enabled));
-	let errorMessage = $derived(
-		healthState.status === HealthCheckStatus.ERROR ? healthState.message : undefined
-	);
-	// a connection that stopped at a sign-in shows the sign-in, not the error it ended with
-	let needsSignIn = $derived(mcpOAuthFlow.needsSignIn(server.id));
-	let tools = $derived(healthState.status === HealthCheckStatus.SUCCESS ? healthState.tools : []);
-
-	let connectionLogs = $derived(
-		healthState.status === HealthCheckStatus.CONNECTING ||
-			healthState.status === HealthCheckStatus.SUCCESS ||
-			healthState.status === HealthCheckStatus.ERROR
-			? healthState.logs
-			: []
+	const view = useMcpServerView(
+		() => server,
+		() => enabled
 	);
 
-	let successState = $derived(
-		healthState.status === HealthCheckStatus.SUCCESS ? healthState : null
+	// a refused or missing token has its own row, which says what to do instead of the raw error
+	let isTokenRefusal = $derived(
+		!!view.errorMessage && MCP_AUTH_REJECTED_PATTERN.test(view.errorMessage)
 	);
-	let serverInfo = $derived(successState?.serverInfo);
-	let capabilities = $derived(successState?.capabilities);
-	let transportType = $derived(successState?.transportType);
-	let protocolVersion = $derived(successState?.protocolVersion);
-	let connectionTimeMs = $derived(successState?.connectionTimeMs);
-	let instructions = $derived(successState?.instructions);
-
-	let isEditing = $derived(!server.url.trim());
 	let showDeleteDialog = $state(false);
-	let editFormRef: McpServerCardEditForm | null = $state(null);
-
-	function handleHealthCheck() {
-		mcpStore.runHealthCheck(server);
-	}
-
-	async function startEditing() {
-		isEditing = true;
-		await tick();
-		editFormRef?.setInitialValues(
-			server.url,
-			server.headers || '',
-			server.useProxy || false,
-			displayName
-		);
-	}
-
-	function cancelEditing() {
-		if (server.url.trim()) {
-			isEditing = false;
-		} else {
-			onDelete();
-		}
-	}
-
-	function saveEditing(url: string, headers: string, useProxy: boolean, name?: string) {
-		onUpdate({
-			// undefined = prefill untouched, keep any existing custom name;
-			// empty string = field cleared, back to the automatic label
-			displayName: name === undefined ? server.displayName : name.trim() || undefined,
-			headers: headers || undefined,
-			url: url,
-			useProxy: useProxy
-		});
-		isEditing = false;
-
-		if (server.enabled && url) {
-			setTimeout(() => mcpStore.runHealthCheck({ ...server, url, useProxy }), 100);
-		}
-	}
-
-	function handleDeleteClick() {
-		showDeleteDialog = true;
-	}
 </script>
 
-<Card.Root class={['!gap-3 bg-muted/30 p-4', MCP_SERVER_CARD_SURFACE_CLASS]}>
-	{#if isEditing}
-		<McpServerCardEditForm
-			bind:this={editFormRef}
-			onCancel={cancelEditing}
-			onSave={saveEditing}
-			serverId={server.id}
-			serverLabel={displayName}
-			serverUrl={server.url}
-			serverUseProxy={server.useProxy}
+<!-- the essentials: who the server is, whether it works, and what it needs from you. The
+     rest is in its details -->
+<Card.Root class={['!gap-4 bg-muted/30 p-4', MCP_SERVER_CARD_SURFACE_CLASS]}>
+	<McpServerCardHeader
+		disabled={view.isError}
+		displayName={view.displayName}
+		enabled={view.isOn}
+		faviconUrl={view.faviconUrl}
+		{onDetails}
+		{onToggle}
+		serverInfo={view.serverInfo}
+		statusLabel={view.status.label}
+		statusLampClass={view.status.lamp}
+	>
+		{#snippet actions()}
+			<McpServerCardActions
+				isHealthChecking={view.isConnecting}
+				onDelete={() => (showDeleteDialog = true)}
+				{onEdit}
+				onRefresh={view.reconnect}
+			/>
+		{/snippet}
+	</McpServerCardHeader>
+
+	<!-- how and where it is reached, as on the cards of the servers llama-server runs -->
+	<div class="flex min-w-0 items-center gap-1.5">
+		<McpServerTransportBadge
+			icon={MCP_TRANSPORT_ICONS[view.transportType]}
+			label={MCP_TRANSPORT_LABELS[view.transportType]}
 		/>
-	{:else}
-		<McpServerCardHeader
-			{capabilities}
-			disabled={isError}
-			{displayName}
-			enabled={enabled ?? server.enabled}
-			{faviconUrl}
-			{onBrowseResources}
-			{onToggle}
-			{serverInfo}
-			{transportType}
-		/>
 
-		{#if isError && errorMessage && !needsSignIn}
-			<p class="text-caption text-destructive">{errorMessage}</p>
-		{/if}
+		<Badge class="h-5 min-w-0 shrink px-1.5 text-caption-sm" title={server.url} variant="secondary">
+			<span class="truncate">{view.shortAddress}</span>
+		</Badge>
+	</div>
 
-		<McpServerCardSignIn connected={isConnected} {server} />
+	{#if view.isPending}
+		<div class="space-y-1.5">
+			<Skeleton class="h-3 w-full" />
 
-		{#if isConnected && serverInfo?.description}
-			<p class="line-clamp-2 text-caption text-muted-foreground">
-				{serverInfo.description}
-			</p>
-		{/if}
-
-		<div class="grid gap-3">
-			{#if showSkeleton}
-				<div class="space-y-2">
-					<div class="flex items-center gap-2">
-						<Skeleton class="{ICON_CLASS_DEFAULT} rounded" />
-
-						<Skeleton class="h-3 w-24" />
-					</div>
-
-					<div class="flex flex-wrap gap-1.5">
-						<Skeleton class="h-5 w-16 rounded-full" />
-
-						<Skeleton class="h-5 w-20 rounded-full" />
-
-						<Skeleton class="h-5 w-14 rounded-full" />
-					</div>
-				</div>
-
-				<div class="space-y-1.5">
-					<div class="flex items-center gap-2">
-						<Skeleton class="{ICON_CLASS_DEFAULT} rounded" />
-
-						<Skeleton class="h-3 w-32" />
-					</div>
-				</div>
-			{:else}
-				{#if isConnected && instructions}
-					<McpServerInfo {instructions} />
-				{/if}
-
-				{#if tools.length > 0}
-					<McpServerCardToolsList {tools} />
-				{/if}
-
-				{#if connectionLogs.length > 0}
-					<McpConnectionLogs {connectionTimeMs} logs={connectionLogs} />
-				{/if}
-			{/if}
+			<Skeleton class="h-3 w-2/3" />
 		</div>
-
-		<div class="mt-auto flex justify-between gap-4">
-			{#if showSkeleton}
-				<Skeleton class="h-3 w-28" />
-			{:else if protocolVersion}
-				<div class="flex flex-wrap items-center gap-1">
-					<span class="text-caption-sm text-muted-foreground">
-						Protocol version: {protocolVersion}
-					</span>
-				</div>
-			{/if}
-
-			<div class="flex items-center gap-2">
-				<McpServerCardActions
-					{isHealthChecking}
-					onDelete={handleDeleteClick}
-					onEdit={startEditing}
-					onRefresh={handleHealthCheck}
-				/>
-			</div>
-		</div>
+	{:else if view.errorMessage && !isTokenRefusal}
+		<p class="line-clamp-2 text-caption text-fg-danger">{view.errorMessage}</p>
+	{:else if view.serverInfo?.description}
+		<p class="line-clamp-2 text-caption text-muted-foreground">
+			{view.serverInfo.description}
+		</p>
 	{/if}
+
+	<McpServerCardSignIn connected={view.isConnected} {server} />
+
+	<McpServerCardToken
+		connected={view.isConnected}
+		errorMessage={view.errorMessage}
+		{onEdit}
+		{server}
+	/>
+
+	<McpServerCardHuggingFace {server} />
 </Card.Root>
 
 <McpServerCardDeleteDialog
 	bind:open={showDeleteDialog}
-	{displayName}
+	displayName={view.displayName}
 	onConfirm={onDelete}
 	onOpenChange={(open) => (showDeleteDialog = open)}
 />

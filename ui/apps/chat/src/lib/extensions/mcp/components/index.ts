@@ -182,7 +182,7 @@ export { default as McpServerCardSkeleton } from './McpServerCardSkeleton.svelte
  * **McpServerCardCompact** - Condensed MCP server card
  *
  * Static card for picker-style UIs (e.g. recommended MCP servers in the
- * Add New Server dialog). Shows an optional favicon, the server name, and
+ * Add MCP server dialog). Shows an optional favicon, the server name, and
  * a short description. Performs no network requests - safe to render
  * without contacting any upstream server until the user explicitly adds
  * the server.

@@ -122,7 +122,15 @@ export interface HfTraceUpload extends HfTraceFile {
 // Account (./svelte)
 
 /** What the app tells the account about itself. */
-export interface HfAccountOptions extends Omit<HfOAuthSignInOptions, 'onResult' | 'storageKey'> {
+export interface HfAccountOptions extends Omit<
+	HfOAuthSignInOptions,
+	'onResult' | 'requiredScope' | 'storageKey'
+> {
+	/**
+	 * The scope a share needs. A sign-in that was not granted it still signs in, for what else
+	 * the account is used for, and cannot share.
+	 */
+	shareScope?: string;
 	/** Prefix of the localStorage keys the account keeps its sign-in under, e.g. the app's name. */
 	storagePrefix: string;
 	/** The dataset name a first share suggests, under the account's own name. */

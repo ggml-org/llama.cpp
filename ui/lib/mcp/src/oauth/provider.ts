@@ -25,7 +25,7 @@ import type {
 export class McpCredentialsRequiredError extends Error {
 	constructor(readonly serverId: string) {
 		super(
-			"The server needs credentials and offers no sign-in: add a token under Authorization in the server's settings"
+			'This server needs credentials and offers no sign-in: add a token under Authentication in its settings'
 		);
 		this.name = 'McpCredentialsRequiredError';
 	}

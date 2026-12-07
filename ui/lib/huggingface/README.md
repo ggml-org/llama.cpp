@@ -19,7 +19,7 @@ export const account = new HfAccount({
 	clientName: 'My app',
 	defaultDatasetName: 'my-app-traces',
 	logoUrl: 'https://example.com/my-app.png', // optional: shown for the app on Hugging Face
-	requiredScope: 'contribute-repos',
+	shareScope: 'contribute-repos',
 	scopes: ['openid', 'profile', 'contribute-repos'],
 	storagePrefix: 'my-app'
 });
@@ -53,10 +53,10 @@ if (outcome?.closeWindow) window.close();
 />
 ```
 
-- The share dialog offers the datasets a share can go to as tiles, and a tile to create one. An access token that was pasted reaches every dataset of the account; a sign-in with Hugging Face reaches only the ones the app created, which the browser knows as the ones it shared to (`HfAccount.writableDatasets`). With none, the dialog asks for the name of a new one.
+- The share dialog offers the datasets a share can go to as tiles, and a tile to create one. An access token that was pasted reaches every dataset of the account; a sign-in with Hugging Face reaches only the ones the app created, which the Hub does not list. So the dialog offers all of the account's datasets (`HfAccount.writableDatasets`), the ones this browser shared to first, and stops offering one the Hub turns down. It starts on a dataset known to take traces (`HfAccount.defaultDataset`), else on a new one.
 - A sign-in opens the Hugging Face authorization page in a popup, or in the tab when the popup is blocked. The app registers itself for its own origin on first use, so it works from any host and port.
 - The sign-in and the pasted token are kept in `localStorage`, under the app's `storagePrefix`.
-- With `contribute-repos`, a sign-in can write only to the datasets the app created; a pasted access token with write access is not limited that way.
+- With `contribute-repos` alone, a sign-in can write only to the datasets the app created. Add `write-repos` to reach all of the account's own datasets, as a pasted access token with write access does.
 
 ## Development
 

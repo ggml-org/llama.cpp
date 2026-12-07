@@ -16,6 +16,8 @@
 
 	const handlers = {
 		onDelete: () => console.log('delete'),
+		onDetails: () => console.log('details'),
+		onEdit: () => console.log('edit'),
 		onToggle: (enabled: boolean) => console.log('toggle', enabled),
 		onUpdate: (updates: object) => console.log('update', updates)
 	};

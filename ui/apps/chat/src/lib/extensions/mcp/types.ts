@@ -85,6 +85,10 @@ export type HealthCheckState =
 	| {
 			status: HealthCheckStatus.SUCCESS;
 			tools: Pick<Tool, 'description' | 'name' | 'title'>[];
+			/** How many prompts the server offers; unset when it offers none or could not list them. */
+			promptCount?: number;
+			/** How many resources the server offers, its templates included; unset as for prompts. */
+			resourceCount?: number;
 			serverInfo?: MCPServerInfo;
 			capabilities?: MCPCapabilitiesInfo;
 			transportType?: MCPTransportType;
