@@ -71,7 +71,9 @@ void ggml_sycl_host_free(void* ptr);
 extern int g_ggml_sycl_debug;
 extern int g_ggml_sycl_enable_optimize;
 extern int g_ggml_sycl_enable_fusion;
+extern int g_ggml_sycl_fuse_conv_window;
 extern int g_ggml_sycl_enable_esimd;
+extern int g_ggml_sycl_mmid_esimd;
 extern int g_ggml_sycl_mmvq_wide;
 extern int g_ggml_sycl_enable_xmx_esimd;
 extern int g_ggml_sycl_xmx_max_cols;
@@ -109,6 +111,14 @@ extern int g_ggml_sycl_mmid_sched;
 // GGML_SYCL_DYNAMIC_PRECISION picks the operand type, this mask the combinations of that type.
 static constexpr int GGML_SYCL_XMX_GATHER_SHAPES_DEFAULT = 0xff;
 extern int g_ggml_sycl_xmx_gather_shapes;
+
+// GGML_SYCL_XMX_EMULATED_HW: architectures whose XMX combinations a GGML_SYCL_XMX_EMULATION build offers next to
+// the device's own, one bit each; GGML_SYCL_XMX_GATHER_SHAPES then chooses among all of them
+enum {
+    GGML_SYCL_XMX_EMULATED_HW_XEHPG = 1 << 0, // Arc A-series, ARL-H: the sub-group 8 combinations
+    GGML_SYCL_XMX_EMULATED_HW_XE2   = 1 << 1, // Xe2, Xe3, Xe-HPC: the sub-group 16 combinations
+};
+extern int g_ggml_sycl_xmx_emulated_hw;
 
 // GGML_SYCL_DYNAMIC_PRECISION: operand type of the XMX dequant-GEMM paths. F32 turns them off and
 // keeps the library GEMM in f32. A src1 precision request of an op [TAG_GGML_PREC] is always met.

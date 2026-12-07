@@ -9,7 +9,7 @@
 	import { McpServerCard, McpServerCardSkeleton } from '#lib/components/app/index.ts';
 	import { HealthCheckStatus } from '#lib/enums/index.ts';
 	import { mcpStore, toolsStore } from '#lib/stores/index.ts';
-	import { goto } from '$app/navigation';
+	import { goto } from '#lib/utils/navigation.ts';
 	import { page } from '$app/state';
 	import { onMount } from 'svelte';
 	import { fade } from 'svelte/transition';

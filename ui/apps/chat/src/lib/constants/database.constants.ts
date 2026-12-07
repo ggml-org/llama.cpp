@@ -5,11 +5,6 @@
  * naming changes.
  */
 
-import { STORAGE_APP_NAME } from './storage.constants';
-
-/** IndexedDB database name */
-export const DB_NAME = STORAGE_APP_NAME;
-
 /** IndexedDB store / table names */
 export const IDXDB_TABLES = {
 	conversations: 'conversations',

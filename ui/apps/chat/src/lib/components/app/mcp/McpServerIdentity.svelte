@@ -43,7 +43,7 @@
 	<TruncatedText class={nameClass ?? ''} text={displayName ?? ''} />
 
 	{#if showVersion && serverInfo?.version}
-		<Badge class="h-4 max-w-24 min-w-0 shrink px-1 text-[10px]" variant="secondary">
+		<Badge class="h-4 max-w-24 min-w-0 shrink px-1 text-caption-sm" variant="secondary">
 			<TruncatedText text={`v${serverInfo.version}`} />
 		</Badge>
 	{/if}
@@ -54,7 +54,7 @@
 			class="shrink-0 text-muted-foreground hover:text-foreground"
 			href={safeWebsiteUrl}
 			onclick={(e) => e.stopPropagation()}
-			rel="noopener noreferrer"
+			rel="external noopener noreferrer"
 			target="_blank"
 		>
 			<ExternalLink class="size-icon-xs" />

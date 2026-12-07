@@ -30,7 +30,7 @@ const uint32_t D_pad = HSK_pad > HSV_pad ? HSK_pad : HSV_pad;
 
 // Flipped coopmat1 FA: each subgroup owns 16 Q rows and the full head dim. K/V tiles are either
 // staged once per workgroup in LDS or, with FLIP_DIRECT, loaded by each subgroup from global memory.
-// Requires gqa_ratio == 1, aligned KV, f16/bf16 K/V, HSK/HSV multiples of 16, Br == row_split * 16.
+// Requires gqa_ratio == 1, f16/bf16 K/V, HSK/HSV multiples of 8, Br == row_split * 16.
 
 const uint32_t FL_LPR = SubGroupSize / 16;
 const uint32_t FL_CPL = Bc / FL_LPR;
@@ -134,7 +134,8 @@ void fl_load_k(const uint32_t j, const uint32_t k_offset) {
         if (idx < Bc * HSK_pad / 8) {
             const uint32_t c = idx / (HSK_pad / 8);
             const uint32_t d = idx % (HSK_pad / 8);
-            fl_kr[l] = data_ku[(k_offset + (j * Bc + c) * k_stride) / 8 + d];
+            uint32_t row;
+            fl_kr[l] = (HSK == HSK_pad || d < HSK / 8) && fa_kv_index(j * Bc + c, row) ? data_ku[(k_offset + row * k_stride) / 8 + d] : uvec4(0);
         }
     }
 }
@@ -148,7 +149,8 @@ void fl_load_v(const uint32_t j, const uint32_t v_offset) {
             if (FL_VT) {
                 c = (gl_LocalInvocationIndex / (HSV_pad / 8)) * FL_VLD + l;
             }
-            fl_vr[l] = data_vu[(v_offset + (j * Bc + c) * v_stride) / 8 + d];
+            uint32_t row;
+            fl_vr[l] = (HSV == HSV_pad || d < HSV / 8) && fa_kv_index(j * Bc + c, row) ? data_vu[(v_offset + row * v_stride) / 8 + d] : uvec4(0);
         }
     }
 }
@@ -221,6 +223,15 @@ void fl_rescale(inout coopmat<ACC_TYPE, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAc
 
 void main() {
     init_indices();
+
+    // Head-major workgroup order for many row tiles: co-resident workgroups share a row tile, so they stay in KV lockstep
+    if (FLIP_DIRECT && p.k_num == 1 && !USE_SPARSE && gl_NumWorkGroups.x >= 16) {
+        const uint32_t lin = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+        i = lin / gl_NumWorkGroups.y;
+        iq2 = lin % gl_NumWorkGroups.y;
+        ik2 = iq2 / rk2;
+        iv2 = iq2 / rv2;
+    }
 
     const uint32_t sg = gl_SubgroupID;
     const uint32_t lane = gl_SubgroupInvocationID;
@@ -295,6 +306,8 @@ void main() {
     while (j < end_j) {
         const uint32_t jn = fl_next_tile(j + 1);
         const uint32_t mask_bits = fl_mask_bits(j);
+        const uint32_t col0 = j * Bc + lc * FL_CPL;
+        const uint32_t valid_cols = KV_bounds_check ? min(FL_CPL, KV - min(KV, col0)) : FL_CPL;
 
         if (!FLIP_DIRECT) {
             barrier();
@@ -304,6 +317,25 @@ void main() {
             if (jn < end_j) {
                 fl_load_k(jn, k_offset);
                 fl_load_v(jn, v_offset);
+            }
+        }
+
+        float bv[FL_CPL];
+        [[unroll]] for (uint32_t k = 0; k < FL_CPL; ++k) {
+            bv[k] = 0.0;
+        }
+        {
+            uint32_t bq, bh;
+            if (USE_BIAS && myrow < p.nem1 && fa_bias_row(sg * 16 + lr, bq, bh)) {
+                const uint32_t ioff = bq * p.KV + col0;
+                const uint32_t toff = (bq * p.neq2 + bh) * BiasBins;
+                uint32_t bin[FL_CPL];
+                [[unroll]] for (uint32_t k = 0; k < FL_CPL; ++k) {
+                    bin[k] = k < valid_cols ? uint32_t(data_bias_idx[ioff + k]) : 0;
+                }
+                [[unroll]] for (uint32_t k = 0; k < FL_CPL; ++k) {
+                    bv[k] = data_bias_table[toff + bin[k]];
+                }
             }
         }
 
@@ -342,10 +374,25 @@ void main() {
             }
         }
 
-        if (MASK_ENABLE && mask_bits != MASK_OPT_ALL_ZERO && myrow < p.nem1) {
-            const uint32_t moff = m_offset + myrow * KV + j * Bc + lc * FL_CPL;
+        if (MASK_ENABLE && (mask_bits != MASK_OPT_ALL_ZERO || USE_BIAS) && myrow < p.nem1) {
+            const uint32_t moff = m_offset + myrow * KV + col0;
+            if (!USE_BIAS || mask_bits != MASK_OPT_ALL_ZERO) {
+                [[unroll]] for (uint32_t k = 0; k < FL_CPL; ++k) {
+                    if (k < valid_cols) {
+                        bv[k] += float(data_m[moff + k]);
+                    }
+                }
+            }
             [[unroll]] for (uint32_t k = 0; k < FL_CPL; ++k) {
-                s[k] += slope_v * float(data_m[moff + k]);
+                s[k] += slope_v * bv[k];
+            }
+        }
+
+        if (KV_bounds_check) {
+            [[unroll]] for (uint32_t k = 0; k < FL_CPL; ++k) {
+                if (k >= valid_cols) {
+                    s[k] = -1.0 / 0.0;
+                }
             }
         }
 

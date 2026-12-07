@@ -1,8 +1,7 @@
 <script lang="ts">
-	import { Button } from '@ggml-org/llama-ui/ui/button';
 	import ModelsManager from '#lib/components/app/models/ModelsManager/ModelsManager.svelte';
-	import { APP_NAME, DISCOVER_ICON } from '#lib/constants/index.ts';
-	import { modelsStore, uiStore } from '#lib/stores/index.ts';
+	import { APP_NAME } from '#lib/constants/index.ts';
+	import { modelsStore } from '#lib/stores/index.ts';
 	import { onMount } from 'svelte';
 
 	// a direct load lands here before any chat has listed the models, and the root
@@ -24,29 +23,16 @@
 </svelte:head>
 
 <div
-	class="mx-auto flex h-[100dvh] w-full max-w-7xl flex-col gap-6 px-4 pt-(--page-top) md:px-8 md:pt-6"
+	class="mx-auto flex h-dvh w-full max-w-7xl flex-col gap-6 px-4 pt-(--page-top) md:px-8 md:pt-6"
 >
 	<div class="flex items-start gap-4">
 		<div class="flex min-w-0 flex-col gap-1">
-			<h1 class="text-2xl font-semibold tracking-tight">Models</h1>
+			<h1 class="text-heading tracking-tight">Models</h1>
 
-			<p class="text-sm text-muted-foreground">
+			<p class="text-body-sm text-muted-foreground">
 				Load, configure and remove the models this server can run.
 			</p>
 		</div>
-
-		{#if uiStore.isDiscoverEnabled}
-			<Button
-				class="ml-auto shrink-0 gap-1.5"
-				onclick={() => uiStore.openModelsDiscover()}
-				size="sm"
-				variant="tertiary"
-			>
-				<DISCOVER_ICON class="size-icon-md" />
-
-				Discover Models
-			</Button>
-		{/if}
 	</div>
 
 	<ModelsManager class="min-h-0" />

@@ -187,6 +187,8 @@ class GGUFReader:
             # Ensure alignment is a non-zero power of two
             if self.alignment == 0 or (self.alignment & (self.alignment - 1)) != 0:
                 raise ValueError('Invalid alignment: must be a non-zero power of two')
+            if self.alignment > self.data.nbytes:
+                raise ValueError(f'Declared general.alignment ({self.alignment}) exceeds the size of the input file ({self.data.nbytes} bytes)')
         padding = offs % self.alignment
         if padding != 0:
             offs += int(self.alignment - padding)
@@ -296,9 +298,13 @@ class GGUFReader:
         offset_tensor = self._get(offs, np.uint64)
         offs += int(offset_tensor.nbytes)
 
+        name = str(bytes(name_data), encoding = 'utf-8')
+        if '\0' in name:
+            raise ValueError(f'Tensor name {name!r} contains a NUL byte')
+
         return ReaderField(
             orig_offs,
-            str(bytes(name_data), encoding = 'utf-8'),
+            name,
             [name_len, name_data, n_dims, dims, raw_dtype, offset_tensor],
             [1, 3, 4, 5],
         )
@@ -308,6 +314,9 @@ class GGUFReader:
             orig_offs = offs
             kv_klen, kv_kdata = self._get_str(offs)
             offs += int(kv_klen.nbytes + kv_kdata.nbytes)
+            key = str(bytes(kv_kdata), encoding = 'utf-8')
+            if '\0' in key:
+                raise ValueError(f'Key {key!r} contains a NUL byte')
             raw_kv_type = self._get(offs, np.uint32)
             offs += int(raw_kv_type.nbytes)
             parts: list[npt.NDArray[Any]] = [kv_klen, kv_kdata, raw_kv_type]
@@ -316,7 +325,7 @@ class GGUFReader:
             parts += field_parts
             self._push_field(ReaderField(
                 orig_offs,
-                str(bytes(kv_kdata), encoding = 'utf-8'),
+                key,
                 parts,
                 [idx + idxs_offs for idx in field_idxs],
                 field_types,

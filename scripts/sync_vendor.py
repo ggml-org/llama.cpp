@@ -5,11 +5,11 @@ import os
 import sys
 import subprocess
 
-HTTPLIB_VERSION = "refs/tags/v0.67.0"
+HTTPLIB_VERSION = "refs/tags/v0.70.0"
 JSON_VERSION    = "v3.12.0"
 
-# stb has no release tag, so we pin a commit (stb_image v2.32)
-STB_COMMIT = "9f755b604db3492df2cbeb39bf84b81e3e3932e3"
+# stb has no release tag, so we pin a commit (stb_image v2.34)
+STB_COMMIT = "1da9ade1e66195252114f5da497f244704a6c58d"
 
 # used by examples/gguf-hash, these repos have no release tag, so we pin a commit
 XXHASH_COMMIT      = "9f465f1ea932d6ad9a26cd77496311ffa544cd68"

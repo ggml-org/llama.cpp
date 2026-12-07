@@ -1,6 +1,6 @@
 <script lang="ts">
-	import ChatFormPromptPickerArgumentInput from './ChatFormPromptPickerArgumentInput.svelte';
 	import { Button } from '@ggml-org/llama-ui/ui/button';
+	import { InputWithSuggestions } from '#lib/components/app/index.ts';
 	import type { MCPPromptInfo } from '#lib/types/index.ts';
 
 	interface Props {
@@ -40,16 +40,18 @@
 
 <form class="space-y-3 pt-4" onsubmit={onSubmit}>
 	{#each prompt.arguments ?? [] as arg (arg.name)}
-		<ChatFormPromptPickerArgumentInput
-			argument={arg}
+		<InputWithSuggestions
 			autocompleteIndex={activeAutocomplete === arg.name ? autocompleteIndex : 0}
 			isAutocompleteActive={activeAutocomplete === arg.name}
 			isLoadingSuggestions={loadingSuggestions[arg.name] ?? false}
+			name={arg.name}
 			onBlur={() => onArgBlur(arg.name)}
 			onFocus={() => onArgFocus(arg.name)}
 			onInput={(value) => onArgInput(arg.name, value)}
 			onKeydown={(e) => onArgKeydown(e, arg.name)}
 			onSelectSuggestion={(value) => onSelectSuggestion(arg.name, value)}
+			placeholder={arg.description || arg.name}
+			required={arg.required}
 			suggestions={suggestions[arg.name] ?? []}
 			value={promptArgs[arg.name] ?? ''}
 		/>
@@ -57,7 +59,7 @@
 
 	{#if promptError}
 		<div
-			class="flex items-start gap-2 rounded-lg border border-destructive/50 bg-destructive/10 px-3 py-2 text-sm text-destructive"
+			class="flex items-start gap-2 rounded-lg border border-destructive/50 bg-destructive/10 px-3 py-2 text-body-sm text-destructive"
 			role="alert"
 		>
 			<span class="shrink-0">⚠</span>

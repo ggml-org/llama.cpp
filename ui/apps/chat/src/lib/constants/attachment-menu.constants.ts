@@ -56,15 +56,38 @@ export const ATTACHMENT_FILE_ITEMS: AttachmentMenuItem[] = [
 	}
 ];
 
-export const ATTACHMENT_TOOLTIP_TEXT = 'Add files, prompts, tools or MCP Servers';
+/**
+ * What the add button offers: tools only while chats get tools, and MCP servers only while
+ * Enable MCP is on too.
+ */
+export function attachmentTooltipText(tools: boolean, mcp = tools): string {
+	if (!tools) return 'Add files or prompts';
+
+	return mcp ? 'Add files, prompts, tools or MCP Servers' : 'Add files, prompts or tools';
+}
 
 /** Text shared by the add menu's two surfaces: the desktop dropdown and the mobile drawer. */
 export const ATTACHMENT_MENU_TEXT = {
 	ADD_FILES: 'Add files',
 	ADD_TO_CHAT: 'Add to chat',
+	ALL_TOOLS: 'All tools',
+	BACK: 'Back',
+	CAMERA: 'Camera',
+	CLOSE: 'Close',
 	DESCRIPTION: 'Add files, system prompt or pick the tools the model may call',
+	DISABLE_GROUP: (group: string) => `Disable ${group}`,
+	ENABLE_GROUP: (group: string) => `Enable ${group}`,
+	LOADING_TOOLS: 'Loading tools...',
+	MCP_SERVERS: 'MCP Servers',
+	NO_ENABLED_MCP_SERVERS: 'Enable MCP Servers in Settings to use their tools',
+	NO_MCP_SERVERS: 'Add MCP Servers in Settings to use their tools',
+	NO_MCP_TOOLS: 'Your MCP Servers have no tools to offer yet: check them in Settings',
+	NO_TOOLS: 'No tools available',
+	NONE: 'None',
 	SYSTEM_MESSAGE: 'System Message',
-	TOOLS: 'Tools'
+	TOOLS: 'Tools',
+	TOOLS_FAILED: 'Failed to load tools',
+	WORKING_DIRECTORY: 'Working directory'
 } as const;
 
 /** Modality labels behind the file-upload row's enabled-when flags, both surfaces. */

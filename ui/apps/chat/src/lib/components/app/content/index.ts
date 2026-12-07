@@ -119,20 +119,35 @@ export { default as CollapsibleContentBlock } from './CollapsibleContentBlock.sv
  *   <pre>{output}</pre>
  * </CollapsibleTerminalBlock>
  * ```
+ *
+ * @deprecated No component uses it any more: the shell tool call draws its
+ * terminal frame inside a CollapsibleContentBlock row. Kept for its story and
+ * the lazy-body test until those move over.
  */
 export { default as CollapsibleTerminalBlock } from './CollapsibleTerminalBlock.svelte';
 
 /**
- * **MermaidPreview** - Interactive Mermaid diagram viewer
+ * **ShellPromptLine** - A shell command as a terminal prompt shows it
  *
- * Renders Mermaid-generated SVG diagrams with zoom, pan, and fit-to-view controls.
+ * The working directory (home abbreviated), a dim `$` and the command, optionally
+ * highlighted and with a typing cursor. Shared by the shell tool call and the
+ * background tasks list so both read the same.
+ */
+export { default as ShellPromptLine } from './ShellPromptLine.svelte';
+
+/**
+ * **MermaidPreview** - Pan and zoom viewer for a diagram's svg
+ *
+ * Shows a diagram (a Pele-drawn Mermaid block or an svg block) fitted to its box, with
+ * zoom, pan and download controls.
  *
  * **Features:**
- * - Mouse wheel zoom in/out
- * - Click-drag panning with pointer capture
- * - Fit to view and reset view controls
- * - Download as SVG
- * - Responsive scaling with viewBox detection
+ * - Fits the diagram until the user pans or zooms, also as the box resizes
+ * - Wheel and trackpad pinch zoom around the pointer; zoom buttons and +/- keys zoom
+ *   around the middle of the box, wherever the diagram has been panned to
+ * - Drag to pan, two-finger pinch on touch, double-click to zoom in, arrow keys to pan
+ * - Reset view (0) fits the diagram again
+ * - Download as SVG with the theme colors written in
  *
  * @example
  * ```svelte

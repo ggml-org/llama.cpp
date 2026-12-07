@@ -1,7 +1,3 @@
-#pragma clang diagnostic ignored "-Wunused-variable"
-#pragma clang diagnostic ignored "-Wunused-function"
-#pragma clang diagnostic ignored "-Wunused-but-set-variable"
-
 #include <HAP_farf.h>
 #include <stdint.h>
 
@@ -186,8 +182,6 @@ int op_timestep_embedding(struct htp_ops_context * octx) {
     const struct htp_timestep_kernel_params * kparams =
         (const struct htp_timestep_kernel_params *) octx->kernel_params;
 
-    const int32_t max_period = (int32_t) octx->op_params[1];
-
     // Only device 0 writes the output when running multi-device
     if (octx->ctx->mdev.count > 1 && octx->ctx->mdev.idx != 0) {
         return HTP_STATUS_OK;
@@ -209,7 +203,7 @@ int op_timestep_embedding(struct htp_ops_context * octx) {
     }
 
     FARF(HIGH, "timestep-embedding: %u timesteps dim %u max-period %d split-%s n-hvx %u chunk-rows %u\n",
-         kparams->n_rows, kparams->dim, max_period, kparams->split_cols ? "cols" : "rows", kparams->n_hvx, kparams->chunk_rows);
+         kparams->n_rows, kparams->dim, octx->op_params[1], kparams->split_cols ? "cols" : "rows", kparams->n_hvx, kparams->chunk_rows);
 
     work_queue_run(octx->ctx->hvx_queue, timestep_thread, &tctx, kparams->n_hvx);
 

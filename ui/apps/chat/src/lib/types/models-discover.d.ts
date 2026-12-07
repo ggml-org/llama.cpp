@@ -2,16 +2,6 @@ import type { ModelSidecar } from '#lib/constants/index.ts';
 import type { ModelDraftSidecar, ModelSelectableFileKind } from '#lib/enums/index.ts';
 import type { HfModelSibling } from '#lib/types/huggingface.js';
 
-/**
- * Option of a quant `<select>` in the download-options command builder; the
- * picks only compose the serve command and are not bound to the quant chips.
- */
-export interface ModelQuantOption {
-	/** Quant token, or the file name when the file carries no quant (e.g. BF16). */
-	label: string;
-	path: string;
-}
-
 /** Download state of a single repo entry, injected by the integration layer. */
 export interface ModelDownloadEntryState {
 	/** Server identifier the entry's actions (pause / resume / cancel / retry) target. */

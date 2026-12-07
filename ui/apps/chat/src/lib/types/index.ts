@@ -27,7 +27,6 @@ export type {
 	ApiChatCompletionToolCall,
 	ApiChatCompletionStreamChunk,
 	ApiChatCompletionResponse,
-	ApiSlotData,
 	ApiProcessingState,
 	ApiModelsLoadResponse,
 	ApiModelsListResponse,
@@ -41,9 +40,7 @@ export type {
 	HfCatalogBuild,
 	HfCatalogEntry,
 	HfCatalogSize,
-	HfModelApiResponse,
 	HfModelCardData,
-	HfModelDetails,
 	HfModelDetailInfo,
 	HfModelGguf,
 	HfModelInfo,
@@ -57,6 +54,7 @@ export type {
 export type {
 	AttachmentMenuItem,
 	ChatUploadedFile,
+	ChatUploadedVoice,
 	ChatAttachmentDisplayItem,
 	ChatMessageSiblingInfo,
 	ChatMessageActions,
@@ -82,7 +80,6 @@ export type {
 	FileMentionEntry,
 	ChatFormCommand,
 	ChatCommandsOptions,
-	ControlAction
 } from './chat.d';
 
 // Database types
@@ -122,7 +119,6 @@ export type {
 	ModelCompanionDraft,
 	ModelDownloadEntryState,
 	ModelQuantChip,
-	ModelQuantOption,
 	ModelSelectableFile
 } from './models-discover';
 
@@ -140,7 +136,8 @@ export type {
 	SettingsEntry,
 	SettingsSectionTitle,
 	SettingsSectionEntry,
-	SettingsSection
+	SettingsSection,
+	SettingsTarget
 } from './settings';
 
 // Common types
@@ -163,7 +160,6 @@ export type {
 	MCPCapabilitiesInfo,
 	MCPToolInfo,
 	MCPPromptInfo,
-	MCPConnectionDetails,
 	MCPPhaseCallback,
 	MCPConnection,
 	HealthCheckState,
@@ -183,7 +179,6 @@ export type {
 	Prompt,
 	GetPromptResult,
 	PromptMessage,
-	MCPProgressState,
 	MCPResourceAnnotations,
 	MCPResourceIcon,
 	MCPResource,
@@ -222,14 +217,13 @@ export type {
 	AgenticToolCallPayload,
 	AgenticMessage,
 	AgenticAssistantMessage,
-	AgenticToolCallList,
-	AgenticChatCompletionRequest,
 	AgenticSession,
 	AgenticFlowCallbacks,
 	AgenticFlowOptions,
 	AgenticFlowParams,
 	AgenticFlowResult,
 	SteeringMessage,
+	PendingPermissionRequest,
 	AgenticSection,
 	ToolResultLine,
 	ContinueIntent
@@ -240,6 +234,10 @@ export type { DesktopIconStripItem, MenuAction } from './navigation';
 
 // Tools types
 export type {
+	BackgroundTask,
+	BackgroundTaskLog,
+	BackgroundTaskOutput,
+	BackgroundTasksEvent,
 	EditFileEdit,
 	EditFileMeta,
 	EditFileTitleMeta,

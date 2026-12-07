@@ -33,3 +33,19 @@
 		</StateGalleryItem>
 	</StateGallery>
 </Story>
+
+<Story asChild name="Sizes">
+	<StateGallery columns={3} minItemWidth="9rem">
+		<StateGalleryItem label="Small">
+			<Label class="flex items-center gap-2"><Switch checked size="sm" /> Stream</Label>
+		</StateGalleryItem>
+
+		<StateGalleryItem label="Medium">
+			<Label class="flex items-center gap-2"><Switch checked size="md" /> Stream</Label>
+		</StateGalleryItem>
+
+		<StateGalleryItem label="Large">
+			<Label class="flex items-center gap-2"><Switch checked size="lg" /> Stream</Label>
+		</StateGalleryItem>
+	</StateGallery>
+</Story>

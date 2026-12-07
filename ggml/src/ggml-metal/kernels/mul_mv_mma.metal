@@ -301,6 +301,154 @@ kernel void kernel_mul_mv_mma_blk(
     mul_mv_mma_store<NT, RT>(acc, args, src2, dst, shmem, tile, tiisg, sgitg);
 }
 
+
+// f8_e4m3: 32 weights per block, no scale. a lane (m, j) holds bytes 4*j .. 4*j + 7
+// (j even); each byte is looked up in a 256-entry half table staged in threadgroup memory.
+struct mul_mv_mma_f8_e4m3 {
+    typedef block_f8_e4m3 block;
+    typedef ushort4       quants;
+
+    enum { qk = 32, b1 = 2 };
+
+    static short a_off(short fn) { return 2*fn; }
+    static short b_off(short fm) { return 8*(fm/2) + 2*(fm%2); }
+
+    static quants load(device const ushort * qs) { return ushort4(qs[0], qs[1], qs[2], qs[3]); }
+    static quants prep(quants q) { return q; }
+    static float2 prep_b1(float2 v) { return v; }
+
+    static bool b1_step(short s) { return s >= 2; }
+    static bool y_step (short s) { return s % 2 != 0; }
+
+    static half2 frag(quants q, short s, threadgroup const half * lut) {
+        const ushort2 w  = s < 2 ? q.xy : q.zw;
+        const ushort2 qq = s % 2 == 0 ? w : w >> 8;
+        return half2(lut[qq.x & 0xFF], lut[qq.y & 0xFF]);
+    }
+};
+
+template<short NT, short RT>
+kernel void kernel_mul_mv_mma_f8(
+        constant ggml_metal_kargs_mul_mv_ext & args,
+        device const char * src0,
+        device const char * src1,
+        device       char * dst,
+        device const char * src2,
+        threadgroup  char * shmem [[threadgroup(0)]],
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+    using Q = mul_mv_mma_f8_e4m3;
+
+    const short NSG = FC_mul_mv_mma_nsg;
+
+    const mul_mv_mma_tile tile = mul_mv_mma_tile_init<NT, RT>(args, tgpig, tiisg);
+
+    threadgroup half * lut = (threadgroup half *)(shmem + NSG*NT*RT*64*sizeof(float));
+    for (int i = sgitg*32 + tiisg; i < 256; i += NSG*32) {
+        lut[i] = (half) f8_e4m3_to_fp32(i);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    device const ushort * x[NT];
+    FOR_UNROLL (short t = 0; t < NT; ++t) {
+        x[t] = (device const ushort *) mul_mv_mma_src0_row(tile, args, src0, t) + Q::a_off(tile.fn);
+    }
+
+    device const float2 * y[RT][2];
+    FOR_UNROLL (short rt = 0; rt < RT; ++rt) {
+        FOR_UNROLL (short e = 0; e < 2; ++e) {
+            y[rt][e] = (device const float2 *) (mul_mv_mma_src1_row(tile, args, src1, rt, e) + Q::b_off(tile.fm));
+        }
+    }
+
+    float acc[RT][NT][2] = {};
+
+    const int nb = FC_mul_mv_mma_ne00/Q::qk;
+    constexpr short us_blk = sizeof(block_f8_e4m3)/2;
+
+    Q::quants q[NT];
+    float2 b0[RT][2];
+    float2 b1[RT][2];
+
+    const int ib0 = min((int) sgitg, nb - 1);
+    FOR_UNROLL (short t = 0; t < NT; ++t) {
+        device const ushort * qs = x[t] + ib0*us_blk;
+        q[t] = Q::load(qs);
+    }
+    load_mma_blk_b<Q, RT>(y, ib0, b0, b1);
+
+    for (int ib = sgitg; ib < nb; ib += NSG) {
+        Q::quants qc[NT];
+        float2 b0c[RT][2];
+        float2 b1c[RT][2];
+
+        FOR_UNROLL (short t = 0; t < NT; ++t) {
+            qc[t] = Q::prep(q[t]);
+        }
+        FOR_UNROLL (short rt = 0; rt < RT; ++rt) {
+            FOR_UNROLL (short e = 0; e < 2; ++e) {
+                b0c[rt][e] = b0[rt][e];
+                b1c[rt][e] = Q::prep_b1(b1[rt][e]);
+            }
+        }
+
+        const int ibn = min(ib + NSG, nb - 1);
+        FOR_UNROLL (short t = 0; t < NT; ++t) {
+            device const ushort * qs = x[t] + ibn*us_blk;
+            q[t] = Q::load(qs);
+        }
+        load_mma_blk_b<Q, RT>(y, ibn, b0, b1);
+
+        simdgroup_float8x8 mp[RT][NT];
+        FOR_UNROLL (short rt = 0; rt < RT; ++rt) {
+            FOR_UNROLL (short t = 0; t < NT; ++t) {
+                mp[rt][t] = make_filled_simdgroup_matrix<float, 8>(0.0f);
+            }
+        }
+
+        FOR_UNROLL (short s = 0; s < 4; ++s) {
+            simdgroup_float8x8 mb[RT];
+            FOR_UNROLL (short rt = 0; rt < RT; ++rt) {
+                const float2 v0 = Q::b1_step(s) ? b1c[rt][0] : b0c[rt][0];
+                const float2 v1 = Q::b1_step(s) ? b1c[rt][1] : b0c[rt][1];
+                mb[rt].thread_elements()[0] = Q::y_step(s) ? v0.y : v0.x;
+                mb[rt].thread_elements()[1] = Q::y_step(s) ? v1.y : v1.x;
+            }
+
+            FOR_UNROLL (short t = 0; t < NT; ++t) {
+                const half2 h = Q::frag(qc[t], s, lut);
+
+                simdgroup_half8x8 ma;
+                ma.thread_elements()[0] = h.x;
+                ma.thread_elements()[1] = h.y;
+
+                FOR_UNROLL (short rt = 0; rt < RT; ++rt) {
+                    simdgroup_multiply_accumulate(mp[rt][t], ma, mb[rt], mp[rt][t]);
+                }
+            }
+        }
+
+        FOR_UNROLL (short t = 0; t < NT; ++t) {
+            FOR_UNROLL (short rt = 0; rt < RT; ++rt) {
+                acc[rt][t][0] += mp[rt][t].thread_elements()[0];
+                acc[rt][t][1] += mp[rt][t].thread_elements()[1];
+            }
+        }
+    }
+
+    mul_mv_mma_store<NT, RT>(acc, args, src2, dst, shmem, tile, tiisg, sgitg);
+}
+
+typedef decltype(kernel_mul_mv_mma_f8<4, 1>) mul_mv_mma_f8_t;
+
+template [[host_name("kernel_mul_mv_mma_f8_e4m3_f32_nt1_rt1")]] kernel mul_mv_mma_f8_t kernel_mul_mv_mma_f8<1, 1>;
+template [[host_name("kernel_mul_mv_mma_f8_e4m3_f32_nt2_rt1")]] kernel mul_mv_mma_f8_t kernel_mul_mv_mma_f8<2, 1>;
+template [[host_name("kernel_mul_mv_mma_f8_e4m3_f32_nt4_rt1")]] kernel mul_mv_mma_f8_t kernel_mul_mv_mma_f8<4, 1>;
+template [[host_name("kernel_mul_mv_mma_f8_e4m3_f32_nt1_rt2")]] kernel mul_mv_mma_f8_t kernel_mul_mv_mma_f8<1, 2>;
+template [[host_name("kernel_mul_mv_mma_f8_e4m3_f32_nt2_rt2")]] kernel mul_mv_mma_f8_t kernel_mul_mv_mma_f8<2, 2>;
+template [[host_name("kernel_mul_mv_mma_f8_e4m3_f32_nt4_rt2")]] kernel mul_mv_mma_f8_t kernel_mul_mv_mma_f8<4, 2>;
+
 typedef decltype(kernel_mul_mv_mma_blk<4, 1, mul_mv_mma_q4_0>) mul_mv_mma_t;
 
 template [[host_name("kernel_mul_mv_mma_q4_0_f32_nt1_rt1")]] kernel mul_mv_mma_t kernel_mul_mv_mma_blk<1, 1, mul_mv_mma_q4_0>;
@@ -611,6 +759,7 @@ MUL_MV_MMA_GEN("bf16",    bfloat4x4,     1,     dequantize_bf16)
 MUL_MV_MMA_GEN("q1_0",    block_q1_0,    8,     dequantize_q1_0)
 MUL_MV_MMA_GEN("q2_0",    block_q2_0,    4,     dequantize_q2_0)
 MUL_MV_MMA_GEN("mxfp4",   block_mxfp4,   2,     dequantize_mxfp4)
+MUL_MV_MMA_GEN("nvfp4",   block_nvfp4,   4,     dequantize_nvfp4)
 MUL_MV_MMA_GEN("q2_K",    block_q2_K,    QK_NL, dequantize_q2_K)
 MUL_MV_MMA_GEN("q3_K",    block_q3_K,    QK_NL, dequantize_q3_K)
 MUL_MV_MMA_GEN("iq2_xxs", block_iq2_xxs, QK_NL, dequantize_iq2_xxs)

@@ -17,7 +17,7 @@
 	overflow-x: visible;
 	border-radius: 0;
 	border: none;
-	font-size: 0.875rem;
+	font-size: 1em;
 }
 
 /* Base typography styles */
@@ -92,20 +92,21 @@
 	opacity: 0.7;
 }
 
-/* Inline code */
+/* Inline code. Code is set at the size of the text around it, here and in the blocks below: Llama Mono
+   has Llama Sans's x-height, so the two read as one size without the mono being scaled down. */
 .markdown-content :global(code:not(pre code)) {
-	background: var(--muted);
-	color: var(--muted-foreground);
+	background: var(--surface-muted);
+	color: var(--fg-muted);
 	padding: 0.125rem 0.375rem;
 	border-radius: 0.375rem;
-	font-size: 0.875rem;
+	font-size: 1em;
 }
 
 .markdown-content :global(pre) {
 	display: inline;
 	margin: 0 !important;
 	overflow: hidden !important;
-	background: var(--muted);
+	background: var(--surface-muted);
 	overflow-x: auto;
 	border-radius: 1rem;
 	border: none;
@@ -119,12 +120,12 @@
 
 .markdown-content :global(code) {
 	background: transparent;
-	color: var(--code-foreground);
+	color: var(--fg-code);
 }
 
 /* Links */
 .markdown-content :global(a) {
-	color: var(--primary);
+	color: var(--action-primary);
 	text-decoration: underline;
 	text-underline-offset: 2px;
 	transition: color 0.2s ease;
@@ -134,7 +135,7 @@
 
 @media (hover: hover) and (pointer: fine) {
 	.markdown-content :global(a:hover) {
-		color: var(--primary);
+		color: var(--action-primary);
 	}
 }
 
@@ -157,7 +158,7 @@
 }
 
 .markdown-content :global(li::marker) {
-	color: var(--muted-foreground);
+	color: var(--fg-muted);
 }
 
 /* Nested lists */
@@ -187,54 +188,107 @@
 
 /* Blockquotes */
 .markdown-content :global(blockquote) {
-	border-left: 4px solid var(--border);
+	border-left: 4px solid var(--line-default);
 	padding: 0.5rem 1rem;
 	margin: 1.5rem 0;
 	font-style: italic;
-	color: var(--muted-foreground);
-	background: var(--muted);
+	color: var(--fg-muted);
+	background: var(--surface-muted);
 	border-radius: 0 0.375rem 0.375rem 0;
 }
 
-/* Tables */
+/* Tables: one hairline under each row, no cell grid and no outer frame. The
+   header is set heavier instead of filled, so it reads without a band. */
 .markdown-content :global(table) {
+	/* one line colour for the whole table, so a tinted surface can retint it once */
+	--table-line: color-mix(in oklch, var(--line-default) 55%, transparent);
+
 	width: 100%;
-	margin: 1.5rem 0;
+	margin: 1rem 0;
 	border-collapse: collapse;
-	border: 1px solid var(--border);
-	border-radius: 0.375rem;
-	overflow: hidden;
+	/* a table is reference material, so it sits a step under the prose */
+	font-size: 0.875rem;
+	line-height: 1.5;
+	/* a column of numbers keeps its digits under each other */
+	font-variant-numeric: tabular-nums;
+}
+
+.markdown-content :global(th),
+.markdown-content :global(td) {
+	/* wide gutters carry the column separation that the vertical rules used to */
+	padding: 0.5rem 1.25rem;
+	text-align: start;
+	vertical-align: top;
+	border-bottom: 1px solid var(--table-line);
+}
+
+/* the outer columns line up with the prose above and below the table */
+.markdown-content :global(:is(th, td):first-child) {
+	padding-inline-start: 0;
+}
+
+.markdown-content :global(:is(th, td):last-child) {
+	padding-inline-end: 0;
 }
 
 .markdown-content :global(th) {
-	background: hsl(var(--muted) / 0.3);
-	border: 1px solid var(--border);
-	padding: 0.5rem 0.75rem;
-	text-align: left;
+	/* a header that wraps to two lines keeps its second line on the rule */
+	padding-block: 0.375rem 0.5rem;
 	font-weight: 600;
+	vertical-align: bottom;
 }
 
-.markdown-content :global(td) {
-	border: 1px solid var(--border);
-	padding: 0.5rem 0.75rem;
+/* GFM column alignment arrives as an align attribute, which any authored
+   text-align beats, so the three cases are restated rather than inherited */
+.markdown-content :global(:is(th, td)[align='left']) {
+	text-align: start;
 }
 
-.markdown-content :global(tr:nth-child(even)) {
-	background: hsl(var(--muted) / 0.1);
+.markdown-content :global(:is(th, td)[align='center']) {
+	text-align: center;
 }
 
-/* User message markdown should keep table borders visible on light primary backgrounds */
-div.markdown-user-content :global(table),
-div.markdown-user-content :global(th),
-div.markdown-user-content :global(td),
-div.markdown-user-content :global(.table-wrapper) {
-	border-color: currentColor;
+.markdown-content :global(:is(th, td)[align='right']) {
+	text-align: end;
+}
+
+/* A table this wide is scrolled either way, so its columns keep a width a word
+   can sit on instead of crumbling to three lines each */
+.markdown-content :global(.table-wrapper table:has(th:nth-child(6)) :is(th, td)) {
+	min-width: 7rem;
+}
+
+/* a flag or a path stays one token in its cell, and the wrapper scrolls */
+.markdown-content :global(:is(th, td) code:not(pre code)) {
+	white-space: nowrap;
+}
+
+/* a list restored into a cell keeps the row as tight as its neighbours */
+.markdown-content :global(:is(th, td) :is(ul, ol)) {
+	margin: 0;
+	padding-inline-start: 1.125rem;
+}
+
+.markdown-content :global(:is(th, td) li) {
+	margin-bottom: 0.125rem;
+}
+
+/* A user bubble breaks at anywhere to fit its width, which pulls a table's
+   columns down to a few letters each; break-word keeps the min-content width */
+div.markdown-user-content :global(:is(th, td)) {
+	overflow-wrap: break-word;
+	word-break: normal;
+}
+
+/* ...and its hairlines stay visible on the tinted bubble background */
+div.markdown-user-content :global(table) {
+	--table-line: color-mix(in oklch, currentColor 25%, transparent);
 }
 
 /* Horizontal rules */
 .markdown-content :global(hr) {
 	border: none;
-	border-top: 1px solid var(--border);
+	border-top: 1px solid var(--line-default);
 	margin: 1.5rem 0;
 }
 
@@ -254,8 +308,8 @@ div.markdown-user-content :global(.table-wrapper) {
 .markdown-content :global(.code-block-wrapper) {
 	border-radius: 0.75rem;
 	overflow: hidden;
-	border: 1px solid color-mix(in oklch, var(--border) 30%, transparent);
-	background: var(--code-background);
+	border: 1px solid color-mix(in oklch, var(--line-default) 30%, transparent);
+	background: var(--surface-code);
 	box-shadow: 0 1px 2px 0 rgb(0 0 0 / 0.05);
 	min-height: var(--min-message-height);
 	max-height: var(--max-message-height);
@@ -270,7 +324,7 @@ div.markdown-user-content :global(.table-wrapper) {
 }
 
 .markdown-content:global(.dark) :global(.code-block-wrapper) {
-	border-color: color-mix(in oklch, var(--border) 20%, transparent);
+	border-color: color-mix(in oklch, var(--line-default) 20%, transparent);
 }
 
 /* Scroll container for code blocks (both streaming and completed) */
@@ -329,7 +383,7 @@ div.markdown-user-content :global(.table-wrapper) {
 	justify-content: center;
 	padding: 0;
 	background: transparent;
-	color: var(--code-foreground);
+	color: var(--fg-code);
 	cursor: pointer;
 	transition: all 0.2s ease;
 }
@@ -350,7 +404,7 @@ div.markdown-user-content :global(.table-wrapper) {
 
 /* Pressed state marks the source view as active */
 .markdown-content :global(.toggle-source-btn[aria-pressed='true']) {
-	color: var(--primary);
+	color: var(--action-primary);
 }
 
 .markdown-content :global(.code-block-wrapper pre) {
@@ -358,12 +412,12 @@ div.markdown-user-content :global(.table-wrapper) {
 	margin: 0;
 	border-radius: 0;
 	border: none;
-	font-size: 0.875rem;
+	font-size: 1em;
 }
 
 /* Mentions and hashtags */
 .markdown-content :global(.mention) {
-	color: hsl(var(--primary));
+	color: hsl(var(--action-primary));
 	font-weight: 500;
 	text-decoration: none;
 }
@@ -375,7 +429,7 @@ div.markdown-user-content :global(.table-wrapper) {
 }
 
 .markdown-content :global(.hashtag) {
-	color: hsl(var(--primary));
+	color: hsl(var(--action-primary));
 	font-weight: 500;
 	text-decoration: none;
 }
@@ -386,21 +440,10 @@ div.markdown-user-content :global(.table-wrapper) {
 	}
 }
 
-/* Advanced table enhancements */
-.markdown-content :global(table) {
-	transition: all 0.2s ease;
-}
-
+/* A row lights up under the pointer, to follow a value across a wide table */
 @media (hover: hover) and (pointer: fine) {
-	.markdown-content :global(table:hover) {
-		box-shadow:
-			0 4px 6px -1px rgb(0 0 0 / 0.1),
-			0 2px 4px -2px rgb(0 0 0 / 0.1);
-	}
-
-	.markdown-content :global(th:hover),
-	.markdown-content :global(td:hover) {
-		background: var(--muted);
+	.markdown-content :global(tbody tr:hover td) {
+		background: color-mix(in oklch, var(--surface-muted) 45%, transparent);
 	}
 }
 
@@ -410,13 +453,8 @@ div.markdown-user-content :global(.table-wrapper) {
 	color: inherit;
 }
 
-.markdown-user-content :global(table:hover) {
-	box-shadow: none;
-}
-
-.markdown-user-content :global(th:hover),
-.markdown-user-content :global(td:hover) {
-	background: inherit;
+.markdown-user-content :global(tbody tr:hover td) {
+	background: transparent;
 }
 
 /* Enhanced blockquotes */
@@ -428,7 +466,7 @@ div.markdown-user-content :global(.table-wrapper) {
 @media (hover: hover) and (pointer: fine) {
 	.markdown-content :global(blockquote:hover) {
 		border-left-width: 6px;
-		background: var(--muted);
+		background: var(--surface-muted);
 		transform: translateX(2px);
 	}
 }
@@ -439,7 +477,7 @@ div.markdown-user-content :global(.table-wrapper) {
 	top: -0.5rem;
 	left: 0.5rem;
 	font-size: 3rem;
-	color: var(--muted-foreground);
+	color: var(--fg-muted);
 	font-family: serif;
 	line-height: 1;
 }
@@ -487,7 +525,7 @@ div.markdown-user-content :global(.table-wrapper) {
 .markdown-content :global(hr) {
 	border: none;
 	height: 2px;
-	background: linear-gradient(to right, transparent, var(--border), transparent);
+	background: linear-gradient(to right, transparent, var(--line-default), transparent);
 	margin: 2rem 0;
 	position: relative;
 }
@@ -500,23 +538,22 @@ div.markdown-user-content :global(.table-wrapper) {
 	transform: translate(-50%, -50%);
 	width: 1rem;
 	height: 1rem;
-	background: var(--border);
+	background: var(--line-default);
 	border-radius: 50%;
 }
 
-/* Scrollable tables */
+/* Scrollable tables: the wrapper is only a scroll port. The hairlines belong to
+   the rows, so a table that fits shows no box around it */
 .markdown-content :global(.table-wrapper) {
 	overflow-x: auto;
-	margin: 1.5rem 0;
-	border-radius: 0.5rem;
-	border: 1px solid var(--border);
+	margin: 1rem 0;
 	/* a wide table scrolls here, it does not widen the column */
 	max-width: 100%;
+	overscroll-behavior-x: contain;
 }
 
 .markdown-content :global(.table-wrapper table) {
 	margin: 0;
-	border: none;
 }
 
 /* Responsive adjustments */
@@ -533,25 +570,17 @@ div.markdown-user-content :global(.table-wrapper) {
 		font-size: 1.125rem;
 	}
 
-	.markdown-content :global(table) {
-		font-size: 0.875rem;
-	}
-
+	/* a narrower gutter, and no full-bleed: it hid the outer columns */
 	.markdown-content :global(th),
 	.markdown-content :global(td) {
-		padding: 0.375rem 0.5rem;
-	}
-
-	/* no full-bleed: it hid the outer columns */
-	.markdown-content :global(.table-wrapper) {
-		margin: 1rem 0;
+		padding-inline: 0.875rem;
 	}
 }
 
 /* Dark mode adjustments */
 @media (prefers-color-scheme: dark) and (hover: hover) and (pointer: fine) {
 	.markdown-content :global(blockquote:hover) {
-		background: var(--muted);
+		background: var(--surface-muted);
 	}
 }
 
@@ -563,8 +592,8 @@ div.markdown-user-content :global(.table-wrapper) {
 	margin: 1.5rem 0;
 	padding: 1.5rem;
 	border-radius: 0.5rem;
-	background: var(--muted);
-	border: 1px dashed var(--border);
+	background: var(--surface-muted);
+	border: 1px dashed var(--line-default);
 }
 
 .markdown-content :global(.image-error-content) {
@@ -572,7 +601,7 @@ div.markdown-user-content :global(.table-wrapper) {
 	flex-direction: column;
 	align-items: center;
 	gap: 0.75rem;
-	color: var(--muted-foreground);
+	color: var(--fg-muted);
 	text-align: center;
 }
 
@@ -591,9 +620,9 @@ div.markdown-user-content :global(.table-wrapper) {
 	padding: 0.5rem 1rem;
 	font-size: 0.875rem;
 	font-weight: 500;
-	color: var(--primary);
-	background: var(--background);
-	border: 1px solid var(--border);
+	color: var(--action-primary);
+	background: var(--surface-page);
+	border: 1px solid var(--line-default);
 	border-radius: 0.375rem;
 	text-decoration: none;
 	transition: all 0.2s ease;
@@ -601,8 +630,8 @@ div.markdown-user-content :global(.table-wrapper) {
 
 @media (hover: hover) and (pointer: fine) {
 	.markdown-content :global(.image-error-link:hover) {
-		background: var(--muted);
-		border-color: var(--primary);
+		background: var(--surface-muted);
+		border-color: var(--action-primary);
 	}
 }
 
@@ -634,7 +663,7 @@ div.markdown-user-content :global(.table-wrapper) {
 .markdown-content :global(.mermaid-error) {
 	max-width: 100%;
 	padding: 1rem;
-	color: var(--destructive);
+	color: var(--fg-danger);
 	font-family: var(--font-mono);
 	font-size: 0.8125rem;
 	/* the caret line under the source must line up character by character */
@@ -671,8 +700,8 @@ div.markdown-user-content :global(.table-wrapper) {
 	margin: 1.5rem 0;
 	border-radius: 0.75rem;
 	overflow: hidden;
-	border: 1px solid color-mix(in oklch, var(--border) 30%, transparent);
-	background: var(--code-background);
+	border: 1px solid color-mix(in oklch, var(--line-default) 30%, transparent);
+	background: var(--surface-code);
 	box-shadow: 0 1px 2px 0 rgb(0 0 0 / 0.05);
 	position: relative;
 	min-height: var(--min-message-height);
@@ -681,7 +710,7 @@ div.markdown-user-content :global(.table-wrapper) {
 
 .markdown-content:global(.dark) :global(.mermaid-block-wrapper),
 .markdown-content:global(.dark) :global(.svg-block-wrapper) {
-	border-color: color-mix(in oklch, var(--border) 20%, transparent);
+	border-color: color-mix(in oklch, var(--line-default) 20%, transparent);
 }
 
 .markdown-content :global(.mermaid-scroll-container),
@@ -761,7 +790,7 @@ div.markdown-user-content :global(.table-wrapper) {
 	margin: 0;
 	border-radius: 0;
 	border: none;
-	font-size: 0.875rem;
+	font-size: 1em;
 }
 
 .markdown-content :global([data-view-mode='source'] .mermaid-scroll-container),
@@ -786,7 +815,7 @@ div.markdown-user-content :global(.table-wrapper) {
 	align-items: center;
 	justify-content: center;
 	padding: 3rem;
-	color: var(--muted-foreground);
+	color: var(--fg-muted);
 }
 
 .markdown-content :global(.mermaid-loading-text) {

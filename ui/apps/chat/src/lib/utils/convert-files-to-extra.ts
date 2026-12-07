@@ -1,11 +1,12 @@
+import { clampPdfDpi } from './pdf-dpi';
 import { convertPDFToImage, convertPDFToText } from './pdf-processing';
 import { isSvgMimeType, svgBase64UrlToPngDataURL } from './svg-to-png';
 import { isLikelyTextFile, readFileAsText } from './text-files';
 import { isWebpMimeType, webpBase64UrlToPngDataURL } from './webp-to-png';
-import { SETTINGS_KEYS } from '#lib/constants/index.ts';
 import { AttachmentType, FileTypeCategory, SpecialFileType } from '#lib/enums/index.ts';
 import { modelsStore } from '#lib/stores/models/index.svelte.ts';
 import { settingsStore } from '#lib/stores/settings/index.svelte.ts';
+import { voiceTranscriptsStore } from '#lib/stores/voice-transcripts.svelte.ts';
 import type {
 	ChatUploadedFile,
 	DatabaseMessageExtra,
@@ -83,13 +84,21 @@ export async function parseFilesToMessageExtras(
 			// Process audio files (MP3 and WAV)
 			try {
 				const base64Data = await readFileAsBase64(file.file);
+				// a voice message keeps its waveform, and its transcript once it is there
+				const transcript = file.voice ? voiceTranscriptsStore.transcriptOf(file.name) : undefined;
 
 				extras.push({
 					base64Data: base64Data,
 					mimeType: file.type,
 					name: file.name,
 					size: file.size,
-					type: AttachmentType.AUDIO
+					type: AttachmentType.AUDIO,
+					...(file.voice && {
+						durationMs: file.voice.durationMs,
+						peaks: file.voice.peaks,
+						voice: true as const,
+						...(transcript !== undefined && { transcript })
+					})
 				});
 			} catch (error) {
 				console.error(`Failed to process audio file ${file.name}:`, error);
@@ -118,32 +127,13 @@ export async function parseFilesToMessageExtras(
 				const hasVisionSupport = activeModelId
 					? modelsStore.props.modelSupportsVision(activeModelId)
 					: false;
-
-				// Force PDF-to-text for non-vision models
-				let shouldProcessAsImages = Boolean(currentConfig.pdfAsImage) && hasVisionSupport;
-
-				// If user had pdfAsImage enabled but model doesn't support vision, update setting and notify
-				if (currentConfig.pdfAsImage && !hasVisionSupport) {
-					console.log('Non-vision model detected: forcing PDF-to-text mode and updating settings');
-
-					// Update the setting in localStorage
-					settingsStore.updateConfig(SETTINGS_KEYS.PDF_AS_IMAGE, false);
-
-					// Show toast notification to user
-					toast.warning(
-						'PDF setting changed: Non-vision model detected, PDFs will be processed as text instead of images.',
-						{
-							duration: 5000
-						}
-					);
-
-					shouldProcessAsImages = false;
-				}
+				// a model without vision gets the text instead, and the setting stays as it is
+				const shouldProcessAsImages = Boolean(currentConfig.pdfAsImage) && hasVisionSupport;
 
 				if (shouldProcessAsImages) {
 					// Process PDF as images (only for vision models)
 					try {
-						const images = await convertPDFToImage(file.file);
+						const images = await convertPDFToImage(file.file, clampPdfDpi(currentConfig.pdfDpi));
 						// kept for the preview's Text view; the model only receives the images
 						const content = file.textContent ?? (await convertPDFToText(file.file).catch(() => ''));
 
