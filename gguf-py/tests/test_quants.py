@@ -250,7 +250,6 @@ def do_test(libggml_path: Path, quick: bool = False, user_type: GGMLQuantization
                 logger.info(f"Dequantization from random f16 data as {qtype.name} matches exactly ✅")
 
 
-
 def do_test_ptq1_contract(libggml_path: Path):
     import math
 
@@ -325,7 +324,7 @@ def do_test_ptq1_contract(libggml_path: Path):
         except gguf.quants.QuantError:
             continue
         raise AssertionError(f"PTQ1_0 accepted non-block-aligned width {width}")
-    print("PTQ1_0 contract: C/Python/scalar bytes, golden blocks, lossless g128, all-byte decode, TQ1_0 control, invalid widths passed")
+    logger.info("PTQ1_0 contract: C/Python/scalar bytes, golden blocks, lossless g128, all-byte decode, TQ1_0 control, invalid widths passed")
 
 
 if __name__ == "__main__":

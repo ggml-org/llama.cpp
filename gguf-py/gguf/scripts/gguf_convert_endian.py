@@ -38,6 +38,7 @@ byteswap_tensors: dict[gguf.GGMLQuantizationType, tuple[tuple[int, type[np.unsig
     gguf.GGMLQuantizationType.IQ4_XS: ((0,   np.uint16), (2, np.uint16)),                  # d, scales_h
     gguf.GGMLQuantizationType.TQ1_0:  ((52,  np.uint16),),                                 # d
     gguf.GGMLQuantizationType.TQ2_0:  ((64,  np.uint16),),                                 # d
+    gguf.GGMLQuantizationType.PTQ1_0: ((26,  np.uint16),),                                 # d
     gguf.GGMLQuantizationType.MXFP4:  (),                                                  # noop
     gguf.GGMLQuantizationType.NVFP4:  (),                                                  # noop
     gguf.GGMLQuantizationType.F8_E4M3: (),                                                 # noop

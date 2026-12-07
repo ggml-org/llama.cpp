@@ -11,6 +11,7 @@
 #include <math.h>
 #include <stdio.h>
 #include <string>
+#include <cstring>
 #include <vector>
 
 #if defined(_MSC_VER)
@@ -442,10 +443,14 @@ static int test_ptq1_0_roundtrip(bool verbose) {
         std::vector<float> block(128, (float) value);
         std::vector<uint8_t> encoded(28);
         qfns->from_float_ref(block.data(), encoded.data(), 128);
+        // the scale is a ggml_half in host byte order, so compare against the host encoding of 0 or 1
+        const ggml_fp16_t d = ggml_fp32_to_fp16(value == 0 ? 0.0f : 1.0f);
+        uint8_t d_bytes[2];
+        memcpy(d_bytes, &d, sizeof(d_bytes));
         for (size_t i = 0; i < encoded.size(); ++i) {
             const uint8_t expected = i < 24 ? (value == 0 ? 128 : value == 1 ? 255 : 0) :
                                      i < 26 ? (value == 0 ? 127 : value == 1 ? 253 : 0) :
-                                     i == 26 || value == 0 ? 0 : 60;
+                                     d_bytes[i - 26];
             byte_failures += encoded[i] != expected;
         }
     }
