@@ -109,8 +109,8 @@ export { default as SettingsChatFields } from './SettingsChat/SettingsChatFields
 export { default as SettingsChatFieldsInset } from './SettingsChat/SettingsChatFieldsInset.svelte';
 
 /**
- * Phone settings: a full-height sheet whose rows push each section, its advanced settings and the
- * tools onto a stack of pages. Changes apply as they are made.
+ * Phone settings: a full-height sheet whose rows push each section and its advanced
+ * settings onto a stack of pages. Changes apply as they are made.
  */
 export { default as SettingsSheet } from './SettingsSheet/SettingsSheet.svelte';
 

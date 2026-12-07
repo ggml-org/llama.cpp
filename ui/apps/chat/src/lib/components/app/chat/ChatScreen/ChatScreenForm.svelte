@@ -1,9 +1,9 @@
 <script lang="ts">
 	import { ChatForm } from '#lib/components/app/index.ts';
-	import { SETTINGS_KEYS, SYSTEM_MESSAGE_PLACEHOLDER } from '#lib/constants/index.ts';
+	import { SYSTEM_MESSAGE_PLACEHOLDER } from '#lib/constants/index.ts';
 	import { MessageRole } from '#lib/enums/index.ts';
 	import { useDraftMessages } from '#lib/hooks/use-draft-messages.svelte.ts';
-	import { chatStore, conversationsStore, deviceStore, settingsStore } from '#lib/stores/index.ts';
+	import { chatStore, conversationsStore, deviceStore } from '#lib/stores/index.ts';
 	import { hapticTap, shouldTypeToFocus } from '#lib/utils/index.ts';
 	import { afterNavigate } from '$app/navigation';
 	import { page } from '$app/state';
@@ -243,7 +243,6 @@
 		onUploadedFileRemove={handleUploadedFileRemove}
 		placeholder={isSystemMode ? 'System message...' : undefined}
 		showBackgroundTasks
-		singleRow={settingsStore.config[SETTINGS_KEYS.SINGLE_ROW_CHAT_FORM] !== false}
 		systemMode={isSystemMode}
 	/>
 </div>

@@ -73,11 +73,11 @@
 
 					<!-- the category is switched on and off as a whole; its tools keep their checkboxes -->
 					<Switch
-						aria-label="Enable {group.label}"
 						bind:checked={
 							() => conversationsStore.preferences.isGroupChecked(group),
 							() => void conversationsStore.preferences.toggleGroup(group)
 						}
+						aria-label="Enable {group.label}"
 						onclick={(event) => event.stopPropagation()}
 					/>
 				</Collapsible.Trigger>
