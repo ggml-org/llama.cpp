@@ -779,7 +779,8 @@ static __device__ T block_reduce(T val, [[maybe_unused]] T * shared_vals) {
     using policy = block_reduce_policy<reduce_method_t, T>;
     const unsigned int block_size = block_size_template == 0 ? blockDim.x : block_size_template;
 #if defined(GGML_USE_HIP)
-    if constexpr (ggml_cuda_get_physical_warp_size() == 64 && !std::is_same_v<T, half2>) {
+    // TODO: Enable wave64 for MAX when the DPP warp_reduce_max implementation is available.
+    if constexpr (ggml_cuda_get_physical_warp_size() == 64 && reduce_method_t == block_reduce_method::SUM && !std::is_same_v<T, half2>) {
         if (block_size >= 64 && block_size % 64 == 0) {
             assert(block_size <= 1024);
             if (block_size == 64) {
