@@ -767,7 +767,7 @@ static __global__ void mul_mat_vec_q(
         if (id < 0) {
             // a negative id skips the expert, its rows of the result are zero
             if (threadIdx.y == 0 && threadIdx.x < rows_per_cuda_block && (rows_per_cuda_block == 1 || uint32_t(row0 + threadIdx.x) < stride_col_dst)) {
-                dst[sample_dst*stride_sample_dst + channel_dst*stride_channel_dst + row0 + threadIdx.x] = 0.0f;
+                ggml_cuda_store_dst(dst, sample_dst*stride_sample_dst + channel_dst*stride_channel_dst + row0 + threadIdx.x, 0.0f, fusion.dst_bf16);
             }
             return;
         }
@@ -1059,7 +1059,7 @@ static __global__ void mul_mat_vec_q_moe(
     if (id < 0) {
         // a negative id skips the expert, its rows of the result are zero
         if (threadIdx.x < c_rows_per_block && (c_rows_per_block == 1 || uint32_t(row0 + threadIdx.x) < nrows_x)) {
-            dst[channel_dst*stride_channel_dst + token_idx*stride_col_dst + row0 + threadIdx.x] = 0.0f;
+            ggml_cuda_store_dst(dst, channel_dst*stride_channel_dst + token_idx*stride_col_dst + row0 + threadIdx.x, 0.0f, fusion.dst_bf16);
         }
         return;
     }

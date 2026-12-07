@@ -811,7 +811,7 @@ template <typename src_t, mmq_q8_1_ds_layout ds_layout>
 static __global__ void quantize_mmq_few_id_q8_1(
         const src_t * x_ptr, const int32_t * ids, void * vy_ptr, int * pairs, const int64_t ne00, const int64_t s11, const int64_t s12,
         const int ne11, const int n_experts, const int n_expert_used, const int64_t si1, const int npairs_max,
-        float * dst, const int nrows_dst, const int64_t stride_channel_dst, const int64_t stride_col_dst) {
+        float * dst, const int nrows_dst, const int64_t stride_channel_dst, const int64_t stride_col_dst, const bool dst_bf16) {
     // per expert: bit t set if token t uses it and the index of its first pair; then the total number of pairs
     extern __shared__ unsigned int data_mmq_few_id[];
     unsigned int * tokens = data_mmq_few_id;
@@ -887,9 +887,9 @@ static __global__ void quantize_mmq_few_id_q8_1(
     const int     it = blockIdx.x / n_expert_used;
     const int     is = blockIdx.x % n_expert_used;
     if (e < 0 && blockIdx.y == 0) {
-        float * dst_row = dst + it*stride_col_dst + is*stride_channel_dst;
+        float * dst_row = ggml_cuda_dst_ptr(dst, it*stride_col_dst + is*stride_channel_dst, dst_bf16);
         for (int i = threadIdx.x; i < nrows_dst; i += blockDim.x) {
-            dst_row[i] = 0.0f;
+            ggml_cuda_store_dst(dst_row, i, 0.0f, dst_bf16);
         }
     }
     if (e < 0 || i0 >= ne00) {
@@ -1108,7 +1108,7 @@ template <typename src_t>
 static void quantize_mmq_few_id_q8_1_cuda(
         const src_t * x, const int32_t * ids, void * vy, int * pairs, const mmq_q8_1_ds_layout ds_layout, const int64_t ne00, const int64_t s11, const int64_t s12,
         const int64_t ne11, const int64_t n_experts, const int64_t n_expert_used, const int64_t n_tokens, const int64_t si1, const int64_t npairs_max,
-        float * dst, const int64_t nrows_dst, const int64_t stride_channel_dst, const int64_t stride_col_dst, cudaStream_t stream) {
+        float * dst, const int64_t nrows_dst, const int64_t stride_channel_dst, const int64_t stride_col_dst, const bool dst_bf16, cudaStream_t stream) {
     GGML_ASSERT(ne00 % QK_K == 0);
     GGML_ASSERT(n_tokens <= 32); // one bit per token
 
@@ -1122,12 +1122,12 @@ static void quantize_mmq_few_id_q8_1_cuda(
         case MMQ_Q8_1_DS_LAYOUT_D4:
             ggml_cuda_kernel_launch(quantize_mmq_few_id_q8_1<src_t, MMQ_Q8_1_DS_LAYOUT_D4>, launch_params,
                 x, ids, vy, pairs, ne00, s11, s12, (int) ne11, (int) n_experts, (int) n_expert_used, si1, (int) npairs_max,
-                dst, (int) nrows_dst, stride_channel_dst, stride_col_dst);
+                dst, (int) nrows_dst, stride_channel_dst, stride_col_dst, dst_bf16);
             break;
         case MMQ_Q8_1_DS_LAYOUT_DS4:
             ggml_cuda_kernel_launch(quantize_mmq_few_id_q8_1<src_t, MMQ_Q8_1_DS_LAYOUT_DS4>, launch_params,
                 x, ids, vy, pairs, ne00, s11, s12, (int) ne11, (int) n_experts, (int) n_expert_used, si1, (int) npairs_max,
-                dst, (int) nrows_dst, stride_channel_dst, stride_col_dst);
+                dst, (int) nrows_dst, stride_channel_dst, stride_col_dst, dst_bf16);
             break;
         default:
             GGML_ABORT("fatal error");
@@ -1137,10 +1137,10 @@ static void quantize_mmq_few_id_q8_1_cuda(
 void quantize_mmq_few_id_q8_1_cuda(
         const void * x, const ggml_type type_src1, const int32_t * ids, void * vy, int * pairs, const mmq_q8_1_ds_layout ds_layout, const int64_t ne00, const int64_t s11, const int64_t s12,
         const int64_t ne11, const int64_t n_experts, const int64_t n_expert_used, const int64_t n_tokens, const int64_t si1, const int64_t npairs_max,
-        float * dst, const int64_t nrows_dst, const int64_t stride_channel_dst, const int64_t stride_col_dst, cudaStream_t stream) {
+        float * dst, const int64_t nrows_dst, const int64_t stride_channel_dst, const int64_t stride_col_dst, const bool dst_bf16, cudaStream_t stream) {
     quantize_launch_typed(x, type_src1, [&](auto * x_t) {
         quantize_mmq_few_id_q8_1_cuda(x_t, ids, vy, pairs, ds_layout, ne00, s11, s12, ne11, n_experts, n_expert_used, n_tokens, si1, npairs_max,
-            dst, nrows_dst, stride_channel_dst, stride_col_dst, stream);
+            dst, nrows_dst, stride_channel_dst, stride_col_dst, dst_bf16, stream);
     });
 }
 
