@@ -25,10 +25,12 @@
 </script>
 
 <Dialog.Root onOpenChange={handleOpenChange} {open}>
+	<!-- the width travels between the two measures rather than jumping, so the menu's space
+		     and the fade have something to happen against -->
 	<Dialog.Content
-		class="md:h-[calc(100vh-4rem)]! md:max-h-240! md:w-[calc(100vw-4rem)]! {showMenu
+		class="md:h-[calc(100vh-4rem)]! md:max-h-240! md:w-[calc(100vw-4rem)]! transition-[max-width] duration-300 ease-out {showMenu
 			? 'md:max-w-6xl!'
-			: 'md:max-w-3xl!'} flex flex-col p-0 md:p-6 gap-0"
+			: 'md:max-w-180!'} flex flex-col p-0 md:p-6 gap-0"
 		onOpenAutoFocus={(event) => {
 			// a phone keeps its keyboard down; a setting picked in the search takes the focus itself
 			if (deviceStore.isMobile || initialKey) event.preventDefault();
