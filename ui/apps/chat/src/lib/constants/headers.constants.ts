@@ -1,20 +1,14 @@
-import {
-	HF_BEARER_PREFIX,
-	HF_HEADER_AUTHORIZATION,
-	HF_HEADER_CONTENT_TYPE
-} from '@ggml-org/llama-huggingface';
-
 /** Number of trailing characters to keep visible when partially redacting mcp-session-id */
 const MCP_SESSION_ID_VISIBLE_CHARS = 5;
 
 /** HTTP header handling for API and MCP requests. */
 export const HEADERS = {
 	/** Canonical casing for the Authorization header (RFC 7235) */
-	AUTHORIZATION: HF_HEADER_AUTHORIZATION,
+	AUTHORIZATION: 'Authorization',
 	/** Bearer scheme prefix used for Authorization headers (RFC 6750) */
-	BEARER: HF_BEARER_PREFIX,
+	BEARER: 'Bearer ',
 	/** Content-Type HTTP header name */
-	CONTENT_TYPE: HF_HEADER_CONTENT_TYPE,
+	CONTENT_TYPE: 'Content-Type',
 	/** Partial-redaction rules for MCP headers: header name -> visible trailing chars */
 	PARTIAL_REDACT: new Map<string, number>([['mcp-session-id', MCP_SESSION_ID_VISIBLE_CHARS]]),
 
