@@ -167,6 +167,17 @@ if (NOT WIN32 AND LLAMA_BUILD_SERVER)
     # case (health 200 x 5 s + the 600 s request = ~1600 s), or a slow load is cut off before its exit code prints
     set_tests_properties(test-mtp-one-request PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 1800)
 
+    # engine#3926 regression arm: a vision request with --mmproj while MTP drafting is on, and a text request after
+    # it. Needs ONEBIT_Q4_MODEL (a GGUF with its own MTP head) and ONEBIT_Q4_MMPROJ; else SKIP (77), which is CI.
+    llama_test_cmd(
+        ${CMAKE_CURRENT_SOURCE_DIR}/test-mtp-mmproj-3926.sh
+        NAME test-mtp-mmproj-3926
+        LABEL behavior
+        ARGS ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}
+    )
+    # worst case is health 200 x 3 s + the 900 s vision request + the 600 s text request, plus loading a large GGUF
+    set_tests_properties(test-mtp-mmproj-3926 PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 2400)
+
     # llama.cpp#391: the fast greedy path's log line is the only observable of whether the optimisation was TAKEN.
     # A round of review pointed out that the line had no consumer, which is the same defect one level up from the
     # regression it exists to catch; this row is the consumer. Needs a small GGUF (CPU only), else SKIP (77).
