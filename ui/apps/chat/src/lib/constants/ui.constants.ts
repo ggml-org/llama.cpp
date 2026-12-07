@@ -12,6 +12,8 @@ import Settings from '@lucide/svelte/icons/settings';
 import { SidebarAction, ToolSource } from '#lib/enums/index.ts';
 import type { DesktopIconStripItem } from '#lib/types/index.ts';
 
+import { UI_DATA_ATTRS as LIB_UI_DATA_ATTRS } from '@ggml-org/llama-ui/constants';
+
 export { COLLAPSIBLE_TRANSITION_MS } from '@ggml-org/llama-ui/constants';
 
 /** Delay before a copied affordance resets from its check to the copy icon. */
@@ -71,12 +73,12 @@ export const SYSTEM_MESSAGE_PLACEHOLDER = 'System message';
 
 /** Data attributes for app-level DOM contracts. */
 export const UI_DATA_ATTRS = {
+	...LIB_UI_DATA_ATTRS,
 	ACTIVE: 'data-active',
 	ACTIVE_TAB: 'data-active-tab',
 	/** On <html> while the main chat form is expanded (a full-screen sheet on a phone). */
 	CHAT_FORM_SHEET: 'data-chat-form-sheet',
 	CONVERSATION_ROW: 'data-conversation-row',
-	HIGHLIGHT_THEME_PREVIEW: 'data-highlight-theme-preview',
 	PICKER_INDEX: 'data-picker-index',
 	RESULT_INDEX: 'data-result-index',
 	THUMBNAIL_INDEX: 'data-thumbnail-index'
