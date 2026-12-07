@@ -901,9 +901,9 @@ void ggml_pipeline_request_descriptor_sets(ggml_backend_vk_context *ctx, vk_pipe
 }
 
 void ggml_pipeline_allocate_descriptor_sets(ggml_backend_vk_context * ctx) {
-    // a graph being captured for replay uses its own descriptor pools and sets
-    auto & pools = ctx->active_capture_graph ? ctx->active_capture_graph->cached_descriptor_pools : ctx->descriptor_pools;
-    auto & all_sets = ctx->active_capture_graph ? ctx->active_capture_graph->cached_descriptor_sets : ctx->descriptor_sets;
+    // a capture allocates from its own pools, so its sets survive later graphs
+    auto & pools = ctx->active_capture_graph ? ctx->active_capture_graph->resources.descriptor_pools : ctx->descriptor_pools;
+    auto & all_sets = ctx->active_capture_graph ? ctx->active_capture_graph->resources.descriptor_sets : ctx->descriptor_sets;
 
     if (all_sets.size() >= ctx->pipeline_descriptor_set_requirements) {
         // Enough descriptors are available
@@ -6892,8 +6892,8 @@ vk_context ggml_vk_get_compute_ctx(ggml_backend_vk_context * ctx) {
     if (!ctx->compute_ctx.expired()) {
         result = ctx->compute_ctx.lock();
     } else {
-        // a graph being captured for replay records into its own pool, with reusable command buffers
-        vk_command_pool & pool = ctx->active_capture_graph ? ctx->active_capture_graph->cached_cmd_pool : ctx->compute_cmd_pool;
+        // a capture records into its own pool, without ONE_TIME_SUBMIT so that it can be replayed
+        vk_command_pool & pool = ctx->active_capture_graph ? ctx->active_capture_graph->resources.cmd_pool : ctx->compute_cmd_pool;
         result = ggml_vk_create_context(ctx, pool);
 
         ctx->compute_ctx = result;
@@ -14324,6 +14324,10 @@ void ggml_vk_preallocate_buffers(ggml_backend_vk_context * ctx, vk_context subct
 #endif
 
     if (subctx) {
+        // the submit below bypasses the capture, so the capture would miss this part of the graph
+        if (ctx->active_capture_graph) {
+            ctx->active_capture_graph->capture_aborted = true;
+        }
         // Submit and wait for any pending work before reallocating the buffers
         ggml_vk_ctx_end(subctx);
         ggml_vk_submit(subctx, {});
@@ -14976,19 +14980,27 @@ void ggml_vk_compute_forward(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph
             memset(mset.dst, mset.val, mset.n);
         }
 
-        // while capturing, remember the submissions; host-side staging copies can't be replayed
+        // Remember the captured submissions. A replay can't redo host-side copies, semaphore signals or ready gates.
+        // Waiting on the transfer queue is fine, because the replay adds that wait again.
         if (ctx->active_capture_graph) {
-            const bool has_staging = !subctx->in_memcpys.empty() || !subctx->out_memcpys.empty() || !subctx->memsets.empty();
-            if (has_staging || subctx->p != &ctx->active_capture_graph->cached_cmd_pool) {
-                ctx->active_capture_graph->disabled = true;
-            } else {
-                bool signal_ar = almost_ready && !ctx->almost_ready_fence_pending;
-                for (auto & seq : subctx->seqs) {
-                    for (auto & submission : seq) {
-                        ctx->active_capture_graph->submissions.push_back({ submission.buffer, signal_ar });
-                        signal_ar = false;
+            vk_cached_graph * cap = ctx->active_capture_graph;
+            bool replayable = subctx->in_memcpys.empty() && subctx->out_memcpys.empty() && subctx->memsets.empty() &&
+                              subctx->p == &cap->resources.cmd_pool;
+            for (const auto & seq : subctx->seqs) {
+                for (const auto & submission : seq) {
+                    replayable = replayable && submission.signal_semaphores.empty() && submission.ready == nullptr;
+                    for (const auto & sem : submission.wait_semaphores) {
+                        replayable = replayable && ctx->device->async_use_transfer_queue && sem.s == ctx->transfer_semaphore.s;
                     }
+                    cap->resources.cmd_buffers.push_back(submission.buffer->buf);
                 }
+            }
+            if (!replayable) {
+                cap->disabled = true;
+            }
+            // this batch signals the almost-ready fence, so the replay signals it at the same point
+            if (almost_ready && !ctx->almost_ready_fence_pending) {
+                cap->resources.almost_ready_count = cap->resources.cmd_buffers.size();
             }
         }
 
@@ -15017,6 +15029,15 @@ void ggml_vk_compute_forward(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph
         subctx->out_memcpys.clear();
         subctx->memsets.clear();
     }
+}
+
+// Drop a graph's capture. Its last replay may still be running, so the pools are freed after the next synchronize.
+static void ggml_vk_graph_retire(ggml_backend_vk_context * ctx, vk_cached_graph * graph) {
+    if (graph->resources.cmd_pool.pool || !graph->resources.descriptor_pools.empty()) {
+        ctx->vk_graphs_retired.push_back(std::move(graph->resources));
+    }
+    graph->resources = {};
+    graph->warmup_complete = false;
 }
 
 void ggml_vk_graph_cleanup(ggml_backend_vk_context * ctx) {
@@ -15049,6 +15070,15 @@ void ggml_vk_graph_cleanup(ggml_backend_vk_context * ctx) {
     }
 
     ctx->tensor_ctxs.clear();
+
+    // all of this context's submissions have completed, so its dropped captures can be freed and none of its graphs is in flight
+    for (auto & r : ctx->vk_graphs_retired) {
+        r.destroy(ctx->device->device);
+    }
+    ctx->vk_graphs_retired.clear();
+    for (auto & [key, graph] : ctx->vk_graphs) {
+        graph->in_flight = false;
+    }
     ctx->gc.contexts.clear();
     ctx->pipeline_descriptor_set_requirements = 0;
     ctx->descriptor_set_idx = 0;
@@ -15095,9 +15125,13 @@ void ggml_vk_cleanup(ggml_backend_vk_context * ctx) {
     ctx->device->device.destroyFence(ctx->almost_ready_fence);
 
     for (auto & [key, graph] : ctx->vk_graphs) {
-        graph->destroy(ctx->device->device);
+        ggml_vk_graph_retire(ctx, graph.get());
     }
     ctx->vk_graphs.clear();
+    for (auto & r : ctx->vk_graphs_retired) {
+        r.destroy(ctx->device->device);
+    }
+    ctx->vk_graphs_retired.clear();
 
     for (auto& pool : ctx->descriptor_pools) {
         ctx->device->device.destroyDescriptorPool(pool);
@@ -16498,55 +16532,77 @@ static int32_t find_first_set(uint32_t x) {
     return ret;
 }
 
-// --- Command buffer reuse (port of PR 24720) ---
+// Command buffer reuse. The first computation of a graph is recorded normally and the second one is captured.
+// Later computations replay the capture while the graph's nodes stay the same.
 
-static bool ggml_vk_graphs_disabled() {
+// The perf logger, serialized submissions, result checking and fusion statistics need every graph to be recorded.
+static bool ggml_vk_graph_reuse_enabled(ggml_backend_vk_context * ctx) {
+#ifdef GGML_VULKAN_CHECK_RESULTS
+    GGML_UNUSED(ctx);
+    return false;
+#else
     static const bool disabled = getenv("GGML_VK_DISABLE_GRAPHS") != nullptr;
-    return disabled;
+    return !disabled && !vk_perf_logger_enabled && !ctx->device->serialize_submissions &&
+           !ctx->device->fusion_stats_enabled.load(std::memory_order_relaxed);
+#endif
 }
 
+// Limits the cache when graphs keep appearing at new addresses. It must hold all graphs of one computation, or every lookup misses.
+// Each scheduler split is a graph, and with MoE experts on the CPU there is about one Vulkan split per layer.
+static constexpr size_t VK_MAX_CACHED_GRAPHS = 256;
+
 static vk_cached_graph * ggml_vk_graph_get(ggml_backend_vk_context * ctx, const void * key) {
-    const int64_t time_now = ggml_time_us();
-    if (time_now - ctx->last_graph_eviction_sweep >= 5'000'000) {
-        ctx->last_graph_eviction_sweep = time_now;
-        for (auto it = ctx->vk_graphs.begin(); it != ctx->vk_graphs.end(); ) {
-            if (time_now - it->second->last_used_time >= 10'000'000) {
-                it->second->destroy(ctx->device->device);
-                it = ctx->vk_graphs.erase(it);
-            } else {
-                ++it;
-            }
-        }
-    }
     auto it = ctx->vk_graphs.find(key);
     if (it == ctx->vk_graphs.end()) {
+        if (ctx->vk_graphs.size() >= VK_MAX_CACHED_GRAPHS) {
+            auto lru = std::min_element(ctx->vk_graphs.begin(), ctx->vk_graphs.end(), [](const auto & a, const auto & b) {
+                return a.second->last_use < b.second->last_use;
+            });
+            ggml_vk_graph_retire(ctx, lru->second.get());
+            ctx->vk_graphs.erase(lru);
+        }
         it = ctx->vk_graphs.emplace(key, std::make_unique<vk_cached_graph>()).first;
     }
-    it->second->last_used_time = time_now;
+    it->second->last_use = ++ctx->vk_graph_lookup_count;
     return it->second.get();
 }
 
-static bool ggml_vk_graph_update_required(ggml_cgraph * cgraph, vk_cached_graph * graph) {
-    // uid fast path
-    if (cgraph->uid != 0 && cgraph->uid == graph->uid) {
+static bool ggml_vk_graph_update_required(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, vk_cached_graph * graph) {
+    const bool fusion_changed = graph->disable_fusion != ctx->device->disable_fusion;
+    graph->disable_fusion = ctx->device->disable_fusion;
+
+    // an unchanged uid means the graph wasn't rebuilt
+    if (!fusion_changed && cgraph->uid != 0 && cgraph->uid == graph->uid) {
         GGML_ASSERT((int) graph->node_props.size() == cgraph->n_nodes);
         return false;
     }
+    // A new uid doesn't always mean a new graph. Comparing the nodes still allows replay for:
+    // - identical graphs rebuilt when llama.cpp switches batch shapes (perplexity, speculative decoding, servers)
+    // - models whose graph inputs never allow llama.cpp to reuse the graph (e.g. embedding pooling, encoder-decoder)
+    // - callers outside the scheduler, which leave the uid at 0
     graph->uid = cgraph->uid;
 
-    bool changed = false;
+    bool changed = fusion_changed;
     if ((int) graph->node_props.size() != cgraph->n_nodes) {
         changed = true;
         graph->node_props.resize(cgraph->n_nodes);
     }
     for (int i = 0; i < cgraph->n_nodes; i++) {
-        vk_graph_node_properties prop = {};
+        // the whole struct is compared with memcmp, so clear the padding too
+        vk_graph_node_properties prop;
+        memset(&prop, 0, sizeof(prop));
         memcpy(&prop.node, cgraph->nodes[i], sizeof(ggml_tensor));
+        // ggml_tensor has padding after type, and tensor creation can leave garbage there
+        memset((char *) &prop.node + sizeof(prop.node.type), 0, offsetof(ggml_tensor, buffer) - sizeof(prop.node.type));
+        prop.use_count = ggml_node_get_use_count(cgraph, i);
         for (int j = 0; j < GGML_MAX_SRC; ++j) {
             if (cgraph->nodes[i]->src[j]) {
                 prop.src_data_ptrs[j] = cgraph->nodes[i]->src[j]->data;
+                prop.src_buffers[j] = cgraph->nodes[i]->src[j]->buffer;
                 memcpy(prop.src_ne[j], cgraph->nodes[i]->src[j]->ne, sizeof(prop.src_ne[j]));
                 memcpy(prop.src_nb[j], cgraph->nodes[i]->src[j]->nb, sizeof(prop.src_nb[j]));
+                prop.src_types[j] = cgraph->nodes[i]->src[j]->type;
+                prop.src_ops[j] = cgraph->nodes[i]->src[j]->op;
             }
         }
         if (changed || memcmp(&graph->node_props[i], &prop, sizeof(prop)) != 0) {
@@ -16557,8 +16613,8 @@ static bool ggml_vk_graph_update_required(ggml_cgraph * cgraph, vk_cached_graph 
     return changed;
 }
 
-// Submits work recorded into the compute context before the graph (input copies), so a captured or replayed graph
-// starts in its own command buffers and runs after them. Returns false if that work can't be split off.
+// Submit work queued before the graph (e.g. input copies), so a capture or replay starts in fresh command buffers.
+// Returns false if that work has pending read-backs, which only a synchronize can finish.
 static bool ggml_vk_graph_flush_pending(ggml_backend_vk_context * ctx) {
     if (ctx->compute_ctx.expired()) {
         return true;
@@ -16583,13 +16639,9 @@ static bool ggml_vk_graph_flush_pending(ggml_backend_vk_context * ctx) {
 }
 
 static bool ggml_vk_graph_replay(ggml_backend_vk_context * ctx, vk_cached_graph * cached) {
-    // the recorded command buffers bake in the preallocated buffers
-    if (cached->prealloc_x_at_capture != ctx->prealloc_x ||
-        cached->prealloc_y_at_capture != ctx->prealloc_y ||
-        cached->prealloc_split_k_at_capture != ctx->prealloc_split_k ||
-        cached->prealloc_add_rms_partials_at_capture != ctx->prealloc_add_rms_partials) {
-        cached->warmup_complete = false;
-        cached->submissions.clear();
+    // a buffer destroyed since the capture may be one the descriptors point to, so record normally and capture again
+    if (ctx->device->buffer_destroy_count.load(std::memory_order_acquire) != cached->destroy_count_at_capture) {
+        ggml_vk_graph_retire(ctx, cached);
         return false;
     }
     if (!ggml_vk_graph_flush_pending(ctx)) {
@@ -16597,36 +16649,33 @@ static bool ggml_vk_graph_replay(ggml_backend_vk_context * ctx, vk_cached_graph 
     }
     ggml_vk_submit_transfer_ctx(ctx);
 
-    for (size_t i = 0; i < cached->submissions.size(); i++) {
-        const vk_cached_submission & sub = cached->submissions[i];
-
-        vk::Semaphore wait_sem;
-        uint64_t wait_val = 0;
-        vk::PipelineStageFlags wait_stage;
-        uint32_t wait_count = 0;
-        // the first submission may need to wait for the transfer queue
-        if (i == 0 && ctx->device->async_use_transfer_queue && ctx->transfer_semaphore_last_submitted < ctx->transfer_semaphore.value) {
-            wait_sem = ctx->transfer_semaphore.s;
-            wait_val = ctx->transfer_semaphore.value;
-            wait_stage = ctx->device->compute_queue->stage_flags;
-            wait_count = 1;
-            ctx->transfer_semaphore_last_submitted = ctx->transfer_semaphore.value;
+    // One submit per command buffer, so the GPU starts on the first one while the driver processes the rest. A single submit is slower.
+    const vk_graph_resources & res = cached->resources;
+    for (size_t i = 0; i < res.cmd_buffers.size(); i++) {
+        vk::Semaphore wait_sem = ctx->transfer_semaphore.s;
+        uint64_t wait_val = ctx->transfer_semaphore.value;
+        vk::PipelineStageFlags wait_stage = ctx->device->compute_queue->stage_flags;
+        // the first submit may need to wait for the transfer queue
+        const bool wait = i == 0 && ctx->device->async_use_transfer_queue && ctx->transfer_semaphore_last_submitted < wait_val;
+        if (wait) {
+            ctx->transfer_semaphore_last_submitted = wait_val;
         }
 
         vk::Fence fence = {};
-        if (sub.signal_almost_ready_fence && !ctx->almost_ready_fence_pending) {
+        if (i + 1 == res.almost_ready_count && !ctx->almost_ready_fence_pending) {
             fence = ctx->almost_ready_fence;
             ctx->almost_ready_fence_pending = true;
         }
 
-        vk::SubmitInfo si{ wait_count, &wait_sem, &wait_stage, 1, &sub.cmd_buffer->buf, 0, nullptr };
+        vk::SubmitInfo si{ wait ? 1u : 0u, &wait_sem, &wait_stage, 1, &res.cmd_buffers[i], 0, nullptr };
         vk::TimelineSemaphoreSubmitInfo tl_info{ 1, &wait_val, 0, nullptr };
-        if (wait_count > 0) {
+        if (wait) {
             si.setPNext(&tl_info);
         }
         ctx->device->compute_queue->handle->submit({ si }, fence);
-        ctx->submit_pending = true;
     }
+    ctx->submit_pending = true;
+    cached->in_flight = true;
     return true;
 }
 
@@ -16646,50 +16695,48 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
     // closed when the function returns
     ggml_vk_debug_label queue_dbg(ctx->device->compute_queue->handle.get(), "ggml_backend_vk_graph_compute");
 
-    // command buffer reuse: the first computation of a graph is recorded normally, the second is captured into
-    // reusable command buffers, and later ones replay them while the graph's uid and node properties are unchanged
+    // decide whether to replay a captured graph, capture this one, or record it normally
     vk_cached_graph * cached = nullptr;
     bool vk_graph_replay = false;
     bool vk_graph_capture = false;
-    if (cgraph->n_nodes > 0 && !ggml_vk_graphs_disabled() && !vk_perf_logger_enabled && !ctx->device->serialize_submissions
-#ifdef GGML_VULKAN_CHECK_RESULTS
-        && false
-#endif
-        ) {
+    if (cgraph->n_nodes > 0 && ggml_vk_graph_reuse_enabled(ctx)) {
         cached = ggml_vk_graph_get(ctx, cgraph->nodes[0]);
-        if (!cached->disabled) {
-            const bool properties_changed = ggml_vk_graph_update_required(cgraph, cached);
+        if (ggml_vk_graph_update_required(ctx, cgraph, cached)) {
+            // a different graph: drop the old capture and allow capturing again
+            ggml_vk_graph_retire(ctx, cached);
+            cached->disabled = false;
+        } else if (!cached->disabled) {
             if (!cached->warmup_complete) {
-                if (!properties_changed) {
-                    cached->warmup_complete = true;
-                    vk_graph_capture = true;
-                }
-            } else if (properties_changed) {
-                cached->destroy(ctx->device->device);
-            } else if (!cached->submissions.empty()) {
+                vk_graph_capture = true;
+            } else if (!cached->resources.cmd_buffers.empty() && !cached->in_flight) {
+                // a capture still in flight can't be submitted again, so record normally
                 vk_graph_replay = true;
             }
         }
     }
 
-    if (vk_graph_replay) {
-        if (ggml_vk_graph_replay(ctx, cached)) {
-            if (!ctx->device->support_async) {
-                ggml_vk_synchronize(ctx);
-            }
-            return GGML_STATUS_SUCCESS;
+    if (vk_graph_replay && ggml_vk_graph_replay(ctx, cached)) {
+        if (!ctx->device->support_async) {
+            ggml_vk_synchronize(ctx);
         }
+        return GGML_STATUS_SUCCESS;
     }
 
-    if (vk_graph_capture) {
-        if (ggml_vk_graph_flush_pending(ctx)) {
-            cached->submissions.clear();
-            if (cached->cached_cmd_pool.pool) {
-                cached->cached_cmd_pool.destroy(ctx->device->device);
-            }
-            cached->cached_cmd_pool.init(ctx->device, ctx->device->compute_queue.get());
-            ctx->active_capture_graph = cached;
-        }
+    // if earlier work can't be flushed, try capturing on the next computation
+    uint32_t saved_descriptor_set_idx = 0;
+    uint32_t saved_descriptor_set_requirements = 0;
+    if (vk_graph_capture && ggml_vk_graph_flush_pending(ctx)) {
+        cached->warmup_complete = true;
+        cached->capture_aborted = false;
+        cached->destroy_count_at_capture = ctx->device->buffer_destroy_count.load(std::memory_order_acquire);
+        cached->resources.cmd_pool.init(ctx->device, ctx->device->compute_queue.get());
+        cached->in_flight = true;
+        ctx->active_capture_graph = cached;
+        // the capture's descriptor sets are counted from 0 in its own pools; the shared sets continue after the capture
+        saved_descriptor_set_idx = ctx->descriptor_set_idx;
+        saved_descriptor_set_requirements = ctx->pipeline_descriptor_set_requirements;
+        ctx->descriptor_set_idx = 0;
+        ctx->pipeline_descriptor_set_requirements = 0;
     }
 
     ctx->prealloc_size_add_rms_partials_offset = 0;
@@ -16749,8 +16796,8 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
     if (ctx->prealloc_size_add_rms_partials) {
         ggml_vk_preallocate_buffers(ctx, nullptr);
         compute_ctx = ggml_vk_get_compute_ctx(ctx);
-        // initialize partial sums to zero.
-        ggml_vk_buffer_memset_async(compute_ctx, ctx->prealloc_add_rms_partials, 0, 0, ctx->prealloc_size_add_rms_partials);
+        // zero the partial sums with a GPU command, so that a capture includes it
+        compute_ctx->s->buffer->buf.fillBuffer(ctx->prealloc_add_rms_partials->buffer, 0, ctx->prealloc_size_add_rms_partials, 0);
         ggml_vk_sync_buffers(ctx, compute_ctx);
     }
 
@@ -17186,15 +17233,18 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
     if (ctx->active_capture_graph) {
         vk_cached_graph * cap = ctx->active_capture_graph;
         ctx->active_capture_graph = nullptr;
-        if (cap->disabled || !ctx->compute_ctx.expired()) {
-            // staging copies, or work left unsubmitted in a captured command buffer: don't replay this graph
+        ctx->descriptor_set_idx = saved_descriptor_set_idx;
+        ctx->pipeline_descriptor_set_requirements = saved_descriptor_set_requirements;
+        if (!ctx->compute_ctx.expired()) {
+            // leftover work (e.g. from a graph of only empty nodes) can't be replayed; submit it before the pool is dropped
             cap->disabled = true;
-            cap->submissions.clear();
-        } else {
-            cap->prealloc_x_at_capture = ctx->prealloc_x;
-            cap->prealloc_y_at_capture = ctx->prealloc_y;
-            cap->prealloc_split_k_at_capture = ctx->prealloc_split_k;
-            cap->prealloc_add_rms_partials_at_capture = ctx->prealloc_add_rms_partials;
+            const bool flushed = ggml_vk_graph_flush_pending(ctx);
+            GGML_ASSERT(flushed);
+        }
+        // drop captures that can't be replayed; unless disabled, the next computation captures again
+        if (cap->disabled || cap->capture_aborted ||
+            ctx->device->buffer_destroy_count.load(std::memory_order_acquire) != cap->destroy_count_at_capture) {
+            ggml_vk_graph_retire(ctx, cap);
         }
     }
 

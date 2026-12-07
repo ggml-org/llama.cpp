@@ -298,8 +298,8 @@ inline void ggml_vk_dispatch_pipeline(ggml_backend_vk_context* ctx, vk_context& 
     GGML_ASSERT(wg0 <= ctx->device->properties.limits.maxComputeWorkGroupCount[0] &&
                 wg1 <= ctx->device->properties.limits.maxComputeWorkGroupCount[1] &&
                 wg2 <= ctx->device->properties.limits.maxComputeWorkGroupCount[2]);
-    // a graph being captured for replay uses its own descriptor sets
-    std::vector<vk::DescriptorSet> & ds_vec = ctx->active_capture_graph ? ctx->active_capture_graph->cached_descriptor_sets : ctx->descriptor_sets;
+    // a capture gets its own descriptor sets, because the shared ones are rewritten by every graph
+    std::vector<vk::DescriptorSet> & ds_vec = ctx->active_capture_graph ? ctx->active_capture_graph->resources.descriptor_sets : ctx->descriptor_sets;
     GGML_ASSERT(ctx->descriptor_set_idx < ds_vec.size());
     GGML_ASSERT(descriptor_buffer_infos.size() <= MAX_PARAMETER_COUNT);
     GGML_ASSERT(pipeline->parameter_count == descriptor_buffer_infos.size());
@@ -317,14 +317,13 @@ inline void ggml_vk_dispatch_pipeline(ggml_backend_vk_context* ctx, vk_context& 
         ctx->descriptor_set_bindings_destroy_count = destroy_count;
     }
 
-    // skip the write if this set already holds these bindings from the last graph (captured sets are always written)
-    std::vector<vk::DescriptorBufferInfo> capture_bindings;
-    std::vector<vk::DescriptorBufferInfo> & bindings = ctx->active_capture_graph ? capture_bindings : ctx->descriptor_set_bindings[descriptor_set_idx];
-    bool same = !ctx->active_capture_graph && !ctx->device->disable_descriptor_reuse && bindings.size() == descriptor_buffer_infos.size();
+    // skip the write if this set already has these bindings; a capture's sets are new, so always write them
+    std::vector<vk::DescriptorBufferInfo> * bindings = ctx->active_capture_graph ? nullptr : &ctx->descriptor_set_bindings[descriptor_set_idx];
+    bool same = bindings && !ctx->device->disable_descriptor_reuse && bindings->size() == descriptor_buffer_infos.size();
     if (same) {
         size_t i = 0;
         for (const vk::DescriptorBufferInfo & info : descriptor_buffer_infos) {
-            const vk::DescriptorBufferInfo & prev = bindings[i++];
+            const vk::DescriptorBufferInfo & prev = (*bindings)[i++];
             if (prev.buffer != info.buffer || prev.offset != info.offset || prev.range != info.range) {
                 same = false;
                 break;
@@ -334,7 +333,9 @@ inline void ggml_vk_dispatch_pipeline(ggml_backend_vk_context* ctx, vk_context& 
     if (!same) {
         vk::WriteDescriptorSet write_descriptor_set{ descriptor_set, 0, 0, pipeline->parameter_count, vk::DescriptorType::eStorageBuffer, nullptr, descriptor_buffer_infos.begin() };
         ctx->device->device.updateDescriptorSets({ write_descriptor_set }, {});
-        bindings.assign(descriptor_buffer_infos.begin(), descriptor_buffer_infos.end());
+        if (bindings) {
+            bindings->assign(descriptor_buffer_infos.begin(), descriptor_buffer_infos.end());
+        }
     }
 
     subctx->s->buffer->buf.pushConstants(pipeline->layout, vk::ShaderStageFlagBits::eCompute, 0, push_constant_size(push_constants), push_constant_data(push_constants));
