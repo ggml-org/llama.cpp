@@ -220,11 +220,9 @@
 	// opens an app surface of its own, and the switch that lists the advanced sections is on
 	// offer wherever there are any
 	let featureFields = $derived(
-		[
-			...(AGENTIC_ENABLED ? SETTINGS_FEATURE_FIELDS : []),
-			...SETTINGS_MODELS_MANAGER_FIELDS,
-			...SETTINGS_ADVANCED_SWITCH_FIELDS
-		].filter((field) => isSettingShownOn(field, deviceStore.isMobile))
+		[...(AGENTIC_ENABLED ? SETTINGS_FEATURE_FIELDS : []), ...SETTINGS_MODELS_MANAGER_FIELDS].filter(
+			(field) => isSettingShownOn(field, deviceStore.isMobile)
+		)
 	);
 
 	// inputs hand back strings for numeric fields, so compare stringified values
@@ -481,15 +479,15 @@
 					{/if}
 				</SettingsGroup>
 
-				{#if textFields.length > 0}
-					<SettingsGroup sub title={TEXT.SYSTEM_MESSAGE}>
-						{@render essentials(textFields)}
-					</SettingsGroup>
-				{/if}
-
 				{#if featureFields.length > 0}
 					<SettingsGroup sub title={TEXT.FEATURES}>
 						{@render features()}
+					</SettingsGroup>
+				{/if}
+
+				{#if textFields.length > 0}
+					<SettingsGroup sub title={TEXT.SYSTEM_MESSAGE}>
+						{@render essentials(textFields)}
 					</SettingsGroup>
 				{/if}
 
@@ -499,6 +497,9 @@
 				<SettingsGroup title={SETTINGS_SECTION_TITLES.IMPORT_EXPORT}>
 					<SettingsChatImportExportTab parts={['export', 'import']} />
 				</SettingsGroup>
+
+				<!-- the switch that brings the rest of the settings goes last, at the very bottom -->
+				{@render essentials(SETTINGS_ADVANCED_SWITCH_FIELDS)}
 			{:else if activeSection.slug === SETTINGS_SECTION_SLUGS.TOOLS}
 				<SettingsChatToolsTab />
 			{:else}
