@@ -12784,6 +12784,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     // depthwise dilated conv of qwen4exp PLE: one channel, so a CUDA block covers many output positions, the last one partly
     test_cases.emplace_back(new test_im2col(GGML_TYPE_F32, GGML_TYPE_F32, GGML_TYPE_F32, {2050, 1, 16, 1}, {4, 1, 1, 1}, 1, 0, 0, 0, 3, 0, false));
+    // qwen4exp PLE decode (OW = 1, large N, small CHW)
+    test_cases.emplace_back(new test_im2col(GGML_TYPE_F32, GGML_TYPE_F32, GGML_TYPE_F32, {10, 1, 1024, 1}, {4, 1, 1, 1}, 1, 0, 0, 0, 3, 0, false));
+    test_cases.emplace_back(new test_im2col(GGML_TYPE_F32, GGML_TYPE_F32, GGML_TYPE_F16, {10, 1, 1024, 1}, {4, 1, 1, 1}, 1, 0, 0, 0, 3, 0, false));
+    // small spatial grid with large CHW (exercises multi-chunk CHW tiling with partial last chunk)
+    test_cases.emplace_back(new test_im2col(GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_F32, {7, 7, 512, 1}, {3, 3, 512, 1}, 1, 1, 0, 0, 1, 1, true));
     // OW 200000 needs more than 65535 CUDA blocks of 3 output positions, so the blocks loop over OW
     test_cases.emplace_back(new test_im2col(GGML_TYPE_F32, GGML_TYPE_F32, GGML_TYPE_F16, {200064, 1, 1, 1}, {65, 1, 1, 1}, 1, 0, 0, 0, 1, 0, false));
     // 2D with a kernel one row tall: with p1 > 0 some output rows fall outside the input height

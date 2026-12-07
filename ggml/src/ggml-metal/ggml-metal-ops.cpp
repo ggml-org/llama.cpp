@@ -5055,6 +5055,21 @@ int ggml_metal_op_rope(ggml_metal_op_t ctx, int idx) {
     return 1;
 }
 
+static ggml_metal_fastdiv ggml_metal_init_fastdiv(uint32_t d) {
+    GGML_ASSERT(d > 0 && d <= (uint32_t) INT32_MAX);
+
+    uint32_t l = 0;
+    while (l < 31 && (1u << l) < d) {
+        l++;
+    }
+
+    const uint32_t mp  = (uint32_t) (((1ULL << 32) * ((1ULL << l) - (uint64_t) d)) / (uint64_t) d + 1);
+    const uint32_t sh1 = l == 0 ? 0 : 1;
+    const uint32_t sh2 = l == 0 ? 0 : l - 1;
+
+    return { d, mp, sh1, sh2 };
+}
+
 int ggml_metal_op_im2col(ggml_metal_op_t ctx, int idx) {
     ggml_tensor * op = ctx->node(idx);
 
@@ -5086,50 +5101,73 @@ int ggml_metal_op_im2col(ggml_metal_op_t ctx, int idx) {
     const int32_t OH = is_2D ? op->ne[2] : 1;
     const int32_t OW =         op->ne[1];
 
-    const int32_t CHW = IC * KH * KW;
+    const int32_t KHW = KH * KW;
+    const int32_t CHW = IC * KHW;
+    GGML_ASSERT(CHW == op->ne[0]);
 
     const uint64_t ofs0 = op->src[1]->nb[is_2D ? 3 : 2] / 4;
     const uint64_t ofs1 = op->src[1]->nb[is_2D ? 2 : 1] / 4;
 
+    auto pipeline = ggml_metal_library_get_pipeline_im2col(lib, op);
+    const int32_t nth_max = std::min<int32_t>(256, ggml_metal_pipeline_max_theads_per_threadgroup(pipeline));
+    const int64_t total   = ggml_nelements(op);
+
+    // Tile CHW across z-threadgroups when a single image slice exceeds ~16 MiB
+    // (or when output positions are too few to fill the GPU) so active cores share
+    // the same subset of input channels in L2/SLC.
+    const int32_t nth = (int32_t) std::min<int64_t>(nth_max, (((int64_t) CHW + 31) / 32) * 32);
+    int32_t chunk = CHW;
+    const int64_t plane_elems     = (int64_t) IH * IW;
+    const int64_t n_pos           = (int64_t) N * OH * OW;
+    const int64_t max_cache_elems = 4 * 1024 * 1024; // 16 MiB of F32 input
+    const bool    use_flat        = CHW < OP_IM2COL_FLAT_CHW_MAX && total <= UINT32_MAX;
+    if (!use_flat) {
+        if ((int64_t) IC * plane_elems > max_cache_elems) {
+            const int64_t max_ic = std::max<int64_t>(1, max_cache_elems / plane_elems);
+            const int64_t target = std::max<int64_t>(4 * (int64_t) nth, ((max_ic * KHW + nth - 1) / nth) * nth);
+            chunk = (int32_t) std::min<int64_t>(CHW, target);
+        }
+        if (n_pos < 64) {
+            chunk = std::min<int32_t>(chunk, 4 * nth);
+        }
+    }
+
     ggml_metal_kargs_im2col args = {
-        /*.ofs0 =*/ ofs0,
-        /*.ofs1 =*/ ofs1,
-        /*.IW   =*/ IW,
-        /*.IH   =*/ IH,
-        /*.CHW  =*/ CHW,
-        /*.s0   =*/ s0,
-        /*.s1   =*/ s1,
-        /*.p0   =*/ p0,
-        /*.p1   =*/ p1,
-        /*.d0   =*/ d0,
-        /*.d1   =*/ d1,
-        /*.N    =*/ N,
-        /*.KH   =*/ KH,
-        /*.KW   =*/ KW,
-        /*.KHW  =*/ KH * KW,
+        /*.ofs0   =*/ ofs0,
+        /*.ofs1   =*/ ofs1,
+        /*.IW     =*/ IW,
+        /*.IH     =*/ IH,
+        /*.OW     =*/ OW,
+        /*.OH     =*/ OH,
+        /*.CHW    =*/ CHW,
+        /*.chunk  =*/ chunk,
+        /*.s0     =*/ s0,
+        /*.s1     =*/ s1,
+        /*.p0     =*/ p0,
+        /*.p1     =*/ p1,
+        /*.d0     =*/ d0,
+        /*.d1     =*/ d1,
+        /*.N      =*/ N,
+        /*.fd_CHW =*/ ggml_metal_init_fastdiv((uint32_t) CHW),
+        /*.fd_KHW =*/ ggml_metal_init_fastdiv((uint32_t) KHW),
+        /*.fd_KW  =*/ ggml_metal_init_fastdiv((uint32_t) KW),
+        /*.fd_OW  =*/ ggml_metal_init_fastdiv((uint32_t) OW),
+        /*.fd_OH  =*/ ggml_metal_init_fastdiv((uint32_t) OH),
     };
 
-    auto pipeline = ggml_metal_library_get_pipeline_im2col(lib, op);
+    ggml_metal_encoder_set_pipeline(enc, pipeline);
+    ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[1]), 1);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op),         2);
 
-    if (KH*KW <= ggml_metal_pipeline_max_theads_per_threadgroup(pipeline)) {
-        const uint64_t ntptg0 = std::min(ggml_metal_pipeline_max_theads_per_threadgroup(pipeline)/(KH*KW), N);
-
-        ggml_metal_encoder_set_pipeline(enc, pipeline);
-        ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
-        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[1]), 1);
-        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op),         2);
-
-        ggml_metal_encoder_dispatch_threadgroups(enc, IC, OH, OW, ntptg0, KH, KW);
+    if (use_flat) {
+        const int64_t n_tg = std::min<int64_t>((total + nth_max - 1) / nth_max, 65536);
+        ggml_metal_encoder_dispatch_threadgroups(enc, n_tg, 1, 1, nth_max, 1, 1);
     } else {
-        const uint64_t n_threads = std::min(ggml_metal_pipeline_max_theads_per_threadgroup(pipeline), N);
-        const int64_t  quotient  = N / n_threads + (N % n_threads > 0 ? 1 : 0);
-
-        ggml_metal_encoder_set_pipeline(enc, pipeline);
-        ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
-        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[1]), 1);
-        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op),         2);
-
-        ggml_metal_encoder_dispatch_threadgroups(enc, quotient * CHW, OH, OW, n_threads, 1, 1);
+        const int64_t n_chunks = ((int64_t) CHW + chunk - 1) / chunk;
+        const int64_t n_oh     = (int64_t) N * OH;
+        GGML_ASSERT(n_oh <= UINT32_MAX);
+        ggml_metal_encoder_dispatch_threadgroups(enc, OW, n_oh, n_chunks, nth, 1, 1);
     }
 
     return 1;

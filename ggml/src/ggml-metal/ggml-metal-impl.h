@@ -195,6 +195,8 @@
 #define OP_SSM_SCAN_SSD_HD  64 // Metal-specific; Head Dim the MMA kernel is specialized for (Mamba-2); use_mma gates on d_inner == this
 #define OP_SSM_SCAN_SSD_NSG 4  // Metal-specific; Number of SimdGroups per threadgroup; NSG*32 == threads dispatched per threadgroup
 
+#define OP_IM2COL_FLAT_CHW_MAX 64
+
 // kernel argument structs
 //
 // - element counters (e.g. ne00) typically use int32_t to reduce register usage
@@ -812,11 +814,21 @@ typedef struct {
 } ggml_metal_kargs_conv_2d_dw;
 
 typedef struct {
+    uint32_t d;
+    uint32_t mp;
+    uint32_t sh1;
+    uint32_t sh2;
+} ggml_metal_fastdiv;
+
+typedef struct {
     uint64_t  ofs0;
     uint64_t  ofs1;
     int32_t  IW;
     int32_t  IH;
+    int32_t  OW;
+    int32_t  OH;
     int32_t  CHW;
+    int32_t  chunk;
     int32_t  s0;
     int32_t  s1;
     int32_t  p0;
@@ -824,9 +836,11 @@ typedef struct {
     int32_t  d0;
     int32_t  d1;
     int32_t  N;
-    int32_t  KH;
-    int32_t  KW;
-    int32_t  KHW; // KH * KW, pre-computed on CPU to save GPU resources
+    ggml_metal_fastdiv fd_CHW;
+    ggml_metal_fastdiv fd_KHW;
+    ggml_metal_fastdiv fd_KW;
+    ggml_metal_fastdiv fd_OW;
+    ggml_metal_fastdiv fd_OH;
 } ggml_metal_kargs_im2col;
 
 typedef struct {
