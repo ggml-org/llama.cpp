@@ -13,6 +13,7 @@ import {
 	API_STREAM,
 	CONTROL_ACTION,
 	HEADERS,
+	HTTP_STATUS,
 	LEGACY_AGENTIC_REGEX,
 	SETTINGS_KEYS,
 	SSE_DATA_PREFIX,
@@ -779,7 +780,7 @@ export class ChatService {
 					// an abort landing during the resume request is intentional, not a lost connection
 					if (abortSignal?.aborted) break;
 
-					if (response?.status === 200) {
+					if (response?.status === HTTP_STATUS.OK) {
 						resumeResp = response;
 
 						break;
