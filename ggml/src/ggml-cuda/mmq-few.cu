@@ -1541,7 +1541,7 @@ void ggml_cuda_mul_mat_q_few(ggml_backend_cuda_context & ctx, const ggml_tensor 
         src1_q.alloc(int64_t(npairs_max)*nunits*MMQ_FEW_Q8_1_INT4);
         quantize_mmq_few_id_q8_1_cuda(src1->data, src1->type, (const int32_t *) ids->data, src1_q.get(), pairs.get(), mmq_few_ds_layout(src0->type),
             ne00, nb11/nb10, nb12/nb10, ne11, ne02, n_expert_used, n_tokens, ids->nb[1]/sizeof(int32_t), npairs_max,
-            (float *) dst->data, ne0, nb1/sizeof(float), nb2/sizeof(float), stream);
+            (float *) dst->data, ne0, nb1/nb0, nb2/nb0, dst->type == GGML_TYPE_BF16, stream);
     } else {
         GGML_ASSERT(ne11 <= MMQ_FEW_MAX_NCG*MMQ_FEW_NCOLS);
         GGML_ASSERT(ne12 % ne02 == 0 && ne13 % ne03 == 0);
