@@ -6,9 +6,9 @@
 #include "ggml-impl.h"
 #include "simd-mappings.h"
 
-// Keep concurrent per-thread scratch within L2.
+// Keep concurrent per-thread working sets within L2.
 #define GGML_FA_TILE_Q  32
-#define GGML_FA_TILE_KV 64
+#define GGML_FA_TILE_KV 32
 
 #ifdef __cplusplus
 
