@@ -26,7 +26,8 @@ struct common_fit_extra_model {
 //   - returns true if the parameters could be successfully modified to fit device memory
 //   - this function is NOT thread safe because it modifies the global llama logger state
 //   - only parameters that have the same value as in llama_default_model_params are modified
-//     with the exception of the context size which is modified if and only if equal to 0
+//     with the exception of the context size (modified if and only if equal to 0) and
+//     tensor_buft_overrides (user overrides are preserved at the front and take precedence)
 common_params_fit_status common_fit_params(
      const std::vector<std::string> & paths_model,
                  llama_model_params * mparams,

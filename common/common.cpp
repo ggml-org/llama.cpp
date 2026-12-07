@@ -1241,6 +1241,13 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
         return;
     }
 
+    // callers constructing common_params directly (without common_params_parse) may not have padded tensor_buft_overrides
+    const size_t ntbo = llama_max_tensor_buft_overrides();
+    if (params.tensor_buft_overrides.size() < ntbo) {
+        params.tensor_buft_overrides.resize(ntbo, {nullptr, nullptr});
+        mparams.tensor_buft_overrides = params.tensor_buft_overrides.data();
+    }
+
     COM_TRC("%s", "fitting params to device memory ...\n");
     COM_TRC("%s", "(for bugs during this step try to reproduce them with -fit off, or provide --verbose logs if the bug only occurs with -fit on)\n");
 
