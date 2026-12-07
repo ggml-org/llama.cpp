@@ -947,14 +947,12 @@ const func_builtins & value_string_t::get_builtins() const {
             if (is_val<value_string>(val_input) == false) {
                 throw raised_exception("int() first argument must be a string");
             }
-            std::string str = val_input->as_string().str();
-            const auto only_space_from = [&str](size_t pos) {
-                return str.find_first_not_of(" \t\n\v\f\r", pos) == std::string::npos;
-            };
+            // remove trailing whitespace so the parsers must use the whole string
+            std::string str = val_input->as_string().strip(false, true).str();
             try {
                 size_t pos = 0;
                 const int64_t res = std::stoll(str, &pos, base);
-                if (only_space_from(pos)) {
+                if (pos == str.size()) {
                     return mk_val<value_int>(res);
                 }
             } catch (...) {
@@ -967,7 +965,7 @@ const func_builtins & value_string_t::get_builtins() const {
                     size_t pos = 0;
                     const double res = std::stod(str, &pos);
                     // the range check is false for nan and inf, and keeps the cast to int64_t safe
-                    if (only_space_from(pos) && std::fabs(res) < 9223372036854775808.0) {
+                    if (pos == str.size() && std::fabs(res) < 9223372036854775808.0) {
                         return mk_val<value_int>(static_cast<int64_t>(res));
                     }
                 } catch (...) {
