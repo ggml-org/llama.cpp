@@ -3,7 +3,7 @@
 	import ModelsManagerStatusCell from './ModelsManagerStatusCell.svelte';
 	import { modelRowActions } from './row-actions';
 	import { configuredContext, isRowControlClick } from './utils';
-	import { MODEL_BADGE_CLASS, ModelDraftSidecars } from '@ggml-org/llama-ui/models';
+	import { MODEL_QUANT_BADGE_CLASS, ModelDraftSidecars } from '@ggml-org/llama-ui/models';
 	import { MoreHorizontal } from '@lucide/svelte';
 	import { ContextMenuActions, DropdownMenuActions } from '#lib/components/app/index.ts';
 	import { MODEL_ROW_GRID_CLASS, MODEL_ROW_TRAILING_CELL_CLASS } from '#lib/constants/index.ts';
@@ -58,7 +58,7 @@
 			style="padding-left: {indent}px"
 			type="button"
 		>
-			<span class={MODEL_BADGE_CLASS}>{quant}</span>
+			<span class={MODEL_QUANT_BADGE_CLASS}>{quant}</span>
 
 			<ModelDraftSidecars
 				draftSidecars={option.draftSidecars?.filter((badge) => !isAuxSidecar(badge.kind))}

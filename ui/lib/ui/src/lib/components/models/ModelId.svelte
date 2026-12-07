@@ -11,6 +11,7 @@
 	import {
 		MODEL_BADGE_CLASS,
 		MODEL_NAME_WEIGHT_CLASS,
+		MODEL_QUANT_BADGE_CLASS,
 		MODEL_TAG_BADGE_CLASS,
 		MODEL_VARIANT_BADGE_CLASS
 	} from '../../models/constants';
@@ -148,7 +149,7 @@
 			{/if}
 
 			{#if quantization}
-				<span class={MODEL_BADGE_CLASS}>{quantization}</span>
+				<span class={MODEL_QUANT_BADGE_CLASS}>{quantization}</span>
 			{/if}
 
 			{#each uniqueDraftKinds as kind (kind)}

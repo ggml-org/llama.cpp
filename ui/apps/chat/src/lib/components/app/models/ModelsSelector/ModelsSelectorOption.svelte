@@ -6,7 +6,7 @@
 -->
 <script lang="ts">
 	import ModelLoadHighlight from '../ModelLoadHighlight.svelte';
-	import { MODEL_BADGE_CLASS, ModelDraftSidecars } from '@ggml-org/llama-ui/models';
+	import { MODEL_QUANT_BADGE_CLASS, ModelDraftSidecars } from '@ggml-org/llama-ui/models';
 	import { Heart, HeartOff, Info, Mic, MicOff } from '@lucide/svelte';
 	import { DialogConfirmDictationUnlink } from '#lib/components/app/dialogs/index.ts';
 	import {
@@ -230,7 +230,7 @@
 
 				<!-- the quant and the drafts as a file's row wears them, each draft with its own quant -->
 				{#if fileQuant}
-					<span class={MODEL_BADGE_CLASS}>{fileQuant}</span>
+					<span class={MODEL_QUANT_BADGE_CLASS}>{fileQuant}</span>
 				{/if}
 
 				{#if draftBadges.length > 0}
@@ -242,7 +242,7 @@
 				<ModelCapabilities {option} />
 			{/if}
 		{:else}
-			<span class={MODEL_BADGE_CLASS}>{quant}</span>
+			<span class={MODEL_QUANT_BADGE_CLASS}>{quant}</span>
 
 			{#if draftBadges.length > 0}
 				<!-- each draft wears its own quant, which is what tells two of them apart once the

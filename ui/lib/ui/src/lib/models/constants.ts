@@ -13,6 +13,10 @@ import type { Component } from 'svelte';
 export const MODEL_BADGE_CLASS =
 	'inline-flex w-fit shrink-0 items-center justify-center whitespace-nowrap rounded-md border border-border/50 px-1 py-0 text-caption-sm font-mono bg-foreground/15 dark:bg-foreground/10 text-foreground [a&]:hover:bg-foreground/25';
 
+/** Quantization badge: the parameters badge's fill and metrics without a visible outline; the transparent border keeps the two the same size. */
+export const MODEL_QUANT_BADGE_CLASS =
+	'inline-flex w-fit shrink-0 items-center justify-center whitespace-nowrap rounded-md border border-transparent px-1 py-0 text-caption-sm font-mono bg-foreground/15 dark:bg-foreground/10 text-foreground [a&]:hover:bg-foreground/25';
+
 /** A model's name, unless a list asks for a lighter one (`nameClass`). */
 export const MODEL_NAME_WEIGHT_CLASS = 'font-medium';
 
