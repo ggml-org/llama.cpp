@@ -54,7 +54,7 @@ async function getFileAsBuffer(file: File): Promise<ArrayBuffer> {
  * @param file - The PDF file to process
  * @returns Promise resolving to the extracted text content
  */
-export async function convertPDFToText(file: File): Promise<string> {
+export async function convertPdfToText(file: File): Promise<string> {
 	if (!browser) {
 		throw new Error('PDF processing is only available in the browser');
 	}
@@ -92,7 +92,7 @@ export async function convertPDFToText(file: File): Promise<string> {
  * @param dpi - Rendering DPI (default: 108, the scale the app shipped with)
  * @returns Promise resolving to array of PNG data URLs
  */
-export async function convertPDFToImage(
+export async function convertPdfToImage(
 	file: File,
 	dpi: number = PDF_RENDERING.DEFAULT_DPI
 ): Promise<string[]> {

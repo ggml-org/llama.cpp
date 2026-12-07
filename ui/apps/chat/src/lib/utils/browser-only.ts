@@ -11,8 +11,8 @@ export { convertToWav, createAudioFile } from './audio-recording';
 
 // PDF processing utilities (pdfjs-dist with DOMMatrix)
 export {
-	convertPDFToText,
-	convertPDFToImage,
+	convertPdfToText,
+	convertPdfToImage,
 	isPdfMimeFile,
 	isApplicationMimeType
 } from './pdf-processing';
@@ -25,7 +25,7 @@ export { processFilesToChatUploaded } from './process-uploaded-files';
 
 // Image to PNG utilities for SVG and WebP (Canvas/Image API)
 export {
-	imageBase64UrlToPngDataURL,
+	imageBase64UrlToPngDataUrl,
 	isSvgFile,
 	isSvgMimeType,
 	isWebpFile,

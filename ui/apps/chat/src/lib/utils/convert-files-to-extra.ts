@@ -1,6 +1,6 @@
 import { clampPdfDpi } from './pdf-dpi';
-import { convertPDFToImage, convertPDFToText } from './pdf-processing';
-import { imageBase64UrlToPngDataURL, isSvgMimeType, isWebpMimeType } from './image-to-png';
+import { convertPdfToImage, convertPdfToText } from './pdf-processing';
+import { imageBase64UrlToPngDataUrl, isSvgMimeType, isWebpMimeType } from './image-to-png';
 import { isLikelyTextFile, readFileAsText } from './text-files';
 import { AttachmentType, FileTypeCategory, SpecialFileType } from '#lib/enums/index.ts';
 import { modelsStore } from '#lib/stores/models/index.svelte.ts';
@@ -60,13 +60,13 @@ export async function parseFilesToMessageExtras(
 
 				if (isSvgMimeType(file.type)) {
 					try {
-						base64Url = await imageBase64UrlToPngDataURL(base64Url);
+						base64Url = await imageBase64UrlToPngDataUrl(base64Url);
 					} catch (error) {
 						console.error('Failed to convert SVG to PNG for database storage:', error);
 					}
 				} else if (isWebpMimeType(file.type)) {
 					try {
-						base64Url = await imageBase64UrlToPngDataURL(base64Url);
+						base64Url = await imageBase64UrlToPngDataUrl(base64Url);
 					} catch (error) {
 						console.error('Failed to convert WebP to PNG for database storage:', error);
 					}
@@ -132,9 +132,9 @@ export async function parseFilesToMessageExtras(
 				if (shouldProcessAsImages) {
 					// Process PDF as images (only for vision models)
 					try {
-						const images = await convertPDFToImage(file.file, clampPdfDpi(currentConfig.pdfDpi));
+						const images = await convertPdfToImage(file.file, clampPdfDpi(currentConfig.pdfDpi));
 						// kept for the preview's Text view; the model only receives the images
-						const content = file.textContent ?? (await convertPDFToText(file.file).catch(() => ''));
+						const content = file.textContent ?? (await convertPdfToText(file.file).catch(() => ''));
 
 						// Show success toast for PDF image processing
 						toast.success(
@@ -160,7 +160,7 @@ export async function parseFilesToMessageExtras(
 						);
 
 						// Fallback to text processing
-						const content = await convertPDFToText(file.file);
+						const content = await convertPdfToText(file.file);
 
 						extras.push({
 							base64Data: base64Data,
@@ -173,7 +173,7 @@ export async function parseFilesToMessageExtras(
 					}
 				} else {
 					// Process PDF as text (default or forced for non-vision models)
-					const content = await convertPDFToText(file.file);
+					const content = await convertPdfToText(file.file);
 
 					// Show success toast for PDF text processing
 					toast.success(`PDF "${file.name}" processed as text content.`, {

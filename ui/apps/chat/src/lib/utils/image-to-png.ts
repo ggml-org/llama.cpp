@@ -6,7 +6,7 @@ import { FileExtensionImage, MimeTypeImage } from '#lib/enums/index.ts';
  * @param backgroundColor - Background color for the PNG (default: 'white')
  * @returns Promise resolving to PNG data URL
  */
-export function imageBase64UrlToPngDataURL(
+export function imageBase64UrlToPngDataUrl(
 	base64Url: string,
 	backgroundColor: string = 'white'
 ): Promise<string> {
