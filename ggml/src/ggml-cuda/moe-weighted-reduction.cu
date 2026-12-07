@@ -5,10 +5,15 @@ static __global__ void moe_weighted_reduction_f32(const float * __restrict__ exp
                                                   const float * __restrict__ weights,
                                                   float * __restrict__ dst,
                                                   const int64_t n_embd,
-                                                  const int     n_expert_used) {
+                                                  const int     n_expert_used,
+                                                  const int32_t * live_rows) {
     const int64_t token = blockIdx.x;
     const int64_t col   = (int64_t) blockIdx.y * blockDim.x + threadIdx.x;
     if (col >= n_embd) {
+        return;
+    }
+    if (live_rows && *live_rows >= 0 && token >= *live_rows) {
+        dst[token * n_embd + col] = 0.0f;
         return;
     }
 
@@ -31,18 +36,20 @@ static void launch_moe_weighted_reduction(const float * experts,
                                           int64_t       n_embd,
                                           int64_t       n_tokens,
                                           int           n_expert_used,
-                                          cudaStream_t  stream) {
+                                          cudaStream_t  stream,
+                                          const int32_t * live_rows) {
     constexpr int threads = 256;
     const dim3 blocks(n_tokens, (n_embd + threads - 1) / threads, 1);
     moe_weighted_reduction_f32
-        <<<blocks, threads, 0, stream>>>(experts, expert_scale, weights, dst, n_embd, n_expert_used);
+        <<<blocks, threads, 0, stream>>>(experts, expert_scale, weights, dst, n_embd, n_expert_used, live_rows);
 }
 
 void ggml_cuda_op_moe_weighted_reduction(ggml_backend_cuda_context & ctx,
                                          const ggml_tensor *         experts,
                                          const ggml_tensor *         expert_scale,
                                          const ggml_tensor *         weights,
-                                         ggml_tensor *               dst) {
+                                         ggml_tensor *               dst,
+                                         const ggml_tensor *         live_rows_input) {
     GGML_ASSERT(experts->type == GGML_TYPE_F32);
     GGML_ASSERT(weights->type == GGML_TYPE_F32);
     GGML_ASSERT(expert_scale == nullptr || expert_scale->type == GGML_TYPE_F32);
@@ -57,9 +64,10 @@ void ggml_cuda_op_moe_weighted_reduction(ggml_backend_cuda_context & ctx,
     const int64_t n_tokens      = experts->ne[2] * experts->ne[3];
     cudaStream_t  stream        = ctx.stream();
 
+    const int32_t * live_rows = experts->ne[3] == 1 ? ggml_cuda_moe_live_rows(ctx, live_rows_input) : nullptr;
     launch_moe_weighted_reduction((const float *) experts->data,
                                   expert_scale ? (const float *) expert_scale->data : nullptr,
                                   (const float *) weights->data,
-                                  (float *) dst->data, n_embd, n_tokens, (int) n_expert_used, stream);
+                                  (float *) dst->data, n_embd, n_tokens, (int) n_expert_used, stream, live_rows);
     CUDA_CHECK(cudaGetLastError());
 }

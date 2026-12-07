@@ -1,5 +1,6 @@
 #include "common.cuh"
 #include "mmq.cuh"
+#include "mmvq.cuh"
 #include "quantize.cuh"
 #include "mmid.cuh"
 
@@ -161,9 +162,22 @@ static int ggml_cuda_mmq_get_J_best(
     return J_best;
 }
 
+static __global__ void mmq_zero_dead_rows(float * dst, const int32_t * live_rows, const int n_tokens, const int64_t row_size) {
+    const int n_live = *live_rows;
+    if (n_live < 0 || n_live >= n_tokens) {
+        return;
+    }
+    const int64_t begin = int64_t(n_live) * row_size;
+    const int64_t end   = int64_t(n_tokens) * row_size;
+    const int64_t step  = int64_t(gridDim.x) * blockDim.x;
+    for (int64_t i = begin + int64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < end; i += step) {
+        dst[i] = 0.0f;
+    }
+}
+
 void ggml_cuda_mul_mat_q(
         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
-        const ggml_cuda_mm_fusion_args_host * fusion) {
+        const ggml_cuda_mm_fusion_args_host * fusion, const ggml_tensor * live_rows_input) {
     GGML_ASSERT(        src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16);
     GGML_ASSERT(        dst->type  == GGML_TYPE_F32);
     GGML_ASSERT(!ids || ids->type  == GGML_TYPE_I32); // Optional, used for batched GGML_MUL_MAT_ID.
@@ -318,6 +332,9 @@ void ggml_cuda_mul_mat_q(
     const int64_t ne_get_rows = ne12 * n_expert_used;
     GGML_ASSERT(ne1 == n_expert_used);
 
+    const int32_t * live_rows = ne12 > MMVQ_MAX_BATCH_SIZE && ne12 == ne2 && ne12 == ids->ne[1] &&
+        ne3 == 1 && ggml_is_contiguous(dst) ? ggml_cuda_moe_live_rows(ctx, live_rows_input) : nullptr;
+
     ggml_cuda_pool_alloc<int32_t> ids_src1(ctx.pool(), ne_get_rows);
     ggml_cuda_pool_alloc<int32_t> ids_dst(ctx.pool(), ne_get_rows + J_best-1); // Needs to be padded for unconditional memory access.
 
@@ -334,7 +351,7 @@ void ggml_cuda_mul_mat_q(
         const int sis1 = nb12 / nb11;
 
         ggml_cuda_launch_mm_ids_helper((const int32_t *) ids->data, ids_src1.get(), ids_dst.get(), tile_spec.get(),
-            ne02, ne12, n_expert_used, ne11, J_best, si1, sis1, /*write_inverse =*/ dedup_bcast, stream);
+            ne02, ne12, n_expert_used, ne11, J_best, si1, sis1, /*write_inverse =*/ dedup_bcast, stream, live_rows);
         CUDA_CHECK(cudaGetLastError());
     }
 
@@ -359,17 +376,17 @@ void ggml_cuda_mul_mat_q(
             const bool use_aligned_float8 = ggml_cuda_is_aligned(src1, align_float8);
             if (dedup_bcast) {
                 quantize_scatter_mmq_fp4_cuda(src1->data, src1->type, ids_src1.get(), src1_q8_1.get(), src1_scale.ptr, src0->type, use_aligned_float8, ne10,
-                                        /*stride_token=*/s12, ne10_padded, ne12, ne11_flat, n_expert_used, stream);
+                                        /*stride_token=*/s12, ne10_padded, ne12, ne11_flat, n_expert_used, stream, live_rows);
             } else {
                 quantize_mmq_fp4_cuda(src1->data, src1->type, ids_src1.get(), src1_q8_1.get(), src1_scale.ptr, src0->type, use_aligned_float8, ne10, s11, s12, s13,
-                                        ne10_padded, ne11_flat, ne12_flat, ne13_flat, stream);
+                                        ne10_padded, ne11_flat, ne12_flat, ne13_flat, stream, live_rows, n_expert_used);
             }
         } else if (dedup_bcast) {
             quantize_scatter_mmq_q8_1_cuda(src1->data, src1->type, ids_src1.get(), src1_q8_1.get(), src0->type, ne10,
-                                    /*stride_token=*/s12, ne10_padded, ne12, ne11_flat, n_expert_used, stream);
+                                    /*stride_token=*/s12, ne10_padded, ne12, ne11_flat, n_expert_used, stream, live_rows);
         } else {
             quantize_mmq_q8_1_cuda(src1->data, src1->type, ids_src1.get(), src1_q8_1.get(), src0->type, ne10, s11, s12, s13,
-                                   ne10_padded, ne11_flat, ne12_flat, ne13_flat, stream);
+                                   ne10_padded, ne11_flat, ne12_flat, ne13_flat, stream, live_rows, n_expert_used);
         }
         CUDA_CHECK(cudaGetLastError());
     }
@@ -389,6 +406,12 @@ void ggml_cuda_mul_mat_q(
         ntj, J_best, fusion_device};
 
     ggml_cuda_mul_mat_q_switch_type(ctx, args, stream, prec_src1);
+    if (live_rows) {
+        constexpr int threads = 256;
+        const int blocks = std::min<int64_t>((ggml_nelements(dst) + threads - 1) / threads, ggml_cuda_info().devices[id].nsm);
+        mmq_zero_dead_rows<<<blocks, threads, 0, stream>>>(dst_d, live_rows, ne2, s2);
+        CUDA_CHECK(cudaGetLastError());
+    }
 }
 
 bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t n_experts) {

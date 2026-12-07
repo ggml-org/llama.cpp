@@ -1961,6 +1961,11 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
             w_s ? (cached ? moe_cache->get_scales(w, LLAMA_MOE_CACHE_SCALE_WEIGHT) : w_s) : nullptr,
             x_s ? (cached ? moe_cache->get_scales(w, LLAMA_MOE_CACHE_SCALE_INPUT)  : x_s) : nullptr);
 
+    const bool tag_live_rows = res->ne[2] == n_tokens;
+    if (tag_live_rows) {
+        res->src[5] = build_inp_live_rows();
+    }
+
     if (w->type == GGML_TYPE_NVFP4) {
         ggml_prec_set_acc(res, GGML_PREC_BF16);
     }
@@ -1978,11 +1983,12 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
         const float rank  = (float) lw->b->ne[0];
         const float scale = alpha ? lora.second * alpha / rank : lora.second;
 
-        ggml_tensor * ab_cur = ggml_mul_mat_id(
-                ctx0, lw->b,
-                ggml_mul_mat_id(ctx0, lw->a, cur, ids),
-                ids
-                );
+        ggml_tensor * a_cur = ggml_mul_mat_id(ctx0, lw->a, cur, ids);
+        ggml_tensor * ab_cur = ggml_mul_mat_id(ctx0, lw->b, a_cur, ids);
+        if (tag_live_rows) {
+            a_cur->src[5] = build_inp_live_rows();
+            ab_cur->src[5] = build_inp_live_rows();
+        }
 
         ab_cur = ggml_scale(ctx0, ab_cur, scale);
         res = ggml_add(ctx0, res, ab_cur);
@@ -2490,6 +2496,10 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         selected_experts = ggml_argsort_top_k(ctx0, selection_probs, n_expert_used); // [n_expert_used, n_tokens]
         cb(selected_experts->src[0], "ffn_moe_argsort", il);
     }
+    if (n_tokens == ubatch.n_tokens && selected_experts->op == GGML_OP_VIEW &&
+            selected_experts->src[0]->op == GGML_OP_ARGSORT && !selected_experts->src[0]->src[5]) {
+        selected_experts->src[0]->src[5] = build_inp_live_rows();
+    }
     cb(selected_experts, "ffn_moe_topk", il);
 
     if (arch == LLM_ARCH_GROVEMOE && n_expert != hparams.n_expert) {
@@ -2744,6 +2754,9 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
 
     if (!weight_before_ffn) {
         experts = ggml_mul(ctx0, experts, weights);
+        if (experts->ne[2] == ubatch.n_tokens) {
+            experts->src[5] = build_inp_live_rows();
+        }
         cb(experts, "ffn_moe_weighted", il);
     }
 
@@ -2973,16 +2986,18 @@ ggml_tensor * llm_graph_context::build_inp_embd_state(llm_graph_input_embd_h * i
 }
 
 ggml_tensor * llm_graph_context::build_inp_live_rows() const {
-    auto inp = std::make_unique<llm_graph_input_live_rows>();
+    // Preserve tensor-parallel split inference for the underlying MoE operands.
+    if (model.split_mode() == LLAMA_SPLIT_MODE_TENSOR) {
+        return nullptr;
+    }
 
+    auto inp = std::make_unique<llm_graph_input_live_rows>();
     auto & cur = inp->live_rows;
+
     cur = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, 1);
     ggml_set_input(cur);
-    ggml_set_name(cur, "inp_live_rows");
-    ggml_backend_sched_set_tensor_backend(sched, cur, ggml_backend_sched_get_backend(sched, 0));
+    cb(cur, "inp_live_rows", -1);
 
-    // Allocate the input even when no operation consumes it.
-    ggml_build_forward_expand(gf, cur);
     res->add_input(std::move(inp));
 
     return cur;

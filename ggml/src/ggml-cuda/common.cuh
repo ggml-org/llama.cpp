@@ -1531,6 +1531,14 @@ struct ggml_backend_cuda_context {
     }
 };
 
+inline const int32_t * ggml_cuda_moe_live_rows(const ggml_backend_cuda_context & ctx, const ggml_tensor * input) {
+    if (!input || input->type != GGML_TYPE_I32 || ggml_nelements(input) != 1 || !input->buffer ||
+            ggml_backend_buffer_get_type(input->buffer) != ggml_backend_cuda_buffer_type(ctx.device)) {
+        return nullptr;
+    }
+    return static_cast<const int32_t *>(input->data);
+}
+
 struct ggml_cuda_mm_fusion_args_host {
     const ggml_tensor * x_bias = nullptr;
     const ggml_tensor * gate = nullptr;

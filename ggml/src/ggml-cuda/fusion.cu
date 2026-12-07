@@ -21,6 +21,7 @@
 
 #include <cstring>
 #include <initializer_list>
+#include <unordered_set>
 
 // the weight scale forms that the fused gate/up/GLU kernels apply: per-tensor or per-expert, NVFP4 (mmvq/mmq) or F8 (mmvf)
 static bool ggml_cuda_mm_weight_scale_fusable(const ggml_tensor * mm) {
@@ -47,6 +48,11 @@ static bool ggml_cuda_should_fuse_mul_mat(const ggml_tensor * ffn_up,
     GGML_ASSERT(ffn_up && ffn_gate && glu);
 
     if (!is_mul_mat && !is_mul_mat_id) {
+        return false;
+    }
+
+    // Separate live-row inputs carry the same ubatch count.
+    if (is_mul_mat_id && (ffn_up->src[5] == nullptr) != (ffn_gate->src[5] == nullptr)) {
         return false;
     }
 
@@ -887,6 +893,7 @@ struct ggml_cuda_moe_weighted_reduction_match {
     const ggml_tensor * experts      = nullptr;
     const ggml_tensor * expert_scale = nullptr;
     const ggml_tensor * weights      = nullptr;
+    const ggml_tensor * live_rows    = nullptr;
     ggml_tensor *       dst          = nullptr;
     int                 node_count   = 0;
 };
@@ -1018,6 +1025,7 @@ static bool ggml_cuda_match_moe_weighted_reduction(
     match.experts      = experts;
     match.expert_scale = expert_scale;
     match.weights      = weights;
+    match.live_rows    = weighted->src[5];
     match.dst          = cgraph->nodes[output_idx];
     match.node_count   = node_count;
     return true;
@@ -1968,7 +1976,8 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
             fusion.shared_up = shared->src[1]->src[0];
             fusion.shared_gate = shared->src[0]->src[0];
             fusion.shared_dst = shared;
-            ggml_cuda_mul_mat_vec_q(*cuda_ctx, up->src[0], up->src[1], up->src[2], routed, &fusion);
+            ggml_cuda_mul_mat_vec_q(*cuda_ctx, up->src[0], up->src[1], up->src[2], routed, &fusion,
+                    up->src[5]);
             return 5;
         }
     }
@@ -1979,7 +1988,7 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
             const int output_idx = i + match.node_count - 1;
             if (ggml_cuda_check_fusion_memory_ranges(cgraph, i, match.node_count, &output_idx, 1)) {
                 ggml_cuda_op_moe_weighted_reduction(
-                    *cuda_ctx, match.experts, match.expert_scale, match.weights, match.dst);
+                    *cuda_ctx, match.experts, match.expert_scale, match.weights, match.dst, match.live_rows);
                 return match.node_count - 1;
             }
         }
@@ -2267,7 +2276,8 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                 fusion_data.glu_op     = ggml_get_glu_op(glu);
                 fusion_data.glu_limit  = ggml_get_op_params_f32(glu, 3);
 
-                ggml_cuda_mul_mat_vec_q(*cuda_ctx, src0, src1, ids, glu, &fusion_data);
+                ggml_cuda_mul_mat_vec_q(*cuda_ctx, src0, src1, ids, glu, &fusion_data,
+                        ids ? up_n->src[5] : nullptr);
                 fused_mul_mat_vec = true;
                 fused_node_count  = 5;
                 break;
@@ -2310,7 +2320,8 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                 fusion_data.glu_op     = ggml_get_glu_op(glu);
                 fusion_data.glu_limit  = ggml_get_op_params_f32(glu, 3);
 
-                ggml_cuda_mul_mat_vec_q(*cuda_ctx, src0, src1, ids, glu, &fusion_data);
+                ggml_cuda_mul_mat_vec_q(*cuda_ctx, src0, src1, ids, glu, &fusion_data,
+                        ids ? up->src[5] : nullptr);
                 fused_mul_mat_vec = true;
                 fused_node_count  = 3;
                 break;
@@ -2325,7 +2336,8 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                 fusion_data.glu_limit  = ggml_get_op_params_f32(glu, 3);
                 fusion_data.prec_src1  = ggml_prec_get_src(up, 1);
 
-                ggml_cuda_mul_mat_q(*cuda_ctx, src0, src1, ids, glu, &fusion_data);
+                ggml_cuda_mul_mat_q(*cuda_ctx, src0, src1, ids, glu, &fusion_data,
+                        ids ? up->src[5] : nullptr);
                 fused_mul_mat_vec = true;
                 fused_node_count  = 3;
                 break;
@@ -2391,7 +2403,8 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         }
 
         if (ggml_cuda_should_fuse_mul_mat_vec_q(mm_node)) {
-            ggml_cuda_mul_mat_vec_q(*cuda_ctx, src0, src1, ids, bias_node, &fusion_data);
+            ggml_cuda_mul_mat_vec_q(*cuda_ctx, src0, src1, ids, bias_node, &fusion_data,
+                    op == GGML_OP_MUL_MAT_ID ? mm_node->src[5] : nullptr);
             fused_mul_mat_vec = true;
             fused_node_count  = 2;
             break;
@@ -2507,6 +2520,19 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
             break;
         }
     }
+
+    // A fused kernel can still read the row count while it writes a later node's output.
+    std::unordered_set<ggml_tensor *> live_rows_inputs;
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        const ggml_tensor * node = cgraph->nodes[i];
+        if (node->op == GGML_OP_MUL_MAT_ID || node->op == GGML_OP_ARGSORT || node->op == GGML_OP_MUL) {
+            ggml_tensor * live_rows = node->src[5];
+            if (live_rows && live_rows_inputs.insert(live_rows).second) {
+                params->add_alloc_dep(params->user_data, live_rows, cgraph->nodes[cgraph->n_nodes - 1]);
+            }
+        }
+    }
+
     for (int i = 0; i < cgraph->n_nodes; ++i) {
         // Keep the inputs of the fused gate/up/GLU MMQ kernel alive until the GLU so that they cannot alias its output (under op offload the weights are buffer copies).
         if (i + 2 < cgraph->n_nodes && cgraph->nodes[i + 2]->op == GGML_OP_GLU) {

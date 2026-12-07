@@ -7,13 +7,14 @@
 
 // Kernel config struct - passed by value to CUDA kernel
 struct topk_moe_config {
-    bool  use_sigmoid;
-    bool  use_sqrt_softplus;
-    bool  with_norm;
-    bool  delayed_softmax;
-    int   n_groups;
-    int   n_group_used;
-    float norm_bias;
+    bool            use_sigmoid;
+    bool            use_sqrt_softplus;
+    bool            with_norm;
+    bool            delayed_softmax;
+    int             n_groups;
+    int             n_group_used;
+    float           norm_bias;
+    const int32_t * live_rows;
 };
 
 // Warp-local softmax used for both the pre-top-k logits and the post-top-k delayed path.
@@ -190,14 +191,28 @@ __global__ void topk_moe_cuda(const float *         logits,
     }
 
     ggml_cuda_pdl_sync();
+    const bool dead = config.live_rows && *config.live_rows >= 0 && row >= *config.live_rows;
 #pragma unroll
     for (int i = 0; i < n_experts; i += warp_size) {
         const int expert  = i + threadIdx.x;
-        wt[i / warp_size] = (n_experts % warp_size == 0 || expert < n_experts) ? logits[expert] : -INFINITY;
+        wt[i / warp_size] = !dead && (n_experts % warp_size == 0 || expert < n_experts) ? logits[expert] : -INFINITY;
     }
 
     // Weights and IDs can alias logits, so wait until every row in the block reads its logits.
     __syncthreads();
+
+    // Keep the alias-protection barrier above, including dead warps. Afterwards
+    // routing is entirely warp-local and dead rows can avoid all nonlinear and
+    // top-k work while publishing safe IDs for unmodified downstream readers.
+    if (dead) {
+        ggml_cuda_pdl_lc();
+        for (int k = threadIdx.x; k < n_expert_used; k += warp_size) {
+            // Fallback grouping requires a unique valid expert per token slot.
+            ids[k] = k;
+            weights[k] = 0.0f;
+        }
+        return;
+    }
 
     if (!config.delayed_softmax) {
         if (config.use_sigmoid) {
@@ -472,7 +487,11 @@ void ggml_cuda_op_topk_moe(ggml_backend_cuda_context &     ctx,
         clamp_val = ggml_get_op_params_f32(denom, 0);
     }
 
+    const ggml_tensor * argsort = ids->src[0];
+    const ggml_tensor * live_rows_input = argsort && argsort->op == GGML_OP_ARGSORT && argsort->ne[1] == n_rows
+        ? argsort->src[5] : nullptr;
     topk_moe_config config;
+    config.live_rows         = ggml_cuda_moe_live_rows(ctx, live_rows_input);
     config.use_sigmoid       = args.sigmoid;
     config.use_sqrt_softplus = args.sqrt_softplus;
     config.with_norm         = with_norm;
