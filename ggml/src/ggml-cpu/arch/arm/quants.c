@@ -751,6 +751,53 @@ void ggml_vec_dot_q4_1_q8_1(int n, float * GGML_RESTRICT s, size_t bs, const voi
     *s = sumf;
 }
 
+#if defined(__ARM_FEATURE_SVE)
+// VL256: dot products of blocks x[0], x[d] with y[0], y[d]. Lanes 0-3 hold block 0, lanes 4-7 hold block d.
+static inline svint32_t ggml_sve256_dot_mxfp4_q8_0_x2(svint8_t lut, const block_mxfp4 * GGML_RESTRICT x, const block_q8_0 * GGML_RESTRICT y, int d) {
+    const svbool_t pb16 = svptrue_pat_b8(SV_VL16);
+    const svbool_t pb32 = svptrue_pat_b8(SV_VL32);
+    const svuint8_t qx = svsel_u8(pb16, svld1rq_u8(pb16, x[0].qs), svld1rq_u8(pb16, x[d].qs));
+    const svint8_t  ql = svtbl_s8(lut, svand_n_u8_x(pb32, qx, 0x0F));
+    const svint8_t  qh = svtbl_s8(lut, svlsr_n_u8_x(pb32, qx, 4));
+    const svint8_t  yl = svsel_s8(pb16, svld1rq_s8(pb16, y[0].qs),      svld1rq_s8(pb16, y[d].qs));
+    const svint8_t  yh = svsel_s8(pb16, svld1rq_s8(pb16, y[0].qs + 16), svld1rq_s8(pb16, y[d].qs + 16));
+    return svdot_s32(svdot_s32(svdup_n_s32(0), ql, yl), qh, yh);
+}
+
+#if !defined(__ARM_FEATURE_SVE2)
+// out[i] = a[2i] + a[2i+1] for the first half, b for the second half
+static inline svint32_t ggml_sve_add_pairs_s32(svbool_t pg, svint32_t a, svint32_t b) {
+    return svadd_s32_x(pg, svuzp1_s32(a, b), svuzp2_s32(a, b));
+}
+#endif
+
+// d * 2^(e - 128) == d * GGML_E8M0_TO_FP32_HALF(e), also for e = 0, 1
+static inline svfloat32_t ggml_sve_scale_mxfp4_q8_0(svbool_t pg, const block_mxfp4 * GGML_RESTRICT x, const block_q8_0 * GGML_RESTRICT y, svuint32_t offx, svuint32_t offy) {
+    const svint32_t  e = svreinterpret_s32_u32(svld1ub_gather_u32offset_u32(pg, &x->e, offx));
+    const svuint32_t d = svld1uh_gather_u32offset_u32(pg, (const uint16_t *) &y->d, offy);
+    return svscale_f32_x(pg, svcvt_f32_f16_x(pg, svreinterpret_f16_u32(d)), svsub_n_s32_x(pg, e, 128));
+}
+
+#if defined(__ARM_FEATURE_SVE2)
+// VL128: dot product of block x[0] with y[0], spread over 4 lanes
+static inline svint32_t ggml_sve128_dot_mxfp4_q8_0(svint8_t lut, const block_mxfp4 * GGML_RESTRICT x, const block_q8_0 * GGML_RESTRICT y) {
+    const svbool_t pt = svptrue_b8();
+    const svuint8_t qx = svld1_u8(pt, x->qs);
+    const svint8_t  ql = svtbl_s8(lut, svand_n_u8_x(pt, qx, 0x0F));
+    const svint8_t  qh = svtbl_s8(lut, svlsr_n_u8_x(pt, qx, 4));
+    return svdot_s32(svdot_s32(svdup_n_s32(0), ql, svld1_s8(pt, y->qs)), qh, svld1_s8(pt, y->qs + 16));
+}
+
+// out[2i] = a[4i] + ... + a[4i+3], out[2i+1] = b[4i] + ... + b[4i+3], same for c and d in the upper half of out.
+// VL128: out = [sum(a) sum(b) sum(c) sum(d)]. VL256 with 2 blocks per input: out = [a0 b0 a1 b1 c0 d0 c1 d1].
+static inline svint32_t ggml_sve2_sum4_s32(svbool_t pg, svint32_t a, svint32_t b, svint32_t c, svint32_t d) {
+    const svint64_t q01 = svreinterpret_s64_s32(svaddp_s32_x(pg, a, b));
+    const svint64_t q23 = svreinterpret_s64_s32(svaddp_s32_x(pg, c, d));
+    return svadd_s32_x(pg, svreinterpret_s32_s64(svuzp1_s64(q01, q23)), svreinterpret_s32_s64(svuzp2_s64(q01, q23)));
+}
+#endif
+#endif
+
 void ggml_vec_dot_mxfp4_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
     assert(nrc == 1);
     UNUSED(nrc);
@@ -767,6 +814,50 @@ void ggml_vec_dot_mxfp4_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const vo
 
     int ib = 0;
     float sumf = 0;
+
+#if defined(__ARM_FEATURE_SVE)
+    const svuint32_t offx = svindex_u32(0, sizeof(block_mxfp4));
+    const svuint32_t offy = svindex_u32(0, sizeof(block_q8_0));
+
+    if (ggml_cpu_get_sve_cnt() == 32) {
+        const svbool_t pb16 = svptrue_pat_b8(SV_VL16);
+        const svbool_t pw8  = svptrue_pat_b32(SV_VL8);
+        const svint8_t lut  = svld1_s8(pb16, kvalues_mxfp4);
+        svfloat32_t acc = svdup_n_f32(0.0f);
+
+        for (; ib + 7 < nb; ib += 8) {
+            // lane j = block ib + j
+#if defined(__ARM_FEATURE_SVE2)
+            const svint32_t sumi = ggml_sve2_sum4_s32(pw8,
+                ggml_sve256_dot_mxfp4_q8_0_x2(lut, x + ib + 0, y + ib + 0, 2), ggml_sve256_dot_mxfp4_q8_0_x2(lut, x + ib + 1, y + ib + 1, 2),
+                ggml_sve256_dot_mxfp4_q8_0_x2(lut, x + ib + 4, y + ib + 4, 2), ggml_sve256_dot_mxfp4_q8_0_x2(lut, x + ib + 5, y + ib + 5, 2));
+#else
+            const svint32_t p0 = ggml_sve256_dot_mxfp4_q8_0_x2(lut, x + ib + 0, y + ib + 0, 1);
+            const svint32_t p1 = ggml_sve256_dot_mxfp4_q8_0_x2(lut, x + ib + 2, y + ib + 2, 1);
+            const svint32_t p2 = ggml_sve256_dot_mxfp4_q8_0_x2(lut, x + ib + 4, y + ib + 4, 1);
+            const svint32_t p3 = ggml_sve256_dot_mxfp4_q8_0_x2(lut, x + ib + 6, y + ib + 6, 1);
+            const svint32_t sumi = ggml_sve_add_pairs_s32(pw8, ggml_sve_add_pairs_s32(pw8, p0, p1), ggml_sve_add_pairs_s32(pw8, p2, p3));
+#endif
+            acc = svmla_f32_x(pw8, acc, svcvt_f32_s32_x(pw8, sumi), ggml_sve_scale_mxfp4_q8_0(pw8, x + ib, y + ib, offx, offy));
+        }
+        sumf = svaddv_f32(pw8, acc);
+    }
+#if defined(__ARM_FEATURE_SVE2)
+    else if (ggml_cpu_get_sve_cnt() == 16) {
+        const svbool_t pw = svptrue_b32();
+        const svint8_t lut = svld1_s8(svptrue_b8(), kvalues_mxfp4);
+        svfloat32_t acc = svdup_n_f32(0.0f);
+
+        for (; ib + 3 < nb; ib += 4) {
+            const svint32_t sumi = ggml_sve2_sum4_s32(pw,
+                ggml_sve128_dot_mxfp4_q8_0(lut, x + ib + 0, y + ib + 0), ggml_sve128_dot_mxfp4_q8_0(lut, x + ib + 1, y + ib + 1),
+                ggml_sve128_dot_mxfp4_q8_0(lut, x + ib + 2, y + ib + 2), ggml_sve128_dot_mxfp4_q8_0(lut, x + ib + 3, y + ib + 3));
+            acc = svmla_f32_x(pw, acc, svcvt_f32_s32_x(pw, sumi), ggml_sve_scale_mxfp4_q8_0(pw, x + ib, y + ib, offx, offy));
+        }
+        sumf = svaddv_f32(pw, acc);
+    }
+#endif
+#endif
 
 #if defined __ARM_NEON
     const int8x16_t values = vld1q_s8(kvalues_mxfp4);
