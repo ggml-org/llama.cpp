@@ -54,26 +54,28 @@ template <typename type4x4>
 void dequantize_f8_e4m3(device const block_f8_e4m3 * xb, short il, thread type4x4 & reg) {
     device const uint8_t * q = xb->qs + 16*il;
 
-    float4x4 reg_f;
+    half4x4 reg_h;
 
     for (int i = 0; i < 4; ++i) {
-        reg_f[i][0] = f8_e4m3_to_fp32(q[4*i + 0]);
-        reg_f[i][1] = f8_e4m3_to_fp32(q[4*i + 1]);
-        reg_f[i][2] = f8_e4m3_to_fp32(q[4*i + 2]);
-        reg_f[i][3] = f8_e4m3_to_fp32(q[4*i + 3]);
+        reg_h[i] = half4(
+            f8_e4m3_to_fp16(q[4*i + 0]),
+            f8_e4m3_to_fp16(q[4*i + 1]),
+            f8_e4m3_to_fp16(q[4*i + 2]),
+            f8_e4m3_to_fp16(q[4*i + 3]));
     }
 
-    reg = (type4x4) reg_f;
+    reg = (type4x4) reg_h;
 }
 
 template <typename type4>
 void dequantize_f8_e4m3_t4(device const block_f8_e4m3 * xb, short il, thread type4 & reg) {
     device const uint8_t * q = xb->qs + 4*il;
 
-    reg[0] = f8_e4m3_to_fp32(q[0]);
-    reg[1] = f8_e4m3_to_fp32(q[1]);
-    reg[2] = f8_e4m3_to_fp32(q[2]);
-    reg[3] = f8_e4m3_to_fp32(q[3]);
+    reg = (type4) half4(
+        f8_e4m3_to_fp16(q[0]),
+        f8_e4m3_to_fp16(q[1]),
+        f8_e4m3_to_fp16(q[2]),
+        f8_e4m3_to_fp16(q[3]));
 }
 
 template <typename type4x4>
