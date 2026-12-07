@@ -156,18 +156,57 @@ static __global__ void top_k_radix_select(
         const size_t offset = ((size_t) row * blocks_per_row + row_block) * NBINS;
         count += block_histograms[offset + tid];
     }
-    histogram[tid] = count;
-    __syncthreads();
+    if constexpr (BLOCK_SIZE == NBINS) {
+        constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+        constexpr int nwarps = BLOCK_SIZE / warp_size;
+        __shared__ int warp_sums[nwarps];
 
-    if (tid == 0) {
-        top_k_radix_state state = states[row];
-        int bin = NBINS - 1;
-        while (bin > 0 && histogram[bin] < state.rank) {
-            state.rank -= histogram[bin--];
+        // reverse bin order so inclusive prefix sum counts from highest bin down
+        histogram[NBINS - 1 - tid] = count;
+        __syncthreads();
+
+        const int val  = histogram[tid];
+        const int lane = tid % warp_size;
+        const int warp = tid / warp_size;
+
+        const int w_inc = warp_prefix_inclusive_sum<int, warp_size>(val);
+        if (lane == warp_size - 1) {
+            warp_sums[warp] = w_inc;
         }
-        state.prefix |= (uint32_t) bin << shift;
-        state.prefix_mask |= (uint32_t) (NBINS - 1) << shift;
-        states[row] = state;
+        __syncthreads();
+
+        int w_off = 0;
+#pragma unroll
+        for (int w = 0; w < nwarps; ++w) {
+            if (w < warp) {
+                w_off += warp_sums[w];
+            }
+        }
+        const int inc = w_off + w_inc;
+        const int exc = inc - val;
+
+        top_k_radix_state state = states[row];
+        if (((exc < state.rank || tid == 0) && inc >= state.rank) || (tid == NBINS - 1 && inc < state.rank)) {
+            const int bin = NBINS - 1 - tid;
+            state.rank -= exc;
+            state.prefix |= (uint32_t) bin << shift;
+            state.prefix_mask |= (uint32_t) (NBINS - 1) << shift;
+            states[row] = state;
+        }
+    } else {
+        histogram[tid] = count;
+        __syncthreads();
+
+        if (tid == 0) {
+            top_k_radix_state state = states[row];
+            int bin = NBINS - 1;
+            while (bin > 0 && histogram[bin] < state.rank) {
+                state.rank -= histogram[bin--];
+            }
+            state.prefix |= (uint32_t) bin << shift;
+            state.prefix_mask |= (uint32_t) (NBINS - 1) << shift;
+            states[row] = state;
+        }
     }
 }
 
