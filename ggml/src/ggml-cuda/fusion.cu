@@ -1582,7 +1582,13 @@ static int ggml_cuda_try_fuse_loop_ctrl(ggml_backend_cuda_context * cuda_ctx, gg
     // the nodes before the CONCAT: none, CONT -> RESHAPE -> RESHAPE for msg, or the same for cur, VIEW and the same for msg
     int n_pre = 0;
     if (cgraph->nodes[i]->op == GGML_OP_CONT) {
-        n_pre = i + 3 < cgraph->n_nodes && cgraph->nodes[i + 3]->op == GGML_OP_CONCAT ? 3 : 7;
+        if (i + 3 < cgraph->n_nodes && cgraph->nodes[i + 3]->op == GGML_OP_CONCAT) {
+            n_pre = 3;
+        } else if (i + 7 < cgraph->n_nodes && cgraph->nodes[i + 7]->op == GGML_OP_CONCAT) {
+            n_pre = 7;
+        } else {
+            return 0;
+        }
     }
     const int ic = i + n_pre;
 
@@ -1690,7 +1696,7 @@ static int ggml_cuda_try_fuse_loop_ctrl(ggml_backend_cuda_context * cuda_ctx, gg
         !ggml_cuda_check_fusion_memory_ranges(cgraph, i, n_pre + n, outs, 2) || ggml_cuda_tensors_overlap(dst, down)) {
         return 0;
     }
-    // the kernels read the columns in place, so the down product and the output must not overlap them. the range check above skips the VIEW of msg inside the subgraph and sources without an op
+    // the range check above skips the msg VIEW in the subgraph and sources without an op, so check down and dst against the columns
     for (const ggml_tensor * out : std::initializer_list<const ggml_tensor *>{ down, dst }) {
         if ((n_pre > 0 && ggml_cuda_tensors_overlap(out, msg_src)) || (n_pre == 7 && ggml_cuda_tensors_overlap(out, cur_src))) {
             return 0;

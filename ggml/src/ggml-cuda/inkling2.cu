@@ -365,9 +365,11 @@ static __global__ void loop_ctrl_down_f32(
     const float * xm = msg + t*msg_s1;
     const float * wr = w   + r*w_s1;
 
-    // the row is constant, so it is prefetched into L2 while the previous kernel still runs, one prefetch per 32 byte sector
-    for (int k = tid*8; k < 2*n; k += block_size*8) {
-        ggml_cuda_prefetch_l2(wr + k);
+    // the token 0 block prefetches the constant row into L2 while the previous kernel runs, one prefetch per 32 byte sector
+    if (t == 0) {
+        for (int k = tid*8; k < 2*n; k += block_size*8) {
+            ggml_cuda_prefetch_l2(wr + k);
+        }
     }
 
     ggml_cuda_pdl_sync();
@@ -403,8 +405,8 @@ static __global__ void loop_ctrl_up_f32(
     const int t    = blockIdx.y;
     const int lane = threadIdx.x;
 
-    if (i < n) {
-        // the two weight rows are constant, so they are prefetched into L2 while the down kernel still runs, one prefetch per 32 byte sector
+    // the token 0 warps prefetch the constant weight rows into L2 while the down kernel runs, one prefetch per 32 byte sector
+    if (t == 0 && i < n) {
         for (int k = lane*8; k < rank; k += WARP_SIZE*8) {
             ggml_cuda_prefetch_l2(wg + i*wg_s1 + k);
             ggml_cuda_prefetch_l2(wf + i*wf_s1 + k);
