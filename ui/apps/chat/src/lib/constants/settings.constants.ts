@@ -370,7 +370,7 @@ export const SETTINGS_REGISTRY: SettingsSectionEntry[] = [
 			},
 			{
 				defaultValue: false,
-				help: 'Keep the quantization and draft badges (e.g. Q8_0, MTP) on the model shown in the selector button. Off keeps the button to the model name alone; the badges stay in the list.',
+				help: 'Keep the draft badges (e.g. MTP) on the model shown in the selector button, beside the quantization its own setting keeps. Off leaves the drafts to the list.',
 				key: SETTINGS_KEYS.SHOW_MODEL_BADGES_IN_SELECTOR,
 				label: 'Show draft badges in the models selector button',
 				lockedBy: SETTINGS_KEYS.SHOW_RAW_MODEL_NAMES,

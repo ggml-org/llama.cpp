@@ -57,11 +57,18 @@ describe('model picker drawer on a phone', () => {
 	it("opens on the short view with the chat's model, even with no other in reach", async () => {
 		const screen = render(ModelsSelector);
 
+		// the button wears the chat model's quant, as the setting keeps it
+		await expect.element(screen.getByRole('button', { name: /Q4_K_M/ })).toBeVisible();
+
 		await screen.getByRole('button').click();
 
 		await expect.element(screen.getByRole('button', { name: 'All models' })).toBeVisible();
-		await expect.element(screen.getByText('Q4_K_M')).toBeVisible();
-		await expect.element(screen.getByText('Q8_0')).not.toBeInTheDocument();
+
+		// and the sheet lists the chat's model with its quant, alone in reach
+		const sheet = screen.getByRole('dialog');
+
+		await expect.element(sheet.getByText('Q4_K_M')).toBeVisible();
+		await expect.element(sheet.getByText('Q8_0')).not.toBeInTheDocument();
 		await expect.element(screen.getByPlaceholder('Search models')).toBeVisible();
 	});
 
@@ -72,13 +79,15 @@ describe('model picker drawer on a phone', () => {
 
 		await screen.getByRole('button').click();
 
-		await expect.element(screen.getByText('Q4_K_M')).toBeVisible();
-		await expect.element(screen.getByText('Q8_0')).toBeVisible();
+		const sheet = screen.getByRole('dialog');
+
+		await expect.element(sheet.getByText('Q4_K_M')).toBeVisible();
+		await expect.element(sheet.getByText('Q8_0')).toBeVisible();
 		await expect.element(screen.getByPlaceholder('Search models')).toBeVisible();
 
 		await screen.getByRole('button', { name: 'All models' }).click();
 
 		await expect.element(screen.getByRole('heading', { name: 'All models' })).toBeVisible();
-		await expect.element(screen.getByText('Q4_K_M')).toBeVisible();
+		await expect.element(sheet.getByText('Q4_K_M')).toBeVisible();
 	});
 });

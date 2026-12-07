@@ -288,7 +288,6 @@
 				class="min-w-0 overflow-hidden"
 				draftSidecars={showTriggerBadges ? selectedOption.draftSidecars : []}
 				hideOrgName={!showOrgName || isDefaultOrgModel(selectedOption.model)}
-				hideQuantization={showTriggerBadges ? undefined : true}
 				hideTags
 				modelId={selectedOption.model}
 			/>
@@ -438,7 +437,6 @@
 							class="{MODEL_TRIGGER_CONTENT_CLASS} min-w-0 overflow-hidden"
 							draftSidecars={showTriggerBadges ? selectedOption.draftSidecars : []}
 							hideOrgName={!showOrgName || isDefaultOrgModel(selectedOption.model)}
-							hideQuantization={showTriggerBadges ? undefined : true}
 							hideTags
 							modelId={selectedOption.model}
 						/>
