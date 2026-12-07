@@ -151,9 +151,7 @@ struct mtmd_model_loader {
             model.proj_type = projector_type_from_string(proj_type);
 
             if (model.proj_type == PROJECTOR_TYPE_UNKNOWN) {
-                // fallback: try general.architecture as the projector name.
-                // WeMM-Video audio.gguf ships only general.architecture = "wemm_audio"
-                // without a clip.audio.projector_type KV, so this path resolves it.
+                // some GGUFs (e.g. WeMM-Video audio.gguf) ship no projector KV, only general.architecture
                 get_string("general.architecture", proj_type, false);
                 model.proj_type = projector_type_from_string(proj_type);
                 if (model.proj_type != PROJECTOR_TYPE_UNKNOWN) {
@@ -180,13 +178,25 @@ struct mtmd_model_loader {
         // other hparams
         {
             const char * prefix = is_vision ? "vision" : (is_audio ? "audio" : "gen.audio");
-            get_u32(mtmd_format(KEY_N_EMBD,         prefix), hparams.n_embd);
-            get_u32(mtmd_format(KEY_N_HEAD,         prefix), hparams.n_head);
+            // WeMM-Video's audio.gguf carries no clip.audio.* KVs: pre-seed the reference shapes,
+            // the optional reads below then act as overrides for a correctly tagged GGUF
+            const bool wemm_kv_opt = (model.proj_type == PROJECTOR_TYPE_WEMM_AUDIO);
+            if (wemm_kv_opt) {
+                hparams.n_embd         = mtmd_graph_wemm_audio::whisper_n_embd;
+                hparams.n_head         = mtmd_graph_wemm_audio::whisper_n_head;
+                hparams.n_ff           = mtmd_graph_wemm_audio::whisper_n_ff;
+                hparams.n_layer        = mtmd_graph_wemm_audio::whisper_n_layer;
+                hparams.projection_dim = mtmd_graph_wemm_audio::proj_out;
+                hparams.eps            = mtmd_graph_wemm_audio::ln_eps_fall;
+                hparams.n_mel_bins     = mtmd_graph_wemm_audio::n_mel_fall;
+            }
+            get_u32(mtmd_format(KEY_N_EMBD,         prefix), hparams.n_embd, !wemm_kv_opt);
+            get_u32(mtmd_format(KEY_N_HEAD,         prefix), hparams.n_head, !wemm_kv_opt);
             get_u32(mtmd_format(KEY_N_EMBD_HEAD,    prefix), hparams.n_embd_head, false);
-            get_u32(mtmd_format(KEY_N_FF,           prefix), hparams.n_ff);
-            get_u32(mtmd_format(KEY_N_BLOCK,        prefix), hparams.n_layer);
-            get_u32(mtmd_format(KEY_PROJ_DIM,       prefix), hparams.projection_dim);
-            get_f32(mtmd_format(KEY_LAYER_NORM_EPS, prefix), hparams.eps);
+            get_u32(mtmd_format(KEY_N_FF,           prefix), hparams.n_ff, !wemm_kv_opt);
+            get_u32(mtmd_format(KEY_N_BLOCK,        prefix), hparams.n_layer, !wemm_kv_opt);
+            get_u32(mtmd_format(KEY_PROJ_DIM,       prefix), hparams.projection_dim, !wemm_kv_opt);
+            get_f32(mtmd_format(KEY_LAYER_NORM_EPS, prefix), hparams.eps, !wemm_kv_opt);
 
             // n_head_kv is optional (for GQA), default to n_head
             hparams.n_head_kv = hparams.n_head;
@@ -215,7 +225,7 @@ struct mtmd_model_loader {
                     }
                 }
             } else if (is_audio) {
-                get_u32(KEY_A_NUM_MEL_BINS, hparams.n_mel_bins);
+                get_u32(KEY_A_NUM_MEL_BINS, hparams.n_mel_bins, !wemm_kv_opt);
                 // some hparams are unused, but still need to set to avoid issues
                 hparams.image_size = 0;
                 hparams.patch_size = 1;
@@ -1336,18 +1346,11 @@ struct mtmd_model_loader {
                     } break;
                 case PROJECTOR_TYPE_WEMM_AUDIO:
                     {
-                        // WeMM-Video: whisper-style mel, 30s chunks, 128 mel bins
                         hparams.audio_chunk_len        = 30;
                         hparams.audio_sample_rate      = 16000;
                         hparams.audio_n_fft            = 400;
                         hparams.audio_window_len       = 400;
                         hparams.audio_hop_len          = 160;
-                        hparams.n_mel_bins             = 128;
-                        // whisper encoder dims (TODO: parse from wemm.audio.config JSON)
-                        hparams.n_layer                = 32;
-                        hparams.n_embd                 = 1280;
-                        hparams.n_head                 = 20;
-                        hparams.n_ff                   = 5120;
                         hparams.ffn_op                 = FFN_GELU_ERF;
                     } break;
                 case PROJECTOR_TYPE_GRANITE_SPEECH:
@@ -2547,7 +2550,6 @@ struct mtmd_model_loader {
                 } break;
             case PROJECTOR_TYPE_WEMM_AUDIO:
                 {
-                    // WeMM audio: tensors keep their original a.* names from the official export
                     model.conv1d_1_w = get_tensor("a.conv1.weight");
                     model.conv1d_1_b = get_tensor("a.conv1.bias");
                     model.conv1d_2_w = get_tensor("a.conv2.weight");
@@ -2560,9 +2562,7 @@ struct mtmd_model_loader {
                     model.wemm_qf_ln_b      = get_tensor("a.qf.embeddings.LayerNorm.bias");
                     model.wemm_audio_proj_w = get_tensor("a.audio_proj.weight");
                     model.wemm_audio_proj_b = get_tensor("a.audio_proj.bias");
-                    // whisper encoder layers -> generic vit layer fields
-                    // official export uses HF names: q_proj/k_proj/v_proj; k/v projections
-                    // carry no bias for k (v_proj.bias exists), so key.bias stays optional
+                    // whisper encoder layers -> generic vit layer fields (HF names, k_proj has no bias)
                     model.layers.resize(hparams.n_layer);
                     for (int il = 0; il < hparams.n_layer; ++il) {
                         auto & L = model.layers[il];
@@ -2571,7 +2571,7 @@ struct mtmd_model_loader {
                         L.k_w = get_tensor(mtmd_format("a.layers.%d.self_attn.k_proj.weight", il));
                         L.k_b = get_tensor(mtmd_format("a.layers.%d.self_attn.k_proj.bias", il), false);
                         L.v_w = get_tensor(mtmd_format("a.layers.%d.self_attn.v_proj.weight", il));
-                        L.v_b = get_tensor(mtmd_format("a.layers.%d.self_attn.v_proj.bias", il), false);
+                        L.v_b = get_tensor(mtmd_format("a.layers.%d.self_attn.v_proj.bias", il));
                         L.o_w = get_tensor(mtmd_format("a.layers.%d.self_attn.out_proj.weight", il));
                         L.o_b = get_tensor(mtmd_format("a.layers.%d.self_attn.out_proj.bias", il));
                         L.ln_1_w   = get_tensor(mtmd_format("a.layers.%d.self_attn_layer_norm.weight", il));
@@ -2583,17 +2583,12 @@ struct mtmd_model_loader {
                         L.ln_2_w   = get_tensor(mtmd_format("a.layers.%d.final_layer_norm.weight", il));
                         L.ln_2_b   = get_tensor(mtmd_format("a.layers.%d.final_layer_norm.bias", il));
                     }
-                    model.wemm_qf_layers.resize(2);
-                    for (int il = 0; il < 2; ++il) {
+                    model.wemm_qf_layers.resize(mtmd_graph_wemm_audio::qformer_layers);
+                    for (int il = 0; il < mtmd_graph_wemm_audio::qformer_layers; ++il) {
                         auto & L = model.wemm_qf_layers[il];
-                        L.q_w = get_tensor(mtmd_format("a.qf.encoder.layer.%d.attention.self.query.weight", il));
-                        L.q_b = get_tensor(mtmd_format("a.qf.encoder.layer.%d.attention.self.query.bias", il));
-                        L.k_w = get_tensor(mtmd_format("a.qf.encoder.layer.%d.attention.self.key.weight", il));
-                        L.k_b = get_tensor(mtmd_format("a.qf.encoder.layer.%d.attention.self.key.bias", il));
+                        // self-attn is V-only (single query token per window): q/k/o are not loaded
                         L.v_w = get_tensor(mtmd_format("a.qf.encoder.layer.%d.attention.self.value.weight", il));
                         L.v_b = get_tensor(mtmd_format("a.qf.encoder.layer.%d.attention.self.value.bias", il));
-                        L.o_w = get_tensor(mtmd_format("a.qf.encoder.layer.%d.attention.output.dense.weight", il));
-                        L.o_b = get_tensor(mtmd_format("a.qf.encoder.layer.%d.attention.output.dense.bias", il));
                         L.ln_1_w   = get_tensor(mtmd_format("a.qf.encoder.layer.%d.attention.output.LayerNorm.weight", il));
                         L.ln_1_b   = get_tensor(mtmd_format("a.qf.encoder.layer.%d.attention.output.LayerNorm.bias", il));
                         L.cross_attn_q_w = get_tensor(mtmd_format("a.qf.encoder.layer.%d.crossattention.self.query.weight", il));
@@ -5133,9 +5128,9 @@ int mtmd_model::n_output_tokens(const mtmd_image_f32 * img) const {
             } break;
         case PROJECTOR_TYPE_WEMM_AUDIO:
             {
-                // mel frames -> conv stride 2 -> whisper frames -> 5-frame qformer windows
+                // mel frames -> conv stride 2 -> whisper frames -> windowed (floor) into qformer tokens
                 const int n_whisper = (img->nx() + 1) / 2;
-                n_patches = (n_whisper + 4) / 5;
+                n_patches = n_whisper / mtmd_graph_wemm_audio::window_frames;
             } break;
         case PROJECTOR_TYPE_GRANITE_SPEECH:
             {
