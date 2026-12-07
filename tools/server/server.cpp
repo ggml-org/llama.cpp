@@ -141,7 +141,7 @@ static void server_apply_user_mcp_config(common_params & params, server_role & r
 
     std::filesystem::path path;
     try {
-        path = fs_get_config_directory() / "mcp.json";
+        path = server_mcp_user_config_path();
     } catch (const std::exception & e) {
         SRV_DBG("cannot read the user-level MCP config, skipping: %s\n", e.what());
         return;
@@ -346,6 +346,40 @@ static bool server_setup_features(
         SRV_ERR("MCP starting failed: %s\n", e.what());
         return false;
     }
+
+    // the MCP config's URL servers, which Llama Chat lists and saves; the file is written only behind
+    // the CSRF guard (CORS not "*") and where tools may run, so a page elsewhere can't add servers to it
+    mcp_mgr.url_servers.writable = !mcp_mgr.url_servers.path.empty() && params.cors_origins != "*"
+        && (loopback_only || !params.api_keys.empty() || params.server_tools_allow_unauth);
+    ctx_http.get("/mcp/servers", ex_wrapper([&mcp_mgr](const server_http_req &) {
+        auto res = std::make_unique<server_http_res>();
+        res->data = safe_json_to_str(mcp_mgr.url_servers.to_json());
+        return res;
+    }));
+    // an edit, refused where the file can't be written; a bad entry throws, ex_wrapper makes it a 400
+    auto mcp_servers_edit = [&mcp_mgr](const std::function<void(server_mcp_url_servers &)> & edit) {
+        auto res = std::make_unique<server_http_res>();
+        if (!mcp_mgr.url_servers.writable) {
+            res->status = 403;
+            res->data = safe_json_to_str({{"error", format_error_response("the MCP config can't be edited here", ERROR_TYPE_PERMISSION)}});
+            return res;
+        }
+        edit(mcp_mgr.url_servers);
+        res->data = safe_json_to_str(mcp_mgr.url_servers.to_json());
+        return res;
+    };
+    ctx_http.post("/mcp/servers", ex_wrapper([mcp_servers_edit](const server_http_req & req) {
+        const json body = json::parse(req.body);
+        return mcp_servers_edit([&body](server_mcp_url_servers & servers) {
+            servers.put(body.value("name", std::string()), body);
+        });
+    }));
+    ctx_http.del("/mcp/servers", ex_wrapper([mcp_servers_edit](const server_http_req & req) {
+        const std::string name = req.get_param("name");
+        return mcp_servers_edit([&name](server_mcp_url_servers & servers) {
+            servers.remove(name);
+        });
+    }));
 
     if (!params.server_tools.empty() || !mcp_mgr.empty()) {
         try {

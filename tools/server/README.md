@@ -399,6 +399,23 @@ Every server is spawned once at startup to list its tools, then stopped, and res
 
 The child process runs with the same privileges as the server, so only declare commands you trust. As with `--tools`, `--cors-origins` then defaults to `localhost`.
 
+The same file can list MCP servers Llama Chat connects to from the browser, by `url` (and optional `headers`) instead of `command`. The server doesn't run them, it keeps them for Llama Chat, which shows them with the others and saves the ones added in it there:
+
+```json
+{
+  "mcpServers": {
+    "example": { "command": "/path/to/server", "args": [] },
+    "hugging-face": { "url": "https://huggingface.co/mcp", "headers": { "Authorization": "Bearer hf_..." } }
+  }
+}
+```
+
+- `GET /mcp/servers`: `{"writable", "path", "servers": [{"name", "url", "headers"}]}`, the URL servers of the file; `path` and `headers` only where the file is writable.
+- `POST /mcp/servers` with `{"name", "url", "headers"}`: adds or replaces a URL server.
+- `DELETE /mcp/servers?name=<name>`: removes one.
+
+Only `url` and `headers` are ever written, and an entry that runs a command can't be changed this way, so no command can be added from the API. The file is writable only with `--cors-origins` other than `*` (which MCP servers, `--tools` and `--agent` default to `localhost`) and where tools may run: on a loopback address, with `--api-key`, or with `--allow-unauthenticated-tools`. With no MCP config yet, the first server added creates `~/.config/llama/mcp.json`. Servers given inline with `--mcp-servers-json` are read-only.
+
 Note: `--ui-mcp-proxy` is unrelated, it only lets Llama Chat reach public MCP servers that do not send CORS headers. By default it refuses local and private addresses (loopback, LAN, link-local); either connect to those from Llama Chat directly (the MCP server must send CORS headers), or add `--ui-mcp-proxy-allow-private-urls`.
 
 Any server written against the [MCP specification](https://modelcontextprotocol.io) works as is, whether it uses an official SDK or not: the transport is one JSON-RPC message per line on stdio, so a script wrapping an existing program is a valid server too.

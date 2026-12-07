@@ -132,6 +132,127 @@ static void mcp_pump_ndjson(FILE * f, std::atomic<bool> & running,
 }
 
 //
+// server_mcp_url_servers
+//
+
+std::filesystem::path server_mcp_user_config_path() {
+    return fs_get_config_directory() / "mcp.json";
+}
+
+// the file's JSON with an "mcpServers" object; a missing file reads as an empty one
+static json mcp_config_read(const std::string & path) {
+    json j = json::object();
+    std::ifstream f(path, std::ios::in);
+    if (f) {
+        std::stringstream ss;
+        ss << f.rdbuf();
+        j = json::parse(ss.str());
+    }
+    if (!j.is_object()) {
+        throw std::runtime_error("MCP config is not a JSON object: " + path);
+    }
+    if (!j.contains("mcpServers") || !j.at("mcpServers").is_object()) {
+        j["mcpServers"] = json::object();
+    }
+    return j;
+}
+
+// written to a temporary file then renamed over, so a reader never sees half of it
+static void mcp_config_write(const std::string & path, const json & j) {
+    const std::filesystem::path target(path);
+    const std::filesystem::path tmp = target.string() + ".tmp";
+    const bool is_new = !std::filesystem::exists(target);
+    if (target.has_parent_path()) {
+        std::filesystem::create_directories(target.parent_path());
+    }
+    {
+        std::ofstream f(tmp, std::ios::out | std::ios::trunc);
+        if (!f) {
+            throw std::runtime_error("failed to write MCP config: " + tmp.string());
+        }
+        f << j.dump(2) << '\n';
+    }
+    if (is_new) {
+        // it may hold tokens in headers
+        std::filesystem::permissions(tmp, std::filesystem::perms::owner_read | std::filesystem::perms::owner_write);
+    }
+    std::filesystem::rename(tmp, target);
+}
+
+static bool mcp_is_url_entry(const json & entry) {
+    return entry.is_object() && entry.contains("url") && entry.at("url").is_string() && !entry.contains("command");
+}
+
+json server_mcp_url_servers::to_json() const {
+    json servers = json::array();
+    if (!path.empty()) {
+        std::lock_guard<std::mutex> lock(mutex);
+        const json config = mcp_config_read(path);
+        for (const auto & [name, entry] : config.at("mcpServers").items()) {
+            if (!mcp_is_url_entry(entry)) {
+                continue;
+            }
+            json server = {{"name", name}, {"url", entry.at("url")}};
+            if (writable && entry.contains("headers")) {
+                server["headers"] = entry.at("headers");
+            }
+            servers.push_back(server);
+        }
+    }
+    json result = {{"writable", writable}, {"servers", servers}};
+    if (writable) {
+        result["path"] = path;
+    }
+    return result;
+}
+
+void server_mcp_url_servers::put(const std::string & name, const json & entry) {
+    if (name.empty()) {
+        throw std::invalid_argument("\"name\" is required");
+    }
+    if (!entry.contains("url") || !entry.at("url").is_string() || entry.at("url").get<std::string>().empty()) {
+        throw std::invalid_argument("\"url\" is required");
+    }
+    if (entry.contains("command")) {
+        throw std::invalid_argument("a server that runs a command can only be added to the file itself");
+    }
+    if (entry.contains("headers") && !entry.at("headers").is_object()) {
+        throw std::invalid_argument("\"headers\" must be an object");
+    }
+
+    std::lock_guard<std::mutex> lock(mutex);
+    json j = mcp_config_read(path);
+    json & servers = j.at("mcpServers");
+    json saved = servers.contains(name) ? servers.at(name) : json::object();
+    if (!saved.is_object() || saved.contains("command")) {
+        throw std::invalid_argument("'" + name + "' runs a command, edit it in " + path);
+    }
+    // keep whatever else the entry says, e.g. a "type"
+    saved["url"] = entry.at("url");
+    if (entry.contains("headers") && !entry.at("headers").empty()) {
+        saved["headers"] = entry.at("headers");
+    } else {
+        saved.erase("headers");
+    }
+    servers[name] = saved;
+    mcp_config_write(path, j);
+}
+
+void server_mcp_url_servers::remove(const std::string & name) {
+    std::lock_guard<std::mutex> lock(mutex);
+    json j = mcp_config_read(path);
+    json & servers = j.at("mcpServers");
+    if (!servers.contains(name)) {
+        return;
+    }
+    if (!mcp_is_url_entry(servers.at(name))) {
+        throw std::invalid_argument("'" + name + "' runs a command, edit it in " + path);
+    }
+    servers.erase(name);
+    mcp_config_write(path, j);
+}
+
+//
 // server_mcp_server_config
 //
 
@@ -165,7 +286,11 @@ std::vector<server_mcp_server_config> server_mcp_server_config::parse_cursor_for
         }
 
         if (sc.command.empty()) {
-            SRV_WRN("MCP server '%s' has no command, skipping\n", name.c_str());
+            if (cfg.contains("url")) {
+                SRV_DBG("MCP server '%s' has a URL, Llama Chat connects to it\n", name.c_str());
+            } else {
+                SRV_WRN("MCP server '%s' has no command, skipping\n", name.c_str());
+            }
             continue;
         }
         result.push_back(std::move(sc));
@@ -727,6 +852,15 @@ void server_mcp::start(const common_params & params) {
             throw std::runtime_error(std::string("failed to parse MCP config JSON: ") + e.what());
         }
     };
+    url_servers.path = params.mcp_servers_config;
+    if (url_servers.path.empty() && params.mcp_servers_json.empty()) {
+        try {
+            url_servers.path = server_mcp_user_config_path().string();
+        } catch (const std::exception & e) {
+            SRV_DBG("no user-level MCP config file: %s\n", e.what());
+        }
+    }
+
     if (!params.mcp_servers_config.empty()) {
         std::ifstream f(params.mcp_servers_config, std::ios::in);
         if (!f) {
