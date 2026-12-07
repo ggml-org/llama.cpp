@@ -104,6 +104,7 @@ else()
 endif()
 
 target_compile_options(ggml-sycl PRIVATE "-Wno-narrowing")
+target_compile_options(ggml-sycl PRIVATE "-fsycl-id-queries-range=size_t")
 
 message(STATUS "GGML_SYCL_SUPPORT_LEVEL_ZERO_API ${GGML_SYCL_SUPPORT_LEVEL_ZERO_API}")
 if (GGML_SYCL_SUPPORT_LEVEL_ZERO_API)
