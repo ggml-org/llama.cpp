@@ -118,7 +118,6 @@
 	args={{ class: FORM_CLASS }}
 	beforeEach={() =>
 		seedStores({
-			config: { autoMicOnEmpty: true },
 			serverProps: modelServerProps({ modalities: { audio: true, video: false, vision: true } }),
 			serverRole: ServerRole.MODEL
 		})}

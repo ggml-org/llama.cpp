@@ -192,7 +192,7 @@ export interface ErrorDialogState {
 }
 
 /**
- * Live processing stats during prompt evaluation
+ * Live processing stats during prefill
  */
 export interface LiveProcessingStats {
 	tokensProcessed: number;
@@ -254,9 +254,6 @@ export interface ChatCommandsOptions {
 	/** Gates `/system-message`. */
 	canEditSystemMessage: () => boolean;
 }
-
-/** Protocol-level verbs accepted by the realtime inference control endpoint. Mirrors `CONTROL_ACTION`. */
-export type ControlAction = 'reasoning_end';
 
 export interface ChatFormCommand {
 	name: string;

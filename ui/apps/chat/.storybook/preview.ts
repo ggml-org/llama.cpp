@@ -4,6 +4,7 @@ import { agenticMode } from '#lib/stores/agentic-mode.svelte.ts';
 // the docs pages' styles, shared with the library's Storybook
 import '../../../lib/ui/.storybook/docs.css';
 import { applyColorScheme } from './color-scheme';
+import { installDefaultFakeApi } from './fake-api';
 import ModeWatcherDecorator from './decorators/ModeWatcherDecorator.svelte';
 import TooltipProviderDecorator from './decorators/TooltipProviderDecorator.svelte';
 import type { Preview } from '@storybook/sveltekit';
@@ -11,6 +12,7 @@ import type { Preview } from '@storybook/sveltekit';
 // the stories show the app as with a llama-server started with --agent
 agenticMode.serverHasTools = true;
 
+installDefaultFakeApi();
 applyColorScheme();
 window.matchMedia(MEDIA_QUERIES.PREFERS_DARK).addEventListener('change', applyColorScheme);
 

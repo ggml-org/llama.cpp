@@ -56,8 +56,10 @@
 </script>
 
 <div class="relative {className}">
+	<!-- centred by auto margins, not by a transform: the icon keeps its edges, and the field
+	     behind it keeps its own frosted look off so the icon never sits on a blurred patch -->
 	<Search
-		class="absolute top-1/2 left-3 z-10 {ICON_CLASS_DEFAULT} -translate-y-1/2 transform text-muted-foreground"
+		class="absolute top-0 bottom-0 left-3 z-10 my-auto {ICON_CLASS_DEFAULT} text-muted-foreground"
 	/>
 
 	<Input
@@ -67,6 +69,7 @@
 		class="max-md:h-10 pl-9 {showClearButton ? 'pr-9' : ''} {size === 'sm'
 			? 'h-8'
 			: ''} [&::-webkit-search-cancel-button]:hidden {inputClass}"
+		frosted={false}
 		{id}
 		oninput={handleInput}
 		onkeydown={onKeyDown}

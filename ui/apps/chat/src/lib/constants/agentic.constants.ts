@@ -38,19 +38,6 @@ export const REASONING_TAGS = {
 } as const;
 
 /**
- * @deprecated Legacy marker tags - only used for migration of old stored messages.
- * New messages use structured fields (reasoningContent, toolCalls, toolCallId).
- */
-export const LEGACY_AGENTIC_TAGS = {
-	TAG_SUFFIX: '>>>',
-	TOOL_ARGS_END: '<<<TOOL_ARGS_END>>>',
-	TOOL_ARGS_START: '<<<TOOL_ARGS_START>>>',
-	TOOL_CALL_END: '<<<AGENTIC_TOOL_CALL_END>>>',
-	TOOL_CALL_START: '<<<AGENTIC_TOOL_CALL_START>>>',
-	TOOL_NAME_PREFIX: '<<<TOOL_NAME:'
-} as const;
-
-/**
  * @deprecated Legacy reasoning tags - only used for migration of old stored messages.
  * New messages use the dedicated reasoningContent field.
  */

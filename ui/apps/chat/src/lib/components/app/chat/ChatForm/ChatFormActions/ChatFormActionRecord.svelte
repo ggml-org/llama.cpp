@@ -1,13 +1,16 @@
 <script lang="ts">
 	import { Button } from '@ggml-org/llama-ui/ui/button';
+	import * as HoverCard from '@ggml-org/llama-ui/ui/hover-card';
 	import * as Tooltip from '@ggml-org/llama-ui/ui/tooltip';
 	import { Mic, MicOff, Square } from '@lucide/svelte';
 	import {
 		ICON_CLASS_DEFAULT,
 		VOICE_MODE_MESSAGE,
-		VOICE_PRESS_CLICK_MS
+		VOICE_PRESS_CLICK_MS,
+		VOICE_SUGGESTION_TEXT
 	} from '#lib/constants/index.ts';
 	import { MouseButton, PointerType } from '#lib/enums/index.ts';
+	import { voiceStore } from '#lib/stores/voice.svelte.ts';
 
 	interface Props {
 		/** What a press does: send a voice message or dictate. */
@@ -94,6 +97,12 @@
 		onMicClick?.();
 	}
 
+	// a model that could take the recording while none does
+	const suggestedModel = $derived(unavailableReason ? voiceStore.suggestedDictationModel : null);
+
+	/** How long the pointer rests on the microphone before its card opens. */
+	const HOVER_CARD_OPEN_DELAY_MS = 200;
+
 	const tooltip = $derived(
 		isRecording
 			? null
@@ -103,55 +112,88 @@
 </script>
 
 <div class="flex items-center gap-1 {className}">
-	<Tooltip.Root>
-		<Tooltip.Trigger>
-			<Button
-				class="group size-8 max-md:size-9 rounded-full p-0 {isRecording
-					? 'matte-orb orb-danger text-white! hover:bg-transparent'
-					: showWarning
-						? 'bg-surface-warning text-fg-warning hover:bg-surface-warning'
-						: ''}"
-				disabled={disabled || isLoading || !!unavailableReason}
-				onblur={() => onPrepareEnd?.()}
-				onclick={handleClick}
-				onfocus={() => !isRecording && onPrepare?.()}
-				onpointerdown={handlePointerDown}
-				onpointerenter={handlePointerEnter}
-				onpointerleave={handlePointerLeave}
-				onpointermove={handlePointerMove}
-				type="button"
-				variant={isRecording || showWarning
-					? 'ghost'
-					: secondary
-						? filled
-							? 'secondary'
-							: 'tertiary'
-						: 'default'}
-			>
-				<span class="sr-only"
-					>{isRecording
-						? 'Stop recording'
-						: showWarning
-							? `Recording unavailable: ${micWarning}`
-							: action}</span
+	<!-- no model takes a recording but one could: a card that offers it, not a tooltip -->
+	{#if suggestedModel && !isRecording}
+		<HoverCard.Root openDelay={HOVER_CARD_OPEN_DELAY_MS}>
+			<!-- a span: the disabled button underneath gets no hover of its own -->
+			<HoverCard.Trigger>
+				{#snippet child({ props })}
+					<span {...props} class="inline-flex">{@render micButton()}</span>
+				{/snippet}
+			</HoverCard.Trigger>
+
+			<HoverCard.Content align="end" class="w-72 p-3" side="top">
+				<p class="text-label">{VOICE_SUGGESTION_TEXT.TITLE}</p>
+
+				<p class="mt-1 text-body-sm text-muted-foreground">
+					{VOICE_SUGGESTION_TEXT.BODY(suggestedModel)}
+				</p>
+
+				<Button
+					class="mt-3"
+					onclick={() => voiceStore.useForDictation(suggestedModel)}
+					size="sm"
+					variant="secondary"
 				>
+					{VOICE_SUGGESTION_TEXT.USE}
+				</Button>
+			</HoverCard.Content>
+		</HoverCard.Root>
+	{:else}
+		<Tooltip.Root>
+			<Tooltip.Trigger>
+				{@render micButton()}
+			</Tooltip.Trigger>
 
-				{#if isRecording}
-					<Square class="{ICON_CLASS_DEFAULT} fill-white" />
-				{:else if showWarning}
-					<MicOff class={ICON_CLASS_DEFAULT} />
-				{:else if secondary}
-					<Mic class="{ICON_CLASS_DEFAULT} stroke-muted-foreground group-hover:stroke-foreground" />
-				{:else}
-					<Mic class={ICON_CLASS_DEFAULT} />
-				{/if}
-			</Button>
-		</Tooltip.Trigger>
-
-		{#if tooltip}
-			<Tooltip.Content class="max-w-64">
-				<p>{tooltip}</p>
-			</Tooltip.Content>
-		{/if}
-	</Tooltip.Root>
+			{#if tooltip}
+				<Tooltip.Content class="max-w-64">
+					<p>{tooltip}</p>
+				</Tooltip.Content>
+			{/if}
+		</Tooltip.Root>
+	{/if}
 </div>
+
+{#snippet micButton()}
+	<Button
+		class="group size-8 max-md:size-9 rounded-full p-0 {isRecording
+			? 'matte-orb orb-danger text-white! hover:bg-transparent'
+			: showWarning
+				? 'bg-surface-warning text-fg-warning hover:bg-surface-warning'
+				: ''}"
+		disabled={disabled || isLoading || !!unavailableReason}
+		onblur={() => onPrepareEnd?.()}
+		onclick={handleClick}
+		onfocus={() => !isRecording && onPrepare?.()}
+		onpointerdown={handlePointerDown}
+		onpointerenter={handlePointerEnter}
+		onpointerleave={handlePointerLeave}
+		onpointermove={handlePointerMove}
+		type="button"
+		variant={isRecording || showWarning
+			? 'ghost'
+			: secondary
+				? filled
+					? 'secondary'
+					: 'tertiary'
+				: 'default'}
+	>
+		<span class="sr-only"
+			>{isRecording
+				? 'Stop recording'
+				: showWarning
+					? `Recording unavailable: ${micWarning}`
+					: action}</span
+		>
+
+		{#if isRecording}
+			<Square class="{ICON_CLASS_DEFAULT} fill-white" />
+		{:else if showWarning}
+			<MicOff class={ICON_CLASS_DEFAULT} />
+		{:else if secondary}
+			<Mic class="{ICON_CLASS_DEFAULT} stroke-muted-foreground group-hover:stroke-foreground" />
+		{:else}
+			<Mic class={ICON_CLASS_DEFAULT} />
+		{/if}
+	</Button>
+{/snippet}

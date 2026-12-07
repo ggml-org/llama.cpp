@@ -6,12 +6,16 @@
 
 	type Props = WithElementRef<
 		Omit<HTMLInputAttributes, 'type'> &
-			({ type: 'file'; files?: FileList } | { type?: InputType; files?: undefined })
+			({ type: 'file'; files?: FileList } | { type?: InputType; files?: undefined }) & {
+				/** The frosted look behind a translucent field; off where the field carries its own controls. */
+				frosted?: boolean;
+			}
 	>;
 
 	let {
 		class: className,
 		files = $bindable(),
+		frosted = true,
 		ref = $bindable(null),
 		type,
 		value = $bindable(),
@@ -45,7 +49,7 @@
 			className
 		)}
 		data-slot="input"
-		style="backdrop-filter: blur(0.5rem);"
+		style={frosted ? 'backdrop-filter: blur(0.5rem);' : undefined}
 		{type}
 		{...restProps}
 	/>

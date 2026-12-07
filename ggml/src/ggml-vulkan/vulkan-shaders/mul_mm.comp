@@ -50,6 +50,7 @@ layout (constant_id = 12) const uint MmTypeA = 0;
 #endif
 
 layout (constant_id = 11) const uint ALIGNED = 0;
+const uint ALIGNED_K_TAIL = 2;
 
 #ifdef MULMAT_QUANT
 
@@ -207,6 +208,7 @@ layout(constant_id = 13) const bool APPLY_SLM_A_RESHAPE = false;
 const uint SHMEM_STRIDE_PAD = 1;
 const bool APPLY_SLM_A_RESHAPE = false;
 #endif
+
 #ifndef MUL_MAT_ID
 layout(constant_id = 15) const bool stream_k = false;
 #endif

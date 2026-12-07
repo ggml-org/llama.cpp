@@ -223,6 +223,9 @@ export { default as ChatFormActionReasoning } from './ChatForm/ChatFormActions/C
  */
 export { default as ChatFormActionAddToolsSubmenu } from './ChatForm/ChatFormActions/ChatFormActionAdd/ChatFormActionAddToolsSubmenu.svelte';
 
+/** The tool permission mode under the composer: its name, opening a menu of the modes. */
+export { default as ChatFormPermissionMode } from './ChatForm/ChatFormPermissionMode/ChatFormPermissionMode.svelte';
+
 /** The + menu's MCP Servers row: a switch per connected server, while Enable MCP is on. */
 export { default as ChatFormActionAddMcpServersSubmenu } from './ChatForm/ChatFormActions/ChatFormActionAdd/ChatFormActionAddMcpServersSubmenu.svelte';
 
@@ -321,7 +324,6 @@ export { default as ChatFormPromptPickerArgumentForm } from './ChatForm/ChatForm
  * from MCP server based on argument type. Supports keyboard navigation through
  * suggestions list. Used within ChatFormPromptPickerArgumentForm.
  */
-export { default as ChatFormPromptPickerArgumentInput } from './ChatForm/ChatFormPickers/ChatFormPickerMcpPrompts/ChatFormPromptPickerArgumentInput.svelte';
 
 /**
  * Shared popover wrapper for inline picker popovers (prompts, resources).
