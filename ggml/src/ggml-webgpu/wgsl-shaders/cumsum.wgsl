@@ -12,9 +12,6 @@ struct Params {
     stride_src1: u32,
     stride_src2: u32,
     stride_src3: u32,
-    stride_dst1: u32,
-    stride_dst2: u32,
-    stride_dst3: u32,
 
     ne0: u32,
     ne1: u32,
@@ -42,7 +39,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>,
     let i2 = i / params.ne1;
     let i1 = i % params.ne1;
     let row_idx = params.offset_src + i1 * params.stride_src1 + i2 * params.stride_src2 + i3 * params.stride_src3;
-    let dst_idx = params.offset_dst + i1 * params.stride_dst1 + i2 * params.stride_dst2 + i3 * params.stride_dst3;
+    let dst_idx = params.offset_dst + row * params.ne0;
     let elems = (params.ne0 + WG_SIZE - 1) / WG_SIZE;
     var local_sum: f32 = 0.0;
     for (var col = lid.x * elems; col < (lid.x + 1) * elems && col < params.ne0; col ++) {
