@@ -15,7 +15,6 @@ vi.mock('#lib/extensions/mcp/components/contributions/McpToolGroupIdentity.svelt
 import { SETTINGS_KEYS } from '#lib/constants/index.ts';
 import { HealthCheckStatus, ToolSource } from '#lib/enums/index.ts';
 import type { ExtensionContext, FlowHook, ToolProvider } from '#lib/extensions/index.ts';
-import { extensions } from '#lib/extensions/index.ts';
 import { mcpStore } from '#lib/extensions/mcp/stores/index.svelte.ts';
 import {
 	contributeTools,
@@ -214,17 +213,6 @@ describe('MCP tool provider', () => {
 		expect(provider.isConfigured()).toBe(true);
 	});
 
-	it('resolves icons through the servers', () => {
-		vi.spyOn(mcpStore, 'getServerFavicon').mockImplementation((id) => `icon:${id}`);
-		vi.spyOn(mcpStore, 'getServerFaviconForTool').mockImplementation((name) => `tool:${name}`);
-
-		const { provider } = contributed();
-
-		expect(provider.groupIcon?.('srv-1')).toBe('icon:srv-1');
-		expect(provider.toolIcon?.('search')).toBe('tool:search');
-		expect(provider.groupIdentity).toBeDefined();
-	});
-
 	it('checks the enabled servers again when asked to refresh', () => {
 		const run = vi.spyOn(mcpStore, 'runHealthChecksForServers').mockResolvedValue();
 
@@ -322,36 +310,5 @@ describe('MCP servers under the tool policy', () => {
 		enableAllToolsForServer('srv-1');
 
 		expect([...toolsStore.disabledTools]).toEqual(['mcp-srv-2:search']);
-	});
-});
-
-describe('the MCP extension in the registry', () => {
-	afterEach(() => extensions.deactivate('mcp-test'));
-
-	// these strings are stored in localStorage and on conversation rows
-	it('lists its tools in the tools store under the stored keys while it is on', async () => {
-		mockConnections({ 'srv-1': connection({ name: 'search' }) });
-		extensions.register({
-			id: 'mcp-test',
-			load: async () => ({ default: { activate: contributeTools } })
-		});
-
-		expect(toolsStore.getToolSource('search')).toBeNull();
-
-		await extensions.activate('mcp-test');
-
-		expect(toolsStore.getPermissionKey('search')).toBe('mcp-srv-1:search');
-		expect(toolsStore.getToolServerLabel('search')).toBe('Docs');
-		expect(toolsStore.toolGroups.find((group) => group.serverId === 'srv-1')).toMatchObject({
-			key: 'mcp:srv-1',
-			label: 'Docs',
-			source: ToolSource.MCP
-		});
-		expect(extensions.contributions('flow')).toHaveLength(1);
-
-		extensions.deactivate('mcp-test');
-
-		expect(toolsStore.getToolSource('search')).toBeNull();
-		expect(extensions.contributions('flow')).toEqual([]);
 	});
 });

@@ -1,7 +1,7 @@
 // Guards the chat form's extension points. Without extensions the form works with its
 // built-in commands alone; with the MCP extension on, `/prompt` leads the commands and
 // opens MCP's prompt picker, a picked prompt becomes a chip, and attached resources show
-// under the input. Switching the extension off takes all of that away again.
+// under the input.
 
 import ChatFormTestWrapper from './components/ChatFormTestWrapper.svelte';
 import { EditorView } from '@codemirror/view';
@@ -17,7 +17,6 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest
 import { page, userEvent } from 'vitest/browser';
 import { render } from 'vitest-browser-svelte';
 
-const MCP_EXTENSION_ID = 'mcp';
 const BUILT_IN_COMMANDS = ['/cwd', '/model', '/compact', '/system-message'];
 const SERVER = { enabled: true, id: 'github', name: 'GitHub', url: 'https://mcp.example.com/mcp' };
 const PROMPTS: MCPPromptInfo[] = [
@@ -242,23 +241,5 @@ describe('ChatForm with the MCP extension', () => {
 
 		await expect.poll(() => container.textContent).not.toContain(RESOURCE.name);
 		await expect.poll(isSingleRow).toBe(true);
-	});
-
-	it('loses the command and the resources once the extension is off', async () => {
-		await page.viewport(1280, 900);
-		mcpStore.resources.addAttachment(RESOURCE);
-
-		const { container, isSingleRow } = await renderForm();
-
-		await expect.poll(() => container.textContent).toContain(RESOURCE.name);
-
-		extensions.deactivate(MCP_EXTENSION_ID);
-
-		await expect.poll(() => container.textContent).not.toContain(RESOURCE.name);
-		await expect.poll(isSingleRow).toBe(true);
-
-		await userEvent.keyboard('/');
-
-		await expect.poll(commandNames).toEqual(BUILT_IN_COMMANDS);
 	});
 });

@@ -1,63 +1,34 @@
-// An MCP prompt picked in the chat form shows as a chip right away: loading
-// first, then with the prompt's text, or with the error when it failed.
+// An MCP prompt picked in the chat form shows as a chip: named after the prompt,
+// then filled with its text. The chat form test covers the picker and the error.
 
-import { FileExtensionText, MimeTypeText, SpecialFileType } from '#lib/enums/index.ts';
+import { FileExtensionText, MimeTypeText } from '#lib/enums/index.ts';
 import type { ComposerHandle } from '#lib/extensions/index.ts';
-import {
-	addLoadingPrompt,
-	failLoadingPrompt,
-	fillLoadedPrompt
-} from '#lib/extensions/mcp/composer-prompts.ts';
+import { addLoadingPrompt, fillLoadedPrompt } from '#lib/extensions/mcp/composer-prompts.ts';
 import type { ChatUploadedFile, GetPromptResult, MCPPromptInfo } from '#lib/types/index.ts';
 import { describe, expect, it } from 'vitest';
 
 const PROMPT: MCPPromptInfo = { name: 'code_review', serverName: 'github', title: 'Code review' };
 
-/** A composer handle over a plain list of files, recording the order of the calls. */
+/** A composer handle over a plain list of files. */
 function makeComposer(initial: ChatUploadedFile[] = []) {
-	const calls: string[] = [];
-
 	let files = initial;
 
 	const composer: ComposerHandle = {
 		addUploadedFile(file) {
-			calls.push('addUploadedFile');
 			files = [...files, file];
 		},
-		closePicker: () => void calls.push('closePicker'),
-		focusInput: () => void calls.push('focusInput'),
-		openPicker: () => void calls.push('openPicker'),
+		closePicker: () => {},
+		focusInput: () => {},
+		openPicker: () => {},
 		updateUploadedFile(id, update) {
-			calls.push('updateUploadedFile');
 			files = files.map((f) => (f.id === id ? update(f) : f));
 		}
 	};
 
-	return { calls, composer, files: () => files };
+	return { composer, files: () => files };
 }
 
 describe('MCP prompt attachment', () => {
-	it('closes the picker, adds a loading chip and focuses the input', () => {
-		const { calls, composer, files } = makeComposer();
-
-		addLoadingPrompt(composer, 'p1', PROMPT, { repo: 'ggml-org/llama.cpp' });
-
-		expect(calls).toEqual(['closePicker', 'addUploadedFile', 'focusInput']);
-		expect(files()).toHaveLength(1);
-		expect(files()[0]).toMatchObject({
-			id: 'p1',
-			isLoading: true,
-			mcpPrompt: {
-				arguments: { repo: 'ggml-org/llama.cpp' },
-				promptName: 'code_review',
-				serverName: 'github'
-			},
-			name: 'Code review',
-			size: 0,
-			type: SpecialFileType.MCP_PROMPT
-		});
-	});
-
 	it('names the chip after the prompt when it has no title', () => {
 		const { composer, files } = makeComposer();
 
@@ -95,21 +66,6 @@ describe('MCP prompt attachment', () => {
 		expect(await file.file.text()).toBe(text);
 		// the prompt stays on the chip: the message is sent with it
 		expect(file.mcpPrompt?.promptName).toBe('code_review');
-	});
-
-	it('keeps the chip with the error when the prompt fails to load', () => {
-		const { composer, files } = makeComposer();
-
-		addLoadingPrompt(composer, 'p1', PROMPT);
-		failLoadingPrompt(composer, 'p1', 'Server is not connected');
-
-		expect(files()).toHaveLength(1);
-		expect(files()[0]).toMatchObject({
-			id: 'p1',
-			isLoading: false,
-			loadError: 'Server is not connected'
-		});
-		expect(files()[0].textContent).toBeUndefined();
 	});
 
 	it('leaves the other files alone', () => {

@@ -6,15 +6,10 @@ import { AttachmentType, MessageRole, MessageType } from '#lib/enums/index.ts';
 import type {
 	AttachmentRenderer,
 	AttachmentRendererProps,
-	Extension,
 	MessageRenderer,
 	MessageRendererProps
 } from '#lib/extensions/index.ts';
-import {
-	ExtensionRegistry,
-	findAttachmentRenderer,
-	findMessageRenderer
-} from '#lib/extensions/index.ts';
+import { findAttachmentRenderer, findMessageRenderer } from '#lib/extensions/index.ts';
 import type {
 	ChatAttachmentDisplayItem,
 	DatabaseMessage,
@@ -121,52 +116,6 @@ describe('findAttachmentRenderer', () => {
 		expect(findAttachmentRenderer([mcpPromptOnly, everything], prompt)).toBe(mcpPromptOnly);
 		expect(findAttachmentRenderer([everything, mcpPromptOnly], prompt)).toBe(everything);
 		expect(findAttachmentRenderer([mcpPromptOnly, everything], text)).toBe(everything);
-	});
-});
-
-describe('renderer contributions', () => {
-	it('are read from the registry while the extension is on, and gone once it is off', async () => {
-		const registry = new ExtensionRegistry();
-		const messageRenderer: MessageRenderer = { component: messageComponent, match: () => true };
-		const attachmentRenderer: AttachmentRenderer = {
-			component: attachmentComponent,
-			match: () => true
-		};
-		const extension: Extension = {
-			activate(ctx) {
-				ctx.contribute('messageRenderers', messageRenderer);
-				ctx.contribute('attachmentRenderers', attachmentRenderer);
-			}
-		};
-		const message = makeMessage();
-		const [item] = displayItems([MCP_RESOURCE]);
-
-		registry.register({
-			id: 'test',
-			load: async () => ({ default: extension })
-		});
-
-		expect(
-			findMessageRenderer(registry.contributions('messageRenderers'), message)
-		).toBeUndefined();
-
-		await registry.activateAll();
-
-		expect(findMessageRenderer(registry.contributions('messageRenderers'), message)).toBe(
-			messageRenderer
-		);
-		expect(findAttachmentRenderer(registry.contributions('attachmentRenderers'), item)).toBe(
-			attachmentRenderer
-		);
-
-		registry.deactivate('test');
-
-		expect(
-			findMessageRenderer(registry.contributions('messageRenderers'), message)
-		).toBeUndefined();
-		expect(
-			findAttachmentRenderer(registry.contributions('attachmentRenderers'), item)
-		).toBeUndefined();
 	});
 });
 

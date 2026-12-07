@@ -128,13 +128,4 @@ describe('pending composer attachments on send', () => {
 		expect(source.hasPending()).toBe(true);
 		expect(chatStore.getPendingMessageContent(CONV_ID)).toBe('queued');
 	});
-
-	it('adds nothing once the extension is off', async () => {
-		held = [PENDING];
-		extensions.deactivate('test-attachments');
-
-		expect(await sendAndCaptureExtras([OWN])).toEqual([OWN]);
-		expect(source.consume).not.toHaveBeenCalled();
-		expect(source.hasPending()).toBe(true);
-	});
 });

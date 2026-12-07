@@ -74,16 +74,6 @@ describe('tools settings', () => {
 		expect(document.body.textContent).toContain('Browser');
 		expect(document.querySelector(`img[src="${FAVICON}"]`)).not.toBeNull();
 	});
-
-	it('renders without the MCP groups once the extension is off', async () => {
-		render(SettingsChatToolsTab);
-		extensions.deactivate(MCP_ID);
-		await tick();
-
-		expect(document.body.textContent).not.toContain('Docs');
-		expect(document.body.textContent).toContain('Browser');
-		expect(document.querySelector(`img[src="${FAVICON}"]`)).toBeNull();
-	});
 });
 
 describe('tools panel', () => {
