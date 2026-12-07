@@ -453,7 +453,7 @@ static bool compiled_model_matches_graph(const ov::CompiledModel & model,
             // Cache Results use the same head-split layout as their Parameters.
             const auto heads = static_cast<size_t>(decoder.get_n_heads_kv_for_tensor(tensor));
             expected_shape = {1, static_cast<size_t>(tensor->ne[1]), heads,
-                              static_cast<size_t>(tensor->ne[0]) / heads};
+                              GgmlOvDecoder::get_shape(tensor).back() / heads};
         }
         if (port.get_element_type() != GgmlOvDecoder::get_ov_type(graph_it->second) ||
             !port.get_partial_shape().compatible(ov::PartialShape(expected_shape))) {
