@@ -14,6 +14,18 @@ if TYPE_CHECKING:
 from .base import MmprojModel, ModelBase, TextModel, gguf
 
 
+# the user turn holds the media marker, the system turn selects the task, e.g. <|clean|><|fr|>
+_CHAT_TEMPLATE = (
+    "{%- set ns = namespace(task='<|verbatim|><|unklang|>') -%}"
+    "{%- for message in messages -%}"
+    "{%- if message['role'] == 'system' -%}{%- set ns.task = message['content'] -%}"
+    "{%- elif message['role'] == 'user' -%}{{- message['content'] -}}"
+    "{%- endif -%}"
+    "{%- endfor -%}"
+    "{{- '<|startofcontext|><|startoftranscript|><|pnc|>' ~ ns.task -}}"
+)
+
+
 def _is_cohere_asr_v2_checkpoint(dir_model: Path) -> bool:
     if not (dir_model / "config.json").is_file():
         return False
@@ -63,7 +75,10 @@ class CohereAsrV2Model(TextModel):
         # the prompt is built from special tokens, no bos
         self.gguf_writer.add_add_bos_token(False)
         self.gguf_writer.add_add_eos_token(False)
-        gguf.SpecialVocab(self.dir_model, n_vocab=len(tokens)).add_to_gguf(self.gguf_writer)
+        special_vocab = gguf.SpecialVocab(self.dir_model, n_vocab=len(tokens))
+        # the reference template reads language and transcript_mode from fields of a content block, which llama.cpp does not pass
+        special_vocab.chat_template = _CHAT_TEMPLATE
+        special_vocab.add_to_gguf(self.gguf_writer)
 
     def set_gguf_parameters(self):
         super().set_gguf_parameters()
