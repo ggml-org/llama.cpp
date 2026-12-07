@@ -1265,6 +1265,30 @@ static void test_filters(testing & t) {
         "5 5 5 5 5"
     );
 
+    test_template(t, "int from string with base 0 and leading zero",
+        "{{ '010'|int(base=0) }} {{ '077'|int(base=0) }} {{ '00'|int(base=0) }} {{ '0'|int(base=0) }} {{ '-010'|int(base=0) }}",
+        json::object(),
+        "10 77 0 0 -10"
+    );
+
+    test_template(t, "int from string with base 0 prefixes",
+        "{{ '0o17'|int(base=0) }} {{ '0b11'|int(base=0) }} {{ '0x10'|int(base=0) }} {{ '0o17'|int(base=8) }} {{ '0b11'|int(base=2) }}",
+        json::object(),
+        "15 3 16 15 3"
+    );
+
+    test_template(t, "int from float string at int64 min",
+        "{{ '-9223372036854775808.0'|int(5) }} {{ '-9223372036854775809.0'|int(5) }}",
+        json::object(),
+        "-9223372036854775808 -9223372036854775808"
+    );
+
+    test_template(t, "int from string with leading unicode whitespace",
+        "{{ ' 1'|int }} {{ ' 42 '|int }} {{ ' '|int(5) }}",
+        json::object(),
+        "1 42 5"
+    );
+
     test_template(t, "float from string",
         "{{ '3.14'|float }}",
         json::object(),

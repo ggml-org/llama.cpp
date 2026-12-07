@@ -947,12 +947,28 @@ const func_builtins & value_string_t::get_builtins() const {
             if (is_val<value_string>(val_input) == false) {
                 throw raised_exception("int() first argument must be a string");
             }
-            // remove trailing whitespace so the parsers must use the whole string
-            std::string str = val_input->as_string().strip(false, true).str();
+            // remove leading and trailing whitespace so the parsers must use the whole string
+            std::string str = val_input->as_string().strip(true, true).str();
+            // in base 0, python uses the 0x, 0o and 0b prefixes, and reads a leading 0 as decimal, not octal
+            // a matching prefix is also allowed when the base is 16, 8 or 2
+            std::string int_str = str;
+            int parse_base = base == 0 ? 10 : base;
+            size_t prefix_pos = !str.empty() && (str[0] == '+' || str[0] == '-') ? 1 : 0;
+            if (prefix_pos + 2 < str.size() && str[prefix_pos] == '0') {
+                const char c = str[prefix_pos + 1];
+                const int prefix_base = (c == 'x' || c == 'X') ? 16 : (c == 'o' || c == 'O') ? 8 : (c == 'b' || c == 'B') ? 2 : 0;
+                if (prefix_base != 0 && (base == 0 || base == prefix_base)) {
+                    parse_base = prefix_base;
+                    if (prefix_base != 16) {
+                        // stoll does not know the 0o prefix, drop "0o" or "0b" and keep the sign
+                        int_str.erase(prefix_pos, 2);
+                    }
+                }
+            }
             try {
                 size_t pos = 0;
-                const int64_t res = std::stoll(str, &pos, base);
-                if (pos == str.size()) {
+                const int64_t res = std::stoll(int_str, &pos, parse_base);
+                if (pos == int_str.size()) {
                     return mk_val<value_int>(res);
                 }
             } catch (...) {
@@ -964,9 +980,9 @@ const func_builtins & value_string_t::get_builtins() const {
                 try {
                     size_t pos = 0;
                     const double res = std::stod(str, &pos);
-                    // the range check is false for nan and inf, and keeps the cast to int64_t safe
-                    if (pos == str.size() && std::fabs(res) < 9223372036854775808.0) {
-                        return mk_val<value_int>(static_cast<int64_t>(res));
+                    // the range check is false for nan, and keeps the cast to int64_t safe
+                    if (pos == str.size() && res >= -9223372036854775808.0 && res < 9223372036854775808.0) {
+                        return mk_val<value_int>(float_to_int(res));
                     }
                 } catch (...) {
                     // fall through to the default
