@@ -151,6 +151,7 @@ enum htp_mm_flags {
     HTP_MM_FLAG_FWHT     = (1u << 1), // Online block-32 FWHT rotation along K
     HTP_MM_FLAG_GROUPED  = (1u << 2), // Grouped batched HMX-F16 layout
     HTP_MM_FLAG_SWAP     = (1u << 3), // Swap small-K operands (short = src1)
+    HTP_MM_FLAG_PAD_K    = (1u << 4), // Zero-pad flat weight K to 32 in VTCM
 };
 
 // Op-specific struct for precomputed matmul params
