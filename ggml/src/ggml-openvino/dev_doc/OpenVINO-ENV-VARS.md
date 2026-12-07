@@ -162,7 +162,7 @@ These variables lower the RAM peak. They do not change the output. Commands: [Lo
 | Variable | Device | Type | Default | Description |
 |---|---|---|---|---|
 | `GGML_OPENVINO_COMPILE_MEM_SPILL` | all | Float | auto | Back the buffers in RAM (weights, KV cache, compute) with files. See the notes. |
-| `GGML_OPENVINO_COMPILE_MEM_SPILL_DIR` | all | String | `/var/tmp` | Directory for the `GGML_OPENVINO_COMPILE_MEM_SPILL` files. Use real storage, not tmpfs. |
+| `GGML_OPENVINO_COMPILE_MEM_SPILL_DIR` | all | String | `/var/tmp`, Windows: the temp directory | Directory for the `GGML_OPENVINO_COMPILE_MEM_SPILL` files. Use real storage, not tmpfs. |
 | `GGML_OPENVINO_MEMORY_OPTIMIZE` | all | Boolean | unset | Set the defaults of the other memory variables (see the notes). An explicit value wins. |
 | `GGML_OPENVINO_REDUCE_COMPILE_MEM` | all | Boolean | auto | Create fewer weight nodes during compilation. See the notes. |
 | `GGML_OPENVINO_RELEASE_WEIGHTS` | GPU | Boolean | `1` | Release the weight buffers in RAM after compilation. `0` keeps them. See the notes. |
@@ -176,7 +176,7 @@ Notes:
 - `GGML_OPENVINO_COMPILE_MEM_SPILL` backs the buffers with files, so the kernel can drop their pages. Values:
   - `0`: off.
   - `1`: on, but the kernel drops the pages only when RAM runs out. The RAM peak does not change while RAM is free.
-  - A fraction between `0` and `1`: on. While the model loads and compiles, at most this fraction of the spilled weights stays in RAM, also when RAM is free. `0.1` keeps 10%. Needs Linux 5.4 or later.
+  - A fraction between `0` and `1`: on. While the model loads and compiles, at most this fraction of the spilled weights stays in RAM, also when RAM is free. `0.1` keeps 10%. Needs Linux 5.4 or later; on Windows a fraction spills without a limit, as `1`.
   - Unset: `0.1` with `GGML_OPENVINO_MEMORY_OPTIMIZE=1` on CPU and GPU, else `0`.
 - A fraction lowers the peak the most. The pages of the model file are dropped too. The first token can come later, while the weights are written to disk.
 - Each start writes the buffers to disk: the load takes longer, and decoding can be a little slower.
@@ -187,7 +187,7 @@ Notes:
   - With `GGML_OPENVINO_SELF_CONTAINED_MMAP=1`: buffers of at least `GGML_OPENVINO_LAZY_HOST_THRESHOLD_MB`.
   - With `GGML_OPENVINO_NPU_KV_ON_DEMAND=1`: the KV cache buffer.
   - Buffers whose Level Zero allocation fails.
-- `GGML_OPENVINO_COMPILE_MEM_SPILL` and `GGML_OPENVINO_COMPILE_MEM_SPILL_DIR` are not part of the compiled model cache key. The backend ignores both on Windows and in cache-only mode.
+- `GGML_OPENVINO_COMPILE_MEM_SPILL` and `GGML_OPENVINO_COMPILE_MEM_SPILL_DIR` are not part of the compiled model cache key. The backend ignores both in cache-only mode.
 - `GGML_OPENVINO_RELEASE_WEIGHTS`: the compiled model keeps its own copy of the weights. Before a new compile or a host read, the backend writes the released weights again from the model file.
 - `GGML_OPENVINO_RELEASE_WEIGHTS` follows `GGML_OPENVINO_MEMORY_OPTIMIZE` when that is set. It is off with `-lm none` and in cache-only mode. Linux only.
 - `GGML_OPENVINO_LAZY_HOST_THRESHOLD_MB` applies only with `GGML_OPENVINO_SELF_CONTAINED_MMAP=1`. Buffers of this size or larger then use demand-zero memory, or the `GGML_OPENVINO_COMPILE_MEM_SPILL` files when the spill is on.

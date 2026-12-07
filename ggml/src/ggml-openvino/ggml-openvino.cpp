@@ -20,6 +20,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -209,7 +210,7 @@ struct spill_resident_limiter {
     void note_write(size_t) {}
 };
 
-[[maybe_unused]] static size_t ggml_openvino_spill_resident_budget(size_t, double fraction) {  // unused on Windows
+static size_t ggml_openvino_spill_resident_budget(size_t, double fraction) {
     // warn only when set explicitly, not through GGML_OPENVINO_MEMORY_OPTIMIZE
     static std::atomic<bool> warned{false};
     if (fraction < 1 && ggml_openvino_getenv_str("GGML_OPENVINO_COMPILE_MEM_SPILL") != nullptr &&
@@ -222,7 +223,6 @@ struct spill_resident_limiter {
 }
 #endif
 
-#ifndef _WIN32
 // GGML_OPENVINO_COMPILE_MEM_SPILL (checked at startup): 0 off, 1 back the host buffers with files, a fraction also limits the spilled weights kept in RAM.
 // Unset: 0.1 with GGML_OPENVINO_MEMORY_OPTIMIZE=1 (not on NPU), else 0. Off in cache-only mode.
 static double ggml_openvino_spill_fraction() {
@@ -235,6 +235,7 @@ static double ggml_openvino_spill_fraction() {
     return !ggml_openvino_is_npu() && ggml_openvino_getenv_int("GGML_OPENVINO_MEMORY_OPTIMIZE") != 0 ? 0.1 : 0;
 }
 
+#ifndef _WIN32
 // Back a buffer with an unlinked file in GGML_OPENVINO_COMPILE_MEM_SPILL_DIR via MAP_SHARED. Unlike anonymous pages, the kernel can write file-backed pages back and drop them, so the repacked weights need not stay resident next to the mmap'd GGUF.
 // Returns nullptr with a warning when the file cannot be made; the caller then uses anonymous memory.
 static void * ggml_openvino_spill_map(size_t size, const char * dir) {
@@ -274,6 +275,58 @@ static void * ggml_openvino_spill_map(size_t size, const char * dir) {
     }
     return m;
 }
+#else
+// Windows charges commit for every page of a VirtualAlloc buffer, touched or not, while the pages of a mapped file
+// count against the file instead. A temporary file that deletes itself when it is closed backs the buffer.
+// The file stays open while the view exists: once the last handle of a delete-on-close file is closed, the file is
+// delete-pending, and dirty pages trimmed from the view under memory pressure come back with old contents.
+static std::mutex spill_files_mutex;
+static std::map<void *, HANDLE> spill_files;  // view -> its open spill file
+
+static void * ggml_openvino_spill_map(size_t size, const char * dir) {
+    char path[MAX_PATH];
+    if (GetTempFileNameA(dir, "gov", 0, path) == 0) {
+        GGML_LOG_WARN("%s: cannot create a spill file in %s (error %lu), using anonymous memory\n", __func__, dir,
+                      GetLastError());
+        return nullptr;
+    }
+    HANDLE file = CreateFileA(path, GENERIC_READ | GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                              FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
+    if (file == INVALID_HANDLE_VALUE) {
+        GGML_LOG_WARN("%s: cannot open the spill file %s (error %lu), using anonymous memory\n", __func__, path,
+                      GetLastError());
+        DeleteFileA(path);
+        return nullptr;
+    }
+    // Sizing the section extends the file and reserves its space, so a full disk fails here and not on a page write.
+    HANDLE section = CreateFileMappingA(file, nullptr, PAGE_READWRITE, (DWORD) ((uint64_t) size >> 32),
+                                        (DWORD) ((uint64_t) size & 0xffffffffu), nullptr);
+    void * m = section != nullptr ? MapViewOfFile(section, FILE_MAP_ALL_ACCESS, 0, 0, size) : nullptr;
+    const DWORD err = m == nullptr ? GetLastError() : 0;
+    if (section != nullptr) {
+        CloseHandle(section);  // the view keeps the section alive
+    }
+    if (m == nullptr) {
+        CloseHandle(file);
+        GGML_LOG_WARN("%s: cannot spill %zu MB to %s (error %lu), using anonymous memory\n", __func__,
+                      size / 1024 / 1024, dir, err);
+        return nullptr;
+    }
+    std::lock_guard<std::mutex> lock(spill_files_mutex);
+    spill_files[m] = file;
+    return m;
+}
+
+// Unmap a spill view, then close its file, which deletes it.
+static void ggml_openvino_spill_unmap(void * view) {
+    UnmapViewOfFile(view);
+    std::lock_guard<std::mutex> lock(spill_files_mutex);
+    auto it = spill_files.find(view);
+    if (it != spill_files.end()) {
+        CloseHandle(it->second);
+        spill_files.erase(it);
+    }
+}
 #endif
 
 // Buffer context that manages per-tensor allocations (no contiguous buffer for weights)
@@ -290,6 +343,8 @@ struct ggml_backend_openvino_buffer_context {
     // OS mapping backing the buffer: anonymous memory, or the file-backed spill.
     void * spill_mapping = nullptr;
     size_t spill_size = 0;
+    // spill_mapping is a view of a spill file, not anonymous memory
+    bool spill_file = false;
 
     // Set for a model buffer that directly wraps the loader's GGUF mmap.
     bool external_memory = false;
@@ -383,28 +438,26 @@ struct ggml_backend_openvino_buffer_context {
                 }
             }
             if (data == nullptr) {
-#ifndef _WIN32
                 if (const double spill = ggml_openvino_spill_fraction(); spill > 0) {
+#ifdef _WIN32
+                    const std::string temp_dir = std::filesystem::temp_directory_path().string();
+                    const char * spill_dir =
+                        ggml_openvino_getenv_str("GGML_OPENVINO_COMPILE_MEM_SPILL_DIR", temp_dir.c_str());
+#else
                     const char * spill_dir =
                         ggml_openvino_getenv_str("GGML_OPENVINO_COMPILE_MEM_SPILL_DIR", "/var/tmp");
+#endif
                     data = ggml_openvino_spill_map(size, spill_dir);
                     if (data != nullptr) {
                         spill_mapping = data;
                         spill_size = size;
+                        spill_file = true;
                         GGML_LOG_INFO("%s: buffer spilled to %s (%zu MB, file-backed)\n", __func__, spill_dir,
                                       size / 1024 / 1024);
                         spill_budget = ggml_openvino_spill_resident_budget(size, spill);
                         ov_buffer = std::make_shared<ov::Tensor>(ov::element::u8, ov::Shape{size}, data);
                     }
                 }
-#else
-                // only when set explicitly, not through GGML_OPENVINO_MEMORY_OPTIMIZE
-                const char * spill = ggml_openvino_getenv_str("GGML_OPENVINO_COMPILE_MEM_SPILL");
-                if (spill != nullptr && std::strtod(spill, nullptr) > 0) {
-                    GGML_LOG_WARN("%s: GGML_OPENVINO_COMPILE_MEM_SPILL is not supported on Windows, ignoring\n",
-                                  __func__);
-                }
-#endif
             }
             if (data == nullptr) {
                 // Anonymous OS memory reads as zero without being touched, so a buffer becomes resident only as it
@@ -458,7 +511,11 @@ struct ggml_backend_openvino_buffer_context {
         spill_limiter.reset();  // its thread reads the mapping
         if (spill_mapping != nullptr) {
 #ifdef _WIN32
-            VirtualFree(spill_mapping, 0, MEM_RELEASE);
+            if (spill_file) {
+                ggml_openvino_spill_unmap(spill_mapping);
+            } else {
+                VirtualFree(spill_mapping, 0, MEM_RELEASE);
+            }
 #else
             munmap(spill_mapping, spill_size);
 #endif
