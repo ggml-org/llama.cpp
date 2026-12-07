@@ -724,6 +724,9 @@ void common_models_handler_apply(common_models_handler & handler, common_params 
         for (auto & pair : unique_tasks) {
             LOG_DBG("download task: %s -> %s\n", pair.second->url.c_str(), pair.second->local_path.c_str());
             unique_tasks_vec.push_back(*pair.second);
+            if (callback) {
+                callback->on_schedule(pair.second->url);
+            }
         }
         common_download_run_tasks(unique_tasks_vec);
     }

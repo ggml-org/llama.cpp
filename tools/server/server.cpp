@@ -416,6 +416,7 @@ static bool server_on_listening(server_http_context & ctx_http, const common_par
 struct server_download_progress : public common_download_callback {
     // called under the lock, the files are downloaded in parallel threads
     std::function<void(const common_download_progress &)> on_progress;
+    std::function<void(const std::string &)> on_scheduled;
     std::function<bool()> should_stop;
     // throttle each file on its own, a shared timer lets a small, fast file (e.g. a draft) starve the updates of the others
     std::mutex mutex;
@@ -424,6 +425,11 @@ struct server_download_progress : public common_download_callback {
     void notify(const common_download_progress & p) {
         std::lock_guard<std::mutex> lk(mutex);
         on_progress(p);
+    }
+    void on_schedule(const std::string & url) override {
+        if (on_scheduled) {
+            on_scheduled(url);
+        }
     }
     void on_start(const common_download_progress & p) override {
         notify(p);
@@ -746,23 +752,53 @@ static int server_run_instance(common_params & params, server_role & role, commo
         return 1;
     }
 
-    // -hf / docker: download if needed and resolve the local path. a child resolves what the router downloaded
+    // -hf / docker: download if needed and resolve the local path
     if (opts.resolve_model) {
-        json progress = json::object(); // url -> {done, total}, the same shape as the router sends
+        json progress = json::object(); // single-model SSE uses per-file counters
+        std::unordered_map<std::string, common_download_progress> load_files;
         server_download_progress dl;
-        dl.on_progress = [&](const common_download_progress & p) {
-            if (p.total == 0) {
-                return; // not started yet, or found in the cache
-            }
-            progress[p.url] = {
-                {"done",  p.downloaded},
-                {"total", p.total},
+        if (managed) {
+            dl.on_scheduled = [&](const std::string & url) {
+                load_files.try_emplace(url);
             };
-            notify("download_progress", {{"progress", progress}});
+        }
+        dl.on_progress = [&](const common_download_progress & p) {
+            if (!managed) {
+                if (p.total > 0) {
+                    progress[p.url] = {{"done", p.downloaded}, {"total", p.total}};
+                    notify("download_progress", {{"progress", progress}});
+                }
+                return;
+            }
+            if (p.cached) {
+                load_files.erase(p.url);
+            } else if (p.total > 0 || p.downloaded > 0) {
+                load_files[p.url] = p;
+            } else {
+                return; // not started yet
+            }
+            size_t downloaded = 0;
+            size_t total = 0;
+            bool total_known = true;
+            for (const auto & entry : load_files) {
+                downloaded += entry.second.downloaded;
+                total += entry.second.total;
+                total_known &= entry.second.total > 0;
+            }
+            if (downloaded == 0 && total == 0) {
+                return;
+            }
+            role.notify_to_router(server_state_to_str(SERVER_STATE_LOADING), {
+                {"current", "download"},
+                {"downloaded_bytes", downloaded},
+                {"total_bytes", total_known ? total : 0},
+            });
         };
         try {
-            common_models_handler_apply(models_handler, params, managed ? nullptr : &dl);
-            if (!progress.empty()) {
+            common_models_handler_apply(models_handler, params, &dl);
+            if (!load_files.empty()) {
+                role.notify_to_router(server_state_to_str(SERVER_STATE_LOADING), json{});
+            } else if (!progress.empty()) {
                 notify("download_finished");
             }
         } catch (const std::exception & e) {

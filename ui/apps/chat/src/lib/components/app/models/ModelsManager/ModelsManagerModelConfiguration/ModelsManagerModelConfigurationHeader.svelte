@@ -40,12 +40,13 @@
 	}: Props = $props();
 
 	let isMobile = $derived(deviceStore.isMobile);
-	let isLoading = $derived(status === ServerModelStatus.LOADING);
 
 	let statusLabel = $derived.by(() => {
 		if (isDownload) return isDownloadPaused ? 'Paused' : 'Downloading';
 
 		if (status === ServerModelStatus.LOADING) return 'Loading';
+
+		if (status === ServerModelStatus.REQUIRES_DOWNLOAD) return 'Requires download';
 
 		if (status === ServerModelStatus.FAILED) return 'Failed to load';
 
@@ -129,7 +130,7 @@
 			{isDownload}
 			{isDownloadPaused}
 			{isLoaded}
-			{isLoading}
+			{status}
 			{onRequestCancelDownload}
 			{onSeeInDiscover}
 			{onToggleDownload}

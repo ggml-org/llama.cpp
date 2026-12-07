@@ -73,6 +73,7 @@ export interface ApiModelStatus {
 	value: ServerModelStatus;
 	/** Command line arguments used when loading (only for loaded models) */
 	args?: string[];
+	progress?: ApiModelsSseProgress;
 }
 
 /**
@@ -126,17 +127,23 @@ export interface ApiModelArchitecture {
 /**
  * Load stage reported by the /models/sse feed, in load order.
  */
-export type ApiModelLoadStage = 'text_model' | 'spec_model' | 'mmproj_model';
+export type ApiModelLoadStage = 'download' | 'text_model' | 'spec_model' | 'mmproj_model';
 
 /**
  * Load progress snapshot: the full ordered stage plan, the active stage,
  * and its fractional value (0.0 -> 1.0).
  */
-export interface ApiModelsSseProgress {
-	stages: ApiModelLoadStage[];
-	current: ApiModelLoadStage;
-	value: number;
-}
+export type ApiModelsSseProgress =
+	| {
+			current: 'download';
+			downloaded_bytes: number;
+			total_bytes: number;
+	  }
+	| {
+			stages?: Exclude<ApiModelLoadStage, 'download'>[];
+			current: Exclude<ApiModelLoadStage, 'download'>;
+			value: number;
+	  };
 
 /**
  * Status payload carried by a /models/sse envelope.

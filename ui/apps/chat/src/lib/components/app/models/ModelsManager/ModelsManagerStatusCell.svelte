@@ -5,6 +5,7 @@
 	import { ServerModelStatus } from '#lib/enums/index.ts';
 	import { modelsStore, serverStore } from '#lib/stores/index.ts';
 	import type { ModelOption } from '#lib/types/models.js';
+	import { modelLoadProgressText } from '#lib/utils/progress.ts';
 
 	interface Props {
 		class?: string;
@@ -20,10 +21,15 @@
 	let isLoaded = $derived(modelsStore.isModelRunning(option.model));
 	// a MODEL server serves the model it was started with and answers no load route
 	let isRouter = $derived(serverStore.isRouterMode);
+	let loadProgress = $derived(modelsStore.status.getLoadProgress(option.model));
 </script>
 
 {#if download}
 	<ModelsManagerDownloadControl class="justify-self-center {className}" {option} state={download} />
+{:else if isRouter && loadProgress?.current === 'download'}
+	<span class="justify-self-center text-center text-xs text-muted-foreground {className}">
+		{modelLoadProgressText(loadProgress)}
+	</span>
 {:else if isRouter}
 	<ModelLoadControl
 		class="justify-self-center {className}"

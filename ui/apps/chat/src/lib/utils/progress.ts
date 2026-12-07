@@ -19,6 +19,12 @@ export function modelLoadStageLabel(stage: ApiModelLoadStage): string {
 export function modelLoadFraction(progress: ModelLoadProgress | null): number {
 	if (!progress) return 0;
 
+	if (progress.current === 'download') {
+		return progress.total_bytes > 0
+			? Math.min(1, progress.downloaded_bytes / progress.total_bytes)
+			: 0;
+	}
+
 	// The server may emit a progress event before the stage plan is known, so
 	// `stages` can be absent. Fall back to the raw value in that case.
 	const { current, stages = [], value } = progress;
@@ -43,6 +49,8 @@ export function modelLoadProgressText(progress: ModelLoadProgress | null): strin
 	const label = modelLoadStageLabel(progress.current);
 
 	if (!label) return null;
+
+	if (progress.current === 'download' && !progress.total_bytes) return label;
 
 	return `${label} ${Math.round(modelLoadFraction(progress) * 100)}%`;
 }
