@@ -141,6 +141,9 @@ option(LLAMA_CONNECT         "llama: include the llama-connect tool (downloads a
 option(LLAMA_TOOLS_INSTALL "llama: install tools" ${LLAMA_TOOLS_INSTALL_DEFAULT})
 option(LLAMA_TESTS_INSTALL "llama: install tests" ON)
 
+# distilled model plugins
+option(LLAMA_DISTILLED "llama: build distilled model plugins" OFF)
+
 # 3rd party libs
 option(LLAMA_OPENSSL    "llama: use openssl to support HTTPS" ON)
 option(LLAMA_SUBPROCESS "llama-common: use subprocess, required by server tools and server router mode" ${LLAMA_SUBPROCESS_DEFAULT})
@@ -231,6 +234,10 @@ endif()
 #
 
 add_subdirectory(src)
+
+if (LLAMA_DISTILLED AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/distilled/CMakeLists.txt")
+    add_subdirectory(src/distilled)
+endif()
 
 #
 # utils, programs, examples and tests

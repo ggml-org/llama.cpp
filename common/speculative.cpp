@@ -2484,6 +2484,144 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     }
 };
 
+// single-context fused MTP drafting delegated to an active distilled plugin
+struct common_speculative_impl_distilled_mtp : public common_speculative_impl {
+    common_params_speculative_draft params;
+    std::vector<uint64_t> rng_step;
+    uint64_t default_seed = 0;
+
+    common_speculative_impl_distilled_mtp(const common_params_speculative & params, uint32_t n_seq)
+        : common_speculative_impl(COMMON_SPECULATIVE_TYPE_DRAFT_MTP, n_seq, params.draft.n_max)
+        , params(params.draft)
+        , rng_step(n_seq, 0)
+        , default_seed((uint64_t) std::random_device{}()) {
+        GGML_ASSERT(this->params.ctx_tgt && llama_distilled_has_mtp(this->params.ctx_tgt));
+    }
+
+    void begin(llama_seq_id seq_id, const llama_tokens & /*prompt*/) override {
+        if (seq_id >= 0 && (size_t) seq_id < rng_step.size()) {
+            rng_step[seq_id] = 0;
+        }
+    }
+
+    bool process(const common_batch & /*batch_in*/) override {
+        // target distilled decode already maintains on-device h_nextn
+        return true;
+    }
+
+    void draft(common_speculative_draft_params_vec & dparams) override {
+        const uint32_t top_k = 10;
+
+        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+            auto & dp = dparams[seq_id];
+            if (!dp.drafting) {
+                continue;
+            }
+
+            if (!params.probabilistic) {
+                dp.result_q = nullptr;
+            }
+
+            int32_t n_draft = params.n_max;
+            if (dp.n_max > 0 && dp.n_max < n_draft) {
+                n_draft = dp.n_max;
+            }
+            if (n_draft <= 0) {
+                continue;
+            }
+
+            const bool want_topk = (dp.result_q != nullptr);
+
+            std::vector<llama_token> tokens((size_t) n_draft);
+            std::vector<float>       probs((size_t) n_draft, 0.0f);
+            std::vector<llama_token> topk_tokens;
+            std::vector<float>       topk_probs;
+            if (want_topk) {
+                topk_tokens.assign((size_t) n_draft * top_k, LLAMA_TOKEN_NULL);
+                topk_probs.assign((size_t) n_draft * top_k, 0.0f);
+            }
+
+            const uint64_t base_seed = dp.seed == LLAMA_DEFAULT_SEED
+                ? default_seed
+                : ((uint64_t) dp.seed ^ 0x85ebca6bull);
+            const uint64_t step_seed = base_seed ^ (++rng_step[seq_id] * 0x9e3779b97f4a7c15ull);
+
+            llama_distilled_mtp_draft_req req = {};
+            req.seq_id      = seq_id;
+            req.last_token  = dp.id_last;
+            req.pos0        = dp.pos0;
+            req.n_draft_max = (uint32_t) n_draft;
+            req.top_k       = top_k;
+            req.p_min       = params.p_min;
+            req.sample_mode = want_topk ? LLAMA_DISTILLED_MTP_SAMPLE_TOPK : LLAMA_DISTILLED_MTP_SAMPLE_GREEDY;
+            req.rng_seed    = step_seed;
+            req.temp        = dp.temp;
+
+            llama_distilled_mtp_draft_out out = {};
+            out.n_drafted   = 0;
+            out.tokens      = tokens.data();
+            out.probs       = probs.data();
+            out.topk_stride = want_topk ? top_k : 0;
+            out.topk_tokens = want_topk ? topk_tokens.data() : nullptr;
+            out.topk_probs  = want_topk ? topk_probs.data() : nullptr;
+
+            const int32_t rc = llama_distilled_mtp_draft(params.ctx_tgt, &req, &out);
+            if (rc != 0) {
+                SPC_ERR("llama_distilled_mtp_draft failed for seq %d (rc=%d)\n", seq_id, rc);
+                continue;
+            }
+
+            const uint32_t n_drafted = std::min<uint32_t>(out.n_drafted, (uint32_t) n_draft);
+            if ((int32_t) n_drafted < params.n_min) {
+                continue;
+            }
+
+            auto & result = *dp.result;
+            result.insert(result.end(), tokens.begin(), tokens.begin() + n_drafted);
+
+            if (want_topk && out.topk_stride > 0) {
+                const uint32_t stride = std::min<uint32_t>(out.topk_stride, top_k);
+                for (uint32_t i = 0; i < n_drafted; ++i) {
+                    std::vector<llama_token_data> cand;
+                    cand.reserve(stride);
+                    for (uint32_t k = 0; k < stride; ++k) {
+                        const llama_token tid = topk_tokens[(size_t) i * stride + k];
+                        const float       p   = topk_probs[(size_t) i * stride + k];
+                        if (tid >= 0 && p > 0.0f) {
+                            cand.push_back({ tid, 0.0f, p });
+                        }
+                    }
+                    if (!cand.empty()) {
+                        dp.result_q->push_back(std::move(cand));
+                    }
+                }
+                if (dp.result_q->size() != result.size()) {
+                    dp.result_q->clear();
+                    dp.result_q = nullptr;
+                }
+            } else if (dp.result_q) {
+                dp.result_q->clear();
+                dp.result_q = nullptr;
+            }
+        }
+    }
+
+    void accept(llama_seq_id seq_id, uint16_t n_accepted, bool /*is_other*/) override {
+        if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
+            return;
+        }
+        llama_distilled_mtp_accept(params.ctx_tgt, seq_id, (uint32_t) n_accepted);
+    }
+
+    bool get_state(llama_seq_id /*seq_id*/, std::vector<uint8_t> & data) const override {
+        // MTP state is serialized inside the distilled context state_seq_get_data
+        data.clear();
+        return true;
+    }
+
+    void set_state(llama_seq_id /*seq_id*/, const std::vector<uint8_t> & /*data*/) override {}
+};
+
 // state of self-speculation (simple implementation, not ngram-map)
 struct common_speculative_impl_ngram_simple : public common_speculative_impl {
     common_params_speculative_ngram_map params;
@@ -3306,6 +3444,11 @@ common_speculative_init_result::common_speculative_init_result(
 
         pimpl->context.reset(ctx_dft);
     } else if (spec_mtp) {
+        if (llama_distilled_has_mtp(ctx_tgt)) {
+            LOG_INF("%s: fused distilled MTP active on target context; skipping separate ctx_dft\n", __func__);
+            return;
+        }
+
         model_path = params.model.path;
 
         LOG_INF("%s: creating MTP draft context against the target model '%s'\n", __func__, model_path.c_str());
@@ -3378,9 +3521,14 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_NGRAM_MOD);
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_NGRAM_CACHE);
 
+        const bool has_distilled_mtp =
+            params.draft.ctx_dft == nullptr &&
+            params.draft.ctx_tgt != nullptr &&
+            llama_distilled_has_mtp(params.draft.ctx_tgt);
+
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE);
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3,   params.draft.ctx_dft != nullptr);
-        add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_MTP,      params.draft.ctx_dft != nullptr);
+        add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_MTP,      params.draft.ctx_dft != nullptr || has_distilled_mtp);
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH,   params.draft.ctx_dft != nullptr);
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK,   params.draft.ctx_dft != nullptr);
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2,  params.draft.ctx_dft != nullptr);
@@ -3402,7 +3550,13 @@ common_speculative * common_speculative_init(common_params_speculative & params,
                 break;
             }
             case COMMON_SPECULATIVE_TYPE_DRAFT_MTP: {
-                impls.push_back(std::make_unique<common_speculative_impl_draft_mtp>(config.params, n_seq));
+                if (config.params.draft.ctx_dft == nullptr &&
+                    config.params.draft.ctx_tgt != nullptr &&
+                    llama_distilled_has_mtp(config.params.draft.ctx_tgt)) {
+                    impls.push_back(std::make_unique<common_speculative_impl_distilled_mtp>(config.params, n_seq));
+                } else {
+                    impls.push_back(std::make_unique<common_speculative_impl_draft_mtp>(config.params, n_seq));
+                }
                 break;
             }
             case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH:

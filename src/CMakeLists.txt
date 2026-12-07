@@ -16,6 +16,7 @@ set(LLAMA_CORE_SOURCES
     llama-chat.cpp
     llama-context.cpp
     llama-cparams.cpp
+    llama-distilled.cpp
     llama-grammar.cpp
     llama-graph.cpp
     llama-hparams.cpp
@@ -70,7 +71,7 @@ target_include_directories(llama PUBLIC ../include)
 target_compile_features   (llama PRIVATE cxx_std_17) # don't bump
 
 find_package(Threads REQUIRED)
-target_link_libraries(llama PUBLIC ggml PRIVATE Threads::Threads)
+target_link_libraries(llama PUBLIC ggml PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
 
 if (BUILD_SHARED_LIBS)
     set_target_properties(llama PROPERTIES POSITION_INDEPENDENT_CODE ON)

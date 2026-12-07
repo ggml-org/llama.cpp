@@ -1189,9 +1189,9 @@ struct common_batch {
 };
 
 // create a single-sequence batch from a list of tokens
-// positions continue from the memory, last token always have output_logits set to true
-common_batch common_batch_get_one(struct llama_context * ctx, const llama_token * tokens, int32_t n_tokens);
-common_batch common_batch_get_one(struct llama_context * ctx, const llama_tokens & tokens);
+// positions continue from the memory, last token has output_logits set when output_last is true
+common_batch common_batch_get_one(struct llama_context * ctx, const llama_token * tokens, int32_t n_tokens, bool output_last = true);
+common_batch common_batch_get_one(struct llama_context * ctx, const llama_tokens & tokens, bool output_last = true);
 
 // decodes a single batch of tokens for a prompt and manages session tokens
 //
@@ -1205,7 +1205,8 @@ bool common_prompt_batch_decode(
                                int & n_past,
                                int   n_batch,
                   std::string_view   state_path,
-                              bool   save_state);
+                              bool   save_state,
+                              bool   output_last = true);
 
 // replays the last token after loading state to regenerate logits
 // used after loading session state to ensure the sampling context has valid logits
