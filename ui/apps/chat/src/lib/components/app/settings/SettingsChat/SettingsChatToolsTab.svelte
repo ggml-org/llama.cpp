@@ -74,8 +74,10 @@
 					<!-- the category is switched on and off as a whole; its tools keep their checkboxes -->
 					<Switch
 						aria-label="Enable {group.label}"
-						checked={conversationsStore.preferences.isGroupChecked(group)}
-						onCheckedChange={() => void conversationsStore.preferences.toggleGroup(group)}
+						bind:checked={
+							() => conversationsStore.preferences.isGroupChecked(group),
+							() => void conversationsStore.preferences.toggleGroup(group)
+						}
 						onclick={(event) => event.stopPropagation()}
 					/>
 				</Collapsible.Trigger>
@@ -121,10 +123,11 @@
 
 								<div class="flex w-16 shrink-0 justify-center">
 									<Checkbox
-										checked={isEnabled}
+										bind:checked={
+											() => isEnabled,
+											() => void conversationsStore.preferences.toggleTool(entry.key)
+										}
 										class={ICON_CLASS_DEFAULT}
-										onCheckedChange={() =>
-											void conversationsStore.preferences.toggleTool(entry.key)}
 									/>
 								</div>
 

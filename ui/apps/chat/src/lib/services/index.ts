@@ -188,6 +188,7 @@ export { HuggingFaceService } from './huggingface.service';
  * @see settingsStore in stores/settings/index.svelte.ts — syncs default generation params from props
  */
 export { PropsService } from './props.service';
+export { TokenizeService } from './tokenize.service';
 
 /**
  * **ParameterSyncService** - Server defaults and user settings synchronization

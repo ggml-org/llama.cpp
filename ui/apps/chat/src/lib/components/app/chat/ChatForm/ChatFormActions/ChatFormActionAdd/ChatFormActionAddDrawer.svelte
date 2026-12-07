@@ -281,9 +281,11 @@
 {#snippet groupSwitch(group: ToolGroup, label?: string)}
 	<Switch
 		aria-label={label}
-		checked={toolsPanel.getGroupCheckState(group).checked}
+		bind:checked={
+			() => toolsPanel.getGroupCheckState(group).checked,
+			() => toolsPanel.toggleGroupByKey(group.key)
+		}
 		disabled={toolsPanel.isGroupDisabled(group)}
-		onCheckedChange={() => toolsPanel.toggleGroupByKey(group.key)}
 		size="lg"
 	/>
 {/snippet}
@@ -349,8 +351,7 @@
 				</span>
 
 				<Switch
-					checked={toolsPanel.isToolEnabled(entry)}
-					onCheckedChange={() => toolsPanel.toggleTool(entry)}
+					bind:checked={() => toolsPanel.isToolEnabled(entry), () => toolsPanel.toggleTool(entry)}
 					size="lg"
 				/>
 			</InsetListRow>

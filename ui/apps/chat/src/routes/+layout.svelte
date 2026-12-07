@@ -3,6 +3,7 @@
 	import * as Tooltip from '@ggml-org/llama-ui/ui/tooltip';
 	import {
 		DialogConfirmation,
+		DialogConfirmToolChange,
 		DialogConversationSelection,
 		DialogImportConversationPreview,
 		DialogImportConversationsResult,
@@ -533,6 +534,8 @@
 		onClose={dropImport.cancelBulk}
 		onOpen={dropImport.openConversation}
 	/>
+
+	<DialogConfirmToolChange />
 
 	<!-- a debug tool, kept with the tests and loaded on demand, so it stays out of the production bundle -->
 	{#if import.meta.env.DEV && import.meta.env.VITE_DEBUG}

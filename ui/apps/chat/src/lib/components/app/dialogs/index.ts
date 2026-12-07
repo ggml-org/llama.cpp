@@ -97,6 +97,14 @@ export { default as DialogSearch } from './DialogSearch.svelte';
 export { default as DialogConfirmDownload } from './DialogConfirmDownload.svelte';
 
 /**
+ * **DialogConfirmToolChange** - Confirm changing tools mid-conversation
+ *
+ * Mounted once in the root layout: opens while a tools switch of a conversation the model has
+ * answered waits, since the change makes the next message process the whole conversation again.
+ */
+export { default as DialogConfirmToolChange } from './DialogConfirmToolChange.svelte';
+
+/**
  * **DialogConversationArchive** - Confirm filing a conversation away
  *
  * Non-destructive confirmation shared by every conversation archive entry
