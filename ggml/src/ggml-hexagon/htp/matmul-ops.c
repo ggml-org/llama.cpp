@@ -890,6 +890,10 @@ static int hmx_mm_op_matmul(struct htp_ops_context * octx, const struct htp_mm_k
 int op_matmul(struct htp_ops_context * octx) {
     const struct htp_mm_kernel_params * kparams = (const struct htp_mm_kernel_params *) octx->kernel_params;
 
+    if (kparams->kernel_type == HTP_MM_KERNEL_HVX_SMALLK) {
+        return hvx_mm_smallk_matmul(octx);
+    }
+
     const int status = htp_mm_init_context(octx, kparams);
     if (status != HTP_STATUS_OK) {
         return status;
