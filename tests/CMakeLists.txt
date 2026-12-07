@@ -225,6 +225,12 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     llama_build_and_test(test-server-component.cpp  LABEL behavior)
     target_include_directories(test-server-component PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
     target_link_libraries(test-server-component PRIVATE server-context)
+
+    # engine#3948: two instances in one process, stopping one must not stop the other. Needs the whole server,
+    # not just server-context, because the stop path lives in the instance/router run functions.
+    llama_build_and_test(test-server-instances.cpp  LABEL behavior  LINK llama-server-impl)
+    target_include_directories(test-server-instances PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
+    target_link_libraries(test-server-instances PRIVATE llama-server-impl)
     llama_build_and_test(test-json-schema-to-grammar.cpp  LABEL behavior)
 
     if (NOT GGML_BACKEND_DL)

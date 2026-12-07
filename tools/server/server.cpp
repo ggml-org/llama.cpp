@@ -5,6 +5,7 @@
 #include "server-models.h"
 #include "server-cors-proxy.h"
 #include "server-stream.h"
+#include "server-handle.h"
 #include "server-tools.h"
 
 #include "arg.h"
@@ -18,14 +19,86 @@
 #include <clocale>
 #include <exception>
 #include <signal.h>
+#include <mutex>
+#include <vector>
 #include <thread> // for std::thread::hardware_concurrency
 
 #if defined(_WIN32)
 #include <windows.h>
 #endif
 
-static std::function<void(int)> shutdown_handler;
+// The instances this process is running. One entry per instance, appended when an instance registers its
+// stop path and removed before it returns. It exists so llama_server_terminate() keeps working for callers
+// that embed the server and handle signals themselves (llama-cli), and so a process can run more than one
+// instance without one's stop path overwriting the other's (engine#3948: the engine runs the GGUF backend
+// in-process, and it runs more than one backend when it serves an embedding/rerank model beside the main one).
+static std::mutex                       g_handles_m;
+static std::vector<llama_server_handle *> g_handles;
+
 static std::atomic_flag is_terminating = ATOMIC_FLAG_INIT;
+
+void llama_server_stop(llama_server_handle * handle) {
+    if (!handle) {
+        return;
+    }
+    std::function<void()> fn;
+    {
+        std::lock_guard<std::mutex> lock(handle->m);
+        handle->stop_requested = true;
+        if (handle->stop_invoked || !handle->stop) {
+            return;  // already stopped, or not registered yet: the registration will see stop_requested
+        }
+        handle->stop_invoked = true;
+        fn = handle->stop;
+    }
+    fn();
+}
+
+// Called by the instance once it can stop itself (its HTTP server is up). If a stop was requested before this
+// point -- the caller stopped a server that was still starting -- it is honoured here, immediately.
+static void handle_register(llama_server_handle * handle, std::function<void()> fn) {
+    if (!handle) {
+        return;
+    }
+    std::function<void()> fire_now;
+    {
+        std::lock_guard<std::mutex> lock(handle->m);
+        if (handle->stop_requested && !handle->stop_invoked) {
+            // a stop was requested before we could stop ourselves: remember a copy to run after we unlock,
+            // and mark it done so a later llama_server_stop() is a no-op
+            fire_now = fn;
+            handle->stop_invoked = true;
+        }
+        handle->stop = std::move(fn);
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_handles_m);
+        g_handles.push_back(handle);
+    }
+    if (fire_now) {
+        fire_now();   // not llama_server_stop(): that returns early once stop_invoked is set
+    }
+}
+
+// Clears the registration on every exit path: after this the handle holds no reference into the instance's
+// frame, so an instance that has returned can never be stopped "through" a stale capture.
+static void handle_clear(llama_server_handle * handle) {
+    if (!handle) {
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lock(handle->m);
+        handle->stop = nullptr;
+        handle->stop_invoked = true;
+    }
+    std::lock_guard<std::mutex> lock(g_handles_m);
+    for (auto it = g_handles.begin(); it != g_handles.end(); ) {
+        it = (*it == handle) ? g_handles.erase(it) : it + 1;
+    }
+}
+
+// declared here because signal_handler() below calls it
+void llama_server_terminate();
 
 static inline void signal_handler(int signal) {
     if (is_terminating.test_and_set()) {
@@ -35,7 +108,7 @@ static inline void signal_handler(int signal) {
         exit(1);
     }
 
-    shutdown_handler(signal);
+    llama_server_terminate();
 }
 
 // how the server is run; everything is on when it is the llama-server binary
@@ -51,8 +124,14 @@ int llama_server(int argc, char ** argv);
 int llama_server(common_params & params, int argc, char ** argv);
 void llama_server_terminate();
 void llama_server_terminate() {
-    if (shutdown_handler) {
-        shutdown_handler(0);
+    // A snapshot, because llama_server_stop() may take a while and handle_clear() must not invalidate the walk.
+    std::vector<llama_server_handle *> handles;
+    {
+        std::lock_guard<std::mutex> lock(g_handles_m);
+        handles = g_handles;
+    }
+    for (llama_server_handle * handle : handles) {
+        llama_server_stop(handle);
     }
 }
 
@@ -468,7 +547,8 @@ static int server_run_measure(common_params & params, server_role & role, common
 // router
 //
 
-static int server_run_router(common_params & params, int argc, char ** argv, const server_run_opts & opts) {
+static int server_run_router(common_params & params, int argc, char ** argv, const server_run_opts & opts,
+                             llama_server_handle * handle) {
     SRV_INF("%s", "starting server in router mode. models will be automatically loaded on-demand\n");
 
     // note: this is guaranteed to out-live ctx_http and tools
@@ -562,14 +642,19 @@ static int server_run_router(common_params & params, int argc, char ** argv, con
     }
     ctx_http.is_ready.store(true);
 
-    shutdown_handler = [&](int) {
+    // the instance's stop path: registered into the caller's handle, cleared on every exit below
+    handle_register(handle, [&] {
         if (models_routes.has_value()) {
             // important to disconnect any SSE clients
             models_routes->stopping.store(true);
         }
         mcp_mgr.shutdown();
         ctx_http.stop();
-    };
+    });
+    struct handle_clear_guard {
+        llama_server_handle * h;
+        ~handle_clear_guard() { handle_clear(h); }
+    } handle_guard{handle};
 
     try {
         models_routes->models.load_startup_models();
@@ -610,7 +695,8 @@ static int server_run_router(common_params & params, int argc, char ** argv, con
 // instance
 //
 
-static int server_run_instance(common_params & params, server_role & role, common_models_handler & models_handler, const server_run_opts & opts) {
+static int server_run_instance(common_params & params, server_role & role, common_models_handler & models_handler,
+                               const server_run_opts & opts, llama_server_handle * handle) {
     // -hf / docker: download if needed and resolve the local path. a child resolves what the router downloaded
     if (opts.resolve_model) {
         try {
@@ -682,11 +768,15 @@ static int server_run_instance(common_params & params, server_role & role, commo
 
     SRV_INF("%s", "model loaded\n");
 
-    shutdown_handler = [&](int) {
+    handle_register(handle, [&] {
         mcp_mgr.shutdown();
         // this will unblock start_loop()
         ctx_server.terminate();
-    };
+    });
+    struct handle_clear_guard {
+        llama_server_handle * h;
+        ~handle_clear_guard() { handle_clear(h); }
+    } handle_guard{handle};
 
     if (opts.install_signal_handlers) {
         server_install_signal_handlers();
@@ -703,7 +793,8 @@ static int server_run_instance(common_params & params, server_role & role, commo
     // optionally, notify router server that this instance is ready
     std::thread monitor_thread;
     if (role.is_managed_by_router()) {
-        monitor_thread = role.setup(shutdown_handler);
+        // the router stops this instance by closing its stdin; route that to this instance's handle
+        monitor_thread = role.setup([handle](int) { llama_server_stop(handle); });
         json info = routes.get_model_info();
         // the router tracks device memory from these reports
         if (const auto * ll_ctx = ctx_server.get_llama_context()) {
@@ -733,7 +824,8 @@ static int server_run_instance(common_params & params, server_role & role, commo
 // entry points
 //
 
-static int server_run(common_params & params, int argc, char ** argv, server_role & role, const server_run_opts & opts) {
+static int server_run(common_params & params, int argc, char ** argv, server_role & role, const server_run_opts & opts,
+                      llama_server_handle * handle) {
     common_models_handler models_handler;
 
     // -hf may name a preset repo, which makes this a router: settle that before deciding the role
@@ -763,14 +855,16 @@ static int server_run(common_params & params, int argc, char ** argv, server_rol
     switch (role_type) {
         case SERVER_ROLE_DOWNLOAD: return server_run_download(params, role);
         case SERVER_ROLE_MEASURE:  return server_run_measure(params, role, models_handler);
-        case SERVER_ROLE_ROUTER:   return server_run_router(params, argc, argv, opts);
-        case SERVER_ROLE_INSTANCE: return server_run_instance(params, role, models_handler, opts);
+        case SERVER_ROLE_ROUTER:   return server_run_router(params, argc, argv, opts, handle);
+        case SERVER_ROLE_INSTANCE: return server_run_instance(params, role, models_handler, opts, handle);
     }
 
     GGML_ABORT("invalid server role");
 }
 
 int llama_server(int argc, char ** argv) {
+    // the llama-server binary: one instance, signals installed, stopped by SIGINT/SIGTERM or llama_server_terminate()
+    llama_server_handle handle;
     server_role role;
 
     std::setlocale(LC_NUMERIC, "C");
@@ -799,17 +893,24 @@ int llama_server(int argc, char ** argv) {
     llama_backend_init();
     llama_numa_init(params.numa);
 
-    const int result = server_run(params, argc, argv, role, server_run_opts{});
+    const int result = server_run(params, argc, argv, role, server_run_opts{}, &handle);
     common_log_flush(common_log_main());
     return result;
 }
 
 int llama_server(common_params & params, int argc, char ** argv) {
     // embedded in llama-cli: it handles the signals, and the model is resolved already
+    llama_server_handle handle;
+    return llama_server_run_with_handle(params, argc, argv, &handle);
+}
+
+int llama_server_run_with_handle(common_params & params, int argc, char ** argv, llama_server_handle * handle) {
+    // No signal handlers, no model resolution: the caller owns both. Nothing global is assigned here, so a
+    // second instance in this process cannot displace the first one's stop path.
     server_run_opts opts;
     opts.install_signal_handlers = false;
     opts.resolve_model           = false;
 
     server_role role;
-    return server_run(params, argc, argv, role, opts);
+    return server_run(params, argc, argv, role, opts, handle);
 }
