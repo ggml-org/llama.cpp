@@ -335,10 +335,6 @@ class ModelsStore implements ModelPropsHost, ModelStatusHost {
 		}
 	}
 
-	findModelById(modelId: string): ModelOption | null {
-		return this.models.find((model) => model.id === modelId) ?? null;
-	}
-
 	findModelByName(modelName: string): ModelOption | null {
 		return (
 			this.models.find(
@@ -394,10 +390,6 @@ class ModelsStore implements ModelPropsHost, ModelStatusHost {
 		return this.models.filter(
 			(option) => this.props.getModelProps(option.model)?.ui !== false && !this.isHidden(option.id)
 		);
-	}
-
-	hasModel(modelName: string): boolean {
-		return this.models.some((model) => model.model === modelName);
 	}
 
 	/** Whether a model is a favorite, whichever of its quants the heart was pressed on. */

@@ -157,18 +157,6 @@ class AgenticStore {
 	private gates = new AgenticGates();
 	private sessions = new SvelteMap<string, AgenticSession>();
 
-	get isAnyRunning(): boolean {
-		for (const session of this.sessions.values()) {
-			if (session.isRunning) return true;
-		}
-
-		return false;
-	}
-
-	get isReady(): boolean {
-		return true;
-	}
-
 	clearError(conversationId: string): void {
 		this.updateSession(conversationId, { lastError: null });
 	}
@@ -202,16 +190,6 @@ class AgenticStore {
 		return this.gates.consumePendingSteeringMessage(conversationId);
 	}
 
-	getActiveSessions(): Array<{ conversationId: string; session: AgenticSession }> {
-		const active: Array<{ conversationId: string; session: AgenticSession }> = [];
-
-		for (const [conversationId, session] of this.sessions.entries()) {
-			if (session.isRunning) active.push({ conversationId, session });
-		}
-
-		return active;
-	}
-
 	getConfig(settings: SettingsConfigType): AgenticConfig {
 		const maxTurns = Number(settings.agenticMaxTurns) || DEFAULT_AGENTIC_CONFIG.maxTurns;
 		const hasTools =
@@ -224,10 +202,6 @@ class AgenticStore {
 			enabled: hasTools && DEFAULT_AGENTIC_CONFIG.enabled,
 			maxTurns
 		};
-	}
-
-	getCurrentTurn(conversationId: string): number {
-		return this.sessions.get(conversationId)?.currentTurn ?? 0;
 	}
 
 	getExecutingToolCallId(conversationId: string): string | null {
@@ -278,10 +252,6 @@ class AgenticStore {
 	/** When the running flow started (ms since epoch), or null when idle. */
 	getStartedAt(conversationId: string): number | null {
 		return this.sessions.get(conversationId)?.startedAt ?? null;
-	}
-
-	getStreamingToolCall(conversationId: string): { name: string; arguments: string } | null {
-		return this.sessions.get(conversationId)?.streamingToolCall ?? null;
 	}
 
 	/** When a call of the running flow started (ms since epoch), or null when it has not. */

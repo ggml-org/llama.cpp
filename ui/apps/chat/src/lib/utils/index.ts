@@ -96,7 +96,6 @@ export { modelLoadFraction, modelLoadProgressText } from './progress';
 // Conversation utilities
 export {
 	createMessageCountMap,
-	getMessageCount,
 	getConversationModel,
 	buildConversationTree,
 	collectForkFamily,
@@ -149,9 +148,7 @@ export { maskInlineLaTeX, preprocessLaTeX } from './latex-protection';
 
 // Modality file validation utilities
 export {
-	isFileTypeSupportedByModel,
-	filterFilesByModalities,
-	generateModalityErrorMessage
+	filterFilesByModalities
 } from './modality-file-validation';
 
 // Model name utilities
@@ -173,21 +170,18 @@ export {
 	sidecarFromTag
 } from './sidecars';
 
-// Portal utilities
-export { portalToBody } from './portal-to-body';
-
 // Haptic utilities
 export { hapticTap } from './haptics';
 
 // Precision utilities
-export { normalizeFloatingPoint, normalizeNumber } from './precision';
+export { normalizeFloatingPoint } from './precision';
 
 // Syntax highlighting utilities
 export { loadHighlightTheme } from './highlight-theme';
 export { getLanguageFromFilename } from './syntax-highlight-language';
 
 // Text file utilities
-export { isTextFileByName, readFileAsText, isLikelyTextFile } from './text-files';
+export { readFileAsText, isLikelyTextFile } from './text-files';
 
 // Debounce utilities
 export { debounce } from './debounce';
@@ -317,8 +311,7 @@ export {
 
 // Chat template utilities
 export {
-	detectThinkingSupport,
-	detectThinkingSupportWithReason
+	detectThinkingSupport
 } from './chat-template-thinking-detector';
 
 // Agentic content utilities (structured section derivation)
@@ -359,7 +352,7 @@ export {
 } from './search-results';
 
 // Cache utilities
-export { TTLCache, ReactiveTTLMap } from './cache-ttl';
+export { TTLCache } from './cache-ttl';
 
 // Redaction utilities
 export { redactValue } from './redact';
@@ -410,8 +403,7 @@ export {
 } from './compaction';
 
 // Sandbox tool definition
-// SANDBOX_TOOL_DEFINITION is deprecated; kept for backward compatibility.
-export { buildSandboxToolDefinition, SANDBOX_TOOL_DEFINITION } from './sandbox-tool';
+export { buildSandboxToolDefinition } from './sandbox-tool';
 
 // Browser `get_datetime` executor (the browser clock, not the server's)
 export { executeGetDatetimeTool } from './get-datetime';

@@ -29,8 +29,6 @@ export const HF_FULL_DETAIL_PARAM = 'full=true';
 export const HF_RECURSIVE_TREE_PARAM = 'recursive=true';
 /** Search filter that restricts results to repos containing GGUF files. */
 export const HF_GGUF_FILTER = 'gguf';
-/** Repeatable `expand` query param selecting fields on the list endpoint. */
-export const HF_EXPAND_PARAM = 'expand';
 /**
  * Fields the model list endpoint omits by default but the discover list rows
  * render: `gguf` (chat template, context length, param count) drives the
@@ -188,7 +186,7 @@ export const HF_TASK_TAGS: readonly string[] = [
 // Formatting
 
 export const BYTE = 1;
-export const TERABYTE = 1_000_000_000_000;
+const TERABYTE = 1_000_000_000_000;
 
 /**
  * Matches a human size string (`177GB`, `1.2 TB`, `500MB`), capturing the

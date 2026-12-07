@@ -1,5 +1,4 @@
 import type {
-	ApiChatCompletionRequest,
 	ApiChatCompletionToolCall,
 	ApiChatMessageContentPart,
 	ApiChatMessageData
@@ -59,14 +58,6 @@ export type AgenticMessage =
 	  };
 
 export type AgenticAssistantMessage = Extract<AgenticMessage, { role: MessageRole.ASSISTANT }>;
-export type AgenticToolCallList = NonNullable<AgenticAssistantMessage['tool_calls']>;
-
-export type AgenticChatCompletionRequest = Omit<ApiChatCompletionRequest, 'messages'> & {
-	messages: AgenticMessage[];
-	stream: true;
-	tools?: ApiChatCompletionRequest['tools'];
-};
-
 /**
  * The tool call the loop is asking to run. The id names that exact call, so a
  * card can show what would run, not a same-named call sitting next to it.

@@ -537,10 +537,6 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 		return apiOptions;
 	}
 
-	getChatStreaming(convId: string): { response: string; messageId: string } | undefined {
-		return this.getChatStreamingState(convId);
-	}
-
 	/** Node id of the summary running for the conv, or null when none runs. */
 	getCompactingNodeId(convId: string): string | null {
 		return this.activity.getCompactingNodeId(convId);

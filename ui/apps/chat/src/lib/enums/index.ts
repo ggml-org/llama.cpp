@@ -53,8 +53,6 @@ export {
 	MimeTypeVideo,
 	MimeTypeImage,
 	MimeTypePrefix,
-	MimeTypeIncludes,
-	UriPattern,
 	MimeTypeText,
 	SpecialFileType
 } from './files.enums';
