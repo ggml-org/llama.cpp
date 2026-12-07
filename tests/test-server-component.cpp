@@ -1087,25 +1087,31 @@ static void test_pcm_f32_to_s16(testing & t) {
     t.assert_true ("empty",          pcm_f32_to_s16(nullptr, 0).empty());
 }
 
-static void test_responses_tool_output_items(testing & t) {
+static void test_responses_tool_output_items(testing & t, stop_type stop, size_t expected_arguments_done) {
     server_task_result_cmpl_final result{};
     result.oaicompat_msg.role              = "assistant";
     result.oaicompat_msg.reasoning_content = "Choose the tools.";
     result.oaicompat_msg.content           = "Checking.";
+    const char * clock_args = stop == STOP_TYPE_TOKEN_LIMIT ? "{\"zone\":" : "{}";
     result.oaicompat_msg.tool_calls = {
         {"weather", "{\"city\":\"Paris\"}", "weather_id"},
-        {"clock",   "{}",                   "clock_id"},
+        {"clock",   clock_args,             "clock_id"},
     };
-    result.stop = STOP_TYPE_EOS;
+    result.stop = stop;
 
     const json events = result.to_json_oaicompat_resp_stream();
     const json & terminal = events.at(events.size() - 1);
-    // Output items must be delivered before the successful terminal event.
-    t.assert_true("response ends last", terminal.at("event") == "response.completed");
+    const char * terminal_type = stop == STOP_TYPE_TOKEN_LIMIT ? "response.incomplete" : "response.completed";
+    t.assert_true("response ends last", terminal.at("event") == terminal_type);
     const json & output = terminal.at("data").at("response").at("output");
 
     size_t count = 0;
-    for (const auto & event : events) {
+    size_t arguments_done = 0;
+    for (size_t i = 0; i < events.size(); ++i) {
+        const auto & event = events[i];
+        if (event.at("event") == "response.function_call_arguments.done") {
+            ++arguments_done;
+        }
         if (event.at("event") != "response.output_item.done") {
             continue;
         }
@@ -1123,10 +1129,37 @@ static void test_responses_tool_output_items(testing & t) {
         t.assert_true("arguments", item.at("arguments") == call.arguments);
         // The event and terminal response must describe the same item at that index.
         t.assert_true("same final item", item == output.at(index));
+        const bool call_completed = count < expected_arguments_done;
+        t.assert_true("tool item status", item.at("status") == (call_completed ? "completed" : "incomplete"));
+        const bool has_arguments_done = i > 0 && events.at(i - 1).at("event") == "response.function_call_arguments.done";
+        if (call_completed && t.assert_true("arguments done before item done", has_arguments_done)) {
+            const auto & args = events.at(i - 1).at("data");
+            t.assert_true("arguments event type", args.at("type") == "response.function_call_arguments.done");
+            t.assert_true("arguments item id", args.at("item_id") == item.at("id"));
+            t.assert_true("arguments output index", args.at("output_index") == data.at("output_index"));
+            t.assert_true("final arguments", args.at("arguments") == call.arguments);
+        }
         ++count;
     }
-    // A successful response must not silently drop or duplicate a tool item.
+    // A truncated call still has an output item, but no arguments.done event.
     t.assert_equal("one done event per tool call", result.oaicompat_msg.tool_calls.size(), count);
+    t.assert_equal("one arguments done per completed call", expected_arguments_done, arguments_done);
+}
+
+static void test_responses_time_limit(testing & t) {
+    server_task_result_cmpl_final result{};
+    result.stop = STOP_TYPE_TIME_LIMIT;
+
+    // Verify the wire mapping without depending on a real-time deadline during generation.
+    const auto response = result.to_json_oaicompat_resp();
+    const auto events   = result.to_json_oaicompat_resp_stream();
+    const auto & terminal = events.back();
+    const auto & streamed = terminal.at("data").at("response");
+    t.assert_true("JSON incomplete", response.at("status") == "incomplete");
+    t.assert_true("JSON time limit", response.at("incomplete_details").at("reason") == "time_limit");
+    t.assert_true("SSE incomplete event", terminal.at("event") == "response.incomplete");
+    t.assert_true("SSE matching status", streamed.at("status") == response.at("status"));
+    t.assert_true("SSE matching reason", streamed.at("incomplete_details") == response.at("incomplete_details"));
 }
 
 int main(int argc, char ** argv) {
@@ -1161,7 +1194,9 @@ int main(int argc, char ** argv) {
     t.test("stop_strings",                test_stop_strings);
     t.test("speech_convert",              test_speech_convert);
     t.test("pcm_f32_to_s16",              test_pcm_f32_to_s16);
-    t.test("responses_tool_output_items", test_responses_tool_output_items);
+    t.test("responses_tool_output_items", [](testing & t) { test_responses_tool_output_items(t, STOP_TYPE_EOS, 2); });
+    t.test("responses_truncated_tool",    [](testing & t) { test_responses_tool_output_items(t, STOP_TYPE_TOKEN_LIMIT, 1); });
+    t.test("responses_time_limit",        test_responses_time_limit);
 
     return t.summary();
 }

@@ -29,6 +29,7 @@ def test_responses_with_openai_library():
     assert res.output[0].id.startswith("msg_")
     # A short response must finish normally, not merely return some text at the cap.
     assert res.status == "completed"
+    assert res.completed_at is not None
     assert res.incomplete_details is None
     assert 0 < res.usage.output_tokens < 8
     assert res.output_text == "okay"
@@ -84,6 +85,7 @@ def test_responses_stream_with_openai_library():
             # Verify EOS won over the same eight-token cap used by the cutoff test.
             assert 0 < r.response.usage.output_tokens < 8
             assert r.response.status == "completed"
+            assert r.response.completed_at is not None
             assert r.response.incomplete_details is None
 
     assert terminal == ["response.completed"]
@@ -108,6 +110,8 @@ def test_responses_max_output_tokens(stream):
         assert res.status_code == 200
         response = res.body
     assert response["status"] == "incomplete"
+    # The terminal response has a null timestamp, not a missing key.
+    assert response["completed_at"] is None
     assert response["usage"]["output_tokens"] == 8
     assert response["incomplete_details"] == {"reason": "max_output_tokens"}
 
@@ -128,31 +132,46 @@ def test_responses_llama_context_limit():
     }, "context_limit")
 
 
-def test_responses_llama_indentation_limit():
+@pytest.mark.parametrize("stop", [[], ["u"]], ids=["indentation-only", "stop-word-on-trimmed-line"])
+def test_responses_llama_indentation_limit(stop):
     global server
     server.start()
 
     assert_llama_incomplete({
         "input": "Book",
         "max_output_tokens": 64,
+        "temperature": 0,
         # The second line starts without the required two spaces.
-        "extra_params": {"grammar": r'root ::= "Hello\nSuddenly\nSure"', "n_indent": 2},
+        # A stop word on that discarded line must not turn this into a normal completion.
+        "extra_params": {"grammar": r'root ::= "Hello\nSuddenly\nSure"', "n_indent": 2, "stop": stop},
     }, "indentation_limit")
 
 
-def test_responses_llama_time_limit():
+def test_responses_token_limit_wins_over_indentation():
     global server
-    server.n_ctx = 1024
-    server.n_slots = 1
-    server.n_threads = 1
     server.start()
 
-    assert_llama_incomplete({
+    data = {
         "input": "Book",
-        "max_output_tokens": 1024,
-        # Repeated newlines give the server a chance to stop after the deadline.
-        "extra_params": {"grammar": r'root ::= "Suddenly\n"{1024}', "t_max_predict_ms": 1},
-    }, "time_limit")
+        "max_output_tokens": 64,
+        "temperature": 0,
+        # The first unindented token after the newline triggers the indentation limit.
+        "extra_params": {"grammar": r'root ::= "Hello\nSuddenly\nSure"', "n_indent": 2},
+    }
+    indentation = get_incomplete_response_from_stream(data)
+    assert indentation["incomplete_details"] == {"reason": "indentation_limit"}
+
+    # End generation at the same token without assuming a tokenizer-specific count.
+    cap = indentation["usage"]["output_tokens"]
+    assert 0 < cap < data["max_output_tokens"]
+    capped = {**data, "max_output_tokens": cap}
+    res = server.make_request("POST", "/v1/responses", data=capped)
+    assert res.status_code == 200
+    # The token cap wins, but indentation must still remove the offending line.
+    assert res.body["output"][0]["content"][0]["text"] == "Hello\n"
+    for response in (res.body, get_incomplete_response_from_stream(capped)):
+        assert response["usage"]["output_tokens"] == cap
+        assert response["incomplete_details"] == {"reason": "max_output_tokens"}
 
 
 def assert_llama_incomplete(data, reason):

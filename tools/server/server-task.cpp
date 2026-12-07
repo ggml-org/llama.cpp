@@ -522,9 +522,11 @@ json server_task_result_cmpl_final::to_json_oaicompat_chat_stream() {
 }
 
 struct responses_termination {
-    const char * status;
-    const char * event;
+    bool incomplete;
     json incomplete_details;
+
+    const char * status() const { return incomplete ? "incomplete" : "completed"; }
+    const char * event()  const { return incomplete ? "response.incomplete" : "response.completed"; }
 };
 
 static const char * responses_incomplete_reason(stop_type stop) {
@@ -542,9 +544,9 @@ static const char * responses_incomplete_reason(stop_type stop) {
 
 static responses_termination responses_termination_for(stop_type stop) {
     if (const char * reason = responses_incomplete_reason(stop)) {
-        return {"incomplete", "response.incomplete", json {{"reason", reason}}};
+        return {true, json {{"reason", reason}}};
     }
-    return {"completed", "response.completed", nullptr};
+    return {false, nullptr};
 }
 
 static bool responses_tool_call_incomplete(stop_type stop, size_t call_index, size_t call_count) {
@@ -610,15 +612,15 @@ json server_task_result_cmpl_final::to_json_oaicompat_resp() {
 
     std::time_t t = std::time(0);
     json res = {
-        {"completed_at", t},
-        {"created_at",   t},
-        {"id",           oai_resp_id},
-        {"model",        oaicompat_model},
-        {"object",       "response"},
-        {"output",       output},
-        {"status",       termination.status},
+        {"completed_at",       termination.incomplete ? json(nullptr) : json(t)},
+        {"created_at",         t},
+        {"id",                 oai_resp_id},
+        {"model",              oaicompat_model},
+        {"object",             "response"},
+        {"output",             output},
+        {"status",             termination.status()},
         {"incomplete_details", termination.incomplete_details},
-        {"usage",        json {
+        {"usage",              json {
             {"input_tokens",  n_prompt_tokens},
             {"output_tokens", n_decoded},
             {"total_tokens",  n_decoded + n_prompt_tokens},
@@ -747,18 +749,19 @@ json server_task_result_cmpl_final::to_json_oaicompat_resp_stream() {
 
     std::time_t t = std::time(0);
     server_sent_events.push_back(json {
-        {"event", termination.event},
+        {"event", termination.event()},
         {"data", json {
-            {"type", termination.event},
+            {"type", termination.event()},
             {"response", json {
-                {"id",         oai_resp_id},
-                {"object",     "response"},
-                {"created_at", t},
-                {"status",     termination.status},
+                {"id",                 oai_resp_id},
+                {"object",             "response"},
+                {"created_at",         t},
+                {"completed_at",       termination.incomplete ? json(nullptr) : json(t)},
+                {"status",             termination.status()},
                 {"incomplete_details", termination.incomplete_details},
-                {"model",      oaicompat_model},
-                {"output",     output},
-                {"usage",      json {
+                {"model",              oaicompat_model},
+                {"output",             output},
+                {"usage",              json {
                     {"input_tokens",  n_prompt_tokens},
                     {"output_tokens", n_decoded},
                     {"total_tokens",  n_decoded + n_prompt_tokens},

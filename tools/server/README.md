@@ -1713,10 +1713,14 @@ See [OpenAI Responses API documentation](https://platform.openai.com/docs/api-re
 
 When generation hits a limit, the response has `status: "incomplete"` with `incomplete_details.reason` set to one of:
 
-- `max_output_tokens`: the output token budget was exhausted.
-- `context_limit`: the context window filled with context shifting disabled (llama.cpp extension).
-- `indentation_limit`: a generated line fell below `n_indent` (llama.cpp extension).
-- `time_limit`: generation reached a newline after exceeding `t_max_predict_ms` (llama.cpp extension).
+| `incomplete_details.reason` | Return Conditions | Interoperability |
+| --- | --- | --- |
+| `max_output_tokens` | The output token budget was exhausted | OpenAI-defined |
+| `context_limit` | The context window reached limit (when context shifting disabled) | llama.cpp extension |
+| `indentation_limit` | A generated line fell below `n_indent` | llama.cpp extension |
+| `time_limit` | Generation reached a newline after exceeding `t_max_predict_ms` | llama.cpp extension |
+
+The llama.cpp-specific extensions are not part of OpenAI's `incomplete_details.reason` enum. Clients that strictly validate that enum must allow these values when using this endpoint.
 
 *Examples:*
 
