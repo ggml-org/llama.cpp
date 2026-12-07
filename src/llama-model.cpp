@@ -34,7 +34,6 @@
 #include <cmath>
 #include <functional>
 #include <map>
-#include <mutex>
 #include <numeric>
 #include <regex>
 #include <sstream>
@@ -1467,12 +1466,7 @@ static buft_list_t make_gpu_buft_list(ggml_backend_dev_t dev, llama_split_mode s
 
 struct llama_model::impl {
     impl() = default;
-    ~impl() {
-        // unpin before mappings are unmapped
-        for (const auto & [ptr, unpin] : pinned) {
-            unpin(ptr);
-        }
-    }
+    ~impl() = default;
 
     uint64_t n_elements = 0;
 
@@ -1489,11 +1483,6 @@ struct llama_model::impl {
     // objects representing data potentially being locked in memory
     llama_mlocks mlock_bufs;
     llama_mlocks mlock_mmaps;
-
-    // mmap'd ranges pinned by pin_mapped_weights
-    std::mutex pinned_mutex;
-    std::unordered_map<void *, void (*)(void *)> pinned;
-    size_t pinned_bytes = 0;
 
     // contexts where the model tensors metadata is stored as well as the corresponding buffers:
     std::vector<std::pair<ggml_context_ptr, std::vector<ggml_backend_buffer_ptr>>> ctxs_bufs;
@@ -2640,6 +2629,10 @@ llama_split_mode llama_model::split_mode() const {
     return params.split_mode;
 }
 
+llama_load_mode llama_model::load_mode() const {
+    return params.load_mode;
+}
+
 std::vector<llama_model::mapping> llama_model::get_mappings() const {
     std::vector<mapping> res;
     for (size_t i = 0; i < pimpl->mappings.size(); i++) {
@@ -2650,6 +2643,10 @@ std::vector<llama_model::mapping> llama_model::get_mappings() const {
 
 bool llama_model::no_alloc() const {
     return params.no_alloc;
+}
+
+bool llama_model::no_host() const {
+    return params.no_host;
 }
 
 std::map<ggml_backend_buffer_type_t, size_t> llama_model::memory_breakdown() const {
@@ -2669,78 +2666,6 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_model::memory_breakdown() con
         }
     }
     return ret;
-}
-
-void llama_model::pin_mapped_weights(ggml_backend_reg_t reg, const std::vector<const ggml_tensor *> & weights) const {
-    // -lm mmap and --no-host keep the weights pageable
-    if (params.load_mode != LLAMA_LOAD_MODE_AUTO || params.no_host || pimpl->mappings.empty()) {
-        return;
-    }
-
-    auto * pin_fn   = (bool (*)(void *, size_t)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_register_host_buffer");
-    auto * unpin_fn = (void (*)(void *))         ggml_backend_reg_get_proc_address(reg, "ggml_backend_unregister_host_buffer");
-    if (pin_fn == nullptr || unpin_fn == nullptr) {
-        return;
-    }
-
-    std::lock_guard<std::mutex> lock(pimpl->pinned_mutex);
-
-    // the unpinned weights in the file mappings
-    std::map<void *, size_t> ranges;
-    size_t n_bytes = 0;
-    for (const ggml_tensor * t : weights) {
-        if (!t->data || pimpl->pinned.count(t->data)) {
-            continue;
-        }
-        const size_t size = ggml_nbytes(t);
-        if (size == 0) {
-            continue;
-        }
-        const uintptr_t ptr = (uintptr_t) t->data;
-        for (const auto & mapping : pimpl->mappings) {
-            const uintptr_t base = (uintptr_t) mapping->addr();
-            if (ptr >= base && ptr + size <= base + mapping->size()) {
-                if (ranges.emplace(t->data, size).second) {
-                    n_bytes += size;
-                }
-                break;
-            }
-        }
-    }
-    if (ranges.empty()) {
-        return;
-    }
-
-    // pinned pages cannot be evicted, so pin at most half of the RAM and leave 4 GiB free; on Windows they also count against the shared GPU memory of every GPU in use (50-80% of the RAM)
-    size_t ram_free;
-    size_t ram_total;
-    ggml_backend_dev_memory(ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU), &ram_free, &ram_total);
-    const size_t margin   = 4ull*1024*1024*1024;
-    const size_t budget   = ram_total/2 > margin ? ram_total/2 - margin : 0;
-    const size_t rem_free = ram_free > margin ? ram_free - margin : 0;
-    const size_t rem      = std::min(budget > pimpl->pinned_bytes ? budget - pimpl->pinned_bytes : 0, rem_free);
-
-    // each weight is pinned exactly, because a copy that starts in a pinned range must end in it
-    // a copy that starts outside, e.g. of the scales stored next to a weight, stays a pageable copy
-    size_t n_pinned = 0;
-    for (const auto & [ptr, size] : ranges) {
-        if (size > rem - n_pinned || !pin_fn(ptr, size)) {
-            break;
-        }
-        if (n_pinned == 0 && ranges.size() > 1) {
-            LLAMA_LOG_INFO("%s: pinning %.2f MiB of mmap'd weights in place...\n", __func__, std::min(n_bytes, rem)/1024.0/1024.0);
-        }
-        pimpl->pinned.emplace(ptr, unpin_fn);
-        n_pinned += size;
-    }
-    pimpl->pinned_bytes += n_pinned;
-
-    // nothing is logged when nothing is pinned: registration is disabled or failed, or the first weight is over the budget
-    if (n_pinned == n_bytes) {
-        LLAMA_LOG_INFO("%s: pinned %.2f MiB of mmap'd weights in place, -lm mmap does not pin them\n", __func__, n_pinned/1024.0/1024.0);
-    } else if (n_pinned > 0) {
-        LLAMA_LOG_WARN("%s: pinned %.2f of %.2f MiB of mmap'd weights, uploads from the others are slower\n", __func__, n_pinned/1024.0/1024.0, n_bytes/1024.0/1024.0);
-    }
 }
 
 uint64_t llama_model::n_elements() const {
