@@ -482,6 +482,24 @@ static void test_top_k(const test_params & params) {
     printf("backend top-k hybrid sampling test PASSED\n");
 }
 
+static void test_top_k_over_vocab(const test_params & params) {
+    const int seq_id = 0;
+    const int32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(params.model.get()));
+
+    llama_sampler_ptr backend_sampler_chain(llama_sampler_chain_init(llama_sampler_chain_default_params()));
+    llama_sampler_chain_add(backend_sampler_chain.get(), llama_sampler_init_top_k(n_vocab + 1));
+    std::vector<llama_sampler_seq_config> backend_sampler_configs = {{ seq_id, backend_sampler_chain.get() }};
+
+    test_context test_ctx(params, backend_sampler_configs);
+
+    GGML_ASSERT(test_ctx.decode({{seq_id, "Hello"}}));
+
+    const int32_t batch_idx = test_ctx.idx_for_seq(seq_id);
+    GGML_ASSERT(llama_get_sampled_logits_count_ith(test_ctx.ctx.get(), batch_idx) == (uint32_t) n_vocab);
+
+    printf("backend top-k over vocab test PASSED\n");
+}
+
 static void test_temp(const test_params & params) {
     {
         const float temp_0 = 0.8f;
@@ -2075,6 +2093,7 @@ static const backend_test_case BACKEND_TESTS[] = {
     { "test_temp",                   test_temp,                   true },
     { "test_temp_ext",               test_temp_ext,               true },
     { "test_top_k",                  test_top_k,                  true },
+    { "test_top_k_over_vocab",       test_top_k_over_vocab,       true },
     { "test_top_p",                  test_top_p,                  true },
     { "test_min_p",                  test_min_p,                  true },
     { "test_logit_bias",             test_logit_bias,             true },
