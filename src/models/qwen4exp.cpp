@@ -1082,15 +1082,6 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
 
     const auto * mctx_cur = inp->mctx;
 
-    // scale the cache inputs as the dense path does, so a quantized (e.g. FP8) K/V cache round-trips
-    if (ggml_tensor * k_scale = mctx_cur->get_k_scale(il)) {
-        k_cur = ggml_div(ctx0, k_cur, k_scale);
-    }
-
-    if (ggml_tensor * v_scale = mctx_cur->get_v_scale(il)) {
-        v_cur = ggml_div(ctx0, v_cur, v_scale);
-    }
-
     // store to KV cache
     {
         const auto & k_idxs = inp->get_k_idxs();

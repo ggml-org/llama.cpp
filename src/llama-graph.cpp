@@ -3212,6 +3212,10 @@ ggml_tensor * llm_graph_context::build_attn_mha(
                  int   il,
          ggml_tensor * k_scale,
          ggml_tensor * v_scale) const {
+    // a cache type that stores scaled values must always come with its scale, and an unscaled type must not
+    GGML_ASSERT(ggml_needs_scale(k->type) == (k_scale != nullptr));
+    GGML_ASSERT(ggml_needs_scale(v->type) == (v_scale != nullptr));
+
     const bool v_trans = v->nb[1] > v->nb[2];
 
     // split the batch into streams if needed
@@ -3441,7 +3445,8 @@ ggml_tensor * llm_graph_context::build_attn(
         kq_b = ggml_pad(ctx0, kq_b, n_kv_pad, 0, 0, 0);
     }
 
-    ggml_tensor * cur = build_attn_mha(q, k, v, kq_mask, kv_rows, kq_b, nullptr, sinks, v_mla, 0, kq_scale, il);
+    ggml_tensor * cur = build_attn_mha(q, k, v, kq_mask, kv_rows, kq_b, nullptr, sinks, v_mla, 0, kq_scale, il,
+            nullptr, nullptr);
     cb(cur, "kqv_out", il);
 
     if (wo) {
@@ -3491,25 +3496,6 @@ llm_graph_input_attn_kv * llm_graph_context::build_attn_inp_kv() const {
     return (llm_graph_input_attn_kv *) res->add_input(std::move(inp));
 }
 
-static void build_attn_scale_kv_inputs(
-        ggml_context * ctx,
-        const llama_kv_cache_context * mctx,
-        ggml_tensor * & k,
-        ggml_tensor * & v,
-        int32_t il) {
-    if (k) {
-        if (ggml_tensor * scale = mctx->get_k_scale(il)) {
-            k = ggml_div(ctx, k, scale);
-        }
-    }
-
-    if (v) {
-        if (ggml_tensor * scale = mctx->get_v_scale(il)) {
-            v = ggml_div(ctx, v, scale);
-        }
-    }
-}
-
 ggml_tensor * llm_graph_context::build_attn(
         llm_graph_input_attn_kv * inp,
         ggml_tensor * wo,
@@ -3534,8 +3520,6 @@ ggml_tensor * llm_graph_context::build_attn(
     }
 
     const auto * mctx_cur = inp->mctx;
-
-    build_attn_scale_kv_inputs(ctx0, mctx_cur, k_cur, v_cur, il);
 
     // these nodes are added to the graph together so that they are not reordered
     // by doing so, the number of splits in the graph is reduced
@@ -3570,7 +3554,8 @@ ggml_tensor * llm_graph_context::build_attn(
     const auto & kv_rows = inp->self_attn_mask.rows;
 
     ggml_tensor * cur = build_attn_mha(q, k, v, kq_mask, kv_rows, kq_b, nullptr, sinks, v_mla, 0, kq_scale, il,
-            mctx_cur->get_k_scale(il), mctx_cur->get_v_scale(il));
+            cparams.training ? nullptr : mctx_cur->get_k_scale(il),
+            cparams.training ? nullptr : mctx_cur->get_v_scale(il));
     cb(cur, "kqv_out", il);
 
     if (inp->self_v_rot[il]) {
@@ -3651,7 +3636,8 @@ ggml_tensor * llm_graph_context::build_attn(
     ggml_tensor * k = mctx_cur->get_k(ctx0, il);
     ggml_tensor * v = ggml_view_4d(ctx0, k, v_cur->ne[0], k->ne[1], k->ne[2], k->ne[3], k->nb[1], k->nb[2], k->nb[3], 0);
 
-    ggml_tensor * cur = build_attn_mha(q, k, v, kq_mask, kv_rows, kq_b, nullptr, sinks, v_mla, 0, kq_scale, il);
+    ggml_tensor * cur = build_attn_mha(q, k, v, kq_mask, kv_rows, kq_b, nullptr, sinks, v_mla, 0, kq_scale, il,
+            mctx_cur->get_k_scale(il), mctx_cur->get_k_scale(il));
     cb(cur, "kqv_out", il);
 
     if (wo) {
@@ -3764,7 +3750,8 @@ ggml_tensor * llm_graph_context::build_attn(
     const int64_t n_embd_v = v_cur ? v_cur->ne[0] : v_mla->ne[0];
     ggml_tensor * v = ggml_view_4d(ctx0, k, n_embd_v, k->ne[1], k->ne[2], k->ne[3], k->nb[1], k->nb[2], k->nb[3], 0);
 
-    ggml_tensor * cur = build_attn_mha(q, k, v, kq_mask_top_k, nullptr, kq_b, nullptr, sinks, v_mla, top_k->ne[0], kq_scale, il);
+    ggml_tensor * cur = build_attn_mha(q, k, v, kq_mask_top_k, nullptr, kq_b, nullptr, sinks, v_mla, top_k->ne[0], kq_scale, il,
+            mctx_cur->get_k_scale(il), mctx_cur->get_k_scale(il));
     cb(cur, "kqv_out", il);
 
     if (wo) {
@@ -3821,8 +3808,6 @@ static ggml_tensor * build_attn_iswa_impl(
     const auto * mctx_iswa = inp->mctx;
     const auto * mctx_cur = is_swa ? mctx_iswa->get_swa() : mctx_iswa->get_base();
 
-    build_attn_scale_kv_inputs(ctx0, mctx_cur, k_cur, v_cur, il);
-
     // these nodes are added to the graph together so that they are not reordered
     // by doing so, the number of splits in the graph is reduced
     ggml_build_forward_expand(gf, q_cur);
@@ -3861,7 +3846,8 @@ static ggml_tensor * build_attn_iswa_impl(
     ggml_tensor * v = use_kv_cur ? v_cur : mctx_cur->get_v(ctx0, il);
 
     ggml_tensor * cur = gctx.build_attn_mha(q, k, v, kq_mask, kv_rows, bias, bias_idxs, sinks, v_mla, 0, kq_scale, il,
-            mctx_cur->get_k_scale(il), mctx_cur->get_v_scale(il));
+            use_kv_cur ? nullptr : mctx_cur->get_k_scale(il),
+            use_kv_cur ? nullptr : mctx_cur->get_v_scale(il));
     gctx.cb(cur, "kqv_out", il);
 
     if (v_rot) {
@@ -3952,7 +3938,8 @@ ggml_tensor * llm_graph_context::build_attn(
     ggml_tensor * k = mctx_cur->get_k(ctx0, il);
     ggml_tensor * v = ggml_view_4d(ctx0, k, v_cur->ne[0], k->ne[1], k->ne[2], k->ne[3], k->nb[1], k->nb[2], k->nb[3], 0);
 
-    ggml_tensor * cur = build_attn_mha(q, k, v, kq_mask, kv_rows, kq_b, nullptr, sinks, v_mla, 0, kq_scale, il);
+    ggml_tensor * cur = build_attn_mha(q, k, v, kq_mask, kv_rows, kq_b, nullptr, sinks, v_mla, 0, kq_scale, il,
+            mctx_cur->get_k_scale(il), mctx_cur->get_k_scale(il));
     cb(cur, "kqv_out", il);
 
     if (k_rot) {
@@ -4009,7 +3996,8 @@ ggml_tensor * llm_graph_context::build_attn(
     ggml_tensor * k = k_cur;
     ggml_tensor * v = v_cur;
 
-    ggml_tensor * cur = build_attn_mha(q, k, v, kq_mask, kv_rows, kq_b, nullptr, sinks, v_mla, 0, kq_scale, il);
+    ggml_tensor * cur = build_attn_mha(q, k, v, kq_mask, kv_rows, kq_b, nullptr, sinks, v_mla, 0, kq_scale, il,
+            nullptr, nullptr);
     cb(cur, "kqv_out", il);
 
     if (wo) {

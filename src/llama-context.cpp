@@ -4563,7 +4563,7 @@ llama_context * llama_init_from_model(
         return nullptr;
     }
 
-    const bool fp8_cache = params.type_k == GGML_TYPE_F8_E4M3 || params.type_v == GGML_TYPE_F8_E4M3;
+    const bool fp8_cache = ggml_needs_scale(params.type_k) || ggml_needs_scale(params.type_v);
     // Direct cache consumers do not use the shared attention scaling helpers.
     if (fp8_cache && (model->hparams.is_mla() ||
             model->arch == LLM_ARCH_DEEPSEEK32 ||
@@ -4581,9 +4581,20 @@ llama_context * llama_init_from_model(
     }
 
     if (fp8_cache) {
+        uint32_t n_missing_k = 0;
+        uint32_t n_missing_v = 0;
+
         for (uint32_t il = 0; il < model->hparams.n_layer_all; ++il) {
             if (!model->hparams.has_kv(il)) {
                 continue;
+            }
+
+            if (ggml_needs_scale(params.type_k) && !model->layers[il].k_cache_s) {
+                n_missing_k++;
+            }
+
+            if (ggml_needs_scale(params.type_v) && !model->layers[il].v_cache_s) {
+                n_missing_v++;
             }
 
             for (ggml_tensor * scale : { model->layers[il].k_cache_s, model->layers[il].v_cache_s }) {
@@ -4598,6 +4609,16 @@ llama_context * llama_init_from_model(
                     return nullptr;
                 }
             }
+        }
+
+        if (n_missing_k > 0) {
+            LLAMA_LOG_WARN("%s: %u layer(s) use a scaled %s K cache without a calibrated scale; storing K unscaled (clipped)\n",
+                    __func__, n_missing_k, ggml_type_name(params.type_k));
+        }
+
+        if (n_missing_v > 0) {
+            LLAMA_LOG_WARN("%s: %u layer(s) use a scaled %s V cache without a calibrated scale; storing V unscaled (clipped)\n",
+                    __func__, n_missing_v, ggml_type_name(params.type_v));
         }
     }
 

@@ -80,7 +80,8 @@ llama_kv_cache::llama_kv_cache(
     const  layer_reuse_cb & reuse,
     const  layer_share_cb & share,
                const char * name_tag,
-                     bool   is_indexer) :
+                     bool   is_indexer,
+                     bool   use_model_kv_scales) :
     model(model), hparams(hparams), v_trans(v_trans),
     n_seq_max(n_seq_max), n_stream(unified ? 1 : n_seq_max), n_swa(n_swa), is_indexer(is_indexer),
     attn_rot_bufs(no_alloc), swa_type(swa_type), ctxs_bufs(no_alloc),
@@ -114,7 +115,7 @@ llama_kv_cache::llama_kv_cache(
         auto it = ctx_map.find(buft);
         if (it == ctx_map.end()) {
             ggml_init_params params = {
-                /*.mem_size   =*/ size_t(2u*(1 + n_stream)*n_layer*ggml_tensor_overhead()),
+                /*.mem_size   =*/ size_t((2u*(1 + n_stream) + 2)*n_layer*ggml_tensor_overhead()),
                 /*.mem_buffer =*/ NULL,
                 /*.no_alloc   =*/ true,
             };
@@ -161,6 +162,9 @@ llama_kv_cache::llama_kv_cache(
     }
 
     const bool is_mla = hparams.is_mla();
+
+    // unit scales for the layers whose checkpoint has no calibrated cache scale
+    std::vector<ggml_tensor *> unit_scales;
 
     for (uint32_t il = 0; il < n_layer; il++) {
         if (!hparams.has_kv(il)) {
@@ -244,9 +248,24 @@ llama_kv_cache::llama_kv_cache(
             v_stream.push_back(has_v ? ggml_view_2d(ctx, v, n_embd_v_gqa, kv_size, v->nb[1], s*v->nb[2]) : nullptr);
         }
 
+        ggml_tensor * k_scale = use_model_kv_scales ? model.layers[il].k_cache_s : nullptr;
+        ggml_tensor * v_scale = use_model_kv_scales ? model.layers[il].v_cache_s : nullptr;
+
+        if (use_model_kv_scales && has_k && ggml_needs_scale(type_k) && k_scale == nullptr) {
+            k_scale = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1);
+            ggml_format_name(k_scale, "cache_%sk_scale_l%d", name_tag, il);
+            unit_scales.push_back(k_scale);
+        }
+
+        if (use_model_kv_scales && has_v && ggml_needs_scale(type_v) && v_scale == nullptr) {
+            v_scale = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1);
+            ggml_format_name(v_scale, "cache_%sv_scale_l%d", name_tag, il);
+            unit_scales.push_back(v_scale);
+        }
+
         map_layer_ids[il] = layers.size();
 
-        layers.push_back({ il, k, v, model.layers[il].k_cache_s, model.layers[il].v_cache_s, k_stream, v_stream, });
+        layers.push_back({ il, k, v, k_scale, v_scale, k_stream, v_stream, });
     }
 
     if (reuse) {
@@ -278,6 +297,13 @@ llama_kv_cache::llama_kv_cache(
         ggml_backend_buffer_t buf = ctxs_bufs.emplace(std::move(ctx), buft, "kv cache");
 
         LLAMA_LOG_INFO("%s: %10s KV buffer size = %8.2f MiB\n", __func__, ggml_backend_buffer_name(buf), ggml_backend_buffer_get_size(buf)/1024.0/1024.0);
+    }
+
+    if (!no_alloc) {
+        for (ggml_tensor * t : unit_scales) {
+            const float one = 1.0f;
+            ggml_backend_tensor_set(t, &one, 0, sizeof(one));
+        }
     }
 
     {
@@ -1501,6 +1527,11 @@ ggml_tensor * llama_kv_cache::cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggm
 
     ggml_tensor * k = layers[ikv].k;
 
+    // a scaled cache stores x/scale, so the write side divides here and no caller can forget it
+    if (ggml_tensor * scale = get_k_scale(il)) {
+        k_cur = ggml_div(ctx, k_cur, scale);
+    }
+
     const int64_t n_embd_head = k_cur->ne[0];
     const int64_t n_head      = k_cur->ne[1];
     const int64_t n_tokens    = k_cur->ne[2];
@@ -1535,6 +1566,10 @@ ggml_tensor * llama_kv_cache::cpy_v(ggml_context * ctx, ggml_tensor * v_cur, ggm
     const int32_t ikv = map_layer_ids.at(il);
 
     auto * v = layers[ikv].v;
+
+    if (ggml_tensor * scale = get_v_scale(il)) {
+        v_cur = ggml_div(ctx, v_cur, scale);
+    }
 
     const int64_t n_embd_head = v_cur->ne[0];
     const int64_t n_head      = v_cur->ne[1];
