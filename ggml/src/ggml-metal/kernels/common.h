@@ -205,6 +205,7 @@ template <typename T> struct value_type_4;
 template <> struct value_type_4<float>  { typedef float4 type; };
 template <> struct value_type_4<half>   { typedef half4  type; };
 template <> struct value_type_4<int32_t> { typedef int4 type; };
+template <> struct value_type_4<uint8_t> { typedef uchar4 type; };
 #if defined(GGML_METAL_HAS_BF16)
 template <> struct value_type_4<bfloat> { typedef bfloat4 type; };
 #endif
