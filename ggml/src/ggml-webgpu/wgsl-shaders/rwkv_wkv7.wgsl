@@ -12,15 +12,29 @@ struct Params {
     offset_dst: u32,
 };
 
-@group(0) @binding(0) var<storage, read_write> r: array<f32>;
-@group(0) @binding(1) var<storage, read_write> w: array<f32>;
-@group(0) @binding(2) var<storage, read_write> k: array<f32>;
-@group(0) @binding(3) var<storage, read_write> v: array<f32>;
-@group(0) @binding(4) var<storage, read_write> a: array<f32>;
-@group(0) @binding(5) var<storage, read_write> b: array<f32>;
-@group(0) @binding(6) var<storage, read_write> state_in: array<f32>;
-@group(0) @binding(7) var<storage, read_write> dst: array<f32>;
-@group(0) @binding(8) var<uniform> params: Params;
+@group(0) @binding(0) var<storage, read_write> storage_0: array<f32>;
+#if BINDING_COUNT > 1
+@group(0) @binding(1) var<storage, read_write> storage_1: array<f32>;
+#endif
+#if BINDING_COUNT > 2
+@group(0) @binding(2) var<storage, read_write> storage_2: array<f32>;
+#endif
+#if BINDING_COUNT > 3
+@group(0) @binding(3) var<storage, read_write> storage_3: array<f32>;
+#endif
+#if BINDING_COUNT > 4
+@group(0) @binding(4) var<storage, read_write> storage_4: array<f32>;
+#endif
+#if BINDING_COUNT > 5
+@group(0) @binding(5) var<storage, read_write> storage_5: array<f32>;
+#endif
+#if BINDING_COUNT > 6
+@group(0) @binding(6) var<storage, read_write> storage_6: array<f32>;
+#endif
+#if BINDING_COUNT > 7
+@group(0) @binding(7) var<storage, read_write> storage_7: array<f32>;
+#endif
+@group(0) @binding(BINDING_COUNT) var<uniform> params: Params;
 
 const HEAD_VECS = u32(HEAD_SIZE) / 4u;
 var<workgroup> shared_r: array<vec4<f32>, HEAD_VECS>;
@@ -38,7 +52,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
     var state: array<vec4<f32>, HEAD_VECS>;
     for (var i = 0u; i < HEAD_VECS; i++) {
         let j = params.offset_state + row + i * 4u;
-        state[i] = vec4<f32>(state_in[j], state_in[j + 1u], state_in[j + 2u], state_in[j + 3u]);
+        state[i] = vec4<f32>(STATE_BUF[j], STATE_BUF[j + 1u], STATE_BUF[j + 2u], STATE_BUF[j + 3u]);
     }
 
     for (var t = 0u; t < params.n_seq_tokens; t++) {
@@ -50,11 +64,11 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
             let ki = params.offset_k + j;
             let ai = params.offset_a + j;
             let bi = params.offset_b + j;
-            shared_r[lane] = vec4<f32>(r[ri], r[ri + 1u], r[ri + 2u], r[ri + 3u]);
-            shared_w[lane] = vec4<f32>(w[wi], w[wi + 1u], w[wi + 2u], w[wi + 3u]);
-            shared_k[lane] = vec4<f32>(k[ki], k[ki + 1u], k[ki + 2u], k[ki + 3u]);
-            shared_a[lane] = vec4<f32>(a[ai], a[ai + 1u], a[ai + 2u], a[ai + 3u]);
-            shared_b[lane] = vec4<f32>(b[bi], b[bi + 1u], b[bi + 2u], b[bi + 3u]);
+            shared_r[lane] = vec4<f32>(R_BUF[ri], R_BUF[ri + 1u], R_BUF[ri + 2u], R_BUF[ri + 3u]);
+            shared_w[lane] = vec4<f32>(W_BUF[wi], W_BUF[wi + 1u], W_BUF[wi + 2u], W_BUF[wi + 3u]);
+            shared_k[lane] = vec4<f32>(K_BUF[ki], K_BUF[ki + 1u], K_BUF[ki + 2u], K_BUF[ki + 3u]);
+            shared_a[lane] = vec4<f32>(A_BUF[ai], A_BUF[ai + 1u], A_BUF[ai + 2u], A_BUF[ai + 3u]);
+            shared_b[lane] = vec4<f32>(B_BUF[bi], B_BUF[bi + 1u], B_BUF[bi + 2u], B_BUF[bi + 3u]);
         }
         workgroupBarrier();
 
@@ -63,13 +77,13 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
             sa += dot(state[i], shared_a[i]);
         }
 
-        let value = v[params.offset_v + token + lane];
+        let value = V_BUF[params.offset_v + token + lane];
         var out = 0.0;
         for (var i = 0u; i < HEAD_VECS; i++) {
             state[i] = state[i] * shared_w[i] + value * shared_k[i] + sa * shared_b[i];
             out += dot(state[i], shared_r[i]);
         }
-        dst[params.offset_dst + token + lane] = out;
+        DST_BUF[params.offset_dst + token + lane] = out;
         workgroupBarrier();
     }
 
@@ -78,9 +92,9 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
     for (var i = 0u; i < HEAD_VECS; i++) {
         let j = state_dst + i * 4u;
         let value = state[i];
-        dst[j] = value.x;
-        dst[j + 1u] = value.y;
-        dst[j + 2u] = value.z;
-        dst[j + 3u] = value.w;
+        DST_BUF[j] = value.x;
+        DST_BUF[j + 1u] = value.y;
+        DST_BUF[j + 2u] = value.z;
+        DST_BUF[j + 3u] = value.w;
     }
 }
