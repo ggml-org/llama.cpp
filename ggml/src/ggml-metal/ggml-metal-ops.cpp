@@ -4367,12 +4367,17 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
         //   attn + mask:  NSG*4*Q*C
         //   results:      2*NSG*Q*PAD2(ne20, 128)
         //   sparse idx:   NSG*C ints (when use_sparse, or when gathering K/V rows)
+        //   f8_e4m3 lut:  256 halfs (when kv_type == GGML_TYPE_F8_E4M3)
         const int64_t dk_pad = GGML_PAD(ne00, 128);
         const int64_t dv_pad = GGML_PAD(ne20, 128);
 
         auto fa_vec_smem = [&](int64_t nsg, int32_t nqptg) -> size_t {
             const size_t smem_half = (size_t) (dk_pad + 4*ncpsg + 2*dv_pad)*nqptg*nsg;
-            return GGML_PAD(smem_half*sizeof(ggml_fp16_t) + ((use_sparse || has_rows) ? (size_t) nsg*ncpsg*sizeof(int) : 0), 16);
+            return GGML_PAD(
+                smem_half*sizeof(ggml_fp16_t) +
+                ((use_sparse || has_rows) ? (size_t) nsg*ncpsg*sizeof(int) : 0) +
+                (kv_type == GGML_TYPE_F8_E4M3 ? 256*sizeof(ggml_fp16_t) : 0),
+                16);
         };
 
         int64_t nsg = 1;
