@@ -12,6 +12,7 @@ import {
 	SETTINGS_SECTION_TITLES
 } from './settings.constants';
 import { SETTINGS_KEYS } from './settings-keys.constants';
+import { SYSTEM_MESSAGE_PLACEHOLDER } from './ui.constants';
 import Bot from '@lucide/svelte/icons/bot';
 import Box from '@lucide/svelte/icons/box';
 import Code from '@lucide/svelte/icons/code';
@@ -333,7 +334,7 @@ export function settingsAdvancedSections(
 export const SETTINGS_GENERAL_GROUP_TITLES = {
 	DISPLAY: SETTINGS_SECTION_TITLES.DISPLAY,
 	FEATURES: 'Features',
-	SYSTEM_MESSAGE: 'System message'
+	SYSTEM_MESSAGE: SYSTEM_MESSAGE_PLACEHOLDER
 } as const;
 
 /** The texts of the search for settings, in the settings, the phone sheet and the app's search. */

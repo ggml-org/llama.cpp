@@ -8,6 +8,7 @@
 export { warmUpVoiceCapture } from './audio-context.js';
 export { VoiceCapture } from './capture.js';
 export {
+	VOICE_ERROR_MESSAGE,
 	VOICE_LEVELS_INTERVAL_MS,
 	VOICE_LEVELS_LENGTH,
 	VOICE_MICROPHONE_CONSTRAINTS,
