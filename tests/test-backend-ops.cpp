@@ -11320,6 +11320,319 @@ struct test_internal_saxpy : public test_case {
     }
 };
 
+// host memory for the internal ops that read a host address, in a host buffer of a device if there is one, so that the device can read it
+struct test_host_memory {
+    ggml_backend_buffer_ptr buf;
+    std::vector<uint8_t>    vec;
+
+    uint8_t * alloc(size_t size) {
+        for (size_t i = 0; i < ggml_backend_dev_count() && !buf; i++) {
+            ggml_backend_buffer_type_t buft = ggml_backend_dev_host_buffer_type(ggml_backend_dev_get(i));
+            if (buft != nullptr) {
+                buf.reset(ggml_backend_buft_alloc_buffer(buft, size));
+            }
+        }
+        if (buf) {
+            return (uint8_t *) ggml_backend_buffer_get_base(buf.get());
+        }
+        vec.resize(size);
+        return vec.data();
+    }
+};
+
+// GGML_OP_CUSTOM: ggml_internal_cache_fill, rows copied in place from host memory
+struct test_internal_cache_fill : public test_case {
+    const ggml_type              type;
+    const std::array<int64_t, 3> ne;    // of the destination
+    const int                    dim;   // dimension of the rows
+    const int                    n_src; // rows in host memory
+    const int                    n_fill;
+
+    test_host_memory host;
+    uint8_t *        host_data = nullptr;
+
+    std::string vars() override { return VARS_TO_STR5(type, ne, dim, n_src, n_fill); }
+
+    // a backend may copy next to the nodes that follow
+    bool run_whole_graph() override { return true; }
+
+    test_internal_cache_fill(ggml_type type = GGML_TYPE_F32, std::array<int64_t, 3> ne = { 10, 3, 12 }, int dim = 2, int n_src = 20, int n_fill = 8)
+        : type(type), ne(ne), dim(dim), n_src(n_src), n_fill(n_fill) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * dst = ggml_new_tensor_3d(ctx, type, ne[0], ne[1], ne[2]);
+        ggml_set_name(dst, "dst");
+
+        ggml_tensor * fills = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_fill, 2);
+        ggml_set_name(fills, "fills");
+
+        if (host_data == nullptr) {
+            // rows of valid data of the type
+            const int64_t n_per_row = ne[0];
+            const int64_t n_rows    = dst->nb[dim]/dst->nb[1]*n_src;
+            std::vector<float> data(n_per_row*n_rows);
+            std::default_random_engine rng(1234);
+            std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+            for (float & x : data) {
+                x = dist(rng);
+            }
+            host_data = host.alloc(dst->nb[dim]*n_src);
+            if (type == GGML_TYPE_F32) {
+                memcpy(host_data, data.data(), data.size()*sizeof(float));
+            } else {
+                ggml_quantize_chunk(type, data.data(), host_data, 0, n_rows, n_per_row, nullptr);
+            }
+        }
+
+        ggml_tensor * out = ggml_custom_inplace(ctx, dst, &fills, 1, nullptr, 1, const_cast<char *>("ggml_internal_cache_fill"));
+        const int64_t addr = (intptr_t) host_data;
+        memcpy(&out->op_params[GGML_INTERNAL_OP_PARAMS], &addr, sizeof(addr));
+        out->op_params[GGML_INTERNAL_OP_PARAMS + 2] = dim;
+        ggml_set_name(out, "out");
+
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->op != GGML_OP_NONE) {
+                continue;
+            }
+            if (strcmp(t->name, "fills") != 0) {
+                init_tensor_uniform(t);
+                continue;
+            }
+            // distinct rows of the destination, every third entry copies nothing
+            std::default_random_engine rng(n_fill);
+            std::vector<int32_t> rows(ne[dim]);
+            for (size_t i = 0; i < rows.size(); i++) {
+                rows[i] = i;
+            }
+            std::shuffle(rows.begin(), rows.end(), rng);
+            std::vector<int32_t> data(2*n_fill);
+            for (int i = 0; i < n_fill; i++) {
+                data[i]          = rows[i];
+                data[n_fill + i] = i % 3 == 2 ? -1 : (int32_t) (rng() % n_src);
+            }
+            ggml_backend_tensor_set(t, data.data(), 0, ggml_nbytes(t));
+        }
+    }
+};
+
+// GGML_OP_CUSTOM: the MoE expert cache ops as a model uses them, for several rounds on the same caches:
+// ggml_internal_cache_assign, ggml_internal_cache_fill of each bank with its result, ggml_internal_cache_book, then a read of the copied rows
+struct test_internal_cache : public test_case {
+    const int n_expert;
+    const int n_layer;
+    const int n_slots;
+    const int n_used;
+    const int n_tokens;
+    const int n_banks;  // tensors per expert
+    const int n_caches; // each with its own state, used in turn
+
+    static constexpr int n_class   = 8;
+    static constexpr int n_decay   = 16;
+    static constexpr int n_per_row = 6;
+    static constexpr int n_rounds  = 8;
+
+    test_host_memory host;
+    float *          host_data = nullptr;
+
+    std::vector<ggml_tensor *> verify;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "ggml_internal_cache";
+    }
+
+    std::string vars() override { return VARS_TO_STR7(n_expert, n_layer, n_slots, n_used, n_tokens, n_banks, n_caches); }
+
+    bool run_whole_graph() override { return true; }
+
+    // the graph is run again from the state that it left, also as a captured graph
+    bool deterministic(ggml_backend_t backend) override {
+        GGML_UNUSED(backend);
+        return true;
+    }
+
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return verify; }
+
+    test_internal_cache(int n_expert = 16, int n_layer = 2, int n_slots = 12, int n_used = 4, int n_tokens = 1, int n_banks = 1, int n_caches = 1)
+        : n_expert(n_expert), n_layer(n_layer), n_slots(n_slots), n_used(n_used), n_tokens(n_tokens), n_banks(n_banks), n_caches(n_caches) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int n_ids = n_used*n_tokens;
+        const int n_log = std::min(n_ids, n_expert);
+
+        // no sentinels: the context holds a limited number of tensors
+        struct cache {
+            ggml_tensor * map;
+            ggml_tensor * lru;
+            ggml_tensor * crf;
+            ggml_tensor * last_use;
+            ggml_tensor * clock;
+            std::vector<ggml_tensor *> banks;
+        };
+        std::vector<cache> caches(n_caches);
+        for (cache & c : caches) {
+            c.map      = ::ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_expert, n_layer);
+            c.lru      = ::ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 4*n_slots + 2*n_class + 4 + 2*n_log);
+            c.crf      = ::ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_expert, n_layer);
+            c.last_use = ::ggml_new_tensor_2d(ctx, GGML_TYPE_I64, n_expert, n_layer);
+            c.clock    = ::ggml_new_tensor_1d(ctx, GGML_TYPE_I64, n_layer + 2);
+            ggml_set_name(c.map,      "map");
+            ggml_set_name(c.lru,      "lru");
+            ggml_set_name(c.crf,      "crf");
+            ggml_set_name(c.last_use, "last_use");
+            ggml_set_name(c.clock,    "clock");
+            for (int b = 0; b < n_banks; b++) {
+                c.banks.push_back(::ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_per_row, n_slots));
+                ggml_set_name(c.banks.back(), "bank");
+            }
+        }
+        ggml_tensor * decay = ::ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_decay + n_class);
+        ggml_set_name(decay, "decay");
+
+        // each expert of each layer, bank and cache has its own row
+        const size_t n_host = n_layer*n_expert*n_per_row;
+        if (host_data == nullptr) {
+            host_data = (float *) host.alloc(n_caches*n_banks*n_host*sizeof(float));
+            for (size_t i = 0; i < n_caches*n_banks*n_host; i++) {
+                host_data[i] = (float) i;
+            }
+        }
+
+        verify.clear();
+        ggml_tensor * sum = nullptr;
+        for (int r = 0; r < n_rounds; r++) {
+            cache & c = caches[r % n_caches];
+            const int il = (r / n_caches) % n_layer;
+
+            ggml_tensor * ids = ::ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_used, n_tokens);
+            ggml_format_name(ids, "ids_%d", r);
+
+            // the assign takes the lists from the last book op of the cache, so the two are computed in order
+            ggml_tensor * args[] = { ids, c.map, c.lru, c.crf, c.last_use, c.clock, decay };
+            ggml_tensor * slots = ggml_custom_4d(ctx, GGML_TYPE_I32, n_ids, 4, 1, 1, args, 7, nullptr, 1, const_cast<char *>("ggml_internal_cache_assign"));
+            slots->op_params[GGML_INTERNAL_OP_PARAMS + 0] = il;
+            slots->op_params[GGML_INTERNAL_OP_PARAMS + 1] = n_slots;
+            slots->op_params[GGML_INTERNAL_OP_PARAMS + 2] = n_class;
+            verify.push_back(slots);
+
+            // all the copies of a round, then the book op, then the read: as many ops as possible run next to each other
+            for (int b = 0; b < n_banks; b++) {
+                c.banks[b] = ggml_custom_inplace(ctx, c.banks[b], &slots, 1, nullptr, 1, const_cast<char *>("ggml_internal_cache_fill"));
+                const int64_t addr = (intptr_t) (host_data + (((r % n_caches)*n_banks + b)*n_layer + il)*n_expert*n_per_row);
+                memcpy(&c.banks[b]->op_params[GGML_INTERNAL_OP_PARAMS], &addr, sizeof(addr));
+                c.banks[b]->op_params[GGML_INTERNAL_OP_PARAMS + 2] = 1;
+                if (gf) {
+                    ggml_build_forward_expand(gf, c.banks[b]);
+                }
+            }
+
+            ggml_tensor * book_args[] = { slots, c.crf, c.last_use, c.clock, decay };
+            c.lru = ggml_custom_inplace(ctx, c.lru, book_args, 5, nullptr, 1, const_cast<char *>("ggml_internal_cache_book"));
+            c.lru->op_params[GGML_INTERNAL_OP_PARAMS + 0] = il;
+            c.lru->op_params[GGML_INTERNAL_OP_PARAMS + 1] = n_slots;
+            c.lru->op_params[GGML_INTERNAL_OP_PARAMS + 2] = n_class;
+            if (gf) {
+                ggml_build_forward_expand(gf, c.lru);
+            }
+
+            // the rows of the selected experts, every other round through a view of the copy
+            ggml_tensor * bank = c.banks[r % n_banks];
+            if (r % 2 == 1) {
+                bank = ggml_view_2d(ctx, bank, n_per_row, n_slots, bank->nb[1], 0);
+            }
+            ggml_tensor * rows = ggml_get_rows(ctx, bank, ggml_view_1d(ctx, slots, n_ids, 0));
+            sum = sum ? ggml_add(ctx, sum, rows) : rows;
+            if (gf) {
+                ggml_build_forward_expand(gf, sum);
+            }
+        }
+
+        // the state and the banks at the end
+        ggml_tensor * out = sum;
+        for (cache & c : caches) {
+            verify.push_back(c.lru);
+            verify.push_back(ggml_scale(ctx, c.crf, 1.0f));
+            if (gf) {
+                ggml_build_forward_expand(gf, verify.back());
+            }
+            for (ggml_tensor * bank : c.banks) {
+                out = ggml_concat(ctx, out, bank, 1);
+            }
+        }
+        ggml_set_name(out, "out");
+        verify.push_back(out);
+
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        std::default_random_engine rng(n_expert + n_slots + n_used*n_tokens);
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->op != GGML_OP_NONE) {
+                continue;
+            }
+            const std::string name = t->name;
+            if (name == "map") {
+                set_tensor(t, std::vector<int32_t>(ggml_nelements(t), -1));
+            } else if (name == "lru") {
+                // all the slots are empty, in the list of class 0
+                std::vector<int32_t> data(ggml_nelements(t), -1);
+                for (int s = 0; s < n_slots; s++) {
+                    data[1*n_slots + s] = s - 1;
+                    data[2*n_slots + s] = s + 1 < n_slots ? s + 1 : -1;
+                    data[3*n_slots + s] = 0;
+                }
+                data[4*n_slots]           = 0;
+                data[4*n_slots + n_class] = n_slots - 1;
+                std::fill(data.begin() + 4*n_slots + 2*n_class, data.end(), 0);
+                set_tensor(t, data);
+            } else if (name == "crf") {
+                set_tensor(t, std::vector<float>(ggml_nelements(t), 0.0f));
+            } else if (name == "last_use") {
+                set_tensor(t, std::vector<int64_t>(ggml_nelements(t), -1));
+            } else if (name == "clock") {
+                set_tensor(t, std::vector<int64_t>(ggml_nelements(t), 0));
+            } else if (name == "decay") {
+                // half-life of 4 tokens, class = floor(log2(CRF))
+                std::vector<float> data(ggml_nelements(t));
+                for (int d = 0; d < n_decay; d++) {
+                    data[d] = std::exp2(-d/4.0f);
+                }
+                for (int c = 0; c < n_class; c++) {
+                    data[n_decay + c] = c == 0 ? 0.0f : std::ldexp(1.0f, c);
+                }
+                set_tensor(t, data);
+            } else if (name.rfind("ids_", 0) == 0) {
+                // distinct experts per token, the low experts are selected more often
+                std::vector<int32_t> data;
+                for (int it = 0; it < n_tokens; it++) {
+                    std::vector<int32_t> token;
+                    while ((int) token.size() < n_used) {
+                        const int32_t e = std::min(rng() % n_expert, rng() % n_expert);
+                        if (std::find(token.begin(), token.end(), e) == token.end()) {
+                            token.push_back(e);
+                        }
+                    }
+                    data.insert(data.end(), token.begin(), token.end());
+                }
+                set_tensor(t, data);
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+
+    template <typename T>
+    static void set_tensor(ggml_tensor * t, const std::vector<T> & data) {
+        GGML_ASSERT(data.size()*sizeof(T) == ggml_nbytes(t));
+        ggml_backend_tensor_set(t, data.data(), 0, ggml_nbytes(t));
+    }
+};
+
 // GGML_OP_SOLVE_TRI
 struct test_solve_tri : public test_case {
     const ggml_type              type;
@@ -15265,6 +15578,22 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 
     test_cases.emplace_back(new test_internal_saxpy());
     test_cases.emplace_back(new test_internal_saxpy({ 1000, 3, 1, 1 }, -0.5f));
+
+    test_cases.emplace_back(new test_internal_cache_fill());
+    test_cases.emplace_back(new test_internal_cache_fill(GGML_TYPE_F32,  { 7, 10, 1 }, 1, 5, 4));
+    test_cases.emplace_back(new test_internal_cache_fill(GGML_TYPE_F32,  { 3, 5, 9 }, 2, 16, 9));
+    test_cases.emplace_back(new test_internal_cache_fill(GGML_TYPE_Q4_0, { 64, 6, 9 }, 2, 16, 6));
+    test_cases.emplace_back(new test_internal_cache_fill(GGML_TYPE_Q8_0, { 32, 3, 9 }, 2, 16, 6));
+
+    test_cases.emplace_back(new test_internal_cache());
+    test_cases.emplace_back(new test_internal_cache(16, 2, 12, 4, 3));
+    test_cases.emplace_back(new test_internal_cache(64, 3, 24, 8, 1, 3));
+    test_cases.emplace_back(new test_internal_cache(64, 1, 40, 8, 4, 2));
+    test_cases.emplace_back(new test_internal_cache(300, 1, 16, 8, 2));
+    test_cases.emplace_back(new test_internal_cache(300, 1, 70, 8, 8, 3));
+    test_cases.emplace_back(new test_internal_cache(8, 2, 8, 4, 4)); // more ids than slots
+    test_cases.emplace_back(new test_internal_cache(16, 2, 12, 4, 2, 1, 2));
+    test_cases.emplace_back(new test_internal_cache(64, 2, 24, 8, 1, 3, 2));
 
     test_cases.emplace_back(new test_sleep(0));
     test_cases.emplace_back(new test_sleep(10, GGML_TYPE_F16, { 128, 4, 2, 2 }));
