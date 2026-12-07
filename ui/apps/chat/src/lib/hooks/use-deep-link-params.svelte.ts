@@ -2,6 +2,7 @@ import { URL_PARAMS } from '#lib/constants/index.ts';
 import { modelsStore, serverStore } from '#lib/stores/index.ts';
 import { goto } from '#lib/utils/navigation.ts';
 import { page } from '$app/state';
+import { SvelteURL } from 'svelte/reactivity';
 
 /** The value of `?load=` that starts loading the picked model in router mode. */
 const LOAD_PARAM_ENABLED = 'true';
@@ -23,7 +24,7 @@ export function useDeepLinkParams(onQuery: (query: string) => Promise<void>) {
 	const availableModelNames = $derived(modelsStore.models.map((m) => m.model));
 
 	function clearUrlParams() {
-		const url = new URL(page.url.href);
+		const url = new SvelteURL(page.url.href);
 
 		url.searchParams.delete(URL_PARAMS.QUERY);
 		url.searchParams.delete(URL_PARAMS.MODEL);
@@ -79,10 +80,10 @@ export function useDeepLinkParams(onQuery: (query: string) => Promise<void>) {
 		get availableModelNames() {
 			return availableModelNames;
 		},
+		handle,
 		get hasParams() {
 			return queryParam !== null || modelParam !== null;
 		},
-		handle,
 		get requestedModelName() {
 			return requestedModelName;
 		},

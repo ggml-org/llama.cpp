@@ -1,6 +1,6 @@
-import { settingsSearchSections, type SettingsFieldGroup } from '#lib/constants/index.ts';
-import { deviceStore, serverStore, toolsStore } from '#lib/stores/index.ts';
+import { type SettingsFieldGroup, settingsSearchSections } from '#lib/constants/index.ts';
 import { agenticMode } from '#lib/stores/agentic-mode.svelte.ts';
+import { deviceStore, serverStore, toolsStore } from '#lib/stores/index.ts';
 import { isSettingShownOn, searchSettingsSections } from '#lib/utils/index.ts';
 
 /**
@@ -15,7 +15,6 @@ export function useSettingsForm(mcpServersShown: () => boolean) {
 
 	// the API key's field shows but for a server known to answer without one
 	const apiKeyRequired = $derived(serverStore.asksForApiKey !== false);
-
 	const searchResults = $derived(
 		searchSettingsSections(
 			settingsSearchSections({

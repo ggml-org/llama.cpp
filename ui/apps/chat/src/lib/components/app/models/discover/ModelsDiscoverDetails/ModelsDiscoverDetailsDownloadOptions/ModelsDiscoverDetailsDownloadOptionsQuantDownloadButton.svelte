@@ -3,6 +3,7 @@
 	import { ModelQuantChip as ModelQuantChipView } from '@ggml-org/llama-ui/models';
 	import { modelsStore } from '#lib/stores/index.ts';
 	import type { ModelQuantChip } from '#lib/types/index.ts';
+	import type { ComponentProps } from 'svelte';
 
 	interface Props {
 		/** The main quant chip: its file, its download state and its joined drafts. */
@@ -17,7 +18,7 @@
 
 	let entry = $derived(file.state);
 
-	let state = $derived(
+	let state = $derived<NonNullable<ComponentProps<typeof ModelQuantChipView>['state']>>(
 		entry.isDownloaded
 			? 'downloaded'
 			: entry.isDownloading
@@ -33,9 +34,9 @@
 		file.companion
 			? {
 					kind: file.companion.kind,
+					onDisk: file.companion.onDisk,
 					quant: file.companion.quant ?? undefined,
-					sizeBytes: file.companion.size,
-					onDisk: file.companion.onDisk
+					sizeBytes: file.companion.size
 				}
 			: null
 	);

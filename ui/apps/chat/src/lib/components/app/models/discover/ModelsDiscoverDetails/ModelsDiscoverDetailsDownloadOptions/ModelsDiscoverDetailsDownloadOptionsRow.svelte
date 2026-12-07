@@ -60,7 +60,11 @@
 
 <ModelQuantRow {bitDepth} memGb={totalMemGb}>
 	{#each files as file (file.path)}
-		<ModelsDiscoverDetailsDownloadOptionsQuantDownloadButton {file} {onRequestCancel} {onRequestDelete} />
+		<ModelsDiscoverDetailsDownloadOptionsQuantDownloadButton
+			{file}
+			{onRequestCancel}
+			{onRequestDelete}
+		/>
 	{/each}
 
 	{#each missingDrafts as draft (draft.repoWithTag + ':' + draft.companion.kind)}

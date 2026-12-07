@@ -82,7 +82,6 @@
 		}
 	);
 
-
 	// the sheet's own pickers keep it open while the native picker is up; it closes once files arrive
 	const canPickFiles = $derived(!!chatFormActions.onFilesSelect);
 	// the camera only makes sense for a model that can see what it gives

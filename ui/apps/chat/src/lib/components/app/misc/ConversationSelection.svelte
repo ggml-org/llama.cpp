@@ -4,7 +4,10 @@
 	import { Checkbox } from '@ggml-org/llama-ui/ui/checkbox';
 	import { ScrollArea } from '@ggml-org/llama-ui/ui/scroll-area';
 	import { UI_DATA_ATTRS } from '#lib/constants/index.ts';
-	import { conversationLabel, useConversationSearch } from '#lib/hooks/use-conversation-search.svelte.ts';
+	import {
+		conversationLabel,
+		useConversationSearch
+	} from '#lib/hooks/use-conversation-search.svelte.ts';
 	import { useMarqueeSelection } from '#lib/hooks/use-marquee-selection.svelte.ts';
 	import { SvelteSet } from 'svelte/reactivity';
 

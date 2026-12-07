@@ -1,6 +1,6 @@
 <script lang="ts">
-	import { InputWithSuggestions } from '#lib/components/app/index.ts';
 	import { Button } from '@ggml-org/llama-ui/ui/button';
+	import { InputWithSuggestions } from '#lib/components/app/index.ts';
 	import type { MCPPromptInfo } from '#lib/types/index.ts';
 
 	interface Props {
@@ -44,11 +44,11 @@
 			autocompleteIndex={activeAutocomplete === arg.name ? autocompleteIndex : 0}
 			isAutocompleteActive={activeAutocomplete === arg.name}
 			isLoadingSuggestions={loadingSuggestions[arg.name] ?? false}
+			name={arg.name}
 			onBlur={() => onArgBlur(arg.name)}
 			onFocus={() => onArgFocus(arg.name)}
 			onInput={(value) => onArgInput(arg.name, value)}
 			onKeydown={(e) => onArgKeydown(e, arg.name)}
-			name={arg.name}
 			onSelectSuggestion={(value) => onSelectSuggestion(arg.name, value)}
 			placeholder={arg.description || arg.name}
 			required={arg.required}

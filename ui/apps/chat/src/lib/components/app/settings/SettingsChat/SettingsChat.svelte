@@ -395,7 +395,11 @@
 </div>
 
 {#snippet search()}
-	<SearchInput bind:value={form.searchQuery} placeholder={SETTINGS_SEARCH_TEXT.PLACEHOLDER} size="sm" />
+	<SearchInput
+		bind:value={form.searchQuery}
+		placeholder={SETTINGS_SEARCH_TEXT.PLACEHOLDER}
+		size="sm"
+	/>
 {/snippet}
 
 {#snippet searchResultsContent()}

@@ -121,9 +121,7 @@
 		settingsAdvancedSections(agenticMode.enabled, toolsStore.isAvailable)
 			.map((entry) => ({
 				...entry,
-				groups: entry.groups
-					.map(form.shownOnThisDevice)
-					.filter((group) => group.fields.length > 0)
+				groups: entry.groups.map(form.shownOnThisDevice).filter((group) => group.fields.length > 0)
 			}))
 			.filter((entry) => entry.hasOwnPage || entry.groups.length > 0)
 	);

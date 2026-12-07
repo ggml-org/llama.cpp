@@ -4,7 +4,10 @@
 	import { ScrollArea } from '@ggml-org/llama-ui/ui/scroll-area';
 	import { MessageSquarePlus } from '@lucide/svelte';
 	import { UI_DATA_ATTRS } from '#lib/constants/index.ts';
-	import { conversationLabel, useConversationSearch } from '#lib/hooks/use-conversation-search.svelte.ts';
+	import {
+		conversationLabel,
+		useConversationSearch
+	} from '#lib/hooks/use-conversation-search.svelte.ts';
 
 	interface Props {
 		conversations: DatabaseConversation[];
