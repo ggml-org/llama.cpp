@@ -276,6 +276,7 @@ TEXT_MODEL_MAP: dict[str, str] = {
     "Plamo2ForCausalLM": "plamo",
     "Plamo3ForCausalLM": "plamo",
     "PlamoForCausalLM": "plamo",
+    "QuarkForCausalLM": "quark",
     "QWenLMHeadModel": "qwen",
     "Qwen2AudioForConditionalGeneration": "qwen",
     "Qwen2ForCausalLM": "qwen",
