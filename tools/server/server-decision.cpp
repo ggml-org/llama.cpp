@@ -40,6 +40,8 @@ static const std::string D1_ASSISTANT = "<|im_end|>\n<|im_start|>assistant\n";
 static const size_t D1_MAX_VALUES = 128;
 // lfm3-d1: a boxes question reads this many instances at most (d1 box.py INSTANCES, prompt 1)
 static const size_t D1_BOX_INSTANCES = 16;
+// lfm3-d1: the calibration tables of the typed answers (d1 calibration.json)
+static const char * const D1_CALIBRATION_TABLES[] = { "found:text", "found:number", "found:date", "found:box", "box", "estimate", "multiple", "found:boxes", "boxes" };
 
 // python bool() of a JSON value
 static bool decision_is_truthy(const json & val) {
@@ -184,25 +186,14 @@ void server_decision_context::init(const llama_model * model) {
         bias[level] = std::strtof(val, nullptr);
     }
 
-    // "<name>" -> "raw calibrated raw calibrated ..."
-    const std::string prefix_calib = prefix + "calibration.";
-    for (int32_t i = 0; i < llama_model_meta_count(model); i++) {
-        char key[256];
-        if (llama_model_meta_key_by_index(model, i, key, sizeof(key)) < 0 || !string_starts_with(key, prefix_calib)) {
-            continue;
+    // lfm3-d1: "<name>" -> [raw, calibrated, raw, calibrated, ...]
+    for (const char * name : D1_CALIBRATION_TABLES) {
+        const std::vector<float> values = llama_model_decision_calibration(model, name);
+        if (values.size() % 2 != 0) {
+            throw std::runtime_error(string_format("invalid decision calibration: %s", name));
         }
-        std::string val(llama_model_meta_val_str_by_index(model, i, nullptr, 0) + 1, '\0');
-        llama_model_meta_val_str_by_index(model, i, val.data(), val.size());
-        std::vector<double> values;
-        for (const auto & item : string_split<std::string>(val.c_str(), ' ')) {
-            values.push_back(std::strtod(item.c_str(), nullptr));
-        }
-        auto & knots = calibration[key + prefix_calib.size()];
-        for (size_t j = 0; j + 1 < values.size(); j += 2) {
-            knots.emplace_back(values[j], values[j + 1]);
-        }
-        if (values.size() % 2 != 0 || knots.empty()) {
-            throw std::runtime_error(string_format("invalid decision calibration: %s", key));
+        for (size_t j = 0; j < values.size(); j += 2) {
+            calibration[name].emplace_back(values[j], values[j + 1]);
         }
     }
 

@@ -1558,9 +1558,7 @@ class GGUFWriter:
             self.add_float32(Keys.Decision.SCORE_BIAS.format(arch=self.arch, n=len(values), i=i), value)
 
     def add_decision_calibration(self, name: str, knots: Sequence[Sequence[float]]) -> None:
-        # text: libllama does not keep the float arrays of the metadata
-        values = " ".join(repr(float(v)) for knot in knots for v in knot)
-        self.add_string(Keys.Decision.CALIBRATION.format(arch=self.arch, name=name), values)
+        self.add_array(Keys.Decision.CALIBRATION.format(arch=self.arch, name=name), [float(v) for knot in knots for v in knot])
 
     # for vision models
 
