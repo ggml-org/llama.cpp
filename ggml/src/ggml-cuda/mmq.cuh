@@ -1019,7 +1019,7 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
 // Output tile index t -> tile indices it, wt, zt, jt.
 enum mmq_iter_order {
     MMQ_ITER_ORDER_IWZJ = 0,
-    MMQ_ITER_ORDER_JIWZ = 1
+    MMQ_ITER_ORDER_JIWZ = 1,
 };
 
 template <mmq_iter_order iter_order>
@@ -1030,7 +1030,8 @@ static __device__ __forceinline__ void mmq_get_tile_indices(
         tmp2 = fast_div_modulo(t, ntizw);
         jt   = tmp2.x;
         tmp2 = fast_div_modulo(tmp2.y, nchannels_y);
-    } else if (iter_order == MMQ_ITER_ORDER_IWZJ) {
+    } else {
+        static_assert(iter_order == MMQ_ITER_ORDER_IWZJ, "unsupported iteration order");
         tmp2 = fast_div_modulo(t, ntj);
         jt   = tmp2.y;
         tmp2 = fast_div_modulo(tmp2.x, nchannels_y);
@@ -1408,8 +1409,15 @@ static __global__ void mul_mat_q_stream_k_fixup(
         return;
     }
 
+    // Only GB10 with J == 128 selects the tile order at runtime.
+#if __CUDA_ARCH__ == GGML_CUDA_CC_GB10
+    constexpr bool jiwz_available = J == 128;
+#else
+    constexpr bool jiwz_available = false;
+#endif // __CUDA_ARCH__ == GGML_CUDA_CC_GB10
+
     int it, wt, zt, jt;
-    if (ntizw.z != 0) {
+    if (jiwz_available && ntizw.z != 0) {
         mmq_get_tile_indices<MMQ_ITER_ORDER_JIWZ>(fastdiv(kbc0, blocks_per_ne00), ntj, nchannels_y, nsamples_y, ntizw, it, wt, zt, jt);
     } else {
         mmq_get_tile_indices<MMQ_ITER_ORDER_IWZJ>(fastdiv(kbc0, blocks_per_ne00), ntj, nchannels_y, nsamples_y, ntizw, it, wt, zt, jt);
@@ -1585,7 +1593,7 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
     // If a block works on several tiles, the column tiles go outermost.
     // Then the blocks that work on the same rows of x run at the same time and share x in L2.
     // This only helped on GB10. Only the widest tiles get this kernel variant, to limit the compile time.
-    const bool use_jiwz = J == 128 && GGML_CUDA_CC_IS_NVIDIA(cc) && ggml_cuda_highest_compiled_arch(cc) == GGML_CUDA_CC_GB10 &&
+    const bool use_jiwz = J == 128 && cc == GGML_CUDA_CC_GB10 && ggml_cuda_highest_compiled_arch(cc) == GGML_CUDA_CC_GB10 &&
         args.ids_dst == nullptr && ntiles_dst > nblocks_stream_k;
     const mmq_iter_order iter_order = use_jiwz ? MMQ_ITER_ORDER_JIWZ : MMQ_ITER_ORDER_IWZJ;
     const uint3 ntizw_fd = (iter_order == MMQ_ITER_ORDER_JIWZ) ? init_fastdiv_values(nti*ntzw) : make_uint3(0, 0, 0);
