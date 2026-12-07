@@ -199,7 +199,9 @@
 			'focus:bg-accent',
 			// the row stays lit while its menu is open, as the sidebar's rows do
 			contextMenuOpen && !isSelected && !isHighlighted && 'bg-accent/50',
-			isLoaded ? 'text-popover-foreground' : 'text-muted-foreground'
+			isLoaded ? 'text-popover-foreground' : 'text-muted-foreground',
+			// a file the server is not loading waits in dim, the loaded one keeps the row's light
+			!standalone && !isLoaded && 'opacity-60'
 		]}
 		onclick={() => onSelect(option.id)}
 		onkeydown={onKeyDown}
