@@ -126,6 +126,45 @@ static server_role_type server_role_detect(const common_params & params, server_
     return has_model ? SERVER_ROLE_INSTANCE : SERVER_ROLE_ROUTER;
 }
 
+static bool server_is_loopback_only(const common_params & params) {
+    return std::all_of(params.hostnames.begin(), params.hostnames.end(), [](const std::string & h) {
+        return string_ends_with(h, ".sock") || h == "localhost" || h == "::1" || h == "[::1]" || string_starts_with(h, "127.");
+    });
+}
+
+// with no MCP servers given, run those of the user-level mcp.json beside config.ini, if there is one;
+// not in a router's child, whose MCP servers the router runs
+static void server_apply_user_mcp_config(common_params & params, server_role & role) {
+    if (role.is_managed_by_router() || !params.mcp_servers_config.empty() || !params.mcp_servers_json.empty()) {
+        return;
+    }
+
+    std::filesystem::path path;
+    try {
+        path = fs_get_config_directory() / "mcp.json";
+    } catch (const std::exception & e) {
+        SRV_DBG("cannot read the user-level MCP config, skipping: %s\n", e.what());
+        return;
+    }
+
+    std::error_code ec;
+    if (!std::filesystem::exists(path, ec)) {
+        return;
+    }
+
+    // a file found on disk must not stop a server that runs without one: skip it where tools need an API key
+    if (!server_is_loopback_only(params) && params.api_keys.empty() && !params.server_tools_allow_unauth) {
+        SRV_WRN("not using %s: MCP servers on a non-loopback address need --api-key or --allow-unauthenticated-tools\n", path.string().c_str());
+        return;
+    }
+
+    SRV_INF("using MCP servers config: %s\n", path.string().c_str());
+    params.mcp_servers_config = path.string();
+    if (!params.cors_origins_explicit) {
+        params.cors_origins = "localhost";
+    }
+}
+
 // adjust the params for the role; returns false on a configuration error
 static bool server_prepare_params(common_params & params, server_role_type role_type) {
     if (role_type != SERVER_ROLE_ROUTER) {
@@ -273,9 +312,7 @@ static bool server_setup_features(
 
     // tools can run shell commands: do not expose them to the network without auth
     const bool tools_enabled = !params.server_tools.empty() || !params.mcp_servers_config.empty() || !params.mcp_servers_json.empty() || params.ui_mcp_proxy;
-    const bool loopback_only = std::all_of(params.hostnames.begin(), params.hostnames.end(), [](const std::string & h) {
-        return string_ends_with(h, ".sock") || h == "localhost" || h == "::1" || h == "[::1]" || string_starts_with(h, "127.");
-    });
+    const bool loopback_only = server_is_loopback_only(params);
     if (tools_enabled && !loopback_only && params.api_keys.empty() && !params.server_tools_allow_unauth) {
         SRV_ERR("%s", "security: server tools, MCP servers or MCP proxy are enabled on a non-loopback address without an API key\n");
         SRV_ERR("%s", "set --api-key, bind to 127.0.0.1, or pass --allow-unauthenticated-tools on a trusted network\n");
@@ -916,6 +953,8 @@ static int server_run(common_params & params, int argc, char ** argv, server_rol
     // only an instance loads a model; the others must not touch the GPU, so skip the
     // device enumeration for them and the CUDA primary context stays uncreated
     common_params_print_info(params, role_type == SERVER_ROLE_INSTANCE);
+
+    server_apply_user_mcp_config(params, role);
 
     if (!server_prepare_params(params, role_type)) {
         return 1;
