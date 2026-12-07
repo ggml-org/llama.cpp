@@ -14,6 +14,8 @@ vi.mock('#lib/utils/cap-img-size.ts', () => ({
 	capImageDataUrlSize: (url: string) => capImage(url)
 }));
 
+import { isContextOverflowError } from '@ggml-org/llama-harness';
+import { COMPACTION } from '#lib/constants/index.ts';
 import {
 	BuiltInTool,
 	ContentPartType,
@@ -38,6 +40,13 @@ const IMAGE_DATA_URI = 'data:image/png;base64,AAAA';
 
 type StreamOptions = {
 	onChunk?: (chunk: string) => void;
+	onComplete?: (
+		content: string,
+		reasoning?: string,
+		timings?: ChatMessageTimings,
+		toolCalls?: string,
+		finishReason?: string
+	) => void;
 	onReasoningChunk?: (chunk: string) => void;
 	onTimings?: (timings?: ChatMessageTimings) => void;
 	onToolCallChunk?: (serialized: string) => void;
@@ -427,6 +436,77 @@ describe('agentic flow', () => {
 			undefined
 		]);
 		expect(agenticStore.getLastError(CONV_ID)?.message).toBe('HTTP 500');
+	});
+
+	it('sends the messages the chat prepared before a later step', async () => {
+		mockTools(ToolSource.BROWSER, BuiltInTool.BROWSER_GET_DATETIME);
+
+		const timings = { predicted_ms: 10, predicted_n: 4, prompt_ms: 20, prompt_n: 8 };
+		const summary: ApiChatMessageData[] = [{ content: 'summary', role: MessageRole.USER }];
+		const requests = mockTurns(
+			(options) => {
+				options.onToolCallChunk?.(toolCalls(BuiltInTool.BROWSER_GET_DATETIME));
+				options.onTimings?.(timings);
+			},
+			(options) => options.onChunk?.('done')
+		);
+		const { callbacks } = recorder();
+		const seen: unknown[] = [];
+
+		callbacks.prepareTurn = async (lastTimings) => {
+			seen.push(lastTimings);
+
+			return lastTimings && summary;
+		};
+
+		expect(await runFlow(callbacks)).toEqual({ handled: true });
+		expect(seen).toEqual([undefined, expect.objectContaining(timings)]);
+		expect(requests[0]).toEqual(USER_MESSAGES);
+		expect(requests[1]).toEqual(summary);
+	});
+
+	it('reports a response cut off at the end of the context as an overflow', async () => {
+		const contextTotal = 16;
+
+		mockTools(ToolSource.BROWSER, BuiltInTool.BROWSER_GET_DATETIME);
+		vi.spyOn(modelsStore, 'contextSizeOf').mockReturnValue(contextTotal);
+		mockTurns((options) => {
+			options.onChunk?.('par');
+			options.onComplete?.(
+				'par',
+				undefined,
+				{ predicted_n: contextTotal / 2 - 1, prompt_n: contextTotal / 2 },
+				toolCalls(BuiltInTool.BROWSER_GET_DATETIME),
+				'length'
+			);
+		});
+
+		const { callbacks, named } = recorder();
+		const result = await runFlow(callbacks);
+
+		expect(isContextOverflowError(result.error)).toBe(true);
+		expect(named('createToolResultMessage')).toEqual([]);
+	});
+
+	it('reports a tool call the output limit cut short', async () => {
+		mockTools(ToolSource.BROWSER, BuiltInTool.BROWSER_GET_DATETIME);
+		vi.spyOn(modelsStore, 'contextSizeOf').mockReturnValue(null);
+		mockTurns((options) => {
+			options.onToolCallChunk?.(toolCalls(BuiltInTool.BROWSER_GET_DATETIME));
+			options.onComplete?.(
+				'',
+				undefined,
+				undefined,
+				toolCalls(BuiltInTool.BROWSER_GET_DATETIME),
+				COMPACTION.FINISH_CUT
+			);
+		});
+
+		const { callbacks, named } = recorder();
+		const result = await runFlow(callbacks);
+
+		expect(result.error?.message).toBe(COMPACTION.TOOL_CALL_CUT_ERROR);
+		expect(named('createToolResultMessage')).toEqual([]);
 	});
 
 	it('stops without a tool result when the user aborts during a tool call', async () => {
