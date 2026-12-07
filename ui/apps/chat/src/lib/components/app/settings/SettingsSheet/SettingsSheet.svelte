@@ -42,12 +42,12 @@
 		SETTINGS_SHEET_THEMES,
 		settingsAdvancedSections,
 		settingsChatSections,
-		settingsSearchSections,
 		SHEET_FULL_HEIGHT_CLASS
 	} from '#lib/constants/index.ts';
 	import { SettingsSheetPage } from '#lib/enums/index.ts';
 	import { SettingsFieldType } from '#lib/enums/settings.enums.ts';
 	import { ColorMode } from '#lib/enums/ui.enums.ts';
+	import { useSettingsForm } from '#lib/hooks/use-settings-form.svelte.ts';
 	import { useToolsPanel } from '#lib/hooks/use-tools-panel.svelte.ts';
 	import { agenticMode } from '#lib/stores/agentic-mode.svelte.ts';
 	import {
@@ -59,12 +59,7 @@
 		toolsStore
 	} from '#lib/stores/index.ts';
 	import type { SettingsSection, SettingsTarget } from '#lib/types/index.ts';
-	import {
-		getToolDisplay,
-		isSettingShownOn,
-		revealSetting,
-		searchSettingsSections
-	} from '#lib/utils/index.ts';
+	import { getToolDisplay, isSettingShownOn, revealSetting } from '#lib/utils/index.ts';
 	import { setMode } from 'mode-watcher';
 	import { tick, untrack } from 'svelte';
 	import { toast } from 'svelte-sonner';
@@ -118,8 +113,7 @@
 	);
 	const mainSections = $derived([...mcpSections, ...dataSections]);
 
-	// the API key's field shows but for a server known to answer without one
-	const apiKeyRequired = $derived(serverStore.asksForApiKey !== false);
+	const form = useSettingsForm(() => mcpSections.length > 0);
 
 	// every other setting, in sections by topic: the agent's only on a server that runs agents, the
 	// tools' in a plain chat too; a setting for another kind of device is left out
@@ -127,12 +121,7 @@
 		settingsAdvancedSections(agenticMode.enabled, toolsStore.isAvailable)
 			.map((entry) => ({
 				...entry,
-				groups: entry.groups
-					.map((group) => ({
-						...group,
-						fields: group.fields.filter((field) => isSettingShownOn(field, deviceStore.isMobile))
-					}))
-					.filter((group) => group.fields.length > 0)
+				groups: entry.groups.map(form.shownOnThisDevice).filter((group) => group.fields.length > 0)
 			}))
 			.filter((entry) => entry.hasOwnPage || entry.groups.length > 0)
 	);
@@ -196,7 +185,7 @@
 			untrack(() => {
 				pages.reset();
 				scrollStack = [];
-				searchQuery = '';
+				form.searchQuery = '';
 
 				if (target) openFound(target.slug, target.key);
 			});
@@ -204,23 +193,10 @@
 	});
 
 	// a search shows the settings it finds in place of the first page, ready to change there
-	let searchQuery = $state('');
-	const searchResults = $derived(
-		searchSettingsSections(
-			settingsSearchSections({
-				apiKeyRequired,
-				chatsGetTools: toolsStore.isAvailable,
-				mcpServersShown: mcpSections.length > 0,
-				serverRunsAgents: agenticMode.enabled
-			}),
-			searchQuery,
-			deviceStore.isMobile
-		)
-	);
 
 	/** Opens the page a section found by the search draws on, and brings a setting into view. */
 	function openFound(slug: string, key?: string) {
-		searchQuery = '';
+		form.searchQuery = '';
 
 		if (slug === SETTINGS_SECTION_SLUGS.TOOLS) {
 			openPage({ id: SettingsSheetPage.ADVANCED });
@@ -377,9 +353,9 @@
 {/snippet}
 
 {#snippet rootPage()}
-	<SearchInput bind:value={searchQuery} placeholder={SETTINGS_SEARCH_TEXT.PLACEHOLDER} />
+	<SearchInput bind:value={form.searchQuery} placeholder={SETTINGS_SEARCH_TEXT.PLACEHOLDER} />
 
-	{#if searchQuery.trim()}
+	{#if form.isSearching}
 		{@render searchResultsPage()}
 	{:else}
 		{@render firstPage()}
@@ -387,7 +363,7 @@
 {/snippet}
 
 {#snippet searchResultsPage()}
-	{#each searchResults as entry (entry.slug)}
+	{#each form.searchResults as entry (entry.slug)}
 		{#if entry.hasOwnPage}
 			{@render sectionRows([entry])}
 		{:else}
@@ -454,7 +430,7 @@
 		onThemeChange={setTheme}
 	/>
 
-	{#if apiKeyRequired}
+	{#if form.apiKeyRequired}
 		<SettingsChatFieldsInset
 			fields={SETTINGS_API_KEY_FIELDS}
 			localConfig={config}

@@ -31,11 +31,11 @@
 		SETTINGS_SECTION_SLUGS,
 		SETTINGS_SECTION_TITLES,
 		settingsAdvancedSections,
-		settingsChatSections,
-		settingsSearchSections
+		settingsChatSections
 	} from '#lib/constants/index.ts';
 	import { SettingsFieldType } from '#lib/enums/settings.enums.ts';
 	import { ColorMode } from '#lib/enums/ui.enums.ts';
+	import { useSettingsForm } from '#lib/hooks/use-settings-form.svelte.ts';
 	import { agenticMode } from '#lib/stores/agentic-mode.svelte.ts';
 	import {
 		deviceStore,
@@ -45,7 +45,7 @@
 		toolsStore
 	} from '#lib/stores/index.ts';
 	import type { SettingsSection, SettingsSectionTitle } from '#lib/types/index.ts';
-	import { isSettingShownOn, revealSetting, searchSettingsSections } from '#lib/utils/index.ts';
+	import { isSettingShownOn, revealSetting } from '#lib/utils/index.ts';
 	import { setMode } from 'mode-watcher';
 	import { tick, untrack } from 'svelte';
 	import { fade } from 'svelte/transition';
@@ -121,15 +121,14 @@
 		)
 	);
 
-	// the API key's field shows but for a server known to answer without one
-	const apiKeyRequired = $derived(serverStore.asksForApiKey !== false);
+	const form = useSettingsForm(() => showMcpServers);
 
 	// every other setting, in sections by topic with a menu beside them; the agent's only on a
 	// server that runs agents, the tools' in a plain chat too
 	const advancedSections = $derived(
 		settingsAdvancedSections(agenticMode.enabled, toolsStore.isAvailable).map((section) => ({
 			...section,
-			groups: section.groups.map(shownOnThisDevice).filter(hasFields)
+			groups: section.groups.map(form.shownOnThisDevice).filter(hasFields)
 		}))
 	);
 
@@ -176,24 +175,10 @@
 	);
 
 	// a search shows the settings it finds in place of a section, ready to change there
-	let searchQuery = $state('');
-	const isSearching = $derived(searchQuery.trim() !== '');
-	const searchResults = $derived(
-		searchSettingsSections(
-			settingsSearchSections({
-				apiKeyRequired,
-				chatsGetTools: toolsStore.isAvailable,
-				mcpServersShown: showMcpServers,
-				serverRunsAgents: agenticMode.enabled
-			}),
-			searchQuery,
-			deviceStore.isMobile
-		)
-	);
 
 	/** Opens a section found by the search, and brings a setting of it into view. */
 	function openFound(slug: string, key?: string) {
-		searchQuery = '';
+		form.searchQuery = '';
 
 		const inMain = simpleSections.some((section) => section.slug === slug);
 
@@ -210,19 +195,12 @@
 		return SETTINGS_CHAT_SECTIONS.filter((section) => section.slug === slug);
 	}
 
-	function shownOnThisDevice(group: SettingsFieldGroup): SettingsFieldGroup {
-		return {
-			...group,
-			fields: group.fields.filter((field) => isSettingShownOn(field, deviceStore.isMobile))
-		};
-	}
-
 	function hasFields(group: SettingsFieldGroup): boolean {
 		return group.fields.length > 0;
 	}
 
 	function showSection(title: SettingsSectionTitle) {
-		searchQuery = '';
+		form.searchQuery = '';
 
 		if (isSimpleMenu && title === ADVANCED_ENTRY.title) {
 			showLevel(SettingsLevel.ADVANCED);
@@ -369,7 +347,7 @@
 			back={isAdvancedLevel
 				? { label: TEXT.BACK, onclick: () => showLevel(SettingsLevel.MAIN) }
 				: undefined}
-			isActive={(section) => !isSearching && section.slug === activeSection?.slug}
+			isActive={(section) => !form.isSearching && section.slug === activeSection?.slug}
 			onSectionChange={showSection}
 			sections={menuSections}
 		>
@@ -391,14 +369,14 @@
 		<SettingsChatMobileHeader
 			bind:this={mobileHeader}
 			class={mobileHeaderClass}
-			isActive={(section) => !isSearching && section.slug === activeSection?.slug}
+			isActive={(section) => !form.isSearching && section.slug === activeSection?.slug}
 			onSectionChange={showSection}
 			sections={menuSections}
 		/>
 
 		<div bind:this={contentEl} class="mx-auto max-w-2xl flex-1 px-4 md:mt-4">
 			<div class="space-y-6 pt-3">
-				{#if isSearching}
+				{#if form.isSearching}
 					{@render searchResultsContent()}
 				{:else}
 					{@render sectionContent()}
@@ -417,12 +395,16 @@
 </div>
 
 {#snippet search()}
-	<SearchInput bind:value={searchQuery} placeholder={SETTINGS_SEARCH_TEXT.PLACEHOLDER} size="sm" />
+	<SearchInput
+		bind:value={form.searchQuery}
+		placeholder={SETTINGS_SEARCH_TEXT.PLACEHOLDER}
+		size="sm"
+	/>
 {/snippet}
 
 {#snippet searchResultsContent()}
 	<div class="min-w-0 space-y-10">
-		{#each searchResults as section (section.slug)}
+		{#each form.searchResults as section (section.slug)}
 			<div class="space-y-4">
 				<!-- the section's name leads to the section itself -->
 				<button
@@ -502,7 +484,7 @@
 				<SettingsGroup sub title={SETTINGS_SECTION_TITLES.DISPLAY}>
 					{@render essentials(displayFields)}
 
-					{#if apiKeyRequired}
+					{#if form.apiKeyRequired}
 						<SettingsChatFields
 							fields={SETTINGS_API_KEY_FIELDS}
 							{localConfig}

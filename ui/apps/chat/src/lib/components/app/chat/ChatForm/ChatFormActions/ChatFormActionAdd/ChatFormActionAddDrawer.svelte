@@ -23,16 +23,13 @@
 		Server
 	} from '@lucide/svelte';
 	import {
-		ATTACHMENT_FILE_ITEMS,
 		ATTACHMENT_MENU_TEXT,
-		ATTACHMENT_MODALITY_TEXT,
 		ICON_CLASS_DEFAULT,
-		MODALITY_ICONS,
 		SHEET_SHORT_HEIGHT_CLASS
 	} from '#lib/constants/index.ts';
 	import { getChatFormActionsContext } from '#lib/contexts/index.ts';
-	import { AttachmentAction, AttachmentItemEnabledWhen } from '#lib/enums/attachment.enums.ts';
-	import { AddSheetPage, ModelModality, ToolSource } from '#lib/enums/index.ts';
+	import { AttachmentAction } from '#lib/enums/attachment.enums.ts';
+	import { AddSheetPage, ToolSource } from '#lib/enums/index.ts';
 	import { useAttachmentMenu } from '#lib/hooks/use-attachment-menu.svelte.ts';
 	import { useToolsPanel } from '#lib/hooks/use-tools-panel.svelte.ts';
 	import { toolsStore } from '#lib/stores/index.ts';
@@ -83,27 +80,6 @@
 		() => {
 			drawerOpen = false;
 		}
-	);
-
-	const FILE_MODALITY_ICONS: Record<string, { icon: Component; label: string }> = {
-		[AttachmentItemEnabledWhen.HAS_AUDIO_MODALITY]: {
-			icon: MODALITY_ICONS[ModelModality.AUDIO],
-			label: ATTACHMENT_MODALITY_TEXT[AttachmentItemEnabledWhen.HAS_AUDIO_MODALITY]
-		},
-		[AttachmentItemEnabledWhen.HAS_VIDEO_MODALITY]: {
-			icon: MODALITY_ICONS[ModelModality.VIDEO],
-			label: ATTACHMENT_MODALITY_TEXT[AttachmentItemEnabledWhen.HAS_VIDEO_MODALITY]
-		},
-		[AttachmentItemEnabledWhen.HAS_VISION_MODALITY]: {
-			icon: MODALITY_ICONS[ModelModality.VISION],
-			label: ATTACHMENT_MODALITY_TEXT[AttachmentItemEnabledWhen.HAS_VISION_MODALITY]
-		}
-	};
-
-	const supportedModalities = $derived.by(() =>
-		ATTACHMENT_FILE_ITEMS.filter((item) => attachmentMenu.isItemEnabled(item.enabledWhen))
-			.map((item) => FILE_MODALITY_ICONS[item.enabledWhen ?? ''])
-			.filter((modality) => modality !== undefined)
 	);
 
 	// the sheet's own pickers keep it open while the native picker is up; it closes once files arrive
@@ -214,9 +190,9 @@
 		<InsetListRow icon={File} onclick={handleAddFiles}>
 			<span class="flex-1">{ATTACHMENT_MENU_TEXT.ADD_FILES}</span>
 
-			{#if supportedModalities.length > 0}
+			{#if attachmentMenu.supportedModalities.length > 0}
 				<span class="flex items-center gap-1 text-muted-foreground">
-					{#each supportedModalities as modality (modality.label)}
+					{#each attachmentMenu.supportedModalities as modality (modality.label)}
 						<modality.icon aria-label={modality.label} class="size-3" />
 					{/each}
 				</span>
