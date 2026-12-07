@@ -1,6 +1,13 @@
-import { COMPACTION } from '#lib/constants/index.ts';
+import { parseToolCalls } from './agentic';
+import { collectToolActivity } from './tool-call-phrasing';
+import { formatToolActivity, type ToolActivity } from '@ggml-org/llama-harness';
+import { COMPACTION, NEWLINE } from '#lib/constants/index.ts';
 import { MessageRole, MessageType } from '#lib/enums/index.ts';
-import type { DatabaseMessage } from '#lib/types/index.ts';
+import type {
+	ChatMessageTimings,
+	DatabaseMessage,
+	DatabaseMessageExtra
+} from '#lib/types/index.ts';
 
 /** Whether a message belongs to the prefix every request keeps first. */
 function isPrefix(message: DatabaseMessage): boolean {
@@ -57,14 +64,18 @@ export function sliceAtLastCompaction(messages: DatabaseMessage[]): DatabaseMess
 
 	const before = messages.slice(0, boundary);
 	const compactionNode = messages[boundary];
+	// the files and tools the summarized steps used follow the summary, as code recorded them
+	const summary = [
+		compactionNode.content,
+		compactionNode.toolActivity && formatToolActivity(compactionNode.toolActivity)
+	]
+		.filter(Boolean)
+		.join(NEWLINE.repeat(2));
 	const framedNode: DatabaseMessage = {
 		...compactionNode,
 		// a replacement function keeps the summary literal: a string would read
 		// $& or $$ in it as patterns
-		content: COMPACTION.CONTEXT_TEMPLATE.replace(
-			COMPACTION.SUMMARY_PLACEHOLDER,
-			() => compactionNode.content
-		)
+		content: COMPACTION.CONTEXT_TEMPLATE.replace(COMPACTION.SUMMARY_PLACEHOLDER, () => summary)
 	};
 	const steps = before.filter((m) => !isPrefix(m) && m.type !== MessageType.COMPACTION);
 	const starts = stepStarts(steps);
@@ -118,9 +129,154 @@ export function compactionTokensBefore(
 
 	if (!timings) return null;
 
-	const tokens = (timings.prompt_n ?? 0) + (timings.cache_n ?? 0) + (timings.predicted_n ?? 0);
+	const tokens = timingsTokens(timings);
 
 	return tokens > 0 ? tokens : null;
+}
+
+/** What a stamped turn's timings say the context held: what the model read, from the
+ *  cache and afresh, and what it wrote. */
+export function timingsTokens(timings: ChatMessageTimings): number {
+	return (timings.prompt_n ?? 0) + (timings.cache_n ?? 0) + (timings.predicted_n ?? 0);
+}
+
+/** The share of the model's window that `used` tokens take, in whole percent; null if unknown. */
+export function percentOfContext(used: number, contextTotal: number | null): number | null {
+	if (contextTotal === null || contextTotal <= 0) return null;
+
+	return Math.round((used / contextTotal) * 100);
+}
+
+/**
+ * What a branch holds now, in tokens, as the turn that last reported timings measured it. A
+ * compaction node carries the reduced context, so it counts like a turn; until it is measured the
+ * size is unknown, since the turns before it no longer say what the model reads.
+ */
+export function contextTokensOf(messages: DatabaseMessage[]): number | null {
+	for (let i = messages.length - 1; i >= 0; i--) {
+		const m = messages[i];
+
+		if (isBoundary(m)) return m.timings ? timingsTokens(m.timings) : null;
+
+		if (m.role === MessageRole.ASSISTANT && m.timings) return timingsTokens(m.timings);
+	}
+
+	return null;
+}
+
+/** The text attachments carry, e.g. a file's or a prompt's; media is not counted. */
+function extraChars(extras: DatabaseMessageExtra[] | undefined): number {
+	return (extras ?? []).reduce(
+		(sum, extra) =>
+			sum + ('content' in extra && typeof extra.content === 'string' ? extra.content.length : 0),
+		0
+	);
+}
+
+/** Roughly how many tokens text takes, attachments' text included, for what no request has measured yet. */
+export function estimateTokens(
+	messages: Array<Pick<DatabaseMessage, 'content'> & Partial<DatabaseMessage>>
+): number {
+	const chars = messages.reduce(
+		(sum, m) =>
+			sum +
+			m.content.length +
+			(m.reasoningContent?.length ?? 0) +
+			(m.toolCalls?.length ?? 0) +
+			extraChars(m.extra),
+		0
+	);
+
+	return Math.ceil(chars / COMPACTION.CHARS_PER_TOKEN);
+}
+
+/**
+ * The context, in tokens, at which a conversation is compacted on its own: its budget of the
+ * model's window, and no later than leaves room for a response of `maxTokens` (0 for no limit).
+ * Null when the window is unknown or the budget is no number in range: an emptied field reads as 0,
+ * which is no budget, not a standing order to compact.
+ */
+export function compactionThreshold(
+	contextTotal: number | null,
+	budgetPercent: number,
+	maxTokens: number
+): number | null {
+	if (contextTotal === null || contextTotal <= 0) return null;
+
+	if (!Number.isFinite(budgetPercent) || budgetPercent < COMPACTION.MIN_BUDGET_PERCENT) return null;
+
+	const budget = Math.floor((contextTotal * budgetPercent) / 100);
+
+	return maxTokens > 0 && maxTokens < contextTotal
+		? Math.min(budget, contextTotal - maxTokens)
+		: budget;
+}
+
+/** Whether a conversation holding `used` tokens has reached the threshold it compacts at. */
+export function shouldAutoCompact(used: number | null, threshold: number | null): boolean {
+	return used !== null && threshold !== null && used >= threshold;
+}
+
+/**
+ * How many of the latest steps a compaction of the list keeps as written: at most `maxSteps`, and
+ * only as many as fit in `tailTokens` together, so a step too large for it is summarized too.
+ * Without a token budget the steps alone count.
+ */
+export function keptSteps(
+	view: DatabaseMessage[],
+	maxSteps: number,
+	tailTokens: number | null
+): number {
+	const starts = stepStarts(view);
+
+	let kept = 0;
+	let tokens = 0;
+
+	for (let i = starts.length - 1; i >= 0 && kept < maxSteps; i--) {
+		tokens += estimateTokens(view.slice(starts[i], starts[i + 1] ?? view.length));
+
+		if (tailTokens !== null && tokens > tailTokens) break;
+
+		kept++;
+	}
+
+	return kept;
+}
+
+/**
+ * The steps a compaction keeps once the context overflowed a run: at most
+ * `COMPACTION.OVERFLOW_KEPT_STEPS` of the `kept` the sizes allowed, so the summary reads a prefix
+ * an earlier request fit, and none when the branch has no other step to summarize.
+ */
+export function overflowKeptSteps(view: DatabaseMessage[], kept: number): number {
+	return Math.max(0, Math.min(kept, COMPACTION.OVERFLOW_KEPT_STEPS, stepStarts(view).length - 1));
+}
+
+/**
+ * What the tool calls of `messages` acted on, after what the compaction node among them recorded:
+ * a compaction keeps it beside its summary. Paths are listed relative to where each call ran: its
+ * result's working directory, else the conversation's `cwd`. A path's `~` stands for `home`.
+ */
+export function toolActivityOf(
+	messages: DatabaseMessage[],
+	{ cwd, home }: { cwd?: string | null; home?: string | null } = {}
+): ToolActivity {
+	const cwdOf = new Map(
+		messages.filter((m) => m.role === MessageRole.TOOL).map((m) => [m.toolCallId, m.toolCwd])
+	);
+	const calls = messages.flatMap((m) =>
+		parseToolCalls(m.toolCalls).map(({ function: call, id }) => ({
+			arguments: call?.arguments ?? '',
+			cwd: cwdOf.get(id) ?? cwd ?? undefined,
+			home: home ?? undefined,
+			name: call?.name ?? ''
+		}))
+	);
+
+	return collectToolActivity(
+		calls,
+		messages.find((m) => m.type === MessageType.COMPACTION)?.toolActivity
+	);
 }
 
 /**

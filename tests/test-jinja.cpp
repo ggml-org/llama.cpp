@@ -1498,6 +1498,13 @@ static void test_literals(testing & t) {
         "1.0 1e+308 inf"
     );
 
+    // {{ x }} and ~ write a float as Python's str() does, the same as |string
+    test_template(t, "float output",
+        "{{ a }} {{ b }} {{ c }} {{ d }} {{ e }} {{ f }} {{ 'x=' ~ b }} {{ [b, a]|string }} {{ [a, b]|join(',') }}",
+        {{"a", 5e-07}, {"b", 40.6892494}, {"c", 0.30000000000000004}, {"d", 1e20}, {"e", 1.0}, {"f", -0.0}},
+        "5e-07 40.6892494 0.30000000000000004 1e+20 1.0 -0.0 x=40.6892494 [40.6892494, 5e-07] 5e-07,40.6892494"
+    );
+
     // json.dumps writes NaN and Infinity, str() writes nan and inf
     test_template(t, "nan and inf",
         "{{ [p|float, n|float, q|float]|tojson }} {{ {p|float: 1}|tojson }} {{ p|float|string }} {{ n|float|string }} {{ q|float|safe }}",
@@ -1795,6 +1802,60 @@ static void test_tests(testing & t) {
     test_template(t, "is ne",
         "{{ 'yes' if 2 is ne(3) }}",
         json::object(),
+        "yes"
+    );
+
+    test_template(t, "is eq on none",
+        "{{ 'yes' if none is eq(none) }}",
+        json::object(),
+        "yes"
+    );
+
+    test_template(t, "is ne on none",
+        "{{ 'yes' if none is ne(1) }}",
+        json::object(),
+        "yes"
+    );
+
+    test_template(t, "is ne on undefined",
+        "{{ 'yes' if x is ne(1) }}",
+        json::object(),
+        "yes"
+    );
+
+    test_template(t, "is eq on array",
+        "{{ 'yes' if x is eq([1, 2]) }}",
+        {{"x", json::array({1, 2})}},
+        "yes"
+    );
+
+    test_template(t, "is ne on array",
+        "{{ 'yes' if x is ne([1]) }}",
+        {{"x", json::array()}},
+        "yes"
+    );
+
+    test_template(t, "is eq on object",
+        "{{ 'yes' if x is eq({'a': 1}) }}",
+        {{"x", {{"a", 1}}}},
+        "yes"
+    );
+
+    test_template(t, "is ne on object",
+        "{{ 'yes' if x is ne({'a': 1}) }}",
+        {{"x", json::object()}},
+        "yes"
+    );
+
+    test_template(t, "is ne matches is not eq",
+        "{{ 'yes' if (x is ne(1)) == (x is not eq(1)) }}",
+        json::object(),
+        "yes"
+    );
+
+    test_template(t, "is ne on boolean",
+        "{{ 'yes' if x is ne(2) }}",
+        {{"x", true}},
         "yes"
     );
 
@@ -2208,6 +2269,26 @@ static void test_array_methods(testing & t) {
             json::array({2, "y"}),
         })}},
         "z y "
+    );
+
+    test_template(t, "array|selectattr ne keeps items without the attribute",
+        "{{ items|selectattr('value', 'ne', 5)|map(attribute='name')|join(',') }}",
+        {{"items", json::array({
+            {{"name", "a"}, {"value", 5}},
+            {{"name", "b"}},
+            {{"name", "c"}, {"value", 3}}
+        })}},
+        "b,c"
+    );
+
+    test_template(t, "array|rejectattr ne drops items without the attribute",
+        "{{ items|rejectattr('value', 'ne', 5)|map(attribute='name')|join(',') }}",
+        {{"items", json::array({
+            {{"name", "a"}, {"value", 5}},
+            {{"name", "b"}},
+            {{"name", "c"}, {"value", 3}}
+        })}},
+        "a"
     );
 
     test_template(t, "array|select with test",

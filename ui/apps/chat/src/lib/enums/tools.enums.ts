@@ -12,6 +12,22 @@ export enum ToolPermissionDecision {
 	ONCE = 'once'
 }
 
+/** Bypassing permissions takes two confirmations: are you sure, then typing a phrase. */
+export enum BypassConfirmStep {
+	SURE = 'sure',
+	TYPE = 'type'
+}
+
+/** When a tool call waits for the user's approval. */
+export enum ToolPermissionMode {
+	/** Ask before every call, always allowed or not. */
+	ASK = 'ask',
+	/** Ask, unless the tool was always allowed. */
+	AUTO = 'auto',
+	/** Run every call without asking. */
+	BYPASS = 'bypass'
+}
+
 export enum ToolResponseField {
 	ERROR = 'error',
 	PLAIN_TEXT = 'plain_text_response'

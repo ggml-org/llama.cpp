@@ -1,18 +1,22 @@
 <script lang="ts">
 	import ModelLoadHighlight from '../ModelLoadHighlight.svelte';
 	import ModelsSelectorReasoningBadge from './ModelsSelectorReasoningBadge.svelte';
+	import { buttonVariants } from '@ggml-org/llama-ui/ui/button';
 	import * as Tooltip from '@ggml-org/llama-ui/ui/tooltip';
-	import { ChevronDown, Loader2 } from '@lucide/svelte';
+	import { Loader2 } from '@lucide/svelte';
 	import {
 		ChatFormActionReasoning,
 		ModelId,
 		ModelsSelectorDropdown,
-		ModelsSelectorSheet,
-		ModelsSelectorTriggerIcon
+		ModelsSelectorSheet
 	} from '#lib/components/app/index.ts';
 	import {
+		CHAT_FORM_CONTROL_TEXT_CLASS,
+		CHAT_FORM_KEY_SURFACE_CLASS,
 		DROPDOWN_MENU_CONTENT_SEARCH_SELECTOR,
 		MODEL_ICON,
+		MODEL_TRIGGER_CLEAR_CLASS,
+		MODEL_TRIGGER_CONTENT_CLASS,
 		MODELS_SHEET_QUICK_COUNT,
 		SETTINGS_KEYS
 	} from '#lib/constants/index.ts';
@@ -27,7 +31,7 @@
 		uiStore,
 		voiceStore
 	} from '#lib/stores/index.ts';
-	import { modelLoadFraction, pickQuickModels } from '#lib/utils/index.ts';
+	import { isDefaultOrgModel, modelLoadFraction, pickQuickModels } from '#lib/utils/index.ts';
 	import { untrack } from 'svelte';
 
 	interface Props {
@@ -38,6 +42,8 @@
 		onModelChange?: (modelId: string, modelName: string) => Promise<boolean> | boolean | void;
 		/** The chat's reasoning effort at the foot of the picker (the chat form's selector). */
 		showReasoning?: boolean;
+		/** The trigger's look: clear under the chat form, a secondary button beside a message. */
+		triggerVariant?: 'ghost' | 'secondary';
 		useGlobalSelection?: boolean;
 	}
 
@@ -47,19 +53,54 @@
 		forceForegroundText = false,
 		onModelChange,
 		showReasoning = false,
+		triggerVariant = 'ghost',
 		useGlobalSelection = false
 	}: Props = $props();
 
 	// a phone opens the picker in a drawer, a desktop keeps the anchored dropdown
 	let isMobile = $derived(deviceStore.isMobile);
 
-	// one setting for every model id in the selector: the trigger and the rows. A phone, where
-	// the selector is narrow, drops it too unless its own setting keeps it
+	// clear means no fill and no blur at rest, so it shows the colour behind it; in a phone's chat
+	// form the trigger is a key like the + beside it
+	const triggerClass = $derived(
+		buttonVariants({
+			class: [
+				CHAT_FORM_CONTROL_TEXT_CLASS,
+				triggerVariant !== 'ghost'
+					? undefined
+					: isMobile
+						? CHAT_FORM_KEY_SURFACE_CLASS
+						: MODEL_TRIGGER_CLEAR_CLASS
+			],
+			size: 'xs',
+			variant: triggerVariant
+		})
+	);
+
+	// one setting for every model id in the selector: the trigger, the dropdown's rows and the
+	// sheet's. A phone, where the selector is narrow, needs its own setting too; raw model names
+	// already carry the org, so the name stays out of their way
 	let showOrgName = $derived(
-		(settingsStore.config[SETTINGS_KEYS.SHOW_MODEL_ORG_NAME] ?? true) &&
+		settingsStore.config[SETTINGS_KEYS.SHOW_RAW_MODEL_NAMES] !== true &&
+			(settingsStore.config[SETTINGS_KEYS.SHOW_MODEL_ORG_NAME] ?? false) &&
 			(!isMobile || settingsStore.config[SETTINGS_KEYS.SHOW_MODEL_ORG_NAME_ON_MOBILE] === true)
 	);
 	let isOffline = $derived(!!serverStore.error);
+
+	// the button carries the model's name alone unless asked for more: quantization and draft
+	// badges as a pair, the list keeps them regardless
+	let showTriggerBadges = $derived(
+		(settingsStore.config[SETTINGS_KEYS.SHOW_MODEL_BADGES_IN_SELECTOR] ?? false) === true
+	);
+
+	/** A phone's trigger: a finger's size, and the body text a phone reads. */
+	const MODEL_TRIGGER_PHONE_CLASS = $derived([
+		'relative max-md:gap-1.5 max-md:text-body-sm',
+		// as a key of the chat form it is as tall and as round as the keys beside it
+		triggerVariant === 'ghost'
+			? 'max-md:h-9 max-md:rounded-full max-md:px-3.5'
+			: 'max-md:h-8 max-md:px-2.25'
+	]);
 
 	let isOpen = $state(false);
 	let highlightedId = $state<string | null>(null);
@@ -100,9 +141,15 @@
 		pickQuickModels({
 			activeId: ms.activeId,
 			dictationModel: voiceStore.dictationModel,
-			favoriteIds: modelsStore.favoriteModelIds,
+			favoriteIds: modelsStore.favoriteRepoIds,
 			limit: MODELS_SHEET_QUICK_COUNT,
-			loadedIds: new Set(ms.loadedItems.map((item) => item.option.id)),
+			// the Loaded section takes a model's whole family, so of its items only the files that
+			// are actually running are loaded for the quick list
+			loadedIds: new Set(
+				ms.loadedItems
+					.filter((item) => modelsStore.isModelLoaded(item.option.model))
+					.map((item) => item.option.id)
+			),
 			options: ms.options.filter((option) => !modelsStore.isHidden(option.id)),
 			recentIds: modelsStore.recentModelIds
 		})
@@ -235,21 +282,19 @@
 </script>
 
 {#snippet selectorTriggerInner()}
-	<ModelsSelectorTriggerIcon
-		class="mr-0.375 size-icon-sm max-md:size-icon-md shrink-0"
-		option={selectedOption}
-	/>
-
-	<span class="flex min-w-0 items-center gap-0.5">
+	<span class="{MODEL_TRIGGER_CONTENT_CLASS} flex min-w-0 items-center gap-0.5">
 		{#if selectedOption}
 			<ModelId
 				class="min-w-0 overflow-hidden"
-				hideOrgName={!showOrgName}
-				hideQuantization
+				draftSidecars={showTriggerBadges ? selectedOption.draftSidecars : []}
+				hideOrgName={!showOrgName || isDefaultOrgModel(selectedOption.model)}
+				hideQuantization={!showTriggerBadges}
+				hideTags
 				modelId={selectedOption.model}
+				showDraftQuant
 			/>
 
-			<!-- in the model's column: the trigger is a grid of icon, model and chevron -->
+			<!-- in the model's column -->
 			{#if showReasoning}
 				<ModelsSelectorReasoningBadge />
 			{/if}
@@ -258,11 +303,7 @@
 		{/if}
 	</span>
 
-	{#if ms.updating || ms.isLoadingModel || triggerLoading}
-		<Loader2 class="h-3 w-3.5 shrink-0 animate-spin" />
-	{:else}
-		<ChevronDown class="h-3 w-3.5 shrink-0" />
-	{/if}
+	<!-- just the model's name: the chat form shows its loading spinner where the context gauge sits -->
 
 	{#if triggerLoading}
 		<ModelLoadHighlight percent={triggerLoadPercent} />
@@ -289,7 +330,7 @@
 {:else if ms.isMultiModel}
 	{#if isMobile}
 		<button
-			class="relative inline-grid cursor-pointer grid-cols-[1fr_auto_1fr] items-center gap-1 rounded-sm bg-background px-1.5 py-1 text-caption shadow-(--elevation-key) transition hover:bg-muted-foreground/20 max-md:gap-1.5 max-md:h-7 max-md:px-2.25 max-md:py-1 max-md:text-body-sm focus:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-60 dark:bg-muted-foreground/15 dark:text-secondary-foreground"
+			class={[triggerClass, MODEL_TRIGGER_PHONE_CLASS]}
 			disabled={disabled || ms.updating}
 			onclick={() => ms.handleOpenChange(true)}
 			style="max-width: min(calc(100vw-4rem), 32rem)"
@@ -329,13 +370,15 @@
 			onSearchKeyDown={handleSearchKeyDown}
 			{showOrgName}
 			{showReasoning}
+			{showTriggerBadges}
+			{triggerVariant}
 		/>
 	{/if}
 {:else if isMobile}
 	<!-- a phone has no manager: the single model still gets the drawer, so its
 	     load control, actions and information stay reachable -->
 	<button
-		class="relative inline-grid cursor-pointer grid-cols-[1fr_auto_1fr] items-center gap-1 rounded-sm bg-background px-1.5 py-1 text-caption shadow-(--elevation-key) transition hover:bg-muted-foreground/20 max-md:gap-1.5 max-md:h-7 max-md:px-2.25 max-md:py-1 max-md:text-body-sm focus:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-60 dark:bg-muted-foreground/15 dark:text-secondary-foreground"
+		class={[triggerClass, MODEL_TRIGGER_PHONE_CLASS]}
 		disabled={disabled || ms.updating}
 		onclick={() => ms.handleOpenChange(true)}
 		style="max-width: min(calc(100vw-4rem), 32rem)"
@@ -367,14 +410,15 @@
 	<!-- a lone llama.cpp server has nothing to choose from: the trigger opens the
 	     manager instead, so the button is its own affordance. With the manager hidden
 	     there is nothing to open, so it is only a label: no pointer, hover or focus -->
-	<Tooltip.Root>
+	<!-- focus coming back from the menu after a pick shows no tooltip; a keyboard's still does -->
+	<Tooltip.Root ignoreNonKeyboardFocus>
 		<Tooltip.Trigger>
 			<!-- prevent another nested button element -->
 			{#snippet child({ props })}
 				<button
 					{...props}
 					class={[
-						`inline-flex items-center gap-1.5 rounded-sm bg-background px-1.5 py-1 text-caption shadow-(--elevation-key) transition focus:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-60 dark:bg-muted-foreground/15 dark:text-secondary-foreground`,
+						triggerClass,
 						uiStore.isModelsManagerShown
 							? 'cursor-pointer hover:bg-muted-foreground/20'
 							: 'cursor-default',
@@ -390,22 +434,16 @@
 					style="max-width: min(calc(100cqw - 6.5rem), 32rem)"
 					tabindex={uiStore.isModelsManagerShown ? undefined : -1}
 				>
-					<ModelsSelectorTriggerIcon
-						class="mr-0.375 size-icon-sm shrink-0"
-						option={selectedOption}
-					/>
-
 					{#if selectedOption}
 						<ModelId
-							class="min-w-0 overflow-hidden"
-							hideOrgName={!showOrgName}
-							hideQuantization
+							class="{MODEL_TRIGGER_CONTENT_CLASS} min-w-0 overflow-hidden"
+							draftSidecars={showTriggerBadges ? selectedOption.draftSidecars : []}
+							hideOrgName={!showOrgName || isDefaultOrgModel(selectedOption.model)}
+							hideQuantization={!showTriggerBadges}
+							hideTags
 							modelId={selectedOption.model}
+							showDraftQuant
 						/>
-					{/if}
-
-					{#if ms.updating}
-						<Loader2 class="h-3 w-3.5 shrink-0 animate-spin" />
 					{/if}
 				</button>
 			{/snippet}
