@@ -41,7 +41,6 @@ export * from './markdown.constants';
 export * from './mermaid-blocks.constants';
 export * from './svg-blocks.constants';
 export * from './diagram-blocks.constants';
-export * from './max-bundle-size.constants';
 export * from './error.constants';
 export * from './image.constants';
 export * from './mcp.constants';

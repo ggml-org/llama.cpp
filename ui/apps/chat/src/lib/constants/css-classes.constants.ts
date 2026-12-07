@@ -8,14 +8,7 @@ export {
 } from '@ggml-org/llama-ui/constants';
 export { MODEL_BADGE_CLASS, MODEL_VARIANT_BADGE_CLASS } from '@ggml-org/llama-ui/models';
 
-export const PANEL_CLASSES = `
-    bg-background
-    elevated-control backdrop-blur-lg!
-    rounded-t-lg!
-`;
-
 export const CHAT_FORM_POPOVER_MAX_HEIGHT = 'max-h-80';
-export const DIALOG_SUBMENU_CONTENT = 'w-60';
 
 /** Shape of a chat tab, shared with the breadcrumb items next to the project tabs. */
 export const TAB_SURFACE_CLASS =
