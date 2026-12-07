@@ -31,11 +31,18 @@ static inline bool htp_is_tiled_weight_tensor(const struct ggml_tensor * t) {
     if (!ggml_is_contiguous(t) || ggml_is_view(t)) {
         return false;
     }
-    if (t->ne[0] < 32 || (t->ne[0] % 32 != 0) || t->ne[3] != 1) {
+    if (t->ne[0] < 32 || t->ne[3] != 1) {
         return false;
     }
     if (!htp_is_quantized_weight_type(t->type)) {
+        if (t->ne[0] % 32 != 0) {
+            return (t->type == GGML_TYPE_F16 || t->type == GGML_TYPE_F32 || t->type == GGML_TYPE_BF16) &&
+                   (t->ne[0] % 16 == 0) && t->ne[1] >= 32 && t->ne[2] == 1;
+        }
         return t->ne[1] > 1;
+    }
+    if (t->ne[0] % 32 != 0) {
+        return false;
     }
     return true;
 }

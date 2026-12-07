@@ -707,11 +707,14 @@ static bool htp_matmul_is_hmx_eligible(
         return false;
     }
 
-    if (ne00 % HTP_TENSOR_TILE_N_COLS != 0) {
-        return false;
-    }
-
     const bool is_tiled = ggml_hexagon_tensor_will_tile(src0);
+    if (ne00 % HTP_TENSOR_TILE_N_COLS != 0) {
+        if (!(is_tiled && !is_matmul_id && !is_batched &&
+              (wtype == GGML_TYPE_F16 || wtype == GGML_TYPE_F32 || wtype == GGML_TYPE_BF16) &&
+              ne00 >= 32 && (ne00 % 16 == 0))) {
+            return false;
+        }
+    }
     if (htp_is_quantized_weight_type((ggml_type) wtype) && !is_tiled) {
         return false;
     }
@@ -724,7 +727,7 @@ static bool htp_matmul_is_hmx_eligible(
     }
 
     const int m = is_matmul_id ? ne12 : ne11;
-    if (m <= HTP_MM_HMX_MIN_NROWS) {
+    if (m <= HTP_MM_HMX_MIN_NROWS && (ne00 % HTP_TENSOR_TILE_N_COLS == 0)) {
         return false;
     }
 
