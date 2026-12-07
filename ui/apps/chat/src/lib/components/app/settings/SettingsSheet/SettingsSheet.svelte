@@ -242,6 +242,9 @@
 
 		const previous = settingsStore.config[key];
 
+		// a value that lands where it was is no change to save, nor to offer back
+		if (String(previous ?? '') === String(updates[key])) return;
+
 		settingsStore.updateMultipleConfig(updates);
 		settingsReverts.record(key, previous);
 	}

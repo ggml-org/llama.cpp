@@ -6,6 +6,7 @@
 
 <script lang="ts">
 	import { Button } from '@ggml-org/llama-ui/ui/button';
+	import { SETTING_CONFIG_DEFAULT, SETTINGS_KEYS } from '#lib/constants/index.ts';
 	import { settingsStore } from '#lib/stores/index.ts';
 	import { settingsReverts } from '#lib/stores/settings-reverts.svelte.ts';
 
@@ -26,7 +27,13 @@
 	function revert(): void {
 		if (!entry) return;
 
-		settingsStore.updateConfig(fieldKey, entry.previous ?? '');
+		// a key that held nothing goes back to its default, not to an empty value
+		const restored = entry.previous ?? SETTING_CONFIG_DEFAULT[fieldKey] ?? '';
+
+		// the theme is applied as well as saved
+		if (fieldKey === SETTINGS_KEYS.THEME) settingsStore.updateTheme(String(restored));
+		else settingsStore.updateConfig(fieldKey, restored);
+
 		settingsReverts.clear(fieldKey);
 	}
 </script>

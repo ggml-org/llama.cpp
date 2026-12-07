@@ -15,6 +15,7 @@
 	import { SettingsFieldBlock, SettingsFieldType } from '#lib/enums/settings.enums.ts';
 	import { useSettingsFieldDefaults } from '#lib/hooks/use-settings-field-defaults.svelte.ts';
 	import { settingsStore } from '#lib/stores/index.ts';
+	import { settingsReverts } from '#lib/stores/settings-reverts.svelte.ts';
 	import { normalizeFloatingPoint } from '#lib/utils/precision.ts';
 	import { SETTING_ROW_ATTRIBUTE } from '#lib/utils/settings-search.ts';
 	import { type Snippet, tick } from 'svelte';
@@ -90,11 +91,19 @@
 		const input = event.currentTarget;
 		const key = input.name;
 
+		// a field left as it was commits nothing, and once the change has committed the blur
+		// after it finds the value in place
+		if (input.value === valueOf(key)) return;
+
 		onConfigChange(key, input.value);
+		// at once, so the blur that follows a change sees the value the change left
+		input.value = valueOf(key);
 		void tick().then(() => (input.value = valueOf(key)));
 	}
 
+	// the value before the reset is the one to offer back, so it is held before the reset writes
 	function resetToDefault(key: string) {
+		settingsReverts.record(key, settingsStore.config[key]);
 		settingsStore.resetParameterToServerDefault(key);
 		onConfigChange(key, '');
 	}

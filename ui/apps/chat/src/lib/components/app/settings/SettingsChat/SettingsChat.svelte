@@ -93,8 +93,21 @@
 	// keeps a Revert for the window while its value can be put back
 	let localConfig = $derived(settingsStore.config);
 
+	// a section asked for by a search or a link lists the advanced sections for this visit only,
+	// leaving the saved switch as the user set it
+	let advancedRevealed = $state(false);
+
 	// the advanced sections list in the menu while the switch in General is on
-	const showAdvanced = $derived(localConfig[SETTINGS_KEYS.SHOW_ADVANCED_SETTINGS] === true);
+	const showAdvanced = $derived(
+		advancedRevealed || localConfig[SETTINGS_KEYS.SHOW_ADVANCED_SETTINGS] === true
+	);
+
+	// the switch, once used, decides again: a visit's reveal gives way to it
+	$effect(() => {
+		void localConfig[SETTINGS_KEYS.SHOW_ADVANCED_SETTINGS];
+
+		untrack(() => (advancedRevealed = false));
+	});
 
 	// the MCP servers have a dialog of their own, reached from the sidebar
 	const form = useSettingsForm(() => false);
@@ -152,12 +165,9 @@
 
 	// a search shows the settings it finds in place of a section, ready to change there
 
-	/**
-	 * Lists the advanced sections in the menu, so a section asked for can open: the switch turns
-	 * on and stays on - the record() skips it, the form's own door, not a change to offer back.
-	 */
+	/** Lists the advanced sections in the menu for this visit, so a section asked for can open. */
 	function revealAdvanced() {
-		settingsStore.updateConfig(SETTINGS_KEYS.SHOW_ADVANCED_SETTINGS, true);
+		advancedRevealed = true;
 	}
 
 	/** Opens a section found by the search, and brings a setting of it into view. */
@@ -279,6 +289,9 @@
 		}
 
 		const previous = localConfig[key];
+
+		// a value that lands where it was is no change to save, nor to offer back
+		if (String(previous ?? '') === String(committed)) return;
 
 		settingsStore.updateConfig(key, committed);
 		settingsReverts.record(key, previous);

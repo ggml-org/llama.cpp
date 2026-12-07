@@ -46,9 +46,23 @@
 	) {
 		const input = event.currentTarget;
 		const key = input.name;
+		const stored = String(localConfig[key] ?? '');
+
+		// a field left as it was commits nothing, and once the change has committed the blur
+		// after it finds the value in place
+		if (input.value === stored) return;
 
 		onConfigChange(key, input.value);
+		// at once, so the blur that follows a change sees the value the change left
+		input.value = String(localConfig[key] ?? '');
 		void tick().then(() => (input.value = String(localConfig[key] ?? '')));
+	}
+
+	// the value before the reset is the one to offer back, so it is held before the reset writes
+	function resetToDefault(key: string) {
+		settingsReverts.record(key, settingsStore.config[key]);
+		settingsStore.resetParameterToServerDefault(key);
+		onConfigChange(key, '');
 	}
 
 	// the Revert button's room inside a field, and the reset-to-default's shift beside it
@@ -120,10 +134,7 @@
 							class="absolute top-1/2 {revertActive(field)
 								? RESET_BESIDE_REVERT_CLASS
 								: 'right-2'} inline-flex size-5 -translate-y-1/2 items-center justify-center rounded transition-colors hover:bg-muted"
-							onclick={() => {
-								settingsStore.resetParameterToServerDefault(field.key);
-								onConfigChange(field.key, '');
-							}}
+							onclick={() => resetToDefault(field.key)}
 							title="Reset to default"
 							type="button"
 						>
@@ -243,10 +254,7 @@
 							<button
 								aria-label="Reset to default"
 								class="absolute top-1/2 right-8 inline-flex size-5 -translate-y-1/2 items-center justify-center rounded transition-colors hover:bg-muted"
-								onclick={() => {
-									settingsStore.resetParameterToServerDefault(field.key);
-									onConfigChange(field.key, '');
-								}}
+								onclick={() => resetToDefault(field.key)}
 								title="Reset to default"
 								type="button"
 							>

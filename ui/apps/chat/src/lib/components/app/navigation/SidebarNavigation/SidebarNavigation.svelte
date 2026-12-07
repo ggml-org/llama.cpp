@@ -578,14 +578,17 @@
 
 	/** Opens the settings on a section and a setting in it, or on their first page. */
 	function openSettingsAt(target: SettingsTarget | null): void {
-		// the MCP servers have a dialog of their own, reached from the sidebar while Enable MCP is on
-		if (target?.slug === SETTINGS_SECTION_SLUGS.EXTENSIONS) {
+		// the MCP servers have a dialog of their own, reached from the sidebar while Enable MCP is
+		// on; while it is off, the settings open on their first page, where its switch is
+		const isMcpServers = target?.slug === SETTINGS_SECTION_SLUGS.EXTENSIONS;
+
+		if (isMcpServers && uiStore.isSidebarActionShown(SidebarAction.MCP_SERVERS)) {
 			openDialog(() => uiStore.openMcpServers());
 
 			return;
 		}
 
-		settingsTarget = target;
+		settingsTarget = isMcpServers ? null : target;
 
 		// the sheet rises over the sidebar, which stays open behind it
 		if (isOnMobile) settingsSheetOpen = true;

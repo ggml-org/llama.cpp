@@ -383,7 +383,7 @@
 				apiKeyRequired: serverStore.asksForApiKey !== false,
 				mcpServersShown: settingsChatSections(
 					agenticMode.enabled,
-					settingsStore.config[SETTINGS_KEYS.ENABLE_MCP] !== false,
+					Boolean(settingsStore.config[SETTINGS_KEYS.ENABLE_MCP]),
 					false
 				).some((section) => section.slug === SETTINGS_SECTION_SLUGS.EXTENSIONS),
 				serverRunsAgents: agenticMode.enabled
