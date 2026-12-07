@@ -3213,6 +3213,17 @@ ggml_tensor * llm_graph_context::build_attn_mha(
 
     // split the batch into streams if needed
     const auto n_stream = kv_rows ? kv_rows->ne[1] : k->ne[3];
+    // pad the token rows to a multiple of n_stream so the per-stream views below split evenly;
+    // the kv_rows path already defines exact rows per stream, so it is left untouched
+    const int64_t n_tok_rows = q->ne[2];
+    const int64_t n_pad = (kv_rows == nullptr && n_stream > 1) ? (n_stream - n_tok_rows % n_stream) % n_stream : 0;
+    if (n_pad > 0) {
+        q = ggml_pad(ctx0, q, 0, 0, static_cast<int>(n_pad), 0);
+        kq_mask = kq_mask ? ggml_pad(ctx0, kq_mask, 0, static_cast<int>(n_pad), 0, 0) : nullptr;
+        if (kq_mask && kq_mask->ne[2] == 1 && kq_mask->ne[3] == 1) {
+            kq_mask = ggml_reshape_4d(ctx0, kq_mask, kq_mask->ne[0], (n_tok_rows + n_pad)/n_stream, 1, n_stream);
+        }
+    }
 
     // the stream dim steps over one stream's worth of dim-2 (tokens): (ne[2]/n_stream) rows of stride nb[2].
     // q->nb[3]/n_stream only equals that for a contiguous q; nope-only MLA (glm5-next) passes a permuted
@@ -3366,6 +3377,10 @@ ggml_tensor * llm_graph_context::build_attn_mha(
         }
     }
 
+    if (n_pad > 0) {
+        // drop the padded rows from the attention output
+        cur = ggml_view_2d(ctx0, cur, cur->ne[0], n_tok_rows, cur->nb[1], 0);
+    }
     ggml_build_forward_expand(gf, cur);
 
     return cur;
