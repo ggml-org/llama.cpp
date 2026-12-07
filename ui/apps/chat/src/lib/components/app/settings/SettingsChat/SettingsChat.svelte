@@ -362,14 +362,16 @@
 
 		<!-- the column keeps the header's left edge and runs to the dialog's right padding, the
 		     close's own edge: the dialog's max width is the cap, not the column's -->
-		<div bind:this={contentEl} class="min-w-0 flex-1 px-4 md:mt-4 md:px-0">
+		<!-- the column starts at the dialog's padding, so the title in it sits on the close's line,
+		     as a dialog header's title would -->
+		<div bind:this={contentEl} class="min-w-0 flex-1 px-4 md:px-0">
 			<!-- with General alone the header carries only the close, so the title lives here and
 			     scrolls along with the content -->
 			{#if !showMenu}
 				<Dialog.Title>{TEXT.TITLE}</Dialog.Title>
 			{/if}
 
-			<div class="space-y-6 pt-3">
+			<div class="space-y-6 pt-6 md:pt-8">
 				{#if form.isSearching}
 					{@render searchResultsContent()}
 				{:else}
