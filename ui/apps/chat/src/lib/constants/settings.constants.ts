@@ -163,13 +163,6 @@ export const SETTINGS_REGISTRY: SettingsSectionEntry[] = [
 				type: SettingsFieldType.CHECKBOX
 			},
 			{
-				defaultValue: true,
-				help: 'Show the microphone beside the send button while the message is empty, whenever voice input is available (see Voice).',
-				key: SETTINGS_KEYS.AUTO_MIC_ON_EMPTY,
-				label: 'Show microphone on empty input',
-				type: SettingsFieldType.CHECKBOX
-			},
-			{
 				defaultValue: false,
 				help: 'Enable "Continue" button for assistant messages, including reasoning models.',
 				isExperimental: true,

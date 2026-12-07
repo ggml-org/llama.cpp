@@ -71,11 +71,7 @@ const SETTINGS_ADVANCED_LAYOUT: SettingsLayoutSection[] = [
 	{
 		groups: [
 			{
-				keys: [
-					SETTINGS_KEYS.LIVE_MARKDOWN_PREVIEW,
-					SETTINGS_KEYS.AUTO_MIC_ON_EMPTY,
-					SETTINGS_KEYS.PASTE_LONG_TEXT_TO_FILE_LEN
-				],
+				keys: [SETTINGS_KEYS.LIVE_MARKDOWN_PREVIEW, SETTINGS_KEYS.PASTE_LONG_TEXT_TO_FILE_LEN],
 				title: 'Input'
 			},
 			{
