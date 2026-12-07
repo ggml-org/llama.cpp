@@ -119,7 +119,6 @@
 	const menuSections = $derived<SettingsSection[]>([
 		...registrySections(SETTINGS_SECTION_SLUGS.GENERAL),
 		...(showMcpServers ? registrySections(SETTINGS_SECTION_SLUGS.EXTENSIONS) : []),
-		...registrySections(SETTINGS_SECTION_SLUGS.IMPORT_EXPORT),
 		...(showAdvanced ? advancedSections : [])
 	]);
 
@@ -157,12 +156,16 @@
 	function openFound(slug: string, key?: string) {
 		form.searchQuery = '';
 
+		// Data is a subsection of General now, so its slug opens General
+		const target =
+			slug === SETTINGS_SECTION_SLUGS.IMPORT_EXPORT ? SETTINGS_SECTION_SLUGS.GENERAL : slug;
+
 		// an advanced section opens by listing it in the menu
-		if (!menuSections.some((section) => section.slug === slug)) {
+		if (!menuSections.some((section) => section.slug === target)) {
 			localConfig[SETTINGS_KEYS.SHOW_ADVANCED_SETTINGS] = true;
 		}
 
-		activeSlug = slug;
+		activeSlug = target;
 		void tick().then(() => (key ? revealSetting(key) : scrollToTop()));
 	}
 
@@ -464,16 +467,22 @@
 				{/if}
 
 				<SettingsHuggingFaceAccount />
+
+				<!-- the data the user owns, as a major block of its own within General -->
+				<SettingsGroup title={SETTINGS_SECTION_TITLES.IMPORT_EXPORT}>
+					<SettingsChatImportExportTab parts={['export', 'import']} />
+				</SettingsGroup>
 			{:else if activeSection.slug === SETTINGS_SECTION_SLUGS.EXTENSIONS}
 				<SettingsChatMcpServersTab enabled={mcpEnabled} />
-			{:else if activeSection.slug === SETTINGS_SECTION_SLUGS.IMPORT_EXPORT}
-				<SettingsChatImportExportTab />
 			{:else if activeSection.slug === SETTINGS_SECTION_SLUGS.TOOLS}
 				<SettingsChatToolsTab />
 			{:else}
 				{@render groups(activeGroups, activeSection.slug)}
 
 				{#if activeSection.slug === SETTINGS_SECTION_SLUGS.DEVELOPER}
+					<!-- the action that cannot be undone waits behind the advanced switch -->
+					<SettingsChatImportExportTab parts={['delete']} />
+
 					<div class="flex justify-end gap-2">
 						<SettingsResetButton onReset={handleReset} />
 
