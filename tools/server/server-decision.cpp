@@ -1,6 +1,6 @@
 #include "server-decision.h"
 
-#include "../../src/llama-ext.h" // staging API: llama_decision_order
+#include "../../src/llama-ext.h" // staging API: llama_pool_span_type
 
 #include <algorithm>
 #include <cctype>
@@ -153,7 +153,7 @@ void server_decision_context::init(const llama_model * model) {
             throw std::runtime_error("decision model has no valid max_head_tokens");
         }
         n_options_max = 255;
-    } else if (model_type == COMMON_DECISION_TYPE_CLEF) {
+    } else if (model_type == COMMON_DECISION_TYPE_CLEF || model_type == COMMON_DECISION_TYPE_CLEF_OMNI) {
         n_options_max   = 255;
         noul_true_first = true;
         choice_sorted   = true;
@@ -410,6 +410,40 @@ static void decision_load_audio(const json & data, std::vector<raw_buffer> & fil
     handle_media(files, data.get<std::string>(), "");
 }
 
+// the joint head reads media grouped by kind, as the model was trained: images, then audio, then video
+std::vector<raw_buffer> decision_order_media(const std::vector<raw_buffer> & files, const mtmd_helper_init_opt & init_opt, bool allow_video) {
+    auto rank_of = [&](const raw_buffer & file) -> int {
+        mtmd_helper_media_meta meta;
+        if (mtmd_helper_get_media_meta(file.data(), file.size(), init_opt, &meta) == 0) {
+            switch (meta.type) {
+                case MTMD_HELPER_MEDIA_TYPE_IMAGE: return 0;
+                case MTMD_HELPER_MEDIA_TYPE_AUDIO: return 1;
+                case MTMD_HELPER_MEDIA_TYPE_VIDEO:
+                    if (!allow_video) {
+                        throw std::invalid_argument("video input is not supported by this model");
+                    }
+                    return 2;
+                default:                           break;
+            }
+        }
+        return 3; // mtmd reports the error when the prompt is tokenized
+    };
+
+    std::vector<std::pair<int, const raw_buffer *>> ranked;
+    ranked.reserve(files.size());
+    for (const auto & file : files) {
+        ranked.emplace_back(rank_of(file), &file);
+    }
+    std::stable_sort(ranked.begin(), ranked.end(), [](const auto & a, const auto & b) { return a.first < b.first; });
+
+    std::vector<raw_buffer> out;
+    out.reserve(files.size());
+    for (const auto & entry : ranked) {
+        out.push_back(*entry.second);
+    }
+    return out;
+}
+
 json server_decision_context::parse_state(const json & body, std::vector<raw_buffer> & files) const {
     if (type == COMMON_DECISION_TYPE_MINICPM_OCR_JEV && !body.at("state").is_string()) {
         throw std::invalid_argument("\"state\" must be the OCR text");
@@ -417,8 +451,8 @@ json server_decision_context::parse_state(const json & body, std::vector<raw_buf
     if (body.contains("videos") && !body.at("videos").is_null() && !body.at("videos").empty()) {
         throw std::invalid_argument("\"videos\" is not supported");
     }
-    // "images" is an alias of "files"
-    for (const char * key : {"files", "images"}) {
+    // "images" and "audio" are aliases of "files"
+    for (const char * key : {"files", "images", "audio"}) {
         if (!body.contains(key) || body.at(key).is_null()) {
             continue;
         }
@@ -1495,15 +1529,15 @@ void server_decision_context::fill_task_set(
     if (n_first >= task.tokens.size()) {
         throw std::runtime_error("unexpected layout of the decision prompt");
     }
-    task.decision.group.assign(task.tokens.size(), 0);
-    std::fill(task.decision.group.end() - n_first, task.decision.group.end(), 1);
+    task.decision.attn_scope.assign(task.tokens.size(), 0);
+    std::fill(task.decision.attn_scope.end() - n_first, task.decision.attn_scope.end(), 1);
     task.decision.label_pos.assign(task.decision.label_groups.size(), task.tokens.size() - 1);
 
     for (size_t k = 1; k < questions.size(); k++) {
         const std::string text = (state.is_null() ? "" : D1_HEADER) + suffix(questions[k]);
         for (const llama_token token : common_tokenize(vocab, text, false, true)) {
             task.tokens.push_back(token);
-            task.decision.group.push_back(k + 1);
+            task.decision.attn_scope.push_back(k + 1);
         }
 
         std::vector<std::string>  texts;
@@ -1553,11 +1587,15 @@ void server_decision_context::fill_task_joint(
     };
     inp = decision_replace_text(decision_sort_keys(inp), CLEF_MARKER, "<<clef ");
 
-    // the template puts one media marker per image
+    // the model reads media grouped by kind: images, then audio, then video
+    // clef-omni: mtmd lays out a video as Qwen3-VL does, the model was trained with the layout of the Qwen3-Omni processor
+    const std::vector<raw_buffer> media = decision_order_media(files, init_opt, type != COMMON_DECISION_TYPE_CLEF_OMNI);
+
+    // the template puts one media marker per file
     json images = json::array();
-    if (!files.empty()) {
+    if (!media.empty()) {
         inp = decision_replace_text(inp, get_media_marker(), " ");
-        for (size_t i = 0; i < files.size(); i++) {
+        for (size_t i = 0; i < media.size(); i++) {
             images.push_back(get_media_marker());
         }
     }
@@ -1579,7 +1617,7 @@ void server_decision_context::fill_task_joint(
     size_t i_piece = 0;
 
     task.tokens = server_tokens(llama_tokens(), false);
-    if (!files.empty()) {
+    if (!media.empty()) {
         // the text before the images is tokenized with them, a vision token separates the pieces anyway
         std::string head;
         while (i_piece < pieces.size() && head.find(get_media_marker()) == std::string::npos) {
@@ -1588,45 +1626,53 @@ void server_decision_context::fill_task_joint(
         if (head.find(get_media_marker()) == std::string::npos || head.find(CLEF_MARKER) != std::string::npos) {
             throw invalid;
         }
-        task.tokens = process_mtmd_prompt(mctx, head, files, init_opt);
-        task.decision.order.resize(task.tokens.size(), LLAMA_DECISION_ORDER_NONE);
+        task.tokens = process_mtmd_prompt(mctx, head, media, init_opt);
+        task.decision.span.resize(task.tokens.size(), 0);
     }
 
     size_t i_question = 0;
+    size_t n_scores   = 0;
     for (; i_piece < pieces.size(); i_piece++) {
         std::string piece = pieces[i_piece];
-        int32_t order = LLAMA_DECISION_ORDER_NONE;
+        int32_t type = LLAMA_POOL_SPAN_TYPE_DEFAULT;
         if (string_starts_with(piece, CLEF_MARK_QUESTION)) {
             piece = piece.substr(CLEF_MARK_QUESTION.size());
             if (i_question >= questions.size()) {
                 throw invalid;
             }
             switch (questions[i_question++].type) {
-                case SERVER_DECISION_QUESTION_NOUL:   order = LLAMA_DECISION_ORDER_QUESTION_NOUL;   break;
-                case SERVER_DECISION_QUESTION_CHOICE: order = LLAMA_DECISION_ORDER_QUESTION_CHOICE; break;
-                case SERVER_DECISION_QUESTION_SCORE:  order = LLAMA_DECISION_ORDER_QUESTION_SCORE;  break;
+                case SERVER_DECISION_QUESTION_NOUL:   type = LLAMA_POOL_SPAN_TYPE_DECISION_QUESTION_NOUL;   break;
+                case SERVER_DECISION_QUESTION_CHOICE: type = LLAMA_POOL_SPAN_TYPE_DECISION_QUESTION_CHOICE; break;
+                case SERVER_DECISION_QUESTION_SCORE:  type = LLAMA_POOL_SPAN_TYPE_DECISION_QUESTION_SCORE;  break;
             }
         } else if (string_starts_with(piece, CLEF_MARK_OPTION)) {
             piece = piece.substr(CLEF_MARK_OPTION.size());
-            order = LLAMA_DECISION_ORDER_OPTION;
-            task.decision.n_scores++;
+            type = LLAMA_POOL_SPAN_TYPE_DECISION_OPTION;
+            n_scores++;
         }
 
         const llama_tokens piece_tokens = common_tokenize(vocab, piece, false, true);
-        if (order != LLAMA_DECISION_ORDER_NONE && piece_tokens.empty()) {
+        if (type != LLAMA_POOL_SPAN_TYPE_DEFAULT && piece_tokens.empty()) {
             throw std::invalid_argument("the instructions and the options of a question must not be empty");
         }
         for (const llama_token token : piece_tokens) {
             task.tokens.push_back(token);
         }
-        task.decision.order.resize(task.tokens.size(), order);
+
+        // each question and each option is one span
+        int32_t span = 0;
+        if (type != LLAMA_POOL_SPAN_TYPE_DEFAULT) {
+            task.decision.span_types.push_back(type);
+            span = task.decision.span_types.size();
+        }
+        task.decision.span.resize(task.tokens.size(), span);
     }
 
     size_t n_options = 0;
     for (const auto & question : questions) {
         n_options += question.options.size();
     }
-    if (i_question != questions.size() || (size_t) task.decision.n_scores != n_options) {
+    if (i_question != questions.size() || n_scores != n_options) {
         throw invalid;
     }
 }

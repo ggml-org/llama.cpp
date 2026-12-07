@@ -1,0 +1,96 @@
+<!--
+	The few settings most people change, as rows: a choice as a toggle group and a switch at the
+	row's end, a text under its label. The dialog's Save applies them, as every other field's.
+-->
+<script lang="ts">
+	import { Label } from '@ggml-org/llama-ui/ui/label';
+	import { Switch } from '@ggml-org/llama-ui/ui/switch';
+	import { Textarea } from '@ggml-org/llama-ui/ui/textarea';
+	import * as ToggleGroup from '@ggml-org/llama-ui/ui/toggle-group';
+	import { ICON_CLASS_DEFAULT, SETTINGS_KEYS } from '#lib/constants/index.ts';
+	import { SettingsFieldType } from '#lib/enums/settings.enums.ts';
+	import { useSettingsFieldDefaults } from '#lib/hooks/use-settings-field-defaults.svelte.ts';
+
+	interface Props {
+		fields: SettingsFieldConfig[];
+		localConfig: SettingsConfigType;
+		onConfigChange: (key: string, value: string | boolean) => void;
+		onThemeChange?: (theme: string) => void;
+	}
+
+	let { fields, localConfig, onConfigChange, onThemeChange }: Props = $props();
+
+	const fieldDefaults = useSettingsFieldDefaults(() => localConfig);
+
+	function handleChoice(key: string, value: string) {
+		// a toggle group lets its pressed key be released; a setting keeps its value
+		if (!value) return;
+
+		if (key === SETTINGS_KEYS.THEME && onThemeChange) onThemeChange(value);
+		else onConfigChange(key, value);
+	}
+</script>
+
+<div class="flex flex-col gap-6">
+	{#each fields as field (field.key)}
+		{#if field.type === SettingsFieldType.SELECT}
+			<div class="flex items-center justify-between gap-6">
+				<Label class="text-label" for={field.key}>{field.label}</Label>
+
+				<ToggleGroup.Root
+					class="w-fit"
+					id={field.key}
+					onValueChange={(value) => handleChoice(field.key, value)}
+					type="single"
+					value={String(localConfig[field.key] ?? '')}
+				>
+					{#each field.options ?? [] as option (option.value)}
+						<ToggleGroup.Item aria-label={option.label} title={option.label} value={option.value}>
+							{#if option.icon}
+								<option.icon class={ICON_CLASS_DEFAULT} />
+							{:else}
+								{option.label}
+							{/if}
+						</ToggleGroup.Item>
+					{/each}
+				</ToggleGroup.Root>
+			</div>
+		{:else if field.type === SettingsFieldType.CHECKBOX}
+			<div class="flex items-center justify-between gap-12">
+				<div class="grid gap-1.5">
+					<Label class="text-label" for={field.key}>{field.label}</Label>
+
+					{#if fieldDefaults.helpOf(field)}
+						<p class="text-caption text-muted-foreground">{fieldDefaults.helpOf(field)}</p>
+					{/if}
+				</div>
+
+				<Switch
+					checked={Boolean(localConfig[field.key])}
+					disabled={fieldDefaults.isLocked(field)}
+					id={field.key}
+					onCheckedChange={(checked) => onConfigChange(field.key, checked)}
+					size="md"
+				/>
+			</div>
+		{:else if field.type === SettingsFieldType.TEXTAREA}
+			<div class="grid gap-2">
+				<div class="grid gap-1.5">
+					<Label class="text-label" for={field.key}>{field.label}</Label>
+
+					{#if field.help}
+						<p class="text-caption text-muted-foreground">{field.help}</p>
+					{/if}
+				</div>
+
+				<Textarea
+					class="min-h-24 w-full"
+					id={field.key}
+					oninput={(event) => onConfigChange(field.key, event.currentTarget.value)}
+					placeholder={field.placeholder ?? ''}
+					value={String(localConfig[field.key] ?? '')}
+				/>
+			</div>
+		{/if}
+	{/each}
+</div>

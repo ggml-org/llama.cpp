@@ -216,14 +216,33 @@ static value exec_binary_op(context & ctx, const token & op, value left_val, val
             }
             return mk_val<value_float>(std::floor(a / b));
         } else if (op.value == "%") {
-            double rem = std::fmod(a, b);
-            JJ_DEBUG("Modulo operation: %f %% %f = %f", a, b, rem);
-            bool is_float = is_val<value_float>(left_val) || is_val<value_float>(right_val);
-            if (is_float) {
-                return mk_val<value_float>(rem);
-            } else {
-                return mk_val<value_int>(float_to_int(rem));
+            // python semantics: result has the sign of the divisor
+            if (is_val<value_int>(left_val) && is_val<value_int>(right_val)) {
+                const int64_t x = left_val->as_int();
+                const int64_t y = right_val->as_int();
+                if (y == 0) {
+                    throw std::runtime_error("integer modulo by zero");
+                }
+                if (y == -1) {
+                    // INT64_MIN % -1 is UB
+                    return mk_val<value_int>(0);
+                }
+                int64_t r = x % y;
+                if (r != 0 && (r < 0) != (y < 0)) {
+                    r += y;
+                }
+                return mk_val<value_int>(r);
             }
+            double rem = std::fmod(a, b);
+            if (rem != 0) {
+                if ((rem < 0) != (b < 0)) {
+                    rem += b;
+                }
+            } else {
+                rem = std::copysign(0.0, b);
+            }
+            JJ_DEBUG("Modulo operation: %f %% %f = %f", a, b, rem);
+            return mk_val<value_float>(rem);
         } else if (op.value == "<") {
             JJ_DEBUG("Comparison operation: %f < %f is %d", a, b, a < b);
             return mk_val<value_bool>(a < b);
@@ -537,8 +556,23 @@ value for_statement::execute_impl(context & ctx) const {
         iterable_val = mk_val<value_array>();
     }
 
-    if (!is_val<value_array>(iterable_val) && !is_val<value_object>(iterable_val)) {
+    if (!is_val<value_array>(iterable_val) && !is_val<value_object>(iterable_val) && !is_val<value_string>(iterable_val)) {
         throw std::runtime_error("Expected iterable or object type in for loop: got " + iterable_val->type());
+    }
+
+    if (is_val<value_string>(iterable_val)) {
+        // FIXME: byte-based iteration splits UTF-8 codepoints in multibyte strings
+        // iterable_val is rebound below, so hold an explicit reference to the source
+        const value str_owner = iterable_val;
+        const auto * str_val = cast_val<value_string>(str_owner);
+        std::vector<value> chars;
+        chars.reserve(str_val->val_str.length());
+        for (size_t i = 0; i < str_val->val_str.length(); ++i) {
+            if (auto byte = str_val->val_str.byte_at(i)) {
+                chars.push_back(mk_val<value_string>(std::string(1, *byte)));
+            }
+        }
+        iterable_val = mk_val<value_array>(std::move(chars));
     }
 
     std::vector<value> items;
@@ -951,8 +985,18 @@ value member_expression::execute_impl(context & ctx) const {
                     val = arr->as_array().at(static_cast<size_t>(index));
                 }
             } else { // value_string
-                if (index >= 0) {
-                    const auto byte = cast_val<value_string>(object)->val_str.byte_at(static_cast<size_t>(index));
+                // FIXME: byte-based indexing splits UTF-8 codepoints in multibyte strings
+                const auto * str = cast_val<value_string>(object);
+                const auto len = str->val_str.length();
+                if (index < 0) {
+                    // Avoid negating INT64_MIN.
+                    const uint64_t distance = static_cast<uint64_t>(-(index + 1)) + 1;
+                    index = distance <= len
+                        ? static_cast<int64_t>(len - distance)
+                        : -1;
+                }
+                if (index >= 0 && static_cast<uint64_t>(index) < len) {
+                    const auto byte = str->val_str.byte_at(static_cast<size_t>(index));
                     if (byte) {
                         val = mk_val<value_string>(std::string(1, *byte));
                     }

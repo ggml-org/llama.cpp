@@ -16,9 +16,11 @@
 	} from '@ggml-org/llama-voice';
 	import {
 		SettingsChatFields,
-		SettingsChatFieldsInset
+		SettingsChatFieldsInset,
+		SettingsInfoTooltip
 	} from '#lib/components/app/settings/index.ts';
 	import {
+		SETTING_CONFIG_DETAILS,
 		SETTING_CONFIG_INFO,
 		SETTINGS_KEYS,
 		VOICE_GGUF_EXTENSION_PATTERN,
@@ -53,15 +55,14 @@
 		NO_AUDIO: 'It has no audio input, so voice input is not available on this server.',
 		ONE_MODEL: 'This server runs one model, which transcribes your voice when it has audio input.',
 		ONE_MODEL_NAMED: 'This server runs one model,',
-		TRANSCRIPTION_MODEL: 'Transcription model',
-		TRANSCRIPTION_NOTE:
-			"Only models with audio input are listed. A model you pick here is loaded on the server when you dictate, if it isn't loaded already."
+		TRANSCRIPTION_MODEL: 'Transcription model'
 	} as const;
 
 	const KEY = SETTINGS_KEYS.VOICE_TRANSCRIPTION_MODEL;
 
-	// the pickers sit right after the Voice input field
+	// the pickers sit right after the Voice input field, or first where there is none
 	let splitAt = $derived(fields.findIndex((f) => f.key === SETTINGS_KEYS.VOICE_INPUT_MODE) + 1);
+	let showPickers = $derived(splitAt > 0);
 	let isRouter = $derived(serverStore.isRouterMode);
 	let current = $derived(String(localConfig[KEY] ?? VOICE_TRANSCRIPTION_MODEL_AUTO));
 
@@ -131,6 +132,12 @@
 			...list.filter((option) => option.value)
 		];
 	});
+	// why the names are missing goes with the rest of the explanation
+	let micDetails = $derived(
+		micNamesHidden
+			? `${SETTING_CONFIG_DETAILS[MIC_KEY]} ${VOICE_TAB_TEXT.MIC_NAMES_HIDDEN}`
+			: SETTING_CONFIG_DETAILS[MIC_KEY]
+	);
 	let micLabel = $derived(
 		micOptions.find((option) => option.value === micCurrent)?.label ??
 			VOICE_SETTINGS_LABEL.automatic
@@ -175,7 +182,11 @@
 
 {#snippet microphonePicker()}
 	<div class="space-y-2" data-slot={VOICE_TAB_SLOTS.MICROPHONE}>
-		<Label class="text-label" for={MIC_KEY}>{VOICE_TAB_TEXT.MICROPHONE}</Label>
+		<div class="flex items-center gap-2">
+			<Label class="text-label" for={MIC_KEY}>{VOICE_TAB_TEXT.MICROPHONE}</Label>
+
+			<SettingsInfoTooltip text={micDetails} />
+		</div>
 
 		<Select.Root
 			onValueChange={(value) => onConfigChange(MIC_KEY, value)}
@@ -192,16 +203,18 @@
 		</Select.Root>
 
 		<p class="mt-1 text-caption text-muted-foreground">{SETTING_CONFIG_INFO[MIC_KEY]}</p>
-
-		{#if micNamesHidden}
-			<p class="text-caption text-muted-foreground">{VOICE_TAB_TEXT.MIC_NAMES_HIDDEN}</p>
-		{/if}
 	</div>
 {/snippet}
 
 {#snippet transcriptionModelPicker()}
 	<div class="space-y-2" data-slot={VOICE_TAB_SLOTS.TRANSCRIPTION_MODEL}>
-		<Label class="text-label" for={KEY}>{VOICE_TAB_TEXT.TRANSCRIPTION_MODEL}</Label>
+		<div class="flex items-center gap-2">
+			<Label class="text-label" for={KEY}>{VOICE_TAB_TEXT.TRANSCRIPTION_MODEL}</Label>
+
+			{#if isRouter}
+				<SettingsInfoTooltip text={SETTING_CONFIG_DETAILS[KEY]} />
+			{/if}
+		</div>
 
 		{#if isRouter}
 			<Select.Root
@@ -231,15 +244,7 @@
 				</Select.Content>
 			</Select.Root>
 
-			<p class="mt-1 text-caption text-muted-foreground">
-				{SETTING_CONFIG_INFO[KEY]} Only models with audio input are listed.
-			</p>
-
-			<p class="text-caption text-muted-foreground">
-				A model you pick here is loaded on the server when you dictate, alongside the chat model, if
-				it isn't loaded already. A server that keeps one model at a time (<code>--models-max 1</code
-				>) unloads the chat model to do it.
-			</p>
+			<p class="mt-1 text-caption text-muted-foreground">{SETTING_CONFIG_INFO[KEY]}</p>
 		{:else}
 			<p class="text-body-sm text-muted-foreground">{@render singleModelNote()}</p>
 		{/if}
@@ -275,47 +280,44 @@
 
 {#snippet microphoneNote()}
 	{SETTING_CONFIG_INFO[MIC_KEY]}
-
-	{#if micNamesHidden}
-		{VOICE_TAB_TEXT.MIC_NAMES_HIDDEN}
-	{/if}
 {/snippet}
 
 {#snippet transcriptionNote()}
 	{SETTING_CONFIG_INFO[KEY]}
-	{VOICE_TAB_TEXT.TRANSCRIPTION_NOTE}
 {/snippet}
 
 {#if inset}
 	<div class="flex flex-col gap-8">
 		<SettingsChatFieldsInset fields={fields.slice(0, splitAt)} {localConfig} {onConfigChange} />
 
-		{@render insetPicker(
-			VOICE_TAB_TEXT.MICROPHONE,
-			micCurrent,
-			micLabel,
-			(value) => onConfigChange(MIC_KEY, value),
-			micOptions,
-			[],
-			microphoneNote,
-			VOICE_TAB_SLOTS.MICROPHONE
-		)}
-
-		{#if isRouter}
+		{#if showPickers}
 			{@render insetPicker(
-				VOICE_TAB_TEXT.TRANSCRIPTION_MODEL,
-				current,
-				selectedLabel,
-				(value) => onConfigChange(KEY, value),
-				[{ label: VOICE_SETTINGS_LABEL.automatic, value: VOICE_TRANSCRIPTION_MODEL_AUTO }],
-				optionGroups,
-				transcriptionNote,
-				VOICE_TAB_SLOTS.TRANSCRIPTION_MODEL
+				VOICE_TAB_TEXT.MICROPHONE,
+				micCurrent,
+				micLabel,
+				(value) => onConfigChange(MIC_KEY, value),
+				micOptions,
+				[],
+				microphoneNote,
+				VOICE_TAB_SLOTS.MICROPHONE
 			)}
-		{:else}
-			<p class="inset-list-caption" data-slot={VOICE_TAB_SLOTS.TRANSCRIPTION_MODEL}>
-				{@render singleModelNote()}
-			</p>
+
+			{#if isRouter}
+				{@render insetPicker(
+					VOICE_TAB_TEXT.TRANSCRIPTION_MODEL,
+					current,
+					selectedLabel,
+					(value) => onConfigChange(KEY, value),
+					[{ label: VOICE_SETTINGS_LABEL.automatic, value: VOICE_TRANSCRIPTION_MODEL_AUTO }],
+					optionGroups,
+					transcriptionNote,
+					VOICE_TAB_SLOTS.TRANSCRIPTION_MODEL
+				)}
+			{:else}
+				<p class="inset-list-caption" data-slot={VOICE_TAB_SLOTS.TRANSCRIPTION_MODEL}>
+					{@render singleModelNote()}
+				</p>
+			{/if}
 		{/if}
 
 		<SettingsChatFieldsInset fields={fields.slice(splitAt)} {localConfig} {onConfigChange} />
@@ -324,9 +326,11 @@
 	<div class="space-y-6">
 		<SettingsChatFields fields={fields.slice(0, splitAt)} {localConfig} {onConfigChange} />
 
-		{@render microphonePicker()}
+		{#if showPickers}
+			{@render microphonePicker()}
 
-		{@render transcriptionModelPicker()}
+			{@render transcriptionModelPicker()}
+		{/if}
 
 		<SettingsChatFields fields={fields.slice(splitAt)} {localConfig} {onConfigChange} />
 	</div>

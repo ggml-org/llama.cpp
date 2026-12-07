@@ -2,10 +2,12 @@
 // desktop menu's search and sections, opening on the models in reach when there are any.
 
 import ModelsSelector from '#lib/components/app/models/ModelsSelector/ModelsSelector.svelte';
+import { SETTING_CONFIG_DEFAULT, SETTINGS_KEYS } from '#lib/constants/index.ts';
 import { ServerRole } from '#lib/enums/index.ts';
 import { ModelsService } from '#lib/services/models.service.ts';
 import { serverStore } from '#lib/stores/llama-server.svelte.ts';
 import { modelsStore } from '#lib/stores/models/index.svelte.ts';
+import { settingsStore } from '#lib/stores/settings/index.svelte.ts';
 import type { ModelOption } from '#lib/types/models.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { page } from 'vitest/browser';
@@ -29,6 +31,8 @@ const other: ModelOption = {
 describe('model picker drawer on a phone', () => {
 	beforeEach(async () => {
 		serverStore.role = ServerRole.ROUTER;
+		// the two models differ only by their quantization, so its badge tells them apart
+		settingsStore.updateConfig(SETTINGS_KEYS.SHOW_MODEL_QUANTIZATION, true);
 		// the picker mounts a fetch of its own: serve it the same two models, so
 		// the list it rebuilds does not clear the seeded one mid-test
 		vi.spyOn(ModelsService, 'list').mockResolvedValue({
@@ -42,6 +46,10 @@ describe('model picker drawer on a phone', () => {
 	afterEach(async () => {
 		modelsStore.models = [];
 		modelsStore.recentModelIds = [];
+		settingsStore.updateConfig(
+			SETTINGS_KEYS.SHOW_MODEL_QUANTIZATION,
+			SETTING_CONFIG_DEFAULT[SETTINGS_KEYS.SHOW_MODEL_QUANTIZATION]
+		);
 		vi.restoreAllMocks();
 		await page.viewport(DESKTOP.width, DESKTOP.height);
 	});

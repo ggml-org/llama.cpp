@@ -81,6 +81,58 @@ static inline float ue4m3_to_fp32(uint8_t x) {
     return e == 0 ? m*(1.0f/512.0f) : as_type<float>((uint32_t) (((e + 120) << 23) | (m << 20)));
 }
 
+// OCP FP8 E4M3: signed, 4 exponent bits with bias 7, 3 mantissa bits
+static inline float f8_e4m3_to_fp32(uint8_t x) {
+    const uint8_t ax = x & 0x7F;
+    if (ax == 0x7F) {
+        return NAN;
+    }
+
+    const uint32_t exp = (ax >> 3) & 0xF;
+    const uint32_t man = ax & 0x7;
+    const float value = exp == 0
+        ? (float) man * (1.0f/512.0f)
+        : as_type<float>(((exp + 120) << 23) | (man << 20));
+
+    return as_type<float>(as_type<uint32_t>(value) | ((uint32_t) (x & 0x80) << 24));
+}
+
+static inline int f8_e4m3_round_to_nearest_even(float x) {
+    return (int) rint(x);
+}
+
+// saturating conversion only; infinities and overflow clamp to +/-448
+static inline uint8_t fp32_to_f8_e4m3(float x) {
+    const uint8_t sign = signbit(x) ? 0x80 : 0;
+    x = fabs(x);
+
+    if (isnan(x)) {
+        return 0x7F;
+    }
+    if (x == 0.0f) {
+        return sign;
+    }
+    if (isinf(x) || x >= 448.0f) {
+        return sign | 0x7E;
+    }
+    if (x < 0.015625f) {
+        return sign | (uint8_t) f8_e4m3_round_to_nearest_even(x * 512.0f);
+    }
+
+    int exp;
+    const float mantissa = frexp(x, exp) * 2.0f;
+    int encoded_exp = exp + 6;
+    int encoded_man = f8_e4m3_round_to_nearest_even((mantissa - 1.0f) * 8.0f);
+    if (encoded_man == 8) {
+        encoded_man = 0;
+        encoded_exp++;
+    }
+    if (encoded_exp > 15 || (encoded_exp == 15 && encoded_man > 6)) {
+        return sign | 0x7E;
+    }
+    return sign | (uint8_t) (encoded_exp << 3) | (uint8_t) encoded_man;
+}
+
 static inline float dot(float x, float y) {
     return x*y;
 }
@@ -119,23 +171,6 @@ inline T erf_approx(T x) {
     T t = 1.0f / (1.0f + p_erf * x);
     T y = 1.0f - (((((a5_erf * t + a4_erf) * t) + a3_erf) * t + a2_erf) * t + a1_erf) * t * exp(-x * x);
     return sign_x * y;
-}
-
-template<typename T> T elu_approx(T x);
-
-template<> inline float elu_approx<float>(float x) {
-    return (x > 0.f) ? x : (exp(x) - 1);
-}
-
-template<> inline float4 elu_approx<float4>(float4 x) {
-    float4 res;
-
-    res[0] = (x[0] > 0.0f) ? x[0] : (exp(x[0]) - 1.0f);
-    res[1] = (x[1] > 0.0f) ? x[1] : (exp(x[1]) - 1.0f);
-    res[2] = (x[2] > 0.0f) ? x[2] : (exp(x[2]) - 1.0f);
-    res[3] = (x[3] > 0.0f) ? x[3] : (exp(x[3]) - 1.0f);
-
-    return res;
 }
 
 template <typename T> struct value_type;

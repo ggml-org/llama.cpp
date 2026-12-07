@@ -5,9 +5,7 @@
  * (e.g. the desktop sidebar's expanded/collapsed state, which the sidebar
  * controls and the chat tab bar reacts to).
  */
-
 import {
-	MODELS_ROUTE_ID,
 	ROUTES,
 	SETTINGS_KEYS,
 	SIDEBAR_COLLAPSED_SECTIONS_LOCALSTORAGE_KEY,
@@ -22,10 +20,18 @@ import { deviceStore } from '#lib/stores/device.svelte.ts';
 import { settingsStore } from '#lib/stores/settings/index.svelte.ts';
 import type { Group } from '#lib/types/groups.js';
 import { remToPx } from '#lib/utils/css.ts';
+import { goto } from '#lib/utils/navigation.ts';
 import { browser } from '$app/env';
-import { goto } from '$app/navigation';
+import { resolve } from '$app/paths';
 import { page } from '$app/state';
+import type { ResolvedPathname } from '$app/types';
 import { SvelteSet } from 'svelte/reactivity';
+
+interface ConversationShareOptions {
+	conversationId: string;
+	/** The message a share can end at, when it was started from one. */
+	messageId?: string;
+}
 
 interface GroupDialogOptions {
 	/** Group to rename; without it the dialog creates a new one. */
@@ -75,6 +81,18 @@ class UiStore {
 	/** Set when a flow outside the chat wants the composer focused once it can take it. */
 	composerFocusRequested = $state(false);
 
+	/** Conversation the archive dialog asks about, `null` while closed. */
+	conversationArchiveId = $state<string | null>(null);
+
+	/** Conversation the delete dialog asks about, `null` while closed. */
+	conversationDeleteId = $state<string | null>(null);
+
+	/** Conversation the rename dialog edits, `null` while closed. */
+	conversationRenameId = $state<string | null>(null);
+
+	/** The share the share dialog is open for, `null` while closed. */
+	conversationShare = $state<ConversationShareOptions | null>(null);
+
 	/** Repo the Discover dialog selects when it opens, set by a model row. */
 	discoverModelFocus = $state<string | null>(null);
 
@@ -102,7 +120,7 @@ class UiStore {
 	modelDetailsFocus = $state<string | null>(null);
 
 	/** Route the models page returns to: the last page visited before it. */
-	modelsReturnRoute: string = ROUTES.START;
+	modelsReturnRoute: ResolvedPathname = resolve(ROUTES.START);
 	/** Bumped to close every open models selector; a counter, so no selector has to reset it. */
 	modelsSelectorCloseSignal = $state(0);
 	/** Section ids in the order the user dragged them into, kept across reloads. */
@@ -112,9 +130,16 @@ class UiStore {
 
 	#isSidebarExpanded = $state(this.loadSidebarExpanded());
 
-	/** Whether Discover is turned on; every Discover entry point hides without it. */
+	/**
+	 * Whether Discover is available: the Hugging Face Hub API finds the models on the Hub, and the
+	 * models manager is where they are downloaded and loaded. Every Discover entry point hides
+	 * without both.
+	 */
 	get isDiscoverEnabled(): boolean {
-		return Boolean(settingsStore.getConfig(SETTINGS_KEYS.ENABLE_DISCOVER_MODELS));
+		return (
+			Boolean(settingsStore.getConfig(SETTINGS_KEYS.USE_HUGGING_FACE_HUB)) &&
+			this.isModelsManagerShown
+		);
 	}
 
 	/** Whether the model details drawer is open. */
@@ -133,7 +158,7 @@ class UiStore {
 
 	/** Whether the models manager route is the current page. */
 	get isModelsPageOpen(): boolean {
-		return page.route.id === MODELS_ROUTE_ID;
+		return page.route.id === ROUTES.MODELS;
 	}
 
 	/** Whether the desktop sidebar is expanded (open); remembered across reloads on desktop. */
@@ -193,6 +218,26 @@ class UiStore {
 		return !this.collapsedSidebarSections.has(id);
 	}
 
+	/** Ask to file a conversation away, from any of its menus. */
+	openConversationArchive(conversationId: string): void {
+		this.conversationArchiveId = conversationId;
+	}
+
+	/** Ask to delete a conversation, from any of its menus. */
+	openConversationDelete(conversationId: string): void {
+		this.conversationDeleteId = conversationId;
+	}
+
+	/** Rename a conversation, from any of its menus. */
+	openConversationRename(conversationId: string): void {
+		this.conversationRenameId = conversationId;
+	}
+
+	/** Share a conversation to Hugging Face, from any of its menus or from a message. */
+	openConversationShare(options: ConversationShareOptions): void {
+		this.conversationShare = options;
+	}
+
 	/** Open the group dialog to create a group, or to rename `groupId`. */
 	openGroupDialog(options: GroupDialogOptions = {}): void {
 		this.groupDialog = options;
@@ -225,7 +270,7 @@ class UiStore {
 	openModelsManager(): void {
 		if (!this.isModelsManagerShown || this.isModelsPageOpen) return;
 
-		void goto(ROUTES.MODELS);
+		void goto(resolve(ROUTES.MODELS));
 	}
 
 	/**
@@ -261,7 +306,8 @@ class UiStore {
 	rememberModelsReturnRoute(): void {
 		if (this.isModelsPageOpen) return;
 
-		this.modelsReturnRoute = page.url.hash || ROUTES.START;
+		// with the hash router, the page's hash is its resolved URL
+		this.modelsReturnRoute = (page.url.hash as ResolvedPathname) || resolve(ROUTES.START);
 	}
 	/** Ask the composer to take focus, e.g. after a dialog closes onto the chat. */
 	requestComposerFocus(): void {

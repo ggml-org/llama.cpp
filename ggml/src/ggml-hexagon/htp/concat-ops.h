@@ -25,6 +25,8 @@ struct htp_concat_regular_params {
 
 struct htp_concat_transposed_params {
     struct fastdiv_values div_ne2;
+    struct fastdiv_values div_ne11;
+    struct fastdiv_values div_ne12_ne11;
 };
 
 struct htp_concat_kernel_params {

@@ -1380,10 +1380,8 @@ class tinyBLAS_Q0_VXE {
     static constexpr bool has_min = std::is_same<TB, block_q8_1>::value;
 
     static int32x4_t dot_s8_wide(int8x16_t v_x, int8x16_t v_y) {
-        const int16x8_t v_even = vec_mule(v_x, v_y);
-        const int16x8_t v_odd  = vec_mulo(v_x, v_y);
-        // Two (-128) * (-128) products can overflow a signed 16-bit sum.
-        return vec_unpackh(v_even) + vec_unpackl(v_even) + vec_unpackh(v_odd) + vec_unpackl(v_odd);
+        // v_y is never -128, so the sum of two products fits in 16 bits
+        return vec_paddl_s16(vec_meadd(v_x, v_y, vec_mulo(v_x, v_y)));
     }
 
     static int32x4_t dot(int8x16_t v_xl, int8x16_t v_xh, int8x16_t v_yl, int8x16_t v_yh) {
@@ -1531,10 +1529,13 @@ class tinyBLAS_QK_VXE {
 
                 // the columns are in the inner loop, so that their sums do not wait for each other
                 int32x4_t v_dot[RN] = {};
-                for (int32_t g = 0; g < n_group; ++g) {
+                for (int32_t g = 0; g < n_group; g += group_step) {
                     for (int32_t j = 0; j < RN; ++j) {
                         const int8x16_t v_y = vec_xl(0, y_qs[j] + 16 * g);
-                        const int16x8_t v_xy = vec_meadd(v_x[g], v_y, vec_mulo(v_x[g], v_y));
+                        int16x8_t v_xy = vec_meadd(v_x[g], v_y, vec_mulo(v_x[g], v_y));
+                        if (group_step == 2) {
+                            v_xy = ggml_vec_dot_s16(v_xy, v_x[g + 1], vec_xl(0, y_qs[j] + 16 * (g + 1)));
+                        }
                         v_dot[j] = vec_meadd(v_xy, v_scale[g], vec_moadd(v_xy, v_scale[g], v_dot[j]));
                     }
                 }
@@ -1573,6 +1574,9 @@ class tinyBLAS_QK_VXE {
 
     // Q3_K and Q6_K have no minimum, their weights are loaded as signed values.
     static constexpr bool has_min = !std::is_same<TA, block_q3_K>::value && !std::is_same<TA, block_q6_K>::value;
+
+    // Q4_K and Q5_K sum 2 groups with the same scale in 16 bits, 4 products of at most 31 * 127 fit
+    static constexpr int32_t group_step = std::is_same<TA, block_q4_K>::value || std::is_same<TA, block_q5_K>::value ? 2 : 1;
 
     static float dmin(const block_q2_K & x) { return unhalf(x.dmin); }
     static float dmin(const block_q4_K & x) { return unhalf(x.dmin); }

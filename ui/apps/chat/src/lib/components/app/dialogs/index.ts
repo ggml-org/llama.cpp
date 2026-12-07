@@ -97,6 +97,40 @@ export { default as DialogSearch } from './DialogSearch.svelte';
 export { default as DialogConfirmDownload } from './DialogConfirmDownload.svelte';
 
 /**
+ * **DialogConfirmToolChange** - Confirm changing tools mid-conversation
+ *
+ * Mounted once in the root layout: opens while a tools switch of a conversation the model has
+ * answered waits, since the change makes the next message process the whole conversation again.
+ */
+export { default as DialogConfirmToolChange } from './DialogConfirmToolChange.svelte';
+
+/**
+ * **DialogConversationArchive** - Confirm filing a conversation away
+ *
+ * Non-destructive confirmation shared by every conversation archive entry
+ * point: filing a chat away takes it out of the sidebar until it is restored.
+ *
+ * @example
+ * ```svelte
+ * <DialogConversationArchive
+ *   bind:open={showArchive}
+ *   onConfirm={handleArchive}
+ *   onCancel={() => (showArchive = false)}
+ * />
+ * ```
+ */
+export { default as DialogConversationArchive } from './DialogConversationArchive.svelte';
+
+/**
+ * **DialogConfirmDictationUnlink** - Confirm that a model stops transcribing dictation
+ *
+ * The conversation's model cannot hear, so the dictation model is loaded for the microphone
+ * alone and unlinking it unloads it too. Rendered by the model row's microphone and by the
+ * phone's row menu, while the surface keeps the pending model so its copy stays rendered.
+ */
+export { default as DialogConfirmDictationUnlink } from './DialogConfirmDictationUnlink.svelte';
+
+/**
  * **DialogConversationDelete** - Confirm deleting a conversation
  *
  * Destructive confirmation shared by every conversation delete entry point
@@ -144,6 +178,16 @@ export { default as DialogConversationDelete } from './DialogConversationDelete.
  * ```
  */
 export { default as DialogConversationRename } from './DialogConversationRename.svelte';
+
+/**
+ * **DialogConversationShare** - Share a conversation to Hugging Face
+ *
+ * Uploads a conversation, or its branch up to a message, to a dataset of the user's Hugging
+ * Face account as an agent trace. The dialog itself (sign-in, dataset picker, upload) is
+ * `HfShareDialog` of @ggml-org/llama-huggingface; this component says what a conversation is:
+ * its scopes and its trace. It opens from `uiStore.conversationShare`, so it is mounted once.
+ */
+export { default as DialogConversationShare } from './DialogConversationShare.svelte';
 
 /**
  * **DialogGroup** - Name a new sidebar group, or rename one

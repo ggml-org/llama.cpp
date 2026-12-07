@@ -31,7 +31,7 @@ typedef uint64_t ggml_cuda_thread_mask_t;
 #define CU_MEM_ALLOCATION_TYPE_PINNED hipMemAllocationTypePinned
 #define CU_MEM_LOCATION_TYPE_DEVICE hipMemLocationTypeDevice
 #define CU_MEM_ACCESS_FLAGS_PROT_READWRITE hipMemAccessFlagsProtReadWrite
-#define CU_CHECK(fn) {hipError_t err = fn; if(err != hipSuccess) { GGML_ABORT("HipVMM Failure: %s\n", hipGetErrorString(err)); }}
+#define CU_CHECK(fn) do { hipError_t err_ = (fn); if (err_ != hipSuccess) { GGML_ABORT("HipVMM Failure: %s\n", hipGetErrorString(err_)); } } while (0)
 #define cublasStrsmBatched hipblasStrsmBatched
 #define cublasCreate hipblasCreate
 #define cublasDestroy hipblasDestroy
@@ -332,4 +332,41 @@ static __device__ __forceinline__ uint32_t ggml_hip_perm(const uint32_t hi, cons
 #else
     return __builtin_amdgcn_perm(hi, lo, sel);
 #endif // __has_builtin(__builtin_amdgcn_is_invocable)
+}
+
+// DPP control codes.
+#define GGML_HIP_DPP_QUAD_PERM_1032  0x0b1 // quad_perm:[1,0,3,2]
+#define GGML_HIP_DPP_QUAD_PERM_2301  0x04e // quad_perm:[2,3,0,1]
+#define GGML_HIP_DPP_QUAD_PERM_ID    0x0e4 // quad_perm:[0,1,2,3]
+#define GGML_HIP_DPP_ROW_HALF_MIRROR 0x141 // row_half_mirror
+#define GGML_HIP_DPP_ROW_ROR_8       0x128 // row_ror:8
+#define GGML_HIP_DPP_ROW_BCAST_15    0x142 // row_bcast:15, GCN/CDNA only
+#define GGML_HIP_DPP_ROW_BCAST_31    0x143 // row_bcast:31, GCN/CDNA only
+#define GGML_HIP_DPP_ROW_SHR_1       0x111 // row_shr:1
+#define GGML_HIP_DPP_ROW_SHR_2       0x112 // row_shr:2
+#define GGML_HIP_DPP_ROW_SHR_4       0x114 // row_shr:4
+#define GGML_HIP_DPP_ROW_SHR_8       0x118 // row_shr:8
+#define GGML_HIP_DPP_WAVE_ROR_1      0x13c // wave_ror:1
+
+// DS swizzle mask codes.
+#define GGML_HIP_SWIZZLE_SWAP16      0x401F // XOR16 within each 32-lane group
+
+// Lanes excluded from the DPP operation (row_mask, out-of-bounds) receive a fallback value: x, or 0 when mask_fallback_is_x is false.
+template <int dpp_ctrl, int row_mask = 0xf, bool mask_fallback_is_x = true, typename T>
+static __device__ __forceinline__ T ggml_hip_dpp_update(T x) {
+    static_assert(sizeof(T) == 4, "DPP updates require 32-bit values");
+    union { T t; int i; } value;
+    value.t = x;
+    const int fallback = mask_fallback_is_x ? value.i : 0;
+    value.i = __builtin_amdgcn_update_dpp(fallback, value.i, dpp_ctrl, row_mask, 0xf, true);
+    return value.t;
+}
+
+template <int swizzle_mask, typename T>
+static __device__ __forceinline__ T ggml_hip_swizzle(T x) {
+    static_assert(sizeof(T) == 4, "DS swizzle requires 32-bit values");
+    union { T t; int i; } value;
+    value.t = x;
+    value.i = __builtin_amdgcn_ds_swizzle(value.i, swizzle_mask);
+    return value.t;
 }

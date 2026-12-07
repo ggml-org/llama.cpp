@@ -16,7 +16,7 @@ import { describe, expect, it } from 'vitest';
 function call(
 	toolName: string,
 	args: Record<string, unknown> | string = {},
-	type = AgenticSectionType.TOOL_CALL,
+	type: AgenticSectionType = AgenticSectionType.TOOL_CALL,
 	toolCallId?: string
 ): AgenticSection {
 	return {

@@ -3,8 +3,10 @@
 	import { PanelLeftClose, PanelLeftOpen, Search, Settings, SquarePen } from '@lucide/svelte';
 	import {
 		ActionIcon,
+		DialogConversationArchive,
 		DialogConversationDelete,
 		DialogConversationRename,
+		DialogConversationShare,
 		DialogDiscoverModels,
 		DialogGroup,
 		DialogGroupPicker,
@@ -15,8 +17,7 @@
 		ModelsManagerModelDrawer,
 		SettingsSheet,
 		SidebarNavigationActions,
-		SidebarNavigationConversationList,
-		SidebarNavigationFooter
+		SidebarNavigationConversationList
 	} from '#lib/components/app/index.ts';
 	import {
 		ROUTES,
@@ -42,10 +43,12 @@
 		settingsStore,
 		uiStore
 	} from '#lib/stores/index.ts';
+	import type { SettingsTarget } from '#lib/types/index.ts';
 	import { buildConversationTree, hapticTap, remToPx } from '#lib/utils/index.ts';
-	import { goto } from '$app/navigation';
+	import { goto } from '#lib/utils/navigation.ts';
+	import { resolve } from '$app/paths';
 	import { page } from '$app/state';
-	import { tick } from 'svelte';
+	import { tick, untrack } from 'svelte';
 	import { SvelteSet } from 'svelte/reactivity';
 	import { fade } from 'svelte/transition';
 
@@ -156,7 +159,7 @@
 	});
 
 	$effect(() => {
-		if (deviceStore.isMobile && page.url.hash.includes(ROUTES.SEARCH)) {
+		if (deviceStore.isMobile && page.route.id === ROUTES.SEARCH) {
 			uiStore.isSidebarExpanded = false;
 		}
 	});
@@ -172,16 +175,21 @@
 	let isSelectionMode = $state(false);
 	let selectedIds = new SvelteSet<string>();
 
-	let renameDialogOpen = $state(false);
 	let settingsDialogOpen = $state(false);
+	// where the settings open: a setting picked in the search, or their first page
+	let settingsTarget = $state<SettingsTarget | null>(null);
 	// a phone's settings: a sheet over the page, where a desktop or tablet opens the dialog
 	let settingsSheetOpen = $state(false);
-	let renameTargetConversationId = $state<string | null>(null);
 	let renameDraft = $state('');
 	let renameOriginalTitle = $state('');
 
+	// a filed-away chat shows in no section, so a selection never reaches it
+	const sidebarConversations = $derived(
+		conversationsStore.conversations.filter((c) => !c.archived)
+	);
+
 	const renderedOrderIds = $derived(
-		buildConversationTree(conversationsStore.conversations).map((t) => t.conversation.id)
+		buildConversationTree(sidebarConversations).map((t) => t.conversation.id)
 	);
 
 	const allSelectedArePinned = $derived.by(() => {
@@ -221,7 +229,7 @@
 	});
 
 	const visibleSelectionStats = $derived.by(() => {
-		const visibleIds = conversationsStore.conversations.map((c) => c.id);
+		const visibleIds = sidebarConversations.map((c) => c.id);
 
 		let selectedVisible = 0;
 
@@ -257,7 +265,7 @@
 	}
 
 	function toggleSelectAllVisible() {
-		const visibleIds = conversationsStore.conversations.map((c) => c.id);
+		const visibleIds = sidebarConversations.map((c) => c.id);
 		const allSelected = visibleIds.length > 0 && visibleIds.every((id) => selectedIds.has(id));
 
 		if (allSelected) {
@@ -282,6 +290,24 @@
 		if (ids.length === 0) return;
 
 		await conversationsStore.bulkToggleConversationPin(ids);
+	}
+
+	/** A chat filed away, with its fork family, leaves the sidebar and so the selection. */
+	function dropArchivedFromSelection() {
+		const shown = new Set(sidebarConversations.map((c) => c.id));
+
+		for (const id of [...selectedIds]) {
+			if (!shown.has(id)) selectedIds.delete(id);
+		}
+	}
+
+	async function handleBulkArchive() {
+		const ids = Array.from(selectedIds);
+
+		if (ids.length === 0) return;
+
+		await conversationsStore.bulkSetConversationsArchived(ids, true);
+		dropArchivedFromSelection();
 	}
 
 	async function handleBulkExport() {
@@ -314,19 +340,25 @@
 		navigateBehind(() => goto(RouterService.chat(id)));
 	}
 
-	async function handleEditConversation(id: string) {
-		const conversation = conversationsStore.conversations.find((conv) => conv.id === id);
+	// the sidebar hosts the rename and delete dialogs for every conversation menu, tabs included
+	let renameTarget = $derived(
+		conversationsStore.conversations.find((conv) => conv.id === uiStore.conversationRenameId)
+	);
 
-		if (!conversation) return;
+	let renameTargetId = $derived(renameTarget?.id);
 
-		renameTargetConversationId = id;
-		renameOriginalTitle = conversation.name;
-		renameDraft = conversation.name;
-		renameDialogOpen = true;
-	}
+	// a fresh draft every time the rename dialog opens, not when the conversation changes under it
+	$effect.pre(() => {
+		if (!renameTargetId) return;
+
+		untrack(() => {
+			renameOriginalTitle = renameTarget?.name ?? '';
+			renameDraft = renameOriginalTitle;
+		});
+	});
 
 	async function handleRenameConfirm() {
-		const id = renameTargetConversationId;
+		const id = renameTarget?.id;
 
 		if (!id) return;
 
@@ -336,33 +368,19 @@
 
 		await conversationsStore.updateConversationName(id, nextName);
 
-		renameDialogOpen = false;
-		renameTargetConversationId = null;
+		uiStore.conversationRenameId = null;
 	}
 
 	function handleRenameCancel() {
-		renameDialogOpen = false;
-		renameTargetConversationId = null;
+		uiStore.conversationRenameId = null;
 		renameDraft = '';
 		renameOriginalTitle = '';
 	}
 
-	let deleteDialogOpen = $state(false);
-	let deleteTargetId = $state<string | null>(null);
-
-	function handleDeleteConversation(id: string) {
-		const conversation = conversationsStore.conversations.find((conv) => conv.id === id);
-
-		if (!conversation) return;
-
-		deleteTargetId = conversation.id;
-		deleteDialogOpen = true;
-	}
-
 	async function handleDeleteConfirm() {
-		const id = deleteTargetId;
+		const id = uiStore.conversationDeleteId;
 
-		deleteDialogOpen = false;
+		uiStore.conversationDeleteId = null;
 
 		if (!id) return;
 
@@ -370,7 +388,22 @@
 	}
 
 	function handleDeleteCancel() {
-		deleteDialogOpen = false;
+		uiStore.conversationDeleteId = null;
+	}
+
+	async function handleArchiveConfirm() {
+		const id = uiStore.conversationArchiveId;
+
+		uiStore.conversationArchiveId = null;
+
+		if (!id) return;
+
+		await conversationsStore.setConversationArchived(id, true);
+		dropArchivedFromSelection();
+	}
+
+	function handleArchiveCancel() {
+		uiStore.conversationArchiveId = null;
 	}
 
 	function handleStopGeneration(id: string) {
@@ -546,18 +579,25 @@
 				break;
 			// a dialog on a desktop or tablet; on a phone, a sheet
 			case SidebarAction.SETTINGS:
-				// the sheet rises over the sidebar, which stays open behind it
-				if (isOnMobile) settingsSheetOpen = true;
-				else openDialog(() => (settingsDialogOpen = true));
+				openSettingsAt(null);
 
 				break;
 		}
+	}
+
+	/** Opens the settings on a section and a setting in it, or on their first page. */
+	function openSettingsAt(target: SettingsTarget | null): void {
+		settingsTarget = target;
+
+		// the sheet rises over the sidebar, which stays open behind it
+		if (isOnMobile) settingsSheetOpen = true;
+		else openDialog(() => (settingsDialogOpen = true));
 	}
 </script>
 
 <svelte:window bind:innerWidth onkeydown={handleKeydown} />
 
-{#if innerWidth > 768 || !page.url.hash.includes(ROUTES.SEARCH)}
+{#if innerWidth > 768 || page.route.id !== ROUTES.SEARCH}
 	<!-- svelte-ignore a11y_no_static_element_interactions -->
 	<aside
 		bind:this={asideEl}
@@ -566,7 +606,8 @@
 			'h-dvh md:h-[calc(100dvh-1.125rem)]',
 			// phone: it stays put under the page, which slides aside to uncover it
 			isOnMobile && 'bg-(--sidebar-reveal-bg)',
-			'md:rounded-2xl',
+			// concentric with the footer group inset in it (--surface-sidebar-radius in app.css)
+			'md:rounded-(--surface-sidebar-radius)',
 			'flex flex-col justify-between',
 			// desktop only: on a phone the background follows the reveal frame by frame
 			'md:transition-[width,padding,margin,background-color,box-shadow,backdrop-filter] md:duration-200 md:ease-out',
@@ -620,7 +661,7 @@
 						class="pointer-events-auto size-10 rounded-full! md:size-9 {isStripHidden
 							? 'bg-transparent! hover:bg-transparent!'
 							: 'matte-key bg-card! hover:bg-card! dark:bg-muted-foreground/15! dark:hover:bg-muted-foreground/15!'}"
-						href={uiStore.isSidebarExpanded && !isLogoToggle ? ROUTES.START : undefined}
+						href={uiStore.isSidebarExpanded && !isLogoToggle ? resolve(ROUTES.START) : undefined}
 						icon={isLogoToggle && logoHovered
 							? uiStore.isSidebarExpanded
 								? PanelLeftClose
@@ -658,7 +699,7 @@
 			<div
 				in:fade={{ duration: SIDEBAR_CONTENT_FADE_MS }}
 				out:fade={{ duration: SIDEBAR_CONTENT_FADE_MS }}
-				class="mt-2 flex min-h-0 flex-1 flex-col gap-7 max-md:mt-6 md:gap-1 md:transition-opacity md:duration-150 md:ease-out {isStripHidden
+				class="flex min-h-0 flex-1 flex-col gap-7 max-md:mt-6 md:gap-1 md:transition-opacity md:duration-150 md:ease-out {isStripHidden
 					? 'md:opacity-0 md:invisible'
 					: ''}"
 				inert={isStripHidden}
@@ -684,12 +725,11 @@
 						conversations={conversationsStore.conversations}
 						{currentChatId}
 						{isSelectionMode}
+						onBulkArchive={handleBulkArchive}
 						onBulkDelete={handleBulkDelete}
 						onBulkExport={handleBulkExport}
 						onBulkPinToggle={handleBulkPinToggle}
 						onCloseSelection={exitSelectionMode}
-						onDelete={handleDeleteConversation}
-						onEdit={handleEditConversation}
 						onEnterSelectionMode={enterSelectionMode}
 						onRowMouseDown={handleRowMouseDown}
 						onSelect={selectConversation}
@@ -705,11 +745,10 @@
 					/>
 				</div>
 
-				<!-- the footer, at the bottom of the sidebar and of its collapsed strip alike; a
-				     phone pins Settings to its left corner and New chat to its right -->
-				{#if !isOnMobile}
-					<SidebarNavigationFooter onAction={handleSidebarAction} />
-				{:else}
+				<!-- a phone keeps its own keys pinned under the conversations: Settings to the left
+				     corner, New chat to the right; on a wider screen those actions sit at the top of the
+				     sidebar with the rest -->
+				{#if isOnMobile}
 					<div class="flex shrink-0 items-center justify-between px-2 pb-safe-3">
 						<ActionIcon
 							ariaLabel={SIDEBAR_KEYS_TEXT.SETTINGS}
@@ -771,26 +810,40 @@
 {/if}
 
 <DialogConversationRename
-	bind:open={renameDialogOpen}
+	bind:open={() => !!renameTarget, (open) => !open && handleRenameCancel()}
 	bind:value={renameDraft}
 	currentTitle={renameOriginalTitle}
 	onCancel={handleRenameCancel}
 	onConfirm={handleRenameConfirm}
 />
 
+<DialogConversationArchive
+	bind:open={() => uiStore.conversationArchiveId !== null, (open) => !open && handleArchiveCancel()}
+	onCancel={handleArchiveCancel}
+	onConfirm={handleArchiveConfirm}
+/>
+
 <DialogConversationDelete
-	bind:open={deleteDialogOpen}
+	bind:open={() => uiStore.conversationDeleteId !== null, (open) => !open && handleDeleteCancel()}
 	onCancel={handleDeleteCancel}
 	onConfirm={handleDeleteConfirm}
 />
 
-<DialogSettingsChat bind:open={settingsDialogOpen} />
+<DialogSettingsChat
+	bind:open={settingsDialogOpen}
+	initialKey={settingsTarget?.key}
+	initialSection={settingsTarget?.slug}
+/>
 
 {#if isOnMobile}
-	<SettingsSheet bind:open={settingsSheetOpen} />
+	<SettingsSheet bind:open={settingsSheetOpen} target={settingsTarget} />
 {/if}
 
-<DialogSearch bind:open={searchOpen} onAction={handleSidebarAction} />
+<DialogSearch
+	bind:open={searchOpen}
+	onAction={handleSidebarAction}
+	onOpenSetting={openSettingsAt}
+/>
 
 <DialogMcpServers bind:open={uiStore.mcpServersOpen} />
 
@@ -799,6 +852,8 @@
 <DialogGroup />
 
 <DialogGroupPicker />
+
+<DialogConversationShare />
 
 <ModelsManagerModelDrawer />
 

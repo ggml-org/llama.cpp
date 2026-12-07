@@ -413,64 +413,6 @@ export interface ApiChatCompletionResponse {
 	}>;
 }
 
-export interface ApiSlotData {
-	id: number;
-	id_task: number;
-	n_ctx: number;
-	speculative: boolean;
-	is_processing: boolean;
-	params: {
-		n_predict: number;
-		seed: number;
-		temperature: number;
-		dynatemp_range: number;
-		dynatemp_exponent: number;
-		top_k: number;
-		top_p: number;
-		min_p: number;
-		top_n_sigma: number;
-		xtc_probability: number;
-		xtc_threshold: number;
-		typical_p: number;
-		repeat_last_n: number;
-		repeat_penalty: number;
-		presence_penalty: number;
-		frequency_penalty: number;
-		dry_multiplier: number;
-		dry_base: number;
-		dry_allowed_length: number;
-		dry_penalty_last_n: number;
-		mirostat: number;
-		mirostat_tau: number;
-		mirostat_eta: number;
-		max_tokens: number;
-		n_keep: number;
-		n_discard: number;
-		ignore_eos: boolean;
-		stream: boolean;
-		n_probs: number;
-		min_keep: number;
-		chat_format: string;
-		reasoning_format: string;
-		reasoning_in_content: boolean;
-		generation_prompt: string;
-		samplers: string[];
-		backend_sampling: boolean;
-		'speculative.n_max': number;
-		'speculative.n_min': number;
-		'speculative.p_min': number;
-		timings_per_token: boolean;
-		post_sampling_probs: boolean;
-		lora: Array<{ name: string; scale: number }>;
-	};
-	next_token: {
-		has_next_token: boolean;
-		has_new_line: boolean;
-		n_remain: number;
-		n_decoded: number;
-	};
-}
-
 export interface ApiProcessingState {
 	status: 'initializing' | 'generating' | 'preparing' | 'idle';
 	tokensDecoded: number;

@@ -11,7 +11,7 @@ vi.mock('#lib/services/database.service.ts', () => ({
 let capImage: (url: string) => Promise<string>;
 
 vi.mock('#lib/utils/cap-img-size.ts', () => ({
-	capImageDataURLSize: (url: string) => capImage(url)
+	capImageDataUrlSize: (url: string) => capImage(url)
 }));
 
 import {
