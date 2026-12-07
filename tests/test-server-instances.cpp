@@ -190,6 +190,10 @@ static void test_two_instances() {
 
         auto a = std::make_unique<instance>();
         auto b = std::make_unique<instance>();
+        // the handle, not the instance, is what the rest of this row touches: a failed join releases the
+        // instance (leaking it so the detached thread keeps a live `this`), and `a` would be null afterwards
+        llama_server_handle * a_handle = &a->handle;
+        llama_server_handle * b_handle = &b->handle;
         a->start(p1);
         if (!wait_up(p1, 15)) {
             a->stop(); a->join();
@@ -203,13 +207,13 @@ static void test_two_instances() {
 
         check("two instances serve at once (both /health)", health_ok(p1) && health_ok(p2));
 
-        a->stop();
+        llama_server_stop(a_handle);
         // the handle says so too, and it says so synchronously: a row that only watched the port would pass
         // if the stop had been silently dropped. Read before the join -- a failed join releases the instance.
         bool recorded = false;
         {
-            std::lock_guard<std::mutex> lock(a->handle.m);
-            recorded = a->handle.stop_requested && a->handle.stop_invoked;
+            std::lock_guard<std::mutex> lock(a_handle->m);
+            recorded = a_handle->stop_requested && a_handle->stop_invoked;
         }
         const bool a_out = a->join();
         check("stopping the first instance returns its thread", a_out);
@@ -221,10 +225,10 @@ static void test_two_instances() {
         check("the SECOND instance is still serving", health_ok(p2));
 
         // a second stop must be a no-op: not a crash, and not a stop of somebody else
-        a->stop();
+        llama_server_stop(a_handle);
         check("a second stop of a stopped instance leaves the survivor serving", health_ok(p2));
 
-        b->stop();
+        llama_server_stop(b_handle);
         const bool b_out = b->join();
         check("stopping the second instance returns its thread", b_out);
         if (!b_out) {
