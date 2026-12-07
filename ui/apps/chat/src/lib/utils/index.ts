@@ -2,8 +2,8 @@
  * Unified exports for all utility functions
  * Import utilities from '#lib/utils/index.ts' for cleaner imports
  *
- * For browser-only utilities (pdf-processing, audio-recording, svg-to-png,
- * webp-to-png, process-uploaded-files, convert-files-to-extra), use:
+ * For browser-only utilities (pdf-processing, audio-recording, image-to-png,
+ * process-uploaded-files, convert-files-to-extra), use:
  * import { ... } from '#lib/utils/browser-only.ts'
  */
 

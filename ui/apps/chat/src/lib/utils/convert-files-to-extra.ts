@@ -1,8 +1,7 @@
 import { clampPdfDpi } from './pdf-dpi';
 import { convertPDFToImage, convertPDFToText } from './pdf-processing';
-import { isSvgMimeType, svgBase64UrlToPngDataURL } from './svg-to-png';
+import { imageBase64UrlToPngDataURL, isSvgMimeType, isWebpMimeType } from './image-to-png';
 import { isLikelyTextFile, readFileAsText } from './text-files';
-import { isWebpMimeType, webpBase64UrlToPngDataURL } from './webp-to-png';
 import { AttachmentType, FileTypeCategory, SpecialFileType } from '#lib/enums/index.ts';
 import { modelsStore } from '#lib/stores/models/index.svelte.ts';
 import { settingsStore } from '#lib/stores/settings/index.svelte.ts';
@@ -61,13 +60,13 @@ export async function parseFilesToMessageExtras(
 
 				if (isSvgMimeType(file.type)) {
 					try {
-						base64Url = await svgBase64UrlToPngDataURL(base64Url);
+						base64Url = await imageBase64UrlToPngDataURL(base64Url);
 					} catch (error) {
 						console.error('Failed to convert SVG to PNG for database storage:', error);
 					}
 				} else if (isWebpMimeType(file.type)) {
 					try {
-						base64Url = await webpBase64UrlToPngDataURL(base64Url);
+						base64Url = await imageBase64UrlToPngDataURL(base64Url);
 					} catch (error) {
 						console.error('Failed to convert WebP to PNG for database storage:', error);
 					}

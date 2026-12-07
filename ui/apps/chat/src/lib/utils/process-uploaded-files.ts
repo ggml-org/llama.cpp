@@ -2,8 +2,7 @@ import { isServerDecodableAudio } from './audio-format';
 import { convertToWav, createAudioFile } from './audio-recording';
 import { heicFileToJpegDataURL, isHeicMimeType } from './heic-to-jpeg';
 import { convertPDFToText } from './pdf-processing';
-import { isSvgMimeType, svgBase64UrlToPngDataURL } from './svg-to-png';
-import { isWebpMimeType, webpBase64UrlToPngDataURL } from './webp-to-png';
+import { imageBase64UrlToPngDataURL, isSvgMimeType, isWebpMimeType } from './image-to-png';
 import { SETTINGS_KEYS } from '#lib/constants/index.ts';
 import { FileExtensionAudio, FileTypeCategory, MimeTypeAudio } from '#lib/enums/index.ts';
 import { modelsStore } from '#lib/stores/models/index.svelte.ts';
@@ -76,13 +75,13 @@ export async function processFilesToChatUploaded(
 				// Normalize SVG and WebP to PNG, and HEIC to compressed JPEG, in previews
 				if (isSvgMimeType(file.type)) {
 					try {
-						preview = await svgBase64UrlToPngDataURL(preview);
+						preview = await imageBase64UrlToPngDataURL(preview);
 					} catch (err) {
 						console.error('Failed to convert SVG to PNG:', err);
 					}
 				} else if (isWebpMimeType(file.type)) {
 					try {
-						preview = await webpBase64UrlToPngDataURL(preview);
+						preview = await imageBase64UrlToPngDataURL(preview);
 					} catch (err) {
 						console.error('Failed to convert WebP to PNG:', err);
 					}
