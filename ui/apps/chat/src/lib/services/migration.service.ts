@@ -903,6 +903,45 @@ const inProgressCollapsedMigration: Migration = {
 		localStorage.setItem(CONFIG_LOCALSTORAGE_KEY, JSON.stringify(config));
 	}
 };
+const FULL_HEIGHT_BLOCKS_RENAME_MIGRATION_ID = 'full-height-blocks-rename-v1';
+/**
+ * The full height setting went over from the code blocks alone to the tool call
+ * blocks and the reasoning too, and the key follows. A saved on keeps its on.
+ */
+const fullHeightBlocksRenameMigration: Migration = {
+	description: 'Carry fullHeightCodeBlocks over to fullHeightBlocks',
+	id: FULL_HEIGHT_BLOCKS_RENAME_MIGRATION_ID,
+
+	async run(): Promise<void> {
+		const configRaw = localStorage.getItem(CONFIG_LOCALSTORAGE_KEY);
+
+		if (configRaw === null) return;
+
+		let config: Record<string, unknown>;
+
+		try {
+			config = JSON.parse(configRaw);
+		} catch {
+			// an unreadable config has no saved value to carry; without this
+			// the migration would fail and run again on every start
+			return;
+		}
+
+		if (!config || typeof config !== 'object') return;
+
+		if (!('fullHeightCodeBlocks' in config)) return;
+
+		const carried = config.fullHeightCodeBlocks;
+
+		delete config.fullHeightCodeBlocks;
+
+		if (carried !== undefined && !('fullHeightBlocks' in config)) {
+			config[SETTINGS_KEYS.FULL_HEIGHT_BLOCKS] = carried;
+		}
+
+		localStorage.setItem(CONFIG_LOCALSTORAGE_KEY, JSON.stringify(config));
+	}
+};
 const migrations: Migration[] = [
 	localStorageMigration,
 	idxdbMigration,
@@ -916,7 +955,8 @@ const migrations: Migration[] = [
 	modelOrgNameKeyMigration,
 	mcpServerOverridesToToolPolicyMigration,
 	searchChatsDefaultDisabledMigration,
-	inProgressCollapsedMigration
+	inProgressCollapsedMigration,
+	fullHeightBlocksRenameMigration
 ];
 
 export const MigrationService = {

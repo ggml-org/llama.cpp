@@ -332,15 +332,14 @@ export const SETTINGS_REGISTRY: SettingsSectionEntry[] = [
 			},
 			{
 				defaultValue: false,
-				help: 'Always display code blocks at their full natural height, overriding any height limits.',
-				key: SETTINGS_KEYS.FULL_HEIGHT_CODE_BLOCKS,
-				label: 'Use full height code blocks',
+				help: 'Display tool call blocks, reasoning and code blocks at their full natural height. Off, they keep a maximum height while generating and once done, scrolling inside it.',
+				key: SETTINGS_KEYS.FULL_HEIGHT_BLOCKS,
+				label: 'Full height for tool calls, reasoning and code blocks',
 				type: SettingsFieldType.CHECKBOX
 			},
 			{
 				defaultValue: false,
 				help: 'Stop the view from following new content while messages stream, so you control the viewport position yourself.',
-				isEssential: true,
 				key: SETTINGS_KEYS.DISABLE_AUTO_SCROLL,
 				label: 'Disable automatic scroll',
 				type: SettingsFieldType.CHECKBOX
