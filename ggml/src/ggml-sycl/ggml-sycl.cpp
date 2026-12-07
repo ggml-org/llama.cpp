@@ -6141,6 +6141,78 @@ catch (sycl::exception const &exc) {
   std::exit(1);
 }
 
+static void ggml_sycl_op_mul_mat_scale(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
+    const bool is_id = dst->op == GGML_OP_MUL_MAT_ID;
+    const ggml_tensor * scale = ggml_get_src_scale(dst, 0);
+    GGML_ASSERT(scale != nullptr && scale->type == GGML_TYPE_F32);
+    GGML_ASSERT(dst->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_is_contiguous(dst));
+
+    float *      dst_d   = (float *) dst->data;
+    const char * scale_d = (const char *) scale->data;
+    queue_ptr    stream  = ctx.stream();
+
+    const int64_t ne0 = dst->ne[0], ne1 = dst->ne[1], ne2 = dst->ne[2], ne3 = dst->ne[3];
+
+    // MUL_MAT_ID always checks ids so skipped slots (expert < 0) stay zero even for infinite per-tensor scales;
+    // per-expert scales index by expert (scalar [n_expert] or 2D per-channel [n_out, n_expert]).
+    const bool per_channel_expert = is_id && scale->ne[0] == ne0 && scale->ne[1] == dst->src[0]->ne[2];
+    const bool per_expert = is_id && (ggml_nelements(scale) == dst->src[0]->ne[2] || per_channel_expert);
+
+    constexpr int64_t block_size = 256;
+    if (is_id) {
+        const ggml_tensor * ids     = dst->src[2];
+        const char *        ids_d   = (const char *) ids->data;
+        const size_t        ids_nb0 = ids->nb[0];
+        const size_t        ids_nb1 = ids->nb[1];
+        const size_t        ch_str  = per_channel_expert ? scale->nb[0] : (!per_expert && scale->ne[0] == ne0 ? scale->nb[0] : 0);
+        const size_t        exp_str = per_expert ? (per_channel_expert ? scale->nb[1] : scale->nb[0]) : 0;
+        const int64_t       total   = ne0 * ne1 * ne2;
+        if (total == 0) {
+            return;
+        }
+        const int64_t n_blocks = (total + block_size - 1) / block_size;
+        stream->parallel_for(
+            sycl::nd_range<1>(sycl::range<1>(n_blocks * block_size), sycl::range<1>(block_size)),
+            [=](sycl::nd_item<1> item) {
+                const int64_t i = (int64_t) item.get_global_id(0);
+                if (i >= total) {
+                    return;
+                }
+                const int64_t i0 = i % ne0;
+                const int64_t i1 = (i / ne0) % ne1;
+                const int64_t i2 = i / (ne0 * ne1);
+                const int32_t expert = *(const int32_t *) (ids_d + i1 * ids_nb0 + i2 * ids_nb1);
+                if (expert < 0) {
+                    return;
+                }
+                dst_d[i] *= *(const float *) (scale_d + i0 * ch_str + (int64_t) expert * exp_str);
+            });
+    } else {
+        const int64_t sne0 = scale->ne[0], sne1 = scale->ne[1], sne2 = scale->ne[2], sne3 = scale->ne[3];
+        const size_t  snb0 = scale->nb[0], snb1 = scale->nb[1], snb2 = scale->nb[2], snb3 = scale->nb[3];
+        const int64_t total = ne0 * ne1 * ne2 * ne3;
+        if (total == 0) {
+            return;
+        }
+        const int64_t n_blocks = (total + block_size - 1) / block_size;
+        stream->parallel_for(
+            sycl::nd_range<1>(sycl::range<1>(n_blocks * block_size), sycl::range<1>(block_size)),
+            [=](sycl::nd_item<1> item) {
+                const int64_t i = (int64_t) item.get_global_id(0);
+                if (i >= total) {
+                    return;
+                }
+                const int64_t i0 = i % ne0;
+                const int64_t i1 = (i / ne0) % ne1;
+                const int64_t i2 = (i / (ne0 * ne1)) % ne2;
+                const int64_t i3 = i / (ne0 * ne1 * ne2);
+                const size_t  si = (i0 % sne0) * snb0 + (i1 % sne1) * snb1 + (i2 % sne2) * snb2 + (i3 % sne3) * snb3;
+                dst_d[i] *= *(const float *) (scale_d + si);
+            });
+    }
+}
+
 static bool ggml_sycl_compute_forward(ggml_backend_sycl_context & ctx, struct ggml_tensor * dst) try {
     GGML_SYCL_DEBUG("[SYCL] ggml_sycl_compute_forward: dst=%s, op=%s\n", dst->name, ggml_op_name(dst->op));
     if (!g_sycl_loaded) return false;
@@ -6360,12 +6432,18 @@ static bool ggml_sycl_compute_forward(ggml_backend_sycl_context & ctx, struct gg
             }
             /* ggml_sycl_mul_mat_id is dependent on ggml_sycl_mul_mat */
             ggml_sycl_mul_mat(ctx, dst->src[0], dst->src[1], dst);
+            if (ggml_get_src_scale(dst, 0) != nullptr) {
+                ggml_sycl_op_mul_mat_scale(ctx, dst);
+            }
             break;
         case GGML_OP_MUL_MAT_ID:
             if (dst->src[0]->ne[3] != dst->src[1]->ne[3]) {
                 return false;
             }
             ggml_sycl_mul_mat_id(ctx, dst);
+            if (ggml_get_src_scale(dst, 0) != nullptr) {
+                ggml_sycl_op_mul_mat_scale(ctx, dst);
+            }
             break;
         case GGML_OP_OUT_PROD:
             ggml_sycl_op_out_prod(ctx, dst);
@@ -7434,8 +7512,15 @@ static ggml_backend_buffer_t ggml_backend_sycl_device_buffer_from_host_ptr(ggml_
 }
 
 static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, const ggml_tensor * op) {
-    if (ggml_get_src_scale(op, 0)) {
-        return false;
+    const ggml_tensor * src0_scale = ggml_get_src_scale(op, 0);
+    if (src0_scale != nullptr) {
+        if ((op->op != GGML_OP_MUL_MAT && op->op != GGML_OP_MUL_MAT_ID) ||
+            src0_scale->type != GGML_TYPE_F32 || op->type != GGML_TYPE_F32 ||
+            !ggml_is_contiguous(op) ||
+            (src0_scale->buffer != nullptr && ggml_backend_buffer_is_sycl_split(src0_scale->buffer)) ||
+            (op->src[0]->buffer != nullptr && ggml_backend_buffer_is_sycl_split(op->src[0]->buffer))) {
+            return false;
+        }
     }
 
     ggml_backend_sycl_device_context *sycl_ctx =
