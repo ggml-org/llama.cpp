@@ -361,8 +361,12 @@
 		<!-- the column keeps the header's left edge and runs to the dialog's right padding, the
 		     close's own edge: the dialog's max width is the cap, not the column's -->
 		<!-- the column starts at the dialog's padding, so the title in it sits on the close's line,
-		     as a dialog header's title would -->
-		<div bind:this={contentEl} class="min-w-0 flex-1 px-4 md:px-0">
+		     as a dialog header's title would; with the menu on, the fields keep their older,
+		     narrower measure, centred beside the menu, instead of running wide -->
+		<div
+			bind:this={contentEl}
+			class="min-w-0 flex-1 px-4 md:px-0 {showMenu ? 'mx-auto max-w-2xl' : ''}"
+		>
 			<!-- with General alone the header carries only the close, so the title lives here and
 			     scrolls along with the content -->
 			{#if !showMenu}
