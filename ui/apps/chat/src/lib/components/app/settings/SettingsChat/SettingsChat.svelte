@@ -52,7 +52,7 @@
 	import { fade } from 'svelte/transition';
 
 	const TEXT = {
-		FEATURES: 'App features',
+		FEATURES: 'Features',
 		SYSTEM_MESSAGE: 'System message',
 		TITLE: 'Settings'
 	} as const;

@@ -332,7 +332,7 @@ export function settingsAdvancedSections(
 export const SETTINGS_GENERAL_GROUP_TITLES = {
 	ADVANCED: 'Advanced',
 	DISPLAY: SETTINGS_SECTION_TITLES.DISPLAY,
-	FEATURES: 'App features',
+	FEATURES: 'Features',
 	SYSTEM_MESSAGE: SYSTEM_MESSAGE_PLACEHOLDER
 } as const;
 
