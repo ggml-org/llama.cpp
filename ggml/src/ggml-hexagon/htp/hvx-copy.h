@@ -196,42 +196,39 @@ static inline void hvx_copy_f16_f32_uu(uint8_t * restrict dst, const uint8_t * r
 
 //// fp16 -> fp32
 
-#define hvx_copy_f32_f16_loop_body(dst_type, src_type, vec_store)                   \
-    do {                                                                            \
-        dst_type * restrict vdst = (dst_type *) dst;                                \
-        src_type * restrict vsrc = (src_type *) src;                                \
-                                                                                    \
-        const HVX_Vector one = hvx_vec_splat_f16(1.0);                              \
-                                                                                    \
-        const uint32_t elem_size = sizeof(__fp16);                                  \
-        const uint32_t epv  = 128 / elem_size;                                      \
-        const uint32_t nvec = n / epv;                                              \
-              uint32_t nloe = n % epv;                                              \
-                                                                                    \
-        uint32_t i = 0;                                                             \
-                                                                                    \
-        _Pragma("unroll(4)")                                                        \
-        for (i = 0; i < nvec; ++i) {                                                \
-            HVX_VectorPair p = Q6_Wqf32_vmpy_VhfVhf(Q6_Vh_vshuff_Vh(vsrc[i]), one); \
-            vdst[i*2]   = Q6_Vsf_equals_Vqf32(Q6_V_lo_W(p));                        \
-            vdst[i*2+1] = Q6_Vsf_equals_Vqf32(Q6_V_hi_W(p));                        \
-        }                                                                           \
-                                                                                    \
-        if (nloe) {                                                                 \
-            HVX_VectorPair p = Q6_Wqf32_vmpy_VhfVhf(Q6_Vh_vshuff_Vh(vsrc[i]), one); \
-            HVX_Vector v_lo  = Q6_Vsf_equals_Vqf32(Q6_V_lo_W(p));                   \
-            HVX_Vector v_hi  = Q6_Vsf_equals_Vqf32(Q6_V_hi_W(p));                   \
-            i = 2 * i;                                                              \
-            if (nloe >= 32) {                                                       \
-                vdst[i] = v_lo;                                                     \
-                nloe -= 32; ++i;                                                    \
-                if (nloe) {                                                         \
-                    hvx_vec_store_u(&vdst[i], nloe * sizeof(float), v_hi);          \
-                }                                                                   \
-            } else {                                                                \
-                hvx_vec_store_u(&vdst[i], nloe * sizeof(float), v_lo);              \
-            }                                                                       \
-        }                                                                           \
+#define hvx_copy_f32_f16_loop_body(dst_type, src_type, vec_store)       \
+    do {                                                                \
+        dst_type * restrict vdst = (dst_type *) dst;                    \
+        src_type * restrict vsrc = (src_type *) src;                    \
+                                                                        \
+        const uint32_t elem_size = sizeof(__fp16);                      \
+        const uint32_t epv  = 128 / elem_size;                          \
+        const uint32_t nvec = n / epv;                                  \
+              uint32_t nloe = n % epv;                                  \
+                                                                        \
+        uint32_t i = 0;                                                 \
+                                                                        \
+        _Pragma("unroll(4)")                                            \
+        for (i = 0; i < nvec; ++i) {                                    \
+            HVX_VectorPair p = hvx_vec_f16_to_f32_ieee(vsrc[i]);        \
+            vdst[i*2]   = Q6_V_lo_W(p);                                 \
+            vdst[i*2+1] = Q6_V_hi_W(p);                                 \
+        }                                                               \
+                                                                        \
+        if (nloe) {                                                     \
+            HVX_VectorPair p = hvx_vec_f16_to_f32_ieee(vsrc[i]);        \
+            HVX_Vector vd = Q6_V_lo_W(p);                               \
+            i = 2 * i;                                                  \
+                                                                        \
+            if (nloe >= 32) {                                           \
+                vdst[i] = vd;                                           \
+                nloe -= 32; ++i; vd = Q6_V_hi_W(p);                     \
+            }                                                           \
+                                                                        \
+            if (nloe) {                                                 \
+                vec_store((void *) &vdst[i], nloe * sizeof(float), vd); \
+            }                                                           \
+        }                                                               \
     } while(0)
 
 // copy/convert n fp16 elements into n fp32 elements : destination and source are aligned

@@ -489,7 +489,7 @@ static int cpy_scalar(struct htp_ops_context * octx, const struct htp_copy_kerne
     } else if (src0->type == HTP_TYPE_F32 && dst->type == HTP_TYPE_F16) {
         v_dst = hvx_vec_f32_to_f16(v_src, v_src);
     } else if (src0->type == HTP_TYPE_F16 && dst->type == HTP_TYPE_F32) {
-        v_dst = Q6_V_lo_W(hvx_vec_f16_to_f32(v_src));
+        v_dst = Q6_V_lo_W(hvx_vec_f16_to_f32_ieee(v_src));
     } else {
         return HTP_STATUS_NO_SUPPORT;
     }
