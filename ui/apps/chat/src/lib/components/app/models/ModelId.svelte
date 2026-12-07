@@ -69,7 +69,9 @@
 	let resolvedHideQuantization = $derived(
 		hideQuantization ?? !settingsStore.config.showModelQuantization
 	);
-	let resolvedHideTags = $derived(hideTags ?? !settingsStore.config.showModelTags);
+	// tags show by default, as the old Show model tags setting did; the selector's badges
+	// setting decides about the selector's rows
+	let resolvedHideTags = $derived(hideTags ?? false);
 </script>
 
 {#if resolvedShowRaw}

@@ -364,7 +364,7 @@
 		<!-- the menu and the search for settings come with the advanced switch: with only
 		     General on offer, all of it is already in view, so there is nothing to search -->
 		{#if showMenu}
-			<div class="px-4 pb-2 md:hidden">
+			<div class="px-4 pb-4 md:hidden">
 				{@render search()}
 			</div>
 

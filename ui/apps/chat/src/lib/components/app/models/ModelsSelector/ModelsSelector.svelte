@@ -78,9 +78,11 @@
 	);
 
 	// one setting for every model id in the selector: the trigger, the dropdown's rows and the
-	// sheet's. A phone, where the selector is narrow, needs its own setting too
+	// sheet's. A phone, where the selector is narrow, needs its own setting too; raw model names
+	// already carry the org, so the name stays out of their way
 	let showOrgName = $derived(
-		(settingsStore.config[SETTINGS_KEYS.SHOW_MODEL_ORG_NAME] ?? false) &&
+		settingsStore.config[SETTINGS_KEYS.SHOW_RAW_MODEL_NAMES] !== true &&
+			(settingsStore.config[SETTINGS_KEYS.SHOW_MODEL_ORG_NAME] ?? false) &&
 			(!isMobile || settingsStore.config[SETTINGS_KEYS.SHOW_MODEL_ORG_NAME_ON_MOBILE] === true)
 	);
 	let isOffline = $derived(!!serverStore.error);

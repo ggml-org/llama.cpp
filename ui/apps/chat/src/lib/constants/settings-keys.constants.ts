@@ -67,7 +67,6 @@ export const SETTINGS_KEYS = {
 	SHOW_MODEL_ORG_NAME: 'showModelOrgName',
 	SHOW_MODEL_ORG_NAME_ON_MOBILE: 'showModelOrgNameOnMobile',
 	SHOW_MODEL_QUANTIZATION: 'showModelQuantization',
-	SHOW_MODEL_TAGS: 'showModelTags',
 	SHOW_MODELS_MANAGER: 'showModelsManager',
 	SHOW_RAW_MODEL_NAMES: 'showRawModelNames',
 	SHOW_RAW_OUTPUT_SWITCH: 'showRawOutputSwitch',

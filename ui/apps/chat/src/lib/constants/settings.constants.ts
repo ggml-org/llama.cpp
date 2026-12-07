@@ -390,14 +390,6 @@ export const SETTINGS_REGISTRY: SettingsSectionEntry[] = [
 				type: SettingsFieldType.CHECKBOX
 			},
 			{
-				defaultValue: true,
-				help: 'Display model tags (e.g. "vision", "reasoning") next to model names throughout the interface.',
-				key: SETTINGS_KEYS.SHOW_MODEL_TAGS,
-				label: 'Show model tags',
-				lockedBy: SETTINGS_KEYS.SHOW_RAW_MODEL_NAMES,
-				type: SettingsFieldType.CHECKBOX
-			},
-			{
 				defaultValue: false,
 				help: 'Show the modality and capability icons (vision, audio, reasoning, tools) on the models selector rows.',
 				key: SETTINGS_KEYS.SHOW_MODEL_CAPABILITIES_IN_SELECTOR,
@@ -422,9 +414,10 @@ export const SETTINGS_REGISTRY: SettingsSectionEntry[] = [
 			},
 			{
 				defaultValue: false,
-				help: 'Display the organization name alongside model names in the models selector: its button, and the rows of its dropdown and sheet.',
+				help: 'Display the organization name alongside model names in the models selector: its button, and the rows of its dropdown and sheet. Raw names already carry it, so it stays out of the way under them.',
 				key: SETTINGS_KEYS.SHOW_MODEL_ORG_NAME,
 				label: 'Show organization name in model selector',
+				lockedBy: SETTINGS_KEYS.SHOW_RAW_MODEL_NAMES,
 				type: SettingsFieldType.CHECKBOX
 			},
 			{

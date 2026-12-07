@@ -17,7 +17,7 @@
 		'flex w-full cursor-pointer items-center gap-3 rounded-lg px-3 py-2 text-left text-body-sm transition-colors hover:bg-accent';
 </script>
 
-<div class="sticky top-12 hidden w-64 flex-col gap-4 self-start md:flex">
+<div class="sticky top-12 hidden w-64 flex-col gap-6 self-start md:flex">
 	{@render header?.()}
 
 	<nav class="space-y-1">
