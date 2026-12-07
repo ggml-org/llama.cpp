@@ -766,9 +766,7 @@ static __device__ __forceinline__ void quantize_mmq_few_store(const float4 xi, i
         if (k == 0) {
             float * ds = (float *) (yg + 8*MMQ_FEW_HIP_NCOLS*2) + s*MMQ_FEW_HIP_NCOLS + pos;
             ds[0] = d;
-            if constexpr (ds_layout == MMQ_Q8_1_DS_LAYOUT_DS4) {
-                ds[8*MMQ_FEW_HIP_NCOLS] = sum;
-            }
+            ds[8*MMQ_FEW_HIP_NCOLS] = sum;
         }
         return;
     }

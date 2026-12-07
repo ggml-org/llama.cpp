@@ -1276,88 +1276,85 @@ static __device__ __forceinline__ void mmq_few_hip_get_ds(const float4 * ds, con
 #endif // defined(AMD_MFMA_AVAILABLE)
 }
 
-// vec_dot: one unit of 256 values of the nrt tiles of 16 rows.
+// vec_dot: one unit of 256 values of a tile of 16 rows.
 // Step k decodes the ints b of sub-block mmq_few_hip_sub(slot, k) of the lane, block bb of C then holds sub-block mmq_few_hip_sub(mmq_few_hip_sb(bb), k).
 
-template <ggml_type type, int ncg, int nrt>
+template <ggml_type type, int ncg>
 static __device__ __forceinline__ void mmq_few_hip_vec_dot_q45_K(
-        const mmq_few_hip_x<type> (&xr)[nrt], const mmq_few_hip_y<ncg> & yr, const float4 * ds, float (&sum)[nrt][mmq_few_hip_nc<ncg>()]) {
+        const mmq_few_hip_x<type> & xr, const mmq_few_hip_y<ncg> & yr, const float4 * ds, float (&sum)[mmq_few_hip_nc<ncg>()]) {
     constexpr int NI   = MMQ_FEW_HIP_NI;
     constexpr int NG   = MMQ_FEW_HIP_NSTEP/2;
     constexpr int NCB  = MMQ_FEW_HIP_NCB;
     constexpr int ncgr = mmq_few_hip_ncgr<ncg>();
     const int g = mmq_few_hip_slot<ncg>();
-#pragma unroll
-    for (int t = 0; t < nrt; ++t) {
-        const int  * w         = xr[t].w;
-        const int    scales[3] = {w[1], w[2], w[3]};
-        const int    sc[2]     = {unpack_scales_q45_K(scales, 0), unpack_scales_q45_K(scales, 1)};
-        const int    mn[2]     = {unpack_scales_q45_K(scales, 2), unpack_scales_q45_K(scales, 3)};
-        const float2 dm        = __half22float2(*(const half2 *) &w[0]);
+    const int  * w         = xr.w;
+    const int    scales[3] = {w[1], w[2], w[3]};
+    const int    sc[2]     = {unpack_scales_q45_K(scales, 0), unpack_scales_q45_K(scales, 1)};
+    const int    mn[2]     = {unpack_scales_q45_K(scales, 2), unpack_scales_q45_K(scales, 3)};
+    const float2 dm        = __half22float2(*(const half2 *) &w[0]);
 
-        float sum_d[ncgr][NCB] = {};
-        float sum_m[ncgr][NCB] = {};
+    float sum_d[ncgr][NCB] = {};
+    float sum_m[ncgr][NCB] = {};
 #pragma unroll
-        for (int k = 0; k < MMQ_FEW_HIP_NSTEP; ++k) {
-            int b[NI];
+    for (int k = 0; k < MMQ_FEW_HIP_NSTEP; ++k) {
+        int b[NI];
 #pragma unroll
-            for (int i = 0; i < NI; ++i) {
-                b[i] = (w[4 + NI*(k/2) + i] >> (4*(k % 2))) & 0x0F0F0F0F;
-                if constexpr (type == GGML_TYPE_Q5_K) {
-                    // bit s of qh holds the high bit of sub-block s
-                    b[i] |= ((w[4 + NG*NI + i] >> mmq_few_hip_sub<type>(g, k)) & 0x01010101) << 4;
-                }
-            }
-#pragma unroll
-            for (int cg = 0; cg < ncgr; ++cg) {
-                mmq_few_hip_tile_c<ncg> C;
-                mmq_few_hip_mma<ncg, NI>(C, yr.qs[cg][k], b);
-#pragma unroll
-                for (int bb = 0; bb < mmq_few_hip_nblk<ncg>(); ++bb) {
-                    const int s  = mmq_few_hip_sub<type>(mmq_few_hip_sb<ncg>(bb), k);
-                    const int ls = ((s < 4 ? sc[0] : sc[1]) >> (8*(s % 4))) & 0xFF;
-                    float dy[NCB];
-                    mmq_few_hip_get_ds<ncg>(ds, 0, s, cg, dy);
-#pragma unroll
-                    for (int r = 0; r < NCB; ++r) {
-                        sum_d[cg][r] += dy[r] * float(__mul24(C.x[NCB*bb + r], ls));
-                    }
-                }
-            }
-        }
-        // the mins of the sub-blocks of the C registers
-#pragma unroll
-        for (int k = 0; k < MMQ_FEW_HIP_NSTEP; ++k) {
-#pragma unroll
-            for (int bb = 0; bb < mmq_few_hip_nblk<ncg>(); ++bb) {
-                const int   s = mmq_few_hip_sub<type>(mmq_few_hip_sb<ncg>(bb), k);
-                const float m = ((s < 4 ? mn[0] : mn[1]) >> (8*(s % 4))) & 0xFF;
-#pragma unroll
-                for (int cg = 0; cg < ncgr; ++cg) {
-                    float sy[NCB];
-                    mmq_few_hip_get_ds<ncg>(ds, 32, s, cg, sy);
-#pragma unroll
-                    for (int r = 0; r < NCB; ++r) {
-                        sum_m[cg][r] += m * sy[r];
-                    }
-                }
+        for (int i = 0; i < NI; ++i) {
+            b[i] = (w[4 + NI*(k/2) + i] >> (4*(k % 2))) & 0x0F0F0F0F;
+            if constexpr (type == GGML_TYPE_Q5_K) {
+                // bit s of qh holds the high bit of sub-block s
+                b[i] |= ((w[4 + NG*NI + i] >> mmq_few_hip_sub<type>(g, k)) & 0x01010101) << 4;
             }
         }
 #pragma unroll
         for (int cg = 0; cg < ncgr; ++cg) {
+            mmq_few_hip_tile_c<ncg> C;
+            mmq_few_hip_mma<ncg, NI>(C, yr.qs[cg][k], b);
 #pragma unroll
-            for (int r = 0; r < NCB; ++r) {
-                sum[t][NCB*cg + r] += dm.x*sum_d[cg][r] - dm.y*sum_m[cg][r];
+            for (int bb = 0; bb < mmq_few_hip_nblk<ncg>(); ++bb) {
+                const int s  = mmq_few_hip_sub<type>(mmq_few_hip_sb<ncg>(bb), k);
+                const int ls = ((s < 4 ? sc[0] : sc[1]) >> (8*(s % 4))) & 0xFF;
+                float dy[NCB];
+                mmq_few_hip_get_ds<ncg>(ds, 0, s, cg, dy);
+#pragma unroll
+                for (int r = 0; r < NCB; ++r) {
+                    sum_d[cg][r] += dy[r] * float(__mul24(C.x[NCB*bb + r], ls));
+                }
             }
+        }
+    }
+    // the mins of the sub-blocks of the C registers
+#pragma unroll
+    for (int k = 0; k < MMQ_FEW_HIP_NSTEP; ++k) {
+#pragma unroll
+        for (int bb = 0; bb < mmq_few_hip_nblk<ncg>(); ++bb) {
+            const int   s = mmq_few_hip_sub<type>(mmq_few_hip_sb<ncg>(bb), k);
+            const float m = ((s < 4 ? mn[0] : mn[1]) >> (8*(s % 4))) & 0xFF;
+#pragma unroll
+            for (int cg = 0; cg < ncgr; ++cg) {
+                float sy[NCB];
+                mmq_few_hip_get_ds<ncg>(ds, 32, s, cg, sy);
+#pragma unroll
+                for (int r = 0; r < NCB; ++r) {
+                    sum_m[cg][r] += m * sy[r];
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int cg = 0; cg < ncgr; ++cg) {
+#pragma unroll
+        for (int r = 0; r < NCB; ++r) {
+            sum[NCB*cg + r] += dm.x*sum_d[cg][r] - dm.y*sum_m[cg][r];
         }
     }
 }
 
 // Q6_K has a scale per 16 values: one MMA chain per half of a sub-block.
 // Sub-block s = 4n + j has the ql of pair 2n + j%2 of 32 bytes, nibble j/2, and the 2 bit field j of qh pair n.
-template <int ncg, int nrt>
+template <int ncg>
 static __device__ __forceinline__ void mmq_few_hip_vec_dot_q6_K(
-        const mmq_few_hip_x<GGML_TYPE_Q6_K> (&xr)[nrt], const mmq_few_hip_y<ncg> & yr, const float4 * ds, float (&sum)[nrt][mmq_few_hip_nc<ncg>()]) {
+        const mmq_few_hip_x<GGML_TYPE_Q6_K> & xr, const mmq_few_hip_y<ncg> & yr, const float4 * ds, float (&sum)[mmq_few_hip_nc<ncg>()]) {
     constexpr int NI   = MMQ_FEW_HIP_NI;
     constexpr int NCB  = MMQ_FEW_HIP_NCB;
     constexpr int ncgr = mmq_few_hip_ncgr<ncg>();
@@ -1365,105 +1362,102 @@ static __device__ __forceinline__ void mmq_few_hip_vec_dot_q6_K(
     constexpr int NQL  = MMQ_FEW_HIP_NSTEP/2; // ql pairs per lane
     constexpr int NQH  = MMQ_FEW_HIP_NSTEP/4; // qh pairs per lane, 1 on CDNA
     const int g = mmq_few_hip_slot<ncg>();
+    const int * w   = xr.w;
+    const int   off = w[nw - 1];
+    int ql[NQL][NI];
+    int qh[NQH > 0 ? NQH : 1][NI];
+    int sc[4];
+    if constexpr (NI == 4) {
+        // RDNA4: the ints [2h, 2h + 2) and [4 + 2h, 4 + 2h + 2) of the sub-block, the order of the src1 data of Q6_K
 #pragma unroll
-    for (int t = 0; t < nrt; ++t) {
-        const int * w   = xr[t].w;
-        const int   off = w[nw - 1];
-        int ql[NQL][NI];
-        int qh[NQH > 0 ? NQH : 1][NI];
-        int sc[4];
-        if constexpr (NI == 4) {
-            // RDNA4: the ints [2h, 2h + 2) and [4 + 2h, 4 + 2h + 2) of the sub-block, the order of the src1 data of Q6_K
+        for (int e = 0; e < 8; ++e) {
+            ql[e/2][2*(e % 2) + 0] = __builtin_amdgcn_alignbyte(w[3*e + 1], w[3*e + 0], off);
+            ql[e/2][2*(e % 2) + 1] = __builtin_amdgcn_alignbyte(w[3*e + 2], w[3*e + 1], off);
+        }
 #pragma unroll
-            for (int e = 0; e < 8; ++e) {
-                ql[e/2][2*(e % 2) + 0] = __builtin_amdgcn_alignbyte(w[3*e + 1], w[3*e + 0], off);
-                ql[e/2][2*(e % 2) + 1] = __builtin_amdgcn_alignbyte(w[3*e + 2], w[3*e + 1], off);
-            }
+        for (int e = 0; e < 4; ++e) {
+            qh[e/2][2*(e % 2) + 0] = __builtin_amdgcn_alignbyte(w[24 + 3*e + 1], w[24 + 3*e + 0], off);
+            qh[e/2][2*(e % 2) + 1] = __builtin_amdgcn_alignbyte(w[24 + 3*e + 2], w[24 + 3*e + 1], off);
+        }
+        const int ws[5] = {w[36], w[37], w[38], w[39], w[nw - 3]};
 #pragma unroll
-            for (int e = 0; e < 4; ++e) {
-                qh[e/2][2*(e % 2) + 0] = __builtin_amdgcn_alignbyte(w[24 + 3*e + 1], w[24 + 3*e + 0], off);
-                qh[e/2][2*(e % 2) + 1] = __builtin_amdgcn_alignbyte(w[24 + 3*e + 2], w[24 + 3*e + 1], off);
-            }
-            const int ws[5] = {w[36], w[37], w[38], w[39], w[nw - 3]};
+        for (int i = 0; i < 4; ++i) {
+            sc[i] = __builtin_amdgcn_alignbyte(ws[i + 1], ws[i], off);
+        }
+    } else {
+        // CDNA: ql at w[0], qh at w[9], scales at w[18]. RDNA3: ql at w[0], qh at w[32], scales at w[48].
+        constexpr int oh = NQL == 1 ?  9 : 32;
+        constexpr int os = NQL == 1 ? 18 : 48;
 #pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                sc[i] = __builtin_amdgcn_alignbyte(ws[i + 1], ws[i], off);
-            }
-        } else {
-            // CDNA: ql at w[0], qh at w[9], scales at w[18]. RDNA3: ql at w[0], qh at w[32], scales at w[48].
-            constexpr int oh = NQL == 1 ?  9 : 32;
-            constexpr int os = NQL == 1 ? 18 : 48;
+        for (int j = 0; j < NQL; ++j) {
 #pragma unroll
-            for (int j = 0; j < NQL; ++j) {
-#pragma unroll
-                for (int i = 0; i < 8; ++i) {
-                    ql[j][i] = __builtin_amdgcn_alignbyte(w[8*j + i + 1], w[8*j + i], off);
-                }
-            }
-#pragma unroll
-            for (int j = 0; j < (NQH > 0 ? NQH : 1); ++j) {
-#pragma unroll
-                for (int i = 0; i < 8; ++i) {
-                    qh[j][i] = __builtin_amdgcn_alignbyte(w[oh + 8*j + i + 1], w[oh + 8*j + i], off);
-                }
-            }
-            const int ws[5] = {w[os], w[os + 1], w[os + 2], w[os + 3], w[nw - 3]};
-#pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                sc[i] = __builtin_amdgcn_alignbyte(ws[i + 1], ws[i], off);
+            for (int i = 0; i < 8; ++i) {
+                ql[j][i] = __builtin_amdgcn_alignbyte(w[8*j + i + 1], w[8*j + i], off);
             }
         }
-        const float d = __half2float(__ushort_as_half((unsigned short) w[nw - 2]));
+#pragma unroll
+        for (int j = 0; j < (NQH > 0 ? NQH : 1); ++j) {
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                qh[j][i] = __builtin_amdgcn_alignbyte(w[oh + 8*j + i + 1], w[oh + 8*j + i], off);
+            }
+        }
+        const int ws[5] = {w[os], w[os + 1], w[os + 2], w[os + 3], w[nw - 3]};
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            sc[i] = __builtin_amdgcn_alignbyte(ws[i + 1], ws[i], off);
+        }
+    }
+    const float d = __half2float(__ushort_as_half((unsigned short) w[nw - 2]));
 
-        float sum_d[ncgr][NCB] = {};
+    float sum_d[ncgr][NCB] = {};
 #pragma unroll
-        for (int k = 0; k < MMQ_FEW_HIP_NSTEP; ++k) {
-            // CDNA: the pair of the lane group, nibble k. RDNA: sub-block k.
-            const int jl     = NQL == 1 ? 0 : 2*(k/4) + k % 2;
-            const int jh     = NQL == 1 ? 0 : k/4;
-            const int nibble = NQL == 1 ? k : (k % 4)/2;
-            const int field  = mmq_few_hip_sub<GGML_TYPE_Q6_K>(g, k) % 4;
-            int b[NI];
+    for (int k = 0; k < MMQ_FEW_HIP_NSTEP; ++k) {
+        // CDNA: the pair of the lane group, nibble k. RDNA: sub-block k.
+        const int jl     = NQL == 1 ? 0 : 2*(k/4) + k % 2;
+        const int jh     = NQL == 1 ? 0 : k/4;
+        const int nibble = NQL == 1 ? k : (k % 4)/2;
+        const int field  = mmq_few_hip_sub<GGML_TYPE_Q6_K>(g, k) % 4;
+        int b[NI];
 #pragma unroll
-            for (int i = 0; i < NI; ++i) {
-                b[i] = __vsub4(((ql[jl][i] >> (4*nibble)) & 0x0F0F0F0F) | (((qh[jh][i] >> (2*field)) & 0x03030303) << 4), 0x20202020);
-            }
-#pragma unroll
-            for (int cg = 0; cg < ncgr; ++cg) {
-                mmq_few_hip_tile_c<ncg> C_lo;
-                mmq_few_hip_tile_c<ncg> C_hi;
-                mmq_few_hip_mma<ncg, NI/2>(C_lo, yr.qs[cg][k] + 0,    b + 0);
-                mmq_few_hip_mma<ncg, NI/2>(C_hi, yr.qs[cg][k] + NI/2, b + NI/2);
-#pragma unroll
-                for (int bb = 0; bb < mmq_few_hip_nblk<ncg>(); ++bb) {
-                    const int s     = mmq_few_hip_sub<GGML_TYPE_Q6_K>(mmq_few_hip_sb<ncg>(bb), k);
-                    const int sc2   = s < 2 ? sc[0] : s < 4 ? sc[1] : s < 6 ? sc[2] : sc[3];
-                    const int scs   = sc2 >> (16*(s % 2)); // the scales 2s and 2s + 1
-                    const int sc_lo = (int8_t) (scs >> 0);
-                    const int sc_hi = (int8_t) (scs >> 8);
-                    float dy[NCB];
-                    mmq_few_hip_get_ds<ncg>(ds, 0, s, cg, dy);
-#pragma unroll
-                    for (int r = 0; r < NCB; ++r) {
-                        sum_d[cg][r] += dy[r] * float(__mul24(C_lo.x[NCB*bb + r], sc_lo) + __mul24(C_hi.x[NCB*bb + r], sc_hi));
-                    }
-                }
-            }
+        for (int i = 0; i < NI; ++i) {
+            b[i] = __vsub4(((ql[jl][i] >> (4*nibble)) & 0x0F0F0F0F) | (((qh[jh][i] >> (2*field)) & 0x03030303) << 4), 0x20202020);
         }
 #pragma unroll
         for (int cg = 0; cg < ncgr; ++cg) {
+            mmq_few_hip_tile_c<ncg> C_lo;
+            mmq_few_hip_tile_c<ncg> C_hi;
+            mmq_few_hip_mma<ncg, NI/2>(C_lo, yr.qs[cg][k] + 0,    b + 0);
+            mmq_few_hip_mma<ncg, NI/2>(C_hi, yr.qs[cg][k] + NI/2, b + NI/2);
 #pragma unroll
-            for (int r = 0; r < NCB; ++r) {
-                sum[t][NCB*cg + r] += d*sum_d[cg][r];
+            for (int bb = 0; bb < mmq_few_hip_nblk<ncg>(); ++bb) {
+                const int s     = mmq_few_hip_sub<GGML_TYPE_Q6_K>(mmq_few_hip_sb<ncg>(bb), k);
+                const int sc2   = s < 2 ? sc[0] : s < 4 ? sc[1] : s < 6 ? sc[2] : sc[3];
+                const int scs   = sc2 >> (16*(s % 2)); // the scales 2s and 2s + 1
+                const int sc_lo = (int8_t) (scs >> 0);
+                const int sc_hi = (int8_t) (scs >> 8);
+                float dy[NCB];
+                mmq_few_hip_get_ds<ncg>(ds, 0, s, cg, dy);
+#pragma unroll
+                for (int r = 0; r < NCB; ++r) {
+                    sum_d[cg][r] += dy[r] * float(__mul24(C_lo.x[NCB*bb + r], sc_lo) + __mul24(C_hi.x[NCB*bb + r], sc_hi));
+                }
             }
+        }
+    }
+#pragma unroll
+    for (int cg = 0; cg < ncgr; ++cg) {
+#pragma unroll
+        for (int r = 0; r < NCB; ++r) {
+            sum[NCB*cg + r] += d*sum_d[cg][r];
         }
     }
 }
 
 // Q8_0 and IQ4_NL have a block with its own d per 32 values. On CDNA with ncg == 0 the d of the other lane groups come from their lanes.
-template <ggml_type type, int ncg, int nrt>
+template <ggml_type type, int ncg>
 static __device__ __forceinline__ void mmq_few_hip_vec_dot_q8_0_iq4_nl(
-        const mmq_few_hip_x<type> (&xr)[nrt], const mmq_few_hip_y<ncg> & yr, const float4 * ds, float (&sum)[nrt][mmq_few_hip_nc<ncg>()]) {
+        const mmq_few_hip_x<type> & xr, const mmq_few_hip_y<ncg> & yr, const float4 * ds, float (&sum)[mmq_few_hip_nc<ncg>()]) {
     constexpr int NI   = MMQ_FEW_HIP_NI;
     constexpr int NG   = MMQ_FEW_HIP_NSTEP/2; // pairs of blocks per lane
     constexpr int NCB  = MMQ_FEW_HIP_NCB;
@@ -1473,105 +1467,102 @@ static __device__ __forceinline__ void mmq_few_hip_vec_dot_q8_0_iq4_nl(
     constexpr int nw = type == GGML_TYPE_Q8_0 ? 17 : 9;
     constexpr int nq = nw/2; // qs words per block, the second block starts at word nq
     const int h = threadIdx.x / 16;
-#pragma unroll
-    for (int t = 0; t < nrt; ++t) {
-        const int * w = xr[t].w;
+    const int * w = xr.w;
 
-        // CDNA: dx[bb] holds the d of the blocks of lane group bb. RDNA: dx[j] holds the d of pair j.
-        constexpr int ndx = NG == 1 ? nblk : NG;
-        float2 dx[ndx];
+    // CDNA: dx[bb] holds the d of the blocks of lane group bb. RDNA: dx[j] holds the d of pair j.
+    constexpr int ndx = NG == 1 ? nblk : NG;
+    float2 dx[ndx];
 #pragma unroll
-        for (int j = 0; j < ndx; ++j) {
-            int dd;
-            if constexpr (type == GGML_TYPE_Q8_0 && NI == 4) {
-                // half 0 has the d of block 2j in the low bytes of its word 9j, half 1 the d of block 2j + 1 in the high bytes of its word 9j + 4
-                const int mine  = h == 0 ? w[9*j] : w[9*j + 4];
-                const int other = __shfl_xor(mine, 16, 32);
-                dd = ((h == 0 ? mine : other) & 0x0000FFFF) | ((h == 0 ? other : mine) & 0xFFFF0000);
-            } else {
-                const int jw = NG == 1 ? 0 : j;
-                dd = (w[nw*jw] & 0x0000FFFF) | (w[nw*jw + nq] & 0xFFFF0000);
-                if constexpr (NG == 1 && ncg == 0) {
-                    dd = __shfl(dd, 16*j + threadIdx.x % 16, 64);
-                }
+    for (int j = 0; j < ndx; ++j) {
+        int dd;
+        if constexpr (type == GGML_TYPE_Q8_0 && NI == 4) {
+            // half 0 has the d of block 2j in the low bytes of its word 9j, half 1 the d of block 2j + 1 in the high bytes of its word 9j + 4
+            const int mine  = h == 0 ? w[9*j] : w[9*j + 4];
+            const int other = ggml_cuda_shfl_xor(mine, 16);
+            dd = ((h == 0 ? mine : other) & 0x0000FFFF) | ((h == 0 ? other : mine) & 0xFFFF0000);
+        } else {
+            const int jw = NG == 1 ? 0 : j;
+            dd = (w[nw*jw] & 0x0000FFFF) | (w[nw*jw + nq] & 0xFFFF0000);
+            if constexpr (NG == 1 && ncg == 0) {
+                dd = ggml_cuda_shfl(dd, 16*j + threadIdx.x % 16);
             }
-            dx[j] = __half22float2(*(const half2 *) &dd);
         }
+        dx[j] = __half22float2(*(const half2 *) &dd);
+    }
 
 #pragma unroll
-        for (int k = 0; k < MMQ_FEW_HIP_NSTEP; ++k) {
-            const int j = k/2; // pair
-            const int c = k % 2; // block in pair
-            int b[NI];
-            if constexpr (type == GGML_TYPE_Q8_0 && NI == 4) {
-                if (c == 0) {
+    for (int k = 0; k < MMQ_FEW_HIP_NSTEP; ++k) {
+        const int j = k/2; // pair
+        const int c = k % 2; // block in pair
+        int b[NI];
+        if constexpr (type == GGML_TYPE_Q8_0 && NI == 4) {
+            if (c == 0) {
 #pragma unroll
-                    for (int i = 0; i < 4; ++i) {
-                        b[i] = __builtin_amdgcn_alignbyte(w[9*j + i + 1], w[9*j + i], 2);
-                    }
-                } else {
-#pragma unroll
-                    for (int i = 0; i < 4; ++i) {
-                        b[i] = w[9*j + 5 + i];
-                    }
+                for (int i = 0; i < 4; ++i) {
+                    b[i] = __builtin_amdgcn_alignbyte(w[9*j + i + 1], w[9*j + i], 2);
                 }
             } else {
-                // the 16 qs bytes of IQ4_NL hold the values [0, 16) in the low and [16, 32) in the high nibbles
-                constexpr int nqi = type == GGML_TYPE_Q8_0 ? 8 : 4;
-                int q[nqi];
 #pragma unroll
-                for (int i = 0; i < nqi; ++i) {
-                    q[i] = c == 0 ? __builtin_amdgcn_alignbyte(w[nw*j + i + 1], w[nw*j + i], 2) : w[nw*j + nq + 1 + i];
-                }
-                if constexpr (type == GGML_TYPE_Q8_0) {
-#pragma unroll
-                    for (int i = 0; i < NI; ++i) {
-                        b[i] = q[i];
-                    }
-                } else if constexpr (NI == 4) {
-#pragma unroll
-                    for (int i = 0; i < 4; ++i) {
-                        b[i] = get_int_from_table_16(q[i] >> (4*h), kvalues_iq4nl).x;
-                    }
-                } else {
-#pragma unroll
-                    for (int i = 0; i < 4; ++i) {
-                        const int2 v = get_int_from_table_16(q[i], kvalues_iq4nl);
-                        b[i + 0] = v.x;
-                        b[i + 4] = v.y;
-                    }
+                for (int i = 0; i < 4; ++i) {
+                    b[i] = w[9*j + 5 + i];
                 }
             }
+        } else {
+            // the 16 qs bytes of IQ4_NL hold the values [0, 16) in the low and [16, 32) in the high nibbles
+            constexpr int nqi = type == GGML_TYPE_Q8_0 ? 8 : 4;
+            int q[nqi];
 #pragma unroll
-            for (int cg = 0; cg < ncgr; ++cg) {
-                mmq_few_hip_tile_c<ncg> C;
-                mmq_few_hip_mma<ncg, NI>(C, yr.qs[cg][k], b);
+            for (int i = 0; i < nqi; ++i) {
+                q[i] = c == 0 ? __builtin_amdgcn_alignbyte(w[nw*j + i + 1], w[nw*j + i], 2) : w[nw*j + nq + 1 + i];
+            }
+            if constexpr (type == GGML_TYPE_Q8_0) {
 #pragma unroll
-                for (int bb = 0; bb < nblk; ++bb) {
-                    const int    s  = mmq_few_hip_sub<type>(mmq_few_hip_sb<ncg>(bb), k);
-                    const float2 dp = dx[NG == 1 ? bb : j];
-                    const float  dxs = c == 0 ? dp.x : dp.y;
-                    float dy[NCB];
-                    mmq_few_hip_get_ds<ncg>(ds, 0, s, cg, dy);
+                for (int i = 0; i < NI; ++i) {
+                    b[i] = q[i];
+                }
+            } else if constexpr (NI == 4) {
 #pragma unroll
-                    for (int r = 0; r < NCB; ++r) {
-                        sum[t][NCB*cg + r] += dxs*dy[r] * float(C.x[NCB*bb + r]);
-                    }
+                for (int i = 0; i < 4; ++i) {
+                    b[i] = get_int_from_table_16(q[i] >> (4*h), kvalues_iq4nl).x;
+                }
+            } else {
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const int2 v = get_int_from_table_16(q[i], kvalues_iq4nl);
+                    b[i + 0] = v.x;
+                    b[i + 4] = v.y;
+                }
+            }
+        }
+#pragma unroll
+        for (int cg = 0; cg < ncgr; ++cg) {
+            mmq_few_hip_tile_c<ncg> C;
+            mmq_few_hip_mma<ncg, NI>(C, yr.qs[cg][k], b);
+#pragma unroll
+            for (int bb = 0; bb < nblk; ++bb) {
+                const int    s  = mmq_few_hip_sub<type>(mmq_few_hip_sb<ncg>(bb), k);
+                const float2 dp = dx[NG == 1 ? bb : j];
+                const float  dxs = c == 0 ? dp.x : dp.y;
+                float dy[NCB];
+                mmq_few_hip_get_ds<ncg>(ds, 0, s, cg, dy);
+#pragma unroll
+                for (int r = 0; r < NCB; ++r) {
+                    sum[NCB*cg + r] += dxs*dy[r] * float(C.x[NCB*bb + r]);
                 }
             }
         }
     }
 }
 
-template <ggml_type type, int ncg, int nrt>
+template <ggml_type type, int ncg>
 static __device__ __forceinline__ void mmq_few_hip_vec_dot(
-        const mmq_few_hip_x<type> (&xr)[nrt], const mmq_few_hip_y<ncg> & yr, const float4 * ds, float (&sum)[nrt][mmq_few_hip_nc<ncg>()]) {
+        const mmq_few_hip_x<type> & xr, const mmq_few_hip_y<ncg> & yr, const float4 * ds, float (&sum)[mmq_few_hip_nc<ncg>()]) {
     if constexpr (type == GGML_TYPE_Q8_0 || type == GGML_TYPE_IQ4_NL) {
-        mmq_few_hip_vec_dot_q8_0_iq4_nl<type, ncg, nrt>(xr, yr, ds, sum);
+        mmq_few_hip_vec_dot_q8_0_iq4_nl<type, ncg>(xr, yr, ds, sum);
     } else if constexpr (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K) {
-        mmq_few_hip_vec_dot_q45_K<type, ncg, nrt>(xr, yr, ds, sum);
+        mmq_few_hip_vec_dot_q45_K<type, ncg>(xr, yr, ds, sum);
     } else if constexpr (type == GGML_TYPE_Q6_K) {
-        mmq_few_hip_vec_dot_q6_K<ncg, nrt>(xr, yr, ds, sum);
+        mmq_few_hip_vec_dot_q6_K<ncg>(xr, yr, ds, sum);
     } else {
         static_assert(type == GGML_TYPE_COUNT, "unsupported type");
     }
@@ -1585,7 +1576,7 @@ static constexpr __host__ __device__ int mmq_few_hip_nstages(const bool rdna3) {
     return rdna3 ? 1 : 2;
 }
 
-template <ggml_type type, int ncg, int nrt>
+template <ggml_type type, int ncg>
 __launch_bounds__(MMQ_FEW_HIP_MAX_NWARPS*ggml_cuda_get_physical_warp_size(), 1)
 static __global__ void mul_mat_q_few_hip(
         const char * x, const int4 * y_ptr, float * dst,
@@ -1603,7 +1594,7 @@ static __global__ void mul_mat_q_few_hip(
     extern __shared__ float4 data_mmq_few_hip[];
     float4 * ds_warp = data_mmq_few_hip + threadIdx.y*64;
 
-    const int row0        = blockIdx.x*(nrt*MMQ_FEW_NROWS);
+    const int row0        = blockIdx.x*MMQ_FEW_NROWS;
     const int channel_dst = blockIdx.y;
     const int sample_dst  = blockIdx.z;
     const int nchannels   = gridDim.y;
@@ -1612,18 +1603,11 @@ static __global__ void mul_mat_q_few_hip(
     dst += int64_t(sample_dst)*stride_sample_dst + int64_t(channel_dst)*stride_channel_dst;
     const int4 * GGML_CUDA_RESTRICT y = y_ptr + (int64_t(sample_dst)*nchannels + channel_dst)*nunits*MMQ_FEW_HIP_Q8_1_INT4;
 
-    const char * xr[nrt];
-#pragma unroll
-    for (int t = 0; t < nrt; ++t) {
-        xr[t] = x + int64_t(min(row0 + t*MMQ_FEW_NROWS + mmq_few_hip_row<ncg>(), nrows_x - 1))*stride_row_x;
-    }
+    const char * xr = x + int64_t(min(row0 + mmq_few_hip_row<ncg>(), nrows_x - 1))*stride_row_x;
 
-    auto load = [&](mmq_few_hip_x<type> (&xu)[nrt], mmq_few_hip_y<ncg> & yu, const int iu) {
+    auto load = [&](mmq_few_hip_x<type> & xu, mmq_few_hip_y<ncg> & yu, const int iu) {
         const int iuc = min(iu, nunits - 1);
-#pragma unroll
-        for (int t = 0; t < nrt; ++t) {
-            mmq_few_hip_load_x<type, ncg>(xu[t], xr[t] + int64_t(iuc)*unit_size);
-        }
+        mmq_few_hip_load_x<type, ncg>(xu, xr + int64_t(iuc)*unit_size);
         mmq_few_hip_load_y<ncg>(yu, y + int64_t(iuc)*MMQ_FEW_HIP_Q8_1_INT4);
     };
 
@@ -1637,39 +1621,36 @@ static __global__ void mul_mat_q_few_hip(
     const int warp  = __builtin_amdgcn_readfirstlane(threadIdx.y);
     const int nunits_warp = (nunits - warp + nwarps - 1) / nwarps; // the units warp + i*nwarps
 
-    mmq_few_hip_x<type> xb[nstages][nrt];
+    mmq_few_hip_x<type> xb[nstages];
     mmq_few_hip_y<ncg>  yb[nstages];
 #pragma unroll
     for (int k = 0; k < nstages - 1; ++k) {
         load(xb[k], yb[k], warp + k*nwarps);
     }
 
-    float sum[nrt][nc] = {};
+    float sum[nc] = {};
     int i = 0;
     for (; i + nstages <= nunits_warp; i += nstages) {
 #pragma unroll
         for (int k = 0; k < nstages; ++k) {
             load(xb[(k + nstages - 1) % nstages], yb[(k + nstages - 1) % nstages], warp + (i + k + nstages - 1)*nwarps);
-            mmq_few_hip_vec_dot<type, ncg, nrt>(xb[k], yb[k], mmq_few_hip_store_ds(yb[k], ds_warp), sum);
+            mmq_few_hip_vec_dot<type, ncg>(xb[k], yb[k], mmq_few_hip_store_ds(yb[k], ds_warp), sum);
         }
     }
     // the last units are already loaded
 #pragma unroll
     for (int k = 0; k < nstages - 1; ++k) {
         if (i + k < nunits_warp) {
-            mmq_few_hip_vec_dot<type, ncg, nrt>(xb[k], yb[k], mmq_few_hip_store_ds(yb[k], ds_warp), sum);
+            mmq_few_hip_vec_dot<type, ncg>(xb[k], yb[k], mmq_few_hip_store_ds(yb[k], ds_warp), sum);
         }
     }
 
     // with the 16-block MFMA the lane groups hold different sub-blocks of the same outputs
     if constexpr (ncg > 0) {
 #pragma unroll
-        for (int t = 0; t < nrt; ++t) {
-#pragma unroll
-            for (int v = 0; v < nc; ++v) {
-                sum[t][v] += __shfl_xor(sum[t][v], 4, warp_size);
-                sum[t][v] += __shfl_xor(sum[t][v], 8, warp_size);
-            }
+        for (int v = 0; v < nc; ++v) {
+            sum[v] += ggml_cuda_shfl_xor(sum[v], 4);
+            sum[v] += ggml_cuda_shfl_xor(sum[v], 8);
         }
     }
 
@@ -1677,11 +1658,8 @@ static __global__ void mul_mat_q_few_hip(
     float * buf_sum = (float *) (data_mmq_few_hip + nwarps*64);
     if (threadIdx.y > 0) {
 #pragma unroll
-        for (int t = 0; t < nrt; ++t) {
-#pragma unroll
-            for (int v = 0; v < nc; ++v) {
-                buf_sum[(((threadIdx.y - 1)*nrt + t)*nc + v)*warp_size + threadIdx.x] = sum[t][v];
-            }
+        for (int v = 0; v < nc; ++v) {
+            buf_sum[((threadIdx.y - 1)*nc + v)*warp_size + threadIdx.x] = sum[v];
         }
     }
     __syncthreads();
@@ -1690,23 +1668,17 @@ static __global__ void mul_mat_q_few_hip(
     }
     for (int w = 0; w < nwarps - 1; ++w) {
 #pragma unroll
-        for (int t = 0; t < nrt; ++t) {
-#pragma unroll
-            for (int v = 0; v < nc; ++v) {
-                sum[t][v] += buf_sum[((w*nrt + t)*nc + v)*warp_size + threadIdx.x];
-            }
+        for (int v = 0; v < nc; ++v) {
+            sum[v] += buf_sum[(w*nc + v)*warp_size + threadIdx.x];
         }
     }
 
 #pragma unroll
-    for (int t = 0; t < nrt; ++t) {
-#pragma unroll
-        for (int v = 0; v < nc; ++v) {
-            const int i = row0 + t*MMQ_FEW_NROWS + mmq_few_hip_row<ncg>();
-            const int j = mmq_few_hip_col<ncg>(v);
-            if (i < nrows_x && j < ncols_dst && mmq_few_hip_store_ok<ncg>()) {
-                dst[int64_t(j)*stride_col_dst + i] = sum[t][v];
-            }
+    for (int v = 0; v < nc; ++v) {
+        const int i = row0 + mmq_few_hip_row<ncg>();
+        const int j = mmq_few_hip_col<ncg>(v);
+        if (i < nrows_x && j < ncols_dst && mmq_few_hip_store_ok<ncg>()) {
+            dst[int64_t(j)*stride_col_dst + i] = sum[v];
         }
     }
 #else
@@ -1807,12 +1779,12 @@ static int mmq_few_hip_ncg(const ggml_type type, const int64_t ncols, const int 
 }
 
 // the d and sum values of each warp, then the reduction over the warps: 4 sum registers per lane and column group of 64 lanes (CDNA) resp. 8 of 32 lanes (RDNA)
-template <int ncg, int nrt>
+template <int ncg>
 static constexpr size_t mmq_few_hip_nbytes_shared(const int nwarps) {
-    return nwarps*64*sizeof(float4) + (nwarps - 1)*nrt*4*(ncg == 0 ? 1 : ncg)*64*sizeof(float);
+    return nwarps*64*sizeof(float4) + (nwarps - 1)*4*(ncg == 0 ? 1 : ncg)*64*sizeof(float);
 }
 
-template <ggml_type type, int ncg, int nrt>
+template <ggml_type type, int ncg>
 static void launch_mul_mat_q_few_hip(const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,
         const int4 * src1_q, const int cc, cudaStream_t stream) {
     GGML_TENSOR_BINARY_OP_LOCALS;
@@ -1821,7 +1793,7 @@ static void launch_mul_mat_q_few_hip(const ggml_tensor * src0, const ggml_tensor
     const int nsm       = ggml_cuda_info().devices[ggml_cuda_get_device()].nsm;
     const int warp_size = ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size;
 
-    const dim3    block_nums((ne01 + nrt*MMQ_FEW_NROWS - 1) / (nrt*MMQ_FEW_NROWS), ne12, ne13);
+    const dim3    block_nums((ne01 + MMQ_FEW_NROWS - 1) / MMQ_FEW_NROWS, ne12, ne13);
     const int64_t nblocks = int64_t(block_nums.x)*block_nums.y*block_nums.z;
 
     // the warps of a block split K. With loads one unit ahead: about 2 waves per SIMD in total, else 4 warps per block.
@@ -1834,8 +1806,8 @@ static void launch_mul_mat_q_few_hip(const ggml_tensor * src0, const ggml_tensor
     }
 
     const dim3 block_dims(warp_size, nwarps, 1);
-    const ggml_cuda_kernel_launch_params params(block_nums, block_dims, mmq_few_hip_nbytes_shared<ncg, nrt>(nwarps), stream);
-    ggml_cuda_kernel_launch(mul_mat_q_few_hip<type, ncg, nrt>, params,
+    const ggml_cuda_kernel_launch_params params(block_nums, block_dims, mmq_few_hip_nbytes_shared<ncg>(nwarps), stream);
+    ggml_cuda_kernel_launch(mul_mat_q_few_hip<type, ncg>, params,
         (const char *) src0->data, src1_q, (float *) dst->data,
         nunits, (int) ne01, (int) ne1, (int64_t) nb01, (int) (nb1/sizeof(float)),
         (int) (ne12/ne02), (int64_t) nb02, (int) (nb2/sizeof(float)),
@@ -1846,9 +1818,19 @@ template <ggml_type type>
 static void launch_mul_mat_q_few_hip_switch_ncg(const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,
         const int4 * src1_q, const int cc, cudaStream_t stream) {
     switch (mmq_few_hip_ncg(type, src1->ne[1], cc)) {
-        case 1:  launch_mul_mat_q_few_hip<type, 1, 1>(src0, src1, dst, src1_q, cc, stream); break;
-        case 2:  launch_mul_mat_q_few_hip<type, 2, 1>(src0, src1, dst, src1_q, cc, stream); break;
-        default: launch_mul_mat_q_few_hip<type, 0, 1>(src0, src1, dst, src1_q, cc, stream); break;
+        case 1:
+            launch_mul_mat_q_few_hip<type, 1>(src0, src1, dst, src1_q, cc, stream);
+            break;
+        case 2:
+            if constexpr (type != GGML_TYPE_Q6_K) {
+                launch_mul_mat_q_few_hip<type, 2>(src0, src1, dst, src1_q, cc, stream);
+            } else {
+                GGML_ABORT("unsupported column group count");
+            }
+            break;
+        default:
+            launch_mul_mat_q_few_hip<type, 0>(src0, src1, dst, src1_q, cc, stream);
+            break;
     }
 }
 
@@ -1894,7 +1876,7 @@ static int2 mmq_few_hip_ncols_range(const ggml_type type, const int cc) {
 }
 
 static bool mmq_few_use_hip(const int cc) {
-    return GGML_CUDA_CC_IS_CDNA(cc) || GGML_CUDA_CC_IS_RDNA3(cc) || GGML_CUDA_CC_IS_RDNA4(cc);
+    return amd_mfma_available(cc) || GGML_CUDA_CC_IS_RDNA3(cc) || GGML_CUDA_CC_IS_RDNA4(cc);
 }
 
 static void ggml_cuda_mul_mat_q_few_hip(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
