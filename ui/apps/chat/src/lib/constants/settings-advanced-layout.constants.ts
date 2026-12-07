@@ -101,10 +101,6 @@ const SETTINGS_ADVANCED_LAYOUT: SettingsLayoutSection[] = [
 	{
 		groups: [
 			{
-				keys: [SETTINGS_KEYS.CONVERSATION_TABS, SETTINGS_KEYS.SINGLE_ROW_CHAT_FORM],
-				title: 'Layout'
-			},
-			{
 				keys: [
 					SETTINGS_KEYS.RENDER_USER_CONTENT_AS_MARKDOWN,
 					SETTINGS_KEYS.RENDER_THINKING_AS_MARKDOWN,
@@ -113,12 +109,7 @@ const SETTINGS_ADVANCED_LAYOUT: SettingsLayoutSection[] = [
 				title: 'Rendering'
 			},
 			{
-				keys: [
-					SETTINGS_KEYS.SHOW_THOUGHT_IN_PROGRESS,
-					SETTINGS_KEYS.SHOW_TOOL_CALL_IN_PROGRESS,
-					SETTINGS_KEYS.ALWAYS_SHOW_TOOL_CALL_CONTENT,
-					SETTINGS_KEYS.DISABLE_AUTO_SCROLL
-				],
+				keys: [SETTINGS_KEYS.SHOW_WORK_IN_PROGRESS],
 				title: 'While generating'
 			},
 			{

@@ -7,7 +7,6 @@
 export const SETTINGS_KEYS = {
 	AGENTIC_MAX_TURNS: 'agenticMaxTurns',
 	ALWAYS_SHOW_MESSAGE_STATS: 'alwaysShowMessageStats',
-	ALWAYS_SHOW_TOOL_CALL_CONTENT: 'alwaysShowToolCallContent',
 	API_KEY: 'apiKey',
 	AUTO_MIC_ON_EMPTY: 'autoMicOnEmpty',
 	BACKEND_SAMPLING: 'backend_sampling',
@@ -72,9 +71,7 @@ export const SETTINGS_KEYS = {
 	SHOW_RAW_OUTPUT_SWITCH: 'showRawOutputSwitch',
 	SHOW_SIDEBAR_ROW_DETAILS: 'showSidebarRowDetails',
 	SHOW_SYSTEM_MESSAGE: 'showSystemMessage',
-	SHOW_THOUGHT_IN_PROGRESS: 'showThoughtInProgress',
-	SHOW_TOOL_CALL_IN_PROGRESS: 'showToolCallInProgress',
-	SINGLE_ROW_CHAT_FORM: 'singleRowChatForm',
+	SHOW_WORK_IN_PROGRESS: 'showWorkInProgress',
 	SYMBOLIC_MATH_ENABLED: 'symbolicMathEnabled',
 	SYSTEM_MESSAGE: 'systemMessage',
 	// Sampling

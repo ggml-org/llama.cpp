@@ -280,11 +280,11 @@
 
 {#snippet groupSwitch(group: ToolGroup, label?: string)}
 	<Switch
-		aria-label={label}
 		bind:checked={
 			() => toolsPanel.getGroupCheckState(group).checked,
 			() => toolsPanel.toggleGroupByKey(group.key)
 		}
+		aria-label={label}
 		disabled={toolsPanel.isGroupDisabled(group)}
 		size="lg"
 	/>

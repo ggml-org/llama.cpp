@@ -99,8 +99,6 @@
 		disabled?: boolean;
 		/** Grow into a large editor once the message holds markdown or several lines. */
 		expandable?: boolean;
-		/** On a desktop, keep a message of one line on the actions' row, in a pill. */
-		singleRow?: boolean;
 		isLoading?: boolean;
 		placeholder?: string;
 		showAddButton?: boolean;
@@ -142,7 +140,6 @@
 		showAddButton = true,
 		showBackgroundTasks = false,
 		showModelSelector = true,
-		singleRow = false,
 		systemMode = false,
 		uploadedFiles = $bindable([]),
 		value = $bindable(''),
@@ -405,8 +402,7 @@
 	let wrappedAtLength = Infinity;
 	let lastLength = 0;
 	let canBeSingleRow = $derived(
-		singleRow &&
-			!deviceStore.isMobile &&
+		!deviceStore.isMobile &&
 			!isExpanded &&
 			!voice.isActive &&
 			!hasAttachments &&

@@ -37,7 +37,7 @@ import type {
 /** Settings sections — slug is the routing identity, title is the display label. */
 export const SETTINGS_SECTIONS = {
 	AGENTIC: { slug: 'agentic', title: 'Agent' },
-	COMPOSER: { slug: 'composer', title: 'Composer' },
+	COMPOSER: { slug: 'composer', title: 'Writing' },
 	DEVELOPER: { slug: 'developer', title: 'Developer' },
 	DISPLAY: { slug: 'display', title: 'Display' },
 	// the slug stays: it is the routing identity, the title is what the user reads
@@ -263,7 +263,7 @@ export const SETTINGS_REGISTRY: SettingsSectionEntry[] = [
 			},
 			{
 				defaultValue: false,
-				help: 'List the advanced settings — Composer, Messages, Models, Sampling & Penalties, Tools, Agent, Voice and Developer — beside the main sections in the menu.',
+				help: 'List the advanced settings — Writing, Messages, Models, Sampling & Penalties, Agent, Voice and Developer — beside the main sections in the menu.',
 				isEssential: true,
 				key: SETTINGS_KEYS.SHOW_ADVANCED_SETTINGS,
 				label: 'Show advanced settings',
@@ -303,23 +303,9 @@ export const SETTINGS_REGISTRY: SettingsSectionEntry[] = [
 			},
 			{
 				defaultValue: false,
-				help: 'Expand thought process by default when generating messages.',
-				key: SETTINGS_KEYS.SHOW_THOUGHT_IN_PROGRESS,
-				label: 'Show thought in progress',
-				type: SettingsFieldType.CHECKBOX
-			},
-			{
-				defaultValue: false,
-				help: 'Expand tool call details while the call is being generated and executed, and collapse them again once its result is in. Mirrors "Show thought in progress". Tool calls you expand or collapse by hand keep your choice.',
-				key: SETTINGS_KEYS.SHOW_TOOL_CALL_IN_PROGRESS,
-				label: 'Show tool call in progress',
-				type: SettingsFieldType.CHECKBOX
-			},
-			{
-				defaultValue: false,
-				help: 'Keep tool call details expanded after completion. Takes precedence over "Show tool call in progress", which only covers the in-flight phases.',
-				key: SETTINGS_KEYS.ALWAYS_SHOW_TOOL_CALL_CONTENT,
-				label: 'Always show tool call content',
+				help: 'Expand the thought process and the tool calls of a reply while it generates, and fold them again once it is done. Sections you expand or collapse by hand keep your choice.',
+				key: SETTINGS_KEYS.SHOW_WORK_IN_PROGRESS,
+				label: 'Show work in progress',
 				type: SettingsFieldType.CHECKBOX
 			},
 			{
@@ -354,21 +340,15 @@ export const SETTINGS_REGISTRY: SettingsSectionEntry[] = [
 			{
 				defaultValue: false,
 				help: 'Stop the view from following new content while messages stream, so you control the viewport position yourself.',
+				isEssential: true,
 				key: SETTINGS_KEYS.DISABLE_AUTO_SCROLL,
 				label: 'Disable automatic scroll',
 				type: SettingsFieldType.CHECKBOX
 			},
 			{
-				defaultValue: true,
-				help: 'On desktop, keep a one-line message on the same row as the + button, the model selector and the send button. A second line, or a line too long for the row, brings back the two-row form.',
-				key: SETTINGS_KEYS.SINGLE_ROW_CHAT_FORM,
-				label: 'Single-row chat form for short messages',
-				platform: SettingsPlatform.DESKTOP,
-				type: SettingsFieldType.CHECKBOX
-			},
-			{
 				defaultValue: false,
 				help: 'Show open chats as browser-style tabs above the conversation, one per open chat. When disabled, only one chat is shown at a time.',
+				isEssential: true,
 				key: SETTINGS_KEYS.CONVERSATION_TABS,
 				label: 'Conversation tabs',
 				platform: SettingsPlatform.DESKTOP,

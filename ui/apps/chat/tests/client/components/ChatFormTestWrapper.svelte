@@ -11,7 +11,6 @@
 		isLoading?: boolean;
 		onStop?: () => void;
 		onSubmit?: () => void;
-		singleRow?: boolean;
 		systemMode?: boolean;
 	}
 
@@ -21,7 +20,6 @@
 		isLoading = false,
 		onStop,
 		onSubmit,
-		singleRow = false,
 		systemMode = false
 	}: Props = $props();
 
@@ -41,7 +39,6 @@
 		{isLoading}
 		{onStop}
 		{onSubmit}
-		{singleRow}
 		{systemMode}
 	/>
 </Tooltip.Provider>

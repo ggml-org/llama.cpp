@@ -896,8 +896,10 @@ const inProgressCollapsedMigration: Migration = {
 
 		if (!config || typeof config !== 'object') return;
 
-		delete config[SETTINGS_KEYS.SHOW_THOUGHT_IN_PROGRESS];
-		delete config[SETTINGS_KEYS.SHOW_TOOL_CALL_IN_PROGRESS];
+		// the two keys went over to the single Show work in progress; their saved
+		// values could not tell a choice from the old default, so they drop once
+		delete config.showThoughtInProgress;
+		delete config.showToolCallInProgress;
 		localStorage.setItem(CONFIG_LOCALSTORAGE_KEY, JSON.stringify(config));
 	}
 };
