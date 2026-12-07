@@ -1653,6 +1653,7 @@ struct llama_model_dflash : public llama_model_base {
 
     variant_type  variant  = VARIANT_DFLASH;
     backbone_type backbone = BACKBONE_BASE;
+    std::string target_feature_source; // empty for legacy drafts
 
     void load_hparams_lilicorr(llama_model_loader & ml);
     void load_hparams_dsv4(llama_model_loader & ml);

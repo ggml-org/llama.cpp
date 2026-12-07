@@ -3737,6 +3737,21 @@ llama_dflash_variant llama_model_dflash_variant(const llama_model * model) {
     return LLAMA_DFLASH_VARIANT_NONE;
 }
 
+llama_layer_input llama_model_dflash_layer_input(const llama_model * target, const llama_model * draft) {
+    const auto & dflash = dynamic_cast<const llama_model_dflash &>(*draft);
+    if (dflash.target_feature_source == "attn_mix" && target->arch != LLM_ARCH_QWEN4EXP) {
+        throw std::runtime_error("dflash.target.feature_source 'attn_mix' requires a Qwen4Exp target");
+    }
+    // Older RadixArk drafts do not declare how their training features were captured.
+    const bool legacy_mix = dflash.target_feature_source.empty() && target->arch == LLM_ARCH_QWEN4EXP &&
+                            target->type == LLM_TYPE_35B_A3B && dflash.variant == llama_model_dflash::VARIANT_DFLASH2;
+    const bool mix = dflash.target_feature_source == "attn_mix" || legacy_mix;
+    const char * source = mix ? "attn_mix" : target->arch == LLM_ARCH_QWEN4EXP ? "mean" : "default";
+    LLAMA_LOG_INFO("%s: DFlash target feature source = %s (%s)\n", __func__,
+            source, dflash.target_feature_source.empty() ? "legacy fallback" : "draft GGUF");
+    return mix ? LLAMA_LAYER_INPUT_ATTN_MIX : LLAMA_LAYER_INPUT_DEFAULT;
+}
+
 int32_t llama_model_dflash_selector_top_k(const llama_model * model) {
     return model->hparams.dflash_selector_top_k;
 }

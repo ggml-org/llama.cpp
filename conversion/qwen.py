@@ -988,6 +988,14 @@ class DFlashModel(Qwen3Model):
         if embedding_scale is not None:
             self.gguf_writer.add_embedding_scale(float(embedding_scale))
 
+        feature_source = dflash_config.get("feature_source", self.hparams.get("feature_source"))
+        if feature_source is not None:
+            if feature_source in ("post_next_hc_mix", "attn_in_next"):
+                feature_source = "attn_mix"
+            if feature_source not in ("mean", "attn_mix"):
+                raise ValueError(f"DFlash: unknown feature_source {feature_source!r}")
+            self.gguf_writer.add_target_feature_source(feature_source)
+
         target_layer_ids = dflash_config.get("target_layer_ids", self.hparams.get("target_layer_ids", []))
         if target_layer_ids:
             # Inkling ids count loop visits, the last one is the final norm output

@@ -7,6 +7,7 @@
 #include "llama.h"
 #include "llama-cpp.h"
 #include "../src/llama-ext.h"
+#include "models/models.h"
 
 #include <algorithm>
 #include <cinttypes>
@@ -2080,14 +2081,35 @@ static int test_qwen4_capture() {
     const int layers[] = {20, 24, 28, 32, 36};
     const int n_embd = llama_model_n_embd(model.get());
     llama_set_embeddings_layer_inp(ctx.get(), 21, true);
-    for (int pass = 0; pass < 3; ++pass) {
+    auto draft_meta = get_gguf_ctx(LLM_ARCH_DFLASH, false);
+    kv_writer draft_kv(LLM_ARCH_DFLASH, draft_meta.get());
+    draft_kv.add_kv(LLM_KV_TARGET_LAYERS, std::vector<uint32_t>{20, 24, 28, 32, 36});
+    gguf_remove_key(draft_meta.get(), "dflash.attention.kv_lora_rank");
+    gguf_remove_key(draft_meta.get(), "dflash.attention.sliding_window");
+
+    struct capture_case {
+        llama_model_dflash::variant_type variant;
+        const char * feature_source;
+        bool expect_mix;
+    };
+    const capture_case cases[] = {
+        { llama_model_dflash::VARIANT_DFLASH,  nullptr,    false },
+        { llama_model_dflash::VARIANT_DFLASH2, nullptr,    true  },
+        { llama_model_dflash::VARIANT_DFLASH2, "mean",     false },
+        { llama_model_dflash::VARIANT_DFLASH,  "attn_mix", true  },
+    };
+    int pass = 0;
+    for (const auto & c : cases) {
+        if (c.feature_source) {
+            draft_kv.add_kv(LLM_KV_DFLASH_TARGET_FEATURE_SOURCE, c.feature_source);
+        }
+        llama_model_ptr draft(llama_model_init_from_user(draft_meta.get(), fill_qwen4_capture_tensor, nullptr, mp));
+        GGML_ASSERT(draft);
+        // In-memory fixtures have no file-backed selector tensor to identify the draft head.
+        static_cast<llama_model_dflash *>(draft.get())->variant = c.variant;
+        const auto source = llama_model_dflash_layer_input(model.get(), draft.get());
         for (int layer : layers) {
-            if (pass == 2) {
-                llama_set_embeddings_layer_inp(ctx.get(), layer, true);
-            } else {
-                llama_set_embeddings_layer_inp_for_draft(ctx.get(), layer,
-                        pass == 1 ? LLAMA_DFLASH_VARIANT_DFLASH2 : LLAMA_DFLASH_VARIANT_DFLASH);
-            }
+            llama_set_embeddings_layer_inp_source(ctx.get(), layer, source);
         }
         common_batch batch(ctx.get());
         batch.add(1, pass, 0, true);
@@ -2097,7 +2119,7 @@ static int test_qwen4_capture() {
         for (int layer : layers) {
             const float * row = llama_get_embeddings_layer_inp(ctx.get(), layer);
             GGML_ASSERT(row);
-            const float expected = pass == 1 ? 0.5f * (layer + 1) / std::sqrt(1.0f + 1e-5f) : 1.0f;
+            const float expected = c.expect_mix ? 0.5f * (layer + 1) / std::sqrt(1.0f + 1e-5f) : 1.0f;
             for (int i = 0; i < n_embd; ++i) {
                 if (!(std::abs(row[i] - expected) < 1e-4f)) {
                     LOG_ERR("Qwen4 capture pass %d, layer %d, column %d: expected %f, got %f\n", pass, layer, i, expected, row[i]);
@@ -2105,7 +2127,19 @@ static int test_qwen4_capture() {
                 }
             }
         }
+        ++pass;
     }
+    // The ordinary setter also restores the default on a layer previously set to attn_mix.
+    llama_set_embeddings_layer_inp(ctx.get(), layers[0], true);
+    common_batch restored(ctx.get());
+    restored.add(1, pass, 0, true);
+    GGML_ASSERT(llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, restored.get()) == 0);
+    const float * row = llama_get_embeddings_layer_inp(ctx.get(), layers[0]);
+    GGML_ASSERT(row && std::abs(row[0] - 1.0f) < 1e-4f);
+
+    draft_kv.add_kv(LLM_KV_DFLASH_TARGET_FEATURE_SOURCE, "unknown");
+    llama_model_ptr invalid(llama_model_init_from_user(draft_meta.get(), fill_qwen4_capture_tensor, nullptr, mp));
+    GGML_ASSERT(!invalid);
     return 0;
 }
 

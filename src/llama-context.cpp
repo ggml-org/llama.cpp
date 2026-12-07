@@ -4799,11 +4799,8 @@ void llama_set_embeddings_layer_inp(llama_context * ctx, uint32_t lid, bool valu
     ctx->set_embeddings_layer_inp(lid, value ? LLAMA_LAYER_INPUT_DEFAULT : LLAMA_LAYER_INPUT_NONE);
 }
 
-void llama_set_embeddings_layer_inp_for_draft(llama_context * ctx, uint32_t lid, llama_dflash_variant variant) {
-    const auto & target = ctx->get_model();
-    const bool attn_mix = target.arch == LLM_ARCH_QWEN4EXP && target.type == LLM_TYPE_35B_A3B &&
-                          variant == LLAMA_DFLASH_VARIANT_DFLASH2;
-    ctx->set_embeddings_layer_inp(lid, attn_mix ? LLAMA_LAYER_INPUT_ATTN_MIX : LLAMA_LAYER_INPUT_DEFAULT);
+void llama_set_embeddings_layer_inp_source(llama_context * ctx, uint32_t lid, llama_layer_input source) {
+    ctx->set_embeddings_layer_inp(lid, source);
 }
 
 void llama_set_nextn_layer_offset(llama_context * ctx, int32_t offset) {

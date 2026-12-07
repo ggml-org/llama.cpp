@@ -7,11 +7,7 @@
 
 #define LLAMA_MAX_SEQ 256
 
-enum llama_layer_input : uint8_t {
-    LLAMA_LAYER_INPUT_NONE,
-    LLAMA_LAYER_INPUT_DEFAULT,
-    LLAMA_LAYER_INPUT_ATTN_MIX,
-};
+enum llama_layer_input : uint8_t;
 
 struct llama_cparams {
     uint32_t n_ctx;           // context size used during inference

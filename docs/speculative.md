@@ -79,6 +79,12 @@ DFlash2, DSpark and LiliCorr drafts are DFlash backbones with a head on the bloc
 The other spec types must match the head of the draft model: `draft-dspark` needs the Markov head, `draft-dflash2` the candidate selector and `draft-lilicorr` the candidate scorer. On a mismatch, speculative decoding is not initialized.
 Without `--spec-type`, the type is detected from the draft model.
 
+A draft can declare the target input it was trained on through `dflash.target.feature_source` in its GGUF.
+On Qwen4, `mean` selects the average of the residual streams and `attn_mix` selects the mixed input to attention.
+The converter reads `dflash_config.feature_source` or the top-level `feature_source` from the draft configuration.
+It writes `post_next_hc_mix` and `attn_in_next` as `attn_mix`. When the field is absent, Qwen4-35B-A3B with
+a DFlash2 draft uses `attn_mix` for compatibility with the published RadixArk drafter. Other pairs use the target's default layer input.
+
 See:
 
 - #22105
@@ -124,7 +130,7 @@ llama-server -m Qwen4-35B-A3B-Q6_K.gguf -md Qwen4-35B-A3B-DFlash2-BF16.gguf \
     --spec-type draft-dflash2 --spec-draft-n-max 5 -fa on --jinja
 ```
 
-The converter also supports `--outtype q8_0` for this draft. The RadixArk checkpoint lists layers 19, 23, 27, 31 and 35. DFlash2 reads the mixed attention inputs of the following blocks (20, 24, 28, 32 and 36). Regular Qwen4 layer-input capture returns the mean of the residual streams.
+The converter also supports `--outtype q8_0` for this draft. The RadixArk checkpoint lists layers 19, 23, 27, 31 and 35. For this draft llama.cpp reads the mixed attention inputs of the following blocks (20, 24, 28, 32 and 36). Regular Qwen4 layer-input capture returns the mean of the residual streams.
 
 ### DSpark (`draft-dspark`)
 

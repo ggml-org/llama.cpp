@@ -56,17 +56,41 @@ class TestQwen4VocabConversion(unittest.TestCase):
         model = Qwen4ExpTextModel(self.target, gguf.LlamaFileType.MOSTLY_F16, self.path / "target.gguf")
         self.check_vocab(model, "root")
 
-    def test_draft_reads_compat_tokenizer(self):
+    def make_draft(self, **hparams):
         draft = self.path / "draft"
-        draft.mkdir()
+        draft.mkdir(exist_ok=True)
         (draft / "config.json").write_text(json.dumps({
             "model_type": "dflash",
             "architectures": ["DFlash2DraftModel"],
             "num_hidden_layers": 1,
             "vocab_size": 4,
+            **hparams,
         }), encoding="utf-8")
-        model = DFlashModel(draft, gguf.LlamaFileType.MOSTLY_F16, self.path / "draft.gguf", target_model_dir=self.target)
-        self.check_vocab(model, "compat")
+        return DFlashModel(draft, gguf.LlamaFileType.MOSTLY_F16, self.path / "draft.gguf", target_model_dir=self.target)
+
+    def test_draft_reads_compat_tokenizer(self):
+        self.check_vocab(self.make_draft(), "compat")
+
+    def test_draft_feature_source(self):
+        key = "dflash.target.feature_source"
+        for config, expected in [
+            ({}, None),
+            ({"feature_source": "mean"}, "mean"),
+            ({"dflash_config": {"feature_source": "attn_mix"}}, "attn_mix"),
+            ({"feature_source": "post_next_hc_mix"}, "attn_mix"),
+            ({"feature_source": "mean", "dflash_config": {"feature_source": "attn_in_next"}}, "attn_mix"),
+        ]:
+            with self.subTest(config=config):
+                model = self.make_draft(**config)
+                model.set_gguf_parameters()
+                kv = model.gguf_writer.kv_data[0]
+                if expected is None:
+                    self.assertNotIn(key, kv)
+                else:
+                    self.assertEqual(kv[key].value, expected)
+
+        with self.assertRaisesRegex(ValueError, "unknown feature_source"):
+            self.make_draft(feature_source="typo").set_gguf_parameters()
 
 
 if __name__ == "__main__":
