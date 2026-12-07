@@ -21,7 +21,6 @@ import Code from '@lucide/svelte/icons/code';
 import Funnel from '@lucide/svelte/icons/funnel';
 import MessageSquare from '@lucide/svelte/icons/message-square';
 import Mic from '@lucide/svelte/icons/mic';
-import PencilRuler from '@lucide/svelte/icons/pencil-ruler';
 import SquarePen from '@lucide/svelte/icons/square-pen';
 import { SettingsFieldType } from '#lib/enums/settings.enums.ts';
 import type {
@@ -46,8 +45,6 @@ interface SettingsLayoutSection {
 	title: SettingsSectionTitle;
 	/** Only on a server that runs agents. */
 	requiresAgent?: boolean;
-	/** Only while chats get tools. */
-	requiresTools?: boolean;
 	/** Drawn by its own tab rather than from settings fields, so it is kept without any. */
 	hasOwnPage?: boolean;
 	/** Every setting of this registry section, drawn by that section's own tab. */
@@ -174,14 +171,6 @@ const SETTINGS_ADVANCED_LAYOUT: SettingsLayoutSection[] = [
 		title: SETTINGS_SECTION_TITLES.SAMPLING_PENALTIES
 	},
 	{
-		groups: [],
-		hasOwnPage: true,
-		icon: PencilRuler,
-		requiresTools: true,
-		slug: SETTINGS_SECTION_SLUGS.TOOLS,
-		title: SETTINGS_SECTION_TITLES.TOOLS
-	},
-	{
 		groups: [
 			{ keys: [SETTINGS_KEYS.AGENTIC_MAX_TURNS], title: 'Agent loop' },
 			{
@@ -245,19 +234,14 @@ export const SETTINGS_API_KEY_FIELDS: SettingsFieldConfig[] = SETTINGS_CHAT_SECT
 
 /**
  * The advanced settings' sections with their fields: the agent's only on a server that runs
- * agents, the tools' while chats get tools (in a plain chat too, the browser's and the MCP
- * servers'). A section or group left with no field is dropped, unless the section draws its own
+ * agents. A section or group left with no field is dropped, unless the section draws its own
  * page; a registry setting no group names is listed under Other in the first section. The API key
- * is never here: General lists it for a server that asks for one.
+ * is never here: General lists it for a server that asks for one. The tools have no section of
+ * their own: the tools panel beside the chat form covers them.
  * @param serverRunsAgents - The server offers the agentic features
- * @param chatsGetTools - Chats get tools, the browser's at least
  */
-export function settingsAdvancedSections(
-	serverRunsAgents: boolean,
-	chatsGetTools = serverRunsAgents
-): SettingsAdvancedSection[] {
+export function settingsAdvancedSections(serverRunsAgents: boolean): SettingsAdvancedSection[] {
 	const offersAgent = AGENTIC_ENABLED && serverRunsAgents;
-	const offersTools = AGENTIC_ENABLED && chatsGetTools;
 	// what the first page already has is left out here
 	const isOnFirstPage = (field: SettingsFieldConfig) =>
 		Boolean(field.isEssential) || field.key === SETTINGS_KEYS.API_KEY;
@@ -281,7 +265,7 @@ export function settingsAdvancedSections(
 	});
 	const hasFields = (group: SettingsFieldGroup) => group.fields.length > 0;
 	const sections = SETTINGS_ADVANCED_LAYOUT.filter(
-		(section) => (!section.requiresAgent || offersAgent) && (!section.requiresTools || offersTools)
+		(section) => !section.requiresAgent || offersAgent
 	).map((section): SettingsAdvancedSection => {
 		const own = section.registrySlug
 			? (SETTINGS_CHAT_SECTIONS.find((entry) => entry.slug === section.registrySlug)?.fields ?? [])
@@ -347,8 +331,6 @@ export const SETTINGS_SEARCH_TEXT = {
 export interface SettingsSearchScope {
 	/** The API key's field shows: the server is not known to answer without one. */
 	apiKeyRequired: boolean;
-	/** Chats get tools, the browser's at least. */
-	chatsGetTools: boolean;
 	/** The MCP servers have their section. */
 	mcpServersShown: boolean;
 	/** The server offers the agentic features. */
@@ -410,6 +392,6 @@ export function settingsSearchSections(scope: SettingsSearchScope): SettingsAdva
 				]
 			: []),
 		...ownPages,
-		...settingsAdvancedSections(scope.serverRunsAgents, scope.chatsGetTools)
+		...settingsAdvancedSections(scope.serverRunsAgents)
 	];
 }

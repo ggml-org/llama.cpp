@@ -9,7 +9,6 @@
 		SettingsChatFields,
 		SettingsChatImportExportTab,
 		SettingsChatMobileHeader,
-		SettingsChatToolsTab,
 		SettingsChatVoiceTab,
 		SettingsFooter,
 		SettingsHuggingFaceAccount,
@@ -38,13 +37,7 @@
 	import { ColorMode } from '#lib/enums/ui.enums.ts';
 	import { useSettingsForm } from '#lib/hooks/use-settings-form.svelte.ts';
 	import { agenticMode } from '#lib/stores/agentic-mode.svelte.ts';
-	import {
-		deviceStore,
-		modelsStore,
-		serverStore,
-		settingsStore,
-		toolsStore
-	} from '#lib/stores/index.ts';
+	import { deviceStore, modelsStore, serverStore, settingsStore } from '#lib/stores/index.ts';
 	import type { SettingsSection, SettingsSectionTitle } from '#lib/types/index.ts';
 	import { isSettingShownOn, revealSetting } from '#lib/utils/index.ts';
 	import { setMode } from 'mode-watcher';
@@ -110,9 +103,9 @@
 	const form = useSettingsForm(() => false);
 
 	// every other setting, in sections by topic with a menu beside them; the agent's only on a
-	// server that runs agents, the tools' in a plain chat too
+	// the agent's only on a server that runs agents
 	const advancedSections = $derived(
-		settingsAdvancedSections(agenticMode.enabled, toolsStore.isAvailable).map((section) => ({
+		settingsAdvancedSections(agenticMode.enabled).map((section) => ({
 			...section,
 			groups: section.groups.map(form.shownOnThisDevice).filter(hasFields)
 		}))
@@ -526,8 +519,6 @@
 
 				<!-- the switch that brings the rest of the settings goes last, at the very bottom -->
 				{@render essentials(SETTINGS_ADVANCED_SWITCH_FIELDS)}
-			{:else if activeSection.slug === SETTINGS_SECTION_SLUGS.TOOLS}
-				<SettingsChatToolsTab />
 			{:else}
 				{@render groups(activeGroups, activeSection.slug)}
 

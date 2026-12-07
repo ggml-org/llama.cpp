@@ -1,6 +1,6 @@
 import { type SettingsFieldGroup, settingsSearchSections } from '#lib/constants/index.ts';
 import { agenticMode } from '#lib/stores/agentic-mode.svelte.ts';
-import { deviceStore, serverStore, toolsStore } from '#lib/stores/index.ts';
+import { deviceStore, serverStore } from '#lib/stores/index.ts';
 import { isSettingShownOn, searchSettingsSections } from '#lib/utils/index.ts';
 
 /**
@@ -19,7 +19,6 @@ export function useSettingsForm(mcpServersShown: () => boolean) {
 		searchSettingsSections(
 			settingsSearchSections({
 				apiKeyRequired,
-				chatsGetTools: toolsStore.isAvailable,
 				mcpServersShown: mcpServersShown(),
 				serverRunsAgents: agenticMode.enabled
 			}),
