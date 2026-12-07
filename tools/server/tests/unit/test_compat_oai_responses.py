@@ -241,3 +241,19 @@ def test_responses_stream_with_llama_telemetry():
     assert incomplete is not None
     assert "usage" in incomplete["response"]
     assert "timings" in incomplete
+
+
+def test_responses_stream_created_once_with_multibyte_first_token():
+    """response.created is sent once when the first token is held back as an incomplete UTF-8 character"""
+    global server
+    server.start()
+    res = server.make_stream_request("POST", "/responses", data={
+        "input": "Say hello",
+        "max_output_tokens": 10,
+        "extra_params": {"grammar": "root ::= \"\U0001F917\" [a-z ]*"},
+        "stream": True,
+    })
+    event_types = [data["type"] for data in res]
+    assert event_types[0] == "response.created"
+    assert event_types.count("response.created") == 1
+    assert event_types.count("response.in_progress") == 1
