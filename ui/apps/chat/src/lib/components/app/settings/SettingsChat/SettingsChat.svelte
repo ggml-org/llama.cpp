@@ -7,7 +7,6 @@
 		SettingsChatEssentials,
 		SettingsChatFields,
 		SettingsChatImportExportTab,
-		SettingsChatMcpServersTab,
 		SettingsChatMobileHeader,
 		SettingsChatToolsTab,
 		SettingsChatVoiceTab,
@@ -31,8 +30,7 @@
 		SETTINGS_SEARCH_TEXT,
 		SETTINGS_SECTION_SLUGS,
 		SETTINGS_SECTION_TITLES,
-		settingsAdvancedSections,
-		settingsChatSections
+		settingsAdvancedSections
 	} from '#lib/constants/index.ts';
 	import { SettingsFieldType } from '#lib/enums/settings.enums.ts';
 	import { ColorMode } from '#lib/enums/ui.enums.ts';
@@ -93,17 +91,11 @@
 	// saved elsewhere meanwhile (an MCP server added, say) are not written back over
 	let baseline: SettingsConfigType = { ...settingsStore.config };
 
-	// the MCP servers show while Enable MCP is on, for a plain chat too
-	const mcpEnabled = $derived(localConfig[SETTINGS_KEYS.ENABLE_MCP] !== false);
 	// the advanced sections list in the menu while the switch in General is on
 	const showAdvanced = $derived(localConfig[SETTINGS_KEYS.SHOW_ADVANCED_SETTINGS] === true);
-	const showMcpServers = $derived(
-		settingsChatSections(agenticMode.enabled, mcpEnabled, false).some(
-			(section) => section.slug === SETTINGS_SECTION_SLUGS.EXTENSIONS
-		)
-	);
 
-	const form = useSettingsForm(() => showMcpServers);
+	// the MCP servers have a dialog of their own, reached from the sidebar
+	const form = useSettingsForm(() => false);
 
 	// every other setting, in sections by topic with a menu beside them; the agent's only on a
 	// server that runs agents, the tools' in a plain chat too
@@ -118,7 +110,6 @@
 	// them while the switch in General is on
 	const menuSections = $derived<SettingsSection[]>([
 		...registrySections(SETTINGS_SECTION_SLUGS.GENERAL),
-		...(showMcpServers ? registrySections(SETTINGS_SECTION_SLUGS.EXTENSIONS) : []),
 		...(showAdvanced ? advancedSections : [])
 	]);
 
@@ -472,8 +463,6 @@
 				<SettingsGroup title={SETTINGS_SECTION_TITLES.IMPORT_EXPORT}>
 					<SettingsChatImportExportTab parts={['export', 'import']} />
 				</SettingsGroup>
-			{:else if activeSection.slug === SETTINGS_SECTION_SLUGS.EXTENSIONS}
-				<SettingsChatMcpServersTab enabled={mcpEnabled} />
 			{:else if activeSection.slug === SETTINGS_SECTION_SLUGS.TOOLS}
 				<SettingsChatToolsTab />
 			{:else}
