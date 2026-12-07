@@ -7,23 +7,23 @@
 //   block_a_scale_load()     - load from global memory into a block_a_scale
 //   block_a_scale_to_shmem() - decode and write to shared memory with a_scale_store()
 //   A_IB_LO_MASK             - the low A-block index bits the decode depends on, passed as ib_lo
-//                              (sub-block of a superblock, parity of a block that is not dword aligned)
+//                              (sub-block of a superblock, parity of a block that is not 4-byte aligned)
 // Types with a common scale layout define A_SCALE_F16_D, A_SCALE_F16_DM or A_SCALE_K4 instead of
 // the block_a_scale functions; the shared implementations follow the type list.
 // block_a_load() should only issue loads: ALU work on loaded data belongs to the *_to_shmem functions,
 // otherwise the prefetch has to wait for its own loads before the WMMA work it is meant to overlap.
 
-// Q4_0, Q5_0, Q8_0 and IQ4_NL blocks are 2 mod 4 bytes long, so their 4-byte fields are dword aligned
-// only in every other block. block_a_load() loads the two dwords covering such a field and the LDS store
+// Q4_0, Q5_0, Q8_0 and IQ4_NL blocks are 2 mod 4 bytes long, so their 4-byte fields are 4-byte aligned
+// only in every other block. block_a_load() loads the two 32-bit words covering such a field and the LDS store
 // extracts it: extracting at load time (as compilers do for a merged 16-bit pair) makes the prefetch wait
 // for its own loads.
 uvec2 a_load_window(uint byte_off) {
-    const uint dw = byte_off >> 2;
-    return uvec2(data_a_u32[dw], data_a_u32[dw + 1u]);
+    const uint i = byte_off >> 2;
+    return uvec2(data_a_u32[i], data_a_u32[i + 1u]);
 }
 
 // The field from a_load_window(), for a block size and field offset both 2 mod 4.
-uint32_t a_window_dword(uvec2 w, uint ib_lo) {
+uint32_t a_window_u32(uvec2 w, uint ib_lo) {
     return (ib_lo & 1u) == 0u ? (w.x >> 16u) | (w.y << 16u) : w.x;
 }
 
@@ -86,7 +86,7 @@ block_a_prefetch block_a_load(uint ib, uint loadr) {
 }
 
 void block_a_to_shmem(block_a_prefetch blk, uint ib_lo, uint buf_ib, uint ks, uint loadr) {
-    const uint32_t qs = a_window_dword(blk.qs, ib_lo);
+    const uint32_t qs = a_window_u32(blk.qs, ib_lo);
     uint32_t lo4 = qs & 0x0F0F0F0F;
     uint32_t hi4 = (qs >> 4) & 0x0F0F0F0F;
     lo4 = ((lo4 | 0x80808080) - 0x08080808) ^ 0x80808080;
@@ -134,8 +134,8 @@ block_a_prefetch block_a_load(uint ib, uint loadr) {
 }
 
 void block_a_to_shmem(block_a_prefetch blk, uint ib_lo, uint buf_ib, uint ks, uint loadr) {
-    const uint32_t qs = a_window_dword(blk.qs, ib_lo);
-    const uint32_t qh = a_window_dword(blk.qh, ib_lo);
+    const uint32_t qs = a_window_u32(blk.qs, ib_lo);
+    const uint32_t qh = a_window_u32(blk.qh, ib_lo);
     uint32_t lo4 = qs & 0x0F0F0F0F;
     uint32_t hi4 = (qs >> 4) & 0x0F0F0F0F;
     lo4 |= ((qh >> (4u * loadr       )) & 0xFu) * 0x02040810u & 0x10101010u;
@@ -187,7 +187,7 @@ block_a_prefetch block_a_load(uint ib, uint loadr) {
 }
 
 void block_a_to_shmem(block_a_prefetch blk, uint ib_lo, uint buf_ib, uint ks, uint loadr) {
-    buf_a_qs[buf_ib * QPITCH + ks * (BK / 4) + loadr] = a_window_dword(blk.qs, ib_lo);
+    buf_a_qs[buf_ib * QPITCH + ks * (BK / 4) + loadr] = a_window_u32(blk.qs, ib_lo);
 }
 
 #elif defined(DATA_A_IQ4_NL)
@@ -205,7 +205,7 @@ block_a_prefetch block_a_load(uint ib, uint loadr) {
 }
 
 void block_a_to_shmem(block_a_prefetch blk, uint ib_lo, uint buf_ib, uint ks, uint loadr) {
-    const uint32_t qs = a_window_dword(blk.qs, ib_lo);
+    const uint32_t qs = a_window_u32(blk.qs, ib_lo);
     buf_a_qs[buf_ib * QPITCH + ks * (BK / 4) + loadr    ] = a_kvalues4(qs & 0x0F0F0F0F);
     buf_a_qs[buf_ib * QPITCH + ks * (BK / 4) + loadr + 4] = a_kvalues4((qs >> 4) & 0x0F0F0F0F);
 }
@@ -253,7 +253,7 @@ void block_a_scale_to_shmem(block_a_scale sc, uint ib_lo, uint ks, uint row) {
 
 #elif defined(DATA_A_MXFP4)
 
-// 17-byte blocks: block_a_load packs u8 loads (a dword window was not a consistent win).
+// 17-byte blocks: block_a_load packs u8 loads (a 32-bit word window was not a consistent win).
 #define A_IB_LO_MASK 0u
 struct block_a_prefetch {
     uint32_t qs;
@@ -341,7 +341,7 @@ void block_a_to_shmem(block_a_prefetch blk, uint ib_lo, uint buf_ib, uint ks, ui
 
 #elif defined(DATA_A_Q6_K)
 
-// 210-byte blocks: block_a_load packs u16 loads and decodes; a dword window would cost ~32 VGPRs.
+// 210-byte blocks: block_a_load packs u16 loads and decodes; a 32-bit word window would cost ~32 VGPRs.
 #define A_IB_LO_MASK 7u
 struct block_a_prefetch {
     uint32_t qs0;
@@ -409,7 +409,7 @@ void block_a_scale_to_shmem(block_a_scale sc, uint ib_lo, uint ks, uint row) {
 
 #elif defined(DATA_A_Q3_K)
 
-// 110-byte blocks: block_a_load packs u16 loads and decodes; a dword window would cost ~32 VGPRs.
+// 110-byte blocks: block_a_load packs u16 loads and decodes; a 32-bit word window would cost ~32 VGPRs.
 #define A_IB_LO_MASK 7u
 struct block_a_prefetch {
     uint32_t qs0;
@@ -644,7 +644,7 @@ void block_b_to_shmem(block_b_prefetch blk, uint buf_ib, uint ks, uint loadr, bo
 
 // If the row stride keeps ib_lo and the k step starts at a multiple of BK_STEP, every row has the same ib_lo
 // for block ks, and its bits below BK_STEP are ks: the decode then sees them as compile-time constants.
-// Only the dword windows (A_IB_LO_MASK 1) gain from that; for the K-quants the second store loop does not pay off.
+// Only the 32-bit word windows (A_IB_LO_MASK 1) gain from that; for the K-quants the second store loop does not pay off.
 #define A_IB_LO_FIXED (A_IB_LO_MASK & (BK_STEP - 1u))
 #define A_IB_LO_UNIFORM (A_IB_LO_MASK == 1u && (p.stride_a / BK) % 2u == 0u && (pos_a_ib & A_IB_LO_FIXED) == 0u)
 
