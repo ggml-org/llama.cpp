@@ -3134,7 +3134,11 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
 
 // imatrix requirement check
 static bool tensor_requires_imatrix(const char * tensor_name, const ggml_type dst_type, const llama_ftype ftype) {
-    if (tensor_name_match_token_embd(tensor_name) || tensor_name_match_output_weight(tensor_name)) { return false; }
+    if (tensor_name_match_token_embd(tensor_name) || tensor_name_match_output_weight(tensor_name)) {
+        // these are normally routed to types that work without an imatrix, but --pure, --token-embedding-type
+        // and --output-tensor-type can still select a type that ggml_quantize_chunk cannot quantize without one
+        return ggml_quantize_requires_imatrix(dst_type);
+    }
     switch (dst_type) {
         case GGML_TYPE_IQ3_XXS:
         case GGML_TYPE_IQ2_XXS:
@@ -3564,6 +3568,24 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
             }
         } else {
             throw std::runtime_error(format("--target-bpw/--target-size require an imatrix but none was provided\n"));
+        }
+    }
+
+    // check that the imatrix covers every tensor that needs it before writing anything
+    if (values_data && !params->only_copy) {
+        std::vector<std::string> missing;
+        for (size_t i = 0; i < tensors.size(); ++i) {
+            const auto & tm = metadata[i];
+            if (!tm.allows_quantization || !tm.requires_imatrix || tm.target_type == tensors[i]->tensor->type) { continue; }
+            if (!values_data->count(tm.remapped_imatrix_name)) { missing.push_back(tm.name + " (" + ggml_type_name(tm.target_type) + ")"); }
+        }
+
+        if (!missing.empty()) {
+            LLAMA_LOG_ERROR("%s: %zu tensors are quantized to a type that requires an imatrix, but the imatrix has no data for them:\n", __func__, missing.size());
+            for (const auto & name : missing) { LLAMA_LOG_ERROR("%s:     %s\n", __func__, name.c_str()); }
+            if (!params->dry_run) {
+                throw std::runtime_error(format("missing importance matrix data for %zu tensors, e.g. %s", missing.size(), missing[0].c_str()));
+            }
         }
     }
 
