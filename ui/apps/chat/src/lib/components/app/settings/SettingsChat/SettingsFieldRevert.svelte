@@ -5,6 +5,7 @@
 -->
 
 <script lang="ts">
+	import { Button } from '@ggml-org/llama-ui/ui/button';
 	import { settingsStore } from '#lib/stores/index.ts';
 	import { settingsReverts } from '#lib/stores/settings-reverts.svelte.ts';
 
@@ -35,15 +36,14 @@
 </script>
 
 {#if entry && seconds > 0}
-	<button
-		class={[
-			'inline-flex shrink-0 items-center whitespace-nowrap rounded-md px-1.5 py-0.5 text-caption-sm text-muted-foreground transition-colors hover:bg-muted hover:text-foreground',
-			className
-		].join(' ')}
+	<Button
+		class={className}
 		onclick={revert}
+		size="xs"
 		title="Put back the value before this change"
 		type="button"
+		variant="tertiary"
 	>
 		Revert {seconds}s
-	</button>
+	</Button>
 {/if}
