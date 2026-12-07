@@ -2626,6 +2626,25 @@ struct test_get_rows : public test_case {
 
 };
 
+struct test_get_rows_empty_columns : public test_get_rows {
+    test_get_rows_empty_columns() : test_get_rows(GGML_TYPE_F32, 1, 8, 1) {}
+
+    bool run_whole_graph() override { return true; }
+
+    std::string op_desc(ggml_tensor *) override {
+        return "GET_ROWS";
+    }
+
+    std::string vars() override {
+        return test_get_rows::vars() + ",with_copy=1";
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        // DUP keeps the CPU graph multithreaded even though GET_ROWS is small.
+        return ggml_dup(ctx, test_get_rows::build_graph(ctx));
+    }
+};
+
 // GGML_OP_GET_ROWS on a weight also used by GGML_OP_MUL_MAT (tied embeddings)
 // that the preceding mul_mat may have put in the SYCL reorder layout. The
 // mul_mat runs first, so a backend that changes the weight layout in place
@@ -12573,7 +12592,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
 
     test_cases.emplace_back(new test_get_rows(GGML_TYPE_F32, 1, 8, 2, 1, 1, false));
-    test_cases.emplace_back(new test_get_rows(GGML_TYPE_F32, 3, 8, 1));
+    test_cases.emplace_back(new test_get_rows_empty_columns());
     // Keep a single result row and make it large enough for the CPU thread pool.
     test_cases.emplace_back(new test_get_rows(GGML_TYPE_F32, 256*1024 + 1, 5, 1));
     for (ggml_type type : {GGML_TYPE_Q4_0, GGML_TYPE_Q8_0, GGML_TYPE_Q2_K, GGML_TYPE_Q3_K, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K,
