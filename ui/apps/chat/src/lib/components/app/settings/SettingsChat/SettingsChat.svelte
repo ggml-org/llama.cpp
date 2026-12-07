@@ -113,6 +113,9 @@
 		...(showAdvanced ? advancedSections : [])
 	]);
 
+	// a menu of one section is no menu: General alone needs no tabs beside it
+	const showMenu = $derived(menuSections.length > 1);
+
 	let activeSlug = $derived<string | undefined>(initialSection);
 
 	// asked for an advanced section, the switch that lists it turns on, so the section opens
@@ -312,27 +315,35 @@
 
 <div in:fade={{ duration: FADE_MS }} class="mx-auto flex size-full flex-col">
 	<div class="flex flex-1 flex-col md:flex-row md:gap-4">
-		<SettingsChatDesktopSidebar
-			isActive={(section) => !form.isSearching && section.slug === activeSection?.slug}
-			onSectionChange={showSection}
-			sections={menuSections}
-		>
-			{#snippet header()}
+		{#if showMenu}
+			<SettingsChatDesktopSidebar
+				isActive={(section) => !form.isSearching && section.slug === activeSection?.slug}
+				onSectionChange={showSection}
+				sections={menuSections}
+			>
+				{#snippet header()}
+					{@render search()}
+				{/snippet}
+			</SettingsChatDesktopSidebar>
+
+			<div class="px-4 pb-2 md:hidden">
 				{@render search()}
-			{/snippet}
-		</SettingsChatDesktopSidebar>
+			</div>
 
-		<div class="px-4 pb-2 md:hidden">
-			{@render search()}
-		</div>
-
-		<SettingsChatMobileHeader
-			bind:this={mobileHeader}
-			class={mobileHeaderClass}
-			isActive={(section) => !form.isSearching && section.slug === activeSection?.slug}
-			onSectionChange={showSection}
-			sections={menuSections}
-		/>
+			<SettingsChatMobileHeader
+				bind:this={mobileHeader}
+				class={mobileHeaderClass}
+				isActive={(section) => !form.isSearching && section.slug === activeSection?.slug}
+				onSectionChange={showSection}
+				sections={menuSections}
+			/>
+		{:else}
+			<!-- with only General on offer there is no menu to pick from; the search stays above
+			     the settings on every device -->
+			<div class="px-4 pt-4">
+				{@render search()}
+			</div>
+		{/if}
 
 		<div bind:this={contentEl} class="mx-auto max-w-2xl flex-1 px-4 md:mt-4">
 			<div class="space-y-6 pt-3">

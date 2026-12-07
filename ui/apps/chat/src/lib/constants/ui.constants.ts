@@ -185,7 +185,7 @@ export const SIDEBAR_ACTIONS_ITEMS: DesktopIconStripItem[] = [
 	{
 		action: SidebarAction.MCP_SERVERS,
 		icon: McpLogo,
-		tooltip: 'MCP Servers'
+		tooltip: 'MCP'
 	},
 	{
 		action: SidebarAction.SETTINGS,
