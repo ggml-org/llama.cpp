@@ -95,18 +95,15 @@ static inline void ggml_zdnn_init_scratch_ztensor(zdnn_tensor_desc * pre_tfm_des
 }
 
 // the DLFLOAT16 ztensor uses the memory of scratch buffer, so scratch buffer must outlive it
-// scratch is taken from the pool here, and the pool is not thread safe, so only the main thread can call this
-static inline void ggml_zdnn_init_scratch_ztensor_dlf16(ggml_backend_zdnn_context     * ctx,
-                                                        zdnn_tensor_desc              * pre_tfm_desc,
-                                                        zdnn_tensor_desc              * tfm_desc,
-                                                        zdnn_ztensor                  * ztensor,
-                                                        ggml_zdnn_pool_alloc<uint8_t> & scratch) {
-
-    const uint64_t size = zdnn_getsize_ztensor(tfm_desc);
+// the caller takes buffer from the pool before the workers start, so workers can call this
+static inline void ggml_zdnn_init_scratch_ztensor_dlf16(zdnn_tensor_desc * pre_tfm_desc,
+                                                        zdnn_tensor_desc * tfm_desc,
+                                                        zdnn_ztensor     * ztensor,
+                                                        void             * buffer) {
 
     zdnn_init_ztensor(pre_tfm_desc, tfm_desc, ztensor);
-    ztensor->buffer      = scratch.alloc(ctx->pool, size);
-    ztensor->buffer_size = size;
+    ztensor->buffer      = buffer;
+    ztensor->buffer_size = zdnn_getsize_ztensor(tfm_desc);
 }
 
 //
