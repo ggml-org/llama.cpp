@@ -15091,6 +15091,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, { 500,  40000, 1, 1 }, 16));
     test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, { 1100, 33000, 1, 1 }, 16));
 
+    // small-ncols warp top-k coverage (ties and infinities across 32..512 cols, k <= 32)
+    for (int n : { 32, 64, 128, 255, 256, 500, 512 }) {
+        for (int k : { 8, 16, 32 }) {
+            test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, { n, 16, 1, 1 }, k, true));
+        }
+        test_cases.emplace_back(new test_top_k_inf({ n, 8, 1, 1 }, 16));
+    }
+
     // qwen4exp QSA indexer top-k fusion (get_rows + f16 mask + top_k)
     test_cases.emplace_back(new test_topk_qsa(512,  2048,  1, 1, 1500));
     test_cases.emplace_back(new test_topk_qsa(512,  2048,  2, 1, 1500));
