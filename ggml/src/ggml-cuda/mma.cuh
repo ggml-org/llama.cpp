@@ -1229,13 +1229,36 @@ namespace ggml_cuda_mma {
 #endif // defined(AMD_MFMA_AVAILABLE) || defined(AMD_WMMA_128B_AVAILABLE)
     }
 
+    static __device__ __forceinline__ uint32_t f32_to_tf32(const float x) {
+        uint32_t ret = 0;
+#ifdef AMPERE_MMA_AVAILABLE
+#if __CUDA_ARCH__ >= GGML_CUDA_CC_HOPPER && CUDART_VERSION >= 11080
+        asm("cvt.rn.tf32.f32 %0, %1;" : "=r"(ret) : "f"(x));
+#else
+        asm("cvt.rna.tf32.f32 %0, %1;" : "=r"(ret) : "f"(x));
+#endif // __CUDA_ARCH__ >= GGML_CUDA_CC_HOPPER && CUDART_VERSION >= 11080
+#else
+        GGML_UNUSED(x);
+        NO_DEVICE_CODE;
+#endif // AMPERE_MMA_AVAILABLE
+        return ret;
+    }
+
     template <data_layout dl_ab, data_layout dl_d>
     static __device__ __forceinline__ void mma(
             tile<16, 8, float, dl_d> & D, const tile<16, 8, float, dl_ab> & A, const tile<8, 8, float, dl_ab> & B) {
 #ifdef AMPERE_MMA_AVAILABLE
-        const int * Axi = (const int *) A.x;
-        const int * Bxi = (const int *) B.x;
-        int       * Dxi = (int       *) D.x;
+        int      * Dxi = (int *) D.x;
+        uint32_t   Axi[4];
+        uint32_t   Bxi[2];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            Axi[i] = f32_to_tf32(A.x[i]);
+        }
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            Bxi[i] = f32_to_tf32(B.x[i]);
+        }
         asm("mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
             : "+r"(Dxi[0]), "+r"(Dxi[1]), "+r"(Dxi[2]), "+r"(Dxi[3])
             : "r"(Axi[0]), "r"(Axi[1]), "r"(Axi[2]), "r"(Axi[3]), "r"(Bxi[0]), "r"(Bxi[1]));
