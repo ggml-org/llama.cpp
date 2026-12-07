@@ -291,6 +291,7 @@
 				hideQuantization={!showTriggerBadges}
 				hideTags
 				modelId={selectedOption.model}
+				showDraftQuant
 			/>
 
 			<!-- in the model's column -->
@@ -441,6 +442,7 @@
 							hideQuantization={!showTriggerBadges}
 							hideTags
 							modelId={selectedOption.model}
+							showDraftQuant
 						/>
 					{/if}
 				</button>

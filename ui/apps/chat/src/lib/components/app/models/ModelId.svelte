@@ -37,6 +37,8 @@
 		sizeRange?: { min: number; max: number } | null;
 		/** Draft sidecars available for the model, badged with their own quant. */
 		draftSidecars?: ModelSidecarBadge[];
+		/** Write each draft badge's quant into it, the way a row wearing drafts lists them. */
+		showDraftQuant?: boolean;
 		/** Draft sidecar kinds the repo offers, one badge per kind and no quant. */
 		draftKinds?: ModelDraftSidecar[];
 		/** Give the id a row of its own, with its badges and icons together under it. */

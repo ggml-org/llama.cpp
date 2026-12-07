@@ -146,6 +146,7 @@
 				hideQuantization={!showTriggerBadges}
 				hideTags
 				modelId={selectedOption.model}
+				showDraftQuant
 			/>
 
 			<!-- in the model's column -->
