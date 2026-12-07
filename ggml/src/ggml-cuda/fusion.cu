@@ -128,19 +128,19 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_f(const ggml_tensor * tensor, cons
     const int64_t ne11  = is_mul_mat_id ? src1->ne[2] : src1->ne[1];
     // a MUL_MAT_ID with an F32 src1 keeps the MUL_MAT rule here, with a BF16 src1 it takes MMVF where
     // ggml_cuda_mul_mat_id does, since MMF can not read a BF16 src1
-    const bool mul_mat_id_rule = is_mul_mat_id && src1->type == GGML_TYPE_BF16;
+    const bool mul_mat_id_rule = is_mul_mat_id && (src1->type == GGML_TYPE_BF16 || (GGML_CUDA_CC_IS_CDNA(cc) && src0->type == GGML_TYPE_BF16));
     use_mul_mat_vec_f = use_mul_mat_vec_f && ggml_cuda_should_use_mmvf(src0, src1->type, cc, warp_size, ne11, mul_mat_id_rule);
 
     if (gate && !ggml_cuda_should_use_mmvf(gate->src[0], src1->type, cc, warp_size, ne11, mul_mat_id_rule)) {
         return false;
     }
 
-    //we only support fusion for ncols_dst = 1
+    // support fusion for ncols_dst == 1, plus multi-token MUL_MAT_ID (which dispatches with c_ncols_dst = 1)
     if (tensor->op == GGML_OP_MUL_MAT && dst->ne[1] != 1) {
         return false;
     }
 
-    if (tensor->op == GGML_OP_MUL_MAT_ID && dst->ne[2] != 1) {
+    if (tensor->op == GGML_OP_MUL_MAT_ID && dst->ne[2] > MMVF_MAX_BATCH_SIZE) {
         return false;
     }
 
