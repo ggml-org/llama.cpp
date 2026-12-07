@@ -7,7 +7,7 @@ import type { ClientCapabilities, Implementation } from '#lib/types/index.ts';
 import type { Component } from 'svelte';
 
 export const DEFAULT_CLIENT_VERSION = '1.0.0';
-export const MCP_CLIENT_NAME = 'llama-ui-mcp';
+const MCP_CLIENT_NAME = 'llama-ui-mcp';
 export const DEFAULT_IMAGE_MIME_TYPE = MimeTypeImage.PNG;
 
 /** MIME types considered safe for rendering MCP server icons */
@@ -26,7 +26,7 @@ export const MCP_ALLOWED_ICON_MIME_TYPES = new Set([
  * Update when the upstream MCP spec introduces a new stable version:
  * https://spec.modelcontextprotocol.io/
  */
-export const MCP_PROTOCOL_VERSION = '2025-06-18';
+const MCP_PROTOCOL_VERSION = '2025-06-18';
 
 export const DEFAULT_MCP_CONFIG = {
 	capabilities: { tools: { listChanged: true } } as ClientCapabilities,

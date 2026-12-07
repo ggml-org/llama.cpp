@@ -186,7 +186,7 @@ export const HF_TASK_TAGS: readonly string[] = [
 // Formatting
 
 export const BYTE = 1;
-export const TERABYTE = 1_000_000_000_000;
+const TERABYTE = 1_000_000_000_000;
 
 /**
  * Matches a human size string (`177GB`, `1.2 TB`, `500MB`), capturing the
