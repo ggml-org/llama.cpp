@@ -95,7 +95,7 @@ bool ggml_hrx_op_mul_mat(ggml_backend_hrx_context * ctx, const ggml_tensor * nod
     const int64_t n_batch = x->ne[2] * x->ne[3];
 
     ggml_hrx_kernel_desc desc;
-    desc.kernel = wmma ? &ggml_hrx_kernel_mul_mat_wmma : vec ? &ggml_hrx_kernel_mul_mat_vec_xs : &ggml_hrx_kernel_mul_mat_tiled;
+    desc.symbol = wmma ? ggml_hrx_kernels::mul_mat_wmma : vec ? ggml_hrx_kernels::mul_mat_vec_xs : ggml_hrx_kernels::mul_mat_tiled;
     desc.config = { { "ggml.mul_mat.weight_type", std::to_string(ggml_hrx_mul_mat_weight_type(w->type)) } };
     if (vec) {
         desc.config.push_back({ "ggml.mul_mat.vec_cols", std::to_string(x->ne[1]) });

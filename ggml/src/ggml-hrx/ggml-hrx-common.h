@@ -16,14 +16,6 @@
 #include <utility>
 #include <vector>
 
-// A kernel of a .loomb file. kernels.h lists them.
-struct ggml_hrx_loomb {
-    const char *          name;   // Unique name of the kernel.
-    const char *          symbol; // Name of the kernel in the .loomb file.
-    const unsigned char * data;   // The .loomb file.
-    size_t                size;
-};
-
 struct ggml_hrx_kernel {
     hrx_executable_t               executable     = nullptr;
     uint32_t                       export_ordinal = 0;
@@ -36,7 +28,7 @@ struct ggml_hrx_kernel {
 };
 
 struct ggml_hrx_kernel_desc {
-    const ggml_hrx_loomb *                           kernel = nullptr;
+    const char *                                     symbol = nullptr;
     std::vector<std::pair<std::string, std::string>> config;
 };
 

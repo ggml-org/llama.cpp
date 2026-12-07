@@ -1,4 +1,4 @@
-# The Loom files of the HRX backend. The build converts each kernel source and its LIBS to one .loomb file.
+# The Loom files of the HRX backend. The build converts each distinct input to its own .loomb file.
 # A Loom file with a kernel.def is a kernel source. Each other Loom file must be in the LIBS of a kernel source.
 # The build fails if a Loom file is not listed or a listed file does not exist.
 

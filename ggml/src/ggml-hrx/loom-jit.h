@@ -23,7 +23,6 @@ struct ggml_hrx_loom_config_binding {
 };
 
 struct ggml_hrx_loom_compile_options {
-    ggml_hrx_loom_source                 loomb; // Must stay valid while the jit lives.
     const ggml_hrx_loom_config_binding * config   = nullptr;
     size_t                               n_config = 0;
     const char *                         symbol   = nullptr;

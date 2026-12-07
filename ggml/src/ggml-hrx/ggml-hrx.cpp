@@ -242,7 +242,7 @@ ggml_hrx_kernel::~ggml_hrx_kernel() {
 
 static std::unique_ptr<ggml_hrx_kernel> ggml_hrx_build_kernel(ggml_hrx_device_context * dev, const ggml_hrx_kernel_desc & desc) {
     if (dev->jit == nullptr) {
-        const ggml_hrx_loomb * target = ggml_hrx_find_target(dev->arch->loom_target);
+        const ggml_hrx_loomb_file * target = ggml_hrx_find_target(dev->arch->loom_target);
         if (target == nullptr) {
             GGML_LOG_ERROR("%s: there is no Loom target file for %s\n", __func__, dev->arch->loom_target);
             return nullptr;
@@ -252,21 +252,19 @@ static std::unique_ptr<ggml_hrx_kernel> ggml_hrx_build_kernel(ggml_hrx_device_co
         }
     }
 
-    const ggml_hrx_loomb * loomb = desc.kernel;
     std::vector<ggml_hrx_loom_config_binding> config;
     for (const auto & kv : desc.config) {
         config.push_back({ kv.first.c_str(), kv.second.c_str() });
     }
 
     ggml_hrx_loom_compile_options options;
-    options.loomb    = { loomb->data, loomb->size, loomb->name };
     options.config   = config.data();
     options.n_config = config.size();
-    options.symbol   = loomb->symbol;
+    options.symbol   = desc.symbol;
 
     ggml_hrx_loom_compile_result compiled;
     if (!GGML_HRX_CHECK(ggml_hrx_loom_compile(dev->jit, &options, &compiled))) {
-        GGML_LOG_ERROR("%s: failed to compile %s\n", __func__, loomb->name);
+        GGML_LOG_ERROR("%s: failed to compile %s\n", __func__, desc.symbol);
         return nullptr;
     }
 
@@ -274,26 +272,26 @@ static std::unique_ptr<ggml_hrx_kernel> ggml_hrx_build_kernel(ggml_hrx_device_co
     kernel->launch = compiled.launch;
     if (!GGML_HRX_CHECK(hrx_executable_load_data(dev->device, compiled.hsaco.data(), compiled.hsaco.size(), "amdgpu",
                                                  dev->arch->name, &kernel->executable)) ||
-        !GGML_HRX_CHECK(hrx_executable_lookup_export_by_name(kernel->executable, loomb->symbol, &kernel->export_ordinal)) ||
+        !GGML_HRX_CHECK(hrx_executable_lookup_export_by_name(kernel->executable, desc.symbol, &kernel->export_ordinal)) ||
         !GGML_HRX_CHECK(hrx_executable_export_info(kernel->executable, kernel->export_ordinal, &kernel->export_info))) {
         return nullptr;
     }
 
     const hrx_executable_export_info_t & info = kernel->export_info;
     if (info.parameter_count < info.binding_count) {
-        GGML_LOG_ERROR("%s: %s has an invalid parameter count\n", __func__, loomb->symbol);
+        GGML_LOG_ERROR("%s: %s has an invalid parameter count\n", __func__, desc.symbol);
         return nullptr;
     }
     kernel->n_scalars = info.parameter_count - info.binding_count;
     if (kernel->n_scalars == 0) {
         if (info.constant_byte_length != 0) {
-            GGML_LOG_ERROR("%s: %s has constants but no scalar parameters\n", __func__, loomb->symbol);
+            GGML_LOG_ERROR("%s: %s has constants but no scalar parameters\n", __func__, desc.symbol);
             return nullptr;
         }
     } else {
         kernel->scalar_size = info.constant_byte_length / kernel->n_scalars;
         if (info.constant_byte_length % kernel->n_scalars != 0 || (kernel->scalar_size != 4 && kernel->scalar_size != 8)) {
-            GGML_LOG_ERROR("%s: %s has an unsupported scalar ABI\n", __func__, loomb->symbol);
+            GGML_LOG_ERROR("%s: %s has an unsupported scalar ABI\n", __func__, desc.symbol);
             return nullptr;
         }
     }
@@ -301,11 +299,11 @@ static std::unique_ptr<ggml_hrx_kernel> ggml_hrx_build_kernel(ggml_hrx_device_co
 }
 
 ggml_hrx_kernel * ggml_hrx_get_kernel(ggml_hrx_device_context * dev, const ggml_hrx_kernel_desc & desc) {
-    if (desc.kernel == nullptr) {
+    if (desc.symbol == nullptr) {
         GGML_LOG_ERROR("%s: the kernel descriptor has no kernel\n", __func__);
         return nullptr;
     }
-    std::string key = desc.kernel->name;
+    std::string key = desc.symbol;
     for (const auto & kv : desc.config) {
         key += "|" + kv.first + "=" + kv.second;
     }
