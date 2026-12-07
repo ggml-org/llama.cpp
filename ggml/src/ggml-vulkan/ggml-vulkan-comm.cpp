@@ -42,7 +42,7 @@ struct vk_comm_device {
     ggml_backend_t                     backend  = nullptr;
     ggml_backend_vk_context *          ctx      = nullptr;
     void *                             host_ptr = nullptr;
-    std::vector<ggml_backend_buffer_t> host_buf; // host_ptr imported into each peer
+    std::vector<ggml_backend_buffer_t> host_buf; // this device's partial as seen by each peer
 
     struct {
         PFN_vkGetSemaphoreFdKHR    get_fd    = nullptr;
@@ -66,15 +66,24 @@ struct ggml_backend_vk_comm_context {
     ggml_context *              tctx     = nullptr;
     ggml_tensor *               slot     = nullptr;
     bool                        disabled = false;
+    bool                        private_staging = false;
 
-    std::thread                 thread;
+    std::vector<std::thread>    threads;
     std::chrono::nanoseconds    spin{ 200'000 };
     std::atomic<uint64_t>       submitted{ 0 };
     std::atomic<uint64_t>       imported{ 0 };
-    std::atomic<bool>           sleeping{ false };
+    std::atomic<size_t>         sleeping{ 0 };
     std::atomic<bool>           stop{ false };
     std::mutex                  mutex;
     std::condition_variable     cv;
+
+    struct relay_round {
+        size_t offset;
+        size_t size;
+        size_t readers;
+    };
+    uint64_t                    relay_first = 1;
+    std::deque<relay_round>     relay_rounds;
 };
 
 static void ggml_vk_comm_free_buffers(ggml_backend_vk_comm_context * comm) {
@@ -89,6 +98,16 @@ static void ggml_vk_comm_free_buffers(ggml_backend_vk_comm_context * comm) {
     comm->cap = 0;
 }
 
+static ggml_backend_buffer_t ggml_vk_comm_alloc_private(vk_comm_device & d, size_t size) {
+    constexpr auto coherent = vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent;
+    vk_device & device = d.ctx->device;
+    vk_buffer buf = ggml_vk_create_buffer_check(device, size, coherent | vk::MemoryPropertyFlagBits::eHostCached, coherent);
+    auto ctx = std::make_unique<ggml_backend_vk_buffer_context>(device, std::move(buf), device->name);
+    auto * buffer = ggml_backend_buffer_init(ggml_backend_get_default_buffer_type(d.backend), ggml_backend_vk_buffer_interface, ctx.get(), size);
+    ctx.release();
+    return buffer;
+}
+
 static bool ggml_backend_vk_comm_ensure(ggml_backend_vk_comm_context * comm, size_t nbytes) {
     if (comm->disabled) {
         return false;
@@ -97,7 +116,8 @@ static bool ggml_backend_vk_comm_ensure(ggml_backend_vk_comm_context * comm, siz
         return true;
     }
     auto fail = [comm]() {
-        GGML_LOG_WARN("ggml_vulkan: shared host buffer allocation failed, using generic all-reduce\n");
+        ggml_vk_comm_free_buffers(comm);
+        GGML_LOG_WARN("ggml_vulkan: all-reduce staging buffer allocation failed, using generic all-reduce\n");
         comm->disabled = true;
         return false;
     };
@@ -106,21 +126,29 @@ static bool ggml_backend_vk_comm_ensure(ggml_backend_vk_comm_context * comm, siz
     }
     ggml_vk_comm_free_buffers(comm);
 
+    if (nbytes > SIZE_MAX / 2 - (comm->align - 1)) {
+        return fail();
+    }
+
     const size_t n   = comm->devs.size();
     const size_t cap = GGML_PAD(nbytes, comm->align);
-    for (size_t i = 0; i < n; i++) {
-        vk_comm_device & d = comm->devs[i];
-        if (posix_memalign(&d.host_ptr, comm->align, 2 * cap) != 0) {
-            d.host_ptr = nullptr;
-            return fail();
-        }
-        for (size_t j = 0; j < n; j++) {
-            d.host_buf[j] = ggml_backend_vk_device_buffer_from_host_ptr(
-                ggml_backend_get_device(comm->devs[j].backend), d.host_ptr, 2 * cap, 2 * cap);
-            if (!d.host_buf[j]) {
+    try {
+        for (vk_comm_device & d : comm->devs) {
+            if (!comm->private_staging && posix_memalign(&d.host_ptr, comm->align, 2 * cap) != 0) {
                 return fail();
             }
+            for (size_t j = 0; j < n; j++) {
+                vk_comm_device & peer = comm->devs[j];
+                d.host_buf[j] = comm->private_staging
+                    ? ggml_vk_comm_alloc_private(peer, 2 * cap)
+                    : ggml_backend_vk_device_buffer_from_host_ptr(ggml_backend_get_device(peer.backend), d.host_ptr, 2 * cap, 2 * cap);
+                if (!d.host_buf[j]) {
+                    return fail();
+                }
+            }
         }
+    } catch (const std::exception &) {
+        return fail();
     }
     comm->cap = cap;
     return true;
@@ -161,7 +189,7 @@ static void ggml_vk_comm_notify_submitted(ggml_backend_vk_comm_context * comm, u
     comm->submitted.store(round);
     if (comm->sleeping.load()) {
         std::lock_guard<std::mutex> lock(comm->mutex);
-        comm->cv.notify_one();
+        comm->cv.notify_all();
     }
 }
 
@@ -176,12 +204,12 @@ static bool ggml_vk_comm_wait_submitted(ggml_backend_vk_comm_context * comm, uin
             YIELD();
             continue;
         }
-        comm->sleeping.store(true);
+        ++comm->sleeping;
         if (comm->submitted.load() < r) {
             std::unique_lock<std::mutex> lock(comm->mutex);
             comm->cv.wait(lock, [&] { return comm->submitted.load() >= r || comm->stop.load(); });
         }
-        comm->sleeping.store(false);
+        --comm->sleeping;
     }
     return true;
 }
@@ -248,6 +276,61 @@ static void ggml_vk_comm_bridge_thread(ggml_backend_vk_comm_context * comm) {
     }
 }
 
+static void ggml_vk_comm_relay_thread(ggml_backend_vk_comm_context * comm, size_t dst) {
+#if defined(__linux__)
+    pthread_setname_np(pthread_self(), "ggml-vk-relay");
+#endif
+    const vk_comm_device & target = comm->devs[dst];
+    using clock = std::chrono::steady_clock;
+    try {
+        for (uint64_t r = 1; ggml_vk_comm_wait_submitted(comm, r); ++r) {
+            size_t offset;
+            size_t size;
+            {
+                std::lock_guard<std::mutex> lock(comm->mutex);
+                auto & round = comm->relay_rounds[r - comm->relay_first];
+                offset = round.offset;
+                size = round.size;
+                // Every worker reads the rounds in order.
+                if (--round.readers == 0) {
+                    comm->relay_rounds.pop_front();
+                    ++comm->relay_first;
+                }
+            }
+
+            const auto start = clock::now();
+            for (size_t src = 0; src < comm->devs.size(); ++src) {
+                if (src == dst) {
+                    continue;
+                }
+                const vk_comm_device & source = comm->devs[src];
+                const vk::SemaphoreWaitInfo wait{ {}, 1, &source.bridge.done, &r };
+                while (source.ctx->device->device.waitSemaphores(wait, clock::now() - start < comm->spin ? 0 : 100'000'000) != vk::Result::eSuccess) {
+                    if (comm->stop.load()) {
+                        return;
+                    }
+                    YIELD();
+                }
+                const auto * send = static_cast<const ggml_backend_vk_buffer_context *>(source.host_buf[src]->context);
+                const auto * recv = static_cast<const ggml_backend_vk_buffer_context *>(source.host_buf[dst]->context);
+                std::memcpy(static_cast<char *>(recv->dev_buffer->ptr) + offset,
+                            static_cast<const char *>(send->dev_buffer->ptr) + offset, size);
+            }
+            // memcpy can use non-temporal stores.
+#if defined(__x86_64__)
+            __builtin_ia32_sfence();
+#elif defined(__i386__)
+            if (__builtin_cpu_supports("sse")) {
+                __asm__ volatile("sfence" ::: "memory");
+            }
+#endif
+            target.ctx->device->device.signalSemaphore({ target.bridge.go, r });
+        }
+    } catch (const vk::SystemError & e) {
+        GGML_ABORT("ggml_vulkan: all-reduce relay failed: %s", e.what());
+    }
+}
+
 static void ggml_vk_comm_bridge_init(ggml_backend_vk_comm_context * comm) {
     vk::SemaphoreTypeCreateInfo stci{ vk::SemaphoreType::eTimeline, 0 };
     vk::SemaphoreCreateInfo     sci{};
@@ -256,7 +339,13 @@ static void ggml_vk_comm_bridge_init(ggml_backend_vk_comm_context * comm) {
         d.bridge.done = d.ctx->device->device.createSemaphore(sci);
         d.bridge.go   = d.ctx->device->device.createSemaphore(sci);
     }
-    comm->thread = std::thread(ggml_vk_comm_bridge_thread, comm);
+    if (comm->private_staging) {
+        for (size_t i = 0; i < comm->devs.size(); ++i) {
+            comm->threads.emplace_back(ggml_vk_comm_relay_thread, comm, i);
+        }
+    } else {
+        comm->threads.emplace_back(ggml_vk_comm_bridge_thread, comm);
+    }
 }
 
 static void ggml_vk_comm_bridge_free(vk_comm_device & d) {
@@ -393,7 +482,7 @@ static void ggml_vk_comm_sfd_init(ggml_backend_vk_comm_context * comm) {
         d.sfd.imp.assign(comm->devs.size(), {});
         ggml_vk_comm_sfd_enable_submit_thread(d.ctx->device);
     }
-    comm->thread = std::thread(ggml_vk_comm_sfd_thread, comm);
+    comm->threads.emplace_back(ggml_vk_comm_sfd_thread, comm);
 }
 
 static void ggml_vk_comm_sfd_free(vk_comm_device & d) {
@@ -428,13 +517,15 @@ void ggml_backend_vk_comm_free(void * comm_ctx) {
     for (vk_comm_device & d : comm->devs) {
         ggml_backend_synchronize(d.backend);
     }
-    if (comm->thread.joinable()) {
+    if (!comm->threads.empty()) {
         {
             std::lock_guard<std::mutex> lock(comm->mutex);
             comm->stop.store(true);
         }
         comm->cv.notify_all();
-        comm->thread.join();
+        for (std::thread & thread : comm->threads) {
+            thread.join();
+        }
     }
     for (vk_comm_device & d : comm->devs) {
         ggml_vk_comm_sfd_free(d);
@@ -463,15 +554,19 @@ void * ggml_backend_vk_comm_init(ggml_backend_t * backends, size_t n_backends) {
         d.backend = backends[i];
         d.ctx     = (ggml_backend_vk_context *) backends[i]->context;
         d.host_buf.assign(n_backends, nullptr);
+        // Keep host imports off AMD devices to avoid their submission overhead.
+        comm->private_staging |= d.ctx->device->vendor_id == VK_VENDOR_ID_AMD;
     }
 
     for (size_t i = 0; i < n_backends; i++) {
         const vk_device & dev = comm->devs[i].ctx->device;
-        comm->align = std::max(comm->align, (size_t) dev->min_imported_host_pointer_alignment);
-        if (!dev->external_memory_host) {
-            GGML_LOG_WARN("ggml_vulkan: device %zu: VK_EXT_external_memory_host missing, using generic all-reduce\n", i);
-            ggml_backend_vk_comm_free(comm);
-            return nullptr;
+        if (!comm->private_staging) {
+            comm->align = std::max(comm->align, (size_t) dev->min_imported_host_pointer_alignment);
+            if (!dev->external_memory_host) {
+                GGML_LOG_WARN("ggml_vulkan: device %zu: VK_EXT_external_memory_host missing, using generic all-reduce\n", i);
+                ggml_backend_vk_comm_free(comm);
+                return nullptr;
+            }
         }
         if (dev->serialize_submissions) {
             GGML_LOG_WARN("ggml_vulkan: device %zu: GGML_VK_SERIALIZE_SUBMISSIONS set, using generic all-reduce\n", i);
@@ -480,7 +575,7 @@ void * ggml_backend_vk_comm_init(ggml_backend_t * backends, size_t n_backends) {
         }
     }
 
-    if (std::all_of(comm->devs.begin(), comm->devs.end(), ggml_vk_comm_sfd_supported)) {
+    if (!comm->private_staging && std::all_of(comm->devs.begin(), comm->devs.end(), ggml_vk_comm_sfd_supported)) {
         comm->mode = vk_comm_sync::sync_fd;
     }
 
@@ -497,8 +592,8 @@ void * ggml_backend_vk_comm_init(ggml_backend_t * backends, size_t n_backends) {
         } else {
             ggml_vk_comm_bridge_init(comm);
         }
-    } catch (const vk::SystemError & e) {
-        GGML_LOG_WARN("ggml_vulkan: semaphore initialization failed: %s, using generic all-reduce\n", e.what());
+    } catch (const std::exception & e) {
+        GGML_LOG_WARN("ggml_vulkan: all-reduce synchronization setup failed: %s, using generic all-reduce\n", e.what());
         ggml_backend_vk_comm_free(comm);
         return nullptr;
     }
@@ -506,7 +601,8 @@ void * ggml_backend_vk_comm_init(ggml_backend_t * backends, size_t n_backends) {
 }
 
 // A: partial to own host slot (round & 1), signal; B: wait on peers' A, add their slots; all A precede any B
-// slot reuse: A(k) follows own B(k-1), which waited on peers' A(k-1), submitted after their B(k-2), the last reader
+// Slot reuse: A(k) follows own B(k-1), which waited on peers' A(k-1), after their B(k-2).
+// The relay copies after the sender's A and before the receiver's B, so the same ordering covers the CPU accesses.
 bool ggml_backend_vk_comm_allreduce_tensor(void * comm_ctx, ggml_tensor ** tensors) {
     ggml_backend_vk_comm_context * comm = static_cast<ggml_backend_vk_comm_context *>(comm_ctx);
     const size_t n = comm->devs.size();
@@ -532,9 +628,21 @@ bool ggml_backend_vk_comm_allreduce_tensor(void * comm_ctx, ggml_tensor ** tenso
 
     const bool      f32_wire  = nbytes < ggml_vk_comm_f16_min_size || ggml_vk_comm_needs_f32(tensors[0]);
     const ggml_type wire      = f32_wire ? GGML_TYPE_F32 : GGML_TYPE_F16;
-    const uint64_t  round     = ++comm->round;
+    const uint64_t  round     = comm->round + 1;
     const size_t    slot_offs = (round & 1) * comm->cap;
     const size_t    slot_size = ne * ggml_type_size(wire);
+
+    if (comm->private_staging) {
+        try {
+            std::lock_guard<std::mutex> lock(comm->mutex);
+            comm->relay_rounds.push_back({ slot_offs, slot_size, n });
+        } catch (const std::bad_alloc &) {
+            GGML_LOG_WARN("ggml_vulkan: all-reduce relay queue allocation failed, using generic all-reduce\n");
+            comm->disabled = true;
+            return false;
+        }
+    }
+    comm->round = round;
 
     for (size_t i = 0; i < n; i++) {
         const vk_comm_device &    d   = comm->devs[i];
