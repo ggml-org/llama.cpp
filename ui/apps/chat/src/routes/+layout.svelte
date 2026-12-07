@@ -3,6 +3,7 @@
 	import * as Tooltip from '@ggml-org/llama-ui/ui/tooltip';
 	import {
 		DialogConfirmation,
+		DialogConfirmToolChange,
 		DialogConversationSelection,
 		DialogImportConversationPreview,
 		DialogImportConversationsResult,
@@ -19,12 +20,13 @@
 		FAVICON_PATHS,
 		FAVICON_SELECTORS,
 		HEADERS,
-		MODELS_ROUTE_ID,
+		HTTP_STATUS,
 		NEW_CHAT_TAB_ID,
 		ROUTES,
 		SETTINGS_KEYS,
 		TOOLTIP_DELAY_DURATION
 	} from '#lib/constants/index.ts';
+	import { MimeTypeApplication } from '#lib/enums/index.ts';
 	import { useDropImport } from '#lib/hooks/use-drop-import.svelte.ts';
 	import { useKeyboardShortcuts } from '#lib/hooks/use-keyboard-shortcuts.svelte.ts';
 	import { usePwa } from '#lib/hooks/use-pwa.svelte.ts';
@@ -45,9 +47,10 @@
 	} from '#lib/stores/index.ts';
 	import { initStores } from '#lib/stores/init.ts';
 	import { hapticTap } from '#lib/utils/index.ts';
+	import { goto, syncLinkHistoryMode } from '#lib/utils/navigation.ts';
 	import { serverUrl } from '#lib/utils/server-config.ts';
 	import { browser } from '$app/env';
-	import { afterNavigate, goto } from '$app/navigation';
+	import { afterNavigate } from '$app/navigation';
 	import { page } from '$app/state';
 	import { mode, ModeWatcher } from 'mode-watcher';
 	import { untrack } from 'svelte';
@@ -188,20 +191,23 @@
 
 		untrack(() => {
 			if (
-				(page.route.id === '/(chat)' ||
-					page.route.id === '/(chat)/chat/[id]' ||
-					page.route.id === MODELS_ROUTE_ID) &&
-				page.status !== 401 &&
-				page.status !== 403
+				(page.route.id === ROUTES.START ||
+					page.route.id === ROUTES.CHAT ||
+					page.route.id === ROUTES.MODELS) &&
+				page.status !== HTTP_STATUS.UNAUTHORIZED &&
+				page.status !== HTTP_STATUS.FORBIDDEN
 			) {
 				const headers: Record<string, string> = {
-					'Content-Type': 'application/json',
+					[HEADERS.CONTENT_TYPE]: MimeTypeApplication.JSON,
 					[HEADERS.AUTHORIZATION]: `${HEADERS.BEARER}${apiKey.trim()}`
 				};
 
 				fetch(serverUrl('/props'), { headers })
 					.then((response) => {
-						if (response.status === 401 || response.status === 403) {
+						if (
+							response.status === HTTP_STATUS.UNAUTHORIZED ||
+							response.status === HTTP_STATUS.FORBIDDEN
+						) {
 							window.location.reload();
 						}
 					})
@@ -234,6 +240,13 @@
 		void deviceStore.systemTheme.isDark;
 
 		updateFavicon();
+	});
+
+	// an installed app replaces history on link clicks too, see #lib/utils/navigation.ts
+	$effect(() => {
+		void deviceStore.isStandalone;
+
+		syncLinkHistoryMode();
 	});
 
 	// Initialize server properties on app load (run once)
@@ -415,7 +428,7 @@
 
 			<!-- the phone sidebar sits under the page, so its toggle rides on the page; it steps
 			     aside while the expanded chat form covers the screen -->
-			{#if deviceStore.isMobile && !page.url.hash.includes(ROUTES.SEARCH) && !uiStore.isComposerExpanded}
+			{#if deviceStore.isMobile && page.route.id !== ROUTES.SEARCH && !uiStore.isComposerExpanded}
 				<div transition:fade={{ duration: CHAT_FORM_CHROME_FADE_MS }}>
 					<GlassKey
 						class="sidebar-reveal-pin-top fixed top-(--corner-control-top) left-4 z-30"
@@ -521,6 +534,8 @@
 		onClose={dropImport.cancelBulk}
 		onOpen={dropImport.openConversation}
 	/>
+
+	<DialogConfirmToolChange />
 
 	<!-- a debug tool, kept with the tests and loaded on demand, so it stays out of the production bundle -->
 	{#if import.meta.env.DEV && import.meta.env.VITE_DEBUG}

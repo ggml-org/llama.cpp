@@ -12,6 +12,7 @@
 import {
 	COMPACTION,
 	CWD_CLEARED_TEXT,
+	MS_PER_SECOND,
 	REASONING_EFFORT_TOKENS,
 	SYSTEM_MESSAGE_PLACEHOLDER,
 	TITLE_GENERATION
@@ -27,7 +28,6 @@ import { ChatService } from '#lib/services/chat.service.ts';
 import { DatabaseService } from '#lib/services/database.service.ts';
 import { agenticStore } from '#lib/stores/agentic/index.svelte.ts';
 // direct imports between stores, not via the barrel, to avoid circular deps
-import { agenticMode } from '#lib/stores/agentic-mode.svelte.ts';
 import { chatActivityStore } from '#lib/stores/chat/activity.svelte.ts';
 import { type ChatFlowsHost, ChatMessageFlows } from '#lib/stores/chat/flows.svelte.ts';
 import { chatProcessingStore } from '#lib/stores/chat/processing.svelte.ts';
@@ -538,10 +538,6 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 		return apiOptions;
 	}
 
-	getChatStreaming(convId: string): { response: string; messageId: string } | undefined {
-		return this.getChatStreamingState(convId);
-	}
-
 	/** Node id of the summary running for the conv, or null when none runs. */
 	getCompactingNodeId(convId: string): string | null {
 		return this.activity.getCompactingNodeId(convId);
@@ -782,6 +778,10 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 		if (!content.trim() && (!extras || extras.length === 0)) return;
 
 		const activeConv = conversationsStore.activeConversation;
+
+		// writing in a filed-away chat brings it back to the sidebar, with or without its tab
+		if (activeConv?.archived)
+			await conversationsStore.setConversationArchived(activeConv.id, false);
 
 		// If agentic loop is running, inject as a steering message instead of starting a new flow
 		if (activeConv && agenticStore.isRunning(activeConv.id)) {
@@ -1293,8 +1293,8 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 		};
 		const toolPolicy = this.toolPolicy();
 
-		// a plain chat sends the classic request below
-		if (agenticMode.enabled) {
+		// a chat without tools sends the classic request below
+		if (toolsStore.isAvailable) {
 			const agenticResult = await agenticStore.runAgenticFlow({
 				callbacks: streamCallbacks,
 				conversationId: convId,
@@ -1583,7 +1583,7 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 					cache_n: lastKnownState.cacheTokens || 0,
 					predicted_ms:
 						lastKnownState.tokensPerSecond && lastKnownState.tokensDecoded
-							? (lastKnownState.tokensDecoded / lastKnownState.tokensPerSecond) * 1000
+							? (lastKnownState.tokensDecoded / lastKnownState.tokensPerSecond) * MS_PER_SECOND
 							: undefined,
 					predicted_n: lastKnownState.tokensDecoded || 0,
 					prompt_ms: lastKnownState.promptMs,

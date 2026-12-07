@@ -1,4 +1,4 @@
-import { getJpegOrientationFromDataURL, isJpegMimeType } from './jpeg-orientation';
+import { getJpegOrientationFromDataUrl, isJpegMimeType } from './jpeg-orientation';
 import { BASE64_IMAGE_URI_REGEX, IMAGE } from '#lib/constants/index.ts';
 import { MimeTypeImage } from '#lib/enums/index.ts';
 
@@ -15,7 +15,7 @@ import { MimeTypeImage } from '#lib/enums/index.ts';
  * @param maxMegapixels - The maximum image size in megapixels for the output Image, 0 disables capping
  * @returns Promise resolving to Image data URL
  */
-export function capImageDataURLSize(
+export function capImageDataUrlSize(
 	base64UrlImage: string,
 	maxMegapixels: number
 ): Promise<string> {
@@ -34,7 +34,7 @@ export function capImageDataURLSize(
 			}
 
 			const orientation = isJpegMimeType(mimeType)
-				? getJpegOrientationFromDataURL(base64UrlImage)
+				? getJpegOrientationFromDataUrl(base64UrlImage)
 				: 1;
 			const img = new Image();
 

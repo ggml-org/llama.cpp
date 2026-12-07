@@ -245,12 +245,7 @@ static int op_diag_impl(struct htp_ops_context * octx, size_t elem_size, dma_pip
 }
 
 int op_diag(struct htp_ops_context * octx) {
-    const struct htp_tensor * src0 = octx->src[0];
-    const struct htp_tensor * dst  = octx->dst;
-
-    if (src0->type != dst->type) {
-        return HTP_STATUS_NO_SUPPORT;
-    }
+    const struct htp_tensor * dst = octx->dst;
 
     switch (dst->type) {
         case HTP_TYPE_F32:

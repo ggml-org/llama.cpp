@@ -45,6 +45,37 @@ void dequantize_bf16_t4(device const bfloat4 * src, short il, thread type4 & reg
 }
 #endif
 
+#define QK_F8_E4M3 32
+typedef struct {
+    uint8_t qs[QK_F8_E4M3];
+} block_f8_e4m3;
+
+template <typename type4x4>
+void dequantize_f8_e4m3(device const block_f8_e4m3 * xb, short il, thread type4x4 & reg) {
+    device const uint8_t * q = xb->qs + 16*il;
+
+    float4x4 reg_f;
+
+    for (int i = 0; i < 4; ++i) {
+        reg_f[i][0] = f8_e4m3_to_fp32(q[4*i + 0]);
+        reg_f[i][1] = f8_e4m3_to_fp32(q[4*i + 1]);
+        reg_f[i][2] = f8_e4m3_to_fp32(q[4*i + 2]);
+        reg_f[i][3] = f8_e4m3_to_fp32(q[4*i + 3]);
+    }
+
+    reg = (type4x4) reg_f;
+}
+
+template <typename type4>
+void dequantize_f8_e4m3_t4(device const block_f8_e4m3 * xb, short il, thread type4 & reg) {
+    device const uint8_t * q = xb->qs + 4*il;
+
+    reg[0] = f8_e4m3_to_fp32(q[0]);
+    reg[1] = f8_e4m3_to_fp32(q[1]);
+    reg[2] = f8_e4m3_to_fp32(q[2]);
+    reg[3] = f8_e4m3_to_fp32(q[3]);
+}
+
 template <typename type4x4>
 void dequantize_q1_0(device const block_q1_0 * xb, short il, thread type4x4 & reg) {
     device const uint8_t * qs = xb->qs;

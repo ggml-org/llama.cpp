@@ -1,4 +1,9 @@
-export { extractToolArgString, fileNameFromPath, parsePartialJsonArgs } from "./args.js";
+export {
+  extractToolArgString,
+  fileNameFromPath,
+  memoizeBounded,
+  parsePartialJsonArgs,
+} from "./args.js";
 export {
   createTracePhraser,
   formatToolCallLine,

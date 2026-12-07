@@ -288,6 +288,14 @@ static void test_any_of(testing & t) {
         as<common_chat_schema_null>(t, u.children[0].get(), "children[0]");
     });
 
+    t.test("properties win over oneOf and anyOf", [](testing & t) {
+        auto doc_one = parse(R"({"type": "object", "properties": {"entity_id": {"type": "string"}, "document_id": {"type": "string"}}, "additionalProperties": false, "oneOf": [{"required": ["entity_id"]}, {"required": ["document_id"]}]})");
+        t.assert_equal("oneOf properties size", (size_t) 2, root<common_chat_schema_object>(t, doc_one).properties.size());
+
+        auto doc_any = parse(R"({"properties": {"a": {"type": "string"}}, "anyOf": [{"required": ["a"]}]})");
+        t.assert_equal("anyOf properties size", (size_t) 1, root<common_chat_schema_object>(t, doc_any).properties.size());
+    });
+
     t.test("type array expands with sibling keywords", [](testing & t) {
         auto doc = parse(R"({"type": ["string", "null", "integer"], "minLength": 2, "minimum": 5})");
         const auto & u = root<common_chat_schema_any_of>(t, doc);

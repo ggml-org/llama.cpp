@@ -1,3 +1,5 @@
+import type { HarnessEvent } from '@ggml-org/llama-harness';
+
 /**
  * OpenAI-compatible tool call type.
  */
@@ -5,17 +7,8 @@ export enum ToolCallType {
 	FUNCTION = 'function'
 }
 
-/**
- * Types of sections in agentic content display.
- */
-export enum AgenticSectionType {
-	REASONING = 'reasoning',
-	REASONING_PENDING = 'reasoning_pending',
-	TEXT = 'text',
-	TOOL_CALL = 'tool_call',
-	TOOL_CALL_PENDING = 'tool_call_pending',
-	TOOL_CALL_STREAMING = 'tool_call_streaming'
-}
+/** Types of sections in agentic content display: the harness's trace step types. */
+export { TraceStepType as AgenticSectionType } from '@ggml-org/llama-harness';
 
 /**
  * How a Continue click on an assistant message resumes generation.
@@ -63,6 +56,13 @@ export enum HarnessEventType {
 	TURN_END = 'turn_end',
 	TURN_START = 'turn_start'
 }
+
+/** Fails to compile when `HarnessEventType` and `HarnessEvent`'s types drift apart. */
+export type HarnessEventTypeInSync = AssertTrue<
+	IsSame<`${HarnessEventType}`, HarnessEvent['type']>
+>;
+type IsSame<A, B> = [A] extends [B] ? ([B] extends [A] ? true : false) : false;
+type AssertTrue<T extends true> = T;
 
 /**
  * Events of one streamed completion. The values mirror `InferenceEvent` of `@ggml-org/llama-harness`.

@@ -27,8 +27,7 @@ import {
 	DEFAULT_AUDIO_EXTENSION,
 	DEFAULT_IMAGE_EXTENSION,
 	IMAGE_MIME_TO_EXTENSION,
-	MCP_ATTACHMENT_NAME_PREFIX,
-	MIME_TYPE_PREFIXES
+	MCP_ATTACHMENT_NAME_PREFIX
 } from '#lib/constants/index.ts';
 import { BuiltInTool, ToolPermissionDecision, ToolSource } from '#lib/enums/index.ts';
 import {
@@ -46,6 +45,7 @@ import { SearchChatsService } from '#lib/services/search-chats.service.ts';
 import { ToolsService } from '#lib/services/tools.service.ts';
 // direct imports between stores, not via the barrel, to avoid circular deps
 import { AgenticGates } from '#lib/stores/agentic/gates.svelte.ts';
+import { backgroundTasksStore } from '#lib/stores/background-tasks.svelte.ts';
 import { conversationsStore } from '#lib/stores/conversations/index.svelte.ts';
 import { mcpStore } from '#lib/stores/mcp/index.svelte.ts';
 import { modelsStore } from '#lib/stores/models/index.svelte.ts';
@@ -156,18 +156,6 @@ class AgenticStore {
 	private gates = new AgenticGates();
 	private sessions = new SvelteMap<string, AgenticSession>();
 
-	get isAnyRunning(): boolean {
-		for (const session of this.sessions.values()) {
-			if (session.isRunning) return true;
-		}
-
-		return false;
-	}
-
-	get isReady(): boolean {
-		return true;
-	}
-
 	clearError(conversationId: string): void {
 		this.updateSession(conversationId, { lastError: null });
 	}
@@ -201,16 +189,6 @@ class AgenticStore {
 		return this.gates.consumePendingSteeringMessage(conversationId);
 	}
 
-	getActiveSessions(): Array<{ conversationId: string; session: AgenticSession }> {
-		const active: Array<{ conversationId: string; session: AgenticSession }> = [];
-
-		for (const [conversationId, session] of this.sessions.entries()) {
-			if (session.isRunning) active.push({ conversationId, session });
-		}
-
-		return active;
-	}
-
 	getConfig(settings: SettingsConfigType): AgenticConfig {
 		const maxTurns = Number(settings.agenticMaxTurns) || DEFAULT_AGENTIC_CONFIG.maxTurns;
 		const hasTools =
@@ -223,10 +201,6 @@ class AgenticStore {
 			enabled: hasTools && DEFAULT_AGENTIC_CONFIG.enabled,
 			maxTurns
 		};
-	}
-
-	getCurrentTurn(conversationId: string): number {
-		return this.sessions.get(conversationId)?.currentTurn ?? 0;
 	}
 
 	getExecutingToolCallId(conversationId: string): string | null {
@@ -277,10 +251,6 @@ class AgenticStore {
 	/** When the running flow started (ms since epoch), or null when idle. */
 	getStartedAt(conversationId: string): number | null {
 		return this.sessions.get(conversationId)?.startedAt ?? null;
-	}
-
-	getStreamingToolCall(conversationId: string): { name: string; arguments: string } | null {
-		return this.sessions.get(conversationId)?.streamingToolCall ?? null;
 	}
 
 	/** When a call of the running flow started (ms since epoch), or null when it has not. */
@@ -458,21 +428,39 @@ class AgenticStore {
 			let accumulated = '';
 			let isError = false;
 
-			for await (const ev of ToolsService.streamTool(toolName, args, signal, cwd)) {
-				if (ev.chunk !== null) {
-					accumulated += ev.chunk;
-					context.update(accumulated);
-				}
-
-				if (ev.done) {
-					if (ev.error) {
-						accumulated = accumulated ? `${accumulated}\nError: ${ev.error}` : `Error: ${ev.error}`;
-						context.update(accumulated);
-						isError = true;
+			// the command can move to the background from its row while it runs, as a task of
+			// this conversation
+			try {
+				for await (const ev of ToolsService.streamTool(
+					toolName,
+					args,
+					signal,
+					cwd,
+					conversationId
+				)) {
+					if (ev.execId !== undefined) {
+						backgroundTasksStore.attach(conversationId, toolCall.id, ev.execId);
 					}
 
-					break;
+					if (ev.chunk !== null) {
+						accumulated += ev.chunk;
+						context.update(accumulated);
+					}
+
+					if (ev.done) {
+						if (ev.error) {
+							accumulated = accumulated
+								? `${accumulated}\nError: ${ev.error}`
+								: `Error: ${ev.error}`;
+							context.update(accumulated);
+							isError = true;
+						}
+
+						break;
+					}
 				}
+			} finally {
+				backgroundTasksStore.forget(toolCall.id);
 			}
 
 			return { content: accumulated, isError };
@@ -482,7 +470,7 @@ class AgenticStore {
 			const args = this.parseToolArguments(toolCall.function.arguments);
 			const cwd = conversationsStore.activeConversation?.cwd;
 
-			return ToolsService.executeTool(toolName, args, signal, cwd);
+			return ToolsService.executeTool(toolName, args, signal, cwd, conversationId);
 		}
 
 		if (toolSource === ToolSource.BROWSER) {
@@ -840,7 +828,7 @@ class AgenticStore {
 			attachmentIndex += 1;
 			const name = this.buildAttachmentName(mimeType, attachmentIndex);
 
-			if (mimeType.startsWith(MIME_TYPE_PREFIXES.IMAGE)) {
+			if (mimeType.startsWith(MimeTypePrefix.IMAGE)) {
 				attachments.push({ base64Url: trimmedLine, name, type: AttachmentType.IMAGE });
 
 				return `[Attachment saved: ${name}]`;

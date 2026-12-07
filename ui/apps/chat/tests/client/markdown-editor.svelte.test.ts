@@ -1,6 +1,7 @@
 // Guards the MarkdownEditor contract beyond the chat form: which edits reach onChange,
-// undo of a programmatic replace, props changed after mount, blocks the live preview
-// keeps raw or joins, the gap after a raw block, and selecting text in rendered blocks.
+// undo of a programmatic replace, the code block a typed fence opens, props changed after
+// mount, blocks the live preview keeps raw or joins, the gap after a raw block, and
+// selecting text in rendered blocks.
 
 import { undo } from '@codemirror/commands';
 import { EditorView, type WidgetType } from '@codemirror/view';
@@ -8,6 +9,7 @@ import MarkdownEditor from '#lib/components/app/content/MarkdownEditor/MarkdownE
 import { SVG } from '#lib/constants/index.ts';
 import { tick } from 'svelte';
 import { describe, expect, it, vi } from 'vitest';
+import { userEvent } from 'vitest/browser';
 import { render } from 'vitest-browser-svelte';
 
 function editorIn(container: HTMLElement): EditorView {
@@ -61,6 +63,64 @@ describe('MarkdownEditor', () => {
 		undo(editor);
 
 		expect(editor.state.doc.toString()).toBe('see @no');
+	});
+
+	it('closes a code block as its opening fence is typed', async () => {
+		const onChange = vi.fn();
+		const screen = render(MarkdownEditor, { onChange, value: 'note\n' });
+		const editor = editorIn(screen.container);
+
+		editor.focus();
+		editor.dispatch({ selection: { anchor: 'note\n'.length } });
+
+		await userEvent.keyboard('```');
+		await settle();
+
+		expect(editor.state.doc.toString()).toBe('note\n```\n\n```');
+		// the cursor waits on the line between the fences
+		expect(editor.state.selection.main.head).toBe('note\n```\n'.length);
+		expect(onChange).toHaveBeenLastCalledWith('note\n```\n\n```');
+	});
+
+	it('undoes a typed code block in one step', async () => {
+		const screen = render(MarkdownEditor, { value: '' });
+		const editor = editorIn(screen.container);
+
+		editor.focus();
+		await userEvent.keyboard('```');
+		await settle();
+
+		expect(editor.state.doc.toString()).toBe('```\n\n```');
+
+		undo(editor);
+
+		expect(editor.state.doc.toString()).toBe('');
+	});
+
+	it('keeps a fence that closes an open code block as text', async () => {
+		const screen = render(MarkdownEditor, { value: '```\n\n' });
+		const editor = editorIn(screen.container);
+
+		editor.focus();
+		editor.dispatch({ selection: { anchor: '```\n'.length } });
+
+		await userEvent.keyboard('```');
+		await settle();
+
+		expect(editor.state.doc.toString()).toBe('```\n```\n');
+	});
+
+	it('keeps backticks after text on their line as they are', async () => {
+		const screen = render(MarkdownEditor, { value: 'note' });
+		const editor = editorIn(screen.container);
+
+		editor.focus();
+		editor.dispatch({ selection: { anchor: 4 } });
+
+		await userEvent.keyboard('```');
+		await settle();
+
+		expect(editor.state.doc.toString()).toBe('note```');
 	});
 
 	it('follows placeholder and label changes after mount', async () => {

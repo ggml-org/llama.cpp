@@ -1,6 +1,3 @@
-import { hasMarkdownStructure } from '#lib/components/app/content/MarkdownEditor/markdown-structure.ts';
-import { CHAT_FORM_EXPAND_MIN_LINES } from '#lib/constants/index.ts';
-
 /** The collapsed card's `rounded-4xl` on a phone. */
 const COLLAPSED_CARD_RADIUS = '2rem';
 
@@ -8,19 +5,6 @@ export type SheetBox = { height: number; left: number; right: number; top: numbe
 /** Where the card and its actions are on screen, and the card's top padding. */
 export type SheetRects = { actionsTop: number; card: SheetBox; padTop: number };
 export type SheetFrame = { actions: Keyframe; card: Keyframe };
-
-/**
- * Should a message expand the chat form on its own? Once it has several lines, or a
- * markdown block in its finished lines: the line still being typed does not count, as
- * a lone `-`, `#` or `1.` already parses as a block.
- */
-export function shouldExpandChatForm(text: string): boolean {
-	const finishedLines = text.slice(0, text.lastIndexOf('\n') + 1);
-
-	return (
-		text.split('\n').length >= CHAT_FORM_EXPAND_MIN_LINES || hasMarkdownStructure(finishedLines)
-	);
-}
 
 /** The laid-out phone sheet as it is: full screen, square. */
 export const SHEET_AT_REST: SheetFrame = {

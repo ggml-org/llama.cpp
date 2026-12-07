@@ -3,6 +3,7 @@
 #include "../tools/server/server-chat.h"
 #include "../tools/server/server-common.h"
 #include "../tools/server/server-decision.h"
+#include "../tools/server/server-queue.h"
 #include "../tools/server/server-schema.h"
 #include "../tools/server/server-slot-sched.h"
 
@@ -541,6 +542,36 @@ static void test_server_pipe(testing & t) {
 }
 
 //
+// server_response
+//
+
+static void test_server_response_terminate(testing & t) {
+    auto is_unavailable = [](const server_task_result_ptr & res) {
+        const auto * err = dynamic_cast<const server_task_result_error *>(res.get());
+        return err != nullptr && err->err_type == ERROR_TYPE_UNAVAILABLE;
+    };
+    auto post_completion = [](server_response_reader & rd) {
+        server_task task(SERVER_TASK_TYPE_COMPLETION);
+        task.id = rd.get_new_id();
+        rd.post_task(std::move(task));
+    };
+    auto stop_now = []() { return true; };
+
+    server_queue    queue_tasks;
+    server_response queue_results;
+
+    // task loop is not running, so no result will ever be sent
+    server_response_reader rd(queue_tasks, queue_results, 1);
+    post_completion(rd);
+    queue_results.terminate();
+    t.assert_true("waiting reader gets an error", is_unavailable(rd.next(stop_now)));
+
+    server_response_reader rd_late(queue_tasks, queue_results, 1);
+    post_completion(rd_late);
+    t.assert_true("reader added later gets an error", is_unavailable(rd_late.next(stop_now)));
+}
+
+//
 // server_decision_escape_special_tokens
 //
 
@@ -742,6 +773,40 @@ static void test_decision_ocr_jev_validation(testing & t) {
     reject_state("two images, three given", files_of(3), "this model needs exactly 2 images");
 }
 
+// server_decision_context::parse_state: "images" and "audio" are aliases of "files"
+//
+
+static void test_decision_media_fields(testing & t) {
+    server_decision_context ctx;
+    ctx.type = COMMON_DECISION_TYPE_CLEF_OMNI;
+
+    // only base64-decoded, the media itself is not parsed here
+    const std::string image = "data:image/png;base64,AAAA";
+    const std::string audio = "data:audio/wav;base64,AQID";
+
+    std::vector<raw_buffer> files;
+    ctx.parse_state({{"state", "x"}, {"audio", json::array({audio})}}, files);
+    t.assert_equal("audio is read", (size_t) 1, files.size());
+    t.assert_true("audio content", files[0] == raw_buffer({1, 2, 3}));
+
+    files.clear();
+    ctx.parse_state({{"state", "x"}, {"files", json::array({image})}, {"images", json::array({image})}, {"audio", json::array({audio})}}, files);
+    t.assert_equal("all fields are read", (size_t) 3, files.size());
+    t.assert_true("audio after files and images", files[2] == raw_buffer({1, 2, 3}));
+
+    files.clear();
+    ctx.parse_state({{"state", "x"}, {"audio", nullptr}}, files);
+    t.assert_true("null audio", files.empty());
+
+    std::string error;
+    try {
+        ctx.parse_state({{"state", "x"}, {"audio", audio}}, files);
+    } catch (const std::invalid_argument & e) {
+        error = e.what();
+    }
+    t.assert_true("audio must be an array: " + error, error.find("\"audio\" must be an array") != std::string::npos);
+}
+
 // server_decision_context: the recursive functions stop at RECURSIVE_LIMIT
 //
 
@@ -765,6 +830,90 @@ static void test_decision_depth(testing & t) {
         const std::string error = prepare(1000);
         t.assert_true("rejected as nested: " + error, error.find("nested more than 128 levels deep") != std::string::npos);
     });
+}
+
+//
+// server_decision_context: the joint head reads media grouped by kind (images, then audio, then video)
+//
+
+static std::vector<uint8_t> make_wav_16khz(size_t n_samples) {
+    std::vector<uint8_t> b(44 + 2 * n_samples, 0);
+    const auto put32 = [&](size_t o, uint32_t v) { b[o] = v; b[o + 1] = v >> 8; b[o + 2] = v >> 16; b[o + 3] = v >> 24; };
+    const auto put16 = [&](size_t o, uint16_t v) { b[o] = v; b[o + 1] = v >> 8; };
+    memcpy(b.data(),      "RIFF", 4);
+    put32(4,  36 + (uint32_t) (2 * n_samples));
+    memcpy(b.data() +  8, "WAVEfmt ", 8);
+    put32(16, 16);             // fmt chunk size
+    put16(20, 1);              // PCM
+    put16(22, 1);              // channels
+    put32(24, 16000);          // sample rate
+    put32(28, 16000 * 2);      // byte rate
+    put16(32, 2);              // block align
+    put16(34, 16);             // bits per sample
+    memcpy(b.data() + 36, "data", 4);
+    put32(40, (uint32_t) (2 * n_samples));
+    return b;
+}
+
+static void test_decision_media_order(testing & t) {
+    const mtmd_helper_init_opt opt = mtmd_helper_init_opt_default();
+
+    const std::vector<uint8_t> png = { // a 1x1 grayscale PNG
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+        0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x00, 0x00, 0x00, 0x00, 0x3a, 0x7e, 0x9b,
+        0x55, 0x00, 0x00, 0x00, 0x0a, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0x60, 0x00, 0x00, 0x00,
+        0x02, 0x00, 0x01, 0x48, 0xaf, 0xa4, 0x71, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae,
+        0x42, 0x60, 0x82,
+    };
+    const raw_buffer image   = png;
+    const raw_buffer audio_a = make_wav_16khz(16);
+    const raw_buffer audio_b = make_wav_16khz(32);
+
+    // the detector recognizes the buffers, so the test exercises the real grouping
+    mtmd_helper_media_meta meta;
+    t.assert_true("image detected", mtmd_helper_get_media_meta(image.data(),   image.size(),   opt, &meta) == 0 && meta.type == MTMD_HELPER_MEDIA_TYPE_IMAGE);
+    t.assert_true("audio detected", mtmd_helper_get_media_meta(audio_a.data(), audio_a.size(), opt, &meta) == 0 && meta.type == MTMD_HELPER_MEDIA_TYPE_AUDIO);
+
+    // images come first even when the request lists audio first
+    const std::vector<raw_buffer> grouped = decision_order_media({audio_a, image}, opt);
+    t.assert_equal("count", (size_t) 2, grouped.size());
+    t.assert_true("image first", grouped[0] == image);
+    t.assert_true("audio last",  grouped[1] == audio_a);
+
+    // the order within a kind is kept
+    const std::vector<raw_buffer> stable = decision_order_media({audio_b, image, audio_a}, opt);
+    t.assert_equal("stable count", (size_t) 3, stable.size());
+    t.assert_true("stable image first", stable[0] == image);
+    t.assert_true("stable audio order", stable[1] == audio_b && stable[2] == audio_a);
+
+    // a decoder that reads any buffer as a video, the built-in one needs ffmpeg
+    static int decoder_state = 0;
+    mtmd_helper_video_decoder decoder = {};
+    decoder.open = [](void *, const char *, const unsigned char *, size_t, mtmd_helper_video_stream_info * info) -> void * {
+        *info = {16, 16, 2.0f, 4, 2.0f};
+        return &decoder_state;
+    };
+    decoder.read_frame = [](void *, unsigned char *, uint32_t, uint32_t) { return false; };
+    decoder.close      = [](void *) {};
+
+    mtmd_helper_init_opt opt_video = opt;
+    opt_video.video_params.decoder = &decoder;
+
+    const raw_buffer video = {'v', 'i', 'd', 'e', 'o'};
+    t.assert_true("video detected", mtmd_helper_get_media_meta(video.data(), video.size(), opt_video, &meta) == 0 && meta.type == MTMD_HELPER_MEDIA_TYPE_VIDEO);
+
+    const std::vector<raw_buffer> with_video = decision_order_media({video, audio_a, image}, opt_video);
+    t.assert_true("video last", with_video.size() == 3 && with_video[0] == image && with_video[1] == audio_a && with_video[2] == video);
+
+    // cloudflare-clef-omni
+    std::string error;
+    try {
+        decision_order_media({image, video}, opt_video, false);
+    } catch (const std::invalid_argument & e) {
+        error = e.what();
+    }
+    t.assert_true("video rejected: " + error, error.find("video input is not supported") != std::string::npos);
+    t.assert_equal("no video, nothing rejected", (size_t) 2, decision_order_media({audio_a, image}, opt_video, false).size());
 }
 
 // DRY sequence breakers
@@ -956,11 +1105,14 @@ int main(int argc, char ** argv) {
     t.test("lora_helpers",  test_lora_helpers);
     t.test("server_prompt_reuse", test_server_prompt_reuse);
     t.test("server_pipe",   test_server_pipe);
+    t.test("server_response_terminate", test_server_response_terminate);
     t.test("decision_escape", test_decision_escape);
     t.test("rerank_template", test_rerank_template);
     t.test("decision_class_scores", test_decision_class_scores);
     t.test("decision_ocr_jev_validation", test_decision_ocr_jev_validation);
+    t.test("decision_media_fields", test_decision_media_fields);
     t.test("decision_depth",  test_decision_depth);
+    t.test("decision_media_order", test_decision_media_order);
     t.test("glob_match",      test_glob_match);
     t.test("dry_sequence_breakers", test_dry_sequence_breakers);
     t.test("stop_strings",    test_stop_strings);

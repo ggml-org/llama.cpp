@@ -61,7 +61,7 @@ function promptText(container: Element): string {
 }
 
 function hasCursor(container: Element): boolean {
-	return container.querySelector('.exec-cursor') !== null;
+	return container.querySelector('.shell-cursor') !== null;
 }
 
 describe('exec_shell_command streaming title', () => {
