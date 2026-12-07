@@ -1,8 +1,6 @@
 #include "ggml-vulkan-common.h"
 
 #if !defined(_WIN32)
-#include <fcntl.h>
-#include <unistd.h>
 #if defined(__linux__)
 #include <pthread.h>
 #endif
@@ -31,25 +29,11 @@ static bool ggml_vk_comm_needs_f32(const ggml_tensor * t, int depth = 0) {
     }
 }
 
-// host_bridge: device i signals done[i], a host thread signals go[i] once all peers of i are done
-// sync_fd: a host thread exchanges SYNC_FD semaphores between peers, the wait resolves in the kernel
-enum class vk_comm_sync {
-    host_bridge,
-    sync_fd,
-};
-
 struct vk_comm_device {
     ggml_backend_t                     backend  = nullptr;
     ggml_backend_vk_context *          ctx      = nullptr;
     void *                             host_ptr = nullptr;
     std::vector<ggml_backend_buffer_t> host_buf; // this device's partial as seen by each peer
-
-    struct {
-        PFN_vkGetSemaphoreFdKHR    get_fd    = nullptr;
-        PFN_vkImportSemaphoreFdKHR import_fd = nullptr;
-        vk::Semaphore              sem;
-        std::vector<vk::Semaphore> imp;      // [peer], pooled, reused only after ggml_vk_graph_cleanup
-    } sfd;
 
     struct {
         vk::Semaphore done;
@@ -59,7 +43,6 @@ struct vk_comm_device {
 
 struct ggml_backend_vk_comm_context {
     std::vector<vk_comm_device> devs;
-    vk_comm_sync                mode     = vk_comm_sync::host_bridge;
     size_t                      align    = 4096;
     size_t                      cap      = 0;
     uint64_t                    round    = 0;
@@ -71,7 +54,6 @@ struct ggml_backend_vk_comm_context {
     std::vector<std::thread>    threads;
     std::chrono::nanoseconds    spin{ 200'000 };
     std::atomic<uint64_t>       submitted{ 0 };
-    std::atomic<uint64_t>       imported{ 0 };
     std::atomic<size_t>         sleeping{ 0 };
     std::atomic<bool>           stop{ false };
     std::mutex                  mutex;
@@ -379,138 +361,6 @@ static void ggml_vk_comm_bridge_wait(ggml_backend_vk_comm_context * comm, size_t
     ggml_vk_comm_barrier_from_host(c);
 }
 
-static bool ggml_vk_comm_sfd_supported(vk_comm_device & d) {
-    const vk_device & dev = d.ctx->device;
-    const bool mesa = dev->driver_id == vk::DriverId::eMesaRadv ||
-                      dev->driver_id == vk::DriverId::eIntelOpenSourceMESA ||
-                      dev->driver_id == vk::DriverId::eMesaNvk;
-    if (!mesa || !dev->external_semaphore) {
-        return false;
-    }
-    d.sfd.get_fd    = (PFN_vkGetSemaphoreFdKHR)    dev->device.getProcAddr("vkGetSemaphoreFdKHR");
-    d.sfd.import_fd = (PFN_vkImportSemaphoreFdKHR) dev->device.getProcAddr("vkImportSemaphoreFdKHR");
-    if (!d.sfd.get_fd || !d.sfd.import_fd) {
-        return false;
-    }
-    vk::PhysicalDeviceExternalSemaphoreInfo esi{ vk::ExternalSemaphoreHandleTypeFlagBits::eSyncFd };
-    vk::ExternalSemaphoreProperties esp = dev->physical_device.getExternalSemaphoreProperties(esi);
-    const vk::ExternalSemaphoreFeatureFlags need =
-        vk::ExternalSemaphoreFeatureFlagBits::eExportable | vk::ExternalSemaphoreFeatureFlagBits::eImportable;
-    return (esp.externalSemaphoreFeatures & need) == need &&
-           (esp.compatibleHandleTypes & vk::ExternalSemaphoreHandleTypeFlagBits::eSyncFd);
-}
-
-// Mesa moves a queue to its submit thread on the first wait-before-signal, taking the CS ioctls off this thread
-static void ggml_vk_comm_sfd_enable_submit_thread(const vk_device & dev) {
-    vk::SemaphoreTypeCreateInfo stci{ vk::SemaphoreType::eTimeline, 0 };
-    vk::SemaphoreCreateInfo     sci{};
-    sci.pNext = &stci;
-    const vk::Semaphore sem   = dev->device.createSemaphore(sci);
-    const vk::Fence     fence = dev->device.createFence({});
-    const uint64_t      one   = 1;
-    vk::TimelineSemaphoreSubmitInfo tsi{ 1, &one, 0, nullptr };
-    const vk::PipelineStageFlags stage = vk::PipelineStageFlagBits::eAllCommands;
-    vk::SubmitInfo si{ 1, &sem, &stage, 0, nullptr, 0, nullptr };
-    si.setPNext(&tsi);
-    dev->compute_queue->handle->submit(si, fence);
-    dev->device.signalSemaphore({ sem, 1 });
-    VK_CHECK(dev->device.waitForFences({ fence }, true, UINT64_MAX), "ggml_vk_comm_sfd_enable_submit_thread", dev);
-    dev->device.destroyFence(fence);
-    dev->device.destroySemaphore(sem);
-}
-
-// Requires a submitted signal on sem; the export resets it.
-static int ggml_vk_comm_sfd_export(vk_comm_device & d) {
-    int fd = -1;
-    VkSemaphoreGetFdInfoKHR gi{};
-    gi.sType      = VK_STRUCTURE_TYPE_SEMAPHORE_GET_FD_INFO_KHR;
-    gi.semaphore  = static_cast<VkSemaphore>(d.sfd.sem);
-    gi.handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
-    const VkResult result = d.sfd.get_fd((VkDevice) d.ctx->device->device, &gi, &fd);
-    if (result != VK_SUCCESS) {
-        GGML_ABORT("ggml_vulkan: vkGetSemaphoreFdKHR failed: %d", (int) result);
-    }
-    return fd;
-}
-
-// fd -1 imports an already signalled payload
-static void ggml_vk_comm_sfd_import(vk_comm_device & d, vk::Semaphore sem, int fd) {
-    VkImportSemaphoreFdInfoKHR isi{};
-    isi.sType      = VK_STRUCTURE_TYPE_IMPORT_SEMAPHORE_FD_INFO_KHR;
-    isi.semaphore  = static_cast<VkSemaphore>(sem);
-    isi.flags      = VK_SEMAPHORE_IMPORT_TEMPORARY_BIT;
-    isi.handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
-    isi.fd         = fd;
-    const VkResult result = d.sfd.import_fd((VkDevice) d.ctx->device->device, &isi);
-    if (result != VK_SUCCESS) {
-        GGML_ABORT("ggml_vulkan: vkImportSemaphoreFdKHR failed: %d", (int) result);
-    }
-}
-
-static void ggml_vk_comm_sfd_exchange(ggml_backend_vk_comm_context * comm, uint64_t r) {
-    const size_t n = comm->devs.size();
-    for (size_t j = 0; j < n; j++) {
-        const int    fd   = ggml_vk_comm_sfd_export(comm->devs[j]);
-        const size_t last = j == n - 1 ? n - 2 : n - 1;
-        for (size_t i = 0; i < n; i++) {
-            if (i == j) {
-                continue;
-            }
-            const int imp_fd = fd < 0 || i == last ? fd : fcntl(fd, F_DUPFD_CLOEXEC, 0);
-            GGML_ASSERT(imp_fd >= 0 || fd < 0);
-            ggml_vk_comm_sfd_import(comm->devs[i], comm->devs[i].sfd.imp[j], imp_fd);
-        }
-    }
-    comm->imported.store(r, std::memory_order_release);
-}
-
-static void ggml_vk_comm_sfd_thread(ggml_backend_vk_comm_context * comm) {
-#if defined(__linux__)
-    pthread_setname_np(pthread_self(), "ggml-vk-comm");
-#endif
-    for (uint64_t r = 1; ggml_vk_comm_wait_submitted(comm, r); r++) {
-        ggml_vk_comm_sfd_exchange(comm, r);
-    }
-}
-
-static void ggml_vk_comm_sfd_init(ggml_backend_vk_comm_context * comm) {
-    vk::ExportSemaphoreCreateInfo esci{ vk::ExternalSemaphoreHandleTypeFlagBits::eSyncFd };
-    vk::SemaphoreCreateInfo       sci{};
-    sci.pNext = &esci;
-    for (vk_comm_device & d : comm->devs) {
-        d.sfd.sem = d.ctx->device->device.createSemaphore(sci);
-        d.sfd.imp.assign(comm->devs.size(), {});
-        ggml_vk_comm_sfd_enable_submit_thread(d.ctx->device);
-    }
-    comm->threads.emplace_back(ggml_vk_comm_sfd_thread, comm);
-}
-
-static void ggml_vk_comm_sfd_free(vk_comm_device & d) {
-    if (d.sfd.sem) {
-        d.ctx->device->device.destroySemaphore(d.sfd.sem);
-    }
-}
-
-static void ggml_vk_comm_sfd_signal(ggml_backend_vk_comm_context * comm, size_t i, vk_context & c) {
-    vk_comm_device & d = comm->devs[i];
-    ggml_vk_comm_barrier_to_host(c);
-    ggml_vk_comm_submit(d.ctx, c, d.sfd.sem, 0);
-    for (size_t j = 0; j < comm->devs.size(); j++) {
-        d.sfd.imp[j] = j == i ? vk::Semaphore{} : ggml_vk_create_binary_semaphore(d.ctx);
-    }
-}
-
-static void ggml_vk_comm_sfd_wait(ggml_backend_vk_comm_context * comm, size_t i, vk_context & c, uint64_t round) {
-    for (size_t j = 0; j < comm->devs.size(); j++) {
-        if (j != i) {
-            c->s->wait_semaphores.push_back({ comm->devs[i].sfd.imp[j], 0 });
-        }
-    }
-    c->s->ready       = &comm->imported;
-    c->s->ready_value = round;
-    ggml_vk_comm_barrier_from_host(c);
-}
-
 void ggml_backend_vk_comm_free(void * comm_ctx) {
     ggml_backend_vk_comm_context * comm = static_cast<ggml_backend_vk_comm_context *>(comm_ctx);
     // pending reductions need the thread
@@ -528,7 +378,6 @@ void ggml_backend_vk_comm_free(void * comm_ctx) {
         }
     }
     for (vk_comm_device & d : comm->devs) {
-        ggml_vk_comm_sfd_free(d);
         ggml_vk_comm_bridge_free(d);
     }
     ggml_vk_comm_free_buffers(comm);
@@ -575,10 +424,6 @@ void * ggml_backend_vk_comm_init(ggml_backend_t * backends, size_t n_backends) {
         }
     }
 
-    if (!comm->private_staging && std::all_of(comm->devs.begin(), comm->devs.end(), ggml_vk_comm_sfd_supported)) {
-        comm->mode = vk_comm_sync::sync_fd;
-    }
-
     if (const char * spin = getenv("GGML_VK_ALLREDUCE_SPIN_US")) {
         comm->spin = std::chrono::microseconds(std::max(0, atoi(spin)));
     }
@@ -587,11 +432,7 @@ void * ggml_backend_vk_comm_init(ggml_backend_t * backends, size_t n_backends) {
     comm->slot = ggml_new_tensor_1d(comm->tctx, GGML_TYPE_F32, 1);
 
     try {
-        if (comm->mode == vk_comm_sync::sync_fd) {
-            ggml_vk_comm_sfd_init(comm);
-        } else {
-            ggml_vk_comm_bridge_init(comm);
-        }
+        ggml_vk_comm_bridge_init(comm);
     } catch (const std::exception & e) {
         GGML_LOG_WARN("ggml_vulkan: all-reduce synchronization setup failed: %s, using generic all-reduce\n", e.what());
         ggml_backend_vk_comm_free(comm);
@@ -663,11 +504,7 @@ bool ggml_backend_vk_comm_allreduce_tensor(void * comm_ctx, ggml_tensor ** tenso
             ggml_vk_comm_set_slot(comm->slot, t, wire, d.host_buf[i], slot_offs);
             ggml_vk_cpy(ctx, c, t, comm->slot);
         }
-        if (comm->mode == vk_comm_sync::sync_fd) {
-            ggml_vk_comm_sfd_signal(comm, i, c);
-        } else {
-            ggml_vk_comm_bridge_signal(comm, i, c, round);
-        }
+        ggml_vk_comm_bridge_signal(comm, i, c, round);
     }
     ggml_vk_comm_notify_submitted(comm, round);
 
@@ -675,11 +512,7 @@ bool ggml_backend_vk_comm_allreduce_tensor(void * comm_ctx, ggml_tensor ** tenso
         ggml_backend_vk_context * ctx = comm->devs[i].ctx;
         vk_context c = ggml_vk_get_compute_ctx(ctx);
         ctx->do_add_rms_partials = false;
-        if (comm->mode == vk_comm_sync::sync_fd) {
-            ggml_vk_comm_sfd_wait(comm, i, c, round);
-        } else {
-            ggml_vk_comm_bridge_wait(comm, i, c, round);
-        }
+        ggml_vk_comm_bridge_wait(comm, i, c, round);
         ggml_vk_sync_buffers(ctx, c);
         for (size_t j = 0; j < n; j++) {
             if (j == i) {
