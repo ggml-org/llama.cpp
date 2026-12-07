@@ -1355,8 +1355,7 @@ void server_decision_context::fill_task_nemotron(const json & state, const serve
     }
     const json payload{{"state", state}, {"question", question.instructions}, {"options", options}};
     auto content = decision_py_dumps(payload, -1, ", ", ": ", false);
-    // Transformers strips these markers from user input before it marks literal control tokens.
-    // https://github.com/huggingface/transformers/blob/eeee11099135592f1d03c2871fbd3d8132e5a4d7/src/transformers/utils/chat_template_utils.py#L488-L491
+    // Transformers removes its private marking characters from user input.
     constexpr const char * control_token_start = "\xF3\xB0\x80\x80"; // U+F0000
     constexpr const char * control_token_end   = "\xF3\xB0\x80\x81"; // U+F0001
     string_replace_all(content, control_token_start, "");
