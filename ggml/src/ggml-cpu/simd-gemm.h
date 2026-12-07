@@ -4,7 +4,7 @@
 
 #include "simd-mappings.h"
 
-// TODO: add support for sizeless vector types
+// TODO: add support for RVV sizeless vector types
 #if defined(GGML_SIMD) && !defined(__ARM_FEATURE_SVE) && !defined(__riscv_v)
 
 // TODO: untested on avx512
@@ -246,9 +246,7 @@ static void simd_gemm(
 
 #elif defined(GGML_SIMD) && defined(__ARM_FEATURE_SVE)
 
-// SVE sizeless-vector GEMM microkernels: C[M x N] += A[M x K] * B[K x N]
-// Uses explicit register variables (sizeless svfloat32_t cannot be placed in C arrays)
-// and works across any SVE vector length (128/256/512-bit).
+// svfloat32_t is sizeless and cannot be put in arrays, so the kernels use named accumulators; works for any SVE vector length
 static inline void sve_simd_gemm_ukernel_4x4(
     float       * GGML_RESTRICT C,
     const float * GGML_RESTRICT A,
