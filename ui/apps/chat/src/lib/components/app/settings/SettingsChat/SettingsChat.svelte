@@ -338,18 +338,20 @@
 </script>
 
 <div in:fade={{ duration: FADE_MS }} class="mx-auto flex size-full flex-col">
-	<div class="flex flex-1 flex-col md:flex-row md:gap-4">
-		<!-- the menu and the search for settings come with the advanced switch: with only
-		     General on offer, all of it is already in view, so there is nothing to search -->
-		{#if showMenu}
-			<!-- the dialog widens first and the menu's space waits empty at its left; the menu
-			     then fades in, and leaves quickly on the way back. The wrapper holds the menu's
-			     column so the transition has a box of its own, and the menu keeps its sticky
-			     place within it -->
+	<div class="flex flex-1 flex-col md:flex-row md:justify-center">
+		<!-- the menu column's space travels with the dialog's width, in step with it, so the
+		     settings column - one measure in both modes - never reflows between them; the menu
+		     itself fades in a beat later and leaves quickly, and stays out of the tab order
+		     while gone. overflow-clip, not overflow-hidden: the menu keeps its sticky place -->
+		<div
+			class="hidden shrink-0 overflow-clip pr-4 transition-[width] duration-300 ease-out md:block {showMenu
+				? 'w-68'
+				: 'w-0'}"
+		>
 			<div
-				in:fade={{ delay: 150, duration: 250 }}
-				out:fade={{ duration: 150 }}
-				class="hidden w-64 md:block"
+				class="h-full w-64 transition-[opacity,visibility] duration-150 ease-out {showMenu
+					? 'delay-150 opacity-100 duration-200'
+					: 'invisible opacity-0'}"
 			>
 				<SettingsChatDesktopSidebar
 					isActive={(section) => !form.isSearching && section.slug === activeSection?.slug}
@@ -361,7 +363,11 @@
 					{/snippet}
 				</SettingsChatDesktopSidebar>
 			</div>
+		</div>
 
+		<!-- the menu and the search for settings come with the advanced switch: with only
+		     General on offer, all of it is already in view, so there is nothing to search -->
+		{#if showMenu}
 			<div class="px-4 pb-2 md:hidden">
 				{@render search()}
 			</div>
@@ -375,13 +381,14 @@
 			/>
 		{/if}
 
-		<!-- the column keeps the header's left edge and runs to the dialog's right padding, the
-		     close's own edge: the dialog's max width is the cap, not the column's -->
-		<!-- the column starts at the dialog's padding, so the title in it sits on the close's line,
-		     as a dialog header's title would, and keeps one measure in both modes: the dialog
-		     narrows to it when the menu is off, so the fields fill it to the padding there, and
-		     centre it beside the menu when the menu is on -->
-		<div bind:this={contentEl} class="mx-auto min-w-0 max-w-2xl flex-1 px-4 md:px-0">
+		<!-- the column keeps the header's left edge and one measure in both modes, so its width
+		     and height hold still while the dialog travels between them: the dialog narrows to
+		     the measure when the menu is off, and centres it beside the menu when the menu is
+		     on -->
+		<div
+			bind:this={contentEl}
+			class="mx-auto min-w-0 w-full max-w-2xl px-4 md:mx-0 md:w-168 md:max-w-none md:shrink-0 md:px-0"
+		>
 			<!-- with General alone the header carries only the close, so the title lives here and
 			     scrolls along with the content -->
 			{#if !showMenu}
