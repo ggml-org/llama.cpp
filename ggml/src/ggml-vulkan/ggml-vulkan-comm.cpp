@@ -298,14 +298,6 @@ static void ggml_vk_comm_relay_thread(ggml_backend_vk_comm_context * comm, size_
                 std::memcpy(static_cast<char *>(recv->dev_buffer->ptr) + offset,
                             static_cast<const char *>(send->dev_buffer->ptr) + offset, size);
             }
-            // memcpy can use non-temporal stores.
-#if defined(__x86_64__)
-            __builtin_ia32_sfence();
-#elif defined(__i386__)
-            if (__builtin_cpu_supports("sse")) {
-                __asm__ volatile("sfence" ::: "memory");
-            }
-#endif
             target.ctx->device->device.signalSemaphore({ target.bridge.go, r });
         }
     } catch (const vk::SystemError & e) {
