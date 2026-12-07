@@ -3651,7 +3651,12 @@ size_t ggml_metal_op_flash_attn_ext_extra_kv_f16(const ggml_tensor * op) {
         return 0;
     }
 
-    // note: always reserve the temp buffer for quantized KV to avoid graph reallocations
+    // the sparse path dequantizes the KV inline for all batch sizes
+    if (ggml_metal_op_flash_attn_ext_n_kv_max_sparse(op) != 0) {
+        return 0;
+    }
+
+    // note: always reserve the temp buffer for quantized KV on the dense path to avoid graph reallocations
 
     GGML_TENSOR_LOCALS( int32_t, ne2, op->src[2], ne);
 
