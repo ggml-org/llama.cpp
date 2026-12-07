@@ -669,6 +669,7 @@ enum llm_tensor {
     LLM_TENSOR_SSM_F_B,             // kimi: forget gate projection B
     LLM_TENSOR_SSM_BETA,            // kimi: beta mixing coefficient and qwen3.5
     LLM_TENSOR_SSM_RDA,             // raon1_mini: write gate offset
+    LLM_TENSOR_FFN_EFFORT_STEER,    // raon1_mini: reasoning-effort steering vector (loaded, unused)
     LLM_TENSOR_SSM_G_A,             // kimi: output gate projection A
     LLM_TENSOR_SSM_G_B,             // kimi: output gate projection B
     LLM_TENSOR_SSM_G,               // kimi-k3: full-rank KDA gate

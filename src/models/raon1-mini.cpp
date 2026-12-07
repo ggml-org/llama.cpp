@@ -86,8 +86,15 @@ void llama_model_raon1_mini::load_arch_tensors(llama_model_loader &) {
     output_norm = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM, "weight"), {n_embd}, 0);
     output      = create_tensor(tn(LLM_TENSOR_OUTPUT,      "weight"), {n_embd, n_vocab}, 0);
 
+    int n_effort_steer = 0;
+
     for (int i = 0; i < n_layer; ++i) {
         auto & layer = layers[i];
+
+        // KRAFTON's published GGUFs carry reasoning-effort steering vectors on a few layers;
+        // load them if present but leave the graph unsteered (= "max effort")
+        layer.ffn_effort_steer = create_tensor(tn(LLM_TENSOR_FFN_EFFORT_STEER, "weight", i), {n_embd}, TENSOR_NOT_REQUIRED);
+        n_effort_steer += layer.ffn_effort_steer != nullptr;
 
         layer.attn_norm = create_tensor(tn(LLM_TENSOR_ATTN_NORM, "weight", i), {n_embd}, 0);
         layer.ffn_norm  = create_tensor(tn(LLM_TENSOR_FFN_NORM,  "weight", i), {n_embd}, 0);
@@ -163,6 +170,10 @@ void llama_model_raon1_mini::load_arch_tensors(llama_model_loader &) {
                 layer.ffn_up_shexp   = create_tensor(tn(LLM_TENSOR_FFN_UP_SHEXP,   "weight", i), {n_embd, n_ff_shexp}, 0);
             }
         }
+    }
+
+    if (n_effort_steer > 0) {
+        LLAMA_LOG_INFO("raon1: %d effort-steering tensors present, ignored (max effort)\n", n_effort_steer);
     }
 }
 

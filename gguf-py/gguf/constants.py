@@ -921,6 +921,7 @@ class MODEL_TENSOR(IntEnum):
     SSM_F_B              = auto() # Kimi Linear
     SSM_BETA             = auto() # Kimi Linear qwen3.5
     SSM_RDA              = auto() # Raon-1 mini
+    FFN_EFFORT_STEER     = auto() # Raon-1 mini (optional, unused)
     SSM_G_A              = auto() # Kimi Linear
     SSM_G_B              = auto() # Kimi Linear
     CCA_CONV_GRP         = auto() # Zaya
@@ -1845,6 +1846,7 @@ TENSOR_NAMES: dict[MODEL_TENSOR, str] = {
     MODEL_TENSOR.SSM_F_B:                   "blk.{bid}.ssm_f_b",              # Kimi Linear
     MODEL_TENSOR.SSM_BETA:                  "blk.{bid}.ssm_beta",             # Kimi Linear qwen3.5
     MODEL_TENSOR.SSM_RDA:                   "blk.{bid}.ssm_rda",              # Raon-1 mini
+    MODEL_TENSOR.FFN_EFFORT_STEER:          "blk.{bid}.ffn_effort_steer",     # Raon-1 mini (optional, unused)
     MODEL_TENSOR.SSM_G_A:                   "blk.{bid}.ssm_g_a",              # Kimi Linear
     MODEL_TENSOR.SSM_G_B:                   "blk.{bid}.ssm_g_b",              # Kimi Linear
     MODEL_TENSOR.CCA_CONV_GRP:              "blk.{bid}.cca_conv_grp",         # Zaya
@@ -6521,6 +6523,7 @@ MODEL_TENSORS: dict[MODEL_ARCH, list[MODEL_TENSOR]] = {
         MODEL_TENSOR.SSM_F_B,
         MODEL_TENSOR.SSM_BETA,
         MODEL_TENSOR.SSM_RDA,
+        MODEL_TENSOR.FFN_EFFORT_STEER,
         MODEL_TENSOR.SSM_A,
         MODEL_TENSOR.SSM_G,
         MODEL_TENSOR.SSM_DT,

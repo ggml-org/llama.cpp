@@ -645,6 +645,7 @@ struct llama_layer {
     struct ggml_tensor * ssm_f_b    = nullptr;
     struct ggml_tensor * ssm_beta   = nullptr;
     struct ggml_tensor * ssm_rda    = nullptr;
+    struct ggml_tensor * ffn_effort_steer = nullptr; // raon1_mini: loaded if present, not used by the graph
     struct ggml_tensor * ssm_g_a    = nullptr;
     struct ggml_tensor * ssm_g_b    = nullptr;
     struct ggml_tensor * ssm_o_norm = nullptr;
