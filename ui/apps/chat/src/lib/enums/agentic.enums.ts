@@ -58,8 +58,11 @@ export enum HarnessEventType {
 }
 
 /** Fails to compile when `HarnessEventType` and `HarnessEvent`'s types drift apart. */
-export type HarnessEventTypeInSync = AssertSame<`${HarnessEventType}`, HarnessEvent['type']>;
-type AssertSame<A extends B, B extends A> = true;
+export type HarnessEventTypeInSync = AssertTrue<
+	IsSame<`${HarnessEventType}`, HarnessEvent['type']>
+>;
+type IsSame<A, B> = [A] extends [B] ? ([B] extends [A] ? true : false) : false;
+type AssertTrue<T extends true> = T;
 
 /**
  * Events of one streamed completion. The values mirror `InferenceEvent` of `@ggml-org/llama-harness`.

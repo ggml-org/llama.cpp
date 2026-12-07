@@ -1,10 +1,7 @@
+import { SSE_DATA_PREFIX, SSE_DONE_MARKER } from "./sse.js";
 import type { InferenceClient, InferenceEvent, PartialToolCall } from "./types.js";
 
 const CHAT_COMPLETIONS_PATH = "/v1/chat/completions";
-/** Field prefix of a server-sent event data line. */
-export const SSE_DATA_PREFIX = "data:";
-/** Data value that ends a chat completion stream. */
-export const SSE_DONE_MARKER = "[DONE]";
 
 export interface OpenAIClientOptions {
   /** Server root, e.g. `http://localhost:8080`. */
