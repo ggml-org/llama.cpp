@@ -32,7 +32,7 @@ describe('model picker drawer on a phone', () => {
 	beforeEach(async () => {
 		serverStore.role = ServerRole.ROUTER;
 		// the two models differ only by their quantization, so its badge tells them apart
-		settingsStore.updateConfig(SETTINGS_KEYS.SHOW_MODEL_QUANTIZATION, true);
+		settingsStore.updateConfig(SETTINGS_KEYS.SHOW_MODEL_BADGES_IN_SELECTOR, true);
 		// the picker mounts a fetch of its own: serve it the same two models, so
 		// the list it rebuilds does not clear the seeded one mid-test
 		vi.spyOn(ModelsService, 'list').mockResolvedValue({
@@ -47,8 +47,8 @@ describe('model picker drawer on a phone', () => {
 		modelsStore.models = [];
 		modelsStore.recentModelIds = [];
 		settingsStore.updateConfig(
-			SETTINGS_KEYS.SHOW_MODEL_QUANTIZATION,
-			SETTING_CONFIG_DEFAULT[SETTINGS_KEYS.SHOW_MODEL_QUANTIZATION]
+			SETTINGS_KEYS.SHOW_MODEL_BADGES_IN_SELECTOR,
+			SETTING_CONFIG_DEFAULT[SETTINGS_KEYS.SHOW_MODEL_BADGES_IN_SELECTOR]
 		);
 		vi.restoreAllMocks();
 		await page.viewport(DESKTOP.width, DESKTOP.height);

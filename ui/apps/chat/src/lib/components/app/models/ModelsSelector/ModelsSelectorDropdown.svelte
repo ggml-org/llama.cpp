@@ -143,6 +143,7 @@
 				class="min-w-0 overflow-hidden"
 				draftSidecars={showTriggerBadges ? selectedOption.draftSidecars : []}
 				hideOrgName={!showOrgName || isDefaultOrgModel(selectedOption.model)}
+				hideQuantization={!showTriggerBadges}
 				hideTags
 				modelId={selectedOption.model}
 			/>

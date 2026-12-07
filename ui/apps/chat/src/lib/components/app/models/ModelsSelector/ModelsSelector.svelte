@@ -87,8 +87,8 @@
 	);
 	let isOffline = $derived(!!serverStore.error);
 
-	// the button carries the model's name alone unless asked for more: the draft badges stay in
-	// the list, where there is room for them
+	// the button carries the model's name alone unless asked for more: quantization and draft
+	// badges as a pair, the list keeps them regardless
 	let showTriggerBadges = $derived(
 		(settingsStore.config[SETTINGS_KEYS.SHOW_MODEL_BADGES_IN_SELECTOR] ?? false) === true
 	);
@@ -288,6 +288,7 @@
 				class="min-w-0 overflow-hidden"
 				draftSidecars={showTriggerBadges ? selectedOption.draftSidecars : []}
 				hideOrgName={!showOrgName || isDefaultOrgModel(selectedOption.model)}
+				hideQuantization={!showTriggerBadges}
 				hideTags
 				modelId={selectedOption.model}
 			/>
@@ -437,6 +438,7 @@
 							class="{MODEL_TRIGGER_CONTENT_CLASS} min-w-0 overflow-hidden"
 							draftSidecars={showTriggerBadges ? selectedOption.draftSidecars : []}
 							hideOrgName={!showOrgName || isDefaultOrgModel(selectedOption.model)}
+							hideQuantization={!showTriggerBadges}
 							hideTags
 							modelId={selectedOption.model}
 						/>

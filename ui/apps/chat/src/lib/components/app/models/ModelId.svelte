@@ -66,9 +66,9 @@
 	let resolvedShowRaw = $derived(
 		showRaw ?? (settingsStore.config.showRawModelNames as boolean) ?? false
 	);
-	let resolvedHideQuantization = $derived(
-		hideQuantization ?? !settingsStore.config.showModelQuantization
-	);
+	// the quantization is opt-in per surface: the selector button asks for it together with the
+	// draft badges, and the rows render it themselves beside their names
+	let resolvedHideQuantization = $derived(hideQuantization ?? true);
 	// tags show by default, as the old Show model tags setting did; the selector's badges
 	// setting decides about the selector's rows
 	let resolvedHideTags = $derived(hideTags ?? false);

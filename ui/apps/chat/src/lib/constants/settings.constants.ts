@@ -357,14 +357,6 @@ export const SETTINGS_REGISTRY: SettingsSectionEntry[] = [
 			},
 			{
 				defaultValue: false,
-				help: 'Keep the quantization (e.g. Q8_0, Q4_K_M) on the model shown in the selector button. The models list and the models manager always show it.',
-				key: SETTINGS_KEYS.SHOW_MODEL_QUANTIZATION,
-				label: 'Show quantization in the models selector button',
-				lockedBy: SETTINGS_KEYS.SHOW_RAW_MODEL_NAMES,
-				type: SettingsFieldType.CHECKBOX
-			},
-			{
-				defaultValue: false,
 				help: 'Show the modality and capability icons (vision, audio, reasoning, tools) on the models selector rows.',
 				key: SETTINGS_KEYS.SHOW_MODEL_CAPABILITIES_IN_SELECTOR,
 				label: 'Show model modalities & capabilities in models selector',
@@ -372,9 +364,9 @@ export const SETTINGS_REGISTRY: SettingsSectionEntry[] = [
 			},
 			{
 				defaultValue: false,
-				help: 'Keep the draft badges (e.g. MTP) on the model shown in the selector button, beside the quantization its own setting keeps. Off leaves the drafts to the list.',
+				help: 'Keep the quantization and draft badges (e.g. Q8_0, MTP) on the model shown in the selector button, as a pair. Off keeps the button to the model name alone; the badges stay in the list.',
 				key: SETTINGS_KEYS.SHOW_MODEL_BADGES_IN_SELECTOR,
-				label: 'Show draft badges in the models selector button',
+				label: 'Show quantization and draft badges in the models selector button',
 				lockedBy: SETTINGS_KEYS.SHOW_RAW_MODEL_NAMES,
 				type: SettingsFieldType.CHECKBOX
 			},
