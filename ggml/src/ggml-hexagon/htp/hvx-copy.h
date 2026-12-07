@@ -219,18 +219,17 @@ static inline void hvx_copy_f16_f32_uu(uint8_t * restrict dst, const uint8_t * r
                                                                                     \
         if (nloe) {                                                                 \
             HVX_VectorPair p = Q6_Wqf32_vmpy_VhfVhf(Q6_Vh_vshuff_Vh(vsrc[i]), one); \
-                                                                                    \
-            HVX_Vector vd = Q6_V_lo_W(p);                                           \
+            HVX_Vector v_lo  = Q6_Vsf_equals_Vqf32(Q6_V_lo_W(p));                   \
+            HVX_Vector v_hi  = Q6_Vsf_equals_Vqf32(Q6_V_hi_W(p));                   \
             i = 2 * i;                                                              \
-                                                                                    \
             if (nloe >= 32) {                                                       \
-                vdst[i] = Q6_Vsf_equals_Vqf32(vd);                                  \
-                nloe -= 32; ++i; vd = Q6_V_hi_W(p);                                 \
-            }                                                                       \
-                                                                                    \
-            if (nloe) {                                                             \
-                vd = Q6_Vsf_equals_Vqf32(vd);                                       \
-                hvx_vec_store_u(&vdst[i], nloe * sizeof(float), vd);                \
+                vdst[i] = v_lo;                                                     \
+                nloe -= 32; ++i;                                                    \
+                if (nloe) {                                                         \
+                    hvx_vec_store_u(&vdst[i], nloe * sizeof(float), v_hi);          \
+                }                                                                   \
+            } else {                                                                \
+                hvx_vec_store_u(&vdst[i], nloe * sizeof(float), v_lo);              \
             }                                                                       \
         }                                                                           \
     } while(0)
