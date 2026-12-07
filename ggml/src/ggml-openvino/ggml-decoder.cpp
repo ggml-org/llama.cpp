@@ -2493,6 +2493,7 @@ bool GgmlOvDecoder::is_kvcache_4d(const ggml_tensor * cache) const {
         }
         return true;
     };
+    int n_reads = 0;
     for (int i = 0; i < m_cgraph->n_nodes; i++) {
         const auto * node = m_cgraph->nodes[i];
         bool uses_cache = false;
@@ -2510,11 +2511,14 @@ bool GgmlOvDecoder::is_kvcache_4d(const ggml_tensor * cache) const {
         if (node->op == GGML_OP_VIEW && node->src[0] == cache && node->view_offs == 0 &&
             node->ne[0] * node->ne[1] == cache->ne[0] && node->nb[2] == cache->nb[1] && node->ne[3] == 1 &&
             feeds_only_permutes(node)) {
+            n_reads++;
             continue;
         }
         return false;
     }
-    return true;
+    // A cache read by several layers (gemma-4 KV sharing) is not read in place in the 4-D layout, and the GPU plugin
+    // runs the attention of those layers on its reference SDPA (gemma-4 E4B 45x slower with `-fa on`).
+    return n_reads <= 1;
 }
 
 bool GgmlOvDecoder::is_kvcache_token_rows(const ggml_tensor * cache) const {
