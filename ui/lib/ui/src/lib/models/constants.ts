@@ -20,9 +20,9 @@ export const MODEL_QUANT_BADGE_CLASS =
 /** A model's name, unless a list asks for a lighter one (`nameClass`). */
 export const MODEL_NAME_WEIGHT_CLASS = 'font-medium';
 
-/** Emphasis model badge: draft sidecars and other markers that must stand out. */
+/** Emphasis model badge: draft sidecars and other markers that must stand out. The quantization's fill and text, with the semibold uppercase keeping the emphasis; the transparent border and the family's padding keep it level with the others. */
 export const MODEL_VARIANT_BADGE_CLASS =
-	'inline-flex w-fit shrink-0 items-center justify-center whitespace-nowrap rounded-md bg-primary px-1.5 py-0 text-caption-sm font-mono font-semibold uppercase tracking-wide text-primary-foreground';
+	'inline-flex w-fit shrink-0 items-center justify-center whitespace-nowrap rounded-md border border-transparent px-1 py-0 text-caption-sm font-mono font-semibold uppercase tracking-wide bg-foreground/15 dark:bg-foreground/10 text-foreground';
 
 /** Tag badge: free-form tags on a model id. */
 export const MODEL_TAG_BADGE_CLASS =
