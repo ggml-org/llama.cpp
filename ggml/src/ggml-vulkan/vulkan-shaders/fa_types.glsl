@@ -10,6 +10,7 @@ uint fa_block_elems(uint ty) {
     switch (ty) {
         case GGML_TYPE_F32:  return 4u;
         case GGML_TYPE_F16:  return 1u;
+        case GGML_TYPE_F8_E4M3: return 4u;
         case GGML_TYPE_Q4_0: return uint(QUANT_K_Q4_0);
         case GGML_TYPE_Q4_1: return uint(QUANT_K_Q4_1);
         case GGML_TYPE_Q5_0: return uint(QUANT_K_Q5_0);

@@ -1031,6 +1031,47 @@ float bf16_to_fp32(uint32_t u)
     return uintBitsToFloat(u << 16);
 }
 
+// OCP E4M3: 1 sign, 4 exponent (bias 7), 3 mantissa. No infinities; S.1111.111 is NaN.
+float e4m3_to_fp32(uint x) {
+    const uint e = (x >> 3) & 0xFu;
+    const uint m = x & 0x7u;
+    const uint normal = ((e + 120u) << 23) | (m << 20);
+    const uint subnormal = floatBitsToUint(float(m) * (1.0 / 512.0));
+    const uint magnitude = e == 0u ? subnormal : normal;
+    const uint bits = (x & 0x7Fu) == 0x7Fu ? 0x7FC00000u : magnitude;
+    return uintBitsToFloat(bits | ((x & 0x80u) << 24));
+}
+
+// Saturating f32 -> OCP e4m3 conversion, ties-to-even, matches ggml_fp32_to_f8_e4m3 in ggml-impl.h.
+uint8_t fp32_to_e4m3_bits(float x) {
+    const uint b = floatBitsToUint(x);
+    const uint sign = (b >> 24) & 0x80u;
+    const uint rest = b & 0x7FFFFFFFu;
+    if (rest >= 0x43E00000u) {
+        // |x| >= 448 or inf: saturate; NaN gets the canonical 0x7F
+        return uint8_t(rest > 0x7F800000u ? 0x7Fu : (sign | 0x7Eu));
+    }
+    if (rest < 0x3C800000u) {
+        // below the smallest normal: round(x * 512) into the subnormal man, 8 carries into the smallest normal
+        return uint8_t(sign | uint(roundEven(abs(x) * 512.0)));
+    }
+    uint man = (rest >> 20) & 0x7u;      // top 3 mantissa bits
+    const uint rem = rest & 0xFFFFFu;    // 20 dropped bits
+    uint e = (rest >> 23) - 120u;        // rebias: f32 bias 127 -> e4m3 bias 7
+    if (rem > 0x80000u || (rem == 0x80000u && (man & 1u) != 0u)) {
+        man += 1u;
+        if (man == 8u) {
+            man = 0u;
+            e += 1u;
+        }
+    }
+    if (e >= 15u && man >= 7u) {
+        // would encode NaN, saturate to 448
+        return uint8_t(sign | 0x7Eu);
+    }
+    return uint8_t(sign | (e << 3) | man);
+}
+
 vec4 bf16_to_fp32(uvec4 u)
 {
     return vec4(bf16_to_fp32(u.x), bf16_to_fp32(u.y), bf16_to_fp32(u.z), bf16_to_fp32(u.w));
@@ -1090,10 +1131,6 @@ vec4 e4m3_to_fp32(u8vec4 input_bits) {
     return uintBitsToFloat(bits | ((x & 0x80u) << 24));
 }
 #endif
-
-vec4 e4m3_to_fp32(uint32_t x) {
-    return e4m3_to_fp32(unpack8(x));
-}
 #endif
 
 float e8m0_to_fp32(uint8_t x) {
