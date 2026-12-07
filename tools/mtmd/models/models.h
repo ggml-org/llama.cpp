@@ -197,12 +197,20 @@ struct mtmd_graph_deepseekocr : mtmd_graph {
     mtmd_graph_deepseekocr(mtmd_subcontext * ctx, const mtmd_image_f32 & img) : mtmd_graph(ctx, img) {}
     ggml_cgraph * build() override;
     ggml_tensor * build_sam(ggml_tensor * inp); // build the SAM model
+    ggml_tensor * build_layout(ggml_tensor * cur, bool is_overview, int n_tiles_per_row, int n_rows_batch);
     bool support_batch() const override { return true; }
 };
 
 struct mtmd_graph_deepseekocr2 : mtmd_graph_deepseekocr {
     mtmd_graph_deepseekocr2(mtmd_subcontext * ctx, const mtmd_image_f32 & img) : mtmd_graph_deepseekocr(ctx, img) {}
     ggml_cgraph * build() override; // reuses build_sam() from base
+    bool support_batch() const override { return true; }
+};
+
+// SigLIP tower + 2x2 patch merge + MLP, then the DeepSeek-OCR token layout
+struct mtmd_graph_deepseekvl2 : mtmd_graph_deepseekocr {
+    mtmd_graph_deepseekvl2(mtmd_subcontext * ctx, const mtmd_image_f32 & img) : mtmd_graph_deepseekocr(ctx, img) {}
+    ggml_cgraph * build() override;
     bool support_batch() const override { return true; }
 };
 

@@ -1284,6 +1284,16 @@ struct mtmd_model_loader {
                                     && hparams.preproc_min_tiles <= hparams.preproc_max_tiles
                                     && hparams.preproc_max_tiles <= 256);
                      } break;
+                case PROJECTOR_TYPE_DEEPSEEKVL2:
+                    {
+                        hparams.n_merge = 2;
+                        hparams.image_resize_algo = RESIZE_ALGO_BICUBIC;
+                        hparams.image_pad_color = {127, 127, 127};
+                        get_u32(KEY_PROJ_SCALE_FACTOR, hparams.n_merge, false);
+                        if (hparams.image_res_candidates.empty()) {
+                            throw std::runtime_error(mtmd_format("%s: DeepSeek-VL2 requires image_grid_pinpoints\n", __func__));
+                        }
+                    } break;
                 case PROJECTOR_TYPE_HUNYUANVL:
                     {
                         hparams.n_merge = 2;
@@ -4014,6 +4024,15 @@ struct mtmd_model_loader {
                     model.resample_query_768  = get_tensor(mtmd_format(TN_RESMPL_QUERY, 768, "weight"), false);
                     model.resample_query_1024 = get_tensor(mtmd_format(TN_RESMPL_QUERY, 1024, "weight"), false);
                  } break;
+            case PROJECTOR_TYPE_DEEPSEEKVL2:
+                {
+                    model.mm_1_w         = get_tensor(mtmd_format(TN_LLAVA_PROJ, 1, "weight"));
+                    model.mm_1_b         = get_tensor(mtmd_format(TN_LLAVA_PROJ, 1, "bias"));
+                    model.mm_2_w         = get_tensor(mtmd_format(TN_LLAVA_PROJ, 2, "weight"));
+                    model.mm_2_b         = get_tensor(mtmd_format(TN_LLAVA_PROJ, 2, "bias"));
+                    model.image_newline  = get_tensor(TN_IMAGE_NEWLINE);
+                    model.view_seperator = get_tensor(TN_IMAGE_SEPERATOR);
+                } break;
             case PROJECTOR_TYPE_GEMMA4A:
                 {
                     for (int i = 0; i < 2; i++) {
@@ -4772,6 +4791,8 @@ int mtmd_model::n_output_tokens_x(const mtmd_image_f32 * img) const {
         case PROJECTOR_TYPE_DEEPSEEKOCR:
         case PROJECTOR_TYPE_DEEPSEEKOCR2:
             return (img->nx() / params.patch_size) / 4;
+        case PROJECTOR_TYPE_DEEPSEEKVL2:
+            return (img->nx() / params.patch_size + params.n_merge - 1) / params.n_merge;
         default:
             break;
     }
@@ -5078,6 +5099,17 @@ int mtmd_model::n_output_tokens(const mtmd_image_f32 * img) const {
                 int oh = (img->ny() / patch_size) / merge;
                 n_patches = (ow + 1) * oh;
             } break;
+        case PROJECTOR_TYPE_DEEPSEEKVL2:
+        {
+            // one tile = side x side merged tokens; the image is a global view or a row of tiles stacked on Y
+            const int side    = (img->nx() / patch_size + hparams.n_merge - 1) / hparams.n_merge;
+            const int n_tiles = img->ny() / img->nx();
+            if (img->add_viewsep) {
+                n_patches = side * (side + 1) + 1; // newline per row + view separator
+            } else {
+                n_patches = (side * n_tiles + 1) * side; // newline per row of the stitched tiles
+            }
+        } break;
         case PROJECTOR_TYPE_DEEPSEEKOCR2:
         {
             // 1024 global view -> 256 query tokens + 1 view separator = 257;
@@ -5332,6 +5364,8 @@ int mtmd_model::n_mmproj_embd() const {
         case PROJECTOR_TYPE_DEEPSEEKOCR:
         case PROJECTOR_TYPE_DEEPSEEKOCR2:
             return mm_fc_w->ne[1];
+        case PROJECTOR_TYPE_DEEPSEEKVL2:
+            return mm_2_w->ne[1];
         case PROJECTOR_TYPE_LFM2A:
             return position_embeddings->ne[0];
         case PROJECTOR_TYPE_D1OMNI_A:

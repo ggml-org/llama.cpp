@@ -107,6 +107,7 @@ add_library(mtmd
             models/voxtral-rt.cpp
             models/deepseekocr.cpp
             models/deepseekocr2.cpp
+            models/deepseekvl2.cpp
             models/mobilenetv5.cpp
             models/youtuvl.cpp
             models/yasa2.cpp
