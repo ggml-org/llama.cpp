@@ -12,6 +12,14 @@ import { SvelteMap } from 'svelte/reactivity';
 const SETTINGS_REVERT_WINDOW_MS = 10_000;
 /** How often the offers count down. */
 const REVERT_TICK_MS = 1000;
+/**
+ * Keys that offer no Revert: the advanced switch is the form's own door, and the theme shows
+ * its change at once, so it is changed back the way it was changed.
+ */
+const KEYS_WITHOUT_REVERT: readonly string[] = [
+	SETTINGS_KEYS.SHOW_ADVANCED_SETTINGS,
+	SETTINGS_KEYS.THEME
+];
 
 export interface SettingsRevertEntry {
 	/** The value the key held before the window's first commit. */
@@ -46,8 +54,7 @@ class SettingsRevertsStore {
 
 	/** Holds what a key stood before the window's first commit, for the window's length. */
 	record(key: string, previous: string | boolean | undefined): void {
-		// the advanced switch is the form's own door, not a change to offer back
-		if (key === SETTINGS_KEYS.SHOW_ADVANCED_SETTINGS) return;
+		if (KEYS_WITHOUT_REVERT.includes(key)) return;
 
 		const existing = this.#entries.get(key);
 

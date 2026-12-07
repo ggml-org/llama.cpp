@@ -23,6 +23,18 @@
 
 	const fieldDefaults = useSettingsFieldDefaults(() => localConfig);
 
+	// typed text is handed on once the field is left, as in the other fields, so the Revert puts
+	// back the text from before the edit rather than from before its last keystroke
+	function handleTextChange(event: Event & { currentTarget: HTMLTextAreaElement }) {
+		const input = event.currentTarget;
+		const key = input.name;
+
+		if (input.value === String(localConfig[key] ?? '')) return;
+
+		onConfigChange(key, input.value);
+		input.value = String(localConfig[key] ?? '');
+	}
+
 	function handleChoice(key: string, value: string) {
 		// a toggle group lets its pressed key be released; a setting keeps its value
 		if (!value) return;
@@ -80,18 +92,24 @@
 			</div>
 		{:else if field.type === SettingsFieldType.TEXTAREA}
 			<div class="grid gap-2">
-				<div class="grid gap-1.5">
-					<Label class="text-label" for={field.key}>{field.label}</Label>
+				<div class="flex items-start justify-between gap-4">
+					<div class="grid gap-1.5">
+						<Label class="text-label" for={field.key}>{field.label}</Label>
 
-					{#if field.help}
-						<p class="text-caption text-muted-foreground">{field.help}</p>
-					{/if}
+						{#if field.help}
+							<p class="text-caption text-muted-foreground">{field.help}</p>
+						{/if}
+					</div>
+
+					<SettingsFieldRevert fieldKey={field.key} />
 				</div>
 
 				<Textarea
 					class="min-h-24 w-full"
 					id={field.key}
-					oninput={(event) => onConfigChange(field.key, event.currentTarget.value)}
+					name={field.key}
+					onblur={handleTextChange}
+					onchange={handleTextChange}
 					placeholder={field.placeholder ?? ''}
 					value={String(localConfig[field.key] ?? '')}
 				/>

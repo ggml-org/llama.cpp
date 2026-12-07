@@ -245,10 +245,7 @@
 	});
 
 	function handleThemeChange(newTheme: string) {
-		const previous = localConfig[SETTINGS_KEYS.THEME];
-
 		settingsStore.updateTheme(newTheme);
-		settingsReverts.record(SETTINGS_KEYS.THEME, previous);
 	}
 
 	// every field commits as it is changed, checked and adjusted as the old Save did it; the field
