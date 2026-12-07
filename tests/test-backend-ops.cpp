@@ -12567,6 +12567,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
 
     test_cases.emplace_back(new test_get_rows(GGML_TYPE_F32, 1, 8, 2, 1, 1, false));
+    // many short rows: one work-group per row pushes the launch range above INT_MAX work-items;
+    // keep rows minimal (2 cols for float, one block for quants) so dst stays small
+    test_cases.emplace_back(new test_get_rows(GGML_TYPE_F32,  2, 64, 8500000, 1, 1, false));
+    test_cases.emplace_back(new test_get_rows(GGML_TYPE_F16,  2, 64, 8500000, 1, 1, false));
+    test_cases.emplace_back(new test_get_rows(GGML_TYPE_Q4_0, 32, 64, 8500000, 1, 1, false));
     for (ggml_type type : {GGML_TYPE_Q4_0, GGML_TYPE_Q8_0, GGML_TYPE_Q2_K, GGML_TYPE_Q3_K, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K,
                           GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S, GGML_TYPE_IQ4_NL, GGML_TYPE_IQ4_XS}) {
         test_cases.emplace_back(new test_get_rows_after_mul_mat(type));
