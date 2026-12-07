@@ -1,6 +1,6 @@
 import type { ExtensionContext } from '../types';
-import McpLogo from '#lib/components/app/mcp/McpLogo.svelte';
-import SettingsMcpServers from '#lib/components/app/settings/SettingsMcpServers.svelte';
+import SettingsMcpServers from './components/settings/SettingsMcpServers.svelte';
+import McpLogo from '#lib/components/app/misc/McpLogo.svelte';
 
 const MCP_SERVERS_ACTION_ID = 'mcp-servers';
 /** Name of the MCP servers page in the MCP section. */

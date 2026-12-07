@@ -3,9 +3,9 @@
 import { SETTINGS_KEYS } from '#lib/constants/index.ts';
 import { HealthCheckStatus, ToolSource } from '#lib/enums/index.ts';
 import { BUILT_IN_EXTENSIONS } from '#lib/extensions/builtin.ts';
+import { mcpStore } from '#lib/extensions/mcp/stores/index.svelte.ts';
 import { policyEnabledServerIds } from '#lib/extensions/mcp/tools.ts';
 import { extensions } from '#lib/extensions/registry.svelte.ts';
-import { mcpStore } from '#lib/stores/mcp/index.svelte.ts';
 import { settingsStore } from '#lib/stores/settings/index.svelte.ts';
 import { toolsStore } from '#lib/stores/tools.svelte.ts';
 import type { HealthCheckState } from '#lib/types/index.ts';

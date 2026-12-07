@@ -1,7 +1,7 @@
 <script lang="ts">
 	import * as Dialog from '@ggml-org/llama-ui/ui/dialog';
-	import { McpLogo } from '#lib/components/app/index.ts';
-	import { SettingsMcpServers } from '#lib/components/app/settings/index.ts';
+	import { McpLogo } from '#lib/components/app/misc/index.ts';
+	import { SettingsChatMcpServersTab } from '#lib/components/app/settings/index.ts';
 	import { deviceStore } from '#lib/stores/index.ts';
 
 	interface Props {
@@ -30,6 +30,9 @@
 			</Dialog.Title>
 		</Dialog.Header>
 
-		<SettingsMcpServers class="mt-4" />
+		<!-- the pages extensions contribute, the MCP servers among them -->
+		<div class="mt-4 min-h-0 flex-1">
+			<SettingsChatMcpServersTab />
+		</div>
 	</Dialog.Content>
 </Dialog.Root>

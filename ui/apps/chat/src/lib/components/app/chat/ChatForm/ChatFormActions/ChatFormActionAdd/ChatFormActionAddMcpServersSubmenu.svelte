@@ -6,7 +6,7 @@
 	import * as DropdownMenu from '@ggml-org/llama-ui/ui/dropdown-menu';
 	import { Switch } from '@ggml-org/llama-ui/ui/switch';
 	import { Info } from '@lucide/svelte';
-	import { McpLogo } from '#lib/components/app/mcp/index.ts';
+	import { McpLogo } from '#lib/components/app/misc/index.ts';
 	import { ATTACHMENT_MENU_TEXT, ICON_CLASS_DEFAULT } from '#lib/constants/index.ts';
 	import { useToolsPanel } from '#lib/hooks/use-tools-panel.svelte.ts';
 
