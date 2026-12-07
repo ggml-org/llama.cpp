@@ -74,11 +74,17 @@ void ggml_cuda_op_mean(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(block_nums, block_dims, 0, stream);
 
     if (ggml_is_contiguous(src0)) {
-        ggml_cuda_kernel_launch(reduce_rows_f32</*norm=*/true>, launch_params, src0_d, dst_d, ncols);
+        const auto kernel = block_dims.x == 512 ? reduce_rows_f32</*norm=*/true, 512> :
+                            block_dims.x == 32  ? reduce_rows_f32</*norm=*/true, 32> :
+                                                  reduce_rows_f32</*norm=*/true, 128>;
+        ggml_cuda_kernel_launch(kernel, launch_params, src0_d, dst_d, ncols);
         return;
     }
 
     const char * src0_d_bytes = (const char *) src0->data;
-    ggml_cuda_kernel_launch(reduce_rows_f32_strided</*norm=*/true>, launch_params, src0_d_bytes, dst_d, ncols,
+    const auto kernel = block_dims.x == 512 ? reduce_rows_f32_strided</*norm=*/true, 512> :
+                        block_dims.x == 32  ? reduce_rows_f32_strided</*norm=*/true, 32> :
+                                              reduce_rows_f32_strided</*norm=*/true, 128>;
+    ggml_cuda_kernel_launch(kernel, launch_params, src0_d_bytes, dst_d, ncols,
             src0->ne[1], src0->ne[2], src0->nb[1], src0->nb[2], src0->nb[3]);
 }

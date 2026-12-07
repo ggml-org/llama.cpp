@@ -1,5 +1,6 @@
 #include "common.cuh"
 
+template <int block_size>
 static __device__ __forceinline__ float reduce_row_f32(const float * x, const int ncols) {
     const int col = threadIdx.x;
 
@@ -16,7 +17,7 @@ static __device__ __forceinline__ float reduce_row_f32(const float * x, const in
             } else {
                 temp[j] = 0;
             }
-            i += blockDim.x;
+            i += block_size;
         }
         for (int j = 0; j < num_unroll; ++j) {
             sum_temp[j] += temp[j];
@@ -28,7 +29,7 @@ static __device__ __forceinline__ float reduce_row_f32(const float * x, const in
 
     // sum up partial sums
     __shared__ float shared_vals[32];
-    sum = block_reduce<block_reduce_method::SUM, 0, true>(sum, shared_vals);
+    sum = block_reduce<block_reduce_method::SUM, block_size, true>(sum, shared_vals);
 
     return sum;
 }
@@ -55,14 +56,14 @@ static __global__ void reduce_rows_f32_short(const float * x_ptr, float * dst_pt
 }
 
 // Row reduction kernel template - compute sum (norm=false) or mean (norm=true)
-template <bool norm>
+template <bool norm, int block_size>
 static __global__ void reduce_rows_f32(const float * x_ptr, float * dst_ptr, const int ncols) {
     float       * GGML_CUDA_RESTRICT dst = dst_ptr;
     const int64_t row = blockIdx.x;
     const int col = threadIdx.x;
 
     const float * GGML_CUDA_RESTRICT x = x_ptr + row*ncols;
-    const float sum = reduce_row_f32(x, ncols);
+    const float sum = reduce_row_f32<block_size>(x, ncols);
 
     if (col != 0) {
         return;
@@ -71,7 +72,7 @@ static __global__ void reduce_rows_f32(const float * x_ptr, float * dst_ptr, con
     dst[row] = norm ? sum / ncols : sum;
 }
 
-template <bool norm>
+template <bool norm, int block_size>
 static __global__ void reduce_rows_f32_strided(const char * x_ptr, float * dst_ptr, const int ncols,
         const int64_t ne1, const int64_t ne2, const int64_t nb1, const int64_t nb2, const int64_t nb3) {
     float       * GGML_CUDA_RESTRICT dst = dst_ptr;
@@ -83,7 +84,7 @@ static __global__ void reduce_rows_f32_strided(const char * x_ptr, float * dst_p
     const int64_t i3 = row / (ne1 * ne2);
 
     const float * GGML_CUDA_RESTRICT x = (const float *) (x_ptr + i1*nb1 + i2*nb2 + i3*nb3);
-    const float sum = reduce_row_f32(x, ncols);
+    const float sum = reduce_row_f32<block_size>(x, ncols);
 
     if (col != 0) {
         return;
