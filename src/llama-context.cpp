@@ -7,6 +7,9 @@
 #include "llama-batch.h"
 #include "llama-io.h"
 #include "llama-memory.h"
+#include "llama-memory-hybrid.h"
+#include "llama-memory-recurrent.h"
+#include "llama-kv-cache.h"
 #include "llama-mmap.h"
 #include "llama-model.h"
 #include "llama-moe-cache.h"
@@ -620,6 +623,11 @@ llama_context::llama_context(
 llama_context::~llama_context() {
     // wait for any pending asynchronous copies into the output buffers before they are freed
     synchronize();
+
+    if (lw.ready) {
+        LLAMA_LOG_INFO("%s: layer-wise prefill: %.1f MiB uploaded, %.1f MiB copied from the MoE cache\n", __func__,
+            lw.bytes_up/1048576.0, lw.bytes_d2d/1048576.0);
+    }
 
     // when training, ggml_opt allocates extra buffers through the scheduler, so the sizes no longer match the expectation
     if (!model.no_alloc() && !opt_ctx) {
@@ -2376,6 +2384,28 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         ggml_backend_event_wait(h_nextn_backend, ev_h_nextn_read.get());
     }
 
+    // layer-wise prefill: one pass over all ubatches per group of layers
+    const bool    lw_on   = lw_enabled(mctx.get(), n_tokens_all);
+    const int32_t n_pass  = lw_on ? (int32_t) ((model.hparams.n_layer() + lw.group - 1)/lw.group) : 1;
+    if (lw_on) {
+        lw_upload(0, n_pass);
+        lw_upload(1, n_pass);
+    }
+
+    for (int32_t pass = 0; pass < n_pass; ++pass) {
+    const bool last_pass = pass == n_pass - 1;
+    if (lw_on) {
+        if (pass > 0) {
+            GGML_ASSERT(mctx->rewind());
+            n_outputs_prev = 0;
+            n_tokens_prev  = 0;
+        }
+        lw.slot = pass % 2;
+        lw.il0  = pass*lw.group;
+        lw.il1  = last_pass ? -1 : (pass + 1)*lw.group;
+        ggml_backend_event_wait(lw.backend, lw.ev_up[lw.slot].get());
+    }
+
     do {
         const auto & ubatch = mctx->get_ubatch();
 
@@ -2398,6 +2428,13 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         ggml_status status;
 
         const auto * res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status);
+
+        if (!res && lw_on) {
+            // TODO: all ubatches were applied in the first pass, remove them all
+            lw.il0  = 0;
+            lw.il1  = -1;
+            lw.slot = -1;
+        }
 
         if (!res) {
             // the last ubatch failed or was aborted -> remove all positions of that ubatch from the memory module
@@ -2428,6 +2465,11 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                 case GGML_STATUS_FAILED:       return -3;
                 case GGML_STATUS_SUCCESS:      GGML_ABORT("should not happen");
             }
+        }
+
+        if (!last_pass) {
+            n_tokens_prev += ubatch.n_tokens;
+            continue;
         }
 
         // plot the computation graph in dot format (for debugging purposes)
@@ -2566,6 +2608,19 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         n_outputs_prev += n_outputs;
         n_tokens_prev  += ubatch.n_tokens;
     } while (mctx->next());
+
+    if (lw_on) {
+        ggml_backend_event_record(lw.ev_done[lw.slot].get(), lw.backend);
+        lw.done_recorded[lw.slot] = true;
+        lw_upload(pass + 2, n_pass);
+    }
+    } // pass
+
+    if (lw_on) {
+        lw.il0  = 0;
+        lw.il1  = -1;
+        lw.slot = -1;
+    }
 
     if (layer_inp_dev && ev_layer_inp_written) {
         ggml_backend_event_record(ev_layer_inp_written.get(), layer_inp_backend);
@@ -3128,7 +3183,191 @@ llm_graph_params llama_context::graph_params(
         /*.n_outputs   =*/ n_outputs,
         /*.cb          =*/ graph_get_cb(),
         /*.res         =*/ res,
+        /*.lw_il0      =*/ lw.il0,
+        /*.lw_il1      =*/ lw.il1,
+        /*.lw_resid    =*/ lw.slot >= 0 ? lw.resid : nullptr,
+        /*.lw_weights  =*/ lw.slot >= 0 ? &lw.weights[lw.slot] : nullptr,
     };
+}
+
+bool llama_context::lw_enabled(const llama_memory_context_i * mctx, uint32_t n_tokens) {
+    if (lw.group < 0) {
+        const char * env = getenv("LLAMA_LAYERWISE_PREFILL");
+        lw.group = env ? std::max(0, atoi(env)) : 0;
+    }
+    if (lw.group == 0 || n_tokens <= cparams.n_ubatch) {
+        return false;
+    }
+    // TODO: other architectures (the builder must honor lw_begin()/lw_end() and build_lw_out())
+    if (model.arch != LLM_ARCH_QWEN35MOE || cparams.ctx_type != LLAMA_CONTEXT_TYPE_DEFAULT) {
+        return false;
+    }
+    if (cparams.embeddings || layer_inp_dev || cparams.embeddings_nextn_dev || std::find(cparams.embeddings_layer_inp.begin(), cparams.embeddings_layer_inp.end(), true) != cparams.embeddings_layer_inp.end() ||
+        cparams.ctx_other || cparams.ctx_state_src) {
+        return false;
+    }
+    if (!dynamic_cast<const llama_memory_hybrid_context *>(mctx) &&
+        !dynamic_cast<const llama_kv_cache_context *>(mctx) &&
+        !dynamic_cast<const llama_memory_recurrent_context *>(mctx)) {
+        return false;
+    }
+    if (!lw.ready && !lw_init()) {
+        lw.group = 0;
+        return false;
+    }
+    return true;
+}
+
+bool llama_context::lw_init() {
+    const int32_t n_layer = model.hparams.n_layer();
+
+    // the host experts of each layer
+    lw.host_experts.assign(n_layer, {});
+    bool any = false;
+    for (int32_t il = 0; il < n_layer; ++il) {
+        const auto & layer = model.layers[il];
+        for (ggml_tensor * w : { layer.ffn_up_exps, layer.ffn_gate_exps, layer.ffn_down_exps, layer.ffn_gate_up_exps }) {
+            if (w != nullptr && w->buffer && ggml_backend_buffer_is_host(w->buffer)) {
+                lw.host_experts[il].push_back(w);
+                any = true;
+            }
+        }
+    }
+    if (!any) {
+        LLAMA_LOG_WARN("%s: no host experts, layer-wise prefill disabled\n", __func__);
+        return false;
+    }
+
+    // the experts are computed on the first GPU
+    for (auto & b : backends) {
+        ggml_backend_dev_t dev = ggml_backend_get_device(b.get());
+        if (dev && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+            lw.backend = b.get();
+            break;
+        }
+    }
+    if (lw.backend == nullptr) {
+        return false;
+    }
+    ggml_backend_dev_t dev = ggml_backend_get_device(lw.backend);
+    ggml_backend_buffer_type_t buft = ggml_backend_get_default_buffer_type(lw.backend);
+
+    lw.backend_copy.reset(ggml_backend_dev_init(dev, nullptr));
+    if (!lw.backend_copy) {
+        return false;
+    }
+
+    // the residual
+    {
+        ggml_init_params params = { ggml_tensor_overhead(), nullptr, true };
+        lw.ctx.reset(ggml_init(params));
+        lw.resid = ggml_new_tensor_2d(lw.ctx.get(), GGML_TYPE_F32, model.hparams.n_embd, cparams.n_batch);
+        ggml_set_name(lw.resid, "lw_resid");
+        lw.buf_resid.reset(ggml_backend_alloc_ctx_tensors_from_buft(lw.ctx.get(), buft));
+        if (!lw.buf_resid) {
+            return false;
+        }
+    }
+
+    // two staging slots, each holds the host experts of a group of layers
+    const size_t align = ggml_backend_buft_get_alignment(buft);
+    for (int32_t il0 = 0; il0 < n_layer; il0 += lw.group) {
+        size_t size = 0;
+        for (int32_t il = il0; il < std::min(n_layer, il0 + lw.group); ++il) {
+            for (ggml_tensor * w : lw.host_experts[il]) {
+                size += GGML_PAD(ggml_backend_buft_get_alloc_size(buft, w), align);
+            }
+        }
+        lw.slot_size = std::max(lw.slot_size, size);
+    }
+    for (int s = 0; s < 2; ++s) {
+        lw.buf_slot[s].reset(ggml_backend_buft_alloc_buffer(buft, lw.slot_size));
+        if (!lw.buf_slot[s]) {
+            LLAMA_LOG_ERROR("%s: failed to allocate %.1f MiB for a layer-wise staging slot\n", __func__, lw.slot_size/1024.0/1024.0);
+            return false;
+        }
+        // the padding of the experts must not hold NaNs
+        ggml_backend_buffer_clear(lw.buf_slot[s].get(), 0);
+        ggml_init_params params = { (size_t) 4*lw.group*ggml_tensor_overhead(), nullptr, true };
+        lw.ctx_slot[s].reset(ggml_init(params));
+        lw.ev_up[s].reset(ggml_backend_event_new(dev));
+        lw.ev_done[s].reset(ggml_backend_event_new(dev));
+        if (!lw.ev_up[s] || !lw.ev_done[s]) {
+            return false;
+        }
+    }
+
+    LLAMA_LOG_INFO("%s: layer-wise prefill: %d layers per group, 2 x %.1f MiB staging, %.1f MiB residual\n", __func__,
+            lw.group, lw.slot_size/1024.0/1024.0, ggml_nbytes(lw.resid)/1024.0/1024.0);
+
+    lw.ready = true;
+    return true;
+}
+
+void llama_context::lw_upload(int32_t pass, int32_t n_pass) {
+    if (pass >= n_pass) {
+        return;
+    }
+    const int32_t n_layer = model.hparams.n_layer();
+    const int32_t s       = pass % 2;
+    ggml_backend_t bc     = lw.backend_copy.get();
+
+    // the slot is free once the pass two before this one is computed
+    if (lw.done_recorded[s]) {
+        ggml_backend_event_wait(bc, lw.ev_done[s].get());
+    }
+
+    ggml_backend_buffer_t buf  = lw.buf_slot[s].get();
+    ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(buf);
+    const size_t align = ggml_backend_buft_get_alignment(buft);
+    uint8_t * base = (uint8_t *) ggml_backend_buffer_get_base(buf);
+
+    ggml_reset(lw.ctx_slot[s].get());
+    lw.weights[s].clear();
+
+    size_t offs = 0;
+    for (int32_t il = pass*lw.group; il < std::min(n_layer, (pass + 1)*lw.group); ++il) {
+        for (ggml_tensor * w : lw.host_experts[il]) {
+            ggml_tensor * t = ggml_dup_tensor(lw.ctx_slot[s].get(), w);
+            ggml_format_name(t, "lw_%s", w->name);
+            GGML_ASSERT(ggml_backend_tensor_alloc(buf, t, base + offs) == GGML_STATUS_SUCCESS);
+            offs += GGML_PAD(ggml_backend_buft_get_alloc_size(buft, w), align);
+            lw.weights[s][w] = t;
+
+            // the experts in the MoE cache are copied from device memory, the others are uploaded
+            const int64_t n_expert    = w->ne[2];
+            const size_t  expert_size = w->nb[2];
+            int64_t next = 0;
+            for (int64_t e = 0; e < n_expert && moe_cache; ) {
+                const int64_t n = moe_cache->copy_experts(bc, w, t, e, n_expert - 1);
+                if (n == 0) {
+                    e++;
+                    continue;
+                }
+                if (next < e) {
+                    if (!moe_cache->upload_experts(w, t, next*expert_size, (e - next)*expert_size)) {
+                        ggml_backend_tensor_set_async(bc, t, (const uint8_t *) w->data + next*expert_size, next*expert_size, (e - next)*expert_size);
+                    }
+                    lw.bytes_up += (e - next)*expert_size;
+                }
+                lw.bytes_d2d += n*expert_size;
+                e   += n;
+                next = e;
+            }
+            if (next < n_expert) {
+                const size_t size = (n_expert - next)*expert_size;
+                if (!(moe_cache && moe_cache->upload_experts(w, t, next*expert_size, size))) {
+                    ggml_backend_tensor_set_async(bc, t, (const uint8_t *) w->data + next*expert_size, next*expert_size, size);
+                }
+                lw.bytes_up += size;
+            }
+        }
+    }
+    GGML_ASSERT(offs <= lw.slot_size);
+    if (moe_cache) {
+        moe_cache->flush_uploads(bc);
+    }
+    ggml_backend_event_record(lw.ev_up[s].get(), bc);
 }
 
 void llama_context::sched_graph_realloc(ggml_backend_sched_t sched, ggml_cgraph * gf, bool backend_ids_changed, bool graph_size_changed, void * user_data) {

@@ -117,6 +117,7 @@ public:
 
     bool next()  override;
     bool apply() override;
+    bool rewind() override;
 
     llama_memory_status  get_status() const override;
     const llama_ubatch & get_ubatch() const override;

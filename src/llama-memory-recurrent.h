@@ -180,6 +180,7 @@ public:
 
     bool next()  override;
     bool apply() override;
+    bool rewind() override;
 
     llama_memory_status  get_status() const override;
     const llama_ubatch & get_ubatch() const override;
@@ -215,6 +216,18 @@ private:
     size_t i_next = 0;
 
     std::vector<llama_ubatch> ubatches;
+
+    // layer-wise prefill: the cell state find_slot() left for each ubatch in the first pass, restored after rewind()
+    struct snapshot {
+        std::vector<llama_memory_recurrent::mem_cell> cells;
+        std::vector<uint32_t> rs_idx;
+        uint32_t head;
+        uint32_t n;
+        uint32_t used;
+        int32_t  rs_z;
+    };
+    bool replay = false;
+    std::vector<snapshot> snapshots;
 
     //
     // data needed for building the compute graph for the current ubatch:

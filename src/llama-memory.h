@@ -95,6 +95,11 @@ struct llama_memory_context_i {
 
     // get the status of the memory context - used for error handling and checking if any updates would be applied
     virtual llama_memory_status get_status() const = 0;
+
+    // go back to the first ubatch for another pass over a group of layers (layer-wise prefill)
+    // the later apply() calls replay the state the first pass applied, instead of applying the ubatches again
+    // return false if not supported
+    virtual bool rewind() { return false; }
 };
 
 using llama_memory_context_ptr = std::unique_ptr<llama_memory_context_i>;

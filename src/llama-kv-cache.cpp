@@ -3166,10 +3166,28 @@ bool llama_kv_cache_context::apply() {
         return true;
     }
 
+    if (replay) {
+        n_kv      = n_kv_hist[i_cur].first;
+        n_kv_rows = n_kv_hist[i_cur].second;
+        return true;
+    }
+
     kv->apply_ubatch(sinfos[i_cur], ubatches[i_cur]);
     n_kv      = kv->get_n_kv(sinfos[i_cur]);
     n_kv_rows = kv->get_n_kv_rows(ubatches[i_cur]);
 
+    n_kv_hist.resize(ubatches.size());
+    n_kv_hist[i_cur] = { n_kv, n_kv_rows };
+
+    return true;
+}
+
+bool llama_kv_cache_context::rewind() {
+    if (ubatches.empty() || n_kv_hist.size() != ubatches.size()) {
+        return false;
+    }
+    i_cur  = 0;
+    replay = true;
     return true;
 }
 

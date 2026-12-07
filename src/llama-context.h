@@ -433,6 +433,46 @@ private:
 
     copy_experts_info copy_experts;
 
+    // layer-wise prefill: a batch of several ubatches is computed one group of layers at a time, so that the host
+    // experts of a group are uploaded once per batch instead of once per ubatch (LLAMA_LAYERWISE_PREFILL=<layers per group>)
+    struct layerwise_info {
+        int32_t group = -1; // layers per group, 0 if off, -1 if not initialized
+        bool    ready = false;
+
+        ggml_backend_t   backend = nullptr; // compute backend of the experts
+        ggml_backend_ptr backend_copy;      // second backend on the same device for the uploads
+
+        ggml_context_ptr        ctx;
+        ggml_backend_buffer_ptr buf_resid;
+        ggml_tensor *           resid = nullptr; // F32 [n_embd, n_batch]
+
+        std::vector<std::vector<ggml_tensor *>> host_experts; // per layer
+
+        size_t                  slot_size = 0;
+        ggml_backend_buffer_ptr buf_slot[2];
+        ggml_context_ptr        ctx_slot[2];
+        std::unordered_map<const ggml_tensor *, ggml_tensor *> weights[2];
+        ggml_backend_event_ptr  ev_up[2];
+        ggml_backend_event_ptr  ev_done[2];
+        bool                    done_recorded[2] = { false, false };
+
+        // the current pass, read by graph_params
+        int32_t il0  = 0;
+        int32_t il1  = -1;
+        int32_t slot = -1;
+
+        // stats
+        size_t bytes_up  = 0;
+        size_t bytes_d2d = 0;
+    };
+
+    layerwise_info lw;
+
+    // returns true if this batch of n_tokens tokens is computed layer-wise
+    bool lw_enabled(const llama_memory_context_i * mctx, uint32_t n_tokens);
+    bool lw_init();
+    void lw_upload(int32_t pass, int32_t n_pass);
+
     // graph reallocations during inference where the backend assignments did not change, split by whether the
     // graph size is the same as the previously scheduled one (unexpected) or different
     int32_t n_reallocs_same = 0;

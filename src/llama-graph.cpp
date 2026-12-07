@@ -267,6 +267,22 @@ bool llm_graph_input_batch_idxs::can_reuse(const llm_graph_params & params) {
     return idxs->ne[0] == params.ubatch.n_tokens;
 }
 
+void llm_graph_input_lw::set_input(const llama_ubatch * ubatch) {
+    const int64_t n_tokens = ubatch->n_tokens;
+
+    GGML_ASSERT(ubatch->data && ubatch->data->batch_idxs.size() == (size_t) n_tokens);
+    GGML_ASSERT(ggml_backend_buffer_is_host(rows->buffer));
+
+    int32_t * data = (int32_t *) rows->data;
+    for (int64_t i = 0; i < n_tokens; ++i) {
+        data[i] = ubatch->data->batch_idxs[i];
+    }
+}
+
+bool llm_graph_input_lw::can_reuse(const llm_graph_params & params) {
+    return rows->ne[0] == params.ubatch.n_tokens;
+}
+
 void llm_graph_input_pos::set_input(const llama_ubatch * ubatch) {
     if (ubatch->pos && pos) {
         const int64_t n_tokens = ubatch->n_tokens;
@@ -1803,6 +1819,10 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     h_nextn_dev      (params.h_nextn_dev),
     h_nextn_src      (params.h_nextn_src),
     w_scales         (params.w_scales),
+    lw_il0           (params.lw_il0),
+    lw_il1           (params.lw_il1),
+    lw_resid         (params.lw_resid),
+    lw_weights       (params.lw_weights),
     samplers         (params.samplers),
     cb_func          (params.cb),
     res              (params.res),
@@ -2430,6 +2450,11 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
          ggml_tensor * selected_experts_in,
          ggml_tensor * post_exp_norm,
                float   post_exp_norm_eps) const {
+    up_exps      = lw_weight(up_exps);
+    gate_exps    = lw_weight(gate_exps);
+    down_exps    = lw_weight(down_exps);
+    gate_up_exps = lw_weight(gate_up_exps);
+
     const llm_arch arch = model.arch;
     const int64_t n_embd   = cur->ne[0];
     const int64_t n_tokens = cur->ne[1];
@@ -4735,6 +4760,58 @@ void llm_graph_context::build_layer_inp_dev() const {
     GGML_ASSERT(col*n_embd == layer_inp_dev->ne[0]);
 
     res->add_input(std::move(inp));
+}
+
+static ggml_tensor * llm_graph_lw_rows(const llm_graph_context & g) {
+    if (g.lw_rows == nullptr) {
+        auto inp = std::make_unique<llm_graph_input_lw>();
+        inp->rows = ggml_new_tensor_1d(g.ctx0, GGML_TYPE_I32, g.n_tokens);
+        ggml_set_input(inp->rows);
+        g.lw_rows = inp->rows;
+        g.res->add_input(std::move(inp));
+    }
+    return g.lw_rows;
+}
+
+ggml_tensor * llm_graph_context::build_inp_embd_lw(ggml_tensor * tok_embd, float tok_scale) const {
+    if (lw_il0 == 0) {
+        return build_inp_embd(tok_embd, tok_scale);
+    }
+    GGML_ASSERT(lw_resid != nullptr);
+    ggml_tensor * cur = ggml_get_rows(ctx0, lw_resid, llm_graph_lw_rows(*this));
+    cb(cur, "lw_inp", lw_il0);
+    return cur;
+}
+
+bool llm_graph_context::build_lw_out(ggml_tensor * cur) const {
+    if (lw_end() >= n_layer) {
+        return false;
+    }
+    GGML_ASSERT(lw_resid != nullptr && cur->ne[0] == lw_resid->ne[0] && ggml_nrows(cur) == n_tokens);
+    ggml_build_forward_expand(gf, ggml_set_rows(ctx0, lw_resid, cur, llm_graph_lw_rows(*this)));
+    res->t_logits = nullptr;
+    res->t_embd   = nullptr;
+    res->t_h_nextn = nullptr;
+    return true;
+}
+
+ggml_tensor * llm_graph_context::lw_weight(ggml_tensor * w) const {
+    if (lw_weights == nullptr || w == nullptr) {
+        return w;
+    }
+    const auto it = lw_weights->find(w);
+    return it == lw_weights->end() ? w : it->second;
+}
+
+void llm_graph_context::build_lw_inputs() const {
+    if (lw_il0 == 0 && lw_il1 < 0) {
+        return;
+    }
+    for (ggml_tensor * t = ggml_get_first_tensor(ctx0); t != nullptr; t = ggml_get_next_tensor(ctx0, t)) {
+        if (t->flags & GGML_TENSOR_FLAG_INPUT) {
+            ggml_build_forward_expand(gf, t);
+        }
+    }
 }
 
 void llm_graph_context::build_h_nextn_dev() const {

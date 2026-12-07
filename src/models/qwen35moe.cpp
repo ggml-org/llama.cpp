@@ -171,7 +171,7 @@ llama_model_qwen35moe::graph::graph(const llm_graph_params & params) :
     ggml_tensor * cur;
     ggml_tensor * inpL;
 
-    inpL = build_inp_embd(model.tok_embd);
+    inpL = build_inp_embd_lw(model.tok_embd);
 
     cb(inpL, "model.input_embed", -1);
 
@@ -181,7 +181,7 @@ llama_model_qwen35moe::graph::graph(const llm_graph_params & params) :
     ggml_tensor * inp_out_ids = build_inp_out_ids();
 
     // MTP/NextN layers are loaded as extra decoder blocks but not executed in the main pass.
-    for (int il = 0; il < n_layer; ++il) {
+    for (int il = lw_begin(); il < lw_end(); ++il) {
         res->t_layer_inp[il] = inpL;
 
         ggml_tensor * inpSA = inpL;
@@ -229,6 +229,9 @@ llama_model_qwen35moe::graph::graph(const llm_graph_params & params) :
 
         // Input for next layer
         inpL = cur;
+    }
+    if (build_lw_out(inpL)) {
+        return;
     }
     cur = inpL;
 
