@@ -331,18 +331,21 @@
 </script>
 
 <div in:fade={{ duration: FADE_MS }} class="mx-auto flex size-full flex-col">
-	<div class="flex flex-1 flex-col md:flex-row md:justify-center">
+	<div class="flex flex-1 flex-col md:flex-row">
 		<!-- the menu column's space travels with the dialog's width, in step with it, so the
 		     settings column - one measure in both modes - never reflows between them; the menu
 		     itself fades in a beat later and leaves quickly, and stays out of the tab order
 		     while gone. overflow-clip, not overflow-hidden: the menu keeps its sticky place -->
 		<div
-			class="hidden shrink-0 overflow-clip pr-4 transition-[width] duration-300 ease-out md:block {showMenu
+			class="hidden shrink-0 overflow-clip transition-[width] duration-300 ease-out md:block {showMenu
 				? 'w-68'
 				: 'w-0'}"
 		>
+			<!-- the menu's column and the gap it keeps: the wrapper's width travels, the menu
+			     fades inside it, and the wrapper carries no padding of its own so its closed
+			     width is truly nil -->
 			<div
-				class="h-full w-64 transition-[opacity,visibility] duration-150 ease-out {showMenu
+				class="h-full w-68 pr-4 transition-[opacity,visibility] duration-150 ease-out {showMenu
 					? 'delay-150 opacity-100 duration-200'
 					: 'invisible opacity-0'}"
 			>
@@ -378,10 +381,7 @@
 		     and height hold still while the dialog travels between them: the dialog narrows to
 		     the measure when the menu is off, and centres it beside the menu when the menu is
 		     on -->
-		<div
-			bind:this={contentEl}
-			class="mx-auto min-w-0 w-full max-w-2xl px-4 md:mx-0 md:w-168 md:max-w-none md:shrink-0 md:px-0"
-		>
+		<div bind:this={contentEl} class="mx-auto w-full min-w-0 max-w-2xl flex-1 px-4 md:px-0">
 			<!-- with General alone the header carries only the close, so the title lives here and
 			     scrolls along with the content -->
 			{#if !showMenu}
