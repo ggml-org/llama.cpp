@@ -146,7 +146,8 @@ class Raon1NanoModel(TextModel):
             raise ValueError(f"Raon-1 nano layer {bid} decay projection shapes {f_a.shape} and {f_b.shape} do not match rank {self._rda_decay_rank}")
         exp_a = torch.exp(p["A_log"].float()).repeat_interleave(self.hparams["rda_config"]["head_dim"])
         b, d = p["b_proj.weight"].float(), p["rda_w_proj.weight"].float()
-        assert b.shape[0] == heads
+        if b.shape[0] != heads:
+            raise ValueError(f"Raon-1 nano layer {bid} b_proj.weight has {b.shape[0]} rows, expected {heads}")
         yield self.format_tensor_name(gguf.MODEL_TENSOR.ATTN_QKV, bid), torch.cat([p[f"{x}_proj.weight"] for x in "qkvg"])
         yield self.format_tensor_name(gguf.MODEL_TENSOR.SSM_CONV1D, bid), torch.cat([p[f"{x}_conv1d.weight"] for x in "qkv"])
         yield self.format_tensor_name(gguf.MODEL_TENSOR.SSM_F_A, bid), torch.cat([f_a.float(), b, b + d])
