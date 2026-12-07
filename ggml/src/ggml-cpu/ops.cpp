@@ -9331,7 +9331,7 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
         float * K_f32  = V32 + KV_TILE_SZ * DV;
 
         memset(VKQ32, 0, Q_TILE_SZ * DV * sizeof(float));
-        memset(mask32, 0, Q_TILE_SZ * KV_TILE_SZ * sizeof(float));
+        // The mask loop writes all entries, including padded rows, before mask32 is read.
 
         // k indices
         const int ik3 = iq3 / rk3;
