@@ -1,5 +1,5 @@
 <script lang="ts">
-	import ChatFormPromptPickerArgumentInput from './ChatFormPromptPickerArgumentInput.svelte';
+	import { InputWithSuggestions } from '#lib/components/app/index.ts';
 	import { Button } from '@ggml-org/llama-ui/ui/button';
 	import type { MCPPromptInfo } from '#lib/types/index.ts';
 
@@ -40,8 +40,7 @@
 
 <form class="space-y-3 pt-4" onsubmit={onSubmit}>
 	{#each prompt.arguments ?? [] as arg (arg.name)}
-		<ChatFormPromptPickerArgumentInput
-			argument={arg}
+		<InputWithSuggestions
 			autocompleteIndex={activeAutocomplete === arg.name ? autocompleteIndex : 0}
 			isAutocompleteActive={activeAutocomplete === arg.name}
 			isLoadingSuggestions={loadingSuggestions[arg.name] ?? false}
@@ -49,7 +48,10 @@
 			onFocus={() => onArgFocus(arg.name)}
 			onInput={(value) => onArgInput(arg.name, value)}
 			onKeydown={(e) => onArgKeydown(e, arg.name)}
+			name={arg.name}
 			onSelectSuggestion={(value) => onSelectSuggestion(arg.name, value)}
+			placeholder={arg.description || arg.name}
+			required={arg.required}
 			suggestions={suggestions[arg.name] ?? []}
 			value={promptArgs[arg.name] ?? ''}
 		/>
