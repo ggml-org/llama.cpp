@@ -162,7 +162,7 @@ export enum FileExtensionText {
 	ZIP = '.zip'
 }
 
-// MIME type prefixes and includes for content detection
+// MIME type prefixes for content detection
 export enum MimeTypePrefix {
 	AUDIO = 'audio/',
 	IMAGE = 'image/',

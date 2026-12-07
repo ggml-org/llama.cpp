@@ -1,8 +1,7 @@
+import { SSE_DATA_PREFIX, SSE_DONE_MARKER } from "./sse.js";
 import type { InferenceClient, InferenceEvent, PartialToolCall } from "./types.js";
 
 const CHAT_COMPLETIONS_PATH = "/v1/chat/completions";
-const SSE_DATA_PREFIX = "data:";
-const SSE_DONE = "[DONE]";
 
 export interface OpenAIClientOptions {
   /** Server root, e.g. `http://localhost:8080`. */
@@ -102,7 +101,7 @@ export function createOpenAIClient(options: OpenAIClientOptions): InferenceClien
 
             const data = line.slice(SSE_DATA_PREFIX.length).trim();
 
-            if (data === SSE_DONE) return;
+            if (data === SSE_DONE_MARKER) return;
 
             const chunk = JSON.parse(data);
 

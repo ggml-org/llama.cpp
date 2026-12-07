@@ -12,6 +12,7 @@
 import {
 	COMPACTION,
 	CWD_CLEARED_TEXT,
+	MS_PER_SECOND,
 	REASONING_EFFORT_TOKENS,
 	SYSTEM_MESSAGE_PLACEHOLDER,
 	TITLE_GENERATION
@@ -1582,7 +1583,7 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 					cache_n: lastKnownState.cacheTokens || 0,
 					predicted_ms:
 						lastKnownState.tokensPerSecond && lastKnownState.tokensDecoded
-							? (lastKnownState.tokensDecoded / lastKnownState.tokensPerSecond) * 1000
+							? (lastKnownState.tokensDecoded / lastKnownState.tokensPerSecond) * MS_PER_SECOND
 							: undefined,
 					predicted_n: lastKnownState.tokensDecoded || 0,
 					prompt_ms: lastKnownState.promptMs,

@@ -6,6 +6,7 @@
  * and live processing state while streaming (chatStore).
  */
 
+import { MS_PER_SECOND } from '#lib/constants/index.ts';
 import { MessageRole, MessageType } from '#lib/enums/index.ts';
 // direct imports between stores, not via the barrel, to avoid circular deps
 import { agenticStore } from '#lib/stores/agentic/index.svelte.ts';
@@ -118,10 +119,12 @@ class ContextStatsStore {
 		if (liveLlm) {
 			const outputMs = liveLlm.predicted_ms;
 			const averageTokensPerSecond =
-				outputMs > 0 && liveLlm.predicted_n > 0 ? (liveLlm.predicted_n / outputMs) * 1000 : null;
+				outputMs > 0 && liveLlm.predicted_n > 0
+					? (liveLlm.predicted_n / outputMs) * MS_PER_SECOND
+					: null;
 			const averagePrefillTokensPerSecond =
 				liveLlm.prompt_ms > 0 && liveLlm.prompt_n > 0
-					? (liveLlm.prompt_n / liveLlm.prompt_ms) * 1000
+					? (liveLlm.prompt_n / liveLlm.prompt_ms) * MS_PER_SECOND
 					: null;
 
 			return {
@@ -140,11 +143,11 @@ class ContextStatsStore {
 		if (lastAgenticLlm) {
 			const averageTokensPerSecond =
 				lastAgenticLlm.predicted_ms > 0 && lastAgenticLlm.predicted_n > 0
-					? (lastAgenticLlm.predicted_n / lastAgenticLlm.predicted_ms) * 1000
+					? (lastAgenticLlm.predicted_n / lastAgenticLlm.predicted_ms) * MS_PER_SECOND
 					: null;
 			const averagePrefillTokensPerSecond =
 				lastAgenticLlm.prompt_ms > 0 && lastAgenticLlm.prompt_n > 0
-					? (lastAgenticLlm.prompt_n / lastAgenticLlm.prompt_ms) * 1000
+					? (lastAgenticLlm.prompt_n / lastAgenticLlm.prompt_ms) * MS_PER_SECOND
 					: null;
 
 			return {
@@ -156,9 +159,10 @@ class ContextStatsStore {
 			};
 		}
 
-		const averageTokensPerSecond = outputMs > 0 && output > 0 ? (output / outputMs) * 1000 : null;
+		const averageTokensPerSecond =
+			outputMs > 0 && output > 0 ? (output / outputMs) * MS_PER_SECOND : null;
 		const averagePrefillTokensPerSecond =
-			promptMs > 0 && read > 0 ? (read / promptMs) * 1000 : null;
+			promptMs > 0 && read > 0 ? (read / promptMs) * MS_PER_SECOND : null;
 
 		return { averagePrefillTokensPerSecond, averageTokensPerSecond, cacheTotal, output, read };
 	});

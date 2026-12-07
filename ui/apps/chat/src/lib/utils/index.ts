@@ -2,8 +2,8 @@
  * Unified exports for all utility functions
  * Import utilities from '#lib/utils/index.ts' for cleaner imports
  *
- * For browser-only utilities (pdf-processing, audio-recording, svg-to-png,
- * webp-to-png, process-uploaded-files, convert-files-to-extra), use:
+ * For browser-only utilities (pdf-processing, audio-recording, image-to-png,
+ * process-uploaded-files, convert-files-to-extra), use:
  * import { ... } from '#lib/utils/browser-only.ts'
  */
 
@@ -331,7 +331,6 @@ export {
 export { computeLineDiff, prefixFor, renderUnifiedDiff, type DiffLine } from './compute-line-diff';
 
 // Partial-incremental JSON parser for streaming tool arguments
-export { memoizeBounded } from './memoize-bounded';
 
 // `exec_shell_command` result parsing
 export { parseExecShellCommandError } from './parse-exec-shell-error';

@@ -5,7 +5,14 @@
  * Reference: https://huggingface.co/docs/huggingface_hub/package_reference/hf_api
  */
 
-import { HF_BASE_URL } from '@ggml-org/llama-huggingface';
+import {
+	HF_BASE_URL,
+	HF_HTTP_FORBIDDEN,
+	HF_HTTP_NOT_FOUND,
+	HF_HTTP_SERVER_ERROR_MIN,
+	HF_HTTP_UNAUTHORIZED,
+	HF_MAIN_BRANCH
+} from '@ggml-org/llama-huggingface';
 import { GIGABYTE, KILOBYTE, MEGABYTE } from '@ggml-org/llama-ui/models';
 export {
 	BYTE_LABEL,
@@ -50,7 +57,7 @@ export const HF_MODEL_LIST_EXPAND: readonly string[] = [
 
 // Repo file conventions
 
-export const HF_MAIN_BRANCH = 'main';
+export { HF_MAIN_BRANCH };
 export const HF_README_FILENAME = 'README.md';
 export const HF_RAW_PATH = 'raw';
 export const HF_RESOLVE_PATH = 'resolve';
@@ -67,10 +74,13 @@ export const HF_LINK_HEADER = 'Link';
 export const HF_RETRY_ATTEMPTS = 3;
 export const HF_RETRY_DELAY_MS = 1000;
 export const HF_HTTP_PARTIAL_CONTENT = 206;
-export const HF_HTTP_NOT_FOUND = 404;
+export { HF_HTTP_NOT_FOUND, HF_HTTP_SERVER_ERROR_MIN };
 /** Unauthorized, forbidden, not found: a gated, private or missing file, which a retry won't change. */
-export const HF_HTTP_NO_ACCESS_STATUSES: readonly number[] = [401, 403, HF_HTTP_NOT_FOUND];
-export const HF_HTTP_SERVER_ERROR_MIN = 500;
+export const HF_HTTP_NO_ACCESS_STATUSES: readonly number[] = [
+	HF_HTTP_UNAUTHORIZED,
+	HF_HTTP_FORBIDDEN,
+	HF_HTTP_NOT_FOUND
+];
 
 // Search limits
 

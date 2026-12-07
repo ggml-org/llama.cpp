@@ -5,7 +5,7 @@
  * Reference: https://huggingface.co/docs/huggingface_hub/package_reference/hf_api
  */
 
-import type { HfEntryType, HfModelSort } from '#lib/enums/index.ts';
+import type { FileMentionEntryType, HfModelSort } from '#lib/enums/index.ts';
 
 // Search Options
 
@@ -156,7 +156,7 @@ export interface HfModelSibling {
 	/** Size in bytes (omitted for directories) */
 	size?: number;
 	/** Whether this entry is a directory */
-	type?: HfEntryType;
+	type?: FileMentionEntryType;
 	/** OID/hash for the blob */
 	oid?: string;
 	[key: string]: unknown;
