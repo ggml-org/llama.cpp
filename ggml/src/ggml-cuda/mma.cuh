@@ -693,6 +693,7 @@ namespace ggml_cuda_mma {
         }
     };
 
+#if defined(AMD_MFMA_AVAILABLE)
     // NB independent I x J tiles per warp for the multi-block MFMAs of CDNA, mma multiplies the tiles of each block separately.
     // get_b returns the block of the lth element of a thread, get_i and get_j the index within that block.
     // A and B (I_MAJOR, J == 1): each block is held by I lanes, lane l holds row l % I of block l / I.
@@ -759,6 +760,7 @@ namespace ggml_cuda_mma {
             }
         }
     };
+#endif // defined(AMD_MFMA_AVAILABLE)
 
     static __device__ __forceinline__ tile<16, 16, half2, DATA_LAYOUT_I_MAJOR> unscramble(const tile<16, 16, half2, DATA_LAYOUT_I_MAJOR_SCRAMBLED> & t) {
 #if defined(AMD_MFMA_AVAILABLE) || defined(AMD_WMMA_128B_AVAILABLE)
@@ -1571,11 +1573,11 @@ namespace ggml_cuda_mma {
 #endif // AMD_MFMA_AVAILABLE
     }
 
+#if defined(AMD_MFMA_AVAILABLE)
     // Multi-block int8 MFMA, 4 int8 values of K per block: 4 blocks of 16x16 or 16 blocks of 4x4.
     template <int NB, int I>
     static __device__ __forceinline__ void mma(
             tile_blocks<NB, I, I, int, DATA_LAYOUT_J_MAJOR> & D, const tile_blocks<NB, I, 1, int> & A, const tile_blocks<NB, I, 1, int> & B) {
-#if defined(AMD_MFMA_AVAILABLE)
         if constexpr (NB == 4 && I == 16) {
             using int32x16_t = __attribute__((__vector_size__(16 * sizeof(int)))) int;
             int32x16_t * acc = (int32x16_t *) D.x;
@@ -1587,11 +1589,8 @@ namespace ggml_cuda_mma {
         } else {
             static_assert(NB == 0, "unsupported multi-block MFMA");
         }
-#else
-        GGML_UNUSED_VARS(D, A, B);
-        NO_DEVICE_CODE;
-#endif // AMD_MFMA_AVAILABLE
     }
+#endif // defined(AMD_MFMA_AVAILABLE)
 
     template <typename T1, typename T2, int J, int K>
     static __device__ __forceinline__ void mma(
