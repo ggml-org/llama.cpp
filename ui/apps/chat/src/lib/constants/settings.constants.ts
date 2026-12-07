@@ -43,7 +43,7 @@ export const SETTINGS_SECTIONS = {
 	// the slug stays: it is the routing identity, the title is what the user reads
 	EXTENSIONS: { slug: 'extensions', title: 'MCP' },
 	GENERAL: { slug: 'general', title: 'General' },
-	IMPORT_EXPORT: { slug: 'import-export', title: 'Import/Export' },
+	IMPORT_EXPORT: { slug: 'import-export', title: 'Data' },
 	MESSAGES: { slug: 'messages', title: 'Messages' },
 	MODELS: { slug: 'models', title: 'Models' },
 	SAMPLING_PENALTIES: { slug: 'sampling-penalties', title: 'Sampling & Penalties' },
