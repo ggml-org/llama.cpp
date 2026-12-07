@@ -27,11 +27,18 @@ struct llama_adapter_cvec {
             int32_t il_start,
             int32_t il_end);
 
+    void set_ortho(bool ortho, float dose) {
+        ortho_proj = ortho;
+        ortho_dose = dose;
+    }
+
 private:
     bool init(const llama_model & model);
 
     int32_t layer_start = -1;
     int32_t layer_end   = -1;
+    bool    ortho_proj  = false;
+    float   ortho_dose  = 1.0f;
 
     std::vector<ggml_context_ptr> ctxs;
     std::vector<ggml_backend_buffer_ptr> bufs;

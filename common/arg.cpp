@@ -3016,6 +3016,13 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ));
     add_opt(common_arg(
+        {"--control-vector-ortho-dose"}, "DOSE",
+        "apply loaded control vector(s) via live FP32 orthogonal projection x <- x - DOSE * (x . r_hat) * r_hat instead of addition (default: 0.0, disabled)",
+        [](common_params & params, const std::string & value) {
+            params.control_vector_ortho_dose = std::stof(value);
+        }
+    ));
+    add_opt(common_arg(
         {"-a", "--alias"}, "STRING",
         "set model name aliases, comma-separated (to be used by API)",
         [](common_params & params, const std::string & value) {

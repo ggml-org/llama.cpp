@@ -1834,9 +1834,23 @@ bool llama_context::set_adapter_cvec(
 
     bool res = cvec->apply(model, data, len, n_embd, il_start, il_end);
 
+    gf_res_prev_active = nullptr;
     sched_need_reserve = true;
 
     return res;
+}
+
+bool llama_context::set_adapter_cvec_ortho(
+                   bool   ortho,
+                  float   dose) {
+    LLAMA_LOG_DEBUG("%s: ortho = %d, dose = %.4f\n", __func__, (int) ortho, dose);
+
+    cvec->set_ortho(ortho, dose);
+
+    gf_res_prev_active = nullptr;
+    sched_need_reserve = true;
+
+    return true;
 }
 
 llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
@@ -4935,6 +4949,15 @@ int32_t llama_set_adapter_cvec(
               int32_t   il_start,
               int32_t   il_end) {
     bool res = ctx->set_adapter_cvec(data, len, n_embd, il_start, il_end);
+
+    return res ? 0 : -1;
+}
+
+int32_t llama_set_adapter_cvec_ortho(
+        llama_context * ctx,
+                 bool   ortho,
+                float   dose) {
+    bool res = ctx->set_adapter_cvec_ortho(ortho, dose);
 
     return res ? 0 : -1;
 }

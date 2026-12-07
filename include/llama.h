@@ -774,6 +774,14 @@ extern "C" {
                          int32_t   il_start,
                          int32_t   il_end);
 
+    // Enable or disable live FP32 orthogonal projection on the active control vector:
+    //   x <- x - dose * (x . r_hat) * r_hat, where r_hat = r / ||r||_2.
+    // Works on both standard [n_embd, n_tokens] and multi-stream [n_embd, hc, n_tokens] residuals.
+    LLAMA_API int32_t llama_set_adapter_cvec_ortho(
+            struct llama_context * ctx,
+                            bool   ortho,
+                           float   dose);
+
     //
     // Memory
     //
