@@ -2385,6 +2385,11 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_norm(ggml_metal_
                 default: GGML_ABORT("fatal error");
             } break;
         case GGML_OP_RMS_NORM:
+            if (op->src[0]->type == GGML_TYPE_BF16) {
+                GGML_ASSERT(n_fuse == 1);
+                snprintf(base, 256, "kernel_rms_norm_bf16");
+                break;
+            }
             switch (n_fuse) {
                 case 1: snprintf(base, 256, "kernel_rms_norm_f32%s", suffix);         break;
                 case 2: snprintf(base, 256, "kernel_rms_norm_mul_f32%s", suffix);     break;
