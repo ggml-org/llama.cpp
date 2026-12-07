@@ -1,6 +1,7 @@
 <!--
 	A field's undo for the little while after its commit: a button at the field's right end,
-	counting the window down in its label, putting back the value the key held before.
+	counting the window down in its label, putting back the value the key held before the
+	window's first commit.
 -->
 
 <script lang="ts">
@@ -16,8 +17,14 @@
 
 	let { class: className = '', fieldKey }: Props = $props();
 
+	// a SvelteMap tracks a key's get even while it holds nothing, so the button appears the
+	// moment its key is committed, without the field being drawn again
 	let entry = $derived(settingsReverts.entry(fieldKey));
-	let seconds = $derived(entry ? settingsReverts.secondsLeft(fieldKey) : 0);
+	let seconds = $derived.by(() => {
+		if (!entry) return 0;
+
+		return Math.max(0, Math.ceil((entry.deadline - settingsReverts.now()) / 1000));
+	});
 
 	function revert(): void {
 		if (!entry) return;

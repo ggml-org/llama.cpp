@@ -1,72 +1,87 @@
 /*
  * The settings fields commit as they are changed, so a change can be undone from the field
- * itself for a little while: this holds what each key was before its last commit, for how long
- * the field's Revert button stays on offer.
+ * itself for a little while: this holds what each key was before its first commit in the
+ * window, for how long the field's Revert button stays on offer. A second commit inside the
+ * window keeps the first one's value, so reverting gives way to what stood before any of them.
  */
 
 import { SETTINGS_KEYS } from '#lib/constants/index.ts';
+import { SvelteMap } from 'svelte/reactivity';
 
-/** How long a field offers its Revert button after a commit. */
+/** How long a field offers its Revert button after its first commit. */
 export const SETTINGS_REVERT_WINDOW_MS = 10_000;
 
 export interface SettingsRevertEntry {
-	/** The value the key held before the commit, undefined when the key was added. */
+	/** The value the key held before the window's first commit. */
 	previous: string | boolean | undefined;
 	/** When the offer ends, in milliseconds since the epoch. */
 	deadline: number;
 }
 
-const entries = $state(new Map<string, SettingsRevertEntry>());
+class SettingsRevertsStore {
+	// a SvelteMap, so a field asking about a key that holds nothing yet tracks it: a plain state
+	// map tracks neither an absent key's get nor the set that follows it
+	#entries = new SvelteMap<string, SettingsRevertEntry>();
+	#now = $state(Date.now());
+	#ticker: ReturnType<typeof setInterval> | undefined;
 
-let now = $state(Date.now());
-let ticker: ReturnType<typeof setInterval> | undefined;
-
-function stop(): void {
-	if (ticker) {
-		clearInterval(ticker);
-		ticker = undefined;
-	}
-}
-
-function tick(): void {
-	now = Date.now();
-
-	for (const [key, entry] of entries) {
-		if (entry.deadline <= now) entries.delete(key);
-	}
-
-	if (entries.size === 0) stop();
-}
-
-export const settingsReverts = {
 	/** Drops the offer on a key, as once its value is reverted. */
 	clear(key: string): void {
-		entries.delete(key);
+		this.#entries.delete(key);
 
-		if (entries.size === 0) stop();
-	},
+		if (this.#entries.size === 0) this.#stop();
+	}
 
 	/** The offer on a key, or undefined when the field shows no Revert button. */
 	entry(key: string): SettingsRevertEntry | undefined {
-		return entries.get(key);
-	},
+		return this.#entries.get(key);
+	}
 
-	/** Holds what a key was before its commit, for the window a field offers its Revert. */
+	/** The clock the offers count down against. */
+	now(): number {
+		return this.#now;
+	}
+
+	/** Holds what a key stood before the window's first commit, for the window's length. */
 	record(key: string, previous: string | boolean | undefined): void {
 		// the advanced switch is the form's own door, not a change to offer back
 		if (key === SETTINGS_KEYS.SHOW_ADVANCED_SETTINGS) return;
 
-		entries.set(key, { deadline: Date.now() + SETTINGS_REVERT_WINDOW_MS, previous });
+		const existing = this.#entries.get(key);
 
-		if (!ticker) ticker = setInterval(tick, 1000);
-	},
+		// a second commit inside the window keeps the first one's value to go back to
+		if (existing && existing.deadline > Date.now()) return;
+
+		this.#entries.set(key, { deadline: Date.now() + SETTINGS_REVERT_WINDOW_MS, previous });
+
+		if (!this.#ticker) this.#ticker = setInterval(() => this.#tick(), 1000);
+	}
 
 	/** Whole seconds left on a key's offer, counting down. */
 	secondsLeft(key: string): number {
-		const entry = entries.get(key);
+		const entry = this.#entries.get(key);
 
 		if (!entry) return 0;
 
-		return Math.max(0, Math.ceil((entry.deadline - now) / 1000));
+		return Math.max(0, Math.ceil((entry.deadline - this.#now) / 1000));
 	}
-};
+
+	#stop(): void {
+		if (this.#ticker) {
+			clearInterval(this.#ticker);
+			this.#ticker = undefined;
+		}
+	}
+
+	#tick(): void {
+		this.#now = Date.now();
+
+		for (const [key, entry] of this.#entries) {
+			if (entry.deadline <= this.#now) this.#entries.delete(key);
+		}
+
+		if (this.#entries.size === 0) this.#stop();
+	}
+}
+
+export const settingsReverts = new SettingsRevertsStore();
