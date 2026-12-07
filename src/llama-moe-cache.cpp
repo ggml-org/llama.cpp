@@ -22,6 +22,7 @@
 #include <stdexcept>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #if defined(__linux__)
@@ -793,6 +794,7 @@ struct llama_moe_cache::impl {
 
     std::unique_ptr<moe_cache_reader> reader;
     std::vector<moe_cache_reader::range> uploads;
+    std::unordered_set<const ggml_tensor *> pinned;
 
     // LLAMA_MOE_CACHE_TRACE: the selected experts of each slot lookup, for a simulator of the cache
     FILE * trace = nullptr;
@@ -1106,48 +1108,6 @@ struct llama_moe_cache::impl {
         }
         ggml_backend_buffer_set_usage(buf_host.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
 
-        // when the mmap'd experts do not fit in the page cache, read the uploaded experts with direct I/O
-        // close to the limit the page cache still serves most of the misses after the first batches, so mmap stays faster in decode
-        // LLAMA_MOE_CACHE_DIRECT_IO=0/1 turns it off/on
-        size_t mapped = 0;
-        {
-            const auto mappings = model.get_mappings();
-            for (const layer & l : layers) {
-                for (const ggml_tensor * t : l.experts) {
-                    const uint8_t * data = (const uint8_t *) t->data;
-                    for (const auto & m : mappings) {
-                        if (data >= (const uint8_t *) m.addr && data + ggml_nbytes(t) <= (const uint8_t *) m.addr + m.size) {
-                            mapped += ggml_nbytes(t);
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-        const char * env_direct_io = getenv("LLAMA_MOE_CACHE_DIRECT_IO");
-        const size_t mem_avail     = mapped > 0 ? llama_moe_cache_mem_available() : 0;
-        bool direct_io = mem_avail > 0 && (double) mapped > 1.2*(double) mem_avail;
-        if (env_direct_io != nullptr && *env_direct_io != '\0') {
-            direct_io = atoi(env_direct_io) != 0;
-        }
-        if (mapped > 0 && !no_alloc) {
-            LLAMA_LOG_INFO("%s: %.2f GiB of mmap'd host experts, %.2f GiB of memory available, direct I/O %s%s\n", __func__,
-                mapped/1024.0/1024.0/1024.0, mem_avail/1024.0/1024.0/1024.0, direct_io ? "on" : "off",
-                env_direct_io != nullptr && *env_direct_io != '\0' ? " (LLAMA_MOE_CACHE_DIRECT_IO)" : "");
-        }
-        if (direct_io && mapped > 0 && !no_alloc) {
-            std::vector<ggml_backend_t> cache_backends;
-            for (const device & d : devices) {
-                if (d.host_bytes > 0) {
-                    cache_backends.push_back(d.backend);
-                }
-            }
-            reader = std::make_unique<moe_cache_reader>(model, cache_backends);
-            if (reader->stages.empty()) {
-                reader.reset();
-            }
-        }
-
         for (size_t id = 0; id < devices.size(); ++id) {
             const device & d = devices[id];
             if (d.host_bytes == 0) {
@@ -1164,8 +1124,8 @@ struct llama_moe_cache::impl {
             }
         }
 
-        // the misses are uploaded from the host experts, pin them if they are mmap'd
         if (!no_alloc) {
+            // pin the mmap'd host experts that fit in the pin budget so their uploads use fast DMA
             std::map<ggml_backend_reg_t, std::vector<const ggml_tensor *>> reg_experts;
             for (const group & g : groups) {
                 if (g.n_slots == 0) {
@@ -1177,8 +1137,61 @@ struct llama_moe_cache::impl {
                     experts.insert(experts.end(), layers[il].experts.begin(), layers[il].experts.end());
                 }
             }
+            const size_t mem_before = llama_moe_cache_mem_available();
+            size_t newly_pinned = 0;
             for (const auto & [reg, experts] : reg_experts) {
-                model.pin_mapped_weights(reg, experts);
+                newly_pinned += model.pin_mapped_weights(reg, experts);
+            }
+
+            // when the unpinned mmap'd experts do not fit in the remaining page cache, read them with direct I/O
+            // close to the limit the page cache still serves most of the misses after the first batches, so mmap stays faster in decode
+            // LLAMA_MOE_CACHE_DIRECT_IO=0/1 turns it off/on
+            size_t mapped = 0;
+            const auto mappings = model.get_mappings();
+            for (const layer & l : layers) {
+                for (const ggml_tensor * t : l.experts) {
+                    if (model.is_mapped_weight_pinned(t)) {
+                        pinned.insert(t);
+                        continue;
+                    }
+                    const uint8_t * data = (const uint8_t *) t->data;
+                    for (const auto & m : mappings) {
+                        if (data >= (const uint8_t *) m.addr && data + ggml_nbytes(t) <= (const uint8_t *) m.addr + m.size) {
+                            mapped += ggml_nbytes(t);
+                            break;
+                        }
+                    }
+                }
+            }
+            if (mapped > 0) {
+                const char * env_direct_io = getenv("LLAMA_MOE_CACHE_DIRECT_IO");
+                const size_t mem_after     = llama_moe_cache_mem_available();
+                size_t mem_avail = mem_after;
+                if (mem_after > 0) {
+                    // on Windows WDDM, cudaHostRegister defers locking pages until first GPU use
+                    const size_t dropped  = mem_before > mem_after ? mem_before - mem_after : 0;
+                    const size_t deferred = newly_pinned > dropped ? newly_pinned - dropped : 0;
+                    mem_avail = mem_after > deferred ? mem_after - deferred : 0;
+                }
+                bool direct_io = mem_after > 0 && (double) mapped > 1.2*(double) mem_avail;
+                if (env_direct_io != nullptr && *env_direct_io != '\0') {
+                    direct_io = atoi(env_direct_io) != 0;
+                }
+                LLAMA_LOG_INFO("%s: %.2f GiB of %smmap'd host experts, %.2f GiB of memory available, direct I/O %s%s\n", __func__,
+                    mapped/1024.0/1024.0/1024.0, pinned.empty() ? "" : "unpinned ", mem_avail/1024.0/1024.0/1024.0, direct_io ? "on" : "off",
+                    env_direct_io != nullptr && *env_direct_io != '\0' ? " (LLAMA_MOE_CACHE_DIRECT_IO)" : "");
+                if (direct_io) {
+                    std::vector<ggml_backend_t> cache_backends;
+                    for (const device & d : devices) {
+                        if (d.host_bytes > 0) {
+                            cache_backends.push_back(d.backend);
+                        }
+                    }
+                    reader = std::make_unique<moe_cache_reader>(model, cache_backends);
+                    if (reader->stages.empty()) {
+                        reader.reset();
+                    }
+                }
             }
         }
     }
@@ -1393,13 +1406,14 @@ struct llama_moe_cache::impl {
             const ggml_tensor * w    = l.experts[ip];
             ggml_tensor       * bank = g.banks[ip];
             const size_t expert_size = w->nb[2];
+            const bool use_reader    = reader && !pinned.count(w);
             for (size_t i = 0; i < fills.size();) {
                 size_t n = 1;
                 while (i + n < fills.size() && fills[i + n].expert == fills[i].expert + (int32_t) n && fills[i + n].slot == fills[i].slot + (int32_t) n) {
                     n++;
                 }
                 const uint8_t * src = (const uint8_t *) w->data + fills[i].expert*expert_size;
-                if (reader) {
+                if (use_reader) {
                     uploads.push_back({ bank, fills[i].slot*expert_size, src, n*expert_size });
                 } else {
                     ggml_backend_tensor_set_async(backend, bank, src, fills[i].slot*expert_size, n*expert_size);
@@ -1555,7 +1569,7 @@ int64_t llama_moe_cache::copy_experts(ggml_backend_t backend, const ggml_tensor 
 }
 
 bool llama_moe_cache::upload_experts(const ggml_tensor * w, ggml_tensor * dst, size_t offset, size_t size) {
-    if (!pimpl->reader) {
+    if (!pimpl->reader || pimpl->pinned.count(w)) {
         return false;
     }
     pimpl->uploads.push_back({ dst, offset, (const uint8_t *) w->data + offset, size });

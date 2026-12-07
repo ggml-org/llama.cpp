@@ -2671,16 +2671,16 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_model::memory_breakdown() con
     return ret;
 }
 
-void llama_model::pin_mapped_weights(ggml_backend_reg_t reg, const std::vector<const ggml_tensor *> & weights) const {
+size_t llama_model::pin_mapped_weights(ggml_backend_reg_t reg, const std::vector<const ggml_tensor *> & weights) const {
     // -lm mmap and --no-host keep the weights pageable
     if (params.load_mode != LLAMA_LOAD_MODE_AUTO || params.no_host || pimpl->mappings.empty()) {
-        return;
+        return 0;
     }
 
     auto * pin_fn   = (bool (*)(void *, size_t)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_register_host_buffer");
     auto * unpin_fn = (void (*)(void *))         ggml_backend_reg_get_proc_address(reg, "ggml_backend_unregister_host_buffer");
     if (pin_fn == nullptr || unpin_fn == nullptr) {
-        return;
+        return 0;
     }
 
     std::lock_guard<std::mutex> lock(pimpl->pinned_mutex);
@@ -2708,15 +2708,27 @@ void llama_model::pin_mapped_weights(ggml_backend_reg_t reg, const std::vector<c
         }
     }
     if (ranges.empty()) {
-        return;
+        return 0;
     }
 
-    // pinned pages cannot be evicted, so pin at most half of the RAM and leave 4 GiB free; on Windows they also count against the shared GPU memory of every GPU in use (50-80% of the RAM)
+    // pinned pages cannot be evicted, so pin at most half of the RAM and leave 4 GiB free
+    // on Windows WDDM, CUDA maps every registered range into each initialized GPU against the system-wide shared GPU memory limit (50-80% of RAM)
     size_t ram_free;
     size_t ram_total;
     ggml_backend_dev_memory(ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU), &ram_free, &ram_total);
-    const size_t margin   = 4ull*1024*1024*1024;
-    const size_t budget   = ram_total/2 > margin ? ram_total/2 - margin : 0;
+    const size_t margin = 4ull*1024*1024*1024;
+    size_t budget       = ram_total/2 > margin ? ram_total/2 - margin : 0;
+#ifdef _WIN32
+    size_t n_dev = 0;
+    for (const auto & d : devices) {
+        if (ggml_backend_dev_backend_reg(d.dev) == reg) {
+            n_dev++;
+        }
+    }
+    if (n_dev > 1) {
+        budget /= n_dev;
+    }
+#endif
     const size_t rem_free = ram_free > margin ? ram_free - margin : 0;
     const size_t rem      = std::min(budget > pimpl->pinned_bytes ? budget - pimpl->pinned_bytes : 0, rem_free);
 
@@ -2741,6 +2753,15 @@ void llama_model::pin_mapped_weights(ggml_backend_reg_t reg, const std::vector<c
     } else if (n_pinned > 0) {
         LLAMA_LOG_WARN("%s: pinned %.2f of %.2f MiB of mmap'd weights, uploads from the others are slower\n", __func__, n_pinned/1024.0/1024.0, n_bytes/1024.0/1024.0);
     }
+    return n_pinned;
+}
+
+bool llama_model::is_mapped_weight_pinned(const ggml_tensor * tensor) const {
+    if (tensor == nullptr || tensor->data == nullptr) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(pimpl->pinned_mutex);
+    return pimpl->pinned.count(tensor->data) > 0;
 }
 
 uint64_t llama_model::n_elements() const {

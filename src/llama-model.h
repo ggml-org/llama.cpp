@@ -1038,9 +1038,10 @@ struct llama_model {
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
 
-    // with -lm auto (unless --no-host), page-lock the mmap'd data of these weights in place for faster uploads, up to half of the RAM minus 4 GiB
-    // thread safe, already-pinned weights are skipped, the pages stay pinned until the model is freed
-    void pin_mapped_weights(ggml_backend_reg_t reg, const std::vector<const ggml_tensor *> & weights) const;
+    // with -lm auto (unless --no-host), page-lock the mmap'd data of these weights in place for faster uploads, up to half of the RAM minus 4 GiB (divided among GPUs on Windows)
+    // thread safe, already-pinned weights are skipped, returns the bytes newly pinned, the pages stay pinned until the model is freed
+    size_t pin_mapped_weights(ggml_backend_reg_t reg, const std::vector<const ggml_tensor *> & weights) const;
+    bool is_mapped_weight_pinned(const ggml_tensor * tensor) const;
 
     // total number of parameters in the model
     uint64_t n_elements() const;
