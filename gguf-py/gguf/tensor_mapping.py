@@ -36,6 +36,7 @@ class TensorNameMap:
             "embed_tokens",                              # qwen3-embedding
             "model.embed",                               # talkie
             "embedding",                                 # metis16
+            "transf_decoder._decoder.embedding.token_embedding", # cohere-asr-v2
         ),
 
         # Masked embeddings
@@ -124,6 +125,7 @@ class TensorNameMap:
             "final_norm",                              # modern-bert
             "model.norm",                              # cogvlm
             "model.embedding_norm",                    # lfm3
+            "transf_decoder._decoder.final_norm", # cohere-asr-v2
         ),
 
         MODEL_TENSOR.OUTPUT_RES_QUERY: (
@@ -273,6 +275,7 @@ class TensorNameMap:
             "head.layers.{bid}.norm1",  # laya
             "model.layers.{bid}.attn_norm",                         # inkling2
             "model.layers.{bid}.pre_attention_norm",                # domynedge
+            "transf_decoder._decoder.layers.{bid}.self_norm", # cohere-asr-v2
         ),
 
         # Attention norm 2
@@ -333,6 +336,7 @@ class TensorNameMap:
             "backbone.layers.{bid}.mixer.q_proj",                        # nemotron-h
             "model.blocks.{bid}.attn.attn_query",                        # talkie
             "model.layers.{bid}.attn.wq_du",                             # inkling2
+            "transf_decoder._decoder.layers.{bid}.self_attention.q_proj", # cohere-asr-v2
         ),
 
         # Attention key
@@ -356,6 +360,7 @@ class TensorNameMap:
             "backbone.layers.{bid}.mixer.k_proj",                      # nemotron-h
             "model.blocks.{bid}.attn.attn_key",                        # talkie
             "model.layers.{bid}.attn.wk_dv",                           # inkling2
+            "transf_decoder._decoder.layers.{bid}.self_attention.k_proj", # cohere-asr-v2
         ),
 
         # Attention value
@@ -378,6 +383,7 @@ class TensorNameMap:
             "backbone.layers.{bid}.mixer.v_proj",                        # nemotron-h
             "model.blocks.{bid}.attn.attn_value",                        # talkie
             "model.layers.{bid}.attn.wv_dv",                             # inkling2
+            "transf_decoder._decoder.layers.{bid}.self_attention.v_proj", # cohere-asr-v2
         ),
 
         # Attention output
@@ -423,6 +429,7 @@ class TensorNameMap:
             "head.layers.{bid}.self_attn.out_proj",  # laya
             "layers.{bid}.mixer.out",                                       # metis16
             "model.layers.{bid}.attn.wo_ud",                                # inkling2
+            "transf_decoder._decoder.layers.{bid}.self_attention.o_proj", # cohere-asr-v2
         ),
 
         # Attention output norm
@@ -635,6 +642,7 @@ class TensorNameMap:
             "layers.{bid}.mlp_norm",                                         # modern-bert
             "head.layers.{bid}.norm2",  # laya
             "model.layers.{bid}.mlp_norm",                                   # inkling2
+            "transf_decoder._decoder.layers.{bid}.ffn_norm", # cohere-asr-v2
         ),
 
         # Pre feed-forward norm
@@ -773,6 +781,7 @@ class TensorNameMap:
             "model.blocks.{bid}.mlp.mlp_linear",                      # talkie
             "head.layers.{bid}.linear1",  # laya
             "layers.{bid}.feed_forward.up",  # ergo
+            "transf_decoder._decoder.layers.{bid}.ffn.up_proj", # cohere-asr-v2
         ),
 
         MODEL_TENSOR.FFN_UP_EXP: (
@@ -832,6 +841,7 @@ class TensorNameMap:
             "model.layers.{bid}.mlp.language_mlp.gate_proj",  # cogvlm
             "model.blocks.{bid}.mlp.mlp_gate",                # talkie
             "model.layers.{bid}.feedforward.gate_proj",       # domynedge
+            "transf_decoder._decoder.layers.{bid}.ffn.gate_proj", # cohere-asr-v2
         ),
 
         MODEL_TENSOR.FFN_GATE_EXP: (
@@ -1016,6 +1026,7 @@ class TensorNameMap:
             "model.blocks.{bid}.mlp.mlp_resid",                       # talkie
             "head.layers.{bid}.linear2",  # laya
             "layers.{bid}.feed_forward.down",  # ergo
+            "transf_decoder._decoder.layers.{bid}.ffn.down_proj", # cohere-asr-v2
         ),
 
         MODEL_TENSOR.FFN_DOWN_EXP: (
@@ -1069,6 +1080,7 @@ class TensorNameMap:
             "model.layers.{bid}.attention.query_layernorm",                   # apertus
             "model.blocks.{bid}.attn.head_gain.head_g",                       # talkie
             "layers.{bid}.attention.q_norm",  # ergo
+            "transf_decoder._decoder.layers.{bid}.self_attention.q_norm", # cohere-asr-v2
         ),
 
         MODEL_TENSOR.ATTN_K_NORM: (
@@ -1088,6 +1100,7 @@ class TensorNameMap:
             "model.layers.{bid}.attention.key_layernorm",                     # apertus
             "model.layers.{bid}.attention.k_norm",                            # domynedge
             "layers.{bid}.attention.k_norm",  # ergo
+            "transf_decoder._decoder.layers.{bid}.self_attention.k_norm", # cohere-asr-v2
         ),
 
         MODEL_TENSOR.ROPE_FREQS: (
@@ -1592,34 +1605,47 @@ class TensorNameMap:
             "decoder.block.{bid}.layer.1.layer_norm", # t5
             "joint_head.layers.{bid}.norm2",  # clef
             "joint_head.evidence_layers.{bid}.query_norm",  # clef
+            "transf_decoder._decoder.layers.{bid}.cross_norm", # cohere-asr-v2
         ),
 
         MODEL_TENSOR.DEC_CROSS_ATTN_Q: (
             "decoder.block.{bid}.layer.1.EncDecAttention.q", # t5
             "joint_head.layers.{bid}.multihead_attn.q",  # clef
             "joint_head.evidence_layers.{bid}.attention.q",  # clef
+            "transf_decoder._decoder.layers.{bid}.cross_attention.q_proj", # cohere-asr-v2
         ),
 
         MODEL_TENSOR.DEC_CROSS_ATTN_K: (
             "decoder.block.{bid}.layer.1.EncDecAttention.k", # t5
             "joint_head.layers.{bid}.multihead_attn.k",  # clef
             "joint_head.evidence_layers.{bid}.attention.k",  # clef
+            "transf_decoder._decoder.layers.{bid}.cross_attention.k_proj", # cohere-asr-v2
         ),
 
         MODEL_TENSOR.DEC_CROSS_ATTN_V: (
             "decoder.block.{bid}.layer.1.EncDecAttention.v", # t5
             "joint_head.layers.{bid}.multihead_attn.v",  # clef
             "joint_head.evidence_layers.{bid}.attention.v",  # clef
+            "transf_decoder._decoder.layers.{bid}.cross_attention.v_proj", # cohere-asr-v2
         ),
 
         MODEL_TENSOR.DEC_CROSS_ATTN_OUT: (
             "decoder.block.{bid}.layer.1.EncDecAttention.o", # t5
             "joint_head.layers.{bid}.multihead_attn.out_proj",  # clef
             "joint_head.evidence_layers.{bid}.attention.out_proj",  # clef
+            "transf_decoder._decoder.layers.{bid}.cross_attention.o_proj", # cohere-asr-v2
         ),
 
         MODEL_TENSOR.DEC_CROSS_ATTN_REL_B: (
             "decoder.block.{bid}.layer.1.EncDecAttention.relative_attention_bias", # t5
+        ),
+
+        MODEL_TENSOR.DEC_CROSS_ATTN_Q_NORM: (
+            "transf_decoder._decoder.layers.{bid}.cross_attention.q_norm", # cohere-asr-v2
+        ),
+
+        MODEL_TENSOR.DEC_CROSS_ATTN_K_NORM: (
+            "transf_decoder._decoder.layers.{bid}.cross_attention.k_norm", # cohere-asr-v2
         ),
 
         MODEL_TENSOR.DEC_FFN_NORM: (

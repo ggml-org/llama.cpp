@@ -57,6 +57,7 @@ TEXT_MODEL_MAP: dict[str, str] = {
     "Cohere2MoeForCausalLM": "command_r",
     "Cohere2ForCausalLM": "command_r",
     "CohereForCausalLM": "command_r",
+    "CohereAsrV2ForConditionalGeneration": "cohere_asr",
     "DbrxForCausalLM": "dbrx",
     "DeciLMForCausalLM": "deci",
     "PplxDeciderModel": "pplx_decider",

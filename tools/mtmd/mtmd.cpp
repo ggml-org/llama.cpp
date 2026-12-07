@@ -1874,17 +1874,25 @@ struct mtmd_tokenizer {
         }
 
         if (vocab != nullptr) {
-            if (add_special && llama_vocab_get_add_bos(vocab)) {
+            // an encoder-decoder model starts the decoder sequence with its decoder start token instead of BOS
+            const llama_model * tmodel = ctx->text_model;
+            llama_token tok_first = LLAMA_TOKEN_NULL;
+            if (tmodel && llama_model_has_encoder(tmodel) && llama_model_has_decoder(tmodel)) {
+                tok_first = llama_model_decoder_start_token(tmodel);
+            } else if (llama_vocab_get_add_bos(vocab)) {
+                tok_first = llama_vocab_bos(vocab);
+            }
+            if (add_special && tok_first != LLAMA_TOKEN_NULL) {
                 // if first chunk is text, we add BOS token to first text chunk
                 // otherwise, create a new text chunk with BOS token
                 if (!cur.entries.empty() && cur.entries[0].type == MTMD_INPUT_CHUNK_TYPE_TEXT) {
                     // add BOS token to the beginning of first text chunk
-                    cur.entries[0].tokens_text.insert(cur.entries[0].tokens_text.begin(), llama_vocab_bos(vocab));
+                    cur.entries[0].tokens_text.insert(cur.entries[0].tokens_text.begin(), tok_first);
                 } else {
                     // create a new text chunk with BOS token at the beginning
                     mtmd_input_chunk bos_chunk{
                         MTMD_INPUT_CHUNK_TYPE_TEXT,
-                        {llama_vocab_bos(vocab)},
+                        {tok_first},
                         nullptr, // image tokens
                         nullptr, // audio tokens
                     };

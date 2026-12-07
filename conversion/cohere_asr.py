@@ -11,7 +11,7 @@ import torch
 if TYPE_CHECKING:
     from torch import Tensor
 
-from .base import MmprojModel, ModelBase, gguf
+from .base import MmprojModel, ModelBase, TextModel, gguf
 
 
 def _is_cohere_asr_v2_checkpoint(dir_model: Path) -> bool:
@@ -29,6 +29,54 @@ def _load_cohere_asr_v2_hparams(dir_model: Path) -> dict[str, Any]:
         config = json.load(f)
     config["text_config"] = config["decoder_config"]
     return config
+
+
+@ModelBase.register("CohereAsrV2ForConditionalGeneration")
+@ModelBase.example("CohereLabs/cohere-transcribe-2.0-nano", "CohereLabs/cohere-transcribe-2.0")
+class CohereAsrV2Model(TextModel):
+    model_arch = gguf.MODEL_ARCH.COHERE_ASR_V2
+
+    def set_vocab(self):
+        # sentencepiece-style BPE with byte fallback, the llama tokenizer merges by score
+        vocab = gguf.LlamaHfVocab(self.dir_model)
+        with open(self.dir_model / "tokenizer.json", encoding="utf-8") as f:
+            merges = json.load(f)["model"]["merges"]
+        rank: dict[str, int] = {}
+        for i, m in enumerate(merges):
+            a, b = m.split(" ", 1) if isinstance(m, str) else m
+            rank.setdefault(a + b, i)
+
+        tokens, scores, toktypes = [], [], []
+        for text, _, toktype in vocab.all_tokens():
+            tokens.append(text)
+            r = rank.get(text.decode("utf-8"))
+            scores.append(-float(r + 1) if r is not None else 0.0)
+            toktypes.append(toktype)
+        assert len(tokens) == vocab.vocab_size
+
+        self.gguf_writer.add_tokenizer_model("llama")
+        self.gguf_writer.add_tokenizer_pre("default")
+        self.gguf_writer.add_token_list(tokens)
+        self.gguf_writer.add_token_scores(scores)
+        self.gguf_writer.add_token_types(toktypes)
+        self.gguf_writer.add_add_space_prefix(True)
+        # the prompt is built from special tokens, no bos
+        self.gguf_writer.add_add_bos_token(False)
+        self.gguf_writer.add_add_eos_token(False)
+        gguf.SpecialVocab(self.dir_model, n_vocab=len(tokens)).add_to_gguf(self.gguf_writer)
+
+    def set_gguf_parameters(self):
+        super().set_gguf_parameters()
+        assert self.hparams["tie_word_embeddings"] and not self.hparams["attention_bias"] and not self.hparams["mlp_bias"]
+        self.gguf_writer.add_decoder_start_token_id(self.hparams["decoder_start_token_id"])
+
+    @classmethod
+    def filter_tensors(cls, item: tuple[str, Callable[[], Tensor]]) -> tuple[str, Callable[[], Tensor]] | None:
+        name, _ = item
+        # the bridge to the encoder width belongs to the mmproj
+        if not name.startswith("transf_decoder._decoder.") or name == "transf_decoder._decoder.encoder_bridge.weight":
+            return None
+        return super().filter_tensors(item)
 
 
 @ModelBase.register("CohereAsrV2ForConditionalGeneration")
