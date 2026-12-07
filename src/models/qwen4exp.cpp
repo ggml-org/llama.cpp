@@ -653,7 +653,11 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llama_model & model, const llm_
     graph(model, params, no_build{}) {
     GGML_ASSERT(hparams.n_layer_nextn > 0 && "QWEN4EXP MTP requires n_layer_nextn > 0");
     GGML_ASSERT(hparams.n_layer_nextn == 1 && "QWEN4EXP MTP currently only supports a single MTP block");
-    GGML_ASSERT(ubatch.token && "QWEN4EXP MTP requires token input");
+    // An embedding-only batch is legal here (the mmproj/vision path decodes image embeddings, not ids), and
+    // the rest of this graph already handles it the way qwen35moe/bailingmoe3 do: `ubatch.token ? get_rows : embd`
+    // below. Refusing it turned every vision request into a 502 abort at graph build time instead of a draft-less
+    // answer (engine#3926).
+    ASSERT_EMBD_OR_TOKEN(ubatch);
 
     const int64_t hc     = hparams.dsv4_hc_mult;
     const int64_t hc_dim = hc * n_embd;
