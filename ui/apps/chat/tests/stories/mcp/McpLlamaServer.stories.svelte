@@ -62,11 +62,11 @@
 >
 	<StateGallery columns={2} minItemWidth="24rem">
 		<StateGalleryItem label="Several tools">
-			<McpLlamaServerCard server={imcp} />
+			<McpLlamaServerCard onDetails={() => console.log('details')} server={imcp} />
 		</StateGalleryItem>
 
 		<StateGalleryItem label="One tool">
-			<McpLlamaServerCard server={filesystem} />
+			<McpLlamaServerCard onDetails={() => console.log('details')} server={filesystem} />
 		</StateGalleryItem>
 	</StateGallery>
 </Story>

@@ -14,10 +14,11 @@
 
 	// what extensions manage from Settings, e.g. the MCP servers: an empty state until something is added
 	const pages = $derived(registry.contributions('settingsActions'));
+	const isOff = $derived(!(enabled ?? toolsStore.isSourceEnabled(ToolSource.MCP)));
 </script>
 
 <div class="flex h-full flex-col gap-6">
-	{#if !(enabled ?? toolsStore.isSourceEnabled(ToolSource.MCP))}
+	{#if isOff}
 		<p class="text-body-sm text-muted-foreground">
 			MCP is off. Turn on Enable MCP in General to add and use MCP servers.
 		</p>

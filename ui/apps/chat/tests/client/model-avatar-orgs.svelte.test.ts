@@ -22,7 +22,11 @@ const avatars = (container: HTMLElement) => container.querySelectorAll('img').le
 
 function setGrouping(grouped: boolean) {
 	settingsStore.updateConfig(SETTINGS_KEYS.GROUP_MODELS_BY_FAMILY, grouped);
-	settingsStore.updateConfig(SETTINGS_KEYS.USE_HUGGING_FACE_HUB, true);
+	// the Hub's MCP server turns the Hub on, for the avatars
+	settingsStore.updateConfig(
+		SETTINGS_KEYS.MCP_SERVERS,
+		JSON.stringify([{ enabled: true, id: 'hf', url: 'https://huggingface.co/mcp' }])
+	);
 }
 
 beforeEach(() => {

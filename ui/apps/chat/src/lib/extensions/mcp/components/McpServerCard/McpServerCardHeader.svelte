@@ -1,16 +1,10 @@
 <script lang="ts">
-	import { type MCPServerInfo, MCPTransportType } from '@ggml-org/llama-mcp';
-	import { Badge } from '@ggml-org/llama-ui/ui/badge';
+	import type { MCPServerInfo } from '@ggml-org/llama-mcp';
+	import { McpServerIdentity } from '#lib/extensions/mcp/components/index.ts';
 	import { Switch } from '@ggml-org/llama-ui/ui/switch';
-	import {
-		McpCapabilitiesBadges,
-		McpServerIdentity
-	} from '#lib/extensions/mcp/components/index.ts';
-	import {
-		MCP_TRANSPORT_ICONS,
-		MCP_TRANSPORT_LABELS
-	} from '#lib/extensions/mcp/constants/index.ts';
-	import type { MCPCapabilitiesInfo } from '#lib/extensions/mcp/types.ts';
+	import { ChevronRight } from '@lucide/svelte';
+	import { MCP_SERVER_CARD_TEXT as TEXT } from '#lib/extensions/mcp/constants/index.ts';
+	import type { Snippet } from 'svelte';
 
 	interface Props {
 		displayName: string;
@@ -18,61 +12,72 @@
 		enabled: boolean;
 		disabled?: boolean;
 		onToggle: (enabled: boolean) => void;
-		onBrowseResources?: () => void;
+		/** Opens the server's details: the name and status are the way in. */
+		onDetails: () => void;
 		serverInfo?: MCPServerInfo;
-		capabilities?: MCPCapabilitiesInfo;
-		transportType?: MCPTransportType;
+		/** How the server is doing, in plain words, with its lamp. */
+		statusLabel: string;
+		statusLampClass: string;
+		/** Controls drawn before the switch, such as the actions menu. */
+		actions?: Snippet;
 	}
 
 	let {
-		capabilities,
+		actions,
 		disabled = false,
 		displayName,
 		enabled,
 		faviconUrl,
-		onBrowseResources,
+		onDetails,
 		onToggle,
 		serverInfo,
-		transportType
+		statusLabel,
+		statusLampClass
 	}: Props = $props();
 </script>
 
-<div class="space-y-3">
-	<div class="flex items-start justify-between gap-3">
-		<div class="flex min-w-0 flex-col gap-3">
-			<div class="inline-flex items-center gap-2">
-				<McpServerIdentity
-					{displayName}
-					{faviconUrl}
-					iconClass="size-icon-lg"
-					iconRounded="rounded"
-					nameClass="leading-6 font-medium"
-					{serverInfo}
-				/>
-			</div>
+<!-- who the server is and whether it works; the name and status open the details, the
+     controls at the end stay apart from them -->
+<div class="flex items-start gap-3">
+	<button
+		aria-label="{TEXT.DETAILS}: {displayName}"
+		class="group/details -m-1 flex min-w-0 flex-1 cursor-pointer flex-col items-start gap-2 rounded-md p-1 text-left outline-none focus-visible:ring-3 focus-visible:ring-ring/50"
+		onclick={onDetails}
+		type="button"
+	>
+		<span class="flex max-w-full min-w-0 items-center gap-1">
+			<McpServerIdentity
+				{displayName}
+				{faviconUrl}
+				iconClass="size-icon-lg"
+				iconRounded="rounded"
+				nameClass="leading-6 font-medium"
+				{serverInfo}
+				showVersion={false}
+				showWebsite={false}
+			/>
 
-			{#if capabilities || transportType}
-				<div class="flex flex-wrap items-center gap-1.5">
-					{#if transportType}
-						{@const TransportIcon = MCP_TRANSPORT_ICONS[transportType]}
-						<Badge class="h-5 gap-1 px-1.5 text-caption-sm" variant="outline">
-							{#if TransportIcon}
-								<TransportIcon class="size-icon-xs" />
-							{/if}
+			<ChevronRight
+				class="size-icon-sm shrink-0 text-muted-foreground transition-transform duration-200 ease-out-quint group-hover/details:translate-x-0.5 group-hover/details:text-foreground"
+			/>
+		</span>
 
-							{MCP_TRANSPORT_LABELS[transportType] || transportType}
-						</Badge>
-					{/if}
+		<span class="flex items-center gap-1.5 text-caption text-muted-foreground">
+			<span class="size-2 shrink-0 rounded-full {statusLampClass}"></span>
 
-					{#if capabilities}
-						<McpCapabilitiesBadges {capabilities} {onBrowseResources} />
-					{/if}
-				</div>
-			{/if}
-		</div>
+			{statusLabel}
+		</span>
+	</button>
 
-		<div class="flex shrink-0 items-center pl-2">
-			<Switch checked={enabled} {disabled} onCheckedChange={onToggle} />
-		</div>
+	<div class="flex shrink-0 items-center gap-1">
+		{@render actions?.()}
+
+		<Switch
+			aria-label="Use {displayName}"
+			checked={enabled}
+			class="ml-1"
+			{disabled}
+			onCheckedChange={onToggle}
+		/>
 	</div>
 </div>
