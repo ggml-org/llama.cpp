@@ -1529,6 +1529,10 @@ struct mtmd_context {
                 {
                     audio_preproc = std::make_unique<mtmd_audio_preprocessor_nemotron_transcribe>(models.a.get());
                 } break;
+            case PROJECTOR_TYPE_COHERE_ASR_V2:
+                {
+                    audio_preproc = std::make_unique<mtmd_audio_preprocessor_cohere_asr_v2>(models.a.get());
+                } break;
             case PROJECTOR_TYPE_GEMMA4UA:
                 {
                     aud_beg = "<|audio>";

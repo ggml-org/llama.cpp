@@ -111,6 +111,7 @@ add_library(mtmd
             models/youtuvl.cpp
             models/yasa2.cpp
             models/parakeet.cpp
+            models/cohere-asr-v2.cpp
             )
 
 set_target_properties(mtmd PROPERTIES

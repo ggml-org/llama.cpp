@@ -370,6 +370,7 @@ MMPROJ_MODEL_MAP: dict[str, str] = {
     "ClefOmniModel": "clef",
     "CogVLMForCausalLM": "cogvlm",
     "Cohere2VisionForConditionalGeneration": "command_r",
+    "CohereAsrV2ForConditionalGeneration": "cohere_asr",
     "PplxDeciderModel": "pplx_decider",
     "VllmD3Model": "vllm_d3",
     "DeepseekOCR2ForCausalLM": "deepseek",
