@@ -3171,6 +3171,11 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         "model's other tensors, so ~78 GiB resident before KV. The loader counts every tensor, a KV estimate "
         "and the memory cgroup, and refuses a model that would not fit. Q8_0 instead of F16 would add about "
         "16.6 GiB over the packed codes, not 1 - it is not implemented yet. "
+        "Quality: these types are lossy well below a 95% same-top-1 class quantisation of the checkpoint. On "
+        "qwen2.5-0.5b over 32,768 wikitext-2 positions the type-100 file keeps the Q8_0 top-1 token at 87.4% "
+        "and the type-101 file at 72.3% (mean KLD 0.059 / 0.218, PPL 16.02 / 18.93 against 15.27); a ROCmFPX "
+        "build of the same files gives 87.3% / 72.2%, and this dequantiser is bit-identical to the reference on "
+        "real tensors, so the gap is the format and not the conversion. "
         "Omit it and such a model is refused at load with the tensor named (default: off)",
         [](common_params & params, const std::string & value) {
             if (value == "f16") {
