@@ -4877,6 +4877,48 @@ static bool ggml_vk_has_rebar(const vk::PhysicalDevice & physical_device) {
     return false;
 }
 
+struct vk_device_memory_limits {
+    uint64_t max_memory_allocation_size;
+    uint64_t max_buffer_size;
+    uint64_t suballocation_block_size;
+};
+
+static vk_device_memory_limits ggml_vk_get_device_memory_limits(
+        const vk::PhysicalDeviceMaintenance3Properties & props3,
+        const vk::PhysicalDeviceMaintenance4Properties & props4,
+        bool maintenance4_support) {
+    vk_device_memory_limits limits {};
+
+    const char * force_max_alloc_env = getenv("GGML_VK_FORCE_MAX_ALLOCATION_SIZE");
+    if (force_max_alloc_env != nullptr) {
+        limits.max_memory_allocation_size = std::stoull(force_max_alloc_env);
+    } else if (maintenance4_support) {
+        limits.max_memory_allocation_size = std::min<uint64_t>(props3.maxMemoryAllocationSize, props4.maxBufferSize);
+    } else {
+        limits.max_memory_allocation_size = props3.maxMemoryAllocationSize;
+    }
+
+    const char * force_max_buf_env = getenv("GGML_VK_FORCE_MAX_BUFFER_SIZE");
+    if (force_max_buf_env != nullptr) {
+        limits.max_buffer_size = std::stoull(force_max_buf_env);
+    } else if (maintenance4_support) {
+        limits.max_buffer_size = props4.maxBufferSize;
+    } else {
+        limits.max_buffer_size = limits.max_memory_allocation_size;
+    }
+
+    const char * suballoc_env = getenv("GGML_VK_SUBALLOCATION_BLOCK_SIZE");
+    if (suballoc_env != nullptr) {
+        limits.suballocation_block_size = std::stoull(suballoc_env);
+    } else {
+        // Limit batching of allocations to 1GB by default to avoid fragmentation issues
+        limits.suballocation_block_size = 1024ULL * 1024 * 1024;
+    }
+    limits.suballocation_block_size = std::min(limits.suballocation_block_size, limits.max_memory_allocation_size);
+
+    return limits;
+}
+
 static void ggml_vk_device_start_keepalive(vk_device& device);
 
 vk_device ggml_vk_get_device(size_t idx) {
@@ -5095,35 +5137,10 @@ vk_device ggml_vk_get_device(size_t idx) {
             GGML_LOG_DEBUG("ggml_vulkan: WARNING: Async execution disabled on certain Intel devices.\n");
         }
 
-        const char* GGML_VK_FORCE_MAX_ALLOCATION_SIZE = getenv("GGML_VK_FORCE_MAX_ALLOCATION_SIZE");
-
-        if (GGML_VK_FORCE_MAX_ALLOCATION_SIZE != nullptr) {
-            device->max_memory_allocation_size = std::stoull(GGML_VK_FORCE_MAX_ALLOCATION_SIZE);
-        } else if (maintenance4_support) {
-            device->max_memory_allocation_size = std::min(props3.maxMemoryAllocationSize, props4.maxBufferSize);
-        } else {
-            device->max_memory_allocation_size = props3.maxMemoryAllocationSize;
-        }
-
-        const char* GGML_VK_FORCE_MAX_BUFFER_SIZE = getenv("GGML_VK_FORCE_MAX_BUFFER_SIZE");
-
-        if (GGML_VK_FORCE_MAX_BUFFER_SIZE != nullptr) {
-            device->max_buffer_size = std::stoull(GGML_VK_FORCE_MAX_BUFFER_SIZE);
-        } else if (maintenance4_support) {
-            device->max_buffer_size = props4.maxBufferSize;
-        } else {
-            device->max_buffer_size = device->max_memory_allocation_size;
-        }
-
-        const char* GGML_VK_SUBALLOCATION_BLOCK_SIZE = getenv("GGML_VK_SUBALLOCATION_BLOCK_SIZE");
-
-        if (GGML_VK_SUBALLOCATION_BLOCK_SIZE != nullptr) {
-            device->suballocation_block_size = std::stoull(GGML_VK_SUBALLOCATION_BLOCK_SIZE);
-        } else {
-            // Limit batching of allocations to 1GB by default to avoid fragmentation issues
-            device->suballocation_block_size = 1024*1024*1024;
-        }
-        device->suballocation_block_size = std::min(device->suballocation_block_size, device->max_memory_allocation_size);
+        const vk_device_memory_limits limits = ggml_vk_get_device_memory_limits(props3, props4, maintenance4_support);
+        device->max_memory_allocation_size = limits.max_memory_allocation_size;
+        device->max_buffer_size            = limits.max_buffer_size;
+        device->suballocation_block_size   = limits.suballocation_block_size;
 
         device->subgroup_size = subgroup_props.subgroupSize;
         device->subgroup_size_log2 = uint32_t(log2f(float(device->subgroup_size)));
@@ -6467,10 +6484,6 @@ void ggml_vk_instance_init() {
     }
     GGML_LOG_DEBUG("ggml_vulkan: Found %zu Vulkan devices:\n", vk_instance.device_indices.size());
 
-    const char * force_max_alloc_env = getenv("GGML_VK_FORCE_MAX_ALLOCATION_SIZE");
-    const char * force_max_buf_env   = getenv("GGML_VK_FORCE_MAX_BUFFER_SIZE");
-    const char * suballoc_env        = getenv("GGML_VK_SUBALLOCATION_BLOCK_SIZE");
-
     size_t host_buffer_import_count = 0;
     size_t shared_min_suballoc = SIZE_MAX;
     size_t shared_min_max_buf  = SIZE_MAX;
@@ -6515,14 +6528,9 @@ void ggml_vk_instance_init() {
         }
         vkdev.getProperties2(&props2);
 
-        const uint64_t max_mem_alloc_u64 = force_max_alloc_env != nullptr ? std::stoull(force_max_alloc_env)
-            : (maintenance4_supported ? std::min<uint64_t>(props3.maxMemoryAllocationSize, props4.maxBufferSize)
-                                      : (uint64_t) props3.maxMemoryAllocationSize);
-        const uint64_t max_buf_u64 = force_max_buf_env != nullptr ? std::stoull(force_max_buf_env)
-            : (maintenance4_supported ? (uint64_t) props4.maxBufferSize : max_mem_alloc_u64);
-        const uint64_t suballoc_base_u64 = suballoc_env != nullptr ? std::stoull(suballoc_env) : (1024ULL * 1024 * 1024);
-        const size_t suballoc_size  = (size_t) std::min<uint64_t>(std::min<uint64_t>(suballoc_base_u64, max_mem_alloc_u64), SIZE_MAX);
-        const size_t max_alloc_size = (size_t) std::min<uint64_t>(std::min<uint64_t>(max_mem_alloc_u64, max_buf_u64), SIZE_MAX);
+        const vk_device_memory_limits limits = ggml_vk_get_device_memory_limits(props3, props4, maintenance4_supported);
+        const size_t suballoc_size  = (size_t) std::min<uint64_t>(limits.suballocation_block_size, SIZE_MAX);
+        const size_t max_alloc_size = (size_t) std::min<uint64_t>(std::min<uint64_t>(limits.max_memory_allocation_size, limits.max_buffer_size), SIZE_MAX);
         const size_t map_align      = (size_t) std::min<uint64_t>(props2.properties.limits.minMemoryMapAlignment, SIZE_MAX);
         // alloc_buffer adds 32 bytes for CPU buffer compatibility
         const size_t native_limit   = max_alloc_size > 32 ? max_alloc_size - 32 : 0;

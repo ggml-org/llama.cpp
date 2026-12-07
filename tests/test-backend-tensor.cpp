@@ -777,6 +777,7 @@ static bool test_host_roundtrip(
             return false;
         }
         if (cpy_ok) {
+            ggml_backend_synchronize(dev_be);
             ggml_backend_tensor_get_async(dev_be, t_dev, out_data, 0, n_bytes);
             ggml_backend_synchronize(dev_be);
             if (memcmp(out_data, in_data, n_bytes) != 0) {
@@ -793,6 +794,7 @@ static bool test_host_roundtrip(
     memset(out_data, 0, n_bytes);
 
     ggml_backend_tensor_set_async(dev_be, t_dev, in_data, 0, n_bytes);
+    ggml_backend_synchronize(dev_be);
     ggml_backend_tensor_get_async(dev_be, t_dev, out_data, 0, n_bytes);
     ggml_backend_synchronize(dev_be);
     return memcmp(out_data, in_data, n_bytes) == 0;
