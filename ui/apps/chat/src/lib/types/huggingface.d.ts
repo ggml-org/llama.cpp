@@ -113,34 +113,6 @@ export interface HfModelGguf {
 	totalFileSize?: number;
 }
 
-export interface HfModelDetails {
-	/** Model ID */
-	id?: string;
-	/** SHA256 digest */
-	sha?: string;
-	/** Last modified timestamp */
-	lastModified?: string;
-	/** Downloads count */
-	downloads?: number;
-	/** Number of likes */
-	likes?: number;
-	/** Whether the model is gated */
-	gated?: boolean;
-	/** Model card data */
-	cardData?: HfModelCardData;
-	/** Tags */
-	tags?: string[];
-	/** Pipeline tag */
-	pipeline_tag?: string | null;
-	/** Library name */
-	library_name?: string | null;
-	/** Safe tensors info */
-	safetensors?: Record<string, unknown>;
-	/** Model size in bytes */
-	size?: number;
-	[key: string]: unknown;
-}
-
 export interface HfModelDetailInfo extends HfModelInfo {
 	/** Whether the model is gated (true/false/'auto') */
 	gated?: boolean | string;
@@ -198,15 +170,6 @@ export interface HfModelSiblingRef {
 	/** Relative file name within the repo */
 	rfilename: string;
 	[key: string]: unknown;
-}
-
-// API Response
-
-export interface HfModelApiResponse {
-	/** List of models */
-	data: HfModelInfo[];
-	/** Total count (if available) */
-	total?: number;
 }
 
 // llama.app model catalog (https://llama.app/v1/catalog.json)

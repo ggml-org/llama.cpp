@@ -255,9 +255,6 @@ export interface ChatCommandsOptions {
 	canEditSystemMessage: () => boolean;
 }
 
-/** Protocol-level verbs accepted by the realtime inference control endpoint. Mirrors `CONTROL_ACTION`. */
-export type ControlAction = 'reasoning_end';
-
 export interface ChatFormCommand {
 	name: string;
 	description: string;

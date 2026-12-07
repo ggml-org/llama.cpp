@@ -169,18 +169,6 @@ export enum MimeTypePrefix {
 	TEXT = 'text'
 }
 
-export enum MimeTypeIncludes {
-	JAVASCRIPT = 'javascript',
-	JSON = 'json',
-	TYPESCRIPT = 'typescript'
-}
-
-// URI patterns for content detection
-export enum UriPattern {
-	DATABASE_KEYWORD = 'database',
-	DATABASE_SCHEME = 'db://'
-}
-
 // MIME type enums
 export enum MimeTypeApplication {
 	JSON = 'application/json',
