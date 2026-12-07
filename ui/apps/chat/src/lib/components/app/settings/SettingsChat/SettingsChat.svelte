@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { Button } from '@ggml-org/llama-ui/ui/button';
+	import * as Dialog from '@ggml-org/llama-ui/ui/dialog';
 	import { ChevronRight, RefreshCw } from '@lucide/svelte';
 	import { SearchInput } from '#lib/components/app/index.ts';
 	import {
@@ -27,6 +28,7 @@
 		SETTINGS_ESSENTIAL_FIELDS,
 		SETTINGS_FEATURE_FIELDS,
 		SETTINGS_KEYS,
+		SETTINGS_MODELS_MANAGER_FIELDS,
 		SETTINGS_SEARCH_TEXT,
 		SETTINGS_SECTION_SLUGS,
 		SETTINGS_SECTION_TITLES,
@@ -50,8 +52,9 @@
 	import { fade } from 'svelte/transition';
 
 	const TEXT = {
-		FEATURES: 'Features',
-		SYSTEM_MESSAGE: 'System message'
+		FEATURES: 'App features',
+		SYSTEM_MESSAGE: 'System message',
+		TITLE: 'Settings'
 	} as const;
 
 	const FADE_MS = 150;
@@ -62,11 +65,20 @@
 		initialKey?: string;
 		/** Where the phone's section tabs pin, see SettingsChatMobileHeader */
 		mobileHeaderClass?: string;
+		/** Reports whether the section menu is on offer, so the dialog sizes itself around it. */
+		onMenuVisibilityChange?: (shown: boolean) => void;
 		onSectionChange?: (section: SettingsSectionTitle) => void;
 		onClose?: () => void;
 	}
 
-	let { initialKey, initialSection, mobileHeaderClass, onClose, onSectionChange }: Props = $props();
+	let {
+		initialKey,
+		initialSection,
+		mobileHeaderClass,
+		onClose,
+		onMenuVisibilityChange,
+		onSectionChange
+	}: Props = $props();
 
 	let contentEl = $state<HTMLDivElement>();
 
@@ -115,6 +127,11 @@
 
 	// a menu of one section is no menu: General alone needs no tabs beside it
 	const showMenu = $derived(menuSections.length > 1);
+
+	// the dialog widens for the menu, so it hears when the menu comes and goes
+	$effect(() => {
+		onMenuVisibilityChange?.(showMenu);
+	});
 
 	let activeSlug = $derived<string | undefined>(initialSection);
 
@@ -199,11 +216,13 @@
 	let textFields = $derived(
 		sectionFields.filter((field) => field.type === SettingsFieldType.TEXTAREA)
 	);
-	// the feature switches, for any server: MCP works in a plain chat too, and the switch that
-	// lists the advanced sections is on offer wherever there are any
+	// the feature switches, for any server: MCP works in a plain chat too, the models manager
+	// opens an app surface of its own, and the switch that lists the advanced sections is on
+	// offer wherever there are any
 	let featureFields = $derived(
 		[
 			...(AGENTIC_ENABLED ? SETTINGS_FEATURE_FIELDS : []),
+			...SETTINGS_MODELS_MANAGER_FIELDS,
 			...SETTINGS_ADVANCED_SWITCH_FIELDS
 		].filter((field) => isSettingShownOn(field, deviceStore.isMobile))
 	);
@@ -315,6 +334,8 @@
 
 <div in:fade={{ duration: FADE_MS }} class="mx-auto flex size-full flex-col">
 	<div class="flex flex-1 flex-col md:flex-row md:gap-4">
+		<!-- the menu and the search for settings come with the advanced switch: with only
+		     General on offer, all of it is already in view, so there is nothing to search -->
 		{#if showMenu}
 			<SettingsChatDesktopSidebar
 				isActive={(section) => !form.isSearching && section.slug === activeSection?.slug}
@@ -337,15 +358,17 @@
 				onSectionChange={showSection}
 				sections={menuSections}
 			/>
-		{:else}
-			<!-- with only General on offer there is no menu to pick from; the search stays above
-			     the settings on every device -->
-			<div class="px-4 pt-4">
-				{@render search()}
-			</div>
 		{/if}
 
-		<div bind:this={contentEl} class="mx-auto max-w-2xl flex-1 px-4 md:mt-4">
+		<!-- the column keeps the header's left edge and runs to the dialog's right padding, the
+		     close's own edge: the dialog's max width is the cap, not the column's -->
+		<div bind:this={contentEl} class="min-w-0 flex-1 px-4 md:mt-4 md:px-0">
+			<!-- with General alone the header carries only the close, so the title lives here and
+			     scrolls along with the content -->
+			{#if !showMenu}
+				<Dialog.Title>{TEXT.TITLE}</Dialog.Title>
+			{/if}
+
 			<div class="space-y-6 pt-3">
 				{#if form.isSearching}
 					{@render searchResultsContent()}
@@ -374,7 +397,7 @@
 {/snippet}
 
 {#snippet searchResultsContent()}
-	<div class="min-w-0 space-y-10">
+	<div class="min-w-0 space-y-12">
 		{#each form.searchResults as section (section.slug)}
 			<div class="space-y-4">
 				<!-- the section's name leads to the section itself -->
@@ -442,7 +465,7 @@
 
 {#snippet sectionContent()}
 	{#if activeSection}
-		<div class="min-w-0 space-y-10">
+		<div class="min-w-0 space-y-12">
 			{#if activeSection.slug === SETTINGS_SECTION_SLUGS.GENERAL}
 				<SettingsGroup sub title={SETTINGS_SECTION_TITLES.DISPLAY}>
 					{@render essentials(displayFields)}

@@ -55,20 +55,20 @@
 
 {#snippet groupSwitch(group: ToolGroup, label?: string)}
 	<Switch
-		aria-label={label}
 		bind:checked={
 			() => preferences.isGroupChecked(group), () => void preferences.toggleGroup(group)
 		}
+		aria-label={label}
 		size="lg"
 	/>
 {/snippet}
 
 {#snippet toolSwitch(entry: ToolEntry, label?: string)}
 	<Switch
-		aria-label={label}
 		bind:checked={
 			() => preferences.isToolEnabled(entry.key), () => void preferences.toggleTool(entry.key)
 		}
+		aria-label={label}
 		size="lg"
 	/>
 {/snippet}
