@@ -525,7 +525,10 @@ ggml_tensor * llama_model_qwen35moe::graph::build_layer_ffn(ggml_tensor * cur, c
         ffn_shexp = ggml_mul(ctx0, ffn_shexp, shared_gate);
         cb(ffn_shexp, "ffn_shexp_gated", il);
 
-        cur = ggml_add(ctx0, moe_out, ffn_shexp);
+        // float experts (e.g. a BF16 MTP layer) write F32, also with BF16 activations
+        // CUDA adds BF16 + F32 but not F32 + BF16, so the BF16 operand goes first
+        cur = moe_out->type == GGML_TYPE_F32 && ffn_shexp->type == GGML_TYPE_BF16 ?
+            ggml_add(ctx0, ffn_shexp, moe_out) : ggml_add(ctx0, moe_out, ffn_shexp);
         cb(cur, "ffn_out", il);
     } else {
         cur = moe_out;
@@ -687,7 +690,10 @@ llama_model_qwen35moe::graph_mtp::graph_mtp(const llm_graph_params & params)
         ffn_shexp = ggml_mul(ctx0, ffn_shexp, shared_gate);
         cb(ffn_shexp, "mtp_ffn_shexp_gated", il);
 
-        cur = ggml_add(ctx0, moe_out, ffn_shexp);
+        // float experts (e.g. a BF16 MTP layer) write F32, also with BF16 activations
+        // CUDA adds BF16 + F32 but not F32 + BF16, so the BF16 operand goes first
+        cur = moe_out->type == GGML_TYPE_F32 && ffn_shexp->type == GGML_TYPE_BF16 ?
+            ggml_add(ctx0, ffn_shexp, moe_out) : ggml_add(ctx0, moe_out, ffn_shexp);
     } else {
         cur = moe_out;
     }
@@ -713,6 +719,8 @@ llama_model_qwen35moe::graph_mtp::graph_mtp(const llm_graph_params & params)
     if (model.d2t) {
         GGML_ASSERT(head_w->ne[1] == model.d2t->ne[0] && "QWEN MTP: selected LM head output dimension must match d2t draft vocabulary size");
     }
+    // the logits stay F32: with d2t the LM head result is scattered before build_out_f32 sees it
+    ggml_set_compute_type(ctx0, GGML_TYPE_F32);
     cur = build_lora_mm(head_w, cur);
     cb(cur, "result_output", -1);
 
