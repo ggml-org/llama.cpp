@@ -56,8 +56,9 @@
 {#snippet groupSwitch(group: ToolGroup, label?: string)}
 	<Switch
 		aria-label={label}
-		checked={preferences.isGroupChecked(group)}
-		onCheckedChange={() => void preferences.toggleGroup(group)}
+		bind:checked={
+			() => preferences.isGroupChecked(group), () => void preferences.toggleGroup(group)
+		}
 		size="lg"
 	/>
 {/snippet}
@@ -65,8 +66,9 @@
 {#snippet toolSwitch(entry: ToolEntry, label?: string)}
 	<Switch
 		aria-label={label}
-		checked={preferences.isToolEnabled(entry.key)}
-		onCheckedChange={() => void preferences.toggleTool(entry.key)}
+		bind:checked={
+			() => preferences.isToolEnabled(entry.key), () => void preferences.toggleTool(entry.key)
+		}
 		size="lg"
 	/>
 {/snippet}

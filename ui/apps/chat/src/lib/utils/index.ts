@@ -147,9 +147,7 @@ export { shouldTypeToFocus } from './type-to-focus';
 export { maskInlineLaTeX, preprocessLaTeX } from './latex-protection';
 
 // Modality file validation utilities
-export {
-	filterFilesByModalities
-} from './modality-file-validation';
+export { filterFilesByModalities } from './modality-file-validation';
 
 // Model name utilities
 export {
@@ -310,9 +308,7 @@ export {
 } from './mention-badge';
 
 // Chat template utilities
-export {
-	detectThinkingSupport
-} from './chat-template-thinking-detector';
+export { detectThinkingSupport } from './chat-template-thinking-detector';
 
 // Agentic content utilities (structured section derivation)
 export {

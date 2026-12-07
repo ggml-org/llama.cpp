@@ -79,7 +79,7 @@ export type {
 	FileProcessingResult,
 	FileMentionEntry,
 	ChatFormCommand,
-	ChatCommandsOptions,
+	ChatCommandsOptions
 } from './chat.d';
 
 // Database types

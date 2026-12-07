@@ -12,13 +12,18 @@
  */
 
 import { REASONING_EFFORT_DEFAULT_LOCALSTORAGE_KEY } from '#lib/constants/index.ts';
-import { ReasoningEffort, ToolPermissionMode, ToolSource } from '#lib/enums/index.ts';
+import { MessageRole, ReasoningEffort, ToolPermissionMode, ToolSource } from '#lib/enums/index.ts';
 import { DatabaseService } from '#lib/services/database.service.ts';
 // direct imports between stores, not via the barrel, to avoid circular deps
 import { mcpStore } from '#lib/stores/mcp/index.svelte.ts';
 import { permissionsStore } from '#lib/stores/permissions.svelte.ts';
 import { toolsStore } from '#lib/stores/tools.svelte.ts';
-import type { DatabaseConversation, ToolEntry, ToolGroup } from '#lib/types/index.ts';
+import type {
+	DatabaseConversation,
+	DatabaseMessage,
+	ToolEntry,
+	ToolGroup
+} from '#lib/types/index.ts';
 
 /** Load reasoning effort default from localStorage, DEFAULT defers to the server */
 function loadReasoningEffortDefault(): ReasoningEffort {
@@ -47,6 +52,7 @@ function saveReasoningEffortDefault(effort: ReasoningEffort): void {
  */
 export interface ConversationsPreferencesHost {
 	activeConversation: DatabaseConversation | null;
+	activeMessages: DatabaseMessage[];
 	conversations: DatabaseConversation[];
 	applyConversationUpdate(id: string, updates: Partial<DatabaseConversation>): void;
 }
@@ -114,6 +120,48 @@ export class ConversationPreferences {
 	}
 
 	constructor(private host: ConversationsPreferencesHost) {}
+
+	/** Tool changes waiting for the user to accept a full re-prefill, applied in order. */
+	pendingToolChanges = $state<Array<() => Promise<void>>>([]);
+
+	// accepted for this conversation until its next message
+	private toolChangeAccepted: { conversationId: string; messageCount: number } | null = null;
+
+	/**
+	 * Tools go at the start of the context: once the model has answered, changing them makes the
+	 * next message process the whole conversation again, so the change waits for the user's yes.
+	 */
+	private async guardToolChange(apply: () => Promise<void>): Promise<void> {
+		const conv = this.host.activeConversation;
+		const messages = this.host.activeMessages;
+		const accepted =
+			this.toolChangeAccepted?.conversationId === conv?.id &&
+			this.toolChangeAccepted?.messageCount === messages.length;
+		const hasStarted = messages.some((message) => message.role === MessageRole.ASSISTANT);
+
+		if (!conv || !hasStarted || accepted) return apply();
+
+		this.pendingToolChanges = [...this.pendingToolChanges, apply];
+	}
+
+	async confirmToolChanges(): Promise<void> {
+		const changes = this.pendingToolChanges;
+
+		this.pendingToolChanges = [];
+
+		if (this.host.activeConversation) {
+			this.toolChangeAccepted = {
+				conversationId: this.host.activeConversation.id,
+				messageCount: this.host.activeMessages.length
+			};
+		}
+
+		for (const apply of changes) await apply();
+	}
+
+	cancelToolChanges(): void {
+		this.pendingToolChanges = [];
+	}
 
 	/** Effective disabled tool categories for the current context, captured at flow start. */
 	getDisabledToolCategories(): ToolSource[] {
@@ -288,6 +336,10 @@ export class ConversationPreferences {
 	}
 
 	async toggleCategory(source: ToolSource): Promise<void> {
+		await this.guardToolChange(() => this.applyToggleCategory(source));
+	}
+
+	private async applyToggleCategory(source: ToolSource): Promise<void> {
 		const conv: DatabaseConversation | null = this.host.activeConversation;
 
 		if (!conv) {
@@ -317,6 +369,10 @@ export class ConversationPreferences {
 	}
 
 	async toggleTool(key: string): Promise<void> {
+		await this.guardToolChange(() => this.applyToggleTool(key));
+	}
+
+	private async applyToggleTool(key: string): Promise<void> {
 		const conv: DatabaseConversation | null = this.host.activeConversation;
 
 		if (!conv) {
