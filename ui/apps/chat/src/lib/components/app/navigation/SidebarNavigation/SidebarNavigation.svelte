@@ -37,13 +37,7 @@
 	import { useKeyboardShortcuts } from '#lib/hooks/use-keyboard-shortcuts.svelte.ts';
 	import { useMarqueeSelection } from '#lib/hooks/use-marquee-selection.svelte.ts';
 	import { RouterService } from '#lib/services/router.service.ts';
-	import {
-		chatStore,
-		conversationsStore,
-		deviceStore,
-		settingsStore,
-		uiStore
-	} from '#lib/stores/index.ts';
+	import { chatStore, conversationsStore, deviceStore, uiStore } from '#lib/stores/index.ts';
 	import type { SettingsTarget } from '#lib/types/index.ts';
 	import { buildConversationTree, hapticTap, remToPx } from '#lib/utils/index.ts';
 	import { goto } from '#lib/utils/navigation.ts';
@@ -76,22 +70,14 @@
 	const isHiddenByChatForm = $derived(
 		isOnMobile && uiStore.isComposerExpanded && !uiStore.isSidebarExpanded
 	);
-	const alwaysShowOnDesktop = $derived(settingsStore.config.alwaysShowSidebarOnDesktop as boolean);
 	// the collapsed sidebar shows only its logo until it is peeked at, which fades the rest in
 	const isStripHidden = $derived(!uiStore.isSidebarExpanded && !isOnMobile && !isPeeking);
 	// once settled, the collapsed sidebar keeps its full width, floating over the page,
 	// so a peek only fades it in instead of resizing it
 	const isFloating = $derived(!uiStore.isSidebarExpanded && !isOnMobile && !isDocked);
-	// on desktop the logo doubles as the sidebar toggle, unless the sidebar is pinned open
-	const isLogoToggle = $derived(
-		innerWidth > 768 && (!uiStore.isSidebarExpanded || !alwaysShowOnDesktop)
-	);
-
-	$effect(() => {
-		if (alwaysShowOnDesktop && !isOnMobile) {
-			uiStore.isSidebarExpanded = true;
-		}
-	});
+	// on desktop the logo is the sidebar's toggle: a click keeps it always shown, the next
+	// lets it go back to auto-hiding
+	const isLogoToggle = $derived(innerWidth > 768);
 
 	/** Swaps between docked and floating without a transition, on the next frames. */
 	function snapDocked(docked: boolean, then?: () => void) {

@@ -19,7 +19,6 @@ describe('settings platform', () => {
 		const onPhone = shownKeys(true);
 
 		for (const key of [
-			SETTINGS_KEYS.ALWAYS_SHOW_SIDEBAR_ON_DESKTOP,
 			SETTINGS_KEYS.CONVERSATION_TABS,
 			SETTINGS_KEYS.SINGLE_ROW_CHAT_FORM,
 			SETTINGS_KEYS.SEND_ON_ENTER

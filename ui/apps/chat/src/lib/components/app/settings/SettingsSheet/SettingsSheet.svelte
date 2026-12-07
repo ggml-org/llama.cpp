@@ -36,6 +36,7 @@
 		SETTINGS_ESSENTIAL_FIELDS,
 		SETTINGS_FEATURE_FIELDS,
 		SETTINGS_KEYS,
+		SETTINGS_MODELS_MANAGER_FIELDS,
 		SETTINGS_SEARCH_TEXT,
 		SETTINGS_SECTION_SLUGS,
 		SETTINGS_SHEET_TEXT,
@@ -459,6 +460,14 @@
 			{/each}
 		</SettingsChatFieldsInset>
 	{/if}
+
+	<!-- the models manager is an app surface of its own, on the first page as in the dialog -->
+	<SettingsChatFieldsInset
+		fields={SETTINGS_MODELS_MANAGER_FIELDS}
+		localConfig={config}
+		onConfigChange={commit}
+		title={SETTINGS_SHEET_TEXT.MODELS}
+	/>
 
 	<SettingsHuggingFaceAccount inset />
 

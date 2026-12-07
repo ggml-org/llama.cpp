@@ -1,5 +1,6 @@
 // The sidebar's actions are one list at its top: a new chat, a search, the models behind their
-// setting, and the settings - in that order, a chat first and the app around it last.
+// setting, the MCP servers behind theirs, and the settings - in that order, a chat first and the
+// app around it last.
 import SidebarNavigationActions from '#lib/components/app/navigation/SidebarNavigation/SidebarNavigationActions.svelte';
 import { SETTINGS_KEYS } from '#lib/constants/index.ts';
 import { settingsStore } from '#lib/stores/index.ts';
@@ -24,7 +25,7 @@ describe('sidebar actions', () => {
 		const screen = render(SidebarNavigationActions, { class: '' });
 
 		await vi.waitFor(() =>
-			expect(labels(screen.container)).toEqual(['New', 'Search', 'Models', 'Settings'])
+			expect(labels(screen.container)).toEqual(['New', 'Search', 'Models', 'MCP', 'Settings'])
 		);
 	});
 
@@ -33,6 +34,17 @@ describe('sidebar actions', () => {
 
 		const screen = render(SidebarNavigationActions, { class: '' });
 
-		await vi.waitFor(() => expect(labels(screen.container)).toEqual(['New', 'Search', 'Settings']));
+		await vi.waitFor(() => expect(labels(screen.container)).toEqual(['New', 'Search', 'MCP', 'Settings']));
+	});
+
+	it('hide the MCP servers with their setting', async () => {
+		settingsStore.updateConfig(SETTINGS_KEYS.SHOW_MODELS_MANAGER, true);
+		settingsStore.updateConfig(SETTINGS_KEYS.ENABLE_MCP, false);
+
+		const screen = render(SidebarNavigationActions, { class: '' });
+
+		await vi.waitFor(() =>
+			expect(labels(screen.container)).toEqual(['New', 'Search', 'Models', 'Settings'])
+		);
 	});
 });

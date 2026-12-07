@@ -9,6 +9,7 @@ import {
 	SETTINGS_CHAT_SECTIONS,
 	SETTINGS_ESSENTIAL_FIELDS,
 	SETTINGS_FEATURE_FIELDS,
+	SETTINGS_MODELS_MANAGER_FIELDS,
 	SETTINGS_SECTION_SLUGS,
 	SETTINGS_SECTION_TITLES
 } from './settings.constants';
@@ -103,11 +104,7 @@ const SETTINGS_ADVANCED_LAYOUT: SettingsLayoutSection[] = [
 	{
 		groups: [
 			{
-				keys: [
-					SETTINGS_KEYS.ALWAYS_SHOW_SIDEBAR_ON_DESKTOP,
-					SETTINGS_KEYS.CONVERSATION_TABS,
-					SETTINGS_KEYS.SINGLE_ROW_CHAT_FORM
-				],
+				keys: [SETTINGS_KEYS.CONVERSATION_TABS, SETTINGS_KEYS.SINGLE_ROW_CHAT_FORM],
 				title: 'Layout'
 			},
 			{
@@ -148,8 +145,8 @@ const SETTINGS_ADVANCED_LAYOUT: SettingsLayoutSection[] = [
 	{
 		groups: [
 			{
-				keys: [SETTINGS_KEYS.SHOW_MODELS_MANAGER, SETTINGS_KEYS.USE_HUGGING_FACE_HUB],
-				title: 'Models manager'
+				keys: [SETTINGS_KEYS.USE_HUGGING_FACE_HUB],
+				title: 'Hugging Face hub'
 			},
 			{
 				keys: [
@@ -334,7 +331,7 @@ export function settingsAdvancedSections(
 /** General's groups, in the order it shows them: the look, the system message, the features. */
 export const SETTINGS_GENERAL_GROUP_TITLES = {
 	DISPLAY: SETTINGS_SECTION_TITLES.DISPLAY,
-	FEATURES: 'Features',
+	FEATURES: 'App features',
 	SYSTEM_MESSAGE: SYSTEM_MESSAGE_PLACEHOLDER
 } as const;
 
@@ -375,6 +372,7 @@ export function settingsSearchSections(scope: SettingsSearchScope): SettingsAdva
 		{
 			fields: [
 				...(AGENTIC_ENABLED ? SETTINGS_FEATURE_FIELDS : []),
+				...SETTINGS_MODELS_MANAGER_FIELDS,
 				...SETTINGS_ADVANCED_SWITCH_FIELDS
 			],
 			title: FEATURES

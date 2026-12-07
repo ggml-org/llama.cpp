@@ -111,7 +111,7 @@ export const SETTINGS_REGISTRY: SettingsSectionEntry[] = [
 				defaultValue: false,
 				help: 'Adds Models to the sidebar and "Manage models" to the model selector, to see, load and configure the models on the server.',
 				key: SETTINGS_KEYS.SHOW_MODELS_MANAGER,
-				label: 'Enable models manager',
+				label: 'Enable Models Manager',
 				type: SettingsFieldType.CHECKBOX
 			},
 			{
@@ -363,14 +363,6 @@ export const SETTINGS_REGISTRY: SettingsSectionEntry[] = [
 				help: 'On desktop, keep a one-line message on the same row as the + button, the model selector and the send button. A second line, or a line too long for the row, brings back the two-row form.',
 				key: SETTINGS_KEYS.SINGLE_ROW_CHAT_FORM,
 				label: 'Single-row chat form for short messages',
-				platform: SettingsPlatform.DESKTOP,
-				type: SettingsFieldType.CHECKBOX
-			},
-			{
-				defaultValue: false,
-				help: 'Always keep the sidebar visible on desktop instead of auto-hiding it.',
-				key: SETTINGS_KEYS.ALWAYS_SHOW_SIDEBAR_ON_DESKTOP,
-				label: 'Always show sidebar on desktop',
 				platform: SettingsPlatform.DESKTOP,
 				type: SettingsFieldType.CHECKBOX
 			},
@@ -987,6 +979,11 @@ export const SETTINGS_FEATURE_FIELDS: SettingsFieldConfig[] = FIRST_LEVEL_FIELDS
 export const SETTINGS_ADVANCED_SWITCH_FIELDS: SettingsFieldConfig[] = FIRST_LEVEL_FIELDS.filter(
 	(field) => field.key === SETTINGS_KEYS.SHOW_ADVANCED_SETTINGS
 );
+
+/** The models manager switch, among the feature switches in General: the models are an app surface of their own, not a hidden preference. */
+export const SETTINGS_MODELS_MANAGER_FIELDS: SettingsFieldConfig[] = SETTINGS_CHAT_SECTIONS.flatMap(
+	(section) => section.fields ?? []
+).filter((field) => field.key === SETTINGS_KEYS.SHOW_MODELS_MANAGER);
 
 /** The few settings most people change, from every section, as General lists them. */
 export const SETTINGS_ESSENTIAL_FIELDS: SettingsFieldConfig[] = FIRST_LEVEL_FIELDS.filter(
