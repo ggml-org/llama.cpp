@@ -53,13 +53,11 @@ export {
 	MimeTypeVideo,
 	MimeTypeImage,
 	MimeTypePrefix,
-	MimeTypeIncludes,
-	UriPattern,
 	MimeTypeText,
 	SpecialFileType
 } from './files.enums';
 
-export { HfEntryType, HfModelSort, SidecarForm } from './huggingface.enums';
+export { HfModelSort, SidecarForm } from './huggingface.enums';
 
 export {
 	MCPConnectionPhase,

@@ -111,7 +111,7 @@ export type {
 	ModelOption,
 	ModelDownloadEntry,
 	ModelDownloadFileProgress,
-	ModelDownloadProgress,
+	ModelDownloadFilesProgress,
 	ModelLoadProgress,
 	ModelSidecarBadge,
 	ModalityCapabilities

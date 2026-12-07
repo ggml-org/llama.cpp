@@ -44,7 +44,7 @@ export interface ModelDownloadFileProgress {
 }
 
 /** Progress of an in-flight download, summed across its files. */
-export interface ModelDownloadProgress extends LlamaUiModelDownloadProgress {
+export interface ModelDownloadFilesProgress extends LlamaUiModelDownloadProgress {
 	/** Per-file progress keyed by file URL. */
 	files: Record<string, ModelDownloadFileProgress>;
 }
@@ -52,7 +52,7 @@ export interface ModelDownloadProgress extends LlamaUiModelDownloadProgress {
 /** One tracked download of the status feed, in flight or paused. */
 export interface ModelDownloadEntry {
 	isPaused: boolean;
-	progress: ModelDownloadProgress | null;
+	progress: ModelDownloadFilesProgress | null;
 	repoWithTag: string;
 }
 
