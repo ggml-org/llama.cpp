@@ -3171,6 +3171,9 @@ static __attribute__((noinline)) void fa_apply_sinks_to_l(struct hmx_fa_context 
             const HVX_VectorPred q_valid = Q6_Q_vsetq_R((n_rows_g - r0) * sizeof(float));
             v_d = Q6_V_vmux_QVV(q_valid, v_d, Q6_V_vzero());
         }
+        // Rows with no visible keys keep m at HTP_FA_M_INITIAL_VAL, so exp(v_d) saturates to FLT_MAX and 1/l becomes NaN.
+        // Cap at 64: the sink already dominates l (1/l underflows F16), and normal rows are unchanged.
+        v_d = Q6_Vsf_vmin_VsfVsf(v_d, hvx_vec_splat_f32(64.0f));
         factx->vtcm_l_vec[i] = HVX_OP_ADD_F32(factx->vtcm_l_vec[i], hvx_vec_exp_f32(v_d));
     }
 }
