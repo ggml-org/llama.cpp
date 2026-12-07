@@ -99,11 +99,9 @@
 	// MCP servers, on a server that runs agents while Enable MCP is on, beside that switch, and
 	// the data in a group of its own
 	const mcpSections = $derived(
-		settingsChatSections(
-			agenticMode.enabled,
-			Boolean(settingsStore.config[SETTINGS_KEYS.ENABLE_MCP]),
-			false
-		).filter((entry) => entry.slug === SETTINGS_SECTION_SLUGS.EXTENSIONS)
+		settingsChatSections(agenticMode.enabled, toolsStore.areMcpServersEnabled, false).filter(
+			(entry) => entry.slug === SETTINGS_SECTION_SLUGS.EXTENSIONS
+		)
 	);
 	const dataSections = SETTINGS_CHAT_SECTIONS.filter(
 		(entry) => entry.slug === SETTINGS_SECTION_SLUGS.IMPORT_EXPORT

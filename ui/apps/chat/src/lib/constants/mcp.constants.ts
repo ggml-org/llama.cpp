@@ -83,6 +83,10 @@ export const MCP_TRANSPORT_ICONS: Record<MCPTransportType, Component> = {
 	[MCPTransportType.WEBSOCKET]: Zap
 };
 
+/** Why Enable MCP is on and read-only: llama-server runs MCP servers of its own. */
+export const ENABLE_MCP_SERVER_RUNS_NOTE =
+	'On while llama-server runs MCP servers from its --mcp-servers-config.';
+
 /**
  * The surface an MCP server's card sits on: a card of its own in Settings, and on a phone, where
  * the cards sit straight in a sheet, the inset group surface every other sheet group has.

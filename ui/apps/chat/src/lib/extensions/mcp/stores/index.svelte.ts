@@ -24,6 +24,7 @@ import {
 import { ColorMode, HealthCheckStatus, MCPConnectionPhase, MCPRefType } from '#lib/enums/index.ts';
 import { serverStore } from '#lib/stores/llama-server.svelte.ts';
 import { settingsStore } from '#lib/stores/settings/index.svelte.ts';
+import { toolsStore } from '#lib/stores/tools.svelte.ts';
 import type { DatabaseMessageExtraMcpResource } from '#lib/types/database.js';
 import type {
 	GetPromptResult,
@@ -96,9 +97,9 @@ class MCPStore implements McpHealthHost {
 		);
 	}
 
-	/** Whether the Enable MCP setting is on. Off by default; while off, no MCP server is connected. */
+	/** Whether MCP servers are in use, as the tools store decides; while not, none is connected. */
 	get isFeatureEnabled(): boolean {
-		return Boolean(settingsStore.config[SETTINGS_KEYS.ENABLE_MCP]);
+		return toolsStore.areMcpServersEnabled;
 	}
 
 	get isInitialized(): boolean {
@@ -1103,7 +1104,7 @@ class MCPStore implements McpHealthHost {
 	 * Builds MCP client configuration from settings.
 	 */
 	private buildMcpClientConfig(cfg: SettingsConfigType): MCPClientConfig | undefined {
-		if (!cfg[SETTINGS_KEYS.ENABLE_MCP]) return undefined;
+		if (cfg[SETTINGS_KEYS.ENABLE_MCP] === false && !toolsStore.serverRunsMcp) return undefined;
 
 		const rawServers = parseMcpServerSettings(cfg.mcpServers);
 

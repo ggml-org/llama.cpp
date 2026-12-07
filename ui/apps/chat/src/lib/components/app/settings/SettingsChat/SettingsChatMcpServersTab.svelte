@@ -1,7 +1,6 @@
 <script lang="ts">
-	import { SETTINGS_KEYS } from '#lib/constants/index.ts';
 	import { type ExtensionRegistry, extensions } from '#lib/extensions/index.ts';
-	import { settingsStore } from '#lib/stores/index.ts';
+	import { toolsStore } from '#lib/stores/index.ts';
 
 	interface Props {
 		/** Enable MCP as the settings show it, before it is saved; the saved setting by default. */
@@ -17,7 +16,7 @@
 </script>
 
 <div class="flex h-full flex-col gap-6">
-	{#if !(enabled ?? settingsStore.config[SETTINGS_KEYS.ENABLE_MCP])}
+	{#if !(enabled ?? toolsStore.areMcpServersEnabled)}
 		<p class="text-body-sm text-muted-foreground">
 			MCP is off. Turn on Enable MCP in General to add and use MCP servers.
 		</p>
