@@ -1392,7 +1392,8 @@ void launch_fattn(
         GGML_ASSERT(f16_extra.K != 0);
         half * K_f16 = (half *) f16_extra.K;
         if (ggml_is_contiguously_allocated(K)) {
-            const to_fp16_rows_cuda_t to_fp16_rows = rows && nb12*bs == K->ne[0]*ts && nb11 == K->ne[2]*nb12 ?
+            // the row lists index one K/V stream: with several streams (separate slots) convert all of it
+            const to_fp16_rows_cuda_t to_fp16_rows = rows && (kv_rows || K->ne[3] == 1) && nb12*bs == K->ne[0]*ts && nb11 == K->ne[2]*nb12 ?
                 ggml_get_to_fp16_rows_cuda(K->type) : nullptr;
             if (to_fp16_rows) {
                 to_fp16_rows(K_data, K_f16, K->ne[0]*K->ne[2], K->ne[1], rows, n_rows, main_stream);
@@ -1432,7 +1433,7 @@ void launch_fattn(
             GGML_ASSERT(f16_extra.V != 0);
             half * V_f16 = (half *) f16_extra.V;
             if (ggml_is_contiguously_allocated(V)) {
-                const to_fp16_rows_cuda_t to_fp16_rows = rows && nb22*bs == V->ne[0]*ts && nb21 == V->ne[2]*nb22 ?
+                const to_fp16_rows_cuda_t to_fp16_rows = rows && (kv_rows || V->ne[3] == 1) && nb22*bs == V->ne[0]*ts && nb21 == V->ne[2]*nb22 ?
                     ggml_get_to_fp16_rows_cuda(V->type) : nullptr;
                 if (to_fp16_rows) {
                     to_fp16_rows(V_data, V_f16, V->ne[0]*V->ne[2], V->ne[1], rows, n_rows, main_stream);
