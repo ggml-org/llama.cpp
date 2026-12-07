@@ -244,7 +244,7 @@ static std::string format_using_common(
     inputs.messages = messages;
     inputs.tools = std::move(tools);
     inputs.add_generation_prompt = true;
-    auto output = common_chat_templates_apply(tmpls.get(), inputs).prompt;
+    auto output = common_chat_templates_apply(tmpls.get(), inputs).prompt.str();
     output = normalize_newlines(output);
     return output;
 }
@@ -275,7 +275,7 @@ static jinja::value_string format_using_direct_engine(
 
     std::cout << "\n=== RESULTS ===\n";
     for (const auto & part : parts->as_string().parts) {
-        std::cout << (part.is_input ? "DATA" : "TMPL") << ": " << part.val << "\n";
+        std::cout << (part.is_input() ? "DATA" : "TMPL") << ": " << part.val << "\n";
     }
 
     return parts;
