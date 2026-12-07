@@ -1,11 +1,11 @@
 #include "gated_delta_net.hpp"
-#include "paged_gated_delta_net.hpp"
 
 #include "../node_context.h"
 #include "recurrent_replay_graph.hpp"
 #include "../op_table.h"
 #include "../utils.h"
 #include "ggml-openvino/ggml-openvino-extra.h"
+#include "paged_gated_delta_net.hpp"
 
 #include <cmath>
 #include <cstdint>
@@ -47,11 +47,6 @@
 #include <openvino/op/util/precision_sensitive_attribute.hpp>
 #include <utility>
 #include <vector>
-
-namespace ov {
-// exported by libopenvino, declared in transformations/rt_info/disable_precision_conversion.hpp
-void disable_conversion(const std::shared_ptr<Node> & node, const element::Type & to);
-}  // namespace ov
 
 namespace ov {
 namespace frontend {
@@ -528,7 +523,9 @@ static OutputVector translate_gated_delta_net_impl(const NodeContext & context, 
         auto i64c = [](const std::vector<int64_t> & values) {
             return ov::op::v0::Constant::create(ov::element::i64, {values.size()}, values);
         };
-        auto i32s = [](int32_t value) { return ov::op::v0::Constant::create(ov::element::i32, {}, {value}); };
+        auto i32s = [](int32_t value) {
+            return ov::op::v0::Constant::create(ov::element::i32, {}, {value});
+        };
         auto flat = [&](const Output<Node> & x, const std::vector<int64_t> & dims) -> Output<Node> {
             return std::make_shared<ov::op::v1::Reshape>(x, i64c(dims), false);
         };

@@ -3,14 +3,14 @@
 #include "../ggml-openvino-extra.h"
 #include "ggml-backend.h"
 #include "ggml-impl.h"
+#include "op/paged_gated_delta_net.hpp"
 #include "op_table.h"
 #include "utils.h"
 
-#include "op/paged_gated_delta_net.hpp"
-
-#include <cstring>
+#include <algorithm>
 #include <openvino/core/model.hpp>
 #include <openvino/op/parameter.hpp>
+#include <unordered_map>
 
 namespace ov::frontend::ggml {
 namespace {
@@ -21,20 +21,36 @@ const ggml_tensor * view_root(const ggml_tensor * node) {
     return node;
 }
 
-bool reads_bank(const ggml_tensor * t, const ggml_tensor * bank) {
-    if (t->view_src == bank) {
-        return true;
-    }
-    for (int port = 0; port < GGML_MAX_SRC; ++port) {
-        if (t->src[port] && view_root(t->src[port]) == bank) {
-            return true;
-        }
-    }
-    return false;
-}
-
 bool is_gather_of(const ggml_tensor * t, const ggml_tensor * bank) {
     return t && t->op == GGML_OP_GET_ROWS && view_root(t->src[0]) == bank;
+}
+
+// Node j reads the bank of the group. Returns false when the bank cannot be updated in place.
+bool add_bank_reader(PagedGdnGroup & group, const ggml_cgraph * graph, int j) {
+    const auto t = graph->nodes[j];
+    const auto node = graph->nodes[group.compute];
+    const auto bank = group.bank;
+    if (is_gather_of(t, bank)) {
+        const auto map = view_root(t->src[1]);
+        const bool ok = map->type == GGML_TYPE_I32 && (!group.copy || group.copy == map);
+        group.copy = map;
+        return ok;
+    }
+    if (t->op == GGML_OP_CPY && is_gather_of(view_root(t->src[0]), bank)) {
+        // moves the gathered states into their cells, done by prepare_paged_gdn_banks
+        return true;
+    }
+    if (GgmlOvDecoder::is_recurrent_cache_reset(t)) {
+        const bool ok = !group.reset;
+        group.reset = t;
+        return ok;
+    }
+    if (t->op == GGML_OP_CPY && t->src[0]->op == GGML_OP_VIEW && t->src[0]->src[0] == node &&
+        ggml_nbytes(t) == ggml_nbytes(node->src[5]) && group.write < 0) {
+        group.write = j;
+        return ((const char *) t->data - (const char *) bank->data) % bank->nb[1] == 0;
+    }
+    return ggml_nelements(t) == 0;
 }
 }  // namespace
 
@@ -45,6 +61,8 @@ bool paged_gdn_enabled(const GgmlOvDecoder & decoder) {
 
 std::vector<PagedGdnGroup> find_paged_gdn_groups(const ggml_cgraph * graph) {
     std::vector<PagedGdnGroup> groups;
+    std::vector<bool> ok;
+    std::unordered_map<const ggml_tensor *, size_t> by_bank;
     for (int i = 0; i < graph->n_nodes; ++i) {
         const auto node = graph->nodes[i];
         if (node->op != GGML_OP_GATED_DELTA_NET || node->op_params[0] != 1 || node->op_params[1] != 0 ||
@@ -61,37 +79,51 @@ std::vector<PagedGdnGroup> find_paged_gdn_groups(const ggml_cgraph * graph) {
             ggml_nbytes(state) != state->ne[3] * bank->nb[1]) {
             continue;
         }
+        if (!by_bank.emplace(bank, groups.size()).second) {
+            // two GDN nodes on one bank: neither runs in place
+            ok[by_bank.at(bank)] = false;
+            continue;
+        }
         PagedGdnGroup group;
         group.compute = i;
         group.bank = bank;
-        bool ok = true;
-        for (int j = 0; j < graph->n_nodes && ok; ++j) {
-            const auto t = graph->nodes[j];
-            if (j == i || t->op == GGML_OP_VIEW || t->op == GGML_OP_RESHAPE || !reads_bank(t, bank)) {
-                continue;
+        groups.push_back(group);
+        ok.push_back(true);
+    }
+    // one pass over the graph: every other node that reads a bank must be a move done by prepare_paged_gdn_banks
+    for (int j = 0; j < graph->n_nodes && !groups.empty(); ++j) {
+        const auto t = graph->nodes[j];
+        if (t->op == GGML_OP_VIEW || t->op == GGML_OP_RESHAPE) {
+            continue;
+        }
+        size_t read[GGML_MAX_SRC + 1];
+        int n_read = 0;
+        auto add_read = [&](const ggml_tensor * root) {
+            const auto found = root ? by_bank.find(root) : by_bank.end();
+            if (found != by_bank.end() && std::find(read, read + n_read, found->second) == read + n_read) {
+                read[n_read++] = found->second;
             }
-            if (is_gather_of(t, bank)) {
-                const auto map = view_root(t->src[1]);
-                ok = map->type == GGML_TYPE_I32 && (!group.copy || group.copy == map);
-                group.copy = map;
-            } else if (t->op == GGML_OP_CPY && is_gather_of(view_root(t->src[0]), bank)) {
-                // moves the gathered states into their cells, done by prepare_paged_gdn_banks
-            } else if (GgmlOvDecoder::is_recurrent_cache_reset(t)) {
-                ok = !group.reset;
-                group.reset = t;
-            } else if (t->op == GGML_OP_CPY && t->src[0]->op == GGML_OP_VIEW && t->src[0]->src[0] == node &&
-                       ggml_nbytes(t) == ggml_nbytes(state) && group.write < 0) {
-                ok = ((const char *) t->data - (const char *) bank->data) % bank->nb[1] == 0;
-                group.write = j;
-            } else {
-                ok = ggml_nelements(t) == 0;
+        };
+        add_read(t->view_src);
+        for (int port = 0; port < GGML_MAX_SRC; ++port) {
+            if (t->src[port]) {
+                add_read(view_root(t->src[port]));
             }
         }
-        if (ok && group.write >= 0) {
-            groups.push_back(group);
+        for (int r = 0; r < n_read; ++r) {
+            const size_t g = read[r];
+            if (ok[g] && j != groups[g].compute) {
+                ok[g] = add_bank_reader(groups[g], graph, j);
+            }
         }
     }
-    return groups;
+    std::vector<PagedGdnGroup> found;
+    for (size_t g = 0; g < groups.size(); ++g) {
+        if (ok[g] && groups[g].write >= 0) {
+            found.push_back(groups[g]);
+        }
+    }
+    return found;
 }
 
 void prepare_paged_gdn_banks(const GgmlOvDecoder & decoder) {
@@ -141,7 +173,8 @@ PagedGdnFusion::PagedGdnFusion(const std::shared_ptr<GgmlDecoder> & decoder,
         // taken before translation: in-place resets replace the bank in the tensor map
         const auto name = GgmlOvDecoder::get_tensor_name(graph, rows.bank);
         const auto table = tensors->find(name);
-        const auto head = tensors->find("rs_slot_begin_" + GgmlOvDecoder::get_tensor_name(graph, graph->nodes[rows.write]));
+        const auto head =
+            tensors->find("rs_slot_begin_" + GgmlOvDecoder::get_tensor_name(graph, graph->nodes[rows.write]));
         if (table == tensors->end() || head == tensors->end() ||
             !ov::is_type<ov::op::v0::Parameter>(table->second.get_node_shared_ptr())) {
             continue;
