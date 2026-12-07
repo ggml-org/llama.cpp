@@ -84,7 +84,6 @@ const SETTINGS_ADVANCED_LAYOUT: SettingsLayoutSection[] = [
 				title: 'Attachments'
 			},
 			{
-				agentKeys: [SETTINGS_KEYS.MENTION_SEARCH_MAX_DEPTH],
 				isAdvanced: true,
 				keys: [SETTINGS_KEYS.SHOW_FULL_PATH_IN_MENTIONS],
 				title: 'File mentions'
@@ -100,18 +99,14 @@ const SETTINGS_ADVANCED_LAYOUT: SettingsLayoutSection[] = [
 				keys: [
 					SETTINGS_KEYS.RENDER_USER_CONTENT_AS_MARKDOWN,
 					SETTINGS_KEYS.RENDER_THINKING_AS_MARKDOWN,
-					SETTINGS_KEYS.FULL_HEIGHT_BLOCKS
+					SETTINGS_KEYS.FULL_HEIGHT_BLOCKS,
+					SETTINGS_KEYS.ALWAYS_SHOW_MESSAGE_STATS
 				],
 				title: 'Rendering'
 			},
 			{
 				keys: [SETTINGS_KEYS.SHOW_WORK_IN_PROGRESS, SETTINGS_KEYS.DISABLE_AUTO_SCROLL],
 				title: 'While generating'
-			},
-			{
-				isAdvanced: true,
-				keys: [SETTINGS_KEYS.SHOW_AGENTIC_TURN_STATS, SETTINGS_KEYS.ALWAYS_SHOW_MESSAGE_STATS],
-				title: 'Statistics'
 			},
 			{
 				isAdvanced: true,
@@ -161,6 +156,11 @@ const SETTINGS_ADVANCED_LAYOUT: SettingsLayoutSection[] = [
 			{ keys: [SETTINGS_KEYS.AGENTIC_MAX_TURNS], title: 'Agent loop' },
 			{
 				isAdvanced: true,
+				keys: [SETTINGS_KEYS.MENTION_SEARCH_MAX_DEPTH],
+				title: 'File mentions'
+			},
+			{
+				isAdvanced: true,
 				keys: [SETTINGS_KEYS.COMPACTION_PROMPT, SETTINGS_KEYS.COMPACTION_PRESERVED_STEPS],
 				title: 'Compaction'
 			},
@@ -172,7 +172,8 @@ const SETTINGS_ADVANCED_LAYOUT: SettingsLayoutSection[] = [
 			{
 				keys: [SETTINGS_KEYS.TOOL_CALL_SHOWN_ARG, SETTINGS_KEYS.SYMBOLIC_MATH_ENABLED],
 				title: 'Tool calls'
-			}
+			},
+			{ keys: [SETTINGS_KEYS.SHOW_AGENTIC_TURN_STATS], title: 'Statistics' }
 		],
 		icon: Bot,
 		requiresAgent: true,
