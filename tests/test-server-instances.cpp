@@ -39,6 +39,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -47,6 +48,7 @@ static int failures = 0;
 
 static void check(const char * what, bool ok) {
     fprintf(stdout, "%s %s\n", ok ? "ok  " : "FAIL", what);
+    fflush(stdout);   // a run that is killed on a deadline still has to show its rows
     if (!ok) {
         failures++;
     }
@@ -189,12 +191,12 @@ static void test_two_instances() {
         auto a = std::make_unique<instance>();
         auto b = std::make_unique<instance>();
         a->start(p1);
-        if (!wait_up(p1, 30)) {
+        if (!wait_up(p1, 15)) {
             a->stop(); a->join();
             continue;  // a lost bind race; try another pair
         }
         b->start(p2);
-        if (!wait_up(p2, 30)) {
+        if (!wait_up(p2, 15)) {
             a->stop(); a->join(); b->stop(); b->join();
             continue;
         }
@@ -202,12 +204,20 @@ static void test_two_instances() {
         check("two instances serve at once (both /health)", health_ok(p1) && health_ok(p2));
 
         a->stop();
+        // the handle says so too, and it says so synchronously: a row that only watched the port would pass
+        // if the stop had been silently dropped. Read before the join -- a failed join releases the instance.
+        bool recorded = false;
+        {
+            std::lock_guard<std::mutex> lock(a->handle.m);
+            recorded = a->handle.stop_requested && a->handle.stop_invoked;
+        }
         const bool a_out = a->join();
         check("stopping the first instance returns its thread", a_out);
         if (!a_out) {
             a.release();   // detached thread: its object must outlive it
         }
-        check("the first instance is closed", wait_down(p1, 30));
+        check("the stop is recorded on the handle, not merely survived", recorded);
+        check("the first instance is closed", wait_down(p1, 15));
         check("the SECOND instance is still serving", health_ok(p2));
 
         // a second stop must be a no-op: not a crash, and not a stop of somebody else
@@ -220,7 +230,7 @@ static void test_two_instances() {
         if (!b_out) {
             b.release();
         }
-        check("the second instance is closed", wait_down(p2, 30));
+        check("the second instance is closed", wait_down(p2, 15));
         return;
     }
     check("two instances serve at once (both /health)", false);
@@ -241,30 +251,57 @@ static void test_stop_before_ready() {
     a->thread = std::thread([&a] {
         a->rc.store(llama_server_run_with_handle(a->params, g_argc, g_argv.data(), &a->handle));
     });
-    const bool out = a->join(60);
+    const bool out = a->join(30);
     check("stop before ready is honoured: the instance exits instead of serving forever", out);
     if (!out) {
         a.release();
     }
 }
 
-// 5: four threads stopping one instance at once, repeatedly. The window this guards is the one a copied stop
-// function could fall through: the instance clearing its registration and destroying its captured frame
-// between the moment a stopper takes the function and the moment it calls it.
+// 5: four threads stopping one instance at once, repeatedly.
+//
+// What this can and cannot say. It CANNOT prove the mutual exclusion between the stop path and the instance's
+// teardown: that needs the stop path to be injectable, and it is registered inside server.cpp (a hook there
+// would be production code changed to serve a test). What it does assert is that every round really ran: the
+// instance came up, the racing stops were recorded on the handle, and the instance went down. Those three
+// counts are the whole point -- an earlier version of this row skipped rounds it could not start and then
+// asserted only that nothing crashed, which passes if the instance never started at all.
 static void test_concurrent_stop_race() {
     const int rounds = 40;
-    int bad = 0;
+    int started  = 0;
+    int recorded = 0;
+    int stopped  = 0;
+    int misses   = 0;   // rounds whose instance never came up
+    int stuck    = 0;   // rounds whose instance would not go down
+
     for (int i = 0; i < rounds; ++i) {
-        const int p = free_port();
-        if (p <= 0) {
-            continue;
+        // a broken stop or a never-starting instance must fail in seconds: give up after three in a row
+        if (misses >= 3 || stuck >= 3) {
+            break;
         }
-        auto a = std::make_unique<instance>();
-        a->start(p);
-        if (!wait_up(p, 30)) {
-            a->stop(); a->join();
-            continue;
+        // a lost bind race is not the thing under test: retry with a fresh port rather than skip the round
+        int p = -1;
+        std::unique_ptr<instance> a;
+        bool up = false;
+        for (int attempt = 0; attempt < 3 && !up; ++attempt) {
+            p = free_port();
+            if (p <= 0) {
+                continue;
+            }
+            a = std::make_unique<instance>();
+            a->start(p);
+            up = wait_up(p, 10);
+            if (!up) {
+                a->stop();
+                a->join();
+                a.reset();
+            }
         }
+        if (!up) {
+            misses++;
+            continue;   // a round that did not start fails the assertion below
+        }
+        started++;
 
         std::vector<std::thread> stoppers;
         for (int t = 0; t < 4; ++t) {
@@ -274,17 +311,29 @@ static void test_concurrent_stop_race() {
             t.join();
         }
 
-        const bool out = a->join(60);
+        {
+            std::lock_guard<std::mutex> lock(a->handle.m);
+            if (a->handle.stop_requested && a->handle.stop_invoked) {
+                recorded++;
+            }
+        }
+
+        const bool out = a->join(15);
         if (!out) {
-            a.release();
-            bad++;
+            stuck++;
+            a.release();   // detached: its object must outlive the thread
             continue;
         }
-        if (!wait_down(p, 30)) {
-            bad++;
+        if (wait_down(p, 10)) {
+            stopped++;
+        } else {
+            stuck++;
         }
     }
-    check("four threads stopping one instance at once stopped it every round (40 rounds)", bad == 0);
+
+    check("every round started an instance (40 rounds)", started == rounds);
+    check("the racing stops were recorded on the handle, not merely survived", recorded == rounds);
+    check("every round stopped its instance", stopped == rounds);
 }
 
 int main(int /*argc*/, char ** /*argv*/) {
