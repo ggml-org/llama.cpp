@@ -1418,6 +1418,10 @@ void server_models::update_status(const std::string & name, const update_status_
         meta.exit_code   = args.exit_code;
         if (args.status == SERVER_MODEL_STATUS_UNLOADED) {
             stopping_models.erase(name);
+            // the instance may exit in the middle of a download, drop its stale progress
+            if (meta.loaded_info.is_object()) {
+                meta.loaded_info.erase("progress");
+            }
         }
         if (!args.loaded_info.is_null()) {
             meta.loaded_info = args.loaded_info;
