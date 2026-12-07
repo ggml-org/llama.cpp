@@ -2147,9 +2147,6 @@ static bool htp_kparams_solve_softmax(
         (dst->type  != GGML_TYPE_F32 && dst->type  != GGML_TYPE_F16)) {
         return false;
     }
-    if (src0->ne[2] > 512) {
-        return false;
-    }
     if (src1) {
         if ((src1->type != GGML_TYPE_F32 && src1->type != GGML_TYPE_F16) ||
             src0->ne[0] != src1->ne[0] || src1->ne[1] < src0->ne[1] ||
@@ -2180,6 +2177,10 @@ static bool htp_kparams_solve_softmax(
     float max_bias = 0.0f;
     memcpy(&scale,    &op->op_params[0], sizeof(float));
     memcpy(&max_bias, &op->op_params[1], sizeof(float));
+
+    if (max_bias > 0.0f && src1 != nullptr && src0->ne[2] > 512) {
+        return false;
+    }
 
     kparams->scale    = scale;
     kparams->max_bias = max_bias;
