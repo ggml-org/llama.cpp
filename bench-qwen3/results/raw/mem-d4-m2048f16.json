@@ -1,0 +1,10 @@
+{
+    "model":  "Qwen3-0.6B-Q4_K_M.gguf",
+    "flash_attn":  false,
+    "ctx":  2048,
+    "model_bytes":  396705472,
+    "peak_working_set_mib":  683.7,
+    "peak_working_set_bytes":  716935168,
+    "type_k":  "f16",
+    "type_v":  "f16"
+}

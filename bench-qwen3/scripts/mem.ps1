@@ -1,20 +1,25 @@
 <#
 .SYNOPSIS
-  Measure resident memory of one model loaded with --no-mmap.
+  Measure resident memory of one model loaded with --load-mode none.
 
 .DESCRIPTION
-  --no-mmap makes llama.cpp read weights into allocated buffers, so peak
-  working set is a stable "memory cost" number (weights + KV + compute buffer),
+  --load-mode none makes llama.cpp allocate weights instead of mmap, so the
+  peak working set is a stable "memory cost" number (weights + KV + buffers),
   unlike mmap where RSS depends on page cache.
 
-  Output: results/raw/mem-<model>.json
+  Output: results/raw/mem-<Tag>.json
 
 .EXAMPLE
-  .\mem.ps1
+  .\mem.ps1 -Tag m2048 -Ctx 2048
+  .\mem.ps1 -Tag m8192q8 -Ctx 8192 -Ctk q8_0 -Ctv q8_0 -Fa
 #>
 param(
     [string[]]$Models = @(),
     [int]$Ctx = 2048,
+    [string]$Ctk = '',
+    [string]$Ctv = '',
+    [switch]$Fa,
+    [string]$Tag = '',
     [string]$BuildDir = ''
 )
 
@@ -34,12 +39,17 @@ New-Item -ItemType Directory -Force $rawDir | Out-Null
 foreach ($m in $Models) {
     $path = Join-Path $modelsDir $m
     if (-not (Test-Path $path)) { Write-Warning "skip missing $m"; continue }
-    $tag = [System.IO.Path]::GetFileNameWithoutExtension($m)
-    $out = Join-Path $rawDir "mem-$tag.out.txt"
-    $err = Join-Path $rawDir "mem-$tag.err.txt"
+    $modelTag = [System.IO.Path]::GetFileNameWithoutExtension($m)
+    $outTag = if ($Tag) { $Tag } else { $modelTag }
+    $out = Join-Path $rawDir "mem-$outTag.out.txt"
+    $err = Join-Path $rawDir "mem-$outTag.err.txt"
 
-    $p = Start-Process -FilePath $bin -PassThru -NoNewWindow -RedirectStandardOutput $out -RedirectStandardError $err `
-        -ArgumentList @('-m', "`"$path`"", '-p', '"hi"', '-n', '4', '-c', $Ctx, '-t', '28', '--load-mode', 'none')
+    $cliArgs = @('-m', "`"$path`"", '-p', '"hi"', '-n', '4', '-c', $Ctx, '-t', '8', '--load-mode', 'none')
+    if ($Ctk) { $cliArgs += @('-ctk', $Ctk) }
+    if ($Ctv) { $cliArgs += @('-ctv', $Ctv) }
+    if ($Fa) { $cliArgs += @('-fa', 'on') }
+
+    $p = Start-Process -FilePath $bin -PassThru -NoNewWindow -RedirectStandardOutput $out -RedirectStandardError $err -ArgumentList $cliArgs
 
     $peak = [long]0
     while (-not $p.HasExited) {
@@ -55,10 +65,12 @@ foreach ($m in $Models) {
     @{
         model = $m
         model_bytes = $size
+        ctx = $Ctx
+        type_k = if ($Ctk) { $Ctk } else { 'f16' }
+        type_v = if ($Ctv) { $Ctv } else { 'f16' }
+        flash_attn = [bool]$Fa
         peak_working_set_bytes = $peak
         peak_working_set_mib = [math]::Round($peak / 1MB, 1)
-        ctx = $Ctx
-        cmd = "llama-cli -m $m -p hi -n 4 -c $Ctx -t 28 --no-mmap"
-    } | ConvertTo-Json | Set-Content -Encoding ascii (Join-Path $rawDir "mem-$tag.json")
-    Write-Host ("[mem] {0,-28} model={1,7:N1} MiB  peak={2,7:N1} MiB" -f $m, ($size / 1MB), ($peak / 1MB))
+    } | ConvertTo-Json | Set-Content -Encoding ascii (Join-Path $rawDir "mem-$outTag.json")
+    Write-Host ("[mem] {0,-24} ctx={1,5} kv={2}/{3} peak={4,7:N1} MiB" -f $outTag, $Ctx, $(if($Ctk){$Ctk}else{'f16'}), $(if($Ctv){$Ctv}else{'f16'}), ($peak / 1MB))
 }
