@@ -87,7 +87,10 @@ describe('isSectionExpandedByDefault', () => {
 		).toBe(true);
 		expect(expanded({ content: 'think', type: AgenticSectionType.REASONING_PENDING })).toBe(false);
 		expect(
-			expanded({ content: 'think', type: AgenticSectionType.REASONING }, { showWorkInProgress: true })
+			expanded(
+				{ content: 'think', type: AgenticSectionType.REASONING },
+				{ showWorkInProgress: true }
+			)
 		).toBe(false);
 	});
 

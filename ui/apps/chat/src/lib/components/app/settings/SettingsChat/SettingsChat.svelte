@@ -1,6 +1,5 @@
 <script lang="ts">
 	import { Button } from '@ggml-org/llama-ui/ui/button';
-	import * as Dialog from '@ggml-org/llama-ui/ui/dialog';
 	import { ChevronRight, RefreshCw } from '@lucide/svelte';
 	import { SearchInput } from '#lib/components/app/index.ts';
 	import {
@@ -41,13 +40,12 @@
 	import type { SettingsSection, SettingsSectionTitle } from '#lib/types/index.ts';
 	import { isSettingShownOn, revealSetting } from '#lib/utils/index.ts';
 	import { setMode } from 'mode-watcher';
-	import { tick, untrack } from 'svelte';
+	import { type Snippet, tick, untrack } from 'svelte';
 	import { fade } from 'svelte/transition';
 
 	const TEXT = {
 		FEATURES: 'Features',
-		SYSTEM_MESSAGE: 'System message',
-		TITLE: 'Settings'
+		SYSTEM_MESSAGE: 'System message'
 	} as const;
 
 	const FADE_MS = 150;
@@ -62,6 +60,8 @@
 		onMenuVisibilityChange?: (shown: boolean) => void;
 		onSectionChange?: (section: SettingsSectionTitle) => void;
 		onClose?: () => void;
+		/** The title over the content while the menu is hidden, e.g. the dialog's own. */
+		title?: Snippet;
 	}
 
 	let {
@@ -70,7 +70,8 @@
 		mobileHeaderClass,
 		onClose,
 		onMenuVisibilityChange,
-		onSectionChange
+		onSectionChange,
+		title
 	}: Props = $props();
 
 	let contentEl = $state<HTMLDivElement>();
@@ -103,7 +104,7 @@
 	const form = useSettingsForm(() => false);
 
 	// every other setting, in sections by topic with a menu beside them; the agent's only on a
-	// the agent's only on a server that runs agents
+	// server that runs agents
 	const advancedSections = $derived(
 		settingsAdvancedSections(agenticMode.enabled).map((section) => ({
 			...section,
@@ -137,9 +138,7 @@
 
 			if (menuSections.some((section) => section.slug === slug)) return;
 
-			if (advancedSections.some((section) => section.slug === slug)) {
-				localConfig[SETTINGS_KEYS.SHOW_ADVANCED_SETTINGS] = true;
-			}
+			if (advancedSections.some((section) => section.slug === slug)) revealAdvanced();
 		});
 	});
 	// the opening setting comes into view once its section is drawn
@@ -156,6 +155,15 @@
 
 	// a search shows the settings it finds in place of a section, ready to change there
 
+	/**
+	 * Lists the advanced sections for this visit, to open one asked for: the saved switch is left
+	 * as it is, and the form does not count it as a change to save.
+	 */
+	function revealAdvanced() {
+		localConfig[SETTINGS_KEYS.SHOW_ADVANCED_SETTINGS] = true;
+		baseline[SETTINGS_KEYS.SHOW_ADVANCED_SETTINGS] = true;
+	}
+
 	/** Opens a section found by the search, and brings a setting of it into view. */
 	function openFound(slug: string, key?: string) {
 		form.searchQuery = '';
@@ -165,9 +173,7 @@
 			slug === SETTINGS_SECTION_SLUGS.IMPORT_EXPORT ? SETTINGS_SECTION_SLUGS.GENERAL : slug;
 
 		// an advanced section opens by listing it in the menu
-		if (!menuSections.some((section) => section.slug === target)) {
-			localConfig[SETTINGS_KEYS.SHOW_ADVANCED_SETTINGS] = true;
-		}
+		if (!menuSections.some((section) => section.slug === target)) revealAdvanced();
 
 		activeSlug = target;
 		void tick().then(() => (key ? revealSetting(key) : scrollToTop()));
@@ -382,10 +388,10 @@
 		     the measure when the menu is off, and centres it beside the menu when the menu is
 		     on -->
 		<div bind:this={contentEl} class="mx-auto w-full min-w-0 max-w-2xl flex-1 px-4 md:px-0">
-			<!-- with General alone the header carries only the close, so the title lives here and
-			     scrolls along with the content -->
+			<!-- with General alone the dialog's header carries only the close, so its title lives
+			     here and scrolls along with the content -->
 			{#if !showMenu}
-				<Dialog.Title>{TEXT.TITLE}</Dialog.Title>
+				{@render title?.()}
 			{/if}
 
 			<div class="space-y-6 pt-6 md:pt-8">

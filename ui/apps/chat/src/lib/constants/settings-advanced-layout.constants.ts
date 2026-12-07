@@ -229,9 +229,12 @@ export const SETTINGS_API_KEY_FIELDS: SettingsFieldConfig[] = SETTINGS_CHAT_SECT
  */
 export function settingsAdvancedSections(serverRunsAgents: boolean): SettingsAdvancedSection[] {
 	const offersAgent = AGENTIC_ENABLED && serverRunsAgents;
-	// what the first page already has is left out here
+	// what the first page already has is left out here: General's Features list the models
+	// manager's switch
 	const isOnFirstPage = (field: SettingsFieldConfig) =>
-		Boolean(field.isEssential) || field.key === SETTINGS_KEYS.API_KEY;
+		Boolean(field.isEssential) ||
+		field.key === SETTINGS_KEYS.API_KEY ||
+		field.key === SETTINGS_KEYS.SHOW_MODELS_MANAGER;
 	const all = SETTINGS_CHAT_SECTIONS.flatMap((section) => section.fields ?? []).filter(
 		(field) => !isOnFirstPage(field)
 	);
@@ -299,7 +302,7 @@ export function settingsAdvancedSections(serverRunsAgents: boolean): SettingsAdv
 	return sections.filter((section) => section.hasOwnPage || section.groups.length > 0);
 }
 
-/** General's groups, in the order it shows them: the look, the system message, the features. */
+/** General's groups, in the order it shows them: the look, the features, the system message, the advanced switch. */
 export const SETTINGS_GENERAL_GROUP_TITLES = {
 	ADVANCED: 'Advanced',
 	DISPLAY: SETTINGS_SECTION_TITLES.DISPLAY,

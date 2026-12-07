@@ -4,7 +4,7 @@
 import SidebarNavigationActions from '#lib/components/app/navigation/SidebarNavigation/SidebarNavigationActions.svelte';
 import { SETTINGS_KEYS } from '#lib/constants/index.ts';
 import { settingsStore } from '#lib/stores/index.ts';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { page } from 'vitest/browser';
 import { render } from 'vitest-browser-svelte';
 
@@ -17,6 +17,10 @@ function labels(container: HTMLElement): string[] {
 describe('sidebar actions', () => {
 	beforeEach(async () => {
 		await page.viewport(1280, 900);
+	});
+
+	afterEach(() => {
+		settingsStore.updateConfig(SETTINGS_KEYS.ENABLE_MCP, true);
 	});
 
 	it('list a chat, a search, the models and the settings, in that order', async () => {
@@ -34,7 +38,9 @@ describe('sidebar actions', () => {
 
 		const screen = render(SidebarNavigationActions, { class: '' });
 
-		await vi.waitFor(() => expect(labels(screen.container)).toEqual(['New', 'Search', 'MCP', 'Settings']));
+		await vi.waitFor(() =>
+			expect(labels(screen.container)).toEqual(['New', 'Search', 'MCP', 'Settings'])
+		);
 	});
 
 	it('hide the MCP servers with their setting', async () => {

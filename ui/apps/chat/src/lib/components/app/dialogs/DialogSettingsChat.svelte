@@ -59,6 +59,10 @@
 			onClose={() => (open = false)}
 			onMenuVisibilityChange={(shown) => (showMenu = shown)}
 			onSectionChange={() => {}}
-		/>
+		>
+			{#snippet title()}
+				<Dialog.Title>Settings</Dialog.Title>
+			{/snippet}
+		</SettingsChat>
 	</Dialog.Content>
 </Dialog.Root>

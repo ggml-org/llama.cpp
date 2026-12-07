@@ -260,6 +260,8 @@ export const SETTINGS_REGISTRY: SettingsSectionEntry[] = [
 				isEssential: true,
 				key: SETTINGS_KEYS.SHOW_ADVANCED_SETTINGS,
 				label: 'Show advanced settings',
+				// the phone's sheet has an Advanced page of its own instead
+				platform: SettingsPlatform.DESKTOP,
 				type: SettingsFieldType.CHECKBOX
 			}
 		],
@@ -303,7 +305,7 @@ export const SETTINGS_REGISTRY: SettingsSectionEntry[] = [
 			},
 			{
 				defaultValue: TOOL_CALL_SHOWN_ARG_DEFAULT,
-				help: 'A tool call\'s line shows this argument when the call has it, for any tool, built-in or MCP. Calls without it read as a plain sentence, e.g. "Read package.json". Settings > Tools can pick another argument for each tool. Leave it empty to always use the sentence.',
+				help: 'A tool call\'s line shows this argument when the call has it, for any tool, built-in or MCP. Calls without it read as a plain sentence, e.g. "Read package.json". The tools panel beside the chat form can pick another argument for each tool. Leave it empty to always use the sentence.',
 				key: SETTINGS_KEYS.TOOL_CALL_SHOWN_ARG,
 				label: 'Tool call argument to show',
 				placeholder: 'None',
