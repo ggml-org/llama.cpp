@@ -1,6 +1,7 @@
 #include "quantize.cuh"
 #include "convert.cuh"
 #include <cstdint>
+#include <type_traits>
 
 // 4 consecutive values of x as float4, x + 4*i is aligned to 4 values
 template <typename src_t>
@@ -150,6 +151,57 @@ static __global__ void quantize_q8_1(
     }
 
     y[ib].ds = make_half2(d, d * sum);
+}
+
+// Planar-transposed q8_1 activations for the PTQ1_0 mat-vec (see mmvq-ptq1_0.cuh). Same per-32 quantization
+// and the same bytes per column as block_q8_1 (ne0*9/8), so the mmvq strides in block_q8_1 units stay valid.
+// Per column: 8 planes of nblk*16 int8 values, value e of 128-block kb at ((e/16)*nblk + kb)*16 + e%16,
+// then nblk*4 half2 {d, isum} where isum is the exact integer sum of the 32 quantized values, stored as
+// raw int16 bits.
+template <typename src_t>
+__launch_bounds__(CUDA_QUANTIZE_BLOCK_SIZE, 1)
+static __global__ void quantize_q8_1_ptq1_0_pt(
+        const src_t * x_ptr, void * vy_ptr,
+        const int64_t ne00, const int64_t s01, const int64_t s02, const int64_t s03,
+        const int64_t ne0, const uint32_t ne1, const uint3 ne2) {
+    ggml_cuda_pdl_lc();
+    const src_t * GGML_CUDA_RESTRICT x  = x_ptr;
+    void        * GGML_CUDA_RESTRICT vy = vy_ptr;
+    const int64_t i0 = (int64_t)blockDim.x*blockIdx.x + threadIdx.x;
+
+    if (i0 >= ne0) {
+        return;
+    }
+
+    const int64_t i3 = fastdiv(blockIdx.z, ne2);
+    const int64_t i2 = blockIdx.z - i3*ne2.z;
+    const int64_t i1 = blockIdx.y;
+
+    ggml_cuda_pdl_sync();
+    const float xi = i0 < ne00 ? ggml_cuda_cast<float>(x[i3*s03 + i2*s02 + i1*s01 + i0]) : 0.0f;
+    float amax = fabsf(xi);
+
+    amax = warp_reduce_max<QK8_1>(amax);
+
+    const float  d = amax / 127.0f;
+    const int8_t q = amax == 0.0f ? 0 : roundf(xi / d);
+
+    const int isum = warp_reduce_sum<QK8_1, true>((int) q);
+
+    const int64_t row_cont = (i3*ne2.z + i2) * ne1 + i1;
+    char * ycol = (char *) vy + row_cont * (ne0 * 9 / 8);
+    const int64_t nblk = ne0 / QK_PTQ1_0;
+    const int64_t kb   = i0 / QK_PTQ1_0;
+    const int     e    = i0 % QK_PTQ1_0;
+    ycol[((e / 16)*nblk + kb) * 16 + (e % 16)] = q;
+
+    if (i0 % QK8_1 > 0) {
+        return;
+    }
+
+    // |isum| <= 32*127 fits int16; the raw bits go in the half slot (read back with __half_as_short).
+    half2 * ds = (half2 *) (ycol + 8*nblk*16) + kb*4 + e / QK8_1;
+    *ds = make_half2(__float2half(d), __short_as_half((short) isum));
 }
 
 __device__ __forceinline__ uint8_t compute_e8m0_scale(float amax) {
@@ -670,6 +722,24 @@ void quantize_row_q8_1_cuda(
         const int64_t ne0, const int64_t ne1, const int64_t ne2, const int64_t ne3, cudaStream_t stream) {
     quantize_launch_typed(x, type_src1, [&](auto * x_t) {
         quantize_row_q8_1_cuda(x_t, vy, ne00, s01, s02, s03, ne0, ne1, ne2, ne3, stream);
+    });
+}
+
+void quantize_row_q8_1_ptq1_0_pt_cuda(
+        const void * x, const ggml_type type_src1, void * vy,
+        const int64_t ne00, const int64_t s01, const int64_t s02, const int64_t s03,
+        const int64_t ne0, const int64_t ne1, const int64_t ne2, const int64_t ne3, cudaStream_t stream) {
+    GGML_ASSERT(ne0 % QK_PTQ1_0 == 0);
+
+    const uint3 ne2_fastdiv = init_fastdiv_values(ne2);
+
+    const int64_t block_num_x = (ne0 + CUDA_QUANTIZE_BLOCK_SIZE - 1) / CUDA_QUANTIZE_BLOCK_SIZE;
+    const dim3 num_blocks(block_num_x, ne1, ne2*ne3);
+    const dim3 block_size(CUDA_QUANTIZE_BLOCK_SIZE, 1, 1);
+    const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(num_blocks, block_size, 0, stream);
+    quantize_launch_typed(x, type_src1, [&](auto * x_t) {
+        using src_t = std::remove_cv_t<std::remove_pointer_t<decltype(x_t)>>;
+        ggml_cuda_kernel_launch(quantize_q8_1_ptq1_0_pt<src_t>, launch_params, x_t, vy, ne00, s01, s02, s03, ne0, ne1, ne2_fastdiv);
     });
 }
 
