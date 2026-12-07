@@ -1,4 +1,6 @@
+import { mcpConfigFile } from '#lib/extensions/mcp/config-file.svelte.ts';
 import { mcpStore } from '#lib/extensions/mcp/stores/index.svelte.ts';
+import { enableAllToolsForServer } from '#lib/extensions/mcp/tools.ts';
 import { untrack } from 'svelte';
 
 /**
@@ -37,4 +39,15 @@ export function startHealthChecks(): () => void {
 			}
 		});
 	});
+}
+
+/** Bring in the URL servers of llama-server's mcp.json, connecting to those new here. */
+export async function loadConfigFile(): Promise<void> {
+	await mcpConfigFile.load();
+
+	for (const server of mcpStore.syncConfigFile()) {
+		if (!mcpStore.isFeatureEnabled) continue;
+
+		void mcpStore.runHealthCheck(server, true).then(() => enableAllToolsForServer(server.id));
+	}
 }

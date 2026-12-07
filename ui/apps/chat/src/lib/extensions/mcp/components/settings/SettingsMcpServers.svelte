@@ -11,6 +11,8 @@
 	import McpLlamaServerCard from '#lib/extensions/mcp/components/McpLlamaServerCard.svelte';
 	import McpLlamaServerDetails from '#lib/extensions/mcp/components/McpLlamaServerDetails.svelte';
 	import McpServerDetails from '#lib/extensions/mcp/components/McpServerCard/McpServerDetails.svelte';
+	import { mcpConfigFile } from '#lib/extensions/mcp/config-file.svelte.ts';
+	import { MCP_CONFIG_FILE_TEXT } from '#lib/extensions/mcp/constants/index.ts';
 	import { HealthCheckStatus } from '#lib/extensions/mcp/enums.ts';
 	import { llamaServerMcpServers } from '#lib/extensions/mcp/llama-server.ts';
 	import { mcpStore } from '#lib/extensions/mcp/stores/index.svelte.ts';
@@ -206,5 +208,11 @@
 				</Empty.Root>
 			{/if}
 		</div>
+	{/if}
+
+	{#if mcpConfigFile.file?.path}
+		<p class="mt-3 text-caption text-muted-foreground">
+			{MCP_CONFIG_FILE_TEXT.savedIn(mcpConfigFile.file.path)}
+		</p>
 	{/if}
 {/snippet}

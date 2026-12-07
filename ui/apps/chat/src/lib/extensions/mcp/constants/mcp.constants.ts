@@ -134,3 +134,11 @@ export const MCP_TOKEN_VISIBLE_CHARS = 4;
 /** A connection error that means the credentials were refused, whatever the server's wording. */
 export const MCP_AUTH_REJECTED_PATTERN =
 	/\b401\b|unauthori[sz]ed|invalid[_ ]token|needs credentials/i;
+
+/** The name a server gets in llama-server's mcp.json when it has none of its own and no host. */
+export const MCP_CONFIG_NAME_FALLBACK = 'mcp-server';
+
+/** What the MCP servers page says about llama-server's mcp.json. */
+export const MCP_CONFIG_FILE_TEXT = {
+	savedIn: (path: string) => `Saved in ${path}, with the MCP servers llama-server runs.`
+} as const;

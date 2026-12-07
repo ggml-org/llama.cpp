@@ -61,3 +61,6 @@ export const STREAM_QUERY_PARAMS = {
 
 /** CORS proxy endpoint path */
 export const CORS_PROXY_ENDPOINT = '/cors-proxy';
+
+/** The URL MCP servers llama-server keeps in its mcp.json: `GET` lists, `POST` saves one, `DELETE ?name=` removes one */
+export const API_MCP_SERVERS = '/mcp/servers';
