@@ -5329,10 +5329,6 @@ vk_device ggml_vk_get_device(size_t idx) {
 
         device->serialize_submissions = getenv("GGML_VK_SERIALIZE_SUBMISSIONS") != nullptr;
 
-        if (device->vendor_id == VK_VENDOR_ID_IMAGINATION) { // Asynchronous submissions in development on PowerVR GPUs
-            device->serialize_submissions = true;
-        }
-
         device->disable_fusion = getenv("GGML_VK_DISABLE_FUSION") != nullptr;
 
         device->disable_descriptor_reuse = getenv("GGML_VK_DISABLE_DESCRIPTOR_REUSE") != nullptr;
