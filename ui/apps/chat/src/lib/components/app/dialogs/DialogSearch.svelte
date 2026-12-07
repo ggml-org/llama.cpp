@@ -33,7 +33,7 @@
 		settingsSearchSections,
 		SIDEBAR_ACTIONS_ITEMS
 	} from '#lib/constants/index.ts';
-	import { KeyboardKey, SidebarAction } from '#lib/enums/index.ts';
+	import { KeyboardKey, SidebarAction, ToolSource } from '#lib/enums/index.ts';
 	import { useDebouncedSearch } from '#lib/hooks/use-debounced-search.svelte.ts';
 	import {
 		type ConversationContentMatch,
@@ -382,7 +382,7 @@
 				apiKeyRequired: serverStore.asksForApiKey !== false,
 				mcpServersShown: settingsChatSections(
 					agenticMode.enabled,
-					toolsStore.areMcpServersEnabled,
+					toolsStore.isSourceEnabled(ToolSource.MCP),
 					false
 				).some((section) => section.slug === SETTINGS_SECTION_SLUGS.EXTENSIONS),
 				serverRunsAgents: agenticMode.enabled

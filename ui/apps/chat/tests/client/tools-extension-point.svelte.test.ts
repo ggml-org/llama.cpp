@@ -17,6 +17,7 @@ import { flushSync, tick } from 'svelte';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { render } from 'vitest-browser-svelte';
 
+const BUILT_IN_TOOLS_ID = 'built-in-tools';
 const MCP_ID = 'mcp';
 const SERVER_HINT =
 	'To enable Server Tools you need to run llama-server with --tools all or --tools <name> flag.';
@@ -52,6 +53,7 @@ beforeEach(async () => {
 	vi.spyOn(mcpStore, 'getConnections').mockReturnValue(
 		new Map([[serverId, { tools: [{ name: 'search' }] } as unknown as MCPConnection]])
 	);
+	await extensions.activate(BUILT_IN_TOOLS_ID);
 	await extensions.activate(MCP_ID);
 });
 

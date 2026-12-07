@@ -77,6 +77,9 @@ describe('agentic mode', { timeout: 30_000 }, () => {
 		const { ToolSource } = await import('#lib/enums/index.ts');
 		const { serverStore } = await import('#lib/stores/llama-server.svelte.ts');
 		const { toolsStore } = await import('#lib/stores/tools.svelte.ts');
+		const { activateBuiltInTools } = await import('../helpers/built-in-tools');
+
+		await activateBuiltInTools();
 
 		expect(agenticMode.enabled).toBe(false);
 		expect(toolsStore.allTools.every((tool) => tool.source === ToolSource.BROWSER)).toBe(true);

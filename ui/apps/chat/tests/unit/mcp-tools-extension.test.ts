@@ -189,7 +189,7 @@ describe('MCP tool provider', () => {
 		const { signal } = new AbortController();
 		const result = await contributed().provider.execute(
 			{ arguments: '{"query":"llama"}', id: 'call_0', name: 'search' },
-			signal
+			{ conversationId: 'conv-1', model: 'model', signal }
 		);
 
 		expect(executeTool).toHaveBeenCalledWith(
@@ -201,7 +201,10 @@ describe('MCP tool provider', () => {
 
 	it('fails the call of a tool no connected server has', async () => {
 		await expect(
-			contributed().provider.execute({ arguments: '{}', id: 'call_0', name: 'nope' })
+			contributed().provider.execute(
+				{ arguments: '{}', id: 'call_0', name: 'nope' },
+				{ conversationId: 'conv-1', model: 'model' }
+			)
 		).rejects.toThrow('Unknown tool: nope');
 	});
 

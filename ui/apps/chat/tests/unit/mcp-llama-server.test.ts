@@ -13,6 +13,7 @@ vi.mock('#lib/extensions/mcp/components/contributions/McpToolGroupIdentity.svelt
 	default: () => {}
 }));
 
+import { activateBuiltInTools } from '../helpers/built-in-tools';
 import { BuiltInTool, ServerToolType, ToolSource } from '#lib/enums/index.ts';
 import type { ExtensionContext, ToolProvider } from '#lib/extensions/index.ts';
 import { extensions } from '#lib/extensions/index.ts';
@@ -75,6 +76,8 @@ function provider(): ToolProvider {
 	return made!;
 }
 
+const CONTEXT = { conversationId: 'conv-1', model: 'model' };
+
 function names(defs: OpenAIToolDefinition[]): string[] {
 	return defs.map((def) => def.function.name);
 }
@@ -84,10 +87,11 @@ extensions.register({
 	load: async () => ({ default: { activate: contributeTools } })
 });
 
-beforeEach(() => {
+beforeEach(async () => {
 	// as against a llama-server started with --agent
 	agenticMode.serverHasTools = true;
 	vi.restoreAllMocks();
+	await activateBuiltInTools();
 	vi.spyOn(mcpStore, 'getServers').mockReturnValue([]);
 	vi.spyOn(mcpStore, 'getConnections').mockReturnValue(new Map());
 	seedListing(LISTING);
@@ -157,17 +161,16 @@ describe('llama-server MCP tools with the MCP extension', () => {
 			.spyOn(ToolsService, 'executeTool')
 			.mockResolvedValue({ content: 'sunny', isError: false });
 		const executeOnMcp = vi.spyOn(mcpStore, 'executeTool');
-		const result = await provider().execute({
-			arguments: '{"city":"Kraków"}',
-			id: 'call-1',
-			name: 'imcp_weather_current'
-		});
+		const result = await provider().execute(
+			{ arguments: '{"city":"Kraków"}', id: 'call-1', name: 'imcp_weather_current' },
+			CONTEXT
+		);
 
 		expect(result).toEqual({ content: 'sunny', isError: false });
 		expect(execute).toHaveBeenCalledWith('imcp_weather_current', { city: 'Kraków' }, undefined);
 		expect(executeOnMcp).not.toHaveBeenCalled();
 
-		await provider().execute({ arguments: 'not json', id: 'call-2', name: 'my_fs_read' });
+		await provider().execute({ arguments: 'not json', id: 'call-2', name: 'my_fs_read' }, CONTEXT);
 
 		expect(execute).toHaveBeenLastCalledWith('my_fs_read', {}, undefined);
 	});

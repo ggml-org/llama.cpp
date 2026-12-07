@@ -104,7 +104,7 @@ The app imports the library as `@ggml-org/llama-ui/ui/<name>` and compiles its s
 | Stores         | `src/lib/stores`          | Application state as Svelte 5 runes: chat, conversations, the agentic loop, tools, models, settings       |
 | Agentic loop   | `ui/lib/harness`          | Llama Harness: streams a turn, runs the tools the model called, repeats until it answers without one      |
 | Services       | `src/lib/services`        | Stateless I/O: the llama-server API, IndexedDB, the Hugging Face Hub, the tool sandbox                    |
-| Extensions     | `src/lib/extensions`      | Features the app is composed with, MCP first: what they add to the app's extension points                 |
+| Extensions     | `src/lib/extensions`      | Features the app is composed with, its own tools and MCP: what they add to the app's extension points     |
 | Storage + API  | the browser, llama-server | IndexedDB and localStorage; llama-server's `/v1`, `/props`, `/models`, `/tools`, `/slots`                 |
 
 ```mermaid
@@ -158,11 +158,13 @@ sequenceDiagram
 
 ### Extensions (`src/lib/extensions/`)
 
-An extension is a feature the app is composed with. The registry (`registry.svelte.ts`) activates the built-in extensions (`builtin.ts`) at startup and holds what they add to each extension point (`points/`): tools, flow hooks, settings actions, slash commands, pickers, pending attachments, and message and attachment renderers.
+An extension is a feature the app is composed with. The registry (`registry.svelte.ts`) activates the built-in extensions (`builtin.ts`) at startup, all of them on by default, and holds what they add to each extension point (`points/`): tools, flow hooks, settings actions, slash commands, pickers, pending attachments, and message and attachment renderers. Contributions come in the order `builtin.ts` lists the extensions.
 
 The core never imports an extension's own code; an extension may import the core. ESLint enforces this: a file outside `src/lib/extensions/<id>/` cannot import from that folder.
 
-MCP is the first extension. Its protocol client is the package `ui/lib/mcp`; everything else is in `src/lib/extensions/mcp/`:
+Llama Chat's own tools are an extension too, `built-in-tools/`, listed first: llama-server's tools, the tools that run in the browser, and the ones written as JSON schema in Custom JSON each come from a provider on the `tools` point, as MCP's do. The tools store gathers what every provider offers and the agentic loop runs a call with the provider that listed it, so neither knows a tool source by name. A provider can be switched off (`enabled`): it then offers nothing, and the app hides what sets it up.
+
+MCP is the built-in extension that adds to every point. Its protocol client is the package `ui/lib/mcp`; everything else is in `src/lib/extensions/mcp/`:
 
 | Part                     | Responsibility                                                                                       |
 | ------------------------ | ---------------------------------------------------------------------------------------------------- |
@@ -178,7 +180,9 @@ A server that answers 401 and publishes an OAuth authorization server shows **Si
 
 The core keeps only what it uses itself: the server settings shape and `parseMcpServerSettings`, the client defaults and CORS proxy constants, settings keys and the stored message formats. Tool types the core runs every tool through (`OpenAIToolDefinition`, `ToolExecutionResult`) are in `types/tools.d.ts`. The protocol's own types, enums and helpers (transport from a URL, icon choice, resource content, token revocation, reconnect backoff) come from `@ggml-org/llama-mcp`, never through the app.
 
-MCP servers come two ways. A remote server (Streamable HTTP, SSE or WebSocket) is one the browser connects to by URL, added in Settings under Manage MCP servers. A local server that runs as a command (stdio) is one llama-server starts from `--mcp-servers-config`, since a page cannot start a process: llama-server lists its tools in `/tools` with the type `mcp` and the server's name in `mcp_server`, and runs them on `POST /tools`. The MCP extension takes those tools over from the core's server tools (`serverToolType` on its tool provider, see `llama-server.ts`), so both kinds show up the same way, one group per server, in the MCP servers list and in the tools menu. In a chat-only build, which has no MCP extension, the core lists them as server tools.
+MCP servers come two ways. A remote server (Streamable HTTP, SSE or WebSocket) is one the browser connects to by URL, added in Settings under Manage MCP servers. A local server that runs as a command (stdio) is one llama-server starts from `--mcp-servers-config`, since a page cannot start a process: llama-server lists its tools in `/tools` with the type `mcp` and the server's name in `mcp_server`, and runs them on `POST /tools`. The MCP extension takes those tools over from llama-server's own (`serverToolType` on its tool provider, see `llama-server.ts`), so both kinds show up the same way, one group per server, in the MCP servers list and in the tools menu. Without the MCP extension, they are listed as llama-server's tools.
+
+The Enable MCP setting is the MCP extension's: its tool provider is off while the setting is off, unless llama-server runs MCP servers, which the server chose. The core asks only whether the MCP source is on (`toolsStore.isSourceEnabled`), to show the MCP servers menu and settings.
 
 ### Cross-origin isolation
 

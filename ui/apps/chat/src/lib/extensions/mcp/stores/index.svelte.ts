@@ -22,7 +22,7 @@ import {
 } from '@ggml-org/llama-mcp';
 import { AGENTIC_ENABLED, SETTINGS_KEYS } from '#lib/constants/index.ts';
 import { CACHE, DEFAULT_MCP_CONFIG, MCP_SERVER_ID_PREFIX } from '#lib/constants/index.ts';
-import { ColorMode } from '#lib/enums/index.ts';
+import { ColorMode, ServerToolType } from '#lib/enums/index.ts';
 import { mcpOAuthStorage, MCPService, reconnectWithBackoff } from '#lib/extensions/mcp/client.ts';
 import { HealthCheckStatus } from '#lib/extensions/mcp/enums.ts';
 import { mcpOAuthFlow } from '#lib/extensions/mcp/oauth/flow.svelte.ts';
@@ -97,9 +97,13 @@ class MCPStore implements McpHealthHost {
 		);
 	}
 
-	/** Whether MCP servers are in use, as the tools store decides; while not, none is connected. */
+	/**
+	 * Whether MCP servers are in use: the Enable MCP setting, always on while llama-server runs
+	 * MCP servers, since the server chose them. While not, none is connected and a chat has no
+	 * MCP server's tools.
+	 */
 	get isFeatureEnabled(): boolean {
-		return toolsStore.areMcpServersEnabled;
+		return this.serverRunsMcp || settingsStore.config[SETTINGS_KEYS.ENABLE_MCP] !== false;
 	}
 
 	get isInitialized(): boolean {
@@ -117,6 +121,11 @@ class MCPStore implements McpHealthHost {
 	/** Resource state, composed here so consumers have a single MCP scope. */
 	get resources() {
 		return mcpResourceStore;
+	}
+
+	/** llama-server runs MCP servers of its own, from its `--mcp-servers-config`. */
+	get serverRunsMcp(): boolean {
+		return toolsStore.hasServerToolsOfType(ServerToolType.MCP);
 	}
 
 	get toolCount(): number {
@@ -1153,7 +1162,7 @@ class MCPStore implements McpHealthHost {
 	 * Builds MCP client configuration from settings.
 	 */
 	private buildMcpClientConfig(cfg: SettingsConfigType): MCPClientConfig | undefined {
-		if (cfg[SETTINGS_KEYS.ENABLE_MCP] === false && !toolsStore.serverRunsMcp) return undefined;
+		if (cfg[SETTINGS_KEYS.ENABLE_MCP] === false && !this.serverRunsMcp) return undefined;
 
 		const rawServers = parseMcpServerSettings(cfg.mcpServers);
 

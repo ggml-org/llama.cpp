@@ -1,6 +1,7 @@
-// The tools store and the tool policy know tools from extensions only through
-// the `tools` extension point: a provider's tools are listed, keyed, switched
-// and labelled like the built-in ones, and are gone once the extension is off.
+// The tools store and the tool policy know tools only through the `tools`
+// extension point: an extension's tools are listed, keyed, switched and
+// labelled like Llama Chat's own, which come through the same point, and are
+// gone once the extension is off.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -8,7 +9,10 @@ vi.mock('#lib/services/database.service.ts', () => ({
 	DatabaseService: {}
 }));
 
+import { activateBuiltInTools } from '../helpers/built-in-tools';
+import { TOOL_SERVER_LABELS } from '#lib/constants/index.ts';
 import { BuiltInTool, ToolSource } from '#lib/enums/index.ts';
+import { customToolProvider } from '#lib/extensions/built-in-tools/custom.ts';
 import type { Extension, ToolProvider } from '#lib/extensions/index.ts';
 import { extensions } from '#lib/extensions/index.ts';
 import { agenticMode } from '#lib/stores/agentic-mode.svelte.ts';
@@ -68,14 +72,15 @@ function group(serverId: string): ToolGroup {
 	return toolsStore.toolGroups.find((g) => g.serverId === serverId)!;
 }
 
-beforeEach(() => {
+beforeEach(async () => {
 	// as against a llama-server started with --agent
 	agenticMode.serverHasTools = true;
 	vi.restoreAllMocks();
+	await activateBuiltInTools();
 	(toolsStore as unknown as { _serverTools: OpenAIToolDefinition[] })._serverTools = [
 		definition(BuiltInTool.SERVER_READ_FILE)
 	];
-	vi.spyOn(toolsStore, 'customTools', 'get').mockReturnValue([definition('my_tool')]);
+	vi.spyOn(customToolProvider, 'entries').mockReturnValue([{ definition: definition('my_tool') }]);
 });
 
 afterEach(async () => {
@@ -121,7 +126,7 @@ describe('tools from an extension', () => {
 		expect(toolsStore.getToolServerLabel('search')).toBe('Docs');
 	});
 
-	it('sends them to the model after the server and browser tools, before the custom ones', async () => {
+	it("sends them to the model after Llama Chat's own tools", async () => {
 		await activateProvider();
 
 		const names = toolsStore
@@ -129,7 +134,7 @@ describe('tools from an extension', () => {
 			.map((def) => def.function.name);
 
 		expect(names[0]).toBe('read_file');
-		expect(names.slice(-3)).toEqual(['search', 'fetch', 'my_tool']);
+		expect(names.slice(-3)).toEqual(['my_tool', 'search', 'fetch']);
 		expect(names.indexOf('get_datetime')).toBeLessThan(names.indexOf('search'));
 	});
 
@@ -202,7 +207,7 @@ describe('tools from an extension', () => {
 
 		extensions.deactivate(id);
 
-		expect(toolsStore.providers).toEqual([]);
+		expect(toolsStore.providerFor(ToolSource.MCP)).toBeUndefined();
 		expect(toolsStore.getToolSource('search')).toBeNull();
 		expect(toolsStore.getPermissionKey('search')).toBeNull();
 		expect(toolsStore.getToolServerLabel('search')).toBe('');
@@ -210,11 +215,15 @@ describe('tools from an extension', () => {
 	});
 });
 
-describe('tools without any extension', () => {
-	it('lists only the built-in categories', () => {
+describe("Llama Chat's own tools alone", () => {
+	it('lists only their categories', () => {
 		const groups = toolsStore.toolGroups;
 
-		expect(toolsStore.providers).toEqual([]);
+		expect(toolsStore.providers.map((provider) => provider.source)).toEqual([
+			ToolSource.SERVER,
+			ToolSource.BROWSER,
+			ToolSource.CUSTOM
+		]);
 		expect(groups.map((g) => g.source)).toEqual([
 			ToolSource.SERVER,
 			ToolSource.BROWSER,
@@ -224,6 +233,12 @@ describe('tools without any extension', () => {
 		expect(groups.map((g) => g.key)).toEqual(['server', 'browser', 'custom']);
 		expect(toolsStore.getGroupIcon(groups[0])).toBeNull();
 		expect(toolsStore.getGroupIdentity(groups[0])).toBeNull();
+	});
+
+	it("names a tool of no server by its provider's label", () => {
+		expect(toolsStore.getToolServerLabel(BuiltInTool.BROWSER_GET_DATETIME)).toBe(
+			TOOL_SERVER_LABELS[ToolSource.BROWSER]
+		);
 	});
 
 	it('toggles a category group by its category', async () => {
