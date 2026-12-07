@@ -2363,7 +2363,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_group_norm(ggml_
     return res;
 }
 
-ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_norm(ggml_metal_library_t lib, const ggml_tensor * op, int n_fuse) {
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_norm(ggml_metal_library_t lib, const ggml_tensor * op, int n_fuse, ggml_type add_type) {
     assert(op->op == GGML_OP_NORM || op->op == GGML_OP_RMS_NORM);
 
     GGML_ASSERT(ggml_is_contiguous_rows(op->src[0]));
@@ -2386,8 +2386,13 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_norm(ggml_metal_
             } break;
         case GGML_OP_RMS_NORM:
             if (op->src[0]->type == GGML_TYPE_BF16) {
-                GGML_ASSERT(n_fuse == 1);
-                snprintf(base, 256, "kernel_rms_norm_bf16");
+                switch (n_fuse) {
+                    case 1: snprintf(base, 256, "kernel_rms_norm_bf16");                 break;
+                    case 2: snprintf(base, 256, "kernel_rms_norm_mul_bf16");             break;
+                    case 3: snprintf(base, 256, "kernel_rms_norm_mul_add_bf16_%s",
+                            add_type == GGML_TYPE_BF16 ? "bf16" : "f32");                break;
+                    default: GGML_ABORT("fatal error");
+                }
                 break;
             }
             switch (n_fuse) {
