@@ -35,10 +35,6 @@ void llama_model_dflash::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_DFLASH_CONV_GROUP_SIZE,  hparams.dflash_conv_group_size,  false);
     ml.get_key(LLM_KV_DFLASH_SELECTOR_RANK,    hparams.dflash_selector_rank,    false);
     ml.get_key(LLM_KV_DFLASH_SELECTOR_TOP_K,   hparams.dflash_selector_top_k,   false);
-    if (ml.get_key(LLM_KV_DFLASH_TARGET_FEATURE_SOURCE, target_feature_source, false) &&
-            target_feature_source != "mean" && target_feature_source != "attn_mix") {
-        throw std::runtime_error("unknown dflash.target.feature_source: '" + target_feature_source + "' (expected mean or attn_mix)");
-    }
 
     const bool has_markov   = ml.get_tensor_meta("markov_w1.weight")       != nullptr;
     const bool has_selector = ml.get_tensor_meta("selector_hidden.weight") != nullptr;

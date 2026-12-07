@@ -4799,8 +4799,22 @@ void llama_set_embeddings_layer_inp(llama_context * ctx, uint32_t lid, bool valu
     ctx->set_embeddings_layer_inp(lid, value ? LLAMA_LAYER_INPUT_DEFAULT : LLAMA_LAYER_INPUT_NONE);
 }
 
-void llama_set_embeddings_layer_inp_source(llama_context * ctx, uint32_t lid, llama_layer_input source) {
-    ctx->set_embeddings_layer_inp(lid, source);
+void llama_set_dflash_layer_inputs(llama_context * ctx, const llama_model * draft) {
+    const auto & target = ctx->get_model();
+    if (target.arch == LLM_ARCH_QWEN4EXP) {
+        for (const int32_t lid : draft->target_layer_ids) {
+            if (lid < 0 || (uint32_t) lid >= target.hparams.n_layer()) {
+                throw std::runtime_error(format("Qwen4 DFlash layer input %d is outside the %u target blocks", lid, target.hparams.n_layer()));
+            }
+        }
+    }
+
+    // The RadixArk Qwen4-35B-A3B DFlash2 draft was trained on the input to attention.
+    const bool attn_mix = target.arch == LLM_ARCH_QWEN4EXP && target.type == LLM_TYPE_35B_A3B &&
+                          llama_model_dflash_variant(draft) == LLAMA_DFLASH_VARIANT_DFLASH2;
+    for (const int32_t lid : draft->target_layer_ids) {
+        ctx->set_embeddings_layer_inp((uint32_t) lid, attn_mix ? LLAMA_LAYER_INPUT_ATTN_MIX : LLAMA_LAYER_INPUT_DEFAULT);
+    }
 }
 
 void llama_set_nextn_layer_offset(llama_context * ctx, int32_t offset) {

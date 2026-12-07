@@ -1129,9 +1129,6 @@ class GGUFWriter:
     def add_target_layers(self, value: Sequence[int]) -> None:
         self.add_array(Keys.LLM.TARGET_LAYERS.format(arch=self.arch), value)
 
-    def add_target_feature_source(self, value: str) -> None:
-        self.add_string(Keys.LLM.TARGET_FEATURE_SOURCE.format(arch=self.arch), value)
-
     def add_target_hidden_size(self, value: int) -> None:
         self.add_uint32(Keys.LLM.TARGET_HIDDEN_SIZE.format(arch=self.arch), value)
 

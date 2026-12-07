@@ -35,14 +35,8 @@ LLAMA_API bool llama_arch_supports_mixed_batch(llm_arch arch);
 // FIXME temporary function for better error messages
 LLAMA_API bool llama_arch_supports_save(llm_arch arch);
 
-enum llama_layer_input : uint8_t {
-    LLAMA_LAYER_INPUT_NONE,
-    LLAMA_LAYER_INPUT_DEFAULT,
-    LLAMA_LAYER_INPUT_ATTN_MIX,
-};
-
-LLAMA_API void llama_set_embeddings_layer_inp_source(llama_context * ctx, uint32_t lid, llama_layer_input source);
-LLAMA_API llama_layer_input llama_model_dflash_layer_input(const llama_model * target, const llama_model * draft);
+// Enable the target layer inputs used by this DFlash draft.
+LLAMA_API void llama_set_dflash_layer_inputs(llama_context * ctx, const llama_model * draft);
 
 // Reserve a new compute graph. It is valid until the next call to llama_graph_reserve.
 LLAMA_API struct ggml_cgraph * llama_graph_reserve(

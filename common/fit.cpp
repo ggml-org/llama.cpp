@@ -5,7 +5,7 @@
 #include "llama-cpp.h"
 #include "log.h"
 
-#include "llama-ext.h"
+#include "../src/llama-ext.h"
 
 #include <array>
 #include <cassert>
