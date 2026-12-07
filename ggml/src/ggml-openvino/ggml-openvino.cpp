@@ -1903,6 +1903,27 @@ static bool has_strides_on_element_grid(const ggml_tensor * t) {
     return true;
 }
 
+// A window VIEW, whose rows overlap (e.g. the audio frames of the mtmd log-mel graph: 400 samples every 160), reads
+// some source elements more than once. A Slice and a Reshape cannot express that.
+static bool has_overlapping_rows(const ggml_tensor * t) {
+    if (t->op != GGML_OP_VIEW || ggml_is_quantized(t->type) || ggml_nelements(t) == 0) {
+        return false;
+    }
+    std::vector<std::pair<size_t, size_t>> dims;  // stride and extent in bytes of each axis with more than one element
+    for (int i = 0; i < GGML_MAX_DIMS; i++) {
+        if (t->ne[i] > 1) {
+            dims.emplace_back(t->nb[i], t->nb[i] * t->ne[i]);
+        }
+    }
+    std::sort(dims.begin(), dims.end());
+    for (size_t i = 1; i < dims.size(); i++) {
+        if (dims[i].first < dims[i - 1].second) {
+            return true;
+        }
+    }
+    return false;
+}
+
 // A VIEW that regroups one contiguous span of every row of its contiguous source, e.g. the z/x/B/C
 // splits of the fused mamba projections. The strides do not nest on an element grid, but
 // process_view_input_new resolves it as a Slice of the source's innermost axis plus a Reshape.
@@ -2813,6 +2834,9 @@ static ggml_openvino_op_support ggml_backend_openvino_device_supports_op_impl(gg
             !(i == 1 && GgmlOvDecoder::is_gdn_snapshot_writeback(op)) &&
             !(i == 2 && GgmlOvDecoder::is_conv_state_snapshot_writeback(op))) {
             return {false, "src[" + std::to_string(i) + "] strides are not multiples of each other"};
+        }
+        if (has_overlapping_rows(src)) {
+            return {false, "src[" + std::to_string(i) + "] is a view with overlapping rows"};
         }
         const bool is_supported_3d_moe_expert =
             op->op == GGML_OP_MUL_MAT_ID && i == 0 && (src->type == GGML_TYPE_MXFP4 || src->ne[3] == 1);
