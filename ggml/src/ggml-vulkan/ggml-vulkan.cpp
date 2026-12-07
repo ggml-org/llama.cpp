@@ -4774,7 +4774,7 @@ static bool ggml_vk_has_rebar(const vk::PhysicalDevice & physical_device) {
 
 static void ggml_vk_device_start_keepalive(vk_device& device);
 
-// The large tile pays off for the LUT i-quants and K-quants, the legacy quants do not benefit.
+// Source types that use the 128x128 tile on GCN. Measured on RADV/Vega 20 for the net prefill gain; the tile is still slower at some individual shapes.
 static bool ggml_vk_gcn_large_tile_type(ggml_type type) {
     switch (type) {
         case GGML_TYPE_IQ1_S:
