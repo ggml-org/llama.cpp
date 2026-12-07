@@ -1,4 +1,5 @@
 <script lang="ts">
+	import SettingsFieldRevert from './SettingsFieldRevert.svelte';
 	import { Input } from '@ggml-org/llama-ui/ui/input';
 	import { Label } from '@ggml-org/llama-ui/ui/label';
 	import * as RadioGroup from '@ggml-org/llama-ui/ui/radio-group';
@@ -19,8 +20,10 @@
 	import { SettingsFieldType } from '#lib/enums/settings.enums.ts';
 	import { useSettingsFieldDefaults } from '#lib/hooks/use-settings-field-defaults.svelte.ts';
 	import { settingsStore } from '#lib/stores/index.ts';
+	import { settingsReverts } from '#lib/stores/settings-reverts.svelte.ts';
 	import { normalizeFloatingPoint } from '#lib/utils/precision.ts';
 	import type { Component } from 'svelte';
+	import { tick } from 'svelte';
 
 	interface Props {
 		fields: SettingsFieldConfig[];
@@ -33,6 +36,29 @@
 
 	const fieldDefaults = useSettingsFieldDefaults(() => localConfig);
 	let currentModelParams = $derived(fieldDefaults.serverDefaults);
+
+	// typed text is handed on once the field is left; a value that was not taken (not a number,
+	// invalid JSON) or was adjusted gives way to the committed one
+	function handleTextChange(
+		event: Event & { currentTarget: HTMLInputElement | HTMLTextAreaElement }
+	) {
+		const input = event.currentTarget;
+		const key = input.name;
+
+		onConfigChange(key, input.value);
+		void tick().then(() => (input.value = String(localConfig[key] ?? '')));
+	}
+
+	// the Revert button sits inside a field's right end, so the field keeps room for it
+	function revertActive(field: SettingsFieldConfig): boolean {
+		return settingsReverts.entry(field.key) !== undefined;
+	}
+
+	function rightPaddingClass(field: SettingsFieldConfig, isCustomRealTime: boolean): string {
+		if (revertActive(field)) return 'pr-24';
+
+		return isCustomRealTime ? 'pr-8' : '';
+	}
 </script>
 
 {#each fields as field (field.key)}
@@ -72,8 +98,9 @@
 									...(field.max != null ? { max: String(field.max) } : {})
 								}
 							: {}}
-						class="w-full {isCustomRealTime ? 'pr-8' : ''}"
-						oninput={(e) => onConfigChange(field.key, e.currentTarget.value)}
+						class="w-full {rightPaddingClass(field, isCustomRealTime)}"
+						name={field.key}
+						onchange={handleTextChange}
 						placeholder={currentModelParams[field.key] != null
 							? `Default: ${normalizeFloatingPoint(currentModelParams[field.key])}`
 							: (field.placeholder ?? '')}
@@ -83,7 +110,9 @@
 					{#if isCustomRealTime}
 						<button
 							aria-label="Reset to default"
-							class="absolute top-1/2 right-2 inline-flex size-5 -translate-y-1/2 items-center justify-center rounded transition-colors hover:bg-muted"
+							class="absolute top-1/2 {revertActive(field)
+								? 'right-24'
+								: 'right-2'} inline-flex size-5 -translate-y-1/2 items-center justify-center rounded transition-colors hover:bg-muted"
 							onclick={() => {
 								settingsStore.resetParameterToServerDefault(field.key);
 								onConfigChange(field.key, '');
@@ -94,6 +123,11 @@
 							<RotateCcw class="size-icon-xs" />
 						</button>
 					{/if}
+
+					<SettingsFieldRevert
+						class="absolute top-1/2 right-2 -translate-y-1/2"
+						fieldKey={field.key}
+					/>
 				</div>
 
 				{#if field.help || SETTING_CONFIG_INFO[field.key]}
@@ -102,20 +136,25 @@
 					</p>
 				{/if}
 			{:else if field.type === SettingsFieldType.TEXTAREA}
-				{#if field.label}
-					<Label class="block flex items-center gap-1.5 text-label" for={field.key}>
-						{field.label}
+				<div class="flex items-center justify-between gap-4">
+					{#if field.label}
+						<Label class="block flex items-center gap-1.5 text-label" for={field.key}>
+							{field.label}
 
-						{#if field.isExperimental}
-							<FlaskConical class="size-icon-sm text-muted-foreground" />
-						{/if}
-					</Label>
-				{/if}
+							{#if field.isExperimental}
+								<FlaskConical class="size-icon-sm text-muted-foreground" />
+							{/if}
+						</Label>
+					{/if}
+
+					<SettingsFieldRevert fieldKey={field.key} />
+				</div>
 
 				<Textarea
 					class="min-h-40 w-full md:max-w-3xl"
 					id={field.key}
-					oninput={(e) => onConfigChange(field.key, e.currentTarget.value)}
+					name={field.key}
+					onchange={handleTextChange}
 					placeholder={field.placeholder ?? ''}
 					value={String(localConfig[field.key] ?? '')}
 				/>
@@ -165,6 +204,8 @@
 					{#if isCustomRealTime}
 						<SettingsChatParameterSourceIndicator />
 					{/if}
+
+					<SettingsFieldRevert class="ml-auto" fieldKey={field.key} />
 				</div>
 
 				<Select.Root
@@ -300,13 +341,17 @@
 						{/if}
 					</div>
 
-					<Switch
-						checked={Boolean(localConfig[field.key])}
-						disabled={fieldDefaults.isLocked(field)}
-						id={field.key}
-						onCheckedChange={(checked) => onConfigChange(field.key, checked)}
-						size="md"
-					/>
+					<div class="flex items-center gap-2">
+						<SettingsFieldRevert fieldKey={field.key} />
+
+						<Switch
+							checked={Boolean(localConfig[field.key])}
+							disabled={fieldDefaults.isLocked(field)}
+							id={field.key}
+							onCheckedChange={(checked) => onConfigChange(field.key, checked)}
+							size="md"
+						/>
+					</div>
 				</div>
 			{/if}
 		</div>

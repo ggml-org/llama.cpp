@@ -9,9 +9,7 @@
 		SettingsChatImportExportTab,
 		SettingsChatMobileHeader,
 		SettingsChatVoiceTab,
-		SettingsFooter,
-		SettingsHuggingFaceAccount,
-		SettingsResetButton
+		SettingsHuggingFaceAccount
 	} from '#lib/components/app/settings/index.ts';
 	import SettingsGroup from '#lib/components/app/settings/SettingsGroup.svelte';
 	import type { SettingsFieldGroup } from '#lib/constants/index.ts';
@@ -30,6 +28,7 @@
 		SETTINGS_SEARCH_TEXT,
 		SETTINGS_SECTION_SLUGS,
 		SETTINGS_SECTION_TITLES,
+		SETTINGS_SHEET_TEXT,
 		settingsAdvancedSections
 	} from '#lib/constants/index.ts';
 	import { SettingsFieldType } from '#lib/enums/settings.enums.ts';
@@ -37,11 +36,13 @@
 	import { useSettingsForm } from '#lib/hooks/use-settings-form.svelte.ts';
 	import { agenticMode } from '#lib/stores/agentic-mode.svelte.ts';
 	import { deviceStore, modelsStore, serverStore, settingsStore } from '#lib/stores/index.ts';
+	import { settingsReverts } from '#lib/stores/settings-reverts.svelte.ts';
 	import type { SettingsSection, SettingsSectionTitle } from '#lib/types/index.ts';
 	import { isSettingShownOn, revealSetting } from '#lib/utils/index.ts';
 	import { setMode } from 'mode-watcher';
 	import { type Snippet, tick, untrack } from 'svelte';
 	import { fade } from 'svelte/transition';
+	import { toast } from 'svelte-sonner';
 
 	const TEXT = {
 		FEATURES: 'Features',
@@ -59,7 +60,6 @@
 		/** Reports whether the section menu is on offer, so the dialog sizes itself around it. */
 		onMenuVisibilityChange?: (shown: boolean) => void;
 		onSectionChange?: (section: SettingsSectionTitle) => void;
-		onClose?: () => void;
 		/** The title over the content while the menu is hidden, e.g. the dialog's own. */
 		title?: Snippet;
 	}
@@ -68,7 +68,6 @@
 		initialKey,
 		initialSection,
 		mobileHeaderClass,
-		onClose,
 		onMenuVisibilityChange,
 		onSectionChange,
 		title
@@ -92,10 +91,9 @@
 		(el ?? document.scrollingElement)?.scrollTo({ top: 0 });
 	}
 
-	let localConfig: SettingsConfigType = $state({ ...settingsStore.config });
-	// the config as the form last read it: Save writes only what was changed since, so settings
-	// saved elsewhere meanwhile (an MCP server added, say) are not written back over
-	let baseline: SettingsConfigType = { ...settingsStore.config };
+	// the store is the form's source of truth: every field commits as it is changed, and a field
+	// keeps a Revert for the window while its value can be put back
+	let localConfig = $derived(settingsStore.config);
 
 	// the advanced sections list in the menu while the switch in General is on
 	const showAdvanced = $derived(localConfig[SETTINGS_KEYS.SHOW_ADVANCED_SETTINGS] === true);
@@ -160,8 +158,7 @@
 	 * as it is, and the form does not count it as a change to save.
 	 */
 	function revealAdvanced() {
-		localConfig[SETTINGS_KEYS.SHOW_ADVANCED_SETTINGS] = true;
-		baseline[SETTINGS_KEYS.SHOW_ADVANCED_SETTINGS] = true;
+		settingsStore.updateConfig(SETTINGS_KEYS.SHOW_ADVANCED_SETTINGS, true);
 	}
 
 	/** Opens a section found by the search, and brings a setting of it into view. */
@@ -224,13 +221,6 @@
 		)
 	);
 
-	// inputs hand back strings for numeric fields, so compare stringified values
-	let hasChanges = $derived.by(() => {
-		return changedKeys().length > 0;
-	});
-
-	let mobileHeader: { updateCarousel: () => void } | undefined;
-
 	let fetchInitiated = false;
 
 	$effect(() => {
@@ -246,93 +236,54 @@
 	});
 
 	function handleThemeChange(newTheme: string) {
-		localConfig.theme = newTheme;
+		const previous = localConfig[SETTINGS_KEYS.THEME];
+
+		settingsStore.updateTheme(newTheme);
+		settingsReverts.record(SETTINGS_KEYS.THEME, previous);
 		setMode(newTheme as ColorMode);
 	}
 
+	// every field commits as it is changed, checked and adjusted as the old Save did it; the field
+	// keeps a Revert for the window while its value can be put back
 	function handleConfigChange(key: string, value: string | boolean) {
-		localConfig[key] = value;
-
-		// the advanced switch is kept as it is flipped, as on the phone's sheet: a menu coming and
-		// going has no reason to wait behind Save
-		if (key === SETTINGS_KEYS.SHOW_ADVANCED_SETTINGS) {
-			baseline[key] = value;
-			settingsStore.updateConfig(key, value);
-		}
-	}
-
-	/** The keys the form changed since it last read the config. */
-	function changedKeys(): string[] {
-		const keys = new Set([...Object.keys(baseline), ...Object.keys(localConfig)]);
-
-		return [...keys].filter(
-			(key) => String(localConfig[key] ?? '') !== String(baseline[key] ?? '')
-		);
-	}
-
-	/** Reads the config afresh into the form. */
-	function readConfig() {
-		baseline = { ...settingsStore.config };
-		localConfig = { ...baseline };
-	}
-
-	function handleReset() {
-		readConfig();
-		setMode(localConfig.theme as ColorMode);
-		mobileHeader?.updateCarousel();
-	}
-
-	function handleSave() {
-		if (
-			localConfig.customJson &&
-			typeof localConfig.customJson === 'string' &&
-			localConfig.customJson.trim()
-		) {
+		if (key === SETTINGS_KEYS.CUSTOM_JSON && typeof value === 'string' && value.trim()) {
 			try {
-				JSON.parse(localConfig.customJson);
-			} catch (error) {
-				alert('Invalid JSON in custom parameters. Please check the format and try again.');
-				console.error(error);
+				JSON.parse(value);
+			} catch {
+				toast.error(SETTINGS_SHEET_TEXT.CUSTOM_JSON_INVALID);
 
 				return;
 			}
 		}
 
-		const processedConfig: Partial<SettingsConfigType> = Object.fromEntries(
-			changedKeys().map((key) => [key, localConfig[key]])
-		);
+		let committed: string | number | boolean = value;
 
-		for (const field of NUMERIC_FIELDS) {
-			if (processedConfig[field] !== undefined && processedConfig[field] !== '') {
-				const numValue = Number(processedConfig[field]);
+		if (NUMERIC_FIELDS.includes(key) && value !== '') {
+			const numeric = Number(value);
+			const entry = SETTINGS_CHAT_SECTIONS.flatMap((section) => section.fields ?? []).find(
+				(field) => field.key === key
+			);
 
-				if (!isNaN(numValue)) {
-					if ((POSITIVE_INTEGER_FIELDS as readonly string[]).includes(field)) {
-						const entryByMinMax = SETTINGS_CHAT_SECTIONS.flatMap(
-							(section) => section.fields ?? []
-						).find((entry) => entry.key === field);
-						const lo = entryByMinMax?.min ?? 1;
-						const hi = entryByMinMax?.max ?? Number.POSITIVE_INFINITY;
+			if (isNaN(numeric)) {
+				toast.error(SETTINGS_SHEET_TEXT.NEEDS_NUMBER(entry?.label ?? key));
 
-						processedConfig[field] = Math.max(lo, Math.min(hi, Math.round(numValue)));
-					} else {
-						processedConfig[field] = numValue;
-					}
-				} else {
-					alert(`Invalid numeric value for ${field}. Please enter a valid number.`);
+				return;
+			}
 
-					return;
-				}
+			if ((POSITIVE_INTEGER_FIELDS as readonly string[]).includes(key)) {
+				committed = Math.max(
+					entry?.min ?? 1,
+					Math.min(entry?.max ?? Number.POSITIVE_INFINITY, Math.round(numeric))
+				);
+			} else {
+				committed = numeric;
 			}
 		}
 
-		settingsStore.updateMultipleConfig(processedConfig);
-		readConfig();
-		onClose?.();
-	}
+		const previous = localConfig[key];
 
-	export function reset() {
-		readConfig();
+		settingsStore.updateConfig(key, committed);
+		settingsReverts.record(key, previous);
 	}
 </script>
 
@@ -375,7 +326,6 @@
 			</div>
 
 			<SettingsChatMobileHeader
-				bind:this={mobileHeader}
 				class={mobileHeaderClass}
 				isActive={(section) => !form.isSearching && section.slug === activeSection?.slug}
 				onSectionChange={showSection}
@@ -407,8 +357,6 @@
 					</p>
 				</div>
 			</div>
-
-			<SettingsFooter {hasChanges} onSave={handleSave} />
 		</div>
 	</div>
 </div>
@@ -533,8 +481,6 @@
 					<SettingsChatImportExportTab parts={['delete']} />
 
 					<div class="flex justify-end gap-2">
-						<SettingsResetButton onReset={handleReset} />
-
 						<Button onclick={() => window.location.reload()} variant="outline">
 							<RefreshCw class="size-icon-md" />
 							Reload app

@@ -56,6 +56,7 @@
 		serverStore,
 		settingsStore
 	} from '#lib/stores/index.ts';
+	import { settingsReverts } from '#lib/stores/settings-reverts.svelte.ts';
 	import type { SettingsSection, SettingsTarget } from '#lib/types/index.ts';
 	import { isSettingShownOn, revealSetting } from '#lib/utils/index.ts';
 	import { setMode } from 'mode-watcher';
@@ -239,7 +240,10 @@
 			}
 		}
 
+		const previous = settingsStore.config[key];
+
 		settingsStore.updateMultipleConfig(updates);
+		settingsReverts.record(key, previous);
 	}
 
 	function setTheme(theme: string) {

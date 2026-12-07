@@ -56,7 +56,6 @@
 		<SettingsChat
 			{initialKey}
 			{initialSection}
-			onClose={() => (open = false)}
 			onMenuVisibilityChange={(shown) => (showMenu = shown)}
 			onSectionChange={() => {}}
 		>

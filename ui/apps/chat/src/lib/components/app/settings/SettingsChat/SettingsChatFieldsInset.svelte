@@ -5,6 +5,7 @@
 	Rows given as children close the last group, a feature's own page beside its switch for one.
 -->
 <script lang="ts">
+	import SettingsFieldRevert from './SettingsFieldRevert.svelte';
 	import { NativeSelect } from '@ggml-org/llama-ui/app/forms';
 	import { InsetList, InsetListRow } from '@ggml-org/llama-ui/app/sheets';
 	import { Switch } from '@ggml-org/llama-ui/ui/switch';
@@ -257,6 +258,8 @@
 	>
 		{@render rowLabel(field)}
 
+		<SettingsFieldRevert fieldKey={field.key} />
+
 		<Switch
 			checked={Boolean(localConfig[field.key])}
 			disabled={locked}
@@ -269,6 +272,8 @@
 {#snippet selectRow(field: SettingsFieldConfig)}
 	<InsetListRow {...{ [SETTING_ROW_ATTRIBUTE]: field.key }} as="div" bodyClass="gap-4">
 		{@render rowLabel(field)}
+
+		<SettingsFieldRevert fieldKey={field.key} />
 
 		<NativeSelect
 			label={field.label}
@@ -292,6 +297,8 @@
 
 	<InsetListRow {...{ [SETTING_ROW_ATTRIBUTE]: field.key }} as="div" bodyClass="gap-3">
 		{@render rowLabel(field)}
+
+		<SettingsFieldRevert fieldKey={field.key} />
 
 		{#if custom}
 			<button
