@@ -17,6 +17,7 @@ static const char * decision_question_type_name(server_decision_question_type ty
         case SERVER_DECISION_QUESTION_NUMBER: return "number";
         case SERVER_DECISION_QUESTION_BOX:    return "box";
         case SERVER_DECISION_QUESTION_BOXES:  return "boxes";
+        case SERVER_DECISION_QUESTION_READ:   return "read";
     }
     return "";
 }
@@ -51,7 +52,8 @@ static bool decision_is_truthy(const json & val) {
 
 // lfm3-d1: the questions read at their own slots, with their own answer
 static bool decision_is_typed(const server_decision_question & question) {
-    return question.multiple || question.type == SERVER_DECISION_QUESTION_NUMBER || question.type == SERVER_DECISION_QUESTION_BOX || question.type == SERVER_DECISION_QUESTION_BOXES;
+    return question.multiple || question.type == SERVER_DECISION_QUESTION_NUMBER || question.type == SERVER_DECISION_QUESTION_BOX || question.type == SERVER_DECISION_QUESTION_BOXES ||
+        question.type == SERVER_DECISION_QUESTION_READ;
 }
 
 // lfm3-d1: the values of a number question, d1 grid.py
@@ -114,6 +116,7 @@ static size_t decision_n_positions(const server_decision_question & question) {
     switch (question.type) {
         case SERVER_DECISION_QUESTION_BOX:   return 5;
         case SERVER_DECISION_QUESTION_BOXES: return 5 * question.n_blocks;
+        case SERVER_DECISION_QUESTION_READ:  return 2;
         default:                             return question.multiple ? question.options.size() : 1;
     }
 }
@@ -500,11 +503,16 @@ std::vector<server_decision_question> server_decision_context::parse_questions(c
             if (noul_true_first || (noul_criteria_order && criteria.is_object() && criteria.size() == 2 && criteria.begin().key() == "true")) {
                 std::swap(question.options[0], question.options[1]);
             }
+        } else if ((type_name == "text" || type_name == "date" || (type_name == "number" && !q.contains("range"))) && is_lfm3_d1()) {
+            // a span of the state, a number without a range is read there too
+            question.type      = SERVER_DECISION_QUESTION_READ;
+            question.read_type = type_name;
+            question.unit      = type_name == "number" && q.contains("unit") ? q.at("unit") : json();
+            if (!question.unit.is_null() && !question.unit.is_string()) {
+                throw err("\"unit\" must be text");
+            }
         } else if (type_name == "number" && is_lfm3_d1()) {
             question.type = SERVER_DECISION_QUESTION_NUMBER;
-            if (!q.contains("range")) {
-                throw err("a number question needs a \"range\", reading a number from the state is not supported");
-            }
             const json & range = q.at("range");
             if (!range.is_array() || range.size() != 2 || !range[0].is_number() || !range[1].is_number()) {
                 throw err("\"range\" must be [low, high]");
@@ -542,7 +550,7 @@ std::vector<server_decision_question> server_decision_context::parse_questions(c
                 question.n_blocks = max.get<int64_t>();
             }
         } else {
-            throw err(is_lfm3_d1() ? "\"type\" must be one of: choice, score, noul, number, box, boxes" : "\"type\" must be one of: choice, score, noul");
+            throw err(is_lfm3_d1() ? "\"type\" must be one of: choice, score, noul, text, number, date, box, boxes" : "\"type\" must be one of: choice, score, noul");
         }
 
         // the classes are fixed: "0" is inconsistent, "1" is consistent
@@ -1300,6 +1308,10 @@ size_t server_decision_context::n_outputs(const server_decision_question & quest
     if (question.type == SERVER_DECISION_QUESTION_NUMBER) {
         return question.n_values;
     }
+    // a read: the scores of its start and its end at each entry of the state prefix, see d1_state_map()
+    if (question.type == SERVER_DECISION_QUESTION_READ) {
+        return 2;
+    }
     // presence (yes, no), then the values of the 4 edges
     if (question.type == SERVER_DECISION_QUESTION_BOX || question.type == SERVER_DECISION_QUESTION_BOXES) {
         return decision_n_positions(question) / 5 * (2 + 4 * d1_edge_groups.size());
@@ -1476,7 +1488,9 @@ void server_decision_context::d1_readout(const server_decision_question & questi
         }
         // a box reads its presence, then its 4 edges
         const bool is_edge = (question.type == SERVER_DECISION_QUESTION_BOX || question.type == SERVER_DECISION_QUESTION_BOXES) && i % 5 != 0;
-        const auto & slot_groups = is_edge ? d1_edge_groups : yes_no;
+        // a read slot points at the state, it reads no label
+        const std::vector<llama_tokens> no_labels(1);
+        const auto & slot_groups = question.type == SERVER_DECISION_QUESTION_READ ? no_labels : is_edge ? d1_edge_groups : yes_no;
         groups.insert(groups.end(), slot_groups.begin(), slot_groups.end());
         offsets.insert(offsets.end(), slot_groups.size(), (int32_t) j - (int32_t) (toks.size() - 1));
     }
@@ -1519,6 +1533,11 @@ std::string server_decision_context::d1_typed_text(const server_decision_questio
         d1_labels(decision_grid_question(question), codes, groups);
         return "\n\nEstimate from " + low + " to " + high + unit + " on " + std::to_string(question.n_values) + " equally spaced values, step " + step + ": " +
             codes.front() + " is " + low + ", " + codes.back() + " is " + high + ". Reply with the code only." + D1_ASSISTANT + d1_lead;
+    }
+
+    if (question.type == SERVER_DECISION_QUESTION_READ) {
+        const std::string unit = question.read_type == "number" && decision_is_truthy(question.unit) ? " (unit: " + user(question.unit) + ")" : "";
+        return with_slots("\n\nRead the " + question.read_type + unit + " from the state, or nothing if it is absent.", { "start", "end" });
     }
 
     if (question.type == SERVER_DECISION_QUESTION_BOX || question.type == SERVER_DECISION_QUESTION_BOXES) {
@@ -2113,6 +2132,196 @@ void server_decision_context::fill_task_set(
         }
     }
     decision_check_box_media(questions, task.tokens);
+
+    // a read slot is a span: the model gives its score at each entry of the prompt
+    for (size_t o = 0; o < task.decision.label_groups.size(); o++) {
+        if (task.decision.label_groups[o] == 0) {
+            task.decision.span.resize(task.tokens.size(), 0);
+            task.decision.span_types.push_back(LLAMA_POOL_SPAN_TYPE_DECISION_READ);
+            task.decision.span[task.decision.label_pos[o]] = task.decision.span_types.size();
+        }
+    }
+}
+
+// lfm3-d1 reads (d1 pointer.py, json_spans.py)
+
+// true if s[a, b) is only python whitespace
+static bool decision_is_blank(const std::string & s, size_t a, size_t b) {
+    for (size_t i = a; i < b;) {
+        if (!decision_py_isspace(decision_utf8_next(s, i))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// the start of the UTF-8 character at or before byte i, and the end of the one at or after it
+static size_t decision_utf8_floor(const std::string & s, size_t i) {
+    while (i > 0 && i < s.size() && (s[i] & 0xc0) == 0x80) {
+        i--;
+    }
+    return i;
+}
+
+static size_t decision_utf8_ceil(const std::string & s, size_t i) {
+    while (i < s.size() && (s[i] & 0xc0) == 0x80) {
+        i++;
+    }
+    return i;
+}
+
+// the strings of a JSON text, without their quotes, and their RFC 6901 paths (json_spans.py string_paths)
+static void decision_json_paths(const std::string & text, size_t & at, const std::string & path, std::vector<std::tuple<size_t, size_t, std::string>> & out, int depth = 0) {
+    const auto invalid = std::runtime_error("unexpected JSON state");
+    if (depth > RECURSIVE_LIMIT) {
+        throw invalid;
+    }
+    auto skip = [&]() {
+        while (at < text.size() && std::isspace((unsigned char) text[at])) {
+            at++;
+        }
+    };
+    // a string from its opening quote, at moves past its closing quote
+    auto string_end = [&]() {
+        size_t end = at + 1;
+        while (end < text.size() && text[end] != '"') {
+            end += text[end] == '\\' ? 2 : 1;
+        }
+        if (end >= text.size()) {
+            throw invalid;
+        }
+        return end;
+    };
+    skip();
+    if (at >= text.size()) {
+        throw invalid;
+    }
+    if (text[at] == '{' || text[at] == '[') {
+        const bool is_object = text[at] == '{';
+        const char close = is_object ? '}' : ']';
+        at++;
+        skip();
+        for (size_t index = 0; at < text.size() && text[at] != close; index++) {
+            std::string name = std::to_string(index);
+            if (is_object) {
+                if (text[at] != '"') {
+                    throw invalid;
+                }
+                const size_t end = string_end();
+                name = json::parse(text.substr(at, end + 1 - at)).get<std::string>();
+                string_replace_all(name, "~", "~0");
+                string_replace_all(name, "/", "~1");
+                at = end + 1;
+                skip();
+                if (at >= text.size() || text[at] != ':') {
+                    throw invalid;
+                }
+                at++;
+            }
+            decision_json_paths(text, at, path + "/" + name, out, depth + 1);
+            skip();
+            if (at < text.size() && text[at] == ',') {
+                at++;
+                skip();
+            }
+        }
+        if (at >= text.size()) {
+            throw invalid;
+        }
+        at++;
+        return;
+    }
+    if (text[at] == '"') {
+        const size_t end = string_end();
+        out.emplace_back(at + 1, end, path);
+        at = end + 1;
+        return;
+    }
+    while (at < text.size() && text[at] != ',' && text[at] != ']' && text[at] != '}' && !std::isspace((unsigned char) text[at])) {
+        at++;
+    }
+}
+
+server_decision_state_map server_decision_context::d1_state_map(const json & state, const server_task & task) const {
+    const auto invalid = std::runtime_error("unexpected layout of the decision prompt");
+
+    // the text of each entry of the state prefix (attn scope 0), a media entry has none
+    const auto & scope = task.decision.attn_scope;
+    std::string prefix;
+    std::vector<std::pair<size_t, size_t>> pieces;
+    for (size_t i = 0; i < task.tokens.size() && i < scope.size() && scope[i] == 0; i++) {
+        const size_t a = prefix.size();
+        if (task.tokens[i] != LLAMA_TOKEN_NULL) {
+            prefix += common_token_to_piece(vocab, task.tokens[i], true);
+        }
+        pieces.emplace_back(a, prefix.size());
+    }
+
+    server_decision_state_map map;
+
+    // the state ends the prefix, before the header of the first question
+    // its escapes of special tokens map to the bytes they follow
+    size_t start = prefix.size();
+    size_t stop  = start;
+    std::vector<size_t> boundaries = { 0 };
+    if (!state.is_null()) {
+        map.text = state.is_string() ? state.get<std::string>() : decision_py_dumps(state, 2, ",", ": ", false);
+        const std::string escaped = d1_break(map.text);
+        const std::string tail    = escaped + "\n\n\n" + D1_HEADER;
+        if (!string_ends_with(prefix, tail)) {
+            throw invalid;
+        }
+        start = prefix.size() - tail.size();
+        stop  = start + escaped.size();
+
+        static const std::string zwsp = "\xE2\x80\x8B";
+        boundaries.clear();
+        size_t j = 0;
+        for (size_t i = 0; i < escaped.size();) {
+            if (escaped.compare(i, zwsp.size(), zwsp) == 0 && map.text.compare(j, zwsp.size(), zwsp) != 0) {
+                boundaries.insert(boundaries.end(), zwsp.size(), j);
+                i += zwsp.size();
+            } else if (j < map.text.size() && escaped[i] == map.text[j]) {
+                boundaries.push_back(j++);
+                i++;
+            } else {
+                throw invalid;
+            }
+        }
+        if (j != map.text.size()) {
+            throw invalid;
+        }
+        boundaries.push_back(j);
+
+        if (!state.is_string()) {
+            size_t at = 0;
+            decision_json_paths(map.text, at, "", map.paths);
+        }
+    }
+
+    // an entry is in the state if it writes state text, with whitespace at most around it
+    size_t width = 1;
+    for (size_t i = 0; i < pieces.size(); i++) {
+        const auto [a, b] = pieces[i];
+        const size_t lo = std::max(a, start);
+        const size_t hi = std::min(b, stop);
+        std::pair<int64_t, int64_t> span = { -1, -1 };
+        if (lo < hi && decision_is_blank(prefix, a, lo) && decision_is_blank(prefix, hi, b)) {
+            // a token with part of a character points at all of it
+            const size_t left  = decision_utf8_floor(map.text, boundaries[lo - start]);
+            const size_t right = decision_utf8_ceil(map.text, boundaries[hi - start]);
+            if (left < right && right <= map.text.size() && !decision_is_blank(map.text, left, right)) {
+                span  = { (int64_t) left, (int64_t) right };
+                width = i + 1;
+            }
+        }
+        map.offsets.push_back(span);
+    }
+    if (map.offsets.empty() || map.offsets[0].first >= 0) {
+        throw invalid;
+    }
+    map.offsets.resize(width);
+    return map;
 }
 
 static const std::string CLEF_MARKER        = "<<clef:";
@@ -2210,7 +2419,8 @@ void server_decision_context::fill_task_joint(
                 case SERVER_DECISION_QUESTION_SCORE:  type = LLAMA_POOL_SPAN_TYPE_DECISION_QUESTION_SCORE;  break;
                 case SERVER_DECISION_QUESTION_NUMBER:
                 case SERVER_DECISION_QUESTION_BOX:
-                case SERVER_DECISION_QUESTION_BOXES:  throw invalid;
+                case SERVER_DECISION_QUESTION_BOXES:
+                case SERVER_DECISION_QUESTION_READ:   throw invalid;
             }
         } else if (string_starts_with(piece, CLEF_MARK_OPTION)) {
             piece = piece.substr(CLEF_MARK_OPTION.size());
@@ -2325,7 +2535,8 @@ double server_decision_context::get_decision_confidence(server_decision_question
         case SERVER_DECISION_QUESTION_NOUL:   break;
         case SERVER_DECISION_QUESTION_NUMBER:
         case SERVER_DECISION_QUESTION_BOX:
-        case SERVER_DECISION_QUESTION_BOXES:  break;
+        case SERVER_DECISION_QUESTION_BOXES:
+        case SERVER_DECISION_QUESTION_READ:   break;
     }
     throw std::runtime_error("no confidence for this question type");
 }
@@ -2443,13 +2654,163 @@ static int decision_abstain_option(const server_decision_question & question, st
     return -1;
 }
 
-json server_decision_context::format_answer(const server_decision_question & question, const std::vector<std::vector<float>> & scores, bool has_media, const server_decision_params & params) const {
+// lfm3-d1: the answer of a read from the scores of its start and end slots (d1 pointer.py spans, read; api.py answer)
+// scores: the start row, then the end row, each over the entries of the state prefix
+static json decision_d1_read(const server_decision_question & question, const std::vector<float> & scores, const server_decision_state_map & map,
+        const std::vector<std::pair<double, double>> & table) {
+    const size_t n_prefix = scores.size() / 2;
+    const size_t width    = map.offsets.size();
+    if (scores.size() % 2 != 0 || width == 0 || width > n_prefix) {
+        throw std::runtime_error("decision result does not match the state");
+    }
+    auto is_valid = [&](size_t i) {
+        return i == 0 || map.offsets[i].first >= 0;
+    };
+    // log softmax over the entries a read can point at
+    auto log_probs = [&](const float * row) {
+        double max = -INFINITY;
+        for (size_t i = 0; i < width; i++) {
+            if (is_valid(i)) {
+                max = std::max(max, (double) row[i]);
+            }
+        }
+        double sum = 0.0;
+        for (size_t i = 0; i < width; i++) {
+            if (is_valid(i)) {
+                sum += std::exp(row[i] - max);
+            }
+        }
+        std::vector<double> res(width, -INFINITY);
+        for (size_t i = 0; i < width; i++) {
+            if (is_valid(i)) {
+                res[i] = row[i] - max - std::log(sum);
+            }
+        }
+        return res;
+    };
+    const std::vector<double> start = log_probs(scores.data());
+    const std::vector<double> end   = log_probs(scores.data() + n_prefix);
+
+    // found if entry 0 (nothing) is not the start, then the likeliest span of at most max_tokens entries
+    const double found_raw  = -std::expm1(start[0]);
+    const size_t max_tokens = question.read_type == "text" ? 512 : 32;
+    size_t first = 0;
+    size_t last  = 0;
+    if (width > 1 && found_raw >= 0.5) {
+        const size_t cap = std::min(max_tokens, width - 1);
+        double best = -INFINITY;
+        for (size_t a = 1; a < width; a++) {
+            size_t e_best  = a;
+            double e_score = -INFINITY;
+            for (size_t e = a; e < std::min(width, a + cap); e++) {
+                if (end[e] > e_score) {
+                    e_score = end[e];
+                    e_best  = e;
+                }
+            }
+            if (start[a] + e_score > best) {
+                best  = start[a] + e_score;
+                first = a;
+                last  = e_best;
+            }
+        }
+    }
+
+    // the span in the state text: no whitespace around it, inside the one JSON string it starts or ends in
+    json text = nullptr;
+    json span = nullptr;
+    json path = nullptr;
+    if (first != 0) {
+        if (!is_valid(first) || !is_valid(last) || last < first) {
+            throw std::runtime_error("invalid read span");
+        }
+        size_t a = map.offsets[first].first;
+        size_t b = map.offsets[last].second;
+        for (size_t i = a; i < b;) {
+            const size_t next = i;
+            if (!decision_py_isspace(decision_utf8_next(map.text, i))) {
+                a = next;
+                break;
+            }
+            a = i;
+        }
+        while (b > a) {
+            size_t prev = decision_utf8_floor(map.text, b - 1);
+            size_t i    = prev;
+            if (!decision_py_isspace(decision_utf8_next(map.text, i))) {
+                break;
+            }
+            b = prev;
+        }
+        std::vector<std::tuple<size_t, size_t, std::string>> held;
+        for (const auto & p : map.paths) {
+            if (std::get<0>(p) < b && a < std::get<1>(p)) {
+                held.push_back(p);
+            }
+        }
+        if (held.size() == 1) {
+            a = std::max(a, std::get<0>(held[0]));
+            b = std::min(b, std::get<1>(held[0]));
+            path = std::get<2>(held[0]);
+            // the characters of the JSON string, not their escapes, unless the span cuts one
+            const std::string escaped = map.text.substr(a, b - a);
+            try {
+                text = json::parse("\"" + escaped + "\"").get<std::string>();
+            } catch (const std::exception &) {
+                text = escaped;
+            }
+        } else {
+            text = map.text.substr(a, b - a);
+        }
+        // python offsets count characters
+        auto n_chars = [&](size_t n) {
+            size_t count = 0;
+            for (size_t i = 0; i < n; count++) {
+                decision_utf8_next(map.text, i);
+            }
+            return count;
+        };
+        span = json::array({ n_chars(a), n_chars(b) });
+    }
+
+    const double found   = decision_through(table, found_raw);
+    const bool   present = found >= 0.5;
+    if (!present) {
+        text = nullptr;
+        span = nullptr;
+    }
+
+    // a number or a date is the text as written, the client parses it
+    json res = {
+        {"type",  question.read_type},
+        {"text",  text},
+        {"span",  span},
+        {"found", found},
+    };
+    if (present && !path.is_null()) {
+        res["path"] = path;
+    }
+    if (question.read_type == "number") {
+        res["unit"] = question.unit;
+    }
+    return res;
+}
+
+json server_decision_context::format_answer(const server_decision_question & question, const std::vector<std::vector<float>> & scores, bool has_media, const server_decision_params & params,
+        const server_decision_state_map * state_map) const {
     const size_t n = n_outputs(question);
     if (scores.size() != n_variants(question)) {
         throw std::runtime_error("decision result does not match the number of variants");
     }
 
     // lfm3-d1: a typed answer is read without temperature, then through its calibration table (d1 api.py)
+    if (question.type == SERVER_DECISION_QUESTION_READ) {
+        if (state_map == nullptr) {
+            throw std::runtime_error("a read needs the state map");
+        }
+        const auto it = calibration.find("found:" + question.read_type);
+        return decision_d1_read(question, scores[0], *state_map, it == calibration.end() ? std::vector<std::pair<double, double>>() : it->second);
+    }
     if (decision_is_typed(question)) {
         const auto & s = scores[0];
         if (s.size() != n) {

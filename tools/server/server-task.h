@@ -264,7 +264,8 @@ struct server_task {
             case SERVER_TASK_TYPE_RERANK:
                 return true;
             case SERVER_TASK_TYPE_DECISION:
-                return !decision.markers.empty() || !decision.span.empty() || decision.pooled;
+                // lfm3-d1 reads its spans next to the logits of its labels
+                return !decision.markers.empty() || (!decision.span.empty() && decision.label_groups.empty()) || decision.pooled;
             default:
                 return false;
         }

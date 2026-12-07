@@ -2520,12 +2520,24 @@ private:
                 return;
             }
             res->scores.assign(embd, embd + llama_model_n_embd_out(model_tgt));
-        } else if (!decision.labels.empty()) {
+        } else if (!decision.labels.empty() || !decision.label_groups.empty()) {
             const int32_t n_vocab = llama_vocab_n_tokens(vocab);
             const size_t  n_out   = decision.label_groups.empty() ? decision.labels.size() : decision.label_groups.size();
             GGML_ASSERT(decision.label_pos.empty() || decision.label_pos.size() == n_out);
+            // lfm3-d1: a read slot gives its scores at the entries of the state prefix, the ones in attn scope 0
+            const size_t n_prefix = std::count(decision.attn_scope.begin(), decision.attn_scope.end(), 0);
+            int32_t read_span = 0;
             size_t i = 0;
             for (size_t o = 0; o < n_out; o++) {
+                if (!decision.label_groups.empty() && decision.label_groups[o] == 0) {
+                    const float * row = llama_get_embeddings_pool_span(slot.ctx_tgt, ++read_span);
+                    if (row == nullptr) {
+                        send_error(slot, "failed to get the read scores", ERROR_TYPE_SERVER);
+                        return;
+                    }
+                    res->scores.insert(res->scores.end(), row, row + n_prefix);
+                    continue;
+                }
                 const int32_t i_out  = decision.label_pos.empty() ? i_batch : i_batch - (slot.task->n_tokens() - 1 - decision.label_pos[o]);
                 const float * logits = llama_get_logits_ith(slot.ctx_tgt, i_out);
                 if (logits == nullptr) {
@@ -6544,6 +6556,8 @@ void server_routes::init_routes() {
 
         // one task per variant of each question, or one task for all the questions, or per packed set
         const bool is_packed = decision.is_joint() || !set_ends.empty();
+        size_t n_prefix = 0;
+        server_decision_state_map state_map;
         auto & rd = res->rd;
         {
             std::vector<server_task> tasks;
@@ -6573,6 +6587,15 @@ void server_routes::init_routes() {
             if (decision.can_share_prompt()) {
                 tasks = server_decision_group_tasks(std::move(tasks), params.n_parallel);
             }
+            // lfm3-d1: a read points at the state prefix, the same in every set
+            const bool has_read = std::any_of(questions.begin(), questions.end(), [](const server_decision_question & q) {
+                return q.type == SERVER_DECISION_QUESTION_READ;
+            });
+            if (has_read) {
+                const auto & scope = tasks.front().decision.attn_scope;
+                n_prefix  = std::count(scope.begin(), scope.end(), 0);
+                state_map = decision.d1_state_map(state, tasks.front());
+            }
             rd.post_tasks(std::move(tasks));
         }
 
@@ -6593,7 +6616,7 @@ void server_routes::init_routes() {
             std::vector<std::vector<float>> scores;
             if (is_packed) {
                 auto * result = dynamic_cast<server_task_result_decision *>(all_results.results[i_result].get());
-                const size_t n_scores = decision.n_outputs(question);
+                const size_t n_scores = question.type == SERVER_DECISION_QUESTION_READ ? 2 * n_prefix : decision.n_outputs(question);
                 GGML_ASSERT(result != nullptr && i_score + n_scores <= result->scores.size());
                 scores.emplace_back(result->scores.begin() + i_score, result->scores.begin() + i_score + n_scores);
                 if (i_score == 0) {
@@ -6611,7 +6634,7 @@ void server_routes::init_routes() {
                 scores.push_back(result->scores);
                 n_tokens += result->n_tokens;
             }
-            answers[question.id] = decision.format_answer(question, scores, !files.empty(), dparams);
+            answers[question.id] = decision.format_answer(question, scores, !files.empty(), dparams, &state_map);
         }
 
         res->ok(json{

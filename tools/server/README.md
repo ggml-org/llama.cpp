@@ -1937,14 +1937,14 @@ Follows the [TypeSafe API](https://docs.typesafe.ai/api), streaming is not suppo
 
 `questions`: An object that maps a question id to a question. Each question has these fields:
 
-- `type`: One of `choice`, `score`, `noul`. lfm3-d1 and lfm3-d1-omni also have `number`, `box` and `boxes`.
+- `type`: One of `choice`, `score`, `noul`. lfm3-d1 and lfm3-d1-omni also have `text`, `number`, `date`, `box` and `boxes`: `text` and `date`, and `number` without `range`, read a span of the state.
 - `instructions`: The question. Can be a string, an object or an array. For lfm3-d1 and lfm3-d1-omni, the instructions and descriptions that are not strings are written as Python's `str()` writes them, as the models were trained.
 - `criteria`: The possible answers, the shape depends on `type`:
   - `choice`: An object that maps each option to its description. The description can be `null`.
   - `score`: An array of 2 to 10 level descriptions, lowest level first.
   - `noul`: Optional. An object with the descriptions of `true` and `false`.
 - `multiple`: Optional, lfm3-d1 and lfm3-d1-omni. For a `choice`, `true` answers yes or no for each option.
-- `range`, `step`, `unit`: lfm3-d1 and lfm3-d1-omni, for a `number`: the estimate is read on the values from `range[0]` to `range[1]`, `step` apart (at most 128 values, 128 values if there is no `step`). `unit` is optional text.
+- `range`, `step`, `unit`: lfm3-d1 and lfm3-d1-omni, for a `number`: the estimate is read on the values from `range[0]` to `range[1]`, `step` apart (at most 128 values, 128 values if there is no `step`). Without `range`, the number is read from the state. `unit` is optional text.
 - `max`: Optional, lfm3-d1 and lfm3-d1-omni, for `boxes`: the number of instances that are read, 1 to 16 (16 by default).
 
 A `box` or `boxes` question needs exactly one image in the request.
@@ -1955,7 +1955,7 @@ lfm3-d1 and lfm3-d1-omni also take these optional fields:
 - `abstain_below`: A share in (0, 1]. A `choice` with an "I don't know" option (its description, or its key if there is none, is "I don't know" or "I do not know", optionally followed by "the answer") picks it when the best other option has less than this share of the probability of the other options. Off by default.
 - `set_size`: The number of questions read in one pass after the state, from 1 (each question alone). By default 16, as the models were trained, or less if the questions of a set need more than 256 positions; the answers are then the ones of the reference with that set size.
 
-The questions of a request are answered independently, an answer does not depend on the other questions. The exceptions are clef and cloudflare-clef-omni, which read all the questions in one prompt and decide them jointly, and lfm3-d1 and lfm3-d1-omni, which read up to 16 questions after the state in one pass, as the models were trained. An lfm3-d1 pass reads its answers at 256 positions at most: a `multiple` choice uses one position per option, a `box` 5 and `boxes` 5 per instance, see `set_size` below.
+The questions of a request are answered independently, an answer does not depend on the other questions. The exceptions are clef and cloudflare-clef-omni, which read all the questions in one prompt and decide them jointly, and lfm3-d1 and lfm3-d1-omni, which read up to 16 questions after the state in one pass, as the models were trained. An lfm3-d1 pass reads its answers at 256 positions at most: a `multiple` choice uses one position per option, a read 2, a `box` 5 and `boxes` 5 per instance, see `set_size` below.
 
 The number of options of a `choice` question is limited by the model, for example: 52 for openjev, 255 for granite-switch, laya, clef, cloudflare-clef-omni, pplx-decider, vllm-decision2, vllm-d3, lfm2-d1, lfm2-d1-omni and h2o-lightning, 2 for openbmb-minicpm-ocr-jev. For laya, long questions and options are truncated to the token budget the model was trained with.
 
@@ -2002,6 +2002,12 @@ For clef and cloudflare-clef-omni, the files are grouped by kind, as the models 
   - `number`: The median estimate.
   - `interval`: The estimates at the 10th and the 90th percentile.
   - `unit`: The `unit` of the question.
+- `text`, `date`, and `number` without `range` (reads):
+  - `text`: The value as it is written in the state, `null` if `found` is below 0.5. A `number` or a `date` is not parsed: the model repository has the reference parser (`parsing.py`), which also reads the state for the decimal mark and the order of day and month.
+  - `span`: The start and the end of `text` in the state, in characters, `null` if nothing is found. The state is counted as the prompt writes it: a JSON state as `json.dumps(state, ensure_ascii=False, indent=2)` of Python.
+  - `found`: The probability that the state has the value.
+  - `path`: If the span is in one string of a JSON state, the JSON pointer of that string. `text` is then its characters, not their JSON escapes.
+  - `unit`: For a `number`, the `unit` of the question.
 - `box`:
   - `box`: `top`, `bottom`, `left` and `right`, in fractions of the image size from its top left corner, `null` if `found` is below 0.5.
   - `found`: The probability that the thing is in the image.
@@ -2014,7 +2020,7 @@ For clef and cloudflare-clef-omni, the files are grouped by kind, as the models 
 
 `usage`: `input_tokens` is the number of prompt tokens of all questions. `output_tokens` is always 0.
 
-The probabilities are scaled with the temperatures stored in the model file. For lfm3-d1 and lfm3-d1-omni, the answers of `multiple`, `number`, `box` and `boxes` go through calibration tables stored in the model file instead. They are not guaranteed to be calibrated for your data.
+The probabilities are scaled with the temperatures stored in the model file. For lfm3-d1 and lfm3-d1-omni, the answers of `multiple`, `number`, the reads, `box` and `boxes` go through calibration tables stored in the model file instead. They are not guaranteed to be calibrated for your data.
 
 For h2o-lightning, `score` questions can have 1 to 255 levels, and the `instructions` and `type` of a question can be left out (`choice` by default; `"instructions": null` is written as `null`).
 

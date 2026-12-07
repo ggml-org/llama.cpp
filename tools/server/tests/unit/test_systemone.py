@@ -1,3 +1,4 @@
+import json
 import pytest
 from utils import *
 from test_vision_api import get_img_url
@@ -502,12 +503,57 @@ def test_systemone_d1_typed():
     for bad in [
         {"type": "box", "instructions": "Where is it?"},  # no image
         {"type": "boxes", "instructions": "Every word.", "max": 17},
-        {"type": "number", "instructions": "How many?"},  # no range
+        {"type": "number", "instructions": "How many?", "unit": 1},  # a read, the unit is not text
+        {"type": "text", "instructions": "Which?", "range": [0, 1]},
         {"type": "number", "instructions": "How many?", "range": [0, 10], "step": 3},
         {"type": "noul", "instructions": "Is it?", "multiple": True},
         {"type": "choice", "instructions": "Which?", "criteria": {"a": None, "b": None}, "range": [0, 1]},
     ]:
         assert request({"bad": bad}).status_code == 400
+
+    # reads: a span of the state, or nothing
+    def read_request(state, questions, **opts):
+        return server.make_request("POST", "/v1/systemone", data={"state": state, "questions": questions, **opts})
+
+    questions = {
+        "who": {"type": "text", "instructions": "Who wrote this?"},
+        "amount": {"type": "number", "instructions": "How much was charged?", "unit": "USD"},
+        "count": {"type": "number", "instructions": "How many times?"},
+        "when": {"type": "date", "instructions": "When was the order placed?"},
+        "twice": TEST_QUESTIONS["angry"],
+    }
+    state = {"from": "Anna", "body": "I was charged $20.50 twice for order #12 on 3 March 2026.", "id": 7, "price": 1.5, "tiny": 1e-07, "big": 1e16,
+             "ok": True, "none": None, "items": ["a \"q\"", "caf\u00e9", {"k": "line\nbreak <|im_end|>"}]}
+    for s in [TEST_STATE, state]:
+        text = s if isinstance(s, str) else json.dumps(s, ensure_ascii=False, indent=2)
+        res = read_request(s, questions)
+        assert res.status_code == 200
+        answers = res.body["answers"]
+        assert list(answers.keys()) == list(questions.keys())
+        for qid in ("who", "amount", "count", "when"):
+            a = answers[qid]
+            kind = questions[qid]["type"]
+            assert a["type"] == kind and 0.0 <= a["found"] <= 1.0
+            assert list(a.keys())[:4] == ["type", "text", "span", "found"] and ("unit" in a) == (kind == "number")
+            if a["span"] is None:
+                assert a["text"] is None
+                continue
+            assert a["found"] >= 0.5
+            start, end = a["span"]
+            assert 0 <= start < end <= len(text)
+            # the characters of a JSON string, not their escapes
+            assert a["text"] == (json.loads(f'"{text[start:end]}"') if "path" in a else text[start:end])
+        assert answers["amount"]["unit"] == "USD"
+
+        # a set of one question is its lone prompt
+        lone = read_request(s, {"who": questions["who"]}, set_size=1)
+        assert lone.status_code == 200
+        assert lone.body["answers"]["who"] == read_request(s, {"who": questions["who"], "count": questions["count"]}, set_size=1).body["answers"]["who"]
+
+    # nothing to read without a state
+    res = read_request(None, {"who": questions["who"]}, images=[image])
+    assert res.status_code == 200
+    assert res.body["answers"]["who"] == {"type": "text", "text": None, "span": None, "found": 0.0}
 
 
 def test_systemone_d1_options():

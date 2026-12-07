@@ -19,6 +19,7 @@ enum server_decision_question_type {
     SERVER_DECISION_QUESTION_NUMBER, // lfm3-d1: an estimate on a grid of values
     SERVER_DECISION_QUESTION_BOX,    // lfm3-d1: where something is in the picture
     SERVER_DECISION_QUESTION_BOXES,  // lfm3-d1: every instance of something in the picture
+    SERVER_DECISION_QUESTION_READ,   // lfm3-d1: a text, number or date read from the state
 };
 
 struct server_decision_option {
@@ -39,6 +40,19 @@ struct server_decision_question {
     size_t n_values = 0;       // number: the size of the grid
     json   unit     = nullptr; // number: null or text
     size_t n_blocks = 0;       // boxes: the most instances read
+    std::string read_type = ""; // read: "text", "number" or "date"
+};
+
+// lfm3-d1: where a read can point, the prompt entries that write the state (d1 pointer.py StatePositions)
+struct server_decision_state_map {
+    std::string text; // the state as the prompt writes it, without the escapes of special tokens
+
+    // for each entry of the prompt up to the last one in the state: its bytes in text, {-1, -1} if it is not in it
+    // entry 0 is never in it, a read points there when it finds nothing
+    std::vector<std::pair<int64_t, int64_t>> offsets;
+
+    // the bytes of each string of a JSON state, without the quotes, and its RFC 6901 path
+    std::vector<std::tuple<size_t, size_t, std::string>> paths;
 };
 
 // lfm3-d1: the request options of d1 api.py
@@ -114,6 +128,9 @@ struct server_decision_context {
     // throw std::invalid_argument on bad input
     server_decision_params parse_params(const json & body) const;
 
+    // lfm3-d1: the state map of the prompt of a task made by fill_task_set()
+    server_decision_state_map d1_state_map(const json & state, const server_task & task) const;
+
     // the state as the model reads it, done once per request; returns the state for most models
     json prepare_state(const json & state) const;
 
@@ -163,7 +180,9 @@ struct server_decision_context {
     size_t n_outputs(const server_decision_question & question) const;
 
     // scores: the raw model outputs of each variant
-    json format_answer(const server_decision_question & question, const std::vector<std::vector<float>> & scores, bool has_media = false, const server_decision_params & params = {}) const;
+    // state_map: lfm3-d1, needed by a read
+    json format_answer(const server_decision_question & question, const std::vector<std::vector<float>> & scores, bool has_media = false, const server_decision_params & params = {},
+            const server_decision_state_map * state_map = nullptr) const;
 
 private:
     const llama_vocab * vocab = nullptr;
