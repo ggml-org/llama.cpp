@@ -24,7 +24,22 @@ ggml_tensor * llama_adapter_cvec::tensor_for(int il) const {
 ggml_tensor * llama_adapter_cvec::apply_to(ggml_context * ctx, ggml_tensor * cur, int  il) const {
     ggml_tensor * layer_dir = tensor_for(il);
     if (layer_dir != nullptr) {
-        cur = ggml_add(ctx, cur, layer_dir);
+        if (ortho_proj) {
+            if (ortho_dose != 0.0f) {
+                // Live FP32 orthogonal projection: cur <- cur - dose * (cur . r_hat) * r_hat
+                // Works for both standard [n_embd, T] and multi-stream [n_embd, hc, T] residuals.
+                ggml_tensor * r_hat = ggml_l2_norm(ctx, layer_dir, 1e-12f);
+                ggml_tensor * dot   = ggml_mul_mat(ctx, r_hat, cur);
+                if (ortho_dose != 1.0f) {
+                    dot = ggml_scale(ctx, dot, ortho_dose);
+                }
+                ggml_tensor * r_rep = ggml_repeat(ctx, r_hat, cur);
+                ggml_tensor * proj  = ggml_mul(ctx, r_rep, dot);
+                cur = ggml_sub(ctx, cur, proj);
+            }
+        } else {
+            cur = ggml_add(ctx, cur, layer_dir);
+        }
     }
 
     return cur;

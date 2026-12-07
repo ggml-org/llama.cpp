@@ -561,8 +561,9 @@ struct common_params {
     std::vector<common_control_vector_load_info> control_vectors; // control vector with user defined scale
 
     int32_t verbosity                  = 3;  // LOG_LEVEL_INFO
-    int32_t control_vector_layer_start = -1; // layer range for control vector
-    int32_t control_vector_layer_end   = -1; // layer range for control vector
+    int32_t control_vector_layer_start = -1;   // layer range for control vector
+    int32_t control_vector_layer_end   = -1;   // layer range for control vector
+    float   control_vector_ortho_dose  = 0.0f; // non-zero enables FP32 orthogonal projection x <- x - dose*(x.r_hat)*r_hat
     bool    offline                    = false;
 
     int32_t ppl_stride      = 0;     // stride for perplexity calculations. If left at 0, the pre-existing approach will be used.

@@ -1481,6 +1481,14 @@ common_init_result_ptr common_init_from_params(common_params & params, bool mode
         if (err) {
             return res;
         }
+        if (params.control_vector_ortho_dose != 0.0f) {
+            COM_INF("%s: enabling orthogonal control-vector projection (layers %d..%d, dose=%.4f)\n",
+                    __func__,
+                    params.control_vector_layer_start,
+                    params.control_vector_layer_end,
+                    params.control_vector_ortho_dose);
+            llama_set_adapter_cvec_ortho(lctx, true, params.control_vector_ortho_dose);
+        }
     }
 
     if (llama_pooling_type(lctx) == LLAMA_POOLING_TYPE_RANK) {
