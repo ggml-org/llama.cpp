@@ -13,7 +13,7 @@ export { convertToWav, createAudioFile } from './audio-recording';
 export {
 	convertPDFToText,
 	convertPDFToImage,
-	isPdfFile as isPdfFileFromFile,
+	isPdfMimeFile,
 	isApplicationMimeType
 } from './pdf-processing';
 

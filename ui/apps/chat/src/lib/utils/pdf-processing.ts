@@ -148,7 +148,7 @@ export async function convertPDFToImage(
  * @param file - The file to check
  * @returns True if the file is a PDF
  */
-export function isPdfFile(file: File): boolean {
+export function isPdfMimeFile(file: File): boolean {
 	return file.type === MimeTypeApplication.PDF;
 }
 
