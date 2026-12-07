@@ -446,6 +446,7 @@ Debug output, switches that turn a default optimization off, experimental option
 - Audio input is a work in progress. Gemma 4 audio input is not enabled. Its preprocessing and Conformer graphs still need dynamic length and block handling, runtime padding, view and state offsets, and compiled-model reuse across input lengths.
 - Qwen3-VL image input on the CPU needs a 32 GB system (peak about 14 GB of RAM).
 - Mamba-based models (for example Falcon-H1): on CPU and GPU, the perplexity is slightly higher than with the ggml CPU backend.
+- Quantized KV cache (`-ctk` / `-ctv`): `q8_0` and `q4_0` on CPU and GPU, with flash attention on (`-fa on`); not on the NPU. It uses less memory than `f16` at long contexts, but decode and prompt processing are slower, because the attended rows are converted to `f16` for each step.
 
 ### GPU
 
