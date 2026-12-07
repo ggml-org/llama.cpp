@@ -9,7 +9,7 @@ import {
 	SIDEBAR_REVEAL_SWIPE_PX
 } from '#lib/constants/index.ts';
 import { deviceStore, uiStore } from '#lib/stores/index.ts';
-import { hapticTap, remToPx } from '#lib/utils/index.ts';
+import { hapticTap, remToPx, toRgb } from '#lib/utils/index.ts';
 import { untrack } from 'svelte';
 import { quartOut } from 'svelte/easing';
 import { Tween } from 'svelte/motion';
@@ -46,23 +46,6 @@ function ownsHorizontalDrag(target: EventTarget | null, root: Element): boolean 
 }
 
 const THEME_COLOR_SELECTOR = 'meta[name="theme-color"][data-sidebar-reveal]';
-
-let colorContext: CanvasRenderingContext2D | null = null;
-
-/** Resolves any CSS color (the computed oklab mix among them) to the plain rgb a theme-color takes. */
-function toRgb(color: string): string {
-	colorContext ??= document.createElement('canvas').getContext('2d', { willReadFrequently: true });
-
-	if (!colorContext) return color;
-
-	colorContext.clearRect(0, 0, 1, 1);
-	colorContext.fillStyle = color;
-	colorContext.fillRect(0, 0, 1, 1);
-
-	const [r, g, b] = colorContext.getImageData(0, 0, 1, 1).data;
-
-	return `rgb(${r}, ${g}, ${b})`;
-}
 
 /**
  * iOS Safari and the installed app tint their bars from theme-color, not from the page. While the
