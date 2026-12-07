@@ -266,6 +266,35 @@ static std::string json_ensure_ascii_preserving_format(const std::string & json_
 
 static std::string float_repr(double val);
 
+// bits set in all strings of the value, empty if the value has no string
+static std::optional<uint32_t> value_common_mark(const value & val, int depth = 0) {
+    if (is_val<value_string>(val)) {
+        return val->as_string().common_mark();
+    }
+    std::optional<uint32_t> res;
+    auto merge = [&res](const std::optional<uint32_t> & mark) {
+        if (!mark) { return; }
+        res = res ? (*res & *mark) : *mark;
+    };
+    if ((is_val<value_array>(val) || is_val<value_object>(val)) && depth >= JINJA_RECURSIVE_LIMIT) {
+        throw std::runtime_error("value is nested more than " + std::to_string(JINJA_RECURSIVE_LIMIT) + " levels deep");
+    }
+    if (is_val<value_array>(val)) {
+        for (const auto & item : val->as_array()) {
+            merge(value_common_mark(item, depth + 1));
+        }
+        return res;
+    }
+    if (is_val<value_object>(val)) {
+        // keys are never marked (see value_mark_input), they must not clear the mark
+        for (const auto & kv : val->as_ordered_object()) {
+            merge(value_common_mark(kv.second, depth + 1));
+        }
+        return res;
+    }
+    return res;
+}
+
 static value tojson(const func_args & args) {
     args.ensure_count(1, 5);
     value val_ascii      = args.get_kwarg_or_pos("ensure_ascii", 1);
@@ -290,7 +319,8 @@ static value tojson(const func_args & args) {
     if (ensure_ascii) {
         json_str = json_ensure_ascii_preserving_format(json_str);
     }
-    return mk_val<value_string>(json_str);
+    const auto mark = value_common_mark(args.get_pos(0));
+    return mk_val<value_string>(string(json_str, mark ? *mark : 0));
 }
 
 static value & get_attribute(const value & val, const value & attr, value & default_val) {
@@ -827,18 +857,17 @@ const func_builtins & value_string_t::get_builtins() const {
                 throw raised_exception("empty separator");
             }
             int64_t maxsplit = (args.count() > 2) ? args.get_pos(2)->as_int() : -1;
+            const uint32_t mark = val_input->as_string().common_mark();
             auto result = mk_val<value_array>();
             size_t pos = 0;
             std::string token;
             while ((pos = str.find(delim)) != std::string::npos && maxsplit != 0) {
                 token = str.substr(0, pos);
-                result->push_back(mk_val<value_string>(token));
+                result->push_back(mk_val<value_string>(string(token, mark)));
                 str.erase(0, pos + delim.length());
                 --maxsplit;
             }
-            auto res = mk_val<value_string>(str);
-            res->val_str.mark_input_based_on(cast_val<value_string>(args.get_pos(0))->val_str);
-            result->push_back(std::move(res));
+            result->push_back(mk_val<value_string>(string(str, mark)));
             return result;
         }},
         {"rsplit", [](const func_args & args) -> value {
@@ -854,18 +883,17 @@ const func_builtins & value_string_t::get_builtins() const {
                 throw raised_exception("empty separator");
             }
             int64_t maxsplit = (args.count() > 2) ? args.get_pos(2)->as_int() : -1;
+            const uint32_t mark = val_input->as_string().common_mark();
             auto result = mk_val<value_array>();
             size_t pos = 0;
             std::string token;
             while ((pos = str.rfind(delim)) != std::string::npos && maxsplit != 0) {
                 token = str.substr(pos + delim.length());
-                result->push_back(mk_val<value_string>(token));
+                result->push_back(mk_val<value_string>(string(token, mark)));
                 str.erase(pos);
                 --maxsplit;
             }
-            auto res = mk_val<value_string>(str);
-            res->val_str.mark_input_based_on(cast_val<value_string>(args.get_pos(0))->val_str);
-            result->push_back(std::move(res));
+            result->push_back(mk_val<value_string>(string(str, mark)));
             result->reverse();
             return result;
         }},
@@ -1196,8 +1224,8 @@ const func_builtins & value_array_t::get_builtins() const {
             value attribute = args.get_kwarg_or_pos("attribute", 2);
             value undef = mk_val<value_undefined>();
             const auto & arr = args.get_pos(0)->as_array();
-            const std::string delim = val_delim->is_undefined() ? "" : val_delim->as_string().str();
-            std::string result;
+            const string delim = val_delim->is_undefined() ? string() : val_delim->as_string();
+            string result;
             for (size_t i = 0; i < arr.size(); ++i) {
                 value val_arr = arr[i];
                 if (!attribute->is_undefined()) {
@@ -1206,9 +1234,9 @@ const func_builtins & value_array_t::get_builtins() const {
                 if (!is_val<value_string>(val_arr) && !is_val<value_int>(val_arr) && !is_val<value_float>(val_arr)) {
                     throw raised_exception("join() can only join arrays of strings or numerics");
                 }
-                result += val_arr->as_string().str();
+                result.append(val_arr->as_string());
                 if (i < arr.size() - 1) {
-                    result += delim;
+                    result.append(delim);
                 }
             }
             return mk_val<value_string>(result);

@@ -3155,6 +3155,61 @@ static void test_string_parts(testing & t) {
             }
         }
     });
+
+    t.test("string builtins keep the input mark", [](testing & t) {
+        // one-to-many: every token keeps the mark of the input string
+        jinja::string res = render("{% for x in val | split(' ') %}{{ x }}{% endfor %}", json{{"val", "a b c"}});
+        if (t.assert_true("split tokens are merged", res.parts.size() == 1 && res.parts[0].val == "abc")) {
+            t.assert_true("every split token is input", res.parts[0].is_input());
+        } else {
+            for (const auto & p : res.parts) { t.log(std::to_string(p.mark) + ": " + p.val); }
+        }
+
+        // join without a delimiter is a concatenation of input strings
+        res = render("{{ val | split(' ') | join }}", json{{"val", "a b c"}});
+        if (t.assert_true("join tokens are merged", res.parts.size() == 1 && res.parts[0].val == "abc")) {
+            t.assert_true("joined input is input", res.parts[0].is_input());
+        }
+
+        // a delimiter from the template is not input and must not be marked
+        res = render("{{ val | split(' ') | join('-') }}", json{{"val", "a b c"}});
+        if (t.assert_true("delimiter is rendered", res.str() == "a-b-c")) {
+            size_t n_input = 0;
+            for (const auto & p : res.parts) { n_input += p.is_input() ? 1 : 0; }
+            t.assert_true("delimiter stays template text", n_input == 3 && res.common_mark() == 0);
+        }
+
+        // many-to-one: the JSON text as a whole is input
+        res = render("{{ val | tojson }}", json{{"val", "a\"b"}});
+        if (t.assert_true("tojson is one part", res.parts.size() == 1)) {
+            t.assert_true("tojson of an input string is input", res.parts[0].val == "\"a\\\"b\"" && res.parts[0].is_input());
+        }
+
+        res = render("{{ arr | tojson }}", json{{"arr", json::array({"a", "b"})}});
+        if (t.assert_true("tojson of an array is one part", res.parts.size() == 1)) {
+            t.assert_true("tojson of input strings is input", res.parts[0].val == "[\"a\", \"b\"]" && res.parts[0].is_input());
+        }
+
+        // object keys are never marked, so only the values count
+        res = render("{{ obj | tojson }}", json{{"obj", json{{"k", "a"}}}});
+        if (t.assert_true("tojson of an object is one part", res.parts.size() == 1 && res.parts[0].val == "{\"k\": \"a\"}")) {
+            t.assert_true("tojson of object values is input", res.parts[0].is_input());
+        }
+
+        res = render("{{ obj | tojson }}", json{{"obj", json{{"k", json{{"n", "a"}}}}}});
+        t.assert_true("nested object values are input", res.parts.size() == 1 && res.parts[0].is_input());
+
+        res = render("{{ arr | tojson }}", json{{"arr", json::array({json{{"k", "a"}}})}});
+        t.assert_true("object inside an array is input", res.parts.size() == 1 && res.parts[0].is_input());
+
+        // an object built from template literals is not input
+        res = render("{% set o = {'k': 'v'} %}{{ o | tojson }}", json::object());
+        t.assert_true("template object is not input", res.parts.size() == 1 && !res.common_mark());
+
+        // mixed with template text, the result is no longer input
+        res = render("{{ (val ~ '-x') | tojson }}", json{{"val", "a"}});
+        t.assert_true("tojson does not mark template text as input", !res.common_mark());
+    });
 }
 
 // TTS normalization patterns: tts_norm_scan() and tts_norm_sub(), see docs/tts-norm-patterns.md
