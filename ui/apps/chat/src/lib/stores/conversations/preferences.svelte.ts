@@ -12,10 +12,11 @@
  */
 
 import { REASONING_EFFORT_DEFAULT_LOCALSTORAGE_KEY } from '#lib/constants/index.ts';
-import { ReasoningEffort, ToolSource } from '#lib/enums/index.ts';
+import { ReasoningEffort, ToolPermissionMode, ToolSource } from '#lib/enums/index.ts';
 import { DatabaseService } from '#lib/services/database.service.ts';
 // direct imports between stores, not via the barrel, to avoid circular deps
 import { mcpStore } from '#lib/stores/mcp/index.svelte.ts';
+import { permissionsStore } from '#lib/stores/permissions.svelte.ts';
 import { toolsStore } from '#lib/stores/tools.svelte.ts';
 import type { DatabaseConversation, ToolEntry, ToolGroup } from '#lib/types/index.ts';
 
@@ -104,6 +105,14 @@ export class ConversationPreferences {
 		return buildDisabledTools(this.host.activeConversation);
 	}
 
+	/** llama-server's own tools are served and on in a conversation, by default the active one. */
+	areServerToolsOn(conversation = this.host.activeConversation): boolean {
+		return (
+			toolsStore.serverTools.length > 0 &&
+			!buildDisabledToolCategories(conversation).has(ToolSource.SERVER)
+		);
+	}
+
 	constructor(private host: ConversationsPreferencesHost) {}
 
 	/** Effective disabled tool categories for the current context, captured at flow start. */
@@ -187,6 +196,15 @@ export class ConversationPreferences {
 			!!entry.serverId &&
 			!this.isServerToolsEnabled(entry.serverId)
 		);
+	}
+
+	/**
+	 * The permission mode in force in a conversation, the active one by default: the one picked
+	 * while llama-server's own tools are on, Auto otherwise, so the MCP servers alone always ask as
+	 * before.
+	 */
+	permissionMode(conversation = this.host.activeConversation): ToolPermissionMode {
+		return this.areServerToolsOn(conversation) ? permissionsStore.mode : ToolPermissionMode.AUTO;
 	}
 
 	/**

@@ -201,7 +201,7 @@
 @theme inline {
 	/* type roles: text-body, text-label-sm, ... set size and line height. Labels, the title and the heading set
 	   their weight too; body and caption text takes the weight around it, regular unless a parent says otherwise.
-	   Sizes are 10, 12, 14, 16, 18, 24 and 30px; a line height is written as Tailwind writes its own, the line in rem
+	   Sizes are 10, 12, 13, 14, 16, 18, 24 and 30px; a line height is written as Tailwind writes its own, the line in rem
 	   over the size, so text nested in a role keeps the same proportion */
 	--text-body: 1rem;
 	--text-body--line-height: calc(1.5 / 1);
@@ -215,6 +215,9 @@
 	--text-label-sm--font-weight: 500;
 	--text-caption: 0.75rem;
 	--text-caption--line-height: calc(1 / 0.75);
+	/* a caption a touch larger, for a quiet control in a line of its own: a chip under the composer */
+	--text-caption-lg: 0.8125rem;
+	--text-caption-lg--line-height: calc(1 / 0.8125);
 	/* the smallest text: a tag, a compact badge, a count */
 	--text-caption-sm: 0.625rem;
 	--text-caption-sm--line-height: calc(0.875 / 0.625);
