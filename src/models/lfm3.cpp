@@ -88,6 +88,36 @@ void llama_model_lfm3::load_arch_tensors(llama_model_loader &) {
     }
 }
 
+// d1 reads: the entry of each span of the batch, read against every entry (d1 pointer.py)
+// see LLAMA_POOL_SPAN_TYPE_DECISION_READ
+class llm_graph_input_lfm3_read : public llm_graph_input_i {
+public:
+    llm_graph_input_lfm3_read(const llama_ubatch & ubatch) :
+        n_tokens(ubatch.n_tokens), n_spans(llama_ubatch_get_spans(ubatch).size()) {}
+
+    void set_input(const llama_ubatch * ubatch) override {
+        if (rows == nullptr) {
+            return;
+        }
+        const auto spans = llama_ubatch_get_spans(*ubatch);
+        GGML_ASSERT(spans.size() == n_spans);
+        std::vector<int32_t> data;
+        for (const auto & span : spans) {
+            data.push_back(span.start);
+        }
+        ggml_backend_tensor_set(rows, data.data(), 0, ggml_nbytes(rows));
+    }
+
+    bool can_reuse(const llm_graph_params & params) override {
+        return params.ubatch.n_tokens == n_tokens && llama_ubatch_get_spans(params.ubatch).size() == n_spans;
+    }
+
+    ggml_tensor * rows = nullptr; // I32 [n_spans], nullptr without spans
+
+    const uint32_t n_tokens;
+    const size_t   n_spans;
+};
+
 std::unique_ptr<llm_graph_context> llama_model_lfm3::build_arch_graph(const llm_graph_params & params) const {
     if (!hparams.causal_attn) {
         return std::make_unique<graph<true>>(params);
@@ -148,6 +178,19 @@ llama_model_lfm3::graph<decision>::graph(const llm_graph_params & params) :
     ggml_tensor * inp_pos     = build_inp_pos();
     ggml_tensor * inp_out_ids = build_inp_out_ids();
 
+    // decision: the read slots, they need the last hidden state of every entry
+    ggml_tensor * inp_read = nullptr;
+    if constexpr (decision) {
+        auto inp = std::make_unique<llm_graph_input_lfm3_read>(ubatch);
+        if (inp->n_spans > 0) {
+            inp->rows = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, inp->n_spans);
+            ggml_set_input(inp->rows);
+            ggml_set_name(inp->rows, "read_rows");
+        }
+        inp_read = inp->rows;
+        res->add_input(std::move(inp));
+    }
+
     for (int il = 0; il < n_layer; ++il) {
         res->t_layer_inp[il] = cur;
 
@@ -174,7 +217,7 @@ llama_model_lfm3::graph<decision>::graph(const llm_graph_params & params) :
             cb(cur, "model.layers.{}.post_operator_norm", il);
         }
 
-        if (il == n_layer - 1 && inp_out_ids) {
+        if (il == n_layer - 1 && inp_out_ids && inp_read == nullptr) {
             cur      = ggml_get_rows(ctx0, cur, inp_out_ids);
             prev_cur = ggml_get_rows(ctx0, prev_cur, inp_out_ids);
         }
@@ -199,6 +242,22 @@ llama_model_lfm3::graph<decision>::graph(const llm_graph_params & params) :
 
     cur = build_norm(cur, model.output_norm, NULL, LLM_NORM_RMS, -1);
     cb(cur, "result_norm", -1);
+
+    if (inp_read != nullptr) {
+        // one row per span: the score of its slot at each entry, scaled as attention scores
+        ggml_tensor * slots  = ggml_get_rows(ctx0, cur, inp_read);
+        ggml_tensor * scores = ggml_mul_mat(ctx0, cur, slots);
+        scores = ggml_scale(ctx0, scores, 1.0f / sqrtf(float(n_embd)));
+        cb(scores, "result_read", -1);
+
+        res->t_embd_span = scores;
+        ggml_build_forward_expand(gf, scores);
+
+        if (inp_out_ids) {
+            cur = ggml_get_rows(ctx0, cur, inp_out_ids);
+        }
+    }
+
     res->t_embd = cur;
 
     cur = build_lora_mm(model.output, cur);
