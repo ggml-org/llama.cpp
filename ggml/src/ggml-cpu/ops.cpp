@@ -9682,11 +9682,15 @@ static void ggml_compute_forward_flash_attn_ext_f16(
             nchunk = nth;
         }
 
-        if (ith == 0) {
-            ggml_threadpool_chunk_set(params->threadpool, nth);
-        }
+        const bool one_chunk_per_thread = nchunk == nth;
 
-        ggml_barrier(params->threadpool);
+        if (!one_chunk_per_thread) {
+            if (ith == 0) {
+                ggml_threadpool_chunk_set(params->threadpool, nth);
+            }
+
+            ggml_barrier(params->threadpool);
+        }
 
         const int64_t dr = (nr + nchunk - 1) / nchunk;
 
@@ -9710,10 +9714,16 @@ static void ggml_compute_forward_flash_attn_ext_f16(
             const int64_t ir0 = dr * current_chunk;
             const int64_t ir1 = MIN(ir0 + dr, nr);
 
-            if (use_tiled) {
-                ggml_compute_forward_flash_attn_ext_tiled(params, dst, ir0, ir1);
-            } else {
-                ggml_compute_forward_flash_attn_ext_f16_one_chunk(params, dst, ir0, ir1, 0, n_kv_cols, nullptr, 0);
+            if (ir0 < ir1) {
+                if (use_tiled) {
+                    ggml_compute_forward_flash_attn_ext_tiled(params, dst, ir0, ir1);
+                } else {
+                    ggml_compute_forward_flash_attn_ext_f16_one_chunk(params, dst, ir0, ir1, 0, n_kv_cols, nullptr, 0);
+                }
+            }
+
+            if (one_chunk_per_thread) {
+                break;
             }
 
             current_chunk = ggml_threadpool_chunk_add(params->threadpool, 1);
