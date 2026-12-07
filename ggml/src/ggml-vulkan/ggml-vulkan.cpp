@@ -4781,14 +4781,8 @@ static bool ggml_vk_gcn_large_tile_type(ggml_type type) {
         case GGML_TYPE_IQ1_M:
         case GGML_TYPE_IQ2_XXS:
         case GGML_TYPE_IQ2_XS:
-        case GGML_TYPE_IQ2_S:
         case GGML_TYPE_IQ3_XXS:
         case GGML_TYPE_IQ3_S:
-        case GGML_TYPE_IQ4_XS:
-        case GGML_TYPE_IQ4_NL:
-        case GGML_TYPE_Q2_K:
-        case GGML_TYPE_Q3_K:
-        case GGML_TYPE_Q4_K:
         case GGML_TYPE_Q5_K:
         case GGML_TYPE_Q6_K:
             return true;
@@ -5695,6 +5689,10 @@ vk_device ggml_vk_get_device(size_t idx) {
 #ifndef GGML_VULKAN_RUN_TESTS
             case VK_VENDOR_ID_AMD:
                 device->mul_mat_l[i]    = device->coopmat_support && ggml_vk_amd_large_tile_supported(device);
+                // GCN has no cooperative matrices. Enable the MMQ large tile only on RADV, where it was measured.
+                if (device->architecture == AMD_GCN && device->driver_id == vk::DriverId::eMesaRadv) {
+                    device->mul_mat_l[i] = ggml_vk_gcn_large_tile_type((ggml_type) i);
+                }
                 device->mul_mat_m[i]    = true;
                 device->mul_mat_s[i]    = true;
                 device->mul_mat_id_l[i] = false;
@@ -5767,13 +5765,6 @@ vk_device ggml_vk_get_device(size_t idx) {
             device->mul_mat_id_l_int[i] = device->mul_mat_id_l[i];
             device->mul_mat_id_m_int[i] = device->mul_mat_id_m[i];
             device->mul_mat_id_s_int[i] = device->mul_mat_id_s[i];
-
-            // GCN has no cooperative matrices, but the large tile still halves the shared memory traffic per MAC compared to the medium tile.
-            if (device->architecture == AMD_GCN && device->driver_id != vk::DriverId::eAmdProprietary) {
-                const bool large_tile = ggml_vk_gcn_large_tile_type((ggml_type) i);
-                device->mul_mat_l[i]     = large_tile;
-                device->mul_mat_l_int[i] = large_tile;
-            }
         }
 
 
