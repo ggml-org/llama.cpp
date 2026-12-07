@@ -444,7 +444,7 @@ private:
 
         ggml_context_ptr        ctx;
         ggml_backend_buffer_ptr buf_resid;
-        ggml_tensor *           resid = nullptr; // F32 [n_embd, n_batch]
+        ggml_tensor *           resid = nullptr; // F32 [n_embd*hc, n_batch]
 
         std::vector<std::vector<ggml_tensor *>> host_experts; // per layer
 

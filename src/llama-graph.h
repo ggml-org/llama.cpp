@@ -924,7 +924,7 @@ struct llm_graph_params {
     // other layer groups in lw_resid, the expert weights are replaced by the device copies in lw_weights
     int32_t lw_il0 = 0;
     int32_t lw_il1 = -1; // -1: up to the last layer
-    ggml_tensor * lw_resid = nullptr; // F32 [n_embd, n_batch]
+    ggml_tensor * lw_resid = nullptr; // F32 [n_embd*hc, n_batch]
     const std::unordered_map<const ggml_tensor *, ggml_tensor *> * lw_weights = nullptr;
 
     static bool samplers_equal(
@@ -1383,10 +1383,13 @@ struct llm_graph_context {
     int32_t lw_begin() const { return lw_il0; }
     int32_t lw_end()   const { return lw_il1 < 0 ? (int32_t) n_layer : lw_il1; }
 
+    // the residual of the previous group: [n_embd*hc, n_tokens]
+    ggml_tensor * build_lw_inp() const;
+
     // the input of the first layer of the group: the token embeddings, or the residual of the previous group
     ggml_tensor * build_inp_embd_lw(ggml_tensor * tok_embd, float tok_scale = 1.0f) const;
 
-    // writes the residual of a group that is not the last one, returns false for the last group
+    // writes the residual (any shape with n_embd*hc values per token) of a group that is not the last one, returns false for the last group
     bool build_lw_out(ggml_tensor * cur) const;
 
     // the device copy of host expert weights in a layer-wise pass, or w

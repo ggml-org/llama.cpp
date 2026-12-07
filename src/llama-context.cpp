@@ -3199,7 +3199,7 @@ bool llama_context::lw_enabled(const llama_memory_context_i * mctx, uint32_t n_t
         return false;
     }
     // TODO: other architectures (the builder must honor lw_begin()/lw_end() and build_lw_out())
-    if (model.arch != LLM_ARCH_QWEN35MOE || cparams.ctx_type != LLAMA_CONTEXT_TYPE_DEFAULT) {
+    if ((model.arch != LLM_ARCH_QWEN35MOE && model.arch != LLM_ARCH_QWEN4EXP) || cparams.ctx_type != LLAMA_CONTEXT_TYPE_DEFAULT) {
         return false;
     }
     if (cparams.embeddings || layer_inp_dev || cparams.embeddings_nextn_dev || std::find(cparams.embeddings_layer_inp.begin(), cparams.embeddings_layer_inp.end(), true) != cparams.embeddings_layer_inp.end() ||
@@ -3257,11 +3257,12 @@ bool llama_context::lw_init() {
         return false;
     }
 
-    // the residual
+    // the residual, hc streams wide for the models with hyper-connections
     {
+        const int64_t n_resid = model.hparams.n_embd*std::max<int64_t>(1, model.hparams.dsv4_hc_mult);
         ggml_init_params params = { ggml_tensor_overhead(), nullptr, true };
         lw.ctx.reset(ggml_init(params));
-        lw.resid = ggml_new_tensor_2d(lw.ctx.get(), GGML_TYPE_F32, model.hparams.n_embd, cparams.n_batch);
+        lw.resid = ggml_new_tensor_2d(lw.ctx.get(), GGML_TYPE_F32, n_resid, cparams.n_batch);
         ggml_set_name(lw.resid, "lw_resid");
         lw.buf_resid.reset(ggml_backend_alloc_ctx_tensors_from_buft(lw.ctx.get(), buft));
         if (!lw.buf_resid) {

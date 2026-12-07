@@ -4773,21 +4773,26 @@ static ggml_tensor * llm_graph_lw_rows(const llm_graph_context & g) {
     return g.lw_rows;
 }
 
-ggml_tensor * llm_graph_context::build_inp_embd_lw(ggml_tensor * tok_embd, float tok_scale) const {
-    if (lw_il0 == 0) {
-        return build_inp_embd(tok_embd, tok_scale);
-    }
-    GGML_ASSERT(lw_resid != nullptr);
+ggml_tensor * llm_graph_context::build_lw_inp() const {
+    GGML_ASSERT(lw_il0 > 0 && lw_resid != nullptr);
     ggml_tensor * cur = ggml_get_rows(ctx0, lw_resid, llm_graph_lw_rows(*this));
     cb(cur, "lw_inp", lw_il0);
     return cur;
+}
+
+ggml_tensor * llm_graph_context::build_inp_embd_lw(ggml_tensor * tok_embd, float tok_scale) const {
+    return lw_il0 == 0 ? build_inp_embd(tok_embd, tok_scale) : build_lw_inp();
 }
 
 bool llm_graph_context::build_lw_out(ggml_tensor * cur) const {
     if (lw_end() >= n_layer) {
         return false;
     }
-    GGML_ASSERT(lw_resid != nullptr && cur->ne[0] == lw_resid->ne[0] && ggml_nrows(cur) == n_tokens);
+    GGML_ASSERT(lw_resid != nullptr && ggml_nelements(cur) == lw_resid->ne[0]*n_tokens);
+    if (!ggml_is_contiguous(cur)) {
+        cur = ggml_cont(ctx0, cur);
+    }
+    cur = ggml_reshape_2d(ctx0, cur, lw_resid->ne[0], n_tokens);
     ggml_build_forward_expand(gf, ggml_set_rows(ctx0, lw_resid, cur, llm_graph_lw_rows(*this)));
     res->t_logits = nullptr;
     res->t_embd   = nullptr;
