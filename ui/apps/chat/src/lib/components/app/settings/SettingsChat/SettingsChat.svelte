@@ -253,6 +253,13 @@
 
 	function handleConfigChange(key: string, value: string | boolean) {
 		localConfig[key] = value;
+
+		// the advanced switch is kept as it is flipped, as on the phone's sheet: a menu coming and
+		// going has no reason to wait behind Save
+		if (key === SETTINGS_KEYS.SHOW_ADVANCED_SETTINGS) {
+			baseline[key] = value;
+			settingsStore.updateConfig(key, value);
+		}
 	}
 
 	/** The keys the form changed since it last read the config. */
