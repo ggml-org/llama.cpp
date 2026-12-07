@@ -15550,6 +15550,19 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(128, 8, 3, 1100, 256, 2, 33, false, true, GGML_TYPE_F16, 0.0f, false, true));
     test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(128, 2, 3, 1100,   7, 2, 33, false, true, GGML_TYPE_Q8_0));
     test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(72, 2, 3, 545, 65, 1, 17, false, true, GGML_TYPE_F16, 10.0f, true));
+    // on Turing and newer the CUDA MMA kernel groups 2 or 8 Q heads per tile, GQA 12 also pads the second group
+    for (int64_t nb : {4, 65}) {
+        test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(128, 2,  2, 768, nb, 2, 17));
+        test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(128, 1, 12, 768, nb, 2, 17));
+    }
+    // 8 column MMA tiles with 128 keys per K/V tile, GQA 12 pads the second group of 8 Q heads
+    test_cases.emplace_back(new test_flash_attn_ext_bias_indexed( 64, 2,  3, 768, 2, 2, 17));
+    test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(128, 1, 12, 768, 1, 2, 17, false, true, GGML_TYPE_F16, 10.0f));
+    // head size 64 without softcap or sinks and head size 128 with softcap and sinks at 12, 20 and 65 queries
+    for (int64_t nb : {12, 20, 65}) {
+        test_cases.emplace_back(new test_flash_attn_ext_bias_indexed( 64, 2, 3, 768, nb, 2, 17, false, false));
+        test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(128, 2, 3, 768, nb, 2, 17, false, true, GGML_TYPE_F16, 10.0f));
+    }
 
     // Head and KV tails in non-causal vision attention.
     test_cases.emplace_back(new test_flash_attn_ext(72, 72, 4, {1, 1}, 64, 65, false, false));

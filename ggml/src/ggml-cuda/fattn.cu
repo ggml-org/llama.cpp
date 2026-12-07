@@ -264,12 +264,13 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1(ggml_backend_cuda_con
 }
 
 static int ggml_cuda_flash_attn_ext_mma_f16_get_ncols2(const int cc, const ggml_tensor * dst) {
-    const ggml_tensor * KQV     = dst;
-    const ggml_tensor * Q       = dst->src[0];
-    const ggml_tensor * K       = dst->src[1];
-    const ggml_tensor * V       = dst->src[2];
-    const ggml_tensor * mask    = dst->src[3];
-    const ggml_tensor * kv_rows = dst->src[5];
+    const ggml_tensor * KQV       = dst;
+    const ggml_tensor * Q         = dst->src[0];
+    const ggml_tensor * K         = dst->src[1];
+    const ggml_tensor * V         = dst->src[2];
+    const ggml_tensor * mask      = dst->src[3];
+    const ggml_tensor * kv_rows   = dst->src[5];
+    const ggml_tensor * bias_idxs = ggml_flash_attn_ext_bias_is_indexed(dst) ? dst->src[7] : nullptr;
 
     // with kv_rows the kernel iterates over the mask columns
     const int64_t n_kv = kv_rows ? kv_rows->ne[0] : K->ne[1];
@@ -280,7 +281,9 @@ static int ggml_cuda_flash_attn_ext_mma_f16_get_ncols2(const int cc, const ggml_
     // Edge cases like no mask, ALiBi, unpadded K/V, or misaligned addresses for large data transfers
     //     are put into the template specialization without GQA optimizations.
     // a mask with a head dimension is not shared by the Q heads of a K/V head
-    bool use_gqa_opt = mask && mask->ne[2] == 1 && max_bias == 0.0f && n_kv % FATTN_KQ_STRIDE == 0;
+    // with an indexed bias the Q heads are grouped only on Turing and newer
+    bool use_gqa_opt = mask && mask->ne[2] == 1 && max_bias == 0.0f && n_kv % FATTN_KQ_STRIDE == 0 &&
+        (!bias_idxs || turing_mma_available(cc));
     for (const ggml_tensor * t : {Q, K, V, mask}) {
         if (t == nullptr || ggml_is_quantized(t->type)) {
             continue;
@@ -291,6 +294,10 @@ static int ggml_cuda_flash_attn_ext_mma_f16_get_ncols2(const int cc, const ggml_
                 break;
             }
         }
+    }
+    // on Ampere and newer the bias bins are staged in shared memory with 16 byte copies
+    if (bias_idxs && ((uintptr_t) bias_idxs->data) % 16 != 0) {
+        use_gqa_opt = false;
     }
 
     if (!use_gqa_opt) {
@@ -738,8 +745,9 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
         return BEST_FATTN_KERNEL_NONE;
     }
 
-    // the tile and vec kernels implement the indexed bias, the mma kernel does not
-    if (ggml_flash_attn_ext_bias_is_indexed(dst)) {
+    // indexed bias: only head size 128 or 64 without softcap, vec when it can take the single query, mma on Turing and newer, else as below
+    const bool bias_indexed = ggml_flash_attn_ext_bias_is_indexed(dst);
+    if (bias_indexed) {
         float logit_softcap;
         memcpy(&logit_softcap, (const float *) KQV->op_params + 2, sizeof(float));
         if (Q->ne[0] != 128 && !(Q->ne[0] == 64 && logit_softcap == 0.0f)) {
@@ -749,7 +757,14 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
                 ggml_cuda_get_fattn_vec_case(Q->ne[0], K->type, V->type)) {
             return BEST_FATTN_KERNEL_VEC;
         }
-        return BEST_FATTN_KERNEL_TILE;
+        if (turing_mma_available(cc)) {
+            return BEST_FATTN_KERNEL_MMA_F16;
+        }
+        // elsewhere the mma kernel does not read K/V through kv_rows
+        if (kv_rows) {
+            return BEST_FATTN_KERNEL_TILE;
+        }
+        // the remaining cases follow the rules below with ncols2 == 1
     }
 
     if (mask && mask->ne[2] != 1) {
@@ -786,7 +801,8 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
 
     // For small batch sizes the vector kernel may be preferable over the kernels optimized for large batch sizes:
     // 192 satisfies % 64 == 0 but has no vec instance (DKQ != DV); force it onto the MMA path.
-    const bool can_use_vector_kernel = Q->ne[0] <= 256 && Q->ne[0] % 64 == 0 && Q->ne[0] != 192 && K->ne[1] % FATTN_KQ_STRIDE == 0;
+    // the vec kernel cases with an indexed bias were selected above
+    const bool can_use_vector_kernel = !bias_indexed && Q->ne[0] <= 256 && Q->ne[0] % 64 == 0 && Q->ne[0] != 192 && K->ne[1] % FATTN_KQ_STRIDE == 0;
 
     // If Turing tensor cores are available, use them:
     if (turing_mma_available(cc)) {
