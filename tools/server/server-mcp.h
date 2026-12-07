@@ -4,6 +4,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <filesystem>
 #include <functional>
 #include <map>
 #include <memory>
@@ -24,9 +25,34 @@ struct server_mcp_server_config {
     std::string cwd;
     int timeout_ms = 30000; // per-tool-call timeout
 
-    // throw on parse errors; missing "mcpServers" yields an empty list; entries without a "command" are skipped
+    // throw on parse errors; missing "mcpServers" yields an empty list; entries without a "command" are skipped,
+    // those with a "url" being server_mcp_url_servers'
     static std::vector<server_mcp_server_config> parse_from_json(const std::string & json_str);
     static std::vector<server_mcp_server_config> parse_cursor_format(const json & j);
+};
+
+// the user-level config file, mcp.json beside config.ini; throws when the config directory is unknown
+std::filesystem::path server_mcp_user_config_path();
+
+//
+// server_mcp_url_servers: the config file's entries with a "url", which Llama Chat connects to from the browser.
+// llama-server doesn't run them, it keeps them in the same file as its stdio servers so the UI can list and save them.
+// only "url" and "headers" are ever written, so the API can't add a command to run.
+//
+
+struct server_mcp_url_servers {
+    std::string path;      // the config file, empty when the servers come from inline JSON only
+    bool writable = false; // reading headers and writing the file: only behind the CSRF guard, see server_setup_features
+
+    // {"writable", "path"?, "servers": [{"name", "url", "headers"?}]}; path and headers only when writable
+    json to_json() const;
+
+    // add or replace the URL server `name`; throws std::invalid_argument for a bad entry or a name a command uses
+    void put(const std::string & name, const json & entry);
+    void remove(const std::string & name);
+
+private:
+    mutable std::mutex mutex; // one read-modify-write of the file at a time
 };
 
 // a tool advertised by an MCP server
@@ -142,6 +168,8 @@ public:
 
     // true until start() has parsed at least one server from the config
     bool empty() const { return configs.empty(); }
+
+    server_mcp_url_servers url_servers;
 
     std::vector<server_mcp_tool_def> list_tools() const;
 
