@@ -12512,6 +12512,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_top_k_mask(type, 256, 0, 0, 16, 0, false, 32));
         test_cases.emplace_back(new test_top_k_mask(type, 1001, 0, 0, 64, 0, false, 7, 1, 3));
         test_cases.emplace_back(new test_top_k_mask(type, 4096, 0, 0, 2048, 0, false, 5));
+        test_cases.emplace_back(new test_top_k_mask(type, 4099, 0, 0, 65, 0, false, 3, 2, 2, false, true));
+        test_cases.emplace_back(new test_top_k_mask(type, 31, 0, 0, 40, 0, false, 2));
         // one row, no blocks, fewer than 128 picks: no read past the pick list
         test_cases.emplace_back(new test_top_k_mask(type, 1001, 0, 0, 16, 3, false, 1));
         test_cases.emplace_back(new test_top_k_mask(type, 256, 0, 0, 40, 0, true, 1));

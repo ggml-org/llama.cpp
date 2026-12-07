@@ -3472,6 +3472,39 @@ static webgpu_encoded_op ggml_webgpu_count_equal(webgpu_context & ctx,
     return ggml_backend_webgpu_build_multi(ctx, dispatches);
 }
 
+static webgpu_encoded_op ggml_webgpu_top_k_mask(webgpu_context & ctx,
+                                                ggml_tensor *    mask,
+                                                ggml_tensor *    top_k,
+                                                ggml_tensor *    dst) {
+    const uint32_t        tiles_per_row = CEIL_DIV(mask->ne[0], GGML_WEBGPU_TOP_K_MASK_TILE_SIZE);
+    std::vector<uint32_t> params;
+    params.reserve(4 * GGML_MAX_DIMS + 5);
+    for (const ggml_tensor * src : { mask, top_k }) {
+        for (int i = 0; i < GGML_MAX_DIMS; ++i) {
+            params.push_back((uint32_t) src->ne[i]);
+        }
+        for (int i = 0; i < GGML_MAX_DIMS; ++i) {
+            params.push_back((uint32_t) (src->nb[i] / ggml_type_size(src->type)));
+        }
+    }
+    for (const ggml_tensor * t : { mask, top_k, dst }) {
+        params.push_back((uint32_t) (ggml_webgpu_tensor_misalignment(ctx, t) / ggml_type_size(t->type)));
+    }
+    params.push_back(tiles_per_row);
+    params.push_back(0xff800000u);  // WGSL rejects -inf in constant expressions.
+
+    std::vector<wgpu::BindGroupEntry> entries = {
+        ggml_webgpu_make_tensor_bind_group_entry(ctx, 0, mask),
+        ggml_webgpu_make_tensor_bind_group_entry(ctx, 1, top_k),
+        ggml_webgpu_make_tensor_bind_group_entry(ctx, 2, dst),
+    };
+    uint32_t wg_x, wg_y;
+    compute_2d_workgroups(tiles_per_row * ggml_nrows(dst),
+                          ctx->global_ctx->capabilities.limits.maxComputeWorkgroupsPerDimension, wg_x, wg_y);
+    webgpu_pipeline pipeline = ctx->shader_lib->get_top_k_mask_pipeline(dst->type);
+    return ggml_backend_webgpu_build(ctx, pipeline, std::move(params), std::move(entries), wg_x, wg_y);
+}
+
 static webgpu_encoded_op ggml_webgpu_argsort(webgpu_context & ctx, ggml_tensor * src, ggml_tensor * dst) {
     bool is_top_k = dst->op == GGML_OP_TOP_K;
 
@@ -3976,6 +4009,8 @@ static std::optional<webgpu_encoded_op> ggml_webgpu_encode(webgpu_context ctx,
         case GGML_OP_TOP_K:
             // we reuse the same argsort implementation for top_k
             return ggml_webgpu_argsort(ctx, src0, node);
+        case GGML_OP_TOP_K_MASK:
+            return ggml_webgpu_top_k_mask(ctx, src0, src1, node);
         case GGML_OP_CUMSUM:
             return ggml_webgpu_cumsum(ctx, src0, node);
         case GGML_OP_SUM:
@@ -5539,6 +5574,11 @@ static bool ggml_backend_webgpu_device_supports_op(ggml_backend_dev_t dev, const
             break;
         case GGML_OP_TOP_K:
             supports_op = op->type == GGML_TYPE_I32 && src0->type == GGML_TYPE_F32 && ggml_is_contiguous_rows(src0);
+            break;
+        case GGML_OP_TOP_K_MASK:
+            supports_op = !src2 && !op->src[3] && !op->src[4] &&
+                          (op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_F32) && src0->type == op->type &&
+                          src1->type == GGML_TYPE_I32 && !ggml_is_empty(src1) && ggml_is_contiguous(op);
             break;
         case GGML_OP_CUMSUM:
             supports_op = op->type == GGML_TYPE_F32 && src0->type == op->type;
