@@ -6676,6 +6676,33 @@ struct test_mul_mat : public test_case {
     }
 };
 
+struct test_mul_mat_f16_output_overflow : public test_mul_mat {
+    test_mul_mat_f16_output_overflow() : test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F32, 128, 256, 3420, {1, 1}, {1, 1}) {}
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "MUL_MAT_F16_OUTPUT_OVERFLOW";
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            const size_t n = ggml_nelements(t);
+            if (std::string(t->name) == "a") {
+                std::vector<float> data(n, 1.0f);
+                std::vector<ggml_fp16_t> data_f16(n);
+                ggml_fp32_to_fp16_row(data.data(), data_f16.data(), n);
+                ggml_backend_tensor_set(t, data_f16.data(), 0, n * sizeof(ggml_fp16_t));
+            } else if (std::string(t->name) == "b") {
+                // 3420 * 1 * 20 = 68400, which exceeds the finite F16 range.
+                std::vector<float> data(n, 20.0f);
+                ggml_backend_tensor_set(t, data.data(), 0, n * sizeof(float));
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
 // GGML_HINT_SRC0_IS_HADAMARD
 struct test_mul_mat_hadamard : public test_mul_mat {
     test_mul_mat_hadamard(ggml_type type_a = GGML_TYPE_F32, ggml_type type_b = GGML_TYPE_F32,
@@ -14007,6 +14034,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F16, 1, 512, 2048, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F32, 1, 509, 2051, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F16, 1, 509, 2051, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat_f16_output_overflow());
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F8_E4M3, GGML_TYPE_BF16, 16, 4, 3, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F8_E4M3, GGML_TYPE_BF16, 16, 4, 256, {1, 1}, {1, 1}));
     // FP8 views with an odd byte offset must use the cuBLAS fallback instead of MMVF.
