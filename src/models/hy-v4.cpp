@@ -21,6 +21,17 @@ static ggml_tensor * hy_v4_view_2d(ggml_context * ctx, ggml_tensor * t, int64_t 
     return ggml_view_2d(ctx, t, ne0, ne1, t->nb[1], hy_v4_elem_offset(t, i0));
 }
 
+static ggml_tensor * hy_v4_rope_to_neox(ggml_context * ctx, ggml_tensor * x) {
+    const int64_t n_rot = x->ne[0];
+    x = ggml_reshape_4d(ctx, ggml_cont(ctx, x), 2, n_rot/2, x->ne[1], x->ne[2]);
+    x = ggml_cont(ctx, ggml_permute(ctx, x, 1, 0, 2, 3));
+    return ggml_reshape_3d(ctx, x, n_rot, x->ne[2], x->ne[3]);
+}
+
+static ggml_tensor * hy_v4_pos(ggml_context * ctx, ggml_tensor * pos, int64_t n_tokens) {
+    return ggml_concat(ctx, ggml_view_1d(ctx, pos, 3*n_tokens, 0), ggml_view_1d(ctx, pos, n_tokens, 0), 0);
+}
+
 void llama_model_hy_v4::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
     ml.get_key(LLM_KV_LEADING_DENSE_BLOCK_COUNT,   hparams.n_layer_dense_lead, false);
@@ -63,6 +74,14 @@ void llama_model_hy_v4::load_arch_hparams(llama_model_loader & ml) {
     }
 
     GGML_ASSERT(hparams.is_mla());
+
+    ml.get_key_or_arr(LLM_KV_ROPE_DIMENSION_SECTIONS, hparams.rope_sections, 4, false);
+    if (hparams.use_mrope()) {
+        const auto & s = hparams.rope_sections;
+        if (s[0] + s[1] + s[2] + s[3] != hparams.n_rot() / 2) {
+            throw std::runtime_error("hy_v4: rope sections must sum to n_rot / 2");
+        }
+    }
 
     type = LLM_TYPE_UNKNOWN;
 }
@@ -276,6 +295,40 @@ ggml_tensor * llama_model_hy_v4::graph::build_hc_head(
     return hy_v4_hc_reduce(ctx0, x, pre, hc, n_embd, nt, x->type);
 }
 
+ggml_tensor * llama_model_hy_v4::graph::build_rope_mla(ggml_tensor * x, ggml_tensor * pos, int il) const {
+    if (hparams.use_mrope()) {
+        x = hy_v4_rope_to_neox(ctx0, x);
+    }
+    return build_rope(x, pos, il);
+}
+
+ggml_tensor * llama_model_hy_v4::graph::build_indexer_rope(ggml_tensor * x, ggml_tensor * pos, int il) const {
+    if (!hparams.use_mrope()) {
+        return build_rope_indexer(x, pos, il);
+    }
+
+    const int64_t n_idx  = x->ne[0];
+    const int64_t n_nope = n_idx - n_rot;
+    GGML_ASSERT(n_nope > 0);
+
+    ggml_tensor * front = ggml_view_3d(ctx0, x, n_nope, x->ne[1], x->ne[2],
+            x->nb[1], x->nb[2], 0);
+    ggml_tensor * back  = ggml_view_3d(ctx0, x, n_rot, x->ne[1], x->ne[2],
+            x->nb[1], x->nb[2], ggml_row_size(x->type, n_nope));
+
+    const llama_rope_params rp = model.get_rope_params_indexer(cparams, il);
+
+    int sections[GGML_MROPE_SECTIONS];
+    std::copy(hparams.rope_sections.begin(), hparams.rope_sections.end(), sections);
+
+    back = ggml_rope_multi(ctx0, hy_v4_rope_to_neox(ctx0, back), pos, rp.factors, rp.n_rot, sections,
+            rp.type, rp.n_ctx_orig, rp.freq_base, rp.freq_scale,
+            rp.ext_factor, rp.attn_factor, rp.beta_fast, rp.beta_slow);
+    cb(back, "indexer_rope", il);
+
+    return ggml_concat(ctx0, ggml_cont(ctx0, front), back, 0);
+}
+
 ggml_tensor * llama_model_hy_v4::graph::build_attention(
         llm_graph_input_attn_k * inp_attn,
         ggml_tensor * cur,
@@ -307,9 +360,9 @@ ggml_tensor * llama_model_hy_v4::graph::build_attention(
             ggml_row_size(kv_cmpr_pe->type, kv_lora_rank + n_embd_head_qk_rope),
             ggml_row_size(kv_cmpr_pe->type, kv_lora_rank));
 
-    q_pe = build_rope(q_pe, inp_pos, il);
+    q_pe = build_rope_mla(q_pe, inp_pos, il);
     cb(q_pe, "q_pe", il);
-    k_pe = build_rope(k_pe, inp_pos, il);
+    k_pe = build_rope_mla(k_pe, inp_pos, il);
     cb(k_pe, "k_pe", il);
 
     kv_cmpr = build_norm(kv_cmpr, layer.attn_kv_a_norm, nullptr, LLM_NORM_RMS, il);
@@ -361,7 +414,7 @@ ggml_tensor * llama_model_hy_v4::graph::build_indexer_top_k(
 
     iq = ggml_reshape_3d(ctx0, iq, n_embd_indexer, n_indexer_head, n_tokens);
 
-    iq = build_rope_indexer(iq, inp_pos, il);
+    iq = build_indexer_rope(iq, inp_pos, il);
     cb(iq, "indexer_q", il);
 
     ggml_tensor * ik = build_lora_mm(layer.indexer_attn_k, cur);
@@ -370,7 +423,7 @@ ggml_tensor * llama_model_hy_v4::graph::build_indexer_top_k(
 
     ik = ggml_reshape_3d(ctx0, ik, n_embd_indexer, 1, n_tokens);
 
-    ik = build_rope_indexer(ik, inp_pos, il);
+    ik = build_indexer_rope(ik, inp_pos, il);
     cb(ik, "indexer_k", il);
 
     // the reference applies a Hadamard rotation here, but it only helps its FP8 kernels.
@@ -442,9 +495,9 @@ llama_model_hy_v4::graph::build_attention_dsa(
             ggml_row_size(kv_cmpr_pe->type, kv_lora_rank + n_embd_head_qk_rope),
             ggml_row_size(kv_cmpr_pe->type, kv_lora_rank));
 
-    q_pe = build_rope(q_pe, inp_pos, il);
+    q_pe = build_rope_mla(q_pe, inp_pos, il);
     cb(q_pe, "q_pe", il);
-    k_pe = build_rope(k_pe, inp_pos, il);
+    k_pe = build_rope_mla(k_pe, inp_pos, il);
     cb(k_pe, "k_pe", il);
 
     kv_cmpr = build_norm(kv_cmpr, layer.attn_kv_a_norm, nullptr, LLM_NORM_RMS, il);
@@ -488,6 +541,9 @@ llama_model_hy_v4::graph::graph(const llm_graph_params & params) :
 
     ggml_tensor * inp = build_inp_embd(model.tok_embd);
     ggml_tensor * inp_pos = build_inp_pos();
+    if (hparams.use_mrope()) {
+        inp_pos = hy_v4_pos(ctx0, inp_pos, n_tokens);
+    }
     llm_graph_input_attn_k     * inp_attn     = is_dsa ? nullptr : build_attn_inp_k();
     llm_graph_input_attn_k_dsa * inp_attn_dsa = is_dsa ? build_attn_inp_k_dsa() : nullptr;
     ggml_tensor * inp_out_ids = build_inp_out_ids();
