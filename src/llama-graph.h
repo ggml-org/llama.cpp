@@ -336,6 +336,8 @@ public:
     ggml_tensor * s_copy_main; // I32 [n_seqs]
     ggml_tensor * s_copy_tail; // I32 [n_rs - 1]
 
+    ggml_tensor * s_scan_ids = nullptr; // I32 [n_seqs], dense row indices for the gathered Mamba-2 states
+
     // rs_replay: the ubatch first replays the kept pending tokens of the last ubatch (none is a no-op)
     bool          has_rep  = false;
     int64_t       n_conv   = 0;       // conv window columns, the widest conv of the model

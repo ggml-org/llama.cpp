@@ -380,9 +380,11 @@ class LlamaBenchDataSQLite3(LlamaBenchData):
                 f"tb.build_commit = '{hexsha8_baseline}'", f"tc.build_commit = '{hexsha8_compare}'"]
         )
         group_order_string = ", ".join([f"tb.{p}" for p in properties] + ["tb.n_gen", "tb.n_prompt", "tb.n_depth"])
-        table = self.table_name
-        if "type_s" not in {col[1] for col in self.cursor.execute(f"PRAGMA table_info({table})")}:
-            table = f"(SELECT *, 'f32' AS type_s FROM {table})"
+        columns = {col[1] for col in self.cursor.execute(f"PRAGMA table_info({self.table_name})")}
+        # Older records omit type_s or leave it NULL when appended to a newer table.
+        state_type = "COALESCE(type_s, 'f32')" if "type_s" in columns else "'f32'"
+        fields = ", ".join(col for col in LLAMA_BENCH_DB_FIELDS if col in columns and col != "type_s")
+        table = f"(SELECT {fields}, {state_type} AS type_s FROM {self.table_name})"
         query = (f"SELECT {select_string} FROM {table} tb JOIN {table} tc ON {equal_string} "
                  f"GROUP BY {group_order_string} ORDER BY {group_order_string};")
         return self.cursor.execute(query).fetchall()

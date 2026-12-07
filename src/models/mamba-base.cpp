@@ -177,7 +177,6 @@ ggml_tensor * llm_build_mamba_base::build_mamba2_layer(llm_graph_input_rs * inp,
 
     ggml_tensor * conv_states_all = mctx_cur->get_r_l(il);
     ggml_tensor * ssm_states_all  = mctx_cur->get_s_l(il);
-    const int64_t state_slots     = ssm_states_all->ne[1];
 
     ggml_tensor * conv = build_rs(inp, conv_states_all, hparams.n_embd_r(), n_seqs);
     conv               = ggml_reshape_3d(ctx0, conv, d_conv - 1, d_inner + 2 * n_group * d_state, n_seqs);
@@ -242,7 +241,7 @@ ggml_tensor * llm_build_mamba_base::build_mamba2_layer(llm_graph_input_rs * inp,
         // (this is necessary in order to properly use the states before they are overwritten,
         //  while avoiding to make unnecessary copies of the states)
         auto get_ssm_rows = [&](ggml_context * ctx, ggml_tensor * states, ggml_tensor * ids) {
-            ggml_tensor * ssm = ggml_reshape_4d(ctx, states, d_state, head_dim, n_head, state_slots);
+            ggml_tensor * ssm = ggml_reshape_4d(ctx, states, d_state, head_dim, n_head, states->ne[1]);
 
             // TODO: use semistructured matrices to implement state-space duality
             // => {d_inner, n_seq_tokens, n_seqs} and {d_state, d_inner, n_seqs}
@@ -250,7 +249,17 @@ ggml_tensor * llm_build_mamba_base::build_mamba2_layer(llm_graph_input_rs * inp,
             return ggml_ssm_scan(ctx, ssm, x, dt, A, B, C, ids, K);
         };
 
-        ggml_tensor * y_ssm = build_rs(inp, ssm_states_all, hparams.n_embd_s(), ubatch.n_seqs, get_ssm_rows);
+        ggml_tensor * y_ssm;
+        if (ssm_states_all->type == GGML_TYPE_F16) {
+            // GET_ROWS expands the selected cache rows to F32 in sequence order.
+            ggml_tensor * states = build_rs(inp, ssm_states_all, hparams.n_embd_s(), n_seqs, {}, /*gathered=*/true);
+            if (!inp->s_scan_ids) {
+                inp->s_scan_ids = ggml_cast(ctx0, ggml_arange(ctx0, 0, (float) n_seqs, 1), GGML_TYPE_I32);
+            }
+            y_ssm = get_ssm_rows(ctx0, states, inp->s_scan_ids);
+        } else {
+            y_ssm = build_rs(inp, ssm_states_all, hparams.n_embd_s(), n_seqs, get_ssm_rows);
+        }
         const int64_t D            = d_state * d_inner;
         const int64_t n_written    = std::min<int64_t>(n_seq_tokens, K);
         const size_t  row_size     = ggml_row_size(ssm_states_all->type, D);

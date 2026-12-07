@@ -80,17 +80,19 @@ llama_memory_recurrent::llama_memory_recurrent(
     spv_l.resize(n_layer);
     spgb_l.resize(n_layer);
 
+    // These architectures use build_mamba2_layer for their recurrent layers.
+    const bool supports_f16 = model.arch == LLM_ARCH_MAMBA2  || model.arch == LLM_ARCH_FALCON_H1 ||
+                              model.arch == LLM_ARCH_METIS16 || model.arch == LLM_ARCH_GRANITE_HYBRID ||
+                              model.arch == LLM_ARCH_NEMOTRON_H || model.arch == LLM_ARCH_NEMOTRON_H_MOE;
+
     for (int i = 0; i < n_layer; i++) {
         if (filter && !filter(i)) {
             LLAMA_LOG_DEBUG("%s: layer %3d: skipped\n", __func__, i);
             continue;
         }
 
-        const auto & layer = model.layers[i];
-        if (type_s != GGML_TYPE_F32 &&
-                (hparams.ssm_n_group == 0 || !layer.ssm_in || !layer.ssm_d || !layer.ssm_a ||
-                 layer.ssm_a->ne[0] != 1 || layer.ssm_a->ne[1] != hparams.ssm_dt_rank)) {
-            throw std::runtime_error("FP16 SSM cache requires Mamba-2 recurrent layers");
+        if (type_s == GGML_TYPE_F16 && !supports_f16) {
+            throw std::runtime_error(std::string("FP16 SSM cache is not implemented for architecture '") + llm_arch_name(model.arch) + "'");
         }
 
         const char * dev_name = "CPU";
