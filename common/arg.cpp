@@ -742,7 +742,8 @@ void common_models_handler_apply(common_models_handler & handler, common_params 
 
 // apply config files (if present), a later file overrides an earlier one:
 // 1. system-wide: /etc/llama.cpp/config.ini (%PROGRAMDATA%\llama.cpp\config.ini on windows)
-// 2. user-level: ${XDG_CONFIG_HOME:-~/.config}/llama.cpp/config.ini (%APPDATA%\llama.cpp\config.ini on windows)
+// 2. user-level: ${XDG_CONFIG_HOME:-~/.config}/llama/config.ini (%APPDATA%\llama\config.ini on windows),
+//    read after the one in the former user-level folder, llama.cpp, so it wins where both set a key
 static void common_params_apply_system_config(common_params & params, llama_example ex) {
     std::vector<std::filesystem::path> paths;
 
@@ -756,7 +757,9 @@ static void common_params_apply_system_config(common_params & params, llama_exam
 #endif
 
     try {
-        paths.push_back(fs_get_config_directory() / "config.ini");
+        const std::filesystem::path config_directory = fs_get_config_directory();
+        paths.push_back(config_directory.parent_path() / "llama.cpp" / "config.ini");
+        paths.push_back(config_directory / "config.ini");
     } catch (const std::exception & e) {
         LOG_DBG("cannot read user-level config file, skipping: %s\n", e.what());
     }
