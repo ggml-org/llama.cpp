@@ -151,6 +151,7 @@
 									aria-label={field.label}
 									class="min-h-32 resize-none rounded-none border-0! bg-transparent! px-4 py-3 text-body shadow-none! focus-visible:ring-0 dark:bg-transparent!"
 									name={field.key}
+									onblur={handleTextChange}
 									onchange={handleTextChange}
 									placeholder={field.placeholder ?? ''}
 									value={valueOf(field.key)}
@@ -205,6 +206,7 @@
 									autocomplete={field.isPrivate ? 'new-password' : 'off'}
 									class="min-h-12 w-full border-0 bg-transparent px-4 text-body shadow-none outline-none placeholder:text-muted-foreground focus:ring-0"
 									name={field.key}
+									onblur={handleTextChange}
 									onchange={handleTextChange}
 									placeholder={field.placeholder ?? ''}
 									type={field.isPrivate ? 'password' : 'text'}
@@ -321,6 +323,7 @@
 			]}
 			inputmode="decimal"
 			name={field.key}
+			onblur={handleTextChange}
 			onchange={handleTextChange}
 			placeholder={serverDefault != null
 				? String(normalizeFloatingPoint(serverDefault))

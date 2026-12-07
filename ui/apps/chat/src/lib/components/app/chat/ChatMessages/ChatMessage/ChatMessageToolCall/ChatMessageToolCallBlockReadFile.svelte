@@ -3,8 +3,8 @@
 	import ToolCallBlock from './ToolCallBlock.svelte';
 	import ToolCallTitle from './ToolCallTitle.svelte';
 	import { SyntaxHighlightedCode } from '#lib/components/app/index.ts';
-	import { CODE_BLOCK, MAX_HEIGHT_CODE_BLOCK, SETTINGS_KEYS } from '#lib/constants/index.ts';
-	import { settingsStore } from '#lib/stores/index.ts';
+	import { CODE_BLOCK, MAX_HEIGHT_CODE_BLOCK } from '#lib/constants/index.ts';
+	import { useFullHeightBlocks } from '#lib/hooks/use-full-height-blocks.svelte.ts';
 	import type { AgenticSection } from '#lib/types/index.ts';
 
 	interface Props {
@@ -16,9 +16,7 @@
 
 	let { isStreaming, onToggle, open, section }: Props = $props();
 
-	const fullHeightBlocks = $derived(
-		Boolean(settingsStore.config[SETTINGS_KEYS.FULL_HEIGHT_BLOCKS])
-	);
+	const { fullHeightBlocks } = useFullHeightBlocks();
 
 	const readFileMeta = $derived(parseReadFileMeta(section));
 </script>

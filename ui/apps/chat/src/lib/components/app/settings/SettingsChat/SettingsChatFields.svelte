@@ -38,7 +38,9 @@
 	let currentModelParams = $derived(fieldDefaults.serverDefaults);
 
 	// typed text is handed on once the field is left; a value that was not taken (not a number,
-	// invalid JSON) or was adjusted gives way to the committed one
+	// invalid JSON) or was adjusted gives way to the committed one. Leaving the field fires both
+	// change and blur, and closing the dialog while the field holds focus fires blur alone, so
+	// both hand the text on
 	function handleTextChange(
 		event: Event & { currentTarget: HTMLInputElement | HTMLTextAreaElement }
 	) {
@@ -49,13 +51,17 @@
 		void tick().then(() => (input.value = String(localConfig[key] ?? '')));
 	}
 
+	// the Revert button's room inside a field, and the reset-to-default's shift beside it
+	const REVERT_ROOM_CLASS = 'pr-24';
+	const RESET_BESIDE_REVERT_CLASS = 'right-24';
+
 	// the Revert button sits inside a field's right end, so the field keeps room for it
 	function revertActive(field: SettingsFieldConfig): boolean {
 		return settingsReverts.entry(field.key) !== undefined;
 	}
 
 	function rightPaddingClass(field: SettingsFieldConfig, isCustomRealTime: boolean): string {
-		if (revertActive(field)) return 'pr-24';
+		if (revertActive(field)) return REVERT_ROOM_CLASS;
 
 		return isCustomRealTime ? 'pr-8' : '';
 	}
@@ -100,6 +106,7 @@
 							: {}}
 						class="w-full {rightPaddingClass(field, isCustomRealTime)}"
 						name={field.key}
+						onblur={handleTextChange}
 						onchange={handleTextChange}
 						placeholder={currentModelParams[field.key] != null
 							? `Default: ${normalizeFloatingPoint(currentModelParams[field.key])}`
@@ -111,7 +118,7 @@
 						<button
 							aria-label="Reset to default"
 							class="absolute top-1/2 {revertActive(field)
-								? 'right-24'
+								? RESET_BESIDE_REVERT_CLASS
 								: 'right-2'} inline-flex size-5 -translate-y-1/2 items-center justify-center rounded transition-colors hover:bg-muted"
 							onclick={() => {
 								settingsStore.resetParameterToServerDefault(field.key);
@@ -154,6 +161,7 @@
 					class="min-h-40 w-full md:max-w-3xl"
 					id={field.key}
 					name={field.key}
+					onblur={handleTextChange}
 					onchange={handleTextChange}
 					placeholder={field.placeholder ?? ''}
 					value={String(localConfig[field.key] ?? '')}

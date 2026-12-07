@@ -21,11 +21,7 @@
 	// a SvelteMap tracks a key's get even while it holds nothing, so the button appears the
 	// moment its key is committed, without the field being drawn again
 	let entry = $derived(settingsReverts.entry(fieldKey));
-	let seconds = $derived.by(() => {
-		if (!entry) return 0;
-
-		return Math.max(0, Math.ceil((entry.deadline - settingsReverts.now()) / 1000));
-	});
+	let seconds = $derived(settingsReverts.secondsLeft(fieldKey));
 
 	function revert(): void {
 		if (!entry) return;

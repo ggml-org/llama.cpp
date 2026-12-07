@@ -32,14 +32,12 @@
 		settingsAdvancedSections
 	} from '#lib/constants/index.ts';
 	import { SettingsFieldType } from '#lib/enums/settings.enums.ts';
-	import { ColorMode } from '#lib/enums/ui.enums.ts';
 	import { useSettingsForm } from '#lib/hooks/use-settings-form.svelte.ts';
 	import { agenticMode } from '#lib/stores/agentic-mode.svelte.ts';
 	import { deviceStore, modelsStore, serverStore, settingsStore } from '#lib/stores/index.ts';
 	import { settingsReverts } from '#lib/stores/settings-reverts.svelte.ts';
 	import type { SettingsSection, SettingsSectionTitle } from '#lib/types/index.ts';
 	import { isSettingShownOn, revealSetting } from '#lib/utils/index.ts';
-	import { setMode } from 'mode-watcher';
 	import { type Snippet, tick, untrack } from 'svelte';
 	import { fade } from 'svelte/transition';
 	import { toast } from 'svelte-sonner';
@@ -120,7 +118,8 @@
 	// a menu of one section is no menu: General alone needs no tabs beside it
 	const showMenu = $derived(menuSections.length > 1);
 
-	// the dialog widens for the menu, so it hears when the menu comes and goes
+	// the dialog widens for the menu, so it hears when the menu comes and goes: the menu's
+	// shape is the registry's, which the dialog cannot cheaply recompute for itself
 	$effect(() => {
 		onMenuVisibilityChange?.(showMenu);
 	});
@@ -154,8 +153,8 @@
 	// a search shows the settings it finds in place of a section, ready to change there
 
 	/**
-	 * Lists the advanced sections for this visit, to open one asked for: the saved switch is left
-	 * as it is, and the form does not count it as a change to save.
+	 * Lists the advanced sections in the menu, so a section asked for can open: the switch turns
+	 * on and stays on - the record() skips it, the form's own door, not a change to offer back.
 	 */
 	function revealAdvanced() {
 		settingsStore.updateConfig(SETTINGS_KEYS.SHOW_ADVANCED_SETTINGS, true);
@@ -240,7 +239,6 @@
 
 		settingsStore.updateTheme(newTheme);
 		settingsReverts.record(SETTINGS_KEYS.THEME, previous);
-		setMode(newTheme as ColorMode);
 	}
 
 	// every field commits as it is changed, checked and adjusted as the old Save did it; the field

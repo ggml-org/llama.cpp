@@ -70,9 +70,7 @@ export const SETTINGS_SHEET_TEXT = {
 	SAVED_NOTE: 'Settings are saved in this browser.',
 	SHOW_SYSTEM_MESSAGE: 'Show in conversations',
 	SYSTEM_MESSAGE: SYSTEM_MESSAGE_PLACEHOLDER,
-	TITLE: 'Settings',
-	TOOL: 'Tool',
-	TOOLS: 'Tools'
+	TITLE: 'Settings'
 } as const;
 
 /** The first page's theme tiles, in the order they are shown. */

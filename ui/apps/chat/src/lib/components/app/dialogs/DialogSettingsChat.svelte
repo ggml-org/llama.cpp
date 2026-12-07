@@ -18,6 +18,8 @@
 	// the menu rides the advanced switch, and the dialog widens for it
 	let showMenu = $state(settingsStore.config[SETTINGS_KEYS.SHOW_ADVANCED_SETTINGS] === true);
 
+	const TITLE = 'Settings';
+
 	function handleOpenChange(value: boolean) {
 		open = value;
 		onOpenChange?.(value);
@@ -40,7 +42,7 @@
 		     title is not here but at the top of the scrolling content, so it travels with it -->
 		<Dialog.Header class="md:p-0 p-4" showCloseButton={false}>
 			{#if showMenu}
-				<Dialog.Title>Settings</Dialog.Title>
+				<Dialog.Title>{TITLE}</Dialog.Title>
 			{/if}
 
 			<!-- the body is flush with the dialog, so the corner close needs its own inset -->
@@ -60,7 +62,7 @@
 			onSectionChange={() => {}}
 		>
 			{#snippet title()}
-				<Dialog.Title>Settings</Dialog.Title>
+				<Dialog.Title>{TITLE}</Dialog.Title>
 			{/snippet}
 		</SettingsChat>
 	</Dialog.Content>

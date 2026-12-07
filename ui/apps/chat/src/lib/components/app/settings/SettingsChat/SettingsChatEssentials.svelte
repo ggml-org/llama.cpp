@@ -1,8 +1,9 @@
 <!--
 	The few settings most people change, as rows: a choice as a toggle group and a switch at the
-	row's end, a text under its label. The dialog's Save applies them, as every other field's.
+	row's end, a text under its label. Changes apply as they are made, as every other field's.
 -->
 <script lang="ts">
+	import SettingsFieldRevert from './SettingsFieldRevert.svelte';
 	import { Label } from '@ggml-org/llama-ui/ui/label';
 	import { Switch } from '@ggml-org/llama-ui/ui/switch';
 	import { Textarea } from '@ggml-org/llama-ui/ui/textarea';
@@ -37,23 +38,27 @@
 			<div class="flex items-center justify-between gap-6">
 				<Label class="text-label" for={field.key}>{field.label}</Label>
 
-				<ToggleGroup.Root
-					class="w-fit"
-					id={field.key}
-					onValueChange={(value) => handleChoice(field.key, value)}
-					type="single"
-					value={String(localConfig[field.key] ?? '')}
-				>
-					{#each field.options ?? [] as option (option.value)}
-						<ToggleGroup.Item aria-label={option.label} title={option.label} value={option.value}>
-							{#if option.icon}
-								<option.icon class={ICON_CLASS_DEFAULT} />
-							{:else}
-								{option.label}
-							{/if}
-						</ToggleGroup.Item>
-					{/each}
-				</ToggleGroup.Root>
+				<div class="flex items-center gap-2">
+					<SettingsFieldRevert fieldKey={field.key} />
+
+					<ToggleGroup.Root
+						class="w-fit"
+						id={field.key}
+						onValueChange={(value) => handleChoice(field.key, value)}
+						type="single"
+						value={String(localConfig[field.key] ?? '')}
+					>
+						{#each field.options ?? [] as option (option.value)}
+							<ToggleGroup.Item aria-label={option.label} title={option.label} value={option.value}>
+								{#if option.icon}
+									<option.icon class={ICON_CLASS_DEFAULT} />
+								{:else}
+									{option.label}
+								{/if}
+							</ToggleGroup.Item>
+						{/each}
+					</ToggleGroup.Root>
+				</div>
 			</div>
 		{:else if field.type === SettingsFieldType.CHECKBOX}
 			<div class="flex items-center justify-between gap-12">

@@ -9,7 +9,9 @@ import { SETTINGS_KEYS } from '#lib/constants/index.ts';
 import { SvelteMap } from 'svelte/reactivity';
 
 /** How long a field offers its Revert button after its first commit. */
-export const SETTINGS_REVERT_WINDOW_MS = 10_000;
+const SETTINGS_REVERT_WINDOW_MS = 10_000;
+/** How often the offers count down. */
+const REVERT_TICK_MS = 1000;
 
 export interface SettingsRevertEntry {
 	/** The value the key held before the window's first commit. */
@@ -54,7 +56,7 @@ class SettingsRevertsStore {
 
 		this.#entries.set(key, { deadline: Date.now() + SETTINGS_REVERT_WINDOW_MS, previous });
 
-		if (!this.#ticker) this.#ticker = setInterval(() => this.#tick(), 1000);
+		if (!this.#ticker) this.#ticker = setInterval(() => this.#tick(), REVERT_TICK_MS);
 	}
 
 	/** Whole seconds left on a key's offer, counting down. */

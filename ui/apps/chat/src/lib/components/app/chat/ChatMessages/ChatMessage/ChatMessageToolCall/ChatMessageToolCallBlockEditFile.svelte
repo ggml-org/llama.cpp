@@ -8,13 +8,10 @@
 	import ToolCallTitle from './ToolCallTitle.svelte';
 	import { XCircle } from '@lucide/svelte';
 	import { SyntaxHighlightedCode } from '#lib/components/app/index.ts';
-	import {
-		MAX_HEIGHT_CODE_BLOCK,
-		RESULT_STAT_SEPARATOR,
-		SETTINGS_KEYS
-	} from '#lib/constants/index.ts';
+	import { MAX_HEIGHT_CODE_BLOCK, RESULT_STAT_SEPARATOR } from '#lib/constants/index.ts';
 	import { AgenticSectionType, FileTypeText } from '#lib/enums/index.ts';
-	import { settingsStore, toolsStore } from '#lib/stores/index.ts';
+	import { useFullHeightBlocks } from '#lib/hooks/use-full-height-blocks.svelte.ts';
+	import { toolsStore } from '#lib/stores/index.ts';
 	import type { AgenticSection } from '#lib/types/index.ts';
 	import {
 		abbreviateHome,
@@ -32,9 +29,7 @@
 
 	let { isStreaming, onToggle, open, section }: Props = $props();
 
-	const fullHeightBlocks = $derived(
-		Boolean(settingsStore.config[SETTINGS_KEYS.FULL_HEIGHT_BLOCKS])
-	);
+	const { fullHeightBlocks } = useFullHeightBlocks();
 
 	const editFileMeta = $derived(parseEditFileTitleMeta(section));
 	// body-only: the full meta parses the embedded edit strings, and these two
