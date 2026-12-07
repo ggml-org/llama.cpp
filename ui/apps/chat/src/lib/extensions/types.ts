@@ -4,6 +4,7 @@
  * same contract.
  */
 
+import type { SettingsAction } from './points/settings';
 import type { FlowHook, ToolProvider } from './points/tools';
 
 /** An extension the app is composed with, before its code is loaded. */
@@ -32,6 +33,8 @@ export interface ExtensionContext {
 export interface ExtensionPoints {
 	/** Runs around every agentic flow. */
 	flow: FlowHook;
+	/** What the extension manages from Settings, as pages of the MCP section. */
+	settingsActions: SettingsAction;
 	/** Tools the model can call, listed and run by the extension. */
 	tools: ToolProvider;
 }

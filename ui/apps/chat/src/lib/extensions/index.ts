@@ -7,6 +7,7 @@ export type {
 	ToolProviderEmptyHint,
 	ToolProviderEntry
 } from './points/tools';
+export type { SettingsAction } from './points/settings';
 export { ExtensionRegistry, extensions } from './registry.svelte';
 export type {
 	Extension,
