@@ -37,7 +37,7 @@
 
 {#each fields as field (field.key)}
 	{#if !field.dependsOn || Boolean(localConfig[field.dependsOn])}
-		<div class={field.dependsOn ? 'space-y-2 pl-6' : 'space-y-2'}>
+		<div class="space-y-2">
 			{#if field.type === SettingsFieldType.INPUT}
 				{@const currentValue = String(localConfig[field.key] ?? '')}
 				{@const isCustomRealTime = fieldDefaults.isCustom(field)}
