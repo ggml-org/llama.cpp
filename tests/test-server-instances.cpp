@@ -1,16 +1,23 @@
-// Two llama-server instances in one process, and stopping one must not stop the other (engine#3948 phase 1).
+// Two llama-server instances in one process, and stopping one must not stop the other (engine#3848 phase 1).
 //
 // The engine runs GGUF in-process and runs more than one backend at a time (main + embedding/rerank), so the
 // per-instance stop path is the thing under test, not the serving:
 //
 //   1. two instances, both answer /health
 //   2. llama_server_stop(&first) -> the first stops, the SECOND KEEPS ANSWERING
-//   3. stop is idempotent (a second call after the thread has returned is a no-op, not a crash)
-//   4. a stop requested BEFORE the instance registered its stop path is honoured, not lost: the instance
-//      exits instead of running forever
+//   3. a second stop of the stopped instance is a no-op, and the survivor is still serving afterwards
+//   4. a stop requested BEFORE the instance registered its stop path is honoured, not lost
+//   5. four threads stopping one instance at once, while it is exiting on its own: the stop path runs with the
+//      handle's mutex held, so the instance cannot clear and destroy the frame the stop function is captured in
+//      while that call is in flight
 //
-// No model is loaded: a server given no model is a router (server_role_detect), which still owns an HTTP
-// listener, a session manager and a stop path -- exactly the machinery a handle has to control.
+// Coverage note: both instances here are modelless, so both take the ROUTER path. server_run_instance's own
+// handle_register() is not exercised by this row -- covering it needs a loadable model fixture, which belongs
+// with the engine-side test that already has models.
+//
+// A failing row must print FAIL, not abort: join() detaches a thread that will not finish, and the caller keeps
+// the instance alive (release()) so a detached thread never touches a destroyed object. Without that, a broken
+// stop path ends the process in std::terminate with no rows printed at all.
 
 #include "server-handle.h"
 
@@ -31,6 +38,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <string>
 #include <thread>
 #include <vector>
@@ -44,8 +52,8 @@ static void check(const char * what, bool ok) {
     }
 }
 
-// A port the kernel handed out and that nobody holds any more. Two of these are taken in one go; if another
-// process grabs one in between, the instance fails to bind and the caller retries with a fresh pair.
+// A port the kernel handed out and that nobody holds any more. If another process grabs one in between, the
+// instance fails to bind and the caller retries with a fresh pair.
 static int free_port() {
     int fd = ::socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) {
@@ -131,8 +139,16 @@ struct instance {
     std::thread          thread;
     std::atomic<int>     rc{-1};
 
+    ~instance() {
+        // a thread that never finished was detached by join(); this is belt and braces, because a joinable
+        // std::thread reaching its destructor would end the process with no rows printed
+        if (thread.joinable()) {
+            thread.detach();
+        }
+    }
+
     void start(int port) {
-        params.port      = port;
+        params.port                = port;
         params.cpuparams.n_threads = 2;
         thread = std::thread([this] {
             rc.store(llama_server_run_with_handle(params, g_argc, g_argv.data(), &handle));
@@ -154,6 +170,9 @@ struct instance {
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(20));
         }
+        if (thread.joinable()) {
+            thread.detach();   // the test is failing: report the row instead of aborting
+        }
         return false;
     }
 };
@@ -167,31 +186,40 @@ static void test_two_instances() {
             continue;
         }
 
-        instance a, b;
-        a.start(p1);
+        auto a = std::make_unique<instance>();
+        auto b = std::make_unique<instance>();
+        a->start(p1);
         if (!wait_up(p1, 30)) {
-            a.stop(); a.join();
+            a->stop(); a->join();
             continue;  // a lost bind race; try another pair
         }
-        b.start(p2);
+        b->start(p2);
         if (!wait_up(p2, 30)) {
-            a.stop(); a.join(); b.stop(); b.join();
+            a->stop(); a->join(); b->stop(); b->join();
             continue;
         }
 
         check("two instances serve at once (both /health)", health_ok(p1) && health_ok(p2));
 
-        a.stop();
-        check("stopping the first instance returns its thread", a.join());
+        a->stop();
+        const bool a_out = a->join();
+        check("stopping the first instance returns its thread", a_out);
+        if (!a_out) {
+            a.release();   // detached thread: its object must outlive it
+        }
         check("the first instance is closed", wait_down(p1, 30));
         check("the SECOND instance is still serving", health_ok(p2));
 
-        // idempotent: a second stop after the instance has returned must be a no-op
-        a.stop();
-        check("a second stop of a finished instance is a no-op", true);
+        // a second stop must be a no-op: not a crash, and not a stop of somebody else
+        a->stop();
+        check("a second stop of a stopped instance leaves the survivor serving", health_ok(p2));
 
-        b.stop();
-        check("stopping the second instance returns its thread", b.join());
+        b->stop();
+        const bool b_out = b->join();
+        check("stopping the second instance returns its thread", b_out);
+        if (!b_out) {
+            b.release();
+        }
         check("the second instance is closed", wait_down(p2, 30));
         return;
     }
@@ -205,13 +233,58 @@ static void test_stop_before_ready() {
         check("stop before ready is honoured", false);
         return;
     }
-    instance a;
+    auto a = std::make_unique<instance>();
+    a->params.port                = p;
+    a->params.cpuparams.n_threads = 2;
     // request the stop BEFORE the thread starts: nothing is registered yet, and the request must survive
-    a.params.port      = p;
-    a.params.cpuparams.n_threads = 2;
-    llama_server_stop(&a.handle);
-    a.thread = std::thread([&a] { a.rc.store(llama_server_run_with_handle(a.params, g_argc, g_argv.data(), &a.handle)); });
-    check("stop before ready is honoured: the instance exits instead of serving forever", a.join(60));
+    llama_server_stop(&a->handle);
+    a->thread = std::thread([&a] {
+        a->rc.store(llama_server_run_with_handle(a->params, g_argc, g_argv.data(), &a->handle));
+    });
+    const bool out = a->join(60);
+    check("stop before ready is honoured: the instance exits instead of serving forever", out);
+    if (!out) {
+        a.release();
+    }
+}
+
+// 5: four threads stopping one instance at once, repeatedly. The window this guards is the one a copied stop
+// function could fall through: the instance clearing its registration and destroying its captured frame
+// between the moment a stopper takes the function and the moment it calls it.
+static void test_concurrent_stop_race() {
+    const int rounds = 40;
+    int bad = 0;
+    for (int i = 0; i < rounds; ++i) {
+        const int p = free_port();
+        if (p <= 0) {
+            continue;
+        }
+        auto a = std::make_unique<instance>();
+        a->start(p);
+        if (!wait_up(p, 30)) {
+            a->stop(); a->join();
+            continue;
+        }
+
+        std::vector<std::thread> stoppers;
+        for (int t = 0; t < 4; ++t) {
+            stoppers.emplace_back([&a] { llama_server_stop(&a->handle); });
+        }
+        for (auto & t : stoppers) {
+            t.join();
+        }
+
+        const bool out = a->join(60);
+        if (!out) {
+            a.release();
+            bad++;
+            continue;
+        }
+        if (!wait_down(p, 30)) {
+            bad++;
+        }
+    }
+    check("four threads stopping one instance at once stopped it every round (40 rounds)", bad == 0);
 }
 
 int main(int /*argc*/, char ** /*argv*/) {
@@ -221,6 +294,7 @@ int main(int /*argc*/, char ** /*argv*/) {
 
     test_two_instances();
     test_stop_before_ready();
+    test_concurrent_stop_race();
 
     server_stream_session_manager_stop();
     llama_backend_free();

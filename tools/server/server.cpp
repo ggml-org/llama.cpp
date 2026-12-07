@@ -41,17 +41,23 @@ void llama_server_stop(llama_server_handle * handle) {
     if (!handle) {
         return;
     }
-    std::function<void()> fn;
-    {
-        std::lock_guard<std::mutex> lock(handle->m);
-        handle->stop_requested = true;
-        if (handle->stop_invoked || !handle->stop) {
-            return;  // already stopped, or not registered yet: the registration will see stop_requested
-        }
-        handle->stop_invoked = true;
-        fn = handle->stop;
+    // The stop path is called with handle->m held, on purpose. It is a lambda that captures the instance's
+    // frame by reference (ctx_http, mcp_mgr, models_routes), and handle_clear() -- run by the instance on its
+    // way out -- takes this same mutex. Holding it across the call is what makes the two exclusions: the
+    // instance cannot finish clearing (and its captured locals cannot be destroyed) while the stop is running,
+    // so there is no window in which a copied stop function outlives the objects it calls into.
+    //
+    // The invariant this relies on: a registered stop path must not call llama_server_stop() or
+    // handle_clear() for the same handle. Ours does not -- it stops an HTTP listener and a session manager --
+    // and a second thread calling stop() meanwhile simply waits here, which is also what makes stop idempotent
+    // under concurrency.
+    std::lock_guard<std::mutex> lock(handle->m);
+    handle->stop_requested = true;
+    if (handle->stop_invoked || !handle->stop) {
+        return;  // already stopped, or not registered yet: the registration will see stop_requested
     }
-    fn();
+    handle->stop_invoked = true;
+    handle->stop();
 }
 
 // Called by the instance once it can stop itself (its HTTP server is up). If a stop was requested before this

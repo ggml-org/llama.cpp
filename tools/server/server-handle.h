@@ -34,4 +34,12 @@ int llama_server_run_with_handle(common_params & params, int argc, char ** argv,
 // Stops the instance that owns `handle`. Safe from any thread, idempotent, and legal before the instance has
 // registered its stop path: the request is remembered and honoured as soon as it registers, so stopping a
 // server that is still starting is deterministic instead of a race that silently does nothing.
+//
+// What it does NOT do: interrupt a model load. Registration happens once the instance is listening (router)
+// or has loaded its model (instance), so a stop requested during a long load is recorded and honoured when the
+// load finishes, exactly as the caller would get by closing the server's stdin. That differs from killing a
+// child process, which returns immediately; a caller that needs a hard deadline must impose it on its side.
+//
+// A registered stop path runs with the handle's mutex held, so the instance cannot be torn down underneath it.
+// A stop path must therefore not call llama_server_stop() or clear the handle it belongs to.
 void llama_server_stop(llama_server_handle * handle);
