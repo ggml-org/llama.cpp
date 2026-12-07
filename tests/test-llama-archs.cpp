@@ -6,7 +6,7 @@
 #include "ggml-cpp.h"
 #include "llama.h"
 #include "llama-cpp.h"
-#include "../src/llama-ext.h"
+#include "llama-ext.h"
 #include "models/models.h"
 
 #include <algorithm>
