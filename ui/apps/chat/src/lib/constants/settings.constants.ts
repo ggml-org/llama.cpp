@@ -36,8 +36,6 @@ import type {
 
 /** Settings sections — slug is the routing identity, title is the display label. */
 export const SETTINGS_SECTIONS = {
-	// the plain chat's way into every other setting; no registry section of its own
-	ADVANCED: { slug: 'advanced', title: 'Advanced' },
 	AGENTIC: { slug: 'agentic', title: 'Agent' },
 	COMPOSER: { slug: 'composer', title: 'Composer' },
 	DEVELOPER: { slug: 'developer', title: 'Developer' },
@@ -54,7 +52,6 @@ export const SETTINGS_SECTIONS = {
 } as const;
 
 export const SETTINGS_SECTION_SLUGS = {
-	ADVANCED: SETTINGS_SECTIONS.ADVANCED.slug,
 	AGENTIC: SETTINGS_SECTIONS.AGENTIC.slug,
 	COMPOSER: SETTINGS_SECTIONS.COMPOSER.slug,
 	DEVELOPER: SETTINGS_SECTIONS.DEVELOPER.slug,
@@ -70,7 +67,6 @@ export const SETTINGS_SECTION_SLUGS = {
 } as const;
 
 export const SETTINGS_SECTION_TITLES = {
-	ADVANCED: SETTINGS_SECTIONS.ADVANCED.title,
 	AGENTIC: SETTINGS_SECTIONS.AGENTIC.title,
 	COMPOSER: SETTINGS_SECTIONS.COMPOSER.title,
 	DEVELOPER: SETTINGS_SECTIONS.DEVELOPER.title,
@@ -264,6 +260,14 @@ export const SETTINGS_REGISTRY: SettingsSectionEntry[] = [
 				key: SETTINGS_KEYS.MAX_IMAGE_RESOLUTION,
 				label: 'Maximum image resolution (megapixels)',
 				type: SettingsFieldType.INPUT
+			},
+			{
+				defaultValue: false,
+				help: 'List the advanced settings — Composer, Messages, Models, Sampling & Penalties, Tools, Agent, Voice and Developer — beside the main sections in the menu.',
+				isEssential: true,
+				key: SETTINGS_KEYS.SHOW_ADVANCED_SETTINGS,
+				label: 'Show advanced settings',
+				type: SettingsFieldType.CHECKBOX
 			}
 		],
 		slug: SETTINGS_SECTION_SLUGS.GENERAL,
@@ -979,9 +983,16 @@ export const SETTINGS_FEATURE_FIELDS: SettingsFieldConfig[] = FIRST_LEVEL_FIELDS
 	FEATURE_KEYS.includes(field.key)
 );
 
+/** The switch that lists the advanced sections in the menu, among the feature switches in General. */
+export const SETTINGS_ADVANCED_SWITCH_FIELDS: SettingsFieldConfig[] = FIRST_LEVEL_FIELDS.filter(
+	(field) => field.key === SETTINGS_KEYS.SHOW_ADVANCED_SETTINGS
+);
+
 /** The few settings most people change, from every section, as General lists them. */
 export const SETTINGS_ESSENTIAL_FIELDS: SettingsFieldConfig[] = FIRST_LEVEL_FIELDS.filter(
-	(field) => !FEATURE_KEYS.includes(field.key)
+	(field) =>
+		!FEATURE_KEYS.includes(field.key) &&
+		!SETTINGS_ADVANCED_SWITCH_FIELDS.some((switchField) => switchField.key === field.key)
 ).sort((a, b) => ESSENTIAL_TYPE_ORDER.indexOf(a.type) - ESSENTIAL_TYPE_ORDER.indexOf(b.type));
 
 /**

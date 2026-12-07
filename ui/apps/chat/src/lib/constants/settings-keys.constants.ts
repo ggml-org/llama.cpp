@@ -56,6 +56,7 @@ export const SETTINGS_KEYS = {
 	REPEAT_PENALTY: 'repeat_penalty',
 	SAMPLERS: 'samplers',
 	SEND_ON_ENTER: 'sendOnEnter',
+	SHOW_ADVANCED_SETTINGS: 'showAdvancedSettings',
 	SHOW_AGENTIC_TURN_STATS: 'showAgenticTurnStats',
 	SHOW_ALL_MODEL_BADGES_IN_SELECTOR: 'showAllModelBadgesInSelector',
 	SHOW_BUILD_VERSION: 'showBuildVersion',

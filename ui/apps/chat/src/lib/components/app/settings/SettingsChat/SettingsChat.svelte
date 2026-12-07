@@ -1,6 +1,6 @@
 <script lang="ts">
 	import { Button } from '@ggml-org/llama-ui/ui/button';
-	import { ChevronLeft, ChevronRight, RefreshCw, SlidersHorizontal } from '@lucide/svelte';
+	import { ChevronRight, RefreshCw } from '@lucide/svelte';
 	import { SearchInput } from '#lib/components/app/index.ts';
 	import {
 		SettingsChatDesktopSidebar,
@@ -22,6 +22,7 @@
 		ICON_CLASS_SM,
 		NUMERIC_FIELDS,
 		POSITIVE_INTEGER_FIELDS,
+		SETTINGS_ADVANCED_SWITCH_FIELDS,
 		SETTINGS_API_KEY_FIELDS,
 		SETTINGS_CHAT_SECTIONS,
 		SETTINGS_ESSENTIAL_FIELDS,
@@ -51,24 +52,11 @@
 	import { fade } from 'svelte/transition';
 
 	const TEXT = {
-		BACK: 'Back to settings',
 		FEATURES: 'Features',
 		SYSTEM_MESSAGE: 'System message'
 	} as const;
 
-	/** The plain chat's two levels: its short menu, and the advanced settings one step in. */
-	const SettingsLevel = { ADVANCED: 'advanced', MAIN: 'main' } as const;
-
-	type SettingsLevel = (typeof SettingsLevel)[keyof typeof SettingsLevel];
-
 	const FADE_MS = 150;
-
-	/** The plain chat's menu entry that opens the advanced settings. */
-	const ADVANCED_ENTRY: SettingsSection = {
-		icon: SlidersHorizontal,
-		slug: SETTINGS_SECTION_SLUGS.ADVANCED,
-		title: SETTINGS_SECTION_TITLES.ADVANCED
-	};
 
 	interface Props {
 		initialSection?: string;
@@ -82,15 +70,7 @@
 
 	let { initialKey, initialSection, mobileHeaderClass, onClose, onSectionChange }: Props = $props();
 
-	let level = $state<SettingsLevel>(SettingsLevel.MAIN);
 	let contentEl = $state<HTMLDivElement>();
-
-	function showLevel(next: SettingsLevel) {
-		level = next;
-		// each level opens on its first section
-		activeSlug = undefined;
-		void tick().then(scrollToTop);
-	}
 
 	// a section starts at its top, whether the dialog, the drawer or the page scrolls
 	function scrollToTop() {
@@ -115,6 +95,8 @@
 
 	// the MCP servers show while Enable MCP is on, for a plain chat too
 	const mcpEnabled = $derived(localConfig[SETTINGS_KEYS.ENABLE_MCP] !== false);
+	// the advanced sections list in the menu while the switch in General is on
+	const showAdvanced = $derived(localConfig[SETTINGS_KEYS.SHOW_ADVANCED_SETTINGS] === true);
 	const showMcpServers = $derived(
 		settingsChatSections(agenticMode.enabled, mcpEnabled, false).some(
 			(section) => section.slug === SETTINGS_SECTION_SLUGS.EXTENSIONS
@@ -132,34 +114,29 @@
 		}))
 	);
 
-	// one short menu for a plain chat and an agent alike: the basics, then Advanced, with the
-	// topics one level in
-	const simpleSections = $derived<SettingsSection[]>([
+	// one menu for a plain chat and an agent alike: the basics, then the advanced topics below
+	// them while the switch in General is on
+	const menuSections = $derived<SettingsSection[]>([
 		...registrySections(SETTINGS_SECTION_SLUGS.GENERAL),
 		...(showMcpServers ? registrySections(SETTINGS_SECTION_SLUGS.EXTENSIONS) : []),
 		...registrySections(SETTINGS_SECTION_SLUGS.IMPORT_EXPORT),
-		ADVANCED_ENTRY
+		...(showAdvanced ? advancedSections : [])
 	]);
-
-	// the short menu, while it is not inside the advanced settings
-	const isSimpleMenu = $derived(level === SettingsLevel.MAIN);
-
-	const isAdvancedLevel = $derived(level === SettingsLevel.ADVANCED);
-
-	const menuSections = $derived(isSimpleMenu ? simpleSections : advancedSections);
 
 	let activeSlug = $derived<string | undefined>(initialSection);
 
-	// asked for a section of the advanced settings, the menu opens one level in
+	// asked for an advanced section, the switch that lists it turns on, so the section opens
 	$effect(() => {
 		const slug = initialSection;
 
 		untrack(() => {
 			if (!slug) return;
 
-			if (simpleSections.some((section) => section.slug === slug)) return;
+			if (menuSections.some((section) => section.slug === slug)) return;
 
-			if (advancedSections.some((section) => section.slug === slug)) level = SettingsLevel.ADVANCED;
+			if (advancedSections.some((section) => section.slug === slug)) {
+				localConfig[SETTINGS_KEYS.SHOW_ADVANCED_SETTINGS] = true;
+			}
 		});
 	});
 	// the opening setting comes into view once its section is drawn
@@ -180,9 +157,11 @@
 	function openFound(slug: string, key?: string) {
 		form.searchQuery = '';
 
-		const inMain = simpleSections.some((section) => section.slug === slug);
+		// an advanced section opens by listing it in the menu
+		if (!menuSections.some((section) => section.slug === slug)) {
+			localConfig[SETTINGS_KEYS.SHOW_ADVANCED_SETTINGS] = true;
+		}
 
-		level = inMain ? SettingsLevel.MAIN : SettingsLevel.ADVANCED;
 		activeSlug = slug;
 		void tick().then(() => (key ? revealSetting(key) : scrollToTop()));
 	}
@@ -201,12 +180,6 @@
 
 	function showSection(title: SettingsSectionTitle) {
 		form.searchQuery = '';
-
-		if (isSimpleMenu && title === ADVANCED_ENTRY.title) {
-			showLevel(SettingsLevel.ADVANCED);
-
-			return;
-		}
 
 		const found = menuSections.find((section) => section.title === title);
 
@@ -229,11 +202,13 @@
 	let textFields = $derived(
 		sectionFields.filter((field) => field.type === SettingsFieldType.TEXTAREA)
 	);
-	// the feature switches, for any server: MCP works in a plain chat too
+	// the feature switches, for any server: MCP works in a plain chat too, and the switch that
+	// lists the advanced sections is on offer wherever there are any
 	let featureFields = $derived(
-		AGENTIC_ENABLED
-			? SETTINGS_FEATURE_FIELDS.filter((field) => isSettingShownOn(field, deviceStore.isMobile))
-			: []
+		[
+			...(AGENTIC_ENABLED ? SETTINGS_FEATURE_FIELDS : []),
+			...SETTINGS_ADVANCED_SWITCH_FIELDS
+		].filter((field) => isSettingShownOn(field, deviceStore.isMobile))
 	);
 
 	// inputs hand back strings for numeric fields, so compare stringified values
@@ -344,9 +319,6 @@
 <div in:fade={{ duration: FADE_MS }} class="mx-auto flex size-full flex-col">
 	<div class="flex flex-1 flex-col md:flex-row md:gap-4">
 		<SettingsChatDesktopSidebar
-			back={isAdvancedLevel
-				? { label: TEXT.BACK, onclick: () => showLevel(SettingsLevel.MAIN) }
-				: undefined}
 			isActive={(section) => !form.isSearching && section.slug === activeSection?.slug}
 			onSectionChange={showSection}
 			sections={menuSections}
@@ -359,12 +331,6 @@
 		<div class="px-4 pb-2 md:hidden">
 			{@render search()}
 		</div>
-
-		{#if isAdvancedLevel}
-			<div class="px-4 md:hidden">
-				{@render backToSettings()}
-			</div>
-		{/if}
 
 		<SettingsChatMobileHeader
 			bind:this={mobileHeader}
@@ -450,14 +416,6 @@
 			<SettingsChatFields fields={others} {localConfig} onConfigChange={handleConfigChange} />
 		{/if}
 	{/if}
-{/snippet}
-
-{#snippet backToSettings()}
-	<Button class="mb-2 justify-start" onclick={() => showLevel(SettingsLevel.MAIN)} variant="ghost">
-		<ChevronLeft class="size-icon-md" />
-
-		{TEXT.BACK}
-	</Button>
 {/snippet}
 
 {#snippet essentials(fields: SettingsFieldConfig[])}

@@ -5,6 +5,7 @@
  */
 import { AGENTIC_ENABLED } from './app.constants';
 import {
+	SETTINGS_ADVANCED_SWITCH_FIELDS,
 	SETTINGS_CHAT_SECTIONS,
 	SETTINGS_ESSENTIAL_FIELDS,
 	SETTINGS_FEATURE_FIELDS,
@@ -371,7 +372,13 @@ export function settingsSearchSections(scope: SettingsSearchScope): SettingsAdva
 			title: DISPLAY
 		},
 		{ fields: SETTINGS_ESSENTIAL_FIELDS.filter(isText), title: SYSTEM_MESSAGE },
-		{ fields: AGENTIC_ENABLED ? SETTINGS_FEATURE_FIELDS : [], title: FEATURES }
+		{
+			fields: [
+				...(AGENTIC_ENABLED ? SETTINGS_FEATURE_FIELDS : []),
+				...SETTINGS_ADVANCED_SWITCH_FIELDS
+			],
+			title: FEATURES
+		}
 	].filter((group) => group.fields.length > 0);
 	const general = SETTINGS_CHAT_SECTIONS.find(
 		(section) => section.slug === SETTINGS_SECTION_SLUGS.GENERAL
