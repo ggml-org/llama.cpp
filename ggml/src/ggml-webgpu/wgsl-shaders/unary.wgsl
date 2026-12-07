@@ -185,9 +185,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>,
     let res = ceil(src[params.offset_src + src_idx]);
 #endif
 #ifdef ROUND
+    // x - trunc(x) is exact, x + 0.5 is not for 0.49999997 or odd integers >= 2^23
     let src_f32 = f32(src[params.offset_src + src_idx]);
-    let result = select(ceil(src_f32 - 0.5), floor(src_f32 + 0.5), src_f32 >= 0.0);
-    let res = TYPE(result);
+    let t = trunc(src_f32);
+    let res = TYPE(select(t, t + sign(src_f32), abs(src_f32 - t) >= 0.5));
 #endif
 #ifdef TRUNC
     let res = trunc(src[params.offset_src + src_idx]);
