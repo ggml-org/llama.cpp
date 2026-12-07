@@ -266,9 +266,15 @@ static std::string json_ensure_ascii_preserving_format(const std::string & json_
 
 static std::string float_repr(double val);
 
-// many-to-one: keep in mark only the bits common to every string inside val; numbers and other
-// scalars carry no text. Object keys from JSON data are unmarked structure and are skipped, but a
-// key that a template built from input ({val: 1}) counts like any other string.
+// unmarked text is structure and is skipped; text with any input part counts like any other string
+static void add_input_text_mark(const string & text, uint32_t & mark, bool & has_string) {
+    if (std::any_of(text.parts.begin(), text.parts.end(), [](const string_part & p) { return p.is_input(); })) {
+        has_string = true;
+        mark &= text.common_mark();
+    }
+}
+
+// many-to-one: keep in mark only the bits common to every string inside val; numbers and other scalars carry no text
 static void common_string_mark(const value & val, uint32_t & mark, bool & has_string, int depth = 0) {
     if (is_val<value_string>(val)) {
         has_string = true;
@@ -285,11 +291,7 @@ static void common_string_mark(const value & val, uint32_t & mark, bool & has_st
     } else if (is_val<value_object>(val)) {
         for (const auto & pair : val->as_ordered_object()) {
             if (is_val<value_string>(pair.first)) {
-                const string key = pair.first->as_string();
-                if (std::any_of(key.parts.begin(), key.parts.end(), [](const string_part & p) { return p.is_input(); })) {
-                    has_string = true;
-                    mark &= key.common_mark();
-                }
+                add_input_text_mark(pair.first->as_string(), mark, has_string);
             }
             common_string_mark(pair.second, mark, has_string, depth + 1);
         }
@@ -324,6 +326,11 @@ static value tojson(const func_args & args) {
     uint32_t mark = ~0u;
     bool has_string = false;
     common_string_mark(args.get_pos(0), mark, has_string);
+    for (size_t i = 0; i < separators.size() && i < 2; ++i) {
+        if (is_val<value_string>(separators[i])) {
+            add_input_text_mark(separators[i]->as_string(), mark, has_string);
+        }
+    }
     if (has_string && mark != 0) {
         res->mark_input(mark);
     }
