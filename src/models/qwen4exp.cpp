@@ -475,8 +475,12 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
                 "the indexer cache must track the attention cache cell for cell");
     }
 
+    // when PLE rows are lazily prefetched in set_input(), defer the gather until the first PLE layer
+    // so that madvise/PrefetchVirtualMemory overlaps with the preceding layers instead of stalling op 0
+    const bool defer_ple = hparams.ple_n_heads > 0 && model.can_prefetch.count(model.per_layer_tok_embd) > 0;
+
     ggml_tensor * ple_emb = nullptr;
-    if (hparams.ple_n_heads > 0) {
+    if (hparams.ple_n_heads > 0 && !defer_ple) {
         ple_emb = build_inp_ple(mctx_hyb);
         // make sure ple_emb and build_inp_embd are in the same graph split
         ggml_build_forward_expand(gf, ple_emb);
@@ -512,6 +516,13 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
         }
 
         if (hparams.is_ple(il)) {
+            if (ple_emb == nullptr && hparams.ple_n_heads > 0) {
+                // finish the preceding layers before gathering the prefetched PLE rows
+                ggml_build_forward_expand(gf, res_hc);
+
+                ple_emb = build_inp_ple(mctx_hyb);
+                ggml_build_forward_expand(gf, ple_emb);
+            }
             res_hc = build_ple(inp->get_recr(), ple_emb, res_hc, il);
         }
 
