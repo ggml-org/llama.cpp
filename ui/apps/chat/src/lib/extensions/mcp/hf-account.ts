@@ -6,9 +6,9 @@
  * no switch to turn on. Only the Hub's own MCP endpoint ever gets the token.
  */
 
-import { bearerTokenOf } from '#lib/extensions/mcp/bearer-token.ts';
 import { errorMessage, isHuggingFaceMcpUrl } from '@ggml-org/llama-huggingface';
 import { HUGGING_FACE_ENABLED, HUGGING_FACE_MCP_SCOPE } from '#lib/constants/index.ts';
+import { bearerTokenOf } from '#lib/extensions/mcp/bearer-token.ts';
 import { huggingFace } from '#lib/stores/index.ts';
 import { toast } from 'svelte-sonner';
 

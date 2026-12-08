@@ -1,8 +1,8 @@
 <script lang="ts">
-	import { bearerTokenOf } from '#lib/extensions/mcp/bearer-token.ts';
-	import McpServerCardSignInRow from '#lib/extensions/mcp/components/McpServerCard/McpServerCardSignInRow.svelte';
 	import { Button } from '@ggml-org/llama-ui/ui/button';
 	import { KeyRound, ShieldCheck, ShieldX } from '@lucide/svelte';
+	import { bearerTokenOf } from '#lib/extensions/mcp/bearer-token.ts';
+	import McpServerCardSignInRow from '#lib/extensions/mcp/components/McpServerCard/McpServerCardSignInRow.svelte';
 	import {
 		MCP_AUTH_REJECTED_PATTERN,
 		MCP_TOKEN_TEXT as TEXT,

@@ -1,20 +1,4 @@
 <script lang="ts">
-	import {
-		MCP_SERVER_CARD_TEXT as TEXT,
-		MCP_TRANSPORT_LABELS
-	} from '#lib/extensions/mcp/constants/index.ts';
-	import { mcpStore } from '#lib/extensions/mcp/stores/index.svelte.ts';
-	import {
-		McpConnectionLogs,
-		McpServerCardDeleteDialog,
-		McpServerCardEditForm,
-		McpServerIdentity
-	} from '#lib/extensions/mcp/components/index.ts';
-	import { useMcpServerView } from '#lib/extensions/mcp/components/McpServerCard/mcp-server-view.svelte.ts';
-	import McpServerCardHuggingFace from '#lib/extensions/mcp/components/McpServerCard/McpServerCardHuggingFace.svelte';
-	import McpServerCardSignIn from '#lib/extensions/mcp/components/McpServerCard/McpServerCardSignIn.svelte';
-	import McpServerCardToken from '#lib/extensions/mcp/components/McpServerCard/McpServerCardToken.svelte';
-	import McpServerDetailsSection from '#lib/extensions/mcp/components/McpServerCard/McpServerDetailsSection.svelte';
 	import { MetadataChip, MetadataChips } from '@ggml-org/llama-ui/app/metadata';
 	import { Button } from '@ggml-org/llama-ui/ui/button';
 	import * as Collapsible from '@ggml-org/llama-ui/ui/collapsible';
@@ -29,6 +13,22 @@
 		Trash2,
 		Wrench
 	} from '@lucide/svelte';
+	import {
+		McpConnectionLogs,
+		McpServerCardDeleteDialog,
+		McpServerCardEditForm,
+		McpServerIdentity
+	} from '#lib/extensions/mcp/components/index.ts';
+	import { useMcpServerView } from '#lib/extensions/mcp/components/McpServerCard/mcp-server-view.svelte.ts';
+	import McpServerCardHuggingFace from '#lib/extensions/mcp/components/McpServerCard/McpServerCardHuggingFace.svelte';
+	import McpServerCardSignIn from '#lib/extensions/mcp/components/McpServerCard/McpServerCardSignIn.svelte';
+	import McpServerCardToken from '#lib/extensions/mcp/components/McpServerCard/McpServerCardToken.svelte';
+	import McpServerDetailsSection from '#lib/extensions/mcp/components/McpServerCard/McpServerDetailsSection.svelte';
+	import {
+		MCP_SERVER_CARD_TEXT as TEXT,
+		MCP_TRANSPORT_LABELS
+	} from '#lib/extensions/mcp/constants/index.ts';
+	import { mcpStore } from '#lib/extensions/mcp/stores/index.svelte.ts';
 	import type { MCPPromptInfo } from '#lib/extensions/mcp/types.ts';
 	import { useToolsPanel } from '#lib/hooks/use-tools-panel.svelte.ts';
 	import { toolsStore } from '#lib/stores/index.ts';
@@ -257,10 +257,10 @@
 							<!-- the same switch the + menu and the Tools panel use for this tool -->
 							{#if entry}
 								<Switch
-									aria-label="Use {tool.name}"
 									bind:checked={
 										() => toolsPanel.isToolEnabled(entry), () => toolsPanel.toggleTool(entry)
 									}
+									aria-label="Use {tool.name}"
 									class="mt-0.5 shrink-0"
 									disabled={toolsPanel.isToolParentDisabled(entry)}
 								/>
@@ -273,11 +273,11 @@
 			{#snippet toolsAll()}
 				{#if toolGroup}
 					<Switch
-						aria-label="{TEXT.TOOLS}: {view.displayName}"
 						bind:checked={
 							() => toolsPanel.isGroupChecked(toolGroup),
 							() => toolsPanel.toggleGroupByKey(toolGroup.key)
 						}
+						aria-label="{TEXT.TOOLS}: {view.displayName}"
 						disabled={toolsPanel.isGroupDisabled(toolGroup)}
 					/>
 				{/if}

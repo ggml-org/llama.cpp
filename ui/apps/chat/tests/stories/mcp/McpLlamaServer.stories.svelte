@@ -57,7 +57,7 @@
 		await expect(canvas.getByText('imcp')).toBeInTheDocument();
 		await expect(canvas.getAllByText('Run by llama-server')).toHaveLength(2);
 		await expect(canvas.getByRole('switch', { name: 'Use the tools of imcp' })).toBeChecked();
-		await expect(canvas.getByText('3 tools available · Show details')).toBeInTheDocument();
+		await expect(canvas.getByText('Connected · 3 tools')).toBeInTheDocument();
 	}}
 >
 	<StateGallery columns={2} minItemWidth="24rem">

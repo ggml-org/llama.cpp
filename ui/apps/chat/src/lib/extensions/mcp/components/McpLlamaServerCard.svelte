@@ -1,4 +1,11 @@
 <script lang="ts">
+	import { Badge } from '@ggml-org/llama-ui/ui/badge';
+	import * as Card from '@ggml-org/llama-ui/ui/card';
+	import { Switch } from '@ggml-org/llama-ui/ui/switch';
+	import { ChevronRight, SquareTerminal } from '@lucide/svelte';
+	import { McpServerIdentity } from '#lib/extensions/mcp/components/index.ts';
+	import { useLlamaServerView } from '#lib/extensions/mcp/components/llama-server-view.svelte.ts';
+	import McpServerTransportBadge from '#lib/extensions/mcp/components/McpServerTransportBadge.svelte';
 	import {
 		MCP_LLAMA_SERVER_TEXT as LLAMA_TEXT,
 		MCP_SERVER_CARD_SURFACE_CLASS,
@@ -6,13 +13,6 @@
 		MCP_STDIO_TRANSPORT_LABEL
 	} from '#lib/extensions/mcp/constants/index.ts';
 	import type { LlamaServerMcpServer } from '#lib/extensions/mcp/llama-server.ts';
-	import { useLlamaServerView } from '#lib/extensions/mcp/components/llama-server-view.svelte.ts';
-	import { McpServerIdentity } from '#lib/extensions/mcp/components/index.ts';
-	import McpServerTransportBadge from '#lib/extensions/mcp/components/McpServerTransportBadge.svelte';
-	import { Badge } from '@ggml-org/llama-ui/ui/badge';
-	import * as Card from '@ggml-org/llama-ui/ui/card';
-	import { Switch } from '@ggml-org/llama-ui/ui/switch';
-	import { ChevronRight, SquareTerminal } from '@lucide/svelte';
 
 	interface Props {
 		server: LlamaServerMcpServer;

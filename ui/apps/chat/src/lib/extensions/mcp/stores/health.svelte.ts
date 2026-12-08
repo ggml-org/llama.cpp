@@ -16,9 +16,9 @@ import {
 	type MCPServerConfig,
 	type ServerCapabilities
 } from '@ggml-org/llama-mcp';
-import { refreshHuggingFaceAccount } from '#lib/extensions/mcp/hf-account.ts';
 import { MCPService } from '#lib/extensions/mcp/client.ts';
 import { HealthCheckStatus } from '#lib/extensions/mcp/enums.ts';
+import { refreshHuggingFaceAccount } from '#lib/extensions/mcp/hf-account.ts';
 import type {
 	HealthCheckParams,
 	HealthCheckState,
