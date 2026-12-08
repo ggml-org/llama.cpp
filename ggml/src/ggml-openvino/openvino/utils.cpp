@@ -213,7 +213,7 @@ std::pair<ov::Output<Node>, ov::Output<Node>> make_sin_cos(int32_t * rope_params
                     plane = 1;
                 } else if (sector % 3 == 2 && sector < 3 * sections[2]) {
                     plane = 2;
-                } else if (sector % 3 == 0 && sector < 3 * sections[0]) {
+                } else if (sections[3] == 0 || (sector % 3 == 0 && sector < 3 * sections[0])) {
                     plane = 0;
                 } else {
                     plane = 3;

@@ -202,7 +202,7 @@ kernel void kernel_rope_multi(
                     theta_base = (float) pos[i2 + args.ne02 * 1];
                 } else if (sector % 3 == 2 && sector < 3 * args.sect_2) { // w
                     theta_base = (float) pos[i2 + args.ne02 * 2];
-                } else if (sector % 3 == 0 && sector < 3 * args.sect_0) { // t
+                } else if (args.sect_3 == 0 || (sector % 3 == 0 && sector < 3 * args.sect_0)) { // t
                     theta_base = (float) pos[i2 + args.ne02 * 0];
                 } else { // e
                     theta_base = (float) pos[i2 + args.ne02 * 3];

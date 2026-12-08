@@ -191,7 +191,7 @@ fn main(@builtin(num_workgroups) num_wg: vec3<u32>,
               theta_base_mult = 1;
           } else if (sector % 3 == 2 && sector < 3 * params.sections2) {
               theta_base_mult = 2;
-          } else if (sector % 3 == 0 && sector < 3 * params.sections0) {
+          } else if (params.sections3 == 0 || (sector % 3 == 0 && sector < 3 * params.sections0)) {
               theta_base_mult = 0;
           } else {
               theta_base_mult = 3;

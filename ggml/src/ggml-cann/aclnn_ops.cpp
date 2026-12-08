@@ -2666,7 +2666,7 @@ static void aclnn_rope_cache_init(ggml_backend_cann_context & ctx,
                         ctx.rope_cache.position_select_index_host[i] = 1;
                     } else if (sector % 3 == 2 && sector < 3 * sections[2]) {
                         ctx.rope_cache.position_select_index_host[i] = 2;
-                    } else if (sector % 3 == 0 && sector < 3 * sections[0]) {
+                    } else if (sections[3] == 0 || (sector % 3 == 0 && sector < 3 * sections[0])) {
                         ctx.rope_cache.position_select_index_host[i] = 0;
                     } else {
                         ctx.rope_cache.position_select_index_host[i] = 3;

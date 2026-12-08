@@ -194,7 +194,7 @@ static inline float mrope_pick_theta(float theta_t, float theta_h, float theta_w
         if      (sector % 3 == 0 && sector < 3 * sections[0]) { return theta_t; }
         else if (sector % 3 == 1 && sector < 3 * sections[1]) { return theta_h; }
         else if (sector % 3 == 2 && sector < 3 * sections[2]) { return theta_w; }
-        else                                                   { return theta_e; }
+        else                                                   { return sections[3] == 0 ? theta_t : theta_e; }
     }
     if      (sector < sections[0]) { return theta_t; }
     else if (sector < sec_w)       { return theta_h; }
