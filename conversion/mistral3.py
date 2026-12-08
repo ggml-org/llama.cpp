@@ -112,6 +112,8 @@ class NemotronForDecision(Mistral3Model.Ministral3Model):
         if labels["score"] != labels["choice"] or labels["noul"] != labels["choice"][:2] or config["noul_options"] != ["false", "true"]:
             raise ValueError("Nemotron Decision requires shared option codes and false/true boolean order")
         self.gguf_writer.add_decision_type(gguf.DecisionType.NEMOTRON_DECISION)
+        if (state_end := config.get("state_end_token_id")) is not None:
+            self.gguf_writer.add_decision_state_end_token_id(state_end)
         self.gguf_writer.add_decision_labels(labels["choice"][:config["max_candidates_per_read"]])
         for name, temperature in config["temperature"].items():
             self.gguf_writer.add_decision_temperature(name, temperature)

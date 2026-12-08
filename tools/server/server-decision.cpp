@@ -200,6 +200,13 @@ void server_decision_context::init(const llama_model * model) {
             if (token_marker == LLAMA_TOKEN_NULL || labels.size() < 2) {
                 throw std::runtime_error("decision model requires a mask token and at least two labels");
             }
+            const std::string state_end = decision_meta_str(model, prefix + "state_end_token_id");
+            if (!state_end.empty()) {
+                token_sep = std::stoi(state_end);
+                if (token_sep < 0 || token_sep >= llama_vocab_n_tokens(vocab) || token_sep == token_marker) {
+                    throw std::runtime_error("invalid decision state-end token");
+                }
+            }
         }
     } else if (model_type == COMMON_DECISION_TYPE_MINICPM_OCR_JEV) {
         // the classes come from the GGUF classifier labels, the request API is binary: [inconsistent, consistent]
@@ -1353,26 +1360,41 @@ void server_decision_context::fill_task_nemotron(const json & state, const serve
         const auto & opt = question.options[i];
         options.push_back(json{{"code", label_texts[i]}, {"label", opt.key}, {"meaning", opt.description}});
     }
-    const json payload{{"state", state}, {"question", question.instructions}, {"options", options}};
-    auto content = decision_py_dumps(payload, -1, ", ", ": ", false);
-    // Transformers removes its private marking characters from user input.
-    constexpr const char * control_token_start = "\xF3\xB0\x80\x80"; // U+F0000
-    constexpr const char * control_token_end   = "\xF3\xB0\x80\x81"; // U+F0001
-    string_replace_all(content, control_token_start, "");
-    string_replace_all(content, control_token_end, "");
-    autoparser::generation_params inputs;
-    inputs.extra_context = {{"decision_content", std::move(content)}};
-    const auto prompt = common_chat_template_direct_apply(*tmpl, inputs);
     llama_tokens tokens;
-    for (const auto & part : prompt.parts) {
-        for (const auto id : common_tokenize(vocab, part.text, false, true)) {
-            if (part.is_input() && (llama_vocab_get_attr(vocab, id) & (LLAMA_TOKEN_ATTR_CONTROL | LLAMA_TOKEN_ATTR_UNKNOWN))) {
-                // Encode this spelling separately to preserve the trained BPE boundaries on both sides.
-                const auto plain = common_tokenize(vocab, llama_vocab_get_text(vocab, id), false, false);
-                tokens.insert(tokens.end(), plain.begin(), plain.end());
-            } else {
-                tokens.push_back(id);
+    const auto append_part = [&](const char * part_name, std::string content) {
+        // Transformers removes its private marking characters from user input.
+        constexpr const char * control_token_start = "\xF3\xB0\x80\x80"; // U+F0000
+        constexpr const char * control_token_end   = "\xF3\xB0\x80\x81"; // U+F0001
+        string_replace_all(content, control_token_start, "");
+        string_replace_all(content, control_token_end, "");
+        autoparser::generation_params inputs;
+        inputs.extra_context = {{"decision_content", std::move(content)}, {"decision_part", part_name}};
+        const auto prompt = common_chat_template_direct_apply(*tmpl, inputs);
+        for (const auto & part : prompt.parts) {
+            for (const auto id : common_tokenize(vocab, part.text, false, true)) {
+                if (part.is_input() && (llama_vocab_get_attr(vocab, id) & (LLAMA_TOKEN_ATTR_CONTROL | LLAMA_TOKEN_ATTR_UNKNOWN))) {
+                    // Encode this spelling separately to preserve the trained BPE boundaries on both sides.
+                    const auto plain = common_tokenize(vocab, llama_vocab_get_text(vocab, id), false, false);
+                    tokens.insert(tokens.end(), plain.begin(), plain.end());
+                } else {
+                    tokens.push_back(id);
+                }
             }
+        }
+    };
+
+    auto prefix = decision_py_dumps(json{{"state", state}}, -1, ", ", ": ", false);
+    auto suffix = decision_py_dumps(json{{"question", question.instructions}, {"options", std::move(options)}}, -1, ", ", ": ", false);
+    prefix.pop_back();          // leave the outer JSON object open
+    suffix.replace(0, 1, ", ");
+    if (token_sep == LLAMA_TOKEN_NULL) {
+        append_part("full", prefix + suffix);
+    } else {
+        append_part("state", std::move(prefix));
+        tokens.push_back(token_sep);
+        append_part("question", std::move(suffix));
+        if (std::count(tokens.begin(), tokens.end(), token_sep) != 1) {
+            throw std::runtime_error("decision prompt requires a single state-end token");
         }
     }
     if (tokens.empty() || tokens.back() != token_marker || std::count(tokens.begin(), tokens.end(), token_marker) != 1) {
