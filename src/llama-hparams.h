@@ -183,6 +183,9 @@ struct llama_hparams {
 
     std::array<int, 4> rope_sections;
 
+    // Axes that receive a scalar sequence position; explicit coordinates are unchanged.
+    std::array<bool, GGML_MROPE_SECTIONS> pos_1d_axes = { true, true, true, true };
+
     enum llama_rope_section_order rope_section_order = LLAMA_ROPE_SECTION_ORDER_TYXZ;
 
     // Per-layer RoPE enable flags (1 = use RoPE, 0 = NoPE)

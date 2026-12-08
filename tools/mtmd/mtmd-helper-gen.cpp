@@ -62,7 +62,7 @@ static bool batch_set_tokens(llama_batch_ext * batch, const llama_token * tokens
             LOG_ERR("mtmd_helper_gen_audio: failed to add token %d to batch (error %d)\n", tokens[i], idx);
             return false;
         }
-        llama_batch_ext_set_pos(batch, idx, &pos);
+        llama_batch_ext_set_pos_1d(batch, idx, pos);
     }
     return true;
 }
@@ -4342,7 +4342,7 @@ private:
                 LOG_ERR("mtmd_helper_gen_audio: failed to add token %d to batch (error %d)\n", tok, idx);
                 return false;
             }
-            llama_batch_ext_set_pos(batch.get(), idx, &p[i]);
+            llama_batch_ext_set_pos_1d(batch.get(), idx, p[i]);
             llama_batch_ext_set_output_logits(batch.get(), idx, true);
         }
         if (llama_process(lctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
@@ -4873,7 +4873,7 @@ private:
                 LOG_ERR("mtmd_helper_gen_audio: failed to add a row to the batch (error %d)\n", idx);
                 return false;
             }
-            llama_batch_ext_set_pos(batch.get(), idx, &pos);
+            llama_batch_ext_set_pos_1d(batch.get(), idx, pos);
             llama_batch_ext_set_output_logits(batch.get(), idx, true);
         }
         if (llama_process(lctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {

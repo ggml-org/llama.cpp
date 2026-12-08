@@ -3817,10 +3817,6 @@ const char * llama_model_decision_label(const struct llama_model * model, uint32
     return nullptr;
 }
 
-bool llama_model_pos_1d_temporal_only(const llama_model * model) {
-    return model->arch == LLM_ARCH_SENSENOVA_U1;
-}
-
 llama_rope_type llama_model_rope_type(const llama_model * model) {
     switch (model->arch) {
         // these models do not use RoPE

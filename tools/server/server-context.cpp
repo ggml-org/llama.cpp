@@ -156,13 +156,14 @@ struct server_batch {
     struct token {
         int32_t id_slot;
         llama_token token;
-        std::array<llama_pos, GGML_MROPE_SECTIONS> pos; // only pos[0] is used for text tokens
+        std::array<llama_pos, GGML_MROPE_SECTIONS> pos; // only pos[0] is used for tokens and one-dimensional embeddings
         bool output;
         bool is_prompt; // for stats tracking
         int32_t span = 0;
         int32_t span_type = 0;
         int32_t attn_scope = 0;
         int32_t i_embd = -1; // row in embd, -1 if this is a token
+        bool pos_is_1d = false;
     };
     std::vector<token> tokens;
     int32_t n_tokens_alloc = 0;
@@ -200,6 +201,15 @@ struct server_batch {
         tokens.push_back({ id_slot, LLAMA_TOKEN_NULL, { pos[0], pos[1], pos[2], pos[3] }, output, is_prompt });
         tokens.back().i_embd = (int32_t) (embd.size() / n_embd);
         embd.insert(embd.end(), embd_in, embd_in + n_embd);
+        return true;
+    }
+
+    bool add_embd_1d(int32_t id_slot, const float * embd_in, llama_pos pos, bool output, bool is_prompt) {
+        const llama_pos pos_arr[GGML_MROPE_SECTIONS] = { pos, 0, 0, 0 };
+        if (!add_embd(id_slot, embd_in, pos_arr, output, is_prompt)) {
+            return false;
+        }
+        tokens.back().pos_is_1d = true;
         return true;
     }
 
@@ -257,7 +267,12 @@ struct server_batch {
         for (int32_t i = off; i < off + n_tokens; i++) {
             const auto & t = tokens[i];
             if (t.i_embd >= 0) {
-                view.add_embd({ embd.data() + (size_t) t.i_embd * n_embd, 1, (size_t) n_embd }, t.pos.data(), t.id_slot, t.output);
+                const llama_embd e = { embd.data() + (size_t) t.i_embd * n_embd, 1, (size_t) n_embd };
+                if (t.pos_is_1d) {
+                    view.add_embd_1d(e, t.pos[0], t.id_slot, t.output);
+                } else {
+                    view.add_embd(e, t.pos.data(), t.id_slot, t.output);
+                }
             } else {
                 view.add(t.token, t.pos[0], t.id_slot, t.output);
             }
@@ -641,10 +656,8 @@ struct server_slot {
                 GGML_ASSERT((int32_t) inp_embd.size() == n_rows * batch.n_embd);
                 i_batch = batch.size() + n_rows - 1;
                 for (int32_t i = 0; i < n_rows; i++) {
-                    // text embeddings use the model's one-dimensional position convention
                     const llama_pos p = prompt.tokens.pos_next();
-                    const auto pos = batch.view.get_pos_1d(p);
-                    add_ok &= batch.add_embd(id, inp_embd.data() + (size_t) i * batch.n_embd, pos.data(), i == n_rows - 1, false);
+                    add_ok &= batch.add_embd_1d(id, inp_embd.data() + (size_t) i * batch.n_embd, p, i == n_rows - 1, false);
                     if (i < n_rows - 1) {
                         prompt.tokens.push_back(tok_track);
                     }
@@ -962,11 +975,16 @@ static int process_mtmd_chunk(const server_slot & slot, mtmd::batch_ptr & mbatch
 
                     common_batch batch(data->ctx);
                     for (int32_t i = 0; i < b->n_tokens; ++i) {
+                        const llama_embd e = { b->embd + (size_t) i * b->n_embd, 1, (size_t) b->n_embd };
+                        if (b->pos_is_1d) {
+                            batch.add_embd_1d(e, b->pos[i], b->seq_id, false);
+                            continue;
+                        }
                         llama_pos pos[GGML_MROPE_SECTIONS] = { 0, 0, 0, 0 };
                         for (int32_t j = 0; j < b->n_pos; ++j) {
                             pos[j] = b->pos[j * b->n_tokens + i];
                         }
-                        batch.add_embd({ b->embd + (size_t) i * b->n_embd, 1, (size_t) b->n_embd }, pos, b->seq_id, false);
+                        batch.add_embd(e, pos, b->seq_id, false);
                     }
 
                     return common_speculative_process(data->spec, batch) ? 0 : 1;
@@ -1028,15 +1046,15 @@ static bool add_mtmd_chunk(const server_slot & slot, const mtmd_input_chunk * ch
 
     for (size_t i = 0; i < n_tokens; i++) {
         const llama_pos p = pos_0 + (llama_pos) i;
-        llama_pos pos[GGML_MROPE_SECTIONS] = { p, p, p, p };
+        bool added;
         if (is_mrope && image) {
             const mtmd_decoder_pos rel = mtmd_image_tokens_get_decoder_pos(image, pos_0, i);
-            pos[0] = rel.t;
-            pos[1] = rel.y;
-            pos[2] = rel.x;
-            pos[3] = rel.z;
+            const llama_pos pos[GGML_MROPE_SECTIONS] = { (llama_pos) rel.t, (llama_pos) rel.y, (llama_pos) rel.x, (llama_pos) rel.z };
+            added = batch.add_embd(slot.id, embd + i * n_embd, pos, slot.need_embd(), /* is_prompt */ true);
+        } else {
+            added = batch.add_embd_1d(slot.id, embd + i * n_embd, p, slot.need_embd(), /* is_prompt */ true);
         }
-        if (!batch.add_embd(slot.id, embd + i * n_embd, pos, slot.need_embd(), /* is_prompt */ true)) {
+        if (!added) {
             return false;
         }
     }

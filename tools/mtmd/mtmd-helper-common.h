@@ -89,6 +89,7 @@ struct decode_embd_batch {
     std::vector<llama_pos> pos_view; // sliced positions of the last get_view()
     std::vector<int8_t>    logits;
     llama_seq_id seq_id = 0;
+    bool pos_is_1d = false;
 
     llama_batch_ext_ptr batch; // rendered sub-batch, see render()
 
@@ -101,6 +102,7 @@ struct decode_embd_batch {
 
     void set_position_normal(llama_pos pos_0, llama_seq_id seq_id) {
         this->seq_id = seq_id;
+        pos_is_1d = true;
         for (int i = 0; i < n_tokens; i++) {
             pos[i] = pos_0 + i;
         }
@@ -111,6 +113,7 @@ struct decode_embd_batch {
         GGML_ASSERT(n_pos_per_embd == 4);
         GGML_ASSERT(!rel_pos.empty() && (int32_t)rel_pos.size() == n_tokens);
         this->seq_id = seq_id;
+        pos_is_1d = false;
         for (int32_t i = 0; i < n_tokens; i++) {
             const size_t idx = (size_t) i;
             const size_t n   = (size_t) n_tokens;
@@ -125,6 +128,7 @@ struct decode_embd_batch {
     void set_position_mrope_1d(llama_pos pos_0, llama_seq_id seq_id) {
         GGML_ASSERT(n_pos_per_embd == 4);
         this->seq_id = seq_id;
+        pos_is_1d = true;
         for (int i = 0; i < n_tokens; i++) {
             const size_t idx = (size_t) i;
             const size_t n   = (size_t) n_tokens;
@@ -151,6 +155,7 @@ struct decode_embd_batch {
             /*pos      =*/ pos_view.data(),
             /*n_pos    =*/ n_pos_per_embd,
             /*seq_id   =*/ seq_id,
+            /*pos_is_1d=*/ pos_is_1d,
         };
     }
 
@@ -166,11 +171,15 @@ struct decode_embd_batch {
             const int32_t idx = llama_batch_ext_add_embd(batch.get(), seq_id, e);
             GGML_ASSERT(idx >= 0);
 
-            llama_pos p[GGML_MROPE_SECTIONS] = { 0, 0, 0, 0 };
-            for (int j = 0; j < n_pos_per_embd; j++) {
-                p[j] = pos[(size_t) j * (size_t) n_tokens + (size_t) i];
+            if (pos_is_1d) {
+                llama_batch_ext_set_pos_1d(batch.get(), idx, pos[i]);
+            } else {
+                llama_pos p[GGML_MROPE_SECTIONS] = { 0, 0, 0, 0 };
+                for (int j = 0; j < n_pos_per_embd; j++) {
+                    p[j] = pos[(size_t) j * (size_t) n_tokens + (size_t) i];
+                }
+                llama_batch_ext_set_pos(batch.get(), idx, p);
             }
-            llama_batch_ext_set_pos(batch.get(), idx, p);
 
             if (logits[i]) {
                 llama_batch_ext_set_output_logits(batch.get(), idx, true);

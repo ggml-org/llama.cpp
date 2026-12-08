@@ -139,6 +139,7 @@ struct llama_batch_ext {
         int32_t      attn_scope = 0; // see llama_batch_ext_set_attn_scope()
         std::unordered_set<llama_seq_id> seq_ids;
         std::array<llama_pos, GGML_MROPE_SECTIONS> pos = {0, 0, 0, 0};
+        bool pos_is_1d = false;
     };
     std::vector<token> tokens;
     std::vector<float> embd;
@@ -160,7 +161,7 @@ struct llama_batch_ext {
     void clear();
 
     // add an entry with an undefined position
-    // the caller must set it explicitly via set_token_pos()
+    // the caller must set it via set_token_pos() or set_token_pos_1d()
     int32_t add_token(llama_seq_id seq_id);
 
     bool add_seq(int32_t idx, llama_seq_id seq_id);
@@ -170,6 +171,7 @@ struct llama_batch_ext {
     bool set_token_embd_row(int32_t idx, int32_t row);
     bool set_token_state_row(int32_t idx, int32_t row);
     bool set_token_pos(int32_t idx, const llama_pos * pos_in);
+    bool set_token_pos_1d(int32_t idx, llama_pos pos_in);
     bool set_output(int32_t idx, bool output_last);
     bool set_span(int32_t idx, int32_t span);
     bool set_span_type(int32_t span, int32_t type);
@@ -179,7 +181,10 @@ struct llama_batch_ext {
 // a helper for sanitizing, fulfilling and splitting a batch
 class llama_batch_allocr {
 public:
-    llama_batch_allocr(uint32_t n_pos_per_embd, bool allow_mixed = false);
+    llama_batch_allocr(
+            uint32_t n_pos_per_embd,
+            bool allow_mixed = false,
+            std::array<bool, GGML_MROPE_SECTIONS> pos_1d_axes = { true, true, true, true });
 
     // convert a llama_batch_ext to internal llama_batch and sanitize it
     bool init(
@@ -240,6 +245,8 @@ private:
     // TODO: this is more of a temporary solution until we have a better way to handle multiple positions per token/embd
     //       ref: https://github.com/ggml-org/llama.cpp/issues/13694#issuecomment-2983871762
     const uint32_t n_pos_per_embd;
+
+    const std::array<bool, GGML_MROPE_SECTIONS> pos_1d_axes;
 
     const bool allow_mixed;
 
@@ -304,5 +311,5 @@ struct llama_batch_compat {
 
     // fill an existing llama_batch_ext from a llama_batch (old API)
     // note: this is called directly by the tests, skipping llama_context creation
-    static void init(llama_batch_ext & batch_ext, const llama_batch & batch_inp, size_t n_embd_row = 0, bool pos_1d_temporal_only = false);
+    static void init(llama_batch_ext & batch_ext, const llama_batch & batch_inp, size_t n_embd_row = 0);
 };

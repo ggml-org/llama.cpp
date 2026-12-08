@@ -218,7 +218,7 @@ int32_t mtmd_helper_eval_chunk_single(mtmd_context * ctx,
                 idx = llama_batch_ext_add_token(text_batch.get(), seq_id, tokens[i]);
                 GGML_ASSERT(idx >= 0);
                 llama_pos pos = n_past++;
-                llama_batch_ext_set_pos(text_batch.get(), idx, &pos);
+                llama_batch_ext_set_pos_1d(text_batch.get(), idx, pos);
                 n_added++;
             }
             bool is_last_token = (i == n_tokens);

@@ -191,6 +191,7 @@ struct mtmd_helper_embd_batch {
     const llama_pos * pos;    // [n_pos, n_tokens], section-major
     int32_t           n_pos;  // 4 for M-RoPE models, 1 otherwise
     llama_seq_id      seq_id;
+    bool              pos_is_1d; // false: explicit axes; true: forward pos[i] with llama_batch_ext_set_pos_1d()
 };
 
 typedef int32_t (*mtmd_helper_post_decode_callback)(const struct mtmd_helper_embd_batch * batch, void * user_data);

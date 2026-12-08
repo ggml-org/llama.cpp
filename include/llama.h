@@ -1035,7 +1035,7 @@ extern "C" {
     // Add an input token to the batch, with default values:
     //     id = LLAMA_TOKEN_NULL
     //     embd = nullptr
-    //     pos = not set, the caller must set it with llama_batch_ext_set_pos()
+    //     pos = not set, the caller must set it with llama_batch_ext_set_pos() or llama_batch_ext_set_pos_1d()
     // Returns the batch index (>= 0)
     // On error:
     //     -1: batch is full
@@ -1073,7 +1073,7 @@ extern "C" {
                                      struct llama_embd   embd);
 
     // Add an entry whose embedding is row `row` of the layer input device buffer of ctx_other.
-    // All entries of the batch must be of this kind. Positions are set with llama_batch_ext_set_pos(), n_pos_per_embd of them.
+    // All entries of the batch must be of this kind. Set positions with llama_batch_ext_set_pos() or llama_batch_ext_set_pos_1d().
     // Returns the batch index (>= 0), or the llama_batch_ext_add() error codes.
     LLAMA_API int32_t llama_batch_ext_add_embd_row(struct llama_batch_ext * batch, llama_seq_id seq_id, int32_t row);
 
@@ -1103,6 +1103,14 @@ extern "C" {
                                 struct llama_batch_ext * batch,
                                                int32_t   idx,
                                        const llama_pos * pos);
+
+    // Set a scalar sequence position for a token or embedding entry.
+    // For M-RoPE models, the model expands it to the required axes (e.g. [p, p, p, p] or [p, 0, 0, 0]).
+    // Use llama_batch_ext_set_pos() for explicit multidimensional coordinates.
+    LLAMA_API bool llama_batch_ext_set_pos_1d(
+                                struct llama_batch_ext * batch,
+                                               int32_t   idx,
+                                             llama_pos   pos);
 
     // TODO: implement get_embeddings() and get_logits() for llama_batch_ext
 

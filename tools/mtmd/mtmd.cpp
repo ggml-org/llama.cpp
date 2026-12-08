@@ -3804,7 +3804,7 @@ static int32_t mtmd_gen_flow_yue2(mtmd_context * ctx, mtmd_gen_state * state, co
                 LOG_ERR("%s: failed to add a row to the batch (error %d)\n", __func__, idx);
                 return false;
             }
-            llama_batch_ext_set_pos(batch.get(), idx, &p);
+            llama_batch_ext_set_pos_1d(batch.get(), idx, p);
             llama_batch_ext_set_output_embd(batch.get(), idx, true);
         }
         if (llama_process(lctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
@@ -3885,7 +3885,7 @@ static bool tiny_voca_stack(mtmd_context * ctx, llama_model * model, const std::
             LOG_ERR("%s: failed to add a row to the batch (error %d)\n", __func__, idx);
             return false;
         }
-        llama_batch_ext_set_pos(batch.get(), idx, &p);
+        llama_batch_ext_set_pos_1d(batch.get(), idx, p);
         llama_batch_ext_set_output_embd(batch.get(), idx, true);
     }
     if (llama_process(lctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
@@ -4162,7 +4162,7 @@ static int32_t mtmd_gen_code_voxcpm2(mtmd_context * ctx, mtmd_gen_state * state,
                 return 1;
             }
             const llama_pos p = state->voxcpm2_n_past + i;
-            llama_batch_ext_set_pos(lbatch.get(), idx, &p);
+            llama_batch_ext_set_pos_1d(lbatch.get(), idx, p);
             llama_batch_ext_set_output_embd(lbatch.get(), idx, true); // required with embeddings on, only the last is read
         }
         if (llama_process(lctx, LLAMA_PROCESS_TYPE_DECODE, lbatch.get()) != 0) {
