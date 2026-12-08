@@ -22,11 +22,11 @@
 	import {
 		BACKGROUND_TASK_DETACH_LABEL,
 		BACKGROUND_TASK_DETACH_TITLE,
-		SETTINGS_KEYS,
 		TOOL_RUNTIME_SCROLL_AT_BOTTOM_THRESHOLD_PX
 	} from '#lib/constants/index.ts';
 	import { AgenticSectionType, AttachmentType } from '#lib/enums/index.ts';
-	import { backgroundTasksStore, settingsStore } from '#lib/stores/index.ts';
+	import { useFullHeightBlocks } from '#lib/hooks/use-full-height-blocks.svelte.ts';
+	import { backgroundTasksStore } from '#lib/stores/index.ts';
 	import type { AgenticSection, DatabaseMessageExtra, ToolResultLine } from '#lib/types/index.ts';
 	import {
 		type ExecShellExitStatus,
@@ -147,11 +147,9 @@
 				: 'exit-badge failure'
 	);
 
-	const useFullHeightCodeBlocks = $derived(
-		Boolean(settingsStore.config[SETTINGS_KEYS.FULL_HEIGHT_CODE_BLOCKS])
-	);
+	const { fullHeightBlocks } = useFullHeightBlocks();
 
-	const autoScroll = $derived(isLive && !useFullHeightCodeBlocks);
+	const autoScroll = $derived(isLive && !fullHeightBlocks);
 
 	const SCROLL_BOTTOM_THRESHOLD_PX = TOOL_RUNTIME_SCROLL_AT_BOTTOM_THRESHOLD_PX;
 
@@ -305,7 +303,7 @@
 			{:else if section.toolResult}
 				<div
 					bind:this={scrollEl}
-					class={['terminal-output', !useFullHeightCodeBlocks && 'is-clamped']}
+					class={['terminal-output', !fullHeightBlocks && 'is-clamped']}
 					onscroll={handleScrollEvent}
 				>
 					{#each outputLines as line, i (i)}

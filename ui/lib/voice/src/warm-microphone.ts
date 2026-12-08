@@ -1,5 +1,5 @@
 import { VOICE_TRACK_LIVE, VOICE_WARMUP_RELEASE_MS } from './constants.js';
-import { microphoneAllowed, microphoneRequest, stopStream } from './microphone.js';
+import { microphoneAllowedWithoutPress, microphoneRequest, stopStream } from './microphone.js';
 import type { VoiceCaptureOptions } from './types.js';
 
 type MicrophoneOptions = Pick<VoiceCaptureOptions, 'constraints' | 'deviceId'>;
@@ -35,7 +35,8 @@ export class MicrophoneWarmup {
 		this.drop();
 
 		const stream = (async () => {
-			if (!navigator.mediaDevices?.getUserMedia || !(await microphoneAllowed())) return null;
+			if (!navigator.mediaDevices?.getUserMedia || !(await microphoneAllowedWithoutPress()))
+				return null;
 
 			try {
 				return await navigator.mediaDevices.getUserMedia(request);

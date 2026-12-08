@@ -15,11 +15,11 @@
 
 <div>
 	{#if sub}
-		<h4 class={['mb-4 text-body', destructive ? 'text-destructive' : 'text-muted-foreground']}>
+		<h4 class={['mb-6 text-body', destructive ? 'text-destructive' : 'text-muted-foreground']}>
 			{title}
 		</h4>
 	{:else}
-		<h3 class={['mb-6 text-body font-semibold', destructive && 'text-destructive']}>{title}</h3>
+		<h3 class={['mb-8 text-body font-semibold', destructive && 'text-destructive']}>{title}</h3>
 	{/if}
 
 	<div class="space-y-6">

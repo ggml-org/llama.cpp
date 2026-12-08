@@ -230,8 +230,15 @@ static void cumsum_cuda(
         // TODO: Compare with DeviceSegmentedScan::InclusiveSegmentedSum for nrows > 1 once InclusiveSegmentedSum is released
         // Heuristics were determined as part of https://github.com/ggml-org/llama.cpp/pull/17004
         if (((nrows == 1) && (ne00 > 1024)) || (ne00 / nrows > 4096)) {
-            for (int i=0; i<nrows; i++) {
-                cumsum_cub(ctx.pool(), src + i * ne00, dst + i * ne00, ne00, stream);
+            for (int64_t i = 0; i < nrows; i++) {
+                const int64_t i3 = i / (ne02 * ne01);
+                const int64_t i2 = (i - i3 * ne02 * ne01) / ne01;
+                const int64_t i1 = i - i3 * ne02 * ne01 - i2 * ne01;
+
+                const T * src_row = (const T *) ((const char *) src + i1 * nb01 + i2 * nb02 + i3 * nb03);
+                T *       dst_row = (T *)       ((char *)       dst + i1 * nb1  + i2 * nb2  + i3 * nb3);
+
+                cumsum_cub(ctx.pool(), src_row, dst_row, ne00, stream);
             }
             return;
         }
@@ -269,6 +276,9 @@ void ggml_cuda_op_cumsum(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     cudaStream_t stream = ctx.stream();
 
     GGML_ASSERT(src0->type == dst->type);
+    // the kernels assume contiguous rows, same as the CPU implementation
+    GGML_ASSERT(src0->nb[0] == ggml_type_size(src0->type));
+    GGML_ASSERT(dst->nb[0]  == ggml_type_size(dst->type));
     switch(src0->type) {
         case GGML_TYPE_F32:
             {

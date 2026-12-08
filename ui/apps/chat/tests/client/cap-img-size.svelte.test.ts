@@ -1,5 +1,5 @@
-import { capImageDataURLSize } from '#lib/utils/cap-img-size.ts';
-import { getJpegOrientationFromDataURL } from '#lib/utils/jpeg-orientation.ts';
+import { capImageDataUrlSize } from '#lib/utils/cap-img-size.ts';
+import { getJpegOrientationFromDataUrl } from '#lib/utils/jpeg-orientation.ts';
 import { describe, expect, it } from 'vitest';
 
 // Real 64x32 jpegs generated with Pillow, quality 90. The upright picture is
@@ -73,14 +73,14 @@ function expectUpright(colors: Rgb[]) {
 	}
 }
 
-describe('capImageDataURLSize orientation and capping', () => {
+describe('capImageDataUrlSize orientation and capping', () => {
 	it('passes upright jpegs through untouched when capping is disabled', async () => {
-		expect(await capImageDataURLSize(EXIF1, 0)).toBe(EXIF1);
-		expect(await capImageDataURLSize(NOEXIF, 0)).toBe(NOEXIF);
+		expect(await capImageDataUrlSize(EXIF1, 0)).toBe(EXIF1);
+		expect(await capImageDataUrlSize(NOEXIF, 0)).toBe(NOEXIF);
 	});
 
 	it('passes upright jpegs through untouched when under the cap threshold', async () => {
-		expect(await capImageDataURLSize(EXIF1, 1)).toBe(EXIF1);
+		expect(await capImageDataUrlSize(EXIF1, 1)).toBe(EXIF1);
 	});
 
 	it.each([
@@ -89,7 +89,7 @@ describe('capImageDataURLSize orientation and capping', () => {
 		['orientation 6', EXIF6],
 		['orientation 8', EXIF8]
 	])('bakes %s into upright pixels without capping', async (_label, fixture) => {
-		const result = await capImageDataURLSize(fixture, 0);
+		const result = await capImageDataUrlSize(fixture, 0);
 
 		expect(result).not.toBe(fixture);
 
@@ -100,21 +100,21 @@ describe('capImageDataURLSize orientation and capping', () => {
 		expectUpright(await quadrantColors(result));
 
 		// The re-encoded jpeg carries no orientation tag anymore
-		expect(getJpegOrientationFromDataURL(result)).toBe(1);
+		expect(getJpegOrientationFromDataUrl(result)).toBe(1);
 	});
 
 	it('caps and bakes the orientation in a single output', async () => {
-		const result = await capImageDataURLSize(EXIF6, QUARTER_AREA_MEGAPIXELS);
+		const result = await capImageDataUrlSize(EXIF6, QUARTER_AREA_MEGAPIXELS);
 		const img = await loadImage(result);
 
 		expect(img.naturalWidth).toBe(32);
 		expect(img.naturalHeight).toBe(16);
 		expectUpright(await quadrantColors(result));
-		expect(getJpegOrientationFromDataURL(result)).toBe(1);
+		expect(getJpegOrientationFromDataUrl(result)).toBe(1);
 	});
 
 	it('caps upright jpegs without disturbing the picture', async () => {
-		const result = await capImageDataURLSize(EXIF1, QUARTER_AREA_MEGAPIXELS);
+		const result = await capImageDataUrlSize(EXIF1, QUARTER_AREA_MEGAPIXELS);
 		const img = await loadImage(result);
 
 		expect(img.naturalWidth).toBe(32);
