@@ -3228,6 +3228,13 @@ ggml_tensor * llm_graph_context::build_attn_mha(
 
     ggml_tensor * cur;
 
+    // ManifoldKV unbiased key inner-product compensation: E[<q, (1/(1-delta_b)) * k_hat_OLS>] = <q, k>
+    if (k->type == GGML_TYPE_MKV2) {
+        kq_scale *= 1.0f / (1.0f - 0.11748021f);
+    } else if (k->type == GGML_TYPE_MKV4) {
+        kq_scale *= 1.0f / (1.0f - 0.00949700f);
+    }
+
     const bool use_flash_attn = cparams.flash_attn && (!bias || bias_idxs);
     GGML_ASSERT(use_flash_attn || kv_rows == nullptr);
     if (use_flash_attn) {
