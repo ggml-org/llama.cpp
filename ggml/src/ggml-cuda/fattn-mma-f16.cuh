@@ -2321,8 +2321,6 @@ void ggml_cuda_flash_attn_ext_mma_f16_case(ggml_backend_cuda_context & ctx, ggml
     // Routing conditions of switch_ncols2/1 (gqa opt, gqa_ratio > 4 i.e. ncols2=8) are implied by this instantiation.
     const ggml_tensor * K    = dst->src[1];
     const ggml_tensor * V    = dst->src[2];
-    float max_bias;
-    memcpy(&max_bias, (const float *) KQV->op_params + 1, sizeof(float));
 
     const int  nthreads       = ggml_cuda_fattn_mma_get_nthreads      (DKQ, DV, ncols, cc);
     const int  nbatch_fa      = ggml_cuda_fattn_mma_get_nbatch_fa     (DKQ, DV, ncols, cc);
