@@ -199,6 +199,21 @@ static inline void hmx_fa_o_update_tile_deep(
     __fp16 *       o_tile_out,
     uint32_t       pv_range
 ) {
+#if defined(__HVX_ARCH__) && (__HVX_ARCH__ < 73)
+    const uint32_t n_tiles = (pv_range + 1u) / HMX_FP16_TILE_SIZE;
+    asm volatile(
+        HMX_LOAD_MPY_F16("%1", "%2", "%0")
+        :
+        : "r"(2047), "r"(d_diag), "r"(o_rc)
+    );
+    hmx_load_mpy_deep_f16_v69(p_tile_in, v_tile_in, n_tiles);
+    asm volatile(
+        HMX_STORE_AFTER_F16("%0", "%1")
+        :
+        : "r"(o_tile_out), "r"(0)
+        : "memory"
+    );
+#else
     asm volatile(
         HMX_LOAD_MPY_F16("%1", "%2", "%0")
         HMX_LOAD_MPY_DEEP_F16("%4", "%5", "%3")
@@ -209,6 +224,7 @@ static inline void hmx_fa_o_update_tile_deep(
           "r"(o_tile_out), "r"(0)
         : "memory"
     );
+#endif
 }
 
 static inline void hmx_fa_o_update_tile_masked(
@@ -225,12 +241,14 @@ static inline void hmx_fa_o_update_tile_masked(
     const uint32_t shifted = cmask >> c_lo;
     if ((shifted & (shifted + 1u)) == 0u) {
         const uint32_t n_run = 32u - (uint32_t) __builtin_clz(shifted);
-        hmx_fa_o_update_tile_deep(
-            d_diag, o_rc,
-            p_tile_in + (size_t) c_lo * HMX_FP16_TILE_N_ELMS,
-            v_tile_in + (size_t) c_lo * HMX_FP16_TILE_N_ELMS,
-            o_tile_out, n_run * HMX_FP16_TILE_SIZE - 1u);
-        return;
+        if (n_run <= HMX_DEEP_F16_MAX_TILES) {
+            hmx_fa_o_update_tile_deep(
+                d_diag, o_rc,
+                p_tile_in + (size_t) c_lo * HMX_FP16_TILE_N_ELMS,
+                v_tile_in + (size_t) c_lo * HMX_FP16_TILE_N_ELMS,
+                o_tile_out, n_run * HMX_FP16_TILE_SIZE - 1u);
+            return;
+        }
     }
     asm volatile(
         HMX_LOAD_MPY_F16("%1", "%2", "%0")

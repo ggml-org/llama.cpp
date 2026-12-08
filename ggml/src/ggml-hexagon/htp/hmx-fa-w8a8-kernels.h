@@ -711,7 +711,11 @@ static inline void hmx_fa_w8a8_gemm_run(
         uint32_t n_row_tiles_64,
         uint32_t n_col_tiles,
         uint32_t n_dot_tiles) {
-
+#if defined(__HVX_ARCH__) && (__HVX_ARCH__ < 73)
+    (void) act_tiles; (void) wt_tiles; (void) wt_bias; (void) out_tiles;
+    (void) n_row_tiles_64; (void) n_col_tiles; (void) n_dot_tiles;
+    return;
+#else
     __builtin_assume(n_row_tiles_64 > 0);
     __builtin_assume(n_col_tiles > 0);
     __builtin_assume(n_dot_tiles > 0);
@@ -758,6 +762,7 @@ static inline void hmx_fa_w8a8_gemm_run(
             asm volatile(HMX_STORE_CVT_CM("%0", "%1") : : "r"(out_lo), "r"(out_cm_rng) : "memory");
         }
     }
+#endif // __HVX_ARCH__ >= 73
 }
 
 typedef struct {

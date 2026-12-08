@@ -948,10 +948,16 @@ static void core_dot_chunk_fp16_short(__fp16 *restrict output, const __fp16 *res
     __builtin_assume(n_dot_tiles > 0);
     __builtin_assume(n_dot_tiles <= 32);
 
+#if !defined(__HVX_ARCH__) || (__HVX_ARCH__ >= 73)
     asm volatile(HMX_SET_BIAS("%0") :: "r"((unsigned int)scales));
+#else
+    (void) scales;
+#endif
 
     const size_t dot_stride = n_dot_tiles * HTP_MM_HMX_TILE_N_ELMS;
+#if !defined(__HVX_ARCH__) || (__HVX_ARCH__ >= 73)
     const uint32_t range = 2048u * n_dot_tiles - 1;
+#endif
 
     for (uint32_t r = 0; r < n_row_tiles; ++r) {
         const __fp16 *row_base = activation + r * dot_stride;
@@ -960,7 +966,11 @@ static void core_dot_chunk_fp16_short(__fp16 *restrict output, const __fp16 *res
 
         for (size_t c = 0; c < n_col_tiles; ++c) {
             asm volatile(HMX_CLRACC_F16());
+#if defined(__HVX_ARCH__) && (__HVX_ARCH__ < 73)
+            hmx_load_mpy_deep_f16_v69(row_base, col_base, n_dot_tiles);
+#else
             asm volatile(HMX_LOAD_MPY_DEEP_F16("%1", "%2", "%0") : : "r"(range), "r"(row_base), "r"(col_base));
+#endif
             asm volatile(HMX_STORE_AFTER_F16("%0", "%1") : : "r"(out_tile), "r"(0) : "memory");
             col_base += dot_stride;
             out_tile += HTP_MM_HMX_TILE_N_ELMS;
@@ -971,15 +981,19 @@ static void core_dot_chunk_fp16_short(__fp16 *restrict output, const __fp16 *res
 static void core_dot_chunk_fp16(__fp16 *restrict output, const __fp16 *restrict activation,
                           const __fp16 *restrict weight, const __fp16 *restrict scales,
                           uint32_t n_row_tiles, uint32_t n_col_tiles, uint32_t n_dot_tiles) {
-    if (n_dot_tiles <= 32) {
+    if (n_dot_tiles <= HMX_DEEP_F16_MAX_TILES) {
         core_dot_chunk_fp16_short(output, activation, weight, scales, n_row_tiles, n_col_tiles, n_dot_tiles);
         return;
     }
     __builtin_assume(n_row_tiles > 0);
     __builtin_assume(n_col_tiles > 0);
-    __builtin_assume(n_dot_tiles > 32);
+    __builtin_assume(n_dot_tiles > HMX_DEEP_F16_MAX_TILES);
 
+#if !defined(__HVX_ARCH__) || (__HVX_ARCH__ >= 73)
     asm volatile(HMX_SET_BIAS("%0") :: "r"((unsigned int)scales));
+#else
+    (void) scales;
+#endif
 
     const size_t dot_stride = n_dot_tiles * HTP_MM_HMX_TILE_N_ELMS;
 
@@ -994,6 +1008,20 @@ static void core_dot_chunk_fp16(__fp16 *restrict output, const __fp16 *restrict 
 
             asm volatile(HMX_CLRACC_F16());
 
+#if defined(__HVX_ARCH__) && (__HVX_ARCH__ < 73)
+            const uint32_t n_loops = n_dot_tiles / HMX_DEEP_F16_MAX_TILES;
+            const uint32_t rem     = n_dot_tiles % HMX_DEEP_F16_MAX_TILES;
+
+            for (uint32_t l = 0; l < n_loops; ++l) {
+                hmx_load_mpy_deep_f16_v69(row_tiles, col_tiles, HMX_DEEP_F16_MAX_TILES);
+                row_tiles += HMX_DEEP_F16_MAX_TILES * HTP_MM_HMX_TILE_N_ELMS;
+                col_tiles += HMX_DEEP_F16_MAX_TILES * HTP_MM_HMX_TILE_N_ELMS;
+            }
+
+            if (rem > 0) {
+                hmx_load_mpy_deep_f16_v69(row_tiles, col_tiles, rem);
+            }
+#else
             const uint32_t n_loops = n_dot_tiles / 32;
             const uint32_t rem = n_dot_tiles % 32;
 
@@ -1007,6 +1035,7 @@ static void core_dot_chunk_fp16(__fp16 *restrict output, const __fp16 *restrict 
                 const uint32_t range = 2048u * rem - 1;
                 asm volatile(HMX_LOAD_MPY_DEEP_F16("%1", "%2", "%0") : : "r"(range), "r"(row_tiles), "r"(col_tiles));
             }
+#endif
 
             asm volatile(HMX_STORE_AFTER_F16("%0", "%1") : : "r"(out_tile), "r"(0) : "memory");
 

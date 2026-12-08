@@ -40,6 +40,25 @@ struct work_queue_s {
     unsigned int      n_workers;
 };
 
+// v69 and older need the HVX lock around every callback; a lock error is fatal
+static void work_queue_execute(work_queue_func_t func, const htp_thread_t * th, unsigned int n, unsigned int i, void * data) {
+#if defined(__HVX_ARCH__) && (__HVX_ARCH__ < 73)
+    int err = qurt_hvx_lock(QURT_HVX_MODE_128B);
+    if (err != 0) {
+        FARF(ERROR, "work-queue: qurt_hvx_lock failed (%d)", err);
+        abort();
+    }
+#endif
+    func(th, n, i, data);
+#if defined(__HVX_ARCH__) && (__HVX_ARCH__ < 73)
+    err = qurt_hvx_unlock();
+    if (err != 0) {
+        FARF(ERROR, "work-queue: qurt_hvx_unlock failed (%d)", err);
+        abort();
+    }
+#endif
+}
+
 static void work_queue_thread(void * context) {
     worker_context_t * me = (worker_context_t *) context;
     work_queue_t       q  = me->queue;
@@ -55,7 +74,9 @@ static void work_queue_thread(void * context) {
             if (atomic_load_explicit(&q->active, memory_order_relaxed)) {
                 hex_pause();
             } else {
+#if !defined(__HVX_ARCH__) || (__HVX_ARCH__ >= 73)
                 qurt_hvx_unlock();
+#endif
                 qurt_futex_wait(&q->active, 0);
             }
             continue;
@@ -65,7 +86,7 @@ static void work_queue_thread(void * context) {
 
         unsigned int n = seqn & 0xffu;
         if (id < n) {
-            q->func(&me->th, n, id, q->data);
+            work_queue_execute(q->func, &me->th, n, id, q->data);
         }
 
         atomic_fetch_sub_explicit(&q->barrier, 1, memory_order_release);
@@ -80,7 +101,7 @@ bool work_queue_run(work_queue_t q, work_queue_func_t func, void * data, unsigne
     }
 
     if (n == 1) {
-        func(&q->context[0].th, 1, 0, data);
+        work_queue_execute(func, &q->context[0].th, 1, 0, data);
         return true;
     }
 
@@ -101,7 +122,7 @@ bool work_queue_run(work_queue_t q, work_queue_func_t func, void * data, unsigne
     atomic_store_explicit(&q->seqn, (++q->last_seqn << 8) | (n & 0xffu), memory_order_release);
 
     // main thread runs job #0
-    func(&q->context[0].th, n, 0, data);
+    work_queue_execute(func, &q->context[0].th, n, 0, data);
 
     while (atomic_load_explicit(&q->barrier, memory_order_relaxed) > 0) {
         hex_pause();

@@ -1,4 +1,29 @@
 #include "matmul-hmx-w8a8.h"
+
+#if defined(__HVX_ARCH__) && (__HVX_ARCH__ < 73)
+// W8A8 fixed-point INT HMX instructions (cvt.ub = acc, mxmem:cm = cvt) require Hexagon v73+.
+// On v69, host caps MM_SELECT <= 2 so FP16 HMX / HVX kernels are selected instead.
+int hmx_w8a8_mm_2d(struct htp_ops_context * octx, const struct htp_mm_kernel_params * kparams, const hmx_mm_2d_params_t * p) {
+    (void) octx; (void) kparams; (void) p;
+    return HTP_STATUS_NO_SUPPORT;
+}
+int hmx_w8a8_mm_batched(struct htp_ops_context * octx, const struct htp_mm_kernel_params * kparams, const hmx_mm_batched_params_t * params) {
+    (void) octx; (void) kparams; (void) params;
+    return HTP_STATUS_NO_SUPPORT;
+}
+int hmx_w8a8_mm_nx_2d(struct htp_ops_context * octx, const struct htp_mm_kernel_params * kparams) {
+    (void) octx; (void) kparams;
+    return HTP_STATUS_NO_SUPPORT;
+}
+int hmx_w8a8_mm_nx_glu_2d(struct htp_ops_context * octx, const struct htp_mm_kernel_params * kparams) {
+    (void) octx; (void) kparams;
+    return HTP_STATUS_NO_SUPPORT;
+}
+int hmx_w8a8_mm_id_2d(struct htp_ops_context * octx, const struct htp_mm_kernel_params * kparams, const hmx_mm_id_2d_params_t * p) {
+    (void) octx; (void) kparams; (void) p;
+    return HTP_STATUS_NO_SUPPORT;
+}
+#else
 #include "hmx-mm-w8a8-kernels.h"
 
 // --- W8A8 HMX Threaded Helpers ---
@@ -2495,3 +2520,4 @@ int hmx_w8a8_mm_id_2d(
 
     return 0;
 }
+#endif // __HVX_ARCH__ >= 73
