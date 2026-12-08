@@ -1355,8 +1355,6 @@ void rpc_dispatcher::graph_compute(uint32_t device, const ggml_cgraph * cgraph) 
 
 void rpc_dispatcher::free_buffer(uint64_t remote_ptr) {
     // the server discards all of its cached graphs when a buffer is freed, forget them here too
-    // so that the next graph_compute resends the graph instead of requesting a recompute
-    // the lock keeps a concurrent graph_compute from being cached between the two
     std::lock_guard<std::mutex> lock(graph_mutex);
     graph_uids.clear();
     call<RPC_CMD_FREE_BUFFER>({ remote_ptr });
