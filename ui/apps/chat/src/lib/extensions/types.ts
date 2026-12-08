@@ -4,10 +4,14 @@
  * same contract.
  */
 
-import type { ComposerAttachments, ComposerCommand, ComposerPicker } from './points/composer';
-import type { AttachmentRenderer, MessageRenderer } from './points/renderers';
-import type { SettingsAction } from './points/settings';
-import type { FlowHook, ToolProvider } from './points/tools';
+import type { SettingsAction } from '#lib/extensions/index.ts';
+import type {
+	ComposerAttachments,
+	ComposerCommand,
+	ComposerPicker
+} from '#lib/extensions/points/composer.ts';
+import type { AttachmentRenderer, MessageRenderer } from '#lib/extensions/points/renderers.ts';
+import type { FlowHook, ToolProvider } from '#lib/extensions/points/tools.ts';
 
 /** An extension the app is composed with, before its code is loaded. */
 export interface ExtensionManifest {

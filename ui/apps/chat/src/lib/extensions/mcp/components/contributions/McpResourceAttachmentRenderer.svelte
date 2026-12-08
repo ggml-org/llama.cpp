@@ -1,8 +1,10 @@
 <script lang="ts">
-	import type { AttachmentRendererProps } from '../../../points/renderers';
-	import ChatAttachmentsListItemMcpResource from '../chat/ChatAttachmentsListItemMcpResource.svelte';
-	import DialogMcpResourcePreview from '../dialogs/DialogMcpResourcePreview.svelte';
 	import { AttachmentType } from '#lib/enums/index.ts';
+	import {
+		ChatAttachmentsListItemMcpResource,
+		DialogMcpResourcePreview
+	} from '#lib/extensions/mcp/components/index.ts';
+	import type { AttachmentRendererProps } from '#lib/extensions/points/renderers.ts';
 	import type { DatabaseMessageExtraMcpResource, MCPResourceAttachment } from '#lib/types/index.ts';
 
 	let { class: className = '', item }: AttachmentRendererProps = $props();

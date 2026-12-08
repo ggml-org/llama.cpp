@@ -1,9 +1,9 @@
 <script lang="ts">
-	import { mcpStore } from '../../../stores/index.svelte';
 	import { Card } from '@ggml-org/llama-ui/ui/card';
 	import * as Tooltip from '@ggml-org/llama-ui/ui/tooltip';
 	import { TruncatedText } from '#lib/components/app/misc/index.ts';
 	import { McpPromptVariant } from '#lib/enums/index.ts';
+	import { mcpStore } from '#lib/extensions/mcp/stores/index.svelte.ts';
 	import type { DatabaseMessageExtraMcpPrompt } from '#lib/types/index.ts';
 	import { SvelteMap } from 'svelte/reactivity';
 

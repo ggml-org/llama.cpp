@@ -1,9 +1,9 @@
 <script lang="ts">
-	import { mcpStore } from '../../stores/index.svelte';
 	import * as Tooltip from '@ggml-org/llama-ui/ui/tooltip';
 	import { AlertCircle, Loader2 } from '@lucide/svelte';
 	import { X } from '@lucide/svelte';
 	import { ActionIcon } from '#lib/components/app/index.ts';
+	import { mcpStore } from '#lib/extensions/mcp/stores/index.svelte.ts';
 	import type { MCPResourceAttachment } from '#lib/types/index.ts';
 	import { getResourceDisplayName, getResourceIcon } from '#lib/utils/index.ts';
 

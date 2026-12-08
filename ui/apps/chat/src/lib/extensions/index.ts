@@ -6,14 +6,14 @@ export type {
 	ComposerPicker,
 	ComposerPickerExports,
 	ComposerPickerProps
-} from './points/composer';
+} from '#lib/extensions/points/composer.ts';
 export { findAttachmentRenderer, findMessageRenderer } from './points/renderers';
 export type {
 	AttachmentRenderer,
 	AttachmentRendererProps,
 	MessageRenderer,
 	MessageRendererProps
-} from './points/renderers';
+} from '#lib/extensions/points/renderers.ts';
 export type { SettingsAction } from './points/settings';
 export type {
 	FlowHook,
@@ -23,7 +23,7 @@ export type {
 	ToolProviderCall,
 	ToolProviderEmptyHint,
 	ToolProviderEntry
-} from './points/tools';
+} from '#lib/extensions/points/tools.ts';
 export { ExtensionRegistry, extensions } from './registry.svelte';
 export type {
 	Extension,
@@ -31,4 +31,4 @@ export type {
 	ExtensionManifest,
 	ExtensionPoint,
 	ExtensionPoints
-} from './types';
+} from '#lib/extensions/types.ts';

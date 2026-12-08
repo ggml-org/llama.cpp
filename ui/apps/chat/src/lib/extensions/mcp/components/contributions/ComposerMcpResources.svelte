@@ -1,8 +1,10 @@
 <script lang="ts">
-	import type { ComposerAttachmentsProps } from '../../../points/composer';
-	import { mcpStore } from '../../stores/index.svelte';
-	import ChatFormMcpResourcesList from '../chat/ChatFormMcpResourcesList.svelte';
-	import DialogMcpResourcesBrowser from '../dialogs/DialogMcpResourcesBrowser.svelte';
+	import {
+		ChatFormMcpResourcesList,
+		DialogMcpResourcesBrowser
+	} from '#lib/extensions/mcp/components/index.ts';
+	import { mcpStore } from '#lib/extensions/mcp/stores/index.svelte.ts';
+	import type { ComposerAttachmentsProps } from '#lib/extensions/points/composer.ts';
 	import type { MCPResourceInfo } from '#lib/types/index.ts';
 
 	let { class: className }: ComposerAttachmentsProps = $props();

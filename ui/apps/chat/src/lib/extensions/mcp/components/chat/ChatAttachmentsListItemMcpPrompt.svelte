@@ -1,8 +1,8 @@
 <script lang="ts">
-	import ChatMessageMcpPromptContent from './ChatMessageMcpPrompt/ChatMessageMcpPromptContent.svelte';
 	import { X } from '@lucide/svelte';
 	import { ActionIcon } from '#lib/components/app/index.ts';
 	import { McpPromptVariant } from '#lib/enums/index.ts';
+	import { ChatMessageMcpPromptContent } from '#lib/extensions/mcp/components/index.ts';
 	import type { DatabaseMessageExtraMcpPrompt } from '#lib/types/index.ts';
 
 	interface Props {

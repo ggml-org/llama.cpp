@@ -1,7 +1,4 @@
 <script lang="ts">
-	import { mcpStore } from '../../../stores/index.svelte';
-	import ChatFormPickerItemHeader from '../ChatFormPickerItemHeader.svelte';
-	import ChatFormPromptPickerArgumentForm from './ChatFormPromptPickerArgumentForm.svelte';
 	import { Badge } from '@ggml-org/llama-ui/ui/badge';
 	import {
 		ChatFormPickerList,
@@ -10,6 +7,11 @@
 		ChatFormPickerPopover
 	} from '#lib/components/app/chat/index.ts';
 	import { KeyboardKey } from '#lib/enums/index.ts';
+	import {
+		ChatFormPickerItemHeader,
+		ChatFormPromptPickerArgumentForm
+	} from '#lib/extensions/mcp/components/index.ts';
+	import { mcpStore } from '#lib/extensions/mcp/stores/index.svelte.ts';
 	import type { GetPromptResult, MCPPromptInfo, MCPServerSettingsEntry } from '#lib/types/index.ts';
 	import { debounce, uuid } from '#lib/utils/index.ts';
 	import { SvelteMap } from 'svelte/reactivity';

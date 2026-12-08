@@ -10,6 +10,7 @@
  * BroadcastChannel to every tab of the app.
  */
 
+import type { FetchLike } from '@modelcontextprotocol/client';
 import {
 	MCP_OAUTH_CALLBACK_PARAM,
 	mcpOAuthFetch,
@@ -19,8 +20,7 @@ import {
 	mcpOAuthStorage,
 	MCPService,
 	watchSignInRequired
-} from '../client';
-import type { FetchLike } from '@modelcontextprotocol/client';
+} from '#lib/extensions/mcp/client.ts';
 import { createSubscriber, SvelteMap, SvelteSet } from 'svelte/reactivity';
 
 const CHANNEL_NAME = 'llama-mcp-oauth';

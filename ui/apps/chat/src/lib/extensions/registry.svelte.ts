@@ -12,7 +12,7 @@ import type {
 	ExtensionManifest,
 	ExtensionPoint,
 	ExtensionPoints
-} from './types';
+} from '#lib/extensions/types.ts';
 
 interface Contribution {
 	owner: string;

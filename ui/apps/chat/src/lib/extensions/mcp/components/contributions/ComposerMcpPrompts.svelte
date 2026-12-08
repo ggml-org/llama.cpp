@@ -1,7 +1,11 @@
 <script lang="ts">
-	import type { ComposerPickerProps } from '../../../points/composer';
-	import { addLoadingPrompt, failLoadingPrompt, fillLoadedPrompt } from '../../composer-prompts';
-	import ChatFormPickerMcpPrompts from '../chat/ChatFormPickerMcpPrompts/ChatFormPickerMcpPrompts.svelte';
+	import { ChatFormPickerMcpPrompts } from '#lib/extensions/mcp/components/index.ts';
+	import {
+		addLoadingPrompt,
+		failLoadingPrompt,
+		fillLoadedPrompt
+	} from '#lib/extensions/mcp/composer-prompts.ts';
+	import type { ComposerPickerProps } from '#lib/extensions/points/composer.ts';
 
 	let { anchor, composer, isOpen, onClose, query }: ComposerPickerProps = $props();
 

@@ -1,10 +1,10 @@
 <script lang="ts">
-	import { mcpStore } from '../stores/index.svelte';
 	import { Button } from '@ggml-org/llama-ui/ui/button';
 	import { AlertCircle, Download, FileText, Loader2 } from '@lucide/svelte';
 	import { ActionIconCopyToClipboard } from '#lib/components/app/index.ts';
 	import { ICON_CLASS_DEFAULT } from '#lib/constants/index.ts';
 	import { MimeTypeApplication, MimeTypeText } from '#lib/enums/index.ts';
+	import { mcpStore } from '#lib/extensions/mcp/stores/index.svelte.ts';
 	import type { MCPResourceContent, MCPResourceInfo } from '#lib/types/index.ts';
 	import {
 		createBase64DataUrl,

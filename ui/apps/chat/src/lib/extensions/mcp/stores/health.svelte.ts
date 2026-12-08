@@ -7,10 +7,10 @@
  * probes draw from and promote into.
  */
 
-import { MCPService } from '../client';
 import { MCPConnectionPhase, MCPLogLevel } from '@ggml-org/llama-mcp';
 import { DEFAULT_MCP_CONFIG } from '#lib/constants/index.ts';
 import { HealthCheckStatus } from '#lib/enums/index.ts';
+import { MCPService } from '#lib/extensions/mcp/client.ts';
 import type {
 	ClientCapabilities,
 	HealthCheckParams,

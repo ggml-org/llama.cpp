@@ -3,11 +3,11 @@
  * MCP prompts, and the resources attached to the next message.
  */
 
-import type { ExtensionContext } from '../types';
-import ComposerMcpPrompts from './components/contributions/ComposerMcpPrompts.svelte';
-import ComposerMcpResources from './components/contributions/ComposerMcpResources.svelte';
-import { mcpStore } from './stores/index.svelte';
 import { ToolSource } from '#lib/enums/index.ts';
+import ComposerMcpPrompts from '#lib/extensions/mcp/components/contributions/ComposerMcpPrompts.svelte';
+import ComposerMcpResources from '#lib/extensions/mcp/components/contributions/ComposerMcpResources.svelte';
+import { mcpStore } from '#lib/extensions/mcp/stores/index.svelte.ts';
+import type { ExtensionContext } from '#lib/extensions/types.ts';
 import { conversationsStore } from '#lib/stores/index.ts';
 
 export const MCP_PROMPTS_PICKER_ID = 'mcp-prompts';

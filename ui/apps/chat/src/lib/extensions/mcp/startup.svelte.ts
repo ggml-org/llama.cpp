@@ -1,4 +1,4 @@
-import { mcpStore } from './stores/index.svelte';
+import { mcpStore } from '#lib/extensions/mcp/stores/index.svelte.ts';
 import { untrack } from 'svelte';
 
 /**

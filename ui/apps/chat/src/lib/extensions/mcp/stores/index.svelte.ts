@@ -9,11 +9,6 @@
  * MCPService for the protocol layer.
  */
 
-import { mcpOAuthStorage, MCPService } from '../client';
-import { mcpOAuthFlow } from '../oauth/flow.svelte';
-// direct imports between stores, not via the barrel, to avoid circular deps
-import { MCPHealthCheckManager, type McpHealthHost } from './health.svelte';
-import { mcpResourceStore } from './resources.svelte';
 import { MCPConnectionPhase, MCPRefType } from '@ggml-org/llama-mcp';
 import type { ListChangedHandlers } from '@modelcontextprotocol/client';
 import { AGENTIC_ENABLED, SETTINGS_KEYS } from '#lib/constants/index.ts';
@@ -24,9 +19,15 @@ import {
 	MCP_SERVER_ID_PREFIX
 } from '#lib/constants/index.ts';
 import { ColorMode, HealthCheckStatus } from '#lib/enums/index.ts';
-import { serverStore } from '#lib/stores/llama-server.svelte.ts';
-import { settingsStore } from '#lib/stores/settings/index.svelte.ts';
-import { toolsStore } from '#lib/stores/tools.svelte.ts';
+import { mcpOAuthStorage, MCPService } from '#lib/extensions/mcp/client.ts';
+import { mcpOAuthFlow } from '#lib/extensions/mcp/oauth/flow.svelte.ts';
+// direct imports between stores, not via the barrel, to avoid circular deps
+import {
+	MCPHealthCheckManager,
+	type McpHealthHost
+} from '#lib/extensions/mcp/stores/health.svelte.ts';
+import { mcpResourceStore } from '#lib/extensions/mcp/stores/resources.svelte.ts';
+import { serverStore, settingsStore, toolsStore } from '#lib/stores/index.ts';
 import type { DatabaseMessageExtraMcpResource } from '#lib/types/database.js';
 import type {
 	GetPromptResult,

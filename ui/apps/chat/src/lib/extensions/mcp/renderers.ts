@@ -3,11 +3,11 @@
  * an MCP prompt, and the MCP items of an attachments list.
  */
 
-import type { ExtensionContext } from '../types';
-import McpPromptAttachmentRenderer from './components/contributions/McpPromptAttachmentRenderer.svelte';
-import McpPromptMessageRenderer from './components/contributions/McpPromptMessageRenderer.svelte';
-import McpResourceAttachmentRenderer from './components/contributions/McpResourceAttachmentRenderer.svelte';
 import { AttachmentType, MessageRole } from '#lib/enums/index.ts';
+import McpPromptAttachmentRenderer from '#lib/extensions/mcp/components/contributions/McpPromptAttachmentRenderer.svelte';
+import McpPromptMessageRenderer from '#lib/extensions/mcp/components/contributions/McpPromptMessageRenderer.svelte';
+import McpResourceAttachmentRenderer from '#lib/extensions/mcp/components/contributions/McpResourceAttachmentRenderer.svelte';
+import type { ExtensionContext } from '#lib/extensions/types.ts';
 import type { DatabaseMessage } from '#lib/types/index.ts';
 import { isMcpPrompt, isMcpResource } from '#lib/utils/index.ts';
 

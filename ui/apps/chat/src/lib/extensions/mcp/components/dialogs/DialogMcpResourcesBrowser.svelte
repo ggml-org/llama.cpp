@@ -1,12 +1,14 @@
 <script lang="ts">
-	import { mcpStore } from '../../stores/index.svelte';
-	import McpResourcePreview from '../McpResourcePreview.svelte';
-	import McpResourcesBrowser from '../McpResourcesBrowser/McpResourcesBrowser.svelte';
-	import McpResourceTemplateForm from '../McpResourceTemplateForm.svelte';
 	import { Button } from '@ggml-org/llama-ui/ui/button';
 	import * as Dialog from '@ggml-org/llama-ui/ui/dialog';
 	import { Braces, FolderOpen, Loader2, Plus, X } from '@lucide/svelte';
 	import { ICON_CLASS_DEFAULT, PANEL_CLOSE_MOBILE_CLASS } from '#lib/constants/index.ts';
+	import {
+		McpResourcePreview,
+		McpResourcesBrowser,
+		McpResourceTemplateForm
+	} from '#lib/extensions/mcp/components/index.ts';
+	import { mcpStore } from '#lib/extensions/mcp/stores/index.svelte.ts';
 	import { deviceStore } from '#lib/stores/index.ts';
 	import type {
 		MCPResourceContent,

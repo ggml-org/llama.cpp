@@ -1,10 +1,10 @@
 <script lang="ts">
-	import type { ToolGroupIdentityProps } from '../../../points/tools';
-	import { LLAMA_SERVER_MCP_GROUP_PREFIX } from '../../llama-server';
-	import { mcpStore } from '../../stores/index.svelte';
-	import McpServerIdentity from '../McpServerIdentity.svelte';
 	import { SquareTerminal } from '@lucide/svelte';
 	import { ICON_CLASS_DEFAULT } from '#lib/constants/index.ts';
+	import { McpServerIdentity } from '#lib/extensions/mcp/components/index.ts';
+	import { LLAMA_SERVER_MCP_GROUP_PREFIX } from '#lib/extensions/mcp/llama-server.ts';
+	import { mcpStore } from '#lib/extensions/mcp/stores/index.svelte.ts';
+	import type { ToolGroupIdentityProps } from '#lib/extensions/points/tools.ts';
 
 	let { groupId, label }: ToolGroupIdentityProps = $props();
 </script>

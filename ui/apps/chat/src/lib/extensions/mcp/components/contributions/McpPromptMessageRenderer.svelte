@@ -1,7 +1,7 @@
 <script lang="ts">
-	import type { MessageRendererProps } from '../../../points/renderers';
-	import ChatMessageMcpPrompt from '../chat/ChatMessageMcpPrompt/ChatMessageMcpPrompt.svelte';
 	import { AttachmentType } from '#lib/enums/index.ts';
+	import { ChatMessageMcpPrompt } from '#lib/extensions/mcp/components/index.ts';
+	import type { MessageRendererProps } from '#lib/extensions/points/renderers.ts';
 
 	let { class: className = '', message }: MessageRendererProps = $props();
 

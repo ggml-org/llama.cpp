@@ -1,8 +1,8 @@
 <script lang="ts">
-	import { mcpStore } from '../../stores/index.svelte';
-	import McpResourcesBrowserEmptyState from './McpResourcesBrowserEmptyState.svelte';
-	import McpResourcesBrowserHeader from './McpResourcesBrowserHeader.svelte';
-	import McpResourcesBrowserServerItem from './McpResourcesBrowserServerItem.svelte';
+	import McpResourcesBrowserEmptyState from '#lib/extensions/mcp/components/McpResourcesBrowser/McpResourcesBrowserEmptyState.svelte';
+	import McpResourcesBrowserHeader from '#lib/extensions/mcp/components/McpResourcesBrowser/McpResourcesBrowserHeader.svelte';
+	import McpResourcesBrowserServerItem from '#lib/extensions/mcp/components/McpResourcesBrowser/McpResourcesBrowserServerItem.svelte';
+	import { mcpStore } from '#lib/extensions/mcp/stores/index.svelte.ts';
 	import type {
 		MCPResourceInfo,
 		MCPResourceTemplateInfo,

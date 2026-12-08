@@ -5,15 +5,6 @@
  * an agentic flow takes on the connections.
  */
 
-import type { FlowHook, ToolProvider, ToolProviderEntry } from '../points/tools';
-import type { ExtensionContext } from '../types';
-import McpToolGroupIdentity from './components/contributions/McpToolGroupIdentity.svelte';
-import {
-	executeLlamaServerMcpTool,
-	isLlamaServerMcpTool,
-	llamaServerMcpServers
-} from './llama-server';
-import { mcpStore } from './stores/index.svelte';
 import {
 	HealthCheckStatus,
 	JsonSchemaType,
@@ -21,6 +12,15 @@ import {
 	ToolCallType,
 	ToolSource
 } from '#lib/enums/index.ts';
+import McpToolGroupIdentity from '#lib/extensions/mcp/components/contributions/McpToolGroupIdentity.svelte';
+import {
+	executeLlamaServerMcpTool,
+	isLlamaServerMcpTool,
+	llamaServerMcpServers
+} from '#lib/extensions/mcp/llama-server.ts';
+import { mcpStore } from '#lib/extensions/mcp/stores/index.svelte.ts';
+import type { FlowHook, ToolProvider, ToolProviderEntry } from '#lib/extensions/points/tools.ts';
+import type { ExtensionContext } from '#lib/extensions/types.ts';
 // direct imports of the stores, not via the barrel, to avoid circular deps
 import { conversationsStore } from '#lib/stores/conversations/index.svelte.ts';
 import { toolsStore } from '#lib/stores/tools.svelte.ts';

@@ -7,7 +7,7 @@ import { tabsStore } from './tabs.svelte';
 import { toolsStore } from './tools.svelte';
 import { versionStore } from './version.svelte';
 import { BUILT_IN_EXTENSIONS } from '#lib/extensions/builtin.ts';
-import { extensions } from '#lib/extensions/registry.svelte.ts';
+import { extensions } from '#lib/extensions/index.ts';
 import { MigrationService } from '#lib/services/migration.service.ts';
 import { validateApiKey } from '#lib/utils/api-key-validation.ts';
 import { browser } from '$app/env';

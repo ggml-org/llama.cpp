@@ -1,18 +1,20 @@
 <script lang="ts">
-	import { mcpOAuthFlow } from '../../oauth/flow.svelte';
-	import { mcpStore } from '../../stores/index.svelte';
-	import McpConnectionLogs from '../McpConnectionLogs.svelte';
-	import McpServerInfo from '../McpServerInfo.svelte';
-	import McpServerCardActions from './McpServerCardActions.svelte';
-	import McpServerCardDeleteDialog from './McpServerCardDeleteDialog.svelte';
-	import McpServerCardEditForm from './McpServerCardEditForm.svelte';
-	import McpServerCardHeader from './McpServerCardHeader.svelte';
-	import McpServerCardSignIn from './McpServerCardSignIn.svelte';
-	import McpServerCardToolsList from './McpServerCardToolsList.svelte';
 	import * as Card from '@ggml-org/llama-ui/ui/card';
 	import { Skeleton } from '@ggml-org/llama-ui/ui/skeleton';
 	import { ICON_CLASS_DEFAULT, MCP_SERVER_CARD_SURFACE_CLASS } from '#lib/constants/index.ts';
 	import { HealthCheckStatus } from '#lib/enums/index.ts';
+	import {
+		McpConnectionLogs,
+		McpServerCardActions,
+		McpServerCardDeleteDialog,
+		McpServerCardEditForm,
+		McpServerCardHeader,
+		McpServerCardToolsList,
+		McpServerInfo
+	} from '#lib/extensions/mcp/components/index.ts';
+	import McpServerCardSignIn from '#lib/extensions/mcp/components/McpServerCard/McpServerCardSignIn.svelte';
+	import { mcpOAuthFlow } from '#lib/extensions/mcp/oauth/flow.svelte.ts';
+	import { mcpStore } from '#lib/extensions/mcp/stores/index.svelte.ts';
 	import type { HealthCheckState, MCPServerSettingsEntry } from '#lib/types/index.ts';
 	import { tick } from 'svelte';
 

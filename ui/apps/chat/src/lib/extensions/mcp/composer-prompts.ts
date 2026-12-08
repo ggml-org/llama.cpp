@@ -3,7 +3,6 @@
  * prompt while its content loads, then holds the content or the error.
  */
 
-import type { ComposerHandle } from '../points/composer';
 import { INITIAL_FILE_SIZE, PROMPT_CONTENT_SEPARATOR } from '#lib/constants/index.ts';
 import {
 	ContentPartType,
@@ -11,6 +10,7 @@ import {
 	MimeTypeText,
 	SpecialFileType
 } from '#lib/enums/index.ts';
+import type { ComposerHandle } from '#lib/extensions/points/composer.ts';
 import type {
 	ChatUploadedFile,
 	GetPromptResult,

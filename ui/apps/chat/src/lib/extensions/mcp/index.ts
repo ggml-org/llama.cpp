@@ -8,13 +8,13 @@
  * group of extension points. The core does not import any of it.
  */
 
-import type { Extension } from '../types';
-import { contributeComposer } from './composer';
-import { contributeRenderers } from './renderers';
-import { contributeSettings } from './settings';
-import { startSignIn } from './sign-in';
-import { startHealthChecks } from './startup.svelte';
-import { contributeTools } from './tools';
+import { contributeComposer } from '#lib/extensions/mcp/composer.ts';
+import { contributeRenderers } from '#lib/extensions/mcp/renderers.ts';
+import { contributeSettings } from '#lib/extensions/mcp/settings.ts';
+import { startSignIn } from '#lib/extensions/mcp/sign-in.ts';
+import { startHealthChecks } from '#lib/extensions/mcp/startup.svelte.ts';
+import { contributeTools } from '#lib/extensions/mcp/tools.ts';
+import type { Extension } from '#lib/extensions/types.ts';
 
 const mcp: Extension = {
 	activate(ctx) {

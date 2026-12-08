@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { mcpStore } from '../../stores/index.svelte';
+	import { mcpStore } from '#lib/extensions/mcp/stores/index.svelte.ts';
 	import type { MCPServerSettingsEntry } from '#lib/types/index.ts';
 	import type { Snippet } from 'svelte';
 

@@ -1,10 +1,12 @@
 <script lang="ts">
-	import McpCapabilitiesBadges from '../McpCapabilitiesBadges.svelte';
-	import McpServerIdentity from '../McpServerIdentity.svelte';
 	import { MCPTransportType } from '@ggml-org/llama-mcp';
 	import { Badge } from '@ggml-org/llama-ui/ui/badge';
 	import { Switch } from '@ggml-org/llama-ui/ui/switch';
 	import { MCP_TRANSPORT_ICONS, MCP_TRANSPORT_LABELS } from '#lib/constants/index.ts';
+	import {
+		McpCapabilitiesBadges,
+		McpServerIdentity
+	} from '#lib/extensions/mcp/components/index.ts';
 	import type { MCPCapabilitiesInfo, MCPServerInfo } from '#lib/types/index.ts';
 
 	interface Props {

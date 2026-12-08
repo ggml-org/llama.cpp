@@ -1,8 +1,4 @@
 <script lang="ts">
-	import { REDACTED_HEADERS } from '../../client';
-	import { mcpStore } from '../../stores/index.svelte';
-	import McpServerCardCompact from '../McpServerCard/McpServerCardCompact.svelte';
-	import McpServerForm from '../McpServerForm.svelte';
 	import { Button } from '@ggml-org/llama-ui/ui/button';
 	import * as Dialog from '@ggml-org/llama-ui/ui/dialog';
 	import {
@@ -12,6 +8,9 @@
 		RECOMMENDED_MCP_SERVERS
 	} from '#lib/constants/index.ts';
 	import { BooleanString, HealthCheckStatus } from '#lib/enums/index.ts';
+	import { REDACTED_HEADERS } from '#lib/extensions/mcp/client.ts';
+	import { McpServerCardCompact, McpServerForm } from '#lib/extensions/mcp/components/index.ts';
+	import { mcpStore } from '#lib/extensions/mcp/stores/index.svelte.ts';
 	import { deviceStore } from '#lib/stores/index.ts';
 	import { canonicalizeServerUrl, parseHeadersToArray, uuid } from '#lib/utils/index.ts';
 	import { browser } from '$app/env';

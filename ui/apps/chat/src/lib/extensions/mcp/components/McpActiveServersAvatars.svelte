@@ -1,9 +1,9 @@
 <script lang="ts">
-	import { mcpStore } from '../stores/index.svelte';
 	import * as Tooltip from '@ggml-org/llama-ui/ui/tooltip';
 	import { McpLogo } from '#lib/components/app/misc/index.ts';
 	import { ICON_CLASS_DEFAULT, MAX_DISPLAYED_MCP_AVATARS } from '#lib/constants/index.ts';
 	import { HealthCheckStatus, ToolSource } from '#lib/enums/index.ts';
+	import { mcpStore } from '#lib/extensions/mcp/stores/index.svelte.ts';
 	import { conversationsStore } from '#lib/stores/index.ts';
 
 	interface Props {

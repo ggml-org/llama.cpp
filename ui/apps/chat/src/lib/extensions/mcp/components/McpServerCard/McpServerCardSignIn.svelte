@@ -1,12 +1,12 @@
 <script lang="ts">
-	import { mcpOAuthRedirectUrl } from '../../client';
-	import { mcpOAuthFlow } from '../../oauth/flow.svelte';
-	import { mcpStore } from '../../stores/index.svelte';
 	import { Button } from '@ggml-org/llama-ui/ui/button';
 	import { Input } from '@ggml-org/llama-ui/ui/input';
 	import { Label } from '@ggml-org/llama-ui/ui/label';
 	import { KeyRound, Loader2, LogIn, LogOut, ShieldCheck } from '@lucide/svelte';
 	import { ActionIconCopyToClipboard } from '#lib/components/app/index.ts';
+	import { mcpOAuthRedirectUrl } from '#lib/extensions/mcp/client.ts';
+	import { mcpOAuthFlow } from '#lib/extensions/mcp/oauth/flow.svelte.ts';
+	import { mcpStore } from '#lib/extensions/mcp/stores/index.svelte.ts';
 	import type { MCPServerSettingsEntry } from '#lib/types/index.ts';
 
 	interface Props {

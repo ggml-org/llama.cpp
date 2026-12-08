@@ -1,8 +1,11 @@
 <script lang="ts">
-	import { LLAMA_SERVER_MCP_CONFIG_EXAMPLE, LLAMA_SERVER_MCP_CONFIG_OPTION } from '../llama-server';
 	import * as Collapsible from '@ggml-org/llama-ui/ui/collapsible';
 	import { ChevronDown, ChevronRight, SquareTerminal } from '@lucide/svelte';
 	import { ActionIconCopyToClipboard } from '#lib/components/app/index.ts';
+	import {
+		LLAMA_SERVER_MCP_CONFIG_EXAMPLE,
+		LLAMA_SERVER_MCP_CONFIG_OPTION
+	} from '#lib/extensions/mcp/llama-server.ts';
 
 	interface Props {
 		class?: string;

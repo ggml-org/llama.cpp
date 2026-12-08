@@ -26,7 +26,7 @@ import {
 	ReasoningEffort,
 	StreamConnectionState
 } from '#lib/enums/index.ts';
-import { extensions } from '#lib/extensions/registry.svelte.ts';
+import { extensions } from '#lib/extensions/index.ts';
 import { ChatService } from '#lib/services/chat.service.ts';
 import { DatabaseService } from '#lib/services/database.service.ts';
 import { agenticStore } from '#lib/stores/agentic/index.svelte.ts';

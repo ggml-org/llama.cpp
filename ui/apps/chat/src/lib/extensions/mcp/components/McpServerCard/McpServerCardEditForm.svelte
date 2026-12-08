@@ -1,6 +1,6 @@
 <script lang="ts">
-	import McpServerForm from '../McpServerForm.svelte';
 	import { Button } from '@ggml-org/llama-ui/ui/button';
+	import { McpServerForm } from '#lib/extensions/mcp/components/index.ts';
 	import { parseHeadersToArray } from '#lib/utils/index.ts';
 
 	interface Props {

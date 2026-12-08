@@ -1,17 +1,19 @@
 <script lang="ts">
-	import { llamaServerMcpServers } from '../../llama-server';
-	import { mcpStore } from '../../stores/index.svelte';
-	import { enableAllToolsForServer } from '../../tools';
-	import DialogMcpResourcesBrowser from '../dialogs/DialogMcpResourcesBrowser.svelte';
-	import DialogMcpServerAddNew from '../dialogs/DialogMcpServerAddNew.svelte';
-	import McpLlamaServerCard from '../McpLlamaServerCard.svelte';
-	import McpLlamaServerHowTo from '../McpLlamaServerHowTo.svelte';
-	import McpServerCard from '../McpServerCard/McpServerCard.svelte';
-	import McpServerCardSkeleton from '../McpServerCardSkeleton.svelte';
 	import { Button } from '@ggml-org/llama-ui/ui/button';
 	import * as Empty from '@ggml-org/llama-ui/ui/empty';
 	import { Plus } from '@lucide/svelte';
 	import { HealthCheckStatus } from '#lib/enums/index.ts';
+	import {
+		DialogMcpResourcesBrowser,
+		DialogMcpServerAddNew,
+		McpServerCard,
+		McpServerCardSkeleton
+	} from '#lib/extensions/mcp/components/index.ts';
+	import McpLlamaServerCard from '#lib/extensions/mcp/components/McpLlamaServerCard.svelte';
+	import McpLlamaServerHowTo from '#lib/extensions/mcp/components/McpLlamaServerHowTo.svelte';
+	import { llamaServerMcpServers } from '#lib/extensions/mcp/llama-server.ts';
+	import { mcpStore } from '#lib/extensions/mcp/stores/index.svelte.ts';
+	import { enableAllToolsForServer } from '#lib/extensions/mcp/tools.ts';
 	import { goto } from '#lib/utils/navigation.ts';
 	import { page } from '$app/state';
 	import { onMount } from 'svelte';

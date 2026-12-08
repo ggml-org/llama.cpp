@@ -1,16 +1,16 @@
 <script lang="ts">
-	import { mcpStore } from '../../stores/index.svelte';
-	import McpServerIdentity from '../McpServerIdentity.svelte';
+	import { Checkbox } from '@ggml-org/llama-ui/ui/checkbox';
+	import * as Collapsible from '@ggml-org/llama-ui/ui/collapsible';
+	import { Braces, ChevronDown, ChevronRight, FolderOpen, Loader2 } from '@lucide/svelte';
+	import { ICON_CLASS_DEFAULT } from '#lib/constants/index.ts';
+	import { McpServerIdentity } from '#lib/extensions/mcp/components/index.ts';
 	import {
 		buildResourceTree,
 		countTreeResources,
 		type ResourceTreeNode,
 		sortTreeChildren
-	} from './mcp-resources-browser';
-	import { Checkbox } from '@ggml-org/llama-ui/ui/checkbox';
-	import * as Collapsible from '@ggml-org/llama-ui/ui/collapsible';
-	import { Braces, ChevronDown, ChevronRight, FolderOpen, Loader2 } from '@lucide/svelte';
-	import { ICON_CLASS_DEFAULT } from '#lib/constants/index.ts';
+	} from '#lib/extensions/mcp/components/McpResourcesBrowser/mcp-resources-browser.ts';
+	import { mcpStore } from '#lib/extensions/mcp/stores/index.svelte.ts';
 	import type {
 		MCPResourceInfo,
 		MCPResourceTemplateInfo,

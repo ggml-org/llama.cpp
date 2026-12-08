@@ -1,7 +1,7 @@
 <script lang="ts">
-	import type { AttachmentRendererProps } from '../../../points/renderers';
-	import ChatAttachmentsListItemMcpPrompt from '../chat/ChatAttachmentsListItemMcpPrompt.svelte';
 	import { AttachmentType } from '#lib/enums/index.ts';
+	import { ChatAttachmentsListItemMcpPrompt } from '#lib/extensions/mcp/components/index.ts';
+	import type { AttachmentRendererProps } from '#lib/extensions/points/renderers.ts';
 	import type { DatabaseMessageExtraMcpPrompt } from '#lib/types/index.ts';
 
 	let {

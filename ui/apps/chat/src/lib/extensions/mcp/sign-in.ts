@@ -5,8 +5,8 @@
  * popup) connects again with its new tokens.
  */
 
-import { mcpOAuthFlow } from './oauth/flow.svelte';
-import { mcpStore } from './stores/index.svelte';
+import { mcpOAuthFlow } from '#lib/extensions/mcp/oauth/flow.svelte.ts';
+import { mcpStore } from '#lib/extensions/mcp/stores/index.svelte.ts';
 import { toast } from 'svelte-sonner';
 
 /** How long a finished popup waits to close itself before saying it can be closed. */

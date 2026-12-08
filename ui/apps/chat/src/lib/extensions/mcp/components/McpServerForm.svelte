@@ -1,11 +1,11 @@
 <script lang="ts">
-	import { REDACTED_HEADERS } from '../client';
-	import { mcpStore } from '../stores/index.svelte';
 	import { Input } from '@ggml-org/llama-ui/ui/input';
 	import { Switch } from '@ggml-org/llama-ui/ui/switch';
 	import { KeyValuePairs } from '#lib/components/app/index.ts';
 	import { CLI_FLAGS, HEADERS, MCP_SERVER_URL_PLACEHOLDER } from '#lib/constants/index.ts';
 	import { UrlProtocol } from '#lib/enums/index.ts';
+	import { REDACTED_HEADERS } from '#lib/extensions/mcp/client.ts';
+	import { mcpStore } from '#lib/extensions/mcp/stores/index.svelte.ts';
 	import type { KeyValuePair } from '#lib/types/index.ts';
 	import { parseHeadersToArray, serializeHeaders } from '#lib/utils/index.ts';
 

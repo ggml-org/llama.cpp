@@ -1,8 +1,8 @@
 <script lang="ts">
-	import { mcpStore } from '../../stores/index.svelte';
-	import ChatAttachmentsListItemMcpResource from './ChatAttachmentsListItemMcpResource.svelte';
 	import { ScrollCarousel } from '#lib/components/app/index.ts';
 	import { ScrollCarouselVariant } from '#lib/enums/index.ts';
+	import { ChatAttachmentsListItemMcpResource } from '#lib/extensions/mcp/components/index.ts';
+	import { mcpStore } from '#lib/extensions/mcp/stores/index.svelte.ts';
 
 	interface Props {
 		class?: string;
