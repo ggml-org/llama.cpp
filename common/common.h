@@ -20,6 +20,7 @@
 #include <filesystem>
 #include <fstream>
 #include <cstdio>
+#include <mutex>
 
 #if defined(_WIN32) && !defined(_WIN32_WINNT)
 #define _WIN32_WINNT 0x0A00
@@ -1327,19 +1328,75 @@ enum ggml_opt_optimizer_type common_opt_get_optimizer(const char *);
 // prompt utils
 //
 
-// leave default-inserted elements uninitialized; callers must fill them before use
-template <typename T>
-struct common_no_init_allocator : std::allocator<T> {
-    template <typename U> struct rebind { using other = common_no_init_allocator<U>; };
+//
+// checkpoint state pool
+//
 
-    common_no_init_allocator() = default;
-    template <typename U> common_no_init_allocator(const common_no_init_allocator<U> &) {}
+// single-allocation arena backing the server prompt-cache and context-checkpoint state
+// blobs (common_state_data). every blob is carved out of one pre-allocated buffer instead
+// of being an independent heap allocation, so the anonymous memory footprint of these
+// blobs is a single predictable chunk that the server sizes at startup.
+struct common_pool {
+    void   init(size_t pool_size);      // allocate the arena; no-op if already initialized
+    void * alloc(size_t n);             // carve out n bytes; falls back to malloc when unavailable
+    void   release(void * p, size_t n); // return a blob to the arena (or free a malloc fallback)
+
+    static common_pool & instance();
+
+    common_pool(const common_pool &) = delete;
+    common_pool & operator=(const common_pool &) = delete;
+
+private:
+    common_pool() = default;
+
+    void init_locked(size_t pool_size); // caller holds mutex_
+    void coalesce();                    // merge adjacent free blocks; caller holds mutex_
+
+    std::mutex                             mutex_;
+    uint8_t                               * buf               = nullptr;
+    size_t                                 size              = 0;
+    size_t                                 used              = 0;
+    bool                                   fallback_warned   = false;
+    std::vector<std::pair<size_t, size_t>> free_list;        // (offset, size), sorted by offset
+};
+
+// stateless allocator drawing from the global common_pool; default-inserted elements are
+// left uninitialized - callers must fill them before use
+template <typename T>
+struct common_pool_allocator {
+    using value_type      = T;
+    using pointer         = T *;
+    using const_pointer   = const T *;
+    using size_type       = size_t;
+    using difference_type = std::ptrdiff_t;
+
+    common_pool_allocator() = default;
+    template <typename U> common_pool_allocator(const common_pool_allocator<U> &) {}
+
+    pointer allocate(size_type n) {
+        return static_cast<pointer>(common_pool::instance().alloc(n * sizeof(T)));
+    }
+
+    void deallocate(pointer p, size_type n) {
+        common_pool::instance().release(p, n * sizeof(T));
+    }
+
+    size_type max_size() const {
+        return static_cast<size_type>(-1) / sizeof(T);
+    }
 
     template <typename U> void construct(U * p) { ::new ((void *) p) U; }
+    template <typename U> void destroy(U * p)   { p->~U(); }
+
+    // stateless allocators must compare equal
+    friend bool operator==(const common_pool_allocator &, const common_pool_allocator &) { return true; }
+    friend bool operator!=(const common_pool_allocator &, const common_pool_allocator &) { return false; }
+
+    template <typename U> struct rebind { using other = common_pool_allocator<U>; };
 };
 
 // sequence state data, filled by llama_state_seq_get_data_ext()
-using common_state_data = std::vector<uint8_t, common_no_init_allocator<uint8_t>>;
+using common_state_data = std::vector<uint8_t, common_pool_allocator<uint8_t>>;
 
 struct common_prompt_checkpoint {
     int64_t n_tokens;

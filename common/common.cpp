@@ -20,12 +20,14 @@
 #include <cmath>
 #include <chrono>
 #include <cstdarg>
+#include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <new>
 #include <random>
 #include <regex>
 #include <sstream>
@@ -2424,6 +2426,120 @@ bool common_prompt_batch_decode(
     }
 
     return true;
+}
+
+//
+// common_pool
+//
+
+common_pool & common_pool::instance() {
+    // leaky singleton: the arena lives for the process lifetime, which avoids
+    // static-destruction-order issues with the state blobs that point into it
+    static common_pool * pool = new common_pool();
+    return *pool;
+}
+
+void common_pool::init(size_t pool_size) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    init_locked(pool_size);
+}
+
+void common_pool::init_locked(size_t pool_size) {
+    if (buf != nullptr) {
+        return;
+    }
+
+    uint8_t * const new_buf = (uint8_t *) std::malloc(pool_size);
+    if (new_buf == nullptr) {
+        throw std::bad_alloc();
+    }
+
+    buf  = new_buf;
+    size = pool_size;
+
+    COM_INF("common_pool: initialized %.2f MiB arena for checkpoint state\n",
+            (double) pool_size / (1024.0 * 1024.0));
+}
+
+void * common_pool::alloc(size_t n) {
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    // keep 16-byte alignment for the caller
+    n = (n + 15) & ~static_cast<size_t>(15);
+
+    // first-fit reuse from the free list
+    for (auto it = free_list.begin(); it != free_list.end(); ++it) {
+        if (it->second >= n) {
+            const size_t off = it->first;
+
+            if (it->second > n) {
+                it->first  += n;
+                it->second -= n;
+            } else {
+                free_list.erase(it);
+            }
+
+            return buf + off;
+        }
+    }
+
+    if (buf == nullptr || used + n > size) {
+        // no arena or exhausted - fall back to the heap
+        if (!fallback_warned) {
+            fallback_warned = true;
+            COM_WRN("%s", "common_pool: falling back to malloc (arena uninitialized or exhausted)\n");
+        }
+
+        return std::malloc(n);
+    }
+
+    void * const p = buf + used;
+    used += n;
+
+    return p;
+}
+
+void common_pool::release(void * p, size_t n) {
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    auto * const up = static_cast<uint8_t *>(p);
+
+    if (buf == nullptr || up < buf || up >= buf + size) {
+        // no arena, or not an arena block - it came from the malloc fallback
+        std::free(p);
+        return;
+    }
+
+    // must match the alignment applied in alloc()
+    n = (n + 15) & ~static_cast<size_t>(15);
+
+    free_list.emplace_back(static_cast<size_t>(up - buf), n);
+
+    coalesce();
+}
+
+void common_pool::coalesce() {
+    if (free_list.size() < 2) {
+        return;
+    }
+
+    std::sort(free_list.begin(), free_list.end());
+
+    std::vector<std::pair<size_t, size_t>> merged;
+    merged.reserve(free_list.size());
+    merged.push_back(free_list.front());
+
+    for (size_t i = 1; i < free_list.size(); ++i) {
+        auto & prev = merged.back();
+
+        if (prev.first + prev.second == free_list[i].first) {
+            prev.second += free_list[i].second;
+        } else {
+            merged.push_back(free_list[i]);
+        }
+    }
+
+    free_list.swap(merged);
 }
 
 size_t common_prompt_checkpoint::size() const {

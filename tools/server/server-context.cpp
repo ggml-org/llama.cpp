@@ -1647,6 +1647,21 @@ private:
         }
         SRV_TRC("%s", "for more info see https://github.com/ggml-org/llama.cpp/pull/16391\n");
 
+        // back the prompt-cache and context-checkpoint state blobs with a single arena,
+        // sized to the prompt-cache budget plus a margin for the live per-slot checkpoints
+        {
+            const int64_t pool_margin = 256ll * 1024 * 1024;
+            const int64_t cache_bytes = params_base.cache_ram_mib > 0
+                    ? (int64_t) params_base.cache_ram_mib * 1024 * 1024
+                    : 0;
+
+            try {
+                common_pool::instance().init((size_t) (cache_bytes + pool_margin));
+            } catch (const std::bad_alloc & e) {
+                SRV_ERR("failed to initialize the checkpoint pool: %s\n", e.what());
+            }
+        }
+
         if (params_base.n_ctx_checkpoints > 0) {
             SRV_TRC("context checkpoints enabled, max = %d, min spacing = %d\n",
                     params_base.n_ctx_checkpoints, params_base.checkpoint_min_step);
