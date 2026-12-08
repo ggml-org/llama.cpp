@@ -24,14 +24,15 @@ set(DIST_DIR     "${UI_BINARY_DIR}/dist")
 set(SRC_DIST_DIR "${UI_SOURCE_DIR}/dist")
 # The stage keeps the layout of ui/: the app in apps/chat, with the sources of
 # Llama UI that it compiles next to it in lib/ui (see ui/apps/chat/scripts/llama-ui.js),
-# and those of Llama Voice, the harness and Llama Hugging Face in lib/voice, lib/harness and
-# lib/huggingface (see ui/apps/chat/vite.config.ts).
+# and those of Llama Voice, the harness, Llama Hugging Face and Llama MCP in lib/voice,
+# lib/harness, lib/huggingface and lib/mcp (see ui/apps/chat/vite.config.ts).
 set(STAGE_DIR    "${UI_BINARY_DIR}/ui-src")
 set(WORK_DIR     "${STAGE_DIR}/apps/chat")
 set(UI_LIB_DIR   "${UI_SOURCE_DIR}/../../lib/ui")
 set(UI_VOICE_DIR "${UI_SOURCE_DIR}/../../lib/voice")
 set(HARNESS_DIR  "${UI_SOURCE_DIR}/../../lib/harness")
 set(UI_HUGGINGFACE_DIR "${UI_SOURCE_DIR}/../../lib/huggingface")
+set(UI_MCP_DIR   "${UI_SOURCE_DIR}/../../lib/mcp")
 set(STAMP_FILE   "${UI_BINARY_DIR}/.ui-stamp")
 set(BUILD_OPTIONS_STAMP "${UI_BINARY_DIR}/.ui-build-options")
 set(EMBED_STAMP  "${UI_BINARY_DIR}/.ui-embed.sha256")
@@ -411,6 +412,12 @@ function(stage_sources)
     # and of Llama Hugging Face, its sources only too
     file(COPY "${UI_HUGGINGFACE_DIR}/src"
         DESTINATION "${STAGE_DIR}/lib/huggingface"
+        NO_SOURCE_PERMISSIONS
+    )
+
+    # and of Llama MCP: the app installs the MCP SDK its sources import
+    file(COPY "${UI_MCP_DIR}/src"
+        DESTINATION "${STAGE_DIR}/lib/mcp"
         NO_SOURCE_PERMISSIONS
     )
 endfunction()
