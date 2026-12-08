@@ -233,7 +233,30 @@ static void test_ssd_tier(ggml_type type_k, ggml_type type_v) {
     TEST_CHECK(st.ssd_reads > 0);
     TEST_CHECK(st.stage_truncs == 0);
 
-    printf("test_ssd_tier(%s/%s): PASS (block=%zu B, writes=%llu, reads=%llu, misses=%llu, truncs=%llu)\n",
+    // Verify state persistence round-trip (read_cell_range -> clear -> write_cell_range -> read_cell_range)
+    // spanning evicted SSD blocks and unaligned non-multiple-of-4 boundaries.
+    constexpr uint32_t kSaveFrom = 3;
+    constexpr uint32_t kSaveTo   = 6005; // spans >1500 blocks, unaligned start & end
+    constexpr uint32_t kSaveN    = kSaveTo - kSaveFrom;
+    std::vector<uint8_t> saved_k((size_t) kSaveN * k_rb);
+    std::vector<uint8_t> saved_v((size_t) kSaveN * v_rb);
+    std::vector<uint8_t> check_k((size_t) kSaveN * k_rb);
+    std::vector<uint8_t> check_v((size_t) kSaveN * v_rb);
+
+    TEST_CHECK(tier.read_cell_range(0, false, kSaveFrom, kSaveTo, saved_k.data()));
+    TEST_CHECK(tier.read_cell_range(0, true,  kSaveFrom, kSaveTo, saved_v.data()));
+    TEST_CHECK(std::memcmp(saved_k.data(), ref_k[0].data() + (size_t) kSaveFrom * k_rb, saved_k.size()) == 0);
+    TEST_CHECK(std::memcmp(saved_v.data(), ref_v[0].data() + (size_t) kSaveFrom * v_rb, saved_v.size()) == 0);
+
+    tier.clear();
+    TEST_CHECK(tier.write_cell_range(0, false, kSaveFrom, kSaveTo, saved_k.data()));
+    TEST_CHECK(tier.write_cell_range(0, true,  kSaveFrom, kSaveTo, saved_v.data()));
+    TEST_CHECK(tier.read_cell_range(0, false, kSaveFrom, kSaveTo, check_k.data()));
+    TEST_CHECK(tier.read_cell_range(0, true,  kSaveFrom, kSaveTo, check_v.data()));
+    TEST_CHECK(std::memcmp(saved_k.data(), check_k.data(), saved_k.size()) == 0);
+    TEST_CHECK(std::memcmp(saved_v.data(), check_v.data(), saved_v.size()) == 0);
+
+    printf("test_ssd_tier(%s/%s): PASS (block=%zu B, writes=%llu, reads=%llu, misses=%llu, truncs=%llu, state_rt=OK)\n",
            ggml_type_name(type_k), ggml_type_name(type_v), tier.block_bytes(),
            (unsigned long long) st.ssd_writes, (unsigned long long) st.ssd_reads,
            (unsigned long long) st.ssd_misses, (unsigned long long) st.stage_truncs);

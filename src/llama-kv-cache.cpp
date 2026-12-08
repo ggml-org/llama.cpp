@@ -1279,6 +1279,9 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & 
 }
 
 bool llama_kv_cache::get_can_shift() const {
+    if (kv_ssd_enabled) {
+        return false;
+    }
     // Step35 uses per-layer RoPE dims; K-shift assumes a single global n_rot.
     if (model.arch == LLM_ARCH_STEP35) {
         return false;
@@ -2595,12 +2598,35 @@ void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t
     io.write(&n_rot_k, sizeof(n_rot_k));
     io.write(&n_rot_v, sizeof(n_rot_v));
 
+    const uint32_t kv_size_s = cells.size();
+
     // Iterate and write all the keys first, each row is a cell
     // Get whole range at a time
-    for (const auto & layer : layers) {
+    for (uint32_t ikv = 0; ikv < layers.size(); ++ikv) {
+        const auto & layer = layers[ikv];
         const uint32_t il = layer.il;
 
         const uint32_t n_embd_k_gqa = hparams.n_embd_k_gqa(il);
+
+        if (kv_ssd_enabled && ssd_tier) {
+            const int32_t k_type_i = (int32_t) type_k_val;
+            io.write(&k_type_i, sizeof(k_type_i));
+
+            const uint64_t k_size_row = ggml_row_size(type_k_val, n_embd_k_gqa);
+            io.write(&k_size_row, sizeof(k_size_row));
+
+            std::vector<uint8_t> buf;
+            for (const auto & range : cr.data) {
+                const size_t range_size = range.second - range.first;
+                buf.resize(range_size * k_size_row);
+                const uint32_t g0 = cr.strm * kv_size_s + range.first;
+                const uint32_t g1 = cr.strm * kv_size_s + range.second;
+                const bool ok = ssd_tier->read_cell_range(ikv, false, g0, g1, buf.data());
+                GGML_ASSERT(ok && "llama_kv_ssd_tier::read_cell_range(K) failed");
+                io.write(buf.data(), buf.size());
+            }
+            continue;
+        }
 
         auto * k = layer.k_stream[cr.strm];
 
@@ -2621,10 +2647,31 @@ void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t
     }
 
     if (!v_trans) {
-        for (const auto & layer : layers) {
+        for (uint32_t ikv = 0; ikv < layers.size(); ++ikv) {
+            const auto & layer = layers[ikv];
             const uint32_t il = layer.il;
 
             const uint32_t n_embd_v_gqa = hparams.n_embd_v_gqa(il);
+
+            if (kv_ssd_enabled && ssd_tier) {
+                const int32_t v_type_i = (int32_t) type_v_val;
+                io.write(&v_type_i, sizeof(v_type_i));
+
+                const uint64_t v_size_row = ggml_row_size(type_v_val, n_embd_v_gqa);
+                io.write(&v_size_row, sizeof(v_size_row));
+
+                std::vector<uint8_t> buf;
+                for (const auto & range : cr.data) {
+                    const size_t range_size = range.second - range.first;
+                    buf.resize(range_size * v_size_row);
+                    const uint32_t g0 = cr.strm * kv_size_s + range.first;
+                    const uint32_t g1 = cr.strm * kv_size_s + range.second;
+                    const bool ok = ssd_tier->read_cell_range(ikv, true, g0, g1, buf.data());
+                    GGML_ASSERT(ok && "llama_kv_ssd_tier::read_cell_range(V) failed");
+                    io.write(buf.data(), buf.size());
+                }
+                continue;
+            }
 
             auto * v = layer.v_stream[cr.strm];
             if (!v) {
@@ -2919,11 +2966,43 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
         return false;
     }
 
+    const uint32_t kv_size_s = cells.size();
+
     // For each layer, read the keys for each cell, one row is one cell, read as one contiguous block
-    for (const auto & layer : layers) {
+    for (uint32_t ikv = 0; ikv < layers.size(); ++ikv) {
+        const auto & layer = layers[ikv];
         const uint32_t il = layer.il;
 
         const uint32_t n_embd_k_gqa = hparams.n_embd_k_gqa(il);
+
+        if (kv_ssd_enabled && ssd_tier) {
+            int32_t k_type_i_ref;
+            io.read(&k_type_i_ref, sizeof(k_type_i_ref));
+            const int32_t k_type_i = (int32_t) type_k_val;
+            if (k_type_i != k_type_i_ref) {
+                LLAMA_LOG_ERROR("%s: mismatched key type (%d != %d, layer %d)\n", __func__, k_type_i, k_type_i_ref, il);
+                return false;
+            }
+            uint64_t k_size_row_ref;
+            io.read(&k_size_row_ref, sizeof(k_size_row_ref));
+            const size_t k_size_row = ggml_row_size(type_k_val, n_embd_k_gqa);
+            if (k_size_row != k_size_row_ref) {
+                LLAMA_LOG_ERROR("%s: mismatched key row size (%zu != %zu, layer %d)\n", __func__, k_size_row, (size_t) k_size_row_ref, il);
+                return false;
+            }
+            std::vector<uint8_t> buf;
+            for (const auto & r : runs) {
+                const size_t n_bytes = (size_t) (r.to - r.from) * k_size_row;
+                buf.resize(n_bytes);
+                io.read(buf.data(), n_bytes);
+                const uint32_t g0 = strm * kv_size_s + r.from;
+                const uint32_t g1 = strm * kv_size_s + r.to;
+                if (!ssd_tier->write_cell_range(ikv, false, g0, g1, buf.data())) {
+                    return false;
+                }
+            }
+            continue;
+        }
 
         auto * k = layer.k_stream[strm];
 
@@ -2951,10 +3030,40 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
     }
 
     if (!this->v_trans) {
-        for (const auto & layer : layers) {
+        for (uint32_t ikv = 0; ikv < layers.size(); ++ikv) {
+            const auto & layer = layers[ikv];
             const uint32_t il = layer.il;
 
             const uint32_t n_embd_v_gqa = hparams.n_embd_v_gqa(il);
+
+            if (kv_ssd_enabled && ssd_tier) {
+                int32_t v_type_i_ref;
+                io.read(&v_type_i_ref, sizeof(v_type_i_ref));
+                const int32_t v_type_i = (int32_t) type_v_val;
+                if (v_type_i != v_type_i_ref) {
+                    LLAMA_LOG_ERROR("%s: mismatched value type (%d != %d, layer %d)\n", __func__, v_type_i, v_type_i_ref, il);
+                    return false;
+                }
+                uint64_t v_size_row_ref;
+                io.read(&v_size_row_ref, sizeof(v_size_row_ref));
+                const size_t v_size_row = ggml_row_size(type_v_val, n_embd_v_gqa);
+                if (v_size_row != v_size_row_ref) {
+                    LLAMA_LOG_ERROR("%s: mismatched value row size (%zu != %zu, layer %d)\n", __func__, v_size_row, (size_t) v_size_row_ref, il);
+                    return false;
+                }
+                std::vector<uint8_t> buf;
+                for (const auto & r : runs) {
+                    const size_t n_bytes = (size_t) (r.to - r.from) * v_size_row;
+                    buf.resize(n_bytes);
+                    io.read(buf.data(), n_bytes);
+                    const uint32_t g0 = strm * kv_size_s + r.from;
+                    const uint32_t g1 = strm * kv_size_s + r.to;
+                    if (!ssd_tier->write_cell_range(ikv, true, g0, g1, buf.data())) {
+                        return false;
+                    }
+                }
+                continue;
+            }
 
             auto * v = layer.v_stream[strm];
             if (!v) {
@@ -3080,6 +3189,24 @@ void llama_kv_cache::state_clear(llama_seq_id seq_id, uint32_t strm, const slot_
     const uint32_t cell_count = sinfo.size();
 
     const bool is_contiguous = sinfo.is_contiguous();
+
+    if (kv_ssd_enabled && ssd_tier) {
+        const uint32_t kv_size_s = cells.size();
+        for (uint32_t ikv = 0; ikv < layers.size(); ++ikv) {
+            if (is_contiguous) {
+                const uint32_t g0 = strm * kv_size_s + sinfo.head();
+                ssd_tier->write_cell_range(ikv, false, g0, g0 + cell_count, nullptr);
+                ssd_tier->write_cell_range(ikv, true,  g0, g0 + cell_count, nullptr);
+            } else {
+                for (uint32_t i = 0; i < cell_count; ++i) {
+                    const uint32_t g0 = strm * kv_size_s + sinfo.idxs[0][i];
+                    ssd_tier->write_cell_range(ikv, false, g0, g0 + 1, nullptr);
+                    ssd_tier->write_cell_range(ikv, true,  g0, g0 + 1, nullptr);
+                }
+            }
+        }
+        return;
+    }
 
     for (const auto & layer : layers) {
         const uint32_t il = layer.il;

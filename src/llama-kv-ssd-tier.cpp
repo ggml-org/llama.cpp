@@ -699,3 +699,102 @@ bool llama_kv_ssd_tier::fill_mask_stage(
 
     return true;
 }
+
+bool llama_kv_ssd_tier::read_cell_range(
+        uint32_t layer_idx, bool is_v, uint32_t cell_from, uint32_t cell_to, void * dst) {
+    if (!ready_ || layer_idx >= p_.n_layers || cell_to <= cell_from || cell_to > total_cells_) {
+        return cell_to <= cell_from && ready_;
+    }
+
+    std::lock_guard<std::mutex> lk(mu_);
+    const uint32_t cpb       = p_.cells_per_blk;
+    const size_t   row_bytes = is_v ? v_row_bytes_ : k_row_bytes_;
+    const size_t   row_off   = is_v ? k_row_bytes_ : 0;
+    uint8_t *      out       = static_cast<uint8_t *>(dst);
+
+    const uint32_t max_blk_chunk  = (uint32_t) std::max<size_t>(1, std::min<size_t>(1024, n_ram_slots_ / 2));
+    const uint32_t max_cell_chunk = max_blk_chunk * cpb;
+
+    std::vector<uint32_t> bids;
+    uint32_t cur = cell_from;
+    while (cur < cell_to) {
+        const uint32_t end = std::min<uint32_t>(cell_to, cur + max_cell_chunk);
+        const uint32_t b0  = cur / cpb;
+        const uint32_t b1  = (end - 1) / cpb;
+        bids.clear();
+        bids.reserve((size_t) (b1 - b0 + 1));
+        for (uint32_t b = b0; b <= b1; ++b) {
+            bids.push_back(b);
+        }
+
+        const uint64_t cur_gen = ++pin_gen_;
+        if (!ensure_blocks_in_ram_locked(layer_idx, bids.data(), bids.size(), cur_gen)) {
+            return false;
+        }
+
+        const auto & lblocks = blocks_[layer_idx];
+        for (uint32_t c = cur; c < end; ++c) {
+            const uint32_t bid  = c / cpb;
+            const uint32_t off  = c % cpb;
+            const int32_t  slot = lblocks[bid].ram_slot;
+            GGML_ASSERT(slot >= 0);
+            const uint8_t * src = slot_ptr(slot) + (size_t) off * cell_stride_ + row_off;
+            std::memcpy(out + (size_t) (c - cell_from) * row_bytes, src, row_bytes);
+        }
+        cur = end;
+    }
+
+    return true;
+}
+
+bool llama_kv_ssd_tier::write_cell_range(
+        uint32_t layer_idx, bool is_v, uint32_t cell_from, uint32_t cell_to, const void * src) {
+    if (!ready_ || layer_idx >= p_.n_layers || cell_to <= cell_from || cell_to > total_cells_) {
+        return cell_to <= cell_from && ready_;
+    }
+
+    std::lock_guard<std::mutex> lk(mu_);
+    const uint32_t  cpb       = p_.cells_per_blk;
+    const size_t    row_bytes = is_v ? v_row_bytes_ : k_row_bytes_;
+    const size_t    row_off   = is_v ? k_row_bytes_ : 0;
+    const uint8_t * in        = static_cast<const uint8_t *>(src);
+
+    const uint32_t max_blk_chunk  = (uint32_t) std::max<size_t>(1, std::min<size_t>(1024, n_ram_slots_ / 2));
+    const uint32_t max_cell_chunk = max_blk_chunk * cpb;
+
+    std::vector<uint32_t> bids;
+    uint32_t cur = cell_from;
+    while (cur < cell_to) {
+        const uint32_t end = std::min<uint32_t>(cell_to, cur + max_cell_chunk);
+        const uint32_t b0  = cur / cpb;
+        const uint32_t b1  = (end - 1) / cpb;
+        bids.clear();
+        bids.reserve((size_t) (b1 - b0 + 1));
+        for (uint32_t b = b0; b <= b1; ++b) {
+            bids.push_back(b);
+        }
+
+        const uint64_t cur_gen = ++pin_gen_;
+        if (!ensure_blocks_in_ram_locked(layer_idx, bids.data(), bids.size(), cur_gen)) {
+            return false;
+        }
+
+        auto & lblocks = blocks_[layer_idx];
+        for (uint32_t c = cur; c < end; ++c) {
+            const uint32_t bid = c / cpb;
+            const uint32_t off = c % cpb;
+            block_meta &   bm  = lblocks[bid];
+            GGML_ASSERT(bm.ram_slot >= 0);
+            uint8_t * dst = slot_ptr(bm.ram_slot) + (size_t) off * cell_stride_ + row_off;
+            if (in != nullptr) {
+                std::memcpy(dst, in + (size_t) (c - cell_from) * row_bytes, row_bytes);
+            } else {
+                std::memset(dst, 0, row_bytes);
+            }
+            bm.flags |= FLAG_DIRTY;
+        }
+        cur = end;
+    }
+
+    return true;
+}

@@ -119,6 +119,13 @@ public:
     // Thread-safe across [ith, nth) shards for the same layer_idx after prepare_and_gather_k completes.
     bool fill_mask_stage(uint32_t layer_idx, int64_t n_stage, int64_t n_q, ggml_type mask_type, void * mask_dst, int ith = 0, int nth = 1);
 
+    // State persistence helpers (used by llama_kv_cache::state_write_data / state_read_data / state_clear
+    // for --cache-ram checkpoints and /slots/{id}?action=save|restore).
+    // `cell_from` inclusive, `cell_to` exclusive, in global cell indices [0 .. kv_size * n_stream).
+    // If `src == nullptr` in write_cell_range, the range is zeroed.
+    bool read_cell_range (uint32_t layer_idx, bool is_v, uint32_t cell_from, uint32_t cell_to, void * dst);
+    bool write_cell_range(uint32_t layer_idx, bool is_v, uint32_t cell_from, uint32_t cell_to, const void * src);
+
 private:
     struct block_meta {
         int32_t ram_slot = -1;
