@@ -202,6 +202,52 @@ static __global__ void dsv4_hc_post_f32(
     dst[i0*sd0 + idst*sd1 + it*sd2] = sum;
 }
 
+// fused dst = scale_out*sigmoid(x*scale_in + base) + bias_out
+static __global__ void dsv4_hc_weights_f32(
+        const float * x,
+        const float * scale_in,
+        const float * base,
+        float * dst,
+        int64_t hc,
+        int64_t n_tokens,
+        int64_t sx1,
+        int64_t sd1,
+        float scale_out,
+        float bias_out) {
+    ggml_cuda_pdl_lc();
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+
+    if (i >= hc * n_tokens) {
+        return;
+    }
+
+    ggml_cuda_pdl_sync();
+
+    const int64_t ih = i % hc;
+    const int64_t it = i / hc;
+
+    const float v = x[ih + it*sx1] * scale_in[0] + base[ih];
+    dst[ih + it*sd1] = scale_out / (1.0f + expf(-v)) + bias_out;
+}
+
+void ggml_cuda_op_dsv4_hc_weights(ggml_backend_cuda_context & ctx, const ggml_tensor * x, const ggml_tensor * scale_in,
+        const ggml_tensor * base, ggml_tensor * dst) {
+    const int64_t hc       = x->ne[0];
+    const int64_t n_tokens = x->ne[1];
+
+    const int block_size = 256;
+    const int64_t nr = hc * n_tokens;
+    const dim3 block_dims(block_size, 1, 1);
+    const dim3 grid_dims((nr + block_size - 1) / block_size, 1, 1);
+    const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(grid_dims, block_dims, 0, ctx.stream());
+
+    ggml_cuda_kernel_launch(dsv4_hc_weights_f32, launch_params,
+            (const float *) x->data, (const float *) scale_in->data, (const float *) base->data, (float *) dst->data,
+            hc, n_tokens,
+            (int64_t) (x->nb[1] / sizeof(float)), (int64_t) (dst->nb[1] / sizeof(float)),
+            ggml_get_op_params_f32(dst, 0), ggml_get_op_params_f32(dst, 1));
+}
+
 void ggml_cuda_op_dsv4_hc_comb(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * mixes = dst->src[0];
     const ggml_tensor * scale = dst->src[1];
