@@ -3,7 +3,7 @@
 # CMakeLists.txt includes this file. It lists the kernel sources of kernels/kernels.cmake and checks them.
 # The Loom linker converts each kernel source with its LIBS to one .loomb file.
 # Run as a script, it writes kernels.generated.h with the .loomb files:
-#   cmake -DOUTPUT=<kernels.generated.h> -DKERNEL_DIR=<dir> -DLOOMB_DIR=<dir> -DSPECS=<source,lib,lib;...> -P loomb.cmake
+#   cmake -DOUTPUT=<kernels.generated.h> -DKERNEL_DIR=<dir> -DLOOMB_DIR=<dir> -DSPECS=<source,lib,lib;...> -DTARGETS=<gfx...;...> -P loomb.cmake
 
 # Sets <out> to the names of the kernel.def functions of a Loom file.
 function(ggml_hrx_kernel_entries file out)
@@ -74,6 +74,19 @@ if(CMAKE_SCRIPT_MODE_FILE AND CMAKE_SCRIPT_MODE_FILE STREQUAL CMAKE_CURRENT_LIST
         endforeach()
     endforeach()
 
+    set(target_names "")
+    foreach(target IN LISTS TARGETS)
+        if(target IN_LIST target_names)
+            message(FATAL_ERROR "ggml-hrx: the kernel target ${target} is listed two times")
+        endif()
+        list(APPEND target_names "${target}")
+        file(READ "${LOOMB_DIR}/target_${target}.loomb" hex HEX)
+        string(REGEX REPLACE "([0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f])" "\1\n" hex "${hex}")
+        string(REGEX REPLACE "([0-9a-f][0-9a-f])" "0x\1," bytes "${hex}")
+        string(APPEND content "\n// The target records of ${target}: @ggml_wave32, @ggml_wave64, @ggml_gfx11 and @ggml_gfx12.\n")
+        string(APPEND content "inline constexpr unsigned char ggml_hrx_target_${target}[] = {\n${bytes}\n};\n")
+    endforeach()
+
     file(WRITE "${OUTPUT}.tmp" "${content}")
     execute_process(COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${OUTPUT}.tmp" "${OUTPUT}")
     file(REMOVE "${OUTPUT}.tmp")
@@ -93,6 +106,8 @@ set(GGML_HRX_KERNELS_H   "${CMAKE_CURRENT_BINARY_DIR}/kernels.generated.h")
 set(GGML_HRX_KERNEL_SPECS "")
 set(GGML_HRX_LOOMB_FILES  "")
 set(GGML_HRX_LISTED_FILES "")
+set(GGML_HRX_TARGET_NAMES "")
+set(GGML_HRX_TARGET_FILES "")
 
 function(ggml_hrx_kernel_source source)
     cmake_parse_arguments(PARSE_ARGV 1 KERNEL "" "" "LIBS")
@@ -128,6 +143,34 @@ function(ggml_hrx_kernel_source source)
     set(GGML_HRX_LISTED_FILES "${GGML_HRX_LISTED_FILES};${inputs}" PARENT_SCOPE)
 endfunction()
 
+# Converts the target records of each kernel target to one .loomb file.
+function(ggml_hrx_kernel_targets)
+    set(names "")
+    set(files "")
+    foreach(target IN LISTS ARGN)
+        set(loom "${GGML_HRX_LOOMB_DIR}/target_${target}.loom")
+        set(loomb "${GGML_HRX_LOOMB_DIR}/target_${target}.loomb")
+        file(MAKE_DIRECTORY "${GGML_HRX_LOOMB_DIR}")
+        file(CONFIGURE OUTPUT "${loom}" CONTENT
+"amdgpu.target<${target}> @ggml_wave32 {subgroup_size = 32}
+amdgpu.target<${target}> @ggml_wave64 {subgroup_size = 64}
+amdgpu.target<gfx11-generic> @ggml_gfx11
+amdgpu.target<gfx12-generic> @ggml_gfx12
+" @ONLY)
+        add_custom_command(
+            OUTPUT  "${loomb}"
+            COMMAND "${GGML_HRX_LOOM_LINK}" --mode=merge --strip-check --to=bc "--output=${loomb}" "${loom}"
+            DEPENDS "${GGML_HRX_LOOM_LINK}" "${loom}"
+            COMMENT "Converting the target records of ${target} to .loomb"
+            VERBATIM
+        )
+        list(APPEND names "${target}")
+        list(APPEND files "${loomb}")
+    endforeach()
+    set(GGML_HRX_TARGET_NAMES "${GGML_HRX_TARGET_NAMES};${names}" PARENT_SCOPE)
+    set(GGML_HRX_TARGET_FILES "${GGML_HRX_TARGET_FILES};${files}" PARENT_SCOPE)
+endfunction()
+
 include("${GGML_HRX_KERNEL_DIR}/kernels.cmake")
 
 file(GLOB_RECURSE GGML_HRX_LOOM_FILES RELATIVE "${GGML_HRX_KERNEL_DIR}" CONFIGURE_DEPENDS "${GGML_HRX_KERNEL_DIR}/*.loom")
@@ -139,6 +182,8 @@ endforeach()
 
 list(REMOVE_ITEM GGML_HRX_KERNEL_SPECS "")
 list(REMOVE_ITEM GGML_HRX_LOOMB_FILES "")
+list(REMOVE_ITEM GGML_HRX_TARGET_NAMES "")
+list(REMOVE_ITEM GGML_HRX_TARGET_FILES "")
 add_custom_command(
     OUTPUT  "${GGML_HRX_KERNELS_H}"
     COMMAND "${CMAKE_COMMAND}"
@@ -146,8 +191,9 @@ add_custom_command(
             "-DKERNEL_DIR=${GGML_HRX_KERNEL_DIR}"
             "-DLOOMB_DIR=${GGML_HRX_LOOMB_DIR}"
             "-DSPECS=${GGML_HRX_KERNEL_SPECS}"
+            "-DTARGETS=${GGML_HRX_TARGET_NAMES}"
             -P "${CMAKE_CURRENT_LIST_FILE}"
-    DEPENDS ${GGML_HRX_LOOMB_FILES} "${CMAKE_CURRENT_LIST_FILE}"
+    DEPENDS ${GGML_HRX_LOOMB_FILES} ${GGML_HRX_TARGET_FILES} "${CMAKE_CURRENT_LIST_FILE}"
     COMMENT "Generating kernels.generated.h"
     VERBATIM
 )

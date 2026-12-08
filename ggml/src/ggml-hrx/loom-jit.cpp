@@ -47,7 +47,7 @@ struct ggml_hrx_loom_jit {
     loomc_target_profile_t *     target_profile     = nullptr;
     loomc_compiler_t *           compiler           = nullptr;
     loomc_pass_program_t *       pass_program       = nullptr;
-    std::string                  targets; // Loom source that defines the kernel targets.
+    ggml_hrx_loom_source         targets;
     std::map<const void *, std::unique_ptr<ggml_hrx_loom_index>> indexes;
 
     ~ggml_hrx_loom_jit() {
@@ -239,7 +239,6 @@ static hrx_status_t finish_index(loomc_link_index_builder_t * builder, loom_link
 }
 
 static hrx_status_t build_index(ggml_hrx_loom_jit * jit, const ggml_hrx_loom_source & loomb, ggml_hrx_loom_index & out) {
-    const ggml_hrx_loom_source targets = { jit->targets.data(), jit->targets.size(), "ggml-hrx-targets.loom" };
 
     loom_link_index_builder builder;
     hrx_status_t status = status_from_loom(loomc_link_index_builder_allocate(jit->context, nullptr, loomc_allocator_system(), builder.out()),
@@ -252,10 +251,10 @@ static hrx_status_t build_index(ggml_hrx_loom_jit * jit, const ggml_hrx_loom_sou
         status = index_source(builder.get(), out.loomb, loomb.identifier);
     }
     if (hrx_status_is_ok(status)) {
-        status = create_source(targets, LOOMC_SOURCE_FORMAT_TEXT, &out.targets);
+        status = create_source(jit->targets, LOOMC_SOURCE_FORMAT_BYTECODE, &out.targets);
     }
     if (hrx_status_is_ok(status)) {
-        status = index_source(builder.get(), out.targets, targets.identifier);
+        status = index_source(builder.get(), out.targets, jit->targets.identifier);
     }
     if (!hrx_status_is_ok(status)) {
         return status;
@@ -270,20 +269,16 @@ static hrx_status_t build_index(ggml_hrx_loom_jit * jit, const ggml_hrx_loom_sou
 
 } // namespace
 
-hrx_status_t ggml_hrx_loom_jit_create(const char * processor, const char * kernel_target, ggml_hrx_loom_jit ** out_jit) {
+hrx_status_t ggml_hrx_loom_jit_create(const char * processor, const ggml_hrx_loom_source & targets, ggml_hrx_loom_jit ** out_jit) {
     *out_jit = nullptr;
-    if (processor == nullptr || processor[0] == '\0' || kernel_target == nullptr || kernel_target[0] == '\0') {
+    if (processor == nullptr || processor[0] == 0 || targets.data == nullptr || targets.size == 0) {
         return make_status(HRX_STATUS_INVALID_ARGUMENT, "Loom JIT needs a target processor");
     }
     std::unique_ptr<ggml_hrx_loom_jit> jit(new (std::nothrow) ggml_hrx_loom_jit());
     if (!jit) {
         return make_status(HRX_STATUS_OUT_OF_MEMORY, "allocate Loom JIT");
     }
-    // Kernels and library providers use target.decl. The family records are requirements and do not follow the device.
-    jit->targets = std::string("amdgpu.target<") + kernel_target + "> @ggml_wave32 {subgroup_size = 32}\n" +
-                   "amdgpu.target<" + kernel_target + "> @ggml_wave64 {subgroup_size = 64}\n" +
-                   "amdgpu.target<gfx11-generic> @ggml_gfx11\n" +
-                   "amdgpu.target<gfx12-generic> @ggml_gfx12\n";
+    jit->targets = targets;
 
     hrx_status_t status = status_from_loom(loomc_target_environment_create_amdgpu(loomc_allocator_system(), &jit->target_environment),
                                            "create AMDGPU target environment");

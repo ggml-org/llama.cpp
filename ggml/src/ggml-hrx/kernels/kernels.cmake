@@ -20,3 +20,6 @@ ggml_hrx_kernel_source(matmul/mul_mat_wmma.loom
         motifs/common.loom
         motifs/q4_0.loom
         motifs/wmma.loom)
+
+# The device architectures. Each one gets a .loomb file of its target records. The names must match the loom_target values in ggml-hrx-arch.cpp.
+ggml_hrx_kernel_targets(gfx1100 gfx1101 gfx1102 gfx1103 gfx1150 gfx1151 gfx1152 gfx1200 gfx1201)

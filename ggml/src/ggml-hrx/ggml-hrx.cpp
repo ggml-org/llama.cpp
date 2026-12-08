@@ -2,6 +2,7 @@
 
 #include "ggml-hrx-common.h"
 #include "ggml-hrx-ops.h"
+#include "kernels.h"
 
 #include <algorithm>
 #include <cinttypes>
@@ -240,8 +241,15 @@ ggml_hrx_kernel::~ggml_hrx_kernel() {
 }
 
 static std::unique_ptr<ggml_hrx_kernel> ggml_hrx_build_kernel(ggml_hrx_device_context * dev, const ggml_hrx_kernel_desc & desc) {
-    if (dev->jit == nullptr && !GGML_HRX_CHECK(ggml_hrx_loom_jit_create(dev->arch->name, dev->arch->loom_target, &dev->jit))) {
-        return nullptr;
+    if (dev->jit == nullptr) {
+        const ggml_hrx_loomb * target = ggml_hrx_find_target(dev->arch->loom_target);
+        if (target == nullptr) {
+            GGML_LOG_ERROR("%s: there is no Loom target file for %s\n", __func__, dev->arch->loom_target);
+            return nullptr;
+        }
+        if (!GGML_HRX_CHECK(ggml_hrx_loom_jit_create(dev->arch->name, { target->data, target->size, target->name }, &dev->jit))) {
+            return nullptr;
+        }
     }
 
     const ggml_hrx_loomb * loomb = desc.kernel;
