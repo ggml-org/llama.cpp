@@ -9,9 +9,9 @@
 		Database,
 		MessageSquare,
 		Pencil,
+		PencilRuler,
 		RefreshCw,
-		Trash2,
-		Wrench
+		Trash2
 	} from '@lucide/svelte';
 	import {
 		McpConnectionLogs,
@@ -145,7 +145,7 @@
 
 <!-- a section of the details, in the frame every server's details share -->
 {#snippet section(
-	Icon: typeof Wrench,
+	Icon: typeof PencilRuler,
 	title: string,
 	hint: string,
 	body: Snippet,
@@ -157,21 +157,29 @@
 {/snippet}
 
 <!-- one server, a level below the list: everything its card leaves out -->
-<div class="flex flex-col gap-6">
-	<div class="flex flex-col gap-4">
-		<Button class="-ml-2 self-start" onclick={onBack} size="sm" variant="ghost">
-			<ChevronLeft />
+<div class="flex flex-col gap-6 pb-4">
+	<!-- in the place of the list's heading, and kept in view while the details scroll: the
+	     blur keeps it readable over what scrolls under -->
+	<Button
+		class="sticky top-0 z-10 -mb-2 self-start backdrop-blur-md"
+		onclick={onBack}
+		size="sm"
+		variant="ghost"
+	>
+		<ChevronLeft />
 
-			{TEXT.BACK}
-		</Button>
+		{TEXT.BACK}
+	</Button>
 
+	<!-- padded as the sections below, so its text and its switch line up with theirs -->
+	<div class="flex flex-col gap-4 px-4">
 		<header class="flex items-start justify-between gap-3">
-			<div class="flex min-w-0 flex-col gap-1.5">
+			<div class="flex min-w-0 flex-col gap-2.5">
 				<McpServerIdentity
 					displayName={view.displayName}
 					faviconUrl={view.faviconUrl}
-					iconClass="size-7"
-					iconRounded="rounded-md"
+					iconClass="size-5"
+					iconRounded="rounded"
 					nameClass="text-title"
 					serverInfo={view.serverInfo}
 				/>
@@ -186,7 +194,7 @@
 			<Switch
 				aria-label="Use {view.displayName}"
 				checked={view.isOn}
-				class="mt-1.5 shrink-0"
+				class="mt-1 shrink-0"
 				disabled={view.isError}
 				onCheckedChange={onToggle}
 			/>
@@ -284,7 +292,7 @@
 			{/snippet}
 
 			{@render section(
-				Wrench,
+				PencilRuler,
 				toolGroup
 					? `${TEXT.TOOLS} · ${toolsPanel.getEnabledToolCount(toolGroup)}/${view.tools.length}`
 					: `${TEXT.TOOLS} · ${view.tools.length}`,

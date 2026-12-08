@@ -4,7 +4,7 @@
 	import { MetadataChip, MetadataChips } from '@ggml-org/llama-ui/app/metadata';
 	import { Button } from '@ggml-org/llama-ui/ui/button';
 	import { Switch } from '@ggml-org/llama-ui/ui/switch';
-	import { ChevronLeft, Wrench } from '@lucide/svelte';
+	import { ChevronLeft, PencilRuler } from '@lucide/svelte';
 	import { McpServerIdentity } from '#lib/extensions/mcp/components/index.ts';
 	import { useLlamaServerView } from '#lib/extensions/mcp/components/llama-server-view.svelte.ts';
 	import McpServerDetailsSection from '#lib/extensions/mcp/components/McpServerCard/McpServerDetailsSection.svelte';
@@ -65,21 +65,29 @@
 	</ul>
 {/snippet}
 
-<div class="flex flex-col gap-6">
-	<div class="flex flex-col gap-4">
-		<Button class="-ml-2 self-start" onclick={onBack} size="sm" variant="ghost">
-			<ChevronLeft />
+<div class="flex flex-col gap-6 pb-4">
+	<!-- in the place of the list's heading, and kept in view while the details scroll: the
+	     blur keeps it readable over what scrolls under -->
+	<Button
+		class="sticky top-0 z-10 -mb-2 self-start backdrop-blur-md"
+		onclick={onBack}
+		size="sm"
+		variant="ghost"
+	>
+		<ChevronLeft />
 
-			{TEXT.BACK}
-		</Button>
+		{TEXT.BACK}
+	</Button>
 
+	<!-- padded as the sections below, so its text and its switch line up with theirs -->
+	<div class="flex flex-col gap-4 px-4">
 		<header class="flex items-start justify-between gap-3">
-			<div class="flex min-w-0 flex-col gap-1.5">
+			<div class="flex min-w-0 flex-col gap-2.5">
 				<!-- no icon from llama-server: the MCP logo, as for an MCP server by URL without one -->
 				<McpServerIdentity
 					displayName={server.name}
-					iconClass="size-7"
-					iconRounded="rounded-md"
+					iconClass="size-5"
+					iconRounded="rounded"
 					nameClass="text-title"
 				/>
 
@@ -93,7 +101,7 @@
 			<Switch
 				aria-label={LLAMA_TEXT.USE_TOOLS(server.name)}
 				checked={view.enabled}
-				class="mt-1.5 shrink-0"
+				class="mt-1 shrink-0"
 				onCheckedChange={view.setEnabled}
 			/>
 		</header>
@@ -125,7 +133,7 @@
 
 		<McpServerDetailsSection
 			hint={TEXT.TOOLS_HINT}
-			icon={Wrench}
+			icon={PencilRuler}
 			title={view.toolGroup
 				? `${TEXT.TOOLS} · ${toolsPanel.getEnabledToolCount(view.toolGroup)}/${view.tools.length}`
 				: `${TEXT.TOOLS} · ${view.tools.length}`}
