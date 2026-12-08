@@ -154,8 +154,7 @@ bool ggml_openvino_npu_l0_host_tensors_enabled();
 // On by default: build the static prefill mask directly in the input tensor; GGML_OPENVINO_NPU_FAST_MASK=0 turns it off.
 bool ggml_openvino_npu_fast_mask_enabled();
 
-// NPU-only opt-in performance toggles (all default off). Centralized here so each
-// env-var name lives in one place; see docs/backend/OPENVINO.md for semantics.
+// NPU-only performance toggles (defaults vary). Centralized here so each env-var name lives in one place; see docs/backend/OPENVINO.md for semantics.
 bool ggml_openvino_npu_hfa_prefill_enabled();
 bool ggml_openvino_npu_decode_unfold_enabled();
 // Static path (NPU, or any device with GGML_OPENVINO_FORCE_STATIC): prefill only the KV-writing part of the model
@@ -168,6 +167,10 @@ bool ggml_openvino_kv_only_prefill_enabled();
 // binding the whole table to the NPU (NPUW lifts it to a function input, and gathering from an input that large
 // costs about as much as streaming the table).
 bool ggml_openvino_npu_host_gather_enabled();
+// Where ROPE computes cos/sin (GGML_OPENVINO_ROPE_SINCOS): f16 loses whole radians of the angle at long positions, which breaks long-context recall.
+// HOST: an f32 table built on the host (static graphs only), DEVICE: Sin/Cos on the device, DEVICE_F32: on the device with the angle kept in f32. "auto" is HOST on the NPU, else DEVICE.
+enum class ggml_openvino_rope_sincos_mode { DEVICE = 0, HOST = 1, DEVICE_F32 = 2 };
+ggml_openvino_rope_sincos_mode ggml_openvino_rope_sincos();
 
 // GGML_OPENVINO_NPU_BLOB_PREBUILD (default 1), with GGML_OPENVINO_KV_SLICE on: static NPU decode also attends a KV
 // window of base*2^k rows (clamped to ctx, base from GGML_OPENVINO_KV_SLICE) instead of the whole ctx, with one
@@ -232,6 +235,9 @@ bool ggml_openvino_shape_from_mask_enabled();
 // Manual GQA attention instead of SDPA (GGML_OPENVINO_MANUAL_GQA_ATTN, on GPU by default)
 bool ggml_openvino_manual_gqa_enabled();
 
+// Bind the stateless GPU KV cache in the 4-D in-place layout (see GgmlOvDecoder::is_kvcache_4d)
+bool ggml_openvino_kv_4d_enabled();
+
 // GDN q pre-scale for eligible graphs on the NPU static path. On by default;
 // GGML_OPENVINO_GDN_Q_SCALE=0 (or a negative or non-numeric value) turns it off.
 bool ggml_openvino_gdn_prescale_enabled();
@@ -256,6 +262,13 @@ bool ggml_openvino_npu_is_4000();
 // Snapshot (MTP) graphs still use the op.
 bool ggml_openvino_gdn_decompose_enabled();
 
+// Translate the MoE block of a model (router, experts, expert sum) into the batched form of the NPUW MoE support:
+// every expert is computed (Tile + batched MatMul) and weighted by scattered router scores, and NPUW runs only the
+// routed experts. The NPU has no GatherMatmul.
+// On for the NPU, and with GGML_OPENVINO_FORCE_STATIC on the CPU or the GPU, which then computes every expert: that
+// mode reproduces the NPU path to check the translation.
+bool ggml_openvino_moe_tiled_enabled();
+
 // Tokens per chunk of the decomposed GATED_DELTA_NET: GGML_OPENVINO_GDN_DECOMPOSE_CHUNK,
 // a power of 2 in [2, 128], default 16.
 int ggml_openvino_gdn_decompose_chunk();
@@ -264,13 +277,26 @@ int ggml_openvino_gdn_decompose_chunk();
 size_t ggml_openvino_max_alloc_size(const std::string & device);
 
 // Host weight-buffer release (GGML_OPENVINO_RELEASE_WEIGHTS, GPU only).
-// register: record a host weight buffer (idempotent per data pointer).
-// release:  madvise(MADV_DONTNEED) all registered buffers, dropping their RSS.
-// released: true once release has run (used to fail-fast on post-release recompile).
-void ggml_openvino_register_weight_buffer(void * data, size_t size);
+// release: madvise(MADV_DONTNEED) the buffers whose weights all came from the model file, dropping their RSS.
+// restore: write the released buffers again from the model file; false (logged) if the file cannot be read.
 void ggml_openvino_unregister_weight_buffer(const void * data);
 void ggml_openvino_release_weight_buffers();
-bool ggml_openvino_weight_buffers_released();
+bool ggml_openvino_restore_weight_buffers();
+
+// With a GGML_OPENVINO_COMPILE_MEM_SPILL fraction, the limiters trim the spilled weights while the model loads, and while a scope is alive and for 10 s after; otherwise they sleep.
+// Hold one around compile_model (it reads the weights back) and around rewriting released weights.
+struct ggml_openvino_spill_trim_scope {
+    ggml_openvino_spill_trim_scope();
+    ~ggml_openvino_spill_trim_scope();
+    ggml_openvino_spill_trim_scope(const ggml_openvino_spill_trim_scope &) = delete;
+    ggml_openvino_spill_trim_scope & operator=(const ggml_openvino_spill_trim_scope &) = delete;
+};
+
+// Group size of a 2-bit type that is loaded as u2 weights, 0 for other types
+size_t ggml_openvino_u2_group_size(ggml_type type);
+
+// true if non-ternary 2-bit weights must reach the GPU as u4 (see make_int2_weights)
+bool ggml_openvino_gpu_u2_matmul_broken();
 
 // Get requantization type for a tensor type (returns nullopt if no requant needed)
 std::optional<ExtraQuantType> ggml_openvino_get_requant_type(const ggml_tensor * tensor, bool no_requant = false);
@@ -349,6 +375,7 @@ struct ggml_openvino_extracted_layout {
     size_t zp_offset = 0;       // Offset to zero points in buffer
     size_t zp_size = 0;         // Size of zero points in bytes (U4 or U8)
     bool is_u4;                 // true for U4 weights, false for U8
+    bool is_u2 = false;         // true for 2-bit U2 weights (Q2_0); is_u4 is then false
     int64_t weights_per_block;  // weights per scale/zp block
     bool is_symmetric;          // true for symmetric quantization
 

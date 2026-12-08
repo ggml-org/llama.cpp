@@ -23,6 +23,30 @@ export function modelFamilyKey(repo: string): string {
 	return letters ? letters[0] : name.split(FAMILY_SEPARATORS)[0] || name;
 }
 
+/** No model shares a family heading: the fallback of a list that is not grouped by family. */
+export const NO_SHARED_FAMILY_MODELS: ReadonlySet<string> = new Set<string>();
+
+/**
+ * The entries standing under a family heading with at least one other entry. A family of one gets
+ * no heading of its own - the row says all the heading would - so its model dresses for the
+ * absence: its base org's avatar, and no org name unless the setting keeps them on at all times.
+ */
+export function modelsUnderSharedFamilies<T>(
+	entries: T[],
+	modelOf: (entry: T) => string,
+	keyOf: (entry: T) => string
+): Set<string> {
+	const shared = new Set<string>();
+
+	for (const family of groupModelFamilies(entries, modelOf)) {
+		if (family.entries.length < 2) continue;
+
+		for (const entry of family.entries) shared.add(keyOf(entry));
+	}
+
+	return shared;
+}
+
 /** Fold entries into families, so `Qwen` collects its sizes and variants. */
 export function groupModelFamilies<T>(
 	entries: T[],

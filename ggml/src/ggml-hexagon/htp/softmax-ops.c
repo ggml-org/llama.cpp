@@ -729,10 +729,6 @@ static int execute_op_softmax_f32(struct htp_ops_context * octx) {
         return HTP_STATUS_INVAL_PARAMS;
     }
 
-    if (kparams->kernel_type >= HTP_SOFTMAX_KERNEL_COUNT) {
-        return HTP_STATUS_INVAL_PARAMS;
-    }
-
     if (octx->ctx->vtcm_size < (size_t) kparams->vtcm_size) {
         FARF(ERROR, "%s : current VTCM reservation %zu is too small, needed %u\n",
              op_type, octx->ctx->vtcm_size, kparams->vtcm_size);
@@ -761,33 +757,39 @@ static int execute_op_softmax_f32(struct htp_ops_context * octx) {
     const uint32_t n_hvx = octx->n_hvx;
     uint8_t * const vtcm_base = (uint8_t *) octx->ctx->vtcm_base;
 
+    const bool src0_f16 = (kparams->flags & HTP_SOFTMAX_FLAG_SRC0_F16) != 0;
+    const bool dst_f16  = (kparams->flags & HTP_SOFTMAX_FLAG_DST_F16)  != 0;
+    const bool use_src1 = (kparams->flags & HTP_SOFTMAX_FLAG_USE_SRC1) != 0;
+    const bool use_f16  = (kparams->flags & HTP_SOFTMAX_FLAG_SRC1_F16) != 0;
+    const bool use_src2 = (kparams->flags & HTP_SOFTMAX_FLAG_USE_SRC2) != 0;
+
     struct htp_softmax_vtcm_layout layout;
     htp_softmax_vtcm_layout_build(&layout,
                                   src0->ne[0],
-                                  kparams->use_src1 ? octx->src[1]->ne[0] : 0,
+                                  use_src1 ? octx->src[1]->ne[0] : 0,
                                   kparams->n_head,
-                                  kparams->src0_f16 != 0,
-                                  kparams->dst_f16 != 0,
-                                  kparams->use_src1 != 0,
-                                  kparams->use_f16 != 0,
-                                  kparams->use_src2 != 0,
+                                  src0_f16,
+                                  dst_f16,
+                                  use_src1,
+                                  use_f16,
+                                  use_src2,
                                   kparams->n_hvx);
 
     struct htp_softmax_context smctx = {
         .octx                  = octx,
         .kparams               = kparams,
         .prep                  = (void *) softmax_prep_kernels[kparams->kernel_type],
-        .softmax               = (void *) softmax_kernels[kparams->dst_f16 != 0][kparams->use_src2 != 0],
+        .softmax               = (void *) softmax_kernels[dst_f16][use_src2],
 
         .data_src0             = src0->data,
-        .data_src1             = kparams->use_src1 ? octx->src[1]->data : 0,
+        .data_src1             = use_src1 ? octx->src[1]->data : 0,
         .data_dst              = dst->data,
 
         .vtcm_src0             = VTCM_LAYOUT_PTR(uint8_t, vtcm_base, layout.off_src0),
         .vtcm_dst              = VTCM_LAYOUT_PTR(uint8_t, vtcm_base, layout.off_dst),
-        .vtcm_src1             = VTCM_LAYOUT_PTR_OPTIONAL(uint8_t, vtcm_base, layout.off_src1, kparams->use_src1),
-        .vtcm_work             = VTCM_LAYOUT_PTR_OPTIONAL(uint8_t, vtcm_base, layout.off_work, kparams->dst_f16),
-        .vtcm_src2             = VTCM_LAYOUT_PTR_OPTIONAL(float,   vtcm_base, layout.off_src2, kparams->use_src2),
+        .vtcm_src1             = VTCM_LAYOUT_PTR_OPTIONAL(uint8_t, vtcm_base, layout.off_src1, use_src1),
+        .vtcm_work             = VTCM_LAYOUT_PTR_OPTIONAL(uint8_t, vtcm_base, layout.off_work, dst_f16),
+        .vtcm_src2             = VTCM_LAYOUT_PTR_OPTIONAL(float,   vtcm_base, layout.off_src2, use_src2),
 
         .vtcm_src0_size_per_hvx = (uint32_t) layout.src0_bytes_per_hvx,
         .vtcm_src1_size_per_hvx = (uint32_t) layout.src1_bytes_per_hvx,
@@ -802,10 +804,10 @@ static int execute_op_softmax_f32(struct htp_ops_context * octx) {
         .src1_row_size_aligned = (uint32_t) layout.src1_spad_half_size,
         .dst_row_size_aligned  = (uint32_t) layout.dst_spad_half_size,
 
-        .src0_f16              = kparams->src0_f16 != 0,
-        .dst_f16               = kparams->dst_f16 != 0,
-        .use_f16               = kparams->use_f16 != 0,
-        .use_src2              = kparams->use_src2 != 0,
+        .src0_f16              = src0_f16,
+        .dst_f16               = dst_f16,
+        .use_f16               = use_f16,
+        .use_src2              = use_src2,
 
         .n_head                = kparams->n_head,
         .n_head_log2           = kparams->n_head_log2,
@@ -825,21 +827,18 @@ static int execute_op_softmax_f32(struct htp_ops_context * octx) {
         .nrows                 = nrows,
     };
 
-    if (kparams->max_bias > 0.0f && kparams->use_src1) {
-        if (kparams->n_head > 512) {
-            return HTP_STATUS_INVAL_PARAMS;
-        }
+    if (kparams->max_bias > 0.0f && use_src1) {
         softmax_init_alibi_slopes(smctx.slopes, kparams->n_head, kparams->n_head_log2, kparams->m0, kparams->m1);
     }
 
-    if (kparams->use_src2) {
+    if (use_src2) {
         const struct htp_tensor * src2 = octx->src[2];
         dma_queue * dma_q = octx->ctx->dma[0];
         dma_queue_push(dma_q, dma_make_data(smctx.vtcm_src2, src2->data), layout.src2_bytes, 0, src2->size, 1);
         dma_queue_pop(dma_q);
     }
 
-    work_queue_func_t task_func = kparams->use_src1 ? softmax_thread_mask : softmax_thread;
+    work_queue_func_t task_func = use_src1 ? softmax_thread_mask : softmax_thread;
     work_queue_run(octx->ctx->hvx_queue, task_func, &smctx, n_hvx);
 
     return HTP_STATUS_OK;

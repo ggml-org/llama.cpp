@@ -190,6 +190,7 @@ Get a list of tools, each tool has these fields:
 - `tool` (string): the ID name of the tool, to be used in POST call. Example: `read_file`
 - `display_name` (string): the name to be displayed on UI. Example: `Read file`
 - `type` (string): `"server"` for a server tool, or `"mcp"` for a tool exposed by an MCP server
+- `mcp_server` (string, only when `type` is `"mcp"`): the name of the MCP server the tool comes from, as declared in `--mcp-servers-config`. Example: `imcp`
 - `permissions` (object): a mapping string --> boolean that indicates the permission required by this tool. This is useful for the UI to ask the user before calling the tool. For now, the only permission supported is `"write"`
 - `definition` (object): the OAI-compat definition of this tool
 
@@ -263,6 +264,23 @@ or, if `invoke()` threw:
 ```
 
 There is no `[DONE]` sentinel (unlike `/chat/completions`), the stream ends after the `done`
+
+**Background tasks**
+
+`exec_shell_command` runs every command as a task. With an `X-Conversation-Id` header, set by the client and never by the model, a task can move to the background: owned by that conversation, it keeps running after its call returns. Without the header, commands run and block as before.
+
+- `params.background: true` runs the command with no timeout: if it still runs after `params.background_after_seconds` (default 1), it moves to the background and the call returns with the output so far and a `task_id`; a command that ends before returns like any other
+- a command moved to the background, by `background` or by `POST /tools/tasks`, loses its timeout
+- task ids are random, so a client can not guess the tasks of another conversation
+- with `stream: true`, the first event carries the id of the command: `{"chunk": "", "exec_id": 3}`
+
+Routes, all scoped to the conversation the request names:
+- `POST /tools/tasks` with `{"conv_id": "c", "from_exec_id": 3}`: move a running command to the background, its call returns at once and the task keeps the same id
+- `GET /tools/tasks/events?conv_ids=a,b`: SSE, a `snapshot` of the background tasks of these conversations, then `task_started`, `task_output` (`id` and `offset`, at most one every 500 ms per task) and `task_exited`
+- `GET /tools/tasks/output?conv_id=c&id=3&from=0`: the task, its `output` since `from`, `next` for the next read, and `skipped` when older output was dropped (256 KB kept per task)
+- `DELETE /tools/tasks?conv_id=c&id=3`: stop a task and everything it started
+
+The model gets the `background_task` tool (`list`, `output`, `stop`) for the tasks of its conversation. Everything still running is stopped when the server exits.
 
 ### Router mode: how child <--> router communicates
 

@@ -188,6 +188,7 @@ export { HuggingFaceService } from './huggingface.service';
  * @see settingsStore in stores/settings/index.svelte.ts — syncs default generation params from props
  */
 export { PropsService } from './props.service';
+export { TokenizeService } from './tokenize.service';
 
 /**
  * **ParameterSyncService** - Server defaults and user settings synchronization
@@ -328,7 +329,7 @@ export {
  * - **All components/stores**: Call RouterService for dynamic route URLs
  *
  * **Key Responsibilities:**
- * - Build chat URLs for specific conversations: `RouterService.chat(id)` → `#/chat/:id`
+ * - Build chat URLs for specific conversations: `RouterService.chat(id)` → `#/chat/<id>`, via `resolve()`
  *
  * @see ROUTES in constants/routes.ts — static route base paths
  */

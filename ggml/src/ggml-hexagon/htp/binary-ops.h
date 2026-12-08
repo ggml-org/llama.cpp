@@ -15,24 +15,28 @@ enum htp_binary_kernel_type {
     HTP_BINARY_KERNEL_ROW_BCAST,
     HTP_BINARY_KERNEL_SCALAR,
     HTP_BINARY_KERNEL_ADD_ID,
+    HTP_BINARY_KERNEL_MUL_ID,
+    HTP_BINARY_KERNEL_MUL_ID_SCALAR,
     HTP_BINARY_KERNEL_COMPLEX,
     HTP_BINARY_KERNEL_REPEAT,
     HTP_BINARY_KERNEL_CHUNKED,
 };
 
+enum htp_binary_flags {
+    HTP_BINARY_FLAG_SPLIT_NE01   = (1u << 0),
+    HTP_BINARY_FLAG_SPLIT_NE02   = (1u << 1),
+    HTP_BINARY_FLAG_SRC1_STRIDED = (1u << 2),
+    HTP_BINARY_FLAG_SCALAR       = (1u << 3),
+};
+
 struct htp_binary_kernel_params {
     uint8_t  kernel_type;
-    uint8_t  split_at_ne01;
-    uint8_t  split_at_ne02;
-    uint8_t  src1_strided;
-
+    uint8_t  flags;              // bitmask of enum htp_binary_flags
     uint8_t  n_srcs;
-    uint8_t  is_scalar;
     uint8_t  src0_elem_size;
-    uint8_t  src1_elem_size;
 
+    uint8_t  src1_elem_size;
     uint8_t  dst_elem_size;
-    uint8_t  pad[3];
 
     uint32_t n_hvx;
     uint32_t rows_per_buffer;
@@ -46,10 +50,8 @@ struct htp_binary_kernel_params {
     uint32_t vtcm_size;
 
     uint32_t chunk_size;
-    uint32_t chunk_bytes;
 
     struct fastdiv_values div_ne01;
-    struct fastdiv_values div_ne02;
     struct fastdiv_values div_ne012;
 
     struct fastdiv_values div_ne11;
@@ -127,19 +129,21 @@ static inline void htp_binary_vtcm_layout_build(
             return;
         }
 
+        const bool is_scalar = (kparams->flags & HTP_BINARY_FLAG_SCALAR) != 0;
+
         L->src0_bytes_per_hvx = 2 * src0_chunk_bytes;
-        L->src1_bytes_per_hvx = kparams->is_scalar ? 0 : (2 * (n_srcs - 1) * src1_chunk_bytes);
+        L->src1_bytes_per_hvx = is_scalar ? 0 : (2 * (n_srcs - 1) * src1_chunk_bytes);
         L->dst_bytes_per_hvx  = 2 * dst_chunk_bytes;
 
         L->src0_spad_half_size = src0_chunk_bytes;
-        L->src1_spad_half_size = kparams->is_scalar ? 0 : src1_chunk_bytes;
+        L->src1_spad_half_size = is_scalar ? 0 : src1_chunk_bytes;
         L->dst_spad_half_size  = dst_chunk_bytes;
 
         L->rows_per_buffer = 1;
         L->src1_size = 0;
 
         const size_t src0_total = n_hvx * L->src0_bytes_per_hvx;
-        const size_t src1_total = kparams->is_scalar ? 128 : (n_hvx * L->src1_bytes_per_hvx);
+        const size_t src1_total = is_scalar ? 128 : (n_hvx * L->src1_bytes_per_hvx);
         const size_t dst_total  = n_hvx * L->dst_bytes_per_hvx;
 
         size_t off = 0;
@@ -234,7 +238,6 @@ static inline bool htp_binary_solve_chunked(
     const uint32_t chunk_size  = (target_chunk_elems < min_chunk_elems) ? min_chunk_elems
                                : (target_chunk_elems > max_chunk_elems) ? max_chunk_elems
                                : target_chunk_elems;
-    const uint32_t chunk_bytes  = hex_round_up(chunk_size * elem_size, 128);
     const uint32_t total_chunks = (total_elems + chunk_size - 1) / chunk_size;
     const uint32_t n_hvx        = (total_chunks >= 2) ? (max_hvx < total_chunks ? max_hvx : total_chunks) : 1;
 
@@ -242,14 +245,16 @@ static inline bool htp_binary_solve_chunked(
     kparams->n_hvx                 = n_hvx;
     kparams->n_srcs                = (uint8_t) n_srcs;
     kparams->rows_per_buffer       = 1;
-    kparams->src1_row_size_aligned = is_scalar ? 0 : kparams->src0_row_size_aligned;
     kparams->src0_elem_size        = (uint8_t) src0_elem_size;
     kparams->src1_elem_size        = (uint8_t) src1_elem_size;
     kparams->dst_elem_size         = (uint8_t) dst_elem_size;
     kparams->src1_size             = 0;
     kparams->chunk_size            = chunk_size;
-    kparams->chunk_bytes           = chunk_bytes;
-    kparams->is_scalar             = is_scalar ? 1 : 0;
+    if (is_scalar) {
+        kparams->flags |= HTP_BINARY_FLAG_SCALAR;
+    } else {
+        kparams->flags &= ~HTP_BINARY_FLAG_SCALAR;
+    }
 
     htp_binary_vtcm_layout_build(L, kparams, vtcm_size);
     if (L->total_bytes == 0 || L->total_bytes > vtcm_size) {

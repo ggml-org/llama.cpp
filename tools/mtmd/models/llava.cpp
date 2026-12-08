@@ -344,7 +344,7 @@ ggml_cgraph * mtmd_graph_llava::build() {
             embeddings = build_mm(model.mm_model_mlp_0_w, embeddings);
             embeddings = ggml_norm(ctx0, embeddings, eps);
             embeddings = ggml_add(ctx0, ggml_mul(ctx0, embeddings, model.mm_model_ln_q_w), model.mm_model_ln_q_b);
-            embeddings = ggml_gelu_inplace(ctx0, embeddings);
+            embeddings = ggml_gelu(ctx0, embeddings);
             ggml_tensor * x = embeddings;
             embeddings = build_mm(model.mm_model_mlp_2_w, embeddings);
             x = build_mm(model.mm_model_mlp_1_w,x);
