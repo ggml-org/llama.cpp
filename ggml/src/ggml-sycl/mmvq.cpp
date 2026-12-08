@@ -3419,13 +3419,9 @@ bool ggml_sycl_mul_mat_vec_q_glu_reorder(enum ggml_type src0_type, enum ggml_glu
     }
 }
 
-// Q2_0 MoE expert kernel (GGML_SYCL_Q2_0_FAST=1): block pairs, dword weight loads, SoA activations.
+// Q2_0 MoE expert kernel (GGML_SYCL_Q2_0_FAST, default 1): block pairs, dword weight loads, SoA activations.
 bool ggml_sycl_q2_0_fast_enabled() {
-    static const bool on = [] {
-        const char * e = getenv("GGML_SYCL_Q2_0_FAST");
-        return e != nullptr && atoi(e) != 0;
-    }();
-    return on;
+    return g_ggml_sycl_q2_0_fast != 0;
 }
 
 // 4 x 2-bit weights of one byte (LSB first) -> 4 int8 lanes
@@ -3557,14 +3553,10 @@ void ggml_sycl_mul_mat_vec_q2_0_fast_id(const void * vx_base, const void * vy, c
 #undef Q2_0F
 }
 
-// Q2_0 expert kernel shared across tokens (GGML_SYCL_MMID_SHARED=1, 2..8 tokens), one launch.
+// Q2_0 expert kernel shared across tokens (GGML_SYCL_MMID_SHARED, default 1, 2..8 tokens), one launch.
 // The first token that picked an expert computes its rows for every later token that picked it, so each expert is read once.
 bool ggml_sycl_mmid_shared_enabled() {
-    static const int mode = [] {
-        const char * e = getenv("GGML_SYCL_MMID_SHARED");
-        return e != nullptr ? atoi(e) : 0;
-    }();
-    return mode != 0;
+    return g_ggml_sycl_mmid_shared != 0;
 }
 
 #define Q2_0F_SHARED_MAX_TOKENS 8

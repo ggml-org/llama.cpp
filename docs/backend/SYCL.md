@@ -819,9 +819,9 @@ User can use the device management in [docs/multi-gpu.md](https://github.com/ggm
 | GGML_SYCL_FA_ONEDNN | 1 (default) or 0 | Enable the oneDNN fused SDPA (flash-attention) path on supported GPUs. Set to 0 to always use the native SYCL flash-attention kernel. |
 | GGML_SYCL_FA_ONEDNN_MAX_KV | 0 (default, disabled) or positive integer | By default (0), all sequences are handled by the oneDNN fused SDPA path, regardless of KV length; a positive value caps that length, past which sequences fall back to the native kernel. If GPU driver watchdog resets (DEVICE_LOST) occur during long-context inference, set this near the context depth where they start, e.g. 24576. |
 | GGML_SYCL_FA_DPAS | 1 (default) or 0 | Enable the XMX flash-attention kernel for a q4_0 or q8_0 KV cache (`-ctk q4_0 -ctv q4_0` or `-ctk q8_0 -ctv q8_0`) on Xe2 or newer GPUs (Arc B-series, Lunar Lake, Panther Lake, Wildcat Lake). It reads the quantized cache directly for decode and batches of up to 31 tokens, head sizes 64, 96, 128, 256 and 512, up to 32 query heads per KV head. Set to 0 to use the native SYCL flash-attention kernels. |
-| GGML_SYCL_Q2_0_FAST | 0 (default) or 1 | Enable the Q2_0 kernel for MoE expert weights (`MUL_MAT_ID`) on single-token decode. It reads two Q2_0 blocks per step with 32-bit loads. |
-| GGML_SYCL_MMID_SMALL_BATCH | 0 (default) or integer N >= 2 | `MUL_MAT_ID` with 2 to N tokens (speculative decoding verify steps) stays on the single-token MMVQ kernels, one launch per token, instead of the batch path. 0 or 1 leaves the batch path in use. Set N to the largest verify batch, the draft length plus 1 (measured with 8). |
-| GGML_SYCL_MMID_SHARED | 0 (default) or 1 | Needs `GGML_SYCL_Q2_0_FAST=1` and `GGML_SYCL_MMID_SMALL_BATCH=N` with N >= 2, and has no effect without them. Batches of 2 to min(N, 8) tokens run in one launch and each Q2_0 expert is read once for all tokens that route to it. With N above 8, batches of 9 to N tokens use one launch per token. |
+| GGML_SYCL_Q2_0_FAST | 1 (default) or 0 | Use the Q2_0 kernel for MoE expert weights (`MUL_MAT_ID`). It reads two Q2_0 blocks per step with 32-bit loads. It has no effect on other weight types. Set to 0 to use the generic kernel. |
+| GGML_SYCL_MMID_SMALL_BATCH | not set (default) or integer N | `MUL_MAT_ID` with 2 to N tokens (speculative decoding verify steps) stays on the single-token MMVQ kernels instead of the batch path. Not set: N = 8 for Q2_0 expert weights (when `GGML_SYCL_Q2_0_FAST` is on) and off for all other weight types. When set, N applies to every weight type; 0 or 1 turns it off. Set N to the largest verify batch, the draft length plus 1 (measured with 8). |
+| GGML_SYCL_MMID_SHARED | 1 (default) or 0 | Q2_0 expert weights only, needs `GGML_SYCL_Q2_0_FAST` on. Small batches of 2 to min(N, 8) tokens (N from `GGML_SYCL_MMID_SMALL_BATCH`) run in one launch and each Q2_0 expert is read once for all tokens that route to it. Batches of 9 to N tokens use one launch per token. Set to 0 to use one launch per token for all small batches. |
 | GGML_SYCL_XMX_PTL | 1 (default) or 0 | Use the XMX quantized mat-mul kernel (2 or more columns) also on Xe3 GPUs (Panther Lake, Wildcat Lake). Tested on Arc B390 (Panther Lake H). Set to 0 to use the other kernels on Xe3. |
 | GGML_SYCL_ENABLE_VMM | 0 or 1 (default) | Enable the virtual-memory device pool. |
 | GGML_SYCL_ENABLE_MKL_FA | 1 (default) or 0 | Enable oneMKL GEMM flash attention for XMX-accelerated prompt processing with quantized KV cache. Automatically activates during prefill (prompt processing) when all conditions are met: (1) flash-attn enabled (`-fa` or `--flash-attn on`), (2) KV cache quantized (`--cache-type-k q8_0 --cache-type-v q8_0` or other `*_0/*_1` types), (3) batch size ≥ 1024 (`--batch-size 1024`), (4) prompt length ≥ 1024 tokens. Set to 0 to force the TILE kernel for A/B testing. Example minimum command: `llama-cli -m model.gguf -fa -ngl 99 --cache-type-k q8_0 --cache-type-v q8_0 --batch-size 1024 -p "your prompt"` |
@@ -862,6 +862,15 @@ User can use the device management in [docs/multi-gpu.md](https://github.com/ggm
 
    Then benchmark with your preferred tool, such as `llama-bench`.
    For graph activity details (including reuse), set `GGML_SYCL_DEBUG=1` and look for `[SYCL-GRAPH]` messages.
+
+### MoE models with Q2_0 expert weights
+
+Nothing needs to be set: the Q2_0 expert kernels are on by default and only apply to Q2_0 expert weights.
+
+- Plain decode: no setting.
+- Speculative decoding (`-md`, `--spec-type`) with drafts of up to 7 tokens: no setting.
+- Speculative decoding with longer drafts: set `GGML_SYCL_MMID_SMALL_BATCH` to the draft length plus 1.
+- To compare with the generic kernels: `GGML_SYCL_Q2_0_FAST=0`. On Xe3, `GGML_SYCL_XMX_PTL=0` turns the XMX mat-mul kernel off.
 
 ### Flash-attention kernels
 
