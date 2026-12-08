@@ -148,12 +148,12 @@ int32_t mtmd_helper_decode_image_chunk(
             mtmd_helper_image_get_decoder_pos(image_tokens, n_past, rel_pos.data());
             batch_embd.set_position_mrope_2d(rel_pos, seq_id);
         } else if (chunk_type == MTMD_INPUT_CHUNK_TYPE_AUDIO) {
-            batch_embd.set_position_mrope_1d(n_past, seq_id);
+            batch_embd.set_position_1d(n_past, seq_id);
         } else {
             GGML_ABORT("invalid chunk type for M-RoPE");
         }
     } else {
-        batch_embd.set_position_normal(n_past, seq_id);
+        batch_embd.set_position_1d(n_past, seq_id);
     }
 
     const bool use_non_causal = mtmd_decode_use_non_causal(ctx, chunk);

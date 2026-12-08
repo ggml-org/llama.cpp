@@ -33,7 +33,13 @@ std::vector<llama_ubatch_span> llama_ubatch_get_spans(const llama_ubatch & ubatc
     return res;
 }
 
-llama_batch_allocr::llama_batch_allocr(uint32_t n_pos_per_embd, bool allow_mixed) : n_pos_per_embd(n_pos_per_embd), allow_mixed(allow_mixed) {
+llama_batch_allocr::llama_batch_allocr(
+        uint32_t n_pos_per_embd,
+        bool allow_mixed,
+        std::array<bool, GGML_MROPE_SECTIONS> pos_1d_axes) :
+    n_pos_per_embd(n_pos_per_embd), pos_1d_axes(pos_1d_axes), allow_mixed(allow_mixed) {
+    GGML_ASSERT(n_pos_per_embd > 0 && n_pos_per_embd <= GGML_MROPE_SECTIONS);
+
     const char * LLAMA_BATCH_DEBUG = getenv("LLAMA_BATCH_DEBUG");
     debug = LLAMA_BATCH_DEBUG ? atoi(LLAMA_BATCH_DEBUG) : 0;
 
@@ -198,21 +204,16 @@ bool llama_batch_allocr::init(
 
     //
     // build flat pos array, section-major: pos[j*n_tok + i] = section j of entry i
-    // token entry: [p, p, p, 0] (M-RoPE text position)
-    // embd entry:  tokens[i].pos as-is
+    // scalar token/embedding positions follow the model's axis policy
+    // explicit multidimensional positions are copied unchanged
     //
 
     pos.resize((size_t) n_tok*n_pos_per_embd);
     for (int32_t i = 0; i < n_tok; ++i) {
         const auto & tok = batch_inp.tokens[i];
-        const bool expand = tok.id != LLAMA_TOKEN_NULL;
+        const bool scalar_pos = tok.id != LLAMA_TOKEN_NULL || tok.pos_is_1d;
         for (uint32_t j = 0; j < n_pos_per_embd; ++j) {
-            llama_pos p = tok.pos[j];
-            if (expand) {
-                // expand [p] to [p, p, p, 0] for M-RoPE
-                p = j < 3 ? tok.pos[0] : 0;
-            }
-            pos[(size_t) j*n_tok + i] = p;
+            pos[(size_t) j*n_tok + i] = scalar_pos ? (pos_1d_axes[j] ? tok.pos[0] : 0) : tok.pos[j];
         }
     }
 
@@ -1487,10 +1488,25 @@ bool llama_batch_ext::set_token_pos(int32_t idx, const llama_pos * pos_in) {
 
     token & t = tokens[idx];
 
+    t.pos_is_1d = false;
+
     size_t n_pos = t.id != LLAMA_TOKEN_NULL ? 1 : n_pos_per_embd;
     for (size_t i = 0; i < n_pos; ++i) {
         t.pos[i] = pos_in[i];
     }
+
+    return true;
+}
+
+bool llama_batch_ext::set_token_pos_1d(int32_t idx, llama_pos pos_in) {
+    if (idx < 0 || idx >= (int32_t) tokens.size()) {
+        return false;
+    }
+
+    token & t = tokens[idx];
+    t.pos.fill(0);
+    t.pos[0] = pos_in;
+    t.pos_is_1d = true;
 
     return true;
 }
@@ -1586,6 +1602,10 @@ bool llama_batch_ext_set_pos(llama_batch_ext * batch, int32_t idx, const llama_p
     return batch->set_token_pos(idx, pos);
 }
 
+bool llama_batch_ext_set_pos_1d(llama_batch_ext * batch, int32_t idx, llama_pos pos) {
+    return batch->set_token_pos_1d(idx, pos);
+}
+
 bool llama_batch_ext_set_embd_token(llama_batch_ext * batch, int32_t idx, llama_embd embd) {
     return batch->set_token_embd(idx, embd);
 }
@@ -1665,6 +1685,7 @@ void llama_batch_compat::init(llama_batch_ext & dst, const llama_batch & batch_i
         } else {
             // auto-generate position from the first seq_id
             t.pos[0] = pos_next[sids[0]]++;
+            t.pos_is_1d = true;
         }
 
         // token id and/or embeddings

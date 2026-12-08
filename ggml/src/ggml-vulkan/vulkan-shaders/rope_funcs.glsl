@@ -149,7 +149,7 @@ void rope_multi(const uint i0, const uint i1, const uint i2, const uint i3, rope
             theta_base = rope_data_pos[i2 + p.ne02 * 1]*pow(p.theta_scale, iw/2.0f);
         } else if (sector % 3 == 2 && sector < 3 * p.sections[2]) {
             theta_base = rope_data_pos[i2 + p.ne02 * 2]*pow(p.theta_scale, iw/2.0f);
-        } else if (sector % 3 == 0 && sector < 3 * p.sections[0]) {
+        } else if (p.sections[3] == 0 || (sector % 3 == 0 && sector < 3 * p.sections[0])) {
             theta_base = rope_data_pos[i2]*pow(p.theta_scale, iw/2.0f);
         } else {
             theta_base = rope_data_pos[i2 + p.ne02 * 3]*pow(p.theta_scale, iw/2.0f);

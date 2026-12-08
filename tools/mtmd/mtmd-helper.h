@@ -188,9 +188,13 @@ struct mtmd_helper_embd_batch {
     int32_t n_tokens;
     const float     * embd;   // [n_tokens, n_embd]
     int32_t           n_embd;
-    const llama_pos * pos;    // [n_pos, n_tokens], section-major
+    const llama_pos * pos;    // [n_pos, n_tokens], section-major; see pos_is_1d
     int32_t           n_pos;  // 4 for M-RoPE models, 1 otherwise
     llama_seq_id      seq_id;
+    // If pos_is_1d is true, only pos[0..n_tokens) is meaningful.
+    // The remaining position planes are unspecified.
+    // Forward with llama_batch_ext_set_pos_1d() so the receiving model expands its axes.
+    bool              pos_is_1d; // false: explicit axes
 };
 
 typedef int32_t (*mtmd_helper_post_decode_callback)(const struct mtmd_helper_embd_batch * batch, void * user_data);

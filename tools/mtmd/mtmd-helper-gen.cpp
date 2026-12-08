@@ -328,8 +328,7 @@ public:
         }
 
         prompt_batch.reset(new decode_embd_batch(prompt_embd_buf.data(), n_prompt, n_pos_per_embd, n_e));
-        if (mrope) prompt_batch->set_position_mrope_1d(0, seq_id);
-        else       prompt_batch->set_position_normal  (0, seq_id);
+        prompt_batch->set_position_1d(0, seq_id);
         prompt_pos = 0;
 
         pos = 0;
@@ -422,8 +421,7 @@ public:
 
         const int n_pos_per_embd = mrope ? 4 : 1;
         decode_embd_batch batch_embd(fb.data(), 1, n_pos_per_embd, n_embd);
-        if (mrope) batch_embd.set_position_mrope_1d(pos, seq_id);
-        else       batch_embd.set_position_normal  (pos, seq_id);
+        batch_embd.set_position_1d(pos, seq_id);
         batch_embd.logits[0] = 1;
         pos++;
 
@@ -707,7 +705,7 @@ public:
 
         n_prompt = (int) (prompt_embd_buf.size() / (size_t) n_e);
         prompt_batch.reset(new decode_embd_batch(prompt_embd_buf.data(), n_prompt, 1, n_e));
-        prompt_batch->set_position_normal(0, seq_id);
+        prompt_batch->set_position_1d(0, seq_id);
         prompt_pos = 0;
 
         temp     = inp->temp;
@@ -784,7 +782,7 @@ public:
         }
 
         decode_embd_batch batch_embd(out.embd, 1, 1, n_embd);
-        batch_embd.set_position_normal(pos, seq_id);
+        batch_embd.set_position_1d(pos, seq_id);
         batch_embd.logits[0] = 1;
         pos++;
 
@@ -1007,7 +1005,7 @@ private:
         const int n_rows = (int) (prompt_embd_buf.size() / (size_t) n_e);
         GGML_ASSERT(n_rows > 0);
         decode_embd_batch batch(prompt_embd_buf.data(), n_rows, 1, n_e);
-        batch.set_position_normal(pos, seq_id);
+        batch.set_position_1d(pos, seq_id);
         batch.logits[n_rows - 1] = 1;
         if (llama_process(lctx, LLAMA_PROCESS_TYPE_DECODE, batch.render(lctx, 0, n_rows)) != 0) {
             LOG_ERR("mtmd_helper_gen_audio: chunk prompt decode failed\n");
@@ -1496,7 +1494,7 @@ public:
         auto & seg = segments[n_encoded];
         const int n = (int) seg.tokens.size();
         decode_embd_batch batch(seg.embd.data(), n, 1, n_embd);
-        batch.set_position_normal(0, seq_id);
+        batch.set_position_1d(0, seq_id);
         std::fill(batch.logits.begin(), batch.logits.end(), 1);
         if (llama_process(lctx, LLAMA_PROCESS_TYPE_DECODE, batch.render(lctx, 0, n)) != 0) {
             LOG_ERR("mtmd_helper_gen_audio: tiny-voca encoder failed\n");
@@ -2069,7 +2067,7 @@ public:
                 }
             }
             decode_embd_batch batch_embd(const_cast<float *>(fb), 1, 1, n_embd);
-            batch_embd.set_position_normal(pos, seq_id);
+            batch_embd.set_position_1d(pos, seq_id);
             batch_embd.logits[0] = 1;
             if (llama_process(lctx, LLAMA_PROCESS_TYPE_DECODE, batch_embd.render(lctx, 0, 1)) != 0) {
                 LOG_ERR("mtmd_helper_gen_audio: decode failed\n");
@@ -2486,7 +2484,7 @@ public:
         const bool  last   = p0 + n_tokens_batch == n_prompt;
 
         decode_embd_batch batch((uncond ? uncond_embd_buf : prompt_embd_buf).data(), n_prompt, 1, n_embd);
-        batch.set_position_normal(0, uncond ? seq_uncond : seq_id);
+        batch.set_position_1d(0, uncond ? seq_uncond : seq_id);
         if (last) {
             batch.logits[n_prompt - 1] = 1;
         }
@@ -2618,7 +2616,7 @@ public:
 private:
     bool decode_one(const float * e, llama_seq_id seq) {
         decode_embd_batch batch(e, 1, 1, n_embd);
-        batch.set_position_normal(pos, seq);
+        batch.set_position_1d(pos, seq);
         batch.logits[0] = 1;
         if (llama_process(lctx, LLAMA_PROCESS_TYPE_DECODE, batch.render(lctx, 0, 1)) != 0) {
             LOG_ERR("mtmd_helper_gen_audio: step decode failed\n");
@@ -2994,11 +2992,7 @@ protected:
         const bool mrope = llama_model_rope_type(model) == LLAMA_ROPE_TYPE_MROPE ||
                            llama_model_rope_type(model) == LLAMA_ROPE_TYPE_IMROPE;
         decode_embd_batch batch(embd, n, mrope ? 4 : 1, n_embd);
-        if (mrope) {
-            batch.set_position_mrope_1d(pos, seq_id);
-        } else {
-            batch.set_position_normal(pos, seq_id);
-        }
+        batch.set_position_1d(pos, seq_id);
         for (int i = 0; i < n; i++) {
             batch.logits[i] = 1;
         }
@@ -3283,7 +3277,7 @@ public:
             ret = llama_process(lctx, LLAMA_PROCESS_TYPE_DECODE, batch.get());
         } else {
             decode_embd_batch batch(part.rows.data() + (size_t) part_pos * n_embd, n, 1, n_embd);
-            batch.set_position_normal(pos, seq_id);
+            batch.set_position_1d(pos, seq_id);
             ret = llama_process(lctx, LLAMA_PROCESS_TYPE_DECODE, batch.render(lctx, 0, n));
         }
         if (ret != 0) {
@@ -3531,7 +3525,7 @@ public:
             ret = llama_process(lctx, LLAMA_PROCESS_TYPE_DECODE, batch.get());
         } else {
             decode_embd_batch batch(seg.embd.data() + (size_t) seg_pos * n_embd, n, 1, n_embd);
-            batch.set_position_normal(pos, seq_id);
+            batch.set_position_1d(pos, seq_id);
             batch.logits[n - 1] = last;
             ret = llama_process(lctx, LLAMA_PROCESS_TYPE_DECODE, batch.render(lctx, 0, n));
         }
@@ -3610,7 +3604,7 @@ public:
             return 1;
         }
         decode_embd_batch batch(next, 1, 1, n_embd);
-        batch.set_position_normal(pos, seq_id);
+        batch.set_position_1d(pos, seq_id);
         batch.logits[0] = 1;
         if (llama_process(lctx, LLAMA_PROCESS_TYPE_DECODE, batch.render(lctx, 0, 1)) != 0) {
             LOG_ERR("mtmd_helper_gen_audio: decode failed\n");
@@ -4873,7 +4867,7 @@ private:
                 LOG_ERR("mtmd_helper_gen_audio: failed to add a row to the batch (error %d)\n", idx);
                 return false;
             }
-            llama_batch_ext_set_pos(batch.get(), idx, &pos);
+            llama_batch_ext_set_pos_1d(batch.get(), idx, pos);
             llama_batch_ext_set_output_logits(batch.get(), idx, true);
         }
         if (llama_process(lctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
@@ -5145,7 +5139,7 @@ public:
 
         if (is_voice) {
             decode_embd_batch batch(voice.data() + (size_t) rows[prompt_pos].voice * n_embd, n, 1, n_embd);
-            batch.set_position_normal(pos, seq_id);
+            batch.set_position_1d(pos, seq_id);
             std::fill(batch.logits.begin(), batch.logits.end(), 1);
             if (llama_process(lctx, LLAMA_PROCESS_TYPE_DECODE, batch.render(lctx, 0, n)) != 0) {
                 LOG_ERR("mtmd_helper_gen_audio: prompt decode failed\n");
@@ -5217,7 +5211,7 @@ public:
 
         embd_in.assign(out.embd, out.embd + n_embd);
         decode_embd_batch batch(embd_in.data(), 1, 1, n_embd);
-        batch.set_position_normal(pos, seq_id);
+        batch.set_position_1d(pos, seq_id);
         batch.logits[0] = 1;
         if (llama_process(lctx, LLAMA_PROCESS_TYPE_DECODE, batch.render(lctx, 0, 1)) != 0) {
             LOG_ERR("mtmd_helper_gen_audio: decode failed\n");

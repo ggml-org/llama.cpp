@@ -435,7 +435,7 @@ kernel void kernel_rope_multi_f32(
                     theta_base = (float) pos[i2 + ne02 * 1];
                 } else if (sector % 3 == 2 && sector < 3 * sections.s2) { // w
                     theta_base = (float) pos[i2 + ne02 * 2];
-                } else if (sector % 3 == 0 && sector < 3 * sections.s0) { // t
+                } else if (sections.s3 == 0 || (sector % 3 == 0 && sector < 3 * sections.s0)) { // t
                     theta_base = (float) pos[i2 + ne02 * 0];
                 } else { // e
                     theta_base = (float) pos[i2 + ne02 * 3];
@@ -548,7 +548,7 @@ kernel void kernel_rope_multi_f16(
                     theta_base = (float) pos[i2 + ne02 * 1];
                 } else if (sector % 3 == 2 && sector < 3 * sections.s2) { // w
                     theta_base = (float) pos[i2 + ne02 * 2];
-                } else if (sector % 3 == 0 && sector < 3 * sections.s0) { // t
+                } else if (sections.s3 == 0 || (sector % 3 == 0 && sector < 3 * sections.s0)) { // t
                     theta_base = (float) pos[i2 + ne02 * 0];
                 } else { // e
                     theta_base = (float) pos[i2 + ne02 * 3];

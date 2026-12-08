@@ -208,7 +208,7 @@ static void rope_multi(const T *x, T *dst, const int ne00, const int ne01,
             theta_base = pos[i2 + ne02 * 1] * dpct::pow(theta_scale, iw / 2.0f);
         } else if (sector % 3 == 2 && sector < 3 * sections.v[2]) { // w
             theta_base = pos[i2 + ne02 * 2] * dpct::pow(theta_scale, iw / 2.0f);
-        } else if (sector % 3 == 0 && sector < 3 * sections.v[0]) { // t
+        } else if (sections.v[3] == 0 || (sector % 3 == 0 && sector < 3 * sections.v[0])) { // t
             theta_base = pos[i2] * dpct::pow(theta_scale, iw / 2.0f);
         } else {
             theta_base = pos[i2 + ne02 * 3] * dpct::pow(theta_scale, iw / 2.0f);

@@ -2220,6 +2220,7 @@ void common_batch::clear() {
 
 int32_t common_batch::add(llama_token id, llama_pos pos, llama_seq_id seq_id, bool output) {
     tokens.push_back({ id, { pos, 0, 0, 0 }, seq_id, output, { nullptr, 0, 0 }, { nullptr, 0, 0 }, {} });
+    tokens.back().pos_is_1d = true;
     return size() - 1;
 }
 
@@ -2282,12 +2283,27 @@ int32_t common_batch::add_embd(llama_embd embd, const llama_pos * pos, llama_seq
     return size() - 1;
 }
 
+int32_t common_batch::add_embd_1d(llama_embd embd, llama_pos pos, llama_seq_id seq_id, bool output) {
+    token t = { LLAMA_TOKEN_NULL, { pos, 0, 0, 0 }, seq_id, output, embd, { nullptr, 0, 0 }, {} };
+    t.pos_is_1d = true;
+    tokens.push_back(t);
+    return size() - 1;
+}
+
 int32_t common_batch::add_embd_row(int32_t row, const llama_pos * pos, llama_seq_id seq_id, bool output) {
     token t = { LLAMA_TOKEN_NULL, { 0, 0, 0, 0 }, seq_id, output, { nullptr, 0, 0 }, { nullptr, 0, 0 }, {} };
     t.embd_row = row;
     for (int32_t j = 0; j < n_pos; ++j) {
         t.pos[j] = pos[j];
     }
+    tokens.push_back(t);
+    return size() - 1;
+}
+
+int32_t common_batch::add_embd_row_1d(int32_t row, llama_pos pos, llama_seq_id seq_id, bool output) {
+    token t = { LLAMA_TOKEN_NULL, { pos, 0, 0, 0 }, seq_id, output, { nullptr, 0, 0 }, { nullptr, 0, 0 }, {} };
+    t.embd_row = row;
+    t.pos_is_1d = true;
     tokens.push_back(t);
     return size() - 1;
 }
@@ -2308,7 +2324,6 @@ llama_batch_ext * common_batch::get_sub_batch(int32_t off, int32_t n) {
             if (idx < 0) {
                 GGML_ABORT("%s: failed to add token %d at index %d (error %d, n = %d)\n", __func__, t.id, i, idx, n);
             }
-            llama_batch_ext_set_pos(res, idx, t.pos.data());
             if (t.embd.data && !llama_batch_ext_set_embd_token(res, idx, t.embd)) {
                 GGML_ABORT("%s: failed to set the embedding of token %d at index %d\n", __func__, t.id, i);
             }
@@ -2317,12 +2332,15 @@ llama_batch_ext * common_batch::get_sub_batch(int32_t off, int32_t n) {
             if (idx < 0) {
                 GGML_ABORT("%s: failed to add embd row %d at index %d (error %d, n = %d)\n", __func__, t.embd_row, i, idx, n);
             }
-            llama_batch_ext_set_pos(res, idx, t.pos.data());
         } else {
             idx = llama_batch_ext_add_embd(res, t.seq_id, t.embd);
             if (idx < 0) {
                 GGML_ABORT("%s: failed to add embedding at index %d (error %d, n = %d)\n", __func__, i, idx, n);
             }
+        }
+        if (t.id != LLAMA_TOKEN_NULL || t.pos_is_1d) {
+            llama_batch_ext_set_pos_1d(res, idx, t.pos[0]);
+        } else {
             llama_batch_ext_set_pos(res, idx, t.pos.data());
         }
         GGML_ASSERT(idx == i - off);

@@ -1,31 +1,11 @@
 #include "models.h"
 
-namespace {
-class llm_graph_input_pos_sensenova_u1 : public llm_graph_input_pos {
-public:
-    llm_graph_input_pos_sensenova_u1() : llm_graph_input_pos(4) {}
-
-    void set_input(const llama_ubatch * ubatch) override {
-        if (ubatch->pos && pos) {
-            const int64_t n_tokens = ubatch->n_tokens;
-
-            // U1 expects text-token positions in the temporal plane only: [t, 0, 0, 0].
-            // The generic M-RoPE input uses [t, t, t, 0], so U1 needs a custom input class.
-            if (ubatch->token) {
-                std::vector<llama_pos> pos_data(n_tokens*n_pos_per_embd, 0);
-                for (int i = 0; i < n_tokens; ++i) {
-                    pos_data[i] = ubatch->pos[i];
-                }
-                ggml_backend_tensor_set(pos, pos_data.data(), 0, pos_data.size()*ggml_element_size(pos));
-            } else {
-                ggml_backend_tensor_set(pos, ubatch->pos, 0, n_tokens*n_pos_per_embd*ggml_element_size(pos));
-            }
-        }
-    }
-};
-}
-
 void llama_model_sensenova_u1::load_arch_hparams(llama_model_loader & ml) {
+    if (hparams.rope_section_order != LLAMA_ROPE_SECTION_ORDER_TYXZ) {
+        throw std::runtime_error("SenseNova U1 requires tyxz rope section order");
+    }
+    hparams.pos_1d_axes = { true, false, false, false };
+
     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
 
     ml.get_key(LLM_KV_ROPE_FREQ_BASE_SPATIAL, rope_freq_base_spatial);
@@ -92,11 +72,7 @@ llama_model_sensenova_u1::graph::graph(const llm_graph_params & params) : llm_gr
     inpL = build_inp_embd(model.tok_embd);
 
     ggml_tensor * pos[3]{};
-    auto inp = std::make_unique<llm_graph_input_pos_sensenova_u1>();
-    auto & inp_pos = inp->pos;
-    inp_pos = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, (int64_t)n_tokens*hparams.n_pos_per_embd());
-    ggml_set_input(inp_pos);
-    res->add_input(std::move(inp));
+    ggml_tensor * inp_pos = build_inp_pos();
 
     for (int axis = 0; axis < 3; ++axis) {
         pos[axis] = ggml_view_1d(ctx0, inp_pos, n_tokens, axis*n_tokens*sizeof(int32_t));

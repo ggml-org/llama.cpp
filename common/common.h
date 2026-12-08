@@ -1117,7 +1117,7 @@ struct common_memory {
 struct common_batch {
     struct token {
         llama_token  id;
-        std::array<llama_pos, GGML_MROPE_SECTIONS> pos; // only pos[0] is used for text tokens
+        std::array<llama_pos, GGML_MROPE_SECTIONS> pos; // only pos[0] is used for tokens and one-dimensional embeddings
         llama_seq_id seq_id; // the first sequence id, see add_seq()
         bool         output;
         llama_embd   embd; // non-owning view of the data passed to add_embd()/set_embd(), data == NULL if none
@@ -1128,6 +1128,7 @@ struct common_batch {
         int32_t      attn_scope = 0; // see llama_batch_ext_set_attn_scope()
         int32_t      embd_row = -1; // see add_embd_row(), -1 if none
         int32_t      state_row = -1; // see set_embd_state_row(), -1 if none
+        bool         pos_is_1d = false; // map pos[0] to the model's text position axes
     };
 
     std::vector<token> tokens; // mirror of the entries, tokens[i] describes batch index i
@@ -1173,9 +1174,14 @@ struct common_batch {
     // pos points to n_pos positions
     int32_t add_embd(llama_embd embd, const llama_pos * pos, llama_seq_id seq_id, bool output);
 
+    // add an embedding-only entry with a one-dimensional text position
+    int32_t add_embd_1d(llama_embd embd, llama_pos pos, llama_seq_id seq_id, bool output);
+
     // add an entry whose embedding is row `row` of the layer input device buffer of the context's ctx_other
     // pos points to n_pos positions
     int32_t add_embd_row(int32_t row, const llama_pos * pos, llama_seq_id seq_id, bool output);
+
+    int32_t add_embd_row_1d(int32_t row, llama_pos pos, llama_seq_id seq_id, bool output);
 
     int32_t size() const { return (int32_t) tokens.size(); }
 };

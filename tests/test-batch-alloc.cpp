@@ -525,7 +525,7 @@ static void test_mixed(testing & t) {
         t.assert_true(ba.init(bb.b, vocab, false));
 
         llama_ubatch ub = ba.split_simple(2);
-        const llama_pos expected[8] = { 10, 11, 10, 5, 10, 7, 0, 0 };
+        const llama_pos expected[8] = { 10, 11, 10, 5, 10, 7, 10, 0 };
         for (int i = 0; i < 8; ++i) {
             t.assert_equal(expected[i], ub.pos[i]);
         }

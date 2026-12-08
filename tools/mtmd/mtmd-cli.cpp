@@ -320,9 +320,9 @@ static int run_audio_stream(mtmd_cli_context & ctx, const std::string & fname, i
         const float * rows = mtmd_audio_stream_get_output_embd(stream.get());
         ctx.batch.clear();
         for (int32_t i = 0; i < n; i++) {
-            const llama_pos pos[GGML_MROPE_SECTIONS] = { ctx.n_past, ctx.n_past, ctx.n_past, 0 };
+            const llama_pos pos = ctx.n_past;
             ctx.n_past++;
-            ctx.batch.add_embd({ rows + (size_t) i * n_embd, 1, (size_t) n_embd }, pos, 0, i == n - 1);
+            ctx.batch.add_embd_1d({ rows + (size_t) i * n_embd, 1, (size_t) n_embd }, pos, 0, i == n - 1);
         }
         if (llama_process(ctx.lctx, LLAMA_PROCESS_TYPE_DECODE, ctx.batch.get())) {
             LOG_ERR("%s: failed to decode\n", __func__);
