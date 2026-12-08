@@ -1916,8 +1916,9 @@ int llama_context::encode(const llama_batch_ext & batch_inp) {
         return -1;
     }
 
-    if (llm_graph_pools_spans(cparams) && balloc->get_n_spans() > LLAMA_MAX_POOL_SPANS) {
-        LLAMA_LOG_ERROR("%s: too many spans to pool, n_spans = %u > %d\n", __func__, balloc->get_n_spans(), LLAMA_MAX_POOL_SPANS);
+    const uint32_t n_spans_max = llm_graph_n_spans_max(cparams);
+    if (balloc->get_n_spans() > n_spans_max) {
+        LLAMA_LOG_ERROR("%s: too many spans, n_spans = %u > %u\n", __func__, balloc->get_n_spans(), n_spans_max);
         return -1;
     }
 
@@ -2242,8 +2243,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         return -1;
     }
 
-    if (llm_graph_pools_spans(cparams) && balloc->get_n_spans() > LLAMA_MAX_POOL_SPANS) {
-        LLAMA_LOG_ERROR("%s: too many spans to pool, n_spans = %u > %d\n", __func__, balloc->get_n_spans(), LLAMA_MAX_POOL_SPANS);
+    const uint32_t n_spans_max = llm_graph_n_spans_max(cparams);
+    if (balloc->get_n_spans() > n_spans_max) {
+        LLAMA_LOG_ERROR("%s: too many spans, n_spans = %u > %u\n", __func__, balloc->get_n_spans(), n_spans_max);
         return -1;
     }
 
@@ -4763,6 +4765,10 @@ float * llama_get_embeddings_seq(llama_context * ctx, llama_seq_id seq_id) {
     ctx->synchronize();
 
     return ctx->get_embeddings_seq(seq_id);
+}
+
+uint32_t llama_n_spans_max(const llama_context * ctx) {
+    return llm_graph_n_spans_max(ctx->get_cparams());
 }
 
 float * llama_get_embeddings_pool_span(llama_context * ctx, int32_t span) {

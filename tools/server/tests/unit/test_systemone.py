@@ -613,6 +613,16 @@ def test_systemone_clef():
     assert list(res.body["answers"]["q"]["probabilities"].keys()) == ["a", "b", "c"]
 
 
+def test_systemone_clef_too_many_spans():
+    global server
+    server = ServerPreset.tinydecision("clef")
+    server.start()
+    # a request takes at most 1024 questions and options, a noul question counts 3 (the question and its 2 options)
+    questions = {f"q{i}": TEST_QUESTIONS["angry"] for i in range(342)}
+    res = server.make_request("POST", "/v1/systemone", data={"state": TEST_STATE, "questions": questions})
+    assert res.status_code == 400
+    assert "too many questions and options" in res.body["error"]["message"]
+
 @pytest.mark.parametrize("n_images,questions,status", [
     (2, {"q": {"type": "choice", "criteria": {"0": None, "1": None}}}, 200),
     (2, {"q": {"type": "noul"}}, 200),

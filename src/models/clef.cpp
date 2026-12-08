@@ -188,16 +188,18 @@ static clef_spans clef_get_spans(const llama_ubatch & ubatch) {
     return res;
 }
 
-// the head always has the max number of spans, so its graph depends only on n_tokens
-// each span has 1 token or more and each question has an option, so there is always a spare question for the padding options
-static size_t clef_n_questions(int64_t n_tokens) { return n_tokens / 2 + 1; }
-static size_t clef_n_options  (int64_t n_tokens) { return std::max<int64_t>(n_tokens - 1, 1); }
+// the head is sized for n_spans = min(n_tokens, span limit) spans, not for the spans of the request,
+// so its graph depends only on n_tokens and the limit
+// n_spans counts questions and options, and each question has an option,
+// so there is always a spare question for the padding options
+static size_t clef_n_questions(int64_t n_spans) { return n_spans / 2 + 1; }
+static size_t clef_n_options  (int64_t n_spans) { return std::max<int64_t>(n_spans - 1, 1); }
 
 // pooling matrices and indices computed from the spans
 class llama_clef_head::input_decision : public llm_graph_input_i {
 public:
-    input_decision(const llama_ubatch & ubatch) :
-        n_tokens(ubatch.n_tokens), n_questions(clef_n_questions(n_tokens)), n_options(clef_n_options(n_tokens)) {}
+    input_decision(const llama_ubatch & ubatch, uint32_t n_spans) :
+        n_tokens(ubatch.n_tokens), n_questions(clef_n_questions(n_spans)), n_options(clef_n_options(n_spans)) {}
 
     void set_input(const llama_ubatch * ubatch) override {
         // a batch of embeddings has no token ids, and no usable spans
@@ -551,7 +553,7 @@ ggml_tensor * llama_clef_head::build(const llm_graph_context & ctx, ggml_tensor 
     const int64_t n_embd   = hidden->ne[0];
     const int64_t n_tokens = hidden->ne[1];
 
-    auto inp_ptr = std::make_unique<input_decision>(ctx.ubatch);
+    auto inp_ptr = std::make_unique<input_decision>(ctx.ubatch, llm_graph_n_spans(ctx.cparams, ctx.ubatch.n_tokens));
     auto * inp   = inp_ptr.get();
     ctx.res->add_input(std::move(inp_ptr));
 
