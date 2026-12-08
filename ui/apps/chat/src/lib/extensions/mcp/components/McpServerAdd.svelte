@@ -448,7 +448,7 @@
 		class="sticky top-0 z-10 self-start backdrop-blur-md"
 		onclick={onBack}
 		size="sm"
-		variant="ghost"
+		variant="tertiary"
 	>
 		<ChevronLeft />
 

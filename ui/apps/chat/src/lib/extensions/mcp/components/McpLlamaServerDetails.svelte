@@ -72,14 +72,14 @@
 		class="sticky top-0 z-10 -mb-2 self-start backdrop-blur-md"
 		onclick={onBack}
 		size="sm"
-		variant="ghost"
+		variant="tertiary"
 	>
 		<ChevronLeft />
 
 		{TEXT.BACK}
 	</Button>
 
-	<div class="flex flex-col gap-4">
+	<div class="flex flex-col gap-4 px-2">
 		<header class="flex items-start justify-between gap-3">
 			<div class="flex min-w-0 flex-col gap-2.5">
 				<!-- no icon from llama-server: the MCP logo, as for an MCP server by URL without one -->
