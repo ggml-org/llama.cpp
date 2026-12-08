@@ -486,7 +486,6 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
     static const std::regex pattern_attn_gate_weight("blk\\.\\d*\\.attn_gate.weight");
     static const std::regex pattern_attn_kv_conv    ("blk\\.\\d*\\.attn_(k|v)_conv\\.weight");
     static const std::regex pattern_attn_kv_conv_proj("blk\\.\\d*\\.attn_(k|v)_conv_proj\\.weight");
-    static const std::regex pattern_attn_kv_ctx     ("blk\\.\\d*\\.attn_(k|v)_ctx\\.weight");
     static const std::regex pattern_attn_rel        ("blk\\.\\d*\\.attn_rel.weight");
     static const std::regex pattern_attn_rel_clip   ("blk\\.\\d*\\.attn_rel_clip\\.weight");
     static const std::regex pattern_attn_q_clip     ("blk\\.\\d*\\.attn_q_clip\\.weight");
@@ -660,8 +659,7 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
 
         if (std::regex_match(tensor_name, pattern_attn_kv_conv) || std::regex_match(tensor_name, pattern_attn_kv_conv_proj) ||
                 std::regex_match(tensor_name, pattern_attn_rel) || std::regex_match(tensor_name, pattern_attn_rel_clip) ||
-                std::regex_match(tensor_name, pattern_attn_q_clip) || std::regex_match(tensor_name, pattern_attn_sink_proj) ||
-                std::regex_match(tensor_name, pattern_attn_kv_ctx)) {
+                std::regex_match(tensor_name, pattern_attn_q_clip) || std::regex_match(tensor_name, pattern_attn_sink_proj)) {
             return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_1, "attn_output.weight");
         }
 
@@ -1069,7 +1067,6 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
             }
             if (std::regex_match(tensor_name, pattern_kv_weight) ||
                 std::regex_match(tensor_name, pattern_attn_kv_conv) ||
-                std::regex_match(tensor_name, pattern_attn_kv_ctx) ||
                 std::regex_match(tensor_name, pattern_v_exps_weight) ||
                 std::regex_match(tensor_name, pattern_kv_bias) ||
                 std::regex_match(tensor_name, pattern_kv_cache)) {
