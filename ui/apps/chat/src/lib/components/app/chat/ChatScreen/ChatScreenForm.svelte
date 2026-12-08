@@ -4,6 +4,7 @@
 	import { MessageRole } from '#lib/enums/index.ts';
 	import { useDraftMessages } from '#lib/hooks/use-draft-messages.svelte.ts';
 	import { chatStore, conversationsStore, deviceStore } from '#lib/stores/index.ts';
+	import type { DatabaseMessageExtra } from '#lib/types/index.ts';
 	import { hapticTap, shouldTypeToFocus } from '#lib/utils/index.ts';
 	import { afterNavigate } from '$app/navigation';
 	import { page } from '$app/state';
@@ -15,7 +16,11 @@
 		isLoading?: boolean;
 		onFileRemove?: (fileId: string) => void;
 		onFileUpload?: (files: File[]) => void;
-		onSend?: (message: string, files?: ChatUploadedFile[]) => Promise<boolean>;
+		onSend?: (
+			message: string,
+			files?: ChatUploadedFile[],
+			attachments?: DatabaseMessageExtra[]
+		) => Promise<boolean>;
 		onStop?: () => void;
 		uploadedFiles?: ChatUploadedFile[];
 	}
@@ -81,15 +86,19 @@
 	});
 	let hasLoadingAttachments = $derived(uploadedFiles.some((f) => f.isLoading));
 	let message = $state('');
+	// attachments already processed for sending, e.g. those of a queued message handed back
+	let attachments = $state<DatabaseMessageExtra[]>([]);
 	let previousIsLoading = $derived(isLoading);
 
 	let isSystemMode = $state(false);
 	let stashedDraft = $state<{ files: ChatUploadedFile[]; message: string } | null>(null);
 
 	const { clearDraft } = useDraftMessages({
+		getAttachments: () => attachments,
 		getChatId: () => chatId,
 		getFiles: () => (isSystemMode ? (stashedDraft?.files ?? []) : uploadedFiles),
 		getMessage: () => (isSystemMode ? (stashedDraft?.message ?? '') : message),
+		setAttachments: (a) => (attachments = a),
 		setFiles: (f) => (uploadedFiles = f),
 		setMessage: (m) => (message = m)
 	});
@@ -101,7 +110,11 @@
 	async function handleSubmit() {
 		if (isSystemMode) return handleSystemSubmit();
 
-		if ((!message.trim() && uploadedFiles.length === 0) || disabled || hasLoadingAttachments)
+		if (
+			(!message.trim() && uploadedFiles.length === 0 && attachments.length === 0) ||
+			disabled ||
+			hasLoadingAttachments
+		)
 			return;
 
 		if (!chatFormRef?.checkModelSelected()) return;
@@ -112,17 +125,20 @@
 
 		const messageToSend = message.trim();
 		const filesToSend = [...uploadedFiles];
+		const attachmentsToSend = [...attachments];
 
 		message = '';
 		uploadedFiles = [];
+		attachments = [];
 		clearDraft();
 
 		// called in the same task: the page still sees the form as it was sent (expanded or not)
-		const success = await onSend?.(messageToSend, filesToSend);
+		const success = await onSend?.(messageToSend, filesToSend, attachmentsToSend);
 
 		if (!success) {
 			message = messageToSend;
 			uploadedFiles = filesToSend;
+			attachments = attachmentsToSend;
 			await tick();
 			chatFormRef?.expandForMessage();
 		}
@@ -232,10 +248,12 @@
 		bind:this={chatFormRef}
 		bind:uploadedFiles
 		bind:value={message}
+		attachments={isSystemMode ? [] : attachments}
 		class="mx-auto max-w-3xl {className}"
 		{disabled}
 		expandable
 		{isLoading}
+		onAttachmentRemove={(index) => (attachments = attachments.filter((_, i) => i !== index))}
 		onFilesAdd={handleFilesAdd}
 		{onStop}
 		onSubmit={handleSubmit}
