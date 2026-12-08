@@ -21,6 +21,7 @@
 
 #include <cstring>
 #include <initializer_list>
+#include <unordered_map>
 
 // the weight scale forms that the fused gate/up/GLU kernels apply: per-tensor or per-expert, NVFP4 (mmvq/mmq) or F8 (mmvf)
 static bool ggml_cuda_mm_weight_scale_fusable(const ggml_tensor * mm) {
@@ -3204,5 +3205,102 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
                 }
             }
         }
+    }
+}
+
+// [TAG_NORM_Q8_SCRATCH]
+// same resolution as ggml_cuda_norm_q8_lookup
+static const ggml_tensor * ggml_cuda_norm_q8_producer(const ggml_tensor * src1) {
+    if ((src1->op == GGML_OP_VIEW || src1->op == GGML_OP_RESHAPE) && src1->view_src != nullptr && src1->view_offs == 0) {
+        return src1->view_src;
+    }
+    return src1;
+}
+
+// A fused kernel at node j can write the dst of later nodes (bias, GLU, shared expert) while it reads src1.
+// Keep the scratch alive over the nodes that depend on j, so those dsts do not overlap it.
+static int ggml_cuda_norm_q8_chain_end(const ggml_cgraph * cgraph, int j) {
+    constexpr int horizon = 8;
+
+    const ggml_tensor * chain[horizon + 1] = { cgraph->nodes[j] };
+    int n_chain = 1;
+    int end     = j;
+
+    for (int k = j + 1; k < cgraph->n_nodes && k <= j + horizon; ++k) {
+        const ggml_tensor * node = cgraph->nodes[k];
+        bool depends = false;
+        for (int s = 0; s < GGML_MAX_SRC && !depends; ++s) {
+            for (int c = 0; c < n_chain && !depends; ++c) {
+                depends = node->src[s] != nullptr && (node->src[s] == chain[c] || node->src[s]->view_src == chain[c]);
+            }
+        }
+        if (depends) {
+            chain[n_chain++] = node;
+            end = k;
+        }
+    }
+
+    return end;
+}
+
+void ggml_cuda_norm_q8_add_scratch(ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params) {
+    static const bool enabled = [] {
+        const char * env = getenv("GGML_CUDA_NORM_Q8");
+        return env == nullptr || atoi(env) != 0;
+    }();
+
+    struct producer_info {
+        int norm; // the RMS_NORM of the fused RMS_NORM -> MUL pair, the MUL is norm + 1
+        int last; // the last node that may read the q8_1 rows, -1 if none
+    };
+    std::unordered_map<const ggml_tensor *, producer_info> producers;
+
+    for (int i = 0; i + 1 < cgraph->n_nodes; ++i) {
+        ggml_tensor * node = cgraph->nodes[i];
+        ggml_tensor * mul  = cgraph->nodes[i + 1];
+        if (node->op != GGML_OP_RMS_NORM || mul->op != GGML_OP_MUL || (mul->src[0] != node && mul->src[1] != node)) {
+            continue;
+        }
+        // a link left from an earlier split of the same graph
+        mul->extra = nullptr;
+
+        // only checks that do not depend on the batch size, the norm kernel checks the rest
+        const int64_t ne0 = mul->ne[0];
+        if (!enabled || (mul->type != GGML_TYPE_F32 && mul->type != GGML_TYPE_BF16) || ne0 % QK8_1 != 0 || ne0 > 4*4096) {
+            continue;
+        }
+        producers[mul] = { i, -1 };
+    }
+
+    if (producers.empty()) {
+        return;
+    }
+
+    for (int j = 0; j < cgraph->n_nodes; ++j) {
+        const ggml_tensor * node = cgraph->nodes[j];
+        if (node->op != GGML_OP_MUL_MAT && node->op != GGML_OP_MUL_MAT_ID) {
+            continue;
+        }
+        const ggml_tensor * src0 = node->src[0];
+        const ggml_tensor * src1 = node->src[1];
+        if (!ggml_is_quantized(src0->type) || !ggml_is_contiguous(src1)) {
+            continue;
+        }
+        auto it = producers.find(ggml_cuda_norm_q8_producer(src1));
+        if (it != producers.end() && j > it->second.norm + 1 && it->first->ne[0] == src1->ne[0]) {
+            it->second.last = std::max(it->second.last, ggml_cuda_norm_q8_chain_end(cgraph, j));
+        }
+    }
+
+    for (auto & [producer, info] : producers) {
+        if (info.last < 0) {
+            continue;
+        }
+        // sized for the largest MMVQ batch, so the size does not depend on the batch size
+        const int64_t ne0_padded = GGML_PAD(producer->ne[0], MATRIX_ROW_PADDING);
+        const size_t  nbytes     = (size_t) MMVQ_MAX_BATCH_SIZE * ne0_padded/QK8_1 * sizeof(block_q8_1);
+        ggml_tensor * scratch = params->add_scratch(params->user_data, nbytes, cgraph->nodes[info.norm], cgraph->nodes[info.last]);
+        const_cast<ggml_tensor *>(producer)->extra = scratch;
+        scratch->extra = const_cast<ggml_tensor *>(producer);
     }
 }

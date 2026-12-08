@@ -6,6 +6,7 @@
 
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <memory>
 
 #if defined(GGML_USE_HIP)
@@ -1465,6 +1466,25 @@ struct ggml_tensor_extra_gpu {
 // defined in graph.cuh
 struct ggml_cuda_graph;
 struct ggml_cuda_stream_context;
+
+// [TAG_NORM_Q8_SCRATCH]
+// graph_optimize adds a scratch tensor for each fused RMS_NORM -> MUL read by quantized matmuls. MUL->extra points to the scratch, scratch->extra points back to the MUL.
+// For small batches the norm kernel also writes q8_1 rows to the scratch and sets the state in scratch->op_params, so MMVQ does not quantize src1 again.
+// The compute loop clears the state at the scratch node, which comes before the norm, so MMVQ never uses rows from an earlier evaluation.
+struct ggml_cuda_norm_q8_state {
+    int64_t nrows; // 0: no q8_1 rows written in this evaluation
+};
+
+static inline ggml_tensor * ggml_cuda_norm_q8_scratch(const ggml_tensor * t) {
+    return (ggml_tensor *) t->extra;
+}
+
+static inline void ggml_cuda_norm_q8_reset(ggml_tensor * node) {
+    if (node->op == GGML_OP_NONE && node->extra != nullptr && ggml_cuda_norm_q8_scratch((const ggml_tensor *) node->extra) == node) {
+        const ggml_cuda_norm_q8_state state = {};
+        memcpy(node->op_params, &state, sizeof(state));
+    }
+}
 
 struct ggml_backend_cuda_context {
     int device;
