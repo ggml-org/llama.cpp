@@ -12497,10 +12497,11 @@ static void ggml_compute_forward_internal_cache_book(
     st.log[2] = 0;
 }
 
-// copy rows from host memory to rows of dst, in place
-// args: dst   any type, the rows are the slices of dimension dim
-//       fills I32 [n, 2 or more]: the row of dst, then the row of the host memory to copy there, -1 for none
+// copy rows from host memory to rows of a tensor
+// args: fills I32 [n, 2 or more]: the row of the tensor, then the row of the host memory to copy there, -1 for none
+//       rows  any type, the rows are the slices of dimension dim
 // params: address of the host memory (int64), dim
+// the result is fills, in place: a node that reads the copied rows takes their rows from the result, so that it follows the copy
 // a backend may copy next to the nodes that follow, until a node reads the result
 static void ggml_compute_forward_internal_cache_fill(
         const ggml_compute_params * params,
@@ -12509,26 +12510,27 @@ static void ggml_compute_forward_internal_cache_fill(
         return;
     }
 
-    const ggml_tensor * fills = dst->src[1];
+    const ggml_tensor * fills = dst->src[0];
+    ggml_tensor *       rows  = dst->src[1];
 
     int64_t addr;
     memcpy(&addr, &dst->op_params[GGML_INTERNAL_OP_PARAMS], sizeof(addr));
     const int32_t dim = ggml_get_op_params_i32(dst, GGML_INTERNAL_OP_PARAMS + 2);
 
     GGML_ASSERT(fills->type == GGML_TYPE_I32 && ggml_is_contiguous(fills) && fills->ne[1] >= 2);
-    GGML_ASSERT(dim >= 0 && dim < GGML_MAX_DIMS && ggml_is_contiguous(dst) && addr != 0);
+    GGML_ASSERT(dim >= 0 && dim < GGML_MAX_DIMS && ggml_is_contiguous(rows) && addr != 0);
 
     const int64_t   n        = fills->ne[0];
-    const int32_t * rows     = (const int32_t *) fills->data;
-    const size_t    row_size = dst->nb[dim];
+    const int32_t * list     = (const int32_t *) fills->data;
+    const size_t    row_size = rows->nb[dim];
 
     for (int64_t i = 0; i < n; ++i) {
-        const int32_t src_row = rows[n + i];
+        const int32_t src_row = list[n + i];
         if (src_row < 0) {
             continue;
         }
-        GGML_ASSERT(rows[i] >= 0 && rows[i] < dst->ne[dim]);
-        memcpy((char *) dst->data + rows[i]*row_size, (const char *) (intptr_t) addr + src_row*row_size, row_size);
+        GGML_ASSERT(list[i] >= 0 && list[i] < rows->ne[dim]);
+        memcpy((char *) rows->data + list[i]*row_size, (const char *) (intptr_t) addr + src_row*row_size, row_size);
     }
 }
 

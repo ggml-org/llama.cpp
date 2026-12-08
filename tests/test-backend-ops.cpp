@@ -11340,7 +11340,7 @@ struct test_host_memory {
     }
 };
 
-// GGML_OP_CUSTOM: ggml_internal_cache_fill, rows copied in place from host memory
+// GGML_OP_CUSTOM: ggml_internal_cache_fill, rows copied from host memory, then all the rows read by their rows in the result
 struct test_internal_cache_fill : public test_case {
     const ggml_type              type;
     const std::array<int64_t, 3> ne;    // of the destination
@@ -11350,6 +11350,11 @@ struct test_internal_cache_fill : public test_case {
 
     test_host_memory host;
     uint8_t *        host_data = nullptr;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "ggml_internal_cache_fill";
+    }
 
     std::string vars() override { return VARS_TO_STR5(type, ne, dim, n_src, n_fill); }
 
@@ -11363,7 +11368,8 @@ struct test_internal_cache_fill : public test_case {
         ggml_tensor * dst = ggml_new_tensor_3d(ctx, type, ne[0], ne[1], ne[2]);
         ggml_set_name(dst, "dst");
 
-        ggml_tensor * fills = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_fill, 2);
+        // a list of all the rows, the first n_fill of them are copied
+        ggml_tensor * fills = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, ne[dim], 2);
         ggml_set_name(fills, "fills");
 
         if (host_data == nullptr) {
@@ -11384,10 +11390,14 @@ struct test_internal_cache_fill : public test_case {
             }
         }
 
-        ggml_tensor * out = ggml_custom_inplace(ctx, dst, &fills, 1, nullptr, 1, const_cast<char *>("ggml_internal_cache_fill"));
+        ggml_tensor * filled = ggml_custom_inplace(ctx, fills, &dst, 1, nullptr, 1, const_cast<char *>("ggml_internal_cache_fill"));
         const int64_t addr = (intptr_t) host_data;
-        memcpy(&out->op_params[GGML_INTERNAL_OP_PARAMS], &addr, sizeof(addr));
-        out->op_params[GGML_INTERNAL_OP_PARAMS + 2] = dim;
+        memcpy(&filled->op_params[GGML_INTERNAL_OP_PARAMS], &addr, sizeof(addr));
+        filled->op_params[GGML_INTERNAL_OP_PARAMS + 2] = dim;
+
+        // the read takes the rows from the result, so it follows the copy
+        ggml_tensor * rows = ggml_reshape_2d(ctx, dst, ggml_nelements(dst)/ne[dim], ne[dim]);
+        ggml_tensor * out  = ggml_get_rows(ctx, rows, ggml_view_1d(ctx, filled, ne[dim], 0));
         ggml_set_name(out, "out");
 
         return out;
@@ -11402,17 +11412,16 @@ struct test_internal_cache_fill : public test_case {
                 init_tensor_uniform(t);
                 continue;
             }
-            // distinct rows of the destination, every third entry copies nothing
+            // the rows of the destination in a random order, every third of the first n_fill entries and the rest copy nothing
             std::default_random_engine rng(n_fill);
-            std::vector<int32_t> rows(ne[dim]);
-            for (size_t i = 0; i < rows.size(); i++) {
-                rows[i] = i;
+            const int n = ne[dim];
+            std::vector<int32_t> data(2*n);
+            for (int i = 0; i < n; i++) {
+                data[i] = i;
             }
-            std::shuffle(rows.begin(), rows.end(), rng);
-            std::vector<int32_t> data(2*n_fill);
-            for (int i = 0; i < n_fill; i++) {
-                data[i]          = rows[i];
-                data[n_fill + i] = i % 3 == 2 ? -1 : (int32_t) (rng() % n_src);
+            std::shuffle(data.begin(), data.begin() + n, rng);
+            for (int i = 0; i < n; i++) {
+                data[n + i] = i >= n_fill || i % 3 == 2 ? -1 : (int32_t) (rng() % n_src);
             }
             ggml_backend_tensor_set(t, data.data(), 0, ggml_nbytes(t));
         }
@@ -11520,14 +11529,16 @@ struct test_internal_cache : public test_case {
             verify.push_back(slots);
 
             // all the copies of a round, then the book op, then the read: as many ops as possible run next to each other
+            // each copy passes the slots on
+            ggml_tensor * filled = slots;
             for (int b = 0; b < n_banks; b++) {
-                c.banks[b] = ggml_custom_inplace(ctx, c.banks[b], &slots, 1, nullptr, 1, const_cast<char *>("ggml_internal_cache_fill"));
+                filled = ggml_custom_inplace(ctx, filled, &c.banks[b], 1, nullptr, 1, const_cast<char *>("ggml_internal_cache_fill"));
                 const int64_t addr = (intptr_t) (host_data + (((r % n_caches)*n_banks + b)*n_layer + il)*n_expert*n_per_row);
-                memcpy(&c.banks[b]->op_params[GGML_INTERNAL_OP_PARAMS], &addr, sizeof(addr));
-                c.banks[b]->op_params[GGML_INTERNAL_OP_PARAMS + 2] = 1;
-                if (gf) {
-                    ggml_build_forward_expand(gf, c.banks[b]);
-                }
+                memcpy(&filled->op_params[GGML_INTERNAL_OP_PARAMS], &addr, sizeof(addr));
+                filled->op_params[GGML_INTERNAL_OP_PARAMS + 2] = 1;
+            }
+            if (gf) {
+                ggml_build_forward_expand(gf, filled);
             }
 
             ggml_tensor * book_args[] = { slots, c.crf, c.last_use, c.clock, decay };
@@ -11539,12 +11550,11 @@ struct test_internal_cache : public test_case {
                 ggml_build_forward_expand(gf, c.lru);
             }
 
-            // the rows of the selected experts, every other round through a view of the copy
-            ggml_tensor * bank = c.banks[r % n_banks];
+            // the rows of the selected experts by their slots in the result of the copies, every other round through a reshape of it
             if (r % 2 == 1) {
-                bank = ggml_view_2d(ctx, bank, n_per_row, n_slots, bank->nb[1], 0);
+                filled = ggml_reshape_1d(ctx, filled, 4*n_ids);
             }
-            ggml_tensor * rows = ggml_get_rows(ctx, bank, ggml_view_1d(ctx, slots, n_ids, 0));
+            ggml_tensor * rows = ggml_get_rows(ctx, c.banks[r % n_banks], ggml_view_1d(ctx, filled, n_ids, 0));
             sum = sum ? ggml_add(ctx, sum, rows) : rows;
             if (gf) {
                 ggml_build_forward_expand(gf, sum);

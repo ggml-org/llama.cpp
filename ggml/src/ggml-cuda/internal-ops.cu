@@ -434,11 +434,12 @@ static const char * ggml_cuda_internal_cache_fill_host(const ggml_tensor * op) {
 }
 
 static bool ggml_cuda_internal_cache_fill_supported(const ggml_tensor * op) {
-    const ggml_tensor * fills = op->src[1];
+    const ggml_tensor * fills = op->src[0];
+    const ggml_tensor * rows  = op->src[1];
     const int32_t       dim   = op->op_params[GGML_INTERNAL_OP_PARAMS + 2];
 
     if (fills == nullptr || fills->type != GGML_TYPE_I32 || !ggml_is_contiguous(fills) || fills->ne[1] < 2 ||
-            dim < 0 || dim >= GGML_MAX_DIMS || !ggml_is_contiguous(op)) {
+            rows == nullptr || dim < 0 || dim >= GGML_MAX_DIMS || !ggml_is_contiguous(rows)) {
         return false;
     }
 
@@ -485,18 +486,18 @@ static void cache_join_fills(ggml_backend_cuda_context & ctx) {
     as.fills.clear();
 }
 
-// the copies run on side streams next to the nodes after them, until a node reads the result of one of them:
+// the copies run on side streams next to the nodes after them, until a node takes the result of one of them:
 // the cached rows are read while the missing ones are copied, and the copies of a layer run next to each other
 static void ggml_cuda_internal_cache_fill(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     ggml_cuda_internal_async & as = *ctx.internal_async;
-    const ggml_tensor * fills = dst->src[1];
-    const int32_t       dim   = dst->op_params[GGML_INTERNAL_OP_PARAMS + 2];
-    const char        * host  = ggml_cuda_internal_cache_fill_host(dst);
+    const ggml_tensor * rows = dst->src[1];
+    const int32_t       dim  = dst->op_params[GGML_INTERNAL_OP_PARAMS + 2];
+    const char        * host = ggml_cuda_internal_cache_fill_host(dst);
     GGML_ASSERT(host != nullptr);
 
     // a copy to the rows of an open copy runs after it
     for (const ggml_tensor * open : as.fills) {
-        if (cache_overlap(open, dst)) {
+        if (cache_overlap(open->src[1], rows)) {
             cache_join_fills(ctx);
             break;
         }
@@ -506,9 +507,10 @@ static void ggml_cuda_internal_cache_fill(ggml_backend_cuda_context & ctx, ggml_
     cache_stream_wait(as, side, ctx.stream());
     as.fills.push_back(dst);
 
+    // the result is the list, in place
     const ggml_cuda_kernel_launch_params launch_params(dim3(CUDA_CACHE_FILL_BLOCKS), dim3(CUDA_CACHE_BLOCK_SIZE), 0, side);
     ggml_cuda_kernel_launch(cache_fill, launch_params,
-        (const int32_t *) fills->data, host, (char *) dst->data, (int) fills->ne[0], (int64_t) dst->nb[dim]);
+        (const int32_t *) dst->data, host, (char *) rows->data, (int) dst->ne[0], (int64_t) rows->nb[dim]);
 }
 
 static bool ggml_cuda_internal_cache_book_supported(const ggml_tensor * op) {
@@ -531,8 +533,17 @@ static void ggml_cuda_internal_cache_book(ggml_backend_cuda_context & ctx, ggml_
     ggml_cuda_kernel_launch(cache_book, launch_params, st, il);
 }
 
-// true if the node reads the result of an open copy, also through views
+static bool cache_is_fill(const ggml_tensor * node) {
+    const char * id = ggml_internal_op_id(node);
+    return id != nullptr && strcmp(id, "ggml_internal_cache_fill") == 0;
+}
+
+// true if the node takes the result of an open copy, also through views
+// a copy that takes it only passes the list on
 static bool cache_reads_fill(const ggml_cuda_internal_async & as, const ggml_tensor * node) {
+    if (cache_is_fill(node)) {
+        return false;
+    }
     for (int j = 0; j < GGML_MAX_SRC; ++j) {
         for (const ggml_tensor * src = node->src[j]; src != nullptr; src = ggml_cuda_is_view_or_noop(src) ? src->src[0] : nullptr) {
             if (std::find(as.fills.begin(), as.fills.end(), src) != as.fills.end()) {
@@ -580,10 +591,10 @@ void ggml_cuda_internal_async_join(ggml_backend_cuda_context & ctx, const ggml_t
         as.books.clear();
     }
 
-    // a node that reads the result of an open copy, or writes to the rows that an open copy reads
+    // a node that takes the result of an open copy, or writes to the list that an open copy reads
     join = node == nullptr || cache_reads_fill(as, node);
-    for (size_t i = 0; i < as.fills.size() && !join; ++i) {
-        join = cache_overlap(node, as.fills[i]->src[1]);
+    for (size_t i = 0; i < as.fills.size() && !join && !cache_is_fill(node); ++i) {
+        join = cache_overlap(node, as.fills[i]);
     }
     if (join && !as.fills.empty()) {
         cache_join_fills(ctx);
