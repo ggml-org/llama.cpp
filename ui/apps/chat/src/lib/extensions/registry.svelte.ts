@@ -6,7 +6,13 @@
  * contributions from here and never imports an extension's code.
  */
 
-import type { ExtensionContext, ExtensionManifest, ExtensionPoint, ExtensionPoints } from './types';
+import type {
+	ExtensionContext,
+	ExtensionDispose,
+	ExtensionManifest,
+	ExtensionPoint,
+	ExtensionPoints
+} from './types';
 
 interface Contribution {
 	owner: string;
@@ -18,7 +24,9 @@ class ExtensionRegistry {
 	private _contributions = $state.raw<Contribution[]>([]);
 	// bookkeeping, deliberately not reactive
 	private activeIds: string[] = [];
+	private disposers = new Map<string, ExtensionDispose>();
 	private manifests: ExtensionManifest[] = [];
+	private _settled: Promise<void> = Promise.resolve();
 
 	/**
 	 * Load an extension's code and add what it contributes, all at once: one
@@ -39,7 +47,10 @@ class ExtensionRegistry {
 		try {
 			const module = await manifest.load();
 
-			await module.default.activate(ctx);
+			const dispose = await module.default.activate(ctx);
+
+			if (dispose) this.disposers.set(id, dispose);
+
 			this._contributions = [...this._contributions, ...added];
 		} catch (error) {
 			console.error(`[extensions] "${id}" failed to activate:`, error);
@@ -49,8 +60,17 @@ class ExtensionRegistry {
 	}
 
 	/** Activate every registered extension. Called once at startup; resolves when all settled. */
-	async activateAll(): Promise<void> {
-		await Promise.all(this.manifests.map((manifest) => this.activate(manifest.id)));
+	activateAll(): Promise<void> {
+		const activations = this.manifests.map((manifest) => this.activate(manifest.id));
+
+		this._settled = Promise.all(activations).then(() => undefined);
+
+		return this._settled;
+	}
+
+	/** Resolves once the startup activation has settled; at once when none was started. */
+	get settled(): Promise<void> {
+		return this._settled;
 	}
 
 	/** What the active extensions contribute to a point, in activation order. Reactive. */
@@ -60,8 +80,10 @@ class ExtensionRegistry {
 			.map((contribution) => contribution.value as ExtensionPoints[P]);
 	}
 
-	/** Take an extension's contributions out again, e.g. between tests. */
+	/** Stop an extension and take its contributions out again, e.g. between tests. */
 	deactivate(id: string): void {
+		this.disposers.get(id)?.();
+		this.disposers.delete(id);
 		this.activeIds = this.activeIds.filter((active) => active !== id);
 		this._contributions = this._contributions.filter((contribution) => contribution.owner !== id);
 	}

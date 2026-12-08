@@ -279,13 +279,17 @@ class McpOAuthFlow {
 			typeof metadata?.revocation_endpoint === 'string' ? metadata.revocation_endpoint : undefined;
 
 		if (endpoint && record.clientInformation) {
-			await this.revoke(
-				endpoint,
-				record.tokens.refresh_token ?? record.tokens.access_token,
-				record.tokens.refresh_token ? 'refresh_token' : 'access_token',
-				record.clientInformation,
-				mcpOAuthFetch(server.useProxy ?? false)
-			);
+			const client = record.clientInformation;
+			const fetchFn = mcpOAuthFetch(server.useProxy ?? false);
+			const { access_token: accessToken, refresh_token: refreshToken } = record.tokens;
+			// both: a server need not drop the access token along with the refresh token
+			const revocations = [this.revoke(endpoint, accessToken, 'access_token', client, fetchFn)];
+
+			if (refreshToken) {
+				revocations.push(this.revoke(endpoint, refreshToken, 'refresh_token', client, fetchFn));
+			}
+
+			await Promise.all(revocations);
 		}
 
 		// the client registration stays: the next sign-in reuses it

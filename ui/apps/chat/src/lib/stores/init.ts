@@ -37,10 +37,11 @@ export function initStores(): Promise<void> {
 		permissionsStore.initialize();
 		toolsStore.initialize();
 
-		// extensions start once the settings they read are in place
+		// extensions start once the settings they read are in place, without holding
+		// the app back: what they contribute shows up as it lands, and a flow waits for it
 		for (const manifest of BUILT_IN_EXTENSIONS) extensions.register(manifest);
 
-		await extensions.activateAll();
+		void extensions.activateAll();
 
 		void versionStore.initialize();
 		void groupsStore.initialize();

@@ -84,7 +84,7 @@ function normalizeJsonSchema(schema: Record<string, unknown>): Record<string, un
 	return normalized;
 }
 
-/** Get MCP tools from health check data, used when live connections aren't established yet */
+/** Get MCP tools from health check data, used for servers not connected yet */
 function getToolsFromHealthChecks(): {
 	serverId: string;
 	serverName: string;
@@ -110,8 +110,8 @@ function getToolsFromHealthChecks(): {
 }
 
 /**
- * The tools of the servers the browser connects to, normalized, from live
- * connections when there are some and from health check data until then,
+ * The tools of the servers the browser connects to, normalized: a connected
+ * server's from its connection, one still connecting's from its health check,
  * then the tools of the MCP servers llama-server runs.
  */
 function listTools(): ToolProviderEntry[] {
@@ -121,47 +121,47 @@ function listTools(): ToolProviderEntry[] {
 	const out: ToolProviderEntry[] = [];
 	const connections = mcpStore.getConnections();
 
-	if (connections.size > 0) {
-		for (const [serverId, connection] of connections) {
-			const groupLabel = mcpStore.getServerDisplayName(serverId);
+	for (const [serverId, connection] of connections) {
+		const groupLabel = mcpStore.getServerDisplayName(serverId);
 
-			for (const tool of connection.tools) {
-				const rawSchema = (tool.inputSchema as Record<string, unknown>) ?? {
-					properties: {},
-					required: [],
-					type: JsonSchemaType.OBJECT
-				};
+		for (const tool of connection.tools) {
+			const rawSchema = (tool.inputSchema as Record<string, unknown>) ?? {
+				properties: {},
+				required: [],
+				type: JsonSchemaType.OBJECT
+			};
 
-				out.push({
-					definition: {
-						function: {
-							description: tool.description,
-							name: tool.name,
-							parameters: normalizeJsonSchema(rawSchema)
-						},
-						type: ToolCallType.FUNCTION
+			out.push({
+				definition: {
+					function: {
+						description: tool.description,
+						name: tool.name,
+						parameters: normalizeJsonSchema(rawSchema)
 					},
-					groupId: serverId,
-					groupLabel
-				});
-			}
+					type: ToolCallType.FUNCTION
+				},
+				groupId: serverId,
+				groupLabel
+			});
 		}
-	} else {
-		for (const { serverId, serverName, tools } of getToolsFromHealthChecks()) {
-			for (const tool of tools) {
-				out.push({
-					definition: {
-						function: {
-							description: tool.description,
-							name: tool.name,
-							parameters: { properties: {}, required: [], type: JsonSchemaType.OBJECT }
-						},
-						type: ToolCallType.FUNCTION
+	}
+
+	for (const { serverId, serverName, tools } of getToolsFromHealthChecks()) {
+		if (connections.has(serverId)) continue;
+
+		for (const tool of tools) {
+			out.push({
+				definition: {
+					function: {
+						description: tool.description,
+						name: tool.name,
+						parameters: { properties: {}, required: [], type: JsonSchemaType.OBJECT }
 					},
-					groupId: serverId,
-					groupLabel: serverName
-				});
-			}
+					type: ToolCallType.FUNCTION
+				},
+				groupId: serverId,
+				groupLabel: serverName
+			});
 		}
 	}
 
@@ -222,7 +222,8 @@ const toolProvider: ToolProvider = {
 			: undefined,
 	entries: listTools,
 	async execute(call, signal) {
-		if (isLlamaServerMcpTool(call.name)) {
+		// a name both offer is the browser server's: its tool is the one listed first
+		if (!mcpStore.hasTool(call.name) && isLlamaServerMcpTool(call.name)) {
 			return executeLlamaServerMcpTool(call.name, call.arguments, signal);
 		}
 

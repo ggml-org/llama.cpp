@@ -22,8 +22,14 @@ const mcp: Extension = {
 		contributeRenderers(ctx);
 		contributeSettings(ctx);
 		contributeTools(ctx);
-		startHealthChecks();
-		startSignIn();
+
+		const stopHealthChecks = startHealthChecks();
+		const stopSignIn = startSignIn();
+
+		return () => {
+			stopHealthChecks();
+			stopSignIn();
+		};
 	}
 };
 

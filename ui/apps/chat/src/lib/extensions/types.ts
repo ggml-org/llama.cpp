@@ -20,9 +20,15 @@ export interface ExtensionManifest {
 	load: () => Promise<{ default: Extension }>;
 }
 
-/** An extension's code: one function that adds its contributions. */
+/** Stops what an extension started when it activated. */
+export type ExtensionDispose = () => void;
+
+/**
+ * An extension's code: one function that adds its contributions, and returns
+ * how to stop anything it started besides them.
+ */
 export interface Extension {
-	activate(ctx: ExtensionContext): void | Promise<void>;
+	activate(ctx: ExtensionContext): void | ExtensionDispose | Promise<void | ExtensionDispose>;
 }
 
 /** Handed to `activate`. */

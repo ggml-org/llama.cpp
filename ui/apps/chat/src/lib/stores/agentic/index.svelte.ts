@@ -1001,6 +1001,9 @@ class AgenticStore {
 	 * the global defaults.
 	 */
 	private async toolsFor(toolPolicy?: AgenticToolPolicy): Promise<OpenAIToolDefinition[]> {
+		// a message sent right after the app opened still gets the extensions' tools and flow hooks
+		await extensions.settled;
+
 		if (
 			!toolsStore.hasServerTools &&
 			!toolsStore.loading &&

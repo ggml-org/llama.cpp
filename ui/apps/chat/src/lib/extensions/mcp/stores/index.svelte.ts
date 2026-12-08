@@ -1013,6 +1013,7 @@ class MCPStore implements McpHealthHost {
 		if (removed) {
 			void mcpOAuthFlow
 				.signOut({ id, url: removed.url, useProxy: removed.useProxy })
+				.catch((error) => console.warn(`[MCPStore] Could not sign out of ${id}:`, error))
 				.finally(() => mcpOAuthStorage.remove(id));
 		}
 

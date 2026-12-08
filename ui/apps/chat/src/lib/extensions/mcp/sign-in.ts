@@ -12,8 +12,9 @@ import { toast } from 'svelte-sonner';
 /** How long a finished popup waits to close itself before saying it can be closed. */
 const POPUP_CLOSE_GRACE_MS = 400;
 
-export function startSignIn(): void {
-	mcpOAuthFlow.subscribe((result) => {
+/** Start handling sign-ins; returns the function that stops reconnecting after them. */
+export function startSignIn(): () => void {
+	const unsubscribe = mcpOAuthFlow.subscribe((result) => {
 		if (!result.ok) return;
 
 		const server = mcpStore.getServerById(result.serverId);
@@ -40,4 +41,6 @@ export function startSignIn(): void {
 
 		if (!result.ok) toast.error(result.error ?? 'The sign-in failed');
 	});
+
+	return unsubscribe;
 }

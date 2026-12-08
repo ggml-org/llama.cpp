@@ -52,6 +52,11 @@ function changed(): void {
 	for (const listener of listeners) listener();
 }
 
+// another tab wrote the records, or cleared the storage (no key)
+function onStorage(event: StorageEvent): void {
+	if (event.key === null || event.key === mcpOptions().oauth.storageKey) changed();
+}
+
 function readAll(): McpOAuthRecords {
 	if (typeof localStorage === 'undefined') return {};
 
@@ -141,8 +146,16 @@ export const mcpOAuthStorage = {
 
 	/** Be told when a record changes, here or in another tab. Returns the unsubscribe. */
 	subscribe(listener: () => void): () => void {
+		const listensToTabs = typeof window !== 'undefined';
+
+		if (listensToTabs && listeners.size === 0) window.addEventListener('storage', onStorage);
+
 		listeners.add(listener);
 
-		return () => void listeners.delete(listener);
+		return () => {
+			listeners.delete(listener);
+
+			if (listensToTabs && listeners.size === 0) window.removeEventListener('storage', onStorage);
+		};
 	}
 };
