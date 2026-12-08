@@ -755,7 +755,7 @@ static int htp_mmid_prepare_mapping(
 static int hmx_mm_op_matmul(struct htp_ops_context * octx, const struct htp_mm_kernel_params * kparams) {
     htp_matmul_tensors_preamble;
 
-    const int      k              = (int) src0->ne[0];
+    const int      k              = (src0->flags & HTP_TENSOR_TILED) ? (int) hex_round_up(src0->ne[0], 32) : (int) src0->ne[0];
     const int      n              = (int) src0->ne[1];
     const int      m_total        = (int) act->ne[1];
     const uint32_t act_elem_size  = (act->type == HTP_TYPE_F16) ? sizeof(__fp16) : sizeof(float);

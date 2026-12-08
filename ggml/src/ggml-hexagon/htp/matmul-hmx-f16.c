@@ -1933,8 +1933,13 @@ int hmx_f16_mm_nx_glu_2d(struct htp_ops_context * octx, const struct htp_mm_kern
     const struct htp_tensor * restrict act      = octx->src[2];
     const struct htp_tensor * restrict dst      = octx->dst;
 
+    const int32_t    kernel_type       = kparams->kernel_type;
+    const int        tile_size         = kparams->tile_size;
+    const int        aligned_tile_size = kparams->aligned_tile_size;
+    const bool       is_tiled          = (tile_size > 0);
+
     const int        weight_type   = (int) src_gate->type;
-    const int        k             = (int) act->ne[0];
+    const int        k             = is_tiled ? (int) hex_round_up(act->ne[0], 32) : (int) act->ne[0];
     const int        k_valid       = (int) act->ne[0];
     const size_t     n             = (size_t) src_gate->ne[1];
     const int        m             = (int) (act->ne[1] * act->ne[2] * act->ne[3]);
@@ -1942,11 +1947,6 @@ int hmx_f16_mm_nx_glu_2d(struct htp_ops_context * octx, const struct htp_mm_kern
     const size_t     dst_elem_size = (dst->type == HTP_TYPE_F16) ? sizeof(__fp16) : sizeof(float);
     const int        act_stride    = (int) (act->nb[1] / act_elem_size);
     const dma_addr_t act_dma_addr  = act->data;
-
-    const int32_t kernel_type       = kparams->kernel_type;
-    const int     tile_size         = kparams->tile_size;
-    const int     aligned_tile_size = kparams->aligned_tile_size;
-    const bool    is_tiled          = (tile_size > 0);
     const int     tile_k            = htp_tensor_get_tile_k(weight_type);
 
     if (n == 0) {
@@ -2526,16 +2526,16 @@ int hmx_f16_mm_nx_2d(struct htp_ops_context * octx, const struct htp_mm_kernel_p
 
     const struct htp_tensor * restrict act  = octx->src[n_weights];
 
-    const int        k             = (int) act->ne[0];
-    const int        k_valid       = (int) act->ne[0];
-    const int        m             = (int) (act->ne[1] * act->ne[2] * act->ne[3]);
-    const uint32_t   act_elem_size = (act->type == HTP_TYPE_F16) ? sizeof(__fp16) : sizeof(float);
-    const int        act_stride    = (int) (act->nb[1] / act_elem_size);
-    const dma_addr_t act_dma_addr  = act->data;
+    const bool                  is_tiled          = (kparams->tile_size > 0);
+    const int                   k                 = is_tiled ? (int) hex_round_up(act->ne[0], 32) : (int) act->ne[0];
+    const int                   k_valid           = (int) act->ne[0];
+    const int                   m                 = (int) (act->ne[1] * act->ne[2] * act->ne[3]);
+    const uint32_t              act_elem_size     = (act->type == HTP_TYPE_F16) ? sizeof(__fp16) : sizeof(float);
+    const int                   act_stride        = (int) (act->nb[1] / act_elem_size);
+    const dma_addr_t            act_dma_addr      = act->data;
 
     const int                   n_k_tiles         = k >> 5;
     const struct fastdiv_values n_k_tiles_div     = kparams->div_n_k_tiles;
-    const bool                  is_tiled          = (kparams->tile_size > 0);
     const int                   vtcm_wtype        = (int) kparams->vtcm_wtype;
     const int                   aligned_tile_size = (int) kparams->aligned_tile_size;
     const size_t                vtcm_budget       = ctx->vtcm_size;
