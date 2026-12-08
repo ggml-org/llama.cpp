@@ -64,7 +64,7 @@ describe('ExtensionRegistry', () => {
 		expect(registry.contributions('tools')).toHaveLength(1);
 	});
 
-	it('keeps the contributions in activation order', async () => {
+	it('keeps the contributions in registration order, whatever order they activate in', async () => {
 		const registry = new ExtensionRegistry();
 		const first = makeProvider();
 		const second = makeProvider();
@@ -74,7 +74,7 @@ describe('ExtensionRegistry', () => {
 		await registry.activate('b');
 		await registry.activate('a');
 
-		expect(registry.contributions('tools')).toEqual([second, first]);
+		expect(registry.contributions('tools')).toEqual([first, second]);
 	});
 
 	it('adds nothing of an extension that fails to activate', async () => {

@@ -3,6 +3,7 @@ import {
 	SETTING_CONFIG_INFO,
 	SETTINGS_KEYS
 } from '#lib/constants/index.ts';
+import { ServerToolType } from '#lib/enums/index.ts';
 import { SettingsFieldType } from '#lib/enums/settings.enums.ts';
 import { modelsStore, serverStore, toolsStore } from '#lib/stores/index.ts';
 import { normalizeFloatingPoint } from '#lib/utils/precision.ts';
@@ -30,7 +31,9 @@ export function useSettingsFieldDefaults(getConfig: () => SettingsConfigType) {
 
 	/** On whatever is stored: Enable MCP while llama-server runs MCP servers of its own. */
 	function isForcedOn(field: Pick<SettingsFieldConfig, 'key'>): boolean {
-		return field.key === SETTINGS_KEYS.ENABLE_MCP && toolsStore.serverRunsMcp;
+		return (
+			field.key === SETTINGS_KEYS.ENABLE_MCP && toolsStore.hasServerToolsOfType(ServerToolType.MCP)
+		);
 	}
 
 	return {

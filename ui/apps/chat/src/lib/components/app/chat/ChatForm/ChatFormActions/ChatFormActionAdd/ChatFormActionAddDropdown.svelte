@@ -14,7 +14,7 @@
 		ICON_CLASS_DEFAULT
 	} from '#lib/constants/index.ts';
 	import { getChatFormActionsContext } from '#lib/contexts/index.ts';
-	import { AttachmentAction } from '#lib/enums/index.ts';
+	import { AttachmentAction, ToolSource } from '#lib/enums/index.ts';
 	import { useAttachmentMenu } from '#lib/hooks/use-attachment-menu.svelte.ts';
 	import { toolsStore } from '#lib/stores/index.ts';
 
@@ -25,7 +25,7 @@
 	let { class: className = '' }: Props = $props();
 
 	// the tools store says whether MCP servers are in use: the MCP store belongs to the MCP extension
-	const isMcpOn = $derived(toolsStore.areMcpServersEnabled);
+	const isMcpOn = $derived(toolsStore.isSourceEnabled(ToolSource.MCP));
 
 	const chatFormActions = getChatFormActionsContext();
 

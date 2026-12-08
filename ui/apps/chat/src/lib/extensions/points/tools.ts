@@ -1,6 +1,8 @@
 /**
  * The `tools` and `flow` extension points: tools the model can call that an
  * extension lists and runs, and hooks that run around every agentic flow.
+ * Llama Chat's own tools, the browser's and llama-server's, come through the
+ * same `tools` point as MCP's.
  */
 
 import type { ServerToolType, ToolSource } from '#lib/enums/index.ts';
@@ -16,9 +18,12 @@ export type FlowHook = (flow: FlowInfo) => void | (() => void | Promise<void>);
 
 export interface ToolProviderEntry {
 	definition: OpenAIToolDefinition;
-	/** The group the tool is listed under and switched off with, e.g. one MCP server's id. Not empty. */
-	groupId: string;
-	groupLabel: string;
+	/**
+	 * The group the tool is listed under and switched off with, e.g. one MCP server's id. Not
+	 * empty. Without one, the tool is listed under its provider's source.
+	 */
+	groupId?: string;
+	groupLabel?: string;
 }
 
 export interface ToolProviderCall {
@@ -26,6 +31,19 @@ export interface ToolProviderCall {
 	arguments: string;
 	id: string;
 	name: string;
+}
+
+/** What a provider's `execute` gets besides the call. */
+export interface ToolProviderContext {
+	conversationId: string;
+	/** The model the flow runs with. */
+	model: string;
+	signal?: AbortSignal;
+	/**
+	 * Show the output so far of a tool that streams, each call replacing the last. Not given
+	 * where the flow shows no output before the call ends.
+	 */
+	update?(content: string): void;
 }
 
 /** What the tools panel says about a provider while there is no tool to list. */
@@ -51,10 +69,17 @@ export interface ToolProvider {
 	 * set it up is hidden, so the panel does not point at it.
 	 */
 	emptyHint?(): ToolProviderEmptyHint | undefined;
+	/**
+	 * Whether the provider is switched on. Off, it offers no tools and the app hides what sets
+	 * it up. On when not given.
+	 */
+	enabled?(): boolean;
 	/** The tools on offer right now. The tools store reads this reactively. */
 	entries(): ToolProviderEntry[];
+	/** What the provider's tools are called, e.g. "MCP Tools": named for a tool of no server. */
+	label?: string;
 	/** Run one tool call. Throws when the call fails. */
-	execute(call: ToolProviderCall, signal?: AbortSignal): Promise<ToolExecutionResult>;
+	execute(call: ToolProviderCall, context: ToolProviderContext): Promise<ToolExecutionResult>;
 	/** Icon URL of a group, when it has one. */
 	groupIcon?(groupId: string): string | null;
 	/** Draws a group's name in the tools settings, in place of the plain label. */
