@@ -110,6 +110,7 @@ def test_responses_max_output_tokens(stream):
         assert res.status_code == 200
         response = res.body
     assert response["status"] == "incomplete"
+    assert response["output"][0]["status"] == "incomplete"
     # The terminal response has a null timestamp, not a missing key.
     assert response["completed_at"] is None
     assert response["usage"]["output_tokens"] == 8

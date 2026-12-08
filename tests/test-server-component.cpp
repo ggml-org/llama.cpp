@@ -1146,6 +1146,45 @@ static void test_responses_tool_output_items(testing & t, stop_type stop, size_t
     t.assert_equal("one arguments done per completed call", expected_arguments_done, arguments_done);
 }
 
+static void test_responses_truncated_item_status(testing & t) {
+    for (const std::string last_type : {"reasoning", "message", "function_call"}) {
+        t.test(last_type, [&](testing & t) {
+            server_task_result_cmpl_final result{};
+            result.stop = STOP_TYPE_TOKEN_LIMIT;
+            result.oaicompat_msg.role = "assistant";
+            if (last_type == "reasoning" || last_type == "function_call") {
+                result.oaicompat_msg.reasoning_content = "Thinking.";
+            }
+            if (last_type != "reasoning") {
+                result.oaicompat_msg.content = "Checking.";
+            }
+            if (last_type == "function_call") {
+                result.oaicompat_msg.tool_calls = {{"clock", "{\"zone\":", "clock_id"}};
+            }
+
+            const auto response = result.to_json_oaicompat_resp();
+            const auto events = result.to_json_oaicompat_resp_stream();
+            const auto & terminal = events.back();
+            const auto & output = response.at("output");
+            const auto & streamed = terminal.at("data").at("response").at("output");
+            const std::vector<std::string> types = last_type == "function_call"
+                ? std::vector<std::string>{"reasoning", "message", "function_call"}
+                : std::vector<std::string>{last_type};
+            t.assert_true("JSON incomplete", response.at("status") == "incomplete");
+            t.assert_true("SSE incomplete", terminal.at("event") == "response.incomplete");
+            t.assert_equal("JSON item count", types.size(), output.size());
+            t.assert_equal("SSE item count", types.size(), streamed.size());
+            for (size_t i = 0; i < types.size(); ++i) {
+                const char * status = i + 1 == types.size() ? "incomplete" : "completed";
+                t.assert_true("JSON item type", output.at(i).at("type") == types[i]);
+                t.assert_true("SSE item type", streamed.at(i).at("type") == types[i]);
+                t.assert_true("JSON item status", output.at(i).at("status") == status);
+                t.assert_true("SSE item status", streamed.at(i).at("status") == status);
+            }
+        });
+    }
+}
+
 static void test_responses_time_limit(testing & t) {
     server_task_result_cmpl_final result{};
     result.stop = STOP_TYPE_TIME_LIMIT;
@@ -1196,6 +1235,7 @@ int main(int argc, char ** argv) {
     t.test("pcm_f32_to_s16",              test_pcm_f32_to_s16);
     t.test("responses_tool_output_items", [](testing & t) { test_responses_tool_output_items(t, STOP_TYPE_EOS, 2); });
     t.test("responses_truncated_tool",    [](testing & t) { test_responses_tool_output_items(t, STOP_TYPE_TOKEN_LIMIT, 1); });
+    t.test("responses_truncated_item_status", test_responses_truncated_item_status);
     t.test("responses_time_limit",        test_responses_time_limit);
 
     return t.summary();

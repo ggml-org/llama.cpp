@@ -567,6 +567,9 @@ json server_task_result_cmpl_final::to_json_oaicompat_resp() {
 
     std::vector<json> output;
 
+    const bool message_incomplete = termination.incomplete && msg.tool_calls.empty();
+    const bool reasoning_incomplete = message_incomplete && msg.content.empty();
+
     if (msg.reasoning_content != "") {
         output.push_back(json {
             {"id",      "rs_" + random_string()},
@@ -577,7 +580,7 @@ json server_task_result_cmpl_final::to_json_oaicompat_resp() {
                 {"type", "reasoning_text"},
             }})},
             {"encrypted_content", ""},
-            {"status",            "completed"},
+            {"status",            reasoning_incomplete ? "incomplete" : "completed"},
         });
     }
 
@@ -591,12 +594,12 @@ json server_task_result_cmpl_final::to_json_oaicompat_resp() {
             }})},
             {"id",     "msg_" + random_string()},
             {"role",   msg.role},
-            {"status", "completed"},
+            {"status", message_incomplete ? "incomplete" : "completed"},
             {"type",   "message"},
         });
     }
 
-    const auto & tool_calls = oaicompat_msg.tool_calls;
+    const auto & tool_calls = msg.tool_calls;
     for (size_t i = 0; i < tool_calls.size(); ++i) {
         const auto & tool_call = tool_calls[i];
         const bool call_incomplete = responses_tool_call_incomplete(stop, i, tool_calls.size());
@@ -633,6 +636,8 @@ json server_task_result_cmpl_final::to_json_oaicompat_resp() {
 
 json server_task_result_cmpl_final::to_json_oaicompat_resp_stream() {
     const auto termination = responses_termination_for(stop);
+    const bool message_incomplete = termination.incomplete && oaicompat_msg.tool_calls.empty();
+    const bool reasoning_incomplete = message_incomplete && oaicompat_msg.content.empty();
 
     std::vector<json> server_sent_events;
     std::vector<json> output;
@@ -649,7 +654,7 @@ json server_task_result_cmpl_final::to_json_oaicompat_resp_stream() {
                 {"type", "reasoning_text"},
             }})},
             {"encrypted_content", ""},
-            {"status", "completed"},
+            {"status", reasoning_incomplete ? "incomplete" : "completed"},
         };
 
         server_sent_events.push_back(json {
@@ -695,7 +700,7 @@ json server_task_result_cmpl_final::to_json_oaicompat_resp_stream() {
         });
         const json output_item = {
             {"type",    "message"},
-            {"status",  "completed"},
+            {"status",  message_incomplete ? "incomplete" : "completed"},
             {"id",      oai_resp_message_id},
             {"content", json::array({content_part})},
             {"role",    "assistant"}
