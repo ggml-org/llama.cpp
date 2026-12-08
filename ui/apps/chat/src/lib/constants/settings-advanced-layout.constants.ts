@@ -3,7 +3,7 @@
  * themselves are the registry's (settings.constants.ts); this only says where each one goes.
  * The settings of the first level (the essential ones) are left out here.
  */
-import { AGENTIC_ENABLED } from './app.constants';
+import { AGENT_ENABLED } from './app.constants';
 import {
 	SETTINGS_ADVANCED_SWITCH_FIELDS,
 	SETTINGS_CHAT_SECTIONS,
@@ -45,8 +45,6 @@ interface SettingsLayoutSection {
 	title: SettingsSectionTitle;
 	/** Only on a server that runs agents. */
 	requiresAgent?: boolean;
-	/** Drawn by its own tab rather than from settings fields, so it is kept without any. */
-	hasOwnPage?: boolean;
 	/** Every setting of this registry section, drawn by that section's own tab. */
 	registrySlug?: string;
 	groups: SettingsLayoutGroup[];
@@ -61,7 +59,7 @@ export interface SettingsFieldGroup {
 /** A section of the advanced settings, with its fields resolved from the registry. */
 export interface SettingsAdvancedSection extends SettingsSection {
 	groups: SettingsFieldGroup[];
-	/** Drawn by its own tab, the tools' for one, with no groups of fields. */
+	/** Drawn by its own tab, the data's for one, with no groups of fields. */
 	hasOwnPage?: boolean;
 }
 
@@ -220,15 +218,15 @@ export const SETTINGS_API_KEY_FIELDS: SettingsFieldConfig[] = SETTINGS_CHAT_SECT
 ).filter((field) => field.key === SETTINGS_KEYS.API_KEY);
 
 /**
- * The advanced settings' sections with their fields: the agent's only on a server that runs
- * agents. A section or group left with no field is dropped, unless the section draws its own
- * page; a registry setting no group names is listed under Other in the first section. The API key
- * is never here: General lists it for a server that asks for one. The tools have no section of
- * their own: the tools panel beside the chat form covers them.
- * @param serverRunsAgents - The server offers the agentic features
+ * The advanced settings' sections with their fields: the agent's only on a server that offers its
+ * tools. A section or group left with no field is dropped; a registry setting no group names is
+ * listed under Other in the first section. The API key is never here: General lists it for a
+ * server that asks for one. The tools have no section of their own: the tools panel beside the
+ * chat form covers them.
+ * @param serverOffersTools - llama-server offers its tools or its proxy
  */
-export function settingsAdvancedSections(serverRunsAgents: boolean): SettingsAdvancedSection[] {
-	const offersAgent = AGENTIC_ENABLED && serverRunsAgents;
+export function settingsAdvancedSections(serverOffersTools: boolean): SettingsAdvancedSection[] {
+	const offersAgent = AGENT_ENABLED && serverOffersTools;
 	// what the first page already has is left out here: General's Features list the models
 	// manager's switch
 	const isOnFirstPage = (field: SettingsFieldConfig) =>
@@ -276,7 +274,6 @@ export function settingsAdvancedSections(serverRunsAgents: boolean): SettingsAdv
 		return {
 			fields: groups.flatMap((group) => group.fields),
 			groups,
-			hasOwnPage: section.hasOwnPage,
 			icon: section.icon,
 			slug: section.slug,
 			title: section.title
@@ -299,7 +296,7 @@ export function settingsAdvancedSections(serverRunsAgents: boolean): SettingsAdv
 		sections[0].groups.push({ fields: others, title: OTHER_GROUP_TITLE });
 	}
 
-	return sections.filter((section) => section.hasOwnPage || section.groups.length > 0);
+	return sections.filter((section) => section.groups.length > 0);
 }
 
 /** General's groups, in the order it shows them: the look, the features, the system message, the advanced switch. */
@@ -323,8 +320,8 @@ export interface SettingsSearchScope {
 	apiKeyRequired: boolean;
 	/** The MCP servers have their section. */
 	mcpServersShown: boolean;
-	/** The server offers the agentic features. */
-	serverRunsAgents: boolean;
+	/** The server offers its tools, and so the Agent settings. */
+	serverOffersTools: boolean;
 }
 
 /**
@@ -343,7 +340,7 @@ export function settingsSearchSections(scope: SettingsSearchScope): SettingsAdva
 		},
 		{
 			fields: [
-				...(AGENTIC_ENABLED ? SETTINGS_FEATURE_FIELDS : []),
+				...(AGENT_ENABLED ? SETTINGS_FEATURE_FIELDS : []),
 				...SETTINGS_MODELS_MANAGER_FIELDS
 			],
 			title: FEATURES
@@ -382,6 +379,6 @@ export function settingsSearchSections(scope: SettingsSearchScope): SettingsAdva
 				]
 			: []),
 		...ownPages,
-		...settingsAdvancedSections(scope.serverRunsAgents)
+		...settingsAdvancedSections(scope.serverOffersTools)
 	];
 }

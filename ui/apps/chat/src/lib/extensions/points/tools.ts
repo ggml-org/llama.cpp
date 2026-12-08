@@ -61,6 +61,12 @@ export interface ToolGroupIdentityProps {
 	label: string;
 }
 
+/** A group a provider has set up but switched off. */
+export interface ToolProviderOffGroup {
+	groupId: string;
+	label: string;
+}
+
 export interface ToolProvider {
 	/** The tool category the provider's tools belong to. One provider per category. */
 	source: ToolSource;
@@ -80,6 +86,10 @@ export interface ToolProvider {
 	label?: string;
 	/** Run one tool call. Throws when the call fails. */
 	execute(call: ToolProviderCall, context: ToolProviderContext): Promise<ToolExecutionResult>;
+	/** Turn on a group listed by {@link offGroups}, so its tools come on offer. */
+	enableGroup?(groupId: string): Promise<void>;
+	/** Groups set up but switched off, so they offer no tools: listed with their switch off. */
+	offGroups?(): ToolProviderOffGroup[];
 	/** Icon URL of a group, when it has one. */
 	groupIcon?(groupId: string): string | null;
 	/** Draws a group's name in the tools settings, in place of the plain label. */

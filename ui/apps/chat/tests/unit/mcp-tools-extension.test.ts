@@ -15,7 +15,6 @@ vi.mock('#lib/extensions/mcp/components/contributions/McpToolGroupIdentity.svelt
 	default: () => {}
 }));
 
-import { SETTINGS_KEYS } from '#lib/constants/index.ts';
 import { ToolSource } from '#lib/enums/index.ts';
 import type { ExtensionContext, FlowHook, ToolProvider } from '#lib/extensions/index.ts';
 import { mcpStore } from '#lib/extensions/mcp/stores/index.svelte.ts';
@@ -25,7 +24,6 @@ import {
 	policyEnabledServerIds
 } from '#lib/extensions/mcp/tools.ts';
 import { conversationsStore } from '#lib/stores/conversations/index.svelte.ts';
-import { settingsStore } from '#lib/stores/settings/index.svelte.ts';
 import { toolsStore } from '#lib/stores/tools.svelte.ts';
 import type { MCPServerSettingsEntry } from '#lib/types/index.ts';
 
@@ -60,8 +58,6 @@ function mockConnections(connections: Record<string, MCPConnection>) {
 
 beforeEach(() => {
 	vi.restoreAllMocks();
-	// MCP is off until enabled: switch it on, so the empty tools panel can point at its servers
-	settingsStore.updateConfig(SETTINGS_KEYS.ENABLE_MCP, true);
 	vi.spyOn(mcpStore, 'getServers').mockReturnValue(SERVERS);
 	mockConnections({});
 });
@@ -231,22 +227,14 @@ describe('MCP tool provider', () => {
 		const { provider } = contributed();
 
 		expect(provider.emptyHint?.()).toEqual({
-			action: 'Enable MCP Server(s) to access',
-			sentence: 'To see MCP Tools you need to add / enable MCP Server(s).',
+			action: 'Enable an MCP server to access',
+			sentence: 'To see MCP tools, add or enable an MCP server.',
 			toolsLabel: 'MCP Tools'
 		});
 
 		vi.mocked(mcpStore.getServers).mockReturnValue([]);
 
-		expect(provider.emptyHint?.()?.action).toBe('Add MCP Server(s) to access');
-	});
-
-	it('says nothing in the empty tools panel while MCP is off', () => {
-		const { provider } = contributed();
-
-		settingsStore.updateConfig(SETTINGS_KEYS.ENABLE_MCP, false);
-
-		expect(provider.emptyHint?.()).toBeUndefined();
+		expect(provider.emptyHint?.()?.action).toBe('Add an MCP server to access');
 	});
 });
 

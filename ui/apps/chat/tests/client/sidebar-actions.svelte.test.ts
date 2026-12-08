@@ -1,10 +1,11 @@
 // The sidebar's actions are one list at its top: a new chat, a search, the models behind their
 // setting, the MCP servers behind theirs, and the settings - in that order, a chat first and the
 // app around it last.
+import { activateMcp } from '../helpers/mcp';
 import SidebarNavigationActions from '#lib/components/app/navigation/SidebarNavigation/SidebarNavigationActions.svelte';
 import { SETTINGS_KEYS } from '#lib/constants/index.ts';
 import { settingsStore } from '#lib/stores/index.ts';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { page } from 'vitest/browser';
 import { render } from 'vitest-browser-svelte';
 
@@ -15,6 +16,9 @@ function labels(container: HTMLElement): string[] {
 }
 
 describe('sidebar actions', () => {
+	// the MCP row shows while MCP's tools are offered
+	beforeAll(activateMcp);
+
 	beforeEach(async () => {
 		await page.viewport(1280, 900);
 	});

@@ -87,7 +87,8 @@ export const UI_DATA_ATTRS = {
 export const TOOL_GROUP_LABELS = {
 	[ToolSource.BROWSER]: 'Browser',
 	[ToolSource.CUSTOM]: 'JSON Schema',
-	[ToolSource.SERVER]: 'Server'
+	// the machine llama-server runs on, which may not be the one in front of you
+	[ToolSource.SERVER]: 'Computer'
 } as const;
 
 export const TOOL_SERVER_LABELS = {

@@ -2,9 +2,9 @@
 	A phone's settings: a full-height sheet, laid out as the settings dialog is. Its first page has
 	the theme, the few settings most people change, the feature switches with a row for the MCP
 	servers under Enable MCP, and a row for the data. The other settings sit behind an Advanced
-	settings row, which pushes a page with a row per topic; the Tools row pushes the tools' own
-	pages. A search on the first page shows the settings it finds in place of it. A change applies
-	as it is made, the native way, so there is nothing to save.
+	settings row, which pushes a page with a row per topic. A search on the first page shows the
+	settings it finds in place of it. A change applies as it is made, the native way, so there is
+	nothing to save.
 -->
 <script lang="ts">
 	import {
@@ -27,7 +27,7 @@
 		SettingsHuggingFaceAccount
 	} from '#lib/components/app/settings/index.ts';
 	import {
-		AGENTIC_ENABLED,
+		AGENT_ENABLED,
 		NUMERIC_FIELDS,
 		POSITIVE_INTEGER_FIELDS,
 		SETTINGS_API_KEY_FIELDS,
@@ -48,7 +48,7 @@
 	import { SettingsFieldType } from '#lib/enums/settings.enums.ts';
 	import { ColorMode } from '#lib/enums/ui.enums.ts';
 	import { useSettingsForm } from '#lib/hooks/use-settings-form.svelte.ts';
-	import { agenticMode } from '#lib/stores/agentic-mode.svelte.ts';
+	import { agentMode } from '#lib/stores/agent-mode.svelte.ts';
 	import {
 		deviceStore,
 		modelsStore,
@@ -101,7 +101,7 @@
 	// the data in a group of its own
 	const mcpSections = $derived(
 		settingsChatSections(
-			agenticMode.enabled,
+			agentMode.fromServer,
 			toolsStore.isSourceEnabled(ToolSource.MCP),
 			false
 		).filter((entry) => entry.slug === SETTINGS_SECTION_SLUGS.EXTENSIONS)
@@ -113,15 +113,14 @@
 
 	const form = useSettingsForm(() => mcpSections.length > 0);
 
-	// every other setting, in sections by topic: the agent's only on a server that runs agents, the
-	// tools' in a plain chat too; a setting for another kind of device is left out
+	// every other setting, in sections by topic; a setting for another kind of device is left out
 	const advancedSections = $derived(
-		settingsAdvancedSections(agenticMode.enabled)
+		settingsAdvancedSections(agentMode.fromServer)
 			.map((entry) => ({
 				...entry,
 				groups: entry.groups.map(form.shownOnThisDevice).filter((group) => group.fields.length > 0)
 			}))
-			.filter((entry) => entry.hasOwnPage || entry.groups.length > 0)
+			.filter((entry) => entry.groups.length > 0)
 	);
 
 	const allFields = SETTINGS_CHAT_SECTIONS.flatMap((entry) => entry.fields ?? []);
@@ -430,7 +429,8 @@
 		/>
 	{/if}
 
-	{#if AGENTIC_ENABLED}
+	<!-- a chat-only build has no MCP -->
+	{#if AGENT_ENABLED}
 		<SettingsChatFieldsInset
 			fields={SETTINGS_FEATURE_FIELDS}
 			localConfig={config}

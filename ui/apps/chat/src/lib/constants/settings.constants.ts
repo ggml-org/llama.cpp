@@ -1,5 +1,5 @@
 import { DEFAULT_AGENTIC_CONFIG } from './agentic.constants';
-import { AGENTIC_ENABLED } from './app.constants';
+import { AGENT_ENABLED } from './app.constants';
 import { CLI_FLAGS } from './cli-flags.constants';
 import { COMPACTION } from './compaction.constants';
 import { DEFAULT_MCP_CONFIG } from './mcp.constants';
@@ -970,7 +970,7 @@ export const SETTINGS_ESSENTIAL_FIELDS: SettingsFieldConfig[] = FIRST_LEVEL_FIEL
 ).sort((a, b) => ESSENTIAL_TYPE_ORDER.indexOf(a.type) - ESSENTIAL_TYPE_ORDER.indexOf(b.type));
 
 /**
- * The sections to show: without the agentic features there are no server tools and no agent to
+ * The sections to show: without the agent features there are no server tools and no agent to
  * set up, which are in Tools and Agent. MCP shows while Enable MCP is on, for a plain chat too.
  */
 export function settingsChatSections(
@@ -982,7 +982,7 @@ export function settingsChatSections(
 		if (!showAdvanced && !ESSENTIAL_SECTION_SLUGS.includes(section.slug)) return false;
 
 		if (section.slug === SETTINGS_SECTION_SLUGS.EXTENSIONS) {
-			return AGENTIC_ENABLED && mcpServersEnabled;
+			return AGENT_ENABLED && mcpServersEnabled;
 		}
 
 		if (

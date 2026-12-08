@@ -15,7 +15,7 @@ import { BuiltInTool, ToolSource } from '#lib/enums/index.ts';
 import { customToolProvider } from '#lib/extensions/built-in-tools/custom.ts';
 import type { Extension, ToolProvider } from '#lib/extensions/index.ts';
 import { extensions } from '#lib/extensions/index.ts';
-import { agenticMode } from '#lib/stores/agentic-mode.svelte.ts';
+import { agentMode } from '#lib/stores/agent-mode.svelte.ts';
 import { conversationsStore } from '#lib/stores/conversations/index.svelte.ts';
 import { toolsStore } from '#lib/stores/tools.svelte.ts';
 import type { OpenAIToolDefinition, ToolEntry, ToolGroup } from '#lib/types/index.ts';
@@ -74,7 +74,7 @@ function group(serverId: string): ToolGroup {
 
 beforeEach(async () => {
 	// as against a llama-server started with --agent
-	agenticMode.serverHasTools = true;
+	agentMode.serverHasTools = true;
 	vi.restoreAllMocks();
 	await activateBuiltInTools();
 	(toolsStore as unknown as { _serverTools: OpenAIToolDefinition[] })._serverTools = [
