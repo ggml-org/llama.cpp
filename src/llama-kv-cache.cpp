@@ -80,8 +80,7 @@ llama_kv_cache::llama_kv_cache(
     const  layer_reuse_cb & reuse,
     const  layer_share_cb & share,
                const char * name_tag,
-                     bool   is_indexer,
-                     bool   use_model_kv_scales) :
+                     bool   is_indexer) :
     model(model), hparams(hparams), v_trans(v_trans),
     n_seq_max(n_seq_max), n_stream(unified ? 1 : n_seq_max), n_swa(n_swa), is_indexer(is_indexer),
     attn_rot_bufs(no_alloc), swa_type(swa_type), ctxs_bufs(no_alloc),
@@ -248,16 +247,16 @@ llama_kv_cache::llama_kv_cache(
             v_stream.push_back(has_v ? ggml_view_2d(ctx, v, n_embd_v_gqa, kv_size, v->nb[1], s*v->nb[2]) : nullptr);
         }
 
-        ggml_tensor * k_scale = use_model_kv_scales ? model.layers[il].k_cache_s : nullptr;
-        ggml_tensor * v_scale = use_model_kv_scales ? model.layers[il].v_cache_s : nullptr;
+        ggml_tensor * k_scale = is_indexer ? nullptr : model.layers[il].k_cache_s;
+        ggml_tensor * v_scale = is_indexer ? nullptr : model.layers[il].v_cache_s;
 
-        if (use_model_kv_scales && has_k && ggml_needs_scale(type_k) && k_scale == nullptr) {
+        if (!is_indexer && has_k && ggml_needs_scale(type_k) && k_scale == nullptr) {
             k_scale = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1);
             ggml_format_name(k_scale, "cache_%sk_scale_l%d", name_tag, il);
             unit_scales.push_back(k_scale);
         }
 
-        if (use_model_kv_scales && has_v && ggml_needs_scale(type_v) && v_scale == nullptr) {
+        if (!is_indexer && has_v && ggml_needs_scale(type_v) && v_scale == nullptr) {
             v_scale = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1);
             ggml_format_name(v_scale, "cache_%sv_scale_l%d", name_tag, il);
             unit_scales.push_back(v_scale);

@@ -115,10 +115,9 @@ public:
         const  layer_share_cb & share,
         // a model can hold more than one cache, so the tensor names have to stay unique
                  const char *   name_tag = "",
-        // lightning indexer keys are rotated with the indexer RoPE parameters
-                       bool   is_indexer = false,
-        // the indexer cache stores raw keys whose consumer normalizes away any scale
-                       bool   use_model_kv_scales = true);
+        // lightning indexer keys are rotated with the indexer RoPE parameters,
+        // and the cache stores raw keys whose consumer normalizes away any scale
+                       bool   is_indexer = false);
 
     ~llama_kv_cache() = default;
 
