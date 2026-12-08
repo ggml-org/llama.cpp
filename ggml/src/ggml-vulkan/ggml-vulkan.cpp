@@ -16685,7 +16685,6 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
     ggml_backend_vk_context * ctx = (ggml_backend_vk_context *)backend->context;
 
     if (ctx->device->device_lost) {
-        GGML_LOG_ERROR("%s: device %s was lost, the backend has to be recreated\n", __func__, ctx->device->name.c_str());
         return GGML_STATUS_FAILED;
     }
 
