@@ -85,7 +85,7 @@ std::vector<common_memory_breakdown_row> common_fit_measure(
 
 struct common_params;
 
-// measure min and max without allocating; throws on failure
+// measure min and max without allocating, params may be modified as with --fit; throws on failure
 common_memory_reports common_measure_memory(common_params & params);
 
 struct common_device_memory_data {

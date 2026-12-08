@@ -1284,7 +1284,7 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
     auto cparams = common_context_params_to_llama(params);
 
     // restore fit-mutated placement buffers after load so reloading (e.g. server wakeup) re-fits cleanly
-    float saved_tensor_split[128];
+    float saved_tensor_split[sizeof(params.tensor_split) / sizeof(params.tensor_split[0])];
     std::vector<llama_model_tensor_buft_override> saved_tbo;
     if (params.fit_params) {
         std::copy(std::begin(params.tensor_split), std::end(params.tensor_split), saved_tensor_split);

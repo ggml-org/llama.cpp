@@ -48,9 +48,6 @@ int llama_fit_params(int argc, char ** argv) {
         while (nd > 1 && mparams.tensor_split[nd - 1] == 0.0f) {
             nd--;
         }
-        if (nd == 1 && mparams.tensor_split[0] != 0.0f) {
-            nd = 2;
-        }
         if (nd > 1) {
             for (size_t id = 0; id < nd; id++) {
                 if (id == 0) {
