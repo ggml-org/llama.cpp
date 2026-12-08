@@ -349,8 +349,12 @@ static bool server_setup_features(
 
     // the MCP config's URL servers, which Llama Chat lists and saves; the file is written only behind
     // the CSRF guard (CORS not "*") and where tools may run, so a page elsewhere can't add servers to it
-    mcp_mgr.url_servers.writable = !mcp_mgr.url_servers.path.empty() && params.cors_origins != "*"
-        && (loopback_only || !params.api_keys.empty() || params.server_tools_allow_unauth);
+    const bool mcp_tools_may_run = loopback_only || !params.api_keys.empty() || params.server_tools_allow_unauth;
+    if (!mcp_tools_may_run && params.mcp_servers_config.empty()) {
+        // the user-level file was skipped (see server_apply_user_mcp_config), so it isn't listed either
+        mcp_mgr.url_servers.path.clear();
+    }
+    mcp_mgr.url_servers.writable = !mcp_mgr.url_servers.path.empty() && params.cors_origins != "*" && mcp_tools_may_run;
     ctx_http.get("/mcp/servers", ex_wrapper([&mcp_mgr](const server_http_req &) {
         auto res = std::make_unique<server_http_res>();
         res->data = safe_json_to_str(mcp_mgr.url_servers.to_json());

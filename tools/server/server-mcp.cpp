@@ -159,9 +159,22 @@ static json mcp_config_read(const std::string & path) {
 
 // written to a temporary file then renamed over, so a reader never sees half of it
 static void mcp_config_write(const std::string & path, const json & j) {
-    const std::filesystem::path target(path);
+    std::filesystem::path target(path);
+    std::error_code ec;
+    // write through a symlink, so a config linked from elsewhere stays a link
+    if (std::filesystem::is_symlink(target, ec)) {
+        const std::filesystem::path resolved = std::filesystem::canonical(target, ec);
+        if (!ec) {
+            target = resolved;
+        }
+    }
     const std::filesystem::path tmp = target.string() + ".tmp";
-    const bool is_new = !std::filesystem::exists(target);
+    // it may hold tokens in headers: private when new, else as the user left it
+    auto perms = std::filesystem::perms::owner_read | std::filesystem::perms::owner_write;
+    const auto status = std::filesystem::status(target, ec);
+    if (!ec && std::filesystem::exists(status)) {
+        perms = status.permissions();
+    }
     if (target.has_parent_path()) {
         std::filesystem::create_directories(target.parent_path());
     }
@@ -172,10 +185,7 @@ static void mcp_config_write(const std::string & path, const json & j) {
         }
         f << j.dump(2) << '\n';
     }
-    if (is_new) {
-        // it may hold tokens in headers
-        std::filesystem::permissions(tmp, std::filesystem::perms::owner_read | std::filesystem::perms::owner_write);
-    }
+    std::filesystem::permissions(tmp, perms, ec);
     std::filesystem::rename(tmp, target);
 }
 

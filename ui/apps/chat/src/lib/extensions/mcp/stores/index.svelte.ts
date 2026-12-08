@@ -1246,6 +1246,9 @@ class MCPStore implements McpHealthHost {
 			const entry = pending.get(server.configName);
 
 			if (!entry) {
+				// no file is listed (servers given as JSON, say): nothing says this one left it
+				if (!file.writable && file.servers.length === 0) return [{ ...server }];
+
 				gone.push(server.id);
 
 				return [];
@@ -1304,6 +1307,7 @@ class MCPStore implements McpHealthHost {
 		for (const id of gone) {
 			this.clearHealthCheck(id);
 			void this.disconnectServer(id);
+			mcpOAuthStorage.remove(id);
 		}
 
 		return added;

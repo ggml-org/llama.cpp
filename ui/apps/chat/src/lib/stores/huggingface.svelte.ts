@@ -43,12 +43,24 @@ export const huggingFace = new HfAccount({
  * used while that server is added and on, and MCP is on.
  */
 export function isHuggingFaceHubOn(): boolean {
-	return (
-		toolsStore.isSourceEnabled(ToolSource.MCP) &&
-		parseMcpServerSettings(settingsStore.config[SETTINGS_KEYS.MCP_SERVERS]).some(
+	return toolsStore.isSourceEnabled(ToolSource.MCP) && hasHubServerOn();
+}
+
+// asked for every model avatar: the saved servers are parsed once per change
+let hubServerSettings: unknown;
+let hubServerOn = false;
+
+function hasHubServerOn(): boolean {
+	const raw = settingsStore.config[SETTINGS_KEYS.MCP_SERVERS];
+
+	if (raw !== hubServerSettings) {
+		hubServerSettings = raw;
+		hubServerOn = parseMcpServerSettings(raw).some(
 			(server) => server.enabled && isHuggingFaceMcpUrl(server.url)
-		)
-	);
+		);
+	}
+
+	return hubServerOn;
 }
 
 const { CLOSE_WINDOW, FAILED, SIGNED_IN } = HUGGING_FACE_SIGN_IN_TEXT;

@@ -362,5 +362,6 @@ export const SUPPORTED_WEB_SEARCH_TOOL_NAMES: readonly string[] = [
 export function isWebSearchToolName(toolName: string | undefined | null): boolean {
 	if (!toolName) return false;
 
-	return SUPPORTED_WEB_SEARCH_TOOL_NAMES.includes(toolName);
+	// llama-server names a tool after its server's key in mcp.json, whatever its case
+	return SUPPORTED_WEB_SEARCH_TOOL_NAMES.includes(toolName.toLowerCase());
 }

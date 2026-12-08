@@ -12,6 +12,7 @@
 		CONVERSATION_SHARE_TEXT as TEXT,
 		HUGGING_FACE_ENABLED,
 		HUGGING_FACE_MCP_SERVER,
+		MCP_SERVER_ID_PREFIX,
 		SETTINGS_KEYS,
 		SETTINGS_SECTION_SLUGS
 	} from '#lib/constants/index.ts';
@@ -49,6 +50,9 @@
 		});
 	});
 
+	// where the browser has no crypto.randomUUID (a plain http origin)
+	const HUB_SERVER_FALLBACK_ID = `${MCP_SERVER_ID_PREFIX}-${HUGGING_FACE_MCP_SERVER.name}`;
+
 	// the account is the Hugging Face MCP server's: signing in is adding that server, or signing
 	// in on the one already there
 	let hasHubServer = $derived(
@@ -72,7 +76,7 @@
 				{
 					displayName: HUGGING_FACE_MCP_SERVER.name,
 					enabled: true,
-					id: uuid(),
+					id: uuid() ?? HUB_SERVER_FALLBACK_ID,
 					url: HUGGING_FACE_MCP_SERVER.url
 				}
 			])
