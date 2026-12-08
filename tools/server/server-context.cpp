@@ -2712,24 +2712,32 @@ private:
     void create_checkpoint(server_slot & slot, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max) {
         const int id_task = slot.task->id;
 
-        // evict checkpoints within min-step of a previous checkpoint, unless they were
-        // created by the current task
-        // only when the list is full, otherwise short prompts keep just the oldest checkpoint
-        int64_t last = -1;
-        for (auto it = slot.prompt.checkpoints.begin();
-                slot.prompt.checkpoints.size() + 1 >= (size_t) params_base.n_ctx_checkpoints &&
-                it != slot.prompt.checkpoints.end(); ) {
-            const auto & cur = **it;
-            if (cur.id_task != id_task && last >= 0 && cur.n_tokens <= last + params_base.checkpoint_min_step) {
-                SLT_TRC(slot, "erasing context checkpoint too close to an earlier one (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
-                        cur.pos_min, cur.pos_max, cur.n_tokens, (float) cur.size() / 1024 / 1024);
+        // the checkpoints of the current task, of the last min-step tokens and the oldest one are kept
+        // before the last min-step tokens, only the newest checkpoint of every min-step span is kept
+        {
+            const int64_t n_tokens_new = slot.prompt.n_tokens() - n_tokens_cur;
 
-                it = slot.prompt.checkpoints.erase(it);
-                continue;
+            int64_t next = n_tokens_new;
+            for (auto it = slot.prompt.checkpoints.end(); it != slot.prompt.checkpoints.begin(); ) {
+                --it;
+                const auto & cur = **it;
+
+                const bool keep =
+                    cur.id_task == id_task ||
+                    it == slot.prompt.checkpoints.begin() ||
+                    cur.n_tokens + params_base.checkpoint_min_step >= n_tokens_new ||
+                    cur.n_tokens + params_base.checkpoint_min_step <= next;
+
+                if (!keep) {
+                    SLT_TRC(slot, "erasing context checkpoint too close to a later one (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
+                            cur.pos_min, cur.pos_max, cur.n_tokens, (float) cur.size() / 1024 / 1024);
+
+                    it = slot.prompt.checkpoints.erase(it);
+                    continue;
+                }
+
+                next = cur.n_tokens;
             }
-
-            last = cur.n_tokens;
-            ++it;
         }
 
         while (slot.prompt.checkpoints.size() >= (size_t) params_base.n_ctx_checkpoints) {
