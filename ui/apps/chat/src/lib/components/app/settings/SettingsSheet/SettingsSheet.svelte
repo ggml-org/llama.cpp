@@ -51,10 +51,10 @@
 	import { agenticMode } from '#lib/stores/agentic-mode.svelte.ts';
 	import {
 		deviceStore,
-		mcpStore,
 		modelsStore,
 		serverStore,
-		settingsStore
+		settingsStore,
+		toolsStore
 	} from '#lib/stores/index.ts';
 	import { settingsReverts } from '#lib/stores/settings-reverts.svelte.ts';
 	import type { SettingsSection, SettingsTarget } from '#lib/types/index.ts';
@@ -100,7 +100,7 @@
 	// MCP servers, on a server that runs agents while Enable MCP is on, beside that switch, and
 	// the data in a group of its own
 	const mcpSections = $derived(
-		settingsChatSections(agenticMode.enabled, mcpStore.isFeatureEnabled, false).filter(
+		settingsChatSections(agenticMode.enabled, toolsStore.areMcpServersEnabled, false).filter(
 			(entry) => entry.slug === SETTINGS_SECTION_SLUGS.EXTENSIONS
 		)
 	);

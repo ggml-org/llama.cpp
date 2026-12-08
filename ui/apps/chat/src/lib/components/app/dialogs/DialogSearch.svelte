@@ -27,7 +27,6 @@
 		ICON_CLASS_DEFAULT,
 		ICON_CLASS_SM,
 		ICON_CLASS_XS,
-		SETTINGS_KEYS,
 		SETTINGS_SEARCH_TEXT,
 		SETTINGS_SECTION_SLUGS,
 		settingsChatSections,
@@ -48,7 +47,7 @@
 		deviceStore,
 		modelsDiscoverStore,
 		serverStore,
-		settingsStore,
+		toolsStore,
 		uiStore
 	} from '#lib/stores/index.ts';
 	import type { DatabaseConversation } from '#lib/types/database.js';
@@ -383,7 +382,7 @@
 				apiKeyRequired: serverStore.asksForApiKey !== false,
 				mcpServersShown: settingsChatSections(
 					agenticMode.enabled,
-					Boolean(settingsStore.config[SETTINGS_KEYS.ENABLE_MCP]),
+					toolsStore.areMcpServersEnabled,
 					false
 				).some((section) => section.slug === SETTINGS_SECTION_SLUGS.EXTENSIONS),
 				serverRunsAgents: agenticMode.enabled

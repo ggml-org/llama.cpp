@@ -19,6 +19,7 @@ import {
 import { SidebarAction } from '#lib/enums/index.ts';
 import { deviceStore } from '#lib/stores/device.svelte.ts';
 import { settingsStore } from '#lib/stores/settings/index.svelte.ts';
+import { toolsStore } from '#lib/stores/tools.svelte.ts';
 import type { Group } from '#lib/types/groups.js';
 import { remToPx } from '#lib/utils/css.ts';
 import { goto } from '#lib/utils/navigation.ts';
@@ -210,7 +211,7 @@ class UiStore {
 
 		// the MCP servers wait behind Enable MCP, on a server that runs agents
 		if (action === SidebarAction.MCP_SERVERS)
-			return AGENTIC_ENABLED && Boolean(settingsStore.config[SETTINGS_KEYS.ENABLE_MCP]);
+			return AGENTIC_ENABLED && toolsStore.areMcpServersEnabled;
 
 		return true;
 	}

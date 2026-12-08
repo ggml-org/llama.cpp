@@ -95,14 +95,16 @@ The app imports the library as `@ggml-org/llama-ui/ui/<name>` and compiles its s
 | Layer          | Lives in                  | What it holds                                                                                             |
 | -------------- | ------------------------- | --------------------------------------------------------------------------------------------------------- |
 | Routes         | `src/routes`              | `/`, `/chat/[id]`, `/models`, `/mcp-servers`, `/settings`, `/search`                                      |
-| App components | `src/lib/components/app`  | Chat, navigation, models, MCP, settings and dialogs, grouped by area                                      |
+| App components | `src/lib/components/app`  | Chat, navigation, models, settings and dialogs, grouped by area                                           |
 | UI components  | `ui/lib/ui`               | shadcn-svelte on bits-ui, from Llama UI                                                                   |
 | Voice          | `ui/lib/voice`            | Microphone capture, transcription and dictation, from Llama Voice (`@ggml-org/llama-voice`)               |
 | Hugging Face   | `ui/lib/huggingface`      | A Hugging Face account: sign-in and sharing conversations as agent traces (`@ggml-org/llama-huggingface`) |
+| MCP client     | `ui/lib/mcp`              | The MCP client: transports, tools, prompts, resources and OAuth sign-in (`@ggml-org/llama-mcp`)           |
 | Hooks          | `src/lib/hooks`           | View logic between components and stores: scroll, drag and drop, pickers, keyboard                        |
 | Stores         | `src/lib/stores`          | Application state as Svelte 5 runes: chat, conversations, the agentic loop, tools, models, settings       |
 | Agentic loop   | `ui/lib/harness`          | Llama Harness: streams a turn, runs the tools the model called, repeats until it answers without one      |
-| Services       | `src/lib/services`        | Stateless I/O: the llama-server API, IndexedDB, MCP, the Hugging Face Hub, the tool sandbox               |
+| Services       | `src/lib/services`        | Stateless I/O: the llama-server API, IndexedDB, the Hugging Face Hub, the tool sandbox                    |
+| Extensions     | `src/lib/extensions`      | Features the app is composed with, MCP first: what they add to the app's extension points                 |
 | Storage + API  | the browser, llama-server | IndexedDB and localStorage; llama-server's `/v1`, `/props`, `/models`, `/tools`, `/slots`                 |
 
 ```mermaid
@@ -115,6 +117,7 @@ flowchart LR
     Services --> DB[("IndexedDB, localStorage")]
     Services --> API["llama-server"]
     Components -. "imports" .-> UI["Llama UI"]
+    Ext["Extensions, such as MCP"] -. "extension points" .-> Stores
     Stores -. "reactive state" .-> Components
 ```
 
@@ -153,9 +156,33 @@ sequenceDiagram
 - **Modalities**: attachments a model cannot read (images for a text-only model, say) are refused before sending, from the model's `/props`.
 - **Storage**: conversations and messages in IndexedDB (Dexie), settings and model preferences in localStorage, server state and Hub details in memory only.
 
+### Extensions (`src/lib/extensions/`)
+
+An extension is a feature the app is composed with. The registry (`registry.svelte.ts`) activates the built-in extensions (`builtin.ts`) at startup and holds what they add to each extension point (`points/`): tools, flow hooks, settings actions, slash commands, pickers, pending attachments, and message and attachment renderers.
+
+The core never imports an extension's own code; an extension may import the core. ESLint enforces this: a file outside `src/lib/extensions/<id>/` cannot import from that folder.
+
+MCP is the first extension. Its protocol client is the package `ui/lib/mcp`; everything else is in `src/lib/extensions/mcp/`:
+
+| Part                     | Responsibility                                                                                       |
+| ------------------------ | ---------------------------------------------------------------------------------------------------- |
+| `index.ts` and glue      | The extension: what MCP adds to each extension point (`tools.ts`, `composer.ts`, `settings.ts`, ...) |
+| `stores/` (`mcpStore`)   | MCP host role: multi-server lifecycle, tool routing, server icons; composes `health`, `resources`    |
+| `client.ts`              | The MCP client (`@ggml-org/llama-mcp`) set up for llama-server: CORS proxy, API key, base path       |
+| `oauth/flow.svelte.ts`   | Signing in from a server card: the popup, the callback, sign-out, and its state as runes             |
+| `components/`            | Server cards and forms, resource browser, dialogs, the prompt picker and the chat renderers          |
+| `types.ts`, `enums.ts`   | The extension's own types and enums: health checks, resources as the UI holds them, prompts          |
+| `constants/`, `utils.ts` | Transport labels, recommended servers, resource display, server labels and log levels                |
+
+A server that answers 401 and publishes an OAuth authorization server shows **Sign in** on its card: the browser registers the app with it (dynamic client registration, or the client ID of an app the user registered there by hand), opens the authorization page in a popup, and keeps the tokens per server in localStorage, apart from the settings, so a settings export never carries them. An Authorization header set on the server wins over a sign-in. With **Use llama-server proxy** on, the discovery, registration and token requests go through the proxy too.
+
+The core keeps only what it uses itself: the server settings shape and `parseMcpServerSettings`, the client defaults and CORS proxy constants, settings keys and the stored message formats. Tool types the core runs every tool through (`OpenAIToolDefinition`, `ToolExecutionResult`) are in `types/tools.d.ts`. The protocol's own types, enums and helpers (transport from a URL, icon choice, resource content, token revocation, reconnect backoff) come from `@ggml-org/llama-mcp`, never through the app.
+
+MCP servers come two ways. A remote server (Streamable HTTP, SSE or WebSocket) is one the browser connects to by URL, added in Settings under Manage MCP servers. A local server that runs as a command (stdio) is one llama-server starts from `--mcp-servers-config`, since a page cannot start a process: llama-server lists its tools in `/tools` with the type `mcp` and the server's name in `mcp_server`, and runs them on `POST /tools`. The MCP extension takes those tools over from the core's server tools (`serverToolType` on its tool provider, see `llama-server.ts`), so both kinds show up the same way, one group per server, in the MCP servers list and in the tools menu. In a chat-only build, which has no MCP extension, the core lists them as server tools.
+
 ### Cross-origin isolation
 
-llama-server serves the UI with `Cross-Origin-Embedder-Policy: require-corp` and `Cross-Origin-Opener-Policy: same-origin`, so every cross-origin asset needs the other origin's consent. Hugging Face Hub avatars and metadata are requested in CORS mode, which the Hub allows. MCP server icons and search-result favicons go through llama-server's `/cors-proxy` when it runs with `--ui-mcp-proxy`, and fall back to a bundled icon otherwise.
+llama-server serves the UI with `Cross-Origin-Embedder-Policy: credentialless` and `Cross-Origin-Opener-Policy: same-origin`. Under `credentialless`, a cross-origin image loads without the other origin's consent, as long as it is requested without credentials, so MCP server icons and search-result favicons load straight from their host, and an icon that fails falls back to a bundled one. Hugging Face Hub avatars and metadata are requested in CORS mode, which the Hub allows.
 
 ## Build and embedding
 
