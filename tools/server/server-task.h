@@ -209,6 +209,7 @@ struct server_task {
     struct decision {
         std::vector<llama_token> labels;       // logits of these tokens, at the last prompt token
         std::vector<int32_t>     label_groups; // if set, number of labels per output, the output is their max
+        std::vector<int32_t>     label_pos;    // if set, prompt position of each output, else the last token
         std::vector<int32_t>     markers;      // embeddings[column] at these prompt positions
         int32_t                  column = 0;
         // if set, embeddings is [q | k], and the output is instead the scaled dot product of q[pointer] and k[marker]
@@ -225,18 +226,21 @@ struct server_task {
             for (const int32_t marker : markers) {
                 pos = pos < 0 ? marker : std::min(pos, marker);
             }
-            for (size_t i = 0; i < order.size(); i++) {
-                if (order[i] != 0) {
+            for (size_t i = 0; i < span.size(); i++) {
+                if (span[i] != 0) {
                     return pos < 0 ? (int32_t) i : std::min(pos, (int32_t) i);
                 }
             }
             return pos;
         }
 
-        // for a joint head: one value per prompt token, see llama_batch_ext_set_decision_order()
-        // the scores are the first n_scores rows of the embeddings
-        std::vector<int32_t> order;
-        int32_t              n_scores = 0;
+        // joint head: span id of each prompt token, see llama_batch_ext_set_pool_span()
+        std::vector<int32_t> span;
+        // llama_pool_span_type of span k at index k - 1
+        std::vector<int32_t> span_types;
+
+        // one value per prompt token, see llama_batch_ext_set_attn_scope()
+        std::vector<int32_t> attn_scope;
     };
     decision decision;
 
@@ -260,7 +264,7 @@ struct server_task {
             case SERVER_TASK_TYPE_RERANK:
                 return true;
             case SERVER_TASK_TYPE_DECISION:
-                return !decision.markers.empty() || !decision.order.empty() || decision.pooled;
+                return !decision.markers.empty() || !decision.span.empty() || decision.pooled;
             default:
                 return false;
         }

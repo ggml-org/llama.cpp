@@ -8,8 +8,8 @@
 #ifndef CPPHTTPLIB_HTTPLIB_H
 #define CPPHTTPLIB_HTTPLIB_H
 
-#define CPPHTTPLIB_VERSION "0.66.0"
-#define CPPHTTPLIB_VERSION_NUM "0x004200"
+#define CPPHTTPLIB_VERSION "0.69.0"
+#define CPPHTTPLIB_VERSION_NUM "0x004500"
 
 #ifdef _WIN32
 #if defined(_WIN32_WINNT) && _WIN32_WINNT < 0x0A00
@@ -32,6 +32,11 @@
 
 #ifndef CPPHTTPLIB_KEEPALIVE_TIMEOUT_SECOND
 #define CPPHTTPLIB_KEEPALIVE_TIMEOUT_SECOND 5
+#endif
+
+// Whether a Server starts with set_keep_alive_parking(true).
+#ifndef CPPHTTPLIB_KEEPALIVE_PARKING
+#define CPPHTTPLIB_KEEPALIVE_PARKING false
 #endif
 
 #ifndef CPPHTTPLIB_KEEPALIVE_TIMEOUT_CHECK_INTERVAL_USECOND
@@ -291,6 +296,13 @@ static_assert(CPPHTTPLIB_MAX_LINE_LENGTH > 0,
 #define CPPHTTPLIB_WEBSOCKET_MAX_MISSED_PONGS 0
 #endif
 
+// A WebSocket connection carries small messages each way, which Nagle's
+// algorithm would hold back for the peer's delayed ACK (tens of milliseconds
+// on Linux), so it sets TCP_NODELAY unless this is false.
+#ifndef CPPHTTPLIB_WEBSOCKET_TCP_NODELAY
+#define CPPHTTPLIB_WEBSOCKET_TCP_NODELAY true
+#endif
+
 /*
  * Headers
  */
@@ -367,6 +379,8 @@ using socklen_t = int;
 #ifdef __linux__
 #include <resolv.h>
 #undef _res // Undefine _res macro to avoid conflicts with user code (#2278)
+#include <sys/epoll.h>
+#include <sys/eventfd.h>
 #endif
 #include <csignal>
 #include <netinet/tcp.h>
@@ -384,6 +398,11 @@ using socket_t = int;
 
 #if defined(__APPLE__)
 #include <TargetConditionals.h>
+#endif
+
+#if defined(__APPLE__) || defined(__FreeBSD__)
+#define CPPHTTPLIB_KQUEUE_POLLER
+#include <sys/event.h>
 #endif
 
 #include <algorithm>
@@ -544,6 +563,13 @@ using socket_t = int;
 #endif
 #if MBEDTLS_VERSION_MAJOR >= 3
 #define CPPHTTPLIB_MBEDTLS_V3
+#endif
+
+// SSLServer (and SSLClients on several threads) use Mbed TLS concurrently.
+#if !defined(MBEDTLS_THREADING_C) &&                                           \
+    !defined(CPPHTTPLIB_MBEDTLS_SINGLE_THREADED)
+#error                                                                         \
+    "Mbed TLS must be built with MBEDTLS_THREADING_C. Define CPPHTTPLIB_MBEDTLS_SINGLE_THREADED if it is only ever used from one thread."
 #endif
 
 #endif // CPPHTTPLIB_MBEDTLS_SUPPORT
@@ -906,8 +932,9 @@ inline bool parse_url(const std::string &url, UrlComponents &uc) {
   size_t pos = 0;
 
   auto sep = url.find("://");
-  if (sep != std::string::npos) {
-    uc.scheme = url.substr(0, sep);
+  if (sep < url.find_first_of("/?#")) {
+    // Schemes are case-insensitive (RFC 3986 3.1)
+    uc.scheme = case_ignore::to_lower(url.substr(0, sep));
 
     // Scheme must be [a-z]+ only
     if (uc.scheme.empty()) { return false; }
@@ -1344,7 +1371,7 @@ public:
   size_type erase(const std::string &key) {
     auto before = entries_.size();
     entries_.erase(std::remove_if(entries_.begin(), entries_.end(),
-                                  [&](const value_type &entry) {
+                                  [key](const value_type &entry) {
                                     return keys_equal(entry.first, key);
                                   }),
                    entries_.end());
@@ -2278,6 +2305,8 @@ public:
 
   using StartHandler = std::function<void()>;
 
+  using AcceptHandler = std::function<bool(socket_t sock)>;
+
   using WebSocketHandler =
       std::function<void(const Request &, ws::WebSocket &)>;
   using SubProtocolSelector =
@@ -2343,6 +2372,8 @@ public:
 
   Server &set_start_handler(StartHandler handler);
 
+  Server &set_accept_handler(AcceptHandler handler);
+
   Server &set_logger(Logger logger);
   Server &set_pre_compression_logger(Logger logger);
   Server &set_error_logger(ErrorLogger error_logger);
@@ -2376,6 +2407,10 @@ public:
   template <class Rep, class Period>
   Server &set_idle_interval(const std::chrono::duration<Rep, Period> &duration);
 
+  // Keeps idle keep-alive connections in an event loop instead of a worker
+  // thread each. Call it before listen(). See README for what changes.
+  Server &set_keep_alive_parking(bool on);
+
   Server &set_payload_max_length(size_t length);
 
   Server &set_compress(bool on);
@@ -2390,6 +2425,8 @@ public:
       const std::chrono::duration<Rep, Period> &duration);
 
   Server &set_websocket_max_missed_pongs(int count);
+
+  Server &set_websocket_max_message_length(size_t length);
 
   bool bind_to_port(const std::string &host, int port, int socket_flags = 0);
   int bind_to_any_port(const std::string &host, int socket_flags = 0);
@@ -2412,8 +2449,9 @@ protected:
                        const std::function<void(Request &)> &setup_request,
                        bool *websocket_upgraded = nullptr);
 
-  // Runs the per-connection serving loop and stops an exception thrown by a
-  // user callback from escaping the worker thread.
+  // Runs a user callback, or the per-connection serving loop that calls user
+  // callbacks, and stops an exception thrown by one from escaping the
+  // server's threads.
   //
   // process_request() wraps only routing() and the hooks before a WebSocket
   // upgrade in a try/catch. Content providers, the post-routing, error,
@@ -2443,6 +2481,15 @@ protected:
   }
 
   std::atomic<socket_t> svr_sock_{INVALID_SOCKET};
+  // stop() takes the listening socket away; listen() then waits for handlers
+  bool is_stopping() const { return svr_sock_ == INVALID_SOCKET; }
+
+  // See set_keep_alive_parking(). Defined in the implementation part.
+  struct KeepAliveConnection;
+  struct ParkingState;
+  std::unique_ptr<ParkingState> parking_;
+  bool keep_alive_parking_ = false;
+  bool idle_interval_set_ = false;
 
   std::vector<std::string> trusted_proxies_;
 
@@ -2464,6 +2511,8 @@ protected:
   time_t websocket_ping_interval_sec_ =
       CPPHTTPLIB_WEBSOCKET_PING_INTERVAL_SECOND;
   int websocket_max_missed_pongs_ = CPPHTTPLIB_WEBSOCKET_MAX_MISSED_PONGS;
+  size_t websocket_max_message_length_ =
+      CPPHTTPLIB_WEBSOCKET_MAX_PAYLOAD_LENGTH;
 
 private:
   using Handlers =
@@ -2503,6 +2552,12 @@ private:
                                 SocketOptions socket_options) const;
   int bind_internal(const std::string &host, int port, int socket_flags);
   bool listen_internal();
+  bool accept_loop(TaskQueue &task_queue);
+  bool parking_loop(TaskQueue &task_queue);
+  bool admit_accepted_socket(socket_t sock) const;
+  struct PlainConnection;
+  void resume_connection(std::shared_ptr<KeepAliveConnection> conn);
+  bool abandon_listen_socket();
 
   bool routing(Request &req, Response &res, Stream &strm,
                bool skip_pre_routing);
@@ -2550,6 +2605,9 @@ private:
                          ContentReceiver multipart_receiver) const;
 
   virtual bool process_and_close_socket(socket_t sock);
+  // The connection that parking_loop() keeps for a socket it has accepted.
+  virtual std::shared_ptr<KeepAliveConnection>
+  new_keep_alive_connection(socket_t sock);
 
   void output_log(const Request &req, const Response &res) const;
   void output_pre_compression_log(const Request &req,
@@ -2601,6 +2659,7 @@ private:
   HandlerWithResponse pre_request_handler_;
   Expect100ContinueHandler expect_100_continue_handler_;
   StartHandler start_handler_;
+  AcceptHandler accept_handler_;
 
   mutable std::mutex logger_mutex_;
   Logger logger_;
@@ -3023,17 +3082,24 @@ protected:
   //   shutdown_socket
   //   close_socket
   //   disconnect
-  // should ONLY be called when socket_mutex_ is locked, and only when
-  // no other thread is using the socket.
+  // should ONLY be called on socket_ with socket_mutex_ locked, or on a
+  // connection being opened, and only when no other thread is using it.
   virtual void shutdown_ssl(Socket &socket, bool shutdown_gracefully);
   void shutdown_socket(Socket &socket) const;
   void close_socket(Socket &socket);
   void disconnect(bool gracefully);
 
   // Under socket_mutex_: whether the connection kept alive can take another
-  // request. One the peer has closed, or one set up under TLS settings changed
-  // since, is closed instead.
+  // request. One with anything to read, or one set up under TLS settings
+  // changed since, is closed instead.
   bool socket_reusable();
+
+  // Makes socket_ ready for a request, with socket_mutex_ held by guard. A new
+  // connection is opened without the lock, so that stop() can end it.
+  bool
+  prepare_socket(std::unique_lock<std::mutex> &guard,
+                 std::chrono::time_point<std::chrono::steady_clock> start_time,
+                 Response &res, bool &success, Error &error);
 
   // TLS settings apply as a connection is set up, so a change makes the
   // connection kept alive unfit for the next request.
@@ -3060,16 +3126,21 @@ protected:
   // How many send() calls are running on this client, guarded by
   // request_mutex_
   size_t send_depth_ = 0;
+  // Also guarded by request_mutex_
+  size_t socket_tls_settings_version_ = 0;
 
   // These are all protected under socket_mutex
   size_t socket_requests_in_flight_ = 0;
   std::thread::id socket_requests_are_from_thread_ = std::thread::id();
   bool socket_should_be_closed_when_request_is_done_ = false;
-  size_t socket_tls_settings_version_ = 0;
 
-  // Set by stop() while a request is in flight. The request's reads poll it,
-  // because shutting the socket down does not wake a read on Windows.
+  // Set by stop(), cleared as a send() or an open_stream() starts. Its waits
+  // poll it: shutdown() does not reach a connection being opened, nor wake a
+  // read on Windows.
   std::atomic<bool> stop_requested_{false};
+  std::function<bool()> stop_interrupt() const {
+    return [this] { return stop_requested_.load(); };
+  }
 
   std::atomic<size_t> tls_settings_version_{0};
 
@@ -3498,6 +3569,12 @@ public:
 
 private:
   bool process_and_close_socket(socket_t sock) override;
+  std::shared_ptr<KeepAliveConnection>
+  new_keep_alive_connection(socket_t sock) override;
+  struct TlsConnection;
+  // Creates a session and runs the handshake. Null on failure, which sets
+  // last_ssl_error_.
+  tls::session_t start_session(socket_t sock);
 
   tls::ctx_t ctx_ = nullptr;
   // update_certs_pem() replaces the certificates and CAs that handshakes read
@@ -3866,15 +3943,14 @@ bool process_client_socket(
     std::chrono::time_point<std::chrono::steady_clock> start_time,
     std::function<bool(Stream &)> callback);
 
-socket_t create_client_socket(const std::string &host, const std::string &ip,
-                              int port, int address_family, bool tcp_nodelay,
-                              bool ipv6_v6only, SocketOptions socket_options,
-                              time_t connection_timeout_sec,
-                              time_t connection_timeout_usec,
-                              time_t read_timeout_sec, time_t read_timeout_usec,
-                              time_t write_timeout_sec,
-                              time_t write_timeout_usec,
-                              const std::string &intf, Error &error);
+socket_t create_client_socket(
+    const std::string &host, const std::string &ip, int port,
+    int address_family, bool tcp_nodelay, bool ipv6_v6only,
+    SocketOptions socket_options, time_t connection_timeout_sec,
+    time_t connection_timeout_usec, time_t read_timeout_sec,
+    time_t read_timeout_usec, time_t write_timeout_sec,
+    time_t write_timeout_usec, const std::string &intf, Error &error,
+    const std::function<bool()> &interrupted = nullptr);
 
 const char *get_header_value(const Headers &headers, const std::string &key,
                              const char *def, size_t id);
@@ -3908,6 +3984,126 @@ EncodingType encoding_type(const Request &req, const Response &res,
                            const std::string &content_type);
 
 EncodingType encoding_type(const Request &req, const Response &res);
+
+// Creates a connected pair of stream sockets that child processes do not
+// inherit. Windows has no socketpair(), so it is emulated there.
+bool create_socket_pair(socket_t sv[2]);
+
+// Ends a Poller's wait() from another thread. The poller watches fd() for
+// readability, level-triggered, and calls drain() when it is reported.
+class PollerWaker {
+public:
+  ~PollerWaker();
+
+  // An eventfd on Linux, a socket pair elsewhere.
+  bool open();
+  socket_t fd() const { return fd_; }
+  // An address inside the poller, which no caller's token can be.
+  uintptr_t token() const { return reinterpret_cast<uintptr_t>(this); }
+
+  // From any thread. While one is pending, later calls make no syscall.
+  void wake() noexcept;
+
+  void drain() noexcept;
+
+private:
+  socket_t fd_ = INVALID_SOCKET;
+  socket_t pair_fd_ = INVALID_SOCKET; // the end wake() writes; none on Linux
+  std::atomic<bool> pending_{false};
+};
+
+// One-shot readiness notification for a reactor:
+//  - A delivered event disarms the descriptor; arm() it again to wait again.
+//  - A hang-up or an error counts as readable.
+//  - Only an unarmed descriptor may be armed, and an armed one must be
+//    disarmed before it is closed.
+//  - wake() may be called from any thread; the rest belongs to one thread.
+class Poller {
+public:
+  using Token = uintptr_t;
+
+  virtual ~Poller() = default;
+
+  virtual bool arm(socket_t fd, Token token) = 0;
+  virtual void disarm(socket_t fd) = 0;
+
+  // Fills `ready` in no particular order and returns whether wake() was
+  // called. A negative timeout waits until either happens.
+  virtual bool wait(int timeout_ms, std::vector<Token> &ready) = 0;
+
+  virtual void wake() noexcept = 0;
+};
+
+// poll() on POSIX, WSAPoll() on Windows. Works everywhere.
+class PollPoller final : public Poller {
+public:
+  // nullptr when the descriptors cannot be created.
+  static std::unique_ptr<Poller> create();
+
+  bool arm(socket_t fd, Token token) override;
+  void disarm(socket_t fd) override;
+  bool wait(int timeout_ms, std::vector<Token> &ready) override;
+  void wake() noexcept override { waker_.wake(); }
+
+private:
+  PollPoller() = default;
+  void remove_at(size_t index);
+
+  PollerWaker waker_;
+
+  // fds_[0] is the waker's, which is always armed; tokens_[i] belongs to
+  // fds_[i].
+  std::vector<struct pollfd> fds_;
+  std::vector<Token> tokens_;
+  std::unordered_map<socket_t, size_t> index_;
+};
+
+#ifdef __linux__
+// epoll with EPOLLONESHOT. Waits in O(ready) instead of O(armed).
+class EpollPoller final : public Poller {
+public:
+  // nullptr when the descriptors cannot be created.
+  static std::unique_ptr<Poller> create();
+  ~EpollPoller() override;
+
+  bool arm(socket_t fd, Token token) override;
+  void disarm(socket_t fd) override;
+  bool wait(int timeout_ms, std::vector<Token> &ready) override;
+  void wake() noexcept override { waker_.wake(); }
+
+private:
+  EpollPoller() = default;
+
+  int epfd_ = -1;
+  PollerWaker waker_; // always armed
+  std::vector<struct epoll_event> events_;
+};
+#endif
+
+#ifdef CPPHTTPLIB_KQUEUE_POLLER
+// kqueue with EV_ONESHOT. Waits in O(ready) instead of O(armed).
+class KqueuePoller final : public Poller {
+public:
+  // nullptr when the descriptors cannot be created.
+  static std::unique_ptr<Poller> create();
+  ~KqueuePoller() override;
+
+  bool arm(socket_t fd, Token token) override;
+  void disarm(socket_t fd) override;
+  bool wait(int timeout_ms, std::vector<Token> &ready) override;
+  void wake() noexcept override { waker_.wake(); }
+
+private:
+  KqueuePoller() = default;
+
+  int kq_ = -1;
+  PollerWaker waker_; // always armed
+  std::vector<struct kevent> events_;
+};
+#endif
+
+// The best poller for this platform, or nullptr when it cannot be created.
+std::unique_ptr<Poller> make_poller();
 
 class BufferStream final : public Stream {
 public:
@@ -4542,8 +4738,6 @@ public:
   void stop();
 
 private:
-  bool parse_sse_line(const std::string &line, SSEMessage &msg, int &retry_ms,
-                      bool &has_data, bool &has_id);
   void run_event_loop();
   void dispatch_event(const SSEMessage &msg);
   bool should_reconnect(int count) const;
@@ -4577,6 +4771,40 @@ private:
 };
 
 } // namespace sse
+
+namespace detail {
+
+// Interprets an event stream fed in chunks of any size
+class SSEParser {
+public:
+  using EventHandler = std::function<void(const sse::SSEMessage &msg)>;
+  using IdHandler = std::function<void(const std::string &id)>;
+  using RetryHandler = std::function<void(int retry_ms)>;
+
+  SSEParser(EventHandler on_event, IdHandler on_id, RetryHandler on_retry,
+            size_t max_event_length = CPPHTTPLIB_SSE_MAX_EVENT_LENGTH);
+
+  // Returns false once the line and the event still waiting for their end
+  // exceed max_event_length. 0 means no limit.
+  bool parse(const char *buf, size_t n);
+
+private:
+  void parse_line(const std::string &line);
+
+  EventHandler on_event_;
+  IdHandler on_id_;
+  RetryHandler on_retry_;
+  size_t max_event_length_;
+
+  std::string buffer_;
+  sse::SSEMessage msg_;
+  bool has_data_ = false;
+  bool has_id_ = false;
+  bool first_line_ = true;
+  bool after_cr_ = false;
+};
+
+} // namespace detail
 
 namespace ws {
 
@@ -4656,6 +4884,51 @@ private:
 #endif
 };
 
+namespace impl {
+
+bool is_valid_utf8(const std::string &s);
+
+// A frame, a failure (the connection cannot be read on), a timeout with the
+// stream still usable, or a frame the peer should not have sent: one that
+// breaks the protocol, or one longer than the limit.
+enum class FrameRead { Ok, Fail, Timeout, ProtocolError, TooBig };
+
+// The settings a Server or WebSocketClient gives each WebSocket it creates
+struct Options {
+  time_t ping_interval_sec = CPPHTTPLIB_WEBSOCKET_PING_INTERVAL_SECOND;
+  int max_missed_pongs = CPPHTTPLIB_WEBSOCKET_MAX_MISSED_PONGS;
+  size_t max_message_length = CPPHTTPLIB_WEBSOCKET_MAX_PAYLOAD_LENGTH;
+};
+
+// A frame read in as many calls as it takes. A timeout leaves what was read
+// so far in place, and the next read() goes on from there, so the stream is
+// usable after a timeout wherever in a frame it lands.
+class FrameReader {
+public:
+  FrameRead read(Stream &strm, Opcode &opcode, std::string &payload, bool &fin,
+                 bool expect_masked, size_t max_len);
+  // Whether part of a frame has been read and the rest is still to come
+  bool begun() const { return have_ > 0; }
+
+private:
+  void reset();
+
+  uint8_t head_[14] = {0}; // FIN + opcode, MASK + length, its extension, key
+  size_t have_ = 0;        // bytes of the header read so far
+  size_t need_ = 2;        // bytes of the header, once the second is read
+  bool sized_ = false;     // the header is whole and its length checked
+  size_t len_ = 0;         // the payload's length, once sized_
+  std::string payload_;
+};
+
+// A whole frame read in one go: a timeout before any of it came is reported,
+// and one that cuts it short is a failure.
+FrameRead read_websocket_frame(Stream &strm, Opcode &opcode,
+                               std::string &payload, bool &fin,
+                               bool expect_masked, size_t max_len);
+
+} // namespace impl
+
 class WebSocket {
 public:
   WebSocket(const WebSocket &) = delete;
@@ -4670,9 +4943,18 @@ public:
   const Request &request() const;
   bool is_open() const;
 
+  // Why the connection ended, once read() has returned Fail (RFC 6455 7.1.5,
+  // 7.1.6): the code and reason of the peer's Close, NoStatus when it had no
+  // code, ProtocolError when it was malformed, and Abnormal when none came.
+  // After a close() of our own, the peer's reply is what is reported.
+  CloseStatus close_status() const;
+  std::string close_reason() const;
+
   // Bound how long read() waits before returning Timeout. 0 waits forever.
   // A server handler owns its connection's timeout this way; a client sets it
   // through WebSocketClient. Safe to call while another thread is in read().
+  // It lands anywhere, inside a message too: what was read of it is kept,
+  // and the next read() goes on from there.
   //
   // Only a timeout set here is reported as Timeout. The compile-time default
   // (CPPHTTPLIB_WEBSOCKET_SERVER_READ_TIMEOUT_SECOND) is a backstop rather
@@ -4686,28 +4968,38 @@ private:
   friend class httplib::Server;
   friend class httplib::ws::WebSocketClient;
 
-  WebSocket(
-      Stream &strm, const Request &req, bool is_server,
-      time_t ping_interval_sec = CPPHTTPLIB_WEBSOCKET_PING_INTERVAL_SECOND,
-      int max_missed_pongs = CPPHTTPLIB_WEBSOCKET_MAX_MISSED_PONGS)
+  WebSocket(Stream &strm, const Request &req, bool is_server,
+            const impl::Options &options,
+            std::function<bool()> server_stopping = nullptr)
       : strm_(strm), req_(req), is_server_(is_server),
-        ping_interval_sec_(ping_interval_sec),
-        max_missed_pongs_(max_missed_pongs) {
+        ping_interval_sec_(options.ping_interval_sec),
+        max_missed_pongs_(options.max_missed_pongs),
+        max_message_length_(options.max_message_length),
+        server_stopping_(std::move(server_stopping)) {
+    interrupt_reads();
     start_heartbeat();
   }
 
-  WebSocket(
-      std::unique_ptr<Stream> &&owned_strm, const Request &req, bool is_server,
-      time_t ping_interval_sec = CPPHTTPLIB_WEBSOCKET_PING_INTERVAL_SECOND,
-      int max_missed_pongs = CPPHTTPLIB_WEBSOCKET_MAX_MISSED_PONGS)
+  WebSocket(std::unique_ptr<Stream> &&owned_strm, const Request &req,
+            bool is_server, const impl::Options &options,
+            std::function<bool()> server_stopping = nullptr)
       : strm_(*owned_strm), owned_strm_(std::move(owned_strm)), req_(req),
-        is_server_(is_server), ping_interval_sec_(ping_interval_sec),
-        max_missed_pongs_(max_missed_pongs) {
+        is_server_(is_server), ping_interval_sec_(options.ping_interval_sec),
+        max_missed_pongs_(options.max_missed_pongs),
+        max_message_length_(options.max_message_length),
+        server_stopping_(std::move(server_stopping)) {
+    interrupt_reads();
     start_heartbeat();
   }
 
+  void interrupt_reads();
+  bool server_stopping() const {
+    return server_stopping_ && server_stopping_();
+  }
   void start_heartbeat();
   bool send_frame(Opcode op, const char *data, size_t len, bool fin = true);
+  bool send_close(const std::string &payload);
+  void set_close_status(const std::string &payload);
 
   Stream &strm_;
   std::unique_ptr<Stream> owned_strm_;
@@ -4715,20 +5007,34 @@ private:
   bool is_server_;
   time_t ping_interval_sec_;
   int max_missed_pongs_;
+  // The largest frame or message read() accepts; 0 means no limit
+  size_t max_message_length_;
   int unacked_pings_ = 0;
   std::atomic<bool> closed_{false};
   // Set when the peer stopped answering pings, to end a read() waiting on it
   std::atomic<bool> pong_timed_out_{false};
+  // A server connection's view of Server::stop(), which ends its read() too
+  std::function<bool()> server_stopping_;
   // Set once the caller has bounded read() through set_read_timeout(). Until
   // then the timeout in effect is the compile-time default, and elapsing it
   // is a failure that closes the connection, not a Timeout.
   std::atomic<bool> read_timeout_set_{false};
   std::mutex write_mutex_;
   // Owned by whichever thread is parsing frames off strm_. Only one thread
-  // may do so: read_websocket_frame() reads a payload until it has the whole
-  // declared length, so a second parser stealing bytes silently corrupts the
-  // message the first one is assembling.
+  // may do so: a frame is read until it has the whole declared length,
+  // across several read() calls when a timeout lands inside it (frames_
+  // below), so a second parser stealing bytes silently corrupts the message
+  // the first one is assembling.
   std::mutex read_mutex_;
+  // What read() has of the frame and the message it has not finished, kept
+  // across a timeout. Guarded by read_mutex_.
+  impl::FrameReader frames_;
+  std::string message_;
+  ReadResult message_kind_ = Fail; // Text or Binary while one is assembled
+  // The peer's Close, set once under read_mutex_. close_reason_ is written
+  // before close_status_ leaves Abnormal and is not changed after.
+  std::atomic<CloseStatus> close_status_{CloseStatus::Abnormal};
+  std::string close_reason_;
   std::thread ping_thread_;
   std::mutex ping_mutex_;
   std::condition_variable ping_cv_;
@@ -4752,6 +5058,8 @@ public:
   void close(CloseStatus status = CloseStatus::Normal,
              const std::string &reason = "");
   bool is_open() const;
+  CloseStatus close_status() const;
+  std::string close_reason() const;
   const std::string &subprotocol() const;
   void set_read_timeout(time_t sec, time_t usec = 0);
   template <class Rep, class Period>
@@ -4763,6 +5071,7 @@ public:
 
   void set_websocket_ping_interval(time_t sec);
   void set_websocket_max_missed_pongs(int count);
+  void set_websocket_max_message_length(size_t length);
   void set_tcp_nodelay(bool on);
   void set_address_family(int family);
   void set_ipv6_v6only(bool on);
@@ -4813,6 +5122,9 @@ public:
       std::function<SSLVerifierResponse(tls::session_t)> verifier);
   void set_proxy_digest_auth(const std::string &username,
                              const std::string &password);
+#ifdef CPPHTTPLIB_WINDOWS_AUTOMATIC_ROOT_CERTIFICATES_UPDATE
+  void enable_windows_certificate_verification(bool enabled);
+#endif
 #endif
 
 private:
@@ -4842,8 +5154,10 @@ private:
   time_t websocket_ping_interval_sec_ =
       CPPHTTPLIB_WEBSOCKET_PING_INTERVAL_SECOND;
   int websocket_max_missed_pongs_ = CPPHTTPLIB_WEBSOCKET_MAX_MISSED_PONGS;
+  size_t websocket_max_message_length_ =
+      CPPHTTPLIB_WEBSOCKET_MAX_PAYLOAD_LENGTH;
   int address_family_ = AF_UNSPEC;
-  bool tcp_nodelay_ = CPPHTTPLIB_TCP_NODELAY;
+  bool tcp_nodelay_ = CPPHTTPLIB_WEBSOCKET_TCP_NODELAY;
   bool ipv6_v6only_ = CPPHTTPLIB_IPV6_V6ONLY;
   SocketOptions socket_options_ = nullptr;
   time_t connection_timeout_sec_ = CPPHTTPLIB_CONNECTION_TIMEOUT_SECOND;
@@ -4885,6 +5199,10 @@ private:
   std::function<SSLVerifierResponse(tls::session_t)> session_verifier_;
   std::string proxy_digest_auth_username_;
   std::string proxy_digest_auth_password_;
+#ifdef CPPHTTPLIB_WINDOWS_AUTOMATIC_ROOT_CERTIFICATES_UPDATE
+  bool enable_windows_cert_verification_ = true;
+  bool server_certificate_verifier_set_ = false;
+#endif
 #endif
 };
 
@@ -4917,22 +5235,14 @@ inline void WebSocketClient::set_connection_timeout(
   });
 }
 
-namespace impl {
-
-bool is_valid_utf8(const std::string &s);
-
-// Three states, because a failure that consumed bytes and one that consumed
-// none are not the same thing: the first has left the stream in the middle of
-// a frame and the connection cannot be reused, the second can just be retried.
-enum class FrameRead { Ok, Fail, Timeout };
-
-FrameRead read_websocket_frame(Stream &strm, Opcode &opcode,
-                               std::string &payload, bool &fin,
-                               bool expect_masked, size_t max_len);
-
-} // namespace impl
-
 } // namespace ws
+
+namespace detail {
+
+bool write_websocket_frame(Stream &strm, ws::Opcode opcode, const char *data,
+                           size_t len, bool fin, bool mask);
+
+} // namespace detail
 
 
 } // namespace httplib

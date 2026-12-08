@@ -16,20 +16,14 @@ typedef std::map<std::string, Output<Node>> TensorMap;
 
 class NodeContext : public frontend::NodeContext {
 public:
-    NodeContext(const std::shared_ptr<GgmlDecoder> & decoder,
-                std::shared_ptr<TensorMap> & tensor_map,
-                int node_idx,
-                TranslateSession * translate_session = nullptr) :
+    NodeContext(const std::shared_ptr<GgmlDecoder> & decoder, std::shared_ptr<TensorMap> & tensor_map, int node_idx) :
         ov::frontend::NodeContext(decoder->get_op_type(node_idx)),
         m_decoder(decoder),
         m_tensor_map(tensor_map),
-        m_node_idx(node_idx),
-        m_translate_session(translate_session) {
+        m_node_idx(node_idx) {
         m_input_names = decoder->get_input_names(m_node_idx);
         m_output_names = decoder->get_output_names(m_node_idx);
     }
-
-    TranslateSession * get_translate_session() const { return m_translate_session; }
 
     const std::vector<std::string> & get_input_names() const { return m_input_names; }
 
@@ -52,6 +46,7 @@ public:
     std::string get_output_name() const { return m_output_names[0]; }
 
     PartialShape get_output_shape() const { return m_decoder->get_output_shape(m_node_idx); }
+    std::vector<int64_t> get_vision_reshape_pattern() const { return m_decoder->get_vision_reshape_pattern(m_node_idx); }
 
     int32_t * get_input_op_params(size_t index) const {
         return m_decoder->get_input_op_params(m_node_idx, m_input_names[index]);
@@ -103,9 +98,15 @@ public:
 
     int32_t get_op_dynamic_dim() const { return m_decoder->get_op_dynamic_dim(m_node_idx); }
 
+    int32_t get_view_input_dynamic_dim(size_t index, size_t view_index) const {
+        return m_decoder->get_view_input_dynamic_dim(m_node_idx, m_input_names[index], view_index);
+    }
+
     int32_t * get_output_op_params() const { return m_decoder->get_output_op_params(m_node_idx); }
 
     size_t get_output_op_offset() const { return m_decoder->get_output_op_offset(m_node_idx); }
+
+    std::string get_inplace_op_src() const { return m_decoder->get_inplace_op_src(m_node_idx); }
 
     ov::element::Type get_output_type() const { return m_decoder->get_output_type(m_node_idx); }
 
@@ -124,9 +125,9 @@ public:
                 auto base_it = m_tensor_map->find(base_name);
                 // A multi-output translator can publish a VIEW directly without materializing
                 // its packed parent (GatedDeltaNet attention/state). In that case the VIEW is the
-                // authoritative value. The node comparison retains the existing resolved-VIEW path.
+                // authoritative value. Compare output ports as well as nodes for resolved Split views.
                 if (base_it == m_tensor_map->end() ||
-                    view_it->second.get_node_shared_ptr() != base_it->second.get_node_shared_ptr()) {
+                    view_it->second != base_it->second) {
                     return view_it->second;
                 }
                 return base_it->second;
@@ -162,13 +163,18 @@ public:
 
     bool is_stateful() const { return m_decoder->is_stateful(); }
 
+    bool is_prefill() const { return m_decoder->is_prefill(); }
+
+    int get_static_n_tokens() const { return m_decoder->get_static_n_tokens(); }
+
     int get_ssm_state_size() const { return m_decoder->get_ssm_state_size(); }
+
+    int get_ctx_size() const { return m_decoder->get_ctx_size(); }
 
 private:
     std::shared_ptr<GgmlDecoder> m_decoder;
     std::shared_ptr<TensorMap> & m_tensor_map;
     int m_node_idx;
-    TranslateSession * m_translate_session;
     std::vector<std::string> m_input_names;
     std::vector<std::string> m_output_names;
 };

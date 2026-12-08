@@ -10,6 +10,10 @@
 
 #define MTMD_INTERNAL_HEADER
 
+// zero-pad each row of embd from n_embd_row to n_embd_out values. No-op when equal.
+// e.g. the audio rows of Qwen3-Omni are padded to the deepstack vision width.
+void mtmd_audio_embd_pad_rows(std::vector<float> & embd, size_t n_tokens, size_t n_embd_row, size_t n_embd_out);
+
 struct mtmd_audio_mel {
     int64_t n_len;
     int64_t n_len_org;
@@ -51,6 +55,11 @@ struct mtmd_audio_cache {
                                     bool  use_htk          = false
     );
 };
+
+// FFT of N real samples -> N complex values (interleaved), in holds N floats, out needs 8 * N floats (scratch)
+void mtmd_audio_fft(const mtmd_audio_cache & cache, const float * in, int N, float * out);
+// inverse FFT of N complex values (interleaved), scaled by 1 / N; in holds 2 * N floats, out needs 8 * N floats (scratch)
+void mtmd_audio_ifft(const mtmd_audio_cache & cache, const float * in, int N, float * out);
 
 // compute one log10-mel frame from n_fft windowed samples, cache must be initialized for n_fft
 void mtmd_audio_log_mel_frame(const mtmd_audio_cache & cache, const float * samples, int n_fft, int n_mel, float * out);
@@ -129,6 +138,15 @@ struct mtmd_audio_preprocessor_muse_spark_audio : mtmd_audio_preprocessor {
     bool process(const float * samples, size_t n_samples, std::vector<mtmd_audio_mel> & output, bool shape_only) const override;
 };
 
+// speaker reference (fish_s2, voxcpm2): same as muse spark (raw waveform, whole frames), truncated to max_seconds
+struct mtmd_audio_preprocessor_spk_ref : mtmd_audio_preprocessor_muse_spark_audio {
+    mtmd_audio_preprocessor_spk_ref(const mtmd_model * model, int32_t max_seconds)
+        : mtmd_audio_preprocessor_muse_spark_audio(model), max_seconds(max_seconds) {}
+    bool process(const float * samples, size_t n_samples, std::vector<mtmd_audio_mel> & output, bool shape_only) const override;
+
+    const int32_t max_seconds;
+};
+
 // vibevoice: gain to -25 dBFS RMS, without clipping the peak
 // the RMS is floored at -50 dBFS, so that silence or noise alone is not boosted to full scale
 double mtmd_audio_vibevoice_gain(double sum_sq, int64_t n_samples, double peak);
@@ -194,6 +212,7 @@ struct mtmd_audio_preprocessor_gemma4ua : mtmd_audio_preprocessor {
 
 struct mtmd_audio_preprocessor_qwen3a : mtmd_audio_preprocessor {
     mtmd_audio_preprocessor_qwen3a(const mtmd_model * model) : mtmd_audio_preprocessor(model) {}
+    mtmd_audio_preprocessor_qwen3a(const mtmd_hparams & hparams, ggml_backend_sched_t sched) : mtmd_audio_preprocessor(hparams, sched) {}
     void initialize() override;
     bool process(const float * samples, size_t n_samples, std::vector<mtmd_audio_mel> & output, bool shape_only) const override;
 
