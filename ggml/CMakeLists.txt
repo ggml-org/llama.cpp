@@ -297,6 +297,15 @@ else()
     set(CMAKE_CXX_STANDARD 17)
 endif()
 set(CMAKE_CXX_STANDARD_REQUIRED true)
+# HIP TUs keep C++17: clang 24's HIP cuda_wrappers/new does not compile under C++26
+# ("__device__ function 'operator delete' cannot overload __host__ __device__ function 'operator delete'",
+# twice, for delete and delete[]), and the C++26 choice above reaches the HIP language too. C++ TUs are
+# unaffected. Reproduced with one file: `#include <new>` + new/delete, compiled
+# `clang++ -x hip --offload-arch=<arch> -std=gnu++26` fails, gnu++17/20/23 pass (engine#4017).
+if(GGML_HIP)
+    set(CMAKE_HIP_STANDARD 17)
+    set(CMAKE_HIP_STANDARD_REQUIRED true)
+endif()
 # no C++20 module scanning: no module sources, and some toolchains lack clang-scan-deps
 set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
 
