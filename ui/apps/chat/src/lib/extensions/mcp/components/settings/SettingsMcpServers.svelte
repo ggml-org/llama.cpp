@@ -163,10 +163,8 @@
 			</Empty.Root>
 		</div>
 	{:else}
-		<div
-			class="grid gap-4 {className}"
-			style="grid-template-columns: repeat(auto-fill, minmax(min(25rem, calc(100dvw - 4rem)), 1fr));"
-		>
+		<!-- one column: a card reads as a row of the list, and its details open in the same width -->
+		<div class="grid gap-4 {className}">
 			{#each servers as server (server.id)}
 				{#if isServerPending(server.id, server.enabled)}
 					<McpServerCardSkeleton />
