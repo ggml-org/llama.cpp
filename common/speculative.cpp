@@ -1569,6 +1569,15 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     std::vector<int>                i_last;
     std::vector<std::vector<float>> chain_h;
 
+    // #4036: draft width per cycle instead of always n_max. The length of a draft is a
+    // bet: each extra slot costs one verify position but only pays off when the chain
+    // survives that far, so a steady state below n_max is worth fewer slots. Off unless
+    // HRX_MTP_ADAPT=1, and the width only truncates the draft - the verify path and the
+    // accepted tokens are untouched, so a greedy run emits the same tokens either way.
+    bool                     adapt_width = common_get_env("HRX_MTP_ADAPT") == "1";
+    std::vector<float>       acc_ema;     // per seq: accepted/drafted, < 0 = no history yet
+    std::vector<int32_t>     n_drafted;   // per seq: slots offered by the last draft()
+
     common_speculative_impl_draft_mtp(const common_params_speculative & params, uint32_t n_seq)
         : common_speculative_impl(COMMON_SPECULATIVE_TYPE_DRAFT_MTP, n_seq, params.draft.n_max)
         , params(params.draft)
@@ -1648,6 +1657,13 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         verify_h.assign(n_seq, {});
         verify_h_rows.assign(n_seq, 0);
         verify_pos_first.assign(n_seq, -1);
+
+        acc_ema.assign(n_seq, -1.0f);
+        n_drafted.assign(n_seq, 0);
+
+        if (adapt_width) {
+            LOG_INF("%s: per-cycle draft width on (HRX_MTP_ADAPT=1, ceiling n_max=%d)\n", __func__, this->n_max);
+        }
     }
 
     ~common_speculative_impl_draft_mtp() override {
@@ -1855,6 +1871,14 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             }
         }
 
+        // #4036: a sequence that keeps getting cut short drafts a shorter chain next cycle
+        std::vector<int32_t> n_cycle(n_seq, this->n_max);
+        if (adapt_width) {
+            for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                n_cycle[seq_id] = common_speculative_adaptive_width(acc_ema[seq_id], this->n_max);
+            }
+        }
+
         int i = 0;
 
         while (n_drafting > 0) {
@@ -1935,7 +1959,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     dp.result_q->emplace_back(cur_p->data, cur_p->data + cur_p->size);
                 }
 
-                if (params.n_max <= (int) result.size()) {
+                if (n_cycle[seq_id] <= (int) result.size()) {
                     drafting[seq_id] = false;
                     n_drafting--;
                     continue;
@@ -1978,6 +2002,16 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             llama_set_nextn_layer_offset(ctx_dft, 0); // restore default for non-draft decodes
         }
 
+        if (adapt_width) {
+            for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                // offered slots, from the caller flag: drafting[] is already false for a
+                // sequence that stopped on its width, and that cycle still counts as offered
+                if (dparams[seq_id].drafting) {
+                    n_drafted[seq_id] = (int32_t) dparams[seq_id].result->size();
+                }
+            }
+        }
+
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             auto & dp = dparams[seq_id];
             if (!dp.drafting) {
@@ -2006,6 +2040,11 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         const size_t row_bytes = (size_t) n_embd * sizeof(float);
         std::memcpy(pending_h[seq_id].data(), verify_h[seq_id].data() + (size_t) i_h * n_embd, row_bytes);
         pending_pos[seq_id] = verify_pos_first[seq_id] + i_h;
+
+        if (adapt_width && n_drafted[seq_id] > 0) {
+            const float p = std::min(1.0f, (float) n_accepted / (float) n_drafted[seq_id]);
+            acc_ema[seq_id] = acc_ema[seq_id] < 0.0f ? p : 0.9f * acc_ema[seq_id] + 0.1f * p;
+        }
     }
 
     bool get_state(llama_seq_id seq_id, std::vector<uint8_t> & data) const override {
@@ -2604,6 +2643,21 @@ static uint32_t common_get_enabled_speculative_configs(const std::vector<common_
         result |= (1u << configs[i]);
     }
     return result;
+}
+
+// #4036 step 1: the cheap rule. p is the acceptance rate per drafted slot, so a draft of
+// width w keeps min(w, geometric) slots on average; scaling the ceiling by p lands in the same
+// place at both ends (p -> 1 keeps n_max, p -> 0 drafts one) without a cost model yet.
+// Part 2 replaces this with argmax_w E[emitted | w] / cost[w] over measured per-width costs.
+int32_t common_speculative_adaptive_width(float p, int32_t n_max) {
+    if (n_max <= 1) {
+        return std::max(1, n_max);
+    }
+    if (!(p >= 0.0f)) { // also catches NaN
+        return n_max;
+    }
+    const int32_t w = (int32_t) std::lround(std::min(1.0f, p) * n_max);
+    return std::max(1, std::min(w, n_max));
 }
 
 int32_t common_speculative_n_max(const common_params_speculative * spec) {
