@@ -20,6 +20,11 @@
 #include <filesystem>
 #include <fstream>
 #include <cstdio>
+#include <new>
+
+#if defined(__APPLE__)
+#include <sys/mman.h>
+#endif
 
 #if defined(_WIN32) && !defined(_WIN32_WINNT)
 #define _WIN32_WINNT 0x0A00
@@ -1336,6 +1341,21 @@ struct common_no_init_allocator : std::allocator<T> {
     template <typename U> common_no_init_allocator(const common_no_init_allocator<U> &) {}
 
     template <typename U> void construct(U * p) { ::new ((void *) p) U; }
+
+#if defined(__APPLE__)
+    // libmalloc can keep freed pages in the process footprint, munmap returns them at once
+    T * allocate(size_t n) {
+        void * p = mmap(nullptr, n * sizeof(T), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        if (p == MAP_FAILED) {
+            throw std::bad_alloc();
+        }
+        return (T *) p;
+    }
+
+    void deallocate(T * p, size_t n) {
+        munmap(p, n * sizeof(T));
+    }
+#endif
 };
 
 // sequence state data, filled by llama_state_seq_get_data_ext()
