@@ -1,3 +1,4 @@
+import { MARKDOWN_EDITOR_SELECTOR } from './markdown.constants';
 import { STORAGE_APP_NAME } from './storage.constants';
 import { VOICE_WAVEFORM_DEFAULT_LABEL } from '@ggml-org/llama-ui/constants';
 import { VoiceRecordingBarStatus } from '@ggml-org/llama-ui/voice';
@@ -94,7 +95,7 @@ export const VOICE_RELATIVE_PATH_PATTERN = /^\./;
 export const VOICE_GGUF_EXTENSION_PATTERN = /\.gguf$/i;
 
 /** Element of the message box's editor: a tap there edits the live text of a voice message. */
-export const VOICE_EDITOR_SELECTOR = '.cm-editor';
+export const VOICE_EDITOR_SELECTOR = MARKDOWN_EDITOR_SELECTOR;
 
 /** What Settings > Voice says beside its pickers. */
 export const VOICE_SETTINGS_LABEL = {

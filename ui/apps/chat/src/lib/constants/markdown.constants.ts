@@ -1,5 +1,8 @@
 export const IMAGE_NOT_ERROR_BOUND_SELECTOR = 'img:not([data-error-bound])';
 
+/** Root element of a CodeMirror Markdown editor: the message box and the message edit form. */
+export const MARKDOWN_EDITOR_SELECTOR = '.cm-editor';
+
 /** Data attributes for the markdown renderer DOM contract. */
 export const MARKDOWN_DATA_ATTRS = {
 	BLOCK_ID: 'data-block-id',
