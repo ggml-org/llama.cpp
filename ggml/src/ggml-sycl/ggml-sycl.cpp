@@ -5051,6 +5051,10 @@ template <typename F>
 static bool reorder_qw_each_expert(uint8_t * data_device, size_t expert_bytes, int64_t n_expert, F && reorder) {
     for (int64_t e = 0; e < n_expert; ++e) {
         if (!reorder(data_device + e * expert_bytes, expert_bytes)) {
+            // experts before e are reordered and cannot be read as plain blocks
+            if (e > 0) {
+                GGML_ABORT("%s: reorder failed after %lld of %lld experts", __func__, (long long) e, (long long) n_expert);
+            }
             return false;
         }
     }
