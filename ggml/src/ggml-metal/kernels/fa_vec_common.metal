@@ -12,22 +12,155 @@ constant int32_t FC_flash_attn_ext_vec_ns10 [[function_constant(FC_FLASH_ATTN_EX
 constant int32_t FC_flash_attn_ext_vec_ns20 [[function_constant(FC_FLASH_ATTN_EXT_VEC + 21)]];
 constant int32_t FC_flash_attn_ext_vec_nsg  [[function_constant(FC_FLASH_ATTN_EXT_VEC + 22)]];
 constant int32_t FC_flash_attn_ext_vec_nwg  [[function_constant(FC_FLASH_ATTN_EXT_VEC + 23)]];
+constant int32_t FC_flash_attn_ext_vec_type_k [[function_constant(FC_FLASH_ATTN_EXT_VEC + 24)]];
+constant int32_t FC_flash_attn_ext_vec_type_v [[function_constant(FC_FLASH_ATTN_EXT_VEC + 25)]];
 constant bool    FC_flash_attn_ext_vec_has_sparse [[function_constant(FC_FLASH_ATTN_EXT_VEC + 5)]];
 constant bool    FC_flash_attn_ext_vec_has_rows   [[function_constant(FC_FLASH_ATTN_EXT_VEC + 6)]];
 
-template<typename T, typename block_q, void (*deq_t4)(device const block_q *, short, thread T &)>
+struct block_fa_vec_mixed_k { char dummy; };
+struct block_fa_vec_mixed_v { char dummy; };
+
+static inline void fa_vec_dequant_dynamic(int32_t type, device const char * row, short i, thread float4 & reg, threadgroup const half * lut) {
+    switch (type) {
+        case OP_FLASH_ATTN_EXT_TYPE_F32:
+            reg = ((device const float4 *) row)[i];
+            break;
+        case OP_FLASH_ATTN_EXT_TYPE_F16:
+            reg = (float4) ((device const half4 *) row)[i];
+            break;
+#if defined(GGML_METAL_HAS_BF16)
+        case OP_FLASH_ATTN_EXT_TYPE_BF16:
+            reg = (float4) ((device const bfloat4 *) row)[i];
+            break;
+#endif
+        case OP_FLASH_ATTN_EXT_TYPE_F8_E4M3: {
+            device const uint8_t * q = ((device const uint8_t *) row) + 4*i;
+            reg = float4(lut[q[0]], lut[q[1]], lut[q[2]], lut[q[3]]);
+            break;
+        }
+        case OP_FLASH_ATTN_EXT_TYPE_Q4_0:
+            dequantize_q4_0_t4((device const block_q4_0 *) row + i/8, i%8, reg);
+            break;
+        case OP_FLASH_ATTN_EXT_TYPE_Q4_1:
+            dequantize_q4_1_t4((device const block_q4_1 *) row + i/8, i%8, reg);
+            break;
+        case OP_FLASH_ATTN_EXT_TYPE_Q5_0:
+            dequantize_q5_0_t4((device const block_q5_0 *) row + i/8, i%8, reg);
+            break;
+        case OP_FLASH_ATTN_EXT_TYPE_Q5_1:
+            dequantize_q5_1_t4((device const block_q5_1 *) row + i/8, i%8, reg);
+            break;
+        case OP_FLASH_ATTN_EXT_TYPE_Q8_0:
+            dequantize_q8_0_t4((device const block_q8_0 *) row + i/8, i%8, reg);
+            break;
+    }
+}
+
+template<typename T, typename block_q, short nl, void (*deq_t4)(device const block_q *, short, thread T &)>
 struct fa_vec_dequant {
-    static inline void apply(device const block_q * x, short il, thread T & reg, threadgroup const half * lut) {
+    static inline void apply(device const char * row, short i, thread T & reg, threadgroup const half * lut) {
         (void) lut;
-        deq_t4(x, il, reg);
+        deq_t4((device const block_q *) row + i/nl, i%nl, reg);
     }
 };
 
-template<void (*deq_t4)(device const block_f8_e4m3 *, short, thread half4 &)>
-struct fa_vec_dequant<half4, block_f8_e4m3, deq_t4> {
-    static inline void apply(device const block_f8_e4m3 * x, short il, thread half4 & reg, threadgroup const half * lut) {
-        device const uint8_t * q = x->qs + 4*il;
+template<short nl, void (*deq_t4)(device const block_f8_e4m3 *, short, thread half4 &)>
+struct fa_vec_dequant<half4, block_f8_e4m3, nl, deq_t4> {
+    static inline void apply(device const char * row, short i, thread half4 & reg, threadgroup const half * lut) {
+        device const block_f8_e4m3 * x = (device const block_f8_e4m3 *) row + i/nl;
+        device const uint8_t * q = x->qs + 4*(i%nl);
         reg = half4(lut[q[0]], lut[q[1]], lut[q[2]], lut[q[3]]);
+    }
+};
+
+template<short nl, void (*deq_t4)(device const block_fa_vec_mixed_k *, short, thread float4 &)>
+struct fa_vec_dequant<float4, block_fa_vec_mixed_k, nl, deq_t4> {
+    static inline void apply(device const char * row, short i, thread float4 & reg, threadgroup const half * lut) {
+        fa_vec_dequant_dynamic(FC_flash_attn_ext_vec_type_k, row, i, reg, lut);
+    }
+};
+
+template<short nl, void (*deq_t4)(device const block_fa_vec_mixed_v *, short, thread float4 &)>
+struct fa_vec_dequant<float4, block_fa_vec_mixed_v, nl, deq_t4> {
+    static inline void apply(device const char * row, short i, thread float4 & reg, threadgroup const half * lut) {
+        fa_vec_dequant_dynamic(FC_flash_attn_ext_vec_type_v, row, i, reg, lut);
+    }
+};
+
+template<typename block_q, typename elem_t>
+struct fa_vec_needs_f8_lut {
+    static inline bool check() {
+        return is_same<block_q, block_f8_e4m3>::value && is_same<elem_t, half>::value;
+    }
+};
+
+template<typename elem_t>
+struct fa_vec_needs_f8_lut<block_fa_vec_mixed_k, elem_t> {
+    static inline bool check() {
+        return FC_flash_attn_ext_vec_type_k == OP_FLASH_ATTN_EXT_TYPE_F8_E4M3;
+    }
+};
+
+template<typename elem_t>
+struct fa_vec_needs_f8_lut<block_fa_vec_mixed_v, elem_t> {
+    static inline bool check() {
+        return FC_flash_attn_ext_vec_type_v == OP_FLASH_ATTN_EXT_TYPE_F8_E4M3;
+    }
+};
+
+template<typename block_q>
+struct fa_vec_mixed_direct {
+    static inline bool is_direct() { return false; }
+    static inline float4 load(device const char *, int) { return float4(0.0f); }
+};
+
+template<>
+struct fa_vec_mixed_direct<block_fa_vec_mixed_k> {
+    static inline bool is_direct() {
+        return FC_flash_attn_ext_vec_type_k == OP_FLASH_ATTN_EXT_TYPE_F16 ||
+               FC_flash_attn_ext_vec_type_k == OP_FLASH_ATTN_EXT_TYPE_F32
+#if defined(GGML_METAL_HAS_BF16)
+            || FC_flash_attn_ext_vec_type_k == OP_FLASH_ATTN_EXT_TYPE_BF16
+#endif
+        ;
+    }
+    static inline float4 load(device const char * base, int off) {
+        if (FC_flash_attn_ext_vec_type_k == OP_FLASH_ATTN_EXT_TYPE_F16) {
+            return (float4) ((device const half4 *) base)[off];
+        } else if (FC_flash_attn_ext_vec_type_k == OP_FLASH_ATTN_EXT_TYPE_F32) {
+            return ((device const float4 *) base)[off];
+        }
+#if defined(GGML_METAL_HAS_BF16)
+        else {
+            return (float4) ((device const bfloat4 *) base)[off];
+        }
+#endif
+        return float4(0.0f);
+    }
+};
+
+template<>
+struct fa_vec_mixed_direct<block_fa_vec_mixed_v> {
+    static inline bool is_direct() {
+        return FC_flash_attn_ext_vec_type_v == OP_FLASH_ATTN_EXT_TYPE_F16 ||
+               FC_flash_attn_ext_vec_type_v == OP_FLASH_ATTN_EXT_TYPE_F32
+#if defined(GGML_METAL_HAS_BF16)
+            || FC_flash_attn_ext_vec_type_v == OP_FLASH_ATTN_EXT_TYPE_BF16
+#endif
+        ;
+    }
+    static inline float4 load(device const char * base, int off) {
+        if (FC_flash_attn_ext_vec_type_v == OP_FLASH_ATTN_EXT_TYPE_F16) {
+            return (float4) ((device const half4 *) base)[off];
+        } else if (FC_flash_attn_ext_vec_type_v == OP_FLASH_ATTN_EXT_TYPE_F32) {
+            return ((device const float4 *) base)[off];
+        }
+#if defined(GGML_METAL_HAS_BF16)
+        else {
+            return (float4) ((device const bfloat4 *) base)[off];
+        }
+#endif
+        return float4(0.0f);
     }
 };
 
@@ -118,9 +251,9 @@ kernel void kernel_flash_attn_ext_vec(
         ? (threadgroup int *) (shmem_f16 + SMEM) + sgitg*C
         : nullptr;
 
-    constexpr bool use_f8_lut =
-        (is_same<kd4_t, block_f8_e4m3>::value && is_same<k_t, half>::value) ||
-        (is_same<vd4_t, block_f8_e4m3>::value && is_same<v_t, half>::value);
+    const bool use_f8_lut =
+        fa_vec_needs_f8_lut<kd4_t, k_t>::check() ||
+        fa_vec_needs_f8_lut<vd4_t, v_t>::check();
 
     const int SMEM_SPIDX = (FC_flash_attn_ext_vec_has_sparse || FC_flash_attn_ext_vec_has_rows) ? 2*NSG*C : 0;
     threadgroup half * f8_lut = use_f8_lut ? (shmem_f16 + SMEM + SMEM_SPIDX) : nullptr;
@@ -361,14 +494,14 @@ kernel void kernel_flash_attn_ext_vec(
                                     }
                                 }
                             } else {
-                                device const kd4_t * pk = (device const kd4_t *) (k + i11*args.nb11);
+                                device const char * pk = k + i11*args.nb11;
 
                                 k4_t mk;
 
                                 FOR_UNROLL (short ii = 0; ii < DK4/NL; ++ii) {
                                     const short i = ii*NL + tx;
 
-                                    fa_vec_dequant<k4_t, kd4_t, deq_k_t4>::apply(pk + i/nl_k, i%nl_k, mk, f8_lut);
+                                    fa_vec_dequant<k4_t, kd4_t, nl_k, deq_k_t4>::apply(pk, i, mk, f8_lut);
 
                                     FOR_UNROLL (short qq = 0; qq < Q; ++qq) {
                                         mqk[qq][cc] += dot((float4) mk, (float4) sq4[qq*PK4 + i]);
@@ -383,15 +516,24 @@ kernel void kernel_flash_attn_ext_vec(
                                 mqk[qq][cc] += dot((float4) k_elem, (float4) sq4[qq*PK4 + ii*NL + tx]);
                             }
                         }
+                    } else if (fa_vec_mixed_direct<kd4_t>::is_direct()) {
+                        device const char * pk_base = k + ic*args.nb11;
+                        const int off = (cc*NE + ty)*NS10/4 + tx;
+                        FOR_UNROLL (short ii = 0; ii < DK4/NL; ++ii) {
+                            const float4 k_elem = fa_vec_mixed_direct<kd4_t>::load(pk_base, off + ii*NL);
+                            FOR_UNROLL (short qq = 0; qq < Q; ++qq) {
+                                mqk[qq][cc] += dot(k_elem, (float4) sq4[qq*PK4 + ii*NL + tx]);
+                            }
+                        }
                     } else {
-                        device const kd4_t * pk = (device const kd4_t *) (k + ((ic + NE*cc + ty)*args.nb11));
+                        device const char * pk = k + ((ic + NE*cc + ty)*args.nb11);
 
                         k4_t mk;
 
                         FOR_UNROLL (short ii = 0; ii < DK4/NL; ++ii) {
                             const short i = ii*NL + tx;
 
-                            fa_vec_dequant<k4_t, kd4_t, deq_k_t4>::apply(pk + i/nl_k, i%nl_k, mk, f8_lut);
+                            fa_vec_dequant<k4_t, kd4_t, nl_k, deq_k_t4>::apply(pk, i, mk, f8_lut);
 
                             FOR_UNROLL (short qq = 0; qq < Q; ++qq) {
                                 mqk[qq][cc] += dot((float4) mk, (float4) sq4[qq*PK4 + i]);
@@ -508,14 +650,14 @@ kernel void kernel_flash_attn_ext_vec(
                                     }
                                 }
                             } else {
-                                device const vd4_t * pv4 = (device const vd4_t *) (v + i11*args.nb21);
+                                device const char * pv = v + i11*args.nb21;
 
                                 FOR_UNROLL (short ii = 0; ii < DV4/NL; ++ii) {
                                     const short i = ii*NL + tx;
 
                                     v4_t mv;
 
-                                    fa_vec_dequant<v4_t, vd4_t, deq_v_t4>::apply(pv4 + i/nl_v, i%nl_v, mv, f8_lut);
+                                    fa_vec_dequant<v4_t, vd4_t, nl_v, deq_v_t4>::apply(pv, i, mv, f8_lut);
 
                                     FOR_UNROLL (short qq = 0; qq < Q; ++qq) {
                                         lo[qq][ii] += o4_t(float4(mv)*float4(ss[qq*C + cc*NE + ty]));
@@ -537,15 +679,27 @@ kernel void kernel_flash_attn_ext_vec(
                             }
                         }
                     }
+                } else if (fa_vec_mixed_direct<vd4_t>::is_direct()) {
+                    device const char * pv_base = v + ic*args.nb21;
+
+                    FOR_UNROLL (short cc = 0; cc < C/NE; ++cc) {
+                        const int off = (cc*NE + ty)*NS20/4 + tx;
+                        FOR_UNROLL (short ii = 0; ii < DV4/NL; ++ii) {
+                            const float4 v_elem = fa_vec_mixed_direct<vd4_t>::load(pv_base, off + ii*NL);
+                            FOR_UNROLL (short qq = 0; qq < Q; ++qq) {
+                                lo[qq][ii] += o4_t(v_elem*float4(ss[qq*C + cc*NE + ty]));
+                            }
+                        }
+                    }
                 } else {
                     FOR_UNROLL (short cc = 0; cc < C/NE; ++cc) {
-                        device const vd4_t * pv4 = (device const vd4_t *) (v + ((ic + NE*cc + ty)*args.nb21));
+                        device const char * pv = v + ((ic + NE*cc + ty)*args.nb21);
 
                         FOR_UNROLL (short ii = 0; ii < DV4/NL; ++ii) {
                             const short i = ii*NL + tx;
 
                             v4_t mv;
-                            fa_vec_dequant<v4_t, vd4_t, deq_v_t4>::apply(pv4 + i/nl_v, i%nl_v, mv, f8_lut);
+                            fa_vec_dequant<v4_t, vd4_t, nl_v, deq_v_t4>::apply(pv, i, mv, f8_lut);
 
                             FOR_UNROLL (short qq = 0; qq < Q; ++qq) {
                                 lo[qq][ii] += o4_t(float4(mv)*float4(ss[qq*C + NE*cc + ty]));
