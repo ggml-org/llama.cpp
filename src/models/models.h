@@ -1,5 +1,7 @@
 #pragma once
 
+#include <functional>
+
 #include "llama-model.h"
 #include "llama-graph.h"
 #include "llama-model-loader.h"
@@ -106,6 +108,21 @@ struct llm_build_delta_net_base : public llm_graph_context {
             ggml_tensor *        b,
             ggml_tensor *        s,
             int                  il);
+
+    // delta net in segments that end at the in-pass snapshots, store_state receives the final state [TAG_RECURRENT_SNAPSHOTS]
+    ggml_tensor * build_delta_net_snapshots(
+            ggml_tensor * q,
+            ggml_tensor * k,
+            ggml_tensor * v,
+            ggml_tensor * g,
+            ggml_tensor * b,
+            ggml_tensor * s,
+            ggml_tensor * pk,
+            ggml_tensor * pv,
+            ggml_tensor * pgb,
+            ggml_tensor * rep_n,
+            int           il,
+            const std::function<void(ggml_tensor *)> & store_state);
 };
 
 struct llm_build_lfm_base : public llm_graph_context {

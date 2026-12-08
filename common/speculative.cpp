@@ -208,6 +208,10 @@ struct common_speculative_impl {
 
     virtual bool process(const common_batch & batch) = 0;
 
+    // (optional) process only the rows [i0, i1) of the batch, the rows before i0 are already processed
+    virtual bool can_process_rows() const { return false; }
+    virtual bool process_rows(const common_batch & /*batch*/, int32_t /*i0*/, int32_t /*i1*/) { return false; }
+
     virtual void draft(common_speculative_draft_params_vec & dparams) = 0;
 
     virtual void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) = 0;
@@ -1178,7 +1182,16 @@ public:
     }
 
     bool process(const common_batch & batch_in) override {
-        if (batch_in.size() <= 0) {
+        return process_rows(batch_in, 0, batch_in.size());
+    }
+
+    // the features are read per batch row, so the batch can be processed in parts
+    bool can_process_rows() const override {
+        return true;
+    }
+
+    bool process_rows(const common_batch & batch_in, int32_t i0, int32_t i1) override {
+        if (i1 <= i0) {
             return true;
         }
 
@@ -1192,12 +1205,12 @@ public:
             return true;
         }
 
-        const int32_t n_tokens = batch_in.size();
+        GGML_ASSERT(i0 >= 0 && i1 <= batch_in.size());
 
         // per-seq inclusive batch range (assumes each seq's tokens are contiguous in the batch)
         std::vector<int32_t> i_batch_beg(n_seq, -1);
         std::vector<int32_t> i_batch_end(n_seq, -1);
-        for (int32_t k = 0; k < n_tokens; ++k) {
+        for (int32_t k = i0; k < i1; ++k) {
             const llama_seq_id seq_id = batch_in.tokens[k].seq_id;
             if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
                 continue;
@@ -3545,6 +3558,34 @@ void common_speculative_begin(common_speculative * spec, llama_seq_id seq_id, co
         impl->begin(seq_id, prompt);
         impl->n_call_begin++;
     }
+}
+
+bool common_speculative_can_process_rows(const common_speculative * spec) {
+    if (spec == nullptr) {
+        return true;
+    }
+
+    for (const auto & impl : spec->impls) {
+        if (!impl->can_process_rows()) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+bool common_speculative_process_rows(common_speculative * spec, const common_batch & batch, int32_t i0, int32_t i1) {
+    bool result = true;
+
+    if (spec == nullptr) {
+        return result;
+    }
+
+    for (auto & impl : spec->impls) {
+        result = result && impl->process_rows(batch, i0, i1);
+    }
+
+    return result;
 }
 
 bool common_speculative_process(common_speculative * spec, const common_batch & batch) {

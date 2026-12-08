@@ -206,6 +206,9 @@ public:
     // call once before splitting the batch to reset the internal state
     void split_reset();
 
+    // if true, split_equal() puts each sequence set in its own ubatch, reset by init()
+    void split_set_one_seq(bool value);
+
     // simple split, unknown number of sequence sets of unequal lengths
     llama_ubatch split_simple(uint32_t n_ubatch);
 
@@ -290,6 +293,8 @@ private:
 
     // used[i] indicates if token i has already been used in a previous ubatch
     std::vector<bool> used;
+
+    bool one_seq = false;
 
     int debug;
 };

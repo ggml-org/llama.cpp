@@ -1804,6 +1804,7 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     h_nextn_src      (params.h_nextn_src),
     w_scales         (params.w_scales),
     samplers         (params.samplers),
+    rs_snapshots     (params.rs_snapshots),
     cb_func          (params.cb),
     res              (params.res),
     ctx0             (res->get_ctx()),

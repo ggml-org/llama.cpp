@@ -956,6 +956,27 @@ extern "C" {
                     llama_seq_id   dest_seq_id,
            llama_state_seq_flags   flags);
 
+    // Request a snapshot of the partial state of seq_id before pos, taken inside the next llama_decode() without a batch split at pos
+    // pos must be after the first token of seq_id in that batch. Returns false if not supported, then split the batch at pos
+    LLAMA_API bool llama_state_seq_snapshot_add(
+            struct llama_context * ctx,
+                    llama_seq_id   seq_id,
+                       llama_pos   pos);
+
+    // Get the snapshot of seq_id at pos taken by the last llama_decode(), in the format of llama_state_seq_get_data_ext() with LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY
+    // Returns 0 if the last llama_decode() did not take this snapshot
+    LLAMA_API size_t llama_state_seq_snapshot_get_size(
+            struct llama_context * ctx,
+                    llama_seq_id   seq_id,
+                       llama_pos   pos);
+
+    LLAMA_API size_t llama_state_seq_snapshot_get_data(
+            struct llama_context * ctx,
+                         uint8_t * dst,
+                          size_t   size,
+                    llama_seq_id   seq_id,
+                       llama_pos   pos);
+
     //
     // Decoding
     //

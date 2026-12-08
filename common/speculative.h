@@ -89,6 +89,11 @@ void common_speculative_begin(common_speculative * spec, llama_seq_id seq_id, co
 // process the batch and update the internal state of the speculative context
 bool common_speculative_process(common_speculative * spec, const common_batch & batch);
 
+// process only the rows [i0, i1) of the batch, the rows before i0 must be processed first
+// use only if common_speculative_can_process_rows() returns true
+bool common_speculative_can_process_rows(const common_speculative * spec);
+bool common_speculative_process_rows(common_speculative * spec, const common_batch & batch, int32_t i0, int32_t i1);
+
 // generate drafts for the sequences specified with `common_speculative_get_draft_params`
 void common_speculative_draft(common_speculative * spec);
 

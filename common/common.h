@@ -1396,6 +1396,12 @@ struct common_prompt_checkpoint {
             llama_seq_id seq_id,
             llama_state_seq_flags flags);
 
+    // read the target state from the in-pass snapshot at pos, return false if the last decode did not take it
+    bool update_tgt_snapshot(
+            llama_context * ctx,
+            llama_seq_id seq_id,
+            llama_pos pos);
+
     // return false if the state could not be restored
     bool load_tgt(
             llama_context * ctx,
