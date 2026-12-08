@@ -4,7 +4,7 @@
 	import { Plus } from '@lucide/svelte';
 	import {
 		DialogMcpResourcesBrowser,
-		DialogMcpServerAddNew,
+		McpServerAdd,
 		McpServerCard,
 		McpServerCardSkeleton
 	} from '#lib/extensions/mcp/components/index.ts';
@@ -21,12 +21,12 @@
 	import { onMount, type Snippet } from 'svelte';
 	import { fade } from 'svelte/transition';
 
-	/** How long the list or a server's details takes to fade, one after the other. */
+	/** How long the list, a server's details or the add form takes to fade, one after the other. */
 	const VIEW_FADE_MS = 150;
 
 	interface Props {
 		class?: string;
-		/** The host's heading: above the list, and gone while a server's details are open. */
+		/** The host's heading: above the list, and gone while a server's details or the add form are open. */
 		title?: Snippet;
 	}
 
@@ -77,7 +77,7 @@
 	}
 </script>
 
-<!-- the list and a server's details share one cell, so one fades out where the other fades in -->
+<!-- the list, a server's details and the add form share one cell, so one fades out where the other fades in -->
 <div in:fade={{ duration: VIEW_FADE_MS }} class="grid h-full">
 	<DialogMcpResourcesBrowser bind:open={isResourcesDialogOpen} />
 
@@ -108,6 +108,14 @@
 		>
 			<McpLlamaServerDetails onBack={() => (detailsLlamaGroupId = null)} server={shown} />
 		</div>
+	{:else if isAddingServer}
+		<div
+			in:fade={{ delay: VIEW_FADE_MS, duration: VIEW_FADE_MS }}
+			out:fade={{ duration: VIEW_FADE_MS }}
+			class="col-start-1 row-start-1 min-w-0"
+		>
+			<McpServerAdd onBack={() => (isAddingServer = false)} />
+		</div>
 	{:else}
 		<div
 			in:fade={{ delay: VIEW_FADE_MS, duration: VIEW_FADE_MS }}
@@ -125,8 +133,6 @@
 			{@render title()}
 		</div>
 	{/if}
-
-	<DialogMcpServerAddNew bind:open={isAddingServer} />
 
 	{#if servers.length === 0 && llamaServers.length === 0}
 		<div class="flex flex-1 items-center justify-center pb-20 pt-10 my-auto">
@@ -170,27 +176,25 @@
 				<McpLlamaServerCard onDetails={() => (detailsLlamaGroupId = server.groupId)} {server} />
 			{/each}
 
-			{#if !isAddingServer}
-				<Empty.Root class="border">
-					<Empty.Header>
-						<Empty.Media variant="icon">
-							<Plus />
-						</Empty.Media>
+			<Empty.Root class="border">
+				<Empty.Header>
+					<Empty.Media variant="icon">
+						<Plus />
+					</Empty.Media>
 
-						<Empty.Title>Add another MCP server</Empty.Title>
+					<Empty.Title>Add another MCP server</Empty.Title>
 
-						<Empty.Description>Connect one by its URL.</Empty.Description>
-					</Empty.Header>
+					<Empty.Description>Connect one by its URL.</Empty.Description>
+				</Empty.Header>
 
-					<Empty.Content>
-						<Button onclick={() => (isAddingServer = true)} size="sm">
-							<Plus />
+				<Empty.Content>
+					<Button onclick={() => (isAddingServer = true)} size="sm">
+						<Plus />
 
-							Add MCP server
-						</Button>
-					</Empty.Content>
-				</Empty.Root>
-			{/if}
+						Add MCP server
+					</Button>
+				</Empty.Content>
+			</Empty.Root>
 		</div>
 	{/if}
 
