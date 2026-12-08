@@ -3980,10 +3980,9 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         create_mm_pipelines({GGML_TYPE_F8_E4M3, GGML_TYPE_F8_E4M3, false, false, true}, tc_fp8, "matmul_f8_e4m3_f8_e4m3_cm2",
                             matmul_f8_e4m3_f8_e4m3_cm2_len, matmul_f8_e4m3_f8_e4m3_cm2_data,
                             sizeof(vk_mat_mat_push_constants), 4, fp8_dense_spec);
-        const uint32_t bk_id = std::max(64u, device->coopmat2_fp8_k);
         const std::vector<vk_tile_config> tc_fp8_id = {
             {{GGML_VK_FP8_CM2_WG_SIZE, 32, 32, GGML_VK_FP8_CM2_MAX_BK, 0}, {32, 32, 1}, 16},
-            {{GGML_VK_FP8_CM2_WG_SIZE, 64, 64, bk_id, 0}, {64, 64, 1}, 16},
+            {{GGML_VK_FP8_CM2_WG_SIZE, 64, 64, GGML_VK_FP8_CM2_MAX_BK, 0}, {64, 64, 1}, 16},
         };
         create_mm_pipelines({GGML_TYPE_F8_E4M3, GGML_TYPE_F8_E4M3, true, false}, tc_fp8_id, "matmul_id_f8_e4m3_f8_e4m3_cm2",
                             matmul_id_f8_e4m3_f8_e4m3_cm2_len, matmul_id_f8_e4m3_f8_e4m3_cm2_data,
