@@ -16302,6 +16302,19 @@ bool ggml_vk_can_fuse_rope_set_rows(ggml_backend_vk_context * ctx, const struct 
         return false;
     }
 
+    // only these rope input / set_rows output pairs have a fused shader
+    {
+        const ggml_type src_type = rope->src[0]->type;
+        const ggml_type dst_type = set_rows->type;
+        const bool pair_supported =
+            (src_type == GGML_TYPE_F32 && (dst_type == GGML_TYPE_F32 || dst_type == GGML_TYPE_F16)) ||
+            (src_type == GGML_TYPE_F16 && dst_type == GGML_TYPE_F16) ||
+            (src_type == GGML_TYPE_BF16 && (dst_type == GGML_TYPE_BF16 || dst_type == GGML_TYPE_F16));
+        if (!pair_supported) {
+            return false;
+        }
+    }
+
     // The shader reads each aligned I64 index as a uvec2 and uses its low 32 bits.
     if (set_rows->src[1]->type != GGML_TYPE_I64 || !ggml_is_contiguous(set_rows->src[1]) ||
         set_rows->nb[0] != ggml_type_size(set_rows->type) || get_misalign_bytes(ctx, set_rows->src[1]) != 0) {
