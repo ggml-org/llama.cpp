@@ -585,6 +585,16 @@ def tune(cmd, out, max_mib):
         r["up_gib"], r["cpu_gib"] = r["up_mib"] / 1024 / r["tokens"], r["cpu"] * gib / r["tokens"]
     m, errs, ok = fit(runs)
 
+    say(f"{code(os.path.basename(model))}: {host:.0f} MiB of experts, {dev} {free} MiB free, cache up to {cap} MiB")
+    say()
+    say(table(["cache MiB", "share", "t/s", "hits"], [[r["mib"], f"{r['share']:g}", f"{1000 * r['tokens'] / r['ms']:.1f}", f"{r['hit']:.0f}%"] for r in runs]))
+    say()
+    say(f"machine: uploads {1000 / m['up']:.1f} GiB/s, CPU {1000 / m['cpu']:.1f} GiB/s, CPU part {m['split']:.2f} ms, overlap {m['overlap']:.1f} ms/GiB,"
+        f" rest {m['base']:.2f} ms per token, fit within {100 * max(abs(e) for e in errs):.1f}%")
+    say()
+    if not ok or max(abs(e) for e in errs) > 0.10:
+        sys.exit(f"the runs do not fit the time model, was the machine busy? delete {out} and run again")
+
     full = full_mib(trace, max(SHARES))
     top = min(cap, full)
     sizes = sorted({rnd(min(f * host, top)) for f in (0.05, 0.10, 0.20, 0.30, 0.40, 0.50)} | {small, large, full if cap >= full else rnd(top)})
@@ -596,18 +606,9 @@ def tune(cmd, out, max_mib):
         rows.append([mib] + [best(f"{1000 / x:.1f}") if i == k else f"{1000 / x:.1f}" for i, x in enumerate(ms)])
         pick[mib] = (SHARES[k], 1000 / ms[k], 1000 / ms[0])
 
-    say(f"{code(os.path.basename(model))}: {host:.0f} MiB of experts, {dev} {free} MiB free, cache up to {cap} MiB")
-    say()
-    say(table(["cache MiB", "share", "t/s", "hits"], [[r["mib"], f"{r['share']:g}", f"{1000 * r['tokens'] / r['ms']:.1f}", f"{r['hit']:.0f}%"] for r in runs]))
-    say()
-    say(f"machine: uploads {1000 / m['up']:.1f} GiB/s, CPU {1000 / m['cpu']:.1f} GiB/s, CPU part {m['split']:.2f} ms, overlap {m['overlap']:.1f} ms/GiB,"
-        f" rest {m['base']:.2f} ms per token, fit within {100 * max(abs(e) for e in errs):.1f}%")
-    say()
     say("predicted t/s, warm cache:")
     say(table(["cache MiB"] + [f"{s:g}" for s in SHARES], rows))
     say()
-    if not ok or max(abs(e) for e in errs) > 0.10:
-        sys.exit(f"the runs do not fit the time model, was the machine busy? delete {out} and run again")
     if cap >= full:
         say(f"all experts fit on {dev} ({full} MiB): drop {code('-cmoe')}, or tune a smaller cache with {code('--max-mib')}")
         return
