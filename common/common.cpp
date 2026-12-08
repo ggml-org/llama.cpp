@@ -1781,6 +1781,10 @@ struct llama_context_params common_context_params_to_llama(const common_params &
     cparams.moe_cache_size      = params.moe_cache_size;
     cparams.moe_cache_cpu_share = params.moe_cache_cpu_share;
 
+    cparams.kv_ssd     = params.kv_ssd;
+    cparams.kv_ram_mib = params.kv_ram_mib;
+    cparams.kv_ssd_dir = params.kv_ssd_dir.empty() ? nullptr : params.kv_ssd_dir.c_str();
+
     return cparams;
 }
 

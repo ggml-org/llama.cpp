@@ -80,13 +80,20 @@ llama_kv_cache::llama_kv_cache(
     const  layer_reuse_cb & reuse,
     const  layer_share_cb & share,
                const char * name_tag,
-                     bool   is_indexer) :
+                     bool   is_indexer,
+                     bool   kv_ssd,
+                 uint32_t   kv_ram_mib,
+             const char *   kv_ssd_dir) :
     model(model), hparams(hparams), v_trans(v_trans),
     n_seq_max(n_seq_max), n_stream(unified ? 1 : n_seq_max), n_swa(n_swa), is_indexer(is_indexer),
     attn_rot_bufs(no_alloc), swa_type(swa_type), ctxs_bufs(no_alloc),
     other(static_cast<llama_kv_cache *>(mem_other)),
     v_cells_impl(other ? other->v_cells_impl : std::make_shared<llama_kv_cells_vec>()),
-    v_cells(*v_cells_impl) {
+    v_cells(*v_cells_impl),
+    type_k_val(type_k),
+    type_v_val(type_v),
+    offload_kqv(offload),
+    kv_ssd_enabled(kv_ssd) {
 
     // shared cells view the source cache's K/V tensors, so the cell count
     // follows the source allocation: a fitted target can be smaller than the
@@ -222,26 +229,30 @@ llama_kv_cache::llama_kv_cache(
 
         LLAMA_LOG_DEBUG("%s: layer %3d: dev = %s\n", __func__, il, dev_name);
 
-        ggml_context * ctx = ctx_for_buft(buft);
-        if (!ctx) {
-            throw std::runtime_error("failed to create ggml context for kv cache");
-        }
-
-        const bool has_k = true;
-        const bool has_v = !is_mla;
-
-        ggml_tensor * k = has_k ? ggml_new_tensor_3d(ctx, type_k, n_embd_k_gqa, kv_size, n_stream) : nullptr;
-        ggml_tensor * v = has_v ? ggml_new_tensor_3d(ctx, type_v, n_embd_v_gqa, kv_size, n_stream) : nullptr;
-
-        has_k && ggml_format_name(k, "cache_%sk_l%d", name_tag, il);
-        has_v && ggml_format_name(v, "cache_%sv_l%d", name_tag, il);
-
+        ggml_tensor * k = nullptr;
+        ggml_tensor * v = nullptr;
         std::vector<ggml_tensor *> k_stream;
         std::vector<ggml_tensor *> v_stream;
 
-        for (uint32_t s = 0; s < n_stream; ++s) {
-            k_stream.push_back(has_k ? ggml_view_2d(ctx, k, n_embd_k_gqa, kv_size, k->nb[1], s*k->nb[2]) : nullptr);
-            v_stream.push_back(has_v ? ggml_view_2d(ctx, v, n_embd_v_gqa, kv_size, v->nb[1], s*v->nb[2]) : nullptr);
+        if (!kv_ssd_enabled) {
+            ggml_context * ctx = ctx_for_buft(buft);
+            if (!ctx) {
+                throw std::runtime_error("failed to create ggml context for kv cache");
+            }
+
+            const bool has_k = true;
+            const bool has_v = !is_mla;
+
+            k = has_k ? ggml_new_tensor_3d(ctx, type_k, n_embd_k_gqa, kv_size, n_stream) : nullptr;
+            v = has_v ? ggml_new_tensor_3d(ctx, type_v, n_embd_v_gqa, kv_size, n_stream) : nullptr;
+
+            has_k && ggml_format_name(k, "cache_%sk_l%d", name_tag, il);
+            has_v && ggml_format_name(v, "cache_%sv_l%d", name_tag, il);
+
+            for (uint32_t s = 0; s < n_stream; ++s) {
+                k_stream.push_back(has_k ? ggml_view_2d(ctx, k, n_embd_k_gqa, kv_size, k->nb[1], s*k->nb[2]) : nullptr);
+                v_stream.push_back(has_v ? ggml_view_2d(ctx, v, n_embd_v_gqa, kv_size, v->nb[1], s*v->nb[2]) : nullptr);
+            }
         }
 
         map_layer_ids[il] = layers.size();
@@ -278,6 +289,27 @@ llama_kv_cache::llama_kv_cache(
         ggml_backend_buffer_t buf = ctxs_bufs.emplace(std::move(ctx), buft, "kv cache");
 
         LLAMA_LOG_INFO("%s: %10s KV buffer size = %8.2f MiB\n", __func__, ggml_backend_buffer_name(buf), ggml_backend_buffer_get_size(buf)/1024.0/1024.0);
+    }
+
+    if (kv_ssd_enabled && !no_alloc && !layers.empty()) {
+        const uint32_t il0 = layers[0].il;
+        llama_kv_ssd_tier::params sp{};
+        sp.ssd_dir       = kv_ssd_dir ? kv_ssd_dir : "";
+        sp.ram_mib       = kv_ram_mib ? kv_ram_mib : 1024;
+        sp.n_layers      = (uint32_t) layers.size();
+        sp.kv_size       = kv_size;
+        sp.n_stream      = n_stream;
+        sp.cells_per_blk = hparams.indexer_kpool > 0 ? hparams.indexer_kpool : 4;
+        sp.type_k        = type_k;
+        sp.type_v        = type_v;
+        sp.n_embd_k_gqa  = hparams.n_embd_k_gqa(il0);
+        sp.n_embd_v_gqa  = hparams.n_embd_v_gqa(il0);
+
+        ssd_tier = std::make_unique<llama_kv_ssd_tier>();
+        std::string err;
+        if (!ssd_tier->init(sp, &err)) {
+            throw std::runtime_error("failed to initialize --kv-ssd tier: " + err);
+        }
     }
 
     {
@@ -383,11 +415,13 @@ void llama_kv_cache::init_rotation(const char * name_tag) {
         for (bool is_k : { true, false }) {
             const uint32_t n_rot = is_k ? n_rot_k : n_rot_v;
             auto * cache = is_k ? layer.k : layer.v;
-            if (!n_rot || !cache) {
+            if (!n_rot || (!cache && !kv_ssd_enabled)) {
                 continue;
             }
 
-            const auto buft = ggml_backend_buffer_get_type(cache->buffer);
+            const auto buft = cache
+                ? ggml_backend_buffer_get_type(cache->buffer)
+                : (offload_kqv ? ggml_backend_dev_buffer_type(model.dev_layer(layer.il)) : ggml_backend_cpu_buffer_type());
             auto & ctx = ctx_map[buft];
             if (!ctx) {
                 ggml_init_params params = { 2*layers.size()*ggml_tensor_overhead(), nullptr, true };
@@ -430,6 +464,9 @@ void llama_kv_cache::clear(bool data) {
     if (data) {
         for (auto & [_, buf] : ctxs_bufs) {
             ggml_backend_buffer_clear(buf.get(), 0);
+        }
+        if (ssd_tier) {
+            ssd_tier->clear();
         }
     }
 }
@@ -1277,11 +1314,11 @@ bool llama_kv_cache::get_has_shift() const {
 }
 
 ggml_type llama_kv_cache::type_k() const {
-    return layers[0].k->type;
+    return (!layers.empty() && layers[0].k) ? layers[0].k->type : type_k_val;
 }
 
 ggml_type llama_kv_cache::type_v() const {
-    return layers[0].v->type;
+    return (!layers.empty() && layers[0].v) ? layers[0].v->type : type_v_val;
 }
 
 std::vector<uint32_t> llama_kv_cache::get_layer_ids() const {
@@ -2229,7 +2266,7 @@ size_t llama_kv_cache::size_k_bytes() const {
     size_t size_k_bytes = 0;
 
     for (const auto & layer : layers) {
-        size_k_bytes += ggml_nbytes(layer.k);
+        size_k_bytes += layer.k ? ggml_nbytes(layer.k) : 0;
     }
 
     return size_k_bytes;
@@ -3197,6 +3234,18 @@ ggml_type llama_kv_cache_context::type_k() const {
 
 ggml_type llama_kv_cache_context::type_v() const {
     return kv->type_v();
+}
+
+bool llama_kv_cache_context::is_kv_ssd() const {
+    return kv->is_kv_ssd();
+}
+
+llama_kv_ssd_tier * llama_kv_cache_context::get_ssd_tier() const {
+    return kv->get_ssd_tier();
+}
+
+int32_t llama_kv_cache_context::get_ssd_layer_idx(int32_t il) const {
+    return kv->get_ssd_layer_idx(il);
 }
 
 ggml_tensor * llama_kv_cache_context::get_k(ggml_context * ctx, int32_t il) const {

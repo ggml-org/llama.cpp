@@ -620,6 +620,10 @@ struct common_params {
     size_t moe_cache_size      = 0;     // GPU cache size in bytes for the MoE experts kept in the CPU, split among the GPUs like the layers
     float  moe_cache_cpu_share = 0.0f;  // share of the MoE cache misses computed on the CPU instead of uploaded
 
+    bool        kv_ssd     = false;     // enable 3-tier lossless sparse KV cache (VRAM staging -> RAM L2 -> NVMe SSD)
+    uint32_t    kv_ram_mib = 1024;      // L2 RAM cache size in MiB when --kv-ssd is enabled
+    std::string kv_ssd_dir;             // directory for --kv-ssd backing files (empty = OS temp dir)
+
     common_conversation_mode conversation_mode = COMMON_CONVERSATION_MODE_AUTO;
 
     // multimodal models (see tools/mtmd)

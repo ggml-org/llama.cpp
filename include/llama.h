@@ -409,6 +409,9 @@ extern "C" {
         size_t moe_cache_size;      // device cache in bytes for the experts kept in host memory, split among the devices like the layers, 0 = disabled [EXPERIMENTAL]
         float  moe_cache_cpu_share; // share of the MoE cache misses computed on the CPU instead of uploaded, 0 = all uploaded [EXPERIMENTAL]
 
+        const char * kv_ssd_dir;    // directory for temporary 3-tier sparse KV SSD backing files (NULL/empty = OS temp dir) [EXPERIMENTAL]
+        uint32_t     kv_ram_mib;    // shared L2 RAM cache budget in MiB for --kv-ssd (default: 1024) [EXPERIMENTAL]
+
         // Abort callback
         // if it returns true, execution of llama_decode() will be aborted
         // currently works only with CPU execution
@@ -426,6 +429,7 @@ extern "C" {
         bool kv_unified;  // use a unified buffer across the input sequences when computing the attention
                           // try to disable when n_seq_max > 1 for improved performance when the sequences do not share a large prefix
                           // ref: https://github.com/ggml-org/llama.cpp/pull/14363
+        bool kv_ssd;      // enable 3-tier lossless sparse KV cache (VRAM staging -> RAM L2 -> NVMe SSD) [EXPERIMENTAL]
 
         // [EXPERIMENTAL]
         // backend sampler chain configuration (make sure the caller keeps the sampler chains alive)
