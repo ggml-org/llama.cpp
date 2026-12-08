@@ -1539,14 +1539,18 @@ static bool rpc_check_region(const char * func, const ggml_tensor * tensor, uint
 // some backends address a view through view_src->data + view_offs, so that range must lie inside view_src's buffer
 static bool rpc_check_view(const ggml_tensor * tensor) {
     const ggml_tensor * view_src = tensor->view_src;
-    if (view_src == nullptr || tensor->buffer == nullptr || ggml_nbytes(tensor) == 0) {
+    if (view_src == nullptr || tensor->buffer == nullptr) {
         return true;
     }
     if (view_src->buffer == nullptr) {
         return false;
     }
+    const uint64_t nbytes = ggml_nbytes(tensor);
+    if (view_src->data == nullptr) {
+        return nbytes == 0 && tensor->view_offs == 0;
+    }
     const uint64_t addr = (uint64_t) view_src->data;
-    return tensor->view_offs <= UINT64_MAX - addr && rpc_in_buffer(view_src->buffer, addr + tensor->view_offs, ggml_nbytes(tensor));
+    return tensor->view_offs <= UINT64_MAX - addr && rpc_in_buffer(view_src->buffer, addr + tensor->view_offs, nbytes);
 }
 
 // a computed node and its sources must be allocated on this server
@@ -1944,6 +1948,12 @@ ggml_tensor * rpc_server::deserialize_tensor(struct ggml_context * ctx, const rp
             nelements *= tensor->ne[i];
         }
     }
+    const bool empty = tensor->ne[0] == 0 || tensor->ne[1] == 0 || tensor->ne[2] == 0 || tensor->ne[3] == 0;
+    if (!empty && ggml_blck_size(type) > 1 && tensor->nb[0] < ggml_type_size(type)) {
+        LOG_ERROR("[%s] nb[0] = %u is smaller than the %s type size (%zu)\n",
+                  __func__, tensor->nb[0], ggml_type_name(type), ggml_type_size(type));
+        return nullptr;
+    }
     uint64_t nbytes;
     if (!rpc_tensor_nbytes(*tensor, nbytes)) {
         LOG_ERROR("[%s] tensor size overflows\n", __func__);
@@ -1951,7 +1961,7 @@ ggml_tensor * rpc_server::deserialize_tensor(struct ggml_context * ctx, const rp
     }
 
     ggml_backend_buffer_t buffer = find_buffer(tensor->buffer);
-    if (buffer && nbytes > 0 && !rpc_in_buffer(buffer, tensor->data, nbytes)) {
+    if (buffer && (nbytes > 0 || tensor->data != 0) && !rpc_in_buffer(buffer, tensor->data, nbytes)) {
         LOG_ERROR("[%s] tensor '%.*s' (op %s, type %s) data 0x%" PRIx64 " with size %" PRIu64 " out of buffer bounds "
                   "(base %p, size %zu)\n", __func__, (int) sizeof(tensor->name), tensor->name, ggml_op_name((ggml_op) tensor->op),
                   ggml_type_name(type), tensor->data, nbytes, ggml_backend_buffer_get_base(buffer), ggml_backend_buffer_get_size(buffer));
