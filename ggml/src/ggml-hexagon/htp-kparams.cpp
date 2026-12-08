@@ -2900,7 +2900,6 @@ static bool htp_kparams_solve_ssm_conv(
     const uint32_t d_inner = (uint32_t) d_inner_64;
     const uint32_t n_t     = (uint32_t) n_t_64;
     const uint32_t n_s     = (uint32_t) n_s_64;
-    const uint32_t ncs     = (uint32_t) src0->ne[0];
 
     const uint32_t n_hvx     = (std::min)(htp_session_n_hvx(sess), (d_inner + 31) / 32);
     const size_t   vtcm_size = htp_session_vtcm_size(sess);
@@ -2914,39 +2913,53 @@ static bool htp_kparams_solve_ssm_conv(
     const uint32_t raw_rpt         = (d_inner + n_hvx - 1) / n_hvx;
     const uint32_t d_inner_per_hvx = hex_round_up(raw_rpt, 32);
 
+    struct htp_ssm_conv_vtcm_layout L;
     if (n_t == 1) {
         kparams->d_inner_tile = d_inner_per_hvx;
+        kparams->n_t_tile     = 1;
+        kparams->n_t_blocks   = 1;
+        htp_ssm_conv_vtcm_layout_build(&L, d_inner_per_hvx, d_conv, 1, kparams->d_inner_tile, n_hvx, src0_elem_size);
     } else {
         const uint32_t src1_raw_bytes    = hex_round_up(d_inner_per_hvx * d_conv * sizeof(float), 128) + 128;
         const uint32_t src1_T_bytes      = hex_round_up(d_conv * d_inner_per_hvx * sizeof(float), 128);
         const uint32_t vtcm_src1_per_hvx = src1_raw_bytes + src1_T_bytes;
-
-        const size_t   vtcm_budget     = vtcm_size / n_hvx;
-        const uint32_t src0_block_T    = hex_round_up(ncs * 32 * sizeof(float), 128);
-        const size_t   fixed_bytes     = vtcm_src1_per_hvx + src0_block_T;
-        const size_t   avail_for_tiles = vtcm_budget > fixed_bytes ? vtcm_budget - fixed_bytes : (128 * 1024);
+        const size_t   vtcm_budget       = vtcm_size / n_hvx;
 
         uint32_t target_max_tile = hex_round_up((d_inner_per_hvx + 3) / 4, 32);
         target_max_tile          = (std::max)(target_max_tile, 32u);
         target_max_tile          = (std::min)(target_max_tile, 128u);
 
-        const size_t raw_stride_bytes = htp_ssm_conv_raw_stride_bytes(ncs, src0_elem_size);
-        uint32_t d_inner_tile = (uint32_t) (avail_for_tiles / (2 * (raw_stride_bytes + n_t * sizeof(float))));
-        d_inner_tile          = (d_inner_tile / 32) * 32;
-        if (d_inner_tile == 0) {
-            d_inner_tile = 32;
-        }
-        if (d_inner_tile > target_max_tile) {
-            d_inner_tile = target_max_tile;
-        }
-        if (d_inner_tile > d_inner_per_hvx) {
-            d_inner_tile = d_inner_per_hvx;
-        }
-        kparams->d_inner_tile = d_inner_tile;
-    }
+        uint32_t n_t_tile = n_t;
+        while (true) {
+            const uint32_t ncs_tile         = d_conv - 1 + n_t_tile;
+            const uint32_t src0_block_T     = hex_round_up(ncs_tile * 32 * sizeof(float), 128);
+            const size_t   fixed_bytes      = vtcm_src1_per_hvx + src0_block_T;
+            const size_t   avail_for_tiles  = vtcm_budget > fixed_bytes ? vtcm_budget - fixed_bytes : (128 * 1024);
+            const size_t   raw_stride_bytes = htp_ssm_conv_raw_stride_bytes(ncs_tile, src0_elem_size);
 
-    struct htp_ssm_conv_vtcm_layout L;
-    htp_ssm_conv_vtcm_layout_build(&L, d_inner_per_hvx, d_conv, n_t, kparams->d_inner_tile, n_hvx, src0_elem_size);
+            uint32_t d_inner_tile = (uint32_t) (avail_for_tiles / (2 * (raw_stride_bytes + n_t_tile * sizeof(float))));
+            d_inner_tile          = (d_inner_tile / 32) * 32;
+            if (d_inner_tile == 0) {
+                d_inner_tile = 32;
+            }
+            if (d_inner_tile > target_max_tile) {
+                d_inner_tile = target_max_tile;
+            }
+            if (d_inner_tile > d_inner_per_hvx) {
+                d_inner_tile = d_inner_per_hvx;
+            }
+
+            htp_ssm_conv_vtcm_layout_build(&L, d_inner_per_hvx, d_conv, n_t_tile, d_inner_tile, n_hvx, src0_elem_size);
+            kparams->d_inner_tile = d_inner_tile;
+            kparams->n_t_tile     = n_t_tile;
+            kparams->n_t_blocks   = (n_t + n_t_tile - 1) / n_t_tile;
+
+            if (L.total_bytes <= vtcm_size || n_t_tile <= 2) {
+                break;
+            }
+            n_t_tile = (std::max)(2u, (n_t_tile + 1) / 2);
+        }
+    }
 
     kparams->vtcm_size        = (uint32_t) L.total_bytes;
     kparams->div_d_inner_tile = init_fastdiv_values(kparams->d_inner_tile);
