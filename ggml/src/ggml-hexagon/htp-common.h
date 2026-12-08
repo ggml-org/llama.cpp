@@ -125,7 +125,8 @@ static inline bool ggml_hexagon_tensor_can_tile(const struct ggml_tensor * t) {
     }
     if (t->buffer) {
         if (ggml_backend_buft_is_host(t->buffer->buft) ||
-            ggml_backend_buffer_get_usage(t->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE) {
+            ggml_backend_buffer_get_usage(t->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE ||
+            strncmp(ggml_backend_buft_name(t->buffer->buft), "HTP", 3) != 0) {
             return false;
         }
     }
