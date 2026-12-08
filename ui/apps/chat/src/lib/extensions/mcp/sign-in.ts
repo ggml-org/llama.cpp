@@ -19,7 +19,13 @@ export function startSignIn(): () => void {
 
 		const server = mcpStore.getServerById(result.serverId);
 
-		if (server?.url.trim()) void mcpStore.runHealthCheck(server, true);
+		if (!server?.url.trim()) return;
+
+		// a connection made before the sign-in keeps the tools it listed then: connect afresh
+		void mcpStore
+			.disconnectServer(server.id)
+			.then(() => mcpStore.runHealthCheck(server, true))
+			.catch((error) => console.warn(`[mcp] Could not reconnect ${server.id}:`, error));
 	});
 
 	void mcpOAuthFlow.completeFromLocation().then((outcome) => {

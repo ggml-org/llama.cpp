@@ -105,9 +105,9 @@ function getToolsFromHealthChecks(): {
 }
 
 /**
- * The tools of the servers the browser connects to, normalized: a connected
- * server's from its connection, one still connecting's from its health check,
- * then the tools of the MCP servers llama-server runs.
+ * The tools of the servers the browser connects to, normalized: from their
+ * connections, or from the health checks while none is connected yet, then
+ * the tools of the MCP servers llama-server runs.
  */
 function listTools(): ToolProviderEntry[] {
 	// with Enable MCP off, no server's tools count, not even those a health check listed
@@ -141,9 +141,11 @@ function listTools(): ToolProviderEntry[] {
 		}
 	}
 
-	for (const { serverId, serverName, tools } of getToolsFromHealthChecks()) {
-		if (connections.has(serverId)) continue;
-
+	// only while no server is connected: beside connected ones, a server that did not connect
+	// would offer the model tools without their schemas, which it could not run
+	for (const { serverId, serverName, tools } of connections.size === 0
+		? getToolsFromHealthChecks()
+		: []) {
 		for (const tool of tools) {
 			out.push({
 				definition: {
@@ -217,8 +219,13 @@ const toolProvider: ToolProvider = {
 			: undefined,
 	entries: listTools,
 	async execute(call, signal) {
-		// a name both offer is the browser server's: its tool is the one listed first
-		if (!mcpStore.hasTool(call.name) && isLlamaServerMcpTool(call.name)) {
+		// a name both offer is the browser server's, its tool is the one listed first, unless
+		// that server is switched off: then the tool the model was given is llama-server's
+		const browserServerId = mcpStore.getToolServer(call.name);
+		const runsInBrowser =
+			browserServerId !== undefined && policyEnabledServerIds().includes(browserServerId);
+
+		if (!runsInBrowser && isLlamaServerMcpTool(call.name)) {
 			return executeLlamaServerMcpTool(call.name, call.arguments, signal);
 		}
 

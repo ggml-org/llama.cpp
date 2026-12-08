@@ -216,8 +216,9 @@ class MCPStore implements McpHealthHost {
 		// reconnectingServers still holds this server (see JSDoc above).
 		let needsReconnect = false;
 
-		// the server was removed or the store shut down while this waited
-		const abandoned = () => this.serverConfigs.get(serverName) !== serverConfig;
+		// the server was removed or the store shut down while this waited; a config a health
+		// check or a new initialization stored meanwhile is still this server's
+		const abandoned = () => !this.serverConfigs.has(serverName);
 
 		try {
 			const connection = await reconnectWithBackoff(
@@ -225,7 +226,10 @@ class MCPStore implements McpHealthHost {
 					console.log(`[MCPStore][${serverName}] Auto-reconnecting...`);
 					needsReconnect = false;
 
-					return this.connectServer(serverName, serverConfig, (phase) => {
+					// the config as it is now, e.g. after the server was edited
+					const currentConfig = this.serverConfigs.get(serverName) ?? serverConfig;
+
+					return this.connectServer(serverName, currentConfig, (phase) => {
 						if (phase !== MCPConnectionPhase.DISCONNECTED) return;
 
 						if (this.reconnectingServers.has(serverName)) {
@@ -1011,6 +1015,8 @@ class MCPStore implements McpHealthHost {
 			JSON.stringify(servers.filter((s) => s.id !== id))
 		);
 		this.clearHealthCheck(id);
+		// a reconnect loop waiting on the server ends
+		this.serverConfigs.delete(id);
 	}
 
 	async runHealthCheck(server: HealthCheckParams, promoteToActive = false): Promise<void> {

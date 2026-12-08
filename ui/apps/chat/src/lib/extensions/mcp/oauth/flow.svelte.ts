@@ -390,13 +390,15 @@ class McpOAuthFlow {
 	private publish(result: McpOAuthResult): void {
 		this.settle(result);
 
-		// a channel of its own: the one listening here does not hear its own messages
 		if (typeof BroadcastChannel === 'undefined') return;
 
-		const channel = new BroadcastChannel(CHANNEL_NAME);
+		// through the channel listening here when there is one: it does not hear its own
+		// messages, while another channel in this tab would make it settle a second time
+		const channel = this.channel ?? new BroadcastChannel(CHANNEL_NAME);
 
 		channel.postMessage(result);
-		channel.close();
+
+		if (channel !== this.channel) channel.close();
 	}
 
 	private settle(result: McpOAuthResult): void {

@@ -48,6 +48,23 @@ describe('mcpStore.autoReconnect', () => {
 		expect(mcpStore.getConnections().get('docs')).toBe(CONNECTION);
 	});
 
+	it('keeps going, with the new config, when the server gets one while it waits', async () => {
+		const edited = { url: 'https://docs.example.com/v2/mcp' } as MCPServerConfig;
+
+		connectMock.mockResolvedValue(CONNECTION);
+		mcpStore.registerServerConfig('docs', CONFIG);
+
+		const loop = mcpStore.autoReconnect('docs');
+
+		mcpStore.registerServerConfig('docs', edited);
+		await vi.advanceTimersByTimeAsync(MCP_RECONNECT.INITIAL_DELAY);
+		await loop;
+
+		expect(connectMock).toHaveBeenCalledOnce();
+		expect(connectMock.mock.calls[0][1]).toBe(edited);
+		expect(mcpStore.getConnections().get('docs')).toBe(CONNECTION);
+	});
+
 	it('gives up when the store shuts down while it waits', async () => {
 		mcpStore.registerServerConfig('docs', CONFIG);
 
