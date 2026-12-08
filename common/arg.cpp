@@ -2695,7 +2695,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_env("LLAMA_ARG_LOAD_MODE"));
     add_opt(common_arg(
         {"--hugepages"},
-        "use 2 MB huge pages for CPU weight buffers (Linux only, needs --load-mode none or dio)",
+        "use 2 MB huge pages for CPU buffers incl. KV cache (Linux only; weights only with --load-mode none or dio)",
         [](common_params & params) {
             params.hugepages = true;
         }
