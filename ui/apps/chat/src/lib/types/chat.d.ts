@@ -393,7 +393,9 @@ export interface ChatFormActionsContext {
 	/** Adds files picked outside the form's own file input, such as the camera or photo library. */
 	onFilesSelect?: (files: File[]) => void;
 	onSystemPromptClick?: () => void;
-	/** Opens the tools panel under the chat form. */
+	/** Called as the + menu opens. */
+	onAddMenuOpen?: () => void;
+	/** Opens the tools panel under the chat form; set where the + menu offers it. */
 	onToolsClick?: () => void;
 	/** Opens the working directory picker; set where the + menu offers it. */
 	onWorkingDirectoryClick?: () => void;
@@ -401,4 +403,8 @@ export interface ChatFormActionsContext {
 	readonly workingDirectoryLabel: string;
 	/** The working directory's abbreviated path, or null when none is set. */
 	readonly workingDirectory: string | null;
+	/** The working directory's full path, as the picker takes it; null when none is set. */
+	readonly workingDirectoryPath: string | null;
+	/** Sets or clears the working directory; set where it can be picked in place. */
+	onWorkingDirectoryChange?: (directory: string | null) => void;
 }

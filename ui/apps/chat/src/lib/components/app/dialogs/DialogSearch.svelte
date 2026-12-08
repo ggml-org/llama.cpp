@@ -41,7 +41,7 @@
 		HuggingFaceService
 	} from '#lib/services/index.ts';
 	import { RouterService } from '#lib/services/router.service.ts';
-	import { agenticMode } from '#lib/stores/agentic-mode.svelte.ts';
+	import { agentMode } from '#lib/stores/agent-mode.svelte.ts';
 	import {
 		conversationsStore,
 		deviceStore,
@@ -381,11 +381,11 @@
 			settingsSearchSections({
 				apiKeyRequired: serverStore.asksForApiKey !== false,
 				mcpServersShown: settingsChatSections(
-					agenticMode.enabled,
+					agentMode.fromServer,
 					toolsStore.isSourceEnabled(ToolSource.MCP),
 					false
 				).some((section) => section.slug === SETTINGS_SECTION_SLUGS.EXTENSIONS),
-				serverRunsAgents: agenticMode.enabled
+				serverOffersTools: agentMode.fromServer
 			}),
 			query,
 			deviceStore.isMobile

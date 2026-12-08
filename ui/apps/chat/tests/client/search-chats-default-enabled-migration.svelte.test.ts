@@ -1,4 +1,4 @@
-// search_chats starts disabled: tool policy is a deny-list, so the key must be added to the global defaults and to every existing conversation
+// search_chats is enabled by default: tool policy is a deny-list, so the key an earlier migration added to the global defaults and to every conversation is taken out again
 
 import {
 	DISABLED_TOOL_KEYS_LOCALSTORAGE_KEY,
@@ -7,10 +7,10 @@ import {
 import { DatabaseService } from '#lib/services/database.service.ts';
 import { MigrationService } from '#lib/services/migration.service.ts';
 import type { ExportedConversation } from '#lib/types/database.js';
-import { withSearchChatsDisabled } from '#lib/utils/search-chats.ts';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
-const MIGRATION_ID = 'search-chats-default-disabled-v1';
+const MIGRATION_ID = 'search-chats-default-enabled-v1';
+const RETIRED_MIGRATION_ID = 'search-chats-default-disabled-v1';
 
 async function runMigration() {
 	await MigrationService.getMigrations()
@@ -28,7 +28,7 @@ function storedDefaults(): unknown {
 	return JSON.parse(localStorage.getItem(DISABLED_TOOL_KEYS_LOCALSTORAGE_KEY) ?? 'null');
 }
 
-describe('search_chats default-disabled migration', () => {
+describe('search_chats default-enabled migration', () => {
 	beforeEach(() => {
 		localStorage.removeItem(DISABLED_TOOL_KEYS_LOCALSTORAGE_KEY);
 	});
@@ -40,38 +40,46 @@ describe('search_chats default-disabled migration', () => {
 		localStorage.removeItem(DISABLED_TOOL_KEYS_LOCALSTORAGE_KEY);
 	});
 
-	it('adds the tool to the global defaults, keeping existing entries', async () => {
+	it('is registered, and the migration that disabled the tool no longer is', () => {
+		const ids = MigrationService.getMigrations().map((m) => m.id);
+
+		expect(ids).toContain(MIGRATION_ID);
+		expect(ids).not.toContain(RETIRED_MIGRATION_ID);
+	});
+
+	it('takes the tool out of the global defaults, keeping the other entries', async () => {
 		localStorage.setItem(
 			DISABLED_TOOL_KEYS_LOCALSTORAGE_KEY,
-			JSON.stringify(['server:exec_shell_command'])
+			JSON.stringify(['server:exec_shell_command', SEARCH_CHATS_TOOL_KEY])
 		);
 		await runMigration();
-		expect(storedDefaults()).toEqual(['server:exec_shell_command', SEARCH_CHATS_TOOL_KEY]);
+		expect(storedDefaults()).toEqual(['server:exec_shell_command']);
 	});
 
-	it('creates the defaults on a fresh install', async () => {
+	it('leaves a fresh install without defaults, so nothing is disabled', async () => {
 		await runMigration();
-		expect(storedDefaults()).toEqual([SEARCH_CHATS_TOOL_KEY]);
+		expect(storedDefaults()).toBeNull();
 	});
 
-	it('disables the tool in every existing conversation', async () => {
+	it('enables the tool in every existing conversation, keeping the rest of each policy', async () => {
 		await DatabaseService.importConversations([
 			conversation('no-policy'),
-			conversation('with-policy', ['browser:run_javascript']),
-			conversation('already', [SEARCH_CHATS_TOOL_KEY])
+			conversation('other-policy', ['browser:run_javascript']),
+			conversation('with-others', ['browser:run_javascript', SEARCH_CHATS_TOOL_KEY]),
+			conversation('only-search-chats', [SEARCH_CHATS_TOOL_KEY])
 		]);
 		await runMigration();
 
-		expect((await DatabaseService.getConversation('no-policy'))?.disabledTools).toEqual([
-			SEARCH_CHATS_TOOL_KEY
+		expect((await DatabaseService.getConversation('no-policy'))?.disabledTools).toBeUndefined();
+		expect((await DatabaseService.getConversation('other-policy'))?.disabledTools).toEqual([
+			'browser:run_javascript'
 		]);
-		expect((await DatabaseService.getConversation('with-policy'))?.disabledTools).toEqual([
-			'browser:run_javascript',
-			SEARCH_CHATS_TOOL_KEY
+		expect((await DatabaseService.getConversation('with-others'))?.disabledTools).toEqual([
+			'browser:run_javascript'
 		]);
-		expect((await DatabaseService.getConversation('already'))?.disabledTools).toEqual([
-			SEARCH_CHATS_TOOL_KEY
-		]);
+		expect(
+			(await DatabaseService.getConversation('only-search-chats'))?.disabledTools
+		).toBeUndefined();
 	});
 
 	it('keeps the tool policy of the source chat on fork', async () => {
@@ -105,13 +113,5 @@ describe('search_chats default-disabled migration', () => {
 		});
 
 		expect(fork.disabledTools).toEqual([SEARCH_CHATS_TOOL_KEY]);
-	});
-});
-
-describe('withSearchChatsDisabled', () => {
-	it('adds the key once, for imported rows with or without a policy', () => {
-		expect(withSearchChatsDisabled(undefined)).toEqual([SEARCH_CHATS_TOOL_KEY]);
-		expect(withSearchChatsDisabled(['a'])).toEqual(['a', SEARCH_CHATS_TOOL_KEY]);
-		expect(withSearchChatsDisabled([SEARCH_CHATS_TOOL_KEY])).toEqual([SEARCH_CHATS_TOOL_KEY]);
 	});
 });

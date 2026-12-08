@@ -49,7 +49,6 @@ function definitions(): OpenAIToolDefinition[] {
 	const tools: OpenAIToolDefinition[] = [
 		buildGetDatetimeToolDefinition(),
 		buildSandboxToolDefinition(!!settingsStore.config.symbolicMathEnabled),
-		// disabled by default, see searchChatsDefaultDisabledMigration
 		buildSearchChatsToolDefinition()
 	];
 	const readMedia = readMediaTool();

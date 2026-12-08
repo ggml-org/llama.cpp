@@ -1,7 +1,7 @@
 /// <reference types="@vitest/browser/matchers" />
 /// <reference types="@vitest/browser/providers/playwright" />
 
-import { agenticMode } from '#lib/stores/agentic-mode.svelte.ts';
+import { agentMode } from '#lib/stores/agent-mode.svelte.ts';
 import { beforeEach, vi } from 'vitest';
 
 // Mock fetch for API calls during client tests.
@@ -15,7 +15,7 @@ const originalFetch = globalThis.fetch.bind(globalThis);
 
 beforeEach(() => {
 	// the tests run as against a llama-server started with --agent
-	agenticMode.serverHasTools = true;
+	agentMode.serverHasTools = true;
 
 	vi.spyOn(globalThis, 'fetch').mockImplementation(
 		async (input: RequestInfo | URL, init?: RequestInit) => {

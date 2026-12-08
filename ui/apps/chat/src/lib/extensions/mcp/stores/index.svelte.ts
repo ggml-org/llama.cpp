@@ -20,7 +20,7 @@ import {
 	type MCPServerConfig,
 	type Tool
 } from '@ggml-org/llama-mcp';
-import { AGENTIC_ENABLED, SETTINGS_KEYS } from '#lib/constants/index.ts';
+import { AGENT_ENABLED, SETTINGS_KEYS } from '#lib/constants/index.ts';
 import { CACHE, DEFAULT_MCP_CONFIG, MCP_SERVER_ID_PREFIX } from '#lib/constants/index.ts';
 import { ColorMode, ServerToolType } from '#lib/enums/index.ts';
 import { mcpOAuthStorage, MCPService, reconnectWithBackoff } from '#lib/extensions/mcp/client.ts';
@@ -98,9 +98,9 @@ class MCPStore implements McpHealthHost {
 	}
 
 	/**
-	 * Whether MCP servers are in use: the Enable MCP setting, always on while llama-server runs
-	 * MCP servers, since the server chose them. While not, none is connected and a chat has no
-	 * MCP server's tools.
+	 * Whether MCP servers are in use: the Enable MCP setting, on any llama-server (`--agent` adds
+	 * only llama-server's own tools), always on while llama-server runs MCP servers, since the
+	 * server chose them. While not, none is connected and a chat has no MCP server's tools.
 	 */
 	get isFeatureEnabled(): boolean {
 		return this.serverRunsMcp || settingsStore.config[SETTINGS_KEYS.ENABLE_MCP] !== false;
@@ -800,7 +800,7 @@ class MCPStore implements McpHealthHost {
 
 	getServers(): MCPServerSettingsEntry[] {
 		// a chat-only build keeps the saved servers and connects to none
-		if (!AGENTIC_ENABLED) return [];
+		if (!AGENT_ENABLED) return [];
 
 		const raw = settingsStore.config.mcpServers;
 

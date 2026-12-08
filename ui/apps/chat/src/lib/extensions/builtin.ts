@@ -1,4 +1,4 @@
-import { AGENTIC_ENABLED } from '#lib/constants/index.ts';
+import { AGENT_ENABLED } from '#lib/constants/index.ts';
 import type { ExtensionManifest } from '#lib/extensions/types.ts';
 
 /**
@@ -7,7 +7,7 @@ import type { ExtensionManifest } from '#lib/extensions/types.ts';
  * in this order: Llama Chat's own tools first. A chat-only build (VITE_PUBLIC_AGENTIC=false) has
  * no tools, so it is composed without either.
  */
-export const BUILT_IN_EXTENSIONS: ExtensionManifest[] = AGENTIC_ENABLED
+export const BUILT_IN_EXTENSIONS: ExtensionManifest[] = AGENT_ENABLED
 	? [
 			{ id: 'built-in-tools', load: () => import('#lib/extensions/built-in-tools/index.ts') },
 			{ id: 'mcp', load: () => import('#lib/extensions/mcp/index.ts') }
