@@ -643,8 +643,8 @@ struct server_slot {
                 for (int32_t i = 0; i < n_rows; i++) {
                     // text embeddings broadcast the same position across the M-RoPE sections
                     const llama_pos p = prompt.tokens.pos_next();
-                    const llama_pos pos[GGML_MROPE_SECTIONS] = { p, p, p, 0 };
-                    add_ok &= batch.add_embd(id, inp_embd.data() + (size_t) i * batch.n_embd, pos, i == n_rows - 1, false);
+                    const auto pos = common_mrope_pos_1d(p);
+                    add_ok &= batch.add_embd(id, inp_embd.data() + (size_t) i * batch.n_embd, pos.data(), i == n_rows - 1, false);
                     if (i < n_rows - 1) {
                         prompt.tokens.push_back(tok_track);
                     }

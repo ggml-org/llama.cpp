@@ -205,14 +205,9 @@ bool llama_batch_allocr::init(
     pos.resize((size_t) n_tok*n_pos_per_embd);
     for (int32_t i = 0; i < n_tok; ++i) {
         const auto & tok = batch_inp.tokens[i];
-        const bool expand = tok.id != LLAMA_TOKEN_NULL;
+        const bool scalar_pos = tok.id != LLAMA_TOKEN_NULL;
         for (uint32_t j = 0; j < n_pos_per_embd; ++j) {
-            llama_pos p = tok.pos[j];
-            if (expand) {
-                // expand [p] to [p, p, p, p] for M-RoPE
-                p = tok.pos[0];
-            }
-            pos[(size_t) j*n_tok + i] = p;
+            pos[(size_t) j*n_tok + i] = scalar_pos ? tok.pos[0] : tok.pos[j];
         }
     }
 

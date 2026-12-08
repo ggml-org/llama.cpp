@@ -211,7 +211,7 @@ static __device__ __forceinline__ int rope_mrope_pos_idx(
             return channel + nchannels * 1;
         } else if (sector % 3 == 2 && sector < 3 * sections.v[2]) {
             return channel + nchannels * 2;
-        } else if (sector % 3 == 0 && sector < 3 * sections.v[0]) {
+        } else if (sections.v[3] == 0 || (sector % 3 == 0 && sector < 3 * sections.v[0])) {
             return channel;
         } else {
             return channel + nchannels * 3;

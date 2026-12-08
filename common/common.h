@@ -1112,6 +1112,12 @@ struct common_memory {
 // Batch utils
 //
 
+inline std::array<llama_pos, GGML_MROPE_SECTIONS> common_mrope_pos_1d(llama_pos p) {
+    std::array<llama_pos, GGML_MROPE_SECTIONS> pos;
+    pos.fill(p);
+    return pos;
+}
+
 // wrapper around llama_batch_ext that provide getter functions for downstream code
 // entries can exceed n_batch, use get_sub_batch() to decode them in chunks
 struct common_batch {

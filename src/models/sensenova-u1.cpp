@@ -10,7 +10,7 @@ public:
             const int64_t n_tokens = ubatch->n_tokens;
 
             // U1 expects text-token positions in the temporal plane only: [t, 0, 0, 0].
-            // The generic M-RoPE input uses [t, t, t, 0], so U1 needs a custom input class.
+            // The generic M-RoPE input uses [t, t, t, t], so U1 needs a custom input class.
             if (ubatch->token) {
                 std::vector<llama_pos> pos_data(n_tokens*n_pos_per_embd, 0);
                 for (int i = 0; i < n_tokens; ++i) {
