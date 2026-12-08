@@ -1,6 +1,6 @@
 // pdf.js loads on first use, with its worker as a file of its own: extracting a PDF's text
 // and drawing its pages go through that load.
-import { convertPDFToImage, convertPDFToText } from '#lib/utils/pdf-processing.ts';
+import { convertPdfToImage, convertPdfToText } from '#lib/utils/pdf-processing.ts';
 import { describe, expect, it } from 'vitest';
 
 /** A one-page PDF that shows `text`, with a correct cross-reference table. */
@@ -44,13 +44,13 @@ function imageDimensions(dataUrl: string): Promise<{ width: number; height: numb
 
 describe('pdf-processing', () => {
 	it('extracts the text of a PDF', async () => {
-		const text = await convertPDFToText(pdfWithText('Hello from a PDF'));
+		const text = await convertPdfToText(pdfWithText('Hello from a PDF'));
 
 		expect(text).toContain('Hello from a PDF');
 	});
 
 	it('draws each page of a PDF as a PNG', async () => {
-		const pages = await convertPDFToImage(pdfWithText('Page one'));
+		const pages = await convertPdfToImage(pdfWithText('Page one'));
 
 		expect(pages).toHaveLength(1);
 		expect(pages[0]).toMatch(/^data:image\/png;base64,/);
@@ -58,9 +58,9 @@ describe('pdf-processing', () => {
 
 	it('renders pages at the requested DPI', async () => {
 		const onePage = pdfWithText('Page one');
-		const atDefault = await convertPDFToImage(onePage);
-		const at216 = await convertPDFToImage(onePage, 216);
-		const at72 = await convertPDFToImage(onePage, 72);
+		const atDefault = await convertPdfToImage(onePage);
+		const at216 = await convertPdfToImage(onePage, 216);
+		const at72 = await convertPdfToImage(onePage, 72);
 
 		expect(atDefault[0]).toMatch(/^data:image\/png;base64,/);
 
@@ -77,7 +77,7 @@ describe('pdf-processing', () => {
 	});
 
 	it('clamps an out-of-range DPI instead of rendering it', async () => {
-		const pages = await convertPDFToImage(pdfWithText('Page one'), 10);
+		const pages = await convertPdfToImage(pdfWithText('Page one'), 10);
 		const size = await imageDimensions(pages[0]);
 
 		// 10 DPI clamps to 72, the 1:1 scale

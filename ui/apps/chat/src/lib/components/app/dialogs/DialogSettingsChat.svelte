@@ -1,17 +1,24 @@
 <script lang="ts">
 	import * as Dialog from '@ggml-org/llama-ui/ui/dialog';
-	import { Settings, X } from '@lucide/svelte';
+	import { X } from '@lucide/svelte';
 	import { SettingsChat } from '#lib/components/app/settings/index.ts';
-	import { PANEL_CLOSE_MOBILE_CLASS } from '#lib/constants/index.ts';
-	import { deviceStore } from '#lib/stores/index.ts';
+	import { PANEL_CLOSE_MOBILE_CLASS, SETTINGS_KEYS } from '#lib/constants/index.ts';
+	import { deviceStore, settingsStore } from '#lib/stores/index.ts';
 
 	interface Props {
 		open?: boolean;
 		onOpenChange?: (open: boolean) => void;
 		initialSection?: string;
+		/** The setting to bring into view in that section. */
+		initialKey?: string;
 	}
 
-	let { initialSection, onOpenChange, open = $bindable(false) }: Props = $props();
+	let { initialKey, initialSection, onOpenChange, open = $bindable(false) }: Props = $props();
+
+	// the menu rides the advanced switch, and the dialog widens for it
+	let showMenu = $state(settingsStore.config[SETTINGS_KEYS.SHOW_ADVANCED_SETTINGS] === true);
+
+	const TITLE = 'Settings';
 
 	function handleOpenChange(value: boolean) {
 		open = value;
@@ -20,16 +27,23 @@
 </script>
 
 <Dialog.Root onOpenChange={handleOpenChange} {open}>
+	<!-- the width travels between the two measures rather than jumping, so the menu's space
+		     and the fade have something to happen against -->
 	<Dialog.Content
-		class="md:h-[calc(100vh-4rem)]! md:max-h-240! md:w-[calc(100vw-4rem)]! md:max-w-6xl! flex flex-col p-0 md:p-6 gap-0"
-		onOpenAutoFocus={(event) => deviceStore.isMobile && event.preventDefault()}
+		class="md:h-[calc(100vh-4rem)]! md:max-h-240! md:w-[calc(100vw-4rem)]! transition-[max-width] duration-300 ease-out {showMenu
+			? 'md:max-w-6xl!'
+			: 'md:max-w-180!'} flex flex-col p-0 md:p-6 gap-0"
+		onOpenAutoFocus={(event) => {
+			// a phone keeps its keyboard down; a setting picked in the search takes the focus itself
+			if (deviceStore.isMobile || initialKey) event.preventDefault();
+		}}
 	>
+		<!-- the header keeps the close at the top right, pinned as always; with General alone the
+		     title is not here but at the top of the scrolling content, so it travels with it -->
 		<Dialog.Header class="md:p-0 p-4" showCloseButton={false}>
-			<Dialog.Title class="flex items-center gap-2">
-				<Settings class="size-icon-lg" />
-
-				<span>Settings</span>
-			</Dialog.Title>
+			{#if showMenu}
+				<Dialog.Title>{TITLE}</Dialog.Title>
+			{/if}
 
 			<!-- the body is flush with the dialog, so the corner close needs its own inset -->
 			<Dialog.Close
@@ -41,6 +55,15 @@
 			</Dialog.Close>
 		</Dialog.Header>
 
-		<SettingsChat {initialSection} onClose={() => (open = false)} onSectionChange={() => {}} />
+		<SettingsChat
+			{initialKey}
+			{initialSection}
+			onMenuVisibilityChange={(shown) => (showMenu = shown)}
+			onSectionChange={() => {}}
+		>
+			{#snippet title()}
+				<Dialog.Title>{TITLE}</Dialog.Title>
+			{/snippet}
+		</SettingsChat>
 	</Dialog.Content>
 </Dialog.Root>

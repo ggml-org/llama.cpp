@@ -1,6 +1,8 @@
 #include "../cl-common.h"
 #include "../ops.h"
 
+#include <climits>
+
 struct ggml_cl_flash_attn_temp_buffer {
     cl_mem data = nullptr;
 

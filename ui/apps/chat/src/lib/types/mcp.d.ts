@@ -88,22 +88,6 @@ export interface MCPPromptInfo {
 }
 
 /**
- * Full connection details for visualization
- */
-export interface MCPConnectionDetails {
-	phase: MCPConnectionPhase;
-	transportType?: MCPTransportType;
-	protocolVersion?: string;
-	serverInfo?: MCPServerInfo;
-	capabilities?: MCPCapabilitiesInfo;
-	instructions?: string;
-	tools: MCPToolInfo[];
-	connectionTimeMs?: number;
-	error?: string;
-	logs: MCPConnectionLog[];
-}
-
-/**
  * Callback for connection phase changes
  */
 export type MCPPhaseCallback = (
@@ -236,7 +220,7 @@ export interface RecommendedMCPServer {
 	name: string;
 	description: string;
 	url: string;
-	/** Local asset path (e.g. "/recommended-mcp/exa.ico") for the card favicon. Used regardless of theme. */
+	/** Local asset path (e.g. "/recommended-mcp/context7.png") for the card favicon. Used regardless of theme. */
 	iconUrl?: string;
 	/** Light-theme favicon (e.g. "/recommended-mcp/github-light.png"). Preferred over `iconUrl` when paired with `iconUrlDark`. */
 	iconUrlLight?: string;
@@ -244,12 +228,6 @@ export interface RecommendedMCPServer {
 	iconUrlDark?: string;
 	/** When true, picking this recommendation also flips the form's "Authorization" switch on so the user can paste a Bearer token right away. */
 	needsAuthorization?: boolean;
-}
-
-export interface MCPHostManagerConfig {
-	servers: MCPClientConfig['servers'];
-	clientInfo?: Implementation;
-	capabilities?: ClientCapabilities;
 }
 
 export interface OpenAIToolDefinition {
@@ -266,13 +244,6 @@ export interface ServerStatus {
 	isConnected: boolean;
 	toolCount: number;
 	error?: string;
-}
-
-export interface MCPServerConnectionConfig {
-	name: string;
-	server: MCPServerConfig;
-	clientInfo?: Implementation;
-	capabilities?: ClientCapabilities;
 }
 
 export interface ToolCallParams {
@@ -294,19 +265,6 @@ export interface ServerToolInfo {
 	};
 	uses_cwd: boolean;
 	definition: OpenAIToolDefinition;
-}
-
-/**
- * Progress tracking state for a specific operation
- */
-export interface MCPProgressState {
-	progressToken: string | number;
-	serverName: string;
-	progress: number;
-	total?: number;
-	message?: string;
-	startTime: Date;
-	lastUpdate: Date;
 }
 
 /**

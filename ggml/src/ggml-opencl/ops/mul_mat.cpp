@@ -1,6 +1,8 @@
 #include "../cl-common.h"
 #include "../ops.h"
 
+#include <climits>
+
 static std::string ggml_cl_q2_k_mm_options(const ggml_backend_opencl_context * backend_ctx) {
     const bool x2 = backend_ctx->gpu_family == ADRENO &&
                    (backend_ctx->adreno_gen == ADRENO_GPU_GEN::A8X || backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E);

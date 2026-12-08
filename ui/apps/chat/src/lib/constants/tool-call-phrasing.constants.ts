@@ -105,3 +105,12 @@ export const TOOL_SETTINGS_TEXT = {
 	SHOWN_ARG_NONE: 'None',
 	SHOWN_ARG_NOTE: "The argument a call's line shows when the call has it."
 } as const;
+
+/** The alert before the tools of a conversation the model has answered change. */
+export const TOOL_CHANGE_CONFIRM_TEXT = {
+	CANCEL: 'Keep tools',
+	CONFIRM: 'Change tools',
+	DESCRIPTION:
+		'Tools go at the start of the context, so the next message processes the whole conversation again. In a long conversation that takes a while.',
+	TITLE: 'Change tools mid-conversation?'
+} as const;

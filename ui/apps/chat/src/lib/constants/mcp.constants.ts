@@ -7,7 +7,8 @@ import type { ClientCapabilities, Implementation } from '#lib/types/index.ts';
 import type { Component } from 'svelte';
 
 export const DEFAULT_CLIENT_VERSION = '1.0.0';
-export const MCP_CLIENT_NAME = 'llama-ui-mcp';
+const MCP_CLIENT_NAME = 'llama-ui-mcp';
+
 export const DEFAULT_IMAGE_MIME_TYPE = MimeTypeImage.PNG;
 
 /** MIME types considered safe for rendering MCP server icons */
@@ -26,7 +27,7 @@ export const MCP_ALLOWED_ICON_MIME_TYPES = new Set([
  * Update when the upstream MCP spec introduces a new stable version:
  * https://spec.modelcontextprotocol.io/
  */
-export const MCP_PROTOCOL_VERSION = '2025-06-18';
+const MCP_PROTOCOL_VERSION = '2025-06-18';
 
 export const DEFAULT_MCP_CONFIG = {
 	capabilities: { tools: { listChanged: true } } as ClientCapabilities,
@@ -81,3 +82,9 @@ export const MCP_TRANSPORT_ICONS: Record<MCPTransportType, Component> = {
 	[MCPTransportType.STREAMABLE_HTTP]: Globe,
 	[MCPTransportType.WEBSOCKET]: Zap
 };
+
+/**
+ * The surface an MCP server's card sits on: a card of its own in Settings, and on a phone, where
+ * the cards sit straight in a sheet, the inset group surface every other sheet group has.
+ */
+export const MCP_SERVER_CARD_SURFACE_CLASS = 'max-md:inset-group-surface';

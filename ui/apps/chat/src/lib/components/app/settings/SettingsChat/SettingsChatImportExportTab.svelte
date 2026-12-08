@@ -3,7 +3,6 @@
 	import SettingsChatImportExportSection from './SettingsChatImportExportSection.svelte';
 	import { InsetList, InsetListRow } from '@ggml-org/llama-ui/app/sheets';
 	import { Button } from '@ggml-org/llama-ui/ui/button';
-	import { Checkbox } from '@ggml-org/llama-ui/ui/checkbox';
 	import { Label } from '@ggml-org/llama-ui/ui/label';
 	import * as RadioGroup from '@ggml-org/llama-ui/ui/radio-group';
 	import { Switch } from '@ggml-org/llama-ui/ui/switch';
@@ -21,9 +20,15 @@
 	interface Props {
 		/** Draw the actions as a phone's inset list, for the settings sheet. */
 		inset?: boolean;
+		/**
+		 * Which parts to draw. The sheet draws all of them; the settings dialog lists the import
+		 * and the export under General's Data, and the delete under the advanced Developer, so the
+		 * action that cannot be undone waits behind the advanced switch.
+		 */
+		parts?: Array<'delete' | 'export' | 'import'>;
 	}
 
-	let { inset = false }: Props = $props();
+	let { inset = false, parts = ['delete', 'export', 'import'] }: Props = $props();
 
 	const FADE_MS = 150;
 
@@ -174,165 +179,188 @@
 {#if inset}
 	<div in:fade={{ duration: FADE_MS }} class="flex flex-col gap-8">
 		<!-- the drop zone is its own surface, so it takes a group's title and caption, not its box -->
-		<div class="flex flex-col gap-1.5">
-			<h3 class="inset-list-title">{TEXT.IMPORT}</h3>
+		{#if parts.includes('import')}
+			<div class="flex flex-col gap-1.5">
+				<h3 class="inset-list-title">{TEXT.IMPORT}</h3>
 
-			<SettingsChatImportDropZone />
+				<SettingsChatImportDropZone />
 
-			<p class="inset-list-caption">{TEXT.IMPORT_NOTE_SHORT}</p>
-		</div>
+				<p class="inset-list-caption">{TEXT.IMPORT_NOTE_SHORT}</p>
+			</div>
+		{/if}
 
-		<div class="flex flex-col gap-6">
-			<InsetList title={TEXT.EXPORT}>
-				{#each EXPORT_OPTIONS as option (option.value)}
-					{@const selected = exportScope === option.value}
+		{#if parts.includes('export')}
+			<div class="flex flex-col gap-6">
+				<InsetList title={TEXT.EXPORT}>
+					{#each EXPORT_OPTIONS as option (option.value)}
+						{@const selected = exportScope === option.value}
 
-					<InsetListRow
-						aria-pressed={selected}
-						bodyClass="gap-3"
-						onclick={() => (exportScope = option.value)}
-					>
-						<span class="flex flex-1 flex-col gap-0.5 py-3">
-							<span>{option.label}</span>
+						<InsetListRow
+							aria-pressed={selected}
+							bodyClass="gap-3"
+							onclick={() => (exportScope = option.value)}
+						>
+							<span class="flex flex-1 flex-col gap-0.5 py-3">
+								<span>{option.label}</span>
 
-							<span class="text-caption text-muted-foreground">{option.description}</span>
-						</span>
-
-						{#if selected}
-							<Check class="size-4 shrink-0 text-(--action-primary)" />
-						{/if}
-					</InsetListRow>
-				{/each}
-
-				{#if exportsSettings}
-					<InsetListRow as="label" bodyClass="gap-3">
-						<span class="flex flex-1 flex-col gap-0.5 py-3">
-							<span>{TEXT.INCLUDE_SENSITIVE}</span>
-
-							<span
-								class={[
-									'text-caption',
-									includeSensitiveData ? 'text-destructive' : 'text-muted-foreground'
-								]}
-							>
-								{@render sensitiveNote()}
+								<span class="text-caption text-muted-foreground">{option.description}</span>
 							</span>
-						</span>
 
-						<Switch bind:checked={includeSensitiveData} size="lg" />
-					</InsetListRow>
-				{/if}
+							{#if selected}
+								<Check class="size-4 shrink-0 text-(--action-primary)" />
+							{/if}
+						</InsetListRow>
+					{/each}
+
+					{#if exportsSettings}
+						<InsetListRow as="label" bodyClass="gap-3">
+							<span class="flex flex-1 flex-col gap-0.5 py-3">
+								<span>{TEXT.INCLUDE_SENSITIVE}</span>
+
+								<span
+									class={[
+										'text-caption',
+										includeSensitiveData ? 'text-destructive' : 'text-muted-foreground'
+									]}
+								>
+									{@render sensitiveNote()}
+								</span>
+							</span>
+
+							<Switch bind:checked={includeSensitiveData} size="lg" />
+						</InsetListRow>
+					{/if}
+				</InsetList>
+
+				<InsetList>
+					<InsetListRow icon={Download} onclick={handleExport}>{TEXT.EXPORT}</InsetListRow>
+				</InsetList>
+			</div>
+		{/if}
+
+		{#if parts.includes('delete')}
+			<InsetList title={TEXT.DELETE}>
+				<SettingsChatImportExportSection
+					IconComponent={Trash2}
+					buttonText={TEXT.DELETE_ALL}
+					buttonVariant="destructive"
+					description={TEXT.DELETE_ALL_NOTE}
+					inset
+					onclick={handleDeleteAllClick}
+					title={TEXT.DELETE_ALL_TITLE}
+				/>
 			</InsetList>
-
-			<InsetList>
-				<InsetListRow icon={Download} onclick={handleExport}>{TEXT.EXPORT}</InsetListRow>
-			</InsetList>
-		</div>
-
-		<InsetList title={TEXT.DELETE}>
-			<SettingsChatImportExportSection
-				IconComponent={Trash2}
-				buttonText={TEXT.DELETE_ALL}
-				buttonVariant="destructive"
-				description={TEXT.DELETE_ALL_NOTE}
-				inset
-				onclick={handleDeleteAllClick}
-				title={TEXT.DELETE_ALL_TITLE}
-			/>
-		</InsetList>
+		{/if}
 	</div>
 {:else}
-	<div in:fade={{ duration: FADE_MS }} class="space-y-12">
-		<SettingsGroup title={TEXT.IMPORT}>
-			<p class="text-body-sm text-muted-foreground">
-				{TEXT.IMPORT_NOTE}
-			</p>
+	<div in:fade={{ duration: FADE_MS }} class="space-y-10">
+		{#if parts.includes('import')}
+			<SettingsGroup sub title={TEXT.IMPORT}>
+				<p class="text-body-sm text-muted-foreground">
+					{TEXT.IMPORT_NOTE}
+				</p>
 
-			<SettingsChatImportDropZone />
-		</SettingsGroup>
+				<SettingsChatImportDropZone />
+			</SettingsGroup>
+		{/if}
 
-		<SettingsGroup title={TEXT.EXPORT}>
-			<RadioGroup.Root
-				class="gap-3"
-				onValueChange={(value) => (exportScope = value as DataExportScope)}
-				value={exportScope}
-			>
-				{#each EXPORT_OPTIONS as option (option.value)}
-					{@const id = `export-${option.value}`}
+		{#if parts.includes('export')}
+			<SettingsGroup sub title={TEXT.EXPORT}>
+				<!-- three tiles in a row, a radio group under the hood: the radio is its tile's corner mark -->
+				<RadioGroup.Root
+					class="grid grid-cols-1 gap-3 sm:grid-cols-3"
+					onValueChange={(value) => (exportScope = value as DataExportScope)}
+					value={exportScope}
+				>
+					{#each EXPORT_OPTIONS as option (option.value)}
+						{@const id = `export-${option.value}`}
 
-					<div class="flex items-start gap-3">
-						<RadioGroup.Item class="mt-0.5" {id} value={option.value} />
+						<Label
+							class={[
+								'flex cursor-pointer flex-col items-start gap-1 rounded-lg border p-3 transition-colors',
+								exportScope === option.value
+									? 'border-(--action-primary) bg-accent'
+									: 'border-border hover:bg-muted/50'
+							]}
+							for={id}
+						>
+							<span class="flex w-full items-center justify-between gap-2">
+								<span class="text-label">{option.label}</span>
 
-						<Label class="grid cursor-pointer gap-0.5" for={id}>
-							<span class="text-label">{option.label}</span>
+								<RadioGroup.Item {id} value={option.value} />
+							</span>
 
 							<span class="text-caption font-normal text-muted-foreground"
 								>{option.description}</span
 							>
 						</Label>
+					{/each}
+				</RadioGroup.Root>
+
+				{#if exportsSettings}
+					<div transition:fade={{ duration: FADE_MS }} class="grid gap-1">
+						<div class="flex items-center justify-between gap-12">
+							<Label class="text-body-sm font-normal" for="export-sensitive">
+								{TEXT.INCLUDE_SENSITIVE}
+							</Label>
+
+							<Switch bind:checked={includeSensitiveData} id="export-sensitive" size="md" />
+						</div>
+
+						<p
+							class="text-caption {includeSensitiveData
+								? 'text-destructive'
+								: 'text-muted-foreground'}"
+						>
+							{@render sensitiveNote()}
+						</p>
 					</div>
-				{/each}
-			</RadioGroup.Root>
+				{/if}
 
-			{#if exportsSettings}
-				<div transition:fade={{ duration: FADE_MS }} class="grid gap-1">
-					<div class="flex items-center gap-2">
-						<Checkbox bind:checked={includeSensitiveData} id="export-sensitive" />
+				<Button class="justify-self-start" onclick={handleExport} variant="outline">
+					<Download class="mr-2 {ICON_CLASS_DEFAULT}" />
 
-						<Label class="text-body-sm font-normal" for="export-sensitive">
-							{TEXT.INCLUDE_SENSITIVE}
-						</Label>
-					</div>
+					{TEXT.EXPORT}
+				</Button>
+			</SettingsGroup>
+		{/if}
 
-					<p
-						class="text-caption {includeSensitiveData
-							? 'text-destructive'
-							: 'text-muted-foreground'}"
-					>
-						{@render sensitiveNote()}
-					</p>
-				</div>
-			{/if}
-
-			<Button class="justify-self-start" onclick={handleExport} variant="outline">
-				<Download class="mr-2 {ICON_CLASS_DEFAULT}" />
-
-				{TEXT.EXPORT}
-			</Button>
-		</SettingsGroup>
-
-		<SettingsGroup title={TEXT.DELETE}>
-			<SettingsChatImportExportSection
-				IconComponent={Trash2}
-				buttonClass="justify-start justify-self-start md:w-auto"
-				buttonText={TEXT.DELETE_ALL}
-				buttonVariant="destructive"
-				description={TEXT.DELETE_ALL_NOTE}
-				onclick={handleDeleteAllClick}
-				title={TEXT.DELETE_ALL_TITLE}
-				titleClass="text-destructive"
-			/>
-		</SettingsGroup>
+		{#if parts.includes('delete')}
+			<SettingsGroup destructive sub title={TEXT.DELETE}>
+				<SettingsChatImportExportSection
+					IconComponent={Trash2}
+					buttonClass="justify-start justify-self-start md:w-auto"
+					buttonText={TEXT.DELETE_ALL}
+					buttonVariant="destructive"
+					description={TEXT.DELETE_ALL_NOTE}
+					onclick={handleDeleteAllClick}
+				/>
+			</SettingsGroup>
+		{/if}
 	</div>
 {/if}
 
-<DialogConversationSelection
-	bind:open={showExportDialog}
-	conversations={availableConversations}
-	{messageCountMap}
-	mode={ConversationSelectionMode.EXPORT}
-	onCancel={() => (showExportDialog = false)}
-	onConfirm={handleExportConfirm}
-/>
+{#if parts.includes('export')}
+	<DialogConversationSelection
+		bind:open={showExportDialog}
+		conversations={availableConversations}
+		{messageCountMap}
+		mode={ConversationSelectionMode.EXPORT}
+		onCancel={() => (showExportDialog = false)}
+		onConfirm={handleExportConfirm}
+	/>
+{/if}
 
-<DialogConfirmation
-	bind:open={showDeleteDialog}
-	cancelText="Cancel"
-	confirmText="Delete All"
-	description="Are you sure you want to delete all conversations? This action cannot be undone and will permanently remove all your conversations and messages."
-	icon={Trash2}
-	onCancel={handleDeleteAllCancel}
-	onConfirm={handleDeleteAllConfirm}
-	title={TEXT.DELETE_ALL}
-	variant="destructive"
-/>
+{#if parts.includes('delete')}
+	<DialogConfirmation
+		bind:open={showDeleteDialog}
+		cancelText="Cancel"
+		confirmText="Delete All"
+		description="Are you sure you want to delete all conversations? This action cannot be undone and will permanently remove all your conversations and messages."
+		icon={Trash2}
+		onCancel={handleDeleteAllCancel}
+		onConfirm={handleDeleteAllConfirm}
+		title={TEXT.DELETE_ALL}
+		variant="destructive"
+	/>
+{/if}

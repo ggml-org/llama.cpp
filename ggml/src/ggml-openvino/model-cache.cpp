@@ -147,7 +147,6 @@ static const char * cache_settings[] = {
     "GGML_OPENVINO_DISABLE_SHAPE_FROM_MASK",
     "GGML_OPENVINO_KV_SCATTER_ELEMENTS",
     "GGML_OPENVINO_DISABLE_ELTWISE_RANK_ALIGN",
-    "GGML_OPENVINO_ROPE_F32_ANGLE",
 };
 
 void ggml_openvino_model_cache_init() {
@@ -170,7 +169,8 @@ void ggml_openvino_model_cache_init() {
 #endif
     if (cache_only) {
         auto & config = ggml_openvino_get_device_config();
-        config.environment_variables.erase("GGML_OPENVINO_SPILL_DIR");
+        config.environment_variables.erase("GGML_OPENVINO_COMPILE_MEM_SPILL");
+        config.environment_variables.erase("GGML_OPENVINO_COMPILE_MEM_SPILL_DIR");
         config.environment_variables["GGML_OPENVINO_RELEASE_WEIGHTS"] = "0";
     }
 }
@@ -294,7 +294,10 @@ uint64_t ggml_openvino_source_fingerprint(const void * data, size_t size, std::v
     if (const auto * m = ggml_openvino_find_source_mapping(data, size, mappings)) {
         return fnv1a_u64(m->identity, m->offset + reinterpret_cast<uintptr_t>(data) - m->begin);
     }
-    if (ggml_openvino_model_cache_only()) {
+    // A small weight outside any file mapping was built in memory by the model loader (e.g. the Bonsai 2 Hadamard matrix). It is deterministic, and the export run identified it by the content hash below, so cache-only mode can too.
+    // Only large unmapped weights mean the model itself was not mmap-loaded.
+    constexpr size_t MAX_UNMAPPED_WEIGHT_BYTES = 64u << 20;
+    if (ggml_openvino_model_cache_only() && size > MAX_UNMAPPED_WEIGHT_BYTES) {
         GGML_ABORT("ggml-openvino: could not identify mapped GGUF weight; use --load-mode mmap");
     }
     uint64_t h = FNV_OFFSET;
@@ -358,7 +361,8 @@ uint64_t ggml_openvino_model_fingerprint(const ggml_cgraph * cgraph,
     // Version 11 honors explicit F32 MatMul input precision with node-level guards.
     // Version 12 keeps the Q5_0 layout (was Q4_0_64).
     // Version 13 keeps models converted from an ambiguous one-token graph apart (see can_run_tokens()).
-    h = fnv1a_u64(h, 13);
+    // Version 14 hashes the effective GGML_OPENVINO_ROPE_SINCOS (in extra_cfg) instead of GGML_OPENVINO_ROPE_F32_ANGLE.
+    h = fnv1a_u64(h, 14);
     h = fnv1a(h, graph_signature.data(), graph_signature.size());
     for (const char * name : cache_settings) {
         const char * value = ggml_openvino_getenv_str(name, "");

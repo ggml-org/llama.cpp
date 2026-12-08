@@ -169,6 +169,8 @@ public:
 
     int get_ssm_state_size() const { return m_decoder->get_ssm_state_size(); }
 
+    int get_ctx_size() const { return m_decoder->get_ctx_size(); }
+
 private:
     std::shared_ptr<GgmlDecoder> m_decoder;
     std::shared_ptr<TensorMap> & m_tensor_map;

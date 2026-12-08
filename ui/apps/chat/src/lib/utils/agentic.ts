@@ -499,7 +499,7 @@ const toolCallsParseCache = new Map<string, ApiChatCompletionToolCall[]>();
  * Memoized: the same JSON string is re-parsed on every render during
  * streaming, which is wasted CPU since tool calls don't change mid-stream.
  */
-function parseToolCalls(toolCallsJson?: string): ApiChatCompletionToolCall[] {
+export function parseToolCalls(toolCallsJson?: string): ApiChatCompletionToolCall[] {
 	if (!toolCallsJson) return [];
 
 	const cached = toolCallsParseCache.get(toolCallsJson);
@@ -551,16 +551,9 @@ export function hasAgenticContent(
  */
 export function isSectionExpandedByDefault(
 	section: AgenticSection,
-	{
-		alwaysShowToolCallContent,
-		executingToolCallId,
-		showThoughtInProgress,
-		showToolCallInProgress
-	}: {
-		alwaysShowToolCallContent: boolean;
+	{ executingToolCallId, showWorkInProgress }: {
 		executingToolCallId?: string | null;
-		showThoughtInProgress: boolean;
-		showToolCallInProgress: boolean;
+		showWorkInProgress: boolean;
 	}
 ): boolean {
 	const isRunning = section.toolCallId !== undefined && section.toolCallId === executingToolCallId;
@@ -568,17 +561,10 @@ export function isSectionExpandedByDefault(
 	if (
 		isRunning ||
 		section.type === AgenticSectionType.TOOL_CALL_PENDING ||
-		section.type === AgenticSectionType.TOOL_CALL_STREAMING
+		section.type === AgenticSectionType.TOOL_CALL_STREAMING ||
+		section.type === AgenticSectionType.REASONING_PENDING
 	) {
-		return showToolCallInProgress || alwaysShowToolCallContent;
-	}
-
-	if (section.type === AgenticSectionType.TOOL_CALL) {
-		return alwaysShowToolCallContent;
-	}
-
-	if (section.type === AgenticSectionType.REASONING_PENDING) {
-		return showThoughtInProgress;
+		return showWorkInProgress;
 	}
 
 	return false;
