@@ -289,18 +289,15 @@ size_t ggml_vk_descriptor_offset(size_t tensor_offset, size_t alignment, size_t 
 uint32_t ggml_vk_concat_unit_size(ggml_type type);
 bool ggml_vk_concat_supported(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst);
 
-template <typename T>
-inline void ggml_vk_dispatch_pipeline(ggml_backend_vk_context* ctx, vk_context& subctx, vk_pipeline& pipeline, vk::ArrayProxy<const vk::DescriptorBufferInfo> const& descriptor_buffer_infos, const T &push_constants, std::array<uint32_t, 3> elements) {
+inline void ggml_vk_dispatch_pipeline_impl(ggml_backend_vk_context* ctx, vk_context& subctx, vk_pipeline& pipeline, vk::ArrayProxy<const vk::DescriptorBufferInfo> descriptor_buffer_infos, const void * push_constants, size_t push_constants_size, std::array<uint32_t, 3> elements) {
 #ifdef GGML_VULKAN_CODEGEN
-    // The pipeline of a generated epilogue takes the epilogue's buffers and element offsets after
-    // the anchor's buffers and push constants. The inner call passes all the buffers, so the size
-    // check makes it dispatch instead of adding them again.
-    if (ctx->epilogue && pipeline == ctx->epilogue->pipeline && descriptor_buffer_infos.size() < pipeline->parameter_count) {
+    // The pipeline of a generated epilogue takes the epilogue's buffers and push constants after the anchor's.
+    if (ctx->epilogue && pipeline == ctx->epilogue->pipeline) {
         vk_epilogue_dispatch_args & args = ctx->epilogue_args;
-        ggml_vk_codegen_dispatch_args(ctx, push_constant_data(push_constants), push_constant_size(push_constants),
-                                      descriptor_buffer_infos, *ctx->epilogue, args);
-        ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, args.buffers, args.push_constants, elements);
-        return;
+        ggml_vk_codegen_dispatch_args(ctx, push_constants, push_constants_size, descriptor_buffer_infos, *ctx->epilogue, args);
+        descriptor_buffer_infos = args.buffers;
+        push_constants = push_constant_data(args.push_constants);
+        push_constants_size = push_constant_size(args.push_constants);
     }
 #endif
     const uint32_t wg0 = CEIL_DIV(elements[0], pipeline->wg_denoms[0]);
@@ -317,7 +314,7 @@ inline void ggml_vk_dispatch_pipeline(ggml_backend_vk_context* ctx, vk_context& 
     GGML_ASSERT(ctx->descriptor_set_idx < ctx->descriptor_sets.size());
     GGML_ASSERT(descriptor_buffer_infos.size() <= MAX_PARAMETER_COUNT);
     GGML_ASSERT(pipeline->parameter_count == descriptor_buffer_infos.size());
-    GGML_ASSERT(pipeline->push_constant_size == push_constant_size(push_constants));
+    GGML_ASSERT(pipeline->push_constant_size == push_constants_size);
 
     const uint32_t descriptor_set_idx = ctx->descriptor_set_idx++;
     vk::DescriptorSet& descriptor_set = ctx->descriptor_sets[descriptor_set_idx];
@@ -350,7 +347,7 @@ inline void ggml_vk_dispatch_pipeline(ggml_backend_vk_context* ctx, vk_context& 
         bindings.assign(descriptor_buffer_infos.begin(), descriptor_buffer_infos.end());
     }
 
-    subctx->s->buffer->buf.pushConstants(pipeline->layout, vk::ShaderStageFlagBits::eCompute, 0, push_constant_size(push_constants), push_constant_data(push_constants));
+    subctx->s->buffer->buf.pushConstants(pipeline->layout, vk::ShaderStageFlagBits::eCompute, 0, push_constants_size, push_constants);
     subctx->s->buffer->buf.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline->pipeline);
     subctx->s->buffer->buf.bindDescriptorSets(vk::PipelineBindPoint::eCompute,
                                 pipeline->layout,
@@ -361,5 +358,11 @@ inline void ggml_vk_dispatch_pipeline(ggml_backend_vk_context* ctx, vk_context& 
         ggml_vk_debug_label dbg(subctx, pipeline->name, wg0, wg1, wg2);
         subctx->s->buffer->buf.dispatch(wg0, wg1, wg2);
     }
+}
+
+template <typename T>
+inline void ggml_vk_dispatch_pipeline(ggml_backend_vk_context* ctx, vk_context& subctx, vk_pipeline& pipeline, std::initializer_list<vk::DescriptorBufferInfo> const& descriptor_buffer_infos, const T &push_constants, std::array<uint32_t, 3> elements) {
+    ggml_vk_dispatch_pipeline_impl(ctx, subctx, pipeline, descriptor_buffer_infos, push_constant_data(push_constants),
+                                   push_constant_size(push_constants), elements);
 }
 
