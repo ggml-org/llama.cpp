@@ -1314,11 +1314,35 @@ private:
                     total += size;
                 }
                 SRV_TRC("[mtmd] estimated worst-case memory usage of mmproj is %.2f MiB (took %.2f ms)\n", total / (1024.0 * 1024.0), t_elapsed / 1000.0);
-                // fit_params_target is indexed by the model's devices, not by the global device list,
-                // so the margins are matched to the model's devices by the fit itself
-                for (auto & [dev, size] : mmproj_mem) {
-                    SRV_DBG("[mtmd] adding %.2f MiB to the fit target for device %s\n", size / (1024.0 * 1024.0), ggml_backend_dev_name(dev));
-                    params_base.fit_params_target_dev.emplace_back(dev, size);
+                GGML_ASSERT(!params_base.fit_params_target.empty());
+                // fit_params_target is indexed by the model's devices, which can differ from the global device list
+                std::vector<ggml_backend_dev_t> model_devs;
+                const llama_model_params mparams_fit = common_model_params_to_llama(params_base);
+                if (!common_fit_get_model_devices(params_base.model.get_paths(), &mparams_fit, model_devs,
+                        params_base.verbosity >= LOG_LEVEL_DEBUG ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR)) {
+                    SRV_WRN("%s", "[mtmd] failed to get the devices of the model, not adding the mmproj to the fit targets\n");
+                } else {
+                    for (auto & [dev, size] : mmproj_mem) {
+                        // mmproj buffers in system memory have no device or a CPU device
+                        const bool is_host = dev == nullptr || ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU;
+                        size_t idx = SIZE_MAX;
+                        if (model_devs.empty()) {
+                            // without devices the fit uses the first target for system memory
+                            idx = is_host ? 0 : SIZE_MAX;
+                        } else {
+                            for (size_t i = 0; i < model_devs.size(); i++) {
+                                if (model_devs[i] == dev) {
+                                    idx = i;
+                                    break;
+                                }
+                            }
+                        }
+                        if (idx < params_base.fit_params_target.size()) {
+                            SRV_DBG("[mtmd] adding %.2f MiB to fit_params_target[%zu] for device %s\n",
+                                size / (1024.0 * 1024.0), idx, dev ? ggml_backend_dev_name(dev) : "CPU");
+                            params_base.fit_params_target[idx] += size;
+                        }
+                    }
                 }
             } else {
                 SRV_ERR("%s", "[mtmd] failed to get memory usage of mmproj\n");

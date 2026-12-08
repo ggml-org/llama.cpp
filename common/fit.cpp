@@ -264,8 +264,7 @@ common_device_memory_data_vec common_get_device_memory_data(
 static void common_params_fit_impl(
         const std::vector<std::string> & paths_model, struct llama_model_params * mparams, struct llama_context_params * cparams,
         float * tensor_split, struct llama_model_tensor_buft_override * tensor_buft_overrides,
-        size_t * margins_s, uint32_t n_ctx_min, const common_fit_extra_model * extra, enum ggml_log_level log_level,
-        const std::vector<std::pair<ggml_backend_dev_t, size_t>> * margins_dev) {
+        size_t * margins_s, uint32_t n_ctx_min, const common_fit_extra_model * extra, enum ggml_log_level log_level) {
     if (mparams->split_mode == LLAMA_SPLIT_MODE_TENSOR) {
         throw common_params_fit_exception("llama_params_fit is not implemented for SPLIT_MODE_TENSOR, abort");
     }
@@ -375,17 +374,6 @@ static void common_params_fit_impl(
     } else {
         for (size_t id = 0; id < nd; id++) {
             margins.push_back(margins_s[id]);
-        }
-        // margins_s is indexed by the model's devices, which can differ from the global device list
-        if (margins_dev != nullptr) {
-            for (const auto & [dev, size] : *margins_dev) {
-                for (size_t id = 0; id < nd; id++) {
-                    if (devs[id] == dev) {
-                        margins[id] += size;
-                        break;
-                    }
-                }
-            }
         }
     }
 
@@ -989,6 +977,32 @@ static void common_params_fit_impl(
     set_ngl_tensor_split_tbo(ngl_per_device, overflow_bufts, *mparams);
 }
 
+bool common_fit_get_model_devices(
+        const std::vector<std::string> & paths_model,
+        const llama_model_params * mparams,
+        std::vector<ggml_backend_dev_t> & devs,
+        ggml_log_level log_level) {
+    common_fit_log_scope log_scope(log_level);
+
+    llama_model_params mparams_copy = *mparams;
+    mparams_copy.no_alloc                    = true;
+    mparams_copy.load_mode                   = LLAMA_LOAD_MODE_NONE;
+    mparams_copy.progress_callback           = nullptr;
+    mparams_copy.progress_callback_user_data = nullptr;
+
+    llama_model * model = common_model_load(paths_model, mparams_copy);
+    if (model == nullptr) {
+        return false;
+    }
+
+    devs.clear();
+    for (int32_t i = 0; i < llama_model_n_devices(model); i++) {
+        devs.push_back(llama_model_get_device(model, i));
+    }
+    llama_model_free(model);
+    return true;
+}
+
 enum common_params_fit_status common_fit_params(
         const std::vector<std::string> & paths_model,
         llama_model_params * mparams,
@@ -998,12 +1012,11 @@ enum common_params_fit_status common_fit_params(
         size_t * margins,
         uint32_t n_ctx_min,
         const common_fit_extra_model * extra,
-        ggml_log_level log_level,
-        const std::vector<std::pair<ggml_backend_dev_t, size_t>> * margins_dev) {
+        ggml_log_level log_level) {
     const int64_t t0_us = llama_time_us();
     common_params_fit_status status = COMMON_PARAMS_FIT_STATUS_SUCCESS;
     try {
-        common_params_fit_impl(paths_model, mparams, cparams, tensor_split, tensor_buft_overrides, margins, n_ctx_min, extra, log_level, margins_dev);
+        common_params_fit_impl(paths_model, mparams, cparams, tensor_split, tensor_buft_overrides, margins, n_ctx_min, extra, log_level);
         LOG_TRC("%s: successfully fit params to free device memory\n", __func__);
     } catch (const common_params_fit_exception & e) {
         LOG_WRN("%s: failed to fit params to free device memory: %s\n", __func__, e.what());

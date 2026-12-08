@@ -36,8 +36,16 @@ common_params_fit_status common_fit_params(
                              size_t * margins,               // margins of memory to leave per device in bytes
                            uint32_t   n_ctx_min,             // minimum context size to set when trying to reduce memory use
        const common_fit_extra_model * extra,                  // model to fit alongside the main one, nullptr if there is none
-                     ggml_log_level   log_level,             // minimum log level to print during fitting, lower levels go to debug log
-    const std::vector<std::pair<ggml_backend_dev_t, size_t>> * margins_dev = nullptr); // extra margins by device, added to margins
+                     ggml_log_level   log_level);            // minimum log level to print during fitting, lower levels go to debug log
+
+// gets the devices that the model is loaded on with mparams, in the order in which common_fit_params indexes margins
+//   - this can differ from the global device list, e.g. because of skipped iGPUs, --device or RPC servers
+//   - only the model metadata is loaded, returns false if the model cannot be loaded
+bool common_fit_get_model_devices(
+     const std::vector<std::string> & paths_model,
+           const llama_model_params * mparams,
+    std::vector<ggml_backend_dev_t> & devs,
+                     ggml_log_level   log_level);
 
 // print estimated memory to stdout
 void common_fit_print(
