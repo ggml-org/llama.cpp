@@ -757,18 +757,25 @@ def test_anthropic_top_k():
 
 # Error handling tests
 
-def test_anthropic_missing_messages():
-    """Test error when messages are missing"""
+@pytest.mark.parametrize("endpoint", ["/v1/messages", "/v1/messages/count_tokens"])
+@pytest.mark.parametrize("request_fields", [
+    pytest.param({}, id="missing"),
+    pytest.param({"messages": "Hello"}, id="string"),
+    pytest.param({"messages": None}, id="null"),
+    pytest.param({"messages": {"role": "user", "content": "Hello"}}, id="object"),
+])
+def test_anthropic_invalid_messages(endpoint: str, request_fields: dict):
     server.start()
 
-    res = server.make_request("POST", "/v1/messages", data={
+    res = server.make_request("POST", endpoint, data={
         "model": "test",
-        "max_tokens": 50
-        # missing "messages" field
+        "max_tokens": 2,
+        "system": "Reply briefly.",
+        **request_fields,
     })
 
-    # Should return an error (400 or 500)
-    assert res.status_code >= 400
+    assert res.status_code == 400, res.body
+    assert res.body["error"]["type"] == "invalid_request_error"
 
 
 def test_anthropic_empty_messages():
