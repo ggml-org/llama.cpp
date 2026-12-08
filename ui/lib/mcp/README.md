@@ -4,6 +4,11 @@
 
 It knows no app and no framework. The app keeps its own state (Llama Chat's `mcpStore` and sign-in flow are Svelte runes) and hands the client what it needs once.
 
+| Entry                          | What it holds                                                                                          |
+| ------------------------------ | ------------------------------------------------------------------------------------------------------ |
+| `@ggml-org/llama-mcp`          | Plain TypeScript: connections, tools, prompts, resources and OAuth sign-in.                            |
+| `@ggml-org/llama-mcp/logo.svg` | The MCP logo, drawn in the current text color, for the app to inline in its own markup (Vite: `?raw`). |
+
 ## Use
 
 ```ts

@@ -136,6 +136,11 @@ export default defineConfig(({ command, mode }) => {
 					find: /^@ggml-org\/llama-huggingface$/,
 					replacement: resolve(LLAMA_HUGGINGFACE_ROOT, 'src/index.ts')
 				},
+				// the package's logo, which the app imports as a string (?raw)
+				{
+					find: /^@ggml-org\/llama-mcp\/logo\.svg/,
+					replacement: resolve(LLAMA_MCP_ROOT, 'src/logo.svg')
+				},
 				{ find: /^@ggml-org\/llama-mcp$/, replacement: resolve(LLAMA_MCP_ROOT, 'src/index.ts') },
 				{ find: /^@ggml-org\/llama-harness\/trace$/, replacement: LLAMA_HARNESS_TRACE_ENTRY },
 				{

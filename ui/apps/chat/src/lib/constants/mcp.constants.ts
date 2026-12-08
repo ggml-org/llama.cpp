@@ -1,9 +1,8 @@
-import { MCP_CLIENT_DEFAULTS } from '@ggml-org/llama-mcp';
+import { MCP_CLIENT_DEFAULTS, MCPTransportType } from '@ggml-org/llama-mcp';
 import Globe from '@lucide/svelte/icons/globe';
 import Radio from '@lucide/svelte/icons/radio';
 import Zap from '@lucide/svelte/icons/zap';
 import { MimeTypeImage } from '#lib/enums/files.enums.ts';
-import { MCPTransportType } from '#lib/enums/index.ts';
 import type { Implementation } from '#lib/types/index.ts';
 import type { Component } from 'svelte';
 

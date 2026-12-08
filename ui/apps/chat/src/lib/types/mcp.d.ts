@@ -3,15 +3,13 @@ import type {
 	ClientCapabilities,
 	Implementation,
 	MCPConnectionLog,
+	MCPConnectionPhase,
 	MCPServerConfig,
-	MCPServerInfo
+	MCPServerInfo,
+	MCPTransportType
 } from '@ggml-org/llama-mcp';
 import type { ColorMode } from '#lib/enums/index.ts';
-import type {
-	HealthCheckStatus,
-	MCPConnectionPhase,
-	MCPTransportType
-} from '#lib/enums/mcp.enums.ts';
+import type { HealthCheckStatus } from '#lib/enums/mcp.enums.ts';
 import type { ServerToolType } from '#lib/enums/tools.enums.ts';
 
 // the MCP client's own types, in the package

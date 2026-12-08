@@ -1,8 +1,7 @@
 <script lang="ts">
 	import { Badge } from '@ggml-org/llama-ui/ui/badge';
 	import { ExternalLink } from '@lucide/svelte';
-	import { McpLogo } from '#lib/components/app/misc/index.ts';
-	import { TruncatedText } from '#lib/components/app/misc/index.ts';
+	import { McpLogo, TruncatedText } from '#lib/components/app/misc/index.ts';
 	import type { MCPServerInfo } from '#lib/types/index.ts';
 	import { sanitizeExternalUrl } from '#lib/utils/index.ts';
 

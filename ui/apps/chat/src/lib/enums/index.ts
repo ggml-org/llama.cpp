@@ -59,15 +59,7 @@ export {
 
 export { HfModelSort, SidecarForm } from './huggingface.enums';
 
-export {
-	MCPConnectionPhase,
-	MCPLogLevel,
-	MCPTransportType,
-	HealthCheckStatus,
-	MCPContentType,
-	MCPRefType,
-	JsonSchemaType
-} from './mcp.enums';
+export { HealthCheckStatus, JsonSchemaType } from './mcp.enums';
 
 export {
 	ModelAuxSidecar,

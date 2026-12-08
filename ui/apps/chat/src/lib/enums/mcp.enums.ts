@@ -1,12 +1,3 @@
-// the MCP protocol's own enums live in the MCP client
-export {
-	MCPConnectionPhase,
-	MCPContentType,
-	MCPLogLevel,
-	MCPRefType,
-	MCPTransportType
-} from '@ggml-org/llama-mcp';
-
 /**
  * Health check status for MCP servers
  */

@@ -13,7 +13,8 @@
   "type": "module",
   "sideEffects": false,
   "exports": {
-    ".": "./src/index.ts"
+    ".": "./src/index.ts",
+    "./logo.svg": "./src/logo.svg"
   },
   "scripts": {
     "check": "tsc --noEmit",

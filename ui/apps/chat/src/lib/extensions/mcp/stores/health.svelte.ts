@@ -8,8 +8,9 @@
  */
 
 import { MCPService } from '../client';
+import { MCPConnectionPhase, MCPLogLevel } from '@ggml-org/llama-mcp';
 import { DEFAULT_MCP_CONFIG } from '#lib/constants/index.ts';
-import { HealthCheckStatus, MCPConnectionPhase, MCPLogLevel } from '#lib/enums/index.ts';
+import { HealthCheckStatus } from '#lib/enums/index.ts';
 import type {
 	ClientCapabilities,
 	HealthCheckParams,

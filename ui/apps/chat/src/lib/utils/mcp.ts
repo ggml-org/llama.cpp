@@ -1,5 +1,5 @@
 import { extractRootDomain } from './url';
-import type { MCPIcon } from '@ggml-org/llama-mcp';
+import { type MCPIcon, MCPLogLevel, MCPTransportType } from '@ggml-org/llama-mcp';
 import AlertTriangle from '@lucide/svelte/icons/alert-triangle';
 import Code from '@lucide/svelte/icons/code';
 import Database from '@lucide/svelte/icons/database';
@@ -28,8 +28,6 @@ import {
 import {
 	ColorMode,
 	HealthCheckStatus,
-	MCPLogLevel,
-	MCPTransportType,
 	MimeTypePrefix,
 	MimeTypeText,
 	UrlProtocol

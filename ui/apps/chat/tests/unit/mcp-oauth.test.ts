@@ -6,12 +6,12 @@
 // a refused refresh asks for a sign-in again, and sign-out revokes.
 
 import { createOAuthMcpServer, ISSUER, MCP_URL } from './fixtures/oauth-mcp-server';
+import { MCPConnectionPhase, MCPTransportType } from '@ggml-org/llama-mcp';
 import {
 	CORS_PROXY,
 	CORS_PROXY_ENDPOINT,
 	MCP_OAUTH_LOCALSTORAGE_KEY
 } from '#lib/constants/index.ts';
-import { MCPConnectionPhase, MCPTransportType } from '#lib/enums/index.ts';
 import {
 	McpCredentialsRequiredError,
 	mcpOAuthRedirectUrl,

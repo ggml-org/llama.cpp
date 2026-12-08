@@ -1,10 +1,6 @@
+import { MCPConnectionPhase, MCPLogLevel, MCPTransportType } from '@ggml-org/llama-mcp';
 import type { OAuthDiscoveryState } from '@modelcontextprotocol/client';
-import {
-	HealthCheckStatus,
-	MCPConnectionPhase,
-	MCPLogLevel,
-	MCPTransportType
-} from '#lib/enums/index.ts';
+import { HealthCheckStatus } from '#lib/enums/index.ts';
 import { mcpOAuthRedirectUrl, mcpOAuthStorage } from '#lib/extensions/mcp/client.ts';
 import { mcpOAuthFlow } from '#lib/extensions/mcp/oauth/flow.svelte.ts';
 import { mcpStore } from '#lib/extensions/mcp/stores/index.svelte.ts';
