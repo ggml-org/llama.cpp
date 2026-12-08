@@ -360,8 +360,8 @@ llama_context::llama_context(
     cparams.kv_ram_mib = params.kv_ram_mib ? params.kv_ram_mib : 1024;
     cparams.kv_ssd_dir = params.kv_ssd_dir;
 
-    if (cparams.kv_ssd && model.arch != LLM_ARCH_QWEN4EXP) {
-        LLAMA_LOG_WARN("%s: --kv-ssd is currently only supported for qwen4exp; disabling\n", __func__);
+    if (cparams.kv_ssd && (model.arch != LLM_ARCH_QWEN4EXP || hparams.indexer_kpool == 0)) {
+        LLAMA_LOG_WARN("%s: --kv-ssd is currently only supported for sparse qwen4exp models; disabling\n", __func__);
         cparams.kv_ssd = false;
     }
 

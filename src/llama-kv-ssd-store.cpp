@@ -16,7 +16,12 @@
 #        define NOMINMAX
 #    endif
 #    include <windows.h>
-#    include <ioringapi.h>
+#    if defined(__has_include)
+#        if __has_include(<ioringapi.h>)
+#            include <ioringapi.h>
+#            define LLAMA_KV_SSD_HAS_IORING 1
+#        endif
+#    endif
 #else
 #    include <cerrno>
 #    include <fcntl.h>
@@ -61,6 +66,7 @@ std::string wide_to_utf8(const std::wstring & w) {
 
 // Dynamically resolved Win11 IoRing API from kernelbase.dll so binaries still load on older Windows
 // and do not require linking OneCore.lib.
+#ifdef LLAMA_KV_SSD_HAS_IORING
 struct ioring_api {
     using fn_create           = HRESULT(WINAPI *)(IORING_VERSION, IORING_CREATE_FLAGS, UINT32, UINT32, HIORING *);
     using fn_close            = HRESULT(WINAPI *)(HIORING);
@@ -98,7 +104,8 @@ struct ioring_api {
         return api;
     }
 };
-#endif
+#endif // LLAMA_KV_SSD_HAS_IORING
+#endif // _WIN32
 
 } // namespace
 
@@ -106,12 +113,14 @@ struct llama_kv_ssd_store::impl {
 #ifdef _WIN32
     HANDLE                        h_rw             = INVALID_HANDLE_VALUE;
     HANDLE                        h_iocp           = nullptr;
+#    ifdef LLAMA_KV_SSD_HAS_IORING
     HIORING                       ring             = nullptr;
     UINT32                        ring_depth       = 512;
     bool                          file_registered  = false;
     uint8_t *                     reg_buf_base     = nullptr;
     size_t                        reg_buf_bytes    = 0;
     size_t                        inflight_count   = 0;
+#    endif
     bool                          sync_fallback_ok = true;
     std::vector<OVERLAPPED>       ovs;
     std::vector<OVERLAPPED_ENTRY> entries;
@@ -134,7 +143,7 @@ bool llama_kv_ssd_store::is_open() const {
 }
 
 bool llama_kv_ssd_store::using_ioring() const {
-#ifdef _WIN32
+#ifdef LLAMA_KV_SSD_HAS_IORING
     return impl_ != nullptr && impl_->ring != nullptr;
 #else
     return false;
@@ -142,7 +151,7 @@ bool llama_kv_ssd_store::using_ioring() const {
 }
 
 bool llama_kv_ssd_store::ioring_registered() const {
-#ifdef _WIN32
+#ifdef LLAMA_KV_SSD_HAS_IORING
     return impl_ != nullptr && impl_->ring != nullptr && impl_->file_registered && impl_->reg_buf_base != nullptr;
 #else
     return false;
@@ -153,7 +162,7 @@ bool llama_kv_ssd_store::register_read_buffer(void * base_aligned, size_t bytes)
     if (!is_open()) {
         return false;
     }
-#ifdef _WIN32
+#ifdef LLAMA_KV_SSD_HAS_IORING
     if (impl_->ring == nullptr) {
         return true;
     }
@@ -260,6 +269,7 @@ bool llama_kv_ssd_store::open(const std::string & dir, uint64_t block_bytes, uin
         return false;
     }
 
+#ifdef LLAMA_KV_SSD_HAS_IORING
     const ioring_api & api = ioring_api::get();
     if (api.loaded) {
         IORING_CREATE_FLAGS cf{};
@@ -286,7 +296,9 @@ bool llama_kv_ssd_store::open(const std::string & dir, uint64_t block_bytes, uin
         }
     }
 
-    if (im->ring == nullptr) {
+    if (im->ring == nullptr)
+#endif
+    {
         im->h_iocp = CreateIoCompletionPort(im->h_rw, nullptr, 1, 1);
         if (!im->h_iocp) {
             if (err) {
@@ -344,10 +356,12 @@ void llama_kv_ssd_store::close() {
         return;
     }
 #ifdef _WIN32
+#    ifdef LLAMA_KV_SSD_HAS_IORING
     if (impl_->ring) {
         ioring_api::get().close(impl_->ring);
         impl_->ring = nullptr;
     }
+#    endif
     if (impl_->h_iocp) {
         CloseHandle(impl_->h_iocp);
         impl_->h_iocp = nullptr;
@@ -451,6 +465,7 @@ bool llama_kv_ssd_store::read_blocks_batch(const read_req * reqs, size_t count) 
     }
 
 #ifdef _WIN32
+#    ifdef LLAMA_KV_SSD_HAS_IORING
     if (impl_->ring != nullptr) {
         const ioring_api &      api      = ioring_api::get();
         const IORING_HANDLE_REF file_ref = impl_->file_registered
@@ -488,6 +503,7 @@ bool llama_kv_ssd_store::read_blocks_batch(const read_req * reqs, size_t count) 
         }
         return true;
     }
+#    endif
 
     if (impl_->ovs.size() < count) {
         impl_->ovs.resize(count);
@@ -552,7 +568,7 @@ bool llama_kv_ssd_store::submit_read_batch(const read_req * reqs, size_t count) 
         return false;
     }
     if (count == 0) {
-#ifdef _WIN32
+#ifdef LLAMA_KV_SSD_HAS_IORING
         impl_->inflight_count = 0;
 #endif
         impl_->sync_fallback_ok = true;
@@ -562,7 +578,7 @@ bool llama_kv_ssd_store::submit_read_batch(const read_req * reqs, size_t count) 
     for (size_t i = 0; i < count; ++i) {
         if (reqs[i].n_blocks == 0 || reqs[i].block_id + reqs[i].n_blocks > max_blocks_ ||
             !is_aligned_ptr(reqs[i].dst_aligned)) {
-#ifdef _WIN32
+#ifdef LLAMA_KV_SSD_HAS_IORING
             impl_->inflight_count = 0;
 #endif
             impl_->sync_fallback_ok = false;
@@ -570,7 +586,7 @@ bool llama_kv_ssd_store::submit_read_batch(const read_req * reqs, size_t count) 
         }
     }
 
-#ifdef _WIN32
+#ifdef LLAMA_KV_SSD_HAS_IORING
     if (impl_->ring != nullptr && count <= impl_->ring_depth) {
         const ioring_api &      api      = ioring_api::get();
         const IORING_HANDLE_REF file_ref = impl_->file_registered
@@ -613,7 +629,7 @@ bool llama_kv_ssd_store::wait_read_batch() {
     if (!is_open()) {
         return false;
     }
-#ifdef _WIN32
+#ifdef LLAMA_KV_SSD_HAS_IORING
     if (impl_->ring != nullptr && impl_->inflight_count > 0) {
         const ioring_api & api = ioring_api::get();
         const size_t       n   = impl_->inflight_count;
