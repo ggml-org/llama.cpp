@@ -1590,9 +1590,8 @@ struct ggml_cuda_mm_fusion_args_device {
     float glu_limit = 0.0f;
     const void * shared_up = nullptr;
     const void * shared_gate = nullptr;
-    void * shared_dst = nullptr;
+    void * shared_dst = nullptr; // of the type of dst
     uint32_t shared_stride_col_dst = 0;
-    ggml_type type_dst = GGML_TYPE_F32; // MMVQ and MMQ: the type of dst (and shared_dst)
 };
 
 struct ggml_cuda_kernel_launch_params {
