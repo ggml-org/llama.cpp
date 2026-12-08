@@ -9,7 +9,6 @@
 		McpServerCardSkeleton
 	} from '#lib/extensions/mcp/components/index.ts';
 	import McpLlamaServerCard from '#lib/extensions/mcp/components/McpLlamaServerCard.svelte';
-	import McpLlamaServerHowTo from '#lib/extensions/mcp/components/McpLlamaServerHowTo.svelte';
 	import { HealthCheckStatus } from '#lib/extensions/mcp/enums.ts';
 	import { llamaServerMcpServers } from '#lib/extensions/mcp/llama-server.ts';
 	import { mcpStore } from '#lib/extensions/mcp/stores/index.svelte.ts';
@@ -86,8 +85,6 @@
 				</Empty.Content>
 			</Empty.Root>
 		</div>
-
-		<McpLlamaServerHowTo />
 	{:else}
 		<div
 			class="grid gap-4 {className}"
@@ -145,7 +142,5 @@
 				</Empty.Root>
 			{/if}
 		</div>
-
-		<McpLlamaServerHowTo class="mt-4" />
 	{/if}
 </div>

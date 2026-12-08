@@ -2,6 +2,7 @@
 	import { Button } from '@ggml-org/llama-ui/ui/button';
 	import * as Dialog from '@ggml-org/llama-ui/ui/dialog';
 	import {
+		DISMISSED_MCP_STDIO_HOW_TO_LOCALSTORAGE_KEY,
 		DISMISSED_RECOMMENDED_MCP_SERVERS_LOCALSTORAGE_KEY,
 		HEADERS,
 		MCP_SERVER_ID_PREFIX
@@ -9,8 +10,10 @@
 	import { BooleanString } from '#lib/enums/index.ts';
 	import { REDACTED_HEADERS } from '#lib/extensions/mcp/client.ts';
 	import { McpServerCardCompact, McpServerForm } from '#lib/extensions/mcp/components/index.ts';
+	import McpLlamaServerHowTo from '#lib/extensions/mcp/components/McpLlamaServerHowTo.svelte';
 	import { RECOMMENDED_MCP_SERVERS } from '#lib/extensions/mcp/constants/index.ts';
 	import { HealthCheckStatus } from '#lib/extensions/mcp/enums.ts';
+	import { llamaServerMcpServers } from '#lib/extensions/mcp/llama-server.ts';
 	import { mcpStore } from '#lib/extensions/mcp/stores/index.svelte.ts';
 	import { deviceStore } from '#lib/stores/index.ts';
 	import { canonicalizeServerUrl, parseHeadersToArray, uuid } from '#lib/utils/index.ts';
@@ -123,6 +126,21 @@
 	}
 
 	let recommendationsDismissed = $state<boolean>(readRecommendationsDismissed());
+
+	// how to add a local (stdio) server through llama-server: not needed once it runs some, and
+	// gone for good once dismissed
+	let stdioHowToDismissed = $state(
+		browser &&
+			localStorage.getItem(DISMISSED_MCP_STDIO_HOW_TO_LOCALSTORAGE_KEY) === BooleanString.TRUE
+	);
+	let showStdioHowTo = $derived(!stdioHowToDismissed && llamaServerMcpServers().length === 0);
+
+	function dismissStdioHowTo() {
+		stdioHowToDismissed = true;
+
+		if (browser)
+			localStorage.setItem(DISMISSED_MCP_STDIO_HOW_TO_LOCALSTORAGE_KEY, BooleanString.TRUE);
+	}
 
 	// Read-only once a recommendation is picked: switch is disabled, so we keep
 	// the Authorization field in sync with the requirement.
@@ -294,6 +312,10 @@
 					urlError={newServerUrl ? newServerUrlError : null}
 					useProxy={newServerUseProxy}
 				/>
+
+				{#if showStdioHowTo}
+					<McpLlamaServerHowTo onDismiss={dismissStdioHowTo} />
+				{/if}
 			</div>
 
 			<Dialog.Footer>
