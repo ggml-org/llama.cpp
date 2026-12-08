@@ -1,7 +1,7 @@
 # llama.cpp for FreeTPU Accelerator
 
 > [!WARNING]
-> **Precision & quality loss:** The FreeTPU backend currently accelerates `F32` `MUL_MAT` by dynamically quantizing weights to `Q8_0` and running `INT8` matmuls on the Tensor G5 EdgeTPU via `freetpu_gemm_matmul_f32_q8_0`. This causes noticeable perplexity degradation compared to CPU `F32` (for example, `SmolLM2-135M-Instruct-f32` WikiText-2 PPL increases from `18.92` to `19.67`). Ops with `GGML_PREC_F32`/`GGML_PREC_BF16`, attached source scales, `GGML_HINT_SRC0_IS_HADAMARD`, small batches (`M < 16`), `K % 32 != 0`, or `K > 133144` fall back to the CPU.
+> **Precision & quality loss:** The FreeTPU backend currently supports `F32` matrix multiplication by downscaling to `INT8`. This causes noticeable quality degradation, compared to running it on the CPU. If possible, use an INT8-native model to reduce the quality degradation.
 
 ## Background
 

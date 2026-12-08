@@ -84,18 +84,6 @@ static void ggml_backend_freetpu_buffer_get_tensor(
     std::memcpy(data, static_cast<const char *>(tensor->data) + offset, size);
 }
 
-static bool ggml_backend_freetpu_buffer_cpy_tensor(
-        ggml_backend_buffer_t buffer,
-        const ggml_tensor *   src,
-        ggml_tensor *         dst) {
-    GGML_UNUSED(buffer);
-    if (ggml_backend_buffer_is_host(src->buffer)) {
-        std::memcpy(dst->data, src->data, ggml_nbytes(src));
-        return true;
-    }
-    return false;
-}
-
 static void ggml_backend_freetpu_buffer_clear(ggml_backend_buffer_t buffer, uint8_t value) {
     auto * ctx = static_cast<ggml_backend_freetpu_buffer_context *>(buffer->context);
     if (ctx != nullptr && ctx->data != nullptr && ctx->size > 0) {
@@ -112,7 +100,7 @@ static const ggml_backend_buffer_i ggml_backend_freetpu_buffer_i = {
     /* .get_tensor      = */ ggml_backend_freetpu_buffer_get_tensor,
     /* .set_tensor_2d   = */ nullptr,
     /* .get_tensor_2d   = */ nullptr,
-    /* .cpy_tensor      = */ ggml_backend_freetpu_buffer_cpy_tensor,
+    /* .cpy_tensor      = */ nullptr,
     /* .clear           = */ ggml_backend_freetpu_buffer_clear,
     /* .reset           = */ nullptr,
     /* .set_tensor_n    = */ nullptr,
