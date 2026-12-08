@@ -1964,6 +1964,13 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
     test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {12, 1}, 32768, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 1, 2, 3}, true, false, 2048));
     test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {12, 1}, 32768, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0, {0, 1, 2, 3}, true, false, 2048));
     test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {12, 1}, 32768, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F8_E4M3, GGML_TYPE_F8_E4M3, {0, 1, 2, 3}, true, false, 2048));
+    // ManifoldKV 2-bit and 4-bit KV cache FlashAttention cases
+    for (int64_t hs : { 64, 128, 256 }) {
+        for (ggml_type mkv_t : { GGML_TYPE_MKV2, GGML_TYPE_MKV4 }) {
+            test_cases.emplace_back(new test_flash_attn_ext(hs, hs, 2, {4, 1}, 256, 1, true, false, 0, 0, GGML_PREC_F32, mkv_t, mkv_t));
+            test_cases.emplace_back(new test_flash_attn_ext(hs, hs, 2, {4, 1}, 256, 4, true, false, 0, 0, GGML_PREC_F32, mkv_t, mkv_t));
+        }
+    }
     // single head with quantized K (MMQ on Vulkan)
     test_cases.emplace_back(new test_flash_attn_ext(128, 128, 1, { 1, 1}, 8192, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 1, 2, 3}, true, false, 512));
     test_cases.emplace_back(new test_flash_attn_ext(128, 128, 1, { 1, 1}, 8192, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q4_1, GGML_TYPE_Q4_1, {0, 1, 2, 3}, true, false, 512));
