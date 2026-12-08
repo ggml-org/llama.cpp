@@ -26,16 +26,14 @@ bool ggml_vk_codegen_enabled(const vk_device & device) {
 std::vector<vk_epilogue> & vk_epilogue_cache::get(uint64_t uid, int n_nodes) {
     auto it = graphs.find(uid);
     if (it == graphs.end()) {
-        // Over budget, reuse the storage of the least recently used graph. Its epilogues were found
-        // for another uid, so they will be searched for again.
-        std::vector<vk_epilogue> storage;
-        if (!graphs.empty() && nodes + n_nodes > max_nodes) {
+        // Over budget, drop the least recently used graphs.
+        while (!graphs.empty() && nodes + n_nodes > max_nodes) {
             auto lru = std::min_element(graphs.begin(), graphs.end(),
                 [](const auto & a, const auto & b) { return a.second.last_use < b.second.last_use; });
-            storage = std::move(lru->second.epilogues);
+            nodes -= lru->second.epilogues.size();
             graphs.erase(lru);
         }
-        it = graphs.emplace(uid, graph{ 0, std::move(storage) }).first;
+        it = graphs.emplace(uid, graph{}).first;
     }
     graph & g = it->second;
     if (g.epilogues.size() < (size_t) n_nodes) {
