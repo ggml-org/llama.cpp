@@ -13,7 +13,7 @@
 
 	const toolsPanel = useToolsPanel();
 
-	const groups = $derived([...toolsPanel.categoryGroups, ...toolsPanel.mcpGroups]);
+	const groups = $derived([...toolsPanel.categoryGroups, ...toolsPanel.providerGroups]);
 	const enabledCount = $derived(
 		groups.reduce((count, group) => count + toolsPanel.getEnabledToolCount(group), 0)
 	);

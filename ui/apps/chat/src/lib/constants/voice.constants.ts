@@ -1,5 +1,7 @@
 import { STORAGE_APP_NAME } from './storage.constants';
+import { VOICE_WAVEFORM_DEFAULT_LABEL } from '@ggml-org/llama-ui/constants';
 import { VoiceRecordingBarStatus } from '@ggml-org/llama-ui/voice';
+import { VOICE_ERROR_MESSAGE } from '@ggml-org/llama-voice';
 import { ChatFormVoiceState } from '#lib/enums/voice.enums.ts';
 
 /** What the chat form's microphone says it will do, or why it can't, on its button. */
@@ -17,7 +19,7 @@ export const VOICE_MODE_MESSAGE = {
 	tooQuiet:
 		'Your microphone sounds quiet. Move closer, or turn its input level up in your system settings.',
 	transcribing: 'Transcribing...',
-	transcriptionFailed: 'Transcription failed',
+	transcriptionFailed: VOICE_ERROR_MESSAGE.transcriptionFailed,
 	unavailable:
 		'No model with audio input is available. In router mode, load one or pick a transcription model in Settings > Voice.',
 	voiceMessage: 'Send a voice message'
@@ -105,7 +107,7 @@ export const VOICE_SETTINGS_LABEL = {
 } as const;
 
 /** What a voice message attachment is called, in place of its file name. */
-export const VOICE_MESSAGE_LABEL = 'Voice message';
+export const VOICE_MESSAGE_LABEL = VOICE_WAVEFORM_DEFAULT_LABEL;
 
 /**
  * The Transcription model setting's Automatic choice: the chat model when it hears, else a

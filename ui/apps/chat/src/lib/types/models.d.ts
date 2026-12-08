@@ -44,7 +44,7 @@ export interface ModelDownloadFileProgress {
 }
 
 /** Progress of an in-flight download, summed across its files. */
-export interface ModelDownloadProgress extends LlamaUiModelDownloadProgress {
+export interface ModelDownloadFilesProgress extends LlamaUiModelDownloadProgress {
 	/** Per-file progress keyed by file URL. */
 	files: Record<string, ModelDownloadFileProgress>;
 }
@@ -52,7 +52,7 @@ export interface ModelDownloadProgress extends LlamaUiModelDownloadProgress {
 /** One tracked download of the status feed, in flight or paused. */
 export interface ModelDownloadEntry {
 	isPaused: boolean;
-	progress: ModelDownloadProgress | null;
+	progress: ModelDownloadFilesProgress | null;
 	repoWithTag: string;
 }
 
@@ -97,16 +97,4 @@ export interface ModelRowDress {
 	hideOrgName: boolean;
 	/** The model's only file: the row says the model itself, there being no line above it. */
 	standalone?: boolean;
-}
-
-/** Sidecar file a listing reports as its own model entry, paired back to its model. */
-export interface ModelSidecarFile {
-	id: string;
-	kind: ModelSidecar;
-	/** Repo the sidecar belongs to, e.g. `ggml-org/Qwen3.6-35B-A3B-GGUF`. */
-	model: string;
-	/** Parameter count the sidecar reports, e.g. `35B-A3B`. */
-	params: string | null;
-	/** Quantization of the sidecar file, e.g. `Q4_0`. */
-	quant: string | null;
 }

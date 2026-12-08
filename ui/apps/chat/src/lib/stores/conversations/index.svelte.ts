@@ -894,7 +894,8 @@ class ConversationsStore implements ConversationsPreferencesHost {
 		const target = message as unknown as Record<string, unknown>;
 
 		for (const [key, value] of Object.entries(updates)) {
-			if (target[key] !== value) {
+			// an object is written as is: the stored one is a $state proxy, never `===` to the raw value
+			if ((typeof value === 'object' && value !== null) || target[key] !== value) {
 				target[key] = value;
 			}
 		}

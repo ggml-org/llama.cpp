@@ -27,14 +27,13 @@
 		ICON_CLASS_DEFAULT,
 		ICON_CLASS_SM,
 		ICON_CLASS_XS,
-		SETTINGS_KEYS,
 		SETTINGS_SEARCH_TEXT,
 		SETTINGS_SECTION_SLUGS,
 		settingsChatSections,
 		settingsSearchSections,
 		SIDEBAR_ACTIONS_ITEMS
 	} from '#lib/constants/index.ts';
-	import { KeyboardKey, SidebarAction } from '#lib/enums/index.ts';
+	import { KeyboardKey, SidebarAction, ToolSource } from '#lib/enums/index.ts';
 	import { useDebouncedSearch } from '#lib/hooks/use-debounced-search.svelte.ts';
 	import {
 		type ConversationContentMatch,
@@ -48,7 +47,6 @@
 		deviceStore,
 		modelsDiscoverStore,
 		serverStore,
-		settingsStore,
 		toolsStore,
 		uiStore
 	} from '#lib/stores/index.ts';
@@ -382,10 +380,9 @@
 		const found = searchSettingsSections(
 			settingsSearchSections({
 				apiKeyRequired: serverStore.asksForApiKey !== false,
-				chatsGetTools: toolsStore.isAvailable,
 				mcpServersShown: settingsChatSections(
 					agenticMode.enabled,
-					settingsStore.config[SETTINGS_KEYS.ENABLE_MCP] !== false,
+					toolsStore.isSourceEnabled(ToolSource.MCP),
 					false
 				).some((section) => section.slug === SETTINGS_SECTION_SLUGS.EXTENSIONS),
 				serverRunsAgents: agenticMode.enabled

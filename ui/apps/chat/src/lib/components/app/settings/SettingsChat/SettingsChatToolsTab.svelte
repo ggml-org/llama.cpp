@@ -4,14 +4,14 @@
 	import * as Select from '@ggml-org/llama-ui/ui/select';
 	import { Switch } from '@ggml-org/llama-ui/ui/switch';
 	import { ChevronDown, ChevronRight } from '@lucide/svelte';
-	import { McpServerIdentity, TruncatedText } from '#lib/components/app/index.ts';
+	import { TruncatedText } from '#lib/components/app/index.ts';
 	import {
 		ICON_CLASS_DEFAULT,
 		TOOL_SETTINGS_TEXT,
 		TOOL_SHOWN_ARG_PICK
 	} from '#lib/constants/index.ts';
 	import { useToolSettings } from '#lib/hooks/use-tool-settings.svelte.ts';
-	import { conversationsStore, mcpStore, permissionsStore, toolsStore } from '#lib/stores/index.ts';
+	import { conversationsStore, permissionsStore, toolsStore } from '#lib/stores/index.ts';
 	import { getToolArgNames, getToolDisplay } from '#lib/utils/index.ts';
 	import { SvelteSet } from 'svelte/reactivity';
 
@@ -51,17 +51,11 @@
 						<ChevronRight class="size-icon-sm shrink-0" />
 					{/if}
 
-					{@const faviconUrl = group.serverId ? mcpStore.getServerFavicon(group.serverId) : null}
+					{@const GroupIdentity = toolsStore.getGroupIdentity(group)}
 
 					<span class="inline-flex min-w-0 items-center gap-1.5 font-medium">
-						{#if group.source === 'mcp'}
-							<McpServerIdentity
-								displayName={group.label}
-								{faviconUrl}
-								iconClass={ICON_CLASS_DEFAULT}
-								iconRounded="rounded-sm"
-								showVersion={false}
-							/>
+						{#if GroupIdentity && group.serverId}
+							<GroupIdentity groupId={group.serverId} label={group.label} />
 						{:else}
 							<TruncatedText class="font-medium" text={group.label} />
 						{/if}
@@ -73,9 +67,11 @@
 
 					<!-- the category is switched on and off as a whole; its tools keep their checkboxes -->
 					<Switch
+						bind:checked={
+							() => conversationsStore.preferences.isGroupChecked(group),
+							() => void conversationsStore.preferences.toggleGroup(group)
+						}
 						aria-label="Enable {group.label}"
-						checked={conversationsStore.preferences.isGroupChecked(group)}
-						onCheckedChange={() => void conversationsStore.preferences.toggleGroup(group)}
 						onclick={(event) => event.stopPropagation()}
 					/>
 				</Collapsible.Trigger>
@@ -121,10 +117,11 @@
 
 								<div class="flex w-16 shrink-0 justify-center">
 									<Checkbox
-										checked={isEnabled}
+										bind:checked={
+											() => isEnabled,
+											() => void conversationsStore.preferences.toggleTool(entry.key)
+										}
 										class={ICON_CLASS_DEFAULT}
-										onCheckedChange={() =>
-											void conversationsStore.preferences.toggleTool(entry.key)}
 									/>
 								</div>
 
