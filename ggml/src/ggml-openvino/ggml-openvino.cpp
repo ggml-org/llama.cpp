@@ -20,7 +20,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <filesystem>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -298,7 +297,8 @@ static void * ggml_openvino_spill_map(size_t size, const char * dir) {
         DeleteFileA(path);
         return nullptr;
     }
-    // Sizing the section extends the file and reserves its space, so a full disk fails here and not on a page write.
+    // Sizing the section extends the file and reserves its space (on NTFS, not in a compressed directory), so a full
+    // disk fails here and not on a page write.
     HANDLE section = CreateFileMappingA(file, nullptr, PAGE_READWRITE, (DWORD) ((uint64_t) size >> 32),
                                         (DWORD) ((uint64_t) size & 0xffffffffu), nullptr);
     void * m = section != nullptr ? MapViewOfFile(section, FILE_MAP_ALL_ACCESS, 0, 0, size) : nullptr;
@@ -319,12 +319,19 @@ static void * ggml_openvino_spill_map(size_t size, const char * dir) {
 
 // Unmap a spill view, then close its file, which deletes it.
 static void ggml_openvino_spill_unmap(void * view) {
+    // take the file out of the map while the view still holds its address, so a new view there cannot take it
+    HANDLE file = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(spill_files_mutex);
+        auto it = spill_files.find(view);
+        if (it != spill_files.end()) {
+            file = it->second;
+            spill_files.erase(it);
+        }
+    }
     UnmapViewOfFile(view);
-    std::lock_guard<std::mutex> lock(spill_files_mutex);
-    auto it = spill_files.find(view);
-    if (it != spill_files.end()) {
-        CloseHandle(it->second);
-        spill_files.erase(it);
+    if (file != nullptr) {
+        CloseHandle(file);
     }
 }
 #endif
@@ -440,9 +447,9 @@ struct ggml_backend_openvino_buffer_context {
             if (data == nullptr) {
                 if (const double spill = ggml_openvino_spill_fraction(); spill > 0) {
 #ifdef _WIN32
-                    const std::string temp_dir = std::filesystem::temp_directory_path().string();
-                    const char * spill_dir =
-                        ggml_openvino_getenv_str("GGML_OPENVINO_COMPILE_MEM_SPILL_DIR", temp_dir.c_str());
+                    char temp_dir[MAX_PATH + 1] = "";  // GetTempPathA does not throw, unlike std::filesystem
+                    GetTempPathA(sizeof(temp_dir), temp_dir);
+                    const char * spill_dir = ggml_openvino_getenv_str("GGML_OPENVINO_COMPILE_MEM_SPILL_DIR", temp_dir);
 #else
                     const char * spill_dir =
                         ggml_openvino_getenv_str("GGML_OPENVINO_COMPILE_MEM_SPILL_DIR", "/var/tmp");

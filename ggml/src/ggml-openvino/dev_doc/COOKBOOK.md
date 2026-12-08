@@ -853,7 +853,7 @@ Pick the setting for your case:
 | Case | Setting |
 |---|---|
 | GPU or CPU, large model, Linux: the lowest peak, also when RAM is free | `GGML_OPENVINO_COMPILE_MEM_SPILL=0.1` |
-| GPU or CPU, Linux: spill only when RAM runs out | `GGML_OPENVINO_COMPILE_MEM_SPILL=1` |
+| GPU or CPU: spill only when RAM runs out | `GGML_OPENVINO_COMPILE_MEM_SPILL=1` |
 | GPU, Linux | nothing: `GGML_OPENVINO_RELEASE_WEIGHTS=1` is the default |
 | CPU, MoE model | `GGML_OPENVINO_REDUCE_COMPILE_MEM=1` |
 | All of the above at once | `GGML_OPENVINO_MEMORY_OPTIMIZE=1` |
