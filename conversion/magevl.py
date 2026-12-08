@@ -51,16 +51,15 @@ class MageVLVisionModel(MmprojModel):
 
     @classmethod
     def filter_tensors(cls, item: tuple[str, Callable[[], Tensor]]) -> tuple[str, Callable[[], Tensor]] | None:
-        name, _ = item
+        name, gen = item
 
         # base Mage-VL prefixes the vision tensors with "model."
-        if name.startswith("model."):
-            name = name[len("model."):]
+        name = name.removeprefix("model.")
 
         if not name.startswith("visual."):
             return None
 
-        return super().filter_tensors((name, item[1]))
+        return super().filter_tensors((name, gen))
 
     def generate_extra_tensors(self) -> Iterable[tuple[str, Tensor]]:
         # ggml uses theta = pos / rope_freqs
