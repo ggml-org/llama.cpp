@@ -493,7 +493,7 @@ struct ggml_opencl_fa_kernels {
     // FA bin kernels
 #ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     cl_kernel kernel_flash_attn_f32_f16_bin;
-    cl_kernel kernel_flash_attn_f32_f16_d128_malu    = nullptr;
+    std::map<std::pair<int, int>, cl_kernel> kernel_flash_attn_f32_f16_malu;
     cl_kernel kernel_flash_attn_f32_f16_d128_q1_malu = nullptr;
 
     cl_kernel kernel_repack_q_for_wmm;
@@ -670,8 +670,8 @@ struct ggml_cl_fa_malu_state {
 
 // prefill MALU FA stages Q (f16) in on-chip GMEM, work-group i uses slot i % GGML_CL_FA_MALU_Q_SLOTS (WG_IN_GMEM in the kernel),
 // one slot of 4 sub-groups x 64 rows x 128 dims
-static constexpr size_t GGML_CL_FA_MALU_GMEM_MAX = 6u * 1024 * 1024;
-static constexpr size_t GGML_CL_FA_MALU_KV_GMEM  = 128 * 64;
+static constexpr size_t GGML_CL_FA_MALU_GMEM_MAX = 12u * 1024 * 1024;
+static constexpr size_t GGML_CL_FA_MALU_KV_GMEM  = 4;
 static constexpr size_t GGML_CL_FA_MALU_Q_SLOT   = 4 * 64 * 128;
 static constexpr size_t GGML_CL_FA_MALU_Q_SLOTS  = 72;
 static constexpr size_t GGML_CL_FA_MALU_GMEM_MIN = (GGML_CL_FA_MALU_Q_SLOTS * GGML_CL_FA_MALU_Q_SLOT + 2 * GGML_CL_FA_MALU_KV_GMEM) * sizeof(ggml_fp16_t);

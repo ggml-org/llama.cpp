@@ -202,17 +202,11 @@ void ggml_cl_load_kernels_flash_attn(ggml_backend_opencl_context * backend_ctx) 
         }
         GGML_LOG_CONT(".");
     }
-    // flash_attn_f32_f16_d128_malu, flash_attn_f32_f16_d128_q1_malu
+    // flash_attn_f32_f16_d128_q1_malu
     if (backend_ctx->fa_malu.enabled) {
         size_t bin_size = 0;
-        const char * kernel_bin = (const char *)backend_ctx->get_adreno_bin_kernel("flash_attn_f32_f16_d128_malu", &bin_size);
+        const char * kernel_bin = (const char *)backend_ctx->get_adreno_bin_kernel("flash_attn_f32_f16_d128_q1_malu", &bin_size);
         cl_program prog = build_program_from_binary(backend_ctx->context, backend_ctx->device, kernel_bin, "", bin_size);
-        CL_CHECK((backend_ctx->fa.kernel_flash_attn_f32_f16_d128_malu = clCreateKernel(prog, "flash_attn_f32_f16", &err), err));
-        CL_CHECK(clReleaseProgram(prog));
-        GGML_LOG_CONT(".");
-
-        kernel_bin = (const char *)backend_ctx->get_adreno_bin_kernel("flash_attn_f32_f16_d128_q1_malu", &bin_size);
-        prog = build_program_from_binary(backend_ctx->context, backend_ctx->device, kernel_bin, "", bin_size);
         CL_CHECK((backend_ctx->fa.kernel_flash_attn_f32_f16_d128_q1_malu = clCreateKernel(prog, "flash_attn_f32_f16_q1", &err), err));
         CL_CHECK(clReleaseProgram(prog));
         GGML_LOG_CONT(".");
@@ -239,6 +233,30 @@ void ggml_cl_load_kernels_flash_attn(ggml_backend_opencl_context * backend_ctx) 
     GGML_UNUSED(err);
     GGML_UNUSED(compile_opts);
 }
+
+#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
+static cl_kernel compile_flash_attn_malu_prefill(ggml_backend_opencl_context * backend_ctx, std::pair<int, int> dk_dv) { 
+    if (!backend_ctx->fa_malu.enabled) {
+        return nullptr;
+    }
+
+    if (auto it = backend_ctx->fa.kernel_flash_attn_f32_f16_malu.find(dk_dv);
+        it != backend_ctx->fa.kernel_flash_attn_f32_f16_malu.end()) {
+            return it->second;
+    }
+
+    cl_int err;
+    std::string kernel_target = "flash_attn_f32_f16_d" + std::to_string(dk_dv.first) + "_malu";
+    size_t bin_size = 0;
+    const char * kernel_bin = (const char *)backend_ctx->get_adreno_bin_kernel(kernel_target.c_str(), &bin_size);
+
+    cl_program prog = build_program_from_binary(backend_ctx->context, backend_ctx->device, kernel_bin, "", bin_size);
+    CL_CHECK((backend_ctx->fa.kernel_flash_attn_f32_f16_malu[dk_dv] = clCreateKernel(prog, "flash_attn_f32_f16", &err), err));
+    CL_CHECK(clReleaseProgram(prog));
+
+    return backend_ctx->fa.kernel_flash_attn_f32_f16_malu[dk_dv];
+}
+#endif
 
 bool use_fa_bin_kernels_prefill(
         const ggml_backend_opencl_context * backend_ctx,
@@ -3531,18 +3549,22 @@ static bool ggml_cl_flash_attn_decompose_dispatch(
 }
 
 #ifdef GGML_OPENCL_USE_ADRENO_KERNELS
+static const std::vector<std::tuple<int, int, int>> fa_malu_shapes{{ 128, 128, -1 }, { 256, 256, -1 }, { 512, 512, -1 }, { 128, 128, 1 }};  // { hsk, hsv, n_q (-1 unbounded)}
+
 bool ggml_cl_flash_attn_malu_can_use(const ggml_backend_opencl_context * backend_ctx, const ggml_tensor * dst) {
     const ggml_tensor * q    = dst->src[0];
     const ggml_tensor * k    = dst->src[1];
     const ggml_tensor * v    = dst->src[2];
     const ggml_tensor * mask = dst->src[3];
     const float softcap = ((const float *) dst->op_params)[2];
+    const bool  decode  = (q->ne[1] == 1);
+    const bool  valid_shape = std::find(fa_malu_shapes.begin(), fa_malu_shapes.end(), std::tuple{ q->ne[0], v->ne[0], decode ? 1 : -1 }) != fa_malu_shapes.end();
 
     // no softcap or sinks; decode keeps the scores of one row in local memory; prefill reads mask rows as half4
     return backend_ctx->fa_malu.enabled &&
            q->type == GGML_TYPE_F32 && k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16 &&
-           q->ne[0] == 128 && v->ne[0] == 128 && dst->src[4] == nullptr && softcap == 0.0f &&
-           (q->ne[1] == 1 ? k->ne[1] <= GGML_CL_FA_MALU_DEC_MAX_KV : (mask == nullptr || mask->ne[0] % 4 == 0));
+           valid_shape && dst->src[4] == nullptr && softcap == 0.0f &&
+           (decode ? k->ne[1] <= GGML_CL_FA_MALU_DEC_MAX_KV : (mask == nullptr || mask->ne[0] % 4 == 0));
 }
 
 static cl_mem ggml_cl_fa_malu_image(cl_context context, cl_mem_flags flags, cl_mem buf, size_t nbytes, cl_channel_order order, cl_channel_type type) {
@@ -3594,7 +3616,8 @@ static void ggml_cl_fa_malu_gmem_init(ggml_backend_opencl_context * ctx) {
 
     cl_buffer_region region = {0, 0};
     for (int i = 0; i < 3; ++i) {
-        region.size = n_elem[i] * sizeof(ggml_fp16_t);
+        const size_t nbytes = n_elem[i] * sizeof(ggml_fp16_t);
+        region.size = GGML_PAD(nbytes, ctx->alignment);
         ctx->fa_malu.gmem_sub[i] = clCreateSubBuffer(ctx->fa_malu.gmem, 0, CL_BUFFER_CREATE_TYPE_REGION, &region, &err);
         CL_CHECK(err);
         ctx->fa_malu.gmem_img[i] = ggml_cl_fa_malu_image(ctx->context, CL_MEM_READ_WRITE, ctx->fa_malu.gmem_sub[i], region.size, order[i], CL_HALF_FLOAT);
@@ -3614,8 +3637,10 @@ static void ggml_cl_flash_attn_malu(ggml_backend_t backend, const ggml_tensor * 
     const int n_head = q->ne[2];
     const int n_head_kv = k->ne[2];
     const int n_batch = q->ne[3];
+    const int d_head_q = q->ne[0];
 
-    cl_kernel kernel = n_q == 1 ? backend_ctx->fa.kernel_flash_attn_f32_f16_d128_q1_malu : backend_ctx->fa.kernel_flash_attn_f32_f16_d128_malu;
+    cl_kernel kernel = n_q == 1 ? backend_ctx->fa.kernel_flash_attn_f32_f16_d128_q1_malu 
+                                : compile_flash_attn_malu_prefill(backend_ctx, { d_head_q, d_head_q });
 
     const cl_ulong q_nb1 = q->nb[1], q_nb2 = q->nb[2], q_nb3 = q->nb[3];
     const cl_ulong k_nb1 = k->nb[1], k_nb2 = k->nb[2], k_nb3 = k->nb[3];
@@ -3698,12 +3723,14 @@ static void ggml_cl_flash_attn_malu(ggml_backend_t backend, const ggml_tensor * 
         }
     }
 
+    const int n_splits = d_head_q / 128;
+
     size_t local_work_size[3]  = { 64, 1, 1 };
     size_t global_work_size[3] = { 64, (size_t) n_head * n_batch, 1 };
     if (n_q > 1) {
         local_work_size[1]  = 4;
         global_work_size[1] = CEIL_DIV(n_q, 64);
-        global_work_size[2] = (size_t) n_batch * n_head;
+        global_work_size[2] = (size_t) n_batch * n_head * n_splits;
     }
     backend_ctx->enqueue_ndrange_kernel(kernel, 3, global_work_size, local_work_size, dst);
 

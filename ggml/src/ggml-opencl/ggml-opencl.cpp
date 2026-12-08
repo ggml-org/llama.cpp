@@ -577,11 +577,14 @@ static ggml_backend_opencl_context * ggml_cl_init(ggml_backend_dev_t dev) {
         const bool requested = env && atoi(env) != 0;
         size_t pf_size = 0;
         size_t q1_size = 0;
-        backend_ctx->fa_malu.enabled = requested && backend_ctx->gpu_family == GPU_FAMILY::ADRENO &&
-                                       strstr(backend_ctx->device_name.c_str(), "850") &&
-                                       use_adreno_bin_kernels(backend_ctx.get()) &&
-                                       backend_ctx->get_adreno_bin_kernel("flash_attn_f32_f16_d128_malu", &pf_size) && pf_size > 0 &&
-                                       backend_ctx->get_adreno_bin_kernel("flash_attn_f32_f16_d128_q1_malu", &q1_size) && q1_size > 0;
+        const bool bin_load = (use_adreno_bin_kernels(backend_ctx.get()) &&
+                                    backend_ctx->get_adreno_bin_kernel("flash_attn_f32_f16_d128_malu", &pf_size) && pf_size > 0 &&
+                                    backend_ctx->get_adreno_bin_kernel("flash_attn_f32_f16_d256_malu", &pf_size) && pf_size > 0 &&
+                                    backend_ctx->get_adreno_bin_kernel("flash_attn_f32_f16_d512_malu", &pf_size) && pf_size > 0 &&
+                                    backend_ctx->get_adreno_bin_kernel("flash_attn_f32_f16_d128_q1_malu", &q1_size) && q1_size > 0);
+         backend_ctx->fa_malu.enabled = requested && backend_ctx->gpu_family == GPU_FAMILY::ADRENO &&
+                                        strstr(backend_ctx->device_name.c_str(), "850") &&
+                                        bin_load;
         if (requested && !backend_ctx->fa_malu.enabled) {
             GGML_LOG_WARN("ggml_opencl: FA MALU needs Adreno 850 and its kernels in the bin kernel library, it is disabled\n");
         }
