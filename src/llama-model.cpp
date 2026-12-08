@@ -2024,7 +2024,9 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
     load_prec_policy(ml);
 
-    // Prefetching weights that exceed host RAM can evict the first shards before they are uploaded.
+    // simple heuristic to disable prefetch when it is (probably) not helpful
+    // if the model is larger than host RAM, then the first shards may be evicted before they are uploaded,
+    // defeating the purpose of prefetching in the first place
     bool prefetch = true;
     if (ml.use_mmap && !use_mlock && !ml.lazy.any() && act_gpu_layers > 0) {
         size_t free, total;
