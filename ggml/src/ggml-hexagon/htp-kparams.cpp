@@ -3776,7 +3776,15 @@ static bool htp_kparams_solve_cpy_transpose(
     tp.ne[2]     = 1;
     tp.src_nb[0] = (uint32_t) nbs[a];
     tp.dst_nb[0] = (uint32_t) nbd[k];
-    tp.packed    = nbd[k] == ne[a] * es && ne[a] * es < 128 && 128 % (ne[a] * es) == 0;
+    tp.packed = 0;
+    if (nbd[k] == ne[a] * es && ne[a] * es < 128) {
+        // Period in HVX vectors: P = ne[a] / gcd(ne[a], 128 / es) (1 for power-of-2 ne[a]).
+        const size_t g = ne[a] & ((size_t) 0 - ne[a]);
+        const size_t P = ne[a] / g;
+        if (P <= HTP_COPY_TRANSPOSE_MAX_PERIOD) {
+            tp.packed = (uint8_t) P;
+        }
+    }
 
     size_t ne3 = 1;
     int    m   = 0;
