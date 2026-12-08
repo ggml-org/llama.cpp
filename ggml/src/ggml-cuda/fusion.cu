@@ -1709,10 +1709,13 @@ static int ggml_cuda_try_fuse_loop_ctrl(ggml_backend_cuda_context * cuda_ctx, gg
         count++;
     }
 
+    // dst may be cur where the kernels read cur directly: both kernels read each element of cur before it is overwritten
+    const bool in_place = cur_src == cur && dst->data == cur->data;
+
     // the down product is written by the first kernel and read by the second, so the output must not overlap it
     const int outs[] = { ic + 3, ic + n - 1 };
     if (!ggml_can_fuse_subgraph_ext(cgraph, idxs, count, sub_ops, outs, 2) ||
-        !ggml_cuda_check_fusion_memory_ranges(cgraph, i, n_pre + n, outs, 2) || ggml_cuda_tensors_overlap(dst, down)) {
+        !ggml_cuda_check_fusion_memory_ranges(cgraph, i, n_pre + n, outs, in_place ? 1 : 2) || ggml_cuda_tensors_overlap(dst, down)) {
         return 0;
     }
     // the range check above skips the msg VIEW in the subgraph and sources without an op, so check down and dst against the columns
@@ -1720,6 +1723,11 @@ static int ggml_cuda_try_fuse_loop_ctrl(ggml_backend_cuda_context * cuda_ctx, gg
         if ((n_pre > 0 && ggml_cuda_tensors_overlap(out, msg_src)) || (n_pre == 7 && ggml_cuda_tensors_overlap(out, cur_src))) {
             return 0;
         }
+    }
+    // in place, the range check above skips dst, so check it against the weights, and against msg where the loop above does not
+    if (in_place && ((n_pre == 0 && ggml_cuda_tensors_overlap(dst, msg)) || ggml_cuda_tensors_overlap(dst, wd) ||
+        ggml_cuda_tensors_overlap(dst, wf) || ggml_cuda_tensors_overlap(dst, wg))) {
+        return 0;
     }
 
     ggml_cuda_op_loop_ctrl(*cuda_ctx, cur_src, msg_src, ggml_get_op_params_f32(nd[1], 0), wd, wg, wf, nd[3], dst);
