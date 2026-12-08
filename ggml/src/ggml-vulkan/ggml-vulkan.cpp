@@ -9692,11 +9692,10 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         const size_t ts = ggml_type_size(t->type);
         return t->nb[1] % ts == 0 && t->nb[2] % ts == 0 && t->nb[3] % ts == 0 && ggml_vk_tensor_buffer_offset(ctx, t) % 16 == 0;
     };
-    const bool xe_fa_candidate = xe_fa_supported_platform && neq0 % 32 == 0 && nev0 % 16 == 0 &&
-                                 q->type == GGML_TYPE_F32 && xe_fa_kv_ok &&
-                                 mask != nullptr && mask->type == GGML_TYPE_F16 &&
-                                 ggml_get_op_params_f32(dst, 1) == 0.0f && ggml_get_op_params_f32(dst, 2) == 0.0f &&
-                                 tensor_aligned_for_xe_fa(k) && tensor_aligned_for_xe_fa(v);
+    const bool xe_fa_usage = xe_fa_supported_platform && neq0 % 32 == 0 && nev0 % 16 == 0 &&
+                             q->type == GGML_TYPE_F32 && mask != nullptr && mask->type == GGML_TYPE_F16 &&
+                             ggml_get_op_params_f32(dst, 1) == 0.0f && ggml_get_op_params_f32(dst, 2) == 0.0f;
+    const bool xe_fa_candidate = xe_fa_usage && xe_fa_kv_ok && tensor_aligned_for_xe_fa(k) && tensor_aligned_for_xe_fa(v);
     // the xe prefill kernel reads row lists compacted into a dense scratch
     const bool xe_fa_rows_prefill = kv_rows && xe_fa_candidate && !xe_fa_decode;
     // compact row lists in a pre-pass instead of gathering in the FA shader
@@ -9925,7 +9924,9 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
 
     vk_pipeline pipeline = nullptr;
 
-    bool xe_fa_opt = xe_fa_candidate && !use_sparse && (!kv_rows || compact_kv || !xe_fa_rows_prefill);
+    // quantized K/V prefill reads the f16 copy written by the dequant pass
+    const bool xe_fa_dequant_prefill = xe_fa_usage && !xe_fa_decode && use_dequant_kv && !kv_raw_strided;
+    bool xe_fa_opt = (xe_fa_candidate || xe_fa_dequant_prefill) && !use_sparse && (!kv_rows || compact_kv || !xe_fa_rows_prefill);
     bool xe_fa_use_2phases = false;
     std::pair<vk_pipeline, vk_pipeline> xe_fa_pipeline_dual_phases = { nullptr , nullptr };
     vk_pipeline xe_fa_pipeline = nullptr;
@@ -10256,11 +10257,11 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
 
     if (xe_fa_opt) {
         uint32_t head_stride_q = uint32_t(nbq2 / ggml_type_size(q->type));
-        uint32_t head_stride_k = uint32_t((compact_kv ? nbk2_eff : nbk2) / ggml_type_size(k->type));
-        uint32_t head_stride_v = uint32_t((compact_kv ? nbv2_eff : nbv2) / ggml_type_size(v->type));
+        uint32_t head_stride_k = uint32_t((use_dequant_kv ? nbk2_eff : nbk2) / ggml_type_size(k_type_eff));
+        uint32_t head_stride_v = uint32_t((use_dequant_kv ? nbv2_eff : nbv2) / ggml_type_size(v_type_eff));
         uint32_t batch_stride_q = uint32_t(nbq3 / ggml_type_size(q->type));
-        uint32_t batch_stride_k = uint32_t((compact_kv ? nbk3_eff : nbk3) / ggml_type_size(k->type));
-        uint32_t batch_stride_v = uint32_t((compact_kv ? nbv3_eff : nbv3) / ggml_type_size(v->type));
+        uint32_t batch_stride_k = uint32_t((use_dequant_kv ? nbk3_eff : nbk3) / ggml_type_size(k_type_eff));
+        uint32_t batch_stride_v = uint32_t((use_dequant_kv ? nbv3_eff : nbv3) / ggml_type_size(v_type_eff));
         uint32_t batch_stride_o = uint32_t(nb3 / ggml_type_size(dst->type));
 
         vk_xe_fa_push_constants pc_xe_fa = { (uint32_t)neq1, (uint32_t)neq2, (uint32_t)neq3,
