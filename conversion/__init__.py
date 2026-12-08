@@ -253,6 +253,7 @@ TEXT_MODEL_MAP: dict[str, str] = {
     "NeoBERT": "bert",
     "NeoBERTForSequenceClassification": "bert",
     "NeoBERTLMHead": "bert",
+    "NewModel": "bert",
     "NomicBertModel": "bert",
     "OLMoForCausalLM": "olmo",
     "Olmo2ForCausalLM": "olmo",
