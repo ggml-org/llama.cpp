@@ -13,11 +13,12 @@
 #include <future>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <utility>
 #include <vector>
 
-#define GGML_ZDNN_NAME    "zDNN"
-#define GGML_ZDNN_VERSION ZDNN_VERNUM
+#define GGML_ZDNN_NAME          "zDNN"
+#define GGML_ZDNN_ZTENSOR_ALIGN 4096
 
 #define ZDNN_CHECK(stmt)                \
     do {                                \
@@ -34,6 +35,8 @@ struct ggml_backend_zdnn_device_context {
 
     size_t max_size;
 
+    int32_t n_threads;  // CPU threads
+
     char name[128];
 };
 
@@ -45,9 +48,12 @@ struct ggml_backend_zdnn_buffer {
     zdnn_tensor_desc pre_tfm_desc;
     zdnn_tensor_desc tfm_desc;
     zdnn_ztensor     ztensor;
+    bool             ztensor_in_buffer = false;  // the ztensor uses the ggml buffer memory and is freed with it
 
     std::vector<float> scales;          // per-row scales for quantized weights
     std::vector<float> channel_scales;  // per-input-channel scales for quantized weights, applied to the inputs
+
+    std::mutex mutex;
 
     char name[GGML_MAX_NAME];
 };
