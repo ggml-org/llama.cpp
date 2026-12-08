@@ -1656,25 +1656,52 @@ void llama_model_base::load_hparams(llama_model_loader & ml) {
     // models may route a different number of experts per layer, so validate the maximum
     uint32_t n_expert_used_max = hparams.n_expert_used_max();
 
-    GGML_ASSERT(hparams.n_expert <= LLAMA_MAX_EXPERTS);
-    GGML_ASSERT(n_expert_used_max <= hparams.n_expert);
+    if (hparams.n_expert > LLAMA_MAX_EXPERTS) {
+        throw std::runtime_error(format("n_expert (%u) exceeds LLAMA_MAX_EXPERTS (%d)", hparams.n_expert, LLAMA_MAX_EXPERTS));
+    }
+    if (n_expert_used_max > hparams.n_expert) {
+        throw std::runtime_error(format("n_expert_used_max (%u) exceeds n_expert (%u)", n_expert_used_max, hparams.n_expert));
+    }
     for (uint32_t il = 0; il < hparams.n_layer_all; ++il) {
         const uint32_t n_exp = hparams.n_expert_layer(il);
-        if (n_exp > 0 && hparams.n_expert_used(il) > n_exp) {
-            throw std::runtime_error(format("layer %u has n_expert_used (%u) > n_expert (%u)", il, hparams.n_expert_used(il), n_exp));
+        const uint32_t n_exp_used = hparams.n_expert_used(il);
+        if (n_exp_used > n_exp) {
+            throw std::runtime_error(format("layer %u has n_expert_used (%u) > n_expert (%u)", il, n_exp_used, n_exp));
         }
     }
     if (hparams.n_expert > 0) {
-        GGML_ASSERT(n_expert_used_max > 0);
-        GGML_ASSERT(hparams.n_expert_groups < hparams.n_expert);
+        if (n_expert_used_max == 0) {
+            throw std::runtime_error("n_expert > 0 requires n_expert_used_max > 0");
+        }
+        if (hparams.n_expert_groups >= hparams.n_expert) {
+            throw std::runtime_error(format("n_expert_groups (%u) >= n_expert (%u)", hparams.n_expert_groups, hparams.n_expert));
+        }
+        for (uint32_t il = 0; il < hparams.n_layer_all; ++il) {
+            const uint32_t n_exp = hparams.n_expert_layer(il);
+            if (n_exp > 0) {
+                if (hparams.n_expert_groups >= n_exp) {
+                    throw std::runtime_error(format("layer %u has n_expert_groups (%u) >= n_expert (%u)", il, hparams.n_expert_groups, n_exp));
+                }
+                if (hparams.n_expert_groups > 1 && n_exp % hparams.n_expert_groups != 0) {
+                    throw std::runtime_error(format("layer %u has n_expert (%u) not divisible by n_expert_groups (%u)", il, n_exp, hparams.n_expert_groups));
+                }
+            }
+        }
         if (hparams.n_expert_groups > 1) {
-            GGML_ASSERT(hparams.n_expert % hparams.n_expert_groups == 0);
-            GGML_ASSERT(hparams.n_group_used > 0);
-            GGML_ASSERT(hparams.n_group_used < hparams.n_expert_groups);
+            if (hparams.n_group_used == 0) {
+                throw std::runtime_error("n_expert_groups > 1 requires n_group_used > 0");
+            }
+            if (hparams.n_group_used >= hparams.n_expert_groups) {
+                throw std::runtime_error(format("n_group_used (%u) >= n_expert_groups (%u)", hparams.n_group_used, hparams.n_expert_groups));
+            }
         }
     } else {
-        GGML_ASSERT(n_expert_used_max == 0);
-        GGML_ASSERT(hparams.n_expert_groups == 0);
+        if (n_expert_used_max != 0) {
+            throw std::runtime_error(format("n_expert == 0 requires n_expert_used_max == 0, got %u", n_expert_used_max));
+        }
+        if (hparams.n_expert_groups != 0) {
+            throw std::runtime_error(format("n_expert == 0 requires n_expert_groups == 0, got %u", hparams.n_expert_groups));
+        }
     }
 
     std::fill(hparams.n_head_arr.begin(),       hparams.n_head_arr.end(),       0);
@@ -1797,6 +1824,35 @@ void llama_model_base::load_hparams(llama_model_loader & ml) {
 
     // per-arch hparams
     load_arch_hparams(ml);
+
+    // arch-aware per-layer expert validation (after load_arch_hparams populates n_layer_dense_lead, etc.)
+    if (hparams.n_expert > 0) {
+        for (uint32_t il = 0; il < hparams.n_layer_all; ++il) {
+            const uint32_t n_exp = hparams.n_expert_layer(il);
+            const uint32_t n_exp_used = hparams.n_expert_used(il);
+            if (n_exp_used > n_exp) {
+                throw std::runtime_error(format("layer %u has n_expert_used (%u) > n_expert (%u)", il, n_exp_used, n_exp));
+            }
+            if (arch == LLM_ARCH_ERGO) {
+                if (il < hparams.n_layer_dense_lead) {
+                    if (n_exp_used != 0) {
+                        throw std::runtime_error(format("ergo: dense layer %u has n_expert_used (%u) != 0", il, n_exp_used));
+                    }
+                } else if (il < hparams.n_layer()) {
+                    if (n_exp == 0) {
+                        throw std::runtime_error(format("ergo: routed layer %u has n_expert == 0", il));
+                    }
+                    if (n_exp_used == 0) {
+                        throw std::runtime_error(format("ergo: routed layer %u has n_expert_used == 0", il));
+                    }
+                }
+            } else if (arch != LLM_ARCH_NEMOTRON_H && n_exp > 0 && n_exp_used == 0) {
+                if (il >= hparams.n_layer_dense_lead && il < hparams.n_layer() && hparams.moe_every_n_layers == 0) {
+                    throw std::runtime_error(format("layer %u has n_expert (%u) > 0 but n_expert_used == 0", il, n_exp));
+                }
+            }
+        }
+    }
 
     pimpl->n_bytes = ml.n_bytes;
 
