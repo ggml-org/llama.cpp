@@ -1469,10 +1469,15 @@ struct ggml_cuda_stream_context;
 // defined in internal-ops.cuh
 struct ggml_cuda_internal_async;
 
+// defined in ggml-cuda.cu
+struct ggml_cuda_stager;
+
 struct ggml_backend_cuda_context {
     int device;
     std::string name;
     cudaEvent_t copy_event = nullptr;
+
+    std::unique_ptr<ggml_cuda_stager> stager; // pinned buffers for GGML_CUDA_STAGED_UPLOAD, created on first use
 
     cudaStream_t streams[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = {};
     cublasHandle_t cublas_handles[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = {};

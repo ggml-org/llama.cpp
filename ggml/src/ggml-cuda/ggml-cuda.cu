@@ -93,6 +93,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <string>
+#include <cstring>
+#include <thread>
 #include <vector>
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
@@ -200,6 +202,14 @@ static int ggml_cuda_op_offload_min_batch() {
     static const int min_batch = ggml_cuda_env_int("GGML_OP_OFFLOAD_MIN_BATCH", 32);
     return min_batch;
 }
+
+// number of threads for uploads from pageable memory, 0 = off (one cudaMemcpyAsync)
+static int ggml_cuda_staged_upload_threads() {
+    static const int n_threads = std::max(0, ggml_cuda_env_int("GGML_CUDA_STAGED_UPLOAD", 0));
+    return n_threads;
+}
+
+static constexpr size_t ggml_cuda_staged_upload_chunk = 16*1024*1024;
 
 static cudaError_t ggml_cuda_device_malloc(void ** ptr, size_t size, int device) {
     ggml_cuda_set_device(device);
@@ -873,6 +883,94 @@ std::unique_ptr<ggml_cuda_pool> ggml_backend_cuda_context::new_pool_for_device(g
     return std::unique_ptr<ggml_cuda_pool>(new ggml_cuda_pool_leg(ctx, device));
 }
 
+static void * ggml_cuda_host_malloc(size_t size);
+
+static bool ggml_cuda_is_pageable(const void * ptr) {
+#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
+    GGML_UNUSED(ptr);
+    return false;
+#else
+    cudaPointerAttributes attr;
+    if (cudaPointerGetAttributes(&attr, ptr) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    return attr.type == cudaMemoryTypeUnregistered;
+#endif // defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
+}
+
+// a copy from pageable memory runs at the speed of one CPU thread that copies into a driver buffer
+// here several threads copy chunks into reused pinned buffers, so the memcpy and the DMA overlap
+struct ggml_cuda_stager {
+    struct slot {
+        char      * host = nullptr;
+        cudaEvent_t done = nullptr; // recorded after the last copy from host
+    };
+
+    int    device;
+    size_t chunk;
+    std::vector<slot> slots; // two per thread, empty if the pinned memory could not be allocated
+
+    ggml_cuda_stager(int device, int n_threads, size_t chunk) : device(device), chunk(chunk) {
+        ggml_cuda_set_device(device);
+        for (int i = 0; i < 2*n_threads; i++) {
+            slot s;
+            s.host = (char *) ggml_cuda_host_malloc(chunk);
+            if (s.host == nullptr) {
+                GGML_LOG_WARN("%s: failed to allocate %d x %zu MiB of pinned memory on device %d, staged uploads are off\n",
+                    __func__, 2*n_threads, chunk/(1024*1024), device);
+                free_slots();
+                return;
+            }
+            CUDA_CHECK(cudaEventCreateWithFlags(&s.done, cudaEventDisableTiming));
+            slots.push_back(s);
+        }
+        GGML_LOG_INFO("%s: device %d: staged uploads with %d threads and %zu MiB chunks\n", __func__, device, n_threads, chunk/(1024*1024));
+    }
+
+    ~ggml_cuda_stager() {
+        free_slots();
+    }
+
+    void free_slots() {
+        for (slot & s : slots) {
+            CUDA_CHECK(cudaEventSynchronize(s.done));
+            CUDA_CHECK(cudaEventDestroy(s.done));
+            CUDA_CHECK(cudaFreeHost(s.host));
+        }
+        slots.clear();
+    }
+
+    // returns when all chunks are queued on the stream, src is not read after that
+    void upload(char * dst, const char * src, size_t size, cudaStream_t stream) {
+        const int    n_threads = (int) (slots.size()/2);
+        const size_t n_chunks  = (size + chunk - 1)/chunk;
+
+        auto worker = [&](int t) {
+            ggml_cuda_set_device(device);
+            int k = 0;
+            for (size_t c = t; c < n_chunks; c += n_threads, k++) {
+                slot & s = slots[2*t + k%2];
+                const size_t offset = c*chunk;
+                const size_t n      = std::min(chunk, size - offset);
+                CUDA_CHECK(cudaEventSynchronize(s.done));
+                memcpy(s.host, src + offset, n);
+                CUDA_CHECK(cudaMemcpyAsync(dst + offset, s.host, n, cudaMemcpyHostToDevice, stream));
+                CUDA_CHECK(cudaEventRecord(s.done, stream));
+            }
+        };
+
+        std::vector<std::thread> threads;
+        for (int t = 1; t < n_threads && (size_t) t < n_chunks; t++) {
+            threads.emplace_back(worker, t);
+        }
+        worker(0);
+        for (std::thread & th : threads) {
+            th.join();
+        }
+    }
+};
+
 ggml_backend_cuda_context::ggml_backend_cuda_context(int device) :
     device(device),
     name(GGML_CUDA_NAME + std::to_string(device)),
@@ -1002,6 +1100,8 @@ static std::atomic<int> ggml_cuda_lock_counter;
 ggml_backend_cuda_context::~ggml_backend_cuda_context() {
     std::unique_lock<std::mutex> lock(ggml_cuda_lock);
     ggml_cuda_lock_cv.wait(lock, []{ return ggml_cuda_lock_counter.load(std::memory_order_relaxed) == 0; });
+
+    stager.reset(); // waits for its copies, so free it before the streams
 
     if (copy_event != nullptr) {
         CUDA_CHECK(cudaEventDestroy(copy_event));
@@ -3003,6 +3103,17 @@ static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tens
     ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
 
     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
+
+    const int n_staged = ggml_cuda_staged_upload_threads();
+    if (n_staged > 0 && size >= ggml_cuda_staged_upload_chunk && ggml_cuda_is_pageable(data)) {
+        if (!cuda_ctx->stager) {
+            cuda_ctx->stager = std::make_unique<ggml_cuda_stager>(cuda_ctx->device, n_staged, ggml_cuda_staged_upload_chunk);
+        }
+        if (!cuda_ctx->stager->slots.empty()) {
+            cuda_ctx->stager->upload((char *) tensor->data + offset, (const char *) data, size, cuda_ctx->stream());
+            return;
+        }
+    }
 
     CUDA_CHECK(cudaMemcpyAsync((char *) tensor->data + offset, data, size, cudaMemcpyHostToDevice, cuda_ctx->stream()));
 }
