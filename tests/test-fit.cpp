@@ -1,6 +1,5 @@
 #include "testing.h"
 
-#include "arg.h"
 #include "common.h"
 #include "fit.h"
 #include "ggml-backend.h"
@@ -93,7 +92,7 @@ static void mock_backend_free(ggml_backend_t backend) {
     delete backend;
 }
 
-static enum ggml_status mock_backend_graph_compute(ggml_backend_t /*backend*/, ggml_cgraph * /*cgraph*/) {
+static ggml_status mock_backend_graph_compute(ggml_backend_t /*backend*/, ggml_cgraph * /*cgraph*/) {
     return GGML_STATUS_SUCCESS;
 }
 
@@ -214,7 +213,7 @@ static void set_tensor_data(ggml_tensor * tensor, void * /*userdata*/) {
 
 static bool save_gemma4_model(const std::string & fname, bool moe) {
     constexpr uint32_t n_vocab = 256;
-    constexpr uint32_t n_ctx   = 256;
+    constexpr uint32_t n_ctx   = 512;
     constexpr uint32_t n_embd  = 256;
     constexpr uint32_t n_ff    = 512;
     constexpr uint32_t n_head  = 4;
@@ -393,7 +392,6 @@ int main(int argc, char ** argv) {
         t.assert_true("fit appended overflow overrides after user overrides",
             mparams.tensor_buft_overrides[2].pattern != nullptr);
 
-        // verify user GPU override actually placed blk.9.ffn_down_exps on MockGPU0 (not overwritten by fit CPU overflow)
         const auto rows_with_user = common_fit_measure({ moe_guard.path.string() }, &mparams, &cparams, nullptr, nullptr, GGML_LOG_LEVEL_ERROR);
         const auto * gpu_with_user = find_row(rows_with_user, "MockGPU0");
         t.assert_true("MockGPU0 row exists", gpu_with_user != nullptr);
@@ -440,6 +438,36 @@ int main(int argc, char ** argv) {
             mparams.tensor_buft_overrides[0].pattern != nullptr &&
             std::string(mparams.tensor_buft_overrides[0].pattern) == ".*" &&
             mparams.tensor_buft_overrides[0].buft == cpu_buft);
+    });
+
+    t.test("common_measure_memory_unpadded_ot_n_ctx_zero", [&](testing & t) {
+        mock_gpu.free_mem  = 64 * MiB;
+        mock_gpu.total_mem = 64 * MiB;
+        common_params params;
+        params.fit_params         = true;
+        params.fit_params_min_ctx = 256;
+        params.fit_params_target.assign(llama_max_devices(), 2 * MiB);
+        params.n_ctx              = 0;
+        params.model.path         = dense_guard.path.string();
+        params.devices            = { &mock_gpu.dev, nullptr };
+        params.tensor_buft_overrides = {
+            { "per_layer_token_embd", cpu_buft },
+            { nullptr, nullptr },
+        };
+
+        const common_memory_reports reports = common_measure_memory(params);
+
+        t.assert_equal(uint32_t(512), reports.n_ctx_train);
+        t.assert_equal(uint32_t(256), reports.n_ctx_min);
+        t.assert_true("max context exceeds min context", reports.n_ctx_max > reports.n_ctx_min);
+        t.assert_true("info_min has rows", !reports.info_min.empty());
+        const auto * host_min = find_row(reports.info_min, "Host");
+        t.assert_true("user -ot rule applied in info_min", host_min != nullptr && host_min->model > 0);
+        t.assert_true("user -ot rule preserved after common_measure_memory",
+            !params.tensor_buft_overrides.empty() &&
+            params.tensor_buft_overrides[0].pattern != nullptr &&
+            std::string(params.tensor_buft_overrides[0].pattern) == "per_layer_token_embd" &&
+            params.tensor_buft_overrides[0].buft == cpu_buft);
     });
 
     llama_backend_free();

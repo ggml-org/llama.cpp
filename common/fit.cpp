@@ -203,6 +203,13 @@ common_memory_reports common_measure_memory(common_params & params) {
     const ggml_log_level log_level = params.verbosity >= LOG_LEVEL_DEBUG ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR;
     const std::vector<std::string> paths_model = params.model.get_paths();
 
+    if (params.fit_params) {
+        const size_t ntbo = llama_max_tensor_buft_overrides();
+        if (params.tensor_buft_overrides.size() < ntbo) {
+            params.tensor_buft_overrides.resize(ntbo, {nullptr, nullptr});
+        }
+    }
+
     common_memory_reports res;
 
     auto mparams = common_model_params_to_llama(params);
@@ -230,6 +237,7 @@ common_memory_reports common_measure_memory(common_params & params) {
         res.n_ctx_min = res.n_ctx_max;
         res.info_min  = res.info_max;
     } else {
+        mparams.tensor_buft_overrides = params.tensor_buft_overrides.empty() ? nullptr : params.tensor_buft_overrides.data();
         cparams.n_ctx = n_ctx_min;
         res.info_min  = common_fit_measure(paths_model, &mparams, &cparams, nullptr, &res.n_ctx_min, log_level);
     }
@@ -648,20 +656,40 @@ static void common_params_fit_impl(
             const std::vector<ngl_t> & ngl_per_device,
             const std::vector<ggml_backend_buffer_type_t> & overflow_bufts,
             llama_model_params & mparams) {
-        mparams.n_gpu_layers = 0;
+        int32_t ngl = 0;
         for (size_t id = 0; id < nd; id++) {
-            mparams.n_gpu_layers += ngl_per_device[id].n_layer;
-            if (nd > 1) {
+            ngl += ngl_per_device[id].n_layer;
+        }
+        assert(uint32_t(ngl) <= hp_ngl + 1);
+        uint32_t il0 = hp_ngl + 1 - ngl; // start index for tensor buft overrides
+
+        // user overrides stay at [0, n_user_tbo) so first-match-wins keeps them ahead of fit overflow overrides
+        size_t itbo = n_user_tbo;
+        for (size_t id = 0; id < nd; id++) {
+            il0 += ngl_per_device[id].n_full();
+            for (uint32_t il = il0; il < il0 + ngl_per_device[id].n_part; il++) {
+                if (itbo + 1 >= ntbo) {
+                    tensor_buft_overrides[n_user_tbo] = {nullptr, nullptr};
+                    throw common_params_fit_exception("llama_max_tensor_buft_overrides() == "
+                        + std::to_string(ntbo) + " is insufficient for model");
+                }
+                tensor_buft_overrides[itbo].pattern = get_overflow_pattern(il, il == il0 ? ngl_per_device[id].overflow_type : LAYER_FRACTION_MOE);
+                tensor_buft_overrides[itbo].buft = il == il0 ? overflow_bufts[id] : ggml_backend_cpu_buffer_type();
+                itbo++;
+            }
+            il0 += ngl_per_device[id].n_part;
+        }
+        tensor_buft_overrides[itbo] = {nullptr, nullptr};
+
+        if (nd > 1) {
+            for (size_t id = 0; id < nd; id++) {
                 tensor_split[id] = ngl_per_device[id].n_layer;
             }
         }
-        assert(uint32_t(mparams.n_gpu_layers) <= hp_ngl + 1);
-        uint32_t il0 = hp_ngl + 1 - mparams.n_gpu_layers; // start index for tensor buft overrides
-
         // the skipped NextN layers come right before the output layer, put them on the same device as the output layer
         // so that the layers assigned by the model loader match the layers above
-        if (hp_nsk > 0 && mparams.n_gpu_layers > 0) {
-            mparams.n_gpu_layers += hp_nsk;
+        if (hp_nsk > 0 && ngl > 0) {
+            ngl += hp_nsk;
             if (nd > 1) {
                 // the last devices have no layers if not even the output layer fits
                 size_t id_last = nd - 1;
@@ -672,29 +700,8 @@ static void common_params_fit_impl(
             }
         }
 
-        mparams.tensor_split = tensor_split;
-
-        // user overrides stay at [0, n_user_tbo) so first-match-wins keeps them ahead of fit overflow overrides
-        size_t itbo = n_user_tbo;
-        for (size_t id = 0; id < nd; id++) {
-            il0 += ngl_per_device[id].n_full();
-            for (uint32_t il = il0; il < il0 + ngl_per_device[id].n_part; il++) {
-                if (itbo + 1 >= ntbo) {
-                    tensor_buft_overrides[n_user_tbo].pattern = nullptr;
-                    tensor_buft_overrides[n_user_tbo].buft    = nullptr;
-                    mparams.tensor_buft_overrides = tensor_buft_overrides;
-                    throw common_params_fit_exception("llama_max_tensor_buft_overrides() == "
-                        + std::to_string(ntbo) + " is insufficient for model");
-                }
-                tensor_buft_overrides[itbo].pattern = get_overflow_pattern(il, il == il0 ? ngl_per_device[id].overflow_type : LAYER_FRACTION_MOE);
-                tensor_buft_overrides[itbo].buft = il == il0 ? overflow_bufts[id] : ggml_backend_cpu_buffer_type();
-                itbo++;
-            }
-            il0 += ngl_per_device[id].n_part;
-        }
-        tensor_buft_overrides[itbo].pattern = nullptr;
-        tensor_buft_overrides[itbo].buft    = nullptr;
-        itbo++;
+        mparams.n_gpu_layers          = ngl;
+        mparams.tensor_split          = tensor_split;
         mparams.tensor_buft_overrides = tensor_buft_overrides;
     };
 
@@ -732,6 +739,16 @@ static void common_params_fit_impl(
             throw common_params_fit_exception("llama_max_tensor_buft_overrides() == "
                 + std::to_string(ntbo) + " is insufficient for model");
         }
+        struct moe_probe_guard {
+            llama_model_params * mparams;
+            llama_model_params   orig_mparams;
+            llama_model_tensor_buft_override * slot;
+            ~moe_probe_guard() {
+                *slot = {nullptr, nullptr};
+                *mparams = orig_mparams;
+            }
+        } probe_guard { mparams, *mparams, &tensor_buft_overrides[n_user_tbo] };
+
         const static std::string pattern_moe_all = "blk\\.\\d+\\.ffn_(up|down|gate_up|gate)_(ch|)exps"; // matches all MoE tensors
         ggml_backend_buffer_type_t cpu_buft = ggml_backend_cpu_buffer_type();
         tensor_buft_overrides[n_user_tbo]     = {pattern_moe_all.c_str(), cpu_buft};
@@ -739,15 +756,8 @@ static void common_params_fit_impl(
         mparams->tensor_buft_overrides = tensor_buft_overrides;
 
         LOG_TRC("%s: getting device memory data with all MoE tensors moved to system memory:\n", __func__);
-        dmds_t dmds_cpu_moe;
-        try {
-            dmds_cpu_moe = common_get_device_memory_data_impl(
-                paths_model, mparams, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level);
-        } catch (...) {
-            tensor_buft_overrides[n_user_tbo] = {nullptr, nullptr};
-            mparams->tensor_buft_overrides = tensor_buft_overrides;
-            throw;
-        }
+        dmds_t dmds_cpu_moe = common_get_device_memory_data_impl(
+            paths_model, mparams, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level);
         add_extra_memory(dmds_cpu_moe);
 
         for (size_t id = 0; id < nd; id++) {
@@ -762,10 +772,6 @@ static void common_params_fit_impl(
             LOG_TRC("%s: with only dense weights in device memory there is still a total deficit of %" PRId64 " MiB\n",
                 __func__, -global_surplus_cpu_moe/MiB);
         }
-
-        // reset
-        tensor_buft_overrides[n_user_tbo] = {nullptr, nullptr};
-        mparams->tensor_buft_overrides = tensor_buft_overrides;
     }
 
     std::vector<int64_t> targets; // maximum acceptable memory use per device
