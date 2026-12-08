@@ -16,8 +16,5 @@ export enum SettingsSheetPage {
 	ADVANCED = 'advanced',
 	MCP_SERVERS = 'mcp-servers',
 	ROOT = 'root',
-	SECTION = 'section',
-	TOOL = 'tool',
-	TOOL_GROUP = 'tool-group',
-	TOOLS = 'tools'
+	SECTION = 'section'
 }

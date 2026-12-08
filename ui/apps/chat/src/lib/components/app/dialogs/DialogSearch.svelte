@@ -49,7 +49,6 @@
 		modelsDiscoverStore,
 		serverStore,
 		settingsStore,
-		toolsStore,
 		uiStore
 	} from '#lib/stores/index.ts';
 	import type { DatabaseConversation } from '#lib/types/database.js';
@@ -382,10 +381,9 @@
 		const found = searchSettingsSections(
 			settingsSearchSections({
 				apiKeyRequired: serverStore.asksForApiKey !== false,
-				chatsGetTools: toolsStore.isAvailable,
 				mcpServersShown: settingsChatSections(
 					agenticMode.enabled,
-					settingsStore.config[SETTINGS_KEYS.ENABLE_MCP] !== false,
+					Boolean(settingsStore.config[SETTINGS_KEYS.ENABLE_MCP]),
 					false
 				).some((section) => section.slug === SETTINGS_SECTION_SLUGS.EXTENSIONS),
 				serverRunsAgents: agenticMode.enabled

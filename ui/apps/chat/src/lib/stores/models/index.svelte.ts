@@ -123,6 +123,16 @@ class ModelsStore implements ModelPropsHost, ModelStatusHost {
 	// Without this, ?model=<name> URL handler races an in-progress fetch and sees an empty list.
 	private inflightFetch: Promise<void> | null = null;
 
+	/** The context window of the model the active conversation resolves to, null while unknown. */
+	get activeContextSize(): number | null {
+		return this.contextSizeOf(this.activeModelId);
+	}
+
+	/** The context window of `model`, null while unknown. */
+	contextSizeOf(model: string | null | undefined): number | null {
+		return model ? this.props.getModelContextSize(model) : null;
+	}
+
 	/**
 	 * Model the active conversation view resolves to. Router mode: the user's
 	 * selection first, then the conversation's own model. Otherwise the single
@@ -335,10 +345,6 @@ class ModelsStore implements ModelPropsHost, ModelStatusHost {
 		}
 	}
 
-	findModelById(modelId: string): ModelOption | null {
-		return this.models.find((model) => model.id === modelId) ?? null;
-	}
-
 	findModelByName(modelName: string): ModelOption | null {
 		return (
 			this.models.find(
@@ -394,10 +400,6 @@ class ModelsStore implements ModelPropsHost, ModelStatusHost {
 		return this.models.filter(
 			(option) => this.props.getModelProps(option.model)?.ui !== false && !this.isHidden(option.id)
 		);
-	}
-
-	hasModel(modelName: string): boolean {
-		return this.models.some((model) => model.model === modelName);
 	}
 
 	/** Whether a model is a favorite, whichever of its quants the heart was pressed on. */
