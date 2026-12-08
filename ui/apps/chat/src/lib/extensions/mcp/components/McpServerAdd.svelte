@@ -455,7 +455,7 @@
 		{TEXT.BACK}
 	</Button>
 
-	<div class="flex flex-col px-4">
+	<div class="flex flex-col">
 		<h3 class="text-title leading-none font-semibold select-none">{TITLE}</h3>
 
 		{#if recommendationsToShow.length > 0}
