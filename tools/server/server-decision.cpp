@@ -1366,7 +1366,7 @@ void server_decision_context::fill_task_nemotron(const json & state, const serve
     llama_tokens tokens;
     for (const auto & part : prompt.parts) {
         for (const auto id : common_tokenize(vocab, part.text, false, true)) {
-            if (part.is_input && (llama_vocab_get_attr(vocab, id) & (LLAMA_TOKEN_ATTR_CONTROL | LLAMA_TOKEN_ATTR_UNKNOWN))) {
+            if (part.is_input() && (llama_vocab_get_attr(vocab, id) & (LLAMA_TOKEN_ATTR_CONTROL | LLAMA_TOKEN_ATTR_UNKNOWN))) {
                 // Encode this spelling separately to preserve the trained BPE boundaries on both sides.
                 const auto plain = common_tokenize(vocab, llama_vocab_get_text(vocab, id), false, false);
                 tokens.insert(tokens.end(), plain.begin(), plain.end());
