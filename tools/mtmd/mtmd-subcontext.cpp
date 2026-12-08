@@ -18,6 +18,7 @@
 #include <memory>
 #include <random>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 // ggml_backend_cpu_set_n_threads(backend_cpu, n_threads);
@@ -32,7 +33,7 @@ static void mtmd_backend_cpu_set_n_threads(ggml_backend_t backend_cpu, int n_thr
     }
 }
 
-std::shared_ptr<ggml_threadpool> mtmd_threadpool_init(int n_threads) {
+static std::shared_ptr<ggml_threadpool> mtmd_threadpool_init(int n_threads) {
     ggml_backend_dev_t dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
     ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
     if (!reg || n_threads < 2) {
@@ -63,14 +64,9 @@ ggml_backend_dev_t mtmd_select_device(bool use_gpu, ggml_backend_dev_t device) {
     return dev ? dev : ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_IGPU);
 }
 
-mtmd_subcontext::mtmd_subcontext(const mtmd_model & model, const mtmd_subctx_params & params) :
-        model(model),
-        threadpool(params.threadpool),
-        max_nodes(model.max_nodes),
-        flash_attn_type(params.flash_attn_type) {
-    if (flash_attn_type == MTMD_FLASH_ATTN_TYPE_AUTO && !model.flash_attn_auto) {
-        flash_attn_type = MTMD_FLASH_ATTN_TYPE_DISABLED;
-    }
+mtmd_backends::mtmd_backends(ggml_backend_dev_t device, int n_threads, int max_nodes,
+                             ggml_backend_sched_eval_callback cb_eval, void * cb_eval_user_data) {
+    threadpool = mtmd_threadpool_init(n_threads);
 
     backend_cpu = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
     if (!backend_cpu) {
@@ -83,57 +79,117 @@ mtmd_subcontext::mtmd_subcontext(const mtmd_model & model, const mtmd_subctx_par
             set_threadpool_fn(backend_cpu, threadpool.get());
         }
     }
-    if (params.device != nullptr) {
-        backend = ggml_backend_dev_init(params.device, nullptr);
+    if (device != nullptr) {
+        backend = ggml_backend_dev_init(device, nullptr);
         if (!backend) {
             ggml_backend_free(backend_cpu);
-            throw std::runtime_error(string_format("%s: failed to initialize \"%s\" backend\n",
-                                                   __func__, ggml_backend_dev_name(params.device)));
+            throw std::runtime_error(mtmd_format("%s: failed to initialize \"%s\" backend\n",
+                                                   __func__, ggml_backend_dev_name(device)));
         }
     }
 
     if (backend) {
         LOG_INF("%s: using %s backend\n", __func__, ggml_backend_name(backend));
-        backend_ptrs.push_back(backend);
-        backend_buft.push_back(ggml_backend_get_default_buffer_type(backend));
+        ptrs.push_back(backend);
+        bufts.push_back(ggml_backend_get_default_buffer_type(backend));
     } else {
         backend = backend_cpu;
         LOG_INF("%s: using CPU backend\n", __func__);
     }
 
-    backend_ptrs.push_back(backend_cpu);
-    backend_buft.push_back(ggml_backend_get_default_buffer_type(backend_cpu));
+    ptrs.push_back(backend_cpu);
+    bufts.push_back(ggml_backend_get_default_buffer_type(backend_cpu));
 
-    sched.reset(
-        ggml_backend_sched_new(backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), max_nodes, false, true)
-    );
+    sched.reset(ggml_backend_sched_new(ptrs.data(), bufts.data(), ptrs.size(), max_nodes, false, true));
+    ggml_backend_sched_set_realloc_callback(sched.get(), [](ggml_backend_sched_t, ggml_cgraph *, bool backend_ids_changed, bool graph_size_changed, void * user_data) {
+        if (!backend_ids_changed && !graph_size_changed) {
+            static_cast<mtmd_backends *>(user_data)->n_reallocs_unexpected++;
+        }
+    }, this);
+    if (cb_eval != nullptr) {
+        ggml_backend_sched_set_eval_callback(sched.get(), cb_eval, cb_eval_user_data);
+    }
+}
 
-    if (params.cb_eval != nullptr) {
-        ggml_backend_sched_set_eval_callback(sched.get(), params.cb_eval, params.cb_eval_user_data);
+// hash of the op, type and shape of every node and its sources
+// TODO: this is a stopgap: no single input is the worst case of every node (e.g. wide vs tall images),
+//       so a graph with the same node count can need another layout than the last one
+//       remove it once gallocr keeps the per-node max size over several reserved graphs of the same topology,
+//       then the warmup can reserve a few extreme shapes (see also the n_seqs > 1 TODO in llama_context::sched_reserve)
+static uint64_t mtmd_graph_signature(ggml_cgraph * gf) {
+    uint64_t sig = 0xcbf29ce484222325ull; // FNV-1a
+    auto mix = [&sig](uint64_t v) {
+        sig = (sig ^ v) * 1099511628211ull;
+    };
+    auto mix_tensor = [&mix](const ggml_tensor * t) {
+        mix((uint64_t) t->op);
+        mix((uint64_t) t->type);
+        for (int i = 0; i < GGML_MAX_DIMS; i++) {
+            mix((uint64_t) t->ne[i]);
+        }
+    };
+    const int n_nodes = ggml_graph_n_nodes(gf);
+    mix((uint64_t) n_nodes);
+    for (int i = 0; i < n_nodes; i++) {
+        const ggml_tensor * node = ggml_graph_node(gf, i);
+        mix_tensor(node);
+        for (int j = 0; j < GGML_MAX_SRC && node->src[j]; j++) {
+            mix_tensor(node->src[j]);
+        }
+    }
+    return sig;
+}
+
+ggml_cgraph * mtmd_backends::alloc_graph(const std::function<ggml_cgraph * ()> & build) {
+    ggml_cgraph * gf = build();
+    const uint64_t sig = mtmd_graph_signature(gf);
+    if (sig != last_graph_sig) {
+        if (!ggml_backend_sched_reserve(sched.get(), gf)) {
+            return nullptr;
+        }
+        last_graph_sig = sig;
+        gf = build();
+    }
+    return ggml_backend_sched_alloc_graph(sched.get(), gf) ? gf : nullptr;
+}
+
+mtmd_backends::~mtmd_backends() {
+    // before the backends it uses
+    sched.reset();
+    ggml_backend_free(backend);
+    if (backend != backend_cpu) {
+        ggml_backend_free(backend_cpu);
+    }
+}
+
+std::map<ggml_backend_dev_t, size_t> mtmd_backends::get_mem_compute() const {
+    std::map<ggml_backend_dev_t, size_t> res;
+    for (ggml_backend_t b : ptrs) {
+        res[ggml_backend_get_device(b)] += ggml_backend_sched_get_buffer_size(sched.get(), b);
+    }
+    return res;
+}
+
+mtmd_subcontext::mtmd_subcontext(const mtmd_model & model, mtmd_backends & backends, const mtmd_subctx_params & params) :
+        model(model),
+        backends(backends),
+        max_nodes(model.max_nodes),
+        flash_attn_type(params.flash_attn_type) {
+    if (flash_attn_type == MTMD_FLASH_ATTN_TYPE_AUTO && !model.flash_attn_auto) {
+        flash_attn_type = MTMD_FLASH_ATTN_TYPE_DISABLED;
     }
 
     debug_output_embeddings = std::getenv("MTMD_DEBUG_EMBEDDINGS") != nullptr;
 
     buf_compute_meta.resize(max_nodes * ggml_tensor_overhead() + ggml_graph_overhead_custom(max_nodes, false));
 
-    // TODO: fix warmup for audio gen
+    auto batch = get_dummy_batch();
     if (model.modality != MTMD_MODALITY_GEN_AUDIO) {
         // check batching support
-        auto batch = get_dummy_batch();
         support_batch = mtmd_get_graph_builder(this, batch)->support_batch();
-
-        if (params.warmup) {
-            warmup(batch);
-        }
     }
-}
-
-mtmd_subcontext::~mtmd_subcontext() {
-    // the scheduler references the backends
-    sched.reset();
-    ggml_backend_free(backend);
-    if (backend != backend_cpu) {
-        ggml_backend_free(backend_cpu);
+    if (params.warmup) {
+        warmup(batch);
     }
 }
 
@@ -146,12 +202,17 @@ mtmd_image_f32_batch mtmd_subcontext::get_dummy_batch() const {
         const int sz = hparams.warmup_image_size;
         img.set_size({sz, sz}, false, false);
         LOG_INF("%s: warmup with image size = %d x %d\n", __func__, sz, sz);
+    } else if (model.modality == MTMD_MODALITY_GEN_AUDIO) {
+        // TODO: improve this, move to per-model impl
+        const int n_embd = model.n_mmproj_embd();
+        img.set_size({n_embd, 1}, false, true);
+        LOG_INF("%s: warmup with one gen-audio step\n", __func__);
     } else {
         // GEMMA4UA uses n_mel_bins as a raw-waveform frame size (640), not a mel-bin count,
         // so the [1, 256] bound only applies to FFT-based models.
         const bool fft_based = model.proj_type != PROJECTOR_TYPE_GEMMA4UA;
         if (hparams.n_mel_bins <= 0 || (fft_based && hparams.n_mel_bins > 256)) {
-            throw std::runtime_error(string_format("%s: invalid n_mel_bins (%d), must be in [1, 256]\n", __func__, hparams.n_mel_bins));
+            throw std::runtime_error(mtmd_format("%s: invalid n_mel_bins (%d), must be in [1, 256]\n", __func__, hparams.n_mel_bins));
         }
         img.set_size({hparams.warmup_audio_size, hparams.n_mel_bins}, false, false);
         LOG_INF("%s: warmup with audio size = %d\n", __func__, hparams.warmup_audio_size);
@@ -170,7 +231,7 @@ void mtmd_subcontext::warmup(const mtmd_image_f32_batch & batch) {
         if (!info.fattn && info.fattn_op) {
             auto op = info.fattn_op;
             LOG_WRN("%s: *****************************************************************\n", __func__);
-            LOG_WRN("%s: WARNING: flash attention not supported by %s, memory usage will increase\n", __func__, ggml_backend_name(backend));
+            LOG_WRN("%s: WARNING: flash attention not supported by %s, memory usage will increase\n", __func__, ggml_backend_name(backends.backend));
             LOG_WRN("%s: op params: \n", __func__);
             static auto print_shape = [](const char * fn, const char * name, ggml_tensor * t) {
                 LOG_WRN("%s:   %s: type = %s, ne = [%d %d %d %d], nb = [%d %d %d %d]\n", fn,
@@ -194,13 +255,15 @@ void mtmd_subcontext::warmup(const mtmd_image_f32_batch & batch) {
         }
     }
 
+    warmup_steps();
+
     is_allocated = true; // mark buffers as allocated
 
     LOG_INF("%s: flash attention is %s\n", __func__,
         (flash_attn_type == MTMD_FLASH_ATTN_TYPE_ENABLED) ? "enabled" : "disabled");
 
     // print ops that are not supported by the GPU backend (if there is one)
-    if (backend && backend != backend_cpu) {
+    if (backends.backend != backends.backend_cpu) {
         std::vector<support_info_op> unsupported_ops;
         for (const auto & op : info.ops) {
             if (!op.is_accel) {
@@ -211,7 +274,7 @@ void mtmd_subcontext::warmup(const mtmd_image_f32_batch & batch) {
             LOG_WRN("%s: *****************************************************************\n", __func__);
             LOG_WRN("%s: WARNING: the mmproj graph uses unsupported operators by the backend\n", __func__);
             LOG_WRN("%s:          the performance will be suboptimal                      \n", __func__);
-            LOG_WRN("%s:          list of unsupported ops (backend=%s):\n", __func__, ggml_backend_name(backend));
+            LOG_WRN("%s:          list of unsupported ops (backend=%s):\n", __func__, ggml_backend_name(backends.backend));
             for (const auto & op : unsupported_ops) {
                 LOG_WRN("%s: %16s: type = %s, ne = [%d %d %d %d]\n", __func__,
                         ggml_op_name(op.op->op),
@@ -227,24 +290,288 @@ void mtmd_subcontext::warmup(const mtmd_image_f32_batch & batch) {
     }
 }
 
+void mtmd_subcontext::reserve_step(const mtmd_image_f32_batch & imgs, const mtmd_subctx_encode_params & params) {
+    ggml_backend_sched_reserve(backends.sched.get(), mtmd_get_graph_builder(this, imgs, &params)->build());
+    backends.last_graph_sig = 0;
+}
+
+void mtmd_subcontext::warmup_steps() {
+    // the graphs only read the sizes of the inputs, so they can be zeros
+    auto make_batch = [](int nx, int ny) {
+        mtmd_image_f32 img;
+        img.set_size({nx, ny}, false, true);
+        mtmd_image_f32_batch batch;
+        batch.is_audio = true;
+        batch.entries.push_back(std::move(img));
+        return batch;
+    };
+    const auto batch1 = make_batch(1, 1);
+
+    switch (model.proj_type) {
+        case PROJECTOR_TYPE_QWEN3TTS_GEN:
+            {
+                // one gen-audio step, the input of every gen step
+                const auto imgs = get_dummy_batch();
+                // GEN_CODE and GEN_WAV share one graph, the sampling params change the GEN_CODE part
+                const int n_vocab = (int) model.gen_code_head_w->ne[1];
+                mtmd_subctx_encode_params p;
+                p.gen_process = MTMD_SUBCTX_GEN_PROCESS_GEN_WAV;
+                reserve_step(imgs, p);
+                // greedy, then top-k + top-p over almost all and over all the vocab
+                p.gen_process = MTMD_SUBCTX_GEN_PROCESS_GEN_CODE;
+                for (auto [top_k, top_p] : {std::pair<int, float>{1, 1.0f}, {n_vocab - 1, 0.5f}, {0, 0.5f}}) {
+                    p.top_k = top_k;
+                    p.top_p = top_p;
+                    reserve_step(imgs, p);
+                }
+            } break;
+        case PROJECTOR_TYPE_POCKETTTS_GEN:
+            {
+                // one gen-audio step, the input of every gen step
+                const auto imgs = get_dummy_batch();
+                const std::vector<float> feats((size_t) mtmd_graph_pockettts_gen::n_frames_max * model.gen_input_lin_w->ne[0]);
+                mtmd_subctx_encode_params p;
+                p.gen_process = MTMD_SUBCTX_GEN_PROCESS_GEN_WAV;
+                p.feats       = &feats;
+                reserve_step(imgs, p);
+            } break;
+        case PROJECTOR_TYPE_MOSHI_GEN:
+            {
+                // one gen-audio step, the input of every gen step
+                const auto imgs = get_dummy_batch();
+                const int64_t n_q     = model.gen_code_head_w->ne[2];
+                const int     n_vocab = (int) model.gen_code_head_w->ne[1];
+                const std::vector<int32_t> codes_wav((size_t) mtmd_graph_moshi_gen::n_frames_max * n_q);
+                const std::vector<int32_t> codes_fb((size_t) n_q);
+                mtmd_subctx_encode_params p;
+                p.gen_process = MTMD_SUBCTX_GEN_PROCESS_GEN_WAV;
+                p.codes       = &codes_wav;
+                reserve_step(imgs, p);
+                p.gen_process = MTMD_SUBCTX_GEN_PROCESS_GEN_CODE;
+                p.codes       = &codes_fb;
+                reserve_step(imgs, p);
+                // greedy, then sampling with top-k over almost all and over all the vocab
+                p.codes = nullptr;
+                for (auto [top_k, temp] : {std::pair<int, float>{0, 0.0f}, {n_vocab - 1, 0.5f}, {0, 0.5f}}) {
+                    p.top_k = top_k;
+                    p.temp  = temp;
+                    reserve_step(imgs, p);
+                }
+            } break;
+        case PROJECTOR_TYPE_LFM3A_GEN:
+            {
+                // one gen-audio step, the input of every gen step
+                const auto imgs = get_dummy_batch();
+                const int64_t n_cb = model.gen_code_embd_w->ne[2];
+                const std::vector<int32_t> codes_wav((size_t) mtmd_graph_lfm3a_gen::n_frames_max * n_cb);
+                const std::vector<int32_t> codes_fb((size_t) n_cb);
+                mtmd_subctx_encode_params p;
+                p.gen_process = MTMD_SUBCTX_GEN_PROCESS_GEN_WAV;
+                p.codes       = &codes_wav;
+                reserve_step(imgs, p);
+                // all codes known: only the feedback embedding
+                p.gen_process = MTMD_SUBCTX_GEN_PROCESS_GEN_CODE;
+                p.codes       = &codes_fb;
+                reserve_step(imgs, p);
+            } break;
+        case PROJECTOR_TYPE_SOPRANO:
+            {
+                const std::vector<float> feats((size_t) mtmd_graph_soprano::n_frames_max * model.hparams.projection_dim, 0.0f);
+                mtmd_subctx_encode_params params;
+                params.gen_process = MTMD_SUBCTX_GEN_PROCESS_GEN_WAV;
+                params.feats       = &feats;
+                reserve_step(batch1, params);
+            } break;
+        case PROJECTOR_TYPE_KOKORO:
+            {
+                using g = mtmd_graph_kokoro;
+                mtmd_subctx_encode_params params;
+                params.gen_process = MTMD_SUBCTX_GEN_PROCESS_GEN_WAV;
+                mtmd_subctx_kokoro_io io;
+                params.kokoro = &io;
+                io.stage = g::STAGE_TEXT;
+                io.n_tok = g::n_tok_max;
+                reserve_step(batch1, params);
+                io.stage    = g::STAGE_F0N;
+                io.n_frames = g::n_frames_max;
+                reserve_step(batch1, params);
+                io.stage = g::STAGE_DEC;
+                io.n_har = g::n_har_of(g::n_frames_max);
+                reserve_step(batch1, params);
+            } break;
+        case PROJECTOR_TYPE_TINY_VOCA:
+            {
+                using g = mtmd_graph_tiny_voca;
+                const std::vector<float> tokens((size_t) g::n_max_tokens * model.hparams.n_embd, 0.0f);
+                const std::vector<float> frames((size_t) g::n_max_frames * model.hparams.n_embd, 0.0f);
+                mtmd_subctx_encode_params params;
+                params.gen_process = MTMD_SUBCTX_GEN_PROCESS_LATENT_IN;
+                params.feats       = &tokens;
+                reserve_step(batch1, params);
+                params.gen_process = MTMD_SUBCTX_GEN_PROCESS_LATENT_OUT;
+                params.feats       = &frames;
+                reserve_step(batch1, params);
+            } break;
+        case PROJECTOR_TYPE_DRAMA3_GEN:
+            {
+                using g = mtmd_graph_drama3_gen;
+                const size_t n_cb = (size_t) model.gen_code_embd_w->ne[2];
+                const std::vector<int32_t> forced(2 * n_cb, 0);
+                const std::vector<int32_t> frames(g::n_wav_frames_max * n_cb, 0);
+                mtmd_subctx_encode_params params;
+                // tower row with top-p over the whole vocab, then with the codes given (teacher forcing)
+                params.gen_process = MTMD_SUBCTX_GEN_PROCESS_GEN_CODE;
+                params.top_k       = 0;
+                params.top_p       = 0.5f;
+                reserve_step(batch1, params);
+                params.codes = &forced;
+                reserve_step(batch1, params);
+                params.gen_process = MTMD_SUBCTX_GEN_PROCESS_GEN_WAV;
+                params.codes       = &frames;
+                reserve_step(batch1, params);
+            } break;
+        case PROJECTOR_TYPE_ZONOS3_GEN:
+            {
+                mtmd_subctx_encode_params params;
+                params.imgs = &batch1;
+                using g = mtmd_graph_zonos3_gen;
+                const std::vector<int32_t> codes((size_t) g::n_wav_frames_max * g::n_codebooks, 0);
+                params.codes       = &codes;
+                params.gen_process = MTMD_SUBCTX_GEN_PROCESS_GEN_WAV;
+                reserve_step(batch1, params);
+            } break;
+        case PROJECTOR_TYPE_FISH_S2_GEN:
+            {
+                mtmd_subctx_encode_params params;
+                params.imgs = &batch1;
+                using g = mtmd_graph_fish_s2_gen;
+                const std::vector<int32_t> codes((size_t) g::n_wav_frames_max * model.gen_code_embd_w->ne[2], 0);
+                params.codes       = &codes;
+                params.gen_process = MTMD_SUBCTX_GEN_PROCESS_GEN_WAV;
+                reserve_step(batch1, params);
+            } break;
+        case PROJECTOR_TYPE_VOXCPM2_GEN:
+            {
+                mtmd_subctx_encode_params params;
+                params.imgs = &batch1;
+                using g = mtmd_graph_voxcpm2_gen;
+                const int64_t n_text = model.n_mmproj_embd();
+                // RES_INP: n_rows_max audio rows, then the single row with the stop head
+                for (int n_rows : { g::n_rows_max, 1 }) {
+                    mtmd_image_f32 rows;
+                    rows.set_size({(int) n_text, n_rows}, false, true);
+                    mtmd_image_f32_batch rows_batch;
+                    rows_batch.is_audio = true;
+                    rows_batch.entries.push_back(rows);
+                    const std::vector<float> x((size_t) n_text * n_rows, 0.0f);
+                    mtmd_subctx_encode_params p = params;
+                    p.imgs        = &rows_batch;
+                    p.gen_process = MTMD_SUBCTX_GEN_PROCESS_RES_INP;
+                    p.feats       = &x;
+                    reserve_step(rows_batch, p);
+                }
+                params.gen_process = MTMD_SUBCTX_GEN_PROCESS_GEN_CODE;
+                params.n_steps     = g::n_steps_max;
+                reserve_step(batch1, params);
+                const std::vector<float> latent_in((size_t) g::n_rows_max * g::n_latent * g::n_patch, 0.0f);
+                params.gen_process = MTMD_SUBCTX_GEN_PROCESS_LATENT_IN;
+                params.feats       = &latent_in;
+                reserve_step(batch1, params);
+                const std::vector<float> latents((size_t) g::n_wav_frames_max * g::n_latent * g::n_patch, 0.0f);
+                params.gen_process = MTMD_SUBCTX_GEN_PROCESS_GEN_WAV;
+                params.feats       = &latents;
+                reserve_step(batch1, params);
+            } break;
+        case PROJECTOR_TYPE_CHATTERBOX:
+            {
+                using cbx = mtmd_graph_chatterbox;
+                const auto & batch = batch1;
+
+                // s3 tokenizer of the longest t3 reference clip
+                {
+                    const auto mel = make_batch(cbx::t3_ref_sec_max_turbo * cbx::s3tok_frames_per_sec, 128);
+                    mtmd_subctx_encode_params p;
+                    p.imgs        = &mel;
+                    p.gen_process = MTMD_SUBCTX_GEN_PROCESS_TOKENIZE;
+                    reserve_step(mel, p);
+                }
+
+                // flow + cfm over the longest reference and utterance
+                mtmd_gen_ref ref;
+                ref.tokens.resize(cbx::n_ref_tokens_max);
+                ref.feat.resize((size_t) 2 * 80 * cbx::n_ref_tokens_max);
+                const std::vector<int32_t> codes(cbx::n_gen_tokens_max);
+                {
+                    mtmd_subctx_encode_params p;
+                    p.imgs        = &batch;
+                    p.gen_process = MTMD_SUBCTX_GEN_PROCESS_TTS;
+                    p.codes       = &codes;
+                    p.ref         = &ref;
+                    reserve_step(batch, p);
+                }
+
+                // vocoder of the generated mel frames
+                {
+                    mtmd_subctx_encode_params p;
+                    p.imgs          = &batch;
+                    p.gen_process   = MTMD_SUBCTX_GEN_PROCESS_TTS_VOCODE;
+                    p.vocode_n_mel  = 2 * cbx::n_gen_tokens_max;
+                    p.vocode_n_stft = p.vocode_n_mel * cbx::vocode_stft_per_mel + 1;
+                    reserve_step(batch, p);
+                }
+            } break;
+        case PROJECTOR_TYPE_YUE2_GEN:
+            {
+                using g = mtmd_graph_yue2_gen;
+                const auto & batch = batch1;
+                auto reserve_rows = [&](mtmd_subctx_gen_process proc, size_t n_col, int n_rows) {
+                    const std::vector<float> feats(n_col * n_rows);
+                    mtmd_subctx_encode_params p;
+                    p.imgs        = &batch;
+                    p.gen_process = proc;
+                    p.feats       = &feats;
+                    reserve_step(batch, p);
+                };
+                reserve_rows(MTMD_SUBCTX_GEN_PROCESS_LATENT_IN,  g::n_latent, g::n_proj_rows_max);
+                reserve_rows(MTMD_SUBCTX_GEN_PROCESS_LATENT_OUT, model.yue2.out_w->ne[0], g::n_proj_rows_max);
+                reserve_rows(MTMD_SUBCTX_GEN_PROCESS_GEN_WAV,    g::n_latent, g::n_vae_rows_max);
+            } break;
+        case PROJECTOR_TYPE_MINIMAX_MUSIC3_GEN:
+            {
+                using g = mtmd_graph_music3_gen;
+                const auto & m = model.music3;
+                const auto & batch = batch1;
+                const size_t n_embd = (size_t) model.hparams.n_embd;
+                const size_t n_lat  = (size_t) g::latent_frames(g::n_win_frames_max);
+                auto reserve_rows = [&](mtmd_subctx_gen_process proc, size_t n_values, float cfg_scale, float temp) {
+                    const std::vector<float> feats(n_values);
+                    mtmd_subctx_encode_params p;
+                    p.imgs        = &batch;
+                    p.gen_process = proc;
+                    p.feats       = &feats;
+                    p.cfg_scale   = cfg_scale;
+                    p.temp        = temp;
+                    reserve_step(batch, p);
+                };
+                // depth decoder with guidance (cond and uncond rows), greedy and sampling
+                reserve_rows(MTMD_SUBCTX_GEN_PROCESS_GEN_CODE,  2 * n_embd, g::depth_cfg, 0.0f);
+                reserve_rows(MTMD_SUBCTX_GEN_PROCESS_GEN_CODE,  2 * n_embd, g::depth_cfg, 1.0f);
+                // one window: condition, DiT step (cond and uncond batches), vocoder
+                reserve_rows(MTMD_SUBCTX_GEN_PROCESS_FLOW_COND, g::n_win_frames_max * n_embd, 1.0f, 1.0f);
+                reserve_rows(MTMD_SUBCTX_GEN_PROCESS_FLOW_STEP, n_lat * 2 * (size_t) m.pre_w->ne[0], g::dit_cfg, 1.0f);
+                reserve_rows(MTMD_SUBCTX_GEN_PROCESS_GEN_WAV,   n_lat * g::n_latent, 1.0f, 1.0f);
+            } break;
+        default:
+            break;
+    }
+}
+
 mtmd_subcontext::support_info_graph mtmd_subcontext::reserve_compute_meta(const mtmd_image_f32_batch & batch) {
     ggml_cgraph * gf = mtmd_get_graph_builder(this, batch)->build();
-    ggml_backend_sched_reserve(sched.get(), gf);
+    ggml_backend_sched_reserve(backends.sched.get(), gf);
+    backends.last_graph_sig = 0;
 
-    mem_compute.clear();
-    for (size_t i = 0; i < backend_ptrs.size(); ++i) {
-        ggml_backend_t backend = backend_ptrs[i];
-        ggml_backend_buffer_type_t buft = backend_buft[i];
-        size_t size = ggml_backend_sched_get_buffer_size(sched.get(), backend);
-        if (size > 1) {
-            LOG_INF("%s: %10s compute buffer size = %8.2f MiB\n", __func__,
-                    ggml_backend_buft_name(buft),
-                    size / 1024.0 / 1024.0);
-        }
-        mem_compute[ggml_backend_get_device(backend)] += size;
-    }
-
-    const int n_splits = ggml_backend_sched_get_n_splits(sched.get());
+    const int n_splits = ggml_backend_sched_get_n_splits(backends.sched.get());
     const int n_nodes  = ggml_graph_n_nodes(gf);
 
     LOG_INF("%s: graph splits = %d, nodes = %d\n", __func__,  n_splits, n_nodes);
@@ -259,7 +586,7 @@ mtmd_subcontext::support_info_graph mtmd_subcontext::reserve_compute_meta(const 
     for (int i = 0; i < ggml_graph_n_nodes(gf); i++) {
         ggml_tensor * node = ggml_graph_node(gf, i);
         res.ops.push_back({node, true});
-        if (!ggml_backend_supports_op(backend, node)) {
+        if (!ggml_backend_supports_op(backends.backend, node)) {
             res.ops.back().is_accel = false;
             if (node->op == GGML_OP_FLASH_ATTN_EXT) {
                 res.fattn    = false;
@@ -271,44 +598,73 @@ mtmd_subcontext::support_info_graph mtmd_subcontext::reserve_compute_meta(const 
     return res;
 }
 
-// TODO: remove this and use ggml_mul_mat with GGML_PREC_F32 once all backends honor it for F32 x F32
-// ggml_mul_mat for 2D F32 tensors, always in F32 on CPU: some GPU backends round the inputs to F16 or TF32, which loses the quiet bins of a spectrum
-static void mtmd_mul_mat_prec_op(ggml_tensor * dst, int ith, int nth, void * /*userdata*/) {
-    const ggml_tensor * a = dst->src[0];
-    const ggml_tensor * b = dst->src[1];
-    const int64_t n_k = a->ne[0];
+// the log-mel graph always has this many frames, so its compute buffer does not depend on the audio length
+static const int64_t MTMD_LOG_MEL_N_FRAMES = 2048;
 
-    for (int64_t n = ith; n < b->ne[1]; n += nth) {
-        const float * b_row = (const float *) ((const char *) b->data + n * b->nb[1]);
-        float * dst_row = (float *) ((char *) dst->data + n * dst->nb[1]);
-        for (int64_t m = 0; m < a->ne[1]; m++) {
-            const float * a_row = (const float *) ((const char *) a->data + m * a->nb[1]);
-            // independent partial sums, so that the compiler can vectorize the loop
-            float acc[16] = {};
-            int64_t k = 0;
-            for (; k + 16 <= n_k; k += 16) {
-                for (int l = 0; l < 16; l++) {
-                    acc[l] += a_row[k + l] * b_row[k + l];
-                }
-            }
-            float sum = 0.0f;
-            for (; k < n_k; k++) {
-                sum += a_row[k] * b_row[k];
-            }
-            for (int l = 0; l < 16; l++) {
-                sum += acc[l];
-            }
-            dst_row[m] = sum;
-        }
+struct mtmd_log_mel_graph {
+    ggml_context_ptr ctx;
+    ggml_cgraph * gf          = nullptr;
+    ggml_tensor * inp_samples = nullptr;
+    ggml_tensor * inp_dft     = nullptr;
+    ggml_tensor * inp_filters = nullptr;
+    ggml_tensor * out         = nullptr; // [MTMD_LOG_MEL_N_FRAMES, n_mel]
+};
+
+static mtmd_log_mel_graph mtmd_log_mel_build(const mtmd_audio_mel_config & config) {
+    const int64_t n_fft_bins = config.n_fft_bins;
+    const int64_t frame_size = (n_fft_bins - 1) * 2;
+    const int64_t n_mel      = config.n_mel;
+    const int64_t n_frames   = MTMD_LOG_MEL_N_FRAMES;
+
+    mtmd_log_mel_graph g;
+    ggml_init_params params = {
+        /*.mem_size   =*/ ggml_tensor_overhead() * 32 + ggml_graph_overhead(),
+        /*.mem_buffer =*/ nullptr,
+        /*.no_alloc   =*/ true,
+    };
+    g.ctx.reset(ggml_init(params));
+    ggml_context * ctx0 = g.ctx.get();
+
+    g.inp_samples = ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, (n_frames - 1) * config.hop_length + frame_size);
+    g.inp_dft     = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, frame_size, 2 * n_fft_bins);
+    g.inp_filters = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_fft_bins, n_mel);
+    ggml_set_input(g.inp_samples);
+    ggml_set_input(g.inp_dft);
+    ggml_set_input(g.inp_filters);
+
+    ggml_tensor * cur = ggml_cont(ctx0, ggml_view_2d(ctx0, g.inp_samples, frame_size, n_frames, config.hop_length * ggml_element_size(g.inp_samples), 0));
+    cur = ggml_mul_mat(ctx0, g.inp_dft, cur); // [2 * n_fft_bins, n_frames]
+    ggml_prec_set_src(cur, GGML_PREC_F32, 1);
+
+    cur = ggml_sqr(ctx0, cur);
+    cur = ggml_add(ctx0,
+            ggml_view_2d(ctx0, cur, n_fft_bins, n_frames, cur->nb[1], 0),
+            ggml_view_2d(ctx0, cur, n_fft_bins, n_frames, cur->nb[1], n_fft_bins * ggml_element_size(cur)));
+    if (config.use_magnitude) {
+        cur = ggml_sqrt(ctx0, cur);
     }
+
+    cur = ggml_mul_mat(ctx0, cur, g.inp_filters); // [n_frames, n_mel]
+    ggml_prec_set_src(cur, GGML_PREC_F32, 1);
+    cur = config.mel_floor_add
+        ? ggml_scale_bias(ctx0, cur, 1.0f, config.mel_floor)
+        : ggml_clamp(ctx0, cur, config.mel_floor, FLT_MAX);
+    cur = ggml_log(ctx0, cur);
+    if (!config.use_natural_log) {
+        cur = ggml_scale(ctx0, cur, 1.0f / logf(10.0f));
+    }
+    ggml_set_output(cur);
+    g.out = cur;
+
+    g.gf = ggml_new_graph(ctx0);
+    ggml_build_forward_expand(g.gf, cur);
+    return g;
 }
 
-static ggml_tensor * mtmd_mul_mat_prec(ggml_context * ctx, ggml_tensor * a, ggml_tensor * b) {
-    GGML_ASSERT(a->type == GGML_TYPE_F32 && b->type == GGML_TYPE_F32);
-    GGML_ASSERT(ggml_n_dims(a) <= 2 && ggml_n_dims(b) <= 2 && a->ne[0] == b->ne[0]);
-    GGML_ASSERT(a->nb[0] == sizeof(float) && b->nb[0] == sizeof(float));
-    ggml_tensor * args[] = { a, b };
-    return ggml_custom_4d(ctx, GGML_TYPE_F32, a->ne[1], b->ne[1], 1, 1, args, 2, mtmd_mul_mat_prec_op, GGML_N_TASKS_MAX, nullptr);
+void mtmd_audio_log_mel_reserve(const mtmd_audio_mel_config & config) {
+    GGML_ASSERT(config.sched != nullptr && config.n_fft_bins > 0 && config.n_mel > 0 && config.hop_length > 0);
+    auto g = mtmd_log_mel_build(config);
+    ggml_backend_sched_reserve(config.sched, g.gf);
 }
 
 bool mtmd_audio_log_mel(const mtmd_audio_mel_config & config, const float * samples, const float * window, int64_t n_frames, float * out) {
@@ -334,69 +690,39 @@ bool mtmd_audio_log_mel(const mtmd_audio_mel_config & config, const float * samp
         }
     }
 
-    // the spectrum is several times larger than the result, so long audio is processed in blocks
-    const int64_t n_frames_max = 8192;
+    // the graph is small, plan its layout every time: the last graph on the shared scheduler can have the same size
+    // the reserve splits the graph in place, so the graph to allocate is built again
+    if (!ggml_backend_sched_reserve(sched, mtmd_log_mel_build(config).gf)) {
+        LOG_ERR("%s: failed to reserve compute graph\n", __func__);
+        return false;
+    }
+    auto g = mtmd_log_mel_build(config);
+    ggml_backend_sched_reset(sched);
+    if (!ggml_backend_sched_alloc_graph(sched, g.gf)) {
+        LOG_ERR("%s: failed to allocate compute graph\n", __func__);
+        return false;
+    }
 
-    for (int64_t off = 0; off < n_frames; off += n_frames_max) {
-        const int64_t n_cur = std::min(n_frames_max, n_frames - off);
+    // the last block is zero-padded, only its first n_cur frames are read back
+    std::vector<float> block(ggml_nelements(g.inp_samples));
+    for (int64_t off = 0; off < n_frames; off += MTMD_LOG_MEL_N_FRAMES) {
+        const int64_t n_cur     = std::min(MTMD_LOG_MEL_N_FRAMES, n_frames - off);
+        const size_t  n_samples = (size_t) ((n_cur - 1) * config.hop_length + frame_size);
+        std::fill(block.begin(), block.end(), 0.0f);
+        std::copy(samples + off * config.hop_length, samples + off * config.hop_length + n_samples, block.begin());
+        ggml_backend_tensor_set(g.inp_samples, block.data(), 0, ggml_nbytes(g.inp_samples));
+        // the input buffers may be reused by later nodes, so set all the inputs for each block
+        ggml_backend_tensor_set(g.inp_dft,     dft.data(),     0, ggml_nbytes(g.inp_dft));
+        ggml_backend_tensor_set(g.inp_filters, filters.data(), 0, ggml_nbytes(g.inp_filters));
 
-        ggml_init_params params = {
-            /*.mem_size   =*/ ggml_tensor_overhead() * 32 + ggml_graph_overhead(),
-            /*.mem_buffer =*/ nullptr,
-            /*.no_alloc   =*/ true,
-        };
-        ggml_context_ptr ctx_ptr(ggml_init(params));
-        ggml_context * ctx0 = ctx_ptr.get();
-
-        ggml_tensor * inp_samples = ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, (n_cur - 1) * config.hop_length + frame_size);
-        ggml_tensor * inp_dft     = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, frame_size, 2 * n_fft_bins);
-        ggml_tensor * inp_filters = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_fft_bins, n_mel);
-        ggml_set_input(inp_samples);
-        ggml_set_input(inp_dft);
-        ggml_set_input(inp_filters);
-
-        ggml_tensor * cur = ggml_cont(ctx0, ggml_view_2d(ctx0, inp_samples, frame_size, n_cur, config.hop_length * ggml_element_size(inp_samples), 0));
-        cur = mtmd_mul_mat_prec(ctx0, inp_dft, cur); // [2 * n_fft_bins, n_cur]
-
-        cur = ggml_sqr(ctx0, cur);
-        cur = ggml_add(ctx0,
-                ggml_view_2d(ctx0, cur, n_fft_bins, n_cur, cur->nb[1], 0),
-                ggml_view_2d(ctx0, cur, n_fft_bins, n_cur, cur->nb[1], n_fft_bins * ggml_element_size(cur)));
-        if (config.use_magnitude) {
-            cur = ggml_sqrt(ctx0, cur);
-        }
-
-        cur = mtmd_mul_mat_prec(ctx0, cur, inp_filters); // [n_cur, n_mel]
-        cur = config.mel_floor_add
-            ? ggml_scale_bias(ctx0, cur, 1.0f, config.mel_floor)
-            : ggml_clamp(ctx0, cur, config.mel_floor, FLT_MAX);
-        cur = ggml_log(ctx0, cur);
-        if (!config.use_natural_log) {
-            cur = ggml_scale(ctx0, cur, 1.0f / logf(10.0f));
-        }
-        ggml_set_output(cur);
-
-        ggml_cgraph * gf = ggml_new_graph(ctx0);
-        ggml_build_forward_expand(gf, cur);
-
-        ggml_backend_sched_reset(sched);
-        if (!ggml_backend_sched_alloc_graph(sched, gf)) {
-            LOG_ERR("%s: failed to allocate compute graph\n", __func__);
-            return false;
-        }
-
-        ggml_backend_tensor_set(inp_samples, samples + off * config.hop_length, 0, ggml_nbytes(inp_samples));
-        ggml_backend_tensor_set(inp_dft,     dft.data(),                        0, ggml_nbytes(inp_dft));
-        ggml_backend_tensor_set(inp_filters, filters.data(),                    0, ggml_nbytes(inp_filters));
-
-        auto status = ggml_backend_sched_graph_compute(sched, gf);
+        auto status = ggml_backend_sched_graph_compute(sched, g.gf);
         if (status != GGML_STATUS_SUCCESS) {
             LOG_ERR("%s: ggml_backend_sched_graph_compute failed with error %d\n", __func__, status);
             return false;
         }
 
         for (int64_t j = 0; j < n_mel; j++) {
-            ggml_backend_tensor_get(cur, out + j * n_frames + off, j * cur->nb[1], n_cur * ggml_element_size(cur));
+            ggml_backend_tensor_get(g.out, out + j * n_frames + off, j * g.out->nb[1], n_cur * ggml_element_size(g.out));
         }
     }
 
@@ -427,10 +753,25 @@ bool mtmd_subcontext::encode_batch(int n_threads, const mtmd_image_f32_batch * i
 static std::vector<c2w_state_slot> list_gen_state_slots(const mtmd_hparams & hparams, const mtmd_model & model) {
     switch (model.proj_type) {
         case PROJECTOR_TYPE_QWEN3TTS_GEN:  return list_c2w_state_slots(hparams, model);
+        case PROJECTOR_TYPE_FISH_S2_GEN:   return list_c2w_state_slots(hparams, model);
         case PROJECTOR_TYPE_DRAMA3_GEN:    return list_drama3_state_slots(hparams, model);
         case PROJECTOR_TYPE_POCKETTTS_GEN: return list_pockettts_state_slots(hparams, model);
+        case PROJECTOR_TYPE_MOSHI_GEN:     return list_pockettts_state_slots(hparams, model);
         case PROJECTOR_TYPE_LFM3A_GEN:     return list_lfm3a_gen_state_slots(hparams, model);
+        case PROJECTOR_TYPE_ZONOS3_GEN:    return list_zonos3_gen_state_slots(hparams, model);
+        case PROJECTOR_TYPE_VOXCPM2_GEN:   return list_voxcpm2_state_slots(hparams, model);
         default:                           return {};
+    }
+}
+
+// state slots of the streaming audio encoders
+static std::vector<c2w_state_slot> list_enc_state_slots(const mtmd_hparams & hparams, const mtmd_model & model) {
+    switch (model.proj_type) {
+        case PROJECTOR_TYPE_LFM3A:   return list_lfm3a_state_slots(hparams, model);
+        case PROJECTOR_TYPE_GEMMA4A: return list_gemma4a_state_slots(hparams, model);
+        case PROJECTOR_TYPE_VIBEVOICE_ASR: return list_vibevoice_asr_state_slots(hparams, model);
+        case PROJECTOR_TYPE_MOSHI:   return list_moshi_state_slots(hparams, model);
+        default:                     return {};
     }
 }
 
@@ -466,7 +807,7 @@ mtmd_subctx_gen_state * mtmd_subcontext::gen_state_init(uint32_t seed) {
         ggml_format_name(t, "gen_state_%s", slot.name.c_str());
         st->slots.push_back(t);
     }
-    st->buf.reset(ggml_backend_alloc_ctx_tensors(st->ctx_data.get(), backend));
+    st->buf.reset(ggml_backend_alloc_ctx_tensors(st->ctx_data.get(), backends.backend));
     if (!st->buf) {
         LOG_ERR("%s: failed to allocate the gen state\n", __func__);
         return nullptr;
@@ -479,9 +820,10 @@ mtmd_subctx_gen_state * mtmd_subcontext::gen_state_init(uint32_t seed) {
 
 mtmd_subctx_enc_state * mtmd_subcontext::enc_state_init(int32_t n_frames_max) {
     const auto & hparams = model.hparams;
-    if (model.proj_type == PROJECTOR_TYPE_LFM3A) {
-        // downsampler context, short-conv taps and attention window, see list_lfm3a_state_slots()
-        const auto slots = list_lfm3a_state_slots(hparams, model);
+    if (model.proj_type == PROJECTOR_TYPE_LFM3A || model.proj_type == PROJECTOR_TYPE_GEMMA4A || model.proj_type == PROJECTOR_TYPE_VIBEVOICE_ASR ||
+            model.proj_type == PROJECTOR_TYPE_MOSHI) {
+        // see list_enc_state_slots()
+        const auto slots = list_enc_state_slots(hparams, model);
         auto st = std::make_unique<mtmd_subctx_enc_state>();
         ggml_init_params params = {
             /*.mem_size   =*/ ggml_tensor_overhead() * slots.size(),
@@ -494,7 +836,7 @@ mtmd_subctx_enc_state * mtmd_subcontext::enc_state_init(int32_t n_frames_max) {
             ggml_format_name(t, "enc_state_%s", slot.name.c_str());
             st->slots.push_back(t);
         }
-        st->buf.reset(ggml_backend_alloc_ctx_tensors(st->ctx_data.get(), backend));
+        st->buf.reset(ggml_backend_alloc_ctx_tensors(st->ctx_data.get(), backends.backend));
         if (!st->buf) {
             LOG_ERR("%s: failed to allocate the encoder state\n", __func__);
             return nullptr;
@@ -534,7 +876,7 @@ mtmd_subctx_enc_state * mtmd_subcontext::enc_state_init(int32_t n_frames_max) {
         st->k.push_back(k);
         st->v.push_back(v);
     }
-    st->buf.reset(ggml_backend_alloc_ctx_tensors(st->ctx_data.get(), backend));
+    st->buf.reset(ggml_backend_alloc_ctx_tensors(st->ctx_data.get(), backends.backend));
     if (!st->buf) {
         LOG_ERR("%s: failed to allocate the encoder state\n", __func__);
         return nullptr;
@@ -545,6 +887,145 @@ mtmd_subctx_enc_state * mtmd_subcontext::enc_state_init(int32_t n_frames_max) {
     LOG_INF("%s: encoder state: %d slots, %.2f MiB\n", __func__, st->n_ctx, ggml_backend_buffer_get_size(st->buf.get()) / 1024.0 / 1024.0);
 
     return st.release();
+}
+
+bool mtmd_subcontext::encode_kokoro(mtmd_subctx_encode_params * params) {
+    const int n_embd  = model.n_mmproj_embd();
+    const int n_style = mtmd_graph_kokoro::n_style;
+    if (params->gen_process != MTMD_SUBCTX_GEN_PROCESS_GEN_WAV || !params->codes || !params->feats || !params->gen_state || !params->out_audio) {
+        LOG_ERR("%s: kokoro takes the phoneme tokens and their backbone states\n", __func__);
+        return false;
+    }
+    const auto & tokens = *params->codes;
+    const auto & feats  = *params->feats;
+    const int n_tok = (int) tokens.size();
+    if (n_tok < 2 || feats.size() != (size_t) 2 * n_style + (size_t) n_tok * n_embd) {
+        LOG_ERR("%s: expected a voice row of %d values, then %d values for each of the %d tokens\n", __func__, 2 * n_style, n_embd, n_tok);
+        return false;
+    }
+    if (n_tok > mtmd_graph_kokoro::n_tok_max) {
+        LOG_ERR("%s: %d tokens, at most %d are allowed, split the text\n", __func__, n_tok, mtmd_graph_kokoro::n_tok_max);
+        return false;
+    }
+    const int64_t n_vocab = model.cbx_tensors.at("a.gen.text.embedding.weight")->ne[1];
+    for (int32_t t : tokens) {
+        if (t < 0 || t >= n_vocab) {
+            LOG_ERR("%s: phoneme token out of range (%d, vocabulary size %lld)\n", __func__, t, (long long) n_vocab);
+            return false;
+        }
+    }
+    const std::vector<float> style_dec(feats.begin(), feats.begin() + n_style);
+    const std::vector<float> style_pred(feats.begin() + n_style, feats.begin() + 2 * n_style);
+    const float * bert = feats.data() + 2 * n_style;
+
+    auto run = [&](mtmd_subctx_kokoro_io & io) {
+        mtmd_subctx_encode_params p = *params;
+        p.kokoro    = &io;
+        p.out_audio = nullptr;
+        return encode(&p);
+    };
+
+    std::vector<float> text_cnn;
+    {
+        mtmd_subctx_kokoro_io io;
+        io.stage  = mtmd_graph_kokoro::STAGE_TEXT;
+        io.n_tok  = n_tok;
+        io.tokens = &tokens;
+        io.out0   = &text_cnn;
+        if (!run(io)) {
+            return false;
+        }
+    }
+
+    std::vector<float> shared, asr;
+    const int n_frames = mtmd_graph_kokoro::prosody(model, bert, n_embd, text_cnn.data(), n_tok, style_pred.data(), params->speed, shared, asr);
+    if (n_frames > mtmd_graph_kokoro::n_frames_max) {
+        LOG_ERR("%s: the utterance has %d frames, at most %d are allowed, split the text or raise the speed\n", __func__, n_frames, mtmd_graph_kokoro::n_frames_max);
+        return false;
+    }
+
+    std::vector<float> f0, en;
+    {
+        mtmd_subctx_kokoro_io io;
+        io.stage    = mtmd_graph_kokoro::STAGE_F0N;
+        io.n_frames = n_frames;
+        io.x        = &shared;
+        io.style    = &style_pred;
+        io.out0     = &f0;
+        io.out1     = &en;
+        if (!run(io)) {
+            return false;
+        }
+    }
+
+    std::vector<float> har, spec;
+    {
+        mtmd_subctx_kokoro_io io;
+        io.stage    = mtmd_graph_kokoro::STAGE_DEC;
+        io.n_frames = n_frames;
+        io.n_har    = mtmd_graph_kokoro::har_source(model, f0, params->gen_state->rng, har);
+        io.x        = &asr;
+        io.style    = &style_dec;
+        io.f0       = &f0;
+        io.en       = &en;
+        io.har      = &har;
+        io.out0     = &spec;
+        if (!run(io)) {
+            return false;
+        }
+    }
+    mtmd_graph_kokoro::istft(spec, *params->out_audio);
+    return true;
+}
+
+// max number of input values (codes or feats) of one GEN_WAV graph, 0 = no bound
+static size_t gen_wav_piece_size(const mtmd_model & model) {
+    switch (model.proj_type) {
+        case PROJECTOR_TYPE_POCKETTTS_GEN: return (size_t) mtmd_graph_pockettts_gen::n_frames_max * model.gen_input_lin_w->ne[0];
+        case PROJECTOR_TYPE_MOSHI_GEN:     return (size_t) mtmd_graph_moshi_gen::n_frames_max  * model.gen_code_head_w->ne[2];
+        case PROJECTOR_TYPE_LFM3A_GEN:     return (size_t) mtmd_graph_lfm3a_gen::n_frames_max  * model.gen_code_embd_w->ne[2];
+        case PROJECTOR_TYPE_DRAMA3_GEN:    return (size_t) mtmd_graph_drama3_gen::n_wav_frames_max * model.gen_code_embd_w->ne[2];
+        case PROJECTOR_TYPE_ZONOS3_GEN:    return (size_t) mtmd_graph_zonos3_gen::n_wav_frames_max * mtmd_graph_zonos3_gen::n_codebooks;
+        case PROJECTOR_TYPE_FISH_S2_GEN:   return (size_t) mtmd_graph_fish_s2_gen::n_wav_frames_max * model.gen_code_embd_w->ne[2];
+        case PROJECTOR_TYPE_VOXCPM2_GEN:   return (size_t) mtmd_graph_voxcpm2_gen::n_wav_frames_max * mtmd_graph_voxcpm2_gen::n_latent * mtmd_graph_voxcpm2_gen::n_patch;
+        default:                           return 0;
+    }
+}
+
+// the decoder is streaming, so the gen state carries over between the pieces
+bool mtmd_subcontext::encode_gen_wav_pieces(mtmd_subctx_encode_params * params, size_t n_piece) {
+    const size_t n_in = params->feats ? params->feats->size() : params->codes->size();
+    std::vector<float> audio;
+    std::vector<float> feats;
+    for (size_t off = 0; off < n_in; off += n_piece) {
+        const size_t n = std::min(n_piece, n_in - off);
+        std::vector<float>   in_feats;
+        std::vector<int32_t> in_codes;
+        std::vector<float>   out_audio;
+        std::vector<float>   out_feats;
+        mtmd_subctx_encode_params p = *params;
+        if (params->feats) {
+            in_feats.assign(params->feats->begin() + off, params->feats->begin() + off + n);
+            p.feats = &in_feats;
+        } else {
+            in_codes.assign(params->codes->begin() + off, params->codes->begin() + off + n);
+            p.codes = &in_codes;
+        }
+        p.out_audio = params->out_audio ? &out_audio : nullptr;
+        p.out_feats = params->out_feats ? &out_feats : nullptr;
+        if (!encode(&p)) {
+            return false;
+        }
+        audio.insert(audio.end(), out_audio.begin(), out_audio.end());
+        feats.insert(feats.end(), out_feats.begin(), out_feats.end());
+    }
+    if (params->out_audio) {
+        *params->out_audio = std::move(audio);
+    }
+    if (params->out_feats) {
+        *params->out_feats = std::move(feats);
+    }
+    return true;
 }
 
 bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
@@ -560,6 +1041,21 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
     // if buffers are not allocated, we need to do a warmup run to allocate them
     if (!is_allocated) {
         warmup(*params->imgs);
+    }
+
+    if (model.proj_type == PROJECTOR_TYPE_KOKORO && !params->kokoro) {
+        return encode_kokoro(params);
+    }
+    if (model.proj_type == PROJECTOR_TYPE_LFM3A && imgs.entries[0].nx() > mtmd_graph_lfm3a::max_frames) {
+        return mtmd_graph_lfm3a::encode_pieces(this, params);
+    }
+
+    if (params->gen_process == MTMD_SUBCTX_GEN_PROCESS_GEN_WAV) {
+        const size_t n_piece = gen_wav_piece_size(model);
+        const size_t n_in    = params->feats ? params->feats->size() : params->codes ? params->codes->size() : 0;
+        if (n_piece > 0 && n_in > n_piece) {
+            return encode_gen_wav_pieces(params, n_piece);
+        }
     }
 
     const bool needs_gen_state = params->gen_process == MTMD_SUBCTX_GEN_PROCESS_GEN_CODE ||
@@ -579,14 +1075,16 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
     }
 
     // build the inference graph
-    ggml_backend_sched_reset(sched.get());
-    ggml_cgraph * gf = mtmd_get_graph_builder(this, imgs, params)->build();
-
     // the last node is the embedding tensor, code2wav has no out_embd
     // read it before scheduling: backends may reorder the nodes of graphs with several outputs (Metal)
-    ggml_tensor * embeddings = params->out_embd ? ggml_graph_node(gf, -1) : nullptr;
-
-    if (!ggml_backend_sched_alloc_graph(sched.get(), gf)) {
+    ggml_tensor * embeddings = nullptr;
+    ggml_backend_sched_reset(backends.sched.get());
+    ggml_cgraph * gf = backends.alloc_graph([&]() {
+        ggml_cgraph * g = mtmd_get_graph_builder(this, imgs, params)->build();
+        embeddings = params->out_embd ? ggml_graph_node(g, -1) : nullptr;
+        return g;
+    });
+    if (!gf) {
         LOG_ERR("%s: failed to allocate compute graph\n", __func__);
         return false;
     }
@@ -657,6 +1155,28 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
         }
     };
 
+    // returns the "pos" slot; without a stream, the state is zero
+    auto set_enc_state_in = [&]() -> int {
+        const auto state_slots = list_enc_state_slots(hparams, model);
+        GGML_ASSERT(!state_slots.empty() && state_slots[0].name == "pos");
+        if (params->enc_state == nullptr) {
+            for (const auto & slot : state_slots) {
+                ggml_tensor * t = get_inp_tensor(("state_in_" + slot.name).c_str());
+                ggml_backend_tensor_memset(t, 0, 0, ggml_nbytes(t));
+            }
+            return 0;
+        }
+        const auto & slots = params->enc_state->slots;
+        GGML_ASSERT(slots.size() == state_slots.size());
+        float base_f = 0.0f;
+        ggml_backend_tensor_get(slots[0], &base_f, 0, sizeof(float));
+        size_t i = 0;
+        for (const auto & slot : state_slots) {
+            ggml_backend_tensor_copy(slots[i++], get_inp_tensor(("state_in_" + slot.name).c_str()));
+        }
+        return (int) base_f;
+    };
+
     // lfm3a encoder and codec: causal sliding window over [cached window | this call]
     auto set_lfm3a_window_inputs = [&](int base, int n_pos, int window) {
         std::vector<int32_t> positions(n_pos);
@@ -679,9 +1199,9 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
         set_input_attn_mask(mask);
     };
 
-    // rope positions and attention mask of the mimi transformers (pocket-tts).
+    // rope positions and attention mask of the mimi encoder transformer (pocket-tts, qwen3tts reference encoder).
     // the mask is causal with a sliding window, see _build_attention_mask() in the reference
-    auto set_pockettts_tfm_inputs = [&]() {
+    auto set_mimi_tfm_inputs = [&](int64_t max_samples) {
         const int64_t n_pos = ggml_nelements(get_inp_tensor("inp_pos"));
         GGML_ASSERT(n_pos > 0);
         std::vector<int32_t> positions((size_t) n_pos);
@@ -690,9 +1210,13 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
         }
         set_input_i32("inp_pos", positions);
 
-        // the preprocessor truncates the waveform to keep this mask bounded
-        const int64_t max_pos = (int64_t) mtmd_hparams::pockettts_max_spk_seconds * hparams.audio_sample_rate / 120;
-        GGML_ASSERT(n_pos <= max_pos && "pocket-tts speaker reference too long for a dense mask");
+        // the caller truncates the waveform to keep this mask bounded
+        int64_t hop = 1;
+        for (int32_t ratio : hparams.seanet_ratios) {
+            hop *= ratio;
+        }
+        const int64_t max_pos = (max_samples + hop - 1) / hop;
+        GGML_ASSERT(n_pos <= max_pos && "speaker reference too long for a dense mask");
 
         const int64_t context = hparams.mimi_tfm_context;
         std::vector<float> mask((size_t) n_pos * n_pos, -INFINITY);
@@ -806,6 +1330,19 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
                 std::vector<float> tail = st->stem_tail;
                 tail.resize(hparams.n_embd, 0.0f);
                 set_input_f32("inp_stem_tail", tail);
+            } break;
+        case PROJECTOR_TYPE_INKLING2V:
+            {
+                // CLS is at position 0, the patches are 1-indexed
+                std::vector<int32_t> positions_w{0}, positions_h{0};
+                for (int y = 0; y < pos_h; ++y) {
+                    for (int x = 0; x < pos_w; ++x) {
+                        positions_w.push_back(x + 1);
+                        positions_h.push_back(y + 1);
+                    }
+                }
+                set_input_i32("pos_w", positions_w);
+                set_input_i32("pos_h", positions_h);
             } break;
         case PROJECTOR_TYPE_MUSE_GLIMMER:
             {
@@ -1331,6 +1868,7 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
         case PROJECTOR_TYPE_PIXTRAL:
         case PROJECTOR_TYPE_KIMIVL:
         case PROJECTOR_TYPE_KIMIK25:
+        case PROJECTOR_TYPE_KIMIK31:
         case PROJECTOR_TYPE_LIGHTONOCR:
             {
                 // set the 2D positions
@@ -1473,7 +2011,7 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
             } break;
         case PROJECTOR_TYPE_POCKETTTS_SPKENC:
             {
-                set_pockettts_tfm_inputs();
+                set_mimi_tfm_inputs((int64_t) mtmd_hparams::pockettts_max_spk_seconds * hparams.audio_sample_rate);
             } break;
         case PROJECTOR_TYPE_POCKETTTS_GEN:
             {
@@ -1483,21 +2021,118 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
                     // positions and mask are derived in-graph from the persisted counter
                     set_gen_state_in();
                 } else {
-                    // flow matching starts from gaussian noise, std = sqrt(temp)
+                    // flow matching starts from gaussian noise, std = sqrt(temp), no noise at temp 0
                     ggml_tensor * t = get_inp_tensor("inp_noise");
-                    // Config.default_temperature, for a caller that does not set one
-                    const float temp = params->temp > 0.0f ? params->temp : 0.7f;
-                    std::normal_distribution<float> dist(0.0f, std::sqrt(temp));
-                    std::vector<float> noise(ggml_nelements(t));
-                    for (auto & v : noise) {
-                        v = dist(params->gen_state->rng);
+                    std::vector<float> noise(ggml_nelements(t), 0.0f);
+                    if (params->temp > 0.0f) {
+                        std::normal_distribution<float> dist(0.0f, std::sqrt(params->temp));
+                        for (auto & v : noise) {
+                            v = dist(params->gen_state->rng);
+                        }
                     }
                     set_input_f32("inp_noise", noise);
                 }
             } break;
         case PROJECTOR_TYPE_SOPRANO:
+        case PROJECTOR_TYPE_YUE2_GEN:
+        case PROJECTOR_TYPE_TINY_VOCA:
             {
                 set_input_f32("inp_feats", *params->feats);
+            } break;
+        case PROJECTOR_TYPE_VOXCPM2_GEN:
+            {
+                auto set_positions = [&](const char * name) {
+                    std::vector<int32_t> pos(ggml_nelements(get_inp_tensor(name)));
+                    for (size_t i = 0; i < pos.size(); i++) {
+                        pos[i] = (int32_t) i;
+                    }
+                    set_input_i32(name, pos);
+                };
+                if (params->gen_process == MTMD_SUBCTX_GEN_PROCESS_GEN_CODE) {
+                    // feats: the patch of the previous frame
+                    set_input_f32("inp_cond", *params->feats);
+                    // flow matching starts from gaussian noise, std = temp
+                    ggml_tensor * t = get_inp_tensor("inp_noise");
+                    std::vector<float> noise(ggml_nelements(t), 0.0f);
+                    if (params->temp > 0.0f) {
+                        std::normal_distribution<float> dist(0.0f, params->temp);
+                        for (auto & v : noise) {
+                            v = dist(params->gen_state->rng);
+                        }
+                    }
+                    set_input_f32("inp_noise", noise);
+                    const int n_steps = (int) (ggml_nelements(get_inp_tensor("inp_temb")) / hparams.n_embd);
+                    set_input_f32("inp_temb", mtmd_graph_voxcpm2_gen::time_embd(n_steps, hparams.n_embd));
+                    set_positions("inp_pos_dit");
+                    set_positions("inp_pos_enc");
+                } else if (params->gen_process == MTMD_SUBCTX_GEN_PROCESS_RES_INP) {
+                    if (params->feats) {
+                        set_input_f32("inp_feats", *params->feats);
+                    }
+                } else if (params->gen_process == MTMD_SUBCTX_GEN_PROCESS_LATENT_IN) {
+                    set_input_f32("inp_feats", *params->feats);
+                    set_positions("inp_pos_enc");
+                } else if (params->gen_process == MTMD_SUBCTX_GEN_PROCESS_GEN_WAV) {
+                    set_input_f32("inp_feats", *params->feats);
+                    set_gen_state_in();
+                }
+            } break;
+        case PROJECTOR_TYPE_KOKORO:
+            {
+                const auto * io = params->kokoro;
+                GGML_ASSERT(io);
+                switch (io->stage) {
+                    case mtmd_graph_kokoro::STAGE_TEXT:
+                        {
+                            std::vector<int32_t> tokens = *io->tokens;
+                            set_input_i32("inp_tokens", tokens);
+                        } break;
+                    case mtmd_graph_kokoro::STAGE_F0N:
+                        set_input_f32("inp_x",     *io->x);
+                        set_input_f32("inp_style", *io->style);
+                        break;
+                    case mtmd_graph_kokoro::STAGE_DEC:
+                        set_input_f32("inp_asr",   *io->x);
+                        set_input_f32("inp_style", *io->style);
+                        set_input_f32("inp_f0",    *io->f0);
+                        set_input_f32("inp_n",     *io->en);
+                        set_input_f32("inp_har",   *io->har);
+                        break;
+                }
+            } break;
+        case PROJECTOR_TYPE_MINIMAX_MUSIC3_GEN:
+            {
+                set_input_f32("inp_feats", *params->feats);
+                if (params->gen_process == MTMD_SUBCTX_GEN_PROCESS_GEN_CODE) {
+                    if (params->code0 < 0 || (int64_t) params->code0 >= model.gen_code_out_embd_w->ne[1]) {
+                        LOG_ERR("%s: code0 out of range (%d, vocab %lld)\n", __func__, params->code0, (long long) model.gen_code_out_embd_w->ne[1]);
+                        return false;
+                    }
+                    std::vector<int32_t> code0 = { params->code0 };
+                    set_input_i32("inp_code0", code0);
+                    // greedy (temp <= 0) has no random input
+                    if (ggml_graph_get_tensor(gf, "inp_rand") != nullptr) {
+                        std::uniform_real_distribution<float> dist(0.0f, 1.0f);
+                        std::vector<float> r(model.gen_code_head_w->ne[2]);
+                        for (auto & v : r) {
+                            v = dist(params->gen_state->rng);
+                        }
+                        set_input_f32("inp_rand", r);
+                    }
+                } else if (params->gen_process == MTMD_SUBCTX_GEN_PROCESS_FLOW_COND) {
+                    // F.interpolate(mode="nearest") of the reference
+                    ggml_tensor * t = get_inp_tensor("inp_idx");
+                    const int64_t n_in  = (int64_t) params->feats->size() / model.hparams.n_embd;
+                    const int64_t n_out = t->ne[0];
+                    const float   scale = (float) n_in / (float) n_out;
+                    std::vector<int32_t> idx(n_out);
+                    for (int64_t i = 0; i < n_out; i++) {
+                        idx[i] = (int32_t) std::min<int64_t>((int64_t) floorf((float) i * scale), n_in - 1);
+                    }
+                    set_input_i32("inp_idx", idx);
+                } else if (params->gen_process == MTMD_SUBCTX_GEN_PROCESS_FLOW_STEP) {
+                    set_input_f32("inp_t", { params->flow_t });
+                }
             } break;
         case PROJECTOR_TYPE_GEMMA4V:
         case PROJECTOR_TYPE_GEMMA4UV:
@@ -1654,6 +2289,7 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
         case PROJECTOR_TYPE_NEMOTRON_V2_VL:
         case PROJECTOR_TYPE_NEMOTRON_OMNI:
         case PROJECTOR_TYPE_QWEN2A:
+        case PROJECTOR_TYPE_HIGGS_AUDIO:
         case PROJECTOR_TYPE_QWEN3A:
         case PROJECTOR_TYPE_GLMA:
         case PROJECTOR_TYPE_ULTRAVOX:
@@ -1669,6 +2305,9 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
         case PROJECTOR_TYPE_GEMMA4UA:
         case PROJECTOR_TYPE_MUSE_SPARK_AUDIO:
         case PROJECTOR_TYPE_QWEN3TTS_SPKENC:
+        case PROJECTOR_TYPE_ZONOS3_SPKENC:
+        case PROJECTOR_TYPE_FISH_S2_SPKENC:
+        case PROJECTOR_TYPE_VOXCPM2_SPKENC:
             {
                 // do nothing
             } break;
@@ -1682,6 +2321,54 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
                 segfix[(size_t) S - 1] = 100.0f / (float) last;
                 set_input_f32("inp_segfix", segfix);
             } break;
+        case PROJECTOR_TYPE_ZONOS3_GEN:
+            if (params->gen_process == MTMD_SUBCTX_GEN_PROCESS_GEN_WAV) {
+                // frame-major codes -> codebook-major rows; a residual code of -1 is missing and left out
+                const int64_t n_cb     = mtmd_graph_zonos3_gen::n_codebooks;
+                const int64_t n_codes  = mtmd_graph_zonos3_gen::n_cb_vocab;
+                GGML_ASSERT(params->codes != nullptr && params->codes->size() % n_cb == 0);
+                const int64_t n_frames = (int64_t) params->codes->size() / n_cb;
+                std::vector<int32_t> rows(params->codes->size());
+                std::vector<float>   keep((size_t) n_frames * (n_cb - 1), 1.0f);
+                for (int64_t t = 0; t < n_frames; t++) {
+                    for (int64_t c = 0; c < n_cb; c++) {
+                        int32_t code = (*params->codes)[t * n_cb + c];
+                        if (code == -1 && c > 0) {
+                            keep[(c - 1) * n_frames + t] = 0.0f;
+                            code = 0;
+                        }
+                        if (code < 0 || code >= n_codes) {
+                            LOG_ERR("%s: code out of range (%d, codebook size %lld)\n", __func__, code, (long long) n_codes);
+                            return false;
+                        }
+                        rows[c * n_frames + t] = code + (int32_t) (c == 0 ? 0 : (c - 1) * n_codes);
+                    }
+                }
+                set_input_i32("inp_codes", rows);
+                set_input_f32("inp_keep", keep);
+                set_gen_state_in();
+            } else {
+                const int64_t n_cb    = mtmd_graph_zonos3_gen::n_codebooks;
+                const int64_t n_vocab = model.gen_code_out_embd_w->ne[1] / n_cb;
+                // no codes: logits only, the row of codes 0 is ignored
+                std::vector<int32_t> codes(n_cb, 0);
+                if (params->codes) {
+                    if (params->codes->size() != (size_t) n_cb) {
+                        LOG_ERR("%s: expected %lld codes, got %zu\n", __func__, (long long) n_cb, params->codes->size());
+                        return false;
+                    }
+                    codes = *params->codes;
+                }
+                for (int64_t i = 0; i < n_cb; i++) {
+                    if (codes[i] < 0 || codes[i] >= n_vocab) {
+                        LOG_ERR("%s: code out of range (%d, vocab %lld)\n", __func__, codes[i], (long long) n_vocab);
+                        return false;
+                    }
+                    codes[i] += (int32_t) (i * n_vocab);
+                }
+                set_input_i32("inp_codes", codes);
+            }
+            break;
         case PROJECTOR_TYPE_LFM3A_GEN:
             {
                 const int64_t n_cb    = model.gen_code_embd_w->ne[2];
@@ -1730,6 +2417,7 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
                 }
             } break;
         case PROJECTOR_TYPE_DRAMA3_GEN:
+        case PROJECTOR_TYPE_FISH_S2_GEN:
             {
                 const int64_t n_cb      = model.gen_code_embd_w->ne[2];
                 const int64_t n_vocab   = model.gen_code_embd_w->ne[1];
@@ -1748,15 +2436,26 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
                     }
                     set_input_i32("inp_codes", codes);
                     set_gen_state_in();
-                } else {
-                    // code0 < 0: next row is text (prompt), the tower only fills its KV
-                    // codes: input frame codes for a speech row, empty for a text row
-                    const bool next_speech = params->code0 >= 0;
-                    const bool cur_speech  = params->codes && (int64_t) params->codes->size() == n_cb;
-                    if (params->code0 >= n_vocab) {
+                } else if (model.proj_type == PROJECTOR_TYPE_FISH_S2_GEN) {
+                    if (params->code0 < 0 || params->code0 >= n_vocab) {
                         LOG_ERR("%s: code0 out of range (%d, vocab %lld)\n", __func__, params->code0, (long long) n_vocab);
                         return false;
                     }
+                    std::vector<int32_t> code0 = { params->code0 };
+                    set_input_i32("inp_code0", code0);
+                } else {
+                    // code0 < 0: next row is text (prompt), the tower only fills its KV
+                    // codes: input frame codes for a speech row, empty for a text row
+                    //        then optionally the codes of the next frame (reference rows): teacher forcing, code0 must be its code 0
+                    const bool next_speech = params->code0 >= 0;
+                    const size_t n_given   = params->codes ? params->codes->size() : 0;
+                    const bool forced      = n_given == (size_t) (2 * n_cb);
+                    if (params->code0 >= n_vocab || (n_given != 0 && n_given != (size_t) n_cb && !forced) ||
+                            (forced && params->code0 != (*params->codes)[n_cb])) {
+                        LOG_ERR("%s: invalid tower input (code0 %d, %zu codes)\n", __func__, params->code0, n_given);
+                        return false;
+                    }
+                    const bool cur_speech  = n_given != 0 && (*params->codes)[0] >= 0;
                     std::vector<int32_t> code0 = { std::max(params->code0, 0) };
                     set_input_i32("inp_code0", code0);
 
@@ -1773,16 +2472,32 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
                     std::vector<int32_t> inp_pos = { (int32_t) pos };
                     set_input_i32("inp_pos", inp_pos);
 
-                    std::uniform_real_distribution<float> dist(0.0f, 1.0f);
-                    std::vector<float> r(model.gen_code_head_w->ne[2]);
-                    for (auto & v : r) {
-                        v = dist(params->gen_state->rng);
+                    std::vector<float> mask(mtmd_graph_drama3_gen::n_kv_read((int) pos), -INFINITY);
+                    std::fill(mask.begin(), mask.begin() + (int) pos + 1, 0.0f);
+                    set_input_attn_mask(mask);
+
+                    if (forced) {
+                        std::vector<int32_t> force(model.gen_code_head_w->ne[2]);
+                        for (size_t ih = 0; ih < force.size(); ih++) {
+                            force[ih] = std::clamp<int32_t>((*params->codes)[n_cb + 1 + ih], 0, (int32_t) n_vocab - 1);
+                        }
+                        set_input_i32("inp_force", force);
+                    } else {
+                        std::uniform_real_distribution<float> dist(0.0f, 1.0f);
+                        std::vector<float> r(model.gen_code_head_w->ne[2]);
+                        for (auto & v : r) {
+                            v = dist(params->gen_state->rng);
+                        }
+                        set_input_f32("inp_rand", r);
                     }
-                    set_input_f32("inp_rand", r);
                 }
             } break;
         case PROJECTOR_TYPE_QWEN3TTS_GEN:
             {
+                if (params->gen_process == MTMD_SUBCTX_GEN_PROCESS_TOKENIZE) {
+                    set_mimi_tfm_inputs((int64_t) mtmd_hparams::qwen3tts_max_ref_seconds * hparams.audio_sample_rate);
+                    break;
+                }
                 if (params->gen_process == MTMD_SUBCTX_GEN_PROCESS_GEN_WAV) {
                     GGML_ASSERT(params->codes != nullptr);
 
@@ -1835,13 +2550,12 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
                 }
             } break;
         case PROJECTOR_TYPE_HUNYUANVL:
+        case PROJECTOR_TYPE_HY_V4_FLASH:
             {
-                // Compute the HunyuanVL 2D position embedding on CPU (with the
-                // custom sf=(target+0.1)/n_grid bilinear sampling that the
-                // reference implementation uses) and upload it to the graph
-                // input declared in mtmd_graph_hunyuanvl::build().
+                // resize position embedding on CPU, using bilinear with sf=(target+0.1)/n_grid
                 GGML_ASSERT(model.position_embeddings != nullptr);
                 ggml_tensor * src_t   = model.position_embeddings;
+                GGML_ASSERT(ggml_is_matrix(src_t) && src_t->type == GGML_TYPE_F32);
                 const int64_t n_embd  = src_t->ne[0];
                 const int64_t n_pos   = src_t->ne[1];            // = n_grid * n_grid
                 const int     n_grid  = (int)std::lround(std::sqrt((double)n_pos));
@@ -1925,6 +2639,10 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
                 }
                 set_input_i32("positions", positions);
             } break;
+        case PROJECTOR_TYPE_VIBEVOICE_ASR:
+            {
+                set_enc_state_in();
+            } break;
         case PROJECTOR_TYPE_GEMMA4A:
             {
                 GGML_ASSERT(imgs.entries.size() == 1);
@@ -1934,10 +2652,13 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
                 for (int i = 0; i < 2; i++) { n_pos = (n_pos - 1) / 2 + 1; }
 
                 // Chunked local attention: blocked causal mask and RPE
-                const int chunk_size   = 12;
-                const int max_past     = 12;
+                const int chunk_size   = mtmd_graph_gemma4a::chunk_size;
+                const int max_past     = mtmd_graph_gemma4a::max_past;
                 const int context_size = chunk_size + max_past;
                 const int num_blocks   = (n_pos + chunk_size - 1) / chunk_size;
+
+                // cached keys of a stream are at positions -n_hist .. -1
+                const int n_hist = std::min(set_enc_state_in(), max_past);
 
                 // Blocked causal attention mask: [context_size, chunk_size, num_blocks]
                 {
@@ -1947,7 +2668,7 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
                             int gq = b * chunk_size + q;
                             for (int k = 0; k < context_size; k++) {
                                 int gk = b * chunk_size - max_past + k;
-                                if (gq < n_pos && gk >= 0 && gk < n_pos && gk <= gq && (gq - gk) < max_past) {
+                                if (gq < n_pos && gk >= -n_hist && gk < n_pos && gk <= gq && (gq - gk) < max_past) {
                                     mask[k + q * context_size + b * context_size * chunk_size] = 0.0f;
                                 }
                             }
@@ -2049,29 +2770,67 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
                 }
                 set_input_f32("pos_emb", pos_emb);
             } break;
+        case PROJECTOR_TYPE_MOSHI:
+            {
+                // positions and masks are derived in-graph from the "pos" slot
+                set_enc_state_in();
+            } break;
+        case PROJECTOR_TYPE_MOSHI_GEN:
+            {
+                const int64_t n_q = model.gen_code_head_w->ne[2];
+                if (params->gen_process == MTMD_SUBCTX_GEN_PROCESS_GEN_WAV) {
+                    GGML_ASSERT(params->codes != nullptr);
+                    // frame-major to codebook-major
+                    const auto &  in       = *params->codes;
+                    const int64_t n_frames = (int64_t) in.size() / n_q;
+                    const int64_t n_codes  = model.c2w.quant_first_cb_w->ne[1];
+                    std::vector<int32_t> codes(in.size());
+                    for (int64_t f = 0; f < n_frames; f++) {
+                        for (int64_t k = 0; k < n_q; k++) {
+                            const int32_t c = in[(size_t) (f * n_q + k)];
+                            if (c < 0 || c >= n_codes) {
+                                LOG_ERR("%s: code out of range (%d, codebook size %lld)\n", __func__, c, (long long) n_codes);
+                                return false;
+                            }
+                            codes[(size_t) (k * n_frames + f)] = c;
+                        }
+                    }
+                    set_input_i32("inp_codes", codes);
+                    set_gen_state_in();
+                } else if (params->codes != nullptr) {
+                    std::vector<int32_t> codes = *params->codes;
+                    const int64_t n_rows = model.gen_code_out_embd_w->ne[1];
+                    for (int32_t c : codes) {
+                        if (c < 0 || c >= n_rows) {
+                            LOG_ERR("%s: code out of range (%d)\n", __func__, c);
+                            return false;
+                        }
+                    }
+                    set_input_i32("inp_codes", codes);
+                } else {
+                    std::vector<int32_t> code0 = { params->code0 };
+                    if (code0[0] < 0 || code0[0] >= model.gen_code_tok_embd_w->ne[1]) {
+                        LOG_ERR("%s: text token out of range (%d)\n", __func__, code0[0]);
+                        return false;
+                    }
+                    set_input_i32("inp_code0", code0);
+                    // greedy has no random input
+                    if (ggml_graph_get_tensor(gf, "inp_rand") != nullptr) {
+                        std::uniform_real_distribution<float> dist(0.0f, 1.0f);
+                        std::vector<float> r(n_q);
+                        for (auto & v : r) {
+                            v = dist(params->gen_state->rng);
+                        }
+                        set_input_f32("inp_rand", r);
+                    }
+                }
+            } break;
         case PROJECTOR_TYPE_LFM3A:
             {
                 GGML_ASSERT(imgs.entries.size() == 1);
                 const int n_pos = model.n_output_tokens(&imgs.entries.front());
 
-                // the "pos" slot leads the state; without a stream the state is zero, the clip is encoded from its start
-                int base = 0;
-                if (params->enc_state != nullptr) {
-                    const auto & slots = params->enc_state->slots;
-                    float base_f = 0.0f;
-                    ggml_backend_tensor_get(slots[0], &base_f, 0, sizeof(float));
-                    base = (int) base_f;
-                    size_t i = 0;
-                    for (const auto & slot : list_lfm3a_state_slots(hparams, model)) {
-                        ggml_backend_tensor_copy(slots[i++], get_inp_tensor(("state_in_" + slot.name).c_str()));
-                    }
-                } else {
-                    for (const auto & slot : list_lfm3a_state_slots(hparams, model)) {
-                        ggml_tensor * t = get_inp_tensor(("state_in_" + slot.name).c_str());
-                        ggml_backend_tensor_memset(t, 0, 0, ggml_nbytes(t));
-                    }
-                }
-
+                const int base = set_enc_state_in();
                 set_lfm3a_window_inputs(base, n_pos, hparams.attn_window_size);
             } break;
         case PROJECTOR_TYPE_NEMOTRON_TRANSCRIBE:
@@ -2193,9 +2952,10 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
                     std::vector<float> mask((size_t) context_size * (size_t) context_size * (size_t) num_blocks, 0.0f);
                     const float neg_inf = -INFINITY;
                     const size_t last_block_offset = (size_t) (num_blocks - 1) * (size_t) context_size * (size_t) context_size;
+                    // mask only the padding keys: a fully masked row gives NaN, the padding queries are dropped after the attention
                     for (int q = 0; q < context_size; q++) {
                         for (int k = 0; k < context_size; k++) {
-                            if (q >= remainder || k >= remainder) {
+                            if (k >= remainder) {
                                 mask[last_block_offset + (size_t) q * (size_t) context_size + (size_t) k] = neg_inf;
                             }
                         }
@@ -2291,12 +3051,28 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
             GGML_ABORT("Unknown projector type");
     }
 
-    mtmd_backend_cpu_set_n_threads(backend_cpu, params->n_threads);
+    mtmd_backend_cpu_set_n_threads(backends.backend_cpu, params->n_threads);
 
-    auto status = ggml_backend_sched_graph_compute(sched.get(), gf);
+    auto status = ggml_backend_sched_graph_compute(backends.sched.get(), gf);
     if (status != GGML_STATUS_SUCCESS) {
         LOG_ERR("%s: ggml_backend_sched_graph_compute failed with error %d\n", __func__, status);
         return false;
+    }
+
+    if (model.proj_type == PROJECTOR_TYPE_KOKORO) {
+        const auto * io = params->kokoro;
+        auto read = [&](const char * name, std::vector<float> * out) {
+            ggml_tensor * t = ggml_graph_get_tensor(gf, name);
+            GGML_ASSERT(t != nullptr && out != nullptr);
+            out->resize(ggml_nelements(t));
+            ggml_backend_tensor_get(t, out->data(), 0, ggml_nbytes(t));
+        };
+        switch (io->stage) {
+            case mtmd_graph_kokoro::STAGE_TEXT: read("out_text", io->out0); break;
+            case mtmd_graph_kokoro::STAGE_F0N:  read("out_f0", io->out0); read("out_n", io->out1); break;
+            case mtmd_graph_kokoro::STAGE_DEC:  read("out_spec", io->out0); break;
+        }
+        return true;
     }
 
     if (embeddings != nullptr) {
@@ -2328,6 +3104,44 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
     //
     // for audio gen models
     //
+
+    // reference clip codes, one out_ref_code_<g> tensor per codebook, read back frame-major (the layout of GEN_WAV's input)
+    auto read_ref_codes = [&gf](std::vector<int32_t> & out) -> size_t {
+        std::vector<std::vector<int32_t>> groups;
+        for (int g = 0; ; g++) {
+            ggml_tensor * t = ggml_graph_get_tensor(gf, ("out_ref_code_" + std::to_string(g)).c_str());
+            if (!t) {
+                break;
+            }
+            groups.emplace_back((size_t) ggml_nelements(t));
+            ggml_backend_tensor_get(t, groups.back().data(), 0, ggml_nbytes(t));
+        }
+        GGML_ASSERT(!groups.empty());
+        const size_t n_frames = groups[0].size();
+        out.resize(n_frames * groups.size());
+        for (size_t f = 0; f < n_frames; f++) {
+            for (size_t g = 0; g < groups.size(); g++) {
+                out[f * groups.size() + g] = groups[g][f];
+            }
+        }
+        return n_frames;
+    };
+
+    if (model.proj_type == PROJECTOR_TYPE_FISH_S2_SPKENC && params->out_codes) {
+        read_ref_codes(*params->out_codes);
+        return true;
+    }
+
+    if (model.proj_type == PROJECTOR_TYPE_QWEN3TTS_GEN && params->gen_process == MTMD_SUBCTX_GEN_PROCESS_TOKENIZE) {
+        GGML_ASSERT(params->out_codes && params->out_code_embd);
+        const size_t n_frames = read_ref_codes(*params->out_codes);
+
+        ggml_tensor * rows = ggml_graph_get_tensor(gf, "out_ref_rows");
+        GGML_ASSERT(rows && rows->type == GGML_TYPE_F32 && (size_t) rows->ne[1] == n_frames);
+        params->out_code_embd->resize((size_t) ggml_nelements(rows));
+        ggml_backend_tensor_get(rows, params->out_code_embd->data(), 0, ggml_nbytes(rows));
+        return true;
+    }
 
     if (model.proj_type == PROJECTOR_TYPE_CHATTERBOX && params->gen_process == MTMD_SUBCTX_GEN_PROCESS_TOKENIZE) {
         ggml_tensor * fsq = ggml_graph_get_tensor(gf, "out_fsq");
@@ -2568,13 +3382,9 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
         out_audio.resize(ggml_nelements(audio));
         ggml_backend_tensor_get(audio, out_audio.data(), 0, ggml_nbytes(audio));
 
-        if (model.proj_type == PROJECTOR_TYPE_SOPRANO) {
-            std::vector<float> spectrum = std::move(out_audio);
-            mtmd_graph_soprano::decode_spectrum(model, spectrum, out_audio);
-        }
-
-        // drop the tail audio that comes from the code-0 rear padding, drama3 has no padding
-        if (model.proj_type != PROJECTOR_TYPE_DRAMA3_GEN) {
+        // drop the tail audio that comes from the code-0 rear padding, drama3, fish_s2, yue2 and minimax_music3 have no padding
+        if (model.proj_type != PROJECTOR_TYPE_DRAMA3_GEN && model.proj_type != PROJECTOR_TYPE_FISH_S2_GEN && model.proj_type != PROJECTOR_TYPE_YUE2_GEN &&
+                model.proj_type != PROJECTOR_TYPE_MINIMAX_MUSIC3_GEN) {
             const int64_t n_codes    = params->codes ? model.gen_code_head_w->ne[2] + 1 : 0;
             const int64_t n_frames_w = hparams.wav_tfm_swa;
             const int64_t n_frames   = params->codes ? (int64_t) params->codes->size() / n_codes : n_frames_w;
@@ -2584,10 +3394,11 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
             }
         }
     }
-    if (params->enc_state != nullptr && model.proj_type == PROJECTOR_TYPE_LFM3A) {
+    if (params->enc_state != nullptr && (model.proj_type == PROJECTOR_TYPE_LFM3A || model.proj_type == PROJECTOR_TYPE_GEMMA4A || model.proj_type == PROJECTOR_TYPE_VIBEVOICE_ASR ||
+                                         model.proj_type == PROJECTOR_TYPE_MOSHI)) {
         const auto & slots = params->enc_state->slots;
         size_t i = 0;
-        for (const auto & slot : list_lfm3a_state_slots(hparams, model)) {
+        for (const auto & slot : list_enc_state_slots(hparams, model)) {
             ggml_tensor * t = ggml_graph_get_tensor(gf, ("state_out_" + slot.name).c_str());
             GGML_ASSERT(t != nullptr);
             copy_gen_state_out(t, slots[i++]);
@@ -2690,12 +3501,4 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
     }
 
     return true;
-}
-
-std::map<ggml_backend_dev_t, size_t> mtmd_subcontext::get_mem_usage() const {
-    std::map<ggml_backend_dev_t, size_t> result = model.mem_weights;
-    for (auto & [dev, size] : mem_compute) {
-        result[dev] += size;
-    }
-    return result;
 }
