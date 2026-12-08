@@ -312,9 +312,9 @@ float activation_scale(const uint b_row) {
 }
 
 #ifdef MUL_MAT_ID
-D_TYPE scaleElemOp(const in uint32_t r, const in uint32_t c, const in D_TYPE elem, const in uint32_t ir, const in uint32_t expert)
+D_TYPE scaleElemOp(const in uint32_t r, const in uint32_t c, const in D_TYPE elem, const in uint32_t row_base, const in uint32_t expert)
 {
-    const uint dr = ir * BM + r;
+    const uint dr = row_base + r;
     if (dr >= p.M) {
         return elem;
     }
@@ -323,7 +323,7 @@ D_TYPE scaleElemOp(const in uint32_t r, const in uint32_t c, const in D_TYPE ele
     return elem * activation_scale(row_idx.y * p.batch_stride_b + row_idx.x * p.stride_b) * weight_scale;
 }
 // The e4m3 products are scaled by the activation row's scale and the weight row's scale.
-#define APPLY_SCALES(mat) coopMatPerElementNV(mat, mat, scaleElemOp, ir, expert_idx)
+#define APPLY_SCALES(mat) coopMatPerElementNV(mat, mat, scaleElemOp, row_base, expert_idx)
 #else
 D_TYPE scaleElemOp(const in uint32_t r, const in uint32_t c, const in D_TYPE elem, const in uint32_t m0, const in uint32_t n0, const in uint32_t b_offset)
 {
@@ -338,7 +338,7 @@ D_TYPE scaleElemOp(const in uint32_t r, const in uint32_t c, const in D_TYPE ele
 }
 // The e4m3 products are scaled by the activation row's scale and the weight row's scale. With split K or Stream-K,
 // the scales are applied after the partial sums are combined.
-#define APPLY_SCALES(mat) if (!stream_k && p.k_split == p.K) { coopMatPerElementNV(mat, mat, scaleElemOp, ir * BM, ic * BN, pos_b * 16); }
+#define APPLY_SCALES(mat) if (!stream_k && p.k_split == p.K) { coopMatPerElementNV(mat, mat, scaleElemOp, row_base, ic * BN, pos_b * 16); }
 #endif
 #else
 #define APPLY_SCALES(mat)
