@@ -1,5 +1,5 @@
-import type { MCPResource, MCPResourceInfo } from '#lib/types/index.ts';
-import { parseResourcePath } from '#lib/utils/index.ts';
+import type { MCPResource, MCPResourceInfo } from '#lib/extensions/mcp/types.ts';
+import { parseResourcePath } from '#lib/extensions/mcp/utils.ts';
 
 export interface ResourceTreeNode {
 	name: string;

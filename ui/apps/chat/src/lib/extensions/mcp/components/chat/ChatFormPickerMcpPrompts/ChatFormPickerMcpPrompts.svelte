@@ -1,4 +1,5 @@
 <script lang="ts">
+	import type { GetPromptResult } from '@ggml-org/llama-mcp';
 	import { Badge } from '@ggml-org/llama-ui/ui/badge';
 	import {
 		ChatFormPickerList,
@@ -12,7 +13,8 @@
 		ChatFormPromptPickerArgumentForm
 	} from '#lib/extensions/mcp/components/index.ts';
 	import { mcpStore } from '#lib/extensions/mcp/stores/index.svelte.ts';
-	import type { GetPromptResult, MCPPromptInfo, MCPServerSettingsEntry } from '#lib/types/index.ts';
+	import type { MCPPromptInfo } from '#lib/extensions/mcp/types.ts';
+	import type { MCPServerSettingsEntry } from '#lib/types/index.ts';
 	import { debounce, uuid } from '#lib/utils/index.ts';
 	import { SvelteMap } from 'svelte/reactivity';
 

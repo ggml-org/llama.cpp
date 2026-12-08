@@ -106,3 +106,14 @@ export enum BackgroundTasksServerEvent {
 	TASK_OUTPUT = 'task_output',
 	TASK_STARTED = 'task_started'
 }
+
+/**
+ * JSON Schema types used in tool definitions
+ */
+export enum JsonSchemaType {
+	ARRAY = 'array',
+	BOOLEAN = 'boolean',
+	NUMBER = 'number',
+	OBJECT = 'object',
+	STRING = 'string'
+}

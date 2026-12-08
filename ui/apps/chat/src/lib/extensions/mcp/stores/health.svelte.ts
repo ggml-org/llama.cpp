@@ -7,21 +7,22 @@
  * probes draw from and promote into.
  */
 
-import { MCPConnectionPhase, MCPLogLevel } from '@ggml-org/llama-mcp';
-import { DEFAULT_MCP_CONFIG } from '#lib/constants/index.ts';
-import { HealthCheckStatus } from '#lib/enums/index.ts';
+import {
+	type ClientCapabilities,
+	type MCPConnection,
+	type MCPConnectionLog,
+	MCPConnectionPhase,
+	MCPLogLevel,
+	type MCPServerConfig,
+	type ServerCapabilities
+} from '@ggml-org/llama-mcp';
 import { MCPService } from '#lib/extensions/mcp/client.ts';
+import { HealthCheckStatus } from '#lib/extensions/mcp/enums.ts';
 import type {
-	ClientCapabilities,
 	HealthCheckParams,
 	HealthCheckState,
-	MCPCapabilitiesInfo,
-	MCPConnection,
-	MCPConnectionLog,
-	MCPServerConfig,
-	ServerCapabilities
-} from '#lib/types/index.ts';
-import { detectMcpTransportFromUrl } from '#lib/utils/index.ts';
+	MCPCapabilitiesInfo
+} from '#lib/extensions/mcp/types.ts';
 
 // module-level so the timestamp is not flagged as reactive state by prefer-svelte-reactivity
 function createConnectionErrorLog(message: string): MCPConnectionLog {
@@ -40,8 +41,10 @@ function createConnectionErrorLog(message: string): MCPConnectionLog {
  */
 export interface McpHealthHost {
 	autoReconnect(serverName: string): Promise<void>;
+	buildServerConfig(
+		entry: Pick<HealthCheckParams, 'headers' | 'url' | 'useProxy'>
+	): MCPServerConfig | undefined;
 	getExistingConnection(serverId: string): MCPConnection | undefined;
-	getRequestTimeoutMs(): number;
 	promoteHealthCheckToConnection(serverId: string, connection: MCPConnection): void;
 	registerServerConfig(name: string, config: MCPServerConfig): void;
 	removeConnection(serverId: string): void;
@@ -137,27 +140,14 @@ export class MCPHealthCheckManager {
 			status: HealthCheckStatus.CONNECTING
 		});
 
-		const timeoutMs = this.host.getRequestTimeoutMs();
-		const headers = this.parseHeaders(server.headers);
+		// a config for every entry with a URL
+		const serverConfig = this.host.buildServerConfig({ ...server, url: trimmedUrl })!;
 
 		try {
-			const serverConfig: MCPServerConfig = {
-				handshakeTimeoutMs: DEFAULT_MCP_CONFIG.connectionTimeoutMs,
-				headers,
-				requestTimeoutMs: timeoutMs,
-				transport: detectMcpTransportFromUrl(trimmedUrl),
-				url: trimmedUrl,
-				useProxy: server.useProxy
-			};
-
 			this.host.registerServerConfig(server.id, serverConfig);
 
-			const connection = await MCPService.connect(
-				server.id,
-				serverConfig,
-				DEFAULT_MCP_CONFIG.clientInfo,
-				DEFAULT_MCP_CONFIG.capabilities,
-				(phase, log) => {
+			const connection = await MCPService.connect(server.id, serverConfig, {
+				onPhase: (phase, log) => {
 					currentPhase = phase;
 					logs.push(log);
 					this.setState(server.id, {
@@ -173,7 +163,7 @@ export class MCPHealthCheckManager {
 						this.host.autoReconnect(server.id);
 					}
 				}
-			);
+			});
 			const tools = connection.tools.map((tool) => ({
 				description: tool.description,
 				name: tool.name,
@@ -274,23 +264,6 @@ export class MCPHealthCheckManager {
 				tools: serverCaps?.tools ? { listChanged: serverCaps.tools.listChanged } : undefined
 			}
 		};
-	}
-
-	private parseHeaders(headersJson?: string): Record<string, string> | undefined {
-		if (!headersJson?.trim()) {
-			return undefined;
-		}
-
-		try {
-			const parsed = JSON.parse(headersJson);
-
-			if (typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed))
-				return parsed as Record<string, string>;
-		} catch {
-			console.warn('[MCPStore] Failed to parse custom headers JSON:', headersJson);
-		}
-
-		return undefined;
 	}
 
 	private setState(serverId: string, state: HealthCheckState): void {

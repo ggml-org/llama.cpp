@@ -197,26 +197,8 @@ export { extractSseDataPayload, parseSseJsonStream, splitSseRecords } from './ss
 // Stream session identity (conversation-id based)
 export { streamIdentity } from './stream-identity';
 
-// MCP utilities
-export {
-	detectMcpTransportFromUrl,
-	parseMcpServerSettings,
-	getMcpLogLevelIcon,
-	getMcpLogLevelClass,
-	isImageMimeType,
-	parseResourcePath,
-	getDisplayName,
-	getResourceDisplayName,
-	isCodeResource,
-	isImageResource,
-	getResourceIcon,
-	getResourceTextContent,
-	getResourceBlobContent,
-	downloadResourceContent,
-	getMcpIconUrl,
-	getMcpServerFaviconFallback,
-	getMcpServerLabel
-} from './mcp';
+// MCP server settings
+export { parseMcpServerSettings } from './mcp';
 
 // URI Template utilities
 export {

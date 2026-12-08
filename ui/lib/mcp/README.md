@@ -26,9 +26,18 @@ configureMcp({
 // told when a server needs a sign-in, and when it no longer does
 watchSignInRequired((serverId, required) => console.log(serverId, required));
 
-const connection = await MCPService.connect('docs', { url: 'https://example.com/mcp' });
+// the transport follows the URL unless the config names one
+const connection = await MCPService.connect(
+	'docs',
+	{ url: 'https://example.com/mcp' },
+	{
+		onPhase: (phase, log) => console.log(phase, log.message)
+	}
+);
 const result = await MCPService.callTool(connection, { arguments: {}, name: 'search' });
 ```
+
+Beside the client it has the protocol's helpers an app needs around it: `detectMcpTransportFromUrl`, `getMcpIconUrl` (the spec's icon rules), `getResourceTextContent` and `getResourceBlobContent`, `revokeMcpOAuthTokens` for sign-out (RFC 7009), and `reconnectWithBackoff` for a dropped server (`MCP_RECONNECT`).
 
 A server the page cannot reach for CORS can go through a proxy, such as llama-server's `/cors-proxy`: pass `proxy` (its URL builder, path, header prefix and its own headers) and set `useProxy` on that server's config.
 

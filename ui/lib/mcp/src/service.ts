@@ -22,6 +22,7 @@ import {
 	MCPTransportType
 } from './enums.js';
 import { sanitizeHeaders } from './headers.js';
+import { detectMcpTransportFromUrl } from './transport.js';
 import {
 	McpCredentialsRequiredError,
 	McpOAuthProvider,
@@ -37,12 +38,11 @@ import {
 	summarizeRequestBody
 } from './request-helpers.js';
 import type {
-	ClientCapabilities,
 	Implementation,
 	MCPConnection,
 	MCPConnectionLog,
+	MCPConnectOptions,
 	MCPIcon,
-	MCPPhaseCallback,
 	MCPResourceEntry,
 	MCPResourceRead,
 	MCPResourceTemplateEntry,
@@ -55,7 +55,6 @@ import { isAbortError } from './abort.js';
 import type {
 	Client,
 	GetPromptResult,
-	ListChangedHandlers,
 	McpSubscription,
 	Prompt,
 	Tool,
@@ -101,6 +100,11 @@ interface DiagnosticRequestDetails {
 	headers: Record<string, string>;
 	body: RequestBodySummary;
 	jsonRpcMethods?: string[];
+}
+
+/** The transport a config names, else the one its URL implies. */
+function transportOf(config: MCPServerConfig): MCPTransportType {
+	return config.transport ?? detectMcpTransportFromUrl(config.url);
 }
 
 export class MCPService {
@@ -192,20 +196,15 @@ export class MCPService {
 	 *
 	 * @param serverName - Display name for the server (used in logging)
 	 * @param serverConfig - Server URL, transport type, proxy, and auth configuration
-	 * @param clientInfo - Optional client identification (defaults to app info)
-	 * @param capabilities - Optional client capability declaration
-	 * @param onPhase - Optional callback for connection phase progress updates
-	 * @param listChangedHandlers - Optional handlers for server-initiated list change notifications
+	 * @param options - Client identification and capabilities (the configured ones by default), a
+	 * callback for connection phase progress, and handlers for the server's list change notifications
 	 * @returns Full connection object with client, transport, tools, server info, and timing
 	 * @throws {Error} If transport creation or connection fails
 	 */
 	static async connect(
 		serverName: string,
 		serverConfig: MCPServerConfig,
-		clientInfo?: Implementation,
-		capabilities?: ClientCapabilities,
-		onPhase?: MCPPhaseCallback,
-		listChangedHandlers?: ListChangedHandlers
+		{ capabilities, clientInfo, listChangedHandlers, onPhase }: MCPConnectOptions = {}
 	): Promise<MCPConnection> {
 		const startTime = performance.now();
 		const effectiveClientInfo = clientInfo ?? mcpOptions().clientInfo;
@@ -544,7 +543,7 @@ export class MCPService {
 		config: MCPServerConfig,
 		onStep?: (message: string) => void
 	): McpOAuthProvider | undefined {
-		if (config.transport === MCPTransportType.WEBSOCKET || typeof window === 'undefined') {
+		if (transportOf(config) === MCPTransportType.WEBSOCKET || typeof window === 'undefined') {
 			return undefined;
 		}
 
@@ -593,6 +592,7 @@ export class MCPService {
 		const { SSEClientTransport, StreamableHTTPClientTransport, WebSocketClientTransport } =
 			loadedSdk();
 		const useProxy = config.useProxy ?? false;
+		const transportType = transportOf(config);
 		const requestInit: RequestInit = {};
 
 		if (config.headers) {
@@ -610,7 +610,7 @@ export class MCPService {
 			requestInit.credentials = config.credentials;
 		}
 
-		if (config.transport === MCPTransportType.WEBSOCKET) {
+		if (transportType === MCPTransportType.WEBSOCKET) {
 			if (useProxy) {
 				throw new Error(
 					'WebSocket transport is not supported when using CORS proxy. Use HTTP transport instead.'
@@ -630,7 +630,7 @@ export class MCPService {
 			};
 		}
 
-		if (config.transport === MCPTransportType.SSE) {
+		if (transportType === MCPTransportType.SSE) {
 			// the real URL even through the proxy: the diagnostic fetch sends it there
 			const url = new URL(config.url);
 			const { disable: stopPhaseLogging, fetch: diagnosticFetch } = this.createDiagnosticFetch(

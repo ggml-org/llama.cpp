@@ -3,6 +3,7 @@
  * prompt while its content loads, then holds the content or the error.
  */
 
+import type { GetPromptResult, PromptMessage } from '@ggml-org/llama-mcp';
 import { INITIAL_FILE_SIZE, PROMPT_CONTENT_SEPARATOR } from '#lib/constants/index.ts';
 import {
 	ContentPartType,
@@ -10,13 +11,9 @@ import {
 	MimeTypeText,
 	SpecialFileType
 } from '#lib/enums/index.ts';
+import type { MCPPromptInfo } from '#lib/extensions/mcp/types.ts';
 import type { ComposerHandle } from '#lib/extensions/points/composer.ts';
-import type {
-	ChatUploadedFile,
-	GetPromptResult,
-	MCPPromptInfo,
-	PromptMessage
-} from '#lib/types/index.ts';
+import type { ChatUploadedFile } from '#lib/types/index.ts';
 
 /** Close the prompt picker and add the chip of a prompt that loads. */
 export function addLoadingPrompt(

@@ -9,13 +9,13 @@
 		McpResourceTemplateForm
 	} from '#lib/extensions/mcp/components/index.ts';
 	import { mcpStore } from '#lib/extensions/mcp/stores/index.svelte.ts';
-	import { deviceStore } from '#lib/stores/index.ts';
 	import type {
 		MCPResourceContent,
 		MCPResourceInfo,
 		MCPResourceTemplateInfo
-	} from '#lib/types/index.ts';
-	import { getResourceDisplayName } from '#lib/utils/index.ts';
+	} from '#lib/extensions/mcp/types.ts';
+	import { getResourceDisplayName } from '#lib/extensions/mcp/utils.ts';
+	import { deviceStore } from '#lib/stores/index.ts';
 	import { SvelteSet } from 'svelte/reactivity';
 	import { toast } from 'svelte-sonner';
 

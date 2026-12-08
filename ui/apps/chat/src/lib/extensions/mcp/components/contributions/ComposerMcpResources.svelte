@@ -4,8 +4,8 @@
 		DialogMcpResourcesBrowser
 	} from '#lib/extensions/mcp/components/index.ts';
 	import { mcpStore } from '#lib/extensions/mcp/stores/index.svelte.ts';
+	import type { MCPResourceInfo } from '#lib/extensions/mcp/types.ts';
 	import type { ComposerAttachmentsProps } from '#lib/extensions/points/composer.ts';
-	import type { MCPResourceInfo } from '#lib/types/index.ts';
 
 	let { class: className }: ComposerAttachmentsProps = $props();
 

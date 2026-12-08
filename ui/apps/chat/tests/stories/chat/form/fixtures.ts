@@ -14,6 +14,7 @@ import {
 	SpecialFileType
 } from '#lib/enums/index.ts';
 import { mcpStore } from '#lib/extensions/mcp/stores/index.svelte.ts';
+import type { MCPPromptInfo, MCPResourceInfo } from '#lib/extensions/mcp/types.ts';
 import { ToolsService } from '#lib/services/tools.service.ts';
 import {
 	conversationsStore,
@@ -28,8 +29,6 @@ import type {
 	DatabaseMessage,
 	FileMentionEntry,
 	GlobEntry,
-	MCPPromptInfo,
-	MCPResourceInfo,
 	MCPServerSettingsEntry,
 	ServerToolInfo
 } from '#lib/types/index.ts';

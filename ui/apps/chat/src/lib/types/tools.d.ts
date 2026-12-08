@@ -1,7 +1,7 @@
-import type { OpenAIToolDefinition } from './mcp';
 import type {
 	BackgroundTasksServerEvent,
 	BackgroundTaskStatus,
+	ServerToolType,
 	ToolSource
 } from '#lib/enums/index.ts';
 import type { Component } from 'svelte';
@@ -132,3 +132,31 @@ export type BackgroundTasksEvent =
 	  }
 	/** a task printed: the offset its output reaches now */
 	| { event: BackgroundTasksServerEvent.TASK_OUTPUT; id: number; offset: number };
+
+export interface OpenAIToolDefinition {
+	type: 'function';
+	function: {
+		name: string;
+		description?: string;
+		parameters: Record<string, unknown>;
+	};
+}
+
+export interface ServerToolInfo {
+	display_name: string;
+	/** The MCP server llama-server runs the tool from, for a tool of type `mcp`; missing on older servers. */
+	mcp_server?: string;
+	tool: string;
+	type: ServerToolType;
+	permissions: {
+		write: boolean;
+	};
+	uses_cwd: boolean;
+	definition: OpenAIToolDefinition;
+}
+
+/** What running a tool gives the model: its text, and whether it failed. */
+export interface ToolExecutionResult {
+	content: string;
+	isError: boolean;
+}

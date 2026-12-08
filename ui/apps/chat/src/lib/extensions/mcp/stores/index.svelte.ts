@@ -9,17 +9,22 @@
  * MCPService for the protocol layer.
  */
 
-import { MCPConnectionPhase, MCPRefType } from '@ggml-org/llama-mcp';
-import type { ListChangedHandlers } from '@modelcontextprotocol/client';
-import { AGENTIC_ENABLED, SETTINGS_KEYS } from '#lib/constants/index.ts';
 import {
-	CACHE,
-	DEFAULT_MCP_CONFIG,
-	MCP_RECONNECT,
-	MCP_SERVER_ID_PREFIX
-} from '#lib/constants/index.ts';
-import { ColorMode, HealthCheckStatus } from '#lib/enums/index.ts';
-import { mcpOAuthStorage, MCPService } from '#lib/extensions/mcp/client.ts';
+	getMcpIconUrl,
+	type GetPromptResult,
+	type ListChangedHandlers,
+	type MCPConnection,
+	MCPConnectionPhase,
+	type MCPPhaseCallback,
+	MCPRefType,
+	type MCPServerConfig,
+	type Tool
+} from '@ggml-org/llama-mcp';
+import { AGENTIC_ENABLED, SETTINGS_KEYS } from '#lib/constants/index.ts';
+import { CACHE, DEFAULT_MCP_CONFIG, MCP_SERVER_ID_PREFIX } from '#lib/constants/index.ts';
+import { ColorMode } from '#lib/enums/index.ts';
+import { mcpOAuthStorage, MCPService, reconnectWithBackoff } from '#lib/extensions/mcp/client.ts';
+import { HealthCheckStatus } from '#lib/extensions/mcp/enums.ts';
 import { mcpOAuthFlow } from '#lib/extensions/mcp/oauth/flow.svelte.ts';
 // direct imports between stores, not via the barrel, to avoid circular deps
 import {
@@ -27,37 +32,27 @@ import {
 	type McpHealthHost
 } from '#lib/extensions/mcp/stores/health.svelte.ts';
 import { mcpResourceStore } from '#lib/extensions/mcp/stores/resources.svelte.ts';
-import { serverStore, settingsStore, toolsStore } from '#lib/stores/index.ts';
-import type { DatabaseMessageExtraMcpResource } from '#lib/types/database.js';
 import type {
-	GetPromptResult,
 	HealthCheckParams,
 	HealthCheckState,
 	MCPClientConfig,
-	MCPConnection,
 	MCPPromptInfo,
 	MCPResource,
 	MCPResourceAttachment,
 	MCPResourceContent,
 	MCPResourceTemplate,
-	MCPServerConfig,
+	MCPToolCall
+} from '#lib/extensions/mcp/types.ts';
+import { getMcpServerFaviconFallback, getMcpServerLabel } from '#lib/extensions/mcp/utils.ts';
+import { serverStore, settingsStore, toolsStore } from '#lib/stores/index.ts';
+import type { DatabaseMessageExtraMcpResource } from '#lib/types/database.js';
+import type {
 	MCPServerDisplayInfo,
 	MCPServerSettingsEntry,
-	MCPToolCall,
-	ServerStatus,
-	Tool,
 	ToolExecutionResult
 } from '#lib/types/index.ts';
 import type { SettingsConfigType } from '#lib/types/settings.js';
-import {
-	buildProxiedIconUrl,
-	detectMcpTransportFromUrl,
-	getMcpIconUrl,
-	getMcpServerFaviconFallback,
-	getMcpServerLabel,
-	parseMcpServerSettings,
-	uuid
-} from '#lib/utils/index.ts';
+import { buildProxiedIconUrl, parseMcpServerSettings, uuid } from '#lib/utils/index.ts';
 import { browser } from '$app/env';
 import { mode } from 'mode-watcher';
 
@@ -217,79 +212,52 @@ class MCPStore implements McpHealthHost {
 		}
 
 		this.reconnectingServers.add(serverName);
-		let backoff = MCP_RECONNECT.INITIAL_DELAY;
 		// Flag set by the phase callback when a DISCONNECTED event fires while
 		// reconnectingServers still holds this server (see JSDoc above).
 		let needsReconnect = false;
+		// the server was removed or the store shut down while this waited
+		const abandoned = () => this.serverConfigs.get(serverName) !== serverConfig;
 
 		try {
-			while (true) {
-				await new Promise((resolve) => setTimeout(resolve, backoff));
-
-				// the server was removed or the store shut down while this waited
-				if (this.serverConfigs.get(serverName) !== serverConfig) break;
-
-				console.log(`[MCPStore][${serverName}] Auto-reconnecting...`);
-
-				try {
-					// Per-attempt timeout: reject if the server doesn't respond in time,
-					// then fall through to backoff logic as with any other failure.
-					const timeoutPromise = new Promise<never>((_, reject) =>
-						setTimeout(
-							() =>
-								reject(
-									new Error(
-										`Reconnect attempt timed out after ${MCP_RECONNECT.ATTEMPT_TIMEOUT_MS}ms`
-									)
-								),
-							MCP_RECONNECT.ATTEMPT_TIMEOUT_MS
-						)
-					);
-
+			const connection = await reconnectWithBackoff(
+				() => {
+					console.log(`[MCPStore][${serverName}] Auto-reconnecting...`);
 					needsReconnect = false;
-					const listChangedHandlers = this.createListChangedHandlers(serverName);
-					const connectPromise = MCPService.connect(
-						serverName,
-						serverConfig,
-						DEFAULT_MCP_CONFIG.clientInfo,
-						DEFAULT_MCP_CONFIG.capabilities,
-						(phase) => {
-							if (phase === MCPConnectionPhase.DISCONNECTED) {
-								if (this.reconnectingServers.has(serverName)) {
-									// Reconnect loop is active; defer to after it exits.
-									needsReconnect = true;
-								} else {
-									console.log(
-										`[MCPStore][${serverName}] Connection lost, restarting auto-reconnect`
-									);
-									this.autoReconnect(serverName);
-								}
-							}
-						},
-						listChangedHandlers
-					);
-					const connection = await Promise.race([connectPromise, timeoutPromise]);
 
-					// same check after the connect: a connection nobody asked for any more is closed
-					if (this.serverConfigs.get(serverName) !== serverConfig) {
-						await MCPService.disconnect(connection).catch(() => {});
+					return this.connectServer(serverName, serverConfig, (phase) => {
+						if (phase !== MCPConnectionPhase.DISCONNECTED) return;
 
-						break;
-					}
-
-					this.connections.set(serverName, connection);
-
-					// Rebuild tool index for this server
-					this.indexServerTools(serverName, connection.tools);
-
-					console.log(`[MCPStore][${serverName}] Reconnected successfully`);
-
-					break;
-				} catch (error) {
-					console.warn(`[MCPStore][${serverName}] Reconnection failed:`, error);
-					backoff = Math.min(backoff * MCP_RECONNECT.BACKOFF_MULTIPLIER, MCP_RECONNECT.MAX_DELAY);
+						if (this.reconnectingServers.has(serverName)) {
+							// Reconnect loop is active; defer to after it exits.
+							needsReconnect = true;
+						} else {
+							console.log(`[MCPStore][${serverName}] Connection lost, restarting auto-reconnect`);
+							this.autoReconnect(serverName);
+						}
+					});
+				},
+				{
+					cancelled: abandoned,
+					onFailure: (error) =>
+						console.warn(`[MCPStore][${serverName}] Reconnection failed:`, error)
 				}
+			);
+
+			if (!connection) return;
+
+			// same check after the connect: a connection nobody asked for any more is closed
+			if (abandoned()) {
+				await MCPService.disconnect(connection).catch(() => {});
+
+				return;
 			}
+
+			this.connections.set(serverName, connection);
+
+			// Rebuild tool index for this server
+			this.indexServerTools(serverName, connection.tools);
+
+			console.log(`[MCPStore][${serverName}] Reconnected successfully`);
 		} finally {
 			this.reconnectingServers.delete(serverName);
 
@@ -802,21 +770,6 @@ class MCPStore implements McpHealthHost {
 		return servers;
 	}
 
-	getServersStatus(): ServerStatus[] {
-		const statuses: ServerStatus[] = [];
-
-		for (const [name, connection] of this.connections) {
-			statuses.push({
-				error: undefined,
-				isConnected: true,
-				name,
-				toolCount: connection.tools.length
-			});
-		}
-
-		return statuses;
-	}
-
 	/**
 	 * Get list of enabled servers that support resources.
 	 * Checks active connections first, then health check state as fallback.
@@ -1182,19 +1135,14 @@ class MCPStore implements McpHealthHost {
 			return undefined;
 		}
 
-		return {
-			capabilities: DEFAULT_MCP_CONFIG.capabilities,
-			clientInfo: DEFAULT_MCP_CONFIG.clientInfo,
-			requestTimeoutMs: this.getRequestTimeoutMs(),
-			servers
-		};
+		return { requestTimeoutMs: this.getRequestTimeoutMs(), servers };
 	}
 
 	/**
-	 * Builds server configuration from a settings entry.
+	 * Builds server configuration from a settings entry; the client picks the transport from the URL.
 	 */
-	private buildServerConfig(
-		entry: MCPServerSettingsEntry,
+	buildServerConfig(
+		entry: Pick<MCPServerSettingsEntry, 'headers' | 'url' | 'useProxy'>,
 		connectionTimeoutMs = DEFAULT_MCP_CONFIG.connectionTimeoutMs
 	): MCPServerConfig | undefined {
 		if (!entry?.url) {
@@ -1218,10 +1166,29 @@ class MCPStore implements McpHealthHost {
 			handshakeTimeoutMs: connectionTimeoutMs,
 			headers,
 			requestTimeoutMs: this.getRequestTimeoutMs(),
-			transport: detectMcpTransportFromUrl(entry.url),
 			url: entry.url,
 			useProxy: entry.useProxy
 		};
+	}
+
+	/**
+	 * Connect to a server with the store's list-changed handlers. A dropped connection starts
+	 * auto-reconnect, unless `onPhase` is given to handle the phases itself.
+	 */
+	private connectServer(
+		serverName: string,
+		serverConfig: MCPServerConfig,
+		onPhase: MCPPhaseCallback = (phase) => {
+			if (phase !== MCPConnectionPhase.DISCONNECTED) return;
+
+			console.log(`[MCPStore][${serverName}] Connection lost, starting auto-reconnect`);
+			this.autoReconnect(serverName);
+		}
+	): Promise<MCPConnection> {
+		return MCPService.connect(serverName, serverConfig, {
+			listChangedHandlers: this.createListChangedHandlers(serverName),
+			onPhase
+		});
 	}
 
 	private createListChangedHandlers(serverName: string): ListChangedHandlers {
@@ -1251,29 +1218,13 @@ class MCPStore implements McpHealthHost {
 
 	private async doInitialize(
 		signature: string,
-		mcpConfig: MCPClientConfig,
 		serverEntries: [string, MCPClientConfig['servers'][string]][]
 	): Promise<boolean> {
-		const clientInfo = mcpConfig.clientInfo ?? DEFAULT_MCP_CONFIG.clientInfo;
-		const capabilities = mcpConfig.capabilities ?? DEFAULT_MCP_CONFIG.capabilities;
 		const results = await Promise.allSettled(
 			serverEntries.map(async ([name, serverConfig]) => {
 				this.serverConfigs.set(name, serverConfig);
 
-				const listChangedHandlers = this.createListChangedHandlers(name);
-				const connection = await MCPService.connect(
-					name,
-					serverConfig,
-					clientInfo,
-					capabilities,
-					(phase) => {
-						if (phase === MCPConnectionPhase.DISCONNECTED) {
-							console.log(`[MCPStore][${name}] Connection lost, starting auto-reconnect`);
-							this.autoReconnect(name);
-						}
-					},
-					listChangedHandlers
-				);
+				const connection = await this.connectServer(name, serverConfig);
 
 				return { connection, name };
 			})
@@ -1398,7 +1349,7 @@ class MCPStore implements McpHealthHost {
 			return false;
 		}
 
-		this.initPromise = this.doInitialize(signature, mcpConfig, serverEntries);
+		this.initPromise = this.doInitialize(signature, serverEntries);
 
 		return this.initPromise;
 	}
@@ -1461,20 +1412,7 @@ class MCPStore implements McpHealthHost {
 
 		console.log(`[MCPStore][${serverName}] Session expired, reconnecting with fresh session...`);
 
-		const listChangedHandlers = this.createListChangedHandlers(serverName);
-		const connection = await MCPService.connect(
-			serverName,
-			serverConfig,
-			DEFAULT_MCP_CONFIG.clientInfo,
-			DEFAULT_MCP_CONFIG.capabilities,
-			(phase) => {
-				if (phase === MCPConnectionPhase.DISCONNECTED) {
-					console.log(`[MCPStore][${serverName}] Connection lost, starting auto-reconnect`);
-					this.autoReconnect(serverName);
-				}
-			},
-			listChangedHandlers
-		);
+		const connection = await this.connectServer(serverName, serverConfig);
 
 		this.connections.set(serverName, connection);
 		this.indexServerTools(serverName, connection.tools);

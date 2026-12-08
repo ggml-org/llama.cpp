@@ -1,7 +1,7 @@
 <script lang="ts">
 	import { Button } from '@ggml-org/llama-ui/ui/button';
 	import { InputWithSuggestions } from '#lib/components/app/index.ts';
-	import type { MCPPromptInfo } from '#lib/types/index.ts';
+	import type { MCPPromptInfo } from '#lib/extensions/mcp/types.ts';
 
 	interface Props {
 		prompt: MCPPromptInfo;

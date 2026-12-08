@@ -3,6 +3,7 @@ import type {
 	CallToolResult,
 	Client,
 	ClientCapabilities as SDKClientCapabilities,
+	ListChangedHandlers,
 	GetPromptResult,
 	Implementation as SDKImplementation,
 	McpSubscription,
@@ -13,7 +14,7 @@ import type {
 	Transport
 } from '@modelcontextprotocol/client';
 
-export type { Tool, CallToolResult, Prompt, GetPromptResult, PromptMessage };
+export type { Tool, CallToolResult, Prompt, GetPromptResult, PromptMessage, ListChangedHandlers };
 export type ClientCapabilities = SDKClientCapabilities;
 export type ServerCapabilities = SDKServerCapabilities;
 export type Implementation = SDKImplementation;
@@ -88,6 +89,7 @@ export interface MCPConnection {
 }
 
 export type MCPServerConfig = {
+	/** Unset: the transport the URL implies. */
 	transport?: MCPTransportType;
 	url: string;
 	protocols?: string | string[];
@@ -98,6 +100,14 @@ export type MCPServerConfig = {
 	capabilities?: ClientCapabilities;
 	useProxy?: boolean;
 };
+
+/** How MCPService.connect() sets up a connection; each field is optional. */
+export interface MCPConnectOptions {
+	capabilities?: ClientCapabilities;
+	clientInfo?: Implementation;
+	listChangedHandlers?: ListChangedHandlers;
+	onPhase?: MCPPhaseCallback;
+}
 
 export interface ToolCallParams {
 	name: string;

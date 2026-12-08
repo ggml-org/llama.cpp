@@ -13,9 +13,9 @@ import {
 	CORS_PROXY,
 	CORS_PROXY_ENDPOINT,
 	DEFAULT_MCP_CONFIG,
-	MCP_OAUTH_CLIENT_NAME,
 	MCP_OAUTH_LOCALSTORAGE_KEY
 } from '#lib/constants/index.ts';
+import { MCP_OAUTH_CLIENT_NAME } from '#lib/extensions/mcp/constants/index.ts';
 import { buildProxiedUrl, getAuthHeaders, withBase } from '#lib/utils/index.ts';
 
 configureMcp({

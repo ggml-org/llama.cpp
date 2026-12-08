@@ -2,7 +2,6 @@
 	import { Button } from '@ggml-org/llama-ui/ui/button';
 	import * as Empty from '@ggml-org/llama-ui/ui/empty';
 	import { Plus } from '@lucide/svelte';
-	import { HealthCheckStatus } from '#lib/enums/index.ts';
 	import {
 		DialogMcpResourcesBrowser,
 		DialogMcpServerAddNew,
@@ -11,6 +10,7 @@
 	} from '#lib/extensions/mcp/components/index.ts';
 	import McpLlamaServerCard from '#lib/extensions/mcp/components/McpLlamaServerCard.svelte';
 	import McpLlamaServerHowTo from '#lib/extensions/mcp/components/McpLlamaServerHowTo.svelte';
+	import { HealthCheckStatus } from '#lib/extensions/mcp/enums.ts';
 	import { llamaServerMcpServers } from '#lib/extensions/mcp/llama-server.ts';
 	import { mcpStore } from '#lib/extensions/mcp/stores/index.svelte.ts';
 	import { enableAllToolsForServer } from '#lib/extensions/mcp/tools.ts';

@@ -5,14 +5,9 @@
  * an agentic flow takes on the connections.
  */
 
-import {
-	HealthCheckStatus,
-	JsonSchemaType,
-	ServerToolType,
-	ToolCallType,
-	ToolSource
-} from '#lib/enums/index.ts';
+import { JsonSchemaType, ServerToolType, ToolCallType, ToolSource } from '#lib/enums/index.ts';
 import McpToolGroupIdentity from '#lib/extensions/mcp/components/contributions/McpToolGroupIdentity.svelte';
+import { HealthCheckStatus } from '#lib/extensions/mcp/enums.ts';
 import {
 	executeLlamaServerMcpTool,
 	isLlamaServerMcpTool,

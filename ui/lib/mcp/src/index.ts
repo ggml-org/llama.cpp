@@ -30,6 +30,7 @@ export {
 	MCPTransportType
 } from './enums.js';
 export { sanitizeHeaders } from './headers.js';
+export { getMcpIconUrl, isValidMcpIconUri } from './icons.js';
 export { mcpOAuthFetch } from './oauth/fetch.js';
 export {
 	createOAuthState,
@@ -39,11 +40,15 @@ export {
 	mcpOAuthRedirectUrl,
 	McpSignInRequiredError
 } from './oauth/provider.js';
+export { revokeMcpOAuthTokens } from './oauth/revoke.js';
 export {
 	McpOAuthFlowMode,
 	type McpOAuthPendingFlow,
 	type McpOAuthRecord,
 	mcpOAuthStorage
 } from './oauth/storage.js';
+export { reconnectWithBackoff } from './reconnect.js';
+export { getResourceBlobContent, getResourceTextContent } from './resources.js';
 export { MCPService } from './service.js';
+export { detectMcpTransportFromUrl } from './transport.js';
 export type * from './types.js';

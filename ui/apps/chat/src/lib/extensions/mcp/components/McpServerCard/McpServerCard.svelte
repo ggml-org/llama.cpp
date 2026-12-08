@@ -1,8 +1,7 @@
 <script lang="ts">
 	import * as Card from '@ggml-org/llama-ui/ui/card';
 	import { Skeleton } from '@ggml-org/llama-ui/ui/skeleton';
-	import { ICON_CLASS_DEFAULT, MCP_SERVER_CARD_SURFACE_CLASS } from '#lib/constants/index.ts';
-	import { HealthCheckStatus } from '#lib/enums/index.ts';
+	import { ICON_CLASS_DEFAULT } from '#lib/constants/index.ts';
 	import {
 		McpConnectionLogs,
 		McpServerCardActions,
@@ -13,9 +12,12 @@
 		McpServerInfo
 	} from '#lib/extensions/mcp/components/index.ts';
 	import McpServerCardSignIn from '#lib/extensions/mcp/components/McpServerCard/McpServerCardSignIn.svelte';
+	import { MCP_SERVER_CARD_SURFACE_CLASS } from '#lib/extensions/mcp/constants/index.ts';
+	import { HealthCheckStatus } from '#lib/extensions/mcp/enums.ts';
 	import { mcpOAuthFlow } from '#lib/extensions/mcp/oauth/flow.svelte.ts';
 	import { mcpStore } from '#lib/extensions/mcp/stores/index.svelte.ts';
-	import type { HealthCheckState, MCPServerSettingsEntry } from '#lib/types/index.ts';
+	import type { HealthCheckState } from '#lib/extensions/mcp/types.ts';
+	import type { MCPServerSettingsEntry } from '#lib/types/index.ts';
 	import { tick } from 'svelte';
 
 	interface Props {

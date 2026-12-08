@@ -1,6 +1,6 @@
 <script lang="ts">
 	import * as Card from '@ggml-org/llama-ui/ui/card';
-	import type { RecommendedMCPServer } from '#lib/types/index.ts';
+	import type { RecommendedMCPServer } from '#lib/extensions/mcp/types.ts';
 	import { mode } from 'mode-watcher';
 
 	interface Props {

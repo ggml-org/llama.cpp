@@ -1,18 +1,14 @@
 <script lang="ts">
+	import { getResourceBlobContent, getResourceTextContent } from '@ggml-org/llama-mcp';
 	import { Button } from '@ggml-org/llama-ui/ui/button';
 	import { AlertCircle, Download, FileText, Loader2 } from '@lucide/svelte';
 	import { ActionIconCopyToClipboard } from '#lib/components/app/index.ts';
 	import { ICON_CLASS_DEFAULT } from '#lib/constants/index.ts';
 	import { MimeTypeApplication, MimeTypeText } from '#lib/enums/index.ts';
 	import { mcpStore } from '#lib/extensions/mcp/stores/index.svelte.ts';
-	import type { MCPResourceContent, MCPResourceInfo } from '#lib/types/index.ts';
-	import {
-		createBase64DataUrl,
-		downloadResourceContent,
-		getResourceBlobContent,
-		getResourceTextContent,
-		isImageMimeType
-	} from '#lib/utils/index.ts';
+	import type { MCPResourceContent, MCPResourceInfo } from '#lib/extensions/mcp/types.ts';
+	import { downloadResourceContent, isImageMimeType } from '#lib/extensions/mcp/utils.ts';
+	import { createBase64DataUrl } from '#lib/utils/index.ts';
 
 	interface Props {
 		resource: MCPResourceInfo | null;

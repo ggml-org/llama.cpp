@@ -6,7 +6,12 @@
 // a refused refresh asks for a sign-in again, and sign-out revokes.
 
 import { createOAuthMcpServer, ISSUER, MCP_URL } from './fixtures/oauth-mcp-server';
-import { MCPConnectionPhase, MCPTransportType } from '@ggml-org/llama-mcp';
+import {
+	type MCPConnectionLog,
+	MCPConnectionPhase,
+	type MCPServerConfig,
+	MCPTransportType
+} from '@ggml-org/llama-mcp';
 import {
 	CORS_PROXY,
 	CORS_PROXY_ENDPOINT,
@@ -20,7 +25,6 @@ import {
 	McpSignInRequiredError
 } from '#lib/extensions/mcp/client.ts';
 import { mcpOAuthFlow } from '#lib/extensions/mcp/oauth/flow.svelte.ts';
-import type { MCPConnectionLog, MCPServerConfig } from '#lib/types/index.ts';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const APP = 'http://localhost:8080';
@@ -102,8 +106,10 @@ function locationProxy(location: URL) {
 
 function connect(fixture: Fixture, config: MCPServerConfig = CONFIG) {
 	const logs: MCPConnectionLog[] = [];
-	const connection = MCPService.connect(SERVER_ID, config, undefined, undefined, (_phase, log) => {
-		logs.push(log);
+	const connection = MCPService.connect(SERVER_ID, config, {
+		onPhase: (_phase, log) => {
+			logs.push(log);
+		}
 	});
 
 	return { connection, logs };

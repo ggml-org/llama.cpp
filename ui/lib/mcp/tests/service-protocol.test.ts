@@ -119,14 +119,10 @@ describe('MCPService protocol negotiation', () => {
 		const requests = serveWith((request) => handler.fetch(request));
 		const logs: MCPConnectionLog[] = [];
 		const onToolsChanged = vi.fn();
-		const connection = await MCPService.connect(
-			'test-server',
-			HTTP_CONFIG,
-			undefined,
-			undefined,
-			(_phase, log) => logs.push(log),
-			{ tools: { onChanged: onToolsChanged } }
-		);
+		const connection = await MCPService.connect('test-server', HTTP_CONFIG, {
+			listChangedHandlers: { tools: { onChanged: onToolsChanged } },
+			onPhase: (_phase, log) => logs.push(log)
+		});
 
 		expect(connection.protocolVersion).toBe('2026-07-28');
 		expect(connection.transport.sessionId).toBeUndefined();
@@ -171,13 +167,9 @@ describe('MCPService protocol negotiation', () => {
 		const { handle, server } = await startSessionServer();
 		const requests = serveWith(handle);
 		const logs: MCPConnectionLog[] = [];
-		const connection = await MCPService.connect(
-			'test-server',
-			HTTP_CONFIG,
-			undefined,
-			undefined,
-			(_phase, log) => logs.push(log)
-		);
+		const connection = await MCPService.connect('test-server', HTTP_CONFIG, {
+			onPhase: (_phase, log) => logs.push(log)
+		});
 
 		expect(connection.protocolVersion).toMatch(/^2025-/);
 		expect(connection.transport.sessionId).toBe('session-1');
@@ -270,13 +262,9 @@ describe('MCPService protocol negotiation', () => {
 			rpcMethod === 'server/discover' ? new Response('oops', { status: 500 }) : handle(request)
 		);
 		const logs: MCPConnectionLog[] = [];
-		const connection = await MCPService.connect(
-			'test-server',
-			HTTP_CONFIG,
-			undefined,
-			undefined,
-			(_phase, log) => logs.push(log)
-		);
+		const connection = await MCPService.connect('test-server', HTTP_CONFIG, {
+			onPhase: (_phase, log) => logs.push(log)
+		});
 
 		expect(connection.protocolVersion).toMatch(/^2025-/);
 		expect(connection.transport.sessionId).toBe('session-1');
@@ -324,9 +312,9 @@ describe('MCPService protocol negotiation', () => {
 		const logs: MCPConnectionLog[] = [];
 
 		await expect(
-			MCPService.connect('test-server', HTTP_CONFIG, undefined, undefined, (_phase, log) =>
-				logs.push(log)
-			)
+			MCPService.connect('test-server', HTTP_CONFIG, {
+				onPhase: (_phase, log) => logs.push(log)
+			})
 		).rejects.toMatchObject({ status: 401 });
 
 		expect(requests.map((request) => request.rpcMethod)).toEqual(['server/discover']);

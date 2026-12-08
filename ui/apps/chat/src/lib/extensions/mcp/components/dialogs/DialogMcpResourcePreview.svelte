@@ -3,17 +3,18 @@
 	import * as Dialog from '@ggml-org/llama-ui/ui/dialog';
 	import { Download } from '@lucide/svelte';
 	import { ActionIconCopyToClipboard, SyntaxHighlightedCode } from '#lib/components/app/index.ts';
-	import { DEFAULT_RESOURCE_FILENAME, MIME_TYPE_SUBSTRINGS } from '#lib/constants/index.ts';
+	import { MIME_TYPE_SUBSTRINGS } from '#lib/constants/index.ts';
 	import { MimeTypeText } from '#lib/enums/index.ts';
+	import { DEFAULT_RESOURCE_FILENAME } from '#lib/extensions/mcp/constants/index.ts';
 	import { mcpStore } from '#lib/extensions/mcp/stores/index.svelte.ts';
-	import { deviceStore } from '#lib/stores/index.ts';
-	import type { DatabaseMessageExtraMcpResource } from '#lib/types/index.ts';
 	import {
 		downloadResourceContent,
-		getLanguageFromFilename,
 		isCodeResource,
 		isImageResource
-	} from '#lib/utils/index.ts';
+	} from '#lib/extensions/mcp/utils.ts';
+	import { deviceStore } from '#lib/stores/index.ts';
+	import type { DatabaseMessageExtraMcpResource } from '#lib/types/index.ts';
+	import { getLanguageFromFilename } from '#lib/utils/index.ts';
 
 	interface Props {
 		open: boolean;

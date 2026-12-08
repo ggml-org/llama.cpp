@@ -164,17 +164,19 @@ The core never imports an extension's own code; an extension may import the core
 
 MCP is the first extension. Its protocol client is the package `ui/lib/mcp`; everything else is in `src/lib/extensions/mcp/`:
 
-| Part                   | Responsibility                                                                                       |
-| ---------------------- | ---------------------------------------------------------------------------------------------------- |
-| `index.ts` and glue    | The extension: what MCP adds to each extension point (`tools.ts`, `composer.ts`, `settings.ts`, ...) |
-| `stores/` (`mcpStore`) | MCP host role: multi-server lifecycle, tool routing, server icons; composes `health`, `resources`    |
-| `client.ts`            | The MCP client (`@ggml-org/llama-mcp`) set up for llama-server: CORS proxy, API key, base path       |
-| `oauth/flow.svelte.ts` | Signing in from a server card: the popup, the callback, sign-out, and its state as runes             |
-| `components/`          | Server cards and forms, resource browser, dialogs, the prompt picker and the chat renderers          |
+| Part                     | Responsibility                                                                                       |
+| ------------------------ | ---------------------------------------------------------------------------------------------------- |
+| `index.ts` and glue      | The extension: what MCP adds to each extension point (`tools.ts`, `composer.ts`, `settings.ts`, ...) |
+| `stores/` (`mcpStore`)   | MCP host role: multi-server lifecycle, tool routing, server icons; composes `health`, `resources`    |
+| `client.ts`              | The MCP client (`@ggml-org/llama-mcp`) set up for llama-server: CORS proxy, API key, base path       |
+| `oauth/flow.svelte.ts`   | Signing in from a server card: the popup, the callback, sign-out, and its state as runes             |
+| `components/`            | Server cards and forms, resource browser, dialogs, the prompt picker and the chat renderers          |
+| `types.ts`, `enums.ts`   | The extension's own types and enums: health checks, resources as the UI holds them, prompts          |
+| `constants/`, `utils.ts` | Transport labels, recommended servers, resource display, server labels and log levels                |
 
 A server that answers 401 and publishes an OAuth authorization server shows **Sign in** on its card: the browser registers the app with it (dynamic client registration, or the client ID of an app the user registered there by hand), opens the authorization page in a popup, and keeps the tokens per server in localStorage, apart from the settings, so a settings export never carries them. An Authorization header set on the server wins over a sign-in. With **Use llama-server proxy** on, the discovery, registration and token requests go through the proxy too.
 
-MCP's shared data stays in the core: types, enums, constants, `utils/mcp.ts`, settings keys and the stored message formats. The protocol's own types and enums come from `@ggml-org/llama-mcp`, re-exported where the core keeps the rest.
+The core keeps only what it uses itself: the server settings shape and `parseMcpServerSettings`, the client defaults and CORS proxy constants, settings keys and the stored message formats. Tool types the core runs every tool through (`OpenAIToolDefinition`, `ToolExecutionResult`) are in `types/tools.d.ts`. The protocol's own types, enums and helpers (transport from a URL, icon choice, resource content, token revocation, reconnect backoff) come from `@ggml-org/llama-mcp`, never through the app.
 
 MCP servers come two ways. A remote server (Streamable HTTP, SSE or WebSocket) is one the browser connects to by URL, added in Settings under Manage MCP servers. A local server that runs as a command (stdio) is one llama-server starts from `--mcp-servers-config`, since a page cannot start a process: llama-server lists its tools in `/tools` with the type `mcp` and the server's name in `mcp_server`, and runs them on `POST /tools`. The MCP extension takes those tools over from the core's server tools (`serverToolType` on its tool provider, see `llama-server.ts`), so both kinds show up the same way, one group per server, in the MCP servers list and in the tools menu. In a chat-only build, which has no MCP extension, the core lists them as server tools.
 

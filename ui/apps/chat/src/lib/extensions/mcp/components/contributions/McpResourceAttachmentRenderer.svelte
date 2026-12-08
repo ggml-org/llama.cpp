@@ -4,8 +4,9 @@
 		ChatAttachmentsListItemMcpResource,
 		DialogMcpResourcePreview
 	} from '#lib/extensions/mcp/components/index.ts';
+	import type { MCPResourceAttachment } from '#lib/extensions/mcp/types.ts';
 	import type { AttachmentRendererProps } from '#lib/extensions/points/renderers.ts';
-	import type { DatabaseMessageExtraMcpResource, MCPResourceAttachment } from '#lib/types/index.ts';
+	import type { DatabaseMessageExtraMcpResource } from '#lib/types/index.ts';
 
 	let { class: className = '', item }: AttachmentRendererProps = $props();
 

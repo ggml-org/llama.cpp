@@ -1,13 +1,16 @@
 <script lang="ts">
-	import { MCPTransportType } from '@ggml-org/llama-mcp';
+	import { type MCPServerInfo, MCPTransportType } from '@ggml-org/llama-mcp';
 	import { Badge } from '@ggml-org/llama-ui/ui/badge';
 	import { Switch } from '@ggml-org/llama-ui/ui/switch';
-	import { MCP_TRANSPORT_ICONS, MCP_TRANSPORT_LABELS } from '#lib/constants/index.ts';
 	import {
 		McpCapabilitiesBadges,
 		McpServerIdentity
 	} from '#lib/extensions/mcp/components/index.ts';
-	import type { MCPCapabilitiesInfo, MCPServerInfo } from '#lib/types/index.ts';
+	import {
+		MCP_TRANSPORT_ICONS,
+		MCP_TRANSPORT_LABELS
+	} from '#lib/extensions/mcp/constants/index.ts';
+	import type { MCPCapabilitiesInfo } from '#lib/extensions/mcp/types.ts';
 
 	interface Props {
 		displayName: string;

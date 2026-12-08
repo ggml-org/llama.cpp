@@ -3,9 +3,9 @@
 	import * as Card from '@ggml-org/llama-ui/ui/card';
 	import { Switch } from '@ggml-org/llama-ui/ui/switch';
 	import { SquareTerminal } from '@lucide/svelte';
-	import { MCP_SERVER_CARD_SURFACE_CLASS } from '#lib/constants/index.ts';
 	import { ToolSource } from '#lib/enums/index.ts';
 	import { McpServerCardToolsList } from '#lib/extensions/mcp/components/index.ts';
+	import { MCP_SERVER_CARD_SURFACE_CLASS } from '#lib/extensions/mcp/constants/index.ts';
 	import type { LlamaServerMcpServer } from '#lib/extensions/mcp/llama-server.ts';
 	// direct import of the store, not via the barrel, to avoid circular deps
 	import { toolsStore } from '#lib/stores/tools.svelte.ts';

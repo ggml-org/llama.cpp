@@ -1,8 +1,8 @@
 <script lang="ts">
+	import type { MCPServerInfo } from '@ggml-org/llama-mcp';
 	import { Badge } from '@ggml-org/llama-ui/ui/badge';
 	import { ExternalLink } from '@lucide/svelte';
 	import { McpLogo, TruncatedText } from '#lib/components/app/misc/index.ts';
-	import type { MCPServerInfo } from '#lib/types/index.ts';
 	import { sanitizeExternalUrl } from '#lib/utils/index.ts';
 
 	interface Props {

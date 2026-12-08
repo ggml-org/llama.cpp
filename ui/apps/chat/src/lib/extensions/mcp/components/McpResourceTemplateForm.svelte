@@ -1,10 +1,10 @@
 <script lang="ts">
 	import { Button } from '@ggml-org/llama-ui/ui/button';
 	import { InputWithSuggestions } from '#lib/components/app/index.ts';
-	import { MIN_AUTOCOMPLETE_INPUT_LENGTH } from '#lib/constants/index.ts';
 	import { KeyboardKey } from '#lib/enums/index.ts';
+	import { MIN_AUTOCOMPLETE_INPUT_LENGTH } from '#lib/extensions/mcp/constants/index.ts';
 	import { mcpStore } from '#lib/extensions/mcp/stores/index.svelte.ts';
-	import type { MCPResourceTemplateInfo } from '#lib/types/index.ts';
+	import type { MCPResourceTemplateInfo } from '#lib/extensions/mcp/types.ts';
 	import {
 		debounce,
 		expandTemplate,

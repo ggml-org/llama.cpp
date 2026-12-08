@@ -1,8 +1,9 @@
 <script lang="ts">
+	import type { MCPConnectionLog } from '@ggml-org/llama-mcp';
 	import * as Collapsible from '@ggml-org/llama-ui/ui/collapsible';
 	import { ChevronDown, ChevronRight } from '@lucide/svelte';
-	import type { MCPConnectionLog } from '#lib/types/index.ts';
-	import { formatTime, getMcpLogLevelClass, getMcpLogLevelIcon } from '#lib/utils/index.ts';
+	import { getMcpLogLevelClass, getMcpLogLevelIcon } from '#lib/extensions/mcp/utils.ts';
+	import { formatTime } from '#lib/utils/index.ts';
 
 	interface Props {
 		logs: MCPConnectionLog[];

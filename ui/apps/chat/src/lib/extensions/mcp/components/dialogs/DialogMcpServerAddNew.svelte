@@ -4,12 +4,13 @@
 	import {
 		DISMISSED_RECOMMENDED_MCP_SERVERS_LOCALSTORAGE_KEY,
 		HEADERS,
-		MCP_SERVER_ID_PREFIX,
-		RECOMMENDED_MCP_SERVERS
+		MCP_SERVER_ID_PREFIX
 	} from '#lib/constants/index.ts';
-	import { BooleanString, HealthCheckStatus } from '#lib/enums/index.ts';
+	import { BooleanString } from '#lib/enums/index.ts';
 	import { REDACTED_HEADERS } from '#lib/extensions/mcp/client.ts';
 	import { McpServerCardCompact, McpServerForm } from '#lib/extensions/mcp/components/index.ts';
+	import { RECOMMENDED_MCP_SERVERS } from '#lib/extensions/mcp/constants/index.ts';
+	import { HealthCheckStatus } from '#lib/extensions/mcp/enums.ts';
 	import { mcpStore } from '#lib/extensions/mcp/stores/index.svelte.ts';
 	import { deviceStore } from '#lib/stores/index.ts';
 	import { canonicalizeServerUrl, parseHeadersToArray, uuid } from '#lib/utils/index.ts';

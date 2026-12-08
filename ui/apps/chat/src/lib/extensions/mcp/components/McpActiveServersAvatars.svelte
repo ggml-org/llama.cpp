@@ -1,8 +1,10 @@
 <script lang="ts">
-	import * as Tooltip from '@ggml-org/llama-ui/ui/tooltip';
 	import { McpLogo } from '#lib/components/app/misc/index.ts';
-	import { ICON_CLASS_DEFAULT, MAX_DISPLAYED_MCP_AVATARS } from '#lib/constants/index.ts';
-	import { HealthCheckStatus, ToolSource } from '#lib/enums/index.ts';
+	import * as Tooltip from '@ggml-org/llama-ui/ui/tooltip';
+	import { ICON_CLASS_DEFAULT } from '#lib/constants/index.ts';
+	import { ToolSource } from '#lib/enums/index.ts';
+	import { MAX_DISPLAYED_MCP_AVATARS } from '#lib/extensions/mcp/constants/index.ts';
+	import { HealthCheckStatus } from '#lib/extensions/mcp/enums.ts';
 	import { mcpStore } from '#lib/extensions/mcp/stores/index.svelte.ts';
 	import { conversationsStore } from '#lib/stores/index.ts';
 

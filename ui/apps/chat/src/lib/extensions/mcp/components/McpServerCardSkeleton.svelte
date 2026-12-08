@@ -1,7 +1,7 @@
 <script lang="ts">
 	import * as Card from '@ggml-org/llama-ui/ui/card';
 	import { Skeleton } from '@ggml-org/llama-ui/ui/skeleton';
-	import { MCP_SERVER_CARD_SURFACE_CLASS } from '#lib/constants/index.ts';
+	import { MCP_SERVER_CARD_SURFACE_CLASS } from '#lib/extensions/mcp/constants/index.ts';
 </script>
 
 <Card.Root class={['grid gap-3 p-4', MCP_SERVER_CARD_SURFACE_CLASS]}>

@@ -317,9 +317,7 @@ describe('MCPService', () => {
 				transport: MCPTransportType.WEBSOCKET,
 				url: 'ws://example.com/mcp'
 			},
-			undefined,
-			undefined,
-			(phase, log) => phaseLogs.push({ log, phase })
+			{ onPhase: (phase, log) => phaseLogs.push({ log, phase }) }
 		);
 
 		expect(stopPhaseLogging).toHaveBeenCalledTimes(1);

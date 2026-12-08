@@ -10,16 +10,14 @@
  * @see MCP Protocol Specification: https://modelcontextprotocol.io/specification/2025-06-18/server/resources
  */
 
+import { MCP_RESOURCE_CACHE, NEWLINE } from '#lib/constants/index.ts';
+import { AttachmentType } from '#lib/enums/index.ts';
 import {
 	BINARY_CONTENT_LABEL,
 	MCP_RESOURCE_ATTACHMENT_ID_PREFIX,
-	MCP_RESOURCE_CACHE,
-	NEWLINE,
 	RESOURCE_UNKNOWN_TYPE
-} from '#lib/constants/index.ts';
-import { AttachmentType } from '#lib/enums/index.ts';
+} from '#lib/extensions/mcp/constants/index.ts';
 import type {
-	DatabaseMessageExtraMcpResource,
 	MCPCachedResource,
 	MCPResource,
 	MCPResourceAttachment,
@@ -29,7 +27,8 @@ import type {
 	MCPResourceTemplate,
 	MCPResourceTemplateInfo,
 	MCPServerResources
-} from '#lib/types/index.ts';
+} from '#lib/extensions/mcp/types.ts';
+import type { DatabaseMessageExtraMcpResource } from '#lib/types/index.ts';
 import { normalizeResourceUri } from '#lib/utils/index.ts';
 import { SvelteMap } from 'svelte/reactivity';
 

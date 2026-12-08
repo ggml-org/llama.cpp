@@ -15,8 +15,8 @@
 		MCPResourceInfo,
 		MCPResourceTemplateInfo,
 		MCPServerResources
-	} from '#lib/types/index.ts';
-	import { getDisplayName, getResourceIcon } from '#lib/utils/index.ts';
+	} from '#lib/extensions/mcp/types.ts';
+	import { getDisplayName, getResourceIcon } from '#lib/extensions/mcp/utils.ts';
 	import { SvelteSet } from 'svelte/reactivity';
 
 	interface Props {

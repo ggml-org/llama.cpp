@@ -2,6 +2,7 @@
 // turning Enable MCP off does, must end the loop instead of letting it bring
 // a connection back.
 
+import { MCP_RECONNECT, type MCPConnection, type MCPServerConfig } from '@ggml-org/llama-mcp';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('#lib/extensions/mcp/client.ts', async (importOriginal) => ({
@@ -12,10 +13,8 @@ vi.mock('#lib/extensions/mcp/client.ts', async (importOriginal) => ({
 	}
 }));
 
-import { MCP_RECONNECT } from '#lib/constants/index.ts';
 import { MCPService } from '#lib/extensions/mcp/client.ts';
 import { mcpStore } from '#lib/extensions/mcp/stores/index.svelte.ts';
-import type { MCPConnection, MCPServerConfig } from '#lib/types/index.ts';
 
 const connectMock = vi.mocked(MCPService.connect);
 const disconnectMock = vi.mocked(MCPService.disconnect);

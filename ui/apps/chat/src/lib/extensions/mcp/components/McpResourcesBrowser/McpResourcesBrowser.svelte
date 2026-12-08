@@ -7,8 +7,8 @@
 		MCPResourceInfo,
 		MCPResourceTemplateInfo,
 		MCPServerResources
-	} from '#lib/types/index.ts';
-	import { parseResourcePath } from '#lib/utils/index.ts';
+	} from '#lib/extensions/mcp/types.ts';
+	import { parseResourcePath } from '#lib/extensions/mcp/utils.ts';
 	import { SvelteMap, SvelteSet } from 'svelte/reactivity';
 
 	interface Props {

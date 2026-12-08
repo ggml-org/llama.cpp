@@ -2,6 +2,9 @@
 // contributes: a tool provider built on mcpStore and a flow hook that holds
 // the connections while a flow runs.
 
+import type { MCPConnection } from '@ggml-org/llama-mcp';
+import { HealthCheckStatus } from '#lib/extensions/mcp/enums.ts';
+import type { HealthCheckState } from '#lib/extensions/mcp/types.ts';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('#lib/services/database.service.ts', () => ({
@@ -13,7 +16,7 @@ vi.mock('#lib/extensions/mcp/components/contributions/McpToolGroupIdentity.svelt
 }));
 
 import { SETTINGS_KEYS } from '#lib/constants/index.ts';
-import { HealthCheckStatus, ToolSource } from '#lib/enums/index.ts';
+import { ToolSource } from '#lib/enums/index.ts';
 import type { ExtensionContext, FlowHook, ToolProvider } from '#lib/extensions/index.ts';
 import { mcpStore } from '#lib/extensions/mcp/stores/index.svelte.ts';
 import {
@@ -24,7 +27,7 @@ import {
 import { conversationsStore } from '#lib/stores/conversations/index.svelte.ts';
 import { settingsStore } from '#lib/stores/settings/index.svelte.ts';
 import { toolsStore } from '#lib/stores/tools.svelte.ts';
-import type { HealthCheckState, MCPConnection, MCPServerSettingsEntry } from '#lib/types/index.ts';
+import type { MCPServerSettingsEntry } from '#lib/types/index.ts';
 
 const SERVERS: MCPServerSettingsEntry[] = [
 	{ enabled: true, id: 'srv-1', name: 'Docs', url: 'https://docs.example.com/mcp' },

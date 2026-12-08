@@ -2,6 +2,7 @@
 // MCP extension on it shows the servers' tools as before, with it off it
 // still renders, just without them.
 
+import type { MCPConnection } from '@ggml-org/llama-mcp';
 import SettingsChatToolsTab from '#lib/components/app/settings/SettingsChat/SettingsChatToolsTab.svelte';
 import { DISABLED_TOOL_CATEGORIES_LOCALSTORAGE_KEY, SETTINGS_KEYS } from '#lib/constants/index.ts';
 import { ToolSource } from '#lib/enums/index.ts';
@@ -12,7 +13,6 @@ import { useToolsPanel, type UseToolsPanelReturn } from '#lib/hooks/use-tools-pa
 import { conversationsStore } from '#lib/stores/conversations/index.svelte.ts';
 import { settingsStore } from '#lib/stores/settings/index.svelte.ts';
 import { toolsStore } from '#lib/stores/tools.svelte.ts';
-import type { MCPConnection } from '#lib/types/index.ts';
 import { flushSync, tick } from 'svelte';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { render } from 'vitest-browser-svelte';

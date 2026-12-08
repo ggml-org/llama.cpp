@@ -1,10 +1,12 @@
 // An MCP prompt picked in the chat form shows as a chip: named after the prompt,
 // then filled with its text. The chat form test covers the picker and the error.
 
+import type { GetPromptResult } from '@ggml-org/llama-mcp';
 import { FileExtensionText, MimeTypeText } from '#lib/enums/index.ts';
 import type { ComposerHandle } from '#lib/extensions/index.ts';
 import { addLoadingPrompt, fillLoadedPrompt } from '#lib/extensions/mcp/composer-prompts.ts';
-import type { ChatUploadedFile, GetPromptResult, MCPPromptInfo } from '#lib/types/index.ts';
+import type { MCPPromptInfo } from '#lib/extensions/mcp/types.ts';
+import type { ChatUploadedFile } from '#lib/types/index.ts';
 import { describe, expect, it } from 'vitest';
 
 const PROMPT: MCPPromptInfo = { name: 'code_review', serverName: 'github', title: 'Code review' };

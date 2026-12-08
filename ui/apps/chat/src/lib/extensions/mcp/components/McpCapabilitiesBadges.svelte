@@ -9,7 +9,7 @@
 		Sparkles,
 		Wrench
 	} from '@lucide/svelte';
-	import type { MCPCapabilitiesInfo } from '#lib/types/index.ts';
+	import type { MCPCapabilitiesInfo } from '#lib/extensions/mcp/types.ts';
 
 	interface Props {
 		capabilities?: MCPCapabilitiesInfo;

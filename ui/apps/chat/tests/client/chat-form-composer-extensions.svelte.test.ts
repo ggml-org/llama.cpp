@@ -5,13 +5,14 @@
 
 import ChatFormTestWrapper from './components/ChatFormTestWrapper.svelte';
 import { EditorView } from '@codemirror/view';
+import type { GetPromptResult } from '@ggml-org/llama-mcp';
 import { SETTINGS_KEYS } from '#lib/constants/index.ts';
 import { MimeTypeText } from '#lib/enums/index.ts';
 import { BUILT_IN_EXTENSIONS } from '#lib/extensions/builtin.ts';
 import { extensions } from '#lib/extensions/index.ts';
 import { mcpStore } from '#lib/extensions/mcp/stores/index.svelte.ts';
+import type { MCPPromptInfo, MCPResourceInfo } from '#lib/extensions/mcp/types.ts';
 import { settingsStore } from '#lib/stores/settings/index.svelte.ts';
-import type { GetPromptResult, MCPPromptInfo, MCPResourceInfo } from '#lib/types/index.ts';
 import { tick } from 'svelte';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { page, userEvent } from 'vitest/browser';

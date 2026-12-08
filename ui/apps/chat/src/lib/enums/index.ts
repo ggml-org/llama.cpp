@@ -59,8 +59,6 @@ export {
 
 export { HfModelSort, SidecarForm } from './huggingface.enums';
 
-export { HealthCheckStatus, JsonSchemaType } from './mcp.enums';
-
 export {
 	ModelAuxSidecar,
 	ModelCapability,
@@ -116,6 +114,7 @@ export {
 	BuiltInTool,
 	BypassConfirmStep,
 	GlobSearchType,
+	JsonSchemaType,
 	SearchChatsMessageSelection,
 	SearchChatsOrder,
 	ServerToolType,

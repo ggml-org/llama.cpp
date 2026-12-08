@@ -4,8 +4,8 @@
 	import { X } from '@lucide/svelte';
 	import { ActionIcon } from '#lib/components/app/index.ts';
 	import { mcpStore } from '#lib/extensions/mcp/stores/index.svelte.ts';
-	import type { MCPResourceAttachment } from '#lib/types/index.ts';
-	import { getResourceDisplayName, getResourceIcon } from '#lib/utils/index.ts';
+	import type { MCPResourceAttachment } from '#lib/extensions/mcp/types.ts';
+	import { getResourceDisplayName, getResourceIcon } from '#lib/extensions/mcp/utils.ts';
 
 	interface Props {
 		attachment: MCPResourceAttachment;

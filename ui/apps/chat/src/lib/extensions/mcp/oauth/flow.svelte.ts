@@ -10,7 +10,6 @@
  * BroadcastChannel to every tab of the app.
  */
 
-import type { FetchLike } from '@modelcontextprotocol/client';
 import {
 	MCP_OAUTH_CALLBACK_PARAM,
 	mcpOAuthFetch,
@@ -19,6 +18,7 @@ import {
 	mcpOAuthRedirectUrl,
 	mcpOAuthStorage,
 	MCPService,
+	revokeMcpOAuthTokens,
 	watchSignInRequired
 } from '#lib/extensions/mcp/client.ts';
 import { createSubscriber, SvelteMap, SvelteSet } from 'svelte/reactivity';
@@ -271,26 +271,7 @@ class McpOAuthFlow {
 
 		if (!record?.tokens) return;
 
-		// RFC 7009, which OpenID provider metadata does not list: read it from the raw metadata
-		const metadata = record.discoveryState?.authorizationServerMetadata as
-			| { revocation_endpoint?: unknown }
-			| undefined;
-		const endpoint =
-			typeof metadata?.revocation_endpoint === 'string' ? metadata.revocation_endpoint : undefined;
-
-		if (endpoint && record.clientInformation) {
-			const client = record.clientInformation;
-			const fetchFn = mcpOAuthFetch(server.useProxy ?? false);
-			const { access_token: accessToken, refresh_token: refreshToken } = record.tokens;
-			// both: a server need not drop the access token along with the refresh token
-			const revocations = [this.revoke(endpoint, accessToken, 'access_token', client, fetchFn)];
-
-			if (refreshToken) {
-				revocations.push(this.revoke(endpoint, refreshToken, 'refresh_token', client, fetchFn));
-			}
-
-			await Promise.all(revocations);
-		}
+		await revokeMcpOAuthTokens(record, server.useProxy ?? false);
 
 		// the client registration stays: the next sign-in reuses it
 		mcpOAuthStorage.update(server.id, server.url, redirectUrl, (current) => ({
@@ -388,35 +369,6 @@ class McpOAuthFlow {
 
 		channel.postMessage(result);
 		channel.close();
-	}
-
-	private async revoke(
-		endpoint: string,
-		token: string,
-		tokenTypeHint: string,
-		client: { client_id: string; client_secret?: string },
-		fetchFn: FetchLike
-	): Promise<void> {
-		const fields: Record<string, string> = {
-			client_id: client.client_id,
-			token,
-			token_type_hint: tokenTypeHint
-		};
-
-		if (client.client_secret) fields.client_secret = client.client_secret;
-
-		const body = new URLSearchParams(fields).toString();
-
-		try {
-			await fetchFn(endpoint, {
-				body,
-				headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-				method: 'POST'
-			});
-		} catch (error) {
-			// the tokens are forgotten here either way
-			console.warn('[MCP OAuth] Could not revoke the token:', error);
-		}
 	}
 
 	private settle(result: McpOAuthResult): void {
