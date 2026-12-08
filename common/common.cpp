@@ -1011,7 +1011,7 @@ std::filesystem::path fs_get_config_directory() {
         config_directory = get_home_directory() / ".config";
     }
 #endif
-    return config_directory / "llama";
+    return config_directory / "llama.cpp";
 }
 
 std::filesystem::path fs_get_cache_file(const std::string & filename) {
