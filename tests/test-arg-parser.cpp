@@ -111,6 +111,35 @@ static void test(void) {
         }
     }
 
+    {
+        common_params base;
+        assert(!common_model_params_to_llama(base).load_mtp);
+
+        base.speculative.types = { COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE };
+        base.speculative.draft.mparams.path = "draft.gguf";
+        assert(!common_model_params_to_llama(base).load_mtp);
+        {
+            auto draft = common_base_params_to_speculative(base);
+            assert(!draft.load_mtp);
+            assert(!common_model_params_to_llama(draft).load_mtp);
+        }
+
+        base.speculative.types = { COMMON_SPECULATIVE_TYPE_DRAFT_MTP };
+        base.speculative.draft.mparams.path.clear();
+        assert(common_model_params_to_llama(base).load_mtp);
+
+        base.speculative.draft.mparams.path = "mtp.gguf";
+        assert(!common_model_params_to_llama(base).load_mtp);
+        {
+            auto draft = common_base_params_to_speculative(base);
+            assert(draft.load_mtp);
+            assert(common_model_params_to_llama(draft).load_mtp);
+        }
+
+        base.load_mtp = true;
+        assert(common_model_params_to_llama(base).load_mtp);
+    }
+
     printf("test-arg-parser: make sure there is no duplicated arguments in any examples\n\n");
     for (int ex = 0; ex < LLAMA_EXAMPLE_COUNT; ex++) {
         try {
