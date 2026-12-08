@@ -382,12 +382,16 @@ void ggml_vk_wait_for_fence(ggml_backend_vk_context * ctx) {
     // Spin (w/pause) waiting for the graph to finish executing.
     vk::Result result;
     for (;;) {
+        if (ctx->device->device_lost) {
+            break;
+        }
         try {
             result = ctx->device->device.getFenceStatus(ctx->fence);
         } catch (vk::DeviceLostError &) {
             ggml_vk_print_device_lost_info(ctx->device);
             GGML_LOG_ERROR("ggml_vulkan: getFenceStatus at %s:%d\n", __FILE__, __LINE__);
-            throw;
+            ctx->device->device_lost = true;
+            break;
         }
         if (result == vk::Result::eSuccess) {
             break;
@@ -16680,6 +16684,11 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
     VK_LOG_DEBUG("ggml_backend_vk_graph_compute(" << cgraph->n_nodes << " nodes)");
     ggml_backend_vk_context * ctx = (ggml_backend_vk_context *)backend->context;
 
+    if (ctx->device->device_lost) {
+        GGML_LOG_ERROR("%s: device %s was lost, the backend has to be recreated\n", __func__, ctx->device->name.c_str());
+        return GGML_STATUS_FAILED;
+    }
+
     ctx->device->diag_cgraph = nullptr;
     ctx->device->diag_prev_start = -1;
     ctx->device->diag_prev_end = -1;
@@ -16776,7 +16785,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         std::clamp(ctx->last_total_flops / 40u, std::min<uint64_t>(100'000'000ULL, flops_cap), flops_cap);
 
     auto const submit_after = [&](int start, int end) {
-        if (ctx->device->serialize_submissions) {
+        if (ctx->device->serialize_submissions && !ctx->device->device_lost) {
             try {
                 auto res = ctx->device->device.waitForFences({ ctx->fence }, true, UINT64_MAX);
                 if (res != vk::Result::eSuccess) {
@@ -16788,7 +16797,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 GGML_LOG_ERROR("ggml_vulkan: device lost on %s waiting for submission (nodes %d to %d):\n",
                         ctx->device->name.c_str(), start, end);
                 ggml_vk_print_node_list(cgraph, start, end);
-                throw;
+                ctx->device->device_lost = true;
             }
             ctx->device->device.resetFences({ ctx->fence });
             ctx->submit_pending = false;
@@ -17195,7 +17204,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         ggml_vk_synchronize(ctx);
     }
 
-    return GGML_STATUS_SUCCESS;
+    return ctx->device->device_lost ? GGML_STATUS_FAILED : GGML_STATUS_SUCCESS;
 
     UNUSED(backend);
 }
@@ -18984,10 +18993,10 @@ void vk_queue_handle_synchronized::submit(vk::ArrayProxy<const vk::SubmitInfo> s
     try {
         queue.submit(submits, fence);
     } catch (vk::DeviceLostError &) {
-        if (auto dev = device.lock()) {
+        auto dev = device.lock();
+        if (dev && !dev->device_lost.exchange(true)) {
             ggml_vk_print_device_lost_info(dev);
         }
-        throw;
     }
 }
 
@@ -19000,10 +19009,10 @@ void vk_queue_handle_unsynchronized::submit(vk::ArrayProxy<const vk::SubmitInfo>
     try {
         queue.submit(submits, fence);
     } catch (vk::DeviceLostError &) {
-        if (auto dev = device.lock()) {
+        auto dev = device.lock();
+        if (dev && !dev->device_lost.exchange(true)) {
             ggml_vk_print_device_lost_info(dev);
         }
-        throw;
     }
 }
 

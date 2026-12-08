@@ -213,6 +213,9 @@ static bool is_pow2(uint32_t x) { return x > 1 && (x & (x-1)) == 0; }
 
 #define VK_CHECK(err, msg, dev)                                     \
     do {                                                            \
+        if ((dev)->device_lost) {                                   \
+            break;                                                  \
+        }                                                           \
         vk::Result err_;                                            \
         try {                                                       \
             err_ = (err);                                           \
@@ -220,7 +223,8 @@ static bool is_pow2(uint32_t x) { return x > 1 && (x & (x-1)) == 0; }
             ggml_vk_print_device_lost_info(dev);                    \
             GGML_LOG_ERROR("ggml_vulkan: %s at %s:%d\n",            \
                 #err, __FILE__, __LINE__);                          \
-            throw;                                                  \
+            (dev)->device_lost = true;                              \
+            break;                                                  \
         }                                                           \
         if (err_ != vk::Result::eSuccess) {                         \
             GGML_LOG_ERROR("ggml_vulkan: %s error %s at %s:%d\n",   \
@@ -857,6 +861,9 @@ struct vk_device_struct {
 
     bool device_fault {};
     PFN_vkGetDeviceFaultInfoEXT pfn_vkGetDeviceFaultInfoEXT {};
+
+    // sticky, the backend has to be recreated
+    std::atomic<bool> device_lost {false};
 
     bool serialize_submissions {};
 
