@@ -90,8 +90,8 @@ class McpOAuthFlow {
 	}
 
 	/**
-	 * Ask a server that connected without signing in whether it offers a sign-in anyway, once
-	 * per server and config: one that does shows it on its card.
+	 * Ask a server that connected without signing in whether it offers a sign-in anyway, until
+	 * it answers, once per server and config: one that does shows it on its card.
 	 */
 	async checkSignInOffer(serverId: string, config: MCPServerConfig): Promise<void> {
 		const key = JSON.stringify([serverId, config.url, config.useProxy, config.headers]);
@@ -100,10 +100,15 @@ class McpOAuthFlow {
 
 		this.offerChecks.add(key);
 
-		const issuer = await findMcpSignInOffer(serverId, config);
+		try {
+			const issuer = await findMcpSignInOffer(serverId, config);
 
-		if (issuer) this.signInOffers.set(serverId, issuer.host);
-		else this.signInOffers.delete(serverId);
+			if (issuer) this.signInOffers.set(serverId, issuer.host);
+			else this.signInOffers.delete(serverId);
+		} catch {
+			// the server gave no answer: ask again the next time
+			this.offerChecks.delete(key);
+		}
 	}
 
 	clearSignInRequired(serverId: string): void {
