@@ -933,6 +933,7 @@ static bool htp_kparams_solve_hmx_mm(
     kparams->vtcm_bias_size     = (int32_t) bias_size;
     kparams->vtcm_scale_size    = (int32_t) scale_size;
     kparams->kernel_type        = kernel_type;
+    kparams->vtcm_wtype         = (uint8_t) wtype;
     return true;
 }
 
@@ -961,8 +962,9 @@ static void htp_kparams_solve_hvx_mm(
     }
 
     const uint32_t n_hvx = htp_session_n_hvx(sess);
-    kparams->n_hmx     = 0;
-    kparams->n_hvx     = n_hvx;
+    kparams->n_hmx      = 0;
+    kparams->n_hvx      = n_hvx;
+    kparams->vtcm_wtype = (uint8_t) wtype;
 
     GGML_UNUSED(ne02);
     GGML_UNUSED(ne03);
@@ -1393,6 +1395,7 @@ static bool htp_kparams_solve_mmnx(
             kparams->vtcm_size         = L.total_bytes;
             kparams->n_prefetch        = best_n_prefetch;
             kparams->n_weights         = n_weights;
+            kparams->vtcm_wtype        = (uint8_t) wtype;
         } else {
             kparams->kernel_type = HTP_MM_KERNEL_UNSUPPORTED;
             return false;
@@ -6215,35 +6218,113 @@ static bool htp_kparams_solve_mm_node(
         const ggml_tensor * act           = tmp.inputs[n_w];
         const ggml_tensor * w_for_solve   = tmp.inputs[0];
         const ggml_tensor * dst_for_solve = tmp.outputs[0];
-        ggml_type           max_dst_type  = tmp.outputs[0]->type;
-        size_t              hmx_scale_sz  = 0;
-        size_t              hvx_scale_sz  = 0;
+        ggml_type           max_dst_type       = tmp.outputs[0]->type;
+        const bool          is_tiled           = ggml_hexagon_tensor_will_tile(tmp.inputs[0]);
+        const int           w0_eff_type        = is_tiled ? htp_mm_tiled_weight_type(tmp.inputs[0]->type) : (int) tmp.inputs[0]->type;
+        const auto          w0_hvx_act_fmt     = htp_mm_get_hvx_act_format(tmp.inputs[0]->type);
+        const size_t        w0_lut_bytes       = htp_mm_hmx_lut_bytes(tmp.inputs[0]->type);
+        bool                has_mixed_wtypes   = false;
+        bool                same_hvx_act_fmt   = true;
+        bool                same_lut_bytes     = true;
+        ggml_type           max_raw_wtype      = (ggml_type) w0_eff_type;
+        size_t              max_raw_bytes      = is_tiled ? htp_mm_tiled_raw_bytes_per_col_tile(tmp.inputs[0]->type, (uint32_t) act->ne[0])
+                                                          : ggml_row_size(tmp.inputs[0]->type, act->ne[0]);
+        size_t              max_nb1            = tmp.inputs[0]->nb[1];
+        int64_t             fwht_cols          = 0;
+        int64_t             no_fwht_cols       = 0;
+        size_t              hmx_scale_sz       = 0;
+        size_t              hvx_scale_sz       = 0;
         for (size_t i = 0; i < n_w; ++i) {
-            if (!htp_matmul_check_types(tmp.inputs[i], act, tmp.outputs[i])) {
+            const ggml_tensor * wi = tmp.inputs[i];
+            if (!htp_matmul_check_types(wi, act, tmp.outputs[i]) ||
+                ggml_hexagon_tensor_will_tile(wi) != is_tiled) {
                 return false;
             }
-            if (tmp.inputs[i]->ne[1] > w_for_solve->ne[1]) {
-                w_for_solve = tmp.inputs[i];
+            const int wi_eff_type = is_tiled ? htp_mm_tiled_weight_type(wi->type) : (int) wi->type;
+            if (wi_eff_type != w0_eff_type) {
+                has_mixed_wtypes = true;
+            }
+            if (htp_mm_get_hvx_act_format(wi->type) != w0_hvx_act_fmt) {
+                same_hvx_act_fmt = false;
+            }
+            if (htp_mm_hmx_lut_bytes(wi->type) != w0_lut_bytes) {
+                same_lut_bytes = false;
+            }
+            if (wi->ne[1] > w_for_solve->ne[1]) {
+                w_for_solve = wi;
+            }
+            const size_t raw_bytes = is_tiled ? htp_mm_tiled_raw_bytes_per_col_tile(wi->type, (uint32_t) act->ne[0])
+                                              : ggml_row_size(wi->type, act->ne[0]);
+            if (raw_bytes > max_raw_bytes) {
+                max_raw_bytes = raw_bytes;
+                max_raw_wtype = (ggml_type) wi_eff_type;
+            }
+            if (wi->nb[1] > max_nb1) {
+                max_nb1 = wi->nb[1];
+            }
+            if (htp_mm_use_fwht(wi->type, act)) {
+                fwht_cols += wi->ne[1];
+            } else {
+                no_fwht_cols += wi->ne[1];
             }
             if (ggml_type_size(tmp.outputs[i]->type) > ggml_type_size(max_dst_type)) {
                 max_dst_type = tmp.outputs[i]->type;
             }
             if ((scale_mask >> i) & 1u) {
                 const uint32_t sm = htp_mm_scale_mode_get(scale_mode, (uint32_t) i);
-                const size_t sb   = htp_mm_fused_scale_vtcm_bytes((uint32_t) tmp.inputs[i]->ne[1], (uint32_t) tmp.inputs[i]->ne[2], sm, true);
+                const size_t sb   = htp_mm_fused_scale_vtcm_bytes((uint32_t) wi->ne[1], (uint32_t) wi->ne[2], sm, true);
                 if (sb > hmx_scale_sz) {
                     hmx_scale_sz = sb;
                 }
-                hvx_scale_sz += htp_mm_fused_scale_vtcm_bytes((uint32_t) tmp.inputs[i]->ne[1], (uint32_t) tmp.inputs[i]->ne[2], sm, false);
+                hvx_scale_sz += htp_mm_fused_scale_vtcm_bytes((uint32_t) wi->ne[1], (uint32_t) wi->ne[2], sm, false);
             }
         }
+        if (has_mixed_wtypes && (is_id || !same_lut_bytes)) {
+            return false;
+        }
+        ggml_tensor w_solve = *w_for_solve;
+        w_solve.type        = max_raw_wtype;
+        w_solve.nb[0]       = ggml_type_size(max_raw_wtype);
+        w_solve.nb[1]       = is_tiled ? ggml_row_size(max_raw_wtype, w_solve.ne[0]) : max_nb1;
+        w_solve.nb[2]       = w_solve.nb[1] * w_solve.ne[1];
+        w_solve.nb[3]       = w_solve.nb[2] * w_solve.ne[2];
         ggml_tensor d_for_solve = *dst_for_solve;
         d_for_solve.type = max_dst_type;
         const bool solved = is_id
-            ? htp_kparams_solve_mmidnx(sess, w_for_solve, act, &d_for_solve, (int32_t) n_w, kp, hmx_scale_sz, hvx_scale_sz)
-            : htp_kparams_solve_mmnx(sess, w_for_solve, act, &d_for_solve, (int32_t) n_w, kp, hmx_scale_sz, hvx_scale_sz, has_norm);
+            ? htp_kparams_solve_mmidnx(sess, &w_solve, act, &d_for_solve, (int32_t) n_w, kp, hmx_scale_sz, hvx_scale_sz)
+            : htp_kparams_solve_mmnx(sess, &w_solve, act, &d_for_solve, (int32_t) n_w, kp, hmx_scale_sz, hvx_scale_sz, has_norm);
         if (!solved) {
             return false;
+        }
+        if (kp->n_hmx > 0 && !htp_mm_kernel_is_hmx_w8a8(kp->kernel_type)) {
+            for (size_t i = 0; i < n_w; ++i) {
+                if (ggml_needs_scale(tmp.inputs[i]->type) && !((scale_mask >> i) & 1u)) {
+                    return false;
+                }
+            }
+        }
+        if (has_mixed_wtypes) {
+            if (kp->n_hmx > 0) {
+                if (htp_mm_kernel_is_hmx_w8a8(kp->kernel_type)) {
+                    const int k = (int) act->ne[0];
+                    for (size_t i = 0; i < n_w; ++i) {
+                        const int      wi_eff = htp_mm_tiled_weight_type(tmp.inputs[i]->type);
+                        const uint32_t min_k  = htp_hmx_w8a8_min_k(wi_eff);
+                        if (!htp_is_hmx_w8a8_weight_type(wi_eff) || k < (int) min_k || (k % (int) min_k) != 0) {
+                            return false;
+                        }
+                    }
+                }
+            } else if (!same_hvx_act_fmt) {
+                return false;
+            }
+        }
+        if (!is_id && htp_mm_kernel_is_hmx_w8a8(kp->kernel_type)) {
+            if (fwht_cols > no_fwht_cols) {
+                kp->flags |= HTP_MM_FLAG_FWHT;
+            } else {
+                kp->flags &= ~HTP_MM_FLAG_FWHT;
+            }
         }
         kp->scale_mask = scale_mask;
         kp->scale_mode = scale_mode;
@@ -6252,7 +6333,7 @@ static bool htp_kparams_solve_mm_node(
             kp->norm_eps   = norm_eps;
         }
         return kp->n_hmx ? htp_mm_kernel_is_hmx_2d(kp->kernel_type)
-                         : (ggml_hexagon_tensor_is_tiled(tmp.inputs[0]) &&
+                         : (is_tiled &&
                             (kp->kernel_type == HTP_MM_KERNEL_HVX_QUANT_ROW || kp->kernel_type == HTP_MM_KERNEL_HVX_QUANT_BLOCK));
     }
 

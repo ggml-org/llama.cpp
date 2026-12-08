@@ -6,9 +6,11 @@ import {
 	SHORTCUT_SETTINGS
 } from './keyboard-shortcuts.constants';
 import { ROUTES } from './routes.constants';
+import { UI_DATA_ATTRS as LIB_UI_DATA_ATTRS } from '@ggml-org/llama-ui/constants';
 import Plus from '@lucide/svelte/icons/plus';
 import Search from '@lucide/svelte/icons/search';
 import Settings from '@lucide/svelte/icons/settings';
+import McpLogo from '#lib/components/app/mcp/McpLogo.svelte';
 import { SidebarAction, ToolSource } from '#lib/enums/index.ts';
 import type { DesktopIconStripItem } from '#lib/types/index.ts';
 
@@ -71,12 +73,12 @@ export const SYSTEM_MESSAGE_PLACEHOLDER = 'System message';
 
 /** Data attributes for app-level DOM contracts. */
 export const UI_DATA_ATTRS = {
+	...LIB_UI_DATA_ATTRS,
 	ACTIVE: 'data-active',
 	ACTIVE_TAB: 'data-active-tab',
 	/** On <html> while the main chat form is expanded (a full-screen sheet on a phone). */
 	CHAT_FORM_SHEET: 'data-chat-form-sheet',
 	CONVERSATION_ROW: 'data-conversation-row',
-	HIGHLIGHT_THEME_PREVIEW: 'data-highlight-theme-preview',
 	PICKER_INDEX: 'data-picker-index',
 	RESULT_INDEX: 'data-result-index',
 	THUMBNAIL_INDEX: 'data-thumbnail-index'
@@ -91,15 +93,11 @@ export const TOOL_GROUP_LABELS = {
 export const TOOL_SERVER_LABELS = {
 	[ToolSource.BROWSER]: 'Browser Tools',
 	[ToolSource.CUSTOM]: 'Custom Tools',
+	[ToolSource.MCP]: 'MCP Tools',
 	[ToolSource.SERVER]: 'Server Tools'
 } as const;
 
 export const TOOLTIP_DELAY_DURATION = 500;
-
-export const VIEWPORT_GUTTER = 8;
-export const MENU_OFFSET = 6;
-
-export const PROCESSING_INFO_TIMEOUT = 2000;
 
 /**
  * Statistics units labels
@@ -109,9 +107,6 @@ export const STATS_UNITS = {
 } as const;
 
 export const DEFAULT_MOBILE_BREAKPOINT = 768;
-
-/** Models listed per remote provider before the "+ X more" line; search covers the rest. */
-export const REMOTE_PROVIDER_MODEL_LIMIT = 12;
 
 /** Model rows mounted before the list scrolls; a local catalog can hold hundreds. */
 export const MODEL_ROW_WINDOW = 50;
@@ -169,7 +164,8 @@ export const MAX_HEIGHT_CODE_BLOCK = '22rem';
 
 /**
  * The sidebar's actions, all at its top: a new chat and a search, then the app around the chats -
- * the models and the settings, each waiting behind its own setting.
+ * the models, the MCP servers while Enable MCP is on, and the settings, each waiting behind its
+ * own setting.
  */
 export const SIDEBAR_ACTIONS_ITEMS: DesktopIconStripItem[] = [
 	{
@@ -185,6 +181,11 @@ export const SIDEBAR_ACTIONS_ITEMS: DesktopIconStripItem[] = [
 		icon: MODEL_ICON,
 		keys: SHORTCUT_MODELS,
 		tooltip: 'Models'
+	},
+	{
+		action: SidebarAction.MCP_SERVERS,
+		icon: McpLogo,
+		tooltip: 'MCP'
 	},
 	{
 		action: SidebarAction.SETTINGS,

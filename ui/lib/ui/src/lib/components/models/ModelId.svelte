@@ -11,6 +11,7 @@
 	import {
 		MODEL_BADGE_CLASS,
 		MODEL_NAME_WEIGHT_CLASS,
+		MODEL_QUANT_BADGE_CLASS,
 		MODEL_TAG_BADGE_CLASS,
 		MODEL_VARIANT_BADGE_CLASS
 	} from '../../models/constants';
@@ -34,6 +35,8 @@
 		draftKinds?: string[];
 		/** Draft sidecars the model comes with, badged with their own quant. */
 		draftSidecars?: ModelDraftSidecarBadge[];
+		/** Write each draft badge's quant into it, the way a row wearing drafts lists them. */
+		showDraftQuant?: boolean;
 		/**
 		 * Names the model is served under. One alias replaces the name, which moves to a badge; more than one are
 		 * badged after the name, two at most and then `+x more`.
@@ -73,6 +76,7 @@
 		contextLength,
 		draftKinds = [],
 		draftSidecars = [],
+		showDraftQuant = false,
 		hideCapabilities = false,
 		hideModalities = false,
 		hideName = false,
@@ -148,7 +152,7 @@
 			{/if}
 
 			{#if quantization}
-				<span class={MODEL_BADGE_CLASS}>{quantization}</span>
+				<span class={MODEL_QUANT_BADGE_CLASS}>{quantization}</span>
 			{/if}
 
 			{#each uniqueDraftKinds as kind (kind)}
@@ -157,7 +161,7 @@
 				</span>
 			{/each}
 
-			<ModelDraftSidecars {draftSidecars} />
+			<ModelDraftSidecars {draftSidecars} showQuant={showDraftQuant} />
 
 			{#if primaryAlias}
 				{#if primaryAlias !== name}

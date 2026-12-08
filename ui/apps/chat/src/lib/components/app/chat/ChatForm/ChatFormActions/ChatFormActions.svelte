@@ -23,7 +23,6 @@
 		contextStatsStore,
 		conversationsStore,
 		deviceStore,
-		settingsStore,
 		toolsStore
 	} from '#lib/stores/index.ts';
 	import { abbreviateWorkingDir } from '#lib/utils/index.ts';
@@ -94,8 +93,6 @@
 		workingDirectory = null
 	}: Props = $props();
 
-	let currentConfig = $derived(settingsStore.config);
-
 	const formModel = useChatFormModel();
 
 	let hasAudioModality = $derived(formModel.hasAudioModality);
@@ -111,16 +108,15 @@
 		return '';
 	});
 
-	// the microphone sits beside the send or stop button: on an empty message when the setting
-	// asks for it (disabled, saying why, when no model can take a recording), and while a reply
-	// streams or the message has text or a recording, so more can be said without clearing it
+	// the microphone sits beside the send or stop button: on an empty message whenever the
+	// server has a model that hears, and while a reply streams or the message has text or a
+	// recording, disabled with its reason when no model can take a recording, so more can be
+	// said without clearing it
 	let showStop = $derived(isLoading && !canSend);
 	let showRecord = $derived.by(() => {
 		if (!voice?.show) return false;
 
-		if (showStop || canSend) return !voice.unavailableReason;
-
-		return currentConfig.autoMicOnEmpty;
+		return showStop || canSend ? !voice.unavailableReason : true;
 	});
 
 	let selectorModelRef: ModelsSelector | undefined = $state(undefined);

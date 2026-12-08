@@ -6,6 +6,7 @@
  * controls and the chat tab bar reacts to).
  */
 import {
+	AGENTIC_ENABLED,
 	ROUTES,
 	SETTINGS_KEYS,
 	SIDEBAR_COLLAPSED_SECTIONS_LOCALSTORAGE_KEY,
@@ -206,6 +207,10 @@ class UiStore {
 	/** Whether a sidebar action shows: Models waits behind its setting. */
 	isSidebarActionShown(action: SidebarAction | undefined): boolean {
 		if (action === SidebarAction.MANAGE_MODELS) return this.isModelsManagerShown;
+
+		// the MCP servers wait behind Enable MCP, on a server that runs agents
+		if (action === SidebarAction.MCP_SERVERS)
+			return AGENTIC_ENABLED && Boolean(settingsStore.config[SETTINGS_KEYS.ENABLE_MCP]);
 
 		return true;
 	}

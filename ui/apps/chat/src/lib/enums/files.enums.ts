@@ -162,23 +162,11 @@ export enum FileExtensionText {
 	ZIP = '.zip'
 }
 
-// MIME type prefixes and includes for content detection
+// MIME type prefixes for content detection
 export enum MimeTypePrefix {
 	AUDIO = 'audio/',
 	IMAGE = 'image/',
 	TEXT = 'text'
-}
-
-export enum MimeTypeIncludes {
-	JAVASCRIPT = 'javascript',
-	JSON = 'json',
-	TYPESCRIPT = 'typescript'
-}
-
-// URI patterns for content detection
-export enum UriPattern {
-	DATABASE_KEYWORD = 'database',
-	DATABASE_SCHEME = 'db://'
 }
 
 // MIME type enums
