@@ -97,11 +97,17 @@ export class ConversationPreferences {
 	/** Global (non-conversation-specific) reasoning effort default */
 	pendingReasoningEffort = $state<ReasoningEffort>(loadReasoningEffortDefault());
 
+	/** Tool changes waiting for the user to accept a full re-prefill, applied in order. */
+	pendingToolChanges = $state<Array<() => Promise<void>>>([]);
+
+	// Tool Policy
+
+	// accepted for this conversation until its next message
+	private toolChangeAccepted: { conversationId: string; messageCount: number } | null = null;
+
 	private get _disabledToolCategories(): Set<ToolSource> {
 		return buildDisabledToolCategories(this.host.activeConversation);
 	}
-
-	// Tool Policy
 
 	// getters, not $derived fields: lazy evaluation keeps them off the class
 	// field initialization order (host is assigned by the constructor), and
@@ -118,29 +124,8 @@ export class ConversationPreferences {
 		);
 	}
 
-	constructor(private host: ConversationsPreferencesHost) {}
-
-	/** Tool changes waiting for the user to accept a full re-prefill, applied in order. */
-	pendingToolChanges = $state<Array<() => Promise<void>>>([]);
-
-	// accepted for this conversation until its next message
-	private toolChangeAccepted: { conversationId: string; messageCount: number } | null = null;
-
-	/**
-	 * Tools go at the start of the context: once the model has answered, changing them makes the
-	 * next message process the whole conversation again, so the change waits for the user's yes.
-	 */
-	private async guardToolChange(apply: () => Promise<void>): Promise<void> {
-		const conv = this.host.activeConversation;
-		const messages = this.host.activeMessages;
-		const accepted =
-			this.toolChangeAccepted?.conversationId === conv?.id &&
-			this.toolChangeAccepted?.messageCount === messages.length;
-		const hasStarted = messages.some((message) => message.role === MessageRole.ASSISTANT);
-
-		if (!conv || !hasStarted || accepted) return apply();
-
-		this.pendingToolChanges = [...this.pendingToolChanges, apply];
+	cancelToolChanges(): void {
+		this.pendingToolChanges = [];
 	}
 
 	async confirmToolChanges(): Promise<void> {
@@ -158,9 +143,7 @@ export class ConversationPreferences {
 		for (const apply of changes) await apply();
 	}
 
-	cancelToolChanges(): void {
-		this.pendingToolChanges = [];
-	}
+	constructor(private host: ConversationsPreferencesHost) {}
 
 	/** Effective disabled tool categories for the current context, captured at flow start. */
 	getDisabledToolCategories(): ToolSource[] {
@@ -259,8 +242,6 @@ export class ConversationPreferences {
 		this.pendingCwd = null;
 	}
 
-	// Working Directory
-
 	/**
 	 * Sets the working directory for the active conversation. Pass `null` or
 	 * an empty string to clear it, which restores the picker's empty state.
@@ -294,7 +275,7 @@ export class ConversationPreferences {
 		this.pendingCwd = null;
 	}
 
-	// Reasoning Effort
+	// Working Directory
 
 	/**
 	 * Sets the reasoning effort for the active conversation.
@@ -318,25 +299,10 @@ export class ConversationPreferences {
 		});
 	}
 
+	// Reasoning Effort
+
 	async toggleCategory(source: ToolSource): Promise<void> {
 		await this.guardToolChange(() => this.applyToggleCategory(source));
-	}
-
-	private async applyToggleCategory(source: ToolSource): Promise<void> {
-		const conv: DatabaseConversation | null = this.host.activeConversation;
-
-		if (!conv) {
-			toolsStore.toggleCategory(source);
-
-			return;
-		}
-
-		const next = buildDisabledToolCategories(conv);
-
-		if (next.has(source)) next.delete(source);
-		else next.add(source);
-
-		await this.persistDisabledToolCategories(next);
 	}
 
 	async toggleGroup(group: ToolGroup): Promise<void> {
@@ -356,6 +322,23 @@ export class ConversationPreferences {
 		await this.guardToolChange(() => this.applyToggleTool(key));
 	}
 
+	private async applyToggleCategory(source: ToolSource): Promise<void> {
+		const conv: DatabaseConversation | null = this.host.activeConversation;
+
+		if (!conv) {
+			toolsStore.toggleCategory(source);
+
+			return;
+		}
+
+		const next = buildDisabledToolCategories(conv);
+
+		if (next.has(source)) next.delete(source);
+		else next.add(source);
+
+		await this.persistDisabledToolCategories(next);
+	}
+
 	private async applyToggleTool(key: string): Promise<void> {
 		const conv: DatabaseConversation | null = this.host.activeConversation;
 
@@ -371,6 +354,23 @@ export class ConversationPreferences {
 		else next.add(key);
 
 		await this.persistDisabledTools(next);
+	}
+
+	/**
+	 * Tools go at the start of the context: once the model has answered, changing them makes the
+	 * next message process the whole conversation again, so the change waits for the user's yes.
+	 */
+	private async guardToolChange(apply: () => Promise<void>): Promise<void> {
+		const conv = this.host.activeConversation;
+		const messages = this.host.activeMessages;
+		const accepted =
+			this.toolChangeAccepted?.conversationId === conv?.id &&
+			this.toolChangeAccepted?.messageCount === messages.length;
+		const hasStarted = messages.some((message) => message.role === MessageRole.ASSISTANT);
+
+		if (!conv || !hasStarted || accepted) return apply();
+
+		this.pendingToolChanges = [...this.pendingToolChanges, apply];
 	}
 
 	private async persistDisabledToolCategories(disabled: Set<ToolSource>): Promise<void> {

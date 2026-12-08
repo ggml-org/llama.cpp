@@ -74,10 +74,10 @@ import type {
 	AgenticFlowParams,
 	AgenticFlowResult,
 	AgenticSession,
+	OpenAIToolDefinition,
 	SettingsConfigType,
 	ToolExecutionResult
 } from '#lib/types/index.ts';
-import type { OpenAIToolDefinition } from '#lib/types/mcp.js';
 import { createAsyncQueue } from '#lib/utils/async-queue.ts';
 import {
 	executeBrowserInfoTool,

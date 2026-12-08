@@ -366,14 +366,9 @@ describe('MCPService stateless connection', () => {
 			requests.filter((request) => request.rpcMethod === 'subscriptions/listen').length;
 		const onToolsChanged = vi.fn();
 		const warn = vi.spyOn(console, 'warn');
-		const connection = await MCPService.connect(
-			'test-server',
-			HTTP_CONFIG,
-			undefined,
-			undefined,
-			undefined,
-			{ tools: { onChanged: onToolsChanged } }
-		);
+		const connection = await MCPService.connect('test-server', HTTP_CONFIG, {
+			listChangedHandlers: { tools: { onChanged: onToolsChanged } }
+		});
 
 		expect(listens()).toBe(1);
 

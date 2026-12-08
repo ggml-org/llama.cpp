@@ -126,7 +126,7 @@ describe('attachments no renderer claims', () => {
 	});
 
 	it('keep their name and text as display items', () => {
-		const [resource, prompt] = displayItems([MCP_PROMPT, MCP_RESOURCE]);
+		const [prompt, resource] = displayItems([MCP_PROMPT, MCP_RESOURCE]);
 
 		expect(prompt).toMatchObject({ name: 'code_review', textContent: 'Review this file.' });
 		expect(resource).toMatchObject({ name: 'README.md', textContent: '# llama.cpp' });

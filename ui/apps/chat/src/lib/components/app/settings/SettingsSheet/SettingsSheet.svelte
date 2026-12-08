@@ -53,7 +53,8 @@
 		deviceStore,
 		modelsStore,
 		serverStore,
-		settingsStore
+		settingsStore,
+		toolsStore
 	} from '#lib/stores/index.ts';
 	import { settingsReverts } from '#lib/stores/settings-reverts.svelte.ts';
 	import type { SettingsSection, SettingsTarget } from '#lib/types/index.ts';

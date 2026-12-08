@@ -10,6 +10,7 @@
  * BroadcastChannel to every tab of the app.
  */
 
+import type { MCPServerConfig } from '@ggml-org/llama-mcp';
 import {
 	findMcpSignInOffer,
 	MCP_OAUTH_CALLBACK_PARAM,
@@ -22,7 +23,6 @@ import {
 	revokeMcpOAuthTokens,
 	watchSignInRequired
 } from '#lib/extensions/mcp/client.ts';
-import type { MCPServerConfig } from '@ggml-org/llama-mcp';
 import { createSubscriber, SvelteMap, SvelteSet } from 'svelte/reactivity';
 
 const CHANNEL_NAME = 'llama-mcp-oauth';
@@ -79,9 +79,9 @@ class McpOAuthFlow {
 	private readonly manualClientRequired = new SvelteSet<string>();
 	/** Servers asked whether they offer a sign-in, by id and config, so each is asked once. */
 	private readonly offerChecks = new Set<string>();
+	private readonly signingIn = new SvelteSet<string>();
 	/** The host of the authorization server a server that works without signing in offers. */
 	private readonly signInOffers = new SvelteMap<string, string>();
-	private readonly signingIn = new SvelteSet<string>();
 	private readonly signInRequired = new SvelteSet<string>();
 
 	/** Stop waiting for a sign-in the user gave up on, e.g. by closing the popup. */
@@ -219,14 +219,14 @@ class McpOAuthFlow {
 		return this.manualClientRequired.has(serverId);
 	}
 
-	/** The host a server that works without signing in offers a sign-in with, if it does. */
-	offeredSignIn(serverId: string): string | null {
-		return this.signInOffers.get(serverId) ?? null;
-	}
-
 	/** Whether the server's last connection stopped at a sign-in. */
 	needsSignIn(serverId: string): boolean {
 		return this.signInRequired.has(serverId);
+	}
+
+	/** The host a server that works without signing in offers a sign-in with, if it does. */
+	offeredSignIn(serverId: string): string | null {
+		return this.signInOffers.get(serverId) ?? null;
 	}
 
 	/**

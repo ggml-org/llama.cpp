@@ -215,6 +215,7 @@ class MCPStore implements McpHealthHost {
 		// Flag set by the phase callback when a DISCONNECTED event fires while
 		// reconnectingServers still holds this server (see JSDoc above).
 		let needsReconnect = false;
+
 		// the server was removed or the store shut down while this waited
 		const abandoned = () => this.serverConfigs.get(serverName) !== serverConfig;
 
@@ -270,6 +271,39 @@ class MCPStore implements McpHealthHost {
 				this.autoReconnect(serverName);
 			}
 		}
+	}
+
+	/**
+	 * Builds server configuration from a settings entry; the client picks the transport from the URL.
+	 */
+	buildServerConfig(
+		entry: Pick<MCPServerSettingsEntry, 'headers' | 'url' | 'useProxy'>,
+		connectionTimeoutMs = DEFAULT_MCP_CONFIG.connectionTimeoutMs
+	): MCPServerConfig | undefined {
+		if (!entry?.url) {
+			return undefined;
+		}
+
+		let headers: Record<string, string> | undefined;
+
+		if (entry.headers) {
+			try {
+				const parsed = JSON.parse(entry.headers);
+
+				if (typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed))
+					headers = parsed as Record<string, string>;
+			} catch {
+				console.warn('[MCP] Failed to parse custom headers JSON:', entry.headers);
+			}
+		}
+
+		return {
+			handshakeTimeoutMs: connectionTimeoutMs,
+			headers,
+			requestTimeoutMs: this.getRequestTimeoutMs(),
+			url: entry.url,
+			useProxy: entry.useProxy
+		};
 	}
 
 	clearError(): void {
@@ -438,7 +472,6 @@ class MCPStore implements McpHealthHost {
 			mcpResourceStore.setLoading(false);
 		}
 	}
-
 	/**
 	 * Fetch resources from a specific server.
 	 * Updates mcpResourceStore with the results.
@@ -477,6 +510,7 @@ class MCPStore implements McpHealthHost {
 			console.error(`[MCPStore][${serverName}] Failed to fetch resources:`, error);
 		}
 	}
+
 	/**
 	 * Resolve which configured MCP server owns a given tool name. Looks at
 	 * active connections first (fast path), then falls back to per-server
@@ -1136,39 +1170,6 @@ class MCPStore implements McpHealthHost {
 		}
 
 		return { requestTimeoutMs: this.getRequestTimeoutMs(), servers };
-	}
-
-	/**
-	 * Builds server configuration from a settings entry; the client picks the transport from the URL.
-	 */
-	buildServerConfig(
-		entry: Pick<MCPServerSettingsEntry, 'headers' | 'url' | 'useProxy'>,
-		connectionTimeoutMs = DEFAULT_MCP_CONFIG.connectionTimeoutMs
-	): MCPServerConfig | undefined {
-		if (!entry?.url) {
-			return undefined;
-		}
-
-		let headers: Record<string, string> | undefined;
-
-		if (entry.headers) {
-			try {
-				const parsed = JSON.parse(entry.headers);
-
-				if (typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed))
-					headers = parsed as Record<string, string>;
-			} catch {
-				console.warn('[MCP] Failed to parse custom headers JSON:', entry.headers);
-			}
-		}
-
-		return {
-			handshakeTimeoutMs: connectionTimeoutMs,
-			headers,
-			requestTimeoutMs: this.getRequestTimeoutMs(),
-			url: entry.url,
-			useProxy: entry.useProxy
-		};
 	}
 
 	/**

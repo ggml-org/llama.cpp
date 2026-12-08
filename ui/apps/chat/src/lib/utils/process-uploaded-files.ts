@@ -1,8 +1,8 @@
 import { isServerDecodableAudio } from './audio-format';
 import { convertToWav, createAudioFile } from './audio-recording';
 import { heicFileToJpegDataUrl, isHeicMimeType } from './heic-to-jpeg';
-import { convertPdfToText } from './pdf-processing';
 import { imageBase64UrlToPngDataUrl, isSvgMimeType, isWebpMimeType } from './image-to-png';
+import { convertPdfToText } from './pdf-processing';
 import { SETTINGS_KEYS } from '#lib/constants/index.ts';
 import { FileExtensionAudio, FileTypeCategory, MimeTypeAudio } from '#lib/enums/index.ts';
 import { modelsStore } from '#lib/stores/models/index.svelte.ts';

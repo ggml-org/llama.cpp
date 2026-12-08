@@ -22,11 +22,17 @@ interface Contribution {
 
 class ExtensionRegistry {
 	private _contributions = $state.raw<Contribution[]>([]);
+	private _settled: Promise<void> = Promise.resolve();
 	// bookkeeping, deliberately not reactive
 	private activeIds: string[] = [];
+	// eslint-disable-next-line svelte/prefer-svelte-reactivity
 	private disposers = new Map<string, ExtensionDispose>();
 	private manifests: ExtensionManifest[] = [];
-	private _settled: Promise<void> = Promise.resolve();
+
+	/** Resolves once the startup activation has settled; at once when none was started. */
+	get settled(): Promise<void> {
+		return this._settled;
+	}
 
 	/**
 	 * Load an extension's code and add what it contributes, all at once: one
@@ -46,7 +52,6 @@ class ExtensionRegistry {
 
 		try {
 			const module = await manifest.load();
-
 			const dispose = await module.default.activate(ctx);
 
 			if (dispose) this.disposers.set(id, dispose);
@@ -65,11 +70,6 @@ class ExtensionRegistry {
 
 		this._settled = Promise.all(activations).then(() => undefined);
 
-		return this._settled;
-	}
-
-	/** Resolves once the startup activation has settled; at once when none was started. */
-	get settled(): Promise<void> {
 		return this._settled;
 	}
 

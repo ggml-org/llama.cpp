@@ -281,7 +281,8 @@ describe('MCP OAuth sign-in', () => {
 		await signIn(fixture);
 		await mcpOAuthFlow.signOut({ id: SERVER_ID, url: MCP_URL });
 
-		expect(fixture.revoked).toHaveLength(1);
+		// the access token and the refresh token
+		expect(fixture.revoked).toHaveLength(2);
 		expect(fixture.requests.find((r) => r.url === `${ISSUER}/revoke`)?.body).toContain(
 			'client_id=client-1'
 		);

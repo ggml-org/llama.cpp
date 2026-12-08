@@ -1,6 +1,6 @@
 <script lang="ts">
-	import { McpLogo } from '#lib/components/app/misc/index.ts';
 	import * as Tooltip from '@ggml-org/llama-ui/ui/tooltip';
+	import { McpLogo } from '#lib/components/app/misc/index.ts';
 	import { ICON_CLASS_DEFAULT } from '#lib/constants/index.ts';
 	import { ToolSource } from '#lib/enums/index.ts';
 	import { MAX_DISPLAYED_MCP_AVATARS } from '#lib/extensions/mcp/constants/index.ts';
