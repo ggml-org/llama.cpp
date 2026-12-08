@@ -2,6 +2,7 @@
 #include "matmul-hmx-w8a8.h"
 #include "matmul-hmx-f16.h"
 #include "matmul-hvx.h"
+#include "hvx-glu.h"
 
 // --- Shared LUTs ---
 
@@ -188,30 +189,6 @@ __attribute__((noinline)) void hvx_rms_norm_mul_rows_f16(
 
 // --- Shared HMX GLU Store & Dispatch Helpers ---
 
-static inline HVX_Vector hmx_glu_geglu_arg_f16(HVX_Vector x) {
-    // 0.5 * x * (1 + tanh(inner)) = x * sigmoid(2 * inner)
-    const HVX_Vector v_c0 = hvx_vec_splat_f16(2.0f * 0.7978845608028654f * 0.044715f);
-    const HVX_Vector v_c1 = hvx_vec_splat_f16(2.0f * 0.7978845608028654f);
-    const HVX_Vector x2   = hvx_vec_mul_f16_f16(x, x);
-    const HVX_Vector poly = hvx_vec_add_f16_f16(hvx_vec_mul_f16_f16(x2, v_c0), v_c1);
-    return hvx_vec_mul_f16_f16(x, poly);
-}
-
-static inline HVX_Vector hmx_glu_geglu_arg_f32(HVX_Vector x) {
-    const HVX_Vector v_c0 = hvx_vec_splat_f32(2.0f * 0.7978845608028654f * 0.044715f);
-    const HVX_Vector v_c1 = hvx_vec_splat_f32(2.0f * 0.7978845608028654f);
-    const HVX_Vector x2   = hvx_vec_mul_f32_f32(x, x);
-    const HVX_Vector poly = hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32(x2, v_c0), v_c1);
-    return hvx_vec_mul_f32_f32(x, poly);
-}
-
-#define HMX_GLU_ARG_SWIGLU_F16(x)       (x)
-#define HMX_GLU_ARG_SWIGLU_F32(x)       (x)
-#define HMX_GLU_ARG_GEGLU_F16(x)        hmx_glu_geglu_arg_f16(x)
-#define HMX_GLU_ARG_GEGLU_F32(x)        hmx_glu_geglu_arg_f32(x)
-#define HMX_GLU_ARG_GEGLU_QUICK_F16(x)  hvx_vec_mul_f16_f16((x), hvx_vec_splat_f16(1.702f))
-#define HMX_GLU_ARG_GEGLU_QUICK_F32(x)  hvx_vec_mul_f32_f32((x), hvx_vec_splat_f32(1.702f))
-
 // Sigmoid-based GLU stores: out = g * sigmoid(ARG(g)) * u (vtcm_res_out is always 128B aligned).
 #define DEFINE_HMX_SIG_GLU_STORE(NAME, ARG_F16, ARG_F32)                                                         \
 static __attribute__((noinline)) void hmx_glu_##NAME##_store_tail_f16(                                           \
@@ -279,9 +256,9 @@ static __attribute__((noinline)) void hmx_glu_##NAME##_store_quad_f32(          
     hmx_glu_##NAME##_store_tail_f32(dst, dst_stride, g_q, u_q, (valid_rows << 16) | 128u);                       \
 }
 
-DEFINE_HMX_SIG_GLU_STORE(swiglu,      HMX_GLU_ARG_SWIGLU_F16,      HMX_GLU_ARG_SWIGLU_F32)
-DEFINE_HMX_SIG_GLU_STORE(geglu,       HMX_GLU_ARG_GEGLU_F16,       HMX_GLU_ARG_GEGLU_F32)
-DEFINE_HMX_SIG_GLU_STORE(geglu_quick, HMX_GLU_ARG_GEGLU_QUICK_F16, HMX_GLU_ARG_GEGLU_QUICK_F32)
+DEFINE_HMX_SIG_GLU_STORE(swiglu,      HVX_GLU_ARG_SWIGLU_F16,      HVX_GLU_ARG_SWIGLU_F32)
+DEFINE_HMX_SIG_GLU_STORE(geglu,       HVX_GLU_ARG_GEGLU_F16,       HVX_GLU_ARG_GEGLU_F32)
+DEFINE_HMX_SIG_GLU_STORE(geglu_quick, HVX_GLU_ARG_GEGLU_QUICK_F16, HVX_GLU_ARG_GEGLU_QUICK_F32)
 
 static __attribute__((noinline)) void hmx_glu_sig_apply_strip_f16(
         void * restrict dst_ptr,
@@ -335,8 +312,8 @@ static __attribute__((noinline)) void hmx_glu_##NAME##_store_strip_f16(         
     hmx_glu_sig_apply_strip_f16(dst_ptr, dst_stride, scratch, g_f16, u_f16, n_rows);                \
 }
 
-DEFINE_HMX_SIG_GLU_STRIP_F16(geglu,       HMX_GLU_ARG_GEGLU_F16)
-DEFINE_HMX_SIG_GLU_STRIP_F16(geglu_quick, HMX_GLU_ARG_GEGLU_QUICK_F16)
+DEFINE_HMX_SIG_GLU_STRIP_F16(geglu,       HVX_GLU_ARG_GEGLU_F16)
+DEFINE_HMX_SIG_GLU_STRIP_F16(geglu_quick, HVX_GLU_ARG_GEGLU_QUICK_F16)
 
 static __attribute__((noinline)) void hmx_glu_reglu_store_tail_f16(
         void * restrict dst_ptr,

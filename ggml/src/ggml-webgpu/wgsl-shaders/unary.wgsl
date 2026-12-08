@@ -81,6 +81,21 @@ fn log1p(x: f32) -> f32 {
     return select(r, x, abs(x) < 2.5e-38f);
 }
 
+// exp(x) - 1, accurate as x -> 0
+fn expm1(x: f32) -> f32 {
+    var p = 1.0f / 40320.0f;
+    p = p * x + 1.0f / 5040.0f;
+    p = p * x + 1.0f / 720.0f;
+    p = p * x + 1.0f / 120.0f;
+    p = p * x + 1.0f / 24.0f;
+    p = p * x + 1.0f / 6.0f;
+    p = p * x + 1.0f / 2.0f;
+    p = p * x + 1.0f;
+    let s = x * p;
+    let e = exp(x) - 1.0f;
+    return select(e, s, abs(x) <= 0.5f);
+}
+
 @compute @workgroup_size(WG_SIZE)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>,
     @builtin(num_workgroups)       num_wg:  vec3<u32>) {
@@ -126,7 +141,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>,
     let res = select(0.0, src[params.offset_src + src_idx], src[params.offset_src + src_idx] > 0.0);
 #endif
 #ifdef ELU
-    let res = select(exp(src[params.offset_src + src_idx]) - 1.0, src[params.offset_src + src_idx], src[params.offset_src + src_idx] > 0.0);
+    let src_f32 = f32(src[params.offset_src + src_idx]);
+    let res = TYPE(select(expm1(src_f32), src_f32, src_f32 > 0.0));
 #endif
 #ifdef HARDSIGMOID
     let res = min(1.0, max(0.0, (src[params.offset_src + src_idx] + 3.0) / 6.0));
@@ -166,7 +182,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>,
     let val = f32(src[params.offset_src + src_idx]);
     let res =
         TYPE(select(
-            ((exp(min(val, params.eps)) - 1.0) - val) * params.alpha_n + params.beta * val,
+            (expm1(min(val, params.eps)) - val) * params.alpha_n + params.beta * val,
             params.alpha_p * val * val + params.beta * val,
             val > 0.0));
 #endif
@@ -176,7 +192,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>,
 #endif
 #ifdef EXPM1
     let src_f32 = f32(src[params.offset_src + src_idx]);
-    let res = TYPE(exp(src_f32) - 1.0);
+    let res = TYPE(expm1(src_f32));
 #endif
 #ifdef FLOOR
     let res = floor(src[params.offset_src + src_idx]);

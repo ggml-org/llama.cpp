@@ -342,7 +342,7 @@ server_tokens process_mtmd_prompt(
                                           bool is_placeholder = false);
 
 // same as process_mtmd_prompt(), but takes the prompt of the chat session
-// only the session's media markers in COMMON_CHAT_MARK_MEDIA parts are replaced by files
+// only the session's media marker is replaced by files, other markers are normal text
 server_tokens process_mtmd_chat_prompt(
         mtmd_context * mctx,
         const common_chat_session & session,

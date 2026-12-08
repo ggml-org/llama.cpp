@@ -220,6 +220,9 @@ static inline HVX_VectorPair hvx_vec_f16_to_f32(HVX_Vector v) {
     HVX_VectorPair p = Q6_Wsf_vmpy_VhfVhf(Q6_Vh_vshuff_Vh(v), one);
     return Q6_W_vcombine_VV(Q6_V_hi_W(p), Q6_V_lo_W(p));
 }
+static inline HVX_VectorPair hvx_vec_f16_to_f32_ieee(HVX_Vector v) {
+    return hvx_vec_f16_to_f32(v);
+}
 #else
 static inline HVX_VectorPair hvx_vec_f16_to_f32_shuff(HVX_Vector v) {
     const HVX_Vector one = hvx_vec_splat_f16(1.0);
@@ -230,6 +233,23 @@ static inline HVX_VectorPair hvx_vec_f16_to_f32(HVX_Vector v) {
     const HVX_Vector one = hvx_vec_splat_f16(1.0);
     HVX_VectorPair p = Q6_Wqf32_vmpy_VhfVhf(Q6_Vh_vshuff_Vh(v), one);
     return Q6_W_vcombine_VV(Q6_Vsf_equals_Vqf32(Q6_V_hi_W(p)), Q6_Vsf_equals_Vqf32(Q6_V_lo_W(p)));
+}
+// Preserve IEEE +-inf on pre-v79 where QF32 turns inf into NaN
+static inline HVX_VectorPair hvx_vec_f16_to_f32_ieee(HVX_Vector v) {
+    const HVX_VectorPair p      = hvx_vec_f16_to_f32(v);
+    const HVX_VectorPair raw    = Q6_Ww_vunpack_Vh(v);
+    const HVX_Vector     r_lo   = Q6_V_lo_W(raw);
+    const HVX_Vector     r_hi   = Q6_V_hi_W(raw);
+    const HVX_Vector     v_abs  = Q6_V_vsplat_R(0x00007fff);
+    const HVX_Vector     v_infh = Q6_V_vsplat_R(0x00007c00);
+    const HVX_Vector     v_sign = Q6_V_vsplat_R((int32_t) 0x80000000u);
+    const HVX_Vector     v_inff = Q6_V_vsplat_R(0x7f800000);
+
+    const HVX_VectorPred q_lo = Q6_Q_vcmp_eq_VwVw(Q6_V_vand_VV(r_lo, v_abs), v_infh);
+    const HVX_VectorPred q_hi = Q6_Q_vcmp_eq_VwVw(Q6_V_vand_VV(r_hi, v_abs), v_infh);
+    const HVX_Vector     lo   = Q6_V_vmux_QVV(q_lo, Q6_V_vor_VV(Q6_V_vand_VV(r_lo, v_sign), v_inff), Q6_V_lo_W(p));
+    const HVX_Vector     hi   = Q6_V_vmux_QVV(q_hi, Q6_V_vor_VV(Q6_V_vand_VV(r_hi, v_sign), v_inff), Q6_V_hi_W(p));
+    return Q6_W_vcombine_VV(hi, lo);
 }
 #endif
 

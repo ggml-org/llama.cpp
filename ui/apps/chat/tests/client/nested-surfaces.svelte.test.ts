@@ -3,10 +3,11 @@
 // actually renders: a row's corners are concentric with the sidebar's, its radius being the
 // sidebar's less the padding between their edges - so the rows read as the panel turned under.
 import '../../src/app.css';
+import { activateMcp } from '../helpers/mcp';
 import SidebarNavigationActions from '#lib/components/app/navigation/SidebarNavigation/SidebarNavigationActions.svelte';
 import { SETTINGS_KEYS, SIDEBAR_ACTIONS_ITEMS } from '#lib/constants/index.ts';
 import { settingsStore } from '#lib/stores/index.ts';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { page } from 'vitest/browser';
 import { render } from 'vitest-browser-svelte';
 
@@ -41,6 +42,9 @@ async function renderActions() {
 }
 
 describe('nested surfaces', () => {
+	// the MCP row shows while MCP's tools are offered, so every action row is measured
+	beforeAll(activateMcp);
+
 	beforeEach(async () => {
 		await page.viewport(1280, 900);
 

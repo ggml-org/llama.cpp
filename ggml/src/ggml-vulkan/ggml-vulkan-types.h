@@ -197,7 +197,11 @@ static bool is_pow2(uint32_t x) { return x > 1 && (x & (x-1)) == 0; }
 
 #define VK_VENDOR_ID_APPLE 0x106b
 
+#define VK_VENDOR_ID_ARM 0x13b5
+
 #define VK_VENDOR_ID_INTEL 0x8086
+
+#define VK_VENDOR_ID_IMAGINATION 0x1010
 
 #define VK_VENDOR_ID_NVIDIA 0x10de
 
@@ -298,6 +302,7 @@ struct vk_matmul_pipeline_key {
 struct vk_matmul_pipeline_pair {
     vk_pipeline unaligned;
     vk_pipeline aligned;
+    vk_pipeline aligned_k_tail;
     uint32_t align;
     uint32_t narrow_n_max = 0;
 };

@@ -190,6 +190,7 @@ struct htp_mm_kernel_params {
 
     // Fused RMS_NORM_MUL -> HMX activation prep
     float    norm_eps;           // RMSNorm epsilon
+    uint8_t  vtcm_wtype;         // Worst-case weight type used for VTCM sizing (enum htp_data_type)
 };
 
 #if defined(__cplusplus)
@@ -296,6 +297,31 @@ static inline bool htp_mm_weight_has_offset(int weight_type) {
            weight_type == HTP_TYPE_Q2_K || weight_type == HTP_TYPE_Q2_0 || weight_type == HTP_TYPE_Q5_1;
 }
 
+enum htp_mm_hvx_act_format {
+    HTP_MM_HVX_ACT_F16      = 0,
+    HTP_MM_HVX_ACT_Q8_1_S16 = 1,
+    HTP_MM_HVX_ACT_Q8_1     = 2,
+    HTP_MM_HVX_ACT_Q8_0     = 3,
+};
+
+static inline int htp_mm_tiled_weight_type(int wtype) {
+    return (wtype == HTP_TYPE_F32 || wtype == HTP_TYPE_BF16) ? HTP_TYPE_F16 : wtype;
+}
+
+static inline enum htp_mm_hvx_act_format htp_mm_get_hvx_act_format(int weight_type) {
+    weight_type = htp_mm_tiled_weight_type(weight_type);
+    if (weight_type == HTP_TYPE_F16 || weight_type == HTP_TYPE_F8_E4M3) return HTP_MM_HVX_ACT_F16;
+    if (weight_type == HTP_TYPE_Q2_K)                                  return HTP_MM_HVX_ACT_Q8_1_S16;
+    if (htp_mm_weight_has_offset(weight_type))                         return HTP_MM_HVX_ACT_Q8_1;
+    return HTP_MM_HVX_ACT_Q8_0;
+}
+
+static inline size_t htp_mm_tiled_raw_bytes_per_col_tile(int wtype, uint32_t k) {
+    wtype = htp_mm_tiled_weight_type(wtype);
+    const uint32_t tk = htp_tensor_get_tile_k(wtype);
+    return tk ? ((size_t) ((k + tk - 1u) / tk) * htp_tensor_get_tile_padded_size(wtype)) : 0;
+}
+
 // --- Activation/Row Size Helpers ---
 static inline size_t htp_mm_q8_0_tiled_row_size(uint32_t ne) {
     const uint32_t ne_padded = hex_round_up(ne, HTP_MM_ACT_BLOCK_K);
@@ -316,10 +342,13 @@ static inline size_t htp_mm_f16_tiled_row_size(uint32_t ne) {
 }
 
 static inline size_t htp_mm_tiled_act_row_size(int weight_type, uint32_t ne) {
-    if (weight_type == HTP_TYPE_F16 || weight_type == HTP_TYPE_F8_E4M3) {
-        return htp_mm_f16_tiled_row_size(ne);
+    switch (htp_mm_get_hvx_act_format(weight_type)) {
+        case HTP_MM_HVX_ACT_F16:      return htp_mm_f16_tiled_row_size(ne);
+        case HTP_MM_HVX_ACT_Q8_1_S16:
+        case HTP_MM_HVX_ACT_Q8_1:     return htp_mm_q8_1_tiled_row_size(ne);
+        case HTP_MM_HVX_ACT_Q8_0:     return htp_mm_q8_0_tiled_row_size(ne);
     }
-    return htp_mm_weight_has_offset(weight_type) ? htp_mm_q8_1_tiled_row_size(ne) : htp_mm_q8_0_tiled_row_size(ne);
+    return htp_mm_q8_0_tiled_row_size(ne);
 }
 
 static inline size_t htp_mm_act_raw_row_size(uint32_t ne, size_t act_elem_size) {

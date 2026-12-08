@@ -202,6 +202,11 @@ typography:
     fontSize: 0.75rem
     fontWeight: 400
     lineHeight: 1rem
+  caption-lg:
+    fontFamily: 'Llama Sans'
+    fontSize: 0.8125rem
+    fontWeight: 400
+    lineHeight: 1rem
   caption-sm:
     fontFamily: 'Llama Sans'
     fontSize: 0.625rem
