@@ -835,7 +835,7 @@ class F8_E4M3(__Quant, qtype=GGMLQuantizationType.F8_E4M3):
         return values.astype(np.float32, copy=False)
 
 
-class MXFP8(__Quant, qtype=GGMLQuantizationType.MXFP8):
+class MXFP8_E4M3(__Quant, qtype=GGMLQuantizationType.MXFP8_E4M3):
     @classmethod
     def dequantize_blocks(cls, blocks: np.ndarray) -> np.ndarray:
         n_blocks = blocks.shape[0]

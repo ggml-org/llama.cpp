@@ -1289,7 +1289,7 @@ class ModelBase:
 
     def tensor_force_quant(self, name: str, new_name: str, bid: int | None, n_dims: int) -> gguf.GGMLQuantizationType | bool:
         if name in self._mxfp8_preserved and n_dims >= 2:
-            return gguf.GGMLQuantizationType.MXFP8
+            return gguf.GGMLQuantizationType.MXFP8_E4M3
         if name in self._fp8_e4m3_preserved and n_dims >= 2:
             if self._tensor_requires_f32(new_name, bid, n_dims):
                 return gguf.GGMLQuantizationType.F32
@@ -1536,7 +1536,7 @@ class ModelBase:
 
     @staticmethod
     def _repack_mxfp8(packed: Tensor, name: str) -> Tensor:
-        block_size, type_size = gguf.GGML_QUANT_SIZES[gguf.GGMLQuantizationType.MXFP8]
+        block_size, type_size = gguf.GGML_QUANT_SIZES[gguf.GGMLQuantizationType.MXFP8_E4M3]
         if packed.dtype != torch.int16 or packed.ndim < 2 or packed.shape[-1] % block_size != 0:
             raise ValueError(f"Cannot preserve MXFP8 for {name!r}: architecture transformed tensor layout")
         n = packed.shape[-1] // block_size
@@ -1567,7 +1567,7 @@ class ModelBase:
         if not self._keep_native_fp8:
             return
 
-        block_size, _ = gguf.GGML_QUANT_SIZES[gguf.GGMLQuantizationType.MXFP8]
+        block_size, _ = gguf.GGML_QUANT_SIZES[gguf.GGMLQuantizationType.MXFP8_E4M3]
         e8m0_dtypes = (torch.uint8, getattr(torch, "float8_e8m0fnu", None))
         expert_pattern = re.compile(r"(\.[^.]*experts)\.(\d+)\.")
 
@@ -1814,7 +1814,7 @@ class ModelBase:
                         raise ValueError(f"Unknown file type: {self.ftype.name}")
 
                 if name in self._mxfp8_preserved:
-                    if data_qtype != gguf.GGMLQuantizationType.MXFP8:
+                    if data_qtype != gguf.GGMLQuantizationType.MXFP8_E4M3:
                         raise ValueError(f"Cannot preserve MXFP8 for {name!r}: unexpected target type {data_qtype.name}")
                     data_torch = self._repack_mxfp8(data_torch, new_name)
                     data = data_torch.numpy()
@@ -1827,7 +1827,7 @@ class ModelBase:
                 quantize = data.quantize if isinstance(data, gguf.LazyChunkedTensor) else (
                     lambda qtype, d=data: gguf.quants.quantize(d, qtype))
 
-                if not (data_qtype in (gguf.GGMLQuantizationType.F8_E4M3, gguf.GGMLQuantizationType.MXFP8) and data.dtype == np.uint8):
+                if not (data_qtype in (gguf.GGMLQuantizationType.F8_E4M3, gguf.GGMLQuantizationType.MXFP8_E4M3) and data.dtype == np.uint8):
                     try:
                         data = quantize(data_qtype)
                     except gguf.QuantError as e:
@@ -1887,7 +1887,7 @@ class ModelBase:
             elif self._is_mxfp4:
                 self.ftype = gguf.LlamaFileType.MOSTLY_MXFP4_MOE
             elif self._mxfp8_preserved:
-                self.ftype = gguf.LlamaFileType.MOSTLY_MXFP8
+                self.ftype = gguf.LlamaFileType.MOSTLY_MXFP8_E4M3
             elif self._fp8_e4m3_preserved:
                 self.ftype = gguf.LlamaFileType.MOSTLY_F8_E4M3
 

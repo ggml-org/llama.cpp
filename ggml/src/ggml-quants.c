@@ -378,10 +378,10 @@ void quantize_row_mxfp4_ref(const float * GGML_RESTRICT x, block_mxfp4 * GGML_RE
     }
 }
 
-void quantize_row_mxfp8_ref(const float * GGML_RESTRICT x, block_mxfp8 * GGML_RESTRICT y, int64_t k) {
-    static const int qk = QK_MXFP8;
-    static const int qk_sub = QK_MXFP8_SUB;
-    static const int n_sub = QK_MXFP8 / QK_MXFP8_SUB;
+void quantize_row_mxfp8_e4m3_ref(const float * GGML_RESTRICT x, block_mxfp8_e4m3 * GGML_RESTRICT y, int64_t k) {
+    static const int qk = QK_MXFP8_E4M3;
+    static const int qk_sub = QK_MXFP8_E4M3_SUB;
+    static const int n_sub = QK_MXFP8_E4M3 / QK_MXFP8_E4M3_SUB;
 
     assert(k % qk == 0);
 
@@ -411,7 +411,7 @@ void quantize_row_mxfp8_ref(const float * GGML_RESTRICT x, block_mxfp8 * GGML_RE
             y[i].e[s] = (uint8_t) e;
 
             for (int j = 0; j < qk_sub; j++) {
-                y[i].qs[s][j] = ggml_fp32_to_f8_e4m3(xb[j] * inv_scale);
+                y[i].qs[s][j].bits = ggml_fp32_to_f8_e4m3(xb[j] * inv_scale);
             }
         }
     }
@@ -628,10 +628,10 @@ void dequantize_row_mxfp4(const block_mxfp4 * GGML_RESTRICT x, float * GGML_REST
     }
 }
 
-void dequantize_row_mxfp8(const block_mxfp8 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
-    static const int qk = QK_MXFP8;
-    static const int qk_sub = QK_MXFP8_SUB;
-    static const int n_sub = QK_MXFP8 / QK_MXFP8_SUB;
+void dequantize_row_mxfp8_e4m3(const block_mxfp8_e4m3 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    static const int qk = QK_MXFP8_E4M3;
+    static const int qk_sub = QK_MXFP8_E4M3_SUB;
+    static const int n_sub = QK_MXFP8_E4M3 / QK_MXFP8_E4M3_SUB;
 
     assert(k % qk == 0);
 
@@ -643,7 +643,7 @@ void dequantize_row_mxfp8(const block_mxfp8 * GGML_RESTRICT x, float * GGML_REST
             float * yb = y + i*qk + s*qk_sub;
 
             for (int j = 0; j < qk_sub; j++) {
-                yb[j] = ggml_f8_e4m3_to_fp32(x[i].qs[s][j]) * d;
+                yb[j] = ggml_f8_e4m3_to_fp32(x[i].qs[s][j].bits) * d;
             }
         }
     }
@@ -2375,10 +2375,10 @@ size_t quantize_mxfp4(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst,
     return nrow * ggml_row_size(GGML_TYPE_MXFP4, n_per_row);
 }
 
-size_t quantize_mxfp8(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrow, int64_t n_per_row, const float * quant_weights) {
+size_t quantize_mxfp8_e4m3(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrow, int64_t n_per_row, const float * quant_weights) {
     GGML_UNUSED(quant_weights);
-    quantize_row_mxfp8_ref(src, dst, (int64_t)nrow*n_per_row);
-    return nrow * ggml_row_size(GGML_TYPE_MXFP8, n_per_row);
+    quantize_row_mxfp8_e4m3_ref(src, dst, (int64_t)nrow*n_per_row);
+    return nrow * ggml_row_size(GGML_TYPE_MXFP8_E4M3, n_per_row);
 }
 
 size_t quantize_nvfp4(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrow, int64_t n_per_row, const float * quant_weights) {
@@ -5722,18 +5722,18 @@ bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbyte
             {
                 VALIDATE_ROW_DATA_E_E8M0_IMPL(block_mxfp4, data, nb);
             } break;
-        case GGML_TYPE_MXFP8:
+        case GGML_TYPE_MXFP8_E4M3:
             {
-                const block_mxfp8 * q = (const block_mxfp8 *) data;
-                const size_t n_sub = QK_MXFP8 / QK_MXFP8_SUB;
+                const block_mxfp8_e4m3 * q = (const block_mxfp8_e4m3 *) data;
+                const size_t n_sub = QK_MXFP8_E4M3 / QK_MXFP8_E4M3_SUB;
                 for (size_t i = 0; i < nb; ++i) {
                     for (size_t s = 0; s < n_sub; ++s) {
                         if (!validate_e_e8m0(q[i].e[s], i)) {
                             return false;
                         }
-                        for (size_t j = 0; j < QK_MXFP8_SUB; ++j) {
-                            if ((q[i].qs[s][j] & 0x7F) == 0x7F) {
-                                fprintf(stderr, "%s: found NaN at block %zu in row of %zu MXFP8 blocks\n", __func__, i, nb);
+                        for (size_t j = 0; j < QK_MXFP8_E4M3_SUB; ++j) {
+                            if ((q[i].qs[s][j].bits & 0x7F) == 0x7F) {
+                                fprintf(stderr, "%s: found NaN at block %zu in row of %zu MXFP8_E4M3 blocks\n", __func__, i, nb);
                                 return false;
                             }
                         }
