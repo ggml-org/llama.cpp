@@ -842,8 +842,10 @@ static enum ggml_status ggml_backend_openvino_buffer_init_tensor(ggml_backend_bu
     // buffer, so in host memory the plugin copies it to the device and back on every inference.
     const bool is_device_state = strncmp(tensor->name, "cache_", 6) == 0 ||
                                  strcmp(tensor->name, "layer_inp_dev") == 0 || strcmp(tensor->name, "h_nextn_dev") == 0;
-    if (is_device_state && !ctx->is_remote && ggml_openvino_is_gpu() && !is_stateful_enabled()) {
-        GGML_ASSERT(ctx->tensor_extras.empty());
+    // Only the first tensor of a buffer moves it: the tensors set up before it would keep pointers into the old
+    // allocation. A cache tensor that shares a buffer with other tensors stays in host memory.
+    if (is_device_state && !ctx->is_remote && ggml_openvino_is_gpu() && !is_stateful_enabled() &&
+        tensor->data == ctx->data && ctx->tensor_extras.empty()) {
         if (!ggml_openvino_swap_buffer_context(buffer, ctx, tensor, true, false)) {
             return GGML_STATUS_ALLOC_FAILED;
         }
@@ -2164,6 +2166,15 @@ static bool is_replay_input_store(const ggml_tensor * op) {
            dst->nb[0] == base->nb[0] && dst->nb[1] == base->nb[1] && dst->nb[2] == base->nb[2] && dst->nb[3] == base->nb[3];
 }
 
+// A view at a nonzero offset into a leaf that is not a KV or recurrent cache. The dynamic path passes a VIEW through, so
+// an op that does not slice its input itself reads such a view from the start of the leaf. The decoder slices the
+// caches (rs_head, KV write positions), so they are not affected.
+static bool is_offset_view_of_plain_leaf(const ggml_tensor * t) {
+    return t != nullptr && t->view_src != nullptr && t->view_offs != 0 && t->view_src->op == GGML_OP_NONE &&
+           !GgmlOvDecoder::is_recurrent_cache(t->view_src) && strncmp(t->view_src->name, "cache_k_l", 9) != 0 &&
+           strncmp(t->view_src->name, "cache_v_l", 9) != 0;
+}
+
 static bool cpy_output_view_is_supported(const ggml_tensor * op) {
     if (op->view_src == nullptr) {
         return true;
@@ -2281,6 +2292,9 @@ static ggml_openvino_op_support is_op_supported_case(const ggml_tensor * op) {
         if (ggml_openvino_is_gpu() && op->type == GGML_TYPE_BF16 && has_view_op_input(op)) {
             return {false, "CONCAT with BF16 type and VIEW input is not supported on GPU"};
         }
+        if (is_offset_view_of_plain_leaf(op->src[0]) || is_offset_view_of_plain_leaf(op->src[1])) {
+            return {false, "CONCAT of a view at an offset into a plain tensor is not supported"};
+        }
         break;
     }
     case GGML_OP_SET: {
@@ -2301,6 +2315,9 @@ static ggml_openvino_op_support is_op_supported_case(const ggml_tensor * op) {
     case GGML_OP_SET_ROWS: {
         if (GgmlOvDecoder::is_conv_state_snapshot_writeback(op) && ggml_openvino_is_static()) {
             return {false, "convolution snapshots require dynamic execution"};
+        }
+        if (op->op == GGML_OP_GET_ROWS && is_offset_view_of_plain_leaf(op->src[0])) {
+            return {false, "GET_ROWS from a view at an offset into a plain tensor is not supported"};
         }
         if (op->ne[3] != 1 && !GgmlOvDecoder::is_get_rows_batched_4d(op) &&
             !GgmlOvDecoder::is_conv_state_snapshot_writeback(op)) {
@@ -2593,6 +2610,9 @@ static ggml_openvino_op_support is_op_supported_case(const ggml_tensor * op) {
         if (op->type == GGML_TYPE_BF16) {
             return {false, "ROPE with BF16 type is not supported"};
         }
+        if ((op->op_params[2] & GGML_ROPE_TYPE_MROPE) && is_offset_view_of_plain_leaf(op->src[1])) {
+            return {false, "multi-section ROPE with positions at a view offset is not supported"};
+        }
         break;
     }
     case GGML_OP_TRANSPOSE: {
@@ -2628,6 +2648,9 @@ static ggml_openvino_op_support is_op_supported_case(const ggml_tensor * op) {
             if (ggml_openvino_is_static()) {
                 reason = "GATED_DELTA_NET snapshots require dynamic execution";
             }
+        }
+        if (reason == nullptr && is_offset_view_of_plain_leaf(op->src[5])) {
+            reason = "GATED_DELTA_NET with a state view at an offset into a plain tensor is not supported";
         }
         if (reason != nullptr) {
             if (ggml_openvino_gdn_native_state_enabled()) {
