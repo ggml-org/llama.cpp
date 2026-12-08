@@ -1454,6 +1454,7 @@ static void ggml_cuda_mul_mat_q_few_wmma(ggml_backend_cuda_context & ctx, const 
     GGML_TENSOR_BINARY_OP_LOCALS;
 
     GGML_ASSERT(ne11 <= MMQ_FEW_WMMA_NCOLS);
+    GGML_ASSERT(dst->type == GGML_TYPE_F32); // the kernel writes F32 values, supports_op allows no BF16 result on AMD GPUs
 
     cudaStream_t stream = ctx.stream();
 
