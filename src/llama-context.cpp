@@ -360,6 +360,11 @@ llama_context::llama_context(
     cparams.kv_ram_mib = params.kv_ram_mib ? params.kv_ram_mib : 1024;
     cparams.kv_ssd_dir = params.kv_ssd_dir;
 
+    if (cparams.kv_ssd && model.arch != LLM_ARCH_QWEN4EXP) {
+        LLAMA_LOG_WARN("%s: --kv-ssd is currently only supported for qwen4exp; disabling\n", __func__);
+        cparams.kv_ssd = false;
+    }
+
     if (cparams.kv_ssd && !cparams.kv_unified && cparams.n_seq_max > 1) {
         LLAMA_LOG_WARN("%s: --kv-ssd uses a unified KV cache for multi-slot sequences, enabling kv_unified\n", __func__);
         cparams.kv_unified = true;

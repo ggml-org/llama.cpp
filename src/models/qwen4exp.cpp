@@ -1140,13 +1140,14 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa_ssd(
 
     const int64_t n_kv  = inp_kpool->n_kv;
     const int64_t n_sel = inp_kpool->n_sel;
-    const int64_t q_chunk_max = (n_kv <= 16384) ? n_tokens : 64;
+    // Guarantee lossless union capacity: when n_kv <= 32768 the entire ubatch fits in one chunk;
+    // otherwise process up to 16 queries per chunk (16 * 2051 = 32,816 rows max, zero truncation even on random indices).
+    const int64_t q_chunk_max = (n_kv <= 32768) ? n_tokens : 16;
 
     ggml_tensor * cur = nullptr;
     for (int64_t q0 = 0; q0 < n_tokens; q0 += q_chunk_max) {
         const int64_t n_q = std::min<int64_t>(q_chunk_max, n_tokens - q0);
-        const int64_t n_stage_cap = (n_q == 1) ? n_sel : std::min<int64_t>(n_q * n_sel, 32768);
-        const int64_t n_stage = std::min<int64_t>(GGML_PAD(n_kv, 256), GGML_PAD(n_stage_cap, 256));
+        const int64_t n_stage = std::min<int64_t>(GGML_PAD(n_kv, 256), GGML_PAD(n_q * n_sel, 256));
 
         void * gather_ud = tier ? tier->get_op_ctx(layer_idx, q0, n_q, n_kv, n_stage, inp_kpool->kpool) : nullptr;
 

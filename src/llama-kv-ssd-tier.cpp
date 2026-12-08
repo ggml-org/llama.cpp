@@ -1,7 +1,15 @@
 // 3-tier lossless sparse KV cache implementation (VRAM staging -> shared aligned RAM L2 -> NVMe SSD L3).
 #include "llama-kv-ssd-tier.h"
 
-#include "llama-impl.h"
+#ifdef LLAMA_KV_SSD_UNIT_TEST
+#    include <cstdio>
+#    define KV_SSD_LOG_INFO(...)  do { (void) 0; } while (0)
+#    define KV_SSD_LOG_ERROR(...) fprintf(stderr, __VA_ARGS__)
+#else
+#    include "llama-impl.h"
+#    define KV_SSD_LOG_INFO(...)  LLAMA_LOG_INFO(__VA_ARGS__)
+#    define KV_SSD_LOG_ERROR(...) LLAMA_LOG_ERROR(__VA_ARGS__)
+#endif
 
 #include <algorithm>
 #include <chrono>
@@ -60,7 +68,7 @@ llama_kv_ssd_tier::~llama_kv_ssd_tier() {
         const stats st = get_stats();
         const uint64_t total_lookups = st.ram_hits + st.ssd_misses;
         const double hit_pct = total_lookups > 0 ? (100.0 * (double) st.ram_hits / (double) total_lookups) : 100.0;
-        LLAMA_LOG_INFO("%s: summary: ram_hits=%llu ssd_misses=%llu (L2 hit=%.1f%%) "
+        KV_SSD_LOG_INFO("%s: summary: ram_hits=%llu ssd_misses=%llu (L2 hit=%.1f%%) "
                        "ssd_reads=%llu (%.2f MiB, %.2f ms) ssd_writes=%llu (%.2f MiB, %.2f ms) stage_truncs=%llu\n",
                        __func__,
                        (unsigned long long) st.ram_hits,
@@ -163,7 +171,7 @@ bool llama_kv_ssd_tier::init(const params & p, std::string * err) {
 
     ready_ = true;
 
-    LLAMA_LOG_INFO("%s: initialized 3-tier sparse KV SSD cache: %u layers, %u cells/stream x %u streams, "
+    KV_SSD_LOG_INFO("%s: initialized 3-tier sparse KV SSD cache: %u layers, %u cells/stream x %u streams, "
                    "block=%zu B (%u cells/blk, K=%s %zu B, V=%s %zu B), L2 RAM=%.1f MiB (%zu slots), "
                    "IoRing=%u/%u (pre-reg=%u/%u), dir=%s\n",
                    __func__, p.n_layers, p.kv_size, p.n_stream,
@@ -282,7 +290,7 @@ bool llama_kv_ssd_tier::flush_dirty_batch_locked(int32_t start_slot, uint64_t cu
     const bool ok = stores_[target_layer]->write_blocks(b_start, src_ptr, run_len);
     const uint64_t dt = now_us() - t0;
     if (!ok) {
-        LLAMA_LOG_ERROR("%s: SSD write failed (layer=%d block=%u len=%u)\n", __func__, target_layer, b_start, run_len);
+        KV_SSD_LOG_ERROR("%s: SSD write failed (layer=%d block=%u len=%u)\n", __func__, target_layer, b_start, run_len);
         return false;
     }
 
@@ -368,7 +376,7 @@ bool llama_kv_ssd_tier::ensure_blocks_in_ram_locked(
         }
         const int32_t slot = alloc_ram_slot_locked(cur_gen);
         if (slot < 0) {
-            LLAMA_LOG_ERROR("%s: L2 RAM pool exhausted (all %zu slots pinned)\n", __func__, n_ram_slots_);
+            KV_SSD_LOG_ERROR("%s: L2 RAM pool exhausted (all %zu slots pinned)\n", __func__, n_ram_slots_);
             return false;
         }
         bm.ram_slot            = slot;
@@ -404,7 +412,7 @@ bool llama_kv_ssd_tier::ensure_blocks_in_ram_locked(
         const bool ok = stores_[layer_idx]->read_blocks_batch(tmp_reqs_.data(), tmp_reqs_.size());
         const uint64_t dt = now_us() - t0;
         if (!ok) {
-            LLAMA_LOG_ERROR("%s: SSD read_blocks_batch failed (layer=%u count=%zu)\n",
+            KV_SSD_LOG_ERROR("%s: SSD read_blocks_batch failed (layer=%u count=%zu)\n",
                             __func__, layer_idx, tmp_reqs_.size());
             return false;
         }

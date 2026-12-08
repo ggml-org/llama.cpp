@@ -13,12 +13,6 @@
 #include <string>
 #include <vector>
 
-// Internal logging hook referenced by llama-kv-ssd-tier.cpp when compiled directly into the unit test.
-void llama_log_internal(enum ggml_log_level level, const char * format, ...) {
-    (void) level;
-    (void) format;
-}
-
 #ifdef _WIN32
 #    include <malloc.h>
 #endif

@@ -3526,13 +3526,14 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             /* filter_attn       */ std::move(filter_attn),
                             /* filter_recr       */ std::move(filter_recr));
                     } else if (needs_mem_idx) {
+                        const bool kv_ssd_active = cparams.kv_ssd && arch == LLM_ARCH_QWEN4EXP;
                         // sparse attention over a per-token indexer cache, in its own memory type
                         res = new llama_memory_hybrid_idx(
                             /* model             */ *this,
                             /* no_alloc          */ params.no_alloc,
                             /* attn_type_k       */ params.type_k,
                             /* attn_type_v       */ params.type_v,
-                            /* attn_v_trans      */ !cparams.flash_attn,
+                            /* attn_v_trans      */ kv_ssd_active ? false : !cparams.flash_attn,
                             /* attn_kv_size      */ cparams.n_ctx_seq,
                             /* attn_n_swa        */ hparams.n_swa,
                             /* attn_swa_type     */ hparams.swa_type,
@@ -3547,7 +3548,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             /* filter_attn       */ std::move(filter_attn),
                             /* filter_recr       */ std::move(filter_recr),
                             /* filter_idx        */ std::move(filter_idx),
-                            /* kv_ssd            */ cparams.kv_ssd && arch == LLM_ARCH_QWEN4EXP,
+                            /* kv_ssd            */ kv_ssd_active,
                             /* kv_ram_mib        */ cparams.kv_ram_mib,
                             /* kv_ssd_dir        */ cparams.kv_ssd_dir);
                     } else {
