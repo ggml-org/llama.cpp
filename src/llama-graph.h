@@ -293,7 +293,7 @@ public:
 // true if the context pools spans instead of sequences
 bool llm_graph_pools_spans(const llama_cparams & cparams);
 
-// max spans accepted in one ubatch
+// max spans accepted in one ubatch: llama_context_params.n_spans_max, or the defaults above
 uint32_t llm_graph_n_spans_max(const llama_cparams & cparams);
 
 // number of spans a graph for a ubatch of n_tokens is sized for

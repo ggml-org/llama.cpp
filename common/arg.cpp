@@ -2547,6 +2547,16 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         ).set_env("LLAMA_ARG_N_PARALLEL"));
     }
     add_opt(common_arg(
+        {"--spans-max"}, "N",
+        "max questions and options of a decision request, or pooled spans, in one ubatch; larger values need more memory, larger requests are rejected (default: 0 = 1024 for decision models, 64 when pooling)",
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("error: invalid value for --spans-max\n");
+            }
+            params.n_spans_max = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_SPANS_MAX"));
+    add_opt(common_arg(
         {"-ns", "--sequences"}, "N",
         string_format("number of sequences to decode (default: %d)", params.n_sequences),
         [](common_params & params, int value) {

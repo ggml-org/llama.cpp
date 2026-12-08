@@ -439,6 +439,9 @@ bool llm_graph_pools_spans(const llama_cparams & cparams) {
 }
 
 uint32_t llm_graph_n_spans_max(const llama_cparams & cparams) {
+    if (cparams.n_spans_max > 0) {
+        return cparams.n_spans_max;
+    }
     // without pooling, only decision heads read spans
     return llm_graph_pools_spans(cparams) ? LLAMA_MAX_POOL_SPANS : LLAMA_MAX_DECISION_SPANS;
 }
@@ -448,7 +451,7 @@ uint32_t llm_graph_n_spans(const llama_cparams & cparams, uint32_t n_tokens) {
 }
 
 int64_t llm_graph_n_pooled(const llama_cparams & cparams, const llama_ubatch & ubatch) {
-    return llm_graph_pools_spans(cparams) ? std::max<int64_t>(LLAMA_MAX_POOL_SPANS, cparams.n_seq_max) : ubatch.n_seqs_unq;
+    return llm_graph_pools_spans(cparams) ? std::max<int64_t>(llm_graph_n_spans_max(cparams), cparams.n_seq_max) : ubatch.n_seqs_unq;
 }
 
 std::vector<llama_ubatch_span> llm_graph_pooling_spans(const llama_cparams & cparams, const llama_ubatch & ubatch) {

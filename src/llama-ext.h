@@ -150,7 +150,7 @@ LLAMA_API bool llama_batch_ext_set_pool_span_type(struct llama_batch_ext * batch
 // n_embd_out pooled values, or 1 score for an option span of a decision head
 LLAMA_API float * llama_get_embeddings_pool_span(struct llama_context * ctx, int32_t span);
 
-// max spans accepted in one ubatch: 64 when pooling, 1024 for decision heads
+// max spans accepted in one ubatch, see llama_context_params.n_spans_max
 LLAMA_API uint32_t llama_n_spans_max(const struct llama_context * ctx);
 
 // entries packed after a shared prefix in one sequence, contexts without memory only
