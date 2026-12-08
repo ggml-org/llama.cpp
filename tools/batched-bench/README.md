@@ -65,7 +65,7 @@ Use `--mixed-step S,D,P[,O]` to compare one server-style mixed step with the
 same tokens submitted in two consecutive calls. For example:
 
 ```bash
-./llama-batched-bench -m model.gguf -c 4096 -b 256 -ub 256 \
+./llama-batched-bench -m model.gguf -c 4096 -b 256 -ub 64 \
   --mixed-step 8,128,64 --mixed-step 8,128,64,32 --mixed-reps 7
 ```
 
@@ -79,16 +79,20 @@ tokens followed by the `P` prompt tokens, with outputs requested for each decode
 token and the last prompt token. The split path submits the same decode tokens
 and prompt chunk in that order, with the same output requests. Both paths start
 from the same deterministically rebuilt KV state. Model loading, KV setup and
-one warm-up per path are not included. Each timed trial ends with a backend
-synchronization; there is no extra synchronization between the split calls.
+one warm-up per path are not included. The end-to-end split trial synchronizes only after both calls. A
+separate split trial synchronizes after each call to time decode and prefill
+individually, with the same starting KV state and call order.
 
-This mode uses unified KV with decoder-only attention models. The combined
-`S+P` tokens must fit both `-b` and `-ub`, and the context must hold at least
+This mode uses unified KV with causal decoder-only attention models. The
+combined `S+P` tokens must fit `-b`; if they exceed `-ub`, llama.cpp processes
+the batch in multiple microbatches. The context must hold at least
 `S*(D+1)+O+P` tokens. Repeat `--mixed-step` for more shapes. Do not combine
 it with `-npp`, `-ntg`, `-npl`, `-pps` or `-tgs`.
 
 The table reports the median time in microseconds for each path (5 trials per
 path by default). A positive split-minus-mixed value means mixing was faster.
 Use `--output-format jsonl` for one record per shape with `mode: "mixed-step"`
-and the timing fields `mixed_us`, `split_us`, and `split_minus_mixed_us`.
+and the timing fields `mixed_us`, `split_us`, `split_minus_mixed_us`,
+`decode_only_us`, and `prefill_only_us`. The last two fields come from the
+separate trial and are not used to compute `split_us`.
 This is a model-step benchmark, not end-to-end server latency.

@@ -37,15 +37,20 @@ static bool run_mixed_steps(llama_context * ctx, llama_model * model, const comm
         return false;
     }
 
+    if (!llama_get_causal_attn(ctx)) {
+        LOG_ERR("mixed step requires causal attention\n");
+        return false;
+    }
+
     for (const auto & shape : params.batched_bench_mixed_steps) {
         const auto [s, d, p, o] = shape;
         const int64_t step_tokens = int64_t(s) + p;
         const int64_t prompt_len = int64_t(o) + p;
         const int64_t kv_tokens = int64_t(s) * (int64_t(d) + 1) + prompt_len;
 
-        if (step_tokens > std::min(n_batch, n_ubatch)) {
-            LOG_ERR("mixed step %d,%d,%d,%d requires S+P to fit in both n_batch (%u) and n_ubatch (%u)\n",
-                    s, d, p, o, n_batch, n_ubatch);
+        if (step_tokens > n_batch) {
+            LOG_ERR("mixed step %d,%d,%d,%d requires S+P to fit in n_batch (%u)\n",
+                    s, d, p, o, n_batch);
             return false;
         }
         if (kv_tokens > n_ctx || std::max(int64_t(d) + 1, prompt_len) > std::min<int64_t>(n_ctx_seq, INT32_MAX)) {
@@ -65,8 +70,8 @@ static bool run_mixed_steps(llama_context * ctx, llama_model * model, const comm
     };
 
     if (!params.batched_bench_output_jsonl) {
-        LOG("\n| S | D | P | O | KV tokens | Mixed (us) | Split (us) | Split - mixed (us) |\n");
-        LOG("|--:|--:|--:|--:|----------:|-----------:|-----------:|-------------------:|\n");
+        LOG("\n| S | D | P | O | KV tokens | Mixed (us) | Split (us) | Split - mixed (us) | Decode only (us) | Prefill only (us) |\n");
+        LOG("|--:|--:|--:|--:|----------:|-----------:|-----------:|-------------------:|-----------------:|------------------:|\n");
     }
 
     common_batch seed(ctx);
@@ -127,36 +132,60 @@ static bool run_mixed_steps(llama_context * ctx, llama_model * model, const comm
             return ok;
         };
 
-        int64_t ignored = 0;
-        if (!trial(true, ignored) || !trial(false, ignored)) {
+        // Measure the split stages in a separate trial so the extra sync does not affect the main comparison.
+        const auto split_stage_trial = [&](int64_t & decode_us, int64_t & prefill_us) {
+            if (!prepare()) {
+                return false;
+            }
+            const auto start = ggml_time_us();
+            const bool decode_ok = submit(decode_input, "split decode");
+            llama_synchronize(ctx);
+            if (!decode_ok) {
+                return false;
+            }
+            const auto decode_end = ggml_time_us();
+            const bool prefill_ok = submit(prompt_input, "split prefill");
+            llama_synchronize(ctx);
+            decode_us = decode_end - start;
+            prefill_us = ggml_time_us() - decode_end;
+            return prefill_ok;
+        };
+
+        int64_t ignored = 0, ignored_decode = 0, ignored_prefill = 0;
+        if (!trial(true, ignored) || !trial(false, ignored) || !split_stage_trial(ignored_decode, ignored_prefill)) {
             return false;
         }
 
-        std::vector<int64_t> mixed_times, split_times;
+        std::vector<int64_t> mixed_times, split_times, decode_times, prefill_times;
         for (int32_t i = 0; i < reps; ++i) {
-            int64_t mixed_us = 0, split_us = 0;
+            int64_t mixed_us = 0, split_us = 0, decode_us = 0, prefill_us = 0;
             const bool ok = i % 2 == 0 ? trial(true, mixed_us) && trial(false, split_us) :
                 trial(false, split_us) && trial(true, mixed_us);
-            if (!ok) {
+            if (!ok || !split_stage_trial(decode_us, prefill_us)) {
                 return false;
             }
             mixed_times.push_back(mixed_us);
             split_times.push_back(split_us);
+            decode_times.push_back(decode_us);
+            prefill_times.push_back(prefill_us);
         }
 
         const double mixed_us = median_us(mixed_times);
         const double split_us = median_us(split_times);
+        const double decode_us = median_us(decode_times);
+        const double prefill_us = median_us(prefill_times);
         const uint32_t kv_tokens = uint32_t(int64_t(s) * (int64_t(d) + 1) + o + p);
         if (params.batched_bench_output_jsonl) {
             LOG("{\"mode\": \"mixed-step\", \"decode_seqs\": %d, \"decode_depth\": %d, \"prompt_tokens\": %d, "
                 "\"prompt_offset\": %d, \"n_kv\": %u, \"n_kv_max\": %u, \"n_batch\": %u, \"n_ubatch\": %u, "
                 "\"n_gpu_layers\": %d, \"n_threads\": %d, \"n_threads_batch\": %d, \"flash_attn\": %d, "
-                "\"reps\": %d, \"mixed_us\": %.1f, \"split_us\": %.1f, \"split_minus_mixed_us\": %.1f}\n",
+                "\"reps\": %d, \"mixed_us\": %.1f, \"split_us\": %.1f, \"split_minus_mixed_us\": %.1f, "
+                "\"decode_only_us\": %.1f, \"prefill_only_us\": %.1f}\n",
                 s, d, p, o, kv_tokens, n_ctx, n_batch, n_ubatch, params.n_gpu_layers, llama_n_threads(ctx),
-                llama_n_threads_batch(ctx), int(params.flash_attn_type), reps, mixed_us, split_us, split_us - mixed_us);
+                llama_n_threads_batch(ctx), int(params.flash_attn_type), reps, mixed_us, split_us, split_us - mixed_us, decode_us, prefill_us);
         } else {
-            LOG("| %d | %d | %d | %d | %u | %.1f | %.1f | %.1f |\n",
-                s, d, p, o, kv_tokens, mixed_us, split_us, split_us - mixed_us);
+            LOG("| %d | %d | %d | %d | %u | %.1f | %.1f | %.1f | %.1f | %.1f |\n",
+                s, d, p, o, kv_tokens, mixed_us, split_us, split_us - mixed_us, decode_us, prefill_us);
         }
     }
     return true;
