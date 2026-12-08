@@ -502,6 +502,7 @@
 					headers={newServerHeaders}
 					id="new-server"
 					name={newServerName}
+					oauthHidden={!!newServerUrlError}
 					onAuthEnabledChange={setAuthEnabled}
 					onAuthModeChange={selectAuthMode}
 					onHeadersChange={(v) => (newServerHeaders = v)}

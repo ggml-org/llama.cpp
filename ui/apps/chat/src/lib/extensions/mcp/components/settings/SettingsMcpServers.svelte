@@ -19,7 +19,7 @@
 	import { enableAllToolsForServer } from '#lib/extensions/mcp/tools.ts';
 	import { goto } from '#lib/utils/navigation.ts';
 	import { page } from '$app/state';
-	import { onMount } from 'svelte';
+	import { onMount, type Snippet } from 'svelte';
 	import { fade } from 'svelte/transition';
 
 	/** How long the list or a server's details takes to fade, one after the other. */
@@ -27,9 +27,11 @@
 
 	interface Props {
 		class?: string;
+		/** The host's heading: above the list, and gone while a server's details are open. */
+		title?: Snippet;
 	}
 
-	let { class: className }: Props = $props();
+	let { class: className, title }: Props = $props();
 
 	let servers = $derived(mcpStore.getServers());
 	// the servers llama-server runs from its config file, read-only here
@@ -138,6 +140,12 @@
 </div>
 
 {#snippet serverList()}
+	{#if title}
+		<div class="mb-4">
+			{@render title()}
+		</div>
+	{/if}
+
 	<DialogMcpServerAddNew bind:open={isAddingServer} />
 
 	{#if servers.length === 0 && llamaServers.length === 0}

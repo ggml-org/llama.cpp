@@ -10,6 +10,8 @@
 
 	let { onOpenChange, open = $bindable(false) }: Props = $props();
 
+	const TITLE = 'MCP Servers';
+
 	function handleOpenChange(value: boolean) {
 		open = value;
 		onOpenChange?.(value);
@@ -24,7 +26,7 @@
 		variant="panel"
 	>
 		<Dialog.Header variant="bar">
-			<Dialog.Title>MCP Servers</Dialog.Title>
+			<Dialog.Title>{TITLE}</Dialog.Title>
 		</Dialog.Header>
 
 		<!-- the pages extensions contribute, the MCP servers among them -->

@@ -55,6 +55,8 @@
 		authChecking?: boolean;
 		/** The OAuth sign-in, at the top of the sign-in box, above the token field. */
 		oauthSignIn?: Snippet;
+		/** Leaves the OAuth sign-in out, e.g. until the URL is valid: the token field stands alone. */
+		oauthHidden?: boolean;
 		/** Hides the token field: the OAuth sign-in is under way or done, so no token is asked for. */
 		tokenHidden?: boolean;
 	}
@@ -67,6 +69,7 @@
 		id = 'server',
 		name = '',
 		namePlaceholder = 'Name the server reports',
+		oauthHidden = false,
 		oauthSignIn,
 		onAuthEnabledChange,
 		onAuthModeChange,
@@ -231,10 +234,12 @@
 			{#if authEnabled}
 				<!-- both ways to sign in, in one box: the OAuth sign-in, or a token typed below it -->
 				<div class="flex flex-col gap-3 rounded-xl bg-muted/50 p-3">
-					{@render oauthSignIn?.()}
+					{#if !oauthHidden}
+						{@render oauthSignIn?.()}
+					{/if}
 
 					{#if !tokenHidden}
-						{#if oauthSignIn}
+						{#if oauthSignIn && !oauthHidden}
 							<div class="flex items-center gap-3 text-caption text-muted-foreground">
 								<span class="h-px flex-1 bg-border"></span>
 								or

@@ -1,4 +1,4 @@
-import type { Component } from 'svelte';
+import type { Component, Snippet } from 'svelte';
 
 /**
  * What an extension manages from Settings, e.g. the MCP servers: its page sits in the MCP
@@ -9,7 +9,8 @@ export interface SettingsAction {
 	/** Stable identity among the settings actions. */
 	id: string;
 	/** What the extension manages, as the page the MCP section shows. */
-	page: Component;
+	/** `title` is the host's heading, drawn where the page wants it to scroll with its content. */
+	page: Component<{ title?: Snippet }>;
 	/** Name of the page. */
 	title: string;
 }
