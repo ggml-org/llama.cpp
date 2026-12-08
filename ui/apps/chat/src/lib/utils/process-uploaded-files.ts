@@ -1,9 +1,8 @@
 import { isServerDecodableAudio } from './audio-format';
 import { convertToWav, createAudioFile } from './audio-recording';
-import { heicFileToJpegDataURL, isHeicMimeType } from './heic-to-jpeg';
-import { convertPDFToText } from './pdf-processing';
-import { isSvgMimeType, svgBase64UrlToPngDataURL } from './svg-to-png';
-import { isWebpMimeType, webpBase64UrlToPngDataURL } from './webp-to-png';
+import { heicFileToJpegDataUrl, isHeicMimeType } from './heic-to-jpeg';
+import { convertPdfToText } from './pdf-processing';
+import { imageBase64UrlToPngDataUrl, isSvgMimeType, isWebpMimeType } from './image-to-png';
 import { SETTINGS_KEYS } from '#lib/constants/index.ts';
 import { FileExtensionAudio, FileTypeCategory, MimeTypeAudio } from '#lib/enums/index.ts';
 import { modelsStore } from '#lib/stores/models/index.svelte.ts';
@@ -16,7 +15,7 @@ import { toast } from 'svelte-sonner';
  * @param file - The file to read
  * @returns Promise resolving to the data URL string
  */
-function readFileAsDataURL(file: File): Promise<string> {
+function readFileAsDataUrl(file: File): Promise<string> {
 	return new Promise((resolve, reject) => {
 		const reader = new FileReader();
 
@@ -71,24 +70,24 @@ export async function processFilesToChatUploaded(
 
 		try {
 			if (getFileTypeCategory(file.type) === FileTypeCategory.IMAGE) {
-				let preview = await readFileAsDataURL(file);
+				let preview = await readFileAsDataUrl(file);
 
 				// Normalize SVG and WebP to PNG, and HEIC to compressed JPEG, in previews
 				if (isSvgMimeType(file.type)) {
 					try {
-						preview = await svgBase64UrlToPngDataURL(preview);
+						preview = await imageBase64UrlToPngDataUrl(preview);
 					} catch (err) {
 						console.error('Failed to convert SVG to PNG:', err);
 					}
 				} else if (isWebpMimeType(file.type)) {
 					try {
-						preview = await webpBase64UrlToPngDataURL(preview);
+						preview = await imageBase64UrlToPngDataUrl(preview);
 					} catch (err) {
 						console.error('Failed to convert WebP to PNG:', err);
 					}
 				} else if (isHeicMimeType(file.type)) {
 					try {
-						preview = await heicFileToJpegDataURL(file);
+						preview = await heicFileToJpegDataUrl(file);
 					} catch (err) {
 						console.error('Failed to convert HEIC to PNG:', err);
 
@@ -100,7 +99,7 @@ export async function processFilesToChatUploaded(
 			} else if (getFileTypeCategory(file.type) === FileTypeCategory.PDF) {
 				// Extract text content from PDF for preview
 				try {
-					const textContent = await convertPDFToText(file);
+					const textContent = await convertPdfToText(file);
 
 					results.push({ ...base, textContent });
 				} catch (err) {
@@ -148,7 +147,7 @@ export async function processFilesToChatUploaded(
 				}
 
 				// Generate preview URL for audio files
-				const preview = await readFileAsDataURL(audioFile);
+				const preview = await readFileAsDataUrl(audioFile);
 
 				results.push({
 					...base,
@@ -160,7 +159,7 @@ export async function processFilesToChatUploaded(
 				});
 			} else if (getFileTypeCategory(file.type) === FileTypeCategory.VIDEO) {
 				// Generate preview URL for video files
-				const preview = await readFileAsDataURL(file);
+				const preview = await readFileAsDataUrl(file);
 
 				results.push({ ...base, preview });
 			} else {

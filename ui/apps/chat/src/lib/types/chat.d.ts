@@ -1,4 +1,4 @@
-import type { ApiChatCompletionToolCall } from './api';
+import type { ApiChatCompletionToolCall, ApiChatMessageData } from './api';
 import type { DatabaseMessage, DatabaseMessageExtra } from './database';
 import type {
 	AttachmentAction,
@@ -180,6 +180,13 @@ export interface ChatStreamCallbacks {
 	onFlowComplete?: (timings?: ChatMessageTimings) => void;
 	onError?: (error: Error) => void;
 	onTurnComplete?: (intermediateTimings: ChatMessageTimings) => void;
+	/**
+	 * Before each step of the run, with the last request's timings: resolve the messages the step
+	 * sends instead, e.g. once the conversation was compacted, or nothing to send them as they are.
+	 */
+	prepareTurn?: (
+		lastTimings: ChatMessageTimings | undefined
+	) => Promise<ApiChatMessageData[] | undefined>;
 }
 
 /**
@@ -192,7 +199,7 @@ export interface ErrorDialogState {
 }
 
 /**
- * Live processing stats during prompt evaluation
+ * Live processing stats during prefill
  */
 export interface LiveProcessingStats {
 	tokensProcessed: number;
@@ -254,9 +261,6 @@ export interface ChatCommandsOptions {
 	/** Gates `/system-message`. */
 	canEditSystemMessage: () => boolean;
 }
-
-/** Protocol-level verbs accepted by the realtime inference control endpoint. Mirrors `CONTROL_ACTION`. */
-export type ControlAction = 'reasoning_end';
 
 export interface ChatFormCommand {
 	name: string;
@@ -378,6 +382,8 @@ export interface ChatFormActionsContext {
 	/** Adds files picked outside the form's own file input, such as the camera or photo library. */
 	onFilesSelect?: (files: File[]) => void;
 	onSystemPromptClick?: () => void;
+	/** Opens the tools panel under the chat form. */
+	onToolsClick?: () => void;
 	/** Opens the working directory picker; set where the + menu offers it. */
 	onWorkingDirectoryClick?: () => void;
 	/** The working directory's name in the + menu, or what sets one. */

@@ -298,6 +298,7 @@ struct vk_matmul_pipeline_key {
 struct vk_matmul_pipeline_pair {
     vk_pipeline unaligned;
     vk_pipeline aligned;
+    vk_pipeline aligned_k_tail;
     uint32_t align;
     uint32_t narrow_n_max = 0;
 };

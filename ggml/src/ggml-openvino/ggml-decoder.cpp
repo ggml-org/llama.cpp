@@ -658,12 +658,13 @@ int GgmlOvDecoder::compute_op_case(const ggml_tensor * node) const {
                 const auto * concat = consumer->src[0];
                 if (concat->op == GGML_OP_CONCAT && concat->src[1]->op == GGML_OP_TRANSPOSE) {
                     const auto * seq = concat->src[1]->src[0];
-                    // LFM2 short convolutions gate the input first: transpose(mul(view(node), view(node))).
+                    // Short convolutions may gate two views of the same projection before transposing.
                     if (seq->op == GGML_OP_MUL && seq->src[0]->op == GGML_OP_VIEW && seq->src[0]->src[0] == node &&
                         seq->src[1]->op == GGML_OP_VIEW && seq->src[1]->src[0] == node) {
                         seq = node;
                     }
-                    recurrent_sequence = seq == node;
+                    // Mamba splits the convolution input from its packed projection.
+                    recurrent_sequence = seq == node || (seq->op == GGML_OP_VIEW && seq->src[0] == node);
                 } else if (concat->op == GGML_OP_CONT && concat->src[0]->op == GGML_OP_TRANSPOSE) {
                     const auto * cols = concat->src[0]->src[0];
                     recurrent_sequence = cols->op == GGML_OP_CONCAT && cols->op_params[0] == 1 && cols->src[1] == node;
@@ -939,6 +940,16 @@ int GgmlOvDecoder::compute_op_case(const ggml_tensor * node) const {
                 // packed [attn | state] output, sliced by the norm. 5: pre-scaled, as in 3; 2: not.
                 op_case = is_gdn_out_prescaled(node->src[0]->src[0]) ? 5 : 2;
             }
+        }
+        break;
+    }
+    case GGML_OP_MUL: {
+        const auto * norm = node->src[0];
+        const auto * weight = node->src[1];
+        if (norm->op == GGML_OP_RMS_NORM && norm->src[0]->op == GGML_OP_RESHAPE &&
+            weight->op == GGML_OP_NONE && weight->ne[0] == norm->ne[0] && weight->ne[1] == norm->ne[1] &&
+            weight->ne[1] > 1 && weight->ne[2] == 1 && weight->ne[3] == 1 && ggml_openvino_is_gpu()) {
+            return 1;
         }
         break;
     }
@@ -2667,7 +2678,7 @@ std::shared_ptr<ov::Node> GgmlOvDecoder::create_weight_node(ggml_tensor * tensor
     // GGML_LOG_DEBUG("%s: creating new weight node for %s\n", __func__, tensor->name);
     static const std::set<ggml_type> weight_types = {GGML_TYPE_F32,  GGML_TYPE_F16,  GGML_TYPE_BF16, GGML_TYPE_Q8_0,
                                                      GGML_TYPE_Q4_0, GGML_TYPE_Q4_1, GGML_TYPE_Q5_0, GGML_TYPE_Q5_1, GGML_TYPE_Q4_K,
-                                                     GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_MXFP4};
+                                                     GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_MXFP4, GGML_TYPE_Q2_0};
     if (weight_types.find(tensor->type) == weight_types.end()) {
         throw std::runtime_error("Unexpected weight tensor type: " + std::string(tensor->name) + " with type " +
                                  ggml_type_name(tensor->type));
@@ -3419,6 +3430,32 @@ void GgmlOvDecoder::compute_node_dynamic_dims() {
                     }
                 }
                 if (m_node_dynamic_dims[node] == -1) {
+                    // A reshape can also split or merge the dynamic axis (e.g. the blockwise Hadamard rotation: [T, K] <-> [T * K / block, block]), so the stride match above finds nothing.
+                    // Take the output axis that spans the same elements: the axes above it are static, and the axes up to and including it hold as many elements as in the source.
+                    int64_t src_below = 1;
+                    for (int i = 0; i < dynamic_dim_idx; i++) {
+                        src_below *= node->src[0]->ne[i];
+                    }
+                    int64_t src_above = 1;
+                    for (int i = dynamic_dim_idx + 1; i < GGML_MAX_DIMS; i++) {
+                        src_above *= node->src[0]->ne[i];
+                    }
+                    const int64_t src_upto = src_below * node->src[0]->ne[dynamic_dim_idx];
+
+                    int64_t dst_below = 1;
+                    for (int i = 0; i < GGML_MAX_DIMS; i++) {
+                        int64_t dst_above = 1;
+                        for (int j = i + 1; j < GGML_MAX_DIMS; j++) {
+                            dst_above *= node->ne[j];
+                        }
+                        if (dst_above == src_above && dst_below * node->ne[i] == src_upto) {
+                            m_node_dynamic_dims[node] = i;
+                            break;
+                        }
+                        dst_below *= node->ne[i];
+                    }
+                }
+                if (m_node_dynamic_dims[node] == -1) {
                     GGML_LOG_WARN("ggml-openvino: cannot determine dynamic dim for RESHAPE node '%s'\n", node->name);
                 }
             }
@@ -3533,6 +3570,8 @@ void GgmlOvDecoder::compute_node_dynamic_dims() {
         case GGML_OP_TRI:
         case GGML_OP_REPEAT:
         case GGML_OP_DUP:
+        case GGML_OP_SQR:
+        case GGML_OP_SQRT:
         // Shape-preserving elementwise ops: the dynamic dim is unchanged from src[0].
         // DIV/CLAMP are used in the MoE routing-weight normalization
         // (sum_rows -> clamp -> div). If they are left untracked here the dynamic
@@ -3550,9 +3589,9 @@ void GgmlOvDecoder::compute_node_dynamic_dims() {
             m_node_dynamic_dims[node] = m_node_dynamic_dims[node->src[0]];
             break;
         case GGML_OP_SUM_ROWS:
+        case GGML_OP_MEAN:
         case GGML_OP_POOL_1D:
-            // SUM_ROWS/POOL_1D change only ggml axis 0 and preserve all other axes, so the
-            // dynamic dim is preserved unless it was axis 0.
+            // Only axis 0 changes. Preserve a dynamic dimension on any other axis.
             m_node_dynamic_dims[node] =
                 (m_node_dynamic_dims[node->src[0]] == 0) ? -1 : m_node_dynamic_dims[node->src[0]];
             break;
@@ -3562,7 +3601,6 @@ void GgmlOvDecoder::compute_node_dynamic_dims() {
             break;
         case GGML_OP_CPY:
         case GGML_OP_SUM:
-        case GGML_OP_MEAN:
         case GGML_OP_ARANGE:
             m_node_dynamic_dims[node] = -1;
             break;

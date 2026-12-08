@@ -184,6 +184,14 @@ static inline HVX_Vector hvx_vec_f32_to_f16_clamped(HVX_Vector v0, HVX_Vector v1
     return hvx_vec_f32_to_f16(v0, v1);
 }
 
+static inline HVX_Vector hvx_vec_qf32_to_f16_clamped(HVX_Vector q0, HVX_Vector q1) {
+    const HVX_Vector max_hf = Q6_Vh_vsplat_R(0x7bff);
+    const HVX_Vector min_hf = Q6_Vh_vsplat_R(0xfbff);
+    HVX_Vector       vh     = Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(q1, q0));
+    vh                      = Q6_Vhf_vmax_VhfVhf(min_hf, Q6_Vhf_vmin_VhfVhf(max_hf, vh));
+    return Q6_Vh_vdeal_Vh(vh);
+}
+
 // Multiply 64 F16 lanes to F32: lo = lanes 0..31, hi = lanes 32..63
 static inline HVX_VectorPair hvx_vec_mul_f16_f16_to_f32_pair(HVX_Vector v1, HVX_Vector v2) {
 #if __HVX_ARCH__ >= 79
@@ -212,6 +220,9 @@ static inline HVX_VectorPair hvx_vec_f16_to_f32(HVX_Vector v) {
     HVX_VectorPair p = Q6_Wsf_vmpy_VhfVhf(Q6_Vh_vshuff_Vh(v), one);
     return Q6_W_vcombine_VV(Q6_V_hi_W(p), Q6_V_lo_W(p));
 }
+static inline HVX_VectorPair hvx_vec_f16_to_f32_ieee(HVX_Vector v) {
+    return hvx_vec_f16_to_f32(v);
+}
 #else
 static inline HVX_VectorPair hvx_vec_f16_to_f32_shuff(HVX_Vector v) {
     const HVX_Vector one = hvx_vec_splat_f16(1.0);
@@ -222,6 +233,23 @@ static inline HVX_VectorPair hvx_vec_f16_to_f32(HVX_Vector v) {
     const HVX_Vector one = hvx_vec_splat_f16(1.0);
     HVX_VectorPair p = Q6_Wqf32_vmpy_VhfVhf(Q6_Vh_vshuff_Vh(v), one);
     return Q6_W_vcombine_VV(Q6_Vsf_equals_Vqf32(Q6_V_hi_W(p)), Q6_Vsf_equals_Vqf32(Q6_V_lo_W(p)));
+}
+// Preserve IEEE +-inf on pre-v79 where QF32 turns inf into NaN
+static inline HVX_VectorPair hvx_vec_f16_to_f32_ieee(HVX_Vector v) {
+    const HVX_VectorPair p      = hvx_vec_f16_to_f32(v);
+    const HVX_VectorPair raw    = Q6_Ww_vunpack_Vh(v);
+    const HVX_Vector     r_lo   = Q6_V_lo_W(raw);
+    const HVX_Vector     r_hi   = Q6_V_hi_W(raw);
+    const HVX_Vector     v_abs  = Q6_V_vsplat_R(0x00007fff);
+    const HVX_Vector     v_infh = Q6_V_vsplat_R(0x00007c00);
+    const HVX_Vector     v_sign = Q6_V_vsplat_R((int32_t) 0x80000000u);
+    const HVX_Vector     v_inff = Q6_V_vsplat_R(0x7f800000);
+
+    const HVX_VectorPred q_lo = Q6_Q_vcmp_eq_VwVw(Q6_V_vand_VV(r_lo, v_abs), v_infh);
+    const HVX_VectorPred q_hi = Q6_Q_vcmp_eq_VwVw(Q6_V_vand_VV(r_hi, v_abs), v_infh);
+    const HVX_Vector     lo   = Q6_V_vmux_QVV(q_lo, Q6_V_vor_VV(Q6_V_vand_VV(r_lo, v_sign), v_inff), Q6_V_lo_W(p));
+    const HVX_Vector     hi   = Q6_V_vmux_QVV(q_hi, Q6_V_vor_VV(Q6_V_vand_VV(r_hi, v_sign), v_inff), Q6_V_hi_W(p));
+    return Q6_W_vcombine_VV(hi, lo);
 }
 #endif
 

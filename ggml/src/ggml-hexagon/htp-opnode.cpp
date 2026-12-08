@@ -248,6 +248,12 @@ static std::string format_kernel_params(const htp_opnode & node) {
         const char * ktype_str = kparams->kernel_type == HTP_DSV4_HC_POST_KERNEL_COMB ? "comb" : "identity";
         snprintf(str, max_size, "%s nhvx %u vtcm %u", ktype_str,
                  (unsigned int) kparams->n_hvx, (unsigned int) kparams->vtcm_size);
+    } else if (node.opcode == HTP_OP_DSV4_HC_COMB) {
+        const auto * kparams = node.kparams<htp_dsv4_hc_comb_kernel_params>();
+        static const char * layout_str[] = { "rows", "lanes", "gather" };
+        const char * in_str = kparams->in_layout < 3 ? layout_str[kparams->in_layout] : "?";
+        snprintf(str, max_size, "in %s nhvx %u vtcm %u", in_str,
+                 (unsigned int) kparams->n_hvx, (unsigned int) kparams->vtcm_size);
     } else if (node.opcode == HTP_OP_LIGHTNING_INDEXER) {
         const auto * kparams = node.kparams<htp_lid_kernel_params>();
         snprintf(str, max_size, "%s nhvx %u tok %u bc %u vtcm %u",

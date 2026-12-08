@@ -127,7 +127,6 @@ struct hmx_fa_vtcm_layout {
     size_t off_s_tiles[2];
     size_t off_p_tiles[2];
     size_t off_d_tiles[2];
-    size_t off_d_inv_l;
     size_t off_m_vec;
     size_t off_l_vec;
     size_t off_s_rowmax;
@@ -154,11 +153,12 @@ struct hmx_fa_vtcm_layout {
     size_t k_tile_bytes;
     size_t s_tile_bytes;       // S tiles (2x in W8A8 for hi+lo)
     size_t p_tile_bytes;       // P tiles
-    size_t d_tile_bytes;       // d_tiles[0..1] + d_inv_l, allocated back to back
+    size_t d_tile_bytes;       // d_tiles[0..1], allocated back to back
     size_t o_f32_bytes;        // W8A8 FP32 O accumulator
     size_t m_line_bytes;       // one mask row
     size_t m_buf_slot_bytes;   // one dma_cache slot = align_up(Br * m_line_bytes, 4096)
     size_t col_vec_bytes;
+    size_t group_b_bytes;
     size_t sinks_bytes;
     size_t k_raw_row_padded;
     size_t v_raw_row_padded;
@@ -172,7 +172,9 @@ struct hmx_fa_vtcm_layout {
     size_t total_bytes;
 };
 
-#define FA_MAX_KV_BLOCKS 1024
+#define FA_MAX_KV_BLOCKS       1024
+#define FA_MAX_KV_BLOCKS_CMASK 512
+#define FA_MAX_ROW_TILES       128
 
 struct hmx_fa_layout_params {
     int    kernel_type;
@@ -274,7 +276,6 @@ static inline void hmx_fa_vtcm_layout_build(struct hmx_fa_vtcm_layout * L,
     VTCM_LAYOUT_ALLOC_OPTIONAL(off, off_o_tiles[1],     o_tile_size, !is_w8a8);
     VTCM_LAYOUT_ALLOC_OPTIONAL(off, off_d_tiles[0],     d_tile_size, !is_w8a8);
     VTCM_LAYOUT_ALLOC_OPTIONAL(off, off_d_tiles[1],     d_tile_size, !is_w8a8 && pipeline);
-    VTCM_LAYOUT_ALLOC_OPTIONAL(off, off_d_inv_l,        d_tile_size, !is_w8a8);
 
     // Group B & C share start offset (Group B tiles must be 2KB aligned)
     size_t off_group_b_c = hex_align_up(off, HTP_FA_HMX_TILE_SIZE);
@@ -292,7 +293,7 @@ static inline void hmx_fa_vtcm_layout_build(struct hmx_fa_vtcm_layout * L,
     VTCM_LAYOUT_ALLOC_OPTIONAL(off_group_b, off_do_tiles,   do_tile_size, is_w8a8);
     VTCM_LAYOUT_ALLOC(off_group_b, off_s_rowmax,      col_vec_size);
     VTCM_LAYOUT_ALLOC(off_group_b, off_p_rowsum,      col_vec_size);
-    VTCM_LAYOUT_ALLOC(off_group_b, off_row_bufs,      row_vec_size * (is_w8a8 ? 4 : 2) * n_hvx);
+    VTCM_LAYOUT_ALLOC(off_group_b, off_row_bufs,      row_vec_size * 4 * n_hvx);
     VTCM_LAYOUT_ALLOC_OPTIONAL(off_group_b, off_k_scales[0],  k_scales_size,  is_w8a8);
     VTCM_LAYOUT_ALLOC_OPTIONAL(off_group_b, off_k_scales[1],  k_scales_size,  is_w8a8 && pipeline);
     VTCM_LAYOUT_ALLOC_OPTIONAL(off_group_b, off_v_scales[0],  v_scales_size,  is_w8a8);
@@ -340,13 +341,11 @@ static inline void hmx_fa_vtcm_layout_build(struct hmx_fa_vtcm_layout * L,
     L->col_vec_bytes       = col_vec_size;
     L->s_tile_bytes        = s_tile_size;
     L->p_tile_bytes        = p_tile_size;
-    // Measured from the actual offsets rather than assumed to be N * d_tile_size, so
-    // that inserting a region between them (or adding padding to VTCM_LAYOUT_ALLOC)
-    // cannot silently leave the tail of the run unzeroed.
-    L->d_tile_bytes        = is_w8a8 ? 0 : ((L->off_d_inv_l + d_tile_size) - L->off_d_tiles[0]);
+    L->d_tile_bytes        = is_w8a8 ? 0 : ((pipeline ? 2u : 1u) * d_tile_size);
     L->o_f32_bytes         = is_w8a8 ? o_f32_size : 0;
     L->m_line_bytes        = m_line_size;
     L->m_buf_slot_bytes    = m_buf_slot;
+    L->group_b_bytes       = group_b_size;
     L->k_raw_row_padded    = k_raw_row_padded;
     L->v_raw_row_padded    = v_raw_row_padded;
     L->row_buf_stride      = row_vec_size / 128;
