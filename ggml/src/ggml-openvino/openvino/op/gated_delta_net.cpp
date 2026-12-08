@@ -631,9 +631,20 @@ OutputVector translate_recurrent_gated_delta_net_replay(const NodeContext & cont
             k = std::make_shared<ov::op::v0::NormalizeL2>(raw_k, axis, k_eps, ov::op::EpsMode::ADD);
         }
     }
-    return ov::recurrent_replay::build({
-        q, k, v, banks[0], context.get_input(3), context.get_input(4),
-        banks[1], banks[2], banks[3], banks[4], banks[5], banks[6]}, false);
+    // The replay graph reads the head count and the width of the gate and beta from their shapes, which the
+    // translation of their producers can leave dynamic. Take them from the GGML shapes.
+    auto static_heads = [&](int index) -> Output<Node> {
+        const auto ggml_shape = context.get_input_shape(index);
+        return std::make_shared<ov::op::v1::Reshape>(
+            context.get_input(index),
+            ov::op::v0::Constant::create(
+                ov::element::i64, {4},
+                std::vector<int64_t>{0, 0, ggml_shape[2].get_length(), ggml_shape[3].get_length()}),
+            true);
+    };
+    return ov::recurrent_replay::build({q, k, v, banks[0], static_heads(3), static_heads(4), banks[1], banks[2],
+                                        banks[3], banks[4], banks[5], banks[6]},
+                                       false);
 }
 
 static OutputVector translate_gated_delta_net_ref(const NodeContext & context) {

@@ -2203,6 +2203,20 @@ void GgmlOvDecoder::add_extra_inputs() {
             const auto B = gdn->src[2]->ne[3];
             const ggml_tensor * rows = gdn->src[5];
             while (rows && (rows->op == GGML_OP_VIEW || rows->op == GGML_OP_RESHAPE)) rows = rows->src[0];
+            if (rows && rows->op == GGML_OP_NONE) {
+                // the states are read in place from the cache: take the gather that moves them into their cells
+                const ggml_tensor * bank = rows;
+                rows = nullptr;
+                for (int j = 0; j < m_cgraph->n_nodes && !rows; ++j) {
+                    const ggml_tensor * src = m_cgraph->nodes[j]->src[0];
+                    while (src && (src->op == GGML_OP_VIEW || src->op == GGML_OP_RESHAPE)) {
+                        src = src->src[0];
+                    }
+                    if (m_cgraph->nodes[j]->op == GGML_OP_GET_ROWS && src == bank) {
+                        rows = m_cgraph->nodes[j];
+                    }
+                }
+            }
             if (!rows || rows->op != GGML_OP_GET_ROWS) continue;
             rows = rows->src[1];
             while (rows && rows->op == GGML_OP_VIEW) rows = rows->src[0];
