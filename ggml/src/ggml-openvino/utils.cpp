@@ -2003,6 +2003,50 @@ enum ggml_status ov_graph_compute_dynamic(ggml_cgraph * cgraph, const std::share
     return GGML_STATUS_SUCCESS;
 }
 
+// The row indices of every cache a SET_ROWS of the graph writes.
+static std::map<const ggml_tensor *, const ggml_tensor *> set_rows_indices(const ggml_cgraph * cgraph) {
+    std::map<const ggml_tensor *, const ggml_tensor *> indices;
+    for (int n = 0; n < cgraph->n_nodes; n++) {
+        const auto * node = cgraph->nodes[n];
+        if (node->op == GGML_OP_SET_ROWS && node->view_src) {
+            indices[node->view_src] = node->src[1];
+        }
+    }
+    return indices;
+}
+
+static int64_t row_index_at(const ggml_tensor * idx, size_t r) {
+    return idx->type == GGML_TYPE_I64 ? static_cast<const int64_t *>(idx->data)[r] :
+                                        static_cast<const int32_t *>(idx->data)[r];
+}
+
+// A KV cache output that DecodeKvRowOutputs cut to the new row.
+static bool is_kv_row_output(ov::InferRequest & request, size_t output_index, const ggml_tensor * cache) {
+    if (!ggml_openvino_npu_decode_kv_rows_enabled() ||
+        (strncmp(cache->name, "cache_k_l", 9) != 0 && strncmp(cache->name, "cache_v_l", 9) != 0)) {
+        return false;
+    }
+    const auto output = request.get_compiled_model().output(output_index);
+    return ov::shape_size(output.get_shape()) * output.get_element_type().size() == cache->nb[1];
+}
+
+// Copies the new KV rows of token |row| of the graph into their caches.
+static void write_kv_rows(ov::InferRequest & request,
+                          const std::vector<std::pair<size_t, const ggml_tensor *>> & kv_rows,
+                          const ggml_cgraph * cgraph,
+                          size_t row) {
+    if (kv_rows.empty()) {
+        return;
+    }
+    const auto indices = set_rows_indices(cgraph);
+    for (const auto & [output_index, cache] : kv_rows) {
+        const int64_t slot = row_index_at(indices.at(cache), row);
+        GGML_ASSERT(slot >= 0 && slot < ggml_nrows(cache));
+        const auto new_row = request.get_output_tensor(output_index);
+        std::memcpy(static_cast<char *>(cache->data) + slot * cache->nb[1], new_row.data(), cache->nb[1]);
+    }
+}
+
 static uint64_t static_model_salt(uint64_t base_extra, bool prefill, int chunk, int attn, int attn_swa, bool unfold) {
     uint64_t h = base_extra;
     h = h * 131 + (prefill ? 1u : 0u);
@@ -2329,6 +2373,10 @@ static uint64_t static_cache_base_extra(bool weightless_bank, bool kv_only_prefi
                               "GGML_OPENVINO_NPU_COMPILER_TYPE", "GGML_OPENVINO_NPUW_FUNCALL_FOR_ALL",
                               "GGML_OPENVINO_NPUW_UNFOLD_IREQS", "GGML_OPENVINO_COMPILATION_NUM_THREADS"}) {
         base_extra = ggml_openvino_model_cache_mix_string(base_extra, ggml_openvino_getenv_str(name));
+    }
+    // Only when set, so that the caches built without it stay valid.
+    if (ggml_openvino_npu_decode_kv_rows_enabled()) {
+        base_extra = base_extra * 131 + 1;
     }
     return base_extra;
 }
@@ -2885,15 +2933,8 @@ enum ggml_status ov_graph_compute_static(ggml_cgraph * cgraph, const std::shared
             const auto layer = extract_layer_from_name(name);
             return layer.has_value() && !ggml_decoder->is_swa_layer(*layer);
         };
-        std::map<const ggml_tensor *, const ggml_tensor *> set_rows_indices;
-        if (vt_rows) {
-            for (int n = 0; n < cgraph->n_nodes; n++) {
-                const auto * node = cgraph->nodes[n];
-                if (node->op == GGML_OP_SET_ROWS && node->view_src) {
-                    set_rows_indices[node->view_src] = node->src[1];
-                }
-            }
-        }
+        const auto vt_rows_indices =
+            vt_rows ? set_rows_indices(cgraph) : std::map<const ggml_tensor *, const ggml_tensor *>();
         for (int chunk_index = 0; chunk_index * prefill_chunk_size < inp_len; chunk_index++) {
             const int64_t chunk_start = static_cast<int64_t>(chunk_index) * prefill_chunk_size;
             const int64_t chunk_valid_len = std::min<int64_t>(prefill_chunk_size, inp_len - chunk_start);
@@ -2941,10 +2982,9 @@ enum ggml_status ov_graph_compute_static(ggml_cgraph * cgraph, const std::shared
                         continue;
                     }
                     const auto * kv_tensor = model_outputs.at(ov_output_names_local[i]);
-                    const auto * idx = set_rows_indices.at(kv_tensor);
-                    auto row_index = [&](size_t r) -> int64_t {
-                        return idx->type == GGML_TYPE_I64 ? static_cast<const int64_t *>(idx->data)[base_row + r] :
-                                                            static_cast<const int32_t *>(idx->data)[base_row + r];
+                    const auto * idx = vt_rows_indices.at(kv_tensor);
+                    auto row_index = [&](size_t r) {
+                        return row_index_at(idx, base_row + r);
                     };
                     const auto rows = infer_request->get_output_tensor(i);
                     for (size_t r0 = 0; r0 < valid;) {
@@ -3019,9 +3059,14 @@ enum ggml_status ov_graph_compute_static(ggml_cgraph * cgraph, const std::shared
                         step_request->set_input_tensor(i, input_tensor);
                     }
                     const auto & model_outputs = ggml_decoder->get_model_outputs();
+                    std::vector<std::pair<size_t, const ggml_tensor *>> kv_row_outputs;
                     for (size_t i = 0; i < step.output_names.size(); i++) {
                         auto it = model_outputs.find(step.output_names[i]);
                         if (it == model_outputs.end() || ggml_nbytes(it->second) == 0) {
+                            continue;
+                        }
+                        if (is_kv_row_output(*step_request, i, it->second)) {
+                            kv_row_outputs.emplace_back(i, it->second);
                             continue;
                         }
                         step_request->set_output_tensor(
@@ -3029,6 +3074,7 @@ enum ggml_status ov_graph_compute_static(ggml_cgraph * cgraph, const std::shared
                     }
                     const int64_t decode_start = ggml_time_us();
                     step_request->infer();
+                    write_kv_rows(*step_request, kv_row_outputs, cgraph, static_cast<size_t>(row));
                     const int64_t decode_us = ggml_time_us() - decode_start;
                     ov_raw_infer_total += decode_us;
                     if (ggml_openvino_getenv_int("GGML_OPENVINO_PROFILING")) {
@@ -3074,6 +3120,7 @@ enum ggml_status ov_graph_compute_static(ggml_cgraph * cgraph, const std::shared
             }
         }
 
+        std::vector<std::pair<size_t, const ggml_tensor *>> kv_row_outputs;
         for (size_t i = 0; i < ov_output_names_local.size(); i++) {
             const auto & model_outputs = ggml_decoder->get_model_outputs();
             auto model_output_it = model_outputs.find(ov_output_names_local[i]);
@@ -3084,12 +3131,17 @@ enum ggml_status ov_graph_compute_static(ggml_cgraph * cgraph, const std::shared
             if (ggml_nbytes(ggml_tensor) == 0) {
                 continue;
             }
+            if (is_kv_row_output(*infer_request, i, ggml_tensor)) {
+                kv_row_outputs.emplace_back(i, ggml_tensor);
+                continue;
+            }
             auto output_tensor = create_ov_output_tensor(ggml_decoder, infer_request, i, ggml_tensor);
             infer_request->set_output_tensor(i, output_tensor);
         }
 
         ov_raw_infer_start = ggml_time_us();
         infer_request->infer();
+        write_kv_rows(*infer_request, kv_row_outputs, cgraph, 0);
         infer_end_time = ggml_time_us();
         ov_raw_infer_total = infer_end_time - ov_raw_infer_start;
 

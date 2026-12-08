@@ -199,6 +199,7 @@ constexpr env_var env_vars[] = {
     {"GGML_OPENVINO_GPU_KV_ROUND_UP", env_type::BOOL},
     {"GGML_OPENVINO_NPU_HFA_PREFILL", env_type::BOOL},
     {"GGML_OPENVINO_NPU_DECODE_UNFOLD", env_type::BOOL},
+    {"GGML_OPENVINO_NPU_DECODE_KV_ROWS", env_type::BOOL},
     {"GGML_OPENVINO_SELF_CONTAINED_MMAP", env_type::BOOL},
     {"GGML_OPENVINO_KV_ONLY_PREFILL", env_type::BOOL},
     {"GGML_OPENVINO_NPU_HOST_GATHER", env_type::BOOL},
@@ -665,6 +666,12 @@ bool ggml_openvino_npu_hfa_prefill_enabled() {
 
 bool ggml_openvino_npu_decode_unfold_enabled() {
     return ggml_openvino_getenv_int("GGML_OPENVINO_NPU_DECODE_UNFOLD") != 0;
+}
+
+// The host copies the new rows into the ggml KV buffer, but on-demand KV binds other storage.
+bool ggml_openvino_npu_decode_kv_rows_enabled() {
+    return ggml_openvino_is_npu() && ggml_openvino_getenv_int("GGML_OPENVINO_NPU_DECODE_KV_ROWS") != 0 &&
+           !ggml_openvino_npu_kv_on_demand_enabled();
 }
 
 int ggml_openvino_npu_decode_bucket() {
