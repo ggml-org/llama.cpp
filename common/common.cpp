@@ -1238,6 +1238,9 @@ common_gguf_info common_get_gguf_info(const std::string & fname) {
 
 void common_fit_apply(common_params & params, llama_model_params & mparams, llama_context_params & cparams) {
     if (!params.fit_params) {
+        if (params.moe_cache_size < 0) {
+            COM_WRN("%s", "--moe-cache-mib auto requires --fit, MoE cache disabled\n");
+        }
         return;
     }
 
@@ -1271,6 +1274,7 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
         params.fit_params_target.data(),
         params.fit_params_min_ctx,
         has_draft || spec_mtp ? &extra : nullptr,
+        params.moe_cache_size < 0,
         params.verbosity >= LOG_LEVEL_DEBUG ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR);
 }
 
@@ -1279,9 +1283,22 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
     auto mparams = common_model_params_to_llama(params);
     auto cparams = common_context_params_to_llama(params);
 
+    // restore fit-mutated placement buffers after load so reloading (e.g. server wakeup) re-fits cleanly
+    float saved_tensor_split[128];
+    std::vector<llama_model_tensor_buft_override> saved_tbo;
+    if (params.fit_params) {
+        std::copy(std::begin(params.tensor_split), std::end(params.tensor_split), saved_tensor_split);
+        saved_tbo = params.tensor_buft_overrides;
+    }
+
     common_fit_apply(params, mparams, cparams);
 
     llama_model * model = common_model_load(params.model.get_paths(), mparams);
+
+    if (params.fit_params) {
+        std::copy(std::begin(saved_tensor_split), std::end(saved_tensor_split), params.tensor_split);
+        params.tensor_buft_overrides = std::move(saved_tbo);
+    }
     if (model == NULL) {
         return;
     }
@@ -1778,7 +1795,7 @@ struct llama_context_params common_context_params_to_llama(const common_params &
     cparams.type_k = params.cache_type_k;
     cparams.type_v = params.cache_type_v;
 
-    cparams.moe_cache_size      = params.moe_cache_size;
+    cparams.moe_cache_size      = params.moe_cache_size > 0 ? (size_t) params.moe_cache_size : 0;
     cparams.moe_cache_cpu_share = params.moe_cache_cpu_share;
 
     return cparams;

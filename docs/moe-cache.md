@@ -4,8 +4,10 @@ When the experts of MoE layers stay in host memory (`-cmoe`, `-ncmoe`, `-ot`), t
 
 | Argument | |
 |---|---|
-| `--moe-cache-mib N` | cache size in MiB, split among the GPUs like the layers (default: 0, disabled) |
+| `--moe-cache-mib N` | cache size in MiB, or `auto` to size it during `--fit`, split among the GPUs like the layers (default: 0, disabled) |
 | `--moe-cache-cpu-share F` | share of the cache misses computed on the CPU from the host experts instead of uploaded, once the cache is full (default: 0) |
+
+With `--moe-cache-mib auto` (and `--fit` enabled), the remaining VRAM on discrete GPUs after fitting dense weights, KV cache, and `--fit-target` margins is used for the MoE cache instead of statically offloading only a subset of MoE layers. If `-cmoe`, `-ncmoe`, or `-ot` is already set and the requested context fits in VRAM, `--fit` preserves that placement and sizes the cache to the remaining free VRAM (when `-c` is omitted and the trained context exceeds VRAM, `--fit` prioritizes context size). If the available VRAM is too small to hold at least three tokens worth of active experts, `--fit` falls back to static layer offloading.
 
 With the CUDA backend and host experts that are loaded into pinned memory (`-lm none`, `-lm mlock`, `-lm dio`), batches of up to 8 tokens look up the cache and copy the missing experts on the device, within the graph, without a round trip to the host per layer. This is used without a CPU share and not with mmap'd experts, also when they are pinned in place; `LLAMA_MOE_CACHE_IN_GRAPH=0` turns it off.
 

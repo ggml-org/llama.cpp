@@ -96,12 +96,14 @@ static void test(void) {
         base.n_parallel = 4;
         base.n_outputs_max_per_seq = 8;
         base.n_ubatch = 512;
+        base.moe_cache_size = -1;
 
         {
             const auto draft = common_base_params_to_speculative(base);
             assert(draft.n_outputs_max == 4);
             assert(draft.n_outputs_max_per_seq == 1);
             assert(draft.n_ubatch == 512); // inherits the target by default
+            assert(draft.moe_cache_size == 0);
         }
 
         base.speculative.draft.n_ubatch = 8;
@@ -371,6 +373,33 @@ static void test(void) {
         assert(false == common_params_parse(argv.size(), list_str_to_char(argv).data(), p_fitt, LLAMA_EXAMPLE_COMMON));
     }
 
+    {
+        common_params p_mc;
+        argv = {"binary_name", "-m", "model.gguf", "--moe-cache-mib", " auto "};
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), p_mc, LLAMA_EXAMPLE_COMMON));
+        assert(p_mc.moe_cache_size == -1);
+        assert(common_context_params_to_llama(p_mc).moe_cache_size == 0);
+
+        argv = {"binary_name", "-m", "model.gguf", "--moe-cache-mib", " 2048 "};
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), p_mc, LLAMA_EXAMPLE_COMMON));
+        assert(p_mc.moe_cache_size == int64_t(2048) * 1024 * 1024);
+        assert(common_context_params_to_llama(p_mc).moe_cache_size == size_t(2048) * 1024 * 1024);
+
+        argv = {"binary_name", "-m", "model.gguf", "--moe-cache-mib", "auto"};
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), p_mc, LLAMA_EXAMPLE_COMMON));
+        assert(p_mc.moe_cache_size == -1);
+
+        argv = {"binary_name", "-m", "model.gguf", "--moe-cache-mib", "0"};
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), p_mc, LLAMA_EXAMPLE_COMMON));
+        assert(p_mc.moe_cache_size == 0);
+
+        const char * bad_moe_cache[] = {"-0", "-1", "123abc", "foo", "", "   ", "9000000000000", "99999999999999999999"};
+        for (const char * bad : bad_moe_cache) {
+            argv = {"binary_name", "-m", "model.gguf", "--moe-cache-mib", bad};
+            assert(false == common_params_parse(argv.size(), list_str_to_char(argv).data(), p_mc, LLAMA_EXAMPLE_COMMON));
+        }
+    }
+
 // skip this part on windows, because setenv is not supported
 #ifdef _WIN32
     printf("test-arg-parser: skip on windows build\n");
@@ -429,6 +458,17 @@ static void test(void) {
     assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_COMMON));
     assert(params.model.path == "overwritten.gguf");
     assert(params.cpuparams.n_threads == 1010);
+
+    setenv("LLAMA_ARG_MOE_CACHE_MIB", "auto", true);
+    argv = {"binary_name"};
+    assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_COMMON));
+    assert(params.moe_cache_size == -1);
+
+    argv = {"binary_name", "--moe-cache-mib", "0"};
+    assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_COMMON));
+    assert(params.moe_cache_size == 0);
+
+    setenv("LLAMA_ARG_MOE_CACHE_MIB", "0", true);
 #endif // _WIN32
 
     printf("test-arg-parser: test download functions\n\n");

@@ -109,8 +109,9 @@ struct llama_device_memory_data {
 // TODO: convert to C-style data structure
 using llama_memory_breakdown = std::map<ggml_backend_buffer_type_t, llama_memory_breakdown_data>;
 
-LLAMA_API int32_t llama_model_n_expert (const struct llama_model * model);
-LLAMA_API int32_t llama_model_n_devices(const struct llama_model * model);
+LLAMA_API int32_t llama_model_n_expert     (const struct llama_model * model);
+LLAMA_API int32_t llama_model_n_expert_used(const llama_model * model);
+LLAMA_API int32_t llama_model_n_devices    (const struct llama_model * model);
 
 LLAMA_API ggml_backend_dev_t llama_model_get_device(const struct llama_model * model, int i);
 

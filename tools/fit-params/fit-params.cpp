@@ -33,6 +33,7 @@ int llama_fit_params(int argc, char ** argv) {
         const common_params_fit_status status = common_fit_params(params.model.get_paths(), &mparams, &cparams,
                 params.tensor_split, params.tensor_buft_overrides.data(), params.fit_params_target.data(), params.fit_params_min_ctx,
                 nullptr,
+                params.moe_cache_size < 0,
                 params.verbosity >= LOG_LEVEL_DEBUG ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR);
         if (status != COMMON_PARAMS_FIT_STATUS_SUCCESS) {
             LOG_ERR("%s: failed to fit CLI arguments to free memory, exiting...\n", __func__);
@@ -46,6 +47,9 @@ int llama_fit_params(int argc, char ** argv) {
         size_t nd = llama_max_devices();
         while (nd > 1 && mparams.tensor_split[nd - 1] == 0.0f) {
             nd--;
+        }
+        if (nd == 1 && mparams.tensor_split[0] != 0.0f) {
+            nd = 2;
         }
         if (nd > 1) {
             for (size_t id = 0; id < nd; id++) {
@@ -65,8 +69,15 @@ int llama_fit_params(int argc, char ** argv) {
             printf("%s%s=%s", itbo > 0 ? "," : "", mparams.tensor_buft_overrides[itbo].pattern, ggml_backend_buft_name(mparams.tensor_buft_overrides[itbo].buft));
             any_tbo = true;
         }
-        printf("%s\n", any_tbo ? "\"" : "");
+        printf("%s", any_tbo ? "\"" : "");
+        if (cparams.moe_cache_size > 0) {
+            printf(" --moe-cache-mib %zu", cparams.moe_cache_size / (1024 * 1024));
+        }
+        printf("\n");
     } else {
+        if (params.moe_cache_size < 0) {
+            LOG_WRN("%s: --moe-cache-mib auto is ignored with --fit-print\n", __func__);
+        }
         LOG_INF("%s: printing estimated memory in MiB to stdout (device, model, context, compute) ...\n", __func__);
         common_log_flush(common_log_main());
 

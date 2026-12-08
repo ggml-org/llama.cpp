@@ -2762,12 +2762,23 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_env("LLAMA_ARG_N_CPU_MOE"));
     add_opt(common_arg(
         {"--moe-cache-mib"}, "N",
-        "GPU cache size in MiB for the MoE experts kept in the CPU. with multiple GPUs, it is split among them like the layers (--tensor-split) (default: 0, disabled)",
-        [](common_params & params, int value) {
-            if (value < 0) {
+        "GPU cache size in MiB for the MoE experts kept in the CPU, or 'auto' to size it during --fit. with multiple GPUs, it is split among them like the layers (--tensor-split) (default: 0, disabled)",
+        [](common_params & params, const std::string & value) {
+            const std::string trimmed = string_strip(value);
+            if (trimmed == "auto") {
+                params.moe_cache_size = -1;
+                return;
+            }
+            if (trimmed.empty() || trimmed[0] == '-') {
                 throw std::invalid_argument("invalid value");
             }
-            params.moe_cache_size = (size_t) value*1024*1024;
+            size_t pos = 0;
+            const int64_t mib = std::stoll(trimmed, &pos);
+            const uint64_t max_mib = std::min<uint64_t>(INT64_MAX, SIZE_MAX) / (1024 * 1024);
+            if (pos != trimmed.size() || mib < 0 || uint64_t(mib) > max_mib) {
+                throw std::invalid_argument("invalid value");
+            }
+            params.moe_cache_size = mib * 1024 * 1024;
         }
     ).set_env("LLAMA_ARG_MOE_CACHE_MIB"));
     add_opt(common_arg(
