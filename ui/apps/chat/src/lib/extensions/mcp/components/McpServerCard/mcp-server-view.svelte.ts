@@ -3,6 +3,7 @@
  * plain words, and what its last connection reported.
  */
 
+import { detectMcpTransportFromUrl, type MCPTransportType } from '@ggml-org/llama-mcp';
 import {
 	MCP_SERVER_CARD_TEXT as TEXT,
 	MCP_STATUS_LAMP_CLASS as LAMP,
@@ -11,7 +12,6 @@ import {
 import { HealthCheckStatus } from '#lib/extensions/mcp/enums.ts';
 import { mcpOAuthFlow } from '#lib/extensions/mcp/oauth/flow.svelte.ts';
 import { mcpStore } from '#lib/extensions/mcp/stores/index.svelte.ts';
-import { detectMcpTransportFromUrl, type MCPTransportType } from '@ggml-org/llama-mcp';
 import type { HealthCheckState } from '#lib/extensions/mcp/types.ts';
 import type { MCPServerSettingsEntry } from '#lib/types/index.ts';
 import { urlWithoutScheme } from '#lib/utils/index.ts';

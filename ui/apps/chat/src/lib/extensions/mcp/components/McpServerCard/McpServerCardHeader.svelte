@@ -1,8 +1,8 @@
 <script lang="ts">
 	import type { MCPServerInfo } from '@ggml-org/llama-mcp';
-	import { McpServerIdentity } from '#lib/extensions/mcp/components/index.ts';
 	import { Switch } from '@ggml-org/llama-ui/ui/switch';
 	import { ChevronRight } from '@lucide/svelte';
+	import { McpServerIdentity } from '#lib/extensions/mcp/components/index.ts';
 	import { MCP_SERVER_CARD_TEXT as TEXT } from '#lib/extensions/mcp/constants/index.ts';
 	import type { Snippet } from 'svelte';
 

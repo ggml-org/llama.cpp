@@ -11,7 +11,6 @@
 
 import { isHuggingFaceMcpUrl } from '@ggml-org/llama-huggingface';
 import {
-	detectMcpTransportFromUrl,
 	getMcpIconUrl,
 	type GetPromptResult,
 	type ListChangedHandlers,
@@ -22,7 +21,7 @@ import {
 	type MCPServerConfig,
 	type Tool
 } from '@ggml-org/llama-mcp';
-import { AGENT_ENABLED, SETTINGS_KEYS } from '#lib/constants/index.ts';
+import { SETTINGS_KEYS } from '#lib/constants/index.ts';
 import { CACHE, DEFAULT_MCP_CONFIG, MCP_SERVER_ID_PREFIX } from '#lib/constants/index.ts';
 import { ColorMode, ServerToolType } from '#lib/enums/index.ts';
 import { bearerTokenOf } from '#lib/extensions/mcp/bearer-token.ts';

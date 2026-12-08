@@ -3,13 +3,13 @@
  * tools are on, in the same words as an MCP server's by URL, and the tools themselves.
  */
 
+import { ToolSource } from '#lib/enums/index.ts';
 import {
 	MCP_SERVER_CARD_TEXT as TEXT,
 	MCP_STATUS_LAMP_CLASS as LAMP,
 	MCP_STATUS_SEPARATOR
 } from '#lib/extensions/mcp/constants/index.ts';
 import type { LlamaServerMcpServer } from '#lib/extensions/mcp/llama-server.ts';
-import { ToolSource } from '#lib/enums/index.ts';
 // direct import of the store, not via the barrel, to avoid circular deps
 import { toolsStore } from '#lib/stores/tools.svelte.ts';
 

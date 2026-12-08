@@ -1,17 +1,17 @@
 <script lang="ts">
-	import McpServerTransportBadge from '#lib/extensions/mcp/components/McpServerTransportBadge.svelte';
-	import { useMcpServerView } from '#lib/extensions/mcp/components/McpServerCard/mcp-server-view.svelte.ts';
+	import { Badge } from '@ggml-org/llama-ui/ui/badge';
+	import * as Card from '@ggml-org/llama-ui/ui/card';
+	import { Skeleton } from '@ggml-org/llama-ui/ui/skeleton';
 	import {
 		McpServerCardActions,
 		McpServerCardDeleteDialog,
 		McpServerCardHeader
 	} from '#lib/extensions/mcp/components/index.ts';
+	import { useMcpServerView } from '#lib/extensions/mcp/components/McpServerCard/mcp-server-view.svelte.ts';
 	import McpServerCardHuggingFace from '#lib/extensions/mcp/components/McpServerCard/McpServerCardHuggingFace.svelte';
 	import McpServerCardSignIn from '#lib/extensions/mcp/components/McpServerCard/McpServerCardSignIn.svelte';
 	import McpServerCardToken from '#lib/extensions/mcp/components/McpServerCard/McpServerCardToken.svelte';
-	import { Badge } from '@ggml-org/llama-ui/ui/badge';
-	import * as Card from '@ggml-org/llama-ui/ui/card';
-	import { Skeleton } from '@ggml-org/llama-ui/ui/skeleton';
+	import McpServerTransportBadge from '#lib/extensions/mcp/components/McpServerTransportBadge.svelte';
 	import {
 		MCP_AUTH_REJECTED_PATTERN,
 		MCP_SERVER_CARD_SURFACE_CLASS,

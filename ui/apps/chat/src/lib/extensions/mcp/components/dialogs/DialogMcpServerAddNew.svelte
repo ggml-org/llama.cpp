@@ -1,19 +1,4 @@
 <script lang="ts">
-	import {
-		McpAuthRequirement,
-		mcpOAuthRedirectUrl,
-		probeMcpAuth,
-		REDACTED_HEADERS
-	} from '#lib/extensions/mcp/client.ts';
-	import { RECOMMENDED_MCP_SERVERS } from '#lib/extensions/mcp/constants/index.ts';
-	import { HealthCheckStatus } from '#lib/extensions/mcp/enums.ts';
-	import { huggingFaceAccountCanSignIn } from '#lib/extensions/mcp/hf-account.ts';
-	import { llamaServerMcpServers } from '#lib/extensions/mcp/llama-server.ts';
-	import { mcpOAuthFlow } from '#lib/extensions/mcp/oauth/flow.svelte.ts';
-	import { mcpStore } from '#lib/extensions/mcp/stores/index.svelte.ts';
-	import { enableAllToolsForServer } from '#lib/extensions/mcp/tools.ts';
-	import { McpServerCardCompact, McpServerForm } from '#lib/extensions/mcp/components/index.ts';
-	import McpLlamaServerHowTo from '#lib/extensions/mcp/components/McpLlamaServerHowTo.svelte';
 	import { isHuggingFaceMcpUrl } from '@ggml-org/llama-huggingface';
 	import { HfLogo } from '@ggml-org/llama-huggingface/svelte';
 	import { ModelOrgAvatar } from '@ggml-org/llama-ui/models';
@@ -31,6 +16,21 @@
 		MCP_SERVER_ID_PREFIX
 	} from '#lib/constants/index.ts';
 	import { BooleanString } from '#lib/enums/index.ts';
+	import {
+		McpAuthRequirement,
+		mcpOAuthRedirectUrl,
+		probeMcpAuth,
+		REDACTED_HEADERS
+	} from '#lib/extensions/mcp/client.ts';
+	import { McpServerCardCompact, McpServerForm } from '#lib/extensions/mcp/components/index.ts';
+	import McpLlamaServerHowTo from '#lib/extensions/mcp/components/McpLlamaServerHowTo.svelte';
+	import { RECOMMENDED_MCP_SERVERS } from '#lib/extensions/mcp/constants/index.ts';
+	import { HealthCheckStatus } from '#lib/extensions/mcp/enums.ts';
+	import { huggingFaceAccountCanSignIn } from '#lib/extensions/mcp/hf-account.ts';
+	import { llamaServerMcpServers } from '#lib/extensions/mcp/llama-server.ts';
+	import { mcpOAuthFlow } from '#lib/extensions/mcp/oauth/flow.svelte.ts';
+	import { mcpStore } from '#lib/extensions/mcp/stores/index.svelte.ts';
+	import { enableAllToolsForServer } from '#lib/extensions/mcp/tools.ts';
 	import { deviceStore, huggingFace } from '#lib/stores/index.ts';
 	import {
 		canonicalizeServerUrl,

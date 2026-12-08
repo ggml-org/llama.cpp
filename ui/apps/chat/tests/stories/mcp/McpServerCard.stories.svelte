@@ -48,14 +48,13 @@
 	beforeEach={seedSignInStates}
 	name="Sign-in"
 	play={async ({ canvas }) => {
-		await expect(
-			await canvas.findByRole('button', { name: 'Sign in with auth.example.com' })
-		).toBeInTheDocument();
-		await expect(
-			canvas.getByText('Finish signing in in the window that opened.')
-		).toBeInTheDocument();
+		await expect(await canvas.findByText('Sign in required')).toBeInTheDocument();
+		await expect(canvas.getByRole('button', { name: 'Sign in' })).toBeInTheDocument();
+		await expect(canvas.getByText('Finish signing in')).toBeInTheDocument();
 		await expect(canvas.getByLabelText('Client ID')).toBeInTheDocument();
-		await expect(canvas.getByText('Signed in with auth.example.com')).toBeInTheDocument();
+		// The gallery labels its item with the same words as the card's status
+		await expect(canvas.getAllByText('Signed in').length).toBeGreaterThan(1);
+		await expect(canvas.getAllByText('With auth.example.com.')).toHaveLength(2);
 		await expect(canvas.getByRole('button', { name: 'Sign out' })).toBeInTheDocument();
 	}}
 >

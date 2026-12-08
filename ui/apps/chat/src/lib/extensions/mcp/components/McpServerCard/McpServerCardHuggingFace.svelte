@@ -1,15 +1,15 @@
 <script lang="ts">
-	import { bearerTokenOf } from '#lib/extensions/mcp/bearer-token.ts';
-	import { MCP_SIGN_IN_TEXT as TEXT } from '#lib/extensions/mcp/constants/index.ts';
-	import { huggingFaceAccountCanSignIn } from '#lib/extensions/mcp/hf-account.ts';
-	import { mcpStore } from '#lib/extensions/mcp/stores/index.svelte.ts';
-	import McpServerCardSignInRow from '#lib/extensions/mcp/components/McpServerCard/McpServerCardSignInRow.svelte';
 	import { isHuggingFaceMcpUrl } from '@ggml-org/llama-huggingface';
 	import { HfLogo } from '@ggml-org/llama-huggingface/svelte';
 	import { ModelOrgAvatar } from '@ggml-org/llama-ui/models';
 	import { Button } from '@ggml-org/llama-ui/ui/button';
 	import { Loader2, LogIn, ShieldCheck } from '@lucide/svelte';
 	import { HUGGING_FACE_ENABLED } from '#lib/constants/index.ts';
+	import { bearerTokenOf } from '#lib/extensions/mcp/bearer-token.ts';
+	import McpServerCardSignInRow from '#lib/extensions/mcp/components/McpServerCard/McpServerCardSignInRow.svelte';
+	import { MCP_SIGN_IN_TEXT as TEXT } from '#lib/extensions/mcp/constants/index.ts';
+	import { huggingFaceAccountCanSignIn } from '#lib/extensions/mcp/hf-account.ts';
+	import { mcpStore } from '#lib/extensions/mcp/stores/index.svelte.ts';
 	import { huggingFace } from '#lib/stores/index.ts';
 	import type { MCPServerSettingsEntry } from '#lib/types/index.ts';
 

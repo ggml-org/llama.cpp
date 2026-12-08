@@ -1,19 +1,19 @@
 <!-- An MCP server llama-server runs, a level below the list, as an MCP server's by URL is: what it
      offers is its tools alone, and its config file is where it is changed -->
 <script lang="ts">
+	import { MetadataChip, MetadataChips } from '@ggml-org/llama-ui/app/metadata';
+	import { Button } from '@ggml-org/llama-ui/ui/button';
+	import { Switch } from '@ggml-org/llama-ui/ui/switch';
+	import { ChevronLeft, Wrench } from '@lucide/svelte';
+	import { McpServerIdentity } from '#lib/extensions/mcp/components/index.ts';
+	import { useLlamaServerView } from '#lib/extensions/mcp/components/llama-server-view.svelte.ts';
+	import McpServerDetailsSection from '#lib/extensions/mcp/components/McpServerCard/McpServerDetailsSection.svelte';
 	import {
 		MCP_LLAMA_SERVER_TEXT as LLAMA_TEXT,
 		MCP_SERVER_CARD_TEXT as TEXT,
 		MCP_STDIO_TRANSPORT_LABEL
 	} from '#lib/extensions/mcp/constants/index.ts';
 	import type { LlamaServerMcpServer } from '#lib/extensions/mcp/llama-server.ts';
-	import { useLlamaServerView } from '#lib/extensions/mcp/components/llama-server-view.svelte.ts';
-	import McpServerDetailsSection from '#lib/extensions/mcp/components/McpServerCard/McpServerDetailsSection.svelte';
-	import { McpServerIdentity } from '#lib/extensions/mcp/components/index.ts';
-	import { MetadataChip, MetadataChips } from '@ggml-org/llama-ui/app/metadata';
-	import { Button } from '@ggml-org/llama-ui/ui/button';
-	import { Switch } from '@ggml-org/llama-ui/ui/switch';
-	import { ChevronLeft, Wrench } from '@lucide/svelte';
 	import { useToolsPanel } from '#lib/hooks/use-tools-panel.svelte.ts';
 
 	interface Props {
@@ -54,8 +54,8 @@
 				<!-- the same switch the + menu and the Tools panel use for this tool -->
 				{#if entry}
 					<Switch
-						aria-label="Use {tool.name}"
 						bind:checked={() => toolsPanel.isToolEnabled(entry), () => toolsPanel.toggleTool(entry)}
+						aria-label="Use {tool.name}"
 						class="mt-0.5 shrink-0"
 						disabled={toolsPanel.isToolParentDisabled(entry)}
 					/>
@@ -111,13 +111,14 @@
 	{#if view.tools.length > 0}
 		{#snippet toolsAll()}
 			{#if view.toolGroup}
+				{@const group = view.toolGroup}
+
 				<Switch
-					aria-label="{TEXT.TOOLS}: {server.name}"
 					bind:checked={
-						() => toolsPanel.isGroupChecked(view.toolGroup),
-						() => view.toolGroup && toolsPanel.toggleGroupByKey(view.toolGroup.key)
+						() => toolsPanel.isGroupChecked(group), () => toolsPanel.toggleGroupByKey(group.key)
 					}
-					disabled={toolsPanel.isGroupDisabled(view.toolGroup)}
+					aria-label="{TEXT.TOOLS}: {server.name}"
+					disabled={toolsPanel.isGroupDisabled(group)}
 				/>
 			{/if}
 		{/snippet}
