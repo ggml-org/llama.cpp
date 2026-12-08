@@ -3190,6 +3190,18 @@ static void test_string_parts(testing & t) {
         res = render("{{ {'n': 1} | tojson(separators=[',', val]) }}", vars);
         t.assert_true("input key separator is input", res.str() == "{\"n\"<|end|>1}" && res.common_mark() != 0);
 
+        res = render("{{ [1, 2] | tojson(separators=[[val], ':']) }}", vars);
+        t.assert_true("input in an array separator is input", res.common_mark() != 0);
+
+        res = render("{{ {'n': 1} | tojson(separators=[',', {'k': val}]) }}", vars);
+        t.assert_true("input in an object separator is input", res.common_mark() != 0);
+
+        res = render("{{ [1, 2] | tojson(separators=[[','], {'k': 1}]) }}", vars);
+        t.assert_true("template array and object separators are not input", res.common_mark() == 0);
+
+        res = render("{{ val | tojson(separators=[[','], {'k': ':'}]) }}", vars);
+        t.assert_true("template array and object separators keep an input result input", res.common_mark() != 0);
+
         res = render("{{ val | tojson(separators=[',', ':']) }}", vars);
         t.assert_true("template separators keep an input result input", res.common_mark() != 0);
 

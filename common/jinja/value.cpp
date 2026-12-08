@@ -275,10 +275,15 @@ static void add_input_text_mark(const string & text, uint32_t & mark, bool & has
 }
 
 // many-to-one: keep in mark only the bits common to every string inside val; numbers and other scalars carry no text
-static void common_string_mark(const value & val, uint32_t & mark, bool & has_string, int depth = 0) {
+// with input_only, unmarked strings are structure and are skipped, as for object keys
+static void common_string_mark(const value & val, uint32_t & mark, bool & has_string, bool input_only = false, int depth = 0) {
     if (is_val<value_string>(val)) {
-        has_string = true;
-        mark &= val->as_string().common_mark();
+        if (input_only) {
+            add_input_text_mark(val->as_string(), mark, has_string);
+        } else {
+            has_string = true;
+            mark &= val->as_string().common_mark();
+        }
         return;
     }
     if ((is_val<value_array>(val) || is_val<value_object>(val)) && depth >= JINJA_RECURSIVE_LIMIT) {
@@ -286,14 +291,14 @@ static void common_string_mark(const value & val, uint32_t & mark, bool & has_st
     }
     if (is_val<value_array>(val)) {
         for (const auto & item : val->as_array()) {
-            common_string_mark(item, mark, has_string, depth + 1);
+            common_string_mark(item, mark, has_string, input_only, depth + 1);
         }
     } else if (is_val<value_object>(val)) {
         for (const auto & pair : val->as_ordered_object()) {
             if (is_val<value_string>(pair.first)) {
                 add_input_text_mark(pair.first->as_string(), mark, has_string);
             }
-            common_string_mark(pair.second, mark, has_string, depth + 1);
+            common_string_mark(pair.second, mark, has_string, input_only, depth + 1);
         }
     }
 }
@@ -326,10 +331,9 @@ static value tojson(const func_args & args) {
     uint32_t mark = ~0u;
     bool has_string = false;
     common_string_mark(args.get_pos(0), mark, has_string);
+    // a separator of any type is written into the result, so input text nested in it counts too
     for (size_t i = 0; i < separators.size() && i < 2; ++i) {
-        if (is_val<value_string>(separators[i])) {
-            add_input_text_mark(separators[i]->as_string(), mark, has_string);
-        }
+        common_string_mark(separators[i], mark, has_string, /* input_only */ true);
     }
     if (has_string && mark != 0) {
         res->mark_input(mark);
