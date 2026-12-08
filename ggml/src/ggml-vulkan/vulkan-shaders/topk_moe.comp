@@ -110,25 +110,25 @@ void main() {
     }
 
     [[unroll]]
-    for (uint i = 0; i < n_experts; i += WARP_SIZE) {
+    for (uint i = 0; i < experts_per_thread * WARP_SIZE; i += WARP_SIZE) {
         const uint expert = i + lane;
-        probs[i / WARP_SIZE] = (n_experts % WARP_SIZE == 0 || expert < n_experts) ? logits[logits_offset + expert] : -INFINITY;
+        probs[i / WARP_SIZE] = (i + WARP_SIZE <= n_experts || expert < n_experts) ? logits[logits_offset + expert] : -INFINITY;
     }
 
     if (gating_func == GATING_FUNC_SOFTMAX) {
         softmax_warp_inplace(probs, n_experts, lane, nexperts_use_push);
     } else if (gating_func == GATING_FUNC_SIGMOID) {
         [[unroll]]
-        for (uint i = 0; i < n_experts; i += WARP_SIZE) {
+        for (uint i = 0; i < experts_per_thread * WARP_SIZE; i += WARP_SIZE) {
             const uint expert = i + lane;
-            probs[i / WARP_SIZE] = (n_experts % WARP_SIZE == 0 || expert < n_experts) ? 1.f / (1.f + exp(-probs[i / WARP_SIZE])) : -INFINITY;
+            probs[i / WARP_SIZE] = (i + WARP_SIZE <= n_experts || expert < n_experts) ? 1.f / (1.f + exp(-probs[i / WARP_SIZE])) : -INFINITY;
         }
     } else if (gating_func == GATING_FUNC_SQRT_SOFTPLUS) {
         [[unroll]]
-        for (uint i = 0; i < n_experts; i += WARP_SIZE) {
+        for (uint i = 0; i < experts_per_thread * WARP_SIZE; i += WARP_SIZE) {
             const uint expert = i + lane;
             const float val = probs[i / WARP_SIZE];
-            probs[i / WARP_SIZE] = (n_experts % WARP_SIZE == 0 || expert < n_experts) ? sqrt(val > 20.0f ? val : log1p(exp(val))) : -INFINITY;
+            probs[i / WARP_SIZE] = (i + WARP_SIZE <= n_experts || expert < n_experts) ? sqrt(val > 20.0f ? val : log1p(exp(val))) : -INFINITY;
         }
     }
 
@@ -139,9 +139,9 @@ void main() {
             selection_probs[i] = -INFINITY;
         }
         [[unroll]]
-        for (uint i = 0; i < n_experts; i += WARP_SIZE) {
+        for (uint i = 0; i < experts_per_thread * WARP_SIZE; i += WARP_SIZE) {
             const uint expert = i + lane;
-            selection_probs[i / WARP_SIZE] = (n_experts % WARP_SIZE == 0 || expert < n_experts) ? probs[i / WARP_SIZE] + bias[bias_offset + expert] : -INFINITY;
+            selection_probs[i / WARP_SIZE] = (i + WARP_SIZE <= n_experts || expert < n_experts) ? probs[i / WARP_SIZE] + bias[bias_offset + expert] : -INFINITY;
         }
     } else {
         [[unroll]]
