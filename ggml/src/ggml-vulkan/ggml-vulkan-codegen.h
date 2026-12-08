@@ -176,8 +176,8 @@ struct vk_epilogue {
 // Searching for epilogues takes time, so the results are kept per graph and reused when the same
 // graph is computed again, e.g. for the next token. Graphs are identified by their uid. A model
 // split across several backends computes several graphs per token, so the cache keeps several
-// graphs. When it holds more than max_nodes nodes, a new graph reuses the storage of the graph that
-// was computed least recently.
+// graphs. Before a new graph would take it over max_nodes nodes, the graphs computed least recently
+// are dropped.
 struct vk_epilogue_cache {
     static constexpr size_t max_nodes = 32768; // ~5 MB
 
