@@ -367,6 +367,11 @@ static void common_params_fit_impl(
 
     const size_t nd = devs.size(); // number of devices
 
+    // an iGPU shares physical RAM with the host, so host buffers come out of the same free memory as device buffers
+    if (nd == 1 && ggml_backend_dev_type(devs[0]) == GGML_BACKEND_DEVICE_TYPE_IGPU) {
+        dmds_full[0].free = std::max<int64_t>(0, dmds_full[0].free - dmds_full.back().mb.total());
+    }
+
     std::vector<int64_t> margins; // this function uses int64_t rather than size_t for memory sizes to more conveniently handle deficits
     margins.reserve(nd);
     if (nd == 0) {
