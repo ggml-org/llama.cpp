@@ -155,7 +155,7 @@ llama_model_ergo::graph::graph(const llm_graph_params & params) : llm_graph_cont
                     nullptr,
                     layer.ffn_down_exps,
                     layer.ffn_exp_probs_b,
-                    hparams.n_expert_layer(il), n_expert_used,
+                    hparams.n_expert_layer(il), hparams.n_expert_used(il),
                     LLM_FFN_RELU_SQR,
                     hparams.expert_weights_norm,
                     hparams.expert_weights_scale,
