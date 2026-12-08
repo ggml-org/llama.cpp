@@ -1,7 +1,6 @@
 <script lang="ts">
 	import { Badge } from '@ggml-org/llama-ui/ui/badge';
 	import * as Card from '@ggml-org/llama-ui/ui/card';
-	import { Switch } from '@ggml-org/llama-ui/ui/switch';
 	import { ChevronRight, SquareTerminal } from '@lucide/svelte';
 	import { McpServerIdentity } from '#lib/extensions/mcp/components/index.ts';
 	import { useLlamaServerView } from '#lib/extensions/mcp/components/llama-server-view.svelte.ts';
@@ -59,13 +58,6 @@
 				{view.status.label}
 			</span>
 		</button>
-
-		<Switch
-			aria-label={LLAMA_TEXT.USE_TOOLS(server.name)}
-			checked={view.enabled}
-			class="shrink-0"
-			onCheckedChange={view.setEnabled}
-		/>
 	</div>
 
 	<!-- how it is reached, in the same row as an MCP server's by URL -->

@@ -42,7 +42,6 @@
 		server: MCPServerSettingsEntry;
 		/** Back to the list of servers. */
 		onBack: () => void;
-		onToggle: (enabled: boolean) => void;
 		onUpdate: (updates: Partial<MCPServerSettingsEntry>) => void;
 		onDelete: () => void;
 		onBrowseResources?: () => void;
@@ -50,15 +49,7 @@
 		editing?: boolean;
 	}
 
-	let {
-		editing = false,
-		onBack,
-		onBrowseResources,
-		onDelete,
-		onToggle,
-		onUpdate,
-		server
-	}: Props = $props();
+	let { editing = false, onBack, onBrowseResources, onDelete, onUpdate, server }: Props = $props();
 
 	const view = useMcpServerView(() => server);
 
@@ -190,14 +181,6 @@
 					{view.status.label}
 				</span>
 			</div>
-
-			<Switch
-				aria-label="Use {view.displayName}"
-				checked={view.isOn}
-				class="mt-1 shrink-0"
-				disabled={view.isError}
-				onCheckedChange={onToggle}
-			/>
 		</header>
 
 		{#if view.serverInfo?.description}

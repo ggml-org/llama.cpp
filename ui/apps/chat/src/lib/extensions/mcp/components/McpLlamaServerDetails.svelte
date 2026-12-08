@@ -97,13 +97,6 @@
 					{view.status.label}
 				</span>
 			</div>
-
-			<Switch
-				aria-label={LLAMA_TEXT.USE_TOOLS(server.name)}
-				checked={view.enabled}
-				class="mt-1 shrink-0"
-				onCheckedChange={view.setEnabled}
-			/>
 		</header>
 
 		<p class="text-body-sm text-muted-foreground">{LLAMA_TEXT.CONFIG_NOTE}</p>

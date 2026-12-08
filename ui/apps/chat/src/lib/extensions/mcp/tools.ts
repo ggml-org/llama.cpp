@@ -214,29 +214,16 @@ export function enableAllToolsForServer(serverId: string): void {
 /** What the MCP servers' tools are called. */
 const MCP_TOOLS_LABEL = 'MCP Tools';
 const toolProvider: ToolProvider = {
-	// none added, none switched on, or the ones on still without tools (connecting, failed, or
-	// offering none)
+	// none added, or the ones added still without tools (connecting, failed, or offering none)
 	emptyHint: () => ({
 		action:
 			mcpStore.getServers().length === 0
 				? 'Add an MCP server to access'
-				: mcpStore.hasEnabledServers()
-					? 'Your MCP servers are on but have no'
-					: 'Enable an MCP server to access',
-		sentence: 'To see MCP tools, add or enable an MCP server.',
+				: 'Your MCP servers have no',
+		sentence: 'To see MCP tools, add an MCP server.',
 		toolsLabel: MCP_TOOLS_LABEL
 	}),
 	enabled: () => mcpStore.isFeatureEnabled,
-	async enableGroup(serverId) {
-		const server = mcpStore.getServerById(serverId);
-
-		if (!server) return;
-
-		mcpStore.updateServer(serverId, { enabled: true });
-		// connect now, so the tools are on offer right away
-		await mcpStore.runHealthCheck({ ...server, enabled: true }, true);
-		enableAllToolsForServer(serverId);
-	},
 	entries: listTools,
 	async execute(call, { signal }) {
 		// a name both offer is the browser server's, its tool is the one listed first, unless
@@ -261,13 +248,6 @@ const toolProvider: ToolProvider = {
 	groupIdentity: McpToolGroupIdentity,
 	isConfigured: () => mcpStore.hasEnabledServers() || llamaServerMcpServers().length > 0,
 	label: MCP_TOOLS_LABEL,
-	offGroups: () =>
-		mcpStore.isFeatureEnabled
-			? mcpStore
-					.getServers()
-					.filter((server) => !server.enabled && server.url.trim())
-					.map((server) => ({ groupId: server.id, label: mcpStore.getServerLabel(server) }))
-			: [],
 	/**
 	 * Initialize every settings-enabled server. The tools store filters by the
 	 * policy afterwards, so switching policies never re-initializes connections.

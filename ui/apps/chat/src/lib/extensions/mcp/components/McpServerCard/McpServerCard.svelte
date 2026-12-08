@@ -22,8 +22,6 @@
 
 	interface Props {
 		server: MCPServerSettingsEntry;
-		enabled?: boolean;
-		onToggle: (enabled: boolean) => void;
 		onDelete: () => void;
 		/** Opens the server's details, where everything the card leaves out is. */
 		onDetails: () => void;
@@ -31,12 +29,9 @@
 		onEdit: () => void;
 	}
 
-	let { enabled, onDelete, onDetails, onEdit, onToggle, server }: Props = $props();
+	let { onDelete, onDetails, onEdit, server }: Props = $props();
 
-	const view = useMcpServerView(
-		() => server,
-		() => enabled
-	);
+	const view = useMcpServerView(() => server);
 
 	// a refused or missing token has its own row, which says what to do instead of the raw error
 	let isTokenRefusal = $derived(
@@ -49,12 +44,9 @@
      rest is in its details -->
 <Card.Root class={['!gap-4 bg-muted/30 p-4', MCP_SERVER_CARD_SURFACE_CLASS]}>
 	<McpServerCardHeader
-		disabled={view.isError}
 		displayName={view.displayName}
-		enabled={view.isOn}
 		faviconUrl={view.faviconUrl}
 		{onDetails}
-		{onToggle}
 		serverInfo={view.serverInfo}
 		statusLabel={view.status.label}
 		statusLampClass={view.status.lamp}

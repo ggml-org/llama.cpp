@@ -1,16 +1,14 @@
+import { ToolSource } from '#lib/enums/index.ts';
 import { mcpConfigFile } from '#lib/extensions/mcp/config-file.svelte.ts';
 import { mcpStore } from '#lib/extensions/mcp/stores/index.svelte.ts';
 import { enableAllToolsForServer } from '#lib/extensions/mcp/tools.ts';
+import { toolsStore } from '#lib/stores/tools.svelte.ts';
 import { untrack } from 'svelte';
 
 /**
  * Background MCP server health checks, from the moment the extension is activated
  * until the returned function stops them.
- * Health-check every configured server with a URL - including disabled ones -
- * so the MCP servers dialog can display health metadata for servers that are
- * currently turned off. Disabled servers never get promoted to active
- * connections (see runHealthCheck), so their tools/prompts/resources stay
- * out of the chat-side stores.
+ * Every saved server with a URL is checked: none is switched off, only its tools are.
  * Only IDLE servers are checked; already-resolved (SUCCESS / ERROR) servers
  * keep their existing state, so adding or removing a server does not flash
  * every other card back through skeleton state.
@@ -27,6 +25,15 @@ export function startHealthChecks(): () => void {
 			}
 
 			const mcpServers = mcpStore.getServers();
+
+			// a server saved switched off, from when a server had a switch of its own: it is
+			// on like every saved server, and its tools are what stays off
+			for (const server of mcpServers.filter((s) => !s.enabled)) {
+				untrack(() => {
+					toolsStore.setToolEnabled(toolsStore.getGroupKey(ToolSource.MCP, server.id), false);
+					mcpStore.updateServer(server.id, { enabled: true });
+				});
+			}
 			const serversWithUrls = mcpServers.filter((s) => s.url.trim());
 
 			if (serversWithUrls.length > 0) {

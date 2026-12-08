@@ -16,7 +16,6 @@
 	import { HealthCheckStatus } from '#lib/extensions/mcp/enums.ts';
 	import { llamaServerMcpServers } from '#lib/extensions/mcp/llama-server.ts';
 	import { mcpStore } from '#lib/extensions/mcp/stores/index.svelte.ts';
-	import { enableAllToolsForServer } from '#lib/extensions/mcp/tools.ts';
 	import { goto } from '#lib/utils/navigation.ts';
 	import { page } from '$app/state';
 	import { onMount, type Snippet } from 'svelte';
@@ -56,19 +55,6 @@
 		detailsServerId = id;
 	}
 
-	async function toggleServer(server: (typeof servers)[number]): Promise<void> {
-		const wasEnabled = server.enabled;
-
-		mcpStore.updateServer(server.id, { enabled: !wasEnabled });
-
-		if (!wasEnabled) {
-			// Promote the connection so tools/prompts/resources become
-			// available right away instead of waiting for the next chat-init.
-			await mcpStore.runHealthCheck(server, true);
-			enableAllToolsForServer(server.id);
-		}
-	}
-
 	onMount(() => {
 		if (page.url.searchParams.has('add')) {
 			isAddingServer = true;
@@ -84,15 +70,10 @@
 	// Each card decides for itself whether to render based on its own
 	// health-check state, so adding a server only flashes the new card
 	// (not every other already-loaded card) until its health check resolves.
-	// Disabled servers never receive a startup health check, so IDLE only
-	// counts as pending when the server is enabled; otherwise the real card
-	// renders and keeps the enable toggle reachable.
-	function isServerPending(serverId: string, enabled: boolean): boolean {
+	function isServerPending(serverId: string): boolean {
 		const status = mcpStore.getHealthCheckState(serverId).status;
 
-		return (
-			status === HealthCheckStatus.CONNECTING || (status === HealthCheckStatus.IDLE && enabled)
-		);
+		return status === HealthCheckStatus.CONNECTING || status === HealthCheckStatus.IDLE;
 	}
 </script>
 
@@ -113,7 +94,6 @@
 				onBack={() => (detailsServerId = null)}
 				onBrowseResources={() => (isResourcesDialogOpen = true)}
 				onDelete={() => mcpStore.removeServer(shown.id)}
-				onToggle={() => toggleServer(shown)}
 				onUpdate={(updates) => mcpStore.updateServer(shown.id, updates)}
 				server={shown}
 			/>
@@ -174,15 +154,13 @@
 		<!-- one column: a card reads as a row of the list, and its details open in the same width -->
 		<div class="grid gap-4 {className}">
 			{#each servers as server (server.id)}
-				{#if isServerPending(server.id, server.enabled)}
+				{#if isServerPending(server.id)}
 					<McpServerCardSkeleton />
 				{:else}
 					<McpServerCard
-						enabled={server.enabled}
 						onDelete={() => mcpStore.removeServer(server.id)}
 						onDetails={() => openDetails(server.id)}
 						onEdit={() => openDetails(server.id, true)}
-						onToggle={() => toggleServer(server)}
 						{server}
 					/>
 				{/if}
