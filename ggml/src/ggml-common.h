@@ -221,7 +221,7 @@ static_assert(sizeof(block_mxfp4) == sizeof(uint8_t) + QK_MXFP4/2, "wrong mxfp4 
 #define QK_MXFP8 256
 #define QK_MXFP8_SUB 32
 typedef struct {
-    uint8_t qs[QK_MXFP8 / QK_MXFP8_SUB][QK_MXFP8_SUB];
+    ggml_fp8_e4m3_t qs[QK_MXFP8 / QK_MXFP8_SUB][QK_MXFP8_SUB];
     uint8_t e[QK_MXFP8 / QK_MXFP8_SUB];
 } block_mxfp8;
 static_assert(sizeof(block_mxfp8) == sizeof(uint8_t)*(QK_MXFP8/QK_MXFP8_SUB) + QK_MXFP8, "wrong mxfp8 block size/padding");
