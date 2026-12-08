@@ -1998,7 +1998,8 @@ static int ggml_cuda_try_fuse_hc_weights(ggml_backend_cuda_context * cuda_ctx, g
     const ggml_tensor * scale_in = mul->src[1];
     const ggml_tensor * base     = add->src[1];
 
-    if (add->src[0] != mul || sigmoid->src[0] != add || dst->src[0] != sigmoid ||
+    // the fused kernel does not write the MUL output, so it cannot be the base
+    if (add->src[0] != mul || base == mul || sigmoid->src[0] != add || dst->src[0] != sigmoid ||
         ggml_get_unary_op(sigmoid) != GGML_UNARY_OP_SIGMOID) {
         return 0;
     }
