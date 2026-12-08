@@ -8,8 +8,8 @@ import type { RecommendedMCPServer } from '#lib/extensions/mcp/types.ts';
 export const RECOMMENDED_MCP_SERVERS: RecommendedMCPServer[] = [
 	{
 		description: 'Search the web and fetch full page content as clean markdown.',
-		iconUrlDark: '/recommended-mcp/exa-dark.svg',
-		iconUrlLight: '/recommended-mcp/exa-light.svg',
+		// the icon Exa's server reports once added, so the suggestion and its card match
+		iconUrl: '/recommended-mcp/exa.png',
 		id: 'exa',
 		name: 'Exa',
 		url: 'https://mcp.exa.ai/mcp'
