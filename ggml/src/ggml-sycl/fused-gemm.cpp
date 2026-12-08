@@ -296,10 +296,16 @@ static bool fg_mode_meets(int mode, int32_t src1_prec) {
     }
 }
 
+// whether XMX operands of type mode hold every value of a src0 of type src0_type: f16 lacks the range
+// of BF16 weights, which would overflow to inf above 65504.
+static bool fg_mode_holds_src0(int mode, ggml_type src0_type) {
+    return !(src0_type == GGML_TYPE_BF16 && mode == GGML_SYCL_DYNAMIC_PRECISION_F16);
+}
+
 // Best allowed combination for this call, or -1 if none. The type is GGML_SYCL_DYNAMIC_PRECISION if it
-// meets the src1 request; if not, bf16 then tf32 for a BF16 request (fastest first) and tf32 then bf16
-// for an F32 request (most mantissa first).
-static int fg_pick_combo(dpct::queue_ptr stream, ggml_type src1_type, int32_t src1_prec) {
+// meets the src1 request and holds src0; if not, bf16 then tf32 for a BF16 request or a BF16 src0
+// (fastest first) and tf32 then bf16 for an F32 request (most mantissa first).
+static int fg_pick_combo(dpct::queue_ptr stream, ggml_type src0_type, ggml_type src1_type, int32_t src1_prec) {
     const sycl::device dev     = stream->get_device();
     const int          allowed = fg_device_combos(dev) & g_ggml_sycl_xmx_gather_shapes;
     const bool         f32_req = src1_prec != GGML_PREC_UNDEFINED && src1_prec < GGML_PREC_BF16;
@@ -312,7 +318,7 @@ static int fg_pick_combo(dpct::queue_ptr stream, ggml_type src1_type, int32_t sr
     int64_t best_rank = 0;
     for (int i = 0; i < 3 && best < 0; ++i) {
         const int mode = modes[i];
-        if (!fg_mode_meets(mode, src1_prec)) {
+        if (!fg_mode_meets(mode, src1_prec) || !fg_mode_holds_src0(mode, src0_type)) {
             continue;
         }
         for (int idx = 0; idx < FG_N_COMBOS; ++idx) {
@@ -334,10 +340,11 @@ static int fg_pick_combo(dpct::queue_ptr stream, ggml_type src1_type, int32_t sr
     }
     // log each distinct decision once
     static std::mutex                                      mtx;
-    static std::set<std::tuple<size_t, int, int32_t, int>> seen;
+    static std::set<std::tuple<size_t, int, int, int32_t, int>> seen;
     std::lock_guard<std::mutex>                            lock(mtx);
-    if (seen.emplace(std::hash<sycl::device>{}(dev), (int) src1_type, src1_prec, best).second) {
-        GGML_LOG_INFO("%s: src1 %s, src1 prec %d -> %s\n", __func__, ggml_type_name(src1_type), src1_prec,
+    if (seen.emplace(std::hash<sycl::device>{}(dev), (int) src0_type, (int) src1_type, src1_prec, best).second) {
+        GGML_LOG_INFO("%s: src0 %s, src1 %s, src1 prec %d -> %s\n", __func__, ggml_type_name(src0_type),
+                      ggml_type_name(src1_type), src1_prec,
                       best >= 0 ? fg_combo_name(best).c_str() : "none (library GEMM)");
     }
     return best;
@@ -1365,7 +1372,7 @@ bool ggml_sycl_fused_dequant_gemm(ggml_type src0_type, bool src0_reordered, cons
     if (!ggml_sycl_fused_dequant_gemm_shape_ok(src0_type, M, N, K, ldd)) {
         return false;
     }
-    const int combo = fg_pick_combo(stream, src1_type, src1_prec);
+    const int combo = fg_pick_combo(stream, src0_type, src1_type, src1_prec);
     if (combo < 0) {
         return false;
     }
@@ -1429,7 +1436,7 @@ bool ggml_sycl_grouped_dequant_gemm(ggml_type src0_type, bool reordered, const v
     if (!ggml_sycl_grouped_dequant_gemm_shape_ok(src0_type, M, K, total_rows, n_active)) {
         return false;
     }
-    const int combo = fg_esimd_remap(stream, fg_pick_combo(stream, GGML_TYPE_F32, src1_prec), src0_type, reordered);
+    const int combo = fg_esimd_remap(stream, fg_pick_combo(stream, src0_type, GGML_TYPE_F32, src1_prec), src0_type, reordered);
     if (combo < 0) {
         return false;
     }
@@ -1635,7 +1642,7 @@ bool ggml_sycl_grouped_dequant_gemm_device_supported(ggml_type src0_type, bool r
     if (grouped_gemm_max_tiles(total_rows, n_as, GGML_SYCL_FG_BN) > INT32_MAX / GGML_SYCL_FG_BN) {
         return false;
     }
-    const int combo = fg_esimd_remap(stream, fg_pick_combo(stream, GGML_TYPE_F32, src1_prec), src0_type, reordered);
+    const int combo = fg_esimd_remap(stream, fg_pick_combo(stream, src0_type, GGML_TYPE_F32, src1_prec), src0_type, reordered);
     if (combo < 0) {
         return false;
     }
@@ -1656,7 +1663,7 @@ bool ggml_sycl_grouped_dequant_gemm_device(ggml_type src0_type, bool reordered, 
                                                         n_tokens, M, K, stream)) {
         return false;
     }
-    const int combo = fg_esimd_remap(stream, fg_pick_combo(stream, GGML_TYPE_F32, src1_prec), src0_type, reordered);
+    const int combo = fg_esimd_remap(stream, fg_pick_combo(stream, src0_type, GGML_TYPE_F32, src1_prec), src0_type, reordered);
     bool launched = false;
     fg_visit_combo(combo, [&](auto s) {
         launched = fg_grouped_device_run<decltype(s)>(src0_type, reordered, src0_base, expert_stride, src1, dst,
