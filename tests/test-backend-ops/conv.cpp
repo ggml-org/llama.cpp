@@ -1151,6 +1151,9 @@ void add_perf_cases_conv(std::vector<std::unique_ptr<test_case>> & test_cases) {
 
     // qwen4exp PLE depthwise conv at ubatch 2048: 4 dilated taps over 8192 channels
     test_cases.emplace_back(new test_im2col(GGML_TYPE_F32, GGML_TYPE_F32, GGML_TYPE_F32, {2057, 1, 8192, 1}, {4, 1, 1, 1}, 1, 0, 0, 0, 3, 0, false));
+    test_cases.emplace_back(new test_im2col(GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_F32, {750, 1, 768, 1}, {7, 1, 1, 1}, 1, 0, 3, 0, 1, 0, false));
+    test_cases.emplace_back(new test_im2col(GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_F32, {96, 96, 1, 640}, {3, 3, 1, 1}, 1, 1, 1, 1, 1, 1, true));
+    test_cases.emplace_back(new test_im2col(GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_F32, {512, 512, 3, 1}, {3, 3, 3, 1}, 2, 2, 1, 1, 1, 1, true));
 
     test_cases.emplace_back(new test_conv_2d_dw({512, 512, 256, 1}, {3, 3, 1, 256}, GGML_TYPE_F32, 1, 1, 1, false));
     test_cases.emplace_back(new test_conv_2d_dw({512, 512, 256, 1}, {3, 3, 1, 256}, GGML_TYPE_F32, 1, 1, 1, true));
