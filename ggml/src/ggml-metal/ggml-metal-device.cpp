@@ -1906,14 +1906,31 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_p
     return res;
 }
 
+static int32_t ggml_metal_flash_attn_ext_type_id(ggml_type type) {
+    switch (type) {
+        case GGML_TYPE_F32:     return OP_FLASH_ATTN_EXT_TYPE_F32;
+        case GGML_TYPE_F16:     return OP_FLASH_ATTN_EXT_TYPE_F16;
+        case GGML_TYPE_BF16:    return OP_FLASH_ATTN_EXT_TYPE_BF16;
+        case GGML_TYPE_F8_E4M3: return OP_FLASH_ATTN_EXT_TYPE_F8_E4M3;
+        case GGML_TYPE_Q4_0:    return OP_FLASH_ATTN_EXT_TYPE_Q4_0;
+        case GGML_TYPE_Q4_1:    return OP_FLASH_ATTN_EXT_TYPE_Q4_1;
+        case GGML_TYPE_Q5_0:    return OP_FLASH_ATTN_EXT_TYPE_Q5_0;
+        case GGML_TYPE_Q5_1:    return OP_FLASH_ATTN_EXT_TYPE_Q5_1;
+        case GGML_TYPE_Q8_0:    return OP_FLASH_ATTN_EXT_TYPE_Q8_0;
+        default: GGML_ABORT("unsupported flash_attn_ext type: %s", ggml_type_name(type));
+    }
+}
+
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_kv_f16(
         ggml_metal_library_t lib,
-        const ggml_tensor * op) {
+        const ggml_tensor * op,
+        enum ggml_type type) {
     assert(op->op == GGML_OP_FLASH_ATTN_EXT);
+    GGML_UNUSED(op);
 
     char base[256];
 
-    snprintf(base, 256, "kernel_flash_attn_ext_kv_%s_f16", ggml_type_name(op->src[1]->type));
+    snprintf(base, 256, "kernel_flash_attn_ext_kv_%s_f16", ggml_type_name(type));
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, base);
     if (!res.pipeline) {
@@ -2013,7 +2030,8 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext(
         bool    has_scap,
         bool    has_kvpad,
         int32_t nsg,
-        enum ggml_type kv_type,
+        enum ggml_type k_type,
+        enum ggml_type v_type,
         int32_t ns10,
         int32_t ns20) {
     assert(op->op == GGML_OP_FLASH_ATTN_EXT);
@@ -2024,28 +2042,51 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext(
     const int32_t dk = (int32_t) op->src[1]->ne[0];
     const int32_t dv = (int32_t) op->src[2]->ne[0];
 
-    const char * type = ggml_type_name(kv_type);
+    const bool is_mixed = k_type != v_type;
 
     // do bounds checks for the mask?
     const bool bc_mask = op->src[3] && (op->src[3]->ne[1] % 8 != 0);
 
-    snprintf(base, 256, "kernel_%s_%s_dk%d_dv%d",
-            "flash_attn_ext",
-            type,
-            dk,
-            dv);
+    if (is_mixed) {
+        snprintf(base, 256, "kernel_%s_mixed_dk%d_dv%d",
+                "flash_attn_ext",
+                dk,
+                dv);
 
-    snprintf(name, 256, "%s_mask=%d_sinks=%d_bias=%d_scap=%d_kvpad=%d_bcm=%d_ns10=%d_ns20=%d_nsg=%d",
-            base,
-            has_mask,
-            has_sinks,
-            has_bias,
-            has_scap,
-            has_kvpad,
-            bc_mask,
-            ns10,
-            ns20,
-            nsg);
+        snprintf(name, 256, "%s_tk=%s_tv=%s_mask=%d_sinks=%d_bias=%d_scap=%d_kvpad=%d_bcm=%d_ns10=%d_ns20=%d_nsg=%d",
+                base,
+                ggml_type_name(k_type),
+                ggml_type_name(v_type),
+                has_mask,
+                has_sinks,
+                has_bias,
+                has_scap,
+                has_kvpad,
+                bc_mask,
+                ns10,
+                ns20,
+                nsg);
+    } else {
+        const char * type = ggml_type_name(k_type);
+
+        snprintf(base, 256, "kernel_%s_%s_dk%d_dv%d",
+                "flash_attn_ext",
+                type,
+                dk,
+                dv);
+
+        snprintf(name, 256, "%s_mask=%d_sinks=%d_bias=%d_scap=%d_kvpad=%d_bcm=%d_ns10=%d_ns20=%d_nsg=%d",
+                base,
+                has_mask,
+                has_sinks,
+                has_bias,
+                has_scap,
+                has_kvpad,
+                bc_mask,
+                ns10,
+                ns20,
+                nsg);
+    }
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
     if (!res.pipeline) {
@@ -2062,6 +2103,11 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext(
         ggml_metal_cv_set_int32(cv, ns10, FC_FLASH_ATTN_EXT + 20);
         ggml_metal_cv_set_int32(cv, ns20, FC_FLASH_ATTN_EXT + 21);
         ggml_metal_cv_set_int32(cv, nsg,  FC_FLASH_ATTN_EXT + 22);
+
+        if (is_mixed) {
+            ggml_metal_cv_set_int32(cv, ggml_metal_flash_attn_ext_type_id(k_type), FC_FLASH_ATTN_EXT + 23);
+            ggml_metal_cv_set_int32(cv, ggml_metal_flash_attn_ext_type_id(v_type), FC_FLASH_ATTN_EXT + 24);
+        }
 
         res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
 
@@ -2127,7 +2173,8 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_v
         int32_t ne,
         int32_t nsg,
         int32_t nwg,
-        enum ggml_type kv_type,
+        enum ggml_type k_type,
+        enum ggml_type v_type,
         int32_t ns10,
         int32_t ns20) {
     assert(op->op == GGML_OP_FLASH_ATTN_EXT);
@@ -2138,32 +2185,57 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_v
     const int32_t dk = (int32_t) op->src[1]->ne[0];
     const int32_t dv = (int32_t) op->src[2]->ne[0];
 
-    const char * type = ggml_type_name(kv_type);
+    const bool is_mixed = k_type != v_type;
 
     char qne_suffix[16] = {0};
     if (!(nqpsg == 1 && ne == ggml_metal_tuning::fa_vec_baseline_ne(dk, dv))) {
         snprintf(qne_suffix, sizeof(qne_suffix), "_q%d_ne%d", nqpsg, ne);
     }
 
-    snprintf(base, 256, "kernel_%s_%s_dk%d_dv%d%s",
-            "flash_attn_ext_vec",
-            type,
-            dk,
-            dv,
-            qne_suffix);
+    if (is_mixed) {
+        snprintf(base, 256, "kernel_%s_mixed_dk%d_dv%d%s",
+                "flash_attn_ext_vec",
+                dk,
+                dv,
+                qne_suffix);
 
-    snprintf(name, 256, "%s_mask=%d_sink=%d_bias=%d_scap=%d_kvpad=%d_sparse=%d_rows=%d_ns10=%d_ns20=%d_nsg=%d_nwg=%d",
-            base,
-            has_mask,
-            has_sinks,
-            has_bias,
-            has_scap,
-            has_kvpad,
-            has_sparse,
-            has_rows,
-            ns10,
-            ns20,
-            nsg, nwg);
+        snprintf(name, 256, "%s_tk=%s_tv=%s_mask=%d_sink=%d_bias=%d_scap=%d_kvpad=%d_sparse=%d_rows=%d_ns10=%d_ns20=%d_nsg=%d_nwg=%d",
+                base,
+                ggml_type_name(k_type),
+                ggml_type_name(v_type),
+                has_mask,
+                has_sinks,
+                has_bias,
+                has_scap,
+                has_kvpad,
+                has_sparse,
+                has_rows,
+                ns10,
+                ns20,
+                nsg, nwg);
+    } else {
+        const char * type = ggml_type_name(k_type);
+
+        snprintf(base, 256, "kernel_%s_%s_dk%d_dv%d%s",
+                "flash_attn_ext_vec",
+                type,
+                dk,
+                dv,
+                qne_suffix);
+
+        snprintf(name, 256, "%s_mask=%d_sink=%d_bias=%d_scap=%d_kvpad=%d_sparse=%d_rows=%d_ns10=%d_ns20=%d_nsg=%d_nwg=%d",
+                base,
+                has_mask,
+                has_sinks,
+                has_bias,
+                has_scap,
+                has_kvpad,
+                has_sparse,
+                has_rows,
+                ns10,
+                ns20,
+                nsg, nwg);
+    }
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
     if (!res.pipeline) {
@@ -2181,6 +2253,11 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_v
         ggml_metal_cv_set_int32(cv, ns20, FC_FLASH_ATTN_EXT_VEC + 21);
         ggml_metal_cv_set_int32(cv, nsg,  FC_FLASH_ATTN_EXT_VEC + 22);
         ggml_metal_cv_set_int32(cv, nwg,  FC_FLASH_ATTN_EXT_VEC + 23);
+
+        if (is_mixed) {
+            ggml_metal_cv_set_int32(cv, ggml_metal_flash_attn_ext_type_id(k_type), FC_FLASH_ATTN_EXT_VEC + 24);
+            ggml_metal_cv_set_int32(cv, ggml_metal_flash_attn_ext_type_id(v_type), FC_FLASH_ATTN_EXT_VEC + 25);
+        }
 
         res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
 
