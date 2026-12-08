@@ -168,6 +168,8 @@ void main() {
         float max_val_s  = selection_probs[0];
         uint   max_expert = lane;
 
+        // Use the compile-time bound to allow full unrolling and keep
+        // the per-thread arrays in registers. Invalid entries are -INFINITY.
         [[unroll]]
         for (uint i = WARP_SIZE; i < experts_per_thread * WARP_SIZE; i += WARP_SIZE) {
             const uint expert = i + lane;
