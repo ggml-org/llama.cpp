@@ -37,8 +37,18 @@ static void ggml_cuda_internal_saxpy(ggml_backend_cuda_context & ctx, ggml_tenso
         (const float *) x->data, (const float *) y->data, (float *) dst->data, a, n);
 }
 
-// the MoE expert cache ops, see the CPU backend for the tensors
+// the MoE expert cache: the experts of a group of layers share its slots, with one LRU list per frequency class
+// its state is in tensors that the ops update in place:
+//   map      I32 [n_expert, n_layer]: slot of each expert, -1 if not cached
+//   lru      I32 [4*n_slots + 2*n_class + 4 + 2*n_log]: key (layer*n_expert + expert, -1 if empty), prev, next and class of each slot,
+//            head and tail of each class list, the slots in use, then the log of the last assign:
+//            hits, misses, tokens, then (expert, slot) of each hit and of each miss
+//   crf      F32 [n_expert, n_layer]: decayed number of uses of each expert
+//   last_use I64 [n_expert, n_layer]: clock of the layer at the last use of each expert, -1 if not used
+//   clock    I64 [n_layer + 2]: tokens seen by each layer, then the hits and the misses of all layers
+//   decay    F32 [n_decay + n_class]: decay of the CRF after d tokens, then the least CRF of each class
 // the kernels read host memory at its host address and use warps of 32 lanes
+// tests/test-moe-cache-ops.cpp has a reference of the ops on the host
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 #define GGML_CUDA_INTERNAL_CACHE_OPS
 
@@ -354,6 +364,14 @@ static __global__ void cache_book(const cache_state st, const int il) {
     }
 }
 
+// ggml_internal_cache_assign: give a cache slot to each selected expert of a layer
+// args: ids I32 [n_used, n_tokens]: the selected experts, in [0, n_expert), then map, lru, crf, last_use, clock, decay
+// params: layer, n_slots, n_class
+// dst:  I32 [n_used*n_tokens, 4]: the slot of each selected expert, the expert to copy to that slot (-1 if none),
+//       the slot if the expert was cached (else -1), the slot if the expert is copied (else -1)
+// a miss takes an empty slot, else the least recently used slot of each class with the max age/2^class
+// the CRF and the list position of the hits, the clock and the counters are left to ggml_internal_cache_book,
+// which must run before the next assign on the same state
 static size_t ggml_cuda_internal_cache_assign_smem(const ggml_tensor * op) {
     return (2*op->src[3]->ne[0] + 4*ggml_nelements(op->src[0]))*sizeof(int32_t);
 }
@@ -427,6 +445,11 @@ static __global__ void cache_fill(
     }
 }
 
+// ggml_internal_cache_fill: copy rows from host memory to rows of a tensor
+// args: fills I32 [n, 2 or more]: the row of the tensor, then the row of the host memory to copy there, -1 for none
+//       rows  any type, the rows are the slices of dimension dim
+// params: address of the host memory (int64), dim
+// the result is fills, in place: a node that reads the copied rows takes their rows from the result, so that it follows the copy
 static const char * ggml_cuda_internal_cache_fill_host(const ggml_tensor * op) {
     int64_t addr;
     memcpy(&addr, &op->op_params[GGML_INTERNAL_OP_PARAMS], sizeof(addr));
@@ -513,6 +536,10 @@ static void ggml_cuda_internal_cache_fill(ggml_backend_cuda_context & ctx, ggml_
         (const int32_t *) dst->data, host, (char *) rows->data, (int) dst->ne[0], (int64_t) rows->nb[dim]);
 }
 
+// ggml_internal_cache_book: the part of ggml_internal_cache_assign that its result does not need, in place on lru:
+// the CRF and the promotion of the hits, then the misses again so that the lists end as if the hits were promoted first, the clock, the counters
+// args: lru, the result of the assign (not read), crf, last_use, clock, decay
+// params: layer, n_slots, n_class
 static bool ggml_cuda_internal_cache_book_supported(const ggml_tensor * op) {
     return cache_state_supported(op, nullptr, op->src[0], op->src[2], op->src[3], op->src[4], op->src[5]) &&
         op->type == GGML_TYPE_I32 && ggml_is_contiguous(op);
