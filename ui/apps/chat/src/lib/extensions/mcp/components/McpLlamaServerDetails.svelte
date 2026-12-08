@@ -79,7 +79,7 @@
 		{TEXT.BACK}
 	</Button>
 
-	<div class="flex flex-col gap-4 px-2">
+	<div class="flex flex-col gap-4 p-2">
 		<header class="flex items-start justify-between gap-3">
 			<div class="flex min-w-0 flex-col gap-2.5">
 				<!-- no icon from llama-server: the MCP logo, as for an MCP server by URL without one -->
