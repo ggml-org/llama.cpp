@@ -1,12 +1,12 @@
+<!-- Adding an MCP server, a level below the list as a server's details are -->
 <script lang="ts">
 	import { isHuggingFaceMcpUrl } from '@ggml-org/llama-huggingface';
 	import { HfLogo } from '@ggml-org/llama-huggingface/svelte';
 	import { ModelOrgAvatar } from '@ggml-org/llama-ui/models';
 	import { Button } from '@ggml-org/llama-ui/ui/button';
-	import * as Dialog from '@ggml-org/llama-ui/ui/dialog';
 	import { Input } from '@ggml-org/llama-ui/ui/input';
 	import { Label } from '@ggml-org/llama-ui/ui/label';
-	import { Loader2, LogIn, ShieldCheck } from '@lucide/svelte';
+	import { ChevronLeft, Loader2, LogIn, ShieldCheck } from '@lucide/svelte';
 	import { ActionIconCopyToClipboard } from '#lib/components/app/index.ts';
 	import {
 		DISMISSED_MCP_STDIO_HOW_TO_LOCALSTORAGE_KEY,
@@ -24,14 +24,17 @@
 	} from '#lib/extensions/mcp/client.ts';
 	import { McpServerCardCompact, McpServerForm } from '#lib/extensions/mcp/components/index.ts';
 	import McpLlamaServerHowTo from '#lib/extensions/mcp/components/McpLlamaServerHowTo.svelte';
-	import { RECOMMENDED_MCP_SERVERS } from '#lib/extensions/mcp/constants/index.ts';
+	import {
+		MCP_SERVER_CARD_TEXT as TEXT,
+		RECOMMENDED_MCP_SERVERS
+	} from '#lib/extensions/mcp/constants/index.ts';
 	import { HealthCheckStatus } from '#lib/extensions/mcp/enums.ts';
 	import { huggingFaceAccountCanSignIn } from '#lib/extensions/mcp/hf-account.ts';
 	import { llamaServerMcpServers } from '#lib/extensions/mcp/llama-server.ts';
 	import { mcpOAuthFlow } from '#lib/extensions/mcp/oauth/flow.svelte.ts';
 	import { mcpStore } from '#lib/extensions/mcp/stores/index.svelte.ts';
 	import { enableAllToolsForServer } from '#lib/extensions/mcp/tools.ts';
-	import { deviceStore, huggingFace } from '#lib/stores/index.ts';
+	import { huggingFace } from '#lib/stores/index.ts';
 	import {
 		canonicalizeServerUrl,
 		parseHeadersToArray,
@@ -41,11 +44,13 @@
 	import { browser } from '$app/env';
 
 	interface Props {
-		open: boolean;
-		onOpenChange?: (open: boolean) => void;
+		/** Back to the list of servers: cancelled, or saved. */
+		onBack: () => void;
 	}
 
-	let { onOpenChange, open = $bindable() }: Props = $props();
+	let { onBack }: Props = $props();
+
+	const TITLE = 'Add MCP server';
 
 	let newServerUrl = $state('');
 	let newServerName = $state('');
@@ -248,7 +253,7 @@
 		authProbe = McpAuthRequirement.UNKNOWN;
 		isCheckingAuth = false;
 
-		if (!open || newServerUrlError || !url) return;
+		if (newServerUrlError || !url) return;
 
 		const controller = new AbortController();
 		const timer = setTimeout(async () => {
@@ -346,7 +351,7 @@
 		const headers = newServerHeaders.trim();
 		const useProxy = newServerUseProxy;
 
-		if (!open || newServerUrlError || !url) return;
+		if (newServerUrlError || !url) return;
 
 		const run = ++previewRun;
 		// One throwaway id per run: concurrent previews (URL typed, then the
@@ -408,28 +413,6 @@
 		writeRecommendationsDismissed(true);
 	}
 
-	function handleOpenChange(value: boolean) {
-		if (!value) {
-			newServerUrl = '';
-			newServerName = '';
-			nameAutoFilled = '';
-			nameTouched = false;
-			previewRun++;
-			newServerHeaders = '';
-			newServerUseProxy = false;
-			newServerWantsAuthorization = false;
-			authMode = 'oauth';
-			authEnabled = false;
-			authTouched = false;
-			newServerId = uuid() ?? `${MCP_SERVER_ID_PREFIX}-${Date.now()}`;
-			clientIdNew = '';
-			clientSecretNew = '';
-		}
-
-		open = value;
-		onOpenChange?.(value);
-	}
-
 	function saveNewServer() {
 		if (!canSave) return;
 
@@ -447,7 +430,7 @@
 			useProxy: newServerUseProxy
 		});
 
-		handleOpenChange(false);
+		onBack();
 
 		// connect now, as switching an MCP server on does, so its tools are on offer right away
 		void mcpStore.runHealthCheck(server, true).then(() => enableAllToolsForServer(server.id));
@@ -459,14 +442,21 @@
 	}
 </script>
 
-<Dialog.Root onOpenChange={handleOpenChange} {open}>
-	<Dialog.Content
-		class="max-w-2xl! p-4"
-		onOpenAutoFocus={(event) => deviceStore.isMobile && event.preventDefault()}
+<div class="flex flex-col gap-4 pb-4">
+	<!-- in the place of the list's heading, and kept in view while the form scrolls -->
+	<Button
+		class="sticky top-0 z-10 self-start backdrop-blur-md"
+		onclick={onBack}
+		size="sm"
+		variant="ghost"
 	>
-		<Dialog.Header>
-			<Dialog.Title class="select-none">Add MCP server</Dialog.Title>
-		</Dialog.Header>
+		<ChevronLeft />
+
+		{TEXT.BACK}
+	</Button>
+
+	<div class="flex flex-col px-4">
+		<h3 class="text-title leading-none font-semibold select-none">{TITLE}</h3>
 
 		{#if recommendationsToShow.length > 0}
 			<div class="space-y-3 pt-2">
@@ -709,13 +699,13 @@
 				{/if}
 			</div>
 
-			<Dialog.Footer>
-				<Button onclick={() => handleOpenChange(false)} size="sm" variant="outline">Cancel</Button>
+			<div class="flex justify-end gap-2">
+				<Button onclick={onBack} size="sm" variant="outline">Cancel</Button>
 
 				<Button aria-label="Save" disabled={!canSave} size="sm" type="submit" variant="default">
 					Add
 				</Button>
-			</Dialog.Footer>
+			</div>
 		</form>
-	</Dialog.Content>
-</Dialog.Root>
+	</div>
+</div>

@@ -375,12 +375,12 @@ export { default as ChatMessageMcpPromptContent } from './chat/ChatMessageMcpPro
  */
 
 /**
- * **DialogMcpServerAddNew** - Add new MCP server dialog
+ * **McpServerAdd** - Add an MCP server
  *
- * Modal dialog for adding a new MCP server with URL and optional headers.
- * Validates URL format and integrates with mcpStore and conversationsStore.
+ * The form for a new MCP server, with the recommended ones, shown inside the MCP servers
+ * list in the place of the list, as a server's details are.
  */
-export { default as DialogMcpServerAddNew } from './dialogs/DialogMcpServerAddNew.svelte';
+export { default as McpServerAdd } from './McpServerAdd.svelte';
 
 /**
  * **DialogMcpResourcesBrowser** - MCP resources browser dialog
