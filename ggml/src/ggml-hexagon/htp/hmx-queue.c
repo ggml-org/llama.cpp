@@ -81,9 +81,12 @@ static void hmx_queue_thread(void * arg) {
         unsigned int seqn = atomic_load_explicit(&q->seqn, memory_order_acquire);
         if (seqn == prev_seqn) {
             // drop HVX context before spinning/sleeping
+            // (v69 never takes an implicit HVX lock here, see work-queue.c)
+#if !defined(__HVX_ARCH__) || (__HVX_ARCH__ >= 73)
             if (poll_cnt == HMX_QUEUE_POLL_COUNT) {
                 qurt_hvx_unlock();
             }
+#endif
             if (--poll_cnt) {
                 hex_pause();
                 continue;

@@ -4065,8 +4065,13 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
         if (opt_fa_select > 2) {
             opt_fa_select = 2;
         }
-        GGML_LOG_INFO("ggml-hex: v%d uses FP16 HMX matmul/GDN/FA (capping MM_SELECT=%d, FA_SELECT=%d)\n",
-                      opt_arch, opt_mm_select, opt_fa_select);
+        // v69 HMX ignores per-column output scales (HMX_SET_BIAS is a no-op) and the
+        // lightning indexer HMX kernel folds |w| into them, so use the HVX kernel instead.
+        if (opt_li_select > 1) {
+            opt_li_select = 1;
+        }
+        GGML_LOG_INFO("ggml-hex: v%d uses FP16 HMX matmul/GDN/FA (capping MM_SELECT=%d, FA_SELECT=%d, LI_SELECT=%d)\n",
+                      opt_arch, opt_mm_select, opt_fa_select, opt_li_select);
     }
 
     if (str_profile) {

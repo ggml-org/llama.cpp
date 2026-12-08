@@ -286,6 +286,9 @@ AEEResult htp_iface_munmap(remote_handle64 handle, uint32 fd) {
 
 static void vtcm_acquire(struct htp_context * ctx) {
 #if defined(__HVX_ARCH__) && (__HVX_ARCH__ < 73)
+    // TODO: v69 has no cached acquire/release, so VTCM stays held for the whole session lifetime
+    // (taken in vtcm_alloc, released only in vtcm_free on session close). The release callback
+    // only sets vtcm_needs_release, so other HTP/QNN sessions cannot reclaim VTCM meanwhile.
     (void) ctx;
     return;
 #else
@@ -307,6 +310,7 @@ static void vtcm_acquire(struct htp_context * ctx) {
 
 static void vtcm_release(struct htp_context * ctx) {
 #if defined(__HVX_ARCH__) && (__HVX_ARCH__ < 73)
+    // TODO: no-op on v69, VTCM is held until vtcm_free (see vtcm_acquire)
     (void) ctx;
     return;
 #else
