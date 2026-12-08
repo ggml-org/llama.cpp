@@ -796,25 +796,23 @@ void ggml_cuda_mul_mat_vec_f(ggml_backend_cuda_context & ctx, const ggml_tensor 
     const int64_t ids_stride = ids ? ids->nb[1] / ggml_type_size(ids->type) : 0;
 
     // BF16 and FP8 weights: an F32 or a BF16 src1, an F32 or a BF16 dst
-    const auto launch_bf16_act = [&](const auto * src0_d) {
+    const auto launch_bf16_fp8 = [&](const auto * src0_d) {
         const auto launch = [&](const auto * y, auto * d) {
             mul_mat_vec_f_cuda(src0_d, y, ids_d, fusion_local, d, ne00, ne01, ncols_dst, s01, stride_col_y, stride_col_dst,
                 ne02, nchannels_y, nchannels_dst, s02, stride_channel_y, stride_channel_dst,
                 ne03,              ne3,           s03, s13,              s3,                 ids_stride, prec, ctx.stream());
         };
-        const nv_bfloat16 * src1_bf16 = (const nv_bfloat16 *) src1->data;
-        nv_bfloat16       *  dst_bf16 = (nv_bfloat16       *)  dst->data;
         if (src1->type == GGML_TYPE_BF16) {
             if (dst->type == GGML_TYPE_BF16) {
-                launch(src1_bf16, dst_bf16);
+                launch((const nv_bfloat16 *) src1->data, (nv_bfloat16 *) dst->data);
             } else {
-                launch(src1_bf16, dst_d);
+                launch((const nv_bfloat16 *) src1->data, (float *) dst->data);
             }
         } else {
             if (dst->type == GGML_TYPE_BF16) {
-                launch(src1_d, dst_bf16);
+                launch((const float *) src1->data, (nv_bfloat16 *) dst->data);
             } else {
-                launch(src1_d, dst_d);
+                launch((const float *) src1->data, (float *) dst->data);
             }
         }
     };
@@ -833,10 +831,10 @@ void ggml_cuda_mul_mat_vec_f(ggml_backend_cuda_context & ctx, const ggml_tensor 
                 ne03,              ne3,           s03, s13,              s3,                 ids_stride, prec, ctx.stream());
         } break;
         case GGML_TYPE_BF16: {
-            launch_bf16_act((const nv_bfloat16 *) src0->data);
+            launch_bf16_fp8((const nv_bfloat16 *) src0->data);
         } break;
         case GGML_TYPE_F8_E4M3: {
-            launch_bf16_act((const ggml_fp8_e4m3_t *) src0->data);
+            launch_bf16_fp8((const ggml_fp8_e4m3_t *) src0->data);
         } break;
         default:
             GGML_ABORT("unsupported type: %s", ggml_type_name(src0->type));
