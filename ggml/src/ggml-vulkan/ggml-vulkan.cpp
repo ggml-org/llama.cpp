@@ -17915,25 +17915,7 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
             rules.max_node = anchor + 2 * VK_EPILOGUE_MAX_NODES;
             vk_epilogue      ep;
             std::vector<int> nodes;
-            // Pulling a node forward moves it ahead of the nodes before it that aren't placed yet.
-            // It must not depend on any of them, also not through memory (e.g. an in-place write to
-            // its operand). If one does, and the node it depends on comes before the anchor, the anchor
-            // waits for a later set, after that node (e.g. a recurrent state that is cleared before a
-            // conv reads it). Otherwise search again without the node. The other branches may still
-            // be pulled.
-            // Two views of one tensor count as overlapping. Their offsets can depend on the batch and on the
-            // KV cache position, and the order must not.
-            auto const &shares = [](const ggml_tensor * x, const ggml_tensor * y) {
-                return (x->view_src ? x->view_src : x) == (y->view_src ? y->view_src : y);
-            };
-            auto const &depends = [&](const ggml_tensor * k, const ggml_tensor * c) {
-                for (int s = 0; s < GGML_MAX_SRC; ++s) {
-                    if ((k->src[s] && shares(k->src[s], c)) || (c->src[s] && shares(k, c->src[s]))) {
-                        return true;
-                    }
-                }
-                return shares(k, c);
-            };
+            // Pulling a node forward moves it ahead of the nodes before it that aren't placed yet, so it must not depend on any of them.
             for (;;) {
                 if (!ggml_vk_codegen_find_epilogue(graph, anchor, rules, ep, nodes)) {
                     return true;
@@ -17942,7 +17924,7 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
                 auto const &unscheduled_dep = [&](int k) {
                     for (int c = first_unused; c < k; ++c) {
                         if (!used[c] && !in_current_set(c) && !std::binary_search(nodes.begin(), nodes.end(), c) &&
-                            !is_empty(graph->nodes[c]) && depends(graph->nodes[k], graph->nodes[c])) {
+                            !is_empty(graph->nodes[c]) && is_src_of(graph->nodes[k], graph->nodes[c])) {
                             return c;
                         }
                     }
@@ -17960,9 +17942,11 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
                 if (hazard < 0) {
                     break;
                 }
+                // If that node comes before the anchor, the anchor waits for a later set (e.g. a recurrent state that is cleared before a conv reads it).
                 if (dep < anchor && anchor != first_unused) {
                     return false;
                 }
+                // Otherwise search again without the node. The other branches may still be pulled.
                 excluded.push_back(hazard);
             }
             // A pulled node may read the trunk's result through a view that a node outside the fusion
