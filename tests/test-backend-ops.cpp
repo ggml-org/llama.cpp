@@ -12269,6 +12269,18 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_0, GGML_TYPE_F32, 32, 2, false, 2880, 32, 2880));
 
+    // 288 experts, top-8 — StepFun Step-3.7 (`test_topk_moe` above routes the same shape). Quantised experts had no
+    // coverage at all: every earlier case used f16/bf16/f32/mxfp4/q4_0/q4_k/iq3_s/tq1_0 experts, so the q2_k, q5_k
+    // and q8_0 expert GEMMs that shipped MoE files hold never ran, at any shape. k = 5120 is the model's hidden
+    // width; m is trimmed to 256 rows so a case stays around 1.5 GB of initialisation.
+    for (ggml_type type_a : { GGML_TYPE_Q2_K, GGML_TYPE_Q5_K, GGML_TYPE_Q8_0 }) {
+        for (int64_t n : { 1, 8 }) {
+            test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 288, 8, false, 256, n, 5120));
+        }
+        // prefill-sized token block at the >256-expert hoisted row-id shape
+        test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 288, 8, false, 128, 300, 512));
+    }
+
     // Element-wise expert weights whose contraction is a multiple of 32 but not of 256. The MUL_MAT_ID wmma
     // core pads the contraction and gates the tail, so these are legal at the kernel; the dispatcher used to
     // refuse them by inheriting the dense table's % 256 default (engine #991).
