@@ -1,8 +1,4 @@
-// 3-tier lossless sparse KV cache (VRAM staging -> shared aligned RAM L2 -> NVMe SSD L3).
-//
-// Designed for block-sparse attention models (qwen4exp QSA, glm5-next) using llama_memory_hybrid_idx.
-// Stores quantized or F16 K/V rows in 4 KiB-aligned blocks (packing `cells_per_block` cells of K+V
-// per block so a single NVMe read fetches both K and V).
+// 3-tier lossless sparse KV cache: VRAM staging -> shared 4 KiB-aligned RAM L2 -> NVMe SSD L3.
 #pragma once
 
 #include "ggml.h"
@@ -83,20 +79,14 @@ public:
 
     stats get_stats() const;
 
-    // Store newly computed K and V rows (already in type_k / type_v layout) at global cell indices.
-    // `k_src` has `n_tokens` contiguous rows of `k_row_bytes()` bytes; `v_src` of `v_row_bytes()`.
-    // `k_idxs` holds `n_tokens` global cell indices (int64_t, matching llama_kv_cache::cpy_k).
+    // store K and V rows (in type_k / type_v layout) at global cell indices
     bool store_rows(uint32_t layer_idx,
                     const void * k_src,
                     const void * v_src,
                     const int64_t * k_idxs,
                     int64_t n_tokens);
 
-    // Prepare sparse K/V gather for queries [q_start, q_start + n_q) of a QSA layer.
-    // Selects unique live cells from `top_k`, `score`, `pool_idxs`, `tail_idxs`, fetches any
-    // missing blocks from NVMe into L2 RAM, writes packed K rows into `k_stage_dst` (n_stage rows),
-    // and caches the active cell list & per-query mask for the immediately following `gather_v_stage`
-    // and `fill_mask_stage` calls on the same `layer_idx`.
+    // gather unique live cells for queries [q_start, q_start + n_q), fetch SSD misses into L2 RAM, and write packed K rows into k_stage_dst
     bool prepare_and_gather_k(uint32_t layer_idx,
                               const int32_t * top_k,      // [n_top_pool, n_tokens_total]
                               int64_t n_top_pool,
@@ -111,18 +101,13 @@ public:
                               int64_t n_stage,
                               void *  k_stage_dst);       // [n_stage] rows of k_row_bytes()
 
-    // Copy V rows corresponding to the cells prepared by `prepare_and_gather_k` into `v_stage_dst`.
-    // Thread-safe across [ith, nth) shards for the same layer_idx after prepare_and_gather_k completes.
+    // copy V rows prepared by prepare_and_gather_k into v_stage_dst (parallel across [ith, nth))
     bool gather_v_stage(uint32_t layer_idx, int64_t n_stage, void * v_stage_dst, int ith = 0, int nth = 1);
 
-    // Write the compact attention mask [n_stage, n_q] (F16 or F32): 0.0 for selected cells, -inf elsewhere.
-    // Thread-safe across [ith, nth) shards for the same layer_idx after prepare_and_gather_k completes.
+    // write compact attention mask [n_stage, n_q]: 0.0 for active cells, -inf elsewhere (parallel across [ith, nth))
     bool fill_mask_stage(uint32_t layer_idx, int64_t n_stage, int64_t n_q, ggml_type mask_type, void * mask_dst, int ith = 0, int nth = 1);
 
-    // State persistence helpers (used by llama_kv_cache::state_write_data / state_read_data / state_clear
-    // for --cache-ram checkpoints and /slots/{id}?action=save|restore).
-    // `cell_from` inclusive, `cell_to` exclusive, in global cell indices [0 .. kv_size * n_stream).
-    // If `src == nullptr` in write_cell_range, the range is zeroed.
+    // state persistence helpers for [cell_from, cell_to) in global cell indices; src == nullptr zeroes the range
     bool read_cell_range (uint32_t layer_idx, bool is_v, uint32_t cell_from, uint32_t cell_to, void * dst);
     bool write_cell_range(uint32_t layer_idx, bool is_v, uint32_t cell_from, uint32_t cell_to, const void * src);
 

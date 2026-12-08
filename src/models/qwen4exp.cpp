@@ -1140,8 +1140,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa_ssd(
 
     const int64_t n_kv  = inp_kpool->n_kv;
     const int64_t n_sel = inp_kpool->n_sel;
-    // Guarantee lossless union capacity: when n_kv <= 32768 the entire ubatch fits in one chunk;
-    // otherwise process up to 16 queries per chunk (16 * 2051 = 32,816 rows max, zero truncation even on random indices).
+    // keep union capacity lossless: whole ubatch fits in one chunk when n_kv <= 32768, else 16 queries per chunk (<= 32816 rows)
     const int64_t q_chunk_max = (n_kv <= 32768) ? n_tokens : 16;
 
     ggml_tensor * cur = nullptr;

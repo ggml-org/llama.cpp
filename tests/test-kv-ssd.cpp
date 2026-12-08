@@ -227,8 +227,7 @@ static void test_ssd_tier(ggml_type type_k, ggml_type type_v) {
     TEST_CHECK(st.ssd_reads > 0);
     TEST_CHECK(st.stage_truncs == 0);
 
-    // Verify state persistence round-trip (read_cell_range -> clear -> write_cell_range -> read_cell_range)
-    // spanning evicted SSD blocks and unaligned non-multiple-of-4 boundaries.
+    // verify state persistence round-trip across evicted SSD blocks and unaligned cell boundaries
     constexpr uint32_t kSaveFrom = 3;
     constexpr uint32_t kSaveTo   = 6005; // spans >1500 blocks, unaligned start & end
     constexpr uint32_t kSaveN    = kSaveTo - kSaveFrom;

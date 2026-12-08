@@ -247,8 +247,7 @@ bool llama_kv_ssd_tier::flush_dirty_batch_locked(int32_t start_slot, uint64_t cu
         return true;
     }
 
-    // Gather up to write_stage_blocks_ contiguous dirty blocks in target_layer starting from sm0.block_id
-    // (scanning both backward and forward in block_id space for sequential NVMe write coalescing).
+    // coalesce contiguous dirty blocks in target_layer into a single sequential SSD write
     auto & lblocks = blocks_[target_layer];
     uint32_t b_start = sm0.block_id;
     uint32_t b_end   = sm0.block_id + 1;
@@ -559,8 +558,7 @@ bool llama_kv_ssd_tier::prepare_and_gather_k(
 
     st.n_active = (int64_t) st.stage_cells.size();
 
-    // Sort stage_cells by ascending cell index so FlashAttention reduces in the exact same order
-    // as the contiguous VRAM KV cache (improves numerical parity and memory locality).
+    // sort stage_cells ascending so FlashAttention reduces in the same order as contiguous VRAM KV
     std::sort(st.stage_cells.begin(), st.stage_cells.end());
     for (int64_t i = 0; i < st.n_active; ++i) {
         cell_to_stage_[st.stage_cells[i]] = (int32_t) i;

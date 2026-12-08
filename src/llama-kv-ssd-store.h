@@ -1,9 +1,4 @@
-// 4 KiB-aligned NVMe backing store for offloaded sparse KV blocks.
-//
-// Uses a temporary filesystem file (DELETE_ON_CLOSE / unlinked on exit) with
-// unbuffered async I/O: Windows 11 IoRing (single-syscall batch submit with
-// pre-registered file handle & buffer) with automatic IOCP fallback, and
-// O_DIRECT / F_NOCACHE pread/pwrite on POSIX.
+// 4 KiB-aligned temporary NVMe backing store for sparse KV blocks (Win11 IoRing / IOCP / POSIX O_DIRECT / macOS F_NOCACHE).
 #pragma once
 
 #include <cstddef>
@@ -37,19 +32,14 @@ public:
     uint64_t            max_blocks()  const { return max_blocks_; }
     const std::string & path()        const { return path_; }
 
-    // Pre-register a contiguous 4 KiB-aligned read buffer with Win11 IoRing so subsequent
-    // read SQEs use IoRingBufferRefFromIndexAndOffset without per-SQE kernel page pinning.
-    // Pass (nullptr, 0) to unregister before freeing the buffer. No-op on non-IoRing backends.
+    // pre-register a 4 KiB-aligned read buffer with Win11 IoRing; pass (nullptr, 0) to unregister
     bool register_read_buffer(void * base_aligned, size_t bytes);
 
-    // Write `n_blocks` contiguous blocks starting at `first_block`.
-    // `src_aligned` must be 4 KiB-aligned and hold `n_blocks * block_bytes()` bytes.
+    // src_aligned must be 4 KiB-aligned with n_blocks * block_bytes() bytes
     bool write_blocks(uint64_t first_block, const void * src_aligned, uint64_t n_blocks);
 
-    // Read a batch of blocks directly into 4 KiB-aligned destination buffers.
     bool read_blocks_batch(const read_req * reqs, size_t count);
 
-    // Non-blocking submit / wait pair for overlapping I/O across shards.
     bool submit_read_batch(const read_req * reqs, size_t count);
     bool wait_read_batch();
 

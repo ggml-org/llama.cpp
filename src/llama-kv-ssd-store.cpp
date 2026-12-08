@@ -64,8 +64,7 @@ std::string wide_to_utf8(const std::wstring & w) {
     return s;
 }
 
-// Dynamically resolved Win11 IoRing API from kernelbase.dll so binaries still load on older Windows
-// and do not require linking OneCore.lib.
+// dynamically resolve Win11 IoRing from kernelbase.dll so binaries load on older Windows without linking OneCore.lib
 #ifdef LLAMA_KV_SSD_HAS_IORING
 struct ioring_api {
     using fn_create           = HRESULT(WINAPI *)(IORING_VERSION, IORING_CREATE_FLAGS, UINT32, UINT32, HIORING *);
