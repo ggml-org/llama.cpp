@@ -3,12 +3,12 @@
 
 // T: type of the experts and of dst (float or nv_bfloat16), the sum is F32
 template <typename T>
-static __global__ void moe_weighted_reduction_f32(const T *     __restrict__ experts,
-                                                  const float * __restrict__ expert_scale,
-                                                  const float * __restrict__ weights,
-                                                  T *           __restrict__ dst,
-                                                  const int64_t n_embd,
-                                                  const int     n_expert_used) {
+static __global__ void moe_weighted_reduction(const T *     __restrict__ experts,
+                                              const float * __restrict__ expert_scale,
+                                              const float * __restrict__ weights,
+                                              T *           __restrict__ dst,
+                                              const int64_t n_embd,
+                                              const int     n_expert_used) {
     const int64_t token = blockIdx.x;
     const int64_t col   = (int64_t) blockIdx.y * blockDim.x + threadIdx.x;
     if (col >= n_embd) {
@@ -38,7 +38,7 @@ static void launch_moe_weighted_reduction(const T *     experts,
                                           cudaStream_t  stream) {
     constexpr int threads = 256;
     const dim3 blocks(n_tokens, (n_embd + threads - 1) / threads, 1);
-    moe_weighted_reduction_f32<T>
+    moe_weighted_reduction<T>
         <<<blocks, threads, 0, stream>>>(experts, expert_scale, weights, dst, n_embd, n_expert_used);
 }
 
