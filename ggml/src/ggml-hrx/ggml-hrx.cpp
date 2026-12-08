@@ -301,6 +301,10 @@ static std::unique_ptr<ggml_hrx_kernel> ggml_hrx_build_kernel(ggml_hrx_device_co
 }
 
 ggml_hrx_kernel * ggml_hrx_get_kernel(ggml_hrx_device_context * dev, const ggml_hrx_kernel_desc & desc) {
+    if (desc.kernel == nullptr) {
+        GGML_LOG_ERROR("%s: the kernel descriptor has no kernel\n", __func__);
+        return nullptr;
+    }
     std::string key = desc.kernel->name;
     for (const auto & kv : desc.config) {
         key += "|" + kv.first + "=" + kv.second;
