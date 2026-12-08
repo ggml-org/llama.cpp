@@ -215,6 +215,32 @@ void load_a_to_shmem(const uint pos_a, const uint row, const uint col, const uin
     const uint idx = pos_a + col * p.stride_a / LOAD_VEC_A + row;
     const uint k_pair = row * LOAD_VEC_A / 2;
 
+#if LOAD_VEC_A == 8
+    const uint ib = idx / 32;
+    const uint iqs = idx % 32;
+    const uint ib32 = iqs / 4;
+    const uint iqs_in32 = iqs & 3;
+
+    const uint qs16 = uint(data_a_packed16[ib].qs[iqs]);
+    const uint signs = pack32(u16vec2(
+        data_a_packed16[ib].qs[32 + 2 * ib32],
+        data_a_packed16[ib].qs[33 + 2 * ib32]
+    ));
+    const float db = float(data_a_packed16[ib].d) * 0.5 * (0.5 + float(signs >> 28));
+    const uint32_t sign7 = bitfieldExtract(signs, 7 * int(iqs_in32), 7);
+    const uint sign8 = sign7 | (uint(bitCount(sign7)) << 7);
+    const ivec4 vals0 = ivec4(unpack8(iq3xxs_grid[qs16 & 0xFFu]));
+    const ivec4 vals1 = ivec4(unpack8(iq3xxs_grid[qs16 >> 8]));
+    const ivec4 m0 = -(ivec4(sign8,      sign8 >> 1, sign8 >> 2, sign8 >> 3) & 1);
+    const ivec4 m1 = -(ivec4(sign8 >> 4, sign8 >> 5, sign8 >> 6, sign8 >> 7) & 1);
+    const vec4 v0 = db * vec4((vals0 ^ m0) - m0);
+    const vec4 v1 = db * vec4((vals1 ^ m1) - m1);
+
+    store_a(col, k_pair + 0, FLOAT_TYPEV2(v0.xy));
+    store_a(col, k_pair + 1, FLOAT_TYPEV2(v0.zw));
+    store_a(col, k_pair + 2, FLOAT_TYPEV2(v1.xy));
+    store_a(col, k_pair + 3, FLOAT_TYPEV2(v1.zw));
+#else
     const uint ib = idx / 64;
     const uint iqs = idx % 64;
     const uint is = QUANT_K_IQ3_XXS / 4 + 4 * (iqs / 8);
@@ -236,11 +262,35 @@ void load_a_to_shmem(const uint pos_a, const uint row, const uint col, const uin
 
     store_a(col, k_pair + 1, FLOAT_TYPEV2((sign &   4) != 0 ? -v.z : v.z,
                                         (sign &   8) != 0 ? -v.w : v.w));
+#endif
 
 #elif defined(DATA_A_IQ3_S)
     const uint idx = pos_a + col * p.stride_a / LOAD_VEC_A + row;
     const uint k_pair = row * LOAD_VEC_A / 2;
 
+#if LOAD_VEC_A == 8
+    const uint ib = idx / 32;
+    const uint iqs = idx % 32;
+    const uint ib32 = iqs / 4;
+    const uint iqs_in32 = iqs & 3;
+
+    const uint qs16 = uint(data_a_packed16[ib].qs[iqs]);
+    const uint qh = uint(data_a_packed16[ib].qh[ib32 >> 1]) >> ((ib32 & 1) * 8 + 2 * iqs_in32);
+    const uint signs = uint(data_a_packed16[ib].signs[ib32 * 2 + (iqs_in32 >> 1)]) >> ((iqs_in32 & 1) * 8);
+    const uint scale = (uint(data_a_packed16[ib].scales[ib32 >> 2]) >> ((ib32 & 3) * 4)) & 0xFu;
+    const float db = float(data_a_packed16[ib].d) * float(1 + 2 * scale);
+    const ivec4 vals0 = ivec4(unpack8(iq3s_grid[( qs16       & 0xFFu) | ((qh & 1u) << 8)]));
+    const ivec4 vals1 = ivec4(unpack8(iq3s_grid[((qs16 >> 8) & 0xFFu) | ((qh & 2u) << 7)]));
+    const ivec4 m0 = -(ivec4(signs,      signs >> 1, signs >> 2, signs >> 3) & 1);
+    const ivec4 m1 = -(ivec4(signs >> 4, signs >> 5, signs >> 6, signs >> 7) & 1);
+    const vec4 v0 = db * vec4((vals0 ^ m0) - m0);
+    const vec4 v1 = db * vec4((vals1 ^ m1) - m1);
+
+    store_a(col, k_pair + 0, FLOAT_TYPEV2(v0.xy));
+    store_a(col, k_pair + 1, FLOAT_TYPEV2(v0.zw));
+    store_a(col, k_pair + 2, FLOAT_TYPEV2(v1.xy));
+    store_a(col, k_pair + 3, FLOAT_TYPEV2(v1.zw));
+#else
     const uint ib = idx / 64;
     const uint iqs = idx % 64;
     const uint iqh = iqs / 8;
@@ -250,7 +300,6 @@ void load_a_to_shmem(const uint pos_a, const uint row, const uint col, const uin
     const uint qh = data_a[ib].qh[iqh];
     const int8_t sign = int8_t(data_a[ib].signs[iqs / 2] >> (4 * (idx % 2)));
     const uint scale = data_a[ib].scales[iqs / 16];
-    const i8vec2 sign01 = i8vec2(1 - (2 & i8vec2(sign << 1, sign)));
     const float db = d * (1 + 2 * ((scale >> (4 * (iqh & 1))) & 0xf));
     const uint32_t grid = iq3s_grid[qs | ((qh << (8 - (iqs % 8))) & 256)];
     const vec4 v = db * vec4(unpack8(grid));
@@ -260,6 +309,7 @@ void load_a_to_shmem(const uint pos_a, const uint row, const uint col, const uin
 
     store_a(col, k_pair + 1, FLOAT_TYPEV2((sign &   4) != 0 ? -v.z : v.z,
                                         (sign &   8) != 0 ? -v.w : v.w));
+#endif
 
 #elif defined(DATA_A_IQ4_XS)
     const uint idx = pos_a + col * p.stride_a / LOAD_VEC_A + row;
