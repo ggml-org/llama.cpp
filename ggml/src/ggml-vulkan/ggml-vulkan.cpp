@@ -1277,6 +1277,9 @@ static vk_fa_tuning_params get_fa_tuning_params_scalar(const vk_device& device, 
     } else if (device->vendor_id == VK_VENDOR_ID_AMD && device->architecture != AMD_GCN &&
                device->subgroup_size_control && device->subgroup_min_size <= 32) {
         result.subgroup_size = n_rows < 4 ? 32 : device->subgroup_size;
+    } else if (device->vendor_id == VK_VENDOR_ID_IMAGINATION) {
+        // Force 64 SGS for Imagination devices due to lack of support for 128 SGS in some f16 aligned flash attention shaders
+        result.subgroup_size = 64;
     } else {
         result.subgroup_size = device->subgroup_size;
     }
