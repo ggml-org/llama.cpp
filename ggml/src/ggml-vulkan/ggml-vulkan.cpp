@@ -4337,6 +4337,14 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         ggml_vk_create_pipeline(device, device->pipeline_count_experts, "count_experts", count_experts_len, count_experts_data, "main", 3, sizeof(vk_op_count_experts_push_constants), {1, 1, 1}, {}, 1, true);
     }
 
+    // the internal ops of the MoE expert cache read their tensors through buffer device addresses
+    if (device->shader_int64 && device->buffer_device_address) {
+        ggml_vk_create_pipeline(device, device->pipeline_cache_assign,   "cache_assign",   cache_assign_len,   cache_assign_data,   "main", 1, sizeof(vk_op_cache_assign_push_constants), {1, 1, 1}, {}, 1);
+        ggml_vk_create_pipeline(device, device->pipeline_cache_book,     "cache_book",     cache_book_len,     cache_book_data,     "main", 1, sizeof(vk_op_cache_book_push_constants),   {1, 1, 1}, {}, 1);
+        ggml_vk_create_pipeline(device, device->pipeline_cache_fill_v4,  "cache_fill_v4",  cache_fill_v4_len,  cache_fill_v4_data,  "main", 1, sizeof(vk_op_cache_fill_push_constants),   {1, 1, 1}, {}, 1);
+        ggml_vk_create_pipeline(device, device->pipeline_cache_fill_u32, "cache_fill_u32", cache_fill_u32_len, cache_fill_u32_data, "main", 1, sizeof(vk_op_cache_fill_push_constants),   {1, 1, 1}, {}, 1);
+    }
+
     // comb holds a token's 4x4 matrix in one 16-lane slice of a subgroup, so it
     // needs at least 16 lanes, pinned to a known size.
     if (device->subgroup_basic && device->subgroup_shuffle && device->subgroup_require_full_support && device->subgroup_size >= 16) {
@@ -14444,10 +14452,22 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
 
         // For all fused ops, check if the destination node or any of the source
         // nodes require synchronization.
+        // A copy of the MoE cache (ggml_internal_cache_fill) writes rows of its second source that only the nodes
+        // which take its result read, and its result is its first source in place. So it is not a write to its
+        // result, and only a node that takes the result of a pending copy (also through views) follows the copies:
+        // the nodes between read the other rows while the rows are copied. A copy only passes its list on.
+        const bool is_cache_fill = ggml_vk_internal_op_is_cache_fill(node);
+
+        // The other internal ops of the cache update tensors of its state that are sources, in place.
+        const std::vector<const ggml_tensor *> internal_writes = ggml_vk_internal_op_writes(node);
+        for (const ggml_tensor * t : internal_writes) {
+            need_sync = need_sync || overlaps_unsynced(t, ctx->unsynced_nodes_read) || overlaps_unsynced(t, ctx->unsynced_nodes_written);
+        }
+
         for (int32_t i = 0; i < ctx->num_additional_fused_ops + 1 && !need_sync; ++i) {
             const ggml_tensor *cur_node = cgraph->nodes[node_idx + i];
             // If the node actually writes to memory, then check if it needs to sync
-            if (ctx->fused_ops_write_mask & (1 << i)) {
+            if ((ctx->fused_ops_write_mask & (1 << i)) && !is_cache_fill) {
                 if (overlaps_unsynced(cur_node, ctx->unsynced_nodes_read) || overlaps_unsynced(cur_node, ctx->unsynced_nodes_written)) {
                     need_sync = true;
                     break;
@@ -14461,6 +14481,15 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
                     need_sync = true;
                     break;
                 }
+                if (!is_cache_fill && !ctx->unsynced_cache_fills.empty()) {
+                    for (const ggml_tensor * src = cur_node->src[j]; src != nullptr && !need_sync;
+                            src = (src->op == GGML_OP_VIEW || src->op == GGML_OP_RESHAPE || src->op == GGML_OP_PERMUTE || src->op == GGML_OP_TRANSPOSE) ? src->src[0] : nullptr) {
+                        need_sync = std::find(ctx->unsynced_cache_fills.begin(), ctx->unsynced_cache_fills.end(), src) != ctx->unsynced_cache_fills.end();
+                    }
+                    if (need_sync) {
+                        break;
+                    }
+                }
             }
         }
 
@@ -14470,6 +14499,7 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
             }
             ctx->unsynced_nodes_written.clear();
             ctx->unsynced_nodes_read.clear();
+            ctx->unsynced_cache_fills.clear();
             ggml_vk_sync_buffers(ctx, compute_ctx);
 
             if (vk_perf_logger_enabled && vk_perf_logger_concurrent) {
@@ -14478,11 +14508,16 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
                 ggml_vk_sync_buffers(ctx, compute_ctx);
             }
         }
+        for (const ggml_tensor * t : internal_writes) {
+            ctx->unsynced_nodes_written.push_back(t);
+        }
         // Add all fused nodes to the unsynchronized lists.
         for (int32_t i = 0; i < ctx->num_additional_fused_ops + 1; ++i) {
             const ggml_tensor *cur_node = cgraph->nodes[node_idx + i];
             // Multiple outputs could be written, e.g. in topk_moe. Add them all to the list.
-            if (ctx->fused_ops_write_mask & (1 << i)) {
+            if (is_cache_fill) {
+                ctx->unsynced_cache_fills.push_back(cur_node);
+            } else if (ctx->fused_ops_write_mask & (1 << i)) {
                 ctx->unsynced_nodes_written.push_back(cur_node);
             }
             for (uint32_t j = 0; j < GGML_MAX_SRC; ++j) {
@@ -14917,6 +14952,12 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
         ggml_vk_opt_step_sgd(ctx, compute_ctx, src0, src1, src2, node);
 
         break;
+    case GGML_OP_CUSTOM:
+        if (!ggml_vk_op_internal(ctx, compute_ctx, node)) {
+            return false;
+        }
+
+        break;
     default:
         return false;
     }
@@ -15008,6 +15049,7 @@ void ggml_vk_graph_cleanup(ggml_backend_vk_context * ctx) {
 
     ctx->unsynced_nodes_written.clear();
     ctx->unsynced_nodes_read.clear();
+    ctx->unsynced_cache_fills.clear();
     ctx->prealloc_x_need_sync = ctx->prealloc_y_need_sync = ctx->prealloc_split_k_need_sync = false;
 
     ggml_vk_command_pool_cleanup(ctx->device, ctx->compute_cmd_pool);
@@ -17657,6 +17699,11 @@ static ggml_backend_t ggml_backend_vk_device_init(ggml_backend_dev_t dev, const 
 static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggml_tensor * op) {
     ggml_backend_vk_device_context * ctx = (ggml_backend_vk_device_context *)dev->context;
     const vk_device& device = ggml_vk_get_device(ctx->device);
+
+    // the internal ops read their tensors through buffer device addresses, the limits of a binding do not apply
+    if (op->op == GGML_OP_CUSTOM) {
+        return ggml_vk_internal_op_supported(device, op);
+    }
 
     const bool uses_bda = (op->op == GGML_OP_IM2COL || op->op == GGML_OP_IM2COL_3D) &&
                           device->shader_int64 && device->buffer_device_address;

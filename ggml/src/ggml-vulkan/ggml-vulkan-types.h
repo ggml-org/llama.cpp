@@ -1084,6 +1084,12 @@ struct vk_device_struct {
     std::map<vk_xe_fa_pipeline_state, vk_pipeline> pipeline_xe_fa_prefill;
     vk_pipeline pipeline_count_experts;
 
+    // the internal ops of the MoE expert cache
+    vk_pipeline pipeline_cache_assign;
+    vk_pipeline pipeline_cache_book;
+    vk_pipeline pipeline_cache_fill_v4;
+    vk_pipeline pipeline_cache_fill_u32;
+
     // [2] is for whether to take n_experts from spec constant (0) or push constant (1)
     vk_pipeline pipeline_topk_moe[num_topk_moe_pipelines][2];
 
@@ -1374,6 +1380,8 @@ struct ggml_backend_vk_context {
     // Track which nodes have been used since the last sync, and whether they were written to
     std::vector<const ggml_tensor *> unsynced_nodes_written;
     std::vector<const ggml_tensor *> unsynced_nodes_read;
+    // the copies of ggml_internal_cache_fill since the last sync: a node that takes the result of one of them follows it
+    std::vector<const ggml_tensor *> unsynced_cache_fills;
     // Track which prealloc buffers have pending reads that need to be synchronized.
     // These are checked before writing to the buffer (and call ggml_vk_sync_buffers if set),
     // and set to true after the buffer contents are consumed.
