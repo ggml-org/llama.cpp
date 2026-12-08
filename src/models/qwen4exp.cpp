@@ -505,7 +505,9 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
     ggml_build_forward_expand(gf, res_hc);
 
     for (int il = 0; il < n_layer; ++il) {
-        const auto capture = (size_t) il < cparams.embeddings_layer_inp.size() ? cparams.embeddings_layer_inp[il] : LLAMA_LAYER_INPUT_NONE;
+        const auto capture = (size_t) il < cparams.embeddings_layer_inp.size()
+            ? cparams.embeddings_layer_inp[il]
+            : LLAMA_LAYER_INPUT_NONE;
         if (capture == LLAMA_LAYER_INPUT_DEFAULT) {
             res->t_layer_inp[il] = hc_stream_mean(ctx0, res_hc);
             cb(res->t_layer_inp[il], "layer_inp", il);
