@@ -3213,7 +3213,7 @@ ggml_tensor * llm_graph_context::build_attn_mha(
 
     // split the batch into streams if needed
     const auto n_stream = kv_rows ? kv_rows->ne[1] : k->ne[3];
-    // pad the token rows to a multiple of n_stream so the per-stream views below split evenly;
+    // pad the token rows to a multiple of n_stream so the per-stream views below split evenly.
     // the kv_rows path already defines exact rows per stream, so it is left untouched
     const int64_t n_tok_rows = q->ne[2];
     const int64_t n_pad = (kv_rows == nullptr && n_stream > 1) ? (n_stream - n_tok_rows % n_stream) % n_stream : 0;
@@ -3221,6 +3221,8 @@ ggml_tensor * llm_graph_context::build_attn_mha(
         q = ggml_pad(ctx0, q, 0, 0, static_cast<int>(n_pad), 0);
         kq_mask = kq_mask ? ggml_pad(ctx0, kq_mask, 0, static_cast<int>(n_pad), 0, 0) : nullptr;
         if (kq_mask && kq_mask->ne[2] == 1 && kq_mask->ne[3] == 1) {
+            // the padded mask is token-major: re-shape it per stream so stream s row r reads token s*rows + r,
+            // matching the split below (the softmax broadcast needs the same shape when flash attention is off)
             kq_mask = ggml_reshape_4d(ctx0, kq_mask, kq_mask->ne[0], (n_tok_rows + n_pad)/n_stream, 1, n_stream);
         }
     }
