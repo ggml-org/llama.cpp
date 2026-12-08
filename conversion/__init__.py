@@ -130,6 +130,7 @@ TEXT_MODEL_MAP: dict[str, str] = {
     "GlmMoeDsaForCausalLM": "glm",
     "GlmOcrForConditionalGeneration": "glm",
     "GptOssForCausalLM": "gpt_oss",
+    "GteModel": "bert",
     "GraniteForCausalLM": "granite",
     "Granite4VisionForConditionalGeneration": "granite",
     "GraniteMoeForCausalLM": "granite",

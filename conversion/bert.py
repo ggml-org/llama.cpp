@@ -445,6 +445,47 @@ class NomicBertModel(BertModel):
         raise ValueError(f"unknown tokenizer: {toktyp}")
 
 
+@ModelBase.register("GteModel")
+@ModelBase.example("Alibaba-NLP/gte-base-en-v1.5", "Alibaba-NLP/gte-multilingual-base")
+class GteModel(BertModel):
+    model_arch = gguf.MODEL_ARCH.GTE
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        if (act := self.hparams.get("hidden_act")) != "gelu":
+            raise NotImplementedError(f"GTE with hidden_act={act!r} is not supported")
+        # the token classification head of gte-multilingual-base gives sparse token weights, it is not used for embeddings
+        self.cls_out_labels = None
+
+    def set_vocab(self) -> None:
+        with open(self.dir_model / "tokenizer.json", encoding="utf-8") as f:
+            tokenizer_type = json.load(f)["model"]["type"]
+        if tokenizer_type == "Unigram":
+            return self._xlmroberta_set_vocab()
+        return super().set_vocab()
+
+    @classmethod
+    def filter_tensors(cls, item: tuple[str, Callable[[], Tensor]]) -> tuple[str, Callable[[], Tensor]] | None:
+        name, gen = item
+
+        if name.startswith("new."):
+            name = name[4:]
+
+        if name.startswith("classifier."):
+            return None
+
+        return super().filter_tensors((name, gen))
+
+    def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:
+        if "mlp.up_gate_proj" in name:
+            up, gate = data_torch.chunk(2, dim=0)
+            yield from super().modify_tensors(up, name.replace("up_gate_proj", "up_proj"), bid)
+            yield from super().modify_tensors(gate, name.replace("up_gate_proj", "gate_proj"), bid)
+            return
+
+        yield from super().modify_tensors(data_torch, name, bid)
+
+
 @ModelBase.register("NeoBERT", "NeoBERTLMHead", "NeoBERTForSequenceClassification")
 @ModelBase.example("chandar-lab/NeoBERT")
 class NeoBert(BertModel):

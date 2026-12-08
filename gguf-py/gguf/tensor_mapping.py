@@ -299,6 +299,7 @@ class TensorNameMap:
             "transformer.h.{bid}.mixer.Wqkv",                                      # phi2
             "encoder.layers.{bid}.attn.Wqkv",                                      # nomic-bert
             "encoder.layers.{bid}.mixer.Wqkv",                                     # jina
+            "encoder.layer.{bid}.attention.qkv_proj",                              # gte
             "model.layers.{bid}.self_attn.qkv_proj",                               # phi3
             "model.layers.layers.{bid}.mixer.qkv_proj",                            # plamo2
             "encoder.layers.{bid}.self_attention.query_key_value",                 # chatglm
@@ -408,6 +409,7 @@ class TensorNameMap:
             "model.layers.{bid}.attention.wo",                              # internlm2
             "encoder.layers.{bid}.attn.out_proj",                           # nomic-bert
             "encoder.layers.{bid}.mixer.out_proj",                          # jina
+            "encoder.layer.{bid}.attention.o_proj",                         # gte
             "transformer.decoder_layer.{bid}.multi_head_attention.linear",  # Grok
             "transformer.blocks.{bid}.norm_attn_norm.attn.out_proj",        # dbrx
             "encoder.layers.{bid}.self_attention.dense",                    # chatglm
@@ -430,6 +432,7 @@ class TensorNameMap:
             "encoder.layer.{bid}.attention.output.LayerNorm",  # bert
             "transformer.layer.{bid}.sa_layer_norm",           # distillbert
             "encoder.layers.{bid}.norm1",                      # nomic-bert
+            "encoder.layer.{bid}.attn_ln",                     # gte
             "transformer.decoder_layer.{bid}.rms_norm_1",      # Grok
             "model.layers.{bid}.post_attn_norm",               # grok-2
             "transformer.blocks.{bid}.norm_attn_norm.norm_2",  # dbrx
@@ -759,6 +762,7 @@ class TensorNameMap:
             "encoder.layer.{bid}.mlp.gated_layers_v",                 # jina-bert-v2 (split up/gate, no longer used)
             "encoder.layer.{bid}.mlp.gated_layers",                   # jina-bert-v2 (GEGLU)
             "encoder.layer.{bid}.mlp.up_gated_layer",                 # jina-v2-code (GEGLU)
+            "encoder.layer.{bid}.mlp.up_proj",                        # gte
             "model.layers.{bid}.residual_mlp.w3",                     # arctic
             "encoder.layers.{bid}.mlp.dense_h_to_4h",                 # chatglm
             "transformer.h.{bid}.mlp.c_fc_1",                         # exaone
@@ -823,6 +827,7 @@ class TensorNameMap:
             "model.layers.{bid}.feed_forward.w1",             # internlm2
             "encoder.layers.{bid}.mlp.fc12",                  # nomic-bert
             "encoder.layer.{bid}.mlp.gated_layers_w",         # jina-bert-v2 (split up/gate, no longer used)
+            "encoder.layer.{bid}.mlp.gate_proj",              # gte
             "transformer.h.{bid}.mlp.linear_1",               # refact
             "model.layers.{bid}.residual_mlp.w1",             # arctic
             "transformer.h.{bid}.mlp.c_fc_0",                 # exaone
@@ -1003,6 +1008,7 @@ class TensorNameMap:
             "transformer.layers.{bid}.ffn.proj_2",                    # openelm
             "model.layers.{bid}.residual_mlp.w2",                     # arctic
             "encoder.layer.{bid}.mlp.down_layer",                     # jina-bert-v2
+            "encoder.layer.{bid}.mlp.down_proj",                      # gte
             "encoder.layers.{bid}.mlp.dense_4h_to_h",                 # chatglm
             "model.layers.h.{bid}.mlp.c_proj",                        # exaone
             "model.layers.{bid}.feed_forward.down_proj",              # llama4 jamba granite-hybrid
@@ -1101,6 +1107,7 @@ class TensorNameMap:
             "transformer.decoder_layer.{bid}.rms_norm_3",   # Grok
             "encoder.layer.{bid}.mlp.layernorm",            # jina-bert-v2
             "encoder.layer.{bid}.layer_norm_2",             # jina-v2-code
+            "encoder.layer.{bid}.mlp_ln",                   # gte
             "model.layers.{bid}.final_layernorm",           # bailingmoe2
         ),
 
