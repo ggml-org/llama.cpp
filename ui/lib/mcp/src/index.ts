@@ -32,6 +32,7 @@ export {
 export { sanitizeHeaders } from './headers.js';
 export { getMcpIconUrl, isValidMcpIconUri } from './icons.js';
 export { mcpOAuthFetch } from './oauth/fetch.js';
+export { findMcpSignInOffer } from './oauth/offer.js';
 export {
 	createOAuthState,
 	McpCredentialsRequiredError,

@@ -27,11 +27,21 @@
 	let needsClientId = $derived(mcpOAuthFlow.needsClientId(server.id));
 	let error = $derived(mcpOAuthFlow.errorFor(server.id));
 	let issuerHost = $derived(mcpOAuthFlow.issuerHost(target));
+	let offeredHost = $derived(mcpOAuthFlow.offeredSignIn(server.id));
 	let redirectUrl = $derived(mcpOAuthRedirectUrl());
 
 	let clientId = $state('');
 	let clientSecret = $state('');
 	let signingOut = $state(false);
+
+	// a server that works without signing in may still offer it, e.g. for more of what it has
+	$effect(() => {
+		if (!connected || signedIn || needsSignIn) return;
+
+		const config = mcpStore.buildServerConfig(server);
+
+		if (config) void mcpOAuthFlow.checkSignInOffer(server.id, config);
+	});
 
 	function signIn() {
 		// the popup opens in the click itself: a browser blocks one opened after an await
@@ -123,6 +133,16 @@
 			<LogIn class="size-icon-md" />
 
 			{issuerHost ? `Sign in with ${issuerHost}` : 'Sign in'}
+		</Button>
+	</div>
+{:else if offeredHost && connected && !signedIn}
+	<div class="flex flex-wrap items-center justify-between gap-3 rounded-md bg-muted/50 px-3 py-2">
+		<p class="text-caption text-muted-foreground">Works without signing in. Sign in for more.</p>
+
+		<Button onclick={signIn} size="sm" variant="outline">
+			<LogIn class="size-icon-md" />
+
+			Sign in with {offeredHost}
 		</Button>
 	</div>
 {:else if signedIn && connected}

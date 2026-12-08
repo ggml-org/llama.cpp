@@ -11,6 +11,7 @@
  */
 
 import {
+	findMcpSignInOffer,
 	MCP_OAUTH_CALLBACK_PARAM,
 	mcpOAuthFetch,
 	McpOAuthFlowMode,
@@ -21,6 +22,7 @@ import {
 	revokeMcpOAuthTokens,
 	watchSignInRequired
 } from '#lib/extensions/mcp/client.ts';
+import type { MCPServerConfig } from '@ggml-org/llama-mcp';
 import { createSubscriber, SvelteMap, SvelteSet } from 'svelte/reactivity';
 
 const CHANNEL_NAME = 'llama-mcp-oauth';
@@ -75,12 +77,33 @@ class McpOAuthFlow {
 	private readonly errors = new SvelteMap<string, string>();
 	private readonly listeners = new Set<(result: McpOAuthResult) => void>();
 	private readonly manualClientRequired = new SvelteSet<string>();
+	/** Servers asked whether they offer a sign-in, by id and config, so each is asked once. */
+	private readonly offerChecks = new Set<string>();
+	/** The host of the authorization server a server that works without signing in offers. */
+	private readonly signInOffers = new SvelteMap<string, string>();
 	private readonly signingIn = new SvelteSet<string>();
 	private readonly signInRequired = new SvelteSet<string>();
 
 	/** Stop waiting for a sign-in the user gave up on, e.g. by closing the popup. */
 	cancelSignIn(serverId: string): void {
 		this.signingIn.delete(serverId);
+	}
+
+	/**
+	 * Ask a server that connected without signing in whether it offers a sign-in anyway, once
+	 * per server and config: one that does shows it on its card.
+	 */
+	async checkSignInOffer(serverId: string, config: MCPServerConfig): Promise<void> {
+		const key = JSON.stringify([serverId, config.url, config.useProxy, config.headers]);
+
+		if (this.offerChecks.has(key)) return;
+
+		this.offerChecks.add(key);
+
+		const issuer = await findMcpSignInOffer(serverId, config);
+
+		if (issuer) this.signInOffers.set(serverId, issuer.host);
+		else this.signInOffers.delete(serverId);
 	}
 
 	clearSignInRequired(serverId: string): void {
@@ -178,7 +201,7 @@ class McpOAuthFlow {
 			?.discoveryState?.authorizationServerUrl;
 
 		try {
-			return discovered ? new URL(discovered).host : null;
+			return discovered ? new URL(discovered).host : this.offeredSignIn(server.id);
 		} catch {
 			return null;
 		}
@@ -194,6 +217,11 @@ class McpOAuthFlow {
 	 */
 	needsClientId(serverId: string): boolean {
 		return this.manualClientRequired.has(serverId);
+	}
+
+	/** The host a server that works without signing in offers a sign-in with, if it does. */
+	offeredSignIn(serverId: string): string | null {
+		return this.signInOffers.get(serverId) ?? null;
 	}
 
 	/** Whether the server's last connection stopped at a sign-in. */

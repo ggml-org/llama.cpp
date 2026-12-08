@@ -37,7 +37,7 @@ const connection = await MCPService.connect(
 const result = await MCPService.callTool(connection, { arguments: {}, name: 'search' });
 ```
 
-Beside the client it has the protocol's helpers an app needs around it: `detectMcpTransportFromUrl`, `getMcpIconUrl` (the spec's icon rules), `getResourceTextContent` and `getResourceBlobContent`, `revokeMcpOAuthTokens` for sign-out (RFC 7009), and `reconnectWithBackoff` for a dropped server (`MCP_RECONNECT`).
+Beside the client it has the protocol's helpers an app needs around it: `detectMcpTransportFromUrl`, `getMcpIconUrl` (the spec's icon rules), `getResourceTextContent` and `getResourceBlobContent`, `findMcpSignInOffer` for a server that works without signing in but offers it (RFC 9728), `revokeMcpOAuthTokens` for sign-out (RFC 7009), and `reconnectWithBackoff` for a dropped server (`MCP_RECONNECT`).
 
 A server the page cannot reach for CORS can go through a proxy, such as llama-server's `/cors-proxy`: pass `proxy` (its URL builder, path, header prefix and its own headers) and set `useProxy` on that server's config.
 

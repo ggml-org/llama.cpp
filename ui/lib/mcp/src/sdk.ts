@@ -10,6 +10,7 @@
 export {
 	auth,
 	Client,
+	discoverOAuthProtectedResourceMetadata,
 	RegistrationRejectedError,
 	SdkError,
 	SdkErrorCode,
