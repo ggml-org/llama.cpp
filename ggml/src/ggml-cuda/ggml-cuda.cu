@@ -365,7 +365,7 @@ static ggml_cuda_device_info ggml_cuda_init() {
         char pci_bus_id[32];
         snprintf(pci_bus_id, sizeof(pci_bus_id), "%04x:%02x:%02x.0",
                  (unsigned int) prop.pciDomainID, (unsigned int) prop.pciBusID, (unsigned int) prop.pciDeviceID);
-        nvmlDevice_t device = nullptr;
+        nvmlDevice_t device = {};
         nvmlBrandType_t brand = NVML_BRAND_UNKNOWN;
         bool prefer_fp32_acc = false;
         if (get_device(pci_bus_id, &device) == NVML_SUCCESS && get_brand(device, &brand) == NVML_SUCCESS) {
