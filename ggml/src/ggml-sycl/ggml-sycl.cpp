@@ -5208,12 +5208,21 @@ static void opt_for_reorder_id(ggml_backend_sycl_context * ctx, const ggml_tenso
         default:
             return;
     }
+    // The MoE mat-vec has no fallback for a reordered type it cannot read.
+    if (!ggml_sycl_mul_mat_vec_q_id_reorder_supports_type(src0->type)) {
+        return;
+    }
     // The MXFP4 reorder kernels use 8-byte vector loads, so every expert slice must stay aligned.
     if (src0->type == GGML_TYPE_MXFP4 && (src0->nb[2] % 16 != 0 || (uintptr_t) src0->data % 16 != 0)) {
         return;
     }
     // The grouped GEMM loads reordered Q3_K qs and hmask as 16-byte vectors.
     if (src0->type == GGML_TYPE_Q3_K && ((src0->nb[2] / sizeof(block_q3_K)) % 16 != 0 || (uintptr_t) src0->data % 16 != 0)) {
+        return;
+    }
+    // The reordered IQ2_XXS mat-vec and dequantizer load each sub-block's sign/scale word as 4 bytes; a slice
+    // of an odd number of 66-byte blocks would put every other expert at 2 mod 4.
+    if (src0->type == GGML_TYPE_IQ2_XXS && (src0->nb[2] % 4 != 0 || (uintptr_t) src0->data % 4 != 0)) {
         return;
     }
     ggml_tensor_extra_gpu * extra = static_cast<ggml_tensor_extra_gpu *>(src0->extra);
