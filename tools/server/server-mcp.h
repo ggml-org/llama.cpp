@@ -31,7 +31,7 @@ struct server_mcp_server_config {
     static std::vector<server_mcp_server_config> parse_cursor_format(const json & j);
 };
 
-// the user-level config file, mcp.json beside config.ini; throws when the config directory is unknown
+// the user-level config file, ~/.config/llama/mcp.json; throws when the config directory is unknown
 std::filesystem::path server_mcp_user_config_path();
 
 //

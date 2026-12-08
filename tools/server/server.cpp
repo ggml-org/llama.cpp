@@ -132,7 +132,7 @@ static bool server_is_loopback_only(const common_params & params) {
     });
 }
 
-// with no MCP servers given, run those of the user-level mcp.json beside config.ini, if there is one;
+// with no MCP servers given, run those of the user-level mcp.json (~/.config/llama), if there is one;
 // not in a router's child, whose MCP servers the router runs
 static void server_apply_user_mcp_config(common_params & params, server_role & role) {
     if (role.is_managed_by_router() || !params.mcp_servers_config.empty() || !params.mcp_servers_json.empty()) {

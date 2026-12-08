@@ -100,7 +100,7 @@ The system-level config, added in PR [#26118](https://github.com/ggml-org/llama.
 
 These files are loaded on startup if present. A later file overrides an earlier one:
 1. System-wide: `/etc/llama.cpp/config.ini` (or `%PROGRAMDATA%\llama.cpp\config.ini` on Windows)
-2. User-level: `$XDG_CONFIG_HOME/llama/config.ini`, `~/.config/llama/config.ini` by default (or `%APPDATA%\llama\config.ini` on Windows). A `config.ini` in the former folder, `llama.cpp`, is still read first, so the one in `llama` wins where both set a key
+2. User-level: `$XDG_CONFIG_HOME/llama.cpp/config.ini`, `~/.config/llama.cpp/config.ini` by default (or `%APPDATA%\llama.cpp\config.ini` on Windows)
 
 The config file is applied first, then its options are overridden by ENV variables, CLI arguments and model presets (in router mode).
 
