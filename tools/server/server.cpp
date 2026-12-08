@@ -749,6 +749,14 @@ static int server_run_instance(common_params & params, server_role & role, commo
         llama_backend_free();
     };
 
+    // set before the model loads: a stop request during loading makes start_loop() return at once
+    shutdown_handler = [&](int) {
+        sse_stopping.store(true);
+        mcp_mgr.shutdown();
+        // this will unblock start_loop()
+        ctx_server.terminate();
+    };
+
     // start the HTTP server before downloading and loading the model to be able to serve /health and /models/sse requests
     if (!ctx_http.start()) {
         clean_up();
@@ -840,13 +848,6 @@ static int server_run_instance(common_params & params, server_role & role, commo
         }
         notify_status(SERVER_MODEL_STATUS_LOADED, data);
     }
-
-    shutdown_handler = [&](int) {
-        sse_stopping.store(true);
-        mcp_mgr.shutdown();
-        // this will unblock start_loop()
-        ctx_server.terminate();
-    };
 
     server_signal_handlers sig_handlers;
     if (opts.install_signal_handlers) {
