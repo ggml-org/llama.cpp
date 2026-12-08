@@ -51,7 +51,7 @@ import type {
 	ToolCallParams,
 	ToolExecutionResult
 } from './types.js';
-import { createBase64DataUrl, isAbortError, throwIfAborted } from './util.js';
+import { isAbortError } from './abort.js';
 import type {
 	Client,
 	GetPromptResult,
@@ -120,7 +120,7 @@ export class MCPService {
 		params: ToolCallParams,
 		signal?: AbortSignal
 	): Promise<ToolExecutionResult> {
-		throwIfAborted(signal);
+		signal?.throwIfAborted();
 
 		try {
 			const result = await connection.client.callTool(
@@ -1329,7 +1329,7 @@ export class MCPService {
 		}
 
 		if (content.type === MCPContentType.IMAGE && content.data) {
-			return createBase64DataUrl(content.mimeType ?? DEFAULT_IMAGE_MIME_TYPE, content.data);
+			return `data:${content.mimeType ?? DEFAULT_IMAGE_MIME_TYPE};base64,${content.data}`;
 		}
 
 		if (content.type === MCPContentType.RESOURCE && content.resource) {
@@ -1343,7 +1343,7 @@ export class MCPService {
 		}
 
 		if (content.data && content.mimeType) {
-			return createBase64DataUrl(content.mimeType, content.data);
+			return `data:${content.mimeType};base64,${content.data}`;
 		}
 
 		return JSON.stringify(content);
