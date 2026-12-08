@@ -4,7 +4,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('#lib/services/database.service.ts', () => ({
-	DatabaseService: {}
+	DatabaseService: { createMessageBranch: vi.fn(), updateCurrentNode: vi.fn() }
 }));
 
 // the cap draws on a canvas, which the unit tests do not have
@@ -24,8 +24,11 @@ import {
 	ToolSource
 } from '#lib/enums/index.ts';
 import { ChatService } from '#lib/services/chat.service.ts';
+import { DatabaseService } from '#lib/services/database.service.ts';
 import { ToolsService } from '#lib/services/tools.service.ts';
 import { agenticStore } from '#lib/stores/agentic/index.svelte.ts';
+import { agenticMode } from '#lib/stores/agentic-mode.svelte.ts';
+import { chatStore } from '#lib/stores/chat/index.svelte.ts';
 import { modelsStore } from '#lib/stores/models/index.svelte.ts';
 import { permissionsStore } from '#lib/stores/permissions.svelte.ts';
 import { toolsStore } from '#lib/stores/tools.svelte.ts';
@@ -145,6 +148,32 @@ beforeEach(() => {
 });
 
 describe('agentic flow', () => {
+	it('persists multiple tool results on the same branch as the next reply', async () => {
+		vi.spyOn(agenticMode, 'enabled', 'get').mockReturnValue(true);
+		const createBranch = vi
+			.mocked(DatabaseService.createMessageBranch)
+			.mockImplementation(async (msg, parent) => ({
+				...msg,
+				id: msg.toolCallId ?? 'next',
+				parent
+			}));
+
+		vi.spyOn(agenticStore, 'runAgenticFlow').mockImplementation(async ({ callbacks }) => {
+			await callbacks.createToolResultMessage!('a', 'first');
+			await callbacks.createToolResultMessage!('b', 'second');
+			await callbacks.createAssistantMessage!();
+			callbacks.onFlowComplete?.();
+
+			return { handled: true };
+		});
+
+		await chatStore.streamChatCompletion([], {
+			convId: CONV_ID,
+			id: 'assistant'
+		} as DatabaseMessage);
+		expect(createBranch.mock.calls.map(([, parent]) => parent)).toEqual(['assistant', 'a', 'b']);
+	});
+
 	it('is not handled when no tool is enabled', async () => {
 		vi.spyOn(toolsStore, 'getEnabledToolsForLLM').mockReturnValue([]);
 
