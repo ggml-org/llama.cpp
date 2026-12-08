@@ -129,7 +129,7 @@
 
 {#snippet serverList()}
 	{#if title}
-		<div class="mb-4">
+		<div class="mb-6 md:mb-8">
 			{@render title()}
 		</div>
 	{/if}

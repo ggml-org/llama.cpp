@@ -19,9 +19,9 @@
 </script>
 
 <Dialog.Root onOpenChange={handleOpenChange} {open}>
-	<!-- one column of server cards -->
+	<!-- one column of server cards, at the measure of the settings dialog without its menu -->
 	<Dialog.Content
-		class="md:h-[calc(100vh-4rem)]! md:max-h-240! md:w-[calc(100vw-4rem)]! md:max-w-2xl!"
+		class="md:h-[calc(100vh-4rem)]! md:max-h-240! md:w-[calc(100vw-4rem)]! md:max-w-176!"
 		onOpenAutoFocus={(event) => deviceStore.isMobile && event.preventDefault()}
 		variant="panel"
 	>
@@ -30,7 +30,7 @@
 		</Dialog.Header>
 
 		<!-- the pages extensions contribute, the MCP servers among them -->
-		<Dialog.Body>
+		<Dialog.Body class="md:p-6">
 			<SettingsChatMcpServersTab />
 		</Dialog.Body>
 	</Dialog.Content>
