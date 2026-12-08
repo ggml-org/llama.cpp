@@ -210,7 +210,7 @@ llama_context::llama_context(
     cparams.offload_kqv             = params.offload_kqv;
     cparams.no_perf                 = params.no_perf;
 
-    // Layer-input source for drafters on hyper-connection targets (mean = 0, attention-mixed = 1); the speculative layer sets it per draft.
+    // Layer-input source for drafters; the speculative layer sets it per draft.
     cparams.layer_inp_source = LLAMA_LAYER_INPUT_SOURCE_DEFAULT;
 
     // +1: id n_layer() taps the output of the last layer ("input" of the head)
@@ -4816,6 +4816,11 @@ void llama_context::set_layer_input_source(int32_t source) {
 }
 
 void llama_set_layer_input_source(llama_context * ctx, enum llama_layer_input_source source) {
+    if (source != LLAMA_LAYER_INPUT_SOURCE_DEFAULT && source != LLAMA_LAYER_INPUT_SOURCE_ATTN_MIX) {
+        LLAMA_LOG_ERROR("%s: unknown layer input source %d\n", __func__, source);
+        return;
+    }
+
     ctx->set_layer_input_source((int32_t) source);
 }
 

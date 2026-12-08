@@ -108,7 +108,7 @@ See:
 
 ### Feature source on hyper-connection targets (`--spec-draft-feature-source`)
 
-Some targets (`qwen4exp`, `deepseek4`) keep several residual streams per layer instead of one. DFlash-family
+Some targets (`qwen4exp`, `deepseek4`) keep several residual streams per layer instead of one; the mixed stream is currently built for `qwen4exp` only. DFlash-family
 drafters are fed the target's layer inputs, and on such a target there is more than one way to collapse the streams
 into a single input: the **mean** of the streams (what llama.cpp has always used) or the single **mixed stream the
 layer's attention reads**. A drafter is trained on exactly one of them, and feeding it the other costs acceptance
@@ -119,9 +119,9 @@ the mixed stream). Which one a drafter expects is a property of the draft, so it
 2. Otherwise the draft GGUF declares it with the string metadata key `dflash.target.feature_source`
    (`mean` or `attn_mix`; a converter or `gguf-set-metadata` can add it).
 3. Otherwise (`auto`) a start-up **self-test** measures both: the target decodes a built-in ~1 100-token text in
-   32-token chunks, each chunk is injected into the draft cache, one teacher-forced block is drafted per chunk and
+   chunks of up to 32 tokens (never more than `n_batch`), each chunk is injected into the draft cache, one teacher-forced block is drafted per chunk and
    the proposals are compared with the known continuation. The better source wins unless the gap is below 0.15 tokens
-   per block or 10 %, in which case the default stays. It only runs for targets with more than one residual stream,
+   per block or 10 %, in which case the mean stays. It only runs for `qwen4exp` targets with more than one residual stream, when the calibration text fits both contexts,
    only while the context is idle, and takes about two seconds.
 4. Default: `mean`, i.e. the previous behaviour. Single-stream targets are not affected.
 

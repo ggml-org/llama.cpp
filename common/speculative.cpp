@@ -15,6 +15,7 @@
 #include <cassert>
 #include <cmath>
 #include <cstring>
+#include <cstdlib>
 #include <fstream>
 #include <iomanip>
 #include <map>
@@ -982,60 +983,59 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
 };
 
 // Built-in calibration text for the feature-source self-test, about 1100 tokens with the Qwen tokenizer.
-static const char * DFLASH_SELFTEST_TEXT =
-    "Inference engines for large language models spend most of their time in two places. Prefill processes the "
-    "prompt and fills the key-value cache; decode produces one token at a time and is limited by memory "
-    "bandwidth rather than arithmetic. Speculative decoding attacks the decode bottleneck: a small draft model "
-    "proposes several tokens in parallel, and the target model verifies them in a single batched pass. If the "
-    "draft agrees with the target, several tokens are accepted for the price of one target step. If it does not, "
-    "the first mismatch is kept and the rest of the block is discarded, so the output stays exactly what the "
-    "target would have produced.\n\n"
-    "A draft model needs a compact view of the target's context. One popular design taps the hidden states of a "
-    "few target layers, projects them into the draft's width, and injects the result into the draft's own "
-    "key-value cache. The draft never re-reads the text; it reads the target's intermediate representations. "
-    "This is fast, but it ties the draft to the exact layer whose features it was trained on. Two research "
-    "teams can pick different features from the same target model, and a draft fed the wrong feature will "
-    "still run, quietly accepting far fewer tokens.\n\n"
-    "Consider a small service that keeps a ledger of measurements. Each record carries a name, a timestamp and "
-    "a value. The service should reject duplicate timestamps, round values to three decimal places and return "
-    "the median of the last ten records. A first version might look like this:\n\n"
-    "    import math\n"
-    "    from collections import deque\n"
-    "    from statistics import median\n\n"
-    "    class Ledger:\n"
-    "        def __init__(self, capacity=10):\n"
-    "            self.capacity = capacity\n"
-    "            self.rows = deque(maxlen=capacity)\n"
-    "            self.seen = set()\n\n"
-    "        def add(self, name, ts, value):\n"
-    "            if ts in self.seen:\n"
-    "                raise ValueError('duplicate timestamp: %r' % (ts,))\n"
-    "            self.seen.add(ts)\n"
-    "            row = (name, ts, round(float(value), 3))\n"
-    "            self.rows.append(row)\n"
-    "            return row\n\n"
-    "        def summary(self):\n"
-    "            if not self.rows:\n"
-    "                return {'count': 0, 'median': None}\n"
-    "            values = [r[2] for r in self.rows]\n"
-    "            return {'count': len(values), 'median': median(values), 'mean': round(sum(values) / len(values), 3)}\n\n"
-    "The code is short, but it already contains a subtle bug: the set of seen timestamps grows without bound even "
-    "though the deque forgets old rows. A long-running service would slowly leak memory. The fix is to drop the "
-    "oldest timestamp when the deque evicts a row, or to bound the set in the same way as the deque.\n\n"
-    "\"Did you run the tests on the fix?\" asked Mara.\n"
-    "\"Yes, all fourteen pass, and the leak test stays flat at ten thousand inserts,\" said Tomas.\n"
-    "\"Then write down why the bound matters. The next person will not read the diff.\"\n\n"
-    "Measurements were taken every morning for a week: Monday 12.5, Tuesday 12.9, Wednesday 12.4, Thursday 13.1, "
-    "Friday 13.0, Saturday 12.7 and Sunday 12.8. The median of the week is 12.8 and the mean is 12.77, which "
-    "rounds to 12.8 as well. A single outlier on Thursday would have moved the mean twice as much as the median, "
-    "which is exactly why robust summaries prefer the median.\n\n"
-    "When a request arrives, the router decides which model answers it. Long prompts go to the model with the "
-    "larger context window, short prompts to the faster one, and requests that carry tool definitions stay on "
-    "the lane whose template knows how to render them. The router logs its decision together with the measured "
-    "latency, so that the policy can be tuned against numbers rather than impressions.\n\n"
-    "Everything above is ordinary text: prose, a dialogue, code, numbers. A drafter that has learned the "
-    "distribution of such text from the target's own representations will accept a large fraction of its blocks "
-    "here, and a drafter fed the wrong representations will not. That contrast is the signal.\n";
+static const char * DFLASH_SELFTEST_TEXT = R"DFST(Inference engines for large language models spend most of their time in two places. Prefill processes the prompt and fills the key-value cache; decode produces one token at a time and is limited by memory bandwidth rather than arithmetic. Speculative decoding attacks the decode bottleneck: a small draft model proposes several tokens in parallel, and the target model verifies them in a single batched pass. If the draft agrees with the target, several tokens are accepted for the price of one target step. If it does not, the first mismatch is kept and the rest of the block is discarded, so the output stays exactly what the target would have produced.
+
+A draft model needs a compact view of the target's context. One popular design taps the hidden states of a few target layers, projects them into the draft's width, and injects the result into the draft's own key-value cache. The draft never re-reads the text; it reads the target's intermediate representations. This is fast, but it ties the draft to the exact layer whose features it was trained on. Two research teams can pick different features from the same target model, and a draft fed the wrong feature will still run, quietly accepting far fewer tokens.
+
+Consider a small service that keeps a ledger of measurements. Each record carries a name, a timestamp and a value. The service should reject duplicate timestamps, round values to three decimal places and return the median of the last ten records. A first version might look like this:
+
+    import math
+    from collections import deque
+    from statistics import median
+
+    class Ledger:
+        def __init__(self, capacity=10):
+            self.capacity = capacity
+            self.rows = deque(maxlen=capacity)
+            self.seen = set()
+
+        def add(self, name, ts, value):
+            if ts in self.seen:
+                raise ValueError('duplicate timestamp: %r' % (ts,))
+            self.seen.add(ts)
+            row = (name, ts, round(float(value), 3))
+            self.rows.append(row)
+            return row
+
+        def summary(self):
+            if not self.rows:
+                return {'count': 0, 'median': None}
+            values = [r[2] for r in self.rows]
+            return {'count': len(values), 'median': median(values), 'mean': round(sum(values) / len(values), 3)}
+
+The code is short, but it already contains a subtle bug: the set of seen timestamps grows without bound even though the deque forgets old rows. A long-running service would slowly leak memory. The fix is to drop the oldest timestamp when the deque evicts a row, or to bound the set in the same way as the deque.
+
+"Did you run the tests on the fix?" asked Mara.
+"Yes, all fourteen pass, and the leak test stays flat at ten thousand inserts," said Tomas.
+"Then write down why the bound matters. The next person will not read the diff."
+
+Measurements were taken every morning for a week: Monday 12.5, Tuesday 12.9, Wednesday 12.4, Thursday 13.1, Friday 13.0, Saturday 12.7 and Sunday 12.8. The median of the week is 12.8 and the mean is 12.77, which rounds to 12.8 as well. A single outlier on Thursday would have moved the mean twice as much as the median, which is exactly why robust summaries prefer the median.
+
+When a request arrives, the router decides which model answers it. Long prompts go to the model with the larger context window, short prompts to the faster one, and requests that carry tool definitions stay on the lane whose template knows how to render them. The router logs its decision together with the measured latency, so that the policy can be tuned against numbers rather than impressions.
+
+Everything above is ordinary text: prose, a dialogue, code, numbers. A drafter that has learned the distribution of such text from the target's own representations will accept a large fraction of its blocks here, and a drafter fed the wrong representations will not. That contrast is the signal.
+)DFST";
+
+// A small integer GGUF value; 0 when missing, truncated or outside [0, 4096].
+static int32_t meta_int(const llama_model * model, const char * key, char * buf, size_t buf_size) {
+    const int32_t n = llama_model_meta_val_str(model, key, buf, buf_size);
+    if (n <= 0 || n >= (int32_t) buf_size) {
+        return 0;
+    }
+    char * end = nullptr;
+    const long v = std::strtol(buf, &end, 10);
+    return (end && *end == '\0' && v >= 0 && v <= 4096) ? (int32_t) v : 0;
+}
 
 // DFlash: block-diffusion drafting with a draft-side KV cache injection
 struct common_speculative_impl_draft_dflash : public common_speculative_impl {
@@ -1218,7 +1218,7 @@ public:
         backend_chains.clear();
     }
 
-    // Layer-input source for drafters on hyper-connection targets. It is a property of the draft, so it is chosen per draft: flag, then card metadata, then self-test, then the default (mean).
+    // Layer-input source for the draft: flag, then card metadata, then self-test (qwen4exp targets only).
     int32_t fs_source = 0;                // llama_layer_input_source in effect for drafting
     double  fs_score[2] = { 0.0, 0.0 };   // self-test: accepted draft tokens per block, [mean, attn_mix]
     double  fs_pos0[2] = { 0.0, 0.0 };    // self-test: share of blocks whose first proposal was accepted
@@ -1241,13 +1241,15 @@ public:
     }
 
     void fs_apply(int32_t src, const char * why) {
+        if (src != fs_source) {
+            llama_set_layer_input_source(params.ctx_tgt, (llama_layer_input_source) src);
+        }
         fs_source = src;
-        llama_set_layer_input_source(params.ctx_tgt, (llama_layer_input_source) src);
         fs_note = why;
     }
 
-    // Decode calibration rows [t - C, t) on the target, inject their layer inputs into the draft cache, then draft a block anchored at t and count the proposals that match the known continuation.
-    // Target decode and injection must alternate: the injected features come from the rows of the target's most recent batch.
+    // Teacher-forced self-test: one draft block per C-token chunk, count the accepted prefix.
+    // Decode and injection alternate: the injected rows come from the target's latest batch.
     bool fs_measure(int32_t src, const std::vector<llama_token> & toks, double & accepted, int32_t & n_blocks, double & pos0) {
         auto * ctx_tgt = params.ctx_tgt;
         auto * ctx_dft = params.ctx_dft;
@@ -1258,7 +1260,7 @@ public:
 
         const int32_t N = (int32_t) toks.size();
         const int32_t n_draft = params.n_max;
-        const int32_t C = 32;
+        const int32_t C = std::min<int32_t>(32, (int32_t) llama_n_batch(ctx_tgt));
 
         accepted = 0.0;
         n_blocks = 0;
@@ -1315,36 +1317,44 @@ public:
         const llama_model * model_tgt = llama_get_model(ctx_tgt);
         const llama_model * model_dft = llama_get_model(ctx_dft);
 
-        // a target with a single residual stream has nothing to choose
+        // only qwen4exp builds the mixed stream; a target with a single residual stream has nothing to choose
         {
             char arch[64] = {};
             char hc[32] = {};
-            llama_model_meta_val_str(model_tgt, "general.architecture", arch, sizeof(arch));
+            if (llama_model_meta_val_str(model_tgt, "general.architecture", arch, sizeof(arch)) < 0 ||
+                std::strcmp(arch, "qwen4exp") != 0) {
+                return;
+            }
             const std::string key = std::string(arch) + ".hyper_connection.count";
-            const int32_t n_hc = llama_model_meta_val_str(model_tgt, key.c_str(), hc, sizeof(hc)) > 0 ? std::atoi(hc) : 0;
-            if (n_hc <= 1) {
+            if (meta_int(model_tgt, key.c_str(), hc, sizeof(hc)) <= 1) {
                 return;
             }
         }
 
         if (params.feature_source == "mean") {
             fs_apply(LLAMA_LAYER_INPUT_SOURCE_DEFAULT, "flag --spec-draft-feature-source mean");
+            LOG_INF("%s: DFlash feature source for this draft: mean (flag --spec-draft-feature-source mean)\n", __func__);
             return;
         }
         if (params.feature_source == "attn_mix") {
             fs_apply(LLAMA_LAYER_INPUT_SOURCE_ATTN_MIX, "flag --spec-draft-feature-source attn_mix");
+            LOG_INF("%s: DFlash feature source for this draft: attn_mix (flag --spec-draft-feature-source attn_mix)\n", __func__);
             return;
         }
 
         char card[32] = {};
-        llama_model_meta_val_str(model_dft, "dflash.target.feature_source", card, sizeof(card));
-        if (std::strcmp(card, "mean") == 0) {
-            fs_apply(LLAMA_LAYER_INPUT_SOURCE_DEFAULT, "declared by the card: dflash.target.feature_source mean");
-            return;
-        }
-        if (std::strcmp(card, "attn_mix") == 0) {
-            fs_apply(LLAMA_LAYER_INPUT_SOURCE_ATTN_MIX, "declared by the card: dflash.target.feature_source attn_mix");
-            return;
+        const int32_t n_card = llama_model_meta_val_str(model_dft, "dflash.target.feature_source", card, sizeof(card));
+        if (n_card > 0 && n_card < (int32_t) sizeof(card)) {
+            if (std::strcmp(card, "mean") == 0) {
+                fs_apply(LLAMA_LAYER_INPUT_SOURCE_DEFAULT, "declared by the card: dflash.target.feature_source mean");
+                LOG_INF("%s: DFlash feature source for this draft: mean (declared by the card: dflash.target.feature_source mean)\n", __func__);
+                return;
+            }
+            if (std::strcmp(card, "attn_mix") == 0) {
+                fs_apply(LLAMA_LAYER_INPUT_SOURCE_ATTN_MIX, "declared by the card: dflash.target.feature_source attn_mix");
+                LOG_INF("%s: DFlash feature source for this draft: attn_mix (declared by the card: dflash.target.feature_source attn_mix)\n", __func__);
+                return;
+            }
         }
 
         // the self-test uses sequence 0 of both contexts: it must be idle, with room for the calibration text
@@ -1357,13 +1367,20 @@ public:
             }
         }
 
-        const int32_t n_want = std::min<int32_t>(1024, (int32_t) llama_n_batch(ctx_tgt));
+        // the text must fit both contexts, with room for a block after the last chunk
+        const int32_t room = std::min<int32_t>((int32_t) llama_n_ctx_seq(ctx_tgt), (int32_t) llama_n_ctx_seq(ctx_dft)) - 64;
+        const int32_t n_want = std::max<int32_t>(0, std::min<int32_t>(std::min<int32_t>(1024, (int32_t) llama_n_batch(ctx_tgt)), room));
         std::vector<llama_token> toks(n_want);
         const int32_t n_text = (int32_t) std::strlen(DFLASH_SELFTEST_TEXT);   // llama_tokenize takes an explicit length
         int32_t N = llama_tokenize(llama_model_get_vocab(model_tgt), DFLASH_SELFTEST_TEXT, n_text, toks.data(), n_want, false, false);
-        if (N < 0 && -N <= 4096) {
-            toks.resize(-N);
+        if (N < 0) {
+            toks.resize(std::min<int32_t>(-N, n_want));
             N = llama_tokenize(llama_model_get_vocab(model_tgt), DFLASH_SELFTEST_TEXT, n_text, toks.data(), (int32_t) toks.size(), false, false);
+        }
+        if (N < 0) {
+            LOG_WRN("%s: DFlash feature source: default (mean) -- the calibration text needs %d tokens, room for %d; self-test skipped\n",
+                    __func__, -N, (int32_t) toks.size());
+            return;
         }
         if (N < 128) {
             LOG_WRN("%s: DFlash feature source: default (mean) -- calibration text tokenized to %d tokens\n", __func__, N);
