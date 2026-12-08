@@ -11,7 +11,9 @@ on:
       'tests/fusion/**',
       'tests/test-fusion.cpp',
       'tests/test-llama-archs.cpp',
-      'src/llama-graph.cpp',
+      'tools/rpc/**',
+      'src/llama-graph*',
+      'src/llama-kv-cache*',
       'src/llama-model*',
       'src/models/**'
     ]
@@ -24,7 +26,9 @@ on:
       'tests/fusion/**',
       'tests/test-fusion.cpp',
       'tests/test-llama-archs.cpp',
-      'src/llama-graph.cpp',
+      'tools/rpc/**',
+      'src/llama-graph*',
+      'src/llama-kv-cache*',
       'src/llama-model*',
       'src/models/**'
     ]
@@ -144,6 +148,11 @@ jobs:
         run: |
           rm -rf build-ci-models && mkdir -p build-ci-models
           ./build/bin/test-llama-archs -o build-ci-models
+
+      - name: Test KV shift
+        id: test_kv_shift
+        run: |
+          ./build/bin/test-llama-archs --kv-shift
 
       - name: Test fusion
         id: test_fusion
@@ -265,8 +274,9 @@ jobs:
             -DLLAMA_FATAL_WARNINGS=ON \
             -DLLAMA_OPENSSL=OFF \
             -DGGML_SCHED_NO_REALLOC=ON \
+            -DGGML_RPC=ON \
             -DGGML_VULKAN=ON
-          time cmake --build build --config Release --target test-llama-archs -j$(nproc)
+          time cmake --build build --config Release --target test-llama-archs ggml-rpc-server -j$(nproc)
           time cmake --build build --config Release --target test-fusion -j$(nproc)
 
       - name: ccache-buckets-save
@@ -293,10 +303,87 @@ jobs:
       #   run: |
       #     ./build/bin/test-fusion --models build-ci-models --device Vulkan0 --check tests/fusion/Vulkan.csv
 
+      - name: Test KV shift
+        id: test_kv_shift
+        run: |
+          ./build/bin/test-llama-archs --kv-shift
+
       - name: Test archs
         id: test_archs
         run: |
           ./build/bin/test-llama-archs -s 1
+
+      # the empty GGML_VK_VISIBLE_DEVICES hides the local GPU from the client, so it is used only through RPC
+      - name: Test archs (RPC)
+        id: test_archs_rpc
+        run: |
+          GGML_RPC_DEBUG=2 ./build/bin/ggml-rpc-server -d Vulkan0 -p 50052 > rpc-server.log 2>&1 &
+          trap "kill $! || true" EXIT
+          timeout 60 bash -c 'until (exec 3<>/dev/tcp/127.0.0.1/50052) 2>/dev/null; do sleep 0.5; done'
+          GGML_VK_VISIBLE_DEVICES= ./build/bin/test-llama-archs --rpc 127.0.0.1:50052 -s 1
+          GGML_VK_VISIBLE_DEVICES= ./build/bin/test-llama-archs --rpc 127.0.0.1:50052 -s 1 --kv-shift
+
+      - name: RPC server log
+        if: ${{ failure() }}
+        run: tail -n 200 rpc-server.log
+
+  rpc-cpu:
+    runs-on: ubuntu-26.04
+
+    steps:
+      - name: Clone
+        id: checkout
+        uses: actions/checkout@v6
+
+      - name: ccache
+        uses: ggml-org/ccache-action@v1.2.24
+        with:
+          restore: false
+          save: false
+
+      - name: ccache-buckets-restore
+        uses: ./.github/actions/ccache-buckets
+        with:
+          key: models-check-rpc-cpu
+          folder: llama.cpp
+          hf_bucket: ggml-org/cache
+
+      - name: Build
+        id: cmake_build
+        run: |
+          cmake -B build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DLLAMA_FATAL_WARNINGS=ON \
+            -DLLAMA_OPENSSL=OFF \
+            -DGGML_SCHED_NO_REALLOC=ON \
+            -DGGML_RPC=ON
+          time cmake --build build --config Release --target test-llama-archs ggml-rpc-server -j$(nproc)
+
+      - name: ccache-buckets-save
+        if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' }}
+        uses: ./.github/actions/ccache-buckets
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN_CACHE_OUTPUT }}
+        with:
+          key: models-check-rpc-cpu
+          folder: llama.cpp
+          evict-old-files: 1d
+          hf_bucket: ggml-org/cache
+          save: true
+
+      # two devices, so that split modes and copies between devices are tested
+      - name: Test archs
+        id: test_archs
+        run: |
+          GGML_RPC_DEBUG=2 ./build/bin/ggml-rpc-server -d CPU,CPU -p 50052 > rpc-server.log 2>&1 &
+          trap "kill $! || true" EXIT
+          timeout 60 bash -c 'until (exec 3<>/dev/tcp/127.0.0.1/50052) 2>/dev/null; do sleep 0.5; done'
+          ./build/bin/test-llama-archs --rpc 127.0.0.1:50052 -s 1
+          ./build/bin/test-llama-archs --rpc 127.0.0.1:50052 -s 1 --kv-shift
+
+      - name: Server log
+        if: ${{ failure() }}
+        run: tail -n 200 rpc-server.log
 
   vulkan-amd:
     runs-on: [self-hosted, Linux, gfx1201, 1accel]

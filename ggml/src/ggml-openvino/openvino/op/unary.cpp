@@ -9,16 +9,18 @@
 #include <openvino/op/clamp.hpp>
 #include <openvino/op/constant.hpp>
 #include <openvino/op/convert.hpp>
-#include <openvino/op/elu.hpp>
 #include <openvino/op/exp.hpp>
 #include <openvino/op/gelu.hpp>
 #include <openvino/op/greater.hpp>
 #include <openvino/op/hard_sigmoid.hpp>
+#include <openvino/op/less.hpp>
+#include <openvino/op/less_eq.hpp>
 #include <openvino/op/log.hpp>
 #include <openvino/op/multiply.hpp>
 #include <openvino/op/negative.hpp>
 #include <openvino/op/relu.hpp>
 #include <openvino/op/round.hpp>
+#include <openvino/op/select.hpp>
 #include <openvino/op/sigmoid.hpp>
 #include <openvino/op/softplus.hpp>
 #include <openvino/op/subtract.hpp>
@@ -27,6 +29,24 @@ namespace ov {
 namespace frontend {
 namespace ggml {
 namespace op {
+
+namespace {
+
+// expm1(x), accurate near 0 like expm1f in the ggml reference: exp(x) - 1 loses the digits of a small x, so |x| <= 0.5 uses the Taylor series (as the Metal backend does).
+ov::Output<ov::Node> expm1_accurate(const ov::Output<ov::Node> & x) {
+    const auto type = x.get_element_type();
+    auto c = [&](float v) { return ov::op::v0::Constant::create(type, ov::Shape{}, {v}); };
+    ov::Output<ov::Node> p = c(1.0f / 40320.0f);
+    for (float k : {1.0f / 5040.0f, 1.0f / 720.0f, 1.0f / 120.0f, 1.0f / 24.0f, 1.0f / 6.0f, 0.5f, 1.0f}) {
+        p = std::make_shared<ov::op::v1::Add>(std::make_shared<ov::op::v1::Multiply>(p, x), c(k));
+    }
+    auto series = std::make_shared<ov::op::v1::Multiply>(x, p);
+    auto direct = std::make_shared<ov::op::v1::Subtract>(std::make_shared<ov::op::v0::Exp>(x), c(1.0f));
+    auto small = std::make_shared<ov::op::v1::LessEqual>(std::make_shared<ov::op::v0::Abs>(x), c(0.5f));
+    return std::make_shared<ov::op::v1::Select>(small, series, direct);
+}
+
+}  // namespace
 
 OutputVector translate_unary_gelu(const NodeContext & context) {
     num_inputs_check(context, 1, 1);
@@ -54,8 +74,19 @@ OutputVector translate_unary_gelu_quick(const NodeContext & context) {
 
 OutputVector translate_unary_elu(const NodeContext & context) {
     num_inputs_check(context, 1, 1);
+    // compute in f32 like the ggml reference (NPU cannot take the f32 path)
     auto input = process_view_input_new(context, 0);
-    auto res = std::make_shared<ov::op::v0::Elu>(input, 1.0);
+    const auto type = ggml_openvino_is_npu() ? input.get_element_type() : ov::element::f32;
+    ov::Output<ov::Node> x = input;
+    if (type != input.get_element_type()) {
+        x = std::make_shared<ov::op::v0::Convert>(input, type);
+    }
+    auto zero = ov::op::v0::Constant::create(type, ov::Shape{}, {0.0f});
+    ov::Output<ov::Node> res =
+        std::make_shared<ov::op::v1::Select>(std::make_shared<ov::op::v1::Greater>(x, zero), x, expm1_accurate(x));
+    if (type != input.get_element_type()) {
+        res = std::make_shared<ov::op::v0::Convert>(res, input.get_element_type());
+    }
     return rename_outputs_with_suffix({res}, context.get_name());
 }
 
@@ -125,8 +156,20 @@ OutputVector translate_unary_softplus(const NodeContext & context) {
     auto positive = std::make_shared<ov::op::v0::Relu>(input);
     auto abs = std::make_shared<ov::op::v0::Abs>(input);
     auto neg_abs = std::make_shared<ov::op::v0::Negative>(abs);
-    auto exp_neg_abs = std::make_shared<ov::op::v0::Exp>(neg_abs);
-    auto log_term = std::make_shared<ov::op::v0::Log>(std::make_shared<ov::op::v1::Add>(one, exp_neg_abs));
+    auto y = std::make_shared<ov::op::v0::Exp>(neg_abs);
+    // log1p(y) for y in (0, 1]. log(1 + y) loses a small y to rounding in 1 + y (all of it below x = -16 in f32),
+    // so y < 0.01 takes the series y - y^2/2 + y^3/3 - y^4/4, whose relative error there is below 2e-9.
+    auto c = [&](float v) {
+        return ov::op::v0::Constant::create(element_type, ov::Shape{}, {v});
+    };
+    std::shared_ptr<ov::Node> series = std::make_shared<ov::op::v1::Multiply>(y, c(0.25f));
+    series = std::make_shared<ov::op::v1::Subtract>(c(1.0f / 3), series);
+    series = std::make_shared<ov::op::v1::Subtract>(c(0.5f), std::make_shared<ov::op::v1::Multiply>(y, series));
+    series = std::make_shared<ov::op::v1::Subtract>(one, std::make_shared<ov::op::v1::Multiply>(y, series));
+    series = std::make_shared<ov::op::v1::Multiply>(y, series);
+    auto log_direct = std::make_shared<ov::op::v0::Log>(std::make_shared<ov::op::v1::Add>(one, y));
+    auto small = std::make_shared<ov::op::v1::Less>(y, c(0.01f));
+    auto log_term = std::make_shared<ov::op::v1::Select>(small, series, log_direct);
     auto res = std::make_shared<ov::op::v1::Add>(positive, log_term);
 
     return rename_outputs_with_suffix({res}, context.get_name());
