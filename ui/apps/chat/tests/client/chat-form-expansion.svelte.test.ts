@@ -78,6 +78,8 @@ describe('ChatForm expansion', () => {
 	it('stays expanded while the message has text', async () => {
 		const { isExpanded, toggle, write } = await renderForm();
 
+		// a single row has no expand key
+		await write('one\ntwo');
 		await toggle();
 		await write('one\ntwo\nthree\nfour');
 		await write('one');

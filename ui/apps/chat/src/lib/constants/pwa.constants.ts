@@ -8,6 +8,8 @@ import { APP_NAME } from './app.constants.ts';
 export const MEDIA_QUERIES = {
 	COARSE_POINTER: '(pointer: coarse)',
 	DISPLAY_MODE_STANDALONE: '(display-mode: standalone)',
+	/** An installed desktop app whose page runs under the title bar, beside the window buttons. */
+	DISPLAY_MODE_WINDOW_CONTROLS_OVERLAY: '(display-mode: window-controls-overlay)',
 	PREFERS_DARK: '(prefers-color-scheme: dark)',
 	PREFERS_LIGHT: '(prefers-color-scheme: light)'
 } as const;
@@ -42,6 +44,9 @@ export const FAVICON_PATHS = {
 	SVG_LIGHT: 'favicon.svg'
 } as const;
 
+/** The theme-color a desktop install keeps in step with the page background, for its title bar. */
+export const DESKTOP_APP_THEME_COLOR_SELECTOR = 'meta[name="theme-color"][data-desktop-app]';
+
 export const FAVICON_SELECTORS = {
 	ICO_48X48: 'link[rel="icon"][sizes="48x48"]',
 	SVG_ANY: 'link[rel="icon"][type="image/svg+xml"]'
@@ -55,6 +60,8 @@ export const PWA_MANIFEST = {
 	background_color: THEME_COLORS.BACKGROUND_LIGHT,
 	description: 'Local AI chat interface powered by llama.cpp',
 	display: 'standalone' as const,
+	// Chromium desktop installs give the page the title bar; others fall back to display
+	display_override: ['window-controls-overlay' as const],
 	icons: [
 		{ sizes: '64x64', src: 'pwa-64x64.png', type: 'image/png' },
 		{ sizes: '192x192', src: 'pwa-192x192.png', type: 'image/png' },

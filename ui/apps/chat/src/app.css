@@ -23,6 +23,8 @@
 	   with the pt-safe / pb-safe utilities (see lib/styles/safe-area.css) */
 	--safe-area-top: env(safe-area-inset-top, 0px);
 	--safe-area-bottom: env(safe-area-inset-bottom, 0px);
+	/* a desktop install's title bar when the page runs under it (window controls overlay), else 0 */
+	--titlebar-area-height: env(titlebar-area-height, 0px);
 	/* where the phone's corner controls (menu toggle, context gauge, sidebar logo) sit */
 	--corner-control-top: calc(1rem + var(--safe-area-top));
 	/* where a phone page's title starts: a row below the corner controls */
@@ -54,7 +56,7 @@
 	   the 0.5rem (px-2) between their edges, so the rows read as the panel turned under rather than as
 	   tiles laid on it. See "Nested surfaces" in the README;
 	   tests/client/nested-surfaces.svelte.test.ts holds the rule */
-	--surface-sidebar-radius: 1rem;
+	--surface-sidebar-radius: 1.125rem;
 	--surface-row-radius: calc(var(--surface-sidebar-radius) - 0.5rem);
 
 	/* the chat form card holding one line of text, as it rests on a new chat */
@@ -190,6 +192,25 @@
 }
 
 @layer utilities {
+	/* the title bar strip of the window controls overlay: it drags the window */
+	.titlebar-drag-region {
+		position: fixed;
+		inset-inline: 0;
+		top: 0;
+		height: var(--titlebar-area-height);
+		-webkit-app-region: drag;
+		app-region: drag;
+	}
+
+	/* the title bar's free space next to the window buttons, clickable */
+	.titlebar-start {
+		top: env(titlebar-area-y, 0px);
+		left: env(titlebar-area-x, 0px);
+		height: var(--titlebar-area-height);
+		-webkit-app-region: no-drag;
+		app-region: no-drag;
+	}
+
 	.scrollbar-hide {
 		/* Hide scrollbar for Chrome, Safari and Opera */
 		&::-webkit-scrollbar {

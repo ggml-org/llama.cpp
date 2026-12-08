@@ -17,6 +17,7 @@
 	import {
 		BOX_BORDER,
 		CHAT_FORM_CHROME_FADE_MS,
+		DESKTOP_APP_THEME_COLOR_SELECTOR,
 		FAVICON_PATHS,
 		FAVICON_SELECTORS,
 		HEADERS,
@@ -46,7 +47,7 @@
 		versionStore
 	} from '#lib/stores/index.ts';
 	import { initStores } from '#lib/stores/init.ts';
-	import { hapticTap } from '#lib/utils/index.ts';
+	import { hapticTap, toRgb } from '#lib/utils/index.ts';
 	import { goto, syncLinkHistoryMode } from '#lib/utils/navigation.ts';
 	import { serverUrl } from '#lib/utils/server-config.ts';
 	import { browser } from '$app/env';
@@ -198,8 +199,8 @@
 				page.status !== HTTP_STATUS.FORBIDDEN
 			) {
 				const headers: Record<string, string> = {
-					[HEADERS.CONTENT_TYPE]: MimeTypeApplication.JSON,
-					[HEADERS.AUTHORIZATION]: `${HEADERS.BEARER}${apiKey.trim()}`
+					[HEADERS.AUTHORIZATION]: `${HEADERS.BEARER}${apiKey.trim()}`,
+					[HEADERS.CONTENT_TYPE]: MimeTypeApplication.JSON
 				};
 
 				fetch(serverUrl('/props'), { headers })
@@ -240,6 +241,29 @@
 		void deviceStore.systemTheme.isDark;
 
 		updateFavicon();
+	});
+
+	// a desktop install colors its title bar from theme-color: keep one in step with the page background
+	$effect(() => {
+		if (!deviceStore.isDesktopWebApp) return;
+
+		void mode.current;
+
+		let meta = document.head.querySelector<HTMLMetaElement>(DESKTOP_APP_THEME_COLOR_SELECTOR);
+
+		if (!meta) {
+			meta = document.createElement('meta');
+			meta.name = 'theme-color';
+			meta.dataset.desktopApp = '';
+			document.head.prepend(meta);
+		}
+
+		const themeColor = meta;
+
+		// read once the theme class is on the page
+		requestAnimationFrame(() => {
+			themeColor.content = toRgb(getComputedStyle(document.body).backgroundColor);
+		});
 	});
 
 	// an installed app replaces history on link clicks too, see #lib/utils/navigation.ts
@@ -364,6 +388,11 @@
 	onvisibilitychange={handleVisibilityChange}
 />
 
+<!-- first in the page: drag regions apply in page order, so later no-drag ones cut out of it -->
+{#if deviceStore.isWindowControlsOverlay}
+	<div aria-hidden="true" class="titlebar-drag-region z-20 bg-background"></div>
+{/if}
+
 <Tooltip.Provider delayDuration={TOOLTIP_DELAY_DURATION}>
 	<!-- clip, not hide: the page slid aside for the phone sidebar must not widen the document,
 		 or iOS pans it sideways and leaves it stuck there -->
@@ -377,7 +406,8 @@
 		<div
 			style:transform={revealTransform}
 			class={[
-				'min-w-0 flex-1',
+				// clear of the title bar strip when the page runs under the title bar
+				'min-w-0 flex-1 md:pt-(--titlebar-area-height)',
 				deviceStore.isMobile && 'relative z-10 bg-background',
 				// the installed iOS app sizes the locked, slid page to the screen less its status bar,
 				// so it reaches down by that much more; locked, it cannot scroll by it

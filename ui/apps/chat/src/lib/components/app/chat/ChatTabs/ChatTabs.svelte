@@ -151,7 +151,7 @@
 <nav
 	aria-label="Open conversations"
 	class={[
-		'group sticky pl-1 top-0 z-10 hidden md:block chat-top-fade transition-[padding] duration-200 ease-in-out pt-3.25',
+		'group sticky pl-1 top-(--titlebar-area-height) z-10 hidden md:block chat-top-fade transition-[padding] duration-200 ease-in-out pt-3.25',
 		uiStore.isSidebarExpanded
 			? CHAT_TABS_MAX_WIDTH.EXPANDED_SIDEBAR
 			: CHAT_TABS_MAX_WIDTH.COLLAPSED_SIDEBAR

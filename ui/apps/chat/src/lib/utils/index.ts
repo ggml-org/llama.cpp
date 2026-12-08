@@ -429,7 +429,7 @@ export { type GgufMetadata, type GgufValue, readGgufMetadata } from './gguf-meta
 export { uuid } from './uuid';
 
 // CSS utilities
-export { remToPx } from './css';
+export { remToPx, toRgb } from './css';
 
 // Menus opened from the chat form, or from the row under it
 export {
