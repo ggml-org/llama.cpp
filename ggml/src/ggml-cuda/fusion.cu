@@ -363,6 +363,16 @@ static bool ggml_cuda_should_fuse_rms_norm_mul_rope(const ggml_tensor * rms_norm
         return false;
     }
 
+    // the fused kernel does not write rms_norm or mul, so they cannot be the weight or the freq factors
+    if (mul->src[0] == mul->src[1]) {
+        return false;
+    }
+    for (int i = 1; i < GGML_MAX_SRC; ++i) {
+        if (rope->src[i] == rms_norm || rope->src[i] == mul) {
+            return false;
+        }
+    }
+
     //if rms norm is the B operand, then we don't handle broadcast
     if (rms_norm == mul->src[1] && !ggml_are_same_shape(mul->src[0], rms_norm)) {
         return false;
