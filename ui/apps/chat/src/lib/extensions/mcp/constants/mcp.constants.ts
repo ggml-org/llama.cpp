@@ -39,8 +39,7 @@ export const MCP_LLAMA_SERVER_TEXT = {
 		'llama-server starts this server from its config file. To change or remove it, edit the file and restart llama-server.',
 	RUN_BY: 'Run by llama-server',
 	STARTED_BY: 'Started by',
-	STARTED_BY_VALUE: 'llama-server',
-	USE_TOOLS: (name: string) => `Use the tools of ${name}`
+	STARTED_BY_VALUE: 'llama-server'
 } as const;
 
 /** Plain words for an MCP server's card and details view, for people who don't know MCP. */
@@ -62,7 +61,6 @@ export const MCP_SERVER_CARD_TEXT = {
 	MORE: 'More options',
 	NEEDS_SIGN_IN: 'Sign in to use it',
 	NO: 'No',
-	OFF: 'Off',
 	PROMPT_ARGUMENTS: 'Arguments',
 	PROMPT_COUNT: (count: number) => `${count} ${count === 1 ? 'prompt' : 'prompts'}`,
 	PROMPT_NO_DETAILS: 'No description or arguments.',
@@ -91,7 +89,6 @@ export const MCP_STATUS_SEPARATOR = ' · ';
 export const MCP_STATUS_LAMP_CLASS = {
 	CONNECTED: 'status-lamp orb-success',
 	FAILED: 'status-lamp orb-danger',
-	OFF: 'bg-muted-foreground/50',
 	WAITING: 'status-lamp orb-warning'
 } as const;
 

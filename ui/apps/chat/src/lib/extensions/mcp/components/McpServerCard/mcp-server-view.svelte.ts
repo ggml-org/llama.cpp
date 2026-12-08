@@ -19,13 +19,9 @@ import { urlWithoutScheme } from '#lib/utils/index.ts';
 /** Lets the connection settle on the saved address before it is checked again. */
 const RECONNECT_AFTER_SAVE_MS = 100;
 
-export function useMcpServerView(
-	getServer: () => MCPServerSettingsEntry,
-	getEnabled: () => boolean | undefined = () => undefined
-) {
+export function useMcpServerView(getServer: () => MCPServerSettingsEntry) {
 	const server = $derived(getServer());
 	const healthState = $derived<HealthCheckState>(mcpStore.getHealthCheckState(server.id));
-	const isOn = $derived(getEnabled() ?? server.enabled);
 	const isConnecting = $derived(healthState.status === HealthCheckStatus.CONNECTING);
 	const isConnected = $derived(healthState.status === HealthCheckStatus.SUCCESS);
 	const isError = $derived(healthState.status === HealthCheckStatus.ERROR);
@@ -34,8 +30,6 @@ export function useMcpServerView(
 	const success = $derived(healthState.status === HealthCheckStatus.SUCCESS ? healthState : null);
 	const tools = $derived(success?.tools ?? []);
 	const status = $derived.by(() => {
-		if (!isOn) return { label: TEXT.OFF, lamp: LAMP.OFF };
-
 		if (needsSignIn) return { label: TEXT.NEEDS_SIGN_IN, lamp: LAMP.WAITING };
 
 		if (isError) return { label: TEXT.FAILED, lamp: LAMP.FAILED };
@@ -94,13 +88,9 @@ export function useMcpServerView(
 		get isError() {
 			return isError;
 		},
-		get isOn() {
-			return isOn;
-		},
-		// a server that is off stays idle (no check at startup), so only one that is on
-		// counts as about to connect
+		// not checked yet counts as about to connect: every saved server is
 		get isPending() {
-			return isConnecting || (healthState.status === HealthCheckStatus.IDLE && server.enabled);
+			return isConnecting || healthState.status === HealthCheckStatus.IDLE;
 		},
 		get logs() {
 			return healthState.status === HealthCheckStatus.IDLE ? [] : healthState.logs;
@@ -128,7 +118,7 @@ export function useMcpServerView(
 				useProxy
 			});
 
-			if (server.enabled && url) {
+			if (url) {
 				const saved = { ...server, url, useProxy };
 
 				setTimeout(() => mcpStore.runHealthCheck(saved), RECONNECT_AFTER_SAVE_MS);

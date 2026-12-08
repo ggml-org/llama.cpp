@@ -17,18 +17,13 @@ export function useLlamaServerView(getServer: () => LlamaServerMcpServer) {
 	const server = $derived(getServer());
 	// the same group key the tools settings switch the server's tools off with
 	const groupKey = $derived(toolsStore.getGroupKey(ToolSource.MCP, server.groupId));
-	const enabled = $derived(toolsStore.isToolEnabled(groupKey));
-	// llama-server runs it, so it is connected for as long as its tools are on
-	const status = $derived(
-		enabled
-			? {
-					label: server.tools.length
-						? [TEXT.CONNECTED, TEXT.TOOL_COUNT(server.tools.length)].join(MCP_STATUS_SEPARATOR)
-						: TEXT.CONNECTED,
-					lamp: LAMP.CONNECTED
-				}
-			: { label: TEXT.OFF, lamp: LAMP.OFF }
-	);
+	// llama-server runs it, so it is connected whether or not its tools are on
+	const status = $derived({
+		label: server.tools.length
+			? [TEXT.CONNECTED, TEXT.TOOL_COUNT(server.tools.length)].join(MCP_STATUS_SEPARATOR)
+			: TEXT.CONNECTED,
+		lamp: LAMP.CONNECTED
+	});
 	const tools = $derived(
 		server.tools.map(({ definition }) => ({
 			description: definition.function.description,
@@ -39,12 +34,6 @@ export function useLlamaServerView(getServer: () => LlamaServerMcpServer) {
 	const toolGroup = $derived(toolsStore.toolGroups.find((group) => group.key === groupKey));
 
 	return {
-		get enabled() {
-			return enabled;
-		},
-		setEnabled(checked: boolean) {
-			toolsStore.setToolEnabled(groupKey, checked);
-		},
 		get status() {
 			return status;
 		},

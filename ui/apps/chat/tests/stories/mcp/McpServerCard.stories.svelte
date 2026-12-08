@@ -18,7 +18,6 @@
 		onDelete: () => console.log('delete'),
 		onDetails: () => console.log('details'),
 		onEdit: () => console.log('edit'),
-		onToggle: (enabled: boolean) => console.log('toggle', enabled),
 		onUpdate: (updates: object) => console.log('update', updates)
 	};
 </script>
@@ -26,19 +25,15 @@
 <Story asChild beforeEach={seedServerHealth} name="Default">
 	<StateGallery columns={2} minItemWidth="24rem">
 		<StateGalleryItem label="Connected">
-			<McpServerCard {...handlers} enabled server={servers.connected} />
+			<McpServerCard {...handlers} server={servers.connected} />
 		</StateGalleryItem>
 
 		<StateGalleryItem label="Connecting">
-			<McpServerCard {...handlers} enabled server={servers.connecting} />
+			<McpServerCard {...handlers} server={servers.connecting} />
 		</StateGalleryItem>
 
 		<StateGalleryItem label="Error">
-			<McpServerCard {...handlers} enabled server={servers.error} />
-		</StateGalleryItem>
-
-		<StateGalleryItem label="Disabled">
-			<McpServerCard {...handlers} enabled={false} server={servers.disabled} />
+			<McpServerCard {...handlers} server={servers.error} />
 		</StateGalleryItem>
 	</StateGallery>
 </Story>
@@ -60,19 +55,19 @@
 >
 	<StateGallery columns={2} minItemWidth="24rem">
 		<StateGalleryItem label="Needs a sign-in">
-			<McpServerCard {...handlers} enabled server={signInServers.needsSignIn} />
+			<McpServerCard {...handlers} server={signInServers.needsSignIn} />
 		</StateGalleryItem>
 
 		<StateGalleryItem label="Signing in">
-			<McpServerCard {...handlers} enabled server={signInServers.signingIn} />
+			<McpServerCard {...handlers} server={signInServers.signingIn} />
 		</StateGalleryItem>
 
 		<StateGalleryItem label="Needs a client ID">
-			<McpServerCard {...handlers} enabled server={signInServers.needsClientId} />
+			<McpServerCard {...handlers} server={signInServers.needsClientId} />
 		</StateGalleryItem>
 
 		<StateGalleryItem label="Signed in">
-			<McpServerCard {...handlers} enabled server={signInServers.signedIn} />
+			<McpServerCard {...handlers} server={signInServers.signedIn} />
 		</StateGalleryItem>
 	</StateGallery>
 </Story>

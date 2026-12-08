@@ -1,6 +1,5 @@
 <script lang="ts">
 	import type { MCPServerInfo } from '@ggml-org/llama-mcp';
-	import { Switch } from '@ggml-org/llama-ui/ui/switch';
 	import { ChevronRight } from '@lucide/svelte';
 	import { McpServerIdentity } from '#lib/extensions/mcp/components/index.ts';
 	import { MCP_SERVER_CARD_TEXT as TEXT } from '#lib/extensions/mcp/constants/index.ts';
@@ -9,27 +8,21 @@
 	interface Props {
 		displayName: string;
 		faviconUrl?: string | null;
-		enabled: boolean;
-		disabled?: boolean;
-		onToggle: (enabled: boolean) => void;
 		/** Opens the server's details: the name and status are the way in. */
 		onDetails: () => void;
 		serverInfo?: MCPServerInfo;
 		/** How the server is doing, in plain words, with its lamp. */
 		statusLabel: string;
 		statusLampClass: string;
-		/** Controls drawn before the switch, such as the actions menu. */
+		/** Controls at the end of the row, such as the actions menu. */
 		actions?: Snippet;
 	}
 
 	let {
 		actions,
-		disabled = false,
 		displayName,
-		enabled,
 		faviconUrl,
 		onDetails,
-		onToggle,
 		serverInfo,
 		statusLabel,
 		statusLampClass
@@ -71,13 +64,5 @@
 
 	<div class="flex shrink-0 items-center gap-1">
 		{@render actions?.()}
-
-		<Switch
-			aria-label="Use {displayName}"
-			checked={enabled}
-			class="ml-1"
-			{disabled}
-			onCheckedChange={onToggle}
-		/>
 	</div>
 </div>
