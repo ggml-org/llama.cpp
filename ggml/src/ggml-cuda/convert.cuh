@@ -106,17 +106,3 @@ template <ggml_type type> struct ggml_cuda_float_type;
 template <> struct ggml_cuda_float_type<GGML_TYPE_F32>  { typedef float       type; };
 template <> struct ggml_cuda_float_type<GGML_TYPE_BF16> { typedef nv_bfloat16 type; };
 template <ggml_type type> using ggml_cuda_float_type_t = typename ggml_cuda_float_type<type>::type;
-
-// Sets value i of dst, a tensor of type type_dst, to v: for kernels that get type_dst at runtime and write single values.
-static __device__ __forceinline__ void ggml_cuda_set_value(void * dst, const int64_t i, const float v, const ggml_type type_dst) {
-    switch (type_dst) {
-        case GGML_TYPE_F32:
-            ((float *) dst)[i] = v;
-            break;
-        case GGML_TYPE_BF16:
-            ((nv_bfloat16 *) dst)[i] = ggml_cuda_cast<nv_bfloat16>(v);
-            break;
-        default:
-            break; // the host code allows F32 and BF16 results only
-    }
-}

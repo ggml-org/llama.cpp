@@ -2156,10 +2156,10 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
 
 static void ggml_cuda_op_mul_mat_scale(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const float * x);
 
-// For the matmul routes that write only F32, and for those that do not apply the weight scale of a BF16 dst: run the route on an F32 copy of the BF16 dst, then apply the weight scale (if any) and round the result into dst once.
+// For the matmul routes that write only F32, and for those that do not apply the weight scale of a dst that is not F32: run the route on an F32 copy of dst, then apply the weight scale (if any) and round the result into dst once.
 template <typename mul_mat_t>
-static void ggml_cuda_mul_mat_bf16_via_f32(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const mul_mat_t & mul_mat) {
-    GGML_ASSERT(dst->type == GGML_TYPE_BF16);
+static void ggml_cuda_mul_mat_via_f32(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const mul_mat_t & mul_mat) {
+    GGML_ASSERT(dst->type != GGML_TYPE_F32);
 
     ggml_cuda_pool_alloc<float> dst_f32(ctx.pool(), ggml_nelements(dst));
     ggml_tensor dst_tmp = *dst;
@@ -2224,7 +2224,7 @@ static void ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml
     // the F32 GEMM (and the F16 GEMM with an F32 output) writes only F32
     if (dst->type == GGML_TYPE_BF16 && compute_type != GGML_TYPE_BF16 &&
             (compute_type != GGML_TYPE_F16 || ggml_cuda_cublas_f16_prefer_f32_output(cc))) {
-        ggml_cuda_mul_mat_bf16_via_f32(ctx, dst, [&](ggml_tensor * dst_f32) {
+        ggml_cuda_mul_mat_via_f32(ctx, dst, [&](ggml_tensor * dst_f32) {
             ggml_cuda_mul_mat_cublas(ctx, src0, src1, dst_f32);
         });
         return;
@@ -2272,7 +2272,7 @@ static void ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml
 }
 
 // returns true if a scaled matmul applied its weight scale in-kernel (mmvq/mmq epilogue or cuBLASLt fp8 fold),
-// or for a BF16 dst while rounding an F32 result, so the caller can skip the separate ggml_cuda_op_mul_mat_scale pass
+// or for a dst that is not F32 while rounding an F32 result, so the caller can skip the separate ggml_cuda_op_mul_mat_scale pass
 static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
     GGML_TENSOR_BINARY_OP_LOCALS
 
@@ -2290,11 +2290,11 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     }
 
     // Runs a route that does not apply the weight scale and returns whether the weight scale has been applied.
-    // With a BF16 dst the scale must be applied before rounding, so the route writes an F32 result into a temporary buffer, which is then scaled and rounded into dst once.
-    const bool scale_bf16 = dst->type == GGML_TYPE_BF16 && ggml_get_src_scale(dst, 0) != nullptr;
+    // With a dst that is not F32 the scale must be applied before rounding, so the route writes an F32 result into a temporary buffer, which is then scaled and rounded into dst once.
+    const bool scale_via_f32 = dst->type != GGML_TYPE_F32 && ggml_get_src_scale(dst, 0) != nullptr;
     const auto mul_mat_unscaled = [&](const auto & mul_mat) -> bool {
-        if (scale_bf16) {
-            ggml_cuda_mul_mat_bf16_via_f32(ctx, dst, mul_mat);
+        if (scale_via_f32) {
+            ggml_cuda_mul_mat_via_f32(ctx, dst, mul_mat);
             return true;
         }
         mul_mat(dst);
@@ -2339,12 +2339,12 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         });
     }
     if (src1->type == GGML_TYPE_F32 && ggml_cuda_should_use_mmf(src0->type, cc, warp_size, src0->ne, src0->nb, ne11, /*mul_mat_id =*/ false)) {
-        if (dst->type == GGML_TYPE_BF16) {
+        if (dst->type != GGML_TYPE_F32) {
             // MMF writes only F32, the weight scale is applied while rounding
-            ggml_cuda_mul_mat_bf16_via_f32(ctx, dst, [&](ggml_tensor * dst_f32) {
+            ggml_cuda_mul_mat_via_f32(ctx, dst, [&](ggml_tensor * dst_f32) {
                 ggml_cuda_mul_mat_f(ctx, src0, src1, nullptr, dst_f32);
             });
-            return scale_bf16;
+            return scale_via_f32;
         }
         ggml_cuda_mul_mat_f(ctx, src0, src1, nullptr, dst);
         return false;
@@ -2373,7 +2373,7 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     if (src0->type == GGML_TYPE_F8_E4M3 && ggml_prec_get_acc(dst) != GGML_PREC_F32) {
         const ggml_tensor * w_scale      = ggml_get_src_scale(dst, 0);
         const ggml_tensor * weight_scale = w_scale && ggml_nelements(w_scale) == 1 ? w_scale : nullptr;
-        if (weight_scale || !scale_bf16) {
+        if (weight_scale || !scale_via_f32) {
             if (ggml_cuda_mul_mat_fp8(ctx, src0, src1, dst, weight_scale)) {
                 return weight_scale != nullptr;
             }
@@ -2425,7 +2425,7 @@ static bool ggml_cuda_mul_mat_id_needs_sync(const ggml_tensor * dst, const int c
     return true;
 }
 
-// returns true if a scaled matmul applied its weight scale in-kernel (mmvq/mmq epilogue fold), or for a BF16 dst while rounding an F32 result
+// returns true if a scaled matmul applied its weight scale in-kernel (mmvq/mmq epilogue fold), or for a dst that is not F32 while rounding an F32 result
 static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * src0 = dst->src[0];
     const ggml_tensor * src1 = dst->src[1];
@@ -2450,10 +2450,10 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
     }
 
     // Runs a route that does not apply the weight scale, see ggml_cuda_mul_mat. Returns whether the weight scale has been applied.
-    const bool scale_bf16 = dst->type == GGML_TYPE_BF16 && ggml_get_src_scale(dst, 0) != nullptr;
+    const bool scale_via_f32 = dst->type != GGML_TYPE_F32 && ggml_get_src_scale(dst, 0) != nullptr;
     const auto mul_mat_unscaled = [&](const auto & mul_mat) -> bool {
-        if (scale_bf16) {
-            ggml_cuda_mul_mat_bf16_via_f32(ctx, dst, mul_mat);
+        if (scale_via_f32) {
+            ggml_cuda_mul_mat_via_f32(ctx, dst, mul_mat);
             return true;
         }
         mul_mat(dst);
@@ -2494,12 +2494,12 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
         }
 
         if (src1->type == GGML_TYPE_F32 && ggml_cuda_should_use_mmf(src0->type, cc, warp_size, src0->ne, src0->nb, src1->ne[2], /*mul_mat_id=*/true)) {
-            if (dst->type == GGML_TYPE_BF16) {
+            if (dst->type != GGML_TYPE_F32) {
                 // MMF writes only F32, the weight scale is applied while rounding
-                ggml_cuda_mul_mat_bf16_via_f32(ctx, dst, [&](ggml_tensor * dst_f32) {
+                ggml_cuda_mul_mat_via_f32(ctx, dst, [&](ggml_tensor * dst_f32) {
                     ggml_cuda_mul_mat_f(ctx, src0, src1, ids, dst_f32);
                 });
-                return scale_bf16;
+                return scale_via_f32;
             }
             ggml_cuda_mul_mat_f(ctx, src0, src1, ids, dst);
             return false;
@@ -2634,26 +2634,26 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
         dst_data_cur  +=  dst_slice.nb[2];
     }
 
-    // a BF16 dst with a weight scale: the F32 result is copied into a temporary buffer, then scaled and rounded into dst once
+    // a dst that is not F32 with a weight scale: the F32 result is copied into a temporary buffer, then scaled and rounded into dst once
     ggml_cuda_pool_alloc<float> dst_f32(ctx.pool());
-    if (scale_bf16) {
+    if (scale_via_f32) {
         dst_f32.alloc(ggml_nelements(dst));
     }
-    get_rows_cuda(dst_sorted.ptr, type_dst_sorted, ids_from_sorted, scale_bf16 ? (void *) dst_f32.get() : dst->data,
-        scale_bf16 ? GGML_TYPE_F32 : dst->type,
+    get_rows_cuda(dst_sorted.ptr, type_dst_sorted, ids_from_sorted, scale_via_f32 ? (void *) dst_f32.get() : dst->data,
+        scale_via_f32 ? GGML_TYPE_F32 : dst->type,
         ne0, ne0*ts_dst_sorted, ne_get_rows*ne0*ts_dst_sorted, ne_get_rows*ne0*ts_dst_sorted,
         ne_get_rows, 1, 1, sizeof(int32_t), ne_get_rows*sizeof(int32_t), ne_get_rows*sizeof(int32_t),
-        scale_bf16 ? ne0*sizeof(float)         : nb1,
-        scale_bf16 ? ne0*ne1*sizeof(float)     : nb2,
-        scale_bf16 ? ne0*ne1*ne2*sizeof(float) : nb3, stream);
-    if (scale_bf16) {
+        scale_via_f32 ? ne0*sizeof(float)         : nb1,
+        scale_via_f32 ? ne0*ne1*sizeof(float)     : nb2,
+        scale_via_f32 ? ne0*ne1*ne2*sizeof(float) : nb3, stream);
+    if (scale_via_f32) {
         GGML_ASSERT(ggml_is_contiguous(dst));
         ggml_cuda_op_mul_mat_scale(ctx, dst, dst_f32.get());
     }
-    return scale_bf16;
+    return scale_via_f32;
 }
 
-// epilogue for a scaled MUL_MAT/MUL_MAT_ID (weight scale in src[2] dense / src[3] id): dst = x * scale, with x the F32 result (dst itself for an F32 dst, a temporary buffer for a BF16 dst, which is rounded once here)
+// epilogue for a scaled MUL_MAT/MUL_MAT_ID (weight scale in src[2] dense / src[3] id): dst = x * scale, with x the F32 result (dst itself for an F32 dst, else a temporary buffer, which is rounded once here)
 #define CUDA_MUL_MAT_SCALE_BLOCK_SIZE 256
 template <typename dst_t>
 static __global__ void mul_mat_scale_dense(const float * x, dst_t * dst, const float * scale,
@@ -2732,7 +2732,7 @@ static void ggml_cuda_op_mul_mat_scale_impl(ggml_backend_cuda_context & ctx, ggm
     CUDA_CHECK(cudaGetLastError());
 }
 
-// applies the weight scale to the F32 result x of a MUL_MAT/MUL_MAT_ID: in place for an F32 dst (x == dst->data), for a BF16 dst from a temporary buffer, rounding once (see ggml_cuda_mul_mat_bf16_via_f32)
+// applies the weight scale to the F32 result x of a MUL_MAT/MUL_MAT_ID: in place for an F32 dst (x == dst->data), else from a temporary buffer, rounding once (see ggml_cuda_mul_mat_via_f32)
 static void ggml_cuda_op_mul_mat_scale(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const float * x) {
     if (dst->type == GGML_TYPE_BF16) {
         GGML_ASSERT((const void *) x != dst->data);

@@ -949,7 +949,7 @@ static __global__ void mul_mat_q_few(
                 sum, (nv_bfloat16 *) dst + offset_dst, row0, nrows_x, ncols, ncols_dst, stride_col_dst, stride_channel_dst, pair, y_scale, scale_x);
             break;
         default:
-            break; // the host code allows F32 and BF16 results only
+            __trap(); // the host code allows F32 and BF16 results only
     }
 #else
     GGML_UNUSED_VARS(x, y_ptr, y_scale, x_scale, dst, nunits, nrows_x, ncols_dst, stride_row_x, stride_col_dst,

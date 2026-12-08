@@ -990,7 +990,7 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
                 glu_op, glu_limit, x_scale, gate_scale);
             break;
         default:
-            break; // the host code allows F32 and BF16 results only
+            __trap(); // the host code allows F32 and BF16 results only
     }
 }
 
@@ -1183,10 +1183,6 @@ static __global__ void mul_mat_q(
         int offset_y_scale = wt*nchannels_y.z*ncols_y + zt*ncols_y;
         int64_t offset_dst = (int64_t) wt*stride_sample_dst + (int64_t) zt*stride_channel_dst + (int64_t) jt*J*stride_col_dst;
 
-        // dst not F32: the partial sum of a tile that previous blocks started is kept in F32 after the fixup buffer, with its contiguous layout.
-        // The fixup kernel adds the partial sums and rounds to the type of dst once.
-        const bool own_partial = type_dst != GGML_TYPE_F32 && kb0_start != 0;
-
         if (ids_dst) {
             const ggml_cuda_mm_id_tile_spec tsj = tile_spec[jt];
             zt       = tsj.expert;
@@ -1216,7 +1212,7 @@ static __global__ void mul_mat_q(
                     break;
                 }
 
-                ids_dst_shared[j] = own_partial ? j : ids_dst[col_low + j];
+                ids_dst_shared[j] = ids_dst[col_low + j];
             }
             __syncthreads();
         }
@@ -1233,13 +1229,11 @@ static __global__ void mul_mat_q(
 
         const float * x_scale_tile = x_scale && ids_dst ? x_scale + zt : x_scale;
 
-        void * dst_tile = own_partial ? tmp_fixup + (gridDim.x + blockIdx.x)*(J*I) : dst;
-
         constexpr bool fixup = false; // All but (potentially) the last iterations write their data to dst rather than the fixup buffer.
         mul_mat_q_process_tile<type, J, fallback, fixup, prec_src1, false>
-            (x, x_gate, offset_x, y + offset_y, ids_dst_shared, dst_tile, own_partial ? 0 : offset_dst, tmp_fixup, y_scale_tile,
-             glu_op, glu_limit, x_scale_tile, gate_scale, stride_row_x, ncols_y, own_partial ? I : stride_col_dst,
-             tile_x_i_max, col_high - col_low, kb0_start, kb0_stop, own_partial ? GGML_TYPE_F32 : type_dst);
+            (x, x_gate, offset_x, y + offset_y, ids_dst_shared, dst, offset_dst, tmp_fixup, y_scale_tile,
+             glu_op, glu_limit, x_scale_tile, gate_scale, stride_row_x, ncols_y, stride_col_dst,
+             tile_x_i_max, col_high - col_low, kb0_start, kb0_stop, type_dst);
 
         kbc += blocks_per_ne00.z;
         kbc -= fastmodulo(kbc, blocks_per_ne00);
@@ -1321,13 +1315,14 @@ static constexpr __device__ int mul_mat_q_stream_k_fixup_nthreads() {
 #endif // GCN
 }
 
-template <ggml_type type, int J, bool fallback, ggml_prec prec_src1>
+template <ggml_type type, int J, bool fallback, ggml_prec prec_src1, ggml_type type_dst>
 __launch_bounds__((mul_mat_q_stream_k_fixup_nthreads<type, J, fallback, prec_src1>()), 1)
 static __global__ void mul_mat_q_stream_k_fixup(
-        const int32_t * __restrict__ ids_dst, const ggml_cuda_mm_id_tile_spec * __restrict__ tile_spec, void * __restrict__ dst,
+        const int32_t * __restrict__ ids_dst, const ggml_cuda_mm_id_tile_spec * __restrict__ tile_spec, ggml_cuda_float_type_t<type_dst> * __restrict__ dst,
         float * __restrict__ tmp_last_tile, const uint3 blocks_per_ne00, const int nrows_x, const int ncols_dst,
         const int stride_col_dst, const uint3 nchannels_y, const int stride_channel_dst, const uint3 nsamples_y,
-        const int stride_sample_dst, const uint3 ntj, const uint3 ntizw, const ggml_type type_dst) {
+        const int stride_sample_dst, const uint3 ntj, const uint3 ntizw) {
+    typedef ggml_cuda_float_type_t<type_dst> dst_t;
     constexpr int warp_size       = ggml_cuda_get_physical_warp_size();
     constexpr int nwarps          = mul_mat_q_stream_k_fixup_nthreads<type, J, fallback, prec_src1>() / warp_size;
     constexpr int I               = ggml_cuda_mmq_get_I(type, J, fallback, prec_src1);
@@ -1394,10 +1389,6 @@ static __global__ void mul_mat_q_stream_k_fixup(
         return;
     }
 
-    // dst not F32: the partial sum of this block is in F32 after the fixup buffer, see mul_mat_q.
-    // It is added last like the F32 dst value, so the result is the F32 result rounded once.
-    const float * tmp_own_tile = type_dst != GGML_TYPE_F32 ? tmp_last_tile + (gridDim.x + bidx0)*(J*I) : nullptr; // not allocated for F32
-
     // Only GB10 with J == 128 selects the tile order at runtime.
 #if __CUDA_ARCH__ == GGML_CUDA_CC_GB10
     constexpr bool jiwz_available = J == 128;
@@ -1414,6 +1405,7 @@ static __global__ void mul_mat_q_stream_k_fixup(
 
     if (!ids_dst) {
         const int64_t offset_dst = (int64_t) wt*stride_sample_dst + (int64_t) zt*stride_channel_dst + (int64_t) jt*J*stride_col_dst + it*I;
+        dst += offset_dst;
 
         const int i_max = nrows_x   - it*I - 1;
         const int j_sup = ncols_dst - jt*J;
@@ -1429,11 +1421,8 @@ static __global__ void mul_mat_q_stream_k_fixup(
                 return;
             }
 
-            if (type_dst == GGML_TYPE_F32) {
-                ((float *) dst)[offset_dst + j*stride_col_dst + i] += sum[j0/nwarps];
-            } else {
-                ggml_cuda_set_value(dst, offset_dst + j*stride_col_dst + i, tmp_own_tile[j*I + i] + sum[j0/nwarps], type_dst);
-            }
+            // dst holds the partial sum of this block in the type of dst: a BF16 dst rounds it before the other partial sums are added.
+            dst[j*stride_col_dst + i] = ggml_cuda_cast<dst_t>(ggml_cuda_cast<float>(dst[j*stride_col_dst + i]) + sum[j0/nwarps]);
         }
         return;
     }
@@ -1454,7 +1443,8 @@ static __global__ void mul_mat_q_stream_k_fixup(
     }
     __syncthreads();
 
-    const int64_t offset_dst = it*I;
+    const int offset_dst = it*I;
+    dst += offset_dst;
 
     const int i_max = nrows_x  - it*I - 1;
     if (fallback && i > i_max) {
@@ -1469,11 +1459,7 @@ static __global__ void mul_mat_q_stream_k_fixup(
             return;
         }
 
-        if (type_dst == GGML_TYPE_F32) {
-            ((float *) dst)[offset_dst + ids_dst_shared[j]*stride_col_dst + i] += sum[j0/nwarps];
-        } else {
-            ggml_cuda_set_value(dst, offset_dst + ids_dst_shared[j]*stride_col_dst + i, tmp_own_tile[j*I + i] + sum[j0/nwarps], type_dst);
-        }
+        dst[ids_dst_shared[j]*stride_col_dst + i] = ggml_cuda_cast<dst_t>(ggml_cuda_cast<float>(dst[ids_dst_shared[j]*stride_col_dst + i]) + sum[j0/nwarps]);
     }
 }
 
@@ -1600,8 +1586,7 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
     ggml_cuda_pool & pool = ctx.pool(id);
     ggml_cuda_pool_alloc<float> tmp_fixup(pool);
     if (fixup_needed) {
-        // dst not F32: the second half holds the partial sums that are not written to dst, see mul_mat_q
-        tmp_fixup.alloc((args.fusion.type_dst != GGML_TYPE_F32 ? 2 : 1) * block_nums_stream_k.x * config.J*config.I);
+        tmp_fixup.alloc(block_nums_stream_k.x * config.J*config.I);
     }
 
     const dim3 block_nums_fixup(block_nums_stream_k.x, config.I/warp_size, 1);
@@ -1632,10 +1617,20 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
     }
 
     CUDA_CHECK(cudaGetLastError());
-    mul_mat_q_stream_k_fixup<type, J, fallback, prec_src1><<<block_nums_fixup, block_dims_fixup, 0, stream>>>
-        (args.ids_dst, args.tile_spec, args.dst, tmp_fixup.ptr, blocks_per_ne00_fd, args.nrows_x, args.ncols_dst,
-         args.nrows_dst, nchannels_y_fd, args.stride_channel_dst, nsamples_y_fd, args.stride_sample_dst,
-         ntj_fd, ntizw_fd, args.fusion.type_dst);
+    switch (args.fusion.type_dst) {
+        case GGML_TYPE_F32:
+            mul_mat_q_stream_k_fixup<type, J, fallback, prec_src1, GGML_TYPE_F32><<<block_nums_fixup, block_dims_fixup, 0, stream>>>
+                (args.ids_dst, args.tile_spec, (float *) args.dst, tmp_fixup.ptr, blocks_per_ne00_fd, args.nrows_x, args.ncols_dst,
+                 args.nrows_dst, nchannels_y_fd, args.stride_channel_dst, nsamples_y_fd, args.stride_sample_dst, ntj_fd, ntizw_fd);
+            break;
+        case GGML_TYPE_BF16:
+            mul_mat_q_stream_k_fixup<type, J, fallback, prec_src1, GGML_TYPE_BF16><<<block_nums_fixup, block_dims_fixup, 0, stream>>>
+                (args.ids_dst, args.tile_spec, (nv_bfloat16 *) args.dst, tmp_fixup.ptr, blocks_per_ne00_fd, args.nrows_x, args.ncols_dst,
+                 args.nrows_dst, nchannels_y_fd, args.stride_channel_dst, nsamples_y_fd, args.stride_sample_dst, ntj_fd, ntizw_fd);
+            break;
+        default:
+            GGML_ABORT("fatal error");
+    }
 }
 
 template <ggml_type type, bool fallback, ggml_prec prec_src1, bool has_fusion>

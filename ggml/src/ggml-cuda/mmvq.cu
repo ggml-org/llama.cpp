@@ -719,6 +719,17 @@ static constexpr __host__ __device__ int calc_rows_per_block(ggml_type type, int
     return 1;
 }
 
+// Writes the results of a thread, value j to dst[j*stride_col_dst], dst is a tensor of type type_dst.
+template <ggml_type type_dst, int ncols_dst>
+static __device__ __forceinline__ void mul_mat_vec_q_write_back(
+        ggml_cuda_float_type_t<type_dst> * dst, const uint32_t stride_col_dst, const float (&values)[ncols_dst]) {
+#pragma unroll
+    for (int j = 0; j < ncols_dst; ++j) {
+        dst[j*stride_col_dst] = ggml_cuda_cast<ggml_cuda_float_type_t<type_dst>>(values[j]);
+    }
+}
+
+// The type of dst is a runtime value: as a template parameter it would double the number of compiled kernels.
 template <ggml_type type, int ncols_dst, bool has_fusion, bool small_k = false, bool halve_iters = false>
 __launch_bounds__(calc_nwarps(type, ncols_dst, get_device_table_id(), small_k, halve_iters)*ggml_cuda_get_physical_warp_size(), 1)
 static __global__ void mul_mat_vec_q(
@@ -767,7 +778,18 @@ static __global__ void mul_mat_vec_q(
         if (id < 0) {
             // a negative id skips the expert, its rows of the result are zero
             if (threadIdx.y == 0 && threadIdx.x < rows_per_cuda_block && (rows_per_cuda_block == 1 || uint32_t(row0 + threadIdx.x) < stride_col_dst)) {
-                ggml_cuda_set_value(dst, sample_dst*stride_sample_dst + channel_dst*stride_channel_dst + row0 + threadIdx.x, 0.0f, fusion.type_dst);
+                const int64_t offset_dst = sample_dst*stride_sample_dst + channel_dst*stride_channel_dst + row0 + threadIdx.x;
+                const float   zero[1]    = {0.0f};
+                switch (fusion.type_dst) {
+                    case GGML_TYPE_F32:
+                        mul_mat_vec_q_write_back<GGML_TYPE_F32, 1>((float *) dst + offset_dst, stride_col_dst, zero);
+                        break;
+                    case GGML_TYPE_BF16:
+                        mul_mat_vec_q_write_back<GGML_TYPE_BF16, 1>((nv_bfloat16 *) dst + offset_dst, stride_col_dst, zero);
+                        break;
+                    default:
+                        __trap(); // the host code allows F32 and BF16 results only
+                }
             }
             return;
         }
@@ -921,7 +943,8 @@ static __global__ void mul_mat_vec_q(
 
     const int64_t offset_dst = sample_dst*stride_sample_dst + channel_dst*stride_channel_dst + row0;
 
-    // sum up partial sums and write back result
+    // sum up partial sums, thread i keeps the results of row i
+    float results[ncols_dst] = {0.0f};
 #pragma unroll
     for (int j = 0; j < ncols_dst; ++j) {
 #pragma unroll
@@ -975,8 +998,21 @@ static __global__ void mul_mat_vec_q(
                         }
                     }
                 }
-                ggml_cuda_set_value(dst, offset_dst + j*stride_col_dst + i, result, fusion.type_dst);
+                results[j] = result;
             }
+        }
+    }
+
+    if (threadIdx.x < rows_per_cuda_block && (rows_per_cuda_block == 1 || uint32_t(row0 + threadIdx.x) < stride_col_dst)) {
+        switch (fusion.type_dst) {
+            case GGML_TYPE_F32:
+                mul_mat_vec_q_write_back<GGML_TYPE_F32, ncols_dst>((float *) dst + offset_dst + threadIdx.x, stride_col_dst, results);
+                break;
+            case GGML_TYPE_BF16:
+                mul_mat_vec_q_write_back<GGML_TYPE_BF16, ncols_dst>((nv_bfloat16 *) dst + offset_dst + threadIdx.x, stride_col_dst, results);
+                break;
+            default:
+                __trap(); // the host code allows F32 and BF16 results only
         }
     }
 
@@ -992,19 +1028,22 @@ static __global__ void mul_mat_vec_q(
 // Grid: (ceil(nrows_x / c_rows_per_block), nchannels_dst)
 // Block: (warp_size, ncols_dst) - each warp handles one token independently.
 // No shared memory reduction needed since each warp works alone.
-template <ggml_type type, int c_rows_per_block, bool has_fusion = false>
+// This kernel has few compiled configurations, so the type of dst is a template parameter.
+template <ggml_type type, int c_rows_per_block, bool has_fusion, ggml_type type_dst>
 __launch_bounds__(get_mmvq_mmid_max_batch_for_device<type>()*ggml_cuda_get_physical_warp_size(), 1)
 static __global__ void mul_mat_vec_q_moe(
         const void * vx_ptr, const void * vy_ptr, const int32_t * ids_ptr, const ggml_cuda_mm_fusion_args_device fusion,
-        void * dst_ptr,
+        ggml_cuda_float_type_t<type_dst> * dst_ptr,
         const uint32_t ncols_x, const uint3 nchannels_y, const uint32_t nrows_x,
         const uint32_t stride_row_x, const uint32_t stride_col_y, uint32_t stride_col_dst,
         const uint32_t stride_channel_x, const uint32_t stride_channel_y, const uint32_t stride_channel_dst,
         const uint32_t ncols_dst, const uint32_t ids_stride) {
+    typedef ggml_cuda_float_type_t<type_dst> dst_t;
+
     const void    * GGML_CUDA_RESTRICT vx  = vx_ptr;
     const void    * GGML_CUDA_RESTRICT vy  = vy_ptr;
     const int32_t * GGML_CUDA_RESTRICT ids = ids_ptr;
-    void          * GGML_CUDA_RESTRICT dst = dst_ptr; // of type fusion.type_dst
+    dst_t         * GGML_CUDA_RESTRICT dst = dst_ptr;
 
     constexpr int qk  = ggml_cuda_type_traits<type>::qk;
     constexpr int qi  = ggml_cuda_type_traits<type>::qi;
@@ -1016,7 +1055,7 @@ static __global__ void mul_mat_vec_q_moe(
     const bool shared_expert = has_fusion && fusion.shared_up && blockIdx.y == gridDim.y - 1;
     if (shared_expert) {
         vx = fusion.shared_up;
-        dst = fusion.shared_dst;
+        dst = (dst_t *) fusion.shared_dst;
         stride_col_dst = fusion.shared_stride_col_dst;
     }
 
@@ -1059,7 +1098,7 @@ static __global__ void mul_mat_vec_q_moe(
     if (id < 0) {
         // a negative id skips the expert, its rows of the result are zero
         if (threadIdx.x < c_rows_per_block && (c_rows_per_block == 1 || uint32_t(row0 + threadIdx.x) < nrows_x)) {
-            ggml_cuda_set_value(dst, channel_dst*stride_channel_dst + token_idx*stride_col_dst + row0 + threadIdx.x, 0.0f, fusion.type_dst);
+            dst[channel_dst*stride_channel_dst + token_idx*stride_col_dst + row0 + threadIdx.x] = ggml_cuda_cast<dst_t>(0.0f);
         }
         return;
     }
@@ -1144,7 +1183,7 @@ static __global__ void mul_mat_vec_q_moe(
                 }
             }
         }
-        ggml_cuda_set_value(dst, channel_dst*stride_channel_dst + token_idx*stride_col_dst + row0 + threadIdx.x, result, fusion.type_dst);
+        dst[channel_dst*stride_channel_dst + token_idx*stride_col_dst + row0 + threadIdx.x] = ggml_cuda_cast<dst_t>(result);
     }
 
     if constexpr (!has_fusion) {
@@ -1216,18 +1255,31 @@ static void mul_mat_vec_q_moe_launch(
     const bool has_fusion = fusion.gate != nullptr || fusion.x_bias != nullptr || fusion.gate_bias != nullptr ||
                             fusion.x_scale != nullptr || fusion.gate_scale != nullptr;
 
-    if (has_fusion) {
-        ggml_cuda_kernel_launch(mul_mat_vec_q_moe<type, rows_per_block, true>, launch_params,
-            vx, vy, ids, fusion, dst, ncols_x, nchannels_y, nrows_x,
+    const auto launch = [&](auto kernel, auto * dst_d) {
+        ggml_cuda_kernel_launch(kernel, launch_params,
+            vx, vy, ids, fusion, dst_d, ncols_x, nchannels_y, nrows_x,
             stride_row_x, stride_col_y, stride_col_dst,
             stride_channel_x, stride_channel_y, stride_channel_dst,
             ncols_dst, ids_stride);
-    } else {
-        ggml_cuda_kernel_launch(mul_mat_vec_q_moe<type, rows_per_block, false>, launch_params,
-            vx, vy, ids, fusion, dst, ncols_x, nchannels_y, nrows_x,
-            stride_row_x, stride_col_y, stride_col_dst,
-            stride_channel_x, stride_channel_y, stride_channel_dst,
-            ncols_dst, ids_stride);
+    };
+
+    switch (fusion.type_dst) {
+        case GGML_TYPE_F32:
+            if (has_fusion) {
+                launch(mul_mat_vec_q_moe<type, rows_per_block, true,  GGML_TYPE_F32>, (float *) dst);
+            } else {
+                launch(mul_mat_vec_q_moe<type, rows_per_block, false, GGML_TYPE_F32>, (float *) dst);
+            }
+            break;
+        case GGML_TYPE_BF16:
+            if (has_fusion) {
+                launch(mul_mat_vec_q_moe<type, rows_per_block, true,  GGML_TYPE_BF16>, (nv_bfloat16 *) dst);
+            } else {
+                launch(mul_mat_vec_q_moe<type, rows_per_block, false, GGML_TYPE_BF16>, (nv_bfloat16 *) dst);
+            }
+            break;
+        default:
+            GGML_ABORT("fatal error");
     }
 }
 
