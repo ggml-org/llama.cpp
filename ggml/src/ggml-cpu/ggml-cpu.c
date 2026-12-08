@@ -1620,8 +1620,7 @@ static void ggml_compute_forward_mul_mat_id_one_chunk(
     // stores the result: F32 is copied, BF16 is rounded once
     ggml_from_float_t const from_float_dst = type_traits_cpu[dst->type].from_float;
 
-    // the weight scale of a BF16 result is applied before rounding (as ggml_compute_forward_mul_mat_id_scale does for F32):
-    // one scale per output channel of this expert, or one for the expert or the tensor
+    // the weight scale of a BF16 result is applied before rounding (as ggml_compute_forward_mul_mat_id_scale does for F32): one scale per output channel of this expert, or one for the expert or the tensor
     const struct ggml_tensor * scale = dst->type == GGML_TYPE_F32 ? NULL : dst->src[3];
     const char * scale_row = NULL;
     float        scale_one = 1.0f;
