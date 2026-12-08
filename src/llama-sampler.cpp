@@ -1697,6 +1697,18 @@ static void llama_sampler_top_p_backend_apply(
     mask_reshaped = ggml_set_rows(ctx, mask_reshaped, ones, ggml_cast(ctx, idxf, GGML_TYPE_I32));
     mask = ggml_reshape_1d(ctx, mask_reshaped, mask->ne[0]);
 
+    // Keep at least min_keep tokens, like the CPU sampler. The logits are sorted,
+    // so these are the first min_keep positions.
+    if (sctx->min_keep > 1) {
+        // position + 1 of each sorted token
+        struct ggml_tensor * pos = ggml_cumsum(ctx, ggml_scale_bias(ctx, softmax, 0.0f, 1.0f));
+        struct ggml_tensor * keep = ggml_step(ctx, ggml_scale_bias(ctx, pos, -1.0f, (float) sctx->min_keep + 0.5f));
+        ggml_set_name(keep, "top_p_min_keep");
+
+        // mask OR keep
+        mask = ggml_step(ctx, ggml_scale_bias(ctx, ggml_add(ctx, mask, keep), 1.0f, -0.5f));
+    }
+
     // Apply -INFINITY bias for masked-out tokens
     // log(1) = 0 (keep), log(0) = -INF (discard)
     struct ggml_tensor * top_p_bias = ggml_log(ctx, mask);
@@ -1856,9 +1868,25 @@ static void llama_sampler_min_p_backend_apply(
     struct ggml_tensor * sub = ggml_sub(ctx, logits, threshold);
 
     // Create a mask where logits below the threshold are 0 (discard),
-    // and others are 1 (keep).
-    struct ggml_tensor * mask = ggml_step(ctx, sub);
+    // and others are 1 (keep). Logits equal to the threshold are kept, like
+    // the CPU sampler does, so p = 1 keeps the top token.
+    struct ggml_tensor * below = ggml_step(ctx, ggml_scale(ctx, sub, -1.0f));
+    struct ggml_tensor * mask  = ggml_scale_bias(ctx, below, -1.0f, 1.0f);
     ggml_set_name(mask, "min_p_mask");
+
+    // Keep at least min_keep tokens, like the CPU sampler.
+    if (sctx->min_keep > 1) {
+        const int k = (int) std::min<size_t>(sctx->min_keep, logits->ne[0]);
+
+        struct ggml_tensor * top = ggml_top_k(ctx, logits, k);
+        ggml_set_name(top, "min_p_min_keep");
+
+        struct ggml_tensor * mask_rows = ggml_reshape_2d(ctx, mask, 1, mask->ne[0]);
+        struct ggml_tensor * ones      = ggml_scale_bias(ctx, ggml_get_rows(ctx, mask_rows, top), 0.0f, 1.0f);
+
+        mask_rows = ggml_set_rows(ctx, mask_rows, ones, top);
+        mask      = ggml_reshape_1d(ctx, mask_rows, mask->ne[0]);
+    }
 
     // Apply -INFINITY bias for masked-out tokens
     // log(1) = 0 (keep), log(0) = -INF (discard)
