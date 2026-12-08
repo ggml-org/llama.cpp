@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
   Build llama.cpp (llama-bench / llama-cli) with MSVC + CMake on Windows.
 
@@ -28,6 +28,7 @@
 param(
     [string]$BuildDir = "",
     [switch]$NoNative,
+    [switch]$NoOpenMP,
     [switch]$Clean,
     [ValidateSet('llama-bench', 'llama-cli', 'llama-server')]
     [string[]]$Targets = @('llama-bench', 'llama-cli')
@@ -56,12 +57,14 @@ if ($Clean -and (Test-Path $BuildDir)) {
 }
 
 $native = if ($NoNative) { 'OFF' } else { 'ON' }
+$openmp = if ($NoOpenMP) { 'OFF' } else { 'ON' }
 Write-Host "[build] repo    = $repo"
 Write-Host "[build] build   = $BuildDir"
 Write-Host "[build] native  = $native"
+Write-Host "[build] openmp  = $openmp"
 
 & $cmake -S $repo -B $BuildDir -G 'Visual Studio 17 2022' -A x64 `
-    -DGGML_NATIVE=$native -DGGML_OPENMP=ON -DLLAMA_CURL=OFF `
+    -DGGML_NATIVE=$native -DGGML_OPENMP=$openmp -DLLAMA_CURL=OFF `
     -DGGML_BUILD_TESTS=OFF -DGGML_BUILD_EXAMPLES=OFF `
     -DCMAKE_SUPPRESS_REGENERATION=ON
 if ($LASTEXITCODE -ne 0) { throw "cmake configure failed ($LASTEXITCODE)" }
@@ -80,3 +83,4 @@ foreach ($t in $Targets) {
     Write-Host ("[build] ok      = {0} ({1:N0} bytes)" -f $exe, (Get-Item $exe).Length)
 }
 Write-Host "[build] done"
+

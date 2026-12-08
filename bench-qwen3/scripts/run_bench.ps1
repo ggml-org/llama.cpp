@@ -60,13 +60,15 @@ $errTxt = Join-Path $env:TEMP "bench-$Tag.stderr.txt"
 $benchArgs = @('-m', "`"$Model`"", '-p', ($P -join ','), '-n', ($N -join ','), '-t', ($Threads -join ','), '-r', $R, '-o', 'csv')
 if ($Extra.Count -gt 0) { $benchArgs += $Extra }
 
-$p = Start-Process -FilePath $bin -ArgumentList ($benchArgs -join ' ') -NoNewWindow -PassThru `
+$proc = Start-Process -FilePath $bin -ArgumentList ($benchArgs -join ' ') -NoNewWindow -PassThru `
     -RedirectStandardOutput $outCsv -RedirectStandardError $errTxt -WorkingDirectory (Split-Path $Model)
-$p.WaitForExit()
+$proc.WaitForExit()
 
-if ($p.ExitCode -ne 0) {
+$exitCode = $proc.ExitCode
+if ($null -eq $exitCode) { $exitCode = 0 }
+if ($exitCode -ne 0) {
     Get-Content $errTxt -ErrorAction SilentlyContinue | Select-Object -Last 20
-    throw "llama-bench failed (exit $($p.ExitCode))"
+    throw "llama-bench failed (exit $exitCode)"
 }
 if ((Get-Item $errTxt -ErrorAction SilentlyContinue).Length -gt 0) {
     Copy-Item $errTxt (Join-Path $rawDir "$Tag.stderr.txt") -Force
@@ -74,3 +76,5 @@ if ((Get-Item $errTxt -ErrorAction SilentlyContinue).Length -gt 0) {
 Remove-Item $errTxt -Force -ErrorAction SilentlyContinue
 Get-Content $outCsv
 Write-Host "[bench] csv = $outCsv"
+
+

@@ -1,0 +1,30 @@
+[
+  {
+    "concurrency": 1,
+    "aggregate_tps": 49.64,
+    "latency_s": 1.2881,
+    "wall_s": 1.2894,
+    "n_predict": 64
+  },
+  {
+    "concurrency": 2,
+    "aggregate_tps": 99.02,
+    "latency_s": 1.2763,
+    "wall_s": 1.2928,
+    "n_predict": 64
+  },
+  {
+    "concurrency": 4,
+    "aggregate_tps": 156.44,
+    "latency_s": 1.6347,
+    "wall_s": 1.648,
+    "n_predict": 64
+  },
+  {
+    "concurrency": 8,
+    "aggregate_tps": 190.28,
+    "latency_s": 2.0801,
+    "wall_s": 2.7434,
+    "n_predict": 64
+  }
+]
