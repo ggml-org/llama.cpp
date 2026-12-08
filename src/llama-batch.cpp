@@ -1,6 +1,7 @@
 #include "llama-batch.h"
 
 #include "llama-impl.h"
+#include "llama-ext.h"
 #include "llama-vocab.h"
 #include "llama-memory.h"
 #include "llama-hparams.h"
@@ -1615,7 +1616,7 @@ bool llama_batch_ext_set_attn_scope(llama_batch_ext * batch, int32_t idx, int32_
 
 // llama_batch_compat
 
-void llama_batch_compat::init(llama_batch_ext & dst, const llama_batch & batch_inp, size_t n_embd_row) {
+void llama_batch_compat::init(llama_batch_ext & dst, const llama_batch & batch_inp, size_t n_embd_row, bool pos_1d_temporal_only) {
     llama_batch_ext * batch_ext = &dst;
 
     if (n_embd_row == 0) {
@@ -1659,7 +1660,9 @@ void llama_batch_compat::init(llama_batch_ext & dst, const llama_batch & batch_i
             }
         } else {
             // auto-generate position from the first seq_id
-            t.pos[0] = pos_next[sids[0]]++;
+            const llama_pos p = pos_next[sids[0]]++;
+            t.pos.fill(pos_1d_temporal_only ? 0 : p);
+            t.pos[0] = p;
         }
 
         // token id and/or embeddings
@@ -1693,7 +1696,7 @@ void llama_batch_compat::init(llama_batch_ext & dst, const llama_batch & batch_i
 
 llama_batch_compat::llama_batch_compat(llama_context * ctx, const llama_batch & batch_inp, size_t n_embd_row) {
     batch_ext = new llama_batch_ext(ctx);
-    init(*batch_ext, batch_inp, n_embd_row);
+    init(*batch_ext, batch_inp, n_embd_row, llama_model_pos_1d_temporal_only(llama_get_model(ctx)));
 }
 
 llama_batch_compat::~llama_batch_compat() {

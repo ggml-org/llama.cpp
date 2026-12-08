@@ -320,7 +320,7 @@ static int run_audio_stream(mtmd_cli_context & ctx, const std::string & fname, i
         const float * rows = mtmd_audio_stream_get_output_embd(stream.get());
         ctx.batch.clear();
         for (int32_t i = 0; i < n; i++) {
-            const auto pos = common_mrope_pos_1d(ctx.n_past);
+            const auto pos = ctx.batch.get_pos_1d(ctx.n_past);
             ctx.n_past++;
             ctx.batch.add_embd({ rows + (size_t) i * n_embd, 1, (size_t) n_embd }, pos.data(), 0, i == n - 1);
         }

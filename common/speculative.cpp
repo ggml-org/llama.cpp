@@ -1235,7 +1235,7 @@ public:
                     for (int32_t i = 0; i < n_chunk; ++i) {
                         const int32_t   row        = i_batch_beg[seq_id] + offset + i;
                         const llama_pos p          = batch_in.tokens[row].pos[0];
-                        const auto pos_arr = common_mrope_pos_1d(p);
+                        const auto pos_arr = batch_inject.get_pos_1d(p);
                         batch_inject.add_embd_row(row, pos_arr.data(), seq_id, false);
                     }
 
@@ -1267,7 +1267,7 @@ public:
                 batch_inject.clear();
                 for (int32_t i = 0; i < n_chunk; ++i) {
                     const llama_pos p = batch_in.tokens[i_batch_beg[seq_id] + offset + i].pos[0];
-                    const auto pos_arr = common_mrope_pos_1d(p);
+                    const auto pos_arr = batch_inject.get_pos_1d(p);
                     batch_inject.add_embd({ features_buf.data() + (size_t) i * n_embd_enc, 1, (size_t) n_embd_enc }, pos_arr.data(), seq_id, false);
                 }
                 const int32_t rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch_inject.get());

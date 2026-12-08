@@ -641,9 +641,9 @@ struct server_slot {
                 GGML_ASSERT((int32_t) inp_embd.size() == n_rows * batch.n_embd);
                 i_batch = batch.size() + n_rows - 1;
                 for (int32_t i = 0; i < n_rows; i++) {
-                    // text embeddings broadcast the same position across the M-RoPE sections
+                    // text embeddings use the model's one-dimensional position convention
                     const llama_pos p = prompt.tokens.pos_next();
-                    const auto pos = common_mrope_pos_1d(p);
+                    const auto pos = batch.view.get_pos_1d(p);
                     add_ok &= batch.add_embd(id, inp_embd.data() + (size_t) i * batch.n_embd, pos.data(), i == n_rows - 1, false);
                     if (i < n_rows - 1) {
                         prompt.tokens.push_back(tok_track);
