@@ -81,8 +81,9 @@ static __global__ void ssm_conv_long_token(const T * __restrict__ src0, const fl
     const int stride_w = src1_nb1 / sizeof(float);
     const int stride_y = dst_nb1 / sizeof(T);
 
-    const int64_t local_n_t = min(split_n_t, n_t - bidz * split_n_t);
-    const int     n_cols    = d_conv - 1 + split_n_t;
+    const int64_t local_n_t  = min(split_n_t, n_t - bidz * split_n_t);
+    const int     n_cols     = d_conv - 1 + split_n_t;
+    const int     valid_cols = (int) (d_conv - 1 + local_n_t);
 
     extern __shared__ float smem[];
 
@@ -92,7 +93,7 @@ static __global__ void ssm_conv_long_token(const T * __restrict__ src0, const fl
     int col = tid % load_cols;
 #pragma unroll
     for (int idx = 0; idx < total_elems; idx += split_d_inner) {
-        if (row < (int)split_d_inner) {
+        if (row < (int) split_d_inner && col < valid_cols) {
             smem[row * n_cols + col] = ggml_cuda_cast<float>(x_block[row * stride_x + col]);
         }
 
