@@ -102,7 +102,7 @@ static __global__ void dsv4_hc_comb_f32(
 }
 
 template <bool gated, typename T>
-static __global__ void dsv4_hc_pre_f32(
+static __global__ void dsv4_hc_pre(
         const T * x,
         const T * weights,
         T * dst,
@@ -148,7 +148,7 @@ static __global__ void dsv4_hc_pre_f32(
 
 // gated: post = gate_scale_out*sigmoid(gate_scale_in*post), the fused SCALE -> SIGMOID -> SCALE chain of qwen4exp
 template <bool has_comb, bool gated, typename T>
-static __global__ void dsv4_hc_post_f32(
+static __global__ void dsv4_hc_post(
         const T * x,
         const T * residual,
         const T * post,
@@ -317,7 +317,7 @@ static void dsv4_hc_pre_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
     const dim3 grid_dims((nr + block_size - 1) / block_size, 1, 1);
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(grid_dims, block_dims, 0, ctx.stream());
 
-    auto kernel = gated ? dsv4_hc_pre_f32<true, T> : dsv4_hc_pre_f32<false, T>;
+    auto kernel = gated ? dsv4_hc_pre<true, T> : dsv4_hc_pre<false, T>;
     ggml_cuda_kernel_launch(kernel, launch_params,
             (const T *) x->data, (const T *) weights->data, (T *) dst->data,
             n_embd, hc, n_tokens,
@@ -380,8 +380,8 @@ static void dsv4_hc_post_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst
     const dim3 grid_dims((nr + block_size - 1) / block_size, 1, 1);
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(grid_dims, block_dims, 0, ctx.stream());
 
-    auto kernel = comb ? (gated ? dsv4_hc_post_f32<true,  true, T> : dsv4_hc_post_f32<true,  false, T>)
-                       : (gated ? dsv4_hc_post_f32<false, true, T> : dsv4_hc_post_f32<false, false, T>);
+    auto kernel = comb ? (gated ? dsv4_hc_post<true,  true, T> : dsv4_hc_post<true,  false, T>)
+                       : (gated ? dsv4_hc_post<false, true, T> : dsv4_hc_post<false, false, T>);
     ggml_cuda_kernel_launch(kernel, launch_params,
             (const T *) x->data, (const T *) residual->data,
             (const T *) post->data, comb ? (const T *) comb->data : nullptr, (T *) dst->data,
