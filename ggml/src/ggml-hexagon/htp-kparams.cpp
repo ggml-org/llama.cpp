@@ -4218,8 +4218,13 @@ static bool htp_kparams_solve_pad(
     const int32_t rp0      = ((const int32_t *) op->op_params)[1];
     const bool    circular = (((const int32_t *) op->op_params)[8] != 0);
 
-    if (circular && (lp0 > src0->ne[0] || rp0 > src0->ne[0])) {
-        return false;
+    if (circular) {
+        if (src0->ne[0] == 0 || src0->ne[1] == 0 || src0->ne[2] == 0 || src0->ne[3] == 0) {
+            return false;
+        }
+        if (lp0 > src0->ne[0] || rp0 > src0->ne[0]) {
+            return false;
+        }
     }
 
     const uint32_t type_size      = (uint32_t) ggml_type_size(src0->type);
@@ -4260,9 +4265,11 @@ static bool htp_kparams_solve_pad(
 
     kparams->div_ne1     = init_fastdiv_values((uint32_t) dst->ne[1]);
     kparams->div_ne1_ne2 = init_fastdiv_values((uint32_t) (dst->ne[1] * dst->ne[2]));
-    kparams->div_ne01    = init_fastdiv_values((uint32_t) src0->ne[1]);
-    kparams->div_ne02    = init_fastdiv_values((uint32_t) src0->ne[2]);
-    kparams->div_ne03    = init_fastdiv_values((uint32_t) src0->ne[3]);
+    if (circular) {
+        kparams->div_ne01 = init_fastdiv_values((uint32_t) src0->ne[1]);
+        kparams->div_ne02 = init_fastdiv_values((uint32_t) src0->ne[2]);
+        kparams->div_ne03 = init_fastdiv_values((uint32_t) src0->ne[3]);
+    }
 
     return true;
 }
