@@ -1809,7 +1809,9 @@ common_threadpools::~common_threadpools() {
         return;
     }
     free_fn(threadpool);
-    free_fn(threadpool_batch);
+    if (threadpool_batch != threadpool) {
+        free_fn(threadpool_batch);
+    }
 }
 
 void common_threadpools::init(llama_context * ctx, const common_params & params) {
@@ -1832,25 +1834,46 @@ void common_threadpools::init(llama_context * ctx, const common_params & params)
     struct ggml_threadpool_params tpp =
             ggml_threadpool_params_from_cpu_params(params.cpuparams);
 
+    bool shared_pool = false;
+
     // each pool needs to match the respective n_threads exactly
     // see: https://github.com/ggml-org/llama.cpp/pull/27138#issuecomment-5332307332
     if (!ggml_threadpool_params_match(&tpp, &tpp_batch)) {
-        threadpool_batch = ggml_threadpool_new_fn(&tpp_batch);
-        if (!threadpool_batch) {
-            COM_WRN("batch threadpool create failed : n_threads %d\n", tpp_batch.n_threads);
-            return;
-        }
+        // same settings but a different team size: one pool of the larger size can run both,
+        // the extra workers simply do not join the smaller graph
+        struct ggml_threadpool_params a = tpp;
+        struct ggml_threadpool_params b = tpp_batch;
+        a.n_threads = b.n_threads;
+        if (ggml_threadpool_params_match(&a, &b)) {
+            struct ggml_threadpool_params tpp_max = tpp_batch.n_threads > tpp.n_threads ? tpp_batch : tpp;
+            threadpool = ggml_threadpool_new_fn(&tpp_max);
+            if (!threadpool) {
+                COM_WRN("threadpool create failed : n_threads %d\n", tpp_max.n_threads);
+                return;
+            }
+            threadpool_batch = threadpool;
+            shared_pool = true;
+            COM_INF("shared threadpool for decode (%d) and batch (%d) threads\n", tpp.n_threads, tpp_batch.n_threads);
+        } else {
+            threadpool_batch = ggml_threadpool_new_fn(&tpp_batch);
+            if (!threadpool_batch) {
+                COM_WRN("batch threadpool create failed : n_threads %d\n", tpp_batch.n_threads);
+                return;
+            }
 
-        // start the non-batch threadpool in the paused state
-        tpp.paused = true;
+            // start the non-batch threadpool in the paused state
+            tpp.paused = true;
+        }
     }
 
-    threadpool = ggml_threadpool_new_fn(&tpp);
-    if (!threadpool) {
-        COM_WRN("threadpool create failed : n_threads %d\n", tpp.n_threads);
-        free_fn(threadpool_batch);
-        threadpool_batch = nullptr;
-        return;
+    if (!shared_pool) {
+        threadpool = ggml_threadpool_new_fn(&tpp);
+        if (!threadpool) {
+            COM_WRN("threadpool create failed : n_threads %d\n", tpp.n_threads);
+            free_fn(threadpool_batch);
+            threadpool_batch = nullptr;
+            return;
+        }
     }
 
     llama_attach_threadpool(ctx, threadpool, threadpool_batch);
