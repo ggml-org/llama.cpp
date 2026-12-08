@@ -100,7 +100,7 @@ struct decode_embd_batch {
         logits.resize(n_tokens);
     }
 
-    void set_position_normal(llama_pos pos_0, llama_seq_id seq_id) {
+    void set_position_1d(llama_pos pos_0, llama_seq_id seq_id) {
         this->seq_id = seq_id;
         pos_is_1d = true;
         for (int i = 0; i < n_tokens; i++) {
@@ -121,21 +121,6 @@ struct decode_embd_batch {
             pos[idx + n    ] = rel_pos[i].y;
             pos[idx + n * 2] = rel_pos[i].x;
             pos[idx + n * 3] = rel_pos[i].z;
-        }
-    }
-
-    // M-RoPE for audio
-    void set_position_mrope_1d(llama_pos pos_0, llama_seq_id seq_id) {
-        GGML_ASSERT(n_pos_per_embd == 4);
-        this->seq_id = seq_id;
-        pos_is_1d = true;
-        for (int i = 0; i < n_tokens; i++) {
-            const size_t idx = (size_t) i;
-            const size_t n   = (size_t) n_tokens;
-            pos[idx        ] = pos_0 + i;
-            pos[idx + n    ] = pos_0 + i;
-            pos[idx + n * 2] = pos_0 + i;
-            pos[idx + n * 3] = pos_0 + i;
         }
     }
 
