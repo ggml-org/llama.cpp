@@ -4814,7 +4814,10 @@ void llm_graph_context::build_lw_inputs() const {
     }
     for (ggml_tensor * t = ggml_get_first_tensor(ctx0); t != nullptr; t = ggml_get_next_tensor(ctx0, t)) {
         if (t->flags & GGML_TENSOR_FLAG_INPUT) {
-            ggml_build_forward_expand(gf, t);
+            // a group may not use an input (the KQ mask in a linear attention layer), but set_input still writes it.
+            // a view keeps it allocated and lets gallocr see its size, which a bare leaf hides: the size of the mask
+            // grows with each ubatch.
+            ggml_build_forward_expand(gf, ggml_view_1d(ctx0, t, ggml_nelements(t), 0));
         }
     }
 }
