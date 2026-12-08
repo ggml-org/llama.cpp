@@ -1122,7 +1122,8 @@ bool server_realtime_slot::decode(const llama_token * tokens, const float * rows
         const bool      output = logits_last && i == n - 1;
         if (rows) {
             const llama_embd e = { rows + (size_t) i * n_embd, 1, (size_t) n_embd };
-            batch.add_embd(e, &pos, seq_id, output);
+            const auto pos_arr = common_mrope_pos_1d(pos);
+            batch.add_embd(e, pos_arr.data(), seq_id, output);
         } else {
             batch.add(tokens[i], pos, seq_id, output);
         }
