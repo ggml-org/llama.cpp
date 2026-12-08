@@ -738,6 +738,145 @@ struct case_state_restore_fragmented : ctx_test {
     }
 };
 
+// - decode a prompt, remove a range from its middle and shift the tail back over the gap
+// - save the state while the K-shift is still pending, through each save path
+// - restore it into a second context: the next logits and the cache must match the first context
+// ref: https://github.com/ggml-org/llama.cpp/issues/33345
+struct case_state_save_shift : ctx_test {
+    const char * name() const override { return "shift"; }
+
+    const char * description() const override {
+        return "a state saved while a K-shift is pending restores with the shift applied";
+    }
+
+    case_result run(model_run & mr) const override {
+        const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(mr.model));
+
+        ctx_opts opts;
+        opts.n_ctx = 256;
+
+        llama_context_ptr ctx_src = mr.ctx(opts);
+        llama_context_ptr ctx_dst = mr.ctx(opts);
+        if (!ctx_src || !ctx_dst) {
+            return case_result::fail();
+        }
+
+        llama_memory_t mem_src = llama_get_memory(ctx_src.get());
+        llama_memory_t mem_dst = llama_get_memory(ctx_dst.get());
+        if (mem_src == nullptr || !llama_memory_can_shift(mem_src)) {
+            return case_result::skip("the memory cannot shift");
+        }
+
+        const llama_pos n_tokens = (llama_pos) std::min<size_t>(64, mr.tokens.size());
+        const llama_pos p0       = n_tokens/4;
+        const llama_pos p1       = n_tokens/2;
+        const llama_pos n_past   = n_tokens - (p1 - p0);
+
+        if (p0 == p1) {
+            return case_result::skip("the prompt is too short");
+        }
+
+        const llama_token token = gen_token(n_vocab, 0, n_past);
+
+        // the cases share a working directory, so the state file is named after the model
+        const std::string path = "state-save-shift." + mr.name + ".tmp.bin";
+
+        std::vector<uint8_t> state;
+        llama_tokens tokens_out(n_tokens);
+        size_t n_token_count = 0;
+
+        struct save_path {
+            const char * name;
+            std::function<bool()> save; // from ctx_src
+            std::function<bool()> load; // into ctx_dst
+        };
+
+        const std::vector<save_path> save_paths = {
+            { "seq buffer",
+                [&]() { return get_seq_state(ctx_src.get(), 0, LLAMA_STATE_SEQ_FLAGS_NONE, state); },
+                [&]() { return set_seq_state(ctx_dst.get(), 0, LLAMA_STATE_SEQ_FLAGS_NONE, state); }},
+            { "seq file",
+                [&]() { return llama_state_seq_save_file(ctx_src.get(), path.c_str(), 0, mr.tokens.data(), n_past) > 0; },
+                [&]() { return llama_state_seq_load_file(ctx_dst.get(), path.c_str(), 0, tokens_out.data(), tokens_out.size(), &n_token_count) > 0; }},
+            { "buffer",
+                [&]() {
+                    state.resize(llama_state_get_size(ctx_src.get()));
+                    return llama_state_get_data(ctx_src.get(), state.data(), state.size()) == state.size();
+                },
+                [&]() { return llama_state_set_data(ctx_dst.get(), state.data(), state.size()) == state.size(); }},
+            { "file",
+                [&]() { return llama_state_save_file(ctx_src.get(), path.c_str(), mr.tokens.data(), n_past); },
+                [&]() { return llama_state_load_file(ctx_dst.get(), path.c_str(), tokens_out.data(), tokens_out.size(), &n_token_count); }},
+        };
+
+        // the paths whose restored state differs from the source
+        std::string failed;
+
+        for (const auto & sp : save_paths) {
+            const std::string name = sp.name;
+
+            llama_memory_clear(mem_src, true);
+            llama_memory_clear(mem_dst, true);
+
+            if (!decode_seq(ctx_src.get(), mr.tokens, 0, n_tokens, 0, true)) {
+                TLOG_ERR("%s: %s: failed to decode the prompt\n", __func__, sp.name);
+                return case_result::fail();
+            }
+
+            if (!llama_memory_seq_rm(mem_src, 0, p0, p1)) {
+                return case_result::skip("the memory cannot remove a range of a sequence");
+            }
+
+            // only the positions change here, the keys are rotated by the next memory update
+            llama_memory_seq_add(mem_src, 0, p1, -1, p0 - p1);
+
+            const bool saved  = sp.save();
+            const bool loaded = saved && sp.load();
+            std::remove(path.c_str());
+
+            CTX_REQUIRE(saved,  name + ": failed to save the state");
+            CTX_REQUIRE(loaded, name + ": failed to restore the state");
+
+            std::vector<float> logits_src;
+            std::vector<float> logits_dst;
+            if (!decode_one(ctx_src.get(), token, n_past) || !get_current_logits(ctx_src.get(), logits_src) ||
+                !decode_one(ctx_dst.get(), token, n_past) || !get_current_logits(ctx_dst.get(), logits_dst)) {
+                TLOG_ERR("%s: %s: failed to decode after the restore\n", __func__, sp.name);
+                return case_result::fail();
+            }
+
+            const logits_diff diff = compare_logits(logits_src.data(), logits_dst.data(), logits_src.size());
+
+            TLOG_INF("%s: %s: nmse %g\n", __func__, sp.name, diff.nmse());
+
+            if (!(diff.nmse() <= NMSE_THRESHOLD)) {
+                failed += (failed.empty() ? "" : ", ") + name + " (nmse " + std::to_string(diff.nmse()) + ")";
+            }
+
+            // the random weights of the generated models hide most position errors in the logits, so also compare the caches byte for byte
+            // a recurrent state cannot remove the probe token, there only the logits are checked
+            if (!llama_memory_seq_rm(mem_src, 0, n_past, -1) || !llama_memory_seq_rm(mem_dst, 0, n_past, -1)) {
+                continue;
+            }
+
+            std::vector<uint8_t> state_src;
+            std::vector<uint8_t> state_dst;
+            if (!get_seq_state(ctx_src.get(), 0, LLAMA_STATE_SEQ_FLAGS_NONE, state_src) ||
+                !get_seq_state(ctx_dst.get(), 0, LLAMA_STATE_SEQ_FLAGS_NONE, state_dst)) {
+                return case_result::fail();
+            }
+
+            if (!blobs_equal(state_src, state_dst)) {
+                failed += (failed.empty() ? "" : ", ") + name + " (state bytes)";
+            }
+        }
+
+        CTX_REQUIRE(failed.empty(), "the restored state differs from the source: " + failed);
+
+        return case_result::pass();
+    }
+};
+
 //
 // no_alloc
 //
@@ -859,6 +998,7 @@ std::vector<ctx_test_ptr> make_kv_cases() {
     cases.push_back(std::make_unique<case_state_restore_failure>());
     cases.push_back(std::make_unique<case_state_rotation>());
     cases.push_back(std::make_unique<case_state_restore_fragmented>());
+    cases.push_back(std::make_unique<case_state_save_shift>());
     cases.push_back(std::make_unique<case_noalloc>());
     cases.push_back(std::make_unique<case_comp_padding>());
 
