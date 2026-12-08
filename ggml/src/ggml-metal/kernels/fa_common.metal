@@ -449,11 +449,11 @@ void kernel_flash_attn_ext_impl(
                     FOR_UNROLL (short ii = 0; ii < DV4/NW; ++ii) {
                         const short i = ii*NW + tiisg;
 
-                        so4[j*PV4 + i] *= ms;
+                        so4[j*PV4 + i] = (o4_t) ((float4) so4[j*PV4 + i]*ms);
                     }
                 } else {
                     for (short i = tiisg; i < DV4; i += NW) {
-                        so4[j*PV4 + i] *= ms;
+                        so4[j*PV4 + i] = (o4_t) ((float4) so4[j*PV4 + i]*ms);
                     }
                 }
             }
@@ -625,7 +625,7 @@ void kernel_flash_attn_ext_impl(
                 S[jj] = S[jj]*ms + simd_sum(vs);
 
                 for (short i = tiisg; i < DV4; i += NW) {
-                    so4[j*PV4 + i] *= ms;
+                    so4[j*PV4 + i] = (o4_t) ((float4) so4[j*PV4 + i]*ms);
                 }
             }
         }

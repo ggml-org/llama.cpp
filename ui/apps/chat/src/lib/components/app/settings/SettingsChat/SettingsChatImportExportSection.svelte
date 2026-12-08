@@ -17,7 +17,8 @@
 		titleClass,
 		wrapperClass
 	}: {
-		title: string;
+		/** Left out where the group around it already names the action. */
+		title?: string;
 		description: string;
 		IconComponent: Component;
 		/** Draw it as a row of a phone's inset list, its action as the row's name. */
@@ -70,7 +71,9 @@
 	</InsetListRow>
 {:else}
 	<div class="grid gap-1 {wrapperClass ?? ''}">
-		<h4 class="mt-0 mb-2 text-label {titleClass ?? ''}">{title}</h4>
+		{#if title}
+			<h4 class="mt-0 mb-2 text-label {titleClass ?? ''}">{title}</h4>
+		{/if}
 
 		<p class="mb-4 text-body-sm text-muted-foreground">{description}</p>
 

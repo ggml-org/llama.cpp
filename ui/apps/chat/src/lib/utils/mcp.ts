@@ -17,7 +17,6 @@ import {
 	MCP_ALLOWED_ICON_MIME_TYPES,
 	MCP_SERVER_ID_PREFIX,
 	MCP_SSE,
-	MIME_TYPE_PREFIXES,
 	MIME_TYPE_SUBSTRINGS,
 	PATH_SEPARATOR,
 	PROTOCOL_PREFIX_REGEX,
@@ -30,6 +29,7 @@ import {
 	HealthCheckStatus,
 	MCPLogLevel,
 	MCPTransportType,
+	MimeTypePrefix,
 	MimeTypeText,
 	UrlProtocol
 } from '#lib/enums/index.ts';
@@ -158,7 +158,7 @@ export function getMcpLogLevelClass(level: MCPLogLevel): string {
  * @returns True if the MIME type starts with 'image/'
  */
 export function isImageMimeType(mimeType?: MimeTypeUnion): boolean {
-	return mimeType?.startsWith(MIME_TYPE_PREFIXES.IMAGE) ?? false;
+	return mimeType?.startsWith(MimeTypePrefix.IMAGE) ?? false;
 }
 
 /**
@@ -239,7 +239,7 @@ export function isImageResource(mimeType?: MimeTypeUnion, uri?: string): boolean
 	const mime = mimeType?.toLowerCase() || '';
 	const u = uri?.toLowerCase() || '';
 
-	return mime.startsWith(MIME_TYPE_PREFIXES.IMAGE) || IMAGE_FILE_EXTENSION_REGEX.test(u);
+	return mime.startsWith(MimeTypePrefix.IMAGE) || IMAGE_FILE_EXTENSION_REGEX.test(u);
 }
 
 /**
@@ -253,7 +253,7 @@ export function getResourceIcon(mimeType?: MimeTypeUnion, uri?: string): Compone
 	const mime = mimeType?.toLowerCase() || '';
 	const u = uri?.toLowerCase() || '';
 
-	if (mime.startsWith(MIME_TYPE_PREFIXES.IMAGE) || IMAGE_FILE_EXTENSION_REGEX.test(u)) {
+	if (mime.startsWith(MimeTypePrefix.IMAGE) || IMAGE_FILE_EXTENSION_REGEX.test(u)) {
 		return Image;
 	}
 
@@ -266,7 +266,7 @@ export function getResourceIcon(mimeType?: MimeTypeUnion, uri?: string): Compone
 		return Code;
 	}
 
-	if (mime.includes(MIME_TYPE_PREFIXES.TEXT) || TEXT_FILE_EXTENSION_REGEX.test(u)) {
+	if (mime.includes(MimeTypePrefix.TEXT) || TEXT_FILE_EXTENSION_REGEX.test(u)) {
 		return FileText;
 	}
 
