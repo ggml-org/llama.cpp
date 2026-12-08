@@ -130,7 +130,7 @@ static inline int32x4_t ggml_hsum_4x_s32(const int32x4_t * acc) {
 }
 #endif
 
-#if defined(__aarch64__) && defined(__ARM_FEATURE_SVE)
+#if defined(__aarch64__) && defined(__ARM_FEATURE_SVE) && (defined(__ARM_FEATURE_MATMUL_INT8) || defined(__ARM_FEATURE_DOTPROD))
 // Widening operation
 static inline svfloat32_t load_f16_as_f32_sve(const __fp16 * p, svbool_t pg32) {
     const svuint32_t bits = svld1uh_u32(pg32, (const uint16_t *) p);
@@ -944,10 +944,10 @@ void ggml_gemv_q4_K_8x8_q8_K(int                        n,
     UNUSED(ncols_interleaved);
     UNUSED(blocklen);
 
-#if defined(__aarch64__) && defined(__ARM_FEATURE_SVE)
+#if defined(__aarch64__) && defined(__ARM_FEATURE_SVE) && (defined(__ARM_FEATURE_MATMUL_INT8) || defined(__ARM_FEATURE_DOTPROD))
     {
         const block_q8_K * GGML_RESTRICT q8_ptr = (const block_q8_K *) vy;
-        const int vl_words = (int) svcntb();
+        const int vl_words = ggml_cpu_get_sve_cnt();
 
         if (vl_words == 16) {  // 128-bit SVE
             const svbool_t  pg8  = svptrue_b8();
