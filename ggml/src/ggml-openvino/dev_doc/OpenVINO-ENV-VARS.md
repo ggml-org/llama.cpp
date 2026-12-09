@@ -184,13 +184,13 @@ Notes:
 - `GGML_OPENVINO_COMPILE_MEM_SPILL_DIR` on tmpfs (`/tmp` on many systems): the backend warns and uses RAM.
 - NPU: only an explicit `GGML_OPENVINO_COMPILE_MEM_SPILL` value turns the spill on. The spill applies only to NPU buffers without Level Zero host memory:
   - With `GGML_OPENVINO_NPU_L0_HOST_TENSORS=0`: all buffers.
-  - With `GGML_OPENVINO_SELF_CONTAINED_MMAP=1`: buffers of at least `GGML_OPENVINO_LAZY_HOST_THRESHOLD_MB`.
+  - With `GGML_OPENVINO_SELF_CONTAINED_MMAP=1`, and on Windows: buffers of at least `GGML_OPENVINO_LAZY_HOST_THRESHOLD_MB`. On Windows these are the weights and any other buffer of that size; smaller buffers (KV cache, compute buffers) keep their Level Zero host memory.
   - With `GGML_OPENVINO_NPU_KV_ON_DEMAND=1`: the KV cache buffer.
   - Buffers whose Level Zero allocation fails.
 - `GGML_OPENVINO_COMPILE_MEM_SPILL` and `GGML_OPENVINO_COMPILE_MEM_SPILL_DIR` are not part of the compiled model cache key. The backend ignores both in cache-only mode.
 - `GGML_OPENVINO_RELEASE_WEIGHTS`: the compiled model keeps its own copy of the weights. Before a new compile or a host read, the backend writes the released weights again from the model file.
 - `GGML_OPENVINO_RELEASE_WEIGHTS` follows `GGML_OPENVINO_MEMORY_OPTIMIZE` when that is set. It is off with `-lm none` and in cache-only mode. Linux and Windows.
-- `GGML_OPENVINO_LAZY_HOST_THRESHOLD_MB` applies only with `GGML_OPENVINO_SELF_CONTAINED_MMAP=1`. Buffers of this size or larger then use demand-zero memory, or the `GGML_OPENVINO_COMPILE_MEM_SPILL` files when the spill is on.
+- `GGML_OPENVINO_LAZY_HOST_THRESHOLD_MB` applies with `GGML_OPENVINO_SELF_CONTAINED_MMAP=1`, and on Windows when the spill is on. Buffers of this size or larger then use demand-zero memory, or the `GGML_OPENVINO_COMPILE_MEM_SPILL` files when the spill is on.
 
 ## Experimental options
 

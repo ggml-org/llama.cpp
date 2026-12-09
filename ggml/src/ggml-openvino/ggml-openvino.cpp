@@ -428,7 +428,12 @@ struct ggml_backend_openvino_buffer_context {
             // compute buffer still goes lazy.
             const size_t lazy_host_threshold =
                 (size_t) ggml_openvino_getenv_int("GGML_OPENVINO_LAZY_HOST_THRESHOLD_MB", 2048) * 1024 * 1024;
-            const bool lazy_host_alloc = lazy || (strict_mmap && size >= lazy_host_threshold);
+            // Windows, spill on: big buffers (the weights) skip L0 host memory and go to the spill file
+            bool spill_big = false;
+#ifdef _WIN32
+            spill_big = device_name == "NPU" && ggml_openvino_spill_fraction() > 0;
+#endif
+            const bool lazy_host_alloc = lazy || ((strict_mmap || spill_big) && size >= lazy_host_threshold);
             // Prefer importable Level Zero host memory on NPU: the plugin imports it without an
             // extra host-to-device copy each infer.
             if (!lazy_host_alloc && ggml_openvino_is_npu() && ggml_openvino_npu_l0_host_tensors_enabled() &&
