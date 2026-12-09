@@ -202,6 +202,7 @@ constexpr env_var env_vars[] = {
     {"GGML_OPENVINO_GPU_KV_ROUND_UP", env_type::BOOL},
     {"GGML_OPENVINO_NPU_HFA_PREFILL", env_type::BOOL},
     {"GGML_OPENVINO_NPU_MOE_DEVICE_ROUTED", env_type::BOOL},
+    {"GGML_OPENVINO_NPU_PYRAMID", env_type::BOOL},
     {"GGML_OPENVINO_NPU_DECODE_UNFOLD", env_type::BOOL},
     {"GGML_OPENVINO_SELF_CONTAINED_MMAP", env_type::BOOL},
     {"GGML_OPENVINO_KV_ONLY_PREFILL", env_type::BOOL},
@@ -325,6 +326,172 @@ void warn_unknown_env_vars() {
 // Device Configuration Implementations
 // =====================================================
 
+namespace {
+
+constexpr const char * OPENVINO_GPU_PREFIX = "GPU";
+constexpr const char * OPENVINO_NPU_PREFIX = "NPU";
+
+// RAII guard for an OpenCL queue created during init: if any later step aborts,
+// the queue is released unless ownership is explicitly transferred.
+struct ggml_openvino_cl_queue_guard {
+    cl_command_queue queue = nullptr;
+
+    ~ggml_openvino_cl_queue_guard() {
+        if (queue != nullptr) {
+            clReleaseCommandQueue(queue);
+        }
+    }
+
+    cl_command_queue release() {
+        cl_command_queue out = queue;
+        queue = nullptr;
+        return out;
+    }
+};
+
+static cl_context ggml_openvino_get_opencl_context(const std::string & device_name) {
+    try {
+        auto ov_ctx = ov_singleton_core().get_default_context(device_name).as<ov::intel_gpu::ocl::ClContext>();
+        return ov_ctx.get();
+    } catch (const std::exception & e) {
+        // The consumers of the remote context have no host fallback, and OpenVINO
+        // already reported the device as present.
+        GGML_ABORT("ggml-openvino: failed to get the OpenCL context for %s: %s", device_name.c_str(), e.what());
+    }
+}
+
+static cl_device_id ggml_openvino_get_opencl_device(cl_context cl_ctx, const std::string & device_name) {
+    cl_device_id cl_device;
+    const cl_int err = clGetContextInfo(cl_ctx, CL_CONTEXT_DEVICES, sizeof(cl_device), &cl_device, nullptr);
+    if (err != CL_SUCCESS) {
+        GGML_ABORT("ggml-openvino: failed to get the OpenCL device for %s: %d", device_name.c_str(), err);
+    }
+    return cl_device;
+}
+
+static cl_platform_id ggml_openvino_get_opencl_platform(cl_device_id cl_device, const std::string & device_name) {
+    cl_platform_id cl_platform;
+    const cl_int err = clGetDeviceInfo(cl_device, CL_DEVICE_PLATFORM, sizeof(cl_platform), &cl_platform, nullptr);
+    if (err != CL_SUCCESS) {
+        GGML_ABORT("ggml-openvino: failed to get the OpenCL platform for %s: %d", device_name.c_str(), err);
+    }
+    return cl_platform;
+}
+
+static void ggml_openvino_set_opencl_ext_functions(ggml_openvino_device_config & cfg, cl_platform_id cl_platform) {
+    cfg.cl_mem_fill_fn = (clEnqueueMemFillINTEL_fn) clGetExtensionFunctionAddressForPlatform(cl_platform,
+                                                                                               "clEnqueueMemFillINTEL");
+    cfg.cl_mem_cpy_fn = (clEnqueueMemcpyINTEL_fn) clGetExtensionFunctionAddressForPlatform(cl_platform,
+                                                                                             "clEnqueueMemcpyINTEL");
+}
+
+static size_t ggml_openvino_get_max_alloc_size(cl_device_id cl_device) {
+    cl_ulong device_max_alloc = 0;
+    const cl_int err = clGetDeviceInfo(cl_device, CL_DEVICE_MAX_MEM_ALLOC_SIZE, sizeof(device_max_alloc),
+                                       &device_max_alloc, nullptr);
+    if (err != CL_SUCCESS) {
+        // not fatal, ggml then allocates one buffer
+        GGML_LOG_WARN("Failed to get OpenCL max allocation size: %d\n", err);
+        return SIZE_MAX;
+    }
+    return static_cast<size_t>(device_max_alloc);
+}
+
+static cl_command_queue ggml_openvino_create_opencl_queue(cl_context cl_ctx,
+                                                          cl_device_id cl_device,
+                                                          const std::string & device_name,
+                                                          const bool profiling_enabled) {
+    const cl_queue_properties profiling_properties[] = {
+        CL_QUEUE_PROPERTIES,
+        CL_QUEUE_PROFILING_ENABLE,
+        0,
+    };
+    const cl_queue_properties * queue_properties = profiling_enabled ? profiling_properties : nullptr;
+
+    cl_int err;
+    ggml_openvino_cl_queue_guard queue_guard;
+    queue_guard.queue = clCreateCommandQueueWithProperties(cl_ctx, cl_device, queue_properties, &err);
+    if (err != CL_SUCCESS) {
+        GGML_ABORT("ggml-openvino: failed to create the OpenCL queue for %s: %d", device_name.c_str(), err);
+    }
+    return queue_guard.release();
+}
+
+static void ggml_openvino_init_gpu_device_context(ggml_openvino_device_config & cfg,
+                                                  const std::string & device_name,
+                                                  const bool profiling_enabled) {
+    auto & gpu = cfg.gpu_contexts[device_name];
+
+    // Use the OpenCL context OpenVINO created for this device, so GPU.N gets its own device.
+    cl_context cl_ctx = ggml_openvino_get_opencl_context(device_name);
+    cl_device_id cl_device = ggml_openvino_get_opencl_device(cl_ctx, device_name);
+    cl_platform_id cl_platform = ggml_openvino_get_opencl_platform(cl_device, device_name);
+
+    ggml_openvino_set_opencl_ext_functions(cfg, cl_platform);
+    gpu.max_alloc_size = ggml_openvino_get_max_alloc_size(cl_device);
+
+    gpu.cl_queue = ggml_openvino_create_opencl_queue(cl_ctx, cl_device, device_name, profiling_enabled);
+
+    // Create OpenVINO remote context with queue sharing.
+    gpu.remote_context = ov::intel_gpu::ocl::ClContext(ov_singleton_core(), gpu.cl_queue);
+}
+
+static void ggml_openvino_init_npu_device_context(const std::string & device_name) {
+    GGML_UNUSED(device_name);
+    // Remote tensor is not used for NPU yet.
+    // remote_context = ov_singleton_core().get_default_context(device_name);
+}
+
+static bool ggml_openvino_is_gpu_device(const std::string & device_name) {
+    return has_prefix(device_name, OPENVINO_GPU_PREFIX);
+}
+
+static bool ggml_openvino_is_npu_device(const std::string & device_name) {
+    return has_prefix(device_name, OPENVINO_NPU_PREFIX);
+}
+
+// Build compile properties for the selected primary device. Runtime contexts for
+// every selected device are initialized separately below.
+static void ggml_openvino_build_compile_config_for_device(ggml_openvino_device_config & cfg, const char * cache_dir) {
+    if (ggml_openvino_is_npu_device(cfg.device_name)) {
+        cfg.compile_config = ggml_openvino_npu_build_compile_config(cache_dir);
+        return;
+    }
+
+    if (cache_dir != nullptr && strlen(cache_dir) > 0) {
+        cfg.compile_config.insert(ov::cache_dir(cache_dir));
+        cfg.compile_config.insert(ov::cache_mode(ov::CacheMode::OPTIMIZE_SIZE));
+    }
+
+    // Plugin properties of the selected device, applied last.
+    const bool gpu = ggml_openvino_is_gpu_device(cfg.device_name);
+    ggml_openvino_apply_config_overrides(
+        cfg.compile_config, ggml_openvino_getenv_str(gpu ? "GGML_OPENVINO_GPU_CONFIG" : "GGML_OPENVINO_CPU_CONFIG"),
+        gpu ? "GPU" : "CPU");
+}
+
+static void ggml_openvino_init_runtime_context_for_device(ggml_openvino_device_config & cfg,
+                                                          const std::string & device_name,
+                                                          const bool profiling_enabled) {
+    if (ggml_openvino_is_gpu_device(device_name)) {
+        ggml_openvino_init_gpu_device_context(cfg, device_name, profiling_enabled);
+        return;
+    }
+
+    if (ggml_openvino_is_npu_device(device_name)) {
+        ggml_openvino_init_npu_device_context(device_name);
+    }
+}
+
+static void ggml_openvino_release_opencl_queue(cl_command_queue & queue) {
+    if (queue != nullptr) {
+        clReleaseCommandQueue(queue);
+        queue = nullptr;
+    }
+}
+
+}  // namespace
+
 void ggml_openvino_device_config::init() {
     static std::mutex mutex;
     std::lock_guard<std::mutex> lock(mutex);
@@ -375,99 +542,28 @@ void ggml_openvino_device_config::init() {
         selected_devices.push_back(resolve_openvino_device_name(available_devices, nullptr));
     }
     device_name = selected_devices.front();
-    is_npu = has_prefix(device_name, "NPU");
+    is_npu = ggml_openvino_is_npu_device(device_name);
 
     ggml_openvino_model_cache_init();
 
     const char * cache_dir = ggml_openvino_getenv_str("GGML_OPENVINO_CACHE_DIR");
-    if (has_prefix(device_name, "NPU")) {
-        compile_config = ggml_openvino_npu_build_compile_config(cache_dir);
-    } else {
-        if (cache_dir && strlen(cache_dir) > 0) {
-            compile_config.insert(ov::cache_dir(cache_dir));
-            compile_config.insert(ov::cache_mode(ov::CacheMode::OPTIMIZE_SIZE));
-        }
-        // Plugin properties of the selected device, applied last
-        const bool gpu = has_prefix(device_name, "GPU");
-        ggml_openvino_apply_config_overrides(
-            compile_config, ggml_openvino_getenv_str(gpu ? "GGML_OPENVINO_GPU_CONFIG" : "GGML_OPENVINO_CPU_CONFIG"),
-            gpu ? "GPU" : "CPU");
-    }
+    ggml_openvino_build_compile_config_for_device(*this, cache_dir);
 
     if (ggml_openvino_getenv_int("GGML_OPENVINO_PROFILING") >= 2) {
         compile_config.insert(ov::enable_profiling(true));
     }
 
+    const bool profiling_enabled = ggml_openvino_getenv_int("GGML_OPENVINO_PROFILING") >= 2;
+
     for (const auto & name : selected_devices) {
-        // Initialize remote context with queue sharing for GPU
-        if (has_prefix(name, "GPU")) {
-            auto & gpu = gpu_contexts[name];
-            // Use the OpenCL context OpenVINO created for this device, so GPU.N gets its own device
-            cl_context cl_ctx;
-            try {
-                auto ov_ctx = ov_singleton_core().get_default_context(name).as<ov::intel_gpu::ocl::ClContext>();
-                cl_ctx = ov_ctx.get();
-            } catch (const std::exception & e) {
-                // The consumers of the remote context have no host fallback, and OpenVINO
-                // already reported the device as present.
-                GGML_ABORT("ggml-openvino: failed to get the OpenCL context for %s: %s", name.c_str(), e.what());
-            }
-
-            cl_int err;
-            cl_device_id cl_device;
-            err = clGetContextInfo(cl_ctx, CL_CONTEXT_DEVICES, sizeof(cl_device), &cl_device, nullptr);
-            if (err != CL_SUCCESS) {
-                GGML_ABORT("ggml-openvino: failed to get the OpenCL device for %s: %d", name.c_str(), err);
-            }
-
-            cl_platform_id cl_platform;
-            err = clGetDeviceInfo(cl_device, CL_DEVICE_PLATFORM, sizeof(cl_platform), &cl_platform, nullptr);
-            if (err != CL_SUCCESS) {
-                GGML_ABORT("ggml-openvino: failed to get the OpenCL platform for %s: %d", name.c_str(), err);
-            }
-
-            cl_mem_fill_fn = (clEnqueueMemFillINTEL_fn) clGetExtensionFunctionAddressForPlatform(
-                cl_platform, "clEnqueueMemFillINTEL");
-            cl_mem_cpy_fn =
-                (clEnqueueMemcpyINTEL_fn) clGetExtensionFunctionAddressForPlatform(cl_platform, "clEnqueueMemcpyINTEL");
-
-            cl_ulong device_max_alloc = 0;
-            err = clGetDeviceInfo(cl_device, CL_DEVICE_MAX_MEM_ALLOC_SIZE, sizeof(device_max_alloc), &device_max_alloc,
-                                  nullptr);
-            if (err == CL_SUCCESS) {
-                gpu.max_alloc_size = device_max_alloc;
-            } else {
-                // not fatal, ggml then allocates one buffer
-                GGML_LOG_WARN("Failed to get OpenCL max allocation size: %d\n", err);
-            }
-
-            const cl_queue_properties profiling_properties[] = {
-                CL_QUEUE_PROPERTIES,
-                CL_QUEUE_PROFILING_ENABLE,
-                0,
-            };
-            const cl_queue_properties * queue_properties =
-                ggml_openvino_getenv_int("GGML_OPENVINO_PROFILING") >= 2 ? profiling_properties : nullptr;
-            gpu.cl_queue = clCreateCommandQueueWithProperties(cl_ctx, cl_device, queue_properties, &err);
-            if (err != CL_SUCCESS) {
-                GGML_ABORT("ggml-openvino: failed to create the OpenCL queue for %s: %d", name.c_str(), err);
-            }
-
-            // Create OpenVINO remote context with queue sharing
-            gpu.remote_context = ov::intel_gpu::ocl::ClContext(ov_singleton_core(), gpu.cl_queue);
-        } else if (has_prefix(name, "NPU")) {
-            // remote tensor is not used for NPU yet
-            // remote_context = ov_singleton_core().get_default_context(name);
-        }
+        ggml_openvino_init_runtime_context_for_device(*this, name, profiling_enabled);
     }
 }
 
 ggml_openvino_device_config::~ggml_openvino_device_config() {
     for (auto & [name, gpu] : gpu_contexts) {
-        if (gpu.cl_queue != nullptr) {
-            clReleaseCommandQueue(gpu.cl_queue);
-            gpu.cl_queue = nullptr;
-        }
+        GGML_UNUSED(name);
+        ggml_openvino_release_opencl_queue(gpu.cl_queue);
     }
 }
 
@@ -673,6 +769,10 @@ bool ggml_openvino_npu_moe_device_routed_enabled() {
 
 bool ggml_openvino_npu_decode_unfold_enabled() {
     return ggml_openvino_getenv_int("GGML_OPENVINO_NPU_DECODE_UNFOLD") != 0;
+}
+
+bool ggml_openvino_npu_pyramid_enabled() {
+    return ggml_openvino_is_npu() && ggml_openvino_getenv_int("GGML_OPENVINO_NPU_PYRAMID") != 0;
 }
 
 int ggml_openvino_npu_decode_bucket() {
