@@ -11,6 +11,15 @@
 #include <cstring>
 #include <vector>
 
+// sanitizers abort on huge allocations instead of returning NULL
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+#define SANITIZER_ENABLED 1
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer)
+#define SANITIZER_ENABLED 1
+#endif
+#endif
+
 static size_t align_up(size_t x, size_t align) {
     return (x + align - 1) / align * align;
 }
@@ -735,6 +744,33 @@ static bool test_mock() {
         test_mock_memset(false);
 }
 
+// with huge pages on, a normal size must give a usable buffer and a size near SIZE_MAX must fail instead of wrapping when rounded up
+static bool test_cpu_hugepages() {
+    ggml_backend_buffer_type_t buft = ggml_backend_cpu_buffer_type();
+    ggml_backend_cpu_set_hugepages(true);
+
+    const size_t size = 3u << 20;
+    ggml_backend_buffer_ptr buf(ggml_backend_buft_alloc_buffer(buft, size));
+    bool ok = buf && ggml_backend_buffer_get_size(buf.get()) == size;
+    if (ok) {
+        ggml_backend_buffer_clear(buf.get(), 1);
+        const uint8_t * data = (const uint8_t *) ggml_backend_buffer_get_base(buf.get());
+        ok = data[0] == 1 && data[size - 1] == 1;
+#ifdef __linux__
+        // the huge page path aligns to 2 MiB, the fallback does not
+        ok = ok && (uintptr_t) data % (2u << 20) == 0;
+#endif
+    }
+
+#ifndef SANITIZER_ENABLED
+    ggml_backend_buffer_ptr big(ggml_backend_buft_alloc_buffer(buft, SIZE_MAX - 1024));
+    ok = ok && !big;
+#endif
+
+    ggml_backend_cpu_set_hugepages(false);
+    return ok;
+}
+
 int main() {
     ggml_backend_load_all();
 
@@ -761,5 +797,8 @@ int main() {
     const bool mock_ok = test_buft(mock_buft()) && test_mock();
     printf("MOCK %s\n", mock_ok ? "PASSED" : "FAILED");
 
-    return n_ok == n_devs && mock_ok ? 0 : 1;
+    const bool hugepages_ok = test_cpu_hugepages();
+    printf("CPU hugepages %s\n", hugepages_ok ? "PASSED" : "FAILED");
+
+    return n_ok == n_devs && mock_ok && hugepages_ok ? 0 : 1;
 }

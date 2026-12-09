@@ -3044,7 +3044,10 @@ static void * ggml_backend_cpu_alloc_hugepages(size_t size) {
         return NULL;
     }
     if (madvise(data, alloc_size, MADV_HUGEPAGE) != 0) {
-        GGML_LOG_WARN("%s: madvise(MADV_HUGEPAGE) failed: %s, using normal pages\n", __func__, strerror(errno));
+        static std::atomic<bool> warned{false};
+        if (!warned.exchange(true)) {
+            GGML_LOG_WARN("%s: madvise(MADV_HUGEPAGE) failed: %s, using normal pages\n", __func__, strerror(errno));
+        }
     }
     return data;
 #else

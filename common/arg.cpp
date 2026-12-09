@@ -2696,7 +2696,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     add_opt(common_arg(
         {"--hugepages"},
         {"--no-hugepages"},
-        string_format("whether to use 2 MiB huge pages for the CPU buffer type, incl. KV cache (Linux only; weights only with --load-mode none or dio) (default: %s)", params.hugepages ? "enabled" : "disabled"),
+        string_format("whether to use 2 MiB transparent huge pages for the CPU buffer type, incl. KV cache; mmap-ed weights are not affected, use --load-mode none or dio for those (Linux only) (default: %s)", params.hugepages ? "enabled" : "disabled"),
         [](common_params & params, bool value) {
             params.hugepages = value;
         }
