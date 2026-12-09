@@ -543,6 +543,8 @@ struct llama_hparams {
 
     bool has_kv(uint32_t il) const;
 
+    uint32_t kv_source(uint32_t il) const;
+
     bool has_rope(uint32_t il) const;
 
     // number of effective layers (excludes nextn layers)
