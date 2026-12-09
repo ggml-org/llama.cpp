@@ -1,0 +1,15 @@
+name: HIP quality check extended
+
+on:
+  pull_request:
+    types: [labeled]
+
+permissions:
+  contents: read
+
+jobs:
+  metrics:
+    if: ${{ contains(fromJSON('["hip-check:gcn","hip-check:cdna1","hip-check:cdna2","hip-check:cdna3","hip-check:cdna4","hip-check:cdna","hip-check:rdna1","hip-check:rdna2","hip-check:rdna3","hip-check:rdna3.5","hip-check:rdna4","hip-check:rdna","hip-check:all"]'), github.event.label.name) }}
+    uses: ./.github/workflows/hip-quality-check.yml
+    secrets:
+      HF_TOKEN_CI: ${{ secrets.HF_TOKEN_CI }}

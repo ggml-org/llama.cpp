@@ -1,6 +1,10 @@
 name: HIP quality check
 
 on:
+  workflow_call:
+    secrets:
+      HF_TOKEN_CI:
+        required: false
   workflow_dispatch:
     inputs:
       gfx906:
@@ -100,15 +104,42 @@ jobs:
         shell: bash
         env:
           INPUTS: ${{ toJSON(inputs) }}
+          EVENT_ACTION: ${{ github.event.action }}
+          LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
         run: |
-          if [ "$GITHUB_EVENT_NAME" = pull_request ] || [ "$GITHUB_EVENT_NAME" = push ]; then
+          if [ "$GITHUB_EVENT_NAME" = pull_request ] && [ "$EVENT_ACTION" = labeled ]; then
+            targets=$(python3 - <<'PY'
+          import json
+          import os
+
+          groups = {
+              'hip-check:gcn': ['gfx906'],
+              'hip-check:cdna1': ['gfx908'],
+              'hip-check:cdna2': ['gfx90a'],
+              'hip-check:cdna3': ['gfx942'],
+              'hip-check:cdna4': ['gfx950'],
+              'hip-check:cdna': ['gfx908', 'gfx90a', 'gfx942', 'gfx950'],
+              'hip-check:rdna1': ['gfx1010'],
+              'hip-check:rdna2': ['gfx1030'],
+              'hip-check:rdna3': ['gfx1102'],
+              'hip-check:rdna3.5': ['gfx1150'],
+              'hip-check:rdna4': ['gfx1201'],
+              'hip-check:rdna': ['gfx1010', 'gfx1030', 'gfx1102', 'gfx1150', 'gfx1201'],
+              'hip-check:all': ['gfx906', 'gfx908', 'gfx90a', 'gfx942', 'gfx950', 'gfx1010', 'gfx1030', 'gfx1102', 'gfx1150', 'gfx1201'],
+          }
+          labels = {name.lower() for name in json.loads(os.environ['LABELS'])}
+          targets = list(dict.fromkeys(target for label, group in groups.items() if label in labels for target in group))
+          print(json.dumps(targets, separators=(',', ':')))
+          PY
+            )
+          elif [ "$GITHUB_EVENT_NAME" = pull_request ] || [ "$GITHUB_EVENT_NAME" = push ]; then
             targets='["gfx908"]'
           else
             targets=$(jq -c '["gfx906", "gfx908", "gfx90a", "gfx942", "gfx950", "gfx1010", "gfx1030", "gfx1102", "gfx1150", "gfx1201"] as $targets | . as $inputs | [$targets[] | select($inputs[.] == true)]' <<< "$INPUTS")
-            if [ "$targets" = '[]' ]; then
-              echo "Select at least one GPU target"
-              exit 1
-            fi
+          fi
+          if [ "$targets" = '[]' ]; then
+            echo "Select at least one GPU target"
+            exit 1
           fi
           echo "gpu_targets=$targets" >> "$GITHUB_OUTPUT"
 
@@ -134,7 +165,7 @@ jobs:
           fi
 
   ubuntu-22-hip-quality-check:
-    name: ${{ github.event_name == 'workflow_dispatch' && format('HIP metrics ({0})', matrix.gpu_target) || 'ubuntu-22-hip-quality-check' }}
+    name: ${{ (github.event_name == 'workflow_dispatch' || github.event.action == 'labeled') && format('HIP metrics ({0})', matrix.gpu_target) || 'ubuntu-22-hip-quality-check' }}
     needs: prepare
     strategy:
       fail-fast: false
@@ -183,14 +214,14 @@ jobs:
         run: python3 -m unittest discover -s scripts/hip -p 'test_hip_kernel_metrics.py'
 
       - name: ccache
-        if: ${{ matrix.gpu_target == fromJSON(needs.prepare.outputs.gpu_targets)[0] }}
+        if: ${{ github.event.action != 'labeled' && matrix.gpu_target == fromJSON(needs.prepare.outputs.gpu_targets)[0] }}
         uses: ggml-org/ccache-action@v1.2.24
         with:
           restore: false
           save: false
 
       - name: ccache-buckets-restore
-        if: ${{ matrix.gpu_target == fromJSON(needs.prepare.outputs.gpu_targets)[0] }}
+        if: ${{ github.event.action != 'labeled' && matrix.gpu_target == fromJSON(needs.prepare.outputs.gpu_targets)[0] }}
         uses: ./.github/actions/ccache-buckets
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN_CI }}
@@ -200,7 +231,7 @@ jobs:
           hf_bucket: ggml-org/cache
 
       - name: Install Hugging Face Hub CLI
-        if: ${{ matrix.gpu_target != fromJSON(needs.prepare.outputs.gpu_targets)[0] }}
+        if: ${{ github.event.action == 'labeled' || matrix.gpu_target != fromJSON(needs.prepare.outputs.gpu_targets)[0] }}
         shell: bash
         run: |
           python3 -m venv .venv-hf
@@ -225,7 +256,7 @@ jobs:
           find . -type f -name '*-hip-amdgcn-*.out' -exec /usr/bin/llvm-nm --defined-only --format=posix --print-size --radix=d {} + | awk '$1 ~ /^_Z[0-9]+metrics_probe/ && NF == 4 && $2 ~ /^[TtWw]$/ && $4 ~ /^[0-9]+$/ && $4 > 0 { print; found = 1 } END { if (!found) { print "Missing metrics_probe code size" > "/dev/stderr"; exit 1 } }'
 
       - name: Build with Werror
-        if: ${{ matrix.gpu_target == fromJSON(needs.prepare.outputs.gpu_targets)[0] }}
+        if: ${{ github.event.action != 'labeled' && matrix.gpu_target == fromJSON(needs.prepare.outputs.gpu_targets)[0] }}
         id: cmake_build
         run: |
           cmake -B build -S . \
@@ -395,7 +426,7 @@ jobs:
         id: metrics_report
         uses: actions/upload-artifact@v7
         with:
-          name: ${{ github.event_name == 'workflow_dispatch' && format('hip-kernel-metrics-report-{0}', matrix.gpu_target) || 'hip-kernel-metrics-report' }}
+          name: ${{ (github.event_name == 'workflow_dispatch' || github.event.action == 'labeled') && format('hip-kernel-metrics-report-{0}', matrix.gpu_target) || 'hip-kernel-metrics-report' }}
           path: hip-kernel-metrics-report.md
 
       - name: Publish kernel metrics summary
