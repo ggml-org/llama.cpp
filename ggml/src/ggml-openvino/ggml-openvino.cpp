@@ -850,6 +850,16 @@ void ggml_openvino_release_weight_buffers() {
 }
 
 #ifdef GGML_OPENVINO_HAS_EVICT_HINT
+static size_t ggml_openvino_page_size() {
+#    ifdef _WIN32
+    SYSTEM_INFO info;
+    GetSystemInfo(&info);
+    return info.dwPageSize;
+#    else
+    return (size_t) sysconf(_SC_PAGESIZE);
+#    endif
+}
+
 // The GPU plugin has uploaded a constant that lives in the weight buffer at |base|: drop the pages that hold only this
 // constant, and mark the buffer released so that it is written again from the model file before the next compile.
 // |evicted_gen| records the generation of the drop, see ggml_openvino_weight_view::hint_prefetch(). Buffers that cannot
@@ -869,18 +879,30 @@ static void ggml_openvino_evict_weight_range(void * base,
     if (it == reg.buffers.end() || !it->restorable) {
         return;
     }
-    const uintptr_t page = (uintptr_t) sysconf(_SC_PAGESIZE);
+    const uintptr_t page = (uintptr_t) ggml_openvino_page_size();
     const uintptr_t lo = ((uintptr_t) first + page - 1) & ~(page - 1);
     const uintptr_t hi = ((uintptr_t) first + size) & ~(page - 1);
     if (hi <= lo) {
         return;
     }
+#    ifdef _WIN32
+    // Decommit, as the full release does, and only a buffer that alloc_buffer got from VirtualAlloc. The pages then
+    // fault until the restore commits them again; hint_prefetch() restores before OpenVINO reads them.
+    MEMORY_BASIC_INFORMATION memory;
+    if (VirtualQuery(it->data, &memory, sizeof(memory)) != sizeof(memory) || memory.Type != MEM_PRIVATE ||
+        memory.AllocationBase != it->data ||
+        !VirtualFree(reinterpret_cast<void *>(lo), hi - lo, MEM_DECOMMIT)) {
+        return;
+    }
+#    endif
     evicted_gen.store(gen);
     if (!it->released) {
         it->partly_released = true;
     }
     it->released = true;
+#    ifndef _WIN32
     madvise(reinterpret_cast<void *>(lo), hi - lo, MADV_DONTNEED);
+#    endif
 }
 
 namespace {
@@ -946,7 +968,7 @@ static std::shared_ptr<ov::Node> ggml_openvino_make_evictable(const std::shared_
     auto rewrap = [&](const std::shared_ptr<ov::op::v0::Constant> & c) -> std::shared_ptr<ov::op::v0::Constant> {
         const auto * p = static_cast<const char *>(c->get_data_ptr());
         const size_t n = c->get_byte_size();
-        if (p < lo || p + n > hi || n < (size_t) sysconf(_SC_PAGESIZE)) {
+        if (p < lo || p + n > hi || n < ggml_openvino_page_size()) {
             return nullptr;  // not in the buffer, or too small to hold a whole page
         }
         auto view = std::make_shared<ggml_openvino_weight_view>(source, const_cast<char *>(p), n, id);
