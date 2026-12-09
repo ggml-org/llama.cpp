@@ -986,9 +986,10 @@ bool ggml_openvino_kv_4d_enabled() {
 }
 
 bool ggml_openvino_mxfp4_gather_matmul_enabled() {
-    // Off by default until an OpenVINO release runs GatherMatmulCompressed with f4e2m1 weights on the GPU (openvino#39555).
+    // GPU only, off by default until an OpenVINO release runs GatherMatmulCompressed with f4e2m1 weights on the GPU
+    // (openvino#39555). The CPU plugin has no such kernel, so the CPU keeps the raw blocks.
     static const bool enabled = ggml_openvino_getenv_int("GGML_OPENVINO_ENABLE_MXFP4_GATHER_MATMUL") > 0;
-    return enabled;
+    return enabled && ggml_openvino_is_gpu();
 }
 
 bool ggml_openvino_gpu_u2_matmul_broken() {

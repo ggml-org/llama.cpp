@@ -1,7 +1,5 @@
 #include "convert_packed_mxfp4_matmul.h"
 
-#include <iostream>
-
 #include <openvino/core/graph_util.hpp>
 #include <openvino/core/rt_info.hpp>
 #include <openvino/op/constant.hpp>

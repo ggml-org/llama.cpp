@@ -201,7 +201,7 @@ Most of these options are off by default. They are not validated for general use
 | `GGML_OPENVINO_ENABLE_FALLBACK` | all | Boolean | `0` | Detect graphs split between OpenVINO and another backend, and translate them as partial graphs. |
 | `GGML_OPENVINO_KV_SCATTER_ELEMENTS` | all | Boolean | `0` | In stateless execution, write single KV rows with `ScatterElementsUpdate`, not `ScatterUpdate`. |
 | `GGML_OPENVINO_NATIVE_SOFTPLUS` | all | Boolean | `0` | Translate `SOFTPLUS` to the OpenVINO `SoftPlus` op. Default: `relu(x) + log1p(exp(-abs(x)))`. |
-| `GGML_OPENVINO_ENABLE_MXFP4_GATHER_MATMUL` | all | Boolean | `0` | Load MXFP4 MoE experts as f4e2m1 weights and f32 scales; on the GPU they run as `GatherMatmulCompressed`. See the notes. |
+| `GGML_OPENVINO_ENABLE_MXFP4_GATHER_MATMUL` | GPU | Boolean | `0` | Load MXFP4 MoE experts as f4e2m1 weights and f32 scales and run them as `GatherMatmulCompressed`. See the notes. |
 | `GGML_OPENVINO_FORCE_STATIC` | CPU, GPU | Boolean | `0` | Run the NPU static-shape path on the CPU or the GPU. See the notes. |
 | `GGML_OPENVINO_GDN_DECOMPOSE_CHUNK` | NPU | Integer | `16` | Tokens in one chunk when `GGML_OPENVINO_GDN_DECOMPOSE` is on. See the notes. |
 | `GGML_OPENVINO_GDN_NATIVE_STATE` | NPU | Boolean | `0` | Keep the `GATED_DELTA_NET` state in the layout of the OpenVINO op instead of the GGML layout. |

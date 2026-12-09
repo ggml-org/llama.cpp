@@ -8,8 +8,6 @@
 #include "ggml-openvino/openvino/pass/keep_sum_square_fp32.h"
 #include "ggml-openvino/openvino/pass/move_scale_before_matmul.h"
 
-#include <openvino/pass/visualize_tree.hpp>
-
 namespace ov {
 namespace frontend {
 namespace ggml {
