@@ -412,6 +412,9 @@ uint64_t ggml_openvino_model_fingerprint(const ggml_cgraph * cgraph,
     if (ggml_openvino_is_gpu() && ggml_openvino_getenv_int("GGML_OPENVINO_MOE_OP", 1) == 0) {
         h = fnv1a(h, "GGML_OPENVINO_MOE_OP=0", sizeof("GGML_OPENVINO_MOE_OP=0"));
     }
+    if (ggml_openvino_mxfp4_gather_matmul_enabled()) {
+        h = fnv1a(h, "GGML_OPENVINO_ENABLE_MXFP4_GATHER_MATMUL=1", sizeof("GGML_OPENVINO_ENABLE_MXFP4_GATHER_MATMUL=1"));
+    }
 
     // Topology: node count + each node's op and name (cheap, and distinguishes
     // graphs that share weights but differ structurally).

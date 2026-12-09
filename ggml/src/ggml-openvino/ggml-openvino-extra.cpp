@@ -175,6 +175,7 @@ constexpr env_var env_vars[] = {
     {"GGML_OPENVINO_DISABLE_FUSED_RECURRENCE", env_type::BOOL},
     {"GGML_OPENVINO_DISABLE_PAGED_GDN", env_type::BOOL},
     {"GGML_OPENVINO_ENABLE_KV_4D", env_type::BOOL},
+    {"GGML_OPENVINO_ENABLE_MXFP4_GATHER_MATMUL", env_type::BOOL},
     {"GGML_OPENVINO_ENABLE_FALLBACK", env_type::BOOL},
     {"GGML_OPENVINO_KV_SCATTER_ELEMENTS", env_type::BOOL},
     {"GGML_OPENVINO_MANUAL_GQA_ATTN", env_type::BOOL},
@@ -984,6 +985,12 @@ bool ggml_openvino_kv_4d_enabled() {
     return enabled;
 }
 
+bool ggml_openvino_mxfp4_gather_matmul_enabled() {
+    // Off by default until an OpenVINO release runs GatherMatmulCompressed with f4e2m1 weights on the GPU (openvino#39555).
+    static const bool enabled = ggml_openvino_getenv_int("GGML_OPENVINO_ENABLE_MXFP4_GATHER_MATMUL") > 0;
+    return enabled;
+}
+
 bool ggml_openvino_gpu_u2_matmul_broken() {
     // OpenVINO 2026.5 and older: the GPU plugin runs oneDNN's u2 matmul in multi-token graphs so that later kernels fault (CL_OUT_OF_RESOURCES). Fixed in 2027.0.
     static const bool broken = [] {
@@ -1219,8 +1226,15 @@ ggml_openvino_extracted_layout ggml_openvino_get_extracted_layout(const ggml_ten
 
     if (tensor->type == GGML_TYPE_MXFP4 && (tensor->ne[2] > 1 || tensor->ne[3] > 1)) {
         layout.weights_per_block = 32;
-        layout.is_u4 = true;
         layout.is_symmetric = true;
+        if (!ggml_openvino_mxfp4_gather_matmul_enabled()) {
+            // The raw 17-byte blocks, decoded in the MUL_MAT_ID graph
+            layout.weights_size = ggml_nbytes(tensor);
+            layout.weights_offset = 0;
+            layout.total_size = layout.weights_size;
+            return layout;
+        }
+        layout.is_u4 = true;
         layout.weights_size = n_elements / 2;
         layout.scales_size = (n_elements / layout.weights_per_block) * sizeof(float);
         layout.weights_offset = 0;

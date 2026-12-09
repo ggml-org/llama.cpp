@@ -2223,7 +2223,7 @@ static bool mul_mat_id_requires_large_tmp(const ggml_tensor * op) {
         return true;
     }
 
-    // The MXFP4 MUL_MAT_ID translation (translate_mul_mat_id_mxfp4_packed in mul_mat_id.cpp)
+    // The MXFP4 MUL_MAT_ID translation (translate_mul_mat_id_mxfp4 in mul_mat_id.cpp)
     // materializes selected expert weights with shape [n_tokens, n_used, rows, k]. Skip cases that
     // would create a very large temporary and let the scheduler fall back instead. Every other weight
     // type goes through GatherMatmul, which never materializes this temporary.
@@ -2616,8 +2616,12 @@ static ggml_openvino_op_support is_op_supported_case(const ggml_tensor * op) {
         if (ggml_openvino_is_gpu() && op->src[0] != nullptr && op->src[0]->buffer == nullptr) {
             return {false, "MUL_MAT_ID with unbound expert tensors on GPU is not supported"};
         }
-        // Only MXFP4 still needs the large-temporary guard; every other quantized type goes
+        // Only raw-block MXFP4 still needs the large-temporary guard; every other quantized type goes
         // through GatherMatmul, which never materializes the selected expert weights.
+        if (!ggml_openvino_mxfp4_gather_matmul_enabled() && ggml_openvino_is_gpu() && op->src[0] != nullptr &&
+            op->src[0]->type == GGML_TYPE_MXFP4 && mul_mat_id_requires_large_tmp(op)) {
+            return {false, "MUL_MAT_ID with MXFP4 weights requires large temporary on GPU"};
+        }
         break;
     }
     case GGML_OP_ROPE: {

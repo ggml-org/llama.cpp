@@ -196,9 +196,11 @@ Layout names:
 
 ## MXFP4 expert weights
 
-MXFP4 expert weights are extracted once during loading into backend-buffer planes: 16 bytes of adjacent F4 pairs and one F32 scale (4 bytes) per 32 weights, with an aligned scale-plane offset. The raw 17-byte blocks are not retained in the regular backend weight buffer. The fallback graph and GPU conversion pass share these planes; the pass only creates Constant views and graph nodes, without allocating or converting weight data.
+With `GGML_OPENVINO_ENABLE_MXFP4_GATHER_MATMUL`, MXFP4 expert weights are extracted once during loading into backend-buffer planes: 16 bytes of adjacent F4 pairs and one F32 scale (4 bytes) per 32 weights, with an aligned scale-plane offset. The raw 17-byte blocks are not retained in the regular backend weight buffer. The fallback graph and GPU conversion pass share these planes; the pass only creates Constant views and graph nodes, without allocating or converting weight data.
 
 Non-backend weights and self-contained-blob paths that preserve raw bytes still require separate extracted storage. Source GGUF mappings can also remain mapped; load-time extraction does not unmap those files.
+
+Without it, the backend keeps the raw 17-byte blocks, and `MUL_MAT_ID` decodes the selected experts with lookup tables. On the GPU, a `MUL_MAT_ID` whose decoded experts would exceed 1 GiB runs on the CPU backend.
 
 ## Compiled model cache
 

@@ -201,6 +201,7 @@ Most of these options are off by default. They are not validated for general use
 | `GGML_OPENVINO_ENABLE_FALLBACK` | all | Boolean | `0` | Detect graphs split between OpenVINO and another backend, and translate them as partial graphs. |
 | `GGML_OPENVINO_KV_SCATTER_ELEMENTS` | all | Boolean | `0` | In stateless execution, write single KV rows with `ScatterElementsUpdate`, not `ScatterUpdate`. |
 | `GGML_OPENVINO_NATIVE_SOFTPLUS` | all | Boolean | `0` | Translate `SOFTPLUS` to the OpenVINO `SoftPlus` op. Default: `relu(x) + log1p(exp(-abs(x)))`. |
+| `GGML_OPENVINO_ENABLE_MXFP4_GATHER_MATMUL` | all | Boolean | `0` | Load MXFP4 MoE experts as f4e2m1 weights and f32 scales; on the GPU they run as `GatherMatmulCompressed`. See the notes. |
 | `GGML_OPENVINO_FORCE_STATIC` | CPU, GPU | Boolean | `0` | Run the NPU static-shape path on the CPU or the GPU. See the notes. |
 | `GGML_OPENVINO_GDN_DECOMPOSE_CHUNK` | NPU | Integer | `16` | Tokens in one chunk when `GGML_OPENVINO_GDN_DECOMPOSE` is on. See the notes. |
 | `GGML_OPENVINO_GDN_NATIVE_STATE` | NPU | Boolean | `0` | Keep the `GATED_DELTA_NET` state in the layout of the OpenVINO op instead of the GGML layout. |
@@ -211,6 +212,7 @@ Notes:
 
 - `GGML_OPENVINO_ENABLE_FALLBACK`: by default, the backend treats every graph as a complete model graph. Partial graphs do not use the compiled model cache.
 - `GGML_OPENVINO_COMPILED_MODEL_CACHE_ONLY=1` cannot be used with `GGML_OPENVINO_ENABLE_FALLBACK=1` or `GGML_OPENVINO_FORCE_STATIC=1`: the backend aborts.
+- `GGML_OPENVINO_ENABLE_MXFP4_GATHER_MATMUL`: needs a GPU plugin that runs `GatherMatmulCompressed` with f4e2m1 weights (openvino#39555); without it the GPU graph fails to compile. Off, MXFP4 experts keep their 17-byte blocks and are decoded in the graph. Layout: [MXFP4 expert weights](README.md#mxfp4-expert-weights).
 - `GGML_OPENVINO_FORCE_STATIC`: use it to separate translation bugs from NPU plugin or driver problems.
 - `GGML_OPENVINO_FORCE_STATIC` also runs the NPU translation of MoE blocks. It computes every expert on the CPU or the GPU and is slow.
 - `GGML_OPENVINO_GDN_DECOMPOSE_CHUNK`: a power of 2 from 2 to 128. Other values use `16`.

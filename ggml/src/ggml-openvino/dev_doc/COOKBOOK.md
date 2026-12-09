@@ -782,6 +782,7 @@ Settings that must stay the same between the first run and cache-only runs, incl
 - `GGML_OPENVINO_ENABLE_KV_4D` and `GGML_OPENVINO_ROPE_SINCOS` (their effective values)
 - `GGML_OPENVINO_PROFILING` (only whether it is `2` or more)
 - On the GPU, `GGML_OPENVINO_MOE_OP=0`
+- `GGML_OPENVINO_ENABLE_MXFP4_GATHER_MATMUL` (its effective value)
 - `GGML_OPENVINO_DISABLE_FUSED_RECURRENCE` (Qwen MTP models): not part of the key, but `1` makes the backend reject the replay cache stores. The graph is then split, and cache-only mode does not support split graphs.
 
 Settings that can differ between the first run and cache-only runs:
