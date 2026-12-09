@@ -987,6 +987,8 @@ struct ggml_opencl_mul_mat_id_kernels {
     cl_kernel kernel_gemm_moe_iq3_xxs_f32_aos = nullptr;
     cl_kernel kernel_gemm_moe_iq3_s_f32_aos   = nullptr;
     cl_kernel kernel_mul_mv_id_f16_f32 = nullptr;
+    // the same over cl_qcom_kernel_cooperative_matrix (850): iq2_xxs, iq2_xs, iq2_s, iq1_m
+    cl_kernel kernel_gemm_moe_iq_coopmat[4]   = { nullptr, nullptr, nullptr, nullptr };
     cl_kernel kernel_mul_mv_id_mxfp4_f32;
     cl_kernel kernel_mul_mv_id_mxfp4_f32_flat;
 };

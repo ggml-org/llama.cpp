@@ -964,6 +964,33 @@ static void load_cl_kernels_coopmat(ggml_backend_opencl_context * backend_ctx) {
             GGML_LOG_CONT(".");
         }
     }
+
+    // gemm_moe_iq_f32_coopmat: AoS IQ experts (unsloth UD quants), one program per type.
+    // Not fatal: a type whose build fails keeps the tiled f32 GEMM.
+    {
+#ifdef GGML_OPENCL_EMBED_KERNELS
+        const std::string kernel_src {
+            #include "gemm_moe_iq_f32_coopmat.cl.h"
+        };
+#else
+        const std::string kernel_src = read_file("gemm_moe_iq_f32_coopmat.cl");
+#endif
+        const std::string iq_opts =
+            " -cl-std=CL3.0 "
+            " -qcom-ray-tracing-kernel "
+            " -qcom-disable-promote-pointer-to-texture ";
+        for (int t = 0; t < 4; ++t) {
+            backend_ctx->mul_mat_id.kernel_gemm_moe_iq_coopmat[t] = nullptr;
+            cl_program prog = build_program_from_source(backend_ctx, kernel_src.c_str(),
+                                                        iq_opts + " -DIQ_TYPE=" + std::to_string(t + 1), false);
+            if (prog) {
+                cl_kernel k = clCreateKernel(prog, "kernel_gemm_moe_iq_f32_coopmat", &err);
+                backend_ctx->mul_mat_id.kernel_gemm_moe_iq_coopmat[t] = err == CL_SUCCESS ? k : nullptr;
+                CL_CHECK(clReleaseProgram(prog));
+                GGML_LOG_CONT(".");
+            }
+        }
+    }
 }
 #endif
 
