@@ -3387,10 +3387,11 @@ static inline bool ggml_graph_compute_thread_ready(struct ggml_compute_state * s
 
     // check for new graph/work
     int n_graph   = atomic_load_explicit(&threadpool->n_graph, memory_order_relaxed);
-    int n_threads = n_graph & GGML_THREADPOOL_N_THREADS_MASK;
-    if (n_graph != state->last_graph) {
+    int graph_id  = (int) ((uint32_t) n_graph & ~GGML_THREADPOOL_N_THREADS_MASK);
+    if (graph_id != state->last_graph) {
+        int n_threads     = n_graph & GGML_THREADPOOL_N_THREADS_MASK;
         state->pending    = (state->ith < n_threads);
-        state->last_graph = n_graph;
+        state->last_graph = graph_id;
         return true;
     }
 
@@ -3649,8 +3650,17 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
         n_threads = threadpool->n_threads;
     }
 
-    // Kick all threads to start the new graph
-    ggml_graph_compute_kickoff(threadpool, n_threads);
+    if (n_threads > 1) {
+        // Kick all threads to start the new graph
+        ggml_graph_compute_kickoff(threadpool, n_threads);
+    } else {
+        // Keep the graph counter unchanged so workers are not woken,
+        // while updating the low bits so ggml_graph_compute_thread() and ggml_barrier() see 1.
+        int n_graph = atomic_load_explicit(&threadpool->n_graph, memory_order_relaxed);
+        atomic_store_explicit(&threadpool->n_graph,
+            (int) (((uint32_t) n_graph & ~GGML_THREADPOOL_N_THREADS_MASK) | 1U),
+            memory_order_relaxed);
+    }
 
     // This is a work thread too
     ggml_graph_compute_thread(&threadpool->workers[0]);
