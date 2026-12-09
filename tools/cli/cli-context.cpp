@@ -1,5 +1,7 @@
 #include "cli-context.h"
 
+#include "cli-exit-status.h"
+
 #ifdef _WIN32
 #include <io.h>
 #else
@@ -417,6 +419,8 @@ bool cli_context::generate_completion(generated_content & content_out, cli_timin
 }
 
 int cli_context::run() {
+    cli::run_status status;
+
     add_system_prompt();
 
     std::string modalities = "text";
@@ -644,7 +648,7 @@ int cli_context::run() {
 
         cli_timings timings;
         generated_content content;
-        generate_completion(content, timings);
+        status.record_turn(generate_completion(content, timings));
 
         json assistant_msg = {
             {"role",    "assistant"},
@@ -685,7 +689,7 @@ int cli_context::run() {
 
     ui::show_message("\n\nExiting...");
 
-    return 0;
+    return status.exit_code();
 }
 
 void cli_context::shutdown() {

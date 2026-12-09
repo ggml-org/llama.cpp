@@ -546,6 +546,14 @@ add_test(NAME test-server-health COMMAND test-server-health)
 add_executable(test-testing-suite-skip test-testing-suite-skip.cpp)
 add_test(NAME test-testing-suite-skip COMMAND test-testing-suite-skip)
 
+# engine#4094: a llama-cli run that failed a turn must not exit 0. The CLI printed "Exiting..." and returned 0 whatever
+# the server reported, so a graph whose kernels all failed to prepare ("failed to prepare command N kind=Kernel", then
+# "Compute error", "[ Prompt: 0.0 t/s | Generation: 0.0 t/s ]") still looked like a clean run to anything reading $?.
+# Pure: exit-code semantics only -- no server, no model, no device.
+add_executable(test-cli-exit-status test-cli-exit-status.cpp)
+target_include_directories(test-cli-exit-status PRIVATE ../tools/cli)
+add_test(NAME test-cli-exit-status COMMAND test-cli-exit-status)
+
 
 # engine#3853: the CIRUPLE1 PLE sidecar reader. Built on a fixture it writes itself, so it needs no
 # model and no GPU; ONEBIT_PLE_SIDECAR=<dir> additionally opens a published sidecar on the box.
