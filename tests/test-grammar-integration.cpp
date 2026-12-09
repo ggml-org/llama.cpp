@@ -1082,6 +1082,25 @@ static void test_failure_left_recursion() {
     fprintf(stderr, "  ✅︎ Passed\n");
 }
 
+static void test_failure_ambiguous_grammar() {
+    fprintf(stderr, "⚫ Testing ambiguous grammar stack limit:\n");
+
+    // rules that can be empty and are used twice double the stacks with every rule: 2^n + 1 stacks
+    const auto doubling = [](int n) {
+        std::string s = "root ::= \"\" | r1 r1\n";
+        for (int i = 1; i < n; i++) {
+            s += "r" + std::to_string(i) + " ::= \"\" | r" + std::to_string(i + 1) + " r" + std::to_string(i + 1) + "\n";
+        }
+        return s + "r" + std::to_string(n) + " ::= \"\" | \"a\"\n";
+    };
+    llama_grammar * grammar = build_grammar(doubling(11));
+    assert(grammar != nullptr);
+    llama_grammar_free_impl(grammar);
+    assert(test_build_grammar_fails(doubling(15)));
+
+    fprintf(stderr, "  ✅︎ Passed\n");
+}
+
 static void test_failure_missing_root_symbol() {
     fprintf(stderr, "⚫ Testing missing root symbol:\n");
 
@@ -1709,6 +1728,7 @@ int main() {
     test_failure_missing_root();
     test_failure_missing_reference();
     test_failure_left_recursion();
+    test_failure_ambiguous_grammar();
     test_failure_missing_root_symbol();
     test_custom_root_symbol_check();
     test_json_schema();

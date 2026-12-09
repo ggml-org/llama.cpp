@@ -14,6 +14,9 @@
 
 #define MAX_REPETITION_THRESHOLD 2000
 #define GRAMMAR_RECURSIVE_LIMIT 256
+// ambiguous grammars (e.g. rules that can be empty, used twice, nested) make the parse stacks grow exponentially
+#define GRAMMAR_MAX_STACKS 4096                // max stacks in one stack list
+#define GRAMMAR_MAX_STACKS_PER_TOKEN 1000000   // max stacks built to check the candidates of one token
 //
 // helpers
 //
@@ -967,6 +970,17 @@ bool llama_grammar_is_opaque(const llama_grammar & grammar, llama_token token) {
     return it != grammar.opaque_tokens.begin() && std::prev(it)->second >= id;
 }
 
+// adds stack to stacks if it is not already there
+static void llama_grammar_add_stack(llama_grammar_stacks & stacks, const llama_grammar_stack & stack) {
+    if (std::find(stacks.begin(), stacks.end(), stack) != stacks.end()) {
+        return;
+    }
+    if (stacks.size() >= GRAMMAR_MAX_STACKS) {
+        throw std::runtime_error("grammar is too ambiguous: more than " + std::to_string(GRAMMAR_MAX_STACKS) + " parse stacks, please simplify the grammar");
+    }
+    stacks.emplace_back(stack);
+}
+
 // transforms a grammar pushdown stack into N possible stacks, all ending
 // at a character range (terminal element)
 static void llama_grammar_advance_stack(
@@ -997,9 +1011,7 @@ static void llama_grammar_advance_stack(
         const llama_grammar_stack & curr_stack = *curr_stack_it;
 
         if (curr_stack.empty()) {
-            if (std::find(new_stacks.begin(), new_stacks.end(), curr_stack) == new_stacks.end()) {
-                new_stacks.emplace_back(curr_stack);
-            }
+            llama_grammar_add_stack(new_stacks, curr_stack);
             continue;
         }
 
@@ -1039,10 +1051,7 @@ static void llama_grammar_advance_stack(
         case LLAMA_GRETYPE_CHAR_ANY:
         case LLAMA_GRETYPE_TOKEN:
         case LLAMA_GRETYPE_TOKEN_NOT:
-            if (std::find(new_stacks.begin(), new_stacks.end(), curr_stack) == new_stacks.end()) {
-                // only add the stack if it's not a duplicate of one we already have
-                new_stacks.emplace_back(curr_stack);
-            }
+            llama_grammar_add_stack(new_stacks, curr_stack);
             break;
         default:
             // end of alternate (LLAMA_GRETYPE_END, LLAMA_GRETYPE_ALT) or middle of char range
@@ -1405,6 +1414,9 @@ static llama_grammar_candidates llama_grammar_reject_candidates(
     std::vector<level> levels;
     levels.push_back({ stacks, 0, std::move(all), {} });
 
+    // each code point level advances the stacks again, so ambiguous grammars rebuild the same stacks many times
+    size_t n_stacks_built = 0;
+
     while (true) {
         level & lv = levels.back();
 
@@ -1433,6 +1445,10 @@ static llama_grammar_candidates llama_grammar_reject_candidates(
         }
 
         GGML_ASSERT(!next_stacks.empty());
+        n_stacks_built += next_stacks.size();
+        if (n_stacks_built > GRAMMAR_MAX_STACKS_PER_TOKEN) {
+            throw std::runtime_error("grammar is too ambiguous: checking one token needs more than " + std::to_string(GRAMMAR_MAX_STACKS_PER_TOKEN) + " parse stacks, please simplify the grammar");
+        }
         lv.rejects = std::move(rejects);
         levels.push_back({ std::move(next_stacks), 0, std::move(next), {} });
     }
@@ -1514,7 +1530,12 @@ struct llama_grammar * llama_grammar_init_impl(
             // if alternate is nonempty, add to stack
             stack.push_back(pos);
         }
-        llama_grammar_advance_stack(vec_rules, stack, stacks);
+        try {
+            llama_grammar_advance_stack(vec_rules, stack, stacks);
+        } catch (const std::exception & err) {
+            LLAMA_LOG_ERROR("unsupported grammar: %s\n", err.what());
+            return nullptr;
+        }
         while (!llama_grammar_is_end_of_sequence(pos)) {
             // scan to end of alternate def
             pos++;
@@ -1619,7 +1640,12 @@ struct llama_grammar * llama_grammar_init_impl(
             // if alternate is nonempty, add to stack
             stack.push_back(pos);
         }
-        llama_grammar_advance_stack(vec_rules, stack, stacks);
+        try {
+            llama_grammar_advance_stack(vec_rules, stack, stacks);
+        } catch (const std::exception & err) {
+            LLAMA_LOG_ERROR("unsupported grammar: %s\n", err.what());
+            return nullptr;
+        }
         while (!llama_grammar_is_end_of_sequence(pos)) {
             // scan to end of alternate def
             pos++;
@@ -1843,9 +1869,7 @@ void llama_grammar_accept_token(struct llama_grammar & grammar, llama_token toke
             }
 
             for (auto & surviving_stack : current_stacks) {
-                if (std::find(stacks_new.begin(), stacks_new.end(), surviving_stack) == stacks_new.end()) {
-                    stacks_new.emplace_back(surviving_stack);
-                }
+                llama_grammar_add_stack(stacks_new, surviving_stack);
             }
         }
     }
