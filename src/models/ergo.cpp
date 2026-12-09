@@ -104,6 +104,12 @@ llama_model_ergo::graph::graph(const llama_model & model, const llm_graph_params
         cb(cur, "attn_norm", il);
 
         {
+            // per-layer rope: the pattern from the metadata decides which layers rotate at all
+            // (the 1-in-4 full-attention layers are NoPE)
+            const float   freq_base_l  = model.get_rope_freq_base (cparams, il);
+            const float   freq_scale_l = model.get_rope_freq_scale(cparams, il);
+            const int64_t n_rot_l      = n_rot;
+
             auto [Qcur, Kcur, Vcur] = build_qkv(layer, cur, n_embd_head, n_head, n_head_kv, il);
 
             Qcur = build_norm(Qcur, layer.attn_q_norm, NULL, LLM_NORM_RMS, il);
@@ -111,13 +117,20 @@ llama_model_ergo::graph::graph(const llama_model & model, const llm_graph_params
             cb(Qcur, "Qcur_normed", il);
             cb(Kcur, "Kcur_normed", il);
 
-            Qcur = build_rope(Qcur, inp_pos, il);
-            Kcur = build_rope(Kcur, inp_pos, il);
-            cb(Qcur, "Qcur", il);
-            cb(Kcur, "Kcur", il);
+            if (hparams.has_rope(il)) {
+                Qcur = ggml_rope_ext(ctx0, Qcur, inp_pos, nullptr,
+                        n_rot_l, rope_type, n_ctx_orig, freq_base_l, freq_scale_l,
+                        ext_factor, attn_factor, beta_fast, beta_slow);
+                cb(Qcur, "Qcur_rope", il);
+
+                Kcur = ggml_rope_ext(ctx0, Kcur, inp_pos, nullptr,
+                        n_rot_l, rope_type, n_ctx_orig, freq_base_l, freq_scale_l,
+                        ext_factor, attn_factor, beta_fast, beta_slow);
+                cb(Kcur, "Kcur_rope", il);
+            }
 
             cur = build_attn(inp_attn,
-                    layer.wo, NULL,
+                    layer.wo, NULL, layer.wo_s,
                     Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, kq_scale, il);
         }
 
@@ -138,9 +151,9 @@ llama_model_ergo::graph::graph(const llama_model & model, const llm_graph_params
 
         if ((uint32_t) il < hparams.n_layer_dense_lead) {
             cur = build_ffn(cur,
-                    layer.ffn_up,   NULL,
-                    NULL,           NULL,
-                    layer.ffn_down, NULL,
+                    layer.ffn_up,   NULL, NULL,
+                    NULL,           NULL, NULL,
+                    layer.ffn_down, NULL, NULL,
                     NULL,
                     LLM_FFN_RELU_SQR, LLM_FFN_SEQ, il);
             cb(cur, "ffn_out", il);
@@ -157,14 +170,14 @@ llama_model_ergo::graph::graph(const llama_model & model, const llm_graph_params
                     hparams.expert_weights_scale,
                     (llama_expert_gating_func_type) hparams.expert_gating_func,
                     il,
-                    nullptr, nullptr, nullptr,
+                    nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
                     layer.ffn_post_exp_norm, hparams.f_norm_rms_eps);
             cb(moe_out, "ffn_moe_out", il);
 
             ggml_tensor * shexp_out = build_ffn(cur,
-                    layer.ffn_up_shexp,   NULL,
-                    NULL,                 NULL,
-                    layer.ffn_down_shexp, NULL,
+                    layer.ffn_up_shexp,   NULL, NULL,
+                    NULL,                 NULL, NULL,
+                    layer.ffn_down_shexp, NULL, NULL,
                     NULL,
                     LLM_FFN_RELU_SQR, LLM_FFN_SEQ, il);
             shexp_out = build_norm(shexp_out, layer.ffn_post_shexp_norm, NULL, LLM_NORM_RMS, il);
