@@ -4,7 +4,12 @@
 #include "llama-memory-recurrent.h"
 
 #include <algorithm>
+#include <array>
 #include <cinttypes>
+#include <cstdlib>
+#include <cstring>
+#include <memory>
+#include <mutex>
 
 // bad metadata must be catchable: GGML_ASSERT aborts the whole process
 static void qwen4exp_require_nonzero(const llama_model_loader & ml, llm_kv kid, uint32_t value) {
@@ -1288,28 +1293,102 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
 //   mixed_n = (t[p]*m[0]) ^ ... ^ (t[p-n+1]*m[n-1]);  row = mixed_n % vocab[h] + offset[h]
 // The hash runs host-side because ggml has no int64 and no xor. EOS resets the window.
 
+struct llama_model_qwen4exp::ple_row_cache {
+    static constexpr uint32_t N_SETS = 1u << 17; // 524,288 rows (~38.5 MiB for IQ4_NL) to avoid re-faulting hot n-grams
+    static constexpr uint32_t WAYS   = 4;
+
+    struct set_meta {
+        std::array<int32_t, WAYS> rows  = { -1, -1, -1, -1 };
+        std::array<uint8_t, WAYS> order = { 0, 1, 2, 3 }; // order[0] = MRU, order[3] = LRU
+    };
+
+    size_t                row_bytes = 0;
+    std::vector<set_meta> sets;
+    std::vector<uint8_t>  data;
+    std::mutex            mtx;
+
+    explicit ple_row_cache(size_t row_bytes) :
+        row_bytes(row_bytes),
+        sets(N_SETS),
+        data((size_t) N_SETS * WAYS * row_bytes) {
+        GGML_ASSERT(row_bytes > 0);
+    }
+
+    static uint32_t set_index(int32_t row) {
+        uint32_t h = (uint32_t) row * 2654435761u;
+        h ^= h >> 16;
+        return h & (N_SETS - 1);
+    }
+
+    uint8_t * touch_locked(uint32_t si, int32_t row) {
+        set_meta & s = sets[si];
+        for (uint32_t p = 0; p < WAYS; ++p) {
+            const uint8_t w = s.order[p];
+            if (s.rows[w] == row) {
+                for (uint32_t q = p; q > 0; --q) {
+                    s.order[q] = s.order[q - 1];
+                }
+                s.order[0] = w;
+                return data.data() + ((size_t) si * WAYS + w) * row_bytes;
+            }
+        }
+        return nullptr;
+    }
+
+    const uint8_t * lookup_locked(int32_t row) {
+        return touch_locked(set_index(row), row);
+    }
+
+    const uint8_t * get_or_insert_locked(int32_t row, const uint8_t * ple_base) {
+        const uint32_t si = set_index(row);
+        if (const uint8_t * hit = touch_locked(si, row)) {
+            return hit;
+        }
+        set_meta & s = sets[si];
+        const uint8_t victim = s.order[WAYS - 1];
+        for (uint32_t q = WAYS - 1; q > 0; --q) {
+            s.order[q] = s.order[q - 1];
+        }
+        s.order[0] = victim;
+        s.rows[victim] = row;
+        uint8_t * dst = data.data() + ((size_t) si * WAYS + victim) * row_bytes;
+        std::memcpy(dst, ple_base + (size_t) row * row_bytes, row_bytes);
+        return dst;
+    }
+};
+
 class llm_graph_input_qwen4exp_ple : public llm_graph_input_i {
 public:
     llm_graph_input_qwen4exp_ple(const llama_model & model,
-                        const llama_kv_cache_context * mctx) : model(model), mctx(mctx) {}
+                        const llama_kv_cache_context * mctx,
+                        std::shared_ptr<llama_model_qwen4exp::ple_row_cache> cache) :
+        model(model), mctx(mctx), cache(std::move(cache)) {}
     virtual ~llm_graph_input_qwen4exp_ple() = default;
 
     void set_input(const llama_ubatch * ubatch) override;
 
     bool can_reuse(const llm_graph_params & params) override {
         mctx = static_cast<const llama_memory_hybrid_idx_context *>(params.mctx)->get_attn();
+        if (emb != nullptr) {
+            return emb->ne[1] == params.ubatch.n_tokens;
+        }
         return rows->ne[0] == (int64_t) model.hparams.ple_n_heads * params.ubatch.n_tokens;
     }
 
-    ggml_tensor * rows = nullptr;   // I32 [ple_n_heads * n_tokens]
+    ggml_tensor * rows = nullptr;   // I32 [ple_n_heads * n_tokens] (fallback path)
+    ggml_tensor * emb  = nullptr;   // F32 [ple_head_dim * ple_n_heads, n_tokens] (direct host-dequantized path)
 
     const llama_model & model;
 
     // the predecessor tokens live in the attention KV cells (ext.tok)
     const llama_kv_cache_context * mctx;
+    std::shared_ptr<llama_model_qwen4exp::ple_row_cache> cache;
 
     // scratch, reused across set_input() calls
     std::vector<llama_token> prev;
+    std::vector<int32_t>     idx_buf;
+    std::vector<int32_t>     miss_rows;
+    std::vector<float>       host_emb;
 };
 
 void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
@@ -1333,7 +1412,8 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
     const int64_t eos      = hparams.ple_eos_token_id;
     const int64_t n_prev   = n_gram - 1;
 
-    std::vector<int32_t> idx(n_heads * n_tokens);
+    idx_buf.resize((size_t) n_heads * n_tokens);
+    int32_t * idx = idx_buf.data();
 
     GGML_ASSERT(mctx != nullptr);
 
@@ -1349,7 +1429,8 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
         // an EOS in the window resets everything at or before it
         // a missing predecessor (before the sequence start, or no cached cell) reads as EOS
         // the EOS of the token itself does not cut its own context, as in the reference
-        std::vector<int64_t> ctx(n_gram);
+        int64_t ctx[LLAMA_MAX_PLE_NGRAM];
+        GGML_ASSERT(n_gram <= LLAMA_MAX_PLE_NGRAM);
         ctx[0] = tok_of(i);
         bool cut = false;
         for (int64_t s = 1; s < n_gram; ++s) {
@@ -1373,16 +1454,82 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
         }
     }
 
-    {
-        ggml_tensor * ple = model.per_layer_tok_embd;
+    ggml_tensor * ple = model.per_layer_tok_embd;
 
-        const bool prefetch = model.can_prefetch.count(ple);
-        if (prefetch) {
-            llama_prefetch_rows(ple, idx.data(), idx.size());
+    if (emb != nullptr) {
+        GGML_ASSERT(ple != nullptr && ple->data != nullptr);
+        const int64_t head_dim = hparams.ple_head_dim;
+        const size_t  n_total  = idx_buf.size();
+        const uint8_t * ple_base = (const uint8_t *) ple->data;
+        const ggml_to_float_t to_float = ggml_get_type_traits(ple->type)->to_float;
+        const bool has_scale = model.per_layer_tok_embd_s != nullptr;
+        const float ple_scale = has_scale ? model.per_layer_tok_embd_scale : 1.0f;
+
+        host_emb.resize(n_total * (size_t) head_dim);
+
+        auto dequant_row = [&](const uint8_t * raw, float * dst) {
+            switch (ple->type) {
+                case GGML_TYPE_F32:
+                    std::memcpy(dst, raw, (size_t) head_dim * sizeof(float));
+                    break;
+                case GGML_TYPE_F16:
+                    ggml_fp16_to_fp32_row((const ggml_fp16_t *) raw, dst, head_dim);
+                    break;
+                case GGML_TYPE_BF16:
+                    ggml_bf16_to_fp32_row((const ggml_bf16_t *) raw, dst, head_dim);
+                    break;
+                default:
+                    GGML_ASSERT(to_float != nullptr);
+                    to_float(raw, dst, head_dim);
+                    break;
+            }
+            if (has_scale) {
+                for (int64_t d = 0; d < head_dim; ++d) {
+                    dst[d] *= ple_scale;
+                }
+            }
+        };
+
+        for (size_t k = 0; k < n_total; ++k) {
+            GGML_ASSERT(idx[k] >= 0 && idx[k] < ple->ne[1]);
         }
+
+        if (cache != nullptr) {
+            if (model.can_prefetch.count(ple)) {
+                miss_rows.clear();
+                std::lock_guard<std::mutex> lock(cache->mtx);
+                for (size_t k = 0; k < n_total; ++k) {
+                    if (cache->lookup_locked(idx[k]) == nullptr) {
+                        miss_rows.push_back(idx[k]);
+                    }
+                }
+            }
+            if (!miss_rows.empty()) {
+                llama_prefetch_rows(ple, miss_rows.data(), miss_rows.size());
+                miss_rows.clear();
+            }
+
+            std::lock_guard<std::mutex> lock(cache->mtx);
+            for (size_t k = 0; k < n_total; ++k) {
+                const uint8_t * raw = cache->get_or_insert_locked(idx[k], ple_base);
+                dequant_row(raw, host_emb.data() + k * (size_t) head_dim);
+            }
+        } else {
+            for (size_t k = 0; k < n_total; ++k) {
+                const uint8_t * raw = ple_base + (size_t) idx[k] * ple->nb[1];
+                dequant_row(raw, host_emb.data() + k * (size_t) head_dim);
+            }
+        }
+
+        ggml_backend_tensor_set(emb, host_emb.data(), 0, host_emb.size() * sizeof(float));
+        return;
     }
 
-    ggml_backend_tensor_set(rows, idx.data(), 0, idx.size()*ggml_element_size(rows));
+    if (model.can_prefetch.count(ple)) {
+        llama_prefetch_rows(ple, idx_buf.data(), idx_buf.size());
+    }
+
+    ggml_backend_tensor_set(rows, idx_buf.data(), 0, idx_buf.size()*ggml_element_size(rows));
 }
 
 // Read a conv history out of its own recurrent row and write the new tail back.
@@ -1423,9 +1570,48 @@ ggml_tensor * llama_model_qwen4exp::graph::build_conv_state_at(
 ggml_tensor * llama_model_qwen4exp::graph::build_inp_ple(
         const llama_memory_hybrid_idx_context * mctx_hyb) {
     const int64_t n_heads = hparams.ple_n_heads;
+    const auto & qwen4_model = static_cast<const llama_model_qwen4exp &>(model);
+    ggml_tensor * ple = model.per_layer_tok_embd;
+
+    static const bool ple_cache_enabled = []() {
+        const char * env = std::getenv("LLAMA_QWEN4_PLE_CACHE");
+        return env == nullptr || *env == '\0' || std::atoi(env) != 0;
+    }();
+    const bool type_ok = ple != nullptr &&
+        ple->ne[0] == hparams.ple_head_dim &&
+        ple->nb[0] == ggml_type_size(ple->type) &&
+        (size_t) ple->nb[1] >= ggml_row_size(ple->type, hparams.ple_head_dim) && (
+            ple->type == GGML_TYPE_F32 ||
+            ple->type == GGML_TYPE_F16 ||
+            ple->type == GGML_TYPE_BF16 ||
+            ggml_get_type_traits(ple->type)->to_float != nullptr);
+    const bool use_direct_ple = ple_cache_enabled && type_ok &&
+        ple->buffer != nullptr && ggml_backend_buffer_is_host(ple->buffer);
+
+    if (use_direct_ple) {
+        std::shared_ptr<llama_model_qwen4exp::ple_row_cache> cache;
+        if (ple->data != nullptr && model.can_prefetch.count(ple) > 0) {
+            std::lock_guard<std::mutex> lock(qwen4_model.ple_cache_mtx);
+            if (!qwen4_model.ple_cache) {
+                qwen4_model.ple_cache = std::make_shared<llama_model_qwen4exp::ple_row_cache>(ple->nb[1]);
+                LLAMA_LOG_INFO("%s: enabled 4-way RAM hot-row cache (%zu MiB) with direct GPU PLE upload (type=%s)\n",
+                    __func__, (qwen4_model.ple_cache->data.size()) >> 20, ggml_type_name(ple->type));
+            }
+            cache = qwen4_model.ple_cache;
+        }
+
+        // dequantizing host-resident PLE rows on the host avoids splitting the graph across backends
+        auto ple_inp = std::make_unique<llm_graph_input_qwen4exp_ple>(model, mctx_hyb->get_attn(), std::move(cache));
+        ple_inp->emb = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, hparams.ple_head_dim * n_heads, n_tokens);
+        ggml_set_input(ple_inp->emb);
+        ggml_tensor * emb = ple_inp->emb;
+        cb(emb, "ple_embd", -1);
+        res->add_input(std::move(ple_inp));
+        return emb;
+    }
 
     // the attention cells see every ubatch regardless of the layer types
-    auto ple_inp = std::make_unique<llm_graph_input_qwen4exp_ple>(model, mctx_hyb->get_attn());
+    auto ple_inp = std::make_unique<llm_graph_input_qwen4exp_ple>(model, mctx_hyb->get_attn(), nullptr);
 
     ple_inp->rows = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_heads * n_tokens);
     ggml_set_input(ple_inp->rows);
