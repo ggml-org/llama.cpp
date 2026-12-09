@@ -385,18 +385,18 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_head_size(ggml_backend_cuda_
             ggml_cuda_flash_attn_ext_mma_f16_switch_ncols2<128, 128, type_K, type_V>(ctx, dst);
             break;
         case 192: {
-            // MiMo-V2.5 / V2.5-Pro / V2-Flash: gqa_ratio is 8 (SWA) or 16 (full attn)
+            // MiMo-V2.5 / V2.5-Pro / V2-Flash: gqa_ratio is 8 (SWA) or 16 (full attn), InfiX-V1: gqa_ratio is 10 (SWA)
             GGML_ASSERT(V->ne[0] == 128);
             float max_bias = 0.0f;
             memcpy(&max_bias, (const float *) KQV->op_params + 1, sizeof(float));
             const bool use_gqa_opt = mask && max_bias == 0.0f;
             GGML_ASSERT(use_gqa_opt);
             GGML_ASSERT(Q->ne[2] % K->ne[2] == 0);
-            const int gqa_ratio = Q->ne[2] / K->ne[2];
-            if (gqa_ratio % 16 == 0) {
+            const int ncols2 = ggml_cuda_flash_attn_ext_mma_f16_get_ncols2(ggml_cuda_info().devices[ggml_cuda_get_device()].cc, dst);
+            if (ncols2 == 16) {
                 ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1<192, 128, 16, type_K, type_V>(ctx, dst);
             } else {
-                GGML_ASSERT(gqa_ratio % 8 == 0);
+                GGML_ASSERT(ncols2 == 8);
                 ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1<192, 128,  8, type_K, type_V>(ctx, dst);
             }
         } break;
@@ -698,14 +698,16 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
                 return BEST_FATTN_KERNEL_NONE;
             }
             break;
-        case 192:
+        case 192: {
             if (V->ne[0] != 128 || !gqa_opt_applies) {
                 return BEST_FATTN_KERNEL_NONE;
             }
-            if (gqa_ratio % 8 != 0) {
+            // only the ncols2 = 8 and 16 variants are compiled, a GQA ratio that is not a multiple of ncols2 pads the last tile
+            const int ncols2 = ggml_cuda_flash_attn_ext_mma_f16_get_ncols2(cc, dst);
+            if (ncols2 != 8 && ncols2 != 16) {
                 return BEST_FATTN_KERNEL_NONE;
             }
-            break;
+        } break;
         case 320:
             if (V->ne[0] != 256 || !gqa_opt_applies) {
                 return BEST_FATTN_KERNEL_NONE;
