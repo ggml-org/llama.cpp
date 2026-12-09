@@ -470,9 +470,9 @@ void main() {
     if (!stream_k) {
         fast_path = row_base + BM <= p.M && (ic + 1) * BN <= p.padded_N && (start_k % START_ALIGN_K) == 0 && (end_k % BK) == 0 &&
 #if !defined(MULMAT_QUANT) && QUANT_K == 1
-                    (stride_a % 8) == 0 &&
+                    (stride_a % 8) == 0 && (pos_a % 8) == 0 &&
 #endif
-                    (stride_b % 8) == 0;
+                    (stride_b % 8) == 0 && (pos_b % 8) == 0;
     }
     if (fast_path) {
         // Hint to the compiler that values are aligned (want 16B alignment)
