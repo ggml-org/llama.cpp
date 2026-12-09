@@ -349,4 +349,23 @@ describe('/cwd command in the chat input', () => {
 		screen.component.typeAt('fix| the build /cwd docs');
 		expect(pickers.isCaretInCwdCommand()).toBe(false);
 	});
+
+	it('searches an absolute path, though it starts like a command', async () => {
+		const screen = render(ChatFormPickersHarness);
+
+		await tick();
+
+		const pickers = screen.component.getPickers();
+
+		pickers.handleWorkingDirectoryOpen();
+		await tick();
+
+		screen.component.typeAt('/cwd /|');
+		expect(pickers.workingDirectoryQuery).toBe('/');
+		expect(pickers.isCaretInCwdCommand()).toBe(true);
+
+		screen.component.typeAt('/cwd /pr|');
+		expect(pickers.workingDirectoryQuery).toBe('/pr');
+		expect(pickers.isCommandPickerOpen).toBe(false);
+	});
 });

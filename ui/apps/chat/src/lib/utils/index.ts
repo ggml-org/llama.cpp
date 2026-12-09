@@ -262,6 +262,7 @@ export {
 // Slash-command token detection (for the `/`-triggered command picker)
 export {
 	type CommandToken,
+	cwdArgumentAtCaret,
 	findCommandToken,
 	insertCwdCommand,
 	isCommandDismissed,
