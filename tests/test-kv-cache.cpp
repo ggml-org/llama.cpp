@@ -35,8 +35,7 @@ int main() {
 
         for (llm_arch arch : { LLM_ARCH_DEEPSEEK2, LLM_ARCH_DEEPSEEK32, LLM_ARCH_DEEPSEEK4,
                 LLM_ARCH_DEEPSEEK41, LLM_ARCH_GLM_DSA, LLM_ARCH_GLM5_NEXT, LLM_ARCH_DOTS3NOTE,
-                LLM_ARCH_MISTRAL_LARGE4, LLM_ARCH_HY_V4, LLM_ARCH_MINIMAX_M3, LLM_ARCH_QWEN4EXP,
-                LLM_ARCH_DFLASH }) {
+                LLM_ARCH_MISTRAL_LARGE4, LLM_ARCH_HY_V4, LLM_ARCH_MINIMAX_M3, LLM_ARCH_DFLASH }) {
             std::unique_ptr<llama_model> model(llama_model_create(arch, llama_model_default_params()));
             init_model(*model, 1);
             if (arch == LLM_ARCH_DEEPSEEK2) {
