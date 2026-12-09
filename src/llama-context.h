@@ -316,6 +316,9 @@ private:
     // create a new backend scheduler with the given parameters, unless the current one can be reused
     void sched_new(const sched_params & params);
 
+    // share the compute buffers of ctx_partner when both contexts use the same backends
+    void sched_share_with_other();
+
     // ggml_backend_sched copy callback, copies only the experts used by MUL_MAT_ID and updates the MoE cache
     static bool sched_copy_experts(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph, void * user_data);
 
@@ -408,6 +411,12 @@ private:
     std::vector<swap_info> output_swaps;
 
     ggml_backend_sched_ptr sched;
+
+    // the context passed as llama_context_params::ctx_other, e.g. the target of a draft context, it must outlive this context
+    llama_context * ctx_partner = nullptr;
+
+    // the compute buffers are shared with the partner context (ctx_partner, or the draft context that has this one as partner)
+    bool sched_buffers_shared = false;
 
     sched_params sched_params_cur;
 
