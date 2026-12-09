@@ -373,9 +373,14 @@ static bool ggml_backend_freetpu_device_supports_op(
                 return false;
             }
 
-            // Tensor G5 EdgeTPU systolic array is INT8; reject ops requiring full-precision src1.
-            if (ggml_prec_get_src(op, 1) == GGML_PREC_BF16 || ggml_prec_get_src(op, 1) == GGML_PREC_F32) {
-                return false;
+            // Tensor G5 EdgeTPU systolic array is INT8; reject ops requiring higher precision on src1.
+            switch (ggml_prec_get_src(op, 1)) {
+                case GGML_PREC_UNDEFINED:
+                case GGML_PREC_Q8:
+                case GGML_PREC_Q4:
+                    break;
+                default:
+                    return false;
             }
 
             const ggml_tensor * src0 = op->src[0];
