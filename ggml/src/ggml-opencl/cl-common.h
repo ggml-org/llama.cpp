@@ -2443,6 +2443,7 @@ std::string ggml_opencl_make_compile_opts(const ggml_backend_opencl_context * ba
 void load_cl_kernels(ggml_backend_opencl_context * backend_ctx);
 void sync_with_other_backends(ggml_backend_opencl_context * backend_ctx);
 void sync_with_other_backends(ggml_backend_t backend);
+#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
 void transpose_2d_as_8b(ggml_backend_opencl_context * backend_ctx, cl_mem src, cl_mem dst,
                         size_t size, cl_int stride, cl_int rows,
                         bool blocking = true, bool auto_local = false);
@@ -2452,6 +2453,7 @@ void transpose_2d_as_16b(ggml_backend_opencl_context * backend_ctx, cl_mem src, 
 void transpose_2d_as_32b(ggml_backend_opencl_context * backend_ctx, cl_mem src, cl_mem dst,
                          size_t size, cl_int stride, cl_int rows,
                          bool blocking = true, bool auto_local = false);
+#endif // GGML_OPENCL_USE_ADRENO_KERNELS
 bool use_q4_0_bin_kernels(const ggml_backend_opencl_context * backend_ctx, const ggml_tensor * tensor);
 bool use_q4_k_bin_kernels(const ggml_backend_opencl_context * backend_ctx, const ggml_tensor * tensor);
 bool use_q5_k_bin_kernels(const ggml_backend_opencl_context * backend_ctx, const ggml_tensor * tensor);

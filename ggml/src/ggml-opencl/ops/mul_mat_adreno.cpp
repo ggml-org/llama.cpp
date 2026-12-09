@@ -3978,7 +3978,6 @@ bool ggml_cl_mul_mat_f16_f32_attn_adreno(
 
     return false;
 }
-#endif // GGML_OPENCL_USE_ADRENO_KERNELS
 
 void ggml_cl_mul_mat_kq_kqv_adreno(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst, bool is_kq) {
     ggml_backend_opencl_context *backend_ctx = (ggml_backend_opencl_context *)backend->context;
@@ -4115,7 +4114,6 @@ void ggml_cl_mul_mat_kq_kqv_adreno(ggml_backend_t backend, const ggml_tensor * s
     CL_CHECK(clReleaseMemObject(D_sub_buffer));
 }
 
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
 void ggml_cl_mul_mat_q1_0_f32_adreno(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
     GGML_ASSERT(src0);
     GGML_ASSERT(src0->extra);
