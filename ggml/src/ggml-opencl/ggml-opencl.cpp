@@ -1092,7 +1092,7 @@ static bool ggml_opencl_can_fuse_moe_combine(const struct ggml_cgraph * cgraph, 
 // Detect the gpt-oss MoE bias+activation epilogue on the PREFILL path:
 // {MUL_MAT_ID(gate), ADD_ID(gate_bias), MUL_MAT_ID(up), ADD_ID(up_bias), GLU(swiglu_oai)}.
 // The two matmuls still run as their own dispatches (the prefill GEMM is the vendor's);
-// what collapses is the epilogue — both add_id passes are in-place read-modify-writes of a
+// what collapses is the epilogue - both add_id passes are in-place read-modify-writes of a
 // tensor the GLU immediately reads again, so they are three full passes over the same
 // [n_ff, n_expert_used, n_tokens] f32 tensor where one suffices.
 //
@@ -1118,7 +1118,7 @@ static bool ggml_opencl_can_fuse_moe_bias_glu(const struct ggml_cgraph * cgraph,
     if (ggml_get_glu_op(glu) != GGML_GLU_OP_SWIGLU_OAI) {
         return false;
     }
-    // Prefill only — at one token the mxfp4 arm above folds the matmul as well.
+    // Prefill only - at one token the mxfp4 arm above folds the matmul as well.
     if (gmm->src[1]->ne[2] == 1) {
         return false;
     }

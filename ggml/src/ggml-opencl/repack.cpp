@@ -1033,7 +1033,7 @@ void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_te
     // buffers for quantized bits and scales, which are then populated by the
     // conversion kernel.
     if (tensor->type == GGML_TYPE_Q4_0) {
-        // Views can't SoA-ify here — parent owns the layout (see q8_0 guard).
+        // Views can't SoA-ify here - parent owns the layout (see q8_0 guard).
         // A view of an AoS tensor (the KV cache, written by a state restore)
         // is written in place.
         if (tensor->view_src != nullptr || !ggml_is_contiguous(tensor)) {
