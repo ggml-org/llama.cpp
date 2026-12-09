@@ -12092,6 +12092,9 @@ static void ggml_compute_forward_top_k_rows(
     const int ith = params->ith;
     const int nth = params->nth;
 
+    // the picks are listed in pick order, as in the grouped path: the order of top_k is unspecified
+    std::vector<int32_t> picks(n_top);
+
     for (int64_t ir = ith; ir < n_rows; ir += nth) {
         const int64_t i1 = ir % ne1;
         const int64_t i2 = (ir / ne1) % ne2;
@@ -12100,12 +12103,16 @@ static void ggml_compute_forward_top_k_rows(
         char * dst_row = (char *) dst->data + i1*dst->nb[1] + i2*dst->nb[2] + i3*dst->nb[3];
 
         const char * top_k_row = (const char *) top_k->data + i1*top_k->nb[1] + i2*top_k->nb[2] + i3*top_k->nb[3];
+        for (int64_t k = 0; k < n_top; ++k) {
+            picks[k] = *(const int32_t *) (top_k_row + k*top_k->nb[0]);
+        }
+        std::sort(picks.begin(), picks.end());
         const char * extra_row = extra ? (const char *) extra->data + i1*extra->nb[1] + i2*extra->nb[2] + i3*extra->nb[3] : nullptr;
 
         for (int64_t e = 0; e < n_res; ++e) {
             int32_t c = -1;
             if (e < n_top*n_blk) {
-                const int32_t p = *(const int32_t *) (top_k_row + (e / n_blk)*top_k->nb[0]);
+                const int32_t p = picks[e / n_blk];
                 bool live = p >= 0 && p < n_pick;
                 if (live && score) {
                     const float s = *(const float *) ((const char *) score->data

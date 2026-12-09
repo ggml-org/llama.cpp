@@ -141,6 +141,8 @@ void ggml_cuda_op_top_k_mask(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
 }
 
 // one thread per list entry, blockIdx.x is the row: the cell of a live pick or an extra cell, else -1
+// the picks are listed in pick order, as in the grouped kernel: the order of top_k is unspecified and the list order
+// is the order of the attention sums
 template <typename T>
 static __global__ void top_k_rows_kernel(
         const int32_t * top_k, const float * score, const int32_t * blocks, const int32_t * extra, T * dst,
@@ -163,11 +165,25 @@ static __global__ void top_k_rows_kernel(
 
     ggml_cuda_pdl_sync();
 
+    // the picks of the row, to rank each pick among them
+    extern __shared__ int32_t picks[];
+    for (int64_t j = threadIdx.x; j < n_top; j += blockDim.x) {
+        picks[j] = top_k_row[j*sk0];
+    }
+    __syncthreads();
+
     const int64_t e = int64_t(blockIdx.y)*blockDim.x + threadIdx.x;
     if (e < n_res) {
         int32_t c = -1;
+        int64_t d = e;
         if (e < n_top*n_blk) {
-            const int32_t p = top_k_row[(e / n_blk)*sk0];
+            const int64_t k = e / n_blk;
+            const int32_t p = picks[k];
+            int64_t r = 0;
+            for (int64_t j = 0; j < n_top; ++j) {
+                r += picks[j] < p || (picks[j] == p && j < k);
+            }
+            d = r*n_blk + e % n_blk;
             bool live = p >= 0 && p < n_pick;
             if (live && score) {
                 live = score[p*ss0 + i1*ss1 + i2*ss2 + i3*ss3] > -INFINITY;
@@ -183,9 +199,9 @@ static __global__ void top_k_rows_kernel(
         }
 
         if constexpr (std::is_same_v<T, int32_t>) {
-            dst_row[e] = c;
+            dst_row[d] = c;
         } else {
-            dst_row[e] = ggml_cuda_cast<T>(c >= 0 ? 0.0f : -INFINITY);
+            dst_row[d] = ggml_cuda_cast<T>(c >= 0 ? 0.0f : -INFINITY);
         }
     }
 }
@@ -361,7 +377,8 @@ static void top_k_rows_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
     GGML_ASSERT((n_res + block_size - 1)/block_size <= 65535);
     const dim3 block_dims(block_size, 1, 1);
     const dim3 grid_dims(ggml_nrows(dst), (n_res + block_size - 1)/block_size, 1);
-    const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(grid_dims, block_dims, 0, ctx.stream());
+    const size_t smem = top_k->ne[0]*sizeof(int32_t);
+    const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(grid_dims, block_dims, smem, ctx.stream());
 
     ggml_cuda_kernel_launch(top_k_rows_kernel<T>, launch_params,
             (const int32_t *) top_k->data,
