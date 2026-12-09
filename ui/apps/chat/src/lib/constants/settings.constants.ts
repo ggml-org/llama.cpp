@@ -109,7 +109,7 @@ export const SETTINGS_REGISTRY: SettingsSectionEntry[] = [
 			},
 			{
 				defaultValue: false,
-				help: 'Adds Models to the sidebar and "Manage models" to the model selector, to see, load and configure the models on the server.',
+				help: 'Adds Models to the sidebar, to load and configure models.',
 				key: SETTINGS_KEYS.SHOW_MODELS_MANAGER,
 				label: 'Enable Models Manager',
 				type: SettingsFieldType.CHECKBOX
@@ -123,10 +123,10 @@ export const SETTINGS_REGISTRY: SettingsSectionEntry[] = [
 			},
 			{
 				defaultValue: '',
-				help: 'The starting message that defines how model should behave.',
+				help: 'Tells the model how to respond.',
 				isEssential: true,
 				key: SETTINGS_KEYS.SYSTEM_MESSAGE,
-				label: 'System Message',
+				label: 'System message',
 				placeholder:
 					'You are a helpful assistant. Answer briefly and ask when something is unclear.',
 				type: SettingsFieldType.TEXTAREA
@@ -148,7 +148,7 @@ export const SETTINGS_REGISTRY: SettingsSectionEntry[] = [
 			},
 			{
 				defaultValue: true,
-				help: 'Use Enter to send messages, and Shift + Enter or Ctrl/Cmd + Enter for new lines. When disabled, and always on a touch screen, Enter adds a line and Ctrl/Cmd + Enter sends.',
+				help: 'When off, Enter adds a new line and Ctrl/Cmd + Enter sends.',
 				isEssential: true,
 				key: SETTINGS_KEYS.SEND_ON_ENTER,
 				label: 'Send message on Enter',
@@ -256,7 +256,7 @@ export const SETTINGS_REGISTRY: SettingsSectionEntry[] = [
 			},
 			{
 				defaultValue: false,
-				help: 'List the advanced settings — Writing, Messages, Models, Sampling & Penalties, Agent, Voice and Developer — beside the main sections in the menu.',
+				help: '',
 				isEssential: true,
 				key: SETTINGS_KEYS.SHOW_ADVANCED_SETTINGS,
 				label: 'Show advanced settings',
@@ -341,7 +341,7 @@ export const SETTINGS_REGISTRY: SettingsSectionEntry[] = [
 			},
 			{
 				defaultValue: false,
-				help: 'Show open chats as browser-style tabs above the conversation, one per open chat. When disabled, only one chat is shown at a time.',
+				help: 'Show open chats as tabs above the conversation.',
 				isEssential: true,
 				key: SETTINGS_KEYS.CONVERSATION_TABS,
 				label: 'Conversation tabs',

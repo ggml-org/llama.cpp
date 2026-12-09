@@ -31,23 +31,20 @@
 		     and the fade have something to happen against -->
 	<Dialog.Content
 		class="md:h-[calc(100vh-4rem)]! md:max-h-240! md:w-[calc(100vw-4rem)]! transition-[max-width] duration-300 ease-out {showMenu
-			? 'md:max-w-6xl!'
-			: 'md:max-w-180!'} flex flex-col p-0 md:p-6 gap-0"
+			? 'md:max-w-236!'
+			: 'md:max-w-176!'} flex flex-col overflow-hidden p-0 gap-0"
 		onOpenAutoFocus={(event) => {
 			// a phone keeps its keyboard down; a setting picked in the search takes the focus itself
 			if (deviceStore.isMobile || initialKey) event.preventDefault();
 		}}
 	>
-		<!-- the header keeps the close at the top right, pinned as always; with General alone the
-		     title is not here but at the top of the scrolling content, so it travels with it -->
-		<Dialog.Header class="md:p-0 p-4" showCloseButton={false}>
-			{#if showMenu}
-				<Dialog.Title>{TITLE}</Dialog.Title>
-			{/if}
+		<!-- the title and the close stay put, the body scrolls on its own below them -->
+		<Dialog.Header class="shrink-0 border-b border-border/50 p-4 md:py-3" showCloseButton={false}>
+			<Dialog.Title class="text-label leading-5 font-medium">{TITLE}</Dialog.Title>
 
-			<!-- the body is flush with the dialog, so the corner close needs its own inset -->
+			<!-- the header is flush with the dialog, so the corner close needs its own inset -->
 			<Dialog.Close
-				class="absolute top-0 right-0 rounded-xs opacity-70 ring-offset-background transition-opacity hover:opacity-100 focus:ring-2 focus:ring-ring focus:ring-offset-2 focus:outline-hidden max-md:top-1 max-md:right-1 {PANEL_CLOSE_MOBILE_CLASS}"
+				class="absolute top-3.5 right-4 rounded-xs opacity-70 ring-offset-background transition-opacity hover:opacity-100 focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus:outline-hidden max-md:top-1 max-md:right-1 {PANEL_CLOSE_MOBILE_CLASS}"
 			>
 				<X class="size-4" />
 
@@ -55,15 +52,13 @@
 			</Dialog.Close>
 		</Dialog.Header>
 
-		<SettingsChat
-			{initialKey}
-			{initialSection}
-			onMenuVisibilityChange={(shown) => (showMenu = shown)}
-			onSectionChange={() => {}}
-		>
-			{#snippet title()}
-				<Dialog.Title>{TITLE}</Dialog.Title>
-			{/snippet}
-		</SettingsChat>
+		<div class="min-h-0 flex-1 overflow-y-auto md:px-4">
+			<SettingsChat
+				{initialKey}
+				{initialSection}
+				onMenuVisibilityChange={(shown) => (showMenu = shown)}
+				onSectionChange={() => {}}
+			/>
+		</div>
 	</Dialog.Content>
 </Dialog.Root>

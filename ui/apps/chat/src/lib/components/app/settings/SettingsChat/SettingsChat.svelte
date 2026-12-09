@@ -27,7 +27,6 @@
 		SETTINGS_MODELS_MANAGER_FIELDS,
 		SETTINGS_SEARCH_TEXT,
 		SETTINGS_SECTION_SLUGS,
-		SETTINGS_SECTION_TITLES,
 		SETTINGS_SHEET_TEXT,
 		settingsAdvancedSections
 	} from '#lib/constants/index.ts';
@@ -38,14 +37,9 @@
 	import { settingsReverts } from '#lib/stores/settings-reverts.svelte.ts';
 	import type { SettingsSection, SettingsSectionTitle } from '#lib/types/index.ts';
 	import { isSettingShownOn, revealSetting } from '#lib/utils/index.ts';
-	import { type Snippet, tick, untrack } from 'svelte';
+	import { tick, untrack } from 'svelte';
 	import { fade } from 'svelte/transition';
 	import { toast } from 'svelte-sonner';
-
-	const TEXT = {
-		FEATURES: 'Features',
-		SYSTEM_MESSAGE: 'System message'
-	} as const;
 
 	const FADE_MS = 150;
 
@@ -58,8 +52,6 @@
 		/** Reports whether the section menu is on offer, so the dialog sizes itself around it. */
 		onMenuVisibilityChange?: (shown: boolean) => void;
 		onSectionChange?: (section: SettingsSectionTitle) => void;
-		/** The title over the content while the menu is hidden, e.g. the dialog's own. */
-		title?: Snippet;
 	}
 
 	let {
@@ -67,8 +59,7 @@
 		initialSection,
 		mobileHeaderClass,
 		onMenuVisibilityChange,
-		onSectionChange,
-		title
+		onSectionChange
 	}: Props = $props();
 
 	let contentEl = $state<HTMLDivElement>();
@@ -193,6 +184,17 @@
 		return SETTINGS_CHAT_SECTIONS.filter((section) => section.slug === slug);
 	}
 
+	// General is one plain list, and a heading that repeats its section's name says nothing
+	function groupHeading(
+		group: SettingsFieldGroup,
+		section: { slug: string; title: string }
+	): string | undefined {
+		const isPlain =
+			section.slug === SETTINGS_SECTION_SLUGS.GENERAL || group.title === section.title;
+
+		return isPlain ? undefined : group.title;
+	}
+
 	function hasFields(group: SettingsFieldGroup): boolean {
 		return group.fields.length > 0;
 	}
@@ -300,17 +302,18 @@
 		<!-- the menu column's space travels with the dialog's width, in step with it, so the
 		     settings column - one measure in both modes - never reflows between them; the menu
 		     itself fades in a beat later and leaves quickly, and stays out of the tab order
-		     while gone. overflow-clip, not overflow-hidden: the menu keeps its sticky place -->
+		     while gone. overflow-clip, not overflow-hidden: the menu keeps its sticky place. The
+		     4px on the left leave room for the search field's focus ring, which it would cut -->
 		<div
-			class="hidden shrink-0 overflow-clip transition-[width] duration-300 ease-out md:block {showMenu
-				? 'w-68'
+			class="-ml-1 hidden shrink-0 overflow-clip pl-1 transition-[width] duration-300 ease-out md:block {showMenu
+				? 'w-61'
 				: 'w-0'}"
 		>
 			<!-- the menu's column and the gap it keeps: the wrapper's width travels, the menu
-			     fades inside it, and the wrapper carries no padding of its own so its closed
-			     width is truly nil -->
+			     fades inside it, and the wrapper's padding and negative margin cancel out, so
+			     closed it takes no space -->
 			<div
-				class="h-full w-68 pr-4 transition-[opacity,visibility] duration-150 ease-out {showMenu
+				class="h-full w-56 border-r border-border/50 pr-4 transition-[opacity,visibility] duration-150 ease-out {showMenu
 					? 'delay-150 opacity-100 duration-200'
 					: 'invisible opacity-0'}"
 			>
@@ -342,28 +345,15 @@
 		{/if}
 
 		<!-- the column keeps the header's left edge and one measure in both modes, so its width
-		     and height hold still while the dialog travels between them: the dialog narrows to
-		     the measure when the menu is off, and centres it beside the menu when the menu is
-		     on -->
+		     and height hold still while the dialog travels between them: the dialog is as wide as
+		     the measure when the menu is off, and as the menu and the measure when it is on -->
 		<div bind:this={contentEl} class="mx-auto w-full min-w-0 max-w-2xl flex-1 px-4 md:px-0">
-			<!-- with General alone the dialog's header carries only the close, so its title lives
-			     here and scrolls along with the content -->
-			{#if !showMenu}
-				{@render title?.()}
-			{/if}
-
-			<div class="space-y-6 pt-6 md:pt-8">
+			<div class="py-4">
 				{#if form.isSearching}
 					{@render searchResultsContent()}
 				{:else}
 					{@render sectionContent()}
 				{/if}
-
-				<div class="mt-8 border-t border-border/30 pt-6 pb-6">
-					<p class="text-caption text-muted-foreground">
-						Settings are saved in browser's localStorage
-					</p>
-				</div>
 			</div>
 		</div>
 	</div>
@@ -378,7 +368,7 @@
 {/snippet}
 
 {#snippet searchResultsContent()}
-	<div class="min-w-0 space-y-12">
+	<div class="min-w-0 space-y-8">
 		{#each form.searchResults as section (section.slug)}
 			<div class="space-y-4">
 				<!-- the section's name leads to the section itself -->
@@ -395,7 +385,7 @@
 				</button>
 
 				{#each section.groups as group (group.title)}
-					<SettingsGroup sub title={group.title}>
+					<SettingsGroup title={groupHeading(group, section)}>
 						{@render foundFields(group.fields, section.slug)}
 					</SettingsGroup>
 				{/each}
@@ -436,53 +426,39 @@
 	/>
 {/snippet}
 
-{#snippet features()}
-	<SettingsChatEssentials
-		fields={featureFields}
-		{localConfig}
-		onConfigChange={handleConfigChange}
-	/>
-{/snippet}
-
 {#snippet sectionContent()}
 	{#if activeSection}
-		<div class="min-w-0 space-y-12">
+		<!-- General is one plain list, the other sections have groups -->
+		<div
+			class={[
+				'min-w-0',
+				activeSection.slug === SETTINGS_SECTION_SLUGS.GENERAL ? 'space-y-5' : 'space-y-8'
+			]}
+		>
 			{#if activeSection.slug === SETTINGS_SECTION_SLUGS.GENERAL}
-				<SettingsGroup sub title={SETTINGS_SECTION_TITLES.DISPLAY}>
-					{@render essentials(displayFields)}
+				{@render essentials(displayFields)}
 
-					{#if form.apiKeyRequired}
-						<SettingsChatFields
-							fields={SETTINGS_API_KEY_FIELDS}
-							{localConfig}
-							onConfigChange={handleConfigChange}
-						/>
-					{/if}
-				</SettingsGroup>
-
-				{#if featureFields.length > 0}
-					<SettingsGroup sub title={TEXT.FEATURES}>
-						{@render features()}
-					</SettingsGroup>
+				{#if form.apiKeyRequired}
+					<SettingsChatFields
+						fields={SETTINGS_API_KEY_FIELDS}
+						{localConfig}
+						onConfigChange={handleConfigChange}
+					/>
 				{/if}
 
-				{#if textFields.length > 0}
-					<SettingsGroup sub title={TEXT.SYSTEM_MESSAGE}>
-						{@render essentials(textFields)}
-					</SettingsGroup>
-				{/if}
+				{@render essentials([...featureFields, ...textFields])}
 
 				<SettingsHuggingFaceAccount />
 
-				<!-- the data the user owns, as a major block of its own within General -->
-				<SettingsGroup title={SETTINGS_SECTION_TITLES.IMPORT_EXPORT}>
-					<SettingsChatImportExportTab parts={['export', 'import']} />
-				</SettingsGroup>
+				<SettingsChatImportExportTab parts={['export', 'import']} />
 
-				<!-- the switch that brings the rest of the settings goes last, at the very bottom -->
-				{@render essentials(SETTINGS_ADVANCED_SWITCH_FIELDS)}
+				<!-- the switch that brings the rest of the settings goes last, at the very bottom, under
+				     a line so it does not read as part of the list -->
+				<div class="border-t border-border/30 pt-5">
+					{@render essentials(SETTINGS_ADVANCED_SWITCH_FIELDS)}
+				</div>
 			{:else}
-				{@render groups(activeGroups, activeSection.slug)}
+				{@render groups(activeGroups, activeSection)}
 
 				{#if activeSection.slug === SETTINGS_SECTION_SLUGS.DEVELOPER}
 					<!-- the action that cannot be undone waits behind the advanced switch -->
@@ -500,10 +476,10 @@
 	{/if}
 {/snippet}
 
-{#snippet groups(entries: SettingsFieldGroup[], slug: string)}
+{#snippet groups(entries: SettingsFieldGroup[], section: { slug: string; title: string })}
 	{#each entries as group (group.title)}
-		<SettingsGroup sub title={group.title}>
-			{#if slug === SETTINGS_SECTION_SLUGS.VOICE}
+		<SettingsGroup title={groupHeading(group, section)}>
+			{#if section.slug === SETTINGS_SECTION_SLUGS.VOICE}
 				<SettingsChatVoiceTab
 					fields={group.fields}
 					{localConfig}

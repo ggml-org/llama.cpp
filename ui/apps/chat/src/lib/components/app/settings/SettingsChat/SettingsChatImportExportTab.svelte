@@ -40,8 +40,6 @@
 		DELETE_ALL_TITLE: 'Delete All',
 		EXPORT: 'Export',
 		IMPORT: 'Import',
-		IMPORT_NOTE:
-			'Bring in one or more conversations, your settings, or both at once. You see what each file holds before anything changes; conversations already in your library are left as they are.',
 		IMPORT_NOTE_SHORT:
 			'Conversations, your settings or both, from a .jsonl, a .zip or a .json. You see what each file holds before anything changes.',
 		INCLUDE_SENSITIVE: 'Include API keys and MCP server headers',
@@ -253,20 +251,21 @@
 		{/if}
 	</div>
 {:else}
-	<div in:fade={{ duration: FADE_MS }} class="space-y-10">
+	<div in:fade={{ duration: FADE_MS }} class="space-y-5">
 		{#if parts.includes('import')}
-			<SettingsGroup sub title={TEXT.IMPORT}>
-				<p class="text-body-sm text-muted-foreground">
-					{TEXT.IMPORT_NOTE}
-				</p>
+			<div class="grid gap-2">
+				<h4 class="text-label">{TEXT.IMPORT}</h4>
 
 				<SettingsChatImportDropZone />
-			</SettingsGroup>
+			</div>
 		{/if}
 
 		{#if parts.includes('export')}
-			<SettingsGroup sub title={TEXT.EXPORT}>
-				<!-- three tiles in a row, a radio group under the hood: the radio is its tile's corner mark -->
+			<div class="grid gap-3">
+				<h4 class="text-label">{TEXT.EXPORT}</h4>
+
+				<!-- three tiles in a row, a radio group under the hood: the radios are there for the
+				     keyboard and screen readers, the outline shows which tile is selected -->
 				<RadioGroup.Root
 					class="grid grid-cols-1 gap-3 sm:grid-cols-3"
 					onValueChange={(value) => (exportScope = value as DataExportScope)}
@@ -277,18 +276,16 @@
 
 						<Label
 							class={[
-								'flex cursor-pointer flex-col items-start gap-1 rounded-lg border p-3 transition-colors',
+								'relative flex cursor-pointer flex-col items-start gap-1 rounded-lg border p-3 transition-colors has-focus-visible:ring-3 has-focus-visible:ring-ring/50',
 								exportScope === option.value
 									? 'border-(--action-primary) bg-accent'
 									: 'border-border hover:bg-muted/50'
 							]}
 							for={id}
 						>
-							<span class="flex w-full items-center justify-between gap-2">
-								<span class="text-label">{option.label}</span>
+							<RadioGroup.Item class="absolute opacity-0" {id} value={option.value} />
 
-								<RadioGroup.Item {id} value={option.value} />
-							</span>
+							<span class="text-label">{option.label}</span>
 
 							<span class="text-caption font-normal text-muted-foreground"
 								>{option.description}</span
@@ -318,15 +315,15 @@
 				{/if}
 
 				<Button class="justify-self-start" onclick={handleExport} variant="outline">
-					<Download class="mr-2 {ICON_CLASS_DEFAULT}" />
+					<Download class={ICON_CLASS_DEFAULT} />
 
 					{TEXT.EXPORT}
 				</Button>
-			</SettingsGroup>
+			</div>
 		{/if}
 
 		{#if parts.includes('delete')}
-			<SettingsGroup destructive sub title={TEXT.DELETE}>
+			<SettingsGroup destructive title={TEXT.DELETE}>
 				<SettingsChatImportExportSection
 					IconComponent={Trash2}
 					buttonClass="justify-start justify-self-start md:w-auto"
