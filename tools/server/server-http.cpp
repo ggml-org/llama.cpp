@@ -79,22 +79,6 @@ static std::string ascii_lower(std::string s) {
     return s;
 }
 
-// true if the text is a dotted IPv4 address in 127.0.0.0/8
-static bool ipv4_is_loopback(const std::string & s) {
-    unsigned a, b, c, d;
-    char tail;
-    return std::sscanf(s.c_str(), "%u.%u.%u.%u%c", &a, &b, &c, &d, &tail) == 4 && a == 127 && b < 256 && c < 256 && d < 256;
-}
-
-// true if the address is loopback: 127.0.0.0/8, ::1 or an IPv4 mapped 127.0.0.0/8
-static bool addr_is_loopback(const std::string & addr) {
-    static const std::string mapped = "::ffff:";
-    if (addr.compare(0, mapped.size(), mapped) == 0) {
-        return ipv4_is_loopback(addr.substr(mapped.size()));
-    }
-    return addr == "::1" || ipv4_is_loopback(addr);
-}
-
 // the name of a Host header value, lowercase, without port and IPv6 brackets
 static std::string host_name(const std::string & host) {
     if (!host.empty() && host[0] == '[') {
@@ -107,13 +91,13 @@ static std::string host_name(const std::string & host) {
 // DNS rebinding guard: a page whose own name resolves to 127.0.0.1 reaches a loopback
 // connection with that name in Host, so Host names loopback or the host of an allowed origin
 static bool request_host_is_allowed(const std::string & cors_origins, const httplib::Request & req) {
-    if (!addr_is_loopback(req.local_addr)) {
+    if (!server_addr_is_loopback(req.local_addr)) {
         return true;
     }
     const std::string host = req.get_header_value("Host");
     const std::string name = host_name(host);
     // the unspecified addresses only reach this machine, e.g. curl http://0.0.0.0:8080
-    if (name == "localhost" || name == "0.0.0.0" || name == "::" || addr_is_loopback(name)) {
+    if (name == "localhost" || name == "0.0.0.0" || name == "::" || server_addr_is_loopback(name)) {
         return true;
     }
     if (cors_origins == "localhost") {
