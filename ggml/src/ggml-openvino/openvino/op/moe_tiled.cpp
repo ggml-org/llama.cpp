@@ -3,7 +3,6 @@
 #include "../utils.h"
 #include "ggml-openvino/ggml-openvino-extra.h"
 
-#include <algorithm>
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -145,18 +144,15 @@ private:
         return ov::op::v0::Constant::create(ov::element::i64, ov::Shape{values.size()}, values);
     }
 
-    // The one axis of length E, -1 if there is none or more than one
+    // The expert axis is the outermost axis whose length is not 1; -1 if its length is not E. An inner axis can also
+    // have length E (the group axis of group-128 weights of 128 experts).
     int64_t expert_axis(const ov::Shape & shape) const {
-        int64_t axis = -1;
         for (size_t i = 0; i < shape.size(); ++i) {
-            if (static_cast<int64_t>(shape[i]) == n_expert) {
-                if (axis >= 0) {
-                    return -1;
-                }
-                axis = static_cast<int64_t>(i);
+            if (shape[i] != 1) {
+                return static_cast<int64_t>(shape[i]) == n_expert ? static_cast<int64_t>(i) : -1;
             }
         }
-        return axis;
+        return -1;
     }
 
     static size_t leading(const ov::Shape & shape, int64_t axis) {
@@ -164,14 +160,12 @@ private:
     }
 
     std::optional<routed_weight> gather_constant(const ov::Output<ov::Node> & value, const ov::Shape & shape) {
-        const bool has_experts =
-            std::any_of(shape.begin(), shape.end(), [&](size_t d) { return static_cast<int64_t>(d) == n_expert; });
-        if (!has_experts) {
+        const int64_t axis = expert_axis(shape);
+        if (axis < 0) {
             return routed_weight{value, -1};  // e.g. a scalar zero point, broadcast to all experts
         }
-        const int64_t axis = expert_axis(shape);
         const int64_t rank = static_cast<int64_t>(shape.size());
-        if (axis < 0 || axis == rank - 1 || leading(shape, axis) != 1) {
+        if (axis == rank - 1) {
             return std::nullopt;
         }
         const int64_t last = static_cast<int64_t>(shape.back());
@@ -272,8 +266,7 @@ OutputVector translate_moe_tiled(const NodeContext & context) {
     // device-routed, single-token decode: gather the weights of the top-k experts, compute only those:
     //   x -> Tile [K, 1] -> MatMul(Gather(gate)) -> Swish, MatMul(Gather(up)) -> Multiply -> MatMul(Gather(down))
     //   -> Multiply(top-k scores) -> ReduceSum(axis 0)
-    if (ggml_openvino_npu_moe_device_routed_enabled() && context.is_static() && !context.is_prefill() &&
-        x_2d.get_partial_shape()[0] == 1) {
+    if (ggml_openvino_npu_moe_device_routed_enabled() && context.is_static() && !context.is_prefill()) {
         auto [topk, scores] = routed(probs_2d);
         auto ids = std::make_shared<ov::op::v1::Reshape>(topk->output(1), const_i32({n_used}), false);
         routed_weight_gather selector(n_expert, n_used, ids);

@@ -2224,7 +2224,7 @@ static void build_static_model(const static_build_args & a,
             compiled_model = core.compile_model(model, device, compile_config);
         } catch (const std::exception & e) {
             if (std::string(tag) != "decode" || !ggml_openvino_npu_moe_device_routed_enabled() ||
-                !decoder->has_moe_block() || compile_config.count("NPUW_ONLINE_KEEP_BLOCK_SIZE") == 0) {
+                !decoder->has_moe_block()) {
                 throw;
             }
             throw moe_device_routed_error("the NPU compile", e.what());
@@ -3323,6 +3323,11 @@ enum ggml_status ov_graph_compute(ggml_cgraph * cgraph, ggml_backend_t backend) 
         return GGML_STATUS_FAILED;
     } catch (const std::exception & e) {
         GGML_LOG_ERROR("GGML OpenVINO backend std::exception: %s\n", e.what());
+        // moe_device_routed_error rewraps a plugin error as a std::runtime_error
+        const std::string overrides = ggml_openvino_config_overrides_in_use();
+        if (!overrides.empty()) {
+            GGML_LOG_ERROR("GGML OpenVINO backend: plugin properties from the environment: %s\n", overrides.c_str());
+        }
         if (ggml_openvino_getenv_int("GGML_OPENVINO_PROFILING")) {
             fprintf(stderr, "GGML OpenVINO profiling: std::exception: %s\n", e.what());
         }
