@@ -2548,7 +2548,13 @@ static void ggml_cuda_plan_rms_norm_scratch(ggml_cgraph * cgraph, int i, int dev
 
     const bool write_f32 = shared || consumer != i + 2 || ggml_cuda_has_raw_view(view_sources, mul) ||
         !ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL, dst->op }, { consumer });
-    ggml_tensor * scratch = params->add_scratch(params->user_data, nbytes, norm, dst);
+    // The shared-expert kernel produces both GLU outputs while it reads the scratch.
+    ggml_tensor * lifetime_end = dst;
+    if (shared && dst->op == GGML_OP_MUL_MAT && consumer >= i + 6 &&
+            ggml_cuda_match_shared_expert(cgraph, consumer - 4, consumer - 1)) {
+        lifetime_end = cgraph->nodes[consumer + 1];
+    }
+    ggml_tensor * scratch = params->add_scratch(params->user_data, nbytes, norm, lifetime_end);
     scratch->extra = dst;
     ggml_set_op_params_i32(scratch, 0, static_cast<int>(path));
     ggml_set_op_params_i32(scratch, 1, (write_f32 ? GGML_CUDA_RMS_NORM_WRITE_F32 : 0) |
@@ -3714,9 +3720,11 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                                     ggml_cuda_scratch_mat_path(node, cuda_ctx->device) == ggml_cuda_mul_mat_path::mmvq;
                             });
                         // Preserve the existing producer fusions when a shared reader starts one.
-                        if (packed == pending_rms_scratch.end() ||
-                                (ggml_get_op_params_i32(*packed, 1) & GGML_CUDA_RMS_NORM_SHARED) != 0) {
-                            nodes_to_skip = ggml_cuda_try_fuse_swiglu_mmq(cuda_ctx, cgraph, i) ? 1 : ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
+                        const bool has_shared_pack = packed != pending_rms_scratch.end() &&
+                            (ggml_get_op_params_i32(*packed, 1) & GGML_CUDA_RMS_NORM_SHARED) != 0;
+                        if (packed == pending_rms_scratch.end() || has_shared_pack) {
+                            nodes_to_skip = ggml_cuda_try_fuse_swiglu_mmq(cuda_ctx, cgraph, i) ? 1 :
+                                ggml_cuda_try_fuse(cuda_ctx, cgraph, i, has_shared_pack ? *packed : nullptr);
                         }
                         if (packed != pending_rms_scratch.end() && nodes_to_skip == 0) {
                             GGML_ASSERT(ggml_cuda_compute_forward(*cuda_ctx, node, *packed));

@@ -1537,8 +1537,7 @@ static void mul_mat_vec_q_switch_type(
     }
 }
 
-size_t ggml_cuda_mmvq_rms_norm_scratch_size(const ggml_tensor * dst) {
-    const ggml_tensor * src1 = dst->src[1];
+static size_t ggml_cuda_mmvq_rms_norm_scratch_size_for_input(const ggml_tensor * src1) {
     if (src1->type != GGML_TYPE_F32 || src1->ne[0] <= 0 ||
             src1->ne[0] > std::numeric_limits<int>::max() - MATRIX_ROW_PADDING) {
         return 0;
@@ -1557,6 +1556,10 @@ size_t ggml_cuda_mmvq_rms_norm_scratch_size(const ggml_tensor * dst) {
         size *= src1->ne[i];
     }
     return size;
+}
+
+size_t ggml_cuda_mmvq_rms_norm_scratch_size(const ggml_tensor * dst) {
+    return ggml_cuda_mmvq_rms_norm_scratch_size_for_input(dst->src[1]);
 }
 
 void ggml_cuda_mul_mat_vec_q(
@@ -1658,10 +1661,12 @@ void ggml_cuda_mul_mat_vec_q(
     ggml_cuda_pool_alloc<char> src1_q8_1(ctx.pool());
     const char * src1_packed;
     if (rms_scratch) {
-        GGML_ASSERT(dst->src[1] == src1 && rms_scratch->data);
-        GGML_ASSERT(!fusion || (fusion->x_scale && !fusion->gate && !fusion->x_bias &&
-            !fusion->gate_bias && !fusion->gate_scale && !fusion->shared_up));
-        const size_t scratch_size = ggml_cuda_mmvq_rms_norm_scratch_size(dst);
+        const bool shared_expert = fusion && fusion->shared_up;
+        GGML_ASSERT(rms_scratch->data);
+        GGML_ASSERT(shared_expert ? ids && ggml_nrows(src1) == 1 : dst->src[1] == src1);
+        GGML_ASSERT(!fusion || shared_expert || (fusion->x_scale && !fusion->gate && !fusion->x_bias &&
+            !fusion->gate_bias && !fusion->gate_scale));
+        const size_t scratch_size = ggml_cuda_mmvq_rms_norm_scratch_size_for_input(src1);
         GGML_ASSERT(scratch_size > 0 && ggml_nbytes(rms_scratch) >= scratch_size);
         src1_packed = static_cast<const char *>(rms_scratch->data);
     } else {
