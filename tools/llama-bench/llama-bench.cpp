@@ -493,35 +493,6 @@ static void print_usage(int /* argc */, char ** argv) {
         "'first-last' or 'first-last+step' or 'first-last*mult'.\n");
 }
 
-static ggml_type ggml_type_from_name(const std::string & s) {
-    if (s == "f16") {
-        return GGML_TYPE_F16;
-    }
-    if (s == "bf16") {
-        return GGML_TYPE_BF16;
-    }
-    if (s == "q8_0") {
-        return GGML_TYPE_Q8_0;
-    }
-    if (s == "q4_0") {
-        return GGML_TYPE_Q4_0;
-    }
-    if (s == "q4_1") {
-        return GGML_TYPE_Q4_1;
-    }
-    if (s == "q5_0") {
-        return GGML_TYPE_Q5_0;
-    }
-    if (s == "q5_1") {
-        return GGML_TYPE_Q5_1;
-    }
-    if (s == "iq4_nl") {
-        return GGML_TYPE_IQ4_NL;
-    }
-
-    return GGML_TYPE_COUNT;
-}
-
 static cmd_params parse_cmd_params(int argc, char ** argv) {
     cmd_params        params;
     std::string       arg;
@@ -641,7 +612,7 @@ static cmd_params parse_cmd_params(int argc, char ** argv) {
 
                 std::vector<ggml_type> types;
                 for (const auto & t : p) {
-                    ggml_type gt = ggml_type_from_name(t);
+                    ggml_type gt = common_parse_kv_cache_type(t);
                     if (gt == GGML_TYPE_COUNT) {
                         invalid_param = true;
                         break;
@@ -661,7 +632,7 @@ static cmd_params parse_cmd_params(int argc, char ** argv) {
 
                 std::vector<ggml_type> types;
                 for (const auto & t : p) {
-                    ggml_type gt = ggml_type_from_name(t);
+                    ggml_type gt = common_parse_kv_cache_type(t);
                     if (gt == GGML_TYPE_COUNT) {
                         invalid_param = true;
                         break;
@@ -2352,7 +2323,7 @@ int llama_bench(int argc, char ** argv) {
             uint32_t n_ctx_needed = std::max<uint32_t>(inst.n_prompt + inst.n_gen + inst.n_depth, inst.fit_min_ctx);
             cparams.n_ctx = std::max(cparams.n_ctx, n_ctx_needed);
 
-            common_fit_params(inst.model.c_str(), &mparams, &cparams,
+            common_fit_params({ inst.model }, &mparams, &cparams,
                 fit_tensor_split.data(),
                 fit_overrides.data(),
                 margins.data(),
@@ -2376,6 +2347,18 @@ int llama_bench(int argc, char ** argv) {
         }
 
         llama_context * ctx = llama_init_from_model(lmodel, cparams);
+
+        // a model without memory reads a prompt in one ubatch
+        const int n_tokens_max = std::max(inst.n_prompt, inst.n_depth);
+        const bool resize = ctx != NULL && !llama_get_memory(ctx) && (int) llama_n_ubatch(ctx) < n_tokens_max;
+        if (resize) {
+            fprintf(stderr, "%s: the model has no memory, setting n_batch = n_ubatch = %d\n", __func__, n_tokens_max);
+            llama_free(ctx);
+            cparams.n_batch  = n_tokens_max;
+            cparams.n_ubatch = n_tokens_max;
+            ctx = llama_init_from_model(lmodel, cparams);
+        }
+
         if (ctx == NULL) {
             fprintf(stderr, "%s: error: failed to create context with model '%s'\n", __func__, inst.model.c_str());
             llama_model_free(lmodel);
@@ -2383,6 +2366,10 @@ int llama_bench(int argc, char ** argv) {
         }
 
         test t(inst, lmodel, ctx);
+        if (resize) {
+            t.n_batch  = n_tokens_max;
+            t.n_ubatch = n_tokens_max;
+        }
 
         llama_memory_clear(llama_get_memory(ctx), false);
 

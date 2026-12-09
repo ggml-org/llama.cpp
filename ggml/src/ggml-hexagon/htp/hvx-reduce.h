@@ -8,6 +8,7 @@
 
 #include "hex-utils.h"
 #include "hvx-base.h"
+#include "hvx-repl.h"
 #include "hvx-types.h"
 
 static inline HVX_Vector hvx_vec_reduce_sum_n_i32(HVX_Vector in, unsigned int n) {
@@ -397,6 +398,19 @@ static inline void hvx_argmax_f32(
 
     *out_val = best_val;
     *out_idx = best_idx;
+}
+
+// Reduce abs-max independently across low 32 and high 32 F16 lanes
+static inline HVX_Vector hvx_vec_reduce_abs_max_half_f16(HVX_Vector v) {
+    HVX_Vector m = hvx_vec_abs_f16(v);
+    m = Q6_Vhf_vmax_VhfVhf(m, Q6_V_vror_VR(m, 2));
+    m = Q6_Vhf_vmax_VhfVhf(m, Q6_V_vror_VR(m, 4));
+    m = Q6_Vhf_vmax_VhfVhf(m, Q6_V_vror_VR(m, 8));
+    m = Q6_Vhf_vmax_VhfVhf(m, Q6_V_vror_VR(m, 16));
+    m = Q6_Vhf_vmax_VhfVhf(m, Q6_V_vror_VR(m, 32));
+    HVX_Vector m_lo = hvx_vec_repl_f16(m);
+    HVX_Vector m_hi = hvx_vec_repl_f16(Q6_V_vror_VR(m, 64));
+    return Q6_V_vmux_QVV(Q6_Q_vsetq_R(64), m_lo, m_hi);
 }
 
 #undef hvx_reduce_loop_body
