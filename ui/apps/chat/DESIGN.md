@@ -517,12 +517,12 @@ components:
     backgroundColor: '#363636'
     textColor: '{colors.fg-default-dark}'
   switch-track:
-    backgroundColor: '{colors.surface-muted}'
+    backgroundColor: '{colors.line-control}'
     rounded: '{rounded.full}'
     height: '18px'
     width: '32px'
   switch-track-dark:
-    backgroundColor: '{colors.surface-muted-dark}'
+    backgroundColor: '{colors.line-control-dark}'
   switch-track-on:
     backgroundColor: '{colors.fill-info}'
   switch-track-on-dark:
@@ -1081,7 +1081,7 @@ screens. Status lamps, avatars and the round icon buttons in the chat form are f
   same track for their list, with the active tab raised; a `line` variant
   underlines the active tab instead. The chip or underline slides between tabs in 300ms on a
   plain ease-out, with a stretch of at most 5% along the move that is gone by the time it
-  lands; with reduced motion it jumps instead. The switch is the same track with a raised
+  lands; with reduced motion it jumps instead. The switch is a `line-control` track with a raised
   thumb; switched on, the track takes the info blue (`fill-info`) and the thumb turns white in both
   themes: the one control that shows its state in colour, so on reads apart from off at a glance. The message statistics view switcher
   uses the tabs tokens.
