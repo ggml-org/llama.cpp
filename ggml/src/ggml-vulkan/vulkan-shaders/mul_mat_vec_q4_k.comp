@@ -31,16 +31,10 @@ void compute_outputs(const uint first_row, const uint num_rows) {
     [[unroll]] for (uint row = 0; row < NUM_ROWS; ++row) {
         temp[0][row] = 0.0;
     }
+    const uint q = 8 * iq + 2 * ir;
     for (uint i = lane / 8; i < blocks; i += 4) {
         const uint y = (b_offset + i * QUANT_K + 64 * iq + 8 * ir) / 4;
-        const vec4 a0 = vec4(data_b_v4[y]),      a1 = vec4(data_b_v4[y + 1]);
-        const vec4 b0 = vec4(data_b_v4[y + 8]),  b1 = vec4(data_b_v4[y + 9]);
-        const vec4 c0 = vec4(data_b_v4[y + 32]), c1 = vec4(data_b_v4[y + 33]);
-        const vec4 d0 = vec4(data_b_v4[y + 40]), d1 = vec4(data_b_v4[y + 41]);
-        const vec4 ones = vec4(1.0);
-        const vec4 sum_y = vec4(dot(a0 + a1, ones), dot(b0 + b1, ones), dot(c0 + c1, ones), dot(d0 + d1, ones));
-        const uint q = 8 * iq + 2 * ir;
-
+        // Activations are reloaded per row (they stay in cache), keeping fewer values live than loading them once.
         [[unroll]] for (uint row = 0; row < num_rows; ++row) {
             const uint block_idx = a_offset + (first_row + row) * blocks + i;
             const vec2 dm = vec2(data_a[block_idx].dm);
@@ -52,6 +46,13 @@ void compute_outputs(const uint first_row, const uint num_rows) {
             const vec4 sm1 = vec4(unpack8((((s8 << 12) | s8) & 0x0f0f0f0fu) | ((s04 & 0xc0c0c0c0u) >> 2)));
             const uvec2 q0 = uvec2(data_a_packed32[block_idx].qs[q], data_a_packed32[block_idx].qs[q + 1]);
             const uvec2 q1 = uvec2(data_a_packed32[block_idx].qs[q + 16], data_a_packed32[block_idx].qs[q + 17]);
+
+            const vec4 a0 = vec4(data_b_v4[y]),      a1 = vec4(data_b_v4[y + 1]);
+            const vec4 b0 = vec4(data_b_v4[y + 8]),  b1 = vec4(data_b_v4[y + 9]);
+            const vec4 c0 = vec4(data_b_v4[y + 32]), c1 = vec4(data_b_v4[y + 33]);
+            const vec4 d0 = vec4(data_b_v4[y + 40]), d1 = vec4(data_b_v4[y + 41]);
+            const vec4 ones = vec4(1.0);
+            const vec4 sum_y = vec4(dot(a0 + a1, ones), dot(b0 + b1, ones), dot(c0 + c1, ones), dot(d0 + d1, ones));
             const vec4 dots = vec4(masked_dots(q0, a0, a1, b0, b1), masked_dots(q1, c0, c1, d0, d1));
             temp[0][row] = fma(dm.x, dot(dots, vec4(sm0.xy, sm1.xy)), fma(-dm.y, dot(sum_y, vec4(sm0.zw, sm1.zw)), temp[0][row]));
         }
@@ -174,7 +175,7 @@ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
 
 void main() {
 #ifdef Q4_K_APPLE
-    const uint first_row = NUM_ROWS * (2 * (gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.z) + gl_SubgroupID);
+    const uint first_row = NUM_ROWS * ((BLOCK_SIZE / 32) * (gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.z) + gl_SubgroupID);
 #else
     const uint first_row = NUM_ROWS * (gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.z);
 #endif

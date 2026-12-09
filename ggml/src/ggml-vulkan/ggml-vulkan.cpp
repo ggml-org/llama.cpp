@@ -3567,10 +3567,10 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     static constexpr uint32_t mul_mat_vec_num_bindings = 5;
     static constexpr uint32_t mul_mat_vec_id_num_bindings = 6;
 
-    // Apple GPUs, single column Q4_K: two subgroups per workgroup, two rows per subgroup
+    // Apple GPUs, single column Q4_K: six subgroups per workgroup, two rows per subgroup
     if (ggml_vk_is_apple_gpu(device) && device->subgroup_size == 32 && use_subgroups16 && device->subgroup_basic) {
-        ggml_vk_create_pipeline(device, device->pipeline_mul_mat_vec_q4_k_apple_f32_f32, "mul_mat_vec_q4_k_f32_f32_apple", mul_mat_vec_q4_k_f32_f32_apple_len, mul_mat_vec_q4_k_f32_f32_apple_data, "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {4, 1, 1}, {64, 2, 1}, 1, true, true, 32);
-        ggml_vk_create_pipeline(device, device->pipeline_mul_mat_vec_q4_k_apple_f16_f32, "mul_mat_vec_q4_k_f16_f32_apple", mul_mat_vec_q4_k_f16_f32_apple_len, mul_mat_vec_q4_k_f16_f32_apple_data, "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {4, 1, 1}, {64, 2, 1}, 1, true, true, 32);
+        ggml_vk_create_pipeline(device, device->pipeline_mul_mat_vec_q4_k_apple_f32_f32, "mul_mat_vec_q4_k_f32_f32_apple", mul_mat_vec_q4_k_f32_f32_apple_len, mul_mat_vec_q4_k_f32_f32_apple_data, "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {12, 1, 1}, {192, 2, 1}, 1, true, true, 32);
+        ggml_vk_create_pipeline(device, device->pipeline_mul_mat_vec_q4_k_apple_f16_f32, "mul_mat_vec_q4_k_f16_f32_apple", mul_mat_vec_q4_k_f16_f32_apple_len, mul_mat_vec_q4_k_f16_f32_apple_data, "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {12, 1, 1}, {192, 2, 1}, 1, true, true, 32);
     }
 
 #if defined(GGML_VULKAN_FLOAT_E2M1_GLSLC_SUPPORT) && defined(GGML_VULKAN_FLOAT_E4M3_GLSLC_SUPPORT)
