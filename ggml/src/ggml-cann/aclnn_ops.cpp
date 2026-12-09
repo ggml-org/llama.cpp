@@ -4238,12 +4238,12 @@ void ggml_cann_ssm_conv(ggml_backend_cann_context & ctx, ggml_tensor * dst) {
     ggml_tensor * src0 = dst->src[0];  // conv_x
     ggml_tensor * src1 = dst->src[1];  // conv1d.weight
 
-    // This op is currently defined only for F32 in ggml_cpu
+    // F32 only, supports_op rejects other types
     GGML_ASSERT(src0->type == GGML_TYPE_F32);
     GGML_ASSERT(src1->type == GGML_TYPE_F32);
     GGML_ASSERT(dst->type == GGML_TYPE_F32);
 
-    // Shapes follow ggml_compute_forward_ssm_conv_f32
+    // Shapes follow ggml_compute_forward_ssm_conv
     const int64_t nc  = src1->ne[0];   // d_conv
     const int64_t ncs = src0->ne[0];   // d_conv - 1 + n_t
     const int64_t nr  = src0->ne[1];   // d_inner

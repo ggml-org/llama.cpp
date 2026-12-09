@@ -5816,7 +5816,7 @@ struct ggml_tensor * ggml_ssm_conv(
     GGML_ASSERT(sx->ne[1] == d_inner);
     GGML_ASSERT(n_t >= 0);
 
-    struct ggml_tensor * result = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, d_inner, n_t, n_s);
+    struct ggml_tensor * result = ggml_new_tensor_3d(ctx, sx->type == GGML_TYPE_BF16 ? GGML_TYPE_BF16 : GGML_TYPE_F32, d_inner, n_t, n_s);
 
     result->op     = GGML_OP_SSM_CONV;
     result->src[0] = sx;
@@ -6553,9 +6553,9 @@ static struct ggml_tensor * ggml_gated_delta_net_impl(
     GGML_ASSERT(ggml_is_contiguous(beta));
     GGML_ASSERT(ggml_is_contiguous(state));
 
-    GGML_ASSERT(q->type == GGML_TYPE_F32);
-    GGML_ASSERT(k->type == GGML_TYPE_F32);
-    GGML_ASSERT(v->type == GGML_TYPE_F32);
+    GGML_ASSERT(q->type == GGML_TYPE_F32 || q->type == GGML_TYPE_BF16);
+    GGML_ASSERT(k->type == q->type);
+    GGML_ASSERT(v->type == q->type);
     GGML_ASSERT(g->type == GGML_TYPE_F32);
     GGML_ASSERT(beta->type == GGML_TYPE_F32);
     GGML_ASSERT(state->type == GGML_TYPE_F32);

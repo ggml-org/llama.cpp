@@ -2348,6 +2348,7 @@ extern "C" {
             struct ggml_tensor  * d,
             bool                  masked);
 
+    // the result is BF16 for a BF16 sx, else F32
     GGML_API struct ggml_tensor * ggml_ssm_conv(
             struct ggml_context * ctx,
             struct ggml_tensor  * sx,
@@ -2472,6 +2473,8 @@ extern "C" {
     //   g     : [1, H_v, n_tokens, n_seqs] (scalar gate) or [S_v, H_v, n_tokens, n_seqs] (KDA)
     //   beta  : [1, H_v, n_tokens, n_seqs]
     //   state : [S_v, S_v, H_v, n_seqs] -- initial recurrent state s0
+    //
+    // q, k and v are F32 or BF16 (one type for the three), the other inputs and the output are F32
     //
     // the output packs the attention scores [S_v, H_v, n_tokens, n_seqs] followed by the final state [S_v, S_v, H_v, n_seqs]
     //

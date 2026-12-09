@@ -2627,7 +2627,16 @@ static ggml_openvino_op_support is_op_supported_case(const ggml_tensor * op) {
         }
         break;
     }
+    case GGML_OP_SSM_CONV: {
+        if (op->type == GGML_TYPE_BF16) {
+            return {false, "SSM_CONV with BF16 type is not supported"};
+        }
+        break;
+    }
     case GGML_OP_GATED_DELTA_NET: {
+        if (op->src[0]->type == GGML_TYPE_BF16) {
+            return {false, "GATED_DELTA_NET with BF16 q, k, v is not supported"};
+        }
         // enable after https://github.com/openvinotoolkit/openvino/pull/35917 is included in OV release
         // return true;
         // if (ggml_openvino_is_gpu() && op->src[0]->ne[2] > 1) {
