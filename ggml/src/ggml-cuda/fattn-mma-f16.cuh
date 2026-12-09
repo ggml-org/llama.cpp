@@ -1460,7 +1460,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
 #endif // defined(TURING_MMA_AVAILABLE)
 #pragma unroll
         for (int col = 0; col < cols_per_thread; ++col) {
-            KQ_rowsum[col] = warp_reduce_sum<2*offset_first/offset_last, false, offset_last>(KQ_rowsum[col]);
+            KQ_rowsum[col] = warp_reduce_sum<2*offset_first/offset_last, warp_reduce_result::ALL, offset_last>(KQ_rowsum[col]);
         }
     }
 
@@ -1659,7 +1659,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
             static_assert(np > 0 && (np & (np - 1)) == 0, "np must be a power of two");
             static_assert(cols_per_warp > 0 && (cols_per_warp & (cols_per_warp - 1)) == 0 && warp_size % cols_per_warp == 0, "bad cols_per_warp");
             constexpr int width = np < warp_size/cols_per_warp ? np : warp_size/cols_per_warp;
-            KQ_crs = warp_reduce_sum<width, false, cols_per_warp>(KQ_crs);
+            KQ_crs = warp_reduce_sum<width, warp_reduce_result::ALL, cols_per_warp>(KQ_crs);
         }
 
         __syncthreads();

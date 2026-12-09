@@ -16,7 +16,7 @@ static __global__ void count_equal(const T * __restrict__ x, const T * __restric
         nequal += xi == yi;
     }
 
-    nequal = warp_reduce_sum<WARP_SIZE, true>(nequal);
+    nequal = warp_reduce_sum<WARP_SIZE, warp_reduce_result::FIRST>(nequal);
 
     if (threadIdx.x != 0) {
         return;

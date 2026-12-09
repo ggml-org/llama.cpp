@@ -405,7 +405,7 @@ static __device__ __forceinline__ void quantize_q8_1_to_shared(
         sum += vals[l];
     }
     amax = warp_reduce_max<QI8_1>(amax);
-    sum = warp_reduce_sum<QI8_1, true>(sum);
+    sum = warp_reduce_sum<QI8_1, warp_reduce_result::FIRST>(sum);
 
     const float d = amax / 127;
     int q32 = 0;

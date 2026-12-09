@@ -104,7 +104,7 @@ static __global__ void pool2d_nchw_kernel_warp(
             res = max(res, ggml_cuda_shfl_xor(res, offset, WARP_SIZE));
         }
     } else {
-        res = warp_reduce_sum<WARP_SIZE, true>(res);
+        res = warp_reduce_sum<WARP_SIZE, warp_reduce_result::FIRST>(res);
     }
 
     if (lane == 0) {
