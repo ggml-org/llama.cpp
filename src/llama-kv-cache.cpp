@@ -14,6 +14,12 @@
 #include <stdexcept>
 #include <unordered_map>
 
+#ifndef _WIN32
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
+
 static bool ggml_is_power_of_2(int n) {
     return (n & (n - 1)) == 0;
 }
@@ -162,6 +168,10 @@ llama_kv_cache::llama_kv_cache(
 
     const bool is_mla = hparams.is_mla();
 
+    // LLAMA_KV_MMAP_DIR=<dir>: keep the K/V of the QSA layers in a file in <dir>, mapped to host memory
+    const char * file_dir = (no_alloc || other) ? nullptr : getenv("LLAMA_KV_MMAP_DIR");
+    ggml_context_ptr ctx_file;
+
     for (uint32_t il = 0; il < n_layer; il++) {
         if (!hparams.has_kv(il)) {
             LLAMA_LOG_DEBUG("%s: layer %3d: does not have KV cache\n", __func__, il);
@@ -222,7 +232,24 @@ llama_kv_cache::llama_kv_cache(
 
         LLAMA_LOG_DEBUG("%s: layer %3d: dev = %s\n", __func__, il, dev_name);
 
-        ggml_context * ctx = ctx_for_buft(buft);
+        const bool in_file = file_dir != nullptr && !is_indexer && name_tag[0] == '\0' && il < hparams.dsv4_compress_ratios.size() &&
+                             hparams.dsv4_compress_ratios[il] > 0;
+
+        ggml_context * ctx = nullptr;
+        if (in_file) {
+            if (!ctx_file) {
+                ggml_init_params params = {
+                    /*.mem_size   =*/ size_t(2u*(1 + n_stream)*n_layer*ggml_tensor_overhead()),
+                    /*.mem_buffer =*/ NULL,
+                    /*.no_alloc   =*/ true,
+                };
+                ctx_file.reset(ggml_init(params));
+            }
+            ctx = ctx_file.get();
+            kv_file_layers.insert(il);
+        } else {
+            ctx = ctx_for_buft(buft);
+        }
         if (!ctx) {
             throw std::runtime_error("failed to create ggml context for kv cache");
         }
@@ -271,6 +298,63 @@ llama_kv_cache::llama_kv_cache(
 
             LLAMA_LOG_DEBUG("%s: - layer %3d: reuse layer %d, is_swa = %d\n", __func__, il, il_reuse, hparams.is_swa(il));
         }
+    }
+
+    if (ctx_file) {
+#ifdef _WIN32
+        throw std::runtime_error("LLAMA_KV_MMAP_DIR is not supported on Windows");
+#else
+        const size_t page = 4096;
+
+        size_t size = 0;
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx_file.get()); t; t = ggml_get_next_tensor(ctx_file.get(), t)) {
+            if (t->view_src == nullptr) {
+                size += GGML_PAD(ggml_nbytes(t), page);
+            }
+        }
+
+        std::string path = std::string(file_dir) + "/llama-kv-XXXXXX";
+        kv_file = std::make_unique<kv_file_map>();
+        kv_file->fd = mkstemp(path.data());
+        if (kv_file->fd < 0) {
+            throw std::runtime_error("LLAMA_KV_MMAP_DIR: cannot create " + path);
+        }
+        unlink(path.c_str());
+
+        // sparse file: reads as zeros, uses no disk space until written
+        if (ftruncate(kv_file->fd, size) != 0) {
+            throw std::runtime_error("LLAMA_KV_MMAP_DIR: ftruncate failed");
+        }
+        kv_file->addr = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, kv_file->fd, 0);
+        if (kv_file->addr == MAP_FAILED) {
+            kv_file->addr = nullptr;
+            throw std::runtime_error("LLAMA_KV_MMAP_DIR: mmap failed");
+        }
+        kv_file->size = size;
+
+        // decode reads few rows per layer: no readahead
+        madvise(kv_file->addr, size, MADV_RANDOM);
+
+        ggml_backend_buffer_t buf = ggml_backend_cpu_buffer_from_ptr(kv_file->addr, size);
+
+        size_t offs = 0;
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx_file.get()); t; t = ggml_get_next_tensor(ctx_file.get(), t)) {
+            if (t->view_src == nullptr) {
+                ggml_backend_tensor_alloc(buf, t, (char *) kv_file->addr + offs);
+                offs += GGML_PAD(ggml_nbytes(t), page);
+            }
+        }
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx_file.get()); t; t = ggml_get_next_tensor(ctx_file.get(), t)) {
+            if (t->view_src != nullptr) {
+                ggml_backend_view_init(t);
+            }
+        }
+
+        LLAMA_LOG_INFO("%s: %10s KV buffer size = %8.2f MiB (%zu layers, file-backed in %s)\n", __func__,
+                "mmap", size/1024.0/1024.0, kv_file_layers.size(), file_dir);
+
+        ctxs_bufs.bufs.emplace_back(std::move(ctx_file), ggml_backend_buffer_ptr(buf));
+#endif
     }
 
     // allocate the tensors and initialize the buffers to avoid NaNs in the padding
@@ -387,7 +471,9 @@ void llama_kv_cache::init_rotation(const char * name_tag) {
                 continue;
             }
 
-            const auto buft = ggml_backend_buffer_get_type(cache->buffer);
+            // the rotation runs with q/k/v on the device, not with a file-backed cache
+            const auto buft = layer_in_file(layer.il) ? ggml_backend_dev_buffer_type(model.dev_layer(layer.il))
+                                                      : ggml_backend_buffer_get_type(cache->buffer);
             auto & ctx = ctx_map[buft];
             if (!ctx) {
                 ggml_init_params params = { 2*layers.size()*ggml_tensor_overhead(), nullptr, true };
@@ -429,9 +515,27 @@ void llama_kv_cache::clear(bool data) {
 
     if (data) {
         for (auto & [_, buf] : ctxs_bufs) {
+#ifdef __linux__
+            if (kv_file && ggml_backend_buffer_get_base(buf.get()) == kv_file->addr) {
+                // drop the pages, do not write zeros to the whole file
+                fallocate(kv_file->fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, 0, kv_file->size);
+                continue;
+            }
+#endif
             ggml_backend_buffer_clear(buf.get(), 0);
         }
     }
+}
+
+llama_kv_cache::kv_file_map::~kv_file_map() {
+#ifndef _WIN32
+    if (addr) {
+        munmap(addr, size);
+    }
+    if (fd >= 0) {
+        close(fd);
+    }
+#endif
 }
 
 bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
@@ -3197,6 +3301,10 @@ ggml_type llama_kv_cache_context::type_k() const {
 
 ggml_type llama_kv_cache_context::type_v() const {
     return kv->type_v();
+}
+
+bool llama_kv_cache_context::layer_in_file(int32_t il) const {
+    return kv->layer_in_file(il);
 }
 
 ggml_tensor * llama_kv_cache_context::get_k(ggml_context * ctx, int32_t il) const {
