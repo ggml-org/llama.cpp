@@ -190,17 +190,44 @@ static uint64_t file_identity(const struct stat & st) {
 }
 #endif
 
+#ifdef _WIN32
+// Identity and size of the open |file| (at least FILE_READ_ATTRIBUTES access); false if they cannot be read.
+static bool file_identity(HANDLE file, uint64_t & identity, uint64_t & file_size) {
+    BY_HANDLE_FILE_INFORMATION info;
+    FILE_BASIC_INFO            basic;
+    if (!GetFileInformationByHandle(file, &info) ||
+        !GetFileInformationByHandleEx(file, FileBasicInfo, &basic, sizeof(basic))) {
+        return false;
+    }
+    file_size = (uint64_t(info.nFileSizeHigh) << 32) | info.nFileSizeLow;
+    identity  = fnv1a(FNV_OFFSET, "win32", 5);
+    identity  = fnv1a_u64(identity, info.dwVolumeSerialNumber);
+    identity  = fnv1a_u64(identity, (uint64_t(info.nFileIndexHigh) << 32) | info.nFileIndexLow);
+    identity  = fnv1a_u64(identity, file_size);
+    identity =
+        fnv1a_u64(identity, (uint64_t(info.ftLastWriteTime.dwHighDateTime) << 32) | info.ftLastWriteTime.dwLowDateTime);
+    identity = fnv1a_u64(identity, static_cast<uint64_t>(basic.ChangeTime.QuadPart));
+    return true;
+}
+
+uint64_t ggml_openvino_file_identity(void * file) {
+    uint64_t identity  = 0;
+    uint64_t file_size = 0;
+    return file_identity(static_cast<HANDLE>(file), identity, file_size) ? identity : 0;
+}
+#else
 uint64_t ggml_openvino_file_identity(int fd) {
-#ifdef __linux__
+#    ifdef __linux__
     struct stat st;
     if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode)) {
         return file_identity(st);
     }
-#else
+#    else
     GGML_UNUSED(fd);
-#endif
+#    endif
     return 0;
 }
+#endif
 
 const ggml_openvino_source_mapping * ggml_openvino_find_source_mapping(const void * data, size_t size,
                                                                      std::vector<ggml_openvino_source_mapping> & mappings) {
@@ -259,26 +286,27 @@ const ggml_openvino_source_mapping * ggml_openvino_find_source_mapping(const voi
                                       FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
                                       OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
             if (file != INVALID_HANDLE_VALUE) {
-                BY_HANDLE_FILE_INFORMATION info;
-                FILE_BASIC_INFO basic;
-                const bool valid = GetFileInformationByHandle(file, &info) &&
-                                   GetFileInformationByHandleEx(file, FileBasicInfo, &basic, sizeof(basic));
+                uint64_t   identity  = 0;
+                uint64_t   file_size = 0;
+                const bool valid     = file_identity(file, identity, file_size);
                 CloseHandle(file);
                 if (valid) {
-                    const uint64_t file_size = (uint64_t(info.nFileSizeHigh) << 32) | info.nFileSizeLow;
                     const uintptr_t begin = reinterpret_cast<uintptr_t>(memory.AllocationBase);
                     if (file_size <= std::numeric_limits<uintptr_t>::max() - begin) {
                         // A view created read-only can never be made writable.
                         const bool read_only = (memory.AllocationProtect & (PAGE_READONLY | PAGE_EXECUTE_READ)) != 0;
-                        ggml_openvino_source_mapping m{begin, begin + static_cast<uintptr_t>(file_size), 0,
-                                                       fnv1a(FNV_OFFSET, "win32", 5), read_only, {}};
+                        ggml_openvino_source_mapping m{ begin,     begin + static_cast<uintptr_t>(file_size),
+                                                        0,         identity,
+                                                        read_only, {} };
                         if (contains(m)) {
-                            m.identity = fnv1a_u64(m.identity, info.dwVolumeSerialNumber);
-                            m.identity = fnv1a_u64(m.identity, (uint64_t(info.nFileIndexHigh) << 32) | info.nFileIndexLow);
-                            m.identity = fnv1a_u64(m.identity, file_size);
-                            m.identity = fnv1a_u64(m.identity, (uint64_t(info.ftLastWriteTime.dwHighDateTime) << 32) |
-                                                                 info.ftLastWriteTime.dwLowDateTime);
-                            m.identity = fnv1a_u64(m.identity, static_cast<uint64_t>(basic.ChangeTime.QuadPart));
+                            // UTF-8, so the released host weights can be read again from this path
+                            const int n = WideCharToMultiByte(CP_UTF8, 0, path.c_str(), static_cast<int>(path.size()),
+                                                              nullptr, 0, nullptr, nullptr);
+                            if (n > 0) {
+                                m.path.resize(n);
+                                WideCharToMultiByte(CP_UTF8, 0, path.c_str(), static_cast<int>(path.size()),
+                                                    m.path.data(), n, nullptr, nullptr);
+                            }
                             mappings.push_back(m);
                             return &mappings.back();
                         }

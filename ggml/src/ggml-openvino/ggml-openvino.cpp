@@ -601,7 +601,7 @@ ov_weight_buffer & ov_weight_buffer_of(ov_weight_buffer_registry & reg, void * d
 
 // Write the released buffers again from the model files. Call with reg.mutex held.
 bool ov_restore_weight_buffers(ov_weight_buffer_registry & reg) {
-#ifdef __linux__
+#if defined(__linux__) || defined(_WIN32)
     std::vector<ggml_openvino_file> files(reg.files.size(), ggml_openvino_no_file);
     auto close_files = [&files]() {
         for (ggml_openvino_file f : files) {
@@ -616,6 +616,15 @@ bool ov_restore_weight_buffers(ov_weight_buffer_registry & reg) {
         if (!b.released) {
             continue;
         }
+#    ifdef _WIN32
+        // the release decommitted the pages; commit them again (they read as zero) before writing
+        if (VirtualAlloc(b.data, b.size, MEM_COMMIT, PAGE_READWRITE) == nullptr) {
+            GGML_LOG_ERROR("%s: cannot commit %zu MB of host weights: %s\n", __func__, b.size / 1024 / 1024,
+                           ggml_openvino_file_error().c_str());
+            close_files();
+            return false;
+        }
+#    endif
         for (const auto & w : b.writes) {
             const auto & file = reg.files[w.file];
             if (files[w.file] == ggml_openvino_no_file) {
@@ -674,6 +683,12 @@ static void ggml_openvino_record_weight_write(ggml_backend_buffer_t buffer,
     std::lock_guard<std::mutex> lock(reg.mutex);
     auto & b = ov_weight_buffer_of(reg, ctx->data, ctx->size);
     ctx->weight_registered = true;
+#ifdef _WIN32
+    // the caller writes into the buffer next, and a released buffer is decommitted here
+    if (b.released && !ov_restore_weight_buffers(reg)) {
+        GGML_ABORT("ggml-openvino: cannot write the released host weights again");
+    }
+#endif
     const ggml_openvino_source_mapping * m = data != nullptr && !ggml_backend_buffer_is_host(buffer) ?
                                                  ggml_openvino_find_source_mapping(data, size, ctx->source_mappings) :
                                                  nullptr;
@@ -720,21 +735,42 @@ void ggml_openvino_release_weight_buffers() {
     }
     size_t total = 0;
     size_t count = 0;
-#ifdef __linux__
+#if defined(__linux__) || defined(_WIN32)
+#    ifdef _WIN32
+    SYSTEM_INFO info;
+    GetSystemInfo(&info);
+    const size_t page = info.dwPageSize;
+#    else
+    const size_t page = (size_t) sysconf(_SC_PAGESIZE);
+#    endif
     for (auto & b : reg.buffers) {
         if (b.released || !b.restorable) {
             continue;
         }
-        // Align down/up to page boundaries so madvise only drops whole pages
-        // fully owned by this buffer.
-        const size_t page = (size_t) sysconf(_SC_PAGESIZE);
+#    ifdef _WIN32
+        // only a buffer that alloc_buffer got from VirtualAlloc can be decommitted
+        MEMORY_BASIC_INFORMATION memory;
+        if (VirtualQuery(b.data, &memory, sizeof(memory)) != sizeof(memory) || memory.Type != MEM_PRIVATE ||
+            memory.AllocationBase != b.data) {
+            continue;
+        }
+#    endif
+        // Align down/up to page boundaries so only whole pages
+        // fully owned by this buffer are dropped.
         const uintptr_t ustart = reinterpret_cast<uintptr_t>(b.data);
         const size_t offset_to_page = (page - (ustart & (page - 1))) & (page - 1);
         if (b.size > offset_to_page) {
             const size_t aligned_len = (b.size - offset_to_page) & ~(page - 1);
             if (aligned_len > 0) {
                 char * astart = static_cast<char *>(b.data) + offset_to_page;
-                if (madvise(astart, aligned_len, MADV_DONTNEED) == 0) {
+#    ifdef _WIN32
+                // Decommit, not DiscardVirtualMemory: the pages leave the commit charge as well as the working
+                // set. Until the restore commits them again, touching them faults instead of reading zeros.
+                const bool dropped = VirtualFree(astart, aligned_len, MEM_DECOMMIT) != 0;
+#    else
+                const bool dropped = madvise(astart, aligned_len, MADV_DONTNEED) == 0;
+#    endif
+                if (dropped) {
                     total += aligned_len;
                     b.released = true;
                     count++;
