@@ -4306,6 +4306,10 @@ llama_model_base::nextn_flags_t llama_model_base::nextn_flags(llama_model_loader
 
     if (!ml.load_mtp) {
         mtp |= TENSOR_SKIP;
+        // the file carries a drafter that will not be used; say so once instead of leaving it in per-tensor noise
+        if (hparams.n_layer_nextn > 0 && !(mtp & TENSOR_NOT_REQUIRED)) {
+            LLAMA_LOG_INFO("%s: model has %d NextN/MTP drafter layer(s) that stay unused without speculative decoding; pass --spec-type draft-mtp to use them\n", __func__, hparams.n_layer_nextn);
+        }
     }
 
     return { trunk, mtp };
