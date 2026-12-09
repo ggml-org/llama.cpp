@@ -506,11 +506,15 @@ private:
         statements args;
         while (!is(token::close_paren)) {
             statement_ptr arg;
-            // unpacking: *expr
+            // unpacking: *expr or **expr
             if (peek().t == token::multiplicative_binary_operator && peek().value == "*") {
                 size_t start_pos = current;
+                bool is_kwargs = peek(1).t == token::multiplicative_binary_operator && peek(1).value == "*";
                 ++current; // consume *
-                arg = mk_stmt<spread_expression>(start_pos, parse_expression());
+                if (is_kwargs) {
+                    ++current; // consume second * of **
+                }
+                arg = mk_stmt<spread_expression>(start_pos, parse_expression(), is_kwargs);
             } else {
                 arg = parse_expression();
                 if (is(token::equals)) {

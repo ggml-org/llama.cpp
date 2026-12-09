@@ -35,6 +35,7 @@ static void test_tests(testing & t);
 static void test_string_methods(testing & t);
 static void test_array_methods(testing & t);
 static void test_object_methods(testing & t);
+static void test_splat_arguments(testing & t);
 static void test_hasher(testing & t);
 static void test_stats(testing & t);
 static void test_caps(testing & t);
@@ -77,6 +78,7 @@ int main(int argc, char *argv[]) {
     t.test("string methods", test_string_methods);
     t.test("array methods", test_array_methods);
     t.test("object methods", test_object_methods);
+    t.test("splat arguments", test_splat_arguments);
     if (!g_python_mode) {
         t.test("hasher", test_hasher);
         t.test("stats", test_stats);
@@ -2354,6 +2356,32 @@ static void test_object_methods(testing & t) {
         "{% set o = dict((obj | items | list), c=2) %}{{ o|tojson }}",
         {{"obj", {{"a", 3}, {"b", 1}}}},
         "{\"a\": 3, \"b\": 1, \"c\": 2}"
+    );
+}
+
+static void test_splat_arguments(testing & t) {
+    // the construct that Ergo's template needs at line 41: dict(schema.value, **{key: value})
+    test_template(t, "kwargs splat into dict with an iterable argument (template: Ergo)",
+        "{%- set schema = namespace(value={'a': 1}) -%}"
+        "{%- set key = 'b' -%}"
+        "{%- set value = 2 -%}"
+        "{{ dict(schema.value, **{key: value})|tojson }}",
+        json::object(),
+        "{\"a\": 1, \"b\": 2}"
+    );
+
+    test_template(t, "positional splat into a macro, kwargs splat over an explicit kwarg",
+        "{%- macro pair(a, b, sep='-') -%}{{ a }}{{ sep }}{{ b }}{%- endmacro -%}"
+        "{%- set more = {'b': 2, 'a': 9} -%}"
+        "{{ pair(*['a', 'b']) }}|"
+        "{{ dict({'a': 1}, c=3, **more)|tojson }}",
+        json::object(),
+        "a-b|{\"a\": 9, \"c\": 3, \"b\": 2}"
+    );
+
+    test_template_error(t, "kwargs splat of a non-mapping is rejected",
+        "{{ dict(**[1, 2]) }}",
+        "** argument must be a mapping"
     );
 }
 
