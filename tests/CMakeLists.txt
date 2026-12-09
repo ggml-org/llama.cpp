@@ -238,6 +238,14 @@ if (NOT WIN32)
         ARGS ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/llama-cli
     )
     set_tests_properties(test-ricursive-load PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 900)
+
+    # clover_moe (Clover): same shape as the ricursive row - gguf-py fixture, CPU only, 77 on skip
+    llama_test_cmd(
+        ${CMAKE_CURRENT_SOURCE_DIR}/test-clover-moe-load.sh
+        NAME test-clover-moe-load
+        ARGS ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/llama-cli
+    )
+    set_tests_properties(test-clover-moe-load PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 900)
 endif()
 
 if (LLAMA_LLGUIDANCE)
