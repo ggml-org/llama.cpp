@@ -98,6 +98,9 @@ export function useChatScreenFileUpload(options: UseChatScreenFileUploadOptions)
 				options.activeModelId() ?? undefined
 			);
 
+			// the mention may be gone again by the time the file is processed
+			if (mentionPath && !isMentioned(mentionPath)) return;
+
 			uploadedFiles = [
 				...uploadedFiles,
 				...processed.map((file) => (mentionPath ? { ...file, mentionPath } : file))
