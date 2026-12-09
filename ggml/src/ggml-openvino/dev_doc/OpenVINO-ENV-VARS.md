@@ -205,6 +205,7 @@ Most of these options are off by default. They are not validated for general use
 | `GGML_OPENVINO_GDN_DECOMPOSE_CHUNK` | NPU | Integer | `16` | Tokens in one chunk when `GGML_OPENVINO_GDN_DECOMPOSE` is on. See the notes. |
 | `GGML_OPENVINO_GDN_NATIVE_STATE` | NPU | Boolean | `0` | Keep the `GATED_DELTA_NET` state in the layout of the OpenVINO op instead of the GGML layout. |
 | `GGML_OPENVINO_NPU_DECODE_UNFOLD` | NPU | Boolean | `0` | Set `NPUW_UNFOLD_IREQS=YES` on the decode graph only. |
+| `GGML_OPENVINO_NPU_MOE_DEVICE_ROUTED` | NPU | Boolean | `0` | MoE models: the single-token decode graph selects the routed experts on the device. See the notes. |
 | `GGML_OPENVINO_NPU_KV_ON_DEMAND` | NPU | Boolean | `0` | Keep the ggml KV buffer non-resident and bind per-layer storage that grows with the rows in use. |
 Notes:
 
@@ -218,6 +219,7 @@ Notes:
 - With `GGML_OPENVINO_GDN_NATIVE_STATE`, saved states and `GGML_OPENVINO_DEBUG_NODE` dumps hold the OpenVINO layout. `test-backend-ops` fails with it.
 - `GGML_OPENVINO_NPU_DECODE_UNFOLD`: an explicit `GGML_OPENVINO_NPUW_UNFOLD_IREQS` or `GGML_OPENVINO_NPU_CONFIG` value takes precedence.
 - `GGML_OPENVINO_NPU_DECODE_UNFOLD` has no effect on graphs with a MoE block, which get `NPUW_UNFOLD_IREQS=NO`.
+- `GGML_OPENVINO_NPU_MOE_DEVICE_ROUTED`: the weights of the top-k experts are gathered by the router's indices before their dequantization (the scales on the expert axis), and only those experts are computed, as with the `DEVICE_ROUTED` MoE hint of the NPUW LLM pipeline. NPUW then isolates no experts: the decode graph gets `NPUW_ONLINE_PIPELINE=REP`, `NPUW_ONLINE_KEEP_BLOCK_SIZE=4` (a function of 4 layers, with the expert weights as inputs read from the weights bank) and `NPUW_UNFOLD_IREQS=YES`. Prefill stays host-routed. The option is part of the key of the compiled model cache when set. Without it the decode graph computes all experts per token batch and NPUW routes them on the host. If the NPU compile of the decode graph fails, the error says so and names the option. On a 32 GB machine with an 18 GB NPU shared memory limit, a 35B model with group-128 weights runs out of NPU shared memory in this mode; `GGML_OPENVINO_NPU_REQUANT_POLICY=channel-wise` needs less.
 - `GGML_OPENVINO_NPU_KV_ON_DEMAND`: with it, a large `-c` costs memory only for the context that is reached. `llama-perplexity` fails with it.
 - The KV layout of `GGML_OPENVINO_NPU_KV_ON_DEMAND`: [KV windows on the NPU](README.md#kv-windows-on-the-npu).
 ## Deprecated: stateful execution
@@ -295,7 +297,7 @@ Other properties for `GGML_OPENVINO_NPU_CONFIG`. The backend does not set them, 
 
 Notes:
 
-- `NPUW_UNFOLD_IREQS` auto: `NO` on graphs with a MoE block, `YES` on the decode graph with `GGML_OPENVINO_NPU_DECODE_UNFOLD=1`, else unset. A value from `GGML_OPENVINO_NPU_CONFIG` wins.
+- `NPUW_UNFOLD_IREQS` auto: `NO` on graphs with a MoE block (`YES` on the decode graph with `GGML_OPENVINO_NPU_MOE_DEVICE_ROUTED=1`), `YES` on the decode graph with `GGML_OPENVINO_NPU_DECODE_UNFOLD=1`, else unset. A value from `GGML_OPENVINO_NPU_CONFIG` wins.
 - All NPU properties: [OpenVINO NPU device](https://docs.openvino.ai/2026/openvino-workflow/running-inference/inference-devices-and-modes/npu-device.html).
 - `NPUW_*` options, with type and default: `src/plugins/intel_npu/src/al/include/intel_npu/config/npuw_option_defs.inc` in the OpenVINO source.
 - To list the properties of the installed plugin, use the OpenVINO `hello_query_device` sample: see [Profiling and debug dumps](COOKBOOK.md#profiling-and-debug-dumps).

@@ -2088,6 +2088,19 @@ static std::shared_ptr<ov::Model> convert_static_model(const static_build_args &
     return model;
 }
 
+// The error of a failed compile or infer request creation of a device-routed decode graph
+static std::runtime_error moe_device_routed_error(const char * stage, const std::string & what) {
+    const bool out_of_memory =
+        what.find("OUT_OF_HOST_MEMORY") != std::string::npos || what.find("OUT_OF_DEVICE_MEMORY") != std::string::npos;
+    return std::runtime_error(std::string("GGML_OPENVINO_NPU_MOE_DEVICE_ROUTED: ") + stage +
+                              " of the decode graph failed, " +
+                              (out_of_memory ? "out of NPU shared memory (per-channel weights need less: "
+                                               "GGML_OPENVINO_NPU_REQUANT_POLICY=channel-wise)" :
+                                               "this OpenVINO may not support it") +
+                              ". OpenVINO " + ov::get_openvino_version().buildNumber +
+                              ". Unset GGML_OPENVINO_NPU_MOE_DEVICE_ROUTED to route the experts on the host: " + what);
+}
+
 static void build_static_model(const static_build_args & a,
                                std::shared_ptr<GgmlOvDecoder> decoder,
                                const char * tag,
@@ -2207,7 +2220,15 @@ static void build_static_model(const static_build_args & a,
             compile_config[ov::enable_weightless.name()] = true;
         }
         ggml_openvino_spill_trim_scope trim_scope;
-        compiled_model = core.compile_model(model, device, compile_config);
+        try {
+            compiled_model = core.compile_model(model, device, compile_config);
+        } catch (const std::exception & e) {
+            if (std::string(tag) != "decode" || !ggml_openvino_npu_moe_device_routed_enabled() ||
+                !decoder->has_moe_block() || compile_config.count("NPUW_ONLINE_KEEP_BLOCK_SIZE") == 0) {
+                throw;
+            }
+            throw moe_device_routed_error("the NPU compile", e.what());
+        }
     }
     local_compile_end_time = ggml_time_us();
 
@@ -2372,6 +2393,10 @@ static uint64_t static_cache_base_extra(bool weightless_bank, bool kv_only_prefi
                               "GGML_OPENVINO_NPUW_UNFOLD_IREQS", "GGML_OPENVINO_COMPILATION_NUM_THREADS"}) {
         base_extra = ggml_openvino_model_cache_mix_string(base_extra, ggml_openvino_getenv_str(name));
     }
+    // the decode graph differs when on; mixed in only then, so existing cache keys stay the same
+    if (ggml_openvino_npu_moe_device_routed_enabled()) {
+        base_extra = ggml_openvino_model_cache_mix_string(base_extra, "NPU_MOE_DEVICE_ROUTED");
+    }
     return base_extra;
 }
 
@@ -2472,9 +2497,17 @@ static ov::AnyMap static_variant_config(const static_graph_args & a,
     // NPUW properties, so not for cacheless graphs, which compile without NPUW, and not for the static path that
     // GGML_OPENVINO_FORCE_STATIC runs on the CPU or the GPU. The decoder finds the block once, when it is built.
     const bool moe = !a.no_kv_cache && a.device == "NPU" && decoder.has_moe_block();
-    const ov::AnyMap base = moe ? ggml_openvino_npu_moe_config(a.compile_config) : a.compile_config;
+    // device-routed decode selects its experts in the graph: NPUW isolates none, folds 4 layers into a function
+    // (the expert weights are function inputs from the weights bank) and unfolds the calls
+    const bool device_routed = moe && !prefill && ggml_openvino_npu_moe_device_routed_enabled();
+    const ov::AnyMap base = moe && !device_routed ? ggml_openvino_npu_moe_config(a.compile_config) : a.compile_config;
     ov::AnyMap config = prefill ? ggml_openvino_npu_prefill_config(base, decoder) :
                                   ggml_openvino_npu_decode_config(base, a.device);
+    if (device_routed) {
+        config.insert({"NPUW_ONLINE_PIPELINE", "REP"});
+        config.insert({"NPUW_ONLINE_KEEP_BLOCK_SIZE", "4"});
+        config.insert({"NPUW_UNFOLD_IREQS", "YES"});
+    }
     if (!a.model_cache_dir.empty()) {
         config.erase("CACHE_DIR");
         config.erase("CACHE_MODE");
@@ -2637,6 +2670,8 @@ static void static_load_variants(const static_graph_args & a,
         build_static_model(static_build_args_of(a, e, p.import), p.conv.decoder, tag, std::move(p.conv.model),
                            static_variant_config(a, e, *p.conv.decoder, p.key.prefill), fp, v.model, v.input_names,
                            v.output_names, p.conv.t_conv, t_compile);
+        v.device_routed =
+            !p.key.prefill && ggml_openvino_npu_moe_device_routed_enabled() && p.conv.decoder->has_moe_block();
         GGML_LOG_INFO("ggml-openvino: %s model of KV window %d %s in %.1f ms\n", tag, p.key.attention_size,
                       p.import ? "imported" : "compiled", (ggml_time_us() - t0) / 1000.0);
         p.conv = {};
@@ -2876,7 +2911,14 @@ enum ggml_status ov_graph_compute_static(ggml_cgraph * cgraph, const std::shared
                     }
                 }
             }
-            v.request = std::make_shared<ov::InferRequest>(v.model.create_infer_request());
+            try {
+                v.request = std::make_shared<ov::InferRequest>(v.model.create_infer_request());
+            } catch (const std::exception & e) {
+                if (!v.device_routed) {
+                    throw;
+                }
+                throw moe_device_routed_error("the creation of the infer request", e.what());
+            }
         }
         return v;
     };
