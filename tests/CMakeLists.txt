@@ -539,6 +539,11 @@ if (TARGET ggml-hrx)
     target_include_directories(test-hrx-graph-program-budget PRIVATE ../ggml/include ../ggml/src ../ggml/src/ggml-hrx)
     add_test(NAME test-hrx-graph-program-budget COMMAND test-hrx-graph-program-budget)
 
+    # engine#3916: only a code publication that outlived its budget may be retried -- header-only, no device, no link.
+    add_executable(test-hrx-publication-timeout test-hrx-publication-timeout.cpp)
+    target_include_directories(test-hrx-publication-timeout PRIVATE ../ggml/include ../ggml/src ../ggml/src/ggml-hrx)
+    add_test(NAME test-hrx-publication-timeout COMMAND test-hrx-publication-timeout)
+
     # the host-weight arena refusal's wording: pure helper, no device and no HRX link (engine #900)
     # the backend's failure classification: resource failure vs compute failure, pure (engine #1618)
     add_executable(test-hrx-failure-status test-hrx-failure-status.cpp

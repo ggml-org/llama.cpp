@@ -4,6 +4,7 @@
 #include "hrx-interop-utils.h"
 #include "hip/hip-kernel-loader.h"
 #include "hip/hip-kernel-registry.h"
+#include "runtime/publication-timeout.h"
 
 #include <atomic>
 #include <condition_variable>
@@ -23,15 +24,6 @@ static const char * disclosed(const char * detail) {
 }
 static const char * disclosed(const std::string & detail) {
     return disclosed(detail.c_str());
-}
-
-// hrx-system reports a code publication that outlived its budget as DEADLINE_EXCEEDED from the publication
-// wait (code_queue.c, "wait for compute code publication"). The publication is still in flight and the compiled
-// kernel is good, so this is a slow publication rather than a broken kernel: retrying the load drains the
-// straggling publication under a fresh budget instead of failing the dispatch (engine#3916).
-static bool is_publication_timeout(const std::string & error_message) {
-    return error_message.find("wait for compute code publication") != std::string::npos &&
-           error_message.find("DEADLINE_EXCEEDED") != std::string::npos;
 }
 
 // One retry: a straggling publication on top of a second one is a publication problem, not a kernel problem.
