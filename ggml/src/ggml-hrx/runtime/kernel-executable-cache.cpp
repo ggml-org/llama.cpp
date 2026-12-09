@@ -25,6 +25,18 @@ static const char * disclosed(const std::string & detail) {
     return disclosed(detail.c_str());
 }
 
+// hrx-system reports a code publication that outlived its budget as DEADLINE_EXCEEDED from the publication
+// wait (code_queue.c, "wait for compute code publication"). The publication is still in flight and the compiled
+// kernel is good, so this is a slow publication rather than a broken kernel: retrying the load drains the
+// straggling publication under a fresh budget instead of failing the dispatch (engine#3916).
+static bool is_publication_timeout(const std::string & error_message) {
+    return error_message.find("wait for compute code publication") != std::string::npos &&
+           error_message.find("DEADLINE_EXCEEDED") != std::string::npos;
+}
+
+// One retry: a straggling publication on top of a second one is a publication problem, not a kernel problem.
+static constexpr int kPublicationTimeoutRetries = 1;
+
 static ggml_hrx_loom_jit_source_format to_jit_source_format(KernelSourceFormat format) {
     switch (format) {
         case KERNEL_SOURCE_FORMAT_TEXT:
@@ -180,12 +192,19 @@ static std::shared_ptr<KernelExecutable> load_kernel_executable(const KernelExec
             executable->workload_parameter_names.emplace_back(parameter.name != nullptr ? parameter.name : "");
         }
     }
-    if (ErrorResult error =
-            take_status(hrx_executable_load_data(context.device, compiled.hsaco_data, compiled.hsaco_size, "amdgpu",
-                                                 context.target, &executable->executable))) {
-        error_message = "load " + key + ": " + *error;
-        GGML_LOG_ERROR("%s: %s\n", __func__, disclosed(error_message));
-        return nullptr;
+    for (int attempt = 0;; ++attempt) {
+        ErrorResult error = take_status(hrx_executable_load_data(context.device, compiled.hsaco_data,
+                                                                 compiled.hsaco_size, "amdgpu", context.target,
+                                                                 &executable->executable));
+        if (!error) {
+            break;
+        }
+        if (attempt >= kPublicationTimeoutRetries || !is_publication_timeout(*error)) {
+            error_message = "load " + key + ": " + *error;
+            GGML_LOG_ERROR("%s: %s\n", __func__, disclosed(error_message));
+            return nullptr;
+        }
+        GGML_LOG_WARN("%s: load %s: %s; retrying the publication\n", __func__, disclosed(key), disclosed(*error));
     }
     if (ErrorResult error = take_status(hrx_executable_lookup_export_by_name(executable->executable, definition.name,
                                                                              &executable->export_ordinal))) {
