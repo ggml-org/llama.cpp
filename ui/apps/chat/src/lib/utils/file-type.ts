@@ -230,12 +230,7 @@ export function getFileTypeByExtension(filename: string): string | null {
 export function getAttachableMimeTypeByExtension(filename: string): string | null {
 	const extension = filename.toLowerCase().substring(filename.lastIndexOf('.'));
 
-	for (const types of [
-		IMAGE_FILE_TYPES,
-		AUDIO_FILE_TYPES,
-		VIDEO_FILE_TYPES,
-		PDF_FILE_TYPES
-	]) {
+	for (const types of [IMAGE_FILE_TYPES, AUDIO_FILE_TYPES, VIDEO_FILE_TYPES, PDF_FILE_TYPES]) {
 		for (const type of Object.values(types)) {
 			if ((type.extensions as readonly string[]).includes(extension)) return type.mimeTypes[0];
 		}

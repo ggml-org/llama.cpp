@@ -1,4 +1,9 @@
-import { MimeTypeApplication, MimeTypeAudio, MimeTypeImage, MimeTypeVideo } from '#lib/enums/index.ts';
+import {
+	MimeTypeApplication,
+	MimeTypeAudio,
+	MimeTypeImage,
+	MimeTypeVideo
+} from '#lib/enums/index.ts';
 import { getAttachableMimeTypeByExtension } from '#lib/utils/index.ts';
 import { describe, expect, it } from 'vitest';
 
@@ -9,8 +14,12 @@ describe('getAttachableMimeTypeByExtension', () => {
 		);
 		expect(getAttachableMimeTypeByExtension('voice.mp3')).toBe(MimeTypeAudio.MP3_MPEG);
 		expect(getAttachableMimeTypeByExtension('clip.webm')).toBe(MimeTypeVideo.WEBM);
-		expect(getAttachableMimeTypeByExtension('Screen Recording 1.mov')).toBe(MimeTypeVideo.QUICKTIME);
-		expect(getAttachableMimeTypeByExtension('~/Documents/Report.PDF')).toBe(MimeTypeApplication.PDF);
+		expect(getAttachableMimeTypeByExtension('Screen Recording 1.mov')).toBe(
+			MimeTypeVideo.QUICKTIME
+		);
+		expect(getAttachableMimeTypeByExtension('~/Documents/Report.PDF')).toBe(
+			MimeTypeApplication.PDF
+		);
 	});
 
 	it('returns null for anything read as text or not attachable', () => {
