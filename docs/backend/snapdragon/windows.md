@@ -8,7 +8,7 @@ Native Windows 11 arm64 builds have the following tool dependencies:
   - UCRT and Driver Kit
 - LLVM core libraries and Clang compiler (winget)
 - CMake, Git, Python (winget)
-- Hexagon SDK Community Edition 6.7 or later (see below)
+- Hexagon SDK Community Edition and Tools versions selected by the local ggml toolchain manifest (see below)
 - OpenCL SDK 2.3 or later (see below)
 
 Note: The rest of the **Windows** build process assumes that you're running natively in Powershell.
@@ -34,8 +34,14 @@ The recommended method is `setup-sdk.py`:
 ```
 
 It installs the selected SDKs under `C:\Qualcomm` and sets their corresponding environment variables for the current user. Start a new terminal after it completes; native Windows builds check all SDK paths before CMake runs.
+The Hexagon default comes from `ggml/src/ggml-hexagon/toolchain.json`, not from a newer upstream checkout. `HEXAGON_TOOLS_ROOT` can also be discovered from the installed SDK's metadata. Inspect or validate the profile with:
 
-Select the SDKs to install with `--hexagon` and `--opencl`; use both to prepare a dual-backend build. To select a different available version, pass it to the SDK option, for example `--hexagon 6.4.0.2`. SDK versions install side by side, so you can switch versions without deleting an existing installation. Use `--force` to reinstall the selected SDKs. Use a new CMake build directory after each switch because CMake caches the SDK paths.
+```powershell
+python ggml\src\ggml-hexagon\toolchain.py show
+python ggml\src\ggml-hexagon\toolchain.py validate --target windows
+```
+
+Select the SDKs to install with `--hexagon` and `--opencl`; use both to prepare a dual-backend build. An explicit Hexagon version must remain compatible with the local ggml manifest. SDK versions install side by side, so you can switch versions without deleting an existing installation. Use `--force` to reinstall the selected SDKs. Use a new CMake build directory after each switch because CMake caches the SDK paths. `build.py --target windows --hex-only` validates only the Hexagon SDK and disables OpenCL.
 
 Either use the trimmed down version (optimized for CI) from
 
