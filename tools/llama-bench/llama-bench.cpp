@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cassert>
 #include <chrono>
 #include <cinttypes>
@@ -34,6 +35,11 @@
 #        define NOMINMAX
 #    endif
 #    include <windows.h>
+#    include <psapi.h>
+#elif defined(__APPLE__)
+#    include <mach/mach.h>
+#else
+#    include <unistd.h>
 #endif
 
 // utils
@@ -41,6 +47,74 @@ static uint64_t get_time_ns() {
     using clock = std::chrono::high_resolution_clock;
     return std::chrono::nanoseconds(clock::now().time_since_epoch()).count();
 }
+
+// current resident set size of this process in bytes, 0 if not available on this platform
+static size_t get_rss_bytes() {
+#if defined(_WIN32)
+    PROCESS_MEMORY_COUNTERS pmc;
+    if (K32GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof(pmc))) {
+        return (size_t) pmc.WorkingSetSize;
+    }
+    return 0;
+#elif defined(__APPLE__)
+    mach_task_basic_info_data_t info;
+    mach_msg_type_number_t      count = MACH_TASK_BASIC_INFO_COUNT;
+    if (task_info(mach_task_self(), MACH_TASK_BASIC_INFO, (task_info_t) &info, &count) == KERN_SUCCESS) {
+        return (size_t) info.resident_size;
+    }
+    return 0;
+#elif defined(__linux__)
+    FILE * f = fopen("/proc/self/statm", "r");
+    if (f == nullptr) {
+        return 0;
+    }
+    long pages_total = 0;
+    long pages_resident = 0;
+    const int ret = fscanf(f, "%ld %ld", &pages_total, &pages_resident);
+    fclose(f);
+    if (ret != 2) {
+        return 0;
+    }
+    return (size_t) pages_resident * (size_t) sysconf(_SC_PAGESIZE);
+#else
+    return 0;
+#endif
+}
+
+// samples the resident set of the current process in the background and keeps the peak
+struct rss_sampler {
+    std::atomic<bool>   stop{false};
+    std::atomic<size_t> peak{0};
+    std::thread         thread;
+
+    void start() {
+        thread = std::thread([this]() {
+            while (!stop.load(std::memory_order_relaxed)) {
+                const size_t rss = get_rss_bytes();
+                size_t       cur = peak.load(std::memory_order_relaxed);
+                while (rss > cur && !peak.compare_exchange_weak(cur, rss, std::memory_order_relaxed)) {
+                    // cur is refreshed by compare_exchange_weak on failure
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            }
+        });
+    }
+
+    double stop_and_get_mb() {
+        stop.store(true, std::memory_order_relaxed);
+        if (thread.joinable()) {
+            thread.join();
+        }
+        return (double) peak.load(std::memory_order_relaxed) / (1024.0 * 1024.0);
+    }
+
+    ~rss_sampler() {
+        stop.store(true, std::memory_order_relaxed);
+        if (thread.joinable()) {
+            thread.join();
+        }
+    }
+};
 
 static bool tensor_buft_override_equal(const llama_model_tensor_buft_override& a, const llama_model_tensor_buft_override& b) {
     if (a.pattern != b.pattern) {
@@ -374,6 +448,7 @@ struct cmd_params {
     bool                             verbose;
     bool                             progress;
     bool                             no_warmup;
+    bool                             rss;
     output_formats                   output_format;
     output_formats                   output_format_stderr;
 };
@@ -420,6 +495,7 @@ static const cmd_params cmd_params_defaults = {
     /* verbose              */ false,
     /* progress             */ false,
     /* no_warmup            */ false,
+    /* rss                  */ false,
     /* output_format        */ MARKDOWN,
     /* output_format_stderr */ NONE,
 };
@@ -440,6 +516,7 @@ static void print_usage(int /* argc */, char ** argv) {
     printf("  -v, --verbose                               verbose output\n");
     printf("  --progress                                  print test progress indicators\n");
     printf("  --no-warmup                                 skip warmup runs before benchmarking\n");
+    printf("  --rss                                       sample and report the peak resident set size of each test\n");
     printf("  -fitt, --fit-target <MiB>                   fit model to device memory with this margin per device in MiB (default: off)\n");
     printf("  -fitc, --fit-ctx <n>                        minimum ctx size for --fit-target (default: 0)\n");
     if (llama_supports_rpc()) {
@@ -509,6 +586,7 @@ static cmd_params parse_cmd_params(int argc, char ** argv) {
     params.delay                = cmd_params_defaults.delay;
     params.progress             = cmd_params_defaults.progress;
     params.no_warmup            = cmd_params_defaults.no_warmup;
+    params.rss                  = cmd_params_defaults.rss;
     params.offline              = cmd_params_defaults.offline;
 
     if (const char * env = getenv("HF_TOKEN")) {
@@ -1027,6 +1105,8 @@ static cmd_params parse_cmd_params(int argc, char ** argv) {
                 params.progress = true;
             } else if (arg == "--no-warmup") {
                 params.no_warmup = true;
+            } else if (arg == "--rss") {
+                params.rss = true;
             } else if (arg == "-fitt" || arg == "--fit-target") {
                 if (++i >= argc) {
                     invalid_param = true;
@@ -1481,6 +1561,7 @@ struct test {
     int                      n_depth;
     std::string              test_time;
     std::vector<uint64_t>    samples_ns;
+    double                   peak_rss_mb = 0.0;
 
     test(const cmd_params_instance & inst, const llama_model * lmodel, const llama_context * ctx) :
         cpu_info(get_cpu_info()),
@@ -1577,7 +1658,7 @@ struct test {
             "embeddings",
             "no_op_offload",  "no_host",        "repack",        "fit_target",    "fit_min_ctx",
             "n_prompt",       "n_gen",          "n_depth",
-            "test_time",      "avg_ns",         "stddev_ns",     "avg_ts",         "stddev_ts"
+            "test_time",      "avg_ns",         "stddev_ns",     "avg_ts",         "stddev_ts",     "peak_rss_mb"
         };
         return fields;
     }
@@ -1598,6 +1679,9 @@ struct test {
         }
         if (field == "avg_ts" || field == "stddev_ts") {
             return FLOAT;
+        }
+        if (field == "peak_rss_mb") {
+            return INT;
         }
         if (field == "load_mode" || field == "lazy_mode") {
             return STRING;
@@ -1683,7 +1767,8 @@ struct test {
                                             std::to_string(avg_ns()),
                                             std::to_string(stdev_ns()),
                                             std::to_string(avg_ts()),
-                                            std::to_string(stdev_ts()) };
+                                            std::to_string(stdev_ts()),
+                                            std::to_string((int64_t) std::llround(peak_rss_mb)) };
         return values;
     }
 
@@ -1870,6 +1955,9 @@ struct markdown_printer : public printer {
         if (field == "repack") {
             return 3;
         }
+        if (field == "peak_rss_mb") {
+            return 8;
+        }
 
         int width = std::max((int) field.length(), 10);
 
@@ -1924,6 +2012,9 @@ struct markdown_printer : public printer {
         }
         if (field == "fit_min_ctx") {
             return "fitc";
+        }
+        if (field == "peak_rss_mb") {
+            return "rss";
         }
         return field;
     }
@@ -2011,6 +2102,9 @@ struct markdown_printer : public printer {
         }
         if (params.fit_params_min_ctx.size() > 1 || params.fit_params_min_ctx != cmd_params_defaults.fit_params_min_ctx) {
             fields.emplace_back("fit_min_ctx");
+        }
+        if (params.rss) {
+            fields.emplace_back("peak_rss_mb");
         }
         fields.emplace_back("test");
         fields.emplace_back("t/s");
@@ -2428,6 +2522,11 @@ int llama_bench(int argc, char ** argv) {
             }
         }
 
+        rss_sampler rss;
+        if (params.rss) {
+            rss.start();
+        }
+
         for (int i = 0; i < params.reps; i++) {
             llama_memory_clear(llama_get_memory(ctx), false);
 
@@ -2499,6 +2598,10 @@ int llama_bench(int argc, char ** argv) {
 
             uint64_t t_ns = get_time_ns() - t_start;
             t.samples_ns.push_back(t_ns);
+        }
+
+        if (params.rss) {
+            t.peak_rss_mb = rss.stop_and_get_mb();
         }
 
         if (p) {
