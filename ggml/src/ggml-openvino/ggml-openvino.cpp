@@ -424,11 +424,13 @@ struct ggml_backend_openvino_buffer_context {
             // demand-zero pages instead (no L0, no memset) so they stay non-resident. KV and small
             // I/O buffers keep the L0 host tensor for zero-copy import (decode throughput).
             const bool strict_mmap = device_name == "NPU" && ggml_openvino_self_contained_mmap_enabled();
-            // 2 GiB keeps a large-context KV cache (~1 GiB at ctx 8K) on L0 while the bigger prefill
-            // compute buffer still goes lazy.
+            // Buffers of at least this size skip L0 host memory, in two cases: in strict mmap mode they go lazy
+            // (spill file when the spill is on, else demand-zero pages); on Windows NPU with the spill on they take
+            // the spill file. The buffer usage is not known at allocation, so this is any buffer of that size: the
+            // weights, and also a large KV cache or compute buffer. 2 GiB keeps a large-context KV cache (~1 GiB at
+            // ctx 8K) on L0 while the bigger prefill compute buffer still goes lazy.
             const size_t lazy_host_threshold =
                 (size_t) ggml_openvino_getenv_int("GGML_OPENVINO_LAZY_HOST_THRESHOLD_MB", 2048) * 1024 * 1024;
-            // Windows, spill on: big buffers (the weights) skip L0 host memory and go to the spill file
             bool spill_big = false;
 #ifdef _WIN32
             spill_big = device_name == "NPU" && ggml_openvino_spill_fraction() > 0;
