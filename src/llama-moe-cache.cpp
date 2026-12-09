@@ -1815,7 +1815,10 @@ struct llama_moe_cache::impl {
         // with fewer slots, the small ubatches that the source serves would run the moved layers from the host experts
         const int32_t n_min  = (int32_t) std::max<int64_t>(n_expert_used, std::min<int64_t>({ (int64_t) borrow_n_tokens*n_expert_used, n_expert, gs.n_slots }));
         if (n_fit < n_min || n_move < 1) {
-            LLAMA_LOG_INFO("%s: %s: not enough room in the compute buffer (%.2f MiB)\n", __func__, name, size/1024.0/1024.0);
+            // n_move >= 1 needs n_fit >= n_slots/(2*n_layers - 1)
+            const int64_t n_need = std::max<int64_t>(n_min, (gs.n_slots + 2*n_layers - 2)/(2*n_layers - 1));
+            LLAMA_LOG_INFO("%s: %s: the MoE cache does not use the compute buffer, %.2f MiB are free during generation and one layer needs %.2f MiB\n", __func__, name,
+                    size/1024.0/1024.0, (n_need + n_zero + 1)*slot_bytes/1024.0/1024.0);
             return false;
         }
 
