@@ -62,7 +62,8 @@ vec4 load_values(uint start, uint k) {
 
 void main() {
     const uint row = p.base_row + gl_WorkGroupID.x;
-    const uint padded_cols = ((p.K + 15) / 16) * 4;
+    // The row's 4-byte groups before the scale. Those after K are zero.
+    const uint padded_cols = p.dst_stride / 4 - 4;
     const uint dst_stride = p.dst_stride / 4;
     uint input_row = row;
     uint expert = 0;
@@ -104,7 +105,7 @@ void main() {
     }
     for (uint i = tid; i < padded_cols; i += 128) {
         fe4m3vec4 q;
-        saturatedConvertEXT(q, load_values(start, 4 * i) / scale);
+        saturatedConvertEXT(q, 4 * i < p.K ? load_values(start, 4 * i) / scale : vec4(0.0));
         data_d[out_start + i] = q;
     }
 }

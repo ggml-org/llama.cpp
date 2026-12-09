@@ -1778,12 +1778,8 @@ static constexpr uint32_t GGML_VK_SSM_PREFILL_R = 2;
 static constexpr uint32_t GGML_VK_FP8_CM2_MIN_M = 32;
 static constexpr uint32_t GGML_VK_FP8_CM2_MIN_N = 32;
 static constexpr uint32_t GGML_VK_FP8_CM2_MAX_BK = 128;
+static constexpr uint32_t GGML_VK_FP8_CM2_BK = 64;
 static constexpr uint32_t GGML_VK_FP8_CM2_LARGE_TILE = 128;
-
-static bool ggml_vk_fp8_cm2_staging_fits(const vk_device & device, uint32_t bm, uint32_t bn, uint32_t bk) {
-    const uint32_t staging_bytes = (bm + bn) * (bk + 16);
-    return staging_bytes + device->coopmat2_reserved_shmem <= device->properties.limits.maxComputeSharedMemorySize;
-}
 
 #if defined(VK_NV_cooperative_matrix2) && defined(GGML_VULKAN_COOPMAT2_GLSLC_SUPPORT)
 static constexpr uint32_t GGML_VK_FP8_CM2_WG_SIZE = 256;
@@ -3955,31 +3951,23 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
 #endif
 #if defined(VK_NV_cooperative_matrix2) && defined(GGML_VULKAN_COOPMAT2_GLSLC_SUPPORT) && defined(GGML_VULKAN_FLOAT_E4M3_GLSLC_SUPPORT)
     if (device->coopmat2_fp8_support) {
-        const uint32_t bk = std::max(32u, device->coopmat2_fp8_k);
-        const uint32_t bm_small = GGML_VK_FP8_CM2_MIN_M;
-        const uint32_t bn_small = GGML_VK_FP8_CM2_MIN_N;
-        const uint32_t tile_large = GGML_VK_FP8_CM2_LARGE_TILE;
+        // The f32 accumulators limit the tile size per invocation, so the large tile uses fewer invocations
+        // rather than a larger tile. Larger and smaller BK were both slower.
+        const uint32_t bk = GGML_VK_FP8_CM2_BK;
         const std::vector<vk_tile_config> tc_fp8 = {
-            {{GGML_VK_FP8_CM2_WG_SIZE, bm_small, bn_small, GGML_VK_FP8_CM2_MAX_BK, 0}, {bm_small, bn_small, 1}, 16},
-            {{GGML_VK_FP8_CM2_WG_SIZE, 64, 64, bk, 0}, {64, 64, 1}, 16},
-            {{GGML_VK_FP8_CM2_WG_SIZE, tile_large, tile_large, bk, 0}, {tile_large, tile_large, 1}, 16},
+            {{GGML_VK_FP8_CM2_WG_SIZE,  64,  64, bk, 0}, { 64,  64, 1}, 16},
+            {{GGML_VK_FP8_CM2_WG_SIZE, 128, 128, bk, 0}, {128, 128, 1}, 16},
+            {{128,                     128,  64, bk, 0}, {128,  64, 1}, 16},
         };
         const spec_fn_t fp8_spec = [&](const std::vector<uint32_t> & tile, bool aligned) {
             return std::vector<uint32_t>{tile[0], tile[1], tile[2], tile[3], tile[4], aligned ? 1u : 0u, device->subgroup_size};
         };
-        const spec_fn_t fp8_dense_spec = [&](const std::vector<uint32_t> & tile, bool aligned) {
-            auto spec = fp8_spec(tile, aligned);
-            const bool stage_tile = tile[1] == tile[2] && tile[1] * tile[3] == tile[0] * 16;
-            const bool stage = aligned && stage_tile && ggml_vk_fp8_cm2_staging_fits(device, tile[1], tile[2], tile[3]);
-            spec.push_back(stage);
-            return spec;
-        };
         create_mm_pipelines({GGML_TYPE_F8_E4M3, GGML_TYPE_F8_E4M3, false, false}, tc_fp8, "matmul_f8_e4m3_f8_e4m3_cm2",
                             matmul_f8_e4m3_f8_e4m3_cm2_len, matmul_f8_e4m3_f8_e4m3_cm2_data,
-                            sizeof(vk_mat_mat_push_constants), 4, fp8_dense_spec);
+                            sizeof(vk_mat_mat_push_constants), 4, fp8_spec);
         create_mm_pipelines({GGML_TYPE_F8_E4M3, GGML_TYPE_F8_E4M3, false, false, true}, tc_fp8, "matmul_f8_e4m3_f8_e4m3_cm2",
                             matmul_f8_e4m3_f8_e4m3_cm2_len, matmul_f8_e4m3_f8_e4m3_cm2_data,
-                            sizeof(vk_mat_mat_push_constants), 4, fp8_dense_spec);
+                            sizeof(vk_mat_mat_push_constants), 4, fp8_spec);
         const std::vector<vk_tile_config> tc_fp8_id = {
             {{GGML_VK_FP8_CM2_WG_SIZE, 32, 32, GGML_VK_FP8_CM2_MAX_BK, 0}, {32, 32, 1}, 16},
             {{GGML_VK_FP8_CM2_WG_SIZE, 64, 64, GGML_VK_FP8_CM2_MAX_BK, 0}, {64, 64, 1}, 16},
@@ -5665,6 +5653,7 @@ vk_device ggml_vk_get_device(size_t idx) {
                      found_fp32_256 = false;
                 bool found_bf16_128 = false,
                      found_bf16_256 = false;
+                bool found_fp8_128 = false;
                 // need to support fp16*fp16 with fp16/fp32 accumulator, for workgroupsize 128
                 // with 32x16x16 and 256 with 32x32x16.
                 for (auto &prop : flexible_dimensions) {
@@ -5672,13 +5661,19 @@ vk_device ggml_vk_get_device(size_t idx) {
                         prop.scope == VK_SCOPE_WORKGROUP_KHR) {
 
 #if defined(GGML_VULKAN_FLOAT_E4M3_GLSLC_SUPPORT)
-                        if (can_use_fp8 && vk12_features.shaderInt8 && prop.workgroupInvocations == GGML_VK_FP8_CM2_WG_SIZE &&
+                        if (can_use_fp8 && vk12_features.shaderInt8 &&
                             prop.AType == VK_COMPONENT_TYPE_FLOAT8_E4M3_EXT && prop.BType == VK_COMPONENT_TYPE_FLOAT8_E4M3_EXT &&
                             prop.CType == VK_COMPONENT_TYPE_FLOAT32_KHR && prop.ResultType == VK_COMPONENT_TYPE_FLOAT32_KHR &&
                             GGML_VK_FP8_CM2_MIN_M % prop.MGranularity == 0 && GGML_VK_FP8_CM2_MIN_N % prop.NGranularity == 0 &&
-                            GGML_VK_FP8_CM2_MAX_BK % prop.KGranularity == 0 &&
-                            (device->coopmat2_fp8_k == 0 || prop.KGranularity < device->coopmat2_fp8_k)) {
-                            device->coopmat2_fp8_k = prop.KGranularity;
+                            GGML_VK_FP8_CM2_BK % prop.KGranularity == 0) {
+                            // The large matmul tile uses 128 invocations, the other tiles use 256.
+                            if (prop.workgroupInvocations == 128) {
+                                found_fp8_128 = true;
+                            }
+                            if (prop.workgroupInvocations == GGML_VK_FP8_CM2_WG_SIZE &&
+                                (device->coopmat2_fp8_k == 0 || prop.KGranularity < device->coopmat2_fp8_k)) {
+                                device->coopmat2_fp8_k = prop.KGranularity;
+                            }
                         }
 #endif
                         if (prop.AType == VK_COMPONENT_TYPE_FLOAT16_KHR &&
@@ -5775,7 +5770,7 @@ vk_device ggml_vk_get_device(size_t idx) {
                     device->coopmat2_decode_vector = coopmat2_decode_vector_support && coopmat2_decode_vector_features.cooperativeMatrixDecodeVector;
                     device->coopmat2_reserved_shmem = coopmat2_props.cooperativeMatrixWorkgroupScopeReservedSharedMemory;
                 }
-                device->coopmat2_fp8_support = device->coopmat2_fp8_k != 0 && device->coopmat2 &&
+                device->coopmat2_fp8_support = device->coopmat2_fp8_k != 0 && found_fp8_128 && device->coopmat2 &&
                     coopmat2_props.cooperativeMatrixWorkgroupScopeMaxWorkgroupSize >= GGML_VK_FP8_CM2_WG_SIZE &&
                     device->properties.limits.maxComputeWorkGroupInvocations >= GGML_VK_FP8_CM2_WG_SIZE &&
                     device->properties.limits.maxComputeWorkGroupSize[0] >= GGML_VK_FP8_CM2_WG_SIZE;
@@ -7706,14 +7701,19 @@ static uint64_t ggml_vk_fp8_a_index_range(uint32_t index_size) {
 }
 
 static uint64_t ggml_vk_fp8_row_stride(const vk_device & device, uint64_t k, uint64_t rows) {
+    if (!device->coopmat2_fp8_support) {
+        return ggml_vk_align_size(k + 16, 16);
+    }
+    // The CM2 shader reads whole K tiles of up to 128 values, so the zeros before the scale cover them.
+    const uint64_t row = ggml_vk_align_size(k, 128) + 16;
     // Align CM2 loads when the extra padding is small.
-    if (device->coopmat2_fp8_support && k >= 2048) {
-        const uint64_t stride = ggml_vk_align_size(k + 16, 128);
+    if (k >= 2048) {
+        const uint64_t stride = ggml_vk_align_size(row, 128);
         if (rows <= device->properties.limits.maxStorageBufferRange / stride) {
             return stride;
         }
     }
-    return ggml_vk_align_size(k + 16, 16);
+    return ggml_vk_align_size(row, 16);
 }
 
 struct vk_fp8_quantization {
@@ -7755,6 +7755,10 @@ static vk_fp8_quantization ggml_vk_get_fp8_quantization(const vk_device & device
         return {};
     }
     const uint32_t a_index_size = ggml_vk_fp8_a_index_size(device, a);
+    // The CM2 shader addresses A in 16-byte units, with the batch layout of the other types.
+    if (device->coopmat2_fp8_support && (a_index_size != 16 || (a->ne[3] > 1 && a->nb[3] != a->ne[2] * a->nb[2]))) {
+        return {};
+    }
     const uint64_t a_bytes = ggml_nbytes(a);
     if ((!device->shader_64b_indexing && a_bytes > range) || a_bytes > ggml_vk_fp8_a_index_range(a_index_size)) {
         return {};
@@ -7948,13 +7952,12 @@ static bool ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
     const bool aligned = quantize_y_fp8 ? ggml_vk_fp8_a_aligned(ctx->device, src0, fp8_a_index_size) : can_align && ne10 == kpad;
     const bool aligned_k_tail = can_align && f16_cm1 && ne10 % matmul_fp16_vector_width == 0;
     const bool needs_64b_indexing = ggml_nbytes(src0) > ctx->device->properties.limits.maxStorageBufferRange;
-    // Keep using the smaller staged tile if a column of large tiles would leave SMs idle.
+    // Keep using the smaller tile if a column of large tiles would leave SMs idle.
     const uint32_t fp8_small_tile_n_max =
         CEIL_DIV(ne01, GGML_VK_FP8_CM2_LARGE_TILE) < ctx->device->shader_core_count ?
         2 * GGML_VK_FP8_CM2_LARGE_TILE : GGML_VK_FP8_CM2_LARGE_TILE;
     const bool narrow_fp8 = quantize_y_fp8 && aligned && ctx->device->coopmat2_fp8_support &&
-        !ctx->device->disable_narrow_mul_mat && ne11 <= fp8_small_tile_n_max && ne12 == 1 && ne13 == 1 &&
-        ggml_vk_fp8_cm2_staging_fits(ctx->device, GGML_VK_FP8_CM2_MIN_M, GGML_VK_FP8_CM2_MIN_N, GGML_VK_FP8_CM2_MAX_BK);
+        !ctx->device->disable_narrow_mul_mat && ne11 <= fp8_small_tile_n_max && ne12 == 1 && ne13 == 1;
     if (use_stream_k && (!aligned || (narrow_fp8 && !ctx->device->force_stream_k))) {
         mmp_map = regular_mmp_map;
         use_stream_k = false;
@@ -7994,7 +7997,7 @@ static bool ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
     }
 
     // Reserve extra storage in the N dimension for the Y matrix, so we can avoid bounds-checking
-    uint32_t padded_n = qy_needs_dequant ? ROUNDUP_POW2(ne11, pipeline->wg_denoms[1]) : ne11;
+    uint32_t padded_n = (qy_needs_dequant || quantize_y_fp8) ? ROUNDUP_POW2(ne11, pipeline->wg_denoms[1]) : ne11;
     const uint64_t x_ne = ggml_nelements(src0);
     // 128 elements per Q8_1 x4 block
     const uint64_t y_ne = padded_n * ne10 * ne12 * ne13;
@@ -8003,7 +8006,7 @@ static bool ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
     const uint64_t qx_sz = ggml_type_size(src0->type) * x_ne / ggml_blck_size(src0->type);
     const uint64_t qy_sz = ggml_type_size(src1->type) * y_ne / ggml_blck_size(src1->type);
     const uint64_t x_sz = !qx_needs_dequant ? qx_sz : sizeof(ggml_fp16_t) * x_ne;
-    const uint64_t y_sz = quantize_y_fp8 ? fp8_stride * fp8_rows : quantize_y ? (ggml_vk_align_size(y_ne, 128) * ggml_type_size(GGML_TYPE_Q8_1) / ggml_blck_size(GGML_TYPE_Q8_1)) : (y_f32_kernel ? sizeof(float) * y_ne : sizeof(ggml_fp16_t) * y_ne);
+    const uint64_t y_sz = quantize_y_fp8 ? fp8_stride * (fp8_rows + padded_n - ne11) : quantize_y ? (ggml_vk_align_size(y_ne, 128) * ggml_type_size(GGML_TYPE_Q8_1) / ggml_blck_size(GGML_TYPE_Q8_1)) : (y_f32_kernel ? sizeof(float) * y_ne : sizeof(ggml_fp16_t) * y_ne);
     const uint64_t d_sz = sizeof(float) * d_ne;
 
     vk_pipeline to_fp16_vk_0 = nullptr;
