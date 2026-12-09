@@ -15410,6 +15410,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         // Empty src0
         test_cases.emplace_back(new test_concat(type, {0, 64, 1, 1}, 33, 0, 16));
     }
+    // 4D and multi-width transposed src1 (1/2/4/8-byte element sizes)
+    for (ggml_type type : { GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_I8, GGML_TYPE_I64 }) {
+        test_cases.emplace_back(new test_concat(type, {3, 64, 3, 2}, 33, 0, 16));
+    }
+    test_cases.emplace_back(new test_concat(GGML_TYPE_F32, {256, 64, 1, 1}, 33, 0, 16));
 
 
     for (ggml_sort_order order : {GGML_SORT_ORDER_ASC, GGML_SORT_ORDER_DESC}) {

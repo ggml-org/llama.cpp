@@ -202,6 +202,79 @@ static __global__ void __launch_bounds__(CUDA_CONCAT_BLOCK_SIZE)
     }
 }
 
+// 32x32 shared-memory tile kernel for dim=0 concat with transposed src1 (coalesced src1 reads and dst writes)
+template <typename T>
+static __global__ void __launch_bounds__(256)
+    concat_non_cont_dim0_src1_t(
+        const char * GGML_CUDA_RESTRICT src0,
+        const char * GGML_CUDA_RESTRICT src1,
+              char * GGML_CUDA_RESTRICT dst,
+           int64_t   ne00,
+           int64_t   ne1,
+           int64_t   ne2,
+          uint64_t   nb01,
+          uint64_t   nb02,
+          uint64_t   nb03,
+          uint64_t   nb10,
+          uint64_t   nb12,
+          uint64_t   nb13,
+           int64_t   ne0,
+          uint64_t   nb1,
+          uint64_t   nb2,
+          uint64_t   nb3) {
+    __shared__ T tile[32][33];
+
+    const int64_t i23 = blockIdx.z;
+    const int64_t i3  = i23 / ne2;
+    const int64_t i2  = i23 - i3 * ne2;
+
+    const int64_t tile_i0 = (int64_t) blockIdx.x * 32;
+    const int64_t tile_i1 = (int64_t) blockIdx.y * 32;
+
+    const int tx = threadIdx.x;
+    const int ty = threadIdx.y;
+
+    ggml_cuda_pdl_sync();
+
+    const char * s0_base = src0 + i3 * nb03 + i2 * nb02;
+    const char * s1_base = src1 + i3 * nb13 + i2 * nb12;
+    char *       d_base  = dst  + i3 * nb3  + i2 * nb2;
+
+    // uniform across the block so all threads reach __syncthreads()
+    if (tile_i0 + 32 > ne00) {
+        const int64_t i1_read = tile_i1 + tx;
+        if (i1_read < ne1) {
+            const char * s1_row = s1_base + i1_read * sizeof(T);
+#pragma unroll
+            for (int dy = 0; dy < 32; dy += 8) {
+                const int64_t i0 = tile_i0 + ty + dy;
+                if (i0 >= ne00 && i0 < ne0) {
+                    tile[ty + dy][tx] = *reinterpret_cast<const T *>(s1_row + (i0 - ne00) * nb10);
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    const int64_t i0_write = tile_i0 + tx;
+    if (i0_write < ne0) {
+        const bool from_s0 = (i0_write < ne00);
+#pragma unroll
+        for (int dy = 0; dy < 32; dy += 8) {
+            const int64_t i1_write = tile_i1 + ty + dy;
+            if (i1_write < ne1) {
+                T val;
+                if (from_s0) {
+                    val = *reinterpret_cast<const T *>(s0_base + i1_write * nb01 + i0_write * sizeof(T));
+                } else {
+                    val = tile[tx][ty + dy];
+                }
+                *reinterpret_cast<T *>(d_base + i1_write * nb1 + i0_write * sizeof(T)) = val;
+            }
+        }
+    }
+}
+
 // non-contiguous kernel (slow)
 template <typename T, int dim>
 static __global__ void __launch_bounds__(CUDA_CONCAT_BLOCK_SIZE)
@@ -263,6 +336,32 @@ static void concat_cuda(const ggml_tensor * src0, const ggml_tensor * src1, ggml
         CUDA_CHECK(cudaMemcpyAsync((char *) dst->data + size0, src1->data, size1, cudaMemcpyDeviceToDevice, stream));
     } else {
         GGML_ASSERT(!ggml_is_quantized(src0->type));
+
+        if (dim == 0 &&
+                dst->ne[1] >= 32 && src1->ne[0] >= 32 &&
+                src0->nb[0] == sizeof(T) && src1->nb[1] == sizeof(T) && src1->nb[0] > sizeof(T) &&
+                dst->nb[0] == sizeof(T) &&
+                src0->ne[1] == dst->ne[1] && src0->ne[2] == dst->ne[2] && src0->ne[3] == dst->ne[3] &&
+                src1->ne[1] == dst->ne[1] && src1->ne[2] == dst->ne[2] && src1->ne[3] == dst->ne[3] &&
+                dst->ne[2] > 0 && dst->ne[3] > 0 &&
+                src0->ne[0] >= 0 && dst->ne[0] > 0 &&
+                dst->ne[0] <= (int64_t) INT32_MAX * 32 &&
+                dst->ne[1] <= 65535 * 32 &&
+                dst->ne[2] <= 65535 && dst->ne[3] <= 65535 &&
+                dst->ne[2] * dst->ne[3] <= 65535) {
+            const dim3 grid_dim_t(static_cast<unsigned int>((dst->ne[0] + 31) / 32),
+                                  static_cast<unsigned int>((dst->ne[1] + 31) / 32),
+                                  static_cast<unsigned int>(dst->ne[2] * dst->ne[3]));
+            const dim3 block_dim_t(32, 8, 1);
+            const ggml_cuda_kernel_launch_params launch_params(grid_dim_t, block_dim_t, 0, stream);
+            ggml_cuda_kernel_launch(concat_non_cont_dim0_src1_t<T>, launch_params,
+                (const char *) src0->data, (const char *) src1->data, (char *) dst->data,
+                src0->ne[0], dst->ne[1], dst->ne[2],
+                src0->nb[1], src0->nb[2], src0->nb[3],
+                src1->nb[0], src1->nb[2], src1->nb[3],
+                dst->ne[0], dst->nb[1], dst->nb[2], dst->nb[3]);
+            return;
+        }
 
         const int64_t total_elems = ggml_nelements(dst);
         const bool use_flat = dst->ne[0] <= CUDA_CONCAT_BLOCK_SIZE / 2
