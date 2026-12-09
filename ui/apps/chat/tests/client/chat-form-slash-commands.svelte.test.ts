@@ -355,10 +355,7 @@ describe('/cwd command in the chat input', () => {
 
 		await tick();
 
-		const pickers = screen.component.getPickers();
-
-		pickers.handleWorkingDirectoryOpen();
-		await tick();
+		const pickers = await openTypedCwd(screen, '/cwd |');
 
 		screen.component.typeAt('/cwd /|');
 		expect(pickers.workingDirectoryQuery).toBe('/');
