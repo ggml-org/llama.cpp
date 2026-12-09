@@ -382,6 +382,9 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
         // the sink logit t is per query: exp(s - t)/(1 + sum(exp(s - t))) = exp(s)/(exp(t) + sum(exp(s))), with a zero sink
         bias = ggml_sub(ctx0, bias, sinks);
 
+        // before the KV stores, so the attention stays with its KV cache under partial offload
+        ggml_build_forward_expand(gf, bias);
+
         // one zero tensor per head count for the whole graph
         ggml_tensor *& zero = zero_sinks[n_head];
         if (!zero) {
