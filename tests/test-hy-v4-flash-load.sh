@@ -20,13 +20,13 @@ FIXTURE=$FIXTURE_DIR/tiny.gguf
 
 if [ ! -x "$BIN" ]; then
     echo "SKIP: $BIN is not built"
-    exit 0
+    exit 77
 fi
 
 if [ ! -f "$FIXTURE" ]; then
     echo "building the fixture (gguf-py only, no download)"
     python3 "$ROOT/tests/hyv4/make_fixture.py" "$FIXTURE" || {
-        echo "SKIP: could not write the fixture"; exit 0; }
+        echo "SKIP: could not write the fixture"; exit 77; }
 fi
 
 MODELS=("$FIXTURE")

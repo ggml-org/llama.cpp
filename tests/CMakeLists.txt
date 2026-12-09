@@ -191,6 +191,35 @@ if (NOT WIN32 AND LLAMA_BUILD_SERVER)
 endif()
 
 if (NOT WIN32)
+    # hy_v4_flash (ggml-org#32960): the fixture is written by gguf-py in seconds and the row is CPU-only, so
+    # it runs wherever llama-cli is built. A missing binary or fixture exits 77, which ctest reports as SKIP.
+    llama_test_cmd(
+        ${CMAKE_CURRENT_SOURCE_DIR}/test-hy-v4-flash-load.sh
+        NAME test-hy-v4-flash-load
+        ARGS ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/llama-cli
+    )
+    set_tests_properties(test-hy-v4-flash-load PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 900)
+
+    # the gemma4 surface this branch carries: a published vocab file must parse as gemma4, nothing to decode
+    llama_test_cmd(
+        ${CMAKE_CURRENT_SOURCE_DIR}/test-gemma4-load.sh
+        NAME test-gemma4-load
+        ARGS ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/llama-cli
+    )
+    set_tests_properties(test-gemma4-load PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+
+    # a MODEL_TENSORS row that names an enum with no BPE string makes get_tensor_name_map() raise, so the
+    # file cannot be converted at all. Needs a llama.cpp checkout to compare against; SKIPs (77) without one.
+    find_package(Python3 COMPONENTS Interpreter QUIET)
+    if (Python3_Interpreter_FOUND)
+        llama_test_cmd(
+            ${Python3_EXECUTABLE}
+            NAME test-vocab-kv-drift
+            ARGS ${CMAKE_CURRENT_SOURCE_DIR}/test-vocab-kv-drift.py
+        )
+        set_tests_properties(test-vocab-kv-drift PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+    endif()
+
     llama_test_cmd(
         ${CMAKE_CURRENT_SOURCE_DIR}/test-tokenizers-repo.sh
         NAME test-tokenizers-ggml-vocabs

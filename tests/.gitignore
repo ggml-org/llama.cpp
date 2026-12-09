@@ -9,3 +9,5 @@ ggml-common.h
 !peg-parser
 !ergo/
 !ergo/*
+!hyv4/
+!hyv4/*

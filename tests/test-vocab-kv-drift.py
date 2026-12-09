@@ -69,6 +69,22 @@ def resolve_reference(explicit: str | None) -> Path | None:
     return None
 
 
+def reference_stamp(ref: Path) -> str:
+    """HEAD sha and commit date of the reference, so a stale checkout is visible in the output."""
+    import subprocess
+
+    def git(*a: str) -> str:
+        try:
+            return subprocess.run(["git", "-C", str(ref), *a], capture_output=True, text=True,
+                                  timeout=10).stdout.strip()
+        except Exception:
+            return ""
+
+    sha = git("rev-parse", "--short=10", "HEAD")
+    date = git("show", "-s", "--format=%cs", "HEAD")
+    return f"{sha} {date}" if sha and date else "not a git checkout"
+
+
 def load_constants(path: Path, name: str):
     spec = importlib.util.spec_from_file_location(name, path)
     assert spec and spec.loader
@@ -115,7 +131,7 @@ def main() -> int:
     ref = resolve_reference(args.reference)
     if ref is None:
         print("SKIP: no llama.cpp reference checkout (tests/references/README.md)")
-        return 0
+        return 77
 
     ref_mod = load_constants(ref / "gguf-py" / "gguf" / "constants.py", "_ref_constants")
     our_mod = load_constants(ROOT / "gguf-py" / "gguf" / "constants.py", "_our_constants")
@@ -161,7 +177,7 @@ def main() -> int:
         failures.append("no extension archs found: this test is comparing the wrong pair of trees")
 
     if not args.quiet:
-        print(f"reference: {ref}")
+        print(f"reference: {ref} ({reference_stamp(ref)})")
         print(f"  archs={len(ref_tab)} kv_keys={len(ref_kv)}")
         print(f"vendored:  archs={len(our_tab)} kv_keys={len(our_kv)}")
         print(f"extension archs ({len(extension)}): {', '.join(extension)}")

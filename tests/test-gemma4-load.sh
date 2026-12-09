@@ -20,7 +20,7 @@ BIN=${1:-${LLAMA_CLI:-$ROOT/build/bin/llama-cli}}
 
 if [ ! -x "$BIN" ]; then
     echo "SKIP: $BIN is not built"
-    exit 0
+    exit 77
 fi
 
 MODELS=("$ROOT/models/ggml-vocab-gemma-4.gguf")
