@@ -571,6 +571,36 @@ static ggml_backend_opencl_context * ggml_cl_init(ggml_backend_dev_t dev) {
     }
 #endif // GGML_OPENCL_USE_ADRENO_BIN_KERNELS
 
+#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
+    {
+        const char * env = getenv("GGML_OPENCL_FA_WITH_MALU");
+        const bool requested = env && atoi(env) != 0;
+        size_t pf_size = 0;
+        size_t q1_size = 0;
+        const bool bin_load = (use_adreno_bin_kernels(backend_ctx.get()) &&
+                                    backend_ctx->get_adreno_bin_kernel("flash_attn_f32_f16_d128_malu", &pf_size) && pf_size > 0 &&
+                                    backend_ctx->get_adreno_bin_kernel("flash_attn_f32_f16_d256_malu", &pf_size) && pf_size > 0 &&
+                                    backend_ctx->get_adreno_bin_kernel("flash_attn_f32_f16_d512_malu", &pf_size) && pf_size > 0 &&
+                                    backend_ctx->get_adreno_bin_kernel("flash_attn_f32_f16_d128_q1_malu", &q1_size) && q1_size > 0);
+         backend_ctx->fa_malu.enabled = requested && backend_ctx->gpu_family == GPU_FAMILY::ADRENO &&
+                                        strstr(backend_ctx->device_name.c_str(), "850") &&
+                                        bin_load;
+        if (requested && !backend_ctx->fa_malu.enabled) {
+            GGML_LOG_WARN("ggml_opencl: FA MALU needs Adreno 850 and its kernels in the bin kernel library, it is disabled\n");
+        }
+        if (backend_ctx->fa_malu.enabled) {
+            cl_ulong gmem = 0;
+            size_t   ret  = 0;
+            if (clGetDeviceInfo(device, CL_DEVICE_ONCHIP_GLOBAL_MEM_SIZE_QCOM, sizeof(gmem), &gmem, &ret) != CL_SUCCESS || ret > sizeof(gmem)) {
+                gmem = 0;
+            }
+            backend_ctx->fa_malu.gmem_size = MIN((size_t) gmem, GGML_CL_FA_MALU_GMEM_MAX);
+            backend_ctx->fa_malu.enabled   = backend_ctx->fa_malu.gmem_size >= GGML_CL_FA_MALU_GMEM_MIN;
+            GGML_LOG_INFO("ggml_opencl: on-chip GMEM %zu KB, FA MALU uses %zu KB\n", (size_t) gmem / 1024, backend_ctx->fa_malu.gmem_size / 1024);
+        }
+    }
+#endif // GGML_OPENCL_USE_ADRENO_KERNELS
+
     cl_int err;
 
     // A local ref of cl_context for convenience
@@ -1653,6 +1683,9 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
                 return false;
             }
 #ifdef GGML_OPENCL_USE_ADRENO_KERNELS
+            if (ggml_cl_flash_attn_malu_can_use(backend_ctx, op)) {
+                return true;
+            }
             if (use_fa_bin_kernels_prefill(backend_ctx, op->src[0], op->src[1], op->src[2])) {
                 return true;
             }

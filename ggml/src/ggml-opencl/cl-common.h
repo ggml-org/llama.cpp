@@ -36,6 +36,17 @@ typedef const void * (*get_adreno_bin_kernel_func_t)(
 
 #include <CL/cl.h>
 
+// cl_qcom_onchip_global_memory, not in the Khronos headers
+#ifndef CL_MEM_ONCHIP_GLOBAL_QCOM
+#define CL_MEM_ONCHIP_GLOBAL_QCOM        0x41A2
+#endif
+#ifndef CL_MEM_ONCHIP_GLOBAL_OFFSET_QCOM
+#define CL_MEM_ONCHIP_GLOBAL_OFFSET_QCOM 0x41A3
+#endif
+#ifndef CL_DEVICE_ONCHIP_GLOBAL_MEM_SIZE_QCOM
+#define CL_DEVICE_ONCHIP_GLOBAL_MEM_SIZE_QCOM 0x41A4
+#endif
+
 #include <inttypes.h>
 #include <string.h>
 
@@ -445,6 +456,7 @@ static void populateProfilingInfo(
 struct ggml_backend_opencl_context;
 #ifdef GGML_OPENCL_USE_ADRENO_KERNELS
 void ggml_cl_adreno_xmem_attn_release_scratch(ggml_backend_opencl_context * backend_ctx);
+void ggml_cl_fa_malu_release(ggml_backend_opencl_context * backend_ctx);
 #endif
 
 
@@ -481,6 +493,8 @@ struct ggml_opencl_fa_kernels {
     // FA bin kernels
 #ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     cl_kernel kernel_flash_attn_f32_f16_bin;
+    std::map<std::pair<int, int>, cl_kernel> kernel_flash_attn_f32_f16_malu;
+    cl_kernel kernel_flash_attn_f32_f16_d128_q1_malu = nullptr;
 
     cl_kernel kernel_repack_q_for_wmm;
     cl_kernel kernel_repack_k_for_wmm;
@@ -645,6 +659,28 @@ struct ggml_cl_adreno_xmem_attn_state {
 
     ggml_cl_adreno_xmem_attn_scratch scratch;
 };
+
+struct ggml_cl_fa_malu_state {
+    bool enabled = false;
+    size_t gmem_size = 0;
+    cl_mem gmem = nullptr;
+    cl_mem gmem_sub[3] = {};
+    cl_mem gmem_img[3] = {};
+};
+
+// prefill MALU FA stages Q (f16) in on-chip GMEM, work-group i uses slot i % GGML_CL_FA_MALU_Q_SLOTS (WG_IN_GMEM in the kernel),
+// one slot of 4 sub-groups x 64 rows x 128 dims
+static constexpr size_t GGML_CL_FA_MALU_GMEM_MAX = 12u * 1024 * 1024;
+static constexpr size_t GGML_CL_FA_MALU_KV_GMEM  = 4;
+static constexpr size_t GGML_CL_FA_MALU_Q_SLOT   = 4 * 64 * 128;
+static constexpr size_t GGML_CL_FA_MALU_Q_SLOTS  = 72;
+static constexpr size_t GGML_CL_FA_MALU_GMEM_MIN = (GGML_CL_FA_MALU_Q_SLOTS * GGML_CL_FA_MALU_Q_SLOT + 2 * GGML_CL_FA_MALU_KV_GMEM) * sizeof(ggml_fp16_t);
+
+// decode MALU FA keeps the scores of one row in local memory, from offset GGML_CL_FA_MALU_DEC_OFFSET.
+// The bin kernel flash_attn_f32_f16_d128_q1_malu is built with -DMAX_CTX_SIZE=7168 -DBDLM_OFFSET=512 to match.
+static constexpr int GGML_CL_FA_MALU_DEC_LOCAL  = 1024 * 7;
+static constexpr int GGML_CL_FA_MALU_DEC_OFFSET = 512;
+static constexpr int GGML_CL_FA_MALU_DEC_MAX_KV = GGML_CL_FA_MALU_DEC_LOCAL - GGML_CL_FA_MALU_DEC_OFFSET;
 #endif
 
 // backend context
@@ -848,6 +884,7 @@ struct ggml_backend_opencl_context {
     ggml_opencl_fa_kernels fa;
 #ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     ggml_cl_adreno_xmem_attn_state adreno_xmem_attn;
+    ggml_cl_fa_malu_state fa_malu;
 #endif
     ggml_opencl_get_rows_kernels get_rows = {};
     ggml_opencl_set_rows_kernels set_rows = {};
@@ -1140,6 +1177,7 @@ struct ggml_backend_opencl_context {
             dequant_f16_pool.clear();
 #ifdef GGML_OPENCL_USE_ADRENO_KERNELS
             ggml_cl_adreno_xmem_attn_release_scratch(this);
+            ggml_cl_fa_malu_release(this);
 #endif
         }
     }
