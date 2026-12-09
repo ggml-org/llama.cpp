@@ -128,7 +128,7 @@ class CohereAsrV2AudioModel(MmprojModel):
         fe = self.preprocessor_config["feature_extractor"]
         sr, n_fft = fe["sampling_rate"], fe["n_fft"]
         fb = mel_filter_bank(num_frequency_bins=n_fft // 2 + 1, num_mel_filters=fe["feature_size"], min_frequency=0.0,
-                             max_frequency=sr / 2, sampling_rate=sr, norm="slaney", mel_scale="slaney", dtype=np.float32)
+                             max_frequency=sr / 2, sampling_rate=sr, norm="slaney", mel_scale="slaney").astype(np.float32)
         yield self.format_tensor_name(gguf.MODEL_TENSOR.A_ENC_MEL_FILTERS, suffix=""), torch.from_numpy(np.ascontiguousarray(fb.T))
         yield self.format_tensor_name(gguf.MODEL_TENSOR.A_ENC_WINDOW, suffix=""), torch.hann_window(fe["win_length"], periodic=False)
 
