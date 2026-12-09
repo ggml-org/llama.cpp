@@ -3515,15 +3515,47 @@ class llama_io_read_file : public llama_io_read_i {
 public:
     llama_io_read_file(llama_file * f) : file(f) {}
 
+    ~llama_io_read_file() {
+        for (auto * event : events) {
+            ggml_backend_event_synchronize(event);
+            ggml_backend_event_free(event);
+        }
+        for (auto * buf : host_buffers) {
+            ggml_backend_buffer_free(buf);
+        }
+        if (upload_backend) {
+            ggml_backend_free(upload_backend);
+        }
+    }
+
     void read(void * dst, size_t size) override {
         file->read_raw(dst, size);
         size_read += size;
     }
 
     void read_tensor(ggml_tensor * tensor, size_t offset, size_t size) override {
-        temp_buffer.resize(size);
-        read(temp_buffer.data(), size);
-        ggml_backend_tensor_set(tensor, temp_buffer.data(), offset, size);
+        if (!init_upload(tensor)) {
+            temp_buffer.resize(size);
+            read(temp_buffer.data(), size);
+            ggml_backend_tensor_set(tensor, temp_buffer.data(), offset, size);
+            return;
+        }
+
+        // same scheme as the model loader: the next chunk is read from the file while the previous one uploads
+        for (size_t done = 0; done < size; ) {
+            const size_t n = std::min(buffer_size, size - done);
+
+            ggml_backend_event_synchronize(events[buffer_idx]);
+            read(host_ptrs[buffer_idx], n);
+            ggml_backend_tensor_set_async(upload_backend, tensor, host_ptrs[buffer_idx], offset + done, n);
+            ggml_backend_event_record(events[buffer_idx], upload_backend);
+
+            done += n;
+            buffer_idx = (buffer_idx + 1) % n_buffers;
+        }
+
+        // the caller may change the tensor once this returns (e.g. clearing the cells of a failed restore)
+        ggml_backend_synchronize(upload_backend);
     }
 
     size_t n_bytes() override {
@@ -3531,9 +3563,77 @@ public:
     }
 
 private:
+    // returns true if `tensor` can be uploaded asynchronously from pinned memory
+    bool init_upload(const ggml_tensor * tensor) {
+        if (!tensor->buffer) {
+            return false;
+        }
+
+        auto * buft = ggml_backend_buffer_get_type(tensor->buffer);
+        auto * dev  = ggml_backend_buft_get_device(buft);
+        if (!dev || buft != ggml_backend_dev_buffer_type(dev)) {
+            return false;
+        }
+
+        if (upload_backend) {
+            return dev == ggml_backend_get_device(upload_backend);
+        }
+        if (upload_failed) {
+            return false;
+        }
+        upload_failed = true;
+
+        ggml_backend_dev_props props;
+        ggml_backend_dev_get_props(dev, &props);
+        if (!props.caps.async || !props.caps.host_buffer || !props.caps.events) {
+            return false;
+        }
+
+        auto * host_buft = ggml_backend_dev_host_buffer_type(dev);
+        if (!host_buft) {
+            return false;
+        }
+
+        for (size_t i = 0; i < n_buffers; ++i) {
+            auto * buf = ggml_backend_buft_alloc_buffer(host_buft, buffer_size);
+            if (!buf) {
+                return false;
+            }
+            host_buffers.push_back(buf);
+            host_ptrs.push_back(ggml_backend_buffer_get_base(buf));
+
+            auto * event = ggml_backend_event_new(dev);
+            if (!event) {
+                return false;
+            }
+            events.push_back(event);
+        }
+
+        upload_backend = ggml_backend_dev_init(dev, nullptr);
+        if (!upload_backend) {
+            return false;
+        }
+
+        LLAMA_LOG_DEBUG("%s: using async uploads for device %s\n", __func__, ggml_backend_dev_name(dev));
+
+        upload_failed = false;
+        return true;
+    }
+
     llama_file * file;
     size_t size_read = 0;
     std::vector<uint8_t> temp_buffer;
+
+    // async upload state, created on the first tensor that supports it
+    static constexpr size_t n_buffers   = 4;
+    static constexpr size_t buffer_size = 1024 * 1024;
+
+    ggml_backend_t upload_backend = nullptr;
+    bool upload_failed = false;
+    size_t buffer_idx = 0;
+    std::vector<ggml_backend_buffer_t> host_buffers;
+    std::vector<ggml_backend_event_t> events;
+    std::vector<void *> host_ptrs;
 };
 
 class llama_io_write_device : public llama_io_write_i {
