@@ -581,7 +581,13 @@ static __device__ __forceinline__ T warp_reduce_sum_impl(T x) {
 #endif // defined(GCN) || defined(CDNA)
         // XOR32 before XOR16 allows reuse of the bpermute address VGPR, reducing register pressure.
         if constexpr (stride <= 32 && offset_first >= 32) {
-#if defined(GCN) || defined(CDNA)
+#if defined(CDNA4) && __has_builtin(__builtin_amdgcn_permlane16_swap) && __has_builtin(__builtin_amdgcn_permlane32_swap)
+            if constexpr (allow_permlane) {
+                x = ggml_hip_permlane_swap_sum<32>(x);
+            } else {
+                x += ggml_hip_swap_wave_halves(x);
+            }
+#elif defined(GCN) || defined(CDNA)
             x += ggml_hip_swap_wave_halves(x);
 #elif (defined(RDNA3) || defined(RDNA4) || defined(RDNA4_M)) && __has_builtin(__builtin_amdgcn_permlane64)
             if constexpr (allow_permlane) {
@@ -594,7 +600,11 @@ static __device__ __forceinline__ T warp_reduce_sum_impl(T x) {
 #endif // defined(GCN) || defined(CDNA)
         }
         if constexpr (stride <= 16 && offset_first >= 16) {
-#if defined(RDNA) && __has_builtin(__builtin_amdgcn_permlanex16)
+#if defined(CDNA4) && __has_builtin(__builtin_amdgcn_permlane16_swap) && __has_builtin(__builtin_amdgcn_permlane32_swap)
+            if constexpr (allow_permlane) {
+                x = ggml_hip_permlane_swap_sum<16>(x);
+            } else
+#elif defined(RDNA) && __has_builtin(__builtin_amdgcn_permlanex16)
             if constexpr (allow_permlane) {
                 x += ggml_hip_permlanex16(x);
             } else

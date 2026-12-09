@@ -391,6 +391,21 @@ static __device__ __forceinline__ T ggml_hip_permlane64(T x) {
 }
 #endif
 
+#if defined(CDNA4) && __has_builtin(__builtin_amdgcn_permlane16_swap) && __has_builtin(__builtin_amdgcn_permlane32_swap)
+template <int offset, typename T>
+static __device__ __forceinline__ T ggml_hip_permlane_swap_sum(T x) {
+    static_assert(sizeof(T) == 4, "Permlane swap requires 32-bit values");
+    static_assert(offset == 16 || offset == 32, "Invalid permlane swap offset");
+    union { T t; unsigned int i; } a, b;
+    a.t = x;
+    const auto values = offset == 16 ? __builtin_amdgcn_permlane16_swap(a.i, a.i, false, true) : __builtin_amdgcn_permlane32_swap(a.i, a.i, false, true);
+    // With equal inputs, one result holds the original lane and the other holds its XOR partner.
+    a.i = values[0];
+    b.i = values[1];
+    return a.t + b.t;
+}
+#endif
+
 template <typename T>
 static __device__ __forceinline__ T ggml_hip_swap_wave_halves(T x) {
     static_assert(sizeof(T) == 4, "Wave half swap requires 32-bit values");
