@@ -531,11 +531,12 @@ static void ggml_backend_hrx_event_wait(ggml_backend_t backend, ggml_backend_eve
 }
 
 // llama.cpp runs FILL in place on recurrent state in device buffers. The CPU cannot run it there.
-static bool ggml_hrx_supports_fill(const ggml_tensor * op) {
+bool ggml_hrx_supports_fill(const ggml_hrx_device_context * dev, const ggml_tensor * op) {
+    GGML_UNUSED(dev);
     return (op->type == GGML_TYPE_F32 || op->type == GGML_TYPE_F16) && ggml_is_contiguous(op);
 }
 
-static bool ggml_hrx_op_fill(ggml_backend_hrx_context * ctx, const ggml_tensor * node) {
+bool ggml_hrx_op_fill(ggml_backend_hrx_context * ctx, const ggml_tensor * node) {
     const size_t size = ggml_nbytes(node);
     if (size == 0) {
         return true;
@@ -555,27 +556,6 @@ static bool ggml_hrx_op_fill(ggml_backend_hrx_context * ctx, const ggml_tensor *
         hrx_stream_fill_buffer(ctx->stream, bctx->buffer, ggml_hrx_tensor_offset(node), size, &pattern, pattern_size));
 }
 
-static bool ggml_hrx_compute_node(ggml_backend_hrx_context * ctx, const ggml_tensor * node) {
-    switch (node->op) {
-        case GGML_OP_FILL:     return ggml_hrx_op_fill(ctx, node);
-        case GGML_OP_ADD:
-        case GGML_OP_SUB:
-        case GGML_OP_MUL:
-        case GGML_OP_DIV:      return ggml_hrx_op_binary(ctx, node);
-        case GGML_OP_SCALE:    return ggml_hrx_op_scale(ctx, node);
-        case GGML_OP_UNARY:    return ggml_hrx_op_unary(ctx, node);
-        case GGML_OP_GLU:      return ggml_hrx_op_glu(ctx, node);
-        case GGML_OP_CPY:
-        case GGML_OP_DUP:
-        case GGML_OP_CONT:     return ggml_hrx_op_cpy(ctx, node);
-        case GGML_OP_CONCAT:   return ggml_hrx_op_concat(ctx, node);
-        case GGML_OP_PAD:      return ggml_hrx_op_pad(ctx, node);
-        case GGML_OP_SET_ROWS: return ggml_hrx_op_set_rows(ctx, node);
-        case GGML_OP_MUL_MAT:  return ggml_hrx_op_mul_mat(ctx, node);
-        default:               return false;
-    }
-}
-
 static enum ggml_status ggml_backend_hrx_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
     auto *                ctx       = (ggml_backend_hrx_context *) backend->context;
     const ggml_hrx_tune * tune      = ctx->device->tune;
@@ -587,12 +567,13 @@ static enum ggml_status ggml_backend_hrx_graph_compute(ggml_backend_t backend, g
         return GGML_STATUS_FAILED;
     }
 
+    const auto & registry = ggml_hrx_kernels::kernels();
     for (int i = 0; i < cgraph->n_nodes; i++) {
         const ggml_tensor * node = cgraph->nodes[i];
         if (ggml_is_empty(node) || ggml_op_is_empty(node->op) || (node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
             continue;
         }
-        if (!ggml_hrx_compute_node(ctx, node)) {
+        if (!registry.compute(ctx, node)) {
             GGML_LOG_ERROR("%s: failed to run node %d (%s, %s)\n", __func__, i, ggml_op_desc(node), node->name);
             return GGML_STATUS_FAILED;
         }
@@ -691,29 +672,7 @@ static ggml_backend_buffer_type_t ggml_backend_hrx_device_get_buffer_type(ggml_b
 
 static bool ggml_backend_hrx_device_supports_op(ggml_backend_dev_t dev, const ggml_tensor * op) {
     const ggml_hrx_device_context * ctx = ggml_hrx_dev_ctx(dev);
-    switch (op->op) {
-        case GGML_OP_NONE:
-        case GGML_OP_VIEW:
-        case GGML_OP_RESHAPE:
-        case GGML_OP_PERMUTE:
-        case GGML_OP_TRANSPOSE: return true;
-        case GGML_OP_FILL:      return ggml_hrx_supports_fill(op);
-        case GGML_OP_ADD:
-        case GGML_OP_SUB:
-        case GGML_OP_MUL:
-        case GGML_OP_DIV:       return ggml_hrx_supports_binary(ctx, op);
-        case GGML_OP_SCALE:     return ggml_hrx_supports_scale(ctx, op);
-        case GGML_OP_UNARY:     return ggml_hrx_supports_unary(ctx, op);
-        case GGML_OP_GLU:       return ggml_hrx_supports_glu(ctx, op);
-        case GGML_OP_CPY:
-        case GGML_OP_DUP:
-        case GGML_OP_CONT:      return ggml_hrx_supports_cpy(ctx, op);
-        case GGML_OP_CONCAT:    return ggml_hrx_supports_concat(ctx, op);
-        case GGML_OP_PAD:       return ggml_hrx_supports_pad(ctx, op);
-        case GGML_OP_SET_ROWS:  return ggml_hrx_supports_set_rows(ctx, op);
-        case GGML_OP_MUL_MAT:   return ggml_hrx_supports_mul_mat(ctx, op);
-        default:                return false;
-    }
+    return ggml_op_is_empty(op->op) || ggml_hrx_kernels::kernels().supports(ctx, op);
 }
 
 static bool ggml_backend_hrx_device_supports_buft(ggml_backend_dev_t dev, ggml_backend_buffer_type_t buft) {
