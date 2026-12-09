@@ -232,8 +232,8 @@ static void ggml_zendnn_compute_forward_mul_mat(
 }
 
 struct mmid_row_mapping {
-    int32_t i1;
-    int32_t i2;
+    int64_t i1;
+    int64_t i2;
 };
 
 /**
