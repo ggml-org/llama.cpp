@@ -2527,6 +2527,59 @@ static int ggml_cuda_try_fuse_inkling2(ggml_backend_cuda_context * cuda_ctx, ggm
     }
 }
 
+// MUL -> ADD -> SIGMOID -> SCALE of the hyper-connection pre/post weights (deepseek4, glm5-next)
+static int ggml_cuda_try_fuse_hc_weights(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    const ggml_op ops[4] = { GGML_OP_MUL, GGML_OP_ADD, GGML_OP_UNARY, GGML_OP_SCALE };
+    int idxs[4];
+
+    // the view of the base weights can be between the MUL and the ADD
+    int j = i;
+    for (int k = 0; k < 4; ++k, ++j) {
+        while (j < cgraph->n_nodes && ggml_cuda_is_view_or_noop(cgraph->nodes[j])) {
+            ++j;
+        }
+        if (j >= cgraph->n_nodes || cgraph->nodes[j]->op != ops[k]) {
+            return 0;
+        }
+        idxs[k] = j;
+    }
+    if (!ggml_can_fuse_subgraph_ext(cgraph, idxs, 4, ops, &idxs[3], 1)) {
+        return 0;
+    }
+
+    const ggml_tensor * mul      = cgraph->nodes[idxs[0]];
+    const ggml_tensor * add      = cgraph->nodes[idxs[1]];
+    const ggml_tensor * sigmoid  = cgraph->nodes[idxs[2]];
+    ggml_tensor *       dst      = cgraph->nodes[idxs[3]];
+    const ggml_tensor * x        = mul->src[0];
+    const ggml_tensor * scale_in = mul->src[1];
+    const ggml_tensor * base     = add->src[1];
+
+    // the fused kernel does not write the MUL output, so it cannot be the base
+    if (add->src[0] != mul || base == mul || sigmoid->src[0] != add || dst->src[0] != sigmoid ||
+        ggml_get_unary_op(sigmoid) != GGML_UNARY_OP_SIGMOID) {
+        return 0;
+    }
+    for (const ggml_tensor * t : { x, scale_in, base, (const ggml_tensor *) dst }) {
+        if (t->type != GGML_TYPE_F32 || t->nb[0] != sizeof(float)) {
+            return 0;
+        }
+    }
+    if (!ggml_is_matrix(x) || !ggml_are_same_shape(x, dst) || !ggml_is_scalar(scale_in) ||
+        !ggml_is_vector(base) || base->ne[0] != x->ne[0]) {
+        return 0;
+    }
+
+    const bool x_in_place = x->data == dst->data && x->nb[1] == dst->nb[1];
+    if ((!x_in_place && ggml_cuda_tensors_overlap(x, dst)) || ggml_cuda_tensors_overlap(scale_in, dst) ||
+        ggml_cuda_tensors_overlap(base, dst)) {
+        return 0;
+    }
+
+    ggml_cuda_op_dsv4_hc_weights(*cuda_ctx, x, scale_in, base, dst);
+    return idxs[3] - i;
+}
+
 // try and fuse nodes and return the number of nodes to skip
 int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     if (int n = ggml_cuda_try_fuse_inkling2(cuda_ctx, cgraph, i)) {
@@ -3063,6 +3116,12 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_SQR }, { GGML_UNARY_OP_RELU })) {
         ggml_cuda_op_relu_sqr(*cuda_ctx, node, cgraph->nodes[i + 1]);
         return 1;
+    }
+
+    if (node->op == GGML_OP_MUL) {
+        if (int n = ggml_cuda_try_fuse_hc_weights(cuda_ctx, cgraph, i)) {
+            return n;
+        }
     }
 
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST }, { GGML_UNARY_OP_SIGMOID })) {
