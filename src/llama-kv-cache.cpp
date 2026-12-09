@@ -162,9 +162,6 @@ llama_kv_cache::llama_kv_cache(
 
     const bool is_mla = hparams.is_mla();
 
-    // unit scales for the layers whose checkpoint has no calibrated cache scale
-    std::vector<ggml_tensor *> unit_scales;
-
     for (uint32_t il = 0; il < n_layer; il++) {
         if (!hparams.has_kv(il)) {
             LLAMA_LOG_DEBUG("%s: layer %3d: does not have KV cache\n", __func__, il);
@@ -250,18 +247,6 @@ llama_kv_cache::llama_kv_cache(
         ggml_tensor * k_scale = is_indexer ? nullptr : model.layers[il].k_cache_s;
         ggml_tensor * v_scale = is_indexer ? nullptr : model.layers[il].v_cache_s;
 
-        if (!is_indexer && has_k && ggml_needs_scale(type_k) && k_scale == nullptr) {
-            k_scale = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1);
-            ggml_format_name(k_scale, "cache_%sk_scale_l%d", name_tag, il);
-            unit_scales.push_back(k_scale);
-        }
-
-        if (!is_indexer && has_v && ggml_needs_scale(type_v) && v_scale == nullptr) {
-            v_scale = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1);
-            ggml_format_name(v_scale, "cache_%sv_scale_l%d", name_tag, il);
-            unit_scales.push_back(v_scale);
-        }
-
         map_layer_ids[il] = layers.size();
 
         layers.push_back({ il, k, v, k_scale, v_scale, k_stream, v_stream, });
@@ -296,13 +281,6 @@ llama_kv_cache::llama_kv_cache(
         ggml_backend_buffer_t buf = ctxs_bufs.emplace(std::move(ctx), buft, "kv cache");
 
         LLAMA_LOG_INFO("%s: %10s KV buffer size = %8.2f MiB\n", __func__, ggml_backend_buffer_name(buf), ggml_backend_buffer_get_size(buf)/1024.0/1024.0);
-    }
-
-    if (!no_alloc) {
-        for (ggml_tensor * t : unit_scales) {
-            const float one = 1.0f;
-            ggml_backend_tensor_set(t, &one, 0, sizeof(one));
-        }
     }
 
     {

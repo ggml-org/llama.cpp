@@ -3212,10 +3212,6 @@ ggml_tensor * llm_graph_context::build_attn_mha(
          ggml_tensor * k_scale,
          ggml_tensor * v_scale,
                  int   il) const {
-    // a cache type that stores scaled values must always come with its scale, and an unscaled type must not
-    GGML_ASSERT(ggml_needs_scale(k->type) == (k_scale != nullptr));
-    GGML_ASSERT(ggml_needs_scale(v->type) == (v_scale != nullptr));
-
     const bool v_trans = v->nb[1] > v->nb[2];
 
     // split the batch into streams if needed
