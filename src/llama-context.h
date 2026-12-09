@@ -561,10 +561,13 @@ private:
     // set rs_snaps_cur and mark the snapshots that the ubatch takes
     void rs_snaps_prepare(const llama_ubatch & ubatch);
 
-    // after a failed allocation of the snapshot graph of ubatch: drop its snapshots and stop taking new ones
-    void rs_snaps_disable(const llama_ubatch & ubatch);
+    // after a failed snapshot graph of ubatch: drop its snapshots and stop taking new ones
+    void rs_snaps_disable(const llama_ubatch & ubatch, const char * reason);
 
     bool rs_snaps_off = false;
+
+    // the model graph does not write every snapshot row
+    bool rs_snaps_unsupported = false;
 
     bool has_evaluated_once = false;
 

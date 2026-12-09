@@ -1422,12 +1422,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_conv_state_at(
     for (const auto & snap : rs_snapshots) {
         GGML_ASSERT(n_seqs == 1);
 
-        ggml_tensor * dst = is_p ? snap.p[il] : snap.r[il];
-        GGML_ASSERT(dst != nullptr && ggml_nelements(dst) == row_total);
-
         ggml_tensor * src = ggml_view_2d(ctx0, conv_input, state_cols, channels, conv_input->nb[1],
                 ggml_row_size(conv_input->type, snap.off));
-        ggml_build_forward_expand(gf, ggml_cpy(ctx0, src, ggml_reshape_2d(ctx0, dst, state_cols, channels)));
+        build_rs_snapshot_cpy(src, is_p ? snap.p[il] : snap.r[il], row_total);
     }
 
     return conv_input;

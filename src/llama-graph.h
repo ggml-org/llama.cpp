@@ -1091,6 +1091,9 @@ public:
     // [0] is the LLAMA_MOE_RANDOM_ROUTING input, the rest are views of it
     std::vector<ggml_tensor *> t_moe_ids;
 
+    // the snapshot rows the graph writes, see llm_graph_context::build_rs_snapshot_cpy
+    std::vector<const ggml_tensor *> t_rs_snaps;
+
     std::vector<llm_graph_input_ptr> inputs;
     std::vector<llm_graph_fused_node> fused_nodes;
 
@@ -1524,6 +1527,9 @@ struct llm_graph_context {
     //
     // recurrent
     //
+
+    // copy src to the start of a snapshot row of n_row elements; a row of another size is not written
+    void build_rs_snapshot_cpy(ggml_tensor * src, ggml_tensor * row, int64_t n_row);
 
     // TODO: move this implementation to llama_memory_recurrent.
     //       this is analogous to llama_kv_cache::cpy_k / cpy_v

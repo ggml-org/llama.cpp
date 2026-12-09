@@ -1831,6 +1831,24 @@ bool llama_context::set_adapter_cvec(
     return res;
 }
 
+// true if the graph writes every row of the snapshots
+static bool rs_snaps_written(const llm_graph_result * res, const std::vector<llm_graph_rs_snapshot> & snaps) {
+    const auto & written = res->t_rs_snaps;
+    const auto has = [&](const ggml_tensor * t) {
+        return t == nullptr || std::find(written.begin(), written.end(), t) != written.end();
+    };
+
+    for (const auto & snap : snaps) {
+        for (size_t il = 0; il < snap.s.size(); ++il) {
+            if (!has(snap.r[il]) || !has(snap.s[il]) || !has(snap.p[il])) {
+                return false;
+            }
+        }
+    }
+
+    return true;
+}
+
 llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
     if (mctx && !mctx->apply()) {
         LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
@@ -1840,9 +1858,9 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
     auto * res = process_ubatch_graph(ubatch, gtype, mctx, ret);
 
-    if (!res && ret == GGML_STATUS_ALLOC_FAILED && !rs_snaps_cur.empty()) {
+    if (!res && !rs_snaps_cur.empty() && (ret == GGML_STATUS_ALLOC_FAILED || rs_snaps_unsupported)) {
         // the memory context is already applied, run the ubatch again without its snapshots
-        rs_snaps_disable(ubatch);
+        rs_snaps_disable(ubatch, rs_snaps_unsupported ? "the model graph does not take them" : "failed to allocate the snapshot graph");
 
         res = process_ubatch_graph(ubatch, gtype, mctx, ret);
     }
@@ -1891,6 +1909,13 @@ llm_graph_result * llama_context::process_ubatch_graph(const llama_ubatch & ubat
 
         if (!gf) {
             LLAMA_LOG_ERROR("%s: failed to initialize graph\n", __func__);
+            ret = GGML_STATUS_FAILED;
+            return nullptr;
+        }
+
+        // the model graph takes the snapshots only if it writes every row (see build_rs_snapshot_cpy)
+        if (use_snap && !rs_snaps_written(res, gparams.rs_snapshots)) {
+            rs_snaps_unsupported = true;
             ret = GGML_STATUS_FAILED;
             return nullptr;
         }
@@ -3996,11 +4021,57 @@ static constexpr uint32_t io_magic = 0xaf143cd8;
 // in-pass snapshots [TAG_RECURRENT_SNAPSHOTS]
 //
 
-llama_memory_recurrent * llama_context::rs_snap_memory() const {
-    // only the graphs of these archs take the snapshots (see llm_build_delta_net_base)
-    const bool arch_ok = model.arch == LLM_ARCH_QWEN35 || model.arch == LLM_ARCH_QWEN35MOE || model.arch == LLM_ARCH_QWEN4EXP;
+static ggml_context * rs_snap_ctx_init(const llama_memory_recurrent * mem) {
+    ggml_init_params params = {
+        /*.mem_size   =*/ 3*mem->r_l.size()*ggml_tensor_overhead(),
+        /*.mem_buffer =*/ NULL,
+        /*.no_alloc   =*/ true,
+    };
+    return ggml_init(params);
+}
 
-    if (!arch_ok || (cparams.n_rs_seq > 0 && !cparams.rs_replay)) {
+// one snapshot row per recurrent row of the memory, in the context that ctx_for returns for the buffer type of the row
+static bool rs_snap_rows(
+        const llama_memory_recurrent * mem,
+        const std::function<ggml_context * (ggml_backend_buffer_type_t)> & ctx_for,
+        std::vector<ggml_tensor *> & r,
+        std::vector<ggml_tensor *> & s,
+        std::vector<ggml_tensor *> & p) {
+    r.assign(mem->r_l.size(), nullptr);
+    s.assign(mem->s_l.size(), nullptr);
+    p.assign(mem->r_l.size(), nullptr);
+
+    const auto new_row = [&](const ggml_tensor * t) -> ggml_tensor * {
+        ggml_context * ctx = ctx_for(ggml_backend_buffer_get_type(t->buffer));
+        return ctx ? ggml_new_tensor_1d(ctx, t->type, t->ne[0]) : nullptr;
+    };
+
+    for (size_t il = 0; il < mem->r_l.size(); ++il) {
+        if (mem->r_l[il] == nullptr || mem->s_l[il] == nullptr || mem->r_l[il]->buffer == nullptr || mem->s_l[il]->buffer == nullptr) {
+            continue;
+        }
+        r[il] = new_row(mem->r_l[il]);
+        s[il] = new_row(mem->s_l[il]);
+        if (r[il] == nullptr || s[il] == nullptr) {
+            return false;
+        }
+
+        // the PLE conv history is a second row of the layer
+        const ggml_tensor * p_l = il < mem->p_l.size() ? mem->p_l[il] : nullptr;
+        if (p_l != nullptr && p_l->buffer != nullptr) {
+            p[il] = new_row(p_l);
+            if (p[il] == nullptr) {
+                return false;
+            }
+        }
+    }
+
+    return true;
+}
+
+llama_memory_recurrent * llama_context::rs_snap_memory() const {
+    // whether the model graph takes the snapshots is checked on the first snapshot graph (see process_ubatch_graph)
+    if (cparams.n_rs_seq > 0 && !cparams.rs_replay) {
         return nullptr;
     }
 
@@ -4041,32 +4112,17 @@ int32_t llama_context::rs_snap_storage_get() {
         if (it != ctx_map.end()) {
             return it->second;
         }
-        ggml_init_params params = {
-            /*.mem_size   =*/ 3*mem->r_l.size()*ggml_tensor_overhead(),
-            /*.mem_buffer =*/ NULL,
-            /*.no_alloc   =*/ true,
-        };
-        ggml_context * ctx = ggml_init(params);
-        st.ctxs.emplace_back(ctx);
-        ctx_map[buft] = ctx;
+        ggml_context * ctx = rs_snap_ctx_init(mem);
+        if (ctx != nullptr) {
+            st.ctxs.emplace_back(ctx);
+            ctx_map[buft] = ctx;
+        }
         return ctx;
     };
 
-    st.r.resize(mem->r_l.size(), nullptr);
-    st.s.resize(mem->s_l.size(), nullptr);
-    st.p.resize(mem->r_l.size(), nullptr);
-    for (size_t il = 0; il < mem->r_l.size(); ++il) {
-        if (mem->r_l[il] == nullptr || mem->s_l[il] == nullptr || mem->r_l[il]->buffer == nullptr || mem->s_l[il]->buffer == nullptr) {
-            continue;
-        }
-        st.r[il] = ggml_new_tensor_1d(ctx_for(ggml_backend_buffer_get_type(mem->r_l[il]->buffer)), mem->r_l[il]->type, mem->r_l[il]->ne[0]);
-        st.s[il] = ggml_new_tensor_1d(ctx_for(ggml_backend_buffer_get_type(mem->s_l[il]->buffer)), mem->s_l[il]->type, mem->s_l[il]->ne[0]);
-
-        // the PLE conv history is a second row of the layer
-        const ggml_tensor * p_l = il < mem->p_l.size() ? mem->p_l[il] : nullptr;
-        if (p_l != nullptr && p_l->buffer != nullptr) {
-            st.p[il] = ggml_new_tensor_1d(ctx_for(ggml_backend_buffer_get_type(p_l->buffer)), p_l->type, p_l->ne[0]);
-        }
+    if (!rs_snap_rows(mem, ctx_for, st.r, st.s, st.p)) {
+        LLAMA_LOG_WARN("%s: failed to create the snapshot tensors, the batch will be split instead\n", __func__);
+        return -1;
     }
 
     size_t total = 0;
@@ -4144,8 +4200,8 @@ void llama_context::rs_snaps_prepare(const llama_ubatch & ubatch) {
     }
 }
 
-void llama_context::rs_snaps_disable(const llama_ubatch & ubatch) {
-    LLAMA_LOG_WARN("%s: failed to allocate the snapshot graph, in-pass snapshots are disabled\n", __func__);
+void llama_context::rs_snaps_disable(const llama_ubatch & ubatch, const char * reason) {
+    LLAMA_LOG_WARN("%s: %s, in-pass snapshots are disabled\n", __func__, reason);
 
     // the snapshots that rs_snaps_prepare() assigned to this ubatch
     const llama_seq_id seq_id = ubatch.seq_id[0][0];
@@ -4158,6 +4214,11 @@ void llama_context::rs_snaps_disable(const llama_ubatch & ubatch) {
 
     rs_snaps_cur.clear();
     rs_snaps_off = true;
+
+    // the outputs of an earlier snapshot ubatch can still be copied from its compute buffer
+    if (sched_snap) {
+        ggml_backend_sched_synchronize(sched_snap.get());
+    }
 
     sched_last = sched.get();
     gf_res_snap.reset();

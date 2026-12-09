@@ -83,12 +83,9 @@ ggml_tensor * llm_build_delta_net_base::build_conv_state(
     for (const auto & snap : rs_snapshots) {
         GGML_ASSERT(n_seqs == 1);
 
-        ggml_tensor * dst = snap.r[il];
-        GGML_ASSERT(dst != nullptr && ggml_nelements(dst) == (conv_kernel_size - 1)*conv_channels);
-
         ggml_tensor * src = ggml_view_2d(ctx0, conv_input, conv_kernel_size - 1, conv_channels, conv_input->nb[1],
                 ggml_row_size(conv_input->type, snap.off));
-        ggml_build_forward_expand(gf, ggml_cpy(ctx0, src, ggml_reshape_2d(ctx0, dst, conv_kernel_size - 1, conv_channels)));
+        build_rs_snapshot_cpy(src, snap.r[il], (conv_kernel_size - 1)*conv_channels);
     }
 
     return conv_input;
@@ -200,14 +197,13 @@ ggml_tensor * llm_build_delta_net_base::build_conv_state_replay(
     // in-pass snapshots: the window after `off` tokens goes to the first n_conv columns, the snapshot has no pending tokens
     const bool is_p = conv_states_all == mctx_cur->get_p_l(il);
     for (const auto & snap : rs_snapshots) {
-        GGML_ASSERT(n_seqs == 1 && n_blk == 1);
-
-        ggml_tensor * dst = is_p ? snap.p[il] : snap.r[il];
-        GGML_ASSERT(dst != nullptr && ggml_nelements(dst) == channels*n_hist);
+        GGML_ASSERT(n_seqs == 1);
+        if (n_blk != 1) {
+            break; // not written, the context then does not take the snapshots
+        }
 
         ggml_tensor * src = ggml_view_2d(ctx0, cols, channels, n_conv, cols->nb[1], snap.off*cols->nb[1]);
-        ggml_build_forward_expand(gf, ggml_cpy(ctx0, src, ggml_view_2d(ctx0, dst, channels, n_conv,
-                ggml_row_size(dst->type, channels), 0)));
+        build_rs_snapshot_cpy(src, is_p ? snap.p[il] : snap.r[il], channels*n_hist);
     }
 
     // keep: the new tokens stay pending behind the committed window, else commit the last n_conv columns
@@ -289,9 +285,7 @@ ggml_tensor * llm_build_delta_net_base::build_delta_net_snapshots(
             if (snap.off != t1) {
                 continue;
             }
-            ggml_tensor * dst = snap.s[il];
-            GGML_ASSERT(dst != nullptr && ggml_nelements(dst) == ggml_nelements(state));
-            ggml_build_forward_expand(gf, ggml_cpy(ctx0, state, ggml_reshape_4d(ctx0, dst, S_v, S_v, H_v, n_seqs)));
+            build_rs_snapshot_cpy(state, snap.s[il], ggml_nelements(state));
         }
 
         t0 = t1;
