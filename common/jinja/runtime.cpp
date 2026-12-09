@@ -307,6 +307,33 @@ value binary_expression::execute_impl(context & ctx) const {
     throw std::runtime_error("Unknown operator \"" + op.value + "\" between " + left_val->type() + " and " + right_val->type());
 }
 
+// evaluates a call argument list, expanding *iterable and **mapping splats in place
+static void gather_args(context & ctx, const statements & arg_stmts, func_args & args) {
+    for (const auto & arg_stmt : arg_stmts) {
+        if (is_stmt<spread_expression>(arg_stmt)) {
+            auto spread = cast_stmt<spread_expression>(arg_stmt);
+            value v = spread->argument->execute(ctx);
+            if (spread->is_kwargs) {
+                if (!is_val<value_object>(v)) {
+                    throw raised_exception("** argument must be a mapping, not " + v->type());
+                }
+                for (const auto & pair : v->as_ordered_object()) {
+                    args.push_back(mk_val<value_kwarg>(pair.first->as_string().str(), pair.second));
+                }
+            } else {
+                if (!is_val<value_array>(v)) {
+                    throw raised_exception("* argument must be an iterable, not " + v->type());
+                }
+                for (const auto & item : v->as_array()) {
+                    args.push_back(item);
+                }
+            }
+            continue;
+        }
+        args.push_back(arg_stmt->execute(ctx));
+    }
+}
+
 static value try_builtin_func(context & ctx, const std::string & name, value & input, bool undef_on_missing = false) {
     JJ_DEBUG("Trying built-in function '%s' for type %s", name.c_str(), input->type().c_str());
     if (ctx.is_get_stats) {
@@ -370,9 +397,7 @@ static value apply_filter(context & ctx, const statement_ptr & filter, value inp
         set_filter_alias(filter_id);
         JJ_DEBUG("Applying filter '%s' with arguments to %s", filter_id.c_str(), input->type().c_str());
         func_args args(ctx);
-        for (const auto & arg_expr : call->args) {
-            args.push_back(arg_expr->execute(ctx));
-        }
+        gather_args(ctx, call->args, args);
 
         return try_builtin_func(ctx, filter_id, input)->invoke(args);
 
@@ -950,14 +975,14 @@ value member_expression::execute_impl(context & ctx) const {
     return val;
 }
 
+value spread_expression::execute_impl(context &) const {
+    throw std::runtime_error("Spread arguments must be handled by the call expression");
+}
+
 value call_expression::execute_impl(context & ctx) const {
     // gather arguments
     func_args args(ctx);
-    for (auto & arg_stmt : this->args) {
-        auto arg_val = arg_stmt->execute(ctx);
-        JJ_DEBUG("  Argument type: %s", arg_val->type().c_str());
-        args.push_back(arg_val);
-    }
+    gather_args(ctx, this->args, args);
     // execute callee
     value callee_val = callee->execute(ctx);
     if (!is_val<value_func>(callee_val)) {
