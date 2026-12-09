@@ -211,6 +211,9 @@ void transpose_2d_as_32b(
 std::vector<ggml_backend_device> g_ggml_backend_opencl_devices;
 std::vector<std::unique_ptr<ggml_backend_opencl_device_context>> g_ggml_backend_opencl_dev_ctxs;
 
+// Synchronizes the 'backend_ctx's device with others so that commands
+// enqueued to it won't start until commands in the other devices have
+// completed.
 void sync_with_other_backends(ggml_backend_opencl_context * backend_ctx) {
     if (g_ggml_backend_opencl_devices.size() < 2) {
         return; // No other devices to synchronize with.
@@ -300,9 +303,6 @@ cl_mem ggml_cl_img_pool_get_or_create(
     return img;
 }
 
-// True if two tensors share a device buffer with overlapping byte ranges. The pool
-// allocator may place a fused op's output over a sequentially-dead input (safe for the
-// original separate kernels, but a read/write race inside one fused kernel).
 bool use_adreno_kernels(const ggml_backend_opencl_context *backend_ctx, const ggml_tensor *tensor) {
     int64_t threshold_ne0 = 512;
     int64_t threshold_ne1 = 512;

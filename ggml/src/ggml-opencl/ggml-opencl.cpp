@@ -1012,9 +1012,10 @@ static void ggml_backend_opencl_synchronize(ggml_backend_t backend) {
     CL_CHECK(clReleaseEvent(evt));
 }
 
-// Synchronizes the 'backend_ctx's device with others so that commands
-// enqueued to it won't start until commands in the other devices have
-// completed.
+// True if two tensors share a device buffer with overlapping byte ranges. The pool
+// allocator may place a fused op's output over a sequentially-dead input (safe for the
+// original separate kernels, but a read/write race inside one fused kernel).
+// Also true when it cannot check: a missing tensor, extra or device buffer, or a quantized type (its extra is another struct).
 static bool ggml_cl_tensors_overlap(const ggml_tensor * a, const ggml_tensor * b) {
     if (!a || !b || !a->extra || !b->extra ||
         ggml_is_quantized(a->type) || ggml_is_quantized(b->type)) {
