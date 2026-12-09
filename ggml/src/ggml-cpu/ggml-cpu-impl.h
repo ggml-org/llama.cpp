@@ -542,6 +542,10 @@ int  ggml_threadpool_chunk_add(struct ggml_threadpool * tp, int value);
 
 // the internal ops of the CPU backend (see ggml_custom_4d)
 bool ggml_cpu_internal_op_supported(const char * id);
+// the work buffer of a node, 0 for a custom op with a function
+size_t ggml_cpu_internal_op_work_size(const struct ggml_tensor * op, int n_tasks);
+
+size_t ggml_cpu_flash_attn_ext_work_size(const struct ggml_tensor * node, int n_tasks);
 
 #ifdef __cplusplus
 }

@@ -1054,6 +1054,9 @@ static __global__ void flash_attn_mask_to_KV_max(
 void ggml_cuda_flash_attn_ext_compact_mask(
         const ggml_tensor * mask, int32_t * indices, int32_t * counts, int32_t n_queries, int32_t ncols1, int32_t n_kv_max, cudaStream_t stream);
 
+void ggml_cuda_flash_attn_ext_compact_kv_idxs(
+        const ggml_tensor * kv_idxs, int32_t * indices, int32_t * counts, int32_t n_kv, cudaStream_t stream);
+
 template<int D, int ncols1, int ncols2> // D == head size
 __launch_bounds__(D, 1)
 static __global__ void flash_attn_stream_k_fixup_uniform(
@@ -1323,6 +1326,7 @@ void launch_fattn(
     const ggml_tensor * mask    = dst->src[3];
     const ggml_tensor * sinks   = dst->src[4];
     const ggml_tensor * kv_rows = dst->src[5];
+    const ggml_tensor * kv_idxs = dst->src[8];
 
     const bool bias_indexed = ggml_flash_attn_ext_bias_is_indexed(dst);
     const ggml_tensor * bias      = bias_indexed ? dst->src[6] : nullptr;
@@ -1331,6 +1335,7 @@ void launch_fattn(
     // with kv_rows the kernel iterates over the mask columns and reads K/V rows through kv_rows
     const int64_t n_kv_cols = kv_rows ? kv_rows->ne[0] : K->ne[1];
     GGML_ASSERT(!kv_rows || !use_sparse);
+    GGML_ASSERT(!kv_idxs || (use_sparse && ncols1 == 1));
 
     ggml_tensor * KQV = dst;
 
@@ -1353,6 +1358,7 @@ void launch_fattn(
         ggml_cuda_flash_attn_ext_get_f16_extra_data(KQV, need_f16_K, need_f16_V);
 
     ggml_cuda_pool_alloc<int>    KV_max(pool);
+    ggml_cuda_pool_alloc<half>   mask_zero(pool);
     ggml_cuda_pool_alloc<float>  dst_tmp(pool);
     ggml_cuda_pool_alloc<float2> dst_tmp_meta(pool);
 
@@ -1369,7 +1375,22 @@ void launch_fattn(
     // sparse: a query tile of ncols1 queries shares one index list, the union of the queries' visible columns
     int32_t n_kv_max = 0;
     size_t  n_lists  = 0;
-    if (use_sparse) {
+    if (kv_idxs) {
+        // the index lists are given, one per query
+        n_kv_max = kv_idxs->ne[0];
+
+        n_lists = size_t(Q->ne[1]) * Q->ne[3];
+
+        KV_max.alloc(size_t(n_kv_max)*n_lists + n_lists);
+
+        // the sparse kernel gathers the mask by cell, without a mask it reads one row of zeros
+        if (!mask) {
+            mask_zero.alloc(K->ne[1]);
+            CUDA_CHECK(cudaMemsetAsync(mask_zero.ptr, 0, K->ne[1]*sizeof(half), main_stream));
+        }
+
+        ggml_cuda_flash_attn_ext_compact_kv_idxs(kv_idxs, KV_max.ptr, KV_max.ptr + size_t(n_kv_max)*n_lists, K->ne[1], main_stream);
+    } else if (use_sparse) {
         GGML_ASSERT(mask != nullptr);
         const int32_t n_kv_max_query = ggml_get_op_params_i32(KQV, 4);
         GGML_ASSERT(n_kv_max_query > 0);
@@ -1624,7 +1645,7 @@ void launch_fattn(
         (const float2 *) Q->data,
         (const char *) K_data,
         (const char *) V_data,
-        mask ? ((const half *) mask->data) : nullptr,
+        mask ? ((const half *) mask->data) : mask_zero.ptr,
         sinks ? ((const float *) sinks->data) : nullptr,
         KV_max.ptr,
         kv_rows ? (const int *) kv_rows->data : nullptr,
@@ -1635,7 +1656,7 @@ void launch_fattn(
         K->ne[0], n_kv, K->ne[2], K->ne[3],
         int32_t(nb11 / sizeof(T_K_stride)), int32_t(nb12 / sizeof(T_K_stride)), int64_t(nb13 / sizeof(T_K_stride)),
         int32_t(nb21 / sizeof(T_V_stride)), int32_t(nb22 / sizeof(T_V_stride)), int64_t(nb23 / sizeof(T_V_stride)),
-        mask ? mask->ne[1] : 0, mask ? mask->ne[2] : 0, mask ? mask->ne[3] : 0,
+        mask ? mask->ne[1] : 0, mask ? mask->ne[2] : (kv_idxs ? 1 : 0), mask ? mask->ne[3] : (kv_idxs ? Q->ne[3] : 0),
         mask ? int32_t(mask->nb[1] / sizeof(half)) : 0,
         mask ? int64_t(mask->nb[2] / sizeof(half)) : 0,
         mask ? int64_t(mask->nb[3] / sizeof(half)) : 0,

@@ -236,6 +236,10 @@ public:
     void set_input(const llama_ubatch * ubatch) override {
         mctx->get_idx()->set_input_k_idxs(k_idxs, ubatch);
         mctx->set_input_kpool(pool_cells, pool_idxs, pool_mask, tail_idxs, sel_mask, new_pool_idxs, new_pool_rep, ubatch);
+
+        // the block that a dead pick of the fused indexer top-k reads
+        const int64_t n_pool = pool_cells->ne[0];
+        std::fill_n((int32_t *) pool_idxs_dead->data + kpool*n_pool, kpool, (int32_t) n_kv);
     }
 
     bool can_reuse(const llm_graph_params & params) override {
@@ -262,6 +266,7 @@ public:
     ggml_tensor * k_idxs        = nullptr; // I64     [n_tokens]
     ggml_tensor * pool_cells    = nullptr; // I32     [n_pool]         cell caching each pool's pooled key
     ggml_tensor * pool_idxs     = nullptr; // I32     [kpool, n_pool]  member cells per pool, n_kv sentinel for the padded pools
+    ggml_tensor * pool_idxs_dead = nullptr; // I32    [kpool, n_pool + 1]  pool_idxs is a view of it, pool n_pool holds the n_kv sentinel
     ggml_tensor * pool_mask     = nullptr; // F32/F16 [n_pool, n_tokens]
     ggml_tensor * tail_idxs     = nullptr; // I32     [kpool - 1, n_tokens]
     ggml_tensor * sel_mask      = nullptr; // F32     [n_sel, 1, 1, n_tokens] 0 for live selection slots, -inf for dead ones
@@ -291,11 +296,12 @@ llama_model_glm5_next::llm_graph_input_kpool * llama_model_glm5_next::graph::bui
 
     inp->k_idxs     = mctx_idx->build_input_k_idxs(ctx0, ubatch);
     inp->pool_cells = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_pool);
-    inp->pool_idxs  = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool, n_pool);
+    inp->pool_idxs_dead = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool, n_pool + 1);
+    inp->pool_idxs  = ggml_view_2d(ctx0, inp->pool_idxs_dead, kpool, n_pool, inp->pool_idxs_dead->nb[1], 0);
     inp->pool_mask  = ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, n_pool, n_tokens);
     inp->tail_idxs  = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool - 1, n_tokens);
     ggml_set_input(inp->pool_cells);
-    ggml_set_input(inp->pool_idxs);
+    ggml_set_input(inp->pool_idxs_dead);
     ggml_set_input(inp->pool_mask);
     ggml_set_input(inp->tail_idxs);
 
@@ -937,11 +943,43 @@ ggml_tensor * llama_model_glm5_next::graph::build_kpool_select(
         weights = ggml_scale(ctx0, weights, 1.0f / sqrtf(float(n_embd_indexer * n_indexer_head)));
         cb(weights, "indexer_weights", il);
 
+        const int64_t n_top_pool = std::min<int64_t>(n_pool, hparams.indexer_top_k / kpool);
+
+        // score and select in one op, the scores [n_pool, n_tokens] are not stored
+        // a dead pick is n_pool, its pool in pool_idxs_dead holds n_kv, which is out of range
+        if (cparams.fused_indexer_top_k) {
+            GGML_ASSERT(cparams.fused_kv_idxs);
+
+            ggml_tensor * top_k = build_lightning_indexer_top_k(iq, pooled, weights, inp_kpool->pool_mask, n_top_pool); // [n_top_pool, n_tokens], UNORDERED
+            res->add_fused_node({LLM_FUSED_OP_LIGHTNING_INDEXER_TOP_K, top_k, il});
+
+            sel_idx = build_top_k_cells(top_k, nullptr, inp_kpool->pool_idxs_dead);
+            if (hparams.indexer_kpool_select_tail) {
+                sel_idx = ggml_concat(ctx0, sel_idx, inp_kpool->tail_idxs, 0);
+            }
+            GGML_ASSERT(sel_idx->ne[0] == (int64_t) inp_kpool->n_sel);
+            cb(sel_idx, "indexer_sel", il);
+
+            return sel_idx;
+        }
+
         ggml_tensor * score = ggml_lightning_indexer(ctx0, iq, pooled, weights, inp_kpool->pool_mask);
         cb(score, "indexer_score", il);
 
-        const int64_t n_top_pool = std::min<int64_t>(n_pool, hparams.indexer_top_k / kpool);
         ggml_tensor * top_k = ggml_top_k(ctx0, score, n_top_pool); // [n_top_pool, n_tokens], UNORDERED
+
+        // flash attention reads the cells of the live picked pools and the tail, no selection mask
+        // padded pools and missing tail cells hold n_kv, which is out of range
+        if (cparams.fused_kv_idxs) {
+            sel_idx = build_top_k_cells(top_k, score, inp_kpool->pool_idxs);
+            if (hparams.indexer_kpool_select_tail) {
+                sel_idx = ggml_concat(ctx0, sel_idx, inp_kpool->tail_idxs, 0);
+            }
+            GGML_ASSERT(sel_idx->ne[0] == (int64_t) inp_kpool->n_sel);
+            cb(sel_idx, "indexer_sel", il);
+
+            return sel_idx;
+        }
 
         // keep the cells of the live picked pools and the tail, -inf elsewhere
         // all retained cells are in the token's sequence, so the kq_mask is not needed
@@ -1052,8 +1090,9 @@ llama_model_glm5_next::graph::build_dsa_layer(
         sel = build_kpool_select(cur, qr, layer, mctx_hyb, inp_kpool, il);
 
         // the selection replaces the kq_mask: split it into the streams of the K view
+        // it is a mask over the cells, or a list of cells with fused_kv_idxs
         const int64_t n_stream = k->ne[3];
-        GGML_ASSERT(sel->ne[0] == k->ne[2] && sel->ne[1] % n_stream == 0);
+        GGML_ASSERT((cparams.fused_kv_idxs || sel->ne[0] == k->ne[2]) && sel->ne[1] % n_stream == 0);
         sel = ggml_reshape_4d(ctx0, sel, sel->ne[0], sel->ne[1]/n_stream, 1, n_stream);
     } else {
         GGML_ASSERT(sel != nullptr && "shared indexer layer must follow a full indexer layer");
@@ -1065,7 +1104,10 @@ llama_model_glm5_next::graph::build_dsa_layer(
 
     cb(sel, "kq_mask_dsa", il);
 
-    ggml_tensor * out = build_attn_mha(q_absorbed, k, v, sel, nullptr, nullptr, nullptr, nullptr, layer.wv_b, inp_kpool->n_sel, kq_scale, il);
+    ggml_tensor * sel_mask = cparams.fused_kv_idxs ? nullptr : sel;
+    ggml_tensor * sel_idxs = cparams.fused_kv_idxs ? sel : nullptr;
+
+    ggml_tensor * out = build_attn_mha(q_absorbed, k, v, sel_mask, nullptr, sel_idxs, nullptr, nullptr, nullptr, layer.wv_b, inp_kpool->n_sel, kq_scale, il);
     cb(out, "kqv_out", il);
 
     out = build_lora_mm(layer.wo, out);

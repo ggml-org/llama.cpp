@@ -136,6 +136,12 @@ static const llm_fused_op_probe llm_fused_op_flash_attn_kv_rows_probe = {
     /*.n_tokens_per_seq =*/ 1,
 };
 
+static const llm_fused_op_probe llm_fused_op_flash_attn_kv_idxs_probe = {
+    /*.op               =*/ LLM_FUSED_OP_FLASH_ATTN_KV_IDXS,
+    /*.name             =*/ "Flash Attention over K/V cell lists",
+    /*.n_tokens_per_seq =*/ 1,
+};
+
 static const llm_fused_op_probe llm_fused_op_dsv4_hc_pre_probe = {
     /*.op               =*/ LLM_FUSED_OP_DSV4_HC_PRE,
     /*.name             =*/ "fused DeepSeek V4 HC pre",
@@ -157,6 +163,12 @@ static const llm_fused_op_probe llm_fused_op_dsv4_hc_post_probe = {
 static const llm_fused_op_probe llm_fused_op_top_k_mask_probe = {
     /*.op               =*/ LLM_FUSED_OP_TOP_K_MASK,
     /*.name             =*/ "fused top-k mask",
+    /*.n_tokens_per_seq =*/ 1,
+};
+
+static const llm_fused_op_probe llm_fused_op_lightning_indexer_top_k_probe = {
+    /*.op               =*/ LLM_FUSED_OP_LIGHTNING_INDEXER_TOP_K,
+    /*.name             =*/ "fused lightning indexer top-k",
     /*.n_tokens_per_seq =*/ 1,
 };
 
@@ -366,6 +378,32 @@ llama_context::llama_context(
         } else {
             LLAMA_LOG_INFO("%s: LLAMA_KV_ROWS_DISABLE set, disabling kv_rows\n", __func__);
             cparams.auto_fkvr = false;
+        }
+    }
+
+    // resolved after flash attention, see resolve_fused_ops()
+    {
+        cparams.fused_kv_idxs = false;
+
+        const char * LLAMA_KV_IDXS_DISABLE = getenv("LLAMA_KV_IDXS_DISABLE");
+        if (!LLAMA_KV_IDXS_DISABLE) {
+            cparams.auto_fkvi = hparams.indexer_top_k > 0;
+        } else {
+            LLAMA_LOG_INFO("%s: LLAMA_KV_IDXS_DISABLE set, disabling kv_idxs\n", __func__);
+            cparams.auto_fkvi = false;
+        }
+    }
+
+    // resolved after kv_idxs, see resolve_fused_ops()
+    {
+        cparams.fused_indexer_top_k = false;
+
+        const char * LLAMA_INDEXER_TOP_K_DISABLE = getenv("LLAMA_INDEXER_TOP_K_DISABLE");
+        if (!LLAMA_INDEXER_TOP_K_DISABLE) {
+            cparams.auto_fitk = hparams.indexer_top_k > 0;
+        } else {
+            LLAMA_LOG_INFO("%s: LLAMA_INDEXER_TOP_K_DISABLE set, disabling the fused lightning indexer top-k\n", __func__);
+            cparams.auto_fitk = false;
         }
     }
 
@@ -704,6 +742,20 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
         cparams.fused_kv_rows = cparams.flash_attn;
         resolve(llm_fused_op_flash_attn_kv_rows_probe, cparams.fused_kv_rows);
         cparams.auto_fkvr = false;
+    }
+
+    // the fallback builds a dense selection mask
+    if (cparams.auto_fkvi) {
+        cparams.fused_kv_idxs = cparams.flash_attn;
+        resolve(llm_fused_op_flash_attn_kv_idxs_probe, cparams.fused_kv_idxs);
+        cparams.auto_fkvi = false;
+    }
+
+    // the picks feed the K/V cell lists, the fallback stores the scores
+    if (cparams.auto_fitk) {
+        cparams.fused_indexer_top_k = cparams.fused_kv_idxs;
+        resolve(llm_fused_op_lightning_indexer_top_k_probe, cparams.fused_indexer_top_k);
+        cparams.auto_fitk = false;
     }
 
     if (cparams.auto_fhc) {

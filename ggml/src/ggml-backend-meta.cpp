@@ -157,6 +157,11 @@ static bool ggml_backend_meta_device_supports_op(ggml_backend_dev_t dev, const g
         return false;
     }
 
+    // the generic split of a custom op does not split the heads of q, k and v
+    if (ggml_internal_op_is(op, GGML_INTERNAL_FLASH_ATTN_EXT_KV_IDXS)) {
+        return false;
+    }
+
     GGML_ASSERT(ggml_backend_dev_is_meta(dev));
     const ggml_backend_meta_device_context * meta_dev_ctx = (const ggml_backend_meta_device_context *) dev->context;
     return std::all_of(meta_dev_ctx->simple_devs.begin(), meta_dev_ctx->simple_devs.end(),

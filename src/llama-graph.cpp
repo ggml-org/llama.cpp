@@ -3203,6 +3203,7 @@ ggml_tensor * llm_graph_context::build_attn_mha(
          ggml_tensor * v,
          ggml_tensor * kq_mask,
          ggml_tensor * kv_rows,
+         ggml_tensor * kv_idxs,
          ggml_tensor * bias,
          ggml_tensor * bias_idxs,
          ggml_tensor * sinks,
@@ -3230,6 +3231,7 @@ ggml_tensor * llm_graph_context::build_attn_mha(
 
     const bool use_flash_attn = cparams.flash_attn && (!bias || bias_idxs);
     GGML_ASSERT(use_flash_attn || kv_rows == nullptr);
+    GGML_ASSERT(use_flash_attn || kv_idxs == nullptr);
     if (use_flash_attn) {
         GGML_ASSERT(!bias || bias_idxs);
 
@@ -3257,13 +3259,17 @@ ggml_tensor * llm_graph_context::build_attn_mha(
             cur = ggml_flash_attn_ext(ctx0, q, k, v, kq_mask, kq_scale, hparams.f_max_alibi_bias,
                                       hparams.attn_soft_cap ? hparams.f_attn_logit_softcapping : 0.0f);
         }
-        res->add_fused_node({kv_rows ? LLM_FUSED_OP_FLASH_ATTN_KV_ROWS : LLM_FUSED_OP_FLASH_ATTN, cur, il});
 
         ggml_flash_attn_ext_set_bias(cur, bias, bias_idxs);
         ggml_flash_attn_ext_set_sinks(cur, sinks);
         GGML_ASSERT(n_kv_max >= 0 && n_kv_max <= INT32_MAX);
         ggml_flash_attn_ext_set_n_kv_max(cur, static_cast<int32_t>(n_kv_max));
         ggml_prec_set_acc(cur, GGML_PREC_F32);
+
+        if (kv_idxs) {
+            cur = build_flash_attn_ext_kv_idxs(cur, kv_idxs);
+        }
+        res->add_fused_node({kv_rows ? LLM_FUSED_OP_FLASH_ATTN_KV_ROWS : kv_idxs ? LLM_FUSED_OP_FLASH_ATTN_KV_IDXS : LLM_FUSED_OP_FLASH_ATTN, cur, il});
 
         if (v_mla) {
 #if 0
@@ -3441,7 +3447,7 @@ ggml_tensor * llm_graph_context::build_attn(
         kq_b = ggml_pad(ctx0, kq_b, n_kv_pad, 0, 0, 0);
     }
 
-    ggml_tensor * cur = build_attn_mha(q, k, v, kq_mask, kv_rows, kq_b, nullptr, sinks, v_mla, 0, kq_scale, il);
+    ggml_tensor * cur = build_attn_mha(q, k, v, kq_mask, kv_rows, nullptr, kq_b, nullptr, sinks, v_mla, 0, kq_scale, il);
     cb(cur, "kqv_out", il);
 
     if (wo) {
@@ -3569,7 +3575,7 @@ ggml_tensor * llm_graph_context::build_attn(
     const auto & kq_mask = inp->self_attn_mask.raw;
     const auto & kv_rows = inp->self_attn_mask.rows;
 
-    ggml_tensor * cur = build_attn_mha(q, k, v, kq_mask, kv_rows, kq_b, nullptr, sinks, v_mla, 0, kq_scale, il,
+    ggml_tensor * cur = build_attn_mha(q, k, v, kq_mask, kv_rows, nullptr, kq_b, nullptr, sinks, v_mla, 0, kq_scale, il,
             mctx_cur->get_k_scale(il), mctx_cur->get_v_scale(il));
     cb(cur, "kqv_out", il);
 
@@ -3651,7 +3657,7 @@ ggml_tensor * llm_graph_context::build_attn(
     ggml_tensor * k = mctx_cur->get_k(ctx0, il);
     ggml_tensor * v = ggml_view_4d(ctx0, k, v_cur->ne[0], k->ne[1], k->ne[2], k->ne[3], k->nb[1], k->nb[2], k->nb[3], 0);
 
-    ggml_tensor * cur = build_attn_mha(q, k, v, kq_mask, kv_rows, kq_b, nullptr, sinks, v_mla, 0, kq_scale, il);
+    ggml_tensor * cur = build_attn_mha(q, k, v, kq_mask, kv_rows, nullptr, kq_b, nullptr, sinks, v_mla, 0, kq_scale, il);
     cb(cur, "kqv_out", il);
 
     if (wo) {
@@ -3712,6 +3718,65 @@ ggml_tensor * llm_graph_context::build_top_k_mask(
     return ggml_add(ctx0, kq_mask_top_k, kq_mask);
 }
 
+ggml_tensor * llm_graph_context::build_flash_attn_ext_kv_idxs(
+        ggml_tensor * fa,
+        ggml_tensor * kv_idxs) const {
+    const ggml_tensor * q = fa->src[0];
+
+    GGML_ASSERT(fa->op == GGML_OP_FLASH_ATTN_EXT);
+    GGML_ASSERT(fa->src[5] == nullptr && fa->src[6] == nullptr && fa->src[7] == nullptr); // no K/V row lists, no bias
+    GGML_ASSERT(kv_idxs->type == GGML_TYPE_I32 && ggml_is_contiguous(kv_idxs));
+    GGML_ASSERT(kv_idxs->ne[1] == q->ne[1] && kv_idxs->ne[2] == 1 && kv_idxs->ne[3] == q->ne[3]);
+
+    ggml_tensor * args[] = { fa->src[0], fa->src[1], fa->src[2], fa->src[3], fa->src[4], kv_idxs };
+    ggml_tensor * res = ggml_custom_4d(ctx0, fa->type, fa->ne[0], fa->ne[1], fa->ne[2], fa->ne[3], args, 6, nullptr,
+            GGML_N_TASKS_MAX, const_cast<char *>("ggml_internal_flash_attn_ext_kv_idxs"));
+    memcpy(&res->op_params[GGML_INTERNAL_OP_PARAMS], fa->op_params, sizeof(res->op_params) - GGML_INTERNAL_OP_PARAMS*sizeof(int32_t));
+
+    return res;
+}
+
+ggml_tensor * llm_graph_context::build_lightning_indexer_top_k(
+        ggml_tensor * q,
+        ggml_tensor * k,
+        ggml_tensor * weights,
+        ggml_tensor * mask,
+            int64_t   top_k) const {
+    GGML_ASSERT(top_k > 0 && top_k <= k->ne[2]);
+    GGML_ASSERT(k->ne[2] <= INT32_MAX); // a dead pick is set to n_kv in the I32 result
+
+    ggml_tensor * args[] = { q, k, weights, mask };
+    return ggml_custom_4d(ctx0, GGML_TYPE_I32, top_k, q->ne[2], 1, q->ne[3], args, 4, nullptr, GGML_N_TASKS_MAX,
+            const_cast<char *>("ggml_internal_lightning_indexer_top_k"));
+}
+
+ggml_tensor * llm_graph_context::build_top_k_cells(
+        ggml_tensor * top_k,
+        ggml_tensor * score,
+        ggml_tensor * blocks) const {
+    const int64_t n_top  = top_k->ne[0];
+    const int64_t n_blk  = blocks->ne[0];
+
+    ggml_tensor * cells = ggml_get_rows(ctx0, blocks, ggml_reshape_1d(ctx0, top_k, n_top*n_tokens)); // [n_blk, n_top*n_tokens]
+
+    // build_lightning_indexer_top_k picks: a dead pick reads the last block
+    if (score == nullptr) {
+        return ggml_reshape_2d(ctx0, cells, n_blk*n_top, n_tokens);
+    }
+
+    const int64_t n_pick = score->ne[0];
+
+    // top_k fills a short selection with -inf picks: live is 0 for a -inf score, else 1 (the scaled score rounds off)
+    ggml_tensor * top_score = ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, score, 1, n_pick, n_tokens), top_k); // [1, n_top, n_tokens]
+    ggml_tensor * live      = ggml_scale_bias(ctx0, ggml_clamp(ctx0, top_score, -1.0e30f, 0.0f), 1.0e-30f, 1.0f);
+
+    // cell = live*(cell + 1) - 1
+    ggml_tensor * cells_f = ggml_cast(ctx0, ggml_reshape_3d(ctx0, cells, n_blk, n_top, n_tokens), GGML_TYPE_F32);
+    cells_f = ggml_scale_bias(ctx0, ggml_mul(ctx0, ggml_scale_bias(ctx0, cells_f, 1.0f, 1.0f), live), 1.0f, -1.0f);
+
+    return ggml_reshape_2d(ctx0, ggml_cast(ctx0, cells_f, GGML_TYPE_I32), n_blk*n_top, n_tokens);
+}
+
 ggml_tensor * llm_graph_context::build_attn(
         llm_graph_input_attn_k_dsa * inp,
         ggml_tensor * wo,
@@ -3764,7 +3829,7 @@ ggml_tensor * llm_graph_context::build_attn(
     const int64_t n_embd_v = v_cur ? v_cur->ne[0] : v_mla->ne[0];
     ggml_tensor * v = ggml_view_4d(ctx0, k, n_embd_v, k->ne[1], k->ne[2], k->ne[3], k->nb[1], k->nb[2], k->nb[3], 0);
 
-    ggml_tensor * cur = build_attn_mha(q, k, v, kq_mask_top_k, nullptr, kq_b, nullptr, sinks, v_mla, top_k->ne[0], kq_scale, il);
+    ggml_tensor * cur = build_attn_mha(q, k, v, kq_mask_top_k, nullptr, nullptr, kq_b, nullptr, sinks, v_mla, top_k->ne[0], kq_scale, il);
     cb(cur, "kqv_out", il);
 
     if (wo) {
@@ -3860,7 +3925,7 @@ static ggml_tensor * build_attn_iswa_impl(
     ggml_tensor * k = use_kv_cur ? k_cur : mctx_cur->get_k(ctx0, il);
     ggml_tensor * v = use_kv_cur ? v_cur : mctx_cur->get_v(ctx0, il);
 
-    ggml_tensor * cur = gctx.build_attn_mha(q, k, v, kq_mask, kv_rows, bias, bias_idxs, sinks, v_mla, 0, kq_scale, il,
+    ggml_tensor * cur = gctx.build_attn_mha(q, k, v, kq_mask, kv_rows, nullptr, bias, bias_idxs, sinks, v_mla, 0, kq_scale, il,
             mctx_cur->get_k_scale(il), mctx_cur->get_v_scale(il));
     gctx.cb(cur, "kqv_out", il);
 
@@ -3952,7 +4017,7 @@ ggml_tensor * llm_graph_context::build_attn(
     ggml_tensor * k = mctx_cur->get_k(ctx0, il);
     ggml_tensor * v = ggml_view_4d(ctx0, k, v_cur->ne[0], k->ne[1], k->ne[2], k->ne[3], k->nb[1], k->nb[2], k->nb[3], 0);
 
-    ggml_tensor * cur = build_attn_mha(q, k, v, kq_mask, kv_rows, kq_b, nullptr, sinks, v_mla, 0, kq_scale, il);
+    ggml_tensor * cur = build_attn_mha(q, k, v, kq_mask, kv_rows, nullptr, kq_b, nullptr, sinks, v_mla, 0, kq_scale, il);
     cb(cur, "kqv_out", il);
 
     if (k_rot) {
@@ -4009,7 +4074,7 @@ ggml_tensor * llm_graph_context::build_attn(
     ggml_tensor * k = k_cur;
     ggml_tensor * v = v_cur;
 
-    ggml_tensor * cur = build_attn_mha(q, k, v, kq_mask, kv_rows, kq_b, nullptr, sinks, v_mla, 0, kq_scale, il);
+    ggml_tensor * cur = build_attn_mha(q, k, v, kq_mask, kv_rows, nullptr, kq_b, nullptr, sinks, v_mla, 0, kq_scale, il);
     cb(cur, "kqv_out", il);
 
     if (wo) {

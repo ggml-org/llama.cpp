@@ -249,6 +249,36 @@ static inline const char * ggml_internal_op_id(const struct ggml_tensor * tensor
     return p.fun == NULL ? (const char *) p.userdata : NULL;
 }
 
+static inline bool ggml_internal_op_is(const struct ggml_tensor * tensor, const char * id) {
+    const char * tensor_id = ggml_internal_op_id(tensor);
+    return tensor_id != NULL && strcmp(tensor_id, id) == 0;
+}
+
+// flash attention over a list of K/V cells per query, an internal op
+// src: q, k, v, mask, sinks, kv_idxs; the op params of FLASH_ATTN_EXT follow GGML_INTERNAL_OP_PARAMS
+// kv_idxs: [n_idx, n_batch, 1, ne3] I32, the cells of each query, shared by the heads
+// a cell outside [0, n_kv) is an unused slot, the cells of one query must be distinct
+// the mask is optional and stays in cell space: query j adds mask[kv_idxs[i, j], j]
+#define GGML_INTERNAL_FLASH_ATTN_EXT_KV_IDXS "ggml_internal_flash_attn_ext_kv_idxs"
+
+// the backends run the internal op as a FLASH_ATTN_EXT node with the cell lists in src[8]
+static inline bool ggml_flash_attn_ext_has_kv_idxs(const struct ggml_tensor * a) {
+    return a->op == GGML_OP_FLASH_ATTN_EXT && a->src[8] != NULL;
+}
+
+static inline struct ggml_tensor ggml_flash_attn_ext_kv_idxs_node(const struct ggml_tensor * op) {
+    struct ggml_tensor fa = *op;
+    fa.op = GGML_OP_FLASH_ATTN_EXT;
+    memset(fa.op_params, 0, sizeof(fa.op_params));
+    memcpy(fa.op_params, op->op_params + GGML_INTERNAL_OP_PARAMS, sizeof(fa.op_params) - GGML_INTERNAL_OP_PARAMS*sizeof(int32_t));
+    memset(fa.src, 0, sizeof(fa.src));
+    for (int i = 0; i < 5; i++) {
+        fa.src[i] = op->src[i];
+    }
+    fa.src[8] = op->src[5];
+    return fa;
+}
+
 // bitset
 
 typedef uint32_t ggml_bitset_t;

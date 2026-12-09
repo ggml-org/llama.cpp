@@ -8983,6 +8983,7 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
     const ggml_tensor * kv_rows = dst->src[5];
     const ggml_tensor * bias      = dst->src[6];
     const ggml_tensor * bias_idxs = dst->src[7];
+    const ggml_tensor * kv_idxs   = dst->src[8];
 
     GGML_TENSOR_LOCALS(int64_t, neq, q,   ne)
     GGML_TENSOR_LOCALS(size_t,  nbq, q,   nb)
@@ -9088,6 +9089,7 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
         q_to_vec_dot(pq, Q_q, DK);
 
         const int32_t * rows = kv_rows ? (const int32_t *) ((const char *) kv_rows->data + iq3*kv_rows->nb[1]) : nullptr;
+        const int32_t * idxs = kv_idxs ? (const int32_t *) ((const char *) kv_idxs->data + iq1*kv_idxs->nb[1] + iq3*kv_idxs->nb[3]) : nullptr;
 
         // bias rows of this query and head, queries of all streams are flattened
         const float   * bias_row = bias      ? (const float   *) ((const char *) bias->data      + (iq3*neq1 + iq1)*bias->nb[2] + iq2*bias->nb[1]) : nullptr;
@@ -9098,17 +9100,23 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
         // ref: https://arxiv.org/pdf/2112.05682.pdf
 
         for (int64_t ic = ic_start; ic < ic_end; ++ic) {
-            float mv = mp ? GGML_CPU_FP16_TO_FP32(mp[ic]) : 0.0f;
+            // with kv_idxs the loop runs over the slots of the query, the mask and the bias indices stay in cell space
+            const int64_t im = idxs ? idxs[ic] : ic;
+            if (im < 0 || (idxs && im >= nek1)) {
+                continue;
+            }
+
+            float mv = mp ? GGML_CPU_FP16_TO_FP32(mp[im]) : 0.0f;
             if (bias_row) {
-                GGML_ASSERT(bins[ic] >= 0 && bins[ic] < n_bins);
-                mv += bias_row[bins[ic]];
+                GGML_ASSERT(bins[im] >= 0 && bins[im] < n_bins);
+                mv += bias_row[bins[im]];
             }
             mv *= slope;
             if (mv == -INFINITY) {
                 continue;
             }
 
-            const int64_t ik1 = rows ? rows[ic] : ic;
+            const int64_t ik1 = rows ? rows[ic] : im;
             if (ik1 < 0) {
                 continue;
             }
@@ -9634,7 +9642,11 @@ static void ggml_compute_forward_flash_attn_ext_f16(
     const int64_t n_kv_cols = kv_rows ? kv_rows->ne[0] : nek1;
 
     const bool kv_is_f32_or_f16 = (k->type == GGML_TYPE_F32 || k->type == GGML_TYPE_F16);
-    const bool use_split_kv_path = !use_ref && !kv_rows && (neq1 == 1 && neq3 == 1) && kv_is_f32_or_f16 && (k->type == v->type) && q->type == GGML_TYPE_F32 && nek1 >= 512;
+    // with kv_idxs each query has its own cell list, only the vec loop reads it
+    const ggml_tensor * kv_idxs = dst->src[8];
+    const int64_t n_kv_loop = kv_idxs ? kv_idxs->ne[0] : n_kv_cols;
+
+    const bool use_split_kv_path = !use_ref && !kv_rows && !kv_idxs && (neq1 == 1 && neq3 == 1) && kv_is_f32_or_f16 && (k->type == v->type) && q->type == GGML_TYPE_F32 && nek1 >= 512;
 
     if (use_split_kv_path) {
         const int64_t chunk_size = (nek1 + nth - 1) / nth;
@@ -9691,7 +9703,7 @@ static void ggml_compute_forward_flash_attn_ext_f16(
         const int64_t dr = (nr + nchunk - 1) / nchunk;
 
         static constexpr int64_t Q_TILE_SZ  = ggml_fa_tile_config::Q;
-        bool use_tiled = !use_ref &&
+        bool use_tiled = !use_ref && !kv_idxs &&
                                (q->type == GGML_TYPE_F32 &&
                                 kv_is_f32_or_f16 &&
                                 k->type == v->type &&
@@ -9713,7 +9725,7 @@ static void ggml_compute_forward_flash_attn_ext_f16(
             if (use_tiled) {
                 ggml_compute_forward_flash_attn_ext_tiled(params, dst, ir0, ir1);
             } else {
-                ggml_compute_forward_flash_attn_ext_f16_one_chunk(params, dst, ir0, ir1, 0, n_kv_cols, nullptr, 0);
+                ggml_compute_forward_flash_attn_ext_f16_one_chunk(params, dst, ir0, ir1, 0, n_kv_loop, nullptr, 0);
             }
 
             current_chunk = ggml_threadpool_chunk_add(params->threadpool, 1);
@@ -12250,19 +12262,42 @@ static void ggml_compute_forward_internal_saxpy(
     }
 }
 
-typedef void (*ggml_internal_op_fun)(const ggml_compute_params * params, ggml_tensor * dst);
+// per task: one dequantized key, the scores and the sorted keys of one token
+static size_t ggml_internal_lightning_indexer_top_k_work_size(const ggml_tensor * dst, int n_tasks) {
+    const ggml_tensor * k = dst->src[1];
 
-static const struct {
-    const char         * id;
-    ggml_internal_op_fun fun;
-} ggml_internal_ops[] = {
-    { "ggml_internal_saxpy", ggml_compute_forward_internal_saxpy },
+    return sizeof(float)*(k->ne[0] + 2*k->ne[2])*n_tasks;
+}
+
+static void ggml_compute_forward_internal_flash_attn_ext_kv_idxs(const ggml_compute_params * params, ggml_tensor * dst) {
+    ggml_tensor fa = ggml_flash_attn_ext_kv_idxs_node(dst);
+    ggml_compute_forward_flash_attn_ext(params, &fa);
+}
+
+static size_t ggml_internal_flash_attn_ext_kv_idxs_work_size(const ggml_tensor * dst, int n_tasks) {
+    const ggml_tensor fa = ggml_flash_attn_ext_kv_idxs_node(dst);
+    return ggml_cpu_flash_attn_ext_work_size(&fa, n_tasks);
+}
+
+typedef void   (*ggml_internal_op_fun)(const ggml_compute_params * params, ggml_tensor * dst);
+typedef size_t (*ggml_internal_op_work_size_fun)(const ggml_tensor * dst, int n_tasks);
+
+struct ggml_internal_op {
+    const char                   * id;
+    ggml_internal_op_fun           fun;
+    ggml_internal_op_work_size_fun work_size; // NULL: no work buffer
 };
 
-static ggml_internal_op_fun ggml_internal_op_find(const char * id) {
+static const ggml_internal_op ggml_internal_ops[] = {
+    { "ggml_internal_saxpy",                   ggml_compute_forward_internal_saxpy,          nullptr },
+    { "ggml_internal_lightning_indexer_top_k", ggml_compute_forward_lightning_indexer_top_k, ggml_internal_lightning_indexer_top_k_work_size },
+    { GGML_INTERNAL_FLASH_ATTN_EXT_KV_IDXS,    ggml_compute_forward_internal_flash_attn_ext_kv_idxs, ggml_internal_flash_attn_ext_kv_idxs_work_size },
+};
+
+static const ggml_internal_op * ggml_internal_op_find(const char * id) {
     for (const auto & op : ggml_internal_ops) {
         if (strcmp(op.id, id) == 0) {
-            return op.fun;
+            return &op;
         }
     }
     return nullptr;
@@ -12270,6 +12305,15 @@ static ggml_internal_op_fun ggml_internal_op_find(const char * id) {
 
 bool ggml_cpu_internal_op_supported(const char * id) {
     return ggml_internal_op_find(id) != nullptr;
+}
+
+size_t ggml_cpu_internal_op_work_size(const ggml_tensor * op, int n_tasks) {
+    const char * id = ggml_internal_op_id(op);
+    if (id == nullptr) {
+        return 0;
+    }
+    const ggml_internal_op * iop = ggml_internal_op_find(id);
+    return iop != nullptr && iop->work_size != nullptr ? iop->work_size(op, n_tasks) : 0;
 }
 
 // ggml_compute_forward_custom
@@ -12283,11 +12327,11 @@ void ggml_compute_forward_custom(
 
     if (p.fun == NULL) {
         const char * id = (const char *) p.userdata;
-        const ggml_internal_op_fun fun = ggml_internal_op_find(id);
-        if (fun == nullptr) {
+        const ggml_internal_op * iop = ggml_internal_op_find(id);
+        if (iop == nullptr) {
             GGML_ABORT("%s: unknown internal op '%s'", __func__, id);
         }
-        fun(params, dst);
+        iop->fun(params, dst);
         return;
     }
 
@@ -12726,6 +12770,29 @@ void ggml_compute_forward_fwht(const ggml_compute_params * params, ggml_tensor *
 
 // ggml_compute_forward_lightning_indexer
 
+// score of one key for token t of stream s, before the mask
+static float ggml_lightning_indexer_score(
+        const ggml_tensor * q,
+        const float * k_row,
+        const float * w_row,
+        int t,
+        int s) {
+    const int n_embd = q->ne[0];
+    const int n_head = q->ne[1];
+
+    float score = 0.0f;
+    for (int h = 0; h < n_head; ++h) {
+        // dot product of q and k for head h
+        float qk = 0.0f;
+        const float * q_row = (float *) ((char *) q->data + h*q->nb[1] + t*q->nb[2] + s*q->nb[3]);
+        ggml_vec_dot_f32(n_embd, &qk, 0, q_row, 0, k_row, 0, 1);
+        // ReLU and weights (prescaled)
+        score += MAX(qk, 0.0f) * w_row[h];
+    }
+
+    return score;
+}
+
 void ggml_compute_forward_lightning_indexer(
         const ggml_compute_params * params,
         ggml_tensor * dst) {
@@ -12758,7 +12825,6 @@ void ggml_compute_forward_lightning_indexer(
     GGML_ASSERT(nbm0 == ggml_type_size(  m->type));
 
     const int n_embd    = q->ne[0];
-    const int n_head    = q->ne[1];
     const int n_tokens  = q->ne[2];
     const int n_stream  = q->ne[3];
     const int n_kv      = k->ne[2];
@@ -12792,17 +12858,79 @@ void ggml_compute_forward_lightning_indexer(
                 } else {
                     k_row_f32 = (float *) k_row;
                 }
-                float score = 0.0f;
-                for (int h = 0; h < n_head; ++h) {
-                    // dot product of q and k for head h
-                    float qk = 0.0f;
-                    const float * q_row = (float *) ((char *) q->data + h*nbq1 + t*nbq2 + s*nbq3);
-                    ggml_vec_dot_f32(n_embd, &qk, 0, q_row, 0, k_row_f32, 0, 1);
-                    // ReLU and weights (prescaled)
-                    score += MAX(qk, 0.0f) * w_row[h];
-                }
                 // apply mask
-                dst_row[ik] = score + GGML_CPU_FP16_TO_FP32(m_row[ik]);
+                dst_row[ik] = ggml_lightning_indexer_score(q, k_row_f32, w_row, t, s) + GGML_CPU_FP16_TO_FP32(m_row[ik]);
+            }
+        }
+    }
+}
+
+// ggml_compute_forward_lightning_indexer_top_k
+
+void ggml_compute_forward_lightning_indexer_top_k(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+
+    const ggml_tensor * q = dst->src[0];
+    const ggml_tensor * k = dst->src[1];
+    const ggml_tensor * w = dst->src[2]; // weights
+    const ggml_tensor * m = dst->src[3]; // mask
+
+    GGML_ASSERT(dst->type  == GGML_TYPE_I32);
+    GGML_ASSERT(   q->type == GGML_TYPE_F32);
+    GGML_ASSERT(   w->type == GGML_TYPE_F32);
+    GGML_ASSERT(   m->type == GGML_TYPE_F16);
+
+    GGML_ASSERT(q->ne[0] == k->ne[0] && k->ne[1] == 1 && m->ne[0] == k->ne[2]);
+    GGML_ASSERT(dst->ne[0] <= k->ne[2] && dst->ne[1] == q->ne[2] && dst->ne[3] == q->ne[3]);
+
+    GGML_ASSERT(dst->nb[0] == ggml_type_size(dst->type));
+    GGML_ASSERT(  q->nb[0] == ggml_type_size(  q->type));
+    GGML_ASSERT(  k->nb[0] == ggml_type_size(  k->type));
+    GGML_ASSERT(  w->nb[0] == ggml_type_size(  w->type));
+    GGML_ASSERT(  m->nb[0] == ggml_type_size(  m->type));
+
+    const int n_embd   = q->ne[0];
+    const int n_tokens = q->ne[2];
+    const int n_stream = q->ne[3];
+    const int n_kv     = k->ne[2];
+    const int top_k    = dst->ne[0];
+
+    ggml_to_float_t const k_to_float = ggml_get_type_traits(k->type)->to_float;
+    GGML_ASSERT((k->type == GGML_TYPE_F32 || k_to_float) && "lightning indexer: unsupported K-type");
+
+    const int ith = params->ith;
+    const int nth = params->nth;
+
+    // per thread: K converted to float, the scores and the sorted keys of one token
+    float   * k_row_f32 = (float *) params->wdata + ith*(n_embd + 2*n_kv + CACHE_LINE_SIZE_F32);
+    float   * score     = k_row_f32 + n_embd;
+    int32_t * picks     = (int32_t *) (score + n_kv);
+
+    for (int s = 0; s < n_stream; ++s) {
+        for (int t = ith; t < n_tokens; t += nth) {
+            const float       *   w_row =       (float *) ((char *)   w->data + t*  w->nb[1] +            s*  w->nb[3]);
+            const ggml_fp16_t *   m_row = (ggml_fp16_t *) ((char *)   m->data + t*  m->nb[1] + (s%m->ne[3])*  m->nb[3]);
+            int32_t           * dst_row =     (int32_t *) ((char *) dst->data + t*dst->nb[1] +            s*dst->nb[3]);
+            for (int ik = 0; ik < n_kv; ++ik) {
+                const char  * k_row = (char *) k->data + ik*k->nb[2] + s*k->nb[3];
+                const float * k_f32 = (const float *) k_row;
+                if (k_to_float) {
+                    k_to_float(k_row, k_row_f32, n_embd);
+                    k_f32 = k_row_f32;
+                }
+                score[ik] = ggml_lightning_indexer_score(q, k_f32, w_row, t, s) + GGML_CPU_FP16_TO_FP32(m_row[ik]);
+                // a NaN breaks the ordering of partial_sort, and a NaN pick is dead
+                if (std::isnan(score[ik])) {
+                    score[ik] = -INFINITY;
+                }
+                picks[ik] = ik;
+            }
+
+            std::partial_sort(picks, picks + top_k, picks + n_kv, cmp_top_k{score});
+
+            for (int j = 0; j < top_k; ++j) {
+                dst_row[j] = score[picks[j]] > -INFINITY ? picks[j] : n_kv;
             }
         }
     }
