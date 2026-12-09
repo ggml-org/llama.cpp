@@ -177,7 +177,7 @@ describe('llama-chat server', () => {
 		expect(res.status).toBe(200);
 		expect(res.headers.get('content-type')).toMatch(/^text\/html/);
 		expect(res.headers.get('cache-control')).toBe('no-cache');
-		expect(res.headers.get('cross-origin-embedder-policy')).toBe('require-corp');
+		expect(res.headers.get('cross-origin-embedder-policy')).toBe('credentialless');
 		expect(res.headers.get('cross-origin-opener-policy')).toBe('same-origin');
 		expect(await res.text()).toContain('Llama Chat');
 

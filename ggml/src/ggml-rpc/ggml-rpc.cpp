@@ -691,6 +691,7 @@ public:
     void busy_spin_acquire();
     void busy_spin_release();
     void graph_compute(uint32_t device, const ggml_cgraph * cgraph);
+    void free_buffer(uint64_t remote_ptr);
 
     bool start(const std::string & endpoint);
     void work();
@@ -905,7 +906,7 @@ static std::shared_ptr<rpc_dispatcher> get_dispatcher(const std::string & endpoi
 static void ggml_backend_rpc_buffer_free_buffer(ggml_backend_buffer_t buffer) {
     ggml_backend_rpc_buffer_context * ctx = (ggml_backend_rpc_buffer_context *)buffer->context;
     LOG_DBG2("[%s] remote_ptr: 0x%" PRIx64 "\n", __func__, ctx->remote_ptr);
-    ctx->dispatcher->call<RPC_CMD_FREE_BUFFER>({ ctx->remote_ptr });
+    ctx->dispatcher->free_buffer(ctx->remote_ptr);
     delete ctx;
 }
 
@@ -1350,6 +1351,13 @@ void rpc_dispatcher::graph_compute(uint32_t device, const ggml_cgraph * cgraph) 
         LOG_DBG2("[%s] serialized graph: %s\n", __func__, rpc_log_format_size(writer.size()).c_str());
         send_async(RPC_CMD_GRAPH_COMPUTE, writer.data(), writer.size());
     }
+}
+
+void rpc_dispatcher::free_buffer(uint64_t remote_ptr) {
+    // the server discards all of its cached graphs when a buffer is freed, forget them here too
+    std::lock_guard<std::mutex> lock(graph_mutex);
+    graph_uids.clear();
+    call<RPC_CMD_FREE_BUFFER>({ remote_ptr });
 }
 
 static enum ggml_status ggml_backend_rpc_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {

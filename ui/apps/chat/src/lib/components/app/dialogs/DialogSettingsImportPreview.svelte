@@ -47,7 +47,7 @@
 			{#if diff.length === 0}
 				<p class="p-4 text-body-sm text-muted-foreground">No settings would change.</p>
 			{:else}
-				<div class="divide-y divide-border/30 dark:divide-border/20">
+				<div class="divide-y divide-divider">
 					{#each diff as entry (entry.key)}
 						<div class="flex items-center gap-3 p-3">
 							<div class="min-w-0 flex-1">

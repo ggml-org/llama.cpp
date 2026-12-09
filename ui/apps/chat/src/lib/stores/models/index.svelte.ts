@@ -123,6 +123,11 @@ class ModelsStore implements ModelPropsHost, ModelStatusHost {
 	// Without this, ?model=<name> URL handler races an in-progress fetch and sees an empty list.
 	private inflightFetch: Promise<void> | null = null;
 
+	/** The context window of the model the active conversation resolves to, null while unknown. */
+	get activeContextSize(): number | null {
+		return this.contextSizeOf(this.activeModelId);
+	}
+
 	/**
 	 * Model the active conversation view resolves to. Router mode: the user's
 	 * selection first, then the conversation's own model. Otherwise the single
@@ -209,6 +214,11 @@ class ModelsStore implements ModelPropsHost, ModelStatusHost {
 		return [...this.groupOpenState]
 			.filter(([id, open]) => !open && id.startsWith(head))
 			.map(([id]) => id.slice(head.length));
+	}
+
+	/** The context window of `model`, null while unknown. */
+	contextSizeOf(model: string | null | undefined): number | null {
+		return model ? this.props.getModelContextSize(model) : null;
 	}
 
 	/**

@@ -10,6 +10,7 @@
 #include "model-cache.h"
 #include "openvino/frontend.h"
 #include "openvino/input_model.h"
+#include "openvino/paged_gdn_fusion.h"
 #include "openvino/recurrent_replay_fusion.h"
 
 #include <algorithm>
@@ -232,6 +233,7 @@ static uint64_t ggml_openvino_model_cache_extra_cfg(bool stateful, bool recurren
     extra_cfg = extra_cfg * 131 + static_cast<uint64_t>(ggml_openvino_rope_sincos());
     if (ggml_openvino_is_npu()) {
         extra_cfg = extra_cfg * 131 + static_cast<uint64_t>(ggml_openvino_get_npu_requant_type());
+        extra_cfg = extra_cfg * 131 + (ggml_openvino_npu_keeps_q8_0() ? 1u : 0u);
     }
     return extra_cfg;
 }
@@ -1172,9 +1174,36 @@ enum ggml_status naive_compute(ggml_cgraph * cgraph,
 
     infer_request->infer();
 
+    // Copy the results back in graph order. Every node is a model output on this path, and ggml-alloc gives the
+    // memory of a node to a later node once nothing reads it (in whisper's conv graph both IM2COL results and
+    // the final GELU share memory). Copied in name order, a dead intermediate overwrote the live result. A result
+    // that is the view_src of later nodes (an in-place write) takes the position of the last of them.
+    std::unordered_map<const ggml_tensor *, int> write_pos;
+    for (int i = 0; i < cgraph->n_nodes; i++) {
+        const ggml_tensor * node = cgraph->nodes[i];
+        write_pos[node] = i;
+        if (node->view_src != nullptr) {
+            write_pos[node->view_src] = i;
+        }
+    }
+    const auto & model_outputs = decoder->get_model_outputs();
+    std::vector<std::pair<int, size_t>> copy_order;
+    copy_order.reserve(output_names.size());
     for (size_t i = 0; i < output_names.size(); i++) {
+        int pos = -1;
+        auto it = model_outputs.find(output_names[i]);
+        if (it != model_outputs.end()) {
+            auto pos_it = write_pos.find(it->second);
+            if (pos_it != write_pos.end()) {
+                pos = pos_it->second;
+            }
+        }
+        copy_order.emplace_back(pos, i);
+    }
+    std::stable_sort(copy_order.begin(), copy_order.end());
+
+    for (const auto & [pos, i] : copy_order) {
         auto output_tensor = infer_request->get_output_tensor(i);
-        const auto & model_outputs = decoder->get_model_outputs();
         auto model_output_it = model_outputs.find(output_names[i]);
         if (model_output_it == model_outputs.end()) {
             // Debug-only output added via GGML_OPENVINO_DEBUG_NODE; nothing to copy into.
@@ -1930,6 +1959,7 @@ enum ggml_status ov_graph_compute_dynamic(ggml_cgraph * cgraph, const std::share
             }
         }
 
+        ov::frontend::ggml::prepare_paged_gdn_banks(*ggml_decoder);
         ov_raw_infer_start = ggml_time_us();
         try {
             infer_request->infer();
@@ -2617,10 +2647,12 @@ enum ggml_status ov_graph_compute_static(ggml_cgraph * cgraph, const std::shared
     ComputeParams c_params;
     std::tie(m_params, c_params) = GgmlOvDecoder::compute_llm_params(cgraph, is_static);
 
-    const auto * inp_pos = get_inp_pos_tensor(cgraph);
     const bool no_kv_cache = m_params.is_cacheless_attn;
+    // An encoder without RoPE (BERT, with learned position embeddings) has no RoPE position input; its token count
+    // is the query length of its attention.
+    const auto * inp_pos = no_kv_cache ? find_inp_pos_tensor(cgraph) : get_inp_pos_tensor(cgraph);
     const auto is_prefill = no_kv_cache ? true : get_is_prefill(cgraph, inp_pos);
-    const int64_t input_tokens = get_inp_pos_n_tokens(cgraph, inp_pos);
+    const int64_t input_tokens = inp_pos ? get_inp_pos_n_tokens(cgraph, inp_pos) : c_params.input_len;
     if (ggml_openvino_getenv_int("GGML_OPENVINO_PROFILING")) {
         fprintf(stderr, "GGML OpenVINO profiling: static graph kind=%s, input_tokens=%lld, chunk_size=%d\n",
                 is_prefill ? "prefill" : "decode", static_cast<long long>(input_tokens), prefill_chunk_size);
@@ -2637,7 +2669,7 @@ enum ggml_status ov_graph_compute_static(ggml_cgraph * cgraph, const std::shared
                                  !ggml_openvino_npu_hfa_prefill_enabled() && c_params.output_len <= 1 &&
                                  has_kv_shared_attention(cgraph) && !has_recurrent_state(cgraph);
     if (m_params.n_heads_kv == -1) {
-        prefill_chunk_size = inp_pos->ne[0];
+        prefill_chunk_size = inp_pos ? inp_pos->ne[0] : c_params.input_len;
     }
     graph_key key(cgraph);
     static const bool cache_enabled = !ggml_openvino_getenv_int("GGML_OPENVINO_DISABLE_CACHE");
@@ -2835,6 +2867,8 @@ enum ggml_status ov_graph_compute_static(ggml_cgraph * cgraph, const std::shared
     } else {
         ggml_decoder = entry->ptr;
         ggml_decoder->m_is_prefill = is_prefill;
+        // The chunk of a cacheless graph is its token count, which changes from call to call.
+        ggml_decoder->m_prefill_chunk_size = prefill_chunk_size;
         ggml_decoder->set_model_params(m_params);
         ggml_decoder->set_compute_params(c_params);
         if (old_m_params.kv_buffer_changed(m_params) || !ggml_decoder->is_bound_to(cgraph)) {
@@ -2875,7 +2909,7 @@ enum ggml_status ov_graph_compute_static(ggml_cgraph * cgraph, const std::shared
     }
 
     if (is_prefill) {
-        auto inp_len = get_inp_pos_n_tokens(cgraph, inp_pos);
+        const int64_t inp_len = input_tokens;
         // Transposed-V HFA prefill outputs each chunk's V^T rows (see set_rows); they are copied into the cache here.
         const bool vt_rows = ggml_openvino_npu_kv_head_major_enabled() && ggml_openvino_npu_hfa_prefill_enabled();
         auto is_vt_rows_output = [&](const std::string & name) {
@@ -3436,7 +3470,7 @@ void print_output_tensor_info(const std::string & name, const ov::Tensor & tenso
     }
 }
 
-const ggml_tensor * get_inp_pos_tensor(ggml_cgraph * cgraph) {
+const ggml_tensor * find_inp_pos_tensor(ggml_cgraph * cgraph) {
     for (int i = 0; i < cgraph->n_nodes; ++i) {
         auto * op = cgraph->nodes[i];
         for (int j = 0; j < GGML_MAX_SRC; ++j) {
@@ -3448,6 +3482,13 @@ const ggml_tensor * get_inp_pos_tensor(ggml_cgraph * cgraph) {
                 return src;
             }
         }
+    }
+    return nullptr;
+}
+
+const ggml_tensor * get_inp_pos_tensor(ggml_cgraph * cgraph) {
+    if (const auto * inp_pos = find_inp_pos_tensor(cgraph)) {
+        return inp_pos;
     }
     GGML_LOG_ERROR("get_inp_pos_tensor: inp_pos not found in cgraph");
     throw std::runtime_error("get_inp_pos_tensor: inp_pos not found in cgraph");

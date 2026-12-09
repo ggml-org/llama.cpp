@@ -7,7 +7,7 @@ export interface ModelDownloadEntryState {
 	/** Server identifier the entry's actions (pause / resume / cancel / retry) target. */
 	repoWithTag: string;
 	isDownloading: boolean;
-	progress: ModelDownloadProgress | null;
+	progress: ModelDownloadFilesProgress | null;
 	isDownloaded: boolean;
 	isPaused: boolean;
 	isFailed: boolean;
