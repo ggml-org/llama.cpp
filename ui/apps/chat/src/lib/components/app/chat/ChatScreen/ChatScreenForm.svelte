@@ -250,7 +250,7 @@
 		{disabled}
 		expandable
 		{isLoading}
-		{onFileMention}
+		onFileMention={isSystemMode ? undefined : onFileMention}
 		onFilesAdd={handleFilesAdd}
 		{onStop}
 		onSubmit={handleSubmit}
