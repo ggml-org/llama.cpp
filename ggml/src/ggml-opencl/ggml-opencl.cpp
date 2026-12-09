@@ -4,7 +4,6 @@
 #include <climits>
 
 #ifdef __linux__
-#include <dirent.h>
 #include <sched.h>
 #endif
 
@@ -74,58 +73,18 @@ static bool ggml_cl_pin_cores_enabled() {
     return !env || atoi(env) != 0;
 }
 
-static std::set<pid_t> ggml_cl_thread_ids() {
-    std::set<pid_t> tids;
-
-    DIR * d = opendir("/proc/self/task");
-    if (!d) {
-        return tids;
-    }
-    while (const dirent * e = readdir(d)) {
-        const pid_t tid = atoi(e->d_name);
-        if (tid > 0) {
-            tids.insert(tid);
-        }
-    }
-    closedir(d);
-
-    return tids;
-}
-
-// The affinity the process was launched with, sampled before llama.cpp can narrow it: the mask the
-// user chose (taskset, cpuset cgroup). The CPU backend's threadpool affinity says nothing about
-// where an OpenCL dispatch should run, so it is not intersected against.
-static const cpu_set_t & ggml_cl_launch_affinity() {
-    static cpu_set_t launch = [] {
-        cpu_set_t set;
-        CPU_ZERO(&set);
-        if (sched_getaffinity(0, sizeof(set), &set) != 0) {
-            CPU_ZERO(&set);
-            for (int i = 0; i < CPU_SETSIZE; i++) {
-                CPU_SET(i, &set);
-            }
-        }
-        return set;
-    }();
-    return launch;
-}
-
-// Drop the slow cores from one thread's affinity, keeping it inside the launch mask.
-// Reports the thread's previous mask so a scoped pin can put it back.
-static bool ggml_cl_pin_tid(pid_t tid, cpu_set_t * prev_out) {
+static bool ggml_cl_pin_current(cpu_set_t * prev_out) {
     cpu_set_t fast;
     cpu_set_t prev;
     if (!ggml_cl_pin_cores_enabled() || !ggml_cl_fast_cores(&fast) ||
-        sched_getaffinity(tid, sizeof(prev), &prev) != 0) {
+        sched_getaffinity(0, sizeof(prev), &prev) != 0) {
         return false;
     }
-
-    const cpu_set_t & launch = ggml_cl_launch_affinity();
 
     cpu_set_t target;
     CPU_ZERO(&target);
     for (int i = 0; i < CPU_SETSIZE; i++) {
-        if (CPU_ISSET(i, &fast) && CPU_ISSET(i, &launch)) {
+        if (CPU_ISSET(i, &fast) && CPU_ISSET(i, &prev)) {
             CPU_SET(i, &target);
         }
     }
@@ -135,39 +94,20 @@ static bool ggml_cl_pin_tid(pid_t tid, cpu_set_t * prev_out) {
         return false;
     }
 
-    if (sched_setaffinity(tid, sizeof(target), &target) != 0) {
+    if (sched_setaffinity(0, sizeof(target), &target) != 0) {
         return false;
     }
 
-    if (prev_out) {
-        *prev_out = prev;
-    }
+    *prev_out = prev;
     return true;
 }
 
-// Pin the threads the OpenCL driver spawned, identified as those that did not exist before
-// the context was created. Taking the difference rather than matching a thread name keeps
-// this vendor-neutral, and keeps it from ever touching a thread of ggml's own.
-static void ggml_cl_pin_driver_threads(const std::set<pid_t> & before) {
-    int n = 0;
-    for (const pid_t tid : ggml_cl_thread_ids()) {
-        if (!before.count(tid) && ggml_cl_pin_tid(tid, nullptr)) {
-            n++;
-        }
-    }
-
-    if (n > 0) {
-        GGML_LOG_INFO("ggml_opencl: pinned %d driver thread(s) off the slow CPU cluster\n", n);
-    }
-}
-
-// Narrows the calling thread for a scope, then puts its mask back: the CPU backend runs on
-// this thread too and must keep every core.
+// Restore the caller's affinity before other backends run.
 struct ggml_cl_pin_self {
     cpu_set_t prev;
     bool      pinned = false;
 
-    ggml_cl_pin_self() { pinned = ggml_cl_pin_tid(0, &prev); }
+    ggml_cl_pin_self() { pinned = ggml_cl_pin_current(&prev); }
 
     ~ggml_cl_pin_self() {
         if (pinned) {
@@ -183,8 +123,6 @@ struct ggml_cl_pin_self {
 struct ggml_cl_pin_self {
     ggml_cl_pin_self() {}
 };
-static std::set<int> ggml_cl_thread_ids() { return {}; }
-static void ggml_cl_pin_driver_threads(const std::set<int> &) {}
 
 #endif // __linux__
 
@@ -367,12 +305,12 @@ static std::vector<ggml_backend_device> ggml_opencl_probe_devices(ggml_backend_r
     cl_context            shared_context;
     cl_context_properties properties[] = { (intptr_t) CL_CONTEXT_PLATFORM, (intptr_t) default_device->platform->id, 0 };
 
-    const auto tids_before_context = ggml_cl_thread_ids();
-
-    CL_CHECK(
-        (shared_context = clCreateContext(properties, device_ids.size(), device_ids.data(), NULL, NULL, &err), err));
-
-    ggml_cl_pin_driver_threads(tids_before_context);
+    {
+        // Driver threads created here inherit the caller's affinity.
+        ggml_cl_pin_self pin;
+        CL_CHECK(
+            (shared_context = clCreateContext(properties, device_ids.size(), device_ids.data(), NULL, NULL, &err), err));
+    }
 
     for (auto dev = candidate_devices, dev_end = candidate_devices + n_candidate_devices; dev != dev_end; dev++) {
         GGML_LOG_INFO("\nggml_opencl: device: '%s (%s)'\n", dev->name, dev->version);
@@ -1248,7 +1186,6 @@ static bool ggml_opencl_can_fuse(const ggml_backend_opencl_context * backend_ctx
 static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
     ggml_backend_opencl_context *backend_ctx = (ggml_backend_opencl_context *)backend->context;
 
-    // Feed the queue from a fast core; the driver's own threads were pinned at init.
     ggml_cl_pin_self pin;
 
     for (int i = 0; i < cgraph->n_nodes; i++) {
