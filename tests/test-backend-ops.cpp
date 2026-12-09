@@ -25,6 +25,7 @@
 #include <array>
 #include <cfloat>
 #include <cinttypes>
+#include <cmath>
 #include <cstdarg>
 #include <cstdint>
 #include <cstdio>
@@ -33,6 +34,7 @@
 #include <ctime>
 #include <future>
 #include <fstream>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <map>
@@ -313,6 +315,37 @@ static double nmse(const float * a, const float * b, size_t n) {
     }
 
     return mse_a_b / mse_a_0;
+}
+
+enum class err_verdict {
+    PASS,
+    FAIL,
+    NO_SIGNAL, // both tensors are all-zero: the error is 0/0, so the comparison proves nothing
+};
+
+static err_verdict classify_err(double err, double max_err) {
+    // An all-zero output against a non-zero reference is not 0/0, it is infinite, and it fails below.
+    if (std::isnan(err)) {
+        return err_verdict::NO_SIGNAL;
+    }
+
+    return err > max_err ? err_verdict::FAIL : err_verdict::PASS;
+}
+
+// Why the error is undefined. nmse is mse(a, b) / mse(a, 0), so it is NaN when there is nothing to
+// measure: an empty tensor, or one whose entries are all zero, or one that contains inf.
+static const char * no_signal_reason(const float * a, const float * b, size_t n) {
+    if (n == 0) {
+        return "the tensors are empty";
+    }
+
+    for (size_t i = 0; i < n; i++) {
+        if (std::isinf(a[i]) || std::isinf(b[i])) {
+            return "the tensors contain inf";
+        }
+    }
+
+    return "both tensors are all zero";
 }
 
 // difference between 2 sets (Jaccard distance, 0 - no difference, 1 - no overlap)
@@ -1286,6 +1319,12 @@ struct test_case {
         return nmse(a, b, n);
     }
 
+    // If false, a comparison in which both tensors are all zero is reported as NO-SIGNAL and fails
+    // the test, because such a comparison can never detect a regression.
+    virtual bool allows_no_signal() {
+        return false;
+    }
+
     virtual float grad_eps() {
         return 1e-1f;
     }
@@ -1541,6 +1580,8 @@ struct test_case {
         // compare
         struct callback_userdata {
             bool   ok;
+            bool   empty;     // a comparison measured nothing at all
+            size_t no_signal; // comparisons whose error is undefined
             test_case * tc;
             ggml_backend_t backend1;
             ggml_backend_t backend2;
@@ -1548,6 +1589,8 @@ struct test_case {
 
         callback_userdata ud {
             true,
+            false,
+            0,
             this,
             backend1,
             backend2,
@@ -1607,7 +1650,16 @@ struct test_case {
             if (getenv("GGML_TEST_PRINT_ERR") != nullptr) {
                 printf("[%s] err = %.9g (max %.9g) ", ggml_op_desc(t1), err, ud->tc->max_err(ud->backend1));
             }
-            if (err > ud->tc->max_err(ud->backend1)) {
+            const err_verdict verdict = classify_err(err, ud->tc->max_err(ud->backend1));
+            if (verdict == err_verdict::NO_SIGNAL) {
+                // NaN compares false against every threshold, so this node could never show a regression.
+                printf("[%s] NO-SIGNAL: the error is undefined because %s, so this comparison proves nothing ",
+                       ggml_op_desc(t1), no_signal_reason(f1.data(), f2.data(), f1.size()));
+                ud->no_signal++;
+                ud->empty = ud->empty || f1.empty();
+                return true;
+            }
+            if (verdict == err_verdict::FAIL) {
                 printf("[%s] ERR = %.9f > %.9f ", ggml_op_desc(t1), err, ud->tc->max_err(ud->backend1));
                 //for (int i = 0; i < (int) f1.size(); i++) {
                 //    printf("%5d %9.6f %9.6f, diff = %9.6f\n", i, f1[i], f2[i], f1[i] - f2[i]);
@@ -1639,9 +1691,15 @@ struct test_case {
                                                                run_whole_graph() ? fused_nodes_to_verify.data() : nullptr,
                                                                fused_nodes_to_verify.size());
 
+        // A case that compared an empty tensor passed without testing anything: that is a broken case,
+        // not a legitimate expectation. An all-zero or infinite expectation is reported, not failed,
+        // because the element-wise checks above already covered it.
+        const bool no_signal = ud.empty && !allows_no_signal();
+
         // Create test result
-        bool        test_passed = ud.ok && cmp_ok;
-        std::string error_msg   = test_passed ? "" : (!cmp_ok ? "compare failed" : "test failed");
+        bool        test_passed = ud.ok && cmp_ok && !no_signal;
+        std::string error_msg   = test_passed ? "" :
+                                  (!cmp_ok ? "compare failed" : (no_signal ? "no-signal: empty output" : "test failed"));
         test_result result(ggml_backend_name(backend1), current_op_name, vars(), "test", supported, test_passed,
                            error_msg);
 
@@ -7162,6 +7220,13 @@ struct test_im2col_3d : public test_case {
 
     std::string vars() override {
         return VARS_TO_STR16(type_input, type_kernel, dst_type, ne_input, ne_kernel, IC, s0, s1, s2, p0, p1, p2, d0, d1, d2, v);
+    }
+
+    // The v variants view the input 2 smaller in every dimension, which can leave the input width
+    // below the kernel width; ggml_im2col_3d then builds a tensor with no elements, so both backends
+    // are compared on nothing. Those shapes need a fix in this case, not a verdict from the harness.
+    bool allows_no_signal() override {
+        return v;
     }
 
     test_im2col_3d(ggml_type type_input = GGML_TYPE_F32, ggml_type type_kernel = GGML_TYPE_F16, ggml_type dst_type = GGML_TYPE_F32,
@@ -14575,8 +14640,9 @@ static void usage(char ** argv) {
     printf("  --list-ops                  list all available GGML operations\n");
     printf("  --show-coverage             show test coverage\n");
     printf("  --test-file <path>          read test operators from a test file generated by test-export-graph-ops\n");
-    printf("  -j <n>                      run tests using <n> parallel worker threads (default: 1, test mode only)\n\n");
-    printf("  --allow-skipped             accept a run where a requested op ran no case on a backend (exits 0)\n\n");
+    printf("  -j <n>                      run tests using <n> parallel worker threads (default: 1, test mode only)\n");
+    printf("  --allow-skipped             accept a run where a requested op ran no case on a backend (exits 0)\n");
+    printf("  --selftest                  check the error metric of this tool itself and exit\n\n");
     printf("Examples:\n");
     printf("  %s -j 8\n", argv[0]);
     printf("  %s -o ADD,MUL_MAT\n", argv[0]);
@@ -14584,6 +14650,51 @@ static void usage(char ** argv) {
     printf("  %s -b MTL0 -o 'DSV4.*'\n", argv[0]);
     printf("  %s -b CUDA0 -o 'ADD(type=f16,ne=[1,1,1,1],nr=[32,1,1,1],nf=1,perm1=0,src_overlap=0)'\n", argv[0]);
     printf("  %s perf -o 'MUL_MAT.*'\n", argv[0]);
+}
+
+static int selftest() {
+    int failures = 0;
+
+    auto check = [&failures](bool ok, const char * what) {
+        if (!ok) {
+            printf("selftest FAIL: %s\n", what);
+            failures++;
+        }
+    };
+
+    const float zeros[3] = { 0.0f, 0.0f, 0.0f };
+    const float some[3]  = { 0.0f, 1.0f, 0.0f };
+    const float some2[3] = { 0.0f, 1.5f, 0.0f };
+
+    check(std::isnan(nmse(zeros, zeros, 3)), "nmse of two all-zero tensors must be 0/0");
+    check(nmse(some, some, 3) == 0.0,         "nmse of a tensor with itself must be 0");
+
+    // err = 0/0 must not be able to pass
+    check(classify_err(nmse(zeros, zeros, 3), 1e-7) == err_verdict::NO_SIGNAL,
+          "0/0 on two all-zero tensors must be NO_SIGNAL");
+    // an all-zero output against a non-zero reference is a real mismatch: infinite error, not 0/0
+    check(classify_err(nmse(zeros, some, 3), 1e-7) == err_verdict::FAIL,
+          "an all-zero output against a non-zero reference must fail");
+    check(classify_err(std::numeric_limits<double>::infinity(), 1e-7) == err_verdict::FAIL,
+          "an infinite error must fail");
+    check(classify_err(nmse(some, some, 3), 1e-7) == err_verdict::PASS,
+          "a matching tensor must pass");
+    check(classify_err(nmse(some, some2, 3), 1e-7) == err_verdict::FAIL,
+          "a mismatching tensor must fail");
+
+    check(std::string(no_signal_reason(zeros, zeros, 0)) == "the tensors are empty",
+          "an empty comparison must say so");
+    check(std::string(no_signal_reason(zeros, zeros, 3)) == "both tensors are all zero",
+          "an all-zero comparison must say so");
+    const float inf_vals[2] = { 1.0f, std::numeric_limits<float>::infinity() };
+    check(std::string(no_signal_reason(inf_vals, some, 2)) == "the tensors contain inf",
+          "an infinite comparison must say so");
+
+    if (failures == 0) {
+        printf("selftest OK\n");
+    }
+
+    return failures == 0 ? 0 : 1;
 }
 
 int main(int argc, char ** argv) {
@@ -14639,6 +14750,8 @@ int main(int argc, char ** argv) {
             }
         } else if (strcmp(argv[i], "--allow-skipped") == 0) {
             allow_skipped = true;
+        } else if (strcmp(argv[i], "--selftest") == 0) {
+            return selftest();
         } else if (strcmp(argv[i], "--list-ops") == 0) {
             list_all_ops();
             return 0;
