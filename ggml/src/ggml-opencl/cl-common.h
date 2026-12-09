@@ -2703,4 +2703,3 @@ extern struct ggml_backend_device_i ggml_backend_opencl_device_i;
 
 bool ggml_cl_compute_forward(ggml_backend_t backend, struct ggml_tensor * tensor);
 void ggml_cl_load_kernels_repack(ggml_backend_opencl_context * backend_ctx);
-void ggml_cl_load_kernels_unpack(ggml_backend_opencl_context * backend_ctx);

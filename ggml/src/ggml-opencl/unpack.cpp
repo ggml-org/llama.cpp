@@ -1,12 +1,5 @@
 #include "cl-common.h"
 
-void ggml_cl_load_kernels_unpack(ggml_backend_opencl_context * backend_ctx) {
-    cl_int err;
-    const std::string & compile_opts = backend_ctx->kernel_compile_opts;
-    GGML_UNUSED(backend_ctx);
-    GGML_UNUSED(err);
-    GGML_UNUSED(compile_opts);
-}
 static cl_mem ggml_cl_create_temp_download_buffer(
     cl_context context, cl_command_queue queue,
     size_t nbytes, const char * tensor_name_for_log)

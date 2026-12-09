@@ -1028,7 +1028,6 @@ void ggml_cl_moe_bias_combine_fused(ggml_backend_t backend, const ggml_tensor * 
 void ggml_cl_mul_mat_q4_K_glu_fused(ggml_backend_t backend, ggml_tensor * gate_tensor, ggml_tensor * up_tensor, ggml_tensor * glu_tensor);
 
 // kernel loaders
-void ggml_cl_load_kernels_nop(ggml_backend_opencl_context * backend_ctx);
 void ggml_cl_load_kernels_unary_ext(ggml_backend_opencl_context * backend_ctx);
 void ggml_cl_load_kernels_get_rows(ggml_backend_opencl_context * backend_ctx);
 void ggml_cl_load_kernels_set_rows(ggml_backend_opencl_context * backend_ctx);
@@ -1074,8 +1073,6 @@ void ggml_cl_load_kernels_conv_2d_dw(ggml_backend_opencl_context * backend_ctx);
 void ggml_cl_load_kernels_mul_mat_id(ggml_backend_opencl_context * backend_ctx);
 void ggml_cl_load_kernels_scale(ggml_backend_opencl_context * backend_ctx);
 void ggml_cl_load_kernels_cpy(ggml_backend_opencl_context * backend_ctx);
-void ggml_cl_load_kernels_dup(ggml_backend_opencl_context * backend_ctx);
-void ggml_cl_load_kernels_set(ggml_backend_opencl_context * backend_ctx);
 void ggml_cl_load_kernels_diag(ggml_backend_opencl_context * backend_ctx);
 void ggml_cl_load_kernels_soft_max(ggml_backend_opencl_context * backend_ctx);
 void ggml_cl_load_kernels_rope(ggml_backend_opencl_context * backend_ctx);

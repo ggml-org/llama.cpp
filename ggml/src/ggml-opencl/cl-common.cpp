@@ -888,11 +888,7 @@ void load_cl_kernels(ggml_backend_opencl_context * backend_ctx) {
     ggml_cl_load_kernels_mul_mat_id(backend_ctx);
     ggml_cl_load_kernels_mul_mat_adreno(backend_ctx);
     ggml_cl_load_kernels_unary_ext(backend_ctx);
-    ggml_cl_load_kernels_nop(backend_ctx);
-    ggml_cl_load_kernels_dup(backend_ctx);
-    ggml_cl_load_kernels_set(backend_ctx);
     ggml_cl_load_kernels_flash_attn(backend_ctx);
-    ggml_cl_load_kernels_unpack(backend_ctx);
     GGML_LOG_CONT("\n");
     backend_ctx->kernels_loaded = true;
 }
