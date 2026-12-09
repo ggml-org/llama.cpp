@@ -171,6 +171,7 @@ struct ggml_cl_buffer {
     }
 };
 
+#ifdef GGML_OPENCL_PROFILING
 // Profiling
 struct ProfilingInfo {
     std::string op_name;
@@ -203,7 +204,7 @@ struct ProfilingInfo {
     size_t output_size[4];
 };
 
-static void populateProfilingInfo(
+static inline void populateProfilingInfo(
         ProfilingInfo& info, cl_event evt, cl_kernel kernel, cl_uint work_dim,
         size_t global_size[3], size_t local_size[3],
         const ggml_tensor * tensor) {
@@ -235,6 +236,7 @@ static void populateProfilingInfo(
     info.output_size[2] = tensor->ne[2];
     info.output_size[3] = tensor->ne[3];
 }
+#endif // GGML_OPENCL_PROFILING
 
 struct ggml_backend_opencl_context;
 #ifdef GGML_OPENCL_USE_ADRENO_KERNELS
@@ -684,6 +686,7 @@ struct ggml_backend_opencl_context {
     ggml_opencl_gated_delta_net_kernels gated_delta_net = {};
     ggml_opencl_ssm_scan_kernels ssm_scan = {};
     ggml_opencl_timestep_embedding_kernels timestep_embedding = {};
+#ifdef GGML_OPENCL_PROFILING
     std::vector<ProfilingInfo> profiling_info;
     std::vector<ProfilingInfo> profiling_results;
 
@@ -781,6 +784,7 @@ struct ggml_backend_opencl_context {
         fprintf(ftrace, "]\n");
         fclose(ftrace);
     }
+#endif // GGML_OPENCL_PROFILING
 
     size_t get_kernel_workgroup_size(cl_kernel kernel) const {
         size_t workgroup_size = 0;
