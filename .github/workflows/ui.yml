@@ -301,18 +301,18 @@ jobs:
       - name: Build with and without the Hugging Face lib
         run: |
           npm run build
-          VITE_PUBLIC_HUGGING_FACE=true LLAMA_UI_OUT_DIR=dist-with-sharing npm run build
+          VITE_PUBLIC_HUGGING_FACE=false LLAMA_UI_OUT_DIR=dist-without-sharing npm run build
         working-directory: ui/apps/chat
 
       # a text of the lib's sign-in: it is in the bundle only when the lib is
-      - name: Check the Hugging Face lib is only in the bundle built with it
+      - name: Check the Hugging Face lib is in the default bundle and not in the one built without it
         run: |
           marker="Hugging Face sent no access token back"
-          if ! grep -rlq "$marker" dist-with-sharing; then
-            echo "The bundle built with the Hugging Face lib does not contain it" && exit 1
+          if ! grep -rlq "$marker" dist; then
+            echo "The default bundle does not contain the Hugging Face lib" && exit 1
           fi
-          if grep -rlq "$marker" dist; then
-            echo "The default bundle contains the Hugging Face lib" && exit 1
+          if grep -rlq "$marker" dist-without-sharing; then
+            echo "The bundle built without the Hugging Face lib contains it" && exit 1
           fi
         working-directory: ui/apps/chat
 
@@ -413,9 +413,6 @@ jobs:
         if: ${{ always() && steps.playwright.conclusion == 'success' }}
         run: npm run build-storybook
         working-directory: ui/apps/chat
-        env:
-          # its stories show the Hugging Face lib
-          VITE_PUBLIC_HUGGING_FACE: "true"
 
       - name: Run UI tests
         if: ${{ always() && steps.playwright.conclusion == 'success' }}

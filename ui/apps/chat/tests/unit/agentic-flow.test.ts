@@ -29,8 +29,8 @@ import { extensions } from '#lib/extensions/index.ts';
 import { ChatService } from '#lib/services/chat.service.ts';
 import { DatabaseService } from '#lib/services/database.service.ts';
 import { ToolsService } from '#lib/services/tools.service.ts';
+import { agentMode } from '#lib/stores/agent-mode.svelte.ts';
 import { agenticStore } from '#lib/stores/agentic/index.svelte.ts';
-import { agenticMode } from '#lib/stores/agentic-mode.svelte.ts';
 import { chatStore } from '#lib/stores/chat/index.svelte.ts';
 import { modelsStore } from '#lib/stores/models/index.svelte.ts';
 import { permissionsStore } from '#lib/stores/permissions.svelte.ts';
@@ -183,7 +183,7 @@ afterEach(async () => {
 
 describe('agentic flow', () => {
 	it('persists multiple tool results on the same branch as the next reply', async () => {
-		vi.spyOn(agenticMode, 'enabled', 'get').mockReturnValue(true);
+		vi.spyOn(agentMode, 'enabled', 'get').mockReturnValue(true);
 		const createBranch = vi
 			.mocked(DatabaseService.createMessageBranch)
 			.mockImplementation(async (msg, parent) => ({

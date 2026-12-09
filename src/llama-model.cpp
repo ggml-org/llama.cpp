@@ -3759,6 +3759,14 @@ int32_t llama_model_n_layer_nextn(const llama_model * model) {
     return model->hparams.n_layer_nextn;
 }
 
+int32_t llama_model_n_layer_swa(const llama_model * model) {
+    int32_t n_layer_swa = 0;
+    for (uint32_t il = 0; il < model->hparams.n_layer(); ++il) {
+        n_layer_swa += model->hparams.is_swa(il);
+    }
+    return n_layer_swa;
+}
+
 llama_dflash_variant llama_model_dflash_variant(const llama_model * model) {
     const auto * dflash = dynamic_cast<const llama_model_dflash *>(model);
     if (dflash == nullptr) {
@@ -3795,7 +3803,6 @@ int32_t llama_model_n_swa(const llama_model * model) {
     }
     return model->hparams.n_swa;
 }
-
 
 uint32_t llama_model_n_cls_out(const struct llama_model * model) {
     return model->hparams.n_cls_out;

@@ -44,10 +44,11 @@
 	}
 </script>
 
-<div class="flex flex-col gap-6">
+<!-- min-h-9.5: a row without a description is as tall as one with a description -->
+<div class="flex flex-col gap-5">
 	{#each fields as field (field.key)}
 		{#if field.type === SettingsFieldType.SELECT}
-			<div class="flex items-center justify-between gap-6">
+			<div class="flex min-h-9.5 items-center justify-between gap-6">
 				<Label class="text-label" for={field.key}>{field.label}</Label>
 
 				<div class="flex items-center gap-2">
@@ -73,8 +74,8 @@
 				</div>
 			</div>
 		{:else if field.type === SettingsFieldType.CHECKBOX}
-			<div class="flex items-center justify-between gap-12">
-				<div class="grid gap-1.5">
+			<div class="flex min-h-9.5 items-center justify-between gap-12">
+				<div class="grid gap-0.5">
 					<Label class="text-label" for={field.key}>{field.label}</Label>
 
 					{#if fieldDefaults.helpOf(field)}
@@ -93,7 +94,7 @@
 		{:else if field.type === SettingsFieldType.TEXTAREA}
 			<div class="grid gap-2">
 				<div class="flex items-start justify-between gap-4">
-					<div class="grid gap-1.5">
+					<div class="grid gap-0.5">
 						<Label class="text-label" for={field.key}>{field.label}</Label>
 
 						{#if field.help}
@@ -105,7 +106,7 @@
 				</div>
 
 				<Textarea
-					class="min-h-24 w-full"
+					class="min-h-18 w-full"
 					id={field.key}
 					name={field.key}
 					onblur={handleTextChange}

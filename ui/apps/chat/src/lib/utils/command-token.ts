@@ -202,6 +202,19 @@ export function insertCwdCommand(
 }
 
 /**
+ * The path of the `/cwd` command at `start` as it now reads, when the caret is in it: up to
+ * the end of the caret's word. Null when the caret is elsewhere. A path is never taken for a
+ * command of its own here (`/cwd /`, `/cwd /pr`).
+ */
+export function cwdArgumentAtCaret(value: string, start: number, cursor: number): string | null {
+	const argsStart = start + CWD_COMMAND_PREFIX.length;
+
+	if (cursor < argsStart || cursor > value.length || runStart(value, cursor) > start) return null;
+
+	return value.slice(argsStart, wordEnd(value, cursor));
+}
+
+/**
  * Finds the `/cwd` command again after an edit somewhere else: at `start` if the edit was
  * after it, or moved by `shift` (the change in the input's length) if it was before. Its
  * argument is `query` when the text still reads so, or else runs to two spaces or the end

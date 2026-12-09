@@ -755,7 +755,8 @@ static int htp_mmid_prepare_mapping(
 static int hmx_mm_op_matmul(struct htp_ops_context * octx, const struct htp_mm_kernel_params * kparams) {
     htp_matmul_tensors_preamble;
 
-    const int      k              = (int) src0->ne[0];
+    const int      weight_k_valid = (int) src0->ne[0];
+    const int      k              = (kparams->flags & HTP_MM_FLAG_PAD_K) ? (int) hex_round_up((uint32_t) weight_k_valid, 32) : weight_k_valid;
     const int      n              = (int) src0->ne[1];
     const int      m_total        = (int) act->ne[1];
     const uint32_t act_elem_size  = (act->type == HTP_TYPE_F16) ? sizeof(__fp16) : sizeof(float);
@@ -870,6 +871,7 @@ static int hmx_mm_op_matmul(struct htp_ops_context * octx, const struct htp_mm_k
             .weight_stride     = (int) src0->nb[1],
             .weight_type       = (int) src0->type,
             .k_valid           = (int) act->ne[0],
+            .weight_k_valid    = weight_k_valid,
             .dst_stride        = dst_stride,
             .bias_stride       = bias_stride,
             .dst_cols          = (int) dst->ne[0],
@@ -889,6 +891,10 @@ static int hmx_mm_op_matmul(struct htp_ops_context * octx, const struct htp_mm_k
 
 int op_matmul(struct htp_ops_context * octx) {
     const struct htp_mm_kernel_params * kparams = (const struct htp_mm_kernel_params *) octx->kernel_params;
+
+    if (kparams->kernel_type == HTP_MM_KERNEL_HVX_SMALLK) {
+        return hvx_mm_smallk_matmul(octx);
+    }
 
     const int status = htp_mm_init_context(octx, kparams);
     if (status != HTP_STATUS_OK) {

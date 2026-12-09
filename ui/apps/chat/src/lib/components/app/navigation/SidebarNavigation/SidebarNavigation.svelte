@@ -165,6 +165,16 @@
 	let settingsDialogOpen = $state(false);
 	// where the settings open: a setting picked in the search, or their first page
 	let settingsTarget = $state<SettingsTarget | null>(null);
+
+	// a menu's "Manage …" row asks for a section
+	$effect(() => {
+		const slug = uiStore.settingsSectionRequest;
+
+		if (!slug) return;
+
+		uiStore.settingsSectionRequest = null;
+		openSettingsAt({ slug });
+	});
 	// a phone's settings: a sheet over the page, where a desktop or tablet opens the dialog
 	let settingsSheetOpen = $state(false);
 	let renameDraft = $state('');

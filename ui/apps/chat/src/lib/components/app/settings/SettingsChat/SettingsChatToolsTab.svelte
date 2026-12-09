@@ -7,10 +7,11 @@
 	import { TruncatedText } from '#lib/components/app/index.ts';
 	import {
 		ICON_CLASS_DEFAULT,
+		TOOL_ENVIRONMENT_UI,
 		TOOL_SETTINGS_TEXT,
 		TOOL_SHOWN_ARG_PICK
 	} from '#lib/constants/index.ts';
-	import { useToolSettings } from '#lib/hooks/use-tool-settings.svelte.ts';
+	import { toolEnvironment, useToolSettings } from '#lib/hooks/use-tool-settings.svelte.ts';
 	import { conversationsStore, permissionsStore, toolsStore } from '#lib/stores/index.ts';
 	import { getToolArgNames, getToolDisplay } from '#lib/utils/index.ts';
 	import { SvelteSet } from 'svelte/reactivity';
@@ -18,7 +19,7 @@
 	const toolSettings = useToolSettings();
 
 	let expandedGroups = new SvelteSet<string>();
-	let groups = $derived(toolsStore.toolGroups);
+	let groups = $derived(toolSettings.groups);
 
 	function toggleExpanded(key: string) {
 		if (expandedGroups.has(key)) {
@@ -51,25 +52,27 @@
 						<ChevronRight class="size-icon-sm shrink-0" />
 					{/if}
 
-					{@const GroupIdentity = toolsStore.getGroupIdentity(group)}
+					{@const member = group.members[0]}
+					{@const GroupIdentity = toolsStore.getGroupIdentity(member)}
 
 					<span class="inline-flex min-w-0 items-center gap-1.5 font-medium">
-						{#if GroupIdentity && group.serverId}
-							<GroupIdentity groupId={group.serverId} label={group.label} />
+						{#if GroupIdentity && member.serverId}
+							<GroupIdentity groupId={member.serverId} label={group.label} />
 						{:else}
 							<TruncatedText class="font-medium" text={group.label} />
 						{/if}
 					</span>
 
-					<span class="ml-auto shrink-0 text-caption text-muted-foreground">
-						{group.tools.length} tool{group.tools.length !== 1 ? 's' : ''}
+					<!-- the tools that will run, of all the group's tools -->
+					<span class="ml-auto shrink-0 text-caption text-muted-foreground tabular-nums">
+						{group.tools.filter((entry) => conversationsStore.preferences.isToolActive(entry))
+							.length}/{group.tools.length} tools
 					</span>
 
 					<!-- the category is switched on and off as a whole; its tools keep their checkboxes -->
 					<Switch
 						bind:checked={
-							() => conversationsStore.preferences.isGroupChecked(group),
-							() => void conversationsStore.preferences.toggleGroup(group)
+							() => toolSettings.isGroupChecked(group), () => toolSettings.toggleGroup(group)
 						}
 						aria-label="Enable {group.label}"
 						onclick={(event) => event.stopPropagation()}
@@ -99,10 +102,13 @@
 							{@const display = getToolDisplay(entry)}
 							{@const displayLabel = display.label}
 							{@const IconComponent = display.icon}
-							{@const isEnabled = conversationsStore.preferences.isToolEnabled(entry.key)}
+							<!-- a tool whose Computer or MCP server is off is off too, and waits for it -->
+							{@const isParentOff = conversationsStore.preferences.isToolParentDisabled(entry)}
+							{@const isEnabled = conversationsStore.preferences.isToolActive(entry)}
 							{@const permissionKey = entry.key}
 							{@const isAlwaysAllowed = permissionsStore.hasTool(permissionKey)}
 							{@const shownArg = toolSettings.shownArgPick(toolName)}
+							{@const environment = toolEnvironment(entry)}
 
 							<div
 								class="flex items-center gap-2 rounded px-2 py-1.5 text-body-sm hover:bg-muted/50"
@@ -113,6 +119,19 @@
 									{/if}
 
 									<TruncatedText class="min-w-0" showTooltip={true} text={displayLabel} />
+
+									{#if environment}
+										{@const where = TOOL_ENVIRONMENT_UI[environment]}
+
+										<span
+											class="flex shrink-0 items-center gap-1 text-caption text-muted-foreground"
+											title={where.description}
+										>
+											<where.icon class="size-icon-sm" />
+
+											{where.label}
+										</span>
+									{/if}
 								</span>
 
 								<div class="flex w-16 shrink-0 justify-center">
@@ -122,6 +141,7 @@
 											() => void conversationsStore.preferences.toggleTool(entry.key)
 										}
 										class={ICON_CLASS_DEFAULT}
+										disabled={isParentOff}
 									/>
 								</div>
 

@@ -4,6 +4,7 @@
 		DialogChatAttachmentsPreview,
 		ScrollCarousel
 	} from '#lib/components/app/index.ts';
+	import { UI_DATA_ATTRS } from '#lib/constants/index.ts';
 	import { ScrollCarouselVariant } from '#lib/enums/index.ts';
 	import { extensions, findAttachmentRenderer } from '#lib/extensions/index.ts';
 	import { mediaGalleryStore } from '#lib/stores/index.ts';
@@ -83,22 +84,39 @@
 </script>
 
 {#snippet attachmentitem(item: ChatAttachmentDisplayItem)}
-	<ChatAttachmentsListItem
-		{imageClass}
-		{imageHeight}
-		{imageWidth}
-		{item}
-		{limitToSingleRow}
-		{onFileRemove}
-		onPreview={(i: ChatAttachmentDisplayItem, event?: MouseEvent) => openPreview(i, event)}
-		{readonly}
-	/>
+	<!-- no box of its own: it marks the item, and the file a mention attached, for the chat form -->
+	<div
+		class="contents"
+		{...{
+			[UI_DATA_ATTRS.ATTACHMENT]: '',
+			[UI_DATA_ATTRS.MENTION_PATH]: item.uploadedFile?.mentionPath
+		}}
+	>
+		<ChatAttachmentsListItem
+			{imageClass}
+			{imageHeight}
+			{imageWidth}
+			{item}
+			{limitToSingleRow}
+			{onFileRemove}
+			onPreview={(i: ChatAttachmentDisplayItem, event?: MouseEvent) => openPreview(i, event)}
+			{readonly}
+		/>
+	</div>
 {/snippet}
 
 {#if displayItems.length > 0 || leading}
 	<div class={className} {style}>
 		{#if limitToSingleRow}
-			<ScrollCarousel bind:this={carouselRef} variant={ScrollCarouselVariant.CENTER}>
+			<!-- the padding gives the chips' ring and shadow room inside the scroll box; the negative margin keeps the row in place -->
+			<!-- the row holds the side inset: each item is the only child of its `contents` wrapper, so `first:`/`last:` would match every one -->
+			<ScrollCarousel
+				bind:this={carouselRef}
+				containerClass="-mb-5 -mt-1 pb-5 pt-1"
+				gapSize="2"
+				innerClass="px-4"
+				variant={ScrollCarouselVariant.CENTER}
+			>
 				{@render leading?.()}
 
 				{#each displayItems as item (item.id)}

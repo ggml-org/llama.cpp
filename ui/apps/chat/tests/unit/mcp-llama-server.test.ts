@@ -21,7 +21,7 @@ import { llamaServerMcpServers } from '#lib/extensions/mcp/llama-server.ts';
 import { mcpStore } from '#lib/extensions/mcp/stores/index.svelte.ts';
 import { contributeTools } from '#lib/extensions/mcp/tools.ts';
 import { ToolsService } from '#lib/services/tools.service.ts';
-import { agenticMode } from '#lib/stores/agentic-mode.svelte.ts';
+import { agentMode } from '#lib/stores/agent-mode.svelte.ts';
 import { toolsStore } from '#lib/stores/tools.svelte.ts';
 import type { OpenAIToolDefinition, ServerToolInfo } from '#lib/types/index.ts';
 
@@ -89,7 +89,7 @@ extensions.register({
 
 beforeEach(async () => {
 	// as against a llama-server started with --agent
-	agenticMode.serverHasTools = true;
+	agentMode.serverHasTools = true;
 	vi.restoreAllMocks();
 	await activateBuiltInTools();
 	vi.spyOn(mcpStore, 'getServers').mockReturnValue([]);

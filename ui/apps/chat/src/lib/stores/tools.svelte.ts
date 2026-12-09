@@ -8,7 +8,7 @@
  * provider by name. Consumed by the agentic loop and the chat flows.
  */
 
-import { AGENTIC_ENABLED } from '#lib/constants/app.constants.ts';
+import { AGENT_ENABLED } from '#lib/constants/app.constants.ts';
 import {
 	DISABLED_TOOL_CATEGORIES_LOCALSTORAGE_KEY,
 	DISABLED_TOOL_KEYS_LOCALSTORAGE_KEY,
@@ -23,7 +23,7 @@ import {
 	type ToolProvider
 } from '#lib/extensions/index.ts';
 import { ToolsService } from '#lib/services/tools.service.ts';
-import { agenticMode } from '#lib/stores/agentic-mode.svelte.ts';
+import { agentMode } from '#lib/stores/agent-mode.svelte.ts';
 import type {
 	OpenAIToolDefinition,
 	ServerToolInfo,
@@ -58,12 +58,9 @@ class ToolsStore {
 		return this.allTools.map((t) => t.definition);
 	}
 
-	/**
-	 * Canonical flat list of tool entries with source metadata and stable keys, deduped by key. A
-	 * plain chat gets the browser's tools and the MCP servers'.
-	 */
+	/** Canonical flat list of tool entries with source metadata and stable keys, deduped by key */
 	get allTools(): ToolEntry[] {
-		if (!this.isAvailable) return [];
+		if (!agentMode.enabled) return [];
 
 		const entries: ToolEntry[] = [];
 		const seen = new SvelteSet<string>();
@@ -100,7 +97,7 @@ class ToolsStore {
 	}
 
 	/** The providers switched on: the ones whose tools are offered. */
-	private get enabledProviders(): ToolProvider[] {
+	get enabledProviders(): ToolProvider[] {
 		return this.providers.filter((provider) => provider.enabled?.() ?? true);
 	}
 
@@ -111,14 +108,6 @@ class ToolsStore {
 	/** Whether llama-server lists any tool, also one an extension lists in place of the core */
 	get hasServerTools(): boolean {
 		return this._serverTools.length > 0;
-	}
-
-	/**
-	 * Whether chats get tools: in a build with the agentic features every chat has the tools that
-	 * run in the browser, a plain one too, and the MCP servers' while Enable MCP is on.
-	 */
-	get isAvailable(): boolean {
-		return AGENTIC_ENABLED;
 	}
 
 	get isToolsEndpointUnreachable(): boolean {
@@ -188,7 +177,7 @@ class ToolsStore {
 	}
 
 	async fetchServerTools(): Promise<void> {
-		if (!AGENTIC_ENABLED || this._loading) return;
+		if (!AGENT_ENABLED || this._loading) return;
 
 		this._loading = true;
 		this._error = null;
@@ -199,7 +188,7 @@ class ToolsStore {
 
 			this._serverToolInfos = toolInfos;
 			this._serverTools = toolInfos.map((info) => info.definition);
-			agenticMode.serverHasTools = toolInfos.length > 0;
+			agentMode.serverHasTools = toolInfos.length > 0;
 			this.cwdAwareTools = new SvelteSet(
 				toolInfos.filter((info) => info.uses_cwd).map((info) => info.tool)
 			);
@@ -215,7 +204,7 @@ class ToolsStore {
 			}
 		} finally {
 			this._loading = false;
-			agenticMode.serverToolsKnown = true;
+			agentMode.serverToolsKnown = true;
 		}
 	}
 
@@ -375,6 +364,8 @@ class ToolsStore {
 		try {
 			const stored = localStorage.getItem(DISABLED_TOOL_CATEGORIES_LOCALSTORAGE_KEY);
 
+			// nothing chosen yet: every place starts on. The computer's tools are there only when
+			// llama-server runs with --agent, which is the one switch for them
 			if (stored) {
 				const parsed = JSON.parse(stored);
 
@@ -436,8 +427,8 @@ class ToolsStore {
 	resolveServerHome(): Promise<string | null> {
 		if (this._serverHome !== undefined) return Promise.resolve(this._serverHome);
 
-		// a plain chat never calls the server's tools
-		if (!agenticMode.enabled) return Promise.resolve(null);
+		// without the server's tools there is none to ask
+		if (!agentMode.fromServer) return Promise.resolve(null);
 
 		// callers at the same time (a send, the pickers) share one request
 		this._serverHomeRequest ??= this.requestServerHome().finally(() => {
