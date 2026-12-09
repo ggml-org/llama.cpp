@@ -108,6 +108,30 @@ void ggml_compute_forward_lightning_indexer(const struct ggml_compute_params * p
 void ggml_compute_forward_dsv4_hc_comb(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_dsv4_hc_pre(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_dsv4_hc_post(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+void ggml_compute_forward_dsv4_hc_pre_affine_fused(
+        const struct ggml_compute_params * params,
+        struct ggml_tensor * dst,
+        const struct ggml_tensor * raw,
+        const struct ggml_tensor * scale_in,
+        const struct ggml_tensor * base,
+        float scale_out,
+        float bias_out);
+void ggml_compute_forward_dsv4_hc_post_affine_fused(
+        const struct ggml_compute_params * params,
+        struct ggml_tensor * dst,
+        const struct ggml_tensor * raw,
+        const struct ggml_tensor * scale_in,
+        const struct ggml_tensor * base,
+        float scale_out,
+        float bias_out);
+void ggml_compute_forward_affine_sigmoid_scale_fused(
+        const struct ggml_compute_params * params,
+        struct ggml_tensor * dst,
+        const struct ggml_tensor * raw,
+        const struct ggml_tensor * scale_in,
+        const struct ggml_tensor * base,
+        float scale_out,
+        float bias_out);
 void ggml_compute_forward_top_k_mask(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_map_custom1(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_map_custom2(const struct ggml_compute_params * params, struct ggml_tensor * dst);

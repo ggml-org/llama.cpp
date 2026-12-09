@@ -823,7 +823,7 @@ bool llm_graph_input_attn_kv_msa::can_reuse(const llm_graph_params & params) {
         res &= self_k_idxs_idx->ne[0] == params.ubatch.n_tokens;
     }
 
-    res &= can_reuse_attn_mask(self_attn_mask, this->mctx, params.ubatch, params.cparams);
+    res &= can_reuse_kq_mask(self_attn_mask.raw, this->mctx, params.ubatch, params.cparams);
 
     return res;
 }

@@ -725,6 +725,7 @@ class TensorNameMap:
             "model.layers.{bid}.moe.router_bias",                           # step3.5 expert selection bias
             "model.layers.{bid}.mlp.experts.e_score_correction",       # laguna
             "layers.{bid}.feed_forward.router_bias",  # ergo
+            "model.layers.{bid}.block_sparse_moe.expert_bias",         # maxwell-moe
         ),
 
         # Feed-forward up
@@ -773,6 +774,7 @@ class TensorNameMap:
             "model.blocks.{bid}.mlp.mlp_linear",                      # talkie
             "head.layers.{bid}.linear1",  # laya
             "layers.{bid}.feed_forward.up",  # ergo
+            "model.layers.{bid}.block_sparse_moe.w3",                 # maxwell-moe
         ),
 
         MODEL_TENSOR.FFN_UP_EXP: (
@@ -801,6 +803,7 @@ class TensorNameMap:
             "model.layers.{bid}.moe.shared_experts.up_proj",              # raon1_mini
             "model.layers.{bid}.share_expert.up_proj",               # step3.5
             "layers.{bid}.feed_forward.shared_up_proj",  # ergo
+            "model.layers.{bid}.block_sparse_moe.shared_expert.w3",  # maxwell-moe
         ),
 
         MODEL_TENSOR.FFN_UP_CHEXP: (
@@ -826,6 +829,7 @@ class TensorNameMap:
             "transformer.h.{bid}.mlp.linear_1",               # refact
             "model.layers.{bid}.residual_mlp.w1",             # arctic
             "transformer.h.{bid}.mlp.c_fc_0",                 # exaone
+            "model.layers.{bid}.block_sparse_moe.w1",         # maxwell-moe
             "model.layers.{bid}.feed_forward.gate_proj",      # llama4 jamba granite-hybrid
             "model.transformer.blocks.{bid}.ff_proj",         # llada
             "layers.{bid}.mlp.gate_proj",                     # qwen3-embedding
@@ -855,6 +859,7 @@ class TensorNameMap:
             "model.layers.{bid}.block_sparse_moe.shared_experts.gate_proj", # kimi
             "model.layers.{bid}.moe.shared_experts.gate_proj",              # raon1_mini
             "model.layers.{bid}.share_expert.gate_proj",               # step3.5
+            "model.layers.{bid}.block_sparse_moe.shared_expert.w1",    # maxwell-moe
         ),
 
         MODEL_TENSOR.FFN_GATE_CHEXP: (
@@ -989,6 +994,7 @@ class TensorNameMap:
             "layers.{bid}.feed_forward.w2",                           # llama-pth
             "encoder.layer.{bid}.output.dense",                       # bert
             "layers.{bid}.mlp.Wo",                                    # modern-bert
+            "model.layers.{bid}.block_sparse_moe.w2",                 # maxwell-moe
             "transformer.layer.{bid}.ffn.lin2",                       # distillbert
             "transformer.h.{bid}.mlp.fc_out",                         # gpt-j
             "model.layers.{bid}.mlp.dense_4h_to_h",                   # persimmon
@@ -1047,6 +1053,7 @@ class TensorNameMap:
             "model.layers.{bid}.share_expert.down_proj",               # step3.5
             "layers.{bid}.moe.shared_expert.down",                     # metis16
             "layers.{bid}.feed_forward.shared_down_proj",  # ergo
+            "model.layers.{bid}.block_sparse_moe.shared_expert.w2",    # maxwell-moe
         ),
 
         MODEL_TENSOR.FFN_DOWN_CHEXP: (
@@ -1785,8 +1792,9 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.INDEXER_K_NORM: (
-            "model.layers.{bid}.self_attn.indexer.k_norm",  # DSA
-            "model.layers.{bid}.self_attn.index_k_norm",    # MSA
+            "model.layers.{bid}.self_attn.indexer.k_norm",      # DSA
+            "model.layers.{bid}.self_attn.index_k_norm",        # MSA
+            "model.layers.{bid}.self_attn.indexer.k_layernorm", # maxwell-moe
         ),
 
         MODEL_TENSOR.INDEXER_PROJ: (
@@ -1810,25 +1818,30 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.INDEXER_Q_PROJ: (
-            "model.layers.{bid}.self_attn.index_q_proj", # MSA
+            "model.layers.{bid}.self_attn.index_q_proj",          # MSA
+            "model.layers.{bid}.self_attn.indexer.linear_q_proj", # maxwell-moe
         ),
 
         MODEL_TENSOR.INDEXER_K_PROJ: (
-            "model.layers.{bid}.self_attn.index_k_proj", # MSA
+            "model.layers.{bid}.self_attn.index_k_proj",          # MSA
+            "model.layers.{bid}.self_attn.indexer.linear_k_proj", # maxwell-moe
         ),
 
         MODEL_TENSOR.INDEXER_Q_NORM: (
-            "model.layers.{bid}.self_attn.index_q_norm", # MSA
+            "model.layers.{bid}.self_attn.index_q_norm",        # MSA
+            "model.layers.{bid}.self_attn.indexer.q_layernorm", # maxwell-moe
         ),
 
         MODEL_TENSOR.HC_ATTN_FN: (
-            "model.layers.{bid}.hc_attn_layer.hc_pre.hc_fn", # hy-v4
-            "model.layers.{bid}.hc_attn_fn",                 # glm5-next
+            "model.layers.{bid}.hc_attn_layer.hc_pre.hc_fn",                 # hy-v4
+            "model.layers.{bid}.hc_attn_fn",                                 # glm5-next
+            "model.layers.{bid}.self_attn_hyper_connection.mapping_proj",    # maxwell-moe
         ),
 
         MODEL_TENSOR.HC_ATTN_BASE: (
-            "model.layers.{bid}.hc_attn_layer.hc_pre.hc_base", # hy-v4
-            "model.layers.{bid}.hc_attn_base",                 # glm5-next
+            "model.layers.{bid}.hc_attn_layer.hc_pre.hc_base",        # hy-v4
+            "model.layers.{bid}.hc_attn_base",                        # glm5-next
+            "model.layers.{bid}.self_attn_hyper_connection.base",     # maxwell-moe
         ),
 
         MODEL_TENSOR.HC_ATTN_SCALE: (
@@ -1837,13 +1850,15 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.HC_FFN_FN: (
-            "model.layers.{bid}.hc_mlp_layer.hc_pre.hc_fn", # hy-v4
-            "model.layers.{bid}.hc_ffn_fn",                 # glm5-next
+            "model.layers.{bid}.hc_mlp_layer.hc_pre.hc_fn",            # hy-v4
+            "model.layers.{bid}.hc_ffn_fn",                            # glm5-next
+            "model.layers.{bid}.mlp_hyper_connection.mapping_proj",    # maxwell-moe
         ),
 
         MODEL_TENSOR.HC_FFN_BASE: (
-            "model.layers.{bid}.hc_mlp_layer.hc_pre.hc_base", # hy-v4
-            "model.layers.{bid}.hc_ffn_base",                 # glm5-next
+            "model.layers.{bid}.hc_mlp_layer.hc_pre.hc_base",   # hy-v4
+            "model.layers.{bid}.hc_ffn_base",                   # glm5-next
+            "model.layers.{bid}.mlp_hyper_connection.base",     # maxwell-moe
         ),
 
         MODEL_TENSOR.HC_FFN_SCALE: (
@@ -3438,6 +3453,18 @@ class TensorNameMap:
 
         MODEL_TENSOR.NEXTN_SHARED_HEAD_NORM: (
             "model.layers.{bid}.shared_head.norm",
+        ),
+
+        MODEL_TENSOR.NEXTN_HC_HEAD_FN: (
+            "model.layers.{bid}.hc_head.hc_head_fn",
+        ),
+
+        MODEL_TENSOR.NEXTN_HC_HEAD_BASE: (
+            "model.layers.{bid}.hc_head.hc_head_base",
+        ),
+
+        MODEL_TENSOR.NEXTN_HC_HEAD_SCALE: (
+            "model.layers.{bid}.hc_head.hc_head_scale",
         ),
 
         MODEL_TENSOR.ATTN_V_GATE: (

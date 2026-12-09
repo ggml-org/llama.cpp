@@ -110,7 +110,11 @@ llama_memory_context_ptr llama_kv_cache_msa::init_batch(
 
         std::vector<llama_ubatch> ubatches;
         while (true) {
-            auto ubatch = n_stream == 1 ? balloc.split_simple(n_ubatch) : balloc.split_equal(n_ubatch, true, 0);
+            // In unified multi-sequence mode, split by sequence set so each ubatch has a single
+            // coherent position->cell map in stream 0 (enabling MSA with llama-server's default -np).
+            auto ubatch = n_stream == 1
+                ? (n_seq_max > 1 ? balloc.split_seq(n_ubatch) : balloc.split_simple(n_ubatch))
+                : balloc.split_equal(n_ubatch, true, 0);
 
             if (ubatch.n_tokens == 0) {
                 break;
@@ -287,14 +291,16 @@ void llama_kv_cache_msa_context::set_input_cell_pos(ggml_tensor * dst, const lla
     int32_t * data = (int32_t *) dst->data;
 
     for (int64_t s = 0; s < n_stream_ub; ++s) {
-        const llama_seq_id seq_id = ubatch->seq_id[s*n_tps][0];
+        // Use the last token of the stream so shrinking coupled seq_sets from split_seq still pick
+        // a sequence ID shared by every token in the ubatch.
+        const llama_seq_id seq_id = ubatch->seq_id[(s + 1)*n_tps - 1][0];
 
         const auto & cells = kv->get_base()->get_cells(seq_id);
 
         for (int64_t j = 0; j < n_kv; ++j) {
             // the value for empty or other-sequence cells is irrelevant as consumers mask them
             data[s*n_kv + j] =
-                cells.is_empty(j) || !cells.seq_has(j, seq_id)
+                cells.is_empty(j) || !cells.seq_has(j, seq_id) || cells.pos_get(j) < 0
                     ? 0
                     : (int32_t) (cells.pos_get(j)/div);
         }
@@ -313,13 +319,14 @@ void llama_kv_cache_msa_context::set_input_pos_slot(ggml_tensor * dst, const lla
     const int64_t n_tps = n_tokens/n_stream_ub;
 
     for (int64_t s = 0; s < n_stream_ub; ++s) {
-        const llama_seq_id seq_id = ubatch->seq_id[s*n_tps][0];
+        const llama_seq_id seq_id = ubatch->seq_id[(s + 1)*n_tps - 1][0];
 
         const auto & cells = kv->get_base()->get_cells(seq_id);
 
         std::vector<int32_t> map(n_pos, 0);
 
-        for (uint32_t j = 0; j < cells.size(); ++j) {
+        const uint32_t n_cells = cells.used_max_p1();
+        for (uint32_t j = 0; j < n_cells; ++j) {
             if (cells.is_empty(j) || !cells.seq_has(j, seq_id)) {
                 continue;
             }
@@ -368,7 +375,8 @@ void llama_kv_cache_msa_context::set_input_pos_mask(ggml_tensor * dst, const lla
 
         const llama_pos p1 = ubatch->pos[i];
 
-        for (uint32_t j = 0; j < cells.size(); ++j) {
+        const uint32_t n_cells = cells.used_max_p1();
+        for (uint32_t j = 0; j < n_cells; ++j) {
             if (cells.is_empty(j) || !cells.seq_has(j, seq_id)) {
                 continue;
             }
@@ -392,4 +400,34 @@ void llama_kv_cache_msa_context::set_input_pos_mask(ggml_tensor * dst, const lla
             data[i*n_pos + p0] = 0.0f;
         }
     }
+}
+
+bool llama_kv_cache_msa_context::is_pos_identity(const llama_ubatch * ubatch, int64_t n_ps) const {
+    if (!ubatch || !ubatch->seq_id || ubatch->n_tokens == 0 || ubatch->n_seqs_unq != 1) {
+        return false;
+    }
+
+    if ((int64_t) get_base()->get_n_kv() < n_ps || (int64_t) get_idx()->get_n_kv() < n_ps) {
+        return false;
+    }
+
+    const llama_seq_id seq_id = ubatch->seq_id[0][0];
+    const auto & cells_base = kv->get_base()->get_cells(seq_id);
+    const auto & cells_idx  = kv->get_idx()->get_cells(seq_id);
+
+    const uint32_t n_cells = cells_base.used_max_p1();
+    if (n_cells == 0 || (int64_t) n_cells > n_ps || cells_idx.used_max_p1() != n_cells) {
+        return false;
+    }
+
+    for (uint32_t j = 0; j < n_cells; ++j) {
+        if (cells_base.is_empty(j) || !cells_base.seq_has(j, seq_id) || cells_base.pos_get(j) != (llama_pos) j) {
+            return false;
+        }
+        if (cells_idx.is_empty(j) || !cells_idx.seq_has(j, seq_id) || cells_idx.pos_get(j) != (llama_pos) j) {
+            return false;
+        }
+    }
+
+    return true;
 }
