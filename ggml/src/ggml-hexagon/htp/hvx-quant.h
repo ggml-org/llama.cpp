@@ -161,11 +161,12 @@ static inline void hvx_dequantize_row_flat_q8_0_f32(float * restrict dst_ptr, co
     const block_q8_0 * src = (const block_q8_0 *) src_ptr;
 
     for (int i = 0; i < nb; i++) {
-        HVX_Vector vd_f16     = Q6_Vh_vsplat_R(*(const int16_t *) &src[i].d);
-        HVX_VectorPair vp_f32 = hvx_vec_f16_to_f32(vd_f16);
-        HVX_Vector vd         = Q6_V_lo_W(vp_f32);
+        const HVX_Vector     raw    = *(const HVX_UVector *) &src[i];
+        const HVX_Vector     vd_f16 = hvx_vec_repl_f16(raw);
+        const HVX_VectorPair vp_f32 = hvx_vec_f16_to_f32(vd_f16);
+        const HVX_Vector     vd     = Q6_V_lo_W(vp_f32);
 
-        HVX_Vector vq_i8 = *(const HVX_UVector *) src[i].qs;
+        const HVX_Vector vq_i8 = Q6_V_vror_VR(raw, SIZEOF_FP16);
 
         HVX_VectorPair p16   = Q6_Wh_vunpack_Vb(vq_i8);
         HVX_Vector     v_i16 = Q6_V_lo_W(p16);
@@ -334,10 +335,11 @@ static inline void hvx_dequantize_row_flat_q1_0_f32(float * restrict dst_ptr, co
     const HVX_Vector v_sign_bit = Q6_V_vsplat_R(0x80000000);
 
     for (int i = 0; i < nb; i++) {
-        HVX_Vector vd_f16 = Q6_Vh_vsplat_R(*(const int16_t *) &src[i].d);
-        HVX_Vector vd     = Q6_V_lo_W(hvx_vec_f16_to_f32(vd_f16));
-        HVX_Vector neg_vd = Q6_V_vxor_VV(vd, v_sign_bit);
-        HVX_Vector v_qs   = *(const HVX_UVector *) src[i].qs;
+        const HVX_Vector raw    = *(const HVX_UVector *) &src[i];
+        const HVX_Vector vd_f16 = hvx_vec_repl_f16(raw);
+        const HVX_Vector vd     = Q6_V_lo_W(hvx_vec_f16_to_f32(vd_f16));
+        const HVX_Vector neg_vd = Q6_V_vxor_VV(vd, v_sign_bit);
+        const HVX_Vector v_qs   = Q6_V_vror_VR(raw, SIZEOF_FP16);
 
         float * block_dst = dst_ptr + i * QK1_0;
         #pragma unroll
@@ -356,10 +358,11 @@ static inline void hvx_dequantize_row_flat_q2_0_f32(float * restrict dst_ptr, co
     const HVX_Vector v_one   = Q6_Vb_vsplat_R(1);
 
     for (int i = 0; i < nb; i++) {
-        HVX_Vector vd_f16 = Q6_Vh_vsplat_R(*(const int16_t *) &src[i].d);
-        HVX_Vector vd     = Q6_V_lo_W(hvx_vec_f16_to_f32(vd_f16));
+        const HVX_Vector raw    = *(const HVX_UVector *) &src[i];
+        const HVX_Vector vd_f16 = hvx_vec_repl_f16(raw);
+        const HVX_Vector vd     = Q6_V_lo_W(hvx_vec_f16_to_f32(vd_f16));
 
-        HVX_Vector vq  = *(const HVX_UVector *) src[i].qs;
+        const HVX_Vector vq  = Q6_V_vror_VR(raw, SIZEOF_FP16);
         HVX_Vector v0  = Q6_V_vand_VV(vq, mask_03);
         HVX_Vector v1  = Q6_V_vand_VV(Q6_Vub_vlsr_VubR(vq, 2), mask_03);
         HVX_Vector v2  = Q6_V_vand_VV(Q6_Vub_vlsr_VubR(vq, 4), mask_03);
@@ -384,15 +387,17 @@ static inline void hvx_dequantize_row_flat_q4_0_f32(float * restrict dst_ptr, co
 
     const HVX_VectorPred q16 = Q6_Q_vsetq_R(16);
     const HVX_Vector v_eight = Q6_Vb_vsplat_R(8);
+    const HVX_Vector mask_0f = Q6_Vb_vsplat_R(0x0F);
     const HVX_Vector v_zero  = Q6_V_vzero();
 
     for (int i = 0; i < nb; i++) {
-        HVX_Vector vd_f16     = Q6_Vh_vsplat_R(*(const int16_t *) &src[i].d);
-        HVX_VectorPair vp_f32 = hvx_vec_f16_to_f32(vd_f16);
-        HVX_Vector vd         = Q6_V_lo_W(vp_f32);
+        const HVX_Vector     raw    = *(const HVX_UVector *) &src[i];
+        const HVX_Vector     vd_f16 = hvx_vec_repl_f16(raw);
+        const HVX_VectorPair vp_f32 = hvx_vec_f16_to_f32(vd_f16);
+        const HVX_Vector     vd     = Q6_V_lo_W(vp_f32);
 
-        HVX_Vector vq = *(const HVX_UVector *) src[i].qs;
-        HVX_Vector v_lo = Q6_V_vand_VV(vq, Q6_Vb_vsplat_R(0x0F));
+        const HVX_Vector vq   = Q6_V_vror_VR(raw, SIZEOF_FP16);
+        const HVX_Vector v_lo = Q6_V_vand_VV(vq, mask_0f);
         HVX_Vector v_hi = Q6_Vub_vlsr_VubR(vq, 4);
 
         HVX_Vector v_lo_s8 = Q6_Vb_vsub_VbVb(v_lo, v_eight);
