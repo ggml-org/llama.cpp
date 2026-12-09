@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
   Compile and run the OpenMP STREAM microbenchmark, then store results.
 
@@ -13,13 +13,14 @@
 param(
     [int]$ArrayMiB = 256,
     [int[]]$Threads = @(1, 4, 8, 14, 20, 28),
-    [int]$Repeats = 10
+    [int]$Repeats = 10,
+    [string]$OutDir = ''
 )
 
 $ErrorActionPreference = 'Stop'
 $repo = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
 $src = Join-Path $PSScriptRoot 'stream.cpp'
-$outDir = Join-Path $PSScriptRoot '..\results'
+$outDir = if ($OutDir) { $OutDir } else { Join-Path $PSScriptRoot '..\results' }
 New-Item -ItemType Directory -Force $outDir | Out-Null
 $exe = Join-Path $env:TEMP 'bench-qwen3-stream.exe'
 
@@ -59,4 +60,5 @@ $lines | Set-Content -Encoding ascii (Join-Path $outDir 'bandwidth.jsonl')
 } | ConvertTo-Json | Set-Content -Encoding ascii (Join-Path $outDir 'bandwidth.json')
 
 Write-Host ("[bw] peak copy={0:N2} GB/s  peak triad={1:N2} GB/s" -f $bestCopy, $bestTriad)
+
 

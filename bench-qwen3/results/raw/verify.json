@@ -1,0 +1,43 @@
+﻿{
+    "runs":  [
+                 {
+                     "config":  "t1",
+                     "sha256":  "213F8F772E5321A038A2449D677C7BE03480F271C49B65D6F15DE33842695BF8",
+                     "sample":  "____. \nA. speed, capacity, cost\nB. speed, capacity, cost\nC. ",
+                     "matches_baseline":  true,
+                     "chars":  157
+                 },
+                 {
+                     "config":  "t8",
+                     "sha256":  "213F8F772E5321A038A2449D677C7BE03480F271C49B65D6F15DE33842695BF8",
+                     "sample":  "____. \nA. speed, capacity, cost\nB. speed, capacity, cost\nC. ",
+                     "matches_baseline":  true,
+                     "chars":  157
+                 },
+                 {
+                     "config":  "t28",
+                     "sha256":  "213F8F772E5321A038A2449D677C7BE03480F271C49B65D6F15DE33842695BF8",
+                     "sample":  "____. \nA. speed, capacity, cost\nB. speed, capacity, cost\nC. ",
+                     "matches_baseline":  true,
+                     "chars":  157
+                 },
+                 {
+                     "config":  "t8b512",
+                     "sha256":  "213F8F772E5321A038A2449D677C7BE03480F271C49B65D6F15DE33842695BF8",
+                     "sample":  "____. \nA. speed, capacity, cost\nB. speed, capacity, cost\nC. ",
+                     "matches_baseline":  true,
+                     "chars":  157
+                 },
+                 {
+                     "config":  "t8ub256",
+                     "sha256":  "213F8F772E5321A038A2449D677C7BE03480F271C49B65D6F15DE33842695BF8",
+                     "sample":  "____. \nA. speed, capacity, cost\nB. speed, capacity, cost\nC. ",
+                     "matches_baseline":  true,
+                     "chars":  157
+                 }
+             ],
+    "prompt":  "The three most important properties of a computer memory hierarchy are",
+    "model":  "Qwen3-0.6B-Q4_K_M.gguf",
+    "all_match":  true,
+    "max_tokens":  48
+}
