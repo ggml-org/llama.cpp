@@ -14,6 +14,23 @@
 -->
 <script lang="ts" module>
 	export type WindowsTrayPart = 'browse' | 'installed' | 'search' | 'status';
+
+	/** an installed model: its name, chips (size, quant, e.g. MTP) and file size */
+	export interface WindowsTrayModel {
+		name: string;
+		size: string;
+		tags: string[];
+		vision?: boolean;
+	}
+
+	/** a catalog entry under Browse more; `logo` is SVG markup, `plate` puts it on a white plate */
+	export interface WindowsTrayEntry {
+		about: string;
+		logo: string;
+		name: string;
+		plate?: 'round' | 'square';
+		sizes: string;
+	}
 </script>
 
 <script lang="ts">
@@ -47,11 +64,13 @@
 		annotate?: Snippet<[WindowsTrayPart]>;
 		/** the Models card alone */
 		card?: boolean;
+		/** the catalog under Browse more */
+		catalog?: WindowsTrayEntry[];
+		/** the installed models, two fit the card */
+		installed?: WindowsTrayModel[];
 		/** the model list, or a model's page with its versions and their fit verdicts */
 		view?: 'details' | 'list';
 	}
-
-	let { annotate, card = false, view = 'list' }: Props = $props();
 
 	// LFM 2.5's page as the app shows it: one size, two versions, each with whether it fits this PC
 	const versions = [
@@ -60,12 +79,12 @@
 	] as const;
 
 	// small and medium models from llama.app's catalog
-	const installed = [
-		{ name: 'Gemma 4', size: '4.59 GB', tags: ['E4B', 'Q4_K_M'] },
-		{ name: 'LFM 3 Omni', size: '1.8 GB', tags: ['2B', 'Q8_0'] }
+	const DEFAULT_INSTALLED: WindowsTrayModel[] = [
+		{ name: 'Gemma 4', size: '4.59 GB', tags: ['E4B', 'Q4_K_M'], vision: true },
+		{ name: 'LFM 3 Omni', size: '1.8 GB', tags: ['2B', 'Q8_0'], vision: true }
 	];
 	// the logos as the app shows them: most in white on the tile, Meta's and Liquid's on a white plate of their own
-	const catalog = [
+	const DEFAULT_CATALOG: WindowsTrayEntry[] = [
 		{
 			about: 'OpenAI’s open-weight family for local reasoning and agents.',
 			logo: gpt,
@@ -106,6 +125,14 @@
 			sizes: '2B'
 		}
 	];
+
+	let {
+		annotate,
+		card = false,
+		catalog = DEFAULT_CATALOG,
+		installed = DEFAULT_INSTALLED,
+		view = 'list'
+	}: Props = $props();
 </script>
 
 <!-- a page's mark, on the flyout's edge on the side given -->
@@ -129,7 +156,7 @@
 					<span class="tags">
 						{#each m.tags as tag (tag)}<i>{tag}</i>{/each}
 
-						<i aria-label="vision"><Eye size={11} strokeWidth={1.5} /></i>
+						{#if m.vision}<i aria-label="vision"><Eye size={11} strokeWidth={1.5} /></i>{/if}
 
 						<span>{m.size}</span>
 					</span>
@@ -219,7 +246,9 @@
 		<!-- the card clips its list, so its parts' marks hang off the flyout, at their rows' fixed heights -->
 		{#if view === 'list'}
 			<span class="card-mark installed-mark">{@render mark('installed', 'right')}</span>
-			<span class="card-mark browse-mark">{@render mark('browse', 'left')}</span>
+			<span style:--installed-rows={installed.length} class="card-mark browse-mark"
+				>{@render mark('browse', 'left')}</span
+			>
 		{/if}
 
 		<div class="head">
@@ -409,8 +438,9 @@
 	.installed-mark {
 		top: 113.5px;
 	}
+	/* under however many installed rows the page passed */
 	.browse-mark {
-		top: 199.5px;
+		top: calc(103.5px + var(--installed-rows) * 48px);
 	}
 	.card-mark .mark.left {
 		left: 0;
