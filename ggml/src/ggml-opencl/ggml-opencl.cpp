@@ -1880,10 +1880,7 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
                         return false;
                     }
                 } else {
-                    // prefill, BM-tile in its own FA_PREFILL_ONLY program
-                    if (!ggml_opencl_ensure_fa_f32_f16_prefill_512(backend_ctx, /*split=*/false)) {
-                        return false;
-                    }
+                    return ggml_opencl_supports_fa_prefill_512(backend_ctx, op);
                 }
             }
             return true;
