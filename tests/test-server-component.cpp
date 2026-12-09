@@ -408,6 +408,41 @@ static void test_server_prompt_reuse(testing & t) {
     });
 }
 
+static void test_server_prompt_cache_spec_budget(testing & t) {
+    server_prompt_cache cache(0, 0);
+    cache.limit_size = 22;
+
+    const server_prompt oldest{server_tokens(llama_tokens{1}, false), {}, {}};
+    const server_prompt retained{server_tokens(llama_tokens{2}, false), {}, {}};
+    const server_prompt oversized{server_tokens(llama_tokens{2, 3}, false), {}, {}};
+    const server_prompt newest{server_tokens(llama_tokens{4}, false), {}, {}};
+    const std::vector<uint8_t> retained_spec{0x01, 0x00, 0xff, 0x02};
+    const std::vector<uint8_t> newest_spec{0x04, 0x03, 0x02, 0x01, 0x00};
+
+    t.assert_true("oldest entry admitted", cache.alloc(oldest, 2, 2, {0x03, 0x02, 0x01}) != nullptr);
+    auto * entry = cache.alloc(retained, 3, 1, retained_spec);
+    if (!t.assert_true("second entry admitted", entry != nullptr)) {
+        return;
+    }
+    t.assert_true("speculative state is stored", entry->data.spec == retained_spec);
+    t.assert_equal("entry bytes include speculative state", size_t{8}, entry->size());
+    t.assert_equal("cache bytes include speculative state", size_t{15}, cache.size());
+
+    t.assert_true("speculative state can make an entry too large", cache.alloc(oversized, 19, 0, retained_spec) == nullptr);
+    t.assert_equal("oversized prompt leaves both entries", size_t{2}, cache.states.size());
+    t.assert_equal("oversized prompt leaves cache bytes", size_t{15}, cache.size());
+
+    // Eviction requires counting speculative bytes in both cached and incoming entries.
+    t.assert_true("new prompt admitted", cache.alloc(newest, 4, 1, newest_spec) != nullptr);
+    if (!t.assert_equal("only the oldest entry is evicted", size_t{2}, cache.states.size())) {
+        return;
+    }
+    t.assert_true("second prompt survives eviction", cache.states.front().prompt.tokens.get_tokens() == retained.tokens.get_tokens());
+    t.assert_true("surviving speculative state is intact", cache.states.front().data.spec == retained_spec);
+    t.assert_true("new speculative state is intact", cache.states.back().data.spec == newest_spec);
+    t.assert_equal("cache bytes after eviction", size_t{18}, cache.size());
+}
+
 static void test_lora_helpers(testing & t) {
     // only pointer identity is used, never dereferenced
     auto * p0 = reinterpret_cast<llama_adapter_lora *>(0x10);
@@ -1177,6 +1212,7 @@ int main(int argc, char ** argv) {
     t.test("json_helpers",  test_json_helpers);
     t.test("lora_helpers",  test_lora_helpers);
     t.test("server_prompt_reuse", test_server_prompt_reuse);
+    t.test("server_prompt_cache_spec_budget", test_server_prompt_cache_spec_budget);
     t.test("server_pipe",   test_server_pipe);
     t.test("server_response_terminate", test_server_response_terminate);
     t.test("decision_escape", test_decision_escape);
