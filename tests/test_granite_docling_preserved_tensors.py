@@ -47,6 +47,7 @@ def test_doclang_markup_is_not_a_hidden_control_token():
     user_defined = int(TokenType.USER_DEFINED)
 
     assert GraniteDoclingV2Model._output_token_type("</doclang>", control) == user_defined
+    assert GraniteDoclingV2Model._output_token_type("]]>", control) == user_defined
     assert GraniteDoclingV2Model._output_token_type('<location value="42"/>', control) == user_defined
     assert GraniteDoclingV2Model._output_token_type("<|start_of_role|>", control) == control
     assert GraniteDoclingV2Model._output_token_type("<end_of_utterance>", control) == control

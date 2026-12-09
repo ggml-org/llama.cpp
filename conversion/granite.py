@@ -885,7 +885,7 @@ class GraniteDoclingV2Model(GraniteModel):
         # Keep its document markup printable while retaining chat/EOG controls.
         if (
             token_type == gguf.TokenType.CONTROL
-            and token.startswith("<")
+            and (token.startswith("<") or token == "]]>")
             and not token.startswith("<|")
             and token != "<end_of_utterance>"
         ):
