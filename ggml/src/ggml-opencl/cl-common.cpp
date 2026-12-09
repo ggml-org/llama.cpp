@@ -129,7 +129,7 @@ bool use_adreno_bin_kernels(ggml_backend_opencl_context * backend_ctx) {
 }
 
 #ifdef GGML_OPENCL_USE_ADRENO_KERNELS
-void transpose_2d(
+static void transpose_2d(
     ggml_backend_opencl_context * backend_ctx,
     cl_kernel kernel,
     cl_mem src, cl_mem dst, size_t size,
@@ -589,11 +589,11 @@ bool enable_adreno_trans_weight(const ggml_backend_opencl_context *backend_ctx, 
     return ((elem_num < 128 * 1024 * 1024) && adreno_kernel && shape_ok);  // max element num: 2**27
 }
 
-inline bool tiled_gemv_default_on(const ggml_backend_opencl_context *backend_ctx) {
+static inline bool tiled_gemv_default_on(const ggml_backend_opencl_context *backend_ctx) {
     return backend_ctx && (backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E ||
                            backend_ctx->adreno_gen == ADRENO_GPU_GEN::A8X);
 }
-inline bool q6k_gemv_tiled_enabled(const ggml_backend_opencl_context *backend_ctx) {
+static inline bool q6k_gemv_tiled_enabled(const ggml_backend_opencl_context *backend_ctx) {
     static const char * e = std::getenv("GGML_OPENCL_Q6K_GEMV_TILED");
     if (e && e[0] != '\0') {
         return e[0] != '0';
@@ -605,7 +605,7 @@ bool use_q6k_tiled(const ggml_backend_opencl_context *backend_ctx, const ggml_te
            tensor->ne[1] >= 32768 && tensor->ne[1] % 64 == 0 &&
            use_adreno_kernels(backend_ctx, tensor);
 }
-inline bool q4k_gemv_tiled_enabled(const ggml_backend_opencl_context *backend_ctx) {
+static inline bool q4k_gemv_tiled_enabled(const ggml_backend_opencl_context *backend_ctx) {
     if (!backend_ctx->has_integer_dot) {
         return false;
     }

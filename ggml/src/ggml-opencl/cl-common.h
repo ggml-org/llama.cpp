@@ -2439,12 +2439,9 @@ std::string ggml_opencl_make_compile_opts(const ggml_backend_opencl_context * ba
 void load_cl_kernels(ggml_backend_opencl_context * backend_ctx);
 void sync_with_other_backends(ggml_backend_opencl_context * backend_ctx);
 void sync_with_other_backends(ggml_backend_t backend);
-void transpose_2d(ggml_backend_opencl_context * backend_ctx, cl_kernel kernel,
-                  cl_mem src, cl_mem dst, size_t size, cl_int stride, cl_int rows,
-                  bool blocking = true, bool auto_local = false);
 void transpose_2d_as_8b(ggml_backend_opencl_context * backend_ctx, cl_mem src, cl_mem dst,
                         size_t size, cl_int stride, cl_int rows,
-                        bool blocking = true, bool rows_soa = false);
+                        bool blocking = true, bool auto_local = false);
 void transpose_2d_as_16b(ggml_backend_opencl_context * backend_ctx, cl_mem src, cl_mem dst,
                          size_t size, cl_int stride, cl_int rows,
                          bool blocking = true, bool auto_local = false);
@@ -2493,7 +2490,5 @@ void ggml_backend_opencl_buffer_get_tensor(
 
 extern std::vector<ggml_backend_device> g_ggml_backend_opencl_devices;
 extern std::vector<std::unique_ptr<ggml_backend_opencl_device_context>> g_ggml_backend_opencl_dev_ctxs;
-extern struct ggml_backend_device_i ggml_backend_opencl_device_i;
 
-bool ggml_cl_compute_forward(ggml_backend_t backend, struct ggml_tensor * tensor);
 void ggml_cl_load_kernels_repack(ggml_backend_opencl_context * backend_ctx);

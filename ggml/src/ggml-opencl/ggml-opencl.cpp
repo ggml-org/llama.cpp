@@ -18,8 +18,10 @@
 #include <sched.h>
 #endif
 
+extern struct ggml_backend_device_i ggml_backend_opencl_device_i;
 static ggml_backend_opencl_context * ggml_cl_init(ggml_backend_dev_t dev);
 static bool ggml_opencl_is_device_supported(ggml_backend_dev_t dev);
+static bool ggml_cl_compute_forward(ggml_backend_t backend, struct ggml_tensor * tensor);
 
 // Parses a version string of form "XX.YY ". On an error returns ggml_cl_version with all zeroes.
 static ggml_cl_version parse_cl_version(std::string_view str) {
@@ -2726,7 +2728,7 @@ static void ggml_cl_nop(ggml_backend_t backend, const ggml_tensor * src0, const 
     GGML_UNUSED(dst);
 }
 
-bool ggml_cl_compute_forward(ggml_backend_t backend, struct ggml_tensor * tensor) {
+static bool ggml_cl_compute_forward(ggml_backend_t backend, struct ggml_tensor * tensor) {
     ggml_cl_func_t func = nullptr;
 
     ggml_tensor * src0 = tensor->src[0];
