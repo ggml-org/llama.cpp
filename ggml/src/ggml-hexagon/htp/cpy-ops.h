@@ -51,9 +51,9 @@ struct htp_copy_transpose_params {
     uint32_t out_buf_size;
     uint32_t total_tiles;
     uint8_t  elem_size;
-    uint8_t  packed;         // gather straight to dst order
+    uint8_t  packed;         // packed gather period in vectors (0 = unpacked, 1 = pow2, 2..8 = non-pow2)
     uint8_t  log2_m;         // log2(gather lanes per element)
-    uint8_t  log2_r;         // log2(dim-0 elements per vector)
+    uint8_t  log2_r;         // log2(gcd(ne0, epv)) when packed, else log2(epv)
 };
 
 struct htp_copy_kernel_params {
@@ -141,7 +141,8 @@ static inline void htp_copy_convert_solve_layout(
     htp_copy_convert_vtcm_layout_build(layout, ne00, src_type_size, dst_type_size, blk_rows, n_hvx);
 }
 
-#define HTP_COPY_TRANSPOSE_BLK_BYTES (64 * 1024)
+#define HTP_COPY_TRANSPOSE_BLK_BYTES  (64 * 1024)
+#define HTP_COPY_TRANSPOSE_MAX_PERIOD 8
 
 static inline bool htp_copy_transpose_layout_build(struct htp_copy_transpose_params * tp, uint32_t blk_bytes) {
     const uint32_t ne0  = tp->ne[0];
@@ -152,7 +153,7 @@ static inline bool htp_copy_transpose_layout_build(struct htp_copy_transpose_par
     uint32_t blk0;
     uint32_t blkk;
     if (tp->packed) {
-        // Packed: vector holds epv / ne0 whole dst rows
+        // Packed: P vectors hold epv / gcd(ne0, epv) whole dst rows
         blk0 = ne0;
         blkk = blk_bytes / (ne0 * es);
         if (es == 2 && blkk > 16384 / ne0 - 64) {

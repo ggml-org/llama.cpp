@@ -126,30 +126,8 @@ static __dpct_inline__ void get_int_from_table_16(const uint32_t &q4,
     val2 = v1 | (v2 << 16);
 }
 
-static __dpct_inline__ sycl::int2 get_int_from_table_16(
-    const int& q4, const int8_t* table) {
-  const uint32_t* table32 = (const uint32_t*)table;
-  uint32_t tmp[2];
-  const uint32_t low_high_selection_indices =
-      (0x32103210 | ((q4 & 0x88888888) >> 1));
-#pragma unroll
-  for (uint32_t i = 0; i < 2; ++i) {
-    const uint32_t shift = 16 * i;
-
-    const uint32_t low =
-        dpct::byte_level_permute(table32[0], table32[1], q4 >> shift);
-    const uint32_t high =
-        dpct::byte_level_permute(table32[2], table32[3], q4 >> shift);
-    tmp[i] = dpct::byte_level_permute(
-        low, high, low_high_selection_indices >> shift);
-  }
-  return sycl::int2(
-      dpct::byte_level_permute(tmp[0], tmp[1], 0x6420),
-      dpct::byte_level_permute(tmp[0], tmp[1], 0x7531));
-}
-
 // Four E2M1 codes (one per byte, bits 0..3) to their kvalues_mxfp4 int8 values. SWAR arithmetic
-// replaces get_int_from_table_16 for MXFP4: dpct::byte_level_permute is emulated with 64-bit shifts,
+// replaces a dpct::byte_level_permute table lookup for MXFP4: that is emulated with 64-bit shifts,
 // eight per int, which made the MXFP4 GEMV compute-bound on Intel GPUs.
 // Magnitudes 0,1,2,3,4,6,8,12 = m + [m>=5] + [m>=6] + 3*[m>=7]; each byte stays below 256, so the
 // byte-wise adds never carry. -0 (code 8) is left as 0 so the two's-complement +1 cannot carry either.
@@ -164,7 +142,7 @@ static __dpct_inline__ int mxfp4_codes_to_int8(const uint32_t x) {
     return (int) ((mag ^ (neg * 0xffu)) + neg);
 }
 
-// Same result as get_int_from_table_16(q4, kvalues_mxfp4): x = low nibbles, y = high nibbles.
+// Same result as a kvalues_mxfp4 table lookup: x = low nibbles, y = high nibbles.
 static __dpct_inline__ sycl::int2 get_int_from_mxfp4(const int q4) {
     return sycl::int2(mxfp4_codes_to_int8((uint32_t) q4 & 0x0f0f0f0fu),
                       mxfp4_codes_to_int8(((uint32_t) q4 >> 4) & 0x0f0f0f0fu));
@@ -1212,8 +1190,8 @@ static __dpct_inline__ float vec_dot_nvfp4_q8_1(const void * __restrict__ vbq,
         const int32_t iqs0 = iqs + 2*i;
         const int32_t iqs1 = iqs0 + 1;
         const int32_t is = iqs0 >> 1;
-        const sycl::int2   v0   = get_int_from_table_16(get_int_b4(bq4->qs, iqs0), kvalues_mxfp4);
-        const sycl::int2   v1   = get_int_from_table_16(get_int_b4(bq4->qs, iqs1), kvalues_mxfp4);
+        const sycl::int2   v0   = get_int_from_mxfp4(get_int_b4(bq4->qs, iqs0));
+        const sycl::int2   v1   = get_int_from_mxfp4(get_int_b4(bq4->qs, iqs1));
         const block_q8_1 * bq8 = bq8_1 + (is >> 1);
         const int32_t i8 = ((is & 1) << 2);
 

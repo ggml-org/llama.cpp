@@ -897,6 +897,7 @@ typedef struct {
     uint32_t                        dma_dst_stride;
     uint32_t                        dma_src_stride;
     uint32_t                        dma_width_bytes;
+    size_t                          weight_k_pad_bytes;  // > 0: zero this many bytes of each raw weight buffer after every act transfer
     int                             n_k_tiles;
     int                             n_weight_tiles;
     bool                            is_tiled;
@@ -905,6 +906,14 @@ typedef struct {
     bool                            scale_in_dequant;
     bool                            scale_in_epilogue;
 } hmx_f16_mm_2d_rt_t;
+
+// Zero K-padded VTCM weight buffers before DMA when flat K % 32 != 0 (activation staging aliases raw weight buffers).
+static __attribute__((noinline)) void hmx_zero_weight_k_pad(void * buf, size_t bytes) {
+    HVX_Vector * restrict p = (HVX_Vector *) buf;
+    for (size_t o = 0; o < bytes / sizeof(HVX_Vector); ++o) {
+        p[o] = Q6_V_vzero();
+    }
+}
 
 static __attribute__((noinline)) void hmx_f16_mm_2d_pipelined(hmx_f16_mm_2d_rt_t * rt) {
     struct htp_ops_context *   octx              = rt->octx;
@@ -972,6 +981,11 @@ static __attribute__((noinline)) void hmx_f16_mm_2d_pipelined(hmx_f16_mm_2d_rt_t
         rt->act_params.act_dma_addr = act_dma_addr + (size_t) mr * act_stride * act_elem_size;
         rt->act_params.n_rows       = (int) n_rows;
         hmx_f16_transfer_act(&rt->act_params);
+
+        if (rt->weight_k_pad_bytes) {
+            hmx_zero_weight_k_pad(rt->vtcm_weight_raw[0], rt->weight_k_pad_bytes);
+            hmx_zero_weight_k_pad(rt->vtcm_weight_raw[1], rt->weight_k_pad_bytes);
+        }
 
         {
             const size_t   n_cols_A0 = hex_smin((size_t) n, n_chunk_n_cols);
@@ -1172,6 +1186,10 @@ static __attribute__((noinline)) void hmx_f16_mm_2d_seq(hmx_f16_mm_2d_rt_t * rt)
         rt->act_params.n_rows       = (int) n_rows;
         hmx_f16_transfer_act(&rt->act_params);
 
+        if (rt->weight_k_pad_bytes) {
+            hmx_zero_weight_k_pad(rt->vtcm_weight_raw[0], rt->weight_k_pad_bytes);
+        }
+
         if (n > 0) {
             const size_t   n_cols = hex_smin((size_t) n, n_chunk_n_cols);
             const uint32_t height = is_tiled ? hmx_ceil_div(n_cols, 32) * n_weight_tiles : n_cols;
@@ -1277,10 +1295,12 @@ int hmx_f16_mm_2d(
 
     const uint32_t dma_dst_stride  = is_tiled ? aligned_tile_size : row_stride;
     const uint32_t dma_src_stride  = is_tiled ? tile_size : weight_stride;
-    const uint32_t dma_width_bytes = is_tiled ? tile_size : row_stride;
+    const bool     pad_weight_k    = !is_tiled && p->weight_k_valid > 0 && p->weight_k_valid < k;
+    const uint32_t dma_width_bytes = is_tiled ? tile_size : (pad_weight_k ? htp_tensor_get_row_size(weight_type, p->weight_k_valid) : row_stride);
 
     const size_t m_chunk_n_rows = m_chunk;
     const size_t n_chunk_n_cols = n_chunk;
+    const size_t weight_k_pad_bytes = pad_weight_k ? hex_align_up(n_chunk_n_cols * row_stride, sizeof(HVX_Vector)) : 0;
 
     const struct htp_tensor * norm_w = (kparams->norm_w_idx != 0) ? octx->src[kparams->norm_w_idx] : NULL;
     const size_t vtcm_norm_bytes     = norm_w ? htp_mm_fused_norm_vtcm_bytes((uint32_t) k) : 0;
@@ -1404,6 +1424,7 @@ int hmx_f16_mm_2d(
         .dma_dst_stride    = dma_dst_stride,
         .dma_src_stride    = dma_src_stride,
         .dma_width_bytes   = dma_width_bytes,
+        .weight_k_pad_bytes = weight_k_pad_bytes,
         .n_k_tiles         = n_k_tiles,
         .n_weight_tiles    = n_weight_tiles,
         .is_tiled          = is_tiled,

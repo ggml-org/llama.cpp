@@ -147,7 +147,7 @@ constexpr env_var env_vars[] = {
     {"GGML_OPENVINO_NPUW_DUMP_SUBS_ON_FAIL", env_type::STR},
     {"GGML_OPENVINO_NPUW_DUMP_IO", env_type::STR},
     // One of a fixed set of values
-    {"GGML_OPENVINO_NPU_REQUANT_POLICY", env_type::ENUM, "group-128|channel-wise"},
+    {"GGML_OPENVINO_NPU_REQUANT_POLICY", env_type::ENUM, "group-128|channel-wise|int8"},
     {"GGML_OPENVINO_NPU_TOKEN_EMBD_QUANT", env_type::ENUM, "f16|q8_0_c|q4_0_128|q4_0_c"},
     {"GGML_OPENVINO_REQUANT_KQUANT", env_type::ENUM, "q4_sym128|q4_sym128_all|q4_asym64|q4_asym64_all|native"},
     {"GGML_OPENVINO_ROPE_SINCOS", env_type::ENUM, "auto|host|device|device_f32"},
@@ -173,6 +173,7 @@ constexpr env_var env_vars[] = {
     {"GGML_OPENVINO_PRINT_CGRAPH_TENSOR_ADDRESS", env_type::BOOL},
     {"GGML_OPENVINO_DISABLE_CACHE", env_type::BOOL},
     {"GGML_OPENVINO_DISABLE_FUSED_RECURRENCE", env_type::BOOL},
+    {"GGML_OPENVINO_DISABLE_PAGED_GDN", env_type::BOOL},
     {"GGML_OPENVINO_ENABLE_KV_4D", env_type::BOOL},
     {"GGML_OPENVINO_ENABLE_FALLBACK", env_type::BOOL},
     {"GGML_OPENVINO_KV_SCATTER_ELEMENTS", env_type::BOOL},
