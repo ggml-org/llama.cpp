@@ -257,3 +257,60 @@ inline bool ggml_vk_codegen_is_chain(const vk_epilogue & ep) {
 std::string ggml_vk_codegen_describe(const ggml_tensor * anchor, const vk_epilogue & ep);
 // The same description, as a string that stays valid for the perf logger.
 const char * ggml_vk_codegen_name(const ggml_tensor * anchor, const vk_epilogue & ep);
+
+// Fuses the nodes that follow an anchor into it as a generated epilogue, if possible.
+bool ggml_vk_fuse_epilogue(ggml_backend_vk_context * ctx, const ggml_cgraph * cgraph, int node_idx);
+
+// Plans the generated epilogues for graph_optimize. For each anchor, it returns the nodes of the
+// epilogue that can move to right after the anchor, where graph_compute can fuse them.
+//
+// Fusing aggressively can hurt concurrency. The fused dispatch can't start until every operand of
+// the epilogue is ready, so each operand becomes a dependency of the anchor that the graph didn't
+// have. Much of the logic below avoids adding such false dependencies.
+//
+// - The plan must not depend on the batch size, or the scheduler reallocates. So it uses only the
+//   graph's structure, and graph_compute later fuses what the actual batch allows.
+//
+// - A node that depends on an unplaced node is left out and the search runs again, so the other
+//   branches can still fuse. If the unplaced node comes before the anchor, the anchor waits for a
+//   later set instead.
+//
+// - An operand from an expensive node in the same set isn't used, because the anchor would then
+//   wait for that node instead of running next to it.
+//
+// - The fused dispatch reads its inputs while it writes its outputs, so they must stay allocated
+//   until the last fused node.
+class vk_epilogue_planner {
+public:
+    struct placement {
+        const std::vector<bool> & used;
+        const std::vector<int> &  current_set;
+        int                       first_unused;
+    };
+
+    struct result {
+        bool                       wait = false;
+        std::vector<int>           nodes;
+        std::vector<ggml_tensor *> inputs;
+        ggml_tensor *              last = nullptr;
+    };
+
+    vk_epilogue_planner(ggml_backend_vk_context * vk_ctx, const ggml_cgraph * cgraph,
+                        std::function<bool(const ggml_tensor *, const ggml_tensor *)> src_of);
+
+    result plan(int anchor, const placement & p) const;
+
+private:
+    ggml_backend_vk_context *                                     ctx;
+    const ggml_cgraph *                                           graph;
+    std::function<bool(const ggml_tensor *, const ggml_tensor *)> is_src_of;
+    bool                                                          enabled;
+    std::unordered_map<const ggml_tensor *, int>                  node_index;
+
+    static bool in_current_set(const placement & p, int k);
+    bool plan_rules(int anchor, const placement & p, vk_epilogue_rules & rules) const;
+    bool search(int anchor, const placement & p, vk_epilogue_rules rules, std::vector<int> & fused) const;
+    int first_hazard(int anchor, const placement & p, const std::vector<int> & fused, int & dep) const;
+    std::vector<int> nodes_to_place(int anchor, const placement & p, const std::vector<int> & fused) const;
+    std::vector<ggml_tensor *> inputs_to_keep(const std::vector<int> & fused) const;
+};
