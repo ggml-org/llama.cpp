@@ -1976,20 +1976,40 @@ bool server_models::ensure_model_ready(const std::string & name, const std::func
     return true;
 }
 
-server_http_res_ptr server_models::proxy_request(const server_http_req & req, const std::string & method, const std::string & name, bool update_last_used, bool detached) {
-    auto meta = get_meta(name);
-    if (!meta.has_value()) {
+std::optional<server_model_meta> server_models::acquire(const std::string & name, bool update_last_used, bool autoload, const std::function<bool()> & should_stop) {
+    while (true) {
+        {
+            std::unique_lock<std::mutex> lk(mutex);
+            auto it = mapping.find(name);
+            if (it == mapping.end()) {
+                return std::nullopt;
+            }
+            if (!stopping_models.count(name)) {
+                if (!it->second.meta.is_running()) {
+                    return std::nullopt;
+                }
+                if (update_last_used) {
+                    it->second.meta.last_used = ggml_time_ms();
+                }
+                it->second.req_count++;
+                return it->second.meta;
+            }
+        }
+        // picked for unloading after the caller saw it ready: the stopping instance takes no new request
+        if (!autoload) {
+            return std::nullopt;
+        }
+        ensure_model_ready(name, should_stop);
+    }
+}
+
+server_http_res_ptr server_models::proxy_request(const server_http_req & req, const std::string & method, const std::string & name, bool update_last_used, bool autoload, bool detached) {
+    if (!get_meta(name).has_value()) {
         throw std::runtime_error("model name=" + name + " is not found");
     }
-    if (!meta->is_running()) {
+    auto meta = acquire(name, update_last_used, autoload, detached ? nullptr : req.should_stop);
+    if (!meta.has_value()) {
         throw std::invalid_argument("model name=" + name + " is not running");
-    }
-    {
-        std::unique_lock<std::mutex> lk(mutex);
-        if (update_last_used) {
-            mapping[name].meta.last_used = ggml_time_ms();
-        }
-        mapping[name].req_count++;
     }
     if (debug_fake_timing) {
         // sleep after req_count++, so the model counts as busy while we wait here
@@ -2031,7 +2051,7 @@ server_http_res_ptr server_models::proxy_request(const server_http_req & req, co
     return proxy;
 }
 
-void server_models::proxy_ws(const server_http_req & req, server_http_context::ws_conn & conn, const std::string & name) {
+void server_models::proxy_ws(const server_http_req & req, server_http_context::ws_conn & conn, const std::string & name, bool autoload) {
     auto send_error = [&conn](const std::string & message) {
         conn.send(safe_json_to_str(json {
             {"type", "error"},
@@ -2040,15 +2060,10 @@ void server_models::proxy_ws(const server_http_req & req, server_http_context::w
         conn.close();
     };
 
-    auto meta = get_meta(name);
-    if (!meta.has_value() || !meta->is_running()) {
+    auto meta = acquire(name, true, autoload, req.should_stop);
+    if (!meta.has_value()) {
         send_error("model name=" + name + " is not running");
         return;
-    }
-    {
-        std::unique_lock<std::mutex> lk(mutex);
-        mapping[name].meta.last_used = ggml_time_ms();
-        mapping[name].req_count++;
     }
     SRV_TRC("proxying websocket to model %s on port %d\n", name.c_str(), meta->port);
 
@@ -2412,7 +2427,7 @@ void server_models_routes::init_routes() {
         if (autoload) {
             models.ensure_model_ready(name, req.should_stop);
         }
-        return models.proxy_request(req, method, name, false);
+        return models.proxy_request(req, method, name, false, autoload);
     };
 
     this->proxy_ws = [this](const server_http_req & req, server_http_context::ws_conn & conn) {
@@ -2430,7 +2445,7 @@ void server_models_routes::init_routes() {
         if (autoload) {
             models.ensure_model_ready(name, req.should_stop);
         }
-        models.proxy_ws(req, conn, name);
+        models.proxy_ws(req, conn, name, autoload);
     };
 
     this->proxy_post = [this](const server_http_req & req) {
@@ -2461,7 +2476,7 @@ void server_models_routes::init_routes() {
         // a session request that waited for a load detaches from the client socket: the
         // client may have dropped during the wait (page reload) and the session buffer must
         // still receive the generation for a later resume
-        return models.proxy_request(req, method, name, true, waited && ticket != 0); // update last usage for POST request only
+        return models.proxy_request(req, method, name, true, autoload, waited && ticket != 0); // update last usage for POST request only
     };
 
     this->post_router_models_load = [this](const server_http_req & req) {

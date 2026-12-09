@@ -296,20 +296,16 @@ void server_models_sched::make_room(const std::string & name) {
                 return;
             }
             lru_model_name = pick_victim(lk);
-            if (!lru_model_name.empty()) {
-                mark_evicted(models.mapping[lru_model_name].meta);
+            if (lru_model_name.empty()) {
+                return; // every running model is busy, load() reports the limit
             }
-        }
-        if (lru_model_name.empty()) {
-            return; // every running model is busy, load() reports the limit
-        }
-        SRV_INF("limits reached, removing LRU name=%s\n", lru_model_name.c_str());
-        models.unload(lru_model_name);
-        // wait for unload to complete
-        {
-            std::unique_lock<std::mutex> lk(models.mutex);
+            // mark it stopping under the same lock, so that no new request is counted on it
+            SRV_INF("limits reached, removing LRU name=%s\n", lru_model_name.c_str());
+            mark_evicted(models.mapping[lru_model_name].meta);
+            models.request_stop(lru_model_name);
+            // a queued request can load the model again right away, so wait for the stop to end, not for UNLOADED
             models.cv.wait(lk, [this, &lru_model_name]() {
-                return models.mapping[lru_model_name].meta.status == SERVER_MODEL_STATUS_UNLOADED;
+                return models.stopping_models.count(lru_model_name) == 0;
             });
         }
     }

@@ -469,10 +469,14 @@ public:
     // throws if the load fails, or if should_stop fires while waiting
     bool ensure_model_ready(const std::string & name, const std::function<bool()> & should_stop = nullptr);
 
+    // check that the model runs and is not stopping, and count the request, under one lock so that an eviction cannot pick the model in between
+    // with autoload, wait for the next instance of a stopping model. return nullopt if the model does not run
+    std::optional<server_model_meta> acquire(const std::string & name, bool update_last_used, bool autoload, const std::function<bool()> & should_stop);
+
     // proxy an HTTP request to the model instance
-    server_http_res_ptr proxy_request(const server_http_req & req, const std::string & method, const std::string & name, bool update_last_used, bool detached = false);
+    server_http_res_ptr proxy_request(const server_http_req & req, const std::string & method, const std::string & name, bool update_last_used, bool autoload, bool detached = false);
     // forward a websocket connection to the child, returns when either side closes
-    void proxy_ws(const server_http_req & req, server_http_context::ws_conn & conn, const std::string & name);
+    void proxy_ws(const server_http_req & req, server_http_context::ws_conn & conn, const std::string & name, bool autoload);
 
     // handle message sent from server_role::notify_to_router()
     // raw input must starts with CMD_CHILD_TO_ROUTER_STATE, followed by a JSON string
