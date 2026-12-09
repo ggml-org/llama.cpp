@@ -922,8 +922,7 @@ static __global__ void flash_attn_tile(
 
 #pragma unroll
     for (int jc0 = 0; jc0 < cpw; ++jc0) {
-        // Keep the DS swizzle to avoid increasing register pressure in this kernel.
-        KQ_sum[jc0] = warp_reduce_sum<warp_size, warp_reduce_result::ALL, 1, false>(KQ_sum[jc0]);
+        KQ_sum[jc0] = warp_reduce_sum<warp_size>(KQ_sum[jc0]);
     }
 
     if constexpr (np > 1) {
