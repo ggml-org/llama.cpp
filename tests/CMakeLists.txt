@@ -229,6 +229,17 @@ if (NOT WIN32)
     )
 endif()
 
+if (NOT WIN32)
+    # ricursive (Ripple): the fixture is written by gguf-py in a few seconds and is CPU-only,
+    # so the row runs in CI; it reports 77 when llama-cli, the fixture or a model is absent
+    llama_test_cmd(
+        ${CMAKE_CURRENT_SOURCE_DIR}/test-ricursive-load.sh
+        NAME test-ricursive-load
+        ARGS ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/llama-cli
+    )
+    set_tests_properties(test-ricursive-load PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 900)
+endif()
+
 if (LLAMA_LLGUIDANCE)
     llama_build_and_test(test-grammar-llguidance.cpp  LABEL "main behavior"  ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-llama-bpe.gguf)
 endif ()

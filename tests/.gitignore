@@ -11,3 +11,5 @@ ggml-common.h
 !ergo/*
 !hyv4/
 !hyv4/*
+!ricursive/
+!ricursive/*
