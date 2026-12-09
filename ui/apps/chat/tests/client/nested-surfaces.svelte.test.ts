@@ -50,6 +50,8 @@ describe('nested surfaces', () => {
 
 		// Models wait behind their setting: show them, so every action row is measured
 		settingsStore.updateConfig(SETTINGS_KEYS.SHOW_MODELS_MANAGER, true);
+		// MCP is off by default: turn it on, so its row is measured too
+		settingsStore.updateConfig(SETTINGS_KEYS.ENABLE_MCP, true);
 	});
 
 	it('round the action rows from the sidebar radius their tokens state', async () => {

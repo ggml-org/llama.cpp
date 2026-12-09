@@ -532,7 +532,7 @@ export const SETTINGS_REGISTRY: SettingsSectionEntry[] = [
 		icon: ListRestart,
 		settings: [
 			{
-				defaultValue: true,
+				defaultValue: false,
 				help: 'Use your MCP servers in chats.',
 				isEssential: true,
 				key: SETTINGS_KEYS.ENABLE_MCP,
