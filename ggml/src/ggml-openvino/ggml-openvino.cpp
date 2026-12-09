@@ -962,8 +962,8 @@ static bool ggml_openvino_gpu_memcpy(const ggml_backend_openvino_buffer_context 
     return true;
 }
 
-// Host-side storage writes: route through on-demand KV storage when present,
-// otherwise write directly to the mapped/allocated host buffer.
+// Host-side storage writes: route through on-demand KV storage when available;
+// otherwise write directly to the backing host allocation.
 static void ggml_openvino_write_host_storage(const ggml_backend_openvino_buffer_context * ctx,
                                              void * dst,
                                              const void * src,
@@ -983,8 +983,8 @@ static void ggml_openvino_read_host_storage(const ggml_backend_openvino_buffer_c
     }
 }
 
-// Unified tensor-data writes into backend storage: remote buffers use USM copies,
-// host buffers use direct/KV-backed host writes.
+// Unified tensor-data writes into backend storage.
+// Remote buffers use USM copies; host buffers use direct/KV-backed host writes.
 static void ggml_openvino_write_backend_storage(const ggml_backend_openvino_buffer_context * ctx,
                                                 void * dst,
                                                 const void * src,
@@ -1012,7 +1012,7 @@ static void ggml_openvino_read_backend_storage(const ggml_backend_openvino_buffe
 }
 
 // If the source lives in on-demand KV storage, materialize it into a temporary
-// contiguous host buffer before host-to-host copy paths.
+// contiguous host buffer before host-to-host copy paths consume it.
 static const void * ggml_openvino_materialize_host_copy_source(const void * src,
                                                                size_t size,
                                                                std::vector<uint8_t> & staged) {

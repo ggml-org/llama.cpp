@@ -450,8 +450,8 @@ static bool ggml_openvino_is_npu_device(const std::string & device_name) {
     return has_prefix(device_name, OPENVINO_NPU_PREFIX);
 }
 
-// Build compile properties for the selected primary device. Runtime contexts for
-// every selected device are initialized separately below.
+// Build compile properties for the selected primary device only.
+// Runtime contexts for all selected devices are initialized separately below.
 static void ggml_openvino_build_compile_config_for_device(ggml_openvino_device_config & cfg, const char * cache_dir) {
     if (ggml_openvino_is_npu_device(cfg.device_name)) {
         cfg.compile_config = ggml_openvino_npu_build_compile_config(cache_dir);
@@ -553,6 +553,7 @@ void ggml_openvino_device_config::init() {
         compile_config.insert(ov::enable_profiling(true));
     }
 
+    // Read once, then thread through helper calls to keep init control flow explicit.
     const bool profiling_enabled = ggml_openvino_getenv_int("GGML_OPENVINO_PROFILING") >= 2;
 
     for (const auto & name : selected_devices) {
