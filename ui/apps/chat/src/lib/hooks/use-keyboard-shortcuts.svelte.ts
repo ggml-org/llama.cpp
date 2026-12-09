@@ -2,6 +2,7 @@ import { EditorView } from '@codemirror/view';
 import {
 	EDITING_HOST_SELECTOR,
 	MARKDOWN_EDITOR_SELECTOR,
+	MODIFIER_KEYS,
 	TEXT_INPUT_TYPES
 } from '#lib/constants/index.ts';
 import { KeyboardKey } from '#lib/enums/index.ts';
@@ -46,6 +47,9 @@ interface KeyboardShortcutsCallbacks {
 }
 
 export function useKeyboardShortcuts(callbacks: KeyboardShortcutsCallbacks) {
+	// set while the conversation shortcuts are cycling, so a draft restored on the way doesn't stop them
+	let isCyclingConversations = false;
+
 	function handleKeydown(event: KeyboardEvent) {
 		const isCmdOrCtrl = event.metaKey || event.ctrlKey;
 
@@ -145,15 +149,22 @@ export function useKeyboardShortcuts(callbacks: KeyboardShortcutsCallbacks) {
 					? callbacks.navigateToNextConversation
 					: undefined;
 
-		// in a field with text these keys extend the selection, and during IME composition the IME owns them
+		const isConversationShortcut = !!navigateToConversation && isCmdOrCtrl && event.shiftKey;
+
+		// any other key press ends a run of switches; holding or pressing modifiers again doesn't
+		if (!isConversationShortcut && !MODIFIER_KEYS.includes(event.key)) {
+			isCyclingConversations = false;
+		}
+
+		// in a field with text these keys extend the selection, unless the text is a draft the last
+		// switch restored, and during IME composition the IME owns them
 		if (
-			navigateToConversation &&
-			isCmdOrCtrl &&
-			event.shiftKey &&
+			isConversationShortcut &&
 			!isIMEComposing(event) &&
-			!isInFieldWithText(event.target)
+			(isCyclingConversations || !isInFieldWithText(event.target))
 		) {
 			event.preventDefault();
+			isCyclingConversations = true;
 			navigateToConversation();
 		}
 

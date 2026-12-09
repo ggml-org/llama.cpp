@@ -14,3 +14,6 @@ export const EDITING_HOST_SELECTOR = '[contenteditable]:not([contenteditable="fa
 
 /** `<input>` types whose value the text selection keys move through. */
 export const TEXT_INPUT_TYPES = ['email', 'password', 'search', 'tel', 'text', 'url'];
+
+/** `KeyboardEvent.key` of the modifier keys, which don't end a run of conversation switches. */
+export const MODIFIER_KEYS = ['Alt', 'Control', 'Meta', 'Shift'];

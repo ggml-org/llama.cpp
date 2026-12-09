@@ -11,7 +11,6 @@ describe.each(MODIFIERS)('conversation navigation shortcuts with %o', (modifier)
 		navigateToNextConversation: vi.fn(),
 		navigateToPrevConversation: vi.fn()
 	};
-	const { handleKeydown } = useKeyboardShortcuts(callbacks);
 	const views: EditorView[] = [];
 
 	function press(target: EventTarget, key: string, init: KeyboardEventInit = {}) {
@@ -54,7 +53,11 @@ describe.each(MODIFIERS)('conversation navigation shortcuts with %o', (modifier)
 		);
 	}
 
+	// a fresh hook per test, as a run of switches carries over from one key press to the next
+	let handleKeydown: (event: KeyboardEvent) => void;
+
 	beforeEach(() => {
+		({ handleKeydown } = useKeyboardShortcuts(callbacks));
 		window.addEventListener('keydown', handleKeydown);
 	});
 
@@ -117,5 +120,22 @@ describe.each(MODIFIERS)('conversation navigation shortcuts with %o', (modifier)
 		}
 
 		expect(navigations()).toBe(0);
+	});
+
+	it('keep switching past a draft the last switch restored, until another key is pressed', () => {
+		expect(press(mountEditor(''), KeyboardKey.ARROW_DOWN).defaultPrevented).toBe(true);
+
+		// the next conversation restores its draft into the focused editor
+		const draft = mountEditor('draft');
+
+		expect(press(draft, KeyboardKey.ARROW_DOWN).defaultPrevented).toBe(true);
+		press(draft, 'Shift');
+		expect(press(draft, KeyboardKey.ARROW_UP).defaultPrevented).toBe(true);
+
+		// typing hands the keys back to text selection
+		press(draft, 'a', { ctrlKey: false, metaKey: false, shiftKey: false });
+
+		expect(press(draft, KeyboardKey.ARROW_UP).defaultPrevented).toBe(false);
+		expect(navigations()).toBe(3);
 	});
 });
