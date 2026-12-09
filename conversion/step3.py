@@ -339,3 +339,72 @@ class Step35Model(TextModel):
             rope_factors.extend([1.0] * (storage_dim // 2 - len(rope_factors)))
 
         yield (self.format_tensor_name(gguf.MODEL_TENSOR.ROPE_FREQS), torch.tensor(rope_factors, dtype=torch.float32))
+
+
+@ModelBase.register("InfixV1ForCausalLM")
+@ModelBase.example("InfiX-ai/InfiX-V1-base")
+class InfixV1Model(Step35Model):
+    model_arch = gguf.MODEL_ARCH.INFIX_V1
+    supports_mtp_export = False
+
+    def set_gguf_parameters(self):
+        TextModel.set_gguf_parameters(self)
+
+        hp = self.hparams
+        swa_pat = [lt == "sliding_attention" for lt in hp["layer_types"]]
+        assert len(swa_pat) == self.block_count
+
+        n_head = hp["num_attention_heads"]
+        n_head_kv = hp["num_key_value_heads"]
+        n_head_swa = hp.get("swa_num_attention_heads") or n_head
+        n_head_kv_swa = hp.get("swa_num_key_value_heads") or n_head_kv
+        self.gguf_writer.add_head_count([n_head_swa if swa else n_head for swa in swa_pat])
+        self.gguf_writer.add_head_count_kv([n_head_kv_swa if swa else n_head_kv for swa in swa_pat])
+
+        self.gguf_writer.add_sliding_window(hp["sliding_window"])
+        self.gguf_writer.add_sliding_window_pattern(swa_pat)
+
+        head_dim = hp["head_dim"]
+        head_dim_swa = hp.get("swa_head_dim") or head_dim
+        v_head_dim = hp.get("v_head_dim") or head_dim
+        v_head_dim_swa = hp.get("swa_v_head_dim") or v_head_dim
+        self.gguf_writer.add_key_length(head_dim)
+        self.gguf_writer.add_value_length(v_head_dim)
+        self.gguf_writer.add_key_length_swa(head_dim_swa)
+        self.gguf_writer.add_value_length_swa(v_head_dim_swa)
+
+        rot = hp.get("partial_rotary_factor", 1.0)
+        rot_swa = hp.get("swa_partial_rotary_factor")
+        if rot_swa is None:
+            rot_swa = rot
+        self.gguf_writer.add_rope_dimension_count(int(head_dim * rot))
+        self.gguf_writer.add_rope_dimension_count_swa(int(head_dim_swa * rot_swa))
+        if hp.get("swa_rope_theta") is None:
+            self.gguf_writer.add_rope_freq_base_swa(float(hp["rope_theta"]))
+
+        self.gguf_writer.add_expert_feed_forward_length(hp["moe_intermediate_size"])
+        self.gguf_writer.add_expert_shared_feed_forward_length(hp["shared_expert_intermediate_size"])
+        self.gguf_writer.add_expert_weights_scale(float(hp.get("routed_scaling_factor", 1.0)))
+        self.gguf_writer.add_expert_weights_norm(bool(hp.get("norm_topk_prob", True)))
+        self.gguf_writer.add_leading_dense_block_count(int(hp.get("first_k_dense_replace", 0)))
+        self.gguf_writer.add_moe_every_n_layers(1)
+
+        if (limits := hp.get("swiglu_limits")) is not None:
+            self.gguf_writer.add_swiglu_clamp_exp([float(v or 0.0) for v in limits])
+        if (limits_shared := hp.get("swiglu_limits_shared")) is not None:
+            self.gguf_writer.add_swiglu_clamp_shexp([float(v or 0.0) for v in limits_shared])
+
+    @classmethod
+    def filter_tensors(cls, item: tuple[str, Callable[[], Tensor]]) -> tuple[str, Callable[[], Tensor]] | None:
+        if (titem := super().filter_tensors(item)) is None:
+            return None
+        name, gen = titem
+
+        if name.endswith(".self_attn.softmax_offset"):
+            name += ".weight"
+
+        return name, gen
+
+    def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None):
+        # plain RMSNorm, no +1 on the norm weights
+        yield from TextModel.modify_tensors(self, data_torch, name, bid)

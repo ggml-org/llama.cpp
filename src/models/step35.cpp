@@ -34,6 +34,20 @@ void llama_model_step35::load_arch_hparams(llama_model_loader & ml) {
     }
 }
 
+void llama_model_infix_v1::load_arch_hparams(llama_model_loader & ml) {
+    // unlike Step35, the RoPE dimension count of full_attention layers is stored as is
+    const auto n_rot_full = hparams.n_rot_full;
+
+    llama_model_step35::load_arch_hparams(ml);
+
+    hparams.n_rot_full = n_rot_full;
+
+    switch (hparams.n_layer()) {
+        case 42: type = LLM_TYPE_209B_A14B; break;
+        default: type = LLM_TYPE_UNKNOWN;
+    }
+}
+
 void llama_model_step35::load_arch_tensors(llama_model_loader & ml) {
     LLAMA_LOAD_LOCALS;
 
@@ -63,10 +77,12 @@ void llama_model_step35::load_arch_tensors(llama_model_loader & ml) {
         const uint32_t n_head_l      = hparams.n_head(i);
         const uint32_t n_embd_k_gqa  = hparams.n_embd_k_gqa(i);
         const uint32_t n_embd_v_gqa  = hparams.n_embd_v_gqa(i);
+        const int64_t  n_embd_head_k_l = hparams.n_embd_head_k(i);
+        const int64_t  n_embd_head_v_l = hparams.n_embd_head_v(i);
 
         layer.attn_norm   = create_tensor(tn(LLM_TENSOR_ATTN_NORM, "weight", i), {n_embd}, flags);
-        layer.attn_q_norm = create_tensor(tn(LLM_TENSOR_ATTN_Q_NORM, "weight", i), {n_embd_head_k}, TENSOR_NOT_REQUIRED);
-        layer.attn_k_norm = create_tensor(tn(LLM_TENSOR_ATTN_K_NORM, "weight", i), {n_embd_head_k}, TENSOR_NOT_REQUIRED);
+        layer.attn_q_norm = create_tensor(tn(LLM_TENSOR_ATTN_Q_NORM, "weight", i), {n_embd_head_k_l}, TENSOR_NOT_REQUIRED);
+        layer.attn_k_norm = create_tensor(tn(LLM_TENSOR_ATTN_K_NORM, "weight", i), {n_embd_head_k_l}, TENSOR_NOT_REQUIRED);
 
         // optional rope factors (llama3) / longrope tensors
         if (hparams.rope_scaling_type_train == LLAMA_ROPE_SCALING_TYPE_LONGROPE) {
@@ -76,11 +92,13 @@ void llama_model_step35::load_arch_tensors(llama_model_loader & ml) {
             layer.rope_freqs = create_tensor(tn(LLM_TENSOR_ROPE_FREQS, "weight", i), {n_rot_max/2}, TENSOR_NOT_REQUIRED | (i != 0 ? TENSOR_DUPLICATED : 0));
         }
 
-        create_tensor_qkv(layer, i, n_embd, n_embd_head_k * n_head_l, n_embd_k_gqa, n_embd_v_gqa, flags);
-        layer.wo = create_tensor(tn(LLM_TENSOR_ATTN_OUT, "weight", i), {n_embd_head_v * n_head_l, n_embd}, flags);
+        create_tensor_qkv(layer, i, n_embd, n_embd_head_k_l * n_head_l, n_embd_k_gqa, n_embd_v_gqa, flags);
+        layer.wo = create_tensor(tn(LLM_TENSOR_ATTN_OUT, "weight", i), {n_embd_head_v_l * n_head_l, n_embd}, flags);
 
         // head-wise attention gate (Step35 self_attn.g_proj)
         layer.wqkv_gate = create_tensor(tn(LLM_TENSOR_ATTN_GATE, "weight", i), {n_embd, n_head_l}, TENSOR_NOT_REQUIRED);
+
+        layer.attn_sinks = create_tensor(tn(LLM_TENSOR_ATTN_SINKS, "weight", i), {n_head_l}, TENSOR_NOT_REQUIRED);
 
         layer.ffn_norm = create_tensor(tn(LLM_TENSOR_FFN_NORM, "weight", i), {n_embd}, flags);
 
@@ -205,6 +223,9 @@ llama_model_step35::graph::graph(const llm_graph_params & params) : llm_graph_co
         const uint32_t n_head_l    = hparams.n_head(il);
         const uint32_t n_head_kv_l = hparams.n_head_kv(il);
 
+        const int64_t n_embd_head_k_l = hparams.n_embd_head_k(il);
+        const int64_t n_embd_head_v_l = hparams.n_embd_head_v(il);
+
         cur = inpL;
 
         // dump pre-attn RMSNorm input to pinpoint layer boundary issues
@@ -215,18 +236,18 @@ llama_model_step35::graph::graph(const llm_graph_params & params) : llm_graph_co
             cur = build_norm(cur, model.layers[il].attn_norm, nullptr, LLM_NORM_RMS, il);
             cb(cur, "attn_norm", il);
             auto [Qcur, Kcur, Vcur] = build_qkv(model.layers[il], cur,
-                    n_embd_head_k, n_head_l,
-                    n_embd_head_k, n_head_kv_l,
-                    n_embd_head_v, n_head_kv_l,
+                    n_embd_head_k_l, n_head_l,
+                    n_embd_head_k_l, n_head_kv_l,
+                    n_embd_head_v_l, n_head_kv_l,
                     il, false);
 
             cb(Qcur, "Qcur", il);
             cb(Kcur, "Kcur", il);
             cb(Vcur, "Vcur", il);
 
-            Qcur = ggml_reshape_3d(ctx0, Qcur, n_embd_head_k, n_head_l,    n_tokens);
-            Kcur = ggml_reshape_3d(ctx0, Kcur, n_embd_head_k, n_head_kv_l, n_tokens);
-            Vcur = ggml_reshape_3d(ctx0, Vcur, n_embd_head_v, n_head_kv_l, n_tokens);
+            Qcur = ggml_reshape_3d(ctx0, Qcur, n_embd_head_k_l, n_head_l,    n_tokens);
+            Kcur = ggml_reshape_3d(ctx0, Kcur, n_embd_head_k_l, n_head_kv_l, n_tokens);
+            Vcur = ggml_reshape_3d(ctx0, Vcur, n_embd_head_v_l, n_head_kv_l, n_tokens);
 
             // Q/K per-head RMSNorm (Step35 q_norm / k_norm)
             if (model.layers[il].attn_q_norm) {
@@ -244,10 +265,10 @@ llama_model_step35::graph::graph(const llm_graph_params & params) : llm_graph_co
             cb(Qcur, "Qcur_pos", il);
             cb(Kcur, "Kcur_pos", il);
 
-            const float kq_scale = 1.0f / sqrtf(float(n_embd_head_k));
+            const float kq_scale = 1.0f / sqrtf(float(n_embd_head_k_l));
             ggml_tensor * attn_out = build_attn(inp_attn,
                     nullptr, nullptr,
-                    Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, kq_scale, il);
+                    Qcur, Kcur, Vcur, nullptr, model.layers[il].attn_sinks, nullptr, kq_scale, il);
             cb(attn_out, "attn_out", il);
             // head-wise attention gate: sigmoid(g_proj(x)) in torch
             if (model.layers[il].wqkv_gate) {
@@ -257,15 +278,15 @@ llama_model_step35::graph::graph(const llm_graph_params & params) : llm_graph_co
                 gate = ggml_sigmoid(ctx0, gate);
                 cb(gate, "attn_gate_sigmoid", il);
 
-                // reshape + broadcast to [n_embd_head_v, n_head_l, n_tokens]
-                ggml_tensor * attn_3d = ggml_reshape_3d(ctx0, attn_out, n_embd_head_v, n_head_l, n_tokens);
+                // reshape + broadcast to [n_embd_head_v_l, n_head_l, n_tokens]
+                ggml_tensor * attn_3d = ggml_reshape_3d(ctx0, attn_out, n_embd_head_v_l, n_head_l, n_tokens);
                 ggml_tensor * gate_3d = ggml_reshape_3d(ctx0, gate,       1,          n_head_l, n_tokens);
                 cb(gate_3d, "attn_gate_3d", il);
 
                 attn_3d = ggml_mul(ctx0, attn_3d, gate_3d);
                 cb(attn_3d, "attn_gated_3d", il);
 
-                attn_out = ggml_reshape_2d(ctx0, attn_3d, n_embd_head_v * n_head_l, n_tokens);
+                attn_out = ggml_reshape_2d(ctx0, attn_3d, n_embd_head_v_l * n_head_l, n_tokens);
                 cb(attn_out, "attn_gated", il);
             }
 

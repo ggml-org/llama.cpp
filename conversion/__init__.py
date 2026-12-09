@@ -337,6 +337,7 @@ TEXT_MODEL_MAP: dict[str, str] = {
     "StableLmForCausalLM": "stablelm",
     "Starcoder2ForCausalLM": "starcoder",
     "Step3p5ForCausalLM": "step3",
+    "InfixV1ForCausalLM": "step3",
     "StepVLForConditionalGeneration": "step3",
     "Step3p7ForConditionalGeneration": "step3",
     "T5EncoderModel": "t5",
