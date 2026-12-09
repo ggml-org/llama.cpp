@@ -81,9 +81,9 @@ static void ggml_opencl_ensure_fa_p8_kernels(ggml_backend_opencl_context * backe
 #endif
 
 void ggml_cl_load_kernels_flash_attn(ggml_backend_opencl_context * backend_ctx) {
+#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     cl_int err;
     const std::string & compile_opts = backend_ctx->kernel_compile_opts;
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     // Adreno xmem SDPA
     if (backend_ctx->gpu_family == GPU_FAMILY::ADRENO) {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -216,27 +216,9 @@ void ggml_cl_load_kernels_flash_attn(ggml_backend_opencl_context * backend_ctx) 
     }
 
     ggml_opencl_ensure_fa_p8_kernels(backend_ctx);
-#endif // GGML_OPENCL_USE_ADRENO_KERNELS
-
-    // decomposed FA softmax and fixup
-    {
-#ifdef GGML_OPENCL_EMBED_KERNELS
-        const std::string kernel_src {
-            #include "softmax_4_f16.cl.h"
-        };
 #else
-        const std::string kernel_src = read_file("softmax_4_f16.cl");
-#endif
-        cl_program prog = build_program_from_source(backend_ctx, kernel_src.c_str(), compile_opts);
-        CL_CHECK((backend_ctx->fa.kernel_fa_decompose_soft_max_4_f16 = clCreateKernel(prog, "kernel_fa_decompose_soft_max_4_f16", &err), err));
-        CL_CHECK((backend_ctx->fa.kernel_fa_decompose_scale_rows_f32 = clCreateKernel(prog, "kernel_fa_decompose_scale_rows_f32", &err), err));
-        CL_CHECK((backend_ctx->fa.kernel_fa_p8_fixup = clCreateKernel(prog, "kernel_fa_p8_fixup", &err), err));
-        CL_CHECK(clReleaseProgram(prog));
-        GGML_LOG_CONT(".");
-    }
     GGML_UNUSED(backend_ctx);
-    GGML_UNUSED(err);
-    GGML_UNUSED(compile_opts);
+#endif // GGML_OPENCL_USE_ADRENO_KERNELS
 }
 
 bool use_fa_bin_kernels_prefill(
