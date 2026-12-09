@@ -108,14 +108,8 @@
 {#if displayItems.length > 0 || leading}
 	<div class={className} {style}>
 		{#if limitToSingleRow}
-			<!-- a scroll container paints only inside its box, and these chips carry their own
-			     elevation: the padding gives that ring and its downward shadow room to show, the
-			     matching negative margin keeps the row where it was and the band of room out of the
-			     editor's clicks. A chip brings its own edge, so the gap is the form's, not a
-			     message's wrap, whose attachments sit flush on the bubble.
-			     The inset the row starts and ends with is the row's own padding: an item cannot carry
-			     it with `first:`/`last:`, because the `contents` wrappers around the items make every
-			     one of them both a first and a last child, and each would gain it twice over -->
+			<!-- the padding gives the chips' ring and shadow room inside the scroll box; the negative margin keeps the row in place -->
+			<!-- the row holds the side inset: each item is the only child of its `contents` wrapper, so `first:`/`last:` would match every one -->
 			<ScrollCarousel
 				bind:this={carouselRef}
 				containerClass="-mb-5 -mt-1 pb-5 pt-1"
