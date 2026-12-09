@@ -16,7 +16,7 @@ set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 BIN=${1:-${LLAMA_CLI:-$ROOT/build/bin/llama-cli}}
 [ $# -gt 0 ] && shift
-FIXTURE_DIR=${CLOVER_MOE_FIXTURE_DIR:-/tmp/clover-moe-fixture}
+FIXTURE_DIR=${CLOVER_MOE_FIXTURE_DIR:-${TMPDIR:-/tmp}/clover-moe-fixture}
 FIXTURE=$FIXTURE_DIR/tiny.gguf
 
 if [ ! -x "$BIN" ]; then
