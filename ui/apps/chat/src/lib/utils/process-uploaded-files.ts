@@ -2,7 +2,7 @@ import { isServerDecodableAudio } from './audio-format';
 import { convertToWav, createAudioFile } from './audio-recording';
 import { heicFileToJpegDataUrl, isHeicMimeType } from './heic-to-jpeg';
 import { imageBase64UrlToPngDataUrl, isSvgMimeType, isWebpMimeType } from './image-to-png';
-import { convertPdfToText } from './pdf-processing';
+import { convertPdfToText, convertPdfToTextAndThumbnail } from './pdf-processing';
 import { SETTINGS_KEYS } from '#lib/constants/index.ts';
 import { FileExtensionAudio, FileTypeCategory, MimeTypeAudio } from '#lib/enums/index.ts';
 import { modelsStore } from '#lib/stores/models/index.svelte.ts';
@@ -46,7 +46,7 @@ function readFileAsUTF8(file: File): Promise<string> {
  * This function processes various file types and generates appropriate previews:
  * - Images: Base64 data URLs with format normalization (SVG/WebP → PNG)
  * - Text files: UTF-8 content extraction
- * - PDFs: Metadata only (processed later in conversion pipeline)
+ * - PDFs: Extracted text, plus a first page to look at when the model gets the pages
  * - Audio: Base64 data URLs for preview
  *
  * @param files - Array of File objects to process
@@ -97,21 +97,30 @@ export async function processFilesToChatUploaded(
 
 				results.push({ ...base, preview });
 			} else if (getFileTypeCategory(file.type) === FileTypeCategory.PDF) {
-				// Extract text content from PDF for preview
-				try {
-					const textContent = await convertPdfToText(file);
-
-					results.push({ ...base, textContent });
-				} catch (err) {
-					console.warn('Failed to extract text from PDF, adding without content:', err);
-					results.push(base);
-				}
-
 				// Show suggestion toast if vision model is available but PDF as image is disabled
 				const hasVisionSupport = activeModelId
 					? modelsStore.props.modelSupportsVision(activeModelId)
 					: false;
 				const currentConfig = settingsStore.config;
+				// the rule the message is built by: a PDF reaches the model as pages only when the
+				// setting is on and the model can see, so that is when the chip previews a page
+				const sendsPages = Boolean(currentConfig.pdfAsImage) && hasVisionSupport;
+
+				// Extract text content from PDF for preview
+				try {
+					const { pageCount, textContent, thumbnail } = sendsPages
+						? await convertPdfToTextAndThumbnail(file)
+						: { pageCount: 0, textContent: await convertPdfToText(file), thumbnail: undefined };
+
+					results.push({
+						...base,
+						...(thumbnail && { pdfPageCount: pageCount, preview: thumbnail }),
+						textContent
+					});
+				} catch (err) {
+					console.warn('Failed to extract text from PDF, adding without content:', err);
+					results.push(base);
+				}
 
 				if (hasVisionSupport && !currentConfig.pdfAsImage) {
 					toast.info(`You can enable parsing PDF as images with vision models.`, {
