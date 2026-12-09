@@ -1037,24 +1037,6 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
 }
 
 
-#ifdef GGML_USE_HIP
-// hipMemcpyAsync() from pageable memory keeps the source range mapped for DMA.
-// For mmap() models this can exceed the resident memory limit and hang (ggml-org/llama.cpp#19482).
-// Stage large uploads through a 2x1 MiB pinned buffer on two streams.
-// Stream ordering synchronizes each host memcpy with its H2D DMA.
-
-struct ggml_cuda_upload_chunk {
-    void       * dst;
-    const void * src;
-    size_t       n;
-};
-
-static void ggml_cuda_upload_memcpy(void * user_data) {
-    auto * c = (ggml_cuda_upload_chunk *) user_data;
-    memcpy(c->dst, c->src, c->n);
-}
-#endif // GGML_USE_HIP
-
 // cuda buffer
 
 struct ggml_backend_cuda_buffer_context {
@@ -1063,8 +1045,24 @@ struct ggml_backend_cuda_buffer_context {
     std::string name;
 
 #ifdef GGML_USE_HIP
+    // hipMemcpyAsync() from pageable memory keeps the source range mapped for DMA.
+    // For mmap() models this can exceed the resident memory limit and hang (ggml-org/llama.cpp#19482).
+    // Stage large uploads through a 2x1 MiB pinned buffer on two streams.
+    // Stream ordering synchronizes each host memcpy with its H2D DMA.
+
     static constexpr size_t staged_memcpy_min_bytes  = 128 * 1024 * 1024;
     static constexpr size_t staged_memcpy_chunk_size =   1 * 1024 * 1024;
+
+    struct upload_chunk {
+        void       * dst;
+        const void * src;
+        size_t       n;
+    };
+
+    static void upload_memcpy(void * user_data) {
+        auto * c = (upload_chunk *) user_data;
+        memcpy(c->dst, c->src, c->n);
+    }
 
     std::mutex   staged_mutex;
     cudaStream_t staged_stream   = nullptr;
@@ -1096,7 +1094,7 @@ struct ggml_backend_cuda_buffer_context {
 
         const size_t chunk_size     = std::min(row_size, staged_memcpy_chunk_size);
         const size_t chunks_per_row = (row_size + chunk_size - 1) / chunk_size;
-        std::vector<ggml_cuda_upload_chunk> chunks;
+        std::vector<upload_chunk> chunks;
         chunks.reserve(n_rows * chunks_per_row);
 
         cudaStream_t strm[2] = { stream, staged_stream };
@@ -1108,7 +1106,7 @@ struct ggml_backend_cuda_buffer_context {
                 char *    h = staged_host_buf + s*chunk_size;
 
                 chunks.push_back({ h, src + r*stride_src + c*chunk_size, nbytes });
-                CUDA_CHECK(cudaLaunchHostFunc(strm[s], ggml_cuda_upload_memcpy, &chunks.back()));
+                CUDA_CHECK(cudaLaunchHostFunc(strm[s], upload_memcpy, &chunks.back()));
                 CUDA_CHECK(cudaMemcpyAsync(dst + r*stride_dst + c*chunk_size, h, nbytes, cudaMemcpyHostToDevice, strm[s]));
             }
         }
