@@ -291,6 +291,15 @@ if (NOT WIN32)
         ARGS ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/llama-cli ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/test-llama-archs
     )
     set_tests_properties(test-limite-load PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 900)
+
+    # metis16 (ggml-org#31134): fixture from test-llama-archs -o; real Lernex/Metis-1.6-Praxis packs
+    # exist, so the row can be pointed at one with METIS16_MODELS. CPU-only, 2 s.
+    llama_test_cmd(
+        ${CMAKE_CURRENT_SOURCE_DIR}/test-metis16-load.sh
+        NAME test-metis16-load
+        ARGS ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/llama-cli ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/test-llama-archs
+    )
+    set_tests_properties(test-metis16-load PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 900)
 endif()
 
 if (LLAMA_LLGUIDANCE)
