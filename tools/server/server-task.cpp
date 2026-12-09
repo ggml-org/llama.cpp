@@ -567,7 +567,7 @@ json server_task_result_cmpl_final::to_json_oaicompat_resp() {
 
     std::vector<json> output;
 
-    const bool message_incomplete = termination.incomplete && msg.tool_calls.empty();
+    const bool message_incomplete   = termination.incomplete && msg.tool_calls.empty();
     const bool reasoning_incomplete = message_incomplete && msg.content.empty();
 
     if (msg.reasoning_content != "") {
@@ -636,7 +636,7 @@ json server_task_result_cmpl_final::to_json_oaicompat_resp() {
 
 json server_task_result_cmpl_final::to_json_oaicompat_resp_stream() {
     const auto termination = responses_termination_for(stop);
-    const bool message_incomplete = termination.incomplete && oaicompat_msg.tool_calls.empty();
+    const bool message_incomplete   = termination.incomplete && oaicompat_msg.tool_calls.empty();
     const bool reasoning_incomplete = message_incomplete && oaicompat_msg.content.empty();
 
     std::vector<json> server_sent_events;
@@ -654,7 +654,7 @@ json server_task_result_cmpl_final::to_json_oaicompat_resp_stream() {
                 {"type", "reasoning_text"},
             }})},
             {"encrypted_content", ""},
-            {"status", reasoning_incomplete ? "incomplete" : "completed"},
+            {"status",            reasoning_incomplete ? "incomplete" : "completed"},
         };
 
         server_sent_events.push_back(json {

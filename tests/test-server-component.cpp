@@ -1263,8 +1263,8 @@ static void test_responses_time_limit(testing & t) {
     result.stop = STOP_TYPE_TIME_LIMIT;
 
     // Verify the wire mapping without depending on a real-time deadline during generation.
-    const auto response = result.to_json_oaicompat_resp();
-    const auto events   = result.to_json_oaicompat_resp_stream();
+    const auto   response = result.to_json_oaicompat_resp();
+    const auto   events   = result.to_json_oaicompat_resp_stream();
     const auto & terminal = events.back();
     const auto & streamed = terminal.at("data").at("response");
     t.assert_true("JSON incomplete", response.at("status") == "incomplete");
@@ -1286,31 +1286,31 @@ int main(int argc, char ** argv) {
         t.set_filter(argv[1]);
     }
 
-    t.test("server_tokens", test_server_tokens);
-    t.test("utf8",          test_utf8);
-    t.test("sse",           test_sse);
-    t.test("json_helpers",  test_json_helpers);
-    t.test("lora_helpers",  test_lora_helpers);
-    t.test("server_prompt_reuse", test_server_prompt_reuse);
-    t.test("server_pipe",   test_server_pipe);
-    t.test("server_response_terminate", test_server_response_terminate);
-    t.test("decision_escape", test_decision_escape);
-    t.test("rerank_template", test_rerank_template);
-    t.test("decision_class_scores", test_decision_class_scores);
-    t.test("decision_ocr_jev_validation", test_decision_ocr_jev_validation);
-    t.test("decision_media_fields", test_decision_media_fields);
-    t.test("decision_depth",  test_decision_depth);
-    t.test("decision_media_order", test_decision_media_order);
-    t.test("glob_match",      test_glob_match);
-    t.test("dry_sequence_breakers", test_dry_sequence_breakers);
-    t.test("stop_strings",    test_stop_strings);
-    t.test("speech_convert",  test_speech_convert);
-    t.test("anthropic_text_content", test_anthropic_text_content);
-    t.test("pcm_f32_to_s16",  test_pcm_f32_to_s16);
-    t.test("responses_tool_output_items", [](testing & t) { test_responses_tool_output_items(t, STOP_TYPE_EOS, 2); });
-    t.test("responses_truncated_tool",    [](testing & t) { test_responses_tool_output_items(t, STOP_TYPE_TOKEN_LIMIT, 1); });
+    t.test("server_tokens",                   test_server_tokens);
+    t.test("utf8",                            test_utf8);
+    t.test("sse",                             test_sse);
+    t.test("json_helpers",                    test_json_helpers);
+    t.test("lora_helpers",                    test_lora_helpers);
+    t.test("server_prompt_reuse",             test_server_prompt_reuse);
+    t.test("server_pipe",                     test_server_pipe);
+    t.test("server_response_terminate",       test_server_response_terminate);
+    t.test("decision_escape",                 test_decision_escape);
+    t.test("rerank_template",                 test_rerank_template);
+    t.test("decision_class_scores",           test_decision_class_scores);
+    t.test("decision_ocr_jev_validation",     test_decision_ocr_jev_validation);
+    t.test("decision_media_fields",           test_decision_media_fields);
+    t.test("decision_depth",                  test_decision_depth);
+    t.test("decision_media_order",            test_decision_media_order);
+    t.test("glob_match",                      test_glob_match);
+    t.test("dry_sequence_breakers",           test_dry_sequence_breakers);
+    t.test("stop_strings",                    test_stop_strings);
+    t.test("speech_convert",                  test_speech_convert);
+    t.test("anthropic_text_content",          test_anthropic_text_content);
+    t.test("pcm_f32_to_s16",                  test_pcm_f32_to_s16);
+    t.test("responses_tool_output_items",     [](testing & t) { test_responses_tool_output_items(t, STOP_TYPE_EOS, 2); });
+    t.test("responses_truncated_tool",        [](testing & t) { test_responses_tool_output_items(t, STOP_TYPE_TOKEN_LIMIT, 1); });
     t.test("responses_truncated_item_status", test_responses_truncated_item_status);
-    t.test("responses_time_limit",        test_responses_time_limit);
+    t.test("responses_time_limit",            test_responses_time_limit);
 
     return t.summary();
 }
