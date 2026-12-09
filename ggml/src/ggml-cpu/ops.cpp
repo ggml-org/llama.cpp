@@ -9604,6 +9604,8 @@ static void ggml_compute_forward_flash_attn_ext_f16(
     GGML_ASSERT(ne0 == DV);
     GGML_ASSERT(ne2 == N);
 
+    GGML_ASSERT(q->type == GGML_TYPE_F32);
+
     // input tensor rows must be contiguous
     GGML_ASSERT(nbq0 == ggml_type_size(q->type));
     GGML_ASSERT(nbk0 == ggml_type_size(k->type));
@@ -10714,7 +10716,6 @@ void ggml_compute_forward_get_rel_pos(
 
     switch (src0->type) {
         case GGML_TYPE_F16:
-        case GGML_TYPE_BF16:
             {
                 ggml_compute_forward_get_rel_pos_f16(params, dst);
             } break;
@@ -11693,15 +11694,15 @@ void ggml_compute_forward_dsv4_hc_comb(
 
 // ggml_compute_forward_dsv4_hc_pre
 
-static void ggml_compute_forward_dsv4_hc_pre_f32(
+template <typename T>
+static void ggml_compute_forward_dsv4_hc_pre_t(
         const ggml_compute_params * params,
         ggml_tensor * dst) {
     const ggml_tensor * x       = dst->src[0];
     const ggml_tensor * weights = dst->src[1];
 
-    GGML_ASSERT(x->type == GGML_TYPE_F32);
-    GGML_ASSERT(weights->type == GGML_TYPE_F32);
-    GGML_ASSERT(dst->type == GGML_TYPE_F32);
+    GGML_ASSERT(x->type == dst->type);
+    GGML_ASSERT(weights->type == dst->type);
 
     const int64_t n_embd   = x->ne[0];
     const int64_t hc       = x->ne[1];
@@ -11739,18 +11740,18 @@ static void ggml_compute_forward_dsv4_hc_pre_f32(
 
         float sum = 0.0f;
         for (int64_t ih = 0; ih < hc; ++ih) {
-            const float xv = *(const float *) ((const char *) x->data + i0*nbx0 + ih*nbx1 + it*nbx2);
+            const float xv = type_conversion_table<T>::to_f32(*(const T *) ((const char *) x->data + i0*nbx0 + ih*nbx1 + it*nbx2));
             float wv;
             if (gated) {
-                const float gv = *(const float *) ((const char *) weights->data + i0*nbw0 + ih*nbw1 + it*nbw2);
+                const float gv = type_conversion_table<T>::to_f32(*(const T *) ((const char *) weights->data + i0*nbw0 + ih*nbw1 + it*nbw2));
                 wv = 1.0f / (1.0f + expf(-gv));
             } else {
-                wv = *(const float *) ((const char *) weights->data + ih*nbw0 + it*nbw1);
+                wv = type_conversion_table<T>::to_f32(*(const T *) ((const char *) weights->data + ih*nbw0 + it*nbw1));
             }
             sum += xv * wv;
         }
 
-        *(float *) ((char *) dst->data + i0*nbd0 + it*nbd1) = scale * sum;
+        *(T *) ((char *) dst->data + i0*nbd0 + it*nbd1) = type_conversion_table<T>::from_f32(scale * sum);
     }
 }
 
@@ -11762,7 +11763,11 @@ void ggml_compute_forward_dsv4_hc_pre(
     switch (src0->type) {
         case GGML_TYPE_F32:
             {
-                ggml_compute_forward_dsv4_hc_pre_f32(params, dst);
+                ggml_compute_forward_dsv4_hc_pre_t<float>(params, dst);
+            } break;
+        case GGML_TYPE_BF16:
+            {
+                ggml_compute_forward_dsv4_hc_pre_t<ggml_bf16_t>(params, dst);
             } break;
         default:
             {
@@ -11773,7 +11778,8 @@ void ggml_compute_forward_dsv4_hc_pre(
 
 // ggml_compute_forward_dsv4_hc_post
 
-static void ggml_compute_forward_dsv4_hc_post_f32(
+template <typename T>
+static void ggml_compute_forward_dsv4_hc_post_t(
         const ggml_compute_params * params,
         ggml_tensor * dst) {
     const ggml_tensor * x        = dst->src[0];
@@ -11781,10 +11787,9 @@ static void ggml_compute_forward_dsv4_hc_post_f32(
     const ggml_tensor * post     = dst->src[2];
     const ggml_tensor * comb     = dst->src[3];
 
-    GGML_ASSERT(x->type == GGML_TYPE_F32);
-    GGML_ASSERT(residual->type == GGML_TYPE_F32);
-    GGML_ASSERT(post->type == GGML_TYPE_F32);
-    GGML_ASSERT(dst->type == GGML_TYPE_F32);
+    GGML_ASSERT(x->type == dst->type);
+    GGML_ASSERT(residual->type == dst->type);
+    GGML_ASSERT(post->type == dst->type);
 
     const int64_t n_embd   = x->ne[0];
     const int64_t n_tokens = x->ne[1];
@@ -11803,7 +11808,7 @@ static void ggml_compute_forward_dsv4_hc_post_f32(
     size_t nbc1 = 0;
     size_t nbc2 = 0;
     if (comb) {
-        GGML_ASSERT(comb->type == GGML_TYPE_F32);
+        GGML_ASSERT(comb->type == dst->type);
         GGML_ASSERT(comb->ne[0] == hc);
         GGML_ASSERT(comb->ne[1] == hc);
         GGML_ASSERT(comb->ne[2] == n_tokens);
@@ -11830,21 +11835,21 @@ static void ggml_compute_forward_dsv4_hc_post_f32(
         const int64_t idst   = (ir / n_embd) % hc;
         const int64_t it     = ir / (n_embd * hc);
 
-        const float xv = *(const float *) ((const char *) x->data    + i0*nbx0 + it*nbx1);
-        const float pv = *(const float *) ((const char *) post->data + idst*nbp0 + it*nbp1);
+        const float xv = type_conversion_table<T>::to_f32(*(const T *) ((const char *) x->data    + i0*nbx0 + it*nbx1));
+        const float pv = type_conversion_table<T>::to_f32(*(const T *) ((const char *) post->data + idst*nbp0 + it*nbp1));
 
         float sum = xv * pv;
         if (comb) {
             for (int64_t isrc = 0; isrc < hc; ++isrc) {
-                const float rv = *(const float *) ((const char *) residual->data + i0*nbr0 + isrc*nbr1 + it*nbr2);
-                const float cv = *(const float *) ((const char *) comb->data     + idst*nbc0 + isrc*nbc1 + it*nbc2);
+                const float rv = type_conversion_table<T>::to_f32(*(const T *) ((const char *) residual->data + i0*nbr0 + isrc*nbr1 + it*nbr2));
+                const float cv = type_conversion_table<T>::to_f32(*(const T *) ((const char *) comb->data     + idst*nbc0 + isrc*nbc1 + it*nbc2));
                 sum += rv * cv;
             }
         } else {
-            sum += *(const float *) ((const char *) residual->data + i0*nbr0 + idst*nbr1 + it*nbr2);
+            sum += type_conversion_table<T>::to_f32(*(const T *) ((const char *) residual->data + i0*nbr0 + idst*nbr1 + it*nbr2));
         }
 
-        *(float *) ((char *) dst->data + i0*nbd0 + idst*nbd1 + it*nbd2) = sum;
+        *(T *) ((char *) dst->data + i0*nbd0 + idst*nbd1 + it*nbd2) = type_conversion_table<T>::from_f32(sum);
     }
 }
 
@@ -11856,7 +11861,11 @@ void ggml_compute_forward_dsv4_hc_post(
     switch (src0->type) {
         case GGML_TYPE_F32:
             {
-                ggml_compute_forward_dsv4_hc_post_f32(params, dst);
+                ggml_compute_forward_dsv4_hc_post_t<float>(params, dst);
+            } break;
+        case GGML_TYPE_BF16:
+            {
+                ggml_compute_forward_dsv4_hc_post_t<ggml_bf16_t>(params, dst);
             } break;
         default:
             {
@@ -12213,6 +12222,56 @@ void ggml_compute_forward_map_custom3(
     p.fun(dst, a, b, c, params->ith, params->nth, p.userdata);
 }
 
+// internal ops (custom ops without a function, see ggml_custom_4d)
+
+// dst = a*x + y
+static void ggml_compute_forward_internal_saxpy(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    const ggml_tensor * x = dst->src[0];
+    const ggml_tensor * y = dst->src[1];
+
+    GGML_ASSERT(x->type == GGML_TYPE_F32 && y->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_are_same_shape(x, dst) && ggml_are_same_shape(y, dst));
+    GGML_ASSERT(ggml_is_contiguous(x) && ggml_is_contiguous(y) && ggml_is_contiguous(dst));
+
+    const float a = ggml_get_op_params_f32(dst, GGML_INTERNAL_OP_PARAMS);
+
+    const float * x_d   = (const float *) x->data;
+    const float * y_d   = (const float *) y->data;
+    float       * dst_d = (float *) dst->data;
+
+    const int64_t n  = ggml_nelements(dst);
+    const int64_t i0 = n*params->ith/params->nth;
+    const int64_t i1 = n*(params->ith + 1)/params->nth;
+
+    for (int64_t i = i0; i < i1; i++) {
+        dst_d[i] = a*x_d[i] + y_d[i];
+    }
+}
+
+typedef void (*ggml_internal_op_fun)(const ggml_compute_params * params, ggml_tensor * dst);
+
+static const struct {
+    const char         * id;
+    ggml_internal_op_fun fun;
+} ggml_internal_ops[] = {
+    { "ggml_internal_saxpy", ggml_compute_forward_internal_saxpy },
+};
+
+static ggml_internal_op_fun ggml_internal_op_find(const char * id) {
+    for (const auto & op : ggml_internal_ops) {
+        if (strcmp(op.id, id) == 0) {
+            return op.fun;
+        }
+    }
+    return nullptr;
+}
+
+bool ggml_cpu_internal_op_supported(const char * id) {
+    return ggml_internal_op_find(id) != nullptr;
+}
+
 // ggml_compute_forward_custom
 
 void ggml_compute_forward_custom(
@@ -12221,6 +12280,16 @@ void ggml_compute_forward_custom(
 
     struct ggml_custom_op_params p;
     memcpy(&p, dst->op_params, sizeof(p));
+
+    if (p.fun == NULL) {
+        const char * id = (const char *) p.userdata;
+        const ggml_internal_op_fun fun = ggml_internal_op_find(id);
+        if (fun == nullptr) {
+            GGML_ABORT("%s: unknown internal op '%s'", __func__, id);
+        }
+        fun(params, dst);
+        return;
+    }
 
     p.fun(dst, params->ith, params->nth, p.userdata);
 }

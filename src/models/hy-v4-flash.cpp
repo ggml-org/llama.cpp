@@ -1049,6 +1049,7 @@ llama_model_hy_v4_flash::graph::graph(const llama_model & model, const llm_graph
         cb(cur, "ffn_out", il);
 
         inpL = build_hc_post(cur, residual, ffn_hc.post, il);
+        inpL = build_cvec(inpL, il);
         cb(inpL, "l_out", il);
     }
 

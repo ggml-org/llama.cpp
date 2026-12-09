@@ -283,6 +283,18 @@ public:
     const int64_t n_expert;
 };
 
+// max number of spans pooled in one ubatch
+#define LLAMA_MAX_POOL_SPANS 64
+
+// true if the context pools spans instead of sequences
+bool llm_graph_pools_spans(const llama_cparams & cparams);
+
+// number of pooled rows, fixed when pooling spans to avoid a realloc
+int64_t llm_graph_n_pooled(const llama_cparams & cparams, const llama_ubatch & ubatch);
+
+// the spans to pool, empty if pooling per sequence
+std::vector<llama_ubatch_span> llm_graph_pooling_spans(const llama_cparams & cparams, const llama_ubatch & ubatch);
+
 class llm_graph_input_mean : public llm_graph_input_i {
 public:
     llm_graph_input_mean(const llama_cparams & cparams) : cparams(cparams) {}
@@ -1006,6 +1018,7 @@ public:
     ggml_tensor * get_logits()      const { return t_logits; }
     ggml_tensor * get_embd()        const { return t_embd; }
     ggml_tensor * get_embd_pooled() const { return t_embd_pooled; }
+    ggml_tensor * get_embd_span()   const { return t_embd_span; }
     ggml_tensor * get_h_nextn()     const { return t_h_nextn; }
 
     ggml_tensor * get_layer_inp(int il) const { return t_layer_inp[il]; }
@@ -1047,6 +1060,7 @@ public:
     ggml_tensor * t_logits      = nullptr;
     ggml_tensor * t_embd        = nullptr;
     ggml_tensor * t_embd_pooled = nullptr;
+    ggml_tensor * t_embd_span   = nullptr; // [n_embd_out or 1, n_pooled], one row per span
     ggml_tensor * t_h_nextn     = nullptr; // [n_embd, n_outputs] hidden state before final output norm
 
     std::vector<ggml_tensor *> t_layer_inp;

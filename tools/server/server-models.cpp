@@ -189,7 +189,7 @@ private:
             LOG("[%5d] %s", c.port, line.c_str()); // forward log
         } else if (string_starts_with(line, CMD_CHILD_TO_ROUTER_STATE)) {
             LOG_DBG("[%5d] %s", c.port, line.c_str()); // prevent spamming the log
-            models.handle_child_state(c.name, line);
+            models.handle_child_state(c.name, c.role, line);
         } else {
             SRV_WRN("[%5d] unexpected output on the command pipe: %s", c.port, line.c_str());
         }
@@ -1418,6 +1418,10 @@ void server_models::update_status(const std::string & name, const update_status_
         meta.exit_code   = args.exit_code;
         if (args.status == SERVER_MODEL_STATUS_UNLOADED) {
             stopping_models.erase(name);
+            // the instance may exit in the middle of a download, drop its stale progress
+            if (meta.loaded_info.is_object()) {
+                meta.loaded_info.erase("progress");
+            }
         }
         if (!args.loaded_info.is_null()) {
             meta.loaded_info = args.loaded_info;
@@ -1520,6 +1524,27 @@ void server_models::update_download_progress(const std::string & name, const com
         }
     } else {
         notify_sse("download_progress", name, curr);
+    }
+}
+
+// an instance that pulls files while loading keeps running, so unlike update_download_progress()
+// this only ends the download feed: no status change, no exit
+void server_models::finish_instance_download(const std::string & name, bool ok) {
+    {
+        std::lock_guard<std::mutex> lk(mutex);
+        auto it = mapping.find(name);
+        if (it == mapping.end()) {
+            return;
+        }
+        json & info = it->second.meta.loaded_info;
+        if (info.contains("progress")) {
+            info.erase("progress");
+        }
+    }
+    if (ok) {
+        notify_sse("download_finished", name, {});
+    } else {
+        notify_sse("download_failed", name, {});
     }
 }
 
@@ -1838,7 +1863,7 @@ void server_models::proxy_ws(const server_http_req & req, server_http_context::w
     }
 }
 
-void server_models::handle_child_state(const std::string & name, const std::string & raw_input) {
+void server_models::handle_child_state(const std::string & name, server_role_type role, const std::string & raw_input) {
     server_state state;
     json payload;
 
@@ -1863,12 +1888,15 @@ void server_models::handle_child_state(const std::string & name, const std::stri
                         return it->second.request_exit();
                     }
                 };
-                if (result == "download_finished") {
-                    update_download_progress(name, {}, true, true);
-                    request_exit();
-                } else if (result == "download_failed") {
-                    update_download_progress(name, {}, true, false);
-                    request_exit();
+                if (result == "download_finished" || result == "download_failed") {
+                    const bool ok = (result == "download_finished");
+                    if (role == SERVER_ROLE_DOWNLOAD) {
+                        // a download child only fetches files, an instance keeps loading the model
+                        update_download_progress(name, {}, true, ok);
+                        request_exit();
+                    } else {
+                        finish_instance_download(name, ok);
+                    }
                 } else if (!url.empty()) {
                     common_download_progress p;
                     p.url        = url;
@@ -2119,7 +2147,6 @@ void server_models_routes::init_routes() {
                 {"ui_settings",          ui_settings},
                 {"build_info",           std::string(llama_build_info())},
                 {"cors_proxy_enabled",   params.ui_mcp_proxy},
-                {"ui_agent",             params.ui_agent},
             };
             if (!params.server_connect_code.empty()) {
                 props["connect_code"] = params.server_connect_code;

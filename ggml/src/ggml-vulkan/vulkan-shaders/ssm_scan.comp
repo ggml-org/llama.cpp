@@ -7,6 +7,7 @@
 #endif
 
 #include "types.glsl"
+#include "utils.glsl"
 
 layout(constant_id = 0) const uint BLOCK_SIZE = 128;
 layout(constant_id = 1) const uint SUBGROUP_SIZE = 32;
@@ -25,10 +26,12 @@ layout(binding = 5) readonly buffer Src5 { float C[]; };
 layout(binding = 6) readonly buffer Src6 { int ids[]; };
 layout(binding = 7) buffer Dst { float d[]; };
 
+// Strides and offsets are in bytes.
 layout(push_constant) uniform PushConstants {
     uint nb02; uint nb03; uint nb12; uint nb13;
     uint nb21; uint nb22; uint nb31;
     uint nb42; uint nb43; uint nb52; uint nb53;
+    uint off0; uint off1; uint off2; uint off3; uint off4; uint off5; uint off6;
     uint s_off;
     uint n_head;
     uint d_head;
@@ -40,7 +43,7 @@ layout(push_constant) uniform PushConstants {
 
 float softplus(float x) {
     if (x <= 20.0) {
-        return log(1.0 + exp(x));
+        return log1p(exp(x));
     } else {
         return x;
     }
@@ -61,12 +64,12 @@ void main() {
     const uint seq_idx  = gl_WorkGroupID.y;
 
     const uint group_off = (head_idx / (n_head / n_group)) * D_STATE * 4;
-    const uint s0_base_idx = (uint(ids[seq_idx]) * nb03 + head_idx * nb02 + head_off * D_STATE) / 4;
-    const uint x_base_idx = (seq_idx * nb13 + subgroup_idx * 4) / 4;
-    const uint dt_base_idx = (seq_idx * nb22 + head_idx * 4) / 4;
-    const uint A_base_idx = (head_idx * nb31) / 4;
-    const uint B_base_idx = (seq_idx * nb43 + group_off) / 4;
-    const uint C_base_idx = (seq_idx * nb53 + group_off) / 4;
+    const uint s0_base_idx = (off0 + uint(ids[off6 / 4 + seq_idx]) * nb03 + head_idx * nb02 + head_off * D_STATE) / 4;
+    const uint x_base_idx = (off1 + seq_idx * nb13 + subgroup_idx * 4) / 4;
+    const uint dt_base_idx = (off2 + seq_idx * nb22 + head_idx * 4) / 4;
+    const uint A_base_idx = (off3 + head_idx * nb31) / 4;
+    const uint B_base_idx = (off4 + seq_idx * nb43 + group_off) / 4;
+    const uint C_base_idx = (off5 + seq_idx * nb53 + group_off) / 4;
     const uint y_base_idx = seq_idx * n_tok * n_head * d_head + subgroup_idx;
     const uint s_base_idx = (s_off + seq_idx * nb03 + head_idx * nb02 + head_off * D_STATE) / 4;
 
