@@ -202,6 +202,21 @@ void ggml_cl_load_kernels_flash_attn(ggml_backend_opencl_context * backend_ctx) 
         }
         GGML_LOG_CONT(".");
     }
+    // flash_attn_f32_f16_d128_malu, flash_attn_f32_f16_d128_q1_malu
+    if (backend_ctx->fa_malu.enabled) {
+        size_t bin_size = 0;
+        const char * kernel_bin = (const char *)backend_ctx->get_adreno_bin_kernel("flash_attn_f32_f16_d128_malu", &bin_size);
+        cl_program prog = build_program_from_binary(backend_ctx->context, backend_ctx->device, kernel_bin, "", bin_size);
+        CL_CHECK((backend_ctx->fa.kernel_flash_attn_f32_f16_d128_malu = clCreateKernel(prog, "flash_attn_f32_f16", &err), err));
+        CL_CHECK(clReleaseProgram(prog));
+        GGML_LOG_CONT(".");
+
+        kernel_bin = (const char *)backend_ctx->get_adreno_bin_kernel("flash_attn_f32_f16_d128_q1_malu", &bin_size);
+        prog = build_program_from_binary(backend_ctx->context, backend_ctx->device, kernel_bin, "", bin_size);
+        CL_CHECK((backend_ctx->fa.kernel_flash_attn_f32_f16_d128_q1_malu = clCreateKernel(prog, "flash_attn_f32_f16_q1", &err), err));
+        CL_CHECK(clReleaseProgram(prog));
+        GGML_LOG_CONT(".");
+    }
 #endif // GGML_OPENCL_USE_ADRENO_KERNELS
 
     // decomposed FA softmax and fixup
@@ -3515,6 +3530,190 @@ static bool ggml_cl_flash_attn_decompose_dispatch(
     return true;
 }
 
+#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
+bool ggml_cl_flash_attn_malu_can_use(const ggml_backend_opencl_context * backend_ctx, const ggml_tensor * dst) {
+    const ggml_tensor * q    = dst->src[0];
+    const ggml_tensor * k    = dst->src[1];
+    const ggml_tensor * v    = dst->src[2];
+    const ggml_tensor * mask = dst->src[3];
+    const float softcap = ((const float *) dst->op_params)[2];
+
+    // no softcap or sinks; decode keeps the scores of one row in local memory; prefill reads mask rows as half4
+    return backend_ctx->fa_malu.enabled &&
+           q->type == GGML_TYPE_F32 && k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16 &&
+           q->ne[0] == 128 && v->ne[0] == 128 && dst->src[4] == nullptr && softcap == 0.0f &&
+           (q->ne[1] == 1 ? k->ne[1] <= GGML_CL_FA_MALU_DEC_MAX_KV : (mask == nullptr || mask->ne[0] % 4 == 0));
+}
+
+static cl_mem ggml_cl_fa_malu_image(cl_context context, cl_mem_flags flags, cl_mem buf, size_t nbytes, cl_channel_order order, cl_channel_type type) {
+    const cl_image_format fmt = { order, type };
+    cl_image_desc desc = {};
+    desc.image_type  = CL_MEM_OBJECT_IMAGE1D_BUFFER;
+    desc.image_width = nbytes / ((order == CL_RGBA ? 4 : 1) * (type == CL_FLOAT ? sizeof(float) : sizeof(ggml_fp16_t)));
+    desc.buffer      = buf;
+    cl_int err;
+    cl_mem img = clCreateImage(context, flags, &fmt, &desc, NULL, &err);
+    CL_CHECK(err);
+    return img;
+}
+
+static cl_mem ggml_cl_fa_malu_sub_buffer(const ggml_tensor * t) {
+    const ggml_tensor_extra_cl * extra = (const ggml_tensor_extra_cl *) t->extra;
+    cl_buffer_region region = { extra->offset + t->view_offs, ggml_nbytes(t) };
+    cl_int err;
+    cl_mem buf = clCreateSubBuffer(extra->data_device, CL_MEM_READ_WRITE, CL_BUFFER_CREATE_TYPE_REGION, &region, &err);
+    CL_CHECK(err);
+    return buf;
+}
+
+void ggml_cl_fa_malu_release(ggml_backend_opencl_context * ctx) {
+    auto & s = ctx->fa_malu;
+    for (int i = 0; i < 3; ++i) {
+        ggml_cl_release_mem(s.gmem_img[i]);
+        ggml_cl_release_mem(s.gmem_sub[i]);
+    }
+    ggml_cl_release_mem(s.gmem);
+}
+
+// the GMEM staging buffers are shared by all MALU prefill calls, the queue runs them in order
+static void ggml_cl_fa_malu_gmem_init(ggml_backend_opencl_context * ctx) {
+    if (ctx->fa_malu.gmem) {
+        return;
+    }
+    const size_t n_elem[3] = {
+        GGML_CL_FA_MALU_Q_SLOTS * GGML_CL_FA_MALU_Q_SLOT,
+        GGML_CL_FA_MALU_KV_GMEM,
+        GGML_CL_FA_MALU_KV_GMEM,
+    };
+    const cl_channel_order order[3] = { CL_RGBA, CL_RGBA, CL_R };
+
+    cl_int err;
+    cl_mem_properties prop[] = {CL_MEM_ONCHIP_GLOBAL_QCOM, 1, CL_MEM_ONCHIP_GLOBAL_OFFSET_QCOM, 0, 0};
+    ctx->fa_malu.gmem = clCreateBufferWithProperties(ctx->context, prop, CL_MEM_READ_WRITE, ctx->fa_malu.gmem_size, NULL, &err);
+    CL_CHECK(err);
+
+    cl_buffer_region region = {0, 0};
+    for (int i = 0; i < 3; ++i) {
+        region.size = n_elem[i] * sizeof(ggml_fp16_t);
+        ctx->fa_malu.gmem_sub[i] = clCreateSubBuffer(ctx->fa_malu.gmem, 0, CL_BUFFER_CREATE_TYPE_REGION, &region, &err);
+        CL_CHECK(err);
+        ctx->fa_malu.gmem_img[i] = ggml_cl_fa_malu_image(ctx->context, CL_MEM_READ_WRITE, ctx->fa_malu.gmem_sub[i], region.size, order[i], CL_HALF_FLOAT);
+        region.origin += region.size;
+    }
+}
+
+static void ggml_cl_flash_attn_malu(ggml_backend_t backend, const ggml_tensor * q, const ggml_tensor * k, ggml_tensor * dst) {
+    const ggml_tensor * v = dst->src[2];
+    const ggml_tensor * mask = dst->src[3];
+
+    ggml_backend_opencl_context *backend_ctx = (ggml_backend_opencl_context *)backend->context;
+    cl_context context = backend_ctx->context;
+
+    const int n_q = q->ne[1];
+    const int n_kv = k->ne[1];
+    const int n_head = q->ne[2];
+    const int n_head_kv = k->ne[2];
+    const int n_batch = q->ne[3];
+
+    cl_kernel kernel = n_q == 1 ? backend_ctx->fa.kernel_flash_attn_f32_f16_d128_q1_malu : backend_ctx->fa.kernel_flash_attn_f32_f16_d128_malu;
+
+    const cl_ulong q_nb1 = q->nb[1], q_nb2 = q->nb[2], q_nb3 = q->nb[3];
+    const cl_ulong k_nb1 = k->nb[1], k_nb2 = k->nb[2], k_nb3 = k->nb[3];
+    const cl_ulong v_nb1 = v->nb[1], v_nb2 = v->nb[2], v_nb3 = v->nb[3];
+    const cl_ulong o_nb1 = dst->nb[1], o_nb2 = dst->nb[2], o_nb3 = dst->nb[3];
+    const cl_ulong mask_nb1 = mask ? mask->nb[1] : 0;
+    const cl_ulong mask_nb2 = mask ? mask->nb[2] : 0;
+    const cl_ulong mask_nb3 = mask ? mask->nb[3] : 0;
+    const int mask_ne2 = mask ? mask->ne[2] : 1; // decode takes head % mask_ne2 and batch % mask_ne3 even without a mask
+    const int mask_ne3 = mask ? mask->ne[3] : 1;
+
+    const float * params = (const float *)dst->op_params;
+    const float scale    = params[0];
+    const float max_bias = params[1];
+
+    const int n_head_log2_val = n_head > 0 ? 1u << (int)floorf(log2f((float)n_head)) : 0;
+    const float n_head_log2_f = n_head_log2_val > 0 ? (float)n_head_log2_val : 1.0f;
+    const float m0 = powf(2.0f, -(max_bias) / n_head_log2_f);
+    const float m1 = powf(2.0f, -(max_bias / 2.0f) / n_head_log2_f);
+
+    if (n_q > 1) {
+        ggml_cl_fa_malu_gmem_init(backend_ctx);
+    }
+
+    // decode reads every tensor by 32-bit words and the mask by halfs; prefill reads q, k, o and the mask by 4 channels, v by halfs
+    const cl_channel_order order = n_q == 1 ? CL_R : CL_RGBA;
+    const cl_channel_type  kv_type = n_q == 1 ? CL_FLOAT : CL_HALF_FLOAT;
+    cl_mem buf_q    = ggml_cl_fa_malu_sub_buffer(q);
+    cl_mem buf_k    = ggml_cl_fa_malu_sub_buffer(k);
+    cl_mem buf_v    = ggml_cl_fa_malu_sub_buffer(v);
+    cl_mem buf_o    = ggml_cl_fa_malu_sub_buffer(dst);
+    cl_mem buf_mask = mask ? ggml_cl_fa_malu_sub_buffer(mask) : nullptr;
+    cl_mem img_q    = ggml_cl_fa_malu_image(context, CL_MEM_READ_ONLY, buf_q, ggml_nbytes(q), order, CL_FLOAT);
+    cl_mem img_k    = ggml_cl_fa_malu_image(context, CL_MEM_READ_ONLY, buf_k, ggml_nbytes(k), order, kv_type);
+    cl_mem img_v    = ggml_cl_fa_malu_image(context, CL_MEM_READ_ONLY, buf_v, ggml_nbytes(v), CL_R, kv_type);
+    cl_mem img_o    = ggml_cl_fa_malu_image(context, CL_MEM_WRITE_ONLY, buf_o, ggml_nbytes(dst), order, CL_FLOAT);
+    cl_mem img_mask = mask ? ggml_cl_fa_malu_image(context, CL_MEM_READ_ONLY, buf_mask, ggml_nbytes(mask), order, CL_HALF_FLOAT) : nullptr;
+
+    // without a mask the kernels do not read it, any image will do
+    cl_mem   mask_arg = mask ? img_mask : img_k;
+    cl_int   enable_mask = mask ? 1 : 0;
+
+    // both kernels take the same leading args, decode does not read n_q, q_nb1 and mask_nb1
+    cl_uint arg = 0;
+    CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &img_q));
+    CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &img_k));
+    CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &img_v));
+    CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &img_o));
+    CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(float),    &scale));
+    CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(int),      &n_q));
+    CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(int),      &n_kv));
+    CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(int),      &n_head));
+    CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &q_nb1));
+    CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &q_nb2));
+    CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &q_nb3));
+    CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &k_nb1));
+    CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &k_nb2));
+    CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &k_nb3));
+    CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &v_nb1));
+    CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &v_nb2));
+    CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &v_nb3));
+    CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &o_nb1));
+    CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &o_nb2));
+    CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &o_nb3));
+    CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(float),    &max_bias));
+    CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(float),    &m0));
+    CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(float),    &m1));
+    CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(int),      &n_head_log2_val));
+    CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(int),      &n_head_kv));
+    CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &mask_arg));
+    CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(int),      &enable_mask));
+    CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &mask_nb1));
+    CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &mask_nb2));
+    CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &mask_nb3));
+    CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(int),      &mask_ne2));
+    CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(int),      &mask_ne3));
+    if (n_q > 1) {
+        for (int i = 0; i < 3; ++i) {
+            CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem), &backend_ctx->fa_malu.gmem_img[i]));
+        }
+    }
+
+    size_t local_work_size[3]  = { 64, 1, 1 };
+    size_t global_work_size[3] = { 64, (size_t) n_head * n_batch, 1 };
+    if (n_q > 1) {
+        local_work_size[1]  = 4;
+        global_work_size[1] = CEIL_DIV(n_q, 64);
+        global_work_size[2] = (size_t) n_batch * n_head;
+    }
+    backend_ctx->enqueue_ndrange_kernel(kernel, 3, global_work_size, local_work_size, dst);
+
+    for (cl_mem * m : { &img_q, &img_k, &img_v, &img_o, &img_mask, &buf_q, &buf_k, &buf_v, &buf_o, &buf_mask }) {
+        ggml_cl_release_mem(*m);
+    }
+}
+
+#endif
+
 void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, const ggml_tensor * k, ggml_tensor * dst) {
     const ggml_tensor * v = dst->src[2];
     const ggml_tensor * mask = dst->src[3];
@@ -3543,6 +3742,10 @@ void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, const ggm
     const int n_batch = q->ne[3];
 
 #ifdef GGML_OPENCL_USE_ADRENO_KERNELS
+    if (ggml_cl_flash_attn_malu_can_use(backend_ctx, dst)) {
+        ggml_cl_flash_attn_malu(backend, q, k, dst);
+        return;
+    }
     if (ggml_cl_adreno_xmem_attn_can_use(backend_ctx, q, k, dst)) {
         ggml_cl_adreno_xmem_attn_run(backend, q, k, dst);
         return;
