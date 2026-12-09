@@ -11,8 +11,7 @@ export const AGENT_ENABLED = import.meta.env?.VITE_PUBLIC_AGENTIC !== 'false';
 
 /**
  * Whether this build can share conversations to Hugging Face: a build has the
- * sharing and its sign-in only when made with VITE_PUBLIC_HUGGING_FACE=true
- * (the release builds are); the dev server, the tests and Storybook have it
- * without (see vite.config.ts).
+ * sharing and its sign-in unless made with VITE_PUBLIC_HUGGING_FACE=false
+ * (see vite.config.ts).
  */
-export const HUGGING_FACE_ENABLED = import.meta.env?.VITE_PUBLIC_HUGGING_FACE === 'true';
+export const HUGGING_FACE_ENABLED = import.meta.env?.VITE_PUBLIC_HUGGING_FACE !== 'false';
