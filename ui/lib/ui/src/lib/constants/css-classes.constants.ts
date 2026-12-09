@@ -29,6 +29,10 @@ export const FILTER_TOGGLE_ITEM_CLASS = 'w-8';
 
 export const ICON_CLASS_DEFAULT = 'size-icon-md';
 
+/** A line inside a dialog, such as under its title bar or beside its sidebar: the colour of
+ *  the dialog's own edge, so it reads as part of the frame rather than a brighter rule. */
+export const DIALOG_DIVIDER_CLASS = 'border-(--edge-raised)';
+
 /** Close control of a dialog, a panel or the navigation rail on a phone: one tap target,
  *  one cross, one look. Each site adds the offsets that keep the cross on the 16px inset
  *  the titles sit on. */

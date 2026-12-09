@@ -192,7 +192,6 @@
 		: 's'} and {selectedCount === 1
 		? 'its'
 		: 'their'} messages will be permanently removed, including any forks."
-	icon={Trash2}
 	onCancel={handleDeleteCancel}
 	onConfirm={handleDeleteConfirm}
 	title="Delete {selectedCount} conversation{selectedCount === 1 ? '' : 's'}"

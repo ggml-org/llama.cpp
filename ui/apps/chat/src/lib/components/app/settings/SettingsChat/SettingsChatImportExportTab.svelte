@@ -354,7 +354,6 @@
 		cancelText="Cancel"
 		confirmText="Delete All"
 		description="Are you sure you want to delete all conversations? This action cannot be undone and will permanently remove all your conversations and messages."
-		icon={Trash2}
 		onCancel={handleDeleteAllCancel}
 		onConfirm={handleDeleteAllConfirm}
 		title={TEXT.DELETE_ALL}
