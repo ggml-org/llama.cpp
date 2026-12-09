@@ -16,7 +16,8 @@ ARG NODE_VERSION=24
 FROM docker.io/node:$NODE_VERSION AS web
 
 ARG APP_VERSION
-# false builds the UI without sharing conversations to Hugging Face
+# The UI has an optional "Share to Hugging Face" button: nothing is uploaded unless a user
+# signs in and shares a conversation themselves. false leaves the button out of the UI
 ARG VITE_PUBLIC_HUGGING_FACE=true
 
 WORKDIR /app/ui/apps/chat
