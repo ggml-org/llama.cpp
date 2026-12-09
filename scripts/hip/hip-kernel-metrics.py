@@ -18,6 +18,8 @@ import yaml
 # Very small functional kernels may also be excluded.
 MIN_BASELINE_CODE_SIZE = 96  # bytes
 
+GPU_TARGETS = ('gfx906', 'gfx908', 'gfx90a', 'gfx942', 'gfx950', 'gfx1010', 'gfx1030', 'gfx1102', 'gfx1150', 'gfx1201')
+
 METRICS = ('occupancy', 'vgpr_spill', 'sgpr_spill')
 REPORT_METRICS = METRICS + ('vgpr_total',)
 RULES = {
@@ -30,6 +32,7 @@ RULES = {
 REMARK_NAMES = {'NumVGPR': 'vgprs', 'Occupancy': 'occupancy', 'VGPRSpill': 'vgpr_spill', 'SGPRSpill': 'sgpr_spill'}
 METRIC_NAMES = {'occupancy': 'Occupancy [waves/SIMD]', 'vgpr_spill': 'VGPRs Spill', 'sgpr_spill': 'SGPRs Spill', 'vgpr_total': 'Total VGPRs (limit 256)'}
 
+# Exceptions from the gfx908 baseline.
 IGNORED_VGPR = {
 
     '_ZL13rwkv_wkv7_f32ILi128EEviiiiPKfS1_S1_S1_S1_S1_S1_Pf',
@@ -170,7 +173,9 @@ def load_code_sizes(filepath):
     return sizes
 
 
-def check_vgpr(functions, filepath, rows=None):
+def check_vgpr(functions, filepath, rows=None, gpu_target='gfx908'):
+    # NumVGPR reports architectural VGPRs, not the combined VGPR and AGPR count.
+    ignored_vgpr = IGNORED_VGPR if gpu_target == 'gfx908' else set()
     found_issues = False
     violations = []
     for name, data in sorted(functions.items()):
@@ -180,7 +185,7 @@ def check_vgpr(functions, filepath, rows=None):
     names = demangle_names(name for name, _, _ in violations)
     for ignored in (True, False):
         for name, vgprs, spill in violations:
-            if (name in IGNORED_VGPR) != ignored:
+            if (name in ignored_vgpr) != ignored:
                 continue
             total_vgprs = vgprs + spill
             location = functions[name]['location'] or filepath
@@ -222,8 +227,9 @@ def compare_metric(base, pr, names, metric, tolerance=0):
     return regressions, gains
 
 
-def dump_tsv(path, baseline_log, pr_log, base_count, pr_count, common_count, rows, skipped_count=0):
+def dump_tsv(path, baseline_log, pr_log, base_count, pr_count, common_count, rows, skipped_count=0, gpu_target='gfx908'):
     with open(path, 'w') as f:
+        f.write(f'#gpu_target\t{gpu_target}\n')
         f.write(f'#baseline_log\t{baseline_log}\n')
         f.write(f'#pr_log\t{pr_log}\n')
         f.write(f'#baseline_kernels\t{base_count}\n')
@@ -235,7 +241,7 @@ def dump_tsv(path, baseline_log, pr_log, base_count, pr_count, common_count, row
             f.write('\t'.join(str(col) for col in row) + '\n')
 
 
-def check_comparison(base, pr, baseline_log, pr_log, tolerance=0, ignored=None, dump=None, baseline_sizes=None, min_baseline_code_size=MIN_BASELINE_CODE_SIZE):
+def check_comparison(base, pr, baseline_log, pr_log, tolerance=0, ignored=None, dump=None, baseline_sizes=None, min_baseline_code_size=MIN_BASELINE_CODE_SIZE, gpu_target='gfx908'):
     ignored = ignored or set()
     base_names = {name for name, data in base.items() if any(data[metric] for metric in METRICS)} - ignored
     pr_names = {name for name, data in pr.items() if any(data[metric] for metric in METRICS)} - ignored
@@ -283,7 +289,7 @@ def check_comparison(base, pr, baseline_log, pr_log, tolerance=0, ignored=None, 
 
     # Check the absolute VGPR limit as well, even for kernels excluded from comparisons.
     vgpr_rows = []
-    vgpr_failed = check_vgpr(pr, pr_log, vgpr_rows)
+    vgpr_failed = check_vgpr(pr, pr_log, vgpr_rows, gpu_target)
     if dump:
         rows = []
         for metric, name, base_val, pr_val, severity, _ in issues:
@@ -300,7 +306,7 @@ def check_comparison(base, pr, baseline_log, pr_log, tolerance=0, ignored=None, 
             for metric in METRICS:
                 if base[name][metric]:
                     rows.append((metric, name, locations[name], worst(base[name][metric], metric), '', 'removed'))
-        dump_tsv(dump, baseline_log, pr_log, len(base_names), len(pr_names), len(common), rows, len(skipped))
+        dump_tsv(dump, baseline_log, pr_log, len(base_names), len(pr_names), len(common), rows, len(skipped), gpu_target)
         print(f'Deltas written to {dump}')  # noqa: NP100
 
     blocking = sum(severity == 'blocking' for _, _, _, _, severity, _ in issues)
@@ -350,6 +356,8 @@ def write_report(path, meta, rows):
 
     with open(path, 'w') as f:
         f.write('# HIP kernel metrics comparison\n\n')
+        if 'gpu_target' in meta:
+            f.write(f"- GPU target: `{meta['gpu_target']}`\n")
         f.write(f"- Baseline: `{meta.get('baseline_log', '?')}`\n")
         f.write(f"- PR: `{meta.get('pr_log', '?')}`\n\n")
         f.write(f"Kernels compared: {meta.get('kernels_compared', '?')} "
@@ -397,6 +405,7 @@ def main():
     commands = parser.add_subparsers(dest='command', required=True)
     vgpr = commands.add_parser('vgpr', help='check the 256 VGPR limit')
     vgpr.add_argument('records', help='directory of Clang .opt.yaml files')
+    vgpr.add_argument('--gpu-target', choices=GPU_TARGETS, default='gfx908', help='GPU architecture')
     compare = commands.add_parser('compare', help='compare occupancy and register spills')
     compare.add_argument('baseline_log', help='baseline optimization records')
     compare.add_argument('pr_log', help='PR optimization records')
@@ -405,17 +414,18 @@ def main():
     compare.add_argument('--dump', help='write all deltas to a TSV file')
     compare.add_argument('--baseline-sizes', help='baseline kernel code sizes (symbol and bytes per line)')
     compare.add_argument('--min-baseline-code-size', type=int, default=MIN_BASELINE_CODE_SIZE, help='minimum baseline code size in bytes for regression comparisons')
+    compare.add_argument('--gpu-target', choices=GPU_TARGETS, default='gfx908', help='GPU architecture')
     report = commands.add_parser('report', help='generate the Markdown report from a TSV dump')
     report.add_argument('deltas_tsv', help='TSV deltas from compare --dump')
     report.add_argument('-o', '--output', default='hip-kernel-metrics-report.md', help='output Markdown file')
     args = parser.parse_args()
     try:
         if args.command == 'vgpr':
-            return check_vgpr(parse_remarks(args.records), args.records)
+            return check_vgpr(parse_remarks(args.records), args.records, gpu_target=args.gpu_target)
         if args.command == 'compare':
             ignored = load_ignore_file(args.ignore) if args.ignore else set()
             sizes = load_code_sizes(args.baseline_sizes) if args.baseline_sizes else None
-            return check_comparison(parse_remarks(args.baseline_log), parse_remarks(args.pr_log), args.baseline_log, args.pr_log, args.tolerance, ignored, args.dump, sizes, args.min_baseline_code_size)
+            return check_comparison(parse_remarks(args.baseline_log), parse_remarks(args.pr_log), args.baseline_log, args.pr_log, args.tolerance, ignored, args.dump, sizes, args.min_baseline_code_size, args.gpu_target)
         meta, rows = read_deltas(args.deltas_tsv)
         write_report(args.output, meta, rows)
         print(f'Report written to {args.output}')  # noqa: NP100
