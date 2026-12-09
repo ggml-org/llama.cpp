@@ -78,7 +78,7 @@ add_library(${TARGET}
     debug.h
     download.cpp
     download.h
-    download-internal.h
+    common-download.h
     fit.cpp
     fit.h
     file-lock.cpp

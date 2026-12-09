@@ -1,7 +1,7 @@
 #include "hf-plan.h"
 
 #include "common.h"
-#include "download-internal.h"
+#include "common-download.h"
 #include "hf-cache.h"
 #include "log.h"
 

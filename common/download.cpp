@@ -2,7 +2,7 @@
 
 #include "build-info.h"
 #include "common.h"
-#include "download-internal.h"
+#include "common-download.h"
 #include "log.h"
 #include "download.h"
 #include "file-lock.h"
