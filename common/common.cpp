@@ -1809,9 +1809,7 @@ common_threadpools::~common_threadpools() {
         return;
     }
     free_fn(threadpool);
-    if (threadpool_batch != threadpool) {
-        free_fn(threadpool_batch);
-    }
+    free_fn(threadpool_batch);
 }
 
 void common_threadpools::init(llama_context * ctx, const common_params & params) {
@@ -1834,26 +1832,25 @@ void common_threadpools::init(llama_context * ctx, const common_params & params)
     struct ggml_threadpool_params tpp =
             ggml_threadpool_params_from_cpu_params(params.cpuparams);
 
-    bool shared_pool = false;
-
-    // each pool needs to match the respective n_threads exactly
-    // see: https://github.com/ggml-org/llama.cpp/pull/27138#issuecomment-5332307332
     if (!ggml_threadpool_params_match(&tpp, &tpp_batch)) {
-        // same settings but a different team size: one pool of the larger size can run both,
-        // the extra workers simply do not join the smaller graph
-        struct ggml_threadpool_params a = tpp;
-        struct ggml_threadpool_params b = tpp_batch;
-        a.n_threads = b.n_threads;
-        if (ggml_threadpool_params_match(&a, &b)) {
-            struct ggml_threadpool_params tpp_max = tpp_batch.n_threads > tpp.n_threads ? tpp_batch : tpp;
-            threadpool = ggml_threadpool_new_fn(&tpp_max);
-            if (!threadpool) {
-                COM_WRN("threadpool create failed : n_threads %d\n", tpp_max.n_threads);
-                return;
+        // a team size mismatch alone can share the larger pool
+        // the graph carries the active team size, so extra workers do not join the smaller graph
+        ggml_threadpool_params tpp_larger = tpp_batch.n_threads > tpp.n_threads ? tpp_batch : tpp;
+        ggml_threadpool_params tpp_smaller = tpp_batch.n_threads > tpp.n_threads ? tpp : tpp_batch;
+        tpp_smaller.n_threads = tpp_larger.n_threads;
+
+        bool has_cpumask = false;
+        for (int i = 0; i < GGML_MAX_N_THREADS; i++) {
+            if (tpp.cpumask[i]) {
+                has_cpumask = true;
+                break;
             }
-            threadpool_batch = threadpool;
-            shared_pool = true;
+        }
+
+        // strict placement pins workers by pool index; keep explicit masks on separate pools too
+        if (!tpp.strict_cpu && !has_cpumask && ggml_threadpool_params_match(&tpp_smaller, &tpp_larger)) {
             COM_INF("shared threadpool for decode (%d) and batch (%d) threads\n", tpp.n_threads, tpp_batch.n_threads);
+            tpp = tpp_larger;
         } else {
             threadpool_batch = ggml_threadpool_new_fn(&tpp_batch);
             if (!threadpool_batch) {
@@ -1866,14 +1863,12 @@ void common_threadpools::init(llama_context * ctx, const common_params & params)
         }
     }
 
-    if (!shared_pool) {
-        threadpool = ggml_threadpool_new_fn(&tpp);
-        if (!threadpool) {
-            COM_WRN("threadpool create failed : n_threads %d\n", tpp.n_threads);
-            free_fn(threadpool_batch);
-            threadpool_batch = nullptr;
-            return;
-        }
+    threadpool = ggml_threadpool_new_fn(&tpp);
+    if (!threadpool) {
+        COM_WRN("threadpool create failed : n_threads %d\n", tpp.n_threads);
+        free_fn(threadpool_batch);
+        threadpool_batch = nullptr;
+        return;
     }
 
     llama_attach_threadpool(ctx, threadpool, threadpool_batch);
