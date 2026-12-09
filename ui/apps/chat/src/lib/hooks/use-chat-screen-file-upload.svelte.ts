@@ -120,7 +120,7 @@ export function useChatScreenFileUpload(options: UseChatScreenFileUploadOptions)
 	async function handleFileMention(path: string) {
 		const mimeType = getAttachableMimeTypeByExtension(path);
 
-		if (!mimeType || !isFileTypeSupportedByModel(path, mimeType, options.capabilities())) return;
+		if (!mimeType || !isFileTypeSupportedByModel(mimeType, options.capabilities())) return;
 
 		// mentioned twice, attached once, also while the first read is still on its way
 		if (readingPaths.has(path) || uploadedFiles.some((file) => file.mentionPath === path)) return;

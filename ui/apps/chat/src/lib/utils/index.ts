@@ -148,7 +148,7 @@ export { shouldTypeToFocus } from './type-to-focus';
 export { maskInlineLaTeX, preprocessLaTeX } from './latex-protection';
 
 // Modality file validation utilities
-export { filterFilesByModalities } from './modality-file-validation';
+export { filterFilesByModalities, isFileTypeSupportedByModel } from './modality-file-validation';
 
 // Model name utilities
 export {
