@@ -328,7 +328,12 @@ OutputVector translate_cpy(const NodeContext & context) {
         // dynamically from the model inputs: start = (attention_size - token_len_per_seq) * n_state.
         // For encoder self-attn and cross-attn the offset is fixed at graph-compile time.
         ov::Output<ov::Node> start;
-        if (is_decoder_self_attn && context.has_input("attention_size") && context.has_input("token_len_per_seq")) {
+        const std::string write_start_name = "kv_write_start_n" + std::to_string(context.get_node_idx());
+        if (is_decoder_self_attn && context.has_input(write_start_name)) {
+            // the element where the batch's KV slot starts, given at run time (see add_extra_inputs)
+            start = context.get_input(write_start_name);
+        } else if (is_decoder_self_attn && context.has_input("attention_size") &&
+                   context.has_input("token_len_per_seq")) {
             auto attention_size_in = context.get_input("attention_size");
             auto token_len_in = context.get_input("token_len_per_seq");
             auto past_tokens = std::make_shared<ov::op::v1::Subtract>(attention_size_in, token_len_in);
