@@ -1277,6 +1277,14 @@ static void test_filters(testing & t) {
         "15 3 16 15 3"
     );
 
+    test_template(t, "int from string with sign or space after base prefix",
+        "{{ '0o-17'|int(5, base=0) }} {{ '0o 17'|int(5, base=0) }} {{ '0b+11'|int(5, base=0) }} "
+        "{{ '0x-1f'|int(5, base=0) }} {{ '0x 1f'|int(5, base=0) }} {{ '0x+1f'|int(5, base=0) }} "
+        "{{ '-0x1f'|int(5, base=0) }}",
+        json::object(),
+        "5 5 5 5 5 5 -31"
+    );
+
     test_template(t, "int from float string at int64 min",
         "{{ '-9223372036854775808.0'|int(5) }} {{ '-9223372036854775809.0'|int(5) }}",
         json::object(),
@@ -1284,7 +1292,7 @@ static void test_filters(testing & t) {
     );
 
     test_template(t, "int from string with leading unicode whitespace",
-        "{{ ' 1'|int }} {{ ' 42 '|int }} {{ ' '|int(5) }}",
+        "{{ '\u00A01'|int }} {{ '\u00A042\u00A0'|int }} {{ '\u00A0'|int(5) }}",
         json::object(),
         "1 42 5"
     );

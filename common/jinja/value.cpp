@@ -956,11 +956,19 @@ const func_builtins & value_string_t::get_builtins() const {
             size_t prefix_pos = !str.empty() && (str[0] == '+' || str[0] == '-') ? 1 : 0;
             if (prefix_pos + 2 < str.size() && str[prefix_pos] == '0') {
                 const char c = str[prefix_pos + 1];
-                const int prefix_base = (c == 'x' || c == 'X') ? 16 : (c == 'o' || c == 'O') ? 8 : (c == 'b' || c == 'B') ? 2 : 0;
+                int prefix_base = 0;
+                if (c == 'x' || c == 'X') {
+                    prefix_base = 16;
+                } else if (c == 'o' || c == 'O') {
+                    prefix_base = 8;
+                } else if (c == 'b' || c == 'B') {
+                    prefix_base = 2;
+                }
                 if (prefix_base != 0 && (base == 0 || base == prefix_base)) {
                     parse_base = prefix_base;
-                    if (prefix_base != 16) {
-                        // stoll does not know the 0o prefix, drop "0o" or "0b" and keep the sign
+                    // stoll does not know the 0o prefix, drop "0o" or "0b" and keep the sign
+                    // only if a digit or letter follows, else "0o-17" would turn into "-17"
+                    if (prefix_base != 16 && std::isalnum(static_cast<unsigned char>(str[prefix_pos + 2]))) {
                         int_str.erase(prefix_pos, 2);
                     }
                 }
