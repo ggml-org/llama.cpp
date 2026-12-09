@@ -3651,6 +3651,95 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             .expect(message_with_tool_calls("shape", R"({"edits":[],"headers":{"content-type":"text"},"path":"f"})"))
             .run();
 
+        // Gemma 4 also writes values as JSON strings with double quotes
+        tst.test(R"(<|tool_call>call:get_time{city:"London"}<tool_call|>)")
+            .tools({ get_time_tool })
+            .expect(message_with_tool_calls("get_time", R"({"city": "London"})"))
+            .run();
+
+        tst.test(R"(<|tool_call>call:get_time{city:"London"}<tool_call|>)")
+            .tools({ get_time_tool })
+            .tool_choice(COMMON_CHAT_TOOL_CHOICE_REQUIRED)
+            .expect(message_with_tool_calls("get_time", R"({"city": "London"})"))
+            .run();
+
+        // A whole JSON object as a value, inside a generic dict
+        tst.test(R"(<|tool_call>call:set_config{config:{"nodes":[{"id":"browser","name":"Browser"}],"view":"diagram"}}<tool_call|>)")
+            .tools({ config_tool })
+            .expect(message_with_tool_calls("set_config", R"({"config":{"nodes":[{"id":"browser","name":"Browser"}],"view":"diagram"}})"))
+            .run();
+
+        // Generic dict at the top level
+        tst.test(R"(<|tool_call>call:empty_args_no_props{"a":"x",b:["y",<|"|>z<|"|>]}<tool_call|>)")
+            .tools({ empty_args_tool_no_properties })
+            .expect(message_with_tool_calls("empty_args_no_props", R"({"a":"x","b":["y","z"]})"))
+            .run();
+
+        // Typed array items and typed object properties
+        tst.test(R"(<|tool_call>call:nested_args{entries:[{id:1,label:"a"},{id:2,label:<|"|>b<|"|>}],tags:["x","y"]}<tool_call|>)")
+            .tools({ nested_args_tool })
+            .expect(message_with_tool_calls("nested_args", R"({"entries":[{"id":1,"label":"a"},{"id":2,"label":"b"}],"tags":["x","y"]})"))
+            .run();
+
+        // All value forms mixed in one call
+        tst.test(R"(<|tool_call>call:shape{count:3,edits:[{newText:"b",oldText:<|"|>a<|"|>}],headers:{"content-type":"text"},mode:"fast",options:{b:"x",a:[1,"y",null,true,<|"|>z<|"|>]},path:<|"|>f.c<|"|>}<tool_call|>)")
+            .tools({ shape_tool })
+            .expect(message_with_tool_calls("shape", R"({"count":3,"edits":[{"newText":"b","oldText":"a"}],"headers":{"content-type":"text"},"mode":"fast","options":{"b":"x","a":[1,"y",null,true,"z"]},"path":"f.c"})"))
+            .run();
+
+        // Union typed properties
+        tst.test(R"(<|tool_call>call:union_args{filter:{field:"name",op:"eq"},label:"x"}<tool_call|>)")
+            .tools({ union_args_tool })
+            .expect(message_with_tool_calls("union_args", R"({"filter":{"field":"name","op":"eq"},"label":"x"})"))
+            .run();
+
+        // JSON escapes are decoded
+        tst.test(R"(<|tool_call>call:get_time{city:"a\"b\\c\/d\ne\tf"}<tool_call|>)")
+            .tools({ get_time_tool })
+            .expect(message_with_tool_calls("get_time", R"({"city":"a\"b\\c/d\ne\tf"})"))
+            .run();
+
+        tst.test("<|tool_call>call:get_time{city:\"Z\\u00fcrich \\ud83d\\ude00 Z\xc3\xbcrich \xe6\x9d\xb1\"}<tool_call|>")
+            .tools({ get_time_tool })
+            .expect(message_with_tool_calls("get_time", "{\"city\":\"Z\xc3\xbcrich \xf0\x9f\x98\x80 Z\xc3\xbcrich \xe6\x9d\xb1\"}"))
+            .run();
+
+        // Raw control characters inside a JSON string are escaped in the arguments
+        tst.test("<|tool_call>call:get_time{city:\"a\nb\tc\"}<tool_call|>")
+            .tools({ get_time_tool })
+            .expect(message_with_tool_calls("get_time", R"({"city":"a\nb\tc"})"))
+            .run();
+
+        // Delimiters inside a JSON string are text, and a JSON string may be empty
+        tst.test(R"(<|tool_call>call:edit{filename:"a}b,c:d]",newString:"x\",oldString:\"y",oldString:""}<tool_call|>)")
+            .tools({ edit_tool })
+            .expect(message_with_tool_calls("edit", R"({"filename":"a}b,c:d]","newString":"x\",oldString:\"y","oldString":""})"))
+            .run();
+
+        // Double quotes inside a <|"|> string stay text
+        tst.test(R"(<|tool_call>call:get_time{city:<|"|>{"a":"b"}, "c"<|"|>}<tool_call|>)")
+            .tools({ get_time_tool })
+            .expect(message_with_tool_calls("get_time", R"({"city":"{\"a\":\"b\"}, \"c\""})"))
+            .run();
+
+        tst.test(
+                "<|tool_call>call:get_time{city:\"London\"}<tool_call|>"
+                "<|tool_call>call:get_weather{city:<|\"|>Paris<|\"|>}<tool_call|>")
+            .tools({ get_time_tool, get_weather_tool })
+            .parallel_tool_calls(true)
+            .expect_tool_calls({
+                { "get_time", R"({"city": "London"})", "" },
+                { "get_weather", R"({"city": "Paris"})", "" },
+            })
+            .run();
+
+        // Streaming, the call is not closed yet
+        tst.test(R"(<|tool_call>call:get_time{city:"London"})")
+            .tools({ get_time_tool })
+            .is_partial(true)
+            .expect(message_with_tool_calls("get_time", R"({"city": "London"})"))
+            .run();
+
         // Edge cases
         tst.test(
                 "<|channel>thought\n<channel|>Hello, world!\nWhat's up?<channel|>")

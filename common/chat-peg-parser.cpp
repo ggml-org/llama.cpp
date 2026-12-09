@@ -1004,6 +1004,19 @@ static std::string gemma4_to_json(const common_peg_ast_arena & arena, common_peg
         return std::string(node.text);
     }
 
+    if (node.tag == gemma4::JSON_STRING) {
+        // the JSON string is valid already, except for raw control characters
+        std::string result;
+        for (char c : node.text) {
+            if (static_cast<unsigned char>(c) < 0x20) {
+                result += escape_json_string_inner(std::string(1, c));
+            } else {
+                result += c;
+            }
+        }
+        return result;
+    }
+
     if (node.tag == gemma4::STRING_CONTENT) {
         return escape_json_string_inner(node.sanitized_text());
     }
