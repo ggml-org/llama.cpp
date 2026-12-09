@@ -2356,28 +2356,38 @@ static bool ggml_cuda_mul_mat_id_needs_sync(const ggml_tensor * dst, const int c
     return true;
 }
 
-static ggml_cuda_mul_mat_path ggml_cuda_scratch_mat_path(const ggml_tensor * dst, int device) {
+static bool ggml_cuda_scratch_mat_supported(const ggml_tensor * dst) {
     const ggml_tensor * weights = dst->src[0];
     const ggml_tensor * src = dst->src[1];
     if (!weights->buffer || !ggml_backend_buft_is_cuda(weights->buffer->buft) ||
             !ggml_is_quantized(weights->type) || ggml_is_empty(dst) || dst->type != GGML_TYPE_F32 ||
             src->type != GGML_TYPE_F32 || !ggml_is_contiguous(src)) {
-        return ggml_cuda_mul_mat_path::none;
+        return false;
     }
     const ggml_tensor * ids = dst->op == GGML_OP_MUL_MAT_ID ? dst->src[2] : nullptr;
     if (ids) {
         if (src->ne[3] != 1 || ids->type != GGML_TYPE_I32 || ids->nb[0] != sizeof(int32_t)) {
-            return ggml_cuda_mul_mat_path::none;
+            return false;
         }
     } else if (!ggml_is_matrix(src) || !ggml_is_matrix(weights) || ggml_cuda_op_mul_mat_use_fwht(dst) ||
             (ggml_backend_buffer_get_usage(weights->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE &&
              ggml_nbytes(weights) != ggml_backend_buffer_get_alloc_size(weights->buffer, weights) && weights->view_src)) {
-        return ggml_cuda_mul_mat_path::none;
+        return false;
     }
-    return ggml_cuda_mul_mat_q_path(weights, src, dst, ids, ggml_cuda_info().devices[device].cc);
+    return true;
 }
 
-static bool ggml_cuda_swiglu_mmq_matches(const ggml_cgraph * cgraph, int i, int device) {
+static ggml_cuda_mul_mat_path ggml_cuda_scratch_mat_path(const ggml_tensor * dst, int device) {
+    if (!ggml_cuda_scratch_mat_supported(dst)) {
+        return ggml_cuda_mul_mat_path::none;
+    }
+    const ggml_tensor * ids = dst->op == GGML_OP_MUL_MAT_ID ? dst->src[2] : nullptr;
+    return ggml_cuda_mul_mat_q_path(dst->src[0], dst->src[1], dst, ids, ggml_cuda_info().devices[device].cc);
+}
+
+// Keep scratch nodes stable when a cropped output changes MMQ to MMVQ or few-row MMQ.
+// The execution path checks dispatch again before consuming the MMQ layout.
+static bool ggml_cuda_swiglu_mmq_candidate(const ggml_cgraph * cgraph, int i) {
     if (i + 1 >= cgraph->n_nodes) {
         return false;
     }
@@ -2391,13 +2401,18 @@ static bool ggml_cuda_swiglu_mmq_matches(const ggml_cgraph * cgraph, int i, int 
     if (down->op == GGML_OP_MUL_MAT_ID && glu->ne[1] != down->src[2]->ne[0]) {
         return false;
     }
+    const ggml_prec prec = ggml_prec_get_src(down, 1);
+    // The MMQ scratch-size query accepts only quantized activation precisions.
+    if (prec != GGML_PREC_UNDEFINED && prec != GGML_PREC_Q8 && prec != GGML_PREC_Q4) {
+        return false;
+    }
     const ggml_tensor * gate = glu->src[0];
     const ggml_tensor * up   = glu->src[1];
     return gate && up && gate->type == GGML_TYPE_F32 && up->type == GGML_TYPE_F32 &&
         ggml_are_same_shape(gate, glu) && ggml_are_same_shape(up, glu) &&
         ggml_is_contiguous(gate) && ggml_is_contiguous(up) &&
         ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_GLU, down->op }, { i + 1 }) &&
-        ggml_cuda_scratch_mat_path(down, device) == ggml_cuda_mul_mat_path::mmq;
+        ggml_cuda_scratch_mat_supported(down);
 }
 
 static const ggml_tensor * ggml_cuda_activation_scratch(const ggml_cgraph * cgraph, int i) {
@@ -2419,7 +2434,8 @@ static bool ggml_cuda_try_fuse_swiglu_mmq(ggml_backend_cuda_context * ctx, ggml_
     }
     const ggml_tensor * scratch = ggml_cuda_activation_scratch(cgraph, i);
     ggml_tensor * down = cgraph->nodes[i + 1];
-    if (!scratch || !scratch->data || scratch->extra != down || !ggml_cuda_swiglu_mmq_matches(cgraph, i, ctx->device)) {
+    if (!scratch || !scratch->data || scratch->extra != down || !ggml_cuda_swiglu_mmq_candidate(cgraph, i) ||
+            ggml_cuda_scratch_mat_path(down, ctx->device) != ggml_cuda_mul_mat_path::mmq) {
         return false;
     }
     const ggml_tensor * glu = cgraph->nodes[i];
@@ -2454,6 +2470,30 @@ static bool ggml_cuda_has_raw_view(const std::vector<const ggml_tensor *> & view
     return std::find(view_sources.begin(), view_sources.end(), base) != view_sources.end();
 }
 
+enum ggml_cuda_rms_norm_scratch_flags {
+    GGML_CUDA_RMS_NORM_WRITE_F32 = 1,
+    GGML_CUDA_RMS_NORM_SHARED    = 2,
+};
+
+static bool ggml_cuda_rms_norm_has_writes(const ggml_cgraph * cgraph, int first, int last,
+        const ggml_tensor * mul) {
+    for (int j = first; j <= last; ++j) {
+        const ggml_tensor * node = cgraph->nodes[j];
+        if (!ggml_cuda_is_view_or_noop(node) && node->view_src == mul) {
+            return true;
+        }
+        // Optimizer nodes can also modify their state inputs without aliasing their output.
+        if (node->op == GGML_OP_OPT_STEP_ADAMW || node->op == GGML_OP_OPT_STEP_SGD) {
+            for (const ggml_tensor * src : node->src) {
+                if (src && (src == mul || src->view_src == mul)) {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
 static void ggml_cuda_plan_rms_norm_scratch(ggml_cgraph * cgraph, int i, int device,
         ggml_backend_graph_optimize_params * params, const std::vector<const ggml_tensor *> & view_sources) {
     ggml_tensor * norm = cgraph->nodes[i];
@@ -2472,16 +2512,14 @@ static void ggml_cuda_plan_rms_norm_scratch(ggml_cgraph * cgraph, int i, int dev
     }
 
     int consumer = -1;
+    bool shared = false;
     for (int j = i + 2; j < cgraph->n_nodes; ++j) {
         const ggml_tensor * node = cgraph->nodes[j];
         if ((node->op != GGML_OP_MUL_MAT && node->op != GGML_OP_MUL_MAT_ID) ||
                 !ggml_cuda_rms_norm_uses_mul(node->src[1], mul) || !ggml_is_quantized(node->src[0]->type)) {
             continue;
         }
-        // One packed consumer is enough. Leave fan-out to different layouts to stock dispatch.
-        if (consumer >= 0) {
-            return;
-        }
+        shared |= consumer >= 0;
         consumer = j;
     }
     if (consumer < 0) {
@@ -2489,7 +2527,13 @@ static void ggml_cuda_plan_rms_norm_scratch(ggml_cgraph * cgraph, int i, int dev
     }
 
     ggml_tensor * dst = cgraph->nodes[consumer];
-    const ggml_cuda_mul_mat_path path = ggml_cuda_scratch_mat_path(dst, device);
+    // Reserve the same fan-out scratch topology at every batch size. Only MMVQ shares
+    // the standard Q8_1 row layout across weight types; other paths retain FP32 input.
+    const ggml_cuda_mul_mat_path path = shared ? ggml_cuda_mul_mat_path::mmvq : ggml_cuda_scratch_mat_path(dst, device);
+    if (shared && (ggml_cuda_has_raw_view(view_sources, mul) ||
+            ggml_cuda_rms_norm_has_writes(cgraph, i + 2, consumer, mul))) {
+        return;
+    }
     size_t nbytes;
     if (path == ggml_cuda_mul_mat_path::mmvq) {
         nbytes = ggml_cuda_mmvq_rms_norm_scratch_size(dst);
@@ -2502,12 +2546,13 @@ static void ggml_cuda_plan_rms_norm_scratch(ggml_cgraph * cgraph, int i, int dev
         return;
     }
 
-    const bool write_f32 = consumer != i + 2 || ggml_cuda_has_raw_view(view_sources, mul) ||
+    const bool write_f32 = shared || consumer != i + 2 || ggml_cuda_has_raw_view(view_sources, mul) ||
         !ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL, dst->op }, { consumer });
     ggml_tensor * scratch = params->add_scratch(params->user_data, nbytes, norm, dst);
     scratch->extra = dst;
     ggml_set_op_params_i32(scratch, 0, static_cast<int>(path));
-    ggml_set_op_params_i32(scratch, 1, write_f32);
+    ggml_set_op_params_i32(scratch, 1, (write_f32 ? GGML_CUDA_RMS_NORM_WRITE_F32 : 0) |
+            (shared ? GGML_CUDA_RMS_NORM_SHARED : 0));
     norm->extra = scratch;
 }
 
@@ -2528,7 +2573,8 @@ static const ggml_tensor * ggml_cuda_try_pack_rms_norm(ggml_backend_cuda_context
         return nullptr;
     }
     ggml_cuda_op_rms_norm_fused_q8_1(ctx, norm, mul, weight, scratch->data, dst->src[0]->type,
-            path == ggml_cuda_mul_mat_path::mmq, /*write_f32=*/ggml_get_op_params_i32(scratch, 1) != 0);
+            path == ggml_cuda_mul_mat_path::mmq,
+            /*write_f32=*/(ggml_get_op_params_i32(scratch, 1) & GGML_CUDA_RMS_NORM_WRITE_F32) != 0);
     return scratch;
 }
 
@@ -3651,17 +3697,44 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                         nodes_to_skip = 1;
                     } else {
                         auto packed = std::find_if(pending_rms_scratch.begin(), pending_rms_scratch.end(),
-                            [node](const ggml_tensor * scratch) { return scratch->extra == node; });
-                        if (packed != pending_rms_scratch.end()) {
+                            [node, cuda_ctx](const ggml_tensor * scratch) {
+                                if (scratch->extra == node) {
+                                    return true;
+                                }
+                                if ((ggml_get_op_params_i32(scratch, 1) & GGML_CUDA_RMS_NORM_SHARED) == 0 ||
+                                        (node->op != GGML_OP_MUL_MAT && node->op != GGML_OP_MUL_MAT_ID)) {
+                                    return false;
+                                }
+                                const auto * last = static_cast<const ggml_tensor *>(scratch->extra);
+                                const ggml_tensor * mul = last->src[1];
+                                if (mul->op == GGML_OP_RESHAPE) {
+                                    mul = mul->view_src;
+                                }
+                                return ggml_cuda_rms_norm_uses_mul(node->src[1], mul) &&
+                                    ggml_cuda_scratch_mat_path(node, cuda_ctx->device) == ggml_cuda_mul_mat_path::mmvq;
+                            });
+                        // Preserve the existing producer fusions when a shared reader starts one.
+                        if (packed == pending_rms_scratch.end() ||
+                                (ggml_get_op_params_i32(*packed, 1) & GGML_CUDA_RMS_NORM_SHARED) != 0) {
+                            nodes_to_skip = ggml_cuda_try_fuse_swiglu_mmq(cuda_ctx, cgraph, i) ? 1 : ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
+                        }
+                        if (packed != pending_rms_scratch.end() && nodes_to_skip == 0) {
                             GGML_ASSERT(ggml_cuda_compute_forward(*cuda_ctx, node, *packed));
-                            pending_rms_scratch.erase(packed);
+                            if ((*packed)->extra == node) {
+                                pending_rms_scratch.erase(packed);
+                            }
                             continue;
                         }
-                        nodes_to_skip = ggml_cuda_try_fuse_swiglu_mmq(cuda_ctx, cgraph, i) ? 1 : ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
                     }
                 }
 
                 if (nodes_to_skip != 0) {
+                    // A producer fusion can swallow the last reader of a shared scratch tensor.
+                    pending_rms_scratch.erase(std::remove_if(pending_rms_scratch.begin(), pending_rms_scratch.end(),
+                        [cgraph, i, nodes_to_skip](const ggml_tensor * scratch) {
+                            return std::find(cgraph->nodes + i, cgraph->nodes + i + nodes_to_skip + 1,
+                                    scratch->extra) != cgraph->nodes + i + nodes_to_skip + 1;
+                        }), pending_rms_scratch.end());
 #ifdef GGML_CUDA_DEBUG
                     const int last_fused = i + nodes_to_skip;
                     GGML_LOG_INFO("nodes_fused: %d, first: %s (%s), last: %s (%s)\n",
@@ -3873,7 +3946,7 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
             }
 
             for (int i = 0; i + 1 < cgraph->n_nodes; ++i) {
-                if (ggml_cuda_swiglu_mmq_matches(cgraph, i, cuda_ctx->device) &&
+                if (ggml_cuda_swiglu_mmq_candidate(cgraph, i) &&
                         !ggml_cuda_has_raw_view(view_sources, cgraph->nodes[i])) {
                     ggml_tensor * glu  = cgraph->nodes[i];
                     ggml_tensor * down = cgraph->nodes[i + 1];

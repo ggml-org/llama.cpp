@@ -6840,7 +6840,9 @@ static void init_mul_mat_id_tensors(ggml_context * ctx, int n_mats, bool skip = 
 // CUDA can only plan activation scratch through the scheduler. Compare the
 // scheduled graph against direct execution on the same device and inputs.
 struct test_sched_prequant : public test_case {
-    enum class edge_case { none, rms_square, swiglu_view };
+    enum class edge_case {
+        none, rms_square, swiglu_view, shared, shared_delayed, shared_f32, shared_write, shared_reshape
+    };
 
     struct graph_outputs {
         ggml_tensor * down;
@@ -6873,7 +6875,12 @@ struct test_sched_prequant : public test_case {
         switch (edge) {
             case edge_case::rms_square:   return args + ",edge=rms_square";
             case edge_case::swiglu_view:  return args + ",edge=swiglu_view";
-            case edge_case::none:        return nvfp4_q8 ? args + ",prec=q8" : args;
+            case edge_case::shared:         return args + ",edge=shared";
+            case edge_case::shared_delayed: return args + ",edge=shared_delayed";
+            case edge_case::shared_f32:     return args + ",edge=shared_f32";
+            case edge_case::shared_write:   return args + ",edge=shared_write";
+            case edge_case::shared_reshape: return args + ",edge=shared_reshape";
+            case edge_case::none:           return nvfp4_q8 ? args + ",prec=q8" : args;
         }
         GGML_ABORT("invalid scheduler test edge case");
     }
@@ -6912,9 +6919,9 @@ struct test_sched_prequant : public test_case {
         }
 
         ggml_tensor * out;
+        ggml_tensor * ids = nullptr;
         if (routed) {
             ggml_tensor * w = ggml_new_tensor_3d(ctx_weights, type, width, n_out, n_experts);
-            ggml_tensor * ids;
             if (late_ids) {
                 // The router observes F32 before IDs can define compact expert order.
                 ggml_tensor * scores = ggml_view_2d(ctx, activation, n_experts, n_tokens, activation->nb[2], 0);
@@ -6930,10 +6937,48 @@ struct test_sched_prequant : public test_case {
         if (type == GGML_TYPE_NVFP4) {
             ggml_prec_set_src(out, nvfp4_q8 ? GGML_PREC_Q8 : GGML_PREC_Q4, 1);
         }
+        const bool shared = edge == edge_case::shared || edge == edge_case::shared_delayed ||
+                            edge == edge_case::shared_f32 || edge == edge_case::shared_write ||
+                            edge == edge_case::shared_reshape;
+        if (shared) {
+            // Q8_1 activation packing is independent of these two weight types.
+            const auto project = [&](ggml_tensor * src, bool use_ids) {
+                if (use_ids) {
+                    ggml_tensor * w = ggml_new_tensor_3d(ctx_weights, GGML_TYPE_Q8_0, width, n_out, n_experts);
+                    return ggml_mul_mat_id(ctx, w, src, ids);
+                }
+                ggml_tensor * w = ggml_new_tensor_2d(ctx_weights, GGML_TYPE_Q8_0, width, n_out);
+                return ggml_mul_mat(ctx, w, src);
+            };
+            if (edge == edge_case::shared_delayed) {
+                // A different normalized activation needs scratch between the shared consumers.
+                ggml_tensor * other_x = ggml_dup_tensor(ctx_inputs, x);
+                ggml_tensor * scale = ggml_new_tensor_1d(ctx_inputs, GGML_TYPE_F32, width);
+                ggml_tensor * other = ggml_mul(ctx, ggml_rms_norm(ctx, other_x, 1e-5f), scale);
+                out = ggml_add(ctx, out, project(other, routed));
+            } else if (edge == edge_case::shared_write) {
+                // Order an alias write between the readers: packed reuse must be rejected.
+                ggml_tensor * writer = ggml_scale_inplace(ctx, ggml_view_tensor(ctx, activation), 0.5f);
+                out = ggml_add(ctx, out, ggml_repeat(ctx, ggml_sum(ctx, writer), out));
+            }
+            ggml_tensor * src = activation;
+            if (edge == edge_case::shared_reshape) {
+                src = ggml_reshape_2d(ctx, activation, width, ggml_nrows(activation));
+            }
+            ggml_tensor * last = project(src, routed && edge != edge_case::shared_reshape);
+            if (edge == edge_case::shared_reshape) {
+                last = ggml_reshape(ctx, last, out);
+            }
+            // Keep both projections in the numeric comparison, including the final reader.
+            out = ggml_add(ctx, out, last);
+        }
         ggml_set_output(out);
 
         ggml_tensor * observer = nullptr;
-        if (edge == edge_case::swiglu_view) {
+        if (edge == edge_case::shared_f32) {
+            observer = ggml_scale(ctx, activation, 0.5f);
+            ggml_set_output(observer);
+        } else if (edge == edge_case::swiglu_view) {
             // This raw view references the GLU via view_src without a graph src edge.
             observer = ggml_scale(ctx, ggml_view_tensor(ctx, activation), 0.5f);
             ggml_set_output(observer);
@@ -6994,9 +7039,9 @@ struct test_sched_prequant : public test_case {
             return report(test_status_t::NOT_SUPPORTED, "requires CUDA with the selected activation precision");
         }
 
-        constexpr size_t graph_size = 32;
+        constexpr size_t graph_size = 64;
         const ggml_init_params params = {
-            ggml_tensor_overhead() * 16 + ggml_graph_overhead_custom(graph_size, false), nullptr, true
+            ggml_tensor_overhead() * 32 + ggml_graph_overhead_custom(graph_size, false), nullptr, true
         };
         std::vector<float> results[2];
         std::vector<float> observed[2];
@@ -7050,23 +7095,29 @@ struct test_sched_prequant : public test_case {
                 }
             }
 
-            std::minstd_rand rng(1);
-            set_inputs(ctx_inputs.get(), rng);
-            set_inputs(ctx_weights.get(), rng);
-            if (outputs.preallocated) {
-                std::vector<float> sentinel(ggml_nelements(outputs.preallocated), -7.0f);
-                ggml_backend_tensor_set(outputs.preallocated, sentinel.data(), 0, ggml_nbytes(outputs.preallocated));
-            }
-            const ggml_status status = scheduled ? ggml_backend_sched_graph_compute(sched.get(), graph) :
-                                                  ggml_backend_graph_compute(backend, graph);
-            if (status != GGML_STATUS_SUCCESS) {
-                return report(test_status_t::FAIL, scheduled ? "scheduled execution failed" : "direct execution failed");
-            }
-            results[scheduled].resize(ggml_nelements(out));
-            ggml_backend_tensor_get(out, results[scheduled].data(), 0, ggml_nbytes(out));
-            if (outputs.observer) {
-                observed[scheduled].resize(ggml_nelements(outputs.observer));
-                ggml_backend_tensor_get(outputs.observer, observed[scheduled].data(), 0, ggml_nbytes(outputs.observer));
+            // Replay the same allocation with different inputs to check graph-owned scratch lifetime.
+            for (int pass = 0; pass < 3; ++pass) {
+                std::minstd_rand rng(1 + pass);
+                set_inputs(ctx_inputs.get(), rng);
+                set_inputs(ctx_weights.get(), rng);
+                if (outputs.preallocated) {
+                    std::vector<float> sentinel(ggml_nelements(outputs.preallocated), -7.0f);
+                    ggml_backend_tensor_set(outputs.preallocated, sentinel.data(), 0, ggml_nbytes(outputs.preallocated));
+                }
+                const ggml_status status = scheduled ? ggml_backend_sched_graph_compute(sched.get(), graph) :
+                                                      ggml_backend_graph_compute(backend, graph);
+                if (status != GGML_STATUS_SUCCESS) {
+                    return report(test_status_t::FAIL, scheduled ? "scheduled execution failed" : "direct execution failed");
+                }
+                const size_t offset = results[scheduled].size();
+                results[scheduled].resize(offset + ggml_nelements(out));
+                ggml_backend_tensor_get(out, results[scheduled].data() + offset, 0, ggml_nbytes(out));
+                if (outputs.observer) {
+                    const size_t offset = observed[scheduled].size();
+                    observed[scheduled].resize(offset + ggml_nelements(outputs.observer));
+                    ggml_backend_tensor_get(outputs.observer, observed[scheduled].data() + offset, 0,
+                                            ggml_nbytes(outputs.observer));
+                }
             }
         }
 
@@ -12327,6 +12378,25 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_sched_prequant::edge_case::rms_square));
     test_cases.emplace_back(new test_sched_prequant(GGML_TYPE_Q4_K, 65, false, true, false, 512,
         test_sched_prequant::edge_case::swiglu_view));
+
+    for (bool routed : {false, true}) {
+        for (int n_tokens : {1, 4}) {
+            test_cases.emplace_back(new test_sched_prequant(GGML_TYPE_Q4_K, n_tokens, routed, false, false, 512,
+                test_sched_prequant::edge_case::shared));
+        }
+        test_cases.emplace_back(new test_sched_prequant(GGML_TYPE_Q4_K, 1, routed, false, false, 512,
+            test_sched_prequant::edge_case::shared_delayed));
+    }
+    test_cases.emplace_back(new test_sched_prequant(GGML_TYPE_Q4_K, 1, true, false, true, 512,
+        test_sched_prequant::edge_case::shared));
+    test_cases.emplace_back(new test_sched_prequant(GGML_TYPE_Q4_K, 1, false, false, false, 512,
+        test_sched_prequant::edge_case::shared_f32));
+    test_cases.emplace_back(new test_sched_prequant(GGML_TYPE_Q4_K, 1, false, false, false, 512,
+        test_sched_prequant::edge_case::shared_write));
+    for (int n_tokens : {1, 4}) {
+        test_cases.emplace_back(new test_sched_prequant(GGML_TYPE_Q4_K, n_tokens, true, false, false, 512,
+            test_sched_prequant::edge_case::shared_reshape));
+    }
 
     // unary ops
     test_cases.emplace_back(new test_unary_softplus_neg());
