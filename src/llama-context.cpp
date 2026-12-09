@@ -160,6 +160,17 @@ static const llm_fused_op_probe llm_fused_op_top_k_mask_probe = {
     /*.n_tokens_per_seq =*/ 1,
 };
 
+// backends with the fitted-step q4_0 KV writer: the CPU and the CUDA one (HIP and MUSA build the same code)
+static bool llama_backend_has_q4_ls_writer(ggml_backend_dev_t dev) {
+    if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+        return true;
+    }
+
+    const char * name = ggml_backend_dev_name(dev);
+
+    return strncmp(name, "CUDA", 4) == 0 || strncmp(name, "ROCm", 4) == 0 || strncmp(name, "MUSA", 4) == 0;
+}
+
 llama_context::llama_context(
         const llama_model & model,
               llama_context_params params) :
@@ -347,6 +358,21 @@ llama_context::llama_context(
     cparams.kv_unified     = params.kv_unified;
     cparams.kv_quantized   = ggml_is_quantized(params.type_k) || ggml_is_quantized(params.type_v);
 
+    if (params.kv_q4_ls && params.type_k != GGML_TYPE_Q4_0 && params.type_v != GGML_TYPE_Q4_0) {
+        LLAMA_LOG_WARN("%s: the q4_0 KV writer is enabled, but neither cache is q4_0\n", __func__);
+    }
+
+    if (params.kv_q4_ls && (params.type_k == GGML_TYPE_Q4_0 || params.type_v == GGML_TYPE_Q4_0)) {
+        for (uint32_t il = 0; il < model.hparams.n_layer(); ++il) {
+            const ggml_backend_dev_t dev = model.dev_layer(il);
+            if (dev && !llama_backend_has_q4_ls_writer(dev)) {
+                LLAMA_LOG_WARN("%s: the fitted q4_0 KV writer is not available on %s, its cache rows use the stock writer\n",
+                        __func__, ggml_backend_dev_name(dev));
+                break;
+            }
+        }
+    }
+
     // the Hy4 flash pools gather their members from a single KV stream
     if (model.arch == LLM_ARCH_HY_V4_FLASH && !cparams.kv_unified && cparams.n_seq_max > 1) {
         LLAMA_LOG_WARN("%s: %s needs a unified KV cache, the sequences share n_ctx\n", __func__, llm_arch_name(model.arch));
@@ -520,6 +546,7 @@ llama_context::llama_context(
         llama_memory_params params_mem = {
             /*.type_k    =*/ params.type_k,
             /*.type_v    =*/ params.type_v,
+            /*.kv_q4_ls  =*/ params.kv_q4_ls,
             /*.swa_full  =*/ params.swa_full,
             /*.ctx_type  =*/ cparams.ctx_type,
             /*.mem_other =*/ llama_get_memory(cparams.ctx_other),
@@ -4496,6 +4523,7 @@ llama_context_params llama_context_default_params() {
         /*.op_offload                  =*/ true,
         /*.swa_full                    =*/ true,
         /*.kv_unified                  =*/ false,
+        /*.kv_q4_ls                    =*/ false,
         /*.sampler                     =*/ nullptr,
         /*.n_sampler                   =*/ 0,
         /*.ctx_other                   =*/ nullptr,
