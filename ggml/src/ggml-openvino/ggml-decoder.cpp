@@ -1453,7 +1453,8 @@ std::pair<ModelParams, ComputeParams> GgmlOvDecoder::compute_llm_params(ggml_cgr
         }
 
         // equal extents: tell the two masks apart by the layers that read them, the larger group gets the swa role
-        // (gemma-4: 4 of 5 layers). Groups of equal size can not be told apart, so leave the layers unclassified.
+        // (gemma-4: 4 of 5 layers). Groups of equal size (gpt-oss alternates the two) can not be told apart, so the
+        // group of the first layer takes the role. Leaving them unclassified would give both masks one parameter.
         // Two masks do not imply swa (deepseek sparse attention builds two full masks), but the role does not need
         // them to: it gives each group its own mask, KV write indices and attention size, which is right either way.
         // The only use of the window itself, the stateful mask rebuild, reads it back from the mask, and on a full
@@ -1467,10 +1468,11 @@ std::pair<ModelParams, ComputeParams> GgmlOvDecoder::compute_llm_params(ggml_cgr
             for (const auto & [layer, mask] : layer_mask) {
                 mask_layers[mask].push_back(layer);
             }
-            if (mask_layers.size() == 2 &&
-                mask_layers.begin()->second.size() != std::next(mask_layers.begin())->second.size()) {
+            if (mask_layers.size() == 2) {
                 auto swa = mask_layers.begin();
-                if (std::next(swa)->second.size() > swa->second.size()) {
+                const auto & first = swa->second;
+                const auto & second = std::next(swa)->second;
+                if (second.size() > first.size() || (second.size() == first.size() && second.front() < first.front())) {
                     swa = std::next(swa);
                 }
                 model_params.swa_layers = swa->second;
