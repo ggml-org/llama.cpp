@@ -2096,11 +2096,34 @@ static bool ggml_vk_fa_scalar_uses_mmq(const vk_device& device, ggml_type k_type
 #endif
 }
 
-// AMD proprietary drivers before 2.0.416 (Adrenalin 26.10.1) run the large coopmat matmul tile much slower than the medium one.
-static bool ggml_vk_amd_large_tile_supported(const vk_device& device) {
+static bool ggml_vk_amd_large_tile_supported(const vk_device& device, ggml_type type = GGML_TYPE_COUNT) {
+    if (device->architecture == AMD_GCN) {
+        if (device->driver_id != vk::DriverId::eMesaRadv) {
+            return false;
+        }
+        // Select types by net prefill gain on RADV/Vega 20.
+        switch (type) {
+            case GGML_TYPE_COUNT: // Shader setup has no source type.
+            case GGML_TYPE_IQ1_S:
+            case GGML_TYPE_IQ1_M:
+            case GGML_TYPE_IQ2_XXS:
+            case GGML_TYPE_IQ2_XS:
+            case GGML_TYPE_IQ3_XXS:
+            case GGML_TYPE_IQ3_S:
+            case GGML_TYPE_Q5_K:
+            case GGML_TYPE_Q6_K:
+                return true;
+            default:
+                return false;
+        }
+    }
+    if (!device->coopmat_support) {
+        return false;
+    }
     if (device->driver_id != vk::DriverId::eAmdProprietary) {
         return true;
     }
+    // AMD proprietary drivers before 2.0.416 (Adrenalin 26.10.1) run the large coopmat matmul tile much slower than the medium one.
     // AMD encodes driverVersion as major [31:22], build [21:0], not VK_MAKE_API_VERSION.
     const uint32_t major = device->properties.driverVersion >> 22;
     const uint32_t build = device->properties.driverVersion & 0x3fffff;
@@ -2319,10 +2342,16 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         s_warptile_mmqid_int_k = { mul_mat_subgroup_size_32, 32,  32, 32, mul_mat_s_warptile_wm_16, 32, 1, 2, 1, 1, mul_mat_subgroup_size_16 };
 
         // chip specific tuning
-        if ((device->architecture == AMD_GCN) && (device->driver_id != vk::DriverId::eAmdProprietary)) {
-            m_warptile_mmq = m_warptile_mmq_int = { 256, 64, 64, 32, 16, 16, 2, 2, 2, 1, 16 };
-            m_warptile_mmqid = m_warptile_mmqid_int = { 256, 64, 64, 32, 16, 16, 2, 2, 2, 1, 16 };
-        } else if (device->vendor_id == VK_VENDOR_ID_AMD && device->coopmat_support && ggml_vk_amd_large_tile_supported(device)) {
+        if (device->architecture == AMD_GCN) {
+            if (device->driver_id != vk::DriverId::eAmdProprietary) {
+                m_warptile_mmq = m_warptile_mmq_int = { 256, 64, 64, 32, 16, 16, 2, 2, 2, 1, 16 };
+                m_warptile_mmqid = m_warptile_mmqid_int = { 256, 64, 64, 32, 16, 16, 2, 2, 2, 1, 16 };
+            }
+            if (ggml_vk_amd_large_tile_supported(device)) {
+                l_warptile_mmq = { 256, 128, 128, 32, 64, 64, 2, 4, 4, 1, 64 };
+                l_warptile_mmq_int = l_warptile_mmq_int_k = { 256, 128, 128, 32, 64, 64, 2, 4, 4, 1, 64 };
+            }
+        } else if (device->vendor_id == VK_VENDOR_ID_AMD && ggml_vk_amd_large_tile_supported(device)) {
             // This is intentionally using tx_m values, slight performance increase
             l_warptile = { 256, 128, 128, 16, mm_warp_8, 64, 2, tm_m, tn_m, tk_m, mm_warp_8 };
             l_warptile_mmq = l_warptile_mmq_int = { 256, 128, 128, 32, mm_warp_8, 64, 2, tm_m, tn_m, tk_m, mm_warp_8 };
@@ -5816,7 +5845,7 @@ vk_device ggml_vk_get_device(size_t idx) {
             switch (device->vendor_id) {
 #ifndef GGML_VULKAN_RUN_TESTS
             case VK_VENDOR_ID_AMD:
-                device->mul_mat_l[i]    = device->coopmat_support && ggml_vk_amd_large_tile_supported(device);
+                device->mul_mat_l[i]    = ggml_vk_amd_large_tile_supported(device, (ggml_type) i);
                 device->mul_mat_m[i]    = true;
                 device->mul_mat_s[i]    = true;
                 device->mul_mat_id_l[i] = false;
