@@ -2122,6 +2122,13 @@ static void build_static_model(const static_build_args & a,
                         (ggml_time_us() - import_start_time) / 1000.0);
             }
         } catch (const std::exception & e) {
+            // out of memory says nothing about the entry, keep it
+            const std::string what = e.what();
+            if (what.find("OUT_OF_HOST_MEMORY") != std::string::npos ||
+                what.find("OUT_OF_DEVICE_MEMORY") != std::string::npos) {
+                throw std::runtime_error("weightless-bank cache import ran out of memory for " + std::string(tag) +
+                                         ", entry kept: " + what);
+            }
             std::remove(blob_path.c_str());
             std::remove(manifest_path.c_str());
             throw std::runtime_error("weightless-bank cache import failed for " + std::string(tag) +
@@ -2393,20 +2400,38 @@ static void static_select_weights(const static_graph_args & a, decoder_runtime_c
     e.weights_bank = bank;
 }
 
-// A cached blob is usable if its manifest matches the graph and, for a weightless blob, its weights file is complete
-// and not newer than the blob (a rewritten file invalidates the blobs exported against the former one).
-static bool static_blob_usable(const static_graph_args & a, const decoder_runtime_ctx & e, uint64_t fp) {
+// Why a cached blob cannot be imported, empty if it can: its manifest must match the graph and, for a weightless blob,
+// its weights file must be complete and not newer than the blob (a rewritten file invalidates the blobs exported
+// against the former one).
+static std::string static_blob_unusable_reason(const static_graph_args & a,
+                                               const decoder_runtime_ctx & e,
+                                               uint64_t fp) {
+    if (a.model_cache_dir.empty() || fp == 0) {
+        return "no model cache directory";
+    }
+    const std::string blob_path = ggml_openvino_model_cache_blob_path(a.model_cache_dir, fp);
+    if (!std::ifstream(blob_path, std::ios::binary).is_open()) {
+        return "no blob " + blob_path;
+    }
     if (!static_blob_valid(a.model_cache_dir, fp, a.cgraph)) {
-        return false;
+        return "manifest does not match the graph: " + ggml_openvino_model_cache_manifest_path(a.model_cache_dir, fp);
     }
     if (!a.weightless_bank) {
-        return true;
+        return "";
+    }
+    if (!ggml_openvino_model_cache_weights_valid(e.weights_path)) {
+        return "weights file missing or of the wrong size: " + e.weights_path;
     }
     std::error_code ec1, ec2;
-    const auto blob_time = std::filesystem::last_write_time(
-        std::filesystem::u8path(ggml_openvino_model_cache_blob_path(a.model_cache_dir, fp)), ec1);
+    const auto blob_time = std::filesystem::last_write_time(std::filesystem::u8path(blob_path), ec1);
     const auto weights_time = std::filesystem::last_write_time(std::filesystem::u8path(e.weights_path), ec2);
-    return !ec1 && !ec2 && blob_time >= weights_time && ggml_openvino_model_cache_weights_valid(e.weights_path);
+    if (ec1 || ec2) {
+        return "cannot read the time of " + std::string(ec1 ? blob_path : e.weights_path);
+    }
+    if (blob_time < weights_time) {
+        return "blob older than the weights file " + e.weights_path;
+    }
+    return "";
 }
 
 static static_build_args static_build_args_of(const static_graph_args & a,
@@ -2529,12 +2554,13 @@ static void static_load_variants(const static_graph_args & a,
             continue;
         }
         const uint64_t fp = a.model_cache_dir.empty() ? 0 : static_variant_fp(a, e, k);
-        const bool import = a.weightless_bank && static_blob_usable(a, e, fp);
+        const std::string unusable = a.weightless_bank ? static_blob_unusable_reason(a, e, fp) : "no weightless bank";
+        const bool import = unusable.empty();
         if (!import && a.self_contained_mmap) {
             throw std::runtime_error("GGML_OPENVINO_SELF_CONTAINED_MMAP: no usable cached " +
                                      std::string(k.prefill ? "prefill" : "decode") + " model of KV window " +
-                                     std::to_string(k.attention_size) + " in " + a.model_cache_dir +
-                                     "; run once with GGML_OPENVINO_SELF_CONTAINED_MMAP=0 to build the cache");
+                                     std::to_string(k.attention_size) + " in " + a.model_cache_dir + " (" + unusable +
+                                     "); run once with GGML_OPENVINO_SELF_CONTAINED_MMAP=0 to build the cache");
         }
         if (!import || keep(k)) {
             pending.push_back({k, fp, import, {}});
