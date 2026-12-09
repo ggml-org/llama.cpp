@@ -892,27 +892,37 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     ggml_tensor * top_k = ggml_top_k(ctx0, score, n_top_pool); // [n_top_pool, n_tokens], unordered
     cb(top_k, "indexer_top_k", il);
 
-    // one query on a file-backed layer: return the selected cells and a mask for the dead slots
+    // few queries on a file-backed layer: return the selected cells of each query and a block-diagonal mask
     if (gather_rows != nullptr) {
-        GGML_ASSERT(n_tokens == 1);
-
-        ggml_tensor * sel_idx = ggml_get_rows(ctx0, inp_kpool->pool_idxs, ggml_reshape_1d(ctx0, top_k, n_top_pool));
-        sel_idx = ggml_reshape_2d(ctx0, sel_idx, kpool*n_top_pool, 1);
-        sel_idx = ggml_concat(ctx0, sel_idx, inp_kpool->tail_idxs, 0); // [n_sel, 1]
-        GGML_ASSERT(sel_idx->ne[0] == inp_kpool->n_sel);
+        ggml_tensor * sel_idx = ggml_get_rows(ctx0, inp_kpool->pool_idxs, ggml_reshape_1d(ctx0, top_k, n_top_pool*n_tokens));
+        sel_idx = ggml_reshape_2d(ctx0, sel_idx, kpool*n_top_pool, n_tokens);
+        sel_idx = ggml_concat(ctx0, sel_idx, inp_kpool->tail_idxs, 0); // [n_sel, n_tokens]
+        const int64_t n_sel = sel_idx->ne[0];
+        GGML_ASSERT(n_sel == inp_kpool->n_sel);
 
         // as below: a picked pool is live when visible, a tail cell unless it is the n_kv sentinel
         const int64_t n_kv = inp_kpool->n_kv;
-        ggml_tensor * top_score = ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, score, 1, n_pool, 1), top_k);
+        ggml_tensor * top_score = ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, score, 1, n_pool, n_tokens), top_k);
         ggml_tensor * live_pool = ggml_clamp(ctx0, ggml_scale_bias(ctx0, top_score, 1.0f, 1.0f), 0.0f, 1.0f);
-        live_pool = ggml_reshape_2d(ctx0, ggml_repeat_4d(ctx0, live_pool, kpool, n_top_pool, 1, 1), kpool*n_top_pool, 1);
+        live_pool = ggml_reshape_2d(ctx0, ggml_repeat_4d(ctx0, live_pool, kpool, n_top_pool, n_tokens, 1), kpool*n_top_pool, n_tokens);
         ggml_tensor * live_tail = ggml_cast(ctx0, inp_kpool->tail_idxs, GGML_TYPE_F32);
         live_tail = ggml_clamp(ctx0, ggml_scale_bias(ctx0, live_tail, -1.0f, (float) n_kv), 0.0f, 1.0f);
-        ggml_tensor * live = ggml_concat(ctx0, live_pool, live_tail, 0); // [n_sel, 1]
+        ggml_tensor * live = ggml_concat(ctx0, live_pool, live_tail, 0); // [n_sel, n_tokens]
 
         // dead slots read cell 0 and are masked out
         *gather_rows = ggml_cast(ctx0, ggml_mul(ctx0, ggml_cast(ctx0, sel_idx, GGML_TYPE_F32), live), GGML_TYPE_I32);
-        *gather_mask = ggml_cast(ctx0, ggml_log(ctx0, live), GGML_TYPE_F16);
+
+        // query q sees only its own block of rows: mask[j, b, q] = log(live[j, b]) if b == q, else -inf
+        ggml_tensor * mask = ggml_reshape_3d(ctx0, ggml_log(ctx0, live), n_sel, n_tokens, 1);
+        if (n_tokens > 1) {
+            ggml_tensor * pos  = ggml_arange(ctx0, 0.0f, (float) n_tokens, 1.0f);
+            ggml_tensor * pos_b = ggml_repeat_4d(ctx0, ggml_reshape_2d(ctx0, pos, n_tokens, 1), n_tokens, n_tokens, 1, 1);
+            ggml_tensor * pos_q = ggml_repeat_4d(ctx0, ggml_reshape_2d(ctx0, pos, 1, n_tokens), n_tokens, n_tokens, 1, 1);
+            ggml_tensor * off   = ggml_clamp(ctx0, ggml_abs(ctx0, ggml_sub(ctx0, pos_b, pos_q)), 0.0f, 1.0f); // 0 on the diagonal, 1 off it
+            ggml_tensor * diag  = ggml_log(ctx0, ggml_scale_bias(ctx0, off, -1.0f, 1.0f));                       // 0 on the diagonal, -inf off it
+            mask = ggml_add(ctx0, ggml_repeat_4d(ctx0, mask, n_sel, n_tokens, n_tokens, 1), ggml_reshape_3d(ctx0, diag, 1, n_tokens, n_tokens));
+        }
+        *gather_mask = ggml_cast(ctx0, ggml_reshape_2d(ctx0, mask, n_sel*n_tokens, n_tokens), GGML_TYPE_F16);
 
         return nullptr;
     }
@@ -1054,14 +1064,15 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
             const size_t row = ggml_row_size(t->type, t->ne[0]*t->ne[1]);
             GGML_ASSERT(row % sizeof(float) == 0 && t->nb[2] == row);
             ggml_tensor * t2d = ggml_view_2d(ctx0, t, t->ne[0]*t->ne[1], t->ne[2], row, 0);
-            ggml_tensor * g = ggml_get_rows(ctx0, view_as(t2d, GGML_TYPE_F32, row/sizeof(float), t->ne[2], 0), gather_rows);
+            const int64_t n_rows = ggml_nelements(gather_rows);
+            ggml_tensor * g = ggml_get_rows(ctx0, view_as(t2d, GGML_TYPE_F32, row/sizeof(float), t->ne[2], 0), ggml_reshape_1d(ctx0, gather_rows, n_rows));
             ggml_backend_sched_set_tensor_backend(sched, g, backend_cpu);
-            g = view_as(g, t->type, t->ne[0]*t->ne[1], gather_rows->ne[0], 0);
-            return ggml_reshape_4d(ctx0, g, t->ne[0], t->ne[1], gather_rows->ne[0], 1);
+            g = view_as(g, t->type, t->ne[0]*t->ne[1], n_rows, 0);
+            return ggml_reshape_4d(ctx0, g, t->ne[0], t->ne[1], n_rows, 1);
         };
         ggml_tensor * kg = gather(k);
         ggml_tensor * vg = gather(v);
-        ggml_tensor * mask = ggml_reshape_4d(ctx0, gather_mask, gather_mask->ne[0], 1, 1, 1);
+        ggml_tensor * mask = ggml_reshape_4d(ctx0, gather_mask, gather_mask->ne[0], gather_mask->ne[1], 1, 1);
 
         ggml_tensor * cur = build_attn_mha(q, kg, vg, mask, nullptr, nullptr, nullptr, nullptr, nullptr, 0, kq_scale, il);
         cb(cur, "kqv_out", il);
@@ -1070,7 +1081,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
         }
         return cur;
     }
-    // with more queries the scheduler copies the K/V window, as the selection differs per query
+    // with many queries the scheduler copies the K/V window, as it has fewer rows than the selections
 
     // the selection replaces the kq_mask: split it into the streams of the K view
     const int64_t n_stream = k->ne[3];
@@ -1102,8 +1113,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
     // indexer reads the same block input as q/k/v; no cache or no ratio means dense
     const bool qsa = inp_kpool != nullptr && hparams.dsv4_compress_ratios[il] > 0;
 
-    // file-backed K/V and one query: gather the selected rows, do not mask the whole window
-    const bool gather = qsa && n_tokens == 1 && cparams.flash_attn && inp->mctx->layer_in_file(il);
+    // file-backed K/V: gather the selected rows if they are fewer than the K/V window, one stream only
+    const bool gather = qsa && cparams.flash_attn && inp->mctx->layer_in_file(il) &&
+        (cparams.kv_unified || ubatch.n_seqs_unq == 1) && (n_tokens == 1 || n_tokens*inp_kpool->n_sel < inp_kpool->n_kv);
     ggml_tensor * gather_rows = nullptr;
     ggml_tensor * gather_mask = nullptr;
 
