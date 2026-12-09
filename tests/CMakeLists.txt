@@ -281,6 +281,16 @@ if (NOT WIN32)
         ARGS ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/llama-cli ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/test-llama-archs
     )
     set_tests_properties(test-zaya1-load PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 900)
+
+    # limite (ggml-org#29433): the fixture comes from test-llama-archs -o, and unlike most backports a
+    # real published pack declares arch "limite" (mradermacher/limite-1b-violetto-GGUF), so the row can
+    # be pointed at one with LIMITE_MODELS. CPU-only, 3 s.
+    llama_test_cmd(
+        ${CMAKE_CURRENT_SOURCE_DIR}/test-limite-load.sh
+        NAME test-limite-load
+        ARGS ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/llama-cli ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/test-llama-archs
+    )
+    set_tests_properties(test-limite-load PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 900)
 endif()
 
 if (LLAMA_LLGUIDANCE)
