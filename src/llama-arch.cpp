@@ -177,6 +177,7 @@ static const std::map<llm_arch, const char *> LLM_ARCH_NAMES = {
     { LLM_ARCH_INKLING2,         "inkling2"         },
     { LLM_ARCH_INKLING2_LOOP,    "inkling2_loop"    },
     { LLM_ARCH_KIMI_K3,          "kimi-k3"          },
+    { LLM_ARCH_KIMI_K31,         "kimi-k31"         },
     { LLM_ARCH_RAON1_MINI,       "raon1"            },
     { LLM_ARCH_GLM5_NEXT,        "glm5-next"        },
     { LLM_ARCH_TALKIE,           "talkie"           },
@@ -1454,6 +1455,8 @@ bool llm_arch_is_hybrid(const llm_arch & arch) {
         case LLM_ARCH_KIMI_K3:
         case LLM_ARCH_RAON1_MINI:
         case LLM_ARCH_GLM5_NEXT:
+        case LLM_ARCH_KIMI_K31:
+
         case LLM_ARCH_QWEN35:
         case LLM_ARCH_ZAYA:
         case LLM_ARCH_QWEN35MOE:
@@ -1487,6 +1490,8 @@ bool llm_arch_supports_rs_rollback(const llm_arch & arch) {
         case LLM_ARCH_KIMI_K3:
         case LLM_ARCH_RAON1_MINI:
         case LLM_ARCH_QWEN35:
+        case LLM_ARCH_KIMI_K31:
+
         case LLM_ARCH_QWEN35MOE:
         case LLM_ARCH_CLOVER_MOE:
         case LLM_ARCH_QWEN4EXP:
@@ -1559,7 +1564,9 @@ bool llm_arch_supports_sm_tensor(const llm_arch & arch) {
         case LLM_ARCH_ZAYA:
         case LLM_ARCH_KIMI_LINEAR:
         case LLM_ARCH_RAON1_MINI:
-        case LLM_ARCH_QWEN4EXP:   // TODO: fix test-llama-archs
+        case LLM_ARCH_QWEN4EXP:
+        case LLM_ARCH_KIMI_K31:
+   // TODO: fix test-llama-archs
         case LLM_ARCH_INKLING2:
         case LLM_ARCH_INKLING2_LOOP:
             return false;
