@@ -480,12 +480,12 @@ struct ggml_backend_opencl_device_context {
 struct ggml_opencl_fa_kernels {
     // FA bin kernels
 #ifdef GGML_OPENCL_USE_ADRENO_KERNELS
-    cl_kernel kernel_flash_attn_f32_f16_bin;
+    cl_kernel kernel_flash_attn_f32_f16_bin = nullptr;
 
-    cl_kernel kernel_repack_q_for_wmm;
-    cl_kernel kernel_repack_k_for_wmm;
-    cl_kernel kernel_repack_v_for_wmm;
-    cl_kernel kernel_repack_mask_for_wmm;
+    cl_kernel kernel_repack_q_for_wmm    = nullptr;
+    cl_kernel kernel_repack_k_for_wmm    = nullptr;
+    cl_kernel kernel_repack_v_for_wmm    = nullptr;
+    cl_kernel kernel_repack_mask_for_wmm = nullptr;
 #endif
 
     // f16 Q / f16 KV
