@@ -1247,6 +1247,23 @@ bool stageable_size(const ov::Tensor & t) {
     return t.get_byte_size() > 0 && t.get_byte_size() <= k_io_staging_max_bytes;
 }
 
+// GGML_OPENVINO_GPU_HOST_GET_ROWS: the rows that the CPU backend looked up are an f32 input of row width x tokens,
+// often above the staging limit (18 MiB for the per-layer rows of gemma-4-E2B at 512 tokens). The GPU plugin copies a
+// plain host input into its own device buffer on every call (SyncInferRequest::prepare_input), and shares a USM host
+// tensor without a copy. Staged at any size, these rows take one memcpy instead.
+bool stageable_input(const std::shared_ptr<GgmlOvDecoder> & ggml_decoder,
+                     const std::string & name,
+                     const ov::Tensor & t) {
+    static const bool host_get_rows = ggml_openvino_gpu_host_get_rows_enabled();
+    if (host_get_rows && t.get_byte_size() > 0) {
+        const auto * src = ggml_decoder->get_input_ggml_tensor(name);
+        if (src != nullptr && src->op == GGML_OP_GET_ROWS) {
+            return true;
+        }
+    }
+    return stageable_size(t);
+}
+
 ov::Tensor & staging_for(const GgmlOvDecoder & decoder, GgmlOvDecoder::ov_port_binding & b, const ov::Tensor & like) {
     const size_t bytes = like.get_byte_size();
     if (!b.staging || b.staging_bytes < bytes || b.staging.get_element_type() != like.get_element_type()) {
@@ -1862,7 +1879,7 @@ enum ggml_status ov_graph_compute_dynamic(ggml_cgraph * cgraph, const std::share
             uint64_t id = ggml_decoder->take_last_kv_tensor_id();
             auto & binding = in_bindings[i];
             if (id == 0 && io_staging_enabled() && is_host_input(ggml_decoder, param_name) &&
-                stageable_size(input_tensor)) {
+                stageable_input(ggml_decoder, param_name, input_tensor)) {
                 auto & staging = staging_for(*ggml_decoder, binding, input_tensor);
                 std::memcpy(binding.staging_ptr, input_tensor.data(), input_tensor.get_byte_size());
                 input_tensor = staging;

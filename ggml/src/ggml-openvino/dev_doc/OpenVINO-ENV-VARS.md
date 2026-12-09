@@ -158,7 +158,7 @@ Notes:
 
 ## Memory optimization
 
-These variables lower the RAM peak. They do not change the output. Commands: [Lower memory use](COOKBOOK.md#lower-memory-use).
+These variables lower the RAM peak. They do not change the output, except `GGML_OPENVINO_GPU_HOST_GET_ROWS` (see the notes). Commands: [Lower memory use](COOKBOOK.md#lower-memory-use).
 
 | Variable | Device | Type | Default | Description |
 |---|---|---|---|---|
@@ -166,14 +166,15 @@ These variables lower the RAM peak. They do not change the output. Commands: [Lo
 | `GGML_OPENVINO_COMPILE_MEM_SPILL_DIR` | all | String | `/var/tmp`, Windows: the temp directory | Directory for the `GGML_OPENVINO_COMPILE_MEM_SPILL` files. Use real storage, not tmpfs. |
 | `GGML_OPENVINO_MEMORY_OPTIMIZE` | all | Boolean | unset | Set the defaults of the other memory variables (see the notes). An explicit value wins. |
 | `GGML_OPENVINO_REDUCE_COMPILE_MEM` | all | Boolean | `0`; `1` with `GGML_OPENVINO_MEMORY_OPTIMIZE=1` | Create fewer weight nodes during compilation. See the notes. |
+| `GGML_OPENVINO_GPU_HOST_GET_ROWS` | GPU | Boolean | `0`; `1` with `GGML_OPENVINO_MEMORY_OPTIMIZE=1` | `1` leaves the lookup of a weight table in host memory, such as the token embeddings, to the CPU backend. See the notes. |
 | `GGML_OPENVINO_RELEASE_WEIGHTS` | GPU | Boolean | `1` | Release the weight buffers in RAM once the GPU has its own copy. `0` keeps them. See the notes. |
 | `GGML_OPENVINO_LAZY_HOST_THRESHOLD_MB` | NPU | Integer | `2048` | With `GGML_OPENVINO_SELF_CONTAINED_MMAP=1`, or on Windows with the spill on, buffers of this size or larger do not use Level Zero host memory. See the notes. |
 
 Notes:
 
-- `GGML_OPENVINO_MEMORY_OPTIMIZE=1` sets `GGML_OPENVINO_REDUCE_COMPILE_MEM=1`, `GGML_OPENVINO_COMPILE_MEM_SPILL=0.1` (CPU and GPU) and `GGML_OPENVINO_RELEASE_WEIGHTS=1` (GPU).
+- `GGML_OPENVINO_MEMORY_OPTIMIZE=1` sets `GGML_OPENVINO_REDUCE_COMPILE_MEM=1`, `GGML_OPENVINO_COMPILE_MEM_SPILL=0.1` (CPU and GPU) and `GGML_OPENVINO_RELEASE_WEIGHTS=1` and `GGML_OPENVINO_GPU_HOST_GET_ROWS=1` (GPU).
 - `GGML_OPENVINO_MEMORY_OPTIMIZE=0` also sets `GGML_OPENVINO_RELEASE_WEIGHTS=0`, so on the GPU the weights stay in RAM.
-- `GGML_OPENVINO_REDUCE_COMPILE_MEM` unset: the value of `GGML_OPENVINO_MEMORY_OPTIMIZE`, else `0`.
+- `GGML_OPENVINO_REDUCE_COMPILE_MEM` and `GGML_OPENVINO_GPU_HOST_GET_ROWS` unset: the value of `GGML_OPENVINO_MEMORY_OPTIMIZE`, else `0`.
 - `GGML_OPENVINO_COMPILE_MEM_SPILL` backs the buffers with files, so the kernel can drop their pages. Values:
   - `0`: off.
   - `1`: on, but the kernel drops the pages only when RAM runs out. The RAM peak does not change while RAM is free.
@@ -189,6 +190,8 @@ Notes:
   - With `GGML_OPENVINO_NPU_KV_ON_DEMAND=1`: the KV cache buffer.
   - Buffers whose Level Zero allocation fails.
 - `GGML_OPENVINO_COMPILE_MEM_SPILL` and `GGML_OPENVINO_COMPILE_MEM_SPILL_DIR` are not part of the compiled model cache key. The backend ignores both in cache-only mode.
+- `GGML_OPENVINO_GPU_HOST_GET_ROWS`: llama.cpp keeps `token_embd.weight` in host memory: mapped from the model file, or read into a host buffer with `-lm none`, `-lm mlock` or `-lm dio`. By default its lookup runs in the OpenVINO graph, so the whole table is converted to INT8 and copied to the GPU. With `1` the CPU backend reads the rows from host memory, as other GPU backends do (Qwen2.5-7B Q4_K_M: RAM peak 7.4 -> 6.4 GiB, same decode speed). The output can differ slightly, as the rows are no longer requantized to INT8. Models that share this table with the output layer still copy it to the GPU for the output.
+  - The OpenVINO graph then reads the looked-up rows as an f32 input of row width x tokens, for example 18 MiB for the per-layer rows of gemma-4-E2B at 512 tokens. The backend copies host inputs of up to 4 MiB into its own USM host tensors, which the GPU plugin uses without a copy. A larger plain host input gets a device buffer in the GPU plugin, which copies the input into it on every call (`SyncInferRequest::prepare_input`). With the default limit, this copy made prefill of gemma-3n-E2B about 25% slower (llama-bench pp2048, 1063 -> 770 t/s). The backend therefore stages the looked-up rows at any size: one memcpy into a USM host tensor per call, and the prefill speed is that of the default (1052 t/s).
 - `GGML_OPENVINO_RELEASE_WEIGHTS` (Linux and Windows): the compiled model keeps its own copy of the weights. Before a new compile or a host read, the backend writes the released weights again from the model file. It is off when the model file is not memory-mapped (`-lm none`, `-lm mlock` or `-lm dio`) and in cache-only mode.
 - `GGML_OPENVINO_RELEASE_WEIGHTS` drops each weight as soon as the GPU plugin has uploaded it, so the RAM peak of the first compile is lower too. This needs OpenVINO 2026.5 (2026.5.0 or 2026.5.1), on Linux or Windows, checked when the backend is built. With other versions, the weights are released after compilation.
 - `GGML_OPENVINO_LAZY_HOST_THRESHOLD_MB` has two roles. With `GGML_OPENVINO_SELF_CONTAINED_MMAP=1`, buffers of this size or larger use demand-zero memory, or the `GGML_OPENVINO_COMPILE_MEM_SPILL` files when the spill is on. On Windows NPU with the spill on, buffers of this size or larger use the spill files. Both roles apply to any buffer of that size, also the KV cache and compute buffers: the backend does not know what a buffer holds when it allocates it. To keep a large KV cache in Level Zero host memory, set `GGML_OPENVINO_LAZY_HOST_THRESHOLD_MB` above the KV cache size.

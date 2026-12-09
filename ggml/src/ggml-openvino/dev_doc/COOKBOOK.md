@@ -881,7 +881,9 @@ All at once:
 ```bash
 # GGML_OPENVINO_MEMORY_OPTIMIZE=1 sets GGML_OPENVINO_REDUCE_COMPILE_MEM=1,
 # GGML_OPENVINO_COMPILE_MEM_SPILL=0.1 and, on GPU,
-# GGML_OPENVINO_RELEASE_WEIGHTS=1 (already the default).
+# GGML_OPENVINO_RELEASE_WEIGHTS=1 (already the default) and
+# GGML_OPENVINO_GPU_HOST_GET_ROWS=1 (token embedding lookup on the CPU;
+# the output can differ slightly).
 # Each one set on its own wins.
 export GGML_OPENVINO_DEVICE=GPU   # or CPU
 export GGML_OPENVINO_MEMORY_OPTIMIZE=1

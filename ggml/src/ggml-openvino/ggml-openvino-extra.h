@@ -129,6 +129,7 @@ std::string ggml_openvino_config_overrides_in_use();
 // switch; the fine-grained env vars still override it when explicitly set.
 bool ggml_openvino_reduce_compile_mem_enabled();
 bool ggml_openvino_release_weights_enabled();
+bool ggml_openvino_gpu_host_get_rows_enabled();
 
 // Check if running on NPU
 bool ggml_openvino_is_npu();

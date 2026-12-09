@@ -2636,6 +2636,15 @@ static ggml_openvino_op_support is_op_supported_case(const ggml_tensor * op) {
         if (op->op == GGML_OP_GET_ROWS && is_offset_view_of_plain_leaf(op->src[0])) {
             return {false, "GET_ROWS from a view at an offset into a plain tensor is not supported"};
         }
+        static const bool host_get_rows = ggml_openvino_gpu_host_get_rows_enabled();
+        // without this, the whole table (token_embd in the mmapped GGUF) is converted to INT8 and uploaded to the GPU;
+        // with -lm none, mlock or dio the table is in the OpenVINO host buffer type: exclude only device buffers
+        if (host_get_rows && op->op == GGML_OP_GET_ROWS && op->src[0]->buffer &&
+            !ggml_backend_buft_is_openvino(op->src[0]->buffer->buft) &&
+            ggml_backend_buffer_is_host(op->src[0]->buffer) &&
+            op->src[0]->buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
+            return {false, "GET_ROWS from a weight in host memory runs on the CPU (GGML_OPENVINO_GPU_HOST_GET_ROWS)"};
+        }
         if (op->ne[3] != 1 && !GgmlOvDecoder::is_get_rows_batched_4d(op) &&
             !GgmlOvDecoder::is_conv_state_snapshot_writeback(op)) {
             return {false, "GET_ROWS/SET_ROWS with ne[3] != 1 (ne[3]=" + std::to_string(op->ne[3]) + ") is not supported"};

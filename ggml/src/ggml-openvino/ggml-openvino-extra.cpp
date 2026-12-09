@@ -186,6 +186,7 @@ constexpr env_var env_vars[] = {
     {"GGML_OPENVINO_MEMORY_OPTIMIZE", env_type::BOOL},
     {"GGML_OPENVINO_RELEASE_WEIGHTS", env_type::BOOL},
     {"GGML_OPENVINO_REDUCE_COMPILE_MEM", env_type::BOOL},
+    {"GGML_OPENVINO_GPU_HOST_GET_ROWS", env_type::BOOL},
     {"GGML_OPENVINO_LOG_UNSUPPORTED_OPS", env_type::BOOL},
     {"GGML_OPENVINO_LOG_SUPPORTS_OP", env_type::INT},
     {"GGML_OPENVINO_DIAG_GRAPH_IO", env_type::BOOL},
@@ -725,6 +726,12 @@ bool ggml_openvino_release_weights_enabled() {
     return ggml_openvino_is_gpu() &&
            ggml_openvino_getenv_int("GGML_OPENVINO_RELEASE_WEIGHTS",
                                     ggml_openvino_getenv_int("GGML_OPENVINO_MEMORY_OPTIMIZE", 1)) != 0;
+}
+
+bool ggml_openvino_gpu_host_get_rows_enabled() {
+    return ggml_openvino_is_gpu() &&
+           ggml_openvino_getenv_int("GGML_OPENVINO_GPU_HOST_GET_ROWS",
+                                    ggml_openvino_getenv_int("GGML_OPENVINO_MEMORY_OPTIMIZE")) != 0;
 }
 
 // Check if running on NPU
