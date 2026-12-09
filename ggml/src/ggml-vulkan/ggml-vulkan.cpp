@@ -18800,6 +18800,11 @@ bool ggml_vk_khr_cooperative_matrix_support(const vk::PhysicalDeviceProperties& 
             return arch == vk_device_architecture::AMD_RDNA3 || arch == vk_device_architecture::AMD_RDNA4;
         }
         return true;
+    case VK_VENDOR_ID_INTEL:
+        // The Windows driver fails test-backend-ops with coopmat on Xe1 dGPUs (Alchemist), so keep it disabled there.
+        return !(driver_props.driverID == vk::DriverId::eIntelProprietaryWindows &&
+                 arch == vk_device_architecture::INTEL_XE1 &&
+                 props.deviceType == vk::PhysicalDeviceType::eDiscreteGpu);
     case VK_VENDOR_ID_QUALCOMM:
         // Only allow Adreno GPUs with hardware matrix cores (Gen 6+).
         return arch == vk_device_architecture::QUALCOMM_ADRENO;
