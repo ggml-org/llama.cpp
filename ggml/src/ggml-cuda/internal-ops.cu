@@ -212,8 +212,11 @@ static __device__ int32_t cache_victim(const cache_state & st, const int il, con
 
 // one block, the list updates are serial
 static __global__ void cache_assign(
-        const int32_t * GGML_CUDA_RESTRICT ids, int32_t * GGML_CUDA_RESTRICT dst, const cache_state st,
+        const int32_t * ids_ptr, int32_t * dst_ptr, const cache_state st,
         const int il, const int n_ids, const int n_tokens) {
+    const int32_t * GGML_CUDA_RESTRICT ids = ids_ptr;
+    int32_t       * GGML_CUDA_RESTRICT dst = dst_ptr;
+
     ggml_cuda_pdl_lc();
 
     extern __shared__ int32_t smem[];
@@ -403,7 +406,11 @@ static void ggml_cuda_internal_cache_assign(ggml_backend_cuda_context & ctx, ggm
 
 // few blocks: the source is read over the bus, more loads in flight do not make it faster
 static __global__ void cache_fill(
-        const int32_t * GGML_CUDA_RESTRICT fills, const char * GGML_CUDA_RESTRICT host, char * GGML_CUDA_RESTRICT dst, const int n, const int64_t row_size) {
+        const int32_t * fills_ptr, const char * host_ptr, char * dst_ptr, const int n, const int64_t row_size) {
+    const int32_t * GGML_CUDA_RESTRICT fills = fills_ptr;
+    const char    * GGML_CUDA_RESTRICT host  = host_ptr;
+    char          * GGML_CUDA_RESTRICT dst   = dst_ptr;
+
     ggml_cuda_pdl_lc();
     ggml_cuda_pdl_sync();
 
