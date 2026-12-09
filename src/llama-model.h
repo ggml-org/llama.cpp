@@ -442,6 +442,9 @@ struct llama_layer {
     struct ggml_tensor * ffn_resid_scale  = nullptr; // ergo: residual gate, merged into the post norm
     struct ggml_tensor * ffn_resid_beta   = nullptr;
 
+    // value residual mix
+    struct ggml_tensor * attn_vres_lambda = nullptr;
+
     // ff shared expert (shexp)
     struct ggml_tensor * ffn_gate_inp_shexp = nullptr;
     struct ggml_tensor * ffn_gate_shexp     = nullptr;
