@@ -467,6 +467,8 @@ void llm_graph_input_dsv41::set_input(const llama_ubatch * ubatch) {
                     if (inserted && p_min[seq_id] != INT32_MAX && output_pos[seq_id] != INT32_MAX) {
                         const int64_t p_end = (int64_t) output_pos[seq_id] - keep_window + 1;
                         if (p_min[seq_id] < p_end) {
+                            // Masking happens only on the current batch's pruned tokens, the tokens from earlier batch still remain visible.
+                            // Because of this, the final logits may differ in case of different batch sizes.
                             mctx->get_raw()->get_cells_in_pos_range(seq_id, p_min[seq_id], (llama_pos) p_end, (uint32_t) n_kv, it->second);
                         }
                     }
