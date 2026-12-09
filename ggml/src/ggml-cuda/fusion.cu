@@ -2635,6 +2635,20 @@ static int ggml_cuda_try_fuse_hc_weights(ggml_backend_cuda_context * cuda_ctx, g
         return 0;
     }
 
+    // if only HC_PRE uses the weights, it computes them
+    while (j < cgraph->n_nodes && ggml_cuda_is_view_or_noop(cgraph->nodes[j])) {
+        ++j;
+    }
+    if (j < cgraph->n_nodes && cgraph->nodes[j]->op == GGML_OP_DSV4_HC_PRE && ggml_node_has_n_uses(cgraph, idxs[3], 1)) {
+        ggml_tensor * pre   = cgraph->nodes[j];
+        const bool    gated = ggml_get_op_params_i32(pre, 1) != 0;
+        if (pre->src[1] == dst && pre->type == GGML_TYPE_F32 && !gated && (pre->flags & GGML_TENSOR_FLAG_COMPUTE) &&
+            !ggml_cuda_tensors_overlap(x, pre) && !ggml_cuda_tensors_overlap(scale_in, pre) && !ggml_cuda_tensors_overlap(base, pre)) {
+            ggml_cuda_op_dsv4_hc_pre(*cuda_ctx, pre, dst);
+            return j - i;
+        }
+    }
+
     const bool x_in_place = x->data == dst->data && x->nb[1] == dst->nb[1];
     if ((!x_in_place && ggml_cuda_tensors_overlap(x, dst)) || ggml_cuda_tensors_overlap(scale_in, dst) ||
         ggml_cuda_tensors_overlap(base, dst)) {
