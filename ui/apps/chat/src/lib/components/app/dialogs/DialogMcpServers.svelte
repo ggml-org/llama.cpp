@@ -38,7 +38,7 @@
 		</Dialog.Header>
 
 		<!-- the pages extensions contribute, the MCP servers among them -->
-		<Dialog.Body class="md:p-6">
+		<Dialog.Body>
 			<SettingsChatMcpServersTab />
 		</Dialog.Body>
 	</Dialog.Content>
