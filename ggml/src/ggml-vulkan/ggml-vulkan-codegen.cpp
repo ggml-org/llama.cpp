@@ -1547,11 +1547,14 @@ static bool ggml_vk_epilogue_node_ok(ggml_backend_vk_context * ctx, const ggml_c
                !(ggml_can_fuse_subgraph(cgraph, i, ggml_vk_topk_moe_norm_pattern(cgraph, i, TOPK_MOE_SQRT_SOFTPLUS_NORM_BIAS, true), { i + 5, i + 11 }) &&
                  ggml_check_edges(cgraph, i, topk_moe_sqrt_softplus_norm_bias_edges)) &&
                !(ggml_can_fuse_subgraph(cgraph, i, hc_post_gate_pattern, { i + 3 }) &&
-                 ggml_check_edges(cgraph, i, hc_post_gate_edges));
+                 ggml_check_edges(cgraph, i, hc_post_gate_edges)) &&
+               !(ggml_can_fuse_subgraph(cgraph, i, hc_post_sigmoid_gate_pattern, { i + 2 }) &&
+                 ggml_check_edges(cgraph, i, hc_post_sigmoid_gate_edges));
     }
     return !ggml_vk_can_fuse_topk_moe_sigmoid_norm_bias(ctx, cgraph, i) &&
            !ggml_vk_can_fuse_topk_moe_sqrt_softplus_norm_bias(ctx, cgraph, i) &&
-           !ggml_vk_can_fuse_hc_post_gate(cgraph, i);
+           !ggml_vk_can_fuse_hc_post_gate(cgraph, i) &&
+           !ggml_vk_can_fuse_hc_post_sigmoid_gate(cgraph, i);
 }
 
 // The limits that depend on the anchor and the device. The callers add the readiness rule and node range.

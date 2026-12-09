@@ -16038,7 +16038,11 @@ bool ggml_vk_can_fuse_hc_post_gate(const struct ggml_cgraph * cgraph, int node_i
            ggml_are_same_shape(scale_in->src[0], scale_out);
 }
 
-static bool ggml_vk_can_fuse_hc_post_sigmoid_gate(const struct ggml_cgraph * cgraph, int node_idx) {
+bool ggml_vk_can_fuse_hc_post_sigmoid_gate(const struct ggml_cgraph * cgraph, int node_idx) {
+    if (!ggml_can_fuse_subgraph(cgraph, node_idx, hc_post_sigmoid_gate_pattern, { node_idx + 2 }) ||
+        !ggml_check_edges(cgraph, node_idx, hc_post_sigmoid_gate_edges)) {
+        return false;
+    }
     const ggml_tensor * sigmoid   = cgraph->nodes[node_idx];
     const ggml_tensor * scale_out = cgraph->nodes[node_idx + 1];
 
@@ -17073,9 +17077,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 ctx->fused_hc_post_gate = true;
                 fusion_string = "HC_POST_GATE";
                 std::fill_n(op_srcs_fused_elementwise, ctx->num_additional_fused_ops + 1, false);
-            } else if (ggml_can_fuse_subgraph(cgraph, i, hc_post_sigmoid_gate_pattern, { i + 2 }) &&
-                       ggml_check_edges(cgraph, i, hc_post_sigmoid_gate_edges) &&
-                       ggml_vk_can_fuse_hc_post_sigmoid_gate(cgraph, i)) {
+            } else if (ggml_vk_can_fuse_hc_post_sigmoid_gate(cgraph, i)) {
                 ctx->num_additional_fused_ops = hc_post_sigmoid_gate_pattern.size() - 1;
                 ctx->fused_hc_post_gate = true;
                 fusion_string = "HC_POST_SIGMOID_GATE";
