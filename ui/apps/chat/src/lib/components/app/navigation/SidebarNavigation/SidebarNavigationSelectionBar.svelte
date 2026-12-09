@@ -159,7 +159,7 @@
 			tooltipSide={TooltipSide.TOP}
 		/>
 
-		<div aria-hidden="true" class="mx-1 h-4 w-px bg-border"></div>
+		<div aria-hidden="true" class="mx-1 h-4 w-px bg-divider"></div>
 
 		<ActionIcon
 			ariaLabel="Exit bulk selection mode"

@@ -500,7 +500,7 @@
 			{#if hasRowsAbove}
 				<div
 					aria-hidden="true"
-					class={['my-1 h-px', inDrawer ? 'bg-border/60' : '-mx-2 bg-border/20']}
+					class={['my-1 h-px', inDrawer ? 'bg-divider' : '-mx-2 bg-divider']}
 				></div>
 			{/if}
 

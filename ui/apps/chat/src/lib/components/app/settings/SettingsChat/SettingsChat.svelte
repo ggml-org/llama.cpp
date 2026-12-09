@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { DIALOG_DIVIDER_CLASS } from '@ggml-org/llama-ui/constants';
+	import { DIVIDER_CLASS } from '@ggml-org/llama-ui/constants';
 	import { Button } from '@ggml-org/llama-ui/ui/button';
 	import { ChevronRight, RefreshCw } from '@lucide/svelte';
 	import { SearchInput } from '#lib/components/app/index.ts';
@@ -314,7 +314,7 @@
 			     fades inside it, and the wrapper's padding and negative margin cancel out, so
 			     closed it takes no space -->
 			<div
-				class="h-full w-56 border-r {DIALOG_DIVIDER_CLASS} pr-4 transition-[opacity,visibility] duration-150 ease-out {showMenu
+				class="h-full w-56 border-r {DIVIDER_CLASS} pr-4 transition-[opacity,visibility] duration-150 ease-out {showMenu
 					? 'delay-150 opacity-100 duration-200'
 					: 'invisible opacity-0'}"
 			>
@@ -455,7 +455,7 @@
 
 				<!-- the switch that brings the rest of the settings goes last, at the very bottom, under
 				     a line so it does not read as part of the list -->
-				<div class="border-t border-border/30 pt-5">
+				<div class="border-t border-divider pt-5">
 					{@render essentials(SETTINGS_ADVANCED_SWITCH_FIELDS)}
 				</div>
 			{:else}
