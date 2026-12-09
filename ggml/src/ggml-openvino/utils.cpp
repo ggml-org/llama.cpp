@@ -26,6 +26,7 @@
 #include <iostream>
 #include <limits>
 #include <memory>
+#include <new>
 #include <openvino/core/any.hpp>
 #include <openvino/core/graph_util.hpp>
 #include <openvino/core/shape.hpp>
@@ -2122,12 +2123,16 @@ static void build_static_model(const static_build_args & a,
                         (ggml_time_us() - import_start_time) / 1000.0);
             }
         } catch (const std::exception & e) {
-            // out of memory says nothing about the entry, keep it
+            // out of memory says nothing about the entry, keep it. core.import_model() rethrows a plugin's
+            // std::bad_alloc as an ov::Exception with the same text, so match the text as well as the type.
             const std::string what = e.what();
-            if (what.find("OUT_OF_HOST_MEMORY") != std::string::npos ||
+            if (dynamic_cast<const std::bad_alloc *>(&e) != nullptr || what.find("bad_alloc") != std::string::npos ||
+                what.find("bad allocation") != std::string::npos ||
+                what.find("OUT_OF_HOST_MEMORY") != std::string::npos ||
                 what.find("OUT_OF_DEVICE_MEMORY") != std::string::npos) {
                 throw std::runtime_error("weightless-bank cache import ran out of memory for " + std::string(tag) +
-                                         ", entry kept: " + what);
+                                         "; kept " + blob_path +
+                                         ": free memory and rerun, or delete it to rebuild it: " + what);
             }
             std::remove(blob_path.c_str());
             std::remove(manifest_path.c_str());
