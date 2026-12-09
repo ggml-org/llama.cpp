@@ -15,3 +15,5 @@ ggml-common.h
 !ricursive/*
 !clover-moe/
 !clover-moe/*
+!xing4/
+!xing4/*
