@@ -246,6 +246,15 @@ if (NOT WIN32)
         ARGS ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/llama-cli
     )
     set_tests_properties(test-clover-moe-load PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 900)
+
+    # kimi_k31 (Kimi-K3.1): no downloadable checkpoint exists (2.8T params), so the fixture comes
+    # from test-llama-archs -o; CPU only, 77 on skip
+    llama_test_cmd(
+        ${CMAKE_CURRENT_SOURCE_DIR}/test-kimi-k31-load.sh
+        NAME test-kimi-k31-load
+        ARGS ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/llama-cli ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/test-llama-archs
+    )
+    set_tests_properties(test-kimi-k31-load PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 900)
 endif()
 
 if (LLAMA_LLGUIDANCE)
