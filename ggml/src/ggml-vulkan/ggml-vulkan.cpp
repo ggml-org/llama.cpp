@@ -3344,9 +3344,9 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         };
 #if defined(GGML_VULKAN_INTEGER_DOT_GLSLC_SUPPORT)
         // N-first improves the GCN prefill sweep for these types.
-        static constexpr std::array<ggml_type, 11> gcn_mmq_n_first_types = {
+        static constexpr std::array<ggml_type, 8> gcn_mmq_n_first_types = {
             GGML_TYPE_Q4_0, GGML_TYPE_Q4_1, GGML_TYPE_Q5_0, GGML_TYPE_Q5_1, GGML_TYPE_Q8_0, GGML_TYPE_IQ4_NL,
-            GGML_TYPE_Q3_K, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_IQ3_S,
+            GGML_TYPE_Q3_K, GGML_TYPE_Q4_K,
         };
         auto sg_create_mmq = [&](vk_matmul_pipeline_key key, const std::vector<vk_tile_config>& tc_base,
                                  const std::string& name, size_t len, const void* data, uint32_t pc_size, uint32_t pc,

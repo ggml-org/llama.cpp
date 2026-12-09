@@ -155,10 +155,12 @@ void main() {
     uint grid_hi, grid_lo;
     umulExtended(gl_NumWorkGroups.x, blocks_n, grid_hi, grid_lo);
     if (MMQ_N_FIRST && blocks_n > 1 && grid_hi == 0) {
-        // Keep tiles that read the same weights adjacent in the dispatch order.
-        const uint tile_idx = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
-        tile_mk = tile_idx / blocks_n;
-        ic = tile_idx % blocks_n;
+        // Bound the distance between uses of the same activation tile.
+        const uint stripe_start = (gl_WorkGroupID.y / 8u) * 8u;
+        const uint stripe_n = min(8u, blocks_n - stripe_start);
+        const uint tile_idx = (gl_WorkGroupID.y - stripe_start) * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+        tile_mk = tile_idx / stripe_n;
+        ic = stripe_start + tile_idx % stripe_n;
     }
 #endif
     const uint blocks_m = (p.M + BM - 1) / BM;
