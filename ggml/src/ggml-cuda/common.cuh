@@ -526,7 +526,7 @@ enum class warp_reduce_result {
 // Reduce width lanes spaced by stride, independently for each lane group.
 // For example, width = 4 and stride = 2 reduces lanes {0, 2, 4, 6} and {1, 3, 5, 7} separately.
 // FIRST and LAST only guarantee the result in the first or last lane of each group.
-template<typename T, int width, warp_reduce_result result = warp_reduce_result::ALL, int stride = 1>
+template<typename T, int width, warp_reduce_result result = warp_reduce_result::ALL, int stride = 1, bool allow_permlane = true>
 static __device__ __forceinline__ T warp_reduce_sum_impl(T x) {
     static_assert(width > 0 && (width & (width - 1)) == 0, "width must be a power of two");
     static_assert(stride > 0 && (stride & (stride - 1)) == 0, "stride must be a power of two");
@@ -584,7 +584,14 @@ static __device__ __forceinline__ T warp_reduce_sum_impl(T x) {
 #endif // defined(GCN) || defined(CDNA)
         }
         if constexpr (stride <= 16 && offset_first >= 16) {
-            x += ggml_hip_swizzle<GGML_HIP_SWIZZLE_SWAP16>(x);
+#if defined(RDNA) && __has_builtin(__builtin_amdgcn_permlanex16)
+            if constexpr (allow_permlane) {
+                x += ggml_hip_permlanex16(x);
+            } else
+#endif
+            {
+                x += ggml_hip_swizzle<GGML_HIP_SWIZZLE_SWAP16>(x);
+            }
         }
         return x;
     } else
@@ -608,9 +615,9 @@ static __device__ __forceinline__ int warp_reduce_sum(int x) {
     return warp_reduce_sum_impl<int, width, result, stride>(x);
 }
 
-template<int width = WARP_SIZE, warp_reduce_result result = warp_reduce_result::ALL, int stride = 1>
+template<int width = WARP_SIZE, warp_reduce_result result = warp_reduce_result::ALL, int stride = 1, bool allow_permlane = true>
 static __device__ __forceinline__ float warp_reduce_sum(float x) {
-    return warp_reduce_sum_impl<float, width, result, stride>(x);
+    return warp_reduce_sum_impl<float, width, result, stride, allow_permlane>(x);
 }
 
 template<int width = WARP_SIZE, warp_reduce_result result = warp_reduce_result::ALL, int stride = 1>

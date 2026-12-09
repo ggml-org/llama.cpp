@@ -368,6 +368,17 @@ static __device__ __forceinline__ T ggml_hip_swizzle(T x) {
     return value.t;
 }
 
+#if defined(RDNA) && __has_builtin(__builtin_amdgcn_permlanex16)
+template <typename T>
+static __device__ __forceinline__ T ggml_hip_permlanex16(T x) {
+    static_assert(sizeof(T) == 4, "Permlane requires 32-bit values");
+    union { T t; unsigned int i; } value;
+    value.t = x;
+    value.i = __builtin_amdgcn_permlanex16(value.i, value.i, 0x76543210u, 0xfedcba98u, false, true);
+    return value.t;
+}
+#endif
+
 template <typename T>
 static __device__ __forceinline__ T ggml_hip_swap_wave_halves(T x) {
     static_assert(sizeof(T) == 4, "Wave half swap requires 32-bit values");
