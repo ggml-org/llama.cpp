@@ -126,56 +126,6 @@ static server_role_type server_role_detect(const common_params & params, server_
     return has_model ? SERVER_ROLE_INSTANCE : SERVER_ROLE_ROUTER;
 }
 
-static bool server_is_loopback_only(const common_params & params) {
-    return std::all_of(params.hostnames.begin(), params.hostnames.end(), [](const std::string & h) {
-        return string_ends_with(h, ".sock") || h == "localhost" || h == "::1" || h == "[::1]" || string_starts_with(h, "127.");
-    });
-}
-
-// with no MCP servers given, run those of the user-level mcp.json (~/.config/llama), if it has any to run;
-// not in a router's child, whose MCP servers the router runs
-static void server_apply_user_mcp_config(common_params & params, server_role & role) {
-    if (role.is_managed_by_router() || !params.mcp_servers_config.empty() || !params.mcp_servers_json.empty()) {
-        return;
-    }
-
-    std::filesystem::path path;
-    try {
-        path = server_mcp_user_config_path();
-    } catch (const std::exception & e) {
-        SRV_DBG("cannot read the user-level MCP config, skipping: %s\n", e.what());
-        return;
-    }
-
-    std::error_code ec;
-    if (!std::filesystem::exists(path, ec)) {
-        return;
-    }
-
-    // a file of URL servers alone, as Llama Chat saves them, has nothing to run: it is only listed
-    // (see server_mcp_manager::start), and the server stays as open as without it
-    try {
-        if (!server_mcp_config_has_commands(path)) {
-            return;
-        }
-    } catch (const std::exception & e) {
-        SRV_WRN("not using %s: %s\n", path.string().c_str(), e.what());
-        return;
-    }
-
-    // a file found on disk must not stop a server that runs without one: skip it where tools need an API key
-    if (!server_is_loopback_only(params) && params.api_keys.empty() && !params.server_tools_allow_unauth) {
-        SRV_WRN("not using %s: MCP servers on a non-loopback address need --api-key or --allow-unauthenticated-tools\n", path.string().c_str());
-        return;
-    }
-
-    SRV_INF("using MCP servers config: %s\n", path.string().c_str());
-    params.mcp_servers_config = path.string();
-    if (!params.cors_origins_explicit) {
-        params.cors_origins = "localhost";
-    }
-}
-
 // adjust the params for the role; returns false on a configuration error
 static bool server_prepare_params(common_params & params, server_role_type role_type) {
     if (role_type != SERVER_ROLE_ROUTER) {
@@ -323,7 +273,7 @@ static bool server_setup_features(
 
     // tools can run shell commands: do not expose them to the network without auth
     const bool tools_enabled = !params.server_tools.empty() || !params.mcp_servers_config.empty() || !params.mcp_servers_json.empty() || params.ui_mcp_proxy;
-    const bool loopback_only = server_is_loopback_only(params);
+    const bool loopback_only = server_listens_on_loopback_only(params.hostnames);
     if (tools_enabled && !loopback_only && params.api_keys.empty() && !params.server_tools_allow_unauth) {
         SRV_ERR("%s", "security: server tools, MCP servers or MCP proxy are enabled on a non-loopback address without an API key\n");
         SRV_ERR("%s", "set --api-key, bind to 127.0.0.1, or pass --allow-unauthenticated-tools on a trusted network\n");
@@ -358,43 +308,10 @@ static bool server_setup_features(
         return false;
     }
 
-    // the MCP config's URL servers, which Llama Chat lists and saves; the file is written only behind
-    // the CSRF guard (CORS not "*") and where tools may run, so a page elsewhere can't add servers to it
-    const bool mcp_tools_may_run = loopback_only || !params.api_keys.empty() || params.server_tools_allow_unauth;
-    if (!mcp_tools_may_run && params.mcp_servers_config.empty()) {
-        // the user-level file was skipped (see server_apply_user_mcp_config), so it isn't listed either
-        mcp_mgr.url_servers.path.clear();
-    }
-    mcp_mgr.url_servers.writable = !mcp_mgr.url_servers.path.empty() && params.cors_origins != "*" && mcp_tools_may_run;
-    ctx_http.get("/mcp/servers", ex_wrapper([&mcp_mgr](const server_http_req &) {
-        auto res = std::make_unique<server_http_res>();
-        res->data = safe_json_to_str(mcp_mgr.url_servers.to_json());
-        return res;
-    }));
-    // an edit, refused where the file can't be written; a bad entry throws, ex_wrapper makes it a 400
-    auto mcp_servers_edit = [&mcp_mgr](const std::function<void(server_mcp_url_servers &)> & edit) {
-        auto res = std::make_unique<server_http_res>();
-        if (!mcp_mgr.url_servers.writable) {
-            res->status = 403;
-            res->data = safe_json_to_str({{"error", format_error_response("the MCP config can't be edited here", ERROR_TYPE_PERMISSION)}});
-            return res;
-        }
-        edit(mcp_mgr.url_servers);
-        res->data = safe_json_to_str(mcp_mgr.url_servers.to_json());
-        return res;
-    };
-    ctx_http.post("/mcp/servers", ex_wrapper([mcp_servers_edit](const server_http_req & req) {
-        const json body = json::parse(req.body);
-        return mcp_servers_edit([&body](server_mcp_url_servers & servers) {
-            servers.put(body.value("name", std::string()), body);
-        });
-    }));
-    ctx_http.del("/mcp/servers", ex_wrapper([mcp_servers_edit](const server_http_req & req) {
-        const std::string name = req.get_param("name");
-        return mcp_servers_edit([&name](server_mcp_url_servers & servers) {
-            servers.remove(name);
-        });
-    }));
+    // the MCP config's URL servers, which Llama Chat lists and saves
+    ctx_http.get ("/mcp/servers", ex_wrapper(mcp_mgr.url_servers.handle_get));
+    ctx_http.post("/mcp/servers", ex_wrapper(mcp_mgr.url_servers.handle_post));
+    ctx_http.del ("/mcp/servers", ex_wrapper(mcp_mgr.url_servers.handle_delete));
 
     if (!params.server_tools.empty() || !mcp_mgr.empty()) {
         try {
@@ -1003,7 +920,10 @@ static int server_run(common_params & params, int argc, char ** argv, server_rol
     // device enumeration for them and the CUDA primary context stays uncreated
     common_params_print_info(params, role_type == SERVER_ROLE_INSTANCE);
 
-    server_apply_user_mcp_config(params, role);
+    // a router's child doesn't run MCP servers: the router does
+    if (!role.is_managed_by_router()) {
+        server_mcp_apply_user_config(params);
+    }
 
     if (!server_prepare_params(params, role_type)) {
         return 1;

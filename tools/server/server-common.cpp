@@ -1401,6 +1401,32 @@ bool server_addr_is_public(const std::string & addr) {
         && b[0] != 0xff;                            // multicast
 }
 
+static bool ipv4_is_loopback(const std::string & s) {
+    unsigned a, b, c, d;
+    char tail;
+    return std::sscanf(s.c_str(), "%u.%u.%u.%u%c", &a, &b, &c, &d, &tail) == 4 && a == 127 && b < 256 && c < 256 && d < 256;
+}
+
+bool server_addr_is_loopback(const std::string & addr) {
+    static const std::string mapped = "::ffff:";
+    if (addr.compare(0, mapped.size(), mapped) == 0) {
+        return ipv4_is_loopback(addr.substr(mapped.size()));
+    }
+    return addr == "::1" || ipv4_is_loopback(addr);
+}
+
+bool server_listens_on_loopback_only(const std::vector<std::string> & hostnames) {
+    return std::all_of(hostnames.begin(), hostnames.end(), [](const std::string & h) {
+        if (string_ends_with(h, ".sock")) {
+            return true;
+        }
+        const bool bracketed = h.size() > 2 && h.front() == '[' && h.back() == ']';
+        std::vector<std::string> addrs;
+        httplib::hosted_at(bracketed ? h.substr(1, h.size() - 2) : h, addrs);
+        return !addrs.empty() && std::all_of(addrs.begin(), addrs.end(), server_addr_is_loopback);
+    });
+}
+
 std::string server_resolve_public_addr(const std::string & host, bool allow_private) {
     std::vector<std::string> addrs;
     httplib::hosted_at(host, addrs);
