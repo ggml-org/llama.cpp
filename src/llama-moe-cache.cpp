@@ -994,7 +994,7 @@ struct llama_moe_cache::impl {
     // views used by copy_experts
     ggml_context_ptr ctx_views;
 
-    impl(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share) :
+    impl(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share, enum llama_context_type ctx_type) :
             n_expert_used(model.hparams.n_expert_used_max()), layers(model.layers.size()), cpu_share(std::clamp(cpu_share, 0.0f, 1.0f)) {
         for (size_t i = 0; i < backends.size(); ++i) {
             const auto dev_type = ggml_backend_dev_type(ggml_backend_get_device(backends[i]));
@@ -1014,8 +1014,13 @@ struct llama_moe_cache::impl {
             throw std::runtime_error("MoE cache requires a MoE model");
         }
 
+        // only cache layers executed by this context type (matches llama-model.cpp KV cache filtering)
+        const bool has_mtp_layers = model.hparams.n_layer_nextn > 0 && model.hparams.n_layer() > 0 && model.hparams.router_layer < 0;
+        const size_t il_begin = (has_mtp_layers && ctx_type == LLAMA_CONTEXT_TYPE_MTP) ? model.hparams.n_layer() : 0;
+        const size_t il_end   = (has_mtp_layers && ctx_type != LLAMA_CONTEXT_TYPE_MTP) ? std::min<size_t>(model.hparams.n_layer(), model.layers.size()) : model.layers.size();
+
         // only cache layers that keep all of their experts in host memory, on the device the layer is assigned to
-        for (size_t il = 0; il < model.layers.size(); ++il) {
+        for (size_t il = il_begin; il < il_end; ++il) {
             std::vector<llama_moe_cache_scales> scales;
             auto experts = llama_moe_cache_layer_experts(model.layers[il], &model.w_scales, &scales);
             if (experts.empty() || !std::all_of(experts.begin(), experts.end(), llama_moe_cache_is_host_weight)) {
@@ -1655,8 +1660,8 @@ struct llama_moe_cache::impl {
     }
 };
 
-llama_moe_cache::llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share) :
-    pimpl(new impl(model, no_alloc, backends, bufts, size, cpu_share)) {
+llama_moe_cache::llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share, enum llama_context_type ctx_type) :
+    pimpl(new impl(model, no_alloc, backends, bufts, size, cpu_share, ctx_type)) {
 }
 
 llama_moe_cache::~llama_moe_cache() = default;
