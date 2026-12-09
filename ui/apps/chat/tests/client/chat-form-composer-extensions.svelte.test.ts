@@ -68,6 +68,7 @@ const pickerRows = () =>
 const commandNames = () => pickerRows().map((row) => row.querySelector('.font-mono')?.textContent);
 
 function seedPrompts() {
+	settingsStore.updateConfig(SETTINGS_KEYS.ENABLE_MCP, true);
 	settingsStore.updateConfig(SETTINGS_KEYS.MCP_SERVERS, JSON.stringify([SERVER]));
 	vi.spyOn(mcpStore, 'ensureInitialized').mockResolvedValue(true);
 	vi.spyOn(mcpStore, 'getAllPrompts').mockResolvedValue(PROMPTS);
