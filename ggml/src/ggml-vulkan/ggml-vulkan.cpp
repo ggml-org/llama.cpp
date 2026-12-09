@@ -164,7 +164,7 @@ static bool ggml_vk_lightning_indexer_shmem_support(const vk_device& device) {
     // FLOAT_TYPE is float16_t in the FLOAT16 variant and float otherwise
     const uint32_t float_type_size = device->fp16 ? sizeof(ggml_fp16_t) : sizeof(float);
 
-    const uint32_t k_tile  = BK * (head_size + 4) * float_type_size; // FLOAT_TYPEV4 k_tile[BK][HEAD_SIZE / 4 + 1]
+    const uint32_t k_tile  = BK * (head_size + 4) * float_type_size; // FLOAT_TYPEV4 k_tile[BK * K_STRIDE]
     const uint32_t q_tile  = BT * head_size * float_type_size;       // FLOAT_TYPEV4 q_tile[BT][HEAD_SIZE / 4]
     const uint32_t w_tile  = BT * sizeof(float);                     // float w_tile[BT]
     const uint32_t kvalues = 16 * float_type_size;                   // FLOAT_TYPE kvalues_iq4nl[16]
