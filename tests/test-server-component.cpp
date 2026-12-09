@@ -1068,6 +1068,79 @@ static void test_speech_convert(testing & t) {
     t.assert_true ("instructions",      !rejected("instructions", "whisper"));
 }
 
+static void test_anthropic_text_content(testing & t) {
+    auto convert = [](const char * role, const json & content) {
+        return server_chat_convert_anthropic_to_oai({
+            {"messages", json::array({{{"role", role}, {"content", content}}})}
+        }).at("messages");
+    };
+    const json cache_control = {{"type", "ephemeral"}, {"ttl", "1h"}};
+
+    t.test("single_text", [&](testing & t) {
+        for (const char * role : {"system", "user", "assistant"}) {
+            for (const char * text : {"# Environment\nKeep this prefix unchanged.", ""}) {
+                json block = {{"type", "text"}, {"text", text}};
+                const json expected = convert(role, text);
+                t.assert_equal("plain block", expected.dump(), convert(role, json::array({block})).dump());
+                block["cache_control"] = cache_control;
+                t.assert_equal("cached block", expected.dump(), convert(role, json::array({block})).dump());
+            }
+        }
+    });
+
+    t.test("system_parameter", [&](testing & t) {
+        json body = {{"system", "Environment"}, {"messages", json::array({{{"role", "user"}, {"content", "Hello"}}})}};
+        const json expected = server_chat_convert_anthropic_to_oai(body);
+        body["system"] = json::array({{{"type", "text"}, {"text", "Environment"}, {"cache_control", cache_control}}});
+        t.assert_equal("system block", expected.dump(), server_chat_convert_anthropic_to_oai(body).dump());
+    });
+
+    t.test("multipart_text", [&](testing & t) {
+        const json expected = json::array({
+            {{"type", "text"}, {"text", "First"}},
+            {{"type", "text"}, {"text", "Second"}}
+        });
+        json content = expected;
+        content[0]["cache_control"] = cache_control;
+        content[1]["cache_control"] = cache_control;
+        const json messages = convert("user", content);
+        t.assert_equal("parts preserved without metadata", expected.dump(), messages.at(0).at("content").dump());
+    });
+
+    t.test("image", [&](testing & t) {
+        const json image = {{"type", "image"}, {"source", {{"type", "url"}, {"url", "https://example.com/image.png"}}}};
+        const json expected_image = {{"type", "image_url"}, {"image_url", {{"url", "https://example.com/image.png"}}}};
+        const json text = {{"type", "text"}, {"text", "Describe this"}};
+        json cached_text = text;
+        cached_text["cache_control"] = cache_control;
+        const json messages = convert("user", json::array({cached_text, image}));
+        t.assert_equal("text and image preserved", json::array({text, expected_image}).dump(), messages.at(0).at("content").dump());
+        const json image_only = convert("user", json::array({image}));
+        t.assert_equal("single image stays an array", json::array({expected_image}).dump(), image_only.at(0).at("content").dump());
+    });
+
+    t.test("thinking_and_tool_use", [&](testing & t) {
+        const json messages = convert("assistant", json::array({
+            {{"type", "thinking"}, {"thinking", "Check the weather"}},
+            {{"type", "text"}, {"text", "Looking it up"}, {"cache_control", cache_control}},
+            {{"type", "tool_use"}, {"id", "call_1"}, {"name", "weather"}, {"input", {{"city", "Chicago"}}}}
+        }));
+        const json expected = json::array({{
+            {"role", "assistant"},
+            {"content", "Looking it up"},
+            {"reasoning_content", "Check the weather"},
+            {"tool_calls", json::array({{
+                {"id", "call_1"}, {"type", "function"},
+                {"function", {{"name", "weather"}, {"arguments", "{\"city\":\"Chicago\"}"}}}
+            }})}
+        }});
+        t.assert_equal("one assistant message", expected.size(), messages.size());
+        for (const char * field : {"role", "content", "reasoning_content", "tool_calls"}) {
+            t.assert_equal(field, expected.at(0).at(field).dump(), messages.at(0).at(field).dump());
+        }
+    });
+}
+
 static void test_pcm_f32_to_s16(testing & t) {
     auto sample = [](const std::string & bytes, size_t i) {
         int16_t v;
@@ -1213,26 +1286,27 @@ int main(int argc, char ** argv) {
         t.set_filter(argv[1]);
     }
 
-    t.test("server_tokens",               test_server_tokens);
-    t.test("utf8",                        test_utf8);
-    t.test("sse",                         test_sse);
-    t.test("json_helpers",                test_json_helpers);
-    t.test("lora_helpers",                test_lora_helpers);
-    t.test("server_prompt_reuse",         test_server_prompt_reuse);
-    t.test("server_pipe",                 test_server_pipe);
-    t.test("server_response_terminate",   test_server_response_terminate);
-    t.test("decision_escape",             test_decision_escape);
-    t.test("rerank_template",             test_rerank_template);
-    t.test("decision_class_scores",       test_decision_class_scores);
+    t.test("server_tokens", test_server_tokens);
+    t.test("utf8",          test_utf8);
+    t.test("sse",           test_sse);
+    t.test("json_helpers",  test_json_helpers);
+    t.test("lora_helpers",  test_lora_helpers);
+    t.test("server_prompt_reuse", test_server_prompt_reuse);
+    t.test("server_pipe",   test_server_pipe);
+    t.test("server_response_terminate", test_server_response_terminate);
+    t.test("decision_escape", test_decision_escape);
+    t.test("rerank_template", test_rerank_template);
+    t.test("decision_class_scores", test_decision_class_scores);
     t.test("decision_ocr_jev_validation", test_decision_ocr_jev_validation);
-    t.test("decision_media_fields",       test_decision_media_fields);
-    t.test("decision_depth",              test_decision_depth);
-    t.test("decision_media_order",        test_decision_media_order);
-    t.test("glob_match",                  test_glob_match);
-    t.test("dry_sequence_breakers",       test_dry_sequence_breakers);
-    t.test("stop_strings",                test_stop_strings);
-    t.test("speech_convert",              test_speech_convert);
-    t.test("pcm_f32_to_s16",              test_pcm_f32_to_s16);
+    t.test("decision_media_fields", test_decision_media_fields);
+    t.test("decision_depth",  test_decision_depth);
+    t.test("decision_media_order", test_decision_media_order);
+    t.test("glob_match",      test_glob_match);
+    t.test("dry_sequence_breakers", test_dry_sequence_breakers);
+    t.test("stop_strings",    test_stop_strings);
+    t.test("speech_convert",  test_speech_convert);
+    t.test("anthropic_text_content", test_anthropic_text_content);
+    t.test("pcm_f32_to_s16",  test_pcm_f32_to_s16);
     t.test("responses_tool_output_items", [](testing & t) { test_responses_tool_output_items(t, STOP_TYPE_EOS, 2); });
     t.test("responses_truncated_tool",    [](testing & t) { test_responses_tool_output_items(t, STOP_TYPE_TOKEN_LIMIT, 1); });
     t.test("responses_truncated_item_status", test_responses_truncated_item_status);

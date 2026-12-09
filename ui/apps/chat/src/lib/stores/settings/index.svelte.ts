@@ -16,7 +16,6 @@ import { deviceStore } from '#lib/stores/device.svelte.ts';
 import { serverStore } from '#lib/stores/llama-server.svelte.ts';
 import type { SettingsExportType } from '#lib/types/index.ts';
 import {
-	configToParameterRecord,
 	getConfigValue,
 	normalizeFloatingPoint,
 	parseMcpServerSettings,
@@ -66,15 +65,6 @@ class SettingsStore {
 
 	canSyncParameter(key: string): boolean {
 		return ParameterSyncService.canSyncParameter(key);
-	}
-
-	/**
-	 * Clear all user overrides (for debugging)
-	 */
-	clearAllUserOverrides(): void {
-		this.userOverrides.clear();
-		this.saveConfig();
-		console.log('Cleared all user overrides');
 	}
 
 	/**
@@ -141,36 +131,12 @@ class SettingsStore {
 	}
 
 	/**
-	 * Get the entire configuration object
-	 * @returns The complete configuration object
-	 */
-	getAllConfig(): SettingsConfigType {
-		return { ...this.config };
-	}
-
-	/**
 	 * Get a specific configuration value
 	 * @param key - The configuration key to get
 	 * @returns The configuration value
 	 */
 	getConfig<K extends keyof SettingsConfigType>(key: K): SettingsConfigType[K] {
 		return this.config[key];
-	}
-
-	/**
-	 * Get diff between current settings and server defaults
-	 */
-	getParameterDiff() {
-		const serverDefaults = this.getServerDefaults();
-
-		if (Object.keys(serverDefaults).length === 0) return {};
-
-		const configAsRecord = configToParameterRecord(
-			this.config,
-			ParameterSyncService.getSyncableParameterKeys()
-		);
-
-		return ParameterSyncService.createParameterDiff(configAsRecord, serverDefaults);
 	}
 
 	/**
@@ -234,15 +200,6 @@ class SettingsStore {
 		} catch (error) {
 			console.error('Failed to initialize settings store:', error);
 		}
-	}
-
-	/**
-	 * Reset all settings to defaults.
-	 */
-	resetAll() {
-		this.resetConfig();
-
-		this.resetTheme();
 	}
 
 	/**

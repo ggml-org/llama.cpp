@@ -12,12 +12,17 @@
  */
 
 import { REASONING_EFFORT_DEFAULT_LOCALSTORAGE_KEY } from '#lib/constants/index.ts';
-import { ReasoningEffort, ToolSource } from '#lib/enums/index.ts';
+import { MessageRole, ReasoningEffort, ToolPermissionMode, ToolSource } from '#lib/enums/index.ts';
 import { DatabaseService } from '#lib/services/database.service.ts';
 // direct imports between stores, not via the barrel, to avoid circular deps
-import { mcpStore } from '#lib/stores/mcp/index.svelte.ts';
+import { permissionsStore } from '#lib/stores/permissions.svelte.ts';
 import { toolsStore } from '#lib/stores/tools.svelte.ts';
-import type { DatabaseConversation, ToolEntry, ToolGroup } from '#lib/types/index.ts';
+import type {
+	DatabaseConversation,
+	DatabaseMessage,
+	ToolEntry,
+	ToolGroup
+} from '#lib/types/index.ts';
 
 /** Load reasoning effort default from localStorage, DEFAULT defers to the server */
 function loadReasoningEffortDefault(): ReasoningEffort {
@@ -46,6 +51,7 @@ function saveReasoningEffortDefault(effort: ReasoningEffort): void {
  */
 export interface ConversationsPreferencesHost {
 	activeConversation: DatabaseConversation | null;
+	activeMessages: DatabaseMessage[];
 	conversations: DatabaseConversation[];
 	applyConversationUpdate(id: string, updates: Partial<DatabaseConversation>): void;
 }
@@ -91,17 +97,50 @@ export class ConversationPreferences {
 	/** Global (non-conversation-specific) reasoning effort default */
 	pendingReasoningEffort = $state<ReasoningEffort>(loadReasoningEffortDefault());
 
+	/** Tool changes waiting for the user to accept a full re-prefill, applied in order. */
+	pendingToolChanges = $state<Array<() => Promise<void>>>([]);
+
+	// Tool Policy
+
+	// accepted for this conversation until its next message
+	private toolChangeAccepted: { conversationId: string; messageCount: number } | null = null;
+
 	private get _disabledToolCategories(): Set<ToolSource> {
 		return buildDisabledToolCategories(this.host.activeConversation);
 	}
-
-	// Tool Policy
 
 	// getters, not $derived fields: lazy evaluation keeps them off the class
 	// field initialization order (host is assigned by the constructor), and
 	// reads of the underlying $state stay tracked in reactive contexts
 	private get _disabledTools(): Set<string> {
 		return buildDisabledTools(this.host.activeConversation);
+	}
+
+	/** llama-server's own tools are served and on in a conversation, by default the active one. */
+	areServerToolsOn(conversation = this.host.activeConversation): boolean {
+		return (
+			toolsStore.serverTools.length > 0 &&
+			!buildDisabledToolCategories(conversation).has(ToolSource.SERVER)
+		);
+	}
+
+	cancelToolChanges(): void {
+		this.pendingToolChanges = [];
+	}
+
+	async confirmToolChanges(): Promise<void> {
+		const changes = this.pendingToolChanges;
+
+		this.pendingToolChanges = [];
+
+		if (this.host.activeConversation) {
+			this.toolChangeAccepted = {
+				conversationId: this.host.activeConversation.id,
+				messageCount: this.host.activeMessages.length
+			};
+		}
+
+		for (const apply of changes) await apply();
 	}
 
 	constructor(private host: ConversationsPreferencesHost) {}
@@ -156,52 +195,45 @@ export class ConversationPreferences {
 		return !this._disabledToolCategories.has(source);
 	}
 
-	/** Group checkbox state: the category flag, or the server key for MCP groups. */
+	/** Group checkbox state: the category flag, or the group key for a group with an id. */
 	isGroupChecked(group: ToolGroup): boolean {
-		return group.source === ToolSource.MCP && group.serverId
-			? this.isServerToolsEnabled(group.serverId)
+		return group.serverId
+			? this.isServerToolsEnabled(group.serverId, group.source)
 			: this.isCategoryEnabled(group.source);
 	}
 
-	/** Server-scoped MCP group state: one key disables all of that server's tools. */
-	isServerToolsEnabled(serverId: string): boolean {
-		return this.isToolEnabled(toolsStore.getMcpServerToolsKey(serverId));
+	/**
+	 * State of a tool group with an id: one key disables all of the group's
+	 * tools. The source defaults to MCP, whose groups are its servers.
+	 */
+	isServerToolsEnabled(serverId: string, source: ToolSource = ToolSource.MCP): boolean {
+		return this.isToolEnabled(toolsStore.getGroupKey(source, serverId));
 	}
 
-	/** Effective state: own key, MCP server group key, and category all on. */
+	/** Effective state: own key, group key, and category all on. */
 	isToolActive(entry: ToolEntry): boolean {
 		return toolsStore.isEntryEnabled(entry, this._disabledTools, this._disabledToolCategories);
 	}
 
-	/** Own-level state: the tool key itself, ignoring category and server group. */
+	/** Own-level state: the tool key itself, ignoring category and group. */
 	isToolEnabled(key: string): boolean {
 		return !this._disabledTools.has(key);
 	}
 
-	/** True when a parent level (category or MCP server group) disables this entry. */
+	/** True when a parent level (category or group) disables this entry. */
 	isToolParentDisabled(entry: ToolEntry): boolean {
 		if (!this.isCategoryEnabled(entry.source)) return true;
 
-		return (
-			entry.source === ToolSource.MCP &&
-			!!entry.serverId &&
-			!this.isServerToolsEnabled(entry.serverId)
-		);
+		return !!entry.serverId && !this.isServerToolsEnabled(entry.serverId, entry.source);
 	}
 
 	/**
-	 * MCP servers usable under the effective policy: globally enabled, url set,
-	 * MCP category on and the server-scoped key not disabled.
+	 * The permission mode in force in a conversation, the active one by default: the one picked
+	 * while llama-server's own tools are on, Auto otherwise, so the MCP servers alone always ask as
+	 * before.
 	 */
-	policyEnabledServerIds(): string[] {
-		if (!mcpStore.isFeatureEnabled || !this.isCategoryEnabled(ToolSource.MCP)) return [];
-
-		return mcpStore
-			.getServers()
-			.filter(
-				(server) => server.enabled && server.url.trim() && this.isServerToolsEnabled(server.id)
-			)
-			.map((server) => server.id);
+	permissionMode(conversation = this.host.activeConversation): ToolPermissionMode {
+		return this.areServerToolsOn(conversation) ? permissionsStore.mode : ToolPermissionMode.AUTO;
 	}
 
 	/** Reload persisted defaults, e.g. when the active conversation is cleared. */
@@ -209,8 +241,6 @@ export class ConversationPreferences {
 		this.pendingReasoningEffort = loadReasoningEffortDefault();
 		this.pendingCwd = null;
 	}
-
-	// Working Directory
 
 	/**
 	 * Sets the working directory for the active conversation. Pass `null` or
@@ -245,7 +275,7 @@ export class ConversationPreferences {
 		this.pendingCwd = null;
 	}
 
-	// Reasoning Effort
+	// Working Directory
 
 	/**
 	 * Sets the reasoning effort for the active conversation.
@@ -269,7 +299,30 @@ export class ConversationPreferences {
 		});
 	}
 
+	// Reasoning Effort
+
 	async toggleCategory(source: ToolSource): Promise<void> {
+		await this.guardToolChange(() => this.applyToggleCategory(source));
+	}
+
+	async toggleGroup(group: ToolGroup): Promise<void> {
+		if (group.serverId) {
+			await this.toggleServerTools(group.serverId, group.source);
+		} else {
+			await this.toggleCategory(group.source);
+		}
+	}
+
+	/** Toggle a tool group with an id; the source defaults to MCP, as in `isServerToolsEnabled`. */
+	async toggleServerTools(serverId: string, source: ToolSource = ToolSource.MCP): Promise<void> {
+		await this.toggleTool(toolsStore.getGroupKey(source, serverId));
+	}
+
+	async toggleTool(key: string): Promise<void> {
+		await this.guardToolChange(() => this.applyToggleTool(key));
+	}
+
+	private async applyToggleCategory(source: ToolSource): Promise<void> {
 		const conv: DatabaseConversation | null = this.host.activeConversation;
 
 		if (!conv) {
@@ -286,19 +339,7 @@ export class ConversationPreferences {
 		await this.persistDisabledToolCategories(next);
 	}
 
-	async toggleGroup(group: ToolGroup): Promise<void> {
-		if (group.source === ToolSource.MCP && group.serverId) {
-			await this.toggleServerTools(group.serverId);
-		} else {
-			await this.toggleCategory(group.source);
-		}
-	}
-
-	async toggleServerTools(serverId: string): Promise<void> {
-		await this.toggleTool(toolsStore.getMcpServerToolsKey(serverId));
-	}
-
-	async toggleTool(key: string): Promise<void> {
+	private async applyToggleTool(key: string): Promise<void> {
 		const conv: DatabaseConversation | null = this.host.activeConversation;
 
 		if (!conv) {
@@ -313,6 +354,23 @@ export class ConversationPreferences {
 		else next.add(key);
 
 		await this.persistDisabledTools(next);
+	}
+
+	/**
+	 * Tools go at the start of the context: once the model has answered, changing them makes the
+	 * next message process the whole conversation again, so the change waits for the user's yes.
+	 */
+	private async guardToolChange(apply: () => Promise<void>): Promise<void> {
+		const conv = this.host.activeConversation;
+		const messages = this.host.activeMessages;
+		const accepted =
+			this.toolChangeAccepted?.conversationId === conv?.id &&
+			this.toolChangeAccepted?.messageCount === messages.length;
+		const hasStarted = messages.some((message) => message.role === MessageRole.ASSISTANT);
+
+		if (!conv || !hasStarted || accepted) return apply();
+
+		this.pendingToolChanges = [...this.pendingToolChanges, apply];
 	}
 
 	private async persistDisabledToolCategories(disabled: Set<ToolSource>): Promise<void> {

@@ -3,6 +3,7 @@ import clipVideoUrl from '../../fixtures/assets/clip.webm';
 import hfLogoUrl from '../../fixtures/assets/hf-logo.svg';
 import toneAudioUrl from '../../fixtures/assets/tone.wav';
 import { AttachmentType, SpecialFileType } from '#lib/enums/index.ts';
+import type { MCPResourceAttachment } from '#lib/extensions/mcp/types.ts';
 import type {
 	DatabaseMessageExtraAudioFile,
 	DatabaseMessageExtraImageFile,
@@ -11,8 +12,7 @@ import type {
 	DatabaseMessageExtraMcpResource,
 	DatabaseMessageExtraPdfFile,
 	DatabaseMessageExtraTextFile,
-	DatabaseMessageExtraVideoFile,
-	MCPResourceAttachment
+	DatabaseMessageExtraVideoFile
 } from '#lib/types/index.ts';
 
 export { clipVideoUrl, hfLogoUrl, photoUrl, toneAudioUrl };
