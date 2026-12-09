@@ -4,6 +4,7 @@
 #include "ggml-backend.h"
 #include "ggml-impl.h"
 #include "ggml-openvino-extra.h"
+#include "ggml-openvino-file.h"
 #include "ggml-openvino/openvino/op_table.h"
 #include "ggml-openvino/utils.h"
 #include "ggml-quants.h"
@@ -598,32 +599,14 @@ ov_weight_buffer & ov_weight_buffer_of(ov_weight_buffer_registry & reg, void * d
     return reg.buffers.back();
 }
 
-#ifdef __linux__
-bool ov_read_file(int fd, uint64_t offset, uint8_t * dst, size_t size) {
-    while (size > 0) {
-        const ssize_t n = pread(fd, dst, size, (off_t) offset);
-        if (n <= 0) {
-            if (n < 0 && errno == EINTR) {
-                continue;
-            }
-            return false;
-        }
-        dst += n;
-        offset += (uint64_t) n;
-        size -= (size_t) n;
-    }
-    return true;
-}
-#endif
-
 // Write the released buffers again from the model files. Call with reg.mutex held.
 bool ov_restore_weight_buffers(ov_weight_buffer_registry & reg) {
 #ifdef __linux__
-    std::vector<int> fds(reg.files.size(), -1);
-    auto close_fds = [&fds]() {
-        for (int fd : fds) {
-            if (fd >= 0) {
-                close(fd);
+    std::vector<ggml_openvino_file> files(reg.files.size(), ggml_openvino_no_file);
+    auto close_files = [&files]() {
+        for (ggml_openvino_file f : files) {
+            if (f != ggml_openvino_no_file) {
+                ggml_openvino_file_close(f);
             }
         }
     };
@@ -635,19 +618,21 @@ bool ov_restore_weight_buffers(ov_weight_buffer_registry & reg) {
         }
         for (const auto & w : b.writes) {
             const auto & file = reg.files[w.file];
-            if (fds[w.file] < 0) {
-                fds[w.file] = open(file.path.c_str(), O_RDONLY | O_CLOEXEC);
-                if (fds[w.file] < 0 || ggml_openvino_file_identity(fds[w.file]) != file.identity) {
+            if (files[w.file] == ggml_openvino_no_file) {
+                files[w.file] = ggml_openvino_file_open(file.path);
+                if (files[w.file] == ggml_openvino_no_file ||
+                    ggml_openvino_file_identity(files[w.file]) != file.identity) {
                     GGML_LOG_ERROR("%s: %s is missing or changed since the model was loaded\n", __func__,
                                    file.path.c_str());
-                    close_fds();
+                    close_files();
                     return false;
                 }
             }
             src.resize(w.size);
-            if (!ov_read_file(fds[w.file], w.file_offset, src.data(), w.size)) {
-                GGML_LOG_ERROR("%s: cannot read %s: %s\n", __func__, file.path.c_str(), strerror(errno));
-                close_fds();
+            if (!ggml_openvino_file_read(files[w.file], w.file_offset, src.data(), w.size)) {
+                GGML_LOG_ERROR("%s: cannot read %s: %s\n", __func__, file.path.c_str(),
+                               ggml_openvino_file_error().c_str());
+                close_files();
                 return false;
             }
             if (w.processed) {
@@ -655,7 +640,7 @@ bool ov_restore_weight_buffers(ov_weight_buffer_registry & reg) {
                     process_weight_tensor(w.tensor, src.data(), w.tensor->data);
                 } catch (const std::exception & e) {
                     GGML_LOG_ERROR("%s: failed to process weight tensor %s: %s\n", __func__, w.tensor->name, e.what());
-                    close_fds();
+                    close_files();
                     return false;
                 }
             } else {
@@ -665,7 +650,7 @@ bool ov_restore_weight_buffers(ov_weight_buffer_registry & reg) {
         }
         b.released = false;
     }
-    close_fds();
+    close_files();
     if (total > 0) {
         GGML_LOG_INFO("%s: wrote %zu MB of host weights again from the model file\n", __func__, total / 1024 / 1024);
     }
