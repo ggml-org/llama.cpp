@@ -2282,10 +2282,6 @@ static void ggml_cl_adreno_xmem_attn_run(
     }
 }
 
-#endif // GGML_OPENCL_USE_ADRENO_KERNELS
-
-
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
 static void ggml_cl_flash_attn_prefill_bin(ggml_backend_t backend, const ggml_tensor * q, const ggml_tensor * k, ggml_tensor * dst) {
     const ggml_tensor * v = dst->src[2];
     const ggml_tensor * mask = dst->src[3];
