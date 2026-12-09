@@ -3658,6 +3658,10 @@ bool ggml_cl_mul_mat_f16_f32_attn_adreno(
     const enum ggml_type src0t = (src0->type == GGML_TYPE_BF16) ? GGML_TYPE_F16 : src0->type;
     const enum ggml_type src1t = src1->type;
 
+    if (src0t != GGML_TYPE_F16 || src1t != GGML_TYPE_F32) {
+        return false;
+    }
+
     ggml_backend_opencl_context * backend_ctx = (ggml_backend_opencl_context *)backend->context;
 
     ggml_tensor_extra_cl * extra0 = (ggml_tensor_extra_cl *)src0->extra;
@@ -3677,7 +3681,7 @@ bool ggml_cl_mul_mat_f16_f32_attn_adreno(
     const int r2 = ne12 / ne02;
     const int r3 = ne13 / ne03;
 
-    if(src0t == GGML_TYPE_F16 && src1t == GGML_TYPE_F32){
+    {
         // Two tiling assumptions these kernels make but nothing enforced:
         //
         //   ne00 % TILESIZE_K(16): the K loop has no tail, so a K that does not
