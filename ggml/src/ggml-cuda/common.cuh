@@ -547,6 +547,9 @@ static __device__ __forceinline__ T warp_reduce_sum_impl(T x) {
             x += ggml_hip_dpp_update<GGML_HIP_DPP_ROW_ROR_8>(x);
         }
         if constexpr (stride > 1 && stride <= 4 && offset_first >= 4) {
+#if defined(RDNA)
+            x += ggml_hip_dpp_update<GGML_HIP_DPP_ROW_XMASK_4>(x);
+#else
             if constexpr (offset_first >= 8) {
                 // row_ror:4 is equivalent to XOR4 after the XOR8 reduction.
                 x += ggml_hip_dpp_update<GGML_HIP_DPP_ROW_ROR_4>(x);
@@ -557,6 +560,7 @@ static __device__ __forceinline__ T warp_reduce_sum_impl(T x) {
             } else {
                 x += ggml_hip_swizzle<GGML_HIP_SWIZZLE_SWAP4>(x);
             }
+#endif // defined(RDNA)
         }
         if constexpr (width == 64 && stride == 1) {
             x += ggml_hip_dpp_update<GGML_HIP_DPP_ROW_BCAST_15>(x);

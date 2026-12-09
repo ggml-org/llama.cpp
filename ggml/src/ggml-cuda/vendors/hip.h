@@ -342,6 +342,7 @@ static __device__ __forceinline__ uint32_t ggml_hip_perm(const uint32_t hi, cons
 #define GGML_HIP_DPP_ROW_HALF_MIRROR 0x141 // row_half_mirror
 #define GGML_HIP_DPP_ROW_ROR_4       0x124 // row_ror:4
 #define GGML_HIP_DPP_ROW_ROR_8       0x128 // row_ror:8
+#define GGML_HIP_DPP_ROW_XMASK_4     0x164 // row_xmask:4, RDNA only
 #define GGML_HIP_DPP_ROW_BCAST_15    0x142 // row_bcast:15, GCN/CDNA only
 #define GGML_HIP_DPP_ROW_BCAST_31    0x143 // row_bcast:31, GCN/CDNA only
 #define GGML_HIP_DPP_WAVE_ROR_1      0x13c // wave_ror:1
