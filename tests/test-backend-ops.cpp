@@ -5194,6 +5194,7 @@ struct test_depth_mix : public test_case {
 struct test_loop_ctrl : public test_case {
     const int64_t n, r, T;
     const int views; // 1: msg is a copy of a column of a [4, n, T] tensor as build_layer() makes it, 2: cur is one too
+    const bool in_place;
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
@@ -5201,24 +5202,33 @@ struct test_loop_ctrl : public test_case {
     }
 
     bool run_whole_graph() override { return true; }
+    bool use_weight_context() override { return in_place; }
 
     std::string vars() override {
-        return VARS_TO_STR4(n, r, T, views);
+        return VARS_TO_STR5(n, r, T, views, in_place);
     }
 
-    test_loop_ctrl(int64_t n = 2304, int64_t r = 64, int64_t T = 1, int views = 0) : n(n), r(r), T(T), views(views) {}
+    test_loop_ctrl(int64_t n = 2304, int64_t r = 64, int64_t T = 1, int views = 0, bool in_place = false) :
+        n(n), r(r), T(T), views(views), in_place(in_place) {}
 
     double max_nmse_err() override {
         return 5e-3;
     }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
+        return build_graph(ctx, ctx);
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx, ggml_context * ctx_weights) override {
         ggml_tensor * x = views ? ggml_scale(ctx, ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 4, n, T), 1.0f) : nullptr;
         auto column = [&](int j) {
             return ggml_reshape_2d(ctx, ggml_cont(ctx, ggml_view_3d(ctx, x, 1, n, T, x->nb[1], x->nb[2], j*x->nb[0])), n, T);
         };
 
-        ggml_tensor * cur = views == 2 ? column(1) : ggml_scale(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, T), 1.0f);
+        // in a model dst lands on cur because ggml-alloc reuses its buffer, which is hard to reproduce here,
+        // so in_place makes SUB a view of cur instead, which ggml_can_fuse_subgraph allows only for a weight
+        ggml_tensor * cur = in_place ? ggml_new_tensor_2d(ctx_weights, GGML_TYPE_F32, n, T) :
+            views == 2 ? column(1) : ggml_scale(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, T), 1.0f);
         ggml_tensor * msg = views >= 1 ? column(2) : ggml_scale(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, T), 1.0f);
         ggml_tensor * wd  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2*n, r);
         ggml_tensor * wg  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, r, n);
@@ -5233,7 +5243,9 @@ struct test_loop_ctrl : public test_case {
         ggml_tensor * gain   = ggml_tanh(ctx, ggml_mul_mat(ctx, wg, gate));
         ggml_tensor * forget = ggml_tanh(ctx, ggml_mul_mat(ctx, wf, gate));
 
-        ggml_tensor * out = ggml_add(ctx, ggml_sub(ctx, cur, ggml_mul(ctx, forget, cur)), ggml_mul(ctx, gain, msg));
+        ggml_tensor * fc  = ggml_mul(ctx, forget, cur);
+        ggml_tensor * gm  = ggml_mul(ctx, gain, msg);
+        ggml_tensor * out = in_place ? ggml_add_inplace(ctx, ggml_sub_inplace(ctx, cur, fc), gm) : ggml_add(ctx, ggml_sub(ctx, cur, fc), gm);
         ggml_set_name(out, "out");
         return out;
     }
@@ -12915,6 +12927,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_loop_ctrl(2304, 64, T, views));
         }
         test_cases.emplace_back(new test_loop_ctrl(257, 40, 3, views));
+    }
+    // dst is cur itself, with cur read directly and msg read directly or from its column
+    for (int views : { 0, 1 }) {
+        test_cases.emplace_back(new test_loop_ctrl(2304, 64, 4, views, true));
     }
 
     test_cases.emplace_back(new test_dsv4_hc_comb(1, 1));

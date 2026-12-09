@@ -825,7 +825,8 @@ static bool ggml_cuda_topk_moe_fusion(const struct ggml_cgraph * cgraph, int nod
 }
 
 // returns whether the write (out) nodes overwrite the read nodes in operation
-// may_alias is a src that the fused kernel reads completely before it writes over it
+// may_alias is a src that the fused kernel reads completely before it writes over it,
+// a contiguous src with the same type, data and size as may_alias (e.g. a reshape of it) is skipped too
 static bool ggml_cuda_check_fusion_memory_ranges(const ggml_cgraph * cgraph,
                                                  const int           node_idx,
                                                  const int           node_count,
@@ -859,7 +860,9 @@ static bool ggml_cuda_check_fusion_memory_ranges(const ggml_cgraph * cgraph,
             for (int src_idx = 0; src_idx < GGML_MAX_SRC; ++src_idx) {
                 const ggml_tensor * src = cgraph->nodes[j]->src[src_idx];
 
-                if (!src || src->op == GGML_OP_NONE || src == may_alias) {
+                if (!src || src->op == GGML_OP_NONE || src == may_alias ||
+                    (may_alias && src->data == may_alias->data && src->type == may_alias->type &&
+                     ggml_nbytes(src) == ggml_nbytes(may_alias) && ggml_is_contiguous(src) && ggml_is_contiguous(may_alias))) {
                     continue;
                 }
 
@@ -1719,10 +1722,15 @@ static int ggml_cuda_try_fuse_loop_ctrl(ggml_backend_cuda_context * cuda_ctx, gg
         count++;
     }
 
+    // dst may be cur where the kernels read cur directly: both kernels read each element of cur before it is overwritten
+    const bool in_place = cur_src == cur && dst->data == cur->data;
+
     // the down product is written by the first kernel and read by the second, so the output must not overlap it
+    // only dst may be cur, so down is checked without may_alias
     const int outs[] = { ic + 3, ic + n - 1 };
     if (!ggml_can_fuse_subgraph_ext(cgraph, idxs, count, sub_ops, outs, 2) ||
-        !ggml_cuda_check_fusion_memory_ranges(cgraph, i, n_pre + n, outs, 2) || ggml_cuda_tensors_overlap(dst, down)) {
+        !ggml_cuda_check_fusion_memory_ranges(cgraph, i, n_pre + n, &outs[0], 1) ||
+        !ggml_cuda_check_fusion_memory_ranges(cgraph, i, n_pre + n, &outs[1], 1, in_place ? cur : nullptr) || ggml_cuda_tensors_overlap(dst, down)) {
         return 0;
     }
     // the range check above skips the msg VIEW in the subgraph and sources without an op, so check down and dst against the columns
