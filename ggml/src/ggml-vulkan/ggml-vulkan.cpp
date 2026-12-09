@@ -259,10 +259,11 @@ void ggml_vk_print_node_list(const ggml_cgraph * cgraph, int start, int end) {
 }
 void ggml_vk_print_device_lost_info(const vk_device& device) {
     ggml_vk_print_device_fault_info(device);
-    // Name the node in flight: the allocator stack says nothing about which kernel
-    // hung the GPU, which is what makes device-loss bugs hard to attribute.
+    // Several nodes are batched into one command buffer and submitted together, so
+    // the node named here is the LAST one submitted, not necessarily the node that
+    // hung: the loss can come from any node in that submission.
     if (device->hang_node_name[0] != '\0') {
-        GGML_LOG_ERROR("ggml_vulkan: device lost on %s while the command buffer for node '%s' (%s) was in flight\n",
+        GGML_LOG_ERROR("ggml_vulkan: device lost on %s; the last command buffer submitted was for node '%s' (%s)\n",
                 device->name.c_str(), device->hang_node_name, ggml_op_name(device->hang_node_op));
     } else if (device->serialize_submissions && device->diag_cgraph != nullptr && device->diag_prev_start >= 0) {
         GGML_LOG_ERROR("ggml_vulkan: device lost on %s, likely caused by previous submission (nodes %d to %d):\n",
