@@ -8,6 +8,57 @@ layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
 
 FLOAT_TYPE temp[NUM_COLS][NUM_ROWS];
 
+#ifdef Q4_K_APPLE
+// Dot products on the nibbles in place. The 1/256 and 1/16 factors undo the nibble positions in the 16-bit words.
+vec2 masked_dots(uvec2 packed_q, vec4 low0, vec4 low1, vec4 high0, vec4 high1) {
+    const uvec4 words = uvec4(packed_q.x, packed_q.x >> 16, packed_q.y, packed_q.y >> 16);
+    const float lo_even = dot(vec4(low0.xz, low1.xz), vec4(words & 0x000fu));
+    const float lo_odd  = dot(vec4(low0.yw, low1.yw), vec4(words & 0x0f00u));
+    const float hi_even = dot(vec4(high0.xz, high1.xz), vec4(words & 0x00f0u));
+    const float hi_odd  = dot(vec4(high0.yw, high1.yw), vec4(words & 0xf000u));
+    return vec2(lo_even + lo_odd / 256.0, (hi_even + hi_odd / 256.0) / 16.0);
+}
+
+// 8 lanes per superblock, 4 superblocks per subgroup iteration. Each subgroup computes its own rows.
+void compute_outputs(const uint first_row, const uint num_rows) {
+    uint a_offset, b_offset, d_offset;
+    get_offsets(a_offset, b_offset, d_offset);
+    const uint lane = gl_SubgroupInvocationID;
+    const uint iq = (lane % 8) / 4;
+    const uint ir = lane % 4;
+    const uint blocks = p.ncols / QUANT_K;
+
+    [[unroll]] for (uint row = 0; row < NUM_ROWS; ++row) {
+        temp[0][row] = 0.0;
+    }
+    for (uint i = lane / 8; i < blocks; i += 4) {
+        const uint y = (b_offset + i * QUANT_K + 64 * iq + 8 * ir) / 4;
+        const vec4 a0 = vec4(data_b_v4[y]),      a1 = vec4(data_b_v4[y + 1]);
+        const vec4 b0 = vec4(data_b_v4[y + 8]),  b1 = vec4(data_b_v4[y + 9]);
+        const vec4 c0 = vec4(data_b_v4[y + 32]), c1 = vec4(data_b_v4[y + 33]);
+        const vec4 d0 = vec4(data_b_v4[y + 40]), d1 = vec4(data_b_v4[y + 41]);
+        const vec4 ones = vec4(1.0);
+        const vec4 sum_y = vec4(dot(a0 + a1, ones), dot(b0 + b1, ones), dot(c0 + c1, ones), dot(d0 + d1, ones));
+        const uint q = 8 * iq + 2 * ir;
+
+        [[unroll]] for (uint row = 0; row < num_rows; ++row) {
+            const uint block_idx = a_offset + (first_row + row) * blocks + i;
+            const vec2 dm = vec2(data_a[block_idx].dm);
+            const uint s0 = data_a_packed16[block_idx].scales[iq];
+            const uint s4 = data_a_packed16[block_idx].scales[iq + 2];
+            const uint s8 = data_a_packed16[block_idx].scales[iq + 4];
+            const uint s04 = (s4 << 16) | s0;
+            const vec4 sm0 = vec4(unpack8(s04 & 0x3f3f3f3fu));
+            const vec4 sm1 = vec4(unpack8((((s8 << 12) | s8) & 0x0f0f0f0fu) | ((s04 & 0xc0c0c0c0u) >> 2)));
+            const uvec2 q0 = uvec2(data_a_packed32[block_idx].qs[q], data_a_packed32[block_idx].qs[q + 1]);
+            const uvec2 q1 = uvec2(data_a_packed32[block_idx].qs[q + 16], data_a_packed32[block_idx].qs[q + 17]);
+            const vec4 dots = vec4(masked_dots(q0, a0, a1, b0, b1), masked_dots(q1, c0, c1, d0, d1));
+            temp[0][row] = fma(dm.x, dot(dots, vec4(sm0.xy, sm1.xy)), fma(-dm.y, dot(sum_y, vec4(sm0.zw, sm1.zw)), temp[0][row]));
+        }
+    }
+    reduce_result(temp, d_offset, first_row, num_rows, lane);
+}
+#else
 void calc_superblock(const uint a_offset, const uint b_offset, const uint v_im, const uint q_offset, const uint y_offset, const uint i, const uint num_blocks_per_row, const uint first_row, const uint num_rows) {
     const uint y1_idx = i * QUANT_K + y_offset;
     const uint y2_idx = y1_idx + 128;
@@ -119,8 +170,14 @@ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
     reduce_result(temp, d_offset, first_row, num_rows, tid);
 }
 
+#endif
+
 void main() {
+#ifdef Q4_K_APPLE
+    const uint first_row = NUM_ROWS * (2 * (gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.z) + gl_SubgroupID);
+#else
     const uint first_row = NUM_ROWS * (gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.z);
+#endif
 
     // do NUM_ROWS at a time, unless there aren't enough remaining rows
     if (first_row + NUM_ROWS <= p.stride_d) {

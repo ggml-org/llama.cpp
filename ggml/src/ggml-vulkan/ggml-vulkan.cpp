@@ -2148,6 +2148,17 @@ static void ggml_vk_conv_halo_cm1_tile(uint32_t bs_k, uint32_t nt, uint32_t fn, 
     }
 }
 
+static bool ggml_vk_is_apple_gpu(const vk_device & device) {
+    if (device->vendor_id == VK_VENDOR_ID_APPLE) {
+        return true;
+    }
+#if VK_HEADER_VERSION >= 287
+    return device->driver_id == vk::DriverId::eMesaHoneykrisp;
+#else
+    return false;
+#endif
+}
+
 static constexpr uint32_t matmul_fp16_vector_width = 8;
 
 void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
@@ -3555,6 +3566,12 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     const uint32_t force_subgroup_size16 = use_subgroups16 ? subgroup_size16 : 0;
     static constexpr uint32_t mul_mat_vec_num_bindings = 5;
     static constexpr uint32_t mul_mat_vec_id_num_bindings = 6;
+
+    // Apple GPUs, single column Q4_K: two subgroups per workgroup, two rows per subgroup
+    if (ggml_vk_is_apple_gpu(device) && device->subgroup_size == 32 && use_subgroups16 && device->subgroup_basic) {
+        ggml_vk_create_pipeline(device, device->pipeline_mul_mat_vec_q4_k_apple_f32_f32, "mul_mat_vec_q4_k_f32_f32_apple", mul_mat_vec_q4_k_f32_f32_apple_len, mul_mat_vec_q4_k_f32_f32_apple_data, "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {4, 1, 1}, {64, 2, 1}, 1, true, true, 32);
+        ggml_vk_create_pipeline(device, device->pipeline_mul_mat_vec_q4_k_apple_f16_f32, "mul_mat_vec_q4_k_f16_f32_apple", mul_mat_vec_q4_k_f16_f32_apple_len, mul_mat_vec_q4_k_f16_f32_apple_data, "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {4, 1, 1}, {64, 2, 1}, 1, true, true, 32);
+    }
 
 #if defined(GGML_VULKAN_FLOAT_E2M1_GLSLC_SUPPORT) && defined(GGML_VULKAN_FLOAT_E4M3_GLSLC_SUPPORT)
 #define OCP_DMMV_LEN(NAME, REDUC)  (device->ocp_fp4 ? NAME ## _ocp_len[REDUC]  : NAME ## _len[REDUC])
@@ -6614,6 +6631,15 @@ static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec(ggml_backend_vk_context * 
     VK_LOG_DEBUG("ggml_vk_get_dequantize_mul_mat_vec()");
     GGML_ASSERT(b_type == GGML_TYPE_F32 || b_type == GGML_TYPE_F16 || b_type == GGML_TYPE_Q8_1);
     GGML_ASSERT(num_cols >= 1 && num_cols <= mul_mat_vec_max_cols);
+
+    if (a_type == GGML_TYPE_Q4_K && num_cols == 1) {
+        if (b_type == GGML_TYPE_F32 && ctx->device->pipeline_mul_mat_vec_q4_k_apple_f32_f32) {
+            return ctx->device->pipeline_mul_mat_vec_q4_k_apple_f32_f32;
+        }
+        if (b_type == GGML_TYPE_F16 && ctx->device->pipeline_mul_mat_vec_q4_k_apple_f16_f32) {
+            return ctx->device->pipeline_mul_mat_vec_q4_k_apple_f16_f32;
+        }
+    }
 
     if (b_type == GGML_TYPE_Q8_1) {
         switch (a_type) {
