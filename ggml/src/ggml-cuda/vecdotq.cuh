@@ -1135,8 +1135,8 @@ static __device__ __forceinline__ float vec_dot_iq2_xxs_q8_1(
     }
 
     const int ls = aux32 >> 27 | 1; // (scale * 2 + 1)
-    sumi = sumi * ls / 8;           // (sumi * scale + sumi / 2) / 4
-    const float d = __half2float(bq2->d) * __low2float(bq8_1[iqs/2].ds);
+    sumi *= ls;
+    const float d = __half2float(bq2->d) * __low2float(bq8_1[iqs/2].ds) * 0.125f;
     return d * sumi;
 }
 
@@ -1176,8 +1176,8 @@ static __device__ __forceinline__ float vec_dot_iq2_xs_q8_1(
             sumi1 = ggml_cuda_dp4a(grid_h, u1, sumi1);
         }
     }
-    const int sumi = (sumi0*ls0 + sumi1*ls1 + (sumi0 + sumi1)/2)/4;
-    const float d = __half2float(bq2->d) * __low2float(bq8_1[iqs/2].ds);
+    const int sumi = sumi0*(2*ls0 + 1) + sumi1*(2*ls1 + 1);
+    const float d = __half2float(bq2->d) * __low2float(bq8_1[iqs/2].ds) * 0.125f;
     return d * sumi;
 }
 
@@ -1223,9 +1223,9 @@ static __device__ __forceinline__ float vec_dot_iq2_s_q8_1(
             sumi1 = ggml_cuda_dp4a(grid_h, u1, sumi1);
         }
     }
-    const int sumi = (sumi0*ls0 + sumi1*ls1 + (sumi0 + sumi1)/2)/4;
+    const int sumi = sumi0*(2*ls0 + 1) + sumi1*(2*ls1 + 1);
 
-    const float d = __half2float(bq2->d) * __low2float(bq8_1[iqs/2].ds);
+    const float d = __half2float(bq2->d) * __low2float(bq8_1[iqs/2].ds) * 0.125f;
     return d * sumi;
 }
 
@@ -1262,8 +1262,8 @@ static __device__ __forceinline__ float vec_dot_iq3_xxs_q8_1(
     }
 
     const int ls = aux32 >> 28;
-    sumi = (ls*sumi + sumi/2)/2;
-    const float d = __half2float(bq3->d) * __low2float(bq8_1[iqs/2].ds);
+    sumi *= 2*ls + 1;
+    const float d = __half2float(bq3->d) * __low2float(bq8_1[iqs/2].ds) * 0.25f;
     return d * sumi;
 }
 

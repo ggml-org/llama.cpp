@@ -7170,6 +7170,69 @@ struct test_mul_mat_prec_src1_bf16_src0 : public test_mul_mat_prec_src1_bf16 {
     }
 };
 
+// grid IQ blocks with d = 1 and integer activations: the exact result has a fraction (1/8 or 1/2) that MMVQ must keep
+struct test_mul_mat_iq_exact : public test_mul_mat {
+    test_mul_mat_iq_exact(ggml_type type_a = GGML_TYPE_IQ2_XXS, int64_t n = 1)
+        : test_mul_mat(type_a, GGML_TYPE_F32, 64, n, 256, {1, 1}, {1, 1}) {}
+    double max_err() override {
+        return 0.0;
+    }
+    double max_err(ggml_backend_t backend) override {
+        GGML_UNUSED(backend);
+        return 0.0;
+    }
+    double err(const float * a, const float * b, size_t n) override {
+        double max_diff = 0.0;
+        for (size_t i = 0; i < n; i++) {
+            max_diff = std::max(max_diff, (double) fabsf(a[i] - b[i]));
+        }
+        return max_diff;
+    }
+    ggml_tensor * build_graph(ggml_context * ctx, ggml_context * ctx_weights) override {
+        ggml_tensor * out = test_mul_mat::build_graph(ctx, ctx_weights);
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->op == GGML_OP_MUL_MAT) {
+                ggml_prec_set_acc(t, GGML_PREC_F32);
+            }
+        }
+        return out;
+    }
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "a") == 0) {
+                // all bytes 0 except d = 1, grid index 1 (or 5) for values 16-23 (16-19) and scale 1 for these values
+                const ggml_fp16_t d = ggml_fp32_to_fp16(1.0f);
+                std::vector<uint8_t> data(ggml_nbytes(t), 0);
+                for (size_t i = 0; i < data.size(); i += ggml_type_size(type_a)) {
+                    uint8_t * x = data.data() + i;
+                    memcpy(x, &d, sizeof(d));
+                    switch (type_a) {
+                        case GGML_TYPE_IQ2_XXS: x[4] = 1; x[9]  = 0x10; break;
+                        case GGML_TYPE_IQ2_XS:  x[6] = 1; x[66] = 0x10; break;
+                        case GGML_TYPE_IQ2_S:   x[4] = 1; x[74] = 0x10; break;
+                        case GGML_TYPE_IQ3_XXS: x[6] = 5; x[69] = 0x10; break;
+                        default: GGML_ABORT("fatal error");
+                    }
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size());
+            } else if (strcmp(t->name, "b") == 0) {
+                std::vector<float> data(ggml_nelements(t), 0.0f);
+                for (int64_t j = 0; j < t->ne[1]; ++j) {
+                    data[j*t->ne[0] +  0] = -127.0f;
+                    data[j*t->ne[0] + 16] =    9.0f;
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, ggml_nbytes(t));
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "MUL_MAT_IQ_EXACT";
+    }
+};
+
 // FP4 native W4A4 path (default precision)
 struct test_mul_mat_w4a4 : public test_mul_mat {
     test_mul_mat_w4a4(ggml_type type_a = GGML_TYPE_NVFP4, ggml_type type_b = GGML_TYPE_F32,
@@ -14754,6 +14817,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (ggml_type type_a : {GGML_TYPE_NVFP4, GGML_TYPE_IQ2_XXS}) {
         for (int n : {1, 2, 16, 64}) {
             test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 64, n, 256, {1, 1}, {1, 1}));
+        }
+    }
+
+    for (ggml_type type_a : {GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S, GGML_TYPE_IQ3_XXS}) {
+        for (int n : {1, 8, 16}) {
+            test_cases.emplace_back(new test_mul_mat_iq_exact(type_a, n));
         }
     }
 #else
