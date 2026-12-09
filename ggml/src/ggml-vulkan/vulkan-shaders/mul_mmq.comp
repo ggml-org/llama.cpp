@@ -84,6 +84,9 @@ layout (constant_id = 9) const uint TK = 1;  // Only needed for coopmat
 layout (constant_id = 10) const uint WARP = 32;
 // Use the mixed signedness dot product, for devices that accelerate only that one
 layout (constant_id = 11) const bool MMQ_SUDOT = false;
+#ifndef MUL_MAT_ID
+layout (constant_id = 12) const bool MMQ_N_FIRST = false;
+#endif
 
 #define BK 32
 
@@ -128,8 +131,6 @@ void main() {
     const uint row_begin = tile_idx * BN;
     _ne1 = data_row_map[2 + 2 * tile_idx];
     const uint ic = 0;
-#else
-    const uint ic = gl_WorkGroupID.y;
 #endif
 #ifdef NEEDS_INIT_IQ_SHMEM
     init_iq_shmem(gl_WorkGroupSize);
@@ -147,9 +148,22 @@ void main() {
     const uint batch_idx_a = i03 * p.ne02 + i02;
 #endif
 
+    uint tile_mk = gl_WorkGroupID.x;
+#ifndef MUL_MAT_ID
+    uint ic = gl_WorkGroupID.y;
+    const uint blocks_n = gl_NumWorkGroups.y;
+    uint grid_hi, grid_lo;
+    umulExtended(gl_NumWorkGroups.x, blocks_n, grid_hi, grid_lo);
+    if (MMQ_N_FIRST && blocks_n > 1 && grid_hi == 0) {
+        // Keep tiles that read the same weights adjacent in the dispatch order.
+        const uint tile_idx = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+        tile_mk = tile_idx / blocks_n;
+        ic = tile_idx % blocks_n;
+    }
+#endif
     const uint blocks_m = (p.M + BM - 1) / BM;
-    const uint ir = gl_WorkGroupID.x % blocks_m;
-    const uint ik = gl_WorkGroupID.x / blocks_m;
+    const uint ir = tile_mk % blocks_m;
+    const uint ik = tile_mk / blocks_m;
 
     const uint WNITER = (WM * WN) / (WARP * TM * TN * WMITER);
     const uint WSUBM = WM / WMITER;
