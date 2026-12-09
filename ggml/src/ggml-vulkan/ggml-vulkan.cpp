@@ -161,13 +161,13 @@ static bool ggml_vk_lightning_indexer_shmem_support(const vk_device& device) {
     const uint32_t head_size = 128;
     const uint32_t BK = 64;
     const uint32_t BT = 8;
-    // q/k tiles are f16vec4 with fp16 and vec4 in the LI_FP32 variant
-    const uint32_t tile_type_size = device->fp16 ? sizeof(ggml_fp16_t) : sizeof(float);
+    // FLOAT_TYPE is float16_t in the FLOAT16 variant and float otherwise
+    const uint32_t float_type_size = device->fp16 ? sizeof(ggml_fp16_t) : sizeof(float);
 
-    const uint32_t k_tile  = BK * (head_size + 4) * tile_type_size; // k_tile[BK][HEAD_SIZE / 4 + 1]
-    const uint32_t q_tile  = BT * head_size * tile_type_size;       // q_tile[BT][HEAD_SIZE / 4]
-    const uint32_t w_tile  = BT * sizeof(float);                    // w_tile[BT]
-    const uint32_t kvalues = 16 * sizeof(float);                    // kvalues_iq4nl[16], FLOAT_TYPE = float
+    const uint32_t k_tile  = BK * (head_size + 4) * float_type_size; // FLOAT_TYPEV4 k_tile[BK][HEAD_SIZE / 4 + 1]
+    const uint32_t q_tile  = BT * head_size * float_type_size;       // FLOAT_TYPEV4 q_tile[BT][HEAD_SIZE / 4]
+    const uint32_t w_tile  = BT * sizeof(float);                     // float w_tile[BT]
+    const uint32_t kvalues = 16 * float_type_size;                   // FLOAT_TYPE kvalues_iq4nl[16]
 
     const uint32_t total_size = k_tile + q_tile + w_tile + kvalues;
     const bool supported = total_size <= device->properties.limits.maxComputeSharedMemorySize;
