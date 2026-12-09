@@ -4710,7 +4710,7 @@ bool llama_moe_cache_restore(llama_context * ctx) {
     return ctx->moe_cache_restore();
 }
 
-enum llama_moe_cache_state llama_moe_cache_state(const llama_context * ctx) {
+enum llama_moe_cache_state llama_moe_cache_get_state(const llama_context * ctx) {
     return ctx->moe_cache_state();
 }
 

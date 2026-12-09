@@ -1936,7 +1936,7 @@ static int test_moe_cache_release(const std::string & arch_filter, const size_t 
         const double nmse_ctx = nmse(la, lb);
 
         // the getters before any transition: the cache is configured and active
-        const bool    state_active0  = llama_moe_cache_state(lctx_a.get()) == LLAMA_MOE_CACHE_STATE_ACTIVE;
+        const bool    state_active0  = llama_moe_cache_get_state(lctx_a.get()) == LLAMA_MOE_CACHE_STATE_ACTIVE;
         const size_t  size_active0   = llama_moe_cache_size(lctx_a.get());
         const bool    size_active0_ok = size_active0 > 0;
 
@@ -1950,7 +1950,7 @@ static int test_moe_cache_release(const std::string & arch_filter, const size_t 
         // the release reports that it freed the cache, and only once
         const bool released       = llama_moe_cache_release(lctx_a.get());
         const bool released_again = llama_moe_cache_release(lctx_a.get());
-        const bool   state_released = llama_moe_cache_state(lctx_a.get()) == LLAMA_MOE_CACHE_STATE_RELEASED;
+        const bool   state_released = llama_moe_cache_get_state(lctx_a.get()) == LLAMA_MOE_CACHE_STATE_RELEASED;
         const size_t size_released  = llama_moe_cache_size(lctx_a.get());
 
         // the KV survives the release, and this decode reuses the pre-release graph (same ubatch shape): the case the re-reservation guards
@@ -1963,7 +1963,7 @@ static int test_moe_cache_release(const std::string & arch_filter, const size_t 
         // restoring the cache keeps the context usable
         const bool restored       = llama_moe_cache_restore(lctx_a.get());
         const bool restored_again = llama_moe_cache_restore(lctx_a.get());
-        const bool    state_back  = llama_moe_cache_state(lctx_a.get()) == LLAMA_MOE_CACHE_STATE_ACTIVE;
+        const bool    state_back  = llama_moe_cache_get_state(lctx_a.get()) == LLAMA_MOE_CACHE_STATE_ACTIVE;
         const size_t  size_back   = llama_moe_cache_size(lctx_a.get());
         const bool    size_back_ok = size_back == size_active0;
 

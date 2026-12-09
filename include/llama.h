@@ -576,7 +576,7 @@ extern "C" {
         LLAMA_MOE_CACHE_STATE_RELEASED = 2, // cache configured but currently freed
     };
 
-    LLAMA_API enum llama_moe_cache_state llama_moe_cache_state(const struct llama_context * ctx);
+    LLAMA_API enum llama_moe_cache_state llama_moe_cache_get_state(const struct llama_context * ctx);
 
     // Bytes the cache currently holds on the device (0 when released or disabled). Excludes the pinned host staging buffer.
     LLAMA_API size_t llama_moe_cache_size(const struct llama_context * ctx);
