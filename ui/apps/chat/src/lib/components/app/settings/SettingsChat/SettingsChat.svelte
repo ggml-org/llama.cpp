@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { DIALOG_DIVIDER_CLASS } from '@ggml-org/llama-ui/constants';
 	import { Button } from '@ggml-org/llama-ui/ui/button';
 	import { ChevronRight, RefreshCw } from '@lucide/svelte';
 	import { SearchInput } from '#lib/components/app/index.ts';
@@ -313,7 +314,7 @@
 			     fades inside it, and the wrapper's padding and negative margin cancel out, so
 			     closed it takes no space -->
 			<div
-				class="h-full w-56 border-r border-border/50 pr-4 transition-[opacity,visibility] duration-150 ease-out {showMenu
+				class="h-full w-56 border-r {DIALOG_DIVIDER_CLASS} pr-4 transition-[opacity,visibility] duration-150 ease-out {showMenu
 					? 'delay-150 opacity-100 duration-200'
 					: 'invisible opacity-0'}"
 			>

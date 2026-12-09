@@ -1132,6 +1132,14 @@ screens. Status lamps, avatars and the round icon buttons in the chat form are f
   on a phone is a drawer. A new chat has no header yet: it offers "Set working directory" in
   the + menu instead, and no chip sits under the form on a phone. The header steps aside with
   the corner keys while the expanded chat form covers the screen.
+- **Dialog title bar:** a dialog that holds a page of its own, like Settings, MCP Servers,
+  Discover or the background tasks, is a `panel` (`Dialog.Content variant="panel"`) with a
+  `bar` header (`Dialog.Header variant="bar"`): the title, any actions for the whole dialog
+  and the close in one 44px row over a line, and a `Dialog.Body` under it that scrolls on its
+  own while the bar stays put. The bar's title is `text-label` at medium weight. Lines inside
+  a dialog, under its bar or beside its sidebar, take the dialog's own edge colour
+  (`edge-raised`, `DIALOG_DIVIDER_CLASS`), not `line-default`, so they read as part of the
+  frame. Dialog and alert titles are words alone, with no icon beside them.
 - **Dialogs on phones:** below `md` every dialog is full screen, whatever size it takes on a
   desktop. The shared `Dialog.Content` does this, so a dialog sets only its desktop size and
   never its own phone size. Its top and bottom borders take the height of the status bar and
@@ -1205,6 +1213,8 @@ screens. Status lamps, avatars and the round icon buttons in the chat form are f
 - Don't stack two glass surfaces with blur directly on top of each other.
 - Don't give a dialog its own size on a phone: every dialog is full screen there. Only alerts
   stay small and centred.
+- Don't put an icon in a dialog's or an alert's title, or build a dialog's title bar by hand:
+  use the `bar` header.
 - Don't put more than one floating key on a phone page, or use one for anything but the
   page's main action.
 - Don't lift a bottom corner action above the home indicator's inset in the installed app,

@@ -2,7 +2,6 @@
 	import { SearchInput } from '@ggml-org/llama-ui/app/forms';
 	import * as Dialog from '@ggml-org/llama-ui/ui/dialog';
 	import { ScrollArea } from '@ggml-org/llama-ui/ui/scroll-area';
-	import { MessageSquarePlus } from '@lucide/svelte';
 	import { UI_DATA_ATTRS } from '#lib/constants/index.ts';
 	import {
 		conversationLabel,
@@ -42,11 +41,7 @@
 
 		<Dialog.Content class="z-1000001 max-w-2xl">
 			<Dialog.Header>
-				<Dialog.Title class="flex items-center gap-2">
-					<MessageSquarePlus class="h-5 w-5" />
-
-					Imported Conversations
-				</Dialog.Title>
+				<Dialog.Title>Imported Conversations</Dialog.Title>
 
 				<Dialog.Description>
 					{conversations.length} conversation{conversations.length === 1 ? '' : 's'} imported. Select
