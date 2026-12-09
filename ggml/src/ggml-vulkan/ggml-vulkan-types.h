@@ -854,6 +854,10 @@ struct vk_device_struct {
     const ggml_cgraph * diag_cgraph {};
     int diag_prev_start = -1;
     int diag_prev_end = -1;
+    // Node whose command buffer was submitted last and not yet confirmed complete,
+    // so a device-lost report can name the kernel in flight.
+    char hang_node_name[128] {};
+    enum ggml_op hang_node_op = GGML_OP_NONE;
 
     size_t idx;
 

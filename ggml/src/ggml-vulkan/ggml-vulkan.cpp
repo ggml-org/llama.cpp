@@ -259,7 +259,12 @@ void ggml_vk_print_node_list(const ggml_cgraph * cgraph, int start, int end) {
 }
 void ggml_vk_print_device_lost_info(const vk_device& device) {
     ggml_vk_print_device_fault_info(device);
-    if (device->serialize_submissions && device->diag_cgraph != nullptr && device->diag_prev_start >= 0) {
+    // Name the node in flight: the allocator stack says nothing about which kernel
+    // hung the GPU, which is what makes device-loss bugs hard to attribute.
+    if (device->hang_node_name[0] != '\0') {
+        GGML_LOG_ERROR("ggml_vulkan: device lost on %s while the command buffer for node '%s' (%s) was in flight\n",
+                device->name.c_str(), device->hang_node_name, ggml_op_name(device->hang_node_op));
+    } else if (device->serialize_submissions && device->diag_cgraph != nullptr && device->diag_prev_start >= 0) {
         GGML_LOG_ERROR("ggml_vulkan: device lost on %s, likely caused by previous submission (nodes %d to %d):\n",
                 device->name.c_str(), device->diag_prev_start, device->diag_prev_end);
         ggml_vk_print_node_list(device->diag_cgraph, device->diag_prev_start, device->diag_prev_end);
@@ -14994,6 +14999,9 @@ void ggml_vk_compute_forward(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph
         } else {
             ggml_vk_submit(subctx, {});
         }
+        // Remember the node this submission belongs to, for the device-lost report.
+        snprintf(ctx->device->hang_node_name, sizeof(ctx->device->hang_node_name), "%s", tensor->name);
+        ctx->device->hang_node_op = tensor->op;
         ctx->submit_pending = true;
 
 #ifdef GGML_VULKAN_CHECK_RESULTS
@@ -16500,6 +16508,8 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
     ctx->device->diag_cgraph = nullptr;
     ctx->device->diag_prev_start = -1;
     ctx->device->diag_prev_end = -1;
+    ctx->device->hang_node_name[0] = '\0';
+    ctx->device->hang_node_op = GGML_OP_NONE;
 
     if (vk_instance.debug_utils_support) {
         ctx->device->debug_cmdbuf_idx = 0;
