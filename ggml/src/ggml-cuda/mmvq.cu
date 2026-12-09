@@ -988,12 +988,35 @@ static __global__ void mul_mat_vec_q(
     }
 }
 
+// Types with a measured gain from 4 rows per block on Hopper, see mul_mat_vec_q_moe_launch.
+static constexpr __host__ bool mmvq_moe_four_rows_type(ggml_type type) {
+    switch (type) {
+        case GGML_TYPE_Q4_0:
+        case GGML_TYPE_Q4_1:
+        case GGML_TYPE_Q5_0:
+        case GGML_TYPE_Q5_1:
+        case GGML_TYPE_Q8_0:
+        case GGML_TYPE_Q2_K:
+        case GGML_TYPE_Q3_K:
+        case GGML_TYPE_Q4_K:
+        case GGML_TYPE_Q5_K:
+        case GGML_TYPE_Q6_K:
+        case GGML_TYPE_IQ4_NL:
+        case GGML_TYPE_IQ4_XS:
+        case GGML_TYPE_MXFP4:
+            return true;
+        default:
+            return false;
+    }
+}
+
 // Dedicated MoE multi-token kernel.
 // Grid: (ceil(nrows_x / c_rows_per_block), nchannels_dst)
-// Block: (warp_size, ncols_dst) - each warp handles one token independently.
-// No shared memory reduction needed since each warp works alone.
-template <ggml_type type, int c_rows_per_block, bool has_fusion = false>
-__launch_bounds__(get_mmvq_mmid_max_batch_for_device<type>()*ggml_cuda_get_physical_warp_size(), 1)
+// Block: (warp_size, ncols_dst) for c_kwarps == 1, else (warp_size, c_kwarps, ncols_dst).
+// c_kwarps warps handle one token, each warp does a part of the K loop.
+// For c_kwarps > 1 the warps of a token add their sums in shared memory.
+template <ggml_type type, int c_rows_per_block, bool has_fusion = false, int c_kwarps = 1>
+__launch_bounds__(c_kwarps*get_mmvq_mmid_max_batch_for_device<type>()*ggml_cuda_get_physical_warp_size(), 1)
 static __global__ void mul_mat_vec_q_moe(
         const void * vx_ptr, const void * vy_ptr, const int32_t * ids_ptr, const ggml_cuda_mm_fusion_args_device fusion,
         float * dst_ptr,
@@ -1043,7 +1066,8 @@ static __global__ void mul_mat_vec_q_moe(
         }
     }
 
-    const uint32_t token_idx   = threadIdx.y;
+    const uint32_t token_idx   = c_kwarps == 1 ? threadIdx.y : threadIdx.z;
+    const int      kw          = c_kwarps == 1 ? 0 : threadIdx.y;
     const int      row0        = c_rows_per_block*blockIdx.x;
     const int      blocks_per_row_x = ncols_x / qk;
     constexpr int  blocks_per_iter  = vdr * warp_size / qi;
@@ -1058,12 +1082,16 @@ static __global__ void mul_mat_vec_q_moe(
     const int32_t id = shared_expert ? 0 : ids[channel_dst + token_idx * ids_stride];
     if (id < 0) {
         // a negative id skips the expert, its rows of the result are zero
-        if (threadIdx.x < c_rows_per_block && (c_rows_per_block == 1 || uint32_t(row0 + threadIdx.x) < nrows_x)) {
+        if (kw == 0 && threadIdx.x < c_rows_per_block && (c_rows_per_block == 1 || uint32_t(row0 + threadIdx.x) < nrows_x)) {
             dst[channel_dst*stride_channel_dst + token_idx*stride_col_dst + row0 + threadIdx.x] = 0.0f;
         }
-        return;
+        if constexpr (c_kwarps == 1) {
+            return;
+        }
     }
-    const uint32_t channel_x = id;
+    // for c_kwarps > 1 a skipped token does no K loop but must reach __syncthreads
+    const uint32_t channel_x   = id < 0 ? 0 : id;
+    const int      kbx_end     = id < 0 ? 0 : blocks_per_row_x;
     const uint32_t channel_y = fastmodulo(channel_dst, nchannels_y);
 
     const block_q8_1 * y = ((const block_q8_1 *) vy) + channel_y*stride_channel_y + token_idx*stride_col_y;
@@ -1073,7 +1101,7 @@ static __global__ void mul_mat_vec_q_moe(
     float tmp[c_rows_per_block] = {0.0f};
     float tmp_gate[c_rows_per_block] = {0.0f};
 
-    for (int kbx = threadIdx.x / (qi/vdr); kbx < blocks_per_row_x; kbx += blocks_per_iter) {
+    for (int kbx = threadIdx.x / (qi/vdr) + kw*blocks_per_iter; kbx < kbx_end; kbx += c_kwarps*blocks_per_iter) {
         const int kby = kbx * (qk/QK8_1);
         const int kqs = vdr * (threadIdx.x % (qi/vdr));
 
@@ -1097,6 +1125,44 @@ static __global__ void mul_mat_vec_q_moe(
         if constexpr (has_fusion) {
             if (use_gate) {
                 tmp_gate[i] = i == 0 ? warp_reduce_sum<warp_size, true>(tmp_gate[i]) : warp_reduce_sum<warp_size>(tmp_gate[i]);
+            }
+        }
+    }
+
+    if constexpr (c_kwarps > 1) {
+        constexpr int max_tokens = get_mmvq_mmid_max_batch_for_device<type>();
+        __shared__ float sum_x[max_tokens][c_kwarps][c_rows_per_block];
+        __shared__ float sum_gate[has_fusion ? max_tokens : 1][c_kwarps][c_rows_per_block];
+#pragma unroll
+        for (int i = 0; i < c_rows_per_block; ++i) {
+            if (threadIdx.x == i) {
+                sum_x[token_idx][kw][i] = tmp[i];
+                if constexpr (has_fusion) {
+                    if (use_gate) {
+                        sum_gate[token_idx][kw][i] = tmp_gate[i];
+                    }
+                }
+            }
+        }
+        __syncthreads();
+        if (kw != 0 || id < 0) {
+            return;
+        }
+#pragma unroll
+        for (int i = 0; i < c_rows_per_block; ++i) {
+            tmp[i] = 0.0f;
+#pragma unroll
+            for (int w = 0; w < c_kwarps; ++w) {
+                tmp[i] += sum_x[token_idx][w][i];
+            }
+            if constexpr (has_fusion) {
+                if (use_gate) {
+                    tmp_gate[i] = 0.0f;
+#pragma unroll
+                    for (int w = 0; w < c_kwarps; ++w) {
+                        tmp_gate[i] += sum_gate[token_idx][w][i];
+                    }
+                }
             }
         }
     }
@@ -1205,29 +1271,63 @@ static void mul_mat_vec_q_moe_launch(
         const uint32_t stride_row_x, const uint32_t stride_col_y, const uint32_t stride_col_dst,
         const uint32_t stride_channel_x, const uint32_t stride_channel_y, const uint32_t stride_channel_dst,
         const uint32_t ncols_dst, const uint32_t ids_stride,
-        const int warp_size, const int nchannels_dst, cudaStream_t stream) {
-
-    constexpr int rows_per_block = 2; // 2 gives best perf based on tuning
-    const int64_t nblocks_rows = (nrows_x + rows_per_block - 1) / rows_per_block;
-    const dim3 block_nums(nblocks_rows, nchannels_dst + (fusion.shared_up != nullptr));
-    const dim3 block_dims(warp_size, ncols_dst);
-    const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(block_nums, block_dims, 0, stream);
+        const int warp_size, const int nchannels_dst, const int cc, cudaStream_t stream) {
 
     const bool has_fusion = fusion.gate != nullptr || fusion.x_bias != nullptr || fusion.gate_bias != nullptr ||
                             fusion.x_scale != nullptr || fusion.gate_scale != nullptr;
 
+    // Measured on Hopper (H200) only. On Ampere (A40) 4 rows per block are slower.
+    constexpr bool c_four_rows = mmvq_moe_four_rows_type(type);
+    constexpr bool c_split_k   = type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K;
+
+    int rows_per_block = 2; // 2 gives best perf based on tuning
+    int kwarps         = 1;
+    if ((c_four_rows || c_split_k) && cc == GGML_CUDA_CC_HOPPER) {
+        constexpr int qk  = ggml_cuda_type_traits<type>::qk;
+        constexpr int qi  = ggml_cuda_type_traits<type>::qi;
+        constexpr int vdr = get_vdr_mmvq(type);
+        const int blocks_per_iter = vdr * warp_size / qi;
+        const int iters           = (ncols_x/qk + blocks_per_iter - 1) / blocks_per_iter;
+
+        if (c_four_rows && !has_fusion && iters <= 2 && nrows_x % 4 == 0) {
+            // With only 1 or 2 K iterations, more rows give each warp more loads in flight (observation).
+            // The kernel loads all rows of a block, so nrows_x must be a multiple of 4.
+            rows_per_block = 4;
+        } else if (c_split_k && fusion.gate != nullptr && iters > 1 && ncols_dst <= 3) {
+            // Gate and up double the loads of a K iteration, 2 warps per token halve the K loop (observation).
+            kwarps = 2;
+        }
+    }
+
+    const auto launch = [&](auto kernel) {
+        const int64_t nblocks_rows = (nrows_x + rows_per_block - 1) / rows_per_block;
+        const dim3 block_nums(nblocks_rows, nchannels_dst + (fusion.shared_up != nullptr));
+        const dim3 block_dims = kwarps == 1 ? dim3(warp_size, ncols_dst) : dim3(warp_size, kwarps, ncols_dst);
+        const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(block_nums, block_dims, 0, stream);
+
+        ggml_cuda_kernel_launch(kernel, launch_params,
+            vx, vy, ids, fusion, dst, ncols_x, nchannels_y, nrows_x,
+            stride_row_x, stride_col_y, stride_col_dst,
+            stride_channel_x, stride_channel_y, stride_channel_dst,
+            ncols_dst, ids_stride);
+    };
+
+    if constexpr (c_four_rows) {
+        if (rows_per_block == 4) {
+            launch(mul_mat_vec_q_moe<type, 4, false>);
+            return;
+        }
+    }
+    if constexpr (c_split_k) {
+        if (kwarps == 2) {
+            launch(mul_mat_vec_q_moe<type, 2, true, 2>);
+            return;
+        }
+    }
     if (has_fusion) {
-        ggml_cuda_kernel_launch(mul_mat_vec_q_moe<type, rows_per_block, true>, launch_params,
-            vx, vy, ids, fusion, dst, ncols_x, nchannels_y, nrows_x,
-            stride_row_x, stride_col_y, stride_col_dst,
-            stride_channel_x, stride_channel_y, stride_channel_dst,
-            ncols_dst, ids_stride);
+        launch(mul_mat_vec_q_moe<type, 2, true>);
     } else {
-        ggml_cuda_kernel_launch(mul_mat_vec_q_moe<type, rows_per_block, false>, launch_params,
-            vx, vy, ids, fusion, dst, ncols_x, nchannels_y, nrows_x,
-            stride_row_x, stride_col_y, stride_col_dst,
-            stride_channel_x, stride_channel_y, stride_channel_dst,
-            ncols_dst, ids_stride);
+        launch(mul_mat_vec_q_moe<type, 2, false>);
     }
 }
 
@@ -1327,7 +1427,7 @@ static void mul_mat_vec_q_switch_ncols_dst(
             vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, nrows_x,
             stride_row_x, stride_col_y, stride_col_dst,
             stride_channel_x, stride_channel_y, stride_channel_dst,
-            ncols_dst, ids_stride, warp_size, nchannels_dst, stream);
+            ncols_dst, ids_stride, warp_size, nchannels_dst, cc, stream);
         return;
     }
 
