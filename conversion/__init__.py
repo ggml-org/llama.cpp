@@ -339,7 +339,6 @@ TEXT_MODEL_MAP: dict[str, str] = {
     "XverseForCausalLM": "xverse",
     "YoutuForCausalLM": "deepseek",
     "YoutuVLForConditionalGeneration": "deepseek",
-    "ZayaForCausalLM": "zaya1",
     "ZambaForCausalLM": "zamba",
     "Zamba2ForCausalLM": "zamba2",
     "Inkling2ForCausalLM": "inkling2",
