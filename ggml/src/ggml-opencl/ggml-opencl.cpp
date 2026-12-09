@@ -10,17 +10,8 @@
 static ggml_backend_opencl_context * ggml_cl_init(ggml_backend_dev_t dev);
 static bool ggml_opencl_is_device_supported(ggml_backend_dev_t dev);
 
-// Keep the queue's producer and consumer off a big.LITTLE CPU's little cores: decode is a stream
-// of small dispatches, and the scheduler parks the seemingly idle process on little cores, which
-// cannot submit fast enough. Parts with no little cores are left alone.
-// GGML_OPENCL_PIN_DRIVER_CORES=0 opts out.
 #ifdef __linux__
-
-// Every core that is not a slow core, judged by the scheduler's cpu_capacity (>= two thirds of
-// the maximum) rather than clock. Two thirds, not half: the Adreno 850's two non-prime clusters
-// (0.59 and 0.63 of the maximum) cannot keep its decode fed, while the 840's slower cluster
-// (0.74) and the 740's A715s (0.83) can. False if there are no slow cores or no published
-// capacities. Read once.
+// keep the queue's producer and consumer off a big.LITTLE CPU's little cores.
 static bool ggml_cl_fast_cores(cpu_set_t * set) {
     struct fast_cores {
         cpu_set_t set;
@@ -50,6 +41,7 @@ static bool ggml_cl_fast_cores(cpu_set_t * set) {
         }
 
         for (int i = 0; i < n; i++) {
+            // an empirical ratio
             if (3*cap[i] >= 2*biggest) {
                 CPU_SET(i, &res.set);
             }
@@ -69,8 +61,11 @@ static bool ggml_cl_fast_cores(cpu_set_t * set) {
 }
 
 static bool ggml_cl_pin_cores_enabled() {
-    const char * env = getenv("GGML_OPENCL_PIN_DRIVER_CORES");
-    return !env || atoi(env) != 0;
+    static const bool enabled = [] {
+        const char * env = getenv("GGML_OPENCL_PIN_DRIVER_CORES");
+        return !env || atoi(env) != 0;
+    }();
+    return enabled;
 }
 
 static bool ggml_cl_pin_current(cpu_set_t * prev_out) {
