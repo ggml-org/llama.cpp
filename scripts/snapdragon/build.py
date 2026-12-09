@@ -108,7 +108,9 @@ def main():
     parser.add_argument("--debug", action="store_true", help="Build in debug mode (uses -debug presets instead of -release)")
     parser.add_argument("--hex-debug", "--hexagon-debug", action="store_true", help="Enable Hexagon HTP debug output (sets GGML_HEXAGON_HTP_DEBUG=ON)")
     parser.add_argument("--stub", "--hex-stub", action="store_true", help="Build Hexagon backend in stub mode (sets GGML_HEXAGON_STUB=ON)")
-    parser.add_argument("--hex-only", "--hexagon-only", action="store_true", help="Only build and push ggml-hexagon and libggml-htp libraries")
+    backend_options = parser.add_mutually_exclusive_group()
+    backend_options.add_argument("--hex-only", "--hexagon-only", action="store_true", help="Only build and push ggml-hexagon and libggml-htp libraries")
+    backend_options.add_argument("--opencl-only", action="store_true", help="Build applications with OpenCL enabled and Hexagon disabled")
     parser.add_argument("--hex-arch", choices=["v73", "v75", "v79", "v81", "v85", "73", "75", "79", "81", "85"], help="Specific Hexagon DSP architecture to build with --hex-only (default: all)")
 
     # Push options
@@ -132,8 +134,8 @@ def main():
         args.no_docker = True
         if platform.system() != "Windows":
             logger.warning("Warning: Windows compilation is intended to run on Windows arm64 hosts.")
-        os.environ.update(validate_windows_sdks(hex_only=args.hex_only))
-    elif target_type == "android" and args.no_docker:
+        os.environ.update(validate_windows_sdks(hex_only=args.hex_only, opencl_only=args.opencl_only))
+    elif target_type == "android" and args.no_docker and not args.opencl_only:
         toolchain = load_hexagon_toolchain()
         os.environ.update(toolchain["validate_toolchain"](toolchain["load_manifest"](), target="android"))
 
@@ -208,6 +210,8 @@ def main():
     hex_stub_arg = f"-DGGML_HEXAGON_STUB={'ON' if args.stub else 'OFF'}"
     if args.hex_only:
         hex_debug_arg += " -DGGML_OPENCL=OFF"
+    elif args.opencl_only:
+        hex_debug_arg += " -DGGML_HEXAGON=OFF -DGGML_OPENCL=ON"
 
     if args.no_docker:
         # Native/local host build
@@ -243,11 +247,12 @@ def main():
     else:
         # Docker-based build
         logger.info("Running Docker-based cross-compilation build...")
-        if target_type == "android":
+        if target_type == "android" and not args.opencl_only:
             toolchain = load_hexagon_toolchain()
             image = toolchain["container_image"](toolchain["load_manifest"](), args.toolchain_version, args.toolchain_url)
         else:
-            image = f"{args.toolchain_url or 'ghcr.io/snapdragon-toolchain'}/arm64-linux:{args.toolchain_version or 'v0.8'}"
+            image_name = "arm64-android" if target_type == "android" else "arm64-linux"
+            image = f"{args.toolchain_url or 'ghcr.io/snapdragon-toolchain'}/{image_name}:{args.toolchain_version or 'v0.8'}"
 
         install_prefix_container = f"/workspace/{install_dir}/llama.cpp"
 

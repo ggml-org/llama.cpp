@@ -43,6 +43,8 @@ python ggml\src\ggml-hexagon\toolchain.py validate --target windows
 
 Select the SDKs to install with `--hexagon` and `--opencl`; use both to prepare a dual-backend build. An explicit Hexagon version must remain compatible with the local ggml manifest. SDK versions install side by side, so you can switch versions without deleting an existing installation. Use `--force` to reinstall the selected SDKs. Use a new CMake build directory after each switch because CMake caches the SDK paths. `build.py --target windows --hex-only` validates only the Hexagon SDK and disables OpenCL.
 
+The standard Snapdragon preset enables both backends. For a full Hexagon-only application build, configure that preset with `-DGGML_OPENCL=OFF`, then build all targets before installing. `--hex-only` builds only the backend and skeleton targets. For an OpenCL-only application build, use `build.py --target windows --opencl-only`, or configure with `-DGGML_HEXAGON=OFF -DGGML_OPENCL=ON`. OpenCL-only builds validate only the OpenCL SDK and do not consume the Hexagon manifest. Use separate build directories for each configuration.
+
 Either use the trimmed down version (optimized for CI) from
 
     https://github.com/snapdragon-toolchain/opencl-sdk/releases/download/v2.3.2/adreno-opencl-sdk-v2.3.2-arm64-wos.tar.xz

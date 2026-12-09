@@ -12,7 +12,7 @@ These Docker images include the Android NDK, OpenCL SDK, Hexagon SDK, CMake, and
 The unified build utility (`scripts/snapdragon/build.py`) automatically pulls
 and orchestrates these containers to perform target compilation.
 You only need to ensure that Docker (or Docker Desktop on macOS/Windows) is running on your host machine.
-The local ggml manifest also selects compatible Hexagon SDK, Tools, and Android NDK versions. Native builds and direct CMake builds validate the installed toolchain against it. `--toolchain-version` and `--toolchain-url` override Android container selection; the container must still pass validation. `--hex-only` disables OpenCL for a Hexagon-only build.
+The local ggml manifest also selects compatible Hexagon SDK, Tools, and Android NDK versions. Native builds and direct CMake builds with Hexagon enabled validate the installed toolchain against it. `--toolchain-version` and `--toolchain-url` override Android container selection; Hexagon builds must still pass validation. `--hex-only` disables OpenCL and builds only Hexagon libraries. `--opencl-only` builds applications with Hexagon disabled and does not consume the Hexagon manifest; Android OpenCL-only builds use the v0.8 container tag by default.
 Specific setup, build, and installation details for Linux and Windows on Snapdragon platforms are documented in:
 * [Linux on Snapdragon guide](linux.md)
 * [Windows on Snapdragon guide](windows.md)
