@@ -4,7 +4,7 @@
 
 #include "hvx-exp.h"
 #include "hvx-utils.h"
-#include "hmx-fa-kernels.h"
+#include "hmx-fa-fp16-kernels.h"
 #include "hmx-queue.h"
 #include "hmx-utils.h"
 

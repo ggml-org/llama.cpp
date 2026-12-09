@@ -3,14 +3,20 @@
 #include <map>
 #include <openvino/core/type/element_type.hpp>
 #include <openvino/core/visibility.hpp>
+#include <openvino/op/add.hpp>
 #include <openvino/op/broadcast.hpp>
 #include <openvino/op/constant.hpp>
 #include <openvino/op/convert.hpp>
 #include <openvino/op/divide.hpp>
 #include <openvino/op/multiply.hpp>
+#include <openvino/op/reduce_mean.hpp>
 #include <openvino/op/reduce_sum.hpp>
+#include <openvino/op/reshape.hpp>
 #include <openvino/op/sqrt.hpp>
+#include <openvino/op/squeeze.hpp>
 #include <openvino/op/tile.hpp>
+#include <openvino/op/unsqueeze.hpp>
+#include <openvino/op/util/gather_base.hpp>
 #include <openvino/pass/pattern/op/wrap_type.hpp>
 #include <unordered_set>
 #include <vector>
@@ -91,7 +97,89 @@ void keep_island_in_fp32(const std::vector<std::shared_ptr<ov::Node>> & island) 
         }
     }
 }
+
+// true when node is x * (c / Sqrt(ReduceMean(x * x) + eps)), the RMS_NORM translation
+bool is_rms_norm_of(const std::shared_ptr<ov::Node> & node, const ov::Output<ov::Node> & x) {
+    if (!ov::is_type<ov::op::v1::Multiply>(node)) {
+        return false;
+    }
+    for (size_t i = 0; i < 2; ++i) {
+        if (node->input_value(i) != x) {
+            continue;
+        }
+        auto div = ov::as_type_ptr<ov::op::v1::Divide>(node->get_input_node_shared_ptr(1 - i));
+        auto sqrt = div ? ov::as_type_ptr<ov::op::v0::Sqrt>(div->get_input_node_shared_ptr(1)) : nullptr;
+        auto add = sqrt ? ov::as_type_ptr<ov::op::v1::Add>(sqrt->get_input_node_shared_ptr(0)) : nullptr;
+        auto mean = add ? ov::as_type_ptr<ov::op::v1::ReduceMean>(add->get_input_node_shared_ptr(0)) : nullptr;
+        auto square = mean ? ov::as_type_ptr<ov::op::v1::Multiply>(mean->get_input_node_shared_ptr(0)) : nullptr;
+        if (square && square->input_value(0) == x && square->input_value(1) == x) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// rms_norm(x) * w
+bool is_post_norm(const std::shared_ptr<ov::Node> & node) {
+    if (!ov::is_type<ov::op::v1::Multiply>(node)) {
+        return false;
+    }
+    for (size_t i = 0; i < 2; ++i) {
+        auto norm = node->get_input_node_shared_ptr(i);
+        if (ov::is_type<ov::op::v1::Multiply>(norm) &&
+            (is_rms_norm_of(norm, norm->input_value(0)) || is_rms_norm_of(norm, norm->input_value(1)))) {
+            return true;
+        }
+    }
+    return false;
+}
 }  // namespace
+
+bool GatherResidualAddends::run_on_model(const std::shared_ptr<ov::Model> & model) {
+    std::unordered_set<const ov::Node *> residuals;
+    bool changed = false;
+    for (const auto & node : model->get_ordered_ops()) {
+        if (!ov::is_type<ov::op::v1::Add>(node) ||
+            !(is_post_norm(node->get_input_node_shared_ptr(0)) || is_post_norm(node->get_input_node_shared_ptr(1)))) {
+            continue;
+        }
+        residuals.insert(node.get());
+        for (size_t i = 0; i < 2; ++i) {
+            // output rows gathered from the previous residual (get_rows on the last layer)
+            std::vector<std::shared_ptr<ov::Node>> path;
+            auto src = node->get_input_node_shared_ptr(i);
+            while (ov::is_type<ov::op::util::GatherBase>(src) || ov::is_type<ov::op::v1::Reshape>(src) ||
+                   ov::is_type<ov::op::v0::Squeeze>(src) || ov::is_type<ov::op::v0::Unsqueeze>(src)) {
+                path.push_back(src);
+                src = src->get_input_node_shared_ptr(0);
+            }
+            if (path.empty() || !residuals.count(src.get()) ||
+                src->get_input_partial_shape(0) != src->get_output_partial_shape(0) ||
+                src->get_input_partial_shape(1) != src->get_output_partial_shape(0)) {
+                continue;
+            }
+            // gather both addends and add them after, so the residual is an Add again and the GPU plugin's
+            // Gemma 3 pattern RMS(Add(Add, RMS)) keeps the last layer in f32
+            ov::OutputVector rows;
+            for (const auto & addend : src->input_values()) {
+                ov::Output<ov::Node> cur = addend;
+                for (auto it = path.rbegin(); it != path.rend(); ++it) {
+                    auto inputs = (*it)->input_values();
+                    inputs[0] = cur;
+                    auto clone = (*it)->clone_with_new_inputs(inputs);
+                    if (ov::is_type<ov::op::util::GatherBase>(clone)) {
+                        ov::disable_conversion(clone, ov::element::f16);
+                    }
+                    cur = clone;
+                }
+                rows.push_back(cur);
+            }
+            node->input(i).replace_source_output(std::make_shared<ov::op::v1::Add>(rows[0], rows[1]));
+            changed = true;
+        }
+    }
+    return changed;
+}
 
 KeepSumSquareFP32::KeepSumSquareFP32() {
     auto square = ov::pass::pattern::wrap_type<ov::op::v1::Multiply>();

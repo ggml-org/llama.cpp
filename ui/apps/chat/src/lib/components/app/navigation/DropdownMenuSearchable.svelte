@@ -87,11 +87,7 @@
 
 {#if footer}
 	<div class={['z-20 bg-popover py-1.5', scrollport ? 'shrink-0' : 'sticky bottom-0']}>
-		<div
-			aria-orientation="horizontal"
-			class="h-px bg-border/20 mb-1.5 mx-1.5"
-			role="separator"
-		></div>
+		<div aria-orientation="horizontal" class="h-px bg-border/20 mb-1.5 mx-2" role="separator"></div>
 
 		{@render footer()}
 	</div>

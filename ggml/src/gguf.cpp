@@ -554,6 +554,10 @@ static struct gguf_context * gguf_init_from_reader(const struct gguf_reader & gr
                 GGML_LOG_ERROR("%s: key %" PRIi64 " is empty\n", __func__, i);
                 ok = false;
             }
+            if (ok && key.find('\0') != std::string::npos) {
+                GGML_LOG_ERROR("%s: key %" PRIi64 " contains a NUL byte\n", __func__, i);
+                ok = false;
+            }
             if (ok && !seen_keys.insert(key).second) {
                 GGML_LOG_ERROR("%s: duplicate key '%s' for KV pair %" PRIi64 "\n", __func__, key.c_str(), i);
                 ok = false;
@@ -635,6 +639,11 @@ static struct gguf_context * gguf_init_from_reader(const struct gguf_reader & gr
             } catch (std::bad_alloc &) {
                 GGML_LOG_ERROR("%s: encountered bad_alloc error while reading tensor name %" PRIi64 "\n", __func__, i);
                 ok = false;
+            }
+            if (ok && name.find('\0') != std::string::npos) {
+                GGML_LOG_ERROR("%s: tensor name %" PRIi64 " contains a NUL byte\n", __func__, i);
+                ok = false;
+                break;
             }
             if (name.length() >= GGML_MAX_NAME) {
                 GGML_LOG_ERROR("%s: tensor name %" PRIi64 " is too long: %zu >= %d\n", __func__, i, name.length(), GGML_MAX_NAME);

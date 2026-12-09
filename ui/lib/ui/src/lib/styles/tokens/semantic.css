@@ -75,6 +75,9 @@
 	/* one red for every danger state: the danger action is the status fill itself, the alerts' red */
 	--action-danger: var(--fill-danger);
 	--action-danger-hover: color-mix(in oklch, var(--action-danger) 90%, transparent);
+	/* the quiet danger action: red text on a faint wash of the same red, stronger on hover */
+	--action-danger-secondary: color-mix(in oklch, var(--fill-danger) 8%, transparent);
+	--action-danger-secondary-hover: color-mix(in oklch, var(--fill-danger) 16%, transparent);
 	--action-quiet: color-mix(in oklch, var(--neutral-100) 30%, transparent);
 	--action-quiet-hover: var(--neutral-100);
 	--action-ghost-hover: color-mix(in oklch, var(--neutral-500) 10%, transparent);
@@ -174,6 +177,8 @@
 	/* the same red as every danger state, as matte glass: the status fill, frosted and translucent over the page */
 	--action-danger: color-mix(in oklch, var(--fill-danger) 58%, transparent);
 	--action-danger-hover: color-mix(in oklch, var(--fill-danger) 68%, transparent);
+	--action-danger-secondary: color-mix(in oklch, var(--fill-danger) 12%, transparent);
+	--action-danger-secondary-hover: color-mix(in oklch, var(--fill-danger) 22%, transparent);
 	--action-quiet: color-mix(in oklch, var(--neutral-400) 15%, transparent);
 	--action-quiet-hover: color-mix(in oklch, var(--neutral-400) 25%, transparent);
 	--action-ghost-hover: color-mix(in oklch, var(--neutral-400) 10%, transparent);
@@ -196,7 +201,7 @@
 @theme inline {
 	/* type roles: text-body, text-label-sm, ... set size and line height. Labels, the title and the heading set
 	   their weight too; body and caption text takes the weight around it, regular unless a parent says otherwise.
-	   Sizes are 10, 12, 14, 16, 18, 24 and 30px; a line height is written as Tailwind writes its own, the line in rem
+	   Sizes are 10, 12, 13, 14, 16, 18, 24 and 30px; a line height is written as Tailwind writes its own, the line in rem
 	   over the size, so text nested in a role keeps the same proportion */
 	--text-body: 1rem;
 	--text-body--line-height: calc(1.5 / 1);
@@ -210,6 +215,9 @@
 	--text-label-sm--font-weight: 500;
 	--text-caption: 0.75rem;
 	--text-caption--line-height: calc(1 / 0.75);
+	/* a caption a touch larger, for a quiet control in a line of its own: a chip under the composer */
+	--text-caption-lg: 0.8125rem;
+	--text-caption-lg--line-height: calc(1 / 0.8125);
 	/* the smallest text: a tag, a compact badge, a count */
 	--text-caption-sm: 0.625rem;
 	--text-caption-sm--line-height: calc(0.875 / 0.625);

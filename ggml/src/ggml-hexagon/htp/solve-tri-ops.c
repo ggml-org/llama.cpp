@@ -356,19 +356,14 @@ int op_solve_tri(struct htp_ops_context * octx) {
     const struct htp_tensor * src1 = octx->src[1];
     const struct htp_tensor * dst  = octx->dst;
 
-    if ((src0->type != HTP_TYPE_F32 && src0->type != HTP_TYPE_F16) ||
-        (src1->type != HTP_TYPE_F32 && src1->type != HTP_TYPE_F16) ||
-        (dst->type  != HTP_TYPE_F32 && dst->type  != HTP_TYPE_F16)) {
-        return HTP_STATUS_NO_SUPPORT;
-    }
-
     const struct htp_solve_tri_kernel_params * kparams =
         (const struct htp_solve_tri_kernel_params *) octx->kernel_params;
 
     const uint32_t col_block     = kparams->col_block;
     const uint32_t k_chunks      = kparams->k_chunks;
     const uint32_t total_batches = kparams->total_batches;
-    const bool     batched       = (kparams->batched != 0);
+    const bool     batched       = (kparams->flags & HTP_SOLVE_TRI_FLAG_BATCHED) != 0;
+    const uint32_t a_full        = (kparams->flags & HTP_SOLVE_TRI_FLAG_A_FULL) ? 1 : 0;
     const uint8_t  a_f16         = (src0->type == HTP_TYPE_F16) ? 1 : 0;
     const uint8_t  b_f16         = (src1->type == HTP_TYPE_F16) ? 1 : 0;
     const uint8_t  x_f16         = (dst->type  == HTP_TYPE_F16) ? 1 : 0;
@@ -400,7 +395,7 @@ int op_solve_tri(struct htp_ops_context * octx) {
     const uint32_t n_hvx = octx->n_hvx;
 
     struct htp_solve_tri_vtcm_layout layout;
-    htp_solve_tri_vtcm_layout_build(&layout, src0->ne[0], kparams->a_full, n_hvx);
+    htp_solve_tri_vtcm_layout_build(&layout, src0->ne[0], a_full, n_hvx);
     if (octx->ctx->vtcm_size < layout.total_bytes) {
         FARF(ERROR, "solve-tri: VTCM size %zu is too small, needed %zu\n", octx->ctx->vtcm_size, layout.total_bytes);
         return HTP_STATUS_VTCM_TOO_SMALL;
@@ -421,7 +416,7 @@ int op_solve_tri(struct htp_ops_context * octx) {
         .job_start        = job_start,
         .k_chunks         = k_chunks,
         .col_block        = col_block,
-        .a_full           = kparams->a_full,
+        .a_full           = a_full,
         .a_f16            = a_f16,
         .b_f16            = b_f16,
         .x_f16            = x_f16,

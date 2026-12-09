@@ -23,7 +23,8 @@ void load_a_to_shmem(const uint pos_a, const uint row, const uint col, const uin
     if (ALIGNED != 0) {
         const uint idx = pos_a + col * p.stride_a / LOAD_VEC_A + row;
         const uint k_pair = row * LOAD_VEC_A / 2;
-        FLOAT_TYPEV8 aa = FLOAT_TYPEV8(data_a[idx]);
+        const bool valid = ALIGNED != ALIGNED_K_TAIL || block + row * LOAD_VEC_A < end_k;
+        FLOAT_TYPEV8 aa = valid ? FLOAT_TYPEV8(data_a[idx]) : FLOAT_TYPEV8(0.0);
         store_a(col, k_pair,     aa[0].xy);
         store_a(col, k_pair + 1, aa[0].zw);
         store_a(col, k_pair + 2, aa[1].xy);
@@ -34,7 +35,8 @@ void load_a_to_shmem(const uint pos_a, const uint row, const uint col, const uin
     if (ALIGNED != 0) {
         const uint idx = pos_a + col * p.stride_a / LOAD_VEC_A + row;
         const uint k_pair = row * LOAD_VEC_A / 2;
-        FLOAT_TYPEV4 aa = FLOAT_TYPEV4(data_a[idx]);
+        const bool valid = ALIGNED != ALIGNED_K_TAIL || block + row * LOAD_VEC_A < end_k;
+        FLOAT_TYPEV4 aa = valid ? FLOAT_TYPEV4(data_a[idx]) : FLOAT_TYPEV4(0.0);
         store_a(col, k_pair,     aa.xy);
         store_a(col, k_pair + 1, aa.zw);
         return;
@@ -345,6 +347,26 @@ void load_a_to_shmem(const uint pos_a, const uint row, const uint col, const uin
     store_a(col, eff_row + 4, FLOAT_TYPEV2(kvalues_mxfp4[vui  >>  4] * d,
                                             kvalues_mxfp4[vui2 >>  4] * d));
 #endif
+#elif defined(DATA_A_F8_E4M3)
+#if LOAD_VEC_A == 4
+            if (ALIGNED != 0) {
+                const uint idx = pos_a + col * p.stride_a / LOAD_VEC_A + row;
+                const uint k_pair = row * LOAD_VEC_A / 2;
+                FLOAT_TYPEV4 aa = FLOAT_TYPEV4(e4m3_to_fp32(data_a[idx]));
+                store_a(col, k_pair,     aa.xy);
+                store_a(col, k_pair + 1, aa.zw);
+                return;
+            }
+#endif
+            const uint idx = pos_a + col * p.stride_a + row * 2;
+            if (idx_m < p.M && block + row * 2 + 1 < end_k) {
+                store_a(col, row, FLOAT_TYPEV2(e4m3_to_fp32(data_a_scalar[idx]),
+                                               e4m3_to_fp32(data_a_scalar[idx + 1])));
+            } else if (idx_m < p.M && block + row * 2 < end_k) {
+                store_a(col, row, FLOAT_TYPEV2(e4m3_to_fp32(data_a_scalar[idx]), 0.0f));
+            } else {
+                store_a(col, row, FLOAT_TYPEV2(0.0f));
+            }
 #else
     if (MmTypeA == GGML_TYPE_Q4_0) {
         const uint idx = pos_a + col * p.stride_a / mm_load_vec_a() + row;
@@ -643,7 +665,8 @@ void load_b_to_shmem(const uint pos_b, const uint row, const uint col, const uin
         // Not supported for b_type bf16 because bf16mat2x4 does not exist
         const uint idx = pos_b + col * p.stride_b / LOAD_VEC_B + row;
         const uint buf_idx = col * SHMEM_STRIDE + row * LOAD_VEC_B / 2;
-        FLOAT_TYPEV8 bb = FLOAT_TYPEV8(data_b[idx]);
+        const bool valid = ALIGNED != ALIGNED_K_TAIL || block + row * LOAD_VEC_B < end_k;
+        FLOAT_TYPEV8 bb = valid ? FLOAT_TYPEV8(data_b[idx]) : FLOAT_TYPEV8(0.0);
         buf_b[buf_idx + 0] = bb[0].xy;
         buf_b[buf_idx + 1] = bb[0].zw;
         buf_b[buf_idx + 2] = bb[1].xy;
@@ -657,7 +680,8 @@ void load_b_to_shmem(const uint pos_b, const uint row, const uint col, const uin
 #if defined(DATA_B_BF16)
         FLOAT_TYPEV4 bb = FLOAT_TYPEV4(TO_FLOAT_TYPE(data_b[idx]));
 #else
-        FLOAT_TYPEV4 bb = FLOAT_TYPEV4(data_b[idx]);
+        const bool valid = ALIGNED != ALIGNED_K_TAIL || block + row * LOAD_VEC_B < end_k;
+        FLOAT_TYPEV4 bb = valid ? FLOAT_TYPEV4(data_b[idx]) : FLOAT_TYPEV4(0.0);
 #endif
         buf_b[buf_idx + 0] = bb.xy;
         buf_b[buf_idx + 1] = bb.zw;

@@ -139,3 +139,9 @@ OpenVINO:
             - ggml/include/ggml-openvino.h
             - ggml/src/ggml-openvino/**
             - docs/backend/OPENVINO.md
+HRX:
+    - changed-files:
+        - any-glob-to-any-file:
+            - ggml/include/ggml-hrx.h
+            - ggml/src/ggml-hrx/**
+            - docs/backend/HRX.md
