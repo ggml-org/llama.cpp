@@ -4,6 +4,7 @@
 #include "hrx-interop-utils.h"
 #include "hip/hip-kernel-loader.h"
 #include "hip/hip-kernel-registry.h"
+#include "runtime/publication-timeout.h"
 
 #include <atomic>
 #include <condition_variable>
@@ -24,6 +25,9 @@ static const char * disclosed(const char * detail) {
 static const char * disclosed(const std::string & detail) {
     return disclosed(detail.c_str());
 }
+
+// One retry: a straggling publication on top of a second one is a publication problem, not a kernel problem.
+static constexpr int kPublicationTimeoutRetries = 1;
 
 static ggml_hrx_loom_jit_source_format to_jit_source_format(KernelSourceFormat format) {
     switch (format) {
@@ -180,12 +184,19 @@ static std::shared_ptr<KernelExecutable> load_kernel_executable(const KernelExec
             executable->workload_parameter_names.emplace_back(parameter.name != nullptr ? parameter.name : "");
         }
     }
-    if (ErrorResult error =
-            take_status(hrx_executable_load_data(context.device, compiled.hsaco_data, compiled.hsaco_size, "amdgpu",
-                                                 context.target, &executable->executable))) {
-        error_message = "load " + key + ": " + *error;
-        GGML_LOG_ERROR("%s: %s\n", __func__, disclosed(error_message));
-        return nullptr;
+    for (int attempt = 0;; ++attempt) {
+        ErrorResult error = take_status(hrx_executable_load_data(context.device, compiled.hsaco_data,
+                                                                 compiled.hsaco_size, "amdgpu", context.target,
+                                                                 &executable->executable));
+        if (!error) {
+            break;
+        }
+        if (attempt >= kPublicationTimeoutRetries || !is_publication_timeout(*error)) {
+            error_message = "load " + key + ": " + *error;
+            GGML_LOG_ERROR("%s: %s\n", __func__, disclosed(error_message));
+            return nullptr;
+        }
+        GGML_LOG_WARN("%s: load %s: %s; retrying the publication\n", __func__, disclosed(key), disclosed(*error));
     }
     if (ErrorResult error = take_status(hrx_executable_lookup_export_by_name(executable->executable, definition.name,
                                                                              &executable->export_ordinal))) {
