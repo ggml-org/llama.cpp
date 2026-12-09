@@ -116,6 +116,19 @@ void ggml_vk_dsv4_hc_post(ggml_backend_vk_context * ctx, vk_context& subctx, con
 void ggml_vk_top_k_mask(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_tensor * dst);
 void ggml_vk_mul_mat(ggml_backend_vk_context * ctx, vk_context& subctx, const struct ggml_cgraph * cgraph, int node_idx);
 bool ggml_vk_use_mul_mat_vec_id(const struct ggml_cgraph * cgraph, int node_idx);
+// Which shader ggml_vk_mul_mat uses for a MUL_MAT node.
+enum vk_mul_mat_path {
+    VK_MUL_MAT_SPLIT_M,        // A is too large for one binding: matmul over blocks of rows
+    VK_MUL_MAT_FWHT,           // A is a Hadamard matrix
+    VK_MUL_MAT_VEC_P021,       // mat-vec, 0213-permuted f16 A
+    VK_MUL_MAT_VEC_NC,         // mat-vec, non-contiguous f16 A
+    VK_MUL_MAT_VEC_TRANSPOSED, // one output row: B^T*A as a mat-vec
+    VK_MUL_MAT_VEC,            // mat-vec (mul_mat_vec*.comp)
+    VK_MUL_MAT_MAT,            // matmul
+};
+vk_mul_mat_path ggml_vk_mul_mat_path(const ggml_backend_vk_context * ctx, const ggml_tensor * dst);
+bool ggml_vk_mat_vec_folds_weight_scale(const ggml_tensor * scale, bool swap_inputs = false);
+vk_pipeline ggml_vk_mat_vec_pipeline(ggml_backend_vk_context * ctx, const ggml_tensor * dst, bool swap_inputs, bool & quantize_y);
 void ggml_vk_mul_mat_id(ggml_backend_vk_context * ctx, vk_context& subctx, const struct ggml_cgraph * cgraph, int node_idx);
 
 // flash-attn
@@ -205,6 +218,8 @@ void ggml_vk_conv_2d(ggml_backend_vk_context * ctx, vk_context & subctx, const g
 void ggml_vk_conv_3d(ggml_backend_vk_context * ctx, vk_context & subctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
 void ggml_vk_conv_2d_dw(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
 void ggml_vk_leaky_relu(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, ggml_tensor * dst);
+vk_pipeline ggml_vk_op_get_pipeline(ggml_backend_vk_context * ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * src2, const ggml_tensor * dst, ggml_op op);
+vk_pipeline ggml_vk_add_rms_pipeline(ggml_backend_vk_context * ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst);
 
 // graph
 void ggml_vk_preallocate_buffers(ggml_backend_vk_context * ctx, vk_context subctx);
@@ -224,6 +239,12 @@ bool ggml_vk_can_fuse_snake(ggml_backend_vk_context * ctx, const struct ggml_cgr
 bool ggml_vk_tensors_overlap(const ggml_tensor * a, const ggml_tensor * b, bool elementwise);
 bool ggml_vk_can_fuse_rms_norm_mul_rope(ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph, int node_idx);
 uint32_t ggml_vk_fuse_multi_add(ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph, int node_idx);
+bool ggml_vk_overlaps_unsynced(const ggml_tensor * node, const std::vector<const ggml_tensor *> & unsynced_nodes);
+bool ggml_vk_add_rms_partials(ggml_backend_vk_context * ctx, const ggml_cgraph * cgraph, int node_idx, int n_fused, const vk_epilogue * epilogue, bool & fits);
+const std::initializer_list<ggml_op> & ggml_vk_topk_moe_norm_pattern(const ggml_cgraph * cgraph, int node_idx, topk_moe_mode mode, bool plan = false);
+bool ggml_vk_can_fuse_topk_moe_sigmoid_norm_bias(ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph, int i);
+bool ggml_vk_can_fuse_topk_moe_sqrt_softplus_norm_bias(ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph, int i);
+bool ggml_vk_can_fuse_hc_post_gate(const struct ggml_cgraph * cgraph, int node_idx);
 void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, struct ggml_backend_graph_optimize_params * params);
 
 // backend

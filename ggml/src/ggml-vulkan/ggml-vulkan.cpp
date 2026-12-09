@@ -8080,11 +8080,11 @@ static bool ggml_vk_should_use_mmvq(const vk_device& device, uint32_t m, uint32_
     GGML_UNUSED(m);
 }
 
-static bool ggml_vk_mat_vec_folds_weight_scale(const ggml_tensor * scale, bool swap_inputs = false) {
+bool ggml_vk_mat_vec_folds_weight_scale(const ggml_tensor * scale, bool swap_inputs) {
     return scale != nullptr && !swap_inputs && ggml_is_contiguous(scale);
 }
 
-static vk_pipeline ggml_vk_mat_vec_pipeline(ggml_backend_vk_context * ctx, const ggml_tensor * dst, bool swap_inputs, bool & quantize_y) {
+vk_pipeline ggml_vk_mat_vec_pipeline(ggml_backend_vk_context * ctx, const ggml_tensor * dst, bool swap_inputs, bool & quantize_y) {
     const bool indexed = dst->op == GGML_OP_MUL_MAT_ID;
     const ggml_tensor * a = dst->src[swap_inputs ? 1 : 0];
     const ggml_tensor * b = dst->src[swap_inputs ? 0 : 1];
@@ -8811,18 +8811,7 @@ void ggml_vk_top_k_mask(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_
         { (uint32_t)dst->ne[1], (uint32_t)dst->ne[2], (uint32_t)dst->ne[3] });
 }
 
-// Which shader ggml_vk_mul_mat uses for a MUL_MAT node.
-enum vk_mul_mat_path {
-    VK_MUL_MAT_SPLIT_M,        // A is too large for one binding: matmul over blocks of rows
-    VK_MUL_MAT_FWHT,           // A is a Hadamard matrix
-    VK_MUL_MAT_VEC_P021,       // mat-vec, 0213-permuted f16 A
-    VK_MUL_MAT_VEC_NC,         // mat-vec, non-contiguous f16 A
-    VK_MUL_MAT_VEC_TRANSPOSED, // one output row: B^T*A as a mat-vec
-    VK_MUL_MAT_VEC,            // mat-vec (mul_mat_vec*.comp)
-    VK_MUL_MAT_MAT,            // matmul
-};
-
-static vk_mul_mat_path ggml_vk_mul_mat_path(const ggml_backend_vk_context * ctx, const ggml_tensor * dst) {
+vk_mul_mat_path ggml_vk_mul_mat_path(const ggml_backend_vk_context * ctx, const ggml_tensor * dst) {
     const ggml_tensor * src0 = dst->src[0];
     const ggml_tensor * src1 = dst->src[1];
     const vk::PhysicalDeviceLimits & limits = ctx->device->properties.limits;
@@ -10829,12 +10818,12 @@ static vk_pipeline ggml_vk_conv_halo_pipeline(ggml_backend_vk_context * ctx, con
     return slot;
 }
 
-static vk_pipeline ggml_vk_add_rms_pipeline(ggml_backend_vk_context * ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst) {
+vk_pipeline ggml_vk_add_rms_pipeline(ggml_backend_vk_context * ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst) {
     auto pipelines = ggml_are_same_shape(src0, src1) ? ctx->device->pipeline_add_rms_norepeat : ctx->device->pipeline_add_rms;
     return pipelines[src0->type == GGML_TYPE_F16][src1->type == GGML_TYPE_F16][dst->type == GGML_TYPE_F16];
 }
 
-static vk_pipeline ggml_vk_op_get_pipeline(ggml_backend_vk_context * ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * src2, const ggml_tensor * dst, ggml_op op) {
+vk_pipeline ggml_vk_op_get_pipeline(ggml_backend_vk_context * ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * src2, const ggml_tensor * dst, ggml_op op) {
     switch (op) {
     case GGML_OP_GET_ROWS:
         GGML_ASSERT(src1->type == GGML_TYPE_I32);
@@ -14658,7 +14647,7 @@ void ggml_vk_preallocate_buffers(ggml_backend_vk_context * ctx, vk_context subct
 
 // Whether node overlaps in memory with one of unsynced_nodes (nodes since the last barrier).
 // Two nodes overlap if they come from the same buffer and the tensor or view ranges overlap.
-static bool ggml_vk_overlaps_unsynced(const ggml_tensor * node, const std::vector<const ggml_tensor *> & unsynced_nodes) {
+bool ggml_vk_overlaps_unsynced(const ggml_tensor * node, const std::vector<const ggml_tensor *> & unsynced_nodes) {
     if (unsynced_nodes.size() == 0) {
         return false;
     }
@@ -14682,8 +14671,8 @@ static bool ggml_vk_overlaps_unsynced(const ggml_tensor * node, const std::vecto
     return false;
 }
 
-static bool ggml_vk_add_rms_partials(ggml_backend_vk_context * ctx, const ggml_cgraph * cgraph, int node_idx,
-                                     int n_fused, const vk_epilogue * epilogue, bool & fits) {
+bool ggml_vk_add_rms_partials(ggml_backend_vk_context * ctx, const ggml_cgraph * cgraph, int node_idx,
+                              int n_fused, const vk_epilogue * epilogue, bool & fits) {
     const ggml_tensor * node = cgraph->nodes[node_idx];
     const int next = node_idx + 1 + n_fused;
     fits = false;
@@ -16044,7 +16033,7 @@ static bool ggml_vk_can_fuse_unary_mul_pair(const struct ggml_cgraph * cgraph, i
            ggml_vk_can_fuse_unary_mul(cgraph, node_idx, node_idx + 1);
 }
 
-static bool ggml_vk_can_fuse_hc_post_gate(const struct ggml_cgraph * cgraph, int node_idx) {
+bool ggml_vk_can_fuse_hc_post_gate(const struct ggml_cgraph * cgraph, int node_idx) {
     if (!ggml_can_fuse_subgraph(cgraph, node_idx, hc_post_gate_pattern, { node_idx + 3 }) ||
         !ggml_check_edges(cgraph, node_idx, hc_post_gate_edges)) {
         return false;
@@ -16341,8 +16330,8 @@ bool ggml_vk_can_fuse_ssm_conv(const ggml_backend_vk_context * ctx, const struct
     return true;
 }
 
-static const std::initializer_list<ggml_op> & ggml_vk_topk_moe_norm_pattern(
-        const ggml_cgraph * cgraph, int node_idx, topk_moe_mode mode, bool plan = false) {
+const std::initializer_list<ggml_op> & ggml_vk_topk_moe_norm_pattern(
+        const ggml_cgraph * cgraph, int node_idx, topk_moe_mode mode, bool plan) {
     const auto has_norm_bias = [&](int pattern_size) {
         const int denom_idx = node_idx + pattern_size - 3;
         if (denom_idx >= cgraph->n_nodes) {
@@ -16479,13 +16468,13 @@ bool ggml_vk_can_fuse_topk_moe(ggml_backend_vk_context * ctx, const struct ggml_
 }
 
 // The MoE routing fusions that start with the router's activation (sigmoid, softplus).
-static bool ggml_vk_can_fuse_topk_moe_sigmoid_norm_bias(ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph, int i) {
+bool ggml_vk_can_fuse_topk_moe_sigmoid_norm_bias(ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph, int i) {
     return ggml_can_fuse_subgraph(cgraph, i, ggml_vk_topk_moe_norm_pattern(cgraph, i, TOPK_MOE_SIGMOID_NORM_BIAS), { i + 4, i + 10 }) &&
            ggml_check_edges(cgraph, i, topk_moe_sigmoid_norm_bias_edges) &&
            ggml_vk_can_fuse_topk_moe(ctx, cgraph, i, TOPK_MOE_SIGMOID_NORM_BIAS);
 }
 
-static bool ggml_vk_can_fuse_topk_moe_sqrt_softplus_norm_bias(ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph, int i) {
+bool ggml_vk_can_fuse_topk_moe_sqrt_softplus_norm_bias(ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph, int i) {
     return ggml_can_fuse_subgraph(cgraph, i, ggml_vk_topk_moe_norm_pattern(cgraph, i, TOPK_MOE_SQRT_SOFTPLUS_NORM_BIAS), { i + 5, i + 11 }) &&
            ggml_check_edges(cgraph, i, topk_moe_sqrt_softplus_norm_bias_edges) &&
            ggml_vk_can_fuse_topk_moe(ctx, cgraph, i, TOPK_MOE_SQRT_SOFTPLUS_NORM_BIAS);
@@ -16845,293 +16834,6 @@ static int32_t find_first_set(uint32_t x) {
     }
     return ret;
 }
-
-#ifdef GGML_VULKAN_CODEGEN
-// Rules for generated epilogues that graph_optimize and graph_compute share.
-
-// If node i can be an anchor (its shader has the store hook), returns the size of its push
-// constants and the number of bindings its shader uses; otherwise a size of 0. In planning mode
-// (graph_optimize), a mat-mul counts whenever it could be a mat-vec, see below.
-struct vk_epilogue_anchor_info {
-    size_t   push_constant_size;
-    uint32_t bindings;
-};
-static vk_epilogue_anchor_info ggml_vk_epilogue_anchor(ggml_backend_vk_context * ctx, const ggml_cgraph * cgraph, int i, bool plan = false) {
-    const ggml_tensor * node = cgraph->nodes[i];
-    const bool f32 = node->src[0] && node->src[0]->type == GGML_TYPE_F32;
-    // A weight scale that the mat-vec doesn't apply itself is applied by a later dispatch, after
-    // the epilogue would already have used the unscaled result.
-    auto const scale_folded = [](const ggml_tensor * scale) { return !scale || ggml_vk_mat_vec_folds_weight_scale(scale); };
-    // In planning mode, a mat-mul is an anchor if the mat-vec supports the type of its src0. Which
-    // path it takes and whether it folds the weight scale depend on the shapes and layouts of the
-    // inputs, so graph_compute checks those.
-    auto const mat_vec_type = [](const ggml_tensor * w) {
-        return w->type == GGML_TYPE_F32 || w->type == GGML_TYPE_F16 || w->type == GGML_TYPE_BF16 ||
-               w->type == GGML_TYPE_F8_E4M3 || ggml_is_quantized(w->type);
-    };
-    switch (node->op) {
-        case GGML_OP_MUL_MAT:
-            if (plan) {
-                return { mat_vec_type(node->src[0]) ? sizeof(vk_mat_vec_push_constants) : 0, 5 };
-            }
-            return { ggml_vk_mul_mat_path(ctx, node) == VK_MUL_MAT_VEC && scale_folded(node->src[2]) ? sizeof(vk_mat_vec_push_constants) : 0, 5 };
-        case GGML_OP_MUL_MAT_ID:
-            if (plan) {
-                return { mat_vec_type(node->src[0]) ? sizeof(vk_mat_vec_id_push_constants) : 0, 6 };
-            }
-            return { ggml_vk_use_mul_mat_vec_id(cgraph, i) && scale_folded(node->src[3]) ? sizeof(vk_mat_vec_id_push_constants) : 0, 6 };
-        case GGML_OP_UNARY:
-            return { f32 ? sizeof(vk_op_unary_push_constants) : 0, 2 };
-        case GGML_OP_ROPE:
-            return { f32 ? sizeof(vk_op_rope_push_constants) : 0, 5 };
-        case GGML_OP_RMS_NORM:
-            return { f32 ? sizeof(vk_op_binary_push_constants) : 0, 4 };
-        case GGML_OP_SSM_CONV:
-            return { f32 ? sizeof(vk_op_ssm_conv_push_constants) : 0, 4 };
-        case GGML_OP_ADD:
-        case GGML_OP_SUB:
-        case GGML_OP_MUL:
-        case GGML_OP_DIV: {
-            auto const float_type = [](const ggml_tensor * t) { return t->type == GGML_TYPE_F32 || t->type == GGML_TYPE_F16; };
-            const bool ok = float_type(node->src[0]) && float_type(node->src[1]);
-            return { ok ? sizeof(vk_op_binary_push_constants) : 0, node->op == GGML_OP_ADD ? 4u : 3u };
-        }
-        default:
-            return { 0, 0 };
-    }
-}
-
-// The node that computes a tensor's data: the tensor itself, or for a view, the node it views.
-static const ggml_tensor * ggml_vk_data_source(const ggml_tensor * t) {
-    while (ggml_op_is_empty(t->op) && t->src[0]) {
-        t = t->src[0];
-    }
-    return t;
-}
-
-// The length of the row the anchor's workgroup owns, which a rope row step needs, or 0. RMS_NORM
-// runs one workgroup per row, and the row must fit in shared memory next to the reduction buffer
-// (up to 512 floats). A single row directly after the node that computes it is an exception: it
-// may use rms_norm_partials, which splits the row over several workgroups.
-// In planning mode, every RMS_NORM allows a row step (any size but 0 does), because the length and
-// the number of its rows can depend on the batch.
-static int64_t ggml_vk_epilogue_row_size(const vk_device & device, const ggml_cgraph * cgraph, int i, bool plan = false) {
-    const ggml_tensor * node = cgraph->nodes[i];
-    if (plan) {
-        return node->op == GGML_OP_RMS_NORM ? 1 : 0;
-    }
-    const bool partials = ggml_nrows(node) == 1 && i > 0 && cgraph->nodes[i - 1] == node->src[0];
-    const size_t shared = (node->ne[0] + 512) * sizeof(float);
-    return node->op == GGML_OP_RMS_NORM && !partials && node->ne[0] <= 4096 &&
-           shared <= device->properties.limits.maxComputeSharedMemorySize ? node->ne[0] : 0;
-}
-
-// Some hand-written fusions start with an op that an epilogue could also take, e.g. the MoE routing
-// after the router's sigmoid. Epilogues leave those nodes alone. In planning mode, only the nodes and
-// edges of those fusions are checked, because their other checks (e.g. that the logits are
-// contiguous) can depend on the batch.
-static bool ggml_vk_epilogue_node_ok(ggml_backend_vk_context * ctx, const ggml_cgraph * cgraph, int i, bool plan = false) {
-    // On Intel Arc, a generated ADD_ID can hurt load scheduling in the MoE mat-vec loop.
-    if (cgraph->nodes[i]->op == GGML_OP_ADD_ID && ctx->device->vendor_id == VK_VENDOR_ID_INTEL) {
-        return false;
-    }
-    if (plan) {
-        return !(ggml_can_fuse_subgraph(cgraph, i, ggml_vk_topk_moe_norm_pattern(cgraph, i, TOPK_MOE_SIGMOID_NORM_BIAS, true), { i + 4, i + 10 }) &&
-                 ggml_check_edges(cgraph, i, topk_moe_sigmoid_norm_bias_edges)) &&
-               !(ggml_can_fuse_subgraph(cgraph, i, ggml_vk_topk_moe_norm_pattern(cgraph, i, TOPK_MOE_SQRT_SOFTPLUS_NORM_BIAS, true), { i + 5, i + 11 }) &&
-                 ggml_check_edges(cgraph, i, topk_moe_sqrt_softplus_norm_bias_edges)) &&
-               !(ggml_can_fuse_subgraph(cgraph, i, hc_post_gate_pattern, { i + 3 }) &&
-                 ggml_check_edges(cgraph, i, hc_post_gate_edges));
-    }
-    return !ggml_vk_can_fuse_topk_moe_sigmoid_norm_bias(ctx, cgraph, i) &&
-           !ggml_vk_can_fuse_topk_moe_sqrt_softplus_norm_bias(ctx, cgraph, i) &&
-           !ggml_vk_can_fuse_hc_post_gate(cgraph, i);
-}
-
-// The epilogue limits that depend on the anchor and the device: how many tensors fit in the push
-// constants and in the bindings, and the row a row step may use. graph_optimize and graph_compute
-// add their own readiness rule and node range. In planning mode, only the limits that don't depend on
-// the batch apply (see vk_epilogue_rules::plan).
-static vk_epilogue_rules ggml_vk_epilogue_limits(ggml_backend_vk_context * ctx, const ggml_cgraph * cgraph, int anchor_idx,
-                                                 const vk_epilogue_anchor_info & anchor, bool plan = false) {
-    vk_epilogue_rules rules;
-    rules.max_tensors = ggml_vk_codegen_max_tensors(ctx->device, anchor.push_constant_size);
-    rules.max_buffers = MAX_PARAMETER_COUNT - anchor.bindings;
-    rules.max_binding_size = plan ? UINT64_MAX : ctx->device->properties.limits.maxStorageBufferRange;
-    rules.row_size    = ggml_vk_epilogue_row_size(ctx->device, cgraph, anchor_idx, plan);
-    rules.plan        = plan;
-    return rules;
-}
-
-// Checks the epilogue's outputs against the memory the dispatch reads, as allocated. The allocator
-// may put an output in the same memory as an input (for in-place ops). That is only safe if each
-// element is read before it is overwritten, by the same thread: the input and output must have the
-// same shape and layout, the output must be stored element by element (not by SET_ROWS, CONCAT or
-// through a view), and the input must be read element by element before the store. The anchor and
-// the trunk read before any store, and a branch reads its own operands before its store, but the
-// branches don't run in graph order, so a sibling branch's read may come after the store. Outputs
-// must not overlap each other at all. Returns false if an overlap is unsafe, and sets ep.aliased if
-// there is a safe one.
-static bool ggml_vk_epilogue_overlaps_ok(const ggml_tensor * anchor, vk_epilogue & ep) {
-    auto anchor_reads_elementwise = [&](int s) {
-        switch (anchor->op) {
-            case GGML_OP_UNARY:
-            case GGML_OP_RMS_NORM:
-            case GGML_OP_ROPE:
-                return s == 0;
-            case GGML_OP_ADD:
-            case GGML_OP_SUB:
-            case GGML_OP_MUL:
-            case GGML_OP_DIV:
-                return s <= 1;
-            default:
-                return false;
-        }
-    };
-    // whether a tensor entry is read element by element before the store of branch `branch`
-    auto read_before_store = [&](const vk_epilogue_tensor & t, int branch) {
-        if (t.step < 0 || !t.elementwise) {
-            return false;
-        }
-        const int reader = ep.steps[t.step].branch;
-        return reader == -1 || reader == branch;
-    };
-    auto in_place = [](const ggml_tensor * in, const ggml_tensor * out) {
-        return !ggml_vk_tensors_overlap(in, out, true) && in->type == out->type &&
-               ggml_are_same_shape(in, out) && ggml_are_same_stride(in, out);
-    };
-    for (size_t bi = 0; bi < ep.branches.size(); ++bi) {
-        const vk_epilogue_branch & b = ep.branches[bi];
-        const ggml_tensor * out = ep.tensors[b.out].tensor;
-        const bool elementwise_store = !b.has_view && out->op != GGML_OP_SET_ROWS && out->op != GGML_OP_CONCAT;
-        for (size_t i = 0; i < ep.tensors.size(); ++i) {
-            const vk_epilogue_tensor & t = ep.tensors[i];
-            if ((int) i != b.out && ggml_vk_tensors_overlap(t.tensor, out, false)) {
-                if (!elementwise_store || !read_before_store(t, (int) bi) || !in_place(t.tensor, out)) {
-                    return false;
-                }
-                ep.aliased = true;
-            }
-        }
-        for (int s = 0; s < GGML_MAX_SRC && anchor->src[s]; ++s) {
-            if (ggml_vk_tensors_overlap(anchor->src[s], out, false)) {
-                if (!anchor_reads_elementwise(s) || !elementwise_store || !in_place(anchor->src[s], out)) {
-                    return false;
-                }
-                ep.aliased = true;
-            }
-        }
-    }
-    return true;
-}
-
-static bool ggml_vk_find_epilogue(ggml_backend_vk_context * ctx, const ggml_cgraph * cgraph, int node_idx, vk_epilogue & ep) {
-    const ggml_tensor * node = cgraph->nodes[node_idx];
-    const vk_epilogue_anchor_info anchor = ggml_vk_epilogue_anchor(ctx, cgraph, node_idx);
-    if (anchor.push_constant_size == 0 || !ggml_vk_epilogue_node_ok(ctx, cgraph, node_idx)) {
-        return false;
-    }
-
-    // If the epilogue reads an operand written since the last barrier, the anchor needs a barrier
-    // first. When the operand comes from an expensive dispatch (e.g. the mat-vecs before a GLU),
-    // that barrier costs more than the fusion saves, because without it the anchor would run at the
-    // same time as that dispatch. If the anchor needs a barrier anyway, there is no extra cost.
-    auto anchor_syncs = [&]() {
-        bool syncs = ggml_vk_overlaps_unsynced(node, ctx->unsynced_nodes_read) ||
-                     ggml_vk_overlaps_unsynced(node, ctx->unsynced_nodes_written);
-        for (int s = 0; s < GGML_MAX_SRC && node->src[s]; ++s) {
-            syncs = syncs || ggml_vk_overlaps_unsynced(node->src[s], ctx->unsynced_nodes_written);
-        }
-        return syncs;
-    };
-    // An operand must be computed before the anchor, and pass the cost rule above.
-    auto computed_after_anchor = [&](const ggml_tensor * t) {
-        const ggml_tensor * source = ggml_vk_data_source(t);
-        for (int i = node_idx; i < cgraph->n_nodes && i <= node_idx + VK_EPILOGUE_MAX_NODES; ++i) {
-            if (cgraph->nodes[i] == source) {
-                return true;
-            }
-        }
-        return false;
-    };
-    vk_epilogue_rules rules = ggml_vk_epilogue_limits(ctx, cgraph, node_idx, anchor);
-    rules.ready = [&](const ggml_tensor * t) {
-        return !computed_after_anchor(t) &&
-               (!ggml_vk_overlaps_unsynced(t, ctx->unsynced_nodes_written_expensive) || anchor_syncs());
-    };
-    rules.node_ok  = [&](int i) { return ggml_vk_epilogue_node_ok(ctx, cgraph, i); };
-    rules.max_node = node_idx + VK_EPILOGUE_MAX_NODES;
-
-    // The fused nodes must be consecutive, apart from views, which compute nothing. graph_optimize
-    // arranges that. But if a node is in the way (a gap), search again for an epilogue that ends
-    // before it, which may have a gap of its own.
-    auto first_gap = [&](const std::vector<int> & fused) {
-        for (int i = node_idx + 1; i <= fused.back(); ++i) {
-            const ggml_tensor * n = cgraph->nodes[i];
-            if (!std::binary_search(fused.begin(), fused.end(), i) && !ggml_op_is_empty(n->op) && !ggml_is_empty(n)) {
-                return i;
-            }
-        }
-        return -1;
-    };
-    std::vector<int> nodes;
-    for (;;) {
-        if (!ggml_vk_codegen_find_epilogue(cgraph, node_idx, rules, ep, nodes)) {
-            return false;
-        }
-        const int gap = first_gap(nodes);
-        if (gap < 0) {
-            break;
-        }
-        rules.max_node = gap - 1;
-    }
-
-    if (!ggml_vk_epilogue_overlaps_ok(node, ep)) {
-        return false;
-    }
-    return true;
-}
-
-// Fuses the nodes that follow an anchor into it as a generated epilogue, if possible.
-static bool ggml_vk_fuse_epilogue(ggml_backend_vk_context * ctx, const ggml_cgraph * cgraph, int node_idx) {
-    if (!ggml_vk_codegen_enabled(ctx->device)) {
-        return false;
-    }
-    // A graph keeps its uid when it is computed again (e.g. for every token), so the epilogue found
-    // the first time is reused. A graph with a different structure or different op params gets a new uid.
-    vk_epilogue & ep = (*ctx->graph_epilogues)[node_idx];
-    if (cgraph->uid == 0 || ep.graph_uid != cgraph->uid) {
-        if (!ggml_vk_find_epilogue(ctx, cgraph, node_idx, ep)) {
-            ep.clear();
-        }
-        ep.graph_uid = cgraph->uid;
-    }
-    if (!ep.anchor) {
-        return false;
-    }
-    // Compile before skipping graph nodes or recording their memory dependencies.
-    const ggml_tensor * node = ep.anchor;
-    vk_pipeline anchor;
-    if (node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID) {
-        bool quantize_y;
-        anchor = ggml_vk_mat_vec_pipeline(ctx, node, false, quantize_y);
-    } else {
-        bool partials_fit;
-        if (ggml_vk_add_rms_partials(ctx, cgraph, node_idx, ep.n_nodes, &ep, partials_fit) && partials_fit) {
-            anchor = ggml_vk_add_rms_pipeline(ctx, node->src[0], node->src[1], node);
-        } else {
-            anchor = ggml_vk_op_get_pipeline(ctx, node->src[0], node->src[1], node->src[2], node, node->op);
-        }
-    }
-    if (!anchor || !ggml_vk_codegen_epilogue_pipeline(ctx->device, anchor, ep)) {
-        return false;
-    }
-
-    ctx->epilogue = &ep;
-    ctx->num_additional_fused_ops = ep.n_nodes;
-    return true;
-}
-#endif
 
 static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
     VK_LOG_DEBUG("ggml_backend_vk_graph_compute(" << cgraph->n_nodes << " nodes)");
@@ -17678,198 +17380,6 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
 
     UNUSED(backend);
 }
-
-#ifdef GGML_VULKAN_CODEGEN
-// Plans the generated epilogues for graph_optimize. For each anchor, it returns the nodes of the
-// epilogue that can move to right after the anchor, where graph_compute can fuse them.
-//
-// Fusing aggressively can hurt concurrency. The fused dispatch can't start until every operand of
-// the epilogue is ready, so each operand becomes a dependency of the anchor that the graph didn't
-// have. Much of the logic below avoids adding such false dependencies.
-//
-// - The plan must not depend on the batch size, or the scheduler reallocates. So it uses only the
-//   graph's structure, and graph_compute later fuses what the actual batch allows.
-//
-// - A node that depends on an unplaced node is left out and the search runs again, so the other
-//   branches can still fuse. If the unplaced node comes before the anchor, the anchor waits for a
-//   later set instead.
-//
-// - An operand from an expensive node in the same set isn't used, because the anchor would then
-//   wait for that node instead of running next to it.
-//
-// - The fused dispatch reads its inputs while it writes its outputs, so they must stay allocated
-//   until the last fused node.
-class vk_epilogue_planner {
-public:
-    struct placement {
-        const std::vector<bool> & used;
-        const std::vector<int> &  current_set;
-        int                       first_unused;
-    };
-
-    struct result {
-        bool                       wait = false;
-        std::vector<int>           nodes;
-        std::vector<ggml_tensor *> inputs;
-        ggml_tensor *              last = nullptr;
-    };
-
-    vk_epilogue_planner(ggml_backend_vk_context * vk_ctx, const ggml_cgraph * cgraph,
-                        std::function<bool(const ggml_tensor *, const ggml_tensor *)> src_of)
-        : ctx(vk_ctx), graph(cgraph), is_src_of(std::move(src_of)), enabled(ggml_vk_codegen_enabled(vk_ctx->device)) {
-        for (int i = 0; enabled && i < graph->n_nodes; ++i) {
-            node_index[graph->nodes[i]] = i;
-        }
-    }
-
-    result plan(int anchor, const placement & p) const {
-        result r;
-        vk_epilogue_rules rules;
-        if (!plan_rules(anchor, p, rules)) {
-            return r;
-        }
-        std::vector<int> fused;
-        if (!search(anchor, p, rules, fused)) {
-            r.wait = true;
-            return r;
-        }
-        if (!fused.empty()) {
-            r.nodes  = nodes_to_place(anchor, p, fused);
-            r.inputs = inputs_to_keep(fused);
-            r.last   = graph->nodes[fused.back()];
-        }
-        return r;
-    }
-
-private:
-    ggml_backend_vk_context *                                     ctx;
-    const ggml_cgraph *                                           graph;
-    std::function<bool(const ggml_tensor *, const ggml_tensor *)> is_src_of;
-    bool                                                          enabled;
-    std::unordered_map<const ggml_tensor *, int>                  node_index;
-
-    static bool in_current_set(const placement & p, int k) {
-        return std::find(p.current_set.begin(), p.current_set.end(), k) != p.current_set.end();
-    }
-
-    bool plan_rules(int anchor, const placement & p, vk_epilogue_rules & rules) const {
-        if (!enabled) {
-            return false;
-        }
-        const vk_epilogue_anchor_info info = ggml_vk_epilogue_anchor(ctx, graph, anchor, true);
-        if (info.push_constant_size == 0 || !ggml_vk_epilogue_node_ok(ctx, graph, anchor, true)) {
-            return false;
-        }
-        rules = ggml_vk_epilogue_limits(ctx, graph, anchor, info, true);
-        rules.ready = [this, anchor, &p](const ggml_tensor * t) {
-            auto it = node_index.find(ggml_vk_data_source(t));
-            if (it == node_index.end()) {
-                return true;
-            }
-            const int producer = it->second;
-            if (producer == anchor) {
-                return false;
-            }
-            if (in_current_set(p, producer)) {
-                switch (graph->nodes[producer]->op) {
-                    case GGML_OP_MUL_MAT:
-                    case GGML_OP_MUL_MAT_ID:
-                    case GGML_OP_CONV_2D:
-                    case GGML_OP_CONV_TRANSPOSE_2D:
-                    case GGML_OP_CONV_3D:
-                    case GGML_OP_FLASH_ATTN_EXT:
-                        return false;
-                    default:
-                        return true;
-                }
-            }
-            return (bool) p.used[producer];
-        };
-        rules.max_node = anchor + 2 * VK_EPILOGUE_MAX_NODES;
-        return true;
-    }
-
-    // Returns false if the anchor should wait for a later set.
-    bool search(int anchor, const placement & p, vk_epilogue_rules rules, std::vector<int> & fused) const {
-        std::vector<int> excluded;
-        rules.node_ok = [&](int i) {
-            return !p.used[i] && ggml_vk_epilogue_node_ok(ctx, graph, i, true) &&
-                   std::find(excluded.begin(), excluded.end(), i) == excluded.end();
-        };
-        vk_epilogue ep;
-        for (;;) {
-            if (!ggml_vk_codegen_find_epilogue(graph, anchor, rules, ep, fused)) {
-                fused.clear();
-                return true;
-            }
-            int dep = -1;
-            const int hazard = first_hazard(anchor, p, fused, dep);
-            if (hazard < 0) {
-                return true;
-            }
-            if (dep < anchor && anchor != p.first_unused) {
-                return false;
-            }
-            excluded.push_back(hazard);
-        }
-    }
-
-    // Returns the first fused node that depends on an unplaced node, or -1. dep is set to the unplaced node.
-    int first_hazard(int anchor, const placement & p, const std::vector<int> & fused, int & dep) const {
-        for (int k : fused) {
-            // A view computes nothing, so the nodes that read through it are checked instead.
-            if (k == anchor || ggml_op_is_empty(graph->nodes[k]->op)) {
-                continue;
-            }
-            for (int c = p.first_unused; c < k; ++c) {
-                if (!p.used[c] && !in_current_set(p, c) && !std::binary_search(fused.begin(), fused.end(), c) &&
-                    !ggml_op_is_empty(graph->nodes[c]->op) && is_src_of(graph->nodes[k], graph->nodes[c])) {
-                    dep = c;
-                    return k;
-                }
-            }
-        }
-        return -1;
-    }
-
-    // graph_compute only finds a node as the reader of a view if the view comes first, so the views are placed too.
-    std::vector<int> nodes_to_place(int anchor, const placement & p, const std::vector<int> & fused) const {
-        std::vector<int> pulled = fused;
-        for (int k : fused) {
-            for (int s = 0; s < GGML_MAX_SRC; ++s) {
-                for (const ggml_tensor * v = graph->nodes[k]->src[s]; v && ggml_op_is_empty(v->op); v = v->src[0]) {
-                    auto it = node_index.find(v);
-                    if (it == node_index.end() || it->second <= anchor || p.used[it->second] || in_current_set(p, it->second)) {
-                        break;
-                    }
-                    pulled.push_back(it->second);
-                }
-            }
-        }
-        std::sort(pulled.begin(), pulled.end());
-        pulled.erase(std::unique(pulled.begin(), pulled.end()), pulled.end());
-        pulled.erase(std::remove(pulled.begin(), pulled.end(), anchor), pulled.end());
-        return pulled;
-    }
-
-    std::vector<ggml_tensor *> inputs_to_keep(const std::vector<int> & fused) const {
-        std::set<const ggml_tensor *> fused_tensors;
-        for (int k : fused) {
-            fused_tensors.insert(graph->nodes[k]);
-        }
-        std::vector<ggml_tensor *> inputs;
-        for (int k : fused) {
-            for (int s = 0; s < GGML_MAX_SRC; ++s) {
-                ggml_tensor * src = graph->nodes[k]->src[s];
-                if (src && !fused_tensors.count(src)) {
-                    inputs.push_back(src);
-                }
-            }
-        }
-        return inputs;
-    }
-};
-#endif
 
 void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, struct ggml_backend_graph_optimize_params * params)
 {
