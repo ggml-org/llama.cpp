@@ -890,11 +890,6 @@ void load_cl_kernels(ggml_backend_opencl_context * backend_ctx) {
     ggml_cl_load_kernels_unary_ext(backend_ctx);
     ggml_cl_load_kernels_nop(backend_ctx);
     ggml_cl_load_kernels_dup(backend_ctx);
-    ggml_cl_load_kernels_cont(backend_ctx);
-    ggml_cl_load_kernels_reshape(backend_ctx);
-    ggml_cl_load_kernels_view(backend_ctx);
-    ggml_cl_load_kernels_permute(backend_ctx);
-    ggml_cl_load_kernels_transpose(backend_ctx);
     ggml_cl_load_kernels_set(backend_ctx);
     ggml_cl_load_kernels_flash_attn(backend_ctx);
     ggml_cl_load_kernels_unpack(backend_ctx);

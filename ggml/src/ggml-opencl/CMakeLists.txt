@@ -57,11 +57,6 @@ ggml_add_backend_library(${TARGET_NAME}
                          ops/scale.cpp
                          ops/cpy.cpp
                          ops/dup.cpp
-                         ops/cont.cpp
-                         ops/reshape.cpp
-                         ops/view.cpp
-                         ops/permute.cpp
-                         ops/transpose.cpp
                          ops/set.cpp
                          ops/diag.cpp
                          ops/soft_max.cpp
