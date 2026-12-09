@@ -250,15 +250,6 @@ static __global__ void top_k_rows_grouped_kernel(
     // compact the marked picks: block-wide exclusive count per chunk of block_size picks
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
     constexpr int n_warps   = block_size / warp_size;
-    using lane_mask_t = std::conditional_t<warp_size == 64, uint64_t, uint32_t>;
-    constexpr uint64_t ballot_mask = ~(lane_mask_t) 0;
-    const auto popc = [](const lane_mask_t mask) {
-        if constexpr (warp_size == 64) {
-            return __popcll(mask);
-        } else {
-            return __popc(mask);
-        }
-    };
     __shared__ int warp_count[n_warps];
     const int lane = threadIdx.x % warp_size;
     const int warp = threadIdx.x / warp_size;
@@ -268,9 +259,9 @@ static __global__ void top_k_rows_grouped_kernel(
         const int64_t  p    = p0 + threadIdx.x;
         const uint32_t rows = p < n_pick ? rows_of[p] : 0;
 
-        const lane_mask_t ballot = (lane_mask_t) ggml_cuda_ballot(rows != 0, ballot_mask);
+        const ggml_cuda_thread_mask_t ballot = ggml_cuda_ballot(rows != 0);
         if (lane == 0) {
-            warp_count[warp] = popc(ballot);
+            warp_count[warp] = ggml_cuda_popc(ballot);
         }
         __syncthreads();
         int before = 0;
@@ -282,7 +273,7 @@ static __global__ void top_k_rows_grouped_kernel(
         __syncthreads();
 
         if (rows != 0) {
-            const int64_t e0 = (n_listed + before + popc(ballot & (((lane_mask_t) 1 << lane) - 1)))*n_blk;
+            const int64_t e0 = (n_listed + before + ggml_cuda_popc(ballot & (((ggml_cuda_thread_mask_t) 1 << lane) - 1)))*n_blk;
             for (int64_t i = 0; i < n_blk; ++i) {
                 emit(e0 + i, blocks ? blocks[i*sb0 + p*sb1] : (int32_t) p, rows);
             }
