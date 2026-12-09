@@ -1,6 +1,8 @@
 #include "cl-common.h"
 #include "ops.h"
 
+#include <fstream>
+
 std::string read_file(const std::string &path) {
     std::ifstream ifs(path);
     if (!ifs) {
