@@ -34,6 +34,9 @@ struct server_mcp_server_config {
 // the user-level config file, ~/.config/llama/mcp.json; throws when the config directory is unknown
 std::filesystem::path server_mcp_user_config_path();
 
+// whether the config file has a server for llama-server to run, an entry with a "command"; throws on a file it can't parse
+bool server_mcp_config_has_commands(const std::filesystem::path & path);
+
 //
 // server_mcp_url_servers: the config file's entries with a "url", which Llama Chat connects to from the browser.
 // llama-server doesn't run them, it keeps them in the same file as its stdio servers so the UI can list and save them.

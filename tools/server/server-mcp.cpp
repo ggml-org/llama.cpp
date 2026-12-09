@@ -20,6 +20,7 @@
 #  include <errno.h>
 #  include <fcntl.h>
 #  include <poll.h>
+#  include <sys/stat.h>
 #  include <unistd.h>
 extern char ** environ;
 #endif
@@ -160,6 +161,43 @@ static json mcp_config_read(const std::string & path) {
     return j;
 }
 
+bool server_mcp_config_has_commands(const std::filesystem::path & path) {
+    const json config = mcp_config_read(path.string());
+    return !server_mcp_server_config::parse_cursor_format(config).empty();
+}
+
+// creates the file readable by its owner alone before anything is written to it: it may hold tokens
+static void mcp_write_private(const std::filesystem::path & path, const std::string & data) {
+#if defined(_WIN32)
+    // a new file takes the folder's access list, which under %APPDATA% is the user's own
+    std::ofstream f(path, std::ios::out | std::ios::trunc | std::ios::binary);
+    if (!f || !(f << data).flush()) {
+        throw std::runtime_error("failed to write MCP config: " + path.string());
+    }
+#else
+    std::error_code ec;
+    std::filesystem::remove(path, ec); // one left behind may be readable by others
+    const int fd = open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL, S_IRUSR | S_IWUSR);
+    if (fd < 0) {
+        throw std::runtime_error("failed to write MCP config: " + path.string());
+    }
+    size_t written = 0;
+    while (written < data.size()) {
+        const ssize_t n = write(fd, data.data() + written, data.size() - written);
+        if (n < 0 && errno == EINTR) {
+            continue;
+        }
+        if (n < 0) {
+            close(fd);
+            std::filesystem::remove(path, ec);
+            throw std::runtime_error("failed to write MCP config: " + path.string());
+        }
+        written += (size_t) n;
+    }
+    close(fd);
+#endif
+}
+
 // written to a temporary file then renamed over, so a reader never sees half of it
 static void mcp_config_write(const std::string & path, const json & j) {
     std::filesystem::path target(path);
@@ -172,23 +210,15 @@ static void mcp_config_write(const std::string & path, const json & j) {
         }
     }
     const std::filesystem::path tmp = target.string() + ".tmp";
-    // it may hold tokens in headers: private when new, else as the user left it
-    auto perms = std::filesystem::perms::owner_read | std::filesystem::perms::owner_write;
-    const auto status = std::filesystem::status(target, ec);
-    if (!ec && std::filesystem::exists(status)) {
-        perms = status.permissions();
-    }
     if (target.has_parent_path()) {
         std::filesystem::create_directories(target.parent_path());
     }
-    {
-        std::ofstream f(tmp, std::ios::out | std::ios::trunc);
-        if (!f) {
-            throw std::runtime_error("failed to write MCP config: " + tmp.string());
-        }
-        f << j.dump(2) << '\n';
+    mcp_write_private(tmp, j.dump(2) + "\n");
+    // private when new, else as the user left it
+    const auto status = std::filesystem::status(target, ec);
+    if (!ec && std::filesystem::exists(status)) {
+        std::filesystem::permissions(tmp, status.permissions(), ec);
     }
-    std::filesystem::permissions(tmp, perms, ec);
     std::filesystem::rename(tmp, target);
 }
 

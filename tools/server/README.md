@@ -383,7 +383,7 @@ Servers are declared in a Cursor-compatible JSON file:
 llama-server -m model.gguf --mcp-servers-config mcp.json
 ```
 
-Without `--mcp-servers-config` or `--mcp-servers-json`, the server runs the servers of `${XDG_CONFIG_HOME:-~/.config}/llama/mcp.json` (`%APPDATA%\llama\mcp.json` on Windows), if there is one. On a non-loopback address without `--api-key` or `--allow-unauthenticated-tools` that file is skipped with a warning.
+Without `--mcp-servers-config` or `--mcp-servers-json`, the server runs the servers of `${XDG_CONFIG_HOME:-~/.config}/llama/mcp.json` (`%APPDATA%\llama\mcp.json` on Windows), if it has any entry with a `command`. A file that holds only `url` entries, as Llama Chat saves them, starts nothing and leaves `--cors-origins` at its default: its servers are only listed by `GET /mcp/servers`. On a non-loopback address without `--api-key` or `--allow-unauthenticated-tools` that file is skipped with a warning.
 
 The same JSON can be passed inline with `--mcp-servers-json`. Each entry under `mcpServers` accepts:
 

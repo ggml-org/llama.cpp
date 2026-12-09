@@ -132,7 +132,7 @@ static bool server_is_loopback_only(const common_params & params) {
     });
 }
 
-// with no MCP servers given, run those of the user-level mcp.json (~/.config/llama), if there is one;
+// with no MCP servers given, run those of the user-level mcp.json (~/.config/llama), if it has any to run;
 // not in a router's child, whose MCP servers the router runs
 static void server_apply_user_mcp_config(common_params & params, server_role & role) {
     if (role.is_managed_by_router() || !params.mcp_servers_config.empty() || !params.mcp_servers_json.empty()) {
@@ -149,6 +149,17 @@ static void server_apply_user_mcp_config(common_params & params, server_role & r
 
     std::error_code ec;
     if (!std::filesystem::exists(path, ec)) {
+        return;
+    }
+
+    // a file of URL servers alone, as Llama Chat saves them, has nothing to run: it is only listed
+    // (see server_mcp_manager::start), and the server stays as open as without it
+    try {
+        if (!server_mcp_config_has_commands(path)) {
+            return;
+        }
+    } catch (const std::exception & e) {
+        SRV_WRN("not using %s: %s\n", path.string().c_str(), e.what());
         return;
     }
 
