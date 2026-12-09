@@ -3,9 +3,10 @@
 #include "ggml-hrx-ops.h"
 #include "kernels.generated.h"
 
+#include <algorithm>
 #include <cstring>
 #include <functional>
-#include <initializer_list>
+#include <utility>
 #include <vector>
 
 // kernels.generated.h contains a string constant for each kernel.def in the listed
@@ -20,101 +21,133 @@ namespace ggml_hrx_kernels {
 
 using supports_fn = bool(const ggml_hrx_device_context *, const ggml_tensor *);
 
+// Input types match consecutive sources starting at src[0].
+struct op_matcher {
+    std::vector<ggml_op>   ops;
+    std::vector<ggml_type> input_types;
+
+    bool matches_inputs(const ggml_tensor * node) const {
+        for (size_t i = 0; i < input_types.size(); ++i) {
+            if (!node->src[i] || node->src[i]->type != input_types[i]) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    bool overlaps_inputs(const op_matcher & other) const {
+        const size_t count = std::min(input_types.size(), other.input_types.size());
+        return std::equal(input_types.begin(), input_types.begin() + count, other.input_types.begin());
+    }
+};
+
 struct registry_entry {
+    op_matcher                                                           matcher;
     supports_fn *                                                        supports;
     std::function<bool(ggml_backend_hrx_context *, const ggml_tensor *)> compute;
     std::vector<const char *>                                            kernels;
 };
 
-// Opcodes with the same handlers and kernels share one entry. The scheduler queries the support predicate,
-// and graph execution calls its compute handler using the same opcode lookup.
+// The scheduler and graph execution use the same opcode and input-type lookup.
 class registry {
   public:
     registry() {
-        register_op({ GGML_OP_FILL },
+        register_op({ { GGML_OP_FILL }, {} },
                     /* compute  */ ggml_hrx_op_fill,
                     /* supports */ ggml_hrx_supports_fill);
-        register_op({ GGML_OP_ADD, GGML_OP_SUB, GGML_OP_MUL, GGML_OP_DIV },
+        register_op({ { GGML_OP_ADD, GGML_OP_SUB, GGML_OP_MUL, GGML_OP_DIV }, { GGML_TYPE_F32, GGML_TYPE_F32 } },
                     /* compute  */ ggml_hrx_op_binary,
                     /* supports */ ggml_hrx_supports_binary,
                     /* kernels  */
                     // elementwise/binary_f32.loom
                     ggml_hrx_symbol_binary_f32, ggml_hrx_symbol_binary_f32_rows);
-        register_op({ GGML_OP_SCALE },
+        register_op({ { GGML_OP_SCALE }, { GGML_TYPE_F32 } },
                     /* compute  */ ggml_hrx_op_scale,
                     /* supports */ ggml_hrx_supports_scale,
                     /* kernels  */
                     // elementwise/unary_f32.loom
                     ggml_hrx_symbol_unary_f32, ggml_hrx_symbol_unary_f32_rows);
-        register_op({ GGML_OP_UNARY },
+        register_op({ { GGML_OP_UNARY }, { GGML_TYPE_F32 } },
                     /* compute  */ ggml_hrx_op_unary,
                     /* supports */ ggml_hrx_supports_unary,
                     /* kernels  */
                     // elementwise/unary_f32.loom
                     ggml_hrx_symbol_unary_f32, ggml_hrx_symbol_unary_f32_rows);
-        register_op({ GGML_OP_GLU },
+        register_op({ { GGML_OP_GLU }, { GGML_TYPE_F32 } },
                     /* compute  */ ggml_hrx_op_glu,
                     /* supports */ ggml_hrx_supports_glu,
                     /* kernels  */
                     // elementwise/swiglu_f32.loom
                     ggml_hrx_symbol_swiglu_f32, ggml_hrx_symbol_swiglu_f32_rows);
-        register_op({ GGML_OP_DUP, GGML_OP_CPY, GGML_OP_CONT },
+        register_op({ { GGML_OP_DUP, GGML_OP_CPY, GGML_OP_CONT }, { GGML_TYPE_F32 } },
                     /* compute  */ ggml_hrx_op_cpy,
                     /* supports */ ggml_hrx_supports_cpy,
                     /* kernels  */
                     // copy/cpy_f32.loom
                     ggml_hrx_symbol_cpy_f32, ggml_hrx_symbol_cpy_f32_stream);
-        register_op({ GGML_OP_CONCAT },
+        register_op({ { GGML_OP_CONCAT }, { GGML_TYPE_F32, GGML_TYPE_F32 } },
                     /* compute  */ ggml_hrx_op_concat,
                     /* supports */ ggml_hrx_supports_concat,
                     /* kernels  */
                     // copy/concat_f32.loom
                     ggml_hrx_symbol_concat_f32, ggml_hrx_symbol_concat_f32_tiled);
-        register_op({ GGML_OP_PAD },
+        register_op({ { GGML_OP_PAD }, { GGML_TYPE_F32 } },
                     /* compute  */ ggml_hrx_op_pad,
                     /* supports */ ggml_hrx_supports_pad,
                     /* kernels  */
                     // copy/pad_f32.loom
                     ggml_hrx_symbol_pad_f32);
-        register_op({ GGML_OP_SET_ROWS },
+        register_op({ { GGML_OP_SET_ROWS }, { GGML_TYPE_F32, GGML_TYPE_I64 } },
                     /* compute  */ ggml_hrx_op_set_rows,
                     /* supports */ ggml_hrx_supports_set_rows,
                     /* kernels  */
                     // rows/set_rows_f32.loom
                     ggml_hrx_symbol_set_rows_f32);
-        register_op({ GGML_OP_GET_ROWS },
+        register_op({ { GGML_OP_GET_ROWS }, { GGML_TYPE_Q4_K, GGML_TYPE_I32 } },
                     /* compute  */ ggml_hrx_op_get_rows,
                     /* supports */ ggml_hrx_supports_get_rows,
                     /* kernels  */
                     // rows/get_rows_q4_k.loom
-                    ggml_hrx_symbol_get_rows_q4_k,
+                    ggml_hrx_symbol_get_rows_q4_k, nullptr, nullptr, nullptr);
+        register_op({ { GGML_OP_GET_ROWS }, { GGML_TYPE_F32, GGML_TYPE_I32 } },
+                    /* compute  */ ggml_hrx_op_get_rows,
+                    /* supports */ ggml_hrx_supports_get_rows,
+                    /* kernels  */
+                    nullptr,
                     // rows/get_rows_f32.loom
                     ggml_hrx_symbol_get_rows_f32_stream, ggml_hrx_symbol_get_rows_f32_rows, ggml_hrx_symbol_get_rows_f32);
-        register_op({ GGML_OP_RMS_NORM },
+        register_op({ { GGML_OP_RMS_NORM }, { GGML_TYPE_F32 } },
                     /* compute  */ ggml_hrx_op_rms_norm,
                     /* supports */ ggml_hrx_supports_rms_norm,
                     /* kernels  */
                     // norm/rms_norm_f32.loom
                     ggml_hrx_symbol_rms_norm_f32, ggml_hrx_symbol_rms_norm_f32_rows, ggml_hrx_symbol_rms_norm_f32_wg);
-        register_op({ GGML_OP_L2_NORM },
+        register_op({ { GGML_OP_L2_NORM }, { GGML_TYPE_F32 } },
                     /* compute  */ ggml_hrx_op_l2_norm,
                     /* supports */ ggml_hrx_supports_l2_norm,
                     /* kernels  */
                     // norm/l2_norm_f32.loom
                     ggml_hrx_symbol_l2_norm_f32);
-        register_op({ GGML_OP_ROPE },
+        register_op({ { GGML_OP_ROPE }, { GGML_TYPE_F32, GGML_TYPE_I32 } },
                     /* compute  */ ggml_hrx_op_rope,
                     /* supports */ ggml_hrx_supports_rope,
                     /* kernels  */
                     // rope/rope_f32.loom
                     ggml_hrx_symbol_rope_f32);
-        register_op({ GGML_OP_SOFT_MAX },
+        register_op({ { GGML_OP_SOFT_MAX }, { GGML_TYPE_F32 } },
                     /* compute  */ ggml_hrx_op_soft_max,
                     /* supports */ ggml_hrx_supports_soft_max,
                     /* kernels  */
                     // softmax/soft_max_f32.loom
                     ggml_hrx_symbol_soft_max_f32);
-        register_op({ GGML_OP_MUL_MAT },
+        register_op({ { GGML_OP_MUL_MAT }, { GGML_TYPE_F32, GGML_TYPE_F32 } },
+                    /* compute  */ ggml_hrx_op_mul_mat,
+                    /* supports */ ggml_hrx_supports_mul_mat,
+                    /* kernels  */
+                    // matmul/mul_mat.loom
+                    ggml_hrx_symbol_mul_mat_vec_xs, ggml_hrx_symbol_mul_mat_tiled, nullptr,
+                    ggml_hrx_symbol_mul_mat_vec, nullptr, nullptr, nullptr);
+        register_op({ { GGML_OP_MUL_MAT }, { GGML_TYPE_F16, GGML_TYPE_F32 } },
                     /* compute  */ ggml_hrx_op_mul_mat,
                     /* supports */ ggml_hrx_supports_mul_mat,
                     /* kernels  */
@@ -128,44 +161,84 @@ class registry {
                     ggml_hrx_symbol_mul_mat_wmma128, ggml_hrx_symbol_mul_mat_wmma256c,
                     // matmul/x_f16.loom
                     ggml_hrx_symbol_x_f16_mul_mat_x_f16);
+        register_op({ { GGML_OP_MUL_MAT }, { GGML_TYPE_Q4_0, GGML_TYPE_F32 } },
+                    /* compute  */ ggml_hrx_op_mul_mat,
+                    /* supports */ ggml_hrx_supports_mul_mat,
+                    /* kernels  */
+                    // matmul/mul_mat.loom
+                    ggml_hrx_symbol_mul_mat_vec_xs, ggml_hrx_symbol_mul_mat_tiled,
+                    // matmul/mul_mat_wmma.loom
+                    ggml_hrx_symbol_mul_mat_wmma,
+                    // matmul/mul_mat.loom
+                    ggml_hrx_symbol_mul_mat_vec,
+                    // matmul/mul_mat_wmma.loom
+                    ggml_hrx_symbol_mul_mat_wmma128, ggml_hrx_symbol_mul_mat_wmma256c,
+                    // matmul/x_f16.loom
+                    ggml_hrx_symbol_x_f16_mul_mat_x_f16);
+        register_op({ { GGML_OP_MUL_MAT }, { GGML_TYPE_BF16, GGML_TYPE_F32 } },
+                    /* compute  */ ggml_hrx_op_mul_mat,
+                    /* supports */ ggml_hrx_supports_mul_mat,
+                    /* kernels  */
+                    // matmul/mul_mat.loom
+                    ggml_hrx_symbol_mul_mat_vec_xs, ggml_hrx_symbol_mul_mat_tiled, nullptr,
+                    ggml_hrx_symbol_mul_mat_vec, nullptr, nullptr, nullptr);
     }
 
     bool supports(const ggml_hrx_device_context * dev, const ggml_tensor * node) const {
-        const auto & op = (*this)[node->op];
-        return op.supports && op.supports(dev, node);
+        const auto * entry = find(node);
+        return entry && entry->supports(dev, node);
     }
 
     bool compute(ggml_backend_hrx_context * ctx, const ggml_tensor * node) const {
-        const auto & op = (*this)[node->op];
-        return op.compute && op.compute(ctx, node);
+        const auto * entry = find(node);
+        return entry && entry->compute(ctx, node);
     }
 
-    const registry_entry & operator[](ggml_op op) const { return entries[entry_index[op]]; }
+    const std::vector<registry_entry> & registrations() const { return entries; }
 
   private:
+    const registry_entry * find(const ggml_tensor * node) const {
+        for (size_t index : entries_by_op[node->op]) {
+            if (entries[index].matcher.matches_inputs(node)) {
+                return &entries[index];
+            }
+        }
+        return nullptr;
+    }
+
     // List symbols in compute parameter order. The docs generator reads this same list
     // to show which kernels each handler can select.
     template <class... Args, class... Kernels>
-    void register_op(std::initializer_list<ggml_op> ops,
+    void register_op(op_matcher matcher,
                      bool (*compute)(ggml_backend_hrx_context *, const ggml_tensor *, Args...),
                      supports_fn * supports,
                      Kernels... kernels) {
         static_assert(sizeof...(Args) == sizeof...(Kernels), "HRX compute kernel count differs from registration");
+        GGML_ASSERT(matcher.input_types.size() <= GGML_MAX_SRC);
         const size_t index = entries.size();
         entries.push_back(registry_entry{
+            /* .matcher  = */ std::move(matcher),
             /* .supports = */ supports,
             /* .compute  = */
             [=](ggml_backend_hrx_context * ctx, const ggml_tensor * node) { return compute(ctx, node, kernels...); },
             /* .kernels  = */ { kernels... },
         });
-        for (ggml_op op : ops) {
-            entry_index[op] = index;
+        // Keep optional kernel slots in the compute call but omit them from the inventory when unused.
+        auto & symbols = entries.back().kernels;
+        symbols.erase(std::remove(symbols.begin(), symbols.end(), nullptr), symbols.end());
+
+        const auto & registered = entries.back().matcher;
+        for (ggml_op op : registered.ops) {
+            auto & candidates = entries_by_op[op];
+            for (size_t other : candidates) {
+                GGML_ASSERT(!registered.overlaps_inputs(entries[other].matcher));
+            }
+            candidates.push_back(index);
         }
     }
 
-    // Unregistered opcodes index the empty entry at zero.
-    std::vector<registry_entry> entries                    = { registry_entry{} };
-    size_t                      entry_index[GGML_OP_COUNT] = {};
+    std::vector<registry_entry> entries;
+    std::vector<size_t>         entries_by_op[GGML_OP_COUNT];
 };
 
 inline const registry & kernels() {
