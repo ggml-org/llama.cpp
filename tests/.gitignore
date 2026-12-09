@@ -7,3 +7,5 @@
 ggml-common.h
 **/*.swp
 !peg-parser
+!ergo/
+!ergo/*
