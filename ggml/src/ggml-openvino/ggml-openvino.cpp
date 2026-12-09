@@ -2812,8 +2812,9 @@ static ggml_openvino_op_support is_op_supported_case(const ggml_tensor * op) {
         if (ggml_openvino_is_npu() && (op->src[0]->type == GGML_TYPE_BF16 || op->src[1]->type == GGML_TYPE_BF16)) {
             return {false, "CPY with BF16 is not supported on NPU"};
         }
-        // CPY to a quantized destination (e.g. f32 -> q4_0) is numerically unstable with OpenVINO backend.
-        if (ggml_is_quantized(op->type)) {
+        // CPY to a quantized destination (e.g. f32 -> q4_0) is numerically unstable with OpenVINO backend. A K shift
+        // writes a quantized KV cache back in the ggml block layout.
+        if (ggml_is_quantized(op->type) && !is_quantized_kv_tensor(op)) {
             return {false, "CPY to quantized destination (e.g. f32 -> q4_0) is numerically unstable"};
         }
         if (ggml_nelements(op->src[0]) != ggml_nelements(op->src[1])) {
@@ -3230,14 +3231,15 @@ static ggml_openvino_op_support ggml_backend_openvino_device_supports_op_impl(gg
         const bool is_supported_3d_batched_weight = op->op == GGML_OP_MUL_MAT && i == 0 && src->ne[3] == 1 &&
                                                     op->src[1]->ne[2] == src->ne[2] && op->src[1]->ne[3] == 1;
         // SET_ROWS quantizes the new rows and the KV PERMUTE dequantizes the read ones; with `-fa off` MUL_MAT would
-        // read the quantized K cache directly
+        // read the quantized K cache directly. A K shift casts the whole cache to f32 and copies it back (CPY).
         const bool is_quantized_kv = is_quantized_kv_tensor(src);
-        if (is_quantized_kv && (ggml_openvino_is_static() || is_stateful_enabled() ||
-                                (op->op != GGML_OP_SET_ROWS && op->op != GGML_OP_VIEW && op->op != GGML_OP_RESHAPE &&
-                                 op->op != GGML_OP_PERMUTE && op->op != GGML_OP_FLASH_ATTN_EXT))) {
+        if (is_quantized_kv &&
+            (ggml_openvino_is_static() || is_stateful_enabled() ||
+             (op->op != GGML_OP_SET_ROWS && op->op != GGML_OP_VIEW && op->op != GGML_OP_RESHAPE &&
+              op->op != GGML_OP_PERMUTE && op->op != GGML_OP_FLASH_ATTN_EXT && op->op != GGML_OP_CPY))) {
             return {false, "quantized KV cache src[" + std::to_string(i) + "] of " + std::string(ggml_op_name(op->op)) +
-                               " is supported in dynamic stateless graphs by SET_ROWS, VIEW, RESHAPE, PERMUTE and "
-                               "FLASH_ATTN_EXT only"};
+                               " is supported in dynamic stateless graphs by SET_ROWS, VIEW, RESHAPE, PERMUTE, "
+                               "FLASH_ATTN_EXT and CPY only"};
         }
         if (ggml_is_quantized(src->type) && src->ne[2] != 1 && !is_supported_3d_moe_expert &&
             !is_supported_3d_batched_weight && !is_quantized_kv) {

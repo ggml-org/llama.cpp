@@ -1,6 +1,7 @@
 #include "../node_context.h"
 #include "../op_table.h"
 #include "../utils.h"
+#include "ggml-openvino/ggml-openvino-extra.h"
 
 #include <climits>
 #include <cstdint>
@@ -302,6 +303,26 @@ OutputVector translate_cpy(const NodeContext & context) {
     }
 
     auto input = process_view_input_new(context, 0);
+
+    // K shift of a q8_0 / q4_0 KV cache (llama_kv_cache::build_rope_shift): the whole cache is cast to f32, rotated and
+    // copied back. The cache is i8 bytes in the ggml block layout (see GgmlOvDecoder::is_quantized_kvcache).
+    const auto src_type = (ggml_type) context.get_input_ggml_type(0);
+    const auto dst_type = (ggml_type) context.get_output_ggml_type();
+    if (ggml_is_quantized(src_type) && context.get_input_type(0) == ov::element::i8) {
+        auto res =
+            std::make_shared<ov::op::v0::Convert>(dequantize_kv_rows(input, src_type), context.get_output_type());
+        return rename_outputs_with_suffix({res}, context.get_name());
+    }
+    if (ggml_is_quantized(dst_type) && context.get_output_type() == ov::element::i8) {
+        std::vector<int64_t> rows_shape;
+        for (const auto & dim : context.get_output_shape()) {
+            rows_shape.push_back(dim.is_static() ? dim.get_length() : -1);
+        }
+        rows_shape.back() = rows_shape.back() / ggml_type_size(dst_type) * ggml_blck_size(dst_type);
+        auto rows = std::make_shared<ov::op::v1::Reshape>(
+            input, ov::op::v0::Constant::create(ov::element::i64, {rows_shape.size()}, rows_shape), false);
+        return rename_outputs_with_suffix({quantize_kv_rows(rows, dst_type)}, context.get_name());
+    }
 
     if (op_case == 5 || op_case == 6) {
         auto input_shape = context.get_input_shape(0);

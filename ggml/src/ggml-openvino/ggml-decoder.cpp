@@ -1948,8 +1948,10 @@ ov::PartialShape GgmlOvDecoder::get_graph_input_shape(const ggml_tensor * op,
     // A static graph (NPU) keeps the fixed token count set above; only a split static graph, whose parts are
     // fed by other backends, marks the dimension dynamic. Without this the token dimension of inp_tokens becomes
     // dynamic in the NPU graph (and, for example, the GATED_DELTA_NET pad masking fails).
-    // the 4-D KV layout already has its ctx axis (1) dynamic; 3 - dynamic_dim_index would hit the head axis
-    if (dynamic_dim_index != -1 && (!m_is_static || m_model_is_splitted) && !kv_layout_4d) {
+    // the 4-D KV layout already has its ctx axis (1) dynamic; 3 - dynamic_dim_index would hit the head axis. A quantized
+    // KV cache read by the CPY of a K shift has no dynamic dim recorded; its row bytes stay static.
+    if (dynamic_dim_index != -1 && (!m_is_static || m_model_is_splitted) && !kv_layout_4d &&
+        !is_quantized_kvcache(input)) {
         input_shape[3 - dynamic_dim_index] = -1;
     }
     // A static cacheless (encoder) graph pads K and V up to the mask width (TAG_NO_CACHE_PAD, see translate_pad), so
