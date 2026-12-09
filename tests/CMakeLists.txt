@@ -239,6 +239,14 @@ if (NOT WIN32)
     )
     set_tests_properties(test-ricursive-load PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 900)
 
+    # xing4_0 (Xing4.0-29B-A4B): same shape as the ricursive row - gguf-py fixture, CPU only, 77 on skip
+    llama_test_cmd(
+        ${CMAKE_CURRENT_SOURCE_DIR}/test-xing4-0-load.sh
+        NAME test-xing4-0-load
+        ARGS ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/llama-cli
+    )
+    set_tests_properties(test-xing4-0-load PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 900)
+
     # clover_moe (Clover): same shape as the ricursive row - gguf-py fixture, CPU only, 77 on skip
     llama_test_cmd(
         ${CMAKE_CURRENT_SOURCE_DIR}/test-clover-moe-load.sh
