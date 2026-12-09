@@ -36,6 +36,7 @@ typedef const void * (*get_adreno_bin_kernel_func_t)(
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <vector>
 #include <string>
 #include <cmath>
@@ -83,7 +84,7 @@ struct fastdiv_vals {
 };
 static_assert(sizeof(fastdiv_vals) == 16, "fastdiv_vals size incorrect");
 
-static fastdiv_vals init_fastdiv_values(uint64_t d_64) {
+static inline fastdiv_vals init_fastdiv_values(uint64_t d_64) {
     GGML_ASSERT(d_64 != 0);
     GGML_ASSERT(d_64 <= std::numeric_limits<uint32_t>::max());
 
