@@ -3530,7 +3530,7 @@ static void launch_mul_mat_vec_q2_0f_moe(const void * vx_base, const void * vy, 
     });
 }
 
-// vy: src1 quantized with quantize_and_reorder_q8_1_soa. Caller checks: (ncols / QK2_0) even, rows and expert slices 4-byte aligned.
+// vy: src1 quantized with quantize_q8_1_soa. Caller checks: (ncols / QK2_0) even, rows and expert slices 4-byte aligned.
 void ggml_sycl_mul_mat_vec_q2_0_fast_id(const void * vx_base, const void * vy, const int32_t * ids_dev,
                                         float * dst_base, int ncols, int nrows, int n_experts_used,
                                         size_t expert_weight_stride, size_t dst_row_stride,
@@ -3724,7 +3724,7 @@ static void launch_mul_mat_vec_q2_0f_moe_shared(const void * vx_base, const void
     });
 }
 
-// vy: src1 rows of all tokens quantized with quantize_and_reorder_q8_1_soa, token t / slot e at t * vy_stride_t + e * vy_stride_e.
+// vy: src1 rows of all tokens quantized with quantize_q8_1_soa, token t / slot e at t * vy_stride_t + e * vy_stride_e.
 // Caller checks as for ggml_sycl_mul_mat_vec_q2_0_fast_id, and 2 <= n_tokens <= Q2_0F_SHARED_MAX_TOKENS, n_used <= 16.
 void ggml_sycl_mul_mat_vec_q2_0_shared_id(const void * vx_base, const void * vy, const int32_t * ids_dev,
                                           float * dst_base, int ncols, int nrows, int n_tokens, int n_used,

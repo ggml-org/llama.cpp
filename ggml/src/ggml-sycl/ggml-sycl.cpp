@@ -5845,8 +5845,12 @@ static bool ggml_sycl_mul_mat_id_mmvq_fused(
     ggml_sycl_pool_alloc<char> src1_q8_alloc(ctx.pool(),
         (size_t) ne11 * src1_padded_cols * sizeof(block_q8_1) / QK8_1);
     char * src1_ddq = src1_q8_alloc.get();
-    // quantize_and_reorder_q8_1_soa reorders the q8_1 activations (src1), not the weights: the Q2_0 kernel reads the weights in their original layout and the activations as SoA
-    if (use_reorder || q2_0_fast) {
+    if (q2_0_fast) {
+        // weights stay in their original layout (no reorder), only the q8_1 activations are written as SoA
+        quantize_row_q8_1_sycl<quantize_q8_1_soa>(
+            (const float *) src1->data, src1_ddq, (int) ne10, (int) ne11,
+            src1_padded_cols, stream);
+    } else if (use_reorder) {
         quantize_row_q8_1_sycl<quantize_and_reorder_q8_1_soa>(
             (const float *) src1->data, src1_ddq, (int) ne10, (int) ne11,
             src1_padded_cols, stream);
@@ -5981,8 +5985,8 @@ static bool ggml_sycl_mul_mat_id_q2_0_shared(ggml_backend_sycl_context & ctx, co
 
     ggml_sycl_pool_alloc<char> src1_q8_alloc(ctx.pool(), (size_t) (ne11 * ne12) * bytes_per_qrow);
     char * src1_ddq = src1_q8_alloc.get();
-    quantize_row_q8_1_sycl<quantize_and_reorder_q8_1_soa>((const float *) src1->data, src1_ddq, (int) ne10,
-                                                          (int) (ne11 * ne12), src1_padded_cols, stream);
+    quantize_row_q8_1_sycl<quantize_q8_1_soa>((const float *) src1->data, src1_ddq, (int) ne10, (int) (ne11 * ne12),
+                                              src1_padded_cols, stream);
 
     ggml_sycl_mul_mat_vec_q2_0_shared_id(src0->data, src1_ddq, (const int32_t *) ids->data, (float *) dst->data,
                                          (int) ne10, (int) src0->ne[1], (int) ne12, (int) ids->ne[0],

@@ -91,6 +91,9 @@ template <int ElementsPerWI> struct quantize_and_reorder_q8_1_soa {
     }
 };
 
+// q8_1 activations in SoA layout for kernels that read the weights in their original (not reordered) layout, such as the Q2_0 MoE kernels. Same output layout as quantize_and_reorder_q8_1_soa.
+template <int ElementsPerWI> using quantize_q8_1_soa = quantize_and_reorder_q8_1_soa<ElementsPerWI>;
+
 template <int ElementsPerWI> struct quantize_q8_1 {
     __dpct_inline__ void operator()(const float * __restrict__ x, void * q8_tensor, const int kx, const int kx_padded,
                                     const sycl::nd_item<1> & it) const {
