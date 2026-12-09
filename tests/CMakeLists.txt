@@ -263,6 +263,15 @@ if (NOT WIN32)
         ARGS ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/llama-cli ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/test-llama-archs
     )
     set_tests_properties(test-kimi-k31-load PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 900)
+
+    # mistral-large4 (Mistral Large 4, 1T-A52B): no holdable checkpoint, so the fixture comes from
+    # test-llama-archs -o; CPU only, 77 on skip
+    llama_test_cmd(
+        ${CMAKE_CURRENT_SOURCE_DIR}/test-mistral-large4-load.sh
+        NAME test-mistral-large4-load
+        ARGS ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/llama-cli ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/test-llama-archs
+    )
+    set_tests_properties(test-mistral-large4-load PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 900)
 endif()
 
 if (LLAMA_LLGUIDANCE)
