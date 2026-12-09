@@ -1754,6 +1754,7 @@ TENSOR_NAMES: dict[MODEL_TENSOR, str] = {
     MODEL_TENSOR.MASKED_EMBD_ORDERING:      "masked_embd_ordering",
     MODEL_TENSOR.POS_EMBD:                  "position_embd",
     MODEL_TENSOR.OUTPUT_NORM:               "output_norm",
+    MODEL_TENSOR.OUTPUT_RES_SCORE:          "output_res_score",               # kimi-k3 final residual mix
     MODEL_TENSOR.OUTPUT:                    "output",
     MODEL_TENSOR.HRM_Z_L_INIT:              "hrm.z_l_init",
     MODEL_TENSOR.DENSE_2_OUT:               "dense_2", # embeddinggemma 2_Dense
@@ -1800,6 +1801,11 @@ TENSOR_NAMES: dict[MODEL_TENSOR, str] = {
     MODEL_TENSOR.FFN_GATE_SHEXP:            "blk.{bid}.ffn_gate_shexp",
     MODEL_TENSOR.FFN_DOWN_SHEXP:            "blk.{bid}.ffn_down_shexp",
     MODEL_TENSOR.FFN_UP_SHEXP:              "blk.{bid}.ffn_up_shexp",
+    MODEL_TENSOR.FFN_ROUTED_DOWN:           "blk.{bid}.ffn_routed_down",   # hy_v4 latent MoE
+    MODEL_TENSOR.FFN_ROUTED_UP:             "blk.{bid}.ffn_routed_up",
+    MODEL_TENSOR.FFN_ROUTED_NORM:           "blk.{bid}.ffn_routed_norm",   # kimi-k3
+    MODEL_TENSOR.ATTN_RES_SCORE:            "blk.{bid}.attn_res_score",    # kimi-k3 fused res_norm*res_proj
+    MODEL_TENSOR.FFN_RES_SCORE:             "blk.{bid}.ffn_res_score",     # kimi-k3
     MODEL_TENSOR.FFN_GATE_CHEXP:            "blk.{bid}.ffn_gate_chexps",
     MODEL_TENSOR.FFN_DOWN_CHEXP:            "blk.{bid}.ffn_down_chexps",
     MODEL_TENSOR.FFN_UP_CHEXP:              "blk.{bid}.ffn_up_chexps",
@@ -1862,6 +1868,7 @@ TENSOR_NAMES: dict[MODEL_TENSOR, str] = {
     MODEL_TENSOR.SSM_BETA:                  "blk.{bid}.ssm_beta",             # Kimi Linear qwen3.5
     MODEL_TENSOR.SSM_RDA:                   "blk.{bid}.ssm_rda",              # Raon-1 mini
     MODEL_TENSOR.FFN_EFFORT_STEER:          "blk.{bid}.ffn_effort_steer",     # Raon-1 mini (optional, unused)
+    MODEL_TENSOR.SSM_G:                     "blk.{bid}.ssm_g",                # Kimi k3 / raon-1 mini
     MODEL_TENSOR.SSM_G_A:                   "blk.{bid}.ssm_g_a",              # Kimi Linear
     MODEL_TENSOR.SSM_G_B:                   "blk.{bid}.ssm_g_b",              # Kimi Linear
     MODEL_TENSOR.CCA_CONV_GRP:              "blk.{bid}.cca_conv_grp",         # Zaya
@@ -2545,10 +2552,6 @@ MODEL_TENSORS: dict[MODEL_ARCH, list[MODEL_TENSOR]] = {
         MODEL_TENSOR.V_SAM_NET_3,
         MODEL_TENSOR.V_RESMPL_QUERY_768,
         MODEL_TENSOR.V_RESMPL_QUERY_1024,
-        MODEL_TENSOR.V_PROJ_NORM,
-        MODEL_TENSOR.V_QF_PROJ_QUERY,
-        MODEL_TENSOR.V_QF_PROJ_NORM,
-        MODEL_TENSOR.V_QF_PROJ_LINEAR,
         MODEL_TENSOR.V_QF_SELF_ATTN_Q,
         MODEL_TENSOR.V_QF_SELF_ATTN_K,
         MODEL_TENSOR.V_QF_SELF_ATTN_V,
@@ -2562,7 +2565,6 @@ MODEL_TENSORS: dict[MODEL_ARCH, list[MODEL_TENSOR]] = {
         MODEL_TENSOR.V_QF_FFN_UP,
         MODEL_TENSOR.V_QF_FFN_DOWN,
         MODEL_TENSOR.V_QF_FFN_NORM,
-        MODEL_TENSOR.V_QF_PROJ_NORM,
         MODEL_TENSOR.V_MULTI_PROJ_IMG_POS,
         MODEL_TENSOR.V_MULTI_PROJ_QUERY,
         MODEL_TENSOR.V_MULTI_PROJ_LINEAR,
@@ -6959,9 +6961,6 @@ MODEL_TENSOR_SKIP: dict[MODEL_ARCH, list[MODEL_TENSOR]] = {
         MODEL_TENSOR.ATTN_ROT_EMBD,
     ],
     MODEL_ARCH.HY_V4_FLASH: [
-        MODEL_TENSOR.ROPE_FREQS,
-        MODEL_TENSOR.ATTN_ROT_EMBD,
-    ],
         MODEL_TENSOR.ROPE_FREQS,
         MODEL_TENSOR.ATTN_ROT_EMBD,
     ],
