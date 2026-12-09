@@ -11,7 +11,7 @@ ggml_add_backend_library(${TARGET_NAME}
                          repack.cpp
                          unpack.cpp
                          ops/nop.cpp
-                         ops/unary-ext.cpp
+                         ops/unary_ext.cpp
                          ops/get_rows.cpp
                          ops/set_rows.cpp
                          ops/add.cpp
