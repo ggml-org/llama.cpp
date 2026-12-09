@@ -2,7 +2,7 @@ set(TARGET llama-ui)
 
 set(LLAMA_UI_HF_BUCKET "ggml-org/llama-ui" CACHE STRING "Hugging Face bucket name for prebuilt UI assets")
 set(LLAMA_UI_GZIP      ON                  CACHE BOOL   "Apply gzip compress to assets to save bandwidth")
-set(LLAMA_UI_HUGGING_FACE ON               CACHE BOOL   "Include sharing conversations to Hugging Face, and its sign-in, in a UI built from source (the prebuilt UI has them)")
+set(LLAMA_UI_HUGGING_FACE ON               CACHE BOOL   "Include the optional Share to Hugging Face button, and its sign-in, in a UI built from source (the prebuilt UI has them); nothing is uploaded unless a user shares a conversation themselves")
 
 # Backward compat: forward old var to new one
 if(DEFINED LLAMA_BUILD_WEBUI)

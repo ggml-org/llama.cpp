@@ -16,9 +16,9 @@ set(HF_VERSION        "" CACHE STRING "Version to download (empty = resolve from
 set(HF_ENABLED        "" CACHE STRING "Whether to allow HF Bucket download (ON/OFF)")
 set(BUILD_UI          "" CACHE STRING "Build UI via npm (ON/OFF)")
 set(LLAMA_UI_GZIP     "" CACHE STRING "Apply gzip compress to assets to save bandwidth")
-# ON unless it is turned off: a UI built here has sharing conversations to Hugging Face in it,
-# as the prebuilt one has
-set(LLAMA_UI_HUGGING_FACE ON CACHE STRING "Whether the UI built here has sharing to Hugging Face (ON/OFF)")
+# ON unless it is turned off: a UI built here has the optional "Share to Hugging Face" button,
+# as the prebuilt one has; nothing is uploaded unless a user shares a conversation themselves
+set(LLAMA_UI_HUGGING_FACE ON CACHE STRING "Whether the UI built here has the optional Share to Hugging Face button (ON/OFF)")
 
 set(DIST_DIR     "${UI_BINARY_DIR}/dist")
 set(SRC_DIST_DIR "${UI_SOURCE_DIR}/dist")
