@@ -473,7 +473,11 @@ void main() {
     uint pos_a = expert_idx * (p.batch_stride_a / qk);
     uint pos_b = 0;
 #else
+#ifdef DATA_B_F8_E4M3
+    uint pos_a = i02 * (p.batch_stride_a / qk) + i03 * p.stride_a_3;
+#else
     uint pos_a = batch_idx_a * (p.batch_stride_a / qk);
+#endif
     uint pos_b = batch_idx * p.batch_stride_b;
     uint pos_d = batch_idx * p.batch_stride_d;
     if (!stream_k) {
