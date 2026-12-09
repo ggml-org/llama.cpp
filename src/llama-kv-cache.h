@@ -418,6 +418,7 @@ public:
 
     bool next()  override;
     bool apply() override;
+    bool rewind() override;
 
     llama_memory_status  get_status() const override;
     const llama_ubatch & get_ubatch() const override;
@@ -505,4 +506,8 @@ private:
 
     // see llama_kv_cache::get_n_kv_rows
     uint32_t n_kv_rows = 0;
+
+    // layer-wise prefill: n_kv and n_kv_rows of each ubatch in the first pass, replayed after rewind()
+    bool replay = false;
+    std::vector<std::pair<int32_t, uint32_t>> n_kv_hist;
 };

@@ -12,6 +12,7 @@
 #include <set>
 #include <functional>
 #include <map>
+#include <unordered_map>
 
 struct ggml_cgraph;
 struct ggml_context;
@@ -183,6 +184,19 @@ public:
     bool can_reuse(const llm_graph_params & params) override;
 
     ggml_tensor * idxs = nullptr; // I64 [n_batch]
+};
+
+// layer-wise prefill: rows of the ubatch tokens in the residual buffer of the context
+class llm_graph_input_lw : public llm_graph_input_i {
+public:
+    llm_graph_input_lw() = default;
+    virtual ~llm_graph_input_lw() = default;
+
+    void set_input(const llama_ubatch * ubatch) override;
+
+    bool can_reuse(const llm_graph_params & params) override;
+
+    ggml_tensor * rows = nullptr; // I32 [n_batch]
 };
 
 class llm_graph_input_pos : public llm_graph_input_i {
@@ -900,6 +914,19 @@ struct llm_graph_params {
 
     std::map<llama_seq_id, llama_sampler *> samplers;
 
+    uint32_t n_outputs;
+
+    llm_graph_cb cb;
+
+    llm_graph_result * res;
+
+    // layer-wise prefill: the graph computes layers [lw_il0, lw_il1) and reads/writes the residual of the
+    // other layer groups in lw_resid, the expert weights are replaced by the device copies in lw_weights
+    int32_t lw_il0 = 0;
+    int32_t lw_il1 = -1; // -1: up to the last layer
+    ggml_tensor * lw_resid = nullptr; // F32 [n_embd*hc, n_batch]
+    const std::unordered_map<const ggml_tensor *, ggml_tensor *> * lw_weights = nullptr;
+
     static bool samplers_equal(
           const std::map<llama_seq_id, llama_sampler *> & lhs,
           const std::map<llama_seq_id, llama_sampler *> & rhs) {
@@ -914,12 +941,6 @@ struct llm_graph_params {
         }
         return true;
     }
-
-    uint32_t n_outputs;
-
-    llm_graph_cb cb;
-
-    llm_graph_result * res;
 
     // return true if the "other" params would result in a graph with the same topology as with the current params
     //   having the same topology allows us to reuse the graph in some cases
@@ -994,6 +1015,10 @@ struct llm_graph_params {
             layer_inp_src == other.layer_inp_src &&
             h_nextn_dev   == other.h_nextn_dev   &&
             h_nextn_src   == other.h_nextn_src   &&
+            lw_il0        == other.lw_il0        &&
+            lw_il1        == other.lw_il1        &&
+            lw_resid      == other.lw_resid      &&
+            lw_weights    == other.lw_weights    &&
             model == other.model &&
             gtype == other.gtype &&
             cvec  == other.cvec  &&
@@ -1177,6 +1202,12 @@ struct llm_graph_context {
     ggml_tensor * h_nextn_src;
     const llama_weight_scales * w_scales;
 
+    const int32_t lw_il0;
+    const int32_t lw_il1;
+    ggml_tensor * lw_resid;
+    const std::unordered_map<const ggml_tensor *, ggml_tensor *> * lw_weights;
+    mutable ggml_tensor * lw_rows = nullptr; // I32 [n_tokens], see llm_graph_input_lw
+
     std::map<llama_seq_id, llama_sampler *> samplers;
 
     const llm_graph_cb & cb_func;
@@ -1347,6 +1378,26 @@ struct llm_graph_context {
     ggml_tensor * build_rope_indexer(ggml_tensor * cur, ggml_tensor * pos, int il) const;
     ggml_tensor * build_inp_attn_scale() const;
     ggml_tensor * build_inp_out_ids() const;
+
+    // layer-wise prefill (see llm_graph_params::lw_il0)
+    int32_t lw_begin() const { return lw_il0; }
+    int32_t lw_end()   const { return lw_il1 < 0 ? (int32_t) n_layer : lw_il1; }
+
+    // the residual of the previous group: [n_embd*hc, n_tokens]
+    ggml_tensor * build_lw_inp() const;
+
+    // the input of the first layer of the group: the token embeddings, or the residual of the previous group
+    ggml_tensor * build_inp_embd_lw(ggml_tensor * tok_embd, float tok_scale = 1.0f) const;
+
+    // writes the residual (any shape with n_embd*hc values per token) of a group that is not the last one, returns false for the last group
+    bool build_lw_out(ggml_tensor * cur) const;
+
+    // the device copy of host expert weights in a layer-wise pass, or w
+    ggml_tensor * lw_weight(ggml_tensor * w) const;
+
+    // keeps the inputs a layer group does not use in the graph, so that they are allocated and can be set
+    void build_lw_inputs() const;
+
     ggml_tensor * build_inp_mean() const;
     ggml_tensor * build_inp_cls() const;
     ggml_tensor * build_inp_moe_ids(int64_t n_used, int64_t n_rows) const;

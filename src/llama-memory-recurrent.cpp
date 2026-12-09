@@ -1434,8 +1434,31 @@ bool llama_memory_recurrent_context::apply() {
         return true;
     }
 
+    if (replay) {
+        const snapshot & s = snapshots[i_next];
+        mem->cells  = s.cells;
+        mem->rs_idx = s.rs_idx;
+        mem->head   = s.head;
+        mem->n      = s.n;
+        mem->used   = s.used;
+        mem->rs_z   = s.rs_z;
+        return true;
+    }
+
     mem->find_slot(ubatches[i_next]);
 
+    snapshots.resize(ubatches.size());
+    snapshots[i_next] = { mem->cells, mem->rs_idx, mem->head, mem->n, mem->used, mem->rs_z };
+
+    return true;
+}
+
+bool llama_memory_recurrent_context::rewind() {
+    if (ubatches.empty() || snapshots.size() != ubatches.size()) {
+        return false;
+    }
+    i_next = 0;
+    replay = true;
     return true;
 }
 

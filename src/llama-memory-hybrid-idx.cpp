@@ -377,6 +377,17 @@ int64_t kpool_rank(const std::vector<std::pair<llama_pos, uint32_t>> & cells, ll
 
 llama_memory_hybrid_idx::~llama_memory_hybrid_idx() = default;
 
+void llama_memory_hybrid_idx::kpool_layout_set(const kpool_layout & lay) {
+    GGML_ASSERT(kpool_lay != nullptr);
+
+    *kpool_lay = lay;
+}
+
+struct llama_memory_hybrid_idx_context::kpool_hist {
+    std::vector<llama_memory_hybrid_idx::kpool_layout> lay;
+    std::vector<kpool_state> st;
+};
+
 const llama_memory_hybrid_idx::kpool_layout & llama_memory_hybrid_idx::kpool_layout_get() const {
     GGML_ASSERT(kpool_lay != nullptr);
 
@@ -556,6 +567,14 @@ bool llama_memory_hybrid_idx_context::apply() {
         res = res & ctx_idx->apply();
     }
 
+    if (res && kpool_track() && replay) {
+        GGML_ASSERT(kpool_h && i_cur < kpool_h->st.size());
+        mem->kpool_layout_set(kpool_h->lay[i_cur]);
+        *kpool_st = kpool_h->st[i_cur];
+        i_kpool   = i_cur;
+        return res;
+    }
+
     // Extend the pool layout with this ubatch's cells, then pick what it must re-pool.
     if (res && kpool_track()) {
         mem->kpool_layout_update();
@@ -564,9 +583,32 @@ bool llama_memory_hybrid_idx_context::apply() {
         }
         kpool_build_state(get_ubatch());
         i_kpool  = i_cur;
+
+        if (!kpool_h) {
+            kpool_h = std::make_unique<kpool_hist>();
+        }
+        kpool_h->lay.resize(i_cur + 1);
+        kpool_h->st.resize(i_cur + 1);
+        kpool_h->lay[i_cur] = mem->kpool_layout_get();
+        kpool_h->st[i_cur]  = *kpool_st;
     }
 
     return res;
+}
+
+bool llama_memory_hybrid_idx_context::rewind() {
+    if (ctx_idx && !ctx_idx->rewind()) {
+        return false;
+    }
+    if (kpool_track() && (!kpool_h || kpool_h->st.size() < i_cur)) {
+        return false;
+    }
+    if (!llama_memory_hybrid_context::rewind()) {
+        return false;
+    }
+    i_cur  = 0;
+    replay = true;
+    return true;
 }
 
 bool llama_memory_hybrid_idx_context::kpool_track() const {
