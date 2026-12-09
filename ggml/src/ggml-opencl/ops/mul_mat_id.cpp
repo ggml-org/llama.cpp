@@ -4236,8 +4236,9 @@ void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0, const 
                     mv_grid = backend_ctx->iq3_s_grid_image;
                     break;
                 default:
-                    kernel = backend_ctx->mul_mat_id.kernel_mul_mv_id_iq1_m_f32;
-                    gemm   = backend_ctx->mul_mat_id.kernel_gemm_moe_iq1_m_f32_aos;
+                    kernel  = backend_ctx->mul_mat_id.kernel_mul_mv_id_iq1_m_f32;
+                    gemm    = backend_ctx->mul_mat_id.kernel_gemm_moe_iq1_m_f32_aos;
+                    mv_grid = backend_ctx->iq1_s_grid_image;
                     break;
             }
             GGML_ASSERT(kernel != nullptr);
@@ -4259,7 +4260,7 @@ void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0, const 
             } else {
                 GGML_ASSERT(false && "TODO: Unknown GPU");
             }
-            if (src0->type != GGML_TYPE_IQ1_M) {
+            {
                 // MVID_NDST (8) rows per row group; on short rows the kernel puts its spare
                 // super-block lanes on more row groups, same arithmetic as the kernel
                 const int bstride = sgs / 8;
@@ -4290,7 +4291,7 @@ void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0, const 
             CL_CHECK(clSetKernelArg(kernel, 20, sizeof(int),      &ne1));
             if (src0->type == GGML_TYPE_IQ2_XXS || src0->type == GGML_TYPE_IQ2_XS ||
                 src0->type == GGML_TYPE_IQ2_S   || src0->type == GGML_TYPE_IQ3_XXS ||
-                src0->type == GGML_TYPE_IQ3_S) {
+                src0->type == GGML_TYPE_IQ3_S || src0->type == GGML_TYPE_IQ1_M) {
                 if (mv_grid == nullptr) {
                     mv_grid = grid_img;
                 }
