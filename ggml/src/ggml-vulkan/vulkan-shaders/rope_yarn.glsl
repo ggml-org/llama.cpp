@@ -1,8 +1,7 @@
 #ifndef ROPE_YARN_GLSL
 #define ROPE_YARN_GLSL
 
-// The rotation of a rope pair, with YaRN's corrections. Used by rope_funcs.glsl and by generated
-// epilogues.
+// The rotation of a rope pair with YaRN's corrections, for rope_funcs.glsl and generated epilogues.
 
 float rope_yarn_ramp(const float low, const float high, const uint i0) {
     const float y = (i0 / 2 - low) / max(0.001f, high - low);

@@ -15,8 +15,7 @@
 #endif
 #endif
 
-// Stores one result element at idst (which includes d_offset). With a generated epilogue the dst is
-// contiguous, so idst - d_offset is the element's flat index.
+// With a generated epilogue, dst is contiguous, so idst - d_offset is the element's flat index.
 void rope_store(const uint idst, const float value, const rope_params p) {
 #ifdef EPILOGUE
     store_result(idst - p.d_offset, value);
