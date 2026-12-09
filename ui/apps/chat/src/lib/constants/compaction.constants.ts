@@ -32,9 +32,6 @@ export const COMPACTION = {
 The files read and modified, the searches and the commands run are listed after the summary on their own: do not list them, but say what was learned from the files that matter and what changed in them. Be brief and concrete. Return ONLY the summary.`,
 	// Why the model stops once its output limit cut the answer.
 	FINISH_CUT: 'length',
-	// What a run reports when the output limit cut a tool call before it finished.
-	TOOL_CALL_CUT_ERROR:
-		'The response reached its output limit in the middle of a tool call, so the call did not run. Raise Max tokens in Settings and try again.',
 	MAX_BUDGET_PERCENT: 100,
 	MIN_BUDGET_PERCENT: 1,
 	// Steps a compaction keeps as written after the context overflowed a run: their sizes were
@@ -48,5 +45,8 @@ The files read and modified, the searches and the commands run are listed after 
 	// kick and byte-offset resume machinery while the reload probe for the
 	// bare conversation id can never reattach it as a chat turn.
 	STREAM_ID_PREFIX: `compact${CONVERSATION_ID_SEPARATOR}`,
-	SUMMARY_PLACEHOLDER
+	SUMMARY_PLACEHOLDER,
+	// What a run reports when the output limit cut a tool call before it finished.
+	TOOL_CALL_CUT_ERROR:
+		'The response reached its output limit in the middle of a tool call, so the call did not run. Raise Max tokens in Settings and try again.'
 } as const;

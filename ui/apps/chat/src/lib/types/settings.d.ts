@@ -1,6 +1,6 @@
 import type { ChatMessagePromptProgress, ChatMessageTimings } from './chat';
 import type { DatabaseMessageExtra } from './database';
-import type { OpenAIToolDefinition } from './mcp';
+import type { OpenAIToolDefinition } from './tools';
 import type { Icon } from '@lucide/svelte';
 import type { SETTING_CONFIG_DEFAULT, SETTINGS_SECTION_TITLES } from '#lib/constants/index.ts';
 import type {

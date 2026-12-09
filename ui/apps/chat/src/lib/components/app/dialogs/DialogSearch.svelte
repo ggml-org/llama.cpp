@@ -27,14 +27,13 @@
 		ICON_CLASS_DEFAULT,
 		ICON_CLASS_SM,
 		ICON_CLASS_XS,
-		SETTINGS_KEYS,
 		SETTINGS_SEARCH_TEXT,
 		SETTINGS_SECTION_SLUGS,
 		settingsChatSections,
 		settingsSearchSections,
 		SIDEBAR_ACTIONS_ITEMS
 	} from '#lib/constants/index.ts';
-	import { KeyboardKey, SidebarAction } from '#lib/enums/index.ts';
+	import { KeyboardKey, SidebarAction, ToolSource } from '#lib/enums/index.ts';
 	import { useDebouncedSearch } from '#lib/hooks/use-debounced-search.svelte.ts';
 	import {
 		type ConversationContentMatch,
@@ -42,13 +41,13 @@
 		HuggingFaceService
 	} from '#lib/services/index.ts';
 	import { RouterService } from '#lib/services/router.service.ts';
-	import { agenticMode } from '#lib/stores/agentic-mode.svelte.ts';
+	import { agentMode } from '#lib/stores/agent-mode.svelte.ts';
 	import {
 		conversationsStore,
 		deviceStore,
 		modelsDiscoverStore,
 		serverStore,
-		settingsStore,
+		toolsStore,
 		uiStore
 	} from '#lib/stores/index.ts';
 	import type { DatabaseConversation } from '#lib/types/database.js';
@@ -382,11 +381,11 @@
 			settingsSearchSections({
 				apiKeyRequired: serverStore.asksForApiKey !== false,
 				mcpServersShown: settingsChatSections(
-					agenticMode.enabled,
-					Boolean(settingsStore.config[SETTINGS_KEYS.ENABLE_MCP]),
+					agentMode.fromServer,
+					toolsStore.isSourceEnabled(ToolSource.MCP),
 					false
 				).some((section) => section.slug === SETTINGS_SECTION_SLUGS.EXTENSIONS),
-				serverRunsAgents: agenticMode.enabled
+				serverOffersTools: agentMode.fromServer
 			}),
 			query,
 			deviceStore.isMobile
@@ -598,7 +597,7 @@
 {/snippet}
 
 {#snippet search()}
-	<div class="border-b border-border/30 px-4 py-3 dark:border-border/20">
+	<div class="border-b border-divider px-4 py-3">
 		<div class="flex items-center gap-2">
 			<input
 				bind:this={inputRef}
@@ -633,7 +632,7 @@
 
 	{#if selectedModel}
 		<!-- the picked repo stays in sight; picking it again goes back to the results -->
-		<div class="border-b border-border/30 p-2 dark:border-border/20" role="listbox">
+		<div class="border-b border-divider p-2" role="listbox">
 			{@render row({ ...selectedModel, run: clearSelectedModel }, null, true)}
 		</div>
 
@@ -722,7 +721,7 @@
 	{/if}
 
 	<div
-		class="flex items-center gap-5 border-t border-border/30 px-4 py-2.5 text-caption text-muted-foreground max-md:hidden dark:border-border/20"
+		class="flex items-center gap-5 border-t border-divider px-4 py-2.5 text-caption text-muted-foreground max-md:hidden"
 	>
 		{#if selectedModel}
 			{@render hint('Back', ['Esc'])}

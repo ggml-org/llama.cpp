@@ -209,7 +209,7 @@ struct spill_resident_limiter {
     void note_write(size_t) {}
 };
 
-[[maybe_unused]] static size_t ggml_openvino_spill_resident_budget(size_t, double fraction) {  // unused on Windows
+static size_t ggml_openvino_spill_resident_budget(size_t, double fraction) {
     // warn only when set explicitly, not through GGML_OPENVINO_MEMORY_OPTIMIZE
     static std::atomic<bool> warned{false};
     if (fraction < 1 && ggml_openvino_getenv_str("GGML_OPENVINO_COMPILE_MEM_SPILL") != nullptr &&
@@ -222,7 +222,6 @@ struct spill_resident_limiter {
 }
 #endif
 
-#ifndef _WIN32
 // GGML_OPENVINO_COMPILE_MEM_SPILL (checked at startup): 0 off, 1 back the host buffers with files, a fraction also limits the spilled weights kept in RAM.
 // Unset: 0.1 with GGML_OPENVINO_MEMORY_OPTIMIZE=1 (not on NPU), else 0. Off in cache-only mode.
 static double ggml_openvino_spill_fraction() {
@@ -235,6 +234,7 @@ static double ggml_openvino_spill_fraction() {
     return !ggml_openvino_is_npu() && ggml_openvino_getenv_int("GGML_OPENVINO_MEMORY_OPTIMIZE") != 0 ? 0.1 : 0;
 }
 
+#ifndef _WIN32
 // Back a buffer with an unlinked file in GGML_OPENVINO_COMPILE_MEM_SPILL_DIR via MAP_SHARED. Unlike anonymous pages, the kernel can write file-backed pages back and drop them, so the repacked weights need not stay resident next to the mmap'd GGUF.
 // Returns nullptr with a warning when the file cannot be made; the caller then uses anonymous memory.
 static void * ggml_openvino_spill_map(size_t size, const char * dir) {
@@ -274,6 +274,66 @@ static void * ggml_openvino_spill_map(size_t size, const char * dir) {
     }
     return m;
 }
+#else
+// Windows charges commit for every page of a VirtualAlloc buffer, touched or not, while the pages of a mapped file
+// count against the file instead. A temporary file that deletes itself when it is closed backs the buffer.
+// The file stays open while the view exists: once the last handle of a delete-on-close file is closed, the file is
+// delete-pending, and dirty pages trimmed from the view under memory pressure come back with old contents.
+static std::mutex spill_files_mutex;
+static std::map<void *, HANDLE> spill_files;  // view -> its open spill file
+
+static void * ggml_openvino_spill_map(size_t size, const char * dir) {
+    char path[MAX_PATH];
+    if (GetTempFileNameA(dir, "gov", 0, path) == 0) {
+        GGML_LOG_WARN("%s: cannot create a spill file in %s (error %lu), using anonymous memory\n", __func__, dir,
+                      GetLastError());
+        return nullptr;
+    }
+    HANDLE file = CreateFileA(path, GENERIC_READ | GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                              FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
+    if (file == INVALID_HANDLE_VALUE) {
+        GGML_LOG_WARN("%s: cannot open the spill file %s (error %lu), using anonymous memory\n", __func__, path,
+                      GetLastError());
+        DeleteFileA(path);
+        return nullptr;
+    }
+    // Sizing the section extends the file and reserves its space (on NTFS, not in a compressed directory), so a full
+    // disk fails here and not on a page write.
+    HANDLE section = CreateFileMappingA(file, nullptr, PAGE_READWRITE, (DWORD) ((uint64_t) size >> 32),
+                                        (DWORD) ((uint64_t) size & 0xffffffffu), nullptr);
+    void * m = section != nullptr ? MapViewOfFile(section, FILE_MAP_ALL_ACCESS, 0, 0, size) : nullptr;
+    const DWORD err = m == nullptr ? GetLastError() : 0;
+    if (section != nullptr) {
+        CloseHandle(section);  // the view keeps the section alive
+    }
+    if (m == nullptr) {
+        CloseHandle(file);
+        GGML_LOG_WARN("%s: cannot spill %zu MB to %s (error %lu), using anonymous memory\n", __func__,
+                      size / 1024 / 1024, dir, err);
+        return nullptr;
+    }
+    std::lock_guard<std::mutex> lock(spill_files_mutex);
+    spill_files[m] = file;
+    return m;
+}
+
+// Unmap a spill view, then close its file, which deletes it.
+static void ggml_openvino_spill_unmap(void * view) {
+    // take the file out of the map while the view still holds its address, so a new view there cannot take it
+    HANDLE file = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(spill_files_mutex);
+        auto it = spill_files.find(view);
+        if (it != spill_files.end()) {
+            file = it->second;
+            spill_files.erase(it);
+        }
+    }
+    UnmapViewOfFile(view);
+    if (file != nullptr) {
+        CloseHandle(file);
+    }
+}
 #endif
 
 // Buffer context that manages per-tensor allocations (no contiguous buffer for weights)
@@ -290,6 +350,8 @@ struct ggml_backend_openvino_buffer_context {
     // OS mapping backing the buffer: anonymous memory, or the file-backed spill.
     void * spill_mapping = nullptr;
     size_t spill_size = 0;
+    // spill_mapping is a view of a spill file, not anonymous memory
+    bool spill_file = false;
 
     // Set for a model buffer that directly wraps the loader's GGUF mmap.
     bool external_memory = false;
@@ -383,28 +445,26 @@ struct ggml_backend_openvino_buffer_context {
                 }
             }
             if (data == nullptr) {
-#ifndef _WIN32
                 if (const double spill = ggml_openvino_spill_fraction(); spill > 0) {
+#ifdef _WIN32
+                    char temp_dir[MAX_PATH + 1] = "";  // GetTempPathA does not throw, unlike std::filesystem
+                    GetTempPathA(sizeof(temp_dir), temp_dir);
+                    const char * spill_dir = ggml_openvino_getenv_str("GGML_OPENVINO_COMPILE_MEM_SPILL_DIR", temp_dir);
+#else
                     const char * spill_dir =
                         ggml_openvino_getenv_str("GGML_OPENVINO_COMPILE_MEM_SPILL_DIR", "/var/tmp");
+#endif
                     data = ggml_openvino_spill_map(size, spill_dir);
                     if (data != nullptr) {
                         spill_mapping = data;
                         spill_size = size;
+                        spill_file = true;
                         GGML_LOG_INFO("%s: buffer spilled to %s (%zu MB, file-backed)\n", __func__, spill_dir,
                                       size / 1024 / 1024);
                         spill_budget = ggml_openvino_spill_resident_budget(size, spill);
                         ov_buffer = std::make_shared<ov::Tensor>(ov::element::u8, ov::Shape{size}, data);
                     }
                 }
-#else
-                // only when set explicitly, not through GGML_OPENVINO_MEMORY_OPTIMIZE
-                const char * spill = ggml_openvino_getenv_str("GGML_OPENVINO_COMPILE_MEM_SPILL");
-                if (spill != nullptr && std::strtod(spill, nullptr) > 0) {
-                    GGML_LOG_WARN("%s: GGML_OPENVINO_COMPILE_MEM_SPILL is not supported on Windows, ignoring\n",
-                                  __func__);
-                }
-#endif
             }
             if (data == nullptr) {
                 // Anonymous OS memory reads as zero without being touched, so a buffer becomes resident only as it
@@ -458,7 +518,11 @@ struct ggml_backend_openvino_buffer_context {
         spill_limiter.reset();  // its thread reads the mapping
         if (spill_mapping != nullptr) {
 #ifdef _WIN32
-            VirtualFree(spill_mapping, 0, MEM_RELEASE);
+            if (spill_file) {
+                ggml_openvino_spill_unmap(spill_mapping);
+            } else {
+                VirtualFree(spill_mapping, 0, MEM_RELEASE);
+            }
 #else
             munmap(spill_mapping, spill_size);
 #endif
@@ -778,8 +842,10 @@ static enum ggml_status ggml_backend_openvino_buffer_init_tensor(ggml_backend_bu
     // buffer, so in host memory the plugin copies it to the device and back on every inference.
     const bool is_device_state = strncmp(tensor->name, "cache_", 6) == 0 ||
                                  strcmp(tensor->name, "layer_inp_dev") == 0 || strcmp(tensor->name, "h_nextn_dev") == 0;
-    if (is_device_state && !ctx->is_remote && ggml_openvino_is_gpu() && !is_stateful_enabled()) {
-        GGML_ASSERT(ctx->tensor_extras.empty());
+    // Only the first tensor of a buffer moves it: the tensors set up before it would keep pointers into the old
+    // allocation. A cache tensor that shares a buffer with other tensors stays in host memory.
+    if (is_device_state && !ctx->is_remote && ggml_openvino_is_gpu() && !is_stateful_enabled() &&
+        tensor->data == ctx->data && ctx->tensor_extras.empty()) {
         if (!ggml_openvino_swap_buffer_context(buffer, ctx, tensor, true, false)) {
             return GGML_STATUS_ALLOC_FAILED;
         }
@@ -1903,6 +1969,27 @@ static bool has_strides_on_element_grid(const ggml_tensor * t) {
     return true;
 }
 
+// A window VIEW, whose rows overlap (e.g. the audio frames of the mtmd log-mel graph: 400 samples every 160), reads
+// some source elements more than once. A Slice and a Reshape cannot express that.
+static bool has_overlapping_rows(const ggml_tensor * t) {
+    if (t->op != GGML_OP_VIEW || ggml_is_quantized(t->type) || ggml_nelements(t) == 0) {
+        return false;
+    }
+    std::vector<std::pair<size_t, size_t>> dims;  // stride and extent in bytes of each axis with more than one element
+    for (int i = 0; i < GGML_MAX_DIMS; i++) {
+        if (t->ne[i] > 1) {
+            dims.emplace_back(t->nb[i], t->nb[i] * t->ne[i]);
+        }
+    }
+    std::sort(dims.begin(), dims.end());
+    for (size_t i = 1; i < dims.size(); i++) {
+        if (dims[i].first < dims[i - 1].second) {
+            return true;
+        }
+    }
+    return false;
+}
+
 // A VIEW that regroups one contiguous span of every row of its contiguous source, e.g. the z/x/B/C
 // splits of the fused mamba projections. The strides do not nest on an element grid, but
 // process_view_input_new resolves it as a Slice of the source's innermost axis plus a Reshape.
@@ -2079,6 +2166,15 @@ static bool is_replay_input_store(const ggml_tensor * op) {
            dst->nb[0] == base->nb[0] && dst->nb[1] == base->nb[1] && dst->nb[2] == base->nb[2] && dst->nb[3] == base->nb[3];
 }
 
+// A view at a nonzero offset into a leaf that is not a KV or recurrent cache. The dynamic path passes a VIEW through, so
+// an op that does not slice its input itself reads such a view from the start of the leaf. The decoder slices the
+// caches (rs_head, KV write positions), so they are not affected.
+static bool is_offset_view_of_plain_leaf(const ggml_tensor * t) {
+    return t != nullptr && t->view_src != nullptr && t->view_offs != 0 && t->view_src->op == GGML_OP_NONE &&
+           !GgmlOvDecoder::is_recurrent_cache(t->view_src) && strncmp(t->view_src->name, "cache_k_l", 9) != 0 &&
+           strncmp(t->view_src->name, "cache_v_l", 9) != 0;
+}
+
 static bool cpy_output_view_is_supported(const ggml_tensor * op) {
     if (op->view_src == nullptr) {
         return true;
@@ -2196,6 +2292,9 @@ static ggml_openvino_op_support is_op_supported_case(const ggml_tensor * op) {
         if (ggml_openvino_is_gpu() && op->type == GGML_TYPE_BF16 && has_view_op_input(op)) {
             return {false, "CONCAT with BF16 type and VIEW input is not supported on GPU"};
         }
+        if (is_offset_view_of_plain_leaf(op->src[0]) || is_offset_view_of_plain_leaf(op->src[1])) {
+            return {false, "CONCAT of a view at an offset into a plain tensor is not supported"};
+        }
         break;
     }
     case GGML_OP_SET: {
@@ -2216,6 +2315,9 @@ static ggml_openvino_op_support is_op_supported_case(const ggml_tensor * op) {
     case GGML_OP_SET_ROWS: {
         if (GgmlOvDecoder::is_conv_state_snapshot_writeback(op) && ggml_openvino_is_static()) {
             return {false, "convolution snapshots require dynamic execution"};
+        }
+        if (op->op == GGML_OP_GET_ROWS && is_offset_view_of_plain_leaf(op->src[0])) {
+            return {false, "GET_ROWS from a view at an offset into a plain tensor is not supported"};
         }
         if (op->ne[3] != 1 && !GgmlOvDecoder::is_get_rows_batched_4d(op) &&
             !GgmlOvDecoder::is_conv_state_snapshot_writeback(op)) {
@@ -2508,6 +2610,9 @@ static ggml_openvino_op_support is_op_supported_case(const ggml_tensor * op) {
         if (op->type == GGML_TYPE_BF16) {
             return {false, "ROPE with BF16 type is not supported"};
         }
+        if ((op->op_params[2] & GGML_ROPE_TYPE_MROPE) && is_offset_view_of_plain_leaf(op->src[1])) {
+            return {false, "multi-section ROPE with positions at a view offset is not supported"};
+        }
         break;
     }
     case GGML_OP_TRANSPOSE: {
@@ -2543,6 +2648,9 @@ static ggml_openvino_op_support is_op_supported_case(const ggml_tensor * op) {
             if (ggml_openvino_is_static()) {
                 reason = "GATED_DELTA_NET snapshots require dynamic execution";
             }
+        }
+        if (reason == nullptr && is_offset_view_of_plain_leaf(op->src[5])) {
+            reason = "GATED_DELTA_NET with a state view at an offset into a plain tensor is not supported";
         }
         if (reason != nullptr) {
             if (ggml_openvino_gdn_native_state_enabled()) {
@@ -2813,6 +2921,9 @@ static ggml_openvino_op_support ggml_backend_openvino_device_supports_op_impl(gg
             !(i == 1 && GgmlOvDecoder::is_gdn_snapshot_writeback(op)) &&
             !(i == 2 && GgmlOvDecoder::is_conv_state_snapshot_writeback(op))) {
             return {false, "src[" + std::to_string(i) + "] strides are not multiples of each other"};
+        }
+        if (has_overlapping_rows(src)) {
+            return {false, "src[" + std::to_string(i) + "] is a view with overlapping rows"};
         }
         const bool is_supported_3d_moe_expert =
             op->op == GGML_OP_MUL_MAT_ID && i == 0 && (src->type == GGML_TYPE_MXFP4 || src->ne[3] == 1);

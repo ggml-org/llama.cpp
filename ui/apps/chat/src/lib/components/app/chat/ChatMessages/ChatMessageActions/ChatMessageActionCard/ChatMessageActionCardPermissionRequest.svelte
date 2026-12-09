@@ -5,11 +5,8 @@
 	import { cn } from '@ggml-org/llama-ui/utils';
 	import { ChevronDown, ShieldQuestion } from '@lucide/svelte';
 	import { ChatMessageActionCard } from '#lib/components/app/index.ts';
-	import {
-		TOOL_PERMISSION_REQUEST_TEXT as TEXT,
-		TOOL_SERVER_LABELS
-	} from '#lib/constants/index.ts';
-	import { ToolPermissionDecision, ToolPermissionMode, ToolSource } from '#lib/enums/index.ts';
+	import { TOOL_PERMISSION_REQUEST_TEXT as TEXT } from '#lib/constants/index.ts';
+	import { ToolPermissionDecision, ToolPermissionMode } from '#lib/enums/index.ts';
 	import { conversationsStore } from '#lib/stores/index.ts';
 
 	interface Props {
@@ -74,10 +71,12 @@
 						{TEXT.TOOL}
 					</DropdownMenu.Item>
 
-					<!-- a tool with no server label is an MCP server's -->
-					<DropdownMenu.Item onclick={() => onDecision(ToolPermissionDecision.ALWAYS_SERVER)}>
-						{TEXT.ALWAYS_ALLOW_ALL_FROM(serverLabel || TOOL_SERVER_LABELS[ToolSource.MCP])}
-					</DropdownMenu.Item>
+					<!-- a tool that is not on offer any more has no server or provider to name -->
+					{#if serverLabel}
+						<DropdownMenu.Item onclick={() => onDecision(ToolPermissionDecision.ALWAYS_SERVER)}>
+							{TEXT.ALWAYS_ALLOW_ALL_FROM(serverLabel)}
+						</DropdownMenu.Item>
+					{/if}
 				</DropdownMenu.Content>
 			</DropdownMenu.Root>
 		{/if}

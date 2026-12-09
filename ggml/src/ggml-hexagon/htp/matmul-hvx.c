@@ -3,6 +3,7 @@
 #include "ggml-common.h"
 #include "hvx-mm-kernels-tiled.h"
 #include "hvx-mm-kernels-float.h"
+#include "hvx-mm-kernels-smallk.h"
 
 #define htp_matmul_preamble                                                          \
     struct htp_mm_context * mmctx                      = data;                       \

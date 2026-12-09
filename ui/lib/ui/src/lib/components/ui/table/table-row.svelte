@@ -13,7 +13,7 @@
 <tr
 	bind:this={ref}
 	class={cn(
-		'border-b transition-colors data-[state=selected]:bg-muted hover:[&,&>svelte-css-wrapper]:[&>th,td]:bg-muted/50',
+		'border-b border-divider transition-colors data-[state=selected]:bg-muted hover:[&,&>svelte-css-wrapper]:[&>th,td]:bg-muted/50',
 		className
 	)}
 	data-slot="table-row"

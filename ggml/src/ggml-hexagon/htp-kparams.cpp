@@ -335,8 +335,8 @@ static bool htp_kparams_solve_flash_attn(
         return false;
     }
 
-    // K/V row lists and bias are not supported
-    if (op->src[5] != nullptr || ggml_flash_attn_ext_has_bias(op)) {
+    // K/V row lists and dense (non-indexed) bias are not supported
+    if (op->src[5] != nullptr || (ggml_flash_attn_ext_has_bias(op) && !ggml_flash_attn_ext_bias_is_indexed(op))) {
         return false;
     }
 
@@ -362,6 +362,22 @@ static bool htp_kparams_solve_flash_attn(
     }
     if (dst->type != GGML_TYPE_F32 && dst->type != GGML_TYPE_F16) {
         return false;
+    }
+
+    const bool has_bias = ggml_flash_attn_ext_bias_is_indexed(op);
+    uint32_t   n_bins   = 0;
+    bool       bias_f32 = false;
+    if (has_bias) {
+        const struct ggml_tensor * table = op->src[6];
+        if (table->type != GGML_TYPE_F32 && table->type != GGML_TYPE_F16) {
+            return false;
+        }
+        // F16 bins are gathered with u16 byte offsets (bin * 2)
+        if (table->ne[0] > 32768) {
+            return false;
+        }
+        n_bins   = (uint32_t) table->ne[0];
+        bias_f32 = (table->type == GGML_TYPE_F32);
     }
 
     const uint32_t n_hvx     = htp_session_n_hvx(sess);
@@ -395,6 +411,13 @@ static bool htp_kparams_solve_flash_attn(
     kparams->logit_softcap = logit_softcap;
     kparams->flags         = (opt_fa_split != 0) ? HTP_FA_FLAG_HEAD_SPLIT : 0;
     kparams->G             = G;
+    kparams->n_bins        = n_bins;
+    if (has_bias) {
+        kparams->flags |= HTP_FA_FLAG_INDEXED_BIAS;
+        if (bias_f32) {
+            kparams->flags |= HTP_FA_FLAG_BIAS_F32;
+        }
+    }
 
     // team-split only when a team has >1 member (n_kv_heads < N_cores)
     uint32_t fa_teams = 1, fa_team_size = 1;
@@ -434,6 +457,9 @@ static bool htp_kparams_solve_flash_attn(
         lp.has_mask       = has_mask;
         lp.mask_broadcast = mask_broadcast;
         lp.has_sinks      = (sinks != nullptr);
+        lp.has_bias       = has_bias;
+        lp.n_bins         = n_bins;
+        lp.bias_es        = bias_f32 ? 4 : 2;
 
         if (hmx_fa_find_chunk_size(&lp, neq1, nek1, vtcm_size, fa_team_size) == 0 &&
             (nek1 + lp.Bc - 1) / lp.Bc <= FA_MAX_KV_BLOCKS) {
@@ -494,6 +520,9 @@ static bool htp_kparams_solve_flash_attn(
     hvx_lp.n_hvx     = n_hvx;
     hvx_lp.has_mask  = (mask != nullptr);
     hvx_lp.has_sinks = (sinks != nullptr);
+    hvx_lp.has_bias  = has_bias;
+    hvx_lp.n_bins    = n_bins;
+    hvx_lp.bias_es   = bias_f32 ? 4 : 2;
 
     kparams->vtcm_size = hvx_fa_compute_vtcm_usage(&hvx_lp);
     if ((size_t) kparams->vtcm_size > vtcm_size) {
@@ -680,12 +709,21 @@ static bool htp_kparams_solve_gated_delta_net(
     return true;
 }
 
+// Flat (non-tiled) F16/F32 src0 with K % 32 != 0: non-batched 2D HMX zero-pads weight rows in VTCM.
+static bool htp_matmul_flat_k_pad(const struct ggml_tensor * src0, bool is_matmul_id, bool is_batched) {
+    return !is_matmul_id && !is_batched && !ggml_hexagon_tensor_will_tile(src0) &&
+           (src0->type == GGML_TYPE_F16 || src0->type == GGML_TYPE_F32) &&
+           src0->nb[0] == ggml_type_size(src0->type) &&
+           src0->ne[0] % HTP_TENSOR_TILE_N_COLS != 0;
+}
+
 static bool htp_matmul_is_hmx_eligible(
     const struct ggml_tensor * src0,
     const struct ggml_tensor * src1,
     const struct ggml_tensor * dst,
     bool is_matmul_id,
-    bool is_batched
+    bool is_batched,
+    bool flat_k_pad = false
 ) {
     GGML_UNUSED(dst);
 
@@ -707,7 +745,7 @@ static bool htp_matmul_is_hmx_eligible(
         return false;
     }
 
-    if (ne00 % HTP_TENSOR_TILE_N_COLS != 0) {
+    if (ne00 % HTP_TENSOR_TILE_N_COLS != 0 && !flat_k_pad) {
         return false;
     }
 
@@ -1075,6 +1113,82 @@ static void htp_kparams_solve_hvx_mm(
     kparams->kernel_type = HTP_MM_KERNEL_UNSUPPORTED;
 }
 
+// Tiny-K batched MUL_MAT on HVX: dst[q, n] = sum_{k<K} S[k, q] * L[k, n] with K <= 8, Q <= 4
+// and a long operand of N >= 32 columns, all K-contiguous F32 or F16.
+static bool htp_kparams_solve_smallk_mm(
+    const struct ggml_hexagon_session * sess,
+    const struct ggml_tensor * src0,
+    const struct ggml_tensor * src1,
+    const struct ggml_tensor * dst,
+    struct htp_mm_kernel_params * kparams
+) {
+    if (opt_mm_select < 1) {
+        return false;
+    }
+
+    const auto is_f32_f16 = [](const struct ggml_tensor * t) {
+        return t->type == GGML_TYPE_F32 || t->type == GGML_TYPE_F16;
+    };
+    if (!is_f32_f16(src0) || !is_f32_f16(src1) || !is_f32_f16(dst)) {
+        return false;
+    }
+
+    if (src0->ne[0] < 1 || src0->ne[0] > HTP_MM_SMALLK_MAX_K || src1->ne[0] != src0->ne[0]) {
+        return false;
+    }
+    const uint32_t K = (uint32_t) src0->ne[0];
+
+    const size_t es  = ggml_type_size(dst->type);
+    const size_t es0 = ggml_type_size(src0->type);
+    const size_t es1 = ggml_type_size(src1->type);
+    if (src0->nb[0] != es0 || src1->nb[0] != es1 || dst->nb[0] != es ||
+        src0->nb[1] != K * es0 || src1->nb[1] != K * es1) {
+        return false;
+    }
+
+    if (src0->ne[1] < 1 || src0->ne[1] > UINT32_MAX ||
+        src1->ne[1] < 1 || src1->ne[1] > UINT32_MAX) {
+        return false;
+    }
+    const uint32_t ne01 = (uint32_t) src0->ne[1];
+    const uint32_t ne11 = (uint32_t) src1->ne[1];
+
+    bool     swap;
+    uint32_t Q;
+    uint32_t N;
+    if (ne01 <= HTP_MM_SMALLK_MAX_Q && ne11 >= HTP_MM_SMALLK_MIN_N) {
+        swap = false;
+        Q    = ne01;
+        N    = ne11;
+        if (dst->nb[1] != Q * es) {  // interleaved [Q, N] output has to be dense
+            return false;
+        }
+    } else if (ne11 <= HTP_MM_SMALLK_MAX_Q && ne01 >= HTP_MM_SMALLK_MIN_N) {
+        swap = true;
+        Q    = ne11;
+        N    = ne01;
+    } else {
+        return false;
+    }
+
+    const uint32_t n_hvx   = htp_session_n_hvx(sess);
+    const uint32_t n_batch = (uint32_t) (src1->ne[2] * src1->ne[3]);
+
+    struct htp_mm_smallk_vtcm_layout L;
+    uint32_t cb = 0;
+    if (!htp_mm_smallk_solve(K, Q, N, n_batch, n_hvx, htp_session_vtcm_size(sess), &L, &cb)) {
+        return false;
+    }
+
+    kparams->kernel_type = HTP_MM_KERNEL_HVX_SMALLK;
+    kparams->n_hvx       = n_hvx;
+    kparams->m_chunk     = (int32_t) cb;
+    kparams->vtcm_size   = (int32_t) L.total;
+    kparams->flags       = swap ? HTP_MM_FLAG_SWAP : 0;
+    kparams->n_chunk     = (N + cb - 1) / cb;   // column blocks per batch
+    return true;
+}
+
 static bool htp_kparams_solve_matmul_impl(
     const struct ggml_hexagon_session * sess,
     const struct ggml_tensor * src0,
@@ -1099,21 +1213,30 @@ static bool htp_kparams_solve_matmul_impl(
     const int ne12 = src1->ne[2];
     const int ne13 = src1->ne[3];
 
-    const bool is_tiled    = ggml_hexagon_tensor_will_tile(src0);
-    const int  wtype       = (is_tiled && (src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_BF16)) ? GGML_TYPE_F16 : src0->type;
-    const int  ne00_padded = is_tiled ? hex_round_up(ne00, htp_tensor_get_tile_k(wtype)) : ne00;
-    const int  ne11_padded = hex_round_up(ne11, 32);
-    const int  ne01_tiled  = hex_round_up(ne01, 32);
+    const bool is_tiled     = ggml_hexagon_tensor_will_tile(src0);
+    const int  wtype        = (is_tiled && (src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_BF16)) ? GGML_TYPE_F16 : src0->type;
+    const bool is_matmul_id = (dst->op == GGML_OP_MUL_MAT_ID);
+    const bool is_batched   = (ne02 * ne03 > 1 || ne12 * ne13 > 1);
+    const bool flat_k_pad   = htp_matmul_flat_k_pad(src0, is_matmul_id, is_batched);
+    const int  ne00_padded  = is_tiled ? hex_round_up(ne00, htp_tensor_get_tile_k(wtype)) : (flat_k_pad ? hex_round_up(ne00, 32) : ne00);
+    const int  ne11_padded  = hex_round_up(ne11, 32);
+    const int  ne01_tiled   = hex_round_up(ne01, 32);
 
-    const bool   is_matmul_id   = (dst->op == GGML_OP_MUL_MAT_ID);
-    const bool   is_batched     = (ne02 * ne03 > 1 || ne12 * ne13 > 1);
     const size_t vtcm_budget    = htp_session_vtcm_size(sess);
     const size_t hmx_scale_size = hmx_scale_size_override ? hmx_scale_size_override : htp_mm_scale_vtcm_bytes(src0, scale_mode, true);
     const size_t hvx_scale_size = hvx_scale_size_override ? hvx_scale_size_override : htp_mm_scale_vtcm_bytes(src0, scale_mode, false);
 
     const bool hmx_enabled = (htp_session_n_hmx(sess) > 0) && (opt_mm_select >= 2);
-    if (hmx_enabled && htp_matmul_is_hmx_eligible(src0, src1, dst, is_matmul_id, is_batched)) {
+    if (!bias && !is_matmul_id && !is_tiled && !has_norm && scale_mode == HTP_MM_SCALE_NONE &&
+        htp_kparams_solve_smallk_mm(sess, src0, src1, dst, kparams)) {
+        goto finalize;
+    }
+
+    if (hmx_enabled && htp_matmul_is_hmx_eligible(src0, src1, dst, is_matmul_id, is_batched, flat_k_pad)) {
         if (htp_kparams_solve_hmx_mm(sess, src0, src1, bias, dst, wtype, ne00_padded, ne01_tiled, ne02, ne11, ne12, ne11_padded, is_matmul_id, is_batched, vtcm_budget, kparams, false, hmx_scale_size, has_norm)) {
+            if (flat_k_pad) {
+                kparams->flags |= HTP_MM_FLAG_PAD_K;
+            }
             goto finalize;
         }
     }
@@ -2147,9 +2270,6 @@ static bool htp_kparams_solve_softmax(
         (dst->type  != GGML_TYPE_F32 && dst->type  != GGML_TYPE_F16)) {
         return false;
     }
-    if (src0->ne[2] > 512) {
-        return false;
-    }
     if (src1) {
         if ((src1->type != GGML_TYPE_F32 && src1->type != GGML_TYPE_F16) ||
             src0->ne[0] != src1->ne[0] || src1->ne[1] < src0->ne[1] ||
@@ -2180,6 +2300,10 @@ static bool htp_kparams_solve_softmax(
     float max_bias = 0.0f;
     memcpy(&scale,    &op->op_params[0], sizeof(float));
     memcpy(&max_bias, &op->op_params[1], sizeof(float));
+
+    if (max_bias > 0.0f && src1 != nullptr && src0->ne[2] > 512) {
+        return false;
+    }
 
     kparams->scale    = scale;
     kparams->max_bias = max_bias;
@@ -2776,7 +2900,6 @@ static bool htp_kparams_solve_ssm_conv(
     const uint32_t d_inner = (uint32_t) d_inner_64;
     const uint32_t n_t     = (uint32_t) n_t_64;
     const uint32_t n_s     = (uint32_t) n_s_64;
-    const uint32_t ncs     = (uint32_t) src0->ne[0];
 
     const uint32_t n_hvx     = (std::min)(htp_session_n_hvx(sess), (d_inner + 31) / 32);
     const size_t   vtcm_size = htp_session_vtcm_size(sess);
@@ -2790,39 +2913,53 @@ static bool htp_kparams_solve_ssm_conv(
     const uint32_t raw_rpt         = (d_inner + n_hvx - 1) / n_hvx;
     const uint32_t d_inner_per_hvx = hex_round_up(raw_rpt, 32);
 
+    struct htp_ssm_conv_vtcm_layout L;
     if (n_t == 1) {
         kparams->d_inner_tile = d_inner_per_hvx;
+        kparams->n_t_tile     = 1;
+        kparams->n_t_blocks   = 1;
+        htp_ssm_conv_vtcm_layout_build(&L, d_inner_per_hvx, d_conv, 1, kparams->d_inner_tile, n_hvx, src0_elem_size);
     } else {
         const uint32_t src1_raw_bytes    = hex_round_up(d_inner_per_hvx * d_conv * sizeof(float), 128) + 128;
         const uint32_t src1_T_bytes      = hex_round_up(d_conv * d_inner_per_hvx * sizeof(float), 128);
         const uint32_t vtcm_src1_per_hvx = src1_raw_bytes + src1_T_bytes;
-
-        const size_t   vtcm_budget     = vtcm_size / n_hvx;
-        const uint32_t src0_block_T    = hex_round_up(ncs * 32 * sizeof(float), 128);
-        const size_t   fixed_bytes     = vtcm_src1_per_hvx + src0_block_T;
-        const size_t   avail_for_tiles = vtcm_budget > fixed_bytes ? vtcm_budget - fixed_bytes : (128 * 1024);
+        const size_t   vtcm_budget       = vtcm_size / n_hvx;
 
         uint32_t target_max_tile = hex_round_up((d_inner_per_hvx + 3) / 4, 32);
         target_max_tile          = (std::max)(target_max_tile, 32u);
         target_max_tile          = (std::min)(target_max_tile, 128u);
 
-        const size_t raw_stride_bytes = htp_ssm_conv_raw_stride_bytes(ncs, src0_elem_size);
-        uint32_t d_inner_tile = (uint32_t) (avail_for_tiles / (2 * (raw_stride_bytes + n_t * sizeof(float))));
-        d_inner_tile          = (d_inner_tile / 32) * 32;
-        if (d_inner_tile == 0) {
-            d_inner_tile = 32;
-        }
-        if (d_inner_tile > target_max_tile) {
-            d_inner_tile = target_max_tile;
-        }
-        if (d_inner_tile > d_inner_per_hvx) {
-            d_inner_tile = d_inner_per_hvx;
-        }
-        kparams->d_inner_tile = d_inner_tile;
-    }
+        uint32_t n_t_tile = n_t;
+        while (true) {
+            const uint32_t ncs_tile         = d_conv - 1 + n_t_tile;
+            const uint32_t src0_block_T     = hex_round_up(ncs_tile * 32 * sizeof(float), 128);
+            const size_t   fixed_bytes      = vtcm_src1_per_hvx + src0_block_T;
+            const size_t   avail_for_tiles  = vtcm_budget > fixed_bytes ? vtcm_budget - fixed_bytes : (128 * 1024);
+            const size_t   raw_stride_bytes = htp_ssm_conv_raw_stride_bytes(ncs_tile, src0_elem_size);
 
-    struct htp_ssm_conv_vtcm_layout L;
-    htp_ssm_conv_vtcm_layout_build(&L, d_inner_per_hvx, d_conv, n_t, kparams->d_inner_tile, n_hvx, src0_elem_size);
+            uint32_t d_inner_tile = (uint32_t) (avail_for_tiles / (2 * (raw_stride_bytes + n_t_tile * sizeof(float))));
+            d_inner_tile          = (d_inner_tile / 32) * 32;
+            if (d_inner_tile == 0) {
+                d_inner_tile = 32;
+            }
+            if (d_inner_tile > target_max_tile) {
+                d_inner_tile = target_max_tile;
+            }
+            if (d_inner_tile > d_inner_per_hvx) {
+                d_inner_tile = d_inner_per_hvx;
+            }
+
+            htp_ssm_conv_vtcm_layout_build(&L, d_inner_per_hvx, d_conv, n_t_tile, d_inner_tile, n_hvx, src0_elem_size);
+            kparams->d_inner_tile = d_inner_tile;
+            kparams->n_t_tile     = n_t_tile;
+            kparams->n_t_blocks   = (n_t + n_t_tile - 1) / n_t_tile;
+
+            if (L.total_bytes <= vtcm_size || n_t_tile <= 2) {
+                break;
+            }
+            n_t_tile = (std::max)(2u, (n_t_tile + 1) / 2);
+        }
+    }
 
     kparams->vtcm_size        = (uint32_t) L.total_bytes;
     kparams->div_d_inner_tile = init_fastdiv_values(kparams->d_inner_tile);
@@ -3639,7 +3776,15 @@ static bool htp_kparams_solve_cpy_transpose(
     tp.ne[2]     = 1;
     tp.src_nb[0] = (uint32_t) nbs[a];
     tp.dst_nb[0] = (uint32_t) nbd[k];
-    tp.packed    = nbd[k] == ne[a] * es && ne[a] * es < 128 && 128 % (ne[a] * es) == 0;
+    tp.packed = 0;
+    if (nbd[k] == ne[a] * es && ne[a] * es < 128) {
+        // Period in HVX vectors: P = ne[a] / gcd(ne[a], 128 / es) (1 for power-of-2 ne[a]).
+        const size_t g = ne[a] & ((size_t) 0 - ne[a]);
+        const size_t P = ne[a] / g;
+        if (P <= HTP_COPY_TRANSPOSE_MAX_PERIOD) {
+            tp.packed = (uint8_t) P;
+        }
+    }
 
     size_t ne3 = 1;
     int    m   = 0;
@@ -4217,8 +4362,13 @@ static bool htp_kparams_solve_pad(
     const int32_t rp0      = ((const int32_t *) op->op_params)[1];
     const bool    circular = (((const int32_t *) op->op_params)[8] != 0);
 
-    if (circular && (lp0 > src0->ne[0] || rp0 > src0->ne[0])) {
-        return false;
+    if (circular) {
+        if (src0->ne[0] == 0 || src0->ne[1] == 0 || src0->ne[2] == 0 || src0->ne[3] == 0) {
+            return false;
+        }
+        if (lp0 > src0->ne[0] || rp0 > src0->ne[0]) {
+            return false;
+        }
     }
 
     const uint32_t type_size      = (uint32_t) ggml_type_size(src0->type);
@@ -4259,9 +4409,11 @@ static bool htp_kparams_solve_pad(
 
     kparams->div_ne1     = init_fastdiv_values((uint32_t) dst->ne[1]);
     kparams->div_ne1_ne2 = init_fastdiv_values((uint32_t) (dst->ne[1] * dst->ne[2]));
-    kparams->div_ne01    = init_fastdiv_values((uint32_t) src0->ne[1]);
-    kparams->div_ne02    = init_fastdiv_values((uint32_t) src0->ne[2]);
-    kparams->div_ne03    = init_fastdiv_values((uint32_t) src0->ne[3]);
+    if (circular) {
+        kparams->div_ne01 = init_fastdiv_values((uint32_t) src0->ne[1]);
+        kparams->div_ne02 = init_fastdiv_values((uint32_t) src0->ne[2]);
+        kparams->div_ne03 = init_fastdiv_values((uint32_t) src0->ne[3]);
+    }
 
     return true;
 }

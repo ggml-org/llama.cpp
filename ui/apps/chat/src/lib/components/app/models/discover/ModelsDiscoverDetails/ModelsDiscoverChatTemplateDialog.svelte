@@ -1,7 +1,7 @@
 <script lang="ts">
 	import { Button } from '@ggml-org/llama-ui/ui/button';
 	import * as Dialog from '@ggml-org/llama-ui/ui/dialog';
-	import { Check, Copy, X } from '@lucide/svelte';
+	import { Check, Copy } from '@lucide/svelte';
 	import { SyntaxHighlightedCode } from '#lib/components/app/index.ts';
 	import { COPY_FEEDBACK_RESET_MS } from '#lib/constants/index.ts';
 	import { copyToClipboard } from '#lib/utils/index.ts';
@@ -30,15 +30,11 @@
 
 <Dialog.Root onOpenChange={handleOpenChange} {open}>
 	<Dialog.Content
-		class="flex max-h-[calc(100vh-4rem)] flex-col gap-0 p-0 md:w-[calc(100vw-4rem)]! md:max-w-4xl!"
+		class="max-h-[calc(100vh-4rem)] md:w-[calc(100vw-4rem)]! md:max-w-4xl!"
+		variant="panel"
 	>
-		<!-- The header's corner-pinned close X never lines up with a padded flex row,
-		     so it is replaced by one inside the row, aligned with the title -->
-		<Dialog.Header
-			class="flex-row items-center gap-2 border-b border-border/40 p-4"
-			showCloseButton={false}
-		>
-			<Dialog.Title class="text-body-sm font-semibold">Chat template</Dialog.Title>
+		<Dialog.Header variant="bar">
+			<Dialog.Title>Chat template</Dialog.Title>
 
 			<Button
 				aria-label="Copy chat template"
@@ -55,14 +51,6 @@
 
 				Copy
 			</Button>
-
-			<Dialog.Close
-				aria-label="Close"
-				class="ml-auto inline-flex cursor-pointer items-center justify-center rounded-md p-1.5 text-muted-foreground/70 transition-colors hover:bg-muted-foreground/10 hover:text-foreground"
-				type="button"
-			>
-				<X class="size-icon-md" />
-			</Dialog.Close>
 		</Dialog.Header>
 
 		<SyntaxHighlightedCode

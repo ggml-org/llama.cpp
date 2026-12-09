@@ -1,8 +1,7 @@
 <script lang="ts">
 	import * as Dialog from '@ggml-org/llama-ui/ui/dialog';
-	import { X } from '@lucide/svelte';
 	import { SettingsChat } from '#lib/components/app/settings/index.ts';
-	import { PANEL_CLOSE_MOBILE_CLASS, SETTINGS_KEYS } from '#lib/constants/index.ts';
+	import { SETTINGS_KEYS } from '#lib/constants/index.ts';
 	import { deviceStore, settingsStore } from '#lib/stores/index.ts';
 
 	interface Props {
@@ -31,39 +30,26 @@
 		     and the fade have something to happen against -->
 	<Dialog.Content
 		class="md:h-[calc(100vh-4rem)]! md:max-h-240! md:w-[calc(100vw-4rem)]! transition-[max-width] duration-300 ease-out {showMenu
-			? 'md:max-w-6xl!'
-			: 'md:max-w-180!'} flex flex-col p-0 md:p-6 gap-0"
+			? 'md:max-w-236!'
+			: 'md:max-w-176!'}"
 		onOpenAutoFocus={(event) => {
 			// a phone keeps its keyboard down; a setting picked in the search takes the focus itself
 			if (deviceStore.isMobile || initialKey) event.preventDefault();
 		}}
+		variant="panel"
 	>
-		<!-- the header keeps the close at the top right, pinned as always; with General alone the
-		     title is not here but at the top of the scrolling content, so it travels with it -->
-		<Dialog.Header class="md:p-0 p-4" showCloseButton={false}>
-			{#if showMenu}
-				<Dialog.Title>{TITLE}</Dialog.Title>
-			{/if}
-
-			<!-- the body is flush with the dialog, so the corner close needs its own inset -->
-			<Dialog.Close
-				class="absolute top-0 right-0 rounded-xs opacity-70 ring-offset-background transition-opacity hover:opacity-100 focus:ring-2 focus:ring-ring focus:ring-offset-2 focus:outline-hidden max-md:top-1 max-md:right-1 {PANEL_CLOSE_MOBILE_CLASS}"
-			>
-				<X class="size-4" />
-
-				<span class="sr-only">Close</span>
-			</Dialog.Close>
+		<!-- the title and the close stay put, the body scrolls on its own below them -->
+		<Dialog.Header variant="bar">
+			<Dialog.Title>{TITLE}</Dialog.Title>
 		</Dialog.Header>
 
-		<SettingsChat
-			{initialKey}
-			{initialSection}
-			onMenuVisibilityChange={(shown) => (showMenu = shown)}
-			onSectionChange={() => {}}
-		>
-			{#snippet title()}
-				<Dialog.Title>{TITLE}</Dialog.Title>
-			{/snippet}
-		</SettingsChat>
+		<Dialog.Body class="p-0 md:px-4">
+			<SettingsChat
+				{initialKey}
+				{initialSection}
+				onMenuVisibilityChange={(shown) => (showMenu = shown)}
+				onSectionChange={() => {}}
+			/>
+		</Dialog.Body>
 	</Dialog.Content>
 </Dialog.Root>

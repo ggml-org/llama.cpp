@@ -11,7 +11,7 @@
 
 <DropdownMenuPrimitive.Separator
 	bind:ref
-	class={cn('-mx-1 my-1 h-px bg-border/20', className)}
+	class={cn('-mx-1 my-1 h-px bg-divider', className)}
 	data-slot="dropdown-menu-separator"
 	{...restProps}
 />
