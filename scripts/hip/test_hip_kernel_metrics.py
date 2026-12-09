@@ -389,7 +389,6 @@ class MetricsTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'Invalid Occupancy value'):
             metrics.parse_remarks(self.pr)
 
-
     def test_vgpr_allowlist_is_specific_to_gfx908(self):
         write_records(self.pr, 'a.opt.yaml', {'allowed': {'NumVGPR': 256, 'VGPRSpill': 1}})
         metrics.IGNORED_VGPR.add('allowed')
