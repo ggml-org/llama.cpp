@@ -20,6 +20,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <algorithm>
+#include <atomic>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -30,6 +31,7 @@
 #endif
 
 #ifdef __linux__
+#include <errno.h>
 #include <sys/mman.h>
 #endif
 
@@ -3021,23 +3023,28 @@ static const char * ggml_backend_cpu_buffer_type_get_name(ggml_backend_buffer_ty
     GGML_UNUSED(buft);
 }
 
-static bool ggml_backend_cpu_hugepages = false;
+// 2 MiB is the THP size on Linux with 4 KiB base pages; with other base page sizes madvise can succeed without huge pages
+#define GGML_CPU_HUGEPAGE_SIZE ((size_t) 2 << 20)
+
+static std::atomic<bool> ggml_backend_cpu_hugepages{false};
 
 void ggml_backend_cpu_set_hugepages(bool enable) {
     ggml_backend_cpu_hugepages = enable;
 }
 
 static void * ggml_backend_cpu_alloc_hugepages(size_t size) {
-#if defined(__linux__)
-    const size_t huge_size = (size_t) 2 << 20;
-    const size_t alloc_size = (size + huge_size - 1) & ~(huge_size - 1);
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+    if (size > SIZE_MAX - (GGML_CPU_HUGEPAGE_SIZE - 1)) {
+        return NULL;
+    }
+    const size_t alloc_size = (size + GGML_CPU_HUGEPAGE_SIZE - 1) & ~(GGML_CPU_HUGEPAGE_SIZE - 1);
 
     void * data = NULL;
-    if (posix_memalign(&data, huge_size, alloc_size) != 0) {
+    if (posix_memalign(&data, GGML_CPU_HUGEPAGE_SIZE, alloc_size) != 0) {
         return NULL;
     }
     if (madvise(data, alloc_size, MADV_HUGEPAGE) != 0) {
-        GGML_LOG_WARN("%s: madvise(MADV_HUGEPAGE) failed, using normal pages\n", __func__);
+        GGML_LOG_WARN("%s: madvise(MADV_HUGEPAGE) failed: %s, using normal pages\n", __func__, strerror(errno));
     }
     return data;
 #else
@@ -3048,7 +3055,7 @@ static void * ggml_backend_cpu_alloc_hugepages(size_t size) {
 
 static ggml_backend_buffer_t ggml_backend_cpu_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
     void * data = NULL;
-    if (ggml_backend_cpu_hugepages && size >= ((size_t) 2 << 20)) {
+    if (ggml_backend_cpu_hugepages && size >= GGML_CPU_HUGEPAGE_SIZE) {
         data = ggml_backend_cpu_alloc_hugepages(size);
     }
     if (data == NULL) {

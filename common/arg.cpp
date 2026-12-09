@@ -2695,9 +2695,10 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_env("LLAMA_ARG_LOAD_MODE"));
     add_opt(common_arg(
         {"--hugepages"},
-        "use 2 MB huge pages for CPU buffers incl. KV cache (Linux only; weights only with --load-mode none or dio)",
-        [](common_params & params) {
-            params.hugepages = true;
+        {"--no-hugepages"},
+        string_format("whether to use 2 MiB huge pages for the CPU buffer type, incl. KV cache (Linux only; weights only with --load-mode none or dio) (default: %s)", params.hugepages ? "enabled" : "disabled"),
+        [](common_params & params, bool value) {
+            params.hugepages = value;
         }
     ).set_env("LLAMA_ARG_HUGEPAGES"));
     add_opt(common_arg(

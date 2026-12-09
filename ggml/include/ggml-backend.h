@@ -481,7 +481,8 @@ extern "C" {
     // CPU buffer types are always available
     GGML_API ggml_backend_buffer_t      ggml_backend_cpu_buffer_from_ptr(void * ptr, size_t size);
     GGML_API ggml_backend_buffer_type_t ggml_backend_cpu_buffer_type(void);
-    GGML_API void                       ggml_backend_cpu_set_hugepages(bool enable); // Linux only
+    // Linux only: use 2 MiB huge pages for CPU buffer type allocations of 2 MiB or more; process-wide, set it before allocating buffers
+    GGML_API void                       ggml_backend_cpu_set_hugepages(bool enable);
 
 #ifdef  __cplusplus
 }
