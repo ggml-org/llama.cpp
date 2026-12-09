@@ -617,6 +617,58 @@ llama_context::llama_context(
     }
 }
 
+bool llama_context::moe_cache_release() {
+    if (!moe_cache) {
+        return false;
+    }
+
+    // drain any in-flight async work (e.g. queued expert copies) before freeing the buffer
+    synchronize();
+
+    moe_cache.reset();
+
+    // the reservation still points into the freed cache tensors: rebuild it before any graph runs again, else use-after-free (SIGSEGV in libggml-base)
+    sched_need_reserve = true;
+    sched_reserve();
+
+    return true;
+}
+
+bool llama_context::moe_cache_restore() {
+    if (moe_cache || cparams.moe_cache_size == 0) {
+        return false;
+    }
+
+    moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size, cparams.moe_cache_cpu_share);
+
+    sched_need_reserve = true;
+    sched_reserve();
+
+    return true;
+}
+
+enum llama_moe_cache_state llama_context::moe_cache_state() const {
+    if (cparams.moe_cache_size == 0) {
+        return LLAMA_MOE_CACHE_STATE_DISABLED;
+    }
+    return moe_cache ? LLAMA_MOE_CACHE_STATE_ACTIVE : LLAMA_MOE_CACHE_STATE_RELEASED;
+}
+
+size_t llama_context::moe_cache_size_bytes() const {
+    if (!moe_cache) {
+        return 0;
+    }
+
+    size_t bytes = 0;
+    for (const auto & [buft, size] : moe_cache->memory_breakdown()) {
+        // device memory only: buf_host is pinned host RAM, not VRAM
+        if (!ggml_backend_buft_is_host(buft)) {
+            bytes += size;
+        }
+    }
+    return bytes;
+}
+
 llama_context::~llama_context() {
     // wait for any pending asynchronous copies into the output buffers before they are freed
     synchronize();
@@ -4648,6 +4700,22 @@ llama_context * llama_init_from_model(
     }
 
     return nullptr;
+}
+
+bool llama_moe_cache_release(llama_context * ctx) {
+    return ctx->moe_cache_release();
+}
+
+bool llama_moe_cache_restore(llama_context * ctx) {
+    return ctx->moe_cache_restore();
+}
+
+enum llama_moe_cache_state llama_moe_cache_state(const llama_context * ctx) {
+    return ctx->moe_cache_state();
+}
+
+size_t llama_moe_cache_size(const llama_context * ctx) {
+    return ctx->moe_cache_size_bytes();
 }
 
 void llama_free(llama_context * ctx) {
