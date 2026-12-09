@@ -1040,7 +1040,7 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
 #ifdef GGML_USE_HIP
 // hipMemcpyAsync() from pageable memory keeps the source range mapped for DMA.
 // For mmap() models this can exceed the resident memory limit and hang (ggml-org/llama.cpp#19482).
-// Stage large uploads through a 2x64 MiB pinned buffer on two streams.
+// Stage large uploads through a 2x1 MiB pinned buffer on two streams.
 // Stream ordering synchronizes each host memcpy with its H2D DMA.
 
 constexpr size_t ggml_cuda_staged_memcpy_min_bytes = 128 * 1024*1024;
@@ -1064,7 +1064,7 @@ static bool ggml_cuda_memcpy_host_to_device_staged(
         return true;
     }
 
-    const size_t chunk_size = std::min(row_size, (size_t) (64 * 1024 * 1024));
+    const size_t chunk_size = std::min(row_size, (size_t) (1 * 1024 * 1024));
 
     char * host = (char *) ggml_cuda_host_malloc(2 * chunk_size);
     if (host == nullptr) {
