@@ -562,6 +562,7 @@ static __device__ __forceinline__ T warp_reduce_sum_impl(T x) {
             }
 #endif // defined(RDNA)
         }
+#if defined(GCN) || defined(CDNA)
         if constexpr (width == 64 && stride == 1) {
             x += ggml_hip_dpp_update<GGML_HIP_DPP_ROW_BCAST_15>(x);
             x += ggml_hip_dpp_update<GGML_HIP_DPP_ROW_BCAST_31>(x);
@@ -573,7 +574,6 @@ static __device__ __forceinline__ T warp_reduce_sum_impl(T x) {
                 return ggml_hip_readlane<63>(x);
             }
         }
-#if defined(GCN) || defined(CDNA)
         if constexpr (width == 32 && stride == 1 && result == warp_reduce_result::LAST) {
             // The final sum is in lanes 31 and 63.
             return x + ggml_hip_dpp_update<GGML_HIP_DPP_ROW_BCAST_15>(x);
@@ -583,6 +583,12 @@ static __device__ __forceinline__ T warp_reduce_sum_impl(T x) {
         if constexpr (stride <= 32 && offset_first >= 32) {
 #if defined(GCN) || defined(CDNA)
             x += ggml_hip_swap_wave_halves(x);
+#elif (defined(RDNA3) || defined(RDNA4) || defined(RDNA4_M)) && __has_builtin(__builtin_amdgcn_permlane64)
+            if constexpr (allow_permlane) {
+                x += ggml_hip_permlane64(x);
+            } else {
+                x += ggml_cuda_shfl_xor(x, 32, width*stride);
+            }
 #else
             x += ggml_cuda_shfl_xor(x, 32, width*stride);
 #endif // defined(GCN) || defined(CDNA)
