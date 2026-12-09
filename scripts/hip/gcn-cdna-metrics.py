@@ -5,6 +5,8 @@
 # and -Rpass-analysis=kernel-resource-usage.
 
 import argparse
+import re
+import subprocess
 import sys
 from collections import defaultdict
 from pathlib import Path
@@ -12,10 +14,9 @@ from typing import cast
 
 import yaml
 
-try:
-    from itanium_demangler import parse as demangle  # ty: ignore[import-not-found]
-except ImportError:
-    demangle = None
+# Heuristic to skip NO_DEVICE_CODE stubs in relative comparisons.
+# Very small functional kernels may also be excluded.
+MIN_BASELINE_CODE_SIZE = 96  # bytes
 
 METRICS = ('occupancy', 'vgpr_spill', 'sgpr_spill')
 REPORT_METRICS = METRICS + ('vgpr_total',)
@@ -54,6 +55,7 @@ IGNORED_VGPR = {
     '_ZL18flash_attn_ext_vecILi256ELi1EL9ggml_type2ELS0_2ELb0ELb0ELb0EEvPK15HIP_vector_typeIfLj2EEPKcS6_PK6__halfPKfPKiSD_PfPS2_ffffjfiS1_IjLj3EEiiiiiiiiiiiliiliiiill18fattn_bias_indexed',
     '_ZL18flash_attn_ext_vecILi256ELi1EL9ggml_type43ELS0_43ELb0ELb0ELb0EEvPK15HIP_vector_typeIfLj2EEPKcS6_PK6__halfPKfPKiSD_PfPS2_ffffjfiS1_IjLj3EEiiiiiiiiiiiliiliiiill18fattn_bias_indexed',
     '_ZL18flash_attn_ext_vecILi256ELi1EL9ggml_type43ELS0_43ELb1ELb0ELb0EEvPK15HIP_vector_typeIfLj2EEPKcS6_PK6__halfPKfPKiSD_PfPS2_ffffjfiS1_IjLj3EEiiiiiiiiiiiliiliiiill18fattn_bias_indexed',
+    '_ZL18flash_attn_ext_vecILi256ELi1EL9ggml_type43ELS0_43ELb0ELb0ELb1EEvPK15HIP_vector_typeIfLj2EEPKcS6_PK6__halfPKfPKiSD_PfPS2_ffffjfiS1_IjLj3EEiiiiiiiiiiiliiliiiill18fattn_bias_indexed',
     '_ZL21gated_linear_attn_f32ILi128EEviiiifPKfS1_S1_S1_S1_Pf',
 }
 
@@ -69,14 +71,31 @@ def construct_remark(loader, tag, node):
 RemarkLoader.add_multi_constructor('!', construct_remark)
 
 
-def format_name(name):
-    if demangle is None:
-        return name
+def load_ggml_types():
+    header = Path(__file__).resolve().parents[2] / 'ggml/include/ggml.h'
+    if not header.is_file():
+        return {}
+    match = re.search(r'enum ggml_type\s*\{([^}]+)\}', header.read_text())
+    if not match:
+        return {}
+    return {int(value): name for name, value in re.findall(r'^\s*(GGML_TYPE_\w+)\s*=\s*(\d+)\s*,', match[1], re.MULTILINE)}
+
+
+def demangle_names(names):
+    names = sorted(set(names))
+    if not names:
+        return {}
     try:
-        demangled = demangle(name)
-    except Exception:
-        return name
-    return f'{name} [{demangled}]' if demangled is not None else name
+        result = subprocess.run(['c++filt', '-n'], input='\n'.join(names) + '\n', capture_output=True, text=True, check=True)
+    except (OSError, subprocess.CalledProcessError):
+        return dict(zip(names, names))
+    demangled = result.stdout.splitlines()
+    if len(demangled) != len(names):
+        return dict(zip(names, names))
+
+    ggml_types = load_ggml_types()
+    return {name: re.sub(r'\(ggml_type\)\s*(-?\d+)\b', lambda match: ggml_types.get(int(match[1]), match[0]), value)
+            for name, value in zip(names, demangled)}
 
 
 def parse_remarks(filepath):
@@ -85,8 +104,9 @@ def parse_remarks(filepath):
     if not files:
         raise ValueError(f'No optimization records found in {filepath}')
 
-    functions = defaultdict(lambda: {'vgprs': [], 'occupancy': [], 'vgpr_spill': [], 'sgpr_spill': [], 'location': ''})
+    functions = defaultdict(lambda: {'vgprs': [], 'occupancy': [], 'vgpr_spill': [], 'sgpr_spill': [], 'vgpr_usage': [], 'location': ''})
     for file in files:
+        vgpr_records: dict[str, dict[str, int]] = defaultdict(dict)
         with file.open('r') as f:
             for remark in yaml.load_all(f, Loader=RemarkLoader):
                 if not isinstance(remark, dict) or remark.get('Pass') != 'kernel-resource-usage':
@@ -105,9 +125,17 @@ def parse_remarks(filepath):
                 except (TypeError, ValueError) as exc:
                     raise ValueError(f'Invalid {key} value for {name} in {file}') from exc
                 cast(list[int], functions[name][REMARK_NAMES[key]]).append(value)
+                if key in ('NumVGPR', 'VGPRSpill'):
+                    record = vgpr_records[name]
+                    if key in record:
+                        raise ValueError(f'Duplicate {key} remark for {name} in {file}')
+                    record[key] = value
                 location = remark.get('DebugLoc') or {}
                 if location.get('File') and location.get('Line'):
                     functions[name]['location'] = f"{Path(location['File']).name}:{location['Line']}"
+
+        for name, record in vgpr_records.items():
+            cast(list[tuple[int, int]], functions[name]['vgpr_usage']).append((record.get('NumVGPR', 0), record.get('VGPRSpill', 0)))
 
     if not functions:
         raise ValueError(f'No kernel resource usage remarks found in {filepath}')
@@ -124,20 +152,41 @@ def load_ignore_file(filepath):
     return ignored
 
 
+def load_code_sizes(filepath):
+    sizes = {}
+    with open(filepath, 'r') as f:
+        for lineno, line in enumerate(f, 1):
+            if not line.strip():
+                continue
+            try:
+                name, size = line.split()
+                size = int(size)
+            except ValueError as exc:
+                raise ValueError(f'Invalid code size in {filepath}:{lineno}') from exc
+            if size > 0:
+                sizes[name] = max(sizes.get(name, 0), size)
+    if not sizes:
+        raise ValueError(f'No kernel code sizes found in {filepath}')
+    return sizes
+
+
 def check_vgpr(functions, filepath, rows=None):
     found_issues = False
+    violations = []
+    for name, data in sorted(functions.items()):
+        vgprs, spill = max(data['vgpr_usage'], key=sum, default=(0, 0))
+        if vgprs + spill > 256:
+            violations.append((name, vgprs, spill))
+    names = demangle_names(name for name, _, _ in violations)
     for ignored in (True, False):
-        for name, data in sorted(functions.items()):
+        for name, vgprs, spill in violations:
             if (name in IGNORED_VGPR) != ignored:
                 continue
-            vgprs = data['vgprs'][-1] if data['vgprs'] else 0
-            spill = data['vgpr_spill'][-1] if data['vgpr_spill'] else 0
             total_vgprs = vgprs + spill
-            if total_vgprs <= 256:
-                continue
-            location = data['location'] or filepath
+            location = functions[name]['location'] or filepath
             suffix = ' [IGNORED]' if ignored else ' '
-            message = f"{location}: {format_name(name)} - Total VGPRs: {total_vgprs} ({vgprs} + {spill}){suffix}"
+            display_name = f'{name} [{names[name]}]' if names[name] != name else name
+            message = f"{location}: {display_name} - Total VGPRs: {total_vgprs} ({vgprs} + {spill}){suffix}"
             blocking = RULES['vgpr_limit'] == 'blocking'
             color = '91' if blocking else '93'
             print(message if ignored else f'\033[{color}m{message}\033[0m')  # noqa: NP100
@@ -173,23 +222,31 @@ def compare_metric(base, pr, names, metric, tolerance=0):
     return regressions, gains
 
 
-def dump_tsv(path, baseline_log, pr_log, base_count, pr_count, common_count, rows):
+def dump_tsv(path, baseline_log, pr_log, base_count, pr_count, common_count, rows, skipped_count=0):
     with open(path, 'w') as f:
         f.write(f'#baseline_log\t{baseline_log}\n')
         f.write(f'#pr_log\t{pr_log}\n')
         f.write(f'#baseline_kernels\t{base_count}\n')
         f.write(f'#pr_kernels\t{pr_count}\n')
         f.write(f'#kernels_compared\t{common_count}\n')
+        f.write(f'#small_baseline_kernels\t{skipped_count}\n')
         f.write('metric\tkernel\tlocation\tbaseline\tpr\tstatus\n')
         for row in rows:
             f.write('\t'.join(str(col) for col in row) + '\n')
 
 
-def check_comparison(base, pr, baseline_log, pr_log, tolerance=0, ignored=None, dump=None):
+def check_comparison(base, pr, baseline_log, pr_log, tolerance=0, ignored=None, dump=None, baseline_sizes=None, min_baseline_code_size=MIN_BASELINE_CODE_SIZE):
     ignored = ignored or set()
     base_names = {name for name, data in base.items() if any(data[metric] for metric in METRICS)} - ignored
     pr_names = {name for name, data in pr.items() if any(data[metric] for metric in METRICS)} - ignored
     common = base_names & pr_names
+    skipped = set()
+    if baseline_sizes is not None:
+        if base_names and not base_names.intersection(baseline_sizes):
+            raise ValueError('No baseline kernel symbols match the code sizes')
+        # A NO_DEVICE_CODE stub is not a useful baseline for resource regressions.
+        skipped = {name for name in common if 0 < baseline_sizes.get(name, 0) < min_baseline_code_size}
+        common -= skipped
     added = pr_names - base_names
     removed = base_names - pr_names
     locations = {name: data['location'] for name, data in base.items()}
@@ -210,6 +267,8 @@ def check_comparison(base, pr, baseline_log, pr_log, tolerance=0, ignored=None, 
 
     print(f'Kernels compared: {len(common)} (baseline {len(base_names)}, PR {len(pr_names)})')  # noqa: NP100
     print(f'Added kernels: {len(added)}, removed kernels: {len(removed)}')  # noqa: NP100
+    if skipped:
+        print(f'Skipped {len(skipped)} baseline kernels smaller than {min_baseline_code_size} bytes')  # noqa: NP100
     for severity, color, label in (('blocking', '91', 'REGRESSION'), ('warning', '93', 'WARNING')):
         for metric, name, base_val, pr_val, level, detail in sorted(issues):
             if level == severity:
@@ -241,7 +300,7 @@ def check_comparison(base, pr, baseline_log, pr_log, tolerance=0, ignored=None, 
             for metric in METRICS:
                 if base[name][metric]:
                     rows.append((metric, name, locations[name], worst(base[name][metric], metric), '', 'removed'))
-        dump_tsv(dump, baseline_log, pr_log, len(base_names), len(pr_names), len(common), rows)
+        dump_tsv(dump, baseline_log, pr_log, len(base_names), len(pr_names), len(common), rows, len(skipped))
         print(f'Deltas written to {dump}')  # noqa: NP100
 
     blocking = sum(severity == 'blocking' for _, _, _, _, severity, _ in issues)
@@ -277,6 +336,7 @@ def read_deltas(filepath):
 
 
 def write_report(path, meta, rows):
+    names = {name: value.replace('|', r'\|') for name, value in demangle_names(row[1] for row in rows).items()}
     tables = {}  # (metric, status) -> list of (kernel, location, baseline, pr)
     added = {}   # kernel -> [location, {metric: value}]
     removed = {} # kernel -> [location, {metric: value}]
@@ -295,6 +355,7 @@ def write_report(path, meta, rows):
         f.write(f"Kernels compared: {meta.get('kernels_compared', '?')} "
                 f"(baseline {meta.get('baseline_kernels', '?')}, PR {meta.get('pr_kernels', '?')}). "
                 f"Added kernels: {len(added)}, removed kernels: {len(removed)}.\n\n")
+        f.write(f"Small baseline kernels excluded from comparison: {meta.get('small_baseline_kernels', '0')}.\n\n")
 
         for metric in REPORT_METRICS:
             name = METRIC_NAMES[metric]
@@ -311,7 +372,7 @@ def write_report(path, meta, rows):
                 if entries:
                     f.write('| Location | Kernel | Baseline | PR |\n|---|---|---|---|\n')
                     for kernel, location, baseline, pr in entries:
-                        f.write(f'| {location} | `{kernel}` | {baseline} | {pr} |\n')
+                        f.write(f'| {location} | `{names[kernel]}` | {baseline} | {pr} |\n')
                 else:
                     f.write('None.\n')
                 f.write('\n')
@@ -325,7 +386,7 @@ def write_report(path, meta, rows):
                     occupancy = values.get('occupancy', '')
                     vspill = values.get('vgpr_spill', '')
                     sspill = values.get('sgpr_spill', '')
-                    f.write(f'| {location} | `{kernel}` | {occupancy} | {vspill} | {sspill} |\n')
+                    f.write(f'| {location} | `{names[kernel]}` | {occupancy} | {vspill} | {sspill} |\n')
             else:
                 f.write('None.\n')
             f.write('\n')
@@ -342,6 +403,8 @@ def main():
     compare.add_argument('-t', '--tolerance', type=int, default=0, help='allowed occupancy drop in waves/SIMD')
     compare.add_argument('--ignore', help='file with kernel symbols to exclude, one per line')
     compare.add_argument('--dump', help='write all deltas to a TSV file')
+    compare.add_argument('--baseline-sizes', help='baseline kernel code sizes (symbol and bytes per line)')
+    compare.add_argument('--min-baseline-code-size', type=int, default=MIN_BASELINE_CODE_SIZE, help='minimum baseline code size in bytes for regression comparisons')
     report = commands.add_parser('report', help='generate the Markdown report from a TSV dump')
     report.add_argument('deltas_tsv', help='TSV deltas from compare --dump')
     report.add_argument('-o', '--output', default='hip-kernel-metrics-report.md', help='output Markdown file')
@@ -351,7 +414,8 @@ def main():
             return check_vgpr(parse_remarks(args.records), args.records)
         if args.command == 'compare':
             ignored = load_ignore_file(args.ignore) if args.ignore else set()
-            return check_comparison(parse_remarks(args.baseline_log), parse_remarks(args.pr_log), args.baseline_log, args.pr_log, args.tolerance, ignored, args.dump)
+            sizes = load_code_sizes(args.baseline_sizes) if args.baseline_sizes else None
+            return check_comparison(parse_remarks(args.baseline_log), parse_remarks(args.pr_log), args.baseline_log, args.pr_log, args.tolerance, ignored, args.dump, sizes, args.min_baseline_code_size)
         meta, rows = read_deltas(args.deltas_tsv)
         write_report(args.output, meta, rows)
         print(f'Report written to {args.output}')  # noqa: NP100

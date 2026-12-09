@@ -3,7 +3,7 @@
  * SERVICES
  *
  * Stateless service layer for API communication and data operations.
- * Services handle protocol-level concerns (HTTP, WebSocket, MCP, IndexedDB)
+ * Services handle protocol-level concerns (HTTP, WebSocket, IndexedDB)
  * without managing reactive state — that responsibility belongs to stores.
  *
  * **Design Principles:**
@@ -188,6 +188,7 @@ export { HuggingFaceService } from './huggingface.service';
  * @see settingsStore in stores/settings/index.svelte.ts — syncs default generation params from props
  */
 export { PropsService } from './props.service';
+export { TokenizeService } from './tokenize.service';
 
 /**
  * **ParameterSyncService** - Server defaults and user settings synchronization
@@ -231,54 +232,6 @@ export { PropsService } from './props.service';
  * @see SettingsChatParameterSourceIndicator — displays parameter source badges in UI
  */
 export { ParameterSyncService } from './parameter-sync.service';
-
-/**
- * **MCPService** - Low-level MCP protocol communication layer
- *
- * Implements the client-side MCP (Model Context Protocol) SDK operations for connecting
- * to MCP servers, discovering capabilities, and executing protocol operations.
- * Supports multiple transport types: WebSocket, StreamableHTTP, and SSE (legacy fallback).
- *
- * **Architecture & Relationships:**
- * - **MCPService** (this class): Stateless protocol communication
- *   - Creates and manages transport connections (WebSocket, StreamableHTTP, SSE)
- *   - Wraps MCP SDK client operations with error handling
- *   - Formats tool results and extracts server info
- *   - Provides abort signal support for cancellable operations
- *
- * - **mcpStore**: Reactive business logic facade
- *   - Uses MCPService for all protocol-level operations
- *   - Manages connection lifecycle, health checks, reconnection
- *   - Handles tool name conflict resolution and server coordination
- *
- * - **mcpResourceStore** (composed as mcpStore.resources): Reactive resource state
- *   - Receives resource data fetched via MCPService
- *   - Manages resource caching, subscriptions, and attachments
- *
- * - **agenticStore**: Agentic loop orchestration
- *   - Executes tool calls via mcpStore → MCPService chain
- *
- * **Key Responsibilities:**
- * - Transport creation with automatic fallback (StreamableHTTP → SSE)
- * - Server connection with detailed phase tracking and progress callbacks
- * - Tool discovery (`listTools`) and execution (`callTool`) with abort support
- * - Prompt listing (`listPrompts`) and retrieval (`getPrompt`) with arguments
- * - Resource operations: list, read, subscribe/unsubscribe, template support
- * - Completion suggestions for prompt arguments and resource URI templates
- * - CORS proxy routing via llama-server for cross-origin MCP servers
- * - Tool result formatting (text, images, embedded resources)
- *
- * **Transport Hierarchy:**
- * 1. **WebSocket** — bidirectional, no CORS proxy support
- * 2. **StreamableHTTP** — modern HTTP-based, supports CORS proxy
- * 3. **SSE** — legacy fallback, supports CORS proxy
- *
- * @see mcpStore in stores/mcp/index.svelte.ts — reactive business logic facade on top of MCPService
- * @see mcpStore.resources in stores/mcp/resources.svelte.ts — reactive resource state management
- * @see agenticStore in stores/agentic/index.svelte.ts — uses MCPService (via mcpStore) for tool execution
- * @see MCP Protocol Specification: https://modelcontextprotocol.io/specification/2025-06-18
- */
-export { MCPService } from './mcp.service';
 
 /**
  * **SandboxService** - Browser JavaScript execution in a browser sandbox

@@ -23,7 +23,7 @@
 		await userEvent.clear(editor);
 		await userEvent.type(editor, 'What is the meaning of life?');
 
-		const trigger = await canvas.findByRole('button', { name: attachmentTooltipText(true) });
+		const trigger = await canvas.findByRole('button', { name: attachmentTooltipText(true, false) });
 
 		trigger.focus();
 		await expect(trigger).toHaveFocus();
@@ -38,7 +38,7 @@
 	args={{ class: 'max-w-[56rem] w-[calc(100vw-2rem)]' }}
 	name="AddDropdownFocusesFirstEnabled"
 	play={async ({ canvas, userEvent }) => {
-		const trigger = await canvas.findByRole('button', { name: attachmentTooltipText(true) });
+		const trigger = await canvas.findByRole('button', { name: attachmentTooltipText(true, false) });
 
 		trigger.focus();
 		await userEvent.keyboard('{Enter}');

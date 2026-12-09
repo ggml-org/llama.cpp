@@ -2,6 +2,7 @@
 
 import importlib.util
 import io
+import shutil
 import tempfile
 import unittest
 from contextlib import redirect_stdout
@@ -69,6 +70,20 @@ class MetricsTests(unittest.TestCase):
         self.assertIn('bad - Total VGPRs: 257 (255 + 2)', out.getvalue())
         self.assertNotIn('good - Total VGPRs', out.getvalue())
 
+    @unittest.skipUnless(shutil.which('c++filt'), 'c++filt not available')
+    def test_vgpr_limit_demangles_kernel_names(self):
+        name = '_ZL6kernelILi64EEvv'
+        write_records(self.pr, 'a.opt.yaml', {name: {'NumVGPR': 256, 'VGPRSpill': 1}})
+        data = metrics.parse_remarks(self.pr)
+        rows = []
+        with redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(metrics.check_vgpr(data, 'PR', rows), 1)
+        self.assertIn(name + ' [void kernel<64>()] - Total VGPRs: 257', out.getvalue())
+        self.assertEqual(rows[0][1], name)
+        with patch.object(metrics.subprocess, 'run', side_effect=FileNotFoundError), redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(metrics.check_vgpr(data, 'PR'), 1)
+        self.assertIn(name + ' - Total VGPRs: 257', out.getvalue())
+
     def test_occupancy_spill_regressions_and_tolerance(self):
         write_records(self.base, 'a.opt.yaml', {'same': {'Occupancy': 5, 'VGPRSpill': 0, 'SGPRSpill': 1}})
         write_records(self.pr, 'a.opt.yaml', {'same': {'Occupancy': 4, 'VGPRSpill': 1, 'SGPRSpill': 0}})
@@ -89,6 +104,42 @@ class MetricsTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn('VGPRs Spill: 2 -> 1 (improved)', output)
         self.assertIn('Occupancy [waves/SIMD]: 5 -> 6 (improved)', output)
+
+    def test_duplicate_kernel_vgpr_limit_uses_worst_total(self):
+        for first, second, expected in (((256, 8), (96, 0), 264), ((96, 0), (256, 8), 264),
+                                        ((256, 0), (64, 32), 256), ((128, 16), (96, 32), 144),
+                                        ((256, 1), (256, 0), 257)):
+            with self.subTest(first=first, second=second):
+                for filename, usage in (('a.opt.yaml', first), ('sub/b.opt.yaml', second)):
+                    write_records(self.pr, filename, {'same': {'NumVGPR': usage[0], 'VGPRSpill': usage[1]}})
+                data = metrics.parse_remarks(self.pr)
+                self.assertEqual(data['same']['vgpr_usage'], [first, second])
+                self.assertEqual(max(map(sum, data['same']['vgpr_usage'])), expected)
+                rows = []
+                with redirect_stdout(io.StringIO()) as out:
+                    self.assertEqual(metrics.check_vgpr(data, 'PR', rows), int(expected > 256))
+                if expected > 256:
+                    self.assertIn(f'Total VGPRs: {expected}', out.getvalue())
+                    self.assertEqual(rows, [('vgpr_total', 'same', 'wkv.cu:69', 256, expected, 'regression')])
+                else:
+                    self.assertFalse(rows)
+                    self.assertNotIn('Total VGPRs', out.getvalue())
+
+    def test_vgpr_limit_does_not_pair_missing_remarks_across_files(self):
+        write_records(self.pr, 'a.opt.yaml', {'same': {'NumVGPR': 256}})
+        write_records(self.pr, 'b.opt.yaml', {'same': {'VGPRSpill': 1}})
+        data = metrics.parse_remarks(self.pr)
+        self.assertEqual(data['same']['vgpr_usage'], [(256, 0), (0, 1)])
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(metrics.check_vgpr(data, 'PR'), 0)
+
+    def test_duplicate_vgpr_remark_in_one_file_fails(self):
+        for key in ('NumVGPR', 'VGPRSpill'):
+            with self.subTest(key=key):
+                path = write_records(self.pr, 'a.opt.yaml', {'same': {key: 1}})
+                path.write_text(path.read_text() * 2)
+                with self.assertRaisesRegex(ValueError, f'Duplicate {key} remark for same in .*a.opt.yaml'):
+                    metrics.parse_remarks(self.pr)
 
     def test_added_removed_deltas_and_markdown(self):
         write_records(self.base, 'a.opt.yaml', {'removed': {'Occupancy': 5, 'VGPRSpill': 2}, 'same': {'Occupancy': 4}})
@@ -240,6 +291,96 @@ class MetricsTests(unittest.TestCase):
         with patch('sys.argv', ['gcn-cdna-metrics.py', 'report', str(tsv), '-o', str(report)]), redirect_stdout(io.StringIO()):
             self.assertEqual(metrics.main(), 0)
         self.assertIn('## Occupancy [waves/SIMD] regressions (1)', report.read_text())
+
+    @unittest.skipUnless(shutil.which('c++filt'), 'c++filt not available')
+    def test_demangled_report_preserves_mangled_tsv(self):
+        name = '_ZL6kernelILi64EEvv'
+        write_records(self.base, 'a.opt.yaml', {name: {'Occupancy': 5}})
+        write_records(self.pr, 'a.opt.yaml', {name: {'Occupancy': 4}})
+        tsv = self.root / 'diff.tsv'
+        report = self.root / 'report.md'
+        code, _ = self.compare(dump=tsv)
+        self.assertEqual(code, 0)
+        self.assertIn(name, tsv.read_text())
+        meta, rows = metrics.read_deltas(tsv)
+        metrics.write_report(report, meta, rows)
+        self.assertIn('void kernel<64>()', report.read_text())
+        self.assertNotIn(name, report.read_text())
+        with patch.object(metrics.subprocess, 'run', side_effect=FileNotFoundError):
+            metrics.write_report(report, meta, rows)
+        self.assertIn(name, report.read_text())
+
+    @unittest.skipUnless(shutil.which('c++filt'), 'c++filt not available')
+    def test_demangled_report_resolves_ggml_types(self):
+        name = '_Z6kernelIL9ggml_type2ELS0_43ELS0_99EEvv'
+        write_records(self.base, 'a.opt.yaml', {name: {'Occupancy': 5}})
+        write_records(self.pr, 'a.opt.yaml', {name: {'Occupancy': 4}})
+        tsv = self.root / 'diff.tsv'
+        report = self.root / 'report.md'
+        code, _ = self.compare(dump=tsv)
+        self.assertEqual(code, 0)
+        self.assertIn(name, tsv.read_text())
+        meta, rows = metrics.read_deltas(tsv)
+        metrics.write_report(report, meta, rows)
+        self.assertIn('void kernel<GGML_TYPE_Q4_0, GGML_TYPE_F8_E4M3, (ggml_type)99>()', report.read_text())
+        self.assertNotIn(name, report.read_text())
+        self.assertNotIn(4, metrics.load_ggml_types())
+
+    @unittest.skipUnless(shutil.which('c++filt'), 'c++filt not available')
+    def test_demangled_report_escapes_pipes(self):
+        report = self.root / 'report.md'
+        metrics.write_report(report, {}, [('occupancy', '_Zorii', 'wkv.cu:69', '5', '4', 'regression')])
+        self.assertIn(r'operator\|(int, int)', report.read_text())
+        self.assertNotIn('&#124;', report.read_text())
+
+    def test_load_code_sizes_skips_blank_lines(self):
+        sizes = self.root / 'sizes.tsv'
+        sizes.write_text('\nsmall\t128\n \t\nsmall\t256\n')
+        self.assertEqual(metrics.load_code_sizes(sizes), {'small': 256})
+
+    def test_load_code_sizes_reports_invalid_line(self):
+        sizes = self.root / 'sizes.tsv'
+        for line in ('invalid', 'invalid\tnan', 'invalid\t128\textra'):
+            with self.subTest(line=line):
+                sizes.write_text('valid\t128\n\n' + line + '\n')
+                with self.assertRaisesRegex(ValueError, r'Invalid code size in .*sizes\.tsv:3'):
+                    metrics.load_code_sizes(sizes)
+
+    def test_small_baseline_code_size_filter(self):
+        base = {'Occupancy': 10, 'NumVGPR': 4, 'VGPRSpill': 0, 'SGPRSpill': 0}
+        pr = {'Occupancy': 4, 'NumVGPR': 96, 'VGPRSpill': 1, 'SGPRSpill': 1}
+        write_records(self.base, 'a.opt.yaml', {'stub': base, 'real': base, 'unknown': base})
+        write_records(self.pr, 'a.opt.yaml', {'stub': pr, 'real': pr, 'unknown': pr})
+        sizes = self.root / 'sizes.tsv'
+        sizes.write_text('stub\t84\nreal\t64\nreal\t96\n')
+        tsv = self.root / 'diff.tsv'
+        code, output = self.compare(baseline_sizes=metrics.load_code_sizes(sizes), dump=tsv)
+        self.assertEqual(code, 1)
+        self.assertIn('Kernels compared: 2', output)
+        self.assertIn('Skipped 1 baseline kernels smaller than 96 bytes', output)
+        self.assertNotIn('stub -', output)
+        self.assertIn('real - VGPRs Spill: 0 -> 1 (REGRESSION)', output)
+        self.assertIn('unknown - SGPRs Spill: 0 -> 1 (REGRESSION)', output)
+        meta, _ = metrics.read_deltas(tsv)
+        self.assertEqual(meta['small_baseline_kernels'], '1')
+
+    def test_small_baseline_still_checks_absolute_vgpr_limit(self):
+        write_records(self.base, 'a.opt.yaml', {'stub': {'Occupancy': 10, 'NumVGPR': 4, 'VGPRSpill': 0}})
+        write_records(self.pr, 'a.opt.yaml', {'stub': {'Occupancy': 4, 'NumVGPR': 256, 'VGPRSpill': 1}})
+        code, output = self.compare(baseline_sizes={'stub': 84})
+        self.assertEqual(code, 1)
+        self.assertIn('Total VGPRs: 257 (256 + 1)', output)
+        self.assertNotIn('VGPRs Spill: 0 -> 1', output)
+        write_records(self.pr, 'a.opt.yaml', {'stub': {'Occupancy': 4, 'NumVGPR': 96, 'VGPRSpill': 1}})
+        code, output = self.compare(baseline_sizes={'stub': 84})
+        self.assertEqual(code, 0)
+        self.assertIn('No regressions found', output)
+
+    def test_baseline_code_sizes_must_match_kernel_symbols(self):
+        write_records(self.base, 'a.opt.yaml', {'same': {'Occupancy': 5}})
+        write_records(self.pr, 'a.opt.yaml', {'same': {'Occupancy': 4}})
+        with self.assertRaisesRegex(ValueError, 'No baseline kernel symbols match'):
+            self.compare(baseline_sizes={'other': 128})
 
     def test_missing_or_invalid_records_fail(self):
         with self.assertRaisesRegex(ValueError, 'No optimization records'):
