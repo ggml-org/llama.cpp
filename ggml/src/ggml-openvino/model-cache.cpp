@@ -395,7 +395,10 @@ uint64_t ggml_openvino_model_fingerprint(const ggml_cgraph * cgraph,
     // Version 16 keeps a KV cache read by several layers (gemma-4 KV sharing) out of the 4-D layout.
     // Version 17 gathers the addends of a post-norm residual before its Add on GPU (gemma-3 f16 overflow).
     // Version 18 tells apart sliding-window and full-attention layer groups of equal size (gpt-oss) when the windowed cache is as large as the full one.
-    h = fnv1a_u64(h, 18);
+    // Version 19 keeps 8-bit (Q5_0/Q5_1/Q8_0) MoE experts on GPU (were Q4_0_64).
+    // Version 20 keeps an 8-bit token_embd/output on GPU (was Q8_0_C).
+    // Version 21 sends Q8_0 MoE experts to Q4_1_64 on GPU.
+    h = fnv1a_u64(h, 21);
     h = fnv1a(h, graph_signature.data(), graph_signature.size());
     for (const char * name : cache_settings) {
         const char * value = ggml_openvino_getenv_str(name, "");

@@ -166,7 +166,7 @@ The backend extracts or requantizes each quantized GGUF tensor when it builds th
 All devices:
 
 - `FP16` and `BF16` tensors are used as they are.
-- A quantized token embedding (`token_embd.weight`) and output weight (`output.weight`) are converted to `Q8_0_C`, except `Q2_0`.
+- A quantized token embedding (`token_embd.weight`) and output weight (`output.weight`) are converted to `Q8_0_C`, except `Q2_0`, and on GPU `Q5_0`, `Q5_1` and `Q8_0`, which keep their layout.
 - `Q2_0` tensors stay 2-bit, with one scale per 64 weights, also for the token embedding and output weight. A `Q2_0` tensor that stores each scale twice (from a group-128 checkpoint) loads at group 128. On the GPU with OpenVINO 2026.x, the graph unpacks `Q2_0` weights to 4 bits (twice the memory), except ternary group-128 weights, because the GPU plugin's 2-bit matmul fails in multi-token graphs.
 - `MXFP4` MoE expert tensors stay packed, with one E8M0 scale per 32 weights. On the GPU, `GGML_OPENVINO_ENABLE_MXFP4_GATHER_MATMUL=1` splits them into planes: see [MXFP4 expert weights](#mxfp4-expert-weights).
 
@@ -181,8 +181,7 @@ CPU and GPU:
 
 GPU:
 
-- `Q4_K`, `Q5_K` and `Q6_K` MoE expert tensors, and `Q4_0` ones whose row width is a multiple of 64, are converted to `Q4_1_64`. This lets the GPU plugin use its fused MoE op (`MOECompressed`), which is much faster for prompt processing. `GGML_OPENVINO_REQUANT_KQUANT` does not change this. `GGML_OPENVINO_MOE_OP=0` turns the fused MoE op off.
-- `Q5_0`, `Q5_1` and `Q8_0` MoE expert tensors are converted to `Q4_0_64` (`Q8_0_C` when the row width is not a multiple of 64). This works around a GPU plugin defect with grouped 8-bit expert weights. `GGML_OPENVINO_REQUANT_KQUANT=native` keeps them at 8 bits.
+- `Q4_K`, `Q5_K` and `Q6_K` MoE expert tensors, and `Q4_0` and `Q8_0` ones whose row width is a multiple of 64, are converted to `Q4_1_64`. This lets the GPU plugin use its fused MoE op (`MOECompressed`), which is much faster for prompt processing. `GGML_OPENVINO_REQUANT_KQUANT` does not change this. `GGML_OPENVINO_MOE_OP=0` turns the fused MoE op off.
 
 NPU:
 

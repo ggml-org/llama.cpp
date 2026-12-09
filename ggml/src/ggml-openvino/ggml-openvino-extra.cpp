@@ -1150,6 +1150,11 @@ clEnqueueMemcpyINTEL_fn ggml_openvino_get_clEnqueueMemcpyINTEL() {
     return ggml_openvino_get_device_config().cl_mem_cpy_fn;
 }
 
+// MoE expert weights: 3D (ne[2] = n_expert) and named *_exps. MLA's 3D attn_k_b/attn_v_b are not experts.
+static bool is_moe_expert(const ggml_tensor * tensor) {
+    return tensor->ne[2] > 1 && strstr(tensor->name, "exps") != nullptr;
+}
+
 // Q5_0, Q5_1 and Q8_0 keep their weights as 8-bit values and follow the same rules.
 static bool is_8bit_layout(ggml_type type) {
     return type == GGML_TYPE_Q5_0 || type == GGML_TYPE_Q5_1 || type == GGML_TYPE_Q8_0;
@@ -1173,7 +1178,13 @@ std::optional<ExtraQuantType> ggml_openvino_get_requant_type(const ggml_tensor *
     if (ggml_openvino_u2_group_size(tensor->type) != 0) {
         return std::nullopt;
     }
-    if (strncmp(tensor->name, "token_embd.weight", 17) == 0) {
+    const bool is_token_embd = strncmp(tensor->name, "token_embd.weight", 17) == 0;
+    const bool is_output = strncmp(tensor->name, "output.weight", 13) == 0;
+    // Q8_0_C keeps one scale per row: an 8-bit table with a scale per 32 weights loses accuracy there
+    if ((is_token_embd || is_output) && ggml_openvino_is_gpu() && is_8bit_layout(tensor->type)) {
+        return std::nullopt;
+    }
+    if (is_token_embd) {
         if (ggml_openvino_is_npu()) {
             if (auto npu_type = ggml_openvino_npu_token_embd_requant_type(tensor)) {
                 return npu_type;
@@ -1182,7 +1193,7 @@ std::optional<ExtraQuantType> ggml_openvino_get_requant_type(const ggml_tensor *
         return ExtraQuantType::Q8_0_C;
     }
 
-    if (strncmp(tensor->name, "output.weight", 13) == 0) {
+    if (is_output) {
         return ExtraQuantType::Q8_0_C;
     }
     if (ggml_openvino_is_npu()) {
@@ -1220,9 +1231,10 @@ std::optional<ExtraQuantType> ggml_openvino_get_requant_type(const ggml_tensor *
 
     // TODO: temporary workaround for slow GPU-plugin GatherMatmul prefill above 16 tokens.
     // Q4_1_64 experts let the plugin fuse the MoE into MOECompressed.
-    if (ggml_openvino_is_gpu() && tensor->ne[2] > 1 && strstr(tensor->name, "exps") != nullptr &&
+    // Q8_0 experts too: kept at 8 bits, Nemotron-3 30B-A3B fills a 32 GB card and runs ~30% slower.
+    if (ggml_openvino_is_gpu() && is_moe_expert(tensor) &&
         (tensor->type == GGML_TYPE_Q4_K || tensor->type == GGML_TYPE_Q5_K || tensor->type == GGML_TYPE_Q6_K ||
-         (tensor->type == GGML_TYPE_Q4_0 && tensor->ne[0] % 64 == 0))) {
+         ((tensor->type == GGML_TYPE_Q4_0 || tensor->type == GGML_TYPE_Q8_0) && tensor->ne[0] % 64 == 0))) {
         return ExtraQuantType::Q4_1_64;
     }
 
@@ -1234,8 +1246,7 @@ std::optional<ExtraQuantType> ggml_openvino_get_requant_type(const ggml_tensor *
             return ExtraQuantType::Q4_1_64;
         }
     }
-    // Include dense Q8_0/Q5_1/Q5_0 in the explicit all-asymmetric policy. Keep the default GPU
-    // workaround below restricted to MoE experts: ordinary grouped INT8 MatMul is supported.
+    // Include dense Q8_0/Q5_1/Q5_0 in the explicit all-asymmetric policy.
     if (asym64_all && is_8bit_layout(tensor->type)) {
         // A group must fit within each row. Use backup channel-wise INT8 for incompatible
         // widths (Q8_0/Q5_1/Q5_0 allow rows of 32 weights); every affected Qwen3.6 row is divisible by 64.
@@ -1246,27 +1257,12 @@ std::optional<ExtraQuantType> ggml_openvino_get_requant_type(const ggml_tensor *
     // (gemma-4 26B-A4B keeps its down projection there). Send them to 4 bits under the same
     // option, at group 64 rather than 128: the down expert has k=704, which 64 divides
     // (704/64 = 11) and 128 does not.
-    if (tensor->ne[2] > 1 && is_8bit_layout(tensor->type)) {
+    if (is_moe_expert(tensor) && is_8bit_layout(tensor->type)) {
         if (sym128 || sym128_all) {
             return group64(ExtraQuantType::Q4_0_64);
         }
         if (asym64 || asym64_all) {
             return group64(ExtraQuantType::Q4_1_64);
-        }
-        // TODO: temporary workaround for a known OpenVINO GPU-plugin bug -- remove once the
-        // plugin computes grouped 8-bit GatherMatmulCompressed correctly. This costs accuracy
-        // (5/8-bit -> 4-bit) on any model it applies to, so it must not outlive the bug.
-        //
-        // On GPU these would otherwise stay in their native *grouped 8-bit* layout, which the GPU
-        // plugin's GatherMatmulCompressed computes incorrectly -- gemma-4 26B-A4B (whose down
-        // projection is Q5_1) produces garbage, while the same graph is correct on CPU. It is
-        // specific to grouped 8 bit: the gate/up experts are grouped u4 *with* a zero point and
-        // are fine, and Qwen3.5 / granite are fine because their Q5_K/Q6_K down projections
-        // already requantize to per-channel Q8_0_C (grouped=0). Sending these to grouped 4 bit
-        // avoids the broken layout and restores correct output.
-        // Opt out with GGML_OPENVINO_REQUANT_KQUANT=native.
-        if (ggml_openvino_is_gpu() && !is_opt("native")) {
-            return group64(ExtraQuantType::Q4_0_64);
         }
     }
     switch (tensor->type) {
@@ -1311,8 +1307,8 @@ std::optional<ExtraQuantType> ggml_openvino_get_requant_type(const ggml_tensor *
 bool ggml_openvino_use_exact_zero_point(const ggml_tensor * tensor) {
     // Other 3D weights, such as MLA's per-head attn_k_b / attn_v_b, feed a batched MatMul, where the GPU plugin fails
     // on u4 weights with an f16 zero point (CL_OUT_OF_RESOURCES), so the opt-in covers 2D weights only.
-    const bool is_moe_expert = tensor->ne[2] > 1 && strstr(tensor->name, "exps") != nullptr;
-    return is_moe_expert || (tensor->ne[2] == 1 && ggml_openvino_getenv_int("GGML_OPENVINO_EXACT_ZERO_POINT") > 0);
+    return is_moe_expert(tensor) ||
+           (tensor->ne[2] == 1 && ggml_openvino_getenv_int("GGML_OPENVINO_EXACT_ZERO_POINT") > 0);
 }
 
 bool ggml_openvino_use_zp_correction(const ggml_tensor * tensor) {
