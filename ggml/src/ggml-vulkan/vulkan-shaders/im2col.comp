@@ -19,6 +19,7 @@ layout (push_constant) uniform parameter
     int p0; int p1;
     int d0; int d1;
     uint batch_IC;
+    uint small_chw;
 } p;
 
 layout(constant_id = 0) const uint BLOCK_SIZE = 32;
@@ -125,7 +126,61 @@ void im2col(const uint ow, const uint z_idx) {
     } while (wg_x * 512 < p.CHW);
 }
 
+// With a small CHW, one output position would leave most of the workgroup idle.
+// The values of consecutive output positions are adjacent in the destination, so a workgroup covers 512 consecutive values of an OW * CHW output row.
+void im2col_row(const uint z_idx) {
+    const uint oh = z_idx % p.OH;
+    const uint batch_idx = z_idx / p.OH;
+
+    const uint src_batch = batch_idx * p.batch_offset;
+    const BDA_OFFSET_T dst_row = (BDA_OFFSET_T(batch_idx) * p.OH + oh) * p.OW * p.CHW;
+    const uint row_size = p.OW * p.CHW;
+
+    const uint KHKW = p.KH * p.KW;
+    const int base_ih = int(oh * p.s1) - p.p1;
+
+    for (uint wg_x = gl_WorkGroupID.x; wg_x * 512 < row_size; wg_x += gl_NumWorkGroups.x) {
+        // all loads come before the stores, so that they are in flight together
+        A_TYPE vals[NUM_ITER];
+        [[unroll]] for (uint i = 0; i < NUM_ITER; ++i) {
+            const uint idx = wg_x * 512 + i * BLOCK_SIZE + gl_LocalInvocationID.x;
+
+            const uint ow  = idx / p.CHW;
+            const uint chw = idx - ow * p.CHW;
+            const uint ic  = chw / KHKW;
+            const uint rem = chw - ic * KHKW;
+            const uint ky  = rem / p.KW;
+            const uint kx  = rem - ky * p.KW;
+
+            const int iiw = int(ow * p.s0) - p.p0 + int(kx * p.d0);
+            const int iih = base_ih + int(ky * p.d1);
+
+            vals[i] = A_TYPE(0);
+            if (idx < row_size && uint(iih) < p.IH && uint(iiw) < p.IW) {
+                vals[i] = data_a[src_batch + ic * p.offset_delta + uint(iih) * p.IW + uint(iiw)];
+            }
+        }
+        [[unroll]] for (uint i = 0; i < NUM_ITER; ++i) {
+            const uint idx = wg_x * 512 + i * BLOCK_SIZE + gl_LocalInvocationID.x;
+            if (idx < row_size) {
+#if BDA
+                D_ptr(p.dst_addr + D_SIZE * (dst_row + idx)).d = D_TYPE(vals[i]);
+#else
+                data_d[dst_row + idx] = D_TYPE(vals[i]);
+#endif
+            }
+        }
+    }
+}
+
 void main() {
+    if (p.small_chw != 0) {
+        for (uint z = gl_GlobalInvocationID.z; z < p.OH_batch; z += gl_NumWorkGroups.z) {
+            im2col_row(z);
+        }
+        return;
+    }
+
     uint ow = gl_GlobalInvocationID.y;
     while (ow < p.OW) {
         uint z = gl_GlobalInvocationID.z;
