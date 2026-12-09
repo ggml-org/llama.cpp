@@ -1,13 +1,8 @@
 // The store hook that lets a shader be the anchor of a generated epilogue (ggml-vulkan-codegen).
-//
-// The shader passes each result element to store_result(idx, value), where idx is the element's
-// flat index in dst. Normally store_result just stores the value, with STORE_DEFAULT(idx, value),
-// which the shader defines before including this file. When EPILOGUE is defined, store_result
-// calls the generated epilogue instead, which applies the fused ops and writes their outputs.
-//
-// The epilogue reads and writes its tensors through bindings that follow the shader's own. The
-// shader also declares `uint epilogue_offs[EPILOGUE_NUM_SLOTS]` at the end of its push constants:
-// an element offset into each of those tensors, which the generated code reads as EPILOGUE_OFFS(i).
+// The shader passes each result to store_result(idx, value), where idx is the flat index in dst.
+// Without EPILOGUE, that stores the value with the shader's STORE_DEFAULT. With EPILOGUE, it calls
+// the generated epilogue. The epilogue's tensors use the bindings after the shader's own, and their
+// element offsets are in epilogue_offs, at the end of the push constants.
 
 #define STORE_HOOK_INCLUDED
 

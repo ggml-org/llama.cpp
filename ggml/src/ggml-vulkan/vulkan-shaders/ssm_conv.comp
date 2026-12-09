@@ -26,8 +26,7 @@ layout(push_constant) uniform PushConstants {
 #endif
 };
 
-// The store hook for generated epilogues (see store_hook.glsl). Without an epilogue the shader
-// stores directly, which avoids computing a flat index.
+// The store hook for generated epilogues (see store_hook.glsl). Without one, the shader stores directly.
 #ifdef EPILOGUE
 #define EPILOGUE_OFFS(i) epilogue_offs[i]
 #include "store_hook.glsl"

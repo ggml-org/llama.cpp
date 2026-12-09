@@ -194,8 +194,7 @@ void rms_norm(uint num_iters) {
                 }
             }
 #ifdef EPILOGUE_ROW_PHASE
-            // With a row step in the epilogue (e.g. rope), the first phase wrote the row to shared
-            // memory, and the second phase reads it.
+            // The epilogue's row step (e.g. rope) reads the row that the first phase wrote to shared memory.
             barrier();
             [[unroll]] for (uint col = tid, idx = 0; idx < num_iters; col += BLOCK_SIZE, ++idx) {
                 if (col < ncols) {

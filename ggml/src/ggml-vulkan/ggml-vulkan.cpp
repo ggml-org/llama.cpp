@@ -8214,8 +8214,7 @@ static void ggml_vk_mul_mat_vec_q_f16(ggml_backend_vk_context * ctx, vk_context&
         }
     }
 
-    // With a generated epilogue the shader writes its outputs through the epilogue's own bindings and
-    // never uses this descriptor, so bind the anchor's own (aligned) dst.
+    // With a generated epilogue, the shader writes through the epilogue's bindings instead of this one.
     vk_subbuffer d_D = ggml_vk_tensor_subbuffer(ctx, cgraph->nodes[node_idx + (ctx->epilogue ? 0 : ctx->num_additional_fused_ops)]);
     vk_subbuffer d_Qx = ggml_vk_tensor_subbuffer(ctx, src0);
     vk_subbuffer d_Qy = ggml_vk_tensor_subbuffer(ctx, src1);
@@ -8298,7 +8297,6 @@ static void ggml_vk_mul_mat_vec_q_f16(ggml_backend_vk_context * ctx, vk_context&
     vk_subbuffer d_F1 = d_D;
 #ifdef GGML_VULKAN_CODEGEN
     if (ctx->epilogue) {
-        // the fused nodes are a generated epilogue: use the mat-vec shader with it spliced in
         GGML_ASSERT(!swap_inputs);
         GGML_ASSERT(ctx->epilogue->anchor_pipeline == dmmv.get());
         dmmv = ctx->epilogue->pipeline;
@@ -9374,7 +9372,6 @@ static void ggml_vk_mul_mat_vec_id_q_f16(ggml_backend_vk_context * ctx, vk_conte
         }
 #ifdef GGML_VULKAN_CODEGEN
         if (ctx->epilogue) {
-            // the fused nodes are a generated epilogue: use the mat-vec shader with it spliced in
             GGML_ASSERT(ctx->epilogue->anchor_pipeline == dmmv.get());
             dmmv = ctx->epilogue->pipeline;
         }
@@ -9382,8 +9379,7 @@ static void ggml_vk_mul_mat_vec_id_q_f16(ggml_backend_vk_context * ctx, vk_conte
         ggml_pipeline_request_descriptor_sets(ctx, dmmv, nei1);
     }
 
-    // With a generated epilogue the shader writes its outputs through the epilogue's own bindings and
-    // never uses this descriptor, so bind the anchor's own (aligned) dst.
+    // With a generated epilogue, the shader writes through the epilogue's bindings instead of this one.
     vk_subbuffer d_D = ggml_vk_tensor_subbuffer(ctx, cgraph->nodes[node_idx + (ctx->epilogue ? 0 : ctx->num_additional_fused_ops)]);
     vk_subbuffer d_Qx = ggml_vk_tensor_subbuffer(ctx, src0);
     vk_subbuffer d_Qy = ggml_vk_tensor_subbuffer(ctx, src1);
@@ -11104,7 +11100,6 @@ vk_pipeline ggml_vk_op_get_pipeline(ggml_backend_vk_context * ctx, const ggml_te
     case GGML_OP_ROPE:
     case GGML_OP_ROPE_BACK:
         {
-            // with the hand-written set_rows fusion, dst is the set_rows node
             const ggml_tensor *rope = ctx->num_additional_fused_ops == 2 && !ctx->epilogue ? dst->src[0]->src[0] : dst;
             const int mode = ((const int32_t *) rope->op_params)[2];
             const bool is_neox = mode & GGML_ROPE_TYPE_NEOX;
@@ -11333,7 +11328,6 @@ vk_pipeline ggml_vk_op_get_pipeline(ggml_backend_vk_context * ctx, const ggml_te
         return nullptr;
     case GGML_OP_SSM_CONV:
         if (src0->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32) {
-            // a generated epilogue is spliced into the plain ssm_conv shader
             switch (ctx->epilogue ? 0 : ctx->num_additional_fused_ops) {
                 case 0:  return ctx->device->pipeline_ssm_conv_f32;
                 case 1:  return ctx->device->pipeline_ssm_conv_silu_f32;
@@ -11567,7 +11561,6 @@ static void ggml_vk_op_f32(ggml_backend_vk_context * ctx, vk_context& subctx, co
     }
 
 #ifdef GGML_VULKAN_CODEGEN
-    // if this op is the anchor of a generated epilogue, use its shader with the epilogue spliced in
     vk_epilogue * epilogue = ctx->epilogue && ctx->epilogue->anchor == dst ? ctx->epilogue : nullptr;
     if (epilogue) {
         GGML_ASSERT(epilogue->anchor_pipeline == pipeline.get());
@@ -12771,8 +12764,7 @@ void ggml_vk_ssm_conv(ggml_backend_vk_context * ctx, vk_context& subctx, const s
     const ggml_tensor * src1 = conv->src[1];
 
     // Pick the destination tensor (last node in the fused chain) and the optional bias.
-    // Hand-written fusion modes: 0 = ssm_conv, 1 = ssm_conv+silu, 2 = ssm_conv+add(bias)+silu.
-    // With a generated epilogue, ssm_conv is the anchor and the epilogue does the rest.
+    // Fusion modes: 0 = ssm_conv, 1 = ssm_conv+silu, 2 = ssm_conv+add(bias)+silu.
     ggml_tensor * dst = conv;
     const ggml_tensor * bias = nullptr;
     const int hand_fused = ctx->epilogue ? 0 : ctx->num_additional_fused_ops;
@@ -14645,8 +14637,7 @@ void ggml_vk_preallocate_buffers(ggml_backend_vk_context * ctx, vk_context subct
     }
 }
 
-// Whether node overlaps in memory with one of unsynced_nodes (nodes since the last barrier).
-// Two nodes overlap if they come from the same buffer and the tensor or view ranges overlap.
+// Whether node overlaps in memory with any of unsynced_nodes (the nodes since the last barrier).
 bool ggml_vk_overlaps_unsynced(const ggml_tensor * node, const std::vector<const ggml_tensor *> & unsynced_nodes) {
     if (unsynced_nodes.size() == 0) {
         return false;
@@ -14726,8 +14717,7 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
         // dequantization or split_k, additional synchronization is needed between those passes.
         bool need_sync = false;
 
-        // A source that this fusion computes itself (or a view of one) isn't read from memory, so it
-        // needs no synchronization.
+        // A source computed inside this fusion (or a view of one) needs no synchronization.
         auto const internal = [&](const ggml_tensor * src) {
             const ggml_tensor * base = src->view_src ? src->view_src : src;
             for (int32_t i = 0; i <= ctx->num_additional_fused_ops; ++i) {
@@ -15607,9 +15597,7 @@ ggml_backend_buffer_t ggml_backend_vk_buffer_type_alloc_buffer(ggml_backend_buff
 
 size_t ggml_backend_vk_buffer_type_get_alignment(ggml_backend_buffer_type_t buft) {
     ggml_backend_vk_buffer_type_context * ctx = (ggml_backend_vk_buffer_type_context *) buft->context;
-    // Tensors start on a 128-byte boundary at least. With the device minimum (16 bytes on NVIDIA), a
-    // large tensor can start in the middle of a 32-byte memory sector, and a mat-mul that reads it as
-    // its activations was up to 15% slower.
+    // Mat-muls were up to 15% slower when their activations started in the middle of a 32-byte sector.
     return std::max<size_t>(128, ctx->device->properties.limits.minStorageBufferOffsetAlignment);
 }
 
@@ -16467,7 +16455,6 @@ bool ggml_vk_can_fuse_topk_moe(ggml_backend_vk_context * ctx, const struct ggml_
     return true;
 }
 
-// The MoE routing fusions that start with the router's activation (sigmoid, softplus).
 bool ggml_vk_can_fuse_topk_moe_sigmoid_norm_bias(ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph, int i) {
     return ggml_can_fuse_subgraph(cgraph, i, ggml_vk_topk_moe_norm_pattern(cgraph, i, TOPK_MOE_SIGMOID_NORM_BIAS), { i + 4, i + 10 }) &&
            ggml_check_edges(cgraph, i, topk_moe_sigmoid_norm_bias_edges) &&
@@ -17219,7 +17206,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
 
         // Check whether fusion would overwrite src operands while they're still in use.
         // If so, disable fusion.
-        // (a generated epilogue checked its overlaps when it was found: ggml_vk_epilogue_overlaps_ok)
+        // A generated epilogue checked its overlaps when it was found.
         if (ctx->num_additional_fused_ops && !ctx->epilogue) {
             // There are up to two output nodes - topk_moe has two.
             uint32_t bits = ctx->fused_ops_write_mask & ~(1 << ctx->num_additional_fused_ops);
@@ -17796,7 +17783,7 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
             first_unused++;
         }
     }
-    // Replace the graph with the new order (each node exactly once).
+    // Replace the graph with the new order.
     GGML_ASSERT((int) new_order.size() == graph->n_nodes);
     for (int i = 0; i < graph->n_nodes; ++i) {
         graph->nodes[i] = new_order[i];

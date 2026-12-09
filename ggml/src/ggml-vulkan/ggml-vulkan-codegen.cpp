@@ -1464,9 +1464,8 @@ void ggml_vk_codegen_dispatch_args(const ggml_backend_vk_context * ctx,
 
 // Rules for generated epilogues that graph_optimize and graph_compute share.
 
-// If node i can be an anchor (its shader has the store hook), returns the size of its push
-// constants and the number of bindings its shader uses; otherwise a size of 0. In planning mode
-// (graph_optimize), a mat-mul counts whenever it could be a mat-vec, see below.
+// If node i can be an anchor (its shader has the store hook), returns its push constant size and
+// binding count, else a size of 0.
 struct vk_epilogue_anchor_info {
     size_t   push_constant_size;
     uint32_t bindings;
@@ -1474,12 +1473,9 @@ struct vk_epilogue_anchor_info {
 static vk_epilogue_anchor_info ggml_vk_epilogue_anchor(ggml_backend_vk_context * ctx, const ggml_cgraph * cgraph, int i, bool plan = false) {
     const ggml_tensor * node = cgraph->nodes[i];
     const bool f32 = node->src[0] && node->src[0]->type == GGML_TYPE_F32;
-    // A weight scale that the mat-vec doesn't apply itself is applied by a later dispatch, after
-    // the epilogue would already have used the unscaled result.
+    // A weight scale that the mat-vec doesn't fold is applied after the epilogue, which is too late.
     auto const scale_folded = [](const ggml_tensor * scale) { return !scale || ggml_vk_mat_vec_folds_weight_scale(scale); };
-    // In planning mode, a mat-mul is an anchor if the mat-vec supports the type of its src0. Which
-    // path it takes and whether it folds the weight scale depend on the shapes and layouts of the
-    // inputs, so graph_compute checks those.
+    // When planning, only src0's type is checked, because the mat-vec path depends on the shapes.
     auto const mat_vec_type = [](const ggml_tensor * w) {
         return w->type == GGML_TYPE_F32 || w->type == GGML_TYPE_F16 || w->type == GGML_TYPE_BF16 ||
                w->type == GGML_TYPE_F8_E4M3 || ggml_is_quantized(w->type);
@@ -1524,12 +1520,9 @@ static const ggml_tensor * ggml_vk_data_source(const ggml_tensor * t) {
     return t;
 }
 
-// The length of the row the anchor's workgroup owns, which a rope row step needs, or 0. RMS_NORM
-// runs one workgroup per row, and the row must fit in shared memory next to the reduction buffer
-// (up to 512 floats). A single row directly after the node that computes it is an exception: it
-// may use rms_norm_partials, which splits the row over several workgroups.
-// In planning mode, every RMS_NORM allows a row step (any size but 0 does), because the length and
-// the number of its rows can depend on the batch.
+// The row length a row step (e.g. rope) may use, or 0. Only RMS_NORM keeps a row in one workgroup,
+// and the row must fit in shared memory. A single row right after its producer may instead use
+// rms_norm_partials, which splits it. When planning, every RMS_NORM allows a row step.
 static int64_t ggml_vk_epilogue_row_size(const vk_device & device, const ggml_cgraph * cgraph, int i, bool plan = false) {
     const ggml_tensor * node = cgraph->nodes[i];
     if (plan) {
@@ -1541,10 +1534,8 @@ static int64_t ggml_vk_epilogue_row_size(const vk_device & device, const ggml_cg
            shared <= device->properties.limits.maxComputeSharedMemorySize ? node->ne[0] : 0;
 }
 
-// Some hand-written fusions start with an op that an epilogue could also take, e.g. the MoE routing
-// after the router's sigmoid. Epilogues leave those nodes alone. In planning mode, only the nodes and
-// edges of those fusions are checked, because their other checks (e.g. that the logits are
-// contiguous) can depend on the batch.
+// Epilogues leave alone the nodes that start some hand-written fusions, e.g. the MoE routing after
+// the router's sigmoid. When planning, only those fusions' nodes and edges are checked.
 static bool ggml_vk_epilogue_node_ok(ggml_backend_vk_context * ctx, const ggml_cgraph * cgraph, int i, bool plan = false) {
     // On Intel Arc, a generated ADD_ID can hurt load scheduling in the MoE mat-vec loop.
     if (cgraph->nodes[i]->op == GGML_OP_ADD_ID && ctx->device->vendor_id == VK_VENDOR_ID_INTEL) {
@@ -1563,10 +1554,7 @@ static bool ggml_vk_epilogue_node_ok(ggml_backend_vk_context * ctx, const ggml_c
            !ggml_vk_can_fuse_hc_post_gate(cgraph, i);
 }
 
-// The epilogue limits that depend on the anchor and the device: how many tensors fit in the push
-// constants and in the bindings, and the row a row step may use. graph_optimize and graph_compute
-// add their own readiness rule and node range. In planning mode, only the limits that don't depend on
-// the batch apply (see vk_epilogue_rules::plan).
+// The limits that depend on the anchor and the device. The callers add the readiness rule and node range.
 static vk_epilogue_rules ggml_vk_epilogue_limits(ggml_backend_vk_context * ctx, const ggml_cgraph * cgraph, int anchor_idx,
                                                  const vk_epilogue_anchor_info & anchor, bool plan = false) {
     vk_epilogue_rules rules;
@@ -1578,15 +1566,11 @@ static vk_epilogue_rules ggml_vk_epilogue_limits(ggml_backend_vk_context * ctx, 
     return rules;
 }
 
-// Checks the epilogue's outputs against the memory the dispatch reads, as allocated. The allocator
-// may put an output in the same memory as an input (for in-place ops). That is only safe if each
-// element is read before it is overwritten, by the same thread: the input and output must have the
-// same shape and layout, the output must be stored element by element (not by SET_ROWS, CONCAT or
-// through a view), and the input must be read element by element before the store. The anchor and
-// the trunk read before any store, and a branch reads its own operands before its store, but the
-// branches don't run in graph order, so a sibling branch's read may come after the store. Outputs
-// must not overlap each other at all. Returns false if an overlap is unsafe, and sets ep.aliased if
-// there is a safe one.
+// Checks the epilogue's outputs against the memory the dispatch reads, as allocated. An output may
+// share memory with an input (in-place ops) only if each element is read before it is overwritten,
+// by the same thread: same shape and layout, stored element by element (not by SET_ROWS, CONCAT or
+// a view), and read before the store. Branches don't run in graph order, so a sibling branch's read
+// may come after the store. Outputs must not overlap each other. Sets ep.aliased for a safe overlap.
 static bool ggml_vk_epilogue_overlaps_ok(const ggml_tensor * anchor, vk_epilogue & ep) {
     auto anchor_reads_elementwise = [&](int s) {
         switch (anchor->op) {
@@ -1647,10 +1631,9 @@ static bool ggml_vk_find_epilogue(ggml_backend_vk_context * ctx, const ggml_cgra
         return false;
     }
 
-    // If the epilogue reads an operand written since the last barrier, the anchor needs a barrier
-    // first. When the operand comes from an expensive dispatch (e.g. the mat-vecs before a GLU),
-    // that barrier costs more than the fusion saves, because without it the anchor would run at the
-    // same time as that dispatch. If the anchor needs a barrier anyway, there is no extra cost.
+    // Reading an operand that an expensive dispatch wrote since the last barrier (e.g. the mat-vecs
+    // before a GLU) costs more than the fusion saves, because the anchor can't run next to that
+    // dispatch. That's fine if the anchor needs a barrier anyway.
     auto anchor_syncs = [&]() {
         bool syncs = ggml_vk_overlaps_unsynced(node, ctx->unsynced_nodes_read) ||
                      ggml_vk_overlaps_unsynced(node, ctx->unsynced_nodes_written);
@@ -1677,9 +1660,8 @@ static bool ggml_vk_find_epilogue(ggml_backend_vk_context * ctx, const ggml_cgra
     rules.node_ok  = [&](int i) { return ggml_vk_epilogue_node_ok(ctx, cgraph, i); };
     rules.max_node = node_idx + VK_EPILOGUE_MAX_NODES;
 
-    // The fused nodes must be consecutive, apart from views, which compute nothing. graph_optimize
-    // arranges that. But if a node is in the way (a gap), search again for an epilogue that ends
-    // before it, which may have a gap of its own.
+    // The fused nodes must be consecutive, apart from views. If another node is in the way, search
+    // again for an epilogue that ends before it.
     auto first_gap = [&](const std::vector<int> & fused) {
         for (int i = node_idx + 1; i <= fused.back(); ++i) {
             const ggml_tensor * n = cgraph->nodes[i];
@@ -1711,8 +1693,7 @@ bool ggml_vk_fuse_epilogue(ggml_backend_vk_context * ctx, const ggml_cgraph * cg
     if (!ggml_vk_codegen_enabled(ctx->device)) {
         return false;
     }
-    // A graph keeps its uid when it is computed again (e.g. for every token), so the epilogue found
-    // the first time is reused. A graph with a different structure or different op params gets a new uid.
+    // The epilogue found for a graph is reused while the graph keeps its uid (e.g. for every token).
     vk_epilogue & ep = (*ctx->graph_epilogues)[node_idx];
     if (cgraph->uid == 0 || ep.graph_uid != cgraph->uid) {
         if (!ggml_vk_find_epilogue(ctx, cgraph, node_idx, ep)) {

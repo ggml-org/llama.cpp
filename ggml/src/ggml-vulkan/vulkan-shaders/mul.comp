@@ -3,8 +3,7 @@
 #include "types.glsl"
 #include "generic_binary_head.glsl"
 
-// The default store for store_hook.glsl. main() sets d_element, the element's offset in data_d,
-// from the indices it has computed anyway. Computing them again here made the shader slower.
+// main() sets d_element to the element's offset in data_d, because recomputing it here was slower.
 uint d_element;
 #define STORE_DEFAULT(idx, value) data_d[d_element] = FLOAT_TO_D(value)
 #include "store_hook.glsl"
