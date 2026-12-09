@@ -10,7 +10,6 @@ ggml_add_backend_library(${TARGET_NAME}
                          ops.h
                          repack.cpp
                          unpack.cpp
-                         ops/nop.cpp
                          ops/unary_ext.cpp
                          ops/get_rows.cpp
                          ops/set_rows.cpp
@@ -56,7 +55,6 @@ ggml_add_backend_library(${TARGET_NAME}
                          ops/mul_mat_id.cpp
                          ops/scale.cpp
                          ops/cpy.cpp
-                         ops/dup.cpp
                          ops/set.cpp
                          ops/diag.cpp
                          ops/soft_max.cpp

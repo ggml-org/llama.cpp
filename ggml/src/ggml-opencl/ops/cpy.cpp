@@ -190,3 +190,8 @@ void ggml_cl_cpy(ggml_backend_t backend, const ggml_tensor * src0, const ggml_te
         backend_ctx->enqueue_ndrange_kernel(kernel, 3, global_work_size, local_work_size, src1);
     }
 }
+
+void ggml_cl_dup(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+    ggml_cl_cpy(backend, src0, dst, nullptr);
+    GGML_UNUSED(src1);
+}
