@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { DIALOG_DIVIDER_CLASS } from '@ggml-org/llama-ui/constants';
+	import { DIVIDER_CLASS } from '@ggml-org/llama-ui/constants';
 	import { Button } from '@ggml-org/llama-ui/ui/button';
 	import * as Dialog from '@ggml-org/llama-ui/ui/dialog';
 	import { Braces, Loader2, Plus, X } from '@lucide/svelte';
@@ -262,7 +262,7 @@
 		class="max-h-[80vh] md:max-w-4xl! w-full! overflow-hidden p-0"
 		onOpenAutoFocus={(event) => deviceStore.isMobile && event.preventDefault()}
 	>
-		<Dialog.Header class="border-b {DIALOG_DIVIDER_CLASS} px-4 py-3" showCloseButton={false}>
+		<Dialog.Header class="border-b {DIVIDER_CLASS} px-4 py-3" showCloseButton={false}>
 			<Dialog.Title class="flex items-center gap-2">
 				<span>MCP Resources</span>
 
@@ -286,7 +286,7 @@
 		</Dialog.Header>
 
 		<div class="flex h-125 min-w-0">
-			<div class="w-72 shrink-0 overflow-y-auto border-r {DIALOG_DIVIDER_CLASS} p-4">
+			<div class="w-72 shrink-0 overflow-y-auto border-r {DIVIDER_CLASS} p-4">
 				<McpResourcesBrowser
 					expandToUri={preSelectedUri}
 					onSelect={handleResourceSelect}
@@ -377,7 +377,7 @@
 			</div>
 		</div>
 
-		<Dialog.Footer class="border-t {DIALOG_DIVIDER_CLASS} px-6 py-4">
+		<Dialog.Footer class="border-t {DIVIDER_CLASS} px-6 py-4">
 			<Button onclick={() => handleOpenChange(false)} variant="outline">Cancel</Button>
 
 			{#if hasTemplateResult}

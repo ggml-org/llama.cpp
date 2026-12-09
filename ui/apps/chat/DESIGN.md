@@ -94,6 +94,7 @@ colors:
   line-control: '{colors.neutral-300}'
   line-focus: '{colors.neutral-400}'
   line-danger: '{colors.fill-danger}'
+  line-divider: '{colors.edge-raised}'
   fill-success: '{colors.green-550}'
   fill-warning: '{colors.amber-400}'
   fill-danger: '{colors.red-550}'
@@ -147,6 +148,7 @@ colors:
   line-control-dark: '{colors.white-a12}'
   line-focus-dark: '{colors.neutral-500}'
   line-danger-dark: '{colors.fill-danger-dark}'
+  line-divider-dark: '{colors.edge-raised-dark}'
   fill-success-dark: '{colors.green-450}'
   fill-warning-dark: '{colors.amber-250}'
   fill-danger-dark: '{colors.red-450}'
@@ -1137,9 +1139,13 @@ screens. Status lamps, avatars and the round icon buttons in the chat form are f
   `bar` header (`Dialog.Header variant="bar"`): the title, any actions for the whole dialog
   and the close in one 44px row over a line, and a `Dialog.Body` under it that scrolls on its
   own while the bar stays put. The bar's title is `text-label` at medium weight. Lines inside
-  a dialog, under its bar or beside its sidebar, take the dialog's own edge colour
-  (`edge-raised`, `DIALOG_DIVIDER_CLASS`), not `line-default`, so they read as part of the
-  frame. Dialog and alert titles are words alone, with no icon beside them.
+  a dialog, under its bar or beside its sidebar, are dividers (see Dividers). Dialog and
+  alert titles are words alone, with no icon beside them.
+- **Dividers:** every line that separates content, under a header or over a footer, beside a
+  sidebar, between list or table rows and between menu items, takes `line-divider`, the edge
+  of a raised surface (`edge-raised`), not `line-default`, so it reads as part of the frame:
+  `border-divider` (`DIVIDER_CLASS`), `divide-divider` or `bg-divider` for a 1px rule, and
+  `Separator` draws it too. Outlines of controls, fields and cards keep their own lines.
 - **Dialogs on phones:** below `md` every dialog is full screen, whatever size it takes on a
   desktop. The shared `Dialog.Content` does this, so a dialog sets only its desktop size and
   never its own phone size. Its top and bottom borders take the height of the status bar and

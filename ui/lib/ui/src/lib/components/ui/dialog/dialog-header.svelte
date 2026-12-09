@@ -5,7 +5,7 @@
 <script lang="ts">
 	import XIcon from '@lucide/svelte/icons/x';
 	import { cn, type WithElementRef } from '../utils';
-	import { DIALOG_DIVIDER_CLASS, PANEL_CLOSE_MOBILE_CLASS } from '../../../constants';
+	import { DIVIDER_CLASS, PANEL_CLOSE_MOBILE_CLASS } from '../../../constants';
 	import { Dialog as DialogPrimitive } from 'bits-ui';
 	import type { HTMLAttributes } from 'svelte/elements';
 
@@ -39,7 +39,7 @@
 			? [
 					'flex shrink-0 flex-row items-center gap-2 border-b px-4 py-3 text-left',
 					'[&_[data-slot=dialog-title]]:text-label [&_[data-slot=dialog-title]]:leading-5 [&_[data-slot=dialog-title]]:font-medium',
-					DIALOG_DIVIDER_CLASS
+					DIVIDER_CLASS
 				]
 			: 'flex flex-col gap-2 text-center sm:text-left sticky top-0 z-50 bg-background md:bg-transparent',
 		className
