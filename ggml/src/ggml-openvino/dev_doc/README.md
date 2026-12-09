@@ -275,6 +275,7 @@ Five variables control how the backend binds the attention KV cache. Their value
 - The default depends on the OpenVINO version. The GPU plugin updates the 4-D cache in place from OpenVINO 2026.5 ([openvino#37569](https://github.com/openvinotoolkit/openvino/pull/37569)). Older versions run this layout much slower.
 - The current eligibility covers one physical stream, including unified KV. It also needs a dynamic, stateless graph that is not split (`GgmlOvDecoder::is_kvcache_4d()`).
 - `-fa off` (transposed V cache) and soft-capped attention (Gemma 2) keep the full-cache layout.
+- A KV cache read by several layers (Gemma 4 KV sharing) keeps the full-cache layout. The GPU plugin does not read it in place in the 4-D layout, and runs the attention of those layers on its reference SDPA, which is much slower.
 - Explicit split multi-slot KV keeps the full-cache path and can be much slower, even with only one active slot. Unified KV (`--kv-unified`) enables the in-place attention update for multi-slot GPU serving.
 - It does not change recurrent cache handling.
 

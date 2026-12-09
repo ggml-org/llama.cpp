@@ -130,7 +130,9 @@ Without replay (`n_rs_seq=0`), a GPU graph runs each `GGML_OP_GATED_DELTA_NET` w
 - The op keeps the table in FP32: f16 conversion is disabled on the node and the table input is precision-sensitive. A converted copy would receive the update instead of the cache.
 - The convolution state keeps the standard-op path: `PagedCausalConv1D` stores `K` columns per channel, the GGML cell `K - 1`.
 
-It needs a GPU plugin with `PagedGatedDeltaNet` (queried once). `GGML_OPENVINO_DISABLE_PAGED_GDN=1` turns it off.## Stable multi-slot draft sampling
+It needs a GPU plugin with `PagedGatedDeltaNet` (queried once). `GGML_OPENVINO_DISABLE_PAGED_GDN=1` turns it off.
+
+## Stable multi-slot draft sampling
 
 The MTP draft graph keeps the same node names and candidate-output ports for every subset of active slots, so one compiled draft model serves all subsets.
 
