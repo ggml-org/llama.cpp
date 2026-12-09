@@ -394,7 +394,6 @@ class MetricsTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'Invalid Occupancy value'):
             metrics.parse_remarks(self.pr)
 
-
     def test_scratch_size_changes_are_non_blocking(self):
         write_records(self.base, 'a.opt.yaml', {'new_scratch': {'ScratchSize': 0},
                                                 'more': {'ScratchSize': 64},
