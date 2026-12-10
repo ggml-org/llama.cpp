@@ -1269,6 +1269,27 @@ std::optional<ExtraQuantType> ggml_openvino_get_requant_type(const ggml_tensor *
             return std::nullopt;
         }
         return ExtraQuantType::Q8_0_C;
+    case GGML_TYPE_Q3_K:
+        if (sym128_all) {
+            return ExtraQuantType::Q4_0_128;
+        }
+        if (asym64_all) {
+            return tensor->ne[0] % 64 == 0 ? ExtraQuantType::Q4_1_64 : ExtraQuantType::Q8_0_C;
+        }
+        return std::nullopt;
+    case GGML_TYPE_IQ3_XXS:
+    case GGML_TYPE_IQ3_S:
+    case GGML_TYPE_IQ4_XS:
+    case GGML_TYPE_IQ4_NL:
+        if (sym128_all) {
+            return ExtraQuantType::Q4_0_128;
+        }
+        // With the lookup-table graph, the CPU and GPU plugins unpack these weights to f32: much more memory, slow
+        // on CPU. Q4_1_64 stays compressed. Use GGML_OPENVINO_REQUANT_KQUANT=native to keep the lookup tables.
+        if (!is_opt("native")) {
+            return tensor->ne[0] % 64 == 0 ? ExtraQuantType::Q4_1_64 : ExtraQuantType::Q8_0_C;
+        }
+        return std::nullopt;
     default:
         return std::nullopt;
     }
@@ -1448,6 +1469,21 @@ ggml_openvino_extracted_layout ggml_openvino_get_extracted_layout(const ggml_ten
 
     case GGML_TYPE_Q6_K:
         layout.weights_per_block = 16;
+        layout.is_symmetric = true;
+        break;
+
+    case GGML_TYPE_Q3_K:
+        // i4 weights in [-4, 3], one scale per 16
+        layout.is_u4 = true;
+        layout.weights_per_block = 16;
+        layout.is_symmetric = true;
+        break;
+
+    case GGML_TYPE_IQ4_NL:
+    case GGML_TYPE_IQ4_XS:
+    case GGML_TYPE_IQ3_XXS:
+    case GGML_TYPE_IQ3_S:
+        // i8 weights from the lookup tables, one scale per 32
         layout.is_symmetric = true;
         break;
 
