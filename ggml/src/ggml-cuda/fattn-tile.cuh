@@ -557,8 +557,8 @@ static __device__ __forceinline__ void flash_attn_tile_iter(
             }
         }
 
-        KQ_max_new[jc0] = warp_reduce_max<warp_size>(KQ_max_new[jc0]);
     }
+    warp_reduce_max<warp_size>(KQ_max_new);
 
     if constexpr (np == 1) {
         __syncthreads();
