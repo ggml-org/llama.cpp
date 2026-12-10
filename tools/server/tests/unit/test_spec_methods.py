@@ -150,7 +150,9 @@ def make_server(case: SpecCase, cache_type: str | None) -> ServerProcess:
     if dfly2:
         server.n_gpu_layer = server.spec_draft_n_gpu_layer = 0
         server.n_ctx = 3072
-        server.n_batch = server.n_ubatch = 64
+        server.n_batch = 64
+        # Q8_0 target logits can change with the verification batch shape.
+        server.n_ubatch = 1 if cache_type == "q8_0" else 64
     return server
 
 
