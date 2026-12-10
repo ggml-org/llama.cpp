@@ -1,0 +1,286 @@
+From 856c69358a92ec7d294fe7b3b0f8c3bdf82f0e83 Mon Sep 17 00:00:00 2001
+From: alexmihalyk23 <alexmihalyk23@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 03:09:08 +0000
+Subject: [PATCH] e2k: v2 build patches for upstream b13124 (x86 SIMD path, lcc
+ CTAD workarounds, q4_K H-patch)
+
+---
+ ggml/cmake/common.cmake             |   3 +
+ ggml/cmake/common.cmake.bak         | 128 ++++++++++++++++++++++++++++
+ ggml/src/ggml-cpu/arch-fallback.h   |   2 +-
+ ggml/src/ggml-cpu/arch/x86/quants.c |  38 +++++++++
+ src/llama-moe-cache.cpp             |  10 ++-
+ tools/mtmd/mtmd-subcontext.cpp      |   4 +-
+ 6 files changed, 179 insertions(+), 6 deletions(-)
+ create mode 100644 ggml/cmake/common.cmake.bak
+
+diff --git a/ggml/cmake/common.cmake b/ggml/cmake/common.cmake
+index 39c1fbb48..274715222 100644
+--- a/ggml/cmake/common.cmake
++++ b/ggml/cmake/common.cmake
+@@ -43,6 +43,9 @@ function(ggml_get_system_arch)
+             (NOT CMAKE_OSX_ARCHITECTURES AND NOT CMAKE_GENERATOR_PLATFORM_LWR AND
+             CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|i686|AMD64|amd64)$"))
+         set(GGML_SYSTEM_ARCH "x86" PARENT_SCOPE)
++    elseif (${CMAKE_SYSTEM_PROCESSOR} MATCHES "e2k")
++        # lcc translates x86 SSE2/AVX2 intrinsics to native e2k-v6 vector ops
++        set(GGML_SYSTEM_ARCH "x86" PARENT_SCOPE)
+     elseif (${CMAKE_SYSTEM_PROCESSOR} MATCHES "ppc|power")
+         set(GGML_SYSTEM_ARCH "PowerPC" PARENT_SCOPE)
+     elseif (${CMAKE_SYSTEM_PROCESSOR} MATCHES "loongarch64")
+diff --git a/ggml/cmake/common.cmake.bak b/ggml/cmake/common.cmake.bak
+new file mode 100644
+index 000000000..42b65a580
+--- /dev/null
++++ b/ggml/cmake/common.cmake.bak
+@@ -0,0 +1,128 @@
++function(ggml_get_flags CCID CCVER)
++    set(C_FLAGS "")
++    set(CXX_FLAGS "")
++
++    if (CCID MATCHES "Clang" OR CCID MATCHES "IntelLLVM")
++        set(C_FLAGS   -Wunreachable-code-break -Wunreachable-code-return)
++        set(CXX_FLAGS -Wunreachable-code-break -Wunreachable-code-return -Wmissing-prototypes -Wextra-semi)
++
++        if (CCID STREQUAL "IntelLLVM")
++            # for Intel DPC++ and LLVM SYCL, using debug does not disable optimization
++            list(APPEND C_FLAGS    -Rno-debug-disables-optimization)
++            list(APPEND CXX_FLAGS  -Rno-debug-disables-optimization)
++        endif()
++
++        if (
++            (CCID STREQUAL "Clang"      AND CCVER VERSION_GREATER_EQUAL 3.8.0) OR
++            (CCID STREQUAL "AppleClang" AND CCVER VERSION_GREATER_EQUAL 7.3.0)
++        )
++            list(APPEND C_FLAGS -Wdouble-promotion)
++        endif()
++    elseif (CCID STREQUAL "GNU")
++        set(C_FLAGS   -Wdouble-promotion)
++        set(CXX_FLAGS -Wno-array-bounds)
++
++        if (CCVER VERSION_GREATER_EQUAL 8.1.0)
++            list(APPEND CXX_FLAGS -Wextra-semi)
++        endif()
++    endif()
++
++    set(GF_C_FLAGS   ${C_FLAGS}   PARENT_SCOPE)
++    set(GF_CXX_FLAGS ${CXX_FLAGS} PARENT_SCOPE)
++endfunction()
++
++function(ggml_get_system_arch)
++    if (CMAKE_OSX_ARCHITECTURES      STREQUAL "arm64" OR
++        CMAKE_GENERATOR_PLATFORM_LWR STREQUAL "arm64" OR
++        (CMAKE_GENERATOR_PLATFORM_LWR STREQUAL "arm64ec" AND MSVC AND NOT CMAKE_C_COMPILER_ID STREQUAL "Clang") OR
++        (NOT CMAKE_OSX_ARCHITECTURES AND NOT CMAKE_GENERATOR_PLATFORM_LWR AND
++            CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm.*|ARM64)$"))
++        set(GGML_SYSTEM_ARCH "ARM" PARENT_SCOPE)
++    elseif (CMAKE_OSX_ARCHITECTURES STREQUAL "x86_64" OR
++            CMAKE_GENERATOR_PLATFORM_LWR MATCHES "^(x86_64|i686|amd64|x64|win32)$" OR
++            (NOT CMAKE_OSX_ARCHITECTURES AND NOT CMAKE_GENERATOR_PLATFORM_LWR AND
++            CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|i686|AMD64|amd64)$"))
++        set(GGML_SYSTEM_ARCH "x86" PARENT_SCOPE)
++    elseif (${CMAKE_SYSTEM_PROCESSOR} MATCHES "ppc|power")
++        set(GGML_SYSTEM_ARCH "PowerPC" PARENT_SCOPE)
++    elseif (${CMAKE_SYSTEM_PROCESSOR} MATCHES "loongarch64")
++        set(GGML_SYSTEM_ARCH "loongarch64"  PARENT_SCOPE)
++    elseif (${CMAKE_SYSTEM_PROCESSOR} MATCHES "riscv64")
++        set(GGML_SYSTEM_ARCH "riscv64" PARENT_SCOPE)
++    elseif (${CMAKE_SYSTEM_PROCESSOR} MATCHES "s390x")
++        set(GGML_SYSTEM_ARCH "s390x" PARENT_SCOPE)
++    else()
++        set(GGML_SYSTEM_ARCH "UNKNOWN" PARENT_SCOPE)
++    endif()
++endfunction()
++
++# Determines which FlashAttention vector kernel template instances to compile, returns them in OUT_SRCS.
++function(ggml_cuda_fattn_vec_instances DIR OUT_SRCS)
++    set(FA_TYPES q4_0 q4_1 q5_0 q5_1 q8_0 bf16 f16)
++
++    string(TOLOWER "${GGML_CUDA_FA_QUANTS}" FA_QUANTS)
++    string(STRIP   "${FA_QUANTS}" FA_QUANTS)
++    if (GGML_CUDA_FA_ALL_QUANTS)
++        message(WARNING "GGML_CUDA_FA_ALL_QUANTS is deprecated, use GGML_CUDA_FA_QUANTS=all instead")
++        set(FA_QUANTS all)
++    endif()
++    if (NOT FA_QUANTS)
++        message(FATAL_ERROR "GGML_CUDA_FA_QUANTS must not be empty")
++    endif()
++
++    if (FA_QUANTS STREQUAL "all")
++        set(FA_COMBINATIONS "")
++        foreach (TYPE_V IN LISTS FA_TYPES)
++            foreach (TYPE_K IN LISTS FA_TYPES)
++                list(APPEND FA_COMBINATIONS ${TYPE_K}-${TYPE_V})
++            endforeach()
++        endforeach()
++    else()
++        set(FA_COMBINATIONS f16-f16)
++
++        string(REPLACE "," ";" FA_SELECTED "${FA_QUANTS}")
++        foreach (COMBINATION IN LISTS FA_SELECTED)
++            string(STRIP   "${COMBINATION}" COMBINATION)
++            if (NOT COMBINATION MATCHES "^([a-z0-9_]+)-([a-z0-9_]+)$")
++                message(FATAL_ERROR "GGML_CUDA_FA_QUANTS: \"${COMBINATION}\" is not \"all\" or a <type_K>-<type_V> combination")
++            endif()
++            set(TYPE_K ${CMAKE_MATCH_1})
++            set(TYPE_V ${CMAKE_MATCH_2})
++            foreach (TYPE ${TYPE_K} ${TYPE_V})
++                if (NOT TYPE IN_LIST FA_TYPES)
++                    message(FATAL_ERROR
++                        "GGML_CUDA_FA_QUANTS: unknown type \"${TYPE}\" in \"${COMBINATION}\", must be one of: ${FA_TYPES}")
++                endif()
++            endforeach()
++            list(APPEND FA_COMBINATIONS ${TYPE_K}-${TYPE_V})
++        endforeach()
++    endif()
++    list(REMOVE_DUPLICATES FA_COMBINATIONS)
++
++    string(REPLACE ";" "," FA_QUANTS_DEFINE "${FA_QUANTS}")
++    add_compile_definitions(GGML_CUDA_FA_QUANTS="${FA_QUANTS_DEFINE}")
++    foreach (TYPE_V IN LISTS FA_TYPES)
++        foreach (TYPE_K IN LISTS FA_TYPES)
++            if ("${TYPE_K}-${TYPE_V}" IN_LIST FA_COMBINATIONS)
++                set(COMPILED 1)
++            else()
++                set(COMPILED 0)
++            endif()
++            string(TOUPPER "GGML_CUDA_FA_${TYPE_K}_${TYPE_V}" COMBINATION_DEF)
++            add_compile_definitions(${COMBINATION_DEF}=${COMPILED})
++        endforeach()
++    endforeach()
++
++    message(STATUS "FlashAttention K-V type combinations: ${FA_COMBINATIONS}")
++
++    set(SRCS "")
++    foreach (COMBINATION IN LISTS FA_COMBINATIONS)
++        set(SRC "${DIR}/template-instances/fattn-vec-instance-${COMBINATION}.cu")
++        if (NOT EXISTS "${SRC}")
++            message(FATAL_ERROR "FlashAttention template instance \"${SRC}\" does not exist")
++        endif()
++        list(APPEND SRCS "${SRC}")
++    endforeach()
++
++    set(${OUT_SRCS} ${SRCS} PARENT_SCOPE)
++endfunction()
+diff --git a/ggml/src/ggml-cpu/arch-fallback.h b/ggml/src/ggml-cpu/arch-fallback.h
+index a503b85d9..e6a75f0eb 100644
+--- a/ggml/src/ggml-cpu/arch-fallback.h
++++ b/ggml/src/ggml-cpu/arch-fallback.h
+@@ -88,7 +88,7 @@
+ #define ggml_gemm_iq4_nl_8x8_q8_0_generic ggml_gemm_iq4_nl_8x8_q8_0
+ #define ggml_gemm_mxfp4_8x8_q8_0_generic ggml_gemm_mxfp4_8x8_q8_0
+ #define ggml_gemm_q2_K_8x8_q8_K_generic ggml_gemm_q2_K_8x8_q8_K
+-#elif defined(__x86_64__) || defined(__i386__) || defined(_M_IX86) || defined(_M_X64)
++#elif defined(__x86_64__) || defined(__i386__) || defined(_M_IX86) || defined(_M_X64) || defined(__e2k__) /* lcc x86 intrinsics */
+ // repack.cpp
+ #define ggml_quantize_mat_q8_0_4x4_generic ggml_quantize_mat_q8_0_4x4
+ #define ggml_quantize_mat_q8_K_4x4_generic ggml_quantize_mat_q8_K_4x4
+diff --git a/ggml/src/ggml-cpu/arch/x86/quants.c b/ggml/src/ggml-cpu/arch/x86/quants.c
+index 72a75191f..dec601de5 100644
+--- a/ggml/src/ggml-cpu/arch/x86/quants.c
++++ b/ggml/src/ggml-cpu/arch/x86/quants.c
+@@ -2187,6 +2187,19 @@ void ggml_vec_dot_q4_K_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const voi
+ 
+     const __m256i m4 = _mm256_set1_epi8(0xF);
+ 
++#if defined(__e2k__)
++    // e2k (lcc): keep the eight k4 shuffle vectors in vector registers for the
++    // whole kernel; lcc schedules the unrolled inner loop far better this way.
++    const __m256i e2k_sk0 = get_scale_shuffle_k4(0);
++    const __m256i e2k_sk1 = get_scale_shuffle_k4(1);
++    const __m256i e2k_sk2 = get_scale_shuffle_k4(2);
++    const __m256i e2k_sk3 = get_scale_shuffle_k4(3);
++    const __m256i e2k_sk4 = get_scale_shuffle_k4(4);
++    const __m256i e2k_sk5 = get_scale_shuffle_k4(5);
++    const __m256i e2k_sk6 = get_scale_shuffle_k4(6);
++    const __m256i e2k_sk7 = get_scale_shuffle_k4(7);
++#endif
++
+     __m256 acc = _mm256_setzero_ps();
+     __m128 acc_m = _mm_setzero_ps();
+ 
+@@ -2217,6 +2230,30 @@ void ggml_vec_dot_q4_K_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const voi
+ 
+         __m256i sumi = _mm256_setzero_si256();
+ 
++#if defined(__e2k__)
++        // Full unroll (QK_K/64 == 4): lets lcc interleave all eight
++        // shuffle/madd chains and keep sk0..sk7 register-resident.
++#define E2K_DOT_K4_STEP(SKL, SCH, QOFF, Q8OFF)                                  \
++        {                                                                       \
++            const __m256i q4bits = _mm256_loadu_si256((const __m256i*)(q4 + (QOFF)));   \
++            const __m256i q4l = _mm256_and_si256(q4bits, m4);                   \
++            const __m256i q4h = _mm256_and_si256(_mm256_srli_epi16(q4bits, 4), m4);     \
++            const __m256i q8l = _mm256_loadu_si256((const __m256i*)(q8 + (Q8OFF)));     \
++            __m256i p16l = _mm256_maddubs_epi16(q4l, q8l);                      \
++            p16l = _mm256_madd_epi16(_mm256_shuffle_epi8(scales, SKL), p16l);   \
++            const __m256i q8h = _mm256_loadu_si256((const __m256i*)(q8 + (Q8OFF) + 32));\
++            __m256i p16h = _mm256_maddubs_epi16(q4h, q8h);                      \
++            p16h = _mm256_madd_epi16(_mm256_shuffle_epi8(scales, SCH), p16h);   \
++            sumi = _mm256_add_epi32(sumi, _mm256_add_epi32(p16l, p16h));        \
++        }
++        E2K_DOT_K4_STEP(e2k_sk0, e2k_sk1,  0,   0)
++        E2K_DOT_K4_STEP(e2k_sk2, e2k_sk3, 32,  64)
++        E2K_DOT_K4_STEP(e2k_sk4, e2k_sk5, 64, 128)
++        E2K_DOT_K4_STEP(e2k_sk6, e2k_sk7, 96, 192)
++#undef E2K_DOT_K4_STEP
++        q4 += QK_K/2;
++        q8 += QK_K;
++#else
+         for (int j = 0; j < QK_K/64; ++j) {
+ 
+             const __m256i scale_l = _mm256_shuffle_epi8(scales, get_scale_shuffle_k4(2*j+0));
+@@ -2237,6 +2274,7 @@ void ggml_vec_dot_q4_K_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const voi
+ 
+             sumi = _mm256_add_epi32(sumi, sumj);
+         }
++#endif
+ 
+         __m256 vd = _mm256_set1_ps(d);
+         acc = _mm256_fmadd_ps(vd, _mm256_cvtepi32_ps(sumi), acc);
+diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
+index 93184e401..211cf113e 100644
+--- a/src/llama-moe-cache.cpp
++++ b/src/llama-moe-cache.cpp
+@@ -1359,9 +1359,13 @@ struct llama_moe_cache::impl {
+             g.dev.last_use = ggml_new_tensor_2d(ctx, GGML_TYPE_I64, n_expert, n_layer);
+             g.dev.clock    = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, n_layer + 2);
+             g.dev.decay    = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, moe_cache_lru::n_decay + moe_cache_lru::n_class);
+-            for (const auto & [t, name] : { std::pair { g.dev.map, "map" }, { g.dev.lru, "lru" }, { g.dev.crf, "crf" },
+-                    { g.dev.last_use, "last_use" }, { g.dev.clock, "clock" }, { g.dev.decay, "decay" } }) {
+-                ggml_format_name(t, "moe_cache.%zu.%s", ig, name);
++            {
++                const std::vector<std::pair<ggml_tensor *, const char *>> named = {
++                    { g.dev.map, "map" }, { g.dev.lru, "lru" }, { g.dev.crf, "crf" },
++                    { g.dev.last_use, "last_use" }, { g.dev.clock, "clock" }, { g.dev.decay, "decay" } };
++                for (const auto & tn : named) {
++                    ggml_format_name(tn.first, "moe_cache.%zu.%s", ig, tn.second);
++                }
+             }
+             if (!supports_in_graph(g)) {
+                 g.dev = {};
+diff --git a/tools/mtmd/mtmd-subcontext.cpp b/tools/mtmd/mtmd-subcontext.cpp
+index 42e6265fd..74c55ca72 100644
+--- a/tools/mtmd/mtmd-subcontext.cpp
++++ b/tools/mtmd/mtmd-subcontext.cpp
+@@ -319,7 +319,7 @@ void mtmd_subcontext::warmup_steps() {
+                 reserve_step(imgs, p);
+                 // greedy, then top-k + top-p over almost all and over all the vocab
+                 p.gen_process = MTMD_SUBCTX_GEN_PROCESS_GEN_CODE;
+-                for (auto [top_k, top_p] : {std::pair<int, float>{1, 1.0f}, {n_vocab - 1, 0.5f}, {0, 0.5f}}) {
++                for (const std::pair<int, float> tktp : {std::pair<int, float>{1, 1.0f}, std::pair<int, float>{(int)n_vocab - 1, 0.5f}, std::pair<int, float>{0, 0.5f}}) { const int top_k = tktp.first; const float top_p = tktp.second;
+                     p.top_k = top_k;
+                     p.top_p = top_p;
+                     reserve_step(imgs, p);
+@@ -352,7 +352,7 @@ void mtmd_subcontext::warmup_steps() {
+                 reserve_step(imgs, p);
+                 // greedy, then sampling with top-k over almost all and over all the vocab
+                 p.codes = nullptr;
+-                for (auto [top_k, temp] : {std::pair<int, float>{0, 0.0f}, {n_vocab - 1, 0.5f}, {0, 0.5f}}) {
++                for (const std::pair<int, float> tktp : {std::pair<int, float>{0, 0.0f}, std::pair<int, float>{(int)n_vocab - 1, 0.5f}, std::pair<int, float>{0, 0.5f}}) { const int top_k = tktp.first; const float temp = tktp.second;
+                     p.top_k = top_k;
+                     p.temp  = temp;
+                     reserve_step(imgs, p);
+-- 
+2.50.1
+

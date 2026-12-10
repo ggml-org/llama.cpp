@@ -216,6 +216,11 @@ lcc the newer tree needs two CTAD workarounds in `tools/mtmd`
 (`std::pair{...}` inside a range-for is not accepted; write the explicit
 `std::pair<...>`).
 
+The full out-of-tree diff used for the deployed b13124 build (x86 SIMD
+routing, q4_K H-patch, CTAD fixes) is preserved as
+`patches/e2k-v2-upstream-b13124.patch`; apply with `git am` and build
+per `patches/README.md`.
+
 MTP spec decode (native nextn draft, `--spec-type draft-mtp -md <mtp.gguf>`):
 tg128 cli dropped 3.5 -> 1.6 (nmax 4) / 1.1 (nmax 8) t/s on the hybrid MoE -
 drafting costs more than verification there; keep spec off.
