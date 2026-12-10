@@ -989,10 +989,13 @@ class TestQwen4ExpPleScale(unittest.TestCase):
     TABLE = "per_layer_token_embd.weight"
     SCALE = "per_layer_token_embd.scale"
 
-    def convert(self, ftype=gguf.LlamaFileType.GUESSED, scaled=True, quant_method="modelopt", **kwargs):
+    def convert(self, ftype=gguf.LlamaFileType.GUESSED, scaled=True, quant_method="modelopt", shard_scales=None, quant_config=None, **kwargs):
         # shard 1 first: the row order must follow the shard index
         tensors = {self.PREFIX + f"shard_{i}.weight": self.SHARDS[i].to(torch.float8_e4m3fn) for i in (1, 0)}
-        if scaled:
+        if shard_scales is not None:
+            for i, scale in enumerate(shard_scales):
+                tensors[self.PREFIX + f"shard_{i}.weight_scale"] = scale
+        elif scaled:
             tensors[self.PREFIX + "weight_scale"] = torch.tensor([0.25], dtype=torch.bfloat16)
         hparams = {
             "model_type": "qwen4exp",
@@ -1000,7 +1003,7 @@ class TestQwen4ExpPleScale(unittest.TestCase):
             "num_hidden_layers": 2,
             "mtp_num_hidden_layers": 1,
             "split_ngram_parts": 2,
-            "quantization_config": {"quant_method": quant_method},
+            "quantization_config": quant_config or {"quant_method": quant_method},
         }
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory)
@@ -1058,6 +1061,29 @@ class TestQwen4ExpPleScale(unittest.TestCase):
                 np.testing.assert_array_equal(data, values * 0.25)
                 with self.assertRaisesRegex(ValueError, "source weight scale is missing"):
                     self.convert(scaled=False, **kwargs)
+
+    def test_per_shard_channel_scales(self):
+        # compressed-tensors FP8 with one scale per shard row, no shared scale
+        scales = (torch.tensor([[0.5], [2.0]], dtype=torch.bfloat16), torch.tensor([[0.25], [4.0]], dtype=torch.bfloat16))
+        config = {"quant_method": "compressed-tensors", "format": "float-quantized",
+                  "config_groups": {"group_0": {"weights": {"type": "float", "num_bits": 8, "strategy": "channel"}}}}
+        result = self.convert(ftype=gguf.LlamaFileType.ALL_F32, shard_scales=scales, quant_config=config)
+        self.assertEqual(set(result), {self.TABLE})
+        dtype, data = result[self.TABLE]
+        self.assertEqual(dtype, gguf.GGMLQuantizationType.F32)
+        np.testing.assert_array_equal(data, (torch.cat(self.SHARDS) * torch.cat(scales).float()).numpy())
+
+    def test_unsupported_mixed_precision_groups(self):
+        # Intel AutoRound layout: MXFP8 n-gram shards (E8M0 scale per 32 values) and MXFP4 experts
+        scales = tuple(torch.full((2, 1), 127, dtype=torch.uint8) for _ in self.SHARDS)
+        config = {"quant_method": "compressed-tensors", "format": "mixed-precision", "config_groups": {
+            "group_0": {"format": "mxfp8-quantized", "weights": {"type": "float", "num_bits": 8, "strategy": "group", "group_size": 32}},
+            "group_1": {"format": "mxfp4-pack-quantized", "weights": {"type": "float", "num_bits": 4, "strategy": "group", "group_size": 32}},
+        }}
+        with self.assertRaisesRegex(ValueError, "unsupported block/group scale"):
+            self.convert(shard_scales=scales, quant_config=config)
+        with self.assertRaisesRegex(NotImplementedError, r"'mixed-precision' with config groups \['mxfp4-pack-quantized', 'mxfp8-quantized'\] is not supported yet"):
+            self.convert(ftype=gguf.LlamaFileType.MOSTLY_F16, shard_scales=scales, quant_config=config)
 
 
 if __name__ == "__main__":

@@ -603,7 +603,8 @@ class ModelBase:
                     ]
                     dequant_fp8(fp8_configs)
                 elif len(groups) > 1:
-                    raise NotImplementedError("Can't handle multiple config groups for compressed-tensors yet")
+                    group_formats = sorted({str(g.get("format", quant_format)) for g in groups.values() if isinstance(g, dict)})
+                    raise NotImplementedError(f"compressed-tensors format {quant_format!r} with config groups {group_formats} is not supported yet")
                 elif quant_format == "float-quantized" or quant_format == "int-quantized" or quant_format == "naive-quantized":
                     weight_config = tuple(groups.values())[0]["weights"]
                     block_size = weight_config.get("block_structure", None)

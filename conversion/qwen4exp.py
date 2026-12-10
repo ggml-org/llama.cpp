@@ -83,7 +83,9 @@ class Qwen4ExpTextModel(_Qwen35MRopeMixin, _LinearAttentionVReorderBase):
     def _has_fp8_source_scale(self, name: str) -> bool:
         if ".ngram_embedding.shard_" in name:
             prefix = name.split(".ngram_embedding.shard_")[0]
-            return prefix + ".ngram_embedding.weight_scale" in self.model_tensors or self._ple_scale is not None
+            if prefix + ".ngram_embedding.weight_scale" in self.model_tensors or self._ple_scale is not None:
+                return True
+        # compressed-tensors checkpoints can store one scale per shard
         return super()._has_fp8_source_scale(name)
 
     @classmethod
