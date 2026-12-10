@@ -595,14 +595,14 @@ static bool ggml_tiled_matmul_forced(void) {
 // entries' type switch
 
 #if !defined(__AVX512VNNI__) && !defined(__AVX2__) && !defined(__AVX__)
-static bool ggml_tiled_supported(const struct ggml_tensor * dst) {
+static bool ggml_tiled_supported(const ggml_tensor * dst) {
     UNUSED(dst);
     return false;
 }
 #else
-static bool ggml_tiled_supported(const struct ggml_tensor * dst) {
-    const struct ggml_tensor * src0 = dst->src[0];
-    const struct ggml_tensor * src1 = dst->src[1];
+static bool ggml_tiled_supported(const ggml_tensor * dst) {
+    const ggml_tensor * src0 = dst->src[0];
+    const ggml_tensor * src1 = dst->src[1];
 
     if (!ggml_tiled_matmul_enabled()) {
         return false;

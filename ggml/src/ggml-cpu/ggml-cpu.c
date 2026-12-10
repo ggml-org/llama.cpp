@@ -1212,11 +1212,9 @@ static void ggml_compute_forward_mul_mat_one_chunk(
 
     ggml_vec_dot_t const vec_dot      = type_traits_cpu[type].vec_dot;
     enum ggml_type const vec_dot_type = type_traits_cpu[type].vec_dot_type;
-    // stores a BF16 result, rounded once; an F32 result is stored by ggml_deinterleave_f32
+    // stores a BF16 result; an F32 result is stored by ggml_deinterleave_f32
     ggml_from_float_t const from_float_dst = type_traits_cpu[dst->type].from_float;
     GGML_ASSERT(dst->type == GGML_TYPE_F32 || num_rows_per_vec_dot == 1);
-    // the weight scale of a BF16 result is applied before rounding, an F32 result is scaled by ggml_compute_forward_mul_mat_scale
-    const struct ggml_tensor * scale = dst->type == GGML_TYPE_F32 ? NULL : dst->src[2];
 
     // broadcast factors
     const int64_t r2 = ne12 / ne02;
@@ -1274,7 +1272,7 @@ static void ggml_compute_forward_mul_mat_one_chunk(
                     (src1_cont || src1->type != vec_dot_type
                         ? (i11 + i12 * ne11 + i13 * ne12 * ne11) * row_size
                         : (i11 * nb11 + i12 * nb12 + i13 * nb13));
-                float * dst_col = (float*)((char*)dst->data + (i1 * nb1 + i2 * nb2 + i3 * nb3));
+                char * dst_col = (char *) dst->data + (i1 * nb1 + i2 * nb2 + i3 * nb3);
 
                 //for (int64_t ir0 = iir0; ir0 < iir0 + blck_0 && ir0 < ir0_end; ++ir0) {
                 //    vec_dot(ne00, &dst_col[ir0], src0_row + ir0*nb01, src1_col);
@@ -1286,17 +1284,10 @@ static void ggml_compute_forward_mul_mat_one_chunk(
 
                 const int64_t n = MIN(iir0 + blck_0_split, ir0_end_split) - iir0;
                 if (dst->type == GGML_TYPE_F32) {
-                    float * dst0 = dst_col + iir0;
+                    float * dst0 = (float *) dst_col + iir0;
                     ggml_deinterleave_f32(dst0, dst0 + nr0_split, tmp, n, nb1 / nb0, num_rows_per_vec_dot);
                 } else {
-                    if (scale) {
-                        const char * scale_row = (const char *) scale->data + (i1 % scale->ne[1])*scale->nb[1] +
-                            (i2 % scale->ne[2])*scale->nb[2] + (i3 % scale->ne[3])*scale->nb[3];
-                        for (int64_t k = 0; k < n; ++k) {
-                            tmp[k] *= *(const float *) (scale_row + ((iir0 + k) % scale->ne[0])*scale->nb[0]);
-                        }
-                    }
-                    from_float_dst(tmp, (char *) dst_col + iir0 * nb0, n);
+                    from_float_dst(tmp, dst_col + iir0 * nb0, n);
                 }
             }
         }
@@ -1327,8 +1318,7 @@ static void ggml_compute_forward_mul_mat_scale(
         const struct ggml_compute_params * params,
               struct ggml_tensor * dst) {
     const struct ggml_tensor * scale = dst->src[2];
-    // a BF16 result is scaled before it is rounded, in ggml_compute_forward_mul_mat_one_chunk
-    if (!scale || dst->type != GGML_TYPE_F32) {
+    if (!scale) {
         return;
     }
 
@@ -1347,8 +1337,15 @@ static void ggml_compute_forward_mul_mat_scale(
         const int64_t i1 = ir % ne1;
         const int64_t i2 = (ir / ne1) % ne2;
         const int64_t i3 = ir / (ne1 * ne2);
-        float * dp = (float *) ((char *) dst->data + i1*nb1 + i2*nb2 + i3*nb3);
         const size_t so = (i1 % sne1)*scale->nb[1] + (i2 % sne2)*scale->nb[2] + (i3 % sne3)*scale->nb[3];
+        if (dst->type == GGML_TYPE_BF16) {
+            ggml_bf16_t * dp = (ggml_bf16_t *) ((char *) dst->data + i1*nb1 + i2*nb2 + i3*nb3);
+            for (int64_t i0 = 0; i0 < ne0; i0++) {
+                dp[i0] = GGML_FP32_TO_BF16(GGML_BF16_TO_FP32(dp[i0]) * *(const float *) (sd + (i0 % sne0)*scale->nb[0] + so));
+            }
+            continue;
+        }
+        float * dp = (float *) ((char *) dst->data + i1*nb1 + i2*nb2 + i3*nb3);
         for (int64_t i0 = 0; i0 < ne0; i0++) {
             dp[i0] *= *(const float *) (sd + (i0 % sne0)*scale->nb[0] + so);
         }
@@ -1617,20 +1614,8 @@ static void ggml_compute_forward_mul_mat_id_one_chunk(
 
     ggml_vec_dot_t const vec_dot      = type_traits_cpu[type].vec_dot;
     enum ggml_type const vec_dot_type = type_traits_cpu[type].vec_dot_type;
-    // stores the result: F32 is copied, BF16 is rounded once
+    // stores the result: F32 is copied, BF16 is rounded
     ggml_from_float_t const from_float_dst = type_traits_cpu[dst->type].from_float;
-
-    // the weight scale of a BF16 result is applied before rounding (as ggml_compute_forward_mul_mat_id_scale does for F32): one scale per output channel of this expert, or one for the expert or the tensor
-    const struct ggml_tensor * scale = dst->type == GGML_TYPE_F32 ? NULL : dst->src[3];
-    const char * scale_row = NULL;
-    float        scale_one = 1.0f;
-    if (scale) {
-        if (scale->ne[0] == ne0 && scale->ne[1] == ne02) {
-            scale_row = (const char *) scale->data + cur_a*scale->nb[1];
-        } else {
-            scale_one = *(const float *) ((const char *) scale->data + (ggml_nelements(scale) == ne02 ? cur_a*scale->nb[0] : 0));
-        }
-    }
 
     const int64_t blck_0 = 16;
     const int64_t blck_1 = 16;
@@ -1660,16 +1645,13 @@ static void ggml_compute_forward_mul_mat_id_one_chunk(
                     ? (i11      + i12*ne11)*row_size
                     : (i11*nb11 + i12*nb12));
 
-                float * dst_col = (float *) ((char *) dst->data + (i1*nb1 + i2*nb2));
+                char * dst_col = (char *) dst->data + (i1*nb1 + i2*nb2);
 
                 for (int64_t ir0 = iir0; ir0 < iir0 + blck_0 && ir0 < ir0_end; ++ir0) {
                     vec_dot(ne00, &tmp[ir0 - iir0], 0, src0_cur + ir0*nb01, 0, src1_col, 0, 1);
-                    if (scale) {
-                        tmp[ir0 - iir0] *= scale_row ? *(const float *) (scale_row + ir0*scale->nb[0]) : scale_one;
-                    }
                 }
 
-                from_float_dst(tmp, (char *) dst_col + iir0*nb0, MIN(iir0 + blck_0, ir0_end) - iir0);
+                from_float_dst(tmp, dst_col + iir0*nb0, MIN(iir0 + blck_0, ir0_end) - iir0);
             }
         }
     }
@@ -1689,8 +1671,7 @@ static void ggml_compute_forward_mul_mat_id_scale(
         const struct ggml_compute_params * params,
               struct ggml_tensor * dst) {
     const struct ggml_tensor * scale = dst->src[3];
-    // a BF16 result is scaled before it is rounded, in ggml_compute_forward_mul_mat_id_one_chunk
-    if (!scale || dst->type != GGML_TYPE_F32) {
+    if (!scale) {
         return;
     }
 
@@ -1714,6 +1695,14 @@ static void ggml_compute_forward_mul_mat_id_scale(
         const int64_t i2 = ir / ne1;
         const int32_t expert = *(const int32_t *) ((const char *) ids->data + i1*ids->nb[0] + i2*ids->nb[1]);
         if (expert < 0) {
+            continue;
+        }
+        if (dst->type == GGML_TYPE_BF16) {
+            ggml_bf16_t * dp = (ggml_bf16_t *) ((char *) dst->data + i1*nb1 + i2*nb2);
+            for (int64_t i0 = 0; i0 < ne0; i0++) {
+                const float s = *(const float *) (sd + (per_ch_exp ? expert*scale->nb[1] + i0*scale->nb[0] : per_expert ? expert*scale->nb[0] : 0));
+                dp[i0] = GGML_FP32_TO_BF16(GGML_BF16_TO_FP32(dp[i0]) * s);
+            }
             continue;
         }
         float * dp = (float *) ((char *) dst->data + i1*nb1 + i2*nb2);
