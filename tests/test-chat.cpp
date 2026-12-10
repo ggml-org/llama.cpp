@@ -3693,7 +3693,7 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             .expect(message_with_tool_calls("union_args", R"({"filter":{"field":"name","op":"eq"},"label":"x"})"))
             .run();
 
-        // JSON escapes are decoded
+        // JSON escapes are kept as written in the arguments
         tst.test(R"(<|tool_call>call:get_time{city:"a\"b\\c\/d\ne\tf"}<tool_call|>)")
             .tools({ get_time_tool })
             .expect(message_with_tool_calls("get_time", R"({"city":"a\"b\\c/d\ne\tf"})"))
@@ -3739,6 +3739,74 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             .is_partial(true)
             .expect(message_with_tool_calls("get_time", R"({"city": "London"})"))
             .run();
+
+        {
+            // JSON string values checked on the raw arguments, since .expect() hides invalid JSON
+            auto tmpls = read_templates("models/templates/google-gemma-4-31B-it.jinja");
+            common_chat_templates_inputs inputs;
+            inputs.messages = { message_user };
+            inputs.tools    = { get_time_tool };
+            auto params     = common_chat_templates_apply(tmpls.get(), inputs);
+            auto args_of = [&](const std::string & text, bool is_partial) -> std::string {
+                auto msg = common_chat_peg_parse(params.parser, common_chat_input(text), is_partial, common_chat_parser_params(params));
+                return msg.tool_calls.empty() ? "" : msg.tool_calls[0].arguments;
+            };
+            auto call = [](const std::string & value) { return "<|tool_call>call:get_time{city:\"" + value; };
+            const std::string FFFD = "\xef\xbf\xbd";
+
+            // Complete calls: arguments must be valid JSON with the expected decoded value
+            const std::vector<std::pair<std::string, std::string>> complete_cases = {
+                { R"(a\ud800b)",         "a" + FFFD + "b" },              // lone high surrogate
+                { R"(a\udc00b)",         "a" + FFFD + "b" },              // lone low surrogate
+                { R"(ab\ud800)",         "ab" + FFFD },                   // high surrogate at the end
+                { R"(\ud800A)",          FFFD + "A" },                    // high surrogate, then plain text
+                { R"(\ud800\u0041)",     FFFD + "A" },              // high surrogate, then a non-low escape
+                { R"(\ud800\n)",         FFFD + "\n" },
+                { R"(\udc00\ud800)",     FFFD + FFFD },                   // low then high, both unpaired
+                { R"(\ud800\ud83d\ude00)", FFFD + "\xf0\x9f\x98\x80" },   // unpaired high, then a valid pair
+                { R"(\ud83d\ude00)",     "\xf0\x9f\x98\x80" },            // valid pair
+                { R"(\\ud800)",          "\\ud800" },                     // escaped backslash, literal text
+                { R"(\\\ud800)",         "\\" + FFFD },                   // escaped backslash, then a lone surrogate
+            };
+            for (const auto & [value, expected] : complete_cases) {
+                auto args = args_of(call(value) + "\"}<tool_call|>", false);
+                json parsed;
+                try {
+                    parsed = json::parse(args);
+                } catch (const std::exception & e) {
+                    throw std::runtime_error("Gemma 4: invalid arguments JSON for city:\"" + value + "\": " + args + " (" + e.what() + ")");
+                }
+                assert_equals(expected, parsed.at("city").get<std::string>());
+
+                // also through peg_tester, which streams every byte prefix
+                tst.test(call(value) + "\"}<tool_call|>")
+                    .tools({ get_time_tool })
+                    .expect(message_with_tool_calls("get_time", json{{"city", expected}}.dump()))
+                    .run();
+            }
+
+            // Partial calls: each cut's arguments must be a prefix of the next cut's and of the final arguments
+            const std::vector<std::pair<std::string, std::vector<std::string>>> partial_cases = {
+                { "London",                 { "Lond" } },                                 // inside the string
+                { R"(Lon\"don)",            { "Lon", R"(Lon\)", R"(Lon\")" } },           // right after a backslash
+                { R"(Lon\u00fcd)",          { R"(Lon\)", R"(Lon\u)", R"(Lon\u00)", R"(Lon\u00f)" } }, // inside \u
+                { R"(Lon\ud83d\ude00x)",    { R"(Lon\ud83d)", R"(Lon\ud83d\)", R"(Lon\ud83d\ude0)" } }, // after a high surrogate
+                { R"(Lon\ud800x)",          { R"(Lon\ud8)", R"(Lon\ud800)", R"(Lon\ud800x)" } }, // after an unpaired high surrogate
+                { R"(Lon\\ud800)",          { R"(Lon\\)", R"(Lon\\ud800)" } },            // escaped backslash
+            };
+            for (const auto & [value, cuts] : partial_cases) {
+                const auto final_args = args_of(call(value) + "\"}<tool_call|>", false);
+                std::string prev;
+                for (const auto & cut : cuts) {
+                    auto args = args_of(call(cut), true);
+                    if (args.find("Lon") == std::string::npos || !string_starts_with(final_args, args) || !string_starts_with(args, prev)) {
+                        throw std::runtime_error("Gemma 4: partial arguments for city:\"" + cut + "\" are " + args +
+                                                 ", previous " + prev + ", final " + final_args);
+                    }
+                    prev = args;
+                }
+            }
+        }
 
         // Edge cases
         tst.test(

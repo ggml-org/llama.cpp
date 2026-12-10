@@ -76,6 +76,16 @@ static std::string escape_json_string_inner(const std::string & s) {
     return escaped;
 }
 
+// Models can emit raw control characters inside string literals; escape them to keep the JSON valid.
+// Returns false, appending nothing, for any other character.
+static bool append_escaped_control(std::string & out, char c) {
+    if (static_cast<unsigned char>(c) >= 0x20) {
+        return false;
+    }
+    out += escape_json_string_inner(std::string(1, c));
+    return true;
+}
+
 // Convert Python-style single-quoted strings to JSON double-quoted strings
 // Only converts outer string delimiters, properly handling escape sequences:
 // - {'key': 'value'} -> {"key": "value"}
@@ -131,9 +141,7 @@ static std::string normalize_quotes_to_json(const std::string & input) {
             continue;
         }
 
-        // Models can emit raw control characters inside string literals; escape them to keep the JSON valid.
-        if ((in_single_quoted || in_double_quoted) && static_cast<unsigned char>(c) < 0x20) {
-            result += escape_json_string_inner(std::string(1, c));
+        if ((in_single_quoted || in_double_quoted) && append_escaped_control(result, c)) {
             continue;
         }
 
@@ -1005,14 +1013,71 @@ static std::string gemma4_to_json(const common_peg_ast_arena & arena, common_peg
     }
 
     if (node.tag == gemma4::JSON_STRING) {
-        // the JSON string is valid already, except for raw control characters
-        std::string result;
-        for (char c : node.text) {
-            if (static_cast<unsigned char>(c) < 0x20) {
-                result += escape_json_string_inner(std::string(1, c));
-            } else {
-                result += c;
+        // Copied as written, so streamed arguments only grow. Raw control characters and
+        // unpaired \u surrogates are not valid JSON: they become escapes and U+FFFD.
+        // While streaming, a high surrogate is held back until the next escape decides it.
+        const std::string text = node.sanitized_text();
+        auto hex_at = [&](size_t pos) {
+            int value = 0;
+            for (size_t k = pos; k < pos + 4; ++k) {
+                const char h = text[k];
+                const int digit = h >= '0' && h <= '9' ? h - '0' :
+                                  h >= 'a' && h <= 'f' ? h - 'a' + 10 :
+                                  h >= 'A' && h <= 'F' ? h - 'A' + 10 : -1;
+                if (digit < 0) {
+                    return -1;
+                }
+                value = value * 16 + digit;
             }
+            return value;
+        };
+        // whether the text from pos is \uDC00-\uDFFF, or could still become one
+        auto low_surrogate_at = [&](size_t pos, bool allow_unfinished) {
+            static const std::string pattern[] = { "\\", "u", "dD", "cdefCDEF" };
+            for (size_t k = 0; k < 6; ++k) {
+                if (pos + k >= text.size()) {
+                    return allow_unfinished;
+                }
+                const char h = text[pos + k];
+                if (k < 4 ? pattern[k].find(h) == std::string::npos : !std::isxdigit(static_cast<unsigned char>(h))) {
+                    return false;
+                }
+            }
+            return true;
+        };
+        std::string result;
+        for (size_t i = 0; i < text.size(); ++i) {
+            if (text[i] != '\\') {
+                if (!append_escaped_control(result, text[i])) {
+                    result += text[i];
+                }
+                continue;
+            }
+            if (i + 1 < text.size() && text[i + 1] != 'u') {
+                result.append(text, i, 2);
+                ++i;
+                continue;
+            }
+            const int cp = i + 6 <= text.size() ? hex_at(i + 2) : -1;
+            if (cp < 0) {
+                break; // the string parser never ends a node inside an escape, this is only a guard
+            }
+            if (cp >= 0xD800 && cp <= 0xDBFF) {
+                if (low_surrogate_at(i + 6, node.is_partial)) {
+                    if (i + 12 > text.size()) {
+                        break; // the low surrogate may still follow
+                    }
+                    result.append(text, i, 12);
+                    i += 11;
+                    continue;
+                }
+                result += "\\ufffd";
+            } else if (cp >= 0xDC00 && cp <= 0xDFFF) {
+                result += "\\ufffd";
+            } else {
+                result.append(text, i, 6);
+            }
+            i += 5;
         }
         return result;
     }
