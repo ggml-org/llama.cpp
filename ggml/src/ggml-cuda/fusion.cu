@@ -3332,18 +3332,39 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
     }
 }
 
-// [TAG_NORM_Q8_SCRATCH]
-// same resolution as ggml_cuda_norm_q8_lookup
-static const ggml_tensor * ggml_cuda_norm_q8_producer(const ggml_tensor * src1) {
+// [TAG_CONVERT_SCRATCH]
+// the producer of src1: src1 itself or the source of a view/reshape of all of it
+static const ggml_tensor * ggml_cuda_convert_producer(const ggml_tensor * src1) {
     if ((src1->op == GGML_OP_VIEW || src1->op == GGML_OP_RESHAPE) && src1->view_src != nullptr && src1->view_offs == 0) {
         return src1->view_src;
     }
     return src1;
 }
 
+const void * ggml_cuda_convert_lookup(const ggml_backend_cuda_context & ctx, const ggml_tensor * src1, const ggml_type type) {
+    if (ctx.curr_stream_no != 0 || !ggml_is_contiguous(src1)) {
+        return nullptr;
+    }
+
+    const ggml_tensor * producer = ggml_cuda_convert_producer(src1);
+    const ggml_tensor * scratch  = ggml_cuda_convert_scratch(producer);
+    if (scratch == nullptr || producer->type != src1->type || producer->data != src1->data ||
+            ggml_nelements(producer) != ggml_nelements(src1) || producer->ne[0] != src1->ne[0]) {
+        return nullptr;
+    }
+
+    // written in this evaluation, for all rows of src1
+    if (ggml_get_op_params_i32(scratch, GGML_CUDA_CONVERT_PARAM_NROWS) != ggml_nrows(src1) ||
+            ggml_get_op_params_i32(scratch, GGML_CUDA_CONVERT_PARAM_TYPE) != type) {
+        return nullptr;
+    }
+
+    return scratch->data;
+}
+
 // A fused kernel at node j can write the dst of later nodes (bias, GLU, shared expert) while it reads src1.
 // Keep the scratch alive over the nodes that depend on j, so those dsts do not overlap it.
-static int ggml_cuda_norm_q8_chain_end(const ggml_cgraph * cgraph, int j) {
+static int ggml_cuda_convert_chain_end(const ggml_cgraph * cgraph, int j) {
     constexpr int horizon = 8;
 
     const ggml_tensor * chain[horizon + 1] = { cgraph->nodes[j] };
@@ -3367,15 +3388,16 @@ static int ggml_cuda_norm_q8_chain_end(const ggml_cgraph * cgraph, int j) {
     return end;
 }
 
-void ggml_cuda_norm_q8_add_scratch(ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params) {
+void ggml_cuda_convert_add_scratch(ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params) {
     static const bool enabled = [] {
-        const char * env = getenv("GGML_CUDA_NORM_Q8");
+        const char * env = getenv("GGML_CUDA_CONVERT_SCRATCH");
         return env == nullptr || atoi(env) != 0;
     }();
 
+    // producers: the MUL of a fused RMS_NORM -> MUL, it writes q8_1 rows for MMVQ
     struct producer_info {
-        int norm; // the RMS_NORM of the fused RMS_NORM -> MUL pair, the MUL is norm + 1
-        int last; // the last node that may read the q8_1 rows, -1 if none
+        int norm; // the RMS_NORM, the MUL is norm + 1
+        int last; // the last node that may read the converted rows, -1 if none
     };
     std::unordered_map<const ggml_tensor *, producer_info> producers;
 
@@ -3410,9 +3432,9 @@ void ggml_cuda_norm_q8_add_scratch(ggml_cgraph * cgraph, ggml_backend_graph_opti
         if (!ggml_is_quantized(src0->type) || !ggml_is_contiguous(src1)) {
             continue;
         }
-        auto it = producers.find(ggml_cuda_norm_q8_producer(src1));
+        auto it = producers.find(ggml_cuda_convert_producer(src1));
         if (it != producers.end() && j > it->second.norm + 1 && it->first->ne[0] == src1->ne[0]) {
-            it->second.last = std::max(it->second.last, ggml_cuda_norm_q8_chain_end(cgraph, j));
+            it->second.last = std::max(it->second.last, ggml_cuda_convert_chain_end(cgraph, j));
         }
     }
 

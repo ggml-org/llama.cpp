@@ -1471,23 +1471,39 @@ struct ggml_cuda_stream_context;
 // defined in internal-ops.cuh
 struct ggml_cuda_internal_async;
 
-// [TAG_NORM_Q8_SCRATCH]
-// graph_optimize adds a scratch tensor for each fused RMS_NORM -> MUL read by quantized matmuls. MUL->extra points to the scratch, scratch->extra points back to the MUL.
-// For small batches the norm kernel also writes q8_1 rows to the scratch and sets the state in scratch->op_params, so MMVQ does not quantize src1 again.
-// The compute loop clears the state at the scratch node, which comes before the norm, so MMVQ never uses rows from an earlier evaluation.
-struct ggml_cuda_norm_q8_state {
-    int64_t nrows; // 0: no q8_1 rows written in this evaluation
+// [TAG_CONVERT_SCRATCH]
+// A producer node can also write its output converted to another type, for the matmuls that read it (now: q8_1 rows of a fused RMS_NORM -> MUL for MMVQ).
+// graph_optimize reserves the scratch with add_scratch. producer->extra points to the scratch, scratch->extra points back to the producer.
+// The producer sets the op_params of the scratch when it writes converted rows. The compute loop clears them at the scratch node, which comes before the producer.
+enum ggml_cuda_convert_param {
+    GGML_CUDA_CONVERT_PARAM_NROWS = 0, // rows written in this evaluation, 0: none
+    GGML_CUDA_CONVERT_PARAM_TYPE  = 1, // ggml_type of the rows
 };
 
-static inline ggml_tensor * ggml_cuda_norm_q8_scratch(const ggml_tensor * t) {
-    return (ggml_tensor *) t->extra;
+// the convert scratch of a producer, or nullptr; only the MUL of a fused RMS_NORM -> MUL has one
+static inline ggml_tensor * ggml_cuda_convert_scratch(const ggml_tensor * producer) {
+    if (producer->op != GGML_OP_MUL || producer->extra == nullptr) {
+        return nullptr;
+    }
+    ggml_tensor * scratch = (ggml_tensor *) producer->extra;
+    GGML_ASSERT(scratch->op == GGML_OP_NONE && scratch->type == GGML_TYPE_I8 && scratch->extra == producer && "extra of a MUL must be its convert scratch");
+    return scratch;
 }
 
-static inline void ggml_cuda_norm_q8_reset(ggml_tensor * node) {
-    if (node->op == GGML_OP_NONE && node->extra != nullptr && ggml_cuda_norm_q8_scratch((const ggml_tensor *) node->extra) == node) {
-        const ggml_cuda_norm_q8_state state = {};
-        memcpy(node->op_params, &state, sizeof(state));
+// at a convert scratch node: no converted rows written yet in this evaluation
+static inline void ggml_cuda_convert_scratch_reset(ggml_tensor * node) {
+    if (node->op != GGML_OP_NONE || node->type != GGML_TYPE_I8 || node->extra == nullptr) {
+        return;
     }
+    GGML_ASSERT(ggml_cuda_convert_scratch((const ggml_tensor *) node->extra) == node);
+    memset(node->op_params, 0, sizeof(node->op_params));
+}
+
+// at the producer: count rows of type were written to the scratch
+static inline void ggml_cuda_convert_scratch_set(ggml_tensor * scratch, const int64_t nrows, const ggml_type type) {
+    GGML_ASSERT(nrows > 0 && nrows <= INT32_MAX);
+    ggml_set_op_params_i32(scratch, GGML_CUDA_CONVERT_PARAM_NROWS, (int32_t) nrows);
+    ggml_set_op_params_i32(scratch, GGML_CUDA_CONVERT_PARAM_TYPE,  (int32_t) type);
 }
 
 struct ggml_backend_cuda_context {

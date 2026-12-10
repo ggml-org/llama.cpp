@@ -1,6 +1,6 @@
 #include "mmvq.cuh"
 #include "quantize.cuh"
-#include "norm.cuh"
+#include "fusion.cuh"
 #include "unary.cuh"
 #include "vecdotq.cuh"
 
@@ -1681,8 +1681,8 @@ void ggml_cuda_mul_mat_vec_q(
     }
 
     const int64_t ne10_padded = GGML_PAD(ne10, MATRIX_ROW_PADDING);
-    // [TAG_NORM_Q8_SCRATCH] the fused RMS_NORM*w producing src1 may have written the q8_1 rows already
-    const void * src1_q8_1_d = ggml_cuda_norm_q8_lookup(ctx, src1);
+    // [TAG_CONVERT_SCRATCH] the producer of src1 may have written the q8_1 rows already
+    const void * src1_q8_1_d = ggml_cuda_convert_lookup(ctx, src1, GGML_TYPE_Q8_1);
     ggml_cuda_pool_alloc<char> src1_q8_1(ctx.pool());
     if (src1_q8_1_d == nullptr) {
         src1_q8_1.alloc(ne13*ne12 * ne11*ne10_padded * sizeof(block_q8_1)/QK8_1);

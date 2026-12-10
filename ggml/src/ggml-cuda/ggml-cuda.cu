@@ -3183,8 +3183,8 @@ static bool ggml_cuda_graph_update_required(ggml_backend_cuda_context * cuda_ctx
         ggml_cuda_graph::node_properties prop = {};
         memcpy(&prop.node, cgraph->nodes[i], sizeof(ggml_tensor));
 
-        // [TAG_NORM_Q8_SCRATCH] the scratch is not a src of any node, but the captured kernels use its data
-        if (const ggml_tensor * scratch = ggml_cuda_norm_q8_scratch(cgraph->nodes[i])) {
+        // [TAG_CONVERT_SCRATCH] the scratch is not a src of any node, but the captured kernels use its data
+        if (const ggml_tensor * scratch = ggml_cuda_convert_scratch(cgraph->nodes[i])) {
             prop.extra_data = scratch->data;
         }
 
@@ -3456,8 +3456,8 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 
                 prev_i = i;
 
-                // [TAG_NORM_Q8_SCRATCH]
-                ggml_cuda_norm_q8_reset(node);
+                // [TAG_CONVERT_SCRATCH]
+                ggml_cuda_convert_scratch_reset(node);
 
                 if (ggml_cuda_is_view_or_noop(node)) {
                     continue;
@@ -3671,7 +3671,7 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
 
         // the concurrent-stream reordering can move the matmuls past the end of the scratch lifetime
         if (!enable_graph_optimization) {
-            ggml_cuda_norm_q8_add_scratch(cgraph, params);
+            ggml_cuda_convert_add_scratch(cgraph, params);
         }
     }
 
