@@ -9,17 +9,20 @@
 // ov::AlignedBuffer, so the data members and the order of the virtual functions must stay in sync with
 //   openvino/src/core/dev_api/openvino/runtime/aligned_buffer.hpp
 //   openvino/src/core/dev_api/openvino/runtime/shared_buffer.hpp
-// The declarations match the OpenVINO 2026.5.0 release; CMakeLists.txt builds the feature only if they link. In 2027.0,
-// ov::AlignedBuffer derives from ov::util::IMutableBuffer (openvinotoolkit/openvino#40120): mirror that layout when the
-// backend moves to 2027.0.
+// The declarations match the OpenVINO 2026.5.0 release. With other versions GGML_OPENVINO_HAS_EVICT_HINT stays undefined,
+// nothing is declared, and the weights are released after compilation. In 2027.0, ov::AlignedBuffer derives from
+// ov::util::IMutableBuffer (openvinotoolkit/openvino#40120): mirror that layout when the backend moves to 2027.0.
 
 #pragma once
 
 #include "openvino/core/version.hpp"
 
-#if !(OPENVINO_VERSION_MAJOR == 2026 && OPENVINO_VERSION_MINOR == 5)
-#    error "aligned_buffer.hpp mirrors OpenVINO 2026.5 only"
+// Linux only: the release and restore of host weights uses madvise
+#if defined(__linux__) && OPENVINO_VERSION_MAJOR == 2026 && OPENVINO_VERSION_MINOR == 5
+#    define GGML_OPENVINO_HAS_EVICT_HINT 1
 #endif
+
+#ifdef GGML_OPENVINO_HAS_EVICT_HINT
 
 #include "openvino/core/core_visibility.hpp"
 
@@ -81,3 +84,4 @@ OPENVINO_API std::shared_ptr<IBufferDescriptor>
 create_base_descriptor(size_t id, size_t offset, const std::shared_ptr<ov::AlignedBuffer> & source_buffer);
 
 }  // namespace ov
+#endif  // GGML_OPENVINO_HAS_EVICT_HINT
