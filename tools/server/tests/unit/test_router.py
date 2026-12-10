@@ -133,19 +133,51 @@ def test_router_unload_model_wait():
     assert unload_res.status_code == 200
     assert _get_model_status(model_a) == "unloaded"
     _load_model_and_wait(model_b)
+def _get_model_entry(model_id: str) -> dict:
+    res = server.make_request("GET", "/models")
+    assert res.status_code == 200
+    return next(item for item in res.body["data"] if item["id"] == model_id)
+
+
 def test_router_models_context_length():
-    """The top-level context_length of a loaded model is its allocated n_ctx, not n_ctx_train."""
+    """context_length is the per-request usable window: the configured ctx size while unloaded, the slot n_ctx once loaded, and the configured value again after unload - never the trained maximum."""
     global server
+    server.start()
+    model_id = "ggml-org-dev/tinygemma3-GGUF:Q8_0"
+
+    # not loaded yet: the ctx size the model will run with, not n_ctx_train
+    entry = _get_model_entry(model_id)
+    assert entry["status"]["value"] == "unloaded"
+    assert entry["context_length"] == server.n_ctx
+
+    _load_model_and_wait(model_id)
+
+    entry = _get_model_entry(model_id)
+    # precondition: this model trains on more context than the router allocates
+    assert entry["meta"]["n_ctx_train"] > server.n_ctx
+    assert entry["context_length"] == server.n_ctx
+    assert entry["context_length"] == entry["meta"]["n_ctx"]
+
+    # after unload the value must not flip back to the trained maximum
+    unload_res = server.make_request("POST", "/models/unload", data={"model": model_id})
+    assert unload_res.status_code == 200
+    assert unload_res.body.get("success") is True
+    _wait_for_model_status(model_id, {"unloaded"})
+    entry = _get_model_entry(model_id)
+    assert entry["context_length"] == server.n_ctx
+
+
+def test_router_models_context_length_parallel():
+    """With --parallel > 1, a loaded model reports its per-slot context window, not the total allocated ctx size."""
+    global server
+    server.n_slots = 2
     server.start()
     model_id = "ggml-org-dev/tinygemma3-GGUF:Q8_0"
 
     _load_model_and_wait(model_id)
 
-    res = server.make_request("GET", "/models")
-    assert res.status_code == 200
-    entry = next(item for item in res.body["data"] if item["id"] == model_id)
-    # precondition: this model trains on more context than the router allocates
-    assert entry["meta"]["n_ctx_train"] > entry["meta"]["n_ctx"]
+    entry = _get_model_entry(model_id)
+    assert entry["meta"]["n_ctx"] == server.n_ctx // server.n_slots
     assert entry["context_length"] == entry["meta"]["n_ctx"]
 
 

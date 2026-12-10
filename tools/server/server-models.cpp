@@ -2531,14 +2531,26 @@ void server_models_routes::init_routes() {
                 // TODO: add other fields from the GGUF metadata
             };
 
-            // context_length is what clients size their requests with, so report
-            // the allocated n_ctx of a running instance, not the trained maximum
-            uint32_t context_length = meta.n_ctx_train;
+            // context_length is the per-request usable context window, i.e. the value clients size their requests with
+            uint32_t context_length = 0;
             if (meta.is_running() && meta.loaded_info.is_object()) {
-                const json & child_meta = json_value(meta.loaded_info, "meta", json::object());
-                const uint32_t n_ctx    = json_value(child_meta, "n_ctx", uint32_t(0));
-                if (n_ctx > 0) {
-                    context_length = n_ctx;
+                // a running instance reports its slot context: the allocated ctx size split by --parallel
+                const json child_meta = json_value(meta.loaded_info, "meta", json::object());
+                context_length = json_value(child_meta, "n_ctx", uint32_t(0));
+            }
+            if (context_length == 0) {
+                // not loaded (or the child has not reported yet): resolve the ctx size the model will run with from its preset, which already has the router CLI args merged into it
+                std::string ctx_size;
+                if (meta.preset.get_option("LLAMA_ARG_CTX_SIZE", ctx_size)) {
+                    try {
+                        context_length = uint32_t(std::stoi(ctx_size));
+                    } catch (...) {
+                        context_length = 0;
+                    }
+                }
+                if (context_length == 0) {
+                    // a ctx size of 0 allocates the trained maximum when the model loads
+                    context_length = params.n_ctx > 0 ? uint32_t(params.n_ctx) : meta.n_ctx_train;
                 }
             }
             if (context_length > 0) {
