@@ -23,10 +23,10 @@ layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
 #endif
 
 // Hoisting pays off when the per-block unpack is expensive (K-quants and
-// i-quants). For the legacy 4/8-bit types the unpack is already cheap and the
-// indexed a_tile array can spill on some drivers, so keep those on the base
-// per-column path.
-#if defined(DATA_A_QUANT_LEGACY) || defined(DATA_A_MXFP4)
+// i-quants). For the legacy 4/8-bit types and Q2_K the unpack is already cheap
+// and the indexed a_tile array can spill or schedule worse on some drivers, so
+// keep those on the base per-column path.
+#if defined(DATA_A_QUANT_LEGACY) || defined(DATA_A_MXFP4) || defined(DATA_A_Q2_K)
 #define MMVQ_USE_HOIST 0
 #else
 #define MMVQ_USE_HOIST 1
