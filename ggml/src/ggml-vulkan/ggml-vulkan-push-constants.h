@@ -127,6 +127,7 @@ struct vk_quantize_fp8_push_constants {
     uint32_t ids_stride_token;
     uint32_t ids_offset;
     uint32_t ne12;
+    uint32_t contiguous;
     uint32_t stride_k;
     uint32_t stride_row;
     uint32_t stride_2;
