@@ -4563,12 +4563,19 @@ llama_context * llama_init_from_model(
         return nullptr;
     }
 
+    // the ERNIE 5.5 MLA graph reads the K cache directly and aborts on quantized data
+    if (model->arch == LLM_ARCH_ERNIE5_5 && (ggml_is_quantized(params.type_k) || ggml_is_quantized(params.type_v))) {
+        LLAMA_LOG_ERROR("%s: ernie5_5 requires an unquantized K/V cache, got K=%s V=%s\n", __func__, ggml_type_name(params.type_k), ggml_type_name(params.type_v));
+        return nullptr;
+    }
+
     const bool fp8_cache = params.type_k == GGML_TYPE_F8_E4M3 || params.type_v == GGML_TYPE_F8_E4M3;
     // Direct cache consumers do not use the shared attention scaling helpers.
     if (fp8_cache && (model->hparams.is_mla() ||
             model->arch == LLM_ARCH_DEEPSEEK32 ||
             model->arch == LLM_ARCH_DEEPSEEK4 ||
             model->arch == LLM_ARCH_DEEPSEEK41 ||
+            model->arch == LLM_ARCH_ERNIE5_5 ||
             model->arch == LLM_ARCH_GLM_DSA ||
             model->arch == LLM_ARCH_GLM5_NEXT ||
             model->arch == LLM_ARCH_DOTS3NOTE ||
