@@ -39,6 +39,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params & params) {
@@ -2187,6 +2188,69 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     }
 
     load_tensors_hadamard();
+
+    // Optional Q1_0 shadow copy of output.weight for 2-stage shortlist decode (LLAMA_OUTPUT_SHORTLIST_K=1024)
+    if (const char * env_k = std::getenv("LLAMA_OUTPUT_SHORTLIST_K")) {
+        const int64_t k = std::atoll(env_k);
+        if (k > 0 && output != nullptr && output->buffer != nullptr && output->data != nullptr &&
+                k < output->ne[1] && output->ne[0] % 128 == 0 &&
+                output->type != GGML_TYPE_Q1_0 && !hdmd.tied_output) {
+            const auto * traits = ggml_get_type_traits(output->type);
+            if (traits && traits->to_float != nullptr) {
+                const int64_t t_start = ggml_time_us();
+                const int64_t n_embd  = output->ne[0];
+                const int64_t n_vocab = output->ne[1];
+                const size_t src_rb   = ggml_row_size(output->type, n_embd);
+                const size_t dst_rb   = ggml_row_size(GGML_TYPE_Q1_0, n_embd);
+
+                std::vector<uint8_t> src_raw(ggml_nbytes(output));
+                ggml_backend_tensor_get(output, src_raw.data(), 0, src_raw.size());
+
+                std::vector<uint8_t> dst_raw((size_t) n_vocab * dst_rb);
+                ggml_quantize_init(GGML_TYPE_Q1_0);
+
+                const int n_threads = std::max(1, std::min(8, (int) std::thread::hardware_concurrency()));
+                std::vector<std::thread> threads;
+                threads.reserve(n_threads);
+                for (int t = 0; t < n_threads; ++t) {
+                    const int64_t r0 = (n_vocab * t) / n_threads;
+                    const int64_t r1 = (n_vocab * (t + 1)) / n_threads;
+                    threads.emplace_back([&, r0, r1]() {
+                        std::vector<float> row_f32((size_t) n_embd);
+                        for (int64_t r = r0; r < r1; ++r) {
+                            traits->to_float(src_raw.data() + (size_t) r * src_rb, row_f32.data(), n_embd);
+                            ggml_quantize_chunk(GGML_TYPE_Q1_0, row_f32.data(),
+                                    dst_raw.data() + (size_t) r * dst_rb, 0, 1, n_embd, nullptr);
+                        }
+                    });
+                }
+                for (auto & th : threads) {
+                    th.join();
+                }
+
+                ggml_init_params q1_params = { ggml_tensor_overhead() * 4, nullptr, true };
+                ggml_context_ptr q1_ctx(ggml_init(q1_params));
+                ggml_tensor * q1_t = ggml_new_tensor_2d(q1_ctx.get(), GGML_TYPE_Q1_0, n_embd, n_vocab);
+                ggml_set_name(q1_t, "output.weight.q1_0");
+
+                ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(output->buffer);
+                ggml_backend_buffer_ptr q1_buf(ggml_backend_alloc_ctx_tensors_from_buft(q1_ctx.get(), buft));
+                if (q1_buf) {
+                    ggml_backend_tensor_set(q1_t, dst_raw.data(), 0, dst_raw.size());
+                    output_q1_0 = q1_t;
+                    output_shortlist_k = (int32_t) k;
+
+                    std::vector<ggml_backend_buffer_ptr> bufs;
+                    bufs.push_back(std::move(q1_buf));
+                    pimpl->ctxs_bufs.emplace_back(std::move(q1_ctx), std::move(bufs));
+
+                    LLAMA_LOG_INFO("%s: built Q1_0 output shortlist table (K=%d, %.1f MiB) in %.2f s\n",
+                            __func__, output_shortlist_k, (double) dst_raw.size() / (1024.0 * 1024.0),
+                            (ggml_time_us() - t_start) / 1e6);
+                }
+            }
+        }
+    }
 
     return true;
 }

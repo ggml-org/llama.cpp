@@ -1910,6 +1910,35 @@ ggml_tensor * llm_graph_context::build_lora_mm(
           ggml_tensor * cur) const {
     // a Hadamard-folded weight reads the transformed input; a LoRA delta lives in the primal basis and reads `cur`
     ggml_tensor * cur_mm = build_hadamard_input(w, cur);
+
+    // 2-stage output shortlist: coarse Q1_0 scan -> top-K -> exact rescore of K rows -> scatter
+    if (w == model.output && model.output_q1_0 != nullptr && model.output_shortlist_k > 0 &&
+            cur_mm->ne[1] == 1 && get_weight_scale(w) == nullptr && get_input_scale(w) == nullptr) {
+        bool has_lora = false;
+        for (const auto & lora : *loras) {
+            if (lora.first->get_weight(w) != nullptr) {
+                has_lora = true;
+                break;
+            }
+        }
+        if (!has_lora) {
+            const int64_t k = model.output_shortlist_k;
+            const int64_t n_vocab = w->ne[1];
+            ggml_tensor * approx = ggml_mul_mat(ctx0, model.output_q1_0, cur_mm);
+            ggml_tensor * top_idx = ggml_top_k(ctx0, approx, (int) k);
+            ggml_tensor * top_idx_1d = ggml_reshape_1d(ctx0, top_idx, k);
+            ggml_tensor * out_3d = ggml_view_3d(ctx0, w, w->ne[0], 1, n_vocab, w->nb[1], w->nb[1], 0);
+            ggml_tensor * sub_logits_3d = ggml_mul_mat_id(ctx0, out_3d, cur_mm, top_idx);
+            ggml_tensor * sub_logits = ggml_reshape_2d(ctx0, sub_logits_3d, k, 1);
+            ggml_tensor * base_2d = ggml_reshape_2d(ctx0, approx, 1, n_vocab);
+            ggml_tensor * sub_2d = ggml_reshape_2d(ctx0, sub_logits, 1, k);
+            ggml_tensor * full_2d = ggml_set_rows(ctx0, base_2d, sub_2d, top_idx_1d);
+            ggml_tensor * res = ggml_reshape_2d(ctx0, full_2d, n_vocab, 1);
+            prec_policy.apply(res, w);
+            return res;
+        }
+    }
+
     ggml_tensor * res = ggml_mul_mat_ext(ctx0, w, cur_mm, get_weight_scale(w), get_input_scale(w));
 
     if (w->type == GGML_TYPE_NVFP4) {
