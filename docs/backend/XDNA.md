@@ -33,9 +33,12 @@ Ensure your user belongs to the `render` (or `accel`) group so `/dev/accel/accel
 Compiling the three `.pdi` overlays and `.manifest` files from source requires a Python virtual environment containing [`mlir-aie`](https://github.com/Xilinx/mlir-aie) (IRON) and the [`llvm-aie`](https://github.com/Xilinx/llvm-aie) (Peano) AIE2P compiler:
 
 ```bash
-python3 -m venv /path/to/xdna-venv
-/path/to/xdna-venv/bin/pip install --upgrade pip
-/path/to/xdna-venv/bin/pip install mlir_aie llvm-aie -f https://github.com/Xilinx/mlir-aie/releases/expanded_assets/latest-wheels-2
+export MLIR_AIE_RELEASE=latest-wheels-5
+export MLIR_AIE_VENV=/path/to/xdna-venv
+uv venv "$MLIR_AIE_VENV"
+uv pip install --python "$MLIR_AIE_VENV" mlir_aie \
+    -f "https://github.com/Xilinx/mlir-aie/releases/expanded_assets/$MLIR_AIE_RELEASE" \
+    -r "https://raw.githubusercontent.com/Xilinx/mlir-aie/refs/tags/$MLIR_AIE_RELEASE/utils/peano-requirements.txt"
 ```
 
 Configure and build `llama.cpp` with `-DGGML_XDNA=ON`, `-DGGML_XDNA_BUILD_OVERLAYS=ON`, and `-DGGML_XDNA_MLIR_AIE_VENV`:
@@ -44,7 +47,7 @@ Configure and build `llama.cpp` with `-DGGML_XDNA=ON`, `-DGGML_XDNA_BUILD_OVERLA
 cmake -B build \
     -DGGML_XDNA=ON \
     -DGGML_XDNA_BUILD_OVERLAYS=ON \
-    -DGGML_XDNA_MLIR_AIE_VENV=/path/to/xdna-venv
+    -DGGML_XDNA_MLIR_AIE_VENV="$MLIR_AIE_VENV"
 cmake --build build --config Release -j $(nproc)
 ```
 

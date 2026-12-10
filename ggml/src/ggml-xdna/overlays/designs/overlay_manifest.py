@@ -2,7 +2,7 @@
 
 """Extract core, lock, shim DMA, and memory-tile band placement from input_with_addresses.mlir into an xdna2-overlay manifest.
 
-Usage: overlay_manifest.py <project_dir> <rows|columns> <m> <k> <n> [<K> <N>] > <manifest>
+Usage: overlay_manifest.py [-o <manifest>] <project_dir> <rows|columns> <m> <k> <n> [<K> <N>]
 """
 
 import re
@@ -139,12 +139,20 @@ def bands(in_text):
 
 
 def main():
-    if len(sys.argv) not in (6, 8):
-        raise RuntimeError("usage: overlay_manifest.py <project folder> <layout> <m> <k> <n> [<K> <N>]")
-    fixed_k, fixed_n = (int(sys.argv[6]), int(sys.argv[7])) if len(sys.argv) == 8 else (0, 0)
-    sys.stdout.write(
-        manifest(Path(sys.argv[1]), sys.argv[2], int(sys.argv[3]), int(sys.argv[4]), int(sys.argv[5]), fixed_k, fixed_n)
-    )
+    args = sys.argv[1:]
+    out_path = None
+    if len(args) >= 2 and args[0] == "-o":
+        out_path = Path(args[1])
+        args = args[2:]
+    if len(args) not in (5, 7):
+        raise RuntimeError("usage: overlay_manifest.py [-o <manifest>] <project folder> <layout> <m> <k> <n> [<K> <N>]")
+    fixed_k, fixed_n = (int(args[5]), int(args[6])) if len(args) == 7 else (0, 0)
+    text = manifest(Path(args[0]), args[1], int(args[2]), int(args[3]), int(args[4]), fixed_k, fixed_n)
+    if out_path is not None:
+        out_path.write_text(text)
+        sys.stdout.write(f"written {out_path}\n")
+    else:
+        sys.stdout.write(text)
 
 
 if __name__ == "__main__":

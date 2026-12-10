@@ -2,10 +2,11 @@
 
 """Relocate per-core AIE2P data-memory buffers across the four 16 KB banks to avoid DMA/core bank conflicts.
 
-Usage: core_banks.py <input_with_addresses.mlir> <output.mlir>
+Usage: core_banks.py <input_with_addresses.mlir> <output.mlir> [<prj_dir>]
 """
 
 import re
+import shutil
 import sys
 from pathlib import Path
 
@@ -26,9 +27,10 @@ MEMORY = 65536
 
 
 def main():
-    if len(sys.argv) != 3:
-        raise RuntimeError("usage: core_banks.py <input_with_addresses.mlir> <output.mlir>")
-    text = Path(sys.argv[1]).read_text()
+    if len(sys.argv) not in (3, 4):
+        raise RuntimeError("usage: core_banks.py <input_with_addresses.mlir> <output.mlir> [<prj_dir>]")
+    src_mlir = Path(sys.argv[1])
+    text = src_mlir.read_text()
     pattern = re.compile(
         r'(%(\w+) = aie\.buffer\(%tile_(\d+)_(\d+)\) \{address = )(\d+)( : i32.*?mem_bank = )(\d+)( : i32.*?sym_name = "(\w+)")'
     )
@@ -66,6 +68,14 @@ def main():
                 raise RuntimeError(f"the buffer {name} of the core {tile} overlaps or does not fit")
             end = stop
     Path(sys.argv[2]).write_text(new)
+    if len(sys.argv) == 4:
+        dst_prj = Path(sys.argv[3])
+        dst_prj.mkdir(parents=True, exist_ok=True)
+        objs = sorted(src_mlir.parent.glob("xdna2_*.o"))
+        if not objs:
+            raise RuntimeError(f"no xdna2_*.o objects found in {src_mlir.parent}")
+        for obj in objs:
+            shutil.copy2(obj, dst_prj / obj.name)
     sys.stdout.write(f"moved {moved} buffers of {len(seen)} cores\n")
 
 
