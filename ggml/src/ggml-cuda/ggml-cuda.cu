@@ -1887,7 +1887,6 @@ struct batched_mul_mat_traits<GGML_TYPE_F32> {
     using cuda_type = float;
     static inline const cublasComputeType_t compute_type = CUBLAS_COMPUTE_32F;
     static inline const cudaDataType_t data_type = CUDA_R_32F;
-    static inline const ggml_type ggml_type_val = GGML_TYPE_F32;
     static inline const float alpha = 1.0f;
     static inline const float beta = 0.0f;
     static inline const void* get_alpha() { static const float val = alpha; return &val; }
@@ -1901,7 +1900,6 @@ struct batched_mul_mat_traits<GGML_TYPE_BF16> {
     using cuda_type = nv_bfloat16;
     static inline const cublasComputeType_t compute_type = CUBLAS_COMPUTE_32F;
     static inline const cudaDataType_t data_type = CUDA_R_16BF;
-    static inline const ggml_type ggml_type_val = GGML_TYPE_BF16;
     static inline const float alpha = 1.0f;
     static inline const float beta = 0.0f;
     static inline const void* get_alpha() { static const float val = alpha; return &val; }
@@ -1915,7 +1913,6 @@ struct batched_mul_mat_traits<GGML_TYPE_F16> {
     using cuda_type = half;
     static inline const cublasComputeType_t compute_type = CUBLAS_COMPUTE_16F;
     static inline const cudaDataType_t data_type = CUDA_R_16F;
-    static inline const ggml_type ggml_type_val = GGML_TYPE_F16;
     static inline const half alpha = 1.0;
     static inline const half beta = 0.0;
     static inline const void* get_alpha() { static const half val = alpha; return &val; }
@@ -1924,13 +1921,22 @@ struct batched_mul_mat_traits<GGML_TYPE_F16> {
     static inline auto convert_nc(ggml_type src_type) { return ggml_get_to_fp16_nc_cuda(src_type); }
 };
 
-// the F16 GEMM writes an F32 output on these GPUs
-static bool ggml_cuda_cublas_f16_prefer_f32_output(const int cc) {
-    return cc == GGML_CUDA_CC_VOLTA || GGML_CUDA_CC_IS_RDNA4(cc) || GGML_CUDA_CC_IS_CDNA(cc);
+// the output type of the cuBLAS GEMM for a compute type: F32 or the compute type (the BF16 GEMM writes a BF16 dst directly)
+static ggml_type ggml_cuda_cublas_preferred_type(const ggml_type compute_type, const ggml_type type_dst, const int cc) {
+    switch (compute_type) {
+        case GGML_TYPE_F16:
+            return cc == GGML_CUDA_CC_VOLTA || GGML_CUDA_CC_IS_RDNA4(cc) || GGML_CUDA_CC_IS_CDNA(cc) ? GGML_TYPE_F32 : GGML_TYPE_F16;
+        case GGML_TYPE_BF16:
+            return type_dst == GGML_TYPE_BF16 || GGML_CUDA_CC_IS_RDNA3(cc) || GGML_CUDA_CC_IS_RDNA4_M(cc) || GGML_CUDA_CC_IS_CDNA(cc) ?
+                GGML_TYPE_BF16 : GGML_TYPE_F32;
+        default:
+            return GGML_TYPE_F32;
+    }
 }
 
+// returns true if the GEMM applied the weight scale of dst
 template<ggml_type compute_type>
-static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+static bool ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
     using traits = batched_mul_mat_traits<compute_type>;
     using cuda_t = typename traits::cuda_type;
 
@@ -1938,14 +1944,12 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
     GGML_ASSERT(ggml_is_contiguous(dst) ||
         (compute_type == GGML_TYPE_F32 && ggml_is_contiguous_1(dst)));
 
-    // a BF16 dst is written by the BF16 GEMM, or converted from the F16 output of the F16 GEMM, see ggml_cuda_mul_mat_cublas
-    const bool dst_bf16 = dst->type == GGML_TYPE_BF16;
-    GGML_ASSERT(!dst_bf16 || compute_type == GGML_TYPE_BF16 || compute_type == GGML_TYPE_F16);
+    // the GEMM writes F32 or the compute type, see ggml_cuda_cublas_preferred_type
+    GGML_ASSERT(dst->type == GGML_TYPE_F32 || dst->type == compute_type);
 
     GGML_TENSOR_BINARY_OP_LOCALS
 
     const int64_t ldc = nb1 / ggml_type_size(dst->type);
-    const int64_t ne_dst = ggml_nelements(dst);
     cudaStream_t main_stream = ctx.stream();
     cublasHandle_t cublas_h = ctx.cublas_handle();
 
@@ -1960,8 +1964,6 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
     int64_t s11 = nb11 / src1_ts;
     int64_t s12 = nb12 / src1_ts;
     int64_t s13 = nb13 / src1_ts;
-
-    float * dst_ddf = (float *) dst->data;
 
     const cuda_t * src0_ptr = nullptr;
     const cuda_t * src1_ptr = nullptr;
@@ -2022,8 +2024,7 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
         src1_ptr = src1_alloc.get();
     }
 
-    ggml_cuda_pool_alloc<cuda_t> dst_temp(ctx.pool());
-    char * dst_ptr;
+    char * dst_ptr = (char *) dst->data;
     size_t nbd2 = dst->nb[2];
     size_t nbd3 = dst->nb[3];
 
@@ -2034,32 +2035,29 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
     const void * alpha = traits::get_alpha();
     const void * beta = traits::get_beta();
 
-    const int cc = ggml_cuda_info().devices[ctx.device].cc;
-    bool prefer_f32_output = false;
-    if (compute_type == GGML_TYPE_F16) {
-        prefer_f32_output = ggml_cuda_cublas_f16_prefer_f32_output(cc);
-    } else if (compute_type == GGML_TYPE_BF16) {
-        prefer_f32_output = !GGML_CUDA_CC_IS_RDNA3(cc) && !GGML_CUDA_CC_IS_RDNA4_M(cc) && !GGML_CUDA_CC_IS_CDNA(cc);
-    }
-
-    if (dst_bf16 && compute_type == GGML_TYPE_BF16) {
-        dst_ptr = (char *) dst->data;
-    } else if (prefer_f32_output) {
-        GGML_ASSERT(!dst_bf16);
-        dst_ptr = (char *) dst_ddf;
+    if (dst->type == GGML_TYPE_F32) {
         cu_compute_type = batched_mul_mat_traits<GGML_TYPE_F32>::compute_type;
         cu_data_type = batched_mul_mat_traits<GGML_TYPE_F32>::data_type;
         alpha = batched_mul_mat_traits<GGML_TYPE_F32>::get_alpha();
         beta = batched_mul_mat_traits<GGML_TYPE_F32>::get_beta();
-    } else {
-        if constexpr (compute_type == GGML_TYPE_F32) {
-            dst_ptr = (char *) dst_ddf;  // Direct F32 output
-        } else {
-            dst_ptr = (char *) dst_temp.alloc(ne_dst);
-            nbd2 /= ggml_type_size(dst->type) / sizeof(cuda_t);
-            nbd3 /= ggml_type_size(dst->type) / sizeof(cuda_t);
-        }
     }
+
+    bool scale_alpha = false;
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    // a per-tensor weight scale is passed as alpha in device memory if the GEMM takes F32 scalars
+    // NVIDIA only: the HIP and MUSA headers do not map the pointer mode, and it is not tested there
+    const ggml_tensor * scale = ggml_get_src_scale(dst, 0);
+    ggml_cuda_pool_alloc<float> beta_dev(ctx.pool());
+    if (scale != nullptr && ggml_nelements(scale) == 1 && cu_compute_type == CUBLAS_COMPUTE_32F) {
+        GGML_ASSERT(scale->type == GGML_TYPE_F32);
+        beta_dev.alloc(1);
+        CUDA_CHECK(cudaMemsetAsync(beta_dev.get(), 0, sizeof(float), main_stream));
+        alpha = scale->data;
+        beta  = beta_dev.get();
+        CUBLAS_CHECK(cublasSetPointerMode(cublas_h, CUBLAS_POINTER_MODE_DEVICE));
+        scale_alpha = true;
+    }
+#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 
     GGML_ASSERT(ne12 % ne02 == 0);
     GGML_ASSERT(ne13 % ne03 == 0);
@@ -2143,42 +2141,43 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
                 CUBLAS_GEMM_DEFAULT_TENSOR_OP));
     }
 
-    // Convert output back to F32 (or to BF16) if needed
-    if (cu_data_type != CUDA_R_32F && !(dst_bf16 && compute_type == GGML_TYPE_BF16)) {
-        if (dst_bf16) {
-            ggml_get_to_bf16_cuda(traits::ggml_type_val)(dst_temp.get(), (nv_bfloat16 *) dst->data, ne_dst, main_stream);
-        } else {
-            const to_fp32_cuda_t to_fp32_cuda = ggml_get_to_fp32_cuda(traits::ggml_type_val);
-            to_fp32_cuda(dst_temp.get(), dst_ddf, ne_dst, main_stream);
-        }
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (scale_alpha) {
+        CUBLAS_CHECK(cublasSetPointerMode(cublas_h, CUBLAS_POINTER_MODE_HOST));
     }
+#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    return scale_alpha;
 }
 
-static void ggml_cuda_op_mul_mat_scale(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const float * x);
-
-// For the matmul routes that write only F32, and for those that do not apply the weight scale of a dst that is not F32: run the route on an F32 copy of dst, then apply the weight scale (if any) and round the result into dst once.
+// For a matmul route that writes another type than dst: run the route on a temporary tensor of that type, then convert the result into dst.
 template <typename mul_mat_t>
-static void ggml_cuda_mul_mat_via_f32(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const mul_mat_t & mul_mat) {
-    GGML_ASSERT(dst->type != GGML_TYPE_F32);
+static void ggml_cuda_mul_mat_via_type(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_type type, const mul_mat_t & mul_mat) {
+    GGML_ASSERT(type != dst->type && ggml_is_contiguous(dst));
 
-    ggml_cuda_pool_alloc<float> dst_f32(ctx.pool(), ggml_nelements(dst));
+    ggml_cuda_pool_alloc<char> dst_alloc(ctx.pool(), ggml_row_size(type, ggml_nelements(dst)));
     ggml_tensor dst_tmp = *dst;
-    dst_tmp.type  = GGML_TYPE_F32;
-    dst_tmp.data  = dst_f32.get();
-    dst_tmp.nb[0] = sizeof(float);
+    dst_tmp.type  = type;
+    dst_tmp.data  = dst_alloc.get();
+    dst_tmp.nb[0] = ggml_type_size(type);
     for (int i = 1; i < GGML_MAX_DIMS; ++i) {
         dst_tmp.nb[i] = dst_tmp.nb[i - 1]*dst_tmp.ne[i - 1];
     }
 
     mul_mat(&dst_tmp);
-    if (ggml_get_src_scale(dst, 0) != nullptr) {
-        ggml_cuda_op_mul_mat_scale(ctx, dst, dst_f32.get());
-    } else {
-        ggml_cuda_cpy(ctx, &dst_tmp, dst);
+    switch (dst->type) {
+        case GGML_TYPE_F32:
+            ggml_get_to_fp32_cuda(type)(dst_tmp.data, (float *) dst->data, ggml_nelements(dst), ctx.stream());
+            break;
+        case GGML_TYPE_BF16:
+            ggml_get_to_bf16_cuda(type)(dst_tmp.data, (nv_bfloat16 *) dst->data, ggml_nelements(dst), ctx.stream());
+            break;
+        default:
+            GGML_ABORT("fatal error");
     }
 }
 
-static void ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+// returns true if the GEMM applied the weight scale of dst
+static bool ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
     const ggml_prec prec = ggml_prec_get_acc(dst);
     ggml_type compute_type = src0->type;
@@ -2221,13 +2220,15 @@ static void ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml
         }
     }
 
-    // the F32 GEMM (and the F16 GEMM with an F32 output) writes only F32
-    if (dst->type == GGML_TYPE_BF16 && compute_type != GGML_TYPE_BF16 &&
-            (compute_type != GGML_TYPE_F16 || ggml_cuda_cublas_f16_prefer_f32_output(cc))) {
-        ggml_cuda_mul_mat_via_f32(ctx, dst, [&](ggml_tensor * dst_f32) {
-            ggml_cuda_mul_mat_cublas(ctx, src0, src1, dst_f32);
+    // if the GEMM writes another type than dst, it writes a temporary tensor that is then converted into dst;
+    // the temporary tensor takes this function again so that the F32 GEMM below is chunked for it as well
+    const ggml_type type_cublas = ggml_cuda_cublas_preferred_type(compute_type, dst->type, cc);
+    if (type_cublas != dst->type) {
+        bool scale_applied = false;
+        ggml_cuda_mul_mat_via_type(ctx, dst, type_cublas, [&](ggml_tensor * dst_cublas) {
+            scale_applied = ggml_cuda_mul_mat_cublas(ctx, src0, src1, dst_cublas);
         });
-        return;
+        return scale_applied;
     }
 
     constexpr size_t max_src0_convert_size = 512ull * 1024 * 1024;
@@ -2243,6 +2244,7 @@ static void ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml
             ggml_tensor src0_chunk = *src0;
             ggml_tensor dst_chunk = *dst;
 
+            bool scale_applied = false;
             for (int64_t i01 = 0; i01 < src0->ne[1]; i01 += rows_per_chunk) {
                 src0_chunk.ne[1] = std::min(rows_per_chunk, src0->ne[1] - i01);
                 src0_chunk.data = (char *) src0->data + i01*src0->nb[1];
@@ -2250,29 +2252,26 @@ static void ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml
                 dst_chunk.ne[0] = src0_chunk.ne[1];
                 dst_chunk.data = (char *) dst->data + i01*dst->nb[0];
 
-                ggml_cuda_mul_mat_cublas_impl<GGML_TYPE_F32>(ctx, &src0_chunk, src1, &dst_chunk);
+                scale_applied = ggml_cuda_mul_mat_cublas_impl<GGML_TYPE_F32>(ctx, &src0_chunk, src1, &dst_chunk);
             }
-            return;
+            return scale_applied;
         }
     }
 
     switch (compute_type) {
         case GGML_TYPE_F32:
-            ggml_cuda_mul_mat_cublas_impl<GGML_TYPE_F32>(ctx, src0, src1, dst);
-            break;
+            return ggml_cuda_mul_mat_cublas_impl<GGML_TYPE_F32>(ctx, src0, src1, dst);
         case GGML_TYPE_BF16:
-            ggml_cuda_mul_mat_cublas_impl<GGML_TYPE_BF16>(ctx, src0, src1, dst);
-            break;
+            return ggml_cuda_mul_mat_cublas_impl<GGML_TYPE_BF16>(ctx, src0, src1, dst);
         case GGML_TYPE_F16:
-            ggml_cuda_mul_mat_cublas_impl<GGML_TYPE_F16>(ctx, src0, src1, dst);
-            break;
+            return ggml_cuda_mul_mat_cublas_impl<GGML_TYPE_F16>(ctx, src0, src1, dst);
         default:
             GGML_ABORT("fatal error");
     }
 }
 
-// returns true if a scaled matmul applied its weight scale in-kernel (mmvq/mmq epilogue or cuBLASLt fp8 fold),
-// or for a dst that is not F32 while rounding an F32 result, so the caller can skip the separate ggml_cuda_op_mul_mat_scale pass
+// returns true if a scaled matmul applied its weight scale in-kernel (mmvq/mmq epilogue, cuBLASLt fp8 fold or cuBLAS alpha),
+// so the caller can skip the separate ggml_cuda_op_mul_mat_scale pass
 static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
     GGML_TENSOR_BINARY_OP_LOCALS
 
@@ -2289,18 +2288,6 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         fusion.prec_src1 = ggml_prec_get_src(dst, 1);
     }
 
-    // Runs a route that does not apply the weight scale and returns whether the weight scale has been applied.
-    // With a dst that is not F32 the scale must be applied before rounding, so the route writes an F32 result into a temporary buffer, which is then scaled and rounded into dst once.
-    const bool scale_via_f32 = dst->type != GGML_TYPE_F32 && ggml_get_src_scale(dst, 0) != nullptr;
-    const auto mul_mat_unscaled = [&](const auto & mul_mat) -> bool {
-        if (scale_via_f32) {
-            ggml_cuda_mul_mat_via_f32(ctx, dst, mul_mat);
-            return true;
-        }
-        mul_mat(dst);
-        return false;
-    };
-
     // If src0 is a temporary compute buffer it may have some padding that needs to be cleared for mul_mat_vec_q or mul_mat_q.
     // But if src0 is also a view of another tensor then this cannot be done safely because it may overwrite valid tensor data.
     // Therefore, in such cases use cuBLAS.
@@ -2309,7 +2296,7 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     // MMVQ, MMQ and MMVF (BF16 and FP8 weights) also read a BF16 src1, MMF only an F32 src1
     if (bad_padding_clear || (src1->type != GGML_TYPE_F32 && src1->type != GGML_TYPE_BF16) ||
             (dst->type != GGML_TYPE_F32 && dst->type != GGML_TYPE_BF16)) {
-        return mul_mat_unscaled([&](ggml_tensor * d) { ggml_cuda_mul_mat_cublas(ctx, src0, src1, d); });
+        return ggml_cuda_mul_mat_cublas(ctx, src0, src1, dst);
     }
 
     const int cc        = ggml_cuda_info().devices[ctx.device].cc;
@@ -2321,72 +2308,55 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     if (!use_mmq_few && ggml_cuda_should_use_mmvf(src0, src1->type, dst->type, cc, warp_size, ne11, /*mul_mat_id =*/ false)) {
         // The custom vector kernel can be used over batched cuBLAS GEMM.
         // But this is only faster for GPUs without tensor cores or with a thin src0 matrix (particularly KQV in attention)
-        return mul_mat_unscaled([&](ggml_tensor * d) { ggml_cuda_mul_mat_vec_f(ctx, src0, src1, nullptr, d); });
+        ggml_cuda_mul_mat_vec_f(ctx, src0, src1, nullptr, dst);
+        return false;
     }
     // A transposed vector can still use MMVF (i.e. ne01 == 1)
     if (ne01 == 1 && ne11 > MMVF_MAX_BATCH_SIZE && ne2 == 1 && ne3 == 1
             && src0->type == GGML_TYPE_F32
             && ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous(dst)
             && ggml_cuda_should_use_mmvf(src1, src0->type, dst->type, cc, warp_size, /*ne11 =*/ 1, /*mul_mat_id =*/ false)) {
-        return mul_mat_unscaled([&](ggml_tensor * d) {
-            ggml_tensor dst_vec = *d;
-            dst_vec.ne[0] = ne11;
-            dst_vec.ne[1] = 1;
-            dst_vec.nb[1] = dst_vec.nb[0]*ne11;
-            dst_vec.nb[2] = dst_vec.nb[1];
-            dst_vec.nb[3] = dst_vec.nb[1];
-            ggml_cuda_mul_mat_vec_f(ctx, src1, src0, nullptr, &dst_vec);
-        });
+        ggml_tensor dst_vec = *dst;
+        dst_vec.ne[0] = ne11;
+        dst_vec.ne[1] = 1;
+        dst_vec.nb[1] = dst_vec.nb[0]*ne11;
+        dst_vec.nb[2] = dst_vec.nb[1];
+        dst_vec.nb[3] = dst_vec.nb[1];
+        ggml_cuda_mul_mat_vec_f(ctx, src1, src0, nullptr, &dst_vec);
+        return false;
     }
     if (src1->type == GGML_TYPE_F32 && ggml_cuda_should_use_mmf(src0->type, cc, warp_size, src0->ne, src0->nb, ne11, /*mul_mat_id =*/ false)) {
         if (dst->type != GGML_TYPE_F32) {
-            // MMF writes only F32, the weight scale is applied while rounding
-            ggml_cuda_mul_mat_via_f32(ctx, dst, [&](ggml_tensor * dst_f32) {
+            // MMF writes only F32
+            ggml_cuda_mul_mat_via_type(ctx, dst, GGML_TYPE_F32, [&](ggml_tensor * dst_f32) {
                 ggml_cuda_mul_mat_f(ctx, src0, src1, nullptr, dst_f32);
             });
-            return scale_via_f32;
+            return false;
         }
         ggml_cuda_mul_mat_f(ctx, src0, src1, nullptr, dst);
         return false;
     }
     if (!use_mmq_few && ggml_cuda_should_use_mmvq(src0->type, cc, ne11)) {
-        if (!scale_fold || !ggml_cuda_should_fuse_mul_mat_vec_q(dst)) {
-            return mul_mat_unscaled([&](ggml_tensor * d) { ggml_cuda_mul_mat_vec_q(ctx, src0, src1, nullptr, d, nullptr); });
-        }
-        ggml_cuda_mul_mat_vec_q(ctx, src0, src1, nullptr, dst, &fusion);
-        return true;
+        const bool fold = scale_fold && ggml_cuda_should_fuse_mul_mat_vec_q(dst);
+        ggml_cuda_mul_mat_vec_q(ctx, src0, src1, nullptr, dst, fold ? &fusion : nullptr);
+        return fold;
     }
     if (use_mmq_few) {
-        if (!scale_fold) {
-            return mul_mat_unscaled([&](ggml_tensor * d) { ggml_cuda_mul_mat_q_few(ctx, src0, src1, nullptr, d); });
-        }
-        ggml_cuda_mul_mat_q_few(ctx, src0, src1, nullptr, dst, &fusion);
-        return true;
+        ggml_cuda_mul_mat_q_few(ctx, src0, src1, nullptr, dst, scale_fold ? &fusion : nullptr);
+        return scale_fold;
     }
     if (ggml_cuda_should_use_mmq(src0->type, cc, ne11, /*n_experts =*/ 0)) {
-        if (!scale_fold) {
-            return mul_mat_unscaled([&](ggml_tensor * d) { ggml_cuda_mul_mat_q(ctx, src0, src1, nullptr, d, nullptr); });
-        }
-        ggml_cuda_mul_mat_q(ctx, src0, src1, nullptr, dst, &fusion);
-        return true;
+        ggml_cuda_mul_mat_q(ctx, src0, src1, nullptr, dst, scale_fold ? &fusion : nullptr);
+        return scale_fold;
     }
     if (src0->type == GGML_TYPE_F8_E4M3 && ggml_prec_get_acc(dst) != GGML_PREC_F32) {
         const ggml_tensor * w_scale      = ggml_get_src_scale(dst, 0);
         const ggml_tensor * weight_scale = w_scale && ggml_nelements(w_scale) == 1 ? w_scale : nullptr;
-        if (weight_scale || !scale_via_f32) {
-            if (ggml_cuda_mul_mat_fp8(ctx, src0, src1, dst, weight_scale)) {
-                return weight_scale != nullptr;
-            }
-        } else {
-            // cuBLASLt applies only a per-tensor weight scale (cuBLAS if cuBLASLt can not be used)
-            return mul_mat_unscaled([&](ggml_tensor * d) {
-                if (!ggml_cuda_mul_mat_fp8(ctx, src0, src1, d, nullptr)) {
-                    ggml_cuda_mul_mat_cublas(ctx, src0, src1, d);
-                }
-            });
+        if (ggml_cuda_mul_mat_fp8(ctx, src0, src1, dst, weight_scale)) {
+            return weight_scale != nullptr;
         }
     }
-    return mul_mat_unscaled([&](ggml_tensor * d) { ggml_cuda_mul_mat_cublas(ctx, src0, src1, d); });
+    return ggml_cuda_mul_mat_cublas(ctx, src0, src1, dst);
 }
 
 // returns true when ggml_cuda_mul_mat_id takes the fallback path that requires stream synchronization
@@ -2425,7 +2395,7 @@ static bool ggml_cuda_mul_mat_id_needs_sync(const ggml_tensor * dst, const int c
     return true;
 }
 
-// returns true if a scaled matmul applied its weight scale in-kernel (mmvq/mmq epilogue fold), or for a dst that is not F32 while rounding an F32 result
+// returns true if a scaled matmul applied its weight scale in-kernel (mmvq/mmq epilogue fold)
 static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * src0 = dst->src[0];
     const ggml_tensor * src1 = dst->src[1];
@@ -2449,17 +2419,6 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
         fusion.prec_src1 = ggml_prec_get_src(dst, 1);
     }
 
-    // Runs a route that does not apply the weight scale, see ggml_cuda_mul_mat. Returns whether the weight scale has been applied.
-    const bool scale_via_f32 = dst->type != GGML_TYPE_F32 && ggml_get_src_scale(dst, 0) != nullptr;
-    const auto mul_mat_unscaled = [&](const auto & mul_mat) -> bool {
-        if (scale_via_f32) {
-            ggml_cuda_mul_mat_via_f32(ctx, dst, mul_mat);
-            return true;
-        }
-        mul_mat(dst);
-        return false;
-    };
-
     // [TAG_MUL_MAT_ID_CUDA_GRAPHS]
     if ((src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16) && (dst->type == GGML_TYPE_F32 || dst->type == GGML_TYPE_BF16)) {
         // up to 24 tokens few-row MMQ is faster than MMQ, on DGX Spark also faster than MMVQ
@@ -2470,36 +2429,33 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
             if (ggml_is_quantized(src0->type)) {
                 const int mmvq_mmid_max = get_mmvq_mmid_max_batch(src0->type, cc);
                 if (ne2 <= mmvq_mmid_max) {
-                    if (!scale_fold || !ggml_cuda_should_fuse_mul_mat_vec_q(dst)) {
-                        return mul_mat_unscaled([&](ggml_tensor * d) { ggml_cuda_mul_mat_vec_q(ctx, src0, src1, ids, d, nullptr); });
-                    }
-                    ggml_cuda_mul_mat_vec_q(ctx, src0, src1, ids, dst, &fusion);
-                    return true;
+                    const bool fold = scale_fold && ggml_cuda_should_fuse_mul_mat_vec_q(dst);
+                    ggml_cuda_mul_mat_vec_q(ctx, src0, src1, ids, dst, fold ? &fusion : nullptr);
+                    return fold;
                 }
             } else if (ggml_cuda_should_use_mmvf(src0, src1->type, dst->type, cc, warp_size, ne2, /*mul_mat_id =*/ true)) {
-                return mul_mat_unscaled([&](ggml_tensor * d) { ggml_cuda_mul_mat_vec_f(ctx, src0, src1, ids, d); });
+                ggml_cuda_mul_mat_vec_f(ctx, src0, src1, ids, dst);
+                return false;
             }
         }
 
         if (use_mmq_few) {
-            return mul_mat_unscaled([&](ggml_tensor * d) { ggml_cuda_mul_mat_q_few(ctx, src0, src1, ids, d); });
+            ggml_cuda_mul_mat_q_few(ctx, src0, src1, ids, dst);
+            return false;
         }
 
         if (ggml_cuda_should_use_mmq(src0->type, cc, ne12, /*n_experts=*/ne02)) {
-            if (!scale_fold) {
-                return mul_mat_unscaled([&](ggml_tensor * d) { ggml_cuda_mul_mat_q(ctx, src0, src1, ids, d, nullptr); });
-            }
-            ggml_cuda_mul_mat_q(ctx, src0, src1, ids, dst, &fusion);
-            return true;
+            ggml_cuda_mul_mat_q(ctx, src0, src1, ids, dst, scale_fold ? &fusion : nullptr);
+            return scale_fold;
         }
 
         if (src1->type == GGML_TYPE_F32 && ggml_cuda_should_use_mmf(src0->type, cc, warp_size, src0->ne, src0->nb, src1->ne[2], /*mul_mat_id=*/true)) {
             if (dst->type != GGML_TYPE_F32) {
-                // MMF writes only F32, the weight scale is applied while rounding
-                ggml_cuda_mul_mat_via_f32(ctx, dst, [&](ggml_tensor * dst_f32) {
+                // MMF writes only F32
+                ggml_cuda_mul_mat_via_type(ctx, dst, GGML_TYPE_F32, [&](ggml_tensor * dst_f32) {
                     ggml_cuda_mul_mat_f(ctx, src0, src1, ids, dst_f32);
                 });
-                return scale_via_f32;
+                return false;
             }
             ggml_cuda_mul_mat_f(ctx, src0, src1, ids, dst);
             return false;
@@ -2634,32 +2590,22 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
         dst_data_cur  +=  dst_slice.nb[2];
     }
 
-    // a dst that is not F32 with a weight scale: the F32 result is copied into a temporary buffer, then scaled and rounded into dst once
-    ggml_cuda_pool_alloc<float> dst_f32(ctx.pool());
-    if (scale_via_f32) {
-        dst_f32.alloc(ggml_nelements(dst));
-    }
-    get_rows_cuda(dst_sorted.ptr, type_dst_sorted, ids_from_sorted, scale_via_f32 ? (void *) dst_f32.get() : dst->data,
-        scale_via_f32 ? GGML_TYPE_F32 : dst->type,
+    get_rows_cuda(dst_sorted.ptr, type_dst_sorted, ids_from_sorted, dst->data, dst->type,
         ne0, ne0*ts_dst_sorted, ne_get_rows*ne0*ts_dst_sorted, ne_get_rows*ne0*ts_dst_sorted,
         ne_get_rows, 1, 1, sizeof(int32_t), ne_get_rows*sizeof(int32_t), ne_get_rows*sizeof(int32_t),
-        scale_via_f32 ? ne0*sizeof(float)         : nb1,
-        scale_via_f32 ? ne0*ne1*sizeof(float)     : nb2,
-        scale_via_f32 ? ne0*ne1*ne2*sizeof(float) : nb3, stream);
-    if (scale_via_f32) {
-        GGML_ASSERT(ggml_is_contiguous(dst));
-        ggml_cuda_op_mul_mat_scale(ctx, dst, dst_f32.get());
-    }
-    return scale_via_f32;
+        nb1, nb2, nb3, stream);
+    return false;
 }
 
-// epilogue for a scaled MUL_MAT/MUL_MAT_ID (weight scale in src[2] dense / src[3] id): dst = x * scale, with x the F32 result (dst itself for an F32 dst, else a temporary buffer, which is rounded once here)
+// epilogue for a scaled MUL_MAT/MUL_MAT_ID (weight scale in src[2] dense / src[3] id)
 #define CUDA_MUL_MAT_SCALE_BLOCK_SIZE 256
-template <typename dst_t>
-static __global__ void mul_mat_scale_dense(const float * x, dst_t * dst, const float * scale,
+template <ggml_type type_dst>
+static __global__ void mul_mat_scale_dense(ggml_cuda_float_type_t<type_dst> * dst, const float * scale,
         int64_t ne0, int64_t ne1, int64_t ne2, int64_t ne3,
         int64_t sne0, int64_t sne1, int64_t sne2, int64_t sne3,
         size_t snb0, size_t snb1, size_t snb2, size_t snb3) {
+    typedef ggml_cuda_float_type_t<type_dst> dst_t;
+
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= ne0*ne1*ne2*ne3) {
         return;
@@ -2669,14 +2615,16 @@ static __global__ void mul_mat_scale_dense(const float * x, dst_t * dst, const f
     const int64_t i2 = (i / (ne0*ne1)) % ne2;
     const int64_t i3 = i / (ne0*ne1*ne2);
     const size_t si = (i0 % sne0)*snb0 + (i1 % sne1)*snb1 + (i2 % sne2)*snb2 + (i3 % sne3)*snb3;
-    dst[i] = ggml_cuda_cast<dst_t>(x[i] * *(const float *) ((const char *) scale + si));
+    dst[i] = ggml_cuda_cast<dst_t>(ggml_cuda_cast<float>(dst[i]) * *(const float *) ((const char *) scale + si));
 }
 
 // strides are in bytes; channel_stride is zero for per-expert scalar scales
-template <typename dst_t>
-static __global__ void mul_mat_scale_id(const float * x, dst_t * dst, const float * scale, const int32_t * ids,
+template <ggml_type type_dst>
+static __global__ void mul_mat_scale_id(ggml_cuda_float_type_t<type_dst> * dst, const float * scale, const int32_t * ids,
         int64_t ne0, int64_t ne1, int64_t ne2, int64_t ids_s0, int64_t ids_s1,
         size_t channel_stride, size_t expert_stride) {
+    typedef ggml_cuda_float_type_t<type_dst> dst_t;
+
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= ne0*ne1*ne2) {
         return;
@@ -2686,17 +2634,15 @@ static __global__ void mul_mat_scale_id(const float * x, dst_t * dst, const floa
     const int64_t i2 = i / (ne0*ne1);
     const int64_t expert = ids[i1*ids_s0 + i2*ids_s1];
     if (expert < 0) {
-        // no expert: the result stays unscaled, an F32 dst is updated in place
-        if constexpr (!std::is_same_v<dst_t, float>) {
-            dst[i] = ggml_cuda_cast<dst_t>(x[i]);
-        }
         return;
     }
-    dst[i] = ggml_cuda_cast<dst_t>(x[i] * *(const float *) ((const char *) scale + i0*channel_stride + expert*expert_stride));
+    dst[i] = ggml_cuda_cast<dst_t>(ggml_cuda_cast<float>(dst[i]) * *(const float *) ((const char *) scale + i0*channel_stride + expert*expert_stride));
 }
 
-template <typename dst_t>
-static void ggml_cuda_op_mul_mat_scale_impl(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const float * x) {
+template <ggml_type type_dst>
+static void ggml_cuda_op_mul_mat_scale_impl(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    typedef ggml_cuda_float_type_t<type_dst> dst_t;
+
     const bool is_id = dst->op == GGML_OP_MUL_MAT_ID;
     const ggml_tensor * scale = ggml_get_src_scale(dst, 0);
     GGML_ASSERT(scale != NULL && scale->type == GGML_TYPE_F32);
@@ -2717,29 +2663,31 @@ static void ggml_cuda_op_mul_mat_scale_impl(ggml_backend_cuda_context & ctx, ggm
         const ggml_tensor * ids = dst->src[2];
         const int64_t total  = ne0*ne1*ne2;
         const int64_t blocks = (total + CUDA_MUL_MAT_SCALE_BLOCK_SIZE - 1) / CUDA_MUL_MAT_SCALE_BLOCK_SIZE;
-        mul_mat_scale_id<<<blocks, CUDA_MUL_MAT_SCALE_BLOCK_SIZE, 0, stream>>>(
-            x, dst_d, scale_d, (const int32_t *) ids->data, ne0, ne1, ne2,
+        mul_mat_scale_id<type_dst><<<blocks, CUDA_MUL_MAT_SCALE_BLOCK_SIZE, 0, stream>>>(
+            dst_d, scale_d, (const int32_t *) ids->data, ne0, ne1, ne2,
             ids->nb[0]/sizeof(int32_t), ids->nb[1]/sizeof(int32_t),
             per_channel_expert ? scale->nb[0] : 0, per_channel_expert ? scale->nb[1] : per_expert ? scale->nb[0] : 0);
     } else {
         const int64_t total  = ne0*ne1*ne2*ne3;
         const int64_t blocks = (total + CUDA_MUL_MAT_SCALE_BLOCK_SIZE - 1) / CUDA_MUL_MAT_SCALE_BLOCK_SIZE;
-        mul_mat_scale_dense<<<blocks, CUDA_MUL_MAT_SCALE_BLOCK_SIZE, 0, stream>>>(
-            x, dst_d, scale_d, ne0, ne1, ne2, ne3,
+        mul_mat_scale_dense<type_dst><<<blocks, CUDA_MUL_MAT_SCALE_BLOCK_SIZE, 0, stream>>>(
+            dst_d, scale_d, ne0, ne1, ne2, ne3,
             scale->ne[0], scale->ne[1], scale->ne[2], scale->ne[3],
             scale->nb[0], scale->nb[1], scale->nb[2], scale->nb[3]);
     }
     CUDA_CHECK(cudaGetLastError());
 }
 
-// applies the weight scale to the F32 result x of a MUL_MAT/MUL_MAT_ID: in place for an F32 dst (x == dst->data), else from a temporary buffer, rounding once (see ggml_cuda_mul_mat_via_f32)
-static void ggml_cuda_op_mul_mat_scale(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const float * x) {
-    if (dst->type == GGML_TYPE_BF16) {
-        GGML_ASSERT((const void *) x != dst->data);
-        ggml_cuda_op_mul_mat_scale_impl<nv_bfloat16>(ctx, dst, x);
-    } else {
-        GGML_ASSERT(dst->type == GGML_TYPE_F32 && (const void *) x == dst->data);
-        ggml_cuda_op_mul_mat_scale_impl<float>(ctx, dst, x);
+static void ggml_cuda_op_mul_mat_scale(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    switch (dst->type) {
+        case GGML_TYPE_F32:
+            ggml_cuda_op_mul_mat_scale_impl<GGML_TYPE_F32>(ctx, dst);
+            break;
+        case GGML_TYPE_BF16:
+            ggml_cuda_op_mul_mat_scale_impl<GGML_TYPE_BF16>(ctx, dst);
+            break;
+        default:
+            GGML_ABORT("fatal error");
     }
 }
 
@@ -2937,13 +2885,13 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
         case GGML_OP_MUL_MAT: {
                 const bool scale_folded = ggml_cuda_mul_mat(ctx, dst->src[0], dst->src[1], dst);
                 if (ggml_get_src_scale(dst, 0) != NULL && !scale_folded) {
-                    ggml_cuda_op_mul_mat_scale(ctx, dst, (const float *) dst->data);
+                    ggml_cuda_op_mul_mat_scale(ctx, dst);
                 }
             } break;
         case GGML_OP_MUL_MAT_ID: {
                 const bool scale_folded = ggml_cuda_mul_mat_id(ctx, dst);
                 if (ggml_get_src_scale(dst, 0) != NULL && !scale_folded) {
-                    ggml_cuda_op_mul_mat_scale(ctx, dst, (const float *) dst->data);
+                    ggml_cuda_op_mul_mat_scale(ctx, dst);
                 }
             } break;
         case GGML_OP_OUT_PROD:
