@@ -744,6 +744,7 @@ struct mtmd_model_loader {
                         if (min_pixels <= 0 || max_pixels < min_pixels) {
                             throw std::runtime_error(mtmd_format("%s: invalid image min/max pixels %d/%d\n", __func__, min_pixels, max_pixels));
                         }
+                        get_u32(KEY_IMAGE_INPUT_MAX_PIXELS, hparams.image_input_max_pixels, false);
                         const int patch_area = hparams.patch_size * hparams.patch_size * hparams.n_merge * hparams.n_merge;
                         hparams.set_limit_image_tokens(min_pixels / patch_area, std::min(4096, max_pixels / patch_area));
                         hparams.set_default_max_tokens(46*46);

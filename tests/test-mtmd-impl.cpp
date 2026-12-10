@@ -140,6 +140,35 @@ static std::string image_size_to_str(const mtmd_image_size & size) {
     return std::to_string(size.width) + "x" + std::to_string(size.height);
 }
 
+MAKE_TEST(test_image_preprocessor_lfm3vl_input_max_pixels) {
+    mtmd_hparams hparams;
+    hparams.patch_size       = 16;
+    hparams.n_merge          = 2;
+    hparams.image_resize_pad = PAD_NONE;
+    hparams.set_image_resize_algo(RESIZE_ALGO_BICUBIC, true);
+    hparams.set_limit_image_tokens(64, 4096);
+    hparams.image_input_max_pixels = 1638400;
+    const mtmd_image_preprocessor_lfm3vl preproc(hparams);
+
+    // { image size, expected size from the d1 reference: media.py cap_pixels, then its image processor }
+    const std::vector<std::pair<mtmd_image_size, mtmd_image_size>> cases = {
+        { { 2000, 1500 }, { 1472, 1120 } }, // capped to 1478x1108 first
+        { { 4032, 3024 }, { 1472, 1120 } },
+        { { 1280, 1280 }, { 1280, 1280 } }, // exactly the cap
+        { { 3000,  500 }, { 3008,  512 } },
+    };
+    for (const auto & [size, expected] : cases) {
+        mtmd_image_u8 img;
+        img.set_size(size, true);
+        const mtmd_image_preproc_out out = preproc.preprocess(img);
+        if (!t.assert_equal(image_size_to_str(size) + " entries", (size_t) 1, out.entries.size())) {
+            continue;
+        }
+        t.assert_equal(image_size_to_str(size), image_size_to_str(expected),
+            image_size_to_str({ out.entries[0].nx(), out.entries[0].ny() }));
+    }
+}
+
 static std::string resize_algo_to_str(resize_algo algo) {
     std::string str;
     switch (algo & ~RESIZE_ALGO_FLAG_TORCH) {
@@ -566,16 +595,16 @@ MAKE_TEST(test_video_sequence_qwen3vl) {
 
     // { source video, expected frame size and sequence from Qwen3VLProcessor (transformers 4.57.1) }
     const std::vector<std::tuple<mtmd_helper_video_stream_info, mtmd_image_size, std::string>> cases = {
-        { {  720, 358, 24.0f, 240, -1.0f }, { 704, 352 },
+        { {  720, 358, 24.0f, 240, -1.0f, 0, 0 }, { 704, 352 },
             "<0.3 seconds>[0][13]<1.3 seconds>[25][38]<2.4 seconds>[50][63]<3.4 seconds>[75][88]<4.5 seconds>[101][113]"
             "<5.5 seconds>[126][138]<6.6 seconds>[151][164]<7.6 seconds>[176][189]<8.6 seconds>[201][214]<9.7 seconds>[226][239]" },
         // odd frame count: the last group repeats its last frame
-        { {  640, 480, 10.0f,  35, -1.0f }, { 640, 480 },
+        { {  640, 480, 10.0f,  35, -1.0f, 0, 0 }, { 640, 480 },
             "<0.3 seconds>[0][6]<1.4 seconds>[11][17]<2.5 seconds>[23][28]<3.4 seconds>[34]" },
         // fewer frames than the minimum of 4
-        { {  320, 240, 30.0f,   3, -1.0f }, { 320, 256 },
+        { {  320, 240, 30.0f,   3, -1.0f, 0, 0 }, { 320, 256 },
             "<0.0 seconds>[0][1]<0.1 seconds>[2]" },
-        { { 1280, 720, 30000.0f / 1001.0f, 300, -1.0f }, { 1280, 704 },
+        { { 1280, 720, 30000.0f / 1001.0f, 300, -1.0f, 0, 0 }, { 1280, 704 },
             "<0.3 seconds>[0][16]<1.3 seconds>[31][47]<2.4 seconds>[63][79]<3.4 seconds>[94][110]<4.5 seconds>[126][142]"
             "<5.5 seconds>[157][173]<6.6 seconds>[189][205]<7.6 seconds>[220][236]<8.7 seconds>[252][268]<9.7 seconds>[283][299]" },
     };
@@ -598,7 +627,7 @@ MAKE_TEST(test_video_sequence_lfm3_omni) {
     hparams.n_merge = 2;
     const mtmd_image_preprocessor_lfm3vl preproc(hparams);
 
-    const mtmd_helper_video_stream_info src = { 64, 64, 2.0f, 9, -1.0f };
+    const mtmd_helper_video_stream_info src = { 64, 64, 2.0f, 9, -1.0f, 0, 0 };
     const mtmd_video_config cfg = mtmd_video_config_init(MTMD_VIDEO_TEMPLATE_LFM3_OMNI, &preproc, src.width, src.height, src.n_frames, src.fps);
     test_video_source video(src.n_frames);
     video.configure(cfg, src, 0.0f);
@@ -618,9 +647,9 @@ MAKE_TEST(test_video_sequence_sample_by_index) {
 
     // { source video, frames in the source, expected sequence, expected number of skipped frames }
     const std::vector<std::tuple<mtmd_helper_video_stream_info, int32_t, std::string, int32_t>> cases = {
-        { { 64, 64, 8.0f, 16, -1.0f }, 16, "Video:[0][0m0.00s][4][8][0m1.00s][12]", 9 },
+        { { 64, 64, 8.0f, 16, -1.0f, 0, 0 }, 16, "Video:[0][0m0.00s][4][8][0m1.00s][12]", 9 },
         // unknown length: every frame is kept
-        { { 64, 64, 8.0f, -1, -1.0f },  3, "Video:[0][0m0.00s][1][2]", 0 },
+        { { 64, 64, 8.0f, -1, -1.0f, 0, 0 },  3, "Video:[0][0m0.00s][1][2]", 0 },
     };
 
     for (const auto & [src, n_frames, expected, expected_skipped] : cases) {
@@ -638,6 +667,30 @@ MAKE_TEST(test_video_sequence_sample_by_index) {
 //
 // mtmd_audio
 //
+
+MAKE_TEST(test_audio_resample_sinc) {
+    // { source rate, { index, expected sample at 16 kHz from the d1 reference: media.py resampled } }
+    const std::vector<std::pair<int32_t, std::vector<std::pair<size_t, float>>>> cases = {
+        { 24000, { { 0, 0.03031061f }, { 1, 0.3568525f }, { 7, 0.745156f  }, { 100, -0.8002395f }, { 401, 0.3633046f }, { 798, -0.3846135f }, { 799, -0.3568525f } } },
+        { 44100, { { 0, 0.04311183f }, { 1, 0.3561076f }, { 7, 0.7451321f }, { 100, -0.8002676f }, { 401, 0.363288f  }, { 798, -0.3847996f }, { 799, -0.3561094f } } },
+    };
+    for (const auto & [rate, expected] : cases) {
+        // 50 ms of 440 Hz and 3 kHz
+        const double pi = 3.14159265358979323846;
+        std::vector<float> pcm(rate / 20);
+        for (size_t i = 0; i < pcm.size(); i++) {
+            pcm[i] = (float) (0.5 * std::sin(2 * pi * 440 * i / rate) + 0.3 * std::sin(2 * pi * 3000 * i / rate));
+        }
+        const std::vector<float> out = mtmd_helper_resample_sinc(pcm, rate, 16000);
+        const std::string name = std::to_string(rate) + " Hz";
+        if (!t.assert_equal(name + " samples", (size_t) 800, out.size())) {
+            continue;
+        }
+        for (const auto & [i, value] : expected) {
+            t.assert_true(name + " sample " + std::to_string(i), std::fabs(out[i] - value) < 1e-5f);
+        }
+    }
+}
 
 MAKE_TEST(test_audio_preprocessor_whisper_chunks) {
     mtmd_hparams hparams;
