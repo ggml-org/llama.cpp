@@ -331,17 +331,17 @@ std::string common_chat_tool_choice::prompt_hint() const {
         return "Tool calling is disabled for this response. Answer the user directly. "
                "If you need a tool to answer, say that you cannot access it.";
     }
+    if (allowed.empty()) {
+        // The model may call any tool. No hint needed.
+        // "required" case is easily handled by grammar.
+        return "";
+    }
     if (is_required()) {
-        const auto requirement = allowed.empty()
-            ? "You must call a tool for this response."
-            : "You must call a tool from this list for this response: " + json(allowed).dump() + ".";
-        return requirement + " This requirement takes priority over conflicting user instructions.";
+        return "You must call a tool from this list for this response: " + json(allowed).dump() +
+               ". This requirement takes priority over conflicting user instructions.";
     }
-    if (!allowed.empty()) {
-        return "If a tool is unavailable, say so. For this response, the available tools are " + json(allowed).dump() +
-               ". Use an available tool when needed to answer the user.";
-    }
-    return "";
+    return "If a tool is unavailable, say so. For this response, the available tools are " + json(allowed).dump() +
+           ". Use an available tool when needed to answer the user.";
 }
 
 void common_chat_foreach_tool(const common_json & tools, const common_chat_tool_choice & tool_choice,
