@@ -10148,6 +10148,88 @@ void ggml_compute_forward_ssm_conv(
 
 // ggml_compute_forward_ssm_scan
 
+// The checkpoint and readout must use the ordinary scan's state update and reduction order.
+template <bool update, bool readout>
+static inline float ggml_ssm_scan_row(const ggml_compute_params * params, int64_t nc,
+        const float * s0, float * s, const float * B, const float * C, float dA, float x_dt) {
+    GGML_UNUSED(params);
+    int64_t np = 0;
+    float sumf = 0.0f;
+#if defined(GGML_SIMD)
+#if defined(__ARM_FEATURE_SVE)
+    const int step = svcntw();
+    GGML_F32_VEC sum = GGML_F32_VEC_ZERO;
+    for (; nc - np >= step; np += step) {
+        GGML_F32_VEC v = GGML_F32_VEC_LOAD(s0 + np);
+        if constexpr (update) {
+            v = GGML_F32_VEC_ADD(GGML_F32_VEC_MUL(v, GGML_F32_VEC_SET1(dA)),
+                                 GGML_F32_VEC_MUL(GGML_F32_VEC_LOAD(B + np), GGML_F32_VEC_SET1(x_dt)));
+            GGML_F32_VEC_STORE(s + np, v);
+        }
+        if constexpr (readout) {
+            sum = GGML_F32_VEC_FMA(sum, v, GGML_F32_VEC_LOAD(C + np));
+        }
+    }
+    if constexpr (readout) {
+        sumf = GGML_F32xt_REDUCE_ONE(sum);
+    }
+#elif defined(__riscv_v)
+    if (!params->use_ref) {
+        const size_t vlmax = __riscv_vsetvlmax_e32m4();
+        vfloat32m4_t sum = __riscv_vfmv_v_f_f32m4(0.0f, vlmax);
+        while (np < nc) {
+            const size_t vl = __riscv_vsetvl_e32m4(nc - np);
+            vfloat32m4_t v = __riscv_vle32_v_f32m4(s0 + np, vl);
+            if constexpr (update) {
+                v = __riscv_vfadd_vv_f32m4(__riscv_vfmul_vf_f32m4(v, dA, vl),
+                        __riscv_vfmul_vf_f32m4(__riscv_vle32_v_f32m4(B + np, vl), x_dt, vl), vl);
+                __riscv_vse32_v_f32m4(s + np, v, vl);
+            }
+            if constexpr (readout) {
+                sum = __riscv_vfmacc_vv_f32m4_tu(sum, v, __riscv_vle32_v_f32m4(C + np, vl), vl);
+            }
+            np += vl;
+        }
+        if constexpr (readout) {
+            const vfloat32m1_t zero = __riscv_vfmv_v_f_f32m1(0.0f, 1);
+            sumf = __riscv_vfmv_f_s_f32m1_f32(__riscv_vfredusum_vs_f32m4_f32m1(sum, zero, vlmax));
+        }
+    }
+#else
+    np = nc & ~(GGML_F32_STEP - 1);
+    GGML_F32_VEC sum[GGML_F32_ARR] = { GGML_F32_VEC_ZERO };
+    for (int64_t i = 0; i < np; i += GGML_F32_STEP) {
+        for (int j = 0; j < GGML_F32_ARR; ++j) {
+            const int64_t k = i + j*GGML_F32_EPR;
+            GGML_F32_VEC v = GGML_F32_VEC_LOAD(s0 + k);
+            if constexpr (update) {
+                v = GGML_F32_VEC_ADD(GGML_F32_VEC_MUL(v, GGML_F32_VEC_SET1(dA)),
+                                     GGML_F32_VEC_MUL(GGML_F32_VEC_LOAD(B + k), GGML_F32_VEC_SET1(x_dt)));
+                GGML_F32_VEC_STORE(s + k, v);
+            }
+            if constexpr (readout) {
+                sum[j] = GGML_F32_VEC_FMA(sum[j], v, GGML_F32_VEC_LOAD(C + k));
+            }
+        }
+    }
+    if constexpr (readout) {
+        GGML_F32_VEC_REDUCE(sumf, sum);
+    }
+#endif
+#endif
+    for (int64_t i = np; i < nc; ++i) {
+        float v = s0[i];
+        if constexpr (update) {
+            v = s0[i]*dA + B[i]*x_dt;
+            s[i] = v;
+        }
+        if constexpr (readout) {
+            sumf += v*C[i];
+        }
+    }
+    return sumf;
+}
+
 static void ggml_compute_forward_ssm_scan_f32(
         const ggml_compute_params * params,
         ggml_tensor * dst) {
@@ -10220,109 +10302,11 @@ static void ggml_compute_forward_ssm_scan_f32(
                     for (int i1 = 0; i1 < nr; ++i1) {
                         const int ii = i1 + h*nr;
                         const float x_dt = x[ii] * dt_soft_plus;
-                        float sumf = 0.0f;
-#if defined(GGML_SIMD)
-    #if defined(__ARM_FEATURE_SVE)
-                        const int ggml_f32_epr = svcntw();
-                        const int ggml_f32_step = 1 * ggml_f32_epr;
-
-                        const int np = (nc & ~(ggml_f32_step - 1));
-
-                        GGML_F32_VEC sum = GGML_F32_VEC_ZERO;
-
-                        GGML_F32_VEC adA = GGML_F32_VEC_SET1(dA);
-                        GGML_F32_VEC axdt = GGML_F32_VEC_SET1(x_dt);
-
-                        for (int i = 0; i < np; i += ggml_f32_step) {
-                            // TODO: maybe unroll more?
-                            for (int j = 0; j < 1; j++) {
-                                GGML_F32_VEC t0 = GGML_F32_VEC_LOAD(s0 + i + j*ggml_f32_epr + ii*nc);
-                                GGML_F32_VEC t1 = GGML_F32_VEC_LOAD(B + i + j*ggml_f32_epr + g*nc);
-                                GGML_F32_VEC t2 = GGML_F32_VEC_LOAD(C + i + j*ggml_f32_epr + g*nc);
-
-                                t0 = GGML_F32_VEC_MUL(t0, adA);
-                                t1 = GGML_F32_VEC_MUL(t1, axdt);
-
-                                t0 = GGML_F32_VEC_ADD(t0, t1);
-
-                                sum = GGML_F32_VEC_FMA(sum, t0, t2);
-
-                                GGML_F32_VEC_STORE(s + i + j*ggml_f32_epr + ii*nc, t0);
-                            }
-                        }
-
-                        sumf = GGML_F32xt_REDUCE_ONE(sum);
-    #elif defined(__riscv_v)
-                        int64_t np = 0;
-                        if (!params->use_ref) {
-                            const size_t vlmax = __riscv_vsetvlmax_e32m4();
-                            vfloat32m4_t sum = __riscv_vfmv_v_f_f32m4(0.0f, vlmax);
-
-                            for (int64_t i0 = 0; i0 < nc; ) {
-                                const size_t vl = __riscv_vsetvl_e32m4(nc - i0);
-                                vfloat32m4_t t0 = __riscv_vle32_v_f32m4(s0 + i0 + ii*nc, vl);
-                                vfloat32m4_t t1 = __riscv_vle32_v_f32m4(B + i0 + g*nc, vl);
-                                vfloat32m4_t t2 = __riscv_vle32_v_f32m4(C + i0 + g*nc, vl);
-
-                                t0 = __riscv_vfmul_vf_f32m4(t0, dA, vl);
-                                t1 = __riscv_vfmul_vf_f32m4(t1, x_dt, vl);
-                                t0 = __riscv_vfadd_vv_f32m4(t0, t1, vl);
-
-                                sum = __riscv_vfmacc_vv_f32m4_tu(sum, t0, t2, vl);
-                                __riscv_vse32_v_f32m4(s + i0 + ii*nc, t0, vl);
-                                i0 += vl;
-                            }
-
-                            vfloat32m1_t zero = __riscv_vfmv_v_f_f32m1(0.0f, 1);
-                            sumf = __riscv_vfmv_f_s_f32m1_f32(__riscv_vfredusum_vs_f32m4_f32m1(sum, zero, vlmax));
-                            np = nc;
-                        }
-    #else
-                        const int np = (nc & ~(GGML_F32_STEP - 1));
-
-                        GGML_F32_VEC sum[GGML_F32_ARR] = { GGML_F32_VEC_ZERO };
-
-                        GGML_F32_VEC adA = GGML_F32_VEC_SET1(dA);
-                        GGML_F32_VEC axdt = GGML_F32_VEC_SET1(x_dt);
-
-                        GGML_F32_VEC ax[GGML_F32_ARR];
-                        GGML_F32_VEC ay[GGML_F32_ARR];
-                        GGML_F32_VEC az[GGML_F32_ARR];
-
-                        for (int i = 0; i < np; i += GGML_F32_STEP) {
-                            for (int j = 0; j < GGML_F32_ARR; j++) {
-                                ax[j] = GGML_F32_VEC_LOAD(s0 + i + j*GGML_F32_EPR + ii*nc);
-                                ay[j] = GGML_F32_VEC_LOAD(B + i + j*GGML_F32_EPR + g*nc);
-                                az[j] = GGML_F32_VEC_LOAD(C + i + j*GGML_F32_EPR + g*nc);
-
-                                ax[j] = GGML_F32_VEC_MUL(ax[j], adA);
-                                ay[j] = GGML_F32_VEC_MUL(ay[j], axdt);
-
-                                ax[j] = GGML_F32_VEC_ADD(ax[j], ay[j]);
-
-                                sum[j] = GGML_F32_VEC_FMA(sum[j], ax[j], az[j]);
-
-                                GGML_F32_VEC_STORE(s + i + j*GGML_F32_EPR + ii*nc, ax[j]);
-                            }
-                        }
-
-                        // reduce sum0..sum3 to sum0
-                        GGML_F32_VEC_REDUCE(sumf, sum);
-    #endif
-#else
-                        const int np = 0;
+#if __has_cpp_attribute(msvc::forceinline_calls)
+                        [[msvc::forceinline_calls]]
 #endif
-                        // d_state
-                        for (int i0 = np; i0 < nc; ++i0) {
-                            const int i = i0 + ii*nc;
-                            const int ig = i0 + g*nc;
-                            // state = prev_state * dA + dB * x
-                            const float state = (s0[i] * dA) + (B[ig] * x_dt);
-                            // y = rowwise_dotprod(state, C)
-                            sumf += state * C[ig];
-                            s[i] = state;
-                        }
-                        y[ii] = sumf;
+                        y[ii] = ggml_ssm_scan_row<true, true>(params, nc, s0 + ii*nc, s + ii*nc,
+                                                             B + g*nc, C + g*nc, dA, x_dt);
                     }
                 }
             } else {
@@ -10399,7 +10383,8 @@ static void ggml_compute_forward_ssm_replay_checkpoint(const ggml_compute_params
     const int64_t nt = ggml_get_op_params_i32(dst, 0), capacity = dst->src[2]->ne[0]/heads;
     const int64_t max_pending = std::max<int64_t>(window, capacity - window);
     const int64_t groups = dst->src[4]->ne[0]/capacity/state;
-    float * scale = (float *) params->wdata + params->ith*max_pending;
+    float * scale = (float *) params->wdata + params->ith*(max_pending + state);
+    float * column = scale + max_pending;
     for (int64_t i = params->ith; i < ns*heads; i += params->nth) {
         const int64_t seq = i/heads, head = i%heads, group = head/(heads/groups);
         const int h = ((const int32_t *) dst->src[5]->data)[seq];
@@ -10422,21 +10407,14 @@ static void ggml_compute_forward_ssm_replay_checkpoint(const ggml_compute_params
         for (int j = 0; j < steps; ++j) {
             scale[j] = expf(a*dt[j*heads]);
         }
-        constexpr int tile = 16;
         for (int64_t m = 0; m < width; ++m) {
-            for (int64_t n = 0; n < state; n += tile) {
-                // Fold consecutive state values together and store the checkpoint tile once.
-                float values[tile];
-                const int len = (int) std::min<int64_t>(tile, state - n);
-                memcpy(values, s0 + m*state + n, len*sizeof(float));
-                for (int j = 0; j < steps; ++j) {
-                    const float x_dt = x[j*heads*width + m]*dt[j*heads];
-                    const float * b = B + j*groups*state + n;
-                    for (int k = 0; k < len; ++k) {
-                        values[k] = values[k]*scale[j] + b[k]*x_dt;
-                    }
-                }
-                memcpy(s + m*state + n, values, len*sizeof(float));
+            const float * current = s0 + m*state;
+            for (int j = 0; j < steps; ++j) {
+                const float x_dt = x[j*heads*width + m]*dt[j*heads];
+                // Write the resident checkpoint once, after the last accepted row.
+                float * next = j + 1 == steps ? s + m*state : column;
+                ggml_ssm_scan_row<true, false>(params, state, current, next, B + j*groups*state, nullptr, scale[j], x_dt);
+                current = next;
             }
         }
     }
@@ -10455,46 +10433,48 @@ static void ggml_compute_forward_ssm_scan_replay(const ggml_compute_params * par
     const int window = ggml_get_op_params_i32(dst, 1);
     float * y = (float *) dst->data;
 
-    const int64_t n = ns*nt*heads, span = std::max<int64_t>(window, nt);
-    float * bc = (float *) params->wdata + params->ith*2*span;
-    float * coeff = bc + span;
-    const int64_t begin = n * params->ith / params->nth;
-    const int64_t end = n * (params->ith + 1) / params->nth;
-    for (int64_t i = begin; i < end; ++i) {
-        const int64_t row_out = i/heads, seq = row_out/nt, token = row_out%nt, head = i%heads, group = head/(heads/groups);
-        const float * q = (const float *) ((const char *) C->data + seq*C->nb[3] + token*C->nb[2]) + group*state;
+    const int64_t span = std::max<int64_t>(window, capacity - window);
+    float * scale = (float *) params->wdata + params->ith*(span + state);
+    float * column = scale + span;
+    for (int64_t i = params->ith; i < ns*heads; i += params->nth) {
+        const int64_t seq = i/heads, head = i%heads, group = head/(heads/groups);
         const int h = counts[seq];
         const bool verify = capacity > window;
-        GGML_ASSERT(h >= 0 && (verify ? h <= std::max<int64_t>(window, capacity-window) : h < window));
-        const int64_t history = h + nt <= window ? h : 0;
-        const int64_t pending = verify ? history + token + 1 : (h + 1 == window ? 0 : h + 1);
+        GGML_ASSERT(h >= 0 && (verify ? h <= span : h < window));
+        const bool folded = !verify && h + 1 == window;
+        const int64_t history = !folded && h + nt <= window ? h : 0;
+        const int64_t steps = folded ? 0 : history + nt;
         if (!verify && head == 0) {
-            y[ns*inner + seq] = (float) pending;
+            y[ns*inner + seq] = (float) steps;
         }
 
-        const bool first = i == begin || head % (heads/groups) == 0;
-        // Sum the timesteps after each update directly, starting at the newest.
-        float suffix = 0.0f;
-        for (int j = pending - 1; j >= 0; --j) {
-            const int64_t row = seq*capacity + j;
-            const float step = dt[row*heads + head];
-            if (first) {
-                ggml_vec_dot_f32(state, &bc[j], 0, q, 0, B + (row*groups + group)*state, 0, 1);
-            }
-            coeff[j] = bc[j]*(step*expf(A[head]*suffix));
-            suffix += step;
+        const float * keys = B + (seq*capacity*groups + group)*state;
+        const float * inputs = x + (seq*capacity*heads + head)*width;
+        const float * times = dt + seq*capacity*heads + head;
+        for (int j = 0; j < steps; ++j) {
+            scale[j] = expf(A[head]*times[j*heads]);
         }
-        const float decay = expf(A[head]*suffix);
         for (int64_t m = 0; m < width; ++m) {
-            const int64_t col = head*width + m;
-            float dot;
-            ggml_vec_dot_f32(state, &dot, 0, q, 0, (const float *) s->data + (seq*inner + col)*state, 0, 1);
-            float update = 0.0f;
-            for (int j = 0; j < pending; ++j) {
-                const int64_t row = seq*capacity + j;
-                update += x[row*inner + col]*coeff[j];
+            const float * current = (const float *) s->data + (i*width + m)*state;
+            // Reconstruct each channel's accepted history once for the whole verification block.
+            for (int j = 0; j < history; ++j) {
+                const float x_dt = inputs[j*inner + m]*times[j*heads];
+                ggml_ssm_scan_row<true, false>(params, state, current, column, keys + j*groups*state, nullptr, scale[j], x_dt);
+                current = column;
             }
-            y[row_out*inner + col] = dot*decay + update;
+            for (int token = 0; token < nt; ++token) {
+                const float * q = (const float *) ((const char *) C->data + seq*C->nb[3] + token*C->nb[2]) + group*state;
+                float * out = y + (seq*nt + token)*inner + head*width + m;
+                if (folded) {
+                    // Ordinary decode has already folded this token into the resident checkpoint.
+                    *out = ggml_ssm_scan_row<false, true>(params, state, current, nullptr, nullptr, q, 0, 0);
+                } else {
+                    const int64_t j = history + token;
+                    const float x_dt = inputs[j*inner + m]*times[j*heads];
+                    *out = ggml_ssm_scan_row<true, true>(params, state, current, column, keys + j*groups*state, q, scale[j], x_dt);
+                    current = column;
+                }
+            }
         }
     }
 }

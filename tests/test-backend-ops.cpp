@@ -5965,6 +5965,8 @@ struct test_ssm_scan_replay_verify : public test_ssm_scan_replay_error {
         : test_ssm_scan_replay_error(16, 64, 32, 4, 2, nt, 2, h0), max_query(max_query), h{h0, h1} {}
 
     std::string op_desc(ggml_tensor *) override { return "SSM_SCAN_REPLAY_VERIFY"; }
+    // With an empty history both scans start from the same state on this backend.
+    double max_err() override { return h[0] == 0 && h[1] == 0 ? 0.0 : test_ssm_scan_replay_error::max_err(); }
     std::string vars() override { return test_ssm_scan_replay::vars() + "," + VAR_TO_STR(max_query) + ",other=" + std::to_string(h[1]); }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
@@ -6043,6 +6045,7 @@ struct test_ssm_scan_replay_sequence : public test_ssm_scan_replay_error {
         : test_ssm_scan_replay_error(window, d_state, 32, 4, n_group, window + std::min(window, 16) + 11, n_seqs, 0, xbc_overlap) {}
 
     std::string op_desc(ggml_tensor *) override { return "SSM_SCAN_REPLAY_SEQUENCE"; }
+    double max_err() override { return 0.0; }
     size_t max_tensors() override { return 48*n_seq_tokens; }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
@@ -14054,6 +14057,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_ssm_scan_replay(16, 128, 16, 16, 8, 1, 4, -1, true));
     test_cases.emplace_back(new test_ssm_scan_replay_coefficient());
     test_cases.emplace_back(new test_ssm_scan_replay_keep());
+    test_cases.emplace_back(new test_ssm_scan_replay_verify(4, 4, 0, 0));
     test_cases.emplace_back(new test_ssm_scan_replay_verify(4, 4, 2, 0));
     test_cases.emplace_back(new test_ssm_scan_replay_verify(4, 4, 12, 13));
     test_cases.emplace_back(new test_ssm_scan_replay_verify(40, 40, 1, 8));

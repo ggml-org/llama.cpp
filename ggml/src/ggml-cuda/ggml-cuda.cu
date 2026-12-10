@@ -4542,16 +4542,9 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
             if (replay) {
                 // Keep the checkpoint and readout on a device that also supports ordinary prefill.
                 const auto * s = op->src[0];
-                const int64_t window = ggml_get_op_params_i32(op, 1);
-                const int64_t capacity = op->src[2]->ne[0]/s->ne[2];
-                const int64_t nt = op->src[6] ? op->src[6]->ne[2] : 1;
-                const int64_t span = std::max(window, capacity-window);
-                const int64_t tiles = (s->ne[1] + CUDA_SSM_REPLAY_CHANNELS - 1)/CUDA_SSM_REPLAY_CHANNELS;
-                const size_t shared = (span + CUDA_SSM_REPLAY_CHANNELS + 1)*sizeof(float); // scales, checkpoint dots and decay
-                return (!op->src[6] || op->src[6]->type == GGML_TYPE_F32) && shared <= ggml_cuda_info().devices[dev_ctx->device].smpb &&
-                       s->ne[3]*nt <= 65535 && (s->ne[0] == 64 || s->ne[0] == 96 || s->ne[0] == 128 || s->ne[0] == 256) &&
-                       s->ne[1] % 16 == 0 && s->ne[2] <= 65535 && s->ne[3] <= 65535 &&
-                       s->ne[2]*tiles <= INT32_MAX;
+                return (!op->src[6] || op->src[6]->type == GGML_TYPE_F32) &&
+                       (s->ne[0] == 64 || s->ne[0] == 96 || s->ne[0] == 128 || s->ne[0] == 256) &&
+                       s->ne[1] % 16 == 0 && s->ne[1] <= INT32_MAX && s->ne[2] <= 65535 && s->ne[3] <= 65535;
             }
 
             if (op->src[3]->ne[0] == 1) {

@@ -3178,12 +3178,8 @@ struct ggml_cplan ggml_graph_plan(
                     if (ggml_get_op_params_i32(node, 1)) {
                         const int64_t window = ggml_get_op_params_i32(node, 1);
                         const int64_t capacity = node->src[2]->ne[0]/node->src[0]->ne[2];
-                        if (node->src[6]) {
-                            // C is present for readout. Each worker stores the B and C dot products and their decay-weighted coefficients.
-                            cur = 2*sizeof(float)*MAX(window, node->src[6]->ne[2])*n_tasks;
-                        } else {
-                            cur = sizeof(float)*MAX(window, capacity - window)*n_tasks;
-                        }
+                        // Each worker replays one state column with one decay factor per buffered row.
+                        cur = sizeof(float)*(node->src[0]->ne[0] + MAX(window, capacity - window))*n_tasks;
                     } break;
                 case GGML_OP_CROSS_ENTROPY_LOSS:
                     {
