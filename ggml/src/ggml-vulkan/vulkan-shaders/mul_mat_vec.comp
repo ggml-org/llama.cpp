@@ -129,7 +129,7 @@ void iter_aligned_nonquant(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const uint
             const uint ib = (ibi + col)/QUANT_K; // block index
             ibi += p.ncols;
 
-            const vec4 v = dequantize4_2aligned(ib, iqs, a_offset);
+            const vec4 v = dequantize4_aligned(ib, iqs, a_offset);
 
             // matrix multiplication
             temp[j][n] += dot(v, b);

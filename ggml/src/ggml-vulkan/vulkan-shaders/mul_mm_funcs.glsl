@@ -352,7 +352,7 @@ void load_a_to_shmem(const uint pos_a, const uint row, const uint col, const uin
             if (ALIGNED != 0) {
                 const uint idx = pos_a + col * p.stride_a / LOAD_VEC_A + row;
                 const uint k_pair = row * LOAD_VEC_A / 2;
-                FLOAT_TYPEV4 aa = FLOAT_TYPEV4(e4m3_to_fp32(data_a[idx]));
+                FLOAT_TYPEV4 aa = FLOAT_TYPEV4(e4m3_to_fp32(data_a_packed32[idx]));
                 store_a(col, k_pair,     aa.xy);
                 store_a(col, k_pair + 1, aa.zw);
                 return;
