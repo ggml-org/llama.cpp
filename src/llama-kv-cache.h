@@ -5,6 +5,8 @@
 #include "llama-kv-cells.h"
 #include "llama-memory.h"
 
+#include <memory>
+#include <set>
 #include <unordered_map>
 #include <vector>
 
@@ -119,6 +121,9 @@ public:
                        bool   is_indexer = false);
 
     ~llama_kv_cache() = default;
+
+    // the K/V of layer il are in the file-backed host buffer
+    bool layer_in_file(int32_t il) const { return kv_file_layers.count(il) > 0; }
 
     //
     // llama_memory_i
@@ -329,6 +334,16 @@ private:
     // this is the SWA type of the cache - not to be confused with the model SWA type
     const llama_swa_type swa_type = LLAMA_SWA_TYPE_NONE;
 
+    // K/V of the QSA layers in a file mapped to host memory (LLAMA_KV_MMAP_DIR)
+    struct kv_file_map {
+        void * addr = nullptr;
+        size_t size = 0;
+        int    fd   = -1;
+        ~kv_file_map();
+    };
+    std::unique_ptr<kv_file_map> kv_file;
+    std::set<int32_t>            kv_file_layers;
+
     // ggml contexts for the KV cache along with the allocated backend buffers:
     llama_memory_bufs ctxs_bufs;
 
@@ -434,6 +449,8 @@ public:
 
     ggml_type type_k() const;
     ggml_type type_v() const;
+
+    bool layer_in_file(int32_t il) const;
 
     // get views of the current state of the cache
     ggml_tensor * get_k(ggml_context * ctx, int32_t il) const;
