@@ -254,7 +254,7 @@ bool use_fa_bin_kernels_prefill(
     const size_t n_bhkv = (size_t) q->ne[3] * (size_t) k->ne[2];
     if ((size_t) n_q > backend_ctx->image3d_max_width || n_bh > backend_ctx->image3d_max_height ||
         (size_t) dk / 4 > backend_ctx->image3d_max_depth ||
-        (size_t) dk > backend_ctx->image3d_max_width || (n_kv + 3) / 4 > backend_ctx->image3d_max_height ||
+        (size_t) dk > backend_ctx->image3d_max_width || CEIL_DIV(n_kv, 4) > backend_ctx->image3d_max_height ||
         n_kv > backend_ctx->image3d_max_width || (size_t) dv / 4 > backend_ctx->image3d_max_height ||
         n_bhkv > backend_ctx->image3d_max_depth) {
         return false;
@@ -2496,7 +2496,7 @@ static void ggml_cl_flash_attn_prefill_bin(ggml_backend_t backend, const ggml_te
     }
 
     // K image: columns, row groups, KV heads.
-    const size_t n_kv_row4 = ((size_t)n_kv + 3) / 4;
+    const size_t n_kv_row4 = CEIL_DIV((size_t) n_kv, 4);
 
     memset(&img_desc_3d, 0, sizeof(img_desc_3d));
     img_desc_3d.image_type   = CL_MEM_OBJECT_IMAGE3D;
@@ -2625,7 +2625,7 @@ static void ggml_cl_flash_attn_prefill_bin(ggml_backend_t backend, const ggml_te
     local_work_size[2] = 1;
 
     global_work_size[0] = 64;
-    global_work_size[1] = ((n_q + 64 - 1) / 64) * n_waves_v;
+    global_work_size[1] = CEIL_DIV(n_q, 64) * n_waves_v;
     global_work_size[2] = n_batch * n_head;
 
     backend_ctx->enqueue_ndrange_kernel(kernel, 3, global_work_size, local_work_size, dst);
@@ -2779,7 +2779,7 @@ static void ggml_cl_fa_q8_rows(
     CL_CHECK(clSetKernelArg(kernel, a++, sizeof(int),      &nrow));
     CL_CHECK(clSetKernelArg(kernel, a++, sizeof(int),      &nhead));
     const size_t blocks = (size_t) (dk / 32) * nrow * nhead;
-    size_t gws[3] = {(blocks + 63) / 64 * 64, 1, 1};
+    size_t gws[3] = {ROUND_UP(blocks, 64), 1, 1};
     size_t lws[3] = {64, 1, 1};
     backend_ctx->enqueue_ndrange_kernel(kernel, 3, gws, lws, dst);
 }
@@ -2848,7 +2848,7 @@ static void ggml_cl_fa_kq_p8_dispatch(
         CL_CHECK(clSetKernelArg(kernel, a++, sizeof(int), &D_B));
         CL_CHECK(clSetKernelArg(kernel, a++, sizeof(int), &D_A));
         CL_CHECK(clSetKernelArg(kernel, a++, sizeof(int), &p_pitch));
-        size_t gws[3] = {64 * (((size_t) N + 31) / 32) * (D_B / D_A), ((size_t) M + 511) / 512, (size_t) D_A};
+        size_t gws[3] = {64 * CEIL_DIV((size_t) N, 32) * (D_B / D_A), CEIL_DIV((size_t) M, 512), (size_t) D_A};
         size_t lws[3] = {64, 1, 1};
         backend_ctx->enqueue_ndrange_kernel(kernel, 3, gws, lws, dst);
     } else {
@@ -2901,7 +2901,7 @@ static void ggml_cl_fa_kq_p8_dispatch(
         const int fold = fold_enabled && gqa > 1 && N < 32 && gqa <= INT_MAX / N ? gqa : 1;
         CL_CHECK(clSetKernelArg(kernel, a++, sizeof(int), &fold));
 
-        const size_t n_tiles = ((size_t) N * fold + 31) / 32;
+        const size_t n_tiles = CEIL_DIV((size_t) N * fold, 32);
         size_t gws[3] = {64, n_tiles, (size_t)(M / 64) * (fold > 1 ? D_A : D_B)};
 
         const bool two_tiles = n_tiles % 2 == 0 && backend_ctx->get_kernel_workgroup_size(kernel) >= 128;
@@ -3057,7 +3057,7 @@ static void ggml_cl_flash_attn_decompose(
         CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_ulong), &v_nb1));
         CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_ulong), &v_nb2));
 
-        size_t gws[3] = { (size_t)((dv + 31) / 32) * 32, (size_t)((n_kv + 31) / 32) * 8, (size_t) n_head_kv };
+        size_t gws[3] = { (size_t) ROUND_UP(dv, 32), (size_t) CEIL_DIV(n_kv, 32) * 8, (size_t) n_head_kv };
         size_t lws[3] = { 32, 8, 1 };
         backend_ctx->enqueue_ndrange_kernel(kernel, 3, gws, lws, dst);
     }
@@ -3129,8 +3129,8 @@ static void ggml_cl_fa_pv_direct(ggml_backend_t backend, ggml_tensor * dst, int 
     const int d_blocks = dv / 128;
     // Split the KV range to give a small query batch about 256 workgroups.
     const int want = MAX(1, 256 / (d_blocks * n_head_kv));
-    const int blocks_per_split = (nblk + want - 1) / want;
-    const int n_split = (nblk + blocks_per_split - 1) / blocks_per_split;
+    const int blocks_per_split = CEIL_DIV(nblk, want);
+    const int n_split = CEIL_DIV(nblk, blocks_per_split);
     const int n_elem = n_head * n_q * dv;
     backend_ctx->prealloc_fa_kq.allocate(backend_ctx->context, (size_t) n_split * n_elem * sizeof(float));
 
@@ -3165,7 +3165,7 @@ static void ggml_cl_fa_pv_direct(ggml_backend_t backend, ggml_tensor * dst, int 
         CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem), &backend_ctx->prealloc_fa_kqv.buffer));
         CL_CHECK(clSetKernelArg(kernel, a++, sizeof(int),    &n_elem));
         CL_CHECK(clSetKernelArg(kernel, a++, sizeof(int),    &n_split));
-        size_t gws[3] = {((size_t) n_elem + 63) / 64 * 64, 1, 1};
+        size_t gws[3] = {ROUND_UP((size_t) n_elem, 64), 1, 1};
         size_t lws[3] = {64, 1, 1};
         backend_ctx->enqueue_ndrange_kernel(kernel, 3, gws, lws, dst);
     }
@@ -3253,7 +3253,7 @@ static void ggml_cl_flash_attn_decompose_kq_p8(
         CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_ulong), &v_nb3));
         CL_CHECK(clSetKernelArg(kernel, a++, sizeof(int),      &kv_pitch));
 
-        size_t gws[3] = { (size_t)((dv + 31) / 32) * 32, (size_t)((n_kv + 31) / 32) * 8, (size_t) n_head_kv };
+        size_t gws[3] = { (size_t) ROUND_UP(dv, 32), (size_t) CEIL_DIV(n_kv, 32) * 8, (size_t) n_head_kv };
         size_t lws[3] = { 32, 8, 1 };
         backend_ctx->enqueue_ndrange_kernel(kernel, 3, gws, lws, dst);
     }
@@ -3309,7 +3309,7 @@ static void ggml_cl_flash_attn_decompose_kq_p8(
             CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_ulong), &off_v));
             CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_ulong), &v_nb1));
             CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_ulong), &v_nb2));
-            size_t gws[3] = {(size_t)(dv / 64) * 64, (size_t)(n_head / n_head_kv) * ((nqc + 31) / 32), (size_t) n_head_kv};
+            size_t gws[3] = {(size_t)(dv / 64) * 64, (size_t)(n_head / n_head_kv) * CEIL_DIV(nqc, 32), (size_t) n_head_kv};
             size_t lws[3] = {64, 1, 1};
             backend_ctx->enqueue_ndrange_kernel(kernel, 3, gws, lws, dst);
         }
@@ -3529,8 +3529,8 @@ static bool ggml_cl_flash_attn_decompose_dispatch(
     }
 
     // even out the chunks, then align to the 32-wide n-tile
-    const int64_t n_chunks = (n_q + n_q_chunk - 1) / n_q_chunk;
-    n_q_chunk = MIN(n_q_chunk, ((n_q + n_chunks - 1) / n_chunks + 31) & ~(int64_t) 31);
+    const int64_t n_chunks = CEIL_DIV(n_q, n_q_chunk);
+    n_q_chunk = MIN(n_q_chunk, ROUND_UP(CEIL_DIV(n_q, n_chunks), 32));
 
     if (kq_p8) {
         ggml_cl_flash_attn_decompose_kq_p8(backend, q, k, dst, n_q_chunk, scale, max_bias, kqv_direct, kq_int8);
@@ -4123,8 +4123,8 @@ void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, const ggm
     }
     const bool use_fd = (fd_k_split != NULL);
 
-    const int n_q_blocks = n_q > 1 ? (n_q + block_m - 1) / block_m : 0;
-    const int n_kv_blocks = (n_kv > 0 && block_n > 0) ? (n_kv + block_n - 1) / block_n : 0;
+    const int n_q_blocks = n_q > 1 ? CEIL_DIV(n_q, block_m) : 0;
+    const int n_kv_blocks = (n_kv > 0 && block_n > 0) ? CEIL_DIV(n_kv, block_n) : 0;
     // KV pad + blk prepass are pure overhead when FD will fire - skip them.
     const bool use_mixed_prepass = is_mixed && n_q > 1 && !use_fd;
     // make sure prepass kernels are compiled
@@ -4244,7 +4244,7 @@ void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, const ggm
         int fd_max_splits   = use_fd_mq ? FD_MQ_MAX_SPLITS   : FD_MAX_SPLITS;
         if (fd_env_kv_per_split > 0) { fd_kv_per_split = fd_env_kv_per_split; }
         if (fd_env_max_splits   > 0) { fd_max_splits   = fd_env_max_splits; }
-        int n_splits = (n_kv + fd_kv_per_split - 1) / fd_kv_per_split;
+        int n_splits = CEIL_DIV(n_kv, fd_kv_per_split);
         if (n_splits < FD_MIN_SPLITS) { n_splits = FD_MIN_SPLITS; }
         if (n_splits > fd_max_splits) { n_splits = fd_max_splits; }
         if (use_fd_mq_decode) {
@@ -4255,7 +4255,7 @@ void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, const ggm
                 n_splits++;
             }
         }
-        const int kv_per_split = (n_kv + n_splits - 1) / n_splits;
+        const int kv_per_split = CEIL_DIV(n_kv, n_splits);
 
         const int fa_partial_floats = 2 + d_head_v;
         const size_t partial_size_bytes =
@@ -4294,7 +4294,7 @@ void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, const ggm
                 (size_t)(n_head_kv > 0 ? n_head_kv - 1 : 0) * (size_t)k_nb2 +
                 (size_t)(n_batch > 0 ? n_batch - 1 : 0) * (size_t)k_nb3 +
                 (size_t)d_head_q * nb00_bytes;
-            const size_t k_bytes  = (k_bytes_span + 7) & ~(size_t)7;
+            const size_t k_bytes  = ROUND_UP(k_bytes_span, 8);
             const size_t k_pixels = k_bytes >> 3;
             cl_mem k_img = nullptr;
             if (k_pixels > 0 && k_pixels <= backend_ctx->image_max_buffer_size) {
@@ -4393,7 +4393,7 @@ void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, const ggm
             (size_t)(n_head_kv > 0 ? n_head_kv - 1 : 0) * (size_t)k_nb2 +
             (size_t)(n_batch > 0 ? n_batch - 1 : 0) * (size_t)k_nb3 +
             (size_t)d_head_q * nb00_bytes;
-        const size_t k_bytes  = (k_bytes_span + 7) & ~(size_t)7;
+        const size_t k_bytes  = ROUND_UP(k_bytes_span, 8);
         const size_t k_pixels = k_bytes >> 3;
         if (k_pixels > 0 && k_pixels <= backend_ctx->image_max_buffer_size) {
             prefill_k_img = ggml_cl_img_pool_get_or_create(
@@ -4493,12 +4493,12 @@ void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, const ggm
             wg_size = (size_t) bm;
         }
         size_t local_work_size[]  = { wg_size, 1 };
-        size_t global_work_size[] = { (size_t)((n_q + bm - 1) / bm) * wg_size, (size_t)(n_head * n_batch) };
+        size_t global_work_size[] = { (size_t) CEIL_DIV(n_q, bm) * wg_size, (size_t)(n_head * n_batch) };
         backend_ctx->enqueue_ndrange_kernel(kernel, 2, global_work_size, local_work_size, dst);
     } else {
         const size_t wg_size = (size_t) wg_size_fa;
         size_t local_work_size[] = { wg_size, 1 };
-        size_t global_work_size[] = { (size_t)((n_q + block_m - 1) / block_m) * wg_size, (size_t)(n_head * n_batch) };
+        size_t global_work_size[] = { (size_t) CEIL_DIV(n_q, block_m) * wg_size, (size_t)(n_head * n_batch) };
         backend_ctx->enqueue_ndrange_kernel(kernel, 2, global_work_size, local_work_size, dst);
     }
 }
