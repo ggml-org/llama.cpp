@@ -852,13 +852,14 @@ User can use the device management in [docs/multi-gpu.md](https://github.com/ggm
    Support may differ between prefill and decode, so check the status for the phases that matter to you.
    DEBUG logging (`-lv 5`) reports why graphs are disabled.
 
-2. <a id="sycl-graph-warmup-footnote"></a>Recording a graph costs more than one replay saves, so a graph only pays off when the same shape is used many times in a row.
-   The default of 8 skips shapes that repeat only briefly. Set it to 1 to record a graph after the first repeat.
+2. <a id="sycl-graph-warmup-footnote"></a>Recording a graph costs more time than one replay saves, so a graph only pays off when the same graph is used many times in a row.
+   The default of 8 skips graphs that repeat only briefly. There are two scenarios where the default may need tuning:
 
-   Prompt processing with a small `--ubatch-size`: the KV length changes every 256 tokens, so the same shape repeats for `256 / ubatch` chunks in a row. The default of 8 is enough down to a `--ubatch-size` of 32, and for smaller values use `256 / ubatch`.
-   With a `--ubatch-size` of 256 or more, the shape changes on every chunk and this setting has no effect.
+   1. Prompt processing with a small `--ubatch-size`: for ubatch sizes smaller than 32, it is recommended to use `256 / ubatch`.
+   This prevents recording graphs that will only repeat briefly (the KV length changes every 256 tokens, so the same graph repeats for `256 / ubatch` chunks in a row).
 
-   Speculative decoding: a shape repeats for only a few calls in a row. In tests with a draft model, the default of 8 removed most of the slowdown for `--spec-draft-n-max` up to 8. For a larger `--spec-draft-n-max`, use at least that value.
+   2. Speculative decoding: with a `--spec-draft-n-max` larger than 8, use at least that option's value.
+   In tests with a draft model, the default of 8 removed most of the slowdown for `--spec-draft-n-max` up to 8.
 
    Then benchmark with your preferred tool, such as `llama-bench`.
    For graph activity details (including reuse), set `GGML_SYCL_DEBUG=1` and look for `[SYCL-GRAPH]` messages.
