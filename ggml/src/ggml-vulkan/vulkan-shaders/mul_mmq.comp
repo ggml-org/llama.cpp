@@ -152,9 +152,7 @@ void main() {
 #ifndef MUL_MAT_ID
     uint ic = gl_WorkGroupID.y;
     const uint blocks_n = gl_NumWorkGroups.y;
-    uint grid_hi, grid_lo;
-    umulExtended(gl_NumWorkGroups.x, blocks_n, grid_hi, grid_lo);
-    if (MMQ_N_FIRST && blocks_n > 1 && grid_hi == 0) {
+    if (MMQ_N_FIRST && blocks_n > 1) {
         // Bound the distance between uses of the same activation tile.
         const uint stripe_start = (gl_WorkGroupID.y / 8u) * 8u;
         const uint stripe_n = min(8u, blocks_n - stripe_start);
