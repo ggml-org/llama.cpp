@@ -129,6 +129,11 @@ static server_role_type server_role_detect(const common_params & params, server_
 
 // adjust the params for the role; returns false on a configuration error
 static bool server_prepare_params(common_params & params, server_role_type role_type) {
+    if (role_type != SERVER_ROLE_ROUTER && !params.service_sock.empty()) {
+        SRV_ERR("%s", "--service-sock needs router mode, remove the model options (-m, -hf, ...) and spawn models through the service\n");
+        return false;
+    }
+
     if (role_type != SERVER_ROLE_ROUTER) {
         // validate batch size for embeddings
         // embeddings require all tokens to be processed in a single ubatch

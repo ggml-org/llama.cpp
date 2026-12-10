@@ -2,6 +2,7 @@
 #include "server-service.h"
 
 #include "common.h"
+#include "preset.h"
 #include "subproc.h"
 
 #include <chrono>
@@ -37,6 +38,29 @@ static void print_usage() {
 static bool has_arg(const std::vector<std::string> & args, const std::string & name) {
     for (const auto & a : args) {
         if (a == name) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// -hf is left to the server, as a preset repo makes a router
+static bool has_model_args(const std::vector<std::string> & args) {
+    std::vector<std::string> argv_s = { "llama-server" };
+    argv_s.insert(argv_s.end(), args.begin(), args.end());
+    std::vector<char *> argv;
+    for (auto & a : argv_s) {
+        argv.push_back(a.data());
+    }
+    common_preset preset;
+    try {
+        preset = common_preset_context(LLAMA_EXAMPLE_SERVER).load_from_args((int) argv.size(), argv.data());
+    } catch (const std::exception &) {
+        return false; // the server reports the bad args
+    }
+    for (const char * key : { "LLAMA_ARG_MODEL", "LLAMA_ARG_MODEL_URL", "LLAMA_ARG_DOCKER_REPO" }) {
+        std::string val;
+        if (preset.get_option(key, val)) {
             return true;
         }
     }
@@ -85,7 +109,19 @@ static int service_run(std::vector<std::string> args, bool detached) {
     return llama_server((int) argv.size(), argv.data());
 }
 
+static bool check_no_model_args(const std::vector<std::string> & args) {
+    if (has_model_args(args)) {
+        fprintf(stderr, "error: the service runs a router, remove the model options (-m, -mu, -dr) and spawn models through the service\n");
+        return false;
+    }
+    return true;
+}
+
 static int service_start(const std::vector<std::string> & args) {
+    if (!check_no_model_args(args)) {
+        return 1;
+    }
+
     auto lock = server_service_lock::read();
     if (lock.has_value() && server_service_running()) {
         printf("service is already running (pid %d) at http://%s:%d\n", lock->pid, lock->host.c_str(), lock->port);
@@ -216,6 +252,9 @@ int llama_service(int argc, char ** argv) {
             } else {
                 ++it;
             }
+        }
+        if (!check_no_model_args(args)) {
+            return 1;
         }
         return service_run(args, detached);
     }

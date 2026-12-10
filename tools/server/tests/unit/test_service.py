@@ -223,6 +223,24 @@ def test_service_spawned_model_restores_cache_entry_on_unload():
     assert res.status_code == 400
 
 
+def test_service_spawn_hf_without_tag():
+    global server
+    server.start()
+    res = _spawn(["-hf", MODEL.split(":")[0], "-c", "256"])
+    assert res.status_code == 200
+    assert res.body["model"] == MODEL
+    _wait_for_status(MODEL, {"loaded"})
+    assert _model(MODEL)["source"] == "spawned"
+    assert _find(MODEL.split(":")[0]) is None
+
+
+def test_service_with_model_is_refused():
+    global server
+    server.model_hf_repo = MODEL
+    with pytest.raises(RuntimeError):
+        server.start()
+
+
 def test_service_spawned_model_is_not_evicted():
     global server
     server.models_max = 1

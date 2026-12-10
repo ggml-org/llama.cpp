@@ -2614,7 +2614,9 @@ The service is a router that also listens on a UNIX socket, `service.sock` in th
 
 A spawned model is listed with `"source": "spawned"`. It is never unloaded to make room for another model, and a request without a `model` field goes to the most recently spawned one. When it exits, the cache or preset entry of the same name, if any, is listed again.
 
-Next to the socket, `service.json` records the pid, address and arguments of the running service, and `service.log` keeps its output when started in the background. Any `llama-server` started with `--service-sock PATH` offers the same socket.
+Next to the socket, `service.json` records the pid, address and arguments of the running service, and `service.log` keeps its output when started in the background. Any `llama-server` started with `--service-sock PATH` offers the same socket. The service is always a router: model options such as `-m` are refused, spawn the models through the socket instead.
+
+On Windows, a service started from an SSH session stops when the session ends, as OpenSSH kills every process of the session. Start it from a local console instead.
 
 ## API errors
 

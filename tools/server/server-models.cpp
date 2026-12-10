@@ -1450,6 +1450,24 @@ std::string server_models::spawn(const spawn_options & opts) {
     if (name.empty()) {
         common_params p;
         preset.apply_to_params(p, { "LLAMA_ARG_MODEL", "LLAMA_ARG_MODEL_URL", "LLAMA_ARG_HF_REPO", "LLAMA_ARG_DOCKER_REPO" });
+        if (!p.model.hf_repo.empty() && common_download_split_repo_tag(p.model.hf_repo).second.empty()) {
+            // -hf without a tag: add the tag of the file the child will load, so the name matches the cache entry
+            common_download_opts dl_opts;
+            dl_opts.bearer_token = base_params.hf_token;
+            if (auto it = opts.env.find("HF_TOKEN"); it != opts.env.end()) {
+                dl_opts.bearer_token = it->second;
+            }
+            try {
+                const auto plan = common_download_get_hf_plan(p.model, dl_opts);
+                const std::string tag = plan.primary.path.empty() ? "" : common_download_get_tag(plan.primary.path);
+                if (!tag.empty()) {
+                    p.model.hf_repo += ":" + tag;
+                    preset.set_option(ctx_preset, "LLAMA_ARG_HF_REPO", p.model.hf_repo);
+                }
+            } catch (const std::exception & e) {
+                SRV_WRN("spawn: cannot resolve the tag of %s: %s\n", p.model.hf_repo.c_str(), e.what());
+            }
+        }
         name = p.model.get_name();
         if (p.model.hf_repo.empty() && p.model.docker_repo.empty() && !p.model.path.empty()) {
             name = std::filesystem::u8path(p.model.path).stem().string();
