@@ -562,6 +562,13 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         ms.add_kv(LLM_KV_EXPERT_WEIGHTS_NORM, false);
     }
 
+    if (arch == LLM_ARCH_KLM) {
+        ms.add_kv(LLM_KV_SSM_NORM_EPS, 1e-5f);
+        ms.add_kv(LLM_KV_NGRAM_EMBEDDING_LENGTH, uint32_t(32));
+        ms.add_kv(LLM_KV_NGRAM_BIGRAM_KEYS, std::vector<uint32_t>{1, 2});
+        ms.add_kv(LLM_KV_NGRAM_TRIGRAM_KEYS, std::vector<uint64_t>{1, 2});
+    }
+
     if (arch == LLM_ARCH_RAON1_MINI) {
         ms.add_kv(LLM_KV_EXPERT_WEIGHTS_SCALE, 1.0f);
         ms.add_kv(LLM_KV_EXPERT_WEIGHTS_NORM, true);

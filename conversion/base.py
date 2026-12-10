@@ -2234,6 +2234,9 @@ class TextModel(ModelBase):
         # NOTE: if you get an error here, you need to update the convert_hf_to_gguf_update.py script
         #       or pull the latest version of the model from Huggingface
         #       don't edit the hashes manually!
+        if chkhsh == "48f229ec13bd98ce58fcb195b03ffca110fc3db9cc3f2d0bc19688801ccd37b0":
+            # ref: https://huggingface.co/MinimaLabs/KLM-1.6-Chat
+            res = "qwen2"
         if chkhsh == "b6e8e1518dc4305be2fe39c313ed643381c4da5db34a98f6a04c093f8afbe99b":
             # ref: https://huggingface.co/THUDM/glm-4-9b-chat
             res = "chatglm-bpe"
