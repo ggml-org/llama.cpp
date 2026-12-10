@@ -68,22 +68,20 @@ jobs:
         id: checkout
         uses: actions/checkout@v6
 
-      - name: Install HRX SDK
-        id: hrx-sdk
+      - name: Acquire HRX sources
+        env:
+          HRX_VERSION: 0.2.0
+          HRX_SHA256: 6b1111ddc1eb992a5458a4f68f64ab39c1d21d894f1afc0f7bfdcad4522e9e94
         run: |
-          HRX_SDK_PATH=${HRX_SDK_PATH:-$RUNNER_TOOL_CACHE/hrx-sdk/v0.2.0}
-          if [ ! -f "$HRX_SDK_PATH/lib/cmake/hrx/hrx-config.cmake" ] || [ ! -x "$HRX_SDK_PATH/bin/loom-link" ]; then
-            curl -L https://github.com/ROCm/hrx-system/archive/refs/tags/v0.2.0.tar.gz | tar xz -C "$RUNNER_TEMP"
-            cd "$RUNNER_TEMP/hrx-system-0.2.0"
-            python3 dev.py cmake setup
-            source .venv/bin/activate
-            cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DBUILD_SHARED_LIBS=OFF -DIREE_ENABLE_WERROR_FLAG=OFF \
-                  -DLIBHRX_BUILD=ON -DLIBHRX_BUILD_HIP_BINDING=OFF -DLIBHRX_BUILD_PASSTHROUGH=OFF -DLIBHRX_BUILD_CTS=OFF
-            cmake --build build --target hrx hrx-info loomc_shared loom-link
-            cmake --install build --prefix "$HRX_SDK_PATH" --component HrxPublicDist
-            cmake --install build --prefix "$HRX_SDK_PATH" --component IREETool-loom-link
-          fi
-          echo "HRX_SDK_PATH=$HRX_SDK_PATH" >> "$GITHUB_ENV"
+          # These self-hosted runners are ephemeral, so we cannot rely on RUNNER_TOOL_CACHE across jobs.
+          archive="$RUNNER_TEMP/hrx.tar.gz"
+          curl --fail --location "https://github.com/ROCm/hrx-system/archive/refs/tags/v$HRX_VERSION.tar.gz" --output "$archive"
+          echo "$HRX_SHA256  $archive" | sha256sum --check
+          tar xzf "$archive" -C "$RUNNER_TEMP"
+          cd "$RUNNER_TEMP/hrx-system-$HRX_VERSION"
+          python3 dev.py cmake setup
+          echo "GGML_HRX_SOURCE_DIR=$PWD" >> "$GITHUB_ENV"
+          echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
 
       - name: ccache
         uses: ggml-org/ccache-action@v1.2.28
