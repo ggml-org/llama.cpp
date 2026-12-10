@@ -895,6 +895,16 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
                 return tile_kernel;
             }
         }
+        if (mode[0] == '\0' && cc == GGML_CUDA_CC_VEGA20 && gqa_opt_applies && Q->ne[3] == 1 && gqa_ratio == 64 &&
+                K->type == V->type && n_kv >= 24576 && n_kv <= 57344) {
+            const int n_kv_max = ggml_get_op_params_i32(dst, 4);
+            if (Q->ne[0] == 128 && (K->type == GGML_TYPE_Q4_0 || K->type == GGML_TYPE_Q8_0) && n_kv_max >= n_kv/8 &&
+                    (K->ne[2] == 1 || (K->ne[2] == 4 && n_kv_max == n_kv/4)) &&
+                    ggml_cuda_flash_attn_ext_tile_may_use_sparse(K->ne[0], V->ne[0], 8, false) &&
+                    ggml_cuda_flash_attn_ext_tile_shall_use_sparse(cc, dst, K->ne[0], V->ne[0])) {
+                return tile_kernel;
+            }
+        }
     }
 #endif // GGML_USE_HIP
 

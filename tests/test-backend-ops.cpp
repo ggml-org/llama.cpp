@@ -10614,6 +10614,59 @@ struct test_flash_attn_ext_large_logits : public test_flash_attn_ext {
     }
 };
 
+struct test_flash_attn_ext_q8_key_range : public test_flash_attn_ext {
+    const bool overflow;
+
+    explicit test_flash_attn_ext_q8_key_range(bool overflow) :
+        test_flash_attn_ext(128, 128, 1, {64, 1}, 24576, 1, true, false, 0, 0, GGML_PREC_F32,
+                            GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 1, 2, 3}, false, false, 6144), overflow(overflow) {}
+
+    std::string vars() override {
+        return test_flash_attn_ext::vars() + (overflow ? ",q8_key_range=overflow" : ",q8_key_range=q_rounding");
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        ggml_tensor * q = ggml_get_tensor(ctx, "q");
+        ggml_tensor * k = ggml_get_tensor(ctx, "k");
+        ggml_tensor * v = ggml_get_tensor(ctx, "v");
+        ggml_tensor * m = ggml_get_tensor(ctx, "m");
+
+        std::array<float, sentinel_size> guard;
+        guard.fill(1.0f);
+        for (auto * sentinel : sentinels) {
+            ggml_backend_tensor_set(sentinel, guard.data(), 0, ggml_nbytes(sentinel));
+        }
+
+        std::vector<float> q_data(ggml_nelements(q), 0.0f);
+        for (int64_t h = 0; h < q->ne[2]; ++h) {
+            // The CPU's Q8_0 dot input rounds 1/256 to zero at a block maximum of 1.
+            q_data[h*hsk + 0] = overflow ? 1.0f : 1.0f/256.0f;
+            q_data[h*hsk + 1] = 1.0f;
+        }
+        ggml_backend_tensor_set(q, q_data.data(), 0, ggml_nbytes(q));
+
+        const auto * q8 = ggml_get_type_traits(GGML_TYPE_Q8_0);
+        std::vector<uint8_t> kv_data(ggml_nbytes(k), 0);
+        std::array<float, 128> row = {};
+        row[0] = overflow ? 65532.0f : 32512.0f;
+        q8->from_float_ref(row.data(), kv_data.data(), hsk);
+        ggml_backend_tensor_set(k, kv_data.data(), 0, kv_data.size());
+
+        row.fill(1.0f);
+        q8->from_float_ref(row.data(), kv_data.data(), hsv);
+        row.fill(0.25f);
+        q8->from_float_ref(row.data(), kv_data.data() + v->nb[1], hsv);
+        ggml_backend_tensor_set(v, kv_data.data(), 0, kv_data.size());
+
+        std::vector<ggml_fp16_t> mask_data(kv, ggml_fp32_to_fp16(-INFINITY));
+        mask_data[0] = ggml_fp32_to_fp16(0.0f);
+        if (!overflow) {
+            mask_data[1] = mask_data[0];
+        }
+        ggml_backend_tensor_set(m, mask_data.data(), 0, ggml_nbytes(m));
+    }
+};
+
 // mask with 2 heads and 2 batches, broadcast over the Q heads and batches
 struct test_flash_attn_ext_mask_bcast : public test_flash_attn_ext {
     using test_flash_attn_ext::test_flash_attn_ext;
@@ -15736,6 +15789,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_flash_attn_ext_large_logits(256, 256,  4, {4, 1}, 1024, 75, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
     test_cases.emplace_back(new test_flash_attn_ext_large_logits(256, 256,  4, {4, 1}, 1024, 75, true, false, 0, 10.0f, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
     test_cases.emplace_back(new test_flash_attn_ext_large_logits(256, 256,  4, {4, 1}, 1024, 75, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_BF16, GGML_TYPE_BF16));
+
+    // Known TILE diagnostics: opt in with GGML_TEST_FLASH_ATTN_Q8_KEY_RANGE=1 and -p q8_key_range.
+    if (std::getenv("GGML_TEST_FLASH_ATTN_Q8_KEY_RANGE")) {
+        test_cases.emplace_back(new test_flash_attn_ext_q8_key_range(false));
+        test_cases.emplace_back(new test_flash_attn_ext_q8_key_range(true));
+    }
 
     test_cases.emplace_back(new test_cross_entropy_loss     (GGML_TYPE_F32, {   10, 5, 4, 3}));
     test_cases.emplace_back(new test_cross_entropy_loss     (GGML_TYPE_F32, {30000, 1, 1, 1}));
