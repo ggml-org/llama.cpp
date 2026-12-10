@@ -700,6 +700,9 @@ static __device__ __forceinline__ float warp_reduce_max_impl(float x) {
             asm("v_nop\n\tv_nop\n\tv_max_f32_dpp %0, %0, %0 row_ror:8" : "+v"(x));
         }
         if constexpr (stride <= 4 && offset_first >= 4) {
+#if defined(RDNA)
+            asm("v_nop\n\tv_nop\n\tv_max_f32_dpp %0, %0, %0 row_xmask:4" : "+v"(x));
+#else
             if constexpr (offset_first >= 8) {
                 // row_ror:4 is equivalent to XOR4 after the XOR8 reduction.
                 asm("v_nop\n\tv_nop\n\tv_max_f32_dpp %0, %0, %0 row_ror:4" : "+v"(x));
@@ -712,7 +715,9 @@ static __device__ __forceinline__ float warp_reduce_max_impl(float x) {
             } else {
                 x = fmaxf(x, ggml_hip_swizzle<GGML_HIP_SWIZZLE_SWAP4>(x));
             }
+#endif // defined(RDNA)
         }
+#if defined(GCN) || defined(CDNA)
         if constexpr (width == 64 && stride == 1) {
             // Only rows 1 and 3 receive the previous row's maximum, then rows 2 and 3 receive the first half-wave's maximum.
             asm(
@@ -727,13 +732,31 @@ static __device__ __forceinline__ float warp_reduce_max_impl(float x) {
             } else {
                 return ggml_hip_readlane<63>(x);
             }
-        } else {
-            if constexpr (stride <= 16 && offset_first >= 16) {
-                x = fmaxf(x, ggml_hip_swizzle<GGML_HIP_SWIZZLE_SWAP16>(x));
-            }
-            if constexpr (stride <= 32 && offset_first >= 32) {
-                x = fmaxf(x, ggml_cuda_shfl_xor(x, 32, width*stride));
-            }
+        }
+        if constexpr (width == 32 && stride == 1 && result == warp_reduce_result::LAST) {
+            asm("v_nop\n\tv_nop\n\tv_max_f32_dpp %0, %0, %0 row_bcast:15 row_mask:0xa" : "+v"(x));
+            return x;
+        }
+#endif // defined(GCN) || defined(CDNA)
+        if constexpr (stride <= 32 && offset_first >= 32) {
+#if defined(CDNA4) && __has_builtin(__builtin_amdgcn_permlane16_swap) && __has_builtin(__builtin_amdgcn_permlane32_swap)
+            x = ggml_hip_permlane_swap_max<32>(x);
+#elif defined(GCN) || defined(CDNA)
+            x = fmaxf(x, ggml_hip_swap_wave_halves(x));
+#elif (defined(RDNA3) || defined(RDNA4) || defined(RDNA4_M)) && __has_builtin(__builtin_amdgcn_permlane64)
+            x = fmaxf(x, ggml_hip_permlane64(x));
+#else
+            x = fmaxf(x, ggml_cuda_shfl_xor(x, 32, width*stride));
+#endif
+        }
+        if constexpr (stride <= 16 && offset_first >= 16) {
+#if defined(CDNA4) && __has_builtin(__builtin_amdgcn_permlane16_swap) && __has_builtin(__builtin_amdgcn_permlane32_swap)
+            x = ggml_hip_permlane_swap_max<16>(x);
+#elif defined(RDNA) && __has_builtin(__builtin_amdgcn_permlanex16)
+            x = fmaxf(x, ggml_hip_permlanex16(x));
+#else
+            x = fmaxf(x, ggml_hip_swizzle<GGML_HIP_SWIZZLE_SWAP16>(x));
+#endif
         }
         return x;
     } else
@@ -756,7 +779,12 @@ static __device__ __forceinline__ float warp_reduce_max(float x) {
 template<int width = WARP_SIZE, warp_reduce_result result = warp_reduce_result::ALL, int stride = 1, int n>
 static __device__ __forceinline__ void warp_reduce_max(float (&x)[n]) {
 #if defined(GGML_USE_HIP)
-    if constexpr (stride == 1 && (width == 8 || width == 16 || width == 32 || width == 64) && width <= ggml_cuda_get_physical_warp_size() && n >= 2) {
+#if defined(GCN) || defined(CDNA)
+    constexpr int max_width = 64;
+#else
+    constexpr int max_width = 32;
+#endif // defined(GCN) || defined(CDNA)
+    if constexpr (stride == 1 && (width == 8 || width == 16 || width == 32 || width == 64) && width <= max_width && width <= ggml_cuda_get_physical_warp_size() && n >= 2) {
         // Allow for a preceding VALU write to EXEC as well as a write to an input VGPR.
 #pragma unroll
         for (int i = 0; i < n/4*4; i += 4) {
@@ -833,7 +861,7 @@ static __device__ __forceinline__ void warp_reduce_max(float (&x)[n]) {
         if constexpr (width == 32) {
 #pragma unroll
             for (int i = 0; i < n/2*2; ++i) {
-                x[i] = fmaxf(x[i], ggml_hip_swizzle<GGML_HIP_SWIZZLE_SWAP16>(x[i]));
+                x[i] = warp_reduce_max_impl<2, result, 16>(x[i]);
             }
         }
         if constexpr (width == 64) {

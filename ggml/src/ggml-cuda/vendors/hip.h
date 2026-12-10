@@ -392,17 +392,28 @@ static __device__ __forceinline__ T ggml_hip_permlane64(T x) {
 #endif
 
 #if defined(CDNA4) && __has_builtin(__builtin_amdgcn_permlane16_swap) && __has_builtin(__builtin_amdgcn_permlane32_swap)
+template <int offset>
+static __device__ __forceinline__ auto ggml_hip_permlane_swap(unsigned int x) {
+    static_assert(offset == 16 || offset == 32, "Invalid permlane swap offset");
+    // With equal inputs, one result holds the original lane and the other holds its XOR partner.
+    return offset == 16 ? __builtin_amdgcn_permlane16_swap(x, x, false, true) : __builtin_amdgcn_permlane32_swap(x, x, false, true);
+}
+
 template <int offset, typename T>
 static __device__ __forceinline__ T ggml_hip_permlane_swap_sum(T x) {
     static_assert(sizeof(T) == 4, "Permlane swap requires 32-bit values");
-    static_assert(offset == 16 || offset == 32, "Invalid permlane swap offset");
     union { T t; unsigned int i; } a, b;
     a.t = x;
-    const auto values = offset == 16 ? __builtin_amdgcn_permlane16_swap(a.i, a.i, false, true) : __builtin_amdgcn_permlane32_swap(a.i, a.i, false, true);
-    // With equal inputs, one result holds the original lane and the other holds its XOR partner.
+    const auto values = ggml_hip_permlane_swap<offset>(a.i);
     a.i = values[0];
     b.i = values[1];
     return a.t + b.t;
+}
+
+template <int offset>
+static __device__ __forceinline__ float ggml_hip_permlane_swap_max(float x) {
+    const auto values = ggml_hip_permlane_swap<offset>(__builtin_bit_cast(unsigned int, x));
+    return fmaxf(__builtin_bit_cast(float, values[0]), __builtin_bit_cast(float, values[1]));
 }
 #endif
 
