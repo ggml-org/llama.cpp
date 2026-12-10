@@ -7746,6 +7746,118 @@ struct test_mul_mat_id_shared : public test_case {
     }
 };
 
+// what the last MUL_MAT of test_mul_mat_group reads as src1
+enum mul_mat_group_src1 {
+    MUL_MAT_GROUP_SRC1_X,       // x, like the others
+    MUL_MAT_GROUP_SRC1_OTHER,   // another tensor
+    MUL_MAT_GROUP_SRC1_OTHER_K, // another tensor with twice the k
+};
+
+// what reads the last MUL_MATs of test_mul_mat_group
+enum mul_mat_group_tail {
+    MUL_MAT_GROUP_TAIL_NONE,
+    MUL_MAT_GROUP_TAIL_SWIGLU, // the last two feed a SWIGLU (gate/up fusion)
+    MUL_MAT_GROUP_TAIL_BIAS,   // the last one feeds a bias ADD (bias fusion)
+};
+
+static std::string var_to_str(mul_mat_group_src1 src1) {
+    switch (src1) {
+        case MUL_MAT_GROUP_SRC1_X:       return "x";
+        case MUL_MAT_GROUP_SRC1_OTHER:   return "other";
+        case MUL_MAT_GROUP_SRC1_OTHER_K: return "other_k";
+    }
+    return "unknown";
+}
+
+static std::string var_to_str(mul_mat_group_tail tail) {
+    switch (tail) {
+        case MUL_MAT_GROUP_TAIL_NONE:   return "none";
+        case MUL_MAT_GROUP_TAIL_SWIGLU: return "swiglu";
+        case MUL_MAT_GROUP_TAIL_BIAS:   return "bias";
+    }
+    return "unknown";
+}
+
+// MUL_MATs on one src1 as consecutive nodes, which CUDA can run as one MMVQ group
+struct test_mul_mat_group : public test_case {
+    const std::vector<ggml_type> types; // weight type of each MUL_MAT
+    const std::vector<int64_t>   rows;  // weight rows of each MUL_MAT
+    const int64_t k;
+    const int64_t n;
+    const mul_mat_group_src1 last_src1;
+    const mul_mat_group_tail tail;
+    const bool view_mid; // the middle MUL_MAT reads a view of a wider weight, so its row stride differs from the others
+    std::vector<ggml_tensor *> outs;
+
+    test_mul_mat_group(std::vector<ggml_type> types, std::vector<int64_t> rows, int64_t k, int64_t n,
+            mul_mat_group_src1 last_src1 = MUL_MAT_GROUP_SRC1_X, mul_mat_group_tail tail = MUL_MAT_GROUP_TAIL_NONE, bool view_mid = false)
+        : types(std::move(types)), rows(std::move(rows)), k(k), n(n), last_src1(last_src1), tail(tail), view_mid(view_mid) {
+        GGML_ASSERT(this->types.size() == this->rows.size() && this->types.size() >= 2);
+        GGML_ASSERT(!view_mid || (this->types.size() >= 3 && last_src1 == MUL_MAT_GROUP_SRC1_X));
+    }
+
+    std::string vars() override {
+        std::string ts;
+        std::string rs;
+        for (size_t i = 0; i < types.size(); ++i) {
+            ts += (i > 0 ? "," : "") + std::string(ggml_type_name(types[i]));
+            rs += (i > 0 ? "," : "") + std::to_string(rows[i]);
+        }
+        return "types=[" + ts + "],rows=[" + rs + "]," + VARS_TO_STR5(k, n, last_src1, tail, view_mid);
+    }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "MUL_MAT_GROUP";
+    }
+
+    bool run_whole_graph() override { return true; }
+    double max_nmse_err() override { return 5e-4; }
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return outs; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
+        ggml_set_name(x, "x");
+
+        const size_t nm = types.size();
+        ggml_tensor * w_view = nullptr;
+        if (view_mid) {
+            ggml_tensor * wide = ggml_new_tensor_2d(ctx, types[nm/2], k + ggml_blck_size(types[nm/2]), rows[nm/2]);
+            w_view = ggml_view_2d(ctx, wide, k, rows[nm/2], wide->nb[1], 0);
+            // the VIEW node goes first so that the MUL_MATs stay consecutive nodes
+            if (mode == MODE_TEST) {
+                ggml_build_forward_expand(gf, w_view);
+            }
+        }
+        outs.clear();
+        for (size_t i = 0; i < nm; ++i) {
+            ggml_tensor * src1 = x;
+            if (last_src1 != MUL_MAT_GROUP_SRC1_X && i == nm - 1) {
+                src1 = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, last_src1 == MUL_MAT_GROUP_SRC1_OTHER_K ? 2*k : k, n);
+                ggml_set_name(src1, "y");
+            }
+            ggml_tensor * w = w_view && i == nm/2 ? w_view : ggml_new_tensor_2d(ctx, types[i], src1->ne[0], rows[i]);
+            outs.push_back(ggml_mul_mat(ctx, w, src1));
+            // expanded one at a time so that the MUL_MATs are consecutive nodes, perf mode does not time the group
+            if (mode == MODE_TEST) {
+                ggml_build_forward_expand(gf, outs.back());
+            }
+        }
+
+        if (tail == MUL_MAT_GROUP_TAIL_SWIGLU) {
+            ggml_tensor * out = ggml_swiglu_split(ctx, outs[nm - 2], outs[nm - 1]);
+            ggml_set_name(out, "glu");
+            outs.resize(nm - 2);
+            outs.push_back(out);
+        } else if (tail == MUL_MAT_GROUP_TAIL_BIAS) {
+            ggml_tensor * out = ggml_add(ctx, outs[nm - 1], ggml_new_tensor_2d(ctx, GGML_TYPE_F32, rows[nm - 1], n));
+            ggml_set_name(out, "bias");
+            outs.back() = out;
+        }
+        return outs.back();
+    }
+};
+
 // GGML_OP_OUT_PROD
 struct test_out_prod : public test_case {
     const ggml_type type_a;
@@ -15079,6 +15191,71 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_mul_mat_id_shared(type, n, true));
         }
     }
+
+    // MUL_MATs on one src1: 2 to 6 weights with different rows
+    {
+        const std::vector<int64_t> rows = { 96, 33, 160, 7, 256, 65 };
+        for (ggml_type type : { GGML_TYPE_Q8_0, GGML_TYPE_Q4_K }) {
+            for (int64_t n : { 1, 2, 8 }) {
+                for (int nm : { 2, 3, 6 }) {
+                    test_cases.emplace_back(new test_mul_mat_group(std::vector<ggml_type>(nm, type),
+                        std::vector<int64_t>(rows.begin(), rows.begin() + nm), 1024, n));
+                }
+            }
+        }
+    }
+    // the other column counts
+    for (int64_t n = 3; n <= 7; ++n) {
+        test_cases.emplace_back(new test_mul_mat_group(std::vector<ggml_type>(3, GGML_TYPE_Q8_0), { 96, 33, 160 }, 1024, n));
+    }
+    // odd rows, where the last block of a weight is clamped: at k = 1024 these take small_k on the generic table, four rows per block
+    for (ggml_type type : { GGML_TYPE_Q2_K, GGML_TYPE_IQ2_S }) {
+        test_cases.emplace_back(new test_mul_mat_group(std::vector<ggml_type>(3, type), { 97, 33, 161 }, 1024, 1));
+    }
+    // odd rows at two rows per block and one column on the generic table, where k = 4096 is too large for small_k
+    for (ggml_type type : { GGML_TYPE_Q2_K, GGML_TYPE_IQ1_S }) {
+        test_cases.emplace_back(new test_mul_mat_group(std::vector<ggml_type>(3, type), { 97, 33, 161 }, 4096, 1));
+    }
+    // all other types that groups take, one and two columns
+    for (ggml_type type : { GGML_TYPE_Q1_0, GGML_TYPE_Q2_0, GGML_TYPE_Q4_0, GGML_TYPE_Q4_1, GGML_TYPE_Q5_0, GGML_TYPE_Q5_1, GGML_TYPE_MXFP4,
+                            GGML_TYPE_Q2_K, GGML_TYPE_Q3_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S,
+                            GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S, GGML_TYPE_IQ1_S, GGML_TYPE_IQ1_M, GGML_TYPE_IQ4_NL, GGML_TYPE_IQ4_XS }) {
+        for (int64_t n : { 1, 2 }) {
+            test_cases.emplace_back(new test_mul_mat_group(std::vector<ggml_type>(3, type), { 96, 33, 160 }, 1024, n));
+        }
+    }
+    // larger k, kernels depend on the GPU: e.g. halve_iters on some GPUs, one row per block for Q4_K, few-row MMQ instead of MMVQ at n > 1
+    test_cases.emplace_back(new test_mul_mat_group({ GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0 }, { 96, 33, 160 }, 4096, 1));
+    test_cases.emplace_back(new test_mul_mat_group({ GGML_TYPE_Q4_K, GGML_TYPE_Q4_K, GGML_TYPE_Q4_K }, { 96, 33, 160 }, 2048, 1));
+    test_cases.emplace_back(new test_mul_mat_group({ GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, GGML_TYPE_Q8_0 }, { 96, 33, 160 }, 2048, 5));
+    // mixed quantized types share the quantized src1, one launch per type
+    for (int64_t n : { 1, 2 }) {
+        test_cases.emplace_back(new test_mul_mat_group({ GGML_TYPE_Q8_0, GGML_TYPE_Q4_K, GGML_TYPE_Q8_0 }, { 96, 33, 160 }, 1024, n));
+    }
+    // the middle weight is a view of a wider one, so the members of one launch have different row strides
+    for (ggml_type type : { GGML_TYPE_Q8_0, GGML_TYPE_Q4_K }) {
+        for (int64_t n : { 1, 2 }) {
+            test_cases.emplace_back(new test_mul_mat_group(std::vector<ggml_type>(3, type), { 96, 33, 160 }, 1024, n,
+                MUL_MAT_GROUP_SRC1_X, MUL_MAT_GROUP_TAIL_NONE, true));
+        }
+    }
+    // more MUL_MATs than one group takes
+    test_cases.emplace_back(new test_mul_mat_group(std::vector<ggml_type>(10, GGML_TYPE_Q8_0),
+        { 96, 33, 160, 7, 256, 65, 96, 33, 160, 7 }, 1024, 1));
+    // no graph_optimize here: an F16 weight in between leaves no group, a last MUL_MAT on another src1 or k stays out, n > 8 is not MMVQ
+    test_cases.emplace_back(new test_mul_mat_group({ GGML_TYPE_Q8_0, GGML_TYPE_F16, GGML_TYPE_Q8_0 }, { 96, 33, 160 }, 1024, 1));
+    for (mul_mat_group_src1 last_src1 : { MUL_MAT_GROUP_SRC1_OTHER, MUL_MAT_GROUP_SRC1_OTHER_K }) {
+        test_cases.emplace_back(new test_mul_mat_group(std::vector<ggml_type>(2, GGML_TYPE_Q8_0), { 96, 33 }, 1024, 1, last_src1));
+        test_cases.emplace_back(new test_mul_mat_group(std::vector<ggml_type>(3, GGML_TYPE_Q8_0), { 96, 33, 160 }, 1024, 1, last_src1));
+    }
+    for (int64_t n : { 9, 16 }) {
+        test_cases.emplace_back(new test_mul_mat_group({ GGML_TYPE_Q8_0, GGML_TYPE_Q4_K, GGML_TYPE_Q8_0 }, { 96, 33, 160 }, 1024, n));
+    }
+    // a gate/up pair in front of a SWIGLU and a MUL_MAT in front of its bias ADD stay out of the group, only the values are checked
+    test_cases.emplace_back(new test_mul_mat_group({ GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, GGML_TYPE_Q4_K, GGML_TYPE_Q4_K }, { 96, 33, 64, 64 },
+        1024, 1, MUL_MAT_GROUP_SRC1_X, MUL_MAT_GROUP_TAIL_SWIGLU));
+    test_cases.emplace_back(new test_mul_mat_group({ GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0 }, { 96, 33, 160 },
+        1024, 1, MUL_MAT_GROUP_SRC1_X, MUL_MAT_GROUP_TAIL_BIAS));
 
     // gpt-oss issue with Vulkan mmq_id
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_MXFP4, GGML_TYPE_F32, 32, 2, false, 2880, 32, 2880));
