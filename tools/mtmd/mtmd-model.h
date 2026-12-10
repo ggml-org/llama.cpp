@@ -219,6 +219,8 @@ struct mtmd_hparams {
     static constexpr int32_t fish_s2_max_spk_seconds = 30;
     // voxcpm2: the AudioVAE encoder runs at 16 kHz, memory grows with the clip
     static constexpr int32_t voxcpm2_max_spk_seconds = 30;
+    // zonos3: the reference uses the first 60 s
+    static constexpr int32_t zonos3_max_spk_seconds = 60;
     int32_t seanet_n_stage    = 0;
     std::vector<int32_t> seanet_ratios; // encoder order (reversed compared to the config)
     int32_t mimi_downsample   = 0;      // encoder frame rate / model frame rate
@@ -256,6 +258,9 @@ struct mtmd_hparams {
     int32_t custom_image_min_tokens = -1;
     int32_t custom_image_max_tokens = -1;
 
+    // max image tokens of the model, set if set_default_max_tokens() lowered it, -1 otherwise
+    int32_t model_image_max_tokens = -1;
+
     void set_image_resize_algo(resize_algo algo, bool torch = false) {
         GGML_ASSERT(!(torch && algo == RESIZE_ALGO_LANCZOS) && "torchvision has no lanczos");
         image_resize_algo = static_cast<resize_algo>(torch ? algo | RESIZE_ALGO_FLAG_TORCH : algo);
@@ -279,14 +284,31 @@ struct mtmd_hparams {
         }
     }
 
-    void set_warmup_n_tokens(int n_tokens) {
-        int n_tok_per_side = static_cast<int>(std::sqrt(n_tokens));
-        GGML_ASSERT(n_tok_per_side * n_tok_per_side == n_tokens && "n_tokens must be n*n");
-        // do not warmup with more tokens than the max allowed
-        if (custom_image_max_tokens > 0 && n_tokens > custom_image_max_tokens) {
-            n_tok_per_side = std::max(1, static_cast<int>(std::sqrt(custom_image_max_tokens)));
+    // encoder patches of the default image cap: the cost of qwen-vl at 46x46 merged tokens
+    static constexpr int default_max_patches = 46 * 46 * 4;
+
+    // cap the max image tokens so that the encoder sees at most default_max_patches patches
+    void set_default_max_patches() {
+        const int merge = std::max(1, n_merge);
+        set_default_max_tokens(default_max_patches / (merge * merge));
+    }
+
+    // cap the max image tokens to n_tokens, unless the user sets a custom max
+    // warmup reserves the final max, so no image needs a bigger compute buffer than the warmup
+    void set_default_max_tokens(int n_tokens) {
+        GGML_ASSERT(n_tokens > 0);
+        const int merge      = std::max(1, n_merge);
+        const int patch_area = patch_size * patch_size * merge * merge;
+        if (custom_image_max_tokens <= 0 && (image_max_pixels <= 0 || image_max_pixels > n_tokens * patch_area)) {
+            if (image_max_pixels > 0) {
+                model_image_max_tokens = image_max_pixels / patch_area;
+            }
+            image_max_pixels = n_tokens * patch_area;
         }
-        warmup_image_size = n_tok_per_side * patch_size * n_merge;
+        image_min_pixels = std::min(image_min_pixels, image_max_pixels);
+        const int n_max_tokens   = image_max_pixels > 0 ? image_max_pixels / patch_area : n_tokens;
+        const int n_tok_per_side = static_cast<int>(std::ceil(std::sqrt(static_cast<double>(n_max_tokens))));
+        warmup_image_size = n_tok_per_side * patch_size * merge;
     }
     // sam vit deepseek-ocr
     std::vector<int32_t> global_attn_indices() const {
@@ -1565,7 +1587,6 @@ struct mtmd_model {
     bool audio_has_avgpool() const {
         return proj_type == PROJECTOR_TYPE_QWEN2A
             || proj_type == PROJECTOR_TYPE_HIGGS_AUDIO
-            || proj_type == PROJECTOR_TYPE_VOXTRAL
             || proj_type == PROJECTOR_TYPE_MUSIC_FLAMINGO;
     }
 

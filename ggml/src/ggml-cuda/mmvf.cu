@@ -152,58 +152,26 @@ static __global__ void mul_mat_vec_f(
         }
     }
 
-    if constexpr (std::is_same_v<T, float>) {
-        const float2 * y2 = (const float2 *) y;
-        const float2 * x2 = (const float2 *) x;
-        [[maybe_unused]] const float2 * gate_x2 = nullptr;
-        if constexpr (has_fusion) {
-            if (use_gate) {
-                gate_x2 = (const float2 *) gate_x;
-            }
-        }
-
-        for (int col2 = tid; col2 < ncols2; col2 += block_size) {
-            const float2 tmpx = x2[col2];
-            float2 tmpx_gate = make_float2(0.0f, 0.0f);
+    if (channel_x >= 0) {
+        if constexpr (std::is_same_v<T, float>) {
+            const float2 * y2 = (const float2 *) y;
+            const float2 * x2 = (const float2 *) x;
+            [[maybe_unused]] const float2 * gate_x2 = nullptr;
             if constexpr (has_fusion) {
                 if (use_gate) {
-                    tmpx_gate = gate_x2[col2];
+                    gate_x2 = (const float2 *) gate_x;
                 }
             }
 
-#pragma unroll
-            for (int j = 0; j < ncols_dst; ++j) {
-                const float2 tmpy = y2[j*stride_col_y2 + col2];
-                ggml_cuda_mad(sumf[j], tmpx.x, tmpy.x);
-                ggml_cuda_mad(sumf[j], tmpx.y, tmpy.y);
-
-                if constexpr (has_fusion) {
-                    if (use_gate) {
-                        ggml_cuda_mad(sumf_gate[j], tmpx_gate.x, tmpy.x);
-                        ggml_cuda_mad(sumf_gate[j], tmpx_gate.y, tmpy.y);
-                    }
-                }
-            }
-        }
-    } else if constexpr (std::is_same_v<T, half>) {
-        const float2 * y2 = (const float2 *) y;
-        const half2 * x2 = (const half2 *) x;
-        [[maybe_unused]] const half2 * gate_x2 = nullptr;
-        if constexpr (has_fusion) {
-            if (use_gate) {
-                gate_x2 = (const half2 *) gate_x;
-            }
-        }
-
-        if (std::is_same_v<type_acc, float>) {
             for (int col2 = tid; col2 < ncols2; col2 += block_size) {
-                const float2 tmpx = __half22float2(x2[col2]);
+                const float2 tmpx = x2[col2];
                 float2 tmpx_gate = make_float2(0.0f, 0.0f);
                 if constexpr (has_fusion) {
                     if (use_gate) {
-                        tmpx_gate = __half22float2(gate_x2[col2]);
+                        tmpx_gate = gate_x2[col2];
                     }
                 }
+
 #pragma unroll
                 for (int j = 0; j < ncols_dst; ++j) {
                     const float2 tmpy = y2[j*stride_col_y2 + col2];
@@ -218,14 +186,96 @@ static __global__ void mul_mat_vec_f(
                     }
                 }
             }
-        } else {
-#ifdef FP16_AVAILABLE
-            half2 sumh2[ncols_dst] = {{0.0f, 0.0f}};
-            half2 sumh2_gate[ncols_dst] = {{0.0f, 0.0f}};
+        } else if constexpr (std::is_same_v<T, half>) {
+            const float2 * y2 = (const float2 *) y;
+            const half2 * x2 = (const half2 *) x;
+            [[maybe_unused]] const half2 * gate_x2 = nullptr;
+            if constexpr (has_fusion) {
+                if (use_gate) {
+                    gate_x2 = (const half2 *) gate_x;
+                }
+            }
 
+            if (std::is_same_v<type_acc, float>) {
+                for (int col2 = tid; col2 < ncols2; col2 += block_size) {
+                    const float2 tmpx = __half22float2(x2[col2]);
+                    float2 tmpx_gate = make_float2(0.0f, 0.0f);
+                    if constexpr (has_fusion) {
+                        if (use_gate) {
+                            tmpx_gate = __half22float2(gate_x2[col2]);
+                        }
+                    }
+#pragma unroll
+                    for (int j = 0; j < ncols_dst; ++j) {
+                        const float2 tmpy = y2[j*stride_col_y2 + col2];
+                        ggml_cuda_mad(sumf[j], tmpx.x, tmpy.x);
+                        ggml_cuda_mad(sumf[j], tmpx.y, tmpy.y);
+
+                        if constexpr (has_fusion) {
+                            if (use_gate) {
+                                ggml_cuda_mad(sumf_gate[j], tmpx_gate.x, tmpy.x);
+                                ggml_cuda_mad(sumf_gate[j], tmpx_gate.y, tmpy.y);
+                            }
+                        }
+                    }
+                }
+            } else {
+#ifdef FP16_AVAILABLE
+                half2 sumh2[ncols_dst] = {{0.0f, 0.0f}};
+                half2 sumh2_gate[ncols_dst] = {{0.0f, 0.0f}};
+
+                for (int col2 = tid; col2 < ncols2; col2 += block_size) {
+                    const half2 tmpx = x2[col2];
+                    half2 tmpx_gate = make_half2(0.0f, 0.0f);
+                    if constexpr (has_fusion) {
+                        if (use_gate) {
+                            tmpx_gate = gate_x2[col2];
+                        }
+                    }
+#pragma unroll
+                    for (int j = 0; j < ncols_dst; ++j) {
+                        const float2 tmpy = y2[j*stride_col_y2 + col2];
+                        sumh2[j] += tmpx * make_half2(tmpy.x, tmpy.y);
+
+                        if constexpr (has_fusion) {
+                            if (use_gate) {
+                                sumh2_gate[j] += tmpx_gate * make_half2(tmpy.x, tmpy.y);
+                            }
+                        }
+                    }
+                }
+
+#pragma unroll
+                for (int j = 0; j < ncols_dst; ++j) {
+                    sumf[j] = __low2float(sumh2[j]) + __high2float(sumh2[j]);
+                }
+
+                if constexpr (has_fusion) {
+                    if (use_gate) {
+#pragma unroll
+                        for (int j = 0; j < ncols_dst; ++j) {
+                            sumf_gate[j] = __low2float(sumh2_gate[j]) + __high2float(sumh2_gate[j]);
+                        }
+                    }
+                }
+#else
+                NO_DEVICE_CODE;
+#endif // FP16_AVAILABLE
+            }
+        } else if constexpr (std::is_same_v<T, nv_bfloat16>) {
+            const T_y2 * y2 = (const T_y2 *) y;
+//TODO: add support for ggml_cuda_mad for hip_bfloat162
+#if defined(GGML_USE_HIP)
+            const int * x2 = (const int *) x;
+            const int * gate_x2 = nullptr;
+            if constexpr (has_fusion) {
+                if (use_gate) {
+                    gate_x2 = (const int *) gate_x;
+                }
+            }
             for (int col2 = tid; col2 < ncols2; col2 += block_size) {
-                const half2 tmpx = x2[col2];
-                half2 tmpx_gate = make_half2(0.0f, 0.0f);
+                const int tmpx = x2[col2];
+                int tmpx_gate = 0;
                 if constexpr (has_fusion) {
                     if (use_gate) {
                         tmpx_gate = gate_x2[col2];
@@ -233,126 +283,78 @@ static __global__ void mul_mat_vec_f(
                 }
 #pragma unroll
                 for (int j = 0; j < ncols_dst; ++j) {
-                    const float2 tmpy = y2[j*stride_col_y2 + col2];
-                    sumh2[j] += tmpx * make_half2(tmpy.x, tmpy.y);
+                    const float2 tmpy = ggml_cuda_cast<float2>(y2[j*stride_col_y2 + col2]);
+                    const float tmpx0 = ggml_cuda_cast<float>(reinterpret_cast<const nv_bfloat16 *>(&tmpx)[0]);
+                    const float tmpx1 = ggml_cuda_cast<float>(reinterpret_cast<const nv_bfloat16 *>(&tmpx)[1]);
+                    ggml_cuda_mad(sumf[j], tmpx0, tmpy.x);
+                    ggml_cuda_mad(sumf[j], tmpx1, tmpy.y);
 
                     if constexpr (has_fusion) {
                         if (use_gate) {
-                            sumh2_gate[j] += tmpx_gate * make_half2(tmpy.x, tmpy.y);
+                            const float tmpx0_gate = ggml_cuda_cast<float>(reinterpret_cast<const nv_bfloat16 *>(&tmpx_gate)[0]);
+                            const float tmpx1_gate = ggml_cuda_cast<float>(reinterpret_cast<const nv_bfloat16 *>(&tmpx_gate)[1]);
+                            ggml_cuda_mad(sumf_gate[j], tmpx0_gate, tmpy.x);
+                            ggml_cuda_mad(sumf_gate[j], tmpx1_gate, tmpy.y);
                         }
                     }
                 }
             }
-
-#pragma unroll
-            for (int j = 0; j < ncols_dst; ++j) {
-                sumf[j] = __low2float(sumh2[j]) + __high2float(sumh2[j]);
-            }
-
-            if constexpr (has_fusion) {
-                if (use_gate) {
-#pragma unroll
-                    for (int j = 0; j < ncols_dst; ++j) {
-                        sumf_gate[j] = __low2float(sumh2_gate[j]) + __high2float(sumh2_gate[j]);
-                    }
-                }
-            }
 #else
-            NO_DEVICE_CODE;
-#endif // FP16_AVAILABLE
-        }
-    } else if constexpr (std::is_same_v<T, nv_bfloat16>) {
-        const T_y2 * y2 = (const T_y2 *) y;
-//TODO: add support for ggml_cuda_mad for hip_bfloat162
-#if defined(GGML_USE_HIP)
-        const int * x2 = (const int *) x;
-        const int * gate_x2 = nullptr;
-        if constexpr (has_fusion) {
-            if (use_gate) {
-                gate_x2 = (const int *) gate_x;
-            }
-        }
-        for (int col2 = tid; col2 < ncols2; col2 += block_size) {
-            const int tmpx = x2[col2];
-            int tmpx_gate = 0;
+            const nv_bfloat162 * x2 = (const nv_bfloat162 *) x;
+            [[maybe_unused]] const nv_bfloat162 * gate_x2 = nullptr;
             if constexpr (has_fusion) {
                 if (use_gate) {
-                    tmpx_gate = gate_x2[col2];
+                    gate_x2 = (const nv_bfloat162 *) gate_x;
                 }
             }
-#pragma unroll
-            for (int j = 0; j < ncols_dst; ++j) {
-                const float2 tmpy = ggml_cuda_cast<float2>(y2[j*stride_col_y2 + col2]);
-                const float tmpx0 = ggml_cuda_cast<float>(reinterpret_cast<const nv_bfloat16 *>(&tmpx)[0]);
-                const float tmpx1 = ggml_cuda_cast<float>(reinterpret_cast<const nv_bfloat16 *>(&tmpx)[1]);
-                ggml_cuda_mad(sumf[j], tmpx0, tmpy.x);
-                ggml_cuda_mad(sumf[j], tmpx1, tmpy.y);
-
+            for (int col2 = tid; col2 < ncols2; col2 += block_size) {
+                const nv_bfloat162 tmpx = x2[col2];
+                [[maybe_unused]] nv_bfloat162 tmpx_gate;
                 if constexpr (has_fusion) {
                     if (use_gate) {
-                        const float tmpx0_gate = ggml_cuda_cast<float>(reinterpret_cast<const nv_bfloat16 *>(&tmpx_gate)[0]);
-                        const float tmpx1_gate = ggml_cuda_cast<float>(reinterpret_cast<const nv_bfloat16 *>(&tmpx_gate)[1]);
-                        ggml_cuda_mad(sumf_gate[j], tmpx0_gate, tmpy.x);
-                        ggml_cuda_mad(sumf_gate[j], tmpx1_gate, tmpy.y);
+                        tmpx_gate = gate_x2[col2];
                     }
                 }
-            }
-        }
-#else
-        const nv_bfloat162 * x2 = (const nv_bfloat162 *) x;
-        [[maybe_unused]] const nv_bfloat162 * gate_x2 = nullptr;
-        if constexpr (has_fusion) {
-            if (use_gate) {
-                gate_x2 = (const nv_bfloat162 *) gate_x;
-            }
-        }
-        for (int col2 = tid; col2 < ncols2; col2 += block_size) {
-            const nv_bfloat162 tmpx = x2[col2];
-            [[maybe_unused]] nv_bfloat162 tmpx_gate;
-            if constexpr (has_fusion) {
-                if (use_gate) {
-                    tmpx_gate = gate_x2[col2];
-                }
-            }
 #pragma unroll
-            for (int j = 0; j < ncols_dst; ++j) {
-                const float2 tmpy = ggml_cuda_cast<float2>(y2[j*stride_col_y2 + col2]);
-                ggml_cuda_mad(sumf[j], tmpx.x, tmpy.x);
-                ggml_cuda_mad(sumf[j], tmpx.y, tmpy.y);
+                for (int j = 0; j < ncols_dst; ++j) {
+                    const float2 tmpy = ggml_cuda_cast<float2>(y2[j*stride_col_y2 + col2]);
+                    ggml_cuda_mad(sumf[j], tmpx.x, tmpy.x);
+                    ggml_cuda_mad(sumf[j], tmpx.y, tmpy.y);
 
-                if constexpr (has_fusion) {
-                    if (use_gate) {
-                        ggml_cuda_mad(sumf_gate[j], tmpx_gate.x, tmpy.x);
-                        ggml_cuda_mad(sumf_gate[j], tmpx_gate.y, tmpy.y);
+                    if constexpr (has_fusion) {
+                        if (use_gate) {
+                            ggml_cuda_mad(sumf_gate[j], tmpx_gate.x, tmpy.x);
+                            ggml_cuda_mad(sumf_gate[j], tmpx_gate.y, tmpy.y);
+                        }
                     }
                 }
             }
-        }
 #endif
-    } else if constexpr (std::is_same_v<T, ggml_fp8_e4m3_t>) {
-        const T_y2 * y2 = (const T_y2 *) y;
-        for (int col2 = tid; col2 < ncols2; col2 += block_size) {
-            const float2 tmpx = mmvf_load_fp8x2(x, col2);
-            float2 tmpx_gate = {};
-            if constexpr (has_fusion) {
-                if (use_gate) {
-                    tmpx_gate = mmvf_load_fp8x2(gate_x, col2);
-                }
-            }
-#pragma unroll
-            for (int j = 0; j < ncols_dst; ++j) {
-                const float2 tmpy = ggml_cuda_cast<float2>(y2[j*stride_col_y2 + col2]);
-                ggml_cuda_mad(sumf[j], tmpx, tmpy);
-
+        } else if constexpr (std::is_same_v<T, ggml_fp8_e4m3_t>) {
+            const T_y2 * y2 = (const T_y2 *) y;
+            for (int col2 = tid; col2 < ncols2; col2 += block_size) {
+                const float2 tmpx = mmvf_load_fp8x2(x, col2);
+                float2 tmpx_gate = {};
                 if constexpr (has_fusion) {
                     if (use_gate) {
-                        ggml_cuda_mad(sumf_gate[j], tmpx_gate, tmpy);
+                        tmpx_gate = mmvf_load_fp8x2(gate_x, col2);
+                    }
+                }
+#pragma unroll
+                for (int j = 0; j < ncols_dst; ++j) {
+                    const float2 tmpy = ggml_cuda_cast<float2>(y2[j*stride_col_y2 + col2]);
+                    ggml_cuda_mad(sumf[j], tmpx, tmpy);
+
+                    if constexpr (has_fusion) {
+                        if (use_gate) {
+                            ggml_cuda_mad(sumf_gate[j], tmpx_gate, tmpy);
+                        }
                     }
                 }
             }
+        } else {
+            static_assert(std::is_same_v<T, void>, "unsupported type");
         }
-    } else {
-        static_assert(std::is_same_v<T, void>, "unsupported type");
     }
 
     ggml_cuda_pdl_lc();
@@ -401,6 +403,10 @@ static __global__ void mul_mat_vec_f(
     float value = sumf[tid];
 
     if constexpr (has_fusion) {
+        if (ids && channel_x < 0) {
+            dst[tid*stride_col_dst + row] = 0.0f;
+            return;
+        }
         if (use_scale) {
             value *= x_scale[ids ? channel_x : 0];
         }

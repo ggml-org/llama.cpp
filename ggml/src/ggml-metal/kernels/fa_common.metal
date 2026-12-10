@@ -59,6 +59,10 @@ void kernel_flash_attn_ext_impl(
     using o4_t    = typename value_type_4   <o_t>::type;
     using o8x8_t  = typename value_type_8x8 <o_t>::type;
 
+    // the quantized branches index the cache in whole blocks relative to the start of the head
+    static_assert(is_same<kd4x4_t, k4x4_t>::value || DK % 32 == 0, "quantized K cache requires DK divisible by 32");
+    static_assert(is_same<vd4x4_t, v4x4_t>::value || DV % 32 == 0, "quantized V cache requires DV divisible by 32");
+
     const ushort iq3 = tgpig[2];
     const ushort iq2 = tgpig[1];
     const ushort iq1 = tgpig[0]*Q;
@@ -445,11 +449,11 @@ void kernel_flash_attn_ext_impl(
                     FOR_UNROLL (short ii = 0; ii < DV4/NW; ++ii) {
                         const short i = ii*NW + tiisg;
 
-                        so4[j*PV4 + i] *= ms;
+                        so4[j*PV4 + i] = (o4_t) ((float4) so4[j*PV4 + i]*ms);
                     }
                 } else {
                     for (short i = tiisg; i < DV4; i += NW) {
-                        so4[j*PV4 + i] *= ms;
+                        so4[j*PV4 + i] = (o4_t) ((float4) so4[j*PV4 + i]*ms);
                     }
                 }
             }
@@ -621,7 +625,7 @@ void kernel_flash_attn_ext_impl(
                 S[jj] = S[jj]*ms + simd_sum(vs);
 
                 for (short i = tiisg; i < DV4; i += NW) {
-                    so4[j*PV4 + i] *= ms;
+                    so4[j*PV4 + i] = (o4_t) ((float4) so4[j*PV4 + i]*ms);
                 }
             }
         }

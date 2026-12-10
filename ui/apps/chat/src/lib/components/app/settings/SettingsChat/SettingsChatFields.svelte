@@ -1,26 +1,29 @@
 <script lang="ts">
-	import { Button } from '@ggml-org/llama-ui/ui/button';
-	import { Checkbox } from '@ggml-org/llama-ui/ui/checkbox';
+	import SettingsFieldRevert from './SettingsFieldRevert.svelte';
 	import { Input } from '@ggml-org/llama-ui/ui/input';
 	import { Label } from '@ggml-org/llama-ui/ui/label';
 	import * as RadioGroup from '@ggml-org/llama-ui/ui/radio-group';
 	import * as Select from '@ggml-org/llama-ui/ui/select';
+	import { Switch } from '@ggml-org/llama-ui/ui/switch';
 	import { Textarea } from '@ggml-org/llama-ui/ui/textarea';
 	import { FlaskConical, RotateCcw } from '@lucide/svelte';
-	import McpLogo from '#lib/components/app/mcp/McpLogo.svelte';
-	import { SettingsChatParameterSourceIndicator } from '#lib/components/app/settings/index.ts';
+	import {
+		SettingsChatParameterSourceIndicator,
+		SettingsInfoTooltip
+	} from '#lib/components/app/settings/index.ts';
 	import {
 		ICON_CLASS_DEFAULT,
 		ICON_CLASS_SM,
-		MANAGE_MCP_SERVERS_LABEL,
 		SETTING_CONFIG_INFO,
 		SETTINGS_KEYS
 	} from '#lib/constants/index.ts';
 	import { SettingsFieldType } from '#lib/enums/settings.enums.ts';
 	import { useSettingsFieldDefaults } from '#lib/hooks/use-settings-field-defaults.svelte.ts';
-	import { settingsStore, uiStore } from '#lib/stores/index.ts';
+	import { settingsStore } from '#lib/stores/index.ts';
+	import { settingsReverts } from '#lib/stores/settings-reverts.svelte.ts';
 	import { normalizeFloatingPoint } from '#lib/utils/precision.ts';
 	import type { Component } from 'svelte';
+	import { tick } from 'svelte';
 
 	interface Props {
 		fields: SettingsFieldConfig[];
@@ -33,11 +36,54 @@
 
 	const fieldDefaults = useSettingsFieldDefaults(() => localConfig);
 	let currentModelParams = $derived(fieldDefaults.serverDefaults);
+
+	// typed text is handed on once the field is left; a value that was not taken (not a number,
+	// invalid JSON) or was adjusted gives way to the committed one. Leaving the field fires both
+	// change and blur, and closing the dialog while the field holds focus fires blur alone, so
+	// both hand the text on
+	function handleTextChange(
+		event: Event & { currentTarget: HTMLInputElement | HTMLTextAreaElement }
+	) {
+		const input = event.currentTarget;
+		const key = input.name;
+		const stored = String(localConfig[key] ?? '');
+
+		// a field left as it was commits nothing, and once the change has committed the blur
+		// after it finds the value in place
+		if (input.value === stored) return;
+
+		onConfigChange(key, input.value);
+		// at once, so the blur that follows a change sees the value the change left
+		input.value = String(localConfig[key] ?? '');
+		void tick().then(() => (input.value = String(localConfig[key] ?? '')));
+	}
+
+	// the value before the reset is the one to offer back, so it is held before the reset writes
+	function resetToDefault(key: string) {
+		settingsReverts.record(key, settingsStore.config[key]);
+		settingsStore.resetParameterToServerDefault(key);
+		onConfigChange(key, '');
+	}
+
+	// the Revert button's room inside a field, and the reset-to-default's shift beside it
+	const REVERT_ROOM_CLASS = 'pr-24';
+	const RESET_BESIDE_REVERT_CLASS = 'right-24';
+
+	// the Revert button sits inside a field's right end, so the field keeps room for it
+	function revertActive(field: SettingsFieldConfig): boolean {
+		return settingsReverts.entry(field.key) !== undefined;
+	}
+
+	function rightPaddingClass(field: SettingsFieldConfig, isCustomRealTime: boolean): string {
+		if (revertActive(field)) return REVERT_ROOM_CLASS;
+
+		return isCustomRealTime ? 'pr-8' : '';
+	}
 </script>
 
 {#each fields as field (field.key)}
 	{#if !field.dependsOn || Boolean(localConfig[field.dependsOn])}
-		<div class={field.dependsOn ? 'space-y-2 pl-6' : 'space-y-2'}>
+		<div class="space-y-2">
 			{#if field.type === SettingsFieldType.INPUT}
 				{@const currentValue = String(localConfig[field.key] ?? '')}
 				{@const isCustomRealTime = fieldDefaults.isCustom(field)}
@@ -50,6 +96,10 @@
 							<FlaskConical class="size-icon-sm text-muted-foreground" />
 						{/if}
 					</Label>
+
+					{#if field.details}
+						<SettingsInfoTooltip text={field.details} />
+					{/if}
 
 					{#if isCustomRealTime}
 						<SettingsChatParameterSourceIndicator />
@@ -68,8 +118,10 @@
 									...(field.max != null ? { max: String(field.max) } : {})
 								}
 							: {}}
-						class="w-full {isCustomRealTime ? 'pr-8' : ''}"
-						oninput={(e) => onConfigChange(field.key, e.currentTarget.value)}
+						class="w-full {rightPaddingClass(field, isCustomRealTime)}"
+						name={field.key}
+						onblur={handleTextChange}
+						onchange={handleTextChange}
 						placeholder={currentModelParams[field.key] != null
 							? `Default: ${normalizeFloatingPoint(currentModelParams[field.key])}`
 							: (field.placeholder ?? '')}
@@ -79,17 +131,21 @@
 					{#if isCustomRealTime}
 						<button
 							aria-label="Reset to default"
-							class="absolute top-1/2 right-2 inline-flex size-5 -translate-y-1/2 items-center justify-center rounded transition-colors hover:bg-muted"
-							onclick={() => {
-								settingsStore.resetParameterToServerDefault(field.key);
-								onConfigChange(field.key, '');
-							}}
+							class="absolute top-1/2 {revertActive(field)
+								? RESET_BESIDE_REVERT_CLASS
+								: 'right-2'} inline-flex size-5 -translate-y-1/2 items-center justify-center rounded transition-colors hover:bg-muted"
+							onclick={() => resetToDefault(field.key)}
 							title="Reset to default"
 							type="button"
 						>
 							<RotateCcw class="size-icon-xs" />
 						</button>
 					{/if}
+
+					<SettingsFieldRevert
+						class="absolute top-1/2 right-2 -translate-y-1/2"
+						fieldKey={field.key}
+					/>
 				</div>
 
 				{#if field.help || SETTING_CONFIG_INFO[field.key]}
@@ -98,20 +154,26 @@
 					</p>
 				{/if}
 			{:else if field.type === SettingsFieldType.TEXTAREA}
-				{#if field.label}
-					<Label class="block flex items-center gap-1.5 text-label" for={field.key}>
-						{field.label}
+				<div class="flex items-center justify-between gap-4">
+					{#if field.label}
+						<Label class="block flex items-center gap-1.5 text-label" for={field.key}>
+							{field.label}
 
-						{#if field.isExperimental}
-							<FlaskConical class="size-icon-sm text-muted-foreground" />
-						{/if}
-					</Label>
-				{/if}
+							{#if field.isExperimental}
+								<FlaskConical class="size-icon-sm text-muted-foreground" />
+							{/if}
+						</Label>
+					{/if}
+
+					<SettingsFieldRevert fieldKey={field.key} />
+				</div>
 
 				<Textarea
 					class="min-h-40 w-full md:max-w-3xl"
 					id={field.key}
-					oninput={(e) => onConfigChange(field.key, e.currentTarget.value)}
+					name={field.key}
+					onblur={handleTextChange}
+					onchange={handleTextChange}
 					placeholder={field.placeholder ?? ''}
 					value={String(localConfig[field.key] ?? '')}
 				/>
@@ -123,17 +185,18 @@
 				{/if}
 
 				{#if field.key === SETTINGS_KEYS.SYSTEM_MESSAGE}
-					<div class="mt-3 flex items-center gap-2">
-						<Checkbox
+					<div class="mt-3 flex items-center justify-between gap-12">
+						<Label class="cursor-pointer text-body-sm font-normal" for="showSystemMessage">
+							Show in conversations
+						</Label>
+
+						<Switch
 							checked={Boolean(localConfig.showSystemMessage ?? true)}
 							id="showSystemMessage"
 							onCheckedChange={(checked) =>
 								onConfigChange(SETTINGS_KEYS.SHOW_SYSTEM_MESSAGE, Boolean(checked))}
+							size="md"
 						/>
-
-						<Label class="cursor-pointer text-body-sm font-normal" for="showSystemMessage">
-							Show system message in conversations
-						</Label>
 					</div>
 				{/if}
 			{:else if field.type === SettingsFieldType.SELECT}
@@ -153,9 +216,15 @@
 						{/if}
 					</Label>
 
+					{#if field.details}
+						<SettingsInfoTooltip text={field.details} />
+					{/if}
+
 					{#if isCustomRealTime}
 						<SettingsChatParameterSourceIndicator />
 					{/if}
+
+					<SettingsFieldRevert class="ml-auto" fieldKey={field.key} />
 				</div>
 
 				<Select.Root
@@ -185,10 +254,7 @@
 							<button
 								aria-label="Reset to default"
 								class="absolute top-1/2 right-8 inline-flex size-5 -translate-y-1/2 items-center justify-center rounded transition-colors hover:bg-muted"
-								onclick={() => {
-									settingsStore.resetParameterToServerDefault(field.key);
-									onConfigChange(field.key, '');
-								}}
+								onclick={() => resetToDefault(field.key)}
 								title="Reset to default"
 								type="button"
 							>
@@ -267,19 +333,11 @@
 					</p>
 				{/if}
 			{:else if field.type === SettingsFieldType.CHECKBOX}
-				<div class="flex items-start space-x-3">
-					<Checkbox
-						checked={Boolean(localConfig[field.key])}
-						class="mt-1"
-						disabled={fieldDefaults.isLocked(field.key)}
-						id={field.key}
-						onCheckedChange={(checked) => onConfigChange(field.key, checked)}
-					/>
-
-					<div class="space-y-1">
+				<div class="flex items-center justify-between gap-12">
+					<div class="space-y-1.5">
 						<label
-							class="flex items-center gap-1.5 pt-1 pb-0.5 text-label leading-none {fieldDefaults.isLocked(
-								field.key
+							class="flex items-center gap-1.5 text-label leading-none {fieldDefaults.isLocked(
+								field
 							)
 								? 'cursor-default opacity-80'
 								: 'cursor-pointer'}"
@@ -292,24 +350,23 @@
 							{/if}
 						</label>
 
-						{#if field.help || SETTING_CONFIG_INFO[field.key]}
+						{#if fieldDefaults.helpOf(field)}
 							<p class="text-caption text-muted-foreground">
-								{field.help || SETTING_CONFIG_INFO[field.key]}
+								{fieldDefaults.helpOf(field)}
 							</p>
 						{/if}
+					</div>
 
-						{#if field.key === SETTINGS_KEYS.ENABLE_MCP && Boolean(localConfig[field.key])}
-							<Button
-								class="mt-2"
-								onclick={() => uiStore.openMcpServers()}
-								size="sm"
-								variant="outline"
-							>
-								<McpLogo class="size-icon-md" />
+					<div class="flex items-center gap-2">
+						<SettingsFieldRevert fieldKey={field.key} />
 
-								{MANAGE_MCP_SERVERS_LABEL}
-							</Button>
-						{/if}
+						<Switch
+							checked={fieldDefaults.isForcedOn(field) || Boolean(localConfig[field.key])}
+							disabled={fieldDefaults.isLocked(field)}
+							id={field.key}
+							onCheckedChange={(checked) => onConfigChange(field.key, checked)}
+							size="md"
+						/>
 					</div>
 				</div>
 			{/if}

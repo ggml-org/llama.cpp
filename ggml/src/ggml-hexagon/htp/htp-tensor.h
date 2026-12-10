@@ -12,8 +12,9 @@
 #define HTP_TENSOR_TILE_N_COLS      32
 #define HTP_TENSOR_TILE_N_ROWS      32
 
-#define HTP_TENSOR_TILE_SIZE_F16    2048
-#define HTP_TENSOR_TILE_SIZE_Q4_0   576
+#define HTP_TENSOR_TILE_SIZE_F16     2048
+#define HTP_TENSOR_TILE_SIZE_F8_E4M3 1024
+#define HTP_TENSOR_TILE_SIZE_Q4_0    576
 #define HTP_TENSOR_TILE_SIZE_Q4_1   640
 #define HTP_TENSOR_TILE_SIZE_Q5_0   704
 #define HTP_TENSOR_TILE_SIZE_Q5_1   768
@@ -21,11 +22,18 @@
 #define HTP_TENSOR_TILE_SIZE_IQ4_NL 576
 #define HTP_TENSOR_TILE_SIZE_MXFP4  544
 #define HTP_TENSOR_TILE_SIZE_NVFP4  576
-#define HTP_TENSOR_TILE_SIZE_IQ2_XXS 264
+#define HTP_TENSOR_TILE_SIZE_IQ2_XXS    264
 #define HTP_TENSOR_TILE_SCRATCH_IQ2_XXS 256
 #define HTP_IQ2XXS_NIBBLE_BYTES         128   // 16 words for vlut16, padded to a vector
 #define HTP_IQ2XXS_GRID_BYTES           512   // 256 entries x 8 elements x 2-bit magnitude code
-#define HTP_IQ2XXS_LUT_BYTES            (HTP_IQ2XXS_NIBBLE_BYTES + HTP_IQ2XXS_GRID_BYTES)
+#define HTP_IQ2XXS_TABLE_BYTES          (HTP_IQ2XXS_NIBBLE_BYTES + HTP_IQ2XXS_GRID_BYTES)
+#define HTP_IQ2XXS_LANE_OFF_BYTES       128   // per-lane copy offsets for grid gathers, one vector
+#define HTP_IQ2XXS_GRID_COPIES          16    // gather lane h reads copy (h % 16) to spread bank conflicts
+#define HTP_IQ2XXS_GRID_SKEW            4     // bank skew between copies
+#define HTP_IQ2XXS_GRID_STRIDE          (HTP_IQ2XXS_GRID_BYTES + HTP_IQ2XXS_GRID_SKEW)
+#define HTP_IQ2XXS_GRID_REGION          (HTP_IQ2XXS_GRID_COPIES * HTP_IQ2XXS_GRID_STRIDE)
+#define HTP_IQ2XXS_GRID_OFF             (HTP_IQ2XXS_NIBBLE_BYTES + HTP_IQ2XXS_LANE_OFF_BYTES)
+#define HTP_IQ2XXS_LUT_BYTES            ((HTP_IQ2XXS_GRID_OFF + HTP_IQ2XXS_GRID_REGION + 127) & ~127)
 #define HTP_TENSOR_TILE_SIZE_Q4_K   640
 #define HTP_TENSOR_TILE_SIZE_Q5_K   768
 #define HTP_TENSOR_TILE_SIZE_Q6_K   896
@@ -36,7 +44,7 @@
 #define HTP_TENSOR_TILE_K_Q2_0      64
 #define HTP_TENSOR_TILE_SIZE_Q2_0   576
 
-// Tiled weight tensor layouts (Q4_0, Q5_0, Q5_1, Q8_0, IQ4_NL, MXFP4, NVFP4, IQ2_XXS, Q1_0, Q2_0, K-quants):
+// Tiled weight tensor layouts (Q4_0, Q5_0, Q5_1, Q8_0, IQ4_NL, MXFP4, NVFP4, F8_E4M3, IQ2_XXS, Q1_0, Q2_0, K-quants):
 // See docs/backend/snapdragon/developer.md ("Tiled Weight Formats").
 
 struct htp_tensor_mdev_range {
@@ -115,8 +123,9 @@ static inline uint32_t htp_tensor_get_tile_size(int type) {
         case HTP_TYPE_MXFP4:  return HTP_TENSOR_TILE_SIZE_MXFP4;
         case HTP_TYPE_NVFP4:  return HTP_TENSOR_TILE_SIZE_NVFP4;
         case HTP_TYPE_IQ2_XXS: return HTP_TENSOR_TILE_SIZE_IQ2_XXS;
-        case HTP_TYPE_F16:    return HTP_TENSOR_TILE_SIZE_F16;
-        default:              return 0;
+        case HTP_TYPE_F16:     return HTP_TENSOR_TILE_SIZE_F16;
+        case HTP_TYPE_F8_E4M3: return HTP_TENSOR_TILE_SIZE_F8_E4M3;
+        default:               return 0;
     }
 }
 
@@ -143,6 +152,7 @@ static inline uint32_t htp_tensor_get_row_size(int type, uint32_t ne00) {
         case HTP_TYPE_F32:    return ne00 * 4;
         case HTP_TYPE_F16:
         case HTP_TYPE_BF16:   return ne00 * 2;
+        case HTP_TYPE_F8_E4M3: return ne00;
         case HTP_TYPE_Q8_0:   return (ne00 / 32) * 34;
         case HTP_TYPE_Q4_0:
         case HTP_TYPE_IQ4_NL: return (ne00 / 32) * 18;

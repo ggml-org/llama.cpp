@@ -75,7 +75,7 @@ struct server_context {
     // this function will block main thread until termination
     void start_loop();
 
-    // terminate main loop (will unblock start_loop)
+    // terminate main loop (will unblock start_loop), readers waiting for a result get an error
     void terminate();
 
     // get the underlaying llama_context, can return nullptr if sleeping

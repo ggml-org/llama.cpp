@@ -108,8 +108,9 @@ std::string random_string();
 std::string gen_chatcmplid();
 std::string gen_tool_call_id();
 
-// get a random marker; note: each time the server restarts, the marker will be different
-const char * get_media_marker();
+// use_global = true: random marker shared by the whole process, it changes each time the server restarts
+// use_global = false: new random marker on each call, use it when user text must not be able to fake the marker
+std::string get_media_marker(bool use_global = true);
 
 //
 // audio utils
@@ -340,6 +341,15 @@ server_tokens process_mtmd_prompt(
                                          const mtmd_helper_init_opt & init_opt,
                                           bool is_placeholder = false);
 
+// same as process_mtmd_prompt(), but takes the prompt of the chat session
+// only the session's media marker is replaced by files, other markers are normal text
+server_tokens process_mtmd_chat_prompt(
+        mtmd_context * mctx,
+        const common_chat_session & session,
+        const std::vector<raw_buffer> & files,
+        const mtmd_helper_init_opt & init_opt,
+        bool is_placeholder = false);
+
 // decode one media url (http/file/data-uri) into out_files; throws on failure
 void handle_media(std::vector<raw_buffer> & out_files, const std::string & url, const std::string & media_path, bool allow_private_urls);
 
@@ -405,7 +415,8 @@ json oaicompat_chat_params_parse(
     json & body, /* openai api json semantics */
     const server_chat_params & opt,
     std::vector<raw_buffer> & out_files,
-    common_chat_session & out_session);
+    common_chat_session & out_session,
+    bool allow_media_marker_parts = false); // only for messages built by the server, never from the request
 
 // used by /embeddings endpoint, content has the same format as a chat message content array
 server_tokens tokenize_oai_content_array(
@@ -720,6 +731,33 @@ enum server_subproc_stream {
 // gives the current stdout to the caller as a stream of its own, and sends everything else written to stdout to stderr
 FILE * server_reserve_stdout();
 
+struct server_subproc;
+
+// wait until one of a set of children has output, wake() is called, or a timeout passes
+struct server_fd_waiter {
+    server_fd_waiter();
+    ~server_fd_waiter();
+
+    // thread-safe and async-signal-safe; on Windows this is a no-op, wait() returns within 50 ms anyway
+    void wake();
+
+    // timeout_ms < 0 waits until data or wake(); ready[i] is set for each child with data on an open pipe (or a broken pipe)
+    void wait(const std::vector<server_subproc *> & procs, std::vector<bool> & ready, int64_t timeout_ms);
+
+private:
+#ifndef _WIN32
+    intptr_t wake_fd[2] = { -1, -1 }; // POSIX self-pipe
+#endif
+};
+
+// async-signal-safe helpers, to be used inside a signal handler
+
+// store sig to received, then wake up the waiter
+void server_signal_notify(server_fd_waiter & waiter, std::atomic<int> & received, int sig);
+
+// print msg to stderr, then exit without running the exit handlers
+[[noreturn]] void server_signal_exit(const char * msg);
+
 // wrapper around common_subproc to manage a child server process
 // mainly used by router mode
 struct server_subproc {
@@ -740,24 +778,11 @@ struct server_subproc {
     // returns the number of bytes read, 0 when nothing is available, -1 when the pipe is closed or broken
     int read_output(server_subproc_stream stream, char * buf, size_t len);
 
-    // wait until one of a set of children has output, wake() is called, or a timeout passes
-    struct waiter {
-        waiter();
-        ~waiter();
-
-        // thread-safe; on Windows this is a no-op, wait() returns within 50 ms anyway
-        void wake();
-
-        // timeout_ms < 0 waits until data or wake(); ready[i] is set for each child with data on an open pipe (or a broken pipe)
-        void wait(const std::vector<server_subproc *> & procs, std::vector<bool> & ready, int64_t timeout_ms);
-
-    private:
-#ifndef _WIN32
-        intptr_t wake_fd[2] = { -1, -1 }; // POSIX self-pipe
-#endif
-    };
+    using waiter = server_fd_waiter;
 
 private:
+    friend struct server_fd_waiter;
+
     intptr_t out_handles[SERVER_SUBPROC_STREAMS] = { -1, -1 }; // fd on POSIX, HANDLE on Windows; taken lazily from sproc
     bool     out_closed [SERVER_SUBPROC_STREAMS] = { false, false };
 };

@@ -38,6 +38,7 @@ layout (binding = 6) readonly buffer R_I {uvec2 rope_data_i[];}; // indices for 
 #define GGML_ROPE_TYPE_NEOX   2
 #define GGML_ROPE_TYPE_MROPE  8
 #define GGML_ROPE_TYPE_VISION 24
+#define GGML_ROPE_TYPE_IMROPE 40
 
 #elif RMS_NORM_ADD_FUSION
 
@@ -89,7 +90,8 @@ void rms_norm(uint num_iters) {
 
 #if RMS_NORM_ROPE_FUSION
             for (uint col = tid; col < ncols; col += BLOCK_SIZE) {
-                const FLOAT_TYPE xi = FLOAT_TYPE(data_a[a_offset + col]);
+                // The min clamp is a workaround for an Nvidia compiler bug
+                const FLOAT_TYPE xi = FLOAT_TYPE(data_a[a_offset + min(col, ncols - 1)]);
                 sum += xi * xi;
             }
 #else
@@ -140,7 +142,8 @@ void rms_norm(uint num_iters) {
 
 #if RMS_NORM_ROPE_FUSION
             for (uint col = tid; col < ncols; col += BLOCK_SIZE) {
-                FLOAT_TYPE value = scale * FLOAT_TYPE(data_a[a_offset + col]);
+                // The min clamp is a workaround for an Nvidia compiler bug
+                FLOAT_TYPE value = scale * FLOAT_TYPE(data_a[a_offset + min(col, ncols - 1)]);
                 if (do_multiply) {
                     value *= FLOAT_TYPE(data_b[b_offset + fastmod(col, p.ne10)]);
                 }
@@ -194,6 +197,8 @@ void rms_norm(uint num_iters) {
                     rope_neox(t, row, channel, samp, rp);
                 } else if (rp.rope_mode == GGML_ROPE_TYPE_NORMAL) {
                     rope_norm(t, row, channel, samp, rp);
+                } else if (rp.rope_mode == GGML_ROPE_TYPE_MROPE || rp.rope_mode == GGML_ROPE_TYPE_IMROPE) {
+                    rope_multi(t, row, channel, samp, rp);
                 }
             }
 #endif

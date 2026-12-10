@@ -1,0 +1,686 @@
+// the internal ops of the MoE expert cache on each device that has them, against a reference on the host:
+// ggml_internal_cache_assign, ggml_internal_cache_fill and ggml_internal_cache_book (see ggml-cuda/internal-ops.cu)
+
+#include "ggml.h"
+#include "ggml-backend.h"
+#include "ggml-cpp.h"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <functional>
+#include <random>
+#include <string>
+#include <vector>
+
+enum test_result {
+    TEST_OK,
+    TEST_FAIL,
+    TEST_NOT_SUPPORTED,
+};
+
+// the state of a cache as the ops keep it, each vector has the layout of its tensor
+struct cache_ref {
+    int n_expert;
+    int n_layer;
+    int n_slots;
+    int n_class;
+    int n_decay;
+
+    std::vector<int32_t> map;      // [n_expert, n_layer] slot of each expert, -1 if not cached
+    std::vector<int32_t> lru;      // [4*n_slots + 2*n_class + 4 + 2*n_log] see below
+    std::vector<float>   crf;      // [n_expert, n_layer] decayed number of uses of each expert
+    std::vector<int64_t> last_use; // [n_expert, n_layer] clock of the layer at the last use of each expert, -1 if not used
+    std::vector<int64_t> clock;    // [n_layer + 2] tokens seen by each layer, then the hits and the misses of all layers
+    std::vector<float>   decay;    // [n_decay + n_class] decay of the CRF after d tokens, then the least CRF of each class
+
+    int32_t * key_of()   { return lru.data(); }             // key (layer*n_expert + expert) of the expert in each slot, -1 if empty
+    int32_t * prev()     { return lru.data() + 1*n_slots; } // one LRU list per class, the head is the least recently used end
+    int32_t * next()     { return lru.data() + 2*n_slots; }
+    int32_t * list_of()  { return lru.data() + 3*n_slots; } // class list of each slot
+    int32_t * head()     { return lru.data() + 4*n_slots; }
+    int32_t * tail()     { return head() + n_class; }
+    int32_t * n_filled() { return tail() + n_class; }       // slots that hold an expert
+    int32_t * log()      { return n_filled() + 1; }         // of the last assign: hits, misses, tokens, then (expert, slot) of each hit and of each miss
+
+    // an empty cache: all the slots are in the list of class 0
+    cache_ref(int n_expert, int n_layer, int n_slots, int n_class, int n_decay, int n_log)
+        : n_expert(n_expert), n_layer(n_layer), n_slots(n_slots), n_class(n_class), n_decay(n_decay),
+          map(n_expert*n_layer, -1), lru(4*n_slots + 2*n_class + 4 + 2*n_log, -1), crf(n_expert*n_layer, 0.0f),
+          last_use(n_expert*n_layer, -1), clock(n_layer + 2, 0), decay(n_decay + n_class) {
+        for (int s = 0; s < n_slots; s++) {
+            prev()[s]    = s - 1;
+            next()[s]    = s + 1 < n_slots ? s + 1 : -1;
+            list_of()[s] = 0;
+        }
+        head()[0] = 0;
+        tail()[0] = n_slots - 1;
+        std::fill(n_filled(), lru.data() + lru.size(), 0);
+
+        // half-life of 4 tokens, class = floor(log2(CRF))
+        for (int d = 0; d < n_decay; d++) {
+            decay[d] = std::exp2(-d/4.0f);
+        }
+        for (int c = 0; c < n_class; c++) {
+            decay[n_decay + c] = c == 0 ? 0.0f : std::ldexp(1.0f, c);
+        }
+    }
+
+    // move slot s to the most recently used end of list c
+    void move(int32_t s, int c) {
+        const int from = list_of()[s];
+        if (from == c && s == tail()[from]) {
+            return;
+        }
+        if (prev()[s] >= 0) {
+            next()[prev()[s]] = next()[s];
+        } else {
+            head()[from] = next()[s];
+        }
+        if (next()[s] >= 0) {
+            prev()[next()[s]] = prev()[s];
+        } else {
+            tail()[from] = prev()[s];
+        }
+        prev()[s] = tail()[c];
+        next()[s] = -1;
+        if (tail()[c] >= 0) {
+            next()[tail()[c]] = s;
+        } else {
+            head()[c] = s;
+        }
+        tail()[c]    = s;
+        list_of()[s] = c;
+    }
+
+    // update the CRF of a key at its use, fma rounds the same on the host and on the devices
+    void use(int il, int32_t key) {
+        const int64_t d = clock[il] - last_use[key];
+        crf[key]      = fmaf(crf[key], d < n_decay ? decay[d] : 0.0f, 1.0f);
+        last_use[key] = clock[il];
+    }
+
+    int class_of(int32_t key) const {
+        int c = 0;
+        for (int i = 1; i < n_class; i++) {
+            c += crf[key] >= decay[n_decay + i];
+        }
+        return c;
+    }
+
+    // ggml_internal_cache_assign: the result for the selected experts ids [n_used, n_tokens] of layer il
+    std::vector<int32_t> assign(int il, const std::vector<int32_t> & ids, int n_tokens) {
+        const int n_ids = (int) ids.size();
+        int32_t * map_l = map.data() + il*n_expert;
+
+        GGML_ASSERT(log()[0] == 0 && log()[1] == 0); // the book op of the last assign ran
+
+        std::vector<int32_t> res(4*n_ids, -1);
+        std::vector<int32_t> first(n_expert, -1); // index in ids of the first use of each expert
+        std::vector<int32_t> misses;
+
+        int32_t n_hit = 0;
+        for (int i = 0; i < n_ids; i++) {
+            const int32_t e = ids[i];
+            if (first[e] >= 0) {
+                continue;
+            }
+            first[e] = i;
+            if (map_l[e] >= 0) {
+                log()[3 + 2*n_hit + 0] = e;
+                log()[3 + 2*n_hit + 1] = map_l[e];
+                n_hit++;
+            } else {
+                use(il, il*n_expert + e);
+                misses.push_back(e);
+            }
+        }
+
+        // in expert order, so that consecutive experts often get consecutive slots
+        std::sort(misses.begin(), misses.end());
+        int32_t n_miss = 0;
+        for (int32_t e : misses) {
+            // an empty slot, else the least recently used slot of each class with the max age/2^class
+            int32_t v       = -1;
+            int64_t v_score = -1;
+            for (int c = 0; c < n_class; c++) {
+                // the selected experts of this layer keep their slots
+                int32_t s = head()[c];
+                while (s >= 0 && key_of()[s] >= 0 && key_of()[s] / n_expert == il && first[key_of()[s] % n_expert] >= 0) {
+                    s = next()[s];
+                }
+                if (s < 0) {
+                    continue;
+                }
+                const int32_t key = key_of()[s];
+                if (key < 0) {
+                    v = s;
+                    break;
+                }
+                // age/2^class, times 2^(n_class - 1)
+                const int64_t score = (clock[key / n_expert] - last_use[key]) << (n_class - 1 - c);
+                if (score > v_score) {
+                    v       = s;
+                    v_score = score;
+                }
+            }
+            GGML_ASSERT(v >= 0);
+
+            if (key_of()[v] >= 0) {
+                map[key_of()[v]] = -1;
+            } else {
+                (*n_filled())++;
+            }
+            const int32_t key = il*n_expert + e;
+            key_of()[v] = key;
+            map_l[e]    = v;
+            move(v, class_of(key));
+            log()[3 + 2*(n_hit + n_miss) + 0] = e;
+            log()[3 + 2*(n_hit + n_miss) + 1] = v;
+            n_miss++;
+            res[n_ids + first[e]] = e;
+        }
+
+        for (int i = 0; i < n_ids; i++) {
+            const int32_t s      = map_l[ids[i]];
+            const bool    copied = res[n_ids + first[ids[i]]] >= 0;
+            res[i]           = s;
+            res[2*n_ids + i] = copied ? -1 : s;
+            res[3*n_ids + i] = copied ? s : -1;
+        }
+
+        log()[0] = n_hit;
+        log()[1] = n_miss;
+        log()[2] = n_tokens;
+
+        return res;
+    }
+
+    // ggml_internal_cache_book: the CRF and the promotion of the hits, then the misses again, the clock, the counters
+    void book(int il) {
+        const int32_t n_hit  = log()[0];
+        const int32_t n_miss = log()[1];
+
+        for (int32_t k = 0; k < n_hit + n_miss; k++) {
+            const int32_t key = il*n_expert + log()[3 + 2*k];
+            if (k < n_hit) {
+                use(il, key);
+            }
+            move(log()[3 + 2*k + 1], class_of(key));
+        }
+
+        clock[il]          += log()[2];
+        clock[n_layer + 0] += n_hit;
+        clock[n_layer + 1] += n_miss;
+        log()[0] = 0;
+        log()[1] = 0;
+        log()[2] = 0;
+    }
+};
+
+// memory that the device reads at its host address, in its host buffer type if it has one
+struct host_memory {
+    ggml_backend_buffer_ptr buf;
+    std::vector<uint8_t>    vec;
+
+    uint8_t * alloc(ggml_backend_dev_t dev, size_t size) {
+        ggml_backend_buffer_type_t buft = ggml_backend_dev_host_buffer_type(dev);
+        if (buft != nullptr) {
+            buf.reset(ggml_backend_buft_alloc_buffer(buft, size));
+        }
+        if (buf) {
+            return (uint8_t *) ggml_backend_buffer_get_base(buf.get());
+        }
+        vec.resize(size);
+        return vec.data();
+    }
+};
+
+static ggml_context_ptr make_context(size_t n_tensors) {
+    ggml_init_params params = { ggml_tensor_overhead()*n_tensors + ggml_graph_overhead(), nullptr, /* no_alloc */ true };
+    return ggml_context_ptr(ggml_init(params));
+}
+
+static bool supported(ggml_backend_t backend, ggml_cgraph * gf) {
+    for (int i = 0; i < ggml_graph_n_nodes(gf); i++) {
+        if (!ggml_backend_supports_op(backend, ggml_graph_node(gf, i))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static void set_host(ggml_tensor * fill, const void * host) {
+    const int64_t addr = (intptr_t) host;
+    memcpy(&fill->op_params[GGML_INTERNAL_OP_PARAMS], &addr, sizeof(addr));
+}
+
+template <typename T>
+static void set_tensor(ggml_tensor * t, const std::vector<T> & data) {
+    GGML_ASSERT(data.size()*sizeof(T) == ggml_nbytes(t));
+    ggml_backend_tensor_set(t, data.data(), 0, ggml_nbytes(t));
+}
+
+// false and the first difference in err if the tensor is not the reference
+template <typename T>
+static bool check(std::string & err, const std::string & what, const ggml_tensor * t, const std::vector<T> & ref) {
+    GGML_ASSERT(ref.size()*sizeof(T) == ggml_nbytes(t));
+    std::vector<T> data(ref.size());
+    ggml_backend_tensor_get(t, data.data(), 0, ggml_nbytes(t));
+    for (size_t i = 0; i < ref.size(); i++) {
+        if (memcmp(&data[i], &ref[i], sizeof(T)) != 0) {
+            err = what + ": element " + std::to_string(i) + " of " + std::to_string(ref.size()) + " differs";
+            return false;
+        }
+    }
+    return true;
+}
+
+// rows of valid data of the type
+static std::vector<uint8_t> random_rows(ggml_type type, int64_t n_per_row, int64_t n_rows, int seed) {
+    std::vector<float> data(n_per_row*n_rows);
+    std::default_random_engine rng(seed);
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+    for (float & x : data) {
+        x = dist(rng);
+    }
+    std::vector<uint8_t> res(ggml_row_size(type, n_per_row)*n_rows);
+    if (type == GGML_TYPE_F32) {
+        memcpy(res.data(), data.data(), res.size());
+    } else {
+        ggml_quantize_chunk(type, data.data(), res.data(), 0, n_rows, n_per_row, nullptr);
+    }
+    return res;
+}
+
+// ggml_internal_cache_fill: rows copied from host memory, then all the rows read by their rows in the result
+// ne: of the destination, dim: dimension of its rows, n_src: rows in host memory
+static test_result test_fill(ggml_backend_t backend, ggml_backend_dev_t dev, std::string & err, ggml_type type, std::array<int64_t, 3> ne, int dim, int n_src, int n_fill) {
+    ggml_context_ptr ctx_ptr = make_context(16);
+    ggml_context *   ctx     = ctx_ptr.get();
+
+    const int64_t n = ne[dim];
+
+    ggml_tensor * dst = ggml_new_tensor_3d(ctx, type, ne[0], ne[1], ne[2]);
+
+    // a list of all the rows, the first n_fill of them are copied
+    ggml_tensor * fills = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n, 2);
+
+    ggml_tensor * filled = ggml_custom_inplace(ctx, fills, &dst, 1, nullptr, 1, const_cast<char *>("ggml_internal_cache_fill"));
+    set_host(filled, nullptr);
+    filled->op_params[GGML_INTERNAL_OP_PARAMS + 2] = dim;
+
+    // the read takes the rows from the result, so it follows the copy
+    ggml_tensor * out = ggml_get_rows(ctx, ggml_reshape_2d(ctx, dst, ggml_nelements(dst)/n, n), ggml_view_1d(ctx, filled, n, 0));
+
+    ggml_cgraph * gf = ggml_new_graph(ctx);
+    ggml_build_forward_expand(gf, out);
+
+    if (!supported(backend, gf)) {
+        return TEST_NOT_SUPPORTED;
+    }
+
+    const size_t row_size = dst->nb[dim];
+
+    const std::vector<uint8_t> src_data = random_rows(type, ne[0], row_size/dst->nb[1]*n_src, 1);
+    const std::vector<uint8_t> dst_data = random_rows(type, ne[0], ne[1]*ne[2], 2);
+
+    host_memory host;
+    uint8_t * host_data = host.alloc(dev, src_data.size());
+    memcpy(host_data, src_data.data(), src_data.size());
+
+    // false if the device cannot read the memory
+    set_host(filled, host_data);
+    if (!supported(backend, gf)) {
+        return TEST_NOT_SUPPORTED;
+    }
+
+    // the rows of the destination in a random order, every third of the first n_fill entries and the rest copy nothing
+    std::default_random_engine rng(n_fill);
+    std::vector<int32_t> list(2*n);
+    for (int i = 0; i < n; i++) {
+        list[i] = i;
+    }
+    std::shuffle(list.begin(), list.begin() + n, rng);
+    for (int i = 0; i < n; i++) {
+        list[n + i] = i >= n_fill || i % 3 == 2 ? -1 : (int32_t) (rng() % n_src);
+    }
+
+    std::vector<uint8_t> ref = dst_data;
+    for (int i = 0; i < n; i++) {
+        if (list[n + i] >= 0) {
+            memcpy(ref.data() + list[i]*row_size, src_data.data() + list[n + i]*row_size, row_size);
+        }
+    }
+
+    const int64_t n_per_row = ggml_nelements(dst)/n;
+    std::vector<float> ref_out(n*n_per_row);
+    for (int i = 0; i < n; i++) {
+        const uint8_t * row = ref.data() + list[i]*row_size;
+        if (type == GGML_TYPE_F32) {
+            memcpy(ref_out.data() + i*n_per_row, row, row_size);
+        } else {
+            ggml_get_type_traits(type)->to_float(row, ref_out.data() + i*n_per_row, n_per_row);
+        }
+    }
+
+    ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors(ctx, backend));
+    GGML_ASSERT(buf);
+
+    set_tensor(dst,   dst_data);
+    set_tensor(fills, list);
+
+    // again as a captured graph, a copy leaves the same rows when it runs again
+    bool ok = true;
+    for (int run = 0; run < 3 && ok; run++) {
+        GGML_ASSERT(ggml_backend_graph_compute(backend, gf) == GGML_STATUS_SUCCESS);
+        const std::string at = "run " + std::to_string(run) + ": ";
+        ok = ok && check(err, at + "rows of the tensor", dst, ref);
+        ok = ok && check(err, at + "rows that were read", out, ref_out);
+        ok = ok && check(err, at + "list", fills, list);
+    }
+
+    return ok ? TEST_OK : TEST_FAIL;
+}
+
+// the ops as a model uses them, for several rounds on the same caches:
+// ggml_internal_cache_assign, ggml_internal_cache_fill of each bank with its result, ggml_internal_cache_book, then a read of the copied rows
+// n_banks: tensors per expert, n_caches: each with its own state, used in turn
+static test_result test_cache(ggml_backend_t backend, ggml_backend_dev_t dev, std::string & err, int n_expert, int n_layer, int n_slots, int n_used, int n_tokens, int n_banks, int n_caches) {
+    const int n_class   = 8;
+    const int n_decay   = 16;
+    const int n_per_row = 6;
+    const int n_rounds  = 8;
+    const int n_runs    = 3;
+
+    const int n_ids = n_used*n_tokens;
+    const int n_log = std::min(n_ids, n_expert);
+
+    ggml_context_ptr ctx_ptr = make_context(256);
+    ggml_context *   ctx     = ctx_ptr.get();
+
+    struct cache {
+        cache_ref ref;
+        std::vector<std::vector<float>> ref_banks;
+
+        ggml_tensor * map      = nullptr;
+        ggml_tensor * lru      = nullptr;
+        ggml_tensor * crf      = nullptr;
+        ggml_tensor * last_use = nullptr;
+        ggml_tensor * clock    = nullptr;
+        ggml_tensor * lru_last = nullptr; // result of the last book op
+        ggml_tensor * crf_read = nullptr;
+        std::vector<ggml_tensor *> banks;
+
+        explicit cache(const cache_ref & ref) : ref(ref) {}
+    };
+
+    std::vector<cache> caches;
+    for (int ic = 0; ic < n_caches; ic++) {
+        cache c(cache_ref(n_expert, n_layer, n_slots, n_class, n_decay, n_log));
+        c.map      = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_expert, n_layer);
+        c.lru      = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, c.ref.lru.size());
+        c.crf      = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_expert, n_layer);
+        c.last_use = ggml_new_tensor_2d(ctx, GGML_TYPE_I64, n_expert, n_layer);
+        c.clock    = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, n_layer + 2);
+        c.lru_last = c.lru;
+        for (int b = 0; b < n_banks; b++) {
+            c.banks.push_back(ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_per_row, n_slots));
+            c.ref_banks.emplace_back(n_per_row*n_slots, -1.0f);
+        }
+        caches.push_back(c);
+    }
+    ggml_tensor * decay = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_decay + n_class);
+
+    // each expert of each layer, bank and cache has its own row in host memory
+    const auto host_row = [&](int ic, int b, int il, int e) {
+        return (size_t) (((ic*n_banks + b)*n_layer + il)*n_expert + e)*n_per_row;
+    };
+
+    struct round {
+        int ic;
+        int il;
+        ggml_tensor * ids;
+        ggml_tensor * slots;
+        ggml_tensor * rows;
+        std::vector<ggml_tensor *> fills;
+    };
+    std::vector<round> rounds;
+
+    ggml_cgraph * gf = ggml_new_graph(ctx);
+    for (int r = 0; r < n_rounds; r++) {
+        round rd;
+        rd.ic = r % n_caches;
+        rd.il = (r / n_caches) % n_layer;
+        cache & c = caches[rd.ic];
+
+        rd.ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_used, n_tokens);
+
+        // the assign takes the lists from the last book op of the cache, so the two are computed in order
+        ggml_tensor * args[] = { rd.ids, c.map, c.lru_last, c.crf, c.last_use, c.clock, decay };
+        rd.slots = ggml_custom_4d(ctx, GGML_TYPE_I32, n_ids, 4, 1, 1, args, 7, nullptr, 1, const_cast<char *>("ggml_internal_cache_assign"));
+        rd.slots->op_params[GGML_INTERNAL_OP_PARAMS + 0] = rd.il;
+        rd.slots->op_params[GGML_INTERNAL_OP_PARAMS + 1] = n_slots;
+        rd.slots->op_params[GGML_INTERNAL_OP_PARAMS + 2] = n_class;
+
+        // all the copies of a round, then the book op, then the read: as many ops as possible run next to each other
+        // each copy passes the slots on
+        ggml_tensor * filled = rd.slots;
+        for (int b = 0; b < n_banks; b++) {
+            filled = ggml_custom_inplace(ctx, filled, &c.banks[b], 1, nullptr, 1, const_cast<char *>("ggml_internal_cache_fill"));
+            set_host(filled, nullptr);
+            filled->op_params[GGML_INTERNAL_OP_PARAMS + 2] = 1;
+            rd.fills.push_back(filled);
+        }
+        ggml_build_forward_expand(gf, filled);
+
+        ggml_tensor * book_args[] = { rd.slots, c.crf, c.last_use, c.clock, decay };
+        c.lru_last = ggml_custom_inplace(ctx, c.lru_last, book_args, 5, nullptr, 1, const_cast<char *>("ggml_internal_cache_book"));
+        c.lru_last->op_params[GGML_INTERNAL_OP_PARAMS + 0] = rd.il;
+        c.lru_last->op_params[GGML_INTERNAL_OP_PARAMS + 1] = n_slots;
+        c.lru_last->op_params[GGML_INTERNAL_OP_PARAMS + 2] = n_class;
+        ggml_build_forward_expand(gf, c.lru_last);
+
+        // the rows of the selected experts by their slots in the result of the copies, every other round through a reshape of it
+        if (r % 2 == 1) {
+            filled = ggml_reshape_1d(ctx, filled, 4*n_ids);
+        }
+        rd.rows = ggml_get_rows(ctx, c.banks[r % n_banks], ggml_view_1d(ctx, filled, n_ids, 0));
+        ggml_build_forward_expand(gf, rd.rows);
+
+        rounds.push_back(rd);
+    }
+
+    // a node that reads the state follows the last book op
+    for (cache & c : caches) {
+        c.crf_read = ggml_scale(ctx, c.crf, 1.0f);
+        ggml_build_forward_expand(gf, c.crf_read);
+    }
+
+    if (!supported(backend, gf)) {
+        return TEST_NOT_SUPPORTED;
+    }
+
+    const size_t n_host = host_row(n_caches, 0, 0, 0);
+    host_memory host;
+    float * host_data = (float *) host.alloc(dev, n_host*sizeof(float));
+    for (size_t i = 0; i < n_host; i++) {
+        host_data[i] = (float) i;
+    }
+
+    // false if the device cannot read the memory
+    for (round & rd : rounds) {
+        for (int b = 0; b < n_banks; b++) {
+            set_host(rd.fills[b], host_data + host_row(rd.ic, b, rd.il, 0));
+        }
+    }
+    if (!supported(backend, gf)) {
+        return TEST_NOT_SUPPORTED;
+    }
+
+    ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors(ctx, backend));
+    GGML_ASSERT(buf);
+
+    set_tensor(decay, caches[0].ref.decay);
+    for (cache & c : caches) {
+        set_tensor(c.map,      c.ref.map);
+        set_tensor(c.lru,      c.ref.lru);
+        set_tensor(c.crf,      c.ref.crf);
+        set_tensor(c.last_use, c.ref.last_use);
+        set_tensor(c.clock,    c.ref.clock);
+        for (int b = 0; b < n_banks; b++) {
+            set_tensor(c.banks[b], c.ref_banks[b]);
+        }
+    }
+
+    // the graph is run again from the state that it left, also as a captured graph
+    std::default_random_engine rng(n_expert + n_slots + n_ids);
+    bool ok = true;
+    for (int run = 0; run < n_runs && ok; run++) {
+        // distinct experts per token, the low experts are selected more often
+        std::vector<std::vector<int32_t>> ids(n_rounds);
+        for (int r = 0; r < n_rounds; r++) {
+            for (int it = 0; it < n_tokens; it++) {
+                std::vector<int32_t> token;
+                while ((int) token.size() < n_used) {
+                    const int32_t e = std::min(rng() % n_expert, rng() % n_expert);
+                    if (std::find(token.begin(), token.end(), e) == token.end()) {
+                        token.push_back(e);
+                    }
+                }
+                ids[r].insert(ids[r].end(), token.begin(), token.end());
+            }
+            set_tensor(rounds[r].ids, ids[r]);
+        }
+
+        GGML_ASSERT(ggml_backend_graph_compute(backend, gf) == GGML_STATUS_SUCCESS);
+
+        for (int r = 0; r < n_rounds && ok; r++) {
+            const round & rd = rounds[r];
+            cache & c = caches[rd.ic];
+            const std::string at = "run " + std::to_string(run) + ", round " + std::to_string(r) + ": ";
+
+            const std::vector<int32_t> slots = c.ref.assign(rd.il, ids[r], n_tokens);
+            for (int b = 0; b < n_banks; b++) {
+                for (int i = 0; i < n_ids; i++) {
+                    if (slots[n_ids + i] >= 0) {
+                        const float * row = host_data + host_row(rd.ic, b, rd.il, slots[n_ids + i]);
+                        std::copy(row, row + n_per_row, c.ref_banks[b].begin() + slots[i]*n_per_row);
+                    }
+                }
+            }
+            c.ref.book(rd.il);
+
+            // every selected expert is cached after its round
+            std::vector<float> rows(n_ids*n_per_row);
+            for (int i = 0; i < n_ids; i++) {
+                const float * row = host_data + host_row(rd.ic, r % n_banks, rd.il, ids[r][i]);
+                std::copy(row, row + n_per_row, rows.begin() + i*n_per_row);
+            }
+
+            ok = ok && check(err, at + "slots", rd.slots, slots);
+            ok = ok && check(err, at + "rows of the selected experts", rd.rows, rows);
+        }
+
+        for (int ic = 0; ic < n_caches && ok; ic++) {
+            cache & c = caches[ic];
+            const std::string at = "run " + std::to_string(run) + ", cache " + std::to_string(ic) + ": ";
+            ok = ok && check(err, at + "map",      c.map,      c.ref.map);
+            ok = ok && check(err, at + "lru",      c.lru,      c.ref.lru);
+            ok = ok && check(err, at + "crf",      c.crf,      c.ref.crf);
+            ok = ok && check(err, at + "crf read", c.crf_read, c.ref.crf);
+            ok = ok && check(err, at + "last_use", c.last_use, c.ref.last_use);
+            ok = ok && check(err, at + "clock",    c.clock,    c.ref.clock);
+            for (int b = 0; b < n_banks; b++) {
+                ok = ok && check(err, at + "bank " + std::to_string(b), c.banks[b], c.ref_banks[b]);
+            }
+        }
+    }
+
+    return ok ? TEST_OK : TEST_FAIL;
+}
+
+struct test_case {
+    std::string name;
+    std::function<test_result(ggml_backend_t, ggml_backend_dev_t, std::string &)> run;
+};
+
+static test_case fill_case(ggml_type type, std::array<int64_t, 3> ne, int dim, int n_src, int n_fill) {
+    const std::string name = std::string("fill: type=") + ggml_type_name(type) +
+        ", ne=[" + std::to_string(ne[0]) + "," + std::to_string(ne[1]) + "," + std::to_string(ne[2]) + "]" +
+        ", dim=" + std::to_string(dim) + ", n_src=" + std::to_string(n_src) + ", n_fill=" + std::to_string(n_fill);
+    return { name, [=](ggml_backend_t backend, ggml_backend_dev_t dev, std::string & err) {
+        return test_fill(backend, dev, err, type, ne, dim, n_src, n_fill);
+    } };
+}
+
+static test_case cache_case(int n_expert, int n_layer, int n_slots, int n_used, int n_tokens, int n_banks = 1, int n_caches = 1) {
+    const std::string name = "cache: n_expert=" + std::to_string(n_expert) + ", n_layer=" + std::to_string(n_layer) +
+        ", n_slots=" + std::to_string(n_slots) + ", n_used=" + std::to_string(n_used) + ", n_tokens=" + std::to_string(n_tokens) +
+        ", n_banks=" + std::to_string(n_banks) + ", n_caches=" + std::to_string(n_caches);
+    return { name, [=](ggml_backend_t backend, ggml_backend_dev_t dev, std::string & err) {
+        return test_cache(backend, dev, err, n_expert, n_layer, n_slots, n_used, n_tokens, n_banks, n_caches);
+    } };
+}
+
+int main(void) {
+    ggml_backend_load_all();
+
+    const std::vector<test_case> tests = {
+        fill_case(GGML_TYPE_F32,  { 10, 3, 12 }, 2, 20, 8),
+        fill_case(GGML_TYPE_F32,  { 7, 10, 1 },  1, 5,  4),
+        fill_case(GGML_TYPE_F32,  { 3, 5, 9 },   2, 16, 9),
+        fill_case(GGML_TYPE_Q4_0, { 64, 6, 9 },  2, 16, 6),
+        fill_case(GGML_TYPE_Q8_0, { 32, 3, 9 },  2, 16, 6),
+
+        cache_case(16,  2, 12, 4, 1),
+        cache_case(16,  2, 12, 4, 3),
+        cache_case(64,  3, 24, 8, 1, 3),
+        cache_case(64,  1, 40, 8, 4, 2),
+        cache_case(300, 1, 16, 8, 2),
+        cache_case(300, 1, 70, 8, 8, 3),
+        cache_case(8,   2, 8,  4, 4), // more ids than slots
+        cache_case(16,  2, 12, 4, 2, 1, 2),
+        cache_case(64,  2, 24, 8, 1, 3, 2),
+    };
+
+    int n_ok   = 0;
+    int n_fail = 0;
+    for (size_t i = 0; i < ggml_backend_dev_count(); i++) {
+        ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+        ggml_backend_ptr backend(ggml_backend_dev_init(dev, nullptr));
+        if (!backend) {
+            printf("%s: failed to init, skipped\n", ggml_backend_dev_name(dev));
+            continue;
+        }
+
+        printf("%s (%s)\n", ggml_backend_dev_name(dev), ggml_backend_dev_description(dev));
+        int n_skip = 0;
+        for (const test_case & test : tests) {
+            std::string err;
+            switch (test.run(backend.get(), dev, err)) {
+                case TEST_OK:
+                    printf("  %s: OK\n", test.name.c_str());
+                    n_ok++;
+                    break;
+                case TEST_FAIL:
+                    printf("  %s: FAIL\n    %s\n", test.name.c_str(), err.c_str());
+                    n_fail++;
+                    break;
+                case TEST_NOT_SUPPORTED:
+                    n_skip++;
+                    break;
+            }
+        }
+        if (n_skip > 0) {
+            printf("  %d of %d not supported\n", n_skip, (int) tests.size());
+        }
+    }
+
+    printf("%d passed, %d failed\n", n_ok, n_fail);
+
+    return n_fail == 0 ? 0 : 1;
+}

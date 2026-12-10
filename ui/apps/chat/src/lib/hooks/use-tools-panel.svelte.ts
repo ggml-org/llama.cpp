@@ -1,15 +1,37 @@
-import { CLI_FLAGS } from '#lib/constants/index.ts';
-import { ToolSource } from '#lib/enums/index.ts';
-import { conversationsStore, mcpStore, toolsStore } from '#lib/stores/index.ts';
+import { ATTACHMENT_MENU_TEXT, CLI_FLAGS, TOOL_SOURCE_ENVIRONMENT } from '#lib/constants/index.ts';
+import { ToolEnvironment, ToolSource } from '#lib/enums/index.ts';
+import type { ToolProviderEmptyHint } from '#lib/extensions/index.ts';
+import { conversationsStore, toolsStore } from '#lib/stores/index.ts';
 import type { ToolEntry, ToolGroup } from '#lib/types/index.ts';
 import { SvelteSet } from 'svelte/reactivity';
+import { toast } from 'svelte-sonner';
+
+export interface ToolsPanelOffGroup {
+	enable: () => Promise<void>;
+	icon: string | null;
+	key: string;
+	label: string;
+}
 
 export interface UseToolsPanelReturn {
 	readonly expandedGroups: SvelteSet<string>;
 	readonly categoryGroups: ToolGroup[];
-	readonly mcpGroups: ToolGroup[];
+	readonly providerGroups: ToolGroup[];
+	/** What each tool provider says while there is no tool to list. */
+	readonly providerHints: ToolProviderEmptyHint[];
 	readonly totalToolCount: number;
+	/**
+	 * Every tool a chat can have, the built-in ones and the MCP servers' included, and how many
+	 * of them are on: what the Tools panel lists, counted for the row that opens it.
+	 */
+	readonly allToolCounts: { enabled: number; total: number };
 	readonly noToolsInfoMessage: string | null;
+	/** The tools of the machine llama-server runs on: the Computer group. */
+	readonly computerGroup: ToolGroup | undefined;
+	/** The MCP servers' groups: custom tools are listed only under Tools. */
+	readonly otherGroups: ToolGroup[];
+	/** MCP servers set up but switched off: listed with their switch off, turned on by `enable`. */
+	readonly offGroups: ToolsPanelOffGroup[];
 	isGroupChecked(group: ToolGroup): boolean;
 	getEnabledToolCount(group: ToolGroup): number;
 	getGroupCheckState(group: ToolGroup): { checked: boolean; indeterminate: boolean };
@@ -27,7 +49,7 @@ export interface UseToolsPanelReturn {
 /**
  * Shared reactive state and helpers for the tools panel UI.
  *
- * Used by both the desktop dropdown (`ChatFormActionAddToolsSubmenu`)
+ * Used by both the desktop dropdown (`ChatFormActionAddMcpServersSubmenu`, `ChatFormActionAddToolsRow`)
  * and the mobile drawer (`ChatFormActionAddDrawer`) to avoid
  * duplicating group filtering, checked-state derivation, and favicon logic.
  *
@@ -35,32 +57,83 @@ export interface UseToolsPanelReturn {
  * active conversation it edits that conversation's tool policy, on the
  * new-chat screen it edits the global defaults seeded into new conversations.
  */
+/** The groups a tools list shows: the tools that run in the browser are always on and not listed. */
+function listedGroups(): ToolGroup[] {
+	return toolsStore.toolGroups.filter((g) => g.source !== ToolSource.BROWSER || !!g.serverId);
+}
+
+/** Whether a group is the computer's own tools, which the Environment card lists, not the MCP servers. */
+function isComputerGroup(group: ToolGroup): boolean {
+	return !group.serverId && TOOL_SOURCE_ENVIRONMENT[group.source] === ToolEnvironment.COMPUTER;
+}
+
+/**
+ * Whether the MCP servers card has a row: a server or tool group, on, or set up and switched
+ * off. The same list `otherGroups` and `offGroups` make.
+ */
+export function hasToolsPanelServers(): boolean {
+	return (
+		listedGroups().some((group) => !!group.serverId) ||
+		toolsStore.providers.some(
+			(provider) => !!provider.enableGroup && (provider.offGroups?.() ?? []).length > 0
+		)
+	);
+}
+
 export function useToolsPanel(): UseToolsPanelReturn {
 	const expandedGroups = new SvelteSet<string>();
-	const groups = $derived(toolsStore.toolGroups);
-	// non-MCP groups are 1:1 with tool categories; MCP tools group per server
-	const categoryGroups = $derived(groups.filter((g) => g.source !== ToolSource.MCP));
-	const mcpGroups = $derived(groups.filter((g) => g.source === ToolSource.MCP));
+	const groups = $derived(listedGroups());
+	// groups without an id are 1:1 with tool categories; a provider's tools group by id
+	const categoryGroups = $derived(groups.filter((g) => !g.serverId));
+	const providerGroups = $derived(groups.filter((g) => !!g.serverId));
+	const computerGroup = $derived(categoryGroups.find(isComputerGroup));
+	// a provider switched off has nothing to point at: what sets it up is hidden
+	const providerHints = $derived(
+		toolsStore.enabledProviders.flatMap((provider) => provider.emptyHint?.() ?? [])
+	);
+	// groups a provider has set up but switched off, each with what turns it on
+	const offGroups = $derived(
+		toolsStore.providers.flatMap((provider) =>
+			provider.enableGroup
+				? (provider.offGroups?.() ?? []).map((group) => ({
+						// a server that cannot be reached says so, as the MCP servers dialog does
+						enable: () =>
+							provider.enableGroup!(group.groupId).catch((error: unknown) => {
+								toast.error(ATTACHMENT_MENU_TEXT.ENABLE_SERVER_FAILED(group.label, error));
+							}),
+						icon: provider.groupIcon?.(group.groupId) ?? null,
+						key: `${provider.source}:${group.groupId}`,
+						label: group.label
+					}))
+				: []
+		)
+	);
 	const totalToolCount = $derived(groups.reduce((n, g) => n + g.tools.length, 0));
+	const allToolCounts = $derived.by(() => {
+		const all = toolsStore.toolGroups;
+
+		return {
+			enabled: all.reduce((n, group) => n + getEnabledToolCount(group), 0),
+			total: all.reduce((n, group) => n + group.tools.length, 0)
+		};
+	});
 	const noToolsInfoMessage = $derived.by(() => {
 		if (toolsStore.loading) return null;
 
-		if (toolsStore.toolGroups.length > 0) return null;
+		if (groups.length > 0) return null;
 
-		// the MCP half only while MCP is on
-		const mcpHint = mcpStore.isFeatureEnabled
-			? ' To see MCP Tools you need to add / enable MCP Server(s).'
-			: '';
+		const message = [
+			`To enable Server Tools you need to run llama-server with ${CLI_FLAGS.TOOLS} all or ${CLI_FLAGS.TOOLS} <name> flag.`,
+			...providerHints.map((hint) => hint.sentence)
+		].join(' ');
 
 		// Tools endpoint unreachable (403) — server started without tools
-		if (toolsStore.isToolsEndpointUnreachable) {
-			return `To enable Server Tools you need to run llama-server with ${CLI_FLAGS.TOOLS} all or ${CLI_FLAGS.TOOLS} <name> flag.${mcpHint}`;
-		}
+		if (toolsStore.isToolsEndpointUnreachable) return message;
 
 		// Other errors — return null so UI shows "Failed to load tools"
 		if (toolsStore.error) return null;
 
-		return `To enable Server Tools you need to run llama-server with ${CLI_FLAGS.TOOLS} all or ${CLI_FLAGS.TOOLS} <name> flag.${mcpHint}`;
+		return message;
 	});
 
 	function isGroupChecked(group: ToolGroup): boolean {
@@ -73,7 +146,7 @@ export function useToolsPanel(): UseToolsPanelReturn {
 
 	/**
 	 * Group checkbox state: checked is the parent flag (category on, or the
-	 * server key on for MCP groups); indeterminate marks the mixed case where
+	 * group key on for a group with an id); indeterminate marks the mixed case where
 	 * the parent is on but nothing or only part of the group is enabled.
 	 * isToolActive folds the parent gates into the count, so a disabled parent
 	 * always yields plain unchecked.
@@ -88,17 +161,12 @@ export function useToolsPanel(): UseToolsPanelReturn {
 	}
 
 	function getFavicon(group: ToolGroup): string | null {
-		if (group.source !== ToolSource.MCP || !group.serverId) return null;
-
-		return mcpStore.getServerFavicon(group.serverId);
+		return toolsStore.getGroupIcon(group);
 	}
 
 	function isGroupDisabled(group: ToolGroup): boolean {
-		// MCP server groups gray out while the whole MCP category is off
-		return (
-			group.source === ToolSource.MCP &&
-			!conversationsStore.preferences.isCategoryEnabled(ToolSource.MCP)
-		);
+		// a group with an id grays out while its whole category is off
+		return !!group.serverId && !conversationsStore.preferences.isCategoryEnabled(group.source);
 	}
 
 	function isToolEnabled(entry: ToolEntry): boolean {
@@ -131,16 +199,22 @@ export function useToolsPanel(): UseToolsPanelReturn {
 	}
 
 	function handleOpen(): void {
-		if (toolsStore.serverTools.length === 0 && !toolsStore.loading) {
+		if (!toolsStore.hasServerTools && !toolsStore.loading) {
 			toolsStore.fetchServerTools();
 		}
 
-		mcpStore.runHealthChecksForServers(mcpStore.getServers().filter((s) => s.enabled));
+		for (const provider of toolsStore.providers) void provider.refresh?.();
 	}
 
 	return {
+		get allToolCounts() {
+			return allToolCounts;
+		},
 		get categoryGroups() {
 			return categoryGroups;
+		},
+		get computerGroup() {
+			return computerGroup;
 		},
 		expandedGroups,
 		getEnabledToolCount,
@@ -151,11 +225,20 @@ export function useToolsPanel(): UseToolsPanelReturn {
 		isGroupDisabled,
 		isToolEnabled,
 		isToolParentDisabled,
-		get mcpGroups() {
-			return mcpGroups;
-		},
 		get noToolsInfoMessage() {
 			return noToolsInfoMessage;
+		},
+		get offGroups() {
+			return offGroups;
+		},
+		get otherGroups() {
+			return providerGroups;
+		},
+		get providerGroups() {
+			return providerGroups;
+		},
+		get providerHints() {
+			return providerHints;
 		},
 		toggleGroupByKey,
 		toggleGroupExpanded,

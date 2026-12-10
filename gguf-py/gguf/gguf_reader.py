@@ -187,6 +187,8 @@ class GGUFReader:
             # Ensure alignment is a non-zero power of two
             if self.alignment == 0 or (self.alignment & (self.alignment - 1)) != 0:
                 raise ValueError('Invalid alignment: must be a non-zero power of two')
+            if self.alignment > self.data.nbytes:
+                raise ValueError(f'Declared general.alignment ({self.alignment}) exceeds the size of the input file ({self.data.nbytes} bytes)')
         padding = offs % self.alignment
         if padding != 0:
             offs += int(self.alignment - padding)
@@ -253,20 +255,25 @@ class GGUFReader:
             raw_itype = self._get(offs, np.uint32)
             offs += int(raw_itype.nbytes)
             alen = self._get(offs, np.uint64)
-            if int(alen[0]) > GGUF_MAX_ARRAY_ELEMENTS:
-                raise ValueError(f'Array length {int(alen[0])} exceeds maximum {GGUF_MAX_ARRAY_ELEMENTS}')
+            itype = raw_itype[0]
+            n_elems = int(alen[0])
+            if n_elems > GGUF_MAX_ARRAY_ELEMENTS:
+                raise ValueError(f'Array length {n_elems} exceeds maximum {GGUF_MAX_ARRAY_ELEMENTS}')
             offs += int(alen.nbytes)
             aparts: list[npt.NDArray[Any]] = [raw_itype, alen]
             data_idxs: list[int] = []
-            # FIXME: Handle multi-dimensional arrays properly instead of flattening
-            for idx in range(alen[0]):
-                curr_size, curr_parts, curr_idxs, curr_types = self._get_field_parts(offs, raw_itype[0])
-                if idx == 0:
-                    types += curr_types
-                idxs_offs = len(aparts)
-                aparts += curr_parts
-                data_idxs += (idx + idxs_offs for idx in curr_idxs)
-                offs += curr_size
+            if n_elems == 0:
+                types.append(GGUFValueType(itype))
+            else:
+                # FIXME: Handle multi-dimensional arrays properly instead of flattening
+                for idx in range(n_elems):
+                    curr_size, curr_parts, curr_idxs, curr_types = self._get_field_parts(offs, itype)
+                    if idx == 0:
+                        types += curr_types
+                    idxs_offs = len(aparts)
+                    aparts += curr_parts
+                    data_idxs += (idx + idxs_offs for idx in curr_idxs)
+                    offs += curr_size
             return offs - orig_offs, aparts, data_idxs, types
         # We can't deal with this one.
         raise ValueError(f'Unknown/unhandled field type {gtype}')
@@ -296,9 +303,13 @@ class GGUFReader:
         offset_tensor = self._get(offs, np.uint64)
         offs += int(offset_tensor.nbytes)
 
+        name = str(bytes(name_data), encoding = 'utf-8')
+        if '\0' in name:
+            raise ValueError(f'Tensor name {name!r} contains a NUL byte')
+
         return ReaderField(
             orig_offs,
-            str(bytes(name_data), encoding = 'utf-8'),
+            name,
             [name_len, name_data, n_dims, dims, raw_dtype, offset_tensor],
             [1, 3, 4, 5],
         )
@@ -308,6 +319,9 @@ class GGUFReader:
             orig_offs = offs
             kv_klen, kv_kdata = self._get_str(offs)
             offs += int(kv_klen.nbytes + kv_kdata.nbytes)
+            key = str(bytes(kv_kdata), encoding = 'utf-8')
+            if '\0' in key:
+                raise ValueError(f'Key {key!r} contains a NUL byte')
             raw_kv_type = self._get(offs, np.uint32)
             offs += int(raw_kv_type.nbytes)
             parts: list[npt.NDArray[Any]] = [kv_klen, kv_kdata, raw_kv_type]
@@ -316,7 +330,7 @@ class GGUFReader:
             parts += field_parts
             self._push_field(ReaderField(
                 orig_offs,
-                str(bytes(kv_kdata), encoding = 'utf-8'),
+                key,
                 parts,
                 [idx + idxs_offs for idx in field_idxs],
                 field_types,
