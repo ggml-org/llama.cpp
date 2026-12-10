@@ -779,6 +779,9 @@ json convert_transcriptions_to_chatcmpl(
         messages.push_back({{"role", "system"}, {"content", preset.system}});
     }
     messages.push_back({{"role", "user"}, {"content", content}});
+    if (!preset.assistant_prefix.empty()) {
+        messages.push_back({{"role", "assistant"}, {"content", preset.assistant_prefix}});
+    }
 
     json chatcmpl_body = inp_body; // copy all fields
     chatcmpl_body["messages"] = messages;
