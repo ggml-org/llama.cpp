@@ -316,7 +316,7 @@ private:
     // create a new backend scheduler with the given parameters, unless the current one can be reused
     void sched_new(const sched_params & params);
 
-    // ctx_partner if the scheduler can allocate its graphs in the compute buffers of the partner, see ggml_backend_sched_new_child
+    // ctx_parent if the scheduler can allocate its graphs in the compute buffers of the parent, see ggml_backend_sched_new_child
     llama_context * sched_shared_parent() const;
 
     // ggml_backend_sched copy callback, copies only the experts used by MUL_MAT_ID and updates the MoE cache
@@ -413,7 +413,7 @@ private:
     ggml_backend_sched_ptr sched;
 
     // the context passed as llama_context_params::ctx_other, e.g. the target of a draft context, it must outlive this context
-    llama_context * ctx_partner = nullptr;
+    llama_context * ctx_parent = nullptr;
 
     // the contexts that allocate their graphs in the same compute buffers as this one
     std::vector<llama_context *> sched_shared_ctxs;
