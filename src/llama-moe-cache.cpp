@@ -3192,3 +3192,7 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_moe_cache::memory_breakdown()
     }
     return res;
 }
+
+size_t llama_mem_available() {
+    return llama_moe_cache_mem_available();
+}

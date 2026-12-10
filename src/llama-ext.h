@@ -120,6 +120,9 @@ LLAMA_API ggml_backend_dev_t llama_model_get_device(const struct llama_model * m
 
 LLAMA_API llama_memory_breakdown llama_get_memory_breakdown(const struct llama_context * ctx);
 
+// RAM that the system can give without swapping: MemAvailable, or less under a cgroup memory limit, 0 if unknown
+LLAMA_API size_t llama_mem_available();
+
 // the MoE cache layers that a device keeps in its compute buffer while only small ubatches run
 // Useful for testing purposes.
 struct llama_test_moe_cache_borrow_info {
