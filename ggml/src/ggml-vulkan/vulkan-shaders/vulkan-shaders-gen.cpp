@@ -999,7 +999,12 @@ int main(int argc, char ** argv) {
         std::cerr << "Usage: vulkan-shaders-gen <header> <source>\n";
         return EXIT_FAILURE;
     }
-    process_shaders();
-    write_output_files(argv[1], argv[2]);
+    try {
+        process_shaders();
+        write_output_files(argv[1], argv[2]);
+    } catch (const std::exception & e) {
+        std::cerr << "vulkan-shaders-gen: " << e.what() << '\n';
+        return EXIT_FAILURE;
+    }
     return EXIT_SUCCESS;
 }

@@ -4600,8 +4600,6 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             }
 #undef GDN_CM1_SHADER
         }
-        GGML_UNUSED(gdn_chunked);
-        GGML_UNUSED(gdn_shmem);
     }
 
     // Pad 96 states to a 128-thread workgroup for 32- and 64-lane subgroups.

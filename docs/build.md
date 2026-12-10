@@ -475,7 +475,7 @@ All other ops and types run on the CPU.
 
 ## Vulkan
 
-The Vulkan backend needs the Vulkan C and C++ headers and the loader development library. It builds Shaderc from source using CMake 3.22.1 or newer and Python 3. To use a local Shaderc checkout, run `python3 utils/git-sync-deps` in that checkout and pass `-DGGML_VULKAN_SHADERC_SOURCE_DIR=/path/to/shaderc` when configuring llama.cpp.
+The Vulkan backend needs the Vulkan C and C++ headers and the loader development library. It builds Shaderc from source using CMake 3.22.1 or newer and Python 3. For a local Shaderc build, check out v2026.4 or newer, run `python3 utils/git-sync-deps` in that checkout and pass `-DGGML_VULKAN_SHADERC_SOURCE_DIR=/path/to/shaderc` when configuring llama.cpp.
 
 Shaderc, glslang and SPIRV-Tools are linked into the Vulkan backend. If you link a static build of the backend into an application that also links its own static copy of glslang or SPIRV-Tools, pass `-DGGML_VULKAN_SHADERC_SHARED=ON`. This builds Shaderc into a separate `ggml-vulkan-shaderc` shared library that exports only the one function the backend uses, so the symbols cannot clash. Ship that library with your application.
 

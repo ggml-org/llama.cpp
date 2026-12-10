@@ -4,6 +4,10 @@ if (POLICY CMP0147)
     cmake_policy(SET CMP0147 NEW)
 endif()
 
+if (GGML_STATIC AND GGML_VULKAN_SHADERC_SHARED AND UNIX AND NOT APPLE AND NOT CYGWIN)
+    message(FATAL_ERROR "GGML_STATIC uses -static and cannot link a shared Shaderc wrapper. Disable GGML_VULKAN_SHADERC_SHARED or GGML_STATIC.")
+endif()
+
 find_package(Vulkan REQUIRED)
 # clang-cl's checked STL iterators break the Vulkan backend in Debug builds.
 # Set the flag here so the separately built Shaderc library uses the same STL ABI.

@@ -12,6 +12,7 @@
 #include <sstream>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -77,6 +78,10 @@ std::vector<uint32_t> compile_variant(size_t size, const char * data, std::strin
     options.SetIncluder(std::make_unique<shader_includer>());
     for (std::string line; std::getline(recipe, line);) {
         size_t eq = line.find('=');
+        if (eq == std::string::npos || eq == 0) {
+            error = "invalid macro in shader recipe " + name + ": " + line;
+            return {};
+        }
         options.AddMacroDefinition(line.substr(0, eq), line.substr(eq + 1));
     }
 
@@ -110,11 +115,12 @@ const uint32_t * ggml_vk_compile_shader(size_t size, const char * data, size_t *
         std::string error;
     };
     static std::mutex mutex;
-    static std::unordered_map<const char *, entry> cache;
+    static std::unordered_map<std::string, entry> cache;
+    std::string key(data, size);
     entry * shader;
     {
         std::lock_guard<std::mutex> guard(mutex);
-        shader = &cache[data];
+        shader = &cache[std::move(key)];
     }
     std::call_once(shader->once, [&] { shader->spirv = compile_variant(size, data, shader->error); });
     if (shader->spirv.empty()) {
