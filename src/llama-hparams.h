@@ -325,6 +325,12 @@ struct llama_hparams {
     uint32_t dflash_conv_group_size  = 0;
     uint32_t dflash_selector_rank    = 0;
     uint32_t dflash_selector_top_k   = 0;
+    uint32_t dflash_known_prefix_tokens  = 0;
+    uint32_t dflash_mtp_t1_residual_rank = 0;
+    uint32_t dflash_mtp_t1_input_slot    = 0;
+    bool     dflash_mtp_t1_residual      = false;
+    uint32_t dflash_hc_count             = 0;
+    uint32_t dflash_hc_low_rank          = 0;
     uint32_t lilicorr_hidden_size    = 0;
     uint32_t lilicorr_candidate_topk = 0;
     uint32_t lilicorr_num_heads      = 0;

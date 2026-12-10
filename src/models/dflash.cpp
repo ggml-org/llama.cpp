@@ -34,6 +34,12 @@ void llama_model_dflash::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_DFLASH_CONV_GROUP_SIZE,  hparams.dflash_conv_group_size,  false);
     ml.get_key(LLM_KV_DFLASH_SELECTOR_RANK,    hparams.dflash_selector_rank,    false);
     ml.get_key(LLM_KV_DFLASH_SELECTOR_TOP_K,   hparams.dflash_selector_top_k,   false);
+    ml.get_key(LLM_KV_DFLASH_KNOWN_PREFIX_TOKENS,  hparams.dflash_known_prefix_tokens,  false);
+    ml.get_key(LLM_KV_DFLASH_MTP_T1_RESIDUAL,      hparams.dflash_mtp_t1_residual,      false);
+    ml.get_key(LLM_KV_DFLASH_MTP_T1_RESIDUAL_RANK, hparams.dflash_mtp_t1_residual_rank, false);
+    ml.get_key(LLM_KV_DFLASH_MTP_T1_INPUT_SLOT,    hparams.dflash_mtp_t1_input_slot,    false);
+    ml.get_key(LLM_KV_DFLASH_HC_COUNT,             hparams.dflash_hc_count,             false);
+    ml.get_key(LLM_KV_DFLASH_HC_LOW_RANK,          hparams.dflash_hc_low_rank,          false);
     const bool has_lilicorr = ml.get_key(LLM_KV_LILICORR_HIDDEN_SIZE, hparams.lilicorr_hidden_size, false);
     ml.get_key(LLM_KV_LILICORR_CANDIDATE_TOPK, hparams.lilicorr_candidate_topk, has_lilicorr);
     ml.get_key(LLM_KV_LILICORR_NUM_HEADS,      hparams.lilicorr_num_heads,      has_lilicorr);
@@ -280,7 +286,38 @@ void llama_model_dflash::load_arch_tensors(llama_model_loader &) {
     fc_s            = create_tensor(tn(LLM_TENSOR_FC,              "scale"),  { 1 }, TENSOR_NOT_REQUIRED);
     fc_in_s         = create_tensor(tn(LLM_TENSOR_FC,              "input_scale"), { 1 }, TENSOR_NOT_REQUIRED);
     output_norm_enc = create_tensor(tn(LLM_TENSOR_ENC_OUTPUT_NORM, "weight"), { n_embd }, 0); // encoder hidden_norm (after fc)
-    output_norm     = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM,    "weight"), { n_embd }, 0); // decoder final norm
+    output_norm     = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM,    "weight"), { n_embd }, TENSOR_NOT_REQUIRED); // decoder final norm
+    if (output_norm == nullptr) {
+        // encoder-only drafts (DMTP) ship no decoder norm: the encoder norm is the tail's final norm
+        output_norm = output_norm_enc;
+        LLAMA_LOG_INFO("%s: encoder-only draft, final norm = enc.output_norm\n", __func__);
+    }
+    if (hparams.dflash_hc_count > 0) {
+        const int64_t hc_n   = hparams.dflash_hc_count;
+        const int64_t hc_lr  = hparams.dflash_hc_low_rank;
+        const int64_t hc_dim = hc_n * n_embd;
+        // the head trio needs hc_low_rank too, so reject a missing rank here rather than as a create_tensor dim error
+        if (hc_lr <= 0) {
+            throw std::runtime_error("DFlash HC variant sets hc_count without hc_low_rank");
+        }
+        hc_head_norm = create_tensor(tn(LLM_TENSOR_HC_HEAD_NORM, "weight"), { n_embd, hc_n }, TENSOR_ALLOW_RESHAPE);
+        hc_head_down = create_tensor(tn(LLM_TENSOR_HC_HEAD_DOWN, "weight"), { hc_dim, hc_lr }, 0);
+        hc_head_up   = create_tensor(tn(LLM_TENSOR_HC_HEAD_UP,   "weight"), { hc_lr, hc_dim }, 0);
+        LLAMA_LOG_INFO("%s: DMTP hyper-connection head, hc = %lld, low rank = %lld\n", __func__,
+                (long long) hc_n, (long long) hc_lr);
+    }
+
+    if (hparams.dflash_mtp_t1_residual) {
+        const int64_t rank = hparams.dflash_mtp_t1_residual_rank;
+        if (rank <= 0) {
+            throw std::runtime_error("DMTP draft sets mtp_t1_residual with rank 0");
+        }
+        dflash_mtp_prefix_norm = create_tensor(tn(LLM_TENSOR_DFLASH_MTP_PREFIX_NORM, "weight"), { n_embd }, 0);
+        dflash_mtp_prefix_down = create_tensor(tn(LLM_TENSOR_DFLASH_MTP_PREFIX_DOWN, "weight"), { n_embd, rank }, 0);
+        dflash_mtp_prefix_up   = create_tensor(tn(LLM_TENSOR_DFLASH_MTP_PREFIX_UP,   "weight"), { rank, n_embd }, 0);
+        LLAMA_LOG_INFO("%s: DMTP t1 residual prefix, rank = %lld, input slot = %u, known prefix = %u\n", __func__,
+                (long long) rank, hparams.dflash_mtp_t1_input_slot, hparams.dflash_known_prefix_tokens);
+    }
 
     // optional: reduced-vocab drafts ship their own lm head, full-vocab drafts can share the target's via ctx_other
     // a draft with its own embeddings + head references no target tensors and can run on devices the target does not use (e.g. -devd with a tensor-split target)
@@ -369,7 +406,11 @@ void llama_model_dflash::load_arch_tensors(llama_model_loader &) {
     for (int i = 0; i < n_layer; ++i) {
         auto & layer = layers[i];
 
-        layer.attn_norm = create_tensor(tn(LLM_TENSOR_ATTN_NORM, "weight", i), { n_embd }, 0);
+        // DMTP heads fold the pre-attn norm into the hyper-connection mix (hc_attn_norm) and ship no plain norm
+        const bool mtp_hc = hparams.dflash_hc_count > 0;
+        const uint32_t norm_flags = mtp_hc ? (uint32_t) TENSOR_NOT_REQUIRED : 0;
+
+        layer.attn_norm = create_tensor(tn(LLM_TENSOR_ATTN_NORM, "weight", i), { n_embd }, norm_flags);
 
         layer.wq = create_tensor(tn(LLM_TENSOR_ATTN_Q,   "weight", i), { n_embd, n_embd_head_k * n_head }, 0);
         layer.wk = create_tensor(tn(LLM_TENSOR_ATTN_K,   "weight", i), { n_embd, n_embd_k_gqa }, 0);
@@ -387,7 +428,23 @@ void llama_model_dflash::load_arch_tensors(llama_model_loader &) {
         // optional per-head attention sinks (e.g. Nemotron DSpark)
         layer.attn_sinks = create_tensor(tn(LLM_TENSOR_ATTN_SINKS, "weight", i), { n_head }, TENSOR_NOT_REQUIRED);
 
-        layer.ffn_norm = create_tensor(tn(LLM_TENSOR_FFN_NORM, "weight", i), { n_embd }, 0);
+        layer.ffn_norm = create_tensor(tn(LLM_TENSOR_FFN_NORM, "weight", i), { n_embd }, norm_flags);
+
+        layer.attn_output_gate = create_tensor(tn(LLM_TENSOR_ATTN_OUTPUT_GATE, "weight", i), { n_embd, n_embd_head_k * n_head }, TENSOR_NOT_REQUIRED);
+
+        if (mtp_hc) {
+            const int64_t hc_n   = hparams.dflash_hc_count;
+            const int64_t hc_lr  = hparams.dflash_hc_low_rank;
+            const int64_t hc_dim = hc_n * n_embd;
+            layer.hc_attn_norm   = create_tensor(tn(LLM_TENSOR_HC_ATTN_NORM,   "weight", i), { n_embd, hc_n }, TENSOR_ALLOW_RESHAPE);
+            layer.hc_attn_down   = create_tensor(tn(LLM_TENSOR_HC_ATTN_DOWN,   "weight", i), { hc_dim, hc_lr }, 0);
+            layer.hc_attn_up     = create_tensor(tn(LLM_TENSOR_HC_ATTN_UP,     "weight", i), { hc_lr, hc_dim }, 0);
+            layer.hc_attn_inject = create_tensor(tn(LLM_TENSOR_HC_ATTN_INJECT, "weight", i), { hc_dim, hc_n }, 0);
+            layer.hc_ffn_norm    = create_tensor(tn(LLM_TENSOR_HC_FFN_NORM,    "weight", i), { n_embd, hc_n }, TENSOR_ALLOW_RESHAPE);
+            layer.hc_ffn_down    = create_tensor(tn(LLM_TENSOR_HC_FFN_DOWN,    "weight", i), { hc_dim, hc_lr }, 0);
+            layer.hc_ffn_up      = create_tensor(tn(LLM_TENSOR_HC_FFN_UP,      "weight", i), { hc_lr, hc_dim }, 0);
+            layer.hc_ffn_inject  = create_tensor(tn(LLM_TENSOR_HC_FFN_INJECT,  "weight", i), { hc_dim, hc_n }, 0);
+        }
         layer.ffn_gate = create_tensor(tn(LLM_TENSOR_FFN_GATE, "weight", i), { n_embd, n_ff }, 0);
         layer.ffn_down = create_tensor(tn(LLM_TENSOR_FFN_DOWN, "weight", i), { n_ff, n_embd }, 0);
         layer.ffn_up   = create_tensor(tn(LLM_TENSOR_FFN_UP,   "weight", i), { n_embd, n_ff }, 0);
