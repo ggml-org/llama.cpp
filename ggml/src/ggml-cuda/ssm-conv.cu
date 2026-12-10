@@ -79,7 +79,7 @@ static __global__ void ssm_conv_long_token_f32(const float * __restrict__ src0, 
     const int stride_y = dst_nb1 / sizeof(float);
 
     const int64_t local_n_t = min(split_n_t, n_t - bidz * split_n_t);
-    const int     n_cols    = d_conv - 1 + split_n_t;
+    const int     n_cols    = (d_conv - 1 + split_n_t) | 1;
 
     extern __shared__ float smem[];
 
@@ -228,7 +228,7 @@ static void ssm_conv_f32_cuda(const float * src0, const float * src1, const floa
         } else {
             const int64_t split_n_t = 32;
             dim3          blocks(n_s, (nr + threads - 1) / threads, (n_t + split_n_t - 1) / split_n_t);
-            const size_t  smem_size = threads * (kNC - 1 + split_n_t) * sizeof(float);
+            const size_t  smem_size = threads * ((kNC - 1 + split_n_t) | 1) * sizeof(float);
             ssm_conv_long_token_f32<apply_silu, threads, kNC, split_n_t><<<blocks, threads, smem_size, stream>>>(
                 src0, src1, bias, src0_nb0, src0_nb1, src0_nb2, src1_nb1, dst, dst_nb0, dst_nb1, dst_nb2, n_t);
         }
