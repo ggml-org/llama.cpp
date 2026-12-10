@@ -301,3 +301,12 @@ ggml_tensor * llama_model_granite::graph::build_layer_ffn(
 
     return cur;
 }
+
+bool llama_model_granite::graph::use_amax_for_down(const ggml_tensor * w) const {
+    // dense Granite with large embedding_scale can overflow F16 in ffn_down (see https://github.com/ggml-org/llama.cpp/issues/33854)
+    // use the amax workaround only for this narrow case
+    if (hparams.f_embedding_scale > 2.0f && hparams.n_expert == 0) {
+        return true;
+    }
+    return llm_graph_context::use_amax_for_down(w);
+}
