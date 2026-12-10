@@ -373,6 +373,13 @@ static constexpr __device__ int ggml_cuda_fattn_tile_get_nbatch_K(const int DKQ,
     return (ggml_cuda_fattn_tile_get_config(DKQ, DV, ncols) >> 23) & ((1 << 9) - 1);
 }
 
+static constexpr __device__ int ggml_cuda_fattn_tile_get_stride_tile_K(const int nbatch_K_elems, const int cpy_ne) {
+    // Pad by cpy_ne (16B) only when nbatch_K_elems is an even multiple of cpy_ne (e.g. 32 -> 36 dwords).
+    // Odd multiples of cpy_ne (e.g. DKQ=112, nbatch_K=56 -> 28 half2s = 7*16B) are already conflict-free
+    // for 128-bit accesses, whereas adding +cpy_ne produces 32 dwords (128B) and max 8-way/15-way conflicts.
+    return nbatch_K_elems + ((nbatch_K_elems % (2*cpy_ne) == 0) ? cpy_ne : 0);
+}
+
 #ifdef GGML_USE_HIP
 // The sparse launch pins ncols1 == 1, so the ncols2 parameter is the total number of Q columns per block.
 static constexpr bool ggml_cuda_flash_attn_ext_tile_may_use_sparse(
@@ -405,7 +412,8 @@ static __device__ __forceinline__ void flash_attn_tile_iter_KQ(
     constexpr int cpw   = ncols > nwarps ? ncols/nwarps : 1; // Q columns per warp
     constexpr int np    = nwarps > ncols ? nwarps/ncols : 1; // number of parallel warps per Q column
 
-    constexpr int stride_tile_K = std::is_same_v<T_vec_dot, half2> ? nbatch_K/2 + cpy_ne : nbatch_K + cpy_ne;
+    constexpr int stride_tile_K = ggml_cuda_fattn_tile_get_stride_tile_K(
+        std::is_same_v<T_vec_dot, half2> ? nbatch_K/2 : nbatch_K, cpy_ne);
     flash_attn_load_tile<warp_size, nwarps, nbatch_fa, nbatch_K, stride_tile_K, false, oob_check, use_sparse, bias_indexed || use_sparse, false, T_K, T_vec_dot>
         (K_h2 + k_KQ_0/2, KV_tmp, nbatch_K/2, stride_K2, k_VKQ_0, k_VKQ_sup, rows);
     __syncthreads();
@@ -428,11 +436,7 @@ static __device__ __forceinline__ void flash_attn_tile_iter_KQ(
         for (int i_KQ_0 = 0; i_KQ_0 < nbatch_fa; i_KQ_0 += np*warp_size) {
             const int i_KQ = i_KQ_0 + (threadIdx.y % np)*warp_size + threadIdx.x;
 
-#ifdef FAST_FP16_AVAILABLE
-            ggml_cuda_memcpy_1<cpy_nb>(&K_k[i_KQ_0/(np*warp_size)], &KV_tmp[i_KQ*(nbatch_K/2 + cpy_ne) + k_KQ_1]);
-#else
-            ggml_cuda_memcpy_1<cpy_nb>(&K_k[i_KQ_0/(np*warp_size)], &KV_tmp[i_KQ*(nbatch_K   + cpy_ne) + k_KQ_1]);
-#endif // FAST_FP16_AVAILABLE
+            ggml_cuda_memcpy_1<cpy_nb>(&K_k[i_KQ_0/(np*warp_size)], &KV_tmp[i_KQ*stride_tile_K + k_KQ_1]);
         }
 #pragma unroll
         for (int jc0 = 0; jc0 < cpw; ++jc0) {
@@ -825,12 +829,12 @@ static __global__ void flash_attn_tile(
     // VKQ == Accumulators in registers for the final VKQ result.
 #ifdef FAST_FP16_AVAILABLE
     __shared__ half2 Q_tmp[ncols * DKQ/2];
-    __shared__ half2 KV_tmp[nbatch_fa * (nbatch_K/2 + cpy_ne) + DVp-DV];
+    __shared__ half2 KV_tmp[nbatch_fa * ggml_cuda_fattn_tile_get_stride_tile_K(nbatch_K/2, cpy_ne) + DVp-DV];
     __shared__ half  KQ[ncols * nbatch_fa];
     __align__(16) half2 VKQ[cpw * ((DVp/2)/warp_size)] = {{0.0f, 0.0f}};
 #else
     __shared__ float Q_tmp[ncols * DKQ];
-    __shared__ float KV_tmp[nbatch_fa * (nbatch_K + cpy_ne) + DVp-DV];
+    __shared__ float KV_tmp[nbatch_fa * ggml_cuda_fattn_tile_get_stride_tile_K(nbatch_K, cpy_ne) + DVp-DV];
     __shared__ float KQ[ncols * nbatch_fa];
     __align__(16) float2 VKQ[cpw * ((DVp/2)/warp_size)] = {{0.0f, 0.0f}};
 #endif // FAST_FP16_AVAILABLE
