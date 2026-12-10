@@ -195,6 +195,10 @@ OutputVector translate_cpy(const NodeContext & context) {
             ov::Output<ov::Node> window;
             auto col_axis = ov::op::v0::Constant::create(ov::element::i64, {1}, {3});
             const std::string src_begin_name = "rs_src_begin_" + context.get_name();
+            const auto conv_input_shape = context.get_input(0).get_partial_shape();
+            const bool conv_input_is_one_token_wider =
+                conv_input_shape.rank().is_static() && conv_input_shape.rank().get_length() == 4 &&
+                conv_input_shape[3].is_static() && conv_input_shape[3].get_length() == window_size + 1;
             if (context.has_input(src_begin_name)) {
                 auto src_begin = context.get_input(src_begin_name);
                 std::vector<int64_t> offsets(window_size);
@@ -203,6 +207,11 @@ OutputVector translate_cpy(const NodeContext & context) {
                     src_begin, ov::op::v0::Constant::create(ov::element::i64, {size_t(window_size)}, offsets));
                 window = std::make_shared<ov::op::v8::Gather>(context.get_input(0), indices,
                     ov::op::v0::Constant::create(ov::element::i64, {}, {3}));
+            } else if (context.is_static() && !context.is_prefill() && conv_input_is_one_token_wider) {
+                // single-token decode: the window is always the last columns, a constant Slice
+                auto window_begin = ov::op::v0::Constant::create(ov::element::i64, {1}, {-window_size});
+                window =
+                    std::make_shared<ov::op::v8::Slice>(context.get_input(0), window_begin, int_max, one, col_axis);
             } else if (context.has_input("chunk_valid_len")) {
                 std::vector<int64_t> offsets(window_size);
                 std::iota(offsets.begin(), offsets.end(), 0);
