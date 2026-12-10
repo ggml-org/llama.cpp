@@ -153,15 +153,22 @@ size_t pool_remaining(size_t budget);
 //
 // Only two figures, not four, because the ledger has one: the KV cache, the activations, the cached programs' staging and
 // their transient arenas are all charged allocations on the same pool, so they arrive in `charged`. `weights` is the one
-// term that is still in the future, and `staging` is what this program has already taken of its own.
+// term that is still in the future. This program's own staging is *not* a third term: it is allocated inside the binding
+// loop, after this judgement, so anything read here would be structurally zero (review of #4088).
 struct pool_plan_t {
     size_t weights = 0;  // materialized host weights this program is about to copy
     size_t charged = 0;  // everything already on the pool ledger (KV, activations, cached-program staging and arenas)
-    size_t staging = 0;  // this program's retained staging and constants, as far as it has allocated them
 };
 
-// weights + charged + staging, saturating rather than wrapping.
+// weights + charged, saturating rather than wrapping.
 size_t pool_plan_total(const pool_plan_t & plan);
+
+// engine #4088 review: a warm binding set must not be paid for twice. Growing the host-weight arena is charged to the
+// pool as it happens, so `charged` already holds whatever of this set is resident; adding the full set would refuse a
+// load that fits. The discount is applied in the only direction that cannot cause a false out-of-memory: give the plan
+// the benefit of every resident byte, and refuse only when even that saving is not enough. The per-allocation guard
+// still refuses the copy that genuinely cannot be made.
+size_t pool_plan_net_weights(size_t weights, size_t resident);
 
 // True when the plan fits |budget|. A zero budget means the device size is unknown, which keeps the unfettered
 // behaviour pool_reserve() has, and a zero total is nothing to judge.

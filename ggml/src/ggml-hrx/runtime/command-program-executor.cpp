@@ -802,12 +802,18 @@ static CommandProgramBindings materialize_host_bindings(const CommandProgramExec
     // engine #4088: judge the program's weight set against the pool BEFORE the first copy. The per-allocation guard
     // refuses weight 51 of 140, 8.5 s into a load, with a line about that one weight -- and on a 101 GiB model against a
     // 90 GiB budget every one of those 140 refusals is the same fact: the set does not fit, so no retry can succeed. The
-    // figures are the ones the charge will use (resident_request_bytes), plus what the ledger already holds.
+    // figures are the ones the charge will use (resident_request_bytes), plus what the ledger already holds. No staging
+    // term: this program has not allocated any yet (it is taken inside the binding loop below), so reading it here would
+    // always be zero -- review of #4088.
     if (context.pool_budget != 0) {
         ggml::hrx::onebit::pool_plan_t plan;
-        plan.weights = planned_host_weight_bytes(bindings, access_by_value);
+        // Growing the host-weight arena is charged to the pool as it happens, so `charged` already holds whatever of this
+        // set is resident; netting resident bytes off is what keeps a warm binding set from being paid for twice. The
+        // discount can only make the refusal rarer, never cause one, so a wrong estimate falls back to the guard below
+        // rather than refusing a load that fits.
+        const size_t resident = context.host_weights != nullptr ? context.host_weights->stats().resident_bytes : 0;
+        plan.weights = ggml::hrx::onebit::pool_plan_net_weights(planned_host_weight_bytes(bindings, access_by_value), resident);
         plan.charged = ggml::hrx::onebit::pool_allocated();
-        plan.staging = prepared.retained_bytes();
         if (plan.weights != 0 && !ggml::hrx::onebit::pool_plan_fits(plan, context.pool_budget)) {
             // A failed program is visible to the caller; the alternative is materializing most of the set first and
             // leaving the arena half-filled for whatever runs next.

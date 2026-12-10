@@ -380,11 +380,11 @@ size_t pool_remaining(size_t budget) {
 size_t pool_plan_total(const pool_plan_t & plan) {
     // Saturate: this figure is a refusal decision, so an absurd plan must read as "cannot fit", never wrap to a small
     // number that fits. The inputs are sums of driver-reported sizes.
-    size_t total = plan.weights;
-    for (const size_t term : { plan.charged, plan.staging }) {
-        total = term > SIZE_MAX - total ? SIZE_MAX : total + term;
-    }
-    return total;
+    return plan.charged > SIZE_MAX - plan.weights ? SIZE_MAX : plan.weights + plan.charged;
+}
+
+size_t pool_plan_net_weights(size_t weights, size_t resident) {
+    return weights > resident ? weights - resident : 0;
 }
 
 bool pool_plan_fits(const pool_plan_t & plan, size_t budget) {
@@ -412,10 +412,10 @@ std::string pool_plan_refusal_note(const pool_plan_t & plan, size_t budget) {
     }
     std::snprintf(line, sizeof line,
                   "ggml_hrx: POOL_EXHAUSTED: the pool cannot hold this program: %.2f GiB of host weights plus %.2f GiB already charged "
-                  "(KV, activations, cached programs) plus %.2f GiB of staging is %.2f GiB against a %.2f GiB pool "
-                  "budget, short by %.2f GiB. A smaller -c/-b/-ub lowers the staging term, a lower -ngl the weight term, "
-                  "and freeing the box or GGML_HRX_POOL_LIMIT_MB raises the budget (engine #4088)",
-                  plan.weights / gib, plan.charged / gib, plan.staging / gib, total / gib, budget / gib, shortfall / gib);
+                  "(KV, activations, cached programs) is %.2f GiB against a %.2f GiB pool budget, short by %.2f GiB. A lower "
+                  "-ngl shrinks the weight term, a smaller -c/-b/-ub frees charged activation space, and freeing the box or "
+                  "GGML_HRX_POOL_LIMIT_MB raises the budget (engine #4088)",
+                  plan.weights / gib, plan.charged / gib, total / gib, budget / gib, shortfall / gib);
     return std::string(line);
 }
 

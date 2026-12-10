@@ -33,25 +33,25 @@ bool contains(const std::string & haystack, const char * needle) {
 
 int main() {
     using ggml::hrx::onebit::pool_plan_fits;
+    using ggml::hrx::onebit::pool_plan_net_weights;
     using ggml::hrx::onebit::pool_plan_refusal_note;
     using ggml::hrx::onebit::pool_plan_t;
     using ggml::hrx::onebit::pool_plan_total;
 
-    // The three terms add up, which is the whole contract.
+    // The two terms add up, which is the whole contract. There is no staging term: this program has not allocated its
+    // own staging when the plan is judged (review of #4088).
     {
         pool_plan_t plan;
         plan.weights = 99 * kGiB;
         plan.charged = 4 * kGiB;
-        plan.staging = 1 * kGiB / 2;
-        check(pool_plan_total(plan) == 103 * kGiB + kGiB / 2, "weights + charged + staging is the plan total");
+        check(pool_plan_total(plan) == 103 * kGiB, "weights + charged is the plan total");
     }
 
     // Exact fit is a fit: the budget is what may be held, not what may be held minus one byte.
     {
         pool_plan_t plan;
-        plan.weights  = 99 * kGiB;
-        plan.charged  = 6 * kGiB;
-        plan.staging  = 0;
+        plan.weights = 99 * kGiB;
+        plan.charged = 6 * kGiB;
         check(pool_plan_fits(plan, 105 * kGiB), "a plan equal to the budget fits");
         check(!pool_plan_fits(plan, 105 * kGiB - 1), "one byte over the budget does not fit");
     }
@@ -61,7 +61,6 @@ int main() {
         pool_plan_t plan;
         plan.weights = 99 * kGiB + kGiB / 2;
         plan.charged = 0;
-        plan.staging = 0;
         check(!pool_plan_fits(plan, 90 * kGiB), "99.5 GiB of weights against a 90 GiB budget is refused");
         const std::string note = pool_plan_refusal_note(plan, 90 * kGiB);
         check(contains(note, "host weights"), "the note names the weight term");
@@ -75,18 +74,36 @@ int main() {
         check(contains(note, "POOL_EXHAUSTED"), "and carries the pool token the failure classifier keys on");
     }
 
-    // The other shape: the set fits but the staging term tips it over, which is what a busy box produces. That one the
-    // note must NOT tell the operator to change quant for.
+    // The other shape: the weights fit and the ledger is what tips it over, which is what a busy box produces. That one
+    // the note must NOT tell the operator to change quant for.
     {
         pool_plan_t plan;
         plan.weights = 99 * kGiB;
-        plan.charged = 5 * kGiB;
-        plan.staging = 2 * kGiB;
-        check(!pool_plan_fits(plan, 105 * kGiB), "weights + charged + staging over the budget is refused");
+        plan.charged = 7 * kGiB;
+        check(!pool_plan_fits(plan, 105 * kGiB), "weights + charged over the budget is refused");
         const std::string note = pool_plan_refusal_note(plan, 105 * kGiB);
-        check(contains(note, "staging"), "the note names the staging term");
+        check(contains(note, "already charged"), "the note names the charged term");
         check(contains(note, "-c/-b/-ub"), "and offers the batch lever, since the weights do fit");
+        check(contains(note, "-ngl"), "and the offload lever");
         check(!contains(note, "no batch size helps"), "but not the quant lever");
+    }
+
+    // engine #4088 review: a warm binding set must not be counted twice. Growing the arena is charged as it happens, so
+    // the plan is netted against what is already resident -- and only in the direction that cannot refuse a load that
+    // fits, because a false out-of-memory is the worse failure.
+    {
+        check(pool_plan_net_weights(60 * kGiB, 25 * kGiB) == 35 * kGiB, "resident bytes come off the weight term");
+        check(pool_plan_net_weights(60 * kGiB, 60 * kGiB) == 0, "a fully resident set asks for nothing");
+        check(pool_plan_net_weights(60 * kGiB, 90 * kGiB) == 0, "a discount larger than the set floors at zero");
+        check(pool_plan_net_weights(0, 0) == 0, "and nothing stays nothing");
+        pool_plan_t warm;
+        warm.charged = 45 * kGiB;
+        warm.weights = pool_plan_net_weights(60 * kGiB, 20 * kGiB);
+        check(pool_plan_fits(warm, 90 * kGiB), "a 60 GiB set with 20 GiB of it resident fits 40 + 45 of 90");
+        pool_plan_t cold;
+        cold.charged = 45 * kGiB;
+        cold.weights = 60 * kGiB;
+        check(!pool_plan_fits(cold, 90 * kGiB), "the same set counted in full, 60 + 45, is refused");
     }
 
     // Nothing to judge: an unknown device size keeps the old unfettered behaviour, and a program that materializes
