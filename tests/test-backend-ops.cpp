@@ -6008,20 +6008,24 @@ struct test_ssm_scan_replay_verify : public test_ssm_scan_replay_error {
 
     void initialize_tensors(ggml_context * ctx) override {
         test_ssm_scan_replay::initialize_tensors(ctx);
-        const float delta = std::log(2.0f);
+        const float delta = std::log(2.0f) / 8;
+        const float decay = std::exp(-delta);
         init_tensor_uniform(A, -1, -1);
         init_tensor_uniform(s, 2, 2);
         init_tensor_uniform(B_cache, 1, 1);
         init_tensor_uniform(dt_cache, delta, delta);
-        init_tensor_uniform(x_cache, 1, 1);
         ggml_backend_tensor_set(counts, h, 0, sizeof(h));
         std::vector<int32_t> rows(ggml_nelements(indices));
         for (int seq = 0; seq < 2; ++seq) {
             // The ordinary scan starts after all h accepted rows, even when the checkpoint stays put.
             float prefix = 2.0f;
+            std::vector<float> xs(x_cache->ne[0], 0.0f);
             for (int i = 0; i < h[seq]; ++i) {
-                prefix = 0.5f*prefix + delta;
+                const float value = 0.25f + 0.03125f*i + 0.5f*seq;
+                std::fill_n(xs.begin() + i*head_dim*n_head, head_dim*n_head, value);
+                prefix = decay*prefix + delta*value;
             }
+            ggml_backend_tensor_set(x_cache, xs.data(), seq*x_cache->nb[1], x_cache->nb[1]);
             std::vector<float> state(d_state*head_dim*n_head, prefix);
             ggml_backend_tensor_set(initial, state.data(), seq*initial->nb[3], initial->nb[3]);
             const int start = h[seq] + n_seq_tokens > window ? 0 : h[seq];
@@ -16966,10 +16970,6 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     test_cases.emplace_back(new test_ssm_scan(GGML_TYPE_F32, 128, 64, 48, 1, 1,   1)); // generate
     test_cases.emplace_back(new test_ssm_scan(GGML_TYPE_F32, 128, 80, 128, 1, 512, 1)); // Nemotron-9B prefill
     test_cases.emplace_back(new test_ssm_scan(GGML_TYPE_F32, 128, 80, 128, 1, 1,   1)); // Nemotron-9B generate
-    test_cases.emplace_back(new test_ssm_scan(GGML_TYPE_F32, 128, 80, 96, 8, 1, 1)); // Nemotron-3-Nano-4B
-    for (int32_t count : { 0, 7, 15 }) {
-        test_cases.emplace_back(new test_ssm_scan_replay(16, 128, 80, 96, 8, 1, 1, count));
-    }
 
     test_cases.emplace_back(new test_ssm_scan(GGML_TYPE_F32, 128, 64, 16, 2, 512, 1));	// Mamba-2 prefill
     test_cases.emplace_back(new test_ssm_scan(GGML_TYPE_F32, 128, 64, 16, 2,   1, 1));	// Mamba-2 generate

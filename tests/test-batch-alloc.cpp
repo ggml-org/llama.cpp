@@ -684,6 +684,10 @@ static void test_split(testing & t) {
         const auto ub = ba.split_equal(4, false, 0);
         t.assert_equal(4u, ub.n_tokens);
         t.assert_true(!ub.is_verify);
+
+        bb.add(2, {0, 1}, true);
+        t.assert_true(ba.init(bb.b, vocab, false));
+        t.assert_true(!ba.init(bb.b, vocab, false, true));
     });
 
     t.test("split_equal_coupled", [&](testing & t) {

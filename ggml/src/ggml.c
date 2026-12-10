@@ -5905,7 +5905,7 @@ struct ggml_tensor * ggml_ssm_scan_replay(
     GGML_ASSERT(C->ne[2] == ggml_get_op_params_i32(checkpoint, 0) && C->ne[3] == checkpoint->ne[3]);
     const int32_t window = ggml_get_op_params_i32(checkpoint, 1);
     const int64_t capacity = checkpoint->src[2]->ne[0]/checkpoint->ne[2];
-    GGML_ASSERT(C->ne[2] <= MAX(1, capacity - window));
+    GGML_ASSERT(C->ne[2] > 0 && C->ne[2] <= MAX(1, capacity - window));
     GGML_ASSERT(checkpoint->src[4]->ne[0] / capacity == C->ne[0]*C->ne[1]);
     struct ggml_tensor * fields[] = { x_cache, dt_cache, B_cache };
     for (int i = 0; i < 3; ++i) {

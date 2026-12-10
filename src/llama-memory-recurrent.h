@@ -70,10 +70,6 @@ public:
     // find a contiguous slot of memory cells and emplace the ubatch there
     bool find_slot(const llama_ubatch & ubatch);
 
-    // Select rows of the last verification block. A null rows pointer keeps its first n_keep rows.
-    // The caller must finish device writes before moving any resident rows.
-    bool mamba_replay_select(llama_seq_id seq_id, llama_pos root, uint32_t n_rows, const int32_t * rows, uint32_t n_keep);
-
     bool get_can_shift() const override;
 
     // state write/load

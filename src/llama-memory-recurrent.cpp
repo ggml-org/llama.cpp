@@ -254,99 +254,6 @@ void llama_memory_recurrent::clear(bool data) {
     std::fill(rs_idx.begin(), rs_idx.end(), 0);
 }
 
-bool llama_memory_recurrent::mamba_replay_select(
-        llama_seq_id seq_id, llama_pos root, uint32_t n_rows, const int32_t * rows, uint32_t n_keep) {
-    if (!rs_replay || !mamba_replay_window || (uint32_t) seq_id >= n_seq_max || (uint32_t) seq_id >= size ||
-        !n_keep || n_keep > n_rows || (rows && (rows[0] != 0 || root < 0)) || cells[seq_id].tail < 0) {
-        return false;
-    }
-    const int32_t slot = cells[seq_id].tail;
-    auto & cell = cells[slot];
-    if (cell.seq_id.size() != 1 || !cell.has_seq_id(seq_id) || cell.pos != (int64_t) root + n_rows - 1 ||
-        cell.rs_max != n_rows - 1 || cell.rs_pend != (n_rows == 1 ? 0 : n_rows) || cell.mamba_pend < n_rows) {
-        return false;
-    }
-    for (uint32_t i = 1; rows && i < n_keep; ++i) {
-        if (rows[i] <= rows[i-1] || (uint32_t) rows[i] >= n_rows) {
-            return false;
-        }
-    }
-
-    // A prefix already occupies the right columns. Move other rows left in order, before
-    // their sources can be overwritten. Batch the moves across recurrent layers.
-    if (rows && (uint32_t) rows[n_keep-1] != n_keep - 1) {
-        const uint32_t n_pend = n_rs_seq + 1;
-        const uint32_t n_conv = hparams.ssm_d_conv - 1;
-        struct group {
-            ggml_backend_compact_rows_t compact = nullptr;
-            std::vector<ggml_backend_row_table> tables;
-        };
-        std::map<ggml_backend_buffer_type_t, group> groups;
-        size_t scratch_size = 0;
-        for (size_t il = 0; il < r_l.size(); ++il) {
-            if (!r_l[il]) {
-                continue;
-            }
-            const auto & h = mamba_replay_l[il];
-            if (!h.x || p_l[il]) {
-                return false;
-            }
-            for (auto * t : { r_l[il], h.x, h.dt, h.b }) {
-                const bool conv = t == r_l[il];
-                const size_t width = t->ne[0] / (n_pend + (conv ? n_conv : mamba_replay_window));
-                const size_t stride = ggml_row_size(t->type, width);
-                const size_t offset = slot*t->nb[1] + (conv ? n_conv : cell.mamba_pend - n_rows)*stride;
-                const auto buft = ggml_backend_buffer_get_type(t->buffer);
-                auto [it, inserted] = groups.try_emplace(buft);
-                auto & g = it->second;
-                if (inserted) {
-                    auto dev = ggml_backend_buft_get_device(buft);
-                    if (dev && ggml_backend_dev_buffer_type(dev) == buft) {
-                        g.compact = (ggml_backend_compact_rows_t) ggml_backend_reg_get_proc_address(
-                                ggml_backend_dev_backend_reg(dev), "ggml_backend_compact_rows");
-                    }
-                }
-                g.tables.push_back({ t, offset, stride });
-                if (!g.compact && !ggml_backend_buft_is_host(buft)) {
-                    scratch_size = std::max(scratch_size, stride);
-                }
-            }
-        }
-        std::vector<uint8_t> scratch(scratch_size);
-        for (const auto & [buft, g] : groups) {
-            if (g.compact) {
-                g.compact(g.tables.data(), g.tables.size(), rows, n_keep);
-                continue;
-            }
-            const bool host = ggml_backend_buft_is_host(buft);
-            for (const auto & t : g.tables) {
-                for (uint32_t i = 1; i < n_keep; ++i) {
-                    if ((uint32_t) rows[i] == i) {
-                        continue;
-                    }
-                    const size_t from = t.offset + rows[i]*t.row_bytes;
-                    const size_t to   = t.offset + i*t.row_bytes;
-                    if (host) {
-                        auto * data = (uint8_t *) t.tensor->data;
-                        memcpy(data + to, data + from, t.row_bytes);
-                    } else {
-                        ggml_backend_tensor_get(t.tensor, scratch.data(), from, t.row_bytes);
-                        ggml_backend_tensor_set(t.tensor, scratch.data(), to,   t.row_bytes);
-                    }
-                }
-            }
-        }
-    }
-
-    cell.mamba_pend -= n_rows - n_keep;
-    if (cell.rs_pend) {
-        cell.rs_pend = n_keep;
-    }
-    cell.rs_max = 0;
-    cell.pos -= (llama_pos) (n_rows - n_keep);
-    return true;
-}
-
 bool llama_memory_recurrent::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
     uint32_t new_head = size;
 
@@ -397,7 +304,10 @@ bool llama_memory_recurrent::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos
                     if (rs_replay) {
                         if (mamba_replay_window) {
                             const uint32_t n_rows = cell.rs_max + 1;
-                            return mamba_replay_select(seq_id, cell.pos - (llama_pos) cell.rs_max, n_rows, nullptr, n_rows - rollback);
+                            if (!cell.has_seq_id(seq_id) || cell.rs_pend != n_rows || cell.mamba_pend < n_rows) {
+                                return false;
+                            }
+                            cell.mamba_pend -= rollback;
                         }
                         // the next ubatch replays only the kept pending tokens
                         cell.rs_pend -= rollback;
@@ -1147,7 +1057,7 @@ void llama_memory_recurrent::state_write_meta(llama_io_write_i & io, const std::
 
 void llama_memory_recurrent::state_write_data(llama_io_write_i & io, const std::vector<std::pair<uint32_t, uint32_t>> & cell_ranges,
                                               const std::vector<std::array<uint32_t, 2>> & pending, llama_state_seq_flags flags) const {
-    // Device snapshots reuse fixed-size buffers. Portable snapshots contain only the committed convolution and pending inputs.
+    // Verification snapshots use full rows on device and only the valid convolution and input columns in portable saves.
     const uint32_t verify_layout = (flags & LLAMA_STATE_SEQ_FLAGS_ON_DEVICE) ? MAMBA_VERIFY_FULL_ROWS : MAMBA_VERIFY_LAYOUT;
     const uint32_t layout  = mamba_replay_window ? (rs_replay ? verify_layout : MAMBA_REPLAY_LAYOUT) : 0;
     const uint32_t s_trans = 0;
@@ -1625,7 +1535,8 @@ void llama_memory_recurrent::state_clear(llama_seq_id seq_id, uint32_t cell_head
             const size_t p_size_row = p_l[il]->nb[1];
             ggml_backend_tensor_memset(p_l[il], 0, cell_head * p_size_row, cell_count * p_size_row);
         }
-        for (ggml_tensor * t : pending_rows(il)) {
+        const auto & h = mamba_replay_l[il];
+        for (ggml_tensor * t : { h.x, h.dt, h.b, h.count }) {
             if (t) {
                 ggml_backend_tensor_memset(t, 0, cell_head*t->nb[1], cell_count*t->nb[1]);
             }

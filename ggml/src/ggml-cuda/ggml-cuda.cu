@@ -1240,63 +1240,6 @@ static bool ggml_backend_cuda_buffer_cpy_tensor_n(ggml_backend_buffer_t buffer, 
     return true;
 }
 
-// Pass the tables and rows by value. Keep the launch arguments within CUDA's legacy 4 KiB limit.
-struct cuda_compact_rows_batch {
-    struct table {
-        char * data;
-        size_t stride;
-    } tables[192];
-    int32_t rows[128];
-};
-static_assert(sizeof(cuda_compact_rows_batch) + 2*sizeof(int) <= 4096);
-
-template<int bytes>
-static __global__ void compact_rows_kernel(const cuda_compact_rows_batch batch, int first, int count) {
-    const auto t = batch.tables[blockIdx.x];
-    // A thread owns the same columns in every row. Increasing sources make the left shift safe in place.
-    for (size_t col = bytes*(blockIdx.y*blockDim.x + threadIdx.x); col < t.stride; col += bytes*gridDim.y*blockDim.x) {
-        for (int i = 0; i < count; ++i) {
-            const size_t src = batch.rows[i];
-            const size_t dst = (size_t) first + i;
-            if (src != dst) {
-                ggml_cuda_memcpy_1<bytes>(t.data + dst*t.stride + col, t.data + src*t.stride + col);
-            }
-        }
-    }
-}
-
-static void ggml_backend_cuda_compact_rows(const ggml_backend_row_table * tables, size_t n_tables,
-        const int32_t * rows, size_t n_rows) {
-    if (n_tables == 0 || n_rows == 0) {
-        return;
-    }
-    const auto * ctx = (ggml_backend_cuda_buffer_context *) tables[0].tensor->buffer->context;
-    ggml_cuda_set_device(ctx->device);
-    cuda_compact_rows_batch batch = {};
-    for (size_t start = 0; start < n_tables; start += std::size(batch.tables)) {
-        const size_t n = std::min(n_tables - start, std::size(batch.tables));
-        uintptr_t alignment = 0;
-        for (size_t i = 0; i < n; ++i) {
-            const auto & t = tables[start+i];
-            char * data = (char *) t.tensor->data + t.offset;
-            batch.tables[i] = { data, t.row_bytes };
-            alignment |= (uintptr_t) data | t.row_bytes;
-        }
-        for (size_t first = 0; first < n_rows; first += std::size(batch.rows)) {
-            const int count = (int) std::min(n_rows - first, std::size(batch.rows));
-            memcpy(batch.rows, rows + first, count*sizeof(rows[0]));
-            const dim3 grid((unsigned int) n, 4);
-            if ((alignment & 15) == 0) {
-                compact_rows_kernel<16><<<grid, 128, 0, cudaStreamPerThread>>>(batch, (int) first, count);
-            } else {
-                compact_rows_kernel<1><<<grid, 128, 0, cudaStreamPerThread>>>(batch, (int) first, count);
-            }
-            CUDA_CHECK(cudaGetLastError());
-        }
-    }
-    CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
-}
-
 static void ggml_backend_cuda_buffer_clear(ggml_backend_buffer_t buffer, uint8_t value) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
 
@@ -4929,9 +4872,6 @@ static ggml_backend_feature * ggml_backend_cuda_get_features(ggml_backend_reg_t 
 
 static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
-    if (strcmp(name, "ggml_backend_compact_rows") == 0) {
-        return (void *) ggml_backend_cuda_compact_rows;
-    }
     if (strcmp(name, "ggml_backend_comm_init") == 0) {
         return (void *)ggml_backend_cuda_comm_init;
     }

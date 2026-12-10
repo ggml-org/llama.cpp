@@ -8,14 +8,9 @@
 #include "common.h"
 
 #include "../../src/llama-ext.h" // llama_arch_from_string
-#if !defined(_WIN32) || !defined(LLAMA_SHARED)
-#include "../../src/llama-memory-hybrid.h"
-#include "../../src/llama-model.h"
-#endif
 
 #include <algorithm>
 #include <cmath>
-#include <cstring>
 #include <string>
 #include <vector>
 
@@ -255,39 +250,8 @@ struct case_mamba_replay : ctx_test {
                     const int row = s*n_verify + t;
                     const float * a = llama_get_logits_ith(replay.get(), row);
                     const float * b = llama_get_logits_ith(other.get(), row);
-                    CTX_REQUIRE(a && b && std::memcmp(a, b, n_vocab*sizeof(float)) == 0, "rejected suffix changed retained logits");
+                    CTX_REQUIRE(a && b && std::equal(a, a + n_vocab, b), "rejected suffix changed retained logits");
                 }
-#if !defined(_WIN32) || !defined(LLAMA_SHARED)
-                if (n_verify == n_stage) {
-                    // Stage the first three rows at {0, 2, 3} and {0, 3, 4} to exercise overlapping and disjoint moves.
-                    auto * mem = static_cast<llama_memory_hybrid *>(llama_get_memory(replay.get()))->get_mem_recr();
-                    const int32_t kept[] = { 0, 2+s, 3+s }, invalid[] = { 0, 2, 2 };
-                    const int slot = mem->cells[s].tail;
-                    const auto & cell = mem->cells[slot];
-                    const auto history = cell.mamba_pend;
-                    const uint32_t n_conv = mr.model->hparams.ssm_d_conv - 1;
-                    for (size_t il = 0; il < mem->r_l.size(); ++il) {
-                        const auto & h = mem->mamba_replay_l[il];
-                        if (!h.x) {
-                            continue;
-                        }
-                        for (auto * t : { mem->r_l[il], h.x, h.dt, h.b }) {
-                            const bool conv = t == mem->r_l[il];
-                            const size_t stride = t->nb[1] / (n_verify + (conv ? n_conv : params.replayssm_buffer_len));
-                            const size_t base = slot*t->nb[1] + (conv ? n_conv : history - n_verify)*stride;
-                            std::vector<uint8_t> saved(2*stride);
-                            ggml_backend_tensor_get(t, saved.data(), base + stride, saved.size());
-                            ggml_backend_tensor_set(t, saved.data(), base + kept[1]*stride, saved.size());
-                            ggml_backend_tensor_memset(t, 0xff, base + stride, stride);
-                        }
-                    }
-                    CTX_REQUIRE(!mem->mamba_replay_select(s, pos[s], n_verify, invalid, 3) &&
-                                !mem->mamba_replay_select(s, pos[s] - 1, n_verify, kept, 3), "accepted invalid or stale rows");
-                    CTX_REQUIRE(mem->mamba_replay_select(s, pos[s], n_verify, kept, 3), "could not select the staged rows");
-                    CTX_REQUIRE(cell.pos == pos[s] + 2 && cell.rs_pend == 3 && cell.rs_max == 0 && cell.mamba_pend == history - n_verify + 3,
-                                "incorrect accepted position or pending counts");
-                }
-#endif
                 pos[s] += prefix[s];
                 if (prefix[s] < n_verify) {
                     for (auto * ctx : { replay.get(), other.get() }) {
@@ -297,7 +261,7 @@ struct case_mamba_replay : ctx_test {
                 if (n_verify == n_stage) {
                     std::vector<uint8_t> selected, reference;
                     CTX_REQUIRE(get_seq_state(replay.get(), s, flags, selected) && get_seq_state(other.get(), s, flags, reference) &&
-                                blobs_equal(selected, reference), "selected resident cache differs from the ordinary prefix");
+                                blobs_equal(selected, reference), "a rejected suffix changed the saved prefix");
                 }
             }
             if (round++ == 0) {

@@ -4,7 +4,6 @@
 #include "speculative.h"
 #include "log.h"
 #include "llama.h"
-#include "../../src/llama-ext.h"
 
 #include <algorithm>
 #include <clocale>
@@ -629,13 +628,7 @@ int main(int argc, char ** argv) {
             }
 
             // LOG_DBG("target batch: %s\n", LOG_BATCH_TOSTR_PRETTY(ctx_tgt, batch_tgt).c_str());
-            auto * target_batch = batch_tgt.get();
-            if (batch_tgt.size() > 1) {
-                for (int s = 0; s < n_seq_cur; ++s) {
-                    GGML_ASSERT(llama_batch_ext_set_verify(target_batch, s));
-                }
-            }
-            llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, target_batch);
+            llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch_tgt.get());
             ++n_past_tgt;
         }
 
