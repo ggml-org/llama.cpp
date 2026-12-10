@@ -8253,8 +8253,9 @@ struct ggml_backend_sycl_comm_context {
     // slots per direction: allreduce calls are strictly serial on the host thread, but
     // the host may run up to a full layer ahead of the GPUs, so a slot can be reused (D2H write)
     // while the peer's H2D read from K-1 calls ago is still in flight. Each slot therefore carries
-    // marker events recorded on the PEER queue after its last read; reuse waits on them device-side
-    // (no host block, ~free when complete). The SLOW path (separate contexts / Windows) uses only
+    // marker events recorded on the PEER queue after its last read; reuse waits on them HOST-side
+    // (the device-side form is illegal under the L0 v2 adapter and aborts the NEO command-list
+    // builder - see ggml_sycl_comm_exchange_fast). The SLOW path (separate contexts / Windows) uses only
     // slot 0: its host waits already serialize reuse, and it must keep the original single-pair +
     // host_in topology (own-context-only DMA invariant — see ggml_sycl_comm_exchange).
     static constexpr int XCHG_SLOTS = 4;
@@ -8319,13 +8320,21 @@ static ggml_sycl_comm_xchg ggml_sycl_comm_exchange_fast(ggml_backend_sycl_comm_c
     const int s = comm->next_slot;
     comm->next_slot = (comm->next_slot + 1) % ggml_backend_sycl_comm_context::XCHG_SLOTS;
 
-    // Reuse guard: wait device-side for the peer's last read of this slot's buffers. ~Free when the
-    // marker is already complete; otherwise just a dependency edge. No host blocking.
+    // Reuse guard: the peer's last H2D read of this slot's buffers must have completed before we
+    // overwrite them. Expressed as a HOST wait on the peer's own same-queue marker, NOT as a
+    // cross-device ext_oneapi_submit_barrier(): under the L0 v2 adapter every queue event is a
+    // per-device counter-based event, and zeCommandListAppendWaitOnEvents() on a counter event
+    // last signaled by another device requires P2P (ze_api.h, zeCommandListAppendWaitOnEvents
+    // @details). This rig has no P2P between the two B70s, so the device-side form aborts inside
+    // the NEO command-list builder ("Abort was called at ... cmdlist_hw.inl"). The host wait is
+    // ~free: the marker was enqueued XCHG_SLOTS-1 exchanges ago with a full iteration of peer
+    // work behind it, so it is essentially always already complete. No cross-device L0 object is
+    // created on this path, which makes comm_exchange_fast legal under both L0 V1 and V2 adapters.
     if (comm->slots[s].armed[1]) {
-        q0->ext_oneapi_submit_barrier({ comm->slots[s].read_done_by_q1 }); // before q0 D2H-writes host_out[0][s]
+        comm->slots[s].read_done_by_q1.wait(); // q1 finished reading host_out[0][s]; q0 may rewrite it
     }
     if (comm->slots[s].armed[0]) {
-        q1->ext_oneapi_submit_barrier({ comm->slots[s].read_done_by_q0 }); // before q1 D2H-writes host_out[1][s]
+        comm->slots[s].read_done_by_q0.wait(); // q0 finished reading host_out[1][s]; q1 may rewrite it
     }
 
     // Step 1: Concurrently copy from GPUs into host buffers (Asynchronous)
