@@ -2773,6 +2773,7 @@ class ggml_webgpu_shader_lib {
                 defines.push_back("INIT_SRC0_SHMEM_FLOAT");
                 defines.push_back("INIT_SRC1_SHMEM_FLOAT");
                 defines.push_back("TYPE_BF16");
+                defines.push_back("SHMEM_F32");  // for the test `test_mul_mat_id_wide_range`
                 variant += "_bf16";
                 break;
             default:
