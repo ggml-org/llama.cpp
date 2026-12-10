@@ -276,6 +276,14 @@ struct vk_pipeline_struct {
     // number of registers used, extracted from pipeline executable properties
     uint32_t register_count {};
 
+    // The creation settings, so that codegen can create variants of the pipeline the same way.
+    const void * spv_data {};
+    std::string entrypoint;
+    std::vector<uint32_t> specialization_constants;
+    bool disable_robustness {};
+    bool require_full_subgroups {};
+    uint32_t required_subgroup_size {};
+
 #if defined(VK_EXT_shader_64bit_indexing)
     bool is_64b_indexing {};
 #endif
@@ -1109,6 +1117,12 @@ struct vk_device_struct {
 
     std::vector<vk_pipeline_ref> all_pipelines;
 
+    // Codegen variants of each anchor pipeline, by generated code and by epilogue signature.
+    std::mutex generated_pipelines_mutex;
+    std::unordered_map<const vk_pipeline_struct *, std::unordered_map<std::string, vk_pipeline>> generated_pipelines;
+    std::unordered_map<const vk_pipeline_struct *, std::unordered_map<std::string, vk_pipeline>> generated_pipelines_by_signature;
+    size_t generated_pipeline_count {};
+
     vk::Fence fence;
     vk_buffer sync_staging;
 
@@ -1358,6 +1372,16 @@ class vk_perf_logger {
     uint32_t print_count {};
 };
 
+struct vk_epilogue;
+struct vk_epilogue_cache;
+
+// The arguments of an epilogue dispatch: the anchor's push constants and buffers, then the epilogue's.
+struct vk_epilogue_dispatch_args {
+    std::vector<uint32_t>                 push_constants;
+    std::vector<vk::DescriptorBufferInfo> buffers;
+    std::vector<size_t>                   misalign; // per epilogue buffer, the bytes from the descriptor offset to the tensor
+};
+
 struct ggml_backend_vk_context {
     std::string name;
 
@@ -1390,6 +1414,8 @@ struct ggml_backend_vk_context {
     // Track which nodes have been used since the last sync, and whether they were written to
     std::vector<const ggml_tensor *> unsynced_nodes_written;
     std::vector<const ggml_tensor *> unsynced_nodes_read;
+    // The unsynced_nodes_written from expensive dispatches, which generated epilogues avoid reading.
+    std::vector<const ggml_tensor *> unsynced_nodes_written_expensive;
     // Track which prealloc buffers have pending reads that need to be synchronized.
     // These are checked before writing to the buffer (and call ggml_vk_sync_buffers if set),
     // and set to true after the buffer contents are consumed.
@@ -1417,6 +1443,14 @@ struct ggml_backend_vk_context {
     // number of additional consecutive nodes that are being fused with the
     // node currently being processed
     int num_additional_fused_ops {};
+    // the generated epilogue fused into the current node, or nullptr. num_additional_fused_ops then
+    // counts its nodes, so the code for hand-written fusions must check this first.
+    vk_epilogue * epilogue {};
+    // with codegen: the epilogues of recent graphs, and those of the current graph
+    std::shared_ptr<vk_epilogue_cache> epilogue_cache;
+    std::vector<vk_epilogue> * graph_epilogues {};
+    // with codegen: the arguments of the current epilogue dispatch
+    vk_epilogue_dispatch_args epilogue_args;
     // Bitmask of which fused ops need to write an intermediate value to memory.
     // Bit 'i' means nodes[start_of_fusion + i] writes to memory.
     // If there's no fusion, bit 0 is still set.
