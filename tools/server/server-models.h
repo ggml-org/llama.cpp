@@ -98,7 +98,6 @@ struct server_model_meta {
     // a spawned model runs in the cwd and with the extra env of the request that started it
     std::string              spawn_cwd = {};
     std::vector<std::string> spawn_env = {}; // KEY=VALUE
-    uint64_t                 spawn_seq = 0; // order of the spawn requests, the newest is the default model
 
     bool is_pinned() const {
         return source == SERVER_MODEL_SOURCE_SPAWNED;
@@ -342,8 +341,6 @@ private:
     // if true, add some delay to simulate works (useful for testing)
     bool debug_fake_timing = false;
 
-    uint64_t spawn_counter = 0;
-
     // the recent output of each child, by model name; guarded by logs_mutex
     std::mutex logs_mutex;
     std::map<std::string, std::shared_ptr<struct server_log_ring>> log_rings;
@@ -433,9 +430,6 @@ public:
     // register the model and start it; returns its name
     // throws std::invalid_argument on a bad request, std::runtime_error when it cannot start (thread-safe)
     std::string spawn(const spawn_options & opts);
-
-    // the model a request without a model name goes to: the newest spawned model that is running, "" when none (thread-safe)
-    std::string get_default_model();
 
     // the output of a model, nullptr when nothing was spawned under this name yet (thread-safe)
     std::shared_ptr<server_log_ring> get_log_ring(const std::string & name);

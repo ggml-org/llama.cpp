@@ -1014,7 +1014,6 @@ void server_models::load_models() {
                 inst.meta.source = get_source(name);
                 inst.meta.spawn_cwd.clear();
                 inst.meta.spawn_env.clear();
-                inst.meta.spawn_seq = 0;
                 inst.shadow.reset();
             }
 
@@ -1524,7 +1523,6 @@ std::string server_models::spawn(const spawn_options & opts) {
     meta.stop_timeout = DEFAULT_STOP_TIMEOUT;
     meta.spawn_cwd    = opts.cwd;
     meta.spawn_env    = env;
-    meta.spawn_seq    = ++spawn_counter;
     parse_aliases_tags(meta);
     for (const auto & alias : meta.aliases) {
         for (const auto & [key, inst] : mapping) {
@@ -1561,19 +1559,6 @@ std::string server_models::spawn(const spawn_options & opts) {
         throw;
     }
     return name;
-}
-
-std::string server_models::get_default_model() {
-    std::lock_guard<std::mutex> lk(mutex);
-    std::string best;
-    uint64_t best_seq = 0;
-    for (const auto & [name, inst] : mapping) {
-        if (inst.meta.is_pinned() && inst.meta.is_running() && inst.meta.spawn_seq >= best_seq) {
-            best     = name;
-            best_seq = inst.meta.spawn_seq;
-        }
-    }
-    return best;
 }
 
 std::shared_ptr<server_log_ring> server_models::get_log_ring(const std::string & name) {
@@ -2296,9 +2281,6 @@ static void res_err(std::unique_ptr<server_http_res> & res, const json & error_d
 }
 
 static bool router_validate_model(std::string & name, server_models & models, bool models_autoload, std::unique_ptr<server_http_res> & res) {
-    if (name.empty()) {
-        name = models.get_default_model();
-    }
     if (name.empty()) {
         res_err(res, format_error_response("model name is missing from the request", ERROR_TYPE_INVALID_REQUEST));
         return false;

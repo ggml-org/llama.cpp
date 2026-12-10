@@ -136,15 +136,14 @@ def test_service_spawn_with_args():
     args = item["status"]["args"]
     assert args[args.index("--ctx-size") + 1] == "256"
 
-    # a request without a model goes to the spawned model
+    # a request without a model is refused, even with one model running
     res = server.make_request("POST", "/v1/chat/completions", data={
         "max_tokens": 8,
         "messages": [{"role": "user", "content": "hello"}],
     })
-    assert res.status_code == 200
-    assert len(res.body["choices"][0]["message"]["content"]) > 0
+    assert res.status_code == 400
 
-    # and the alias routes to it
+    # the alias routes to it
     res = server.make_request("POST", "/v1/chat/completions", data={
         "model": "tiny",
         "max_tokens": 8,
@@ -215,13 +214,6 @@ def test_service_spawned_model_restores_cache_entry_on_unload():
     args = after["status"]["args"]
     assert args[args.index("--ctx-size") + 1] == "1024"  # the router's own -c, not the spawn's
 
-    # a request without a model has nowhere to go now
-    res = server.make_request("POST", "/v1/chat/completions", data={
-        "max_tokens": 8,
-        "messages": [{"role": "user", "content": "hello"}],
-    })
-    assert res.status_code == 400
-
 
 def test_service_spawn_hf_without_tag():
     global server
@@ -287,10 +279,8 @@ def test_service_logs():
     assert res.status_code == 200
     assert "model loaded" in res.body
 
-    # the default model needs no name
     res = server.make_sock_request("GET", "/service/logs")
-    assert res.status_code == 200
-    assert "model loaded" in res.body
+    assert res.status_code == 400
 
 
 def test_service_stop():

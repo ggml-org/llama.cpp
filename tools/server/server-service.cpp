@@ -247,9 +247,10 @@ bool server_service::init(const common_params & params,
         auto res = std::make_unique<server_http_res>();
         std::string name = req.get_param("model");
         if (name.empty()) {
-            name = models.get_default_model();
+            res_err(res, format_error_response("model is missing from the request", ERROR_TYPE_INVALID_REQUEST));
+            return res;
         }
-        auto meta = name.empty() ? std::nullopt : models.get_meta(name);
+        auto meta = models.get_meta(name);
         if (!meta.has_value()) {
             res_err(res, format_error_response("model is not found", ERROR_TYPE_NOT_FOUND));
             return res;
