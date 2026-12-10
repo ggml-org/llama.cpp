@@ -323,7 +323,8 @@ static int serve_through_service(const std::vector<std::string> & args) {
         return 1;
     }
 
-    printf("model %s is now managed by the llama service (router mode) at http://%s:%d\n", name.c_str(), lock->host.c_str(), lock->port);
+    printf("model %s is now managed by the llama service (router mode)\n", name.c_str());
+    printf("listening on http://%s:%d\n", lock->host.c_str(), lock->port);
     printf("for the legacy behavior, use the llama-server command\n");
     printf("press Ctrl+C to unload the model\n");
     fflush(stdout);
