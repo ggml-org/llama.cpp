@@ -1171,7 +1171,7 @@ struct llama_moe_cache::impl {
                 p.host_bytes = g.host_bytes*(l1 - l0)/n_layers;
             }
             g = std::move(parts[0]);
-            groups.insert(groups.begin() + ig + 1, parts.begin() + 1, parts.end());
+            groups.insert(groups.begin() + ig + 1, std::make_move_iterator(parts.begin() + 1), std::make_move_iterator(parts.end()));
             ig += (size_t) (k - 1);
         }
     }
