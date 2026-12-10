@@ -37,6 +37,7 @@
 
 #define N_DV_ROWS_Y8GQA  8
 #define GQA_RATIO_Y8GQA  8
+#if !defined(GGML_CL_ONLY) || GGML_CL_ONLY == 1
 #ifdef ADRENO_GPU
 REQD_SUBGROUP_SIZE_64
 #endif
@@ -129,7 +130,9 @@ kernel void kernel_mul_mat_f16_f32_l4_x8_gqa4_img(
         }
     }
 }
+#endif // GGML_CL_ONLY == 1
 
+#if !defined(GGML_CL_ONLY) || GGML_CL_ONLY == 2
 #ifdef ADRENO_GPU
 REQD_SUBGROUP_SIZE_64
 #endif
@@ -239,12 +242,14 @@ kernel void kernel_mul_mat_f16_f32_l4_y8_gqa_img(
         }
     }
 }
+#endif // GGML_CL_ONLY == 2
 
 #define N_K_ROWS_GQA_R4   16
 #define GQA_RATIO_R4      4
 #define LANES_PER_QH_R4   16    // = 64 / GQA_RATIO_R4
 #define DK_VEC_R4         32    // DK / 4 for DK=128
 
+#if !defined(GGML_CL_ONLY) || GGML_CL_ONLY == 3
 #ifdef ADRENO_GPU
 REQD_SUBGROUP_SIZE_64
 #endif
@@ -336,12 +341,14 @@ kernel void kernel_mul_mat_f16_f32_l4_x8_gqa_r4_img(
         }
     }
 }
+#endif // GGML_CL_ONLY == 3
 
 #define N_K_ROWS_GQA_R2_DK256   16
 #define GQA_RATIO_R2            2
 #define LANES_PER_QH_R2         32    // = 64 / GQA_RATIO_R2
 #define DK_VEC_DK256            64    // DK / 4 for DK=256
 
+#if !defined(GGML_CL_ONLY) || GGML_CL_ONLY == 4
 #ifdef ADRENO_GPU
 REQD_SUBGROUP_SIZE_64
 #endif
@@ -432,3 +439,4 @@ kernel void kernel_mul_mat_f16_f32_l4_x8_gqa_r2_dk256_img(
         }
     }
 }
+#endif // GGML_CL_ONLY == 4

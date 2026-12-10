@@ -13,13 +13,14 @@ void ggml_cl_load_kernels_rms_norm(ggml_backend_opencl_context * backend_ctx) {
 #else
         const std::string kernel_src = read_file("rms_norm.cl");
 #endif
-        cl_program prog =
-            build_program_from_source(backend_ctx, kernel_src.c_str(), compile_opts);
+        cl_program prog = nullptr;
 
-        CL_CHECK((backend_ctx->rms_norm.kernel_rms_norm     = clCreateKernel(prog, "kernel_rms_norm", &err), err));
-        CL_CHECK((backend_ctx->rms_norm.kernel_rms_norm_mul = clCreateKernel(prog, "kernel_rms_norm_mul", &err), err));
-        CL_CHECK((backend_ctx->rms_norm.kernel_rms_norm_mul_add = clCreateKernel(prog, "kernel_rms_norm_mul_add", &err), err));
-        CL_CHECK(clReleaseProgram(prog));
+        CL_CHECK((backend_ctx->rms_norm.kernel_rms_norm     = cl_create_kernel_for(backend_ctx, kernel_src, compile_opts, prog, 1, "kernel_rms_norm", &err), err));
+        CL_CHECK((backend_ctx->rms_norm.kernel_rms_norm_mul = cl_create_kernel_for(backend_ctx, kernel_src, compile_opts, prog, 2, "kernel_rms_norm_mul", &err), err));
+        CL_CHECK((backend_ctx->rms_norm.kernel_rms_norm_mul_add = cl_create_kernel_for(backend_ctx, kernel_src, compile_opts, prog, 3, "kernel_rms_norm_mul_add", &err), err));
+        if (prog) {
+            CL_CHECK(clReleaseProgram(prog));
+        }
         GGML_LOG_CONT(".");
     }
 
