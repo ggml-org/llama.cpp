@@ -1,10 +1,23 @@
 #include "models.h"
 
+#include "llama-context.h"
 #include "llama-impl.h"
 
 #include <cmath>
 #include <cstring>
 #include <numeric>
+
+ggml_tensor * llm_graph_result::add_dfly_output(ggml_tensor * logits, bool need_probs) {
+    auto * ctx = get_ctx();
+    auto * token = ggml_argmax(ctx, logits);
+    t_dfly_tokens = t_dfly_tokens ? ggml_concat(ctx, t_dfly_tokens, token, 0) : token;
+    if (need_probs) {
+        auto * probs = ggml_reshape_2d(ctx, ggml_soft_max(ctx, logits), 1, logits->ne[0]);
+        auto * prob = ggml_get_rows(ctx, probs, token);
+        t_dfly_probs = t_dfly_probs ? ggml_concat(ctx, t_dfly_probs, prob, 0) : prob;
+    }
+    return token;
+}
 
 // Adapted from the MIT-licensed ArifiLabs Hy4 DFly graph (bf66cda8).
 // The external B6 adds latent routed experts and attentive block correction.
@@ -172,6 +185,19 @@ struct dfly_hy4_raw_input : public llm_graph_input_i {
 
 } // namespace
 
+llama_rope_params llama_model_dflash::get_rope_params(const llama_cparams & cparams, int il) const {
+    if (variant != VARIANT_DFLY2) {
+        return llama_model::get_rope_params(cparams, il);
+    }
+    const auto & target = *cparams.ctx_other;
+    auto rp = target.get_model().get_rope_params(target.get_cparams(), target_layer_ids[il]);
+    // Text positions are equal across the target's IMRoPE axes.
+    if (rp.type == LLAMA_ROPE_TYPE_IMROPE) {
+        rp.type = LLAMA_ROPE_TYPE_NEOX;
+    }
+    return rp;
+}
+
 llama_model_dflash::graph_dfly2_hy4::graph_dfly2_hy4(const llama_model_dflash & model, const llm_graph_params & params) :
     llm_graph_context(params) {
 
@@ -186,11 +212,8 @@ llama_model_dflash::graph_dfly2_hy4::graph_dfly2_hy4(const llama_model_dflash & 
     ggml_tensor * tok_embd = get_tok_embd(*this, model);
     ggml_tensor * lm_head  = get_lm_head(*this, model);
 
-    // Match target KV cache k_pe layout: text-only Hy4-Flash stores NORM-adjacent k_pe,
-    // while M-RoPE VL Hy4-Flash reorders k_pe via rope_to_neox before IMROPE.
-    const llama_model * model_tgt = cparams.ctx_other ? llama_get_model(cparams.ctx_other) : nullptr;
-    const bool tgt_mrope = model_tgt != nullptr && model_tgt->hparams.use_mrope();
-    const int  eff_rope_type = tgt_mrope ? GGML_ROPE_TYPE_NEOX : GGML_ROPE_TYPE_NORMAL;
+    const bool tgt_mrope = cparams.ctx_other->get_model().hparams.use_mrope();
+    const int il_corr = n_layer - 1; // correction_context comes from the last target layer
 
     auto raw_inp = std::make_unique<dfly_hy4_raw_input>();
 
@@ -201,19 +224,18 @@ llama_model_dflash::graph_dfly2_hy4::graph_dfly2_hy4(const llama_model_dflash & 
     auto * inp_tokens = build_inp_tokens();
     // The microbatch stores text positions in its first coordinate.
     auto * inp_pos = ggml_view_1d(ctx0, build_inp_pos(), n_tokens, 0);
-    auto rotate = [&](ggml_tensor * x, ggml_tensor * pos) {
+    auto rotate = [&](ggml_tensor * x, ggml_tensor * pos, int il) {
         x = tgt_mrope ? hy_v4_flash_rope_to_neox(ctx0, x) : ggml_cont(ctx0, x);
-        return ggml_rope_ext(ctx0, x, pos, nullptr, n_rot, eff_rope_type,
-                n_ctx_orig, freq_base, freq_scale, ext_factor, attn_factor, beta_fast, beta_slow);
+        return build_rope(x, pos, il);
     };
 
     // Fold the key projection into the non-rotary part of each query.
-    auto build_query = [&](ggml_tensor * q, ggml_tensor * wk, ggml_tensor * pos) {
+    auto build_query = [&](ggml_tensor * q, ggml_tensor * wk, ggml_tensor * pos, int il) {
         const size_t stride = n_embd_head_k_mla * q->nb[0];
         auto * nope = ggml_view_3d(ctx0, q, n_embd_head_qk_nope, n_head, q->ne[1], stride, n_head * stride, 0);
         auto * pe = ggml_view_3d(ctx0, q, n_rot, n_head, q->ne[1], stride, n_head * stride, n_embd_head_qk_nope * q->nb[0]);
         nope = build_lora_mm(wk, ggml_permute(ctx0, nope, 0, 2, 1, 3));
-        pe = ggml_cont(ctx0, ggml_permute(ctx0, rotate(pe, pos), 0, 2, 1, 3));
+        pe = ggml_cont(ctx0, ggml_permute(ctx0, rotate(pe, pos, il), 0, 2, 1, 3));
         return ggml_concat(ctx0, nope, pe, 0);
     };
 
@@ -264,9 +286,9 @@ llama_model_dflash::graph_dfly2_hy4::graph_dfly2_hy4(const llama_model_dflash & 
 
         draft_kv_cmpr = build_norm(draft_kv_cmpr, layer.attn_kv_a_norm, nullptr, LLM_NORM_RMS, il);
 
-        draft_k_pe = rotate(draft_k_pe, inp_pos);
+        draft_k_pe = rotate(draft_k_pe, inp_pos, il);
 
-        auto * Qcur = build_query(q, layer.wk_b, inp_pos);
+        auto * Qcur = build_query(q, layer.wk_b, inp_pos, il);
 
         // Draft K = [draft_kv_cmpr(512) | draft_k_pe(64)] -> [576, w]
         ggml_tensor * draft_k = ggml_concat(ctx0, draft_kv_cmpr,
@@ -320,7 +342,6 @@ llama_model_dflash::graph_dfly2_hy4::graph_dfly2_hy4(const llama_model_dflash & 
     }
 
     // Each corrected slot uses the token selected at the preceding slot.
-    const int64_t n_vocab = (int64_t) model.vocab.n_tokens();
     const bool need_probs = is_reserve || dfly_step->need_probs;
 
     ggml_tensor * e_anchor_norm = build_norm(anchor_emb, model.dfly_hc_enorm, nullptr, LLM_NORM_RMS, -1);
@@ -332,14 +353,12 @@ llama_model_dflash::graph_dfly2_hy4::graph_dfly2_hy4(const llama_model_dflash & 
     auto block_key = [&](ggml_tensor * input, int slot) {
         auto * kv = build_lora_mm(model.dfly_corr_kv, input);
         auto * k = build_norm(ggml_view_1d(ctx0, kv, kv_lora_rank, 0), model.dfly_corr_knorm, nullptr, LLM_NORM_RMS, -1);
-        auto * pe = rotate(ggml_view_1d(ctx0, kv, n_rot, kv_lora_rank * kv->nb[0]), slot_pos(slot));
+        auto * pe = rotate(ggml_view_1d(ctx0, kv, n_rot, kv_lora_rank * kv->nb[0]), slot_pos(slot), il_corr);
         return ggml_concat(ctx0, k, pe, 0);
     };
     auto * h0 = ggml_view_1d(ctx0, h_norm_all, n_embd, 0);
     auto * block_keys = block_key(ggml_concat(ctx0, h0, e_anchor_norm, 0), 0);
     ggml_tensor * prev_tok_t  = nullptr;
-    ggml_tensor * draft_toks  = nullptr;
-    ggml_tensor * draft_probs = nullptr;
 
     for (int32_t j = 1; j <= n_draft; ++j) {
         ggml_tensor * h_j      = ggml_cont(ctx0, ggml_view_2d(ctx0, out_h,      n_embd, 1, out_h->nb[1],      (size_t) j * out_h->nb[1]));
@@ -356,7 +375,7 @@ llama_model_dflash::graph_dfly2_hy4::graph_dfly2_hy4(const llama_model_dflash & 
         ggml_tensor * c_delta = build_lora_mm(model.dfly_hc_down, ggml_mul(ctx0, cg, cu));
         auto * q = build_lora_mm(model.dfly_corr_qb, build_norm(build_lora_mm(model.dfly_corr_qa, c_in),
                     model.dfly_corr_qnorm, nullptr, LLM_NORM_RMS, -1));
-        auto * query = build_query(q, model.dfly_corr_wk, slot_pos(j));
+        auto * query = build_query(q, model.dfly_corr_wk, slot_pos(j), il_corr);
         auto attend = [&](ggml_tensor * keys, ggml_tensor * bias, ggml_tensor * sink) {
             auto * scores = ggml_scale(ctx0, ggml_mul_mat(ctx0, keys, query), kq_scale);
             if (bias) {
@@ -385,26 +404,17 @@ llama_model_dflash::graph_dfly2_hy4::graph_dfly2_hy4(const llama_model_dflash & 
         auto * proj = ggml_reshape_1d(ctx0, build_lora_mm(model.dfly_corr_wv, read), n_head*n_embd_head_v_mla);
         auto * h_corr = ggml_add(ctx0, h_j, ggml_add(ctx0, c_delta, build_lora_mm(model.dfly_corr_out, proj)));
         auto * logits = build_lora_mm(lm_head, h_corr);
-        auto * tok_j = ggml_argmax(ctx0, logits);
-
-        prev_tok_t  = tok_j;
-        draft_toks  = draft_toks  ? ggml_concat(ctx0, draft_toks,  tok_j,  0) : tok_j;
-        if (need_probs) {
-            auto * prob_j = ggml_get_rows(ctx0, ggml_reshape_2d(ctx0, ggml_soft_max(ctx0, logits), 1, n_vocab), tok_j);
-            draft_probs = draft_probs ? ggml_concat(ctx0, draft_probs, prob_j, 0) : prob_j;
-        }
+        prev_tok_t = res->add_dfly_output(logits, need_probs);
     }
 
-    cb(draft_toks, "dfly_draft_toks", -1);
-    ggml_set_output(draft_toks);
-    res->t_dfly_tokens = draft_toks;
-    ggml_build_forward_expand(gf, draft_toks);
+    cb(res->t_dfly_tokens, "dfly_draft_toks", -1);
+    ggml_set_output(res->t_dfly_tokens);
+    ggml_build_forward_expand(gf, res->t_dfly_tokens);
 
-    if (draft_probs) {
-        cb(draft_probs, "dfly_draft_probs", -1);
-        ggml_set_output(draft_probs);
-        res->t_dfly_probs = draft_probs;
-        ggml_build_forward_expand(gf, draft_probs);
+    if (res->t_dfly_probs) {
+        cb(res->t_dfly_probs, "dfly_draft_probs", -1);
+        ggml_set_output(res->t_dfly_probs);
+        ggml_build_forward_expand(gf, res->t_dfly_probs);
     }
 
     res->add_input(std::move(raw_inp));

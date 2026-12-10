@@ -94,6 +94,8 @@ llama-server -m Hy4-flash-220B-A12B-v1.0-Q2_K_L.gguf \
 
 The example uses the [Hy4-flash target GGUF](https://huggingface.co/Serveurperso/Hy4-flash-GGUF) and the [external draft GGUF](https://huggingface.co/mxxm-t/Hy4-flash-DFly2-GGUF). The draft checkpoint is trained specifically for Hy4-flash. See the [AngelSlim model card](https://huggingface.co/AngelSlim/Hy4-flash-DFly2-B6) for the architecture and trained layer pairing.
 
+The [publisher's conversion notes and SHA-256 checksums](https://huggingface.co/mxxm-t/Hy4-flash-DFly2-GGUF/blob/e3fd9bea306c793fcce7ff86068e3609884e92c0/README.md#quantization) identify `Hy4DFly2Model` on the `feat/dfly2-convert` branch of mx-llama.cpp as the converter for AngelSlim revision `0124b559`. The published GGUF includes the Hy4-flash tokenizer.
+
 ### DFlash2 (`draft-dflash2`)
 
 [DFlash2](https://inco.ai/blog/dflash2/) adds a local convolution to the DFlash layers and a _candidate selector_ on the block.

@@ -1075,6 +1075,7 @@ public:
 
     std::vector<ggml_tensor *> t_layer_inp;
     std::map<int32_t, ggml_tensor *> t_dfly_sel;
+    ggml_tensor * add_dfly_output(ggml_tensor * logits, bool need_probs);
     ggml_tensor * t_dfly_tokens = nullptr;
     ggml_tensor * t_dfly_probs  = nullptr;
 

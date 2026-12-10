@@ -3,7 +3,7 @@
 #include "common.h"
 #include "ggml.h"
 #include "ggml-cpp.h"
-#include "llama.h"
+#include "../src/llama-ext.h"
 #include "log.h"
 #include "ngram-cache.h"
 #include "ngram-map.h"
@@ -1959,7 +1959,6 @@ struct common_speculative_impl_draft_dfly2 final : public common_speculative_imp
             }
         }
     }
-
 };
 
 struct common_speculative_impl_draft_mtp : public common_speculative_impl {

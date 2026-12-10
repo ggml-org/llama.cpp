@@ -1636,6 +1636,7 @@ struct llama_model_dflash : public llama_model_base {
     bool load_tensors(llama_model_loader & ml) override;
     void load_arch_hparams(llama_model_loader & ml) override;
     void load_arch_tensors(llama_model_loader & ml) override;
+    llama_rope_params get_rope_params(const llama_cparams & cparams, int il) const override;
     uint32_t graph_nodes_per_tensor() const override;
 
     enum variant_type {

@@ -270,6 +270,11 @@ llama_context::llama_context(
             if (layer >= target->hparams.n_layer() || target->hparams.is_swa(layer) || !target->hparams.is_indexer_full(layer)) {
                 throw std::runtime_error("DFly2 requires sparse indexed target layers");
             }
+            const auto rp = target->get_rope_params(cparams.ctx_other->get_cparams(), layer);
+            if (rp.n_rot != (int32_t) hparams.n_rot() ||
+                    (rp.type != LLAMA_ROPE_TYPE_NORM && rp.type != LLAMA_ROPE_TYPE_IMROPE)) {
+                throw std::runtime_error("DFly2 requires compatible target RoPE dimensions and layout");
+            }
         }
     }
 

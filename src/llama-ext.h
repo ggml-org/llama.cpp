@@ -176,3 +176,18 @@ LLAMA_API uint32_t llama_model_n_tokens_delay(const struct llama_model * model);
 
 // each sequence is paired with an unconditional one at n_seq_max / 2 + seq_id, in a unified KV cache
 LLAMA_API bool llama_model_classifier_free_guidance(const struct llama_model * model);
+
+// Capture sparse target rows for a paired DFly2 draft.
+LLAMA_API void llama_set_dfly_capture_model(llama_context * ctx_tgt, const llama_model * model_dft);
+
+// Draft at most n_draft_max tokens using the paired target. Pass nullptr to use the captured state, or n_embd floats from anchor_pos - 1.
+// draft_out and optional draft_probs_out each have room for n_draft_max entries. Returns the number written.
+LLAMA_API int32_t llama_dfly_draft(
+        llama_context * ctx_dft,
+        llama_seq_id           seq_id,
+        llama_token            anchor_token,
+        llama_pos              anchor_pos,
+        const float          * h_prev,
+        int32_t                n_draft_max,
+        llama_token          * draft_out,
+        float                * draft_probs_out);

@@ -1230,21 +1230,6 @@ extern "C" {
     // The paired context (llama_context_params::ctx_other), e.g. the target context of a draft context; may be nullptr
     LLAMA_API struct llama_context * llama_get_ctx_other(struct llama_context * ctx);
 
-    // Capture sparse target rows for a paired DFly2 draft.
-    LLAMA_API void llama_set_dfly_capture_model(struct llama_context * ctx_tgt, const struct llama_model * model_dft);
-
-    // Draft at most n_draft_max tokens using the paired target. Pass NULL for the captured state, or n_embd floats from anchor_pos - 1.
-    // draft_out and optional draft_probs_out each have room for n_draft_max entries. Returns the number written.
-    LLAMA_API int32_t llama_dfly_draft(
-            struct llama_context * ctx_dft,
-            llama_seq_id           seq_id,
-            llama_token            anchor_token,
-            llama_pos              anchor_pos,
-            const float          * h_prev,
-            int32_t                n_draft_max,
-            llama_token          * draft_out,
-            float                * draft_probs_out);
-
     //
     // backend sampling API [EXPERIMENTAL]
     // note: use only if the llama_context was created with at least one llama_sampler_seq_config
