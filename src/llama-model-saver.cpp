@@ -240,7 +240,13 @@ void llama_model_saver::add_kv_from_model() {
     if (hparams.n_embd_out_impl > 0) {
         add_kv(LLM_KV_EMBEDDING_LENGTH_OUT,          hparams.n_embd_out_impl);
     }
-    add_kv(LLM_KV_BLOCK_COUNT,                       hparams.n_layer_all);
+    // a looped model stores its weights once: block_count counts the physical layers, num_loops says
+    // how many times the stack repeats, and the loader re-expands n_layer_all from the two
+    const uint32_t n_layer_stored = hparams.n_layer_shared > 0 ? hparams.n_layer_shared : hparams.n_layer_all;
+    add_kv(LLM_KV_BLOCK_COUNT,                       n_layer_stored);
+    if (hparams.n_layer_shared > 0) {
+        add_kv(LLM_KV_NUM_LOOPS,                     hparams.n_layer_all / hparams.n_layer_shared);
+    }
     add_kv(LLM_KV_LEADING_DENSE_BLOCK_COUNT,         hparams.n_layer_dense_lead);
     add_kv(LLM_KV_FEED_FORWARD_LENGTH,               hparams.n_ff_arr, true);
     add_kv(LLM_KV_EXPERT_FEED_FORWARD_LENGTH,        hparams.n_ff_exp_arr, true);
