@@ -684,13 +684,16 @@ class ModelsStore implements ModelPropsHost, ModelStatusHost {
 						capabilities: rawCapabilities.filter((value: unknown): value is string =>
 							Boolean(value)
 						),
-						// 0 is the server's way of leaving the trained context unknown; a
-						// model-mode listing reports it as meta.n_ctx_train instead
+						// the trained size rides in meta.n_ctx_train; the router reports
+						// the context a model runs with as context_length, so the meta
+						// value wins and the listing field is the fallback for listings
+						// that only report the trained size there
 						contextLength:
-							item.context_length ||
 							(typeof item.meta?.n_ctx_train === 'number' && item.meta.n_ctx_train > 0
 								? item.meta.n_ctx_train
-								: undefined),
+								: undefined) ||
+							item.context_length ||
+							undefined,
 						description: details?.description,
 						details: details?.details,
 						draftSidecars: this._status.getDraftSidecars(modelId),

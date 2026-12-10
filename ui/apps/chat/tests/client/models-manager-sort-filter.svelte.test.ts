@@ -192,6 +192,70 @@ it('sorts by the meta context of a listing without the router field', async () =
 	expect(names.indexOf('gamma')).toBeLessThan(names.indexOf('beta'));
 });
 
+/** A router listing entry whose context_length is the context the model runs with. */
+function entryWithRouterContext(model: string, nCtx: number, nCtxTrain: number): ApiModelDataEntry {
+	return { ...entry(model, nCtxTrain), context_length: nCtx };
+}
+
+/** Answers the router endpoints with the given listing entries. */
+function mockRouterFetch(entries: ApiModelDataEntry[]) {
+	vi.spyOn(globalThis, 'fetch').mockImplementation(async (input: RequestInfo | URL) => {
+		const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+
+		if (url.includes('/props')) {
+			return new Response(
+				JSON.stringify({
+					default_generation_settings: { n_ctx: 0, params: {} },
+					model_alias: 'llama-server',
+					model_path: 'none',
+					role: 'router'
+				}),
+				{ headers: { 'Content-Type': 'application/json' }, status: 200 }
+			);
+		}
+
+		if (url.includes('/server')) {
+			return new Response(
+				JSON.stringify({ git_branch: 'test', git_commit: 'test', mode: 'router', version: 'test' }),
+				{ headers: { 'Content-Type': 'application/json' }, status: 200 }
+			);
+		}
+
+		if (/\/v1\/models|\/models\b/.test(url)) {
+			return new Response(JSON.stringify({ data: entries, object: 'list' }), {
+				headers: { 'Content-Type': 'application/json' },
+				status: 200
+			});
+		}
+
+		throw new Error(`unexpected fetch in the test: ${url}`);
+	});
+}
+
+it('sorts by the trained context when the listing also reports a running context', async () => {
+	// the running contexts order the rows the opposite way, so the sort only
+	// comes out like this if the mapping prefers the trained size from meta
+	mockRouterFetch([
+		entryWithRouterContext('org/alpha-8b:Q4_K_M', 4096, 8192),
+		entryWithRouterContext('org/beta-8b:Q4_K_M', 2048, 131072),
+		entryWithRouterContext('org/gamma-8b:Q4_K_M', 1024, 32768)
+	]);
+
+	const screen = render(ModelsManagerWrapper);
+
+	// the fetch maps the listing into options, the meta context fills in
+	await modelsStore.fetch(true);
+
+	await expect.element(screen.getByText(/gamma\s+8B/)).toBeVisible();
+
+	await screen.getByTitle('Sort by context, lowest first').click();
+
+	const names = rowNames(screen.container).join(' | ');
+
+	expect(names.indexOf('alpha')).toBeLessThan(names.indexOf('gamma'));
+	expect(names.indexOf('gamma')).toBeLessThan(names.indexOf('beta'));
+});
+
 it('re-sorts when the Hub details arrive after the sort was clicked', async () => {
 	const screen = await renderWithModels();
 
