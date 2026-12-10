@@ -224,7 +224,8 @@ void ggml_cl_load_kernels_flash_attn(ggml_backend_opencl_context * backend_ctx) 
 
 bool use_fa_bin_kernels_prefill(
         const ggml_backend_opencl_context * backend_ctx,
-        const ggml_tensor * q, const ggml_tensor * k, const ggml_tensor * v) {
+        const ggml_tensor * q, const ggml_tensor * k, const ggml_tensor * v
+) {
 #ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     if (backend_ctx->fa.kernel_flash_attn_f32_f16_bin == nullptr) {
         return false;
@@ -346,9 +347,11 @@ static std::string ggml_opencl_fa_kernel_src(ggml_opencl_fa_variant v) {
 #endif
 }
 
-static std::string ggml_opencl_fa_compile_opts(ggml_backend_opencl_context * backend_ctx,
-                                                const ggml_opencl_fa_dim * cfg,
-                                                ggml_opencl_fa_variant variant) {
+static std::string ggml_opencl_fa_compile_opts(
+        ggml_backend_opencl_context * backend_ctx,
+        const ggml_opencl_fa_dim * cfg,
+        ggml_opencl_fa_variant variant
+) {
     std::string opts = backend_ctx->kernel_compile_opts +
         " -D DK=" + std::to_string(cfg->dk) +
         " -D DV=" + std::to_string(cfg->dv) +
@@ -401,10 +404,14 @@ static std::string ggml_opencl_fa_compile_opts(ggml_backend_opencl_context * bac
 
 // only register when the kernel's required dispatch workgroup size is within
 // the limit of the device's maximum workgroup size
-static bool ggml_opencl_fa_kernel_fits_wg(ggml_backend_opencl_context * backend_ctx,
-                                          cl_kernel kernel, size_t required_wg,
-                                          const char * name, int dk, int dv) {
-    if (kernel == NULL) { return false; }
+static bool ggml_opencl_fa_kernel_fits_wg(
+        ggml_backend_opencl_context * backend_ctx,
+        cl_kernel kernel, size_t required_wg,
+        const char * name, int dk, int dv
+) {
+    if (kernel == NULL) {
+        return false;
+    }
     const size_t dev_max = backend_ctx->max_workgroup_size;
     if (dev_max < required_wg) {
         GGML_LOG_INFO("ggml_opencl: %s DK=%d DV=%d requires WG %zu > device max %zu; skipping registration (will fall back)\n",
@@ -433,8 +440,10 @@ static bool ggml_opencl_fa_kernel_fits_wg(ggml_backend_opencl_context * backend_
 // constraint and usually causes performance degradation.
 // (per-work-item, no cache locality) - a strong signal to pick a config
 // with smaller per-thread state (e.g. larger N_SPLIT).
-static void ggml_opencl_log_fa_kernel_spill(ggml_backend_opencl_context * backend_ctx,
-                                            cl_kernel kernel, const char * name, int dk, int dv) {
+static void ggml_opencl_log_fa_kernel_spill(
+        ggml_backend_opencl_context * backend_ctx,
+        cl_kernel kernel, const char * name, int dk, int dv
+) {
     static const bool enabled = []{
         const char * e = std::getenv("GGML_OPENCL_FA_LOG_SPILL");
         return e && e[0] && e[0] != '0';
@@ -459,7 +468,8 @@ static void ggml_opencl_ensure_fa_pre_kernels(ggml_backend_opencl_context * back
     const ggml_opencl_fa_dim * cfg = nullptr;
     for (const auto & d : g_opencl_fa_dims) {
         if (d.dk == dk && d.dv == dv) {
-            cfg = &d; break;
+            cfg = &d;
+            break;
         }
     }
 
@@ -476,7 +486,9 @@ static void ggml_opencl_ensure_fa_pre_kernels(ggml_backend_opencl_context * back
     backend_ctx->fa.bm[{dk, dv}]              = cfg->bm;
     backend_ctx->fa.bn[{dk, dv}]              = cfg->bn;
 
-    if (backend_ctx->fa.kv_pad_f16.count(dk_dv) > 0) { return; }
+    if (backend_ctx->fa.kv_pad_f16.count(dk_dv) > 0) {
+        return;
+    }
 
     GGML_LOG_INFO("ggml_opencl: lazy-compiling flash_attn prepass for DK=%d DV=%d\n", dk, dv);
     cl_int err;
@@ -486,13 +498,27 @@ static void ggml_opencl_ensure_fa_pre_kernels(ggml_backend_opencl_context * back
     cl_program prog_pre_f16 = build_program_from_source_ex(
         backend_ctx->context, backend_ctx->device, src.c_str(), opts,
         /*fatal=*/false, "fa prepass f16", backend_ctx->queue);
-    if (!prog_pre_f16) { return; }
+    if (!prog_pre_f16) {
+        return;
+    }
     cl_kernel k_kv_pad_f16  = clCreateKernel(prog_pre_f16, "flash_attn_kv_pad_f16",   &err);
-    if (err != CL_SUCCESS) { clReleaseProgram(prog_pre_f16); return; }
+    if (err != CL_SUCCESS) {
+        clReleaseProgram(prog_pre_f16);
+        return;
+    }
     cl_kernel k_mask_pad_f16 = clCreateKernel(prog_pre_f16, "flash_attn_mask_pad_f16", &err);
-    if (err != CL_SUCCESS) { clReleaseKernel(k_kv_pad_f16); clReleaseProgram(prog_pre_f16); return; }
+    if (err != CL_SUCCESS) {
+        clReleaseKernel(k_kv_pad_f16);
+        clReleaseProgram(prog_pre_f16);
+        return;
+    }
     cl_kernel k_blk_f16     = clCreateKernel(prog_pre_f16, "flash_attn_blk_f16",      &err);
-    if (err != CL_SUCCESS) { clReleaseKernel(k_kv_pad_f16); clReleaseKernel(k_mask_pad_f16); clReleaseProgram(prog_pre_f16); return; }
+    if (err != CL_SUCCESS) {
+        clReleaseKernel(k_kv_pad_f16);
+        clReleaseKernel(k_mask_pad_f16);
+        clReleaseProgram(prog_pre_f16);
+        return;
+    }
     backend_ctx->fa.kv_pad_f16[{dk, dv}]   = k_kv_pad_f16;
     backend_ctx->fa.mask_pad_f16[{dk, dv}] = k_mask_pad_f16;
     backend_ctx->fa.blk_f16[{dk, dv}]      = k_blk_f16;
@@ -634,20 +660,34 @@ static void ggml_opencl_ensure_fa_f32_f16_mq_decode(ggml_backend_opencl_context 
 
 // DK=512 prefill BM-tile
 static bool ggml_opencl_ensure_fa_f32_f16_prefill_512(ggml_backend_opencl_context * backend_ctx, bool split) {
-    const int dk = 512, dv = 512;
+    const int dk = 512;
+    const int dv = 512;
     const std::pair<int, int> dk_dv = {dk, dv};
     auto & target = split ? backend_ctx->fa.f32_f16_split : backend_ctx->fa.f32_f16;
-    if (target.count(dk_dv) > 0) { return true; }
+    if (target.count(dk_dv) > 0) {
+        return true;
+    }
 
     static bool failed[2] = { false, false };
-    if (failed[split ? 1 : 0]) { return false; }
+    if (failed[split ? 1 : 0]) {
+        return false;
+    }
 
     const ggml_opencl_fa_dim * cfg = nullptr;
     for (const auto & d : g_opencl_fa_dims) {
-        if (d.dk == dk && d.dv == dv) { cfg = &d; break; }
+        if (d.dk == dk && d.dv == dv) {
+            cfg = &d;
+            break;
+        }
     }
-    if (cfg == nullptr) { failed[split ? 1 : 0] = true; return false; }
-    if (split && cfg->n_split <= 1) { failed[1] = true; return false; }
+    if (cfg == nullptr) {
+        failed[split ? 1 : 0] = true;
+        return false;
+    }
+    if (split && cfg->n_split <= 1) {
+        failed[1] = true;
+        return false;
+    }
 
     const ggml_opencl_fa_variant variant = split ? FA_VARIANT_F32_F16_SPLIT : FA_VARIANT_F32_F16;
     std::string opts = ggml_opencl_fa_compile_opts(backend_ctx, cfg, variant) + " -D FA_PREFILL_ONLY";
@@ -656,11 +696,18 @@ static bool ggml_opencl_ensure_fa_f32_f16_prefill_512(ggml_backend_opencl_contex
         ggml_opencl_fa_kernel_src(FA_VARIANT_F32_F16).c_str(), opts,
         /*fatal=*/false, split ? "fa f32_f16 prefill512 split" : "fa f32_f16 prefill512",
         backend_ctx->queue);
-    if (!prog) { failed[split ? 1 : 0] = true; return false; }
+    if (!prog) {
+        failed[split ? 1 : 0] = true;
+        return false;
+    }
 
     cl_int err;
     cl_kernel k = clCreateKernel(prog, "flash_attn_f32_f16", &err);
-    if (err != CL_SUCCESS) { clReleaseProgram(prog); failed[split ? 1 : 0] = true; return false; }
+    if (err != CL_SUCCESS) {
+        clReleaseProgram(prog);
+        failed[split ? 1 : 0] = true;
+        return false;
+    }
     target[dk_dv] = k;
     if (split) {
         backend_ctx->fa.f32_f16_split_wg_size[dk_dv]       = cfg->bm * cfg->n_split;
@@ -701,7 +748,8 @@ static bool ggml_opencl_ensure_fa_variant(ggml_backend_opencl_context * backend_
     const ggml_opencl_fa_dim * cfg = nullptr;
     for (const auto & d : g_opencl_fa_dims) {
         if (d.dk == dk && d.dv == dv) {
-            cfg = &d; break;
+            cfg = &d;
+            break;
         }
     }
     if (cfg == nullptr) {
@@ -793,7 +841,9 @@ static bool ggml_opencl_ensure_fa_variant(ggml_backend_opencl_context * backend_
     }
 
     const std::string src = ggml_opencl_fa_kernel_src(variant);
-    if (src.empty()) { return false; }
+    if (src.empty()) {
+        return false;
+    }
     std::string opts = ggml_opencl_fa_compile_opts(backend_ctx, cfg, variant);
 
     // bypass kernels for DK=512
@@ -837,12 +887,15 @@ static bool ggml_opencl_ensure_fa_variant(ggml_backend_opencl_context * backend_
     cl_program prog = build_program_from_source_ex(
         backend_ctx->context, backend_ctx->device, src.c_str(), opts + opts_cl_c_gqa4,
         /*fatal=*/false, tag, backend_ctx->queue);
-    if (!prog) { return false; }
+    if (!prog) {
+        return false;
+    }
 
     cl_int err;
     switch (variant) {
         case FA_VARIANT_F16: {
-            cl_kernel k, kq1;
+            cl_kernel k;
+            cl_kernel kq1;
             CL_CHECK((k   = clCreateKernel(prog, "flash_attn_f16",    &err), err));
             CL_CHECK((kq1 = clCreateKernel(prog, "flash_attn_f16_q1", &err), err));
             backend_ctx->fa.f16[{dk, dv}]    = k;
@@ -850,7 +903,8 @@ static bool ggml_opencl_ensure_fa_variant(ggml_backend_opencl_context * backend_
             break;
         }
         case FA_VARIANT_F32: {
-            cl_kernel k, kq1;
+            cl_kernel k;
+            cl_kernel kq1;
             CL_CHECK((k   = clCreateKernel(prog, "flash_attn_f32",    &err), err));
             CL_CHECK((kq1 = clCreateKernel(prog, "flash_attn_f32_q1", &err), err));
             backend_ctx->fa.f32[{dk, dv}]    = k;
@@ -1112,7 +1166,8 @@ static bool ggml_opencl_ensure_fa_variant(ggml_backend_opencl_context * backend_
             auto & m_prefill  = is_q8 ? backend_ctx->fa.f32_q8_0          : backend_ctx->fa.f32_q4_0;
             auto & m_q1_split = is_q8 ? backend_ctx->fa.f32_q8_0_q1_split : backend_ctx->fa.f32_q4_0_q1_split;
 
-            cl_kernel k, kq1;
+            cl_kernel k;
+            cl_kernel kq1;
             CL_CHECK((kq1 = clCreateKernel(prog, name_q1.c_str(), &err), err));
             CL_CHECK((k   = clCreateKernel(prog, base.c_str(),    &err), err));
             m_q1[{dk, dv}]      = kq1;
@@ -1296,7 +1351,8 @@ static bool ggml_opencl_ensure_fa_quant_split_override(
     const ggml_opencl_fa_dim * cfg = nullptr;
     for (const auto & d : g_opencl_fa_dims) {
         if (d.dk == dk && d.dv == dv) {
-            cfg = &d; break;
+            cfg = &d;
+            break;
         }
     }
     if (cfg == nullptr) {
@@ -1323,7 +1379,9 @@ static bool ggml_opencl_ensure_fa_quant_split_override(
     cl_program prog = build_program_from_source_ex(
         backend_ctx->context, backend_ctx->device, src.c_str(), opts,
         /*fatal=*/false, tag.c_str(), backend_ctx->queue);
-    if (!prog) { return false; }
+    if (!prog) {
+        return false;
+    }
     cl_int err;
     cl_kernel k;
     if (is_q8_0) {
@@ -1351,7 +1409,8 @@ static void ggml_cl_flash_attn_resolve_src(
         cl_ulong & offset,
         cl_ulong & nb1,
         cl_ulong & nb2,
-        cl_ulong & nb3) {
+        cl_ulong & nb3
+) {
     if (buf != NULL) {
         return;
     }
@@ -1765,40 +1824,63 @@ static ggml_cl_adreno_xmem_attn_schedule ggml_cl_adreno_xmem_attn_select_schedul
         int n_kv,
         int heads_total,
         int q_width,
-        int gqa_ratio) {
+        int gqa_ratio
+) {
     const bool big_h = heads_total >= 8;
     ggml_cl_adreno_xmem_attn_schedule sched;
 
     if (gqa_ratio == 1) {
-        if (n_q >= 512) { sched.qk_lws0 = 512; }
-        else if (n_q >= 256) { sched.qk_lws0 = 128; }
-        else { sched.qk_lws0 = 64; }
+        if (n_q >= 512) {
+            sched.qk_lws0 = 512;
+        } else if (n_q >= 256) {
+            sched.qk_lws0 = 128;
+        } else {
+            sched.qk_lws0 = 64;
+        }
         sched.qk_lws2 = (big_h && n_q >= 512) ? 2 : 1;
     } else {
-        if (q_width >= 2048) { sched.qk_lws0 = 512; }
-        else if (q_width >= 256) { sched.qk_lws0 = 128; }
-        else { sched.qk_lws0 = 64; }
+        if (q_width >= 2048) {
+            sched.qk_lws0 = 512;
+        } else if (q_width >= 256) {
+            sched.qk_lws0 = 128;
+        } else {
+            sched.qk_lws0 = 64;
+        }
         sched.qk_lws2 = MIN(8, (int) backend_ctx->max_workgroup_size / sched.qk_lws0);
     }
 
-    if (n_kv >= 2048) { sched.softmax_reduce_lws0 = 1024; }
-    else if (n_kv >= 512) { sched.softmax_reduce_lws0 = big_h ? 256 : 512; }
-    else { sched.softmax_reduce_lws0 = 256; }
+    if (n_kv >= 2048) {
+        sched.softmax_reduce_lws0 = 1024;
+    } else if (n_kv >= 512) {
+        sched.softmax_reduce_lws0 = big_h ? 256 : 512;
+    } else {
+        sched.softmax_reduce_lws0 = 256;
+    }
 
-    if (n_kv < 256) { sched.softmax_apply_lws0 = 64; }
-    else { sched.softmax_apply_lws0 = big_h ? 128 : 64; }
+    if (n_kv < 256) {
+        sched.softmax_apply_lws0 = 64;
+    } else {
+        sched.softmax_apply_lws0 = big_h ? 128 : 64;
+    }
     sched.softmax_apply_lws2 = n_kv >= 512 ? 8 : 4;
 
-    if (n_q < 256) { sched.pv_lws0 = 64; }
-    else { sched.pv_lws0 = big_h ? 128 : 64; }
+    if (n_q < 256) {
+        sched.pv_lws0 = 64;
+    } else {
+        sched.pv_lws0 = big_h ? 128 : 64;
+    }
     sched.pv_lws2 = big_h ? 8 : (n_q <= 256 ? 8 : 4);
 
     const int max_wg = (int) backend_ctx->max_workgroup_size;
     auto fix = [&](int & l0, int & l2) {
         while (l0 * l2 > max_wg) {
-            if (l2 > 1) { l2 /= 2; }
-            else if (l0 > 32) { l0 /= 2; }
-            else { break; }
+            if (l2 > 1) {
+                l2 /= 2;
+            } else if (l0 > 32) {
+                l0 /= 2;
+            } else {
+                break;
+            }
         }
     };
     fix(sched.qk_lws0, sched.qk_lws2);
@@ -1819,7 +1901,8 @@ static bool ggml_cl_adreno_xmem_attn_prepare(
         int d_head_v,
         int n_head,
         int n_head_kv,
-        int n_batch) {
+        int n_batch
+) {
     auto & s = backend_ctx->adreno_xmem_attn.scratch;
     const int gqa_ratio = n_head / n_head_kv;
     const int q_width = n_q * gqa_ratio;
@@ -1889,7 +1972,8 @@ static bool ggml_cl_adreno_xmem_attn_can_use(
         const ggml_backend_opencl_context * backend_ctx,
         const ggml_tensor * q,
         const ggml_tensor * k,
-        const ggml_tensor * dst) {
+        const ggml_tensor * dst
+) {
     static const char * xmem_sdpa_env = getenv("GGML_OPENCL_XMEM_SDPA");
     if (xmem_sdpa_env == nullptr || xmem_sdpa_env[0] == '0') {
         return false;
@@ -1983,7 +2067,8 @@ static void ggml_cl_adreno_xmem_attn_run(
         ggml_backend_t backend,
         const ggml_tensor * q,
         const ggml_tensor * k,
-        ggml_tensor * dst) {
+        ggml_tensor * dst
+) {
     ggml_backend_opencl_context * backend_ctx = (ggml_backend_opencl_context *) backend->context;
     auto & xstate = backend_ctx->adreno_xmem_attn;
     auto & s = xstate.scratch;
@@ -2420,7 +2505,9 @@ static void ggml_cl_flash_attn_prefill_bin(ggml_backend_t backend, const ggml_te
     cl_mem  mem_tex_matrixMask_1dbuf = NULL;
     cl_mem  mem_matrixMask = NULL;
     cl_mem  mem_matrixMask_padded = NULL;
-    cl_ulong mask_nb1_padded = mask_nb1, mask_nb2_padded = mask_nb2, mask_nb3_padded = mask_nb3;
+    cl_ulong mask_nb1_padded = mask_nb1;
+    cl_ulong mask_nb2_padded = mask_nb2;
+    cl_ulong mask_nb3_padded = mask_nb3;
     if (extra_mask) {
         // allocate mem_matrixMask w/ new padded size
         size_t n_kv_padded = GGML_PAD(n_kv, 4);
@@ -2616,7 +2703,8 @@ static void ggml_cl_flash_attn_prefill_bin(ggml_backend_t backend, const ggml_te
     CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &img_v_wmm));
     CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(int),      &d_head_q));
 
-    size_t global_work_size[3], local_work_size[3];
+    size_t global_work_size[3];
+    size_t local_work_size[3];
 
     const int n_waves_v = d_head_q / 64;
 
@@ -2702,7 +2790,8 @@ static void ggml_cl_fa_decompose_soft_max(ggml_backend_t backend, const ggml_ten
     const cl_ulong nb2 = dst->nb[2];
     const cl_ulong nb3 = dst->nb[3];
 
-    float scale, max_bias;
+    float scale;
+    float max_bias;
     memcpy(&scale,    dst->op_params + 0, sizeof(float));
     memcpy(&max_bias, dst->op_params + 1, sizeof(float));
 
@@ -2952,7 +3041,10 @@ static void ggml_cl_fa_decompose_scratch_tensor(
 ) {
     memset(&t, 0, sizeof(t));
     t.type  = type;
-    t.ne[0] = ne0; t.ne[1] = ne1; t.ne[2] = ne2; t.ne[3] = 1;
+    t.ne[0] = ne0;
+    t.ne[1] = ne1;
+    t.ne[2] = ne2;
+    t.ne[3] = 1;
     t.nb[0] = ggml_type_size(type);
     t.nb[1] = t.nb[0]*ne0;
     t.nb[2] = t.nb[1]*ne1;
@@ -3304,7 +3396,8 @@ static void ggml_cl_flash_attn_decompose_kq_p8(
             CL_CHECK(clSetKernelArg(kernel, a++, sizeof(int), &kv_pitch));
             auto * extra_v = (ggml_tensor_extra_cl *) v->extra;
             const cl_ulong off_v = extra_v->offset + v->view_offs;
-            const cl_ulong v_nb1 = v->nb[1], v_nb2 = v->nb[2];
+            const cl_ulong v_nb1 = v->nb[1];
+            const cl_ulong v_nb2 = v->nb[2];
             CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem), &extra_v->data_device));
             CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_ulong), &off_v));
             CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_ulong), &v_nb1));
@@ -3488,9 +3581,13 @@ static bool ggml_cl_flash_attn_decompose_dispatch(
     const bool kq_p8 = config.kq_p8;
     const bool kqv_direct = config.kqv_direct;
     int64_t n_q_chunk = config.n_q_chunk;
-    const int64_t dk = q->ne[0], n_q = q->ne[1], n_head = q->ne[2];
-    const int64_t n_kv = k->ne[1], n_head_kv = k->ne[2];
-    float scale, max_bias;
+    const int64_t dk = q->ne[0];
+    const int64_t n_q = q->ne[1];
+    const int64_t n_head = q->ne[2];
+    const int64_t n_kv = k->ne[1];
+    const int64_t n_head_kv = k->ne[2];
+    float scale;
+    float max_bias;
     memcpy(&scale, (const float *) dst->op_params + 0, sizeof(float));
     memcpy(&max_bias, (const float *) dst->op_params + 1, sizeof(float));
 
@@ -3841,11 +3938,17 @@ void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, const ggm
     // Intel goes to the basic q1 kernel
     if (backend_ctx->gpu_family == INTEL && n_q == 1) {
         use_q1_vec = use_q1_vec_mq = use_local_tile = false;
-        if (is_mixed && backend_ctx->fa.f32_f16_q1.count(dk_dv))      { kernel = backend_ctx->fa.f32_f16_q1.at(dk_dv); }
-        else if (is_f16 && backend_ctx->fa.f16_q1.count(dk_dv))       { kernel = backend_ctx->fa.f16_q1.at(dk_dv); }
-        else if (is_q8_0 && backend_ctx->fa.f32_q8_0_q1.count(dk_dv)) { kernel = backend_ctx->fa.f32_q8_0_q1.at(dk_dv); }
-        else if (is_q4_0 && backend_ctx->fa.f32_q4_0_q1.count(dk_dv)) { kernel = backend_ctx->fa.f32_q4_0_q1.at(dk_dv); }
-        else if (backend_ctx->fa.f32_q1.count(dk_dv))                 { kernel = backend_ctx->fa.f32_q1.at(dk_dv); }
+        if (is_mixed && backend_ctx->fa.f32_f16_q1.count(dk_dv)) {
+            kernel = backend_ctx->fa.f32_f16_q1.at(dk_dv);
+        } else if (is_f16 && backend_ctx->fa.f16_q1.count(dk_dv)) {
+            kernel = backend_ctx->fa.f16_q1.at(dk_dv);
+        } else if (is_q8_0 && backend_ctx->fa.f32_q8_0_q1.count(dk_dv)) {
+            kernel = backend_ctx->fa.f32_q8_0_q1.at(dk_dv);
+        } else if (is_q4_0 && backend_ctx->fa.f32_q4_0_q1.count(dk_dv)) {
+            kernel = backend_ctx->fa.f32_q4_0_q1.at(dk_dv);
+        } else if (backend_ctx->fa.f32_q1.count(dk_dv)) {
+            kernel = backend_ctx->fa.f32_q1.at(dk_dv);
+        }
     }
     GGML_ASSERT(kernel != NULL);
 
@@ -3949,7 +4052,9 @@ void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, const ggm
         // Cluster-parallel decode default on for Adreno X2E/X1E
         static const int c8_env_state = []{
             const char * e = getenv("GGML_OPENCL_FA_C8");
-            if (e == NULL || e[0] == '\0') { return -1; }
+            if (e == NULL || e[0] == '\0') {
+                return -1;
+            }
             return (e[0] != '0') ? 1 : 0;
         }();
         const bool c8_default_on = backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E ||
@@ -4242,11 +4347,19 @@ void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, const ggm
         int fd_kv_per_split = use_fd_mq ? FD_MQ_KV_PER_SPLIT
                                         : (is_mixed ? FD_KV_PER_SPLIT_F16 : FD_KV_PER_SPLIT);
         int fd_max_splits   = use_fd_mq ? FD_MQ_MAX_SPLITS   : FD_MAX_SPLITS;
-        if (fd_env_kv_per_split > 0) { fd_kv_per_split = fd_env_kv_per_split; }
-        if (fd_env_max_splits   > 0) { fd_max_splits   = fd_env_max_splits; }
+        if (fd_env_kv_per_split > 0) {
+            fd_kv_per_split = fd_env_kv_per_split;
+        }
+        if (fd_env_max_splits > 0) {
+            fd_max_splits = fd_env_max_splits;
+        }
         int n_splits = CEIL_DIV(n_kv, fd_kv_per_split);
-        if (n_splits < FD_MIN_SPLITS) { n_splits = FD_MIN_SPLITS; }
-        if (n_splits > fd_max_splits) { n_splits = fd_max_splits; }
+        if (n_splits < FD_MIN_SPLITS) {
+            n_splits = FD_MIN_SPLITS;
+        }
+        if (n_splits > fd_max_splits) {
+            n_splits = fd_max_splits;
+        }
         if (use_fd_mq_decode) {
             const size_t wg_per_split = (size_t) n_head_kv * n_batch;
             const size_t wg_target = 4 * (size_t) backend_ctx->fa.compute_units;
