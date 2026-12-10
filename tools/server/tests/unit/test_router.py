@@ -500,6 +500,8 @@ def test_router_reload_models():
     (False, None, False),
     (None, "0", False),
     (True, "0", True),
+    (False, "1", False),
+    (None, "1", True),
 ])
 def test_router_models_cache_scan(tmp_path, monkeypatch, scan, env, expected):
     """Cache discovery is optional; explicit sources and offline HF loads still work."""
@@ -546,16 +548,24 @@ def test_router_cache_scan_disabled_incomplete_download(tmp_path):
     global server
     server.llama_cache = str(tmp_path)
     server.models_cache_scan = False
-    (tmp_path / "unfinished-downloads.json").write_text(json.dumps({
-        "downloads": [{"model": "ggml-org-dev/test-model-router-download:F16",
-                       "sidecars": [], "partials": []}]
+    partial = tmp_path / "test.gguf.downloadInProgress"
+    partial.write_bytes(b"partial")
+    record = tmp_path / "unfinished-downloads.json"
+    record.write_text(json.dumps({
+        "downloads": [{"model": MODEL_DOWNLOAD_ID,
+                       "sidecars": [], "partials": [{"kind": "", "path": str(partial)}]}]
     }), encoding="utf-8")
+    original_record = record.read_bytes()
     server.start()
-    res = server.make_request("GET", "/models?reload=1")
-    assert res.status_code == 200
-    assert len(res.body["data"]) == 1
-    assert res.body["data"][0]["status"]["value"] == "incomplete"
-    assert res.body["data"][0]["source"] == "cache"
+    for reload in (False, True):
+        res = server.make_request("GET", "/models" + ("?reload=1" if reload else ""))
+        assert res.status_code == 200
+        assert len(res.body["data"]) == 1
+        assert res.body["data"][0]["id"] == MODEL_DOWNLOAD_ID
+        assert res.body["data"][0]["status"]["value"] == "incomplete"
+        assert res.body["data"][0]["source"] == "cache"
+    assert record.read_bytes() == original_record
+    assert partial.read_bytes() == b"partial"
 
 
 def test_router_dedup_cache_models():
@@ -738,7 +748,13 @@ def test_router_download_without_cache_scan(tmp_path):
     global server
     server.llama_cache = str(tmp_path)
     server.models_cache_scan = False
+    server.offline = False
+    record = tmp_path / "unfinished-downloads.json"
+    record.write_text(json.dumps({
+        "downloads": [{"model": MODEL_DOWNLOAD_ID, "sidecars": [], "partials": []}]
+    }), encoding="utf-8")
     server.start()
+    assert _get_model_status(MODEL_DOWNLOAD_ID) == "incomplete"
 
     events = []
     stop = threading.Event()
@@ -749,15 +765,18 @@ def test_router_download_without_cache_scan(tmp_path):
         res = server.make_request("POST", "/models", data={"model": MODEL_DOWNLOAD_ID})
         assert res.status_code == 200
         assert _wait_for_sse_event(events, "download_finished", MODEL_DOWNLOAD_ID, MODEL_DOWNLOAD_TIMEOUT)
+        assert MODEL_DOWNLOAD_ID not in _get_model_ids(is_reload=False)
         assert MODEL_DOWNLOAD_ID not in _get_model_ids(is_reload=True)
+        assert not json.loads(record.read_text(encoding="utf-8"))["downloads"]
     finally:
         stop.set()
         server.stop()
 
     # Re-enable discovery on the same cache, offline: the download is still available.
     server.models_cache_scan = True
+    server.offline = True
     server.start()
-    assert MODEL_DOWNLOAD_ID in _get_model_ids(is_reload=False)
+    assert _get_model_status(MODEL_DOWNLOAD_ID) == "unloaded"
 
 
 def test_router_delete_model():

@@ -2097,7 +2097,7 @@ By default, the router looks for models in the cache. Use `--no-models-cache-sca
 llama-server --models-preset ./presets.ini --no-models-cache-scan
 ```
 
-This does not change the cache location, Hugging Face model resolution, downloads or the model directory and preset sources. Active and incomplete router downloads remain visible so they can be monitored or resumed; completed downloads remain in the cache but are not automatically registered as inference models. When cache scanning is disabled, presets must explicitly specify their model source rather than relying on merging with an automatically discovered cache entry of the same name.
+This does not change the cache location, Hugging Face model resolution, downloads or the model directory and preset sources. Active and incomplete router downloads remain visible so they can be monitored or resumed; completed downloads remain in the cache but are not automatically registered as inference models. To manage completed cache-only models through the router's model list and whole-model deletion API, re-enable cache scanning. The router reports the effective setting as `models_cache_scan` in `GET /props`. When cache scanning is disabled, presets must explicitly specify their model source rather than relying on merging with an automatically discovered cache entry of the same name.
 
 You can add Hugging Face models to the cache with:
 
