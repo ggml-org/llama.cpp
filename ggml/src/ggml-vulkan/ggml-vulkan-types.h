@@ -197,7 +197,11 @@ static bool is_pow2(uint32_t x) { return x > 1 && (x & (x-1)) == 0; }
 
 #define VK_VENDOR_ID_APPLE 0x106b
 
+#define VK_VENDOR_ID_ARM 0x13b5
+
 #define VK_VENDOR_ID_INTEL 0x8086
+
+#define VK_VENDOR_ID_IMAGINATION 0x1010
 
 #define VK_VENDOR_ID_NVIDIA 0x10de
 
@@ -298,6 +302,7 @@ struct vk_matmul_pipeline_key {
 struct vk_matmul_pipeline_pair {
     vk_pipeline unaligned;
     vk_pipeline aligned;
+    vk_pipeline aligned_k_tail;
     uint32_t align;
     uint32_t narrow_n_max = 0;
 };
@@ -612,6 +617,14 @@ static constexpr std::initializer_list<std::array<int, 3>> hc_post_gate_edges {
     { 1, 0, 0 }, // sigmoid->src[0] == scale
     { 2, 0, 1 }, // scale->src[0]   == sigmoid
     { 3, 2, 2 }, // hc_post->src[2] == scale (post)
+};
+
+// scale_out*sigmoid(x) as the hc_post weights (qwen4exp graph without the 1/hc input scale)
+static constexpr std::initializer_list<ggml_op> hc_post_sigmoid_gate_pattern { GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST };
+
+static constexpr std::initializer_list<std::array<int, 3>> hc_post_sigmoid_gate_edges {
+    { 1, 0, 0 }, // scale->src[0]   == sigmoid
+    { 2, 2, 1 }, // hc_post->src[2] == scale (post)
 };
 
 static constexpr std::initializer_list<std::array<int, 3>> topk_moe_early_softmax_norm_edges {

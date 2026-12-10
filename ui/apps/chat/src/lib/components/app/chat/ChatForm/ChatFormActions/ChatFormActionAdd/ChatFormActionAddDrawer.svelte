@@ -10,35 +10,27 @@
 	import { SHEET_CONTENT_CLASS } from '@ggml-org/llama-ui/constants';
 	import * as Drawer from '@ggml-org/llama-ui/ui/drawer';
 	import { Switch } from '@ggml-org/llama-ui/ui/switch';
+	import { Camera, Folder, MessageSquare, Paperclip, PencilRuler } from '@lucide/svelte';
+	import { ChatFormCurrentWorkingDirectory } from '#lib/components/app/chat/index.ts';
+	import { McpLogo } from '#lib/components/app/misc/index.ts';
+	import SettingsSheetTools, {
+		type SettingsToolsView
+	} from '#lib/components/app/settings/SettingsSheet/SettingsSheetTools.svelte';
 	import {
-		Braces,
-		Camera,
-		File,
-		Folder,
-		Globe,
-		Info,
-		Loader2,
-		MessageSquare,
-		PencilRuler,
-		Server
-	} from '@lucide/svelte';
-	import {
-		ATTACHMENT_FILE_ITEMS,
 		ATTACHMENT_MENU_TEXT,
-		ATTACHMENT_MODALITY_TEXT,
+		BUILT_IN_TOOLS_GROUP_KEY,
+		BUILT_IN_TOOLS_LABEL,
 		ICON_CLASS_DEFAULT,
-		MODALITY_ICONS,
 		SHEET_SHORT_HEIGHT_CLASS
 	} from '#lib/constants/index.ts';
 	import { getChatFormActionsContext } from '#lib/contexts/index.ts';
-	import { AttachmentAction, AttachmentItemEnabledWhen } from '#lib/enums/attachment.enums.ts';
-	import { AddSheetPage, ModelModality, ToolSource } from '#lib/enums/index.ts';
+	import { AddSheetPage, AttachmentAction, SettingsSheetPage } from '#lib/enums/index.ts';
 	import { useAttachmentMenu } from '#lib/hooks/use-attachment-menu.svelte.ts';
 	import { useToolsPanel } from '#lib/hooks/use-tools-panel.svelte.ts';
-	import { agenticMode } from '#lib/stores/agentic-mode.svelte.ts';
 	import { toolsStore } from '#lib/stores/index.ts';
 	import type { ToolGroup } from '#lib/types/index.ts';
-	import type { Component, Snippet } from 'svelte';
+	import { getToolDisplay } from '#lib/utils/index.ts';
+	import type { Snippet } from 'svelte';
 
 	interface Props {
 		class?: string;
@@ -49,21 +41,22 @@
 
 	const chatFormActions = getChatFormActionsContext();
 
-	/** The sheet's pages: the root menu, the tools list, and one tool group's tools. */
+	/**
+	 * The sheet's pages: the root menu, one MCP server group's tools, the tools settings (their
+	 * own pages, a level down each) and the working directory picker.
+	 */
 	type Page =
 		| { id: AddSheetPage.ROOT }
-		| { id: AddSheetPage.TOOLS }
-		| { groupKey: string; id: AddSheetPage.TOOL_GROUP };
+		| { groupKey: string; id: AddSheetPage.TOOL_GROUP }
+		| { id: AddSheetPage.TOOLS; view: SettingsToolsView }
+		| { id: AddSheetPage.WORKING_DIRECTORY };
+
+	// what is typed into the working directory page's search, cleared with each visit
+	let workingDirectoryQuery = $state('');
 
 	let drawerOpen = $state(false);
 	const pages = useSheetPages<Page>({ id: AddSheetPage.ROOT });
 	const page = $derived(pages.page);
-
-	const TOOL_SOURCE_ICONS: Partial<Record<ToolSource, Component>> = {
-		[ToolSource.BROWSER]: Globe,
-		[ToolSource.CUSTOM]: Braces,
-		[ToolSource.SERVER]: Server
-	};
 
 	/** What the camera row's picker takes: a photo. */
 	const CAMERA_ACCEPT = 'image/*';
@@ -86,37 +79,20 @@
 		}
 	);
 
-	const FILE_MODALITY_ICONS: Record<string, { icon: Component; label: string }> = {
-		[AttachmentItemEnabledWhen.HAS_AUDIO_MODALITY]: {
-			icon: MODALITY_ICONS[ModelModality.AUDIO],
-			label: ATTACHMENT_MODALITY_TEXT[AttachmentItemEnabledWhen.HAS_AUDIO_MODALITY]
-		},
-		[AttachmentItemEnabledWhen.HAS_VIDEO_MODALITY]: {
-			icon: MODALITY_ICONS[ModelModality.VIDEO],
-			label: ATTACHMENT_MODALITY_TEXT[AttachmentItemEnabledWhen.HAS_VIDEO_MODALITY]
-		},
-		[AttachmentItemEnabledWhen.HAS_VISION_MODALITY]: {
-			icon: MODALITY_ICONS[ModelModality.VISION],
-			label: ATTACHMENT_MODALITY_TEXT[AttachmentItemEnabledWhen.HAS_VISION_MODALITY]
-		}
-	};
-
-	const supportedModalities = $derived.by(() =>
-		ATTACHMENT_FILE_ITEMS.filter((item) => attachmentMenu.isItemEnabled(item.enabledWhen))
-			.map((item) => FILE_MODALITY_ICONS[item.enabledWhen ?? ''])
-			.filter((modality) => modality !== undefined)
-	);
-
 	// the sheet's own pickers keep it open while the native picker is up; it closes once files arrive
 	const canPickFiles = $derived(!!chatFormActions.onFilesSelect);
 	// the camera only makes sense for a model that can see what it gives
 	const canUseCamera = $derived(chatFormActions.hasVisionModality && canPickFiles);
 
 	const toolsPanel = useToolsPanel();
-	const allGroups = $derived([...toolsPanel.categoryGroups, ...toolsPanel.mcpGroups]);
-	const enabledToolCount = $derived(
-		allGroups.reduce((n, group) => n + toolsPanel.getEnabledToolCount(group), 0)
-	);
+	const computerGroup = $derived(toolsPanel.computerGroup);
+	const computerOn = $derived(!!computerGroup && toolsPanel.isGroupChecked(computerGroup));
+	// every tool the Tools pages list, the built-in ones and the MCP servers' too
+	const toolCounts = $derived(toolsPanel.allToolCounts);
+	const allGroups = $derived([
+		...(computerGroup ? [computerGroup] : []),
+		...toolsPanel.otherGroups
+	]);
 	const currentGroup = $derived(
 		page.id === AddSheetPage.TOOL_GROUP
 			? allGroups.find((group) => group.key === page.groupKey)
@@ -124,10 +100,12 @@
 	);
 
 	const title = $derived.by(() => {
-		if (page.id === AddSheetPage.TOOLS) return ATTACHMENT_MENU_TEXT.TOOLS;
-
 		if (page.id === AddSheetPage.TOOL_GROUP)
 			return currentGroup?.label ?? ATTACHMENT_MENU_TEXT.TOOLS;
+
+		if (page.id === AddSheetPage.WORKING_DIRECTORY) return ATTACHMENT_MENU_TEXT.WORKING_DIRECTORY;
+
+		if (page.id === AddSheetPage.TOOLS) return toolsTitle(page.view);
 
 		return ATTACHMENT_MENU_TEXT.ADD_TO_CHAT;
 	});
@@ -138,9 +116,33 @@
 	}
 
 	function push(next: Page) {
-		if (next.id === AddSheetPage.TOOLS) toolsPanel.handleOpen();
-
+		toolsPanel.handleOpen();
 		pages.push(next);
+	}
+
+	/** The title of a tools settings page: the tool's or the group's name, or Tools. */
+	function toolsTitle(view: SettingsToolsView): string {
+		const groups = toolsStore.toolGroups;
+
+		if (view.id === SettingsSheetPage.TOOL) {
+			const entry = groups.flatMap((group) => group.tools).find((t) => t.key === view.toolKey);
+
+			return entry ? getToolDisplay(entry).label : ATTACHMENT_MENU_TEXT.TOOLS;
+		}
+
+		if (view.id === SettingsSheetPage.TOOL_GROUP) {
+			return view.groupKey === BUILT_IN_TOOLS_GROUP_KEY
+				? BUILT_IN_TOOLS_LABEL
+				: (groups.find((group) => group.key === view.groupKey)?.label ??
+						ATTACHMENT_MENU_TEXT.TOOLS);
+		}
+
+		return ATTACHMENT_MENU_TEXT.TOOLS;
+	}
+
+	function openWorkingDirectory() {
+		workingDirectoryQuery = '';
+		push({ id: AddSheetPage.WORKING_DIRECTORY });
 	}
 
 	function handleAddFiles() {
@@ -195,7 +197,22 @@
 				{#if page.id === AddSheetPage.ROOT}
 					{@render rootPage()}
 				{:else if page.id === AddSheetPage.TOOLS}
-					{@render toolsPage()}
+					<!-- the tools settings, as the settings sheet draws them: each page a level down -->
+					<SettingsSheetTools
+						onOpen={(view) => pages.push({ id: AddSheetPage.TOOLS, view })}
+						view={page.view}
+					/>
+				{:else if page.id === AddSheetPage.WORKING_DIRECTORY}
+					<!-- a pick, a clear or the search's close goes back to the first page -->
+					<ChatFormCurrentWorkingDirectory
+						bind:query={workingDirectoryQuery}
+						directory={chatFormActions.workingDirectoryPath}
+						embedded
+						isOpen
+						onChange={(directory) => chatFormActions.onWorkingDirectoryChange?.(directory)}
+						onClose={pages.pop}
+						showChip={false}
+					/>
 				{:else if currentGroup}
 					{@render groupPage(currentGroup)}
 				{/if}
@@ -212,12 +229,12 @@
 			</InsetListRow>
 		{/if}
 
-		<InsetListRow icon={File} onclick={handleAddFiles}>
+		<InsetListRow icon={Paperclip} onclick={handleAddFiles}>
 			<span class="flex-1">{ATTACHMENT_MENU_TEXT.ADD_FILES}</span>
 
-			{#if supportedModalities.length > 0}
+			{#if attachmentMenu.supportedModalities.length > 0}
 				<span class="flex items-center gap-1 text-muted-foreground">
-					{#each supportedModalities as modality (modality.label)}
+					{#each attachmentMenu.supportedModalities as modality (modality.label)}
 						<modality.icon aria-label={modality.label} class="size-3" />
 					{/each}
 				</span>
@@ -232,111 +249,86 @@
 		>
 			{ATTACHMENT_MENU_TEXT.SYSTEM_MESSAGE}
 		</InsetListRow>
+	</InsetList>
 
-		{#if chatFormActions.onWorkingDirectoryClick}
-			<InsetListRow
-				chevron
-				icon={Folder}
-				onclick={() => {
-					drawerOpen = false;
-					chatFormActions.onWorkingDirectoryClick?.();
-				}}
-			>
+	<!-- the MCP servers, each with its switch -->
+	{#if toolsPanel.otherGroups.length > 0 || toolsPanel.offGroups.length > 0}
+		<InsetList>
+			{#each toolsPanel.otherGroups as group (group.key)}
+				{@render groupRow(group)}
+			{/each}
+
+			<!-- MCP servers set up but switched off: their switch turns them on -->
+			{#each toolsPanel.offGroups as group (group.key)}
+				<InsetListRow as="label" icon={McpLogo}>
+					<span class="min-w-0 flex-1 truncate">{group.label}</span>
+
+					<Switch checked={false} onCheckedChange={() => void group.enable()} size="lg" />
+				</InsetListRow>
+			{/each}
+		</InsetList>
+	{/if}
+
+	<!-- the folder the Computer works in while it is on: a phone has no folder chip under the
+	     composer. The Computer itself is on with `--agent`, and switched off in Tools -->
+	{#if computerOn && chatFormActions.onWorkingDirectoryClick}
+		<InsetList>
+			<InsetListRow chevron icon={Folder} onclick={openWorkingDirectory}>
 				<span class="shrink-0">{ATTACHMENT_MENU_TEXT.WORKING_DIRECTORY}</span>
 
 				<span class="min-w-0 flex-1 truncate text-right text-body-sm text-muted-foreground">
 					{chatFormActions.workingDirectory ?? ATTACHMENT_MENU_TEXT.NONE}
 				</span>
 			</InsetListRow>
-		{/if}
+		</InsetList>
+	{/if}
 
-		<!-- a plain chat has no tools to pick -->
-		{#if agenticMode.enabled}
-			<InsetListRow chevron icon={PencilRuler} onclick={() => push({ id: AddSheetPage.TOOLS })}>
+	<!-- every tool a chat can have, the built-in ones and the MCP servers' too: their settings
+	     open a level down, in this sheet -->
+	{#if toolCounts.total > 0}
+		<InsetList>
+			<InsetListRow
+				chevron
+				icon={PencilRuler}
+				onclick={() => push({ id: AddSheetPage.TOOLS, view: { id: SettingsSheetPage.TOOLS } })}
+			>
 				<span class="flex-1">{ATTACHMENT_MENU_TEXT.TOOLS}</span>
 
-				{#if toolsPanel.totalToolCount > 0}
-					<span class="text-body-sm text-muted-foreground tabular-nums">
-						{enabledToolCount}/{toolsPanel.totalToolCount}
-					</span>
-				{/if}
+				<span class="text-body-sm text-muted-foreground tabular-nums">
+					{toolCounts.enabled}/{toolCounts.total}
+				</span>
 			</InsetListRow>
-		{/if}
-	</InsetList>
-{/snippet}
-
-{#snippet toolsPage()}
-	{#if toolsPanel.totalToolCount === 0}
-		<InsetList class="px-4 py-4 text-body-sm text-muted-foreground">
-			{#if toolsStore.loading}
-				<span class="flex items-center justify-center gap-2">
-					<Loader2 class="{ICON_CLASS_DEFAULT} animate-spin" />
-
-					{ATTACHMENT_MENU_TEXT.LOADING_TOOLS}
-				</span>
-			{:else if toolsStore.error && !toolsStore.isToolsEndpointUnreachable}
-				<span class="text-center">{ATTACHMENT_MENU_TEXT.TOOLS_FAILED}</span>
-			{:else}
-				<span class="flex gap-2">
-					<Info class="mt-0.5 {ICON_CLASS_DEFAULT} shrink-0" />
-
-					<span>{toolsPanel.noToolsInfoMessage ?? ATTACHMENT_MENU_TEXT.NO_TOOLS}</span>
-				</span>
-			{/if}
 		</InsetList>
-	{:else}
-		{#if toolsPanel.categoryGroups.length > 0}
-			<InsetList>
-				{#each toolsPanel.categoryGroups as group (group.key)}
-					{@render groupRow(group)}
-				{/each}
-			</InsetList>
-		{/if}
-
-		{#if toolsPanel.mcpGroups.length > 0}
-			<InsetList title={ATTACHMENT_MENU_TEXT.MCP_SERVERS}>
-				{#each toolsPanel.mcpGroups as group (group.key)}
-					{@render groupRow(group)}
-				{/each}
-			</InsetList>
-		{/if}
 	{/if}
 {/snippet}
 
 {#snippet groupSwitch(group: ToolGroup, label?: string)}
 	<Switch
+		bind:checked={
+			() => toolsPanel.getGroupCheckState(group).checked,
+			() => toolsPanel.toggleGroupByKey(group.key)
+		}
 		aria-label={label}
-		checked={toolsPanel.getGroupCheckState(group).checked}
 		disabled={toolsPanel.isGroupDisabled(group)}
-		onCheckedChange={() => toolsPanel.toggleGroupByKey(group.key)}
 		size="lg"
 	/>
 {/snippet}
 
 {#snippet groupRow(group: ToolGroup)}
-	{@const favicon = toolsPanel.getFavicon(group)}
 	{@const isChecked = toolsPanel.getGroupCheckState(group).checked}
+	{@const favicon = toolsStore.getGroupIcon(group)}
+
+	<!-- an MCP server's own logo, where it has one; the MCP servers icon otherwise -->
+	{#snippet groupLogo()}
+		<img alt="" class="{ICON_CLASS_DEFAULT} shrink-0 rounded-sm" src={favicon} />
+	{/snippet}
 
 	<InsetListSplitRow
 		dimmed={toolsPanel.isGroupDisabled(group)}
+		icon={McpLogo}
+		leading={favicon ? groupLogo : undefined}
 		onclick={() => push({ groupKey: group.key, id: AddSheetPage.TOOL_GROUP })}
 	>
-		{#snippet leading()}
-			{#if favicon}
-				<img
-					alt=""
-					class="{ICON_CLASS_DEFAULT} shrink-0 rounded-sm"
-					onerror={(e) => {
-						(e.currentTarget as HTMLImageElement).style.display = 'none';
-					}}
-					src={favicon}
-				/>
-			{:else}
-				{@const SourceIcon = TOOL_SOURCE_ICONS[group.source] ?? Server}
-				<SourceIcon class="{ICON_CLASS_DEFAULT} shrink-0" />
-			{/if}
-		{/snippet}
-
 		<span class="min-w-0 flex-1 truncate">{group.label}</span>
 
 		<span class="text-body-sm text-muted-foreground tabular-nums">
@@ -356,7 +348,7 @@
 
 {#snippet groupPage(group: ToolGroup)}
 	<InsetList class={toolsPanel.isGroupDisabled(group) ? 'opacity-50' : undefined}>
-		<InsetListRow as="label" icon={PencilRuler}>
+		<InsetListRow as="label">
 			<span class="flex-1">{ATTACHMENT_MENU_TEXT.ALL_TOOLS}</span>
 
 			{@render groupSwitch(group)}
@@ -374,8 +366,7 @@
 				</span>
 
 				<Switch
-					checked={toolsPanel.isToolEnabled(entry)}
-					onCheckedChange={() => toolsPanel.toggleTool(entry)}
+					bind:checked={() => toolsPanel.isToolEnabled(entry), () => toolsPanel.toggleTool(entry)}
 					size="lg"
 				/>
 			</InsetListRow>

@@ -1,6 +1,7 @@
 import { isAbortError } from "./abort.js";
 import type {
   DoneReason,
+  FinishReason,
   Harness,
   HarnessEvent,
   InferenceClient,
@@ -17,6 +18,8 @@ import type {
   ToolResult,
   TurnStats,
 } from "./types.js";
+
+const FINISH_LENGTH: FinishReason = "length";
 
 /** The result of a tool call that did not run because the run was interrupted. */
 export const INTERRUPTED_TOOL_RESULT = "Tool execution was interrupted by a new user message.";
@@ -49,6 +52,10 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+function toError(error: unknown): Error {
+  return error instanceof Error ? error : new Error(errorMessage(error));
+}
+
 /**
  * The default loop: stream a turn, run the tools the model called, give it the results, and repeat until it answers
  * without a tool call. It keeps no state between runs and stores nothing: the app owns the conversation.
@@ -66,7 +73,7 @@ async function* run(
   signal?: AbortSignal,
   options: RunOptions = {},
 ): AsyncGenerator<HarnessEvent> {
-  const { interrupted = () => false, maxTurns = Infinity, onTurnLimit } = options;
+  const { interrupted = () => false, maxTurns = Infinity, onTurnLimit, prepareTurn } = options;
   const history = [...messages];
   const definitions = tools.map((tool) => tool.definition);
   const toolsByName = new Map(tools.map((tool) => [tool.definition.function.name, tool]));
@@ -115,6 +122,16 @@ async function* run(
 
     totals.turns = turn + 1;
 
+    try {
+      const prepared = await prepareTurn?.(history, signal);
+
+      if (prepared) history.splice(0, history.length, ...prepared);
+    } catch (error) {
+      yield signal?.aborted ? done("aborted") : { error: toError(error), timings: runTimings(), type: "error" };
+
+      return;
+    }
+
     if (signal?.aborted) {
       yield done("aborted");
 
@@ -127,6 +144,7 @@ async function* run(
     let reasoning = "";
     let partialCalls: PartialToolCall[] = [];
     let turnTimings: LlmTimings | undefined;
+    let finishReason: FinishReason | undefined;
 
     const stats: TurnStats = { llm: emptyTotals(), toolCalls: [], toolsMs: 0, turn: turn + 1 };
     // the turn's message when the run ends after it: what streamed so far, with the run's timings
@@ -163,6 +181,8 @@ async function* run(
           }
 
           yield { ...event, llm: event.timings && addTimings(totals.llm, event.timings) };
+        } else if (event.type === "finish") {
+          finishReason = event.reason;
         } else {
           yield event;
         }
@@ -204,7 +224,10 @@ async function* run(
       return;
     }
 
-    if (partialCalls.length === 0) {
+    // a response cut off mid tool call carries arguments that never finished, so none of its calls runs
+    const cut = finishReason === FINISH_LENGTH;
+
+    if (partialCalls.length === 0 || cut) {
       totals.perTurn.push(stats);
 
       const timings = runTimings();
@@ -213,7 +236,7 @@ async function* run(
 
       if (timings) yield { timings, type: "turn_end" };
 
-      yield done("complete");
+      yield done(cut ? "length" : "complete");
 
       return;
     }

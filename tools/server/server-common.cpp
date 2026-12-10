@@ -14,7 +14,9 @@
 #include <cpp-httplib/httplib.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
+#include <cstdlib>
 #include <filesystem>
 #include <random>
 #include <sstream>
@@ -194,16 +196,19 @@ std::string gen_tool_call_id() {
     return random_string();
 }
 
-const char * get_media_marker() {
+std::string get_media_marker(bool use_global) {
+    if (!use_global) {
+        return std::string("<__media_") + random_string() + "__>";
+    }
     static const std::string marker = []() {
         // allow user to pin a reproducible marker via env var
         const char * env = getenv("LLAMA_MEDIA_MARKER");
         if (env && env[0] != '\0') {
             return std::string(env);
         }
-        return std::string("<__media_") + random_string() + "__>";
+        return get_media_marker(false);
     }();
-    return marker.c_str();
+    return marker;
 }
 
 //
@@ -1145,15 +1150,13 @@ size_t validate_utf8(const std::string& text) {
     return len;
 }
 
-server_tokens process_mtmd_prompt(
+static void load_mtmd_bitmaps(
         mtmd_context * mctx,
-        const std::string & prompt,
         const std::vector<raw_buffer> & files,
         const mtmd_helper_init_opt & init_opt,
-        bool is_placeholder) {
-    // these will be freed upon going out of scope
-    mtmd::bitmaps bitmaps;
-    std::vector<mtmd_helper::video_ptr> videos;
+        bool is_placeholder,
+        mtmd::bitmaps & bitmaps,
+        std::vector<mtmd_helper::video_ptr> & videos) {
     for (auto & file : files) {
         auto out = mtmd_helper_bitmap_init_from_buf(mctx, file.data(), file.size(), is_placeholder, init_opt);
         if (!out.bitmap) {
@@ -1164,6 +1167,80 @@ server_tokens process_mtmd_prompt(
             videos.emplace_back(out.video_ctx);
         }
     }
+}
+
+server_tokens process_mtmd_chat_prompt(
+        mtmd_context * mctx,
+        const common_chat_session & session,
+        const std::vector<raw_buffer> & files,
+        const mtmd_helper_init_opt & init_opt,
+        bool is_placeholder) {
+    const std::string text = session.prompt().str();
+    const std::string & marker = session.media_marker();
+
+    // the marker is new for each request, so user text cannot contain it
+    // search the full text: jinja ops like replace() or join() can drop COMMON_CHAT_MARK_MEDIA but keep the marker text
+    struct segment {
+        bool        is_media;
+        std::string text;
+    };
+    std::vector<segment> segs;
+    size_t start = 0;
+    if (!marker.empty()) {
+        size_t pos;
+        while ((pos = text.find(marker, start)) != std::string::npos) {
+            if (pos > start) {
+                segs.push_back({ false, text.substr(start, pos - start) });
+            }
+            segs.push_back({ true, "" });
+            start = pos + marker.size();
+        }
+    }
+    if (start < text.size()) {
+        segs.push_back({ false, text.substr(start) });
+    }
+
+    const size_t n_media = std::count_if(segs.begin(), segs.end(), [](const segment & s) { return s.is_media; });
+    if (n_media != files.size()) {
+        throw std::invalid_argument(string_format("number of media markers in the prompt (%zu) does not match number of media files (%zu)", n_media, files.size()));
+    }
+
+    // these will be freed upon going out of scope
+    mtmd::bitmaps bitmaps;
+    std::vector<mtmd_helper::video_ptr> videos;
+    load_mtmd_bitmaps(mctx, files, init_opt, is_placeholder, bitmaps, videos);
+
+    std::vector<mtmd_input_text> texts(segs.size());
+    std::vector<mtmd_input_part> parts(segs.size());
+    std::vector<const mtmd_input_part *> parts_ptr(segs.size());
+    size_t i_bm = 0;
+    for (size_t i = 0; i < segs.size(); i++) {
+        if (segs[i].is_media) {
+            parts[i] = { nullptr, bitmaps.entries[i_bm++].ptr.get() };
+        } else {
+            texts[i] = { segs[i].text.data(), segs[i].text.size(), /* add_special */ true, /* parse_special */ true };
+            parts[i] = { &texts[i], nullptr };
+        }
+        parts_ptr[i] = &parts[i];
+    }
+
+    mtmd::input_chunks chunks(mtmd_input_chunks_init());
+    if (mtmd_tokenize_from_parts(mctx, chunks.ptr.get(), parts_ptr.data(), parts_ptr.size(), /* add_special */ true) != 0) {
+        throw std::runtime_error("Failed to tokenize prompt");
+    }
+    return server_tokens(chunks, true);
+}
+
+server_tokens process_mtmd_prompt(
+        mtmd_context * mctx,
+        const std::string & prompt,
+        const std::vector<raw_buffer> & files,
+        const mtmd_helper_init_opt & init_opt,
+        bool is_placeholder) {
+    // these will be freed upon going out of scope
+    mtmd::bitmaps bitmaps;
+    std::vector<mtmd_helper::video_ptr> videos;
+    load_mtmd_bitmaps(mctx, files, init_opt, is_placeholder, bitmaps, videos);
     // process prompt
     std::vector<server_tokens> inputs;
     // multimodal
@@ -1413,10 +1490,14 @@ void handle_media(
     }
 }
 // load media files from an OAI content array, then replace each media part with a media marker text part
-static void oaicompat_content_load_media(json & content, const server_chat_params & opt, std::vector<raw_buffer> & out_files) {
+static void oaicompat_content_load_media(json & content, const server_chat_params & opt, std::vector<raw_buffer> & out_files, const std::string & marker, bool allow_media_marker_parts = false) {
     for (auto & p : content) {
         std::string type = json_value(p, "type", std::string());
-        if (type == "image_url") {
+        if (type == "media_marker" && allow_media_marker_parts) {
+            // the caller already put the file in out_files
+            p["text"] = marker;
+
+        } else if (type == "image_url") {
             if (!opt.allow_image) {
                 throw std::runtime_error("image input is not supported - hint: if this is unexpected, you may need to provide the mmproj");
             }
@@ -1426,7 +1507,7 @@ static void oaicompat_content_load_media(json & content, const server_chat_param
             handle_media(out_files, url, opt.media_path, opt.media_allow_private_urls);
 
             p["type"] = "media_marker";
-            p["text"] = get_media_marker();
+            p["text"] = marker;
             p.erase("image_url");
 
         } else if (type == "input_audio") {
@@ -1441,7 +1522,7 @@ static void oaicompat_content_load_media(json & content, const server_chat_param
             handle_media(out_files, url, opt.media_path, opt.media_allow_private_urls);
 
             p["type"] = "media_marker";
-            p["text"] = get_media_marker();
+            p["text"] = marker;
             p.erase("input_audio");
 
         } else if (type == "input_video" || type == "video_url") {
@@ -1456,7 +1537,7 @@ static void oaicompat_content_load_media(json & content, const server_chat_param
             handle_media(out_files, url, opt.media_path, opt.media_allow_private_urls);
 
             p["type"] = "media_marker";
-            p["text"] = get_media_marker();
+            p["text"] = marker;
             p.erase("input_video");
             p.erase("video_url");
 
@@ -1472,7 +1553,7 @@ server_tokens tokenize_oai_content_array(const llama_vocab * vocab, mtmd_context
     }
 
     std::vector<raw_buffer> files;
-    oaicompat_content_load_media(content, opt, files);
+    oaicompat_content_load_media(content, opt, files, get_media_marker());
 
     std::string prompt;
     for (const auto & p : content) {
@@ -1492,7 +1573,8 @@ json oaicompat_chat_params_parse(
     json & body, /* openai api json semantics */
     const server_chat_params & opt,
     std::vector<raw_buffer> & out_files,
-    common_chat_session & out_session)
+    common_chat_session & out_session,
+    bool allow_media_marker_parts)
 {
     json llama_params;
 
@@ -1562,6 +1644,8 @@ json oaicompat_chat_params_parse(
     if (!messages.is_array()) {
         throw std::invalid_argument("Expected 'messages' to be an array");
     }
+    // new marker for each request, so the user cannot type it in the message text
+    const std::string media_marker = get_media_marker(false);
     for (auto & msg : messages) {
         std::string role = json_value(msg, "role", std::string());
         if (role != "assistant" && !msg.contains("content")) {
@@ -1584,7 +1668,7 @@ json oaicompat_chat_params_parse(
             throw std::invalid_argument("Expected 'content' to be a string or an array");
         }
 
-        oaicompat_content_load_media(content, opt, out_files);
+        oaicompat_content_load_media(content, opt, out_files, media_marker, allow_media_marker_parts);
     }
 
     auto caps = common_chat_templates_get_caps(opt.tmpls.get());
@@ -1676,6 +1760,7 @@ json oaicompat_chat_params_parse(
     // Apply chat template to the list of messages
     common_chat_session_params session_params;
     session_params.echo = json_value(body, "echo", false);
+    session_params.media_marker = media_marker;
     out_session = common_chat_session(opt.tmpls.get(), vocab, inputs, session_params);
 
     llama_params["prompt"] = out_session.prompt().str();
@@ -2308,7 +2393,7 @@ int server_subproc::read_output(server_subproc_stream stream, char * buf, size_t
 #endif
 }
 
-server_subproc::waiter::waiter() {
+server_fd_waiter::server_fd_waiter() {
 #ifndef _WIN32
     int fds[2];
     GGML_ASSERT(pipe(fds) == 0);
@@ -2320,21 +2405,37 @@ server_subproc::waiter::waiter() {
 #endif
 }
 
-server_subproc::waiter::~waiter() {
+server_fd_waiter::~server_fd_waiter() {
 #ifndef _WIN32
     close((int) wake_fd[0]);
     close((int) wake_fd[1]);
 #endif
 }
 
-void server_subproc::waiter::wake() {
+void server_fd_waiter::wake() {
 #ifndef _WIN32
     char c = 1;
     (void) !write((int) wake_fd[1], &c, 1);
 #endif
 }
 
-void server_subproc::waiter::wait(const std::vector<server_subproc *> & procs, std::vector<bool> & ready, int64_t timeout_ms) {
+void server_signal_notify(server_fd_waiter & waiter, std::atomic<int> & received, int sig) {
+    const int saved_errno = errno; // write() in wake() may change it
+    received.store(sig);
+    waiter.wake();
+    errno = saved_errno;
+}
+
+void server_signal_exit(const char * msg) {
+#ifdef _WIN32
+    fputs(msg, stderr);
+#else
+    (void) !write(STDERR_FILENO, msg, strlen(msg));
+#endif
+    std::_Exit(1);
+}
+
+void server_fd_waiter::wait(const std::vector<server_subproc *> & procs, std::vector<bool> & ready, int64_t timeout_ms) {
     ready.assign(procs.size(), false);
 #ifdef _WIN32
     // no waitable wait exists for anonymous pipes, so poll them in 50 ms steps

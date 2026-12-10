@@ -20,6 +20,11 @@
 #include <filesystem>
 #include <fstream>
 #include <cstdio>
+#include <new>
+
+#if defined(__APPLE__)
+#include <sys/mman.h>
+#endif
 
 #if defined(_WIN32) && !defined(_WIN32_WINNT)
 #define _WIN32_WINNT 0x0A00
@@ -617,8 +622,8 @@ struct common_params {
     ggml_type cache_type_k = GGML_TYPE_F16; // KV cache data type for the K
     ggml_type cache_type_v = GGML_TYPE_F16; // KV cache data type for the V
 
-    size_t moe_cache_size      = 0;    // GPU cache size in bytes for the MoE experts kept in the CPU, split among the GPUs like the layers
-    float  moe_cache_cpu_share = 0.0f; // share of the MoE cache misses computed on the CPU instead of uploaded
+    size_t moe_cache_size      = 0;     // GPU cache size in bytes for the MoE experts kept in the CPU, split among the GPUs like the layers
+    float  moe_cache_cpu_share = 0.0f;  // share of the MoE cache misses computed on the CPU instead of uploaded
 
     common_conversation_mode conversation_mode = COMMON_CONVERSATION_MODE_AUTO;
 
@@ -702,7 +707,6 @@ struct common_params {
 
     // UI configs
     bool ui = true;
-    bool ui_agent = false; // agent mode in Llama Chat, no server tools and no MCP proxy
     bool ui_mcp_proxy = false;
     bool ui_mcp_proxy_allow_private_urls = false; // allow the MCP CORS proxy to reach local or private addresses
     std::string ui_config_json;
@@ -1336,6 +1340,21 @@ struct common_no_init_allocator : std::allocator<T> {
     template <typename U> common_no_init_allocator(const common_no_init_allocator<U> &) {}
 
     template <typename U> void construct(U * p) { ::new ((void *) p) U; }
+
+#if defined(__APPLE__)
+    // libmalloc can keep freed pages in the process footprint, munmap returns them at once
+    T * allocate(size_t n) {
+        void * p = mmap(nullptr, n * sizeof(T), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        if (p == MAP_FAILED) {
+            throw std::bad_alloc();
+        }
+        return (T *) p;
+    }
+
+    void deallocate(T * p, size_t n) {
+        munmap(p, n * sizeof(T));
+    }
+#endif
 };
 
 // sequence state data, filled by llama_state_seq_get_data_ext()

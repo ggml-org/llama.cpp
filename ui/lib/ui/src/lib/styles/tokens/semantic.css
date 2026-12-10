@@ -44,6 +44,9 @@
 	--line-control: var(--neutral-300);
 	--line-focus: var(--neutral-400);
 	--line-danger: var(--fill-danger);
+	/* a line that separates content (under a header, beside a sidebar, between rows and menu items): the edge of
+	   a raised surface, quieter than line-default, so it reads as part of the frame */
+	--line-divider: var(--edge-raised);
 
 	/* status: a fill per meaning (dots, lamps, solid marks), brighter than its text colour, and a soft surface and
 	   line mixed from the fill (in oklab, so the hue holds). The two shares are the only part a theme sets */
@@ -159,6 +162,7 @@
 	--line-field: var(--white-a30);
 	--line-control: var(--white-a12);
 	--line-focus: var(--neutral-500);
+	--line-divider: var(--edge-raised);
 
 	/* the dark status fills, and a larger share of them in the soft surfaces and lines */
 	--fill-success: var(--green-450);
@@ -201,7 +205,7 @@
 @theme inline {
 	/* type roles: text-body, text-label-sm, ... set size and line height. Labels, the title and the heading set
 	   their weight too; body and caption text takes the weight around it, regular unless a parent says otherwise.
-	   Sizes are 10, 12, 14, 16, 18, 24 and 30px; a line height is written as Tailwind writes its own, the line in rem
+	   Sizes are 10, 12, 13, 14, 16, 18, 24 and 30px; a line height is written as Tailwind writes its own, the line in rem
 	   over the size, so text nested in a role keeps the same proportion */
 	--text-body: 1rem;
 	--text-body--line-height: calc(1.5 / 1);
@@ -215,6 +219,9 @@
 	--text-label-sm--font-weight: 500;
 	--text-caption: 0.75rem;
 	--text-caption--line-height: calc(1 / 0.75);
+	/* a caption a touch larger, for a quiet control in a line of its own: a chip under the composer */
+	--text-caption-lg: 0.8125rem;
+	--text-caption-lg--line-height: calc(1 / 0.8125);
 	/* the smallest text: a tag, a compact badge, a count */
 	--text-caption-sm: 0.625rem;
 	--text-caption-sm--line-height: calc(0.875 / 0.625);

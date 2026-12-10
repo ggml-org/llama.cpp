@@ -29,7 +29,7 @@
 	}: Props = $props();
 </script>
 
-<div class={['flex w-5 shrink-0 items-center justify-center', className]}>
+<div class={['flex h-5 w-5 shrink-0 items-center justify-center', className]}>
 	{#if isLoading}
 		<MODEL_LOAD_ICONS.loading
 			class="{ICON_CLASS_DEFAULT} animate-spin text-muted-foreground {showAction && revealOnHover

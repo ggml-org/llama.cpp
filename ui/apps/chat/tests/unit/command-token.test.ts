@@ -1,4 +1,5 @@
 import {
+	cwdArgumentAtCaret,
 	findCommandToken,
 	insertCwdCommand,
 	isCommandDismissed,
@@ -147,5 +148,15 @@ describe('the /cwd command', () => {
 			start: 0
 		});
 		expect(locateCwdCommand('/cwd', 0, '')).toEqual({ end: 4, query: '', start: 0 });
+	});
+
+	it('reads an absolute path at the caret, though it starts like a command', () => {
+		expect(cwdArgumentAtCaret('/cwd /', 0, 6)).toBe('/');
+		expect(cwdArgumentAtCaret('fix /cwd /pr now', 4, 12)).toBe('/pr');
+	});
+
+	it('has no path at the caret when the caret is in the message around it', () => {
+		expect(cwdArgumentAtCaret('fix /cwd docs', 4, 3)).toBeNull();
+		expect(cwdArgumentAtCaret('/cwd docs\nfix it', 0, 16)).toBeNull();
 	});
 });
