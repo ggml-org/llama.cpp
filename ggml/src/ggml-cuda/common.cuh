@@ -826,7 +826,39 @@ static __device__ __forceinline__ void warp_reduce_max(float (&x)[n]) {
                 ".endif"
                 : "+&v"(x[i]), "+&v"(x[i + 1]), "+&v"(x[i + 2]), "+&v"(x[i + 3]) : "n"(width));
         }
-        if constexpr (n % 4 >= 2) {
+        if constexpr (n % 4 == 3) {
+            constexpr int i = n/4*4;
+            asm(
+                "s_nop 4\n\t"
+                "v_max_f32_dpp %0, %0, %0 quad_perm:[1,0,3,2]\n\t"
+                "v_max_f32_dpp %1, %1, %1 quad_perm:[1,0,3,2]\n\t"
+                "v_max_f32_dpp %2, %2, %2 quad_perm:[1,0,3,2]\n\t"
+                "v_max_f32_dpp %0, %0, %0 quad_perm:[2,3,0,1]\n\t"
+                "v_max_f32_dpp %1, %1, %1 quad_perm:[2,3,0,1]\n\t"
+                "v_max_f32_dpp %2, %2, %2 quad_perm:[2,3,0,1]\n\t"
+                ".if %3 == 8\n\t"
+                "v_max_f32_dpp %0, %0, %0 row_half_mirror\n\t"
+                "v_max_f32_dpp %1, %1, %1 row_half_mirror\n\t"
+                "v_max_f32_dpp %2, %2, %2 row_half_mirror\n\t"
+                ".else\n\t"
+                "v_max_f32_dpp %0, %0, %0 row_ror:8\n\t"
+                "v_max_f32_dpp %1, %1, %1 row_ror:8\n\t"
+                "v_max_f32_dpp %2, %2, %2 row_ror:8\n\t"
+                "v_max_f32_dpp %0, %0, %0 row_ror:4\n\t"
+                "v_max_f32_dpp %1, %1, %1 row_ror:4\n\t"
+                "v_max_f32_dpp %2, %2, %2 row_ror:4\n\t"
+                ".endif\n\t"
+                ".if %3 == 64\n\t"
+                "v_max_f32_dpp %0, %0, %0 row_bcast:15 row_mask:0xa\n\t"
+                "v_max_f32_dpp %1, %1, %1 row_bcast:15 row_mask:0xa\n\t"
+                "v_max_f32_dpp %2, %2, %2 row_bcast:15 row_mask:0xa\n\t"
+                "v_max_f32_dpp %0, %0, %0 row_bcast:31 row_mask:0xc\n\t"
+                "v_max_f32_dpp %1, %1, %1 row_bcast:31 row_mask:0xc\n\t"
+                "v_max_f32_dpp %2, %2, %2 row_bcast:31 row_mask:0xc\n\t"
+                "s_nop 1\n\t"
+                ".endif"
+                : "+&v"(x[i]), "+&v"(x[i + 1]), "+&v"(x[i + 2]) : "n"(width));
+        } else if constexpr (n % 4 == 2) {
             constexpr int i = n/4*4;
             asm(
                 "s_nop 4\n\t"
@@ -860,13 +892,13 @@ static __device__ __forceinline__ void warp_reduce_max(float (&x)[n]) {
         }
         if constexpr (width == 32) {
 #pragma unroll
-            for (int i = 0; i < n/2*2; ++i) {
+            for (int i = 0; i < n - (n % 4 == 1); ++i) {
                 x[i] = warp_reduce_max_impl<2, result, 16>(x[i]);
             }
         }
         if constexpr (width == 64) {
 #pragma unroll
-            for (int i = 0; i < n/2*2; ++i) {
+            for (int i = 0; i < n - (n % 4 == 1); ++i) {
                 if constexpr (result == warp_reduce_result::FIRST) {
                     x[i] = ggml_hip_dpp_update<GGML_HIP_DPP_WAVE_ROR_1>(x[i]);
                 } else if constexpr (result == warp_reduce_result::ALL) {
@@ -874,7 +906,7 @@ static __device__ __forceinline__ void warp_reduce_max(float (&x)[n]) {
                 }
             }
         }
-        if constexpr (n % 2 != 0) {
+        if constexpr (n % 4 == 1) {
             x[n - 1] = warp_reduce_max<width, result, stride>(x[n - 1]);
         }
         return;
