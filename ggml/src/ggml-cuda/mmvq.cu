@@ -728,6 +728,35 @@ static constexpr __host__ __device__ int calc_rows_per_block(ggml_type type, int
     return 1;
 }
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 520 && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+struct mmvq_sm52_i16x4 {
+    uint32_t lo, hi;
+};
+
+// Two PRMT instructions sign-extend four signed bytes into two packed s16x2.
+// Use PTX directly: CUDA __byte_perm does not expose sign-replicate selectors.
+static __device__ __forceinline__ mmvq_sm52_i16x4 mmvq_sm52_expand(uint32_t v) {
+    mmvq_sm52_i16x4 r;
+    asm("prmt.b32 %0, %1, 0, 0x9180;" : "=r"(r.lo) : "r"(v));
+    asm("prmt.b32 %0, %1, 0, 0xb3a2;" : "=r"(r.hi) : "r"(v));
+    return r;
+}
+
+static __device__ __forceinline__ int mmvq_sm52_mad2(uint32_t a, uint32_t b, int c) {
+    asm("{ .reg .b16 a0, a1, b0, b1;\n"
+        "mov.b32 {a0, a1}, %1;\n"
+        "mov.b32 {b0, b1}, %2;\n"
+        "mad.wide.s16 %0, a0, b0, %0;\n"
+        "mad.wide.s16 %0, a1, b1, %0;\n}"
+        : "+r"(c) : "r"(a), "r"(b));
+    return c;
+}
+
+static __device__ __forceinline__ int mmvq_sm52_dot4(mmvq_sm52_i16x4 a, mmvq_sm52_i16x4 b, int c) {
+    return mmvq_sm52_mad2(a.hi, b.hi, mmvq_sm52_mad2(a.lo, b.lo, c));
+}
+#endif
+
 template <ggml_type type, int ncols_dst, bool has_fusion, bool small_k = false, bool halve_iters = false>
 __launch_bounds__(calc_nwarps(type, ncols_dst, get_device_table_id(), small_k, halve_iters)*ggml_cuda_get_physical_warp_size(), 1)
 static __global__ void mul_mat_vec_q(
@@ -890,16 +919,60 @@ static __global__ void mul_mat_vec_q(
         }
 #endif
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 520 && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+        if constexpr (type == GGML_TYPE_Q4_0 && ncols_dst >= 1 && ncols_dst <= 8 && !has_fusion && !small_k) {
+            mmvq_sm52_i16x4 pu[ncols_dst][2*vdr];
+            float2 dsy[ncols_dst];
 #pragma unroll
-        for (int j = 0; j < ncols_dst; ++j) {
+            for (int j = 0; j < ncols_dst; ++j) {
+                const block_q8_1 * by = &y[j*stride_col_y + kby];
+#pragma unroll
+                for (int ii = 0; ii < vdr; ++ii) {
+                    pu[j][2*ii + 0] = mmvq_sm52_expand(get_int_b4(by->qs, kqs + ii));
+                    pu[j][2*ii + 1] = mmvq_sm52_expand(get_int_b4(by->qs, kqs + ii + QI4_0));
+                }
+                dsy[j] = __half22float2(by->ds);
+            }
 #pragma unroll
             for (int i = 0; i < rows_per_cuda_block; ++i) {
-                tmp[j][i] += vec_dot_q_cuda(
-                    vx, &y[j*stride_col_y + kby], kbx_offset + i*stride_row_x + kbx, kqs);
-                if constexpr (has_fusion) {
-                    if (use_gate) {
-                        tmp_gate[j][i] += vec_dot_q_cuda(
-                            vgate, &y[j*stride_col_y + kby], kbx_offset + i*stride_row_x + kbx, kqs);
+                const block_q4_0 * bx = (const block_q4_0 *) vx + kbx_offset + i*stride_row_x + kbx;
+                int sumi[ncols_dst] = {0};
+#pragma unroll
+                for (int ii = 0; ii < vdr; ++ii) {
+                    const uint32_t v  = get_int_b2(bx->qs, kqs + ii);
+                    const uint32_t lo = v & 0x0F0F0F0F;
+                    const uint32_t hi = (v >> 4) & 0x0F0F0F0F;
+                    mmvq_sm52_i16x4 wl, wh;
+                    wl.lo = __byte_perm(lo, 0, 0x4140);
+                    wl.hi = __byte_perm(lo, 0, 0x4342);
+                    wh.lo = __byte_perm(hi, 0, 0x4140);
+                    wh.hi = __byte_perm(hi, 0, 0x4342);
+#pragma unroll
+                    for (int j = 0; j < ncols_dst; ++j) {
+                        sumi[j] = mmvq_sm52_dot4(wl, pu[j][2*ii + 0], sumi[j]);
+                        sumi[j] = mmvq_sm52_dot4(wh, pu[j][2*ii + 1], sumi[j]);
+                    }
+                }
+                const float d4 = bx->d;
+#pragma unroll
+                for (int j = 0; j < ncols_dst; ++j) {
+                    tmp[j][i] += d4 * (sumi[j] * dsy[j].x - (8*vdr/QI4_0) * dsy[j].y);
+                }
+            }
+        } else
+#endif
+        {
+#pragma unroll
+            for (int j = 0; j < ncols_dst; ++j) {
+#pragma unroll
+                for (int i = 0; i < rows_per_cuda_block; ++i) {
+                    tmp[j][i] += vec_dot_q_cuda(
+                        vx, &y[j*stride_col_y + kby], kbx_offset + i*stride_row_x + kbx, kqs);
+                    if constexpr (has_fusion) {
+                        if (use_gate) {
+                            tmp_gate[j][i] += vec_dot_q_cuda(
+                                vgate, &y[j*stride_col_y + kby], kbx_offset + i*stride_row_x + kbx, kqs);
+                        }
                     }
                 }
             }
