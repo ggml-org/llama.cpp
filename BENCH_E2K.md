@@ -197,6 +197,24 @@ Q4 tuning matrix (t8, tg64): repack off 3.55 vs on 3.73 (repack does NOT
 hurt here, unlike Qwen3-MoE), flash-attn 3.72 (neutral), q8_0 KV 2.28
 (-39%, avoid), t7 3.25. Default flags stay.
 
+### IQ2_XXS steady state: warm page cache lifts tg 3.77 -> 4.64
+
+Second quiet session (`~/iq2_tune.txt`, `~/iq2_warm.txt`, t8):
+
+| config             | tg64           | pp512 |
+|--------------------|---------------:|------:|
+| baseline warm (r3) | **4.64 +- 0.00** | 14.35 |
+| flash-attn on      | 4.60         | 14.42 |
+| ubatch 512 (pp)    |  -           | 14.50 |
+| tg256 warm         | 4.62         |  -    |
+
+The model is 21.8 GiB against 62 GiB RAM: once all weight pages sit in the
+page cache, tg settles at 4.64 with zero run-to-run variance (the earlier
+3.77 was measured while background jobs still evicted pages). The first
+server start after boot pays the cold-cache cost, later starts run at full
+speed with no tuning. Runtime knobs (flash-attn, ubatch, repack) are within
+noise - default flags stay.
+
 ## Strata engine vs llama.cpp kernels on E16C
 
 Strata's `strata_quant` layer (a ggml-fork of the AVX dot kernels) was ported
