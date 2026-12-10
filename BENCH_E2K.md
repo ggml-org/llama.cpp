@@ -215,6 +215,24 @@ server start after boot pays the cold-cache cost, later starts run at full
 speed with no tuning. Runtime knobs (flash-attn, ubatch, repack) are within
 noise - default flags stay.
 
+### IQ1_S is 41% slower than IQ2_XXS despite being smaller (rejected)
+
+Quiet same-session A/B (`~/iq1_35b.txt`, `~/ab_confirm.txt`, t8, warm cache):
+
+| quant           | size    | tg64  | tg256 | pp512 | quality |
+|-----------------|--------:|------:|------:|------:|--------:|
+| UD-IQ2_XXS      | 21.8 GB | 4.57  | 4.62* | 14.05 | 4/5     |
+| UD-IQ1_S        | 21.3 GB | 2.71  | 2.72  | 14.90 | 4/5     |
+
+\* tg256 from the earlier warm session above.
+
+Cutting 2 bits/weight to IQ1_S does not cut time: decode reads ~1.56 vs
+~2.06 bpw but the generic iq1_s dequant path costs far more ALU per byte on
+e2k, so tg drops 41% with zero quality gain (identical 4/5, same truncated
+long-task failure). The IQ kernel cost curve bottoms out at IQ2_XXS for this
+backend; smaller IQ quants only trade speed for nothing. IQ1_M was not worth
+downloading after this. Rejected; UD-IQ2_XXS stays the default.
+
 ## Strata engine vs llama.cpp kernels on E16C
 
 Strata's `strata_quant` layer (a ggml-fork of the AVX dot kernels) was ported

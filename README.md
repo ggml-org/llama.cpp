@@ -107,6 +107,7 @@ Hardware under test: Elbrus E16C, 8 cores (e2k-v6) @ 2 GHz, 62 GB RAM,
 |-----------------------------|--------|------|-------|
 | Qwen3-30B-A3B Q4_K_S (MoE)  | 16.3G  | 6.90 | 21.26 |
 | Qwen4-35B-A3B UD-IQ2_XXS    | 21.8G  | 4.64 | 14.35 |
+| Qwen4-35B-A3B UD-IQ1_S      | 21.3G  | 2.71 | 14.90 |
 | Qwen4-35B-A3B Q4_K_M        | 30.6G  | 3.23 | 5.13  |
 | Qwen3.8-27B Q4_K_M (dense)  | 15.3G  | 1.12 | 4.07  |
 
@@ -118,7 +119,8 @@ measured quality (4/5 prompts), see BENCH_E2K.md. IQ2_XXS tg is 3.77 cold
 cache is warm (62 GiB RAM holds the whole model), see BENCH_E2K.md. Tested
 and rejected on this backend: PGO, LTO, clang-19, tmpfs/mlock/cpu-strict,
 q8_0 KV as a default, EAGLE3/ngram spec decoding for MoE targets, MTP spec
-decode on qwen4exp, q5_K/q6_K kernel hoist patches, and runtime knobs
+decode on qwen4exp, q5_K/q6_K kernel hoist patches, smaller IQ quants
+(IQ1_S: 41% slower tg than IQ2_XXS at equal quality), and runtime knobs
 (flash-attn, ubatch, repack) on IQ2 - all measured, see
 docs/backend/ELBRUS.md. Recommended:
 
