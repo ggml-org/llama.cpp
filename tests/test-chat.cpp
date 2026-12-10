@@ -2423,7 +2423,7 @@ static void test_lfm2_parser(const std::string & template_path, bool detailed_de
         .run();
 }
 
-// Qwen3-Coder format: a forced tool call may follow one line of text, not more
+// Qwen3-Coder format: a forced tool call may follow one short line of text, not more
 static void test_qwen3_coder_required_tool_grammar() {
     common_peg_tokens specials;
     llama_token       id = FAKE_TEXT_TOKEN + 1;
@@ -2457,6 +2457,9 @@ static void test_qwen3_coder_required_tool_grammar() {
     assert_equals(true,  accepts("models/templates/Qwen3-Coder.jinja", COMMON_CHAT_TOOL_CHOICE_REQUIRED, auto_fmt, "Let me call it.\n" + call));
     assert_equals(false, accepts("models/templates/Qwen3-Coder.jinja", COMMON_CHAT_TOOL_CHOICE_REQUIRED, auto_fmt, "Hello!\nHow can I help?\n" + call));
     assert_equals(false, accepts("models/templates/Qwen3-Coder.jinja", named, auto_fmt, "Hello!\nHow can I help?\n" + call));
+    // the one line is capped, so a model cannot keep writing on it instead
+    assert_equals(true,  accepts("models/templates/Qwen3-Coder.jinja", COMMON_CHAT_TOOL_CHOICE_REQUIRED, auto_fmt, std::string(256, 'a') + "\n" + call));
+    assert_equals(false, accepts("models/templates/Qwen3-Coder.jinja", COMMON_CHAT_TOOL_CHOICE_REQUIRED, auto_fmt, std::string(257, 'a') + "\n" + call));
     // thinking that is not extracted is not limited
     assert_equals(true,  accepts("models/templates/Qwen3.5-4B.jinja", COMMON_CHAT_TOOL_CHOICE_REQUIRED, COMMON_REASONING_FORMAT_NONE, think + "Calling.\n" + call));
     assert_equals(false, accepts("models/templates/Qwen3.5-4B.jinja", COMMON_CHAT_TOOL_CHOICE_REQUIRED, COMMON_REASONING_FORMAT_NONE, think + "Hello!\nHow can I help?\n" + call));

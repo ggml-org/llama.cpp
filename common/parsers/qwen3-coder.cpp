@@ -192,13 +192,14 @@ common_chat_params common_chat_params_init_qwen3_coder(const common_chat_templat
             auto content_end = (p.literal("\n\n") + starts) | (p.literal("\n") + starts) | starts;
 
             if (inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED) {
-                // a forced call may follow one line of text: with more, the end of turn stays masked until the token limit
+                // a forced call may follow one short line of text: with more, the end of turn stays masked and the model
+                // can keep writing until the token limit, also on a single line, so the line is capped
                 // thinking that is not extracted stays allowed, as content
                 auto req_reasoning = reasoning;
                 if (supports_reasoning && !extract_reasoning) {
                     req_reasoning = p.optional(p.content(p.token("<think>") + p.space() + think_body + think_close));
                 }
-                auto preamble = p.content(p.until(p.literal("\n") | starts));
+                auto preamble = p.content(p.chars("[^\\n<]", 0, 256));
                 return generation_prompt + (req_reasoning << preamble << p.repeat(tool_calls, min_calls, 1));
             }
 
