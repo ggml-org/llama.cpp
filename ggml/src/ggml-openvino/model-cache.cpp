@@ -138,6 +138,7 @@ static const char * cache_settings[] = {
     "GGML_OPENVINO_GDN_NATIVE_STATE",
     "GGML_OPENVINO_GDN_DECOMPOSE",
     "GGML_OPENVINO_GDN_DECOMPOSE_CHUNK",
+    "GGML_OPENVINO_DISABLE_PAGED_GDN",
     "GGML_OPENVINO_MANUAL_GQA_ATTN",
     "GGML_OPENVINO_EXACT_ZERO_POINT",
     "GGML_OPENVINO_STATEFUL_EXECUTION",
@@ -362,7 +363,10 @@ uint64_t ggml_openvino_model_fingerprint(const ggml_cgraph * cgraph,
     // Version 12 keeps the Q5_0 layout (was Q4_0_64).
     // Version 13 keeps models converted from an ambiguous one-token graph apart (see can_run_tokens()).
     // Version 14 hashes the effective GGML_OPENVINO_ROPE_SINCOS (in extra_cfg) instead of GGML_OPENVINO_ROPE_F32_ANGLE.
-    h = fnv1a_u64(h, 14);
+    // Version 15 runs plain GDN on GPU as PagedGatedDeltaNet, which updates the cache in place.
+    // Version 16 keeps a KV cache read by several layers (gemma-4 KV sharing) out of the 4-D layout.
+    // Version 17 gathers the addends of a post-norm residual before its Add on GPU (gemma-3 f16 overflow).
+    h = fnv1a_u64(h, 17);
     h = fnv1a(h, graph_signature.data(), graph_signature.size());
     for (const char * name : cache_settings) {
         const char * value = ggml_openvino_getenv_str(name, "");

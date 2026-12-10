@@ -1168,6 +1168,9 @@ void htp_lower_graph(const struct ggml_hexagon_session * sess, const struct ggml
                         expanded = true;
                     }
                 }
+                if (expanded) {
+                    break;
+                }
                 for (const ggml_tensor * inp : tnode->inputs) {
                     const ggml_tensor * inp_root = inp ? htp_tensor_root(inp) : nullptr;
                     if (inp_root && ctx.can_lower(inp_root) && apply_root(inp_root)) {

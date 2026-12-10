@@ -1,6 +1,5 @@
 <script lang="ts">
 	import * as Dialog from '@ggml-org/llama-ui/ui/dialog';
-	import { McpLogo } from '#lib/components/app/misc/index.ts';
 	import { SettingsChatMcpServersTab } from '#lib/components/app/settings/index.ts';
 	import { deviceStore } from '#lib/stores/index.ts';
 
@@ -18,21 +17,19 @@
 </script>
 
 <Dialog.Root onOpenChange={handleOpenChange} {open}>
+	<!-- as wide as the settings with their menu, two server cards to a row -->
 	<Dialog.Content
-		class="md:h-[calc(100vh-4rem)]! md:max-h-240! md:w-[calc(100vw-4rem)]! md:max-w-360! flex flex-col p-4"
+		class="md:h-[calc(100vh-4rem)]! md:max-h-240! md:w-[calc(100vw-4rem)]! md:max-w-236!"
 		onOpenAutoFocus={(event) => deviceStore.isMobile && event.preventDefault()}
+		variant="panel"
 	>
-		<Dialog.Header>
-			<Dialog.Title class="flex items-center gap-2">
-				<McpLogo class="size-5" />
-
-				<span>MCP Servers</span>
-			</Dialog.Title>
+		<Dialog.Header variant="bar">
+			<Dialog.Title>MCP Servers</Dialog.Title>
 		</Dialog.Header>
 
 		<!-- the pages extensions contribute, the MCP servers among them -->
-		<div class="mt-4 min-h-0 flex-1">
+		<Dialog.Body>
 			<SettingsChatMcpServersTab />
-		</div>
+		</Dialog.Body>
 	</Dialog.Content>
 </Dialog.Root>

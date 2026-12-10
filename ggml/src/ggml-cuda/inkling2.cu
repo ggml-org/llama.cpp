@@ -480,3 +480,70 @@ void ggml_cuda_op_loop_ctrl(ggml_backend_cuda_context & ctx, const ggml_tensor *
                 (int64_t) (w_gain->nb[1]/sizeof(float)), (int64_t) (w_forget->nb[1]/sizeof(float)), (int64_t) (dst->nb[1]/sizeof(float)));
     }
 }
+
+// one thread per bias row j, keeping its K <= GGML_CUDA_REL_BIAS_MAX_K weights in registers; a block takes the columns in tiles of REL_BIAS_COLS
+// the dot product is full FP32 in k order, while the unfused MUL_MAT may use TF32 in cuBLAS, so the result is not bit-identical
+static constexpr int REL_BIAS_COLS = 8;
+
+static __global__ void rel_bias_f32(const float * w, const float * r, const float * s, float * dst,
+        const int K, const int nrows_w, const int nrows, const int64_t ncols) {
+    __shared__ float r_tile[REL_BIAS_COLS][GGML_CUDA_REL_BIAS_MAX_K];
+    __shared__ float s_tile[REL_BIAS_COLS];
+
+    ggml_cuda_pdl_lc();
+    const int j = blockIdx.x*blockDim.x + threadIdx.x;
+
+    ggml_cuda_pdl_sync();
+    float wj[GGML_CUDA_REL_BIAS_MAX_K];
+#pragma unroll
+    for (int k = 0; k < GGML_CUDA_REL_BIAS_MAX_K; ++k) {
+        wj[k] = k < K && j < nrows_w ? w[(int64_t) j*K + k] : 0.0f;
+    }
+
+    for (int64_t c0 = (int64_t) blockIdx.y*REL_BIAS_COLS; c0 < ncols; c0 += (int64_t) gridDim.y*REL_BIAS_COLS) {
+        const int nc = (int) min((int64_t) REL_BIAS_COLS, ncols - c0);
+
+        __syncthreads();
+        for (int t = threadIdx.x; t < nc*K; t += blockDim.x) {
+            r_tile[t/K][t%K] = r[c0*K + t];
+        }
+        for (int t = threadIdx.x; t < nc; t += blockDim.x) {
+            s_tile[t] = s[c0 + t];
+        }
+        __syncthreads();
+
+        if (j >= nrows) {
+            continue;
+        }
+        for (int c = 0; c < nc; ++c) {
+            float acc = 0.0f;
+#pragma unroll
+            for (int k = 0; k < GGML_CUDA_REL_BIAS_MAX_K; ++k) {
+                if (k < K) {
+                    acc += wj[k]*r_tile[c][k];
+                }
+            }
+            dst[(c0 + c)*nrows + j] = acc - s_tile[c];
+        }
+    }
+}
+
+void ggml_cuda_op_rel_bias(ggml_backend_cuda_context & ctx, const ggml_tensor * w, const ggml_tensor * r, const ggml_tensor * s,
+        ggml_tensor * dst) {
+    GGML_ASSERT(w->type == GGML_TYPE_F32 && r->type == GGML_TYPE_F32 && s->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_is_contiguous(w) && ggml_is_contiguous(r) && ggml_is_contiguous(s) && ggml_is_contiguous(dst));
+
+    const int     K     = (int) w->ne[0];
+    const int     nrows = (int) dst->ne[0];
+    const int64_t ncols = ggml_nrows(dst);
+    GGML_ASSERT(K <= GGML_CUDA_REL_BIAS_MAX_K && r->ne[0] == K && w->ne[1] <= nrows && ggml_nelements(s) == ncols);
+
+    const int  block_size = 64;
+    // grid.y at most the SM count, so with more column tiles than SMs a block reuses the weights in its registers across tiles
+    const int  nsm        = ggml_cuda_info().devices[ctx.device].nsm;
+    const dim3 grid((nrows + block_size - 1)/block_size, (unsigned) std::min<int64_t>((ncols + REL_BIAS_COLS - 1)/REL_BIAS_COLS, nsm), 1);
+
+    const ggml_cuda_kernel_launch_params params(grid, dim3(block_size, 1, 1), 0, ctx.stream());
+    ggml_cuda_kernel_launch(rel_bias_f32, params,
+            (const float *) w->data, (const float *) r->data, (const float *) s->data, (float *) dst->data, K, (int) w->ne[1], nrows, ncols);
+}

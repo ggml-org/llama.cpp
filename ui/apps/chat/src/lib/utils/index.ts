@@ -120,6 +120,7 @@ export {
 	getFileTypeCategory,
 	getFileTypeCategoryByExtension,
 	getFileTypeByExtension,
+	getAttachableMimeTypeByExtension,
 	isFileTypeSupported
 } from './file-type';
 
@@ -147,7 +148,7 @@ export { shouldTypeToFocus } from './type-to-focus';
 export { maskInlineLaTeX, preprocessLaTeX } from './latex-protection';
 
 // Modality file validation utilities
-export { filterFilesByModalities } from './modality-file-validation';
+export { filterFilesByModalities, isFileTypeSupportedByModel } from './modality-file-validation';
 
 // Model name utilities
 export {
@@ -253,6 +254,7 @@ export { runFolderSearch, runGlobSearch, runGlobSearchWithChildren } from './glo
 // Mention-token detection (for the `@`-triggered file/folder mention picker)
 export {
 	findMentionToken,
+	isMentionDismissed,
 	takeMentionDismissSnapshot,
 	type MentionDismissSnapshot
 } from './mention-token';
@@ -260,6 +262,7 @@ export {
 // Slash-command token detection (for the `/`-triggered command picker)
 export {
 	type CommandToken,
+	cwdArgumentAtCaret,
 	findCommandToken,
 	insertCwdCommand,
 	isCommandDismissed,

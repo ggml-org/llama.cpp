@@ -299,7 +299,7 @@ export function settingsAdvancedSections(serverOffersTools: boolean): SettingsAd
 	return sections.filter((section) => section.groups.length > 0);
 }
 
-/** General's groups, in the order it shows them: the look, the features, the system message, the advanced switch. */
+/** General's groups in the settings search, in the order General lists their settings. */
 export const SETTINGS_GENERAL_GROUP_TITLES = {
 	ADVANCED: 'Advanced',
 	DISPLAY: SETTINGS_SECTION_TITLES.DISPLAY,
