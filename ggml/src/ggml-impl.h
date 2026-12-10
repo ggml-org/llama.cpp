@@ -858,7 +858,7 @@ static inline bool ggml_can_fuse_subgraph(const struct ggml_cgraph * cgraph,
 
 struct ggml_gallocr;
 
-// true if another allocator uses the compute buffers of galloc, see ggml_gallocr_set_buf_pool
+// true if another allocator uses the compute buffers of galloc, see ggml_gallocr_new_child
 bool ggml_gallocr_buf_pool_shared(struct ggml_gallocr * galloc);
 
 #ifdef __cplusplus

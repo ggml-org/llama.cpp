@@ -26,10 +26,6 @@ struct ggml_gallocr_deleter { void operator()(ggml_gallocr_t galloc) { ggml_gall
 
 typedef std::unique_ptr<ggml_gallocr, ggml_gallocr_deleter> ggml_gallocr_ptr;
 
-struct ggml_gallocr_buf_pool_deleter { void operator()(ggml_gallocr_buf_pool_t pool) { ggml_gallocr_buf_pool_free(pool); } };
-
-typedef std::unique_ptr<ggml_gallocr_buf_pool, ggml_gallocr_buf_pool_deleter> ggml_gallocr_buf_pool_ptr;
-
 // ggml-backend
 
 struct ggml_backend_deleter        { void operator()(ggml_backend_t backend)       { ggml_backend_free(backend); } };

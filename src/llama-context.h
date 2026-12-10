@@ -316,12 +316,12 @@ private:
     // create a new backend scheduler with the given parameters, unless the current one can be reused
     void sched_new(const sched_params & params);
 
-    // allocate the graphs in the compute buffers of ctx_partner when both contexts use the same backends
-    void sched_share_with_partner();
+    // ctx_partner if the scheduler can allocate its graphs in the compute buffers of the partner, see ggml_backend_sched_new_child
+    llama_context * sched_shared_parent() const;
 
-    // order the contexts that use the same compute buffers: each one records its last compute, the others wait on it
-    void sched_buf_pool_record();
-    void sched_buf_pool_wait_others();
+    // order the contexts that share the compute buffers: each one records its last compute, the others wait on it
+    void sched_shared_record();
+    void sched_shared_wait_others();
 
     // ggml_backend_sched copy callback, copies only the experts used by MUL_MAT_ID and updates the MoE cache
     static bool sched_copy_experts(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph, void * user_data);
@@ -419,11 +419,8 @@ private:
     // the context passed as llama_context_params::ctx_other, e.g. the target of a draft context, it must outlive this context
     llama_context * ctx_partner = nullptr;
 
-    // the compute buffers of the schedulers of this context, created when a draft context shares them
-    ggml_gallocr_buf_pool_ptr sched_buf_pool;
-
     // the contexts that allocate their graphs in the same compute buffers as this one
-    std::vector<llama_context *> sched_buf_pool_others;
+    std::vector<llama_context *> sched_shared_ctxs;
 
     // recorded on each backend at the end of a decode or an encode while the compute buffers are shared,
     // nullptr for a backend without events

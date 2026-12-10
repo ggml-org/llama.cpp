@@ -489,10 +489,9 @@ struct node_alloc {
     struct tensor_alloc src[GGML_MAX_SRC];
 };
 
+// the compute buffers of an allocator and of its children, see ggml_gallocr_new_child
 struct ggml_gallocr_buf_pool {
-    int n_refs;  // the owners of the pool: its creator and the allocators that use it
-    int n_users; // the allocators that use it
-    ggml_backend_buffer_type_t * bufts; // [n_buffers]
+    int n_users; // the allocators that use the buffers
     struct vbuffer ** buffers; // [n_buffers]
     int n_buffers;
     uint64_t gen; // incremented when an allocator reallocates a buffer, or resets a buffer whose reset frees tensor state
@@ -516,26 +515,21 @@ struct ggml_gallocr {
     int n_leafs;
 };
 
-ggml_gallocr_buf_pool_t ggml_gallocr_buf_pool_new(ggml_backend_buffer_type_t * bufts, int n_bufs) {
-    ggml_gallocr_buf_pool_t pool = (ggml_gallocr_buf_pool_t)calloc(1, sizeof(struct ggml_gallocr_buf_pool));
+static struct ggml_gallocr_buf_pool * ggml_gallocr_buf_pool_new(int n_bufs) {
+    struct ggml_gallocr_buf_pool * pool = (struct ggml_gallocr_buf_pool *)calloc(1, sizeof(struct ggml_gallocr_buf_pool));
     GGML_ASSERT(pool != NULL);
 
-    pool->bufts = calloc(n_bufs, sizeof(ggml_backend_buffer_type_t));
-    GGML_ASSERT(pool->bufts != NULL);
     pool->buffers = calloc(n_bufs, sizeof(struct vbuffer *));
     GGML_ASSERT(pool->buffers != NULL);
 
-    for (int i = 0; i < n_bufs; i++) {
-        pool->bufts[i] = bufts[i];
-    }
     pool->n_buffers = n_bufs;
-    pool->n_refs    = 1;
+    pool->n_users   = 1;
 
     return pool;
 }
 
-void ggml_gallocr_buf_pool_free(ggml_gallocr_buf_pool_t pool) {
-    if (pool == NULL || --pool->n_refs > 0) {
+static void ggml_gallocr_buf_pool_release(struct ggml_gallocr_buf_pool * pool) {
+    if (--pool->n_users > 0) {
         return;
     }
     for (int i = 0; i < pool->n_buffers; i++) {
@@ -551,7 +545,6 @@ void ggml_gallocr_buf_pool_free(ggml_gallocr_buf_pool_t pool) {
             ggml_vbuffer_free(pool->buffers[i]);
         }
     }
-    free(pool->bufts);
     free(pool->buffers);
     free(pool);
 }
@@ -563,8 +556,7 @@ ggml_gallocr_t ggml_gallocr_new_n(ggml_backend_buffer_type_t * bufts, int n_bufs
     galloc->bufts = calloc(n_bufs, sizeof(ggml_backend_buffer_type_t));
     GGML_ASSERT(galloc->bufts != NULL);
 
-    galloc->pool = ggml_gallocr_buf_pool_new(bufts, n_bufs);
-    galloc->pool->n_users = 1;
+    galloc->pool = ggml_gallocr_buf_pool_new(n_bufs);
     galloc->buffers = galloc->pool->buffers;
     galloc->alloc_gen = UINT64_MAX;
 
@@ -597,28 +589,16 @@ ggml_gallocr_t ggml_gallocr_new(ggml_backend_buffer_type_t buft) {
     return ggml_gallocr_new_n(&buft, 1);
 }
 
-void ggml_gallocr_set_buf_pool(ggml_gallocr_t galloc, ggml_gallocr_buf_pool_t pool) {
-    GGML_ASSERT(galloc->n_buffers == pool->n_buffers);
-    for (int i = 0; i < galloc->n_buffers; i++) {
-        GGML_ASSERT(galloc->bufts[i] == pool->bufts[i]);
-    }
+ggml_gallocr_t ggml_gallocr_new_child(ggml_gallocr_t parent) {
+    ggml_gallocr_t galloc = ggml_gallocr_new_n(parent->bufts, parent->n_buffers);
 
-    if (galloc->pool == pool) {
-        return;
-    }
+    ggml_gallocr_buf_pool_release(galloc->pool);
 
-    galloc->pool->n_users--;
-    ggml_gallocr_buf_pool_free(galloc->pool);
-
-    galloc->pool = pool;
-    galloc->pool->n_refs++;
+    galloc->pool = parent->pool;
     galloc->pool->n_users++;
     galloc->buffers = galloc->pool->buffers;
 
-    // the previous assignments refer to the old buffers, plan the next graph again
-    galloc->n_nodes   = 0;
-    galloc->n_leafs   = 0;
-    galloc->alloc_gen = UINT64_MAX;
+    return galloc;
 }
 
 bool ggml_gallocr_buf_pool_shared(ggml_gallocr_t galloc) {
@@ -635,8 +615,7 @@ void ggml_gallocr_free(ggml_gallocr_t galloc) {
     }
 
     if (galloc->pool != NULL) {
-        galloc->pool->n_users--;
-        ggml_gallocr_buf_pool_free(galloc->pool);
+        ggml_gallocr_buf_pool_release(galloc->pool);
     }
 
     for (int i = 0; i < galloc->n_buffers; i++) {

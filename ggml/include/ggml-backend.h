@@ -362,9 +362,10 @@ extern "C" {
     GGML_API void                 ggml_backend_sched_reserve_size(ggml_backend_sched_t sched, struct ggml_cgraph * measure_graph, size_t * sizes);
     GGML_API bool                 ggml_backend_sched_reserve(ggml_backend_sched_t sched, struct ggml_cgraph * measure_graph); // returns success
 
-    // Allocate the graphs of sched in pool instead of its own compute buffers, the buffer types must match, see ggml_gallocr_buf_pool_new
-    // The schedulers that use the same buffers must not compute at the same time: the caller synchronizes one before the other uses the buffers
-    GGML_API void                 ggml_backend_sched_set_buf_pool(ggml_backend_sched_t sched, ggml_gallocr_buf_pool_t pool);
+    // Create a scheduler that allocates its graphs in the compute buffers of parent, the backends must use the same devices and buffer types
+    // The buffers grow to fit the graphs of the parent and of all its children, see ggml_gallocr_new_child
+    // Schedulers that share buffers must not compute at the same time: the caller synchronizes one before the other uses the buffers
+    GGML_API ggml_backend_sched_t ggml_backend_sched_new_child(ggml_backend_sched_t parent, ggml_backend_t * backends, ggml_backend_buffer_type_t * bufts, int n_backends, size_t graph_size, bool parallel, bool op_offload);
 
     // Returns false if not allocated yet, or if a scheduler that uses the same buffers reallocated them since: build and allocate the graph again
     GGML_API bool                 ggml_backend_sched_can_reuse(ggml_backend_sched_t sched);

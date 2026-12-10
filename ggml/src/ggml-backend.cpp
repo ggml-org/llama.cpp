@@ -2669,13 +2669,27 @@ bool ggml_backend_sched_reserve(ggml_backend_sched_t sched, struct ggml_cgraph *
     return true;
 }
 
-void ggml_backend_sched_set_buf_pool(ggml_backend_sched_t sched, ggml_gallocr_buf_pool_t pool) {
-    GGML_ASSERT(sched && pool);
+ggml_backend_sched_t ggml_backend_sched_new_child(
+        ggml_backend_sched_t parent,
+        ggml_backend_t * backends,
+        ggml_backend_buffer_type_t * bufts,
+        int n_backends,
+        size_t graph_size,
+        bool parallel,
+        bool op_offload) {
+    GGML_ASSERT(parent && n_backends == parent->n_backends);
 
-    ggml_backend_sched_synchronize(sched);
-    ggml_gallocr_set_buf_pool(sched->galloc, pool);
+    ggml_backend_sched_t sched = ggml_backend_sched_new(backends, bufts, n_backends, graph_size, parallel, op_offload);
 
-    sched->is_alloc = false;
+    for (int i = 0; i < n_backends; i++) {
+        GGML_ASSERT(ggml_backend_get_device(sched->backends[i]) == ggml_backend_get_device(parent->backends[i]));
+        GGML_ASSERT(sched->bufts[i] == parent->bufts[i]);
+    }
+
+    ggml_gallocr_free(sched->galloc);
+    sched->galloc = ggml_gallocr_new_child(parent->galloc);
+
+    return sched;
 }
 
 bool ggml_backend_sched_can_reuse(ggml_backend_sched_t sched) {

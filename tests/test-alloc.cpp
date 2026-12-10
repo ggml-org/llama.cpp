@@ -1273,17 +1273,17 @@ static ggml_backend_sched_ptr make_sched(ggml_backend_t backend, ggml_backend_bu
     return ggml_backend_sched_ptr(ggml_backend_sched_new(&backend, &buft, 1, 16, false, false));
 }
 
+static ggml_backend_sched_ptr make_child_sched(ggml_backend_sched_t parent, ggml_backend_t backend, ggml_backend_buffer_type_t buft) {
+    return ggml_backend_sched_ptr(ggml_backend_sched_new_child(parent, &backend, &buft, 1, 16, false, false));
+}
+
 static void test_sched_share_buffers() {
     dummy_backend backend = dummy_backend_init(SIZE_MAX);
     ggml_backend_t             backend_ptr = &backend.context->backend;
     ggml_backend_buffer_type_t buft        = &backend.buffer_type;
 
-    ggml_gallocr_buf_pool_ptr pool(ggml_gallocr_buf_pool_new(&buft, 1));
-
     ggml_backend_sched_ptr sched_a = make_sched(backend_ptr, buft);
-    ggml_backend_sched_ptr sched_b = make_sched(backend_ptr, buft);
-    ggml_backend_sched_set_buf_pool(sched_a.get(), pool.get());
-    ggml_backend_sched_set_buf_pool(sched_b.get(), pool.get());
+    ggml_backend_sched_ptr sched_b = make_child_sched(sched_a.get(), backend_ptr, buft);
 
     auto [ctx_a, graph_a, ctx_a_ptr] = make_context();
     ggml_tensor * out_a = make_scale_graph(ctx_a, graph_a, 64);
@@ -1327,11 +1327,11 @@ static void test_sched_share_buffers() {
     GGML_ASSERT(out_a2->buffer == out_c->buffer);
     GGML_ASSERT(ggml_backend_sched_can_reuse(sched_b.get()));
 
-    // the buffer is freed with the last owner of the set
+    // the buffer is freed with the last scheduler that uses it, the parent can go first
     sched_a.reset();
-    sched_b.reset();
     GGML_ASSERT(backend.context->allocated_total() == size_c);
-    pool.reset();
+    GGML_ASSERT(ggml_backend_sched_can_reuse(sched_b.get()));
+    sched_b.reset();
     GGML_ASSERT(backend.context->allocated_total() == 0);
 }
 
@@ -1344,17 +1344,13 @@ static void test_sched_share_buffers_reset() {
     ggml_backend_t             backend_ptr = &backend.context->backend;
     ggml_backend_buffer_type_t buft        = &backend.buffer_type;
 
-    ggml_gallocr_buf_pool_ptr pool(ggml_gallocr_buf_pool_new(&buft, 1));
-
     auto [ctx_a, graph_a, ctx_a_ptr] = make_context();
     make_scale_graph(ctx_a, graph_a, 64);
     auto [ctx_b, graph_b, ctx_b_ptr] = make_context();
     make_scale_graph(ctx_b, graph_b, 16);
 
     ggml_backend_sched_ptr sched_a = make_sched(backend_ptr, buft);
-    ggml_backend_sched_ptr sched_b = make_sched(backend_ptr, buft);
-    ggml_backend_sched_set_buf_pool(sched_a.get(), pool.get());
-    ggml_backend_sched_set_buf_pool(sched_b.get(), pool.get());
+    ggml_backend_sched_ptr sched_b = make_child_sched(sched_a.get(), backend_ptr, buft);
     GGML_ASSERT(ggml_backend_sched_alloc_graph(sched_a.get(), graph_a));
 
     GGML_ASSERT(ggml_backend_sched_alloc_graph(sched_b.get(), graph_b));
