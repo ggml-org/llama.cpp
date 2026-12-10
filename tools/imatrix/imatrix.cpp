@@ -94,6 +94,15 @@ private:
 // remove any prefix and suffixes from the name
 // CUDA0#blk.0.attn_k.weight#0 => blk.0.attn_k.weight
 static std::string filter_tensor_name(const char * name) {
+    if (name[0] == 's' && name[1] >= '0' && name[1] <= '9') {
+        const char * s = name + 2;
+        while (*s >= '0' && *s <= '9') {
+            ++s;
+        }
+        if (*s == '#') {
+            name = s + 1;
+        }
+    }
     std::string wname;
     const char * p = strchr(name, '#');
     if (p != NULL) {
