@@ -187,7 +187,8 @@ static const std::map<llm_arch, const char *> LLM_ARCH_NAMES = {
     { LLM_ARCH_K2_HORIZON,       "k2-horizon"       },
     { LLM_ARCH_BEAM,             "beam"             },
     { LLM_ARCH_ERGO,             "ergo"             },
-    { LLM_ARCH_KOLIBRI1,         "kolibri1"         },
+    { LLM_ARCH_BIENENELFE1,      "bienenelfe1"      },
+    { LLM_ARCH_KOLIBRI1,         "kolibri1"         }, // old name of bienenelfe1, kept to load old GGUFs
     { LLM_ARCH_RICURSIVE,        "ricursive"        },
     { LLM_ARCH_INKLING2,         "inkling2"         },
     { LLM_ARCH_INKLING2_LOOP,    "inkling2_loop"    },
