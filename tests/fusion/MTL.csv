@@ -203,9 +203,6 @@ kimi-linear         ,1   ,any     ,MUL+ADD                     ,      2
 kimi-linear         ,1   ,any     ,RMS_NORM+MUL                ,      7
 kimi-linear         ,1   ,any     ,RMS_NORM+SCALE              ,      2
 kimi-linear         ,1   ,any     ,UNARY+ADD+ARGSORT+GET_ROWS+SUM_ROWS+CLAMP+DIV,      1
-kolibri1            ,1   ,any     ,MUL+ADD                     ,      4
-kolibri1            ,1   ,any     ,RMS_NORM+MUL                ,     10
-kolibri1            ,1   ,any     ,RMS_NORM+MUL+ADD            ,      3
 laguna              ,1   ,any     ,ADD+ADD                     ,      1
 laguna              ,1   ,any     ,MUL+ADD                     ,      2
 laguna              ,1   ,any     ,RMS_NORM+MUL                ,      9
