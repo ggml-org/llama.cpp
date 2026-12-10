@@ -265,6 +265,10 @@ void llama_model_dflash::load_arch_tensors(llama_model_loader &) {
         const int64_t hc_n   = hparams.dflash_hc_count;
         const int64_t hc_lr  = hparams.dflash_hc_low_rank;
         const int64_t hc_dim = hc_n * n_embd;
+        // the head trio needs hc_low_rank too, so reject a missing rank here rather than as a create_tensor dim error
+        if (hc_lr <= 0) {
+            throw std::runtime_error("DFlash HC variant sets hc_count without hc_low_rank");
+        }
         hc_head_norm = create_tensor(tn(LLM_TENSOR_HC_HEAD_NORM, "weight"), { n_embd, hc_n }, TENSOR_ALLOW_RESHAPE);
         hc_head_down = create_tensor(tn(LLM_TENSOR_HC_HEAD_DOWN, "weight"), { hc_dim, hc_lr }, 0);
         hc_head_up   = create_tensor(tn(LLM_TENSOR_HC_HEAD_UP,   "weight"), { hc_lr, hc_dim }, 0);
@@ -374,9 +378,6 @@ void llama_model_dflash::load_arch_tensors(llama_model_loader &) {
             const int64_t hc_n   = hparams.dflash_hc_count;
             const int64_t hc_lr  = hparams.dflash_hc_low_rank;
             const int64_t hc_dim = hc_n * n_embd;
-            if (hc_lr <= 0) {
-                throw std::runtime_error("DFlash HC variant sets hc_count without hc_low_rank");
-            }
             layer.hc_attn_norm   = create_tensor(tn(LLM_TENSOR_HC_ATTN_NORM,   "weight", i), { n_embd, hc_n }, TENSOR_ALLOW_RESHAPE);
             layer.hc_attn_down   = create_tensor(tn(LLM_TENSOR_HC_ATTN_DOWN,   "weight", i), { hc_dim, hc_lr }, 0);
             layer.hc_attn_up     = create_tensor(tn(LLM_TENSOR_HC_ATTN_UP,     "weight", i), { hc_lr, hc_dim }, 0);
