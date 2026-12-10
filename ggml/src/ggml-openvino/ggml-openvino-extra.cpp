@@ -202,7 +202,6 @@ constexpr env_var env_vars[] = {
     {"GGML_OPENVINO_GPU_KV_ROUND_UP", env_type::BOOL},
     {"GGML_OPENVINO_NPU_HFA_PREFILL", env_type::BOOL},
     {"GGML_OPENVINO_NPU_MOE_DEVICE_ROUTED", env_type::BOOL},
-    {"GGML_OPENVINO_NPU_PYRAMID", env_type::BOOL},
     {"GGML_OPENVINO_NPU_DECODE_UNFOLD", env_type::BOOL},
     {"GGML_OPENVINO_SELF_CONTAINED_MMAP", env_type::BOOL},
     {"GGML_OPENVINO_KV_ONLY_PREFILL", env_type::BOOL},
@@ -770,10 +769,6 @@ bool ggml_openvino_npu_moe_device_routed_enabled() {
 
 bool ggml_openvino_npu_decode_unfold_enabled() {
     return ggml_openvino_getenv_int("GGML_OPENVINO_NPU_DECODE_UNFOLD") != 0;
-}
-
-bool ggml_openvino_npu_pyramid_enabled() {
-    return ggml_openvino_is_npu() && ggml_openvino_getenv_int("GGML_OPENVINO_NPU_PYRAMID") != 0;
 }
 
 int ggml_openvino_npu_decode_bucket() {
