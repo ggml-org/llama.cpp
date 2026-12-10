@@ -8,8 +8,8 @@ import subprocess
 HTTPLIB_VERSION = "refs/tags/v0.70.0"
 JSON_VERSION    = "v3.12.0"
 
-# stb has no release tag, so we pin a commit (stb_image v2.34)
-STB_COMMIT = "1da9ade1e66195252114f5da497f244704a6c58d"
+# Wuffs v0.4.0-alpha.12
+WUFFS_COMMIT = "c55c7ceba7ef6560f7f6154be7db1c3a181e1321"
 
 # used by examples/gguf-hash, these repos have no release tag, so we pin a commit
 XXHASH_COMMIT      = "9f465f1ea932d6ad9a26cd77496311ffa544cd68"
@@ -21,7 +21,8 @@ vendor = {
     f"https://github.com/nlohmann/json/releases/download/{JSON_VERSION}/json.hpp":     "vendor/nlohmann/json.hpp",
     f"https://github.com/nlohmann/json/releases/download/{JSON_VERSION}/json_fwd.hpp": "vendor/nlohmann/json_fwd.hpp",
 
-    f"https://raw.githubusercontent.com/nothings/stb/{STB_COMMIT}/stb_image.h": "vendor/stb/stb_image.h",
+    f"https://raw.githubusercontent.com/google/wuffs-mirror-release-c/{WUFFS_COMMIT}/release/c/wuffs-v0.4.c": "vendor/wuffs/wuffs-v0.4.c",
+    f"https://raw.githubusercontent.com/google/wuffs-mirror-release-c/{WUFFS_COMMIT}/LICENSE":          "vendor/wuffs/LICENSE",
 
     # not using latest tag to avoid this issue: https://github.com/ggml-org/llama.cpp/pull/17179#discussion_r2515877926
     # "https://github.com/mackron/miniaudio/raw/refs/tags/0.11.24/miniaudio.h": "vendor/miniaudio/miniaudio.h",

@@ -20,6 +20,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <iostream>
 #include <iterator>
@@ -662,6 +663,232 @@ MAKE_TEST(test_video_sequence_sample_by_index) {
         t.assert_equal(name + " sequence", expected, video_sequence_to_str(t, video));
         t.assert_equal(name + " skipped", expected_skipped, video.n_skipped);
     }
+}
+
+//
+// mtmd_helper image
+//
+
+MAKE_TEST(test_helper_image_formats) {
+    struct image_case {
+        std::string name;
+        std::vector<unsigned char> data;
+        uint32_t width;
+        uint32_t height;
+        uint8_t tolerance;
+    };
+
+    // 2x1 images with pixels (10, 20, 30) and (40, 50, 60)
+    const std::vector<image_case> cases = {
+        {
+            "png",
+            {
+                0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
+                0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x01,
+                0x08, 0x02, 0x00, 0x00, 0x00, 0x7b, 0x40, 0xe8, 0xdd, 0x00, 0x00, 0x00,
+                0x0f, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0xe4, 0x12, 0x91, 0x93,
+                0x93, 0x93, 0x03, 0x00, 0x01, 0xda, 0x00, 0x98, 0xd4, 0x83, 0x6e, 0xe9,
+                0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+            },
+            2,
+            1,
+            0,
+        },
+        {
+            "png alpha",
+            {
+                0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
+                0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x01,
+                0x08, 0x06, 0x00, 0x00, 0x00, 0xf4, 0x22, 0x7f, 0x8a, 0x00, 0x00, 0x00,
+                0x11, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0xe4, 0x12, 0x91, 0x63,
+                0x90, 0x93, 0x93, 0x6b, 0x00, 0x00, 0x03, 0x30, 0x01, 0x18, 0x67, 0x1a,
+                0x0c, 0x7b, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42,
+                0x60, 0x82,
+            },
+            2,
+            1,
+            0,
+        },
+        {
+            "webp",
+            {
+                0x52, 0x49, 0x46, 0x46, 0x20, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50,
+                0x56, 0x50, 0x38, 0x4c, 0x14, 0x00, 0x00, 0x00, 0x2f, 0x01, 0x00, 0x00,
+                0x00, 0x0f, 0x70, 0x0a, 0x8f, 0x2b, 0x78, 0xd4, 0x63, 0xfe, 0x83, 0x43,
+                0x05, 0x22, 0xfa, 0x1f,
+            },
+            2,
+            1,
+            0,
+        },
+        {
+            "webp lossy",
+            {
+                0x52, 0x49, 0x46, 0x46, 0x44, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50,
+                0x56, 0x50, 0x38, 0x20, 0x38, 0x00, 0x00, 0x00, 0xf0, 0x01, 0x00, 0x9d,
+                0x01, 0x2a, 0x02, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x25, 0x94, 0x02,
+                0x74, 0xba, 0x00, 0x03, 0x09, 0x06, 0xfb, 0x80, 0x00, 0xfe, 0xff, 0xff,
+                0x7a, 0xcf, 0xfa, 0x58, 0x7f, 0xe4, 0x57, 0xff, 0xd2, 0xe9, 0x51, 0xff,
+                0x88, 0x73, 0xa1, 0xce, 0x87, 0x33, 0x19, 0xff, 0x71, 0xd8, 0x1b, 0xae,
+                0xf1, 0x00, 0x00, 0x00,
+            },
+            2,
+            1,
+            2,
+        },
+        {
+            "gif",
+            {
+                0x47, 0x49, 0x46, 0x38, 0x37, 0x61, 0x02, 0x00, 0x01, 0x00, 0x81, 0x00,
+                0x00, 0x28, 0x32, 0x3c, 0x0a, 0x14, 0x1e, 0x00, 0x00, 0x00, 0x00, 0x00,
+                0x00, 0x2c, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x01, 0x00, 0x00, 0x08,
+                0x05, 0x00, 0x03, 0x00, 0x08, 0x08, 0x00, 0x3b,
+            },
+            2,
+            1,
+            0,
+        },
+        {
+            "bmp",
+            {
+                0x42, 0x4d, 0x3e, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x36, 0x00,
+                0x00, 0x00, 0x28, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x01, 0x00,
+                0x00, 0x00, 0x01, 0x00, 0x18, 0x00, 0x00, 0x00, 0x00, 0x00, 0x08, 0x00,
+                0x00, 0x00, 0xc4, 0x0e, 0x00, 0x00, 0xc4, 0x0e, 0x00, 0x00, 0x00, 0x00,
+                0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1e, 0x14, 0x0a, 0x3c, 0x32, 0x28,
+                0x00, 0x00,
+            },
+            2,
+            1,
+            0,
+        },
+        {
+            "tga",
+            {
+                0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                0x02, 0x00, 0x01, 0x00, 0x18, 0x00, 0x1e, 0x14, 0x0a, 0x3c, 0x32, 0x28,
+                0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x54, 0x52, 0x55, 0x45,
+                0x56, 0x49, 0x53, 0x49, 0x4f, 0x4e, 0x2d, 0x58, 0x46, 0x49, 0x4c, 0x45,
+                0x2e, 0x00,
+            },
+            2,
+            1,
+            0,
+        },
+        {
+            "pnm",
+            {
+                0x50, 0x36, 0x0a, 0x32, 0x20, 0x31, 0x0a, 0x32, 0x35, 0x35, 0x0a,
+                0x0a, 0x14, 0x1e, 0x28, 0x32, 0x3c,
+            },
+            2,
+            1,
+            0,
+        },
+    };
+
+    const mtmd_helper_init_opt opt = mtmd_helper_init_opt_default();
+    for (const auto & c : cases) {
+        mtmd_helper_media_meta meta = {};
+        t.assert_equal(c.name + " metadata status",
+            0, mtmd_helper_get_media_meta(c.data.data(), c.data.size(), opt, &meta));
+        t.assert_equal(c.name + " metadata type", (int) MTMD_HELPER_MEDIA_TYPE_IMAGE, (int) meta.type);
+        t.assert_equal(c.name + " metadata width", c.width, meta.width);
+        t.assert_equal(c.name + " metadata height", c.height, meta.height);
+
+        auto result = mtmd_helper_bitmap_init_from_buf(nullptr, c.data.data(), c.data.size(), false, opt);
+        if (!t.assert_true(c.name + " decode", result.bitmap != nullptr && result.video_ctx == nullptr)) {
+            mtmd_helper_video_free(result.video_ctx);
+            mtmd_bitmap_free(result.bitmap);
+            continue;
+        }
+        t.assert_equal(c.name + " width", c.width, mtmd_bitmap_get_nx(result.bitmap));
+        t.assert_equal(c.name + " height", c.height, mtmd_bitmap_get_ny(result.bitmap));
+        const size_t n_bytes = mtmd_bitmap_get_n_bytes(result.bitmap);
+        t.assert_equal(c.name + " bytes", (size_t) 6, n_bytes);
+        const unsigned char * data = mtmd_bitmap_get_data(result.bitmap);
+        const std::array<unsigned char, 6> expected = { 10, 20, 30, 40, 50, 60 };
+        if (n_bytes == expected.size()) {
+            bool rgb_matches = true;
+            for (size_t i = 0; i < expected.size(); i++) {
+                rgb_matches = rgb_matches && std::abs((int) data[i] - (int) expected[i]) <= c.tolerance;
+            }
+            t.assert_true(c.name + " RGB", rgb_matches);
+        }
+        const char * id = mtmd_bitmap_get_id(result.bitmap);
+        t.assert_true(c.name + " id", id != nullptr);
+        if (id) {
+            t.assert_equal(c.name + " id length", (size_t) 64, strlen(id));
+        }
+        mtmd_bitmap_free(result.bitmap);
+    }
+}
+
+MAKE_TEST(test_helper_image_jpeg) {
+    std::string path = __FILE__;
+    const size_t pos = path.find_last_of("/\\");
+    path = (pos == std::string::npos ? std::string(".") : path.substr(0, pos)) + "/../tools/mtmd/test-1.jpeg";
+    std::ifstream fs(path, std::ios_base::binary);
+    if (!t.assert_true("JPEG fixture is readable: " + path, fs.is_open())) {
+        return;
+    }
+    const std::vector<unsigned char> data((std::istreambuf_iterator<char>(fs)), std::istreambuf_iterator<char>());
+
+    const mtmd_helper_init_opt opt = mtmd_helper_init_opt_default();
+    mtmd_helper_media_meta meta = {};
+    t.assert_equal("JPEG metadata status", 0, mtmd_helper_get_media_meta(data.data(), data.size(), opt, &meta));
+    t.assert_equal("JPEG metadata type", (int) MTMD_HELPER_MEDIA_TYPE_IMAGE, (int) meta.type);
+    t.assert_equal("JPEG metadata width", (uint32_t) 640, meta.width);
+    t.assert_equal("JPEG metadata height", (uint32_t) 488, meta.height);
+
+    auto result = mtmd_helper_bitmap_init_from_buf(nullptr, data.data(), data.size(), false, opt);
+    if (!t.assert_true("JPEG decode", result.bitmap != nullptr && result.video_ctx == nullptr)) {
+        mtmd_helper_video_free(result.video_ctx);
+        mtmd_bitmap_free(result.bitmap);
+        return;
+    }
+    t.assert_equal("JPEG width", (uint32_t) 640, mtmd_bitmap_get_nx(result.bitmap));
+    t.assert_equal("JPEG height", (uint32_t) 488, mtmd_bitmap_get_ny(result.bitmap));
+    t.assert_equal("JPEG bytes", (size_t) 640 * 488 * 3, mtmd_bitmap_get_n_bytes(result.bitmap));
+    mtmd_bitmap_free(result.bitmap);
+}
+
+static void * reject_video_open(void *, const char *, const unsigned char *, size_t, mtmd_helper_video_stream_info *) {
+    return nullptr;
+}
+
+static bool reject_video_read_frame(void *, unsigned char *, uint32_t, uint32_t) {
+    return false;
+}
+
+static void reject_video_close(void *) {
+}
+
+MAKE_TEST(test_helper_image_malformed) {
+    const std::array<unsigned char, 24> truncated_png = {
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
+        0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x01,
+    };
+
+    // video_open requires the full decoder interface before open() rejects the fallback
+    static const mtmd_helper_video_decoder reject_video_decoder = {
+        reject_video_open,
+        nullptr,
+        reject_video_read_frame,
+        nullptr,
+        reject_video_close,
+        nullptr,
+    };
+    mtmd_helper_init_opt opt = mtmd_helper_init_opt_default();
+    opt.video_params.decoder = &reject_video_decoder;
+    mtmd_helper_media_meta meta = {};
+    t.assert_equal("truncated PNG metadata status", 1,
+        mtmd_helper_get_media_meta(truncated_png.data(), truncated_png.size(), opt, &meta));
+
+    auto result = mtmd_helper_bitmap_init_from_buf(nullptr, truncated_png.data(), truncated_png.size(), false, opt);
+    t.assert_true("truncated PNG rejected", result.bitmap == nullptr && result.video_ctx == nullptr);
+    mtmd_helper_video_free(result.video_ctx);
+    mtmd_bitmap_free(result.bitmap);
 }
 
 //
