@@ -1047,6 +1047,7 @@ By default, it is read-only. To make POST request to change global properties, y
 - `chat_template_caps` - capabilities of the chat template (see `common/jinja/caps.h` for more info), `reasoning_effort_levels` lists the `reasoning_effort` values the template renders distinctly, from lowest to highest, and `reasoning_effort_rejected` the ones it raises on, which are answered with a 400
 - `modalities` - the list of supported modalities
 - `is_sleeping` - sleeping status, see [Sleeping on idle](#sleeping-on-idle)
+- `moe_cache` - state of the MoE expert cache, see [GET `/moe-cache`](#get-moe-cache-report-the-state-of-the-moe-expert-cache)
 
 ### POST `/props`: Change server global properties.
 
@@ -1055,6 +1056,28 @@ To use this endpoint with POST method, you need to start server with `--props`
 *Options:*
 
 - None yet
+
+### GET `/moe-cache`: Report the state of the MoE expert cache.
+
+Returns the same `moe_cache` object that `/props` carries:
+
+```json
+{"moe_cache": {"state": "active", "configured_mib": 8192, "reclaimed_mib": 0}}
+```
+
+`state` is `disabled` (no cache configured), `active` (allocated and serving) or `released` (configured but currently freed). `reclaimed_mib` is the memory a release has returned: `configured_mib` while released, `0` while active. An external scheduler can poll this before loading a second model to confirm the VRAM is actually back.
+
+### POST `/moe-cache`: Release or restore the MoE expert cache at runtime.
+
+To use this endpoint with POST method, you need to start server with `--endpoint-moe-cache`
+
+The body selects the action:
+
+```sh
+curl http://localhost:8080/moe-cache -H 'Content-Type: application/json' -d '{"action": "release"}'
+```
+
+`action` is `release` (free the cache device memory while every slot's KV stays intact; decoding continues on the host experts) or `restore` (allocate it again). The response carries `applied` - `false` means the transition is still queued, poll `GET /moe-cache` until the state changes - and the resulting `moe_cache` object. The transition is applied on the decode thread between decode steps, so running streams keep decoding through it, just slower while released.
 
 ### POST `/embeddings`: non-OpenAI-compatible embeddings API
 

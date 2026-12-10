@@ -361,7 +361,8 @@ void server_queue::start_loop(int64_t idle_sleep_ms) {
                 if (res) {
                     break; // new task arrived or terminate
                 }
-                // otherwise, loop again to check sleeping condition
+                // timeout: go back so the outer loop runs update_slots() once, where commands queued from outside the loop (e.g. the MoE expert-cache one) are applied. Without this an idle server never runs it
+                break;
             }
         }
     }
