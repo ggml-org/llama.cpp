@@ -3753,6 +3753,14 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_SERVICE_SOCK"));
     add_opt(common_arg(
+        {"--models-cache-scan"},
+        {"--no-models-cache-scan"},
+        string_format("for router server, whether to automatically discover models from the cache (default: %s)", params.models_cache_scan ? "enabled" : "disabled"),
+        [](common_params & params, bool value) {
+            params.models_cache_scan = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_MODELS_CACHE_SCAN"));
+    add_opt(common_arg(
         {"--models-autoload"},
         {"--no-models-autoload"},
         string_format("for router server, whether to automatically load models (default: %s)", params.models_autoload ? "enabled" : "disabled"),

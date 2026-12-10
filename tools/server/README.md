@@ -237,6 +237,7 @@ For the full list of features, please refer to [server's changelog](https://gith
 | `--models-max N` | for router server, maximum number of models to load simultaneously (default: 4, 0 = unlimited)<br/>(env: LLAMA_ARG_MODELS_MAX) |
 | `--models-memory-margin N` | for router server, MiB of device memory to keep free per device, unload LRU models until a new one fits (default: 0, 0 = disabled)<br/>(env: LLAMA_ARG_MODELS_MEMORY_MARGIN) |
 | `--service-sock PATH` | for router server, UNIX socket (ending in .sock) of the service API used by 'llama service' (default: disabled)<br/>(env: LLAMA_ARG_SERVICE_SOCK) |
+| `--models-cache-scan, --no-models-cache-scan` | for router server, whether to automatically discover models from the cache (default: enabled)<br/>(env: LLAMA_ARG_MODELS_CACHE_SCAN) |
 | `--models-autoload, --no-models-autoload` | for router server, whether to automatically load models (default: enabled)<br/>(env: LLAMA_ARG_MODELS_AUTOLOAD) |
 | `--jinja, --no-jinja` | whether to use jinja template engine for chat (default: enabled)<br/>(env: LLAMA_ARG_JINJA) |
 | `--reasoning-format FORMAT` | controls whether thought tags are allowed and/or extracted from the response, and in which format they're returned; one of:<br/>- none: leaves thoughts unparsed in `message.content`<br/>- deepseek: puts thoughts in `message.reasoning_content`<br/>- deepseek-legacy: keeps `<think>` tags in `message.content` while also populating `message.reasoning_content`<br/>(default: auto)<br/>(env: LLAMA_ARG_THINK) |
@@ -2090,7 +2091,15 @@ There are 3 possible sources for model files:
 2. Custom model directory (set via the `--models-dir` argument)
 3. Custom preset (set via the `--models-preset` argument)
 
-By default, the router looks for models in the cache. You can add Hugging Face models to the cache with:
+By default, the router looks for models in the cache. Use `--no-models-cache-scan` (or `LLAMA_ARG_MODELS_CACHE_SCAN=0`) to disable automatic registration of cached models, both at startup and on reload. For example:
+
+```sh
+llama-server --models-preset ./presets.ini --no-models-cache-scan
+```
+
+This does not change the cache location, Hugging Face model resolution, downloads or the model directory and preset sources. Active and incomplete router downloads remain visible so they can be monitored or resumed; completed downloads remain in the cache but are not automatically registered as inference models. When cache scanning is disabled, presets must explicitly specify their model source rather than relying on merging with an automatically discovered cache entry of the same name.
+
+You can add Hugging Face models to the cache with:
 
 ```sh
 llama-server -hf <user>/<model>:<tag>

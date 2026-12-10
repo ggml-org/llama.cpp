@@ -495,6 +495,69 @@ def test_router_reload_models():
         os.remove(preset_path)
 
 
+@pytest.mark.parametrize("scan,env,expected", [
+    (None, None, True),
+    (False, None, False),
+    (None, "0", False),
+    (True, "0", True),
+])
+def test_router_models_cache_scan(tmp_path, monkeypatch, scan, env, expected):
+    """Cache discovery is optional; explicit sources and offline HF loads still work."""
+    global server
+    if env is None:
+        monkeypatch.delenv("LLAMA_ARG_MODELS_CACHE_SCAN", raising=False)
+    else:
+        monkeypatch.setenv("LLAMA_ARG_MODELS_CACHE_SCAN", env)
+
+    model_dir = tmp_path / "models"
+    model_dir.mkdir()
+    (model_dir / "local.gguf").write_bytes(b"GGUF")
+    preset_path = tmp_path / "presets.ini"
+    cache_id = "ggml-org-dev/test-model-stories260K:F32"
+    preset_path.write_text(
+        f"[explicit]\nhf-repo = {cache_id}\n", encoding="utf-8"
+    )
+    server.models_dir = str(model_dir)
+    server.models_preset = str(preset_path)
+    server.models_cache_scan = scan
+    server.start()
+
+    props = server.make_request("GET", "/props")
+    assert props.status_code == 200
+    assert props.body["models_cache_scan"] is expected
+
+    for reload in (False, True):
+        res = server.make_request("GET", "/models" + ("?reload=1" if reload else ""))
+        assert res.status_code == 200
+        entries = {item["id"]: item for item in res.body["data"]}
+        assert (cache_id in entries) is expected
+        assert entries["explicit"]["source"] == "preset"
+        assert any(item["source"] == "models_dir" for item in entries.values())
+
+    if not expected:
+        res = server.make_request("POST", "/tokenize", data={"model": cache_id, "content": "hello"})
+        assert res.status_code != 200
+        res = server.make_request("POST", "/tokenize", data={"model": "explicit", "content": "hello"})
+        assert res.status_code == 200
+
+
+def test_router_cache_scan_disabled_incomplete_download(tmp_path):
+    """An incomplete download is still reported without registering cached models."""
+    global server
+    server.llama_cache = str(tmp_path)
+    server.models_cache_scan = False
+    (tmp_path / "unfinished-downloads.json").write_text(json.dumps({
+        "downloads": [{"model": "ggml-org-dev/test-model-router-download:F16",
+                       "sidecars": [], "partials": []}]
+    }), encoding="utf-8")
+    server.start()
+    res = server.make_request("GET", "/models?reload=1")
+    assert res.status_code == 200
+    assert len(res.body["data"]) == 1
+    assert res.body["data"][0]["status"]["value"] == "incomplete"
+    assert res.body["data"][0]["source"] == "cache"
+
+
 def test_router_dedup_cache_models():
     """dedup-cache-models hides the cache entry backing a preset from GET /models"""
     global server
@@ -668,6 +731,33 @@ def test_router_download_model():
     ids = _get_model_ids(is_reload=False)
     assert MODEL_DOWNLOAD_ID in ids, f"{MODEL_DOWNLOAD_ID} not found in /models after download"
     assert _get_model_status(MODEL_B) == "loaded"
+
+
+def test_router_download_without_cache_scan(tmp_path):
+    """A successful explicit download stays on disk but is not auto-registered."""
+    global server
+    server.llama_cache = str(tmp_path)
+    server.models_cache_scan = False
+    server.start()
+
+    events = []
+    stop = threading.Event()
+    ready = threading.Event()
+    threading.Thread(target=_listen_sse, args=(server, events, stop, ready), daemon=True).start()
+    try:
+        assert ready.wait(10)
+        res = server.make_request("POST", "/models", data={"model": MODEL_DOWNLOAD_ID})
+        assert res.status_code == 200
+        assert _wait_for_sse_event(events, "download_finished", MODEL_DOWNLOAD_ID, MODEL_DOWNLOAD_TIMEOUT)
+        assert MODEL_DOWNLOAD_ID not in _get_model_ids(is_reload=True)
+    finally:
+        stop.set()
+        server.stop()
+
+    # Re-enable discovery on the same cache, offline: the download is still available.
+    server.models_cache_scan = True
+    server.start()
+    assert MODEL_DOWNLOAD_ID in _get_model_ids(is_reload=False)
 
 
 def test_router_delete_model():

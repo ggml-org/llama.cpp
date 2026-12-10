@@ -295,6 +295,7 @@ static const char * ROUTER_RESERVED_ARGS[] = {
     "LLAMA_ARG_MODELS_MAX",
     "LLAMA_ARG_MODELS_MEMORY_MARGIN",
     "LLAMA_ARG_MODELS_PRESET",
+    "LLAMA_ARG_MODELS_CACHE_SCAN",
     "LLAMA_ARG_MODELS_AUTOLOAD",
     "LLAMA_ARG_CONNECT",
     "LLAMA_ARG_CONNECT_CODE",
@@ -753,8 +754,11 @@ void server_models::notify_sse(const std::string & event, const std::string & mo
 void server_models::load_models() {
     // Phase 1: load presets from all sources - pure I/O, no lock needed
     // 1. cached models
-    common_presets cached_models = ctx_preset.load_from_cache();
-    SRV_TRC("Loaded %zu cached model presets from %s\n", cached_models.size(), hf_cache::get_cache_path().c_str());
+    common_presets cached_models;
+    if (base_params.models_cache_scan) {
+        cached_models = ctx_preset.load_from_cache();
+        SRV_TRC("Loaded %zu cached model presets from %s\n", cached_models.size(), hf_cache::get_cache_path().c_str());
+    }
     // 2. local models from --models-dir
     common_presets local_models;
     if (!base_params.models_dir.empty()) {
@@ -806,7 +810,7 @@ void server_models::load_models() {
 
     // hide cache models whose resolved file is already used by a preset with dedup-cache-models enabled
     std::set<std::string> hidden_models;
-    {
+    if (base_params.models_cache_scan) {
         std::set<std::string> preset_paths;
         auto add_hf_path = [&preset_paths](const common_preset & preset, const char * repo_key, const char * file_key) {
             std::string hf_repo;
@@ -2380,6 +2384,7 @@ void server_models_routes::init_routes() {
                 {"role",                 "router"},
                 {"max_instances",        params.models_max},
                 {"models_autoload",      params.models_autoload},
+                {"models_cache_scan",    params.models_cache_scan},
                 // this is a dummy response to make sure the UI doesn't break
                 {"model_alias", "llama-server"},
                 {"model_path",  "none"},

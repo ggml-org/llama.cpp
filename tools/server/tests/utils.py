@@ -118,6 +118,7 @@ class ServerProcess:
     models_max: int | None = None
     models_memory_margin: int | None = None
     models_preset: str | None = None
+    models_cache_scan: bool | None = None
     no_models_autoload: bool | None = None
     lora_files: List[str] | None = None
     enable_ctx_shift: int | None = False
@@ -312,6 +313,8 @@ class ServerProcess:
             server_args.extend(["--spec-synth-rates", rates])
         if self.no_ui:
             server_args.append("--no-ui")
+        if self.models_cache_scan is not None:
+            server_args.append("--models-cache-scan" if self.models_cache_scan else "--no-models-cache-scan")
         if self.no_models_autoload:
             server_args.append("--no-models-autoload")
         if self.jinja:
