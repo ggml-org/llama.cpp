@@ -17,3 +17,5 @@ ggml-common.h
 !clover-moe/*
 !xing4/
 !xing4/*
+!dflash/
+!dflash/*

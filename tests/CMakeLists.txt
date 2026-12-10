@@ -208,6 +208,15 @@ if (NOT WIN32)
     )
     set_tests_properties(test-gemma4-load PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 
+    # the DMTP encoder-only draft surface: the hc_* cube is created, enc.output_norm is the final norm,
+    # and hc_count without hc_low_rank is refused by name before the head tensors are attempted
+    llama_test_cmd(
+        ${CMAKE_CURRENT_SOURCE_DIR}/test-dflash-load.sh
+        NAME test-dflash-load
+        ARGS ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/llama-cli
+    )
+    set_tests_properties(test-dflash-load PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+
     # a MODEL_TENSORS row that names an enum with no BPE string makes get_tensor_name_map() raise, so the
     # file cannot be converted at all. Needs a llama.cpp checkout to compare against; SKIPs (77) without one.
     find_package(Python3 COMPONENTS Interpreter QUIET)
