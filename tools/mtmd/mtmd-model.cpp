@@ -178,8 +178,7 @@ struct mtmd_model_loader {
         // other hparams
         {
             const char * prefix = is_vision ? "vision" : (is_audio ? "audio" : "gen.audio");
-            // WeMM-Video's audio.gguf carries no clip.audio.* KVs: pre-seed the reference shapes,
-            // the optional reads below then act as overrides for a correctly tagged GGUF
+            // WeMM-Video's audio.gguf has no clip.audio.* KVs: use the reference shapes as defaults
             const bool wemm_kv_opt = (model.proj_type == PROJECTOR_TYPE_WEMM_AUDIO);
             if (wemm_kv_opt) {
                 hparams.n_embd         = mtmd_graph_wemm_audio::whisper_n_embd;
@@ -2586,9 +2585,11 @@ struct mtmd_model_loader {
                     model.wemm_qf_layers.resize(mtmd_graph_wemm_audio::qformer_layers);
                     for (int il = 0; il < mtmd_graph_wemm_audio::qformer_layers; ++il) {
                         auto & L = model.wemm_qf_layers[il];
-                        // self-attn is V-only (single query token per window): q/k/o are not loaded
+                        // single query token per window: Q/K are not loaded, but the output projection is
                         L.v_w = get_tensor(mtmd_format("a.qf.encoder.layer.%d.attention.self.value.weight", il));
                         L.v_b = get_tensor(mtmd_format("a.qf.encoder.layer.%d.attention.self.value.bias", il));
+                        L.o_w = get_tensor(mtmd_format("a.qf.encoder.layer.%d.attention.output.dense.weight", il));
+                        L.o_b = get_tensor(mtmd_format("a.qf.encoder.layer.%d.attention.output.dense.bias", il));
                         L.ln_1_w   = get_tensor(mtmd_format("a.qf.encoder.layer.%d.attention.output.LayerNorm.weight", il));
                         L.ln_1_b   = get_tensor(mtmd_format("a.qf.encoder.layer.%d.attention.output.LayerNorm.bias", il));
                         L.cross_attn_q_w = get_tensor(mtmd_format("a.qf.encoder.layer.%d.crossattention.self.query.weight", il));

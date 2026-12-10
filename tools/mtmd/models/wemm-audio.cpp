@@ -63,13 +63,13 @@ ggml_cgraph * mtmd_graph_wemm_audio::build() {
 
     for (int il = 0; il < (int) model.wemm_qf_layers.size(); ++il) {
         const auto & L = model.wemm_qf_layers[il];
-        // layer 0 sees the same single query in every window: run its self-attention
-        // and cross-attn Q once on [C_q, 1, 1] and repeat afterwards
+        // layer 0 sees the same query in every window, so run its self-attention and cross-attn Q once
         const bool shared = (il == 0);
 
-        // self-attention: one query token per window, so softmax over the single key
-        // is 1 and the block reduces to the V projection
+        // self-attention: one query token per window, so softmax over the single key is 1
+        // Q/K can be dropped, but the output projection is part of the layer
         ggml_tensor * qs = ggml_add(ctx0, build_mm(L.v_w, q), L.v_b);
+        qs = ggml_add(ctx0, build_mm(L.o_w, qs), L.o_b);
         qs = build_norm(ggml_add(ctx0, qs, q), L.ln_1_w, L.ln_1_b,
                         NORM_TYPE_NORMAL, ln_eps, il);
         cb(qs, "wemm_qf_self", il);
