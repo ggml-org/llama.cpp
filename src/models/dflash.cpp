@@ -690,11 +690,12 @@ std::unique_ptr<llm_graph_context> llama_model_dflash::build_arch_graph(const ll
             switch (backbone) {
                 case BACKBONE_BASE:           break;
                 case BACKBONE_DSV4:           return std::make_unique<graph_dsv4>(params);
-                case BACKBONE_DSV41:          return std::make_unique<graph_dsv41>(params);
+                case BACKBONE_DSV41:
+                    if (dflash_stage_variant == "ernie5_5") {
+                        return std::make_unique<graph_dspark_ernie>(params);
+                    }
+                    return std::make_unique<graph_dsv41>(params);
                 case BACKBONE_MISTRAL_LARGE4: return std::make_unique<graph_mistral_large4>(params);
-            }
-            if (backbone == BACKBONE_DSV41 && dflash_stage_variant == "ernie5_5") {
-                return std::make_unique<graph_dspark_ernie>(params);
             }
             switch (variant) {
                 case VARIANT_DFLASH:   return std::make_unique<graph_dflash>(params);
