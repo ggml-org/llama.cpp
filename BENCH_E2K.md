@@ -300,3 +300,13 @@ keep. Recorded here because the *absence* of a model-level win is itself
 the finding: further kernel work on V64 cannot move t8 decode; only
 bytes-per-token reductions (smaller quants, fewer experts touched) or
 better page-cache residency can.
+
+Quality smoke after the switch (128-bit branch changes accumulation order):
+llama-server + /completion, temp 0 - bat-and-ball answers 0.05 with the
+1.05+0.05=1.10 check, average-speed problem gives 200/3 = 66.67 km/h. Both
+correct, matching the pre-patch reference.
+
+Also measured on this box: E16C reports nproc=8 (not 16), t=8 is the
+scaling ceiling; t=12 hangs on thread oversubscription (killed at 8 min,
+no output). Thread scaling on the patched lib: t1 0.70, t2 1.34, t4 2.56,
+t8 4.64 tg64 - near-linear to t4, DRAM-flat after.
