@@ -28,6 +28,9 @@ namespace fs = std::experimental::filesystem;
 #    error "cannot include the filesystem library"
 #endif
 
+// Define to fill newly allocated device buffers with a byte value (e.g. 0x00, 0xCD, or 0xFF for NaN) when debugging.
+// #define GGML_ET_DEBUG_ALLOC_FILL 0xFF
+
 /*
  * ggml_et_dump_tensor_metadata
  * @brief prints the metadata of a single tensorf
@@ -377,7 +380,13 @@ static ggml_backend_buffer_t ggml_backend_et_buffer_type_alloc_buffer(ggml_backe
         return nullptr;
     }
 
-    return ggml_backend_buffer_init(buft, ggml_backend_et_buffer_i, ctx, size);
+    ggml_backend_buffer_t buf = ggml_backend_buffer_init(buft, ggml_backend_et_buffer_i, ctx, size);
+#ifdef GGML_ET_DEBUG_ALLOC_FILL
+    if (buf != nullptr && buft->device != nullptr) {
+        ggml_backend_et_buffer_clear(buf, (uint8_t) (GGML_ET_DEBUG_ALLOC_FILL));
+    }
+#endif
+    return buf;
 }
 
 static size_t ggml_backend_et_buffer_type_get_alignment(ggml_backend_buffer_type_t buft) {
