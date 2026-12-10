@@ -54,9 +54,7 @@ hf_cache::hf_files get_split_files(const hf_cache::hf_files & files,
     return result;
 }
 
-// pick the best sibling GGUF whose filename contains `keyword` (e.g. "mmproj" / "mtp"),
-// preferring deeper shared directory prefix with the model, then exact `tag` match,
-// then closest quantization to the tag when given, or to the model otherwise
+// pick the sibling with the deepest shared path, then the closest tag
 hf_cache::hf_file find_best_sibling(const hf_cache::hf_files & files,
                                     const std::string        & model,
                                     const std::string        & keyword,
