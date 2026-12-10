@@ -1212,6 +1212,16 @@ static enum ggml_status ggml_backend_openvino_buffer_init_tensor(ggml_backend_bu
         }
     }
 
+    // here and not in supports_op: the --fit probe context demotes the warnings of supports_op to debug
+    if (is_kv_tensor && tensor->view_src == nullptr && GgmlOvDecoder::is_quantized_kvcache(tensor)) {
+        static std::atomic<bool> warned{false};
+        if (!warned.exchange(true)) {
+            GGML_LOG_WARN(
+                "ggml-openvino: the q8_0 / q4_0 KV cache is experimental: it saves memory at long "
+                "contexts, but decode and prompt processing are slower than with f16\n");
+        }
+    }
+
     // Views share the extra from view_src
     if (tensor->view_src != nullptr) {
         GGML_ASSERT(tensor->view_src->buffer->buft == buffer->buft);
