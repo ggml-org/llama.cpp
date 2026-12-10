@@ -847,15 +847,11 @@ llama_context * llama_context::sched_shared_parent() const {
     return other;
 }
 
-void llama_context::sched_shared_sync() {
+void llama_context::sched_reserve() {
+    // the contexts that share the compute buffers must be done with them, before this context uses or grows them
     for (llama_context * other : sched_shared_ctxs) {
         ggml_backend_sched_synchronize(other->sched.get());
     }
-}
-
-void llama_context::sched_reserve() {
-    // the contexts that share the compute buffers must be done with them, before this context uses or grows them
-    sched_shared_sync();
 
     if (!sched_need_reserve) {
         return;
