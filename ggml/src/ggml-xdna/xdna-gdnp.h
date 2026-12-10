@@ -76,9 +76,7 @@ struct xdna_gdn_io {
 // rounds of 2 heads of keys and groups of 8 chunks of all the commands for io; false when the overlay cannot take it
 bool xdna_gdn_shape(const xdna_gdn_io & io, uint32_t & rounds, uint32_t & groups);
 
-// flush(first, bytes) takes a range of a buffer of the driver out of the cache of the processor (xdna_flush_cache):
-// every task of the threads flushes what it wrote, or what it is about to read, so that no call to the driver flushes
-// the buffers whole on one thread.
+// flush(first, bytes) takes a range of a buffer of the driver out of the cache of the processor (xdna_flush_cache): every task of the threads flushes what it wrote, or what it is about to read, so that no call to the driver flushes the buffers whole on one thread.
 using xdna_gdn_flush = std::function<void(const void *, uint64_t)>;
 
 // Pack one 16-token chunk of channel_head from contiguous [real_tokens][128] float rows into prepack.b, zeroing trailing empty chunks when zero_tail is true.
@@ -88,8 +86,7 @@ void xdna_gdn_pack_conv_head_chunk(const xdna_gdn_prepack & prepack,
                                    const float *            rows,
                                    bool                     zero_tail);
 
-// writes the bands (buffer A, the states of every round) and the chunks (buffer B) of the command for the rounds
-// first_round to first_round + rounds - 1, and flushes them; the objects of work of the bands are left as they are
+// writes the bands (buffer A, the states of every round) and the chunks (buffer B) of the command for the rounds first_round to first_round + rounds - 1, and flushes them; the objects of work of the bands are left as they are
 void xdna_gdn_pack(const xdna_gdn_io &    io,
                    uint32_t               first_round,
                    uint32_t               rounds,
@@ -98,8 +95,7 @@ void xdna_gdn_pack(const xdna_gdn_io &    io,
                    xdna_workers *         workers,
                    const xdna_gdn_flush & flush = nullptr);
 
-// writes the outputs (or packs their gated norm into io.gated) and the final states of those rounds from the buffer C
-// of their command, flushing every piece before reading it; false only when io.gated has a non-finite value
+// writes the outputs (or packs their gated norm into io.gated) and the final states of those rounds from the buffer C of their command, flushing every piece before reading it; false only when io.gated has a non-finite value
 bool xdna_gdn_unpack(const xdna_gdn_io &    io,
                      uint32_t               first_round,
                      uint32_t               rounds,

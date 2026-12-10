@@ -50,8 +50,7 @@ STAGE = 2304 + 64 + 2048 + 2048 + 1792  # tile X, counters, sub-block factors/ba
 CHAIN = 1728      # floats of the residual (320), h (320) and the gate (1088) of the epilogues
 CHUNK = CORE_BYTES // 4  # floats of X of a core in an object
 KERNEL = Path(__file__).resolve().parents[2] / "kernels" / "xdna2-gemv-chain.cc"  # ggml/src/ggml-xdna/kernels
-# the recurrence of a layer of linear attention (version 8): one head of 128 values per core, its state of 128 rows of
-# 128 floats through W, 9 rows to an object of a core and 15 objects a head (the last one with 2 rows and padding)
+# the recurrence of a layer of linear attention (version 8): one head of 128 values per core, its state of 128 rows of 128 floats through W, 9 rows to an object of a core and 15 objects a head (the last one with 2 rows and padding)
 GDN_DIM = 128
 GDN_ROWS = CORE_BYTES // (GDN_DIM * 4)            # 9
 GDN_OBJECTS_HEAD = (GDN_DIM + GDN_ROWS - 1) // GDN_ROWS  # 15
@@ -391,11 +390,9 @@ def gemv_chain(
             group.finish()
 
     def sequence_gdn(buffer_in, buffer_out, buffer_state, handles_w, handles_y):
-        # One phase of the recurrence over 32 heads, head 2s + c on core c of stream s. The input of a stream: the
-        # parameters and the inputs of its two heads (an object), then the objects of the states, [rows 9o to 9o + 8 of
-        # head 2s | the same rows of head 2s + 1] for o from 0 to 14 (rows from 128 on are the padding of the last object,
-        # read from the head after it). Its Y: row j of head 2s and row j of head 2s + 1 for j from 0 to 127, which go back
-        # where they came from, and then the outputs of both heads.
+        # One phase of the recurrence over 32 heads, head 2s + c on core c of stream s.
+        # The input of a stream: the parameters and the inputs of its two heads (an object), then the objects of the states, [rows 9o to 9o + 8 of head 2s | the same rows of head 2s + 1] for o from 0 to 14 (rows from 128 on are the padding of the last object, read from the head after it).
+        # Its Y: row j of head 2s and row j of head 2s + 1 for j from 0 to 127, which go back where they came from, and then the outputs of both heads.
         total_in = STREAMS * objects_stream * OBJECT_BYTES
         total_state = GDN_HEADS * GDN_DIM * GDN_DIM + GDN_PAD
         head_floats = GDN_DIM * GDN_DIM
@@ -423,11 +420,9 @@ def gemv_chain(
             )
 
     def sequence_la(buffer_in, buffer_out, buffer_state, handles_w, handles_y):
-        # One phase of a layer of linear attention over 32 value heads, head s on core 0 and head s + 16 on core 1 of
-        # stream s. The input of a stream: the parameters and the 3 objects of the prologue, then the objects of the
-        # states, [rows 9o to 9o + 8 of head s | the same rows of head s + 16] for o from 0 to 14. Its Y: row j of head s
-        # and row j of head s + 16 for j from 0 to 127, back where they came from, and then the outputs of both heads after
-        # their gated norm, to heads s and s + 16 of Out.
+        # One phase of a layer of linear attention over 32 value heads, head s on core 0 and head s + 16 on core 1 of stream s.
+        # The input of a stream: the parameters and the 3 objects of the prologue, then the objects of the states, [rows 9o to 9o + 8 of head s | the same rows of head s + 16] for o from 0 to 14.
+        # Its Y: row j of head s and row j of head s + 16 for j from 0 to 127, back where they came from, and then the outputs of both heads after their gated norm, to heads s and s + 16 of Out.
         total_in = STREAMS * objects_stream * OBJECT_BYTES
         total_state = GDN_HEADS * GDN_DIM * GDN_DIM + GDN_PAD
         head_floats = GDN_DIM * GDN_DIM

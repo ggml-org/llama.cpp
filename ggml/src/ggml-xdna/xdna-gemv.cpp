@@ -82,8 +82,7 @@ uint32_t xdna_gemv_groups_of_core(const xdna_gemv_overlay & overlay) {
     return overlay.outputs / XDNA_GROUP_OUTPUTS / overlay.split;
 }
 
-// The 256 values of 4 bits of a block of Q4_K or Q5_K, in order: byte l of the pair c of sub-blocks holds the value
-// 64c + l in its low half and 64c + 32 + l in its high half.
+// The 256 values of 4 bits of a block of Q4_K or Q5_K, in order: byte l of the pair c of sub-blocks holds the value 64c + l in its low half and 64c + 32 + l in its high half.
 void xdna_gemv_low_nibbles_k(const uint8_t * qs, uint8_t * values) {
     for (uint32_t c = 0; c < 4; c++) {
         for (uint32_t l = 0; l < 32; l++) {
@@ -93,8 +92,7 @@ void xdna_gemv_low_nibbles_k(const uint8_t * qs, uint8_t * values) {
     }
 }
 
-// Writes 64 values of 4 bits per group, lane 8j + t, two per byte, the first in the low half: the group of the 8
-// values of K from in_first of the 8 outputs of values.
+// Writes 64 values of 4 bits per group, lane 8j + t, two per byte, the first in the low half: the group of the 8 values of K from in_first of the 8 outputs of values.
 void xdna_gemv_put_nibbles(const uint8_t (*values)[XDNA_SUPER], uint32_t in_first, uint8_t * to) {
     for (uint32_t n = 0; n < 64; n += 2) {
         const uint32_t first  = values[n / 8][in_first + n % 8];
@@ -262,8 +260,7 @@ void xdna_gemv_piece_q6_k(const uint8_t * const * blocks, uint8_t * piece) {
         for (uint32_t s = 0; s < 16; s++) {
             piece[XDNA_SCALES_Q6_K + s * XDNA_GROUP_OUTPUTS + j] = block[192 + s];
         }
-        // value 128h + 32k + l: low 4 bits from ql[64h + l] (k = 0, 2) or ql[64h + 32 + l] (k = 1, 3), in the low half for
-        // k < 2 and the high half for k >= 2; top 2 bits from qh[32h + l], 2k bits up
+        // value 128h + 32k + l: low 4 bits from ql[64h + l] (k = 0, 2) or ql[64h + 32 + l] (k = 1, 3), in the low half for k < 2 and the high half for k >= 2; top 2 bits from qh[32h + l], 2k bits up
         for (uint32_t h = 0; h < 2; h++) {
             for (uint32_t k = 0; k < 4; k++) {
                 for (uint32_t l = 0; l < 32; l++) {
@@ -280,8 +277,7 @@ void xdna_gemv_piece_q6_k(const uint8_t * const * blocks, uint8_t * piece) {
     for (uint32_t group = 0; group < 32; group++) {
         xdna_gemv_put_nibbles(low_arr, group * 8, piece + XDNA_VALUES_Q6_K + group * 32);
     }
-    // the top 2 bits: [sub-block][group][16 bytes], field k of a group (two per byte, the first in the low half) the
-    // bits of lane k and, two bits up, those of lane k + 32
+    // the top 2 bits: [sub-block][group][16 bytes], field k of a group (two per byte, the first in the low half) the bits of lane k and, two bits up, those of lane k + 32
     for (uint32_t group = 0; group < 32; group++) {
         uint8_t * to = piece + XDNA_TOP_Q6_K + group * 16;
         for (uint32_t k = 0; k < 32; k++) {
@@ -293,8 +289,7 @@ void xdna_gemv_piece_q6_k(const uint8_t * const * blocks, uint8_t * piece) {
     }
 }
 
-// A piece of Q8_0 from up to total_subs consecutive block_q8_0 structs (34 bytes = 32 values of K each, total_subs
-// even in 2..8) of each of the 8 outputs.
+// A piece of Q8_0 from up to total_subs consecutive block_q8_0 structs (34 bytes = 32 values of K each, total_subs even in 2..8) of each of the 8 outputs.
 void xdna_gemv_piece_q8_0(const uint8_t * const * blocks, uint32_t sub_blocks, uint32_t total_subs, uint8_t * piece) {
     const uint32_t pairs  = total_subs >> 1;
     uint16_t *     scales = reinterpret_cast<uint16_t *>(piece);
@@ -322,8 +317,7 @@ void xdna_gemv_piece_q8_0(const uint8_t * const * blocks, uint32_t sub_blocks, u
     }
 }
 
-// A piece of Q5_1 from up to total_subs consecutive block_q5_1 structs (24 bytes = 32 values of K each, total_subs
-// even in 2..8) of each of the 8 outputs.
+// A piece of Q5_1 from up to total_subs consecutive block_q5_1 structs (24 bytes = 32 values of K each, total_subs even in 2..8) of each of the 8 outputs.
 void xdna_gemv_piece_q5_1(const uint8_t * const * blocks, uint32_t sub_blocks, uint32_t total_subs, uint8_t * piece) {
     const uint32_t pairs                                  = total_subs >> 1;
     const uint32_t values_off                             = pairs * 64;
@@ -506,8 +500,7 @@ bool xdna_gemv_overlay::load(const std::string & path, std::string & error) {
         error = "the manifest " + path + " is not complete";
         return false;
     }
-    // a block of a stream is outputs outputs, in groups of 8 shared out evenly between the cores of the stream, and a
-    // tile of bfp16 of a block fills an object; pieces of every format are whole multiples of 32 bytes
+    // a block of a stream is outputs outputs, in groups of 8 shared out evenly between the cores of the stream, and a tile of bfp16 of a block fills an object; pieces of every format are whole multiples of 32 bytes
     if (streams_w.size() != streams_y.size() || cores.size() != streams_w.size() * split ||
         outputs % (XDNA_GROUP_OUTPUTS * split) != 0 || tile_k != XDNA_SUPER ||
         uint64_t(outputs) * tile_k / XDNA_BLOCK * XDNA_BLOCK_BYTES != object_bytes ||
@@ -618,11 +611,9 @@ bool xdna_gemv_plan(const xdna_gemv_overlay & overlay,
     const uint64_t part_y = uint64_t(shape.blocks_y) * overlay.outputs * XDNA_GEMV_ROWS_MAX * sizeof(float);
 
     xdna_instructions     instructions;
-    // Every core gets its parameters and then the lock that lets it start: objects of X after the first, rows, and
-    // for every segment its blocks, objects of a block after the first, tiles of K and format (zeros past the last).
-    // The cores of a stream take a part of every object of it, so they all get the same parameters. They go in one
-    // block write per core: one operation instead of one per word (mlir-aie writes them word by word), since every
-    // operation of a stream costs the firmware time in every command.
+    // Every core gets its parameters and then the lock that lets it start: objects of X after the first, rows, and for every segment its blocks, objects of a block after the first, tiles of K and format (zeros past the last).
+    // The cores of a stream take a part of every object of it, so they all get the same parameters.
+    // They go in one block write per core: one operation instead of one per word (mlir-aie writes them word by word), since every operation of a stream costs the firmware time in every command.
     std::vector<uint32_t> parameters(2 + 4 * size_t(overlay.n_segments), 0);
     parameters[0] = shape.objects_x - 1;
     parameters[1] = shape.rows;
@@ -792,8 +783,7 @@ bool xdna_gemv_pack_stream(const xdna_gemv_overlay & overlay,
         std::memset(at, 0, block_bytes);  // the padding of the last object of every core
         alignas(64) uint8_t piece[2304];
         for (uint32_t core = 0; core < overlay.split; core++) {
-            // the stream of pieces of this core: [tile][group of 8 outputs][piece], cut into objects of a core that
-            // alternate with those of the other cores of the stream
+            // the stream of pieces of this core: [tile][group of 8 outputs][piece], cut into objects of a core that alternate with those of the other cores of the stream
             uint64_t in_core = 0;
             for (uint32_t tile = 0; tile < shape.tiles_k; tile++) {
                 for (uint32_t group = 0; group < groups; group++) {
@@ -878,8 +868,8 @@ bool xdna_gemv_pack_x(const xdna_gemv_overlay & overlay,
                       size_t                    stride,
                       uint8_t *                 buffer) {
     // [K / 8][rows * 9 bytes, padded to a multiple of 4]: every group of 8 values of K holds that group of every row,
-    // the rows one after another; after the last group, zeros up to the whole objects of a core. Written first one
-    // object after another, and then every object of a core copied to its place as many times as a stream feeds cores.
+    // the rows one after another; after the last group, zeros up to the whole objects of a core.
+    // Written first one object after another, and then every object of a core copied to its place as many times as a stream feeds cores.
     std::memset(buffer, 0, shape.bytes_x);
     const uint32_t groups = shape.padded_k / XDNA_BLOCK;
     bool           finite = true;
@@ -901,8 +891,7 @@ bool xdna_gemv_pack_x(const xdna_gemv_overlay & overlay,
             finite = xdna_bfp16_encode(values, at + row * XDNA_BLOCK_BYTES, XDNA_ROUNDING_NEAREST) && finite;
         }
     }
-    // From the last object to the first: the copies of an object start at or past where it is written, and past every
-    // object before it, so nothing is overwritten before it is copied; its own place goes last.
+    // From the last object to the first: the copies of an object start at or past where it is written, and past every object before it, so nothing is overwritten before it is copied; its own place goes last.
     if (overlay.split > 1) {
         const uint64_t object_core = overlay.object_bytes / overlay.split;
         for (uint32_t object = shape.objects_x; object-- > 0;) {
@@ -923,8 +912,8 @@ void xdna_gemv_unpack_y(const xdna_gemv_overlay & overlay,
                         xdna_workers *            workers) {
     const uint32_t streams         = overlay.n_streams();
     const uint32_t groups_of_block = overlay.outputs / XDNA_GROUP_OUTPUTS;
-    // The buffer goes in its own order: [stream][segment][block][group of 8 outputs][8 rows][8 outputs], so every row
-    // of a group is 8 consecutive outputs, which mostly fall in one target and are copied at once. One task per stream.
+    // The buffer goes in its own order: [stream][segment][block][group of 8 outputs][8 rows][8 outputs], so every row of a group is 8 consecutive outputs, which mostly fall in one target and are copied at once.
+    // One task per stream.
     auto           stream_fn       = [&](uint32_t in_stream) {
         for (uint32_t index = 0; index < shape.n_segments; index++) {
             const xdna_gemv_segment & segment    = shape.segments[index];

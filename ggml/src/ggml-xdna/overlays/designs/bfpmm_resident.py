@@ -187,17 +187,16 @@ def bfp_mm_resident(
     type_sums = np.ndarray[(sums_c,), np.dtype[np.float32]]
     type_rtp = np.ndarray[(8 if comp_b else 4 if gdn else 2,), np.dtype[np.int32]]
 
-    # split, every transfer has its place: the sixteen input and the sixteen output channels of the shims are all in
-    # use, and the placer would put several bands of A in one memory tile (with K = 4096 a band fills 295 of its
-    # 512 KB). Row r of cores takes B through the shims of columns 2r and 2r + 1.
+    # split, every transfer has its place: the sixteen input and the sixteen output channels of the shims are all in use, and the placer would put several bands of A in one memory tile (with K = 4096 a band fills 295 of its 512 KB).
+    # Row r of cores takes B through the shims of columns 2r and 2r + 1.
     def memory(column):
         return Tile(column, 1) if split else AnyMemTile
 
     def shim(column):
         return Tile(column, 0) if split else None
 
-    # A: host -> memory tile of the column, a whole band at a time. The memory tile holds one band and sends it
-    # once for every tile of C; the cores take it one tile at a time.
+    # A: host -> memory tile of the column, a whole band at a time.
+    # The memory tile holds one band and sends it once for every tile of C; the cores take it one tile at a time.
     fifos_al3_l2 = []
     fifos_al2_l1 = []
     for col in range(COLS):
@@ -209,8 +208,7 @@ def bfp_mm_resident(
         fifos_al3_l2.append(fifo_in)
         fifos_al2_l1.append(fifo_out)
 
-    # B: host -> memory tile -> the eight cores of a row, a tile at a time; split, the memory tile joins the two
-    # halves of every tile, each from a shim channel of its own
+    # B: host -> memory tile -> the eight cores of a row, a tile at a time; split, the memory tile joins the two halves of every tile, each from a shim channel of its own
     fifos_bl3_l2 = []
     fifos_bl2_l1 = []
     for row in range(ROWS):
@@ -231,8 +229,7 @@ def bfp_mm_resident(
             fifos_bl3_l2.append(fifo)
             fifos_bl2_l1.append(fifo.cons().forward(obj_type=type_tile_b, name=f"B_L2L1_{row}", depth=DEPTH))
 
-    # C: cores -> memory tile -> host: the tiles of C of a column travel together; split, the last row of cores
-    # sends its own straight to the host
+    # C: cores -> memory tile -> host: the tiles of C of a column travel together; split, the last row of cores sends its own straight to the host
     fifos_cl2_l3 = []
     fifos_cl1_l3 = []
     fifos_cl1_l2 = [[] for _ in range(ROWS)]
@@ -295,8 +292,7 @@ def bfp_mm_resident(
         barrier.release_with_value(1)
         tiles_bf16(in_a, in_b, out_c, in_sums, matmul_kernel, last_kernel, trips_middle, trips_out)
 
-    # with --gdn 1: the same multiplication, then the rounds of the recurrence (0 of them in a multiplication, and no
-    # tile of C in a recurrence)
+    # with --gdn 1: the same multiplication, then the rounds of the recurrence (0 of them in a multiplication, and no tile of C in a recurrence)
     def core_gdn(in_row, in_col):
         def core(in_a, in_b, out_c, in_sums, matmul_kernel, last_kernel, state, kq, rest, state_out, rtp, barrier):
             barrier.wait_for_value(1)
@@ -413,8 +409,7 @@ def bfp_mm_resident(
                     matmul_kernel(elem_a, elem_b, in_sums, 0)
                 in_a.release(1)
                 in_b.release(1)
-            # the last one writes the tile of C, rounded: only now it is needed, while the previous one may still be
-            # on its way out
+            # the last one writes the tile of C, rounded: only now it is needed, while the previous one may still be on its way out
             elem_c = out_c.acquire(1)
             elem_a = in_a.acquire(1)
             elem_b = in_b.acquire(1)
@@ -446,8 +441,7 @@ def bfp_mm_resident(
     def sequence(buffer_a, buffer_b, buffer_c, handles_a, handles_b, handles_c, handles_direct):
         for row in range(ROWS):
             for col in range(COLS):
-                # tiles of K that go through the loop of the core (with C in bfloat16 the last one does not either), and
-                # tiles of C
+                # tiles of K that go through the loop of the core (with C in bfloat16 the last one does not either), and tiles of C
                 rtps[row][col][0] = tiles_k - (2 if bf16 else 1)
                 rtps[row][col][1] = blocks * tiles_out
                 if gdn:

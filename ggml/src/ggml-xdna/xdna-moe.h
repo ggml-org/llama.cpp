@@ -50,8 +50,7 @@ struct xdna_moe_segment {
     uint64_t         offset_expert = 0;  // byte offset inside the slice of one expert on a stream
 };
 
-// All experts of a tensor (or a {gate, up} pair when swiglu is true), laid out as [stream][expert][segments][objects]
-// so that stream s reads one contiguous slice of expert_bytes for any chosen expert.
+// All experts of a tensor (or a {gate, up} pair when swiglu is true), laid out as [stream][expert][segments][objects] so that stream s reads one contiguous slice of expert_bytes for any chosen expert.
 struct xdna_moe_matrix {
     uint32_t         experts     = 0;
     uint32_t         k           = 0;
@@ -124,8 +123,7 @@ bool xdna_moe_command_shape(const xdna_moe_overlay & overlay,
                             xdna_moe_command &       command,
                             std::string &            error);
 
-// Builds the instruction stream for command (buffer 0: host I/O, buffer 1: expert weights), keeping two chunks queued
-// per input channel in a 3-slot ring of shim DMA descriptors while draining Y with one linear transfer per stream.
+// Builds the instruction stream for command (buffer 0: host I/O, buffer 1: expert weights), keeping two chunks queued per input channel in a 3-slot ring of shim DMA descriptors while draining Y with one linear transfer per stream.
 bool xdna_moe_plan(const xdna_moe_overlay & overlay,
                    const xdna_moe_command & command,
                    std::vector<uint32_t> &  instructions,
@@ -134,9 +132,7 @@ bool xdna_moe_plan(const xdna_moe_overlay & overlay,
 // Writes object 0 (the 16 int32 parameters and the table of chunks) into both core halves at the start of buffer.
 void xdna_moe_write_parameters(const xdna_moe_overlay & overlay, const xdna_moe_command & command, uint8_t * buffer);
 
-// Pre-encodes one row of matrix.k floats (padded with zeros to padded_k) into xdna_moe_row_encoded_bytes(matrix) bytes
-// of bfp16ebs8, so a row shared by several routed experts is encoded only once; with norm_weights, normalises every
-// value k as (row[k] * norm_scale) * norm_weights[k] on the way.
+// Pre-encodes one row of matrix.k floats (padded with zeros to padded_k) into xdna_moe_row_encoded_bytes(matrix) bytes of bfp16ebs8, so a row shared by several routed experts is encoded only once; with norm_weights, normalises every value k as (row[k] * norm_scale) * norm_weights[k] on the way.
 uint64_t xdna_moe_row_encoded_bytes(const xdna_moe_matrix & matrix);
 bool     xdna_moe_encode_row_bfp16(const xdna_moe_matrix & matrix,
                                    const float *           row,
@@ -156,8 +152,7 @@ bool xdna_moe_write_chunk_x(const xdna_moe_overlay & overlay,
                             const float * const *    rows,
                             uint8_t *                buffer);
 
-// Encodes the Y emitted by prev_command (e.g. gate + up + SwiGLU) directly into the X objects of next_command (e.g.
-// down_exps) for the same chunks, optionally scaling every row r of total_rows by row_scales[r] (nullptr: scale 1).
+// Encodes the Y emitted by prev_command (e.g. gate + up + SwiGLU) directly into the X objects of next_command (e.g. down_exps) for the same chunks, optionally scaling every row r of total_rows by row_scales[r] (nullptr: scale 1).
 bool xdna_moe_transcode_y_to_x(const xdna_moe_overlay & overlay,
                                const xdna_moe_command & prev_command,
                                const uint8_t *          prev_buffer,
@@ -172,10 +167,9 @@ struct xdna_moe_row_out {
     bool    accumulate = false;    // false: dst[i] = scale * y[i]; true: dst[i] += scale * y[i]
 };
 
-// Reads Y of all chunks of command into rows_out (command.total_rows entries, in chunk order). Parallelized across
-// the 16 output streams, which own disjoint column ranges of dst and therefore never race even when rows accumulate
-// into the same token buffer. With init_src and init_dst, copies init_rows rows of matrix.outputs floats from
-// init_src into init_dst inside each stream's column slice before accumulating the chunks.
+// Reads Y of all chunks of command into rows_out (command.total_rows entries, in chunk order).
+// Parallelized across the 16 output streams, which own disjoint column ranges of dst and therefore never race even when rows accumulate into the same token buffer.
+// With init_src and init_dst, copies init_rows rows of matrix.outputs floats from init_src into init_dst inside each stream's column slice before accumulating the chunks.
 void xdna_moe_read_y(const xdna_moe_overlay & overlay,
                      const xdna_moe_command & command,
                      const uint8_t *          buffer,

@@ -131,8 +131,7 @@ __attribute__((target("avx2"))) void xdna_gdnp_pack_single_kq_avx2(const float *
     }
 }
 
-// v^T of a chunk and a head in groups [16 blocks of j][2 blocks of t][8 j][8 t]: every group is 8 rows of 8 tokens,
-// transposed in registers
+// v^T of a chunk and a head in groups [16 blocks of j][2 blocks of t][8 j][8 t]: every group is 8 rows of 8 tokens, transposed in registers
 __attribute__((target("avx2"))) void xdna_gdnp_pack_v_rows_avx2(const float * base, size_t token_stride, uint16_t * v) {
     for (uint32_t tb = 0; tb < 2; tb++) {
         const float * rows[8];
@@ -180,8 +179,7 @@ __attribute__((target("avx2"))) void xdna_gdnp_pack_v_rows_avx2(const float * ba
     }
 }
 
-// a row of the outputs, 16 runs of 8 floats (from[b] + at for run b) one after the other into to,
-// aligned to 32 bytes, past the cache: a whole row is whole lines, and nothing reads it soon
+// a row of the outputs, 16 runs of 8 floats (from[b] + at for run b) one after the other into to, aligned to 32 bytes, past the cache: a whole row is whole lines, and nothing reads it soon
 __attribute__((target("avx2"))) inline void xdna_gdnp_row_of16(float * to, const float * const * from, size_t at) {
     for (uint32_t b = 0; b < 16; b++) {
         _mm256_stream_ps(to + 8 * b, _mm256_loadu_ps(from[b] + at));
@@ -291,8 +289,7 @@ void xdna_gdnp_pack_chunk(const xdna_gdn_io & io,
             g[t] = float(after);
             after *= exp_arr[t];
         }
-        // Gamma[t][t'] = the product of e^g of the tokens t' + 1 to t, in the groups 00, 10 and 11, zero above the
-        // diagonal
+        // Gamma[t][t'] = the product of e^g of the tokens t' + 1 to t, in the groups 00, 10 and 11, zero above the diagonal
         uint16_t * gamma = reinterpret_cast<uint16_t *>(in0 + XDNA_AT_GAMMA + p * XDNA_GAMMA_HEAD);
         std::memset(gamma, 0, XDNA_GAMMA_HEAD);
         for (uint32_t t = 0; t < XDNA_GDN_CHUNK; t++) {

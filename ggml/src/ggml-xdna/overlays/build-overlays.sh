@@ -1,7 +1,6 @@
 #!/bin/bash
 
-# Build XDNA2 NPU overlays (xdna2-gemm-bfp16, xdna2-gemv-chain, xdna2-moe) from
-# IRON designs (designs/) and AIE2P C++ kernels (../kernels/) using mlir-aie and Peano.
+# Build XDNA2 NPU overlays (xdna2-gemm-bfp16, xdna2-gemv-chain, xdna2-moe) from IRON designs (designs/) and AIE2P C++ kernels (../kernels/) using mlir-aie and Peano.
 # Usage: bash build-overlays.sh <python-venv-with-mlir-aie-and-llvm-aie> <output-dir>
 
 set -euo pipefail

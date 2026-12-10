@@ -48,12 +48,11 @@ using xdna2_writer = aie::block_vector_output_buffer_stream<bfp16ebs8, XDNA_LANE
 using xdna2_out = bfloat16;
 #endif
 
-// A 0 the compiler cannot see. The groups of B of the last set are the same for every step of its loop, and with
-// a position it knows the compiler reads them once before the loop and keeps them in the stack: twice as slow.
+// A 0 the compiler cannot see.
+// The groups of B of the last set are the same for every step of its loop, and with a position it knows the compiler reads them once before the loop and keeps them in the stack: twice as slow.
 volatile unsigned g_zero = 0;
 
-// sum + the products of 8 rows of A by 8 columns of B, along 8 values of K: as they are, or transposed for C in
-// block floating point
+// sum + the products of 8 rows of A by 8 columns of B, along 8 values of K: as they are, or transposed for C in block floating point
 template <typename T> inline xdna2_sums xdna2_mm_bfp16_s3_mac(const T & a, const T & b, const xdna2_sums & sum) {
 #ifdef XDNA2_C_BFP16
     return mac_8x8_8x8T(b, a, sum);
@@ -62,9 +61,8 @@ template <typename T> inline xdna2_sums xdna2_mm_bfp16_s3_mac(const T & a, const
 #endif
 }
 
-// Writes a set of sums rounded into Out: into the writer of block floating point, or at at sets from out. The
-// sums that stay in Sums are stored where they are read, in the loops: through a function, the compiler forgets
-// that the two pointers of a loop do not meet, and stops overlapping its steps.
+// Writes a set of sums rounded into Out: into the writer of block floating point, or at at sets from out.
+// The sums that stay in Sums are stored where they are read, in the loops: through a function, the compiler forgets that the two pointers of a loop do not meet, and stops overlapping its steps.
 template <typename TOut> inline void xdna2_mm_bfp16_s3_write_out(const xdna2_sums & sum, TOut & out, unsigned at) {
 #ifdef XDNA2_C_BFP16
     out.push(sum.template to_vector<bfp16ebs8>());
@@ -74,8 +72,7 @@ template <typename TOut> inline void xdna2_mm_bfp16_s3_write_out(const xdna2_sum
 }
 
 #ifdef XDNA2_C_ROWS
-// Writes a set of sums rounded into Out as 8 rows of 8 values: out is the first one, and the rows of the tile are
-// XDNA2_DIM_N values apart (16-byte stores at 16-byte boundaries)
+// Writes a set of sums rounded into Out as 8 rows of 8 values: out is the first one, and the rows of the tile are XDNA2_DIM_N values apart (16-byte stores at 16-byte boundaries)
 inline void xdna2_mm_bfp16_s3_write_rows(const xdna2_sums & sum, bfloat16 * out) {
     const aie::vector<bfloat16, XDNA_LANES> values = sum.template to_vector<bfloat16>();
 #    pragma clang loop                      unroll(full)
@@ -85,9 +82,7 @@ inline void xdna2_mm_bfp16_s3_write_rows(const xdna2_sums & sum, bfloat16 * out)
 }
 #endif
 
-// The steps of the sets of 3. in_in and in_sums are the same sums: two pointers that the compiler takes for different
-// memory, so that it reads the sums of a step before it writes the ones of the step before (every step reads and
-// writes its own).
+// The steps of the sets of 3. in_in and in_sums are the same sums: two pointers that the compiler takes for different memory, so that it reads the sums of a step before it writes the ones of the step before (every step reads and writes its own).
 template <bool from_zero, bool to_out, typename TOut>
 inline void xdna2_mm_bfp16_s3_three(const bfp16ebs8 * __restrict in_a,
                                     const bfp16ebs8 * __restrict b,
@@ -154,8 +149,7 @@ inline void xdna2_mm_bfp16_s3_three(const bfp16ebs8 * __restrict in_a,
     }
 }
 
-// The steps of the last set, of 2 groups of columns: two sets of sums, one per group, every one taking a multiply
-// every 2 cycles, which leaves the multiplier waiting one cycle in three (about 72 % of the cycles).
+// The steps of the last set, of 2 groups of columns: two sets of sums, one per group, every one taking a multiply every 2 cycles, which leaves the multiplier waiting one cycle in three (about 72 % of the cycles).
 template <bool from_zero, bool to_out, typename TOut>
 inline void xdna2_mm_bfp16_s3_two(const bfp16ebs8 * __restrict in_a,
                                   const bfp16ebs8 * __restrict b,
@@ -211,9 +205,9 @@ inline void xdna2_mm_bfp16_s3_two(const bfp16ebs8 * __restrict in_a,
     }
 }
 
-// One tile: the steps of the sets of 3, then the ones of the last set. Out is written in the same order as Sums.
-// Its pointers carry no __restrict: in_sums goes into every loop as two pointers, and with one here the compiler
-// stops overlapping the steps of the loops that add up (87 cycles for 48 multiplies instead of 60).
+// One tile: the steps of the sets of 3, then the ones of the last set.
+// Out is written in the same order as Sums.
+// Its pointers carry no __restrict: in_sums goes into every loop as two pointers, and with one here the compiler stops overlapping the steps of the loops that add up (87 cycles for 48 multiplies instead of 60).
 template <bool from_zero, bool to_out>
 inline void xdna2_mm_bfp16_s3_multiply(const bfp16ebs8 * a, const bfp16ebs8 * b, float * sums, xdna2_out * out) {
     constexpr unsigned first_part = XDNA_ROW_GROUPS * XDNA_SETS * 3;  // groups of 8 x 8 of the sets of 3
@@ -290,9 +284,7 @@ inline aie::vector<bfloat16, 64> xdna2_mm_bfp16_s3_repeat8_from16(const aie::vec
     return xdna2_mm_bfp16_s3_repeat8_bf16(aie::concat(pair, pair).template cast_to<bfloat16>());
 }
 
-// decodes a 6912-byte Q6_K tile (is_q8 == false, 8 column-groups of 864 bytes) or an 8704-byte Q8_0
-// tile (is_q8 == true, 8 column-groups of 1088 bytes) in-place into the 9216-byte bfp16 tile order of XDNA_SETS
-// ([set][k = 0..15][j = 0..count-1]), working from set 2 down to set 0 so unread sets are untouched.
+// decodes a 6912-byte Q6_K tile (is_q8 == false, 8 column-groups of 864 bytes) or an 8704-byte Q8_0 tile (is_q8 == true, 8 column-groups of 1088 bytes) in-place into the 9216-byte bfp16 tile order of XDNA_SETS ([set][k = 0..15][j = 0..count-1]), working from set 2 down to set 0 so unread sets are untouched.
 __attribute__((noinline)) void xdna2_mm_bfp16_s3_decode_tile_comp(uint8_t * b, uint8_t * scratch, bool is_q8) {
     alignas(32) uint8_t             set_arr[2 * XDNA_Q6_K_COL_BYTES];
     const aie::rounding_mode        saved    = aie::swap_rounding(aie::rounding_mode::conv_even);
@@ -472,8 +464,7 @@ void xdna2_mm_bfp16_s3_last(bfp16ebs8 * __restrict a,
                             float * __restrict sums,
                             xdna2_out * __restrict out) {
 #    endif
-    // The core starts in the rounding mode floor, which would push every value of C down by half a step on average:
-    // to the nearest, ties to even, for this call only.
+    // The core starts in the rounding mode floor, which would push every value of C down by half a step on average: to the nearest, ties to even, for this call only.
     const aie::rounding_mode saved = aie::swap_rounding(aie::rounding_mode::conv_even);
     xdna2_mm_bfp16_s3_multiply<false, true>(a, b, sums, out);
     aie::set_rounding(saved);

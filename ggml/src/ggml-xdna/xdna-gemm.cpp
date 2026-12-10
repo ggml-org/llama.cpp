@@ -52,10 +52,8 @@ const uint32_t XDNA_DESCRIPTOR_VALID        = 0x80000000;
 const uint32_t XDNA_DESCRIPTOR_ACQUIRE      = 0x00008000;
 const uint32_t XDNA_QUEUE_REPEAT_SHIFT      = 16;
 
-// Sets, in the memory tile that keeps the band of A of a stream, how long the band is and how many times it goes
-// to the cores before the next one may come in. The two channels of the band wait with what the overlay, or the
-// multiplication before, left in them, so they are stopped, set and started again, in the order mlir-aie uses
-// to re-arm a fifo that lives in a memory tile.
+// Sets, in the memory tile that keeps the band of A of a stream, how long the band is and how many times it goes to the cores before the next one may come in.
+// The two channels of the band wait with what the overlay, or the multiplication before, left in them, so they are stopped, set and started again, in the order mlir-aie uses to re-arm a fifo that lives in a memory tile.
 void xdna_gemm_arm_band(xdna_instructions &       instructions,
                         const xdna_overlay_band & band,
                         uint32_t                  words,
@@ -72,9 +70,8 @@ void xdna_gemm_arm_band(xdna_instructions &       instructions,
     instructions.mask_write(tile, control_out, XDNA_MEM_CHANNEL_RESET, XDNA_MEM_CHANNEL_RESET);
     instructions.mask_write(tile, control_out, 0, XDNA_MEM_CHANNEL_RESET);
 
-    // The band is words long, coming in and going out. The descriptor that receives it takes sends from the lock
-    // of free sends and gives sends to the lock of owed sends; the one that sends it takes one and gives one back,
-    // which the overlay already says.
+    // The band is words long, coming in and going out.
+    // The descriptor that receives it takes sends from the lock of free sends and gives sends to the lock of owed sends; the one that sends it takes one and gives one back, which the overlay already says.
     instructions.write_reg(tile, descriptor_in, words);
     instructions.write_reg(tile, descriptor_in + XDNA_MEM_DESCRIPTOR_LOCKS,
                            XDNA_DESCRIPTOR_VALID | (sends << 24) | ((XDNA_MEM_OWN_LOCKS + band.lock_full) << 16) |
@@ -105,8 +102,7 @@ uint64_t xdna_gemm_output_bytes(const xdna_overlay & overlay, uint64_t sums) {
 
 }  // namespace
 
-// Tiles of K every tile of C takes outside of the loop of a core: the first one, which starts the sums, and with C
-// in bfloat16 also the last one, which writes them rounded.
+// Tiles of K every tile of C takes outside of the loop of a core: the first one, which starts the sums, and with C in bfloat16 also the last one, which writes them rounded.
 uint32_t xdna_gemm_tiles_k_outside(const xdna_overlay & overlay) {
     return overlay.output == XDNA_GEMM_OUTPUT_F32 ? 1 : 2;
 }
@@ -126,8 +122,7 @@ bool xdna_gemm_plan_fn(const xdna_overlay & overlay,
     const uint32_t streams_a   = by_columns ? overlay.core_columns : overlay.core_rows;
     const uint32_t streams_b   = by_columns ? overlay.core_rows : overlay.core_columns;
     const uint32_t streams_c   = overlay.core_columns;
-    // Split, every tile of B comes in pieces, each through a stream of its own (the pieces of the side s of the grid
-    // go through the streams s * split ...), and the last row of cores sends its tiles of C straight to the host.
+    // Split, every tile of B comes in pieces, each through a stream of its own (the pieces of the side s of the grid go through the streams s * split ...), and the last row of cores sends its tiles of C straight to the host.
     const uint32_t split       = overlay.split;
     const bool     direct      = split == 2;
     const uint32_t rows_joined = overlay.core_rows - (direct ? 1 : 0);  // rows of cores whose C a memory tile joins
@@ -193,8 +188,7 @@ bool xdna_gemm_plan_fn(const xdna_overlay & overlay,
         error = "the multiplication is too large for the counters of the cores";
         return false;
     }
-    // with strips of C, the turns of a row block are the iterations of the descriptor of its drain,
-    // and 4 strips the step from one turn to the next
+    // with strips of C, the turns of a row block are the iterations of the descriptor of its drain, and 4 strips the step from one turn to the next
     if (overlay.rows_c == 1 &&
         (!by_columns || direct || tiles_out > XDNA_SHIM_ITERATIONS_MAX ||
          streams_b * xdna_gemm_output_bytes(overlay, uint64_t(m) * tile_n) / 4 > XDNA_SHIM_STRIDE_MAX)) {
@@ -233,8 +227,7 @@ bool xdna_gemm_plan_fn(const xdna_overlay & overlay,
         }
     }
 
-    // Every core gets its two counters and then the lock that lets it start: the tiles of K of every tile of C that
-    // go through its loop, and the tiles of C.
+    // Every core gets its two counters and then the lock that lets it start: the tiles of K of every tile of C that go through its loop, and the tiles of C.
     for (uint32_t row = 0; row < overlay.core_rows; row++) {
         for (uint32_t column = 0; column < overlay.core_columns; column++) {
             const xdna_overlay_core & core = overlay.cores[size_t(row) * overlay.core_columns + column];
@@ -259,8 +252,7 @@ bool xdna_gemm_plan_fn(const xdna_overlay & overlay,
 
     xdna_shim_dma dma(instructions, overlay.columns);
 
-    // The transfers of a row block are queued together, and those of XDNA_IN_FLIGHT row blocks are in the queues at
-    // once: the ones of a row block are waited for once the next XDNA_IN_FLIGHT - 1 have been queued.
+    // The transfers of a row block are queued together, and those of XDNA_IN_FLIGHT row blocks are in the queues at once: the ones of a row block are waited for once the next XDNA_IN_FLIGHT - 1 have been queued.
     std::deque<std::vector<xdna_shim_task>> in_flight;
     auto                                    finish_fn = [&](const std::vector<xdna_shim_task> & tasks) {
         for (const xdna_shim_task & task : tasks) {
@@ -296,11 +288,8 @@ bool xdna_gemm_plan_fn(const xdna_overlay & overlay,
         // what a column of cores gives back in this row block: its part of C, which is waited for
         auto push_c_fn = [&](uint32_t in_column) {
             if (overlay.rows_c == 1) {
-                // as strips of C, [N / tile_n][M][tile_n]. A turn is the tiles of the 4 rows of cores one
-                // after the other, every tile as its rows, so every tile is its 64 rows of a strip, 8 KB in a row: the rows
-                // of a tile go one after the other, every tile to the strip of the row of cores before plus one, and every
-                // turn 4 strips on. (Written as the rows of C, in runs of one row of a tile, 128 bytes, the shims were 49 %
-                // slower than one run a column, with 512 x 2560 x 9216.)
+                // as strips of C, [N / tile_n][M][tile_n].
+                // A turn is the tiles of the 4 rows of cores one after the other, every tile as its rows, so every tile is its 64 rows of a strip, 8 KB in a row: the rows of a tile go one after the other, every tile to the strip of the row of cores before plus one, and every turn 4 strips on. (Written as the rows of C, in runs of one row of a tile, 128 bytes, the shims were 49 % slower than one run a column, with 512 x 2560 x 9216.)
                 const uint64_t     row_bytes   = xdna_gemm_output_bytes(overlay, tile_n);
                 const uint64_t     strip_bytes = xdna_gemm_output_bytes(overlay, uint64_t(m) * tile_n);
                 xdna_shim_transfer transfer;
@@ -421,8 +410,7 @@ bool xdna_gdn_plan(const xdna_overlay & overlay,
         error = "the recurrence needs rounds and groups";
         return false;
     }
-    // with bands the host can set, a band of 6 objects sent once; without them, the overlay has to be built for it
-    // (-K 768 -N 256, which the tests of bfpmm_resident.py --test gdn use)
+    // with bands the host can set, a band of 6 objects sent once; without them, the overlay has to be built for it (-K 768 -N 256, which the tests of bfpmm_resident.py --test gdn use)
     const uint32_t band_words = XDNA_GDN_BAND * XDNA_GDN_TILE / 4;
     const bool     arm_bands  = !overlay.bands.empty();
     if (arm_bands) {
@@ -485,8 +473,7 @@ bool xdna_gdn_plan(const xdna_overlay & overlay,
         tasks.push_back(task);
         return true;
     };
-    // what every column gives back, then its bands, then the chunks of every row: those of the head of keys r / 2 of
-    // every round, which both rows of a head of keys read
+    // what every column gives back, then its bands, then the chunks of every row: those of the head of keys r / 2 of every round, which both rows of a head of keys read
     for (uint32_t column = 0; column < columns; column++) {
         if (!push_fn(overlay.streams_c[column], XDNA_DIRECTION_TO_MEMORY, XDNA_BUFFER_C, column * column_bytes_c,
                      column_bytes_c, 1, 0, true)) {
@@ -537,8 +524,8 @@ uint32_t xdna_gemm_streams_b(const xdna_overlay & overlay) {
     return overlay.layout == XDNA_GEMM_LAYOUT_COLUMNS ? overlay.core_rows : overlay.core_columns;
 }
 
-// The order of the groups of 8 x 8 values in a tile of A or of B transposed, as the kernel of the overlay reads them
-// (see its source). A group is 8 rows (of A, or of B transposed: outputs) by 8 values along K.
+// The order of the groups of 8 x 8 values in a tile of A or of B transposed, as the kernel of the overlay reads them (see its source).
+// A group is 8 rows (of A, or of B transposed: outputs) by 8 values along K.
 enum xdna_tile_order {
     XDNA_TILE_ORDER_PAIRS,  // xdna2_mm_bfp16: [rows / 16][K / 16][2 groups of rows][2 groups along K]
     XDNA_TILE_ORDER_ROWS,   // xdna2_mm_bfp16_s3, A: [rows / 8][K / 8]
@@ -550,9 +537,7 @@ bool xdna_gemm_steps3_impl(const xdna_overlay & overlay) {
     return overlay.kernel == "xdna2_mm_bfp16_s3";
 }
 
-// Calls block(group of rows, group of columns) for every 8 x 8 of a tile of C, in the order the kernel of the
-// overlay writes them: by pairs of groups (xdna2_mm_bfp16), or by groups of rows and sets of 3 groups of columns,
-// with the last set of 2 after all of them (xdna2_mm_bfp16_s3).
+// Calls block(group of rows, group of columns) for every 8 x 8 of a tile of C, in the order the kernel of the overlay writes them: by pairs of groups (xdna2_mm_bfp16), or by groups of rows and sets of 3 groups of columns, with the last set of 2 after all of them (xdna2_mm_bfp16_s3).
 template <typename F>
 void xdna_gemm_for_each_block(bool steps3, uint32_t row_groups, uint32_t column_groups, F && block) {
     if (steps3) {
@@ -588,8 +573,8 @@ uint32_t xdna_gemm_round_up(uint32_t value, uint32_t step) {
     return rounded > 0xffffffffu ? 0 : uint32_t(rounded);
 }
 
-// Encodes the 8 values of a matrix of rows x columns floats, its rows stride floats apart, that start at the row
-// row and the column in_column. What falls outside the matrix is zeros.
+// Encodes the 8 values of a matrix of rows x columns floats, its rows stride floats apart, that start at the row row and the column in_column.
+// What falls outside the matrix is zeros.
 bool xdna_gemm_pack_block(const float *         matrix,
                           uint32_t              rows,
                           uint32_t              columns,
@@ -610,8 +595,8 @@ bool xdna_gemm_pack_block(const float *         matrix,
         return xdna_bfp16_encode(normed, block, rounding);
     }
     if (row >= rows || column >= columns) {
-        // Outside the matrix: 8 zeros, which either rounding encodes as an exponent of 0 and mantissas of 0. Most of
-        // a multiplication of a few rows is this, so it does not go through the encoder.
+        // Outside the matrix: 8 zeros, which either rounding encodes as an exponent of 0 and mantissas of 0.
+        // Most of a multiplication of a few rows is this, so it does not go through the encoder.
         std::memset(block, 0, XDNA_BLOCK_BYTES);
         return true;
     }
@@ -625,9 +610,8 @@ bool xdna_gemm_pack_block(const float *         matrix,
     return xdna_bfp16_encode(values, block, rounding);
 }
 
-// Writes the tile of a matrix (its rows stride floats apart) whose first row is row and whose first column, along
-// K, is in_column, group by group of 8 rows by 8 values of K in the order order (see xdna_tile_order), every group as
-// its 8 rows. It returns where the next tile goes, or nullptr when a value is not finite.
+// Writes the tile of a matrix (its rows stride floats apart) whose first row is row and whose first column, along K, is in_column, group by group of 8 rows by 8 values of K in the order order (see xdna_tile_order), every group as its 8 rows.
+// It returns where the next tile goes, or nullptr when a value is not finite.
 uint8_t * xdna_gemm_pack_tile(const float *         matrix,
                               uint32_t              rows,
                               uint32_t              columns,
@@ -653,8 +637,7 @@ uint8_t * xdna_gemm_pack_tile(const float *         matrix,
         if (rounding == XDNA_ROUNDING_NEAREST && row + XDNA_BLOCK <= rows && column + XDNA_BLOCK <= columns) {
             // 8 rows of the same 8 columns, all of them inside the matrix: the fast encoder takes them at once
             if (norm != nullptr) {
-                // normalised first, (value * scale of its row) * weight of its column, as the encoder reads them (llama.cpp-
-                // xdna; before, value by value into a temporary, with scalar products)
+                // normalised first, (value * scale of its row) * weight of its column, as the encoder reads them (llama.cpp- xdna; before, value by value into a temporary, with scalar products)
                 finite = xdna_bfp16_encode_nearest_normed(matrix + row * stride + column, stride, XDNA_BLOCK,
                                                           norm->scales + row, norm->weights + column, at) &&
                          finite;
@@ -708,9 +691,7 @@ uint8_t * xdna_gemm_pack_tile(const float *         matrix,
 // values from which a conversion is shared between the threads: under it, waking them costs more than it saves
 const uint64_t XDNA_SHARED_VALUES = 1u << 18;
 
-// Pieces to cut every one of parts parts of a conversion into, each of steps steps, so that the threads of workers
-// get about 4 pieces each: with a batch of 512 rows a conversion has 8 parts (bands of A, columns of cores), one per
-// thread, and the threads that run slower (half of the cores of this processor) left the others waiting.
+// Pieces to cut every one of parts parts of a conversion into, each of steps steps, so that the threads of workers get about 4 pieces each: with a batch of 512 rows a conversion has 8 parts (bands of A, columns of cores), one per thread, and the threads that run slower (half of the cores of this processor) left the others waiting.
 uint32_t xdna_gemm_pieces(const xdna_workers * workers, uint32_t parts, uint32_t steps) {
     const uint32_t threads = workers != nullptr ? workers->get_threads() : 1;
     if (threads <= 1 || parts == 0 || steps <= 1) {
@@ -789,8 +770,7 @@ bool xdna_gemm_limits(const xdna_overlay & overlay, uint32_t & in_max_k, uint32_
             error = "the overlay keeps the bands of A in its memory tiles but does not say how to set them";
             return false;
         }
-        // A band of A, tile_m rows of K values, has to fit in the buffer of its memory tile and in the length of a
-        // buffer descriptor, and a lock counts how many times it goes to the cores.
+        // A band of A, tile_m rows of K values, has to fit in the buffer of its memory tile and in the length of a buffer descriptor, and a lock counts how many times it goes to the cores.
         const uint64_t words = overlay.band_words < XDNA_MEM_LENGTH_MAX ? overlay.band_words : XDNA_MEM_LENGTH_MAX;
         const uint64_t fits =
             words * 4 * XDNA_BLOCK / (uint64_t(XDNA_BLOCK_BYTES) * overlay.tile_m) / overlay.tile_k * overlay.tile_k;
@@ -890,7 +870,8 @@ bool xdna_gemm_pack_b(const xdna_overlay &    overlay,
                       xdna_rounding           rounding,
                       xdna_workers *          workers) {
     // [streams of B][turns of the stream][tiles along K][tile]: the stream s carries the tile columns s, s + streams...
-    // Every tile column is a stretch of the buffer of its own. Split, [streams of B][pieces][turns][tiles along K]
+    // Every tile column is a stretch of the buffer of its own.
+    // Split, [streams of B][pieces][turns][tiles along K]
     // [piece of a tile]: every piece of the tiles of a stream goes through a stream of the overlay of its own.
     const uint32_t        streams      = xdna_gemm_streams_b(overlay);
     const uint32_t        split        = overlay.split;
@@ -1251,8 +1232,7 @@ inline float xdna_gemm_sum_of(const uint16_t * at) {
     return xdna_bf16_to_float(*at);
 }
 
-// Writes 8 sums of C as floats at to, which is aligned to 16 bytes: past the cache when it can, as C is written
-// once and is larger than the cache, and a store into the cache first reads the line it goes to.
+// Writes 8 sums of C as floats at to, which is aligned to 16 bytes: past the cache when it can, as C is written once and is larger than the cache, and a store into the cache first reads the line it goes to.
 inline void xdna_gemm_write_eight(float * to, const float * from) {
 #if defined(__x86_64__)
     _mm_stream_ps(to, _mm_loadu_ps(from));
@@ -1276,8 +1256,7 @@ inline void xdna_gemm_write_eight(float * to, const uint16_t * from) {
 #endif
 }
 
-// Adds 8 sums of C to the 8 floats at to: the pieces of a matrix along its inputs after the first, in the order
-// they come (the first one is written, the others added one after the other).
+// Adds 8 sums of C to the 8 floats at to: the pieces of a matrix along its inputs after the first, in the order they come (the first one is written, the others added one after the other).
 inline void xdna_gemm_add_eight(float * to, const float * from) {
     for (uint32_t i = 0; i < 8; i++) {
         to[i] += from[i];
@@ -1297,8 +1276,7 @@ inline void xdna_gemm_add_eight(float * to, const uint16_t * from) {
 #endif
 }
 
-// 8 sums of C with a residual sum: to[i] = (base[i] + sum) + also[i], or sum + also[i] when
-// base is null (see xdna_gemm_target). to can be base or also: the 8 values are read before they are written.
+// 8 sums of C with a residual sum: to[i] = (base[i] + sum) + also[i], or sum + also[i] when base is null (see xdna_gemm_target). to can be base or also: the 8 values are read before they are written.
 inline void xdna_gemm_residual_eight(float * to, const float * base, const float * from, const float * also) {
     float values[8];
     for (uint32_t i = 0; i < 8; i++) {
@@ -1410,8 +1388,7 @@ __attribute__((target("avx2"))) inline void xdna_gemm_load_bf16_pair_run_avx2(co
 }
 #endif
 
-// a row of count sums of C into the floats at to; past the cache from the first float aligned to
-// 16 bytes (see xdna_gemm_write_eight)
+// a row of count sums of C into the floats at to; past the cache from the first float aligned to 16 bytes (see xdna_gemm_write_eight)
 template <typename T> void xdna_gemm_write_row(float * to, const T * from, uint64_t count) {
     uint64_t i = 0;
 #if defined(__x86_64__)
@@ -1457,8 +1434,7 @@ template <typename T> void xdna_gemm_add_row(float * to, const T * from, uint64_
     }
 }
 
-// the same with a residual sum: to[i] = (base[i] + sum) + also[i], or sum + also[i] when base is null, as
-// xdna_gemm_residual_eight
+// the same with a residual sum: to[i] = (base[i] + sum) + also[i], or sum + also[i] when base is null, as xdna_gemm_residual_eight
 template <typename T>
 void xdna_gemm_residual_row(float * to, const float * base, const T * from, const float * also, uint64_t count) {
     uint64_t i = 0;
@@ -1480,11 +1456,8 @@ void xdna_gemm_residual_row(float * to, const float * base, const T * from, cons
     }
 }
 
-// C as strips of the width of a tile (xdna_overlay::rows_c), [padded N / width][padded M][width]
-// sums: pieces of groups of XDNA_STRIP_GROUP strips and of their rows for the threads, about 4 a thread, and every piece
-// calls run(first row, end row, first strip, end strip). A row of a group is then a run of XDNA_STRIP_GROUP * width
-// values of its row of a target (2 KB of floats with tiles of 64), not one of width: a run of 256 bytes in every row
-// read C 0.51 ms for 512 x 9216, the group of 8, 0.40.
+// C as strips of the width of a tile (xdna_overlay::rows_c), [padded N / width][padded M][width] sums: pieces of groups of XDNA_STRIP_GROUP strips and of their rows for the threads, about 4 a thread, and every piece calls run(first row, end row, first strip, end strip).
+// A row of a group is then a run of XDNA_STRIP_GROUP * width values of its row of a target (2 KB of floats with tiles of 64), not one of width: a run of 256 bytes in every row read C 0.51 ms for 512 x 9216, the group of 8, 0.40.
 constexpr uint64_t XDNA_STRIP_GROUP = 8;
 
 template <typename F>
@@ -1524,11 +1497,7 @@ void xdna_gemm_for_each_strip(const xdna_gemm_shape & shape,
 // the most columns a strip can have for the short convolution of a target (xdna_gemm_conv_strips)
 constexpr uint64_t XDNA_CONV_MAX_WIDTH = 64;
 
-// the short convolution of a target (xdna_gemm_target::conv_weights) and its SiLU for the rows
-// first_row to end_row of the strips first_strip to end_strip, strip after strip: with bfloat16 and vectors, the rows
-// from the fourth on in one call (xdna_conv_rows_bf16: every value of C read by the 4 rows whose tap it is, the 3 after
-// the first time from the cache, and converted in the registers); the first 3 rows, which take the old states, and
-// every row without such vectors, as floats one by one; and the last 3 rows as they are into conv_tail
+// the short convolution of a target (xdna_gemm_target::conv_weights) and its SiLU for the rows first_row to end_row of the strips first_strip to end_strip, strip after strip: with bfloat16 and vectors, the rows from the fourth on in one call (xdna_conv_rows_bf16: every value of C read by the 4 rows whose tap it is, the 3 after the first time from the cache, and converted in the registers); the first 3 rows, which take the old states, and every row without such vectors, as floats one by one; and the last 3 rows as they are into conv_tail
 template <typename T>
 void xdna_gemm_conv_strips(const xdna_gemm_shape &  shape,
                            const T *                buffer,
@@ -1643,8 +1612,7 @@ void xdna_gemm_conv_strips(const xdna_gemm_shape &  shape,
     }
 }
 
-// every row of every target from its strips of C, with the same arithmetic as xdna_gemm_unpack_c_impl, so the same floats: a strip
-// is read in order, and every row of it goes to a run of its row of a target
+// every row of every target from its strips of C, with the same arithmetic as xdna_gemm_unpack_c_impl, so the same floats: a strip is read in order, and every row of it goes to a run of its row of a target
 template <typename T>
 void xdna_gemm_unpack_strips(const xdna_overlay &     overlay,
                              const xdna_gemm_shape &  shape,
@@ -1694,8 +1662,7 @@ void xdna_gemm_unpack_strips(const xdna_overlay &     overlay,
         });
 }
 
-// T is the type of a sum of C as the overlay gives it back: float, uint16_t for bfloat16, or uint8_t for block
-// floating point, where every 8 x 8 sums are 8 blocks of 9 bytes, one for the 8 rows of every column.
+// T is the type of a sum of C as the overlay gives it back: float, uint16_t for bfloat16, or uint8_t for block floating point, where every 8 x 8 sums are 8 blocks of 9 bytes, one for the 8 rows of every column.
 template <typename T>
 void xdna_gemm_unpack_c_impl(const xdna_overlay &     overlay,
                              const xdna_gemm_shape &  shape,
@@ -1712,9 +1679,7 @@ void xdna_gemm_unpack_c_impl(const xdna_overlay &     overlay,
     }
     // [columns of cores][row blocks][turns][rows of cores][tile], the tile as the kernel keeps it:
     // [rows / 16][columns / 16][2 groups of rows][2 groups of columns][8 rows][8 columns]
-    // (in block floating point, [8 columns][8 rows] in every 8 x 8)
-    // What a column of cores gives in a row block is a stretch of the buffer of its own, and so are the values of
-    // C it holds: with A by columns, the rows of a band; with A by rows, the columns of its part of B.
+    // (in block floating point, [8 columns][8 rows] in every 8 x 8) What a column of cores gives in a row block is a stretch of the buffer of its own, and so are the values of C it holds: with A by columns, the rows of a band; with A by rows, the columns of its part of B.
     // Split, the last row of cores gives its tiles in stretches of their own, [columns of cores][row blocks][turns]
     // [tile], after all the others, which then hold the tiles of the other rows of cores.
     const bool         by_columns  = overlay.layout == XDNA_GEMM_LAYOUT_COLUMNS;
@@ -1842,12 +1807,7 @@ void xdna_gemm_unpack_c_impl(const xdna_overlay &     overlay,
     });
 }
 
-// The C of two multiplications of the same shape, the gate and the up of a feed-forward layer, read together: their
-// buffers have the same layout, so every 8 x 8 of one is at the same place in the other. silu(gate) * up of every
-// value goes into the target (see xdna_gemm_unpack_swiglu).
-// the same for C as strips (xdna_overlay::rows_c): every run of a row of the target from the same
-// run of the gate and of the up, made floats for xdna_swiglu, which picks the vector or the scalar arithmetic of
-// every value by its column, so the runs give the same floats as the whole row
+// The C of two multiplications of the same shape, the gate and the up of a feed-forward layer, read together: their buffers have the same layout, so every 8 x 8 of one is at the same place in the other. silu(gate) * up of every value goes into the target (see xdna_gemm_unpack_swiglu). the same for C as strips (xdna_overlay::rows_c): every run of a row of the target from the same run of the gate and of the up, made floats for xdna_swiglu, which picks the vector or the scalar arithmetic of every value by its column, so the runs give the same floats as the whole row
 template <typename T>
 void xdna_gemm_unpack_swiglu_strips(const xdna_overlay &     overlay,
                                     const xdna_gemm_shape &  shape,
@@ -1981,8 +1941,7 @@ void xdna_gemm_unpack_swiglu_impl(const xdna_overlay &     overlay,
     xdna_gemm_for_each(workers, shared, parts * n_pieces, part_fn);
 }
 
-// whether a piece of the rows of a SwiGLU is whole tiles of K for m rows (see xdna_gemm_pack_swiglu),
-// and its shape as A
+// whether a piece of the rows of a SwiGLU is whole tiles of K for m rows (see xdna_gemm_pack_swiglu), and its shape as A
 bool xdna_gemm_swiglu_piece_shape(const xdna_overlay &      overlay,
                                   uint32_t                  m,
                                   const xdna_swiglu_piece & piece,
@@ -1992,8 +1951,7 @@ bool xdna_gemm_swiglu_piece_shape(const xdna_overlay &      overlay,
            xdna_gemm_shape_fn(overlay, m, piece.count, 1, shape_a, ignored) && shape_a.padded_k == piece.count;
 }
 
-// the tiles of K of a piece inside the columns row_first to row_first + outputs, first_tile to
-// end_tile; false when one of them is only partly inside
+// the tiles of K of a piece inside the columns row_first to row_first + outputs, first_tile to end_tile; false when one of them is only partly inside
 bool xdna_gemm_swiglu_tiles(const xdna_overlay &      overlay,
                             const xdna_swiglu_piece & piece,
                             uint64_t                  row_first,
@@ -2021,10 +1979,8 @@ bool xdna_gemm_swiglu_tiles(const xdna_overlay &      overlay,
     return true;
 }
 
-// see xdna_gemm_pack_swiglu. Every tile of A of a piece inside the columns of this C is a task: its
-// rows, from the strips of the gate and the up in runs of a strip made floats, into xdna_swiglu by rows of a tile of K
-// (which picks the vector or the scalar arithmetic of every value by its column, as xdna_gemm_unpack_swiglu_strips relies on), and
-// the tile of floats into xdna_gemm_pack_tile as xdna_gemm_pack_a calls it, rows past shape.m as zeros.
+// see xdna_gemm_pack_swiglu.
+// Every tile of A of a piece inside the columns of this C is a task: its rows, from the strips of the gate and the up in runs of a strip made floats, into xdna_swiglu by rows of a tile of K (which picks the vector or the scalar arithmetic of every value by its column, as xdna_gemm_unpack_swiglu_strips relies on), and the tile of floats into xdna_gemm_pack_tile as xdna_gemm_pack_a calls it, rows past shape.m as zeros.
 template <typename T>
 bool xdna_gemm_pack_swiglu_impl(const xdna_overlay &      overlay,
                                 const xdna_gemm_shape &   shape,
@@ -2312,8 +2268,7 @@ bool xdna_gemm_pack_attn_q(const xdna_overlay &    overlay,
         (in_rows.split && in_rows.dim % XDNA_BLOCK != 0)) {
         return false;
     }
-    // [bands of tile_m rows][tiles along K][tile], as xdna_gemm_pack_a writes A: every tile is a task, its rows gathered
-    // from Q (times the scale) into a tile of floats and converted from there as xdna_gemm_pack_a converts them
+    // [bands of tile_m rows][tiles along K][tile], as xdna_gemm_pack_a writes A: every tile gathers and scales its rows from Q before encoding to BFP16
     const uint32_t        bands      = shape.padded_m / tile_m;
     const uint32_t        tiles      = shape.padded_k / tile_k;
     const uint64_t        tile_bytes = uint64_t(tile_m) * tile_k / XDNA_BLOCK * XDNA_BLOCK_BYTES;
@@ -2380,8 +2335,7 @@ bool xdna_gemm_pack_b_halves(const xdna_overlay &    overlay,
          (stride_k != 1 || split_dim % XDNA_BLOCK != 0 || shape.k != 3 * split_dim || valid_k != 3 * split_dim))) {
         return false;
     }
-    // the layout of xdna_gemm_pack_b without a split: [streams of B][turns of the stream][tiles along K][tile], every
-    // tile a task
+    // the layout of xdna_gemm_pack_b without a split: [streams of B][turns of the stream][tiles along K][tile], every tile a task
     const uint32_t        tile_n       = overlay.tile_n;
     const uint32_t        tile_k       = overlay.tile_k;
     const uint32_t        streams      = xdna_gemm_streams_b(overlay);
@@ -2542,9 +2496,8 @@ bool xdna_gemm_pack_attn_p(const xdna_overlay &      overlay,
         bands         = shape_a.padded_m / tile_m;
     }
 
-    // Every band of rows is a task: the largest score of each of its rows, from all its strips (every strip of a band is
-    // a stretch of the buffer of its own), and then its tiles of P, piece after piece in the order of the keys, with
-    // that part of S still in the cache, and the sums of its rows in that order. The bands past the rows are zeros.
+    // Every band of rows is a task: the largest score of each of its rows, from all its strips (every strip of a band is a stretch of the buffer of its own), and then its tiles of P, piece after piece in the order of the keys, with that part of S still in the cache, and the sums of its rows in that order.
+    // The bands past the rows are zeros.
     std::atomic<bool> finite(true);
     xdna_gemm_for_each(workers, shared, bands, [&](uint32_t band) {
         thread_local std::vector<float> tile;

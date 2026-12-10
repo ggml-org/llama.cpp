@@ -200,8 +200,7 @@ __attribute__((target("avx2,fma"))) __m256 xdna_glu_silu_of8(__m256 x) {
     return _mm256_div_ps(x, _mm256_add_ps(_mm256_set1_ps(1), xdna_glu_exp8(_mm256_sub_ps(_mm256_setzero_ps(), x))));
 }
 
-// a token of the short convolution (xdna_conv_token) by vectors of 16, the last one masked: every value
-// goes through the lane of a vector as on the CPU backend, so the same float whichever values share its vector
+// a token of the short convolution (xdna_conv_token) by vectors of 16, the last one masked: every value goes through the lane of a vector as on the CPU backend, so the same float whichever values share its vector
 __attribute__((target("avx512f,avx512dq"))) void xdna_glu_conv_token16(const float * const taps[4],
                                                                        const float *       weights,
                                                                        uint64_t            weight_stride,
@@ -223,9 +222,7 @@ __attribute__((target("avx512f,avx512dq"))) void xdna_glu_conv_token16(const flo
     }
 }
 
-// the same with the 4 taps as bfloat16 (rows of the C of the overlay of the prompts), converted in the
-// registers, count a multiple of 16; with stream the results go past the cache (out aligned to 64 bytes), as C is
-// written when it is read
+// the same with the 4 taps as bfloat16 (rows of the C of the overlay of the prompts), converted in the registers, count a multiple of 16; with stream the results go past the cache (out aligned to 64 bytes), as C is written when it is read
 __attribute__((target("avx512f,avx512dq"))) void xdna_glu_conv_token_bf16x16(const uint16_t * const rows[4],
                                                                              const float *          weights,
                                                                              uint64_t               weight_stride,
@@ -246,8 +243,7 @@ __attribute__((target("avx512f,avx512dq"))) void xdna_glu_conv_token_bf16x16(con
     }
 }
 
-// xdna_glu_conv_token_bf16x16 for the rows first_row to end_row (3 or more) of a strip of C, width bfloat16 a
-// row, the outputs of row t at out + t * out_stride
+// xdna_glu_conv_token_bf16x16 for the rows first_row to end_row (3 or more) of a strip of C, width bfloat16 a row, the outputs of row t at out + t * out_stride
 __attribute__((target("avx512f,avx512dq"))) void xdna_glu_conv_rows_bf16x16(const uint16_t * strip,
                                                                             uint64_t         width,
                                                                             uint64_t         first_row,
@@ -560,8 +556,7 @@ __attribute__((target("avx"))) void xdna_glu_squares8(const float * const rows[8
             const __m256 values = _mm256_loadu_ps(rows[r] + i);
             squares[r]          = _mm256_mul_ps(values, values);
         }
-        // u[j], j < 4: rows 0 to 3 of the column i + j (low half) and of the column i + j + 4 (high half); u[4 + j],
-        // rows 4 to 7
+        // u[j], j < 4: rows 0 to 3 of the column i + j (low half) and of the column i + j + 4 (high half); u[4 + j], rows 4 to 7
         const __m256 t0   = _mm256_unpacklo_ps(squares[0], squares[1]);
         const __m256 t1   = _mm256_unpackhi_ps(squares[0], squares[1]);
         const __m256 t2   = _mm256_unpacklo_ps(squares[2], squares[3]);

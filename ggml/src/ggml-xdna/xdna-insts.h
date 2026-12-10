@@ -54,8 +54,7 @@ class xdna_instructions {
 // times the queue of a channel of a shim tile can repeat one transfer
 const uint32_t XDNA_SHIM_REPEAT_MAX = 256;
 
-// limits of the patterns of a buffer descriptor of a shim tile: sizes of the two inner dimensions, iterations and
-// strides (in 32-bit words)
+// limits of the patterns of a buffer descriptor of a shim tile: sizes of the two inner dimensions, iterations and strides (in 32-bit words)
 const uint32_t XDNA_SHIM_SIZE_MAX       = 1023;
 const uint32_t XDNA_SHIM_ITERATIONS_MAX = 64;
 const uint32_t XDNA_SHIM_STRIDE_MAX     = 1u << 20;
@@ -93,14 +92,12 @@ class xdna_shim_dma {
 
     // Queues a transfer. False, with the reason in error, when it cannot be: no descriptor left, bad sizes.
     bool     push(const xdna_shim_transfer & transfer, xdna_shim_task & task, std::string & error);
-    // The same in two steps: prepare writes the buffer descriptor of the transfer and start queues it, so that the
-    // descriptors can be written while the array still works on what was queued before.
+    // The same in two steps: prepare writes the buffer descriptor of the transfer and start queues it, so that the descriptors can be written while the array still works on what was queued before.
     bool     prepare(const xdna_shim_transfer & transfer, xdna_shim_task & task, std::string & error);
     void     start(const xdna_shim_task & task);
     // waits for the end of a task that was queued with a token
     void     await(const xdna_shim_task & task);
-    // Every task queued on a channel is known to have ended, as the caller knows that what it fed was waited for: the
-    // next pushes need not wait for room in its queue.
+    // Every task queued on a channel is known to have ended, as the caller knows that what it fed was waited for: the next pushes need not wait for room in its queue.
     void     settle(uint8_t column, xdna_direction direction, uint8_t channel);
     // gives the descriptor of a task back
     void     release(const xdna_shim_task & task);

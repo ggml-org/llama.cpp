@@ -102,10 +102,7 @@ std::vector<std::pair<uint32_t, uint32_t>> ggml_xdna_ranges(uint32_t total, uint
     return ranges;
 }
 
-// The outputs of the members of a matrix (outputs_arr, one after another) in ranges of largest at most: whole members
-// together where that takes no more ranges than cutting the total, so that no range ends inside a member (the gate
-// and the up of a feed-forward layer then go in a command each, which ggml_xdna_mul_mat_glu reads together); otherwise the
-// total, cut.
+// The outputs of the members of a matrix (outputs_arr, one after another) in ranges of largest at most: whole members together where that takes no more ranges than cutting the total, so that no range ends inside a member (the gate and the up of a feed-forward layer then go in a command each, which ggml_xdna_mul_mat_glu reads together); otherwise the total, cut.
 std::vector<std::pair<uint32_t, uint32_t>> ggml_xdna_ranges_of_members(const std::vector<uint32_t> & outputs_arr,
                                                                        uint32_t                      largest) {
     uint32_t total = 0;
@@ -180,8 +177,8 @@ uint32_t ggml_xdna_blocks_of(uint32_t columns) {
     return (columns + XDNA_BFP16_VALUES - 1) / XDNA_BFP16_VALUES;
 }
 
-// Encodes rows rows of columns floats as the NPU reads them: blocks of 8 values along every row, the last one
-// filled with zeros. False when a value is not finite.
+// Encodes rows rows of columns floats as the NPU reads them: blocks of 8 values along every row, the last one filled with zeros.
+// False when a value is not finite.
 bool ggml_xdna_encode_rows(const float * in_values, uint64_t rows, uint32_t columns, uint8_t * blocks) {
     const uint32_t whole = XDNA_ROUNDING == XDNA_ROUNDING_NEAREST ? columns / XDNA_BFP16_VALUES : 0;
     for (uint64_t row = 0; row < rows; row++) {
@@ -211,8 +208,7 @@ void ggml_xdna_decode_blocks(const uint8_t * encoded, uint32_t blocks, float * v
     }
 }
 
-// the clones of a function are picked when the program starts by an indirect function (ifunc) of
-// glibc, which musl (Alpine) does not have: there the build failed with "the call requires 'ifunc'"
+// the clones of a function are picked when the program starts by an indirect function (ifunc) of glibc, which musl (Alpine) does not have: there the build failed with "the call requires 'ifunc'"
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && defined(__GLIBC__)
 #    define XDNA_CLONES __attribute__((target_clones("avx512f", "avx2", "default")))
 #else
@@ -266,51 +262,51 @@ struct xdna_settings {
     bool        no_glu        = false;  // GGML_XDNA_NO_GLU: the SwiGLUs stay with the CPU backend
     bool        no_overlap    = false;  // GGML_XDNA_NO_OVERLAP: every command is waited for before going on
     bool        no_fuse       = false;  // GGML_XDNA_NO_FUSE: the ADDs, CONCATs, RMS_NORMs and MULs stay with the CPU
-    bool        no_chain      = false;  // GGML_XDNA_NO_CHAIN_FFN: with the chained overlay, the feed-forward blocks go
-                                        // as separate multiplications
-    bool        no_chain_next = false;  // GGML_XDNA_NO_CHAIN_NEXT: and without the norm and the multiplications of the
-                                        // next layer
+    // GGML_XDNA_NO_CHAIN_FFN: with the chained overlay, the feed-forward blocks go as separate multiplications
+    bool        no_chain      = false;
+    // GGML_XDNA_NO_CHAIN_NEXT: and without the norm and the multiplications of the next layer
+    bool        no_chain_next = false;
     bool     no_state_buffers = false;  // GGML_XDNA_NO_STATE_BUFFERS: the recurrent states stay in buffers of the CPU
     bool     no_gdn           = false;  // GGML_XDNA_NO_GDN: the recurrences of a batch stay with the CPU
     uint32_t gdn_parts        = 4;      // GGML_XDNA_GDN_PARTS: the commands of a recurrence of a batch (1 to 4)
-    bool     no_pack_glu      = false;  // GGML_XDNA_NO_PACK_GLU: the SwiGLU of a batch written as floats,
-                                        // and the rows of ffn_down converted from them (ggml_xdna_mul_mat_glu)
-    bool     no_gated         = false;  // GGML_XDNA_NO_GATED: the gated norm of a batch with the CPU
-                                        // backend (ggml_xdna_gated_taken)
-    bool     no_l2            = false;  // GGML_XDNA_NO_L2: the L2 norms of q and k of a batch with the CPU
-                                        // backend (ggml_xdna_l2_taken)
-    bool     linear           = false;  // GGML_XDNA_LINEAR: the layers of linear attention on the NPU
-                                        // while a token is generated (ggml_xdna_linear_taken)
-    bool     no_attn          = false;  // GGML_XDNA_NO_ATTN: the attention of a batch with the CPU backend
-                                        // (ggml_xdna_attn_taken)
+    // GGML_XDNA_NO_PACK_GLU: the SwiGLU of a batch written as floats, and the rows of ffn_down converted from them (ggml_xdna_mul_mat_glu)
+    bool     no_pack_glu      = false;
+    // GGML_XDNA_NO_GATED: the gated norm of a batch with the CPU backend (ggml_xdna_gated_taken)
+    bool     no_gated         = false;
+    // GGML_XDNA_NO_L2: the L2 norms of q and k of a batch with the CPU backend (ggml_xdna_l2_taken)
+    bool     no_l2            = false;
+    // GGML_XDNA_LINEAR: the layers of linear attention on the NPU while a token is generated (ggml_xdna_linear_taken)
+    bool     linear           = false;
+    // GGML_XDNA_NO_ATTN: the attention of a batch with the CPU backend (ggml_xdna_attn_taken)
+    bool     no_attn          = false;
     bool     no_attn_overlap =
-        false;             // GGML_XDNA_NO_ATTN_OVERLAP: its items one after the other (ggml_xdna_flash_attention)
-    bool no_conv = false;  // GGML_XDNA_NO_CONV: the short convolution of a batch, its SiLU and
-                           // the copy of its states with the CPU backend (ggml_xdna_conv_taken)
+        false;  // GGML_XDNA_NO_ATTN_OVERLAP: its items one after the other (ggml_xdna_flash_attention)
+    // GGML_XDNA_NO_CONV: the short convolution of a batch, its SiLU and the copy of its states with the CPU backend (ggml_xdna_conv_taken)
+    bool no_conv = false;
     bool no_conv_fold =
-        false;             // GGML_XDNA_NO_CONV_FOLD: and those on the host, not while C is read (ggml_xdna_conv_fold)
+        false;  // GGML_XDNA_NO_CONV_FOLD: and those on the host, not while C is read (ggml_xdna_conv_fold)
     bool no_gdn_fold = false;  // GGML_XDNA_NO_GDN_FOLD: disable direct GDN prepack, overlapped L2 and gated-norm unpack
-    uint64_t weights_limit     = 0;  // GGML_XDNA_WEIGHTS_GB: the bytes the copies of the weights for the
-                                     // NPU may take (ggml_xdna_place_weights); 0 for no limit
+    // GGML_XDNA_WEIGHTS_GB: the bytes the copies of the weights for the NPU may take (ggml_xdna_place_weights); 0 for no limit
+    uint64_t weights_limit     = 0;
     uint64_t moe_weights_limit = 0;  // total NPU weight budget when MADV_DONTNEED drops mapped expert pages
     uint64_t dense_total_limit = 0;  // total NPU weight budget for dense models when MADV_DONTNEED drops mapped pages
     uint64_t dense_chain_limit = 0;  // chain weight budget for two-tier full-NPU dense models (e.g. 27B)
     bool     weights_limit_explicit = false;
     bool     copy_weights           = false;
-    bool     moe_gemv               = false;  // GGML_XDNA_MOE_GEMV: with a mixture of experts, the multiplications of
-                                              // a few rows on the NPU too (ggml_xdna_saw_experts)
-    int      attn_split     = -1;  // GGML_XDNA_ATTN_SPLIT: 1 Q and K always in two parts of bfp16, 0 never, and by
-                                   // default when the queries do not come from an RMS norm (ggml_xdna_normed_queries)
-    bool     no_moe         = false;  // GGML_XDNA_NO_MOE: MUL_MAT_ID stays with the CPU backend
-    uint64_t moe_min_tokens = 1;      // GGML_XDNA_MOE_MIN_TOKENS: minimum tokens for MUL_MAT_ID on the NPU
-    bool     no_moe_dense   = false;  // GGML_XDNA_NO_MOE_DENSE: dense and shared-expert generation stays with the CPU
-    bool     moe_attn_out   = false;  // GGML_XDNA_MOE_ATTN_OUT: also run ssm_out and attn_output of MoE layers on NPU
-    int      prompt_format  = -1;     // GGML_XDNA_PROMPT_FORMAT: -1 auto, 0 bfp16, 1 q6k, 2 q8_0
-    int      full           = 0;      // GGML_XDNA_FULL: 1 single XDNA subgraph (0 splits), 2 also 1-token attn on GEMM
+    // GGML_XDNA_MOE_GEMV: with a mixture of experts, the multiplications of a few rows on the NPU too (ggml_xdna_saw_experts)
+    bool     moe_gemv               = false;
+    // GGML_XDNA_ATTN_SPLIT: 1 Q and K always in two parts of bfp16, 0 never, and by default when the queries do not come from an RMS norm (ggml_xdna_normed_queries)
+    int      attn_split             = -1;
+    bool     no_moe                 = false;  // GGML_XDNA_NO_MOE: MUL_MAT_ID stays with the CPU backend
+    uint64_t moe_min_tokens         = 1;      // GGML_XDNA_MOE_MIN_TOKENS: minimum tokens for MUL_MAT_ID on the NPU
+    bool     no_moe_dense  = false;  // GGML_XDNA_NO_MOE_DENSE: dense and shared-expert generation stays with the CPU
+    bool     moe_attn_out  = false;  // GGML_XDNA_MOE_ATTN_OUT: also run ssm_out and attn_output of MoE layers on NPU
+    int      prompt_format = -1;     // GGML_XDNA_PROMPT_FORMAT: -1 auto, 0 bfp16, 1 q6k, 2 q8_0
+    int      full          = 0;      // GGML_XDNA_FULL: 1 single XDNA subgraph (0 splits), 2 also 1-token attn on GEMM
 };
 
-// A matrix of weights converted for the overlay for generating tokens. Like xdna_matrix, it can hold the matrices
-// of several tensors that multiply the same rows; it is never cut in pieces.
+// A matrix of weights converted for the overlay for generating tokens.
+// Like xdna_matrix, it can hold the matrices of several tensors that multiply the same rows; it is never cut in pieces.
 struct xdna_gemv_matrix {
     uint32_t                    inputs  = 0;
     uint32_t                    outputs = 0;
@@ -330,9 +326,9 @@ struct xdna_piece {
     std::vector<uint8_t> blocks_arr;  // or, emulating, here: outputs rows of blocks of 8 values along the inputs
 };
 
-// A matrix of weights, converted. The pieces are not freed with it: ggml_xdna_free_matrix does it. It can hold the matrices
-// of several tensors of weights that multiply the same rows, one after the other along the outputs (see
-// ggml_xdna_graph_compute).
+// A matrix of weights, converted.
+// The pieces are not freed with it: ggml_xdna_free_matrix does it.
+// It can hold the matrices of several tensors of weights that multiply the same rows, one after the other along the outputs (see ggml_xdna_graph_compute).
 struct xdna_matrix {
     uint32_t                    inputs   = 0;
     uint32_t                    outputs  = 0;
@@ -394,8 +390,7 @@ struct xdna_totals {
     uint64_t l2_folded      = 0;  // recurrences of a batch that took the L2 norms of their q and k (ggml_xdna_l2_fold)
     uint64_t l2_host        = 0;  // parts of L2 norms on the host (ggml_xdna_l2_on_host)
     uint64_t gate_host   = 0;  // operations of the gates of recurrences of a batch on the host (ggml_xdna_gate_on_host)
-    // the short convolutions of a batch computed while the C of their projection was read (ggml_xdna_conv_fold),
-    // the ones on the host (ggml_xdna_conv_on_host) with the time they took, the SiLUs of those alone, and the copies of their states
+    // the short convolutions of a batch computed while the C of their projection was read (ggml_xdna_conv_fold), the ones on the host (ggml_xdna_conv_on_host) with the time they took, the SiLUs of those alone, and the copies of their states
     uint64_t convs_fused = 0;
     uint64_t convs_host  = 0;
     double   conv_host_ms     = 0;
@@ -466,15 +461,13 @@ struct xdna_shared {
     std::map<const void *, std::pair<size_t, bool>>                     foreign_mappings;
     // buffers of the driver that hold recurrent states of a model (ggml_xdna_state_buffer_type), by where the host sees them
     std::map<const void *, xdna_buffer>                                 state_buffers;
-    // the fixed objects of every layer of linear attention (ggml_xdna_linear_attention), by where the weights of
-    // its convolution and of its gated norm are; freed with the buffers of weights of this backend
+    // the fixed objects of every layer of linear attention (ggml_xdna_linear_attention), by where the weights of its convolution and of its gated norm are; freed with the buffers of weights of this backend
     std::map<std::pair<const void *, const void *>, xdna_chain_weights> linear_map;
-    // the keys and the pieces of the values of the attention of a batch as the NPU reads them
-    // (ggml_xdna_flash_attention), converted again for every head; kept while the NPU is open
+    // the keys and the pieces of the values of the attention of a batch as the NPU reads them (ggml_xdna_flash_attention), converted again for every head; kept while the NPU is open
     xdna_weights                                                        attn_k;
     xdna_weights              attn_v[2][XDNA_RUNNER_SLOTS_C];  // two sets: the head being multiplied and the next one
-    // cached prompt bytes, per-tensor mapped-page release tracking, and two reusable stream matrices for
-    // dense models whose full bfp16 + chain copies exceed host memory (e.g. Qwen3.8 27B)
+    // cached prompt bytes, per-tensor mapped-page release tracking, and two reusable stream matrices for dense models whose full bfp16 + chain copies exceed host memory (e.g.
+    // Qwen3.8 27B)
     uint64_t                  cached_prompt_bytes = 0;
     uint64_t                  cached_chain_bytes  = 0;
     int64_t                   live_buffers        = 0;
@@ -543,11 +536,7 @@ void ggml_xdna_probe(xdna_shared & shared) {
     settings.copy_weights     = ggml_xdna_flag("GGML_XDNA_COPY_WEIGHTS");
     settings.moe_min_tokens   = std::max<unsigned long long>(
         1, std::strtoull(ggml_xdna_text("GGML_XDNA_MOE_MIN_TOKENS", "1").c_str(), nullptr, 10));
-    // 40 % of the memory of the machine by default for copies that live beside the mapped file; when
-    // MADV_DONTNEED releases the mapped file pages of every taken 3D expert tensor as soon as its single xdna2-moe copy
-    // is built (moe_min_tokens <= 1 and !copy_weights), each expert copy replaces its file pages instead of adding on top
-    // of them, so up to 76 % of host memory may hold total NPU weight buffers while leaving room for the system, the
-    // caches and the remaining mapped pages (ggml_xdna_place_weights, ggml_xdna_place_moe_weights)
+    // 40 % of the memory of the machine by default for copies that live beside the mapped file; when MADV_DONTNEED releases the mapped file pages of every taken 3D expert tensor as soon as its single xdna2-moe copy is built (moe_min_tokens <= 1 and !copy_weights), each expert copy replaces its file pages instead of adding on top of them, so up to 76 % of host memory may hold total NPU weight buffers while leaving room for the system, the caches and the remaining mapped pages (ggml_xdna_place_weights, ggml_xdna_place_moe_weights)
     {
         const std::string limit = ggml_xdna_text("GGML_XDNA_WEIGHTS_GB", "");
         if (!limit.empty()) {
@@ -659,9 +648,8 @@ void ggml_xdna_probe(xdna_shared & shared) {
             }
         }
     }
-    // The overlay for generating tokens, next to the other one: the chained one if it is there (and GGML_XDNA_NO_CHAIN
-    // does not say otherwise), the other one if not. Emulating, the processor does the multiplications of few rows as
-    // before.
+    // The overlay for generating tokens, next to the other one: the chained one if it is there (and GGML_XDNA_NO_CHAIN does not say otherwise), the other one if not.
+    // Emulating, the processor does the multiplications of few rows as before.
     if (settings.emulate) {
         return;
     }
@@ -730,8 +718,7 @@ void ggml_xdna_free_gemv_matrix(xdna_shared & shared, xdna_gemv_matrix & matrix)
     matrix = xdna_gemv_matrix();
 }
 
-// Whether one command of the overlay for generating tokens takes rows rows of inputs values: 1 to 8 rows, which fit
-// in its cores.
+// Whether one command of the overlay for generating tokens takes rows rows of inputs values: 1 to 8 rows, which fit in its cores.
 bool ggml_xdna_rows_fit(const xdna_shared & shared, uint64_t rows, uint32_t inputs) {
     if (!shared.gemv_ready || rows == 0 || rows > XDNA_GEMV_ROWS_MAX) {
         return false;
@@ -752,10 +739,7 @@ bool ggml_xdna_rows_fit(const xdna_shared & shared, uint64_t rows, uint32_t inpu
     return xdna_gemv_shape_fn(shared.gemv_overlay, uint32_t(rows), inputs, 1, XDNA_GEMV_FORMAT_BFP16, shape, error);
 }
 
-// The rows of every command when the chained overlay multiplies rows rows (1 to 8) of inputs values: all of them in
-// one when they fit, otherwise as few commands as fit, with the rows shared out evenly (8 rows of K = 9216 do not fit
-// in the 32256 bytes of X of a core: two commands of 4, each reading all the weights, take less than the processor
-// with the 8). 0 when not even one row fits, or with the overlay before the chained one, which takes what fits.
+// The rows of every command when the chained overlay multiplies rows rows (1 to 8) of inputs values: all of them in one when they fit, otherwise as few commands as fit, with the rows shared out evenly (8 rows of K = 9216 do not fit in the 32256 bytes of X of a core: two commands of 4, each reading all the weights, take less than the processor with the 8). 0 when not even one row fits, or with the overlay before the chained one, which takes what fits.
 uint64_t ggml_xdna_rows_per_command(const xdna_shared & shared, uint64_t rows, uint32_t inputs) {
     if (ggml_xdna_rows_fit(shared, rows, inputs)) {
         return rows;
@@ -772,14 +756,12 @@ uint64_t ggml_xdna_rows_per_command(const xdna_shared & shared, uint64_t rows, u
     return 0;
 }
 
-// Whether a multiplication of rows rows of inputs values goes to the overlay for generating tokens: in one command,
-// or with the chained overlay in a few (ggml_xdna_rows_per_command).
+// Whether a multiplication of rows rows of inputs values goes to the overlay for generating tokens: in one command, or with the chained overlay in a few (ggml_xdna_rows_per_command).
 bool ggml_xdna_by_rows(const xdna_shared & shared, uint64_t rows, uint32_t inputs) {
     return ggml_xdna_rows_per_command(shared, rows, inputs) > 0;
 }
 
-// The NPU is held while a backend, the weights of a model or its recurrent states need it: the buffers of the driver
-// serve the NPU only while its file stays open.
+// The NPU is held while a backend, the weights of a model or its recurrent states need it: the buffers of the driver serve the NPU only while its file stays open.
 void ggml_xdna_close_if_idle(xdna_shared & shared) {
     if (shared.dev_open && shared.backends == 0 && shared.matrices_map.empty() && shared.gemv_matrices.empty() &&
         shared.moe_matrices_map.empty() && shared.state_buffers.empty()) {
@@ -800,8 +782,8 @@ void ggml_xdna_close_if_idle(xdna_shared & shared) {
     }
 }
 
-// Opens the NPU, with the overlay for generating tokens if it is there, unless it is open already. With the mutex of
-// shared held, and not emulating.
+// Opens the NPU, with the overlay for generating tokens if it is there, unless it is open already.
+// With the mutex of shared held, and not emulating.
 bool ggml_xdna_open_runner(xdna_shared & shared, std::string & error) {
     if (shared.dev_open) {
         return true;
@@ -830,9 +812,7 @@ bool ggml_xdna_open_runner(xdna_shared & shared, std::string & error) {
 // Backend (stream)
 //
 
-// the operations of a layer of linear attention of Qwen3.5 while a token is generated, as
-// build_layer_attn_linear makes them (src/models/qwen35.cpp), from the short convolution to the gated norm, and what
-// they read: one phase of the chained overlay of version 9 (ggml_xdna_match_linear, ggml_xdna_linear_attention)
+// the operations of a layer of linear attention of Qwen3.5 while a token is generated, as build_layer_attn_linear makes them (src/models/qwen35.cpp), from the short convolution to the gated norm, and what they read: one phase of the chained overlay of version 9 (ggml_xdna_match_linear, ggml_xdna_linear_attention)
 struct xdna_linear_block {
     const ggml_tensor * conv      = nullptr;  // SSM_CONV of the CONCAT of the convolution by tokens
     const ggml_tensor * silu      = nullptr;  // its SiLU, whose views are q, k and v
@@ -861,9 +841,7 @@ struct xdna_linear_block {
     float               eps_gated = 0;        // that of the RMS_NORM of the gated norm
 };
 
-// the short convolution by tokens of a batch and its SiLU computed while the multiplication of its
-// projection reads C (ggml_xdna_conv_fold): the nodes, and the CONCAT whose first 3 rows are the old states and whose last 3
-// go to the cache
+// the short convolution by tokens of a batch and its SiLU computed while the multiplication of its projection reads C (ggml_xdna_conv_fold): the nodes, and the CONCAT whose first 3 rows are the old states and whose last 3 go to the cache
 struct xdna_conv_fold {
     const ggml_tensor * conv     = nullptr;  // SSM_CONV
     const ggml_tensor * silu     = nullptr;  // its SILU, where the result goes
@@ -887,8 +865,7 @@ struct xdna_backend {
     std::vector<xdna_gemm_target> piece_targets;  // and those of a piece of its matrix, for the rows of a command
     std::vector<ggml_tensor *>    group;          // multiplications of a graph that go together
 
-    // a residual ADD read with the C of a multiplication of one result (ggml_xdna_multiply): its result, the result of the
-    // multiplication (where the pieces along the inputs before the last add up) and the other operand, laid out alike
+    // a residual ADD read with the C of a multiplication of one result (ggml_xdna_multiply): its result, the result of the multiplication (where the pieces along the inputs before the last add up) and the other operand, laid out alike
     struct xdna_residual {
         bool          active  = false;
         float *       dst     = nullptr;
@@ -901,8 +878,7 @@ struct xdna_backend {
         bool                active  = false;
         const ggml_tensor * member  = nullptr;
         float *             data    = nullptr;
-        // and with conv_on its short convolution and SiLU into the SILU instead, and the last 3 rows of
-        // C into the CONCAT (ggml_xdna_conv_fold)
+        // and with conv_on its short convolution and SiLU into the SILU instead, and the last 3 rows of C into the CONCAT (ggml_xdna_conv_fold)
         bool                conv_on = false;
         xdna_conv_fold      conv;
         bool                gdn_prepack_on = false;
@@ -910,15 +886,12 @@ struct xdna_backend {
     } redirect;
 
     const ggml_tensor *                     prepacked_gdn = nullptr;
-    // for a short convolution, its weights by tap [4][channels] and the old states [3][channels]
-    // (ggml_xdna_conv_prepare); and the nodes of the convolutions of the part of a graph being computed that went with their
-    // projection, which are then not computed
+    // for a short convolution, its weights by tap [4][channels] and the old states [3][channels] (ggml_xdna_conv_prepare); and the nodes of the convolutions of the part of a graph being computed that went with their projection, which are then not computed
     std::vector<float>                      conv_weights_arr;
     std::vector<float>                      conv_head_arr;
     std::unordered_set<const ggml_tensor *> conv_done;
 
-    // an RMS_NORM and its MUL whose result (rows) the next multiplications read from the rows the norm reads, scaled
-    // as they are converted (ggml_xdna_mul_mat, ggml_xdna_mul_mat_glu)
+    // an RMS_NORM and its MUL whose result (rows) the next multiplications read from the rows the norm reads, scaled as they are converted (ggml_xdna_mul_mat, ggml_xdna_mul_mat_glu)
     struct xdna_normed {
         bool                active  = false;
         const ggml_tensor * rows    = nullptr;  // the result of the MUL, which is not written
@@ -928,8 +901,7 @@ struct xdna_backend {
 
     std::vector<float> scales_arr;  // the scales of its rows
 
-    // the rows of the multiplication right after a SwiGLU (rows, its result, which is not written),
-    // converted ahead by ggml_xdna_mul_mat_glu into the buffers of A XDNA_RUNNER_FIRST_READY_A on, one per piece along its inputs
+    // the rows of the multiplication right after a SwiGLU (rows, its result, which is not written), converted ahead by ggml_xdna_mul_mat_glu into the buffers of A XDNA_RUNNER_FIRST_READY_A on, one per piece along its inputs
     struct xdna_packed {
         bool                      active = false;
         const ggml_tensor *       rows   = nullptr;
@@ -937,9 +909,7 @@ struct xdna_backend {
         uint32_t                  early_weight_handle = 0;
     } packed;
 
-    // the recurrences of a batch of the part of a graph being computed that take the L2 norms of their
-    // q and k (ggml_xdna_l2_fold): the inputs of the norms, their eps and the factor of their SCALE; the nodes of those norms,
-    // which are then not computed; and the scales of the norms of a recurrence, [head of keys][token]
+    // the recurrences of a batch of the part of a graph being computed that take the L2 norms of their q and k (ggml_xdna_l2_fold): the inputs of the norms, their eps and the factor of their SCALE; the nodes of those norms, which are then not computed; and the scales of the norms of a recurrence, [head of keys][token]
     struct xdna_l2_fold {
         const ggml_tensor * q      = nullptr;
         const ggml_tensor * k      = nullptr;
@@ -951,12 +921,10 @@ struct xdna_backend {
     std::unordered_set<const ggml_tensor *>               l2_folded_set;
     std::vector<float>                                    q_norms_arr;
     std::vector<float>                                    k_norms_arr;
-    // the layers of linear attention of the part of a graph being computed that go to the NPU whole
-    // (ggml_xdna_graph_compute), and the layer of every operation of them
+    // the layers of linear attention of the part of a graph being computed that go to the NPU whole (ggml_xdna_graph_compute), and the layer of every operation of them
     std::vector<xdna_linear_block>                        linear_arr;
     std::unordered_map<const ggml_tensor *, int>          linear_of;
-    // the attention of a batch (ggml_xdna_flash_attention): O of a block of rows, the sums of the rows of P, and
-    // what the mask holds in every strip of every token
+    // the attention of a batch (ggml_xdna_flash_attention): O of a block of rows, the sums of the rows of P, and what the mask holds in every strip of every token
     std::vector<float>                                    attn_o;
     std::vector<float>                                    attn_sums;
     std::vector<uint8_t>                                  attn_kinds;
@@ -982,9 +950,7 @@ bool ggml_xdna_gives_logits_base(const ggml_tensor * weights) {
            (std::strncmp(name, "blk.", 4) == 0 && std::strstr(name, ".nextn.shared_head_head.weight") != nullptr);
 }
 
-// Whether a matrix of weights turns the hidden states of a model into the logits of its vocabulary, by the names
-// llama.cpp gives it: the output matrix, the embeddings when the model uses them for it too, and the head of a
-// layer of multi-token prediction (or a zero-offset row prefix view of one, for --mtp-vocab).
+// Whether a matrix of weights turns the hidden states of a model into the logits of its vocabulary, by the names llama.cpp gives it: the output matrix, the embeddings when the model uses them for it too, and the head of a layer of multi-token prediction (or a zero-offset row prefix view of one, for --mtp-vocab).
 bool ggml_xdna_gives_logits(const ggml_tensor * weights) {
     if (weights != nullptr && weights->op == GGML_OP_VIEW && weights->view_src != nullptr && weights->view_offs == 0) {
         return ggml_xdna_gives_logits_base(weights->view_src);
@@ -1009,8 +975,7 @@ const ggml_tensor * ggml_xdna_weight_tensor_base(const ggml_tensor * weights) {
     return nullptr;
 }
 
-// the scalar gate of a shared expert (qwen35moe: blk.<il>.ffn_gate_inp_shexp.weight, 1 output row),
-// distinct from the discrete router of the routed experts (blk.<il>.ffn_gate_inp.weight)
+// the scalar gate of a shared expert (qwen35moe: blk.<il>.ffn_gate_inp_shexp.weight, 1 output row), distinct from the discrete router of the routed experts (blk.<il>.ffn_gate_inp.weight)
 bool ggml_xdna_is_shared_gate(const ggml_tensor * weights) {
     return weights != nullptr && std::strncmp(weights->name, "blk.", 4) == 0 &&
            std::strstr(weights->name, ".ffn_gate_inp_shexp") != nullptr;
@@ -1027,8 +992,7 @@ bool ggml_xdna_is_attn_out_weight(const ggml_tensor * weights) {
             std::strstr(weights->name, ".attn_output.") != nullptr);
 }
 
-// whether a matrix of weights is the discrete router of a mixture of experts: it stays with the
-// processor, since in block floating point the router could choose other experts, and its few outputs cost little
+// whether a matrix of weights is the discrete router of a mixture of experts: it stays with the processor, since in block floating point the router could choose other experts, and its few outputs cost little
 bool ggml_xdna_is_router(const ggml_tensor * weights) {
     return weights != nullptr && std::strncmp(weights->name, "blk.", 4) == 0 &&
            std::strstr(weights->name, ".ffn_gate_inp") != nullptr && !ggml_xdna_is_shared_gate(weights);
@@ -1039,8 +1003,7 @@ bool ggml_xdna_moe_active_for_rows(const xdna_shared & shared, uint64_t rows) {
            rows >= shared.settings.moe_min_tokens;
 }
 
-// whether a result comes from the experts of a mixture of experts (MUL_MAT_ID, maybe scaled or seen
-// through a reshape), which stay with the processor
+// whether a result comes from the experts of a mixture of experts (MUL_MAT_ID, maybe scaled or seen through a reshape), which stay with the processor
 bool ggml_xdna_from_experts(const ggml_tensor * tensor) {
     for (int i = 0; i < 4 && tensor != nullptr; i++) {
         if (tensor->op == GGML_OP_MUL_MAT_ID) {
@@ -1056,10 +1019,8 @@ bool ggml_xdna_from_experts(const ggml_tensor * tensor) {
 
 bool ggml_xdna_moe_taken(const xdna_shared & shared, const ggml_tensor * node);
 
-// Whether node is a SwiGLU the backend takes: silu(gate) * up of two results of the same shape (ggml_swiglu_split),
-// 32-bit floats one row after another. The scheduler gives it the one that follows the multiplications of a
-// feed-forward layer, and the backend computes it while it reads their C (ggml_xdna_mul_mat_glu), in the cores of xdna2-moe for
-// routed experts, or else on the host from the two results (ggml_xdna_glu_on_host), as the CPU backend does.
+// Whether node is a SwiGLU the backend takes: silu(gate) * up of two results of the same shape (ggml_swiglu_split), 32-bit floats one row after another.
+// The scheduler gives it the one that follows the multiplications of a feed-forward layer, and the backend computes it while it reads their C (ggml_xdna_mul_mat_glu), in the cores of xdna2-moe for routed experts, or else on the host from the two results (ggml_xdna_glu_on_host), as the CPU backend does.
 bool ggml_xdna_glu_taken(const ggml_tensor * node) {
     if (node->op != GGML_OP_GLU || ggml_get_glu_op(node) != GGML_GLU_OP_SWIGLU ||
         ggml_get_op_params_i32(node, 1) != 0) {
@@ -1272,10 +1233,7 @@ bool ggml_xdna_add_taken(const xdna_shared & shared, const ggml_tensor * node) {
     return false;
 }
 
-// whether node is a CONCAT the backend takes: along dimension 1 (rows) of one sequence, 32-bit
-// floats, the result one row after the other, the second operand (or a reshape of it) the result of a multiplication
-// the backend takes, one row after the other, and the first one of the same rows, laid out in any way (the states of
-// the short convolution of Qwen3.5, transposed, see build_conv_state)
+// whether node is a CONCAT the backend takes: along dimension 1 (rows) of one sequence, 32-bit floats, the result one row after the other, the second operand (or a reshape of it) the result of a multiplication the backend takes, one row after the other, and the first one of the same rows, laid out in any way (the states of the short convolution of Qwen3.5, transposed, see build_conv_state)
 bool ggml_xdna_concat_taken(const xdna_shared & shared, const ggml_tensor * node) {
     if (node->op != GGML_OP_CONCAT || ggml_get_op_params_i32(node, 0) != 1 || node->type != GGML_TYPE_F32 ||
         node->ne[2] != 1 || node->ne[3] != 1 || !ggml_is_contiguous(node)) {
@@ -1292,8 +1250,7 @@ bool ggml_xdna_concat_taken(const xdna_shared & shared, const ggml_tensor * node
     return product != nullptr && product->op == GGML_OP_MUL_MAT && ggml_xdna_mul_mat_taken(shared, product);
 }
 
-// the rows of the first operand of such a CONCAT, into its first rows (the rest is the result of the
-// multiplication), value by value from where they are
+// the rows of the first operand of such a CONCAT, into its first rows (the rest is the result of the multiplication), value by value from where they are
 void ggml_xdna_concat_head(const ggml_tensor * node) {
     const ggml_tensor * head  = node->src[0];
     const int64_t       width = node->ne[0];
@@ -1306,8 +1263,7 @@ void ggml_xdna_concat_head(const ggml_tensor * node) {
     }
 }
 
-// whether node is an RMS_NORM the backend takes: of the residual stream (its rows come from an ADD
-// or from the embeddings), 32-bit floats one row after the other; it feeds the multiplications of a layer
+// whether node is an RMS_NORM the backend takes: of the residual stream (its rows come from an ADD or from the embeddings), 32-bit floats one row after the other; it feeds the multiplications of a layer
 bool ggml_xdna_rms_norm_taken(const ggml_tensor * node) {
     const ggml_tensor * x = node->src[0];
     float               eps;
@@ -1325,8 +1281,7 @@ bool ggml_xdna_rms_norm_taken(const ggml_tensor * node) {
     return true;
 }
 
-// the weights of node if it is the MUL of such an RMS_NORM by one weight per column (32-bit
-// floats), or null
+// the weights of node if it is the MUL of such an RMS_NORM by one weight per column (32-bit floats), or null
 const ggml_tensor * ggml_xdna_norm_weights_of(const ggml_tensor * node) {
     if (node->op != GGML_OP_MUL || node->type != GGML_TYPE_F32 || !ggml_is_contiguous(node)) {
         return nullptr;
@@ -1352,8 +1307,8 @@ int ggml_xdna_use_count(const struct ggml_cgraph * graph, const ggml_tensor * te
     return graph->use_counts[position];
 }
 
-// Whether node is a multiplication the backend takes: rows of 32-bit floats by a whole matrix of weights that
-// lives in one of its buffers. Everything the conversion and the multiplication rely on is checked here.
+// Whether node is a multiplication the backend takes: rows of 32-bit floats by a whole matrix of weights that lives in one of its buffers.
+// Everything the conversion and the multiplication rely on is checked here.
 bool ggml_xdna_mul_mat_taken(const xdna_shared & shared, const ggml_tensor * node) {
     const ggml_tensor * weights = node->src[0];
     const ggml_tensor * rows    = node->src[1];
@@ -1471,8 +1426,8 @@ void ggml_xdna_note_dense_cached(xdna_shared &                            shared
     }
 }
 
-// Converts matrices of weights that multiply the same rows into one matrix, one after the other along the outputs:
-// their floats, piece by piece, to what the NPU reads. With one tensor, it is its matrix as it is.
+// Converts matrices of weights that multiply the same rows into one matrix, one after the other along the outputs: their floats, piece by piece, to what the NPU reads.
+// With one tensor, it is its matrix as it is.
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
 const bool XDNA_HAS_DEQUANT_AVX2_F16C = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("f16c");
 
@@ -1772,8 +1727,7 @@ bool ggml_xdna_convert(xdna_shared &                            shared,
             continue;
         }
 
-        // the outputs of the range, as rows of floats, each from the tensor it belongs to; the floats of one tensor
-        // of floats are used where they are
+        // the outputs of the range, as rows of floats, each from the tensor it belongs to; the floats of one tensor of floats are used where they are
         const float * floats = nullptr;
         if (weights_arr.size() == 1 && weights_arr[0]->type == GGML_TYPE_F32) {
             floats = reinterpret_cast<const float *>(static_cast<const char *>(weights_arr[0]->data) +
@@ -1859,8 +1813,8 @@ bool ggml_xdna_convert(xdna_shared &                            shared,
     return true;
 }
 
-// The converted matrix of some tensors of weights: the one kept from before or, the first time, a new one. What is
-// not the weights of a model is converted into temporary, which the caller frees: it may change between graphs.
+// The converted matrix of some tensors of weights: the one kept from before or, the first time, a new one.
+// What is not the weights of a model is converted into temporary, which the caller frees: it may change between graphs.
 xdna_matrix * ggml_xdna_matrix_of(xdna_shared &                            shared,
                                   xdna_backend &                           backend,
                                   const std::vector<const ggml_tensor *> & weights_arr,
@@ -1933,9 +1887,7 @@ xdna_matrix * ggml_xdna_matrix_of(xdna_shared &                            share
     return &shared.matrices_map.emplace(std::move(key), std::move(matrix)).first->second;
 }
 
-// The format a tensor of weights goes in to the overlay for generating tokens: Q4_K, Q5_K and Q6_K as they are, which
-// the cores decode themselves (from half to three quarters of the bytes of bfp16), when the overlay takes them; any
-// other type converted to bfp16.
+// The format a tensor of weights goes in to the overlay for generating tokens: Q4_K, Q5_K and Q6_K as they are, which the cores decode themselves (from half to three quarters of the bytes of bfp16), when the overlay takes them; any other type converted to bfp16.
 xdna_gemv_format ggml_xdna_gemv_format_of(const xdna_shared & shared, const ggml_tensor * weights) {
     xdna_gemv_format format = XDNA_GEMV_FORMAT_BFP16;
     if (weights->type == GGML_TYPE_Q4_K) {
@@ -1955,11 +1907,9 @@ xdna_gemv_format ggml_xdna_gemv_format_of(const xdna_shared & shared, const ggml
     return format;
 }
 
-// The same as ggml_xdna_convert for the overlay for generating tokens: every tensor is a member in its format, and the members
-// of one format one after another are a segment, which the runner converts one stream at a time. When the tensors
-// make more segments than a command takes, they all go in bfp16. With the chained overlay, two tensors are two
-// segments whatever their formats (a SwiGLU needs its gate and its up apart, see ggml_xdna_feed_forward), and more tensors go
-// as with the other one; a matrix takes 4 segments, in two phases of its command.
+// The same as ggml_xdna_convert for the overlay for generating tokens: every tensor is a member in its format, and the members of one format one after another are a segment, which the runner converts one stream at a time.
+// When the tensors make more segments than a command takes, they all go in bfp16.
+// With the chained overlay, two tensors are two segments whatever their formats (a SwiGLU needs its gate and its up apart, see ggml_xdna_feed_forward), and more tensors go as with the other one; a matrix takes 4 segments, in two phases of its command.
 bool ggml_xdna_gemv_convert(xdna_shared &                            shared,
                             xdna_backend &                           backend,
                             const std::vector<const ggml_tensor *> & weights_arr,
@@ -2083,9 +2033,7 @@ xdna_gemv_matrix * ggml_xdna_gemv_matrix_of(xdna_shared &                       
     return &shared.gemv_matrices.emplace(std::move(key), std::move(matrix)).first->second;
 }
 
-// The rows of a, count of them (1 to 8), by a matrix converted for generating tokens, into the targets of its
-// outputs (targets, counted from the first output of the matrix): one command, or a few when the rows do not fit in
-// one (ggml_xdna_rows_per_command), each with its rows and the same targets moved down by them.
+// The rows of a, count of them (1 to 8), by a matrix converted for generating tokens, into the targets of its outputs (targets, counted from the first output of the matrix): one command, or a few when the rows do not fit in one (ggml_xdna_rows_per_command), each with its rows and the same targets moved down by them.
 bool ggml_xdna_multiply_rows(xdna_shared &                         shared,
                              xdna_backend &                        backend,
                              const float *                         in_a,
@@ -2192,8 +2140,7 @@ bool ggml_xdna_emulate(xdna_shared &            shared,
                     uint32_t(uint64_t(piece.outputs) * (task + 1) / tasks));
         });
     }
-    // In block floating point every 8 rows of an output share an exponent, from the first row on, as the cores give
-    // the 8 x 8 sums of a multiply transposed: 8 tokens of one output have values of a similar size.
+    // In block floating point every 8 rows of an output share an exponent, from the first row on, as the cores give the 8 x 8 sums of a multiply transposed: 8 tokens of one output have values of a similar size.
     if (shared.overlay.output == XDNA_GEMM_OUTPUT_BFP16) {
         for (uint32_t output = 0; output < piece.outputs; output++) {
             const xdna_gemm_target * target = ggml_xdna_target_of(targets, in_targets, output);
@@ -2222,8 +2169,7 @@ bool ggml_xdna_emulate(xdna_shared &            shared,
     return true;
 }
 
-// Sums over the inputs of a[row][input] * weights[output][input], for one piece of weights, into the targets of
-// its outputs (counted from the first output of the piece).
+// Sums over the inputs of a[row][input] * weights[output][input], for one piece of weights, into the targets of its outputs (counted from the first output of the piece).
 bool ggml_xdna_multiply_piece(xdna_shared &            shared,
                               xdna_backend &           backend,
                               const float *            a,
@@ -2257,9 +2203,8 @@ void ggml_xdna_drain_early_packed(xdna_shared & shared, xdna_backend & backend) 
     backend.packed = xdna_backend::xdna_packed();
 }
 
-// The rows of a, count of them, by a converted matrix, into the targets of its outputs (backend.targets, sorted
-// and not overlapping): in commands of XDNA_ROWS_PER_COMMAND rows at most and piece by piece. The pieces along the
-// outputs fill different results, and the ones along the inputs add up.
+// The rows of a, count of them, by a converted matrix, into the targets of its outputs (backend.targets, sorted and not overlapping): in commands of XDNA_ROWS_PER_COMMAND rows at most and piece by piece.
+// The pieces along the outputs fill different results, and the ones along the inputs add up.
 bool ggml_xdna_multiply(xdna_shared &               shared,
                         xdna_backend &              backend,
                         const float *               a,
@@ -2270,8 +2215,7 @@ bool ggml_xdna_multiply(xdna_shared &               shared,
                         bool                        in_packed  = false,
                         xdna_runner::xdna_pending * early_sent = nullptr) {
     const std::vector<xdna_gemm_target> & targets = backend.targets;
-    // with in_packed, the rows are already in the buffers of A XDNA_RUNNER_FIRST_READY_A on, one per piece
-    // along the inputs (ggml_xdna_mul_mat_glu converted them from its SwiGLU), and a is not read
+    // with in_packed, the rows are already in the buffers of A XDNA_RUNNER_FIRST_READY_A on, one per piece along the inputs (ggml_xdna_mul_mat_glu converted them from its SwiGLU), and a is not read
     if (in_packed && (shared.settings.emulate || count > XDNA_ROWS_PER_COMMAND ||
                       matrix.ranges_k > XDNA_RUNNER_SLOTS_A - XDNA_RUNNER_FIRST_READY_A)) {
         error = "the rows converted ahead do not fit this multiplication";
@@ -2351,8 +2295,7 @@ bool ggml_xdna_multiply(xdna_shared &               shared,
                         }
                     }
                     if (backend.residual.active && range_k + 1 == matrix.ranges_k) {
-                        // the last piece along the inputs: the residual ADD, into its own result (ggml-xdna); the pieces
-                        // before it added up in the result of the multiplication
+                        // the last piece along the inputs: the residual ADD, into its own result (ggml-xdna); the pieces before it added up in the result of the multiplication
                         for (xdna_gemm_target & part : piece_targets) {
                             const uint64_t offset = uint64_t(part.data - backend.residual.product);
                             part.base             = backend.residual.dst != backend.residual.product ?
@@ -2463,9 +2406,8 @@ bool ggml_xdna_multiply(xdna_shared &               shared,
     return true;
 }
 
-// Multiplies the rows of the second operand of nodes[0] by the weights of every node of nodes, count of them,
-// which all have those same rows: as one matrix with the outputs of all, so that the rows are converted once and
-// the NPU gets one command for all of them (see ggml_xdna_graph_compute). Every result gets its own outputs.
+// Multiplies the rows of the second operand of nodes[0] by the weights of every node of nodes, count of them, which all have those same rows: as one matrix with the outputs of all, so that the rows are converted once and the NPU gets one command for all of them (see ggml_xdna_graph_compute).
+// Every result gets its own outputs.
 // Compute few-row dense projections on host workers when xdna2-moe is active and the shape exceeds MoE core limits.
 void ggml_xdna_multiply_rows_on_host(xdna_shared &                            shared,
                                      const float *                            a,
@@ -2540,8 +2482,7 @@ bool ggml_xdna_mul_mat(xdna_backend & backend, ggml_tensor * const * nodes, uint
     const uint32_t inputs = uint32_t(weights[0]->ne[0]);
     const uint64_t count  = uint64_t(rows->ne[1]) * uint64_t(rows->ne[2]) * uint64_t(rows->ne[3]);
 
-    // the rows, each as one row after the other; with an RMS_NORM that goes with them (ggml-xdna), the rows it
-    // reads, normalised as they are converted, or normalised here first with few rows or emulating
+    // the rows, each as one row after the other; with an RMS_NORM that goes with them (ggml-xdna), the rows it reads, normalised as they are converted, or normalised here first with few rows or emulating
     const bool moe_by_rows = ggml_xdna_by_rows(shared, count, inputs) && ggml_xdna_moe_active_for_rows(shared, count) &&
                              !shared.settings.moe_gemv && !(backend.redirect.active && backend.redirect.conv_on) &&
                              (!shared.settings.no_moe_dense || (in_count == 1 && ggml_xdna_gives_logits(weights[0]))) &&
@@ -2576,8 +2517,7 @@ bool ggml_xdna_mul_mat(xdna_backend & backend, ggml_tensor * const * nodes, uint
         a = backend.rows_a.data();
     }
 
-    // where the outputs go: every result, one after the other; a lone result whose rows are not one after the other
-    // gets them first in a room of its own
+    // where the outputs go: every result, one after the other; a lone result whose rows are not one after the other gets them first in a room of its own
     backend.targets.clear();
     float *  gathered = nullptr;
     uint32_t first    = 0;
@@ -2591,8 +2531,7 @@ bool ggml_xdna_mul_mat(xdna_backend & backend, ggml_tensor * const * nodes, uint
         if (backend.redirect.active && backend.redirect.member == nodes[i]) {
             target.data = backend.redirect.data;  // straight into a CONCAT (ggml-xdna)
             if (backend.redirect.conv_on) {
-                // its short convolution with the SiLU into the SILU instead, and the last 3 rows into the
-                // CONCAT (ggml_xdna_conv_fold)
+                // its short convolution with the SiLU into the SILU instead, and the last 3 rows into the CONCAT (ggml_xdna_conv_fold)
                 const xdna_conv_fold & fold = backend.redirect.conv;
                 target.data                 = static_cast<float *>(fold.silu->data);
                 target.stride               = uint64_t(fold.channels);
@@ -2644,8 +2583,7 @@ bool ggml_xdna_mul_mat(xdna_backend & backend, ggml_tensor * const * nodes, uint
         std::lock_guard<std::mutex> lock(shared.mutex);
         shared.runner.set_threads(uint32_t(std::max(1, backend.threads)));
         if (ggml_xdna_by_rows(shared, count, inputs)) {
-            // when a token already runs its routed experts on the mixture-of-experts overlay, run its dense
-            // projections and output.weight there too as 1 expert so the token never switches between overlays
+            // when a token already runs its routed experts on the mixture-of-experts overlay, run its dense projections and output.weight there too as 1 expert so the token never switches between overlays
             if (moe_by_rows && !(backend.redirect.active && backend.redirect.conv_on)) {
                 xdna_moe_weights * moe_group = ggml_xdna_ensure_moe_dense_group(shared, backend, weights, error);
                 if (moe_group != nullptr && count <= xdna_moe_max_rows(shared.moe_overlay, moe_group->matrix)) {
@@ -2743,8 +2681,7 @@ bool ggml_xdna_mul_mat(xdna_backend & backend, ggml_tensor * const * nodes, uint
     return true;
 }
 
-// A SwiGLU on the host, from its two results, as the CPU backend computes it (xdna-glu.h): one that could not be
-// computed while the C of its multiplications was read (ggml_xdna_mul_mat_glu), as when generating tokens.
+// A SwiGLU on the host, from its two results, as the CPU backend computes it (xdna-glu.h): one that could not be computed while the C of its multiplications was read (ggml_xdna_mul_mat_glu), as when generating tokens.
 bool ggml_xdna_glu_on_host(xdna_backend & backend, ggml_tensor * node, std::string & error) {
     const ggml_tensor * gate = node->src[0];
     const ggml_tensor * up   = node->src[1];
@@ -2777,8 +2714,7 @@ bool ggml_xdna_glu_on_host(xdna_backend & backend, ggml_tensor * node, std::stri
     return true;
 }
 
-// the scales of RMS_NORM of rows rows of length floats, one after the other, into
-// backend.scales, as the CPU backend computes them (xdna_rms_scales), shared between the threads with many rows
+// the scales of RMS_NORM of rows rows of length floats, one after the other, into backend.scales, as the CPU backend computes them (xdna_rms_scales), shared between the threads with many rows
 void ggml_xdna_row_scales(xdna_backend & backend, const float * x, uint64_t rows, uint64_t length, float eps) {
     backend.scales_arr.resize(rows);
     const uint64_t rows_per_task = XDNA_ROWS_PER_TASK;
@@ -2798,8 +2734,7 @@ void ggml_xdna_row_scales(xdna_backend & backend, const float * x, uint64_t rows
     }
 }
 
-// an RMS_NORM on the host, as the CPU backend computes it alone: every value times the scale of its
-// row (one that did not go with the multiplications, as when generating tokens)
+// an RMS_NORM on the host, as the CPU backend computes it alone: every value times the scale of its row (one that did not go with the multiplications, as when generating tokens)
 bool ggml_xdna_rms_norm_on_host(xdna_backend & backend, ggml_tensor * node, std::string & error) {
     const ggml_tensor * x = node->src[0];
     if (x->data == nullptr || node->data == nullptr) {
@@ -2845,8 +2780,7 @@ bool ggml_xdna_mul_on_host(xdna_backend & backend, ggml_tensor * node, std::stri
     return true;
 }
 
-// a residual ADD on the host, as the CPU backend computes it (a 32-bit float sum for every value):
-// one that was not read with the C of its multiplication, as when generating tokens
+// a residual ADD on the host, as the CPU backend computes it (a 32-bit float sum for every value): one that was not read with the C of its multiplication, as when generating tokens
 bool ggml_xdna_add_on_host(xdna_backend & backend, ggml_tensor * node, std::string & error) {
     const ggml_tensor * a = node->src[0];
     const ggml_tensor * b = node->src[1];
@@ -2887,9 +2821,7 @@ bool ggml_xdna_gdn_tokens_taken(int64_t tokens) {
     return tokens >= group && tokens <= 0x7fffff80 && 16 * tokens >= 9 * taken;
 }
 
-// whether node is a GATED_DELTA_NET the backend takes: a batch of tokens like those of Qwen3.5 (heads
-// of 128, one gate per head, twice as many value heads as heads of keys, one sequence, K == 1; ggml_xdna_gdn_tokens_taken), on
-// an overlay of the prompts with the recurrence ("gdn 1", xdna-gdnp.h); never emulated.
+// whether node is a GATED_DELTA_NET the backend takes: a batch of tokens like those of Qwen3.5 (heads of 128, one gate per head, twice as many value heads as heads of keys, one sequence, K == 1; ggml_xdna_gdn_tokens_taken), on an overlay of the prompts with the recurrence ("gdn 1", xdna-gdnp.h); never emulated.
 bool ggml_xdna_gdn_taken(const xdna_shared & shared, const ggml_tensor * node) {
     if (node->op != GGML_OP_GATED_DELTA_NET || shared.settings.emulate || shared.settings.no_gdn ||
         shared.overlay.gdn != 1) {
@@ -2923,8 +2855,7 @@ bool ggml_xdna_gdn_taken(const xdna_shared & shared, const ggml_tensor * node) {
            ggml_is_contiguous(node) && ggml_get_op_params_i32(node, 0) == 1;
 }
 
-// a GET_ROWS the backend takes (ggml_xdna_rows_taken) on the host: its id has to be 0, the only row, which is
-// copied as it is
+// a GET_ROWS the backend takes (ggml_xdna_rows_taken) on the host: its id has to be 0, the only row, which is copied as it is
 bool ggml_xdna_rows_on_host(xdna_backend & backend, ggml_tensor * node, std::string & error) {
     const ggml_tensor * rows = node->src[0];
     const ggml_tensor * ids  = node->src[1];
@@ -2945,12 +2876,8 @@ bool ggml_xdna_rows_on_host(xdna_backend & backend, ggml_tensor * node, std::str
 
 bool ggml_xdna_is_unary(const ggml_tensor * tensor, enum ggml_unary_op op);
 
-// whether node is a part of the L2 norm of q or k of a layer of linear attention of Qwen3.5 in a batch
-// that the backend takes (build_gdn_l2_norm: an RMS_NORM of a view of the SiLU of the convolution, heads of 128, and a
-// SCALE of it without a bias), for the batches whose recurrence it takes (ggml_xdna_gdn_tokens_taken): the recurrence then takes
-// the norm into the writing of its inputs (xdna_gdn_io::q_norms), and the two are not computed; otherwise they are
-// computed on the host as the CPU backend computes them (ggml_xdna_l2_on_host). llama_context::graph_get_cb gives them to the
-// backend, as the scheduler would leave them with the processor. GGML_XDNA_NO_L2 leaves them there.
+// whether node is a part of the L2 norm of q or k of a layer of linear attention of Qwen3.5 in a batch that the backend takes (build_gdn_l2_norm: an RMS_NORM of a view of the SiLU of the convolution, heads of 128, and a SCALE of it without a bias), for the batches whose recurrence it takes (ggml_xdna_gdn_tokens_taken): the recurrence then takes the norm into the writing of its inputs (xdna_gdn_io::q_norms), and the two are not computed; otherwise they are computed on the host as the CPU backend computes them (ggml_xdna_l2_on_host). llama_context::graph_get_cb gives them to the backend, as the scheduler would leave them with the processor.
+// GGML_XDNA_NO_L2 leaves them there.
 bool ggml_xdna_l2_taken(const xdna_shared & shared, const ggml_tensor * node, int depth = 0) {
     const int64_t dim = XDNA_CHAIN_RECURRENCE_DIM;
     if (depth > 16 || shared.settings.no_l2 || shared.settings.no_gdn || shared.settings.emulate ||
@@ -2974,11 +2901,9 @@ bool ggml_xdna_l2_taken(const xdna_shared & shared, const ggml_tensor * node, in
     return false;
 }
 
-// whether node is an operation of the gate of a layer of linear attention of Qwen3.5 in a batch whose
-// recurrence the backend takes (ggml_xdna_gdn_tokens_taken): g = softplus(alpha + ssm_dt) * ssm_a (the ADD, the SOFTPLUS and the
-// MUL) and beta = sigmoid(its projection), a value per value head and token. The backend computes them on the host as
-// the CPU backend does (ggml_xdna_gate_on_host): with them, the L2 norms and the recurrence are one part of the graph, so that the
-// recurrence can take the norms in (ggml_xdna_l2_fold). With GGML_XDNA_NO_L2, as the norms, they stay with the CPU backend.
+// whether node is an operation of the gate of a layer of linear attention of Qwen3.5 in a batch whose recurrence the backend takes (ggml_xdna_gdn_tokens_taken): g = softplus(alpha + ssm_dt) * ssm_a (the ADD, the SOFTPLUS and the MUL) and beta = sigmoid(its projection), a value per value head and token.
+// The backend computes them on the host as the CPU backend does (ggml_xdna_gate_on_host): with them, the L2 norms and the recurrence are one part of the graph, so that the recurrence can take the norms in (ggml_xdna_l2_fold).
+// With GGML_XDNA_NO_L2, as the norms, they stay with the CPU backend.
 bool ggml_xdna_gate_taken(const xdna_shared & shared, const ggml_tensor * node, int depth = 0) {
     if (depth > 16 || shared.settings.no_l2 || shared.settings.no_gdn || shared.settings.emulate ||
         shared.overlay.gdn != 1 || node->type != GGML_TYPE_F32 || !ggml_is_contiguous(node) || node->ne[3] != 1) {
@@ -3014,8 +2939,7 @@ bool ggml_xdna_gate_taken(const xdna_shared & shared, const ggml_tensor * node, 
     }
 }
 
-// such an operation of the gate (ggml_xdna_gate_taken) on the host, value by value as the CPU backend computes it
-// (binary-ops.cpp, unary-ops.cpp: a + b, a * b, softplus as op_softplus, sigmoid as op_sigmoid)
+// such an operation of the gate (ggml_xdna_gate_taken) on the host, value by value as the CPU backend computes it (binary-ops.cpp, unary-ops.cpp: a + b, a * b, softplus as op_softplus, sigmoid as op_sigmoid)
 bool ggml_xdna_gate_on_host(xdna_backend & backend, ggml_tensor * node, std::string & error) {
     const ggml_tensor * a = node->src[0];
     const ggml_tensor * b = node->src[1];
@@ -3062,8 +2986,7 @@ bool ggml_xdna_gate_on_host(xdna_backend & backend, ggml_tensor * node, std::str
     return true;
 }
 
-// a part of an L2 norm (ggml_xdna_l2_taken) on its own, on the host, as the CPU backend computes it: the RMS_NORM
-// as x * its scale (xdna_rms_scales), every head of keys apart, and the SCALE as x * its factor
+// a part of an L2 norm (ggml_xdna_l2_taken) on its own, on the host, as the CPU backend computes it: the RMS_NORM as x * its scale (xdna_rms_scales), every head of keys apart, and the SCALE as x * its factor
 bool ggml_xdna_l2_on_host(xdna_backend & backend, ggml_tensor * node, std::string & error) {
     const ggml_tensor * a = node->src[0];
     if (node->data == nullptr || a->data == nullptr) {
@@ -3101,10 +3024,7 @@ bool ggml_xdna_l2_on_host(xdna_backend & backend, ggml_tensor * node, std::strin
     return true;
 }
 
-// whether the recurrence gdn of a batch, which the backend takes (ggml_xdna_gdn_taken), takes the L2 norms of
-// its q and k into the writing of its inputs: both an RMS_NORM and a SCALE the backend takes (ggml_xdna_l2_taken) in this part
-// of the graph (in_part), used only on the way to it and not outputs of the graph, alike (the same eps and factor).
-// fold then holds the inputs of the norms.
+// whether the recurrence gdn of a batch, which the backend takes (ggml_xdna_gdn_taken), takes the L2 norms of its q and k into the writing of its inputs: both an RMS_NORM and a SCALE the backend takes (ggml_xdna_l2_taken) in this part of the graph (in_part), used only on the way to it and not outputs of the graph, alike (the same eps and factor). fold then holds the inputs of the norms.
 bool ggml_xdna_l2_fold(const struct ggml_cgraph *                      graph,
                        const ggml_tensor *                             gdn,
                        const std::unordered_set<const ggml_tensor *> & in_part,
@@ -3143,9 +3063,7 @@ bool ggml_xdna_gated_taken(const xdna_shared & shared, const ggml_tensor * node,
 bool ggml_xdna_state_op_taken(const xdna_shared & shared, const ggml_tensor * node);
 bool ggml_xdna_state_op_on_host(xdna_backend & backend, ggml_tensor * node, std::string & error);
 
-// a GATED_DELTA_NET the backend takes (ggml_xdna_gdn_taken), in one command of the overlay of the prompts: the
-// outputs into the result (or their gated norm straight into the A buffers of ssm_out), and the final states into the
-// cell of the cache (ggml_gated_delta_net_set_state_in_place, or a following CPY into XDNA_State) or after the outputs
+// a GATED_DELTA_NET the backend takes (ggml_xdna_gdn_taken), in one command of the overlay of the prompts: the outputs into the result (or their gated norm straight into the A buffers of ssm_out), and the final states into the cell of the cache (ggml_gated_delta_net_set_state_in_place, or a following CPY into XDNA_State) or after the outputs
 bool ggml_xdna_gated_delta_net(xdna_backend &             backend,
                                const struct ggml_cgraph * graph,
                                int                        index,
@@ -3215,8 +3133,7 @@ bool ggml_xdna_gated_delta_net(xdna_backend &             backend,
         }
     }
 
-    // check whether the gated norm right after this recurrence (past any state bookkeeping ops of the
-    // next layer) can be packed straight from gdn_c into the A buffers of ssm_out while the NPU runs the remaining parts
+    // check whether the gated norm right after this recurrence (past any state bookkeeping ops of the next layer) can be packed straight from gdn_c into the A buffers of ssm_out while the NPU runs the remaining parts
     const ggml_tensor *        gated_rows    = nullptr;
     const ggml_tensor *        gated_weights = nullptr;
     const ggml_tensor *        gated_z       = nullptr;
@@ -3425,11 +3342,8 @@ bool ggml_xdna_gated_delta_net(xdna_backend &             backend,
     return true;
 }
 
-// whether the queries of an attention come from an RMS norm (the norm of q of Qwen3.5, QK-norm) through
-// views and the RoPE, as build_norm leaves them (RMS_NORM and the MUL by its weights). Then their values are of one
-// size, and their blocks of 8 in bfp16 are precise enough (KL 0.000042 with Qwen3.5 0.8B in F32); without it, a few
-// dimensions can be much larger than the others, and the others lose their bits in the blocks they share with them (KL
-// 0.0039 with Granite 4.2 3B): Q and K go in two parts (ggml_xdna_flash_attention).
+// whether the queries of an attention come from an RMS norm (the norm of q of Qwen3.5, QK-norm) through views and the RoPE, as build_norm leaves them (RMS_NORM and the MUL by its weights).
+// Then their values are of one size, and their blocks of 8 in bfp16 are precise enough (KL 0.000042 with Qwen3.5 0.8B in F32); without it, a few dimensions can be much larger than the others, and the others lose their bits in the blocks they share with them (KL 0.0039 with Granite 4.2 3B): Q and K go in two parts (ggml_xdna_flash_attention).
 bool ggml_xdna_normed_queries(const ggml_tensor * q) {
     const ggml_tensor * at = q;
     for (int i = 0; i < 8 && at != nullptr; i++) {
@@ -3453,12 +3367,8 @@ bool ggml_xdna_normed_queries(const ggml_tensor * q) {
     return false;
 }
 
-// whether node is a FLASH_ATTN_EXT the backend takes: the attention of a batch of a prompt (as many
-// tokens as a multiplication needs for the backend to take it), with the keys and the values in F16 (the cache of
-// llama.cpp), at most as many keys as one multiplication has outputs, optional attention sinks in F32 (one per head),
-// and no ALiBi, soft cap or rows of the cache (ggml_flash_attn_ext_rows), on an overlay of the prompts that gives C as
-// strips of bfloat16 without splitting B; never emulated. The probe of resolve_fused_ops (src/llama-context.cpp) builds
-// it with one token, which stays with the CPU, so flash attention stays on.
+// whether node is a FLASH_ATTN_EXT the backend takes: the attention of a batch of a prompt (as many tokens as a multiplication needs for the backend to take it), with the keys and the values in F16 (the cache of llama.cpp), at most as many keys as one multiplication has outputs, optional attention sinks in F32 (one per head), and no ALiBi, soft cap or rows of the cache (ggml_flash_attn_ext_rows), on an overlay of the prompts that gives C as strips of bfloat16 without splitting B; never emulated.
+// The probe of resolve_fused_ops (src/llama-context.cpp) builds it with one token, which stays with the CPU, so flash attention stays on.
 bool ggml_xdna_attn_taken(const xdna_shared & shared, const ggml_tensor * node) {
     if (node->op != GGML_OP_FLASH_ATTN_EXT || shared.settings.no_attn || shared.overlay.rows_c != 1 ||
         shared.overlay.output != XDNA_GEMM_OUTPUT_BF16 || shared.overlay.split != 1) {
@@ -3551,8 +3461,7 @@ bool ggml_xdna_flash_attention(xdna_backend & backend, ggml_tensor * node, std::
     const xdna_overlay & overlay  = shared.overlay;
     const uint32_t       inputs_s = split ? 3 * dk : dk;
 
-    // the pieces of the keys for O = P*V: as few as fit in the inputs of a multiplication, as even as whole tiles of K
-    // let them be, each at least the tiles a core takes outside of its loop
+    // the pieces of the keys for O = P*V: as few as fit in the inputs of a multiplication, as even as whole tiles of K let them be, each at least the tiles a core takes outside of its loop
     const uint32_t tile_k    = overlay.tile_k;
     const uint32_t min_k     = tile_k * xdna_gemm_tiles_k_outside(overlay);
     const uint32_t n_pieces  = (keys + shared.max_inputs - 1) / shared.max_inputs;
@@ -3578,8 +3487,7 @@ bool ggml_xdna_flash_attention(xdna_backend & backend, ggml_tensor * node, std::
         return false;
     }
 
-    // blocks of tokens of at most the rows of one command (with 5 heads a group, as Granite 4.2, 2048 rows cut a batch of
-    // 512 in two, twice the commands)
+    // blocks of tokens of at most the rows of one command (with 5 heads a group, as Granite 4.2, 2048 rows cut a batch of 512 in two, twice the commands)
     const uint32_t block_tokens = std::max<uint32_t>(1, XDNA_ROWS_PER_COMMAND / group);
     const uint32_t block_rows   = std::min(tokens, block_tokens) * group;
     backend.attn_o.resize(size_t(block_rows) * dv);
@@ -3609,12 +3517,9 @@ bool ggml_xdna_flash_attention(xdna_backend & backend, ggml_tensor * node, std::
                                  &runner.get_workers());
         }
 
-        // The work goes by items, a block of tokens of a head of keys each, one after the other: while the NPU multiplies P
-        // by V of an item, the host converts the keys, the values and the queries of the next one and sends its S = Q*K^T,
-        // which the NPU then computes while the host reads O of the item. The values go into two sets of buffers, one for
-        // the head of the item and one for the next; the keys into one, free once the S that reads them is done. S goes
-        // into the buffer of C after those of the pieces of P*V, so with 4 pieces (more than 12288 keys), and with
-        // GGML_XDNA_NO_OVERLAP or GGML_XDNA_NO_ATTN_OVERLAP, every S waits for the item before it.
+        // The work goes by items, a block of tokens of a head of keys each, one after the other: while the NPU multiplies P by V of an item, the host converts the keys, the values and the queries of the next one and sends its S = Q*K^T, which the NPU then computes while the host reads O of the item.
+        // The values go into two sets of buffers, one for the head of the item and one for the next; the keys into one, free once the S that reads them is done.
+        // S goes into the buffer of C after those of the pieces of P*V, so with 4 pieces (more than 12288 keys), and with GGML_XDNA_NO_OVERLAP or GGML_XDNA_NO_ATTN_OVERLAP, every S waits for the item before it.
         struct xdna_attn_item {
             uint32_t head;  // of keys
             uint32_t first_token;
@@ -3723,8 +3628,7 @@ bool ggml_xdna_flash_attention(xdna_backend & backend, ggml_tensor * node, std::
                     return false;
                 }
             }
-            // O over the sums of the rows of P, into the rows of the result: row r is the token first_token + r / group of
-            // the head head * group + r % group
+            // O over the sums of the rows of P, into the rows of the result: row r is the token first_token + r / group of the head head * group + r % group
             const double o_start = ggml_xdna_now_ms();
             runner.get_workers().for_each((rows + 63) / 64, [&](uint32_t task) {
                 const uint32_t end = std::min(rows, (task + 1) * 64);
@@ -3760,9 +3664,7 @@ bool ggml_xdna_flash_attention(xdna_backend & backend, ggml_tensor * node, std::
     return true;
 }
 
-// whether the backend takes the layers of linear attention while a token is generated
-// (GGML_XDNA_LINEAR): on the NPU, with the chained overlay (version 9, the only one the host takes) and the recurrent
-// states in buffers of the driver
+// whether the backend takes the layers of linear attention while a token is generated (GGML_XDNA_LINEAR): on the NPU, with the chained overlay (version 9, the only one the host takes) and the recurrent states in buffers of the driver
 bool ggml_xdna_linear_on(const xdna_shared & shared) {
     const bool want_linear =
         shared.settings.linear ||
@@ -4068,8 +3970,7 @@ bool ggml_xdna_conv_fold(const struct ggml_cgraph *         graph,
     return true;
 }
 
-// the weights of the SSM_CONV conv by tap, [4][channels], into backend.conv_weights_arr, as the CPU
-// backend lays them out in its work buffer
+// the weights of the SSM_CONV conv by tap, [4][channels], into backend.conv_weights_arr, as the CPU backend lays them out in its work buffer
 void ggml_xdna_conv_weights(xdna_backend & backend, const ggml_tensor * conv) {
     const int64_t       channels = conv->ne[0];
     const ggml_tensor * kernel   = conv->src[1];
@@ -4083,9 +3984,7 @@ void ggml_xdna_conv_weights(xdna_backend & backend, const ggml_tensor * conv) {
     }
 }
 
-// for a short convolution that goes with its projection (ggml_xdna_conv_fold), its weights by tap and its old
-// states, [3][channels] (the first operand of the CONCAT, read as ggml_xdna_concat_head reads it), into the backend before the
-// multiplication writes anything
+// for a short convolution that goes with its projection (ggml_xdna_conv_fold), its weights by tap and its old states, [3][channels] (the first operand of the CONCAT, read as ggml_xdna_concat_head reads it), into the backend before the multiplication writes anything
 void ggml_xdna_conv_prepare(xdna_backend & backend, const xdna_conv_fold & fold) {
     const int64_t       channels = fold.channels;
     const ggml_tensor * head     = fold.concat->src[0];
@@ -4099,10 +3998,7 @@ void ggml_xdna_conv_prepare(xdna_backend & backend, const xdna_conv_fold & fold)
     }
 }
 
-// an operation of the short convolution of a batch (ggml_xdna_conv_taken) that did not go with its projection,
-// on the host with the same arithmetic as the CPU backend: the copy of the states, a SILU alone (row by row, as
-// ggml_compute_forward_silu_f32), or the SSM_CONV, with the SILU right after it when nothing else reads the
-// convolution (as ggml_cpu_try_fuse_ops: the convolution itself is then not written), and last is then that SILU
+// an operation of the short convolution of a batch (ggml_xdna_conv_taken) that did not go with its projection, on the host with the same arithmetic as the CPU backend: the copy of the states, a SILU alone (row by row, as ggml_compute_forward_silu_f32), or the SSM_CONV, with the SILU right after it when nothing else reads the convolution (as ggml_cpu_try_fuse_ops: the convolution itself is then not written), and last is then that SILU
 bool ggml_xdna_conv_on_host(xdna_backend &             backend,
                             const struct ggml_cgraph * graph,
                             int                        index,
@@ -4179,16 +4075,9 @@ bool ggml_xdna_conv_on_host(xdna_backend &             backend,
     return true;
 }
 
-// whether node is an operation of a layer of linear attention of Qwen3.5 4B while a token is
-// generated that the backend takes (ggml_xdna_linear_on), by its shape and by what it reads: the copy of the new states of the
-// convolution into their cell of the cache, the convolution and its SiLU, the L2 norms of q and k (RMS_NORM and
-// SCALE), the gate g (the ADD of the bias ssm_dt, SOFTPLUS and the MUL by ssm_a), beta (SIGMOID), the recurrence of
-// one token in its cell of the cache, and the gated norm (RMS_NORM, the MUL by ssm_norm, the SiLU of z and their MUL).
-// The recurrence has to update its state in place (ggml_gated_delta_net_set_state_in_place): the probe of llama.cpp
-// for the fused recurrence (resolve_fused_ops) builds it on a cache with a cell to clear, so not in place, and would
-// take it as not supported if it went to another device than its layer. The backend gives them to the NPU as one
-// phase when they make a whole layer (ggml_xdna_match_linear), and otherwise computes them one by one on the host
-// (ggml_xdna_linear_on_host); the copy always goes there.
+// whether node is an operation of a layer of linear attention of Qwen3.5 4B while a token is generated that the backend takes (ggml_xdna_linear_on), by its shape and by what it reads: the copy of the new states of the convolution into their cell of the cache, the convolution and its SiLU, the L2 norms of q and k (RMS_NORM and SCALE), the gate g (the ADD of the bias ssm_dt, SOFTPLUS and the MUL by ssm_a), beta (SIGMOID), the recurrence of one token in its cell of the cache, and the gated norm (RMS_NORM, the MUL by ssm_norm, the SiLU of z and their MUL).
+// The recurrence has to update its state in place (ggml_gated_delta_net_set_state_in_place): the probe of llama.cpp for the fused recurrence (resolve_fused_ops) builds it on a cache with a cell to clear, so not in place, and would take it as not supported if it went to another device than its layer.
+// The backend gives them to the NPU as one phase when they make a whole layer (ggml_xdna_match_linear), and otherwise computes them one by one on the host (ggml_xdna_linear_on_host); the copy always goes there.
 bool ggml_xdna_linear_taken(const xdna_shared & shared, const ggml_tensor * node) {
     if (!ggml_xdna_linear_on(shared) || node->type != GGML_TYPE_F32) {
         return false;
@@ -4311,10 +4200,8 @@ bool ggml_xdna_linear_taken(const xdna_shared & shared, const ggml_tensor * node
     }
 }
 
-// the whole layer of linear attention of the recurrence gdn (ggml_xdna_linear_taken) when all its operations
-// from the convolution to the gated norm are in the part of the graph graph (index_of: their indexes in it), as
-// build_layer_attn_linear makes them, none of them but the last is an output of the graph and their results have no
-// other use than the next of them. False otherwise, with nothing done.
+// the whole layer of linear attention of the recurrence gdn (ggml_xdna_linear_taken) when all its operations from the convolution to the gated norm are in the part of the graph graph (index_of: their indexes in it), as build_layer_attn_linear makes them, none of them but the last is an output of the graph and their results have no other use than the next of them.
+// False otherwise, with nothing done.
 bool ggml_xdna_match_linear(const struct ggml_cgraph *                           graph,
                             const ggml_tensor *                                  gdn,
                             const std::unordered_map<const ggml_tensor *, int> & index_of,
@@ -4446,8 +4333,7 @@ bool ggml_xdna_match_linear(const struct ggml_cgraph *                          
         return false;
     }
 
-    // every operation in the part, its result used only by the next of them (the views of the SiLU, the outputs of the
-    // recurrence and g through their views and reshapes) and not an output of the graph
+    // every operation in the part, its result used only by the next of them (the views of the SiLU, the outputs of the recurrence and g through their views and reshapes) and not an output of the graph
     const struct {
         const ggml_tensor * node;
         int                 uses;
@@ -4489,8 +4375,7 @@ bool ggml_xdna_match_linear(const struct ggml_cgraph *                          
     return true;
 }
 
-// the fixed objects of a layer of linear attention, from the weights of its convolution and of its
-// gated norm, kept by where they are; with the mutex of shared held
+// the fixed objects of a layer of linear attention, from the weights of its convolution and of its gated norm, kept by where they are; with the mutex of shared held
 const xdna_chain_weights * ggml_xdna_linear_fixed_of(xdna_shared &       shared,
                                                      const ggml_tensor * kernel,
                                                      const ggml_tensor * norm,
@@ -4508,10 +4393,8 @@ const xdna_chain_weights * ggml_xdna_linear_fixed_of(xdna_shared &       shared,
     return &shared.linear_map.emplace(key, fixed).first->second;
 }
 
-// a whole layer of linear attention (ggml_xdna_match_linear) in one command of one phase of the chained overlay
-// (xdna_chain_recurrence::linear): e^g and beta on the host, as the CPU backend computes them; the convolution, the
-// L2 norms, the recurrence on the state in its cell of the cache and the gated norm on the NPU; its outputs into the
-// result of the last MUL of the gated norm. The other operations of the layer are not computed.
+// a whole layer of linear attention (ggml_xdna_match_linear) in one command of one phase of the chained overlay (xdna_chain_recurrence::linear): e^g and beta on the host, as the CPU backend computes them; the convolution, the L2 norms, the recurrence on the state in its cell of the cache and the gated norm on the NPU; its outputs into the result of the last MUL of the gated norm.
+// The other operations of the layer are not computed.
 bool ggml_xdna_linear_attention(xdna_backend & backend, const xdna_linear_block & block, std::string & error) {
     xdna_shared &  shared = ggml_xdna_shared();
     const double   start  = ggml_xdna_now_ms();
@@ -4544,8 +4427,7 @@ bool ggml_xdna_linear_attention(xdna_backend & backend, const xdna_linear_block 
     if (fixed == nullptr) {
         return false;
     }
-    // the buffer of the driver with the cell of the states, and where the cell is in it; the last object of the last
-    // head reads 7 rows past it, which the buffer has (ggml_xdna_state_buffer_type_alloc_size)
+    // the buffer of the driver with the cell of the states, and where the cell is in it; the last object of the last head reads 7 rows past it, which the buffer has (ggml_xdna_state_buffer_type_alloc_size)
     auto at = shared.state_buffers.upper_bound(state->data);
     if (at == shared.state_buffers.begin()) {
         error = "the recurrent states are not in a buffer of the driver";
@@ -4597,10 +4479,7 @@ bool ggml_xdna_linear_attention(xdna_backend & backend, const xdna_linear_block 
     return true;
 }
 
-// an operation the backend takes for a layer of linear attention (ggml_xdna_linear_taken) that does not go to
-// the NPU with the others (ggml_xdna_match_linear), on the host as the CPU backend computes it, but for the order of some sums
-// and its approximations of the exponential; the copy of the new states of the convolution into the cache always
-// goes this way
+// an operation the backend takes for a layer of linear attention (ggml_xdna_linear_taken) that does not go to the NPU with the others (ggml_xdna_match_linear), on the host as the CPU backend computes it, but for the order of some sums and its approximations of the exponential; the copy of the new states of the convolution into the cache always goes this way
 bool ggml_xdna_linear_on_host(xdna_backend & backend, ggml_tensor * node, std::string & error) {
     for (int i = 0; i < GGML_MAX_SRC; i++) {
         if (node->src[i] != nullptr && node->src[i]->data == nullptr) {
@@ -4784,8 +4663,7 @@ bool ggml_xdna_mul_mat_glu(xdna_backend &        backend,
     const uint32_t                         outputs = uint32_t(weights[0]->ne[1]);
     const double                           start   = ggml_xdna_now_ms();
 
-    // the rows, one after the other; with an RMS_NORM that goes with them, the rows it reads, normalised as they are
-    // converted (ggml-xdna)
+    // the rows, one after the other; with an RMS_NORM that goes with them, the rows it reads, normalised as they are converted (ggml-xdna)
     const float * a      = static_cast<const float *>(rows->data);
     const bool    normed = backend.normed.active && rows == backend.normed.rows;
     if (normed) {
@@ -4805,8 +4683,7 @@ bool ggml_xdna_mul_mat_glu(xdna_backend &        backend,
     if (matrix == nullptr) {
         return false;
     }
-    // the matrix cut exactly at the end of the first member: in two pieces, or in four (the two halves of each member,
-    // ggml_xdna_ranges_for_overlap), each half of the outputs read while the NPU multiplies the next one
+    // the matrix cut exactly at the end of the first member: in two pieces, or in four (the two halves of each member, ggml_xdna_ranges_for_overlap), each half of the outputs read while the NPU multiplies the next one
     const uint32_t halves = matrix->ranges_n == 4 ? 2 : 1;
     bool           cut    = matrix->ranges_k == 1 && (matrix->ranges_n == 2 || matrix->ranges_n == 4);
     for (uint32_t member = 0; cut && member < 2; member++) {
@@ -4818,8 +4695,7 @@ bool ggml_xdna_mul_mat_glu(xdna_backend &        backend,
         }
         cut = cut && next == (member + 1) * outputs;
     }
-    // the pieces along the inputs of in_down that the SwiGLU goes into, one buffer of A each, if every half
-    // of the gate gives whole tiles of them
+    // the pieces along the inputs of in_down that the SwiGLU goes into, one buffer of A each, if every half of the gate gives whole tiles of them
     uint32_t      slots[XDNA_RUNNER_SLOTS_A];
     uint64_t      firsts[XDNA_RUNNER_SLOTS_A];
     uint32_t      counts[XDNA_RUNNER_SLOTS_A];
@@ -4920,8 +4796,7 @@ bool ggml_xdna_mul_mat_glu(xdna_backend &        backend,
                 ready_half = half;
                 backend.totals.commands += 2;
             }
-            // when the first half already completed piece 0 of ffn_down, flush and submit piece 0 into C[0]
-            // right away so the NPU multiplies ffn_down piece 0 while the host unpacks the second half (from C[2..3])
+            // when the first half already completed piece 0 of ffn_down, flush and submit piece 0 into C[0] right away so the NPU multiplies ffn_down piece 0 while the host unpacks the second half (from C[2..3])
             if (ok && down_kept != nullptr && first == 0 &&
                 firsts[0] + counts[0] <= matrix->pieces[gate * halves].outputs) {
                 ok = shared.runner.ready_rows_a(slots[0], times, err_out) &&
@@ -5096,8 +4971,7 @@ int ggml_xdna_next_node(const struct ggml_cgraph * graph, int index) {
     return next;
 }
 
-// whether operand is product, or a reshape of it or a GET_ROWS the backend takes (its only row),
-// whose every step only leads to operand
+// whether operand is product, or a reshape of it or a GET_ROWS the backend takes (its only row), whose every step only leads to operand
 bool ggml_xdna_is_result(const struct ggml_cgraph * graph, const ggml_tensor * operand, const ggml_tensor * product) {
     if (ggml_xdna_through_identities(operand) != product) {
         return false;
@@ -5110,9 +4984,8 @@ bool ggml_xdna_is_result(const struct ggml_cgraph * graph, const ggml_tensor * o
     return true;
 }
 
-// the multiplication of group whose result goes into the CONCAT concat as its second operand (or
-// through reshapes of it) and nothing else, when the backend takes that CONCAT: its result can then be written
-// straight into the CONCAT, after the rows of the first operand. Null otherwise.
+// the multiplication of group whose result goes into the CONCAT concat as its second operand (or through reshapes of it) and nothing else, when the backend takes that CONCAT: its result can then be written straight into the CONCAT, after the rows of the first operand.
+// Null otherwise.
 const ggml_tensor * ggml_xdna_concat_member(const struct ggml_cgraph *         graph,
                                             const ggml_tensor *                concat,
                                             const std::vector<ggml_tensor *> & group) {
@@ -5145,8 +5018,7 @@ bool ggml_xdna_feed_forward(xdna_backend &             backend,
     xdna_shared & shared = ggml_xdna_shared();
     int           at_arr[9];
     at_arr[0] = index;
-    // In the last layer the GET_ROWS of the rows it outputs come between W0 and A1 (of P and of R): with one row they
-    // are those rows as they are (ggml_xdna_rows_taken), and the command reads them where they are.
+    // In the last layer the GET_ROWS of the rows it outputs come between W0 and A1 (of P and of R): with one row they are those rows as they are (ggml_xdna_rows_taken), and the command reads them where they are.
     std::vector<const ggml_tensor *> rows_out_arr;
     at_arr[1] = ggml_xdna_next_node(graph, index);
     while (at_arr[1] < graph->n_nodes && rows_out_arr.size() < 2 && ggml_xdna_rows_taken(graph->nodes[at_arr[1]])) {
@@ -5200,8 +5072,7 @@ bool ggml_xdna_feed_forward(xdna_backend &             backend,
         return true;
     }
     const ggml_tensor * residual      = a1->src[1 - side];
-    // every GET_ROWS in between is on the way from P to A1 (whose steps ggml_xdna_is_result checked) or is R, used only by A1:
-    // then R is read where its row is
+    // every GET_ROWS in between is on the way from P to A1 (whose steps ggml_xdna_is_result checked) or is R, used only by A1: then R is read where its row is
     const ggml_tensor * residual_rows = residual;
     for (const ggml_tensor * rows_out : rows_out_arr) {
         bool on_the_way = false;
@@ -5261,8 +5132,7 @@ bool ggml_xdna_feed_forward(xdna_backend &             backend,
     float eps;
     memcpy(&eps, n->op_params, sizeof(float));
 
-    // the next layer: N2 = RMS_NORM(A2) and M2 = N2 * w2 right after A2, and the multiplications of M2 right after
-    // them, which have to be all its uses; then maybe the CONCAT
+    // the next layer: N2 = RMS_NORM(A2) and M2 = N2 * w2 right after A2, and the multiplications of M2 right after them, which have to be all its uses; then maybe the CONCAT
     std::vector<ggml_tensor *> next_arr;
     const ggml_tensor *        norm_next       = nullptr;  // w2
     float                      eps_next        = 0;
@@ -5288,8 +5158,7 @@ bool ggml_xdna_feed_forward(xdna_backend &             backend,
         ggml_tensor *       n2       = at_n2 < graph->n_nodes ? graph->nodes[at_n2] : nullptr;
         ggml_tensor *       m2       = at_m2 < graph->n_nodes ? graph->nodes[at_m2] : nullptr;
         const ggml_tensor * weights2 = m2 != nullptr ? ggml_xdna_norm_weights_of(m2) : nullptr;
-        // M2 may be an output of the graph: the output norm of the last layer, before the logits, which llama.cpp
-        // always marks as one (the embeddings, and the hidden state of the multi-token prediction)
+        // M2 may be an output of the graph: the output norm of the last layer, before the logits, which llama.cpp always marks as one (the embeddings, and the hidden state of the multi-token prediction)
         if (n2 != nullptr && n2->op == GGML_OP_RMS_NORM && n2->src[0] == a2 && ggml_xdna_rms_norm_taken(n2) &&
             ggml_xdna_use_count(graph, n2) == 1 && (n2->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 && weights2 != nullptr &&
             (m2->src[0] == n2 || m2->src[1] == n2) && m2->data != nullptr && ggml_is_contiguous(m2) &&
@@ -5319,8 +5188,7 @@ bool ggml_xdna_feed_forward(xdna_backend &             backend,
                     concat = graph->nodes[at];
                     last   = at;
                 }
-                // M2 an output: the host writes it from A2 after the command, so what the fourth phase writes (written
-                // after A2) cannot be where A2 is
+                // M2 an output: the host writes it from A2 after the command, so what the fourth phase writes (written after A2) cannot be where A2 is
                 if ((m2->flags & GGML_TENSOR_FLAG_OUTPUT) != 0) {
                     bool apart = concat == nullptr || !overlaps_fn(concat, a2);
                     for (const ggml_tensor * next : next_arr) {
@@ -5341,8 +5209,7 @@ bool ggml_xdna_feed_forward(xdna_backend &             backend,
     const double                start = ggml_xdna_now_ms();
     std::lock_guard<std::mutex> lock(shared.mutex);
     shared.runner.set_threads(uint32_t(std::max(1, backend.threads)));
-    // the three matrices, kept for the model: the gate and the up as two segments of one, in that order; and that of
-    // the multiplications of the next layer, as they go when they run alone
+    // the three matrices, kept for the model: the gate and the up as two segments of one, in that order; and that of the multiplications of the next layer, as they go when they run alone
     xdna_gemv_matrix   temporary[4];
     xdna_gemv_matrix * matrices[4] = {
         ggml_xdna_gemv_matrix_of(shared, backend, { w0 }, temporary[0], error),
@@ -5428,8 +5295,7 @@ bool ggml_xdna_feed_forward(xdna_backend &             backend,
     const uint32_t         n_phases   = next_arr.empty() ? 3 : 4;
     const xdna_gemm_target target_h   = { static_cast<float *>(a1->data), uint64_t(embedding), 0, uint32_t(embedding) };
     const xdna_gemm_target target_out = { static_cast<float *>(a2->data), uint64_t(embedding), 0, uint32_t(embedding) };
-    // the results of the multiplications of the next layer, one after the other as in their matrix; the one of the
-    // CONCAT into it, after the rows of its first operand
+    // the results of the multiplications of the next layer, one after the other as in their matrix; the one of the CONCAT into it, after the rows of its first operand
     std::vector<xdna_gemm_target> targets_next;
     uint32_t                      first_next = 0;
     for (const ggml_tensor * next : next_arr) {
@@ -5466,8 +5332,7 @@ bool ggml_xdna_feed_forward(xdna_backend &             backend,
         ggml_xdna_concat_head(concat);
         backend.totals.concats_fused++;
     }
-    // M2 an output of the graph: from A2, as ggml_xdna_rms_norm_on_host and then ggml_xdna_mul_on_host compute it (through a copy, as M2 may
-    // be where A2 is)
+    // M2 an output of the graph: from A2, as ggml_xdna_rms_norm_on_host and then ggml_xdna_mul_on_host compute it (through a copy, as M2 may be where A2 is)
     if (normed_out != nullptr) {
         const float *      from  = static_cast<const float *>(a2->data);
         const float *      by    = static_cast<const float *>(norm_next->data);
@@ -5501,10 +5366,7 @@ bool ggml_xdna_feed_forward(xdna_backend &             backend,
     return true;
 }
 
-// generating a token on the chained overlay when the routed experts of a layer ran on the processor
-// (GGML_XDNA_NO_MOE or GGML_XDNA_MOE_MIN_TOKENS >= 2): chains the shared expert ({gate_shexp, up_shexp} + SwiGLU +
-// down_shexp + optional scalar sigmoid gate + ADD with moe_out + ADD with ffn_residual) together with the norm and
-// projections of the next layer (or output_norm + output.weight in the last layer) in one command of 2 or 3 phases.
+// generating a token on the chained overlay when the routed experts of a layer ran on the processor (GGML_XDNA_NO_MOE or GGML_XDNA_MOE_MIN_TOKENS >= 2): chains the shared expert ({gate_shexp, up_shexp} + SwiGLU + down_shexp + optional scalar sigmoid gate + ADD with moe_out + ADD with ffn_residual) together with the norm and projections of the next layer (or output_norm + output.weight in the last layer) in one command of 2 or 3 phases.
 bool ggml_xdna_shared_expert_chain(xdna_backend &             backend,
                                    const struct ggml_cgraph * graph,
                                    int                        index,
@@ -5849,8 +5711,7 @@ bool ggml_xdna_shared_expert_chain(xdna_backend &             backend,
     return true;
 }
 
-// whether node is the SIGMOID or MUL of the output gate of a full-attention layer in a prompt batch
-// (qwen35/qwen35moe: gate_sigmoid = SIGMOID(CPY(VIEW(Qcur_full))), attn_gated = MUL(FLASH_ATTN_EXT, gate_sigmoid))
+// whether node is the SIGMOID or MUL of the output gate of a full-attention layer in a prompt batch (qwen35/qwen35moe: gate_sigmoid = SIGMOID(CPY(VIEW(Qcur_full))), attn_gated = MUL(FLASH_ATTN_EXT, gate_sigmoid))
 bool ggml_xdna_attn_gate_taken(const xdna_shared & shared, const ggml_tensor * node, int depth = 0) {
     if (depth > 16 || shared.settings.no_fuse || shared.settings.emulate || shared.settings.no_attn ||
         node == nullptr || node->type != GGML_TYPE_F32 || !ggml_is_contiguous(node) || node->ne[0] < 64 ||
@@ -5953,12 +5814,9 @@ bool ggml_xdna_attn_gate_step(xdna_backend &             backend,
     return true;
 }
 
-// whether node is an operation of the gated norm of a layer of linear attention of Qwen3.5 in a batch
-// of a prompt that the backend takes (build_norm_gated in src/models/qwen35.cpp: the RMS_NORM of the outputs of the
-// recurrence, the MUL by ssm_norm, the SILU of z and their MUL), heads of 128 for at least the rows a multiplication
-// needs to go to the NPU, as the multiplication that reads them (ssm_out). When the four come one after the other right
-// before it, they go into the conversion of its rows (ggml_xdna_gated_norm); otherwise they are computed on the host as the CPU
-// backend computes them (ggml_xdna_gated_on_host). GGML_XDNA_NO_GATED leaves them to the CPU backend.
+// whether node is an operation of the gated norm of a layer of linear attention of Qwen3.5 in a batch of a prompt that the backend takes (build_norm_gated in src/models/qwen35.cpp: the RMS_NORM of the outputs of the recurrence, the MUL by ssm_norm, the SILU of z and their MUL), heads of 128 for at least the rows a multiplication needs to go to the NPU, as the multiplication that reads them (ssm_out).
+// When the four come one after the other right before it, they go into the conversion of its rows (ggml_xdna_gated_norm); otherwise they are computed on the host as the CPU backend computes them (ggml_xdna_gated_on_host).
+// GGML_XDNA_NO_GATED leaves them to the CPU backend.
 bool ggml_xdna_gated_taken(const xdna_shared & shared, const ggml_tensor * node, int depth) {
     const int64_t dim = XDNA_CHAIN_RECURRENCE_DIM;
     if (depth > 16 || shared.settings.no_gated || shared.settings.no_fuse || shared.settings.emulate ||
@@ -6013,8 +5871,7 @@ bool ggml_xdna_gated_taken(const xdna_shared & shared, const ggml_tensor * node,
     }
 }
 
-// an operation of the gated norm (ggml_xdna_gated_taken) on its own, on the host, as the CPU backend computes it:
-// RMS_NORM (xdna_rms_scales, x * scale), the MULs, and SILU with the vectors of the CPU backend (xdna_swiglu by 1)
+// an operation of the gated norm (ggml_xdna_gated_taken) on its own, on the host, as the CPU backend computes it: RMS_NORM (xdna_rms_scales, x * scale), the MULs, and SILU with the vectors of the CPU backend (xdna_swiglu by 1)
 bool ggml_xdna_gated_on_host(xdna_backend & backend, ggml_tensor * node, std::string & error) {
     const ggml_tensor * a = node->src[0];
     const ggml_tensor * b = node->src[1];
@@ -6074,13 +5931,7 @@ bool ggml_xdna_gated_on_host(xdna_backend & backend, ggml_tensor * node, std::st
     return true;
 }
 
-// the gated norm whose RMS_NORM is at index, when its MUL by ssm_norm, the SILU of z and their MUL
-// follow it in this order, each used only by the next and none an output of the graph, and right after them the
-// multiplication that reads the last one (ssm_out, through reshapes) on the NPU of the prompts: the norm goes into the
-// rows of that multiplication, converted ahead piece by piece along its inputs into the buffers of A from
-// XDNA_RUNNER_FIRST_READY_A on (xdna_runner::pack_gated_norm_rows, the same bytes), and the four are not computed; ggml_xdna_mul_mat
-// takes those rows (xdna_backend::packed). done is false, with nothing done, when they do not make such a run;
-// otherwise last is the index of the last of the four.
+// the gated norm whose RMS_NORM is at index, when its MUL by ssm_norm, the SILU of z and their MUL follow it in this order, each used only by the next and none an output of the graph, and right after them the multiplication that reads the last one (ssm_out, through reshapes) on the NPU of the prompts: the norm goes into the rows of that multiplication, converted ahead piece by piece along its inputs into the buffers of A from XDNA_RUNNER_FIRST_READY_A on (xdna_runner::pack_gated_norm_rows, the same bytes), and the four are not computed; ggml_xdna_mul_mat takes those rows (xdna_backend::packed). done is false, with nothing done, when they do not make such a run; otherwise last is the index of the last of the four.
 bool ggml_xdna_gated_norm(xdna_backend &             backend,
                           const struct ggml_cgraph * graph,
                           int                        index,
@@ -6665,8 +6516,7 @@ bool ggml_xdna_moe_tensor_is_direct(xdna_gemv_format format, const ggml_tensor *
     return true;
 }
 
-// Converts rows rows of GGML_TYPE_Q5_0 (22 bytes per 32 values: d, qh, qs) into GGML_TYPE_Q5_1 (24 bytes per 32
-// values: d, m = fp16(-16 * d), qh, qs) so xdna2-moe decodes both 5-bit formats with q5_1.
+// Converts rows rows of GGML_TYPE_Q5_0 (22 bytes per 32 values: d, qh, qs) into GGML_TYPE_Q5_1 (24 bytes per 32 values: d, m = fp16(-16 * d), qh, qs) so xdna2-moe decodes both 5-bit formats with q5_1.
 void ggml_xdna_convert_rows_q5_0_to_q5_1(const void * src,
                                          size_t       src_stride,
                                          uint32_t     rows,
@@ -7929,8 +7779,7 @@ bool ggml_xdna_run_dense_moe_ffn(xdna_backend &             backend,
     return true;
 }
 
-// under GGML_XDNA_FULL=1/2, claim all remaining graph operations so the entire prompt and generation
-// graphs execute as a single XDNA subgraph (splits = 1, 0 scheduler copies).
+// under GGML_XDNA_FULL=1/2, claim all remaining graph operations so the entire prompt and generation graphs execute as a single XDNA subgraph (splits = 1, 0 scheduler copies).
 bool ggml_xdna_full_op_taken(const xdna_shared & shared, const ggml_tensor * node) {
     if (shared.settings.full <= 0 || shared.settings.emulate || node == nullptr) {
         return false;
@@ -9248,17 +9097,13 @@ enum ggml_status ggml_xdna_graph_compute(ggml_backend_t backend, struct ggml_cgr
     xdna_backend *               context = static_cast<xdna_backend *>(backend->context);
     std::vector<ggml_tensor *> & group   = context->group;
     std::vector<int>             indexes;  // of the nodes of the group in the graph
-    // the layers of linear attention of this part of the graph that go to the NPU whole, found by their
-    // recurrence of one token (ggml_xdna_match_linear); each one runs when the graph gets to its last operation, and the others are
-    // not computed
+    // the layers of linear attention of this part of the graph that go to the NPU whole, found by their recurrence of one token (ggml_xdna_match_linear); each one runs when the graph gets to its last operation, and the others are not computed
     context->linear_arr.clear();
     context->linear_of.clear();
-    // the recurrences of a batch of this part of the graph that take the L2 norms of their q and k into
-    // the writing of their inputs (ggml_xdna_l2_fold); those norms are then not computed
+    // the recurrences of a batch of this part of the graph that take the L2 norms of their q and k into the writing of their inputs (ggml_xdna_l2_fold); those norms are then not computed
     context->l2_folds.clear();
     context->l2_folded_set.clear();
-    // the short convolutions of a batch that go with their projection (ggml_xdna_conv_fold); their SSM_CONV and
-    // SILU are then not computed
+    // the short convolutions of a batch that go with their projection (ggml_xdna_conv_fold); their SSM_CONV and SILU are then not computed
     context->conv_done.clear();
     context->prepacked_gdn = nullptr;
     if (!ggml_xdna_shared().settings.no_l2) {
@@ -9324,8 +9169,7 @@ enum ggml_status ggml_xdna_graph_compute(ggml_backend_t backend, struct ggml_cgr
         if (context->packed.active && !(node->op == GGML_OP_MUL_MAT && node->src[1] == context->packed.rows)) {
             context->packed = xdna_backend::xdna_packed();
         }
-        // an operation of a layer of linear attention: the whole layer on the NPU at its last operation,
-        // or on the host one by one
+        // an operation of a layer of linear attention: the whole layer on the NPU at its last operation, or on the host one by one
         if (!context->linear_of.empty()) {
             const auto in = context->linear_of.find(node);
             if (in != context->linear_of.end()) {
@@ -9349,8 +9193,7 @@ enum ggml_status ggml_xdna_graph_compute(ggml_backend_t backend, struct ggml_cgr
             }
             continue;
         }
-        // an operation of the short convolution of a batch that did not go with its projection: on the
-        // host, the SSM_CONV with its SILU
+        // an operation of the short convolution of a batch that did not go with its projection: on the host, the SSM_CONV with its SILU
         if (ggml_xdna_conv_taken(ggml_xdna_shared(), node)) {
             int last = i;
             if (!ggml_xdna_conv_on_host(*context, graph, i, last, error)) {
@@ -9415,8 +9258,7 @@ enum ggml_status ggml_xdna_graph_compute(ggml_backend_t backend, struct ggml_cgr
             i = last;
             continue;
         }
-        // the gated norm of a layer of linear attention in a batch: into the rows of the multiplication
-        // right after it, or else on the host
+        // the gated norm of a layer of linear attention in a batch: into the rows of the multiplication right after it, or else on the host
         if (ggml_xdna_gated_taken(ggml_xdna_shared(), node)) {
             if (node->op == GGML_OP_RMS_NORM) {
                 int  last = i;
@@ -9438,8 +9280,7 @@ enum ggml_status ggml_xdna_graph_compute(ggml_backend_t backend, struct ggml_cgr
             continue;
         }
         if (node->op == GGML_OP_RMS_NORM && ggml_xdna_rms_norm_taken(node)) {
-            // with its MUL and the multiplications that read its result right after them, and nothing
-            // else: the scales of its rows now, and the rows normalised as they are converted for those multiplications
+            // with its MUL and the multiplications that read its result right after them, and nothing else: the scales of its rows now, and the rows normalised as they are converted for those multiplications
             int mul_index = i + 1;
             while (mul_index < graph->n_nodes && ((graph->nodes[mul_index]->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 ||
                                                   ggml_xdna_does_nothing(graph->nodes[mul_index]))) {
@@ -9510,8 +9351,7 @@ enum ggml_status ggml_xdna_graph_compute(ggml_backend_t backend, struct ggml_cgr
             continue;
         }
         if (node->op == GGML_OP_CONCAT) {
-            // a CONCAT that did not go with its multiplication: on the host, the first operand value by value and then
-            // the result of the multiplication, row by row
+            // a CONCAT that did not go with its multiplication: on the host, the first operand value by value and then the result of the multiplication, row by row
             const ggml_tensor * rest = node->src[1];
             if (node->data == nullptr || node->src[0]->data == nullptr || rest->data == nullptr) {
                 GGML_LOG_ERROR("%s: the CONCAT %s has a tensor without memory\n", XDNA_NAME, node->name);
@@ -9558,8 +9398,7 @@ enum ggml_status ggml_xdna_graph_compute(ggml_backend_t backend, struct ggml_cgr
             continue;
         }
         if (node->op == GGML_OP_FLASH_ATTN_EXT && ggml_xdna_attn_taken(ggml_xdna_shared(), node)) {
-            // the attention of a batch, as two multiplications for every head of keys on the overlay of the
-            // prompts
+            // the attention of a batch, as two multiplications for every head of keys on the overlay of the prompts
             if (!ggml_xdna_flash_attention(*context, node, error)) {
                 GGML_LOG_ERROR("%s: the attention %s failed: %s\n", XDNA_NAME, node->name, error.c_str());
                 return GGML_STATUS_FAILED;
@@ -9589,8 +9428,7 @@ enum ggml_status ggml_xdna_graph_compute(ggml_backend_t backend, struct ggml_cgr
                            ggml_op_name(node->op));
             return GGML_STATUS_FAILED;
         }
-        // generating a token with the chained overlay, the feed-forward block of a layer that starts
-        // with this multiplication, in one command
+        // generating a token with the chained overlay, the feed-forward block of a layer that starts with this multiplication, in one command
         if (ggml_xdna_shared().chain_ready && !ggml_xdna_shared().settings.no_chain &&
             !ggml_xdna_shared().settings.no_fuse &&
             !(ggml_xdna_moe_active_for_rows(ggml_xdna_shared(), 1) && !ggml_xdna_shared().settings.moe_gemv)) {
@@ -9614,10 +9452,9 @@ enum ggml_status ggml_xdna_graph_compute(ggml_backend_t backend, struct ggml_cgr
                 continue;
             }
         }
-        // The multiplications that follow with the same rows, with nothing to compute between them, go together with
-        // this one: the rows are converted once and the NPU gets one command for all of them. None of them can need
-        // the result of another: their rows were computed before the first one. The results have to be one row after
-        // the other, as they are written where they are.
+        // The multiplications that follow with the same rows, with nothing to compute between them, go together with this one: the rows are converted once and the NPU gets one command for all of them.
+        // None of them can need the result of another: their rows were computed before the first one.
+        // The results have to be one row after the other, as they are written where they are.
         group.assign(1, node);
         indexes.assign(1, i);
         for (int j = i + 1; j < graph->n_nodes && ggml_is_contiguous(node) && !ggml_xdna_is_shared_gate(node->src[0]);
@@ -9634,8 +9471,7 @@ enum ggml_status ggml_xdna_graph_compute(ggml_backend_t backend, struct ggml_cgr
             indexes.push_back(j);
             i = j;
         }
-        // A SwiGLU right after two multiplications, of their results, which nothing else uses (the counts of uses are
-        // those of the whole graph, of which this one is a part): computed while their C is read.
+        // A SwiGLU right after two multiplications, of their results, which nothing else uses (the counts of uses are those of the whole graph, of which this one is a part): computed while their C is read.
         if (group.size() == 2) {
             int next_index = i + 1;
             while (next_index < graph->n_nodes && ((graph->nodes[next_index]->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 ||
@@ -9685,8 +9521,7 @@ enum ggml_status ggml_xdna_graph_compute(ggml_backend_t backend, struct ggml_cgr
                 }
             }
         }
-        // a CONCAT right after the multiplications, of the result of one of them (through a reshape) that
-        // nothing else uses: that result goes straight into the CONCAT, after the rows of its first operand
+        // a CONCAT right after the multiplications, of the result of one of them (through a reshape) that nothing else uses: that result goes straight into the CONCAT, after the rows of its first operand
         if (!ggml_xdna_shared().settings.no_fuse) {
             int next_index = i + 1;
             while (next_index < graph->n_nodes && ((graph->nodes[next_index]->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 ||
@@ -9792,8 +9627,7 @@ enum ggml_status ggml_xdna_graph_compute(ggml_backend_t backend, struct ggml_cgr
                     return GGML_STATUS_FAILED;
                 }
                 if (conv) {
-                    // the rows of the CONCAT that only the convolution reads are not written: neither the old states nor the
-                    // tokens before the last 3
+                    // the rows of the CONCAT that only the convolution reads are not written: neither the old states nor the tokens before the last 3
                     context->conv_done.insert(fold.conv);
                     context->conv_done.insert(fold.silu);
                     context->totals.convs_fused++;
@@ -9808,8 +9642,7 @@ enum ggml_status ggml_xdna_graph_compute(ggml_backend_t backend, struct ggml_cgr
                 continue;
             }
         }
-        // a residual ADD right after a lone multiplication on the NPU of the prompts, of its result (or a
-        // reshape of it) that nothing else uses: computed while its C is read, into the result of the ADD
+        // a residual ADD right after a lone multiplication on the NPU of the prompts, of its result (or a reshape of it) that nothing else uses: computed while its C is read, into the result of the ADD
         if (group.size() == 1 && !ggml_xdna_shared().settings.no_fuse && !ggml_xdna_shared().settings.emulate &&
             ggml_is_contiguous(group[0]) && (group[0]->flags & GGML_TENSOR_FLAG_OUTPUT) == 0) {
             int next_index = i + 1;
@@ -9992,8 +9825,7 @@ void ggml_xdna_buffer_free(ggml_backend_buffer_t buffer) {
     ggml_aligned_free(buffer->context, buffer->size);
 }
 
-// a buffer over memory of others (buffer_from_host_ptr: the mapping of the file of a model): what the
-// NPU kept of its weights goes, the memory stays
+// a buffer over memory of others (buffer_from_host_ptr: the mapping of the file of a model): what the NPU kept of its weights goes, the memory stays
 void ggml_xdna_buffer_free_foreign(ggml_backend_buffer_t buffer) {
     {
         xdna_shared &               shared = ggml_xdna_shared();
@@ -10072,11 +9904,10 @@ size_t ggml_xdna_buffer_type_alignment(ggml_backend_buffer_type_t type) {
     return TENSOR_ALIGNMENT;
 }
 
-// the weights of a model straight in the mapping of its file, as the CPU backend keeps them, instead of
-// copied into a buffer of this backend: llama.cpp asks for it when the model is mapped (its default) and the device says
-// it can (buffer_from_host_ptr). The original weights are then pages of the file, which the system can take back,
-// instead of anonymous memory beside the copies the NPU reads: 2.6 GB less with Qwen3.5 4B Q4_K_M. The backend only reads
-// them, to convert them. The tensors keep their places in the file, as llama.cpp gives them.
+// the weights of a model straight in the mapping of its file, as the CPU backend keeps them, instead of copied into a buffer of this backend: llama.cpp asks for it when the model is mapped (its default) and the device says it can (buffer_from_host_ptr).
+// The original weights are then pages of the file, which the system can take back, instead of anonymous memory beside the copies the NPU reads: 2.6 GB less with Qwen3.5 4B Q4_K_M.
+// The backend only reads them, to convert them.
+// The tensors keep their places in the file, as llama.cpp gives them.
 ggml_backend_buffer_t ggml_xdna_device_buffer_from_host_ptr(ggml_backend_dev_t device,
                                                             void *             data,
                                                             size_t             size,

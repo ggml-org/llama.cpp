@@ -16,8 +16,8 @@ const uint32_t XDNA_HIDDEN_BIT     = 0x800000;  // the leading 1 of a normal flo
 const int      XDNA_MANTISSA_SHIFT = 17;        // from the 24 bits of a float to 7 bits and a sign
 const int      XDNA_EXPONENT_BIAS  = 133;       // a mantissa of 1 with this exponent is 1.0
 
-// What a mantissa of 1 is worth with every exponent a block can have. A mantissa times it is exact: both are
-// powers of two times a small integer, and the product is the value std::ldexp gives, also when it is denormal.
+// What a mantissa of 1 is worth with every exponent a block can have.
+// A mantissa times it is exact: both are powers of two times a small integer, and the product is the value std::ldexp gives, also when it is denormal.
 struct xdna_bfp16_scales {
     float scales_arr[256];
 
@@ -61,8 +61,7 @@ bool xdna_bfp16_encode(const float * values, uint8_t * block, xdna_rounding roun
         } else if (shift >= 32) {
             mantissa = negative ? -1 : 0;
         } else {
-            // two's complement in 32 bits, its byte at the mantissa shift, and then down by the distance, keeping the
-            // sign: both shifts round towards minus infinity
+            // two's complement in 32 bits, its byte at the mantissa shift, and then down by the distance, keeping the sign: both shifts round towards minus infinity
             const uint32_t complement = negative ? uint32_t(0) - fraction : fraction;
             mantissa                  = int32_t(int8_t(uint8_t(complement >> XDNA_MANTISSA_SHIFT)));
             mantissa >>= shift < 31 ? shift : 31;
@@ -74,11 +73,10 @@ bool xdna_bfp16_encode(const float * values, uint8_t * block, xdna_rounding roun
 
 namespace {
 
-// One block, rounded to the nearest, with integers only. A mantissa is the 24 bits of the value (its fraction
-// and the leading 1 of a normal float) over a power of two, rounded to the nearest and, half way, to the even
-// one: the quotient, plus 1 when what is left over is more than half the divisor, or exactly half with an odd
-// quotient. Past a divisor of 2 to the 25 the result is always 0, so the shift is held at 31. The loops are over
-// the 8 values of the block, for the compiler to do them at once.
+// One block, rounded to the nearest, with integers only.
+// A mantissa is the 24 bits of the value (its fraction and the leading 1 of a normal float) over a power of two, rounded to the nearest and, half way, to the even one: the quotient, plus 1 when what is left over is more than half the divisor, or exactly half with an odd quotient.
+// Past a divisor of 2 to the 25 the result is always 0, so the shift is held at 31.
+// The loops are over the 8 values of the block, for the compiler to do them at once.
 inline bool xdna_bfp16_encode_nearest_block(const float * values, uint8_t * block) {
     uint32_t bits[XDNA_BFP16_VALUES];
     uint32_t exponents[XDNA_BFP16_VALUES];
@@ -120,15 +118,12 @@ inline bool xdna_bfp16_encode_nearest_block(const float * values, uint8_t * bloc
 
 namespace {
 
-// the largest exponents from which a block goes by the product of floats (xdna_bfp16_encode_nearest_avx2), and the
-// biased exponent of 2 to the power of (133 - largest) is this minus the largest
+// the largest exponents from which a block goes by the product of floats (xdna_bfp16_encode_nearest_avx2), and the biased exponent of 2 to the power of (133 - largest) is this minus the largest
 const uint32_t XDNA_FAST_LARGEST = 8;
 const uint32_t XDNA_SCALE_BIAS   = 133 + 127;
 
-// The same, with the 8 values of a block in one 256-bit register. With scales, the values of block i are first
-// (value * scales[i]) * in_weights[j], two products of floats in that order as the scalar code does them (an RMS norm and
-// its weights, ggml-xdna), so the blocks are the same bit for bit; before, the products went one value at a
-// time into a temporary (the library is built for the baseline of x86-64).
+// The same, with the 8 values of a block in one 256-bit register.
+// With scales, the values of block i are first (value * scales[i]) * in_weights[j], two products of floats in that order as the scalar code does them (an RMS norm and its weights, ggml-xdna), so the blocks are the same bit for bit; before, the products went one value at a time into a temporary (the library is built for the baseline of x86-64).
 __attribute__((target("avx2"))) bool xdna_bfp16_encode_nearest_avx2(const float * values,
                                                                     size_t        stride,
                                                                     uint32_t      count,
@@ -162,11 +157,8 @@ __attribute__((target("avx2"))) bool xdna_bfp16_encode_nearest_avx2(const float 
         }
         __m256i mantissas;
         if (largest >= XDNA_FAST_LARGEST) {
-            // a mantissa is the value times 2 to the power of (133 - the largest exponent), rounded to the
-            // nearest and, half way, to the even one: the product by a power of two is exact (it is under 128 in magnitude,
-            // and what falls under the normal floats is far under a half, 0 either way) and the conversion rounds so in the
-            // default mode of the processor; the packs below hold +128 at +127 as the integers do. The same bytes as the
-            // integers below, which a denormal value can only change with a largest exponent under 8.
+            // a mantissa is the value times 2 to the power of (133 - the largest exponent), rounded to the nearest and, half way, to the even one: the product by a power of two is exact (it is under 128 in magnitude, and what falls under the normal floats is far under a half, 0 either way) and the conversion rounds so in the default mode of the processor; the packs below hold +128 at +127 as the integers do.
+            // The same bytes as the integers below, which a denormal value can only change with a largest exponent under 8.
             const __m256 scale =
                 _mm256_castsi256_ps(_mm256_set1_epi32(int((XDNA_SCALE_BIAS - largest) << XDNA_EXPONENT_SHIFT)));
             mantissas = _mm256_cvtps_epi32(_mm256_mul_ps(_mm256_castsi256_ps(bits), scale));

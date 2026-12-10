@@ -19,8 +19,7 @@ namespace {
 
 constexpr uintptr_t XDNA_CACHE_LINE = 64;
 
-// whether the processor has clflushopt (CPUID leaf 7, EBX bit 23), which flushes lines without ordering them against
-// each other, as the driver uses it when it can
+// whether the processor has clflushopt (CPUID leaf 7, EBX bit 23), which flushes lines without ordering them against each other, as the driver uses it when it can
 bool xdna_device_has_flush_opt() {
     unsigned a = 0;
     unsigned b = 0;
@@ -52,8 +51,7 @@ void xdna_device_flush_plain(const uint8_t * first, uint64_t records, uint64_t s
     }
 }
 
-// the device memory of a process grows in units of this size (AIE2_DEVM_SIZE of the driver), and the firmware gets
-// the address of every unit: the heap is mapped at a multiple of it
+// the device memory of a process grows in units of this size (AIE2_DEVM_SIZE of the driver), and the firmware gets the address of every unit: the heap is mapped at a multiple of it
 constexpr uint64_t XDNA_HEAP_UNIT = 64ull << 20;
 
 constexpr const char * XDNA_DRIVER_NAME = "amdxdna_accel_driver";
@@ -80,8 +78,7 @@ xdna_tile_info xdna_device_tile(const amdxdna_drm_query_aie_tile_metadata & in_t
     return tile;
 }
 
-// DRM_AMDXDNA_HWCTX_CONFIG_CU with one compute unit: struct amdxdna_hwctx_param_config_cu ends in a flexible array,
-// which C++ does not have, so its layout is spelled out here
+// DRM_AMDXDNA_HWCTX_CONFIG_CU with one compute unit: struct amdxdna_hwctx_param_config_cu ends in a flexible array, which C++ does not have, so its layout is spelled out here
 struct xdna_config_one_cu {
     uint16_t          num_cus;
     uint16_t          pad[3];
@@ -604,11 +601,8 @@ xdna_wait_result xdna_device::wait(const xdna_context & context,
                                    uint64_t             seq,
                                    uint32_t             timeout_ms,
                                    std::string &        error) {
-    // The driver signals the end of the command number N of a context at the point N of the timeline of the
-    // synchronisation object of the context, and that is where to wait: its own ioctl, DRM_IOCTL_AMDXDNA_WAIT_CMD, is
-    // not implemented for this generation of NPU (measured: EOPNOTSUPP).
-    // The point 0 of a timeline means its last point, so waiting for the command number 0 waits for every command
-    // submitted until then.
+    // The driver signals the end of the command number N of a context at the point N of the timeline of the synchronisation object of the context, and that is where to wait: its own ioctl, DRM_IOCTL_AMDXDNA_WAIT_CMD, is not implemented for this generation of NPU (measured: EOPNOTSUPP).
+    // The point 0 of a timeline means its last point, so waiting for the command number 0 waits for every command submitted until then.
     if (fd < 0 || context.sync_handle == 0) {
         error = "wait for command: there is no context";
         return XDNA_WAIT_RESULT_FAILED;

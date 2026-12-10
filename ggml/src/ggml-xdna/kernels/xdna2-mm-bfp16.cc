@@ -32,8 +32,7 @@ using xdna2_out = bfp16ebs8;
 using xdna2_out = bfloat16;
 #endif
 
-// sum + the products of 8 rows of A by 8 columns of B, along 8 values of K: as they are, or transposed for C in
-// block floating point
+// sum + the products of 8 rows of A by 8 columns of B, along 8 values of K: as they are, or transposed for C in block floating point
 template <typename T> inline xdna2_sums xdna2_mm_bfp16_mac(const T & a, const T & b, const xdna2_sums & sum) {
 #ifdef XDNA2_C_BFP16
     return mac_8x8_8x8T(b, a, sum);
@@ -42,8 +41,7 @@ template <typename T> inline xdna2_sums xdna2_mm_bfp16_mac(const T & a, const T 
 #endif
 }
 
-// row_pairs, pairs_k and col_pairs count the tile in pairs of groups: M / 16, K / 16 and N / 16. from_zero starts
-// the sums instead of reading them, and to_out writes them rounded to bfloat16 in in_out instead of back in in_sums.
+// row_pairs, pairs_k and col_pairs count the tile in pairs of groups: M / 16, K / 16 and N / 16. from_zero starts the sums instead of reading them, and to_out writes them rounded to bfloat16 in in_out instead of back in in_sums.
 template <unsigned row_pairs, unsigned pairs_k, unsigned col_pairs, bool from_zero, bool to_out>
 inline void xdna2_mm_bfp16_multiply(const bfp16ebs8 * __restrict a,
                                     const bfp16ebs8 * __restrict b,
@@ -65,8 +63,7 @@ inline void xdna2_mm_bfp16_multiply(const bfp16ebs8 * __restrict a,
         const unsigned row_pair = step / col_pairs;
         const unsigned col_pair = step % col_pairs;
 
-        // Only the four sets of sums of the step are alive at a time: the core has five registers that hold one,
-        // and a set that does not fit in them goes to the stack and back.
+        // Only the four sets of sums of the step are alive at a time: the core has five registers that hold one, and a set that does not fit in them goes to the stack and back.
         xdna2_sums sum00;
         xdna2_sums sum01;
         xdna2_sums sum10;
@@ -170,8 +167,7 @@ void xdna2_mm_bfp16_last(bfp16ebs8 * __restrict a,
     constexpr unsigned col_pairs = XDNA2_DIM_N / XDNA_PAIR;
     xdna2_mm_bfp16_check_tile<row_pairs, col_pairs>();
 
-    // The core starts in the rounding mode floor, which would push every value of C down by half a step on average:
-    // to the nearest, ties to even, for this call only.
+    // The core starts in the rounding mode floor, which would push every value of C down by half a step on average: to the nearest, ties to even, for this call only.
     const aie::rounding_mode saved = aie::swap_rounding(aie::rounding_mode::conv_even);
     xdna2_mm_bfp16_multiply<row_pairs, pairs_k, col_pairs, false, true>(a, b, sums, out);
     aie::set_rounding(saved);

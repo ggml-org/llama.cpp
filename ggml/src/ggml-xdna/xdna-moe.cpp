@@ -384,8 +384,7 @@ bool xdna_moe_matrix_shape(const xdna_moe_overlay & overlay,
         uint32_t per_stream           = uint32_t(padded / streams);
         uint32_t blocks               = (per_stream + XDNA_BLOCK_OUTPUTS - 1) / XDNA_BLOCK_OUTPUTS;
         uint32_t tail_groups          = (per_stream - (blocks - 1) * XDNA_BLOCK_OUTPUTS) / XDNA_GROUP_OUTPUTS;
-        // when blocks >= 2, a tail block shorter than one core half-object (4608 B) could finish inside the same object
-        // where block blocks - 2 ended; pad to full blocks in that small-K case so at most one block ends per object
+        // when blocks >= 2, a tail block shorter than one core half-object (4608 B) could finish inside the same object where block blocks - 2 ended; pad to full blocks in that small-K case so at most one block ends per object
         if (blocks >= 2 && uint64_t(tail_groups) * group_span < overlay.core_bytes) {
             padded      = uint32_t(xdna_moe_round_up(part.outputs, streams * XDNA_BLOCK_OUTPUTS));
             per_stream  = uint32_t(padded / streams);
@@ -568,9 +567,7 @@ bool xdna_moe_plan(const xdna_moe_overlay & overlay,
         }
     }
 
-    // Three pairs of MM2S descriptors per stream (12 descriptors per shim column; 14 of 16 in all): chunk c prepares its
-    // descriptors in slot c % 3 while chunks c - 2 and c - 1 stream, then awaits chunk c - 2, frees its descriptors and
-    // starts chunk c so the 4-task hardware queue never runs dry and never overflows.
+    // Three pairs of MM2S descriptors per stream (12 descriptors per shim column; 14 of 16 in all): chunk c prepares its descriptors in slot c % 3 while chunks c - 2 and c - 1 stream, then awaits chunk c - 2, frees its descriptors and starts chunk c so the 4-task hardware queue never runs dry and never overflows.
     xdna_shim_task task_x[3][XDNA_STREAMS_EXPECTED];
     xdna_shim_task task_w[3][XDNA_STREAMS_EXPECTED];
     for (uint32_t c = 0; c < command.n_chunks; c++) {

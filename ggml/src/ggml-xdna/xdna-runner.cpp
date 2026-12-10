@@ -66,9 +66,7 @@ bool xdna_runner::open_dev(const std::string & device_path,
             error = "cannot read the overlay " + gemv_overlay_path;
             return false;
         }
-        // the overlay for generating tokens or the chained one, as its manifest says (a chained one of version 5 is
-        // refused by load, which says so); both overlays share the context, which has to be as wide as the array either
-        // was built for
+        // the overlay for generating tokens or the chained one, as its manifest says (a chained one of version 5 is refused by load, which says so); both overlays share the context, which has to be as wide as the array either was built for
         if (xdna_gemv_manifest_version(gemv_manifest_path) >= 5) {
             if (!chain_overlay.load(gemv_manifest_path, error)) {
                 return false;
@@ -315,10 +313,9 @@ bool xdna_runner::ensure(xdna_buffer & buffer, xdna_buffer_type type, uint64_t b
     if (!device.create_buffer(type, bytes, buffer, error)) {
         return false;
     }
-    // The driver puts every page of a new buffer in when it is mapped, and the kernel zeroes them through the cache
-    // of the processor, where the zeros stay as modified data. The NPU writes C to memory behind the cache, so the
-    // flush that comes before reading C would write those zeros back over its results: measured with 512 x 1024 x
-    // 16128, where 38 % of C came back as zeros. They leave the cache now, before the NPU writes anything.
+    // The driver puts every page of a new buffer in when it is mapped, and the kernel zeroes them through the cache of the processor, where the zeros stay as modified data.
+    // The NPU writes C to memory behind the cache, so the flush that comes before reading C would write those zeros back over its results: measured with 512 x 1024 x 16128, where 38 % of C came back as zeros.
+    // They leave the cache now, before the NPU writes anything.
     return !flush_new || device.sync_buffer(buffer, 0, buffer.size, error);
 }
 
@@ -678,9 +675,7 @@ bool xdna_runner::prepare(const xdna_weights &    weights,
         }
     }
 
-    // the command: its header, the mask of compute units and the register map of the kernel of an mlir-aie overlay:
-    // opcode (64 bits), address of the instructions (64 bits), their number of words (32 bits) and the address of
-    // every buffer (64 bits each)
+    // the command: its header, the mask of compute units and the register map of the kernel of an mlir-aie overlay: opcode (64 bits), address of the instructions (64 bits), their number of words (32 bits) and the address of every buffer (64 bits each)
     uint32_t *     words = static_cast<uint32_t *>(in_command.map);
     const uint32_t count = 1 + 5 + 2 * XDNA_BUFFER_SLOTS;
     std::memset(words, 0, XDNA_COMMAND_BYTES);
@@ -1191,8 +1186,7 @@ bool xdna_runner::load_gemv_matrix(const std::vector<xdna_gemv_member> & members
     if (!device.create_buffer(XDNA_BUFFER_TYPE_SHARE, shape.bytes_w, loaded.buffer, error)) {
         return false;
     }
-    // segment by segment and stream by stream: the rows of one stream, from the members they belong to, and then its
-    // part of the buffer
+    // segment by segment and stream by stream: the rows of one stream, from the members they belong to, and then its part of the buffer
     std::vector<uint8_t> rows;
     for (uint32_t index = 0; index < parts; index++) {
         const xdna_gemv_segment & segment    = shape.segments[index];
@@ -1361,8 +1355,7 @@ bool xdna_runner::load_chain_matrix(const std::vector<xdna_gemv_member> & member
         error = "the chained overlay for generating tokens is not open";
         return false;
     }
-    // the segments: every member apart, or consecutive members of one format together, and where each starts among
-    // the members
+    // the segments: every member apart, or consecutive members of one format together, and where each starts among the members
     xdna_gemv_part        parts_arr[XDNA_GEMV_SEGMENTS_MAX];
     std::vector<uint32_t> starts;
     uint32_t              parts = 0;
@@ -1389,8 +1382,7 @@ bool xdna_runner::load_chain_matrix(const std::vector<xdna_gemv_member> & member
     if (!device.create_buffer(XDNA_BUFFER_TYPE_SHARE, matrix.bytes_w, loaded.buffer, error)) {
         return false;
     }
-    // segment by segment and stream by stream: the rows of one stream, from the members they belong to, and then its
-    // part of the buffer
+    // segment by segment and stream by stream: the rows of one stream, from the members they belong to, and then its part of the buffer
     std::vector<uint8_t> rows;
     for (uint32_t index = 0; index < parts; index++) {
         const xdna_chain_segment & segment    = matrix.segments[index];
@@ -1627,9 +1619,7 @@ bool xdna_runner::run_gdn(const xdna_gdn_io & io, xdna_gemm_times & times, std::
     }
     times.plan_ms += xdna_runner_now_ms() - start;
 
-    // every part: its bands and chunks (every task of the threads takes what it wrote out of the cache of the
-    // processor), and its command, as the one of a multiplication (see prepare) with its parts of the buffers A, B and
-    // C of the recurrence, sent without waiting
+    // every part: its bands and chunks (every task of the threads takes what it wrote out of the cache of the processor), and its command, as the one of a multiplication (see prepare) with its parts of the buffers A, B and C of the recurrence, sent without waiting
     const xdna_gdn_flush flush = [](const void * first, uint64_t in_bytes) {
         xdna_flush_cache(first, 1, in_bytes, in_bytes);
     };
@@ -1665,8 +1655,7 @@ bool xdna_runner::run_gdn(const xdna_gdn_io & io, xdna_gemm_times & times, std::
         sent++;
     }
 
-    // every command sent is waited for, in order and also after an error, before its buffers are used again; what the
-    // NPU wrote may not be what the cache of the host holds, so every task flushes its piece before reading it
+    // every command sent is waited for, in order and also after an error, before its buffers are used again; what the NPU wrote may not be what the cache of the host holds, so every task flushes its piece before reading it
     for (uint32_t part = 0; part < sent; part++) {
         const double     npu_start = xdna_runner_now_ms();
         xdna_wait_result waited    = XDNA_WAIT_RESULT_FAILED;
@@ -1866,10 +1855,9 @@ bool xdna_runner::run_chain(const xdna_chain_phase *           phases,
         return false;
     }
 
-    // What it gives back: the Y of the phases that have targets, out of the cache of the processor first. Only the lines
-    // that will be read leave it (xdna_chain_reads: with version 7 and one row, the outputs in their order; the logits of
-    // Qwen3.5 4B are 1 MB). The others may stay in the cache as they were, as nothing reads them, and nothing wrote them:
-    // what the host writes leaves the cache before every command.
+    // What it gives back: the Y of the phases that have targets, out of the cache of the processor first.
+    // Only the lines that will be read leave it (xdna_chain_reads: with version 7 and one row, the outputs in their order; the logits of Qwen3.5 4B are 1 MB).
+    // The others may stay in the cache as they were, as nothing reads them, and nothing wrote them: what the host writes leaves the cache before every command.
     start = xdna_runner_now_ms();
     if (user_flush) {
         for (uint32_t p = 0; p < in_phases; p++) {

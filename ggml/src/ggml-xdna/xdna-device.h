@@ -151,39 +151,38 @@ class xdna_device {
     bool query_contexts(std::vector<xdna_context_status> & contexts, std::string & error);
     bool query_last_error(xdna_async_error & async_error, std::string & error);
 
-    // buffers. size is rounded up to whole pages. A dev_heap buffer has to exist before the dev ones and before a
-    // context; it is mapped at an address aligned to 64 MiB
+    // buffers. size is rounded up to whole pages.
+    // A dev_heap buffer has to exist before the dev ones and before a context; it is mapped at an address aligned to 64 MiB
     bool create_buffer(xdna_buffer_type type, uint64_t size, xdna_buffer & buffer, std::string & error);
-    // flushes the CPU cache of a range of a buffer (the NPU is not cache coherent): after the host writes what the NPU
-    // will read, and before the host reads what the NPU wrote. The driver has a second direction, "from device", but it
-    // only takes it for the debug buffer of a context (measured: EINVAL for any other buffer)
+    // flushes the CPU cache of a range of a buffer (the NPU is not cache coherent): after the host writes what the NPU will read, and before the host reads what the NPU wrote.
+    // The driver has a second direction, "from device", but it only takes it for the debug buffer of a context (measured: EINVAL for any other buffer)
     bool sync_buffer(const xdna_buffer & buffer, uint64_t offset, uint64_t size, std::string & error);
     void destroy_buffer(xdna_buffer & buffer);
 
-    // hardware context over tiles core tiles (4 per column). It passes no quality-of-service hints, so the driver
-    // runs it at its highest clock level
+    // hardware context over tiles core tiles (4 per column).
+    // It passes no quality-of-service hints, so the driver runs it at its highest clock level
     bool create_context(uint32_t tiles, uint32_t ops_per_cycle, xdna_context & context, std::string & error);
     // gives the context its overlay (a PDI in a dev buffer) as its only compute unit. Once per context
     bool configure_context(const xdna_context & context,
                            const xdna_buffer &  overlay,
                            uint8_t              function,
                            std::string &        error);
-    // gives the context several overlays, each as a compute unit of its own (at most 32): compute unit i runs
-    // overlays[i], and every command picks one with its mask of compute units. Once per context
+    // gives the context several overlays, each as a compute unit of its own (at most 32): compute unit i runs overlays[i], and every command picks one with its mask of compute units.
+    // Once per context
     bool configure_context_units(const xdna_context &                     context,
                                  const std::vector<const xdna_buffer *> & overlays,
                                  uint8_t                                  function,
                                  std::string &                            error);
     void destroy_context(xdna_context & context);
 
-    // submits the command of a k_command buffer; arg_handles are the buffers it uses, which the driver pins. seq is the
-    // number of the command in its context: the first one is 0
+    // submits the command of a k_command buffer; arg_handles are the buffers it uses, which the driver pins. seq is the number of the command in its context: the first one is 0
     bool             submit(const xdna_context &          context,
                             const xdna_buffer &           command,
                             const std::vector<uint32_t> & arg_handles,
                             uint64_t &                    seq,
                             std::string &                 error);
-    // waits for a submitted command; timeout_ms = 0 waits without limit. The state of the command is in its header.
+    // waits for a submitted command; timeout_ms = 0 waits without limit.
+    // The state of the command is in its header.
     // For the first 2 ms it asks without sleeping, as a thread that sleeps wakes up late.
     // Waiting for the command number 0 waits for every command submitted to the context until then (see wait)
     xdna_wait_result wait(const xdna_context & context, uint64_t seq, uint32_t timeout_ms, std::string & error);

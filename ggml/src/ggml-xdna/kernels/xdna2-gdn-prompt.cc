@@ -93,8 +93,7 @@ inline xdna2_floats xdna2_gdn_prompt_diagonal_floats(const xdna2_floats & on) {
     return aie::select(aie::zeros<float, XDNA_LANES>(), on, aie::mask<XDNA_LANES>::from_uint64(XDNA_DIAGONAL));
 }
 
-// minus the identity in bfp16, built in registers: every function that splits builds its own, because a block of
-// bfp16 that a function reads from memory (a reference) comes in byte by byte
+// minus the identity in bfp16, built in registers: every function that splits builds its own, because a block of bfp16 that a function reads from memory (a reference) comes in byte by byte
 inline xdna2_block xdna2_gdn_prompt_minus_identity() {
     return xdna2_gdn_prompt_from_vector(xdna2_gdn_prompt_diagonal_floats(aie::broadcast<float, XDNA_LANES>(-1.0f)))
         .template to_vector<bfp16ebs8>();
@@ -172,11 +171,8 @@ inline xdna2_sums xdna2_gdn_prompt_times(const xdna2_sums & sum, const xdna2_bf1
     return aie::mac(out, p3, factor);
 }
 
-// The groups of bf16 at in (transposed: each one transposed), split into out in the order [block of d][block of
-// t]: one writer per loop, because the core has one register of stream for writing, and with three writers in one
-// loop the compiler kept it in the stack and emptied it at every push
-// loop (48 cycles for three groups). The transposition is a parameter of the template: a branch in the loop kept the
-// compiler from overlapping its steps.
+// The groups of bf16 at in (transposed: each one transposed), split into out in the order [block of d][block of t]: one writer per loop, because the core has one register of stream for writing, and with three writers in one loop the compiler kept it in the stack and emptied it at every push loop (48 cycles for three groups).
+// The transposition is a parameter of the template: a branch in the loop kept the compiler from overlapping its steps.
 template <bool transposed>
 __attribute__((noinline)) void xdna2_gdn_prompt_split_bf16(const bfloat16 * __restrict in,
                                                            uint8_t * __restrict in_out) {
@@ -271,8 +267,7 @@ __attribute__((noinline)) void xdna2_gdn_prompt_products(uint8_t * work0, uint8_
     xdna2_gdn_prompt_four(work1 + XDNA_AT_S, work0 + XDNA_AT_Q_PAIRS, sums + XDNA_AT_QS);
 }
 
-// (I + D)^-1 for D = M_dd D_beta, the diagonal block of M at in_m, beta of its tokens at beta: by doubling,
-// (I - D)(I + D^2)(I + D^4), with every power of D and its transpose (D^T = D_beta M_dd^T), into pairs at to
+// (I + D)^-1 for D = M_dd D_beta, the diagonal block of M at in_m, beta of its tokens at beta: by doubling, (I - D)(I + D^2)(I + D^4), with every power of D and its transpose (D^T = D_beta M_dd^T), into pairs at to
 __attribute__((noinline)) void xdna2_gdn_prompt_inverse(const float * in_m,
                                                         const float * beta,
                                                         uint8_t *     pairs,
@@ -371,8 +366,7 @@ __attribute__((noinline)) void xdna2_gdn_prompt_head(unsigned        head,
     xdna2_gdn_prompt_pair_to(
         pairs, XDNA_AT_N + XDNA_PAIR_BYTES,
         xdna2_gdn_prompt_split(xdna2_gdn_prompt_product(x1, xdna2_gdn_prompt_diagonal(beta + 8, minus_i)), minus_i));
-    // the outputs, o = D_E (Q S) + Kq new, rows t and columns j, into this chunk's place of the object of C; and
-    // (D_G new)^T for the state
+    // the outputs, o = D_E (Q S) + Kq new, rows t and columns j, into this chunk's place of the object of C; and (D_G new)^T for the state
     for (unsigned t = 0; t < XDNA_BLOCKS_T; ++t) {
         const xdna2_pair n  = xdna2_gdn_prompt_pair_at(pairs, XDNA_AT_N + t * XDNA_PAIR_BYTES);
         const xdna2_pair qs = xdna2_gdn_prompt_split(
@@ -391,14 +385,9 @@ __attribute__((noinline)) void xdna2_gdn_prompt_head(unsigned        head,
     }
 }
 
-// S <- e^cs_last S + K^T (D_G new), in two passes with few values alive each (in one, the three parts of the decay,
-// the two pairs of (D_G new)^T and those of k^T went in and out of the stack: 50 cycles a group). The decay goes
-// through the matrix unit too: the state in three parts of bfp16 (some 21 bits of the largest of every 8 values of a
-// row, which are alike: k has norm 1) by e^cs_last on the diagonal in three parts, the six products whose weight is
-// 2^-16 or more, in two chains. Lane by lane, as three parts of bf16 by three, it took five registers of sums and
-// the compiler did not overlap the steps (30 to 37 cycles a group). in and out are the same state: two pointers
-// that the compiler takes for different memory, so that it overlaps the steps of the loop (every step reads and
-// writes its own group).
+// S <- e^cs_last S + K^T (D_G new), in two passes with few values alive each (in one, the three parts of the decay, the two pairs of (D_G new)^T and those of k^T went in and out of the stack: 50 cycles a group).
+// The decay goes through the matrix unit too: the state in three parts of bfp16 (some 21 bits of the largest of every 8 values of a row, which are alike: k has norm 1) by e^cs_last on the diagonal in three parts, the six products whose weight is 2^-16 or more, in two chains.
+// Lane by lane, as three parts of bf16 by three, it took five registers of sums and the compiler did not overlap the steps (30 to 37 cycles a group). in and out are the same state: two pointers that the compiler takes for different memory, so that it overlaps the steps of the loop (every step reads and writes its own group).
 __attribute__((noinline)) void xdna2_gdn_prompt_decay(const float * decay,
                                                       const float * __restrict in_in,
                                                       float * __restrict in_out) {

@@ -73,8 +73,7 @@ inline unsigned xdna2_gemv_chain_piece_bytes(int32_t format) {
                                         XDNA_PIECE_BFP16;
 }
 
-// The groups of a tile, stride 32-bit words apart, into the slots of the stage, copy words each (copy >= stride),
-// with the copy of a group unrolled.
+// The groups of a tile, stride 32-bit words apart, into the slots of the stage, copy words each (copy >= stride), with the copy of a group unrolled.
 template <unsigned copy>
 inline void xdna2_gemv_chain_stage_words(const uint32_t * __restrict from, uint32_t * __restrict to, unsigned stride) {
     for (unsigned slot = 0; slot < XDNA_TILE_GROUPS; ++slot) {
@@ -87,11 +86,9 @@ inline void xdna2_gemv_chain_stage_words(const uint32_t * __restrict from, uint3
     }
 }
 
-// Copies the groups of X of a tile into the stage, from group first of X on, in 32-bit words, with a copy unrolled for
-// 1, 2, 4 and 8 rows, since with a loop over the words of a group several rows took about twice as long as one. With
-// 3, 5, 6 or 7 rows the copy for the next of those takes a few words more of every group, the first rows of the next
-// group (or, after the last group, of what follows X), which go to rows the phase does not have. Version 6 has 4 copies
-// instead of one for every number of rows: with 8, the program of core 0 did not fit in its 16 KB.
+// Copies the groups of X of a tile into the stage, from group first of X on, in 32-bit words, with a copy unrolled for 1, 2, 4 and 8 rows, since with a loop over the words of a group several rows took about twice as long as one.
+// With 3, 5, 6 or 7 rows the copy for the next of those takes a few words more of every group, the first rows of the next group (or, after the last group, of what follows X), which go to rows the phase does not have.
+// Version 6 has 4 copies instead of one for every number of rows: with 8, the program of core 0 did not fit in its 16 KB.
 inline void xdna2_gemv_chain_stage(const uint8_t * __restrict x,
                                    uint8_t * __restrict stage,
                                    unsigned rows,
@@ -156,8 +153,7 @@ template <typename T> inline aie::vector<T, 64> xdna2_gemv_chain_repeat8(const a
     return eight;
 }
 
-// 128 + q in bf16 for 64 integers q from 0 to 127, one per byte: every byte next to 0x43, the high byte of 128 in
-// bf16, gives bf16 0x4300 | q
+// 128 + q in bf16 for 64 integers q from 0 to 127, one per byte: every byte next to 0x43, the high byte of 128 in bf16, gives bf16 0x4300 | q
 inline aie::vector<bfloat16, 64> xdna2_gemv_chain_plus128(const aie::vector<uint8, 64> & q) {
     const aie::vector<uint8, 64> v43 = aie::broadcast<uint8, 64>(uint8(0x43));
     const auto [low, high]           = aie::interleave_zip(q, v43, 1);
@@ -255,8 +251,7 @@ void xdna2_gemv_chain_piece_k(const uint8_t * __restrict piece,
     const float * __restrict bases      = reinterpret_cast<const float *>(stage + XDNA_BASES);
     const uint8_t * __restrict values   = piece + XDNA_VALUES_K;
     const aie::vector<uint8, 64> v16    = aie::broadcast<uint8, 64>(uint8(16));
-    // One set of sums: decoding a group takes longer than a product needs before the next can use its sums, and the
-    // core has 5 registers for sets of 64 sums in floats
+    // One set of sums: decoding a group takes longer than a product needs before the next can use its sums, and the core has 5 registers for sets of 64 sums in floats
     xdna2_sums                   sum    = xdna2_gemv_chain_load_sums(sums, first);
     xdna2_groups                 stream_x(reinterpret_cast<bfp16ebs8 *>(stage));
     for (unsigned sub = 0; sub < 8; ++sub) {
@@ -274,8 +269,7 @@ void xdna2_gemv_chain_piece_k(const uint8_t * __restrict piece,
                                    sum);
             }
         } else {
-            // the fifth bits of the 4 groups of the sub-block, 8 bytes each: bit t of byte j is the one of lane 8j + t, so
-            // the two words of a group are a mask of its 64 lanes
+            // the fifth bits of the 4 groups of the sub-block, 8 bytes each: bit t of byte j is the one of lane 8j + t, so the two words of a group are a mask of its 64 lanes
             const uint32_t * __restrict fifth = reinterpret_cast<const uint32_t *>(in_fifth + sub * 32);
 #pragma clang loop unroll(full)
             for (unsigned group = 0; group < 4; ++group) {
@@ -292,10 +286,8 @@ void xdna2_gemv_chain_piece_k(const uint8_t * __restrict piece,
     aie::store_v(sums, sum.template to_vector<float>());
 }
 
-// The factors of the 16 sub-blocks of a piece of Q6_K, into stage: factor s is d * scale of the sub-block s, rounded
-// to bf16, in the 8 lanes of every output. The scale is a signed byte: with its low 7 bits as l, d * scale is
-// d * (128 + l) - 128 * d when it is positive and d * (128 + l) - 256 * d when it is negative, products of two bf16
-// that are exact in 32 bits.
+// The factors of the 16 sub-blocks of a piece of Q6_K, into stage: factor s is d * scale of the sub-block s, rounded to bf16, in the 8 lanes of every output.
+// The scale is a signed byte: with its low 7 bits as l, d * scale is d * (128 + l) - 128 * d when it is positive and d * (128 + l) - 256 * d when it is negative, products of two bf16 that are exact in 32 bits.
 void xdna2_gemv_chain_prepare_q6_k(const uint8_t * __restrict piece, uint8_t * __restrict stage) {
     const aie::vector<bfloat16, 64> v128     = aie::broadcast<bfloat16, 64>(bfloat16(128.0f));
     const aie::vector<bfloat16, 64> v256     = aie::broadcast<bfloat16, 64>(bfloat16(256.0f));
@@ -383,8 +375,8 @@ void xdna2_gemv_chain_piece_q8_0(const uint8_t * __restrict piece,
     aie::store_v(sums, sum.template to_vector<float>());
 }
 
-// The piece index of the block, at piece: tile index / G, group of outputs index % G. A function of its own, as
-// version 5 had it (two places called it): inline in one place it took 500 bytes more.
+// The piece index of the block, at piece: tile index / G, group of outputs index % G.
+// A function of its own, as version 5 had it (two places called it): inline in one place it took 500 bytes more.
 __attribute__((noinline)) void xdna2_gemv_chain_piece(const uint8_t * __restrict x,
                                                       const uint8_t * __restrict piece,
                                                       float * __restrict y,
@@ -433,20 +425,16 @@ constexpr unsigned XDNA_SEGMENT_COUNTER  = XDNA_STAGE_BYTES + 36;  // the blocks
 constexpr unsigned XDNA_ROW_COUNTER = XDNA_STAGE_BYTES + 40;  // the next row of the block to emit (finish sets it to 0)
 constexpr unsigned XDNA_CHUNK       = 1152;                   // floats of an object of a core
 
-// The recurrence of a layer of linear attention (version 8): the gated delta net of ggml (ggml_gated_delta_net with
-// heads of 128 and one gate per head, as Qwen3.5 has), one head of values per core. The state of a head is 128 rows of
-// 128 floats (row j is column j of the state of the model: ggml keeps it transposed), which come 9 to an object of a
-// core (4608 bytes), 15 objects a head, the last one with 2 rows and padding; every row evolves alone.
+// The recurrence of a layer of linear attention (version 8): the gated delta net of ggml (ggml_gated_delta_net with heads of 128 and one gate per head, as Qwen3.5 has), one head of values per core.
+// The state of a head is 128 rows of 128 floats (row j is column j of the state of the model: ggml keeps it transposed), which come 9 to an object of a core (4608 bytes), 15 objects a head, the last one with 2 rows and padding; every row evolves alone.
 constexpr unsigned XDNA_GDN_DIM         = 128;                                     // values of a head
 constexpr unsigned XDNA_GDN_ROW_BYTES   = XDNA_GDN_DIM * 4;                        // bytes of a row of the state
 constexpr unsigned XDNA_GDN_ROWS_OBJECT = XDNA_OBJECT_BYTES / XDNA_GDN_ROW_BYTES;  // 9
 constexpr unsigned XDNA_GDN_CALLS_HEAD =
     (XDNA_GDN_DIM + XDNA_GDN_ROWS_OBJECT - 1) / XDNA_GDN_ROWS_OBJECT * XDNA_GDN_ROWS_OBJECT;  // 135
-// The inputs of a head in X, in floats: q, k, beta v, the decay e^g of the gate g and beta e^g (the host computes them:
-// an exponential of 32-bit floats took 1.1 KB of program, as the core has no scalar floating point). They come in an
-// object of the prologue of the phase for every head of the core, which the prologue of X in bfp16 (mode 0) copies as
-// it is. After them, the parts of k, q and e^g in bf16 that the first row of a head leaves for the others, and the
-// parts of the row that runs.
+// The inputs of a head in X, in floats: q, k, beta v, the decay e^g of the gate g and beta e^g (the host computes them: an exponential of 32-bit floats took 1.1 KB of program, as the core has no scalar floating point).
+// They come in an object of the prologue of the phase for every head of the core, which the prologue of X in bfp16 (mode 0) copies as it is.
+// After them, the parts of k, q and e^g in bf16 that the first row of a head leaves for the others, and the parts of the row that runs.
 constexpr unsigned XDNA_GDN_Q           = 0;
 constexpr unsigned XDNA_GDN_K           = 128;
 constexpr unsigned XDNA_GDN_BETA_V      = 256;
@@ -465,29 +453,12 @@ constexpr unsigned XDNA_GDN_PART_COUNTER = XDNA_STAGE_BYTES + 52;  // core 0: th
 constexpr unsigned XDNA_GDN_ROW_AT       = XDNA_STAGE_BYTES + 56;  // core 0: where that row is in its object (bytes)
 constexpr unsigned XDNA_GDN_NEXT_AT      = XDNA_STAGE_BYTES + 60;  // where the next row is in its object (bytes)
 
-// Version 9: a phase of a layer of linear attention (params[phase][26] = 1), as qwen35.cpp computes it when
-// generating (build_layer_attn_linear): the convolution of the channels of q, k and v with the 3 old states of every
-// channel (ggml_ssm_conv), its SiLU, the L2 norms of q and k (build_gdn_l2_norm: x / sqrt(sum of x^2 + eps)) before
-// the recurrence, and after it the gated norm of every head (build_norm_gated: rms_norm(o) times the weights times
-// silu(z)). The pair of stream s takes the head of keys s and the value heads s (core 0) and s + 16 (core 1), which
-// share it. Every product is of bf16 into 32-bit float sums: one of 32-bit floats takes some 25 bundles of
-// instructions to emulate, and with them the program of neither core fitted. What they feed is bf16 at most anyway:
-// the recurrence of a prompt takes q, k and v in bf16 and the model does not notice, and the gated norm goes to a
-// product in bfp16. Core 0 has no room for a SiLU either, so core 1 does all of them: it convolves the 512 channels of
-// the pair, takes the SiLU and the L2 norms of q and k, computes the gate of both heads (the weights of the norm times
-// silu(z)), and sends q, k and v of head s and its gate to core 0 over the cascade; both then put the inputs of the
-// recurrence of their head in X[0] (q, k, beta v, e^g and beta e^g), where xdna2_gemv_chain_gdn_row reads them, and xdna2_gemv_chain_gdn_row ends the
-// head with o sqrt(128) / sqrt(sum of o^2 + E) times the gate (with the outputs o of xdna2_gemv_chain_gdn_row, which lack the
-// 1 / sqrt(128) of ggml, that is rms_norm(o) with eps if E is 16384 eps, and the weights carry the sqrt(128)).
-// The objects of the prologue (mode 3) go to the objects 1 to 3 of X of every core (offsets in bytes):
-//   X[1]  from the host, every token: the floats beta [0], e^g [4], beta e^g [8], E [12] and the eps of the L2 norms
-//         [16] of the head of the core; core 1, in bf16, x of the 512 channels of the pair [64, 1088) (q and k of the
-//         head of keys, v of head s and v of head s + 16) and their 3 old states of the convolution by tap, [3][512]
-//         [1088, 4160) (the host lays them out so, and writes the new ones, [s1, s2, x], to the cache)
-//   X[2]  from the host, every token: core 1, in bf16, z of head s + 16 [0, 256) and of head s [256, 512)
-//   X[3]  from the host, the same every token: core 1, in bf16, the weights of the gated norm times sqrt(128) [0,
-//         256) and the 4 weights of the convolution of the channels by tap, [4][512] [256, 4352)
-// Core 1 keeps the convolution after the SiLU in X[4] (floats), and both cores the gate of their head after it (core 1\n// then that of head s, and the convolution before the SiLU in bf16).
+// Linear-attention phase (params[phase][26] = 1): SSM conv + SiLU, L2 norm of q and k, Gated Delta Net recurrence, and gated RMS norm.
+// - stream s handles key head s and value heads s (core 0) and s + 16 (core 1); core 1 runs conv/SiLU/L2/gate in bf16->fp32 and forwards head s over cascade
+// - X[1]: per-token scalars (beta, e^g, beta*e^g, eps_gated, eps_l2) at [0, 20), 512 bf16 conv inputs at [64, 1088), and [3][512] bf16 conv states at [1088, 4160)
+// - X[2]: per-token bf16 z for head s + 16 at [0, 256) and head s at [256, 512)
+// - X[3]: static bf16 gated-norm weights * sqrt(128) at [0, 256) and [4][512] bf16 conv tap weights at [256, 4352)
+// - X[4]: post-SiLU conv floats, followed by per-head gates and core 1 pre-SiLU conv scratch
 constexpr unsigned XDNA_LA_ITEM       = 26;
 constexpr unsigned XDNA_LA_CHANNELS   = 512;
 constexpr unsigned XDNA_LA_TOKEN      = XDNA_OBJECT_BYTES;  // X[1], in bytes; its floats:
@@ -540,9 +511,7 @@ inline float & xdna2_gemv_chain_float_at(uint8_t * stage, unsigned offset) {
 using xdna2_acc16   = aie::accum<accfloat, 16>;
 using xdna2_bf16x16 = aie::vector<bfloat16, 16>;
 
-// The 32-bit floats of acc as three parts of bf16 that add up to them (to some 24 bits): the high part, rounded, and
-// again for what is left, which the core takes out of the accumulator exactly as a product by 1.0 (as the emulation of
-// the compiler does it).
+// The 32-bit floats of acc as three parts of bf16 that add up to them (to some 24 bits): the high part, rounded, and again for what is left, which the core takes out of the accumulator exactly as a product by 1.0 (as the emulation of the compiler does it).
 inline void xdna2_gemv_chain_split3(xdna2_acc16     acc,
                                     xdna2_bf16x16 & high,
                                     xdna2_bf16x16 & middle,
@@ -555,8 +524,7 @@ inline void xdna2_gemv_chain_split3(xdna2_acc16     acc,
     low                     = acc.template to_vector<bfloat16>();
 }
 
-// acc + a b for 32-bit floats a and b given as their three parts of bf16: the six products of parts whose weight is
-// 2^-16 or more of the product (the other three are under 2^-24 of it)
+// acc + a b for 32-bit floats a and b given as their three parts of bf16: the six products of parts whose weight is 2^-16 or more of the product (the other three are under 2^-24 of it)
 inline xdna2_acc16 xdna2_gemv_chain_mac3(xdna2_acc16           acc,
                                          const xdna2_bf16x16 & a0,
                                          const xdna2_bf16x16 & a1,
@@ -585,8 +553,7 @@ inline aie::vector<bfloat16, 32> xdna2_gemv_chain_to_bf16(const aie::vector<floa
     return acc.template to_vector<bfloat16>();
 }
 
-// version 9: 1 / sqrt(the sum of the squares of the 128 floats at at (rounded to bf16) + eps), in all the lanes of a
-// vector of bf16 (the sum and eps added in the lanes of a vector: the core has no scalar floating point)
+// version 9: 1 / sqrt(the sum of the squares of the 128 floats at at (rounded to bf16) + eps), in all the lanes of a vector of bf16 (the sum and eps added in the lanes of a vector: the core has no scalar floating point)
 inline xdna2_bf16x16 xdna2_gemv_chain_inverse_norm(const float * __restrict at, float eps) {
     xdna2_acc16 sum = aie::zeros<accfloat, 16>();
     for (unsigned i = 0; i < XDNA_GDN_DIM; i += 16) {
@@ -598,8 +565,7 @@ inline xdna2_bf16x16 xdna2_gemv_chain_inverse_norm(const float * __restrict at, 
     return xdna2_gemv_chain_to_bf16(aie::broadcast<float, 16>(aie::invsqrt(total[0])));
 }
 
-// version 9: the gated norm of the head of the core after the recurrence, over its 128 outputs in sums: o times
-// 1 / sqrt(sum of o^2 + E) times the gate of the head (see XDNA_LA_ITEM)
+// version 9: the gated norm of the head of the core after the recurrence, over its 128 outputs in sums: o times 1 / sqrt(sum of o^2 + E) times the gate of the head (see XDNA_LA_ITEM)
 inline void xdna2_gemv_chain_gated_norm(float * __restrict sums, const uint8_t * __restrict x) {
     const float * __restrict gate = reinterpret_cast<const float *>(x) + XDNA_LA_GATE;
     const xdna2_bf16x16 scale =
@@ -613,21 +579,8 @@ inline void xdna2_gemv_chain_gated_norm(float * __restrict sums, const uint8_t *
     }
 }
 
-// The next row of the recurrence of the head of the core, in its object w: what ggml_gated_delta_net does to row j of
-// a head for a token (ops.cpp, ggml_gdn_head_128): the row times the decay e^g, delta = (v[j] - row . k) beta, the row
-// plus delta k, and the output j = row . q, kept in sums[j] without the 1 / sqrt(128) of ggml (whoever reads it
-// applies it, or the RMS norm that follows makes it go away). core 0 leaves the new row in its object, from where core
-// 0 sends it to Y; core 1 sends it to core 0 over the cascade, and its outputs after the last row. The rows of the
-// padding of the last object of a head (from 128 on) are skipped. Returns the objects of Y core 0 sends for the row:
-// 8 (its row and that of core 1), 16 after the last row of a head (and both outputs), 0 for padding.
-//
-// The core has no products of 32-bit floats: the compiler emulates one with 9 products of bf16 and the splitting of
-// both operands into three parts (some 25 bundles of instructions), and a row took about 3,000 cycles. Here every row
-// is split once, k, q and e^g once a head (by its first row), and a product of two of them is the 6 products of xdna2_gemv_chain_mac3:
-// the row is e^g row + delta k in one accumulator, and delta = beta v[j] - beta e^g (row . k) with the row before its
-// decay (beta v and beta e^g come from the host), its one product of 32-bit floats emulated by the compiler. The output
-// takes two parts of the new row by two of q (some 16 bits): it goes to an RMS norm and then, rounded to bfp16, to a
-// product.
+// Advance one row j of the 128x128 Gated Delta Net state (row <- e^g * row + (beta*v[j] - beta*e^g*(row.k)) * k, sums[j] = row . q) using 3-part bf16 mac3 products.
+// Core 1 forwards updated rows and final head outputs to core 0 over cascade; returns Y object count emitted by core 0 (8 per active row, 16 on row 127, 0 for padding >= 128).
 template <int core>
 inline int32_t xdna2_gemv_chain_gdn_row(uint8_t * __restrict w,
                                         uint8_t * __restrict x,
@@ -689,8 +642,7 @@ inline int32_t xdna2_gemv_chain_gdn_row(uint8_t * __restrict w,
         }
     }
 #else
-    // The parts of the row, and its dot product with k (before the decay). (Three accumulators for its six products, so
-    // that the chains overlap, were slower: the core has too few registers of accumulators, and they went to the stack.)
+    // The parts of the row, and its dot product with k (before the decay). (Three accumulators for its six products, so that the chains overlap, were slower: the core has too few registers of accumulators, and they went to the stack.)
     xdna2_acc16 dot = aie::zeros<accfloat, 16>();
     for (unsigned i = 0; i < XDNA_GDN_DIM; i += 16) {
         xdna2_acc16 values;
@@ -769,8 +721,7 @@ inline int32_t xdna2_gemv_chain_gdn_row(uint8_t * __restrict w,
     return objects;
 }
 
-// 64 floats of one row, rounded to the nearest (even) as 8 blocks of bfp16, into the slots of 12 bytes of X for one
-// row (9 bytes of a block, padded to a multiple of 4), from the slot group on
+// 64 floats of one row, rounded to the nearest (even) as 8 blocks of bfp16, into the slots of 12 bytes of X for one row (9 bytes of a block, padded to a multiple of 4), from the slot group on
 __attribute__((noinline)) void xdna2_gemv_chain_round_row(const float * __restrict from,
                                                           uint8_t * __restrict x,
                                                           unsigned group,
@@ -897,8 +848,7 @@ void xdna2_chain_prologue(uint8_t * __restrict object,
                 float                        inverse;
                 __builtin_memcpy(&eps, &phase[XDNA_EPS_ITEM], sizeof(eps));
                 __builtin_memcpy(&inverse, &phase[XDNA_INVERSE_ITEM], sizeof(inverse));
-                // the mean of the squares, as their sum times 1 / K from the host, in the lanes of a vector (version 8): a
-                // division of scalar floats took the routines __divsf3 and __floatunsisf, 1.3 KB of the program of both cores
+                // the mean of the squares, as their sum times 1 / K from the host, in the lanes of a vector (version 8): a division of scalar floats took the routines __divsf3 and __floatunsisf, 1.3 KB of the program of both cores
                 const aie::vector<float, 16> sum =
                     aie::add(aie::broadcast<float, 16>(xdna2_gemv_chain_float_at(stage, XDNA_SQUARES)), got);
                 const float mean                             = aie::mul(sum, inverse).template to_vector<float>()[0];
@@ -942,8 +892,7 @@ void xdna2_chain_gemv(uint8_t * __restrict x,
     // the core starts in the rounding mode floor: the decoded values are rounded to bf16 and bfp16 to the nearest
     const aie::rounding_mode saved       = aie::swap_rounding(aie::rounding_mode::conv_even);
     uint8_t * __restrict carry           = stage + (format == XDNA_FORMAT_Q8_0 ? XDNA_BASES : XDNA_CARRY);
-    // One place that computes a piece, so that the code of the pieces is there once (with a second one for the piece
-    // carried over, the program of core 0 did not fit in its 16 KB).
+    // One place that computes a piece, so that the code of the pieces is there once (with a second one for the piece carried over, the program of core 0 did not fit in its 16 KB).
     while (!block_ends) {
         const uint8_t * piece   = w + at;  // not __restrict: it may point to the carry, written just before
         unsigned        next_at = at + piece_bytes;
@@ -963,8 +912,7 @@ void xdna2_chain_gemv(uint8_t * __restrict x,
         block_ends = index == n_pieces;
     }
     if (block_ends) {
-        // the block is finished (core 0) or sent (core 1) before the next call goes on here, in the same object (a block
-        // takes an object at least, so it cannot end at its start: at > 0)
+        // the block is finished (core 0) or sent (core 1) before the next call goes on here, in the same object (a block takes an object at least, so it cannot end at its start: at > 0)
         next   = 0;
         resume = int32_t(at);
         ended++;
@@ -1120,9 +1068,7 @@ void xdna2_chain_gdn_emit(float * __restrict y,
 
 namespace {
 
-// silu(x) = x / (1 + 2^(-x log2 e)) for count values of bf16 (a multiple of 32), into floats: -log2 e in two parts of
-// bf16 (to some 16 bits), the exponential of bf16 precision as in the SwiGLU of xdna2_chain_finish; one place for the
-// three calls of xdna2_chain_conv
+// silu(x) = x / (1 + 2^(-x log2 e)) for count values of bf16 (a multiple of 32), into floats: -log2 e in two parts of bf16 (to some 16 bits), the exponential of bf16 precision as in the SwiGLU of xdna2_chain_finish; one place for the three calls of xdna2_chain_conv
 __attribute__((noinline)) void xdna2_gemv_chain_silu(const bfloat16 * __restrict in,
                                                      float * __restrict out,
                                                      unsigned count) {

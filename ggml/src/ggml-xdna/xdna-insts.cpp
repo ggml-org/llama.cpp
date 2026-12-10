@@ -202,9 +202,9 @@ bool xdna_shim_dma::prepare(const xdna_shim_transfer & transfer, xdna_shim_task 
 
     const xdna_tile tile          = { transfer.column, 0 };
     const uint32_t  descriptor_at = XDNA_SHIM_DESCRIPTOR_BASE + descriptor * XDNA_SHIM_DESCRIPTOR_STEP;
-    // The second word is the address: the firmware puts there the address of the buffer plus the offset. The offset
-    // is written too, as mlir-aie does. A pattern goes in words 3 to 6 (sizes, and strides minus one), as mlir-aie
-    // writes it; without one they are those of consecutive words.
+    // The second word is the address: the firmware puts there the address of the buffer plus the offset.
+    // The offset is written too, as mlir-aie does.
+    // A pattern goes in words 3 to 6 (sizes, and strides minus one), as mlir-aie writes it; without one they are those of consecutive words.
     uint32_t        descriptor_arr[XDNA_SHIM_DESCRIPTOR_WORDS] = {
         uint32_t(transfer.bytes / 4),
         uint32_t(transfer.offset & 0xffffffffu),
@@ -277,8 +277,7 @@ void xdna_shim_dma::settle(uint8_t column, xdna_direction direction, uint8_t cha
 
 void xdna_shim_dma::await(const xdna_shim_task & task) {
     instructions.sync({ task.column, 0 }, task.direction, task.channel);
-    // The channel gives its tokens in order: this one is of its oldest push with a token, and what was queued before
-    // it has ended too.
+    // The channel gives its tokens in order: this one is of its oldest push with a token, and what was queued before it has ended too.
     xdna_queue & queue = get_queue(task.column, task.direction, task.channel);
     if (queue.unknown_tokens) {
         return;

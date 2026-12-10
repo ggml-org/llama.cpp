@@ -25,14 +25,13 @@ const uint32_t XDNA_SUPER            = 256;   // values of K of a tile, and of a
 const uint32_t XDNA_CORE_BYTES       = 4608;  // the half of an object that a core takes, as the kernel has it
 const uint32_t XDNA_CHUNK            = XDNA_CORE_BYTES / sizeof(float);  // floats of X (or h) of a core in an object
 const uint32_t XDNA_CHUNK_GROUPS     = XDNA_CHUNK / XDNA_BLOCK;          // and its groups of 8
-const uint32_t XDNA_ROW_FLOATS  = XDNA_GROUPS_OUT * XDNA_GROUP_OUTPUTS;  // floats of an object of Y: a row of a block
-    // (version 7; with version 6, the block with room
-    // for 8 rows, [4 groups][8 rows][8 outputs])
-const uint32_t XDNA_PARAMS_ROWS = 5;        // the parameters: a row per phase and one with the number of phases
-const uint32_t XDNA_PARAMS_COLUMNS = 32;
-const uint32_t XDNA_RESIDUAL_MAX   = 320;   // floats of the residual (and of h) that core 0 keeps per stream
-const uint32_t XDNA_GATE_MAX       = 1024;  // and of the gate
-const uint64_t XDNA_PAGE           = 4096;
+// floats of an object of Y: a row of a block (version 7; with version 6, the block with room for 8 rows, [4 groups][8 rows][8 outputs])
+const uint32_t XDNA_ROW_FLOATS       = XDNA_GROUPS_OUT * XDNA_GROUP_OUTPUTS;
+const uint32_t XDNA_PARAMS_ROWS      = 5;     // the parameters: a row per phase and one with the number of phases
+const uint32_t XDNA_PARAMS_COLUMNS   = 32;
+const uint32_t XDNA_RESIDUAL_MAX     = 320;   // floats of the residual (and of h) that core 0 keeps per stream
+const uint32_t XDNA_GATE_MAX         = 1024;  // and of the gate
+const uint64_t XDNA_PAGE             = 4096;
 
 // buffers of a command
 const uint32_t XDNA_BUFFER_IO      = 0;
@@ -52,8 +51,7 @@ const uint32_t XDNA_ITEM_RECURRENCE = 24;  // version 8: objects of the states o
 const uint32_t XDNA_ITEM_INVERSE    = 25;  // version 8: 1 / K, for the mean of the squares of an RMS norm (a float)
 const uint32_t XDNA_ITEM_LINEAR     = 26;  // version 9: 1 in a phase of a whole layer of linear attention
 const uint32_t XDNA_PROLOGUE_LINEAR = 3;   // version 9: the prologue of such a phase, copied from X[1] on
-// version 9: the objects of the prologue of a phase of linear attention (the kernel says what is where): X[1] and X[2]
-// from the host every token, X[3] from the matrix of the phase; in the half of every core, in bytes
+// version 9: the objects of the prologue of a phase of linear attention (the kernel says what is where): X[1] and X[2] from the host every token, X[3] from the matrix of the phase; in the half of every core, in bytes
 const uint32_t XDNA_LINEAR_OBJECTS  = 3;
 const uint32_t XDNA_LINEAR_INPUT    = 64;    // X[1], core 1: x of the 512 channels of the pair, bf16
 const uint32_t XDNA_LINEAR_STATES   = 1088;  // and their 3 old states by tap, [3][512] bf16
@@ -68,8 +66,7 @@ const uint32_t XDNA_RECURRENCE_ROW_BYTES = XDNA_RECURRENCE_DIM * sizeof(float);
 const uint32_t XDNA_RECURRENCE_ROWS      = XDNA_CORE_BYTES / XDNA_RECURRENCE_ROW_BYTES;                            // 9
 const uint32_t XDNA_RECURRENCE_OBJECTS = (XDNA_RECURRENCE_DIM + XDNA_RECURRENCE_ROWS - 1) / XDNA_RECURRENCE_ROWS;  // 15
 const uint64_t XDNA_RECURRENCE_HEAD    = uint64_t(XDNA_RECURRENCE_DIM) * XDNA_RECURRENCE_ROW_BYTES;  // 64 KB
-// the floats of the inputs of a head in its object: q, k, beta v, the decay e^g and beta e^g (the kernel takes delta =
-// beta v[j] - beta e^g (row . k), with the row before its decay)
+// the floats of the inputs of a head in its object: q, k, beta v, the decay e^g and beta e^g (the kernel takes delta = beta v[j] - beta e^g (row . k), with the row before its decay)
 const uint32_t XDNA_RECURRENCE_Q       = 0;
 const uint32_t XDNA_RECURRENCE_K       = 128;
 const uint32_t XDNA_RECURRENCE_BETA_V  = 256;
@@ -293,8 +290,7 @@ bool xdna_chain_matrix_shape(const xdna_chain_overlay & overlay,
             error = "weights in the formats of ggml come in blocks of 256 (or 32 for Q8_0 and Q5_1) values of K";
             return false;
         }
-        // a block of a core: its 4 groups of 8 outputs by its tiles of K, a piece each; the blocks of the segment one after
-        // the other, in whole halves of objects
+        // a block of a core: its 4 groups of 8 outputs by its tiles of K, a piece each; the blocks of the segment one after the other, in whole halves of objects
         const uint64_t core_block = uint64_t(XDNA_GROUPS_OUT) * matrix.tiles_core * xdna_gemv_piece_bytes(part.format);
         xdna_chain_segment & segment = matrix.segments[i];
         segment.format               = part.format;
@@ -342,14 +338,12 @@ bool xdna_chain_pack_stream(const xdna_chain_overlay & overlay,
     if (segment.objects > 0) {
         std::memset(part + uint64_t(segment.objects - 1) * overlay.object_bytes, 0, overlay.object_bytes);
     }
-    // One task per block of outputs of the stream; its rows count from the first output of the stream. The pieces of a
-    // core for block b start at byte b * core_block of its halves of objects: two tasks may write the same object, never
-    // the same bytes.
+    // One task per block of outputs of the stream; its rows count from the first output of the stream.
+    // The pieces of a core for block b start at byte b * core_block of its halves of objects: two tasks may write the same object, never the same bytes.
     auto block_fn = [&](uint32_t in_block) {
         alignas(64) uint8_t piece[2304];
         for (uint32_t core = 0; core < 2; core++) {
-            // the pieces of this core: its half of the tiles of K, tile after tile and group of 8 outputs after group,
-            // cut into halves of objects, a piece that does not fit going on in the next one
+            // the pieces of this core: its half of the tiles of K, tile after tile and group of 8 outputs after group, cut into halves of objects, a piece that does not fit going on in the next one
             uint64_t in_core = uint64_t(in_block) * segment.core_block;
             for (uint32_t tile = 0; tile < matrix.tiles_core; tile++) {
                 for (uint32_t group = 0; group < XDNA_GROUPS_OUT; group++) {
@@ -417,8 +411,7 @@ bool xdna_chain_command_shape(const xdna_chain_overlay & overlay,
         xdna_chain_place &       place = command.places[p];
         command.phases[p]              = phase;
         if (phase.recurrence.linear != 0) {
-            // version 9, a whole layer of linear attention: 32 heads, one per core; X[1] and X[2] of every stream from the
-            // host, X[3] from the matrix of the phase (an object per stream); its outputs, [head][128] floats, in its Y
+            // version 9, a whole layer of linear attention: 32 heads, one per core; X[1] and X[2] of every stream from the host, X[3] from the matrix of the phase (an object per stream); its outputs, [head][128] floats, in its Y
             const xdna_chain_recurrence & recurrence = phase.recurrence;
             if (recurrence.heads != XDNA_CHAIN_LINEAR_HEADS || 2 * streams != XDNA_CHAIN_LINEAR_HEADS ||
                 recurrence.state >= states || recurrence.state_offset % sizeof(uint32_t) != 0 ||
@@ -560,8 +553,7 @@ bool xdna_chain_command_shape(const xdna_chain_overlay & overlay,
                 error = xdna_chain_phase_text(p) + " takes its X from a Y that does not have its K outputs";
                 return false;
             }
-            // the pattern reads whole chunks of both halves: past K, and so past the end of that Y (of one row: output o is
-            // float o of it)
+            // the pattern reads whole chunks of both halves: past K, and so past the end of that Y (of one row: output o is float o of it)
             const uint64_t base = command.places[phase.from_phase].offset_y[phase.from_segment];
             const uint64_t end  = base + (uint64_t(half) + uint64_t(place.objects_x) * XDNA_CHUNK) * sizeof(float);
             y_end               = std::max(y_end, end);
@@ -664,8 +656,8 @@ bool xdna_chain_plan(const xdna_chain_overlay & overlay,
         planned_arr.push_back({ in_transfer, &into == &drains });
         return true;
     };
-    // Waits for the Y of every phase sent so far. Then every object those phases took has gone through the cores, so
-    // the descriptors of their transfers are free and the queues of the channels of W are empty.
+    // Waits for the Y of every phase sent so far.
+    // Then every object those phases took has gone through the cores, so the descriptors of their transfers are free and the queues of the channels of W are empty.
     auto wait_all_fn = [&](uint32_t phases_sent) {
         for (const xdna_shim_task & task : drains) {
             if (task.token) {
@@ -710,12 +702,8 @@ bool xdna_chain_plan(const xdna_chain_overlay & overlay,
         const uint32_t matrix_streams = recurrence ? 0 : streams;  // the streams that run a matrix in the phase
 
         if (recurrence && phase.recurrence.linear != 0) {
-            // Version 9, a whole layer of linear attention: heads s (core 0) and s + 16 (core 1) on stream s. Every stream
-            // drains row j of both heads one after the other back where they came from, and then the outputs of both heads
-            // to their places in the Y of the phase; and takes the parameters (the first phase), X[1] and X[2] of the
-            // stream from the host, X[3] from the matrix of the phase, and the objects of the states of its heads, [rows 9 o
-            // to 9 o + 8 of head s | the same rows of head s + 16] for o from 0 to 14 (from row 128 on, padding read past
-            // the head).
+            // Version 9, a whole layer of linear attention: heads s (core 0) and s + 16 (core 1) on stream s.
+            // Every stream drains row j of both heads one after the other back where they came from, and then the outputs of both heads to their places in the Y of the phase; and takes the parameters (the first phase), X[1] and X[2] of the stream from the host, X[3] from the matrix of the phase, and the objects of the states of its heads, [rows 9 o to 9 o + 8 of head s | the same rows of head s + 16] for o from 0 to 14 (from row 128 on, padding read past the head).
             const xdna_chain_recurrence & chain      = phase.recurrence;
             const uint32_t                states     = XDNA_BUFFER_WEIGHTS + command.n_matrices + chain.state;
             const uint32_t                head_words = uint32_t(XDNA_RECURRENCE_HEAD / sizeof(uint32_t));
@@ -767,10 +755,8 @@ bool xdna_chain_plan(const xdna_chain_overlay & overlay,
                 }
             }
         } else if (recurrence) {
-            // The recurrence (version 8). Every stream drains the rows of the states of its heads, row j of both heads of a
-            // pair one after the other, back where they came from, and then their outputs; and takes the parameters (the
-            // first phase), the inputs of its heads and the objects of their states, [rows 9 o to 9 o + 8 of head 2 s | the
-            // same rows of head 2 s + 1] for o from 0 to 14 (from row 128 on, padding read past the head).
+            // The recurrence (version 8).
+            // Every stream drains the rows of the states of its heads, row j of both heads of a pair one after the other, back where they came from, and then their outputs; and takes the parameters (the first phase), the inputs of its heads and the objects of their states, [rows 9 o to 9 o + 8 of head 2 s | the same rows of head 2 s + 1] for o from 0 to 14 (from row 128 on, padding read past the head).
             const xdna_chain_recurrence & chain      = phase.recurrence;
             const uint32_t                per_core   = place.objects_x;
             const uint32_t                states     = XDNA_BUFFER_WEIGHTS + command.n_matrices + chain.state;
@@ -838,8 +824,7 @@ bool xdna_chain_plan(const xdna_chain_overlay & overlay,
             }
         }
 
-        // the Y of every stream, which are waited for: [segment][stream][block], one descriptor for two segments of the
-        // same blocks, two otherwise
+        // the Y of every stream, which are waited for: [segment][stream][block], one descriptor for two segments of the same blocks, two otherwise
         for (uint32_t s = 0; s < matrix_streams; s++) {
             const xdna_overlay_stream & stream = overlay.streams_y[s];
             const uint64_t     bytes0   = uint64_t(place.blocks[0]) * phase.rows * XDNA_ROW_FLOATS * sizeof(float);
@@ -867,8 +852,7 @@ bool xdna_chain_plan(const xdna_chain_overlay & overlay,
             }
         }
 
-        // the objects of every stream, in the order the cores take them: the parameters (the first phase), the residual,
-        // X (or h), the weights of the norm and the weights
+        // the objects of every stream, in the order the cores take them: the parameters (the first phase), the residual, X (or h), the weights of the norm and the weights
         const bool residual = phase.epilogue == XDNA_CHAIN_EPILOGUE_RESIDUAL;
         const bool host_x   = phase.from_phase < 0;
         for (uint32_t s = 0; s < matrix_streams; s++) {
@@ -901,8 +885,8 @@ bool xdna_chain_plan(const xdna_chain_overlay & overlay,
                 }
             }
             if (!host_x) {
-                // the Y of that segment, of one row: output o is float o of it. Object m is [chunk m of the first half of K |
-                // chunk m of the second half], 1152 consecutive floats each (8 at a time)
+                // the Y of that segment, of one row: output o is float o of it.
+                // Object m is [chunk m of the first half of K | chunk m of the second half], 1152 consecutive floats each (8 at a time)
                 const uint64_t     base = command.places[phase.from_phase].offset_y[phase.from_segment];
                 xdna_shim_transfer transfer =
                     linear_fn(stream, XDNA_DIRECTION_FROM_MEMORY, XDNA_BUFFER_IO, base, object, false);
@@ -1001,8 +985,7 @@ void xdna_chain_write_parameters(const xdna_chain_overlay & overlay,
         int32_t *                 row    = params[p];
         int32_t                   eps    = 0;
         if (phase.recurrence.linear != 0) {
-            // version 9: the 3 objects of a layer of linear attention, copied from X[1] on, the objects of the states of the
-            // head of a core, and the convolution and the gated norm
+            // version 9: the 3 objects of a layer of linear attention, copied from X[1] on, the objects of the states of the head of a core, and the convolution and the gated norm
             row[XDNA_ITEM_PROLOGUE]   = int32_t(XDNA_PROLOGUE_LINEAR);
             row[XDNA_ITEM_OBJECTS]    = int32_t(XDNA_LINEAR_OBJECTS);
             row[XDNA_ITEM_ROWS]       = 1;
@@ -1011,8 +994,7 @@ void xdna_chain_write_parameters(const xdna_chain_overlay & overlay,
             continue;
         }
         if (phase.recurrence.heads != 0) {
-            // the inputs of the heads of a core, copied as they are (the prologue of X in bfp16), and the objects of their
-            // states
+            // the inputs of the heads of a core, copied as they are (the prologue of X in bfp16), and the objects of their states
             row[XDNA_ITEM_PROLOGUE]   = int32_t(XDNA_CHAIN_PROLOGUE_BFP16);
             row[XDNA_ITEM_OBJECTS]    = int32_t(place.objects_prologue);
             row[XDNA_ITEM_ROWS]       = 1;
@@ -1076,8 +1058,7 @@ bool xdna_chain_write_x(const xdna_chain_overlay & overlay,
         }
         return finite;
     }
-    // in bfp16: the X of every core is [K / 2 / 8 groups][rows * 9 bytes, padded to a multiple of 4], cut into halves
-    // of objects; written for one core at a time and then put in its halves
+    // in bfp16: the X of every core is [K / 2 / 8 groups][rows * 9 bytes, padded to a multiple of 4], cut into halves of objects; written for one core at a time and then put in its halves
     const uint32_t       group_bytes = xdna_chain_group_bytes_x(phase.rows);
     std::vector<uint8_t> core_arr(uint64_t(place.objects_x) * overlay.core_bytes);
     for (uint32_t core = 0; core < 2; core++) {
@@ -1193,8 +1174,7 @@ bool xdna_chain_write_recurrence(const xdna_chain_overlay &       overlay,
 
 namespace {
 
-// The channel of the convolution that core 1 of stream s takes as its channel c of 512: q and k of the head of keys s,
-// v of head s and v of head s + 16
+// The channel of the convolution that core 1 of stream s takes as its channel c of 512: q and k of the head of keys s, v of head s and v of head s + 16
 inline uint32_t xdna_chain_linear_channel(uint32_t stream, uint32_t channel) {
     const uint32_t part = channel / XDNA_RECURRENCE_DIM;
     const uint32_t at   = channel % XDNA_RECURRENCE_DIM;
@@ -1349,9 +1329,8 @@ void xdna_chain_read_y(const xdna_chain_overlay & overlay,
     const xdna_chain_place &  place  = command.places[in_phase];
     const xdna_chain_matrix & matrix = command.matrices[phase.matrix];
     (void) overlay;
-    // A segment is [block][row][32 outputs], the blocks of all its streams one after the other (stream s makes the
-    // blocks s * B to (s + 1) * B - 1), so output o of it is at float (o / 32 * rows + row) * 32 + o % 32: with one row,
-    // at float o, and what a target takes of the segment is copied at once. Version 6 had room for 8 rows in every block,
+    // A segment is [block][row][32 outputs], the blocks of all its streams one after the other (stream s makes the blocks s * B to (s + 1) * B - 1), so output o of it is at float (o / 32 * rows + row) * 32 + o % 32: with one row, at float o, and what a target takes of the segment is copied at once.
+    // Version 6 had room for 8 rows in every block,
     // [4 groups][8 rows][8 outputs]: with one row 7 of every 8 floats were sent for nothing, and the 8 that are read came
     // a cache line in four.
     for (uint32_t g = 0; g < phase.n_segments; g++) {

@@ -31,8 +31,7 @@ constexpr uint32_t XDNA_GEMV_FORMATS = 6;
 // bytes of a block of ggml (256 values) of the formats the cores decode, and 0 for bfp16
 uint32_t xdna_gemv_block_bytes(xdna_gemv_format format);
 
-// bytes of a piece (8 outputs by 256 values of K) of every format, or of subs 32-value sub-blocks (2, 4, 6 or 8) in
-// Q8_0 and Q5_1
+// bytes of a piece (8 outputs by 256 values of K) of every format, or of subs 32-value sub-blocks (2, 4, 6 or 8) in Q8_0 and Q5_1
 uint32_t xdna_gemv_piece_bytes(xdna_gemv_format format);
 uint32_t xdna_gemv_sub_piece_bytes(xdna_gemv_format format, uint32_t subs);
 
@@ -70,8 +69,7 @@ struct xdna_gemv_part {
     uint32_t         outputs = 0;
 };
 
-// a segment as the array runs it: its outputs rounded up to the streams times the outputs of a block (zeros in W,
-// which add nothing to Y)
+// a segment as the array runs it: its outputs rounded up to the streams times the outputs of a block (zeros in W, which add nothing to Y)
 struct xdna_gemv_segment {
     xdna_gemv_format format      = XDNA_GEMV_FORMAT_BFP16;
     uint32_t         outputs     = 0;  // as given
@@ -101,9 +99,8 @@ struct xdna_gemv_shape {
     uint64_t          bytes_y  = 0;
 };
 
-// False, with the reason in error, when the overlay cannot do it: 1 to 8 rows, X has to fit in a core, 1 to the
-// segments of the overlay, and the overlay has to take their formats. With the formats of ggml, K is a multiple of
-// 256 (their blocks).
+// False, with the reason in error, when the overlay cannot do it: 1 to 8 rows, X has to fit in a core, 1 to the segments of the overlay, and the overlay has to take their formats.
+// With the formats of ggml, K is a multiple of 256 (their blocks).
 bool xdna_gemv_shape_fn(const xdna_gemv_overlay & overlay,
                         uint32_t                  rows,
                         uint32_t                  k,
@@ -137,10 +134,10 @@ inline uint32_t xdna_gemv_outputs_per_stream(const xdna_gemv_overlay & overlay,
 // bytes of a row of shape.k values in format as the host gives it: floats for bfp16, blocks of ggml otherwise
 uint64_t xdna_gemv_row_bytes(const xdna_gemv_shape & shape, xdna_gemv_format format);
 
-// Writes one piece (xdna_gemv_piece_bytes(format) bytes, see the kernel): the 8 outputs from row on by the tile
-// tile of K (256 values) of given rows of k values in format, row_bytes apart (floats for bfp16, rounded to the
-// nearest, the blocks of ggml otherwise, k a multiple of 256). Rows from given on, and values from k on, are zeros.
-// False when a float is not finite. The chained overlay (xdna-chain.h) takes the same pieces.
+// Writes one piece (xdna_gemv_piece_bytes(format) bytes, see the kernel): the 8 outputs from row on by the tile tile of K (256 values) of given rows of k values in format, row_bytes apart (floats for bfp16, rounded to the nearest, the blocks of ggml otherwise, k a multiple of 256).
+// Rows from given on, and values from k on, are zeros.
+// False when a float is not finite.
+// The chained overlay (xdna-chain.h) takes the same pieces.
 bool xdna_gemv_piece(xdna_gemv_format format,
                      const void *     rows,
                      uint32_t         given,
@@ -159,11 +156,9 @@ bool xdna_gemv_sub_piece(xdna_gemv_format format,
                          uint32_t         subs,
                          uint8_t *        piece);
 
-// Writes the weights of the stream stream for the segment segment into its part of the buffer of W: its outputs
-// are stream * xdna_gemv_outputs_per_stream on, of which rows holds the first given (the rest, past the last output
-// of the segment, are zeros), one after another, xdna_gemv_row_bytes each: floats for bfp16, rounded to the nearest,
-// the blocks of ggml for the others. False when a float is not finite. It shares the work between the threads of
-// workers when it is given.
+// Writes the weights of the stream stream for the segment segment into its part of the buffer of W: its outputs are stream * xdna_gemv_outputs_per_stream on, of which rows holds the first given (the rest, past the last output of the segment, are zeros), one after another, xdna_gemv_row_bytes each: floats for bfp16, rounded to the nearest, the blocks of ggml for the others.
+// False when a float is not finite.
+// It shares the work between the threads of workers when it is given.
 bool xdna_gemv_pack_stream(const xdna_gemv_overlay & overlay,
                            const xdna_gemv_shape &   shape,
                            uint32_t                  segment,
@@ -180,16 +175,15 @@ bool xdna_gemv_pack_w(const xdna_gemv_overlay & overlay,
                       uint8_t *                 buffer,
                       xdna_workers *            workers = nullptr);
 
-// Writes X, shape.rows rows of shape.k floats, stride floats apart, into the buffer of X, every object of a core
-// as many times as a stream feeds cores. False when a value is not finite.
+// Writes X, shape.rows rows of shape.k floats, stride floats apart, into the buffer of X, every object of a core as many times as a stream feeds cores.
+// False when a value is not finite.
 bool xdna_gemv_pack_x(const xdna_gemv_overlay & overlay,
                       const xdna_gemv_shape &   shape,
                       const float *             x,
                       size_t                    stride,
                       uint8_t *                 buffer);
 
-// Reads Y, shape.rows rows of the given outputs of all the segments (the first output of a segment is its first),
-// from the buffer of Y into in_targets targets (see xdna_gemm_target), sorted by their first output and not overlapping.
+// Reads Y, shape.rows rows of the given outputs of all the segments (the first output of a segment is its first), from the buffer of Y into in_targets targets (see xdna_gemm_target), sorted by their first output and not overlapping.
 // An output that no target takes is not read.
 void xdna_gemv_unpack_y(const xdna_gemv_overlay & overlay,
                         const xdna_gemv_shape &   shape,

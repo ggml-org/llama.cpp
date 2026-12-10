@@ -27,8 +27,7 @@ struct xdna_weights {
     xdna_prompt_format format         = XDNA_PROMPT_FORMAT_BFP16;
 };
 
-// a matrix of weights as the overlay for generating tokens reads it (xdna-gemv.h), kept in a buffer of the NPU: up
-// to the segments of the overlay, each in a format
+// a matrix of weights as the overlay for generating tokens reads it (xdna-gemv.h), kept in a buffer of the NPU: up to the segments of the overlay, each in a format
 struct xdna_gemv_weights {
     xdna_buffer    buffer;
     uint32_t       outputs    = 0;                     // rows of the matrices it came from: the N of a multiplication
@@ -43,15 +42,13 @@ struct xdna_gemv_member {
     std::function<bool(uint32_t, uint32_t, void *)> rows_fn;
 };
 
-// a matrix of weights as the chained overlay for generating tokens reads it (xdna-chain.h), kept in a buffer of the
-// NPU
+// a matrix of weights as the chained overlay for generating tokens reads it (xdna-chain.h), kept in a buffer of the NPU
 struct xdna_chain_weights {
     xdna_buffer       buffer;
     xdna_chain_matrix matrix;
 };
 
-// all experts of a tensor (or a {gate, up} pair for SwiGLU) as the mixture-of-experts overlay reads
-// them (xdna-moe.h), kept in one shared buffer of the NPU
+// all experts of a tensor (or a {gate, up} pair for SwiGLU) as the mixture-of-experts overlay reads them (xdna-moe.h), kept in one shared buffer of the NPU
 struct xdna_moe_weights {
     xdna_buffer     buffer;
     xdna_moe_matrix matrix;
@@ -73,13 +70,11 @@ struct xdna_chain_io {
     const float *            norm      = nullptr;  // k_norm: the weights of the norm, K values
     const xdna_gemm_target * targets   = nullptr;  // where its Y goes (see xdna_chain_read_y); none: it is not read
     uint32_t                 n_targets = 0;
-    // a phase of the recurrence (version 8): its inputs, and where its outputs go ([head][128], times scale; none: they
-    // are not read)
+    // a phase of the recurrence (version 8): its inputs, and where its outputs go ([head][128], times scale; none: they are not read)
     const xdna_chain_recurrence_io * recurrence = nullptr;
     float *                          outputs    = nullptr;
     float                            scale      = 1.0f;
-    // version 9: a phase of a whole layer of linear attention: its inputs (its outputs as those of the recurrence, with a
-    // scale of 1)
+    // version 9: a phase of a whole layer of linear attention: its inputs (its outputs as those of the recurrence, with a scale of 1)
     const xdna_chain_linear_io *     linear     = nullptr;
 };
 
@@ -94,8 +89,7 @@ struct xdna_gemm_times {
 
 // buffers of C of a runner (and of commands sent without waiting, one per buffer of C)
 const uint32_t XDNA_RUNNER_SLOTS_C       = 4;
-// buffers of A: 2 for the rows a multiplication converts piece by piece along the inputs, and from
-// XDNA_RUNNER_FIRST_READY_A on, 3 for the rows converted ahead by unpack_swiglu_rows (the pieces of ffn_down)
+// buffers of A: 2 for the rows a multiplication converts piece by piece along the inputs, and from XDNA_RUNNER_FIRST_READY_A on, 3 for the rows converted ahead by unpack_swiglu_rows (the pieces of ffn_down)
 const uint32_t XDNA_RUNNER_SLOTS_A       = 5;
 const uint32_t XDNA_RUNNER_FIRST_READY_A = 2;
 
@@ -107,11 +101,8 @@ class xdna_runner {
     xdna_runner & operator=(const xdna_runner &) = delete;
 
     // Opens the NPU and creates a context with the overlay (the main.pdi of its build), described by its manifest.
-    // With gemv_overlay_path and gemv_manifest_path, the overlay for generating tokens gets a context of its own sharing
-    // the device and heap (avoiding cross-unit timeouts after K-quant commands); with moe_overlay_path and
-    // moe_manifest_path, the mixture-of-experts overlay gets a third context sharing the device and heap.
-    // The overlay for generating tokens is the one of xdna-gemv.h or the chained one of xdna-chain.h, as its manifest
-    // says (versions 4 and 5).
+    // With gemv_overlay_path and gemv_manifest_path, the overlay for generating tokens gets a context of its own sharing the device and heap (avoiding cross-unit timeouts after K-quant commands); with moe_overlay_path and moe_manifest_path, the mixture-of-experts overlay gets a third context sharing the device and heap.
+    // The overlay for generating tokens is the one of xdna-gemv.h or the chained one of xdna-chain.h, as its manifest says (versions 4 and 5).
     bool open_dev(const std::string & device_path,
                   const std::string & overlay_path,
                   const std::string & manifest_path,
@@ -139,16 +130,16 @@ class xdna_runner {
 
     const xdna_moe_overlay & get_moe_overlay() const { return moe_overlay; }
 
-    // Threads that share the conversions of the host, counting the one that calls; 1 if it is never set. They are
-    // there for whoever uses the runner too, between its calls.
+    // Threads that share the conversions of the host, counting the one that calls; 1 if it is never set.
+    // They are there for whoever uses the runner too, between its calls.
     void set_threads(uint32_t threads) { workers.set_threads(threads); }
 
     xdna_workers & get_workers() { return workers; }
 
-    // For finding faults. With on, every multiplication first fills the buffer of C with bytes 0xff, which no sum of
-    // finite values gives, so the words that still hold them afterwards are the ones the NPU did not write. It costs
-    // a pass over C. With flush false the bytes stay in the cache of the processor, modified, as the zeros of a new
-    // buffer did: the words that come back as 0xff are then also the ones the cache wrote over the results.
+    // For finding faults.
+    // With on, every multiplication first fills the buffer of C with bytes 0xff, which no sum of finite values gives, so the words that still hold them afterwards are the ones the NPU did not write.
+    // It costs a pass over C.
+    // With flush false the bytes stay in the cache of the processor, modified, as the zeros of a new buffer did: the words that come back as 0xff are then also the ones the cache wrote over the results.
     void set_fill_c(bool on, bool flush = true) {
         fill_c       = on;
         flush_fill_c = flush;
@@ -157,31 +148,27 @@ class xdna_runner {
     // Disable initial cache flush on newly allocated buffers.
     void set_flush_new_buffers(bool on) { flush_new = on; }
 
-    // For comparing: with on false, the other threads of OpenMP are not put to sleep while the NPU works (see
-    // xdna_workers::while_parked).
+    // For comparing: with on false, the other threads of OpenMP are not put to sleep while the NPU works (see xdna_workers::while_parked).
     void set_park(bool on) { park = on; }
 
-    // For comparing: with on false, the commands of the chained overlay write every buffer descriptor right before it is
-    // queued, not before the wait for the phase before (see xdna_chain_plan). Before the first command.
+    // For comparing: with on false, the commands of the chained overlay write every buffer descriptor right before it is queued, not before the wait for the phase before (see xdna_chain_plan).
+    // Before the first command.
     void set_early_descriptors(bool on) { early = on; }
 
-    // For comparing: with on false, a command of the chained overlay flushes the cache with the SYNC_BO of the driver,
-    // what the host wrote before it and the whole Y it reads after it, not with xdna_flush_cache on the lines the host
-    // wrote and those it reads (see run_chain).
+    // For comparing: with on false, a command of the chained overlay flushes the cache with the SYNC_BO of the driver, what the host wrote before it and the whole Y it reads after it, not with xdna_flush_cache on the lines the host wrote and those it reads (see run_chain).
     void set_user_flush(bool on) { user_flush = on; }
 
-    // For comparing: with on false, a phase of the chained overlay queues the drains of its Y before the transfers that
-    // feed its cores, as before (see xdna_chain_plan). Before the first command.
+    // For comparing: with on false, a phase of the chained overlay queues the drains of its Y before the transfers that feed its cores, as before (see xdna_chain_plan).
+    // Before the first command.
     void set_fills_first(bool on) { fills_first = on; }
 
-    // A buffer of the driver of at least bytes (whole pages) that the host and the NPU share, for data that lives as
-    // long as its user wants: the recurrent states of a model. It leaves the cache of the processor before it is given
-    // (see ensure). It is freed with free_shared, before the runner is closed.
+    // A buffer of the driver of at least bytes (whole pages) that the host and the NPU share, for data that lives as long as its user wants: the recurrent states of a model.
+    // It leaves the cache of the processor before it is given (see ensure).
+    // It is freed with free_shared, before the runner is closed.
     bool create_shared(uint64_t bytes, xdna_buffer & buffer, std::string & error);
     void free_shared(xdna_buffer & buffer);
 
-    // how many times a command ran on the other overlay than the command before it since the NPU was
-    // opened: every change makes the firmware load the overlay again, some 2.5 ms
+    // how many times a command ran on the other overlay than the command before it since the NPU was opened: every change makes the firmware load the overlay again, some 2.5 ms
     uint64_t get_overlay_switches() const { return switches; }
 
     // The buffer of C as the NPU left it in the last multiplication, in the order the array writes it, and its size.
@@ -192,8 +179,7 @@ class xdna_runner {
 
     uint64_t dev_addr_c() const { return buffer_c[0].dev_addr; }
 
-    // Converts a matrix of weights, outputs rows of inputs floats (one row for every output), and keeps it in a
-    // buffer of the NPU (or reuses loaded.buffer when reuse_buffer is true).
+    // Converts a matrix of weights, outputs rows of inputs floats (one row for every output), and keeps it in a buffer of the NPU (or reuses loaded.buffer when reuse_buffer is true).
     bool load_weights(const float *  weights,
                       uint32_t       outputs,
                       uint32_t       inputs,
@@ -217,8 +203,7 @@ class xdna_runner {
                                  bool                             reuse_buffer = false);
     void free_weights(xdna_weights & loaded);
 
-    // c[m][n] = sum over k of a[m][k] * weights[n][k]: a is m rows of as many floats as the weights have
-    // inputs, and c gets m rows of as many floats as they have outputs.
+    // c[m][n] = sum over k of a[m][k] * weights[n][k]: a is m rows of as many floats as the weights have inputs, and c gets m rows of as many floats as they have outputs.
     //
     // A command that does not end is not sent again, and neither is any other: the NPU may be unusable after it.
     bool multiply(const float *        a,
@@ -229,8 +214,7 @@ class xdna_runner {
                   xdna_gemm_times &    times,
                   std::string &        error);
 
-    // The same, with the outputs into in_targets targets (see xdna_gemm_target), counted from the first output of the
-    // weights.
+    // The same, with the outputs into in_targets targets (see xdna_gemm_target), counted from the first output of the weights.
     bool multiply(const float *            a,
                   uint32_t                 m,
                   const xdna_weights &     weights,
@@ -240,12 +224,9 @@ class xdna_runner {
                   xdna_gemm_times &        times,
                   std::string &            error);
 
-    // The same in two steps, so that rows multiplied by several pieces of weights are converted once. pack_rows
-    // converts m rows of k floats, stride floats apart (a range of the columns of a wider matrix when stride is
-    // larger than k), into the buffer of A slot_a (XDNA_RUNNER_SLOTS_A); multiply_packed multiplies the rows of a slot by
-    // weights, of k inputs, into the targets, adding to what they hold with add (the pieces of a matrix along its
-    // inputs after the first). Both add their times to times. With norm, the rows are normalised as they are
-    // converted (see xdna_row_norm: its scales for the m rows, its weights for the k columns).
+    // The same in two steps, so that rows multiplied by several pieces of weights are converted once. pack_rows converts m rows of k floats, stride floats apart (a range of the columns of a wider matrix when stride is larger than k), into the buffer of A slot_a (XDNA_RUNNER_SLOTS_A); multiply_packed multiplies the rows of a slot by weights, of k inputs, into the targets, adding to what they hold with add (the pieces of a matrix along its inputs after the first).
+    // Both add their times to times.
+    // With norm, the rows are normalised as they are converted (see xdna_row_norm: its scales for the m rows, its weights for the k columns).
     bool pack_rows(const float *         a,
                    uint32_t              m,
                    uint32_t              k,
@@ -255,8 +236,7 @@ class xdna_runner {
                    std::string &         error,
                    uint32_t              slot_a = 0,
                    const xdna_row_norm * norm   = nullptr);
-    // slot_c says which of the buffers of C the NPU writes (XDNA_RUNNER_SLOTS_C); with unpack false, C stays there for
-    // unpack_swiglu and the targets are not written.
+    // slot_c says which of the buffers of C the NPU writes (XDNA_RUNNER_SLOTS_C); with unpack false, C stays there for unpack_swiglu and the targets are not written.
     bool multiply_packed(const xdna_weights &     weights,
                          const xdna_gemm_target * targets,
                          uint32_t                 in_targets,
@@ -267,11 +247,8 @@ class xdna_runner {
                          bool                     unpack = true,
                          uint32_t                 slot_a = 0);
 
-    // The same without waiting, so that the host converts and reads while the NPU works: submit_packed sends the
-    // multiplication of the rows of the slot slot_a by weights, which writes the buffer of C slot_c, and returns at
-    // once; finish_packed waits for it and reads its C into the targets (adding with add), or keeps it in its slot for
-    // unpack_swiglu with unpack false. One at a time per buffer of C, finished in the order they were sent (the driver
-    // keeps 4 per context); the slots of A and C of one cannot be used for anything else until it is finished.
+    // The same without waiting, so that the host converts and reads while the NPU works: submit_packed sends the multiplication of the rows of the slot slot_a by weights, which writes the buffer of C slot_c, and returns at once; finish_packed waits for it and reads its C into the targets (adding with add), or keeps it in its slot for unpack_swiglu with unpack false.
+    // One at a time per buffer of C, finished in the order they were sent (the driver keeps 4 per context); the slots of A and C of one cannot be used for anything else until it is finished.
     struct xdna_pending {
         bool            valid   = false;
         uint64_t        seq     = 0;
@@ -293,9 +270,7 @@ class xdna_runner {
                             xdna_gemm_times &        times,
                             std::string &            error,
                             bool                     unpack = true);
-    // Reads the C left in the slots gate and up by two multiplications of the same shape (the gate and the up of a
-    // feed-forward layer) and writes silu(gate) * up into target, as the SwiGLU of ggml (see xdna_gemm_unpack_swiglu,
-    // with row_first and row_length for a part of the rows of the SwiGLU).
+    // Reads the C left in the slots gate and up by two multiplications of the same shape (the gate and the up of a feed-forward layer) and writes silu(gate) * up into target, as the SwiGLU of ggml (see xdna_gemm_unpack_swiglu, with row_first and row_length for a part of the rows of the SwiGLU).
     bool      unpack_swiglu(uint32_t                 gate,
                             uint32_t                 up,
                             const xdna_gemm_target & target,
@@ -303,19 +278,13 @@ class xdna_runner {
                             std::string &            error,
                             uint64_t                 row_first  = 0,
                             uint64_t                 row_length = 0);
-    // the rows of a multiplication converted ahead into the buffer of A slot_a: prepare_rows_a makes it
-    // ready for m rows of k inputs (nothing in it is usable then), unpack_swiglu_rows writes its parts, and ready_rows_a
-    // makes it usable by submit_packed (out of the cache of the processor)
+    // the rows of a multiplication converted ahead into the buffer of A slot_a: prepare_rows_a makes it ready for m rows of k inputs (nothing in it is usable then), unpack_swiglu_rows writes its parts, and ready_rows_a makes it usable by submit_packed (out of the cache of the processor)
     bool      prepare_rows_a(uint32_t slot_a, uint32_t m, uint32_t k, std::string & error);
     bool      ready_rows_a(uint32_t slot_a, xdna_gemm_times & times, std::string & error);
-    // when the worker tasks already flushed every written tile of a prepared slot of A, flushes only the trailing page
-    // and marks the slot usable
+    // when the worker tasks already flushed every written tile of a prepared slot of A, flushes only the trailing page and marks the slot usable
     bool      mark_flushed_rows_a(uint32_t slot_a, xdna_gemm_times & times, std::string & error);
     uint8_t * prepared_buffer_a(uint32_t slot_a, uint32_t & padded_m);
-    // unpack_swiglu with the SwiGLU converted straight into the rows of the multiplication that reads it
-    // (xdna_gemm_pack_swiglu) instead of written as floats: its pieces along the inputs, piece i from column firsts[i] of
-    // the SwiGLU into the buffer of A slots_a[i], made ready by prepare_rows_a; swiglu_rows_fit says whether a C of
-    // outputs columns from row_first can go so into pieces of counts inputs
+    // unpack_swiglu with the SwiGLU converted straight into the rows of the multiplication that reads it (xdna_gemm_pack_swiglu) instead of written as floats: its pieces along the inputs, piece i from column firsts[i] of the SwiGLU into the buffer of A slots_a[i], made ready by prepare_rows_a; swiglu_rows_fit says whether a C of outputs columns from row_first can go so into pieces of counts inputs
     bool      unpack_swiglu_rows(uint32_t          gate,
                                  uint32_t          up,
                                  const uint32_t *  slots_a,
@@ -332,9 +301,7 @@ class xdna_runner {
                               const uint64_t * firsts,
                               const uint32_t * counts,
                               uint32_t         pieces) const;
-    // the gated norm of Qwen3.5 converted ahead into the buffer of A slot_a as the rows of the
-    // multiplication that reads it (xdna_gemm_pack_gated_norm): m rows of the columns first to first + k, from the
-    // outputs o of the recurrence, z (z), the weights w of head values and eps; made usable by submit_packed
+    // the gated norm of Qwen3.5 converted ahead into the buffer of A slot_a as the rows of the multiplication that reads it (xdna_gemm_pack_gated_norm): m rows of the columns first to first + k, from the outputs o of the recurrence, z (z), the weights w of head values and eps; made usable by submit_packed
     bool      pack_gated_norm_rows(uint32_t          slot_a,
                                    uint32_t          m,
                                    uint32_t          k,
@@ -351,13 +318,7 @@ class xdna_runner {
                                    std::string &     error,
                                    bool              sigmoid = false);
 
-    // the attention of a batch on the overlay of the prompts (see xdna_attn_rows in xdna-gemm.h).
-    // pack_attn_q converts the rows of Q of a group, dim values each, into the buffer of A slot_a and makes it usable by
-    // submit_packed. load_attn_b converts halves into the weights weights, outputs by inputs, the first valid_inputs
-    // of them from data (see xdna_gemm_pack_b_halves), keeping their buffer when it is large enough: no command that reads
-    // them can be in flight. pack_attn_p converts P from the scores kept in the buffer of C slot_s (finish_packed with
-    // unpack false) into the buffers of A slots_a, made ready by prepare_rows_a for the rows of the scores and the keys of
-    // every piece (from firsts[i]), writes the sums of the rows of P into sums and makes those buffers usable.
+    // the attention of a batch on the overlay of the prompts (see xdna_attn_rows in xdna-gemm.h). pack_attn_q converts the rows of Q of a group, dim values each, into the buffer of A slot_a and makes it usable by submit_packed. load_attn_b converts halves into the weights weights, outputs by inputs, the first valid_inputs of them from data (see xdna_gemm_pack_b_halves), keeping their buffer when it is large enough: no command that reads them can be in flight. pack_attn_p converts P from the scores kept in the buffer of C slot_s (finish_packed with unpack false) into the buffers of A slots_a, made ready by prepare_rows_a for the rows of the scores and the keys of every piece (from firsts[i]), writes the sums of the rows of P into sums and makes those buffers usable.
     bool pack_attn_q(uint32_t               slot_a,
                      const xdna_attn_rows & rows,
                      uint32_t               dim,
@@ -385,17 +346,15 @@ class xdna_runner {
                      xdna_gemm_times &        times,
                      std::string &            error);
 
-    // The same for the overlay for generating tokens: the weights in its own layout, and 1 to 8 rows of X, stride
-    // floats apart, rounded to the nearest. Its instruction streams are kept by size, since generating repeats them.
+    // The same for the overlay for generating tokens: the weights in its own layout, and 1 to 8 rows of X, stride floats apart, rounded to the nearest.
+    // Its instruction streams are kept by size, since generating repeats them.
     bool load_gemv_weights(const float *       weights,
                            uint32_t            outputs,
                            uint32_t            inputs,
                            xdna_gemv_weights & loaded,
                            std::string &       error);
-    // The same for the members members, one after another, with inputs columns each (a multiple of 256 when a
-    // member is in a format of ggml, whose blocks the cores decode themselves): converted one segment and stream at a
-    // time, so that only the rows of one stream are read at once (the output matrix of Qwen3.5 4B would be 2.5 GB of
-    // floats whole). False when there are more segments than the overlay takes.
+    // The same for the members members, one after another, with inputs columns each (a multiple of 256 when a member is in a format of ggml, whose blocks the cores decode themselves): converted one segment and stream at a time, so that only the rows of one stream are read at once (the output matrix of Qwen3.5 4B would be 2.5 GB of floats whole).
+    // False when there are more segments than the overlay takes.
     bool load_gemv_matrix(const std::vector<xdna_gemv_member> & members,
                           uint32_t                              inputs,
                           xdna_gemv_weights &                   loaded,
@@ -410,19 +369,17 @@ class xdna_runner {
                        xdna_gemm_times &         times,
                        std::string &             error);
 
-    // The same for the chained overlay. With apart every member is a segment of its own (4 at most), as a SwiGLU
-    // needs its gate and its up; without it, consecutive members of one format are one segment.
+    // The same for the chained overlay.
+    // With apart every member is a segment of its own (4 at most), as a SwiGLU needs its gate and its up; without it, consecutive members of one format are one segment.
     bool load_chain_matrix(const std::vector<xdna_gemv_member> & members,
                            uint32_t                              inputs,
                            bool                                  apart,
                            xdna_chain_weights &                  loaded,
                            std::string &                         error);
     void free_chain_weights(xdna_chain_weights & loaded);
-    // version 9: the fixed objects of a phase of a whole layer of linear attention, from the weights of its convolution
-    // ([8192][4] floats) and of its gated norm (128 floats), as the matrix of the phase
+    // version 9: the fixed objects of a phase of a whole layer of linear attention, from the weights of its convolution ([8192][4] floats) and of its gated norm (128 floats), as the matrix of the phase
     bool load_chain_linear(const float * conv, const float * norm, xdna_chain_weights & loaded, std::string & error);
-    // 1 to 8 rows of X, stride floats apart, by a matrix: one command, of a phase for every two segments, with X in
-    // floats for one row (the cores round it) and in bfp16 rounded to the nearest by the host for more
+    // 1 to 8 rows of X, stride floats apart, by a matrix: one command, of a phase for every two segments, with X in floats for one row (the cores round it) and in bfp16 rounded to the nearest by the host for more
     bool chain_multiply_rows(const float *              x,
                              uint32_t                   rows,
                              size_t                     stride,
@@ -431,11 +388,9 @@ class xdna_runner {
                              uint32_t                   in_targets,
                              xdna_gemm_times &          times,
                              std::string &              error);
-    // A command of in_phases phases (phases, with what the host gives each and takes from each in io) that run the
-    // matrices weights (matrices of them, buffers 1 to 4 of the command) and, version 8, the recurrence on the states
-    // of the buffers states (in_states of them, buffers of the driver after the matrices). Its instruction stream is kept
-    // by its key. The states are not flushed from the cache of the processor: the caller makes sure that no line of them
-    // is modified in it before the command, and that none is in it before the processor reads them after it.
+    // A command of in_phases phases (phases, with what the host gives each and takes from each in io) that run the matrices weights (matrices of them, buffers 1 to 4 of the command) and, version 8, the recurrence on the states of the buffers states (in_states of them, buffers of the driver after the matrices).
+    // Its instruction stream is kept by its key.
+    // The states are not flushed from the cache of the processor: the caller makes sure that no line of them is modified in it before the command, and that none is in it before the processor reads them after it.
     bool run_chain(const xdna_chain_phase *           phases,
                    const xdna_chain_io *              io,
                    uint32_t                           in_phases,
@@ -446,11 +401,9 @@ class xdna_runner {
                    const xdna_buffer * const *        states    = nullptr,
                    uint32_t                           in_states = 0);
 
-    // the recurrence of a gated delta net over a batch of tokens on the overlay of the prompts, when
-    // its manifest says "gdn 1" (see xdna-gdnp.h), which reads the states and writes the outputs and the final states.
-    // Its rounds go in up to set_gdn_parts commands (as many as divide them), all in flight at once: the host packs a
-    // part while the NPU works on the ones before, and reads a part while the NPU works on the ones after. Every
-    // command has the same instruction stream, kept by rounds and groups, and its part of the same three buffers.
+    // the recurrence of a gated delta net over a batch of tokens on the overlay of the prompts, when its manifest says "gdn 1" (see xdna-gdnp.h), which reads the states and writes the outputs and the final states.
+    // Its rounds go in up to set_gdn_parts commands (as many as divide them), all in flight at once: the host packs a part while the NPU works on the ones before, and reads a part while the NPU works on the ones after.
+    // Every command has the same instruction stream, kept by rounds and groups, and its part of the same three buffers.
     bool can_run_gdn() const { return dev_open && overlay.gdn == 1; }
 
     bool prepare_gdn_b(uint32_t          tokens,
@@ -466,11 +419,7 @@ class xdna_runner {
     // 1 to XDNA_RUNNER_SLOTS_C; 4 when it is never set
     void set_gdn_parts(uint32_t parts) { gdn_parts = parts; }
 
-    // the mixture-of-experts overlay (xdna-moe.h). load_moe_matrix packs all experts once in parallel;
-    // run_moe runs in_chunks chunks of 1 to 24 rows (either indexing shared_row_count shared rows via row_indices so each
-    // shared row is encoded once, or reading distinct row pointers row_ptrs), either reading Y into rows_out or keeping Y
-    // in slot 0 of its I/O buffers when rows_out is nullptr (writing kept_command); run_moe_from_kept encodes that kept Y
-    // directly into the X of weights in slot 1 and runs the follow-up expert projection (down_exps).
+    // the mixture-of-experts overlay (xdna-moe.h). load_moe_matrix packs all experts once in parallel; run_moe runs in_chunks chunks of 1 to 24 rows (either indexing shared_row_count shared rows via row_indices so each shared row is encoded once, or reading distinct row pointers row_ptrs), either reading Y into rows_out or keeping Y in slot 0 of its I/O buffers when rows_out is nullptr (writing kept_command); run_moe_from_kept encodes that kept Y directly into the X of weights in slot 1 and runs the follow-up expert projection (down_exps).
     bool load_moe_matrix(uint32_t                        experts,
                          uint32_t                        inputs,
                          const xdna_moe_segment_source * sources,
@@ -531,8 +480,7 @@ class xdna_runner {
     bool submit_and_wait(const std::vector<uint32_t> & handles, xdna_wait_result & waited, std::string & error);
     // submits the command in gemv_command on gemv_context and waits for it
     bool submit_gemv_and_wait(const std::vector<uint32_t> & handles, xdna_wait_result & waited, std::string & error);
-    // the checks, the instruction stream, the buffer of C and the command in in_command of a multiplication of the rows
-    // of the slot slot_a by weights into the buffer of C slot_c, with the buffers it uses in handles
+    // the checks, the instruction stream, the buffer of C and the command in in_command of a multiplication of the rows of the slot slot_a by weights into the buffer of C slot_c, with the buffers it uses in handles
     bool prepare(const xdna_weights &    weights,
                  uint32_t                slot_a,
                  uint32_t                slot_c,
@@ -583,8 +531,7 @@ class xdna_runner {
     xdna_packed_a packed_a[XDNA_RUNNER_SLOTS_A];
     xdna_packed_a prepared_a[XDNA_RUNNER_SLOTS_A];  // what prepare_rows_a made a buffer ready for
 
-    // the instruction streams of the overlay of the prompts, by padded M, K and N, each in a buffer of the heap, with
-    // its number of words and the bytes of its buffer of C
+    // the instruction streams of the overlay of the prompts, by padded M, K and N, each in a buffer of the heap, with its number of words and the bytes of its buffer of C
     struct xdna_gemm_cached {
         xdna_buffer buffer;
         uint32_t    words   = 0;
@@ -615,8 +562,7 @@ class xdna_runner {
     xdna_buffer                                                       pdi_gemv;
     xdna_buffer                                                       buffer_x;
     xdna_buffer                                                       buffer_y;
-    // its instruction streams, by rows, K and the format and outputs of every segment, each in a buffer of the heap,
-    // with its number of words
+    // its instruction streams, by rows, K and the format and outputs of every segment, each in a buffer of the heap, with its number of words
     std::map<std::vector<uint32_t>, std::pair<xdna_buffer, uint32_t>> gemv_plans;
 
     // or the chained overlay, in its place
@@ -627,8 +573,7 @@ class xdna_runner {
     // its instruction streams, by the key of their command (xdna_chain_key), as those of the other one
     std::map<std::vector<uint32_t>, std::pair<xdna_buffer, uint32_t>> chain_plans;
 
-    // the mixture-of-experts overlay: a context of its own sharing the device and heap, one reusable instruction buffer
-    // in the heap and two shared I/O buffers (so gate+up+SwiGLU in slot 0 can transcode directly into down_exps in slot 1)
+    // the mixture-of-experts overlay: a context of its own sharing the device and heap, one reusable instruction buffer in the heap and two shared I/O buffers (so gate+up+SwiGLU in slot 0 can transcode directly into down_exps in slot 1)
     xdna_moe_overlay                                                  moe_overlay;
     bool                                                              moe_ready     = false;
     uint32_t                                                          moe_unit_mask = 0;

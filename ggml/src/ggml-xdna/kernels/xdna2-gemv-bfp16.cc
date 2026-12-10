@@ -81,8 +81,7 @@ inline void xdna2_gemv_bfp16_stage_words(const uint32_t * __restrict from, uint3
     }
 }
 
-// Copies the groups of X of a tile into the stage, from group first of X on, in 32-bit words: a copy for every
-// number of rows, since with a loop over the words of a group several rows took about twice as long as one.
+// Copies the groups of X of a tile into the stage, from group first of X on, in 32-bit words: a copy for every number of rows, since with a loop over the words of a group several rows took about twice as long as one.
 inline void xdna2_gemv_bfp16_stage(const uint8_t * __restrict x,
                                    uint8_t * __restrict stage,
                                    unsigned rows,
@@ -161,8 +160,7 @@ template <typename T> inline aie::vector<T, 64> xdna2_gemv_bfp16_repeat8(const a
     return eight;
 }
 
-// 128 + q in bf16 for 64 integers q from 0 to 127, one per byte: every byte next to 0x43, the high byte of 128 in
-// bf16, gives bf16 0x4300 | q
+// 128 + q in bf16 for 64 integers q from 0 to 127, one per byte: every byte next to 0x43, the high byte of 128 in bf16, gives bf16 0x4300 | q
 inline aie::vector<bfloat16, 64> xdna2_gemv_bfp16_plus128(const aie::vector<uint8, 64> & q) {
     const aie::vector<uint8, 64> v43 = aie::broadcast<uint8, 64>(uint8(0x43));
     const auto [low, high]           = aie::interleave_zip(q, v43, 1);
@@ -266,8 +264,7 @@ void xdna2_gemv_bfp16_piece_k(const uint8_t * __restrict piece,
     const float * __restrict bases      = reinterpret_cast<const float *>(stage + XDNA_BASES);
     const uint8_t * __restrict values   = piece + XDNA_VALUES_K;
     const aie::vector<uint8, 64> v16    = aie::broadcast<uint8, 64>(uint8(16));
-    // One set of sums: decoding a group takes longer than a product needs before the next can use its sums, and the
-    // core has 5 registers for sets of 64 sums in floats
+    // One set of sums: decoding a group takes longer than a product needs before the next can use its sums, and the core has 5 registers for sets of 64 sums in floats
     xdna2_sums                   sum    = xdna2_gemv_bfp16_load_sums(sums, first);
     xdna2_groups                 stream_x(reinterpret_cast<bfp16ebs8 *>(stage));
     for (unsigned sub = 0; sub < 8; ++sub) {
@@ -285,8 +282,7 @@ void xdna2_gemv_bfp16_piece_k(const uint8_t * __restrict piece,
                                    sum);
             }
         } else {
-            // the fifth bits of the 4 groups of the sub-block, 8 bytes each: bit t of byte j is the one of lane 8j + t, so
-            // the two words of a group are a mask of its 64 lanes
+            // the fifth bits of the 4 groups of the sub-block, 8 bytes each: bit t of byte j is the one of lane 8j + t, so the two words of a group are a mask of its 64 lanes
             const uint32_t * __restrict fifth = reinterpret_cast<const uint32_t *>(in_fifth + sub * 32);
 #pragma clang loop unroll(full)
             for (unsigned group = 0; group < 4; ++group) {
@@ -303,10 +299,8 @@ void xdna2_gemv_bfp16_piece_k(const uint8_t * __restrict piece,
     aie::store_v(sums, sum.template to_vector<float>());
 }
 
-// The factors of the 16 sub-blocks of a piece of Q6_K, into stage: factor s is d * scale of the sub-block s, rounded
-// to bf16, in the 8 lanes of every output. The scale is a signed byte: with its low 7 bits as l, d * scale is
-// d * (128 + l) - 128 * d when it is positive and d * (128 + l) - 256 * d when it is negative, products of two bf16
-// that are exact in 32 bits.
+// The factors of the 16 sub-blocks of a piece of Q6_K, into stage: factor s is d * scale of the sub-block s, rounded to bf16, in the 8 lanes of every output.
+// The scale is a signed byte: with its low 7 bits as l, d * scale is d * (128 + l) - 128 * d when it is positive and d * (128 + l) - 256 * d when it is negative, products of two bf16 that are exact in 32 bits.
 void xdna2_gemv_bfp16_prepare_q6_k(const uint8_t * __restrict piece, uint8_t * __restrict stage) {
     const aie::vector<bfloat16, 64> v128     = aie::broadcast<bfloat16, 64>(bfloat16(128.0f));
     const aie::vector<bfloat16, 64> v256     = aie::broadcast<bfloat16, 64>(bfloat16(256.0f));
