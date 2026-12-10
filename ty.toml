@@ -12,6 +12,7 @@ exclude = [
 
 [[overrides]]
 include = [
+    "./ggml/src/ggml-xdna/overlays/designs/**",
     "./tools/server/tests/**",
     "./scripts/snapdragon/qdc/**",
     "./tools/mtmd/tests/**",

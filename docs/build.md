@@ -21,6 +21,7 @@ The following sections describe how to build with different backends and options
 * [MUSA](#musa)
 * [HIP](#hip)
 * [HRX](#hrx)
+* [AMD XDNA](#amd-xdna)
 * [Vulkan](#vulkan)
 * [CANN](#cann)
 * [ZenDNN](#zendnn)
@@ -472,6 +473,35 @@ This version of the backend targets TinyStories-15M (`stories15M-q4_0.gguf`, the
 * `SET_ROWS`, `CPY`, `DUP` and `CONT` (F32 to F32 or F16) and `FILL` (F32 and F16). llama.cpp runs these ops in place on the KV cache and the recurrent state in GPU memory. The CPU cannot run them there.
 
 All other ops and types run on the CPU.
+
+## AMD XDNA
+
+This provides NPU acceleration on Linux x86_64 systems with AMD Ryzen AI XDNA2 (AIE2P) processors via the mainline `amdxdna` kernel driver (`/dev/accel/accel*`).
+
+To compile the three AIE2P overlays (`xdna2-gemm-bfp16`, `xdna2-gemv-chain`, `xdna2-moe`) from source during the build, point `GGML_XDNA_MLIR_AIE_VENV` at a Python virtual environment with `mlir-aie` and `llvm-aie` (Peano) installed:
+
+```bash
+cmake -B build \
+    -DGGML_XDNA=ON \
+    -DGGML_XDNA_BUILD_OVERLAYS=ON \
+    -DGGML_XDNA_MLIR_AIE_VENV=/path/to/xdna-venv
+cmake --build build --config Release -j $(nproc)
+```
+
+To build only the host backend (for pre-built overlays via `GGML_XDNA_OVERLAY_DIR` or CPU emulation via `GGML_XDNA_EMULATE=1`):
+
+```bash
+cmake -B build -DGGML_XDNA=ON
+cmake --build build --config Release -j $(nproc)
+```
+
+XDNA devices are strictly opt-in and must be selected explicitly with `--device XDNA0` (otherwise `llama.cpp` automatically falls back to GPU or CPU):
+
+```bash
+./build/bin/llama-completion -m model.gguf --device XDNA0 -p "Hello" -n 128
+```
+
+For overlay setup, supported quantized formats, and `GGML_XDNA_*` environment variables, see [XDNA.md](backend/XDNA.md).
 
 ## Vulkan
 

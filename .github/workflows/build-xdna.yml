@@ -1,0 +1,132 @@
+name: CI (xdna)
+
+on:
+  workflow_dispatch: # allows manual triggering
+  push:
+    branches:
+      - master
+    paths: [
+      '.github/workflows/build-xdna.yml',
+      'ggml/include/ggml-xdna.h',
+      'ggml/src/ggml-xdna/**',
+      '**/CMakeLists.txt',
+      '**/.cmake'
+    ]
+
+  pull_request:
+    types: [opened, synchronize, reopened]
+    paths: [
+      '.github/workflows/build-xdna.yml',
+      'ggml/include/ggml-xdna.h',
+      'ggml/src/ggml-xdna/**'
+    ]
+
+cache-mode: none
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.head_ref && github.ref || github.run_id }}
+  cancel-in-progress: true
+
+env:
+  GGML_NLOOP: 3
+  GGML_N_THREADS: 1
+  LLAMA_ARG_LOG_COLORS: 1
+  LLAMA_ARG_LOG_PREFIX: 1
+  LLAMA_ARG_LOG_TIMESTAMPS: 1
+
+jobs:
+  format:
+    runs-on: ubuntu-26.04
+
+    steps:
+      - name: Clone
+        uses: actions/checkout@v6
+
+      - name: Install clang-format 22
+        run: |
+          wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key |
+            sudo tee /etc/apt/trusted.gpg.d/apt.llvm.org.asc > /dev/null
+          sudo add-apt-repository -y \
+            "deb http://apt.llvm.org/resolute/ llvm-toolchain-resolute-22 main"
+          sudo apt-get update
+          sudo apt-get install -y clang-format-22
+
+      - name: Check formatting
+        run: |
+          clang-format-22 --dry-run --Werror ggml/include/ggml-xdna.h
+          find ggml/src/ggml-xdna \
+            -type f \( -name '*.cpp' -o -name '*.hpp' -o -name '*.h' -o -name '*.cc' \) \
+            -print0 |
+            xargs -0 clang-format-22 --dry-run --Werror
+
+  ubuntu-x64-xdna:
+    runs-on: ubuntu-26.04
+
+    steps:
+      - name: Clone
+        id: checkout
+        uses: actions/checkout@v6
+
+      - name: ccache
+        uses: ggml-org/ccache-action@v1.2.24
+        with:
+          restore: false
+          save: false
+
+      - name: Build Dependencies
+        id: build_depends
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake pkg-config libdrm-dev libssl-dev
+
+      - name: ccache-buckets-restore
+        uses: ./.github/actions/ccache-buckets
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN_CI }}
+        with:
+          key: xdna-ubuntu-26.04
+          folder: llama.cpp
+          hf_bucket: ggml-org/cache
+
+      - name: Build (shared)
+        id: cmake_build
+        run: |
+          cmake -B build \
+            -DGGML_XDNA=ON \
+            -DGGML_NATIVE=OFF \
+            -DLLAMA_FATAL_WARNINGS=ON
+          cmake --build build --config Release \
+            --target test-backend-ops llama-completion llama-bench \
+            -j $(nproc)
+
+      - name: Build (dynamic backend)
+        id: cmake_build_dl
+        run: |
+          cmake -B build-dl \
+            -DGGML_XDNA=ON \
+            -DGGML_BACKEND_DL=ON \
+            -DGGML_NATIVE=OFF \
+            -DLLAMA_FATAL_WARNINGS=ON
+          cmake --build build-dl --config Release \
+            --target ggml-xdna test-backend-ops \
+            -j $(nproc)
+
+      - name: ccache-buckets-save
+        if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' }}
+        uses: ./.github/actions/ccache-buckets
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN_CACHE_OUTPUT }}
+        with:
+          key: xdna-ubuntu-26.04
+          folder: llama.cpp
+          evict-old-files: 1d
+          hf_bucket: ggml-org/cache
+          save: true
+
+      - name: Test (emulated XDNA0)
+        id: test_emulated
+        run: |
+          GGML_XDNA_EMULATE=1 ./build/bin/test-backend-ops test -b XDNA0
