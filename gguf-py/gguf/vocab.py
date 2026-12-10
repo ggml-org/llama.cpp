@@ -654,6 +654,15 @@ class LlamaHfVocab(Vocab):
         }
         self.special_ids = set(self.tokenizer.all_special_ids)
 
+        # Track non-special added tokens that live within the base vocabulary
+        self.user_defined_ids = {
+            tokidx
+            for tokidx, added_tok in self.tokenizer.added_tokens_decoder.items()
+            if tokidx < self.tokenizer.vocab_size
+            and not added_tok.special
+            and tokidx not in self.special_ids
+        }
+
         # Set vocabulary sizes
         self.vocab_size_base = self.tokenizer.vocab_size
         self.vocab_size      = self.vocab_size_base + len(self.added_tokens_list)
@@ -684,8 +693,12 @@ class LlamaHfVocab(Vocab):
         if re.fullmatch(br"<0x[0-9A-Fa-f]{2}>", token_text):
             return gguf.TokenType.BYTE
 
-        # Determine token type based on whether it's a special token
-        return gguf.TokenType.CONTROL if token_id in special_ids else gguf.TokenType.NORMAL
+        # Determine token type based on whether it's a special or user-defined added token
+        if token_id in special_ids:
+            return gguf.TokenType.CONTROL
+        if token_id in self.user_defined_ids:
+            return gguf.TokenType.USER_DEFINED
+        return gguf.TokenType.NORMAL
 
     def get_token_score(self, token_id: int) -> float:
         # Placeholder for actual logic to determine the token's score
