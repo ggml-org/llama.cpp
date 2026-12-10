@@ -174,6 +174,8 @@ CPU and GPU:
 - By default, `Q4_0`, `Q4_1`, `Q4_K` and `Q8_0` tensors keep their layout: weights, scales and zero points are extracted directly. `q4_sym128_all` and `q4_asym64_all` of `GGML_OPENVINO_REQUANT_KQUANT` requantize `Q4_K`; `q4_asym64_all` also requantizes `Q8_0`, `Q5_0` and `Q5_1` to `Q4_1_64`.
 - By default, `Q5_0` and `Q5_1` tensors become 8-bit values with the same scales per 32 weights (`Q5_1` also keeps its zero points).
 - `Q5_K` and `Q6_K` tensors are converted to `Q8_0_C`. `GGML_OPENVINO_REQUANT_KQUANT` selects a 4-bit layout instead, or `native`, which keeps 8-bit values with the scales per 32 (`Q5_K`) or 16 (`Q6_K`) weights. Values: [Advanced tuning](../../../../docs/backend/OPENVINO.md#advanced-tuning).
+- `Q3_K` tensors keep their values (in [-4, 3], stored as 4-bit) with one scale per 16 weights. `q4_sym128_all` gives `Q4_0_128` and `q4_asym64_all` gives `Q4_1_64`.
+- `IQ4_NL`, `IQ4_XS`, `IQ3_XXS` and `IQ3_S` tensors are converted to `Q4_1_64` (`Q8_0_C` when the row width is not a multiple of 64). `q4_sym128_all` gives `Q4_0_128`. `native` keeps the exact 8-bit values from the lookup tables, with one scale per 32 weights.
 - MoE expert tensors in `Q5_0`, `Q5_1` or `Q8_0`: `q4_sym128` and `q4_sym128_all` give `Q4_0_64`, and `q4_asym64` and `q4_asym64_all` give `Q4_1_64`.
 
 GPU:

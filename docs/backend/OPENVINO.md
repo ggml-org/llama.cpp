@@ -191,12 +191,17 @@ The backend runs GGUF files with these weight types:
 - `Q5_K`
 - `Q6_K`
 - `Q2_0`
+- `Q3_K`
+- `IQ4_NL`
+- `IQ4_XS`
+- `IQ3_XXS`
+- `IQ3_S`
 
 `Q4_K_M` files mix `Q4_K` tensors with `Q6_K` tensors, and sometimes `Q5_K` or `Q8_0` tensors (for example Qwen3.5).
 
 How each device stores quantized weights:
 
-- CPU and GPU: by default, `Q2_0`, `Q4_0`, `Q4_1`, `Q4_K` and `Q8_0` weights keep their GGUF layout. `Q5_0`, `Q5_1`, `Q5_K` and `Q6_K` weights become 8-bit. `GGML_OPENVINO_REQUANT_KQUANT` can select 4-bit layouts instead.
+- CPU and GPU: by default, `Q2_0`, `Q4_0`, `Q4_1`, `Q4_K` and `Q8_0` weights keep their GGUF layout. `Q3_K` weights keep their values, with one scale per 16 weights. `Q5_0`, `Q5_1`, `Q5_K` and `Q6_K` weights become 8-bit. `IQ4_NL`, `IQ4_XS`, `IQ3_XXS` and `IQ3_S` weights become 4-bit (`Q4_1_64`). `GGML_OPENVINO_REQUANT_KQUANT` can select other layouts.
 - NPU: `Q2_0` weights stay 2-bit and `Q8_0` weights stay 8-bit (`Q8_0_C`). The other quantized weights become 4-bit (`Q4_0_128`, or `Q4_0_C`). `GGML_OPENVINO_NPU_REQUANT_POLICY` changes this, see [Advanced tuning](#advanced-tuning).
 
 Exceptions (token embedding, output weight, GPU MoE experts, NPU host gather) and the layout names: [Weight layouts](../../ggml/src/ggml-openvino/dev_doc/README.md#weight-layouts).
@@ -380,7 +385,7 @@ The defaults fit most models. The variables below trade one property for another
 | `GGML_OPENVINO_ROPE_SINCOS` | all | Enum | `auto` | Where RoPE computes cos and sin: `host`, `device`, `device_f32` or `auto`. |
 | `GGML_OPENVINO_GDN_DECOMPOSE` | NPU | Boolean | auto | Translate `GATED_DELTA_NET` (Qwen3.5) into MatMul operations. Unset: on for the Lunar Lake NPU, off elsewhere. |
 | `GGML_OPENVINO_MANUAL_GQA_ATTN` | all | Boolean | auto | Build grouped-query attention from separate MatMul operations. Unset: on for GPU, off for CPU and NPU. |
-| `GGML_OPENVINO_REQUANT_KQUANT` | CPU, GPU | Enum | unset | Requantize `Q6_K` and `Q5_K` weights to a 4-bit layout instead of `Q8_0_C`. |
+| `GGML_OPENVINO_REQUANT_KQUANT` | CPU, GPU | Enum | unset | Select the layout of `Q6_K`, `Q5_K`, `Q3_K` and `IQ` weights. See the notes. |
 | `GGML_OPENVINO_EXACT_ZERO_POINT` | CPU, GPU | Boolean | `0` | Keep the exact zero point of asymmetric weights, not an integer one. Higher accuracy, lower speed. |
 | `GGML_OPENVINO_ZP_CORRECTION` | GPU | Boolean | `0` | Keep the integer zero point of asymmetric weights and add its rounding error back with a small extra MatMul. Higher accuracy, lower speed, and faster than `GGML_OPENVINO_EXACT_ZERO_POINT`. |
 
@@ -407,10 +412,10 @@ Notes:
   - `auto`: `host` on the NPU, `device` elsewhere.
 - `GGML_OPENVINO_REQUANT_KQUANT` values:
   - `q4_asym64`: `Q6_K` and `Q5_K` to `Q4_1_64` (4-bit, asymmetric, group size 64).
-  - `q4_asym64_all`: also `Q4_K`, `Q8_0`, `Q5_1` and `Q5_0`.
+  - `q4_asym64_all`: also `Q4_K`, `Q8_0`, `Q5_1`, `Q5_0` and `Q3_K`.
   - `q4_sym128`: `Q6_K` and `Q5_K` to `Q4_0_128` (4-bit, symmetric, group size 128).
-  - `q4_sym128_all`: also `Q4_K`.
-  - `native`: no requantization.
+  - `q4_sym128_all`: also `Q4_K`, `Q3_K`, `IQ4_NL`, `IQ4_XS`, `IQ3_XXS` and `IQ3_S`.
+  - `native`: no requantization. `IQ4_NL`, `IQ4_XS`, `IQ3_XXS` and `IQ3_S` weights stay exact as 8-bit values with one scale per 32 weights: more memory and slower decoding than the default `Q4_1_64`.
 - `q4_asym64_all` in detail (recommended for Qwen3.6-35B-A3B `Q4_K_M`):
   - It converts `Q4_K`, `Q5_K`, `Q6_K`, `Q8_0`, `Q5_1` and `Q5_0` weights to asymmetric INT4 with group size 64. This includes the dense `Q8_0` projections.
   - `token_embd.weight` and `output.weight` keep symmetric channel-wise INT8.

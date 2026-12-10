@@ -1284,8 +1284,8 @@ std::optional<ExtraQuantType> ggml_openvino_get_requant_type(const ggml_tensor *
         if (sym128_all) {
             return ExtraQuantType::Q4_0_128;
         }
-        // With the lookup-table graph, the CPU and GPU plugins unpack these weights to f32: much more memory, slow
-        // on CPU. Q4_1_64 stays compressed. Use GGML_OPENVINO_REQUANT_KQUANT=native to keep the lookup tables.
+        // Unpacked, these weights are exact but take 8 bits each (i8 + one scale per 32). Q4_1_64 keeps 4 bits:
+        // less memory and faster decoding, at a small accuracy cost. GGML_OPENVINO_REQUANT_KQUANT=native keeps i8.
         if (!is_opt("native")) {
             return tensor->ne[0] % 64 == 0 ? ExtraQuantType::Q4_1_64 : ExtraQuantType::Q8_0_C;
         }
