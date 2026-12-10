@@ -7193,7 +7193,7 @@ static ggml_status ggml_backend_sycl_graph_compute(ggml_backend_t backend, ggml_
         bool replay_graph = false;
         bool sycl_graph_update_required = false;
 
-        graph->stable_calls = properties_changed ? 0 : graph->stable_calls + 1;
+        graph->stable_calls = properties_changed ? 0 : std::min(graph->stable_calls, g_ggml_sycl_graph_warmup - 1) + 1;
         if (!graph->warmup_complete) {
             // Warmup: record only after GGML_SYCL_GRAPH_WARMUP calls in a row with no property change.
             if (!properties_changed && graph->stable_calls >= g_ggml_sycl_graph_warmup) {
