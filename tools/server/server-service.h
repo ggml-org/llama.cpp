@@ -6,6 +6,7 @@
 
 #include <filesystem>
 #include <functional>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
@@ -52,6 +53,11 @@ struct server_service_response {
     std::string body;
 };
 server_service_response server_service_request(const std::string & sock, const std::string & method, const std::string & path, const std::string & body = "");
+
+// a GET over the service socket that passes the body to on_data as it comes, until the service ends it;
+// throws when the socket is unreachable or the status is not 200
+void server_service_stream(const std::string & sock, const std::string & path, const std::map<std::string, std::string> & params,
+                           const std::function<void(const char *, size_t)> & on_data);
 
 // the socket listener of a router, see server_run_router()
 struct server_service {

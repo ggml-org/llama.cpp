@@ -15,6 +15,7 @@
 #include <condition_variable>
 #include <thread>
 #include <functional>
+#include <map>
 #include <memory>
 #include <optional>
 #include <set>
@@ -572,3 +573,6 @@ private:
         std::string content_type;
     };
 };
+
+// the variables of this process environment that a spawn request forwards, see server_models::spawn()
+std::map<std::string, std::string> server_models_spawn_env();
