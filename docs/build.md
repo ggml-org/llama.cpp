@@ -631,9 +631,9 @@ cmake --build build --config Release
 
 ## Kunlun
 
-This experimental backend runs on Kunlun XPU devices. It has been tested on P800 OAM cards on Linux.
+This experimental backend targets Kunlun P800 OAM cards on Linux.
 
-Use matching versions of XRE, XBLAS and XDNN from the Kunlun SDK. Set `KUNLUN_SDK_ROOT` to the SDK directory. The command below uses the SDK layout with XRE under `xre`, XBLAS and XDNN headers under `xhpc`, and `libxpu_blas.so` and `libxpuapi.so` in the SDK root.
+Set `KUNLUN_SDK_ROOT` to a matching Kunlun SDK with XRE under `xre`, XBLAS headers under `xhpc/xblas`, and `libxpu_blas.so` in the SDK root.
 
 ```sh
 export KUNLUN_SDK_ROOT=/path/to/kunlun-sdk
@@ -641,16 +641,9 @@ export LD_LIBRARY_PATH="$KUNLUN_SDK_ROOT:$KUNLUN_SDK_ROOT/xre/so:$KUNLUN_SDK_ROO
 cmake -B build -DGGML_KUNLUN=ON -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j
 build/bin/llama-cli --list-devices
-build/bin/llama-cli -m model-f16.gguf --device Kunlun0 -ngl 99 -fa off
 ```
 
-Use `-ngl` to select how many layers to offload. To split layers across two devices, use `--device Kunlun0,Kunlun1 --split-mode layer`.
-
-The backend uses XBLAS for F32 and F16 weight matrix multiplication with F32 activations. XDNN handles supported elementwise operations, RMS normalization, tensor copies and row updates. In a single-XPU setup, the CPU handles RoPE, softmax, embedding lookups and quantized weight matrix multiplication. See the [operator support table](ops.md) for coverage.
-
-Use standard attention and an F16 KV cache with device offloading. To use a quantized K cache, keep the cache on the CPU with `--no-kv-offload`.
-
-For operator checks on the first device, run `build/bin/test-backend-ops test -b Kunlun0`.
+The backend offloads `MUL_MAT` with F32 inputs and output to XBLAS. To test matrix multiplication, run `build/bin/test-backend-ops test -b Kunlun0 -o MUL_MAT`.
 
 ## CANN
 This provides NPU acceleration using the AI cores of your Ascend NPU. And [CANN](https://www.hiascend.com/en/software/cann) is a hierarchical APIs to help you to quickly build AI applications and service based on Ascend NPU.

@@ -27,10 +27,9 @@ struct ggml_kunlun_device_context {
 };
 
 struct ggml_backend_kunlun_context {
-    int                       device;
-    XPUStream                 stream = nullptr;
-    xblasContext *            xblas  = nullptr;
-    baidu::xpu::api::Context * xdnn   = nullptr;
+    int            device;
+    XPUStream      stream = nullptr;
+    xblasContext * xblas  = nullptr;
 
     explicit ggml_backend_kunlun_context(int device) : device(device) {}
 
@@ -39,7 +38,6 @@ struct ggml_backend_kunlun_context {
             return;
         }
         GGML_KUNLUN_CHECK(xpu_wait(stream));
-        ggml_kunlun_xdnn_free(xdnn);
         ggml_kunlun_xblas_free(xblas);
         GGML_KUNLUN_CHECK(xpu_stream_destroy(stream));
     }
@@ -152,13 +150,6 @@ static void ggml_backend_kunlun_free(ggml_backend_t backend) {
     delete backend;
 }
 
-static bool ggml_backend_kunlun_compute_node(ggml_backend_kunlun_context * ctx, const ggml_tensor * node) {
-    if (node->op == GGML_OP_MUL_MAT) {
-        return ggml_kunlun_supports_mul_mat(node) && ggml_kunlun_op_mul_mat(ctx->xblas, node);
-    }
-    return ggml_kunlun_xdnn_supports_op(node) && ggml_kunlun_xdnn_compute(ctx->xdnn, node);
-}
-
 static enum ggml_status ggml_backend_kunlun_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
     auto * ctx = static_cast<ggml_backend_kunlun_context *>(backend->context);
     if (!GGML_KUNLUN_CHECK(xpu_set_device(ctx->device))) {
@@ -171,7 +162,7 @@ static enum ggml_status ggml_backend_kunlun_graph_compute(ggml_backend_t backend
         if (ggml_is_empty(node) || ggml_op_is_empty(node->op) || (node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
             continue;
         }
-        if (!ggml_backend_kunlun_compute_node(ctx, node)) {
+        if (!ggml_kunlun_supports_mul_mat(node) || !ggml_kunlun_op_mul_mat(ctx->xblas, node)) {
             GGML_LOG_ERROR("%s: failed to run node %d (%s, %s)\n", __func__, i, ggml_op_desc(node), node->name);
             ok = false;
             break;
@@ -222,8 +213,7 @@ static ggml_backend_t ggml_backend_kunlun_device_init_backend(ggml_backend_dev_t
         return nullptr;
     }
     ctx->xblas = ggml_kunlun_xblas_init(ctx->stream);
-    ctx->xdnn  = ggml_kunlun_xdnn_init(ctx->stream);
-    if (ctx->xblas == nullptr || ctx->xdnn == nullptr) {
+    if (ctx->xblas == nullptr) {
         return nullptr;
     }
 
@@ -242,13 +232,7 @@ static ggml_backend_buffer_type_t ggml_backend_kunlun_device_get_buffer_type(ggm
 
 static bool ggml_backend_kunlun_device_supports_op(ggml_backend_dev_t dev, const ggml_tensor * op) {
     GGML_UNUSED(dev);
-    if (ggml_op_is_empty(op->op) || ggml_is_empty(op)) {
-        return true;
-    }
-    if (op->op == GGML_OP_MUL_MAT) {
-        return ggml_kunlun_supports_mul_mat(op);
-    }
-    return ggml_kunlun_xdnn_supports_op(op);
+    return ggml_op_is_empty(op->op) || ggml_kunlun_supports_mul_mat(op);
 }
 
 static bool ggml_backend_kunlun_device_supports_buft(ggml_backend_dev_t dev, ggml_backend_buffer_type_t buft) {
