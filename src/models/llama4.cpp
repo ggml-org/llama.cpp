@@ -123,6 +123,7 @@ llama_model_llama4::graph<iswa>::graph(const llm_graph_params & params) : llm_gr
     ggml_tensor * inp_pos = build_inp_pos();
 
     // temperature tuning
+    // without f_attn_temp_scale (e.g. sliding_window = 0) the scale is exactly 1.0, so skipping the multiply is equivalent
     ggml_tensor * inp_attn_scale = nullptr;
     bool has_nope_layer = false;
     for (int il = 0; il < n_layer; ++il) {
