@@ -1401,7 +1401,20 @@ void server_models::on_child_exit(const std::string & name, const std::shared_pt
 // service API: spawn
 //
 
-// the environment a spawn request may set: the variables of the arg table, except the ones the router owns
+// backend and device selection, for ex. CUDA_VISIBLE_DEVICES or GGML_VK_VISIBLE_DEVICES
+static const char * SPAWN_ENV_PREFIXES[] = {
+    "GGML_",
+    "CUDA_",
+    "HIP_",
+    "ROCR_",
+    "HSA_",
+    "MUSA_",
+    "SYCL_",
+    "ONEAPI_",
+    "ZE_",
+};
+
+// the environment a spawn request may set: the variables of the arg table and the backend ones, except the ones the router owns
 static bool is_spawn_env_allowed(const common_preset_context & ctx, const std::string & key) {
     for (const char * reserved : ROUTER_RESERVED_ARGS) {
         if (key == reserved) {
@@ -1410,6 +1423,11 @@ static bool is_spawn_env_allowed(const common_preset_context & ctx, const std::s
     }
     if (key == "LLAMA_CACHE") {
         return true;
+    }
+    for (const char * prefix : SPAWN_ENV_PREFIXES) {
+        if (string_starts_with(key, prefix)) {
+            return true;
+        }
     }
     for (const auto & opt : ctx.ctx_params.options) {
         if (opt.env != nullptr && key == opt.env) {
