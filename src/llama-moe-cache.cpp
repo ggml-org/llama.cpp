@@ -25,13 +25,9 @@
 #include <unordered_set>
 #include <vector>
 
-#if defined(__APPLE__)
-#include <TargetConditionals.h>
-#endif
-
 #if defined(__linux__)
 #include <unistd.h>
-#elif defined(__APPLE__) && TARGET_OS_IOS
+#elif defined(__APPLE__)
 #include <fcntl.h>
 #include <mach/mach.h>
 #include <unistd.h>
@@ -436,7 +432,7 @@ static size_t llama_moe_cache_mem_available() {
         cg = pos == std::string::npos || pos == 0 ? "" : cg.substr(0, pos);
     }
     return avail;
-#elif defined(__APPLE__) && TARGET_OS_IOS
+#elif defined(__APPLE__)
     // free pages, plus the file pages and purgeable pages that can be reclaimed
     vm_statistics64_data_t vm;
     mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
@@ -526,10 +522,10 @@ struct moe_cache_reader {
     bool   stop    = false;
 
     moe_cache_reader(const llama_model & model, const std::vector<ggml_backend_t> & backends) {
-#if defined(__linux__) || defined(_WIN32) || (defined(__APPLE__) && TARGET_OS_IOS)
+#if defined(__linux__) || defined(_WIN32) || defined(__APPLE__)
         size_t align_max = 1;
         for (const auto & m : model.get_mappings()) {
-#if defined(__APPLE__) && TARGET_OS_IOS
+#if defined(__APPLE__)
             // no O_DIRECT: F_NOCACHE skips the page cache, the reads stay page aligned
             auto f = std::make_unique<llama_file>(m.path.c_str(), "rb", false);
             const size_t align  = (size_t) sysconf(_SC_PAGESIZE);
@@ -563,7 +559,7 @@ struct moe_cache_reader {
             ggml_backend_dev_t dev = ggml_backend_get_device(backend);
             ggml_backend_buffer_type_t buft = ggml_backend_dev_host_buffer_type(dev);
             size_t pad = 0;
-#if defined(__APPLE__) && TARGET_OS_IOS
+#if defined(__APPLE__)
             // unified memory: no pinned host buffer type, the device reads a CPU buffer directly
             if (buft == nullptr) {
                 buft = ggml_backend_dev_buffer_type(ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU));
@@ -635,7 +631,7 @@ struct moe_cache_reader {
 
     // a short read continues at an aligned offset
     static bool read_piece(const piece & p) {
-#if defined(__linux__) || defined(_WIN32) || (defined(__APPLE__) && TARGET_OS_IOS)
+#if defined(__linux__) || defined(_WIN32) || defined(__APPLE__)
         size_t done = 0;
         while (done < p.n_need) {
 #ifdef _WIN32
