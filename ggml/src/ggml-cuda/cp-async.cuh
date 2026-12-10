@@ -47,6 +47,42 @@ static __device__ __forceinline__ void cp_async_cg_16(const unsigned int dst, co
 #endif // CP_ASYNC_AVAILABLE
 }
 
+// 8 and 4 byte copies, ca == cache all levels, for sources that are not 16 byte aligned.
+static __device__ __forceinline__ void cp_async_ca_8(const unsigned int dst, const void * src) {
+#ifdef CP_ASYNC_AVAILABLE
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 8;"
+        : : "r"(dst), "l"(src));
+#else
+    GGML_UNUSED(dst);
+    GGML_UNUSED(src);
+    NO_DEVICE_CODE;
+#endif // CP_ASYNC_AVAILABLE
+}
+
+static __device__ __forceinline__ void cp_async_ca_4(const unsigned int dst, const void * src) {
+#ifdef CP_ASYNC_AVAILABLE
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 4;"
+        : : "r"(dst), "l"(src));
+#else
+    GGML_UNUSED(dst);
+    GGML_UNUSED(src);
+    NO_DEVICE_CODE;
+#endif // CP_ASYNC_AVAILABLE
+}
+
+// Prefetches [src, src + nbytes) into L2 with one bulk request, no-op below compute capability 9.0.
+static __device__ __forceinline__ void cp_async_bulk_prefetch_l2(const void * src, const uint32_t nbytes) {
+#if defined(CP_ASYNC_AVAILABLE) && __CUDA_ARCH__ >= GGML_CUDA_CC_HOPPER
+    const uint64_t begin = ((uint64_t) src) & ~(uint64_t) 15;
+    const uint64_t end   = ((uint64_t) src + nbytes + 15) & ~(uint64_t) 15;
+    asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;"
+        : : "l"(begin), "r"((uint32_t) (end - begin)) : "memory");
+#else
+    GGML_UNUSED(src);
+    GGML_UNUSED(nbytes);
+#endif // defined(CP_ASYNC_AVAILABLE) && __CUDA_ARCH__ >= GGML_CUDA_CC_HOPPER
+}
+
 // Makes each thread wait until its asynchronous data copies are done.
 // This does NOT provide any additional synchronization.
 // In particular, when copying data with multiple warps a call to __syncthreads will be needed.

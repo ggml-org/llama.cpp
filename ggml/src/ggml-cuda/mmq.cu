@@ -259,6 +259,7 @@ void ggml_cuda_mul_mat_q(
 
     int J_best        = 0;
     int nthreads_best = 0;
+    bool moe_pipe     = false; // sm_12x pipelined MoE kernel, see ggml_cuda_mmq_moe_pipe_launch
     {
         int64_t ncols_opt = ne11;
         if (ids) {
@@ -274,6 +275,20 @@ void ggml_cuda_mul_mat_q(
         }
 
         J_best = ggml_cuda_mmq_get_J_best(src0->type, ncols_opt, fallback, cc, smpbo, prec_src1, &nthreads_best);
+
+        // sm_12x MoE with few tokens per expert: the tokens per expert spread around their mean and the weight reads
+        // dominate, so the pipelined kernel with wider tiles of max(mean + 16, 1.5 x mean) columns is faster.
+        moe_pipe = ids && !fallback && prec_src1 == GGML_PREC_Q8 && J_best > 0 && ncols_opt >= GGML_CUDA_MMQ_KQ_PIPE_J_MIN &&
+            ncols_opt < ggml_cuda_mmq_kq_pipe_ncols_max(src0->type) && ggml_cuda_mmq_kq_pipe_config(src0->type, J_best, cc, smpbo);
+        if (moe_pipe) {
+            int J_pipe = GGML_PAD(std::min<int64_t>(128, std::max(ncols_opt + 16, 3*ncols_opt/2)), 8);
+            while (J_pipe > 8 && !ggml_cuda_mmq_kq_pipe_config(src0->type, J_pipe, cc, smpbo)) {
+                J_pipe -= 8;
+            }
+            if (ggml_cuda_mmq_kq_pipe_config(src0->type, J_pipe, cc, smpbo)) {
+                J_best = J_pipe;
+            }
+        }
     }
     GGML_ASSERT(J_best > 0);
 
@@ -352,7 +367,8 @@ void ggml_cuda_mul_mat_q(
         const int sis1 = nb12 / nb11;
 
         ggml_cuda_launch_mm_ids_helper((const int32_t *) ids->data, ids_src1.get(), ids_dst.get(), tile_spec.get(),
-            ne02, ne12, n_expert_used, ne11, J_best, si1, sis1, /*write_inverse =*/ dedup_bcast, dst_d, ne0, s1, s2, dst->type, stream);
+            ne02, ne12, n_expert_used, ne11, J_best, si1, sis1, /*write_inverse =*/ dedup_bcast, dst_d, ne0, s1, s2, dst->type, stream,
+            tile_spec_expert_major ? tile_spec.get() + ntj : nullptr);
         CUDA_CHECK(cudaGetLastError());
     }
 
@@ -404,7 +420,7 @@ void ggml_cuda_mul_mat_q(
         ne00, ne01, ne_get_rows, s01, ne_get_rows, s1,
         ne02,    1, s02, s12, s2,
         ne03, ne13, s03, s13, s3,
-        ntj, J_best, fusion_device};
+        ntj, J_best, fusion_device, tile_spec_expert_major ? tile_spec.get() + ntj : nullptr};
 
     ggml_cuda_mul_mat_q_switch_type(ctx, args, stream, prec_src1);
 }
