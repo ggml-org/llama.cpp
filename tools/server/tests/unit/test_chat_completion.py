@@ -648,3 +648,20 @@ def test_verbose_debug():
             assert "Book" in res.body["__verbose"]["prompt"]
         else:
             assert "__verbose" not in res.body
+
+
+def test_chat_completion_stream_role_with_multibyte_first_token():
+    """the role delta is sent when the first token is held back as an incomplete UTF-8 character"""
+    global server
+    server.start()
+    res = server.make_stream_request("POST", "/chat/completions", data={
+        "max_tokens": 10,
+        "messages": [
+            {"role": "user", "content": "Say hello"},
+        ],
+        "grammar": "root ::= \"\U0001F917\" [a-z ]*",
+        "stream": True,
+    })
+    deltas = [data["choices"][0]["delta"] for data in res if data["choices"]]
+    assert deltas[0].get("role") == "assistant"
+    assert sum("role" in delta for delta in deltas) == 1
