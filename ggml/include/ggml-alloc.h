@@ -73,12 +73,21 @@ GGML_API bool ggml_gallocr_alloc_graph(ggml_gallocr_t galloc, struct ggml_cgraph
 
 GGML_API size_t ggml_gallocr_get_buffer_size(ggml_gallocr_t galloc, int buffer_id);
 
-// allocate the graphs of galloc in the buffers of src, the buffer types must match
-// the buffers grow to fit the graphs of every allocator that shares them, and are freed with the last of these allocators
-// graphs of allocators that share buffers must not be computed at the same time
-GGML_API void ggml_gallocr_share_buffers(ggml_gallocr_t galloc, ggml_gallocr_t src);
+// a set of compute buffers, one per buffer type, that several allocators can allocate their graphs in
+// the buffers grow to fit the graphs of every allocator that uses them
+// graphs of allocators that use the same buffers must not be computed at the same time, the caller orders them
+typedef struct ggml_gallocr_buffers * ggml_gallocr_buffers_t;
 
-// false if there is no graph allocated by ggml_gallocr_alloc_graph, or if an allocator that shares the buffers
+GGML_API ggml_gallocr_buffers_t ggml_gallocr_buffers_new(ggml_backend_buffer_type_t * bufts, int n_bufs);
+GGML_API void                   ggml_gallocr_buffers_free(ggml_gallocr_buffers_t bufs); // the buffers are freed with the last allocator that uses them
+
+// allocate the graphs of galloc in bufs instead of its own buffers, the buffer types must match
+GGML_API void ggml_gallocr_set_buffers(ggml_gallocr_t galloc, ggml_gallocr_buffers_t bufs);
+
+// true if another allocator uses the buffers of galloc
+GGML_API bool ggml_gallocr_buffers_shared(ggml_gallocr_t galloc);
+
+// false if there is no graph allocated by ggml_gallocr_alloc_graph, or if an allocator that uses the same buffers
 // reallocated them (or reset them, when the reset frees tensor state) after it
 GGML_API bool ggml_gallocr_alloc_is_valid(ggml_gallocr_t galloc);
 

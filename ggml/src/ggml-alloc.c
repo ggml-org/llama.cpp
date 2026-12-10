@@ -489,18 +489,20 @@ struct node_alloc {
     struct tensor_alloc src[GGML_MAX_SRC];
 };
 
-// the compute buffers of one or more allocators, see ggml_gallocr_share_buffers
 struct ggml_gallocr_buffers {
-    int n_refs;
+    int n_refs;  // the owners of the set: its creator and the allocators that use it
+    int n_users; // the allocators that use it
+    ggml_backend_buffer_type_t * bufts; // [n_buffers]
     struct vbuffer ** buffers; // [n_buffers]
+    int n_buffers;
     uint64_t gen; // incremented when an allocator reallocates a buffer, or resets a buffer whose reset frees tensor state
 };
 
 struct ggml_gallocr {
     ggml_backend_buffer_type_t * bufts; // [n_buffers]
-    struct ggml_gallocr_buffers * shared;
-    struct vbuffer ** buffers; // [n_buffers], shared->buffers
-    uint64_t alloc_gen; // shared->gen at the last ggml_gallocr_alloc_graph, UINT64_MAX if none
+    struct ggml_gallocr_buffers * bufs;
+    struct vbuffer ** buffers; // [n_buffers], bufs->buffers
+    uint64_t alloc_gen; // bufs->gen at the last ggml_gallocr_alloc_graph, UINT64_MAX if none
     struct ggml_dyn_tallocr ** buf_tallocs; // [n_buffers]
     int n_buffers;
 
@@ -514,6 +516,46 @@ struct ggml_gallocr {
     int n_leafs;
 };
 
+ggml_gallocr_buffers_t ggml_gallocr_buffers_new(ggml_backend_buffer_type_t * bufts, int n_bufs) {
+    ggml_gallocr_buffers_t bufs = (ggml_gallocr_buffers_t)calloc(1, sizeof(struct ggml_gallocr_buffers));
+    GGML_ASSERT(bufs != NULL);
+
+    bufs->bufts = calloc(n_bufs, sizeof(ggml_backend_buffer_type_t));
+    GGML_ASSERT(bufs->bufts != NULL);
+    bufs->buffers = calloc(n_bufs, sizeof(struct vbuffer *));
+    GGML_ASSERT(bufs->buffers != NULL);
+
+    for (int i = 0; i < n_bufs; i++) {
+        bufs->bufts[i] = bufts[i];
+    }
+    bufs->n_buffers = n_bufs;
+    bufs->n_refs    = 1;
+
+    return bufs;
+}
+
+void ggml_gallocr_buffers_free(ggml_gallocr_buffers_t bufs) {
+    if (bufs == NULL || --bufs->n_refs > 0) {
+        return;
+    }
+    for (int i = 0; i < bufs->n_buffers; i++) {
+        // skip if already freed
+        bool freed = false;
+        for (int j = 0; j < i; j++) {
+            if (bufs->buffers[j] == bufs->buffers[i]) {
+                freed = true;
+                break;
+            }
+        }
+        if (!freed) {
+            ggml_vbuffer_free(bufs->buffers[i]);
+        }
+    }
+    free(bufs->bufts);
+    free(bufs->buffers);
+    free(bufs);
+}
+
 ggml_gallocr_t ggml_gallocr_new_n(ggml_backend_buffer_type_t * bufts, int n_bufs) {
     ggml_gallocr_t galloc = (ggml_gallocr_t)calloc(1, sizeof(struct ggml_gallocr));
     GGML_ASSERT(galloc != NULL);
@@ -521,12 +563,9 @@ ggml_gallocr_t ggml_gallocr_new_n(ggml_backend_buffer_type_t * bufts, int n_bufs
     galloc->bufts = calloc(n_bufs, sizeof(ggml_backend_buffer_type_t));
     GGML_ASSERT(galloc->bufts != NULL);
 
-    galloc->shared = calloc(1, sizeof(struct ggml_gallocr_buffers));
-    GGML_ASSERT(galloc->shared != NULL);
-    galloc->shared->n_refs = 1;
-    galloc->shared->buffers = calloc(n_bufs, sizeof(struct vbuffer *));
-    GGML_ASSERT(galloc->shared->buffers != NULL);
-    galloc->buffers = galloc->shared->buffers;
+    galloc->bufs = ggml_gallocr_buffers_new(bufts, n_bufs);
+    galloc->bufs->n_users = 1;
+    galloc->buffers = galloc->bufs->buffers;
     galloc->alloc_gen = UINT64_MAX;
 
     galloc->buf_tallocs = calloc(n_bufs, sizeof(struct ggml_dyn_tallocr *));
@@ -534,7 +573,6 @@ ggml_gallocr_t ggml_gallocr_new_n(ggml_backend_buffer_type_t * bufts, int n_bufs
 
     for (int i = 0; i < n_bufs; i++) {
         galloc->bufts[i] = bufts[i];
-        galloc->buffers[i] = NULL;
 
         // check if the same buffer type is used multiple times and reuse the same allocator
         for (int j = 0; j < i; j++) {
@@ -559,43 +597,23 @@ ggml_gallocr_t ggml_gallocr_new(ggml_backend_buffer_type_t buft) {
     return ggml_gallocr_new_n(&buft, 1);
 }
 
-static void ggml_gallocr_buffers_release(struct ggml_gallocr_buffers * shared, int n_buffers) {
-    if (--shared->n_refs > 0) {
-        return;
-    }
-    for (int i = 0; i < n_buffers; i++) {
-        // skip if already freed
-        bool freed = false;
-        for (int j = 0; j < i; j++) {
-            if (shared->buffers[j] == shared->buffers[i]) {
-                freed = true;
-                break;
-            }
-        }
-        if (!freed) {
-            ggml_vbuffer_free(shared->buffers[i]);
-        }
-    }
-    free(shared->buffers);
-    free(shared);
-}
-
-void ggml_gallocr_share_buffers(ggml_gallocr_t galloc, ggml_gallocr_t src) {
-    GGML_ASSERT(galloc != src);
-    GGML_ASSERT(galloc->n_buffers == src->n_buffers);
+void ggml_gallocr_set_buffers(ggml_gallocr_t galloc, ggml_gallocr_buffers_t bufs) {
+    GGML_ASSERT(galloc->n_buffers == bufs->n_buffers);
     for (int i = 0; i < galloc->n_buffers; i++) {
-        GGML_ASSERT(galloc->bufts[i] == src->bufts[i]);
+        GGML_ASSERT(galloc->bufts[i] == bufs->bufts[i]);
     }
 
-    if (galloc->shared == src->shared) {
+    if (galloc->bufs == bufs) {
         return;
     }
 
-    ggml_gallocr_buffers_release(galloc->shared, galloc->n_buffers);
+    galloc->bufs->n_users--;
+    ggml_gallocr_buffers_free(galloc->bufs);
 
-    galloc->shared = src->shared;
-    galloc->shared->n_refs++;
-    galloc->buffers = galloc->shared->buffers;
+    galloc->bufs = bufs;
+    galloc->bufs->n_refs++;
+    galloc->bufs->n_users++;
+    galloc->buffers = galloc->bufs->buffers;
 
     // the previous assignments refer to the old buffers, plan the next graph again
     galloc->n_nodes   = 0;
@@ -603,8 +621,12 @@ void ggml_gallocr_share_buffers(ggml_gallocr_t galloc, ggml_gallocr_t src) {
     galloc->alloc_gen = UINT64_MAX;
 }
 
+bool ggml_gallocr_buffers_shared(ggml_gallocr_t galloc) {
+    return galloc->bufs->n_users > 1;
+}
+
 bool ggml_gallocr_alloc_is_valid(ggml_gallocr_t galloc) {
-    return galloc->alloc_gen == galloc->shared->gen;
+    return galloc->alloc_gen == galloc->bufs->gen;
 }
 
 void ggml_gallocr_free(ggml_gallocr_t galloc) {
@@ -612,8 +634,9 @@ void ggml_gallocr_free(ggml_gallocr_t galloc) {
         return;
     }
 
-    if (galloc->shared != NULL) {
-        ggml_gallocr_buffers_release(galloc->shared, galloc->n_buffers);
+    if (galloc->bufs != NULL) {
+        galloc->bufs->n_users--;
+        ggml_gallocr_buffers_free(galloc->bufs);
     }
 
     for (int i = 0; i < galloc->n_buffers; i++) {
@@ -982,7 +1005,7 @@ static bool ggml_gallocr_reserve_n_impl(
                 realloc = true;
             }
         }
-        const bool shared = galloc->shared->n_refs > 1;
+        const bool shared = ggml_gallocr_buffers_shared(galloc);
         if (realloc && shared && no_alloc) {
             // only measuring, keep the buffer of the other allocators
             realloc = false;
@@ -1008,7 +1031,7 @@ static bool ggml_gallocr_reserve_n_impl(
             ggml_vbuffer_free(galloc->buffers[i]);
             galloc->buffers[i] = NULL;
             // the tensors allocated in the old buffer are no longer valid
-            galloc->shared->gen++;
+            galloc->bufs->gen++;
             if (!no_alloc) {
                 galloc->buffers[i] = ggml_vbuffer_alloc(galloc->bufts[i], galloc->buf_tallocs[i], shared ? prev_sizes : NULL, GGML_BACKEND_BUFFER_USAGE_COMPUTE);
                 if (galloc->buffers[i] == NULL) {
@@ -1144,13 +1167,13 @@ bool ggml_gallocr_alloc_graph(ggml_gallocr_t galloc, struct ggml_cgraph * graph)
     for (int i = 0; i < galloc->n_buffers; i++) {
         if (galloc->buffers[i] != NULL) {
             ggml_vbuffer_reset(galloc->buffers[i]);
-            if (galloc->shared->n_refs > 1 && ggml_vbuffer_has_reset(galloc->buffers[i])) {
+            if (ggml_gallocr_buffers_shared(galloc) && ggml_vbuffer_has_reset(galloc->buffers[i])) {
                 // the reset also freed the state of the tensors of the other allocators
-                galloc->shared->gen++;
+                galloc->bufs->gen++;
             }
         }
     }
-    galloc->alloc_gen = galloc->shared->gen;
+    galloc->alloc_gen = galloc->bufs->gen;
 
     // allocate the graph tensors from the previous assignments
     // leafs
