@@ -30,7 +30,12 @@ void llama_model_ernie5_5::load_arch_hparams(llama_model_loader & ml) {
     uint32_t n_embd_head_k_mla = 0;
     ml.get_key(LLM_KV_ATTENTION_KEY_LENGTH_MLA,   n_embd_head_k_mla);
     ml.get_key(LLM_KV_ATTENTION_VALUE_LENGTH_MLA, hparams.ernie_mla_v);
-    GGML_ASSERT(n_embd_head_k_mla > hparams.n_rot());
+    if (n_embd_head_k_mla <= hparams.n_rot()) {
+        throw std::runtime_error(format("ERNIE 5.5 MLA key length %u must exceed n_rot %u", n_embd_head_k_mla, hparams.n_rot()));
+    }
+    if (hparams.ernie_mla_v == 0) {
+        throw std::runtime_error("ERNIE 5.5 MLA value length is zero");
+    }
     hparams.ernie_mla_qk_nope = n_embd_head_k_mla - hparams.n_rot();
 
     ml.get_key_or_arr(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp_arr, hparams.n_layer_all);
@@ -39,6 +44,9 @@ void llama_model_ernie5_5::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_EXPERT_LATENT_LENGTH,        hparams.n_expert_latent);
     ml.get_key(LLM_KV_ACTIVATION_SITU_BETA,        hparams.situ_beta);
     ml.get_key(LLM_KV_ACTIVATION_SITU_LINEAR_BETA, hparams.situ_linear_beta);
+    if (hparams.situ_beta <= 0.0f) {
+        throw std::runtime_error(format("ERNIE 5.5 situ beta must be positive, got %f", hparams.situ_beta));
+    }
 
     ml.get_key(LLM_KV_ATTENTION_INDEXER_HEAD_COUNT, hparams.indexer_n_head);
     ml.get_key(LLM_KV_ATTENTION_INDEXER_KEY_LENGTH, hparams.indexer_head_size);
@@ -50,7 +58,9 @@ void llama_model_ernie5_5::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_HYPER_CONNECTION_COUNT,               hparams.dsv4_hc_mult);
     ml.get_key(LLM_KV_HYPER_CONNECTION_SINKHORN_ITERATIONS, hparams.dsv4_hc_sinkhorn_iters);
     ml.get_key(LLM_KV_HYPER_CONNECTION_EPSILON,             hparams.dsv4_hc_eps);
-    GGML_ASSERT(hparams.dsv4_hc_mult == 4 && "mHC with hc_mult != 4 is not supported");
+    if (hparams.dsv4_hc_mult != 4) {
+        throw std::runtime_error(format("ERNIE 5.5 mHC with hc_mult %u != 4 is not supported", hparams.dsv4_hc_mult));
+    }
 
     uint32_t n_compress_ratios = 0;
     ml.get_arr_n(LLM_KV_ATTENTION_COMPRESS_RATIOS, n_compress_ratios);
@@ -59,10 +69,28 @@ void llama_model_ernie5_5::load_arch_hparams(llama_model_loader & ml) {
     }
     ml.get_arr(LLM_KV_ATTENTION_COMPRESS_RATIOS, hparams.dsv4_compress_ratios);
 
+    uint32_t n_multimax = 0;
+    ml.get_arr_n(LLM_KV_LOGIT_MULTIMAX, n_multimax);
+    if (n_multimax != hparams.ernie_multimax.size()) {
+        throw std::runtime_error(format("ERNIE 5.5 logit_multimax has %u elements, expected %zu", n_multimax, hparams.ernie_multimax.size()));
+    }
     ml.get_arr(LLM_KV_LOGIT_MULTIMAX, hparams.ernie_multimax);
 
     // the MTP block reads these trunk layers' hidden states (absent in files without the feature-fused MTP)
-    ml.get_arr(LLM_KV_TARGET_LAYERS, target_layer_ids, false);
+    if (ml.get_arr(LLM_KV_TARGET_LAYERS, target_layer_ids, false)) {
+        const int32_t n_layer = (int32_t) hparams.n_layer();
+        if (target_layer_ids.empty()) {
+            throw std::runtime_error("ERNIE 5.5 target_layers is empty");
+        }
+        for (const int32_t id : target_layer_ids) {
+            if (id < 0 || id > n_layer) {
+                throw std::runtime_error(format("ERNIE 5.5 target layer id %d out of range [0, %d]", id, n_layer));
+            }
+        }
+        if ((uint64_t) target_layer_ids.size() * hparams.n_embd > (uint64_t) hparams.dsv4_hc_mult * hparams.n_embd) {
+            throw std::runtime_error("ERNIE 5.5 target_layers x n_embd exceeds the MTP hidden width");
+        }
+    }
 
     // the MTP hidden state is the 4-stream residual before the mHC head
     hparams.n_embd_out_impl = hparams.dsv4_hc_mult * hparams.n_embd;

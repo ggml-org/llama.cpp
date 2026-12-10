@@ -168,7 +168,11 @@ def main():
     n_expert_latent = trunk_md("expert_latent_length")
     situ_beta = trunk_md("activation.situ_beta")
     situ_linear_beta = trunk_md("activation.situ_linear_beta")
-    MULTIMAX = trunk_md("logit_multimax")
+    MULTIMAX_FIELD = trunk.fields["ernie5_5.logit_multimax"]
+    assert MULTIMAX_FIELD.types[0] == GGUFValueType.ARRAY and MULTIMAX_FIELD.types[-1] == GGUFValueType.FLOAT32, \
+        f"trunk logit_multimax is {MULTIMAX_FIELD.types}, expected a float32 array"
+    MULTIMAX = [float(x) for x in MULTIMAX_FIELD.contents()]
+    assert len(MULTIMAX) == 8, f"trunk logit_multimax has {len(MULTIMAX)} elements, expected 8"
     print(f"[trunk-md] expert_latent_length={n_expert_latent} situ_beta={situ_beta} "
           f"situ_linear_beta={situ_linear_beta} multimax_n={len(MULTIMAX)}", flush=True)
 
