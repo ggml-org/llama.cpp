@@ -776,6 +776,7 @@ ggml_backend_event_t rpc_dispatcher::event_new(ggml_backend_dev_t dev) {
 void rpc_dispatcher::event_free(ggml_backend_event_t event) {
     rpc_event * ev = (rpc_event *)event->context;
     delete ev;
+    delete event;
 }
 
 void rpc_dispatcher::event_synchronize(ggml_backend_event_t event) {

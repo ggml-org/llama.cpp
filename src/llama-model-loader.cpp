@@ -1758,8 +1758,22 @@ bool llama_model_loader::load_all_data(
     // Buffer size: balance between memory usage and I/O efficiency
     const size_t buffer_size = alignment != 1 ? LLAMA_DIRECT_IO_BUFFER_SIZE + 2 * alignment : 1 * 1024 * 1024;
 
-    std::vector<ggml_backend_buffer_t> host_buffers;
-    std::vector<ggml_backend_event_t> events;
+    struct upload_resources {
+        ggml_backend_ptr backend;
+        std::vector<ggml_backend_buffer_ptr> buffers;
+        std::vector<ggml_backend_event_ptr> events;
+
+        void finish() {
+            if (backend) {
+                ggml_backend_synchronize(backend.get());
+            }
+            events.clear();
+            buffers.clear();
+            backend.reset();
+        }
+
+        ~upload_resources() { finish(); }
+    } upload;
     std::vector<void *> host_ptrs;
     size_t buffer_idx = 0; // buffer to use for async loads
     ggml_backend_t upload_backend = [&](const char * func) -> ggml_backend_t {
@@ -1790,13 +1804,15 @@ bool llama_model_loader::load_all_data(
 
         ggml_backend_dev_props props;
         ggml_backend_dev_get_props(dev, &props);
-        if (!props.caps.async || !props.caps.host_buffer || !props.caps.events) {
+        // Use CPU staging for direct I/O on RPC Meta devices. Buffered reads can be faster with whole-tensor uploads.
+        const bool cpu_staging = ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_META && !props.caps.host_buffer && alignment != 1;
+        if (!props.caps.async || !props.caps.events || (!props.caps.host_buffer && !cpu_staging)) {
             LLAMA_LOG_DEBUG("%s: device %s does not support async, host buffers or events\n", func,
                 ggml_backend_dev_name(dev));
             return nullptr;
         }
 
-        auto * host_buft = ggml_backend_dev_host_buffer_type(dev);
+        auto * host_buft = cpu_staging ? ggml_backend_cpu_buffer_type() : ggml_backend_dev_host_buffer_type(dev);
         if (!host_buft) {
             LLAMA_LOG_DEBUG("%s: no host buffer type found for device %s\n", func,
                 ggml_backend_dev_name(dev));
@@ -1805,7 +1821,7 @@ bool llama_model_loader::load_all_data(
 
         // If the backend is supported, create pinned memory buffers and events for synchronisation.
         for (size_t idx = 0; idx < n_buffers; ++idx) {
-            auto * buf = ggml_backend_buft_alloc_buffer(host_buft, buffer_size);
+            auto * buf = ggml_backend_buft_alloc_buffer(host_buft, buffer_size + alignment - 1);
 
             if (!buf) {
                 LLAMA_LOG_DEBUG("%s: failed to allocate host buffer for async uploads for device %s\n", func,
@@ -1813,7 +1829,7 @@ bool llama_model_loader::load_all_data(
                 return nullptr;
             }
 
-            host_buffers.emplace_back(buf);
+            upload.buffers.emplace_back(buf);
             host_ptrs.emplace_back(ggml_backend_buffer_get_base(buf));
 
             auto * event = ggml_backend_event_new(dev);
@@ -1823,10 +1839,10 @@ bool llama_model_loader::load_all_data(
                 return nullptr;
             }
 
-            events.emplace_back(event);
+            upload.events.emplace_back(event);
         }
 
-        ggml_backend_t backend = ggml_backend_dev_init(dev, nullptr);
+        ggml_backend_t backend = ggml_backend_dev_init(dev, cpu_staging ? "upload" : nullptr);
         if (!backend) {
             LLAMA_LOG_DEBUG("%s: failed to initialize backend for device %s for async uploads\n", func,
                 ggml_backend_dev_name(dev));
@@ -1835,12 +1851,15 @@ bool llama_model_loader::load_all_data(
 
         return backend;
     }(__func__);
+    upload.backend.reset(upload_backend);
 
     if (upload_backend) {
         LLAMA_LOG_DEBUG("%s: using async uploads for device %s, buffer type %s, backend %s\n", __func__,
             ggml_backend_dev_name(ggml_backend_get_device(upload_backend)),
             ggml_backend_buft_name(ggml_backend_buffer_get_type(bufs[0])),
             ggml_backend_name(upload_backend));
+    } else {
+        upload.finish();
     }
 
     std::vector<ggml_tensor *> tensors;
@@ -1951,7 +1970,7 @@ bool llama_model_loader::load_all_data(
                         uintptr_t ptr_dest_aligned = (reinterpret_cast<uintptr_t>(host_ptrs[buffer_idx]) + alignment - 1) & ~(alignment - 1);
 
                         // Wait for previous upload to complete before reusing buffer
-                        ggml_backend_event_synchronize(events[buffer_idx]);
+                        ggml_backend_event_synchronize(upload.events[buffer_idx].get());
 
                         // Read aligned chunk from file
                         file->read_raw_unsafe(reinterpret_cast<void *>(ptr_dest_aligned), read_size);
@@ -1974,7 +1993,7 @@ bool llama_model_loader::load_all_data(
                         // Async upload actual data to GPU
                         ggml_backend_tensor_set_async(upload_backend, cur,
                                                       reinterpret_cast<void *>(ptr_data), data_read, data_to_copy);
-                        ggml_backend_event_record(events[buffer_idx], upload_backend);
+                        ggml_backend_event_record(upload.events[buffer_idx].get(), upload_backend);
 
                         data_read += data_to_copy;
                         bytes_read += read_size;
@@ -2016,15 +2035,7 @@ bool llama_model_loader::load_all_data(
         size_done += n_size;
     }
 
-    // free temporary resources used for async uploads
-    for (auto * event : events) {
-        ggml_backend_event_synchronize(event);
-        ggml_backend_event_free(event);
-    }
-    for (auto * buf : host_buffers) {
-        ggml_backend_buffer_free(buf);
-    }
-    ggml_backend_free(upload_backend);
+    upload.finish();
 
     // check validation results
     bool validation_failed = false;
