@@ -31,7 +31,7 @@
 #else
 #define A_TYPE float
 #endif
-#define A_TYPE_PACKED64 vec2
+#define A_TYPEV4 vec4
 #endif
 
 #if defined(DATA_A_F16)
@@ -45,7 +45,7 @@
 #else
 #define A_TYPE float16_t
 #endif
-#define A_TYPE_PACKED32 f16vec2
+#define A_TYPEV4 f16vec4
 #endif
 
 #if defined(DATA_A_BF16)
@@ -59,7 +59,7 @@
 #else
 #define A_TYPE uint16_t
 #endif
-#define A_TYPE_PACKED32 uint32_t
+#define A_TYPEV4 u16vec4
 #endif
 
 #if defined(DATA_A_F8_E4M3)
@@ -1031,38 +1031,6 @@ float bf16_to_fp32(uint32_t u)
     return uintBitsToFloat(u << 16);
 }
 
-// OCP E4M3: 1 sign, 4 exponent (bias 7), 3 mantissa. No infinities; S.1111.111 is NaN.
-float e4m3_to_fp32(uint x) {
-    const uint e = (x >> 3) & 0xFu;
-    const uint m = x & 0x7u;
-    const uint normal = ((e + 120u) << 23) | (m << 20);
-    const uint subnormal = floatBitsToUint(float(m) * (1.0 / 512.0));
-    const uint magnitude = e == 0u ? subnormal : normal;
-    const uint bits = (x & 0x7Fu) == 0x7Fu ? 0x7FC00000u : magnitude;
-    return uintBitsToFloat(bits | ((x & 0x80u) << 24));
-}
-
-#if defined(DATA_A_F8_E4M3)
-#ifdef USE_NATIVE_FP8
-float e4m3_to_fp32(uint8_t x) {
-    return float(uintBitsToFloate4m3EXT(x));
-}
-
-vec4 e4m3_to_fp32(u8vec4 x) {
-    return vec4(uintBitsToFloate4m3EXT(x));
-}
-#else
-float e4m3_to_fp32(uint8_t x) {
-    return e4m3_to_fp32(uint(x));
-}
-
-vec4 e4m3_to_fp32(u8vec4 x) {
-    return vec4(e4m3_to_fp32(uint(x.x)), e4m3_to_fp32(uint(x.y)),
-                e4m3_to_fp32(uint(x.z)), e4m3_to_fp32(uint(x.w)));
-}
-#endif
-#endif
-
 vec4 bf16_to_fp32(uvec4 u)
 {
     return vec4(bf16_to_fp32(u.x), bf16_to_fp32(u.y), bf16_to_fp32(u.z), bf16_to_fp32(u.w));
@@ -1087,6 +1055,45 @@ vec4 bf16_to_fp32(uvec4 u)
 #define FLOAT_TO_D(x) D_TYPE(fp32_to_bf16(x))
 #else
 #define FLOAT_TO_D(x) D_TYPE(x)
+#endif
+
+#if defined(DATA_A_F8_E4M3)
+// OCP E4M3: 1 sign, 4 exponent (bias 7), 3 mantissa. No infinities; S.1111.111 is NaN.
+#ifdef USE_NATIVE_FP8
+float e4m3_to_fp32(uint8_t x) {
+    return float(uintBitsToFloate4m3EXT(x));
+}
+
+vec4 e4m3_to_fp32(u8vec4 x) {
+    return vec4(uintBitsToFloate4m3EXT(x));
+}
+#else
+float e4m3_to_fp32(uint8_t input_bits) {
+    const uint x = uint(input_bits);
+    const uint e = (x >> 3) & 0xFu;
+    const uint m = x & 0x7u;
+    const uint normal = ((e + 120u) << 23) | (m << 20);
+    const uint subnormal = floatBitsToUint(float(m) * (1.0 / 512.0));
+    const uint magnitude = e == 0u ? subnormal : normal;
+    const uint bits = (x & 0x7Fu) == 0x7Fu ? 0x7FC00000u : magnitude;
+    return uintBitsToFloat(bits | ((x & 0x80u) << 24));
+}
+
+vec4 e4m3_to_fp32(u8vec4 input_bits) {
+    const uvec4 x = uvec4(input_bits);
+    const uvec4 e = (x >> 3) & 0xFu;
+    const uvec4 m = x & 0x7u;
+    const uvec4 normal = ((e + 120u) << 23) | (m << 20);
+    const uvec4 subnormal = floatBitsToUint(vec4(m) * (1.0 / 512.0));
+    const uvec4 magnitude = mix(normal, subnormal, equal(e, uvec4(0u)));
+    const uvec4 bits = mix(magnitude, uvec4(0x7FC00000u), equal(x & 0x7Fu, uvec4(0x7Fu)));
+    return uintBitsToFloat(bits | ((x & 0x80u) << 24));
+}
+#endif
+
+vec4 e4m3_to_fp32(uint32_t x) {
+    return e4m3_to_fp32(unpack8(x));
+}
 #endif
 
 float e8m0_to_fp32(uint8_t x) {
