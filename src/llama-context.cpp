@@ -847,41 +847,9 @@ llama_context * llama_context::sched_shared_parent() const {
     return other;
 }
 
-void llama_context::sched_shared_record() {
-    if (sched_shared_ctxs.empty()) {
-        return;
-    }
-
-    if (ev_compute_done.empty()) {
-        for (ggml_backend_t backend : backend_ptrs) {
-            ev_compute_done.emplace_back(ggml_backend_event_new(ggml_backend_get_device(backend)));
-        }
-    }
-
-    for (size_t i = 0; i < backend_ptrs.size(); i++) {
-        if (ev_compute_done[i]) {
-            ggml_backend_event_record(ev_compute_done[i].get(), backend_ptrs[i]);
-        }
-    }
-
-    ev_compute_done_recorded = true;
-}
-
-void llama_context::sched_shared_wait_others() {
+void llama_context::sched_shared_sync() {
     for (llama_context * other : sched_shared_ctxs) {
-        if (!other->ev_compute_done_recorded) {
-            continue;
-        }
-
-        for (size_t i = 0; i < other->backend_ptrs.size(); i++) {
-            if (other->ev_compute_done[i]) {
-                ggml_backend_event_synchronize(other->ev_compute_done[i].get());
-            } else {
-                ggml_backend_synchronize(other->backend_ptrs[i]);
-            }
-        }
-
-        other->ev_compute_done_recorded = false;
+        ggml_backend_sched_synchronize(other->sched.get());
     }
 }
 
@@ -895,7 +863,7 @@ void llama_context::sched_reserve() {
     LLAMA_LOG_INFO("%s: reserving ...\n", __func__);
 
     // the reservation can grow the shared compute buffers
-    sched_shared_wait_others();
+    sched_shared_sync();
     synchronize();
 
     const int64_t t_start_us = ggml_time_us();
@@ -2068,12 +2036,8 @@ int llama_context::encode(const llama_batch_ext & batch_inp) {
         t_compute_start_us = ggml_time_us();
     }
 
-    // wait for the contexts that share the compute buffers, and let them wait for this one when it returns
-    sched_shared_wait_others();
-    struct sched_shared_guard {
-        llama_context * ctx;
-        ~sched_shared_guard() { ctx->sched_shared_record(); }
-    } sched_shared_scope { this };
+    // the contexts that share the compute buffers must be done with them
+    sched_shared_sync();
 
     sched_reserve();
 
@@ -2405,12 +2369,8 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     output_swaps.clear();
     embd_batch_idxs.clear();
 
-    // wait for the contexts that share the compute buffers, and let them wait for this one when it returns
-    sched_shared_wait_others();
-    struct sched_shared_guard {
-        llama_context * ctx;
-        ~sched_shared_guard() { ctx->sched_shared_record(); }
-    } sched_shared_scope { this };
+    // the contexts that share the compute buffers must be done with them
+    sched_shared_sync();
 
     sched_reserve();
 
