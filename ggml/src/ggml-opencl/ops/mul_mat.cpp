@@ -6214,8 +6214,7 @@ void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, const ggm
     cl_kernel kernel;
 
 #ifdef GGML_OPENCL_USE_ADRENO_KERNELS
-    if (src0t == GGML_TYPE_F16 && src1t == GGML_TYPE_F32 &&
-        ggml_cl_mul_mat_f16_f32_attn_adreno(backend, src0, src1, dst)) {
+    if (ggml_cl_mul_mat_f16_f32_attn_adreno(backend, src0, src1, dst)) {
         return;
     }
 #endif
