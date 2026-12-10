@@ -106,17 +106,22 @@ Hardware under test: Elbrus E16C, 8 cores (e2k-v6) @ 2 GHz, 62 GB RAM,
 | model                       | size   | tg64 | pp512 |
 |-----------------------------|--------|------|-------|
 | Qwen3-30B-A3B Q4_K_S (MoE)  | 16.3G  | 6.90 | 21.26 |
+| Qwen4-35B-A3B UD-IQ2_XXS    | 21.8G  | 3.77 | 13.85 |
+| Qwen4-35B-A3B Q4_K_M        | 30.6G  | 3.23 | 5.13  |
 | Qwen3.8-27B Q4_K_M (dense)  | 15.3G  | 1.12 | 4.07  |
 
 MoE wins because generation reads only routed experts per token (~3B params,
-~6x less weight traffic). Tested and rejected on this backend: PGO, LTO,
-clang-19, tmpfs/mlock/cpu-strict, q8_0 KV as a default, EAGLE3/ngram spec
-decoding for MoE targets, and q5_K/q6_K kernel hoist patches (all measured,
-see docs/backend/ELBRUS.md). Recommended:
+~6x less weight traffic). On the Qwen4 hybrid (arch `qwen4exp`, needs
+b13124+) the UD-IQ2_XXS quant beat Q4_K_M on tg, pp and disk size at equal
+measured quality (4/5 prompts), see BENCH_E2K.md. Tested and rejected on
+this backend: PGO, LTO, clang-19, tmpfs/mlock/cpu-strict, q8_0 KV as a
+default, EAGLE3/ngram spec decoding for MoE targets, MTP spec decode on
+qwen4exp, and q5_K/q6_K kernel hoist patches (all measured, see
+docs/backend/ELBRUS.md). Recommended:
 
 ```sh
 cmake -B build -DCMAKE_BUILD_TYPE=Release -DGGML_NATIVE=ON -DLLAMA_CURL=OFF -DGGML_OPENMP=OFF
-llama-server -m Qwen3-30B-A3B-Instruct-2507-Q4_K_S.gguf -t 8 --port 8080
+llama-server -m Qwen4-35B-A3B-UD-IQ2_XXS.gguf -t 8 --reasoning auto --port 8080
 ```
 
 ## Supported backends

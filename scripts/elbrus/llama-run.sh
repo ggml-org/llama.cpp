@@ -1,8 +1,9 @@
 #!/bin/bash
 # llama-run - start llama-server on Elbrus E16C with measured-optimal settings.
 #
-# Usage:  llama-run [35b|30b|27b] [chat|rag] [port]
-#   model default 35b = Qwen4-35B-A3B hybrid MoE; 30b = Qwen3-30B-A3B; 27b = dense
+# Usage:  llama-run [35b|35bq4|30b|27b] [chat|rag] [port]
+#   model default 35b = Qwen4-35B-A3B IQ2_XXS (fastest: tg 3.8, pp 13.9); 35bq4 = Q4_K_M
+#   30b = Qwen3-30B-A3B; 27b = dense (removed from box, see ELBRUS.md)
 #   mode  default chat (27b: --repack 0 => tg +11%; rag: repack on => pp +14%)
 #   port  default 8080 (bound to 127.0.0.1 only; tunnel: ssh -p22014 -L 8080:localhost:8080 ...)
 #
@@ -26,7 +27,12 @@ SPEC_ARGS=""
 MTP=""
 case "$MODEL_KEY" in
   35b|qwen4)
-    # Qwen4-35B-A3B MoE, sharded Q4_K_M (arch qwen4exp) + native MTP head file
+    # UD IQ2_XXS beats Q4_K_M on this box in tg AND pp (same 4/5 quality), see BENCH_E2K.md
+    MODEL=$HOME/models/Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf
+    REPACK=""
+    ;;
+  35bq4|qwen4q4)
+    # sharded Q4_K_M (arch qwen4exp) + native MTP head file
     MODEL=$HOME/models/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf
     MTP=$HOME/models/mtp-Qwen4-35B-A3B-Q4_0.gguf
     REPACK=""

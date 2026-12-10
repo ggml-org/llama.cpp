@@ -17,18 +17,18 @@ chmod +x ~/bin/llama-run ~/bin/llama-stop ~/bin/llama-chat ~/bin/llama-bench-run
 ## llama-run - start the server (detached, optimal flags)
 
 ```sh
-llama-run                # Qwen4-35B-A3B (hybrid MoE), chat mode, port 8080
-llama-run 30b            # Qwen3-30B-A3B MoE (fastest: ~6.9 t/s)
-llama-run 35b chat       # Qwen4-35B-A3B (~3.6 t/s, needs llama.cpp b13124+)
-llama-run 27b chat       # dense 27B, chat (adds -nr: tg +11%)
-llama-run 27b rag        # dense 27B, long prompts (repack on: pp +14%)
-CTX=16384 llama-run 30b chat 9090
+llama-run                # Qwen4-35B-A3B UD-IQ2_XXS (default): tg ~3.8, pp ~13.9 t/s
+llama-run 35bq4          # same model in Q4_K_M shards (slower: tg 3.2, pp 5.1)
+llama-run 30b            # Qwen3-30B-A3B MoE (~6.9 t/s) - GGUF removed from the box (disk)
+llama-run 27b chat       # dense 27B (adds -nr) - GGUF removed from the box (disk)
+CTX=16384 llama-run 35b chat 9090
 ```
 
 Waits for `/health` == ok, writes pid to `~/.llama-server-<port>.pid`
 and log to `~/.llama-server-<port>.log`. Server binds 127.0.0.1 only;
 reach it over a tunnel: `ssh -p22014 -L 8080:localhost:8080 user@host`.
-Chat mode sets `--reasoning off` (Qwen3 hybrid thinking => instant answers).
+Chat mode sets `--reasoning off` except Qwen4, which defaults to `auto`
+(its thinking channel is streamed by llama-chat; force with REASONING=off).
 
 ## llama-stop
 

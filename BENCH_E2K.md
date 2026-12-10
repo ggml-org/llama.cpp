@@ -175,6 +175,28 @@ Quality smoke (same 4 prompts, thinking off): 4/4 correct (ball = 0.05;
 ice/oil density; O(n) hash-map two_sum; 355 km/5 h problem solved step by
 step).
 
+### Quant choice: UD-IQ2_XXS beats Q4_K_M on every axis
+
+Quiet-box A/B, one session, t8 r3, sequential (`~/iq2_final.txt`):
+
+| test   | Q4_K_M (30.6 GiB) | UD-IQ2_XXS (21.8 GiB) |
+|--------|------------------:|----------------------:|
+| tg64   | 3.23 +- 0.13      | **3.77 +- 0.19**      |
+| tg256  | 3.63 (prev run)   | **4.09 +- 0.02**      |
+| pp512  | 5.13 +- 0.03      | **13.85 +- 0.02**     |
+
+IQ2_XXS wins everywhere: tg +17% (fewer bytes per active expert), pp x2.7
+(the iq2 dot kernels map onto the AVX2/e2k path better than the q4_K repack
+tables on this chip). Q4 tg64 varies 3.2-3.7 across sessions (+-10% run to
+run), the IQ2 lead reproduced in two independent sessions. 5-prompt quality
+suite: 4/5 for both quants (the long speed problem hits max_tokens in both
+runs, arithmetic is correct up to the cut-off). `llama-run 35b` defaults to
+IQ2_XXS; `llama-run 35bq4` runs the Q4_K_M shards.
+
+Q4 tuning matrix (t8, tg64): repack off 3.55 vs on 3.73 (repack does NOT
+hurt here, unlike Qwen3-MoE), flash-attn 3.72 (neutral), q8_0 KV 2.28
+(-39%, avoid), t7 3.25. Default flags stay.
+
 ## Strata engine vs llama.cpp kernels on E16C
 
 Strata's `strata_quant` layer (a ggml-fork of the AVX dot kernels) was ported

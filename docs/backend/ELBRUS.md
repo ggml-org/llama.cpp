@@ -200,8 +200,9 @@ llama-run 30b             # = llama-server -m ~/models/Qwen3-30B-A3B-Q4_K_S.gguf
 llama-chat "hello"        # talk to it via /v1/chat/completions
 llama-stop
 
-# daily driver option B: Qwen4-35B-A3B hybrid MoE, ~3.6 t/s, needs build b13124+
-llama-run 35b             # qwen4exp; SPEC=off is the default (MTP is slower on E16C)
+# daily driver option B: Qwen4-35B-A3B hybrid MoE, tg 3.8 / pp 13.9 t/s, needs build b13124+
+llama-run 35b             # UD-IQ2_XXS default (beats Q4_K_M on tg, pp and disk); 35bq4 = Q4_K_M
+                          # SPEC=off is the default (MTP is slower on E16C)
 
 # dense 27B: chat mode favors --repack 0, RAG/long prompts favor repack on
 llama-run 27b chat        # = llama-server -m ~/models/Qwen3.8-27B-Q4_K_M.gguf -t 8 -nr
