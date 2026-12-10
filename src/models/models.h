@@ -2028,6 +2028,9 @@ struct llama_model_granite : public llama_model_base {
     struct graph : public llm_graph_context {
         graph(const llm_graph_params & params);
 
+    protected:
+        bool use_amax_for_down(const ggml_tensor * w) const override;
+
     private:
         ggml_tensor * build_attention_layer(
                   ggml_tensor             * cur,
