@@ -1,0 +1,31 @@
+{
+    "version": 1,
+    "initialization": "module",
+    "canvases": [
+        {
+            "id": "ai-evolution",
+            "displayName": "AI Evolution",
+            "description": "Explore local repository commits and tags in a timeline.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            },
+            "actions": [
+                {
+                    "name": "get_history",
+                    "description": "Read a filtered page of local commits and tags.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "kind": { "type": "string", "enum": ["all", "commit", "tag"] },
+                            "search": { "type": "string", "maxLength": 200 },
+                            "page": { "type": "integer", "minimum": 1, "maximum": 100000 }
+                        },
+                        "additionalProperties": false
+                    }
+                }
+            ]
+        }
+    ]
+}

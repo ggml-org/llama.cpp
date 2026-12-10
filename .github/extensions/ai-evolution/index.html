@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>AI Evolution</title>
+    <link rel="stylesheet" href="canvas.css">
+    <script src="canvas.js" defer></script>
+</head>
+<body>
+    <main>
+        <header>
+            <p class="eyebrow">LOCAL REPOSITORY HISTORY</p>
+            <h1>AI Evolution</h1>
+            <p>Explore versions and changes recorded in this checkout.</p>
+        </header>
+        <section class="summary" aria-label="History summary">
+            <div><strong id="commits">-</strong><span>recent commits</span></div>
+            <div><strong id="tags">-</strong><span>local tags</span></div>
+            <div><strong id="matches">-</strong><span>matching events</span></div>
+        </section>
+        <p class="note">Commits are limited to the latest 100. Tags and history depend on what is available locally.</p>
+        <p id="shallow" class="warning" hidden>This is a shallow checkout. Older history may be missing.</p>
+        <form id="filters">
+            <label>Search <input id="search" type="search" maxlength="200" placeholder="Commit, tag, or hash"></label>
+            <label>Event type
+                <select id="kind">
+                    <option value="all">All events</option>
+                    <option value="commit">Commits</option>
+                    <option value="tag">Tags</option>
+                </select>
+            </label>
+            <button type="submit">Search</button>
+            <button type="button" id="refresh">Refresh</button>
+        </form>
+        <p id="status" role="status" aria-live="polite"></p>
+        <ol id="timeline" aria-label="Repository timeline"></ol>
+        <nav class="pagination" aria-label="Timeline pages">
+            <button type="button" id="previous">Previous</button>
+            <span id="page"></span>
+            <button type="button" id="next">Next</button>
+        </nav>
+    </main>
+</body>
+</html>

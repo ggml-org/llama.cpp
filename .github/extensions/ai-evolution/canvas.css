@@ -1,0 +1,33 @@
+:root {
+    --status-bar-color: var(--background-color-default, #ffffff);
+}
+body {
+    margin: 0;
+    background: var(--background-color-default, #ffffff);
+    color: var(--text-color-default, #1f2328);
+    font: var(--text-body-medium, 14px)/var(--leading-body-medium, 20px) var(--font-sans, sans-serif);
+}
+main { max-width: 900px; margin: auto; padding: 28px; }
+h1 { margin: 8px 0; font-size: var(--text-title-large, 26px); line-height: 1.2; }
+header p, .note { color: var(--text-color-muted, #59636e); }
+.eyebrow { font-size: 11px; font-weight: 600; letter-spacing: .12em; }
+.summary { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 24px; }
+.summary div { flex: 1 1 120px; border: 1px solid var(--border-color-default, #d1d9e0); border-radius: 8px; padding: 14px; }
+.summary strong, .summary span { display: block; }
+.summary strong { font-size: 22px; line-height: 28px; }
+.summary span { color: var(--text-color-muted, #59636e); }
+.warning { color: var(--true-color-red, #b42318); }
+form { display: flex; flex-wrap: wrap; align-items: end; gap: 10px; margin: 24px 0 10px; }
+label { display: grid; gap: 5px; font-weight: 600; }
+label:first-child { flex: 1 1 240px; }
+input, select, button { box-sizing: border-box; border: 1px solid var(--border-color-default, #d1d9e0); border-radius: 6px; background: var(--background-color-default, #ffffff); color: inherit; font: inherit; padding: 8px 10px; }
+button { cursor: pointer; }
+button:disabled { cursor: default; opacity: .5; }
+input:focus-visible, select:focus-visible, button:focus-visible { outline: 2px solid var(--color-focus-outline, #0969da); outline-offset: 2px; }
+ol { list-style: none; margin: 0; padding: 0; }
+li { border-bottom: 1px solid var(--border-color-default, #d1d9e0); padding: 14px 0; overflow-wrap: anywhere; }
+.event-heading { display: flex; gap: 10px; align-items: center; color: var(--text-color-muted, #59636e); }
+.badge { border-radius: 4px; padding: 2px 6px; font-size: 10px; font-weight: 600; background: var(--true-color-blue-muted, #ddf4ff); color: var(--true-color-blue, #0969da); }
+.title { font-weight: 600; margin: 8px 0 4px; }
+code { color: var(--text-color-muted, #59636e); font-family: var(--font-mono, monospace); }
+.pagination { display: flex; align-items: center; justify-content: center; gap: 14px; margin-top: 20px; }
