@@ -3658,10 +3658,6 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
 
     if (!ggml_cuda_fusion_disabled()) {
-        // without the interleave the MMVQ group reorder runs here, so the deps pass below runs once, on the reordered graph
-        if (!ggml_cuda_graph_opt_enabled()) {
-            ggml_cuda_fusion_reorder_mul_mat_vec_q(cuda_ctx, cgraph, params);
-        }
         // add alloc deps for performance positive fusions. This may increase the overall compute buffer size.
         // TODO: consolidate fusion paths in graph_optimize and graph_compute
         ggml_cuda_fusion_add_alloc_deps(cuda_ctx, cgraph, params);
@@ -3905,11 +3901,15 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
     }
 }
 
-// with GGML_CUDA_GRAPH_OPT=1 the MMVQ group reorder runs after graph_optimize, and only if it added no concurrent events, as they turn the groups off
+// graph_optimize with the MMVQ group reorder, which GGML_CUDA_DISABLE_FUSION=1 turns off
 static void ggml_backend_cuda_graph_optimize_mmvq_groups(ggml_backend_t backend, ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params) {
-    ggml_backend_cuda_graph_optimize(backend, cgraph, params);
-
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+    // without the interleave the reorder runs first, so the deps pass of graph_optimize runs once, on the reordered graph
+    if (!ggml_cuda_fusion_disabled() && !ggml_cuda_graph_opt_enabled()) {
+        ggml_cuda_fusion_reorder_mul_mat_vec_q(cuda_ctx, cgraph, params);
+    }
+    ggml_backend_cuda_graph_optimize(backend, cgraph, params);
+    // with GGML_CUDA_GRAPH_OPT=1 the reorder runs after graph_optimize, and only if the interleave added no concurrent events, as they turn the groups off
     if (!ggml_cuda_fusion_disabled() && ggml_cuda_graph_opt_enabled() && cuda_ctx->stream_context().concurrent_events.empty() &&
             ggml_cuda_fusion_reorder_mul_mat_vec_q(cuda_ctx, cgraph, params)) {
         // the reorder can make other fusions adjacent, add their alloc deps for the new order (deps may repeat a tensor)

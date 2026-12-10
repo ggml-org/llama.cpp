@@ -1500,85 +1500,6 @@ static void mul_mat_vec_q_switch_ncols_dst(
             GGML_ABORT("fatal error");
     }
 }
-
-// Calls f with type_x as an std::integral_constant, returns false if MMVQ has no kernels for type_x.
-template <typename F>
-static bool mmvq_switch_type(const ggml_type type_x, const F & f) {
-    switch (type_x) {
-        case GGML_TYPE_Q1_0:
-            f(std::integral_constant<ggml_type, GGML_TYPE_Q1_0>{});
-            return true;
-        case GGML_TYPE_Q2_0:
-            f(std::integral_constant<ggml_type, GGML_TYPE_Q2_0>{});
-            return true;
-        case GGML_TYPE_Q4_0:
-            f(std::integral_constant<ggml_type, GGML_TYPE_Q4_0>{});
-            return true;
-        case GGML_TYPE_Q4_1:
-            f(std::integral_constant<ggml_type, GGML_TYPE_Q4_1>{});
-            return true;
-        case GGML_TYPE_Q5_0:
-            f(std::integral_constant<ggml_type, GGML_TYPE_Q5_0>{});
-            return true;
-        case GGML_TYPE_Q5_1:
-            f(std::integral_constant<ggml_type, GGML_TYPE_Q5_1>{});
-            return true;
-        case GGML_TYPE_Q8_0:
-            f(std::integral_constant<ggml_type, GGML_TYPE_Q8_0>{});
-            return true;
-        case GGML_TYPE_MXFP4:
-            f(std::integral_constant<ggml_type, GGML_TYPE_MXFP4>{});
-            return true;
-        case GGML_TYPE_NVFP4:
-            f(std::integral_constant<ggml_type, GGML_TYPE_NVFP4>{});
-            return true;
-        case GGML_TYPE_Q2_K:
-            f(std::integral_constant<ggml_type, GGML_TYPE_Q2_K>{});
-            return true;
-        case GGML_TYPE_Q3_K:
-            f(std::integral_constant<ggml_type, GGML_TYPE_Q3_K>{});
-            return true;
-        case GGML_TYPE_Q4_K:
-            f(std::integral_constant<ggml_type, GGML_TYPE_Q4_K>{});
-            return true;
-        case GGML_TYPE_Q5_K:
-            f(std::integral_constant<ggml_type, GGML_TYPE_Q5_K>{});
-            return true;
-        case GGML_TYPE_Q6_K:
-            f(std::integral_constant<ggml_type, GGML_TYPE_Q6_K>{});
-            return true;
-        case GGML_TYPE_IQ2_XXS:
-            f(std::integral_constant<ggml_type, GGML_TYPE_IQ2_XXS>{});
-            return true;
-        case GGML_TYPE_IQ2_XS:
-            f(std::integral_constant<ggml_type, GGML_TYPE_IQ2_XS>{});
-            return true;
-        case GGML_TYPE_IQ2_S:
-            f(std::integral_constant<ggml_type, GGML_TYPE_IQ2_S>{});
-            return true;
-        case GGML_TYPE_IQ3_XXS:
-            f(std::integral_constant<ggml_type, GGML_TYPE_IQ3_XXS>{});
-            return true;
-        case GGML_TYPE_IQ1_S:
-            f(std::integral_constant<ggml_type, GGML_TYPE_IQ1_S>{});
-            return true;
-        case GGML_TYPE_IQ1_M:
-            f(std::integral_constant<ggml_type, GGML_TYPE_IQ1_M>{});
-            return true;
-        case GGML_TYPE_IQ4_NL:
-            f(std::integral_constant<ggml_type, GGML_TYPE_IQ4_NL>{});
-            return true;
-        case GGML_TYPE_IQ4_XS:
-            f(std::integral_constant<ggml_type, GGML_TYPE_IQ4_XS>{});
-            return true;
-        case GGML_TYPE_IQ3_S:
-            f(std::integral_constant<ggml_type, GGML_TYPE_IQ3_S>{});
-            return true;
-        default:
-            return false;
-    }
-}
-
 static void mul_mat_vec_q_switch_type(
         const void * vx, const ggml_type type_x, const void * vy, const int32_t * ids, const ggml_cuda_mm_fusion_args_device fusion, float * dst,
         const int ncols_x, const int nrows_x, const int ncols_dst,
@@ -1587,27 +1508,148 @@ static void mul_mat_vec_q_switch_type(
         const int stride_channel_x, const int stride_channel_y, const int stride_channel_dst,
         const int nsamples_x, const int nsamples_dst, const int stride_sample_x, const int stride_sample_y, const int stride_sample_dst,
         const int ids_stride, cudaStream_t stream) {
-    const bool supported = mmvq_switch_type(type_x, [&](auto type_tag) {
-        mul_mat_vec_q_switch_ncols_dst<decltype(type_tag)::value>
-            (vx, vy, ids, fusion, dst, ncols_x, nrows_x, ncols_dst, stride_row_x, stride_col_y, stride_col_dst,
-             nchannels_x, nchannels_y, nchannels_dst, stride_channel_x, stride_channel_y, stride_channel_dst,
-             nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream);
-    });
-    GGML_ASSERT(supported);
-}
-
-// Quantizes src1 to q8_1 in src1_q8_1 with rows padded to MATRIX_ROW_PADDING, returns the padded row length.
-static int64_t mmvq_quantize_src1(ggml_cuda_pool_alloc<char> & src1_q8_1, const ggml_tensor * src1, cudaStream_t stream) {
-    const int64_t ne10_padded = GGML_PAD(src1->ne[0], MATRIX_ROW_PADDING);
-    src1_q8_1.alloc(ggml_nrows(src1)*ne10_padded * sizeof(block_q8_1)/QK8_1);
-
-    const size_t  ts_src1 = ggml_type_size(src1->type);
-    const int64_t s11     = src1->nb[1] / ts_src1;
-    const int64_t s12     = src1->nb[2] / ts_src1;
-    const int64_t s13     = src1->nb[3] / ts_src1;
-    quantize_row_q8_1_cuda(src1->data, src1->type, src1_q8_1.get(), src1->ne[0], s11, s12, s13, ne10_padded,
-        src1->ne[1], src1->ne[2], src1->ne[3], stream);
-    return ne10_padded;
+    switch (type_x) {
+        case GGML_TYPE_Q1_0:
+            mul_mat_vec_q_switch_ncols_dst<GGML_TYPE_Q1_0>
+                (vx, vy, ids, fusion, dst, ncols_x, nrows_x, ncols_dst, stride_row_x, stride_col_y, stride_col_dst,
+                 nchannels_x, nchannels_y, nchannels_dst, stride_channel_x, stride_channel_y, stride_channel_dst,
+                 nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream);
+            break;
+        case GGML_TYPE_Q2_0:
+            mul_mat_vec_q_switch_ncols_dst<GGML_TYPE_Q2_0>
+                (vx, vy, ids, fusion, dst, ncols_x, nrows_x, ncols_dst, stride_row_x, stride_col_y, stride_col_dst,
+                 nchannels_x, nchannels_y, nchannels_dst, stride_channel_x, stride_channel_y, stride_channel_dst,
+                 nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream);
+            break;
+        case GGML_TYPE_Q4_0:
+            mul_mat_vec_q_switch_ncols_dst<GGML_TYPE_Q4_0>
+                (vx, vy, ids, fusion, dst, ncols_x, nrows_x, ncols_dst, stride_row_x, stride_col_y, stride_col_dst,
+                 nchannels_x, nchannels_y, nchannels_dst, stride_channel_x, stride_channel_y, stride_channel_dst,
+                 nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream);
+            break;
+        case GGML_TYPE_Q4_1:
+            mul_mat_vec_q_switch_ncols_dst<GGML_TYPE_Q4_1>
+                (vx, vy, ids, fusion, dst, ncols_x, nrows_x, ncols_dst, stride_row_x, stride_col_y, stride_col_dst,
+                 nchannels_x, nchannels_y, nchannels_dst, stride_channel_x, stride_channel_y, stride_channel_dst,
+                 nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream);
+            break;
+        case GGML_TYPE_Q5_0:
+            mul_mat_vec_q_switch_ncols_dst<GGML_TYPE_Q5_0>
+                (vx, vy, ids, fusion, dst, ncols_x, nrows_x, ncols_dst, stride_row_x, stride_col_y, stride_col_dst,
+                 nchannels_x, nchannels_y, nchannels_dst, stride_channel_x, stride_channel_y, stride_channel_dst,
+                 nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream);
+            break;
+        case GGML_TYPE_Q5_1:
+            mul_mat_vec_q_switch_ncols_dst<GGML_TYPE_Q5_1>
+                (vx, vy, ids, fusion, dst, ncols_x, nrows_x, ncols_dst, stride_row_x, stride_col_y, stride_col_dst,
+                 nchannels_x, nchannels_y, nchannels_dst, stride_channel_x, stride_channel_y, stride_channel_dst,
+                 nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream);
+            break;
+        case GGML_TYPE_Q8_0:
+            mul_mat_vec_q_switch_ncols_dst<GGML_TYPE_Q8_0>
+                (vx, vy, ids, fusion, dst, ncols_x, nrows_x, ncols_dst, stride_row_x, stride_col_y, stride_col_dst,
+                 nchannels_x, nchannels_y, nchannels_dst, stride_channel_x, stride_channel_y, stride_channel_dst,
+                 nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream);
+            break;
+        case GGML_TYPE_MXFP4:
+            mul_mat_vec_q_switch_ncols_dst<GGML_TYPE_MXFP4>
+                (vx, vy, ids, fusion, dst, ncols_x, nrows_x, ncols_dst, stride_row_x, stride_col_y, stride_col_dst,
+                 nchannels_x, nchannels_y, nchannels_dst, stride_channel_x, stride_channel_y, stride_channel_dst,
+                 nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream);
+            break;
+        case GGML_TYPE_NVFP4:
+            mul_mat_vec_q_switch_ncols_dst<GGML_TYPE_NVFP4>
+                (vx, vy, ids, fusion, dst, ncols_x, nrows_x, ncols_dst, stride_row_x, stride_col_y, stride_col_dst,
+                 nchannels_x, nchannels_y, nchannels_dst, stride_channel_x, stride_channel_y, stride_channel_dst,
+                 nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream);
+            break;
+        case GGML_TYPE_Q2_K:
+            mul_mat_vec_q_switch_ncols_dst<GGML_TYPE_Q2_K>
+                (vx, vy, ids, fusion, dst, ncols_x, nrows_x, ncols_dst, stride_row_x, stride_col_y, stride_col_dst,
+                 nchannels_x, nchannels_y, nchannels_dst, stride_channel_x, stride_channel_y, stride_channel_dst,
+                 nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream);
+            break;
+        case GGML_TYPE_Q3_K:
+            mul_mat_vec_q_switch_ncols_dst<GGML_TYPE_Q3_K>
+                (vx, vy, ids, fusion, dst, ncols_x, nrows_x, ncols_dst, stride_row_x, stride_col_y, stride_col_dst,
+                 nchannels_x, nchannels_y, nchannels_dst, stride_channel_x, stride_channel_y, stride_channel_dst,
+                 nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream);
+            break;
+        case GGML_TYPE_Q4_K:
+            mul_mat_vec_q_switch_ncols_dst<GGML_TYPE_Q4_K>
+                (vx, vy, ids, fusion, dst, ncols_x, nrows_x, ncols_dst, stride_row_x, stride_col_y, stride_col_dst,
+                 nchannels_x, nchannels_y, nchannels_dst, stride_channel_x, stride_channel_y, stride_channel_dst,
+                 nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream);
+            break;
+        case GGML_TYPE_Q5_K:
+            mul_mat_vec_q_switch_ncols_dst<GGML_TYPE_Q5_K>
+                (vx, vy, ids, fusion, dst, ncols_x, nrows_x, ncols_dst, stride_row_x, stride_col_y, stride_col_dst,
+                 nchannels_x, nchannels_y, nchannels_dst, stride_channel_x, stride_channel_y, stride_channel_dst,
+                 nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream);
+            break;
+        case GGML_TYPE_Q6_K:
+            mul_mat_vec_q_switch_ncols_dst<GGML_TYPE_Q6_K>
+                (vx, vy, ids, fusion, dst, ncols_x, nrows_x, ncols_dst, stride_row_x, stride_col_y, stride_col_dst,
+                 nchannels_x, nchannels_y, nchannels_dst, stride_channel_x, stride_channel_y, stride_channel_dst,
+                 nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream);
+            break;
+        case GGML_TYPE_IQ2_XXS:
+            mul_mat_vec_q_switch_ncols_dst<GGML_TYPE_IQ2_XXS>
+                (vx, vy, ids, fusion, dst, ncols_x, nrows_x, ncols_dst, stride_row_x, stride_col_y, stride_col_dst,
+                 nchannels_x, nchannels_y, nchannels_dst, stride_channel_x, stride_channel_y, stride_channel_dst,
+                 nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream);
+            break;
+        case GGML_TYPE_IQ2_XS:
+            mul_mat_vec_q_switch_ncols_dst<GGML_TYPE_IQ2_XS>
+                (vx, vy, ids, fusion, dst, ncols_x, nrows_x, ncols_dst, stride_row_x, stride_col_y, stride_col_dst,
+                 nchannels_x, nchannels_y, nchannels_dst, stride_channel_x, stride_channel_y, stride_channel_dst,
+                 nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream);
+            break;
+        case GGML_TYPE_IQ2_S:
+            mul_mat_vec_q_switch_ncols_dst<GGML_TYPE_IQ2_S>
+                (vx, vy, ids, fusion, dst, ncols_x, nrows_x, ncols_dst, stride_row_x, stride_col_y, stride_col_dst,
+                 nchannels_x, nchannels_y, nchannels_dst, stride_channel_x, stride_channel_y, stride_channel_dst,
+                 nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream);
+            break;
+        case GGML_TYPE_IQ3_XXS:
+            mul_mat_vec_q_switch_ncols_dst<GGML_TYPE_IQ3_XXS>
+                (vx, vy, ids, fusion, dst, ncols_x, nrows_x, ncols_dst, stride_row_x, stride_col_y, stride_col_dst,
+                 nchannels_x, nchannels_y, nchannels_dst, stride_channel_x, stride_channel_y, stride_channel_dst,
+                 nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream);
+            break;
+        case GGML_TYPE_IQ1_S:
+            mul_mat_vec_q_switch_ncols_dst<GGML_TYPE_IQ1_S>
+                (vx, vy, ids, fusion, dst, ncols_x, nrows_x, ncols_dst, stride_row_x, stride_col_y, stride_col_dst,
+                 nchannels_x, nchannels_y, nchannels_dst, stride_channel_x, stride_channel_y, stride_channel_dst,
+                 nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream);
+            break;
+        case GGML_TYPE_IQ1_M:
+            mul_mat_vec_q_switch_ncols_dst<GGML_TYPE_IQ1_M>
+                (vx, vy, ids, fusion, dst, ncols_x, nrows_x, ncols_dst, stride_row_x, stride_col_y, stride_col_dst,
+                 nchannels_x, nchannels_y, nchannels_dst, stride_channel_x, stride_channel_y, stride_channel_dst,
+                 nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream);
+            break;
+        case GGML_TYPE_IQ4_NL:
+            mul_mat_vec_q_switch_ncols_dst<GGML_TYPE_IQ4_NL>
+                (vx, vy, ids, fusion, dst, ncols_x, nrows_x, ncols_dst, stride_row_x, stride_col_y, stride_col_dst,
+                 nchannels_x, nchannels_y, nchannels_dst, stride_channel_x, stride_channel_y, stride_channel_dst,
+                 nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream);
+            break;
+        case GGML_TYPE_IQ4_XS:
+            mul_mat_vec_q_switch_ncols_dst<GGML_TYPE_IQ4_XS>
+                (vx, vy, ids, fusion, dst, ncols_x, nrows_x, ncols_dst, stride_row_x, stride_col_y, stride_col_dst,
+                 nchannels_x, nchannels_y, nchannels_dst, stride_channel_x, stride_channel_y, stride_channel_dst,
+                 nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream);
+            break;
+        case GGML_TYPE_IQ3_S:
+            mul_mat_vec_q_switch_ncols_dst<GGML_TYPE_IQ3_S>
+                (vx, vy, ids, fusion, dst, ncols_x, nrows_x, ncols_dst, stride_row_x, stride_col_y, stride_col_dst,
+                 nchannels_x, nchannels_y, nchannels_dst, stride_channel_x, stride_channel_y, stride_channel_dst,
+                 nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream);
+            break;
+        default:
+            GGML_ABORT("fatal error");
+    }
 }
 
 // Grouped MMVQ is only used on NVIDIA GPUs, see ggml_cuda_mul_mat_vec_q_group_supported.
@@ -1638,7 +1680,6 @@ static void mul_mat_vec_q_group_switch_ncols_dst(
         const mmvq_group_args & args, const void * vy, const int ncols_x, const int ncols_dst, const int stride_col_y,
         cudaStream_t stream) {
     GGML_ASSERT(ncols_x % ggml_blck_size(type) == 0);
-    GGML_ASSERT(ncols_dst <= MMVQ_MAX_BATCH_SIZE);
 
     const int                     device    = ggml_cuda_get_device();
     const int                     cc        = ggml_cuda_info().devices[device].cc;
@@ -1655,44 +1696,46 @@ static void mul_mat_vec_q_group_switch_ncols_dst(
             // the kernel flags of each MUL_MAT alone, so the outputs match mul_mat_vec_q_switch_ncols_dst
             mmvq_launch_ncols_dst_1<type>(cc, table_id, warp_size, ncols_x, /*has_ids =*/ false, launch);
         } break;
-        case 2:
-            mul_mat_vec_q_group_launch<type, 2>(args, vy, ncols_x, stride_col_y, warp_size, table_id, stream);
-            break;
-        case 3:
-            mul_mat_vec_q_group_launch<type, 3>(args, vy, ncols_x, stride_col_y, warp_size, table_id, stream);
-            break;
-        case 4:
-            mul_mat_vec_q_group_launch<type, 4>(args, vy, ncols_x, stride_col_y, warp_size, table_id, stream);
-            break;
-        case 5:
-            mul_mat_vec_q_group_launch<type, 5>(args, vy, ncols_x, stride_col_y, warp_size, table_id, stream);
-            break;
-        case 6:
-            mul_mat_vec_q_group_launch<type, 6>(args, vy, ncols_x, stride_col_y, warp_size, table_id, stream);
-            break;
-        case 7:
-            mul_mat_vec_q_group_launch<type, 7>(args, vy, ncols_x, stride_col_y, warp_size, table_id, stream);
-            break;
-        case 8:
-            mul_mat_vec_q_group_launch<type, 8>(args, vy, ncols_x, stride_col_y, warp_size, table_id, stream);
-            break;
-        default:
-            GGML_ABORT("fatal error");
+        case 2: mul_mat_vec_q_group_launch<type, 2>(args, vy, ncols_x, stride_col_y, warp_size, table_id, stream); break;
+        case 3: mul_mat_vec_q_group_launch<type, 3>(args, vy, ncols_x, stride_col_y, warp_size, table_id, stream); break;
+        case 4: mul_mat_vec_q_group_launch<type, 4>(args, vy, ncols_x, stride_col_y, warp_size, table_id, stream); break;
+        case 5: mul_mat_vec_q_group_launch<type, 5>(args, vy, ncols_x, stride_col_y, warp_size, table_id, stream); break;
+        case 6: mul_mat_vec_q_group_launch<type, 6>(args, vy, ncols_x, stride_col_y, warp_size, table_id, stream); break;
+        case 7: mul_mat_vec_q_group_launch<type, 7>(args, vy, ncols_x, stride_col_y, warp_size, table_id, stream); break;
+        case 8: mul_mat_vec_q_group_launch<type, 8>(args, vy, ncols_x, stride_col_y, warp_size, table_id, stream); break;
+        default: GGML_ABORT("fatal error");
     }
 }
 
-// Calls f with type_x as an std::integral_constant if MMVQ groups support type_x, returns whether they do.
+// Calls f with type as an std::integral_constant if MMVQ groups support it, returns whether they do.
 template <typename F>
-static bool mul_mat_vec_q_group_switch_type(const ggml_type type_x, const F & f) {
-    bool supported = false;
-    mmvq_switch_type(type_x, [&](auto type_tag) {
+static bool mul_mat_vec_q_group_switch_type(const ggml_type type, const F & f) {
+    switch (type) {
+        case GGML_TYPE_Q1_0:    f(std::integral_constant<ggml_type, GGML_TYPE_Q1_0>{});    return true;
+        case GGML_TYPE_Q2_0:    f(std::integral_constant<ggml_type, GGML_TYPE_Q2_0>{});    return true;
+        case GGML_TYPE_Q4_0:    f(std::integral_constant<ggml_type, GGML_TYPE_Q4_0>{});    return true;
+        case GGML_TYPE_Q4_1:    f(std::integral_constant<ggml_type, GGML_TYPE_Q4_1>{});    return true;
+        case GGML_TYPE_Q5_0:    f(std::integral_constant<ggml_type, GGML_TYPE_Q5_0>{});    return true;
+        case GGML_TYPE_Q5_1:    f(std::integral_constant<ggml_type, GGML_TYPE_Q5_1>{});    return true;
+        case GGML_TYPE_Q8_0:    f(std::integral_constant<ggml_type, GGML_TYPE_Q8_0>{});    return true;
+        case GGML_TYPE_MXFP4:   f(std::integral_constant<ggml_type, GGML_TYPE_MXFP4>{});   return true;
+        case GGML_TYPE_Q2_K:    f(std::integral_constant<ggml_type, GGML_TYPE_Q2_K>{});    return true;
+        case GGML_TYPE_Q3_K:    f(std::integral_constant<ggml_type, GGML_TYPE_Q3_K>{});    return true;
+        case GGML_TYPE_Q4_K:    f(std::integral_constant<ggml_type, GGML_TYPE_Q4_K>{});    return true;
+        case GGML_TYPE_Q5_K:    f(std::integral_constant<ggml_type, GGML_TYPE_Q5_K>{});    return true;
+        case GGML_TYPE_Q6_K:    f(std::integral_constant<ggml_type, GGML_TYPE_Q6_K>{});    return true;
+        case GGML_TYPE_IQ2_XXS: f(std::integral_constant<ggml_type, GGML_TYPE_IQ2_XXS>{}); return true;
+        case GGML_TYPE_IQ2_XS:  f(std::integral_constant<ggml_type, GGML_TYPE_IQ2_XS>{});  return true;
+        case GGML_TYPE_IQ2_S:   f(std::integral_constant<ggml_type, GGML_TYPE_IQ2_S>{});   return true;
+        case GGML_TYPE_IQ3_XXS: f(std::integral_constant<ggml_type, GGML_TYPE_IQ3_XXS>{}); return true;
+        case GGML_TYPE_IQ1_S:   f(std::integral_constant<ggml_type, GGML_TYPE_IQ1_S>{});   return true;
+        case GGML_TYPE_IQ1_M:   f(std::integral_constant<ggml_type, GGML_TYPE_IQ1_M>{});   return true;
+        case GGML_TYPE_IQ4_NL:  f(std::integral_constant<ggml_type, GGML_TYPE_IQ4_NL>{});  return true;
+        case GGML_TYPE_IQ4_XS:  f(std::integral_constant<ggml_type, GGML_TYPE_IQ4_XS>{});  return true;
+        case GGML_TYPE_IQ3_S:   f(std::integral_constant<ggml_type, GGML_TYPE_IQ3_S>{});   return true;
         // not NVFP4: its MUL_MATs always carry a scale in src[2], which groups do not take
-        if constexpr (decltype(type_tag)::value != GGML_TYPE_NVFP4) {
-            f(type_tag);
-            supported = true;
-        }
-    });
-    return supported;
+        default:                return false;
+    }
 }
 
 bool ggml_cuda_mul_mat_vec_q_group_supports_type(const ggml_type type) {
@@ -1703,27 +1746,25 @@ void ggml_cuda_mul_mat_vec_q_group(ggml_backend_cuda_context & ctx, ggml_tensor 
     GGML_ASSERT(n >= 1 && n <= MMVQ_MAX_GROUP_SIZE);
 
     const ggml_tensor * src1 = dsts[0]->src[1];
+    const int64_t       ne10 = src1->ne[0];
+    const int64_t       ne11 = src1->ne[1];
     GGML_ASSERT(src1->type == GGML_TYPE_F32 && ggml_is_contiguous(src1));
-    GGML_ASSERT(src1->ne[1] <= MMVQ_MAX_BATCH_SIZE && src1->ne[2] == 1 && src1->ne[3] == 1);
-
-    const int64_t ne10 = src1->ne[0];
-    const int64_t ne11 = src1->ne[1];
+    GGML_ASSERT(ne11 <= MMVQ_MAX_BATCH_SIZE && src1->ne[2] == 1 && src1->ne[3] == 1);
 
     for (int i = 0; i < n; ++i) {
         const ggml_tensor * src0 = dsts[i]->src[0];
-        const ggml_tensor * dst  = dsts[i];
-        GGML_ASSERT(dst->src[1] == src1);
-        GGML_ASSERT(ggml_is_quantized(src0->type) && ggml_is_matrix(src0));
-        GGML_ASSERT(src0->nb[0] == ggml_type_size(src0->type));
+        GGML_ASSERT(dsts[i]->src[1] == src1 && ggml_is_matrix(src0) && src0->nb[0] == ggml_type_size(src0->type));
         // the weight padding is not cleared here, see ggml_cuda_mul_mat_vec_q
         GGML_ASSERT(ggml_backend_buffer_get_usage(src0->buffer) != GGML_BACKEND_BUFFER_USAGE_COMPUTE);
-        GGML_ASSERT(dst->type == GGML_TYPE_F32 && ggml_is_contiguous(dst) && dst->ne[0] == src0->ne[1]);
+        GGML_ASSERT(dsts[i]->type == GGML_TYPE_F32 && ggml_is_contiguous(dsts[i]) && dsts[i]->ne[0] == src0->ne[1]);
     }
 
     cudaStream_t stream = ctx.stream();
 
-    ggml_cuda_pool_alloc<char> src1_q8_1(ctx.pool());
-    const int64_t stride_col_y = mmvq_quantize_src1(src1_q8_1, src1, stream) / QK8_1;
+    // src1 is contiguous and 2D, so it is quantized as ne11 rows
+    const int64_t ne10_padded = GGML_PAD(ne10, MATRIX_ROW_PADDING);
+    ggml_cuda_pool_alloc<char> src1_q8_1(ctx.pool(), ne11*ne10_padded * sizeof(block_q8_1)/QK8_1);
+    quantize_row_q8_1_cuda(src1->data, src1->type, src1_q8_1.get(), ne10, ne10, ne10*ne11, ne10*ne11, ne10_padded, ne11, 1, 1, stream);
 
     // one launch per weight type, in the order of first appearance
     bool done[MMVQ_MAX_GROUP_SIZE] = {};
@@ -1748,7 +1789,7 @@ void ggml_cuda_mul_mat_vec_q_group(ggml_backend_cuda_context & ctx, ggml_tensor 
         }
 
         const bool supported = mul_mat_vec_q_group_switch_type(type, [&](auto type_tag) {
-            mul_mat_vec_q_group_switch_ncols_dst<decltype(type_tag)::value>(args, src1_q8_1.get(), ne10, ne11, stride_col_y, stream);
+            mul_mat_vec_q_group_switch_ncols_dst<decltype(type_tag)::value>(args, src1_q8_1.get(), ne10, ne11, ne10_padded/QK8_1, stream);
         });
         GGML_ASSERT(supported);
     }
@@ -1863,8 +1904,14 @@ void ggml_cuda_mul_mat_vec_q(
         }
     }
 
-    ggml_cuda_pool_alloc<char> src1_q8_1(ctx.pool());
-    const int64_t ne10_padded = mmvq_quantize_src1(src1_q8_1, src1, stream);
+    const int64_t ne10_padded = GGML_PAD(ne10, MATRIX_ROW_PADDING);
+    ggml_cuda_pool_alloc<char> src1_q8_1(ctx.pool(), ne13*ne12 * ne11*ne10_padded * sizeof(block_q8_1)/QK8_1);
+    {
+        const int64_t s11 = src1->nb[1] / ts_src1;
+        const int64_t s12 = src1->nb[2] / ts_src1;
+        const int64_t s13 = src1->nb[3] / ts_src1;
+        quantize_row_q8_1_cuda(src1->data, src1->type, src1_q8_1.get(), ne10, s11, s12, s13, ne10_padded, ne11, ne12, ne13, stream);
+    }
 
     const int64_t s01 = src0->nb[1] / ts_src0;
     const int64_t s11 = ne10_padded / QK8_1;
