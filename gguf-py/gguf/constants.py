@@ -1541,9 +1541,9 @@ class MODEL_TENSOR(IntEnum):
     NEXTN_HC_HEAD_UP       = auto()
     # eagle3
     FC                     = auto()  # feature fusion layer
-    FC_NORM                = auto()  # per-feature normalization before fusion
     D2T                    = auto()  # draft to target vocabulary mapping
     # dspark
+    FC_NORM                = auto()  # per-feature normalization before fusion
     DSPARK_MARKOV_W1       = auto()  # markov head: prev-token embed
     DSPARK_MARKOV_W2       = auto()  # markov head: bias projection
     DSPARK_CONF_PROJ       = auto()  # confidence head
@@ -6713,10 +6713,10 @@ MODEL_TENSORS: dict[MODEL_ARCH, list[MODEL_TENSOR]] = {
         MODEL_TENSOR.FFN_DOWN_SHEXP,
         MODEL_TENSOR.FFN_UP_SHEXP,
         MODEL_TENSOR.FC,
-        MODEL_TENSOR.FC_NORM,
         MODEL_TENSOR.ENC_OUTPUT_NORM,
         MODEL_TENSOR.D2T,
         # optional DSpark heads
+        MODEL_TENSOR.FC_NORM,
         MODEL_TENSOR.DSPARK_MARKOV_W1,
         MODEL_TENSOR.DSPARK_MARKOV_W2,
         MODEL_TENSOR.DSPARK_CONF_PROJ,
