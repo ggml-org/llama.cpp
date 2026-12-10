@@ -426,76 +426,40 @@ struct ggml_backend_openvino_buffer_context {
         }
     }
 
-#ifndef _WIN32
-    bool try_allocate_spill_file_mapping(bool & attempted) {
-        attempted = false;
-        const char * spill_dir =
-            ggml_openvino_model_cache_only() ? nullptr : ggml_openvino_getenv_str("GGML_OPENVINO_SPILL_DIR");
-        if (spill_dir == nullptr) {
+    // GGML_OPENVINO_COMPILE_MEM_SPILL: back the buffer with a spill file. Returns false when the file cannot be
+    // made; the caller then uses anonymous memory.
+    bool try_allocate_spill_buffer(const double spill) {
+#ifdef _WIN32
+        char temp_dir[MAX_PATH + 1] = "";  // GetTempPathA does not throw, unlike std::filesystem
+        GetTempPathA(sizeof(temp_dir), temp_dir);
+        const char * spill_dir = ggml_openvino_getenv_str("GGML_OPENVINO_COMPILE_MEM_SPILL_DIR", temp_dir);
+#else
+        const char * spill_dir = ggml_openvino_getenv_str("GGML_OPENVINO_COMPILE_MEM_SPILL_DIR", "/var/tmp");
+#endif
+        data = ggml_openvino_spill_map(size, spill_dir);
+        if (data == nullptr) {
             return false;
         }
 
-        attempted = true;
-
-        // Disk-backed weight buffer: back the repacked weights with a temp file via MAP_SHARED
-        // instead of anonymous memory. Anonymous pages can only be evicted to swap, so the
-        // repacked buffer stays pinned alongside the mmap'd source and both are resident at once
-        // -- that double residency is the load-time peak. File-backed pages are reclaimable: the
-        // kernel can write them back and drop them under pressure, then re-read on demand, so RSS
-        // becomes a working set rather than the whole buffer. The file is unlinked immediately,
-        // so it disappears when the process exits.
-        //
-        // The directory must be real storage. Pointing this at a tmpfs mount (/tmp on many
-        // systems) backs the "spill" with RAM and makes matters worse.
-        char path[PATH_MAX];
-        snprintf(path, sizeof(path), "%s/ggml-ov-weights-%d-XXXXXX", spill_dir, (int) getpid());
-        int fd = mkstemp(path);
-        if (fd < 0) {
-            GGML_LOG_ERROR("%s: mkstemp(%s) failed: %s\n", __func__, path, strerror(errno));
-            return false;
-        }
-
-        unlink(path);  // anonymous-but-file-backed: freed on process exit
-        if (ftruncate(fd, (off_t) size) != 0) {
-            GGML_LOG_ERROR("%s: ftruncate(%zu) failed: %s\n", __func__, size, strerror(errno));
-            close(fd);
-            return false;
-        }
-
-        void * mapping = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-        close(fd);  // the mapping keeps the file alive
-        if (mapping == MAP_FAILED) {
-            GGML_LOG_ERROR("%s: mmap(%zu) failed: %s\n", __func__, size, strerror(errno));
-            return false;
-        }
-
-        data = mapping;
-        spill_mapping = mapping;
+        spill_mapping = data;
         spill_size = size;
-        GGML_LOG_INFO("%s: weight buffer spilled to %s (%zu MB, file-backed)\n", __func__, spill_dir,
-                      size / BYTES_PER_MIB);
+        spill_file = true;
+        GGML_LOG_INFO("%s: buffer spilled to %s (%zu MB, file-backed)\n", __func__, spill_dir, size / BYTES_PER_MIB);
+        spill_budget = ggml_openvino_spill_resident_budget(size, spill);
         ov_buffer = std::make_shared<ov::Tensor>(ov::element::u8, ov::Shape{size}, data);
         return true;
     }
-#endif
 
     bool allocate_anonymous_buffer() {
-#ifdef _WIN32
-        if (!ggml_openvino_model_cache_only() && ggml_openvino_getenv_str("GGML_OPENVINO_SPILL_DIR")) {
-            GGML_LOG_WARN("%s: GGML_OPENVINO_SPILL_DIR is not supported on Windows, ignoring\n", __func__);
-        }
-
         // Anonymous OS memory reads as zero without being touched, so a buffer becomes resident only as it
         // is written: a weight buffer tensor by tensor while the model loads, the host-untouched prefill
         // compute buffer never.
+#ifdef _WIN32
         data = VirtualAlloc(nullptr, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
         if (data == nullptr) {
             return false;
         }
 #else
-        // Anonymous OS memory reads as zero without being touched, so a buffer becomes resident only as it
-        // is written: a weight buffer tensor by tensor while the model loads, the host-untouched prefill
-        // compute buffer never.
         void * mapping = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (mapping == MAP_FAILED) {
             return false;
@@ -517,24 +481,26 @@ struct ggml_backend_openvino_buffer_context {
         // demand-zero pages instead (no L0, no memset) so they stay non-resident. KV and small
         // I/O buffers keep the L0 host tensor for zero-copy import (decode throughput).
         const bool strict_mmap = device_name == OPENVINO_NPU_DEVICE_NAME && ggml_openvino_self_contained_mmap_enabled();
-        // 2 GiB keeps a large-context KV cache (~1 GiB at ctx 8K) on L0 while the bigger prefill
-        // compute buffer still goes lazy.
+        const double spill = ggml_openvino_spill_fraction();
+        // Buffers of at least this size skip L0 host memory, in two cases: in strict mmap mode they go lazy
+        // (spill file when the spill is on, else demand-zero pages); on Windows NPU with the spill on they take
+        // the spill file. The buffer usage is not known at allocation, so this is any buffer of that size: the
+        // weights, and also a large KV cache or compute buffer. 2 GiB keeps a large-context KV cache (~1 GiB at
+        // ctx 8K) on L0 while the bigger prefill compute buffer still goes lazy.
         const size_t lazy_host_threshold = ggml_openvino_lazy_host_threshold_bytes();
-        const bool lazy_host_alloc = lazy || (strict_mmap && size >= lazy_host_threshold);
+        bool spill_big = false;
+#ifdef _WIN32
+        spill_big = device_name == OPENVINO_NPU_DEVICE_NAME && spill > 0;
+#endif
+        const bool lazy_host_alloc = lazy || ((strict_mmap || spill_big) && size >= lazy_host_threshold);
 
         if (try_allocate_npu_l0_host_buffer(lazy_host_alloc)) {
             return true;
         }
 
-#ifndef _WIN32
-        bool spill_attempted = false;
-        if (try_allocate_spill_file_mapping(spill_attempted)) {
+        if (spill > 0 && try_allocate_spill_buffer(spill)) {
             return true;
         }
-        if (spill_attempted) {
-            return false;
-        }
-#endif
 
         return allocate_anonymous_buffer();
     }
