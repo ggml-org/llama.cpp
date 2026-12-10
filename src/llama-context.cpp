@@ -1834,7 +1834,6 @@ bool llama_context::set_adapter_cvec(
 
     bool res = cvec->apply(model, data, len, n_embd, il_start, il_end);
 
-    gf_res_prev_active = nullptr;
     sched_need_reserve = true;
 
     return res;
@@ -1847,7 +1846,6 @@ bool llama_context::set_adapter_cvec_ortho(
 
     cvec->set_ortho(ortho, dose);
 
-    gf_res_prev_active = nullptr;
     sched_need_reserve = true;
 
     return true;
