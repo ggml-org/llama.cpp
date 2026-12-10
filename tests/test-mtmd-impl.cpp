@@ -17,15 +17,18 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <iostream>
 #include <iterator>
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -58,6 +61,316 @@ struct test_registry {
     static const test_registry test_registry_ ## name(#name, &name);  \
     static void name(testing & t)
 
+
+MAKE_TEST(test_reference_prefix_cache) {
+    mtmd_prefix_cache<int, int> cache;
+    const auto put = [&](int key, size_t size, int value = -1) {
+        const int stored = value < 0 ? key : value;
+        return cache.save(key, size, [&](int & state, uint8_t * data) {
+            state = stored;
+            std::fill_n(data, size, (uint8_t) stored);
+            return true;
+        });
+    };
+    const auto get = [&](int key, int expected = -1) {
+        const int want = expected < 0 ? key : expected;
+        return cache.restore(key, [&](int state, const uint8_t * data, size_t size) {
+            return (state == want && std::all_of(data, data + size, [&](uint8_t value) { return value == (uint8_t) want; }))
+                    ? mtmd_prefix_load::ok : mtmd_prefix_load::corrupt;
+        }, [] { return true; });
+    };
+    cache.set_limit(64);
+    t.assert_true(put(1, 32));
+    t.assert_true(put(1, 16));
+    t.assert_true(put(2, 32));
+    t.assert_true(put(3, 16));
+    t.assert_true(get(1) == mtmd_prefix_result::hit && get(2) == mtmd_prefix_result::hit && get(3) == mtmd_prefix_result::hit);
+
+    // LRU recency: touch 1 and 3 so 2 becomes least-recently-used, then insert 4 (32 bytes -> evicts 2, keeps 1 & 3)
+    t.assert_true(get(1) == mtmd_prefix_result::hit);
+    t.assert_true(get(3) == mtmd_prefix_result::hit);
+    t.assert_true(put(4, 32));
+    t.assert_true(get(2) == mtmd_prefix_result::miss);
+    t.assert_true(get(1) == mtmd_prefix_result::hit && get(3) == mtmd_prefix_result::hit && get(4) == mtmd_prefix_result::hit);
+
+    // Same-key refresh failure preserves the existing valid entry and does not evict peers
+    t.assert_true(!cache.save(1, 16, [](int &, uint8_t *) { return false; }));
+    t.assert_true(get(1) == mtmd_prefix_result::hit && get(3) == mtmd_prefix_result::hit && get(4) == mtmd_prefix_result::hit);
+
+    // Shrinking limit evicts LRU entries (3 is LRU after touching 1, 3, 4 -> touch 1 and 4 so 3 is evicted)
+    t.assert_true(get(1) == mtmd_prefix_result::hit);
+    t.assert_true(get(4) == mtmd_prefix_result::hit);
+    cache.set_limit(48);
+    t.assert_true(get(3) == mtmd_prefix_result::miss);
+    t.assert_true(get(1) == mtmd_prefix_result::hit && get(4) == mtmd_prefix_result::hit);
+    cache.set_limit(0);
+    t.assert_true(!cache.enabled());
+    t.assert_true(get(1) == mtmd_prefix_result::miss && get(4) == mtmd_prefix_result::miss);
+
+    // Oversized entry (> limit) leaves existing entries intact
+    cache.set_limit(64);
+    t.assert_true(put(1, 32));
+    t.assert_true(get(1) == mtmd_prefix_result::hit);
+    t.assert_true(put(2, 40));
+    t.assert_true(get(1) == mtmd_prefix_result::miss && get(2) == mtmd_prefix_result::hit);
+    t.assert_true(!put(3, 65));
+    t.assert_true(get(2) == mtmd_prefix_result::hit);
+
+    // Transient restore miss (e.g. KV pool contention) preserves the shared entry while resetting caller state
+    int live = 0;
+    t.assert_true(cache.save(4, 8, [](int & state, uint8_t * data) { state = 7; std::fill_n(data, 8, (uint8_t) 7); return true; }));
+    t.assert_true(cache.restore(4, [&](int state, const uint8_t *, size_t) {
+        live = state;
+        return mtmd_prefix_load::transient_miss;
+    }, [&] {
+        live = 0;
+        return true;
+    }) == mtmd_prefix_result::miss && live == 0);
+    t.assert_true(get(4, 7) == mtmd_prefix_result::hit);
+
+    // Corrupt restore drops entry and invokes reset callback
+    const auto fail_corrupt = [&](bool can_reset) {
+        return cache.restore(4, [&](int state, const uint8_t *, size_t) {
+            live = state;
+            return mtmd_prefix_load::corrupt;
+        }, [&] {
+            live = 0;
+            return can_reset;
+        });
+    };
+    t.assert_true(fail_corrupt(true) == mtmd_prefix_result::miss && live == 0);
+    t.assert_true(get(4, 7) == mtmd_prefix_result::miss);
+    t.assert_true(cache.save(4, 8, [](int & state, uint8_t *) { state = 7; return true; }));
+    t.assert_true(fail_corrupt(false) == mtmd_prefix_result::error);
+
+    // Stale corrupt restore must NOT evict a newer replacement saved while load() ran outside the lock
+    t.assert_true(put(4, 8, 7));
+    t.assert_true(cache.restore(4, [&](int state, const uint8_t *, size_t) {
+        t.assert_true(state == 7);
+        // Simulate another slot refreshing key 4 while this slot's load() is in flight
+        t.assert_true(put(4, 8, 9));
+        return mtmd_prefix_load::corrupt;
+    }, [] { return true; }) == mtmd_prefix_result::miss);
+    t.assert_true(get(4, 9) == mtmd_prefix_result::hit);
+
+    // Concurrent multi-thread save/restore/clear/set_limit stress check
+    cache.set_limit(256);
+    std::atomic<bool> ok{ true };
+    std::vector<std::thread> workers;
+    for (int tid = 0; tid < 4; ++tid) {
+        workers.emplace_back([&, tid] {
+            for (int iter = 0; iter < 200; ++iter) {
+                const int k = (tid * 3 + iter) % 8;
+                const uint8_t fill = (uint8_t) (k + 1);
+                cache.save(k, 32, [&](int & state, uint8_t * data) {
+                    state = k;
+                    std::fill_n(data, 32, fill);
+                    return true;
+                });
+                const auto res = cache.restore(k, [&](int state, const uint8_t * data, size_t size) {
+                    if (state != k || size != 32 ||
+                            !std::all_of(data, data + size, [&](uint8_t b) { return b == fill; })) {
+                        ok.store(false);
+                        return mtmd_prefix_load::corrupt;
+                    }
+                    return mtmd_prefix_load::ok;
+                }, [] { return true; });
+                if (res == mtmd_prefix_result::error) {
+                    ok.store(false);
+                }
+                if (iter % 50 == 0) {
+                    cache.set_limit((iter % 100 == 0) ? 128 : 256);
+                }
+                if (iter % 75 == 0 && tid == 0) {
+                    cache.clear();
+                }
+            }
+        });
+    }
+    for (auto & th : workers) {
+        th.join();
+    }
+    t.assert_true(ok.load());
+    cache.clear();
+
+    // Shared cache C API lifecycle & null safety
+    mtmd_helper_gen_audio_cache * c_cache = mtmd_helper_gen_audio_cache_init(1024);
+    t.assert_true(c_cache != nullptr);
+    mtmd_helper_gen_audio_cache_set_limit(c_cache, 2048);
+    mtmd_helper_gen_audio_cache_clear(c_cache);
+    mtmd_helper_gen_audio_cache_free(c_cache);
+    mtmd_helper_gen_audio_cache_clear(nullptr);
+    mtmd_helper_gen_audio_cache_set_limit(nullptr, 0);
+    mtmd_helper_gen_audio_cache_free(nullptr);
+    mtmd_helper_gen_audio_set_reference_cache(nullptr, nullptr);
+
+    // Opaque C state snapshot API null/invalid boundary checks
+    uint8_t buf[64] = {};
+    t.assert_true(mtmd_gen_state_get_size(nullptr, nullptr) == 0);
+    t.assert_true(mtmd_gen_state_get_data(nullptr, nullptr, buf, sizeof(buf)) == 0);
+    t.assert_true(mtmd_gen_state_set_data(nullptr, nullptr, buf, sizeof(buf)) == 0);
+}
+
+MAKE_TEST(test_reference_prefix_key) {
+    const int ctx_a = 0, ctx_b = 0, mctx_a = 0, mctx_b = 0;
+    mtmd_reference_key key{ {}, {}, {}, {}, 1, 2, 4, { &ctx_a, &mctx_a, true, 256, 32, 2, 2 } };
+    key.audio[0] = 1;
+    key.transcript[0] = 2;
+    key.rows[0] = 3;
+    key.codes[0] = 4;
+    const auto miss = [&](auto change) {
+        auto candidate = key;
+        change(candidate);
+        t.assert_true(!(candidate == key));
+    };
+    miss([](auto & value) { ++value.audio[0]; });
+    miss([](auto & value) { ++value.transcript[0]; });
+    miss([](auto & value) { ++value.rows[0]; });
+    miss([](auto & value) { ++value.codes[0]; });
+    miss([](auto & value) { ++value.seed; });
+    miss([](auto & value) { value.head = 0; value.end = 3; });
+    miss([&](auto & value) { value.context = { &ctx_b, &mctx_a, true, 256, 32, 2, 2 }; });
+    miss([&](auto & value) { value.context = { &ctx_a, &mctx_b, true, 256, 32, 2, 2 }; });
+    miss([&](auto & value) { value.context = { &ctx_a, &mctx_a, false, 256, 32, 2, 2 }; });
+}
+
+MAKE_TEST(test_drama3_state_snapshot) {
+    constexpr size_t n_layers = 2;
+    constexpr int64_t kv_dim = 8;
+    constexpr int64_t kv_rows_max = 16;
+    constexpr size_t n_codec_slots = 2;
+
+    const auto make_state = [&]() {
+        mtmd_subctx_gen_state st;
+        const size_t n_tensors = 1 + 2 * n_layers + n_codec_slots;
+        ggml_init_params params = {
+            /* mem_size   */ ggml_tensor_overhead() * (n_tensors + 2),
+            /* mem_buffer */ nullptr,
+            /* no_alloc   */ true,
+        };
+        st.ctx_data.reset(ggml_init(params));
+        t.assert_true(st.ctx_data != nullptr);
+        st.slots.push_back(ggml_new_tensor_2d(st.ctx_data.get(), GGML_TYPE_F32, 1, 1));
+        for (size_t i = 0; i < 2 * n_layers; ++i) {
+            st.slots.push_back(ggml_new_tensor_2d(st.ctx_data.get(), GGML_TYPE_F32, kv_dim, kv_rows_max));
+        }
+        for (size_t i = 0; i < n_codec_slots; ++i) {
+            st.slots.push_back(ggml_new_tensor_2d(st.ctx_data.get(), GGML_TYPE_F32, 4, 6));
+        }
+        st.buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(st.ctx_data.get(), ggml_backend_cpu_buffer_type()));
+        t.assert_true(st.buf != nullptr);
+        st.reset();
+        return st;
+    };
+
+    mtmd_subctx_gen_state src = make_state();
+    // pos == 0 (uninitialized / cold) must return 0
+    t.assert_true(mtmd_drama3_state_get_size(&src, n_layers) == 0);
+
+    // Non-integer and out-of-range positions must be rejected
+    for (float bad_pos : { -1.0f, 0.0f, 3.5f, 4096.0f, 17.0f }) {
+        ggml_backend_tensor_set(src.slots[0], &bad_pos, 0, sizeof(bad_pos));
+        t.assert_true(mtmd_drama3_state_get_size(&src, n_layers) == 0);
+    }
+
+    // Populate valid state: 5 evaluated rows + non-default RNG + non-zero codec scratch
+    constexpr int32_t n_rows = 5;
+    const float pos_val = (float) n_rows;
+    ggml_backend_tensor_set(src.slots[0], &pos_val, 0, sizeof(pos_val));
+    std::vector<std::vector<float>> expected_kv(2 * n_layers);
+    for (size_t i = 0; i < 2 * n_layers; ++i) {
+        std::vector<float> vals(kv_dim * kv_rows_max, -99.0f);
+        for (int32_t r = 0; r < n_rows; ++r) {
+            for (int64_t c = 0; c < kv_dim; ++c) {
+                vals[r * kv_dim + c] = (float) ((i + 1) * 100 + r * 10 + c);
+            }
+        }
+        ggml_backend_tensor_set(src.slots[1 + i], vals.data(), 0, vals.size() * sizeof(float));
+        expected_kv[i].assign(vals.begin(), vals.begin() + n_rows * kv_dim);
+    }
+    src.rng.seed(12345u);
+    for (int i = 0; i < 17; ++i) {
+        (void) src.rng();
+    }
+
+    const size_t sz = mtmd_drama3_state_get_size(&src, n_layers);
+    t.assert_true(sz > 32);
+    std::vector<uint8_t> snap(sz + 32, 0xA5);
+    t.assert_true(mtmd_drama3_state_get_data(&src, n_layers, snap.data(), sz - 1) == 0);
+    t.assert_true(mtmd_drama3_state_get_data(&src, n_layers, snap.data(), snap.size()) == sz);
+
+    // Prepare a dirty destination state (stale pos, KV, RNG, and non-zero Fish DAC codec slots)
+    mtmd_subctx_gen_state dst = make_state();
+    const float dirty_pos = 9.0f;
+    ggml_backend_tensor_set(dst.slots[0], &dirty_pos, 0, sizeof(dirty_pos));
+    for (size_t i = 0; i < 2 * n_layers; ++i) {
+        std::vector<float> dirty(kv_dim * kv_rows_max, 777.0f);
+        ggml_backend_tensor_set(dst.slots[1 + i], dirty.data(), 0, dirty.size() * sizeof(float));
+    }
+    for (size_t i = 0; i < n_codec_slots; ++i) {
+        std::vector<float> dirty_codec(4 * 6, 42.0f);
+        ggml_backend_tensor_set(dst.slots[1 + 2 * n_layers + i], dirty_codec.data(), 0, dirty_codec.size() * sizeof(float));
+    }
+    dst.rng.seed(99999u);
+
+    // Oversized input buffer (size > total) must succeed and return exact bytes consumed
+    t.assert_true(mtmd_drama3_state_set_data(&dst, n_layers, snap.data(), sz + 17) == sz);
+
+    // Verify restored pos, KV rows, zeroed codec slots, and exact RNG continuation
+    float out_pos = 0.0f;
+    ggml_backend_tensor_get(dst.slots[0], &out_pos, 0, sizeof(out_pos));
+    t.assert_true(out_pos == pos_val);
+    for (size_t i = 0; i < 2 * n_layers; ++i) {
+        std::vector<float> got(n_rows * kv_dim, 0.0f);
+        ggml_backend_tensor_get(dst.slots[1 + i], got.data(), 0, got.size() * sizeof(float));
+        t.assert_true(got == expected_kv[i]);
+    }
+    for (size_t i = 0; i < n_codec_slots; ++i) {
+        std::vector<float> got_codec(4 * 6, -1.0f);
+        ggml_backend_tensor_get(dst.slots[1 + 2 * n_layers + i], got_codec.data(), 0, got_codec.size() * sizeof(float));
+        t.assert_true(std::all_of(got_codec.begin(), got_codec.end(), [](float v) { return v == 0.0f; }));
+    }
+    std::mt19937 expected_rng = src.rng;
+    for (int i = 0; i < 10; ++i) {
+        t.assert_true(dst.rng() == expected_rng());
+    }
+
+    // Corrupt header / payload rejection checks + strong atomicity (dst remains completely unmodified)
+    const std::mt19937 saved_rng_before_corrupt = dst.rng;
+    t.assert_true(mtmd_drama3_state_set_data(&dst, n_layers, snap.data(), 16) == 0);
+    t.assert_true(mtmd_drama3_state_set_data(&dst, n_layers, snap.data(), sz - 1) == 0);
+    t.assert_true(mtmd_drama3_state_set_data(&dst, n_layers + 1, snap.data(), sz) == 0);
+
+    auto test_corrupt = [&](auto mutate) {
+        std::vector<uint8_t> bad(snap.begin(), snap.begin() + sz);
+        mutate(bad);
+        t.assert_true(mtmd_drama3_state_set_data(&dst, n_layers, bad.data(), bad.size()) == 0);
+    };
+    test_corrupt([](std::vector<uint8_t> & b) { b[0] ^= 0xFF; });  // bad magic
+    test_corrupt([](std::vector<uint8_t> & b) { b[4] ^= 0x01; });  // bad version
+    test_corrupt([](std::vector<uint8_t> & b) { int32_t r = 0; std::memcpy(b.data() + 8, &r, 4); });   // n_rows == 0
+    test_corrupt([](std::vector<uint8_t> & b) { int32_t r = 17; std::memcpy(b.data() + 8, &r, 4); });  // n_rows > ne[1]
+    test_corrupt([](std::vector<uint8_t> & b) { uint64_t k = 1; std::memcpy(b.data() + 16, &k, 8); }); // bad kv_bytes
+    test_corrupt([](std::vector<uint8_t> & b) { uint64_t r = 0; std::memcpy(b.data() + 24, &r, 8); }); // rng_bytes == 0
+    test_corrupt([](std::vector<uint8_t> & b) { b.back() = '!'; }); // invalid RNG token
+
+    // Verify dst was left completely untouched by all failed restores
+    float after_pos = -1.0f;
+    ggml_backend_tensor_get(dst.slots[0], &after_pos, 0, sizeof(after_pos));
+    t.assert_true(after_pos == pos_val);
+    for (size_t i = 0; i < 2 * n_layers; ++i) {
+        std::vector<float> got(n_rows * kv_dim, 0.0f);
+        ggml_backend_tensor_get(dst.slots[1 + i], got.data(), 0, got.size() * sizeof(float));
+        t.assert_true(got == expected_kv[i]);
+    }
+    for (size_t i = 0; i < n_codec_slots; ++i) {
+        std::vector<float> got_codec(4 * 6, -1.0f);
+        ggml_backend_tensor_get(dst.slots[1 + 2 * n_layers + i], got_codec.data(), 0, got_codec.size() * sizeof(float));
+        t.assert_true(std::all_of(got_codec.begin(), got_codec.end(), [](float v) { return v == 0.0f; }));
+    }
+    std::mt19937 expected_after = saved_rng_before_corrupt;
+    t.assert_true(dst.rng() == expected_after());
+}
 
 //
 // mtmd_image

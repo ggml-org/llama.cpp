@@ -341,6 +341,26 @@ MTMD_API mtmd_helper_gen_audio * mtmd_helper_gen_audio_init(
                                     struct llama_context * lctx,
                                     struct mtmd_context * mctx);
 
+typedef struct mtmd_helper_gen_audio_cache mtmd_helper_gen_audio_cache;
+
+// Process-local, thread-safe LRU cache for audio generation reference checkpoints,
+// shareable across multiple mtmd_helper_gen_audio instances (e.g. server slots) that share
+// the same llama_context and mtmd_context. Entries are keyed by context identity, so helpers
+// using different contexts never reuse each other's checkpoints; clear or free the cache
+// before destroying or recreating those contexts, or when adapters, control vectors, or other
+// mutable llama_context state changes. Zero disables caching and drops all entries.
+MTMD_API mtmd_helper_gen_audio_cache * mtmd_helper_gen_audio_cache_init(size_t max_bytes);
+MTMD_API void mtmd_helper_gen_audio_cache_free(mtmd_helper_gen_audio_cache * cache);
+MTMD_API void mtmd_helper_gen_audio_cache_clear(mtmd_helper_gen_audio_cache * cache);
+MTMD_API void mtmd_helper_gen_audio_cache_set_limit(mtmd_helper_gen_audio_cache * cache, size_t max_bytes);
+
+// Attach a shared reference checkpoint cache to this helper (non-owning; NULL detaches).
+// The cache must outlive every attached helper. Call between requests.
+// Use a fixed step_prompt batch size for requests that reuse a checkpoint.
+MTMD_API void mtmd_helper_gen_audio_set_reference_cache(
+                        mtmd_helper_gen_audio * ctx,
+                        mtmd_helper_gen_audio_cache * cache);
+
 MTMD_API void mtmd_helper_gen_audio_free(mtmd_helper_gen_audio * ctx);
 
 MTMD_API void mtmd_helper_gen_audio_reset(mtmd_helper_gen_audio * ctx);
@@ -426,6 +446,32 @@ struct mtmd_helper_resampler_deleter {
 using resampler_ptr = std::unique_ptr<mtmd_helper_resampler, mtmd_helper_resampler_deleter>;
 
 // audio generation-related C++ wrappers
+struct mtmd_helper_gen_audio_cache_deleter {
+    void operator()(mtmd_helper_gen_audio_cache * val) { mtmd_helper_gen_audio_cache_free(val); }
+};
+using gen_audio_cache_ptr = std::unique_ptr<mtmd_helper_gen_audio_cache, mtmd_helper_gen_audio_cache_deleter>;
+struct gen_audio_cache {
+    gen_audio_cache_ptr ptr;
+    void init(size_t max_bytes) {
+        ptr.reset(mtmd_helper_gen_audio_cache_init(max_bytes));
+    }
+    void reset() {
+        ptr.reset();
+    }
+    bool valid() const {
+        return ptr.get() != nullptr;
+    }
+    void clear() {
+        mtmd_helper_gen_audio_cache_clear(ptr.get());
+    }
+    void set_limit(size_t max_bytes) {
+        mtmd_helper_gen_audio_cache_set_limit(ptr.get(), max_bytes);
+    }
+    mtmd_helper_gen_audio_cache * get() const {
+        return ptr.get();
+    }
+};
+
 struct mtmd_helper_gen_audio_deleter {
     void operator()(mtmd_helper_gen_audio * val) { mtmd_helper_gen_audio_free(val); }
 };
@@ -473,6 +519,9 @@ struct gen_audio {
     int32_t max_frames(int32_t n_predict) const {
         const int32_t n_model = mtmd_helper_gen_audio_max_frames(ctx.get());
         return n_predict > 0 ? n_predict : n_model > 0 ? n_model : INT32_MAX;
+    }
+    void set_reference_cache(mtmd_helper_gen_audio_cache * cache) {
+        mtmd_helper_gen_audio_set_reference_cache(ctx.get(), cache);
     }
     void reset() {
         mtmd_helper_gen_audio_reset(ctx.get());

@@ -599,6 +599,17 @@ MTMD_API int32_t          mtmd_gen_state_set_ref(mtmd_context * ctx, mtmd_gen_st
 // valid until the next mtmd_gen_state_set_ref() / mtmd_gen_state_free() on this state
 MTMD_API const int32_t *  mtmd_gen_state_get_ref_codes(const mtmd_gen_state * state, size_t * n_codes);
 
+// Process-local, non-portable opaque snapshot of a model-specific generation state
+// (e.g. Drama 3 audio codebook tower KV and RNG; valid only within the same process/model/backend).
+// Returns the required buffer size in bytes, or 0 if unsupported, state does not belong to ctx,
+// or the state position is 0 or out of range.
+MTMD_API size_t mtmd_gen_state_get_size(mtmd_context * ctx, const mtmd_gen_state * state);
+// Writes an opaque snapshot into dst (size must be >= mtmd_gen_state_get_size). Returns bytes written, or 0 on error.
+MTMD_API size_t mtmd_gen_state_get_data(mtmd_context * ctx, const mtmd_gen_state * state, uint8_t * dst, size_t size);
+// Restores an opaque snapshot from src (size must be >= required snapshot bytes) and clears non-KV
+// streaming scratch state (e.g. codec decode buffers). Returns bytes read, or 0 on error.
+MTMD_API size_t mtmd_gen_state_set_data(mtmd_context * ctx, mtmd_gen_state * state, const uint8_t * src, size_t size);
+
 // defaults tuned for the loaded pipeline, callers override only what they care about
 MTMD_API struct mtmd_gen_inp mtmd_gen_inp_default(const mtmd_context * ctx);
 
