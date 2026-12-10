@@ -315,6 +315,7 @@ struct common_chat_templates {
     bool add_bos;
     bool add_eos;
     bool has_explicit_template;  // Model had builtin template or template overridden was specified.
+    bool tool_choice_hints = true;
     common_peg_tokens specials;
     std::unique_ptr<common_chat_template> template_default;  // always set (defaults to chatml)
     std::unique_ptr<common_chat_template> template_tool_use;
@@ -874,6 +875,10 @@ void common_chat_templates_free(struct common_chat_templates * tmpls) {
 
 void common_chat_templates_set_specials(struct common_chat_templates * tmpls, common_peg_tokens specials) {
     tmpls->specials = std::move(specials);
+}
+
+void common_chat_templates_set_tool_choice_hints(struct common_chat_templates * tmpls, bool enabled) {
+    tmpls->tool_choice_hints = enabled;
 }
 
 bool common_chat_templates_was_explicit(const struct common_chat_templates * tmpls) {
@@ -1739,7 +1744,7 @@ static common_chat_params common_chat_templates_apply_jinja(const struct common_
         return data;
     }
 
-    if (params.add_generation_prompt) {
+    if (params.add_generation_prompt && tmpls->tool_choice_hints) {
         params.tool_choice.apply_prompt_hint(params.messages);
     }
 

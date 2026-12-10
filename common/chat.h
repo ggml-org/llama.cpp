@@ -404,6 +404,8 @@ common_chat_templates_ptr common_chat_templates_init(const struct llama_model * 
 // override special tokens for testing
 void        common_chat_templates_set_specials(struct common_chat_templates * tmpls, common_peg_tokens specials);
 
+void        common_chat_templates_set_tool_choice_hints(struct common_chat_templates * tmpls, bool enabled);
+
 bool        common_chat_templates_was_explicit(const struct common_chat_templates * tmpls);
 std::string common_chat_templates_source(const struct common_chat_templates * tmpls, const std::string & variant = "");
 

@@ -683,6 +683,7 @@ struct common_params {
     bool cors_origins_explicit = false; // for --agent option
 
     bool enable_chat_template = true;
+    bool tool_choice_hints = true;
     bool force_pure_content_parser = false;
     common_reasoning_format reasoning_format = COMMON_REASONING_FORMAT_DEEPSEEK;
     int enable_reasoning = -1; // -1 = auto, 0 = disable, 1 = enable

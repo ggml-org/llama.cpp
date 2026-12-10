@@ -3759,6 +3759,19 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_COMPLETION, LLAMA_EXAMPLE_CLI, LLAMA_EXAMPLE_MTMD}).set_env("LLAMA_ARG_JINJA"));
     add_opt(common_arg(
+        {"--hint-injection"}, "[on|off]",
+        string_format("add tool-choice hints to chat prompts ('on' or 'off', default: '%s')", params.tool_choice_hints ? "on" : "off"),
+        [](common_params & params, const std::string & value) {
+            if (is_truthy(value)) {
+                params.tool_choice_hints = true;
+            } else if (is_falsey(value)) {
+                params.tool_choice_hints = false;
+            } else {
+                throw std::invalid_argument("error: expected 'on' or 'off'");
+            }
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_HINT_INJECTION"));
+    add_opt(common_arg(
         {"--reasoning-format"}, "FORMAT",
         "controls whether thought tags are allowed and/or extracted from the response, and in which format they're returned; one of:\n"
         "- none: leaves thoughts unparsed in `message.content`\n"

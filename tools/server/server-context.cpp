@@ -1717,6 +1717,7 @@ private:
 
             try {
                 chat_templates = common_chat_templates_init(model_tgt, params_base.chat_template);
+                common_chat_templates_set_tool_choice_hints(chat_templates.get(), params_base.tool_choice_hints);
 
                 SRV_TRC("%s: chat template, example_format: '%s'\n", __func__,
                     common_chat_format_example(chat_templates.get(), params_base.use_jinja, params_base.default_template_kwargs).c_str());
