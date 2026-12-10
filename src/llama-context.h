@@ -415,8 +415,11 @@ private:
     // the context passed as llama_context_params::ctx_other, e.g. the target of a draft context, it must outlive this context
     llama_context * ctx_parent = nullptr;
 
-    // the contexts that allocate their graphs in the same compute buffers as this one
-    std::vector<llama_context *> sched_shared_ctxs;
+    // the scheduler is a child of the scheduler of ctx_parent and allocates its graphs in the compute buffers of the parent
+    bool sched_child = false;
+
+    // the contexts whose scheduler is a child of the scheduler of this context
+    std::vector<llama_context *> ctx_children;
 
     sched_params sched_params_cur;
 
