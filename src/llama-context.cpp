@@ -630,6 +630,11 @@ llama_context::llama_context(
             sampling.token_ids_full_vocab[i] = i;
         }
     }
+
+    // registered last, so that a constructor that throws leaves no dangling child in the parent
+    if (sched_child) {
+        ctx_parent->ctx_children.push_back(this);
+    }
 }
 
 llama_context::~llama_context() {
@@ -638,6 +643,9 @@ llama_context::~llama_context() {
 
     // the MoE cache reads its counters from the devices
     moe_cache.reset();
+
+    // the children allocate their graphs in the compute buffers of this context, they must be freed first
+    GGML_ASSERT(ctx_children.empty());
 
     if (sched_child) {
         auto & children = ctx_parent->ctx_children;
@@ -789,10 +797,12 @@ void llama_context::sched_new(const sched_params & params) {
         return;
     }
 
-    llama_context * parent = sched_shared_parent();
+    // a draft context becomes a child of its parent when its first scheduler is created
+    llama_context * parent = sched == nullptr ? sched_shared_parent() : nullptr;
 
-    // the children allocate their graphs in the compute buffers of this scheduler, it is not replaced while they exist
-    GGML_ASSERT(!sched || parent != nullptr || ctx_children.empty());
+    // the children allocate their graphs in the compute buffers of this scheduler, and a child in the ones of its parent:
+    // neither is replaced (only a pipeline parallelism fallback replaces a scheduler, and both run without it)
+    GGML_ASSERT(!sched || (ctx_children.empty() && !sched_child));
 
     ggml_backend_sched_t sched_next = parent != nullptr
         ? ggml_backend_sched_new_child(parent->sched.get(),
@@ -805,11 +815,13 @@ void llama_context::sched_new(const sched_params & params) {
     ggml_backend_sched_set_copy_callback(sched.get(), sched_copy_experts, this);
     ggml_backend_sched_set_realloc_callback(sched.get(), sched_graph_realloc, this);
 
-    if (parent != nullptr && !sched_child) {
+    if (parent != nullptr) {
         sched_child = true;
-        parent->ctx_children.push_back(this);
 
         LLAMA_LOG_INFO("%s: sharing the compute buffers of the parent context\n", __func__);
+
+        // the first reservation can grow the shared compute buffers
+        sched_sync_family();
     }
 
     sched_params_cur = params;
@@ -847,14 +859,21 @@ llama_context * llama_context::sched_shared_parent() const {
     return parent;
 }
 
+void llama_context::sched_sync_family() {
+    llama_context * root = sched_child ? ctx_parent : this;
+    if (root != this) {
+        ggml_backend_sched_synchronize(root->sched.get());
+    }
+    for (llama_context * child : root->ctx_children) {
+        if (child != this) {
+            ggml_backend_sched_synchronize(child->sched.get());
+        }
+    }
+}
+
 void llama_context::sched_reserve() {
     // the contexts that share the compute buffers must be done with them, before this context uses or grows them
-    if (sched_child) {
-        ggml_backend_sched_synchronize(ctx_parent->sched.get());
-    }
-    for (llama_context * child : ctx_children) {
-        ggml_backend_sched_synchronize(child->sched.get());
-    }
+    sched_sync_family();
 
     if (!sched_need_reserve) {
         return;
