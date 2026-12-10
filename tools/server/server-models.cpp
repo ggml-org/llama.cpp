@@ -1440,6 +1440,22 @@ static bool is_spawn_env_allowed(const common_preset_context & ctx, const std::s
     return false;
 }
 
+std::map<std::string, std::string> server_models_spawn_env() {
+    common_preset_context ctx(LLAMA_EXAMPLE_SERVER);
+    std::map<std::string, std::string> out;
+    for (const auto & kv : get_environment()) {
+        const size_t eq = kv.find('=');
+        if (eq == std::string::npos || eq == 0) {
+            continue;
+        }
+        std::string key = kv.substr(0, eq);
+        if (is_spawn_env_allowed(ctx, key)) {
+            out[key] = kv.substr(eq + 1);
+        }
+    }
+    return out;
+}
+
 std::string server_models::spawn(const spawn_options & opts) {
     // parse the args the way the child will
     std::vector<std::string> args = { "llama-server" };

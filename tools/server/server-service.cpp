@@ -138,6 +138,37 @@ server_service_response server_service_request(const std::string & sock, const s
     return { res->status, res->body };
 }
 
+void server_service_stream(const std::string & sock, const std::string & path, const std::map<std::string, std::string> & params,
+                           const std::function<void(const char *, size_t)> & on_data) {
+    httplib::Client cli(sock);
+    cli.set_address_family(AF_UNIX);
+    cli.set_connection_timeout(2, 0);
+    // a followed stream is quiet while the model idles
+    cli.set_read_timeout(std::chrono::hours(24));
+
+    int status = 0;
+    std::string error_body;
+    auto res = cli.Get(path, httplib::Params(params.begin(), params.end()), httplib::Headers(),
+        [&](const httplib::Response & r) {
+            status = r.status;
+            return true;
+        },
+        [&](const char * data, size_t len) {
+            if (status == 200) {
+                on_data(data, len);
+            } else {
+                error_body.append(data, len);
+            }
+            return true;
+        });
+    if (!res) {
+        throw std::runtime_error("cannot reach the service at " + sock + ": " + httplib::to_string(res.error()));
+    }
+    if (status != 200) {
+        throw std::runtime_error("status " + std::to_string(status) + ": " + error_body);
+    }
+}
+
 //
 // routes
 //

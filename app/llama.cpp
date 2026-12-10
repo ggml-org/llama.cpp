@@ -11,10 +11,11 @@
 extern const char * LICENSES[];
 
 // visible
-int llama_server(int argc, char ** argv);
+int llama_serve(int argc, char ** argv);
 int llama_cli(int argc, char ** argv);
 
 // hidden
+int llama_server(int argc, char ** argv);
 int llama_completion(int argc, char ** argv);
 int llama_bench(int argc, char ** argv);
 int llama_batched_bench(int argc, char ** argv);
@@ -63,11 +64,12 @@ struct command {
 #endif
 
 static const command cmds[] = {
-    {"serve",         "HTTP API server",                                    {"server"},   false,         llama_server       },
+    {"serve",         "HTTP API server",                                    {"server"},   false,         llama_serve        },
     {"cli",           "Command-line interactive interface",                 {"client"},   false,         llama_cli          },
     {"update",        "Update llama to the latest release",                 {},           UPDATE_HIDDEN, llama_update       },
     {"download",      "Download a model",                                   {"get"},      false,         llama_download     },
     {"service",       "Manage the background server",                       {},           false,         llama_service      },
+    {"serve-child",   "HTTP API server instance started by a router",       {},           true,          llama_server       },
     {"completion",    "Text completion",                                    {"complete"}, true,          llama_completion   },
     {"bench",         "Benchmark prompt processing and text generation",    {},           true,          llama_bench        },
     {"batched-bench", "Benchmark batched decoding performance",             {},           true,          llama_batched_bench},
