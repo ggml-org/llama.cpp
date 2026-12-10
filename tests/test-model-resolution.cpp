@@ -6,6 +6,8 @@
 #include "arg.h"
 #include "common.h"
 #include "download.h"
+#include "hf-cache.h"
+#include "hf-plan.h"
 #include "http.h"
 #include "log.h"
 
@@ -444,6 +446,71 @@ static void test_plan_partials() {
     REQUIRE(fs::path(parts[1].path).lexically_normal() == (blobs / "0000000000000000000000000000000000000003.downloadInProgress").lexically_normal());
 
     fs::remove_all(cache_dir / "models--test--partial");
+    g_repos.clear();
+}
+
+//
+// the provider task DTO and finalization: the fields the generic downloader
+// consumes, and the context miss paths fail loudly
+//
+
+static void test_hf_plan_task() {
+    namespace fs = std::filesystem;
+
+    printf("test-model-resolution: HF plan task\n");
+
+    g_context = "HF plan task";
+    g_repos.clear();
+    g_repos["test/task"] = { "model-Q4_0.gguf" };
+
+    const auto result = hf_plan::get_plan(model_ref("test/task:Q4_0"), {});
+    const auto & file = result.plan.primary;
+
+    // the neutral plan is a field-by-field projection of the HF listing
+    const auto repo_files = hf_cache::get_repo_files("test/task", "");
+    REQUIRE(repo_files.size() == 1);
+    const auto & hf_file = repo_files.front();
+    REQUIRE(file.path       == hf_file.path);
+    REQUIRE(file.url        == hf_file.url);
+    REQUIRE(file.local_path == hf_file.local_path);
+    REQUIRE(file.final_path == hf_file.final_path);
+
+    const common_download_opts opts;
+    const auto task = hf_plan::make_task(result.context, file, opts);
+
+    REQUIRE(task.url == file.url);
+    REQUIRE(task.local_path == file.local_path);
+    REQUIRE(task.skip_etag);
+    REQUIRE(task.lock_path == hf_cache::get_lock_path(hf_file.repo_id, hf_file.oid));
+    REQUIRE(task.alt_path == file.final_path);
+
+    common_download_task url_task;
+    REQUIRE(!url_task.skip_etag);
+
+    cache_put("test/task", "model-Q4_0.gguf");
+    REQUIRE(hf_plan::finalize(result.context, file) == file.final_path);
+
+    // a context miss is a provider wiring bug, so it must fail loudly
+    common_model_file missing;
+    missing.path = "missing.gguf";
+
+    bool task_missed = false;
+    try {
+        hf_plan::make_task(result.context, missing, opts);
+    } catch (const std::exception &) {
+        task_missed = true;
+    }
+    REQUIRE(task_missed);
+
+    bool finalize_missed = false;
+    try {
+        hf_plan::finalize(result.context, missing);
+    } catch (const std::exception &) {
+        finalize_missed = true;
+    }
+    REQUIRE(finalize_missed);
+
+    fs::remove_all(cache_dir / "models--test--task");
     g_repos.clear();
 }
 
@@ -2950,6 +3017,7 @@ int main(void) {
 
     test_plan_resolution();
     test_plan_partials();
+    test_hf_plan_task();
     test_sidecar_removal();
     test_shared_removal();
     test_real_repos();

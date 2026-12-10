@@ -1,7 +1,5 @@
 #pragma once
 
-#include "hf-cache.h"
-
 #include <string>
 #include <vector>
 #include <functional>
@@ -70,16 +68,9 @@ struct common_download_task {
     std::string url;
     std::string local_path;
     std::function<void()> on_done;
-    bool is_hf = false;
+    bool skip_etag = false;
     std::string lock_path;
     std::string alt_path; // HF snapshot path, also treated as cached (the blob may be moved there)
-
-    common_download_task() = default;
-    common_download_task(hf_cache::hf_file f,
-            const common_download_opts & opts,
-            std::function<void()> on_done = nullptr)
-        : opts(opts), url(f.url), local_path(f.local_path), on_done(on_done), is_hf(true),
-          lock_path(hf_cache::get_lock_path(f.repo_id, f.oid)), alt_path(f.final_path) {}
 };
 
 void common_download_run_tasks(const std::vector<common_download_task> & tasks);
@@ -124,17 +115,24 @@ bool common_download_remove(const std::string & hf_repo_with_tag);
 // returns true if anything was removed
 bool common_download_remove_sidecars(const std::string & hf_repo_with_tag, const common_download_opts & opts);
 
-struct common_download_hf_plan {
-    hf_cache::hf_file primary;
-    hf_cache::hf_files model_files;
-    hf_cache::hf_file mmproj;
-    hf_cache::hf_file mtp;
-    hf_cache::hf_file eagle3;
-    hf_cache::hf_file dflash;
-    hf_cache::hf_file dspark;
-    hf_cache::hf_file preset; // if set, only this file is downloaded
+struct common_model_file {
+    std::string path;
+    std::string url;
+    std::string local_path;
+    std::string final_path;
 };
-common_download_hf_plan common_download_get_hf_plan(const common_params_model & model, const common_download_opts & opts);
+
+struct common_model_plan {
+    common_model_file primary;
+    std::vector<common_model_file> model_files;
+    common_model_file mmproj;
+    common_model_file mtp;
+    common_model_file eagle3;
+    common_model_file dflash;
+    common_model_file dspark;
+    common_model_file preset; // if set, only this file is downloaded
+};
+common_model_plan common_download_get_hf_plan(const common_params_model & model, const common_download_opts & opts);
 
 // a sidecar kind a download can pull next to its model: mmproj, and the draft heads
 // of --spec-type draft-<name>
@@ -144,7 +142,7 @@ struct common_download_sidecar {
     bool         draft;   // a draft head, resolved at the tag even without a model
 
     bool              common_download_opts::*    opt;  // the option that requests it
-    hf_cache::hf_file common_download_hf_plan::* file; // the plan file it resolves to
+    common_model_file common_model_plan::* file; // the plan file it resolves to
 };
 
 // every sidecar kind, the single list the resolution, the listing and the removal follow
@@ -154,7 +152,7 @@ const std::vector<common_download_sidecar> & common_download_sidecars();
 bool common_download_opts_add_sidecar(common_download_opts & opts, const std::string & kind);
 
 // the sidecar kinds `plan` resolves a file for
-std::vector<std::string> common_download_plan_sidecars(const common_download_hf_plan & plan);
+std::vector<std::string> common_download_plan_sidecars(const common_model_plan & plan);
 
 // a file `plan` still has to download, at the path its partial takes while it is
 // incomplete; kind is the sidecar it belongs to, empty for the model files
@@ -164,4 +162,4 @@ struct common_download_partial {
 };
 
 // the partials the download of `plan` writes, for the files not in the cache yet
-std::vector<common_download_partial> common_download_plan_partials(const common_download_hf_plan & plan);
+std::vector<common_download_partial> common_download_plan_partials(const common_model_plan & plan);

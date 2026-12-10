@@ -2404,7 +2404,7 @@ void server_models_routes::init_routes() {
         model.hf_repo = name;
 
         // validate by fetching metadata, through the plan the download follows
-        common_download_hf_plan plan;
+        common_model_plan plan;
         try {
             plan = common_download_get_hf_plan(model, sidecar_download_opts(params, sidecars));
         } catch (...) {
