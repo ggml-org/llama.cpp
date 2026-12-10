@@ -55,7 +55,7 @@ void ggml_cl_load_kernels_soft_max(ggml_backend_opencl_context * backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
-    // softmax_4_f16
+    // softmax_4_f16, also decomposed FA softmax and fixup
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
         const std::string kernel_src {

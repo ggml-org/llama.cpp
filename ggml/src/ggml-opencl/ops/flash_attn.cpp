@@ -81,6 +81,7 @@ static void ggml_opencl_ensure_fa_p8_kernels(ggml_backend_opencl_context * backe
 #endif
 
 void ggml_cl_load_kernels_flash_attn(ggml_backend_opencl_context * backend_ctx) {
+    // decomposed FA softmax and fixup kernels are built in ggml_cl_load_kernels_soft_max
 #ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     cl_int err;
     const std::string & compile_opts = backend_ctx->kernel_compile_opts;
