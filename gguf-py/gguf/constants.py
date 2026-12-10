@@ -180,7 +180,6 @@ class Keys:
         SAMPLE_FROM_ANCHOR                = "{arch}.sample_from_anchor"
         HAS_CONFIDENCE_HEAD               = "{arch}.has_confidence_head"
         HAS_MARKOV_CONTEXT                = "{arch}.has_markov_context"
-        DFLASH_BACKBONE                    = "{arch}.backbone"
         NORM_BEFORE_RESIDUAL              = "{arch}.norm_before_residual"
         NORM_BEFORE_FC                    = "{arch}.norm_before_fc"
         REALTIME_DELAY_TOKENS             = "{arch}.realtime_delay_tokens"
@@ -1542,9 +1541,9 @@ class MODEL_TENSOR(IntEnum):
     NEXTN_HC_HEAD_UP       = auto()
     # eagle3
     FC                     = auto()  # feature fusion layer
+    FC_NORM                = auto()  # per-feature normalization before fusion
     D2T                    = auto()  # draft to target vocabulary mapping
     # dspark
-    FC_NORM               = auto()  # per-feature normalization before fusion
     DSPARK_MARKOV_W1       = auto()  # markov head: prev-token embed
     DSPARK_MARKOV_W2       = auto()  # markov head: bias projection
     DSPARK_CONF_PROJ       = auto()  # confidence head

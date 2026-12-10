@@ -79,10 +79,6 @@ void llama_model_dflash::load_hparams_mistral_large4(llama_model_loader & ml) {
 void llama_model_dflash::load_tensors_dspark(int64_t n_vocab_draft) {
     LLAMA_LOAD_LOCALS;
 
-    if (hparams.is_spark_dspark) {
-        fc_norm = create_tensor(tn(LLM_TENSOR_FC_NORM, "weight"), { n_embd, (int64_t) target_layer_ids.size() }, 0);
-    }
-
     const int64_t dspark_markov_rank = ml->get_tensor_meta("markov_w1.weight")->ne[0];
 
     dspark_markov_w1   = create_tensor(tn(LLM_TENSOR_DSPARK_MARKOV_W1, "weight"), { dspark_markov_rank, n_vocab }, 0);
@@ -482,7 +478,8 @@ llama_model_dflash::graph_dspark::graph_dspark(const llm_graph_params & params) 
         inp_tokens = build_inp_tokens();
     }
 
-    if (use_iswa && hparams.is_spark_dspark) {
+    // the whole block shares the mask row of its first query (the anchor)
+    if (model.dspark_mask_embd && use_iswa) {
         inp_attn_iswa->self_attn_mask_swa.block_uniform = true;
     }
 
