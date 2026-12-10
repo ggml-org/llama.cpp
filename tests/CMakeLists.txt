@@ -300,6 +300,15 @@ if (NOT WIN32)
         ARGS ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/llama-cli ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/test-llama-archs
     )
     set_tests_properties(test-metis16-load PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 900)
+
+    # ouro (ggml-org#29823): a looped model, so the fixture shares 24 physical layers across 4 loops;
+    # real ByteDance Ouro-1.4B packs exist and can be passed with OURO_MODELS. CPU-only, 2 s.
+    llama_test_cmd(
+        ${CMAKE_CURRENT_SOURCE_DIR}/test-ouro-load.sh
+        NAME test-ouro-load
+        ARGS ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/llama-cli ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/test-llama-archs
+    )
+    set_tests_properties(test-ouro-load PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 900)
 endif()
 
 if (LLAMA_LLGUIDANCE)
