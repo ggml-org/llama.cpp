@@ -640,7 +640,7 @@ llama_context::~llama_context() {
     moe_cache.reset();
 
     if (ctx_partner != nullptr) {
-        auto & others = ctx_partner->sched_bufs_others;
+        auto & others = ctx_partner->sched_buf_pool_others;
         others.erase(std::remove(others.begin(), others.end(), this), others.end());
     }
 
@@ -655,7 +655,7 @@ llama_context::~llama_context() {
             if (size_exp == size_act) {
                 LLAMA_LOG_DEBUG("%s: %10s compute buffer size is %8.4f MiB, matches expectation of %8.4f MiB\n",
                     __func__, ggml_backend_buft_name(buft), size_act / (1024.0*1024.0), size_exp / (1024.0*1024.0));
-            } else if (!sched_bufs_others.empty() && size_act > size_exp) {
+            } else if (!sched_buf_pool_others.empty() && size_act > size_exp) {
                 // shared compute buffers also fit the graphs of the partner context
                 LLAMA_LOG_DEBUG("%s: %10s compute buffer size is %8.4f MiB, shared with the partner context, expectation %8.4f MiB\n",
                     __func__, ggml_backend_buft_name(buft), size_act / (1024.0*1024.0), size_exp / (1024.0*1024.0));
@@ -797,10 +797,10 @@ void llama_context::sched_new(const sched_params & params) {
     ggml_backend_sched_set_copy_callback(sched.get(), sched_copy_experts, this);
     ggml_backend_sched_set_realloc_callback(sched.get(), sched_graph_realloc, this);
 
-    if (sched_bufs) {
-        ggml_backend_sched_set_buffers(sched.get(), sched_bufs.get());
-    } else if (!sched_bufs_others.empty()) {
-        ggml_backend_sched_set_buffers(sched.get(), ctx_partner->sched_bufs.get());
+    if (sched_buf_pool) {
+        ggml_backend_sched_set_buf_pool(sched.get(), sched_buf_pool.get());
+    } else if (!sched_buf_pool_others.empty()) {
+        ggml_backend_sched_set_buf_pool(sched.get(), ctx_partner->sched_buf_pool.get());
     } else {
         sched_share_with_partner();
     }
@@ -809,7 +809,7 @@ void llama_context::sched_new(const sched_params & params) {
 }
 
 // a context with a partner (the target of a draft context: MTP, DFlash, Eagle3, a draft model) never computes at the same
-// time as it, so it can allocate its graphs in the compute buffers of the partner, see ggml_gallocr_buffers_new
+// time as it, so it can allocate its graphs in the compute buffers of the partner, see ggml_gallocr_buf_pool_new
 void llama_context::sched_share_with_partner() {
     llama_context * other = ctx_partner;
     if (other == nullptr) {
@@ -837,23 +837,23 @@ void llama_context::sched_share_with_partner() {
         return;
     }
 
-    if (!other->sched_bufs) {
+    if (!other->sched_buf_pool) {
         // the partner reserves its graphs again, in the shared buffers
-        other->sched_bufs.reset(ggml_gallocr_buffers_new(other->backend_buft.data(), other->backend_buft.size()));
-        ggml_backend_sched_set_buffers(other->sched.get(), other->sched_bufs.get());
+        other->sched_buf_pool.reset(ggml_gallocr_buf_pool_new(other->backend_buft.data(), other->backend_buft.size()));
+        ggml_backend_sched_set_buf_pool(other->sched.get(), other->sched_buf_pool.get());
         other->sched_need_reserve = true;
     }
 
-    ggml_backend_sched_set_buffers(sched.get(), other->sched_bufs.get());
+    ggml_backend_sched_set_buf_pool(sched.get(), other->sched_buf_pool.get());
 
-    sched_bufs_others.push_back(other);
-    other->sched_bufs_others.push_back(this);
+    sched_buf_pool_others.push_back(other);
+    other->sched_buf_pool_others.push_back(this);
 
     LLAMA_LOG_INFO("%s: sharing the compute buffers of the partner context\n", __func__);
 }
 
-void llama_context::sched_bufs_record() {
-    if (sched_bufs_others.empty()) {
+void llama_context::sched_buf_pool_record() {
+    if (sched_buf_pool_others.empty()) {
         return;
     }
 
@@ -872,8 +872,8 @@ void llama_context::sched_bufs_record() {
     ev_compute_done_recorded = true;
 }
 
-void llama_context::sched_bufs_wait_others() {
-    for (llama_context * other : sched_bufs_others) {
+void llama_context::sched_buf_pool_wait_others() {
+    for (llama_context * other : sched_buf_pool_others) {
         if (!other->ev_compute_done_recorded) {
             continue;
         }
@@ -900,7 +900,7 @@ void llama_context::sched_reserve() {
     LLAMA_LOG_INFO("%s: reserving ...\n", __func__);
 
     // the reservation can grow the shared compute buffers
-    sched_bufs_wait_others();
+    sched_buf_pool_wait_others();
     synchronize();
 
     const int64_t t_start_us = ggml_time_us();
@@ -1960,7 +1960,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     const auto gparams = graph_params(res, ubatch, mctx, gtype);
 
     // the graph is no longer allocated if a context that shares the compute buffers reallocated them
-    if (!graph_reuse_disable && gf_res_prev_active == res && res->can_reuse(gparams) && ggml_backend_sched_reuse_graph(sched.get())) {
+    if (!graph_reuse_disable && gf_res_prev_active == res && res->can_reuse(gparams) && ggml_backend_sched_can_reuse(sched.get())) {
         //LLAMA_LOG_DEBUG("%s: reusing previous graph\n", __func__);
 
         n_reused++;
@@ -2074,11 +2074,11 @@ int llama_context::encode(const llama_batch_ext & batch_inp) {
     }
 
     // wait for the contexts that share the compute buffers, and let them wait for this one when it returns
-    sched_bufs_wait_others();
-    struct sched_bufs_guard {
+    sched_buf_pool_wait_others();
+    struct sched_buf_pool_guard {
         llama_context * ctx;
-        ~sched_bufs_guard() { ctx->sched_bufs_record(); }
-    } sched_bufs_scope { this };
+        ~sched_buf_pool_guard() { ctx->sched_buf_pool_record(); }
+    } sched_buf_pool_scope { this };
 
     sched_reserve();
 
@@ -2411,11 +2411,11 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     embd_batch_idxs.clear();
 
     // wait for the contexts that share the compute buffers, and let them wait for this one when it returns
-    sched_bufs_wait_others();
-    struct sched_bufs_guard {
+    sched_buf_pool_wait_others();
+    struct sched_buf_pool_guard {
         llama_context * ctx;
-        ~sched_bufs_guard() { ctx->sched_bufs_record(); }
-    } sched_bufs_scope { this };
+        ~sched_buf_pool_guard() { ctx->sched_buf_pool_record(); }
+    } sched_buf_pool_scope { this };
 
     sched_reserve();
 
@@ -4345,7 +4345,7 @@ llama_memory_breakdown llama_context::memory_breakdown() const {
             ggml_backend_buffer_type_t buft    = ggml_backend_sched_get_buffer_type(sched.get(), backend);
             ret[buft].compute += backend_buf_exp_size[i];
         }
-    } else if (sched_bufs_others.empty() || ctx_partner == nullptr) {
+    } else if (sched_buf_pool_others.empty() || ctx_partner == nullptr) {
         // the compute buffers shared with the partner context are counted by the partner
         for (const auto & backend_ptr : backends) {
             ggml_backend_t             backend = backend_ptr.get();

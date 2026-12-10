@@ -2218,7 +2218,7 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
 
         // a scheduler that shares its buffers plans each new graph in buffers sized for the graphs of all its users,
         // so only a growth of the buffers is a reallocation
-        const bool shared = ggml_gallocr_buffers_shared(sched->galloc);
+        const bool shared = ggml_gallocr_buf_pool_shared(sched->galloc);
         if (!shared) {
             ggml_backend_sched_on_realloc(sched, backend_ids_changed, graph_size_changed);
         }
@@ -2669,18 +2669,18 @@ bool ggml_backend_sched_reserve(ggml_backend_sched_t sched, struct ggml_cgraph *
     return true;
 }
 
-void ggml_backend_sched_set_buffers(ggml_backend_sched_t sched, ggml_gallocr_buffers_t bufs) {
-    GGML_ASSERT(sched && bufs);
+void ggml_backend_sched_set_buf_pool(ggml_backend_sched_t sched, ggml_gallocr_buf_pool_t pool) {
+    GGML_ASSERT(sched && pool);
 
     ggml_backend_sched_synchronize(sched);
-    ggml_gallocr_set_buffers(sched->galloc, bufs);
+    ggml_gallocr_set_buf_pool(sched->galloc, pool);
 
     sched->is_alloc = false;
 }
 
-bool ggml_backend_sched_reuse_graph(ggml_backend_sched_t sched) {
+bool ggml_backend_sched_can_reuse(ggml_backend_sched_t sched) {
     GGML_ASSERT(sched);
-    return sched->is_alloc && ggml_gallocr_reuse_graph(sched->galloc);
+    return sched->is_alloc && ggml_gallocr_can_reuse(sched->galloc);
 }
 
 bool ggml_backend_sched_alloc_graph(ggml_backend_sched_t sched, struct ggml_cgraph * graph) {

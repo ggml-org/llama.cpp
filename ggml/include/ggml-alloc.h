@@ -73,23 +73,19 @@ GGML_API bool ggml_gallocr_alloc_graph(ggml_gallocr_t galloc, struct ggml_cgraph
 
 GGML_API size_t ggml_gallocr_get_buffer_size(ggml_gallocr_t galloc, int buffer_id);
 
-// a set of compute buffers, one per buffer type, that several allocators can allocate their graphs in
+// a pool of compute buffers, one per buffer type, that several allocators can allocate their graphs in
 // the buffers grow to fit the graphs of every allocator that uses them
 // graphs of allocators that use the same buffers must not be computed at the same time, the caller orders them
-typedef struct ggml_gallocr_buffers * ggml_gallocr_buffers_t;
+typedef struct ggml_gallocr_buf_pool * ggml_gallocr_buf_pool_t;
 
-GGML_API ggml_gallocr_buffers_t ggml_gallocr_buffers_new(ggml_backend_buffer_type_t * bufts, int n_bufs);
-GGML_API void                   ggml_gallocr_buffers_free(ggml_gallocr_buffers_t bufs); // the buffers are freed with the last allocator that uses them
+GGML_API ggml_gallocr_buf_pool_t ggml_gallocr_buf_pool_new(ggml_backend_buffer_type_t * bufts, int n_bufs);
+GGML_API void                   ggml_gallocr_buf_pool_free(ggml_gallocr_buf_pool_t pool); // the buffers are freed with the last allocator that uses them
 
-// allocate the graphs of galloc in bufs instead of its own buffers, the buffer types must match
-GGML_API void ggml_gallocr_set_buffers(ggml_gallocr_t galloc, ggml_gallocr_buffers_t bufs);
+// allocate the graphs of galloc in pool instead of its own buffers, the buffer types must match
+GGML_API void ggml_gallocr_set_buf_pool(ggml_gallocr_t galloc, ggml_gallocr_buf_pool_t pool);
 
-// true if another allocator uses the buffers of galloc
-GGML_API bool ggml_gallocr_buffers_shared(ggml_gallocr_t galloc);
-
-// use again the graph allocated by the last ggml_gallocr_alloc_graph
-// false if there is none, or if an allocator that uses the same buffers reallocated them (or reset them, when the reset frees tensor state) after it
-GGML_API bool ggml_gallocr_reuse_graph(ggml_gallocr_t galloc);
+// false if not allocated yet, or if an allocator that uses the same buffers reallocated them (or reset them, when the reset frees tensor state) since
+GGML_API bool ggml_gallocr_can_reuse(ggml_gallocr_t galloc);
 
 // Utils
 // Create a buffer and allocate all the tensors in a ggml_context
