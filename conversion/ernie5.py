@@ -74,7 +74,9 @@ class Ernie5_5Model(TextModel):
         return (ratios[bid] if bid < len(ratios) else 1) <= 0
 
     def set_vocab(self):
-        tokens, toktypes, tokpre = self.get_vocab_base()
+        # the official checkpoint ships a custom tokenizer class via auto_map
+        # (tokenization_ernie.ErnieChatTokenizer), so only this model opts into remote code
+        tokens, toktypes, tokpre = self.get_vocab_base(trust_remote_code=True)
         self.gguf_writer.add_tokenizer_model("gpt2")
         self.gguf_writer.add_tokenizer_pre(tokpre)
         self.gguf_writer.add_token_list(tokens)
