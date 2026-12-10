@@ -117,8 +117,11 @@ layout (binding = 9) readonly buffer BI {int32_t data_bias_idx[];};
 #define O_TYPE float
 #define O_TYPEV4 vec4
 #else
-#define O_TYPE FLOAT_TYPE
-#define O_TYPEV4 FLOAT_TYPEV4
+// O follows ACC_TYPE: with GGML_PREC_F32 the unnormalized P*V running sum grows
+// up to n_kv * |mean(V)|, which overflows f16 storage long before normalization.
+// For f16acc builds ACC_TYPE == FLOAT_TYPE, so the default-precision path is unchanged.
+#define O_TYPE ACC_TYPE
+#define O_TYPEV4 ACC_TYPEV4
 #endif
 
 // These can't be `const` globals because GLSL forbids function calls in global
