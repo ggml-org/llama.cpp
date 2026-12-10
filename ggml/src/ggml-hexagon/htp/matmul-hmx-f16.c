@@ -396,7 +396,8 @@ static void hmx_f16_transfer_act_gathered_worker(const htp_thread_t * th, unsign
 static inline tiled_dequant_task_fn_t hmx_f16_get_dequant_worker_fn(int weight_type, bool is_tiled) {
     switch (weight_type) {
         case HTP_TYPE_Q4_0:    return dequantize_tiled_weight_to_fp16_task_q4_0;
-        case HTP_TYPE_IQ4_NL:  return dequantize_tiled_weight_to_fp16_task_iq4_nl;
+        case HTP_TYPE_IQ4_NL:
+        case HTP_TYPE_IQ4_XS:  return dequantize_tiled_weight_to_fp16_task_iq4_nl;
         case HTP_TYPE_Q4_1:
         case HTP_TYPE_Q4_K:    return dequantize_tiled_weight_to_fp16_task_q4_1;
         case HTP_TYPE_MXFP4:   return dequantize_tiled_weight_to_fp16_task_mxfp4;
