@@ -48,7 +48,7 @@ enum server_model_source {
     SERVER_MODEL_SOURCE_PRESET,
     SERVER_MODEL_SOURCE_MODELS_DIR,
     SERVER_MODEL_SOURCE_CACHE,
-    SERVER_MODEL_SOURCE_SPAWNED, // started through the service API with its own args, never evicted
+    SERVER_MODEL_SOURCE_SPAWNED, // started through the service API with its own args
 };
 
 static std::string server_model_status_to_string(server_model_status status) {
@@ -99,7 +99,10 @@ struct server_model_meta {
     std::string              spawn_cwd = {};
     std::vector<std::string> spawn_env = {}; // KEY=VALUE
 
-    bool is_pinned() const {
+    // a spawned model stopped to make room keeps its entry, so an autoload runs it with the same args
+    bool evicted = false;
+
+    bool is_spawned() const {
         return source == SERVER_MODEL_SOURCE_SPAWNED;
     }
 

@@ -317,7 +317,7 @@ The service is the router with a second `server_http_context` bound to a UNIX so
 
 `POST /service/spawn` goes to `server_models::spawn()`:
 - the args are parsed with `common_preset_context::load_from_args()`, the router-reserved options are dropped (`ROUTER_RESERVED_ARGS`), and the result is merged over the router's own args, so the request wins
-- the model is registered with `SERVER_MODEL_SOURCE_SPAWNED`, which pins it: `pick_victim()` skips it, a reload keeps it while it runs, and `ensure_model_ready()` fails fast when every slot is held by a pinned model (`server_models_sched::starved()`)
+- the model is registered with `SERVER_MODEL_SOURCE_SPAWNED`, a reload keeps it while it runs. It is evicted like any other model: `mark_evicted()` sets `meta.evicted`, so `on_child_exit()` keeps the spawned entry (args, cwd, env) instead of restoring the shadow, and a reload keeps it too
 - if an entry of that name exists (for ex. the cached model), it is kept in `instance_t::shadow` and restored by `on_child_exit()`
 - the cwd and the whitelisted env of the request are stored in the meta (`spawn_cwd`, `spawn_env`) and applied by `load()`, so a later autoload of the same entry runs it the same way
 
