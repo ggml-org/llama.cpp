@@ -398,16 +398,13 @@ static __device__ __forceinline__ void quantize_q8_1_to_shared(
     }
 
     float amax = fabsf(vals[0]);
-    float sum  = vals[0];
 #pragma unroll
     for (int l = 1; l < int(sizeof(int)); ++l) {
         amax = fmaxf(amax, fabsf(vals[l]));
-        sum += vals[l];
     }
 #pragma unroll
     for (int mask = QI8_1/2; mask > 0; mask >>= 1) {
         amax = fmaxf(amax, ggml_cuda_shfl_xor(amax, mask, 32));
-        sum +=             ggml_cuda_shfl_xor(sum,  mask, 32);
     }
 
     const float d = amax / 127;
@@ -421,16 +418,9 @@ static __device__ __forceinline__ void quantize_q8_1_to_shared(
         }
     }
 
-    int sum_q = 0;
-#pragma unroll
-    for (int l = 0; l < int(sizeof(int)); ++l) {
-        sum_q += q8[l];
-    }
-#pragma unroll
-    for (int mask = QI8_1/2; mask > 0; mask >>= 1) {
-        sum_q += ggml_cuda_shfl_xor(sum_q, mask, 32);
-    }
-    sum = d * sum_q;
+    // the correction must use the sum of the quantized values, not the original ones
+    const int   sum_q = warp_reduce_sum_impl<int, QI8_1>(ggml_cuda_dp4a(q32, 0x01010101, 0));
+    const float sum   = d * sum_q;
 
     yq32[threadIdx.x] = q32;
     if (threadIdx.x % QI8_1 == 0 && (ni == WARP_SIZE || threadIdx.x < ni)) {
