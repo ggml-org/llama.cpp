@@ -310,6 +310,7 @@ class TensorNameMap:
             "head.layers.{bid}.self_attn.in_proj",  # laya
             "layers.{bid}.linear_attn.in_proj_qkv",                                # qwen3.5 text
             "layers.{bid}.mixer.qkv",                                              # metis16
+            "layers.{bid}.attention.wqkv",  # ergo
         ),
 
         # Attention query
@@ -442,6 +443,7 @@ class TensorNameMap:
             "model.layers.layers.{bid}.post_mixer_norm.weight",  # plamo2
             "model.layers.{bid}.post_operator_norm",             # lfm3
             "model.layers.{bid}.post_attention_norm",            # domynedge
+            "model.layers.{bid}.self_attn.post_proj_norm",       # hy-v4-flash
         ),
 
         # Rotary embeddings
@@ -663,6 +665,8 @@ class TensorNameMap:
             "model.layers.{bid}.post_mlp_layernorm",          # glm-4-0414
             "model.layers.{bid}.post_ffn_norm",               # kolibri1
             "model.layers.layers.{bid}.post_mlp_norm.weight", # plamo2
+            "model.layers.{bid}.mlp.combine_output_norm",     # hy-v4-flash (MoE layers)
+            "model.layers.{bid}.mlp.post_fc2_norm",           # hy-v4-flash (dense layers)
             "model.layers.{bid}.feed_forward.up_proj",
             "model.layers.{bid}.post_moe_norm",               # grok-2
             "model.layers.{bid}.post_ffn_norm",               # lfm3
@@ -695,6 +699,7 @@ class TensorNameMap:
             "layers.{bid}.gate",                                # mistral-large
             "backbone.layers.{bid}.mixer.gate",                 # nemotron-h-moe
             "model.layers.{bid}.moe.gate",                      # step3.5
+            "layers.{bid}.feed_forward.gate_kernel",            # ergo
             "model.layers.{bid}.router.proj",                   # gemma4
             "layers.{bid}.moe.expert_router",                   # metis16
         ),
@@ -716,8 +721,10 @@ class TensorNameMap:
             "backbone.layers.{bid}.mixer.gate.e_score_correction",          # nemotron-h-moe
             "model.layers.{bid}.mlp.e_score_correction",                    # exaone-moe
             "model.layers.{bid}.block_sparse_moe.gate.e_score_correction",  # kimi
+            "model.layers.{bid}.moe.gate.e_score_correction",               # raon1_mini
             "model.layers.{bid}.moe.router_bias",                           # step3.5 expert selection bias
             "model.layers.{bid}.mlp.experts.e_score_correction",       # laguna
+            "layers.{bid}.feed_forward.router_bias",  # ergo
         ),
 
         # Feed-forward up
@@ -765,6 +772,7 @@ class TensorNameMap:
             "model.layers.{bid}.mlp.language_mlp.up_proj",            # cogvlm
             "model.blocks.{bid}.mlp.mlp_linear",                      # talkie
             "head.layers.{bid}.linear1",  # laya
+            "layers.{bid}.feed_forward.up",  # ergo
         ),
 
         MODEL_TENSOR.FFN_UP_EXP: (
@@ -777,6 +785,7 @@ class TensorNameMap:
             "encoder.layers.{bid}.mlp.experts.mlp.w1",              # nomic-bert-moe
             "model.layers.{bid}.block_sparse_moe.experts.up", # smallthinker
             "model.layers.{bid}.moe.up_proj",                       # step3.5
+            "layers.{bid}.feed_forward.up_proj",  # ergo
         ),
 
         MODEL_TENSOR.FFN_UP_SHEXP: (
@@ -789,7 +798,9 @@ class TensorNameMap:
             "layers.{bid}.shared_experts.w3",                        # mistral-large
             "backbone.layers.{bid}.mixer.shared_experts.up_proj",    # nemotron-h-moe
             "model.layers.{bid}.block_sparse_moe.shared_experts.up_proj", # kimi
+            "model.layers.{bid}.moe.shared_experts.up_proj",              # raon1_mini
             "model.layers.{bid}.share_expert.up_proj",               # step3.5
+            "layers.{bid}.feed_forward.shared_up_proj",  # ergo
         ),
 
         MODEL_TENSOR.FFN_UP_CHEXP: (
@@ -842,6 +853,7 @@ class TensorNameMap:
             "model.layers.{bid}.mlp.shared_mlp.gate_proj",             # hunyuan
             "layers.{bid}.shared_experts.w1",                          # mistral-large
             "model.layers.{bid}.block_sparse_moe.shared_experts.gate_proj", # kimi
+            "model.layers.{bid}.moe.shared_experts.gate_proj",              # raon1_mini
             "model.layers.{bid}.share_expert.gate_proj",               # step3.5
         ),
 
@@ -956,6 +968,11 @@ class TensorNameMap:
 
         MODEL_TENSOR.FFN_POST_EXP_NORM: (
             "model.layers.{bid}.mlp.experts.post_expert_norm",             # muse-spark
+            "layers.{bid}.feed_forward.expert_output_norm",                # ergo
+        ),
+
+        MODEL_TENSOR.FFN_POST_SHEXP_NORM: (
+            "layers.{bid}.feed_forward.shared_expert_output_norm",         # ergo
         ),
 
         # Feed-forward down
@@ -998,6 +1015,7 @@ class TensorNameMap:
             "model.layers.{bid}.mlp.language_mlp.down_proj",          # cogvlm
             "model.blocks.{bid}.mlp.mlp_resid",                       # talkie
             "head.layers.{bid}.linear2",  # laya
+            "layers.{bid}.feed_forward.down",  # ergo
         ),
 
         MODEL_TENSOR.FFN_DOWN_EXP: (
@@ -1013,6 +1031,7 @@ class TensorNameMap:
             "model.layers.{bid}.moe.down_proj",                     # step3.5
             "model.layers.{bid}.experts.down_proj",                 # gemma4
             "layers.{bid}.moe.local_experts.down",                  # metis16
+            "layers.{bid}.feed_forward.down_proj",  # ergo
         ),
 
         MODEL_TENSOR.FFN_DOWN_SHEXP: (
@@ -1024,8 +1043,10 @@ class TensorNameMap:
             "layers.{bid}.shared_experts.w2",                          # mistral-large
             "backbone.layers.{bid}.mixer.shared_experts.down_proj",    # nemotron-h-moe
             "model.layers.{bid}.block_sparse_moe.shared_experts.down_proj", # kimi
+            "model.layers.{bid}.moe.shared_experts.down_proj",              # raon1_mini
             "model.layers.{bid}.share_expert.down_proj",               # step3.5
             "layers.{bid}.moe.shared_expert.down",                     # metis16
+            "layers.{bid}.feed_forward.shared_down_proj",  # ergo
         ),
 
         MODEL_TENSOR.FFN_DOWN_CHEXP: (
@@ -1047,6 +1068,7 @@ class TensorNameMap:
             "layers.{bid}.self_attn.q_norm",                                  # qwen3-embedding
             "model.layers.{bid}.attention.query_layernorm",                   # apertus
             "model.blocks.{bid}.attn.head_gain.head_g",                       # talkie
+            "layers.{bid}.attention.q_norm",  # ergo
         ),
 
         MODEL_TENSOR.ATTN_K_NORM: (
@@ -1065,6 +1087,7 @@ class TensorNameMap:
             "model.layers.{bid}.self_attn.k_rope_only_layernorm",             # dots3note
             "model.layers.{bid}.attention.key_layernorm",                     # apertus
             "model.layers.{bid}.attention.k_norm",                            # domynedge
+            "layers.{bid}.attention.k_norm",  # ergo
         ),
 
         MODEL_TENSOR.ROPE_FREQS: (
@@ -1286,13 +1309,19 @@ class TensorNameMap:
             "model.layers.{bid}.self_attn.b_proj",       # Kimi Linear
             "model.layers.{bid}.attention.b_proj",       # bailingmoe3
         ),
+        # Raon-1 mini RDA: per-head write-gate offset
+        MODEL_TENSOR.SSM_RDA: (
+            "model.layers.{bid}.self_attn.rda_w_proj",
+        ),
         # Kimi K3 latent MoE: routed experts operate in a down-projected space
         MODEL_TENSOR.FFN_ROUTED_DOWN: (
             "model.layers.{bid}.block_sparse_moe.routed_expert_down_proj",
+            "model.layers.{bid}.mlp.routed_expert_down_proj",  # hy-v4-flash
         ),
 
         MODEL_TENSOR.FFN_ROUTED_UP: (
             "model.layers.{bid}.block_sparse_moe.routed_expert_up_proj",
+            "model.layers.{bid}.mlp.routed_expert_up_proj",  # hy-v4-flash
         ),
 
         MODEL_TENSOR.FFN_ROUTED_NORM: (
@@ -2707,6 +2736,7 @@ class TensorNameMap:
 
         MODEL_TENSOR.V_MM_PRE_NORM: (
             "vit.perceive.before_rms", # HunyuanVL
+            "vit.perceive.norm",       # hy-v4-flash
         ),
 
         MODEL_TENSOR.V_TOK_IMG_BEGIN: (

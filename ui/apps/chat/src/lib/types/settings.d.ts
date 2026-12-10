@@ -1,12 +1,13 @@
 import type { ChatMessagePromptProgress, ChatMessageTimings } from './chat';
 import type { DatabaseMessageExtra } from './database';
-import type { OpenAIToolDefinition } from './mcp';
+import type { OpenAIToolDefinition } from './tools';
 import type { Icon } from '@lucide/svelte';
 import type { SETTING_CONFIG_DEFAULT, SETTINGS_SECTION_TITLES } from '#lib/constants/index.ts';
 import type {
 	ParameterSource,
 	ReasoningEffort,
 	SettingsFieldType,
+	SettingsPlatform,
 	StreamConnectionState,
 	SyncableParameterType
 } from '#lib/enums/index.ts';
@@ -23,7 +24,11 @@ export interface SettingsEntry {
 	key: string;
 	label: string;
 	help: string;
+	/** The longer explanation, in a tooltip beside the title, so `help` can stay one short line. */
+	details?: string;
 	defaultValue: SettingsConfigValue;
+	/** Where the setting applies, and so where it is listed; every device when not set. */
+	platform?: SettingsPlatform;
 	type: SettingsFieldType;
 	options?: Array<{ value: string; label: string; icon: Component }>;
 	/** Options rendered for RADIO fields. Each entry maps a `value` (the radio's selected value) to the underlying config `key` whose boolean state mirrors it. */
@@ -34,10 +39,14 @@ export interface SettingsEntry {
 	isPrivate?: boolean;
 	/** When false, the setting is stored/synced but has no standalone field; it is rendered by a sibling control or a dedicated page. */
 	standaloneField?: boolean;
+	/** Shown without Advanced settings: one of the few a person changes. */
+	isEssential?: boolean;
 	placeholder?: string;
 	min?: number;
 	max?: number;
 	dependsOn?: string;
+	/** Another checkbox setting that, while on, makes this one read-only: it has no effect then. */
+	lockedBy?: string;
 	sync?: {
 		serverKey: string;
 		paramType: SyncableParameterType;
@@ -57,16 +66,28 @@ export interface SettingsFieldConfig {
 	label: string;
 	type: SettingsFieldType;
 	isExperimental?: boolean;
+	isEssential?: boolean;
 	isPositiveInteger?: boolean;
 	isPrivate?: boolean;
 	placeholder?: string;
 	min?: number;
 	max?: number;
 	dependsOn?: string;
+	/** Read-only while this other checkbox setting is on. */
+	lockedBy?: string;
+	platform?: SettingsPlatform;
 	help?: string;
+	/** The longer explanation, in a tooltip beside the title. */
+	details?: string;
 	options?: Array<{ value: string; label: string; icon?: typeof Icon }>;
 	/** Options rendered for RADIO fields. Each entry maps a `value` (the radio's selected value) to the underlying config `key` whose boolean state mirrors it. */
 	radioOptions?: Array<{ value: string; label: string; key: string; isExperimental?: boolean }>;
+}
+
+/** Where to open the settings: a section, and the setting in it to bring into view. */
+export interface SettingsTarget {
+	key?: string;
+	slug: string;
 }
 
 /** Re-exported for backward compatibility. */

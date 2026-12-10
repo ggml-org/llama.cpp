@@ -6,21 +6,24 @@
  * warming. No reactive state; consumed by chatStore and its managers.
  */
 
-import { getAudioInputFormat } from '../utils/audio-format';
-import { capImageDataURLSize } from '../utils/cap-img-size';
+import { dropIncompleteToolCalls } from '../utils/incomplete-tool-calls';
 import {
 	API_CHAT,
 	API_SLOTS,
 	API_STREAM,
 	CONTROL_ACTION,
 	HEADERS,
+	HTTP_STATUS,
 	LEGACY_AGENTIC_REGEX,
 	SETTINGS_KEYS,
 	SSE_DATA_PREFIX,
 	SSE_DONE_MARKER,
 	SSE_LINE_SEPARATOR,
 	STREAM_QUERY_PARAMS,
+	STREAM_RESUME_GONE_STATUSES,
 	STREAM_RESUME_LOCALSTORAGE_KEY_PREFIX,
+	STREAM_RESUME_MAX_ATTEMPTS,
+	STREAM_RESUME_RETRY_MS,
 	STREAM_VISIBILITY_KICK_MS
 } from '#lib/constants/index.ts';
 import {
@@ -41,19 +44,26 @@ import type {
 } from '#lib/types/api.js';
 import type {
 	DatabaseMessageExtraMcpPrompt,
-	DatabaseMessageExtraMcpResource
+	DatabaseMessageExtraMcpResource,
+	OpenAIToolDefinition
 } from '#lib/types/index.ts';
-import type { OpenAIToolDefinition } from '#lib/types/mcp.js';
 import { isAbortError } from '#lib/utils/abort.ts';
 import { ApiError } from '#lib/utils/api-fetch.ts';
 import { getAuthHeaders, getJsonHeaders } from '#lib/utils/api-headers.ts';
 import { formatAttachmentText } from '#lib/utils/formatters.ts';
+import {
+	audioContentPart,
+	imageContentPart,
+	toolResultMediaParts
+} from '#lib/utils/media-content-parts.ts';
 import { streamIdentity } from '#lib/utils/stream-identity.ts';
 
 /** How stored messages are shaped for the model a request goes to. */
 export interface ApiMessageConversionOptions {
 	/** False when the model has no audio input: voice messages go as their transcript. */
 	audioInput?: boolean;
+	/** False when the model has no vision: the images of tool results stay out. */
+	visionInput?: boolean;
 }
 
 interface ResumableStreamState {
@@ -140,13 +150,13 @@ export class ChatService {
 	}
 
 	/**
-	 * How messages are shaped for `model`: whether it takes audio, known only once its
-	 * modalities are. Unknown modalities keep the audio, as before voice messages.
+	 * How messages are shaped for `model`: whether it takes audio and images, known only
+	 * once its modalities are. Unknown modalities keep the audio, as before voice messages.
 	 */
 	static conversionOptionsFor(model?: string | null): ApiMessageConversionOptions {
 		const modalities = modelsStore.props.getModelModalities(model ?? '');
 
-		return modalities ? { audioInput: modalities.audio } : {};
+		return modalities ? { audioInput: modalities.audio, visionInput: modalities.vision } : {};
 	}
 
 	/**
@@ -160,8 +170,17 @@ export class ChatService {
 	): Promise<ApiChatMessageData> {
 		// Handle tool result messages (role: 'tool')
 		if (message.role === MessageRole.TOOL && message.toolCallId) {
+			// the media goes along as in the run that called the tool, the model reads it the same way
+			const mediaParts = await toolResultMediaParts(
+				message.extra ?? [],
+				{ audio: options.audioInput === true, vision: options.visionInput === true },
+				settingsStore.getConfig(SETTINGS_KEYS.MAX_IMAGE_RESOLUTION)
+			);
+
 			return {
-				content: message.content,
+				content: mediaParts.length
+					? [{ text: message.content, type: ContentPartType.TEXT }, ...mediaParts]
+					: message.content,
 				role: MessageRole.TOOL,
 				tool_call_id: message.toolCallId
 			};
@@ -231,15 +250,9 @@ export class ChatService {
 		);
 
 		for (const image of imageFiles) {
-			const maxImageResolution = settingsStore.getConfig(SETTINGS_KEYS.MAX_IMAGE_RESOLUTION);
-			// Caps the resolution and bakes the jpeg exif orientation in one pass,
-			// untouched images pass through as is
-			const base64Url = await capImageDataURLSize(image.base64Url, maxImageResolution);
-
-			contentParts.push({
-				image_url: { url: base64Url },
-				type: ContentPartType.IMAGE_URL
-			});
+			contentParts.push(
+				await imageContentPart(image, settingsStore.getConfig(SETTINGS_KEYS.MAX_IMAGE_RESOLUTION))
+			);
 		}
 
 		const audioFiles = message.extra.filter(
@@ -262,13 +275,7 @@ export class ChatService {
 				continue;
 			}
 
-			contentParts.push({
-				input_audio: {
-					data: audio.base64Data,
-					format: getAudioInputFormat(audio.mimeType)
-				},
-				type: ContentPartType.INPUT_AUDIO
-			});
+			contentParts.push(audioContentPart(audio));
 		}
 
 		if (message.content) {
@@ -497,6 +504,8 @@ export class ChatService {
 		// if a resume returns 200 but yields nothing, we abandon
 		// since the session has a bounded size, the total number of retries is bounded by construction
 		let madeProgress = true;
+		// resumes tried since the stream last made progress
+		let resumeAttempts = 0;
 
 		const encoder = new TextEncoder();
 
@@ -728,12 +737,9 @@ export class ChatService {
 
 				if (!conversationId) break;
 
-				if (!madeProgress) {
-					onConnectionState?.(StreamConnectionState.LOST);
-					onError?.(new Error('Stream resume produced no new bytes, giving up'));
-
-					break;
-				}
+				// a resume that brought nothing new counts against the same budget as one that
+				// failed outright; any byte of progress earns a fresh one
+				if (madeProgress) resumeAttempts = 0;
 
 				onConnectionState?.(StreamConnectionState.RESUMING);
 				madeProgress = false;
@@ -744,18 +750,61 @@ export class ChatService {
 				// resumeStream reads the offset from localStorage, so persist the
 				// freshest bytesParsed before asking the server to replay from it
 				ChatService.flushStreamState(conversationId);
-				const resumeResp = await ChatService.resumeStream(
-					conversationId,
-					abortSignal,
-					streamModel
-				).catch(() => null);
 
-				// an abort landing during the resume request is intentional, not a lost connection
+				let resumeResp: Response | null = null;
+				let isGone = false;
+
+				// A locked phone freezes the page and drops its sockets, and for the first seconds
+				// after it wakes the network is not back yet. So the stream is rejoined only once the
+				// page is in front and online again, and a failed try is repeated a few times before
+				// the reply is given up on; the server keeps the session meanwhile
+				while (resumeAttempts < STREAM_RESUME_MAX_ATTEMPTS) {
+					await ChatService.waitUntilReachable(abortSignal);
+
+					if (abortSignal?.aborted) break;
+
+					if (resumeAttempts > 0) {
+						await ChatService.sleep(resumeAttempts * STREAM_RESUME_RETRY_MS, abortSignal);
+
+						if (abortSignal?.aborted) break;
+					}
+
+					resumeAttempts++;
+
+					const response = await ChatService.resumeStream(
+						conversationId,
+						abortSignal,
+						streamModel
+					).catch(() => null);
+
+					// an abort landing during the resume request is intentional, not a lost connection
+					if (abortSignal?.aborted) break;
+
+					if (response?.status === HTTP_STATUS.OK) {
+						resumeResp = response;
+
+						break;
+					}
+
+					// the session is gone: the server restarted or it expired, no retry brings it back
+					if (response && STREAM_RESUME_GONE_STATUSES.includes(response.status)) {
+						isGone = true;
+
+						break;
+					}
+				}
+
 				if (abortSignal?.aborted) break;
 
-				if (!resumeResp || resumeResp.status !== 200) {
+				if (!resumeResp) {
 					onConnectionState?.(StreamConnectionState.LOST);
-					onError?.(new Error('Stream connection lost and could not be resumed'));
+					onError?.(
+						new Error(
+							isGone
+								? 'Stream connection lost and its session is gone'
+								: 'Stream connection lost and could not be resumed'
+						)
+					);
 
 					break;
 				}
@@ -851,8 +900,7 @@ export class ChatService {
 		model?: string | null
 	): Promise<ApiChatMessageData[]> {
 		const options = ChatService.conversionOptionsFor(model);
-
-		return (
+		const converted = (
 			await Promise.all(
 				messages.map((msg) => {
 					if ('id' in msg && 'convId' in msg && 'timestamp' in msg) {
@@ -875,6 +923,10 @@ export class ChatService {
 
 			return true;
 		});
+
+		// a tool call cut off by Stop can still sit on the message: the server
+		// would reject the whole request on its arguments
+		return dropIncompleteToolCalls(converted);
 	}
 
 	/**
@@ -1703,6 +1755,21 @@ export class ChatService {
 		}
 	}
 
+	/** Resolves after `ms`, or at once when the signal aborts. */
+	private static sleep(ms: number, signal?: AbortSignal): Promise<void> {
+		return new Promise((resolve) => {
+			const timer = setTimeout(done, ms);
+
+			function done() {
+				clearTimeout(timer);
+				signal?.removeEventListener('abort', done);
+				resolve();
+			}
+
+			signal?.addEventListener('abort', done, { once: true });
+		});
+	}
+
 	/**
 	 * Strips legacy inline reasoning content tags from message content.
 	 * Handles both plain string content and multipart content arrays.
@@ -1723,6 +1790,34 @@ export class ChatService {
 			}
 
 			return part;
+		});
+	}
+
+	/**
+	 * Resolves once the page can reach the server again: in front and online. A hidden page is
+	 * throttled or frozen and an offline one cannot fetch, so a request made then only burns a try.
+	 * Resolves at once where there is no document, and when the signal aborts.
+	 */
+	private static waitUntilReachable(signal?: AbortSignal): Promise<void> {
+		const isReachable = () =>
+			typeof document === 'undefined' ||
+			(document.visibilityState === 'visible' && navigator.onLine !== false);
+
+		if (isReachable() || signal?.aborted) return Promise.resolve();
+
+		return new Promise((resolve) => {
+			function check() {
+				if (!isReachable() && !signal?.aborted) return;
+
+				document.removeEventListener('visibilitychange', check);
+				window.removeEventListener('online', check);
+				signal?.removeEventListener('abort', check);
+				resolve();
+			}
+
+			document.addEventListener('visibilitychange', check);
+			window.addEventListener('online', check);
+			signal?.addEventListener('abort', check, { once: true });
 		});
 	}
 

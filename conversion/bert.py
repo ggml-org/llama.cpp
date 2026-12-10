@@ -14,7 +14,7 @@ if TYPE_CHECKING:
 from .base import ModelBase, SentencePieceTokenTypes, TextModel, gguf, jinja_str_or_json, logger
 
 
-@ModelBase.register("BertModel", "BertForMaskedLM", "CamembertModel", "BertForSequenceClassification")
+@ModelBase.register("BertModel", "BertForMaskedLM", "CamembertModel")
 @ModelBase.example("BAAI/bge-small-en-v1.5", "dangvantuan/sentence-camembert-base")
 class BertModel(TextModel):
     model_arch = gguf.MODEL_ARCH.BERT
@@ -36,6 +36,23 @@ class BertModel(TextModel):
 
         if self.cls_out_labels:
             self.gguf_writer.add_classifier_output_labels([v for k, v in sorted(self.cls_out_labels.items())])
+
+    def generate_extra_tensors(self) -> Iterable[tuple[str, Tensor]]:
+        dense_dir = self.dir_model / "2_Dense"
+        if not self.sentence_transformers_dense_modules or self.model_arch != gguf.MODEL_ARCH.BERT or not dense_dir.is_dir():
+            return
+
+        from safetensors.torch import load_file
+
+        config = json.loads((dense_dir / "config.json").read_text(encoding="utf-8"))
+        if config.get("bias") is not False or config.get("activation_function") not in (
+            "torch.nn.Identity", "torch.nn.modules.linear.Identity",
+        ):
+            raise NotImplementedError("BERT dense export requires a bias-free projection with identity activation")
+
+        weight = load_file(str(dense_dir / "model.safetensors"))["linear.weight"]
+        self.gguf_writer.add_embedding_length_out(config["out_features"])
+        yield self.format_tensor_name(gguf.MODEL_TENSOR.DENSE_2_OUT), weight
 
     def set_vocab(self):
         tokens, toktypes, tokpre = self.get_vocab_base()
@@ -239,6 +256,30 @@ class BertModel(TextModel):
 
         special_vocab = gguf.SpecialVocab(self.dir_model, n_vocab=len(tokens))
         special_vocab.add_to_gguf(self.gguf_writer)
+
+
+@ModelBase.register("BertForSequenceClassification")
+@ModelBase.example("cross-encoder/ms-marco-MiniLM-L-12-v2")
+class BertForSequenceClassification(BertModel):
+    model_arch = gguf.MODEL_ARCH.BERT
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        if self.cls_out_labels is None:
+            self.cls_out_labels = self.hparams.get("id2label")
+
+    @classmethod
+    def filter_tensors(cls, item: tuple[str, Callable[[], Tensor]]) -> tuple[str, Callable[[], Tensor]] | None:
+        name, gen = item
+
+        name = name.replace("pooler.dense", "classifier.dense")
+
+        return super().filter_tensors((name, gen))
+
+    def set_gguf_parameters(self):
+        if "classifier.dense.weight" in self.model_tensors:
+            self.hparams.setdefault("classifier_activation", "tanh")
+        super().set_gguf_parameters()
 
 
 @ModelBase.register("DistilBertModel", "DistilBertForMaskedLM", "DistilBertForSequenceClassification")

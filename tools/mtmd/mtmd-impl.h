@@ -598,6 +598,7 @@ enum projector_type {
     PROJECTOR_TYPE_NEMOTRON_V2_VL,
     PROJECTOR_TYPE_NEMOTRON_OMNI,
     PROJECTOR_TYPE_HUNYUANVL,
+    PROJECTOR_TYPE_HY_V4_FLASH,
     PROJECTOR_TYPE_PARAKEET,
     PROJECTOR_TYPE_EXAONE4_5,
     PROJECTOR_TYPE_MINICPMV4_6,
@@ -701,6 +702,7 @@ static std::map<projector_type, std::string> PROJECTOR_TYPE_NAMES = {
     { PROJECTOR_TYPE_NEMOTRON_OMNI,     "nemotron_omni"},
     { PROJECTOR_TYPE_EXAONE4_5,         "exaone4_5"},
     { PROJECTOR_TYPE_HUNYUANVL,         "hunyuanvl"},
+    { PROJECTOR_TYPE_HY_V4_FLASH,       "hy_v4_flash"},
     { PROJECTOR_TYPE_MINICPMV4_6,       "minicpmv4_6"},
     { PROJECTOR_TYPE_MINICPMV4_7,       "minicpmv4_7"},
     { PROJECTOR_TYPE_MINICPM_OCR_1_0,   "minicpm_ocr_1_0"},
@@ -1291,3 +1293,8 @@ static void print_tensor_data(ggml_tensor * t, uint8_t * data, int64_t n) {
     }
 }
 
+// total size of the compute buffers shared by the subcontexts, used by tests to check that no encode grows them after the warmup
+size_t mtmd_get_compute_buffer_size(const mtmd_context * ctx);
+
+// number of reallocations of a graph with the same size as the previous one, the GGML_SCHED_NO_REALLOC builds abort on them
+int32_t mtmd_get_n_reallocs_unexpected(const mtmd_context * ctx);

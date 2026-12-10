@@ -9,6 +9,7 @@
 		ChatMessageActionIconsBranchingControls,
 		DialogConfirmation
 	} from '#lib/components/app/index.ts';
+	import { SHARE_ACTION } from '#lib/constants/index.ts';
 	import { getChatMessageActionsContext, getChatMessageEditContext } from '#lib/contexts/index.ts';
 	import { conversationsStore } from '#lib/stores/index.ts';
 	import { untrack } from 'svelte';
@@ -22,6 +23,10 @@
 		rawOutputEnabled?: boolean;
 		onRawOutputToggle?: (enabled: boolean) => void;
 	}
+
+	// Under a message the actions are furniture: a size down from a button, quiet until the pointer
+	// arrives, and a little further apart now that they carry no fill to separate them.
+	const ACTION_ICON_PROPS = { class: 'size-5 text-muted-foreground hover:text-foreground' };
 
 	let {
 		actionsPosition,
@@ -75,29 +80,54 @@
 		{/if}
 
 		<div
-			class="pointer-events-auto inset-0 flex items-center gap-1 opacity-100 transition-all duration-150"
+			class="pointer-events-auto inset-0 flex items-center gap-1.5 opacity-100 transition-all duration-150"
 		>
-			<ActionIcon icon={Copy} onclick={messageActions.copy} tooltip="Copy" />
+			<ActionIcon {...ACTION_ICON_PROPS} icon={Copy} onclick={messageActions.copy} tooltip="Copy" />
 
-			<ActionIcon icon={Edit} onclick={editCtx.startEdit} tooltip="Edit" />
+			<ActionIcon {...ACTION_ICON_PROPS} icon={Edit} onclick={editCtx.startEdit} tooltip="Edit" />
 
 			{#if onRegenerate}
-				<ActionIcon icon={RefreshCw} onclick={() => onRegenerate()} tooltip="Regenerate" />
+				<ActionIcon
+					{...ACTION_ICON_PROPS}
+					icon={RefreshCw}
+					onclick={() => onRegenerate()}
+					tooltip="Regenerate"
+				/>
 			{/if}
 
 			{#if onContinue}
-				<ActionIcon icon={ArrowRight} onclick={onContinue} tooltip="Continue" />
+				<ActionIcon
+					{...ACTION_ICON_PROPS}
+					icon={ArrowRight}
+					onclick={onContinue}
+					tooltip="Continue"
+				/>
 			{/if}
 
 			{#if messageActions.forkConversation}
 				<ActionIcon
+					{...ACTION_ICON_PROPS}
 					icon={GitBranch}
 					onclick={() => messageActions.setShowForkDialog(true)}
 					tooltip="Fork conversation"
 				/>
 			{/if}
 
-			<ActionIcon icon={Trash2} onclick={messageActions.requestDelete} tooltip="Delete" />
+			{#if messageActions.share}
+				<ActionIcon
+					{...ACTION_ICON_PROPS}
+					icon={SHARE_ACTION.icon}
+					onclick={messageActions.share}
+					tooltip={SHARE_ACTION.label}
+				/>
+			{/if}
+
+			<ActionIcon
+				{...ACTION_ICON_PROPS}
+				icon={Trash2}
+				onclick={messageActions.requestDelete}
+				tooltip="Delete"
+			/>
 		</div>
 	</div>
 
@@ -121,7 +151,6 @@
 	description={messageActions.deletionInfo && messageActions.deletionInfo.totalCount > 1
 		? `This will delete ${messageActions.deletionInfo.totalCount} messages including: ${messageActions.deletionInfo.userMessages} user message${messageActions.deletionInfo.userMessages > 1 ? 's' : ''} and ${messageActions.deletionInfo.assistantMessages} assistant response${messageActions.deletionInfo.assistantMessages > 1 ? 's' : ''}. All messages in this branch and their responses will be permanently removed. This action cannot be undone.`
 		: 'Are you sure you want to delete this message? This action cannot be undone.'}
-	icon={Trash2}
 	onCancel={() => messageActions.setShowDeleteDialog(false)}
 	onConfirm={handleConfirmDelete}
 	open={messageActions.showDeleteDialog}
@@ -133,7 +162,6 @@
 	cancelText="Cancel"
 	confirmText="Fork"
 	description="Create a new conversation branching from this message."
-	icon={GitBranch}
 	onCancel={() => messageActions.setShowForkDialog(false)}
 	onConfirm={handleConfirmFork}
 	open={messageActions.showForkDialog}

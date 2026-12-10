@@ -33,6 +33,11 @@ export const AUDIO_FILE_TYPES = {
 } as const;
 
 export const VIDEO_FILE_TYPES = {
+	// QuickTime, what macOS records the screen as: the server decodes it with ffmpeg like the rest
+	[FileTypeVideo.MOV]: {
+		extensions: [FileExtensionVideo.MOV],
+		mimeTypes: [MimeTypeVideo.QUICKTIME]
+	},
 	[FileTypeVideo.MP4]: {
 		extensions: [FileExtensionVideo.MP4],
 		mimeTypes: [MimeTypeVideo.MP4]
@@ -72,6 +77,16 @@ export const IMAGE_FILE_TYPES = {
 		extensions: [FileExtensionImage.WEBP],
 		mimeTypes: [MimeTypeImage.WEBP]
 	}
+} as const;
+
+/** Rendering defaults for PDF pages converted to images. PDF.js maps 1.0 scale to 72 DPI. */
+export const PDF_RENDERING = {
+	DEFAULT_DPI: 108,
+	MAX_DPI: 600,
+	MIN_DPI: 72,
+	POINTS_PER_INCH: 72,
+	/** DPI of a PDF's first page drawn as a thumbnail: the page's own scale, plenty for a chip. */
+	THUMBNAIL_DPI: 72
 } as const;
 
 /** `content` that messages stored before the text was kept carry for a PDF sent as images. */

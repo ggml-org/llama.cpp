@@ -189,7 +189,7 @@ private:
             LOG("[%5d] %s", c.port, line.c_str()); // forward log
         } else if (string_starts_with(line, CMD_CHILD_TO_ROUTER_STATE)) {
             LOG_DBG("[%5d] %s", c.port, line.c_str()); // prevent spamming the log
-            models.handle_child_state(c.name, line);
+            models.handle_child_state(c.name, c.role, line);
         } else {
             SRV_WRN("[%5d] unexpected output on the command pipe: %s", c.port, line.c_str());
         }
@@ -734,16 +734,7 @@ bool server_models::remove_sidecar(const std::string & name, const std::string &
 }
 
 void server_models::notify_sse(const std::string & event, const std::string & model_id, const json & data) {
-    std::unique_ptr<server_task_result_router> result = std::make_unique<server_task_result_router>();
-    result->data = {
-        {"model", model_id},
-        {"event", event},
-    };
-    if (!data.is_null()) {
-        result->data["data"] = data;
-    }
-    SRV_DBG("notifying SSE clients about event '%s' for model '%s': %s\n", event.c_str(), model_id.c_str(), safe_json_to_str(result->data).c_str());
-    sse.broadcast(std::move(result));
+    sse.notify(event, model_id, data);
 }
 
 void server_models::load_models() {
@@ -1427,6 +1418,10 @@ void server_models::update_status(const std::string & name, const update_status_
         meta.exit_code   = args.exit_code;
         if (args.status == SERVER_MODEL_STATUS_UNLOADED) {
             stopping_models.erase(name);
+            // the instance may exit in the middle of a download, drop its stale progress
+            if (meta.loaded_info.is_object()) {
+                meta.loaded_info.erase("progress");
+            }
         }
         if (!args.loaded_info.is_null()) {
             meta.loaded_info = args.loaded_info;
@@ -1529,6 +1524,27 @@ void server_models::update_download_progress(const std::string & name, const com
         }
     } else {
         notify_sse("download_progress", name, curr);
+    }
+}
+
+// an instance that pulls files while loading keeps running, so unlike update_download_progress()
+// this only ends the download feed: no status change, no exit
+void server_models::finish_instance_download(const std::string & name, bool ok) {
+    {
+        std::lock_guard<std::mutex> lk(mutex);
+        auto it = mapping.find(name);
+        if (it == mapping.end()) {
+            return;
+        }
+        json & info = it->second.meta.loaded_info;
+        if (info.contains("progress")) {
+            info.erase("progress");
+        }
+    }
+    if (ok) {
+        notify_sse("download_finished", name, {});
+    } else {
+        notify_sse("download_failed", name, {});
     }
 }
 
@@ -1847,7 +1863,7 @@ void server_models::proxy_ws(const server_http_req & req, server_http_context::w
     }
 }
 
-void server_models::handle_child_state(const std::string & name, const std::string & raw_input) {
+void server_models::handle_child_state(const std::string & name, server_role_type role, const std::string & raw_input) {
     server_state state;
     json payload;
 
@@ -1872,12 +1888,15 @@ void server_models::handle_child_state(const std::string & name, const std::stri
                         return it->second.request_exit();
                     }
                 };
-                if (result == "download_finished") {
-                    update_download_progress(name, {}, true, true);
-                    request_exit();
-                } else if (result == "download_failed") {
-                    update_download_progress(name, {}, true, false);
-                    request_exit();
+                if (result == "download_finished" || result == "download_failed") {
+                    const bool ok = (result == "download_finished");
+                    if (role == SERVER_ROLE_DOWNLOAD) {
+                        // a download child only fetches files, an instance keeps loading the model
+                        update_download_progress(name, {}, true, ok);
+                        request_exit();
+                    } else {
+                        finish_instance_download(name, ok);
+                    }
                 } else if (!url.empty()) {
                     common_download_progress p;
                     p.url        = url;
@@ -1931,7 +1950,7 @@ void server_models::handle_child_state(const std::string & name, const std::stri
 }
 
 //
-// server_models_routes
+// server_models_sse
 //
 
 // RAII wrapper similar to server_response_reader, but doesn't use server_queue
@@ -1969,6 +1988,61 @@ struct server_models_sse_client {
         // should not reach here
     }
 };
+
+void server_models_sse::notify(const std::string & event, const std::string & model_id, const json & data) {
+    std::unique_ptr<server_task_result_router> result = std::make_unique<server_task_result_router>();
+    result->data = {
+        {"model", model_id},
+        {"event", event},
+    };
+    if (!data.is_null()) {
+        result->data["data"] = data;
+    }
+    SRV_DBG("notifying SSE clients about event '%s' for model '%s': %s\n", event.c_str(), model_id.c_str(), safe_json_to_str(result->data).c_str());
+    // under the lock, so that a client connecting meanwhile gets this event either replayed or queued, not both
+    std::lock_guard<std::mutex> lk(mutex);
+    if (replay_last) {
+        last_event = result->data;
+    }
+    queue.broadcast(std::move(result));
+}
+
+server_http_context::handler_t server_models_sse::make_handler(std::function<bool()> should_stop) {
+    return [this, should_stop = std::move(should_stop)](const server_http_req & req) {
+        auto res = std::make_unique<server_http_res>();
+        res->status = 200;
+        res->content_type = "text/event-stream";
+        std::shared_ptr<server_models_sse_client> sse_client;
+        std::string pending; // the replayed event, sent first
+        {
+            std::lock_guard<std::mutex> lk(mutex);
+            sse_client = std::make_shared<server_models_sse_client>(queue);
+            if (replay_last && !last_event.is_null()) {
+                pending = "data: " + safe_json_to_str(last_event) + "\n\n";
+            }
+        }
+        res->next = [should_stop, sse_client, pending = std::move(pending), &req](std::string & output) mutable -> bool {
+            if (!pending.empty()) {
+                output = std::move(pending);
+                pending.clear();
+                return true;
+            }
+            auto result = sse_client->next([&]() {
+                return should_stop() || req.should_stop();
+            });
+            if (result == nullptr) {
+                return false; // client disconnected or should_stop
+            }
+            output = "data: " + safe_json_to_str(result->to_json()) + "\n\n";
+            return true; // listen for the next event
+        };
+        return res;
+    };
+}
+
+//
+// server_models_routes
+//
 
 static void res_ok(std::unique_ptr<server_http_res> & res, const json & response_data) {
     res->status = 200;
@@ -2312,23 +2386,9 @@ void server_models_routes::init_routes() {
         return res;
     };
 
-    this->get_router_models_sse = [this](const server_http_req & req) {
-        auto res = std::make_unique<server_http_res>();
-        res->status = 200;
-        res->content_type = "text/event-stream";
-        auto sse_client = std::make_shared<server_models_sse_client>(models.sse);
-        res->next = [this, sse_client, &req](std::string & output) -> bool {
-            auto result = sse_client->next([&]() {
-                return stopping.load(std::memory_order_relaxed) || req.should_stop();
-            });
-            if (result == nullptr) {
-                return false; // client disconnected or should_stop
-            }
-            output = "data: " + safe_json_to_str(result->to_json()) + "\n\n";
-            return true; // listen for the next event
-        };
-        return res;
-    };
+    this->get_router_models_sse = models.sse.make_handler([this]() {
+        return stopping.load(std::memory_order_relaxed);
+    });
 
     this->post_router_models = [this](const server_http_req & req) {
         auto res = std::make_unique<server_http_res>();

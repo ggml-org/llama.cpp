@@ -1,9 +1,12 @@
 <script lang="ts">
-	import { PanelLeftClose, PanelLeftOpen, Search } from '@lucide/svelte';
+	import { Button } from '@ggml-org/llama-ui/ui/button';
+	import { PanelLeftClose, PanelLeftOpen, Search, Settings, SquarePen } from '@lucide/svelte';
 	import {
 		ActionIcon,
+		DialogConversationArchive,
 		DialogConversationDelete,
 		DialogConversationRename,
+		DialogConversationShare,
 		DialogDiscoverModels,
 		DialogGroup,
 		DialogGroupPicker,
@@ -12,17 +15,17 @@
 		DialogSettingsChat,
 		Logo,
 		ModelsManagerModelDrawer,
+		SettingsSheet,
 		SidebarNavigationActions,
-		SidebarNavigationConversationList,
-		SidebarNavigationFooter
+		SidebarNavigationConversationList
 	} from '#lib/components/app/index.ts';
 	import {
 		ROUTES,
-		SIDEBAR_ACTIONS_ITEMS,
+		SETTINGS_SECTION_SLUGS,
 		SIDEBAR_COLLAPSE_WIDTH,
 		SIDEBAR_COLLAPSED_WIDTH,
 		SIDEBAR_CONTENT_FADE_MS,
-		SIDEBAR_FOOTER_ITEMS,
+		SIDEBAR_KEYS_TEXT,
 		SIDEBAR_MAX_WIDTH,
 		SIDEBAR_MIN_WIDTH,
 		SIDEBAR_OVERSTRETCH_PX,
@@ -34,17 +37,13 @@
 	import { useKeyboardShortcuts } from '#lib/hooks/use-keyboard-shortcuts.svelte.ts';
 	import { useMarqueeSelection } from '#lib/hooks/use-marquee-selection.svelte.ts';
 	import { RouterService } from '#lib/services/router.service.ts';
-	import {
-		chatStore,
-		conversationsStore,
-		deviceStore,
-		settingsStore,
-		uiStore
-	} from '#lib/stores/index.ts';
-	import { buildConversationTree, remToPx } from '#lib/utils/index.ts';
-	import { goto } from '$app/navigation';
+	import { chatStore, conversationsStore, deviceStore, uiStore } from '#lib/stores/index.ts';
+	import type { SettingsTarget } from '#lib/types/index.ts';
+	import { buildConversationTree, hapticTap, remToPx } from '#lib/utils/index.ts';
+	import { goto } from '#lib/utils/navigation.ts';
+	import { resolve } from '$app/paths';
 	import { page } from '$app/state';
-	import { tick } from 'svelte';
+	import { tick, untrack } from 'svelte';
 	import { SvelteSet } from 'svelte/reactivity';
 	import { fade } from 'svelte/transition';
 
@@ -71,22 +70,14 @@
 	const isHiddenByChatForm = $derived(
 		isOnMobile && uiStore.isComposerExpanded && !uiStore.isSidebarExpanded
 	);
-	const alwaysShowOnDesktop = $derived(settingsStore.config.alwaysShowSidebarOnDesktop as boolean);
 	// the collapsed sidebar shows only its logo until it is peeked at, which fades the rest in
 	const isStripHidden = $derived(!uiStore.isSidebarExpanded && !isOnMobile && !isPeeking);
 	// once settled, the collapsed sidebar keeps its full width, floating over the page,
 	// so a peek only fades it in instead of resizing it
 	const isFloating = $derived(!uiStore.isSidebarExpanded && !isOnMobile && !isDocked);
-	// on desktop the logo doubles as the sidebar toggle, unless the sidebar is pinned open
-	const isLogoToggle = $derived(
-		innerWidth > 768 && (!uiStore.isSidebarExpanded || !alwaysShowOnDesktop)
-	);
-
-	$effect(() => {
-		if (alwaysShowOnDesktop && !isOnMobile) {
-			uiStore.isSidebarExpanded = true;
-		}
-	});
+	// on desktop the logo is the sidebar's toggle: a click keeps it always shown, the next
+	// lets it go back to auto-hiding
+	const isLogoToggle = $derived(innerWidth > 768);
 
 	/** Swaps between docked and floating without a transition, on the next frames. */
 	function snapDocked(docked: boolean, then?: () => void) {
@@ -155,7 +146,7 @@
 	});
 
 	$effect(() => {
-		if (deviceStore.isMobile && page.url.hash.includes(ROUTES.SEARCH)) {
+		if (deviceStore.isMobile && page.route.id === ROUTES.SEARCH) {
 			uiStore.isSidebarExpanded = false;
 		}
 	});
@@ -171,15 +162,31 @@
 	let isSelectionMode = $state(false);
 	let selectedIds = new SvelteSet<string>();
 
-	let renameDialogOpen = $state(false);
 	let settingsDialogOpen = $state(false);
-	let mcpDialogOpen = $state(false);
-	let renameTargetConversationId = $state<string | null>(null);
+	// where the settings open: a setting picked in the search, or their first page
+	let settingsTarget = $state<SettingsTarget | null>(null);
+
+	// a menu's "Manage …" row asks for a section
+	$effect(() => {
+		const slug = uiStore.settingsSectionRequest;
+
+		if (!slug) return;
+
+		uiStore.settingsSectionRequest = null;
+		openSettingsAt({ slug });
+	});
+	// a phone's settings: a sheet over the page, where a desktop or tablet opens the dialog
+	let settingsSheetOpen = $state(false);
 	let renameDraft = $state('');
 	let renameOriginalTitle = $state('');
 
+	// a filed-away chat shows in no section, so a selection never reaches it
+	const sidebarConversations = $derived(
+		conversationsStore.conversations.filter((c) => !c.archived)
+	);
+
 	const renderedOrderIds = $derived(
-		buildConversationTree(conversationsStore.conversations).map((t) => t.conversation.id)
+		buildConversationTree(sidebarConversations).map((t) => t.conversation.id)
 	);
 
 	const allSelectedArePinned = $derived.by(() => {
@@ -219,7 +226,7 @@
 	});
 
 	const visibleSelectionStats = $derived.by(() => {
-		const visibleIds = conversationsStore.conversations.map((c) => c.id);
+		const visibleIds = sidebarConversations.map((c) => c.id);
 
 		let selectedVisible = 0;
 
@@ -255,7 +262,7 @@
 	}
 
 	function toggleSelectAllVisible() {
-		const visibleIds = conversationsStore.conversations.map((c) => c.id);
+		const visibleIds = sidebarConversations.map((c) => c.id);
 		const allSelected = visibleIds.length > 0 && visibleIds.every((id) => selectedIds.has(id));
 
 		if (allSelected) {
@@ -280,6 +287,24 @@
 		if (ids.length === 0) return;
 
 		await conversationsStore.bulkToggleConversationPin(ids);
+	}
+
+	/** A chat filed away, with its fork family, leaves the sidebar and so the selection. */
+	function dropArchivedFromSelection() {
+		const shown = new Set(sidebarConversations.map((c) => c.id));
+
+		for (const id of [...selectedIds]) {
+			if (!shown.has(id)) selectedIds.delete(id);
+		}
+	}
+
+	async function handleBulkArchive() {
+		const ids = Array.from(selectedIds);
+
+		if (ids.length === 0) return;
+
+		await conversationsStore.bulkSetConversationsArchived(ids, true);
+		dropArchivedFromSelection();
 	}
 
 	async function handleBulkExport() {
@@ -312,19 +337,25 @@
 		navigateBehind(() => goto(RouterService.chat(id)));
 	}
 
-	async function handleEditConversation(id: string) {
-		const conversation = conversationsStore.conversations.find((conv) => conv.id === id);
+	// the sidebar hosts the rename and delete dialogs for every conversation menu, tabs included
+	let renameTarget = $derived(
+		conversationsStore.conversations.find((conv) => conv.id === uiStore.conversationRenameId)
+	);
 
-		if (!conversation) return;
+	let renameTargetId = $derived(renameTarget?.id);
 
-		renameTargetConversationId = id;
-		renameOriginalTitle = conversation.name;
-		renameDraft = conversation.name;
-		renameDialogOpen = true;
-	}
+	// a fresh draft every time the rename dialog opens, not when the conversation changes under it
+	$effect.pre(() => {
+		if (!renameTargetId) return;
+
+		untrack(() => {
+			renameOriginalTitle = renameTarget?.name ?? '';
+			renameDraft = renameOriginalTitle;
+		});
+	});
 
 	async function handleRenameConfirm() {
-		const id = renameTargetConversationId;
+		const id = renameTarget?.id;
 
 		if (!id) return;
 
@@ -334,33 +365,19 @@
 
 		await conversationsStore.updateConversationName(id, nextName);
 
-		renameDialogOpen = false;
-		renameTargetConversationId = null;
+		uiStore.conversationRenameId = null;
 	}
 
 	function handleRenameCancel() {
-		renameDialogOpen = false;
-		renameTargetConversationId = null;
+		uiStore.conversationRenameId = null;
 		renameDraft = '';
 		renameOriginalTitle = '';
 	}
 
-	let deleteDialogOpen = $state(false);
-	let deleteTargetId = $state<string | null>(null);
-
-	function handleDeleteConversation(id: string) {
-		const conversation = conversationsStore.conversations.find((conv) => conv.id === id);
-
-		if (!conversation) return;
-
-		deleteTargetId = conversation.id;
-		deleteDialogOpen = true;
-	}
-
 	async function handleDeleteConfirm() {
-		const id = deleteTargetId;
+		const id = uiStore.conversationDeleteId;
 
-		deleteDialogOpen = false;
+		uiStore.conversationDeleteId = null;
 
 		if (!id) return;
 
@@ -368,7 +385,22 @@
 	}
 
 	function handleDeleteCancel() {
-		deleteDialogOpen = false;
+		uiStore.conversationDeleteId = null;
+	}
+
+	async function handleArchiveConfirm() {
+		const id = uiStore.conversationArchiveId;
+
+		uiStore.conversationArchiveId = null;
+
+		if (!id) return;
+
+		await conversationsStore.setConversationArchived(id, true);
+		dropArchivedFromSelection();
+	}
+
+	function handleArchiveCancel() {
+		uiStore.conversationArchiveId = null;
 	}
 
 	function handleStopGeneration(id: string) {
@@ -542,24 +574,41 @@
 				openDialog(() => uiStore.openModelsManager());
 
 				break;
-			// dialogs on a desktop or tablet; on a phone, pages of their own
-			case SidebarAction.MCP:
-				if (isOnMobile) navigateBehind(() => goto(ROUTES.MCP_SERVERS));
-				else openDialog(() => (mcpDialogOpen = true));
+			case SidebarAction.MCP_SERVERS:
+				openDialog(() => uiStore.openMcpServers());
 
 				break;
+			// a dialog on a desktop or tablet; on a phone, a sheet
 			case SidebarAction.SETTINGS:
-				if (isOnMobile) navigateBehind(() => goto(ROUTES.SETTINGS));
-				else openDialog(() => (settingsDialogOpen = true));
+				openSettingsAt(null);
 
 				break;
 		}
+	}
+
+	/** Opens the settings on a section and a setting in it, or on their first page. */
+	function openSettingsAt(target: SettingsTarget | null): void {
+		// the MCP servers have a dialog of their own, reached from the sidebar while Enable MCP is
+		// on; while it is off, the settings open on their first page, where its switch is
+		const isMcpServers = target?.slug === SETTINGS_SECTION_SLUGS.EXTENSIONS;
+
+		if (isMcpServers && uiStore.isSidebarActionShown(SidebarAction.MCP_SERVERS)) {
+			openDialog(() => uiStore.openMcpServers());
+
+			return;
+		}
+
+		settingsTarget = isMcpServers ? null : target;
+
+		// the sheet rises over the sidebar, which stays open behind it
+		if (isOnMobile) settingsSheetOpen = true;
+		else openDialog(() => (settingsDialogOpen = true));
 	}
 </script>
 
 <svelte:window bind:innerWidth onkeydown={handleKeydown} />
 
-{#if innerWidth > 768 || !page.url.hash.includes(ROUTES.SEARCH)}
+{#if innerWidth > 768 || page.route.id !== ROUTES.SEARCH}
 	<!-- svelte-ignore a11y_no_static_element_interactions -->
 	<aside
 		bind:this={asideEl}
@@ -568,7 +617,8 @@
 			'h-dvh md:h-[calc(100dvh-1.125rem)]',
 			// phone: it stays put under the page, which slides aside to uncover it
 			isOnMobile && 'bg-(--sidebar-reveal-bg)',
-			'md:rounded-2xl',
+			// concentric with the footer group inset in it (--surface-sidebar-radius in app.css)
+			'md:rounded-(--surface-sidebar-radius)',
 			'flex flex-col justify-between',
 			// desktop only: on a phone the background follows the reveal frame by frame
 			'md:transition-[width,padding,margin,background-color,box-shadow,backdrop-filter] md:duration-200 md:ease-out',
@@ -622,7 +672,7 @@
 						class="pointer-events-auto size-10 rounded-full! md:size-9 {isStripHidden
 							? 'bg-transparent! hover:bg-transparent!'
 							: 'matte-key bg-card! hover:bg-card! dark:bg-muted-foreground/15! dark:hover:bg-muted-foreground/15!'}"
-						href={uiStore.isSidebarExpanded && !isLogoToggle ? ROUTES.START : undefined}
+						href={uiStore.isSidebarExpanded && !isLogoToggle ? resolve(ROUTES.START) : undefined}
 						icon={isLogoToggle && logoHovered
 							? uiStore.isSidebarExpanded
 								? PanelLeftClose
@@ -660,21 +710,23 @@
 			<div
 				in:fade={{ duration: SIDEBAR_CONTENT_FADE_MS }}
 				out:fade={{ duration: SIDEBAR_CONTENT_FADE_MS }}
-				class="mt-2 flex min-h-0 flex-1 flex-col gap-7 max-md:mt-6 md:gap-1 md:transition-opacity md:duration-150 md:ease-out {isStripHidden
+				class="flex min-h-0 flex-1 flex-col gap-7 max-md:mt-6 md:gap-1 md:transition-opacity md:duration-150 md:ease-out {isStripHidden
 					? 'md:opacity-0 md:invisible'
 					: ''}"
 				inert={isStripHidden}
 			>
-				<!-- a phone has no footer: its items join these -->
-				<SidebarNavigationActions
-					class="px-2 md:my-3"
-					items={isOnMobile ? [...SIDEBAR_ACTIONS_ITEMS, ...SIDEBAR_FOOTER_ITEMS] : undefined}
-					onAction={handleSidebarAction}
-					onNavigate={navigateBehind}
-				/>
+				<!-- a phone has New chat and Settings pinned under the conversations instead -->
+				{#if !isOnMobile}
+					<SidebarNavigationActions
+						class="px-2 md:my-3"
+						onAction={handleSidebarAction}
+						onNavigate={navigateBehind}
+					/>
+				{/if}
 
+				<!-- on a phone only the conversations scroll, fading out above the pinned keys -->
 				<div
-					class="flex min-h-0 flex-1 flex-col overflow-y-auto opacity-(--sidebar-fade) max-md:pb-safe-2"
+					class="flex min-h-0 flex-1 flex-col overflow-y-auto opacity-(--sidebar-fade) max-md:pb-6 max-md:mask-[linear-gradient(to_bottom,black_calc(100%-1.5rem),transparent)]"
 				>
 					<SidebarNavigationConversationList
 						{allSelectedArePinned}
@@ -684,12 +736,11 @@
 						conversations={conversationsStore.conversations}
 						{currentChatId}
 						{isSelectionMode}
+						onBulkArchive={handleBulkArchive}
 						onBulkDelete={handleBulkDelete}
 						onBulkExport={handleBulkExport}
 						onBulkPinToggle={handleBulkPinToggle}
 						onCloseSelection={exitSelectionMode}
-						onDelete={handleDeleteConversation}
-						onEdit={handleEditConversation}
 						onEnterSelectionMode={enterSelectionMode}
 						onRowMouseDown={handleRowMouseDown}
 						onSelect={selectConversation}
@@ -705,10 +756,37 @@
 					/>
 				</div>
 
-				<!-- the footer, at the bottom of the sidebar and of its collapsed strip alike (a
-				     phone lists its items with the actions above) -->
-				{#if !isOnMobile}
-					<SidebarNavigationFooter onAction={handleSidebarAction} />
+				<!-- a phone keeps its own keys pinned under the conversations: Settings to the left
+				     corner, New chat to the right; on a wider screen those actions sit at the top of the
+				     sidebar with the rest -->
+				{#if isOnMobile}
+					<div class="flex shrink-0 items-center justify-between px-2 pb-safe-3">
+						<ActionIcon
+							ariaLabel={SIDEBAR_KEYS_TEXT.SETTINGS}
+							class="matte-key size-12 rounded-full! bg-card! hover:bg-card! dark:bg-muted-foreground/15! dark:hover:bg-muted-foreground/15!"
+							icon={Settings}
+							iconSize="size-5"
+							onclick={() => {
+								hapticTap();
+								handleSidebarAction(SidebarAction.SETTINGS);
+							}}
+							size="lg"
+						/>
+
+						<!-- the sidebar's main action, so the one primary key on it -->
+						<Button
+							class="h-12 rounded-(--chat-form-single-row-radius) text-body"
+							onclick={() => {
+								hapticTap();
+								handleSidebarAction(SidebarAction.NEW_CHAT);
+							}}
+							size="lg"
+						>
+							<SquarePen class="size-icon-md" />
+
+							{SIDEBAR_KEYS_TEXT.NEW_CHAT}
+						</Button>
+					</div>
 				{/if}
 			</div>
 		</div>
@@ -743,30 +821,50 @@
 {/if}
 
 <DialogConversationRename
-	bind:open={renameDialogOpen}
+	bind:open={() => !!renameTarget, (open) => !open && handleRenameCancel()}
 	bind:value={renameDraft}
 	currentTitle={renameOriginalTitle}
 	onCancel={handleRenameCancel}
 	onConfirm={handleRenameConfirm}
 />
 
+<DialogConversationArchive
+	bind:open={() => uiStore.conversationArchiveId !== null, (open) => !open && handleArchiveCancel()}
+	onCancel={handleArchiveCancel}
+	onConfirm={handleArchiveConfirm}
+/>
+
 <DialogConversationDelete
-	bind:open={deleteDialogOpen}
+	bind:open={() => uiStore.conversationDeleteId !== null, (open) => !open && handleDeleteCancel()}
 	onCancel={handleDeleteCancel}
 	onConfirm={handleDeleteConfirm}
 />
 
-<DialogSettingsChat bind:open={settingsDialogOpen} />
+<DialogSettingsChat
+	bind:open={settingsDialogOpen}
+	initialKey={settingsTarget?.key}
+	initialSection={settingsTarget?.slug}
+/>
 
-<DialogSearch bind:open={searchOpen} onAction={handleSidebarAction} />
+{#if isOnMobile}
+	<SettingsSheet bind:open={settingsSheetOpen} target={settingsTarget} />
+{/if}
 
-<DialogMcpServers bind:open={mcpDialogOpen} />
+<DialogSearch
+	bind:open={searchOpen}
+	onAction={handleSidebarAction}
+	onOpenSetting={openSettingsAt}
+/>
+
+<DialogMcpServers bind:open={uiStore.mcpServersOpen} />
 
 <DialogDiscoverModels bind:open={uiStore.discoverModelsOpen} />
 
 <DialogGroup />
 
 <DialogGroupPicker />
+
+<DialogConversationShare />
 
 <ModelsManagerModelDrawer />
 

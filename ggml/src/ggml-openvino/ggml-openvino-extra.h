@@ -6,7 +6,6 @@
 #define CL_TARGET_OPENCL_VERSION 300
 #include <CL/cl.h>
 
-#include <cstdlib>
 #include <map>
 #include <memory>
 #include <openvino/core/node.hpp>
@@ -140,10 +139,14 @@ bool ggml_openvino_is_static();
 // KV-cache slicing: bind the KV cache, and size the KQ masks, at the attended length instead of the full context.
 // One mechanism, two modes:
 //   dynamic graphs (CPU/GPU): the KV input is a view over the cache; the graph is not recompiled.
-//   static graphs (NPU, or any device with GGML_OPENVINO_FORCE_STATIC): the prefill graph is compiled at the aligned
-//   attended length and recompiled when it changes; decode keeps the full context.
-// On by default for all devices; GGML_OPENVINO_KV_SLICE=0 turns it off.
+//   static graphs (NPU, or any device with GGML_OPENVINO_FORCE_STATIC): the prefill graph is compiled at a KV window of
+//   base*2^k rows (clamped to ctx) covering the attended length and recompiled when it changes; decode keeps the
+//   full context unless NPU decode KV windows are on (see ggml_openvino_npu_decode_bucket).
+// GGML_OPENVINO_KV_SLICE: unset or 1 = on with window base 1024, N (a multiple of 256) = on with window base N,
+// 0 = off. CPU/GPU dynamic graphs only use it as on/off.
 bool ggml_openvino_kv_slice_enabled();
+// Static KV window base of GGML_OPENVINO_KV_SLICE, 0 = off.
+int ggml_openvino_kv_slice_base();
 
 // On by default: back NPU buffers with Level Zero host memory; GGML_OPENVINO_NPU_L0_HOST_TENSORS=0 turns it off.
 bool ggml_openvino_npu_l0_host_tensors_enabled();
@@ -151,35 +154,58 @@ bool ggml_openvino_npu_l0_host_tensors_enabled();
 // On by default: build the static prefill mask directly in the input tensor; GGML_OPENVINO_NPU_FAST_MASK=0 turns it off.
 bool ggml_openvino_npu_fast_mask_enabled();
 
-// NPU-only opt-in performance toggles (all default off). Centralized here so each
-// env-var name lives in one place; see docs/backend/OPENVINO.md for semantics.
+// NPU-only performance toggles (defaults vary). Centralized here so each env-var name lives in one place; see docs/backend/OPENVINO.md for semantics.
 bool ggml_openvino_npu_hfa_prefill_enabled();
 bool ggml_openvino_npu_decode_unfold_enabled();
-bool ggml_openvino_npu_parallel_compile_enabled();
+// Static path (NPU, or any device with GGML_OPENVINO_FORCE_STATIC): prefill only the KV-writing part of the model
+// and compute the logits with one decode step. Pays off for models whose tail layers share earlier layers' KV
+// (Gemma 3n/4 E-series), where it skips those layers for prompt tokens. On by default (it only applies to graphs
+// with KV-shared attention, at most one output token per batch, and no HFA prefill);
+// GGML_OPENVINO_KV_ONLY_PREFILL=0 turns it off.
+bool ggml_openvino_kv_only_prefill_enabled();
+// Gather the rows of large embedding tables on the host and feed them to the static graph as an input, instead of
+// binding the whole table to the NPU (NPUW lifts it to a function input, and gathering from an input that large
+// costs about as much as streaming the table).
+bool ggml_openvino_npu_host_gather_enabled();
+// Where ROPE computes cos/sin (GGML_OPENVINO_ROPE_SINCOS): f16 loses whole radians of the angle at long positions, which breaks long-context recall.
+// HOST: an f32 table built on the host (static graphs only), DEVICE: Sin/Cos on the device, DEVICE_F32: on the device with the angle kept in f32. "auto" is HOST on the NPU, else DEVICE.
+enum class ggml_openvino_rope_sincos_mode { DEVICE = 0, HOST = 1, DEVICE_F32 = 2 };
+ggml_openvino_rope_sincos_mode ggml_openvino_rope_sincos();
 
-// GGML_OPENVINO_NPU_BLOB_PREBUILD (default 1): static NPU graphs attend a KV window of 1024*2^k rows (clamped to ctx)
-// instead of the whole ctx, with one decode model per window, all built/imported with the prefill/decode pair;
-// with head-major KV the prefill models of every window are also exported and preloaded.
-// Returns the window base (1024), 0 = off (GGML_OPENVINO_NPU_BLOB_PREBUILD=0).
+// GGML_OPENVINO_NPU_BLOB_PREBUILD (default 1), with GGML_OPENVINO_KV_SLICE on: static NPU decode also attends a KV
+// window of base*2^k rows (clamped to ctx, base from GGML_OPENVINO_KV_SLICE) instead of the whole ctx, with one
+// decode model per window, all built/imported with the prefill/decode pair.
+// The prefill windows are aligned to the decode windows, and with the weightless bank the prefill models of every
+// window are exported too (and preloaded with head-major KV).
+// Returns the window base, 0 = off (GGML_OPENVINO_NPU_BLOB_PREBUILD=0 or GGML_OPENVINO_KV_SLICE=0: decode attends
+// the full ctx).
 int ggml_openvino_npu_decode_bucket();
 
-// Rows a static prefill attends with GGML_OPENVINO_KV_SLICE: the attended length rounded up to a power of two,
-// clamped to ctx.
-int ggml_openvino_static_kv_window(int rows, int ctx);
+// Smallest base*2^k covering rows, clamped to ctx.
+int ggml_openvino_static_kv_window(int rows, int ctx, int base);
+
+// Rows the dynamic GPU graph attends for a batch of n_tokens tokens per sequence, clamped to ctx. The GPU plugin keeps
+// memory for each attended length, so a long context should use a few lengths:
+//   prompt batches (more than 16 tokens): the next power of two, as ggml_openvino_static_kv_window(). The memory kept
+//   per length grows with the batch size.
+//   decode batches: the next multiple of 2^k / 4 (2^k <= rows < 2^(k+1)) and of 256, four lengths per power of two.
+//   Decode reads every attended row, so it keeps the masked rows to at most 25% instead of up to 100%.
+int ggml_openvino_gpu_kv_window(int rows, int ctx, int n_tokens);
 
 // On-demand NPU KV cache (GGML_OPENVINO_NPU_KV_ON_DEMAND): the ggml KV buffer stays non-resident and the
-// NPU binds per-tensor L0 storage that grows (base*2^k rows, base = decode bucket or 1024) with the rows in use.
+// NPU binds per-tensor L0 storage that grows (base*2^k rows, base = KV_SLICE window base or 1024) with the rows in use.
 bool ggml_openvino_npu_kv_on_demand_enabled();
 // On-demand KV with BLOB_PREBUILD and KV_SLICE: K storage is [heads][rows][head_size] and V storage is
 // [heads][head_size][rows] (head-major with heads * head_size channels); every static graph binds the whole storage
 // as [1, heads, rows, head_size] / [1, heads, head_size, rows], and attention uses V^T.
 bool ggml_openvino_npu_kv_head_major_enabled();
 
-// NPU blob cache modes that keep the raw GGUF weights and skip requantization on a warm hit:
-// GGML_OPENVINO_SELF_CONTAINED_BLOB (weights embedded in each blob) or
-// GGML_OPENVINO_NPU_WEIGHTLESS_BANK (weightless blobs plus one shared weights file).
-bool ggml_openvino_npu_raw_weight_cache_enabled();
-bool ggml_openvino_npu_weightless_bank_enabled();
+// NPU with GGML_OPENVINO_COMPILED_MODEL_CACHE_DIR: graphs with a KV cache are cached as weightless blobs plus one
+// shared weights file. Valid blobs are imported; otherwise the models are compiled and exported. The raw GGUF
+// weights are kept, and requantization is skipped on a warm hit.
+bool ggml_openvino_npu_weightless_cache_enabled();
+// GGML_OPENVINO_SELF_CONTAINED_MMAP=1 with the NPU weightless cache
+bool ggml_openvino_self_contained_mmap_enabled();
 void ggml_openvino_kv_storage_register(void * data, size_t row_bytes, size_t rows);
 void ggml_openvino_kv_storage_unregister(const void * base, size_t size);
 // Storage address backing ggml address `ptr` with at least `bytes` valid (grown if needed);
@@ -206,6 +232,12 @@ bool ggml_openvino_is_gpu();
 // Read n_seq_active and attention_size(_swa) from the KQ mask shape (off with GGML_OPENVINO_DISABLE_SHAPE_FROM_MASK=1)
 bool ggml_openvino_shape_from_mask_enabled();
 
+// Manual GQA attention instead of SDPA (GGML_OPENVINO_MANUAL_GQA_ATTN, on GPU by default)
+bool ggml_openvino_manual_gqa_enabled();
+
+// Bind the stateless GPU KV cache in the 4-D in-place layout (see GgmlOvDecoder::is_kvcache_4d)
+bool ggml_openvino_kv_4d_enabled();
+
 // GDN q pre-scale for eligible graphs on the NPU static path. On by default;
 // GGML_OPENVINO_GDN_Q_SCALE=0 (or a negative or non-numeric value) turns it off.
 bool ggml_openvino_gdn_prescale_enabled();
@@ -230,6 +262,18 @@ bool ggml_openvino_npu_is_4000();
 // Snapshot (MTP) graphs still use the op.
 bool ggml_openvino_gdn_decompose_enabled();
 
+// On GPU, a plain GATED_DELTA_NET on recurrent cache cells runs as a PagedGatedDeltaNet that updates the cache in place
+// (openvino/paged_gdn_fusion.cpp). Default: on when the GPU plugin supports the op. GGML_OPENVINO_DISABLE_PAGED_GDN=1
+// turns it off.
+bool ggml_openvino_paged_gdn_enabled();
+
+// Translate the MoE block of a model (router, experts, expert sum) into the batched form of the NPUW MoE support:
+// every expert is computed (Tile + batched MatMul) and weighted by scattered router scores, and NPUW runs only the
+// routed experts. The NPU has no GatherMatmul.
+// On for the NPU, and with GGML_OPENVINO_FORCE_STATIC on the CPU or the GPU, which then computes every expert: that
+// mode reproduces the NPU path to check the translation.
+bool ggml_openvino_moe_tiled_enabled();
+
 // Tokens per chunk of the decomposed GATED_DELTA_NET: GGML_OPENVINO_GDN_DECOMPOSE_CHUNK,
 // a power of 2 in [2, 128], default 16.
 int ggml_openvino_gdn_decompose_chunk();
@@ -238,12 +282,26 @@ int ggml_openvino_gdn_decompose_chunk();
 size_t ggml_openvino_max_alloc_size(const std::string & device);
 
 // Host weight-buffer release (GGML_OPENVINO_RELEASE_WEIGHTS, GPU only).
-// register: record a host weight buffer (idempotent per data pointer).
-// release:  madvise(MADV_DONTNEED) all registered buffers, dropping their RSS.
-// released: true once release has run (used to fail-fast on post-release recompile).
-void ggml_openvino_register_weight_buffer(void * data, size_t size);
+// release: madvise(MADV_DONTNEED) the buffers whose weights all came from the model file, dropping their RSS.
+// restore: write the released buffers again from the model file; false (logged) if the file cannot be read.
+void ggml_openvino_unregister_weight_buffer(const void * data);
 void ggml_openvino_release_weight_buffers();
-bool ggml_openvino_weight_buffers_released();
+bool ggml_openvino_restore_weight_buffers();
+
+// With a GGML_OPENVINO_COMPILE_MEM_SPILL fraction, the limiters trim the spilled weights while the model loads, and while a scope is alive and for 10 s after; otherwise they sleep.
+// Hold one around compile_model (it reads the weights back) and around rewriting released weights.
+struct ggml_openvino_spill_trim_scope {
+    ggml_openvino_spill_trim_scope();
+    ~ggml_openvino_spill_trim_scope();
+    ggml_openvino_spill_trim_scope(const ggml_openvino_spill_trim_scope &) = delete;
+    ggml_openvino_spill_trim_scope & operator=(const ggml_openvino_spill_trim_scope &) = delete;
+};
+
+// Group size of a 2-bit type that is loaded as u2 weights, 0 for other types
+size_t ggml_openvino_u2_group_size(ggml_type type);
+
+// true if non-ternary 2-bit weights must reach the GPU as u4 (see make_int2_weights)
+bool ggml_openvino_gpu_u2_matmul_broken();
 
 // Get requantization type for a tensor type (returns nullopt if no requant needed)
 std::optional<ExtraQuantType> ggml_openvino_get_requant_type(const ggml_tensor * tensor, bool no_requant = false);
@@ -322,6 +380,7 @@ struct ggml_openvino_extracted_layout {
     size_t zp_offset = 0;       // Offset to zero points in buffer
     size_t zp_size = 0;         // Size of zero points in bytes (U4 or U8)
     bool is_u4;                 // true for U4 weights, false for U8
+    bool is_u2 = false;         // true for 2-bit U2 weights (Q2_0); is_u4 is then false
     int64_t weights_per_block;  // weights per scale/zp block
     bool is_symmetric;          // true for symmetric quantization
 

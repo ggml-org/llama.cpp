@@ -1,18 +1,25 @@
 import '../src/app.css';
 import { MEDIA_QUERIES } from '#lib/constants/pwa.constants.ts';
-import { SurfaceTheme } from '#lib/enums/ui.enums.ts';
-import { applySurfaceTheme } from '#lib/utils/css.ts';
+import { agentMode } from '#lib/stores/agent-mode.svelte.ts';
 // the docs pages' styles, shared with the library's Storybook
 import '../../../lib/ui/.storybook/docs.css';
+import { activateBuiltInExtensions } from '../tests/stories/helpers/extensions';
 import { applyColorScheme } from './color-scheme';
+import { installDefaultFakeApi } from './fake-api';
 import ModeWatcherDecorator from './decorators/ModeWatcherDecorator.svelte';
 import TooltipProviderDecorator from './decorators/TooltipProviderDecorator.svelte';
 import type { Preview } from '@storybook/sveltekit';
 
+// the stories show the app as with a llama-server started with --agent
+agentMode.serverHasTools = true;
+
+installDefaultFakeApi();
 applyColorScheme();
 window.matchMedia(MEDIA_QUERIES.PREFERS_DARK).addEventListener('change', applyColorScheme);
 
 const preview: Preview = {
+	// the app switches its extensions on at startup; the stories get them the same way, once
+	beforeAll: activateBuiltInExtensions,
 	parameters: {
 		controls: {
 			matchers: {
@@ -49,6 +56,7 @@ const preview: Preview = {
 					[
 						'Foundations',
 						['Safe areas', 'Brand'],
+						'Mobile',
 						'Chat',
 						[
 							'ChatScreen',
@@ -63,7 +71,7 @@ const preview: Preview = {
 						'MCP',
 						'Navigation',
 						'Settings',
-						['DialogSettingsChat', 'Navigation', 'Sections'],
+						['DialogSettingsChat', 'SettingsSheet', 'Navigation', 'Sections'],
 						'Dialogs',
 						'Forms',
 						'Actions',
@@ -97,31 +105,12 @@ const preview: Preview = {
 				],
 				title: 'Interaction pace'
 			}
-		},
-		// the light surface theme: Paper (white panels on a grey page) or Matte (grey glass on white)
-		surface: {
-			description: 'Light surface theme',
-			toolbar: {
-				dynamicTitle: true,
-				icon: 'paintbrush',
-				items: [
-					{ title: 'Paper', value: SurfaceTheme.PAPER },
-					{ title: 'Matte', value: SurfaceTheme.MATTE }
-				],
-				title: 'Surface'
-			}
 		}
 	},
 	initialGlobals: {
-		interactionPace: 'human',
-		surface: SurfaceTheme.PAPER
+		interactionPace: 'human'
 	},
 	decorators: [
-		(story, context) => {
-			applySurfaceTheme(context.globals.surface);
-
-			return story();
-		},
 		// `parameters.colorScheme` fixes a story to light or dark, whatever the viewer chose (a scene in a store screenshot)
 		(story, context) => ({
 			Component: ModeWatcherDecorator,

@@ -10,50 +10,22 @@
 #include <utility>
 
 namespace ov {
+// Runtime SDKs omit the transformation header but export this helper.
+OPENVINO_API void disable_conversion(const std::shared_ptr<Node> & node, const element::Type & to);
+
 namespace frontend {
 namespace ggml {
 
-std::string getCurrentTime();
-
 void num_inputs_check(const NodeContext & context, size_t min_inputs, size_t max_inputs);
-
-int non_cont_dim(std::vector<size_t> ne, std::vector<size_t> nb);
-
-template <typename T> std::vector<int> argsort_descend(const std::vector<T> & v) {
-    std::vector<int> idx(v.size());
-    std::iota(idx.begin(), idx.end(), 0);
-    std::sort(idx.begin(), idx.end(), [&v](int i1, int i2) { return v[i1] > v[i2]; });
-    return idx;
-}
-
-template <typename T> std::vector<T> sorted_descend(std::vector<T> v) {
-    std::sort(v.begin(), v.end(), [](T a, T b) { return a > b; });
-    return v;
-}
-
-template <typename T> bool is_permuted(const std::vector<T> & strides) {
-    for (size_t i = 0; i < strides.size() - 1; ++i) {
-        if (strides[i] < strides[i + 1]) {
-            return true;
-        }
-    }
-    return false;
-}
-
-template <typename T> std::vector<T> permute(const std::vector<T> & x, const std::vector<int> & perm) {
-    std::vector<T> result;
-    result.reserve(perm.size());
-    for (int i : perm) {
-        result.push_back(x[i]);
-    }
-    return result;
-}
 
 std::shared_ptr<ov::Node> get_dimensions(const std::shared_ptr<ov::op::v3::ShapeOf> & shape,
                                          const std::vector<int> & dims);
 std::shared_ptr<ov::Node> get_dimensions(const std::shared_ptr<ov::Node> & node, const std::vector<int> & dims);
 
 OutputVector rename_outputs_with_suffix(const OutputVector & outputs, const std::string & suffix);
+
+std::vector<float> bilinear_antialias_projection(size_t input_size, size_t output_size, bool transpose);
+ov::Output<Node> vision_reshape_target(const NodeContext & context);
 
 std::pair<ov::Output<Node>, ov::Output<Node>> make_sin_cos(int32_t * rope_params,
                                                            std::shared_ptr<ov::Node> inp_pos,
@@ -62,12 +34,8 @@ std::pair<ov::Output<Node>, ov::Output<Node>> make_sin_cos(int32_t * rope_params
                                                            bool stateful = false,
                                                            int64_t head_dim = 0);
 
-// If `weights` is a dequantization chain emitted by make_int4_weights/make_int8_weights, rebuild
-// it with `indices` gathered out of the leaf Constants, so a row lookup reads the packed rows and
-// dequantizes only those. Returns nullptr if the subgraph is not such a chain, or is too small to
-// be worth the rewrite. Used for tied embeddings, where the same weight also feeds the lm_head
-// matmul: gathering the dequantized table would give that chain a second consumer and force it to
-// be materialized in full.
+// If `weights` is a dequantization chain from make_int{2,4,8}_weights, rebuild it with `indices` gathered from the leaf Constants, so a row lookup reads and dequantizes only the packed rows. Returns nullptr if it is not such a chain, or is too small to be worth it.
+// Used for tied embeddings (a Gather of the dequantized table would give the chain a second consumer and materialize it in full) and for 2-bit u2 tables, which the plugins do not gather correctly in compressed form.
 std::shared_ptr<ov::Node> gather_compressed_rows(const ov::Output<ov::Node> & weights,
                                                  const ov::Output<ov::Node> & indices);
 
@@ -82,6 +50,9 @@ OutputVector translate_recurrent_cache_reset(const NodeContext & context);
 // A KQ mask input. Stateful execution reads the mask parameters through the masks rebuilt from the positions (see
 // add_sliced_mask_stateful); any other input, e.g. the mask rows gemma-4 gathers for its KV-shared layers, as is.
 ov::Output<ov::Node> get_kq_mask_input(const NodeContext & context, size_t input_index);
+
+// The mask of gemma-4's KV-shared layers, whose rows get_kq_mask_input() gathers from an input mask
+bool is_pruned_mask_name(const std::string & name);
 
 // A stateless KV cache in the [1, ctx, n_heads_kv, head_size] layout (GgmlOvDecoder::is_kvcache_4d), as opposed to
 // [1, n_seq, ctx, n_heads_kv * head_size]

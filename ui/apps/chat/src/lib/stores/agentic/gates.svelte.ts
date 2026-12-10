@@ -9,9 +9,14 @@
 
 import { ToolPermissionDecision } from '#lib/enums/index.ts';
 // direct imports between stores, not via the barrel, to avoid circular deps
+import { conversationsStore } from '#lib/stores/conversations/index.svelte.ts';
 import { permissionsStore } from '#lib/stores/permissions.svelte.ts';
 import { toolsStore } from '#lib/stores/tools.svelte.ts';
-import type { DatabaseMessageExtra, SteeringMessage } from '#lib/types/index.ts';
+import type {
+	DatabaseMessageExtra,
+	PendingPermissionRequest,
+	SteeringMessage
+} from '#lib/types/index.ts';
 import { SvelteMap } from 'svelte/reactivity';
 
 export class AgenticGates {
@@ -21,10 +26,7 @@ export class AgenticGates {
 	private pendingContinueRequests = new SvelteMap<string, boolean>();
 
 	/** Dedicated reactive state for pending permission requests (ensures immediate UI updates) */
-	private pendingPermissions = new SvelteMap<
-		string,
-		{ toolName: string; serverLabel: string } | null
-	>();
+	private pendingPermissions = new SvelteMap<string, PendingPermissionRequest | null>();
 	/** Resolve functions for pending permission Promises; nothing derives from this map */
 	private permissionResolvers = new SvelteMap<string, (decision: ToolPermissionDecision) => void>();
 
@@ -67,9 +69,7 @@ export class AgenticGates {
 		return this.pendingContinueRequests.get(conversationId) ?? false;
 	}
 
-	getPendingPermissionRequest(
-		conversationId: string
-	): { toolName: string; serverLabel: string } | null {
+	getPendingPermissionRequest(conversationId: string): PendingPermissionRequest | null {
 		return this.pendingPermissions.get(conversationId) ?? null;
 	}
 
@@ -133,15 +133,24 @@ export class AgenticGates {
 		conversationId: string,
 		toolName: string,
 		serverLabel: string,
+		toolCallId: string,
 		signal?: AbortSignal
 	): Promise<ToolPermissionDecision> {
 		const permissionKey = toolsStore.getPermissionKey(toolName);
+		// the run's own conversation decides, not the one on screen: a run goes on in the background
+		const conversation =
+			conversationsStore.conversations.find((c) => c.id === conversationId) ?? null;
 
-		if (permissionKey && permissionsStore.hasTool(permissionKey)) {
+		if (
+			permissionsStore.runsWithoutAsking(
+				permissionKey,
+				conversationsStore.preferences.permissionMode(conversation)
+			)
+		) {
 			return ToolPermissionDecision.ONCE;
 		}
 
-		this.pendingPermissions.set(conversationId, { serverLabel, toolName });
+		this.pendingPermissions.set(conversationId, { serverLabel, toolCallId, toolName });
 
 		return new Promise<ToolPermissionDecision>((resolve) => {
 			if (signal?.aborted) {

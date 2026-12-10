@@ -14,15 +14,46 @@
 #include <openvino/op/reshape.hpp>
 #include <openvino/op/shape_of.hpp>
 #include <openvino/op/slice.hpp>
+#include <openvino/op/tile.hpp>
 #include <openvino/op/unsqueeze.hpp>
+#include <optional>
 
 namespace ov {
 namespace frontend {
 namespace ggml {
 namespace op {
 
+namespace {
+
+// Source of a 4-D Tile that repeats one slice along axis 1 only (ggml_repeat_4d of a single token)
+std::optional<ov::Output<ov::Node>> get_batch_tile_source(const ov::Output<ov::Node> & data) {
+    auto tile = ov::as_type_ptr<ov::op::v0::Tile>(data.get_node_shared_ptr());
+    if (!tile) {
+        return std::nullopt;
+    }
+    auto repeats = ov::as_type_ptr<ov::op::v0::Constant>(tile->get_input_node_shared_ptr(1));
+    const auto & source_shape = tile->get_input_partial_shape(0);
+    if (!repeats || source_shape.rank() != 4 || !source_shape[1].is_static() || source_shape[1].get_length() != 1) {
+        return std::nullopt;
+    }
+    const auto counts = repeats->cast_vector<int64_t>();
+    if (counts.size() != 4 || counts[0] != 1 || counts[2] != 1 || counts[3] != 1) {
+        return std::nullopt;
+    }
+    return tile->input_value(0);
+}
+
+}  // namespace
+
 OutputVector translate_get_rows(const NodeContext & context) {
     num_inputs_check(context, 2, 2);
+
+    // Rows gathered on the host (GGML_OPENVINO_NPU_HOST_GATHER) arrive as a [1, 1, n_tokens, row] input.
+    const std::string host_rows = "ggml_host_rows_" + context.get_name();
+    if (context.has_input(host_rows)) {
+        // Not renamed: the output is the Parameter itself, whose name binds the input at runtime.
+        return {context.get_input(host_rows)};
+    }
 
     Output<Node> res;
     Output<Node> data;
@@ -63,6 +94,9 @@ OutputVector translate_get_rows(const NodeContext & context) {
             auto end = ov::op::v0::Constant::create(ov::element::i64, {1}, {INT_MAX});
             indices = std::make_shared<ov::op::v8::Slice>(s_copy, len, end, step, axis);
         }
+    } else if (op_case == 3) {
+        // every s_copy row, also when the VIEW is empty (ggml-decoder.cpp, is_rs_cache_gather)
+        indices = context.get_input(1);
     } else {
         indices = process_view_input_new(context, 1);
     }
@@ -116,6 +150,7 @@ OutputVector translate_get_rows(const NodeContext & context) {
             res = std::make_shared<ov::op::v8::Gather>(data, indices, axis);
         } else {
             auto axis = ov::op::v0::Constant::create(ov::element::i32, ov::Shape{}, {1});
+            const auto data_4d = data;
             data = std::make_shared<ov::op::v1::Reshape>(
                 data, get_dimensions(data.get_node_shared_ptr(), {1, 2, 3}), false);
             // data: [batch, rows, ...], indices: [batch, n] - this is a batched gather
@@ -143,10 +178,17 @@ OutputVector translate_get_rows(const NodeContext & context) {
                 // instead collapse the redundant data batch to 1 and broadcast 1->dynamic to
                 // match the indices batch. Mathematically identical (the slices are equal),
                 // and the whole graph stays dynamic.
-                auto zero = ov::op::v0::Constant::create(ov::element::i64, {1}, {0});
-                auto one = ov::op::v0::Constant::create(ov::element::i64, {1}, {1});
-                auto axis0 = ov::op::v0::Constant::create(ov::element::i64, {1}, {0});
-                auto data_b1 = std::make_shared<ov::op::v8::Slice>(data, zero, one, one, axis0);  // [1, rows, ...]
+                // Take the slice before the tiling: the tiled batch is empty in a ubatch without outputs (gemma-4)
+                ov::Output<ov::Node> data_b1;
+                if (auto source = get_batch_tile_source(data_4d)) {
+                    data_b1 = std::make_shared<ov::op::v1::Reshape>(
+                        *source, get_dimensions(std::make_shared<ov::op::v3::ShapeOf>(*source), {1, 2, 3}), false);
+                } else {
+                    auto zero = ov::op::v0::Constant::create(ov::element::i64, {1}, {0});
+                    auto one = ov::op::v0::Constant::create(ov::element::i64, {1}, {1});
+                    auto axis0 = ov::op::v0::Constant::create(ov::element::i64, {1}, {0});
+                    data_b1 = std::make_shared<ov::op::v8::Slice>(data, zero, one, one, axis0);  // [1, rows, ...]
+                }
 
                 auto idx_shape = std::make_shared<ov::op::v3::ShapeOf>(indices, ov::element::i64);
                 auto idx_batch = get_dimensions(idx_shape, {0});  // [batch] (dynamic)
@@ -179,9 +221,8 @@ OutputVector translate_get_rows(const NodeContext & context) {
         auto axis = ov::op::v0::Constant::create(ov::element::i32, ov::Shape{}, {1});
         res = std::make_shared<ov::op::v8::Gather>(data, indices, axis, 1);
     } else {
-        // For a tied embedding the same weight also feeds the lm_head matmul. Gathering the
-        // dequantized table would give that dequantization chain a second consumer, forcing the
-        // full table to be materialized; gather the packed rows instead and dequantize those.
+        // For a tied embedding the same weight also feeds the lm_head matmul: gather the packed rows and dequantize those, so the dequantized table does not get a second consumer that forces it to be materialized in full.
+        // The same holds for a 2-bit u2 table, which the plugins do not gather correctly in compressed form.
         if (auto compressed = gather_compressed_rows(data, indices)) {
             res = compressed;
         } else {

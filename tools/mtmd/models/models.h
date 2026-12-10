@@ -207,6 +207,9 @@ struct mtmd_graph_deepseekocr2 : mtmd_graph_deepseekocr {
 };
 
 struct mtmd_graph_conformer : mtmd_graph {
+    // full attention over the clip, longer audio is cut in chunks of at most this length
+    static constexpr int max_chunk_seconds = 30;
+
     mtmd_graph_conformer(mtmd_subcontext * ctx, const mtmd_image_f32 & img) : mtmd_graph(ctx, img) {}
     ggml_cgraph * build() override;
 };
@@ -235,6 +238,17 @@ struct mtmd_graph_chatterbox_spkenc : mtmd_graph_chatterbox_base {
 };
 
 struct mtmd_graph_chatterbox : mtmd_graph_chatterbox_base {
+    // reference clip caps in seconds: flow tokens and x-vector (DEC_COND_LEN), then the t3 tokens
+    static constexpr int ref_sec_max          = 10;
+    static constexpr int t3_ref_sec_max_turbo = 15;
+    static constexpr int t3_ref_sec_max_mtl   = 6;
+    static constexpr int s3tok_frames_per_sec = 100; // 16 kHz log-mel, hop 160
+    static constexpr int s3tok_tokens_per_sec = 25;
+    static constexpr int n_ref_tokens_max     = ref_sec_max * s3tok_tokens_per_sec;
+    // max_new_tokens of the reference t3, plus the 3 silence tokens that turbo appends
+    static constexpr int n_gen_tokens_max     = 1000 + 3;
+    static constexpr int vocode_stft_per_mel  = 120; // 480 samples per mel frame, stft hop 4
+
     mtmd_subctx_gen_process gen_process = MTMD_SUBCTX_GEN_PROCESS_GEN_CODE;
     int n_tokens = 0;
     int n_prompt_mel  = 0;
@@ -265,6 +279,9 @@ struct mtmd_graph_kokoro : mtmd_graph {
         STAGE_DEC,  // aligned features + source STFT -> STFT coefficients
     };
     static constexpr int n_style = 128; // a voice row is the decoder style, then the predictor style
+    // AdaIN normalizes over the whole utterance, so it cannot be split: one call holds at most this
+    static constexpr int n_tok_max    = 512; // context_length of the reference
+    static constexpr int n_frames_max = 2048;
 
     stage_type stage;
     int n_tok    = 0;
@@ -281,6 +298,7 @@ struct mtmd_graph_kokoro : mtmd_graph {
                        const float * style, float speed, std::vector<float> & shared, std::vector<float> & asr);
     // fills har as [n_har, 22], returns n_har
     static int har_source(const mtmd_model & model, const std::vector<float> & f0, std::mt19937 & rng, std::vector<float> & har);
+    static int n_har_of(int n_frames);
     static void istft(const std::vector<float> & spec, std::vector<float> & audio);
 
   private:
@@ -300,8 +318,14 @@ struct mtmd_graph_kokoro : mtmd_graph {
 };
 
 struct mtmd_graph_lfm3a : mtmd_graph {
+    // 30 s, a multiple of the 8x downsampling so that the pieces of a clip join without a seam
+    static constexpr int max_frames = 3000;
+
     mtmd_graph_lfm3a(mtmd_subcontext * ctx, const mtmd_image_f32 & img) : mtmd_graph(ctx, img) {}
     ggml_cgraph * build() override;
+
+    // a clip longer than max_frames is encoded in pieces, the streaming state carried between them
+    static bool encode_pieces(mtmd_subcontext * ctx, mtmd_subctx_encode_params * params);
 };
 
 struct mtmd_graph_granite_speech : mtmd_graph {
@@ -322,6 +346,9 @@ struct mtmd_graph_vibevoice_asr : mtmd_graph {
 };
 
 struct mtmd_graph_muse_spark_audio : mtmd_graph {
+    // new samples per chunk, each chunk also re-reads its causal context, see mtmd_hparams::audio_n_ctx
+    static constexpr int chunk_seconds = 30;
+
     mtmd_graph_muse_spark_audio(mtmd_subcontext * ctx, const mtmd_image_f32 & img) : mtmd_graph(ctx, img) {}
     ggml_cgraph * build() override;
 };
@@ -348,6 +375,11 @@ struct mtmd_graph_glm4v : mtmd_graph {
 
 struct mtmd_graph_hunyuanvl : mtmd_graph {
     mtmd_graph_hunyuanvl(mtmd_subcontext * ctx, const mtmd_image_f32 & img) : mtmd_graph(ctx, img) {}
+    ggml_cgraph * build() override;
+};
+
+struct mtmd_graph_hy_v4 : mtmd_graph {
+    mtmd_graph_hy_v4(mtmd_subcontext * ctx, const mtmd_image_f32 & img) : mtmd_graph(ctx, img) {}
     ggml_cgraph * build() override;
 };
 
@@ -387,9 +419,16 @@ struct mtmd_graph_mobilenetv5 : mtmd_graph {
 struct mtmd_graph_qwen3a : mtmd_graph {
     mtmd_graph_qwen3a(mtmd_subcontext * ctx, const mtmd_image_f32 & img) : mtmd_graph(ctx, img) {}
     ggml_cgraph * build() override;
+
+    // audio tokens from n_frames mel frames: 13 per 100-frame chunk, ceil^3(tail) otherwise.
+    // shared with mtmd_model::n_output_tokens so they cannot drift
+    static int64_t qwen3a_tokens_for_frames(int64_t n_frames);
 };
 
 struct mtmd_graph_mimo_audio : mtmd_graph {
+    // the reference encodes the mel in segments of 6000 frames (60 s)
+    static constexpr int segment_seconds = 60;
+
     mtmd_graph_mimo_audio(mtmd_subcontext * ctx, const mtmd_image_f32 & img) : mtmd_graph(ctx, img) {}
     ggml_cgraph * build() override;
 };
@@ -599,6 +638,9 @@ struct mtmd_graph_pockettts_gen : mtmd_graph {
         : mtmd_graph(ctx, img), gen_process(gen_process), n_step(n_step), n_frames(n_frames) {}
     ggml_cgraph * build() override;
 
+    // GEN_WAV: latents per graph, a longer input is decoded in pieces
+    static constexpr int n_frames_max = 8;
+
     mtmd_subctx_gen_process gen_process;
     int n_step;   // lsd_decode steps, fixed at graph-build time
     int n_frames; // GEN_WAV only: number of latents to decode
@@ -635,6 +677,8 @@ struct mtmd_graph_moshi_gen : mtmd_graph {
     static constexpr int   mimi_n_head  = 8;
     static constexpr float mimi_eps     = 1e-5f;
     static constexpr int   n_q_max      = 32;
+    // GEN_WAV: frames per graph, a longer input is decoded in pieces
+    static constexpr int   n_frames_max = 1;
 
     mtmd_subctx_gen_process gen_process;
     bool  fb_only;
@@ -677,6 +721,11 @@ struct mtmd_graph_drama3_gen : mtmd_graph {
 
     // tower KV rows, shared by the prompt and the generated frames
     static constexpr int n_pos_max = 4096;
+    // the attention reads the first rows of the slot, rounded up to a bucket; the reserve (pos < 0) reads all rows
+    static constexpr int n_kv_bucket = 256;
+    static int n_kv_read(int pos) { return pos < 0 ? n_pos_max : std::min(n_pos_max, (pos / n_kv_bucket + 1) * n_kv_bucket); }
+    // GEN_WAV frames per graph, a longer input is decoded in pieces (the decoder is stateful)
+    static constexpr int n_wav_frames_max = 64;
 
     mtmd_subctx_gen_process gen_process;
     mtmd_subctx_gen_state * gen_state; // nullptr on buffer reserve
@@ -688,7 +737,7 @@ struct mtmd_graph_drama3_gen : mtmd_graph {
     ggml_cgraph * build_tower();
     ggml_cgraph * build_codec();
     ggml_tensor * tower_layer(ggml_tensor * x, int il, ggml_tensor * code, ggml_tensor * mask, ggml_tensor * extra,
-                              ggml_tensor * inp_pos, ggml_tensor * k_slot, ggml_tensor * v_slot, int pos);
+                              ggml_tensor * inp_pos, ggml_tensor * kq_mask, ggml_tensor * k_slot, ggml_tensor * v_slot, int pos);
 };
 
 //
@@ -699,6 +748,9 @@ struct mtmd_graph_drama3_gen : mtmd_graph {
 struct mtmd_graph_fish_s2_gen : mtmd_graph_drama3_gen {
     using mtmd_graph_drama3_gen::mtmd_graph_drama3_gen;
     ggml_cgraph * build() override;
+
+    // GEN_WAV frames of one pass, a longer input is decoded in pieces
+    static constexpr int n_wav_frames_max = 64;
 
     ggml_cgraph * build_fast_ar();
 };
@@ -742,6 +794,7 @@ struct mtmd_graph_zonos3_gen : mtmd_graph {
     static constexpr int   rs_orig               = 736;  // 44160 -> 44100 Hz
     static constexpr int   rs_new                = 735;
     static constexpr int   samples_per_frame     = 2940;
+    static constexpr int   n_wav_frames_max      = 64;   // GEN_WAV frames of one pass, a longer input is decoded in pieces
 
     mtmd_subctx_gen_process gen_process;
     bool all_known; // GEN_CODE: only the backbone row
@@ -788,6 +841,8 @@ struct mtmd_graph_yue2_gen : mtmd_graph_snake_vae {
     static constexpr float rope_theta = 1000000.0f;
     static constexpr int   n_ctx_max  = 24576; // the AR prefix and the NAR rows of one chunk
     static constexpr int   ode_steps  = 32;    // midpoint solver
+    static constexpr int   n_proj_rows_max = 512; // rows per LATENT_IN / LATENT_OUT pass, longer inputs are split
+    static constexpr int   n_vae_rows_max  = 128 + 2 * 16; // one tile of decode_tiled() in the reference: core + halo on both sides
 
     mtmd_subctx_gen_process gen_process;
     int n_rows;
@@ -820,6 +875,7 @@ struct mtmd_graph_music3_gen : mtmd_graph_snake_vae {
     static constexpr float dit_cfg    = 1.7f;
     static constexpr int   flow_steps = 30;
     static constexpr int   n_overlap  = 172; // latent frames shared by neighboring windows
+    static constexpr int   n_win_frames_max = 200; // condition rows of one GEN_WAV window (before_denoise.py)
 
     mtmd_subctx_gen_process gen_process;
     int   n_rows; // GEN_CODE: backbone rows, FLOW_COND: frames, FLOW_STEP and GEN_WAV: latent frames
@@ -860,6 +916,8 @@ struct mtmd_graph_voxcpm2_gen : mtmd_graph {
     static constexpr float cfg_default     = 2.0f;   // cfg_value
     static constexpr int   n_ctx_res       = 8192;   // residual LM positions of one sequence, max_length of the reference
     static constexpr int   dec_ratio       = 1920;   // decoder samples per latent
+    static constexpr int   n_wav_frames_max = 16;    // GEN_WAV patches of one pass, a longer input is decoded in pieces
+    static constexpr int   n_rows_max      = 64;     // RES_INP and LATENT_IN rows of one pass, the rows are independent
     static constexpr int   res_dilations[3] = { 1, 3, 9 };
 
     // t of the Euler steps with sway sampling, n_steps + 1 values from 1 to 0
@@ -905,6 +963,7 @@ struct mtmd_graph_tiny_voca : mtmd_graph {
 
     static constexpr int   n_prosody_layer  = 2;
     static constexpr int   n_acoustic_layer = 5;
+    static constexpr int   n_max_tokens     = 512;
     static constexpr int   n_max_frames     = 3000;
     static constexpr int   hop              = 256;  // samples per frame
     static constexpr int   n_cep_causal     = 80;
@@ -947,6 +1006,8 @@ struct mtmd_graph_soprano : mtmd_graph {
     static void decode_spectrum(const mtmd_model & model, const std::vector<float> & spectrum, std::vector<float> & pcm);
     // SopranoDecoder default
     static constexpr int upscale = 4;
+    // frames per graph, a longer input is decoded in overlapping pieces
+    static constexpr int n_frames_max = 128;
     int n_frames;
 };
 
@@ -959,6 +1020,9 @@ struct mtmd_graph_lfm3a_gen : mtmd_graph {
     mtmd_graph_lfm3a_gen(mtmd_subcontext * ctx, const mtmd_image_f32 & img, mtmd_subctx_gen_process gen_process, bool all_known, int n_frames)
         : mtmd_graph(ctx, img), gen_process(gen_process), all_known(all_known), n_frames(n_frames) {}
     ggml_cgraph * build() override;
+
+    // GEN_WAV: frames per graph, a longer input is decoded in pieces
+    static constexpr int n_frames_max = 1;
 
     mtmd_subctx_gen_process gen_process;
     bool all_known; // GEN_CODE only
@@ -997,6 +1061,9 @@ struct mtmd_graph_kimik25 : mtmd_graph {
 };
 
 struct mtmd_graph_parakeet : mtmd_graph {
+    // full attention over the clip, longer audio is cut in chunks of at most this length
+    static constexpr int max_chunk_seconds = 30;
+
     mtmd_graph_parakeet(mtmd_subcontext * ctx, const mtmd_image_f32 & img) : mtmd_graph(ctx, img) {}
     ggml_cgraph * build() override;
 };

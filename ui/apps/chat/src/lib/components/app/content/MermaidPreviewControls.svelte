@@ -57,7 +57,7 @@
 			<ZoomInIcon class="mermaid-preview-btn-icon {ICON_CLASS_DEFAULT}" />
 		</button>
 
-		<div class="mermaid-preview-controls-separator mx-1 h-5 w-px bg-border/50"></div>
+		<div class="mermaid-preview-controls-separator mx-1 h-5 w-px bg-divider"></div>
 
 		<button
 			aria-label="Reset view"
@@ -68,7 +68,7 @@
 			<RotateCcwIcon class="mermaid-preview-btn-icon {ICON_CLASS_DEFAULT}" />
 		</button>
 
-		<div class="mermaid-preview-controls-separator mx-1 h-5 w-px bg-border/50"></div>
+		<div class="mermaid-preview-controls-separator mx-1 h-5 w-px bg-divider"></div>
 
 		<button
 			aria-label="Download SVG"

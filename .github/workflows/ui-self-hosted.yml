@@ -20,6 +20,9 @@ on:
       'ui/apps/chat/**.*',
       'ui/lib/ui/**.*',
       'ui/lib/voice/**.*',
+      'ui/lib/harness/**.*',
+      'ui/lib/huggingface/**.*',
+      'ui/lib/mcp/**.*',
       'tools/server/tests/**.*'
     ]
   pull_request:
@@ -30,6 +33,9 @@ on:
       'ui/apps/chat/**.*',
       'ui/lib/ui/**.*',
       'ui/lib/voice/**.*',
+      'ui/lib/harness/**.*',
+      'ui/lib/huggingface/**.*',
+      'ui/lib/mcp/**.*',
       'tools/server/tests/**.*'
     ]
 
@@ -39,6 +45,10 @@ permissions:
   contents: read
 
 env:
+  # Vitest collects Chromium garbage after each browser test file only once the temp disk has less
+  # free space than this; set above any disk, it always does. Without it a tab keeps every finished
+  # file in memory until it runs out and closes, and the files still queued for it never run.
+  VITEST_CHROMIUM_GC_DISK_THRESHOLD_GB: 1048576
   LLAMA_ARG_LOG_COLORS: 1
   LLAMA_ARG_LOG_PREFIX: 1
   LLAMA_ARG_LOG_TIMESTAMPS: 1

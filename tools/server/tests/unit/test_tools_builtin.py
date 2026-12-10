@@ -1,8 +1,13 @@
+import json
 import os
+import re
 import shutil
 import subprocess
+import sys
+import time
 
 import pytest
+import requests
 from utils import *
 
 server: ServerProcess
@@ -15,6 +20,13 @@ GREP_MARKER = "llama_cpp_test_tools_builtin_marker_grep_search"
 
 # image the container runtime tests run their shell in
 CONTAINER_IMAGE = "busybox"
+
+COMMAND_LEAVING_A_PROCESS = "start /b ping -n 30 127.0.0.1 & echo started" if os.name == "nt" else "sleep 30 & echo started"
+COMMAND_OUTLIVING_THE_TIMEOUT = "ping -n 30 127.0.0.1 & echo done" if os.name == "nt" else "sleep 30; echo done"
+COMMAND_RUNNING_UNTIL_STOPPED = "ping -n 30 127.0.0.1 > nul" if os.name == "nt" else "sleep 30"
+COMMAND_ENDING_AFTER_3_SECONDS = "echo hello & ping -n 4 127.0.0.1 > nul & echo bye" if os.name == "nt" else "echo hello; sleep 3; echo bye"
+
+BACKGROUND_CONV_ID = "conv-background"
 
 
 @pytest.fixture(autouse=True)
@@ -51,6 +63,85 @@ def test_tools_builtin_grep_search():
     assert "test_tools_builtin.py" in text
     assert GREP_MARKER in text
     assert "Total matches: 1" in text
+
+
+def _grep_matches(text: str) -> list[tuple[str, int, str]]:
+    matches = []
+    for line in text.splitlines():
+        match = re.match(r"^(.*):(\d+):(match-\d+)$", line)
+        if match:
+            path, line_number, identity = match.groups()
+            matches.append((path, int(line_number), identity))
+    return matches
+
+
+def test_tools_builtin_grep_search_pagination(tmp_path):
+    global server
+    server.start()
+
+    path = tmp_path / "matches.txt"
+    expected = [f"match-{i:03d}" for i in range(231)]
+    path.write_text("\n".join(expected) + "\n")
+    params = {"path": str(path), "pattern": "match-", "return_line_numbers": True}
+
+    pages = []
+    next_offset = 0
+    for page_index, expected_size in enumerate([100, 100, 31]):
+        page_params = params if not pages else {**params, "offset": next_offset}
+        text = call_tool("grep_search", page_params)["plain_text_response"]
+        matches = _grep_matches(text)
+        pages.append(matches)
+        assert len(matches) == expected_size
+        assert f"\n---\nTotal matches: {expected_size}\n" in text
+
+        continuation = re.search(r"Continue with offset=(\d+) and the same search arguments\.", text)
+        if page_index < 2:
+            assert continuation is not None
+            next_offset = int(continuation.group(1))
+            assert next_offset == (page_index + 1) * 100
+        else:
+            assert continuation is None
+
+    assert [identity for page in pages for _, _, identity in page] == expected
+
+
+def test_tools_builtin_grep_search_exact_page_has_no_continuation(tmp_path):
+    global server
+    server.start()
+
+    path = tmp_path / "matches.txt"
+    path.write_text("".join(f"match-{i:03d}\n" for i in range(100)) + "unrelated\n")
+    res = call_tool("grep_search", {"path": str(path), "pattern": "match-", "return_line_numbers": True})
+    text = res["plain_text_response"]
+
+    assert len(_grep_matches(text)) == 100
+    assert "Total matches: 100" in text
+    assert "Continue with offset=" not in text
+    assert "matches limit reached" not in text
+
+
+def test_tools_builtin_grep_search_page_order_with_context(tmp_path):
+    global server
+    server.start()
+
+    (tmp_path / "z.txt").write_text("".join(f"match-{i:03d}\n" for i in range(50)))
+    (tmp_path / "a.txt").write_text("".join(f"match-{i:03d}\n" for i in range(50, 120)))
+    params = {"path": str(tmp_path), "pattern": "match-", "context_lines": 1}
+
+    first = call_tool("grep_search", {**params, "offset": 0})["plain_text_response"]
+    second = call_tool("grep_search", {**params, "offset": 100})["plain_text_response"]
+    past_end = [call_tool("grep_search", {**params, "offset": offset})["plain_text_response"] for offset in (121, 1 << 32)]
+
+    expected = [("a.txt", line, f"match-{line + 49:03d}") for line in range(1, 71)]
+    expected += [("z.txt", line, f"match-{line - 1:03d}") for line in range(1, 51)]
+    assert _grep_matches(first) == expected[:100]
+    assert _grep_matches(second) == expected[100:]
+    assert "Continue with offset=100 and the same search arguments." in first
+    assert "Continue with offset=" not in second
+    for text in past_end:
+        assert _grep_matches(text) == []
+        assert "Total matches: 0" in text
+        assert "Continue with offset=" not in text
 
 
 def test_tools_builtin_read_file(tmp_path):
@@ -111,6 +202,23 @@ def test_tools_builtin_edit_file_rejects_non_unique_old_text(tmp_path):
             os.remove(log_path)
 
 
+def test_tools_builtin_exec_shell_command_asks_for_a_description():
+    global server
+    server.start()
+
+    res = server.make_request("GET", "/tools")
+    assert res.status_code == 200, res.body
+    tool = next(t for t in res.body if t["tool"] == "exec_shell_command")
+    params = tool["definition"]["function"]["parameters"]
+    # first, so a client can show it while the command still streams
+    assert list(params["properties"])[0] == "description"
+    assert "description" in params["required"]
+
+    # the tool runs without it, as before
+    res = call_tool("exec_shell_command", {"command": "echo hi"})
+    assert "hi" in res["plain_text_response"]
+
+
 def test_tools_builtin_exec_shell_command_stream():
     global server
     server.start()
@@ -127,6 +235,163 @@ def test_tools_builtin_exec_shell_command_stream():
     chunks = "".join(e["chunk"] for e in events[:-1])
     assert "hello" in chunks
     assert "[exit code: 0]" in chunks
+
+
+def test_tools_builtin_exec_shell_command_double_quotes():
+    global server
+    server.start()
+
+    res = call_tool("exec_shell_command", {"command": f"\"{sys.executable}\" -c \"print('quoted arg')\""})
+    assert "quoted arg" in res["plain_text_response"]
+    assert "[exit code: 0]" in res["plain_text_response"]
+
+
+def test_tools_builtin_exec_shell_command_returns_when_the_shell_exits():
+    global server
+    server.start()
+
+    start = time.monotonic()
+    res = call_tool("exec_shell_command", {"command": COMMAND_LEAVING_A_PROCESS, "timeout": 20})
+    assert time.monotonic() - start < 10
+    assert "started" in res["plain_text_response"]
+    assert "[exit code: 0]" in res["plain_text_response"]
+
+
+def test_tools_builtin_exec_shell_command_timeout_ends_the_command():
+    global server
+    server.start()
+
+    start = time.monotonic()
+    res = call_tool("exec_shell_command", {"command": COMMAND_OUTLIVING_THE_TIMEOUT, "timeout": 2})
+    assert time.monotonic() - start < 10
+    assert "[exit due to timed out]" in res["plain_text_response"]
+    assert "done" not in res["plain_text_response"]
+
+
+def call_tool_in_conversation(name: str, params: dict) -> dict:
+    return call_tool(name, params, headers={"X-Conversation-Id": f"{BACKGROUND_CONV_ID}::some/model"})
+
+
+def wait_task_exited(events) -> list:
+    seen = []
+    for line in events.iter_lines():
+        if line.startswith(b"data: "):
+            seen.append(json.loads(line[6:])["event"])
+            if seen[-1] == "task_exited":
+                break
+    events.close()
+    return seen
+
+
+def test_tools_builtin_background_task_needs_a_conversation():
+    global server
+    server.start()
+
+    err = call_tool_expect_error("exec_shell_command", {"command": "echo hello", "background": True})
+    assert "X-Conversation-Id" in err
+
+
+def test_tools_builtin_background_task_output_and_events():
+    global server
+    server.start()
+
+    events = requests.get(server.make_url(f"/tools/tasks/events?conv_ids={BACKGROUND_CONV_ID}"), stream=True, timeout=30)
+    res = call_tool_in_conversation("exec_shell_command", {"command": COMMAND_ENDING_AFTER_3_SECONDS, "background": True})
+    assert "hello" in res["plain_text_response"]
+    assert "moved to the background" in res["plain_text_response"]
+    task_id = res["task_id"]
+
+    seen = wait_task_exited(events)
+    assert seen[0] == "snapshot"
+    assert "task_started" in seen
+
+    assert f"{task_id}: exited" in call_tool_in_conversation("background_task", {"action": "list"})["plain_text_response"]
+    other = server.make_request("POST", "/tools", data={"tool": "background_task", "params": {"action": "output", "task_id": task_id}},
+                                headers={"X-Conversation-Id": "conv-other"})
+    assert "error" in other.body
+    output = server.make_request("GET", f"/tools/tasks/output?conv_id={BACKGROUND_CONV_ID}&id={task_id}&from=0")
+    assert "hello" in output.body["output"]
+    assert "bye" in output.body["output"]
+
+
+def test_tools_builtin_background_task_ending_early_returns_like_any_command():
+    global server
+    server.start()
+
+    res = call_tool_in_conversation("exec_shell_command", {"command": "echo quick", "background": True})
+    assert "quick" in res["plain_text_response"]
+    assert "exit code: 0" in res["plain_text_response"]
+    assert "task_id" not in res
+
+
+def test_tools_builtin_background_task_has_no_timeout():
+    global server
+    server.start()
+
+    events = requests.get(server.make_url(f"/tools/tasks/events?conv_ids={BACKGROUND_CONV_ID}"), stream=True, timeout=30)
+    res = call_tool_in_conversation("exec_shell_command", {
+        "command": COMMAND_ENDING_AFTER_3_SECONDS, "background": True, "background_after_seconds": 0, "timeout": 1,
+    })
+    task_id = res["task_id"]
+    wait_task_exited(events)
+
+    output = server.make_request("GET", f"/tools/tasks/output?conv_id={BACKGROUND_CONV_ID}&id={task_id}&from=0")
+    assert "bye" in output.body["output"]
+    assert output.body["exit_code"] == 0
+    assert "timed_out" not in output.body
+
+
+def test_tools_builtin_background_task_stop():
+    global server
+    server.start()
+
+    res = call_tool_in_conversation("exec_shell_command", {"command": COMMAND_RUNNING_UNTIL_STOPPED, "background": True})
+    assert "moved to the background" in res["plain_text_response"]
+
+    start = time.monotonic()
+    stopped = server.make_request("DELETE", f"/tools/tasks?conv_id={BACKGROUND_CONV_ID}&id={res['task_id']}")
+    assert time.monotonic() - start < 10
+    assert stopped.body["status"] == "stopped"
+
+
+def test_tools_builtin_exec_moved_to_the_background_while_running():
+    global server
+    server.start()
+
+    events = server.make_stream_request("POST", "/tools", data={
+        "tool": "exec_shell_command",
+        "params": {"command": COMMAND_RUNNING_UNTIL_STOPPED, "timeout": 20},
+        "stream": True,
+    }, headers={"X-Conversation-Id": BACKGROUND_CONV_ID})
+    exec_id = next(events)["exec_id"]
+
+    res = server.make_request("POST", "/tools/tasks", data={"conv_id": BACKGROUND_CONV_ID, "from_exec_id": exec_id})
+    assert res.status_code == 200, res.body
+    assert "moved to the background" in "".join(e.get("chunk", "") for e in events)
+
+    stopped = server.make_request("DELETE", f"/tools/tasks?conv_id={BACKGROUND_CONV_ID}&id={exec_id}")
+    assert stopped.body["status"] == "stopped"
+
+
+def test_tools_builtin_exec_moved_to_the_background_loses_its_timeout():
+    global server
+    server.start()
+
+    events = requests.get(server.make_url(f"/tools/tasks/events?conv_ids={BACKGROUND_CONV_ID}"), stream=True, timeout=30)
+    call = server.make_stream_request("POST", "/tools", data={
+        "tool": "exec_shell_command",
+        "params": {"command": COMMAND_ENDING_AFTER_3_SECONDS, "timeout": 2},
+        "stream": True,
+    }, headers={"X-Conversation-Id": BACKGROUND_CONV_ID})
+    exec_id = next(call)["exec_id"]
+
+    res = server.make_request("POST", "/tools/tasks", data={"conv_id": BACKGROUND_CONV_ID, "from_exec_id": exec_id})
+    assert res.status_code == 200, res.body
+    wait_task_exited(events)
+
+    output = server.make_request("GET", f"/tools/tasks/output?conv_id={BACKGROUND_CONV_ID}&id={exec_id}&from=0")
+    assert "bye" in output.body["output"]
+    assert "timed_out" not in output.body
 
 
 def test_tools_builtin_cwd_header(tmp_path):

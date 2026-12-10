@@ -1,6 +1,7 @@
 <script lang="ts">
-	import CollapsibleRegion from './CollapsibleRegion.svelte';
+	import * as Collapsible from '@ggml-org/llama-ui/ui/collapsible';
 	import * as DropdownMenu from '@ggml-org/llama-ui/ui/dropdown-menu';
+	import { cn } from '@ggml-org/llama-ui/utils';
 	import { ChevronDown, ChevronUp } from '@lucide/svelte';
 	import { ICON_CLASS_DEFAULT } from '#lib/constants/index.ts';
 	import type { Snippet } from 'svelte';
@@ -71,8 +72,15 @@
 			closeOnSelect={false}
 		>
 			{#snippet child({ props })}
-				<!-- No `class` here: a static attribute would override the spread props.class. -->
-				<button {...props} aria-expanded={open} onclick={toggle} style={triggerStyle} type="button">
+				<!-- cn, not a static class: a plain attribute would override the spread props.class -->
+				<button
+					{...props}
+					aria-expanded={open}
+					class={cn(props.class as string | undefined, triggerClass)}
+					onclick={toggle}
+					style={triggerStyle}
+					type="button"
+				>
 					{@render trigger()}
 
 					{@render chevron()}
@@ -95,9 +103,11 @@
 {/snippet}
 
 {#snippet region()}
-	<!-- Custom expand region instead of bits-ui Collapsible (whose conditional
-	     rendering kills the transition). -->
-	<CollapsibleRegion {open}>{@render children()}</CollapsibleRegion>
+	<Collapsible.Root {open}>
+		<Collapsible.Content>
+			{@render children()}
+		</Collapsible.Content>
+	</Collapsible.Root>
 {/snippet}
 
 {#if triggerPosition === 'top'}

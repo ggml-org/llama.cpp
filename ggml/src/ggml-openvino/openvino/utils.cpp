@@ -8,6 +8,8 @@
 #include <ctime>
 #include <memory>
 #include <openvino/op/add.hpp>
+#include <openvino/op/bitwise_and.hpp>
+#include <openvino/op/bitwise_right_shift.hpp>
 #include <openvino/op/clamp.hpp>
 #include <openvino/op/constant.hpp>
 #include <openvino/op/concat.hpp>
@@ -31,28 +33,59 @@
 #include <openvino/op/subtract.hpp>
 #include <openvino/op/transpose.hpp>
 #include <openvino/op/unsqueeze.hpp>
+#include <openvino/op/util/precision_sensitive_attribute.hpp>
 #include <string>
 
 namespace ov {
 namespace frontend {
 namespace ggml {
 
+ov::Output<Node> vision_reshape_target(const NodeContext & context) {
+    auto runtime = context.get_input("vision_shape_" + context.get_name());
+    const auto pattern = context.get_vision_reshape_pattern();
+    ov::OutputVector dimensions;
+    for (size_t axis = 0; axis < pattern.size(); ++axis) {
+        if (pattern[axis] == -2) {
+            dimensions.push_back(std::make_shared<ov::op::v8::Gather>(runtime,
+                ov::op::v0::Constant::create(ov::element::i64, {1}, {int64_t(axis)}),
+                ov::op::v0::Constant::create(ov::element::i64, {}, {0})));
+        } else {
+            dimensions.push_back(ov::op::v0::Constant::create(ov::element::i64, {1}, {pattern[axis]}));
+        }
+    }
+    return std::make_shared<ov::op::v0::Concat>(dimensions, 0);
+}
+
+std::vector<float> bilinear_antialias_projection(size_t input_size, size_t output_size, bool transpose) {
+    std::vector<float> weights(input_size * output_size, 0.0f);
+    const float scale = static_cast<float>(output_size) / input_size;
+    const float support = std::max(1.0f, 1.0f / scale);
+    const float invscale = 1.0f / support;
+    for (size_t out = 0; out < output_size; ++out) {
+        const float center = (static_cast<float>(out) + 0.5f) / scale;
+        const auto start = static_cast<int64_t>(center - support + 0.5f);
+        const auto end = static_cast<int64_t>(center + support + 0.5f);
+        const size_t begin = start > 0 ? static_cast<size_t>(start) : 0;
+        const size_t finish = end > 0 ? std::min<size_t>(end, input_size) : 0;
+        float sum = 0.0f;
+        for (size_t in = begin; in < finish; ++in) {
+            const float weight = std::max(1.0f - std::abs((static_cast<float>(in) - center + 0.5f) * invscale), 0.0f);
+            weights[transpose ? in * output_size + out : out * input_size + in] = weight;
+            sum += weight;
+        }
+        if (sum > 0.0f) {
+            for (size_t in = begin; in < finish; ++in) {
+                weights[transpose ? in * output_size + out : out * input_size + in] /= sum;
+            }
+        }
+    }
+    return weights;
+}
+
 void num_inputs_check(const NodeContext & context, size_t min_inputs, size_t max_inputs) {
     auto input_size = context.get_input_size();
     FRONT_END_OP_CONVERSION_CHECK(input_size >= min_inputs, "Got less inputs than expected");
     FRONT_END_OP_CONVERSION_CHECK(input_size <= max_inputs, "Got more inputs than expected");
-}
-
-int non_cont_dim(std::vector<size_t> ne, std::vector<size_t> nb) {
-    int dim = nb.size() - 1;
-    size_t bytes = nb[dim];
-    for (int i = dim; i > 0; i--) {
-        bytes *= ne[i];
-        if (bytes != nb[i - 1]) {
-            return i;
-        }
-    }
-    return 0;
 }
 
 std::shared_ptr<ov::Node> get_dimensions(const std::shared_ptr<ov::op::v3::ShapeOf> & shape,
@@ -311,14 +344,75 @@ std::pair<ov::Output<Node>, ov::Output<Node>> make_sin_cos(int32_t * rope_params
         }
     }
 
-    Output<Node> cos_theta = std::make_shared<ov::op::v0::Cos>(theta);
-    Output<Node> sin_theta = std::make_shared<ov::op::v0::Sin>(theta);
+    // Keep the ROPE ANGLE in f32 even under INFERENCE_PRECISION_HINT=f16.
+    //
+    // Everything above builds theta = pos * freq_factors with a declared f32 type, but a declared
+    // element type is not an execution precision: under the f16 hint the GPU plugin compresses these
+    // subgraphs to f16 anyway. theta's magnitude IS the token position, so at position 6525 it lands
+    // where f16 spacing is 4 and the value is not even representable. Worse, a model whose freq_base
+    // and head_dim make factor[0] == 1.0 exactly feeds the raw position in as the top-frequency
+    // angle, so an absolute error of 1-2 becomes an error of 1-2 RADIANS -- up to a third of a cycle. Sin/Cos of an angle wrong by radians is not approximately
+    // right, it is arbitrary, and trig amplifies the error without bound.
+    //
+    // Measured on a large decoder-only model at inp_pos=6525, same device, f16 vs f32 execution: the
+    // whole Q/K projection chain is clean at rel ~1e-4, then Cos jumps to rel 0.124 and Sin to 0.155,
+    // and K right after the rotation carries rel 0.081. The error is depth-dependent because f16
+    // spacing grows with magnitude: sin rel is 0.006 at position 512 and 0.16 at 6525.
+    //
+    // mark_as_precision_sensitive disables fp16 compression of the subgraph feeding an input, which is
+    // exactly the guarantee needed. Marking Sin/Cos's input covers the whole theta chain back to the
+    // Convert of inp_pos. The cost is negligible: theta is a few dozen values per token, against the
+    // matmuls that dominate. The rotation itself and everything downstream stay f16.
+    //
+    // Off by default; GGML_OPENVINO_ROPE_SINCOS=device_f32 turns it on. It changes the RoPE of every model, it is validated on one model on the GPU only, and on an f32 path the round trip below makes cos and sin less accurate.
+    const bool pin_angle = ggml_openvino_rope_sincos() == ggml_openvino_rope_sincos_mode::DEVICE_F32;
+
+    auto cos_op = std::make_shared<ov::op::v0::Cos>(theta);
+    auto sin_op = std::make_shared<ov::op::v0::Sin>(theta);
+    if (pin_angle) {
+        ov::mark_as_precision_sensitive(cos_op->input(0));
+        ov::mark_as_precision_sensitive(sin_op->input(0));
+    }
+    Output<Node> cos_theta = cos_op;
+    Output<Node> sin_theta = sin_op;
 
     if (mscale != 1.0f) {
         auto mscale_node = ov::op::v0::Constant::create(ov::element::f32, Shape{}, {mscale});
 
-        cos_theta = std::make_shared<ov::op::v1::Multiply>(cos_theta, mscale_node);
-        sin_theta = std::make_shared<ov::op::v1::Multiply>(sin_theta, mscale_node);
+        auto cos_scaled = std::make_shared<ov::op::v1::Multiply>(cos_theta, mscale_node);
+        auto sin_scaled = std::make_shared<ov::op::v1::Multiply>(sin_theta, mscale_node);
+        // Mark this Constant's input too. Marking only Sin/Cos keeps those nodes f32 but leaves the
+        // sibling mscale Constant to be compressed to f16, and the pass does not reconcile the pair,
+        // so compilation fails with "Arguments do not have the same element type".
+        if (pin_angle) {
+            ov::mark_as_precision_sensitive(cos_scaled->input(1));
+            ov::mark_as_precision_sensitive(sin_scaled->input(1));
+        }
+        cos_theta = cos_scaled;
+        sin_theta = sin_scaled;
+    }
+
+    // Close the f32 island explicitly with an f16 round trip.
+    //
+    // ConvertPrecision does not insert the boundary Convert: with only the marking above, the f32
+    // region propagates forward through the shape-only ops of the cos/sin expansion and then collides
+    // with f16 data in the rotation, so the type mismatch just moves one step down the graph.
+    //
+    // Rounding the RESULT of the trig is harmless -- cos/sin are in [-1,1], where f16 spacing is ~6e-4,
+    // the ordinary f16 cost accepted everywhere else. What must not be rounded is the ANGLE, which the
+    // marking above protects. So this spends the cheap rounding to buy a type-consistent graph: the
+    // chain from inp_pos through Sin/Cos stays f32, everything downstream is f16, and the transition is
+    // a node we control rather than one the pass has to infer.
+    //
+    // Declared types are f32 on both sides at build time, so the frontend sees no type change. On an
+    // f32 path (the CPU device in test-backend-ops) the two Converts still round cos and sin to f16.
+    if (pin_angle) {
+        auto pin_boundary = [](Output<Node> x) -> Output<Node> {
+            auto down = std::make_shared<ov::op::v0::Convert>(x, ov::element::f16);
+            return std::make_shared<ov::op::v0::Convert>(down, ov::element::f32);
+        };
+        cos_theta = pin_boundary(cos_theta);
+        sin_theta = pin_boundary(sin_theta);
     }
 
     return std::make_pair(sin_theta, cos_theta);
@@ -354,6 +448,32 @@ ov::Output<ov::Node> process_view_input(const NodeContext & context, int input_i
 
 namespace {
 
+// Gather rows of a 2-bit u2 Constant [N, K/G, G] (make_int2_weights) and unpack them to i32 codes. The GPU gather kernels have no u2 input, so gather whole rows of the packed bytes and unpack only those (LSB-first, 4 codes per byte).
+std::shared_ptr<ov::Node> gather_u2_rows(const std::shared_ptr<ov::op::v0::Constant> & cnst,
+                                         const ov::Output<ov::Node> & indices,
+                                         size_t idx_rank) {
+    const auto & shape = cnst->get_shape();
+    if (shape.size() != 3 || shape[2] % 4 != 0) {
+        return nullptr;
+    }
+    auto packed = std::make_shared<ov::op::v0::Constant>(ov::element::u8, ov::Shape{shape[0], shape[1], shape[2] / 4},
+                                                         cnst->get_data_ptr(), cnst);
+    auto axis = ov::op::v0::Constant::create(ov::element::i32, ov::Shape{}, {0});
+    auto rows = std::make_shared<ov::op::v8::Gather>(packed, indices, axis);
+    auto bytes = std::make_shared<ov::op::v0::Unsqueeze>(
+        std::make_shared<ov::op::v0::Convert>(rows, ov::element::i32),
+        ov::op::v0::Constant::create(ov::element::i64, {1}, {-1}));
+    auto shifted = std::make_shared<ov::op::v15::BitwiseRightShift>(
+        bytes, ov::op::v0::Constant::create(ov::element::i32, {4}, {0, 2, 4, 6}));
+    auto codes = std::make_shared<ov::op::v13::BitwiseAnd>(
+        shifted, ov::op::v0::Constant::create(ov::element::i32, {}, {3}));
+    std::vector<int64_t> target(idx_rank, 0);
+    target.push_back(static_cast<int64_t>(shape[1]));
+    target.push_back(static_cast<int64_t>(shape[2]));
+    return std::make_shared<ov::op::v1::Reshape>(
+        codes, ov::op::v0::Constant::create(ov::element::i64, {target.size()}, target), true);
+}
+
 // Walk a dequantization chain, gathering `indices` out of every leaf Constant that is indexed by
 // the gathered axis, and rebuild the chain on top of the gathered rows. Only the node types
 // make_intX_weights emits are recognized; anything else aborts the rewrite (nullptr).
@@ -375,6 +495,10 @@ std::shared_ptr<ov::Node> rebuild_on_gathered_rows(const ov::Output<ov::Node> & 
         if (type == ov::element::u4 || type == ov::element::i4 || type == ov::element::u8 ||
             type == ov::element::i8) {
             saw_compressed = true;
+        }
+        if (type == ov::element::u2) {
+            saw_compressed = true;
+            return static_cast<int64_t>(shape[0]) == rows ? gather_u2_rows(cnst, indices, idx_rank) : nullptr;
         }
         if (shape.empty() || static_cast<int64_t>(shape[0]) != rows) {
             // Scalar or already-broadcast operand (e.g. a single zero point): share it unchanged.
@@ -421,6 +545,23 @@ std::shared_ptr<ov::Node> rebuild_on_gathered_rows(const ov::Output<ov::Node> & 
     return nullptr;
 }
 
+bool has_u2_leaf(const ov::Output<ov::Node> & out, size_t depth = 0) {
+    auto node = out.get_node_shared_ptr();
+    if (auto cnst = ov::as_type_ptr<ov::op::v0::Constant>(node)) {
+        return cnst->get_element_type() == ov::element::u2;
+    }
+    if (depth > 8 || !(ov::is_type<ov::op::v1::Reshape>(node) || ov::is_type<ov::op::v0::Convert>(node) ||
+                       ov::is_type<ov::op::v1::Multiply>(node) || ov::is_type<ov::op::v1::Subtract>(node))) {
+        return false;
+    }
+    for (const auto & input : node->input_values()) {
+        if (has_u2_leaf(input, depth + 1)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 }  // namespace
 
 std::shared_ptr<ov::Node> gather_compressed_rows(const ov::Output<ov::Node> & weights,
@@ -434,7 +575,8 @@ std::shared_ptr<ov::Node> gather_compressed_rows(const ov::Output<ov::Node> & we
         ps[1].is_dynamic() || idx_ps.rank().is_dynamic()) {
         return nullptr;
     }
-    if (ps[0].get_length() * ps[1].get_length() < min_elements) {
+    // a u2 table takes this path at any size: some GPU plugins (OpenVINO 2026.4) turn a dequantized u2 table plus Gather into GatherCompressed, which reads u2 wrongly
+    if (ps[0].get_length() * ps[1].get_length() < min_elements && !has_u2_leaf(weights)) {
         return nullptr;
     }
 
@@ -444,15 +586,37 @@ std::shared_ptr<ov::Node> gather_compressed_rows(const ov::Output<ov::Node> & we
     return saw_compressed ? gathered : nullptr;
 }
 
+bool is_pruned_mask_name(const std::string & name) {
+    static const std::string suffix = "_pruned";
+    return name.size() > suffix.size() && name.compare(name.size() - suffix.size(), suffix.size(), suffix) == 0;
+}
+
 ov::Output<ov::Node> get_kq_mask_input(const NodeContext & context, size_t input_index) {
-    const auto & name = context.get_input_names()[input_index];
+    const auto & input_name = context.get_input_names()[input_index];
+    const bool pruned = is_pruned_mask_name(input_name);
+    const std::string name = pruned ? input_name.substr(0, input_name.size() - std::string("_pruned").size()) : input_name;
     const std::string sliced = name == "self_kq_mask_swa"                  ? "KQ_mask_swa_sliced" :
                                name == "self_kq_mask" || name == "KQ_mask" ? "KQ_mask_sliced" :
                                                                              std::string();
+    ov::Output<ov::Node> mask;
     if (!sliced.empty() && context.has_input(sliced)) {
-        return context.get_input(sliced);
+        mask = context.get_input(sliced);
+    } else if (pruned) {
+        mask = context.get_input(name);
+    } else {
+        return context.get_input(input_index);
     }
-    return context.get_input(input_index);
+    if (!pruned) {
+        return mask;
+    }
+    // gemma-4's KV-shared layers: the rows of their output tokens, gathered from the input mask (see
+    // ModelParams::pruned_masks)
+    auto ids = std::make_shared<ov::op::v1::Reshape>(context.get_input("inp_prune_ids"),
+                                                     ov::op::v0::Constant::create(ov::element::i64, {1}, {-1}), false);
+    const auto rank = mask.get_partial_shape().rank();
+    FRONT_END_OP_CONVERSION_CHECK(rank.is_static() && rank.get_length() >= 2, "Expected a static mask rank");
+    auto axis = ov::op::v0::Constant::create(ov::element::i64, {}, {rank.get_length() - 2});
+    return std::make_shared<ov::op::v8::Gather>(mask, ids, axis);
 }
 
 ov::Output<ov::Node> process_view_input_new(const NodeContext & context, int input_index) {
@@ -484,9 +648,22 @@ ov::Output<ov::Node> process_view_input_new(const NodeContext & context, int inp
         return std::make_shared<ov::op::v1::Reshape>(part, target, false);
     }
 
+    // A translated VIEW is authoritative; packed-projection slicing applies only to its unresolved base.
+    const auto view_name = context.get_view_input_name(input_index, 0);
+    const auto base_name = context.get_view_input_src_name(input_index, view_input_size - 1);
+    if (context.has_input(view_name) &&
+        (!context.has_input(base_name) || context.get_input(view_name) != context.get_input(base_name))) {
+        return input;
+    }
+
+    // The two head splits below read the view's dim 1 as heads. With one token, a plain column split (LFM2's
+    // [n, n_tokens] of [3n, n_tokens]) has the same shapes and strides, so they apply only when dim 1 is not the
+    // token dim.
+    const bool head_split = context.get_view_input_dynamic_dim(input_index, 0) != 1;
+
     // Integer router views can share these strides when their row count is zero.
     // Packed projections can store query and gate in separate halves of each head.
-    if (!context.is_static() && view_input_size == 1 && input.get_element_type().is_real()) {
+    if (!context.is_static() && view_input_size == 1 && input.get_element_type().is_real() && head_split) {
         const auto source = context.get_view_input_src_ggml_shape(input_index, 0);
         const auto view = context.get_view_input_ggml_shape(input_index, 0);
         const auto source_stride = context.get_view_input_src_stride(input_index, 0);
@@ -517,13 +694,13 @@ ov::Output<ov::Node> process_view_input_new(const NodeContext & context, int inp
         }
     }
 
-    if (!context.is_static() && view_input_size == 1 && input.get_element_type().is_real() &&
-        context.has_input("s_copy_active_slot_len")) {
+    if (!context.is_static() && view_input_size == 1 && input.get_element_type().is_real() && head_split) {
         const auto source = context.get_view_input_src_ggml_shape(input_index, 0);
         const auto view = context.get_view_input_ggml_shape(input_index, 0);
         const auto source_stride = context.get_view_input_src_stride(input_index, 0);
         const auto view_stride = context.get_view_input_stride(input_index, 0);
         if (source.size() == 4 && view.size() == 4 && source_stride.size() == 4 && view_stride.size() == 4 &&
+            input.get_partial_shape().rank().is_static() && input.get_partial_shape().rank().get_length() == 4 &&
             source[0] == 1 && view[0] == source[1] && view[1] == source[2] && view[3] > 0 &&
             view[2] <= source[3] / view[3] &&
             view_stride[0] == source_stride[1] && view_stride[1] == source_stride[2] &&
@@ -784,20 +961,23 @@ ov::Output<ov::Node> process_view_input_new(const NodeContext & context, int inp
                         return split_node->output(static_cast<size_t>(split_index));
                     }
                     if (split_index >= 0 && split_index < num_splits && !dynamic_split) {
+                        // as above: a weak reference, and one Split per output port
                         auto src_node = input.get_node_shared_ptr();
-                        std::string rt_key = "split_dim_" + std::to_string(split_dim);
+                        std::string rt_key =
+                            "split_dim_static_" + std::to_string(split_dim) + "_" + std::to_string(input.get_index());
                         auto & rt_info = src_node->get_rt_info();
-
-                        if (rt_info.find(rt_key) == rt_info.end()) {
+                        std::shared_ptr<ov::Node> split_node;
+                        if (rt_info.count(rt_key) != 0) {
+                            split_node = rt_info[rt_key].as<std::weak_ptr<ov::Node>>().lock();
+                        }
+                        if (split_node == nullptr) {
                             auto axis_const =
                                 ov::op::v0::Constant::create(ov::element::i64, {}, {static_cast<int64_t>(split_dim)});
-                            auto split_node =
+                            split_node =
                                 std::make_shared<ov::op::v1::Split>(input, axis_const, static_cast<size_t>(num_splits));
                             split_node->set_friendly_name(src_node->get_friendly_name() + "_split");
-                            rt_info[rt_key] = split_node;
+                            rt_info[rt_key] = std::weak_ptr<ov::Node>(split_node);
                         }
-
-                        auto split_node = rt_info[rt_key].as<std::shared_ptr<ov::op::v1::Split>>();
                         return split_node->output(static_cast<size_t>(split_index));
                     }
                 }

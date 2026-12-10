@@ -11,18 +11,9 @@
  */
 
 /**
- * **DialogMcpServerAddNew** - Add new MCP server dialog
+ * **DialogMcpServers** - MCP servers dialog, opened with `uiStore.openMcpServers`
  *
- * Modal dialog for adding a new MCP server with URL and optional headers.
- * Validates URL format and integrates with mcpStore and conversationsStore.
- */
-export { default as DialogMcpServerAddNew } from './DialogMcpServerAddNew.svelte';
-
-/**
- * **DialogMcpServers** - MCP servers dialog shown from the chat form
- *
- * Shows the same MCP server list as the `/mcp-servers` route inside a modal
- * dialog.
+ * Shows the pages extensions contribute to manage from Settings, the MCP servers among them.
  */
 export { default as DialogMcpServers } from './DialogMcpServers.svelte';
 
@@ -34,37 +25,6 @@ export { default as DialogMcpServers } from './DialogMcpServers.svelte';
  * handled in-app via `onSectionChange` rather than URL navigation.
  */
 export { default as DialogSettingsChat } from './DialogSettingsChat.svelte';
-
-/**
- * **DialogExportSettings** - Settings export dialog with sensitive data warning
- *
- * Dialog for exporting settings with an option to include or exclude
- * sensitive data (API keys, MCP server custom headers). Defaults to excluding
- * sensitive data for security. User must explicitly opt-in to include them.
- *
- * **Architecture:**
- * - Uses ShadCN AlertDialog
- * - Checkbox to toggle sensitive data inclusion (defaults to false)
- * - Warning icon and message when sensitive data is included
- * - Destructive variant for the action button when exporting with sensitive data
- *
- * **Features:**
- * - Secure default: sensitive data excluded by default
- * - User must explicitly opt-in to include sensitive data
- * - Visual warning (ShieldOff icon) when sensitive data is included
- * - Different action text based on sensitive data state
- *
- * @example
- * ```svelte
- * <DialogExportSettings
- *   bind:open={showExportSettings}
- *   bind:includeSensitiveData
- *   onConfirm={handleSettingsExport}
- *   onCancel={() => showExportSettings = false}
- * />
- * ```
- */
-export { default as DialogExportSettings } from './DialogExportSettings.svelte';
 
 /**
  *
@@ -129,6 +89,40 @@ export { default as DialogSearch } from './DialogSearch.svelte';
 export { default as DialogConfirmDownload } from './DialogConfirmDownload.svelte';
 
 /**
+ * **DialogConfirmToolChange** - Confirm changing tools mid-conversation
+ *
+ * Mounted once in the root layout: opens while a tools switch of a conversation the model has
+ * answered waits, since the change makes the next message process the whole conversation again.
+ */
+export { default as DialogConfirmToolChange } from './DialogConfirmToolChange.svelte';
+
+/**
+ * **DialogConversationArchive** - Confirm filing a conversation away
+ *
+ * Non-destructive confirmation shared by every conversation archive entry
+ * point: filing a chat away takes it out of the sidebar until it is restored.
+ *
+ * @example
+ * ```svelte
+ * <DialogConversationArchive
+ *   bind:open={showArchive}
+ *   onConfirm={handleArchive}
+ *   onCancel={() => (showArchive = false)}
+ * />
+ * ```
+ */
+export { default as DialogConversationArchive } from './DialogConversationArchive.svelte';
+
+/**
+ * **DialogConfirmDictationUnlink** - Confirm that a model stops transcribing dictation
+ *
+ * The conversation's model cannot hear, so the dictation model is loaded for the microphone
+ * alone and unlinking it unloads it too. Rendered by the model row's microphone and by the
+ * phone's row menu, while the surface keeps the pending model so its copy stays rendered.
+ */
+export { default as DialogConfirmDictationUnlink } from './DialogConfirmDictationUnlink.svelte';
+
+/**
  * **DialogConversationDelete** - Confirm deleting a conversation
  *
  * Destructive confirmation shared by every conversation delete entry point
@@ -176,6 +170,16 @@ export { default as DialogConversationDelete } from './DialogConversationDelete.
  * ```
  */
 export { default as DialogConversationRename } from './DialogConversationRename.svelte';
+
+/**
+ * **DialogConversationShare** - Share a conversation to Hugging Face
+ *
+ * Uploads a conversation, or its branch up to a message, to a dataset of the user's Hugging
+ * Face account as an agent trace. The dialog itself (sign-in, dataset picker, upload) is
+ * `HfShareDialog` of @ggml-org/llama-huggingface; this component says what a conversation is:
+ * its scopes and its trace. It opens from `uiStore.conversationShare`, so it is mounted once.
+ */
+export { default as DialogConversationShare } from './DialogConversationShare.svelte';
 
 /**
  * **DialogGroup** - Name a new sidebar group, or rename one
@@ -448,58 +452,62 @@ export { default as DialogModelNotAvailable } from './DialogModelNotAvailable.sv
 export { default as DialogConversationSelection } from './DialogConversationSelection.svelte';
 
 /**
- * **DialogMcpResourcesBrowser** - MCP resources browser dialog
+ * **DialogSettingsImportPreview** - Review the settings diff before importing
  *
- * Dialog for browsing and attaching MCP resources to chat context.
- * Displays resources from connected MCP servers in a tree structure
- * with preview panel and multi-select support.
- *
- * **Architecture:**
- * - Uses ShadCN Dialog with two-panel layout
- * - Left panel: McpResourcesBrowser with tree navigation
- * - Right panel: McpResourcePreview for selected resource
- * - Integrates with mcpStore for resource fetching and attachment
- *
- * **Features:**
- * - Tree-based resource navigation by server and path
- * - Single and multi-select with shift+click
- * - Resource preview with content display
- * - Quick attach button per resource
- * - Batch attach for multiple selections
+ * Alert dialog shown when a settings file is imported via drag-and-drop.
+ * Lists each setting that would change (old value -> new value) so the user
+ * can review before confirming the import.
  *
  * @example
  * ```svelte
- * <DialogMcpResourcesBrowser
- *   bind:open={showResources}
- *   onAttach={handleResourceAttach}
+ * <DialogSettingsImportPreview
+ *   bind:open={showSettingsPreview}
+ *   diff={settingsDiff}
+ *   onConfirm={handleConfirm}
+ *   onCancel={() => (showSettingsPreview = false)}
  * />
  * ```
  */
-export { default as DialogMcpResourcesBrowser } from './DialogMcpResourcesBrowser.svelte';
+export { default as DialogSettingsImportPreview } from './DialogSettingsImportPreview.svelte';
 
 /**
- * **DialogMcpResourcePreview** - MCP resource content preview
+ * **DialogImportConversationPreview** - Preview a single conversation before importing
  *
- * Dialog for previewing the content of a stored MCP resource attachment.
- * Displays the resource content with syntax highlighting for code,
- * image rendering for images, and plain text for other content.
- *
- * **Features:**
- * - Syntax highlighted code preview
- * - Image rendering for image resources
- * - Copy to clipboard and download actions
- * - Server name and favicon display
- * - MIME type badge
+ * Alert dialog shown when a single conversation is imported via drag-and-drop.
+ * Renders the conversation's messages (via ChatMessages) so the user can review
+ * it before confirming the import.
  *
  * @example
  * ```svelte
- * <DialogMcpResourcePreview
- *   bind:open={previewOpen}
- *   extra={mcpResourceExtra}
+ * <DialogImportConversationPreview
+ *   bind:open={showPreview}
+ *   messages={conv?.messages}
+ *   onConfirm={handleConfirm}
+ *   onCancel={() => (showPreview = false)}
  * />
  * ```
  */
-export { default as DialogMcpResourcePreview } from './DialogMcpResourcePreview.svelte';
+export { default as DialogImportConversationPreview } from './DialogImportConversationPreview.svelte';
+
+/**
+ * **DialogImportConversationsResult** - Pick one imported conversation to open
+ *
+ * Dialog shown after multiple conversations are imported via drag-and-drop.
+ * Lists the imported conversations in a table (with search) and lets the user
+ * click one to open it.
+ *
+ * @example
+ * ```svelte
+ * <DialogImportConversationsResult
+ *   bind:open={showOpenBulk}
+ *   conversations={imported}
+ *   messageCountMap={countMap}
+ *   onOpen={handleOpen}
+ *   onClose={() => (showOpenBulk = false)}
+ * />
+ * ```
+ */
+export { default as DialogImportConversationsResult } from './DialogImportConversationsResult.svelte';
 
 /**
  * **DialogMermaidPreview** - Full-screen diagram preview with zoom and pan
@@ -525,3 +533,11 @@ export { default as DialogMermaidPreview } from './DialogMermaidPreview.svelte';
 
 /** **DialogDiscoverModels** - shell for the Hugging Face model discovery view. */
 export { default as DialogDiscoverModels } from './DialogDiscoverModels.svelte';
+
+/**
+ * **DialogSystemMessageEdit** - Edit the conversation's system message
+ *
+ * Modal dialog with a textarea, opened from the custom system message attachment
+ * in the chat form.
+ */
+export { default as DialogSystemMessageEdit } from './DialogSystemMessageEdit.svelte';

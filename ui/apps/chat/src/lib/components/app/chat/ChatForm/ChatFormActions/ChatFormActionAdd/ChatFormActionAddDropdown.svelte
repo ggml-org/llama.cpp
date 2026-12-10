@@ -3,20 +3,22 @@
 	import * as DropdownMenu from '@ggml-org/llama-ui/ui/dropdown-menu';
 	import * as Tooltip from '@ggml-org/llama-ui/ui/tooltip';
 	import { cn } from '@ggml-org/llama-ui/utils';
-	import { File, Folder, MessageSquare, Plus } from '@lucide/svelte';
-	import { ChatFormActionAddToolsSubmenu } from '#lib/components/app/index.ts';
+	import { Folder, MessageSquare, Paperclip, Plus } from '@lucide/svelte';
 	import {
-		ATTACHMENT_FILE_ITEMS,
+		ChatFormActionAddMcpServersSubmenu,
+		ChatFormActionAddToolsRow
+	} from '#lib/components/app/chat/index.ts';
+	import {
 		ATTACHMENT_MENU_TEXT,
-		ATTACHMENT_MODALITY_TEXT,
-		ATTACHMENT_TOOLTIP_TEXT,
-		ICON_CLASS_DEFAULT,
-		MODALITY_ICONS
+		attachmentTooltipText,
+		ICON_CLASS_DEFAULT
 	} from '#lib/constants/index.ts';
 	import { getChatFormActionsContext } from '#lib/contexts/index.ts';
-	import { AttachmentAction, AttachmentItemEnabledWhen, ModelModality } from '#lib/enums/index.ts';
+	import { AttachmentAction, ToolSource } from '#lib/enums/index.ts';
 	import { useAttachmentMenu } from '#lib/hooks/use-attachment-menu.svelte.ts';
-	import type { Component } from 'svelte';
+	import { useToolsPanel } from '#lib/hooks/use-tools-panel.svelte.ts';
+	import { agentMode } from '#lib/stores/agent-mode.svelte.ts';
+	import { toolsStore } from '#lib/stores/index.ts';
 
 	interface Props {
 		class?: string;
@@ -25,6 +27,16 @@
 	let { class: className = '' }: Props = $props();
 
 	const chatFormActions = getChatFormActionsContext();
+	const toolsPanel = useToolsPanel();
+	// the folder the Computer works in, offered while the Computer is on
+	const computerOn = $derived(
+		!!toolsPanel.computerGroup && toolsPanel.isGroupChecked(toolsPanel.computerGroup)
+	);
+
+	// MCP servers in the menu: the Enable MCP setting, on by default
+	const mcpServersEnabled = $derived(
+		agentMode.enabled && toolsStore.isSourceEnabled(ToolSource.MCP)
+	);
 
 	let dropdownOpen = $state(false);
 	// The system message action moves focus to the message editor, so the menu
@@ -45,31 +57,19 @@
 			dropdownOpen = false;
 		}
 	);
-
-	const FILE_MODALITY_ICONS: Record<string, { icon: Component; label: string }> = {
-		[AttachmentItemEnabledWhen.HAS_AUDIO_MODALITY]: {
-			icon: MODALITY_ICONS[ModelModality.AUDIO],
-			label: ATTACHMENT_MODALITY_TEXT[AttachmentItemEnabledWhen.HAS_AUDIO_MODALITY]
-		},
-		[AttachmentItemEnabledWhen.HAS_VIDEO_MODALITY]: {
-			icon: MODALITY_ICONS[ModelModality.VIDEO],
-			label: ATTACHMENT_MODALITY_TEXT[AttachmentItemEnabledWhen.HAS_VIDEO_MODALITY]
-		},
-		[AttachmentItemEnabledWhen.HAS_VISION_MODALITY]: {
-			icon: MODALITY_ICONS[ModelModality.VISION],
-			label: ATTACHMENT_MODALITY_TEXT[AttachmentItemEnabledWhen.HAS_VISION_MODALITY]
-		}
-	};
-
-	const supportedModalities = $derived.by(() =>
-		ATTACHMENT_FILE_ITEMS.filter((item) => attachmentMenu.isItemEnabled(item.enabledWhen))
-			.map((item) => FILE_MODALITY_ICONS[item.enabledWhen ?? ''])
-			.filter((modality) => modality !== undefined)
-	);
 </script>
 
 <div class="flex items-center gap-1 {className}">
-	<DropdownMenu.Root bind:open={dropdownOpen}>
+	<DropdownMenu.Root
+		bind:open={dropdownOpen}
+		onOpenChange={(open) => {
+			if (!open) return;
+
+			chatFormActions.onAddMenuOpen?.();
+			// look for the MCP servers' tools again: one added since may not be connected yet
+			toolsPanel.handleOpen();
+		}}
+	>
 		<!-- ignoreNonKeyboardFocus prevents the tooltip from flashing when the
 		     menu closes and focus returns to the trigger -->
 		<Tooltip.Root ignoreNonKeyboardFocus>
@@ -84,7 +84,9 @@
 						)}
 						disabled={chatFormActions.disabled}
 					>
-						<span class="sr-only">{ATTACHMENT_TOOLTIP_TEXT}</span>
+						<span class="sr-only"
+							>{attachmentTooltipText(agentMode.enabled, mcpServersEnabled)}</span
+						>
 
 						<Plus class={ICON_CLASS_DEFAULT} />
 					</DropdownMenu.Trigger>
@@ -92,7 +94,7 @@
 			</Tooltip.Trigger>
 
 			<Tooltip.Content>
-				<p>{ATTACHMENT_TOOLTIP_TEXT}</p>
+				<p>{attachmentTooltipText(agentMode.enabled, mcpServersEnabled)}</p>
 			</Tooltip.Content>
 		</Tooltip.Root>
 
@@ -110,14 +112,14 @@
 				class="flex cursor-pointer items-center gap-2"
 				onclick={() => attachmentMenu.callbacks[AttachmentAction.FILE_UPLOAD]()}
 			>
-				<File class={ICON_CLASS_DEFAULT} />
+				<Paperclip class={ICON_CLASS_DEFAULT} />
 
 				<span class="flex min-w-0 items-center gap-2">
 					<span>{ATTACHMENT_MENU_TEXT.ADD_FILES}</span>
 
-					{#if supportedModalities.length > 0}
+					{#if attachmentMenu.supportedModalities.length > 0}
 						<span class="flex items-center gap-0.75 text-muted-foreground">
-							{#each supportedModalities as modality (modality.label)}
+							{#each attachmentMenu.supportedModalities as modality (modality.label)}
 								<Tooltip.Root>
 									<Tooltip.Trigger>
 										<modality.icon class="size-2.75" />
@@ -145,7 +147,7 @@
 				<span>{ATTACHMENT_MENU_TEXT.SYSTEM_MESSAGE}</span>
 			</DropdownMenu.Item>
 
-			{#if chatFormActions.onWorkingDirectoryClick}
+			{#if computerOn && chatFormActions.onWorkingDirectoryClick}
 				<DropdownMenu.Item
 					class="flex cursor-pointer items-center gap-2"
 					onclick={() => {
@@ -160,7 +162,21 @@
 				</DropdownMenu.Item>
 			{/if}
 
-			<ChatFormActionAddToolsSubmenu />
+			<!-- what the chat can call: the MCP servers, then every tool. The Computer is on with
+			     `--agent`; a chat switches its tools off in Tools -->
+			{#if mcpServersEnabled}
+				<ChatFormActionAddMcpServersSubmenu />
+			{/if}
+
+			{#if agentMode.enabled}
+				<ChatFormActionAddToolsRow
+					onTools={() => {
+						// the panel takes the focus, not the menu's trigger
+						suppressCloseAutoFocus = true;
+						chatFormActions.onToolsClick?.();
+					}}
+				/>
+			{/if}
 		</DropdownMenu.Content>
 	</DropdownMenu.Root>
 </div>

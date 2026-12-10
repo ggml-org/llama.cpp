@@ -1,4 +1,5 @@
 import { AttachmentType, FileTypeCategory } from '#lib/enums/index.ts';
+import type { DatabaseMessageExtraImageFile } from '#lib/types/index.ts';
 import { getFileTypeCategory, getFileTypeCategoryByExtension } from '#lib/utils/index.ts';
 
 /**
@@ -33,8 +34,18 @@ export function isTextFile(
 	}
 
 	if (attachment) {
+		if (
+			attachment.type === AttachmentType.TEXT ||
+			attachment.type === AttachmentType.LEGACY_CONTEXT
+		) {
+			return true;
+		}
+
+		// a kind only an extension draws reads as a text file while nothing claims it, when it carries text
 		return (
-			attachment.type === AttachmentType.TEXT || attachment.type === AttachmentType.LEGACY_CONTEXT
+			attachment.type !== AttachmentType.PDF &&
+			'content' in attachment &&
+			typeof attachment.content === 'string'
 		);
 	}
 
@@ -123,4 +134,22 @@ export function isVideoFile(
 	}
 
 	return false;
+}
+
+/** The image attachments among `extras`, e.g. the images a tool call produced. */
+export function imageExtras(
+	extras: readonly DatabaseMessageExtra[] | undefined
+): DatabaseMessageExtraImageFile[] {
+	return (extras ?? []).filter(
+		(extra): extra is DatabaseMessageExtraImageFile => extra.type === AttachmentType.IMAGE
+	);
+}
+
+/** True for an attachment the media preview can show: an image, audio clip or video. */
+export function isMediaExtra(extra: DatabaseMessageExtra): boolean {
+	return (
+		extra.type === AttachmentType.IMAGE ||
+		extra.type === AttachmentType.AUDIO ||
+		extra.type === AttachmentType.VIDEO
+	);
 }

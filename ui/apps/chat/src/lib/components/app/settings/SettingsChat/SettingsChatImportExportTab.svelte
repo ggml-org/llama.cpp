@@ -1,140 +1,128 @@
 <script lang="ts">
+	import SettingsChatImportDropZone from './SettingsChatImportDropZone.svelte';
 	import SettingsChatImportExportSection from './SettingsChatImportExportSection.svelte';
-	import { Download, Trash2, Upload } from '@lucide/svelte';
-	import {
-		DialogConfirmation,
-		DialogConversationSelection,
-		DialogExportSettings
-	} from '#lib/components/app/index.ts';
+	import { InsetList, InsetListRow } from '@ggml-org/llama-ui/app/sheets';
+	import { Button } from '@ggml-org/llama-ui/ui/button';
+	import { Label } from '@ggml-org/llama-ui/ui/label';
+	import * as RadioGroup from '@ggml-org/llama-ui/ui/radio-group';
+	import { Switch } from '@ggml-org/llama-ui/ui/switch';
+	import { Check, Download, Trash2 } from '@lucide/svelte';
+	import { DialogConfirmation, DialogConversationSelection } from '#lib/components/app/index.ts';
 	import SettingsGroup from '#lib/components/app/settings/SettingsGroup.svelte';
-	import { ConversationSelectionMode, FileExtensionText, HtmlInputType } from '#lib/enums/index.ts';
+	import { ICON_CLASS_DEFAULT } from '#lib/constants/index.ts';
+	import { ConversationSelectionMode, DataExportScope } from '#lib/enums/index.ts';
 	import { ConversationTransferService } from '#lib/services/index.ts';
-	import { conversationsStore, groupsStore, settingsStore } from '#lib/stores/index.ts';
+	import { conversationsStore, settingsStore } from '#lib/stores/index.ts';
 	import { createMessageCountMap } from '#lib/utils/index.ts';
 	import { fade } from 'svelte/transition';
 	import { toast } from 'svelte-sonner';
 
-	let exportedConversations = $state<DatabaseConversation[]>([]);
-	let importedConversations = $state<DatabaseConversation[]>([]);
-	let showExportSummary = $state(false);
-	let showImportSummary = $state(false);
+	interface Props {
+		/** Draw the actions as a phone's inset list, for the settings sheet. */
+		inset?: boolean;
+		/**
+		 * Which parts to draw. The sheet draws all of them; the settings dialog lists the import
+		 * and the export under General's Data, and the delete under the advanced Developer, so the
+		 * action that cannot be undone waits behind the advanced switch.
+		 */
+		parts?: Array<'delete' | 'export' | 'import'>;
+	}
+
+	let { inset = false, parts = ['delete', 'export', 'import'] }: Props = $props();
+
+	const FADE_MS = 150;
+
+	const TEXT = {
+		DELETE: 'Delete',
+		DELETE_ALL: 'Delete all conversations',
+		DELETE_ALL_NOTE:
+			'Permanently delete all conversations and their messages. This action cannot be undone. Consider exporting your conversations first if you want to keep a backup.',
+		DELETE_ALL_TITLE: 'Delete All',
+		EXPORT: 'Export',
+		IMPORT: 'Import',
+		IMPORT_NOTE_SHORT:
+			'Conversations, your settings or both, from a .jsonl, a .zip or a .json. You see what each file holds before anything changes.',
+		INCLUDE_SENSITIVE: 'Include API keys and MCP server headers',
+		SENSITIVE_INCLUDED:
+			'The file will hold your credentials: share it with no one you do not trust.',
+		SENSITIVE_LEFT_OUT: 'Left out by default to keep your credentials safe.'
+	} as const;
+
+	const EXPORT_OPTIONS = [
+		{
+			description: 'Pick which ones: one is saved as a JSONL file, several as a ZIP.',
+			label: 'Conversations',
+			value: DataExportScope.CONVERSATIONS
+		},
+		{
+			description: 'Your chat settings and preferences as a JSON file.',
+			label: 'Settings',
+			value: DataExportScope.SETTINGS
+		},
+		{
+			description: 'All conversations and settings in one ZIP, to restore in one drop.',
+			label: 'Everything',
+			value: DataExportScope.ALL
+		}
+	];
+
+	let exportScope = $state(DataExportScope.CONVERSATIONS);
+	let includeSensitiveData = $state(false);
+	let exportsSettings = $derived(exportScope !== DataExportScope.CONVERSATIONS);
 
 	let showExportDialog = $state(false);
-	let showImportDialog = $state(false);
 	let availableConversations = $state<DatabaseConversation[]>([]);
 	let messageCountMap = $state<Map<string, number>>(new Map());
-	let fullImportData = $state<Array<{ conv: DatabaseConversation; messages: DatabaseMessage[] }>>(
-		[]
-	);
 
-	// Delete functionality state
 	let showDeleteDialog = $state(false);
 
-	// Settings import/export state
-	let showSettingsExportSummary = $state(false);
-	let showSettingsImportSummary = $state(false);
-	let showSettingsExportDialog = $state(false);
-	let includeSensitiveData = $state(false);
-
-	function handleSettingsExport() {
-		showSettingsExportDialog = true;
-		includeSensitiveData = false;
-	}
-
-	function handleSettingsExportConfirm() {
-		showSettingsExportDialog = false;
-
+	async function handleExport() {
 		try {
-			const data = settingsStore.exportSettings(includeSensitiveData);
-			const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
-			const url = URL.createObjectURL(blob);
-			const a = document.createElement('a');
+			if (exportScope === DataExportScope.SETTINGS) {
+				ConversationTransferService.downloadSettingsFile(
+					settingsStore.exportSettings(includeSensitiveData)
+				);
+				toast.success('Settings exported');
+			} else if (exportScope === DataExportScope.ALL) {
+				const data = await conversationsStore.getConversationsForExport(
+					conversationsStore.conversations.map((conv) => conv.id)
+				);
 
-			a.href = url;
-			a.download = `llama_settings_${new Date().toISOString().split('T')[0]}.json`;
-			document.body.appendChild(a);
-			a.click();
-			document.body.removeChild(a);
-			URL.revokeObjectURL(url);
-
-			showSettingsExportSummary = true;
-			showSettingsImportSummary = false;
-			toast.success('Settings exported');
-		} catch (err) {
-			console.error('Failed to export settings:', err);
-			toast.error('Failed to export settings');
-		}
-	}
-
-	function handleSettingsExportCancel() {
-		showSettingsExportDialog = false;
-	}
-
-	function handleSettingsImport() {
-		try {
-			const input = document.createElement('input');
-
-			input.type = HtmlInputType.FILE;
-			input.accept = FileExtensionText.JSON;
-
-			input.onchange = async (e) => {
-				const file = (e.target as HTMLInputElement)?.files?.[0];
-
-				if (!file) return;
-
-				try {
-					const text = await file.text();
-					const data = JSON.parse(text);
-
-					if (!data || typeof data !== 'object' || !data.config) {
-						toast.error('Invalid settings file: missing config');
-
-						return;
-					}
-
-					settingsStore.importSettings(data);
-
-					showSettingsImportSummary = true;
-					showSettingsExportSummary = false;
-					toast.success('Settings imported successfully');
-				} catch (err) {
-					console.error('Failed to import settings:', err);
-					toast.error('Failed to import settings');
-				}
-			};
-
-			input.click();
-		} catch (err) {
-			console.error('Failed to open file picker:', err);
-			toast.error('Failed to open file picker');
-		}
-	}
-
-	async function handleExportClick() {
-		try {
-			const allConversations = conversationsStore.conversations;
-
-			if (allConversations.length === 0) {
-				toast.info('No conversations to export');
-
-				return;
+				ConversationTransferService.downloadConversationsArchive(
+					data,
+					settingsStore.exportSettings(includeSensitiveData)
+				);
+				toast.success(
+					`Exported ${data.length} conversation${data.length === 1 ? '' : 's'} and settings`
+				);
+			} else {
+				await openConversationPicker();
 			}
-
-			const conversationsWithMessages = await Promise.all(
-				allConversations.map(async (conv: DatabaseConversation) => {
-					const messages = await conversationsStore.getConversationMessages(conv.id);
-
-					return { conv, messages };
-				})
-			);
-
-			messageCountMap = createMessageCountMap(conversationsWithMessages);
-			availableConversations = allConversations;
-			showExportDialog = true;
 		} catch (err) {
-			console.error('Failed to load conversations:', err);
-			alert('Failed to load conversations');
+			console.error('Export failed:', err);
+			toast.error('Export failed');
 		}
+	}
+
+	async function openConversationPicker() {
+		const allConversations = conversationsStore.conversations;
+
+		if (allConversations.length === 0) {
+			toast.info('No conversations to export');
+
+			return;
+		}
+
+		const conversationsWithMessages = await Promise.all(
+			allConversations.map(async (conv: DatabaseConversation) => ({
+				conv,
+				messages: await conversationsStore.getConversationMessages(conv.id)
+			}))
+		);
+
+		messageCountMap = createMessageCountMap(conversationsWithMessages);
+		availableConversations = allConversations;
+		showExportDialog = true;
 	}
 
 	async function handleExportConfirm(selectedConversations: DatabaseConversation[]) {
@@ -149,100 +137,22 @@
 				ConversationTransferService.downloadConversationsArchive(allData);
 			}
 
-			exportedConversations = selectedConversations;
-			showExportSummary = true;
-			showImportSummary = false;
 			showExportDialog = false;
+			toast.success(`Exported ${allData.length} conversation${allData.length === 1 ? '' : 's'}`);
 		} catch (err) {
 			console.error('Export failed:', err);
-			alert('Failed to export conversations');
+			toast.error('Failed to export conversations');
 		}
 	}
 
-	async function handleImportClick() {
-		try {
-			const input = document.createElement('input');
+	function handleDeleteAllClick() {
+		if (conversationsStore.conversations.length === 0) {
+			toast.info('No conversations to delete');
 
-			// No `accept` filter: iOS resolves each entry to a UTI and has none for
-			// `.jsonl`, which greys out exported conversations in the file picker.
-			// `parseImportFile` detects the format from the file contents instead.
-			input.type = HtmlInputType.FILE;
-
-			input.onchange = async (e) => {
-				const file = (e.target as HTMLInputElement)?.files?.[0];
-
-				if (!file) return;
-
-				try {
-					const importedData = await ConversationTransferService.parseImportFile(file);
-
-					if (importedData.length === 0) {
-						throw new Error('No conversations found in file');
-					}
-
-					fullImportData = importedData;
-					availableConversations = importedData.map((item) => item.conv);
-					messageCountMap = createMessageCountMap(importedData);
-					showImportDialog = true;
-				} catch (err: unknown) {
-					const message = err instanceof Error ? err.message : 'Unknown error';
-
-					console.error('Failed to parse file:', err);
-					alert(`Failed to parse file: ${message}`);
-				}
-			};
-
-			input.click();
-		} catch (err) {
-			console.error('Import failed:', err);
-			alert('Failed to import conversations');
+			return;
 		}
-	}
 
-	async function handleImportConfirm(selectedConversations: DatabaseConversation[]) {
-		try {
-			const selectedIds = new Set(selectedConversations.map((c) => c.id));
-			const selectedData = $state
-				.snapshot(fullImportData)
-				.filter((item) => selectedIds.has(item.conv.id));
-			const { imported, skipped } = await conversationsStore.importConversationsData(selectedData);
-
-			// an import can add the groups its chats were in
-			await groupsStore.reload();
-
-			// A conversation already in the database is left untouched, so the summary
-			// lists what was written and the toast accounts for the rest.
-			if (skipped.length > 0) {
-				toast.info(
-					`Skipped ${skipped.length} conversation${skipped.length === 1 ? '' : 's'} already in your library`
-				);
-			}
-
-			importedConversations = imported;
-			showImportSummary = true;
-			showExportSummary = false;
-			showImportDialog = false;
-		} catch (err) {
-			console.error('Import failed:', err);
-			alert('Failed to import conversations. Please check the file format.');
-		}
-	}
-
-	async function handleDeleteAllClick() {
-		try {
-			const allConversations = conversationsStore.conversations;
-
-			if (allConversations.length === 0) {
-				toast.info('No conversations to delete');
-
-				return;
-			}
-
-			showDeleteDialog = true;
-		} catch (err) {
-			console.error('Failed to load conversations for deletion:', err);
-			toast.error('Failed to load conversations');
-		}
+		showDeleteDialog = true;
 	}
 
 	async function handleDeleteAllConfirm() {
@@ -260,92 +170,193 @@
 	}
 </script>
 
-<div in:fade={{ duration: 150 }} class="space-y-12">
-	<SettingsGroup title="Conversations">
-		<SettingsChatImportExportSection
-			IconComponent={Download}
-			buttonText="Export conversations"
-			description="Download your conversations as a ZIP of JSONL files. This includes all messages, attachments, and conversation history."
-			onclick={handleExportClick}
-			summary={{ items: exportedConversations, show: showExportSummary, verb: 'Exported' }}
-			title="Export"
-		/>
+{#snippet sensitiveNote()}
+	{includeSensitiveData ? TEXT.SENSITIVE_INCLUDED : TEXT.SENSITIVE_LEFT_OUT}
+{/snippet}
 
-		<SettingsChatImportExportSection
-			IconComponent={Upload}
-			buttonText="Import conversations"
-			description="Import one or more conversations from a previously exported ZIP or JSONL file. This will merge with your existing conversations."
-			onclick={handleImportClick}
-			summary={{ items: importedConversations, show: showImportSummary, verb: 'Imported' }}
-			title="Import"
-		/>
+{#if inset}
+	<div in:fade={{ duration: FADE_MS }} class="flex flex-col gap-8">
+		<!-- the drop zone is its own surface, so it takes a group's title and caption, not its box -->
+		{#if parts.includes('import')}
+			<div class="flex flex-col gap-1.5">
+				<h3 class="inset-list-title">{TEXT.IMPORT}</h3>
 
-		<SettingsChatImportExportSection
-			IconComponent={Trash2}
-			buttonClass="justify-start justify-self-start md:w-auto"
-			buttonText="Delete all conversations"
-			buttonVariant="destructive"
-			description="Permanently delete all conversations and their messages. This action cannot be undone. Consider exporting your conversations first if you want to keep a backup."
-			onclick={handleDeleteAllClick}
-			title="Delete All"
-			titleClass="text-destructive"
-		/>
-	</SettingsGroup>
+				<SettingsChatImportDropZone />
 
-	<SettingsGroup title="Settings">
-		<SettingsChatImportExportSection
-			IconComponent={Download}
-			buttonText="Export settings"
-			description="Export your chat settings and preferences as a JSON file."
-			onclick={handleSettingsExport}
-			summary={{ items: [], show: showSettingsExportSummary, verb: 'Exported' }}
-			title="Export"
-		/>
+				<p class="inset-list-caption">{TEXT.IMPORT_NOTE_SHORT}</p>
+			</div>
+		{/if}
 
-		<SettingsChatImportExportSection
-			IconComponent={Upload}
-			buttonText="Import settings"
-			description="Import chat settings from a previously exported JSON file. This will merge with your existing settings."
-			onclick={handleSettingsImport}
-			summary={{ items: [], show: showSettingsImportSummary, verb: 'Imported' }}
-			title="Import"
-		/>
-	</SettingsGroup>
-</div>
+		{#if parts.includes('export')}
+			<div class="flex flex-col gap-6">
+				<InsetList title={TEXT.EXPORT}>
+					{#each EXPORT_OPTIONS as option (option.value)}
+						{@const selected = exportScope === option.value}
 
-<DialogExportSettings
-	bind:includeSensitiveData
-	bind:open={showSettingsExportDialog}
-	onCancel={handleSettingsExportCancel}
-	onConfirm={handleSettingsExportConfirm}
-/>
+						<InsetListRow
+							aria-pressed={selected}
+							bodyClass="gap-3"
+							onclick={() => (exportScope = option.value)}
+						>
+							<span class="flex flex-1 flex-col gap-0.5 py-3">
+								<span>{option.label}</span>
 
-<DialogConversationSelection
-	bind:open={showExportDialog}
-	conversations={availableConversations}
-	{messageCountMap}
-	mode={ConversationSelectionMode.EXPORT}
-	onCancel={() => (showExportDialog = false)}
-	onConfirm={handleExportConfirm}
-/>
+								<span class="text-caption text-muted-foreground">{option.description}</span>
+							</span>
 
-<DialogConversationSelection
-	bind:open={showImportDialog}
-	conversations={availableConversations}
-	{messageCountMap}
-	mode={ConversationSelectionMode.IMPORT}
-	onCancel={() => (showImportDialog = false)}
-	onConfirm={handleImportConfirm}
-/>
+							{#if selected}
+								<Check class="size-4 shrink-0 text-(--action-primary)" />
+							{/if}
+						</InsetListRow>
+					{/each}
 
-<DialogConfirmation
-	bind:open={showDeleteDialog}
-	cancelText="Cancel"
-	confirmText="Delete All"
-	description="Are you sure you want to delete all conversations? This action cannot be undone and will permanently remove all your conversations and messages."
-	icon={Trash2}
-	onCancel={handleDeleteAllCancel}
-	onConfirm={handleDeleteAllConfirm}
-	title="Delete all conversations"
-	variant="destructive"
-/>
+					{#if exportsSettings}
+						<InsetListRow as="label" bodyClass="gap-3">
+							<span class="flex flex-1 flex-col gap-0.5 py-3">
+								<span>{TEXT.INCLUDE_SENSITIVE}</span>
+
+								<span
+									class={[
+										'text-caption',
+										includeSensitiveData ? 'text-destructive' : 'text-muted-foreground'
+									]}
+								>
+									{@render sensitiveNote()}
+								</span>
+							</span>
+
+							<Switch bind:checked={includeSensitiveData} size="lg" />
+						</InsetListRow>
+					{/if}
+				</InsetList>
+
+				<InsetList>
+					<InsetListRow icon={Download} onclick={handleExport}>{TEXT.EXPORT}</InsetListRow>
+				</InsetList>
+			</div>
+		{/if}
+
+		{#if parts.includes('delete')}
+			<InsetList title={TEXT.DELETE}>
+				<SettingsChatImportExportSection
+					IconComponent={Trash2}
+					buttonText={TEXT.DELETE_ALL}
+					buttonVariant="destructive"
+					description={TEXT.DELETE_ALL_NOTE}
+					inset
+					onclick={handleDeleteAllClick}
+					title={TEXT.DELETE_ALL_TITLE}
+				/>
+			</InsetList>
+		{/if}
+	</div>
+{:else}
+	<div in:fade={{ duration: FADE_MS }} class="space-y-5">
+		{#if parts.includes('import')}
+			<div class="grid gap-2">
+				<h4 class="text-label">{TEXT.IMPORT}</h4>
+
+				<SettingsChatImportDropZone />
+			</div>
+		{/if}
+
+		{#if parts.includes('export')}
+			<div class="grid gap-3">
+				<h4 class="text-label">{TEXT.EXPORT}</h4>
+
+				<!-- three tiles in a row, a radio group under the hood: the radios are there for the
+				     keyboard and screen readers, the outline shows which tile is selected -->
+				<RadioGroup.Root
+					class="grid grid-cols-1 gap-3 sm:grid-cols-3"
+					onValueChange={(value) => (exportScope = value as DataExportScope)}
+					value={exportScope}
+				>
+					{#each EXPORT_OPTIONS as option (option.value)}
+						{@const id = `export-${option.value}`}
+
+						<Label
+							class={[
+								'relative flex cursor-pointer flex-col items-start gap-1 rounded-lg border p-3 transition-colors has-focus-visible:ring-3 has-focus-visible:ring-ring/50',
+								exportScope === option.value
+									? 'border-(--action-primary) bg-accent'
+									: 'border-border hover:bg-muted/50'
+							]}
+							for={id}
+						>
+							<RadioGroup.Item class="absolute opacity-0" {id} value={option.value} />
+
+							<span class="text-label">{option.label}</span>
+
+							<span class="text-caption font-normal text-muted-foreground"
+								>{option.description}</span
+							>
+						</Label>
+					{/each}
+				</RadioGroup.Root>
+
+				{#if exportsSettings}
+					<div transition:fade={{ duration: FADE_MS }} class="grid gap-1">
+						<div class="flex items-center justify-between gap-12">
+							<Label class="text-body-sm font-normal" for="export-sensitive">
+								{TEXT.INCLUDE_SENSITIVE}
+							</Label>
+
+							<Switch bind:checked={includeSensitiveData} id="export-sensitive" size="md" />
+						</div>
+
+						<p
+							class="text-caption {includeSensitiveData
+								? 'text-destructive'
+								: 'text-muted-foreground'}"
+						>
+							{@render sensitiveNote()}
+						</p>
+					</div>
+				{/if}
+
+				<Button class="justify-self-start" onclick={handleExport} variant="outline">
+					<Download class={ICON_CLASS_DEFAULT} />
+
+					{TEXT.EXPORT}
+				</Button>
+			</div>
+		{/if}
+
+		{#if parts.includes('delete')}
+			<SettingsGroup destructive title={TEXT.DELETE}>
+				<SettingsChatImportExportSection
+					IconComponent={Trash2}
+					buttonClass="justify-start justify-self-start md:w-auto"
+					buttonText={TEXT.DELETE_ALL}
+					buttonVariant="destructive"
+					description={TEXT.DELETE_ALL_NOTE}
+					onclick={handleDeleteAllClick}
+				/>
+			</SettingsGroup>
+		{/if}
+	</div>
+{/if}
+
+{#if parts.includes('export')}
+	<DialogConversationSelection
+		bind:open={showExportDialog}
+		conversations={availableConversations}
+		{messageCountMap}
+		mode={ConversationSelectionMode.EXPORT}
+		onCancel={() => (showExportDialog = false)}
+		onConfirm={handleExportConfirm}
+	/>
+{/if}
+
+{#if parts.includes('delete')}
+	<DialogConfirmation
+		bind:open={showDeleteDialog}
+		cancelText="Cancel"
+		confirmText="Delete All"
+		description="Are you sure you want to delete all conversations? This action cannot be undone and will permanently remove all your conversations and messages."
+		onCancel={handleDeleteAllCancel}
+		onConfirm={handleDeleteAllConfirm}
+		title={TEXT.DELETE_ALL}
+		variant="destructive"
+	/>
+{/if}
