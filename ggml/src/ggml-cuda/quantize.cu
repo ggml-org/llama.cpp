@@ -727,10 +727,9 @@ static __device__ __forceinline__ void quantize_mmq_few_store(const float4 xi, i
     q.w = roundf(xi.w*d_inv);
     const float d = amax == 0.0f ? 0.0f : 1.0f / d_inv;
 
-    // as in quantize_mmq_q8_1: the sum of the quantized values; the int warp_reduce_sum reduces the whole warp on Ampere+
     [[maybe_unused]] float sum = 0.0f;
     if constexpr (ds_layout != MMQ_Q8_1_DS_LAYOUT_D4) {
-        sum = d*warp_reduce_sum<8, true>(float(q.x + q.y + q.z + q.w));
+        sum = d*warp_reduce_sum<8, true>(q.x + q.y + q.z + q.w);
     }
 
     const int s = iu / QK8_1; // sub-block

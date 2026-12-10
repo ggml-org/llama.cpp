@@ -7863,6 +7863,9 @@ static inline float ggml_conv_2d_dw_knl_f32(const char * data, int64_t i, ggml_t
     if (type == GGML_TYPE_F16) {
         return GGML_FP16_TO_FP32(((const ggml_fp16_t *)data)[i]);
     }
+    if (type == GGML_TYPE_BF16) {
+        return GGML_BF16_TO_FP32(((const ggml_bf16_t *)data)[i]);
+    }
     return ((const float *)data)[i];
 }
 
@@ -8014,7 +8017,7 @@ void ggml_compute_forward_conv_2d_dw(
     p.dilation_x = dst->op_params[4];
     p.dilation_y = dst->op_params[5];
 
-    GGML_ASSERT(kernel->type == GGML_TYPE_F32 || kernel->type == GGML_TYPE_F16);
+    GGML_ASSERT(kernel->type == GGML_TYPE_F32 || kernel->type == GGML_TYPE_F16 || kernel->type == GGML_TYPE_BF16);
     GGML_ASSERT(kernel->ne[3] == p.channels);
     GGML_ASSERT(dst->ne[3] == p.batch);
 
