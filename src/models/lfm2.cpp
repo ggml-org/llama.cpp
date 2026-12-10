@@ -247,7 +247,8 @@ llama_model_lfm2::graph<iswa>::graph(const llm_graph_params & params) :
     cb(cur, "result_norm", -1);
     res->t_embd = cur;
 
-    if (!cparams.embeddings) {
+    // Audio generation needs hidden states and logits from the same step.
+    if (!cparams.embeddings || model.output) {
         cur = build_lora_mm(model.output, cur);
         cb(cur, "result_output", -1);
 
