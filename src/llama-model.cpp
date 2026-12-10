@@ -407,8 +407,8 @@ static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params
             return new llama_model_spark2_5(params);
         case LLM_ARCH_K2_HORIZON:
             return new llama_model_k2_horizon(params);
-        case LLM_ARCH_BIENENELFE1:
         case LLM_ARCH_KOLIBRI1:
+        case LLM_ARCH_BIENENELFE1:
             return new llama_model_bienenelfe1(params);
         case LLM_ARCH_DOMYN_EDGE:
             return new llama_model_domyn_edge(params);
