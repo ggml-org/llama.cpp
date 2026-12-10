@@ -194,7 +194,8 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_att
 
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_kv_f16(
         ggml_metal_library_t lib,
-        const struct ggml_tensor * op);
+        const struct ggml_tensor * op,
+        enum ggml_type type);
 
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_blk(
         ggml_metal_library_t lib,
@@ -220,7 +221,8 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_att
         bool    has_scap,
         bool    has_kvpad,
         int32_t nsg,
-        enum ggml_type kv_type,
+        enum ggml_type k_type,
+        enum ggml_type v_type,
         int32_t ns10,
         int32_t ns20);
 
@@ -247,7 +249,8 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_att
         int32_t ne,
         int32_t nsg,
         int32_t nwg,
-        enum ggml_type kv_type,
+        enum ggml_type k_type,
+        enum ggml_type v_type,
         int32_t ns10,
         int32_t ns20);
 

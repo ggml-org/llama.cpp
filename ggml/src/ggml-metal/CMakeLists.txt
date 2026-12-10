@@ -46,6 +46,7 @@ set(METALLIB_KERNEL_SOURCES
     kernels/fa_q5_0.metal
     kernels/fa_q5_1.metal
     kernels/fa_q8_0.metal
+    kernels/fa_mixed.metal
     kernels/fa_tensor.metal
     kernels/fa_vec_f8_e4m3.metal
     kernels/fa_vec_f16.metal
@@ -55,6 +56,7 @@ set(METALLIB_KERNEL_SOURCES
     kernels/fa_vec_q5_0.metal
     kernels/fa_vec_q5_1.metal
     kernels/fa_vec_q8_0.metal
+    kernels/fa_vec_mixed.metal
     kernels/mul_mv.metal
     kernels/mul_mv_mma.metal
     kernels/mul_mm.metal

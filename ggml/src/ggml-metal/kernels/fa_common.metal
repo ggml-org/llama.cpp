@@ -10,9 +10,464 @@ constant bool FC_flash_attn_ext_bc_mask [[function_constant(FC_FLASH_ATTN_EXT + 
 //constant float FC_flash_attn_ext_max_bias      [[function_constant(FC_FLASH_ATTN_EXT + 11)]];
 //constant float FC_flash_attn_ext_logit_softcap [[function_constant(FC_FLASH_ATTN_EXT + 12)]];
 
-constant int32_t FC_flash_attn_ext_ns10 [[function_constant(FC_FLASH_ATTN_EXT + 20)]];
-constant int32_t FC_flash_attn_ext_ns20 [[function_constant(FC_FLASH_ATTN_EXT + 21)]];
-constant int32_t FC_flash_attn_ext_nsg  [[function_constant(FC_FLASH_ATTN_EXT + 22)]];
+constant int32_t FC_flash_attn_ext_ns10   [[function_constant(FC_FLASH_ATTN_EXT + 20)]];
+constant int32_t FC_flash_attn_ext_ns20   [[function_constant(FC_FLASH_ATTN_EXT + 21)]];
+constant int32_t FC_flash_attn_ext_nsg    [[function_constant(FC_FLASH_ATTN_EXT + 22)]];
+constant int32_t FC_flash_attn_ext_type_k [[function_constant(FC_FLASH_ATTN_EXT + 23)]];
+constant int32_t FC_flash_attn_ext_type_v [[function_constant(FC_FLASH_ATTN_EXT + 24)]];
+
+struct block_fa_mixed_k { char dummy; };
+struct block_fa_mixed_v { char dummy; };
+
+static inline void fa_dequant_4x4_dynamic(int32_t type, device const char * row, short idx, thread half4x4 & reg) {
+    switch (type) {
+        case OP_FLASH_ATTN_EXT_TYPE_F8_E4M3:
+            dequantize_f8_e4m3((device const block_f8_e4m3 *) row + idx/2, idx%2, reg);
+            break;
+        case OP_FLASH_ATTN_EXT_TYPE_Q4_0:
+            dequantize_q4_0((device const block_q4_0 *) row + idx/2, idx%2, reg);
+            break;
+        case OP_FLASH_ATTN_EXT_TYPE_Q4_1:
+            dequantize_q4_1((device const block_q4_1 *) row + idx/2, idx%2, reg);
+            break;
+        case OP_FLASH_ATTN_EXT_TYPE_Q5_0:
+            dequantize_q5_0((device const block_q5_0 *) row + idx/2, idx%2, reg);
+            break;
+        case OP_FLASH_ATTN_EXT_TYPE_Q5_1:
+            dequantize_q5_1((device const block_q5_1 *) row + idx/2, idx%2, reg);
+            break;
+        case OP_FLASH_ATTN_EXT_TYPE_Q8_0:
+            dequantize_q8_0((device const block_q8_0 *) row + idx/2, idx%2, reg);
+            break;
+    }
+}
+
+template <typename q_t, typename k_t, typename qk_t, typename s_t, short DK, short C, short NSG>
+static inline void fa_qk_direct(
+        device const char * k,
+        int ic,
+        uint64_t nb11,
+        int32_t ns10,
+        threadgroup const q_t * sq,
+        threadgroup       s_t * ss,
+        ushort sgitg) {
+    using q8x8_t  = typename value_type_8x8<q_t>::type;
+    using k8x8_t  = typename value_type_8x8<k_t>::type;
+    using qk8x8_t = typename value_type_8x8<qk_t>::type;
+
+    constexpr short DK8 = DK/8;
+    constexpr short SH  = 2*C;
+    constexpr short NC  = (C/8)/NSG;
+
+    device      const k_t * pk = (device const k_t *) (k + ic*nb11);
+    threadgroup const q_t * pq = sq;
+    threadgroup       s_t * ps = ss;
+
+    pk += sgitg*(8*ns10);
+    ps += sgitg*(8*1);
+
+    FOR_UNROLL (short cc = 0; cc < NC; ++cc) {
+        qk8x8_t mqk = make_filled_simdgroup_matrix<qk_t, 8>((qk_t) 0.0f);
+
+        if (DK % 16 != 0) {
+            k8x8_t mk;
+            q8x8_t mq;
+
+            FOR_UNROLL (short i = 0; i < DK8; ++i) {
+                simdgroup_barrier(mem_flags::mem_none);
+
+                simdgroup_load(mk, pk + 8*i, ns10, 0, true);
+                simdgroup_load(mq, pq + 8*i, DK);
+
+                simdgroup_barrier(mem_flags::mem_none);
+
+                simdgroup_multiply_accumulate(mqk, mq, mk, mqk);
+            }
+        } else {
+            k8x8_t mk[2];
+            q8x8_t mq[2];
+
+            #pragma unroll (MIN(DK8/2, 4*NSG))
+            for (short i = 0; i < DK8/2; ++i) {
+                simdgroup_barrier(mem_flags::mem_none);
+
+                simdgroup_load(mq[0], pq + 0*8 + 16*i, DK);
+                simdgroup_load(mq[1], pq + 1*8 + 16*i, DK);
+
+                simdgroup_load(mk[0], pk + 0*8 + 16*i, ns10, 0, true);
+                simdgroup_load(mk[1], pk + 1*8 + 16*i, ns10, 0, true);
+
+                simdgroup_barrier(mem_flags::mem_none);
+
+                simdgroup_multiply_accumulate(mqk, mq[0], mk[0], mqk);
+                simdgroup_multiply_accumulate(mqk, mq[1], mk[1], mqk);
+            }
+        }
+
+        simdgroup_store(mqk, ps, SH, 0, false);
+
+        pk += 8*(NSG*ns10);
+        ps += 8*(NSG);
+    }
+}
+
+template <typename s_t, typename v_t, typename o_t, short DV, short PV, short C, short NSG>
+static inline void fa_pv_direct(
+        device const char * v,
+        int ic,
+        uint64_t nb21,
+        int32_t ns20,
+        threadgroup const s_t * ss,
+        threadgroup       o_t * so,
+        ushort sgitg) {
+    using v8x8_t = typename value_type_8x8<v_t>::type;
+    using s8x8_t = typename value_type_8x8<s_t>::type;
+    using o8x8_t = typename value_type_8x8<o_t>::type;
+
+    constexpr short SH  = 2*C;
+    constexpr short PV8 = PV/8;
+    constexpr short NO  = PV8/NSG;
+
+    o8x8_t lo[NO];
+
+    {
+        auto sot = so + 8*sgitg;
+
+        FOR_UNROLL (short ii = 0; ii < NO; ++ii) {
+            simdgroup_load(lo[ii], sot, PV, 0, false);
+
+            sot += 8*NSG;
+        }
+    }
+
+    {
+        device const v_t * pv = (device const v_t *) (v + ic*nb21);
+
+        pv += 8*sgitg;
+
+        if (DV <= 64) {
+            FOR_UNROLL (short cc = 0; cc < C/8; ++cc) {
+                s8x8_t vs;
+                simdgroup_load(vs, ss + 8*cc, SH, 0, false);
+
+                FOR_UNROLL (short ii = 0; ii < NO/2; ++ii) {
+                    v8x8_t mv[2];
+
+                    simdgroup_load(mv[0], pv + 0*NSG + 16*ii*NSG, ns20, 0, false);
+                    simdgroup_load(mv[1], pv + 8*NSG + 16*ii*NSG, ns20, 0, false);
+
+                    simdgroup_multiply_accumulate(lo[2*ii + 0], vs, mv[0], lo[2*ii + 0]);
+                    simdgroup_multiply_accumulate(lo[2*ii + 1], vs, mv[1], lo[2*ii + 1]);
+                }
+
+                pv += 8*ns20;
+            }
+        } else {
+            constexpr short NC = (C/8)/2;
+
+            FOR_UNROLL (short cc = 0; cc < NC; ++cc) {
+                s8x8_t vs[2];
+
+                simdgroup_load(vs[0], ss + 16*cc + 0, SH, 0, false);
+                simdgroup_load(vs[1], ss + 16*cc + 8, SH, 0, false);
+
+                FOR_UNROLL (short ii = 0; ii < NO/2; ++ii) {
+                    v8x8_t mv[4];
+
+                    simdgroup_load(mv[0], pv + 0*NSG + 16*ii*NSG + 0*8*ns20, ns20, 0, false);
+                    simdgroup_load(mv[1], pv + 8*NSG + 16*ii*NSG + 0*8*ns20, ns20, 0, false);
+                    simdgroup_load(mv[2], pv + 0*NSG + 16*ii*NSG + 1*8*ns20, ns20, 0, false);
+                    simdgroup_load(mv[3], pv + 8*NSG + 16*ii*NSG + 1*8*ns20, ns20, 0, false);
+
+                    simdgroup_multiply_accumulate(lo[2*ii + 0], vs[0], mv[0], lo[2*ii + 0]);
+                    simdgroup_multiply_accumulate(lo[2*ii + 1], vs[0], mv[1], lo[2*ii + 1]);
+                    simdgroup_multiply_accumulate(lo[2*ii + 0], vs[1], mv[2], lo[2*ii + 0]);
+                    simdgroup_multiply_accumulate(lo[2*ii + 1], vs[1], mv[3], lo[2*ii + 1]);
+                }
+
+                pv += 2*8*ns20;
+            }
+        }
+    }
+
+    {
+        auto sot = so + 8*sgitg;
+
+        FOR_UNROLL (short ii = 0; ii < NO; ++ii) {
+            simdgroup_store(lo[ii], sot, PV, 0, false);
+
+            sot += 8*NSG;
+        }
+    }
+}
+
+template <typename q_t, typename qk_t, typename s_t, typename kd4x4_t, short DK, short C, short NSG>
+struct fa_mixed_qk {
+    static inline void run(
+            device const char *, int, uint64_t, int32_t,
+            threadgroup const q_t *, threadgroup s_t *, threadgroup half *, ushort, ushort) {}
+};
+
+template <typename q_t, typename qk_t, typename s_t, short DK, short C, short NSG>
+struct fa_mixed_qk<q_t, qk_t, s_t, block_fa_mixed_k, DK, C, NSG> {
+    static inline void run(
+            device const char * k,
+            int ic,
+            uint64_t nb11,
+            int32_t ns10,
+            threadgroup const q_t * sq,
+            threadgroup       s_t * ss,
+            threadgroup      half * scratch_base,
+            ushort tiisg,
+            ushort sgitg) {
+        using q8x8_t  = typename value_type_8x8<q_t>::type;
+        using qk8x8_t = typename value_type_8x8<qk_t>::type;
+
+        constexpr short DK8  = DK/8;
+        constexpr short DK16 = DK/16;
+        constexpr short SH   = 2*C;
+
+        switch (FC_flash_attn_ext_type_k) {
+            case OP_FLASH_ATTN_EXT_TYPE_F16:
+                fa_qk_direct<q_t, half, qk_t, s_t, DK, C, NSG>(k, ic, nb11, ns10, sq, ss, sgitg);
+                break;
+            case OP_FLASH_ATTN_EXT_TYPE_F32:
+                fa_qk_direct<q_t, float, qk_t, s_t, DK, C, NSG>(k, ic, nb11, ns10, sq, ss, sgitg);
+                break;
+#if defined(GGML_METAL_HAS_BF16)
+            case OP_FLASH_ATTN_EXT_TYPE_BF16: {
+                threadgroup float * sf = (threadgroup float *) scratch_base + sgitg*64;
+                const short tx = tiisg%4;
+                const short ty = tiisg/4;
+
+                for (short ccc = 0; ccc < (C/8)/NSG; ++ccc) {
+                    const short cc = ccc*NSG + sgitg;
+                    qk8x8_t mqk = make_filled_simdgroup_matrix<qk_t, 8>((qk_t) 0.0f);
+
+                    for (short i = 0; i < DK8; ++i) {
+                        device const bfloat2 * pk2 = (device const bfloat2 *) (k + (ic + 8*cc + ty)*nb11) + 4*i + tx;
+                        ((threadgroup float2 *) sf)[4*ty + tx] = (float2) (*pk2);
+
+                        simdgroup_barrier(mem_flags::mem_threadgroup);
+
+                        simdgroup_float8x8 mk;
+                        q8x8_t mq;
+
+                        simdgroup_load(mk, sf, 8, 0, true);
+                        simdgroup_load(mq, sq + 8*i, DK);
+                        simdgroup_multiply_accumulate(mqk, mq, mk, mqk);
+
+                        simdgroup_barrier(mem_flags::mem_threadgroup);
+                    }
+
+                    simdgroup_store(mqk, ss + 8*cc, SH, 0, false);
+                }
+                break;
+            }
+#endif
+            default:
+                if (DK % 32 == 0) {
+                    threadgroup half    * sk    = scratch_base + sgitg*(4*16*8);
+                    threadgroup half4x4 * sk4x4 = (threadgroup half4x4 *) sk;
+
+                    for (short ccc = 0; ccc < (C/8)/NSG; ++ccc) {
+                        const short cc = ccc*NSG + sgitg;
+                        const short tx = tiisg%4;
+                        const short ty = tiisg/4;
+
+                        qk8x8_t mqk = make_filled_simdgroup_matrix<qk_t, 8>((qk_t) 0.0f);
+
+                        for (short ii = 0; ii < DK16; ii += 4) {
+                            device const char * pk_row = k + ((ic + 8*cc + ty)*nb11);
+
+                            if (DK16%4 == 0) {
+                                half4x4 tmp;
+                                fa_dequant_4x4_dynamic(FC_flash_attn_ext_type_k, pk_row, ii + tx, tmp);
+                                sk4x4[4*ty + tx] = tmp;
+
+                                simdgroup_barrier(mem_flags::mem_threadgroup);
+
+                                FOR_UNROLL (short kk = 0; kk < 4; ++kk) {
+                                    simdgroup_half8x8 mk;
+                                    q8x8_t mq;
+
+                                    simdgroup_load(mk, sk + 16*kk + 0*8, 4*16, 0, true);
+                                    simdgroup_load(mq, sq + (2*(ii + kk) + 0)*8, DK);
+                                    simdgroup_multiply_accumulate(mqk, mq, mk, mqk);
+
+                                    simdgroup_load(mk, sk + 16*kk + 1*8, 4*16, 0, true);
+                                    simdgroup_load(mq, sq + (2*(ii + kk) + 1)*8, DK);
+                                    simdgroup_multiply_accumulate(mqk, mq, mk, mqk);
+                                }
+                            } else {
+                                if (ii + tx < DK16) {
+                                    half4x4 tmp;
+                                    fa_dequant_4x4_dynamic(FC_flash_attn_ext_type_k, pk_row, ii + tx, tmp);
+                                    sk4x4[4*ty + tx] = tmp;
+                                }
+
+                                simdgroup_barrier(mem_flags::mem_threadgroup);
+
+                                for (short kk = 0; kk < 4 && ii + kk < DK16; ++kk) {
+                                    simdgroup_half8x8 mk;
+                                    q8x8_t mq;
+
+                                    simdgroup_load(mk, sk + 16*kk + 0*8, 4*16, 0, true);
+                                    simdgroup_load(mq, sq + (2*(ii + kk) + 0)*8, DK);
+                                    simdgroup_multiply_accumulate(mqk, mq, mk, mqk);
+
+                                    simdgroup_load(mk, sk + 16*kk + 1*8, 4*16, 0, true);
+                                    simdgroup_load(mq, sq + (2*(ii + kk) + 1)*8, DK);
+                                    simdgroup_multiply_accumulate(mqk, mq, mk, mqk);
+                                }
+                            }
+
+                            simdgroup_barrier(mem_flags::mem_threadgroup);
+                        }
+
+                        simdgroup_store(mqk, ss + 8*cc, SH, 0, false);
+                    }
+                }
+                break;
+        }
+    }
+};
+
+template <typename s_t, typename o_t, typename vd4x4_t, short DV, short PV, short C, short NSG>
+struct fa_mixed_pv {
+    static inline void run(
+            device const char *, int, uint64_t, int32_t,
+            threadgroup const s_t *, threadgroup o_t *, threadgroup half *, ushort, ushort) {}
+};
+
+template <typename s_t, typename o_t, short DV, short PV, short C, short NSG>
+struct fa_mixed_pv<s_t, o_t, block_fa_mixed_v, DV, PV, C, NSG> {
+    static inline void run(
+            device const char * v,
+            int ic,
+            uint64_t nb21,
+            int32_t ns20,
+            threadgroup const s_t * ss,
+            threadgroup       o_t * so,
+            threadgroup      half * scratch_base,
+            ushort tiisg,
+            ushort sgitg) {
+        using s8x8_t = typename value_type_8x8<s_t>::type;
+        using o8x8_t = typename value_type_8x8<o_t>::type;
+
+        constexpr short DV8  = DV/8;
+        constexpr short DV16 = DV/16;
+        constexpr short SH   = 2*C;
+
+        switch (FC_flash_attn_ext_type_v) {
+            case OP_FLASH_ATTN_EXT_TYPE_F16:
+                fa_pv_direct<s_t, half, o_t, DV, PV, C, NSG>(v, ic, nb21, ns20, ss, so, sgitg);
+                break;
+            case OP_FLASH_ATTN_EXT_TYPE_F32:
+                fa_pv_direct<s_t, float, o_t, DV, PV, C, NSG>(v, ic, nb21, ns20, ss, so, sgitg);
+                break;
+#if defined(GGML_METAL_HAS_BF16)
+            case OP_FLASH_ATTN_EXT_TYPE_BF16: {
+                threadgroup float * sf = (threadgroup float *) scratch_base + sgitg*64;
+                const short tx = tiisg%4;
+                const short ty = tiisg/4;
+
+                for (short ii = sgitg; ii < DV8; ii += NSG) {
+                    o8x8_t lo;
+                    simdgroup_load(lo, so + 8*ii, PV, 0, false);
+
+                    for (short cc = 0; cc < C/8; ++cc) {
+                        device const bfloat2 * pv2 = (device const bfloat2 *) (v + (ic + 8*cc + ty)*nb21) + 4*ii + tx;
+                        ((threadgroup float2 *) sf)[4*ty + tx] = (float2) (*pv2);
+
+                        simdgroup_barrier(mem_flags::mem_threadgroup);
+
+                        s8x8_t vs;
+                        simdgroup_float8x8 mv;
+
+                        simdgroup_load(vs, ss + 8*cc, SH, 0, false);
+                        simdgroup_load(mv, sf, 8, 0, false);
+                        simdgroup_multiply_accumulate(lo, vs, mv, lo);
+
+                        simdgroup_barrier(mem_flags::mem_threadgroup);
+                    }
+
+                    simdgroup_store(lo, so + 8*ii, PV, 0, false);
+                }
+                break;
+            }
+#endif
+            default:
+                if (DV % 32 == 0) {
+                    threadgroup half    * sv    = scratch_base + sgitg*(4*16*8);
+                    threadgroup half4x4 * sv4x4 = (threadgroup half4x4 *) sv;
+
+                    const short tx = tiisg%4;
+                    const short ty = tiisg/4;
+
+                    for (short cc = 0; cc < C/8; ++cc) {
+                        s8x8_t vs;
+                        simdgroup_load(vs, ss + 8*cc, SH, 0, false);
+
+                        for (short ii = 4*sgitg; ii < DV16; ii += 4*NSG) {
+                            device const char * pv_row = v + ((ic + 8*cc + ty)*nb21);
+
+                            if (DV16%4 == 0) {
+                                half4x4 tmp;
+                                fa_dequant_4x4_dynamic(FC_flash_attn_ext_type_v, pv_row, ii + tx, tmp);
+                                sv4x4[4*ty + tx] = tmp;
+
+                                simdgroup_barrier(mem_flags::mem_threadgroup);
+
+                                FOR_UNROLL (short kk = 0; kk < 4; ++kk) {
+                                    simdgroup_half8x8 mv[2];
+                                    o8x8_t lo[2];
+
+                                    simdgroup_load(mv[0], sv + 16*kk + 0*8, 4*16, 0, false);
+                                    simdgroup_load(mv[1], sv + 16*kk + 1*8, 4*16, 0, false);
+                                    simdgroup_load(lo[0], so + 8*(2*(ii + kk) + 0), PV, 0, false);
+                                    simdgroup_load(lo[1], so + 8*(2*(ii + kk) + 1), PV, 0, false);
+
+                                    simdgroup_multiply_accumulate(lo[0], vs, mv[0], lo[0]);
+                                    simdgroup_multiply_accumulate(lo[1], vs, mv[1], lo[1]);
+
+                                    simdgroup_store(lo[0], so + 8*(2*(ii + kk) + 0), PV, 0, false);
+                                    simdgroup_store(lo[1], so + 8*(2*(ii + kk) + 1), PV, 0, false);
+                                }
+                            } else {
+                                if (ii + tx < DV16) {
+                                    half4x4 tmp;
+                                    fa_dequant_4x4_dynamic(FC_flash_attn_ext_type_v, pv_row, ii + tx, tmp);
+                                    sv4x4[4*ty + tx] = tmp;
+                                }
+
+                                simdgroup_barrier(mem_flags::mem_threadgroup);
+
+                                for (short kk = 0; kk < 4 && ii + kk < DV16; ++kk) {
+                                    simdgroup_half8x8 mv[2];
+                                    o8x8_t lo[2];
+
+                                    simdgroup_load(mv[0], sv + 16*kk + 0*8, 4*16, 0, false);
+                                    simdgroup_load(mv[1], sv + 16*kk + 1*8, 4*16, 0, false);
+                                    simdgroup_load(lo[0], so + 8*(2*(ii + kk) + 0), PV, 0, false);
+                                    simdgroup_load(lo[1], so + 8*(2*(ii + kk) + 1), PV, 0, false);
+
+                                    simdgroup_multiply_accumulate(lo[0], vs, mv[0], lo[0]);
+                                    simdgroup_multiply_accumulate(lo[1], vs, mv[1], lo[1]);
+
+                                    simdgroup_store(lo[0], so + 8*(2*(ii + kk) + 0), PV, 0, false);
+                                    simdgroup_store(lo[1], so + 8*(2*(ii + kk) + 1), PV, 0, false);
+                                }
+                            }
+
+                            simdgroup_barrier(mem_flags::mem_threadgroup);
+                        }
+                    }
+                }
+                break;
+        }
+    }
+};
 
 // ref: https://arxiv.org/pdf/2307.08691.pdf
 template<
@@ -60,8 +515,8 @@ void kernel_flash_attn_ext_impl(
     using o8x8_t  = typename value_type_8x8 <o_t>::type;
 
     // the quantized branches index the cache in whole blocks relative to the start of the head
-    static_assert(is_same<kd4x4_t, k4x4_t>::value || DK % 32 == 0, "quantized K cache requires DK divisible by 32");
-    static_assert(is_same<vd4x4_t, v4x4_t>::value || DV % 32 == 0, "quantized V cache requires DV divisible by 32");
+    static_assert(is_same<kd4x4_t, k4x4_t>::value || is_same<kd4x4_t, block_fa_mixed_k>::value || DK % 32 == 0, "quantized K cache requires DK divisible by 32");
+    static_assert(is_same<vd4x4_t, v4x4_t>::value || is_same<vd4x4_t, block_fa_mixed_v>::value || DV % 32 == 0, "quantized V cache requires DV divisible by 32");
 
     const ushort iq3 = tgpig[2];
     const ushort iq2 = tgpig[1];
@@ -291,7 +746,9 @@ void kernel_flash_attn_ext_impl(
 
             // Q*K^T
             // this is compile-time check, so it does not have runtime overhead
-            if (is_same<kd4x4_t, k4x4_t>::value) {
+            if (is_same<kd4x4_t, block_fa_mixed_k>::value) {
+                fa_mixed_qk<q_t, qk_t, s_t, kd4x4_t, DK, C, NSG>::run(k, ic, args.nb11, NS10, sq, ss, shmem_f16 + Q*T + Q*TS, tiisg, sgitg);
+            } else if (is_same<kd4x4_t, k4x4_t>::value) {
                 // we can read directly from global memory
                 device      const k_t * pk = (device const k_t *) (k + ic*args.nb11);
                 threadgroup const q_t * pq = sq;
@@ -463,7 +920,9 @@ void kernel_flash_attn_ext_impl(
             // O = O + (Q*K^T)*V
             {
                 // we can read directly from global memory
-                if (is_same<vd4x4_t, v4x4_t>::value) {
+                if (is_same<vd4x4_t, block_fa_mixed_v>::value) {
+                    fa_mixed_pv<s_t, o_t, vd4x4_t, DV, PV, C, NSG>::run(v, ic, args.nb21, NS20, ss, so, shmem_f16 + Q*T + Q*TS, tiisg, sgitg);
+                } else if (is_same<vd4x4_t, v4x4_t>::value) {
                     static_assert(PV8 % NSG == 0, "");
 
                     constexpr short NO = PV8/NSG;

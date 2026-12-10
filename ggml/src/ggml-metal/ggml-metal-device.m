@@ -122,6 +122,7 @@ int ggml_metal_pipeline_max_theads_per_threadgroup(struct ggml_metal_pipeline_wi
     X(FA_Q5_0,         fa_q5_0)        \
     X(FA_Q5_1,         fa_q5_1)        \
     X(FA_Q8_0,         fa_q8_0)        \
+    X(FA_MIXED,        fa_mixed)       \
     X(FA_TENSOR,       fa_tensor)      \
     X(FA_VEC_F8_E4M3,  fa_vec_f8_e4m3) \
     X(FA_VEC_F16,      fa_vec_f16)     \
@@ -131,6 +132,7 @@ int ggml_metal_pipeline_max_theads_per_threadgroup(struct ggml_metal_pipeline_wi
     X(FA_VEC_Q5_0,     fa_vec_q5_0)    \
     X(FA_VEC_Q5_1,     fa_vec_q5_1)    \
     X(FA_VEC_Q8_0,     fa_vec_q8_0)    \
+    X(FA_VEC_MIXED,    fa_vec_mixed)   \
     X(MUL_MV,          mul_mv)         \
     X(MUL_MV_MMA,      mul_mv_mma)     \
     X(MUL_MM,          mul_mm)         \
@@ -1876,26 +1878,29 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                 // - F16/BF16/F8_E4M3 K/V is gathered directly in the K/V cache type
                 // - quantized K/V is first dequantized with kernel_flash_attn_ext_kv_*_f16
                 // - other types keep attending to the whole cache (dense mask)
-                switch (op->src[1]->type) {
-                    case GGML_TYPE_F16:
-                    case GGML_TYPE_F8_E4M3:
-                    case GGML_TYPE_Q4_0:
-                    case GGML_TYPE_Q4_1:
-                    case GGML_TYPE_Q5_0:
-                    case GGML_TYPE_Q5_1:
-                    case GGML_TYPE_Q8_0:
-                        break;
-                    case GGML_TYPE_BF16:
-                        if (!has_bfloat) {
+                const enum ggml_type kv_row_types[2] = { op->src[1]->type, op->src[2]->type };
+                for (int i = 0; i < 2; ++i) {
+                    switch (kv_row_types[i]) {
+                        case GGML_TYPE_F16:
+                        case GGML_TYPE_F8_E4M3:
+                        case GGML_TYPE_Q4_0:
+                        case GGML_TYPE_Q4_1:
+                        case GGML_TYPE_Q5_0:
+                        case GGML_TYPE_Q5_1:
+                        case GGML_TYPE_Q8_0:
+                            break;
+                        case GGML_TYPE_BF16:
+                            if (!has_bfloat) {
+                                return false;
+                            }
+                            break;
+                        default:
                             return false;
-                        }
-                        break;
-                    default:
-                        return false;
+                    }
                 }
 
                 // the row gather copies 4 values at a time
-                if (op->src[2]->ne[0] % 4 != 0) {
+                if (op->src[1]->ne[0] % 4 != 0 || op->src[2]->ne[0] % 4 != 0) {
                     return false;
                 }
             }
@@ -1925,30 +1930,32 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                 !(op->src[1]->ne[0] == 576 && op->src[2]->ne[0] == 512)) {
                 return false;
             }
-            if (op->src[1]->type != op->src[2]->type) {
-                return false;
-            }
-            switch (op->src[1]->type) {
-                case GGML_TYPE_F32:
-                case GGML_TYPE_F16:
-                case GGML_TYPE_Q8_0:
-                case GGML_TYPE_Q4_0:
-                case GGML_TYPE_Q4_1:
-                case GGML_TYPE_Q5_0:
-                case GGML_TYPE_Q5_1:
-                    break;
-                case GGML_TYPE_F8_E4M3:
-                    if (op->src[1]->ne[0] % 32 != 0 || op->src[2]->ne[0] % 32 != 0) {
-                        return false;
+            {
+                const struct ggml_tensor * kv[2] = { op->src[1], op->src[2] };
+                for (int i = 0; i < 2; ++i) {
+                    switch (kv[i]->type) {
+                        case GGML_TYPE_F32:
+                        case GGML_TYPE_F16:
+                            break;
+                        case GGML_TYPE_Q8_0:
+                        case GGML_TYPE_Q4_0:
+                        case GGML_TYPE_Q4_1:
+                        case GGML_TYPE_Q5_0:
+                        case GGML_TYPE_Q5_1:
+                        case GGML_TYPE_F8_E4M3:
+                            if (kv[i]->ne[0] % 32 != 0) {
+                                return false;
+                            }
+                            break;
+                        case GGML_TYPE_BF16:
+                            if (!has_bfloat) {
+                                return false;
+                            }
+                            break;
+                        default:
+                            return false;
                     }
-                    break;
-                case GGML_TYPE_BF16:
-                    if (!has_bfloat) {
-                        return false;
-                    }
-                    break;
-                default:
-                    return false;
+                }
             }
             return has_simdgroup_mm; // TODO: over-restricted for vec-kernels
         case GGML_OP_LIGHTNING_INDEXER:
