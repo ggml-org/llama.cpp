@@ -101,16 +101,16 @@ wget https://huggingface.co/bartowski/Llama-3.2-1B-Instruct-GGUF/resolve/main/Ll
 
 Use when: you set up a new Ubuntu or Windows machine and build llama.cpp from source.
 
-The scripts install the build prerequisites and OpenVINO Runtime 2026.5. Then they build llama.cpp with the OpenVINO backend in `llama.cpp/build/ReleaseOV`.
+The scripts install the build prerequisites and OpenVINO Runtime 2026.5.1. Then they build llama.cpp with the OpenVINO backend in `llama.cpp/build/ReleaseOV`.
 
 - The scripts do not install the GPU and NPU drivers. The Ubuntu script installs only the `intel-opencl-icd` package of the distribution. See [Prerequisites](../../../../docs/backend/OPENVINO.md#prerequisites).
-- The scripts pin OpenVINO 2026.5 in `OPENVINO_VERSION_MAJOR` and `OPENVINO_VERSION_FULL`. Edit them to use another release.
+- The scripts pin OpenVINO 2026.5.1 in `OPENVINO_VERSION_MAJOR` and `OPENVINO_VERSION_FULL`. Edit them to use another release.
 - Save a script in the directory where the `llama.cpp` directory goes. The script clones llama.cpp there if the directory is missing.
 - Each run deletes `build/ReleaseOV` and builds again.
 
 ### Ubuntu build script
 
-The script installs the build tools and the OpenCL ICD with `sudo apt-get`. It downloads OpenVINO Runtime to `/opt/intel/openvino_2026.5` and points the symlink `/opt/intel/openvino` at it. Then it builds llama.cpp with Ninja. Save it as `build-llamacpp-ov.sh`, then run it:
+The script installs the build tools and the OpenCL ICD with `sudo apt-get`. It downloads OpenVINO Runtime to `/opt/intel/openvino_2026.5.1` and points the symlink `/opt/intel/openvino` at it. Then it builds llama.cpp with Ninja. Save it as `build-llamacpp-ov.sh`, then run it:
 
 ```bash
 chmod +x build-llamacpp-ov.sh
@@ -127,8 +127,8 @@ chmod +x build-llamacpp-ov.sh
 # ============================================
 set -euo pipefail
 
-OPENVINO_VERSION_MAJOR="2026.5"
-OPENVINO_VERSION_FULL="2026.5.0.23836.73088206582"
+OPENVINO_VERSION_MAJOR="2026.5.1"
+OPENVINO_VERSION_FULL="2026.5.1.23908.ab249a03430"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 OPENVINO_INSTALL_DIR="/opt/intel/openvino_${OPENVINO_VERSION_MAJOR}"
@@ -243,7 +243,7 @@ source /opt/intel/openvino/setupvars.sh
 
 ### Windows build script
 
-The script installs Git, Ninja, CMake, Visual Studio 2022 Build Tools and OpenCL (with vcpkg in `C:\vcpkg`). It downloads OpenVINO Runtime to `C:\Intel\openvino_2026.5` and points the junction `C:\Intel\openvino` at it. Then it builds llama.cpp with Ninja. Save it as `build-llamacpp-ov.bat`, then run it from Command Prompt or PowerShell:
+The script installs Git, Ninja, CMake, Visual Studio 2022 Build Tools and OpenCL (with vcpkg in `C:\vcpkg`). It downloads OpenVINO Runtime to `C:\Intel\openvino_2026.5.1` and points the junction `C:\Intel\openvino` at it. Then it builds llama.cpp with Ninja. Save it as `build-llamacpp-ov.bat`, then run it from Command Prompt or PowerShell:
 
 ```bat
 REM Command Prompt
@@ -266,8 +266,8 @@ REM ============================================
 REM llama.cpp OpenVINO Build Script (Ninja)
 REM ============================================
 
-set "OPENVINO_VERSION_MAJOR=2026.5"
-set "OPENVINO_VERSION_FULL=2026.5.0.23836.73088206582"
+set "OPENVINO_VERSION_MAJOR=2026.5.1"
+set "OPENVINO_VERSION_FULL=2026.5.1.23908.ab249a03430"
 
 set "SCRIPT_DIR=%~dp0"
 set "VCPKG_DIR=C:\vcpkg"
