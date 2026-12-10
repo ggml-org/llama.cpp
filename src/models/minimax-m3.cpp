@@ -410,8 +410,7 @@ llama_model_minimax_m3::graph::graph(const llm_graph_params & params) : llm_grap
                     ggml_tensor * idx = ggml_top_k(ctx0, bsf, K);   // position blocks
 
                     // pos idx:  tj[t,k,h,s] = blk*idx[k,h,s] + t   (positions - mask gather)
-                    // cell idx: cs[t,k,h,s] = pos_slot[tj]         (pos -> cell translation)
-                    // row idx:  tr[t,k,h,s] = cs*HKV + h           (per-stream K/V gather)
+                    // cell idx: cs[t,k,h,s] = pos_slot[tj]         (pos -> cell translation, per-head K/V gather)
                     ggml_tensor * a = ggml_scale(ctx0, ggml_cast(ctx0, idx, GGML_TYPE_F32), (float) blk);
                     a = ggml_reshape_4d(ctx0, a, 1, K, Hd, ns);
                     ggml_tensor * tj = ggml_add(ctx0,
@@ -422,20 +421,16 @@ llama_model_minimax_m3::graph::graph(const llm_graph_params & params) : llm_grap
 
                     ggml_tensor * cs = ggml_get_rows(ctx0,
                             ggml_reshape_3d(ctx0, msa->pos_slot_f, 1, n_ps, ns), tokj);   // [1, blk*K*Hd, ns]
-                    cs = ggml_reshape_4d(ctx0, cs, blk, K, Hd, ns);
+                    // keep the head as its own axis, so a split by head keeps the cell numbers valid
+                    cs = ggml_cast(ctx0, ggml_reshape_3d(ctx0, cs, (int64_t) blk*K, Hd, ns), GGML_TYPE_I32);
 
-                    ggml_tensor * tr = ggml_add(ctx0,
-                            ggml_scale(ctx0, cs, (float) HKV),
-                            ggml_reshape_3d(ctx0, ggml_arange(ctx0, 0.0f, (float) HKV, 1.0f), 1, 1, Hd));
-
-                    ggml_tensor * tokr = ggml_cast(ctx0, ggml_reshape_2d(ctx0, tr, (int64_t) blk*K*Hd, ns), GGML_TYPE_I32);
-
-                    ggml_tensor * k3 = ggml_view_3d(ctx0, k, D, HKV*n_kv, ns, k->nb[1], k->nb[3], 0);
-                    ggml_tensor * v3 = ggml_view_3d(ctx0, v, D, HKV*n_kv, ns, v->nb[1], v->nb[3], 0);
+                    // view K/V as [D, n_kv, HKV, ns] (no copy), so head h uses the cell numbers of head h in cs
+                    ggml_tensor * k4 = ggml_permute(ctx0, k, 0, 2, 1, 3);
+                    ggml_tensor * v4 = ggml_permute(ctx0, v, 0, 2, 1, 3);
                     ggml_tensor * mp = ggml_reshape_3d(ctx0, msa->pos_mask, 1, n_ps, ns);
 
-                    ggml_tensor * kg = ggml_get_rows(ctx0, k3, tokr);
-                    ggml_tensor * vg = ggml_get_rows(ctx0, v3, tokr);
+                    ggml_tensor * kg = ggml_get_rows(ctx0, k4, cs);   // [D, blk*K, Hd, ns]
+                    ggml_tensor * vg = ggml_get_rows(ctx0, v4, cs);
                     ggml_tensor * mg = ggml_get_rows(ctx0, mp, tokj);
 
                     // fold (group, stream) onto the FA channel dim
@@ -493,10 +488,10 @@ llama_model_minimax_m3::graph::graph(const llm_graph_params & params) : llm_grap
 
                         ggml_tensor * idx = ggml_top_k(ctx0, bsf, K);   // [K, Hd, n_tps] i32
 
+                        // -inf base of the block mask in the shape of bsf, so with -sm tensor it gets the same split by head as idx
                         ggml_tensor * ninf = ggml_cast(ctx0,
-                                ggml_scale_bias(ctx0, bias_s, 0.0f, -1e30f),
-                                GGML_TYPE_F16);                              // [nblk, 1, n_tps]
-                        ninf = ggml_repeat_4d(ctx0, ninf, nblk, Hd, n_tps, 1);
+                                ggml_fill(ctx0, bsf, -1e30f),
+                                GGML_TYPE_F16);                              // [nblk, Hd, n_tps]
                         ggml_tensor * zero = ggml_scale(ctx0,
                                 ggml_cast(ctx0, idx, GGML_TYPE_F32), 0.0f);
                         ggml_tensor * bm = ggml_set_rows(ctx0,
