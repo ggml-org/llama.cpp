@@ -17,8 +17,8 @@
 
 #include "openvino/core/version.hpp"
 
-// Linux only: the release and restore of host weights uses madvise
-#if defined(__linux__) && OPENVINO_VERSION_MAJOR == 2026 && OPENVINO_VERSION_MINOR == 5
+// Linux and Windows: the release of host weights uses madvise or VirtualFree
+#if (defined(__linux__) || defined(_WIN32)) && OPENVINO_VERSION_MAJOR == 2026 && OPENVINO_VERSION_MINOR == 5
 #    define GGML_OPENVINO_HAS_EVICT_HINT 1
 #endif
 

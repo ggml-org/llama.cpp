@@ -890,8 +890,7 @@ static void ggml_openvino_evict_weight_range(void * base,
     // fault until the restore commits them again; hint_prefetch() restores before OpenVINO reads them.
     MEMORY_BASIC_INFORMATION memory;
     if (VirtualQuery(it->data, &memory, sizeof(memory)) != sizeof(memory) || memory.Type != MEM_PRIVATE ||
-        memory.AllocationBase != it->data ||
-        !VirtualFree(reinterpret_cast<void *>(lo), hi - lo, MEM_DECOMMIT)) {
+        memory.AllocationBase != it->data || !VirtualFree(reinterpret_cast<void *>(lo), hi - lo, MEM_DECOMMIT)) {
         return;
     }
 #    endif
