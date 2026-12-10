@@ -1703,14 +1703,6 @@ struct ggml_cl_adreno_xmem_attn_schedule {
     int pv_lws2 = 4;
 };
 
-static inline size_t ggml_cl_round_up(size_t x, size_t a) {
-    return ((x + a - 1) / a) * a;
-}
-
-static inline int ggml_cl_round_up_div(int x, int y) {
-    return (x + y - 1) / y;
-}
-
 static inline void ggml_cl_set_arg_int4(cl_kernel kernel, cl_uint index, int x, int y, int z, int w) {
     struct { int x, y, z, w; } value { x, y, z, w };
     CL_CHECK(clSetKernelArg(kernel, index, sizeof(value), &value));
@@ -1832,7 +1824,7 @@ static bool ggml_cl_adreno_xmem_attn_prepare(
     const int gqa_ratio = n_head / n_head_kv;
     const int q_width = n_q * gqa_ratio;
     const int kv_heads_total = n_head_kv * n_batch;
-    const int n_kv_padded = (int) ggml_cl_round_up((size_t) n_kv, 32);
+    const int n_kv_padded = (int) ROUND_UP((size_t) n_kv, 32);
     if (s.q_img != nullptr &&
             s.n_q == n_q &&
             s.n_kv == n_kv &&
@@ -1862,8 +1854,8 @@ static bool ggml_cl_adreno_xmem_attn_prepare(
     GGML_ASSERT(s.k_transpose_buf != nullptr);
     s.k_transpose_img1d = ggml_cl_make_image1d_buffer_half4(backend_ctx->context, CL_MEM_READ_ONLY, k_transpose_half4_elems, s.k_transpose_buf);
 
-    const size_t k_groups16 = (size_t) ggml_cl_round_up_div(kv_heads_total * d_head_q, 16);
-    const size_t v_groups16 = (size_t) ggml_cl_round_up_div(kv_heads_total * d_head_v, 16);
+    const size_t k_groups16 = (size_t) CEIL_DIV(kv_heads_total * d_head_q, 16);
+    const size_t v_groups16 = (size_t) CEIL_DIV(kv_heads_total * d_head_v, 16);
     const size_t k_packed_half4_elems = (size_t) n_kv_padded * k_groups16 * 4;
     const size_t v_packed_half4_elems = (size_t) n_kv_padded * v_groups16 * 4;
     s.k_packed_buf = clCreateBuffer(backend_ctx->context, CL_MEM_READ_WRITE, k_packed_half4_elems * sizeof(uint16_t) * 4, nullptr, nullptr);
@@ -1966,7 +1958,7 @@ static bool ggml_cl_adreno_xmem_attn_can_use(
     const int gqa_ratio = n_head / n_head_kv;
     const int q_width = n_q * gqa_ratio;
     const int kv_heads_total = n_head_kv * n_batch;
-    const int n_kv_padded = (int) ggml_cl_round_up((size_t) n_kv, 32);
+    const int n_kv_padded = (int) ROUND_UP((size_t) n_kv, 32);
     const int qpack = d_head_q / 4;
     const int vpack = d_head_v / 4;
     const int npack = n_kv_padded / 4;
@@ -2026,7 +2018,7 @@ static void ggml_cl_adreno_xmem_attn_run(
     const int gqa_ratio = n_head / n_head_kv;
     const int q_width = n_q * gqa_ratio;
     const int kv_heads_total = n_head_kv * n_batch;
-    const int n_kv_padded = (int) ggml_cl_round_up((size_t) n_kv, 32);
+    const int n_kv_padded = (int) ROUND_UP((size_t) n_kv, 32);
     const int qpack = d_head_q / 4;
     const int opack = d_head_v / 4;
     const int npack = n_kv_padded / 4;
@@ -2039,7 +2031,7 @@ static void ggml_cl_adreno_xmem_attn_run(
             backend_ctx, n_q, n_kv_padded, heads_total, q_width, gqa_ratio);
 
     {
-        size_t gws[3] = {ggml_cl_round_up((size_t) n_q, 8), (size_t) heads_total, (size_t) qpack};
+        size_t gws[3] = {ROUND_UP((size_t) n_q, 8), (size_t) heads_total, (size_t) qpack};
         size_t lws[3] = {8, 1, (size_t) ((qpack <= 32) ? qpack : 1)};
         cl_kernel kernel = xstate.kernel_q_f32_to_img_scaled;
         CL_CHECK(clSetKernelArg(kernel, 0, sizeof(cl_mem),   &extra_q->data_device));
@@ -2109,10 +2101,10 @@ static void ggml_cl_adreno_xmem_attn_run(
         backend_ctx->enqueue_ndrange_kernel(kernel, 3, gws, lws, dst);
     }
     {
-        const size_t groups16 = (size_t) ggml_cl_round_up_div(kv_heads_total * d_head_q, 16);
+        const size_t groups16 = (size_t) CEIL_DIV(kv_heads_total * d_head_q, 16);
         const size_t packed_linear = (size_t) n_kv_padded * groups16;
         const size_t lws0 = MIN((size_t) 1024, backend_ctx->max_workgroup_size);
-        size_t gws[3] = {ggml_cl_round_up(packed_linear, lws0), 1, 1};
+        size_t gws[3] = {ROUND_UP(packed_linear, lws0), 1, 1};
         size_t lws[3] = {lws0, 1, 1};
         cl_kernel kernel = xstate.kernel_pack_k;
         CL_CHECK(clSetKernelArg(kernel, 0, sizeof(cl_mem), &s.k_packed_buf));
@@ -2126,8 +2118,8 @@ static void ggml_cl_adreno_xmem_attn_run(
     {
         size_t lws[3] = {(size_t) sched.qk_lws0, 1, (size_t) sched.qk_lws2};
         const int slices_per_group = sched.qk_lws2 * 8;
-        const size_t groups_z = (size_t) ggml_cl_round_up_div(npack, slices_per_group);
-        const size_t groups_x = (size_t) ggml_cl_round_up_div(q_width, sched.qk_lws0);
+        const size_t groups_z = (size_t) CEIL_DIV(npack, slices_per_group);
+        const size_t groups_x = (size_t) CEIL_DIV(q_width, sched.qk_lws0);
         size_t gws[3] = {
             lws[0] * groups_z,
             groups_x,
@@ -2156,9 +2148,9 @@ static void ggml_cl_adreno_xmem_attn_run(
         const int mask_ne3 = mask->ne[3];
         size_t lws[3] = {(size_t) sched.softmax_apply_lws0, 1, (size_t) sched.softmax_apply_lws2};
         size_t gws[3] = {
-            ggml_cl_round_up((size_t) q_width, lws[0]),
+            ROUND_UP((size_t) q_width, lws[0]),
             (size_t) kv_heads_total,
-            ggml_cl_round_up((size_t) npack, lws[2]),
+            ROUND_UP((size_t) npack, lws[2]),
         };
         cl_kernel kernel = xstate.kernel_mask_scores;
         CL_CHECK(clSetKernelArg(kernel, 0, sizeof(cl_mem), &s.prob_buf));
@@ -2186,7 +2178,7 @@ static void ggml_cl_adreno_xmem_attn_run(
 
     {
         size_t lws[3] = {(size_t) sched.softmax_reduce_lws0, 1, 1};
-        size_t gws[3] = {ggml_cl_round_up((size_t) q_width, lws[0]), (size_t) kv_heads_total, 1};
+        size_t gws[3] = {ROUND_UP((size_t) q_width, lws[0]), (size_t) kv_heads_total, 1};
         cl_kernel kernel = xstate.kernel_softmax_reduce_basic;
         CL_CHECK(clSetKernelArg(kernel, 0, sizeof(cl_mem), &softmax_input_img));
         CL_CHECK(clSetKernelArg(kernel, 1, sizeof(cl_mem), &s.softmax_stats_img2d));
@@ -2197,9 +2189,9 @@ static void ggml_cl_adreno_xmem_attn_run(
     {
         size_t lws[3] = {(size_t) sched.softmax_apply_lws0, 1, (size_t) sched.softmax_apply_lws2};
         size_t gws[3] = {
-            ggml_cl_round_up((size_t) q_width, lws[0]),
+            ROUND_UP((size_t) q_width, lws[0]),
             (size_t) kv_heads_total,
-            ggml_cl_round_up((size_t) npack, lws[2]),
+            ROUND_UP((size_t) npack, lws[2]),
         };
         cl_kernel kernel = xstate.kernel_softmax_apply_basic;
         CL_CHECK(clSetKernelArg(kernel, 0, sizeof(cl_mem), &softmax_output_buf));
@@ -2210,10 +2202,10 @@ static void ggml_cl_adreno_xmem_attn_run(
         backend_ctx->enqueue_ndrange_kernel(kernel, 3, gws, lws, dst);
     }
     {
-        const size_t groups16 = (size_t) ggml_cl_round_up_div(kv_heads_total * d_head_v, 16);
+        const size_t groups16 = (size_t) CEIL_DIV(kv_heads_total * d_head_v, 16);
         const size_t packed_linear = (size_t) n_kv_padded * groups16;
         const size_t lws0 = MIN((size_t) 1024, backend_ctx->max_workgroup_size);
-        size_t gws[3] = {ggml_cl_round_up(packed_linear, lws0), 1, 1};
+        size_t gws[3] = {ROUND_UP(packed_linear, lws0), 1, 1};
         size_t lws[3] = {lws0, 1, 1};
         cl_kernel kernel = xstate.kernel_pack_v;
         CL_CHECK(clSetKernelArg(kernel, 0, sizeof(cl_mem), &s.v_packed_buf));
@@ -2225,9 +2217,9 @@ static void ggml_cl_adreno_xmem_attn_run(
 
     {
         size_t lws[3] = {(size_t) sched.pv_lws0, 1, (size_t) sched.pv_lws2};
-        const int blocks = ggml_cl_round_up_div(opack, 8);
-        const size_t groups_z = (size_t) ggml_cl_round_up_div(blocks, sched.pv_lws2);
-        const size_t groups_x = (size_t) ggml_cl_round_up_div(q_width, sched.pv_lws0);
+        const int blocks = CEIL_DIV(opack, 8);
+        const size_t groups_z = (size_t) CEIL_DIV(blocks, sched.pv_lws2);
+        const size_t groups_x = (size_t) CEIL_DIV(q_width, sched.pv_lws0);
         size_t gws[3] = {
             lws[0] * groups_z,
             groups_x,
@@ -2247,7 +2239,7 @@ static void ggml_cl_adreno_xmem_attn_run(
     }
 
     {
-        size_t gws[3] = {ggml_cl_round_up((size_t) n_q, 8), (size_t) heads_total, (size_t) opack};
+        size_t gws[3] = {ROUND_UP((size_t) n_q, 8), (size_t) heads_total, (size_t) opack};
         size_t lws[3] = {8, 1, (size_t) ((opack <= 32) ? opack : 1)};
         cl_kernel kernel = xstate.kernel_img_to_f32;
         CL_CHECK(clSetKernelArg(kernel, 0, sizeof(cl_mem),   &extra_o->data_device));
@@ -3034,10 +3026,9 @@ static void ggml_cl_flash_attn_decompose(
 
     // The image GEMMs work in 64 x 32 tiles and can touch past the exact extent,
     // so size each scratch by the padded shape plus one extra head.
-    auto pad_up = [](int64_t x, int64_t a) { return ((x + a - 1) / a) * a; };
-    const int64_t kq_m   = pad_up(n_kv, 64);
-    const int64_t kqv_m  = pad_up(dv, 64);
-    const int64_t tile_n = pad_up(n_q_chunk, 32);
+    const int64_t kq_m   = ROUND_UP(n_kv, 64);
+    const int64_t kqv_m  = ROUND_UP(dv, 64);
+    const int64_t tile_n = ROUND_UP(n_q_chunk, 32);
 
     backend_ctx->prealloc_fa_vt.allocate(backend_ctx->context, (size_t)(n_kv * kqv_m * (n_head_kv + 1)) * sizeof(ggml_fp16_t));
     backend_ctx->prealloc_fa_kq.allocate(backend_ctx->context, (size_t)(kq_m * tile_n * (n_head + 1)) * sizeof(float));
@@ -3196,9 +3187,8 @@ static void ggml_cl_flash_attn_decompose_kq_p8(
     const int64_t n_head = q->ne[2];
     const int64_t n_head_kv = k->ne[2];
 
-    auto pad_up = [](int64_t x, int64_t a) { return ((x + a - 1) / a) * a; };
-    const int64_t kqv_m = pad_up(dv, 64);
-    const int64_t tile_n = pad_up(n_q_chunk, 32);
+    const int64_t kqv_m = ROUND_UP(dv, 64);
+    const int64_t tile_n = ROUND_UP(n_q_chunk, 32);
 
     static const int64_t kv_pitch_round = [] {
         const char * e = getenv("GGML_OPENCL_FA_KV_PITCH_ROUND");
@@ -3217,7 +3207,7 @@ static void ggml_cl_flash_attn_decompose_kq_p8(
     // Round long P and V^T rows to reduce cache conflicts, then add one cache line.
     int64_t kv_pitch_value = n_kv + 64;
     if (kv_pitch_round > 0 && n_kv > kv_pitch_round_min && dv <= kv_pitch_round_max_dv) {
-        const int64_t rounded_pitch = pad_up(n_kv, kv_pitch_round) + 64;
+        const int64_t rounded_pitch = ROUND_UP(n_kv, kv_pitch_round) + 64;
         if (rounded_pitch <= INT_MAX &&
             (size_t) rounded_pitch <= SIZE_MAX / n_q_chunk / n_head &&
             (size_t) rounded_pitch <= SIZE_MAX / dv / n_head_kv) {

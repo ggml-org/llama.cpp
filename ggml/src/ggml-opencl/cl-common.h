@@ -52,6 +52,7 @@ typedef const void * (*get_adreno_bin_kernel_func_t)(
 #define MIN(a, b) ((a) < (b) ? (a) : (b))
 #define MAX(a, b) ((a) > (b) ? (a) : (b))
 #define CEIL_DIV(M, N) (((M) + (N)-1) / (N))
+#define ROUND_UP(M, N) (CEIL_DIV(M, N) * (N))
 
 #define UNUSED(x) (void)(x)
 
