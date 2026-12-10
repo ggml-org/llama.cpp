@@ -499,6 +499,17 @@ class ModelBase:
 
                 return (unpacked * scale.unsqueeze(-1).float()).reshape(shape)
 
+            def dequant_mxfp4(packed: Tensor, scale: Tensor, group_size: int) -> Tensor:
+                # two E2M1 codes per byte, low nibble first; one E8M0 exponent per group
+                p = packed.view(torch.uint8)
+                codes = torch.stack((p & 0x0F, p >> 4), dim=-1).reshape(*p.shape[:-1], p.shape[-1] * 2).to(torch.int64)
+                magnitude = torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0])
+                if self.lazy:
+                    magnitude = LazyTorchTensor.from_eager(magnitude)
+                values = magnitude[codes & 7] * (1.0 - 2.0 * (codes >> 3).float())
+                exponent = (scale.view(torch.uint8).float() - 127.0).exp2()
+                return values * exponent.repeat_interleave(group_size, dim=-1)
+
             def dequant_fp8(fp8_configs: list[dict[str, Any]] | None = None) -> None:
                 for name in self.model_tensors.keys():
                     if name.endswith(".weight_scale"):
@@ -602,6 +613,23 @@ class ModelBase:
                         and g.get("weights", {}).get("num_bits") == 8
                     ]
                     dequant_fp8(fp8_configs)
+                elif self._is_mx_compressed_tensors(quant_method, quant_format, groups):
+                    group_sizes = {g["weights"].get("group_size") for g in groups.values()}
+                    if len(group_sizes) != 1 or not isinstance(group_size := next(iter(group_sizes)), int):
+                        raise NotImplementedError(f"MX compressed-tensors groups need one shared group_size, got {sorted(map(str, group_sizes))}")
+                    for name in self.model_tensors.keys():
+                        if name.endswith(".weight_packed"):
+                            base_name = name.removesuffix("_packed")
+                            w = self.model_tensors[name]
+                            s = self.model_tensors[base_name + "_scale"]
+                            new_tensors[base_name] = lambda w=w, s=s: dequant_mxfp4(w(), s(), group_size)
+                            tensors_to_remove += [name, base_name + "_scale"]
+                        elif name.endswith(".weight_scale") and name.removesuffix("_scale") in self.model_tensors:
+                            weight_name = name.removesuffix("_scale")
+                            w = self.model_tensors[weight_name]
+                            s = self.model_tensors[name]
+                            self.model_tensors[weight_name] = lambda w=w, s=s: dequant_simple(w(), s(), (1, group_size))
+                            tensors_to_remove.append(name)
                 elif len(groups) > 1:
                     group_formats = sorted({str(g.get("format", quant_format)) for g in groups.values() if isinstance(g, dict)})
                     raise NotImplementedError(f"compressed-tensors format {quant_format!r} with config groups {group_formats} is not supported yet")
@@ -758,6 +786,8 @@ class ModelBase:
                 if quant_config.get("quant_method") in ("modelopt", "modelopt_mixed") and scale_name.endswith("_scale_inv"):
                     continue
                 if self._is_nvfp4_compressed_tensors(quant_config.get("quant_method"), quant_config.get("format"), quant_config.get("config_groups") or {}):
+                    continue
+                if self._is_mx_compressed_tensors(quant_config.get("quant_method"), quant_config.get("format"), quant_config.get("config_groups") or {}):
                     continue
                 raise ValueError(
                     f"FP8 weight {weight_name!r} has an unsupported block/group scale "
@@ -1360,6 +1390,17 @@ class ModelBase:
         if quant_format != "mixed-precision" or not groups:
             return False
         return any(g.get("format") == "nvfp4-pack-quantized" for g in groups.values() if isinstance(g, dict))
+
+    _MX_COMPRESSED_FORMATS = ("mxfp8-quantized", "mxfp4-pack-quantized")
+
+    @classmethod
+    def _is_mx_compressed_tensors(cls, quant_method, quant_format, groups) -> bool:
+        # e.g. Intel AutoRound: MXFP8 and MXFP4 groups, each with E8M0 (uint8) scales per 32 values
+        if quant_method != "compressed-tensors" or not groups:
+            return False
+        if quant_format in cls._MX_COMPRESSED_FORMATS:
+            return True
+        return quant_format == "mixed-precision" and all(isinstance(g, dict) and g.get("format") in cls._MX_COMPRESSED_FORMATS for g in groups.values())
 
     @staticmethod
     def _nvfp4_pack(weight: Tensor, scale: Tensor) -> tuple[np.ndarray, list[int]]:
