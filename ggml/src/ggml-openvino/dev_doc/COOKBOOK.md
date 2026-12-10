@@ -85,6 +85,7 @@ wget https://huggingface.co/bartowski/Llama-3.2-1B-Instruct-GGUF/resolve/main/Ll
 | `bge-reranker-v2-m3-Q8_0.gguf` | [gpustack/bge-reranker-v2-m3-GGUF][hf-bgererank] | [reranking](#reranking) |
 | `qwen3-reranker-0.6b-q8_0.gguf` | [ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF][hf-qwen3rerank] | [reranking](#reranking) |
 | `Llama-3.2-1B-Instruct-Q8_0.gguf` | [bartowski/Llama-3.2-1B-Instruct-GGUF][hf-llama32] | [NPU weight precision](#npu-weight-precision) |
+| `Qwen_Qwen3.5-0.8B-Q4_K_M.gguf` | [bartowski/Qwen_Qwen3.5-0.8B-GGUF][hf-qwen35-08b] | [NPU weight precision](#npu-weight-precision) |
 | `Qwen3.6-35B-A3B-Q4_K_M.gguf` | not given: a Qwen3.5 or Qwen3.6 file with MTP weights | [Qwen MTP](#qwen-mtp-on-the-gpu) |
 | `Muse-Glimmer-30B-Q4_K_M.gguf`, `<dflash-draft>.gguf` | not given | [DFlash](#muse-glimmer-30b-with-a-dflash-draft-on-the-gpu) |
 
@@ -92,6 +93,7 @@ wget https://huggingface.co/bartowski/Llama-3.2-1B-Instruct-GGUF/resolve/main/Ll
 [hf-gemma4]: https://huggingface.co/bartowski/google_gemma-4-E2B-it-GGUF
 [hf-qwen3vl]: https://huggingface.co/unsloth/Qwen3-VL-4B-Instruct-GGUF
 [hf-qwen35]: https://huggingface.co/bartowski/Qwen_Qwen3.5-2B-GGUF
+[hf-qwen35-08b]: https://huggingface.co/bartowski/Qwen_Qwen3.5-0.8B-GGUF
 [hf-qwen36]: https://huggingface.co/bartowski/Qwen_Qwen3.6-35B-A3B-GGUF
 [hf-qwen3emb]: https://huggingface.co/Qwen/Qwen3-Embedding-0.6B-GGUF
 [hf-bgererank]: https://huggingface.co/gpustack/bge-reranker-v2-m3-GGUF
@@ -905,7 +907,7 @@ The defaults fit most models. Pick the setting for your case. The values and the
 
 | Case | Setting |
 |---|---|
-| GPU, `Q4_K_M` file: `Q6_K` and `Q5_K` weights in 4 bits | `GGML_OPENVINO_REQUANT_KQUANT=q4_asym64_all` (`q4_asym64` does not compile on the GPU) |
+| GPU, `Q4_K_M` file: `Q6_K`, `Q5_K`, `Q4_K` and dense `Q8_0`, `Q5_1`, `Q5_0` weights in 4 bits (group size 64) | `GGML_OPENVINO_REQUANT_KQUANT=q4_asym64_all` (`q4_asym64` does not compile on the GPU) |
 | CPU or GPU: higher accuracy, at a lower speed | `GGML_OPENVINO_EXACT_ZERO_POINT=1` |
 | GPU: higher accuracy, at a smaller speed cost | `GGML_OPENVINO_ZP_CORRECTION=1` |
 | GPU, long prompts | `GGML_OPENVINO_ROPE_SINCOS=device_f32` |
@@ -945,19 +947,19 @@ GGML_OPENVINO_NPU_REQUANT_POLICY=group-128 ./build/ReleaseOV/bin/llama-bench -m 
 # Every quantized weight in 8 bits, for example a Q4_K_M embedding model
 GGML_OPENVINO_NPU_REQUANT_POLICY=int8 ./build/ReleaseOV/bin/llama-embedding -m ~/models/<embedding-model>-Q4_K_M.gguf -p "Hello world"
 # Every quantized weight in 8 bits, for a small Q4_K_M model: perplexity close to the ggml CPU backend, slower decode
-GGML_OPENVINO_NPU_REQUANT_POLICY=int8 ./build/ReleaseOV/bin/llama-perplexity -m ~/models/Qwen3.5-0.8B-Q4_K_M.gguf -f wikitext-2-raw/wiki.test.raw -c 512 --chunks 4
+GGML_OPENVINO_NPU_REQUANT_POLICY=int8 ./build/ReleaseOV/bin/llama-perplexity -m ~/models/Qwen_Qwen3.5-0.8B-Q4_K_M.gguf -f wikitext-2-raw/wiki.test.raw -c 512 -b 512 -ub 256 --chunks 4
 ```
 
-Measured on the NPU of an Intel(R) Core(TM) Ultra 7 356H (Panther Lake, 16 GB), OpenVINO 2026.5.0, with `llama-bench -p 256 -n 64 -r 3` and `llama-perplexity -f wikitext-2-raw/wiki.test.raw -c 256 -b 256 --chunks 16`. The reference is the ggml CPU backend (`-dev none`):
+Measured on the NPU of an Intel(R) Core(TM) Ultra 7 356H (Panther Lake, 16 GB), OpenVINO 2026.5.0, with `llama-perplexity -f wikitext-2-raw/wiki.test.raw -c 256 -b 256 --chunks 16`. The reference is the ggml CPU backend (`-dev none`):
 
-| Model | `Q8_0` weights | pp256 (t/s) | tg64 (t/s) | Perplexity | ggml CPU perplexity |
-|---|---|---|---|---|---|
-| Llama-3.2-1B-Instruct-Q8_0 | 8-bit (default) | 3249 | 43.1 | 19.61 | 19.50 |
-|  | 4-bit (`group-128`) | 2604 | 58.3 | 24.45 |  |
-| Qwen3-1.7B-Q8_0 | 8-bit (default) | 2679 | 31.2 | 21.26 | 20.76 |
-|  | 4-bit (`group-128`) | 1934 | 37.4 | 27.61 |  |
-| Llama-3.2-3B-Instruct-Q8_0 | 8-bit (default) | 1495 | 19.4 | 14.77 | 14.79 |
-|  | 4-bit (`group-128`) | 922 | 25.5 | 15.98 |  |
+| Model | `Q8_0` weights | Perplexity | ggml CPU perplexity |
+|---|---|---|---|
+| Llama-3.2-1B-Instruct-Q8_0 | 8-bit (default) | 19.61 | 19.50 |
+|  | 4-bit (`group-128`) | 24.45 |  |
+| Qwen3-1.7B-Q8_0 | 8-bit (default) | 21.26 | 20.76 |
+|  | 4-bit (`group-128`) | 27.61 |  |
+| Llama-3.2-3B-Instruct-Q8_0 | 8-bit (default) | 14.77 | 14.79 |
+|  | 4-bit (`group-128`) | 15.98 |  |
 
 Notes:
 
@@ -1061,7 +1063,7 @@ export GGML_OPENVINO_REQUANT_KQUANT=q4_asym64_all   # recommended for Qwen3.6-35
 
 Verify:
 
-- The server log shows `accepted <N>/<M> draft tokens` lines while it generates.
+- The server log shows `draft acceptance = <ratio> (<N> accepted / <M> generated)` in the timing summary of each request. With `LLAMA_TRACE=1`, it also shows `accepted <N>/<M> draft tokens` for each step.
 - Test the replay with one and with four active sequences. `test-backend-ops` does not cover the OpenVINO replay path. Send four requests at the same time to the server with `-np 4`:
 
 ```bash

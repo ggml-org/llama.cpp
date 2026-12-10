@@ -45,11 +45,12 @@ These variables write the graphs, the OpenVINO IR and the tensor values.
 Notes:
 
 - `GGML_OPENVINO_DUMP_CGRAPH` writes the graph before the backend filters it to the COMPUTE nodes. Each graph call overwrites `cgraph_ov.txt`.
-- `GGML_OPENVINO_DUMP_CGRAPH` also logs the replay fusion group counts: see [Testing and profiling](QWEN-MTP.md#testing-and-profiling).
+- `GGML_OPENVINO_DUMP_CGRAPH` also logs the replay fusion group counts (see [Testing and profiling](QWEN-MTP.md#testing-and-profiling)) and, on the GPU, the number of GDN groups that run as `PagedGatedDeltaNet` (`paged GDN: <n> groups`, INFO level).
 - How to read `cgraph_ov.txt`: [Reading graph dumps](README.md#reading-graph-dumps).
 - `GGML_OPENVINO_DUMP_IR` file names:
   - Dynamic path (CPU, GPU): `model_<timestamp>.xml`.
   - Static path (NPU, or `GGML_OPENVINO_FORCE_STATIC`): `model_prefill_<timestamp>.xml` and `model_decode_<timestamp>.xml`.
+  - The KV window graphs that one call builds (`GGML_OPENVINO_NPU_BLOB_PREBUILD`) share one timestamp, so each window overwrites the file of the previous one.
   - Small graphs of op tests: `IR_naive.xml`. Each graph overwrites it.
 
 ### Logs
@@ -147,7 +148,7 @@ These variables turn off or tune NPU-specific optimizations.
 |---|---|---|---|---|
 | `GGML_OPENVINO_GDN_Q_SCALE` | NPU | Float | `64` | Factor of the GDN q pre-scaling. `0` or a negative value turns it off. See the notes. |
 | `GGML_OPENVINO_NPU_FAST_MASK` | NPU | Boolean | `1` | Write the prefill attention mask into the input tensor, with no intermediate copy. See the notes. |
-| `GGML_OPENVINO_NPU_L0_HOST_TENSORS` | NPU | Boolean | `1` | Keep the KV cache and compute buffers in Level Zero host memory. See the notes. |
+| `GGML_OPENVINO_NPU_L0_HOST_TENSORS` | NPU | Boolean | `1` | Keep the buffers that the backend allocates (weights, KV cache, compute) in Level Zero host memory. See the notes. |
 
 Notes:
 
@@ -166,7 +167,7 @@ These variables lower the RAM peak. They do not change the output. Commands: [Lo
 | `GGML_OPENVINO_MEMORY_OPTIMIZE` | all | Boolean | unset | Set the defaults of the other memory variables (see the notes). An explicit value wins. |
 | `GGML_OPENVINO_REDUCE_COMPILE_MEM` | all | Boolean | auto | Create fewer weight nodes during compilation. See the notes. |
 | `GGML_OPENVINO_RELEASE_WEIGHTS` | GPU | Boolean | `1` | Release the weight buffers in RAM once the GPU has its own copy. `0` keeps them. See the notes. |
-| `GGML_OPENVINO_LAZY_HOST_THRESHOLD_MB` | NPU | Integer | `2048` | Buffers of this size or larger do not use Level Zero host memory. See the notes. |
+| `GGML_OPENVINO_LAZY_HOST_THRESHOLD_MB` | NPU | Integer | `2048` | With `GGML_OPENVINO_SELF_CONTAINED_MMAP=1`, or on Windows with the spill on, buffers of this size or larger do not use Level Zero host memory. See the notes. |
 
 Notes:
 
@@ -188,8 +189,8 @@ Notes:
   - With `GGML_OPENVINO_NPU_KV_ON_DEMAND=1`: the KV cache buffer.
   - Buffers whose Level Zero allocation fails.
 - `GGML_OPENVINO_COMPILE_MEM_SPILL` and `GGML_OPENVINO_COMPILE_MEM_SPILL_DIR` are not part of the compiled model cache key. The backend ignores both in cache-only mode.
-- `GGML_OPENVINO_RELEASE_WEIGHTS` (Linux and Windows): the compiled model keeps its own copy of the weights. Before a new compile or a host read, the backend writes the released weights again from the model file. It is off with `-lm none` and in cache-only mode.
-- `GGML_OPENVINO_RELEASE_WEIGHTS` drops each weight as soon as the GPU plugin has uploaded it, so the RAM peak of the first compile is lower too (Qwen2.5-7B Q4_0: 10.1 -> 6.6 GiB). This needs OpenVINO 2026.5.0 or 2026.5.1 on Linux, checked when the backend is built. With other versions, the weights are released after compilation.
+- `GGML_OPENVINO_RELEASE_WEIGHTS` (Linux and Windows): the compiled model keeps its own copy of the weights. Before a new compile or a host read, the backend writes the released weights again from the model file. It is off when the model file is not memory-mapped (`-lm none`, `-lm mlock` or `-lm dio`) and in cache-only mode.
+- `GGML_OPENVINO_RELEASE_WEIGHTS` drops each weight as soon as the GPU plugin has uploaded it, so the RAM peak of the first compile is lower too (Qwen2.5-7B Q4_0: 10.1 -> 6.6 GiB). This needs OpenVINO 2026.5 (2026.5.0 or 2026.5.1) on Linux, checked when the backend is built. With other versions, the weights are released after compilation.
 - `GGML_OPENVINO_LAZY_HOST_THRESHOLD_MB` has two roles. With `GGML_OPENVINO_SELF_CONTAINED_MMAP=1`, buffers of this size or larger use demand-zero memory, or the `GGML_OPENVINO_COMPILE_MEM_SPILL` files when the spill is on. On Windows NPU with the spill on, buffers of this size or larger use the spill files. Both roles apply to any buffer of that size, also the KV cache and compute buffers: the backend does not know what a buffer holds when it allocates it. To keep a large KV cache in Level Zero host memory, set `GGML_OPENVINO_LAZY_HOST_THRESHOLD_MB` above the KV cache size.
 
 ## Experimental options
@@ -272,7 +273,7 @@ Notes:
 - `NPU_COMPILER_TYPE=PREFER_PLUGIN` uses `PLUGIN` when it is available, `DRIVER` if not.
 - `NPU_COMPILER_TYPE`: models with `GATED_DELTA_NET` layers (Qwen3.5) compile with `PLUGIN` unless the user sets this property.
 - `GGML_OPENVINO_CACHE_DIR` sets only `NPUW_CACHE_DIR` on the NPU, and the backend keeps the default `CACHE_MODE`. With `CACHE_MODE=OPTIMIZE_SIZE`, the NPU plugin compiles the NPUW parts with weights separation, which fails for them.
-- With `GGML_OPENVINO_COMPILED_MODEL_CACHE_DIR`: no `CACHE_DIR` and no `CACHE_MODE`, and `NPUW_WEIGHTS_BANK` names a bank of the model (`ggml-wl-model-<fingerprint>` or `ggml-wl-shared-<fingerprints>`). This overrides the same properties in `GGML_OPENVINO_NPU_CONFIG`.
+- With `GGML_OPENVINO_COMPILED_MODEL_CACHE_DIR`: no `CACHE_DIR` and no `CACHE_MODE`, `ENABLE_WEIGHTLESS=YES` at compilation, and `NPUW_WEIGHTS_BANK` names a bank of the model (`ggml-wl-model-<fingerprint>` or `ggml-wl-shared-<fingerprints>`). This overrides the same properties in `GGML_OPENVINO_NPU_CONFIG`.
 - Graphs without a KV cache compile without NPUW: the backend removes `NPU_USE_NPUW` and the `NPUW_*` keys for them.
 - Compiled model cache on the NPU: see [NPU: gemma-4 E2B example](COOKBOOK.md#npu-gemma-4-e2b-example).
 

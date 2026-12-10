@@ -192,7 +192,7 @@ The backend runs GGUF files with these weight types:
 - `Q6_K`
 - `Q2_0`
 
-`Q4_K_M` files mix `Q4_K` tensors with `Q6_K` tensors, and sometimes `Q5_K` tensors.
+`Q4_K_M` files mix `Q4_K` tensors with `Q6_K` tensors, and sometimes `Q5_K` or `Q8_0` tensors (for example Qwen3.5).
 
 How each device stores quantized weights:
 
@@ -480,7 +480,7 @@ Debug output, switches that turn a default optimization off, experimental option
   - MoE models such as Qwen3.6-35B-A3B: use a `-c` of at most twice `GGML_OPENVINO_PREFILL_CHUNK_SIZE` (for example `-c 256` with a chunk size of 128). The output rows of the last layer must not exceed the chunk size.
   - See [Perplexity](../../ggml/src/ggml-openvino/dev_doc/COOKBOOK.md#perplexity).
 - Flash attention must stay on, which is the default (`-fa auto`). With `-fa off`, the run fails on the NPU. llama-server with the unified KV cache turns flash attention off by itself, and that case runs.
-- `Q8_0` weights stay 8-bit on the NPU. Compared with 4-bit weights, decode is 17-26% slower, prompt processing is 25-62% faster, and the perplexity is closer to the CPU. This also applies to the `Q8_0` tensors of some `Q4_K_M` files (for example Qwen3.5). With `GGML_OPENVINO_COMPILED_MODEL_CACHE_DIR`, the first run after the update compiles each NPU model again, because the cache key holds the rule.
+- `Q8_0` weights stay 8-bit on the NPU. Compared with 4-bit weights, decode is slower, prompt processing is faster, and the perplexity is closer to the CPU. This also applies to the `Q8_0` tensors of some `Q4_K_M` files (for example Qwen3.5). The NPU weight layout is part of the compiled model cache key, so a change of `GGML_OPENVINO_NPU_REQUANT_POLICY` compiles each NPU model again.
   - **Workaround:** for faster decode, `GGML_OPENVINO_NPU_REQUANT_POLICY=group-128`. See [NPU weight precision](../../ggml/src/ggml-openvino/dev_doc/COOKBOOK.md#npu-weight-precision).
 - `Q4_K_M` embedding models lose accuracy on the NPU, where their weights become `Q4_0_128`: bge-m3 and nomic-embed-text `Q4_K_M` reach a cosine similarity of 0.93 and 0.84 with the ggml CPU backend (CPU and GPU: 0.96 and 0.98). The `Q8_0` files reach 0.997 or more.
   - **Workaround:** use a `Q8_0` file, or `GGML_OPENVINO_NPU_REQUANT_POLICY=int8` (0.997 and 0.994). See [Embeddings](../../ggml/src/ggml-openvino/dev_doc/COOKBOOK.md#embeddings).
