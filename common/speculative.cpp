@@ -1158,6 +1158,37 @@ protected:
     // called after the injection of a chunk, while h_nextn still holds the context features of batch_inject
     virtual void store_context_features(llama_seq_id /*seq_id*/, int32_t /*n_chunk*/) {}
 
+    // Keep the 1-D draft KV cache contiguous up to (but not including) target_pos.
+    // An image chunk moves the target position forward, but its pinned rows are not written to the draft cache, so a gap is left and the next draft decode would hit a non-consecutive position (llama_batch aborts with "sequence positions remain consecutive: Y = X + 1").
+    // Fill the gap with zero rows, like draft-simple does. The zero rows are placeholders, so they are not stored via store_context_features. Non-windowed caches only; callers guard with swa_bound == 0.
+    bool ensure_contiguous_to(llama_seq_id seq_id, llama_pos target_pos) {
+        auto * ctx_dft = params.ctx_dft;
+
+        const llama_pos p = llama_memory_seq_pos_max(llama_get_memory(ctx_dft), seq_id);
+        if (p + 1 >= target_pos) {
+            return true; // already contiguous - zero overhead on the text-only path
+        }
+
+        const int32_t n_ubatch = (int32_t) llama_n_ubatch(ctx_dft);
+        const std::vector<float> z((size_t) n_embd_enc, 0.0f);
+
+        for (llama_pos pos = p + 1; pos < target_pos; ) {
+            batch_inject.clear();
+            for (int32_t i = 0; i < n_ubatch && pos < target_pos; ++i, ++pos) {
+                const llama_pos pos_arr[4] = { pos, pos, pos, 0 };
+                batch_inject.add_embd({ z.data(), 1, (size_t) n_embd_enc }, pos_arr, seq_id, false);
+            }
+            const int32_t rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch_inject.get());
+            if (rc != 0) {
+                LOG_ERR("%s: draft KV zero-fill failed rc=%d (seq_id=%d, target_pos=%d)\n",
+                        __func__, rc, (int) seq_id, (int) target_pos);
+                return false;
+            }
+        }
+
+        return true;
+    }
+
 public:
     ~common_speculative_impl_draft_dflash() override {
         auto * ctx_dft = this->params.ctx_dft;
@@ -1256,6 +1287,15 @@ public:
                     }
                 }
             }
+
+            // a preceding image chunk may be skipped (pinned rows) and leave a gap in the draft KV; fill it so positions stay contiguous (non-windowed only)
+            if (swa_bound == 0) {
+                const llama_pos first_pos = batch_in.tokens[i_batch_beg[seq_id] + start_offset].pos[0];
+                if (!ensure_contiguous_to(seq_id, first_pos)) {
+                    return false;
+                }
+            }
+
             for (int32_t offset = start_offset; offset < n_rows; offset += n_ubatch) {
                 const int32_t n_chunk = std::min(n_ubatch, n_rows - offset);
 
@@ -1332,6 +1372,11 @@ public:
             common_sampler_reset(smpls[seq_id].get());
 
             const int32_t n = (int32_t) dp.pos0;
+
+            // if an image was the last prompt chunk, the draft KV has a gap up to pos0 - fill it
+            if (swa_bound == 0 && !ensure_contiguous_to(seq_id, (llama_pos) n)) {
+                continue;
+            }
 
             const int32_t n_draft = params.n_max;
             const int32_t n_block_tokens = n_draft + 1;
@@ -1709,6 +1754,11 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
             common_sampler_reset(smpls[seq_id].get());
 
             const int32_t n = (int32_t) dp.pos0;
+
+            // if an image was the last prompt chunk, the draft KV has a gap up to pos0 - fill it
+            if (swa_bound == 0 && !ensure_contiguous_to(seq_id, (llama_pos) n)) {
+                continue;
+            }
 
             const int32_t n_draft = params.n_max;
             const int32_t n_block_tokens = n_draft + 1;
