@@ -681,8 +681,8 @@ static __device__ __forceinline__ int warp_reduce_any(int x) {
 // ROCm fails to merge multiple v_max_f32_dpp in one v_max_f32_dpp automatically ==> force it with asm (test with ROCm 7.2.4)
 // Reduce width lanes spaced by stride, independently for each lane group.
 // For example, width = 4 and stride = 2 reduces lanes {0, 2, 4, 6} and {1, 3, 5, 7} separately.
-// If only_lane0_is_used is true, only the first lane of each group is guaranteed to have the correct result.
-template<int width, bool only_lane0_is_used = false, int stride = 1>
+// FIRST and LAST only guarantee the result in the first or last lane of each group.
+template<int width, warp_reduce_result result = warp_reduce_result::ALL, int stride = 1>
 static __device__ __forceinline__ float warp_reduce_max_impl(float x) {
     static_assert(width > 0 && (width & (width - 1)) == 0, "width must be a power of two");
     static_assert(stride > 0 && (stride & (stride - 1)) == 0, "stride must be a power of two");
@@ -705,6 +705,10 @@ static __device__ __forceinline__ float warp_reduce_max_impl(float x) {
                 asm("v_nop\n\tv_nop\n\tv_max_f32_dpp %0, %0, %0 row_ror:4" : "+v"(x));
             } else if constexpr (stride == 1) {
                 asm("v_nop\n\tv_nop\n\tv_max_f32_dpp %0, %0, %0 row_half_mirror" : "+v"(x));
+            } else if constexpr (result == warp_reduce_result::FIRST) {
+                asm("v_nop\n\tv_nop\n\tv_max_f32_dpp %0, %0, %0 row_shl:4" : "+v"(x));
+            } else if constexpr (result == warp_reduce_result::LAST) {
+                asm("v_nop\n\tv_nop\n\tv_max_f32_dpp %0, %0, %0 row_shr:4" : "+v"(x));
             } else {
                 x = fmaxf(x, ggml_hip_swizzle<GGML_HIP_SWIZZLE_SWAP4>(x));
             }
@@ -716,7 +720,9 @@ static __device__ __forceinline__ float warp_reduce_max_impl(float x) {
                 "v_nop\n\tv_nop\n\tv_max_f32_dpp %0, %0, %0 row_bcast:31 row_mask:0xc\n\t"
                 "s_nop 1"
                 : "+v"(x));
-            if constexpr (only_lane0_is_used) {
+            if constexpr (result == warp_reduce_result::LAST) {
+                return x;
+            } else if constexpr (result == warp_reduce_result::FIRST) {
                 return ggml_hip_dpp_update<GGML_HIP_DPP_WAVE_ROR_1>(x);
             } else {
                 return ggml_hip_readlane<63>(x);
@@ -741,16 +747,13 @@ static __device__ __forceinline__ float warp_reduce_max_impl(float x) {
     }
 }
 
-// Reduce width lanes spaced by stride, independently for each lane group.
-// For example, width = 4 and stride = 2 reduces lanes {0, 2, 4, 6} and {1, 3, 5, 7} separately.
-// If only_lane0_is_used is true, only the first lane of each group is guaranteed to have the correct result.
-template<int width = WARP_SIZE, bool only_lane0_is_used = false, int stride = 1>
+template<int width = WARP_SIZE, warp_reduce_result result = warp_reduce_result::ALL, int stride = 1>
 static __device__ __forceinline__ float warp_reduce_max(float x) {
-    return warp_reduce_max_impl<width, only_lane0_is_used, stride>(x);
+    return warp_reduce_max_impl<width, result, stride>(x);
 }
 
 // Reduce independent accumulators together to fill DPP wait states.
-template<int width = WARP_SIZE, bool only_lane0_is_used = false, int stride = 1, int n>
+template<int width = WARP_SIZE, warp_reduce_result result = warp_reduce_result::ALL, int stride = 1, int n>
 static __device__ __forceinline__ void warp_reduce_max(float (&x)[n]) {
 #if defined(GGML_USE_HIP)
     if constexpr (stride == 1 && (width == 8 || width == 16 || width == 32 || width == 64) && width <= ggml_cuda_get_physical_warp_size() && n >= 2) {
@@ -836,22 +839,22 @@ static __device__ __forceinline__ void warp_reduce_max(float (&x)[n]) {
         if constexpr (width == 64) {
 #pragma unroll
             for (int i = 0; i < n/2*2; ++i) {
-                if constexpr (only_lane0_is_used) {
+                if constexpr (result == warp_reduce_result::FIRST) {
                     x[i] = ggml_hip_dpp_update<GGML_HIP_DPP_WAVE_ROR_1>(x[i]);
-                } else {
+                } else if constexpr (result == warp_reduce_result::ALL) {
                     x[i] = ggml_hip_readlane<63>(x[i]);
                 }
             }
         }
         if constexpr (n % 2 != 0) {
-            x[n - 1] = warp_reduce_max<width, only_lane0_is_used, stride>(x[n - 1]);
+            x[n - 1] = warp_reduce_max<width, result, stride>(x[n - 1]);
         }
         return;
     }
 #endif // defined(GGML_USE_HIP)
 #pragma unroll
     for (int i = 0; i < n; ++i) {
-        x[i] = warp_reduce_max<width, only_lane0_is_used, stride>(x[i]);
+        x[i] = warp_reduce_max<width, result, stride>(x[i]);
     }
 }
 

@@ -328,7 +328,7 @@ static __global__ void flash_attn_ext_vec(
                 KQ_max_new[j] = fmaxf(KQ_max[j], KQ_reg[j] + FATTN_KQ_MAX_OFFSET);
             }
             constexpr int stride = bias_indexed ? 1 : nthreads_KQ;
-            KQ_max_new[j] = warp_reduce_max<WARP_SIZE/stride, false, stride>(KQ_max_new[j]);
+            KQ_max_new[j] = warp_reduce_max<WARP_SIZE/stride, warp_reduce_result::ALL, stride>(KQ_max_new[j]);
             const float KQ_max_scale = expf(KQ_max[j] - KQ_max_new[j]);
             KQ_max[j] = KQ_max_new[j];
 
