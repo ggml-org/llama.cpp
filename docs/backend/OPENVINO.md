@@ -418,7 +418,7 @@ Notes:
   - For these source types, it follows the primary and backup precision scheme of [NNCF](https://github.com/openvinotoolkit/nncf) `INT4_ASYM` with `ratio=1.0`, `group_size=64` and `backup_mode=INT8_SYM`.
   - It requantizes the GGUF values, not the original floating-point model. Floating-point weights stay unchanged.
 - `GGML_OPENVINO_EXACT_ZERO_POINT`: the asymmetric weights are `Q4_1`, `Q4_K`, `Q5_1`, and `Q5_K` with `native`. MoE expert weights always use the exact zero point.
-- `GGML_OPENVINO_ZP_CORRECTION`: the same asymmetric weights, dense ones only. `GGML_OPENVINO_EXACT_ZERO_POINT=1` takes precedence.
+- `GGML_OPENVINO_ZP_CORRECTION`: the same asymmetric weights, dense ones only, where `MUL_MAT` reads the weight directly. A `GET_ROWS` of the weight (a tied token embedding) keeps the integer zero point. `GGML_OPENVINO_EXACT_ZERO_POINT=1` takes precedence.
 
 </details>
 
