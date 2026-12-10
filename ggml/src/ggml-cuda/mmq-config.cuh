@@ -6,6 +6,8 @@
 #include "mmid.cuh"
 #include "quantize-types.cuh"
 
+#include <climits>
+
 #define MMQ_DP4A_MAX_BATCH_SIZE 64 // Max. batch size to use for dp4a MMQ kernels when FP16 tensor cores are available.
 #define MMQ_ITER_K             256
 #define MMQ_ITER_K_FP4         512
@@ -350,6 +352,7 @@ struct mmq_args {
     int64_t ntj;
     int J_best; // Tile width in ne11(dense)/ne12(MoE) direction to use for optimal performance.
     ggml_cuda_mm_fusion_args_device fusion = {}; // gate != nullptr selects the fused gate/up/GLU path
+    const ggml_cuda_mm_id_tile_spec * tile_spec_expert_major = nullptr; // optional, see ggml_cuda_launch_mm_ids_helper
 };
 
 static size_t mmq_get_nbytes_shared(const ggml_cuda_mmq_config & config, const int cc) {
@@ -357,6 +360,61 @@ static size_t mmq_get_nbytes_shared(const ggml_cuda_mmq_config & config, const i
     const size_t nbs_x = ggml_cuda_mmq_get_nbytes_shared_x(config, cc);
     const size_t nbs_y = config.J * (sizeof(block_q8_1_mmq));
     return nbs_ids + nbs_x + GGML_PAD(nbs_y, config.nthreads*sizeof(int));
+}
+
+// Pipelined MoE kernel for sm_12x, see mul_mat_q_kq_pipe_moe.
+static constexpr int GGML_CUDA_MMQ_KQ_PIPE_I   = 128;
+static constexpr int GGML_CUDA_MMQ_KQ_PIPE_NST = 2;
+// Smallest mean number of tokens per expert for the pipelined MoE kernel.
+static constexpr int GGML_CUDA_MMQ_KQ_PIPE_J_MIN = 8;
+
+static constexpr __host__ __device__ bool ggml_cuda_mmq_kq_pipe_type(const ggml_type type) {
+    return type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_IQ4_XS;
+}
+
+// Upper limit (exclusive) of the mean tokens per expert for the pipelined kernel: above it the kernel and its wider
+// tiles are no faster than mul_mat_q (test-backend-ops sweep of 8-256 experts).
+static constexpr __host__ int ggml_cuda_mmq_kq_pipe_ncols_max(const ggml_type type) {
+    return type == GGML_TYPE_Q5_K ? 32 : 48;
+}
+
+// Bytes of one weight row per K step (one block of 256 values) and the width of its copies.
+static constexpr __host__ __device__ int ggml_cuda_mmq_kq_pipe_row_nbytes(const ggml_type type) {
+    return type == GGML_TYPE_Q4_K   ? (int) sizeof(block_q4_K)   :
+           type == GGML_TYPE_Q5_K   ? (int) sizeof(block_q5_K)   :
+           type == GGML_TYPE_IQ4_XS ? (int) sizeof(block_iq4_xs) : 0;
+}
+
+static constexpr __host__ __device__ int ggml_cuda_mmq_kq_pipe_copy_nbytes(const ggml_type type) {
+    return ggml_cuda_mmq_kq_pipe_row_nbytes(type) % 16 == 0 ? 16 : 8;
+}
+
+static constexpr __host__ __device__ int ggml_cuda_mmq_kq_pipe_stage_nbytes(const ggml_type type, const int J) {
+    return GGML_CUDA_MMQ_KQ_PIPE_I*ggml_cuda_mmq_kq_pipe_row_nbytes(type) + 2*J*(int) sizeof(block_q8_1_mmq);
+}
+
+// The regular (unpacked) weight tile, as mmq_get_nbytes_shared for the MMA layout.
+static constexpr __host__ __device__ int ggml_cuda_mmq_kq_pipe_tile_x_nbytes(const ggml_type type, const int J) {
+    return GGML_CUDA_MMQ_KQ_PIPE_I*ggml_cuda_mmq_get_sram_stride(ggml_cuda_mmq_get_config_ampere(type, J, false).sram_layout)*4;
+}
+
+// Tile slots (NST x {it, expert, col_low, col_high}), NST x J ids_dst, the unpacked weight tile, NST stages.
+static constexpr __host__ __device__ int ggml_cuda_mmq_kq_pipe_nbytes_shared(const ggml_type type, const int J) {
+    return GGML_CUDA_MMQ_KQ_PIPE_NST*(16 + 4*J) + ggml_cuda_mmq_kq_pipe_tile_x_nbytes(type, J) +
+        GGML_CUDA_MMQ_KQ_PIPE_NST*ggml_cuda_mmq_kq_pipe_stage_nbytes(type, J);
+}
+
+// sm_12x with the pipelined MoE kernel compiled for it.
+static __host__ bool ggml_cuda_mmq_kq_pipe_cc(const int cc) {
+    const int arch = ggml_cuda_highest_compiled_arch(cc);
+    return GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= GGML_CUDA_CC_BLACKWELL && cc < GGML_CUDA_CC_RUBIN &&
+        arch >= GGML_CUDA_CC_BLACKWELL && arch < GGML_CUDA_CC_RUBIN;
+}
+
+// Whether the pipelined MoE kernel runs this type and J on this device.
+static __host__ bool ggml_cuda_mmq_kq_pipe_config(const ggml_type type, const int J, const int cc, const size_t smpbo) {
+    return ggml_cuda_mmq_kq_pipe_type(type) && ggml_cuda_mmq_kq_pipe_cc(cc) && J % 8 == 0 && J <= 128 &&
+        (size_t) ggml_cuda_mmq_kq_pipe_nbytes_shared(type, J) <= smpbo;
 }
 
 template <ggml_type type, ggml_prec prec_src1>
