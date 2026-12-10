@@ -104,6 +104,10 @@ columns `k = 0..31` are split into 8 groups `g = k / 4` of 4 consecutive columns
   - **Dequantization**:
     In HVX/HMX kernels, each 4-bit index is looked up in the 16-entry non-linear table (`iq4_nl_to_fp16_lut`) to produce an FP16 value, then multiplied by the row scale `d`.
 
+- **IQ4_XS** (stored as `IQ4_NL` tiles, 576 bytes per tile):
+  - **Quants**: the 4-bit indices of the 32-element group, same layout as `IQ4_NL`.
+  - **Scales**: 32 FP16 values, storing `d * (ls - 32)` of the group for each row (rounded to FP16, so the tile is larger than `block_iq4_xs` and not bit-exact).
+
 - **MXFP4** (544 bytes per tile, `HTP_TENSOR_TILE_SIZE_MXFP4`):
   - **Quants** (bytes 0..511, 512 bytes):
     Same 4-K-grouped nibble layout as `Q4_0`, storing 4-bit OCP Microscaling FP4 (E2M1) values.

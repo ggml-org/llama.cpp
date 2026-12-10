@@ -91,7 +91,7 @@ static inline bool htp_is_hmx_w8a8_weight_type(int wtype) {
            wtype == HTP_TYPE_IQ2_XXS || wtype == HTP_TYPE_Q4_1  ||
            wtype == HTP_TYPE_Q4_K    || wtype == HTP_TYPE_Q5_1  ||
            wtype == HTP_TYPE_Q5_K    || wtype == HTP_TYPE_Q2_K  ||
-           wtype == HTP_TYPE_F8_E4M3;
+           wtype == HTP_TYPE_F8_E4M3 || wtype == HTP_TYPE_IQ4_XS;
 }
 
 static inline uint32_t htp_hmx_w8a8_min_k(int wtype) {
