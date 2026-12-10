@@ -1,5 +1,6 @@
 #include "ggml-cuda/common.cuh"
 #include "ggml.h"
+#include "softmax.cuh"
 #include "topk-moe.cuh"
 
 #include <cmath>
@@ -49,7 +50,15 @@ __device__ void softmax_warp_inplace(float (&vals)[experts_per_thread], const in
         }
     }
 
-    sum = warp_reduce_sum<warp_size>(sum);
+    if (use_limit && limit <= CUDA_SOFT_MAX_SHORT_NCOLS) {
+        // Match the accumulation order of the short softmax kernel.
+        sum = 0.0f;
+        for (int i = 0; i < limit; ++i) {
+            sum += ggml_cuda_shfl(vals[0], i);
+        }
+    } else {
+        sum = warp_reduce_sum<warp_size>(sum);
+    }
 
     const float inv_sum = 1.0f / sum;
 

@@ -746,10 +746,23 @@ static bool ggml_cuda_topk_moe_fusion(const struct ggml_cgraph * cgraph, int nod
             return false;
         }
         ggml_tensor * probs_reshaped = nodes[node_idx - 2];
+        const ggml_tensor * logits = nodes[node_idx - 1]->src[0];
+        if (probs_reshaped->op != GGML_OP_RESHAPE || probs_reshaped->src[0] != logits ||
+            probs_reshaped->ne[0] != 1 || probs_reshaped->ne[1] != logits->ne[0] ||
+            probs_reshaped->ne[2] != logits->ne[1] || probs_reshaped->ne[3] != 1 ||
+            ggml_get_op_params_i32(nodes[node_idx - 1], 0) != GGML_SORT_ORDER_DESC) {
+            return false;
+        }
 
-        // VIEW->ARGSORT
-        if (node_idx >= n_nodes || nodes[node_idx]->op != GGML_OP_VIEW ||
-            nodes[node_idx]->src[0] != nodes[node_idx - 1]) {
+        // The kernel writes the leading top-k indices with the full argsort row stride.
+        if (node_idx >= n_nodes) {
+            return false;
+        }
+        const ggml_tensor * argsort = nodes[node_idx - 1];
+        const ggml_tensor * ids = nodes[node_idx];
+        if (ids->op != GGML_OP_VIEW || ids->src[0] != argsort || ids->view_offs != 0 ||
+            ids->ne[0] <= 0 || ids->ne[0] > logits->ne[0] || ids->ne[1] != logits->ne[1] || ids->ne[2] != 1 || ids->ne[3] != 1 ||
+            ids->nb[0] != sizeof(int32_t) || ids->nb[1] != argsort->nb[1]) {
             return false;
         }
         node_idx++;
@@ -768,6 +781,13 @@ static bool ggml_cuda_topk_moe_fusion(const struct ggml_cgraph * cgraph, int nod
                 return false;
             }
             node_idx++;
+        }
+
+        const ggml_tensor * selected = nodes[node_idx - 3];
+        const ggml_tensor * weights = nodes[node_idx - 1];
+        if (selected->ne[0] != ids->ne[0] || selected->ne[1] != logits->ne[1] || selected->ne[2] != 1 || selected->ne[3] != 1 ||
+            weights->ne[0] != 1 || weights->ne[1] != ids->ne[0] || weights->ne[2] != logits->ne[1] || weights->ne[3] != 1) {
+            return false;
         }
     }
 
