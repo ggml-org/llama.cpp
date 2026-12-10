@@ -665,6 +665,7 @@ struct common_params {
     bool    cache_prompt        = true;  // whether to enable prompt caching
     bool    cache_idle_slots    = true;  // save and clear idle slots upon starting a new task
     int32_t n_ctx_checkpoints   = 32;    // max number of context checkpoints per slot
+    int32_t ctx_checkpoints_pinned_mib = 1024; // max page-locked host memory for context checkpoints, 0 = none
     int32_t kv_unified_per_slot = 0;     // max context per parallel slot; 0 = unset
     int32_t checkpoint_min_step = 8192;  // minimum spacing between context checkpoints
     int32_t cache_ram_mib       = 8192;  // -1 = no limit, 0 - disable, 1 = 1 MiB, etc.
@@ -1360,6 +1361,30 @@ struct common_no_init_allocator : std::allocator<T> {
 // sequence state data, filled by llama_state_seq_get_data_ext()
 using common_state_data = std::vector<uint8_t, common_no_init_allocator<uint8_t>>;
 
+// host memory for context checkpoints
+// with a GPU host buffer type, freed blocks are reused and new blocks are page-locked up to a limit
+void   common_ckpt_host_set_pinned_limit(size_t size); // in bytes, 0 = no page-locked blocks
+void * common_ckpt_alloc(size_t size);
+void   common_ckpt_free (void * ptr, size_t size);
+
+template <typename T>
+struct common_ckpt_allocator : common_no_init_allocator<T> {
+    template <typename U> struct rebind { using other = common_ckpt_allocator<U>; };
+
+    common_ckpt_allocator() = default;
+    template <typename U> common_ckpt_allocator(const common_ckpt_allocator<U> &) {}
+
+    T * allocate(size_t n) {
+        return (T *) common_ckpt_alloc(n * sizeof(T));
+    }
+
+    void deallocate(T * p, size_t n) {
+        common_ckpt_free(p, n * sizeof(T));
+    }
+};
+
+using common_ckpt_data = std::vector<uint8_t, common_ckpt_allocator<uint8_t>>;
+
 struct common_prompt_checkpoint {
     int64_t n_tokens;
 
@@ -1369,8 +1394,8 @@ struct common_prompt_checkpoint {
     llama_pos pos_min;
     llama_pos pos_max;
 
-    common_state_data data_tgt;
-    common_state_data data_dft;
+    common_ckpt_data data_tgt;
+    common_ckpt_data data_dft;
 
     // (optional) speculative-decoding implementation state stashed with the checkpoint
     // (e.g. eagle3's deferred-boundary g_embd row)

@@ -1,4 +1,5 @@
 #include "ggml.h"
+#include "ggml-backend.h"
 #include "ggml-cpp.h"
 #include "gguf.h"
 
@@ -26,11 +27,13 @@
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <mutex>
 #include <random>
 #include <regex>
 #include <sstream>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -2424,6 +2427,172 @@ bool common_prompt_batch_decode(
     }
 
     return true;
+}
+
+//
+// context checkpoint host memory
+//
+
+namespace {
+
+struct common_ckpt_host {
+    // smaller blocks are not worth tracking
+    static constexpr size_t min_size = 1024 * 1024;
+
+    // freed pageable blocks kept per size, enough for the checkpoints of a few prompts
+    static constexpr size_t max_free_pageable = 8;
+
+    std::mutex mtx;
+
+    bool   init         = false;
+    size_t pinned_limit = 1024ull * 1024 * 1024;
+    size_t pinned_held  = 0;
+
+    ggml_backend_buffer_type_t buft = nullptr;
+
+    std::unordered_map<void *, ggml_backend_buffer_t> pinned;
+    std::unordered_map<void *, size_t>                pageable;
+
+    std::unordered_map<size_t, std::vector<void *>> free_pinned;
+    std::unordered_map<size_t, std::vector<void *>> free_pageable;
+
+    // the pool is used only with a GPU that has a host buffer type, the plain allocation is kept otherwise
+    bool enabled() {
+        if (!init) {
+            init = true;
+            for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+                ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+                if (ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU) {
+                    continue;
+                }
+                ggml_backend_dev_props props;
+                ggml_backend_dev_get_props(dev, &props);
+                if (props.caps.host_buffer) {
+                    buft = ggml_backend_dev_host_buffer_type(dev);
+                }
+                break;
+            }
+        }
+        return buft != nullptr;
+    }
+
+    void * pop(std::unordered_map<size_t, std::vector<void *>> & free_blocks, size_t size) {
+        auto it = free_blocks.find(size);
+        if (it == free_blocks.end() || it->second.empty()) {
+            return nullptr;
+        }
+        void * ptr = it->second.back();
+        it->second.pop_back();
+        return ptr;
+    }
+
+    void * get(size_t size) {
+        if (void * ptr = pop(free_pinned, size)) {
+            return ptr;
+        }
+        // free page-locked blocks of other sizes make room for this one
+        for (auto & [other, blocks] : free_pinned) {
+            while (pinned_held + size > pinned_limit && !blocks.empty()) {
+                release_pinned(blocks, other);
+            }
+        }
+        if (pinned_held + size <= pinned_limit) {
+            ggml_backend_buffer_t buf = ggml_backend_buft_alloc_buffer(buft, size);
+            if (buf != nullptr) {
+                void * ptr = ggml_backend_buffer_get_base(buf);
+                pinned[ptr] = buf;
+                pinned_held += size;
+                return ptr;
+            }
+        }
+        if (void * ptr = pop(free_pageable, size)) {
+            return ptr;
+        }
+        void * ptr = common_no_init_allocator<uint8_t>().allocate(size);
+        pageable[ptr] = size;
+        return ptr;
+    }
+
+    // returns false if the block does not come from the pool
+    bool put(void * ptr, size_t size) {
+        if (pinned.count(ptr)) {
+            auto & blocks = free_pinned[size];
+            blocks.push_back(ptr);
+            if (pinned_held > pinned_limit) {
+                release_pinned(blocks, size);
+            }
+            return true;
+        }
+        auto it = pageable.find(ptr);
+        if (it == pageable.end()) {
+            return false;
+        }
+        auto & blocks = free_pageable[size];
+        if (blocks.size() < max_free_pageable) {
+            blocks.push_back(ptr);
+        } else {
+            pageable.erase(it);
+            common_no_init_allocator<uint8_t>().deallocate((uint8_t *) ptr, size);
+        }
+        return true;
+    }
+
+    void release_pinned(std::vector<void *> & blocks, size_t size) {
+        auto it = pinned.find(blocks.back());
+        ggml_backend_buffer_free(it->second);
+        pinned.erase(it);
+        pinned_held -= size;
+        blocks.pop_back();
+    }
+
+    // drops the free page-locked blocks that are over the limit
+    void trim() {
+        for (auto & [size, blocks] : free_pinned) {
+            while (pinned_held > pinned_limit && !blocks.empty()) {
+                release_pinned(blocks, size);
+            }
+        }
+    }
+};
+
+// never destroyed: the backends that own the page-locked buffers may be unloaded before static destructors run
+common_ckpt_host & ckpt_host() {
+    static auto * host = new common_ckpt_host();
+    return *host;
+}
+
+} // namespace
+
+void common_ckpt_host_set_pinned_limit(size_t size) {
+    auto & host = ckpt_host();
+    std::lock_guard<std::mutex> lock(host.mtx);
+    host.pinned_limit = size;
+    host.trim();
+}
+
+void * common_ckpt_alloc(size_t size) {
+    if (size >= common_ckpt_host::min_size) {
+        auto & host = ckpt_host();
+        std::lock_guard<std::mutex> lock(host.mtx);
+        if (host.enabled()) {
+            return host.get(size);
+        }
+    }
+    return common_no_init_allocator<uint8_t>().allocate(size);
+}
+
+void common_ckpt_free(void * ptr, size_t size) {
+    if (ptr == nullptr) {
+        return;
+    }
+    if (size >= common_ckpt_host::min_size) {
+        auto & host = ckpt_host();
+        std::lock_guard<std::mutex> lock(host.mtx);
+        if (host.put(ptr, size)) {
+            return;
+        }
+    }
+    common_no_init_allocator<uint8_t>().deallocate((uint8_t *) ptr, size);
 }
 
 size_t common_prompt_checkpoint::size() const {
