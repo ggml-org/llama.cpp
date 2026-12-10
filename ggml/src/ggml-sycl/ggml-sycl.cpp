@@ -5735,15 +5735,14 @@ static bool ggml_sycl_mul_mat_id_mmvq_eligible(
     const int64_t ne12 = src1->ne[2];
 
     if (ne12 < 1 || ne12 > MMVQ_MAX_BATCH_SIZE) return false;
-    if (src0->ne[3] != 1 || src1->ne[3] != 1 || dst->ne[3] != 1) return false;
     if (src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) return false;
     if (ne10 != src0->ne[0] || ne10 % QK8_1 != 0) return false;
-    if (!ggml_is_contiguous(src0) || !ggml_is_contiguous(src1)) return false;
-    if (dst->nb[0] != sizeof(float) || dst->nb[1] % sizeof(float) != 0 || dst->nb[2] % sizeof(float) != 0) return false;
+    // experts may be strided (nb[2] > ne[1]*nb[1]); the kernels need packed rows within an expert
+    if (src0->nb[0] != ggml_type_size(src0->type) || src0->nb[1] != ggml_row_size(src0->type, src0->ne[0])) return false;
+    if (!ggml_is_contiguous(src1)) return false;
 
     const int64_t n_ids_per_group = ids->ne[0];
     if (ids->type != GGML_TYPE_I32 || ids->nb[0] != sizeof(int32_t) || ids->nb[1] % sizeof(int32_t) != 0) return false;
-    if (ids->ne[1] != ne12 || ids->ne[2] != 1 || ids->ne[3] != 1) return false;
     if (ne11 != 1 && ne11 != n_ids_per_group) return false;
 
     return true;
@@ -5760,7 +5759,8 @@ static bool ggml_sycl_mul_mat_id_should_use_mmvq(const ggml_tensor * dst) {
                        ggml_sycl_mul_mat_vec_q_id_supports_type(src0->type);
 }
 
-// Fused MoE decode / speculative verify (ne12 <= MMVQ_MAX_BATCH_SIZE) fast path. Returns false to fall back to the per-expert loop below.
+// Fused MoE decode / speculative verify (ne12 <= MMVQ_MAX_BATCH_SIZE) fast path. Returns false to fall back to
+// the device-scheduled grouped GEMM (when eligible) or the per-expert loop below.
 static bool ggml_sycl_mul_mat_id_mmvq_fused(
     ggml_backend_sycl_context & ctx, const ggml_tensor * src0,
     const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst)
