@@ -220,10 +220,10 @@ static bool is_pow2(uint32_t x) { return x > 1 && (x & (x-1)) == 0; }
         try {                                                       \
             err_ = (err);                                           \
         } catch (vk::DeviceLostError &) {                           \
-            ggml_vk_print_device_lost_info(dev);                    \
-            GGML_LOG_ERROR("ggml_vulkan: %s at %s:%d\n",            \
-                #err, __FILE__, __LINE__);                          \
-            (dev)->device_lost = true;                              \
+            if (ggml_vk_set_device_lost(dev)) {                     \
+                GGML_LOG_ERROR("ggml_vulkan: %s at %s:%d\n",        \
+                    #err, __FILE__, __LINE__);                      \
+            }                                                       \
             break;                                                  \
         }                                                           \
         if (err_ != vk::Result::eSuccess) {                         \
