@@ -1,0 +1,115 @@
+#version 450
+
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+
+#include "mul_mat_vec_base.glsl"
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+FLOAT_TYPE temp[NUM_COLS][NUM_ROWS];
+
+// Threads per superblock. With many columns one invocation keeps the whole B row
+// slice live, which costs registers and instructions; spreading the block over 8
+// invocations cuts both (~28% fewer registers and ~7% fewer instructions at n=8).
+// It does not remove the accumulator spills, which scale with NUM_COLS*NUM_ROWS.
+// With few columns the extra invocations only cost cycles, so keep TPB=4 there.
+// Same trade-off as mul_mat_vec_iq3_s.comp.
+const uint TPB = NUM_COLS <= 4 ? 4 : 8;
+
+FLOAT_TYPE iq4nl(uint q) {
+    return FLOAT_TYPE(kvalues_iq4nl[q]);
+}
+
+// Block layout: d (fp16) followed by qs[16]. Byte j carries element j in its low
+// nibble and element j+16 in its high nibble. The block is 18 bytes, so qs is only
+// 2-byte aligned -- hence the packed16 view, never a 32-bit load.
+void calc_superblock(const uint a_offset, const uint b_offset, const uint itid, const uint i,
+                     const uint num_blocks_per_row, const uint first_row, const uint num_rows) {
+    const uint y_idx = i * QUANT_K;
+
+    // TPB=4: invocation itid owns bytes qs[4*itid .. 4*itid+3], i.e. 8 elements
+    // (low nibbles = 4*itid..+3, high nibbles = 16+4*itid..+3).
+    // TPB=8: invocations 0-3 and 4-7 share those bytes and each decodes only the
+    // low (h=0) or high (h=1) nibbles, so 4 elements and one vec4 of B.
+    const uint h  = TPB == 8 ? itid / 4 : 0;
+    const uint t4 = TPB == 8 ? itid % 4 : itid;
+    const uint sh = 4 * h;
+    const uint b_of = (TPB == 8 ? 4 * h : 0) + t4;
+    const uint w_idx = 2 * t4; // qs[4*t4 .. 4*t4+1]
+
+    uint ibi = a_offset + first_row * num_blocks_per_row + i;
+    [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+        const float d = float(data_a[ibi].d);
+        const uint w0 = uint(data_a_packed16[ibi].qs[w_idx]);
+        const uint w1 = uint(data_a_packed16[ibi].qs[w_idx + 1]);
+
+        FLOAT_TYPE sum[NUM_COLS];
+        [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+            sum[j] = FLOAT_TYPE(0);
+        }
+
+        [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+            const uint b4 = (j*p.batch_stride_b + b_offset + y_idx) / 4 + b_of;
+            const vec4 q = vec4(iq4nl((w0 >> sh) & 0xF),
+                                iq4nl((w0 >> (sh + 8)) & 0xF),
+                                iq4nl((w1 >> sh) & 0xF),
+                                iq4nl((w1 >> (sh + 8)) & 0xF));
+            sum[j] += dot(vec4(data_b_v4[b4]), q);
+
+            if (TPB == 4) {
+                // Same invocation also owns the high nibbles, 16 elements further on.
+                const vec4 qh = vec4(iq4nl((w0 >> (sh + 4)) & 0xF),
+                                     iq4nl((w0 >> (sh + 12)) & 0xF),
+                                     iq4nl((w1 >> (sh + 4)) & 0xF),
+                                     iq4nl((w1 >> (sh + 12)) & 0xF));
+                sum[j] += dot(vec4(data_b_v4[b4 + 4]), qh);
+            }
+        }
+
+        // One scaled fma per block and row, as in mul_mat_vec_iq4_xs.comp.
+        [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+            temp[j][n] = fma(FLOAT_TYPE(d), sum[j], temp[j][n]);
+        }
+
+        ibi += num_blocks_per_row;
+    }
+}
+
+void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
+    uint a_offset, b_offset, d_offset;
+
+    get_offsets(a_offset, b_offset, d_offset);
+
+    const uint num_blocks_per_row = p.ncols / QUANT_K;
+    const uint blocks_per_wg = BLOCK_SIZE / TPB;
+    const uint tid = gl_LocalInvocationID.x;
+    const uint itid = tid % TPB;
+    const uint ix = tid / TPB;
+
+    [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+        [[unroll]] for (uint i = 0; i < NUM_ROWS; ++i) {
+            temp[j][i] = FLOAT_TYPE(0);
+        }
+    }
+
+    for (uint i = ix; i < num_blocks_per_row; i += blocks_per_wg)
+        calc_superblock(a_offset, b_offset, itid, i, num_blocks_per_row, first_row, num_rows);
+
+    reduce_result(temp, d_offset, first_row, num_rows, tid);
+}
+
+void main() {
+    const uint first_row = NUM_ROWS * (gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.z);
+
+    init_iq_shmem(gl_WorkGroupSize);
+
+    // do NUM_ROWS at a time, unless there aren't enough remaining rows
+    if (first_row + NUM_ROWS <= p.stride_d) {
+        compute_outputs(first_row, NUM_ROWS);
+    } else {
+        if (first_row >= p.stride_d) {
+            return;
+        }
+        compute_outputs(first_row, p.stride_d - first_row);
+    }
+}
