@@ -266,3 +266,37 @@ q8_0/iq4) by 1.3-3x; strata is faster only on its hand-tuned act quantizers
 and a few niche types (iq1_s/iq2_xxs/nvfp4). The Strata *engine* itself is
 CUDA/HIP-only (no CPU inference path), so there is nothing to switch to.
 llama.cpp stays the runtime on Elbrus.
+
+### iq2_xxs dot: 128-bit AVX branch beats AVX2 on V64 (+13-21% kernel)
+
+Disasm of the production `ggml_vec_dot_iq2_xxs_q8_K` (built `-march=elbrus-v6`
+with lcc) showed the hot loop paying for 256-bit vector assembly:
+`qppackdl`/`qpswitchd` plus `stqp`/`ldqp` stack round-trips around the
+`_mm256_set_epi64x` grid gathers. A/B harness (kern9: the same upstream
+`arch/x86/quants.c` compiled twice, once with `-U__AVX2__` to force the
+128-bit branch, linked into one binary against identical tables) on 256 MB
+of weights:
+
+| kernel   | AVX2 branch | AVX(128) branch | delta |
+|----------|-------------|-----------------|-------|
+| iq2_xxs  | 5.11 GB/s   | 6.20 GB/s       | +21%  |
+| iq2_xs   | 7.86        | 7.67            | -2%   |
+| iq2_s    | 7.93        | 7.79            | -2%   |
+| iq3_xxs  | 8.62        | 8.34            | -3%   |
+
+Only iq2_xxs benefits (its AVX2 body is the one with the 4-way
+`set_epi64x` + `memcpy(aux32)` unpacking). One-line guard in the e2k patch:
+`#if defined(__AVX2__) && !defined(__e2k__)` around the iq2_xxs AVX2 branch
+only. Rebuilt prod lib, verified via kern8: iq2_xxs 0.66 -> 0.76 GB/s
+single-thread (+15%), 5.09 -> 5.78 at 8 threads (+13.5%); other kernels
+bit-identical (untouched).
+
+Model-level effect is within noise (tg64 t8 4.66/4.63/4.64, pp512 14.12 vs
+14.35 baseline): at t8 decode is DRAM-bandwidth-bound (~770 MB/token x 4.6
+tok/s is ~3.5 GB/s delivered, near what the E16C controller supplies for
+this mix), so faster kernels don't show at 8 threads. They do help the
+single-thread and low-threads regime (t1 iq2_xxs +15%) and are free to
+keep. Recorded here because the *absence* of a model-level win is itself
+the finding: further kernel work on V64 cannot move t8 decode; only
+bytes-per-token reductions (smaller quants, fewer experts touched) or
+better page-cache residency can.
