@@ -2097,7 +2097,11 @@ By default, the router looks for models in the cache. Use `--no-models-cache-sca
 llama-server --models-preset ./presets.ini --no-models-cache-scan
 ```
 
-This does not change the cache location, Hugging Face model resolution, downloads or the model directory and preset sources. Active and incomplete router downloads remain visible so they can be monitored or resumed; completed downloads remain in the cache but are not automatically registered as inference models. To manage completed cache-only models through the router's model list and whole-model deletion API, re-enable cache scanning. The router reports the effective setting as `models_cache_scan` in `GET /props`. When cache scanning is disabled, presets must explicitly specify their model source rather than relying on merging with an automatically discovered cache entry of the same name.
+This does not change the cache location, Hugging Face model resolution, downloads, or the other model sources. Unlike `dedup-cache-models`, disabling the scan prevents automatic registration rather than hiding duplicate entries from the model list. Presets must explicitly specify their model source instead of relying on an automatically discovered cache entry of the same name.
+
+Active and incomplete downloads remain visible. Completed downloads remain in the cache but are not automatically registered. Re-enable scanning to manage completed cache-only models through the router's model list and whole-model deletion API.
+
+The effective setting is reported as `models_cache_scan` in `GET /props`.
 
 You can add Hugging Face models to the cache with:
 
@@ -2105,7 +2109,7 @@ You can add Hugging Face models to the cache with:
 llama-server -hf <user>/<model>:<tag>
 ```
 
-*The server must be restarted after adding a new model.*
+With cache scanning enabled, restart the server or reload the model list with `GET /models?reload=1` to discover new cached models.
 
 Alternatively, you can point the router to a local directory containing your GGUF files using `--models-dir`. Example command:
 

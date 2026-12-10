@@ -534,13 +534,25 @@ def test_router_models_cache_scan(tmp_path, monkeypatch, scan, env, expected):
         entries = {item["id"]: item for item in res.body["data"]}
         assert (cache_id in entries) is expected
         assert entries["explicit"]["source"] == "preset"
-        assert any(item["source"] == "models_dir" for item in entries.values())
+        assert entries["local"]["source"] == "models_dir"
+        args = entries["explicit"]["status"]["args"]
+        assert "--models-cache-scan" not in args
+        assert "--no-models-cache-scan" not in args
+        if expected:
+            assert entries[cache_id]["source"] == "cache"
+        else:
+            # Unfinished downloads may be listed, but no cache-only inference model is registered.
+            assert all(item["status"]["value"] == "incomplete"
+                       for item in entries.values() if item["source"] == "cache")
 
     if not expected:
         res = server.make_request("POST", "/tokenize", data={"model": cache_id, "content": "hello"})
-        assert res.status_code != 200
+        assert res.status_code == 400
+        assert "not found" in res.body["error"]["message"]
         res = server.make_request("POST", "/tokenize", data={"model": "explicit", "content": "hello"})
         assert res.status_code == 200
+        assert _get_model_status("explicit") == "loaded"
+        assert cache_id not in _get_model_ids(is_reload=True)
 
 
 def test_router_cache_scan_disabled_incomplete_download(tmp_path):
