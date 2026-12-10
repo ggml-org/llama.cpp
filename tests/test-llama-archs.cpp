@@ -379,6 +379,8 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe) {
         n_head  = 4;
         n_ff    = 24;
         n_layer = 3;
+    } else if (arch == LLM_ARCH_OURO) {
+        n_layer = 2; // physical layers; LLM_KV_NUM_LOOPS below makes the stack repeat three times
     }
 
     uint32_t n_head_kv = n_head;
@@ -413,6 +415,12 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe) {
     ms.add_kv(LLM_KV_EMBEDDING_LENGTH,          n_embd);
     ms.add_kv(LLM_KV_FEATURES_LENGTH,           n_embd);
     ms.add_kv(LLM_KV_BLOCK_COUNT,               n_layer);
+    if (arch == LLM_ARCH_OURO) {
+        // the fixture has to be a real looped model, otherwise the loader never expands n_layer_all and
+        // the ouro path is only tested as a plain transformer. Two physical layers run three times is
+        // the smallest shape with n_layer_shared > 0.
+        ms.add_kv(LLM_KV_NUM_LOOPS,             uint32_t(3));
+    }
     ms.add_kv(LLM_KV_LEADING_DENSE_BLOCK_COUNT, uint32_t(1));
 
     if (arch == LLM_ARCH_K2_HORIZON) {

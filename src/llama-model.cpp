@@ -1771,7 +1771,9 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     // assign the repeating layers to the devices according to the splits
     pimpl->dev_layer.resize(n_layer_all);
     for (int il = 0; il < n_layer_all; ++il) {
-        pimpl->dev_layer[il] = get_layer_buft_list(il);
+        // loops reuse the weights of the layer they repeat, so every loop of a layer goes to the
+        // device that holds those weights
+        pimpl->dev_layer[il] = get_layer_buft_list(il % n_layer_dev);
     }
 
     static const bool input_layer_on_dev = [] {
@@ -2650,6 +2652,9 @@ void llama_model::print_info() const {
         LLAMA_LOG_INFO("%s: n_embd_out            = %u\n",     __func__, hparams.n_embd_out());
         LLAMA_LOG_INFO("%s: n_layer               = %u\n",     __func__, hparams.n_layer());
         LLAMA_LOG_INFO("%s: n_layer_all           = %u\n",     __func__, hparams.n_layer_all);
+        if (hparams.n_layer_shared > 0) {
+            LLAMA_LOG_INFO("%s: n_layer_shared        = %u\n", __func__, hparams.n_layer_shared);
+        }
         LLAMA_LOG_INFO("%s: n_head                = %s\n",     __func__, print_f([&](uint32_t il) { return hparams.n_head(il);    }, hparams.n_layer_all).c_str());
         LLAMA_LOG_INFO("%s: n_head_kv             = %s\n",     __func__, print_f([&](uint32_t il) { return hparams.n_head_kv(il); }, hparams.n_layer_all).c_str());
         LLAMA_LOG_INFO("%s: n_rot                 = %u\n",     __func__, hparams.n_rot_full);

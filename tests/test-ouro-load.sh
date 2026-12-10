@@ -72,7 +72,22 @@ for model in "${MODELS[@]}"; do
         tail -3 "$LOG"
         fail=1
     else
-        echo "PASS: $(basename "$model") loaded and generated"
+        # n_layer counts the physical layers, n_layer_all the (loop, layer) slots: for ouro the second
+        # must be larger, otherwise the pack is not looped and this row tested a plain transformer
+        # n_layer and n_layer() both report the expanded slot count, so the loop is only visible through
+        # n_layer_shared: it is the physical layer count, and it is printed only when the arch expanded
+        n_all=$(sed -n 's/.*: n_layer_all *= *\([0-9][0-9]*\).*/\1/p' "$LOG" | head -1)
+        n_shared=$(sed -n 's/.*: n_layer_shared *= *\([0-9][0-9]*\).*/\1/p' "$LOG" | head -1)
+        if [ -z "${n_all:-}" ] || [ -z "${n_shared:-}" ]; then
+            echo "FAIL: $model printed no n_layer_shared - the looped path never ran (need -v)"
+            grep -E "n_layer" "$LOG" | head -3
+            fail=1
+        elif [ "$n_all" -le "$n_shared" ]; then
+            echo "FAIL: $model has n_layer_all=$n_all for n_layer_shared=$n_shared - no loop"
+            fail=1
+        else
+            echo "PASS: $(basename "$model") loaded and generated ($n_shared physical layers over $n_all slots)"
+        fi
     fi
     rm -f "$LOG"
 done
