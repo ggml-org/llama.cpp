@@ -1485,8 +1485,9 @@ void ggml_sycl_cpy(ggml_backend_sycl_context & ctx, const ggml_tensor * src0, co
     } else if (src0->type == src1->type && ggml_blck_size(src0->type) == 1 &&
                (ggml_type_size(src0->type) == 4 || ggml_type_size(src0->type) == 2) && ggml_is_contiguous(src1) &&
                nb01 == ggml_type_size(src0->type) && nb00 == (size_t) ne01 * nb01 && nb02 == (size_t) ne00 * nb00 &&
-               (ne03 == 1 || nb03 == (size_t) ne02 * nb02) && ne00 >= 8 && ne01 >= 8) {
-        // transposed matrices, e.g. ggml_cont(ggml_transpose(x)); below 8 rows or columns a tile is mostly empty and the generic kernel is faster
+               (ne03 == 1 || nb03 == (size_t) ne02 * nb02) && ne00 >= 8 && ne01 >= 8 && ne00 * ne01 >= 256 &&
+               ne02 * ne03 * ((ne00 + 31) / 32) * ((ne01 + 31) / 32) * 256 <= INT32_MAX) {
+        // transposed matrices, e.g. ggml_cont(ggml_transpose(x)); small matrices fill too little of a tile, and the nd_range must fit in int
         if (nb01 == 4) {
             ggml_cpy_transpose_sycl<uint32_t>(src0_ddc, src1_ddc, ne00, ne01, ne02 * ne03, main_stream);
         } else {
