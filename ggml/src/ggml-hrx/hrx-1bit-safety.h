@@ -144,6 +144,33 @@ void pool_release(size_t size);
 // What is left of the budget: what the ggml planner is told it may use.
 size_t pool_remaining(size_t budget);
 
+// engine #4088: a forecast of what a program is about to ask the pool to hold at once, in bytes.
+//
+// The per-allocation guard is too late to be useful: a 101 GiB model on a 90 GiB budget materializes weights one at a
+// time and the refusal lands on weight 51 of 140, 8.5 s into a load, with a message about that one weight. The sum is
+// knowable before the first copy -- every weight the program will materialize is in its binding set, and
+// resident_request_bytes() is the same arithmetic acquire() charges -- so the plan is judged once, up front.
+//
+// Only two figures, not four, because the ledger has one: the KV cache, the activations, the cached programs' staging and
+// their transient arenas are all charged allocations on the same pool, so they arrive in `charged`. `weights` is the one
+// term that is still in the future, and `staging` is what this program has already taken of its own.
+struct pool_plan_t {
+    size_t weights = 0;  // materialized host weights this program is about to copy
+    size_t charged = 0;  // everything already on the pool ledger (KV, activations, cached-program staging and arenas)
+    size_t staging = 0;  // this program's retained staging and constants, as far as it has allocated them
+};
+
+// weights + charged + staging, saturating rather than wrapping.
+size_t pool_plan_total(const pool_plan_t & plan);
+
+// True when the plan fits |budget|. A zero budget means the device size is unknown, which keeps the unfettered
+// behaviour pool_reserve() has, and a zero total is nothing to judge.
+bool pool_plan_fits(const pool_plan_t & plan, size_t budget);
+
+// The refusal line: both figures, the shortfall, and which term made it impossible. Names the remedy that fits the term --
+// a weight set larger than the budget cannot be fixed by shrinking the batch.
+std::string pool_plan_refusal_note(const pool_plan_t & plan, size_t budget);
+
 // True once a device fault has made the device unusable; logs the reason on the first refusal only.
 bool device_poisoned(const char * what);
 

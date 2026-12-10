@@ -622,6 +622,29 @@ static size_t resident_request_bytes(const CommandProgramBinding & binding, cons
 
 // engine #669/#900: record what this program needs resident, before it asks for any of it. One entry per distinct
 // weight, so the total is the model's host-weight set rather than the same weight counted once per program.
+// engine #4088: the bytes this program is about to materialize, deduped the way the working set is (one entry per
+// distinct weight, largest materialized length). The same weight can be bound by several commands of one program in
+// different layouts, and summing those would refuse a plan that then charges less.
+static size_t planned_host_weight_bytes(const CommandProgramBindings &                        bindings,
+                                        const std::unordered_map<int32_t, GraphValueAccess> & access_by_value) {
+    std::unordered_map<uint64_t, size_t> per_weight;
+    for (const CommandProgramBinding & binding : bindings.bindings()) {
+        const auto   found  = access_by_value.find(binding.value.value);
+        const auto * access = found != access_by_value.end() ? &found->second : nullptr;
+        const size_t bytes  = resident_request_bytes(binding, access);
+        if (bytes == 0) {
+            continue;
+        }
+        size_t & kept = per_weight[binding.identity];
+        kept          = std::max(kept, bytes);
+    }
+    size_t total = 0;
+    for (const auto & entry : per_weight) {
+        total += entry.second;
+    }
+    return total;
+}
+
 static size_t observe_host_weight_working_set(const CommandProgramBindings &                        bindings,
                                               const std::unordered_map<int32_t, GraphValueAccess> & access_by_value) {
     size_t total = 0;
@@ -774,6 +797,22 @@ static CommandProgramBindings materialize_host_bindings(const CommandProgramExec
                            "(engine #900).\n",
                            working_set / (1024.0 * 1024.0), program_bytes / (1024.0 * 1024.0),
                            residency_limit / (1024 * 1024));
+        }
+    }
+    // engine #4088: judge the program's weight set against the pool BEFORE the first copy. The per-allocation guard
+    // refuses weight 51 of 140, 8.5 s into a load, with a line about that one weight -- and on a 101 GiB model against a
+    // 90 GiB budget every one of those 140 refusals is the same fact: the set does not fit, so no retry can succeed. The
+    // figures are the ones the charge will use (resident_request_bytes), plus what the ledger already holds.
+    if (context.pool_budget != 0) {
+        ggml::hrx::onebit::pool_plan_t plan;
+        plan.weights = planned_host_weight_bytes(bindings, access_by_value);
+        plan.charged = ggml::hrx::onebit::pool_allocated();
+        plan.staging = prepared.retained_bytes();
+        if (plan.weights != 0 && !ggml::hrx::onebit::pool_plan_fits(plan, context.pool_budget)) {
+            // A failed program is visible to the caller; the alternative is materializing most of the set first and
+            // leaving the arena half-filled for whatever runs next.
+            status.log("%s", ggml::hrx::onebit::pool_plan_refusal_note(plan, context.pool_budget).c_str());
+            return CommandProgramBindings::from_bindings({}, status);
         }
     }
     for (const CommandProgramBinding & binding : bindings.bindings()) {

@@ -524,6 +524,13 @@ if (TARGET ggml-hrx)
     target_link_libraries(test-hrx-gtt-reserve PRIVATE ggml)
     add_test(NAME test-hrx-gtt-reserve COMMAND test-hrx-gtt-reserve)
 
+    # engine#4088: judge a program's whole weight set against the pool before the first copy, instead of refusing the
+    # 51st of 140 weights 8.5 s into a load. The arithmetic of one decision: no device, no runtime, no model.
+    add_executable(test-hrx-pool-plan test-hrx-pool-plan.cpp ../ggml/src/ggml-hrx/hrx-1bit-safety.cpp)
+    target_include_directories(test-hrx-pool-plan PRIVATE ../ggml/include ../ggml/src)
+    target_link_libraries(test-hrx-pool-plan PRIVATE ggml)
+    add_test(NAME test-hrx-pool-plan COMMAND test-hrx-pool-plan)
+
     # engine#3382: the dynamic workload specialization the generic ops select, and the one-program-per-class key.
     # Plans and compiles only, no device: one compile of scale_f32 and two of concat_dim0_f32.
     add_executable(test-hrx-dynamic-workload test-hrx-dynamic-workload.cpp)

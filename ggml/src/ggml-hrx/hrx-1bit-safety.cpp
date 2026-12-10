@@ -377,6 +377,48 @@ size_t pool_remaining(size_t budget) {
     return used >= budget ? 0 : budget - used;
 }
 
+size_t pool_plan_total(const pool_plan_t & plan) {
+    // Saturate: this figure is a refusal decision, so an absurd plan must read as "cannot fit", never wrap to a small
+    // number that fits. The inputs are sums of driver-reported sizes.
+    size_t total = plan.weights;
+    for (const size_t term : { plan.charged, plan.staging }) {
+        total = term > SIZE_MAX - total ? SIZE_MAX : total + term;
+    }
+    return total;
+}
+
+bool pool_plan_fits(const pool_plan_t & plan, size_t budget) {
+    if (budget == 0) {
+        return true;  // unknown device size: the unfettered behaviour pool_reserve() keeps
+    }
+    return pool_plan_total(plan) <= budget;
+}
+
+std::string pool_plan_refusal_note(const pool_plan_t & plan, size_t budget) {
+    const size_t total     = pool_plan_total(plan);
+    const size_t shortfall = total > budget ? total - budget : 0;
+    const double gib       = 1024.0 * 1024.0 * 1024.0;
+    char line[768];
+    if (plan.weights > budget) {
+        // The term that cannot be fixed by batching: no -c/-b/-ub value shrinks the weights.
+        std::snprintf(line, sizeof line,
+                      "ggml_hrx: POOL_EXHAUSTED: the pool cannot hold this model: %.2f GiB of host weights plus %.2f GiB already charged "
+                      "(KV, activations, cached programs) is %.2f GiB against a %.2f GiB pool budget, short by %.2f GiB. "
+                      "The weight set alone exceeds the budget, so no batch size helps: use a smaller quant or a lower "
+                      "-ngl, free the box (GTT and host memory both enter the budget), or raise it with "
+                      "GGML_HRX_POOL_LIMIT_MB (engine #4088)",
+                      plan.weights / gib, plan.charged / gib, total / gib, budget / gib, shortfall / gib);
+        return std::string(line);
+    }
+    std::snprintf(line, sizeof line,
+                  "ggml_hrx: POOL_EXHAUSTED: the pool cannot hold this program: %.2f GiB of host weights plus %.2f GiB already charged "
+                  "(KV, activations, cached programs) plus %.2f GiB of staging is %.2f GiB against a %.2f GiB pool "
+                  "budget, short by %.2f GiB. A smaller -c/-b/-ub lowers the staging term, a lower -ngl the weight term, "
+                  "and freeing the box or GGML_HRX_POOL_LIMIT_MB raises the budget (engine #4088)",
+                  plan.weights / gib, plan.charged / gib, plan.staging / gib, total / gib, budget / gib, shortfall / gib);
+    return std::string(line);
+}
+
 void poison_device(uint32_t access_kind, uint64_t address) {
     g_fault_kind.store(access_kind);
     g_fault_address.store(address);
