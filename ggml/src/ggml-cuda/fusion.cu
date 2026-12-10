@@ -1165,7 +1165,8 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
         return false;
     }
 
-    if (!ggml_can_fuse(cgraph, node_idx, ops)) {
+    const bool unary_mul = ops.size() == 2 && ops.begin()[0] == GGML_OP_UNARY && ops.begin()[1] == GGML_OP_MUL;
+    if (!unary_mul && !ggml_can_fuse(cgraph, node_idx, ops)) {
         return false;
     }
 
@@ -1288,12 +1289,16 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
         return true;
     }
 
-    if (ops.size() == 2 && ops.begin()[0] == GGML_OP_UNARY && ops.begin()[1] == GGML_OP_MUL
-     && unary_ops.size() == 1 && (unary_ops.begin()[0] == GGML_UNARY_OP_SILU || unary_ops.begin()[0] == GGML_UNARY_OP_SIGMOID || unary_ops.begin()[0] == GGML_UNARY_OP_SOFTPLUS)) {
+    if (unary_mul && unary_ops.size() == 1 &&
+            (unary_ops.begin()[0] == GGML_UNARY_OP_SILU || unary_ops.begin()[0] == GGML_UNARY_OP_SIGMOID || unary_ops.begin()[0] == GGML_UNARY_OP_SOFTPLUS)) {
+        if (node_idx + 1 >= cgraph->n_nodes) {
+            return false;
+        }
         const ggml_tensor * unary = cgraph->nodes[node_idx];
-        const ggml_tensor * mul   = cgraph->nodes[node_idx+1];
+        const ggml_tensor * mul   = cgraph->nodes[node_idx + 1];
 
-        if (ggml_get_unary_op(unary) != unary_ops.begin()[0]) {
+        if (unary->op != GGML_OP_UNARY || mul->op != GGML_OP_MUL || ggml_get_unary_op(unary) != unary_ops.begin()[0] ||
+                (mul->src[0] != unary && mul->src[1] != unary)) {
             return false;
         }
 
@@ -1309,11 +1314,43 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
         if (other->type != unary->type) {
             return false;
         }
-        if (!ggml_is_contiguous_1(other) || !ggml_is_contiguous_1(unary->src[0]) || !ggml_are_same_shape(other, unary)) {
+        const ggml_tensor * src = unary->src[0];
+        if (ggml_are_same_shape(other, unary)) {
+            return ggml_can_fuse(cgraph, node_idx, ops) &&
+                ggml_is_contiguous_1(other) && ggml_is_contiguous_1(src);
+        }
+
+        const ggml_tensor * lhs = mul->src[0];
+        const ggml_tensor * rhs = mul->src[1];
+        // Only fuse broadcast when UNARY is the full-size lhs operand so we save
+        // an intermediate write/read without recomputing UNARY across repeats.
+        if (mul->src[0] != unary || ggml_is_empty(mul) || ggml_is_empty(rhs) ||
+                ggml_nelements(mul) > std::numeric_limits<int32_t>::max() ||
+                !ggml_is_contiguous(mul) || !ggml_are_same_shape(mul, lhs) || !ggml_can_repeat(rhs, lhs) ||
+                src->type != unary->type || !ggml_are_same_shape(src, unary) || unary->view_src ||
+                !ggml_can_fuse_subgraph(cgraph, node_idx, ops, { node_idx + 1 })) {
             return false;
         }
 
-        return true;
+        const size_t element_size = ggml_element_size(mul);
+        if ((uintptr_t) mul->data % element_size != 0) {
+            return false;
+        }
+        for (const ggml_tensor * input : { src, other }) {
+            if ((uintptr_t) input->data % element_size != 0) {
+                return false;
+            }
+            for (int d = 0; d < GGML_MAX_DIMS; ++d) {
+                if (input->nb[d] % element_size != 0) {
+                    return false;
+                }
+            }
+        }
+
+        // A full-size contiguous input may be reused in place by mul.
+        const ggml_tensor * may_alias = (src->data == mul->data && ggml_are_same_shape(src, mul) && ggml_are_same_stride(src, mul)) ? src : nullptr;
+        int out_nodes[] = { node_idx + 1 };
+        return ggml_cuda_check_fusion_memory_ranges(cgraph, node_idx, 2, out_nodes, 1, may_alias);
     }
 
     if (ops.size() == 2 && ops.begin()[0] == GGML_OP_UNARY && ops.begin()[1] == GGML_OP_SQR

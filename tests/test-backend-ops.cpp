@@ -4657,6 +4657,14 @@ struct test_unary_mul : public test_case {
         } else if (layout == "bcast") {
             a = ggml_new_tensor(ctx, type, 4, ne.data());
             b = ggml_new_tensor_4d(ctx, type, ne[0], 1, 1, 1);
+        } else if (layout == "strided_bcast") {
+            a = padded(ctx, "base", 2, 0);
+            b = ggml_view_4d(ctx, a->view_src, ne[0] / 2, 1, ne[2] / 2, ne[3],
+                             a->nb[1], a->nb[2], a->nb[3], ne[0] * a->nb[0]);
+        } else if (layout == "bcast_overlap") {
+            // The unary reads a view of the tensor that MUL updates in place.
+            b = ggml_new_tensor(ctx, type, 4, ne.data());
+            a = ggml_view_1d(ctx, b, ne[0], b->nb[1]);
         } else if (layout == "rep_ne0") {
             // repeat on dim 0
             a = ggml_new_tensor(ctx, type, 4, ne.data());
@@ -4696,7 +4704,8 @@ struct test_unary_mul : public test_case {
                              base->nb[1], base->nb[2], base->nb[3], 0);
             ggml_set_name(b, "b");
         }
-        ggml_tensor * out = second ? ggml_mul(ctx, b, u) : ggml_mul(ctx, u, b);
+        const auto mul = layout == "bcast_overlap" ? ggml_mul_inplace : ggml_mul;
+        ggml_tensor * out = second ? mul(ctx, b, u) : mul(ctx, u, b);
 
         if (tail == "reuse") {
             // a second read of the unary result must block the fusion
@@ -12827,6 +12836,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_unary_mul(op, type, { 128, 2, 2, 2 }, false, "packed", "reuse"));
         }
     }
+    // Padded operands, repeat on dims 0-2, and a partial final CUDA block.
+    for (ggml_type type : { GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_BF16 }) {
+        test_cases.emplace_back(new test_unary_mul(GGML_UNARY_OP_SILU, type, { 34, 3, 4, 2 }, false, "strided_bcast"));
+    }
+    // Broadcast cases that must fall back.
+    test_cases.emplace_back(new test_unary_mul(GGML_UNARY_OP_SIGMOID, GGML_TYPE_F32, { 128, 2048, 1, 1 }, true, "bcast_overlap"));
+    test_cases.emplace_back(new test_unary_mul(GGML_UNARY_OP_SOFTPLUS, GGML_TYPE_F32, { 128, 2, 2, 2 }, false, "bcast", "reuse"));
 
     // fused add + unary + mul: the delta-net alpha gate, bias and scale broadcast over dim 0
     for (ggml_unary_op op : { GGML_UNARY_OP_SILU, GGML_UNARY_OP_SIGMOID, GGML_UNARY_OP_SOFTPLUS }) {
