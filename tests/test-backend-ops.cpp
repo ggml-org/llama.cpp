@@ -16379,6 +16379,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     // NVFP4 with experts, without and with per-expert weight scales.
     test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_NVFP4,  GGML_GLU_OP_SWIGLU,       150,  2560, 256, true, 16, 8, false));
     test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_NVFP4,  GGML_GLU_OP_SWIGLU,        17,  5120, 256, true, 16, 8, true,  false, true, true));
+    // K-quant / IQ4_XS experts with 8-47 tokens per expert: the pipelined MoE kernel on sm_12x (fused gate/up, >= 90% tile
+    // efficiency without fusion, skipped slots) and mul_mat_q (strided experts, rows not a multiple of 128).
+    for (ggml_type type : {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_IQ4_XS}) {
+        test_cases.emplace_back(new test_mul_mat_fusion(type, GGML_GLU_OP_SWIGLU,  48, 384, 768, true, 16, 8, false));
+        test_cases.emplace_back(new test_mul_mat_id(type, GGML_TYPE_F32, 16, 8, false, 1536,  48, 512));
+        test_cases.emplace_back(new test_mul_mat_id(type, GGML_TYPE_F32, 16, 8, false, 1536,  48, 512, 0, false, true));
+        test_cases.emplace_back(new test_mul_mat_id_skip_all(type, GGML_TYPE_F32, 16, 8, false, 256, 48, 512));
+        test_cases.emplace_back(new test_mul_mat_id(type, GGML_TYPE_F32, 16, 8, false, 256,  48, 512, 384));
+        test_cases.emplace_back(new test_mul_mat_id(type, GGML_TYPE_F32, 16, 8, false, 200,  48, 512));
+    }
     // NVFP4 with 8-bit activations requested (W4A16 checkpoints), without and with weight scales.
     test_cases.emplace_back(new test_mul_mat_fusion_w4a8(GGML_TYPE_NVFP4, GGML_GLU_OP_SWIGLU, 150,  2560, 256, true, 16, 8, false));
     test_cases.emplace_back(new test_mul_mat_fusion_w4a8(GGML_TYPE_NVFP4, GGML_GLU_OP_SWIGLU, 150, 40960, 256, false, 1, 1, false, false, true, true, { 1, 1 }));
