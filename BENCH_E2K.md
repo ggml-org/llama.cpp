@@ -136,3 +136,75 @@ llama-server -m ~/models/Qwen3-30B-A3B-Q4_K_S.gguf -t 8 --port 8080
 ```
 
 6.8 t/s is interactive-fast; pp512 21 t/s handles RAG-length prompts.
+
+## Qwen4-35B-A3B (hybrid MoE) on E16C
+
+`Qwen4-35B-A3B` GGUF (arch `qwen4exp`, 3-shard Q4_K_M, 30.6 GiB) needs the
+upstream of 2026-12 (b13124+): older builds fail with
+`unknown pre-tokenizer type: 'qwen4'`. Server clone rebuilt as `build-v2`
+(`GGML_OPENMP=OFF`, x86-SIMD patch preserved; two CTAD workarounds in
+`mtmd` were needed for lcc: explicit `std::pair<...>` instead of `std::pair{...}`
+in two range-fors).
+
+Architecture notes (from the GGUF metadata): 40 layers, 30 of them recurrent
+GDN (SSM: inner 4096, group 16, conv 4, state 128) and 10 full-attention with
+a QSA top-k indexer (`top_k = 2048`, compress ratio 4, 4 heads), 256 experts
+top-8 (512 ffn), hyper-connections (hc = 4), PLE ngram embeddings.
+
+Measured (t8, noomp, idle box, llama-bench `-o md`):
+
+| test        | t/s   |
+|-------------|-------|
+| tg64        | 3.57  |
+| tg256       | 3.63  |
+| pp512       | 5.14  |
+| pp2048      | 5.07  |
+| cli tg128 (baseline) | 3.5 |
+| cli tg128 + MTP draft nmax4 | 1.6 |
+| cli tg128 + MTP draft nmax8 | 1.1 |
+
+Earlier pp512 = 2.71 was a contaminated measurement (parallel benches stole
+the 8 cores); all numbers above were taken on an idle box.
+
+MTP speculative decoding (native `nextn` head shipped as
+`mtp-Qwen4-35B-A3B-Q4_0.gguf`) is a net loss on E16C: the dense f16 draft
+chain costs more per step than verifying one MoE token, same conclusion as
+the EAGLE3 test for Qwen3-30B-A3B. `llama-run` defaults `SPEC=off`.
+
+Quality smoke (same 4 prompts, thinking off): 4/4 correct (ball = 0.05;
+ice/oil density; O(n) hash-map two_sum; 355 km/5 h problem solved step by
+step).
+
+## Strata engine vs llama.cpp kernels on E16C
+
+Strata's `strata_quant` layer (a ggml-fork of the AVX dot kernels) was ported
+to e2k under clang 19 (`-march=elbrus-v6 -mavx2 -mfma -mf16c` via lcc's AVX2
+intrinsic translation). Port notes:
+- `STRATA_NOFUSE` (x86 `asm ("" : "+x")` barrier) replaced by a no-op on e2k
+  (no vector register class exists for the constraint).
+- AVX/AVX-512 tier tables stubbed empty (the chip cannot execute them);
+  the dispatcher resolves the AVX2 tier.
+- Bench binary (`quant_bench_ggml`) linked against ggml-cpu b13124 with
+  `-Wl,--whole-archive` (kernel registrars live in static archives).
+
+Kernel A/B (1 row, L2 and DRAM n=4096 rows; ratio = ggml_time / strata_time,
+>1 means strata is faster):
+
+| type   | L2    | DRAM  | winner |
+|--------|-------|-------|--------|
+| q8_0   | 0.29  | 0.32  | ggml x3 |
+| q4_K   | 0.55  | 0.54  | ggml x1.9 |
+| q5_K   | 0.53  | 0.46  | ggml x2 |
+| q6_K   | 0.59  | 0.75  | ggml x1.3-1.7 |
+| iq2_s  | 0.86  | 0.87  | ggml |
+| iq4_xs | 0.45  | 0.44  | ggml x2.2 |
+| iq1_s  | 1.15  | -     | strata |
+| iq2_xxs| 1.23  | -     | strata |
+| nvfp4  | 1.09  | 1.11  | strata |
+| act q8_* | 2.1-3.4 | 2.1-3.4 | strata x2-3 |
+
+Verdict: llama.cpp/lcc kernels win every mainstream quant (q4_K/q5_K/q6_K/
+q8_0/iq4) by 1.3-3x; strata is faster only on its hand-tuned act quantizers
+and a few niche types (iq1_s/iq2_xxs/nvfp4). The Strata *engine* itself is
+CUDA/HIP-only (no CPU inference path), so there is nothing to switch to.
+llama.cpp stays the runtime on Elbrus.

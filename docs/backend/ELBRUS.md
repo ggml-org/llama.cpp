@@ -191,11 +191,37 @@ microbenchmark win does not transfer when the kernel is not the hot path.
 
 ## Recommended run (E16C, 8 cores)
 
+Wrapper scripts (start/stop/chat/bench) live in `scripts/elbrus/`, see its
+README. Detached start with health check:
+
 ```sh
-# daily driver: Qwen3-30B-A3B-Instruct-2507-Q4_K_S, ~6.9 t/s generation
-llama-server -m ~/models/Qwen3-30B-A3B-Q4_K_S.gguf -t 8 --port 8080
+# daily driver option A: Qwen3-30B-A3B, ~6.9 t/s generation (fastest 30B class)
+llama-run 30b             # = llama-server -m ~/models/Qwen3-30B-A3B-Q4_K_S.gguf -t 8 --port 8080
+llama-chat "hello"        # talk to it via /v1/chat/completions
+llama-stop
+
+# daily driver option B: Qwen4-35B-A3B hybrid MoE, ~3.6 t/s, needs build b13124+
+llama-run 35b             # qwen4exp; SPEC=off is the default (MTP is slower on E16C)
 
 # dense 27B: chat mode favors --repack 0, RAG/long prompts favor repack on
-llama-server -m ~/models/Qwen3.8-27B-Q4_K_M.gguf -t 8 --repack 0
-llama-server -m ~/models/Qwen3.8-27B-Q4_K_M.gguf -t 8
+llama-run 27b chat        # = llama-server -m ~/models/Qwen3.8-27B-Q4_K_M.gguf -t 8 -nr
+llama-run 27b rag         # = llama-server -m ~/models/Qwen3.8-27B-Q4_K_M.gguf -t 8
 ```
+
+## Newer upstream (b13124) and qwen4exp
+
+Qwen4-35B-A3B (arch `qwen4exp`) requires llama.cpp >= b13124 (`qwen4`
+pre-tokenizer, GDN recurrent memory, QSA indexer, hyper-connections). On
+lcc the newer tree needs two CTAD workarounds in `tools/mtmd`
+(`std::pair{...}` inside a range-for is not accepted; write the explicit
+`std::pair<...>`).
+
+MTP spec decode (native nextn draft, `--spec-type draft-mtp -md <mtp.gguf>`):
+tg128 cli dropped 3.5 -> 1.6 (nmax 4) / 1.1 (nmax 8) t/s on the hybrid MoE -
+drafting costs more than verification there; keep spec off.
+
+Strata engine (`strata_quant` kernel layer) was ported to e2k for comparison:
+ggml/lcc kernels are 1.3-3x faster than strata's AVX2 ports on all mainstream
+quants (q4_K/q5_K/q6_K/q8_0/iq4_xs); strata only wins on its act quantizers
+and niche types (iq1_s/iq2_xxs/nvfp4). Strata's engine itself is GPU-only,
+so llama.cpp remains the runtime. See BENCH_E2K.md for the full table.
