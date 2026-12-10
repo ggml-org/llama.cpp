@@ -594,6 +594,30 @@ struct ggml_backend_openvino_buffer_type_context {
 // =====================================================
 // Host weight-buffer release (GGML_OPENVINO_RELEASE_WEIGHTS)
 // =====================================================
+#if defined(__linux__) || defined(_WIN32)
+static size_t ggml_openvino_page_size() {
+    static const size_t page = [] {
+#    ifdef _WIN32
+        SYSTEM_INFO info;
+        GetSystemInfo(&info);
+        return (size_t) info.dwPageSize;
+#    else
+        return (size_t) sysconf(_SC_PAGESIZE);
+#    endif
+    }();
+    return page;
+}
+#endif
+
+#ifdef _WIN32
+// |data| starts a region that alloc_buffer got from VirtualAlloc, so its pages can be decommitted
+static bool ggml_openvino_is_virtual_alloc_base(const void * data) {
+    MEMORY_BASIC_INFORMATION memory;
+    return VirtualQuery(data, &memory, sizeof(memory)) == sizeof(memory) && memory.Type == MEM_PRIVATE &&
+           memory.AllocationBase == data;
+}
+#endif
+
 // The OpenVINO weight Constants are zero-copy views into the host buffers
 // allocated here (anonymous memory). On GPU the plugin
 // holds its own device copy after compile_model, so the host pages are dead
@@ -629,6 +653,10 @@ struct ov_weight_buffer {
     bool released = false;
     // only the ranges of uploaded constants were dropped (released during compilation), the rest is resident
     bool partly_released = false;
+#ifdef _WIN32
+    // the memory comes from VirtualAlloc, so the release can decommit it
+    bool decommittable = false;
+#endif
 };
 
 struct ov_weight_buffer_registry {
@@ -653,6 +681,9 @@ ov_weight_buffer & ov_weight_buffer_of(ov_weight_buffer_registry & reg, void * d
         }
     }
     reg.buffers.push_back({data, size, {}});
+#ifdef _WIN32
+    reg.buffers.back().decommittable = ggml_openvino_is_virtual_alloc_base(data);
+#endif
     return reg.buffers.back();
 }
 
@@ -799,22 +830,13 @@ void ggml_openvino_release_weight_buffers() {
     size_t total = 0;
     size_t count = 0;
 #if defined(__linux__) || defined(_WIN32)
-#    ifdef _WIN32
-    SYSTEM_INFO info;
-    GetSystemInfo(&info);
-    const size_t page = info.dwPageSize;
-#    else
-    const size_t page = (size_t) sysconf(_SC_PAGESIZE);
-#    endif
+    const size_t page = ggml_openvino_page_size();
     for (auto & b : reg.buffers) {
         if ((b.released && !b.partly_released) || !b.restorable) {
             continue;
         }
 #    ifdef _WIN32
-        // only a buffer that alloc_buffer got from VirtualAlloc can be decommitted
-        MEMORY_BASIC_INFORMATION memory;
-        if (VirtualQuery(b.data, &memory, sizeof(memory)) != sizeof(memory) || memory.Type != MEM_PRIVATE ||
-            memory.AllocationBase != b.data) {
+        if (!b.decommittable) {
             continue;
         }
 #    endif
@@ -850,16 +872,6 @@ void ggml_openvino_release_weight_buffers() {
 }
 
 #ifdef GGML_OPENVINO_HAS_EVICT_HINT
-static size_t ggml_openvino_page_size() {
-#    ifdef _WIN32
-    SYSTEM_INFO info;
-    GetSystemInfo(&info);
-    return info.dwPageSize;
-#    else
-    return (size_t) sysconf(_SC_PAGESIZE);
-#    endif
-}
-
 // The GPU plugin has uploaded a constant that lives in the weight buffer at |base|: drop the pages that hold only this
 // constant, and mark the buffer released so that it is written again from the model file before the next compile.
 // |evicted_gen| records the generation of the drop, see ggml_openvino_weight_view::hint_prefetch(). Buffers that cannot
@@ -888,9 +900,7 @@ static void ggml_openvino_evict_weight_range(void * base,
 #    ifdef _WIN32
     // Decommit, as the full release does, and only a buffer that alloc_buffer got from VirtualAlloc. The pages then
     // fault until the restore commits them again; hint_prefetch() restores before OpenVINO reads them.
-    MEMORY_BASIC_INFORMATION memory;
-    if (VirtualQuery(it->data, &memory, sizeof(memory)) != sizeof(memory) || memory.Type != MEM_PRIVATE ||
-        memory.AllocationBase != it->data || !VirtualFree(reinterpret_cast<void *>(lo), hi - lo, MEM_DECOMMIT)) {
+    if (!it->decommittable || !VirtualFree(reinterpret_cast<void *>(lo), hi - lo, MEM_DECOMMIT)) {
         return;
     }
 #    endif
