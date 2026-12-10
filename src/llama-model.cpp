@@ -447,6 +447,21 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
         (ud->model->arch == LLM_ARCH_DFLASH && hparams.dsv4_hc_mult > 0);
     const bool is_glm5_next = ud->model->arch == LLM_ARCH_GLM5_NEXT;
 
+    // Mamba-2 mixer layer: D has one value per head (Mamba-1 has one per channel, gated delta nets have no D)
+    const bool is_mamba2 = [&]() {
+        int il = -1;
+        if (tensor_name.rfind("blk.", 0) == 0) {
+            il = std::stoi(tensor_name.substr(4));
+        } else if (tensor_name.rfind("cache_", 0) == 0 && tensor_name.find("_l", 6) != std::string::npos) {
+            il = std::stoi(tensor_name.substr(tensor_name.find("_l", 6) + 2));
+        }
+        if (il < 0 || hparams.ssm_n_group == 0) {
+            return false;
+        }
+        const ggml_tensor * ssm_d = ud->model->get_tensor(("blk." + std::to_string(il) + ".ssm_d").c_str());
+        return ssm_d != nullptr && ssm_d->ne[0] == 1 && ssm_d->ne[1] == int64_t(hparams.ssm_dt_rank);
+    }();
+
     // a per-output-channel scale indexes the weight's ne[1], so it splits on ne[0] to match
     if (tensor_name.size() >= 6 && tensor_name.compare(tensor_name.size() - 6, 6, ".scale") == 0) {
         const std::string weight_name = tensor_name.substr(0, tensor_name.size() - 6) + ".weight";
@@ -483,8 +498,11 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
     static const std::regex pattern_attn_kv_b_weight("blk\\.\\d*\\.attn_(k|v)_b\\.weight");
     static const std::regex pattern_attn_gate_weight("blk\\.\\d*\\.attn_gate.weight");
 
+    static const std::regex pattern_ssm_in          ("blk\\.\\d*\\.ssm_in.weight");
     static const std::regex pattern_ssm_dt          ("blk\\.\\d*\\.ssm_dt.bias");
     static const std::regex pattern_ssm_a           ("blk\\.\\d*\\.ssm_a");
+    static const std::regex pattern_ssm_d           ("blk\\.\\d*\\.ssm_d");
+    static const std::regex pattern_ssm_norm        ("blk\\.\\d*\\.ssm_norm.weight");
     static const std::regex pattern_ssm_alpha       ("blk\\.\\d*\\.ssm_alpha.weight");
     static const std::regex pattern_ssm_beta        ("blk\\.\\d*\\.ssm_beta.weight");
     static const std::regex pattern_ssm_beta_alpha  ("blk\\.\\d*\\.ssm_ba.weight");
@@ -496,6 +514,7 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
     static const std::regex pattern_spv_cache       ("cache_spv_l\\d*");
     static const std::regex pattern_spgb_cache      ("cache_spgb_l\\d*");
     static const std::regex pattern_ssm_conv1d      ("blk\\.\\d*\\.ssm_conv1d.weight");
+    static const std::regex pattern_ssm_conv1d_bias ("blk\\.\\d*\\.ssm_conv1d.bias");
     static const std::regex pattern_ssm_out_weight  ("blk\\.\\d*\\.ssm_out.weight");
     static const std::regex pattern_kda_conv1d      ("blk\\.\\d*\\.ssm_conv1d_(q|k|v)\\.weight");
     static const std::regex pattern_kda_gate_b      ("blk\\.\\d*\\.ssm_(f|g)_b\\.weight");
@@ -630,14 +649,27 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
                 return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_0, "attn_output.weight");
             }
         }
-        if (is_dsv4 || is_glm5_next) {
-            if (std::regex_match(tensor_name, pattern_ffn_up_shexp_weight) ||
-                    std::regex_match(tensor_name, pattern_ffn_gate_shexp_weight)) {
-                return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_1, "ffn_down_shexp.weight");
+        if (is_mamba2) {
+            // each device holds whole groups of heads, get_split_segments splits the fused tensors
+            if (std::regex_match(tensor_name, pattern_ssm_in) || std::regex_match(tensor_name, pattern_ssm_conv1d) ||
+                    std::regex_match(tensor_name, pattern_ssm_a) || std::regex_match(tensor_name, pattern_ssm_d) ||
+                    std::regex_match(tensor_name, pattern_ssm_norm)) {
+                return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_1, "ssm_out.weight");
             }
-            if (std::regex_match(tensor_name, pattern_ffn_down_shexp_weight)) {
-                return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_0, "ffn_down_shexp.weight");
+            if (std::regex_match(tensor_name, pattern_ssm_conv1d_bias) || std::regex_match(tensor_name, pattern_ssm_dt) ||
+                    std::regex_match(tensor_name, pattern_r_cache) || std::regex_match(tensor_name, pattern_s_cache)) {
+                return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_0, "ssm_out.weight");
             }
+            if (std::regex_match(tensor_name, pattern_ssm_out_weight)) {
+                return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_0);
+            }
+        }
+        if (std::regex_match(tensor_name, pattern_ffn_up_shexp_weight) ||
+                std::regex_match(tensor_name, pattern_ffn_gate_shexp_weight)) {
+            return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_1, "ffn_down_shexp.weight");
+        }
+        if (std::regex_match(tensor_name, pattern_ffn_down_shexp_weight)) {
+            return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_0, "ffn_down_shexp.weight");
         }
 
         // the qsa indexer has one key head and its projections are mirrored, so its cache cannot be split
@@ -746,6 +778,26 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
 
     // if a model has fused tensors they need to be separated into "segments", see the comments on ggml_backend_meta_split_state struct
     auto get_split_segments = [&](int axis, uint32_t il) -> std::vector<std::pair<int64_t, uint32_t>> {
+        if (is_mamba2) {
+            const int64_t d_inner = hparams.ssm_d_inner;
+            const int64_t n_bc    = int64_t(hparams.ssm_n_group) * hparams.ssm_d_state;
+            const int64_t n_cols  = hparams.ssm_d_conv - 1;
+            if (std::regex_match(tensor_name, pattern_ssm_in)) {
+                // z, x, B, C, dt
+                GGML_ASSERT(tensor->ne[axis] == 2*d_inner + 2*n_bc + hparams.ssm_dt_rank);
+                return {{d_inner, 2}, {n_bc, 2}, {hparams.ssm_dt_rank, 1}};
+            }
+            if (std::regex_match(tensor_name, pattern_ssm_conv1d) || std::regex_match(tensor_name, pattern_ssm_conv1d_bias)) {
+                // x, B, C
+                GGML_ASSERT(tensor->ne[axis] == d_inner + 2*n_bc);
+                return {{d_inner, 1}, {n_bc, 2}};
+            }
+            if (std::regex_match(tensor_name, pattern_r_cache)) {
+                // the conv state holds the last n_cols values of x, B and C, one channel after the other
+                GGML_ASSERT(tensor->ne[axis] == n_cols*(d_inner + 2*n_bc));
+                return {{n_cols*d_inner, 1}, {n_cols*n_bc, 2}};
+            }
+        }
         if (is_glm5_next && std::regex_match(tensor_name, pattern_r_cache)) {
             // the conv state holds the q, k and v windows one after the other
             const int64_t d_inner         = hparams.n_head(il) * hparams.n_embd_head_kda;
@@ -881,6 +933,48 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
 
     auto get_split_granularity = [&](int64_t blck_size, uint32_t il, const std::vector<std::pair<int64_t, uint32_t>> & segments) -> std::vector<int64_t> {
         // for better performance it may make sense to round up blck_size to a higher power of 2 so that more efficient kernels can be used
+        if (is_mamba2 && (tensor_name.find(".ssm_") != std::string::npos ||
+                std::regex_match(tensor_name, pattern_r_cache) || std::regex_match(tensor_name, pattern_s_cache))) {
+            // every tensor of the layer splits on the same group boundaries, sized so that ssm_out splits on whole blocks and the conv channels of a device are a multiple of 128 (CUDA ssm_conv)
+            const ggml_tensor * ssm_out = ud->model->get_tensor(("blk." + std::to_string(il) + ".ssm_out.weight").c_str());
+            GGML_ASSERT(ssm_out != nullptr);
+            const int64_t d_state  = hparams.ssm_d_state;
+            const int64_t group_ch = hparams.ssm_d_inner / hparams.ssm_n_group;
+            const int64_t group_nh = hparams.ssm_dt_rank / hparams.ssm_n_group;
+            const int64_t n_cols   = hparams.ssm_d_conv - 1;
+            const int64_t g_blck   = std::lcm(group_ch, int64_t(ggml_blck_size(ssm_out->type))) / group_ch;
+            const int64_t g_conv   = 128 / std::gcd(int64_t(128), group_ch + 2*d_state);
+            const int64_t g        = std::lcm(g_blck, g_conv); // groups per unit
+            if (std::regex_match(tensor_name, pattern_ssm_in)) {
+                GGML_ASSERT(segments.size() == 3);
+                return {g*group_ch, g*d_state, g*group_nh};
+            }
+            if (std::regex_match(tensor_name, pattern_ssm_conv1d) || std::regex_match(tensor_name, pattern_ssm_conv1d_bias)) {
+                GGML_ASSERT(segments.size() == 2);
+                return {g*group_ch, g*d_state};
+            }
+            if (std::regex_match(tensor_name, pattern_r_cache)) {
+                GGML_ASSERT(segments.size() == 2);
+                return {g*n_cols*group_ch, g*n_cols*d_state};
+            }
+            if (std::regex_match(tensor_name, pattern_s_cache)) {
+                GGML_ASSERT(segments.size() == 1);
+                return {g*d_state*group_ch};
+            }
+            if (std::regex_match(tensor_name, pattern_ssm_out_weight)) {
+                GGML_ASSERT(segments.size() == 1);
+                return {g*group_ch};
+            }
+            if (std::regex_match(tensor_name, pattern_ssm_dt) || std::regex_match(tensor_name, pattern_ssm_a) ||
+                    std::regex_match(tensor_name, pattern_ssm_d)) {
+                GGML_ASSERT(segments.size() == 1);
+                return {g*group_nh};
+            }
+            if (std::regex_match(tensor_name, pattern_ssm_norm)) {
+                GGML_ASSERT(segments.size() == 1);
+                return {g};
+            }
+        }
         if (is_glm5_next && hparams.is_recr(il)) {
             // KDA, each device holds whole heads
             const int64_t head_dim        = hparams.n_embd_head_kda;
@@ -964,7 +1058,9 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
                 blck_size_perf *= 2;
             }
 
-            const int64_t granularity_q    = std::lcm(n_embd_q, blck_size_perf);
+            // layers without attention (e.g. MoE-only hybrid layers) have n_gqa == 0; their tensors
+            // are handled by the FFN/other branches below, so keep the granularities non-zero here
+            const int64_t granularity_q    = n_embd_q > 0 ? std::lcm(n_embd_q, blck_size_perf) : blck_size_perf;
             const int64_t granularity_head = granularity_q / hparams.n_embd_head_k(il); // for tensors with one value per head
             if (std::regex_match(tensor_name, pattern_attn_gate_bias)) {
                 GGML_ASSERT(segments.size() == 1);
@@ -1018,11 +1114,11 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
                 return {granularity_q};
             }
 
-            const int64_t granularity_kv = granularity_q / n_gqa;
+            const int64_t granularity_kv = n_gqa > 0 ? granularity_q / n_gqa : 1;
             // the V head size can differ from the K head size (e.g. MiMo d_k=192 d_v=128):
             // align V tensors to whole V heads at the same head-index scale as Q and K so all
             // three stay in lockstep per device
-            const int64_t granularity_v  = (granularity_kv / hparams.n_embd_head_k(il)) * hparams.n_embd_head_v(il);
+            const int64_t granularity_v  = n_gqa > 0 ? (granularity_kv / hparams.n_embd_head_k(il)) * hparams.n_embd_head_v(il) : 1;
             if (std::regex_match(tensor_name, pattern_kv_weight) ||
                 std::regex_match(tensor_name, pattern_v_exps_weight) ||
                 std::regex_match(tensor_name, pattern_kv_bias) ||
@@ -1093,13 +1189,22 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
             const int64_t  ne_s = segments[is].first;
             const uint32_t nr_s = segments[is].second;
             const int64_t  g_s  = granularity[is];
+            // split by granule count: tensors that must split alike have the same count, but with -ts a float ratio of their sizes can round to different boundaries
+            const int64_t n_units = ne_s % g_s == 0 ? ne_s / g_s : 0;
             int64_t low = 0;
             size_t j = 0;
             for (; j < ud->n_devices - 1; j++) {
-                int64_t high = tensor_split_scan.back() == 0.0f ?
-                    ne_s * (j+1)/ud->n_devices : ne_s * tensor_split_scan[j]/tensor_split_scan.back();
-                if (high % g_s != 0) {
-                    high -= high % g_s;
+                int64_t high;
+                if (n_units > 0) {
+                    const int64_t units = tensor_split_scan.back() == 0.0f ?
+                        n_units * int64_t(j + 1) / int64_t(ud->n_devices) : int64_t(n_units * tensor_split_scan[j]/tensor_split_scan.back());
+                    high = units * g_s;
+                } else {
+                    high = tensor_split_scan.back() == 0.0f ?
+                        ne_s * (j+1)/ud->n_devices : ne_s * tensor_split_scan[j]/tensor_split_scan.back();
+                    if (high % g_s != 0) {
+                        high -= high % g_s;
+                    }
                 }
                 split_state.ne[is*ud->n_devices + (j + tc.rotation) % ud->n_devices] = high - low;
                 low = high;
