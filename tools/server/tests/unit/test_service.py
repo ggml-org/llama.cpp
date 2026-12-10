@@ -233,7 +233,7 @@ def test_service_with_model_is_refused():
         server.start()
 
 
-def test_service_spawned_model_is_not_evicted():
+def test_service_spawned_model_is_evicted():
     global server
     server.models_max = 1
     server.start()
@@ -241,14 +241,35 @@ def test_service_spawned_model_is_not_evicted():
     assert res.status_code == 200
     _wait_for_status(MODEL, {"loaded"})
 
-    # another model cannot evict the spawned one
+    # another model takes the only slot
+    other = "ggml-org-dev/tinygemma3-GGUF:Q8_0"
     res = server.make_request("POST", "/v1/chat/completions", data={
-        "model": "ggml-org-dev/tinygemma3-GGUF:Q8_0",
+        "model": other,
         "max_tokens": 8,
         "messages": [{"role": "user", "content": "hello"}],
     })
-    assert res.status_code != 200
-    assert _model(MODEL)["status"]["value"] == "loaded"
+    assert res.status_code == 200
+
+    # the evicted spawn keeps its entry, also across a reload
+    item = _model(MODEL)
+    assert item["status"]["value"] == "unloaded"
+    assert item["source"] == "spawned"
+    res = server.make_request("GET", "/models?reload=1")
+    assert res.status_code == 200
+    assert _model(MODEL)["source"] == "spawned"
+
+    # and comes back with the args of the spawn
+    res = server.make_request("POST", "/v1/chat/completions", data={
+        "model": MODEL,
+        "max_tokens": 8,
+        "messages": [{"role": "user", "content": "hello"}],
+    })
+    assert res.status_code == 200
+    item = _model(MODEL)
+    assert item["source"] == "spawned"
+    args = item["status"]["args"]
+    assert args[args.index("--ctx-size") + 1] == "256"
+    assert _model(other)["status"]["value"] == "unloaded"
 
 
 def test_service_spawn_survives_reload():

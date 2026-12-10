@@ -2612,7 +2612,7 @@ The service is a router that also listens on a UNIX socket, `service.sock` in th
 - `POST /service/stop`: shut the service down
 - `GET /service/logs?model=NAME&follow=1`: the recent output of a model, streamed while it runs
 
-A spawned model is listed with `"source": "spawned"`. It is never unloaded to make room for another model. As for any router, a request must name its model. When it exits, the cache or preset entry of the same name, if any, is listed again.
+A spawned model is listed with `"source": "spawned"`. As for any router, a request must name its model. Like other models, an idle spawned model is unloaded to make room under `--models-max` and `--models-memory-margin`; it keeps its entry, so the next request for it starts it again with the same arguments. When it exits for another reason (unload, crash), the cache or preset entry of the same name, if any, is listed again.
 
 Next to the socket, `service.json` records the pid, address and arguments of the running service, and `service.log` keeps its output when started in the background. Any `llama-server` started with `--service-sock PATH` offers the same socket. The service is always a router: model options such as `-m` are refused, spawn the models through the socket instead.
 

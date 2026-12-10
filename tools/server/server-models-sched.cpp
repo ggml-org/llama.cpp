@@ -88,13 +88,19 @@ bool server_models_sched::has_capacity(std::unique_lock<std::mutex> & lk) {
         || count_running() < (size_t) models.base_params.models_max;
 }
 
+static void mark_evicted(server_model_meta & meta) {
+    if (meta.is_spawned()) {
+        meta.evicted = true;
+    }
+}
+
 std::string server_models_sched::pick_victim(std::unique_lock<std::mutex> & lk) {
     check_lock(lk);
     std::string victim;
     int64_t victim_last_used = 0;
     for (const auto & m : models.mapping) {
-        // a busy model is mid-request, one still coming up has no request to finish, a spawned one stays
-        if (m.second.req_count != 0 || !m.second.meta.is_ready_or_sleep() || m.second.meta.is_pinned()) {
+        // a busy model is mid-request, one still coming up has no request to finish
+        if (m.second.req_count != 0 || !m.second.meta.is_ready_or_sleep()) {
             continue;
         }
         // already on its way out, or a queued request wants it
@@ -201,6 +207,7 @@ void server_models_sched::tick(std::unique_lock<std::mutex> & lk) {
             return; // all remaining models are busy, wait for a request to end
         }
         SRV_INF("evicting idle LRU name=%s for a queued request\n", victim.c_str());
+        mark_evicted(models.mapping[victim].meta);
         models.request_stop(victim);
         n_free++;
     }
@@ -266,16 +273,6 @@ bool server_models_sched::limits_exceeded(std::unique_lock<std::mutex> & lk, con
     return any_running;
 }
 
-bool server_models_sched::starved(std::unique_lock<std::mutex> & lk, const std::string & name) {
-    check_lock(lk);
-    for (const auto & m : models.mapping) {
-        if (m.second.meta.is_running() && (!m.second.meta.is_pinned() || models.stopping_models.count(m.first))) {
-            return false; // a slot can still free up
-        }
-    }
-    return limits_exceeded(lk, name, /* verbose */ false);
-}
-
 void server_models_sched::make_room(const std::string & name) {
     if (memory_enabled()) {
         // the measure result decides what to unload
@@ -299,6 +296,9 @@ void server_models_sched::make_room(const std::string & name) {
                 return;
             }
             lru_model_name = pick_victim(lk);
+            if (!lru_model_name.empty()) {
+                mark_evicted(models.mapping[lru_model_name].meta);
+            }
         }
         if (lru_model_name.empty()) {
             return; // every running model is busy, load() reports the limit
