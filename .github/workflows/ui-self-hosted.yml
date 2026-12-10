@@ -17,7 +17,12 @@ on:
     paths: [
       '.github/workflows/ui-self-hosted.yml',
       '.github/workflows/ui-build-self-hosted.yml',
-      'tools/ui/**.*',
+      'ui/apps/chat/**.*',
+      'ui/lib/ui/**.*',
+      'ui/lib/voice/**.*',
+      'ui/lib/harness/**.*',
+      'ui/lib/huggingface/**.*',
+      'ui/lib/mcp/**.*',
       'tools/server/tests/**.*'
     ]
   pull_request:
@@ -25,7 +30,12 @@ on:
     paths: [
       '.github/workflows/ui-self-hosted.yml',
       '.github/workflows/ui-build-self-hosted.yml',
-      'tools/ui/**.*',
+      'ui/apps/chat/**.*',
+      'ui/lib/ui/**.*',
+      'ui/lib/voice/**.*',
+      'ui/lib/harness/**.*',
+      'ui/lib/huggingface/**.*',
+      'ui/lib/mcp/**.*',
       'tools/server/tests/**.*'
     ]
 
@@ -35,6 +45,10 @@ permissions:
   contents: read
 
 env:
+  # Vitest collects Chromium garbage after each browser test file only once the temp disk has less
+  # free space than this; set above any disk, it always does. Without it a tab keeps every finished
+  # file in memory until it runs out and closes, and the files still queued for it never run.
+  VITEST_CHROMIUM_GC_DISK_THRESHOLD_GB: 1048576
   LLAMA_ARG_LOG_COLORS: 1
   LLAMA_ARG_LOG_PREFIX: 1
   LLAMA_ARG_LOG_TIMESTAMPS: 1
@@ -67,33 +81,33 @@ jobs:
       - name: Install dependencies
         id: setup
         run: npm ci
-        working-directory: tools/ui
+        working-directory: ui/apps/chat
 
       - name: Download built UI artifacts
         uses: actions/download-artifact@v6
         with:
           name: llama-ui.zip
-          path: tools/ui/dist/
+          path: ui/apps/chat/dist/
 
       - name: Run type checking
         if: ${{ always() && steps.setup.conclusion == 'success' }}
         run: npm run check
-        working-directory: tools/ui
+        working-directory: ui/apps/chat
 
       - name: Run linting
         if: ${{ always() && steps.setup.conclusion == 'success' }}
         run: npm run lint
-        working-directory: tools/ui
+        working-directory: ui/apps/chat
 
       - name: Run Client tests
         if: ${{ always() && steps.setup.conclusion == 'success' }}
         run: npm run test:client
-        working-directory: tools/ui
+        working-directory: ui/apps/chat
 
       - name: Run Unit tests
         if: ${{ always() && steps.setup.conclusion == 'success' }}
         run: npm run test:unit
-        working-directory: tools/ui
+        working-directory: ui/apps/chat
 
   e2e-tests:
     name: E2E Tests
@@ -109,25 +123,25 @@ jobs:
       - name: Install dependencies
         id: setup
         run: npm ci
-        working-directory: tools/ui
+        working-directory: ui/apps/chat
 
       - name: Download built UI artifacts
         uses: actions/download-artifact@v6
         with:
           name: llama-ui.zip
-          path: tools/ui/dist/
+          path: ui/apps/chat/dist/
 
       - name: Build Storybook
         if: ${{ always() && steps.setup.conclusion == 'success' }}
         run: npm run build-storybook
-        working-directory: tools/ui
+        working-directory: ui/apps/chat
 
       - name: Run UI tests
         if: ${{ always() && steps.setup.conclusion == 'success' }}
         run: npm run test:ui -- --testTimeout=60000
-        working-directory: tools/ui
+        working-directory: ui/apps/chat
 
       - name: Run E2E tests
         if: ${{ always() && steps.setup.conclusion == 'success' }}
         run: npm run test:e2e
-        working-directory: tools/ui
+        working-directory: ui/apps/chat

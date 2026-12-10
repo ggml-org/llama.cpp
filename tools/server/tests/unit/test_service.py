@@ -11,7 +11,7 @@ pytestmark = pytest.mark.skipif(os.name == "nt", reason="Python has no AF_UNIX s
 
 server: ServerProcess
 
-MODEL = "ggml-org/test-model-stories260K:F32"
+MODEL = "ggml-org-dev/test-model-stories260K:F32"
 
 
 @pytest.fixture(autouse=True)
@@ -233,7 +233,7 @@ def test_service_spawned_model_is_not_evicted():
 
     # another model cannot evict the spawned one
     res = server.make_request("POST", "/v1/chat/completions", data={
-        "model": "ggml-org/tinygemma3-GGUF:Q8_0",
+        "model": "ggml-org-dev/tinygemma3-GGUF:Q8_0",
         "max_tokens": 8,
         "messages": [{"role": "user", "content": "hello"}],
     })

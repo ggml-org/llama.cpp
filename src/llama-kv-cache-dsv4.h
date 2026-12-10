@@ -157,6 +157,11 @@ public:
     const std::vector<uint32_t> & get_rs_idx() const;
     void update_rs_for_ubatches(const std::vector<llama_ubatch> & ubatches);
 
+    uint32_t get_n_seq_max() const;
+
+    // copy the sources into their mirrors after a state read
+    void refill_comp_mirrors();
+
 private:
     llama_hparams hparams_raw;
     llama_hparams hparams_csa;
@@ -177,6 +182,8 @@ private:
 
     // [n_layer] layer -> layer whose compressed-KV storage it reads (itself, its V4.1 kv source or a mirror), -1 = none
     std::vector<int32_t> comp_read;
+
+    bool comp_mirrors_stale = false;
 
     std::unique_ptr<llama_kv_cache_iswa> kv_raw;
     std::unique_ptr<llama_kv_cache>      kv_csa;
@@ -230,6 +237,8 @@ public:
 
     // token history of the raw (window) cells, for host-side n-gram hashing (deepseek41 Engram)
     void get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, std::vector<llama_token> & res) const;
+
+    void get_cells_in_pos_range(llama_seq_id seq_id, llama_pos p0, llama_pos p1, uint32_t n_kv, std::vector<uint32_t> & res) const;
 
 private:
     size_t i_next = 0;
@@ -387,6 +396,11 @@ public:
     const comp_plan & get_hca_plan(const llama_ubatch & ubatch) const;
     const comp_plan & get_lid_plan(const llama_ubatch & ubatch) const;
 
+    const std::vector<llama_pos> & get_output_pos() const;
+    const std::vector<llama_pos> & get_p_min() const;
+
+    uint32_t get_n_rs_seq() const;
+
     int32_t get_comp_read_layer(int32_t il) const;
 
 private:
@@ -422,5 +436,8 @@ private:
 
     const llama_memory_status status;
 
-    const llama_kv_cache_dsv4 * kv = nullptr;
+    llama_kv_cache_dsv4 * kv = nullptr;
+
+    std::vector<llama_pos> output_pos;
+    std::vector<llama_pos> p_min;
 };
