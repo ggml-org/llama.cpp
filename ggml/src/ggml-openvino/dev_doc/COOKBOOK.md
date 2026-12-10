@@ -932,7 +932,7 @@ Notes:
 
 ### NPU weight precision
 
-Use when: you run a `Q8_0` file, a `Q4_K_M` file with `Q8_0` tensors (for example Qwen3.5), or a `Q4_K_M` embedding model on the NPU.
+Use when: you run a `Q8_0` file, a `Q4_K_M` file with `Q8_0` tensors (for example Qwen3.5), a `Q4_K_M` embedding model, or a small `Q4_K_M` model on the NPU.
 
 On the NPU, `Q8_0` weights stay 8-bit (`Q8_0_C`) and the other quantized weights become 4-bit (`Q4_0_128`). `GGML_OPENVINO_NPU_REQUANT_POLICY` changes this. Values: [Advanced tuning](../../../../docs/backend/OPENVINO.md#advanced-tuning).
 
@@ -944,6 +944,8 @@ export GGML_OPENVINO_DEVICE=NPU
 GGML_OPENVINO_NPU_REQUANT_POLICY=group-128 ./build/ReleaseOV/bin/llama-bench -m ~/models/Llama-3.2-1B-Instruct-Q8_0.gguf -p 256 -n 64
 # Every quantized weight in 8 bits, for example a Q4_K_M embedding model
 GGML_OPENVINO_NPU_REQUANT_POLICY=int8 ./build/ReleaseOV/bin/llama-embedding -m ~/models/<embedding-model>-Q4_K_M.gguf -p "Hello world"
+# Every quantized weight in 8 bits, for a small Q4_K_M model: perplexity close to the ggml CPU backend, slower decode
+GGML_OPENVINO_NPU_REQUANT_POLICY=int8 ./build/ReleaseOV/bin/llama-perplexity -m ~/models/Qwen3.5-0.8B-Q4_K_M.gguf -f wikitext-2-raw/wiki.test.raw -c 512 --chunks 4
 ```
 
 Measured on the NPU of an Intel(R) Core(TM) Ultra 7 356H (Panther Lake, 16 GB), OpenVINO 2026.5.0, with `llama-bench -p 256 -n 64 -r 3` and `llama-perplexity -f wikitext-2-raw/wiki.test.raw -c 256 -b 256 --chunks 16`. The reference is the ggml CPU backend (`-dev none`):
@@ -961,6 +963,8 @@ Notes:
 
 - The setting is part of the compiled model cache key. With `GGML_OPENVINO_COMPILED_MODEL_CACHE_DIR`, the first run after a change compiles each NPU model again.
 - To find the `Q8_0` tensors of a file, list its tensor types, for example with `gguf-py`: `python3 gguf-py/gguf/scripts/gguf_dump.py <model>.gguf | grep Q8_0`.
+- Small `Q4_K_M` models lose the most accuracy with the default 4-bit weights, for example Qwen3-0.6B, Qwen3.5-0.8B, Llama-3.2-1B and gemma-4-E2B. With `int8`, the perplexity of Qwen3.5-0.8B, Qwen3.5-2B and gemma-4-E2B is close to the ggml CPU backend.
+- `int8` on a `Q4_K_M` model: prompt processing is usually faster, and decode is slower. The decode cost depends on the model and on the NPU: Lunar Lake and Panther Lake differ.
 
 ## Large MoE models
 

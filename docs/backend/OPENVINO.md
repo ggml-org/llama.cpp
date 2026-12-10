@@ -397,7 +397,7 @@ Notes:
   - unset: `Q8_0` weights stay 8-bit (`Q8_0_C`). The other quantized weights use `group-128`.
   - `group-128`: every quantized weight 4-bit, `Q8_0` included (`Q4_0_128`, or `Q4_0_C` when the row width is not a multiple of 128). Faster decode for `Q8_0` weights, lower accuracy.
   - `channel-wise`: every quantized weight `Q4_0_C`. Lower accuracy than `group-128`.
-  - `int8`: the quantized weights become 8-bit (`Q8_0_C`), `Q4_K` and `Q6_K` included. Higher accuracy, for example for `Q4_K_M` embedding models. Slower decode.
+  - `int8`: the quantized weights become 8-bit (`Q8_0_C`), `Q4_K` and `Q6_K` included. Higher accuracy, for example for `Q4_K_M` embedding models and small models (see [NPU weight precision](../../ggml/src/ggml-openvino/dev_doc/COOKBOOK.md#npu-weight-precision)). Slower decode.
   - `Q2_0` weights, the token embedding and the output weight keep their own layouts, and weights with fewer than 16 rows (the classifier head of a reranking model) become `F16`, whatever the value. See [Weight layouts](../../ggml/src/ggml-openvino/dev_doc/README.md#weight-layouts).
   - Measurements and commands: [NPU weight precision](../../ggml/src/ggml-openvino/dev_doc/COOKBOOK.md#npu-weight-precision).
 - `GGML_OPENVINO_ROPE_SINCOS`: f16 angles lose accuracy at long positions.
