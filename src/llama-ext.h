@@ -116,6 +116,9 @@ LLAMA_API ggml_backend_dev_t llama_model_get_device(const struct llama_model * m
 
 LLAMA_API llama_memory_breakdown llama_get_memory_breakdown(const struct llama_context * ctx);
 
+// RAM that the system can give without swapping: MemAvailable, or less under a cgroup memory limit, 0 if unknown
+LLAMA_API size_t llama_mem_available();
+
 LLAMA_API std::vector<ggml_tensor *> llama_memory_get_tensors(const llama_memory_t mem);
 
 // the backend buffers that a state write of this memory would touch - empty caches report none
