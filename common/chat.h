@@ -535,6 +535,7 @@ struct common_chat_prompt_preset {
     bool has_context        = false; // the preset already handles the context, use preset.user
     bool media_first        = false; // the media goes before the user text
     bool needs_audio_length = false; // the user text depends on the audio length, call again with it
+    std::string assistant_prefix;    // start of the assistant turn, put in the prompt
 };
 
 // audio_length: in seconds, 0 if unknown

@@ -2257,22 +2257,30 @@ static void test_convert_transcriptions_to_chatcmpl() {
 
     assert_equals((size_t)1, out_files.size());
 
-    // a supplied language must not be appended back into the user turn
-    {
-        json input_lang = json::parse(R"({
-            "model": "qwen3-asr",
-            "prompt": "previous segment transcript",
-            "language": "ja"
-        })");
+    // a supplied language must not be appended back into the user turn, a known one starts the assistant turn
+    auto convert_lang = [&](const std::string & language) {
+        json input_lang = {
+            { "model", "qwen3-asr" },
+            { "prompt", "previous segment transcript" },
+            { "language", language },
+        };
         std::vector<raw_buffer> out_files_lang;
-        json result_lang = convert_transcriptions_to_chatcmpl(input_lang, tmpls.get(), in_files, out_files_lang);
-        const auto & messages_lang = result_lang.at("messages");
-        assert_equals((size_t)2, messages_lang.size());
+        json messages_lang = convert_transcriptions_to_chatcmpl(input_lang, tmpls.get(), in_files, out_files_lang).at("messages");
         assert_equals(std::string("previous segment transcript"), messages_lang[0].at("content").get<std::string>());
         const auto user_lang = content_text(messages_lang[1].at("content"));
         assert_not_contains(user_lang, "previous segment transcript");
         assert_not_contains(user_lang, "language");
+        return messages_lang;
+    };
+    for (const auto & [language, name] : std::vector<std::pair<std::string, std::string>>{
+             { "ja", "Japanese" }, { "en-US", "English" }, { "Cantonese", "Cantonese" } }) {
+        const json messages_lang = convert_lang(language);
+        assert_equals((size_t)3, messages_lang.size());
+        assert_equals(std::string("assistant"), messages_lang[2].at("role").get<std::string>());
+        assert_equals("language " + name + "<asr_text>", messages_lang[2].at("content").get<std::string>());
     }
+    // an unsupported language is left to detection
+    assert_equals((size_t)2, convert_lang("xx").size());
 
     // no prompt means no system message and an audio-only user turn
     {
