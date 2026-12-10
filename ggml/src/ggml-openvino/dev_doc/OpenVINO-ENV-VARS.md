@@ -188,8 +188,7 @@ Notes:
   - With `GGML_OPENVINO_NPU_KV_ON_DEMAND=1`: the KV cache buffer.
   - Buffers whose Level Zero allocation fails.
 - `GGML_OPENVINO_COMPILE_MEM_SPILL` and `GGML_OPENVINO_COMPILE_MEM_SPILL_DIR` are not part of the compiled model cache key. The backend ignores both in cache-only mode.
-- `GGML_OPENVINO_RELEASE_WEIGHTS`: the compiled model keeps its own copy of the weights. Before a new compile or a host read, the backend writes the released weights again from the model file.
-- `GGML_OPENVINO_RELEASE_WEIGHTS` follows `GGML_OPENVINO_MEMORY_OPTIMIZE` when that is set. It is off with `-lm none` and in cache-only mode. Linux and Windows.
+- `GGML_OPENVINO_RELEASE_WEIGHTS` (Linux and Windows): the compiled model keeps its own copy of the weights. Before a new compile or a host read, the backend writes the released weights again from the model file. It is off with `-lm none` and in cache-only mode.
 - `GGML_OPENVINO_LAZY_HOST_THRESHOLD_MB` has two roles. With `GGML_OPENVINO_SELF_CONTAINED_MMAP=1`, buffers of this size or larger use demand-zero memory, or the `GGML_OPENVINO_COMPILE_MEM_SPILL` files when the spill is on. On Windows NPU with the spill on, buffers of this size or larger use the spill files. Both roles apply to any buffer of that size, also the KV cache and compute buffers: the backend does not know what a buffer holds when it allocates it. To keep a large KV cache in Level Zero host memory, set `GGML_OPENVINO_LAZY_HOST_THRESHOLD_MB` above the KV cache size.
 
 ## Experimental options
@@ -208,11 +207,12 @@ Most of these options are off by default. They are not validated for general use
 | `GGML_OPENVINO_NPU_DECODE_UNFOLD` | NPU | Boolean | `0` | Set `NPUW_UNFOLD_IREQS=YES` on the decode graph only. |
 | `GGML_OPENVINO_NPU_MOE_DEVICE_ROUTED` | NPU | Boolean | `0` | MoE models: the single-token decode graph selects the routed experts on the device. See the notes. |
 | `GGML_OPENVINO_NPU_KV_ON_DEMAND` | NPU | Boolean | `0` | Keep the ggml KV buffer non-resident and bind per-layer storage that grows with the rows in use. |
+
 Notes:
 
 - `GGML_OPENVINO_ENABLE_FALLBACK`: by default, the backend treats every graph as a complete model graph. Partial graphs do not use the compiled model cache.
 - `GGML_OPENVINO_COMPILED_MODEL_CACHE_ONLY=1` cannot be used with `GGML_OPENVINO_ENABLE_FALLBACK=1` or `GGML_OPENVINO_FORCE_STATIC=1`: the backend aborts.
-- `GGML_OPENVINO_ENABLE_MXFP4_GATHER_MATMUL`: needs a GPU plugin that runs `GatherMatmulCompressed` with f4e2m1 weights (openvino#39555); without it the GPU graph fails to compile. Off, MXFP4 experts keep their 17-byte blocks and are decoded in the graph. Layout: [MXFP4 expert weights](README.md#mxfp4-expert-weights).
+- `GGML_OPENVINO_ENABLE_MXFP4_GATHER_MATMUL`: needs a GPU plugin that runs `GatherMatmulCompressed` with f4e2m1 weights ([openvinotoolkit/openvino#39555](https://github.com/openvinotoolkit/openvino/pull/39555)); without it the GPU graph fails to compile. Off, MXFP4 experts keep their 17-byte blocks and are decoded in the graph. Layout: [MXFP4 expert weights](README.md#mxfp4-expert-weights).
 - `GGML_OPENVINO_FORCE_STATIC`: use it to separate translation bugs from NPU plugin or driver problems.
 - `GGML_OPENVINO_FORCE_STATIC` also runs the NPU translation of MoE blocks. It computes every expert on the CPU or the GPU and is slow.
 - `GGML_OPENVINO_GDN_DECOMPOSE_CHUNK`: a power of 2 from 2 to 128. Other values use `16`.
@@ -224,6 +224,7 @@ Notes:
 - `GGML_OPENVINO_NPU_MOE_DEVICE_ROUTED`: the weights of the top-k experts are gathered by the router's indices before their dequantization (the scales on the expert axis), and only those experts are computed, as with the `DEVICE_ROUTED` MoE hint of the NPUW LLM pipeline. NPUW then isolates no experts: the decode graph gets `NPUW_ONLINE_PIPELINE=REP`, `NPUW_ONLINE_KEEP_BLOCK_SIZE=4` (the smallest repeating block that is kept: 4 layers, with the expert weights as function inputs read from the weights bank) and `NPUW_UNFOLD_IREQS=YES`. Prefill stays host-routed. The option is part of the key of the compiled model cache when set. Without it the decode graph computes all experts per token batch and NPUW routes them on the host. If the NPU compile of the decode graph fails, the error says so and names the option. On a 32 GB machine with an 18 GB NPU shared memory limit, a 35B model with group-128 weights runs out of NPU shared memory in this mode; `GGML_OPENVINO_NPU_REQUANT_POLICY=channel-wise` needs less.
 - `GGML_OPENVINO_NPU_KV_ON_DEMAND`: with it, a large `-c` costs memory only for the context that is reached. `llama-perplexity` fails with it.
 - The KV layout of `GGML_OPENVINO_NPU_KV_ON_DEMAND`: [KV windows on the NPU](README.md#kv-windows-on-the-npu).
+
 ## Deprecated: stateful execution
 
 The variable below applies only to stateful execution (`GGML_OPENVINO_STATEFUL_EXECUTION=1`), which is deprecated. See [Deprecated](../../../../docs/backend/OPENVINO.md#deprecated).
@@ -274,7 +275,7 @@ Notes:
 - Graphs without a KV cache compile without NPUW: the backend removes `NPU_USE_NPUW` and the `NPUW_*` keys for them.
 - Compiled model cache on the NPU: see [NPU: gemma-4 E2B example](COOKBOOK.md#npu-gemma-4-e2b-example).
 
-Graphs with a MoE block (softmax router and SwiGLU experts, translated into the batched form that NPUW recognises) also get the properties below, and `NPUW_UNFOLD_IREQS=NO`. They make NPUW run only the routed experts, with the router on the host (the `HOST_ROUTED` mode of `NPUW_LLM_*_MOE_HINT`). `GGML_OPENVINO_NPU_CONFIG` can change them.
+Graphs with a MoE block (softmax router and SwiGLU experts, translated into the batched form that NPUW recognises) also get the properties below, and `NPUW_UNFOLD_IREQS=NO`. They make NPUW run only the routed experts, with the router on the host (the `HOST_ROUTED` mode of `NPUW_LLM_*_MOE_HINT`). `GGML_OPENVINO_NPU_CONFIG` can change them. The decode graph with `GGML_OPENVINO_NPU_MOE_DEVICE_ROUTED=1` is an exception: see its note in [Experimental options](#experimental-options).
 
 | Property | Type | Backend default | OpenVINO default | Description |
 |---|---|---|---|---|

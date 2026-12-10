@@ -855,7 +855,7 @@ Pick the setting for your case:
 |---|---|
 | GPU or CPU, large model, Linux: the lowest peak, also when RAM is free | `GGML_OPENVINO_COMPILE_MEM_SPILL=0.1` |
 | GPU or CPU: spill only when RAM runs out | `GGML_OPENVINO_COMPILE_MEM_SPILL=1` |
-| GPU, Linux | nothing: `GGML_OPENVINO_RELEASE_WEIGHTS=1` is the default |
+| GPU | nothing: `GGML_OPENVINO_RELEASE_WEIGHTS=1` is the default |
 | CPU, MoE model | `GGML_OPENVINO_REDUCE_COMPILE_MEM=1` |
 | All of the above at once | `GGML_OPENVINO_MEMORY_OPTIMIZE=1` |
 | CPU or GPU, the same model started again and again | cache-only mode: [CPU and GPU](#cpu-and-gpu) |
@@ -890,7 +890,7 @@ Verify, with `-lv 4`:
 
 - Spill: the log shows `buffer spilled to <directory> (<N> MB, file-backed)`. With a fraction, it also shows `at most <N> of <M> MB of the spilled weights stay in RAM`.
 - Too little disk space or a tmpfs directory gives a warning, and the backend uses RAM.
-- GPU on Linux: the log shows `released <N> MB of host weight buffers` (`GGML_OPENVINO_RELEASE_WEIGHTS=1`, the default).
+- GPU: the log shows `released <N> MB of host weight buffers` (`GGML_OPENVINO_RELEASE_WEIGHTS=1`, the default).
 
 Notes:
 
@@ -974,6 +974,7 @@ Requirements:
 - A 32 GB system, and a small context. The model needs nearly all of the RAM. The backend and NPUW each hold a copy of the weights (about 18 GB each). The NPU can address 18 GB of the shared memory.
 - Tested with `Qwen_Qwen3.6-35B-A3B-Q4_0.gguf` on Panther Lake (Windows) and Lunar Lake (Windows, Ubuntu) systems with 32 GB.
 - NPUW runs only the routed experts for each token, with the router on the host. See [Known Limitations](../../../../docs/backend/OPENVINO.md#known-limitations).
+- Experimental: `GGML_OPENVINO_NPU_MOE_DEVICE_ROUTED=1` selects the experts on the device in the decode graph. See its note in [Experimental options](OpenVINO-ENV-VARS.md#experimental-options).
 
 Linux:
 

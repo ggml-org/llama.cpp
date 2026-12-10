@@ -163,7 +163,7 @@ All devices:
 - `FP16` and `BF16` tensors are used as they are.
 - A quantized token embedding (`token_embd.weight`) and output weight (`output.weight`) are converted to `Q8_0_C`, except `Q2_0`.
 - `Q2_0` tensors stay 2-bit, with one scale per 64 weights, also for the token embedding and output weight. A `Q2_0` tensor that stores each scale twice (from a group-128 checkpoint) loads at group 128.
-- `MXFP4` MoE expert tensors stay packed, with one E8M0 scale per 32 weights.
+- `MXFP4` MoE expert tensors stay packed, with one E8M0 scale per 32 weights. On the GPU, `GGML_OPENVINO_ENABLE_MXFP4_GATHER_MATMUL=1` splits them into planes: see [MXFP4 expert weights](#mxfp4-expert-weights).
 
 CPU and GPU:
 
@@ -196,11 +196,11 @@ Layout names:
 
 ## MXFP4 expert weights
 
-With `GGML_OPENVINO_ENABLE_MXFP4_GATHER_MATMUL`, MXFP4 expert weights are extracted once during loading into backend-buffer planes: 16 bytes of adjacent F4 pairs and one F32 scale (4 bytes) per 32 weights, with an aligned scale-plane offset. The raw 17-byte blocks are not retained in the regular backend weight buffer. The fallback graph and GPU conversion pass share these planes; the pass only creates Constant views and graph nodes, without allocating or converting weight data.
+With `GGML_OPENVINO_ENABLE_MXFP4_GATHER_MATMUL=1` (GPU only), MXFP4 expert weights are extracted once during loading into backend-buffer planes: 16 bytes of adjacent F4 pairs and one F32 scale (4 bytes) per 32 weights, with an aligned scale-plane offset. The raw 17-byte blocks are not retained in the regular backend weight buffer. The fallback graph and GPU conversion pass share these planes; the pass only creates Constant views and graph nodes, without allocating or converting weight data.
 
 Non-backend weights and self-contained-blob paths that preserve raw bytes still require separate extracted storage. Source GGUF mappings can also remain mapped; load-time extraction does not unmap those files.
 
-Without it, the backend keeps the raw 17-byte blocks, and `MUL_MAT_ID` decodes the selected experts with lookup tables. On the GPU, a `MUL_MAT_ID` whose decoded experts would exceed 1 GiB runs on the CPU backend.
+Without it, and on the CPU and the NPU, the backend keeps the raw 17-byte blocks, and `MUL_MAT_ID` decodes the selected experts with lookup tables. On the GPU, a `MUL_MAT_ID` whose decoded experts would exceed 1 GiB runs on the CPU backend.
 
 ## Compiled model cache
 
@@ -224,6 +224,7 @@ Without it, the backend keeps the raw 17-byte blocks, and `MUL_MAT_ID` decodes t
 
 - CPU and GPU: each blob holds its weights, so it can approach the model size for each compiled graph. Import still reads the blob and initializes the device.
 - NPU: weightless blobs plus one shared weights file. Graphs without a KV cache (cacheless graphs) compile without NPUW, so the NPU does not cache them.
+- NPU: a weightless blob that fails to import is removed with its manifest, and the next run builds it again. An import that runs out of host or device memory keeps the entry, and the error names the blob.
 - Compatible prefill and decode graphs share one blob and manifest. A graph with different ports or incompatible shapes gets an exact entry instead (`compiled_graph_key()` with the disk-cache form).
 - The backend writes the blob and the manifest to temporary files, then renames the blob first and the manifest last. So an interrupted export is not a cache hit.
 - Changing only the dynamic token or KV sizes does not require a new entry.
