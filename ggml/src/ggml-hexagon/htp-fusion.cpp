@@ -80,14 +80,20 @@ static bool fuse_allreduce_add(const ggml_hexagon_session * sess, htp_opnode & p
     const ggml_tensor * cur_src0   = cur.inputs[0];
     const ggml_tensor * cur_src1   = cur.inputs[1];
     const ggml_tensor * add_dst    = cur.dst();
+    const ggml_tensor * ar_input   = nullptr;
     const ggml_tensor * res_tensor = nullptr;
     if (htp_same_tensor_data(cur_src0, ar_local)) {
+        ar_input   = cur_src0;
         res_tensor = cur_src1;
     } else if (htp_same_tensor_data(cur_src1, ar_local)) {
+        ar_input   = cur_src1;
         res_tensor = cur_src0;
     } else {
         return false;
     }
+
+    // the fused kernel walks ar_local in its own layout, so the add must read it with the same layout (not e.g. a permuted view of it)
+    if (!ggml_are_same_shape(ar_input, ar_local) || !ggml_are_same_stride(ar_input, ar_local)) return false;
 
     if (ar_local->type != res_tensor->type || ar_local->type != add_dst->type) return false;
 
