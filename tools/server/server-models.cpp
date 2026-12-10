@@ -2531,8 +2531,18 @@ void server_models_routes::init_routes() {
                 // TODO: add other fields from the GGUF metadata
             };
 
-            if (meta.n_ctx_train > 0) {
-                model_info["context_length"] = meta.n_ctx_train;
+            // context_length is what clients size their requests with, so report
+            // the allocated n_ctx of a running instance, not the trained maximum
+            uint32_t context_length = meta.n_ctx_train;
+            if (meta.is_running() && meta.loaded_info.is_object()) {
+                const json & child_meta = json_value(meta.loaded_info, "meta", json::object());
+                const uint32_t n_ctx    = json_value(child_meta, "n_ctx", uint32_t(0));
+                if (n_ctx > 0) {
+                    context_length = n_ctx;
+                }
+            }
+            if (context_length > 0) {
+                model_info["context_length"] = context_length;
             }
 
             if (models.sched->memory_enabled()) {

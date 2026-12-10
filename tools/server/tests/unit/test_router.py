@@ -133,6 +133,20 @@ def test_router_unload_model_wait():
     assert unload_res.status_code == 200
     assert _get_model_status(model_a) == "unloaded"
     _load_model_and_wait(model_b)
+def test_router_models_context_length():
+    """The top-level context_length of a loaded model is its allocated n_ctx, not n_ctx_train."""
+    global server
+    server.start()
+    model_id = "ggml-org-dev/tinygemma3-GGUF:Q8_0"
+
+    _load_model_and_wait(model_id)
+
+    res = server.make_request("GET", "/models")
+    assert res.status_code == 200
+    entry = next(item for item in res.body["data"] if item["id"] == model_id)
+    # precondition: this model trains on more context than the router allocates
+    assert entry["meta"]["n_ctx_train"] > entry["meta"]["n_ctx"]
+    assert entry["context_length"] == entry["meta"]["n_ctx"]
 
 
 def test_router_models_max_evicts_lru():
