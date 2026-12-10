@@ -1295,14 +1295,14 @@ static void test_sched_share_buffers() {
     auto [ctx_b, graph_b, ctx_b_ptr] = make_context();
     ggml_tensor * out_b = make_scale_graph(ctx_b, graph_b, 16);
 
-    GGML_ASSERT(!ggml_backend_sched_graph_is_valid(sched_b.get()));
+    GGML_ASSERT(!ggml_backend_sched_reuse_graph(sched_b.get()));
     GGML_ASSERT(ggml_backend_sched_alloc_graph(sched_b.get(), graph_b));
     GGML_ASSERT(backend.context->allocated_total() == size_a);
     GGML_ASSERT(out_b->buffer == out_a->buffer);
 
     // both graphs stay allocated
-    GGML_ASSERT(ggml_backend_sched_graph_is_valid(sched_a.get()));
-    GGML_ASSERT(ggml_backend_sched_graph_is_valid(sched_b.get()));
+    GGML_ASSERT(ggml_backend_sched_reuse_graph(sched_a.get()));
+    GGML_ASSERT(ggml_backend_sched_reuse_graph(sched_b.get()));
 
     // a larger graph grows the shared buffer: the old one is freed first, and the graph of A is no longer allocated
     auto [ctx_c, graph_c, ctx_c_ptr] = make_context();
@@ -1314,8 +1314,8 @@ static void test_sched_share_buffers() {
     GGML_ASSERT(size_c > size_a);
     GGML_ASSERT(backend.context->buffers.size() == 1);
     GGML_ASSERT(backend.context->peak == size_c);
-    GGML_ASSERT(!ggml_backend_sched_graph_is_valid(sched_a.get()));
-    GGML_ASSERT(ggml_backend_sched_graph_is_valid(sched_b.get()));
+    GGML_ASSERT(!ggml_backend_sched_reuse_graph(sched_a.get()));
+    GGML_ASSERT(ggml_backend_sched_reuse_graph(sched_b.get()));
 
     // A builds its graph again (the old tensors point to the freed buffer) and allocates it in the grown buffer, B keeps its graph
     auto [ctx_a2, graph_a2, ctx_a2_ptr] = make_context();
@@ -1325,7 +1325,7 @@ static void test_sched_share_buffers() {
     GGML_ASSERT(ggml_backend_sched_alloc_graph(sched_a.get(), graph_a2));
     GGML_ASSERT(backend.context->allocated_total() == size_c);
     GGML_ASSERT(out_a2->buffer == out_c->buffer);
-    GGML_ASSERT(ggml_backend_sched_graph_is_valid(sched_b.get()));
+    GGML_ASSERT(ggml_backend_sched_reuse_graph(sched_b.get()));
 
     // the buffer is freed with the last owner of the set
     sched_a.reset();
@@ -1358,8 +1358,8 @@ static void test_sched_share_buffers_reset() {
     GGML_ASSERT(ggml_backend_sched_alloc_graph(sched_a.get(), graph_a));
 
     GGML_ASSERT(ggml_backend_sched_alloc_graph(sched_b.get(), graph_b));
-    GGML_ASSERT(!ggml_backend_sched_graph_is_valid(sched_a.get()));
-    GGML_ASSERT(ggml_backend_sched_graph_is_valid(sched_b.get()));
+    GGML_ASSERT(!ggml_backend_sched_reuse_graph(sched_a.get()));
+    GGML_ASSERT(ggml_backend_sched_reuse_graph(sched_b.get()));
 
     // the tensors of graph_a are already allocated, so A builds its graph again
     auto [ctx_a2, graph_a2, ctx_a2_ptr] = make_context();
@@ -1367,8 +1367,8 @@ static void test_sched_share_buffers_reset() {
 
     ggml_backend_sched_reset(sched_a.get());
     GGML_ASSERT(ggml_backend_sched_alloc_graph(sched_a.get(), graph_a2));
-    GGML_ASSERT(ggml_backend_sched_graph_is_valid(sched_a.get()));
-    GGML_ASSERT(!ggml_backend_sched_graph_is_valid(sched_b.get()));
+    GGML_ASSERT(ggml_backend_sched_reuse_graph(sched_a.get()));
+    GGML_ASSERT(!ggml_backend_sched_reuse_graph(sched_b.get()));
 }
 
 int main() {

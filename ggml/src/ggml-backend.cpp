@@ -2678,9 +2678,9 @@ void ggml_backend_sched_set_buffers(ggml_backend_sched_t sched, ggml_gallocr_buf
     sched->is_alloc = false;
 }
 
-bool ggml_backend_sched_graph_is_valid(ggml_backend_sched_t sched) {
+bool ggml_backend_sched_reuse_graph(ggml_backend_sched_t sched) {
     GGML_ASSERT(sched);
-    return sched->is_alloc && ggml_gallocr_alloc_is_valid(sched->galloc);
+    return sched->is_alloc && ggml_gallocr_reuse_graph(sched->galloc);
 }
 
 bool ggml_backend_sched_alloc_graph(ggml_backend_sched_t sched, struct ggml_cgraph * graph) {

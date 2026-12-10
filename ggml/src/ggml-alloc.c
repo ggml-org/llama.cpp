@@ -625,7 +625,7 @@ bool ggml_gallocr_buffers_shared(ggml_gallocr_t galloc) {
     return galloc->bufs->n_users > 1;
 }
 
-bool ggml_gallocr_alloc_is_valid(ggml_gallocr_t galloc) {
+bool ggml_gallocr_reuse_graph(ggml_gallocr_t galloc) {
     return galloc->alloc_gen == galloc->bufs->gen;
 }
 

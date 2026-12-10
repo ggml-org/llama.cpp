@@ -87,9 +87,9 @@ GGML_API void ggml_gallocr_set_buffers(ggml_gallocr_t galloc, ggml_gallocr_buffe
 // true if another allocator uses the buffers of galloc
 GGML_API bool ggml_gallocr_buffers_shared(ggml_gallocr_t galloc);
 
-// false if there is no graph allocated by ggml_gallocr_alloc_graph, or if an allocator that uses the same buffers
-// reallocated them (or reset them, when the reset frees tensor state) after it
-GGML_API bool ggml_gallocr_alloc_is_valid(ggml_gallocr_t galloc);
+// use again the graph allocated by the last ggml_gallocr_alloc_graph
+// false if there is none, or if an allocator that uses the same buffers reallocated them (or reset them, when the reset frees tensor state) after it
+GGML_API bool ggml_gallocr_reuse_graph(ggml_gallocr_t galloc);
 
 // Utils
 // Create a buffer and allocate all the tensors in a ggml_context
