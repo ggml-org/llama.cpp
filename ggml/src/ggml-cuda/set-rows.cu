@@ -54,7 +54,7 @@ static __global__ void k_set_rows_quant(const src_t * __restrict__ src0,
     const int64_t i10 = i01;
 
     ggml_cuda_pdl_sync();
-    const int64_t dst_row = *(src1 + i10*s10 + i11*s11 + i12*s12);
+    const int64_t dst_row = src1 ? *(src1 + i10*s10 + i11*s11 + i12*s12) : i01;
 
     const src_t * src0_row = src0 + i01*s01 + i02*s02 + i03*s03;
     block_type * dst_row_ptr = dst + (dst_row*s1 + i02*s2 + i03*s3) / sizeof(block_type);
@@ -172,7 +172,7 @@ static __global__ void k_set_rows(const src_t * src0_ptr,
     const int64_t i10 = i01;
 
     ggml_cuda_pdl_sync();
-    const int64_t dst_row = *(src1 + i10*s10 + i11*s11 + i12*s12);
+    const int64_t dst_row = src1 ? *(src1 + i10*s10 + i11*s11 + i12*s12) : i01;
     ggml_cuda_pdl_lc();
 
     const src_t * src0_row = src0 + i01*s01 + i02*s02 + i03*s03;
@@ -392,13 +392,28 @@ void set_rows_cuda<half, int64_t>(ggml_backend_cuda_context & ctx, const ggml_te
     }
 }
 
-void ggml_cuda_op_set_rows(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
-    const ggml_tensor * src0 = dst->src[0];
-    const ggml_tensor * src1 = dst->src[1];
+template <typename idx_t>
+static __global__ void scatter_rows_mapped_u4(
+        const char * __restrict__ src,
+        char * __restrict__ dst,
+        const idx_t * __restrict__ rows,
+        const int64_t n_rows,
+        const size_t row_bytes,
+        const int64_t s10) {
+    const int64_t r = blockIdx.x;
+    if (r >= n_rows) {
+        return;
+    }
+    const int64_t dst_row = rows[r * s10];
+    const uint4 * s = (const uint4 *)(src + (size_t)r * row_bytes);
+    uint4 * d = (uint4 *)(dst + (size_t)dst_row * row_bytes);
+    const int n_vec = (int)(row_bytes / 16);
+    for (int i = threadIdx.x; i < n_vec; i += blockDim.x) {
+        d[i] = s[i];
+    }
+}
 
-    GGML_ASSERT(src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_BF16 || (src0->type == GGML_TYPE_F16 && dst->type == GGML_TYPE_F16));
-    GGML_ASSERT(src1->type == GGML_TYPE_I64 || src1->type == GGML_TYPE_I32);
-
+static void dispatch_set_rows_cuda(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
     if (src0->type == GGML_TYPE_F32) {
         if (src1->type == GGML_TYPE_I64) {
             set_rows_cuda<float, int64_t>(ctx, src0, src1, dst);
@@ -420,4 +435,49 @@ void ggml_cuda_op_set_rows(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     } else {
         GGML_ABORT("unsupported type %s", ggml_type_name(src0->type));
     }
+}
+
+void ggml_cuda_op_set_rows(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const ggml_tensor * src0 = dst->src[0];
+    const ggml_tensor * src1 = dst->src[1];
+
+    GGML_ASSERT(src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_BF16 || (src0->type == GGML_TYPE_F16 && dst->type == GGML_TYPE_F16));
+    GGML_ASSERT(src1->type == GGML_TYPE_I64 || src1->type == GGML_TYPE_I32);
+
+    // stage writes to CUDA_Mapped buffers in VRAM first so quantized/narrow stores avoid uncoalesced PCIe writes
+    ggml_backend_buffer_t dst_buf = dst->view_src ? dst->view_src->buffer : dst->buffer;
+    if (ggml_backend_buffer_is_cuda_mapped(dst_buf) &&
+            dst->ne[2] == 1 && dst->ne[3] == 1 &&
+            src0->ne[2] == 1 && src0->ne[3] == 1 &&
+            src0->ne[1] > 0 && dst->nb[1] % 16 == 0 && ((uintptr_t)dst->data % 16 == 0)) {
+        const int64_t n_rows = src0->ne[1];
+        const size_t row_bytes = dst->nb[1];
+        ggml_cuda_pool_alloc<char> stage(ctx.pool(), (size_t)n_rows * row_bytes);
+
+        ggml_tensor tmp_dst = *dst;
+        tmp_dst.ne[1]    = n_rows;
+        tmp_dst.nb[2]    = (size_t)n_rows * row_bytes;
+        tmp_dst.nb[3]    = tmp_dst.nb[2];
+        tmp_dst.data     = stage.ptr;
+        tmp_dst.view_src = nullptr;
+        tmp_dst.buffer   = nullptr;
+
+        ggml_tensor null_src1 = *src1;
+        null_src1.data = nullptr;
+
+        dispatch_set_rows_cuda(ctx, src0, &null_src1, &tmp_dst);
+
+        cudaStream_t stream = ctx.stream();
+        if (src1->type == GGML_TYPE_I64) {
+            scatter_rows_mapped_u4<int64_t><<<(unsigned int)n_rows, 32, 0, stream>>>(
+                stage.ptr, (char *)dst->data, (const int64_t *)src1->data, n_rows, row_bytes, src1->nb[0] / sizeof(int64_t));
+        } else {
+            scatter_rows_mapped_u4<int32_t><<<(unsigned int)n_rows, 32, 0, stream>>>(
+                stage.ptr, (char *)dst->data, (const int32_t *)src1->data, n_rows, row_bytes, src1->nb[0] / sizeof(int32_t));
+        }
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
+
+    dispatch_set_rows_cuda(ctx, src0, src1, dst);
 }
