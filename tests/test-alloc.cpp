@@ -1191,6 +1191,29 @@ static void test_view_init_after_max_size_split() {
     GGML_ASSERT(view1->view_src == parent);
 }
 
+// a graph with more nodes than the initial size of the scheduler grows it in place
+static void test_sched_grow_graph_size() {
+    dummy_backend backend = dummy_backend_init(SIZE_MAX);
+    ggml_backend_t             backend_ptr = &backend.context->backend;
+    ggml_backend_buffer_type_t buft        = &backend.buffer_type;
+
+    ggml_backend_sched_ptr sched(ggml_backend_sched_new(&backend_ptr, &buft, 1, 16, false, false));
+
+    auto [ctx, graph, ctx_ptr] = make_context();
+    ggml_tensor * x = make_input_with_size(ctx, 64);
+    for (int i = 0; i < 40; i++) {
+        x = ggml_scale(ctx, x, 2.0f);
+    }
+    ggml_set_output(x);
+    ggml_build_forward_expand(graph, x);
+    GGML_ASSERT(graph->n_nodes + graph->n_leafs > 16);
+
+    GGML_ASSERT(ggml_backend_sched_reserve(sched.get(), graph));
+    ggml_backend_sched_reset(sched.get());
+    GGML_ASSERT(ggml_backend_sched_alloc_graph(sched.get(), graph));
+    GGML_ASSERT(x->buffer != NULL);
+}
+
 static void run(const char * name, void (*f)()) {
     printf("%s ", name);
     fflush(stdout);
@@ -1214,6 +1237,7 @@ int main() {
     run("test_reallocation", test_reallocation);
     run("test_graph_optimize_alloc_dep", test_graph_optimize_alloc_dep);
     run("test_graph_optimize_scratch", test_graph_optimize_scratch);
+    run("test_sched_grow_graph_size", test_sched_grow_graph_size);
     run("test_buft_alloc_buffer_n_single_buffer", test_buft_alloc_buffer_n_single_buffer);
     run("test_buft_alloc_buffer_n_multi_buffer", test_buft_alloc_buffer_n_multi_buffer);
     run("test_buft_alloc_buffer_n_zero_size", test_buft_alloc_buffer_n_zero_size);
