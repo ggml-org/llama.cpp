@@ -242,7 +242,6 @@ struct case_mamba_replay : ctx_test {
                     }
                 }
                 auto * b = batch.get();
-                CTX_REQUIRE(llama_batch_ext_set_verify(b, 0) && llama_batch_ext_set_verify(b, 1), "invalid verification sequences");
                 CTX_REQUIRE(llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, b) == 0, "verification failed");
             }
             for (llama_seq_id s = 0; s < 2; ++s) {

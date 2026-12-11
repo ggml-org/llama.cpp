@@ -5972,9 +5972,7 @@ struct test_ssm_scan_replay_verify : public test_ssm_scan_replay_error {
     ggml_tensor * build_graph(ggml_context * ctx) override {
         build_inputs(ctx, max_query);
         const int64_t capacity = window + max_query;
-        // Read the current state without advancing S; exercise the in-place checkpoint on a separate copy.
-        auto * snapshot = ggml_ssm_replay_checkpoint(ctx, s, A, counts, x_cache, dt_cache, B_cache, window, 0);
-        auto * cp = ggml_ssm_replay_checkpoint(ctx, ggml_dup(ctx, s), A, counts, x_cache, dt_cache, B_cache, window, n_seq_tokens);
+        auto * cp = ggml_ssm_replay_checkpoint(ctx, s, A, counts, x_cache, dt_cache, B_cache, window, n_seq_tokens);
         indices = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_seq_tokens, n_seqs);
         ggml_tensor * history[] = { x_cache, dt_cache, B_cache };
         ggml_tensor * current[] = { x, ggml_softplus(ctx, dt), B };
@@ -5989,10 +5987,6 @@ struct test_ssm_scan_replay_verify : public test_ssm_scan_replay_error {
         auto * ids = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_seqs);
         auto * scan = ggml_ssm_scan(ctx, initial, x, dt, A, B, C, ids, 1);
         auto * diff = ggml_sub(ctx, y, ggml_view_1d(ctx, scan, ggml_nelements(y), 0));
-        auto * snapshot_error = ggml_sub(ctx, snapshot, initial);
-        auto * source_change = ggml_sgn(ctx, ggml_scale_bias(ctx, s, 1.0f, -2.0f));
-        diff = ggml_concat(ctx, diff, ggml_reshape_1d(ctx, snapshot_error, ggml_nelements(s)), 0);
-        diff = ggml_concat(ctx, diff, ggml_reshape_1d(ctx, source_change, ggml_nelements(s)), 0);
         const int64_t n_state = d_state*head_dim*n_head;
         for (int seq = 0; seq < 2; ++seq) {
             auto * actual = ggml_view_1d(ctx, cp, n_state, seq*cp->nb[3]);

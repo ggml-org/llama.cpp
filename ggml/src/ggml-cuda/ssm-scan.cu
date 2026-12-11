@@ -248,14 +248,14 @@ static __device__ __forceinline__ float ssm_replay_update(float s, float decay, 
 }
 
 template<int state>
-static __global__ void ssm_replay_checkpoint(float * s, const float * s0, const float * A, const int32_t * counts,
+static __global__ void ssm_replay_checkpoint(float * s, const float * A, const int32_t * counts,
         const float * x, const float * dt, const float * B, int64_t heads, int64_t width, int64_t groups, int capacity, int window, int64_t nt) {
     const int64_t seq = blockIdx.z, head = blockIdx.y, group = head/(heads/groups);
     const int h = counts[seq];
     const bool verify = capacity > window;
     if (h < 0 || (verify ? h > max(window, capacity-window) : h >= window)) { __trap(); }
     const int steps = h + (!verify && nt == 1);
-    if (nt > 0 && (steps == 0 || (verify ? nt <= capacity-window && h+nt <= window : nt == 1 && steps < window))) { return; }
+    if (steps == 0 || (verify ? nt <= capacity-window && h+nt <= window : nt == 1 && steps < window)) { return; }
 
     const int lane = threadIdx.x%WARP_SIZE, warps = blockDim.x/WARP_SIZE;
     for (int64_t m = blockIdx.x*warps + threadIdx.x/WARP_SIZE; m < width; m += gridDim.x*warps) {
@@ -264,7 +264,7 @@ static __global__ void ssm_replay_checkpoint(float * s, const float * s0, const 
         float acc[state/WARP_SIZE];
 #pragma unroll
         for (int n = 0; n < state/WARP_SIZE; ++n) {
-            acc[n] = s0[offset + n*WARP_SIZE];
+            acc[n] = s[offset + n*WARP_SIZE];
         }
         for (int j = 0; j < steps; ++j) {
             const int64_t t = seq*capacity + j;
@@ -1004,7 +1004,7 @@ static void ggml_cuda_op_ssm_replay_checkpoint(ggml_backend_cuda_context & ctx, 
     const int64_t blocks = (capacity > window ? 16 : 4)*ggml_cuda_info().devices[ctx.device].nsm;
     const int64_t tiles = std::min((width + warps-1)/warps, (blocks + heads*ns-1)/(heads*ns));
     kernel<<<dim3(tiles, heads, ns), warps*WARP_SIZE, 0, ctx.stream()>>>((float *) dst->data,
-            (const float *) dst->src[0]->data, (const float *) dst->src[3]->data, (const int32_t *) dst->src[5]->data, (const float *) dst->src[1]->data,
+            (const float *) dst->src[3]->data, (const int32_t *) dst->src[5]->data, (const float *) dst->src[1]->data,
             (const float *) dst->src[2]->data, (const float *) dst->src[4]->data, heads, width, dst->src[4]->ne[0]/capacity/state,
             capacity, window, ggml_get_op_params_i32(dst, 0));
 }

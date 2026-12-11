@@ -10392,12 +10392,8 @@ static void ggml_compute_forward_ssm_replay_checkpoint(const ggml_compute_params
         GGML_ASSERT(h >= 0 && (verify ? h <= max_pending : h < window));
         const int steps = h + (!verify && nt == 1);
         float * s = (float *) dst->data + i*width*state;
-        const float * s0 = (const float *) dst->src[0]->data + i*width*state;
         // Verification folds only the previously accepted rows, and keeps an exact fit.
-        if (steps == 0 || (nt > 0 && (verify ? nt <= capacity-window && h+nt <= window : nt == 1 && steps < window))) {
-            if (nt == 0) {
-                memcpy(s, s0, width*state*sizeof(float));
-            }
+        if (steps == 0 || (verify ? nt <= capacity-window && h+nt <= window : nt == 1 && steps < window)) {
             continue;
         }
         const float a = ((const float *) dst->src[3]->data)[head];
@@ -10408,7 +10404,7 @@ static void ggml_compute_forward_ssm_replay_checkpoint(const ggml_compute_params
             scale[j] = expf(a*dt[j*heads]);
         }
         for (int64_t m = 0; m < width; ++m) {
-            const float * current = s0 + m*state;
+            const float * current = s + m*state;
             for (int j = 0; j < steps; ++j) {
                 const float x_dt = x[j*heads*width + m]*dt[j*heads];
                 // Write the resident checkpoint once, after the last accepted row.

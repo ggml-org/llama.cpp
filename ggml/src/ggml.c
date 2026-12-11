@@ -5934,7 +5934,7 @@ struct ggml_tensor * ggml_ssm_replay_checkpoint(
         struct ggml_context * ctx, struct ggml_tensor * s, struct ggml_tensor * A, struct ggml_tensor * counts,
         struct ggml_tensor * x_cache, struct ggml_tensor * dt_cache, struct ggml_tensor * B_cache,
         int32_t window, int64_t n_tokens) {
-    GGML_ASSERT(window >= 1 && window <= 32 && n_tokens >= 0 && n_tokens <= INT32_MAX);
+    GGML_ASSERT(window >= 1 && window <= 32 && n_tokens > 0 && n_tokens <= INT32_MAX);
     GGML_ASSERT(s->type == GGML_TYPE_F32 && ggml_is_contiguous(s));
     const int64_t state = s->ne[0], width = s->ne[1], heads = s->ne[2], ns = s->ne[3];
     GGML_ASSERT(state > 0 && state <= INT_MAX && width > 0 && heads > 0 && ns > 0);
@@ -5951,7 +5951,7 @@ struct ggml_tensor * ggml_ssm_replay_checkpoint(
         GGML_ASSERT(fields[i]->ne[0] == capacity*sizes[i] && fields[i]->ne[1] == ns);
     }
 
-    struct ggml_tensor * result = n_tokens == 0 ? ggml_dup_tensor(ctx, s) : ggml_view_tensor(ctx, s);
+    struct ggml_tensor * result = ggml_view_tensor(ctx, s);
     result->op = GGML_OP_SSM_SCAN;
     result->src[0] = s;
     result->src[1] = x_cache;

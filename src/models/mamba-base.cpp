@@ -174,12 +174,12 @@ ggml_tensor * llm_build_mamba_base::build_mamba2_replay(llm_graph_input_rs * inp
         }
         counts = ggml_view_2d(ctx0, slots, 1, n_seqs, slots->nb[1], 0);
     }
-    const bool verify = inp->mamba_window > 0;
-    const int64_t K = verify ? std::min(n_tok, inp->n_pend) : 1;
-    auto * indices = verify ? inp->feature_dst : n_tok == 1 ? counts : nullptr;
+    const bool rollback = inp->mamba_window > 0;
+    const int64_t K = rollback ? std::min(n_tok, inp->n_pend) : 1;
+    auto * indices = rollback ? inp->feature_dst : n_tok == 1 ? counts : nullptr;
     ggml_tensor * staged[3];
     if (indices) {
-        const int64_t capacity = window + (verify ? inp->n_pend : 0);
+        const int64_t capacity = window + (rollback ? inp->n_pend : 0);
         ggml_tensor * current[] = {x, ggml_softplus(ctx0, dt), B};
         for (int i = 0; i < 3; ++i) {
             auto * cache = features[i];
@@ -191,27 +191,12 @@ ggml_tensor * llm_build_mamba_base::build_mamba2_replay(llm_graph_input_rs * inp
             staged[i] = ggml_reshape_2d(ctx0, cache, width*capacity, n_seqs);
         }
     }
-    auto * h = verify ? inp->rep_n : ggml_reshape_1d(ctx0, counts, n_seqs);
-    auto * prior = !verify && indices ? staged : features;
-    ggml_tensor * scan_state = nullptr;
-    if (verify && indices && !ubatch.is_verify) {
-        // Short ordinary batches also support rollback. Read the current state without advancing the checkpoint.
-        scan_state = ggml_ssm_replay_checkpoint(ctx0, state, A, h, prior[0], prior[1], prior[2], window, 0);
-        ggml_build_forward_expand(gf, scan_state);
-    }
+    auto * h = rollback ? inp->rep_n : ggml_reshape_1d(ctx0, counts, n_seqs);
+    auto * prior = !rollback && indices ? staged : features;
     state = ggml_ssm_replay_checkpoint(ctx0, state, A, h, prior[0], prior[1], prior[2], window, n_tok);
-    if (verify && indices) {
+    if (rollback && indices) {
         // A flush must read the accepted history before these candidate rows can overwrite it.
         ggml_build_forward_expand(gf, state);
-        if (scan_state) {
-            for (auto * field : staged) {
-                ggml_build_forward_expand(gf, field);
-            }
-            if (!inp->active_ids) {
-                inp->active_ids = ggml_cast(ctx0, ggml_arange(ctx0, 0, n_seqs, 1), GGML_TYPE_I32);
-            }
-            return ggml_ssm_scan(ctx0, scan_state, x, dt, A, B, C, inp->active_ids, K);
-        }
         return ggml_ssm_scan_replay(ctx0, state, C, staged[0], staged[1], staged[2]);
     }
     const size_t offset = ggml_nelements(x)*sizeof(float);
