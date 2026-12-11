@@ -1333,7 +1333,7 @@ static void xmx_mul_mat_launch_ks(const void *    vx,
     const int    ks      = (bpr + rounds - 1) / rounds;
     stream->submit([&](sycl::handler & cgh) {
         auto kern_raw = [=](sycl::nd_item<1> it) [[intel::sycl_explicit_simd]] {
-            xmx_mul_mat<T, NC, KS_MAX, FUSED>(vx, vg, vy, dst, ncols, nrows, ncv, stride_y_bytes, ldd,
+            xmx_mul_mat<HW, T, NC, KS_MAX, FUSED>(vx, vg, vy, dst, ncols, nrows, ncv, stride_y_bytes, ldd,
                                               glu_op, (int) it.get_group(0), (int) it.get_local_id(0),
                                               ks);
         };
