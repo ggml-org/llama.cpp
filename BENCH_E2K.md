@@ -215,6 +215,36 @@ server start after boot pays the cold-cache cost, later starts run at full
 speed with no tuning. Runtime knobs (flash-attn, ubatch, repack) are within
 noise - default flags stay.
 
+### `-lm none` beats mmap: THP 2M pages lift tg64 ~4.64 -> 4.72 (adopted)
+
+The 21.8 GiB model fits fully in RAM, but under default mmap it is served
+from the page cache on 4K pages. Copying the weights into anon memory
+(`-lm none`, i.e. `--load-mode none`) makes transparent huge pages back them
+with 2 MiB pages (server `/proc/<pid>/status`: RssAnon 11.7 GiB,
+AnonHugePages 11.6 GiB), cutting TLB walks in the random-expert-access
+decode loop.
+
+Quiet A/B (`~/iq2_rt.txt`, `~/iq2_ab2.txt`, t8, interleaved passes):
+
+| config            | tg64       | tg256        | pp512 |
+|-------------------|-----------:|-------------:|------:|
+| mmap (auto)       | 4.56-4.62  | 4.61-4.67    | 14.44 |
+| `-lm none` (THP)  | 4.69-4.76  | **4.75-4.80**| 14.26 |
+| mmap+mlock        | 4.56-4.63  |  -           |  -    |
+| cpu-mask pin      | 4.53-4.70  |  -           |  -    |
+| `--prio 2`        | noise      |  -           |  -    |
+| repack off        | 4.65-4.67  |  -           |  -    |
+
+Paired tg256: auto 4.67/4.65/4.61/4.67 vs none 4.75/4.76/4.80/4.80 ->
+**+2.8% tg**, pp512 neutral (prefill streams weights sequentially, not TLB
+bound). mlock/pin/prio/repack are inside noise. t7 with `-lm none`: 4.12
+(-12%, 8 threads mandatory).
+
+Adopted as default in `llama-run` (`LOADMODE=none`, override `LOADMODE=mmap`
+if RAM is tight - peak RSS during load is 2x model size; steady RSS is the
+same since the page-cache copy is reclaimed). Verified live: ready in 14 s,
+chat returns 144 + reasoning_content.
+
 ### IQ1_S is 41% slower than IQ2_XXS despite being smaller (rejected)
 
 Quiet same-session A/B (`~/iq1_35b.txt`, `~/ab_confirm.txt`, t8, warm cache):

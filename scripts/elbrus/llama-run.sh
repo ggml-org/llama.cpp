@@ -18,6 +18,7 @@ MODE=${2:-chat}
 PORT=${3:-${PORT:-8080}}
 CTX=${CTX:-8192}
 THREADS=${THREADS:-8}
+LOADMODE=${LOADMODE:-none}   # none = copy weights to anon RAM (THP 2M pages): +3% tg, see BENCH_E2K.md
 LOAD_TIMEOUT=${LOAD_TIMEOUT:-600}
 
 BIN=$HOME/bin/llama-server
@@ -77,7 +78,7 @@ if [ -f "$PIDFILE" ] && kill -0 "$(cat "$PIDFILE")" 2>/dev/null; then
     exit 1
 fi
 
-nohup "$BIN" -m "$MODEL" -t "$THREADS" -c "$CTX" \
+nohup "$BIN" -m "$MODEL" -t "$THREADS" -c "$CTX" -lm "$LOADMODE" \
     --host 127.0.0.1 --port "$PORT" \
     --reasoning "$REASONING" $REPACK $SPEC_ARGS \
     >"$LOG" 2>&1 &
