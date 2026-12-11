@@ -37,17 +37,28 @@ struct ggml_cuda_graph_instance {
 
     operator cudaGraphExec_t() const { return handle; }
 };
+
+// executables kept per chunk: a chunk can alternate between topologies, e.g. the first ubatch of a sequence clears recurrent states
+static constexpr size_t GGML_CUDA_GRAPH_MAX_INSTANCES = 4;
 #endif // USE_CUDA_GRAPH
 
 struct ggml_cuda_graph {
 #ifdef USE_CUDA_GRAPH
     ~ggml_cuda_graph() {
-        for (cudaGraphExec_t instance : instances) {
-            CUDA_CHECK(cudaGraphExecDestroy(instance));
+        destroy_instances(0);
+    }
+    // destroy the executables of the chunks from `first` on
+    void destroy_instances(size_t first) {
+        for (size_t i = first; i < instances.size(); ++i) {
+            for (cudaGraphExec_t instance : instances[i]) {
+                CUDA_CHECK(cudaGraphExecDestroy(instance));
+            }
         }
+        instances.resize(std::min(first, instances.size()));
     }
     // the ggml graph is captured as a series of CUDA graphs, so the GPU can run one chunk while the next is enqueued
-    std::vector<ggml_cuda_graph_instance> instances;
+    // per chunk: [0] is launched, the others are kept for other topologies, most recently used first
+    std::vector<std::vector<ggml_cuda_graph_instance>> instances;
     size_t num_nodes = 0;
     std::vector<cudaGraphNode_t> nodes;
     bool disable_due_to_gpu_arch = false;

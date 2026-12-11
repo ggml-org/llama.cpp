@@ -3232,22 +3232,8 @@ static std::vector<ggml_cuda_graph_cluster> ggml_cuda_graph_get_clusters(cudaGra
 }
 #endif // USE_CUDA_GRAPH_CLUSTER_CHECK
 
-static void ggml_cuda_graph_update_executable(ggml_cuda_graph_instance & instance, cudaGraph_t cuda_graph, int device) {
-#ifdef USE_CUDA_GRAPH_CLUSTER_CHECK
-    std::vector<ggml_cuda_graph_cluster> clusters = ggml_cuda_graph_get_clusters(cuda_graph, device);
-    if (instance.clusters != clusters) {
-        if (ggml_cuda_graph_debug_enabled()) {
-            GGML_LOG_DEBUG("%s: cluster dims changed, re-instantiating CUDA graph\n", __func__);
-        }
-        CUDA_CHECK(cudaGraphExecDestroy(instance));
-        CUDA_CHECK(cudaGraphInstantiate(&instance.handle, cuda_graph, nullptr, nullptr, 0));
-        instance.clusters = std::move(clusters);
-        return;
-    }
-#else
-    GGML_UNUSED(device);
-#endif // USE_CUDA_GRAPH_CLUSTER_CHECK
-
+// returns false if the executable cannot be updated, e.g. because the topology changed
+static bool ggml_cuda_graph_try_update(cudaGraphExec_t instance, cudaGraph_t cuda_graph) {
 #if CUDART_VERSION >= 12000
     cudaGraphExecUpdateResultInfo result_info;
     cudaError_t stat = cudaGraphExecUpdate(instance, cuda_graph, &result_info);
@@ -3258,19 +3244,51 @@ static void ggml_cuda_graph_update_executable(ggml_cuda_graph_instance & instanc
 #endif // CUDART_VERSION >= 12000
 
     if (stat == cudaErrorGraphExecUpdateFailure) {
-        if (ggml_cuda_graph_debug_enabled()) {
-            GGML_LOG_DEBUG("%s: CUDA graph update failed\n", __func__);
-        }
-
-        // The pre-existing graph exec cannot be updated due to violated constraints
-        // so instead clear error and re-instantiate
         (void)cudaGetLastError();
-        CUDA_CHECK(cudaGraphExecDestroy(instance));
-        instance.handle = nullptr;
-        CUDA_CHECK(cudaGraphInstantiate(&instance.handle, cuda_graph, nullptr, nullptr, 0));
-    } else {
-        GGML_ASSERT(stat == cudaSuccess);
+        return false;
     }
+    CUDA_CHECK(stat);
+    return true;
+}
+
+// update the first executable of a chunk that accepts the new graph and move it to the front, or instantiate a new one
+static void ggml_cuda_graph_update_executable(std::vector<ggml_cuda_graph_instance> & instances, cudaGraph_t cuda_graph, int device) {
+#ifdef USE_CUDA_GRAPH_CLUSTER_CHECK
+    const std::vector<ggml_cuda_graph_cluster> clusters = ggml_cuda_graph_get_clusters(cuda_graph, device);
+#else
+    GGML_UNUSED(device);
+#endif // USE_CUDA_GRAPH_CLUSTER_CHECK
+
+    for (size_t i = 0; i < instances.size(); ++i) {
+#ifdef USE_CUDA_GRAPH_CLUSTER_CHECK
+        if (instances[i].clusters != clusters) {
+            if (ggml_cuda_graph_debug_enabled()) {
+                GGML_LOG_DEBUG("%s: cluster dims changed\n", __func__);
+            }
+            continue;
+        }
+#endif // USE_CUDA_GRAPH_CLUSTER_CHECK
+        if (ggml_cuda_graph_try_update(instances[i], cuda_graph)) {
+            if (i > 0 && ggml_cuda_graph_debug_enabled()) {
+                GGML_LOG_DEBUG("%s: reusing kept CUDA graph executable %zu\n", __func__, i);
+            }
+            std::rotate(instances.begin(), instances.begin() + i, instances.begin() + i + 1);
+            return;
+        }
+    }
+
+    if (!instances.empty() && ggml_cuda_graph_debug_enabled()) {
+        GGML_LOG_DEBUG("%s: CUDA graph update failed, instantiating a new executable\n", __func__);
+    }
+    if (instances.size() >= GGML_CUDA_GRAPH_MAX_INSTANCES) {
+        CUDA_CHECK(cudaGraphExecDestroy(instances.back()));
+        instances.pop_back();
+    }
+    instances.insert(instances.begin(), ggml_cuda_graph_instance());
+    CUDA_CHECK(cudaGraphInstantiate(&instances[0].handle, cuda_graph, nullptr, nullptr, 0));
+#ifdef USE_CUDA_GRAPH_CLUSTER_CHECK
+    instances[0].clusters = clusters;
+#endif // USE_CUDA_GRAPH_CLUSTER_CHECK
 }
 
 // number of ggml nodes per CUDA graph chunk, 0 captures the whole ggml graph as one CUDA graph
@@ -3287,19 +3305,14 @@ static void ggml_cuda_graph_launch_chunk(ggml_backend_cuda_context * cuda_ctx, g
     cudaGraph_t cuda_graph = nullptr;
     CUDA_CHECK(cudaStreamEndCapture(cuda_ctx->stream(), &cuda_graph));
 
-    if (idx < graph->instances.size()) {
-        ggml_cuda_graph_update_executable(graph->instances[idx], cuda_graph, cuda_ctx->device);
-    } else {
-        GGML_ASSERT(idx == graph->instances.size());
+    GGML_ASSERT(idx <= graph->instances.size());
+    if (idx == graph->instances.size()) {
         graph->instances.emplace_back();
-        CUDA_CHECK(cudaGraphInstantiate(&graph->instances[idx].handle, cuda_graph, nullptr, nullptr, 0));
-#ifdef USE_CUDA_GRAPH_CLUSTER_CHECK
-        graph->instances[idx].clusters = ggml_cuda_graph_get_clusters(cuda_graph, cuda_ctx->device);
-#endif // USE_CUDA_GRAPH_CLUSTER_CHECK
     }
+    ggml_cuda_graph_update_executable(graph->instances[idx], cuda_graph, cuda_ctx->device);
     CUDA_CHECK(cudaGraphDestroy(cuda_graph));
 
-    CUDA_CHECK(cudaGraphLaunch(graph->instances[idx], cuda_ctx->stream()));
+    CUDA_CHECK(cudaGraphLaunch(graph->instances[idx][0], cuda_ctx->stream()));
 }
 #endif // USE_CUDA_GRAPH
 
@@ -3514,10 +3527,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
             ggml_cuda_graph_launch_chunk(cuda_ctx, graph, n_chunks++);
 
             // drop the chunks left over from a longer graph
-            for (size_t i = n_chunks; i < graph->instances.size(); ++i) {
-                CUDA_CHECK(cudaGraphExecDestroy(graph->instances[i]));
-            }
-            graph->instances.resize(n_chunks);
+            graph->destroy_instances(n_chunks);
             graph_evaluated_or_captured = true; // CUDA graph has been captured
 
             std::lock_guard<std::mutex> lock(ggml_cuda_lock);
@@ -3531,8 +3541,8 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 
     if (use_cuda_graph && !cuda_graph_update_required) {
         // the chunks were launched during capture, otherwise launch them here
-        for (cudaGraphExec_t instance : graph->instances) {
-            CUDA_CHECK(cudaGraphLaunch(instance, cuda_ctx->stream()));
+        for (const std::vector<ggml_cuda_graph_instance> & chunk : graph->instances) {
+            CUDA_CHECK(cudaGraphLaunch(chunk[0], cuda_ctx->stream()));
         }
 #else
         GGML_UNUSED(graph_key);
