@@ -1499,6 +1499,33 @@ static void test_literals(testing & t) {
         "123"
     );
 
+    test_template(t, "tuple literals and trailing commas",
+        "{{ ()|string }}|{{ ()|length }}|{{ 'a' in () }}|{{ (1,)|string }}|{{ 'medium' in ('medium',) }}|{{ (1, 2,)|string }}",
+        json::object(),
+        "()|0|False|(1,)|True|(1, 2)"
+    );
+
+    test_template(t, "single-element tuple set and unpack",
+        "{% set x = 1, %}{% set y = 1, 2, %}{% set (a,) = [42] %}{{ x|string }}|{{ y|string }}|{{ a }}|{% for (v,) in [[7], [8]] %}{{ v }}{% endfor %}",
+        json::object(),
+        "(1,)|(1, 2)|42|78"
+    );
+
+    test_template_error(t, "invalid lone comma tuple",
+        "{{ (,) }}",
+        "Unexpected token: ,"
+    );
+
+    test_template_error(t, "invalid double comma tuple",
+        "{{ (1,,) }}",
+        "Unexpected token: ,"
+    );
+
+    test_template_error(t, "empty expression block",
+        "{{ }}",
+        "Expected expression"
+    );
+
     test_template(t, "dict literal",
         "{% set d = {'a': 1} %}{{ d.a }}",
         json::object(),
