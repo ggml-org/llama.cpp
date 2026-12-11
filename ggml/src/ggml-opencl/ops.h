@@ -403,6 +403,7 @@ struct ggml_opencl_concat_kernels {
     cl_kernel kernel_concat_b4;
     cl_kernel kernel_concat_b8;
     cl_kernel kernel_concat_b4_pack;
+    cl_kernel kernel_concat_b4_t = nullptr;
 };
 
 struct ggml_opencl_conv_2d_kernels {
