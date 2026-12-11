@@ -129,7 +129,7 @@ void server_decision_context::init(const llama_model * model) {
             canonical_legend = true;
         }
         if (model_type == COMMON_DECISION_TYPE_GRANITE_SWITCH) {
-            noul_true_first = true;
+            noul_true_first = decision_meta_str(model, prefix + "noul_false_first") != "true";
         }
     } else if (model_type == COMMON_DECISION_TYPE_KEV) {
         // the hidden state of an option is read at the token that ends it
@@ -1217,8 +1217,16 @@ std::string server_decision_context::render(
     jinja::context ctx(tmpl->source());
     jinja::global_from_json(ctx, inp, false);
     jinja::runtime runtime(ctx);
-    const jinja::value results = runtime.execute(tmpl->prog);
-    return jinja::runtime::gather_string_parts(results)->as_string().str();
+    try {
+        const jinja::value results = runtime.execute(tmpl->prog);
+        return jinja::runtime::gather_string_parts(results)->as_string().str();
+    } catch (const jinja::rethrown_exception & e) {
+        // raise_exception() of the template, for example a question type that the model does not answer
+        if (std::string(e.what()).find("Jinja Exception: ") != std::string::npos) {
+            throw std::invalid_argument(e.what());
+        }
+        throw;
+    }
 }
 
 void server_decision_context::fill_task(

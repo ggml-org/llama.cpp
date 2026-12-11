@@ -1,3 +1,6 @@
+import struct
+from pathlib import Path
+
 import pytest
 from utils import *
 from test_vision_api import get_img_url
@@ -586,6 +589,17 @@ def test_systemone_vllm_decision2_strict(data: dict):
     assert res.status_code == 400
 
 
+def test_systemone_granite_switch_unsupported_type(tmp_path):
+    global server
+    server = start_granite_switch(tmp_path, "{% if type == 'score' %}{{ raise_exception('no score') }}{% endif %}" + GRANITE_SWITCH_TEMPLATE)
+    # a question type that the template refuses is a bad request
+    res = server.make_request("POST", "/v1/systemone", data={"state": TEST_STATE, "questions": {"q": TEST_QUESTIONS["urgency"]}})
+    assert res.status_code == 400
+    assert "no score" in res.body["error"]["message"]
+    res = server.make_request("POST", "/v1/systemone", data={"state": TEST_STATE, "questions": {"q": TEST_QUESTIONS["route"]}})
+    assert res.status_code == 200
+
+
 def test_systemone_granite_switch_generate():
     global server
     server = ServerPreset.tinydecision("granite-switch")
@@ -596,6 +610,105 @@ def test_systemone_granite_switch_generate():
     assert res.body["tokens_predicted"] > 0
     res = server.make_request("POST", "/v1/systemone", data={"state": TEST_STATE, "questions": TEST_QUESTIONS})
     assert res.status_code == 200
+
+
+# a systemone template that lists the options
+GRANITE_SWITCH_TEMPLATE = "<|start_of_role|>user<|end_of_role|>{{ state }} {{ instructions }}{% for o in options %} {{ o.label }}: {{ o.key }}{% endfor %}<|end_of_text|>\n<|start_of_role|>assistant<|end_of_role|>"
+
+GGUF_SCALAR_SIZES = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}
+GGUF_TYPE_BOOL, GGUF_TYPE_STRING, GGUF_TYPE_ARRAY = 7, 8, 9
+
+
+def skip_gguf_value(data: bytes, pos: int, value_type: int) -> int:
+    if value_type == GGUF_TYPE_STRING:
+        return pos + 8 + struct.unpack_from("<Q", data, pos)[0]
+    if value_type == GGUF_TYPE_ARRAY:
+        item_type, count = struct.unpack_from("<IQ", data, pos)
+        pos += 12
+        if item_type in GGUF_SCALAR_SIZES:
+            return pos + GGUF_SCALAR_SIZES[item_type] * count
+        for _ in range(count):
+            pos = skip_gguf_value(data, pos, item_type)
+        return pos
+    return pos + GGUF_SCALAR_SIZES[value_type]
+
+
+def set_gguf_metadata(source: Path, target: Path, values: dict[str, str | bool]) -> None:
+    """copies a GGUF file with new string or bool values, instead of the gguf package that the tests do not install"""
+    data = source.read_bytes()
+    magic, version, n_tensors, n_kv = struct.unpack_from("<4sIQQ", data, 0)
+    pos, kept, n_kept, alignment = 24, b"", 0, 32
+    for _ in range(n_kv):
+        start = pos
+        key_len = struct.unpack_from("<Q", data, pos)[0]
+        key = data[pos + 8:pos + 8 + key_len].decode()
+        value_type = struct.unpack_from("<I", data, pos + 8 + key_len)[0]
+        value_pos = pos + 12 + key_len
+        pos = skip_gguf_value(data, value_pos, value_type)
+        if key == "general.alignment":
+            alignment = struct.unpack_from("<I", data, value_pos)[0]
+        if key not in values:
+            kept += data[start:pos]
+            n_kept += 1
+    kv_end = pos
+    for _ in range(n_tensors):
+        name_len = struct.unpack_from("<Q", data, pos)[0]
+        n_dims = struct.unpack_from("<I", data, pos + 8 + name_len)[0]
+        pos += 8 + name_len + 4 + 8 * n_dims + 4 + 8
+    infos_end = pos
+    added = b""
+    for key, value in values.items():
+        added += struct.pack("<Q", len(key)) + key.encode()
+        if isinstance(value, bool):
+            added += struct.pack("<I?", GGUF_TYPE_BOOL, value)
+        else:
+            added += struct.pack("<IQ", GGUF_TYPE_STRING, len(value.encode())) + value.encode()
+    head = struct.pack("<4sIQQ", magic, version, n_tensors, n_kept + len(values)) + kept + added + data[kv_end:infos_end]
+    data_start = -(-infos_end // alignment) * alignment
+    target.write_bytes(head + bytes(-len(head) % alignment) + data[data_start:])
+
+
+def start_granite_switch(tmp_path: Path, template: str, noul_false_first: bool = False) -> ServerProcess:
+    """starts the tiny granite switch model with another systemone template, and the key of the order of noul options if asked"""
+    # the first start downloads the model
+    first = ServerPreset.tinydecision("granite-switch")
+    first.start()
+    first.stop()
+    source = next(path for path in Path(os.environ.get("LLAMA_CACHE", "tmp")).rglob("*.gguf") if "granite-switch" in str(path))
+
+    values: dict[str, str | bool] = {"tokenizer.chat_template.systemone": template}
+    if noul_false_first:
+        values["graniteswitch.decision.noul_false_first"] = True
+    set_gguf_metadata(source, tmp_path / "granite-switch.gguf", values)
+
+    server = ServerPreset.tinydecision("granite-switch")
+    server.model_hf_repo = None
+    server.model_file = str(tmp_path / "granite-switch.gguf")
+    server.start()
+    return server
+
+
+def test_systemone_granite_switch_template(tmp_path):
+    global server
+    server = start_granite_switch(tmp_path, GRANITE_SWITCH_TEMPLATE)
+    res = server.make_request("POST", "/v1/systemone", data={"state": TEST_STATE, "questions": TEST_QUESTIONS})
+    assert res.status_code == 200
+    assert list(res.body["answers"].keys()) == list(TEST_QUESTIONS.keys())
+
+
+def test_systemone_granite_switch_noul_false_first(tmp_path):
+    global server
+    answers = []
+    for noul_false_first in [False, True]:
+        # the template does not list the options, so only the label that the server reads for "true" can change the answer
+        server = start_granite_switch(tmp_path, "<|start_of_role|>user<|end_of_role|>{{ state }} {{ instructions }}<|end_of_text|>\n<|start_of_role|>assistant<|end_of_role|>", noul_false_first)
+        res = server.make_request("POST", "/v1/systemone", data={"state": TEST_STATE, "questions": {"q": TEST_QUESTIONS["angry"]}})
+        assert res.status_code == 200
+        answers.append(res.body["answers"]["q"]["noul"])
+        server.stop()
+    # "true" is label A without the key and label B with it, a softmax over the two labels
+    assert abs(answers[0] + answers[1] - 1.0) < 1e-3
+    assert abs(answers[0] - answers[1]) > 1e-3
 
 
 def test_systemone_clef():
