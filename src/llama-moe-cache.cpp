@@ -1041,20 +1041,25 @@ struct llama_moe_cache::impl {
     // views used by copy_experts
     ggml_context_ptr ctx_views;
 
-    // the largest single allocation of the device that is less than limit_size
+    // the largest single allocation of the device that is not larger than limit_size and not larger than 4 GiB
     // (Vulkan reports 1 GiB, drivers allow 2 or 4 GiB): This tries to find out the real supported allocation size
     // only Vulkan devices are probed, the other devices use the max size reported by the buffer type
     // the result is cached for the process per buffer type (the buffer types of the backends live as long as the process),
-    // so every device is probed only once, also by later MoE caches
+    // together with the limit it was probed with: a later call with a larger limit_size only probes the new larger sizes
     // TODO: replace probe_alloc_limit with ggml_backend_buft_get_max_alloc_size needs ggml interface change
     //  see pullrequest https://github.com/ggml-org/llama.cpp/pull/31139
     static size_t probe_alloc_limit(ggml_backend_buffer_type_t buft, size_t limit_size) {
         static std::mutex mutex;
-        static std::unordered_map<ggml_backend_buffer_type_t, size_t> alloc_limit;
+        struct probe_result {
+            size_t res;   // largest allocation known to succeed
+            size_t limit; // all sizes above res up to limit were probed (or not probed at all for non-Vulkan devices)
+        };
+        static std::unordered_map<ggml_backend_buffer_type_t, probe_result> alloc_limit;
 
         std::lock_guard<std::mutex> lock(mutex);
-        if (const auto it = alloc_limit.find(buft); it != alloc_limit.end()) {
-            return it->second;
+        const auto it_cached = alloc_limit.find(buft);
+        if (it_cached != alloc_limit.end() && it_cached->second.limit == SIZE_MAX) {
+            return it_cached->second.res;
         }
 
         auto probe = [&](size_t size) {
@@ -1071,21 +1076,38 @@ struct llama_moe_cache::impl {
         ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
         ggml_backend_reg_t reg = dev != nullptr ? ggml_backend_dev_backend_reg(dev) : nullptr;
         if (reg == nullptr || ggml_backend_reg_name(reg) != std::string("Vulkan")) {
-            alloc_limit[buft] = max_size;
+            alloc_limit[buft] = { max_size, SIZE_MAX };
             return max_size;
         }
 
         const size_t alignment = ggml_backend_buft_get_alignment(buft);
-        // the sizes just under the GiB boundaries from 4 GiB down to max_size are tried until an allocation succeeds
-        // (e.g. with max_size = 1 GiB: 4, 3 and 2 GiB), sizes not below limit_size are skipped
         const uint64_t gib = (uint64_t) 1 << 30;
-        size_t res = max_size;
-        for (uint64_t n_gib = 4; n_gib >= 1; --n_gib) {
-            const uint64_t size = n_gib*gib - alignment;
-            if (size > SIZE_MAX || size >= limit_size) {
-                continue;
+        // the probed sizes never exceed limit_size and the 4 GiB limit, aligned down to the alignment
+        uint64_t limit = std::min<uint64_t>({ (uint64_t) limit_size, 4*gib - alignment, (uint64_t) SIZE_MAX });
+        limit -= limit % alignment;
+
+        probe_result cached = { max_size, max_size };
+        if (it_cached != alloc_limit.end()) {
+            if (it_cached->second.limit >= limit) {
+                return it_cached->second.res;
             }
-            if (size <= max_size) {
+            cached = it_cached->second;
+        }
+
+        // the limit itself and then the sizes just under the GiB boundaries below it are tried until an allocation succeeds
+        // (e.g. with max_size = 1 GiB and limit_size >= 4 GiB: 4, 3 and 2 GiB), the sizes up to the previously probed
+        // limit and up to max_size are known and not tried again
+        const uint64_t known = std::max<uint64_t>(cached.limit, max_size);
+        size_t res = cached.res;
+        std::vector<uint64_t> sizes = { limit };
+        for (uint64_t n_gib = 3; n_gib >= 1; --n_gib) {
+            const uint64_t size = n_gib*gib - alignment;
+            if (size < limit) {
+                sizes.push_back(size);
+            }
+        }
+        for (const uint64_t size : sizes) {
+            if (size <= known) {
                 break;
             }
             if (probe((size_t) size)) {
@@ -1093,7 +1115,7 @@ struct llama_moe_cache::impl {
                 break;
             }
         }
-        alloc_limit[buft] = res;
+        alloc_limit[buft] = { res, (size_t) std::max<uint64_t>(limit, cached.limit) };
         LLAMA_LOG_INFO("%s: %s: max probe allocation size %.2f MiB\n", __func__,
             ggml_backend_dev_name(dev), res/1024.0/1024.0);
         return res;
