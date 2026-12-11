@@ -113,14 +113,26 @@ static void conv2d_dw_sycl(const float * x_d, const KernelT * w_d, float * y_d,
         });
 }
 
+template <typename KernelT>
+static void conv2d_dw_sycl_any_layout(const ggml_tensor * input, const float * x_d, const ggml_tensor * kernel,
+                                      float * y_d, const conv2d_dw_params p, const queue_ptr & stream) {
+    const KernelT * w_d = (const KernelT *) kernel->data;
+    if (ggml_is_contiguous(input)) {
+        conv2d_dw_sycl<KernelT, dw_whcn_layout>(x_d, w_d, y_d, p, stream);
+    } else if (ggml_is_contiguous_channels(input)) {
+        conv2d_dw_sycl<KernelT, dw_cwhn_layout>(x_d, w_d, y_d, p, stream);
+    } else {
+        GGML_ABORT("Unsupported memory layout for conv2d_dw");
+    }
+}
+
 void ggml_sycl_op_conv2d_dw(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
     scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/2);
 
     const ggml_tensor * kernel = dst->src[0];
     const ggml_tensor * input  = dst->src[1];
 
-    GGML_ASSERT((kernel->type == GGML_TYPE_F32 || kernel->type == GGML_TYPE_F16) &&
-                input->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32);
+    GGML_ASSERT(input->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32);
 
     const float * x_d = (const float *) input->data;
     float *       y_d = (float *) dst->data;
@@ -148,23 +160,19 @@ void ggml_sycl_op_conv2d_dw(ggml_backend_sycl_context & ctx, ggml_tensor * dst) 
 
     const queue_ptr stream = ctx.stream();
 
-    if (kernel->type == GGML_TYPE_F16) {
-        const sycl::half * w_d = (const sycl::half *) kernel->data;
-        if (ggml_is_contiguous(input)) {
-            conv2d_dw_sycl<sycl::half, dw_whcn_layout>(x_d, w_d, y_d, params, stream);
-        } else if (ggml_is_contiguous_channels(input)) {
-            conv2d_dw_sycl<sycl::half, dw_cwhn_layout>(x_d, w_d, y_d, params, stream);
-        } else {
-            GGML_ABORT("Unsupported memory layout for conv2d_dw");
-        }
-    } else {
-        const float * w_d = (const float *) kernel->data;
-        if (ggml_is_contiguous(input)) {
-            conv2d_dw_sycl<float, dw_whcn_layout>(x_d, w_d, y_d, params, stream);
-        } else if (ggml_is_contiguous_channels(input)) {
-            conv2d_dw_sycl<float, dw_cwhn_layout>(x_d, w_d, y_d, params, stream);
-        } else {
-            GGML_ABORT("Unsupported memory layout for conv2d_dw");
-        }
+    switch (kernel->type) {
+        case GGML_TYPE_F32:
+            conv2d_dw_sycl_any_layout<float>(input, x_d, kernel, y_d, params, stream);
+            break;
+        case GGML_TYPE_F16:
+            conv2d_dw_sycl_any_layout<sycl::half>(input, x_d, kernel, y_d, params, stream);
+            break;
+#ifdef GGML_SYCL_HAS_BF16
+        case GGML_TYPE_BF16:
+            conv2d_dw_sycl_any_layout<sycl::ext::oneapi::bfloat16>(input, x_d, kernel, y_d, params, stream);
+            break;
+#endif
+        default:
+            GGML_ABORT("Unsupported kernel type for conv2d_dw");
     }
 }
