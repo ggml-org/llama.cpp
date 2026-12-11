@@ -57,6 +57,7 @@ struct graph_key {
 
         std::unordered_set<ggml_backend_buffer_t> weight_buffers;
         std::unordered_set<const ggml_tensor *> recorded_inp_raw;
+        bool has_replay_shape = false;
         auto add_name = [this](const char * name) {
             names_hash ^= std::hash<std::string_view>{}(name) + 0x9e3779b9 + (names_hash << 6) + (names_hash >> 2);
         };
@@ -106,6 +107,14 @@ struct graph_key {
                     }
                     input_srcs.push_back(std::move(shape));
                 }
+            }
+            if (!has_replay_shape && node->op == GGML_OP_GATED_DELTA_NET && node->op_params[1] > 0) {
+                const auto * value = node->src[2];
+                if (value->ne[3] > 1) {
+                    // A view can split the packed token axis into batch and time without a dynamic reshape dimension.
+                    input_srcs.push_back("replay_shape_" + std::to_string(value->ne[3]) + "_" + std::to_string(value->ne[2]));
+                }
+                has_replay_shape = true;
             }
             if (GgmlOvDecoder::is_sampling_view(node)) {
                 input_srcs.push_back("sampling_row_" + std::string(node->name) + "#n" + std::to_string(i));

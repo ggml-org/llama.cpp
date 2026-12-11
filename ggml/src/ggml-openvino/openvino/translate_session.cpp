@@ -321,7 +321,7 @@ std::shared_ptr<Model> TranslateSession::translate_graph(const frontend::InputMo
         FRONT_END_OP_CONVERSION_CHECK(it != m_translator_map.end(), "Translation for operation type ", operation_type,
                                       " is not implemented.");
         NodeContext node_context(decoder, tensor_map, node_idx);
-        auto converted_outputs = replay_fusion.translate(node_idx, node_context);
+        auto converted_outputs = replay_fusion.translate(node_idx, node_context, params);
         if (converted_outputs.empty()) {
             converted_outputs = paged_gdn.translate(node_idx, node_context);
         }
@@ -389,17 +389,19 @@ std::shared_ptr<Model> TranslateSession::translate_graph(const frontend::InputMo
 
     ov::SinkVector sinks;
     const auto actual_decoder = std::dynamic_pointer_cast<GgmlOvDecoder>(ggml_model_decoder);
-    for (const auto & updated : replay_fusion.updated_banks()) (*tensor_map)[updated.first] = updated.second;
+    for (const auto & [name, update] : replay_fusion.updated_banks()) {
+        (*tensor_map)[name] = update.value;
+    }
     for (const auto & name : ggml_model_decoder->get_model_output_names()) {
         FRONT_END_GENERAL_CHECK(tensor_map->find(name) != tensor_map->end(),
                                 "Output name not found in tensor map: ", name);
         if (paged_gdn.inplace_banks().count(name)) {
             continue;
         }
-        if (const auto bank = replay_fusion.updated_banks().find(name);
-            bank != replay_fusion.updated_banks().end() && actual_decoder &&
+        const auto bank = replay_fusion.updated_banks().find(name);
+        if (bank != replay_fusion.updated_banks().end() && bank->second.result_prefix.empty() && actual_decoder &&
             ggml_openvino_buffer_is_remote(actual_decoder->get_model_outputs().at(name))) {
-            const auto & update = bank->second;
+            const auto & update = bank->second.value;
             // Let the Assign input determine the state type. GPU precision conversion can rewrite
             // declared variable types even when the precision-sensitive input stays in FP32.
             auto variable = std::make_shared<ov::op::util::Variable>(ov::op::util::VariableInfo{
@@ -409,7 +411,8 @@ std::shared_ptr<Model> TranslateSession::translate_graph(const frontend::InputMo
             continue;
         }
         auto result = std::make_shared<v0::Result>(tensor_map->at(name));
-        result->set_friendly_name(name);
+        const auto prefix = bank == replay_fusion.updated_banks().end() ? std::string_view{} : bank->second.result_prefix;
+        result->set_friendly_name(std::string(prefix) + name);
         results.push_back(result);
     }
 

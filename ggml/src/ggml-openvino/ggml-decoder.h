@@ -476,7 +476,7 @@ public:
 
     // What one infer request port holds between inferences (dynamic GPU path).
     struct ov_port_binding {
-        ov::Tensor staging;  // USM host tensor used in place of a small host tensor
+        ov::Tensor staging;  // Backend-owned USM storage bound to this port
         void * staging_ptr = nullptr;
         size_t staging_bytes = 0;
         uint64_t staging_id = 0;

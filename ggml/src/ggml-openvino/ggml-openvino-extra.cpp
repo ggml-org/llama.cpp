@@ -159,6 +159,7 @@ constexpr env_var env_vars[] = {
     {"GGML_OPENVINO_NPU_MOE_TOKEN_CHUNK", env_type::INT},
     {"GGML_OPENVINO_GDN_Q_SCALE", env_type::FLOAT},
     // Switches
+    {"GGML_OPENVINO_STANDALONE_REPLAY", env_type::BOOL},
     {"GGML_OPENVINO_COMPILED_MODEL_CACHE_ONLY", env_type::BOOL},
     {"GGML_OPENVINO_NPU_BLOB_PREBUILD", env_type::BOOL},
     {"GGML_OPENVINO_NPU_KV_ON_DEMAND", env_type::BOOL},
@@ -720,6 +721,14 @@ float ggml_openvino_gdn_q_scale() {
         scale = default_scale;
     }
     return scale;
+}
+
+bool ggml_openvino_standalone_replay_enabled() {
+#ifdef GGML_OPENVINO_STANDALONE_REPLAY_DEV_OPS
+    return ggml_openvino_getenv_int("GGML_OPENVINO_STANDALONE_REPLAY");
+#else
+    return false;
+#endif
 }
 
 bool ggml_openvino_reduce_compile_mem_enabled() {

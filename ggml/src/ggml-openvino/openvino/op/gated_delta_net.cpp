@@ -2,6 +2,7 @@
 
 #include "../node_context.h"
 #include "recurrent_replay_graph.hpp"
+#include "../recurrent_replay_fusion.h"
 #include "../op_table.h"
 #include "../utils.h"
 #include "ggml-openvino/ggml-openvino-extra.h"
@@ -614,7 +615,9 @@ OutputVector translate_paged_gated_delta_net(const NodeContext & context, const 
     return translate_gated_delta_net_impl(context, &rows);
 }
 
-OutputVector translate_recurrent_gated_delta_net_replay(const NodeContext & context, const OutputVector & banks) {
+OutputVector translate_recurrent_gated_delta_net_replay(const NodeContext & context, const OutputVector & banks,
+                                                       recurrent_replay::BankWriteback writeback,
+                                                       const recurrent_replay::ActiveReplayInputs & active) {
     auto q = context.get_input(0), k = context.get_input(1);
     const auto shape = context.get_input_shape(2);
     auto v = process_view_input(context, 2, shape[2].get_length() * shape[3].get_length(), 3);
@@ -644,7 +647,7 @@ OutputVector translate_recurrent_gated_delta_net_replay(const NodeContext & cont
     };
     return ov::recurrent_replay::build({q, k, v, banks[0], static_heads(3), static_heads(4), banks[1], banks[2],
                                         banks[3], banks[4], banks[5], banks[6]},
-                                       false);
+                                       false, writeback, active);
 }
 
 static OutputVector translate_gated_delta_net_ref(const NodeContext & context) {

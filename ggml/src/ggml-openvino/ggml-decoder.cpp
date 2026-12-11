@@ -2264,8 +2264,13 @@ void GgmlOvDecoder::add_extra_inputs() {
             auto & resets = m_compute_params.recurrent_controls["rs_replay_reset"];
             map.clear(); control.clear(); resets.clear();
             const auto * copy = static_cast<const int32_t *>(rows->data);
-            for (int64_t j = 0; j < ggml_nelements(rows); ++j) {
-                if (j < B || head + j != copy[j]) { map.push_back(head + j); map.push_back(copy[j]); }
+            const auto n_rows = ggml_nelements(rows);
+            for (int64_t j = 0; j < n_rows; ++j) {
+                const auto dst = head + j;
+                if (j < B || dst != copy[j]) {
+                    map.push_back(dst);
+                    map.push_back(copy[j]);
+                }
             }
             const auto * counts = static_cast<const int32_t *>(gdn->src[9]->data);
             for (int64_t j = 0; j < B; ++j) control.push_back(counts[j]);
@@ -2274,6 +2279,14 @@ void GgmlOvDecoder::add_extra_inputs() {
             m_model_extra_inputs["rs_replay_rows"] = {ov::element::i64, ov::Shape{1, 1, map.size() / 2, 2}, 0, true, {}, -1, ov::PartialShape{1, 1, -1, 2}};
             m_model_extra_inputs["rs_replay_control"] = {ov::element::i64, ov::Shape{1, 1, 1, control.size()}, 0, true, {}, -1, ov::PartialShape{1, 1, 1, -1}};
             m_model_extra_inputs["rs_replay_reset"] = {ov::element::i64, ov::Shape{1, 1, 1, resets.size()}, 0, true, {}, -1, ov::PartialShape{1, 1, 1, -1}};
+            if (ggml_openvino_standalone_replay_enabled()) {
+                // The backend builds the active controls once for all replay layers.
+                m_compute_params.recurrent_controls["rs_replay_counts"].assign(counts, counts + B);
+                m_compute_params.recurrent_controls["rs_replay_keep"] = {control.back()};
+                m_model_extra_inputs["rs_replay_counts"] = {ov::element::i64, ov::Shape{static_cast<size_t>(B)}, 0,
+                                                            true, {}, -1, ov::PartialShape{-1}};
+                m_model_extra_inputs["rs_replay_keep"] = {ov::element::i64, ov::Shape{}, 0, true, {}, -1};
+            }
             break;
         }
     }

@@ -5,6 +5,9 @@
 #include "openvino/opsets/opset13.hpp"
 #include "openvino/core/model.hpp"
 #include "openvino/core/visibility.hpp"
+#ifdef GGML_OPENVINO_STANDALONE_REPLAY_DEV_OPS
+#include "openvino/op/replay.hpp"
+#endif
 #include <limits>
 #include <cmath>
 #include <unordered_set>
@@ -22,6 +25,12 @@ namespace ov::recurrent_replay {
 // reference replay graph. Keep the patterns in both repositories in sync.
 namespace ops = ov::opset13;
 using Value = ov::Output<ov::Node>;
+enum class BankWriteback { full, compact };
+
+struct ActiveReplayInputs {
+    Value counts;
+    Value keep;
+};
 
 inline Value scalar(int64_t n) { return ops::Constant::create(element::i64, {}, {n}); }
 inline Value vec(std::vector<int64_t> v) { return ops::Constant::create(element::i64, {v.size()}, v); }
@@ -48,28 +57,38 @@ inline Value linear(Value count) { return std::make_shared<ops::Range>(scalar(0)
 
 struct RowSelection {
     Value sources, destinations, extra_src, extra_dst, resets, counts, keep;
-    RowSelection(Value rows, Value control, Value reset, Value batch) {
+    RowSelection(Value rows, Value control, Value reset, Value batch, const ActiveReplayInputs& active) {
+        if (active.counts.get_node()) {
+            counts = active.counts;
+            keep = std::make_shared<ops::NotEqual>(active.keep, scalar(0));
+            return;
+        }
         rows = reshape(rows, {-1, 2});
         auto src = gather(rows, scalar(1), 1);
         auto dst = gather(rows, scalar(0), 1);
+        resets = reshape(reset, {-1});
         sources = slice(src, scalar(0), batch, 0);
         destinations = slice(dst, scalar(0), batch, 0);
         extra_src = slice(src, batch, slice_end(), 0);
         extra_dst = slice(dst, batch, slice_end(), 0);
-        resets = reshape(reset, {-1});
         auto flags = reshape(control, {-1});
         counts = slice(flags, scalar(0), batch, 0);
         keep = std::make_shared<ops::NotEqual>(gather(flags, scalar(-1), 0), scalar(0));
     }
 };
 
-// A bank is logically [slots, features]. Gather original rows before any stores;
-// active stores only replace their written features in the destination row.
+// A bank is logically [slots, features]. Compact results leave inactive row moves to the backend.
 struct Bank {
-    Value cleared, sources, destinations, extra_values;
+    Value original, cleared, sources, destinations, extra_values;
     const RowSelection& rows;
-    Bank(Value input, const RowSelection& r) : rows(r) {
+    const BankWriteback writeback;
+    Bank(Value input, const RowSelection& r, BankWriteback writeback)
+        : original(input), rows(r), writeback(writeback) {
         auto flat = squeeze(squeeze(input, 0), 0);
+        if (writeback == BankWriteback::compact) {
+            sources = flat;
+            return;
+        }
         auto reset_shape = cat({unsqueeze(dim(r.resets, 0), 0), unsqueeze(dim(flat, 1), 0)}, 0);
         auto zeros = std::make_shared<ops::Broadcast>(fp(0), reset_shape);
         cleared = std::make_shared<ops::ScatterNDUpdate>(flat, unsqueeze(r.resets, 1), zeros);
@@ -78,24 +97,45 @@ struct Bank {
         extra_values = gather(cleared, r.extra_src, 0);
     }
     Value write(Value active) const {
+        if (writeback == BankWriteback::compact) {
+            return reshape(active, {1, 1, -1, original.get_partial_shape()[3].get_length()});
+        }
+        auto values = cat({reshape(active, {0, -1}), extra_values}, 0);
         // One destination per row-map entry. GGML generates these in slot order,
         // including the inactive rows that need a copy.
         auto indices = unsqueeze(cat({rows.destinations, rows.extra_dst}, 0), 1);
-        auto values = cat({reshape(active, {0, -1}), extra_values}, 0);
-        auto result = std::make_shared<ops::ScatterNDUpdate>(cleared, indices, values);
-        return unsqueeze(unsqueeze(result, 0), 0);
+        return unsqueeze(unsqueeze(std::make_shared<ops::ScatterNDUpdate>(cleared, indices, values), 0), 0);
     }
 };
 inline Value store_prefix(Value original, Value prefix) {
     return cat({prefix, slice(original, dim(prefix, 1), slice_end(), 1)}, 1);
 }
 
-inline OutputVector conv_body(const OutputVector& a) {
+inline Value padded_pending(Value x, int64_t length) {
+    // Gather the prefix and zero-fill positions past the current token axis.
+    return gather(f32(x), linear(scalar(length)), 1);
+}
+
+inline OutputVector conv_body(const OutputVector& a, BankWriteback writeback,
+                              const ActiveReplayInputs& active) {
     auto x = squeeze(a[2], 0);
     const auto channels = a[3].get_partial_shape()[2].get_length();
     const auto taps = a[3].get_partial_shape()[3].get_length();
-    RowSelection rows(a[1], a[4], a[5], dim(x, 0));
-    Bank bank(a[0], rows);
+    RowSelection rows(a[1], a[4], a[5], dim(x, 0), active);
+    Bank bank(a[0], rows, writeback);
+#ifdef GGML_OPENVINO_STANDALONE_REPLAY_DEV_OPS
+    if (writeback == BankWriteback::compact) {
+        const auto capacity = a[0].get_partial_shape()[3].get_length() / channels;
+        auto aligned_history = reshape(bank.sources, {1, -1, capacity, channels});
+        auto commit_live = std::make_shared<ops::LogicalNot>(rows.keep);
+        auto replay = std::make_shared<op::internal::CausalConv1DReplay>(
+            OutputVector{a[2], a[3], aligned_history, rows.counts, commit_live});
+        auto pending = padded_pending(x, capacity - (taps - 1));
+        auto update = cat({squeeze(replay->output(1), 0), pending}, 1);
+        return {replay->output(0), bank.write(update)};
+    }
+#endif
+
     auto history = reshape(bank.sources, {0, -1, channels});
     auto indices = add(unsqueeze(rows.counts, 1), unsqueeze(linear(scalar(taps - 1)), 0));
     auto window = gather(history, indices, 1, 1);
@@ -151,26 +191,59 @@ inline OutputVector current_tokens(Value state, Value q, Value k, Value v, Value
     return {loop->get_concatenated_slices(attention, 0, 1, 1, -1, 1), loop->get_iter_value(next, -1)};
 }
 
-inline OutputVector gdn_body(const OutputVector& a) {
+inline OutputVector gdn_body(const OutputVector& a, BankWriteback writeback,
+                             const ActiveReplayInputs& active) {
+    const bool compact = writeback == BankWriteback::compact;
     const auto qshape = a[0].get_partial_shape(), kshape = a[1].get_partial_shape(), vshape = a[2].get_partial_shape();
     const int64_t Hq = qshape[2].get_length(), Hk = kshape[2].get_length(), Hv = vshape[2].get_length();
     const int64_t K = kshape[3].get_length(), V = vshape[3].get_length(), G = a[4].get_partial_shape()[3].get_length();
     const int64_t P = a[6].get_partial_shape()[3].get_length() / (Hk * K);
-    RowSelection rows(a[9], a[10], a[11], dim(a[2], 0));
-    Bank states(a[3], rows), keys(a[6], rows), values(a[7], rows), gates(a[8], rows);
+    RowSelection rows(a[9], a[10], a[11], dim(a[2], 0), active);
+    Bank states(a[3], rows, writeback), keys(a[6], rows, writeback),
+         values(a[7], rows, writeback), gates(a[8], rows, writeback);
     Value state = reshape(states.sources, {0, Hv, V, K});
-    auto pk = expand_heads(reshape(keys.sources, {0, P, Hk, K}), Hk, Hv);
+    auto pk = reshape(keys.sources, {0, P, Hk, K});
     auto pv = reshape(values.sources, {0, P, Hv, V});
     auto pgb = reshape(gates.sources, {0, 2 * P, Hv, G});
-    for (int64_t t = 0; t < P; ++t) {
-        auto time = scalar(t);
-        auto b = slice(gather(pgb, scalar(P + t), 1), scalar(0), scalar(1), 2);
-        auto next = step(state, gather(pk, time, 1), gather(pv, time, 1), gather(pgb, time, 1), b);
-        auto active = reshape(std::make_shared<ops::Greater>(rows.counts, time), {-1, 1, 1, 1});
-        state = std::make_shared<ops::Select>(active, next, state);
+    Value output, committed;
+#ifdef GGML_OPENVINO_STANDALONE_REPLAY_DEV_OPS
+    if (compact) {
+        auto pg = slice(pgb, scalar(0), scalar(P), 1);
+        auto pb = slice(slice(pgb, scalar(P), slice_end(), 1), scalar(0), scalar(1), 3);
+        auto commit_live = std::make_shared<ops::LogicalNot>(rows.keep);
+        auto replay = std::make_shared<op::internal::GatedDeltaNetReplay>(
+            OutputVector{f32(a[0]), f32(a[1]), f32(a[2]), state, f32(a[4]), f32(a[5]), pk, pv, pg, pb, rows.counts, commit_live},
+            /*grouped_heads=*/false);
+        output = replay->output(0);
+        committed = replay->output(1);
+    } else
+#endif
+    {
+        pk = expand_heads(pk, Hk, Hv);
+        for (int64_t t = 0; t < P; ++t) {
+            auto time = scalar(t);
+            auto b = slice(gather(pgb, scalar(P + t), 1), scalar(0), scalar(1), 2);
+            auto next = step(state, gather(pk, time, 1), gather(pv, time, 1), gather(pgb, time, 1), b);
+            auto active = reshape(std::make_shared<ops::Greater>(rows.counts, time), {-1, 1, 1, 1});
+            state = std::make_shared<ops::Select>(active, next, state);
+        }
+        auto q = expand_heads(f32(a[0]), Hq, Hv), k = expand_heads(f32(a[1]), Hk, Hv);
+        auto computed = current_tokens(state, q, k, f32(a[2]), f32(a[4]), f32(a[5]), 1.0f / std::sqrt(float(K)));
+        output = computed[0];
+        committed = std::make_shared<ops::Select>(rows.keep, state, computed[1]);
     }
-    auto q = expand_heads(f32(a[0]), Hq, Hv), k = expand_heads(f32(a[1]), Hk, Hv);
-    auto computed = current_tokens(state, q, k, f32(a[2]), f32(a[4]), f32(a[5]), 1.0f / std::sqrt(float(K)));
+    if (a[0].get_element_type() != element::f32)
+        output = std::make_shared<ops::Convert>(output, a[0].get_element_type());
+    if (compact) {
+        // Replay only reads the valid prefix of each active row.
+        auto pending_b = padded_pending(a[5], P);
+        if (G > 1) {
+            pending_b = gather(pending_b, linear(scalar(G)), 3);
+        }
+        auto pending_gb = cat({padded_pending(a[4], P), pending_b}, 1);
+        return {output, states.write(committed), keys.write(padded_pending(a[1], P)),
+                values.write(padded_pending(a[2], P)), gates.write(pending_gb)};
+    }
     auto save = [&](Value x) { return slice(f32(x), scalar(0), scalar(P), 1); };
     auto saved_g = save(a[4]), saved_b = save(a[5]);
     auto gb = reshape(gates.destinations, {0, 2 * P, Hv, G});
@@ -179,18 +252,14 @@ inline OutputVector gdn_body(const OutputVector& a) {
         auto old_prefix = slice(gb_beta, scalar(0), dim(saved_b, 1), 1);
         saved_b = cat({saved_b, slice(old_prefix, scalar(1), slice_end(), 3)}, 3);
     }
-    Value output = computed[0];
-    if (a[0].get_element_type() != element::f32)
-        output = std::make_shared<ops::Convert>(output, a[0].get_element_type());
-    auto committed = std::make_shared<ops::Select>(rows.keep, state, computed[1]);
     return {output, states.write(committed),
             keys.write(store_prefix(reshape(keys.destinations, {0, P, Hk, K}), save(a[1]))),
             values.write(store_prefix(reshape(values.destinations, {0, P, Hv, V}), save(a[2]))),
             gates.write(cat({store_prefix(gb_gate, saved_g), store_prefix(gb_beta, saved_b)}, 1))};
 }
 
-inline OutputVector build(const OutputVector& args, bool conv) {
-    auto outputs = conv ? conv_body(args) : gdn_body(args);
+inline OutputVector build(const OutputVector& args, bool conv, BankWriteback writeback, const ActiveReplayInputs& active) {
+    auto outputs = conv ? conv_body(args, writeback, active) : gdn_body(args, writeback, active);
     const auto bank_ports = conv ? std::vector<size_t>{0} : std::vector<size_t>{3, 6, 7, 8};
     for (const auto port : bank_ports) {
         auto bank = args[port];
