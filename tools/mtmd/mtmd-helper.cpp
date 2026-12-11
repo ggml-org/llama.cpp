@@ -546,7 +546,7 @@ static mtmd_helper_bitmap_wrapper mtmd_helper_bitmap_init_impl(const mtmd_contex
         return {result, nullptr};
     }
 
-    // fall back for webp variants that Wuffs does not decode
+    // Wuffs is built without webp; decode it with the video decoder as a single frame
     if (is_webp_file(buf, len)) {
         auto * result = decode_still_image(fname, buf, len, placeholder, opt.video_params);
         if (!result) {
@@ -1042,7 +1042,7 @@ int32_t mtmd_helper_get_media_meta(const unsigned char * buf, size_t len, mtmd_h
         return 0;
     }
 
-    // video and image formats not decoded by Wuffs go through the video decoder
+    // webp (not read by Wuffs) and video go through the video decoder
     mtmd_helper_video_init_params params = opt.video_params;
     const bool is_webp = is_webp_file(buf, len);
     if (is_webp && video_builtin_decoder()) {
