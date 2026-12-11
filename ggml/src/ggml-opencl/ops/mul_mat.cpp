@@ -2679,6 +2679,79 @@ if (ne11 < 32) {
 }
 
 
+// K split for the generic q4_0/q4_1/q8_0 GEMM on a narrow output: a weight the Adreno layout
+// declines (260 x 8192 hc_*_down_inject in Qwen4) gets few workgroups, each over all of K.
+// Each K chunk runs as one batch of the same kernel into the split-K scratch, then the chunks
+// are summed. a = index of the dst argument; the l4_lm argument layout follows it.
+// GGML_OPENCL_LM_KSPLIT: 0/1 = off, N = force N chunks.
+static bool ggml_cl_lm_splitk(ggml_backend_opencl_context * backend_ctx, cl_kernel kernel, int a, int nth0,
+                              int ne00, int ne01, int ne10, int ne11, int ne02, int ne12, int ne13,
+                              ggml_tensor_extra_cl * extrad, cl_ulong offsetd, ggml_tensor * dst) {
+    static const char * ks_env = getenv("GGML_OPENCL_LM_KSPLIT");
+    static const int    env    = ks_env ? atoi(ks_env) : -1;
+    if (env == 0 || env == 1) {
+        return false;
+    }
+    if (ne02 != 1 || ne12 != 1 || ne13 != 1 || !backend_ctx->mul_mat.kernel_gemv_splitk_reduce_f32) {
+        return false;
+    }
+    if (!ggml_is_contiguous(dst) || dst->ne[0] != ne01) {
+        return false;
+    }
+    const int base = (int)(CEIL_DIV(ne01, 64) * CEIL_DIV(ne11, 64));
+    int s = 1;
+    if (env > 1) {
+        s = env;
+        if (ne00 % (32 * s) != 0) {
+            return false;
+        }
+    } else {
+        if (base >= 64) {
+            return false;
+        }
+        while (base * s * 2 <= 384 && ne00 % (32 * s * 2) == 0 && ne00 / (s * 2) >= 1024) {
+            s *= 2;
+        }
+    }
+    if (s < 2) {
+        return false;
+    }
+
+    const size_t mn = (size_t)ne01 * (size_t)ne11;
+    backend_ctx->prealloc_splitk_partial.allocate(backend_ctx->context, (size_t)s * mn * sizeof(float));
+
+    const int      kc   = ne00 / s;
+    const int      bsd  = (int)mn;
+    const int      one  = 1;
+    const cl_ulong zero = 0;
+    CL_CHECK(clSetKernelArg(kernel, a +  0, sizeof(cl_mem),   &backend_ctx->prealloc_splitk_partial.buffer));
+    CL_CHECK(clSetKernelArg(kernel, a +  1, sizeof(cl_ulong), &zero));
+    CL_CHECK(clSetKernelArg(kernel, a +  2, sizeof(int),      &kc));   // ne00: K of one chunk
+    CL_CHECK(clSetKernelArg(kernel, a +  6, sizeof(int),      &s));    // ne12: one batch per chunk
+    CL_CHECK(clSetKernelArg(kernel, a +  7, sizeof(int),      &ne10)); // stride_a: full row
+    CL_CHECK(clSetKernelArg(kernel, a +  8, sizeof(int),      &ne10)); // stride_b
+    CL_CHECK(clSetKernelArg(kernel, a + 10, sizeof(int),      &kc));   // batch_stride_a: chunk offset
+    CL_CHECK(clSetKernelArg(kernel, a + 11, sizeof(int),      &kc));   // batch_stride_b
+    CL_CHECK(clSetKernelArg(kernel, a + 12, sizeof(int),      &bsd));  // batch_stride_d
+    CL_CHECK(clSetKernelArg(kernel, a + 13, sizeof(int),      &one));  // r2
+    CL_CHECK(clSetKernelArg(kernel, a + 14, sizeof(int),      &one));  // r3
+    size_t global_work_size[] = {(size_t)(CEIL_DIV(ne01, 64)*nth0), (size_t)(CEIL_DIV(ne11, 64)), (size_t)s};
+    size_t local_work_size[]  = {(size_t)nth0, 1, 1};
+    backend_ctx->enqueue_ndrange_kernel(kernel, 3, global_work_size, local_work_size, dst);
+
+    cl_kernel rk = backend_ctx->mul_mat.kernel_gemv_splitk_reduce_f32;
+    const int nr = (int)mn;
+    CL_CHECK(clSetKernelArg(rk, 0, sizeof(cl_mem),   &backend_ctx->prealloc_splitk_partial.buffer));
+    CL_CHECK(clSetKernelArg(rk, 1, sizeof(cl_mem),   &extrad->data_device));
+    CL_CHECK(clSetKernelArg(rk, 2, sizeof(cl_ulong), &offsetd));
+    CL_CHECK(clSetKernelArg(rk, 3, sizeof(int),      &nr));
+    CL_CHECK(clSetKernelArg(rk, 4, sizeof(int),      &s));
+    size_t r_global[1] = { CEIL_DIV(mn, (size_t)64) * 64 };
+    size_t r_local[1]  = { 64 };
+    backend_ctx->enqueue_ndrange_kernel(rk, 1, r_global, r_local, dst);
+    return true;
+}
+
 static bool ggml_cl_mm_q4_0_f32(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
     GGML_TENSOR_LOCALS(int, ne0, src0, ne);
     GGML_TENSOR_LOCALS(int, ne1, src1, ne);
@@ -2731,6 +2804,9 @@ static bool ggml_cl_mm_q4_0_f32(ggml_backend_t backend, const ggml_tensor * src0
     CL_CHECK(clSetKernelArg(kernel, 17, sizeof(int),      &r2));
     CL_CHECK(clSetKernelArg(kernel, 18, sizeof(int),      &r3));
 
+    if (ggml_cl_lm_splitk(backend_ctx, kernel, 4, nth0, ne00, ne01, ne10, ne11, ne02, ne12, ne13, extrad, offsetd, dst)) {
+        return true;
+    }
     // 64 is block tile size BM and BN - change here when BM and BN in the kernel are changed.
     size_t global_work_size[] = {(size_t)(CEIL_DIV(ne01, 64)*nth0), (size_t)(CEIL_DIV(ne11, 64)), (size_t)ne12*ne13};
     size_t local_work_size[] = {(size_t)nth0, 1, 1};
@@ -2792,6 +2868,9 @@ static bool ggml_cl_mm_q4_1_f32(ggml_backend_t backend, const ggml_tensor * src0
     CL_CHECK(clSetKernelArg(kernel, 18, sizeof(int),      &r2));
     CL_CHECK(clSetKernelArg(kernel, 19, sizeof(int),      &r3));
 
+    if (ggml_cl_lm_splitk(backend_ctx, kernel, 5, nth0, ne00, ne01, ne10, ne11, ne02, ne12, ne13, extrad, offsetd, dst)) {
+        return true;
+    }
     // 64 is block tile size BM and BN - change here when BM and BN in the kernel are changed.
     size_t global_work_size[] = {(size_t)(CEIL_DIV(ne01, 64)*nth0), (size_t)(CEIL_DIV(ne11, 64)), (size_t)ne12*ne13};
     size_t local_work_size[] = {(size_t)nth0, 1, 1};
@@ -2975,6 +3054,9 @@ static bool ggml_cl_mm_q8_0_f32(ggml_backend_t backend, const ggml_tensor * src0
     CL_CHECK(clSetKernelArg(kernel, 17, sizeof(int),      &r2));
     CL_CHECK(clSetKernelArg(kernel, 18, sizeof(int),      &r3));
 
+    if (ggml_cl_lm_splitk(backend_ctx, kernel, 4, nth0, ne00, ne01, ne10, ne11, ne02, ne12, ne13, extrad, offsetd, dst)) {
+        return true;
+    }
     // 64 is block tile size BM and BN - change here when BM and BN in the kernel are changed.
     size_t global_work_size[] = {(size_t)(CEIL_DIV(ne01, 64)*nth0), (size_t)(CEIL_DIV(ne11, 64)), (size_t)ne12*ne13};
     size_t local_work_size[] = {(size_t)nth0, 1, 1};
