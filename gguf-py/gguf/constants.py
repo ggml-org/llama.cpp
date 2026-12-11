@@ -393,6 +393,7 @@ class Keys:
         ROUTING_BLOCK_COUNT = "{arch}.decision.routing_block_count"
         HEAD_COUNT         = "{arch}.decision.head_count"
         MAX_HEAD_TOKENS    = "{arch}.decision.max_head_tokens"
+        STATE_END_TOKEN_ID = "{arch}.decision.state_end_token_id"
         LABELS             = "{arch}.decision.labels"  # the text of the token read for each option, in order
         TEMPERATURE        = "{arch}.decision.temperature.{name}"  # name: "<type>" or "<type>.<n_opt bucket>"
         SCORE_BIAS         = "{arch}.decision.score_bias.{n}.{i}"  # added to the logit of level i of a score question with n levels
@@ -713,6 +714,7 @@ class MODEL_ARCH(IntEnum):
     BITNET           = auto()
     T5               = auto()
     T5ENCODER        = auto()
+    COHERE_ASR_V2    = auto()
     JAIS             = auto()
     JAIS2            = auto()
     NEMOTRON         = auto()
@@ -1095,6 +1097,8 @@ class MODEL_TENSOR(IntEnum):
     DEC_CROSS_ATTN_V     = auto()
     DEC_CROSS_ATTN_OUT   = auto()
     DEC_CROSS_ATTN_REL_B = auto()
+    DEC_CROSS_ATTN_Q_NORM = auto()
+    DEC_CROSS_ATTN_K_NORM = auto()
     DEC_FFN_NORM         = auto()
     DEC_FFN_GATE         = auto()
     DEC_FFN_DOWN         = auto()
@@ -1748,6 +1752,7 @@ MODEL_ARCH_NAMES: dict[MODEL_ARCH, str] = {
     MODEL_ARCH.BITNET:           "bitnet",
     MODEL_ARCH.T5:               "t5",
     MODEL_ARCH.T5ENCODER:        "t5encoder",
+    MODEL_ARCH.COHERE_ASR_V2:    "cohere_asr_v2",
     MODEL_ARCH.JAIS:             "jais",
     MODEL_ARCH.JAIS2:            "jais2",
     MODEL_ARCH.NEMOTRON:         "nemotron",
@@ -2129,6 +2134,8 @@ TENSOR_NAMES: dict[MODEL_TENSOR, str] = {
     MODEL_TENSOR.DEC_CROSS_ATTN_V:          "dec.blk.{bid}.cross_attn_v",
     MODEL_TENSOR.DEC_CROSS_ATTN_OUT:        "dec.blk.{bid}.cross_attn_o",
     MODEL_TENSOR.DEC_CROSS_ATTN_REL_B:      "dec.blk.{bid}.cross_attn_rel_b",
+    MODEL_TENSOR.DEC_CROSS_ATTN_Q_NORM:     "dec.blk.{bid}.cross_attn_q_norm",
+    MODEL_TENSOR.DEC_CROSS_ATTN_K_NORM:     "dec.blk.{bid}.cross_attn_k_norm",
     MODEL_TENSOR.DEC_FFN_NORM:              "dec.blk.{bid}.ffn_norm",
     MODEL_TENSOR.DEC_FFN_GATE:              "dec.blk.{bid}.ffn_gate",
     MODEL_TENSOR.DEC_FFN_DOWN:              "dec.blk.{bid}.ffn_down",
@@ -5398,6 +5405,28 @@ MODEL_TENSORS: dict[MODEL_ARCH, list[MODEL_TENSOR]] = {
         MODEL_TENSOR.ENC_FFN_UP,
         MODEL_TENSOR.ENC_OUTPUT_NORM,
     ],
+    MODEL_ARCH.COHERE_ASR_V2: [
+        MODEL_TENSOR.TOKEN_EMBD,
+        MODEL_TENSOR.OUTPUT_NORM,
+        MODEL_TENSOR.ATTN_NORM,
+        MODEL_TENSOR.ATTN_Q,
+        MODEL_TENSOR.ATTN_K,
+        MODEL_TENSOR.ATTN_V,
+        MODEL_TENSOR.ATTN_OUT,
+        MODEL_TENSOR.ATTN_Q_NORM,
+        MODEL_TENSOR.ATTN_K_NORM,
+        MODEL_TENSOR.DEC_CROSS_ATTN_NORM,
+        MODEL_TENSOR.DEC_CROSS_ATTN_Q,
+        MODEL_TENSOR.DEC_CROSS_ATTN_K,
+        MODEL_TENSOR.DEC_CROSS_ATTN_V,
+        MODEL_TENSOR.DEC_CROSS_ATTN_OUT,
+        MODEL_TENSOR.DEC_CROSS_ATTN_Q_NORM,
+        MODEL_TENSOR.DEC_CROSS_ATTN_K_NORM,
+        MODEL_TENSOR.FFN_NORM,
+        MODEL_TENSOR.FFN_GATE,
+        MODEL_TENSOR.FFN_DOWN,
+        MODEL_TENSOR.FFN_UP,
+    ],
     MODEL_ARCH.JAIS: [
         MODEL_TENSOR.TOKEN_EMBD,
         MODEL_TENSOR.OUTPUT_NORM,
@@ -7743,6 +7772,7 @@ class DecisionType:
     H2O_LIGHTNING = "h2o-lightning"  # same as openjev, labels read after an answer prefill
     MINICPM_OCR_JEV = "openbmb-minicpm-ocr-jev"  # class scores of a value head read at the last token, one fixed task
     CLEF_OMNI = "cloudflare-clef-omni"  # same as clef on the Qwen3-Omni thinker, with audio input and no video input
+    NEMOTRON_DECISION = "nvidia-nemotron-decision"  # option logits at a final mask in a bidirectional sequence
 
 
 class VisionProjectorType:
@@ -7828,6 +7858,7 @@ class VisionProjectorType:
     MINICPM_OCR_1_0 = "minicpm_ocr_1_0"
     GRANITE_SPEECH = "granite_speech"  # audio
     NEMOTRON_TRANSCRIBE = "nemotron_transcribe"  # audio
+    COHERE_ASR_V2  = "cohere_asr_v2"  # audio
     MIMOVL         = "mimovl"
     MAGEVL         = "magevl"
     MIMO_AUDIO     = "mimo_audio"

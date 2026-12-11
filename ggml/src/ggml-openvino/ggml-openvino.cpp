@@ -4,6 +4,8 @@
 #include "ggml-backend.h"
 #include "ggml-impl.h"
 #include "ggml-openvino-extra.h"
+#include "ggml-openvino-file.h"
+#include "ggml-openvino/openvino/aligned_buffer.hpp"  // defines GGML_OPENVINO_HAS_EVICT_HINT for OpenVINO 2026.5
 #include "ggml-openvino/openvino/op_table.h"
 #include "ggml-openvino/utils.h"
 #include "ggml-quants.h"
@@ -34,6 +36,9 @@
 #include <openvino/runtime/intel_npu/level_zero/level_zero.hpp>
 #include <openvino/runtime/properties.hpp>
 #include <openvino/runtime/tensor.hpp>
+#ifdef GGML_OPENVINO_HAS_EVICT_HINT
+#    include <set>
+#endif
 #include <string>
 #include <system_error>
 #include <thread>
@@ -336,6 +341,15 @@ static void ggml_openvino_spill_unmap(void * view) {
 }
 #endif
 
+constexpr size_t BYTES_PER_MIB = 1024 * 1024;
+constexpr int DEFAULT_LAZY_HOST_THRESHOLD_MB = 2048;
+constexpr const char * OPENVINO_NPU_DEVICE_NAME = "NPU";
+
+static size_t ggml_openvino_lazy_host_threshold_bytes() {
+    return static_cast<size_t>(
+               ggml_openvino_getenv_int("GGML_OPENVINO_LAZY_HOST_THRESHOLD_MB", DEFAULT_LAZY_HOST_THRESHOLD_MB)) *
+           BYTES_PER_MIB;
+}
 // Buffer context that manages per-tensor allocations (no contiguous buffer for weights)
 struct ggml_backend_openvino_buffer_context {
     int device;
@@ -364,7 +378,7 @@ struct ggml_backend_openvino_buffer_context {
     std::shared_ptr<ov::Tensor> ov_buffer;
 
     // Track all extras for cleanup
-    std::map<ggml_tensor *, ggml_openvino_extra_base *> tensor_extras;
+    std::map<ggml_tensor *, std::unique_ptr<ggml_openvino_extra_base>> tensor_extras;
     std::map<const void *, uint64_t> weight_fingerprints;
     std::vector<ggml_openvino_source_mapping> source_mappings;
 
@@ -375,12 +389,129 @@ struct ggml_backend_openvino_buffer_context {
     size_t spill_budget = 0;
     // source mappings already evicted once under the budget
     std::vector<uintptr_t> evicted_sources;
+#ifdef GGML_OPENVINO_HAS_EVICT_HINT
+    // the buffer as the source of its weight Constants, see ggml_openvino_make_evictable()
+    std::shared_ptr<ov::AlignedBuffer> weight_source;
+#endif
 
     // One counter for both constructors: the id is part of the weight identity in the graph key, so a host-pointer
     // buffer and an allocated buffer must never share one.
     static size_t next_buffer_id() {
         static std::atomic<size_t> next_id{1};
         return next_id.fetch_add(1);
+    }
+
+    bool allocate_remote_usm_buffer(const std::string & device_name) {
+        GGML_ASSERT(ggml_openvino_is_gpu());
+        auto remote_context = ggml_openvino_get_remote_context(device_name);
+        auto gpu_context = remote_context->as<ov::intel_gpu::ocl::ClContext>();
+        ov::intel_gpu::ocl::USMTensor usm_tensor =
+            gpu_context.create_usm_device_tensor(ov::element::u8, ov::Shape{size});
+        data = usm_tensor.get();
+        ov_buffer = std::make_shared<ov::intel_gpu::ocl::USMTensor>(std::move(usm_tensor));
+        return true;
+    }
+
+    bool try_allocate_npu_l0_host_buffer(const bool lazy_host_alloc) {
+        // Prefer importable Level Zero host memory on NPU: the plugin imports it without an extra host-to-device copy each infer.
+        if (lazy_host_alloc || !ggml_openvino_is_npu() || !ggml_openvino_npu_l0_host_tensors_enabled() ||
+            ggml_openvino_model_cache_only()) {
+            return false;
+        }
+
+        try {
+            auto npu_context = ov_singleton_core().get_default_context(OPENVINO_NPU_DEVICE_NAME);
+            auto host_tensor = npu_context.create_host_tensor(ov::element::u8, ov::Shape{size});
+            data = host_tensor.data();
+            memset(data, 0, size);
+            ov_buffer = std::make_shared<ov::Tensor>(std::move(host_tensor));
+            return true;
+        } catch (const std::exception & e) {
+            GGML_LOG_WARN("%s: L0 host tensor allocation of %zu bytes failed (%s); using anonymous memory\n", __func__,
+                          size, e.what());
+            data = nullptr;
+            return false;
+        }
+    }
+
+    // GGML_OPENVINO_COMPILE_MEM_SPILL: back the buffer with a spill file. Returns false when the file cannot be made; the caller then uses anonymous memory.
+    bool try_allocate_spill_buffer(const double spill) {
+#ifdef _WIN32
+        char temp_dir[MAX_PATH + 1] = "";  // GetTempPathA does not throw, unlike std::filesystem
+        GetTempPathA(sizeof(temp_dir), temp_dir);
+        const char * spill_dir = ggml_openvino_getenv_str("GGML_OPENVINO_COMPILE_MEM_SPILL_DIR", temp_dir);
+#else
+        const char * spill_dir = ggml_openvino_getenv_str("GGML_OPENVINO_COMPILE_MEM_SPILL_DIR", "/var/tmp");
+#endif
+        data = ggml_openvino_spill_map(size, spill_dir);
+        if (data == nullptr) {
+            return false;
+        }
+
+        spill_mapping = data;
+        spill_size = size;
+        spill_file = true;
+        GGML_LOG_INFO("%s: buffer spilled to %s (%zu MB, file-backed)\n", __func__, spill_dir, size / BYTES_PER_MIB);
+        spill_budget = ggml_openvino_spill_resident_budget(size, spill);
+        ov_buffer = std::make_shared<ov::Tensor>(ov::element::u8, ov::Shape{size}, data);
+        return true;
+    }
+
+    bool allocate_anonymous_buffer() {
+        // Anonymous OS memory reads as zero without being touched, so a buffer becomes resident only as it is written: a weight buffer tensor by tensor while the model loads, the host-untouched prefill compute buffer never.
+#ifdef _WIN32
+        data = VirtualAlloc(nullptr, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        if (data == nullptr) {
+            return false;
+        }
+#else
+        void * mapping = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (mapping == MAP_FAILED) {
+            return false;
+        }
+        data = mapping;
+#endif
+
+        spill_mapping = data;
+        spill_size = size;
+        ov_buffer = std::make_shared<ov::Tensor>(ov::element::u8, ov::Shape{size}, data);
+        return true;
+    }
+
+    bool allocate_host_buffer(const std::string & device_name, const bool lazy) {
+        // In strict warm-mmap mode the model weights are supplied via buffer_from_host_ptr, so every alloc_buffer here is graph scratch / KV. The large prefill compute buffer is never touched on the host by the on-device fused OV model, yet an L0 host tensor commits/zeroes it eagerly (fully resident). For such large buffers, reserve demand-zero pages instead (no L0, no memset) so they stay non-resident. KV and small I/O buffers keep the L0 host tensor for zero-copy import (decode throughput).
+        const bool strict_mmap = device_name == OPENVINO_NPU_DEVICE_NAME && ggml_openvino_self_contained_mmap_enabled();
+        const double spill = ggml_openvino_spill_fraction();
+        // Buffers of at least this size skip L0 host memory, in two cases: in strict mmap mode they go lazy (spill file when the spill is on, else demand-zero pages); on Windows NPU with the spill on they take the spill file. The buffer usage is not known at allocation, so this is any buffer of that size: the weights, and also a large KV cache or compute buffer. 2 GiB keeps a large-context KV cache (~1 GiB at ctx 8K) on L0 while the bigger prefill compute buffer still goes lazy.
+        const size_t lazy_host_threshold = ggml_openvino_lazy_host_threshold_bytes();
+        bool spill_big = false;
+#ifdef _WIN32
+        spill_big = device_name == OPENVINO_NPU_DEVICE_NAME && spill > 0;
+#endif
+        const bool lazy_host_alloc = lazy || ((strict_mmap || spill_big) && size >= lazy_host_threshold);
+
+        if (try_allocate_npu_l0_host_buffer(lazy_host_alloc)) {
+            return true;
+        }
+
+        if (spill > 0 && try_allocate_spill_buffer(spill)) {
+            return true;
+        }
+
+        return allocate_anonymous_buffer();
+    }
+
+    void ensure_valid_allocation(const std::string & device_name) const {
+        if (data == nullptr) {
+            GGML_LOG_ERROR("%s: failed to allocate %zu bytes\n", __func__, size);
+            return;
+        }
+
+        if (reinterpret_cast<uintptr_t>(data) % TENSOR_ALIGNMENT != 0) {
+            GGML_LOG_ERROR("%s: %s buffer is not aligned to %d bytes\n", __func__, device_name.c_str(),
+                           TENSOR_ALIGNMENT);
+            GGML_ABORT("fatal error");
+        }
     }
 
     ggml_backend_openvino_buffer_context(int device, void * external_data, size_t size) :
@@ -406,107 +537,19 @@ struct ggml_backend_openvino_buffer_context {
         }
 
         const auto & device_name = ggml_openvino_get_available_devices()[device];
-
-        if (is_remote) {
-            GGML_ASSERT(ggml_openvino_is_gpu());
-            auto remote_context = ggml_openvino_get_remote_context(device_name);
-            auto gpu_context = remote_context->as<ov::intel_gpu::ocl::ClContext>();
-            ov::intel_gpu::ocl::USMTensor usm_tensor =
-                gpu_context.create_usm_device_tensor(ov::element::u8, ov::Shape{size});
-            data = usm_tensor.get();
-            ov_buffer = std::make_shared<ov::intel_gpu::ocl::USMTensor>(std::move(usm_tensor));
-        } else {
-            // In strict warm-mmap mode the model weights are supplied via buffer_from_host_ptr,
-            // so every alloc_buffer here is graph scratch / KV. The large prefill compute buffer
-            // is never touched on the host by the on-device fused OV model, yet an L0 host tensor
-            // commits/zeroes it eagerly (fully resident). For such large buffers, reserve
-            // demand-zero pages instead (no L0, no memset) so they stay non-resident. KV and small
-            // I/O buffers keep the L0 host tensor for zero-copy import (decode throughput).
-            const bool strict_mmap = device_name == "NPU" && ggml_openvino_self_contained_mmap_enabled();
-            // 2 GiB keeps a large-context KV cache (~1 GiB at ctx 8K) on L0 while the bigger prefill
-            // compute buffer still goes lazy.
-            const size_t lazy_host_threshold =
-                (size_t) ggml_openvino_getenv_int("GGML_OPENVINO_LAZY_HOST_THRESHOLD_MB", 2048) * 1024 * 1024;
-            const bool lazy_host_alloc = lazy || (strict_mmap && size >= lazy_host_threshold);
-            // Prefer importable Level Zero host memory on NPU: the plugin imports it without an
-            // extra host-to-device copy each infer.
-            if (!lazy_host_alloc && ggml_openvino_is_npu() && ggml_openvino_npu_l0_host_tensors_enabled() &&
-                !ggml_openvino_model_cache_only()) {
-                try {
-                    auto npu_context = ov_singleton_core().get_default_context("NPU");
-                    auto host_tensor = npu_context.create_host_tensor(ov::element::u8, ov::Shape{size});
-                    data = host_tensor.data();
-                    memset(data, 0, size);
-                    ov_buffer = std::make_shared<ov::Tensor>(std::move(host_tensor));
-                } catch (const std::exception & e) {
-                    GGML_LOG_WARN("%s: L0 host tensor allocation of %zu bytes failed (%s); using anonymous memory\n",
-                                  __func__, size, e.what());
-                    data = nullptr;
-                }
-            }
-            if (data == nullptr) {
-                if (const double spill = ggml_openvino_spill_fraction(); spill > 0) {
-#ifdef _WIN32
-                    char temp_dir[MAX_PATH + 1] = "";  // GetTempPathA does not throw, unlike std::filesystem
-                    GetTempPathA(sizeof(temp_dir), temp_dir);
-                    const char * spill_dir = ggml_openvino_getenv_str("GGML_OPENVINO_COMPILE_MEM_SPILL_DIR", temp_dir);
-#else
-                    const char * spill_dir =
-                        ggml_openvino_getenv_str("GGML_OPENVINO_COMPILE_MEM_SPILL_DIR", "/var/tmp");
-#endif
-                    data = ggml_openvino_spill_map(size, spill_dir);
-                    if (data != nullptr) {
-                        spill_mapping = data;
-                        spill_size = size;
-                        spill_file = true;
-                        GGML_LOG_INFO("%s: buffer spilled to %s (%zu MB, file-backed)\n", __func__, spill_dir,
-                                      size / 1024 / 1024);
-                        spill_budget = ggml_openvino_spill_resident_budget(size, spill);
-                        ov_buffer = std::make_shared<ov::Tensor>(ov::element::u8, ov::Shape{size}, data);
-                    }
-                }
-            }
-            if (data == nullptr) {
-                // Anonymous OS memory reads as zero without being touched, so a buffer becomes resident only as it
-                // is written: a weight buffer tensor by tensor while the model loads, the host-untouched prefill
-                // compute buffer never.
-#ifdef _WIN32
-                data = VirtualAlloc(nullptr, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-                if (data == nullptr) {
-                    return;
-                }
-#else
-                void * m = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-                if (m == MAP_FAILED) {
-                    return;
-                }
-                data = m;
-#endif
-                spill_mapping = data;
-                spill_size = size;
-                ov_buffer = std::make_shared<ov::Tensor>(ov::element::u8, ov::Shape{size}, data);
-            }
-        }
-
-        if (data == nullptr) {
-            GGML_LOG_ERROR("%s: failed to allocate %zu bytes\n", __func__, size);
+        const bool allocated =
+            is_remote ? allocate_remote_usm_buffer(device_name) : allocate_host_buffer(device_name, lazy);
+        if (!allocated) {
             return;
         }
 
-        if (reinterpret_cast<uintptr_t>(data) % TENSOR_ALIGNMENT != 0) {
-            GGML_LOG_ERROR("%s: %s buffer is not aligned to %d bytes\n", __func__, device_name.c_str(),
-                           TENSOR_ALIGNMENT);
-            GGML_ABORT("fatal error");
-        }
+        ensure_valid_allocation(device_name);
     }
 
     ~ggml_backend_openvino_buffer_context() {
         // Clean up all tensor extras
         // GGML_LOG_DEBUG("Deleting OpenVINO buffer context #%zu for device %d, size %zu MB\n", id, device,
         //                size / 1024 / 1024);
-        for (auto & pair : tensor_extras) {
-            delete pair.second;
-        }
         tensor_extras.clear();
         // a later release must not madvise memory this buffer no longer owns
         if (weight_registered) {
@@ -540,6 +583,30 @@ struct ggml_backend_openvino_buffer_type_context {
 // =====================================================
 // Host weight-buffer release (GGML_OPENVINO_RELEASE_WEIGHTS)
 // =====================================================
+#if defined(__linux__) || defined(_WIN32)
+static size_t ggml_openvino_page_size() {
+    static const size_t page = [] {
+#    ifdef _WIN32
+        SYSTEM_INFO info;
+        GetSystemInfo(&info);
+        return (size_t) info.dwPageSize;
+#    else
+        return (size_t) sysconf(_SC_PAGESIZE);
+#    endif
+    }();
+    return page;
+}
+#endif
+
+#ifdef _WIN32
+// |data| starts a region that alloc_buffer got from VirtualAlloc, so its pages can be decommitted
+static bool ggml_openvino_is_virtual_alloc_base(const void * data) {
+    MEMORY_BASIC_INFORMATION memory;
+    return VirtualQuery(data, &memory, sizeof(memory)) == sizeof(memory) && memory.Type == MEM_PRIVATE &&
+           memory.AllocationBase == data;
+}
+#endif
+
 // The OpenVINO weight Constants are zero-copy views into the host buffers
 // allocated here (anonymous memory). On GPU the plugin
 // holds its own device copy after compile_model, so the host pages are dead
@@ -573,6 +640,12 @@ struct ov_weight_buffer {
     std::vector<ov_weight_write> writes;
     bool restorable = true;
     bool released = false;
+    // only the ranges of uploaded constants were dropped (released during compilation), the rest is resident
+    bool partly_released = false;
+#ifdef _WIN32
+    // the memory comes from VirtualAlloc, so the release can decommit it
+    bool decommittable = false;
+#endif
 };
 
 struct ov_weight_buffer_registry {
@@ -581,6 +654,8 @@ struct ov_weight_buffer_registry {
     std::vector<ov_weight_file> files;
     // the weights are read on the host at run time (an op on another backend), so they stay in host memory
     bool keep = false;
+    // advanced each time released buffers are written again, see ggml_openvino_weight_view
+    std::atomic<uint64_t> generation{1};
 };
 
 ov_weight_buffer_registry & ov_weight_registry() {
@@ -595,59 +670,56 @@ ov_weight_buffer & ov_weight_buffer_of(ov_weight_buffer_registry & reg, void * d
         }
     }
     reg.buffers.push_back({data, size, {}});
+#ifdef _WIN32
+    reg.buffers.back().decommittable = ggml_openvino_is_virtual_alloc_base(data);
+#endif
     return reg.buffers.back();
 }
 
-#ifdef __linux__
-bool ov_read_file(int fd, uint64_t offset, uint8_t * dst, size_t size) {
-    while (size > 0) {
-        const ssize_t n = pread(fd, dst, size, (off_t) offset);
-        if (n <= 0) {
-            if (n < 0 && errno == EINTR) {
-                continue;
-            }
-            return false;
-        }
-        dst += n;
-        offset += (uint64_t) n;
-        size -= (size_t) n;
-    }
-    return true;
-}
-#endif
-
 // Write the released buffers again from the model files. Call with reg.mutex held.
 bool ov_restore_weight_buffers(ov_weight_buffer_registry & reg) {
-#ifdef __linux__
-    std::vector<int> fds(reg.files.size(), -1);
-    auto close_fds = [&fds]() {
-        for (int fd : fds) {
-            if (fd >= 0) {
-                close(fd);
+#if defined(__linux__) || defined(_WIN32)
+    std::vector<ggml_openvino_file> files(reg.files.size(), ggml_openvino_no_file);
+    auto close_files = [&files]() {
+        for (ggml_openvino_file f : files) {
+            if (f != ggml_openvino_no_file) {
+                ggml_openvino_file_close(f);
             }
         }
     };
     size_t total = 0;
+    bool restored = false;
     std::vector<uint8_t> src;
     for (auto & b : reg.buffers) {
         if (!b.released) {
             continue;
         }
+#    ifdef _WIN32
+        // the release decommitted the pages; commit them again (they read as zero) before writing
+        if (VirtualAlloc(b.data, b.size, MEM_COMMIT, PAGE_READWRITE) == nullptr) {
+            GGML_LOG_ERROR("%s: cannot commit %zu MB of host weights: %s\n", __func__, b.size / 1024 / 1024,
+                           ggml_openvino_file_error().c_str());
+            close_files();
+            return false;
+        }
+#    endif
         for (const auto & w : b.writes) {
             const auto & file = reg.files[w.file];
-            if (fds[w.file] < 0) {
-                fds[w.file] = open(file.path.c_str(), O_RDONLY | O_CLOEXEC);
-                if (fds[w.file] < 0 || ggml_openvino_file_identity(fds[w.file]) != file.identity) {
+            if (files[w.file] == ggml_openvino_no_file) {
+                files[w.file] = ggml_openvino_file_open(file.path);
+                if (files[w.file] == ggml_openvino_no_file ||
+                    ggml_openvino_file_identity(files[w.file]) != file.identity) {
                     GGML_LOG_ERROR("%s: %s is missing or changed since the model was loaded\n", __func__,
                                    file.path.c_str());
-                    close_fds();
+                    close_files();
                     return false;
                 }
             }
             src.resize(w.size);
-            if (!ov_read_file(fds[w.file], w.file_offset, src.data(), w.size)) {
-                GGML_LOG_ERROR("%s: cannot read %s: %s\n", __func__, file.path.c_str(), strerror(errno));
-                close_fds();
+            if (!ggml_openvino_file_read(files[w.file], w.file_offset, src.data(), w.size)) {
+                GGML_LOG_ERROR("%s: cannot read %s: %s\n", __func__, file.path.c_str(),
+                               ggml_openvino_file_error().c_str());
+                close_files();
                 return false;
             }
             if (w.processed) {
@@ -655,7 +727,7 @@ bool ov_restore_weight_buffers(ov_weight_buffer_registry & reg) {
                     process_weight_tensor(w.tensor, src.data(), w.tensor->data);
                 } catch (const std::exception & e) {
                     GGML_LOG_ERROR("%s: failed to process weight tensor %s: %s\n", __func__, w.tensor->name, e.what());
-                    close_fds();
+                    close_files();
                     return false;
                 }
             } else {
@@ -664,8 +736,13 @@ bool ov_restore_weight_buffers(ov_weight_buffer_registry & reg) {
             total += w.size;
         }
         b.released = false;
+        b.partly_released = false;
+        restored = true;
     }
-    close_fds();
+    close_files();
+    if (restored) {
+        reg.generation.fetch_add(1);
+    }
     if (total > 0) {
         GGML_LOG_INFO("%s: wrote %zu MB of host weights again from the model file\n", __func__, total / 1024 / 1024);
     }
@@ -689,6 +766,12 @@ static void ggml_openvino_record_weight_write(ggml_backend_buffer_t buffer,
     std::lock_guard<std::mutex> lock(reg.mutex);
     auto & b = ov_weight_buffer_of(reg, ctx->data, ctx->size);
     ctx->weight_registered = true;
+#ifdef _WIN32
+    // the caller writes into the buffer next, and a released buffer is decommitted here
+    if (b.released && !ov_restore_weight_buffers(reg)) {
+        GGML_ABORT("ggml-openvino: cannot write the released host weights again");
+    }
+#endif
     const ggml_openvino_source_mapping * m = data != nullptr && !ggml_backend_buffer_is_host(buffer) ?
                                                  ggml_openvino_find_source_mapping(data, size, ctx->source_mappings) :
                                                  nullptr;
@@ -735,23 +818,34 @@ void ggml_openvino_release_weight_buffers() {
     }
     size_t total = 0;
     size_t count = 0;
-#ifdef __linux__
+#if defined(__linux__) || defined(_WIN32)
+    const size_t page = ggml_openvino_page_size();
     for (auto & b : reg.buffers) {
-        if (b.released || !b.restorable) {
+        if ((b.released && !b.partly_released) || !b.restorable) {
             continue;
         }
-        // Align down/up to page boundaries so madvise only drops whole pages
-        // fully owned by this buffer.
-        const size_t page = (size_t) sysconf(_SC_PAGESIZE);
+#    ifdef _WIN32
+        if (!b.decommittable) {
+            continue;
+        }
+#    endif
+        // Align down/up to page boundaries so only whole pages fully owned by this buffer are dropped.
         const uintptr_t ustart = reinterpret_cast<uintptr_t>(b.data);
         const size_t offset_to_page = (page - (ustart & (page - 1))) & (page - 1);
         if (b.size > offset_to_page) {
             const size_t aligned_len = (b.size - offset_to_page) & ~(page - 1);
             if (aligned_len > 0) {
                 char * astart = static_cast<char *>(b.data) + offset_to_page;
-                if (madvise(astart, aligned_len, MADV_DONTNEED) == 0) {
+#    ifdef _WIN32
+                // Decommit, not DiscardVirtualMemory: the pages leave the commit charge as well as the working set. Until the restore commits them again, touching them faults instead of reading zeros.
+                const bool dropped = VirtualFree(astart, aligned_len, MEM_DECOMMIT) != 0;
+#    else
+                const bool dropped = madvise(astart, aligned_len, MADV_DONTNEED) == 0;
+#    endif
+                if (dropped) {
                     total += aligned_len;
                     b.released = true;
+                    b.partly_released = false;
                     count++;
                 }
             }
@@ -763,6 +857,143 @@ void ggml_openvino_release_weight_buffers() {
                       count);
     }
 }
+
+#ifdef GGML_OPENVINO_HAS_EVICT_HINT
+// The GPU plugin has uploaded a constant that lives in the weight buffer at |base|: drop the pages that hold only this constant, and mark the buffer released so that it is written again from the model file before the next compile.
+// |evicted_gen| records the generation of the drop, see ggml_openvino_weight_view::hint_prefetch(). Buffers that cannot be written again, or whose weights are read at run time, are kept.
+static void ggml_openvino_evict_weight_range(void * base,
+                                             char * first,
+                                             size_t size,
+                                             std::atomic<uint64_t> & evicted_gen) {
+    auto & reg = ov_weight_registry();
+    std::lock_guard<std::mutex> lock(reg.mutex);
+    const uint64_t gen = reg.generation.load();
+    if (reg.keep || evicted_gen.load() == gen) {
+        return;
+    }
+    auto it = std::find_if(reg.buffers.begin(), reg.buffers.end(),
+                           [base](const ov_weight_buffer & b) { return b.data == base; });
+    if (it == reg.buffers.end() || !it->restorable) {
+        return;
+    }
+    const uintptr_t page = (uintptr_t) ggml_openvino_page_size();
+    const uintptr_t lo = ((uintptr_t) first + page - 1) & ~(page - 1);
+    const uintptr_t hi = ((uintptr_t) first + size) & ~(page - 1);
+    if (hi <= lo) {
+        return;
+    }
+#    ifdef _WIN32
+    // Decommit, as the full release does, and only a buffer that alloc_buffer got from VirtualAlloc. The pages then fault until the restore commits them again; hint_prefetch() restores before OpenVINO reads them.
+    if (!it->decommittable || !VirtualFree(reinterpret_cast<void *>(lo), hi - lo, MEM_DECOMMIT)) {
+        return;
+    }
+#    endif
+    evicted_gen.store(gen);
+    if (!it->released) {
+        it->partly_released = true;
+    }
+    it->released = true;
+#    ifndef _WIN32
+    madvise(reinterpret_cast<void *>(lo), hi - lo, MADV_DONTNEED);
+#    endif
+}
+
+namespace {
+// The address range of a weight buffer, as the source buffer of the views below. It does not own the memory.
+class ggml_openvino_weight_source final : public ov::AlignedBuffer {
+public:
+    ggml_openvino_weight_source(void * data, size_t size) {
+        m_aligned_buffer = static_cast<char *>(data);
+        m_byte_size = size;
+    }
+
+    ~ggml_openvino_weight_source() override { m_aligned_buffer = nullptr; }
+};
+
+// The data of one weight Constant. OpenVINO forwards the evict hint (the GPU plugin gives it after uploading a constant) only to buffers with a descriptor. |id| names the weight buffer for OpenVINO's weight sharing.
+class ggml_openvino_weight_view final : public ov::AlignedBuffer {
+public:
+    ggml_openvino_weight_view(const std::shared_ptr<ov::AlignedBuffer> & source, void * data, size_t size, size_t id) :
+        source_(source),
+        descriptor_(ov::create_base_descriptor(
+            id,
+            static_cast<size_t>(static_cast<char *>(data) - static_cast<const char *>(source->get_ptr())),
+            source)) {
+        // set last: if the descriptor throws, ~AlignedBuffer must not free memory it does not own
+        m_aligned_buffer = static_cast<char *>(data);
+        m_byte_size = size;
+    }
+
+    ~ggml_openvino_weight_view() override { m_aligned_buffer = nullptr; }
+
+    std::shared_ptr<ov::IBufferDescriptor> get_descriptor() const override { return descriptor_; }
+
+    void hint_evict() noexcept override {
+        ggml_openvino_evict_weight_range(source_->get_ptr(), reinterpret_cast<char *>(m_aligned_buffer), m_byte_size,
+                                         evicted_gen_);
+    }
+
+    // get_ptr() calls this before OpenVINO reads the data. Pages dropped since the last restore read back as zeros (anonymous memory), so write the released buffers again first.
+    void hint_prefetch() const override {
+        if (evicted_gen_.load() == ov_weight_registry().generation.load()) {
+            GGML_LOG_INFO("%s: a weight is read after its evict hint, writing the host weights again\n", __func__);
+            if (!ggml_openvino_restore_weight_buffers()) {
+                GGML_ABORT("ggml-openvino: cannot write the released host weights again");
+            }
+        }
+    }
+
+private:
+    std::shared_ptr<ov::AlignedBuffer> source_;
+    std::shared_ptr<ov::IBufferDescriptor> descriptor_;
+    std::atomic<uint64_t> evicted_gen_{0};  // the generation of the last drop, 0 for none
+};
+}  // namespace
+
+// Rebuilds the Constants of a weight subgraph that point into the weight buffer as views of |source|.
+static std::shared_ptr<ov::Node> ggml_openvino_make_evictable(const std::shared_ptr<ov::Node> & root,
+                                                              const std::shared_ptr<ov::AlignedBuffer> & source,
+                                                              size_t id) {
+    const auto * lo = static_cast<const char *>(source->get_ptr());
+    const auto * hi = lo + source->size();
+    auto rewrap = [&](const std::shared_ptr<ov::op::v0::Constant> & c) -> std::shared_ptr<ov::op::v0::Constant> {
+        const auto * p = static_cast<const char *>(c->get_data_ptr());
+        const size_t n = c->get_byte_size();
+        if (p < lo || p + n > hi || n < ggml_openvino_page_size()) {
+            return nullptr;  // not in the buffer, or too small to hold a whole page
+        }
+        auto view = std::make_shared<ggml_openvino_weight_view>(source, const_cast<char *>(p), n, id);
+        auto nc = std::make_shared<ov::op::v0::Constant>(c->get_element_type(), c->get_shape(), view);
+        nc->set_friendly_name(c->get_friendly_name());
+        nc->get_rt_info() = c->get_rt_info();
+        return nc;
+    };
+    if (auto c = ov::as_type_ptr<ov::op::v0::Constant>(root)) {
+        auto nc = rewrap(c);
+        return nc ? nc : root;
+    }
+    std::vector<std::shared_ptr<ov::Node>> stack{root};
+    std::set<ov::Node *> seen;
+    while (!stack.empty()) {
+        auto node = stack.back();
+        stack.pop_back();
+        if (!seen.insert(node.get()).second) {
+            continue;
+        }
+        for (auto & in : node->inputs()) {
+            auto src = in.get_source_output().get_node_shared_ptr();
+            if (auto c = ov::as_type_ptr<ov::op::v0::Constant>(src)) {
+                if (auto nc = rewrap(c)) {
+                    in.replace_source_output(nc->output(0));
+                }
+            } else {
+                stack.push_back(src);
+            }
+        }
+    }
+    return root;
+}
+#endif
 
 bool ggml_openvino_restore_weight_buffers() {
     auto & reg = ov_weight_registry();
@@ -801,16 +1032,142 @@ static bool is_stateful_enabled() {
     return ggml_openvino_getenv_int("GGML_OPENVINO_STATEFUL_EXECUTION") != 0;
 }
 
-// Stores extra as the tensor's extra, deleting the one it replaces
+static cl_command_queue ggml_openvino_get_queue_for_ctx(const ggml_backend_openvino_buffer_context * ctx) {
+    return ggml_openvino_get_cl_queue(ggml_openvino_get_available_devices()[ctx->device]);
+}
+
+static void ggml_openvino_log_cl_extension_missing(const char * caller,
+                                                   const char * api,
+                                                   const char * transfer_purpose) {
+    GGML_LOG_ERROR("%s: %s not available for %s\n", caller, api, transfer_purpose);
+}
+
+static void ggml_openvino_log_cl_error(const char * caller,
+                                       const char * api,
+                                       const char * transfer_purpose,
+                                       cl_int err) {
+    GGML_LOG_ERROR("%s: %s failed for %s (error %d)\n", caller, api, transfer_purpose, err);
+}
+
+static bool ggml_openvino_gpu_memfill(const ggml_backend_openvino_buffer_context * ctx,
+                                      void * dst,
+                                      uint8_t value,
+                                      size_t size,
+                                      const char * caller,
+                                      const char * transfer_purpose) {
+    auto mem_fill_fn = ggml_openvino_get_clEnqueueMemFillINTEL();
+    if (mem_fill_fn == nullptr) {
+        ggml_openvino_log_cl_extension_missing(caller, "clEnqueueMemFillINTEL", transfer_purpose);
+        return false;
+    }
+
+    cl_int err =
+        mem_fill_fn(ggml_openvino_get_queue_for_ctx(ctx), dst, &value, sizeof(value), size, 0, nullptr, nullptr);
+    if (err != CL_SUCCESS) {
+        ggml_openvino_log_cl_error(caller, "clEnqueueMemFillINTEL", transfer_purpose, err);
+        return false;
+    }
+
+    clFinish(ggml_openvino_get_queue_for_ctx(ctx));
+    return true;
+}
+
+static bool ggml_openvino_gpu_memcpy(const ggml_backend_openvino_buffer_context * ctx,
+                                     void * dst,
+                                     const void * src,
+                                     size_t size,
+                                     const char * caller,
+                                     const char * transfer_purpose) {
+    auto mem_cpy_fn = ggml_openvino_get_clEnqueueMemcpyINTEL();
+    if (mem_cpy_fn == nullptr) {
+        ggml_openvino_log_cl_extension_missing(caller, "clEnqueueMemcpyINTEL", transfer_purpose);
+        return false;
+    }
+
+    cl_int err = mem_cpy_fn(ggml_openvino_get_queue_for_ctx(ctx), CL_TRUE, dst, src, size, 0, nullptr, nullptr);
+    if (err != CL_SUCCESS) {
+        ggml_openvino_log_cl_error(caller, "clEnqueueMemcpyINTEL", transfer_purpose, err);
+        return false;
+    }
+
+    return true;
+}
+
+// Host-side storage writes: route through on-demand KV storage when available;
+// otherwise write directly to the backing host allocation.
+static void ggml_openvino_write_host_storage(const ggml_backend_openvino_buffer_context * ctx,
+                                             void * dst,
+                                             const void * src,
+                                             size_t size) {
+    if (!ctx->kv_on_demand ||
+        !ggml_openvino_kv_storage_copy(dst, const_cast<void *>(src), size, GGML_OPENVINO_KV_WRITE)) {
+        memcpy(dst, src, size);
+    }
+}
+
+static void ggml_openvino_read_host_storage(const ggml_backend_openvino_buffer_context * ctx,
+                                            const void * src,
+                                            void * dst,
+                                            size_t size) {
+    if (!ctx->kv_on_demand || !ggml_openvino_kv_storage_copy(src, dst, size, GGML_OPENVINO_KV_READ)) {
+        memcpy(dst, src, size);
+    }
+}
+
+// Unified tensor-data writes into backend storage.
+// Remote buffers use USM copies; host buffers use direct/KV-backed host writes.
+static void ggml_openvino_write_backend_storage(const ggml_backend_openvino_buffer_context * ctx,
+                                                void * dst,
+                                                const void * src,
+                                                size_t size,
+                                                const char * caller,
+                                                const char * transfer_purpose) {
+    if (ctx->is_remote) {
+        (void) ggml_openvino_gpu_memcpy(ctx, dst, src, size, caller, transfer_purpose);
+        return;
+    }
+    ggml_openvino_write_host_storage(ctx, dst, src, size);
+}
+
+static void ggml_openvino_read_backend_storage(const ggml_backend_openvino_buffer_context * ctx,
+                                               const void * src,
+                                               void * dst,
+                                               size_t size,
+                                               const char * caller,
+                                               const char * transfer_purpose) {
+    if (ctx->is_remote) {
+        (void) ggml_openvino_gpu_memcpy(ctx, dst, src, size, caller, transfer_purpose);
+        return;
+    }
+    ggml_openvino_read_host_storage(ctx, src, dst, size);
+}
+
+// If the source lives in on-demand KV storage, materialize it into a temporary contiguous host buffer before host-to-host copy paths consume it.
+static const void * ggml_openvino_materialize_host_copy_source(const void * src,
+                                                               size_t size,
+                                                               std::vector<uint8_t> & staged) {
+    if (!ggml_openvino_kv_storage_copy(src, nullptr, 0, GGML_OPENVINO_KV_READ)) {
+        return src;
+    }
+
+    staged.resize(size);
+    ggml_openvino_kv_storage_copy(src, staged.data(), size, GGML_OPENVINO_KV_READ);
+    return staged.data();
+}
+
+// Stores extra as the tensor's extra and transfers ownership to the buffer context.
 static void ggml_openvino_set_extra(ggml_backend_openvino_buffer_context * ctx,
                                     ggml_tensor * tensor,
                                     ggml_openvino_extra_base * extra) {
     auto it = ctx->tensor_extras.find(tensor);
-    if (it != ctx->tensor_extras.end() && it->second != extra) {
-        delete it->second;
+    if (it != ctx->tensor_extras.end() && it->second.get() == extra) {
+        tensor->extra = extra;
+        return;
     }
-    ctx->tensor_extras[tensor] = extra;
-    tensor->extra = extra;
+
+    auto & slot = ctx->tensor_extras[tensor];
+    slot.reset(extra);
+    tensor->extra = slot.get();
 }
 
 // Replaces the buffer's context with a new allocation of the same size and moves tensor->data to it. The old
@@ -867,6 +1224,16 @@ static enum ggml_status ggml_backend_openvino_buffer_init_tensor(ggml_backend_bu
         }
     }
 
+    // here and not in supports_op: the --fit probe context demotes the warnings of supports_op to debug
+    if (is_kv_tensor && tensor->view_src == nullptr && GgmlOvDecoder::is_quantized_kvcache(tensor)) {
+        static std::atomic<bool> warned{false};
+        if (!warned.exchange(true)) {
+            GGML_LOG_WARN(
+                "ggml-openvino: the q8_0 / q4_0 KV cache is experimental: it saves memory at long "
+                "contexts, but decode and prompt processing are slower than with f16\n");
+        }
+    }
+
     // Views share the extra from view_src
     if (tensor->view_src != nullptr) {
         GGML_ASSERT(tensor->view_src->buffer->buft == buffer->buft);
@@ -917,20 +1284,8 @@ static void ggml_backend_openvino_buffer_memset_tensor(ggml_backend_buffer_t buf
     }
 
     if (ctx->is_remote) {
-        // For remote (device) buffers, use OpenCL USM memfill
-        cl_command_queue queue = ggml_openvino_get_cl_queue(ggml_openvino_get_available_devices()[ctx->device]);
-        auto mem_fill_fn = ggml_openvino_get_clEnqueueMemFillINTEL();
-        if (mem_fill_fn != nullptr) {
-            uint8_t pattern = value;
-            cl_int err = mem_fill_fn(queue, (char *) tensor->data + offset, &pattern,
-                                     sizeof(pattern), size, 0, nullptr, nullptr);
-            if (err != CL_SUCCESS) {
-                GGML_LOG_ERROR("%s: clEnqueueMemFillINTEL failed with error %d\n", __func__, err);
-            }
-            clFinish(queue);
-        } else {
-            GGML_LOG_ERROR("%s: clEnqueueMemFillINTEL not available for GPU buffer\n", __func__);
-        }
+        // For remote (device) buffers, use OpenCL USM memfill.
+        (void) ggml_openvino_gpu_memfill(ctx, (char *) tensor->data + offset, value, size, __func__, "GPU buffer");
     } else {
         if (!ctx->kv_on_demand ||
             !ggml_openvino_kv_storage_copy((char *) tensor->data + offset, &value, size, GGML_OPENVINO_KV_FILL)) {
@@ -943,11 +1298,11 @@ static void ggml_backend_openvino_buffer_memset_tensor(ggml_backend_buffer_t buf
 static bool ggml_openvino_extra_unchanged(const ggml_backend_openvino_buffer_context * ctx,
                                           const ggml_tensor * tensor) {
     auto it = ctx->tensor_extras.find(const_cast<ggml_tensor *>(tensor));
-    if (it == ctx->tensor_extras.end() || it->second == nullptr || tensor->extra != it->second ||
+    if (it == ctx->tensor_extras.end() || it->second == nullptr || tensor->extra != it->second.get() ||
         it->second->type != ggml_openvino_extra_base::Type::TENSOR) {
         return false;
     }
-    const auto * extra = static_cast<const ggml_openvino_tensor_extra *>(it->second);
+    const auto * extra = static_cast<const ggml_openvino_tensor_extra *>(it->second.get());
     const auto & t = extra->tensor;
     if (extra->data != tensor->data || t == nullptr || t->get_element_type() != GgmlOvDecoder::get_ov_type(tensor)) {
         return false;
@@ -1103,8 +1458,25 @@ static void ggml_backend_openvino_buffer_set_tensor(ggml_backend_buffer_t buffer
         }
         ggml_openvino_spill_before_weight_write(ctx, data, size);
         try {
-            auto result = process_weight_tensor(tensor, data, tensor->data);
+            // A weight in device memory (the KV cache rotation matrices of a quantized cache are allocated with the cache buffer type) is not host-writable: build its node from a host copy and copy the data below
+            auto result = process_weight_tensor(tensor, data, ctx->is_remote ? nullptr : tensor->data);
+            if (ctx->is_remote && !result.is_quantized()) {
+                // without an output buffer the node refers to the caller's data: give it its own copy
+                ov::Tensor owned(result.weights.get_element_type(), result.weights.get_shape());
+                memcpy(owned.data(), data, owned.get_byte_size());
+                result.weights = owned;
+                result.weight_node = std::make_shared<ov::op::v0::Constant>(owned);
+            }
             result.weight_node->set_friendly_name(tensor->name);
+#ifdef GGML_OPENVINO_HAS_EVICT_HINT
+            // GGML_OPENVINO_RELEASE_WEIGHTS: drop each weight as soon as the GPU plugin has uploaded it
+            if (ggml_openvino_release_weights_enabled() && !ctx->is_remote && !ctx->external_memory) {
+                if (!ctx->weight_source) {
+                    ctx->weight_source = std::make_shared<ggml_openvino_weight_source>(ctx->data, ctx->size);
+                }
+                result.weight_node = ggml_openvino_make_evictable(result.weight_node, ctx->weight_source, ctx->id);
+            }
+#endif
 
             ggml_openvino_extra_base * extra;
 
@@ -1118,6 +1490,15 @@ static void ggml_backend_openvino_buffer_set_tensor(ggml_backend_buffer_t buffer
             }
 
             ggml_openvino_set_extra(ctx, tensor, extra);
+
+            if (ctx->is_remote) {
+                cl_command_queue queue = ggml_openvino_get_cl_queue(ggml_openvino_get_available_devices()[ctx->device]);
+                auto mem_cpy_fn = ggml_openvino_get_clEnqueueMemcpyINTEL();
+                if (mem_cpy_fn == nullptr ||
+                    mem_cpy_fn(queue, CL_TRUE, tensor->data, data, size, 0, nullptr, nullptr) != CL_SUCCESS) {
+                    GGML_LOG_ERROR("%s: failed to copy weight %s to the device\n", __func__, tensor->name);
+                }
+            }
 
             // the host pages can be dropped once the GPU plugin has its own device copy (GGML_OPENVINO_RELEASE_WEIGHTS)
             if (!ctx->is_remote) {
@@ -1142,23 +1523,8 @@ static void ggml_backend_openvino_buffer_set_tensor(ggml_backend_buffer_t buffer
         if (is_weight_buffer) {
             ggml_openvino_spill_before_weight_write(ctx, data, size);
         }
-        if (ctx->is_remote) {
-            cl_command_queue queue = ggml_openvino_get_cl_queue(ggml_openvino_get_available_devices()[ctx->device]);
-            auto mem_cpy_fn = ggml_openvino_get_clEnqueueMemcpyINTEL();
-            if (mem_cpy_fn != nullptr) {
-                cl_int err = mem_cpy_fn(queue, CL_TRUE, (char *) tensor->data + offset, data, size,
-                                        0, nullptr, nullptr);
-                if (err != CL_SUCCESS) {
-                    GGML_LOG_ERROR("%s: clEnqueueMemcpyINTEL failed with error %d\n", __func__, err);
-                }
-            } else {
-                GGML_LOG_ERROR("%s: clEnqueueMemcpyINTEL not available for GPU buffer\n", __func__);
-            }
-        } else if (!ctx->kv_on_demand || !ggml_openvino_kv_storage_copy((char *) tensor->data + offset,
-                                                                        const_cast<void *>(data), size,
-                                                                        GGML_OPENVINO_KV_WRITE)) {
-            memcpy((char *) tensor->data + offset, data, size);
-        }
+        ggml_openvino_write_backend_storage(ctx, (char *) tensor->data + offset, data, size, __func__,
+                                            "backend storage write");
         if (is_weight_buffer && !ctx->is_remote) {
             ggml_openvino_record_weight_write(buffer, tensor, offset, data, size, false);
         }
@@ -1262,23 +1628,8 @@ static void ggml_backend_openvino_buffer_get_tensor(ggml_backend_buffer_t buffer
         }
     }
 
-    if (ctx->is_remote) {
-        // For remote (device) buffers, use OpenCL USM memcpy (device-to-host)
-        cl_command_queue queue = ggml_openvino_get_cl_queue(ggml_openvino_get_available_devices()[ctx->device]);
-        auto mem_cpy_fn = ggml_openvino_get_clEnqueueMemcpyINTEL();
-        if (mem_cpy_fn != nullptr) {
-            cl_int err = mem_cpy_fn(queue, CL_TRUE, data, (const char *) tensor->data + offset,
-                                    size, 0, nullptr, nullptr);
-            if (err != CL_SUCCESS) {
-                GGML_LOG_ERROR("%s: clEnqueueMemcpyINTEL failed with error %d\n", __func__, err);
-            }
-        } else {
-            GGML_LOG_ERROR("%s: clEnqueueMemcpyINTEL not available for GPU buffer\n", __func__);
-        }
-    } else if (!ctx->kv_on_demand ||
-               !ggml_openvino_kv_storage_copy((const char *) tensor->data + offset, data, size, GGML_OPENVINO_KV_READ)) {
-        memcpy(data, (const char *) tensor->data + offset, size);
-    }
+    ggml_openvino_read_backend_storage(ctx, (const char *) tensor->data + offset, data, size, __func__,
+                                       "device-to-host");
 }
 
 static bool ggml_backend_openvino_buffer_cpy_tensor(ggml_backend_buffer_t buffer,
@@ -1291,36 +1642,18 @@ static bool ggml_backend_openvino_buffer_cpy_tensor(ggml_backend_buffer_t buffer
     }
 
     if (ctx->is_remote) {
-        // For remote (device) buffers, use OpenCL USM memcpy
-        cl_command_queue queue = ggml_openvino_get_cl_queue(ggml_openvino_get_available_devices()[ctx->device]);
-        auto mem_cpy_fn = ggml_openvino_get_clEnqueueMemcpyINTEL();
-        if (mem_cpy_fn == nullptr) {
-            GGML_LOG_ERROR("%s: clEnqueueMemcpyINTEL not available for GPU buffer\n", __func__);
-            return false;
-        }
+        // For remote (device) buffers, use OpenCL USM memcpy.
         // Can copy from host to device
         if (ggml_backend_buffer_is_host(src->buffer)) {
-            cl_int err = mem_cpy_fn(queue, CL_TRUE, dst->data,
-                                    src->data, ggml_nbytes(src), 0, nullptr, nullptr);
-            if (err != CL_SUCCESS) {
-                GGML_LOG_ERROR("%s: clEnqueueMemcpyINTEL (host-to-device) failed with error %d\n", __func__, err);
-                return false;
-            }
-            return true;
+            return ggml_openvino_gpu_memcpy(ctx, dst->data, src->data, ggml_nbytes(src), __func__, "host-to-device");
         }
         // Can also copy from device to device if both are OpenVINO remote buffers
         if (ggml_backend_buffer_is_openvino(src->buffer)) {
             ggml_backend_openvino_buffer_context * src_ctx =
                 (ggml_backend_openvino_buffer_context *) src->buffer->context;
             if (src_ctx->is_remote && src_ctx->device == ctx->device) {
-                cl_int err = mem_cpy_fn(queue, CL_TRUE, dst->data,
-                                        src->data, ggml_nbytes(src),
-                                        0, nullptr, nullptr);
-                if (err != CL_SUCCESS) {
-                    GGML_LOG_ERROR("%s: clEnqueueMemcpyINTEL (device-to-device) failed with error %d\n", __func__, err);
-                    return false;
-                }
-                return true;
+                return ggml_openvino_gpu_memcpy(ctx, dst->data, src->data, ggml_nbytes(src), __func__,
+                                                "device-to-device");
             }
         }
         return false;
@@ -1330,15 +1663,8 @@ static bool ggml_backend_openvino_buffer_cpy_tensor(ggml_backend_buffer_t buffer
     if (ggml_backend_buffer_is_host(src->buffer)) {
         const size_t n = ggml_nbytes(src);
         std::vector<uint8_t> staged;
-        const void * from = src->data;
-        if (ggml_openvino_kv_storage_copy(src->data, nullptr, 0, GGML_OPENVINO_KV_READ)) {
-            staged.resize(n);
-            ggml_openvino_kv_storage_copy(src->data, staged.data(), n, GGML_OPENVINO_KV_READ);
-            from = staged.data();
-        }
-        if (!ggml_openvino_kv_storage_copy(dst->data, const_cast<void *>(from), n, GGML_OPENVINO_KV_WRITE)) {
-            memcpy(dst->data, from, n);
-        }
+        const void * from = ggml_openvino_materialize_host_copy_source(src->data, n, staged);
+        ggml_openvino_write_host_storage(ctx, dst->data, from, n);
         return true;
     }
     return false;
@@ -1351,18 +1677,7 @@ static void ggml_backend_openvino_buffer_clear(ggml_backend_buffer_t buffer, uin
         ggml_openvino_record_weight_write(buffer, nullptr, 0, nullptr, ctx->size, false);
     }
     if (ctx->is_remote) {
-        cl_command_queue queue = ggml_openvino_get_cl_queue(ggml_openvino_get_available_devices()[ctx->device]);
-        auto mem_fill_fn = ggml_openvino_get_clEnqueueMemFillINTEL();
-        if (mem_fill_fn != nullptr) {
-            uint8_t pattern = value;
-            cl_int err = mem_fill_fn(queue, ctx->data, &pattern, sizeof(pattern), ctx->size, 0, nullptr, nullptr);
-            if (err != CL_SUCCESS) {
-                GGML_LOG_WARN("%s: clEnqueueMemFillINTEL failed with error %d\n", __func__, err);
-            }
-            clFinish(queue);
-        } else {
-            GGML_LOG_WARN("%s: clEnqueueMemFillINTEL not available for GPU buffer clear\n", __func__);
-        }
+        (void) ggml_openvino_gpu_memfill(ctx, ctx->data, value, ctx->size, __func__, "GPU buffer clear");
     } else if (ctx->kv_on_demand) {
         ggml_openvino_kv_storage_clear(ctx->data, ctx->size, value);
     } else {
@@ -1398,15 +1713,14 @@ static ggml_backend_buffer_t ggml_backend_openvino_buffer_type_alloc_buffer(ggml
     ggml_backend_openvino_buffer_type_context * buft_ctx = (ggml_backend_openvino_buffer_type_context *) buft->context;
 
     // Create buffer context with contiguous memory allocation
-    ggml_backend_openvino_buffer_context * ctx = new ggml_backend_openvino_buffer_context(buft_ctx->device, size);
+    auto ctx = std::make_unique<ggml_backend_openvino_buffer_context>(buft_ctx->device, size);
 
     if (ctx->data == nullptr && size > 0) {
         GGML_LOG_ERROR("%s: failed to allocate buffer of size %zu\n", __func__, size);
-        delete ctx;
         return nullptr;
     }
 
-    return ggml_backend_buffer_init(buft, ggml_backend_openvino_buffer_interface, ctx, size);
+    return ggml_backend_buffer_init(buft, ggml_backend_openvino_buffer_interface, ctx.release(), size);
 }
 
 static size_t ggml_backend_openvino_buffer_type_get_alignment(ggml_backend_buffer_type_t buft) {
@@ -1928,10 +2242,10 @@ static ggml_backend_buffer_t ggml_backend_openvino_device_buffer_from_host_ptr(g
                                                                                size_t size,
                                                                                size_t max_tensor_size) {
     auto * dev_ctx = static_cast<ggml_backend_openvino_device_context *>(dev->context);
-    auto * ctx = new ggml_backend_openvino_buffer_context(dev_ctx->device, ptr, size);
+    auto ctx = std::make_unique<ggml_backend_openvino_buffer_context>(dev_ctx->device, ptr, size);
     GGML_UNUSED(max_tensor_size);
     return ggml_backend_buffer_init(ggml_backend_openvino_buffer_type(dev_ctx->device),
-                                    ggml_backend_openvino_buffer_interface, ctx, size);
+                                    ggml_backend_openvino_buffer_interface, ctx.release(), size);
 }
 
 static bool has_view_op_input(const ggml_tensor * op) {
@@ -1944,6 +2258,12 @@ static bool has_view_op_input(const ggml_tensor * op) {
         }
     }
     return false;
+}
+
+// A q8_0 / q4_0 KV cache, or a view or permutation of it (see GgmlOvDecoder::is_quantized_kvcache)
+static bool is_quantized_kv_tensor(const ggml_tensor * t) {
+    const ggml_tensor * base = t->view_src != nullptr ? t->view_src : t;
+    return ggml_is_quantized(t->type) && t->type == base->type && GgmlOvDecoder::is_quantized_kvcache(base);
 }
 
 // OV slices whole elements per axis, so each stride must be a multiple of the next smaller one
@@ -2202,10 +2522,7 @@ static bool mul_mat_id_requires_large_tmp(const ggml_tensor * op) {
         return true;
     }
 
-    // The MXFP4 MUL_MAT_ID translation (translate_mul_mat_id_mxfp4_packed in mul_mat_id.cpp)
-    // materializes selected expert weights with shape [n_tokens, n_used, rows, k]. Skip cases that
-    // would create a very large temporary and let the scheduler fall back instead. Every other weight
-    // type goes through GatherMatmul, which never materializes this temporary.
+    // The MXFP4 MUL_MAT_ID translation (translate_mul_mat_id_mxfp4 in mul_mat_id.cpp) materializes selected expert weights with shape [n_tokens, n_used, rows, k]. Skip cases that would create a very large temporary and let the scheduler fall back instead. Every other weight type goes through GatherMatmul, which never materializes this temporary.
     size_t tmp_elems = 1;
     if (!checked_mul_size(tmp_elems, static_cast<size_t>(ids->ne[1]), tmp_elems) ||
         !checked_mul_size(tmp_elems, static_cast<size_t>(ids->ne[0]), tmp_elems) ||
@@ -2330,12 +2647,10 @@ static ggml_openvino_op_support is_op_supported_case(const ggml_tensor * op) {
             return {false, "SET_ROWS with non-contiguous output view is not supported"};
         }
         if (op->ne[0] == 256 && (op->src[0]->type == GGML_TYPE_Q4_K || op->src[0]->type == GGML_TYPE_Q5_K ||
-                                 op->src[0]->type == GGML_TYPE_Q4_1 || op->src[0]->type == GGML_TYPE_Q5_1)) {
-            // These are all f16-arithmetic dequant rounding errors that intermittently exceed the
-            // tight 1e-7 NMSE threshold depending on the random test data (see ggml-quants.cpp
-            // make_int8_weights/make_int4_weights: dequant is done in f16, not f32, to keep the
-            // Convert/Subtract/Multiply chain fusable into GatherMatmulCompressed/FullyConnectedCompressed
-            // for the shared non-test code paths).
+                                 op->src[0]->type == GGML_TYPE_Q4_1 || op->src[0]->type == GGML_TYPE_Q5_1 ||
+                                 op->src[0]->type == GGML_TYPE_Q3_K || op->src[0]->type == GGML_TYPE_IQ4_XS ||
+                                 op->src[0]->type == GGML_TYPE_IQ3_XXS || op->src[0]->type == GGML_TYPE_IQ3_S)) {
+            // These are all f16-arithmetic dequant rounding errors that intermittently exceed the tight 1e-7 NMSE threshold depending on the random test data (see ggml-quants.cpp make_int8_weights/make_int4_weights: dequant is done in f16, not f32, to keep the Convert/Subtract/Multiply chain fusable into GatherMatmulCompressed/FullyConnectedCompressed for the shared non-test code paths). Q3_K, IQ4_XS, IQ3_XXS and IQ3_S also fold d and the integer group scale into one f16 scale per group, which rounds it by up to 2^-11.
             return {false, "GET_ROWS/SET_ROWS with ne[0] == 256 and type " + std::string(ggml_type_name(op->src[0]->type)) +
                            " rejected due to f16-arithmetic dequant rounding errors that intermittently exceed 1e-7 NMSE threshold"};
         }
@@ -2513,8 +2828,8 @@ static ggml_openvino_op_support is_op_supported_case(const ggml_tensor * op) {
         if (ggml_openvino_is_npu() && (op->src[0]->type == GGML_TYPE_BF16 || op->src[1]->type == GGML_TYPE_BF16)) {
             return {false, "CPY with BF16 is not supported on NPU"};
         }
-        // CPY to a quantized destination (e.g. f32 -> q4_0) is numerically unstable with OpenVINO backend.
-        if (ggml_is_quantized(op->type)) {
+        // CPY to a quantized destination (e.g. f32 -> q4_0) is numerically unstable with OpenVINO backend. A K shift writes a quantized KV cache back in the ggml block layout.
+        if (ggml_is_quantized(op->type) && !is_quantized_kv_tensor(op)) {
             return {false, "CPY to quantized destination (e.g. f32 -> q4_0) is numerically unstable"};
         }
         if (ggml_nelements(op->src[0]) != ggml_nelements(op->src[1])) {
@@ -2595,10 +2910,9 @@ static ggml_openvino_op_support is_op_supported_case(const ggml_tensor * op) {
         if (ggml_openvino_is_gpu() && op->src[0] != nullptr && op->src[0]->buffer == nullptr) {
             return {false, "MUL_MAT_ID with unbound expert tensors on GPU is not supported"};
         }
-        // Only MXFP4 still needs the large-temporary guard; every other quantized type goes
-        // through GatherMatmul, which never materializes the selected expert weights.
-        if (ggml_openvino_is_gpu() && op->src[0] != nullptr && op->src[0]->type == GGML_TYPE_MXFP4 &&
-            mul_mat_id_requires_large_tmp(op)) {
+        // Only raw-block MXFP4 still needs the large-temporary guard; every other quantized type goes through GatherMatmul, which never materializes the selected expert weights.
+        if (!ggml_openvino_mxfp4_gather_matmul_enabled() && ggml_openvino_is_gpu() && op->src[0] != nullptr &&
+            op->src[0]->type == GGML_TYPE_MXFP4 && mul_mat_id_requires_large_tmp(op)) {
             return {false, "MUL_MAT_ID with MXFP4 weights requires large temporary on GPU"};
         }
         break;
@@ -2826,9 +3140,10 @@ static ggml_openvino_op_support ggml_backend_openvino_device_supports_op_impl(gg
     }
 
     static std::unordered_set<ggml_type> supported_types{
-        GGML_TYPE_F32,  GGML_TYPE_F16,  GGML_TYPE_BF16, GGML_TYPE_I64,  GGML_TYPE_I32,  GGML_TYPE_Q4_0,
-        GGML_TYPE_Q4_1, GGML_TYPE_Q4_K, GGML_TYPE_Q5_0, GGML_TYPE_Q5_1, GGML_TYPE_Q5_K, GGML_TYPE_Q8_0, GGML_TYPE_Q6_K,
-        GGML_TYPE_MXFP4, GGML_TYPE_Q2_0};
+        GGML_TYPE_F32,    GGML_TYPE_F16,    GGML_TYPE_BF16, GGML_TYPE_I64,     GGML_TYPE_I32,
+        GGML_TYPE_Q4_0,   GGML_TYPE_Q4_1,   GGML_TYPE_Q4_K, GGML_TYPE_Q5_0,    GGML_TYPE_Q5_1,
+        GGML_TYPE_Q5_K,   GGML_TYPE_Q8_0,   GGML_TYPE_Q6_K, GGML_TYPE_MXFP4,   GGML_TYPE_Q2_0,
+        GGML_TYPE_IQ4_XS, GGML_TYPE_IQ4_NL, GGML_TYPE_Q3_K, GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S};
 
     // derive supported op sets from the op_table map, keys in
     // the map use the full macro name (e.g. "GGML_OP_ADD"), while
@@ -2930,8 +3245,18 @@ static ggml_openvino_op_support ggml_backend_openvino_device_supports_op_impl(gg
         // one weight matrix per activation batch, e.g. MLA's per-head attn_k_b / attn_v_b (a batched MatMul)
         const bool is_supported_3d_batched_weight = op->op == GGML_OP_MUL_MAT && i == 0 && src->ne[3] == 1 &&
                                                     op->src[1]->ne[2] == src->ne[2] && op->src[1]->ne[3] == 1;
+        // SET_ROWS quantizes the new rows and the KV PERMUTE dequantizes the read ones; with `-fa off` MUL_MAT would read the quantized K cache directly. A K shift casts the whole cache to f32 and copies it back (CPY).
+        const bool is_quantized_kv = is_quantized_kv_tensor(src);
+        if (is_quantized_kv &&
+            (ggml_openvino_is_static() || is_stateful_enabled() ||
+             (op->op != GGML_OP_SET_ROWS && op->op != GGML_OP_VIEW && op->op != GGML_OP_RESHAPE &&
+              op->op != GGML_OP_PERMUTE && op->op != GGML_OP_FLASH_ATTN_EXT && op->op != GGML_OP_CPY))) {
+            return {false, "quantized KV cache src[" + std::to_string(i) + "] of " + std::string(ggml_op_name(op->op)) +
+                               " is supported in dynamic stateless graphs by SET_ROWS, VIEW, RESHAPE, PERMUTE, "
+                               "FLASH_ATTN_EXT and CPY only"};
+        }
         if (ggml_is_quantized(src->type) && src->ne[2] != 1 && !is_supported_3d_moe_expert &&
-            !is_supported_3d_batched_weight) {
+            !is_supported_3d_batched_weight && !is_quantized_kv) {
             return {false, "3D quantized tensor for src[" + std::to_string(i) + "] is not supported"};
         }
     }

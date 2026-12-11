@@ -110,6 +110,12 @@ public:
 
     ov::element::Type get_output_type() const { return m_decoder->get_output_type(m_node_idx); }
 
+    int get_input_ggml_type(size_t index) const {
+        return m_decoder->get_input_ggml_type(m_node_idx, m_input_names[index]);
+    }
+
+    int get_output_ggml_type() const { return m_decoder->get_output_ggml_type(m_node_idx); }
+
     std::vector<size_t> get_output_stride() const { return m_decoder->get_output_stride(m_node_idx); }
 
     Output<Node> get_input(int idx) const override {

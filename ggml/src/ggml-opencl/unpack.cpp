@@ -1,12 +1,5 @@
 #include "cl-common.h"
 
-void ggml_cl_load_kernels_unpack(ggml_backend_opencl_context * backend_ctx) {
-    cl_int err;
-    const std::string & compile_opts = backend_ctx->kernel_compile_opts;
-    GGML_UNUSED(backend_ctx);
-    GGML_UNUSED(err);
-    GGML_UNUSED(compile_opts);
-}
 static cl_mem ggml_cl_create_temp_download_buffer(
     cl_context context, cl_command_queue queue,
     size_t nbytes, const char * tensor_name_for_log)
@@ -618,7 +611,7 @@ void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer, const g
     // To properly support this, we need to restore block_q4_0 struct arrays
     // from the flattened buffers.
     if (tensor->type == GGML_TYPE_Q4_0) {
-        // KV-cache q4_0 stays AoS — direct readback, no SoA restore.
+        // KV-cache q4_0 stays AoS - direct readback, no SoA restore.
         if (!ggml_cl_is_q4_0_soa(tensor)) {
             ggml_tensor_extra_cl * extra_aos = (ggml_tensor_extra_cl *) tensor->extra;
             CL_CHECK(clEnqueueReadBuffer(
@@ -627,7 +620,7 @@ void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer, const g
                 size, data, 0, NULL, NULL));
             return;
         }
-        // SoA extra lives on the parent tensor — follow view_src.
+        // SoA extra lives on the parent tensor - follow view_src.
         const ggml_tensor * extra_src = tensor->view_src != nullptr ? tensor->view_src : tensor;
         ggml_tensor_extra_cl_q4_0 * extra = (ggml_tensor_extra_cl_q4_0 *)extra_src->extra;
 
@@ -1099,7 +1092,7 @@ void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer, const g
                 size, data, 0, NULL, NULL));
             return;
         }
-        // SoA extra lives on the parent — follow view_src.
+        // SoA extra lives on the parent - follow view_src.
         const ggml_tensor * extra_src = tensor->view_src != nullptr ? tensor->view_src : tensor;
         ggml_tensor_extra_cl_q8_0 * extra = (ggml_tensor_extra_cl_q8_0 *)extra_src->extra;
 
