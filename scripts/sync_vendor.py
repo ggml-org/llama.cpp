@@ -11,12 +11,13 @@ JSON_VERSION    = "v3.12.0"
 # stb has no release tag, so we pin a commit (stb_image v2.34)
 STB_COMMIT = "1da9ade1e66195252114f5da497f244704a6c58d"
 
-# used by examples/gguf-hash, these repos have no release tag, so we pin a commit
+# these repos have no release tag, so we pin a commit
 XXHASH_COMMIT      = "9f465f1ea932d6ad9a26cd77496311ffa544cd68"
 SHA1_COMMIT        = "e1e2536fcf6a8f9703be8c85d58724b408552287"
 SHA256_COMMIT      = "5e637272c13f200872d55ff579f7e2ab6c3f252f"
 ROTATE_BITS_COMMIT = "27e784942f67db44abf2115c6638e735b579acd1"
 
+# when adding new dependencies, add them to the acknowledgements in the README
 vendor = {
     f"https://github.com/nlohmann/json/releases/download/{JSON_VERSION}/json.hpp":     "vendor/nlohmann/json.hpp",
     f"https://github.com/nlohmann/json/releases/download/{JSON_VERSION}/json_fwd.hpp": "vendor/nlohmann/json_fwd.hpp",
