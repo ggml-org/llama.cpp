@@ -45,6 +45,11 @@ static void hmx_f16_transfer_output_row_worker(const htp_thread_t * th, unsigned
 typedef struct {
     __fp16 *      dst;
     dma_addr_t    act_dma_addr;
+    dma_addr_t    gate_dma_addr;
+    size_t        gate_row_bytes;
+    uint32_t      gate_elem_size;
+    uint32_t      norm_group_size;
+    uint8_t       norm_glu_op;
     float *       vtcm_f32_act;
     uint32_t      n_tasks;
     uint32_t      n_tot_chunks;
@@ -293,6 +298,133 @@ static void hmx_f16_transfer_act_worker(const htp_thread_t * th, unsigned int n,
         hmx_f16_transfer_act_rows(
             th->dma_q, dst, act_dma_addr, chunk_size, st->k_block, st->k_stride, st->k_valid, act_spad, st->act_elem_size,
             st->vtcm_norm, st->norm_eps, tr, st->step_rows, st->step_rows_shift);
+    }
+}
+
+#define DEFINE_HMX_F16_TRANSFER_ACT_NORM_GLU(SFX, ACT_T, PAIR_FN)                                                   \
+static void hmx_f16_transfer_act_norm_glu_##SFX(                                                                    \
+        dma_queue * dma_q,                                                                                          \
+        const hmx_f16_act_state_t * st,                                                                             \
+        __fp16 * restrict vtcm_dst,                                                                                 \
+        dma_addr_t act_dma_addr,                                                                                    \
+        dma_addr_t gate_dma_addr,                                                                                   \
+        uint32_t n_rows,                                                                                            \
+        uint8_t * act_spad,                                                                                         \
+        struct htp_thread_trace * tr) {                                                                             \
+    const uint32_t R                = st->step_rows;                                                                \
+    const uint32_t n_rows_padded    = hex_align_up(n_rows, HTP_MM_HMX_TILE_N_ROWS);                                 \
+    const uint32_t n_steps          = n_rows_padded >> st->step_rows_shift;                                         \
+    const uint32_t k_block          = st->k_block;                                                                  \
+    const uint32_t k_valid          = st->k_valid;                                                                  \
+    const size_t   row_bytes        = (size_t) k_block * sizeof(ACT_T);                                             \
+    const size_t   src_row_bytes    = (size_t) st->k_stride * sizeof(ACT_T);                                        \
+    const size_t   width_bytes      = (size_t) k_valid * sizeof(ACT_T);                                             \
+    const size_t   gate_esize       = st->gate_elem_size;                                                           \
+    const size_t   gate_row_vtcm    = (size_t) k_block * gate_esize;                                                \
+    const size_t   gate_src_stride  = st->gate_row_bytes;                                                           \
+    const size_t   gate_width_bytes = (size_t) k_valid * gate_esize;                                                \
+    const size_t   slot_bytes       = (size_t) R * (row_bytes + gate_row_vtcm);                                     \
+    const bool     double_buf       = (st->vtcm_f32_act_bytes_per_hvx >= 2u * slot_bytes);                          \
+    const bool     gate_is_f16      = (gate_esize == sizeof(__fp16));                                               \
+    uint8_t *      act_slot0        = act_spad;                                                                     \
+    uint8_t *      gate_slot0       = act_spad + (size_t) R * row_bytes;                                            \
+    uint8_t *      act_slot1        = act_spad + slot_bytes;                                                        \
+    uint8_t *      gate_slot1       = act_slot1 + (size_t) R * row_bytes;                                           \
+    if (double_buf) {                                                                                               \
+        if (n_steps > 0u && n_rows > 0u) {                                                                          \
+            uint32_t nf = hex_smin(n_rows, R);                                                                      \
+            dma_queue_push(dma_q, dma_make_data(act_slot0, act_dma_addr),                                           \
+                           row_bytes, src_row_bytes, width_bytes, nf);                                              \
+            dma_queue_push(dma_q, dma_make_data(gate_slot0, gate_dma_addr),                                         \
+                           gate_row_vtcm, gate_src_stride, gate_width_bytes, nf);                                   \
+        }                                                                                                           \
+        if (n_steps > 1u && R < n_rows) {                                                                           \
+            uint32_t nf = hex_smin(n_rows - R, R);                                                                  \
+            dma_queue_push(dma_q, dma_make_data(act_slot1, act_dma_addr + (size_t) R * src_row_bytes),              \
+                           row_bytes, src_row_bytes, width_bytes, nf);                                              \
+            dma_queue_push(dma_q, dma_make_data(gate_slot1, gate_dma_addr + (size_t) R * gate_src_stride),          \
+                           gate_row_vtcm, gate_src_stride, gate_width_bytes, nf);                                   \
+        }                                                                                                           \
+    }                                                                                                               \
+    for (uint32_t s = 0u; s < n_steps; ++s) {                                                                       \
+        const uint32_t r          = s << st->step_rows_shift;                                                       \
+        uint8_t *      curr_buf   = act_slot0;                                                                      \
+        uint8_t *      curr_gate  = gate_slot0;                                                                     \
+        if (r < n_rows) {                                                                                           \
+            if (double_buf) {                                                                                       \
+                curr_buf  = (uint8_t *) dma_queue_pop(dma_q).dst;                                                   \
+                curr_gate = (uint8_t *) dma_queue_pop(dma_q).dst;                                                   \
+            } else {                                                                                                \
+                uint32_t nf = hex_smin(n_rows - r, R);                                                              \
+                dma_queue_push(dma_q, dma_make_data(act_slot0, act_dma_addr + (size_t) r * src_row_bytes),          \
+                               row_bytes, src_row_bytes, width_bytes, nf);                                          \
+                dma_queue_push(dma_q, dma_make_data(gate_slot0, gate_dma_addr + (size_t) r * gate_src_stride),      \
+                               gate_row_vtcm, gate_src_stride, gate_width_bytes, nf);                               \
+                curr_buf  = (uint8_t *) dma_queue_pop(dma_q).dst;                                                   \
+                curr_gate = (uint8_t *) dma_queue_pop(dma_q).dst;                                                   \
+            }                                                                                                       \
+        }                                                                                                           \
+        const uint32_t valid_rows = (r < n_rows) ? hex_smin(n_rows - r, R) : 0u;                                    \
+        htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_A_PREP, r);                                                     \
+        if (valid_rows > 0u) {                                                                                      \
+            hvx_rms_norm_mul_glu_rows_##SFX(                                                                        \
+                curr_buf, row_bytes, curr_gate, gate_row_vtcm,                                                      \
+                valid_rows, k_valid, st->norm_group_size,                                                           \
+                st->vtcm_norm, st->norm_eps, st->norm_glu_op, gate_is_f16);                                         \
+        }                                                                                                           \
+        for (uint32_t p = 0u; p < (R >> 1); ++p) {                                                                  \
+            uint32_t      row_idx  = r + (p << 1);                                                                  \
+            const ACT_T * pair_buf = (const ACT_T *) (curr_buf + (p << 1) * row_bytes);                             \
+            bool          r0_valid = ((row_idx + 0u) < n_rows);                                                     \
+            bool          r1_valid = ((row_idx + 1u) < n_rows);                                                     \
+            PAIR_FN(vtcm_dst, pair_buf, pair_buf + k_block, row_idx, k_block, k_valid, r0_valid, r1_valid);         \
+        }                                                                                                           \
+        htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_A_PREP, r);                                                      \
+        if (double_buf) {                                                                                           \
+            uint32_t next_r = (s + 2u) << st->step_rows_shift;                                                      \
+            if (next_r < n_rows) {                                                                                  \
+                uint32_t nf = hex_smin(n_rows - next_r, R);                                                         \
+                dma_queue_push(dma_q, dma_make_data(curr_buf, act_dma_addr + (size_t) next_r * src_row_bytes),      \
+                               row_bytes, src_row_bytes, width_bytes, nf);                                          \
+                dma_queue_push(dma_q, dma_make_data(curr_gate, gate_dma_addr + (size_t) next_r * gate_src_stride),  \
+                               gate_row_vtcm, gate_src_stride, gate_width_bytes, nf);                               \
+            }                                                                                                       \
+        }                                                                                                           \
+    }                                                                                                               \
+}
+
+DEFINE_HMX_F16_TRANSFER_ACT_NORM_GLU(f16, __fp16, transfer_activation_row_pair_f16_to_f16)
+DEFINE_HMX_F16_TRANSFER_ACT_NORM_GLU(f32, float,  transfer_activation_row_pair_fp32_to_fp16)
+
+static void hmx_f16_transfer_act_norm_glu_f16_worker(const htp_thread_t * th, unsigned int n, unsigned int i, void * data) {
+    hmx_f16_act_state_t * st = (hmx_f16_act_state_t *) data;
+    struct htp_thread_trace * tr = th->trace;
+
+    for (unsigned int task_id = i; task_id < (unsigned int) st->n_tasks; task_id += n) {
+        int    chunk_idx  = task_id * st->n_chunks_per_task;
+        size_t chunk_size = hex_smin(st->n_tot_chunks - chunk_idx, st->n_chunks_per_task);
+
+        __fp16 *         dst           = st->dst + chunk_idx * st->k_block;
+        const dma_addr_t act_dma_addr  = st->act_dma_addr + (size_t) chunk_idx * st->k_stride * sizeof(__fp16);
+        const dma_addr_t gate_dma_addr = st->gate_dma_addr + (size_t) chunk_idx * st->gate_row_bytes;
+        uint8_t *        act_spad      = (uint8_t *) st->vtcm_f32_act + i * st->vtcm_f32_act_bytes_per_hvx;
+        hmx_f16_transfer_act_norm_glu_f16(th->dma_q, st, dst, act_dma_addr, gate_dma_addr, (uint32_t) chunk_size, act_spad, tr);
+    }
+}
+
+static void hmx_f16_transfer_act_norm_glu_f32_worker(const htp_thread_t * th, unsigned int n, unsigned int i, void * data) {
+    hmx_f16_act_state_t * st = (hmx_f16_act_state_t *) data;
+    struct htp_thread_trace * tr = th->trace;
+
+    for (unsigned int task_id = i; task_id < (unsigned int) st->n_tasks; task_id += n) {
+        int    chunk_idx  = task_id * st->n_chunks_per_task;
+        size_t chunk_size = hex_smin(st->n_tot_chunks - chunk_idx, st->n_chunks_per_task);
+
+        __fp16 *         dst           = st->dst + chunk_idx * st->k_block;
+        const dma_addr_t act_dma_addr  = st->act_dma_addr + (size_t) chunk_idx * st->k_stride * sizeof(float);
+        const dma_addr_t gate_dma_addr = st->gate_dma_addr + (size_t) chunk_idx * st->gate_row_bytes;
+        uint8_t *        act_spad      = (uint8_t *) st->vtcm_f32_act + i * st->vtcm_f32_act_bytes_per_hvx;
+        hmx_f16_transfer_act_norm_glu_f32(th->dma_q, st, dst, act_dma_addr, gate_dma_addr, (uint32_t) chunk_size, act_spad, tr);
     }
 }
 
@@ -669,6 +801,11 @@ struct hmx_f16_act_params {
     struct htp_context *          ctx;
     __fp16 *                      dst;
     dma_addr_t                    act_dma_addr;
+    dma_addr_t                    gate_dma_addr;
+    size_t                        gate_row_bytes;
+    uint32_t                      gate_elem_size;
+    uint32_t                      norm_group_size;
+    uint8_t                       norm_glu_op;
     int                           n_rows;
     int                           k_block;
     int                           k_stride;
@@ -749,6 +886,11 @@ static void hmx_f16_transfer_act(const struct hmx_f16_act_params * params) {
     state.n_chunks_per_task  = n_chunks_per_task;
     state.dst                = dst;
     state.act_dma_addr       = act_dma_addr;
+    state.gate_dma_addr      = params->gate_dma_addr;
+    state.gate_row_bytes     = params->gate_row_bytes;
+    state.gate_elem_size     = params->gate_elem_size;
+    state.norm_group_size    = params->norm_group_size;
+    state.norm_glu_op        = params->norm_glu_op;
     state.k_block            = k_block;
     state.k_stride           = k_stride;
     state.k_valid            = k_valid;
@@ -761,19 +903,21 @@ static void hmx_f16_transfer_act(const struct hmx_f16_act_params * params) {
 
     uint32_t step_rows       = 2;
     uint32_t step_rows_shift = 1;
-    if (state.vtcm_f32_act_bytes_per_hvx > 0) {
-        size_t scratch_elems_per_hvx = state.vtcm_f32_act_bytes_per_hvx / act_elem_size;
-        size_t step_rows_max         = fastdiv(scratch_elems_per_hvx / 2, k_div);
-        if (step_rows_max >= 4) {
-            step_rows       = 4;
-            step_rows_shift = 2;
-        }
+    const size_t pair_elem_size = act_elem_size + (params->gate_dma_addr != 0 ? params->gate_elem_size : 0u);
+    if (state.vtcm_f32_act_bytes_per_hvx >= (size_t) 8u * (size_t) k_block * pair_elem_size) {
+        step_rows       = 4;
+        step_rows_shift = 2;
     }
     state.step_rows       = step_rows;
     state.step_rows_shift = step_rows_shift;
 
+    work_queue_func_t worker = hmx_f16_transfer_act_worker;
+    if (params->gate_dma_addr != 0) {
+        worker = (act_elem_size == sizeof(__fp16)) ? hmx_f16_transfer_act_norm_glu_f16_worker
+                                                   : hmx_f16_transfer_act_norm_glu_f32_worker;
+    }
     int active_hvx = hex_smin(n_hvx, (int) state.n_tasks);
-    work_queue_run(ctx->hvx_queue, hmx_f16_transfer_act_worker, &state, active_hvx);
+    work_queue_run(ctx->hvx_queue, worker, &state, active_hvx);
 }
 
 typedef struct {
@@ -986,6 +1130,9 @@ static __attribute__((noinline)) void hmx_f16_mm_2d_pipe(hmx_f16_mm_2d_rt_t * rt
 
         // Preamble: transfer activations and prime chunk 0 + dummy output writeback
         rt->act_params.act_dma_addr = act_dma_addr + (size_t) mr * act_stride * act_elem_size;
+        if (p->gate_dma_addr != 0) {
+            rt->act_params.gate_dma_addr = p->gate_dma_addr + (size_t) mr * p->gate_row_bytes;
+        }
         rt->act_params.n_rows       = (int) n_rows;
         hmx_f16_transfer_act(&rt->act_params);
 
@@ -1193,6 +1340,9 @@ static __attribute__((noinline)) void hmx_f16_mm_2d_seq(hmx_f16_mm_2d_rt_t * rt)
         const size_t n_rows = hex_smin((size_t) m - mr, m_chunk_n_rows);
 
         rt->act_params.act_dma_addr = act_dma_addr + (size_t) mr * act_stride * act_elem_size;
+        if (p->gate_dma_addr != 0) {
+            rt->act_params.gate_dma_addr = p->gate_dma_addr + (size_t) mr * p->gate_row_bytes;
+        }
         rt->act_params.n_rows       = (int) n_rows;
         hmx_f16_transfer_act(&rt->act_params);
 
@@ -1313,7 +1463,9 @@ int hmx_f16_mm_2d(
     const size_t weight_k_pad_bytes = pad_weight_k ? hex_align_up(n_chunk_n_cols * row_stride, sizeof(HVX_Vector)) : 0;
 
     const struct htp_tensor * norm_w = (kparams->norm_w_idx != 0) ? octx->src[kparams->norm_w_idx] : NULL;
-    const size_t vtcm_norm_bytes     = norm_w ? htp_mm_fused_norm_vtcm_bytes((uint32_t) k) : 0;
+    const uint32_t norm_group_size   = norm_w ? (uint32_t) norm_w->ne[0] : (uint32_t) k_valid;
+    const uint32_t norm_len_vtcm     = (norm_w && norm_w->ne[0] < (uint32_t) k_valid) ? (uint32_t) norm_w->ne[0] : (uint32_t) k;
+    const size_t vtcm_norm_bytes     = norm_w ? htp_mm_fused_norm_vtcm_bytes(norm_len_vtcm) : 0;
 
     const bool   has_bias          = (bias_bytes > 0 && bias_addr != 0);
     const bool   has_2d_bias       = (pipeline && !has_bias && bias_addr != 0);
@@ -1371,7 +1523,8 @@ int hmx_f16_mm_2d(
     }
     float * vtcm_norm = VTCM_LAYOUT_PTR_OPTIONAL(float, base, L.off_norm, norm_w != NULL);
     if (norm_w) {
-        htp_mm_load_norm(weight_dma, vtcm_norm, vtcm_f32_act, norm_w, (uint32_t) k_valid, act_elem_size == sizeof(__fp16));
+        const bool deinterleave_norm = (act_elem_size == sizeof(__fp16)) && !(kparams->norm_glu_op != 0 && norm_group_size == 128u);
+        htp_mm_load_norm(weight_dma, vtcm_norm, vtcm_f32_act, norm_w, norm_group_size, deinterleave_norm);
     }
     const bool     scale_in_dequant  = has_scale && hmx_f16_scales_in_dequant(weight_type, vtcm_scale, scale_per_channel ? (size_t) n : 1u);
     const bool     scale_in_epilogue = has_scale && !scale_in_dequant;
@@ -1402,6 +1555,11 @@ int hmx_f16_mm_2d(
             .act_elem_size      = act_elem_size,
             .vtcm_norm          = vtcm_norm,
             .norm_eps           = kparams->norm_eps,
+            .gate_dma_addr      = p->gate_dma_addr,
+            .gate_row_bytes     = p->gate_row_bytes,
+            .gate_elem_size     = p->gate_elem_size,
+            .norm_group_size    = norm_group_size,
+            .norm_glu_op        = kparams->norm_glu_op,
         },
         .deq_p = {
             .k_block           = k,
@@ -1672,6 +1830,8 @@ typedef struct {
     float *                         vtcm_scale_gate;
     float *                         vtcm_scale_up;
     dma_addr_t                      act_dma_addr;
+    dma_addr_t                      gate_dma_addr;
+    size_t                          gate_row_bytes;
     dma_addr_t                      w_gate;
     dma_addr_t                      w_up;
     dma_addr_t                      dst_dma_addr;
@@ -1748,6 +1908,9 @@ static __attribute__((noinline)) void hmx_f16_mm_nx_glu_2d_pipe(hmx_f16_mm_nx_gl
 
         // Preamble: transfer activations and prime chunk 0 (gate + up) + dummy output writeback
         rt->act_params.act_dma_addr = rt->act_dma_addr + (size_t) mr * rt->act_stride * rt->act_elem_size;
+        if (rt->gate_dma_addr != 0) {
+            rt->act_params.gate_dma_addr = rt->gate_dma_addr + (size_t) mr * rt->gate_row_bytes;
+        }
         rt->act_params.n_rows       = (int) n_rows;
         hmx_f16_transfer_act(&rt->act_params);
 
@@ -1942,6 +2105,9 @@ static __attribute__((noinline)) void hmx_f16_mm_nx_glu_2d_seq(hmx_f16_mm_nx_glu
         const size_t n_row_tiles = hmx_ceil_div(n_rows, HTP_MM_HMX_TILE_N_ROWS);
 
         rt->act_params.act_dma_addr = rt->act_dma_addr + (size_t) mr * rt->act_stride * rt->act_elem_size;
+        if (rt->gate_dma_addr != 0) {
+            rt->act_params.gate_dma_addr = rt->gate_dma_addr + (size_t) mr * rt->gate_row_bytes;
+        }
         rt->act_params.n_rows       = (int) n_rows;
         hmx_f16_transfer_act(&rt->act_params);
 
@@ -2046,7 +2212,9 @@ int hmx_f16_mm_nx_glu_2d(struct htp_ops_context * octx, const struct htp_mm_kern
     const struct fastdiv_values * k_div       = &kparams->div_ne00_padded;
 
     const struct htp_tensor * norm_w = (kparams->norm_w_idx != 0) ? octx->src[kparams->norm_w_idx] : NULL;
-    const size_t vtcm_norm_bytes     = norm_w ? htp_mm_fused_norm_vtcm_bytes((uint32_t) k) : 0;
+    const uint32_t norm_group_size   = norm_w ? (uint32_t) norm_w->ne[0] : (uint32_t) k_valid;
+    const uint32_t norm_len_vtcm     = (norm_w && norm_w->ne[0] < (uint32_t) k_valid) ? (uint32_t) norm_w->ne[0] : (uint32_t) k;
+    const size_t vtcm_norm_bytes     = norm_w ? htp_mm_fused_norm_vtcm_bytes(norm_len_vtcm) : 0;
 
     struct htp_mm_hmx_vtcm_layout L;
     htp_mm_hmx_vtcm_layout_build_glu(&L, kernel_type, weight_type, k,
@@ -2099,9 +2267,14 @@ int hmx_f16_mm_nx_glu_2d(struct htp_ops_context * octx, const struct htp_mm_kern
     if (s_up) {
         htp_mm_load_scale(octx->ctx->dma[0], vtcm_scale_up, s_up->data, up_scale_bytes, !up_per_ch);
     }
+    const struct htp_tensor * norm_gate = (kparams->norm_glu_op != 0) ? octx->src[kparams->norm_w_idx + 1] : NULL;
+    const dma_addr_t gate_dma_addr      = norm_gate ? norm_gate->data : 0;
+    const size_t     gate_row_bytes     = norm_gate ? norm_gate->nb[1] : 0;
+    const uint32_t   gate_elem_size     = norm_gate ? ((norm_gate->type == HTP_TYPE_F16) ? sizeof(__fp16) : sizeof(float)) : 0;
     float * vtcm_norm = VTCM_LAYOUT_PTR_OPTIONAL(float, base, L.off_norm, norm_w != NULL);
     if (norm_w) {
-        htp_mm_load_norm(octx->ctx->dma[0], vtcm_norm, vtcm_f32_act, norm_w, (uint32_t) k_valid, act_elem_size == sizeof(__fp16));
+        const bool deinterleave_norm = (act_elem_size == sizeof(__fp16)) && !(norm_gate != NULL && norm_group_size == 128u);
+        htp_mm_load_norm(octx->ctx->dma[0], vtcm_norm, vtcm_f32_act, norm_w, norm_group_size, deinterleave_norm);
     }
 
     const bool gate_scale_ok     = !s_gate || hmx_f16_scales_in_dequant(weight_type, vtcm_scale_gate, gate_per_ch ? n : 1u);
@@ -2168,6 +2341,11 @@ int hmx_f16_mm_nx_glu_2d(struct htp_ops_context * octx, const struct htp_mm_kern
             .act_elem_size      = act_elem_size,
             .vtcm_norm          = vtcm_norm,
             .norm_eps           = kparams->norm_eps,
+            .gate_dma_addr      = gate_dma_addr,
+            .gate_row_bytes     = gate_row_bytes,
+            .gate_elem_size     = gate_elem_size,
+            .norm_group_size    = norm_group_size,
+            .norm_glu_op        = kparams->norm_glu_op,
         },
         .deq_p = {
             .k_block           = k,
@@ -2187,6 +2365,8 @@ int hmx_f16_mm_nx_glu_2d(struct htp_ops_context * octx, const struct htp_mm_kern
         .vtcm_scale_gate      = vtcm_scale_gate,
         .vtcm_scale_up        = vtcm_scale_up,
         .act_dma_addr         = act_dma_addr,
+        .gate_dma_addr        = gate_dma_addr,
+        .gate_row_bytes       = gate_row_bytes,
         .w_gate               = src_gate->data,
         .w_up                 = src_up->data,
         .dst_dma_addr         = dst->data,
@@ -2245,6 +2425,8 @@ typedef struct {
     __fp16 *                            vtcm_scales;
     float *                             vtcm_scale;
     dma_addr_t                          act_dma_addr;
+    dma_addr_t                          gate_dma_addr;
+    size_t                              gate_row_bytes;
     size_t                              m_start;
     size_t                              mr_end;
     uint32_t                            n_weights;
@@ -2277,6 +2459,9 @@ static __attribute__((noinline)) void hmx_f16_mm_nx_2d_pipe(hmx_f16_mm_nx_2d_rt_
         const size_t n_row_tiles = hmx_ceil_div(n_rows, HTP_MM_HMX_TILE_N_ROWS);
 
         rt->act_params.act_dma_addr = rt->act_dma_addr + (size_t) mr * rt->act_stride * rt->act_elem_size;
+        if (rt->gate_dma_addr != 0) {
+            rt->act_params.gate_dma_addr = rt->gate_dma_addr + (size_t) mr * rt->gate_row_bytes;
+        }
         rt->act_params.n_rows       = (int) n_rows;
         hmx_f16_transfer_act(&rt->act_params);
 
@@ -2480,6 +2665,9 @@ static __attribute__((noinline)) void hmx_f16_mm_nx_2d_seq(hmx_f16_mm_nx_2d_rt_t
         const size_t n_rows = hex_smin(mr_end - mr, m_chunk_n_rows);
 
         rt->act_params.act_dma_addr = rt->act_dma_addr + (size_t) mr * rt->act_stride * rt->act_elem_size;
+        if (rt->gate_dma_addr != 0) {
+            rt->act_params.gate_dma_addr = rt->gate_dma_addr + (size_t) mr * rt->gate_row_bytes;
+        }
         rt->act_params.n_rows       = (int) n_rows;
         hmx_f16_transfer_act(&rt->act_params);
 
@@ -2633,7 +2821,9 @@ int hmx_f16_mm_nx_2d(struct htp_ops_context * octx, const struct htp_mm_kernel_p
     }
 
     const struct htp_tensor * norm_w = (kparams->norm_w_idx != 0) ? octx->src[kparams->norm_w_idx] : NULL;
-    const size_t vtcm_norm_bytes     = norm_w ? htp_mm_fused_norm_vtcm_bytes((uint32_t) k) : 0;
+    const uint32_t norm_group_size   = norm_w ? (uint32_t) norm_w->ne[0] : (uint32_t) k_valid;
+    const uint32_t norm_len_vtcm     = (norm_w && norm_w->ne[0] < (uint32_t) k_valid) ? (uint32_t) norm_w->ne[0] : (uint32_t) k;
+    const size_t vtcm_norm_bytes     = norm_w ? htp_mm_fused_norm_vtcm_bytes(norm_len_vtcm) : 0;
 
     struct htp_mm_hmx_vtcm_layout L;
     htp_mm_hmx_vtcm_layout_build_ex_scaled(&L, HTP_MM_KERNEL_HMX_F16_2D, vtcm_wtype, k,
@@ -2662,10 +2852,15 @@ int hmx_f16_mm_nx_2d(struct htp_ops_context * octx, const struct htp_mm_kernel_p
         VTCM_LAYOUT_PTR_OPTIONAL(void, base, L.off_res_out[1], pipeline),
     };
     __fp16  * vtcm_scales    = VTCM_LAYOUT_PTR(__fp16, base, L.off_scales);
+    const struct htp_tensor * norm_gate = (kparams->norm_glu_op != 0) ? octx->src[kparams->norm_w_idx + 1] : NULL;
+    const dma_addr_t gate_dma_addr      = norm_gate ? norm_gate->data : 0;
+    const size_t     gate_row_bytes     = norm_gate ? norm_gate->nb[1] : 0;
+    const uint32_t   gate_elem_size     = norm_gate ? ((norm_gate->type == HTP_TYPE_F16) ? sizeof(__fp16) : sizeof(float)) : 0;
     float   * vtcm_scale     = VTCM_LAYOUT_PTR_OPTIONAL(float, base, L.off_scale, kparams->scale_mask != 0);
     float   * vtcm_norm      = VTCM_LAYOUT_PTR_OPTIONAL(float, base, L.off_norm, norm_w != NULL);
     if (norm_w) {
-        htp_mm_load_norm(octx->ctx->dma[0], vtcm_norm, vtcm_f32_act, norm_w, (uint32_t) k_valid, act_elem_size == sizeof(__fp16));
+        const bool deinterleave_norm = (act_elem_size == sizeof(__fp16)) && !(norm_gate != NULL && norm_group_size == 128u);
+        htp_mm_load_norm(octx->ctx->dma[0], vtcm_norm, vtcm_f32_act, norm_w, norm_group_size, deinterleave_norm);
     }
 
     hmx_init_column_scales(vtcm_scales, Q6_V_vsplat_R(0x3c00));
@@ -2707,6 +2902,11 @@ int hmx_f16_mm_nx_2d(struct htp_ops_context * octx, const struct htp_mm_kernel_p
             .act_elem_size      = act_elem_size,
             .vtcm_norm          = vtcm_norm,
             .norm_eps           = kparams->norm_eps,
+            .gate_dma_addr      = gate_dma_addr,
+            .gate_row_bytes     = gate_row_bytes,
+            .gate_elem_size     = gate_elem_size,
+            .norm_group_size    = norm_group_size,
+            .norm_glu_op        = kparams->norm_glu_op,
         },
         .deq_p = {
             .k_block       = k,
@@ -2726,6 +2926,8 @@ int hmx_f16_mm_nx_2d(struct htp_ops_context * octx, const struct htp_mm_kernel_p
         .vtcm_scales     = vtcm_scales,
         .vtcm_scale      = vtcm_scale,
         .act_dma_addr    = act_dma_addr,
+        .gate_dma_addr   = gate_dma_addr,
+        .gate_row_bytes  = gate_row_bytes,
         .m_start         = (size_t) m_start,
         .mr_end          = (size_t) (m_start + m_rows),
         .n_weights       = n_weights,

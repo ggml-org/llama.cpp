@@ -406,6 +406,32 @@ void hvx_rms_norm_mul_rows_f16(
         const float * restrict vtcm_norm,
         float norm_eps);
 
+void hvx_rms_norm_mul_glu_rows_f16(
+        uint8_t * restrict curr_buf,
+        size_t row_bytes,
+        const uint8_t * restrict gate_buf,
+        size_t gate_row_bytes,
+        uint32_t valid_rows,
+        uint32_t k_valid,
+        uint32_t norm_group_size,
+        const float * restrict vtcm_norm,
+        float norm_eps,
+        uint8_t glu_op,
+        bool gate_is_f16);
+
+void hvx_rms_norm_mul_glu_rows_f32(
+        uint8_t * restrict curr_buf,
+        size_t row_bytes,
+        const uint8_t * restrict gate_buf,
+        size_t gate_row_bytes,
+        uint32_t valid_rows,
+        uint32_t k_valid,
+        uint32_t norm_group_size,
+        const float * restrict vtcm_norm,
+        float norm_eps,
+        uint8_t glu_op,
+        bool gate_is_f16);
+
 typedef void (*hmx_glu_store_quad_fn_t)(
         void * restrict dst_ptr,
         size_t dst_stride,
@@ -491,6 +517,9 @@ typedef struct {
     size_t      scale_bytes;
     bool        scale_per_channel;
     dma_addr_t  act_dma_addr;
+    dma_addr_t  gate_dma_addr;
+    size_t      gate_row_bytes;
+    uint32_t    gate_elem_size;
     dma_addr_t  weight;
     int         m;
     int         k;
