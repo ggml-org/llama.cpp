@@ -895,6 +895,31 @@ static bool is_qwen3_asr_template(const std::string & src) {
     return src.find("<asr_text>") != std::string::npos;
 }
 
+// Qwen3-ASR: language code or name -> name of a supported language, empty if not supported
+static std::string qwen3_asr_language_name(const std::string & language) {
+    static const std::map<std::string, std::string> names = {
+        { "ar", "Arabic" }, { "cs", "Czech" }, { "da", "Danish" }, { "de", "German" }, { "el", "Greek" },
+        { "en", "English" }, { "es", "Spanish" }, { "fa", "Persian" }, { "fi", "Finnish" }, { "fil", "Filipino" },
+        { "fr", "French" }, { "hi", "Hindi" }, { "hu", "Hungarian" }, { "id", "Indonesian" }, { "it", "Italian" },
+        { "ja", "Japanese" }, { "ko", "Korean" }, { "mk", "Macedonian" }, { "ms", "Malay" }, { "nl", "Dutch" },
+        { "pl", "Polish" }, { "pt", "Portuguese" }, { "ro", "Romanian" }, { "ru", "Russian" }, { "sv", "Swedish" },
+        { "th", "Thai" }, { "tl", "Filipino" }, { "tr", "Turkish" }, { "vi", "Vietnamese" }, { "yue", "Cantonese" },
+        { "zh", "Chinese" },
+    };
+    // "en-US" -> "en"
+    const std::string lang = string_lower(language.substr(0, language.find_first_of("-_")));
+    const auto it = names.find(lang);
+    if (it != names.end()) {
+        return it->second;
+    }
+    for (const auto & [code, name] : names) {
+        if (string_lower(name) == lang) {
+            return name;
+        }
+    }
+    return "";
+}
+
 // LFM3-Audio: language code -> name
 static std::string lfm3_language_name(const std::string & language) {
     static const std::map<std::string, std::string> names = {
@@ -943,11 +968,15 @@ common_chat_prompt_preset common_chat_get_asr_prompt(const common_chat_templates
             asr_preset.needs_audio_length = true;
         } else if (is_qwen3_asr_template(src)) {
             // Context belongs in the system turn and the user turn is audio only.
-            // Language is detected from the audio, so do not append it to the user text.
+            // A known language starts the answer, as the model would write it; else the model detects it.
             asr_preset.system       = context;
             asr_preset.user         = "";
             asr_preset.has_context  = true;
             asr_preset.has_language = true;
+            const std::string name = language.empty() ? "" : qwen3_asr_language_name(language);
+            if (!name.empty()) {
+                asr_preset.assistant_prefix = "language " + name + "<asr_text>";
+            }
         }
     }
 
