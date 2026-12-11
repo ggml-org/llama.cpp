@@ -328,6 +328,12 @@ extern "C" {
         ggml_backend_buffer_type_t buft;
     };
 
+    enum llama_cpu_host_buffer {
+        LLAMA_CPU_HOST_BUFFER_AUTO, // automatically skip Vulkan iGPU host buffer
+        LLAMA_CPU_HOST_BUFFER_ON,   // always use host buffer
+        LLAMA_CPU_HOST_BUFFER_OFF   // never use host buffer
+    };
+
     struct llama_model_params {
         // NULL-terminated list of devices to use for offloading (if NULL, all available devices are used)
         ggml_backend_dev_t * devices;
@@ -363,6 +369,7 @@ extern "C" {
         bool check_tensors;   // validate model tensor data
         bool use_extra_bufts; // use extra buffer types (used for weight repacking)
         bool no_host;         // bypass host buffer allowing extra buffers to be used
+        enum llama_cpu_host_buffer cpu_host_buffer = LLAMA_CPU_HOST_BUFFER_AUTO;
         bool no_alloc;        // only load metadata and simulate memory allocations
         bool load_mtp;        // whether to load MTP layers
     };

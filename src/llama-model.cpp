@@ -1357,7 +1357,7 @@ llm_ffn_op_type llm_ffn_op_type_from_string(const std::string & name, llm_ffn_op
 }
 
 // CPU: ACCEL -> GPU host -> CPU extra -> CPU
-static buft_list_t make_cpu_buft_list(const std::vector<llama_device> & devices, bool use_extra_bufts, bool no_host) {
+static buft_list_t make_cpu_buft_list(const std::vector<llama_device> & devices, bool use_extra_bufts, bool no_host, llama_cpu_host_buffer cpu_host_buffer) {
     buft_list_t buft_list;
 
     // add ACCEL buffer types
@@ -1380,6 +1380,18 @@ static buft_list_t make_cpu_buft_list(const std::vector<llama_device> & devices,
     // function of the device to determine if it would benefit from being stored in a host buffer
     if (!no_host) {
         for (const auto & dev : devices) {
+            // On Vulkan iGPUs the host buffer type (Vulkan_Host) allocates from the same GTT
+            // memory pool as device-local allocations. Placing CPU-assigned weights there
+            // exhausts GTT and causes vk::Queue::submit: ErrorDeviceLost at model load.
+            // Skip adding Vulkan_Host for Vulkan iGPUs when mode is AUTO (default) or OFF.
+            if (ggml_backend_dev_type(dev.dev) == GGML_BACKEND_DEVICE_TYPE_IGPU &&
+                cpu_host_buffer != LLAMA_CPU_HOST_BUFFER_ON) {
+                const char * dev_name = ggml_backend_dev_name(dev.dev);
+                if (dev_name && strncmp(dev_name, "Vulkan", 6) == 0) {
+                    LLAMA_LOG_INFO("skipping Vulkan iGPU host buffer (Vulkan_Host) for CPU weights - use --cpu-host-buffer=on to override\n");
+                    continue;
+                }
+            }
             ggml_backend_buffer_type_t buft = ggml_backend_dev_host_buffer_type(dev.dev);
             if (buft) {
                 buft_list.emplace_back(dev.dev, buft);
@@ -1903,7 +1915,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         __func__, load_mode_name);
 
     // build a list of buffer types for the CPU and GPU devices
-    pimpl->cpu_buft_list = make_cpu_buft_list(devices, params.use_extra_bufts, params.no_host);
+    pimpl->cpu_buft_list = make_cpu_buft_list(devices, params.use_extra_bufts, params.no_host, params.cpu_host_buffer);
     for (const auto & dev : devices) {
         buft_list_t buft_list = make_gpu_buft_list(dev.dev, split_mode, tensor_split);
         // add CPU buffer types as a fallback
@@ -3723,6 +3735,7 @@ llama_model_params llama_model_default_params() {
         /*.check_tensors               =*/ false,
         /*.use_extra_bufts             =*/ true,
         /*.no_host                     =*/ false,
+        /*.cpu_host_buffer             =*/ LLAMA_CPU_HOST_BUFFER_AUTO,
         /*.no_alloc                    =*/ false,
         /*.load_mtp                    =*/ false,
     };

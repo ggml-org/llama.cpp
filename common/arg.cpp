@@ -2430,6 +2430,21 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_NO_HOST"));
     add_opt(common_arg(
+        {"--cpu-host-buffer"}, "MODE",
+        "control CPU host buffer usage on iGPUs: auto (skip Vulkan iGPU host buffer), on (always use), off (never use) (default: auto)",
+        [](common_params & params, const std::string & value) {
+            if (value == "auto") {
+                params.cpu_host_buffer = common_params::cpu_host_buffer::AUTO;
+            } else if (value == "on") {
+                params.cpu_host_buffer = common_params::cpu_host_buffer::ON;
+            } else if (value == "off") {
+                params.cpu_host_buffer = common_params::cpu_host_buffer::OFF;
+            } else {
+                throw std::invalid_argument("invalid value for --cpu-host-buffer: " + value + " (expected auto, on, or off)");
+            }
+        }
+    ).set_env("LLAMA_ARG_CPU_HOST_BUFFER"));
+    add_opt(common_arg(
         {"-ctk", "--cache-type-k"}, "TYPE",
         string_format(
             "KV cache data type for K\n"
