@@ -1018,7 +1018,7 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
         }
 
         if (!probe_rows.emplace(std::make_pair(std::string(p->name), p->type), p->dkl).second) {
-            throw std::runtime_error(format("%s: probe rows repeat %s at %s\n",
+            throw std::runtime_error(format("%s: dKL probes repeat %s at %s\n",
                 func, p->name, ggml_type_name(p->type)));
         }
     }
@@ -1232,7 +1232,7 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
         ifs.read((char *)& id, sizeof(id));
         if (magic == (probed ? BPW_STATE_MAGIC : PROBE_STATE_MAGIC)) {
             LLAMA_LOG_WARN("%s: %s holds scores from a previous run %s, rescoring\n",
-                func, checkpoint_file.c_str(), probed ? "without probe rows" : "with probe rows");
+                func, checkpoint_file.c_str(), probed ? "without dKL probes" : "with dKL probes");
             return {};
         }
 
@@ -2670,11 +2670,11 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
             n_stray      += it == probe_types.end();
             n_other_type += it != probe_types.end() && it->second != row.first.second;
         }
-        LLAMA_LOG_INFO("\t%s: measured scores for %zu tensors, %zu not probed, %zu probe rows name no scored tensor\n",
+        LLAMA_LOG_INFO("\t%s: measured scores for %zu tensors, %zu not probed, %zu dKL probes with no matching tensor\n",
             func, probe_scale.size(), unprobed.size(), n_stray);
 
         if (probe_scale.empty()) {
-            throw std::runtime_error(format("%s: no tensor has a measured score; of the %zu probe rows, %zu name no scored tensor, %zu are at an excluded probe type, %zu have a dKL that is not finite and positive, %zu name a scored tensor at another type than its probe type\n",
+            throw std::runtime_error(format("%s: no tensor has a measured score; of the %zu dKL probes, %zu with no matching tensor, %zu are at an excluded probe type, %zu have a dKL that is not finite and positive, %zu name a scored tensor at another type than its probe type\n",
                 func, probe_rows.size(), n_stray, n_excluded, n_bad_dkl, n_other_type));
         } else {
             if (!unprobed.empty()) {
