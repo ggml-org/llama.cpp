@@ -941,7 +941,8 @@ bool ggml_cuda_should_use_mmvf(const ggml_tensor * src0, ggml_type type_src1, in
             (type_src0 == GGML_TYPE_BF16 || (type_src0 == GGML_TYPE_F32 && src0_ne[2]*src0_ne[3] == 1 && nchannels_y == 1))) {
         const bool    blackwell = cc >= GGML_CUDA_CC_BLACKWELL;
         const int     nsm       = ggml_cuda_info().devices[ggml_cuda_get_device()].nsm;
-        const int64_t max_ncols = blackwell ? MMVF_MAX_BATCH_SIZE : 5;
+        // F32 MMF runs as TF32 at half the BF16 MMA rate, so F32 keeps the 8-column limit below cc 12.0 too (measured on an RTX 3090 Ti)
+        const int64_t max_ncols = (blackwell || type_src0 == GGML_TYPE_F32) ? MMVF_MAX_BATCH_SIZE : 5;
         const int64_t max_k     = blackwell ? 6144 : 4096;
         if (ne11 <= max_ncols && src0_ne[1]*ne11*256 <= nsm*std::min(src0_ne[0], max_k)) {
             return true;
