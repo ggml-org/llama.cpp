@@ -228,8 +228,8 @@ The table shows the test status of each model on each device. The backend is exp
 - **Test:** `llama-cli` with `Q4_K_M` files. The embedding models run with `llama-embedding` and `Q8_0` files, and pass at a cosine similarity of at least 0.99 with the ggml CPU backend. The reranking models run with `llama-embedding --pooling rank` and `llama-server --rerank`, and pass when the scores rank the documents as the ggml CPU backend does.
 - **Vision models:** each cell shows the status with text input. Image input fails on the NPU, see [Known Limitations](#known-limitations).
 - **Execution mode:** stateless (default) on every device.
-- **Validation system:** Intel(R) Core(TM) Ultra X7 358H (Panther Lake) | 64 GB RAM | Ubuntu 26.04.1 | OpenVINO 2026.5.0 | Intel Graphics Compiler 2.43.9 | Intel OpenCL GPU Driver 26.44.40734.8-0 | Intel NPU Driver 1.39.1.
-- **Embedding and reranking models:** Intel(R) Core(TM) Ultra 7 356H (Panther Lake) | 16 GB RAM, with the same software versions.
+- **Validation system:** Intel(R) Core(TM) Ultra 7 258V (Lunar Lake) | 32 GB RAM | Ubuntu 26.04.1 | OpenVINO 2026.5.1 | Intel Graphics Compiler 2.43.9 | Intel OpenCL GPU Driver 26.44.40734.8-0 | Intel NPU Driver 1.39.1.
+- **Embedding and reranking models:** Intel(R) Core(TM) Ultra 7 356H (Panther Lake) | 16 GB RAM | OpenVINO 2026.5.0, with the same drivers.
 - See [Known Limitations](#known-limitations) for context on observed failures.
 
 <details open>
@@ -271,7 +271,7 @@ The table shows the test status of each model on each device. The backend is exp
 |  |  |  |  |
 | [ibm-granite/granite-4.0-350m-Q4_K_M](https://huggingface.co/ibm-granite/granite-4.0-350m-GGUF) | ✓ | ✓ | ✓ |
 | [ibm-granite/granite-4.0-micro-Q4_K_M](https://huggingface.co/ibm-granite/granite-4.0-micro-GGUF) | ✓ | ✓ | ✓ |
-| [ibm-granite/granite-4.0-1b-Q4_K_M](https://huggingface.co/ibm-granite/granite-4.0-1b-GGUF) | ✓ | ✓ | ✓ |
+| [ibm-granite/granite-4.0-1b-Q4_K_M](https://huggingface.co/ibm-granite/granite-4.0-1b-GGUF) | ✓ | ✓ | ~ |
 | [ibm-research/granite-3.2-8b-instruct-Q4_K_M](https://huggingface.co/ibm-research/granite-3.2-8b-instruct-GGUF) | ✓ | ✓ | ✓ |
 |  |  |  |  |
 | [HuggingFaceTB/smollm2-1.7b-instruct-q4_k_m](https://huggingface.co/HuggingFaceTB/SmolLM2-1.7B-Instruct-GGUF) | ✓ | ✓ | ✓ |
