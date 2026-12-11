@@ -96,10 +96,10 @@
 	);
 	// title bar given to the page: a key beside the window buttons toggles the sidebar, in place of the logo
 	const isTitlebarToggleShown = $derived(deviceStore.isWindowControlsOverlay && !isOnMobile);
-	// Chrome draws its window buttons where it likes, on a box of the theme color from the window's
-	// corner: there the sidebar meets the window's top, left and bottom edges, so the box blends
-	// into it, rather than sitting inset with its corner curving around buttons it can't place
-	const isFlushToWindow = $derived(isTitlebarToggleShown && deviceStore.isDesktopChromium);
+	// Chrome draws its window buttons where it likes, on a box of the theme color (the page
+	// background) that can't be see-through: there the sidebar stays below the title bar strip
+	// rather than running up under the buttons, and the toggle beside them stays shown
+	const isChromeOverlay = $derived(isTitlebarToggleShown && deviceStore.isDesktopChromium);
 
 	/** Swaps between docked and floating without a transition, on the next frames. */
 	function snapDocked(docked: boolean, then?: () => void) {
@@ -695,25 +695,21 @@
 	<aside
 		bind:this={asideEl}
 		class={[
-			'fixed md:sticky top-0 left-0 md:left-0 pt-2 z-0 w-(--sidebar-reveal)',
-			!isFlushToWindow && 'md:ml-2',
+			'fixed md:sticky top-0 left-0 md:left-0 md:ml-2 pt-2 z-0 w-(--sidebar-reveal)',
 			// over the chat's tabs (z-25) where it peeks over the page, when they sit in the title bar
 			isTitlebarToggleShown ? 'md:z-26' : 'md:z-20',
 			// with the title bar given to the page, up under the window buttons as in a macOS
-			// sidebar, which sit in its header; else right under the browser's title bar, or a
-			// little below the top
-			isFlushToWindow
-				? 'h-dvh'
+			// sidebar, which sit in its header, except in Chrome, below the strip; else right under
+			// the browser's title bar, or a little below the top
+			isChromeOverlay
+				? 'h-dvh md:top-[calc(var(--titlebar-area-height)+0.5rem)] md:mt-[calc(var(--titlebar-area-height)+0.5rem)] md:h-[calc(100dvh-var(--titlebar-area-height)-1.125rem)]'
 				: isFlushTop && !isTitlebarToggleShown
 					? 'h-dvh md:top-1 md:mt-1 md:h-[calc(100dvh-0.875rem)]'
 					: 'h-dvh md:top-2 md:mt-2 md:h-[calc(100dvh-1.125rem)]',
 			// phone: it stays put under the page, which slides aside to uncover it
 			isOnMobile && 'bg-(--sidebar-reveal-bg)',
 			// concentric with the footer group inset in it (--surface-sidebar-radius in app.css)
-			// flush to the window's edges, only its right side curves
-			isFlushToWindow
-				? 'md:rounded-r-(--surface-sidebar-radius)'
-				: 'md:rounded-(--surface-sidebar-radius)',
+			'md:rounded-(--surface-sidebar-radius)',
 			'flex flex-col justify-between',
 			// desktop only: on a phone the background follows the reveal frame by frame
 			'md:transition-[width,padding,margin,background-color,box-shadow,backdrop-filter] md:duration-200 md:ease-out',
@@ -745,11 +741,14 @@
 		>
 			{#if isTitlebarToggleShown}
 				<!-- the header the window buttons and the sidebar toggle sit in, centered in the title bar:
-				     the actions start a fixed distance below their center, whatever the title bar's height -->
-				<div
-					aria-hidden="true"
-					class="h-[calc(var(--titlebar-area-height)/2+0.75rem)] shrink-0"
-				></div>
+				     the actions start a fixed distance below their center, whatever the title bar's height;
+				     in Chrome the sidebar starts below them, with no header -->
+				{#if !isChromeOverlay}
+					<div
+						aria-hidden="true"
+						class="h-[calc(var(--titlebar-area-height)/2+0.75rem)] shrink-0"
+					></div>
+				{/if}
 			{:else}
 				<div class="px-2 flex items-center justify-between">
 					<div
@@ -823,7 +822,7 @@
 				<!-- a phone has New chat and Settings pinned under the conversations instead -->
 				{#if !isOnMobile}
 					<SidebarNavigationActions
-						class="px-2 md:mb-3 {isTitlebarToggleShown ? '' : 'md:mt-3'}"
+						class="px-2 md:mb-3 {isTitlebarToggleShown && !isChromeOverlay ? '' : 'md:mt-3'}"
 						onAction={handleSidebarAction}
 						onNavigate={navigateBehind}
 					/>
@@ -928,12 +927,13 @@
 {#if isTitlebarToggleShown}
 	<!-- beside the window buttons, in the sidebar's header while it is open; out of the title bar's
 	     drag region. Shown while the pointer is near (see trackTitlebarCorner), and for keyboard focus
-	     too, so tabbing to it doesn't land on nothing -->
+	     too, so tabbing to it doesn't land on nothing; always in Chrome, whose title bar keeps the
+	     pointer from the page -->
 	<div
 		bind:this={titlebarToggleEl}
 		class={[
 			'titlebar-start fixed z-30 flex items-center transition-opacity duration-150 has-[:focus-visible]:opacity-100',
-			isTitlebarCornerHovered ? 'opacity-100' : 'opacity-0'
+			isChromeOverlay || isTitlebarCornerHovered ? 'opacity-100' : 'opacity-0'
 		]}
 	>
 		<!-- hover on the button itself, not the strip's full height, swaps the icon -->
