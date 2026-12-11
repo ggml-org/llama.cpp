@@ -459,7 +459,7 @@ Debug output, switches that turn a default optimization off, experimental option
   - **Workaround:** `--image-max-tokens 256`. With `-ub 128` alone, a large image can still run out of memory. See [Image input](../../ggml/src/ggml-openvino/dev_doc/COOKBOOK.md#image-input).
 - Muse-Glimmer-30B with a DFlash draft needs a 64 GB system (peak about 45 GB of RAM). See [Muse-Glimmer-30B](../../ggml/src/ggml-openvino/dev_doc/COOKBOOK.md#muse-glimmer-30b-with-a-dflash-draft-on-the-gpu).
 - Multiple GPUs (`GGML_OPENVINO_DEVICE=GPU.0,GPU.1` with `-sm layer`):
-  - `-sm tensor` is not supported. Context creation fails with `Context was not initialized using remote implementation`.
+  - `-sm tensor` is slower than `-sm layer`. The GPUs run one after the other, and each layer is 2 graphs on each GPU.
   - Copies between GPUs go through RAM. There is no asynchronous copy and no peer-to-peer copy.
   - Only GPUs can be combined. A list with several NPUs, or with a GPU and the CPU or the NPU, is rejected.
 - MoE models run in f16 only on the GPU, with or without the fused MoE op (`GGML_OPENVINO_MOE_OP`):

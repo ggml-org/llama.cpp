@@ -3621,11 +3621,77 @@ static ggml_backend_dev_t ggml_backend_openvino_reg_get_device(ggml_backend_reg_
     return ctx->devices[index];
 }
 
+// -sm tensor all-reduce. graph_compute is blocking, so the partial results are ready. Sum them on the host and write the sum to each device.
+// The generic all-reduce of the meta backend runs 1-op graphs instead, and each of them compiles a new model.
+struct ggml_openvino_comm_context {
+    std::vector<ggml_backend_t> backends;
+    std::vector<float> sum;
+    std::vector<float> part;
+};
+
+static void * ggml_backend_openvino_comm_init(ggml_backend_t * backends, size_t n_backends) {
+    for (size_t i = 0; i < n_backends; i++) {
+        if (!ggml_backend_is_openvino(backends[i])) {
+            return nullptr;
+        }
+    }
+    auto * comm = new ggml_openvino_comm_context;
+    comm->backends.assign(backends, backends + n_backends);
+    return comm;
+}
+
+static void ggml_backend_openvino_comm_free(void * comm_ctx) {
+    delete (ggml_openvino_comm_context *) comm_ctx;
+}
+
+static bool ggml_backend_openvino_comm_allreduce_tensor(void * comm_ctx, ggml_tensor ** tensors) {
+    auto * comm = (ggml_openvino_comm_context *) comm_ctx;
+    const size_t n = comm->backends.size();
+    const int64_t ne = ggml_nelements(tensors[0]);
+    for (size_t i = 0; i < n; i++) {
+        const ggml_tensor * t = tensors[i];
+        if (t->type != GGML_TYPE_F32 || ggml_nelements(t) != ne || !ggml_is_contiguous(t)) {
+            return false;
+        }
+    }
+    const size_t nbytes = ggml_nbytes(tensors[0]);
+    comm->sum.assign(ne, 0.0f);
+    comm->part.resize(ne);
+    for (size_t i = 0; i < n; i++) {
+        // A node of a device with a zero-size slice is not computed. Its part is zero.
+        if (!(tensors[i]->flags & GGML_TENSOR_FLAG_COMPUTE)) {
+            continue;
+        }
+        ggml_backend_tensor_get(tensors[i], comm->part.data(), 0, nbytes);
+        for (int64_t k = 0; k < ne; k++) {
+            comm->sum[k] += comm->part[k];
+        }
+    }
+    for (size_t i = 0; i < n; i++) {
+        ggml_backend_tensor_set(tensors[i], comm->sum.data(), 0, nbytes);
+    }
+    return true;
+}
+
+static void * ggml_backend_openvino_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
+    GGML_UNUSED(reg);
+    if (strcmp(name, "ggml_backend_comm_init") == 0) {
+        return (void *) ggml_backend_openvino_comm_init;
+    }
+    if (strcmp(name, "ggml_backend_comm_free") == 0) {
+        return (void *) ggml_backend_openvino_comm_free;
+    }
+    if (strcmp(name, "ggml_backend_comm_allreduce_tensor") == 0) {
+        return (void *) ggml_backend_openvino_comm_allreduce_tensor;
+    }
+    return nullptr;
+}
+
 static const struct ggml_backend_reg_i ggml_backend_openvino_reg_interface = {
     /* .get_name         = */ ggml_backend_openvino_reg_get_name,
     /* .get_device_count = */ ggml_backend_openvino_reg_get_device_count,
     /* .get_device       = */ ggml_backend_openvino_reg_get_device,
-    /* .get_proc_address = */ NULL,
+    /* .get_proc_address = */ ggml_backend_openvino_reg_get_proc_address,
 };
 
 static void ggml_openvino_init() {
