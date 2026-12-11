@@ -399,6 +399,44 @@ def test_systemone_noncausal_parallel():
         assert_answers_close(single["angry"], answers["angry"], 1e-6)
 
 
+def test_systemone_noncausal_arrival_order():
+    global server
+    server = ServerPreset.tinydecision("vllm-d3")
+    # a batch has room for one prompt only, the other slots wait
+    server.n_batch = 512
+    server.n_ubatch = 512
+    server.n_slots = 3
+    server.server_slots = True
+    server.start()
+    state = " ".join(f"The order {i} arrived damaged and the customer wants a replacement." for i in range(14))
+    n_questions = 16
+    questions = {f"q{i}": TEST_QUESTIONS["angry"] for i in range(n_questions)}
+    done = []
+
+    def decide(name):
+        res = server.make_request("POST", "/v1/systemone", data={"state": state, "questions": questions})
+        assert res.status_code == 200
+        assert res.body["usage"]["input_tokens"] > n_questions * 512 // 2
+        done.append(name)
+
+    def is_processing():
+        res = server.make_request("GET", "/slots")
+        assert res.status_code == 200
+        return any(slot["is_processing"] for slot in res.body)
+
+    with ThreadPoolExecutor() as executor:
+        first = executor.submit(decide, "first")
+        # send the second request when the tasks of the first one are in the slots
+        while not first.done() and not is_processing():
+            time.sleep(0.001)
+        second = executor.submit(decide, "second")
+        first.result()
+        second.result()
+
+    # the waiting tasks of the first request are not passed by the tasks of the second one
+    assert done == ["first", "second"]
+
+
 def test_systemone_d1_special_tokens():
     global server
     server = ServerPreset.tinydecision("lfm3-d1-omni")

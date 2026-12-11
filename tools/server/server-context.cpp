@@ -3441,6 +3441,25 @@ private:
         }
     }
 
+    // processing slots only: parents before children like iterate(), then oldest task first
+    std::vector<server_slot *> slots_by_task_id() {
+        std::vector<server_slot *> res;
+        for (auto & slot : slots) {
+            if (slot.is_processing()) {
+                res.push_back(&slot);
+            }
+        }
+        std::stable_sort(res.begin(), res.end(), [](const server_slot * a, const server_slot * b) {
+            const bool a_child = a->task->is_child();
+            const bool b_child = b->task->is_child();
+            if (a_child != b_child) {
+                return b_child;
+            }
+            return a->task->id < b->task->id;
+        });
+        return res;
+    }
+
     void abort_all_slots(const std::string & reason) {
         for (auto & slot : slots) {
             if (slot.is_processing()) {
@@ -3987,7 +4006,11 @@ private:
         if (params_base.cont_batching || batch.size() == 0) {
             bool add_ok = true; // false means the batch is full, skip remaining slots
 
-            iterate(slots, [&](server_slot & slot) {
+            // a prompt that cannot be split waits for a batch with enough room
+            // in slot order, it never gets one while the slots before it keep receiving tasks
+            auto slots_pending = slots_by_task_id();
+
+            iterate(slots_pending, [&](server_slot & slot) {
                 if (!add_ok || batch.size() >= n_batch) {
                     return; // batch is full, skip remaining slots
                 }
