@@ -435,6 +435,38 @@ void ggml_vec_dot_f16_f32(int n, float * GGML_RESTRICT s, size_t bs, const ggml_
     const size_t vl_red = __riscv_vsetvl_e32m4(n > 0 ? n : 1);
     const vfloat32m1_t vzero = __riscv_vfmv_v_f_f32m1(0.0f, 1);
     sumf = __riscv_vfmv_f_s_f32m1_f32(__riscv_vfredusum_vs_f32m4_f32m1(vsum, vzero, vl_red));
+#elif defined(__ARM_NEON) && defined(__aarch64__) && defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC) && !defined(_MSC_VER)
+    // on NEON with FP16 vector arithmetic, widen x to F32 in-register and accumulate in F32 over 8 independent sums
+    float32x4_t acc0 = vdupq_n_f32(0.0f);
+    float32x4_t acc1 = vdupq_n_f32(0.0f);
+    float32x4_t acc2 = vdupq_n_f32(0.0f);
+    float32x4_t acc3 = vdupq_n_f32(0.0f);
+    float32x4_t acc4 = vdupq_n_f32(0.0f);
+    float32x4_t acc5 = vdupq_n_f32(0.0f);
+    float32x4_t acc6 = vdupq_n_f32(0.0f);
+    float32x4_t acc7 = vdupq_n_f32(0.0f);
+    for (; i + 32 <= n; i += 32) {
+        const float16x8_t xv0 = vld1q_f16((const __fp16 *)(x + i +  0));
+        const float16x8_t xv1 = vld1q_f16((const __fp16 *)(x + i +  8));
+        const float16x8_t xv2 = vld1q_f16((const __fp16 *)(x + i + 16));
+        const float16x8_t xv3 = vld1q_f16((const __fp16 *)(x + i + 24));
+        acc0 = vfmaq_f32(acc0, vcvt_f32_f16(vget_low_f16(xv0)), vld1q_f32(y + i +  0));
+        acc1 = vfmaq_f32(acc1, vcvt_high_f32_f16(xv0),          vld1q_f32(y + i +  4));
+        acc2 = vfmaq_f32(acc2, vcvt_f32_f16(vget_low_f16(xv1)), vld1q_f32(y + i +  8));
+        acc3 = vfmaq_f32(acc3, vcvt_high_f32_f16(xv1),          vld1q_f32(y + i + 12));
+        acc4 = vfmaq_f32(acc4, vcvt_f32_f16(vget_low_f16(xv2)), vld1q_f32(y + i + 16));
+        acc5 = vfmaq_f32(acc5, vcvt_high_f32_f16(xv2),          vld1q_f32(y + i + 20));
+        acc6 = vfmaq_f32(acc6, vcvt_f32_f16(vget_low_f16(xv3)), vld1q_f32(y + i + 24));
+        acc7 = vfmaq_f32(acc7, vcvt_high_f32_f16(xv3),          vld1q_f32(y + i + 28));
+    }
+    for (; i + 8 <= n; i += 8) {
+        const float16x8_t xv = vld1q_f16((const __fp16 *)(x + i));
+        acc0 = vfmaq_f32(acc0, vcvt_f32_f16(vget_low_f16(xv)), vld1q_f32(y + i));
+        acc1 = vfmaq_f32(acc1, vcvt_high_f32_f16(xv),          vld1q_f32(y + i + 4));
+    }
+    const float32x4_t acc = vaddq_f32(vaddq_f32(vaddq_f32(acc0, acc1), vaddq_f32(acc2, acc3)),
+                                      vaddq_f32(vaddq_f32(acc4, acc5), vaddq_f32(acc6, acc7)));
+    sumf = (ggml_float) vaddvq_f32(acc);
 #elif defined(GGML_SIMD)
     // convert chunks of x to F32 and reuse the F32 SIMD dot
     // TODO: convert F16 to F32 in-register and fuse the dot (needs a new SIMD macro); also avoid the per-chunk call overhead for tiny k
