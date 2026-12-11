@@ -11,6 +11,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <future>
 #include <map>
 #include <memory>
 #include <set>
@@ -256,6 +257,7 @@ ggml_backend_dev_t ggml_backend_meta_device(
 struct ggml_backend_meta_buffer_type_context {
     std::vector<ggml_backend_buffer_type_t> simple_bufts;
 
+    bool distinct_rpc_endpoints;
     std::string name;
 
     ggml_backend_meta_buffer_type_context(std::vector<ggml_backend_buffer_type_t> simple_bufts) : simple_bufts(std::move(simple_bufts)) {
@@ -267,6 +269,18 @@ struct ggml_backend_meta_buffer_type_context {
             name += ggml_backend_buft_name(simple_bufts[i]);
         }
         name += ")";
+
+        // RPC devices on the same endpoint share a dispatcher.
+        std::set<std::string> endpoints;
+        distinct_rpc_endpoints = this->simple_bufts.size() > 1;
+        for (auto * buft : this->simple_bufts) {
+            auto * dev = ggml_backend_buft_get_device(buft);
+            auto * reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+            if (!reg || strcmp(ggml_backend_reg_name(reg), "RPC") != 0 || !endpoints.emplace(ggml_backend_dev_description(dev)).second) {
+                distinct_rpc_endpoints = false;
+                break;
+            }
+        }
     }
 
     bool operator<(const ggml_backend_meta_buffer_type_context & other) const {
@@ -1695,6 +1709,9 @@ static void ggml_backend_meta_buffer_set_tensor(ggml_backend_buffer_t buffer, gg
             GGML_ASSERT(size   % chunk_size_full == 0);
             const int64_t i_start =  offset        /chunk_size_full;
             const int64_t i_stop  = (offset + size)/chunk_size_full;
+            const auto * ctx = (const ggml_backend_meta_buffer_type_context *) ggml_backend_buffer_get_type(buffer)->context;
+            const bool parallel = ctx->distinct_rpc_endpoints && ggml_backend_buffer_get_usage(buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS && size >= 16*1024*1024;
+            std::vector<std::future<void>> uploads;
             size_t offset_j = 0;
             for (size_t j = 0; j < n_bufs; j++) {
                 ggml_tensor * simple_tensor = ggml_backend_meta_buffer_simple_tensor(tensor, j);
@@ -1703,8 +1720,19 @@ static void ggml_backend_meta_buffer_set_tensor(ggml_backend_buffer_t buffer, gg
                     continue;
                 }
                 const size_t simple_offset = i_start * chunk_size_j;
-                ggml_backend_tensor_set_2d(simple_tensor, (const char *) data + offset_j, simple_offset, chunk_size_j, i_stop - i_start, chunk_size_j, chunk_size_full);
+                auto upload = [=] {
+                    ggml_backend_tensor_set_2d(simple_tensor, (const char *) data + offset_j, simple_offset, chunk_size_j, i_stop - i_start, chunk_size_j, chunk_size_full);
+                };
+                if (parallel && j + 1 < n_bufs) {
+                    uploads.emplace_back(std::async(std::launch::async | std::launch::deferred, upload));
+                } else {
+                    upload();
+                }
                 offset_j += chunk_size_j;
+            }
+            // Finish all sends before the caller can reuse the source.
+            for (auto & upload : uploads) {
+                upload.get();
             }
             GGML_ASSERT(offset_j == chunk_size_full);
         } break;
