@@ -1612,6 +1612,11 @@ static vk_xe_fa_tuning_params get_xe_fa_tuning_params(const vk_device_struct * d
         uint32_t output_div = hsk > 256 ? 8 : hsk > 160 ? 4 : hsk > 64 ? 2 : 1;
         uint32_t p_per_iter = intel_gpu ? (hsk > 256 ? 16 : 32) : 16;
         uint32_t q_in_reg = hsk > 512 ? hsk - 384 : std::min(128u, hsk);
+        // Xe1 dGPU (Alchemist), 65-256 dim heads: 32 KV rows per step spills ~175 registers; 16 spills less
+        // and runs 20-28% faster. 64-dim heads are fastest at 32. Must stay a multiple of TK (16).
+        if (device->architecture == INTEL_XE1 && !device->uma && hsk > 64 && hsk <= 256) {
+            p_per_iter = 16;
+        }
         uint32_t q_in_shmem = hsk - q_in_reg;
         uint32_t wg_row = 256u / output_div;
         uint32_t gqa_fold = (pipeline_state.multi_head_mask || qk_ratio != pv_ratio) ? 1 : 16;
@@ -6017,7 +6022,7 @@ vk_device ggml_vk_get_device(size_t idx) {
 #if defined(VK_KHR_cooperative_matrix) && defined(GGML_VULKAN_COOPMAT_GLSLC_SUPPORT)
         device->xe_fa_support = device->coopmat_support && device->properties.limits.maxComputeSharedMemorySize >= 48 * 1024 &&
                                 device->workgroup_memory_explicit_layout && device->workgroup_memory_explicit_layout_16bit &&
-                                ((device->vendor_id == VK_VENDOR_ID_INTEL && (device->architecture == INTEL_XE2 || (device->architecture == INTEL_XE1 && device->uma))) ||
+                                ((device->vendor_id == VK_VENDOR_ID_INTEL && (device->architecture == INTEL_XE2 || (device->architecture == INTEL_XE1 && (device->uma || ggml_vk_intel_alchemist(device))))) ||
                                  (device->subgroup_size == 32 && device->coopmat_support_16x16x16_f32acc && (getenv("GGML_VK_FORCE_XE_FA") != nullptr)));
 #endif
 
@@ -9692,9 +9697,13 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         const size_t ts = ggml_type_size(t->type);
         return t->nb[1] % ts == 0 && t->nb[2] % ts == 0 && t->nb[3] % ts == 0 && ggml_vk_tensor_buffer_offset(ctx, t) % 16 == 0;
     };
+    // Alchemist: prefill only (the Xe decode shader is slower there than the scalar one), and also
+    // mask-less prefill such as vision encoders; the shader treats rows past nem1 as unmasked.
+    const bool xe_fa_alchemist = ggml_vk_intel_alchemist(ctx->device);
+    const bool xe_fa_mask_ok = mask != nullptr || (xe_fa_alchemist && neq1 > 8 && !kv_rows);
     const bool xe_fa_candidate = xe_fa_supported_platform && neq0 % 32 == 0 && nev0 % 16 == 0 &&
-                                 q->type == GGML_TYPE_F32 && xe_fa_kv_ok &&
-                                 mask != nullptr && mask->type == GGML_TYPE_F16 &&
+                                 q->type == GGML_TYPE_F32 && xe_fa_kv_ok && !(xe_fa_alchemist && xe_fa_decode) &&
+                                 xe_fa_mask_ok && (mask == nullptr || mask->type == GGML_TYPE_F16) &&
                                  ggml_get_op_params_f32(dst, 1) == 0.0f && ggml_get_op_params_f32(dst, 2) == 0.0f &&
                                  tensor_aligned_for_xe_fa(k) && tensor_aligned_for_xe_fa(v);
     // the xe prefill kernel reads row lists compacted into a dense scratch
@@ -10265,7 +10274,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
 
         vk_xe_fa_push_constants pc_xe_fa = { (uint32_t)neq1, (uint32_t)neq2, (uint32_t)neq3,
                                              KV, (uint32_t)nek2, (uint32_t)(compact_kv ? neq3 : nek3), (uint32_t)nev2, (uint32_t)(compact_kv ? neq3 : nev3),
-                                             (uint32_t)nem1, (uint32_t)nem2, (uint32_t)nem3,
+                                             (uint32_t)nem1, std::max(nem2, 1u), std::max(nem3, 1u),
                                              q_stride, head_stride_q, k_stride, head_stride_k, v_stride, head_stride_v,
                                              batch_stride_q, batch_stride_k, batch_stride_v, batch_stride_o,
                                              (sinks != nullptr) ? (1u << 16) : 0u, scale };
