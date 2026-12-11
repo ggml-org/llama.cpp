@@ -824,6 +824,9 @@ struct ggml_opencl_mul_mat_kernels {
     cl_kernel kernel_gemm_noshuffle_q4_0_f32_coopmat;
     cl_kernel kernel_gemm_noshuffle_q5_0_f32_coopmat;
     cl_kernel kernel_gemm_noshuffle_q8_0_f32_coopmat;
+    cl_kernel kernel_q8_0_flat_to_ns_pad = nullptr;
+    cl_kernel kernel_q8_0_flat_to_ns_pad_d = nullptr;
+    cl_kernel kernel_copy_rows_unpad_f32 = nullptr;
     cl_kernel kernel_gemm_noshuffle_q4_k_f32_coopmat;
     cl_kernel kernel_gemm_noshuffle_q5_k_f32_coopmat;
     cl_kernel kernel_gemm_noshuffle_q6_k_f32_coopmat;

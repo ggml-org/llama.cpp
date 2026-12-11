@@ -3002,6 +3002,109 @@ static bool ggml_cl_mm_q5_1_f32(ggml_backend_t backend, const ggml_tensor * src0
     return true;
 }
 
+// A q8_0 weight the Adreno layout declines for rows not a multiple of 64 (260 x 8192 in Qwen4)
+// runs the generic GEMM. Where the q8_0 coopmat GEMM exists (the 850), rewrite the weight per call
+// into its layout padded to 64 rows, run it into a scratch and copy out without the padding.
+// GGML_OPENCL_Q8_FLAT_COOPMAT=0 turns it off.
+static bool ggml_cl_mm_q8_0_flat_coopmat(ggml_backend_opencl_context * backend_ctx,
+                                         const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,
+                                         const ggml_tensor_extra_cl_q8_0 * extra0) {
+    static const char * env = getenv("GGML_OPENCL_Q8_FLAT_COOPMAT");
+    if ((env && atoi(env) == 0) ||
+        backend_ctx->mul_mat.kernel_gemm_noshuffle_q8_0_f32_coopmat == nullptr ||
+        backend_ctx->mul_mat.kernel_pack_b_f16_coopmat == nullptr ||
+        backend_ctx->mul_mat.kernel_q8_0_flat_to_ns_pad == nullptr) {
+        return false;
+    }
+    const int K = src0->ne[0];
+    const int M = src0->ne[1];
+    const int N = src1->ne[1];
+    if (src0->ne[2] != 1 || src0->ne[3] != 1 || src1->ne[2] != 1 || src1->ne[3] != 1 ||
+        N < 64 || K % 256 != 0 || !ggml_is_contiguous(src0) || !ggml_is_contiguous(src1) ||
+        !ggml_is_contiguous(dst) || dst->ne[0] != M) {
+        return false;
+    }
+    ggml_tensor_extra_cl * extra1 = (ggml_tensor_extra_cl *)src1->extra;
+    ggml_tensor_extra_cl * extrad = (ggml_tensor_extra_cl *)dst->extra;
+    const cl_ulong offset1 = extra1->offset + src1->view_offs;
+    const cl_ulong offsetd = extrad->offset + dst->view_offs;
+
+    const int Mp      = (int)CEIL_DIV(M, 64) * 64;
+    const int n_tiles = (int)CEIL_DIV(N, 64);
+    cl_context context = backend_ctx->context;
+
+    backend_ctx->prealloc_moe_qa.allocate(context, (size_t)Mp * K);
+    backend_ctx->prealloc_moe_da.allocate(context, (size_t)Mp * (K / 32) * sizeof(cl_half));
+    cl_mem qn = backend_ctx->prealloc_moe_qa.buffer;
+    cl_mem dn = backend_ctx->prealloc_moe_da.buffer;
+    {
+        cl_kernel k = backend_ctx->mul_mat.kernel_q8_0_flat_to_ns_pad;
+        CL_CHECK(clSetKernelArg(k, 0, sizeof(cl_mem), &extra0->q));
+        CL_CHECK(clSetKernelArg(k, 1, sizeof(cl_mem), &qn));
+        CL_CHECK(clSetKernelArg(k, 2, sizeof(int),    &K));
+        CL_CHECK(clSetKernelArg(k, 3, sizeof(int),    &M));
+        CL_CHECK(clSetKernelArg(k, 4, sizeof(int),    &Mp));
+        size_t lws[2] = { 64, 4 };
+        size_t gws[2] = { (size_t)Mp, (size_t)(K / 4 / 64) * 4 };
+        backend_ctx->enqueue_ndrange_kernel(k, 2, gws, lws, dst);
+
+        cl_kernel kd = backend_ctx->mul_mat.kernel_q8_0_flat_to_ns_pad_d;
+        CL_CHECK(clSetKernelArg(kd, 0, sizeof(cl_mem), &extra0->d));
+        CL_CHECK(clSetKernelArg(kd, 1, sizeof(cl_mem), &dn));
+        CL_CHECK(clSetKernelArg(kd, 2, sizeof(int),    &K));
+        CL_CHECK(clSetKernelArg(kd, 3, sizeof(int),    &M));
+        CL_CHECK(clSetKernelArg(kd, 4, sizeof(int),    &Mp));
+        size_t lwd[2] = { 64, 1 };
+        size_t gwd[2] = { (size_t)Mp, (size_t)(K / 32) };
+        backend_ctx->enqueue_ndrange_kernel(kd, 2, gwd, lwd, dst);
+    }
+
+    backend_ctx->prealloc_act_trans.allocate(context, (size_t)n_tiles * 64 * K * sizeof(cl_half));
+    {
+        cl_kernel pk = backend_ctx->mul_mat.kernel_pack_b_f16_coopmat;
+        CL_CHECK(clSetKernelArg(pk, 0, sizeof(cl_mem),   &extra1->data_device));
+        CL_CHECK(clSetKernelArg(pk, 1, sizeof(cl_ulong), &offset1));
+        CL_CHECK(clSetKernelArg(pk, 2, sizeof(cl_mem),   &backend_ctx->prealloc_act_trans.buffer));
+        CL_CHECK(clSetKernelArg(pk, 3, sizeof(int),      &K));
+        CL_CHECK(clSetKernelArg(pk, 4, sizeof(int),      &N));
+        size_t p_local[2]  = { 64, 4 };
+        size_t p_global[2] = { (size_t)n_tiles * 64, (size_t)CEIL_DIV(K, 64) * 4 };
+        backend_ctx->enqueue_ndrange_kernel(pk, 2, p_global, p_local, dst);
+    }
+
+    backend_ctx->prealloc_splitk_partial.allocate(context, (size_t)Mp * N * sizeof(float));
+    cl_mem cs = backend_ctx->prealloc_splitk_partial.buffer;
+    {
+        cl_kernel kernel = backend_ctx->mul_mat.kernel_gemm_noshuffle_q8_0_f32_coopmat;
+        const cl_ulong zero = 0;
+        cl_uint ka = 0;
+        CL_CHECK(clSetKernelArg(kernel, ka++, sizeof(cl_mem),   &qn));
+        CL_CHECK(clSetKernelArg(kernel, ka++, sizeof(cl_mem),   &dn));
+        CL_CHECK(clSetKernelArg(kernel, ka++, sizeof(cl_mem),   &backend_ctx->prealloc_act_trans.buffer));
+        CL_CHECK(clSetKernelArg(kernel, ka++, sizeof(cl_mem),   &cs));
+        CL_CHECK(clSetKernelArg(kernel, ka++, sizeof(cl_ulong), &zero));
+        CL_CHECK(clSetKernelArg(kernel, ka++, sizeof(int),      &K));
+        CL_CHECK(clSetKernelArg(kernel, ka++, sizeof(int),      &Mp));
+        CL_CHECK(clSetKernelArg(kernel, ka++, sizeof(int),      &N));
+        size_t c_local[3]  = { 64, 1, 4 };
+        size_t c_global[3] = { 64, (size_t)(Mp / 64), (size_t)CEIL_DIV(n_tiles, 4) * 4 };
+        backend_ctx->enqueue_ndrange_kernel(kernel, 3, c_global, c_local, dst);
+    }
+    {
+        cl_kernel kc = backend_ctx->mul_mat.kernel_copy_rows_unpad_f32;
+        CL_CHECK(clSetKernelArg(kc, 0, sizeof(cl_mem),   &cs));
+        CL_CHECK(clSetKernelArg(kc, 1, sizeof(cl_mem),   &extrad->data_device));
+        CL_CHECK(clSetKernelArg(kc, 2, sizeof(cl_ulong), &offsetd));
+        CL_CHECK(clSetKernelArg(kc, 3, sizeof(int),      &M));
+        CL_CHECK(clSetKernelArg(kc, 4, sizeof(int),      &Mp));
+        CL_CHECK(clSetKernelArg(kc, 5, sizeof(int),      &N));
+        size_t lc[2] = { 64, 1 };
+        size_t gc[2] = { (size_t)CEIL_DIV(M, 64) * 64, (size_t)N };
+        backend_ctx->enqueue_ndrange_kernel(kc, 2, gc, lc, dst);
+    }
+    return true;
+}
+
 static bool ggml_cl_mm_q8_0_f32(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
     GGML_TENSOR_LOCALS(int, ne0, src0, ne);
     GGML_TENSOR_LOCALS(int, ne1, src1, ne);
@@ -3026,6 +3129,10 @@ static bool ggml_cl_mm_q8_0_f32(ggml_backend_t backend, const ggml_tensor * src0
 
     int r2 = ne12/ne02;
     int r3 = ne13/ne03;
+
+    if (ggml_cl_mm_q8_0_flat_coopmat(backend_ctx, src0, src1, dst, extra0)) {
+        return true;
+    }
 
     cl_kernel kernel = backend_ctx->mul_mat.kernel_mul_mm_q8_0_f32_l4_lm;
     const int nth0 = 128; // calculated as (BM*BN)/(TM*TN)
