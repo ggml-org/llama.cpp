@@ -31,7 +31,7 @@ The parameters in square brackets are optional and have the following meaning:
 * `--chunks` maximum number of chunks to process. Default is `-1` for all available chunks.
 * `--no-ppl` disables the calculation of perplexity for the processed chunks. Useful if you want to speed up the processing and do not care about perplexity.
 * `--show-statistics` displays imatrix file's statistics.
-* `--dkl-probe` measures tensors' degrade-one delta-KL: the mean Kullback-Leibler (KL) divergence from the unmodified model's output when a tensor alone is quantized to `q2_K`, or to `q4_0` if its row length is not a multiple of 256.
+* `--dkl-probe` measures tensors' degrade-one delta-KL: the mean Kullback-Leibler (KL) divergence from the unmodified model's output when one tensor alone is quantized to `q2_K`, or to `q4_0` if its row length is not a multiple of 256.
 * `--probe-chunks N` number of chunks of the calibration file (`-f some-text.txt`) the probe scores for each tensor. Default is 2. Each chunk has `--ctx-size` tokens.
 
 For faster computation, make sure to use GPU offloading via the `-ngl | --n-gpu-layers` argument.

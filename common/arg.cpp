@@ -3236,7 +3236,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_examples({LLAMA_EXAMPLE_IMATRIX}));
     add_opt(common_arg(
         {"--dkl-probe"},
-        string_format("measure the degrade-one delta-KL of each tensor at Q2_K (default: %s)", params.dkl_probe ? "true" : "false"),
+        string_format("measure the degrade-one delta-KL of each tensor (default: %s)", params.dkl_probe ? "true" : "false"),
         [](common_params & params) {
             params.dkl_probe = true;
         }
