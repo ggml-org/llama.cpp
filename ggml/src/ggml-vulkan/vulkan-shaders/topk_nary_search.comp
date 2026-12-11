@@ -43,8 +43,8 @@ shared ivec2 dst_row[BLOCK_VALUES];
 shared int counts[SUBGROUP_SIZE];
 shared int sh_min_idx;
 shared uint sh_total;
-shared uint offset_partials[NUM_PARTIALS];
-shared uint eq_min_partials[NUM_PARTIALS];
+// The ties path puts the counts of the values equal to range_min in the second half.
+shared uint partials[2 * NUM_PARTIALS];
 
 // Map float values to uint such that comparisons still work.
 // Positive values set the high bit, negative values are inverted.
@@ -57,6 +57,23 @@ uint f2ui(float x) {
         y |= 0x80000000;
     }
     return y;
+}
+
+// Replace partials[0, n) with their exclusive prefix sums, which are the store offsets.
+// The first subgroup does the scan, SUBGROUP_SIZE counts at a time.
+void scan_partials(const int n) {
+    if (gl_SubgroupID == 0) {
+        uint base = 0;
+        for (int i0 = 0; i0 < n; i0 += SUBGROUP_SIZE) {
+            const int i = i0 + int(gl_SubgroupInvocationID);
+            const uint c = i < n ? partials[i] : 0;
+            const uint c_incl = subgroupInclusiveAdd(c);
+            if (i < n) {
+                partials[i] = base + c_incl - c;
+            }
+            base += subgroupAdd(c);
+        }
+    }
 }
 
 void topk(const uint row) {
@@ -204,28 +221,19 @@ void topk(const uint row) {
                 b[j] = subgroupBallot(top[j]);
                 uint bit_count = subgroupBallotBitCount(b[j]);
                 if (gl_SubgroupInvocationID == 0) {
-                    offset_partials[j * NUM_SUBGROUPS + gl_SubgroupID] = bit_count;
+                    partials[j * NUM_SUBGROUPS + gl_SubgroupID] = bit_count;
                 }
             }
             barrier();
-
-            uint out_idx[VALUES_PER_THREAD];
-            [[unroll]] for (int j = 0; j < VALUES_PER_THREAD; ++j) {
-                out_idx[j] = 0;
-            }
-            [[unroll]] for (int i = 0; i < NUM_PARTIALS; ++i) {
-                [[unroll]] for (int j = 0; j < VALUES_PER_THREAD; ++j) {
-                    if (i < j * NUM_SUBGROUPS + gl_SubgroupID) {
-                        out_idx[j] += offset_partials[i];
-                    }
-                }
-            }
+            scan_partials(NUM_PARTIALS);
+            barrier();
 
             [[unroll]] for (int j = 0; j < VALUES_PER_THREAD; ++j) {
+                uint out_idx = partials[j * NUM_SUBGROUPS + gl_SubgroupID];
                 uint bit_count_ex = subgroupBallotExclusiveBitCount(b[j]);
                 if (top[j]) {
                     // TODO: Copy directly to the output?
-                    dst_row[out_idx[j] + bit_count_ex] = v[j];
+                    dst_row[out_idx + bit_count_ex] = v[j];
                 }
             }
         } else {
@@ -241,41 +249,27 @@ void topk(const uint row) {
                 uint bit_count_top = subgroupBallotBitCount(b_top[j]);
                 uint bit_count_eq_min = subgroupBallotBitCount(b_eq_min[j]);
                 if (gl_SubgroupInvocationID == 0) {
-                    offset_partials[j * NUM_SUBGROUPS + gl_SubgroupID] = bit_count_top;
-                    eq_min_partials[j * NUM_SUBGROUPS + gl_SubgroupID] = bit_count_eq_min;
+                    partials[j * NUM_SUBGROUPS + gl_SubgroupID] = bit_count_top;
+                    partials[NUM_PARTIALS + j * NUM_SUBGROUPS + gl_SubgroupID] = bit_count_eq_min;
                 }
             }
             barrier();
-
-            uint out_idx[VALUES_PER_THREAD];
-            uint eq_min_idx[VALUES_PER_THREAD];
-            [[unroll]] for (int j = 0; j < VALUES_PER_THREAD; ++j) {
-                out_idx[j] = 0;
-                eq_min_idx[j] = 0;
-            }
-            uint eq_min_base = 0;
-            [[unroll]] for (int i = 0; i < NUM_PARTIALS; ++i) {
-                [[unroll]] for (int j = 0; j < VALUES_PER_THREAD; ++j) {
-                    if (i < j * NUM_SUBGROUPS + gl_SubgroupID) {
-                        out_idx[j] += offset_partials[i];
-                        eq_min_idx[j] += eq_min_partials[i];
-                    }
-                }
-                eq_min_base += offset_partials[i];
-            }
+            // range_min values are stored at the end, because their counts come after all the others
+            scan_partials(2 * NUM_PARTIALS);
+            barrier();
 
             [[unroll]] for (int j = 0; j < VALUES_PER_THREAD; ++j) {
-                // range_min values are stored at the end
-                eq_min_idx[j] += eq_min_base;
+                uint out_idx = partials[j * NUM_SUBGROUPS + gl_SubgroupID];
+                uint eq_min_idx = partials[NUM_PARTIALS + j * NUM_SUBGROUPS + gl_SubgroupID];
 
                 uint bit_count_ex_top = subgroupBallotExclusiveBitCount(b_top[j]);
                 uint bit_count_ex_eq_min = subgroupBallotExclusiveBitCount(b_eq_min[j]);
                 if (top[j]) {
                     // TODO: Copy directly to the output?
-                    dst_row[out_idx[j] + bit_count_ex_top] = v[j];
+                    dst_row[out_idx + bit_count_ex_top] = v[j];
                 }
-                if (eq_min[j] && eq_min_idx[j] + bit_count_ex_eq_min < p.k) {
-                    dst_row[eq_min_idx[j] + bit_count_ex_eq_min] = v[j];
+                if (eq_min[j] && eq_min_idx + bit_count_ex_eq_min < p.k) {
+                    dst_row[eq_min_idx + bit_count_ex_eq_min] = v[j];
                 }
             }
         }
