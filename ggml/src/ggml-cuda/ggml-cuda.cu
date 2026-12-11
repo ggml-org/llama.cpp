@@ -2252,7 +2252,9 @@ static bool ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml
                 dst_chunk.ne[0] = src0_chunk.ne[1];
                 dst_chunk.data = (char *) dst->data + i01*dst->nb[0];
 
-                scale_applied = ggml_cuda_mul_mat_cublas_impl<GGML_TYPE_F32>(ctx, &src0_chunk, src1, &dst_chunk);
+                const bool scale_applied_chunk = ggml_cuda_mul_mat_cublas_impl<GGML_TYPE_F32>(ctx, &src0_chunk, src1, &dst_chunk);
+                GGML_ASSERT(i01 == 0 || scale_applied_chunk == scale_applied);
+                scale_applied = scale_applied_chunk;
             }
             return scale_applied;
         }
