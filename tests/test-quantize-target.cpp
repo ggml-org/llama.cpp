@@ -395,7 +395,7 @@ static double type_bpw(const quant_run & run, const std::string & name) {
 
 static std::string no_score_error(const size_t n_rows, const size_t n_stray, const size_t n_excluded, const size_t n_bad_dkl, const size_t n_other_type) {
     char text[512];
-    snprintf(text, sizeof(text), "no tensor has a measured score; of the %zu probe rows, %zu name no scored tensor, %zu are at an excluded probe type, %zu have a dKL that is not finite and positive, %zu name a scored tensor at another type than its probe type",
+    snprintf(text, sizeof(text), "no tensor has a measured score; of the %zu dKL probes, %zu with no matching tensor, %zu are at an excluded probe type, %zu have a dKL that is not finite and positive, %zu name a scored tensor at another type than its probe type",
         n_rows, n_stray, n_excluded, n_bad_dkl, n_other_type);
 
     return text;
@@ -1024,7 +1024,7 @@ static void test_needs_scale_pin(testing & t, const fixture & f) {
 
 static void test_probed_file(testing & t, const fixture & f) {
     const auto errors = probe_errors(f);
-    t.assert_equal("a run with probe rows logs a measured score per scored tensor", scored_names(f).size(), errors.size());
+    t.assert_equal("a run with dKL probes logs a measured score per scored tensor", scored_names(f).size(), errors.size());
     if (errors.empty()) { return; }
 
     const std::string hot  = "blk.1.attn_q.weight";
@@ -1059,7 +1059,7 @@ static void test_probed_file(testing & t, const fixture & f) {
     const std::string n_tensors = std::to_string(errors.size()) + " tensors";
     t.log(hot + " at " + type_name_of(run, hot) + ", " + cold + " at " + type_name_of(run, cold) + "; " + std::to_string(count_row_changes(scored_excluded, run)) + " rows change with iq4_xs excluded");
     t.assert_equal("quantize succeeds", 0u, run.rc);
-    t.assert_equal("the summary counts every tensor as probed", (size_t) 1, count_matches(run.log, "measured scores for " + n_tensors + ", 0 not probed, 0 probe rows name no scored tensor"));
+    t.assert_equal("the summary counts every tensor as probed", (size_t) 1, count_matches(run.log, "measured scores for " + n_tensors + ", 0 not probed, 0 dKL probes with no matching tensor"));
     t.assert_equal("each scale is the dKL over the error at q2_K", errors.size(), n_scales);
     t.assert_true("the tensor scored 2^20 times higher takes 16 bits", type_bpw(run, hot) == 16.0);
     t.assert_true("the tensor scored 2^20 times lower takes under 2 bits", type_bpw(run, cold) > 0.0 && type_bpw(run, cold) < 2.0);
@@ -1077,7 +1077,7 @@ static void test_probed_file(testing & t, const fixture & f) {
 
 static void test_unprobed_rule(testing & t, const fixture & f) {
     const auto errors = probe_errors(f);
-    t.assert_true("a run with probe rows logs measured scores", !errors.empty());
+    t.assert_true("a run with dKL probes logs measured scores", !errors.empty());
     if (errors.empty()) { return; }
 
     const std::vector<std::string> unprobed = { "output.weight", "blk.0.attn_v.weight", "blk.3.ffn_down.weight" };
@@ -1102,7 +1102,7 @@ static void test_unprobed_rule(testing & t, const fixture & f) {
     }
 
     t.assert_equal("quantize succeeds", 0u, run.rc);
-    t.assert_equal("the summary counts the unprobed tensors", (size_t) 1, count_matches(run.log, "measured scores for " + std::to_string(rows.names.size()) + " tensors, 3 not probed, 0 probe rows name no scored tensor"));
+    t.assert_equal("the summary counts the unprobed tensors", (size_t) 1, count_matches(run.log, "measured scores for " + std::to_string(rows.names.size()) + " tensors, 3 not probed, 0 dKL probes with no matching tensor"));
     t.assert_equal("each unprobed tensor is logged", (size_t) 3, count_matches(run.log, "unprobed tensor "));
     t.assert_equal("unprobed tensors keep the types of the existing score", (size_t) 3, n_same);
     t.assert_equal("unprobed rows are marked", (size_t) 3, count_matches(run.log, " (unprobed)"));
@@ -1150,7 +1150,7 @@ static void test_probe_key(testing & t, const fixture & f) {
     t.assert_equal("a checkpoint from other rows is reported", (size_t) 1, count_matches(other.log, "state file does not match this model, imatrix or pruned layers, ignoring"));
     t.assert_equal("a checkpoint from other rows is scored again", rows.names.size(), count_matches(other.log, "processing tensor"));
     t.assert_equal("quantize succeeds", 0u, unprobed.rc);
-    t.assert_equal("a checkpoint without rows is reported as holding scores without probe rows", (size_t) 1, count_matches(unprobed.log, fname_v + " holds scores from a previous run without probe rows, rescoring"));
+    t.assert_equal("a checkpoint without rows is reported as holding scores without dKL probes", (size_t) 1, count_matches(unprobed.log, fname_v + " holds scores from a previous run without dKL probes, rescoring"));
     t.assert_equal("a checkpoint without rows is not reported as invalid or as another key", (size_t) 0, count_matches(unprobed.log, "invalid state file") + count_matches(unprobed.log, "state file does not match"));
     t.assert_equal("a checkpoint without rows is scored again", rows.names.size(), count_matches(unprobed.log, "processing tensor"));
 }
@@ -1176,7 +1176,7 @@ static void test_no_probes(testing & t, const fixture & f) {
 
 static void test_below_taper(testing & t, const fixture & f) {
     const auto errors = probe_errors(f);
-    t.assert_true("a run with probe rows logs measured scores", !errors.empty());
+    t.assert_true("a run with dKL probes logs measured scores", !errors.empty());
     if (errors.empty()) { return; }
 
     // unit scales at 2.0 bpw, below the taper
@@ -1278,8 +1278,8 @@ static void test_no_measured_score(testing & t, const fixture & f) {
     const quant_run other_type = quantize_rows(other);
     const quant_run one_scored = quantize_rows(mixed);
 
-    const std::string one_summary = "measured scores for 1 tensors, " + std::to_string(scored.size() - 1) + " not probed, " + std::to_string(stray.names.size()) + " probe rows name no scored tensor";
-    t.log(std::to_string(stray.names.size()) + " rows name no scored tensor, " + std::to_string(bad.names.size()) + " have a dKL that is not finite and positive, " + std::to_string(other.names.size()) + " are at another type");
+    const std::string one_summary = "measured scores for 1 tensors, " + std::to_string(scored.size() - 1) + " not probed, " + std::to_string(stray.names.size()) + " dKL probes with no matching tensor";
+    t.log(std::to_string(stray.names.size()) + " rows with no matching tensor, " + std::to_string(bad.names.size()) + " have a dKL that is not finite and positive, " + std::to_string(other.names.size()) + " are at another type");
     t.assert_equal("rows naming no scored tensor fail the call", 1u, no_tensor.rc);
     t.assert_equal("the error counts the rows naming no scored tensor", (size_t) 1, count_matches(no_tensor.log, no_score_error(stray.names.size(), stray.names.size(), 0, 0, 0)));
     t.assert_equal("rows whose dKL is not finite and positive fail the call", 1u, not_finite.rc);
@@ -1336,9 +1336,9 @@ static void test_excluded_probe_type(testing & t, const fixture & f) {
     }
 
     const std::string n_tensors = std::to_string(rows.names.size()) + " tensors";
-    const std::string summary = "measured scores for " + std::to_string(rows.names.size() - n_layer) + " tensors, " + std::to_string(n_layer) + " not probed, 0 probe rows name no scored tensor";
+    const std::string summary = "measured scores for " + std::to_string(rows.names.size() - n_layer) + " tensors, " + std::to_string(n_layer) + " not probed, 0 dKL probes with no matching tensor";
     t.assert_equal("quantize succeeds", 0u, run.rc);
-    t.assert_equal("nothing excluded, the summary counts every tensor as probed", (size_t) 1, count_matches(run.log, "measured scores for " + n_tensors + ", 0 not probed, 0 probe rows name no scored tensor"));
+    t.assert_equal("nothing excluded, the summary counts every tensor as probed", (size_t) 1, count_matches(run.log, "measured scores for " + n_tensors + ", 0 not probed, 0 dKL probes with no matching tensor"));
     t.assert_equal("each ffn_down, whose rows q2_K blocks do not divide, is measured at q4_0", (size_t) n_layer, n_q4_0);
     t.assert_equal("nothing excluded, each ffn_down scored 2^20 times higher takes 16 bits", (size_t) n_layer, n_hot);
     t.assert_equal("quantize succeeds", 0u, estimated.rc);
@@ -1401,7 +1401,7 @@ static void test_scoring_other(testing & t, const fixture & f) {
     const size_t n_scored = count_matches(f.base.log, "processing tensor");
     t.assert_equal("quantize succeeds", 0u, measured.rc);
     t.assert_equal("quantize succeeds", 0u, estimated.rc);
-    t.assert_equal("a checkpoint with rows is reported as holding scores with probe rows", (size_t) 1, count_matches(estimated.log, fname_m + " holds scores from a previous run with probe rows, rescoring"));
+    t.assert_equal("a checkpoint with rows is reported as holding scores with dKL probes", (size_t) 1, count_matches(estimated.log, fname_m + " holds scores from a previous run with dKL probes, rescoring"));
     t.assert_equal("a checkpoint with rows is not reported as invalid or as another key", (size_t) 0, count_matches(estimated.log, "invalid state file") + count_matches(estimated.log, "state file does not match"));
     t.assert_equal("a checkpoint with rows is scored again", n_scored, count_matches(estimated.log, "processing tensor"));
     t.assert_equal("quantize succeeds", 0u, unknown.rc);
