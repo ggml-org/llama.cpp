@@ -425,6 +425,7 @@ struct ggml_opencl_conv_3d_kernels {
 struct ggml_opencl_ssm_conv_kernels {
     cl_kernel kernel_ssm_conv_f32_f32;
     cl_kernel kernel_ssm_conv_f32_f32_4;
+    cl_kernel kernel_ssm_conv_f32_f32_lt;
 };
 
 struct ggml_opencl_gated_delta_net_kernels {
