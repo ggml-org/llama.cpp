@@ -12,10 +12,7 @@
 // float4 form (vector ternaries need select()).
 //------------------------------------------------------------------------------
 
-// exp(x) - 1, accurate as x -> 0. The builtin expm1 loses its relative precision
-// near 0 on Adreno (ELU of inputs around -1e-5 failed at 1.2-1.4e-5 NMSE on the
-// X2-90, 840 and 850), so use the Taylor series up to x^8 for |x| <= 0.5, as the
-// Metal backend does.
+// Adreno expm1 loses relative precision near zero. Use the Taylor series up to x^8 for |x| <= 0.5.
 inline float expm1_acc(float x) {
     float p = 1.0f / 40320.0f;
     p = p * x + 1.0f / 5040.0f;
