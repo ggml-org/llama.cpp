@@ -146,23 +146,38 @@ static int ggml_dyn_tallocr_block_cmp(const void * a, const void * b) {
     return x->t_alloc - y->t_alloc;
 }
 
-// a block avoids the memory that the allocator event right before it released, or that the event right after it takes, when another gap fits
-// backends that run consecutive nodes concurrently or fused have to split them when the output of a node lands on the inputs of the node before it
-#define GGML_TALLOCR_REUSE_DISTANCE 2
+// a chunk range that is taken during the lifetime of the block being placed
+struct tallocr_range {
+    int chunk;
+    size_t begin;
+    size_t end;
+};
 
-// number of allocator events between the block and the closest use of the memory at offset, up to max_distance
-static int ggml_dyn_tallocr_reuse_distance(struct tallocr_block ** placed, int begin, int end, const struct tallocr_block * b, size_t offset, int max_distance) {
-    int distance = max_distance;
-    for (int k = begin; k < end && distance > 0 && placed[k]->addr.offset < offset + b->size; k++) {
-        const struct tallocr_block * p = placed[k];
-        if (offset < p->addr.offset + p->size) {
-            distance = MIN(distance, p->t_free <= b->t_alloc ? b->t_alloc - p->t_free : p->t_alloc - b->t_free);
-        }
+static int ggml_dyn_tallocr_range_cmp(const void * a, const void * b) {
+    const struct tallocr_range * x = (const struct tallocr_range *) a;
+    const struct tallocr_range * y = (const struct tallocr_range *) b;
+    if (x->chunk != y->chunk) {
+        return x->chunk - y->chunk;
     }
-    return distance;
+    return x->begin < y->begin ? -1 : x->begin > y->begin;
 }
 
-// assigns the addresses: largest blocks first, each in a gap that is free during its whole lifetime, the lowest one unless its memory was just used
+// the placed blocks are indexed by slices of allocator events, so that placing a block only visits the blocks that are alive with it
+#define GGML_TALLOCR_SLICE_EVENTS 64
+
+struct tallocr_slice {
+    int * blocks;
+    int n_blocks;
+    int capacity;
+};
+
+static bool ggml_dyn_tallocr_block_covers(const struct tallocr_block * b, int chunk, size_t offset, size_t size) {
+    return b != NULL && b->addr.chunk == chunk && b->addr.offset < offset + size && offset < b->addr.offset + b->size;
+}
+
+// assigns the addresses: largest blocks first, each in the lowest gap that is free during its whole lifetime
+// a block avoids the memory that the allocator event right before it released, or that the event right after it takes, when another gap fits:
+// backends that run consecutive nodes concurrently or fused have to split them when the output of a node lands on the inputs of the node before it
 static void ggml_dyn_tallocr_plan(struct ggml_dyn_tallocr * alloc) {
     const int n = alloc->n_blocks;
     alloc->n_chunks = 0;
@@ -170,17 +185,52 @@ static void ggml_dyn_tallocr_plan(struct ggml_dyn_tallocr * alloc) {
         return;
     }
 
-    struct tallocr_block ** order  = malloc(n*sizeof(struct tallocr_block *));
-    struct tallocr_block ** placed = malloc(n*sizeof(struct tallocr_block *)); // sorted by chunk, then offset
-    GGML_ASSERT(order != NULL && placed != NULL);
+    const int n_events = alloc->time;
+    const int n_slices = n_events/GGML_TALLOCR_SLICE_EVENTS + 1;
+
+    struct tallocr_block ** order      = malloc(n*sizeof(struct tallocr_block *));
+    struct tallocr_range *  ranges     = malloc(n*sizeof(struct tallocr_range));
+    struct tallocr_slice *  slices     = calloc(n_slices, sizeof(struct tallocr_slice));
+    int *                   visited    = calloc(n, sizeof(int));
+    int *                   alloc_at   = malloc(n_events*sizeof(int));
+    int *                   free_at    = malloc(n_events*sizeof(int));
+    GGML_ASSERT(order != NULL && ranges != NULL && slices != NULL && visited != NULL && alloc_at != NULL && free_at != NULL);
+
+    for (int t = 0; t < n_events; t++) {
+        alloc_at[t] = -1;
+        free_at[t]  = -1;
+    }
     for (int i = 0; i < n; i++) {
         order[i] = &alloc->blocks[i];
+        alloc_at[order[i]->t_alloc] = i;
+        if (order[i]->t_free != INT_MAX) {
+            free_at[order[i]->t_free] = i;
+        }
     }
     qsort(order, n, sizeof(order[0]), ggml_dyn_tallocr_block_cmp);
 
     size_t chunk_limits[GGML_VBUFFER_MAX_CHUNKS];
     for (int i = 0; i < n; i++) {
         struct tallocr_block * b = order[i];
+        const int first_slice = b->t_alloc/GGML_TALLOCR_SLICE_EVENTS;
+        const int last_slice  = MIN(b->t_free, n_events - 1)/GGML_TALLOCR_SLICE_EVENTS;
+
+        int n_ranges = 0;
+        for (int s = first_slice; s <= last_slice; s++) {
+            for (int k = 0; k < slices[s].n_blocks; k++) {
+                const int id = slices[s].blocks[k];
+                const struct tallocr_block * p = &alloc->blocks[id];
+                if (visited[id] != i + 1 && p->t_alloc < b->t_free && b->t_alloc < p->t_free) {
+                    ranges[n_ranges++] = (struct tallocr_range) { p->addr.chunk, p->addr.offset, p->addr.offset + p->size };
+                }
+                visited[id] = i + 1;
+            }
+        }
+        qsort(ranges, n_ranges, sizeof(ranges[0]), ggml_dyn_tallocr_range_cmp);
+
+        const struct tallocr_block * before = b->t_alloc > 0 && free_at[b->t_alloc - 1] >= 0 ? &alloc->blocks[free_at[b->t_alloc - 1]] : NULL;
+        const struct tallocr_block * after  = b->t_free < n_events - 1 && alloc_at[b->t_free + 1] >= 0 ? &alloc->blocks[alloc_at[b->t_free + 1]] : NULL;
+
         int begin = 0;
         for (int c = 0; c < GGML_VBUFFER_MAX_CHUNKS; c++) {
             if (c == alloc->n_chunks) {
@@ -194,58 +244,60 @@ static void ggml_dyn_tallocr_plan(struct ggml_dyn_tallocr * alloc) {
             }
 
             int end = begin;
-            while (end < i && placed[end]->addr.chunk == c) {
+            while (end < n_ranges && ranges[end].chunk == c) {
                 end++;
             }
 
-            // among the gaps that fit without growing the chunk, the first whose memory was not used right before or after, else the least recently used
-            size_t offset   = 0;
-            size_t lowest   = SIZE_MAX;
-            int    distance = -1;
-            size_t gap      = 0;
+            size_t lowest = SIZE_MAX;
+            size_t offset = SIZE_MAX;
+            size_t gap    = 0;
             for (int k = begin; k <= end; k++) {
-                const struct tallocr_block * p = k < end ? placed[k] : NULL;
-                if (p != NULL && (p->t_alloc >= b->t_free || b->t_alloc >= p->t_free)) {
-                    continue;
-                }
-                if (p == NULL || gap + b->size <= p->addr.offset) {
+                if (k == end || gap + b->size <= ranges[k].begin) {
                     if (lowest == SIZE_MAX) {
                         lowest = gap;
                     }
                     if (gap + b->size > MAX(alloc->chunk_sizes[c], lowest + b->size)) {
                         break;
                     }
-                    const int d = ggml_dyn_tallocr_reuse_distance(placed, begin, end, b, gap, GGML_TALLOCR_REUSE_DISTANCE);
-                    if (d > distance) {
-                        distance = d;
-                        offset   = gap;
-                    }
-                    if (d >= GGML_TALLOCR_REUSE_DISTANCE) {
+                    if (!ggml_dyn_tallocr_block_covers(before, c, gap, b->size) && !ggml_dyn_tallocr_block_covers(after, c, gap, b->size)) {
+                        offset = gap;
                         break;
                     }
                 }
-                if (p != NULL) {
-                    gap = MAX(gap, p->addr.offset + p->size);
+                if (k < end) {
+                    gap = MAX(gap, ranges[k].end);
                 }
+            }
+            if (offset == SIZE_MAX) {
+                offset = lowest;
             }
 
             if (lowest + b->size <= chunk_limits[c]) {
-                int pos = begin;
-                while (pos < end && placed[pos]->addr.offset <= offset) {
-                    pos++;
-                }
-                memmove(&placed[pos + 1], &placed[pos], (i - pos)*sizeof(placed[0]));
-                placed[pos] = b;
                 b->addr = (struct buffer_address) { c, offset };
                 alloc->chunk_sizes[c] = MAX(alloc->chunk_sizes[c], offset + b->size);
+                for (int s = first_slice; s <= last_slice; s++) {
+                    if (slices[s].n_blocks == slices[s].capacity) {
+                        slices[s].capacity = MAX(16, 2*slices[s].capacity);
+                        slices[s].blocks = realloc(slices[s].blocks, slices[s].capacity*sizeof(int));
+                        GGML_ASSERT(slices[s].blocks != NULL);
+                    }
+                    slices[s].blocks[slices[s].n_blocks++] = (int) (b - alloc->blocks);
+                }
                 break;
             }
             begin = end;
         }
     }
 
+    for (int s = 0; s < n_slices; s++) {
+        free(slices[s].blocks);
+    }
     free(order);
-    free(placed);
+    free(ranges);
+    free(slices);
+    free(visited);
+    free(alloc_at);
+    free(free_at);
 }
 
 static struct buffer_address ggml_dyn_tallocr_addr(const struct ggml_dyn_tallocr * alloc, int block) {
