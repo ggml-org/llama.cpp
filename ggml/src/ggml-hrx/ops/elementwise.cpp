@@ -37,27 +37,6 @@ static int64_t ggml_hrx_f32_bits(float f) {
     return u;
 }
 
-// Indices and spans are 32-bit launch scalars.
-static bool ggml_hrx_fits_i32(const ggml_tensor * t) {
-    return ggml_nelements(t) < INT_MAX && ggml_nbytes(t) / ggml_type_size(t->type) < INT_MAX;
-}
-
-// The kernel does not use the stride of a size-1 dim. Set it to 0.
-static bool ggml_hrx_launch_strides(const ggml_tensor * t, int64_t s[GGML_MAX_DIMS]) {
-    if (!ggml_hrx_elem_strides(t, s)) {
-        return false;
-    }
-    for (int i = 0; i < GGML_MAX_DIMS; ++i) {
-        if (t->ne[i] == 1) {
-            s[i] = 0;
-        }
-        if (s[i] >= INT_MAX) {
-            return false;
-        }
-    }
-    return true;
-}
-
 // The last workgroup can go 4092 elements past n (1024 lanes). All offsets must stay below 2^31 - 8.
 static bool ggml_hrx_row_stride(const ggml_tensor * t, int64_t * rs) {
     int64_t s[GGML_MAX_DIMS];

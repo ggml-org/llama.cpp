@@ -13,31 +13,6 @@ static int ggml_hrx_cpy_dst_code(ggml_type type) {
     }
 }
 
-static int64_t ggml_hrx_span(const ggml_tensor * t) {
-    return (int64_t) (ggml_nbytes(t) / ggml_type_size(t->type));
-}
-
-// Indices and spans are 32-bit launch scalars.
-static bool ggml_hrx_fits_i32(const ggml_tensor * t) {
-    return ggml_nelements(t) < INT_MAX && ggml_hrx_span(t) < INT_MAX;
-}
-
-// The kernel does not use the stride of a size-1 dim. Set it to 0.
-static bool ggml_hrx_launch_strides(const ggml_tensor * t, int64_t s[GGML_MAX_DIMS]) {
-    if (!ggml_hrx_elem_strides(t, s)) {
-        return false;
-    }
-    for (int i = 0; i < GGML_MAX_DIMS; ++i) {
-        if (t->ne[i] == 1) {
-            s[i] = 0;
-        }
-        if (s[i] >= INT_MAX) {
-            return false;
-        }
-    }
-    return true;
-}
-
 bool ggml_hrx_supports_cpy(const ggml_hrx_device_context * dev, const ggml_tensor * op) {
     GGML_UNUSED(dev);
     const ggml_tensor * src = op->src[0];
@@ -133,8 +108,12 @@ bool ggml_hrx_op_set_rows(ggml_backend_hrx_context * ctx, const ggml_tensor * no
         { src, ids, node });
 }
 
+// A transposed source goes through a square tile. This makes reads and writes coalesce.
+static bool ggml_hrx_concat_tiled(const ggml_tensor * node, const int64_t as[GGML_MAX_DIMS], const int64_t bs[GGML_MAX_DIMS]) {
+    return node->ne[1] > 1 && ((as[0] > 1 && as[1] == 1) || (bs[0] > 1 && bs[1] == 1));
+}
+
 bool ggml_hrx_supports_concat(const ggml_hrx_device_context * dev, const ggml_tensor * op) {
-    GGML_UNUSED(dev);
     const ggml_tensor * a   = op->src[0];
     const ggml_tensor * b   = op->src[1];
     const int32_t       dim = ggml_get_op_params_i32(op, 0);
@@ -147,9 +126,16 @@ bool ggml_hrx_supports_concat(const ggml_hrx_device_context * dev, const ggml_te
     if (ggml_is_empty(op) || ggml_is_empty(a) || ggml_is_empty(b)) {
         return false;
     }
-    int64_t s[GGML_MAX_DIMS];
-    if (!ggml_hrx_launch_strides(a, s) || !ggml_hrx_launch_strides(b, s)) {
+    int64_t as[GGML_MAX_DIMS];
+    int64_t bs[GGML_MAX_DIMS];
+    if (!ggml_hrx_launch_strides(a, as) || !ggml_hrx_launch_strides(b, bs)) {
         return false;
+    }
+    if (ggml_hrx_concat_tiled(op, as, bs)) {
+        const int64_t tile = dev->tune->concat_tile;
+        if (!ggml_hrx_launch_fits(dev, (op->ne[1] + tile - 1) / tile, (op->ne[0] + tile - 1) / tile, op->ne[2] * op->ne[3])) {
+            return false;
+        }
     }
     return ggml_hrx_fits_i32(op) && ggml_hrx_fits_i32(a) && ggml_hrx_fits_i32(b);
 }
@@ -167,8 +153,7 @@ bool ggml_hrx_op_concat(ggml_backend_hrx_context * ctx, const ggml_tensor * node
     int64_t b_off[GGML_MAX_DIMS] = { 0, 0, 0, 0 };
     b_off[dim] = a->ne[dim];
 
-    // A transposed source goes through a square tile. This makes reads and writes coalesce.
-    const bool tiled = node->ne[1] > 1 && ((as[0] > 1 && as[1] == 1) || (bs[0] > 1 && bs[1] == 1));
+    const bool tiled = ggml_hrx_concat_tiled(node, as, bs);
 
     ggml_hrx_kernel_desc desc;
     desc.symbol = tiled ? ggml_hrx_kernels::concat_f32_tiled : ggml_hrx_kernels::concat_f32;

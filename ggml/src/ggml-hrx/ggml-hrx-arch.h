@@ -39,6 +39,7 @@ struct ggml_hrx_arch {
     const char *          loom_target; // Loom AMDGPU target of the kernels.
     bool                  wave32;
     ggml_hrx_matrix_op    matrix_op;
+    uint32_t              max_workgroups_x;  // Workgroup count limit in x.
     uint32_t              max_workgroups_yz; // Workgroup count limit in y and z.
     const ggml_hrx_tune * tune;
 };

@@ -333,9 +333,8 @@ bool ggml_hrx_dispatch(ggml_backend_hrx_context * ctx, ggml_hrx_kernel * kernel,
     if (!GGML_HRX_CHECK(ggml_hrx_loom_launch_program_eval(kernel->launch, workload.data(), workload.size(), &launch))) {
         return false;
     }
-    const uint32_t max_yz = ctx->device->arch->max_workgroups_yz;
-    if (launch.workgroup_count[1] > max_yz || launch.workgroup_count[2] > max_yz) {
-        GGML_LOG_ERROR("%s: workgroup count y or z is above %u\n", __func__, max_yz);
+    if (!ggml_hrx_launch_fits(ctx->device, launch.workgroup_count[0], launch.workgroup_count[1], launch.workgroup_count[2])) {
+        GGML_LOG_ERROR("%s: workgroup count is above the limit of the device\n", __func__);
         return false;
     }
 
