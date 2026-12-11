@@ -357,6 +357,33 @@ static void llama_moe_cache_for_each_fill_run(const std::vector<moe_cache_lru::f
     }
 }
 
+template <typename F>
+static void llama_moe_cache_for_each_host_fill_run(
+        const std::vector<moe_cache_lru::fill> & fills,
+        const std::vector<uint8_t> & host_miss,
+        const int32_t * host_slots,
+        bool select_miss,
+        F && fn) {
+    GGML_ASSERT(fills.size() == host_miss.size());
+    for (size_t i = 0; i < fills.size();) {
+        if ((host_miss[i] != 0) != select_miss) {
+            i++;
+            continue;
+        }
+        const int32_t host_slot = host_slots[fills[i].expert];
+        size_t n = 1;
+        while (i + n < fills.size() &&
+                (host_miss[i + n] != 0) == select_miss &&
+                fills[i + n].expert == fills[i].expert + (int32_t) n &&
+                fills[i + n].slot == fills[i].slot + (int32_t) n &&
+                host_slots[fills[i + n].expert] == host_slot + (int32_t) n) {
+            n++;
+        }
+        fn(fills[i], host_slot, n);
+        i += n;
+    }
+}
+
 struct moe_cache_io_task {
     const llama_file * file;
     void * data;
@@ -1175,6 +1202,7 @@ struct llama_moe_cache::impl {
     std::vector<moe_cache_lru::fill> cpu;
     std::vector<moe_cache_lru::fill> host_fills;
     std::vector<int32_t> host_ids;
+    std::vector<uint8_t> host_miss;
     std::vector<moe_cache_io_task> io_tasks;
     std::unique_ptr<moe_cache_io_pool> io_pool;
 
@@ -1992,7 +2020,7 @@ struct llama_moe_cache::impl {
         return it != bindings.end() ? it->second.scales[kind] : nullptr;
     }
 
-    bool fill_host_cache(int32_t il, layer & l, group & g, const std::vector<moe_cache_lru::fill> & device_fills) {
+    bool prepare_host_cache(int32_t il, layer & l, group & g, const std::vector<moe_cache_lru::fill> & device_fills) {
         if (!g.file_backed) {
             return false;
         }
@@ -2018,13 +2046,21 @@ struct llama_moe_cache::impl {
         }
         stats_host.hits   += n_hit;
         stats_host.misses += host_fills.size();
+        host_miss.assign(device_fills.size(), 0);
+        size_t ih = 0;
+        for (size_t i = 0; i < device_fills.size(); ++i) {
+            while (ih < host_fills.size() && host_fills[ih].expert < device_fills[i].expert) {
+                ih++;
+            }
+            host_miss[i] = ih < host_fills.size() && host_fills[ih].expert == device_fills[i].expert;
+        }
+        io_tasks.clear();
         if (host_fills.empty()) {
             return true;
         }
 
         size_t bytes = 0;
         size_t reads = 0;
-        io_tasks.clear();
         for (size_t ip = 0; ip < l.sources.size(); ++ip) {
             const llama_moe_cache_source & source = *l.sources[ip];
             const bool use_reader = reader != nullptr && reader->can_read(l.experts[ip]);
@@ -2045,21 +2081,24 @@ struct llama_moe_cache::impl {
         }
         stats_host.reads += reads;
 
-        if (!io_tasks.empty()) {
-            if (io_pool == nullptr) {
-                io_pool = std::make_unique<moe_cache_io_pool>(n_io_threads);
-            }
-            try {
-                io_pool->run(io_tasks);
-            } catch (const std::exception & e) {
-                GGML_ABORT("failed to read experts for layer %d: %s", il, e.what());
-            } catch (...) {
-                GGML_ABORT("failed to read experts for layer %d", il);
-            }
-        }
-
         stats_host.bytes  += bytes;
         return true;
+    }
+
+    void read_host_cache(int32_t il) {
+        if (io_tasks.empty()) {
+            return;
+        }
+        if (io_pool == nullptr) {
+            io_pool = std::make_unique<moe_cache_io_pool>(n_io_threads);
+        }
+        try {
+            io_pool->run(io_tasks);
+        } catch (const std::exception & e) {
+            GGML_ABORT("failed to read experts for layer %d: %s", il, e.what());
+        } catch (...) {
+            GGML_ABORT("failed to read experts for layer %d", il);
+        }
     }
 
     int64_t copy_experts(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, int64_t e, int64_t last) {
@@ -2178,7 +2217,7 @@ struct llama_moe_cache::impl {
 
         // upload the missing experts, consecutive experts going to consecutive slots are uploaded together
         size_t bytes = 0;
-        const bool use_host_cache = !fills.empty() && fill_host_cache(il, l, g, fills);
+        const bool use_host_cache = !fills.empty() && prepare_host_cache(il, l, g, fills);
         for (size_t ip = 0; ip < l.experts.size(); ++ip) {
             const ggml_tensor * w    = l.experts[ip];
             ggml_tensor       * bank = g.banks[ip];
@@ -2188,19 +2227,20 @@ struct llama_moe_cache::impl {
                 const bool use_reader = reader != nullptr && !host_fills.empty() && reader->can_read(w);
                 const ggml_tensor * bank_host  = g.host_banks[ip];
                 const int32_t     * slots_host = g.host_lru.slot_map[il];
-                for (const auto & fill : fills) {
-                    uint8_t * host = (uint8_t *) bank_host->data + (size_t) slots_host[fill.expert]*expert_size;
-                    const bool host_miss = std::any_of(host_fills.begin(), host_fills.end(), [&](const moe_cache_lru::fill & host_fill) {
-                        return host_fill.expert == fill.expert;
-                    });
-                    if (use_reader && host_miss) {
+                llama_moe_cache_for_each_host_fill_run(fills, host_miss, slots_host, false,
+                        [&](const moe_cache_lru::fill & fill, int32_t host_slot, size_t n) {
+                    const uint8_t * host = (const uint8_t *) bank_host->data + (size_t) host_slot*expert_size;
+                    ggml_backend_tensor_set_async(backend, bank, host, (size_t) fill.slot*expert_size, n*expert_size);
+                });
+                if (use_reader) {
+                    llama_moe_cache_for_each_host_fill_run(fills, host_miss, slots_host, true,
+                            [&](const moe_cache_lru::fill & fill, int32_t host_slot, size_t n) {
                         const uint8_t * src = (const uint8_t *) w->data + (size_t) fill.expert*expert_size;
-                        uploads.push_back({ bank, (size_t) fill.slot*expert_size, src, expert_size, host });
-                    } else {
-                        ggml_backend_tensor_set_async(backend, bank, host, (size_t) fill.slot*expert_size, expert_size);
-                    }
-                    bytes += expert_size;
+                        uint8_t * host = (uint8_t *) bank_host->data + (size_t) host_slot*expert_size;
+                        uploads.push_back({ bank, (size_t) fill.slot*expert_size, src, n*expert_size, host });
+                    });
                 }
+                bytes += fills.size()*expert_size;
             } else {
                 llama_moe_cache_for_each_fill_run(fills, [&](const moe_cache_lru::fill & fill, size_t n) {
                     const uint8_t * src = (const uint8_t *) w->data + fill.expert*expert_size;
@@ -2222,6 +2262,25 @@ struct llama_moe_cache::impl {
                     }
                 }
             });
+        }
+
+        if (use_host_cache) {
+            read_host_cache(il);
+            for (size_t ip = 0; ip < l.experts.size(); ++ip) {
+                const ggml_tensor * w = l.experts[ip];
+                if (reader != nullptr && reader->can_read(w)) {
+                    continue;
+                }
+                ggml_tensor       * bank       = g.banks[ip];
+                const ggml_tensor * bank_host  = g.host_banks[ip];
+                const int32_t     * slots_host = g.host_lru.slot_map[il];
+                const size_t expert_size = w->nb[2];
+                llama_moe_cache_for_each_host_fill_run(fills, host_miss, slots_host, true,
+                        [&](const moe_cache_lru::fill & fill, int32_t host_slot, size_t n) {
+                    const uint8_t * host = (const uint8_t *) bank_host->data + (size_t) host_slot*expert_size;
+                    ggml_backend_tensor_set_async(backend, bank, host, (size_t) fill.slot*expert_size, n*expert_size);
+                });
+            }
         }
 
         if (!uploads.empty()) {

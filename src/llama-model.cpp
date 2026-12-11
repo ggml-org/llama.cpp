@@ -2692,6 +2692,7 @@ size_t llama_model::moe_cache_host_size() const {
 const llama_moe_cache_source * llama_model::moe_cache_source(const ggml_tensor * tensor) const {
     const auto it = pimpl->moe_cache_sources.find(tensor);
     return it == pimpl->moe_cache_sources.end() ? nullptr : &it->second;
+}
 
 std::map<ggml_backend_buffer_type_t, size_t> llama_model::memory_breakdown() const {
     std::map<ggml_backend_buffer_type_t, size_t> ret;

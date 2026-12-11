@@ -972,8 +972,8 @@ static llama_model_ptr get_model(
         const std::vector<ggml_backend_dev_t> & devs,
         const llama_split_mode split_mode = LLAMA_SPLIT_MODE_LAYER,
         const llama_model_tensor_buft_override * tensor_buft_overrides = nullptr,
-        bool pos_invariant = false, const size_t moe_cache_host_size = 0) {
-    GGML_ASSERT((gguf_ctx == nullptr) != (file == nullptr));
+        bool pos_invariant = false, const size_t moe_cache_host_size = 0, const char * path = nullptr) {
+    GGML_ASSERT((gguf_ctx != nullptr) + (file != nullptr) + (path != nullptr) == 1);
     llama_model_params model_params = llama_model_default_params();
     model_params.progress_callback = silent_model_load_progress;
     std::vector<ggml_backend_dev_t> devs_copy = devs;
@@ -984,9 +984,10 @@ static llama_model_ptr get_model(
     model_params.moe_cache_host_size = moe_cache_host_size;
 
     tensor_data_params tensor_params = { seed, stdev, pos_invariant };
-    llama_model_ptr model(gguf_ctx != nullptr ?
-        llama_model_init_from_user(gguf_ctx, set_tensor_data, &tensor_params, model_params) :
-        llama_model_load_from_file_ptr(file, model_params));
+    llama_model_ptr model(
+        gguf_ctx != nullptr ? llama_model_init_from_user(gguf_ctx, set_tensor_data, &tensor_params, model_params) :
+        file != nullptr     ? llama_model_load_from_file_ptr(file, model_params) :
+                              llama_model_load_from_file(path, model_params));
     if (!model) {
         throw std::runtime_error("failed to create llama model");
     }
@@ -998,8 +999,8 @@ static std::pair<llama_model_ptr, llama_context_ptr> get_model_and_ctx(
         const std::vector<ggml_backend_dev_t> & devs,
         const llama_split_mode split_mode = LLAMA_SPLIT_MODE_LAYER, bool encode = false,
         const llama_model_tensor_buft_override * tensor_buft_overrides = nullptr, const size_t moe_cache_size = 0,
-        const size_t moe_cache_host_size = 0) {
-    llama_model_ptr model = get_model(gguf_ctx, file, seed, stdev, devs, split_mode, tensor_buft_overrides, false, moe_cache_host_size);
+        const size_t moe_cache_host_size = 0, const char * path = nullptr) {
+    llama_model_ptr model = get_model(gguf_ctx, file, seed, stdev, devs, split_mode, tensor_buft_overrides, false, moe_cache_host_size, path);
 
     llama_context_params ctx_params = llama_context_default_params();
     ctx_params.n_ctx = 0;
@@ -1448,11 +1449,12 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
         bool                            host_experts; // keep the experts in host memory, see host_experts_test
         size_t                          moe_cache_size;
         size_t                          moe_cache_host_size;
+        bool                            direct_io;
 
         device_config(std::vector<ggml_backend_dev_t> devs, std::string name, llama_split_mode split_mode, bool host_experts = false,
-                size_t moe_cache_size = 0, size_t moe_cache_host_size = 0)
+                size_t moe_cache_size = 0, size_t moe_cache_host_size = 0, bool direct_io = false)
             : devs(std::move(devs)), label(std::move(name)), split_mode(split_mode), host_experts(host_experts),
-              moe_cache_size(moe_cache_size), moe_cache_host_size(moe_cache_host_size) {}
+              moe_cache_size(moe_cache_size), moe_cache_host_size(moe_cache_host_size), direct_io(direct_io) {}
     };
 
     const llama_model_tensor_buft_override host_experts_overrides[] = {
@@ -1504,6 +1506,8 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                 dev_configs.emplace_back(std::vector<ggml_backend_dev_t>{devices_meta[0]}, "MoE host cache, device experts", LLAMA_SPLIT_MODE_LAYER, false, 4*1024*1024, 5*1024*1024);
                 max_device_label_length = std::max(max_device_label_length, dev_configs.back().label.length());
                 dev_configs.emplace_back(std::vector<ggml_backend_dev_t>{devices_meta[0]}, "MoE host cache", LLAMA_SPLIT_MODE_LAYER, true, 4*1024*1024, 5*1024*1024);
+                max_device_label_length = std::max(max_device_label_length, dev_configs.back().label.length());
+                dev_configs.emplace_back(std::vector<ggml_backend_dev_t>{devices_meta[0]}, "MoE host cache, direct I/O", LLAMA_SPLIT_MODE_LAYER, true, 4*1024*1024, 5*1024*1024, true);
                 max_device_label_length = std::max(max_device_label_length, dev_configs.back().label.length());
                 dev_configs.emplace_back(std::vector<ggml_backend_dev_t>{devices_meta[0]}, "MoE host fallback", LLAMA_SPLIT_MODE_LAYER, true, 4*1024*1024, 1);
                 max_device_label_length = std::max(max_device_label_length, dev_configs.back().label.length());
@@ -1604,12 +1608,21 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                         if (host_cache) {
                             host_cache_path = get_tmp_gguf_path();
                             llama_model_save_to_file(model_and_ctx_cpu.first.get(), host_cache_path.c_str());
-                            host_cache_file = fopen(host_cache_path.c_str(), "rb");
-                            GGML_ASSERT(host_cache_file != nullptr);
+                            if (!dc.direct_io) {
+                                host_cache_file = fopen(host_cache_path.c_str(), "rb");
+                                GGML_ASSERT(host_cache_file != nullptr);
+                            }
+                        }
+                        const std::string direct_io_old = common_get_env("LLAMA_MOE_CACHE_DIRECT_IO");
+                        if (host_cache) {
+                            common_set_env("LLAMA_MOE_CACHE_DIRECT_IO", dc.direct_io ? "1" : "0");
                         }
                         model_and_ctx_dev = get_model_and_ctx(
                             host_cache ? nullptr : gguf_ctx.get(), host_cache_file, seed, stdev, dc.devs, dc.split_mode, encode,
-                            overrides, dc.moe_cache_size, dc.moe_cache_host_size);
+                            overrides, dc.moe_cache_size, dc.moe_cache_host_size, dc.direct_io ? host_cache_path.c_str() : nullptr);
+                        if (host_cache) {
+                            common_set_env("LLAMA_MOE_CACHE_DIRECT_IO", direct_io_old);
+                        }
                         if (host_cache) {
                             GGML_ASSERT((model_and_ctx_dev.first->moe_cache_host_size() > 0) == dc.host_experts);
                         }
