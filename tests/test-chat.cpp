@@ -4759,6 +4759,15 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             .expect_rules({ "tool-0", "tool-0-arg-0" })
             .run();
 
+        // reasoning_format = none + tools: same as the DeepSeek V4 case - the
+        // generation prompt ends with <think>, which must be left in the content.
+        tst.test("hello world</think>")
+            .enable_thinking(true)
+            .reasoning_format(COMMON_REASONING_FORMAT_NONE)
+            .tools({ get_time_tool })
+            .expect_content("<think>hello world</think>")
+            .run();
+
         // Tool call without reasoning (non-thinking mode), integer param (string="false")
         tst.test(
                "<｜DSML｜function_calls>\n"
@@ -5100,6 +5109,32 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             .tools({ get_time_tool })
             .expect_reasoning("Let me check the time")
             .expect_tool_calls({ { "get_time", R"({"city": "Tokyo"})", {} } })
+            .run();
+
+        // reasoning_format = none + tools: the generation prompt still ends with
+        // <think>, but no reasoning rule consumes it, so the thoughts must be left
+        // unparsed in the content instead of failing the parse.
+        tst.test("hello world</think>")
+            .enable_thinking(true)
+            .reasoning_format(COMMON_REASONING_FORMAT_NONE)
+            .tools({ get_time_tool })
+            .expect_content("<think>hello world</think>")
+            .run();
+
+        tst.test(
+               "hello world</think>\n\n"
+               "<｜DSML｜tool_calls>\n"
+               "<｜DSML｜invoke name=\"get_time\">\n"
+               "<｜DSML｜parameter name=\"city\" string=\"true\">Tokyo</｜DSML｜parameter>\n"
+               "</｜DSML｜invoke>\n"
+               "</｜DSML｜tool_calls>")
+            .enable_thinking(true)
+            .reasoning_format(COMMON_REASONING_FORMAT_NONE)
+            .tools({ get_time_tool })
+            .expect_content("<think>hello world</think>")
+            .expect_tool_calls({
+                { "get_time", R"({"city": "Tokyo"})", {} },
+            })
             .run();
     }
 

@@ -292,7 +292,9 @@ common_chat_params common_chat_params_init_deepseek_v3_2(const common_chat_templ
             return generation_prompt + reasoning + p.content(p.rest()) + end;
         }
 
-        auto content_before_tools = p.negate(p.literal(THINK_START)) +
+        // when reasoning is not extracted, the <think> from the generation prompt is
+        // part of the content, so it must not be rejected here
+        auto content_before_tools = (extract_reasoning ? p.negate(p.literal(THINK_START)) : p.eps()) +
             p.content(p.until_one_of({ TC_SEPARATOR + FC_START, FC_START })) +
             p.space();
         return allow_reasoning_with_tc ? generation_prompt + (reasoning_with_tc | (reasoning + content_before_tools + tool_calls)) + end :
