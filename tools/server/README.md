@@ -1571,6 +1571,10 @@ This provides information on the performance of the server. It also allows calcu
 
 The total number of tokens in context is equal to `prompt_n + cache_n + predicted_n`
 
+For chat generation with template-provided reasoning markers, `timings` also includes `reasoning` and `answer` objects when a reasoning block was generated. Each contains `predicted_n`, `predicted_ms`, `predicted_per_token_ms`, and `predicted_per_second`; the phase token counts and durations sum to the existing totals. The initial generated prefix through the closing reasoning marker belongs to reasoning. Prefilled tokens are not counted, and end-of-generation tokens belong to the current phase. The first generated token is excluded from the reasoning decode rate, following the total rate convention; all answer tokens count as decode steps. A response truncated during reasoning has zero answer tokens and time. These fields are omitted when no reasoning block is detected or the template provides no markers. The same counting rules apply to streamed and non-streamed responses.
+
+With speculative decoding, each phase also contains `draft_n` and `draft_n_accepted` when drafts were generated. The server log reports their ratio as the phase acceptance rate, or `n/a` for a phase without draft samples. Counts and generation duration are snapshots of the server's counters at the closing reasoning marker. A verification step that crosses the boundary shares one timestamp and is charged to reasoning, including its draft counters. An answer entirely generated in that same step can therefore have tokens but zero additional time and a zero rate. Phase draft counts and accepted counts always sum to the existing totals, including rejected drafts and checkpoint replays.
+
 The response also includes a standard `usage` object:
 
 ```js

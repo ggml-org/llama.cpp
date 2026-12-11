@@ -426,6 +426,7 @@ struct server_slot {
     std::unique_ptr<server_realtime_slot> rt;
 
     server_slot_stats stats;
+    server_reasoning_tracker reasoning_tracker;
 
     // accepted tokens per draft position
     // not in server_slot_stats to avoid copying to every task result
@@ -465,6 +466,7 @@ struct server_slot {
 
         // note: callback_on_reset() must have run before this, see release()
         stats = {};
+        reasoning_tracker = {};
         n_accepted_per_pos.clear();
 
         n_predict_max = -1;
@@ -798,6 +800,26 @@ struct server_slot {
         SLT_INF(*this,
                 "       eval time = %10.2f ms / %5d tokens (%8.2f ms per token, %8.2f tokens per second)\n",
                 t_gen_total, (int) stats.n_gen, t_gen, n_gen_second);
+
+        if (stats.n_gen_reasoning > 0) {
+            const double t_reasoning = stats.t_gen_reasoning_us / 1000.0;
+            const double t_answer = t_gen_total - t_reasoning;
+            const uint64_t n_answer = stats.n_gen - stats.n_gen_reasoning;
+            SLT_INF(*this, "reasoning: %5d tokens, %10.2f ms, %8.2f t/s | answer: %5d tokens, %10.2f ms, %8.2f t/s\n",
+                    (int) stats.n_gen_reasoning, t_reasoning, t_reasoning > 0.0 ? 1e3 * (stats.n_gen_reasoning - 1) / t_reasoning : 0.0,
+                    (int) n_answer, t_answer, t_answer > 0.0 ? 1e3 * n_answer / t_answer : 0.0);
+            if (stats.n_draft_tokens > 0) {
+                const uint64_t n_draft_answer = stats.n_draft_tokens - stats.n_draft_tokens_reasoning;
+                const uint64_t n_accepted_answer = stats.n_draft_accepted - stats.n_draft_accepted_reasoning;
+                const std::string reasoning_acc = stats.n_draft_tokens_reasoning > 0
+                    ? string_format("%.2f%%", 100.0 * stats.n_draft_accepted_reasoning / stats.n_draft_tokens_reasoning) : "n/a";
+                const std::string answer_acc = n_draft_answer > 0
+                    ? string_format("%.2f%%", 100.0 * n_accepted_answer / n_draft_answer) : "n/a";
+                SLT_INF(*this, "reasoning draft acceptance = %s (%d / %d) | answer draft acceptance = %s (%d / %d)\n",
+                        reasoning_acc.c_str(), (int) stats.n_draft_accepted_reasoning, (int) stats.n_draft_tokens_reasoning,
+                        answer_acc.c_str(), (int) n_accepted_answer, (int) n_draft_answer);
+            }
+        }
 
         SLT_INF(*this,
                 "      total time = %10.2f ms / %5d tokens\n",
@@ -2094,6 +2116,12 @@ private:
 
         slot.task = std::make_unique<const server_task>(std::move(task));
 
+        if (slot.task->params.reasoning_format != COMMON_REASONING_FORMAT_NONE) {
+            const auto & sampling = slot.task->params.sampling;
+            slot.reasoning_tracker.init(sampling.reasoning_budget_start, sampling.reasoning_budget_end,
+                    common_tokenize(vocab, sampling.generation_prompt, false, true));
+        }
+
         if (slot.task->type == SERVER_TASK_TYPE_TTS) {
             slot.state = SLOT_STATE_PROCESSING_PROMPT;
         } else {
@@ -2135,6 +2163,10 @@ private:
         // remember which tokens were sampled - used for repetition penalties during sampling
         const std::string token_str = result.text_to_send;
         slot.sampled = result.tok;
+
+        if (slot.reasoning_tracker.accept(result.tok)) {
+            slot.stats.update_reasoning();
+        }
 
         slot.generated.append(token_str, result.tok);
         if (slot.task->params.return_tokens) {

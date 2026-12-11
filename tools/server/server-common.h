@@ -7,6 +7,7 @@
 #include "mtmd.h"
 #include "mtmd-helper.h"
 #include "subproc.h"
+#include "trie.h"
 
 #include "json.h"
 
@@ -454,11 +455,17 @@ struct server_slot_stats {
     uint64_t n_prompt_processed = 0;
     uint64_t n_gen              = 0;
 
+    uint64_t n_gen_reasoning    = 0;
+    int64_t  t_gen_reasoning_us = 0;
+
     // speculative decoding stats
     // note: the per-position breakdown lives in server_slot, it is not needed in a task result
     uint64_t n_draft_tokens      = 0;
     uint64_t n_draft_accepted    = 0;
     uint64_t n_draft_verif_steps = 0;
+
+    uint64_t n_draft_tokens_reasoning   = 0;
+    uint64_t n_draft_accepted_reasoning = 0;
 
     // these are absolute timestamps (in us)
     // note: must be signed - they are subtracted before the later ones are set
@@ -532,7 +539,20 @@ struct server_slot_stats {
         return t_start > 0;
     }
 
+    void update_reasoning();
     json to_json() const;
+};
+
+struct server_reasoning_tracker {
+    common_aho_corasick start{common_trie{}};
+    common_aho_corasick end{common_trie{}};
+    size_t start_state = 0;
+    size_t end_state = 0;
+    bool active = false;
+    bool done = true;
+
+    void init(const llama_tokens & start_tokens, const std::vector<llama_tokens> & end_tokens, const llama_tokens & prefill);
+    bool accept(llama_token token);
 };
 
 // shared between server_context_impl and server_task_result_*

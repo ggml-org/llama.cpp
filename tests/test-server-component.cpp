@@ -1159,6 +1159,125 @@ static void test_pcm_f32_to_s16(testing & t) {
     t.assert_true ("empty",          pcm_f32_to_s16(nullptr, 0).empty());
 }
 
+static void test_reasoning_timings(testing & t) {
+    server_reasoning_tracker tracker;
+    t.assert_true("disabled tracker", !tracker.accept(10));
+
+    tracker.init({10}, {{20, 21}, {30}}, {1, 10});
+    t.assert_true("prefilled reasoning", tracker.accept(11));
+    t.assert_true("partial closing marker", tracker.accept(20));
+    t.assert_true("overlapping closing marker", tracker.accept(20));
+    t.assert_true("closing marker belongs to reasoning", tracker.accept(21));
+    t.assert_true("answer excluded", !tracker.accept(99));
+    t.assert_true("does not restart in answer", !tracker.accept(10));
+
+    tracker.init({10, 11}, {{20, 21}, {30}}, {10});
+    t.assert_true("start marker split at prefill", tracker.accept(11));
+    t.assert_true("alternate closing marker", tracker.accept(30));
+    t.assert_true("alternate marker ends reasoning", !tracker.accept(99));
+
+    tracker.init({10}, {{20, 21}}, {10, 20, 21});
+    t.assert_true("reasoning disabled in prefill", !tracker.accept(99));
+    tracker.init({}, {{20}}, {});
+    t.assert_true("missing start marker", !tracker.accept(10));
+    tracker.init({10}, {{}}, {10});
+    t.assert_true("missing end marker", !tracker.accept(11));
+
+    server_slot_stats stats;
+    stats.t_start = 500;
+    stats.t_prompt_last = 1000;
+    stats.t_gen_last = 5000;
+    stats.n_gen = 6;
+    t.assert_true("ordinary response unchanged", !stats.to_json().contains("reasoning"));
+    stats.n_gen_reasoning = 4;
+    stats.t_gen_reasoning_us = 2000;
+    auto timings = stats.to_json();
+    const auto & reasoning = timings.at("reasoning");
+    const auto & answer = timings.at("answer");
+    t.assert_equal("reasoning tokens", 4, reasoning.at("predicted_n").get<int>());
+    t.assert_equal("answer tokens", 2, answer.at("predicted_n").get<int>());
+    t.assert_equal("reasoning duration", 2.0, reasoning.at("predicted_ms").get<double>());
+    t.assert_equal("answer duration", 2.0, answer.at("predicted_ms").get<double>());
+    t.assert_equal("reasoning excludes free first token", 1500.0, reasoning.at("predicted_per_second").get<double>());
+    t.assert_equal("answer has no free first token", 1000.0, answer.at("predicted_per_second").get<double>());
+    t.assert_equal("total unchanged", 1250.0, timings.at("predicted_per_second").get<double>());
+    t.assert_true("no draft fields without drafts", !reasoning.contains("draft_n") && !answer.contains("draft_n"));
+
+    stats.n_gen_reasoning = stats.n_gen;
+    stats.t_gen_reasoning_us = stats.t_gen_us();
+    timings = stats.to_json();
+    t.assert_equal("truncated answer tokens", 0, timings.at("answer").at("predicted_n").get<int>());
+    t.assert_equal("truncated answer time", 0.0, timings.at("answer").at("predicted_ms").get<double>());
+    t.assert_equal("truncated answer rate", 0.0, timings.at("answer").at("predicted_per_second").get<double>());
+
+    stats.n_gen_reasoning = 1;
+    stats.t_gen_reasoning_us = 1;
+    t.assert_equal("one reasoning token has zero decode steps", 0.0,
+            stats.to_json().at("reasoning").at("predicted_per_second").get<double>());
+    stats = {};
+    t.assert_true("reset removes phase stats", !stats.to_json().contains("reasoning"));
+}
+
+static void test_speculative_reasoning_timings(testing & t) {
+    server_slot_stats stats;
+    server_reasoning_tracker tracker;
+    tracker.init({10}, {{20}}, {10});
+    stats.t_start = 500;
+    stats.t_prompt_last = 1000;
+    stats.t_gen_last = 1100;
+    stats.n_gen = 1;
+    stats.update_reasoning();
+
+    // All tokens of a verification step share its time and draft counters.
+    stats.t_gen_last = 3000;
+    stats.n_draft_tokens = 4;
+    stats.n_draft_accepted = 4;
+    for (llama_token token : llama_tokens{11, 20, 30, 31, 32}) {
+        stats.n_gen++;
+        if (tracker.accept(token)) {
+            stats.update_reasoning();
+        }
+    }
+    auto timings = stats.to_json();
+    t.assert_equal("boundary within batch", 3, timings.at("reasoning").at("predicted_n").get<int>());
+    t.assert_equal("answer tokens within batch", 3, timings.at("answer").at("predicted_n").get<int>());
+    t.assert_equal("boundary step drafts belong to reasoning", 4, timings.at("reasoning").at("draft_n").get<int>());
+    t.assert_equal("boundary step acceptance belongs to reasoning", 4, timings.at("reasoning").at("draft_n_accepted").get<int>());
+    t.assert_equal("no answer draft samples in boundary step", 0, timings.at("answer").at("draft_n").get<int>());
+    t.assert_equal("same-step answer time", 0.0, timings.at("answer").at("predicted_ms").get<double>());
+    t.assert_equal("same-step answer rate is finite", 0.0, timings.at("answer").at("predicted_per_second").get<double>());
+
+    stats.n_draft_tokens += 3;
+    stats.n_draft_accepted += 2;
+    stats.n_gen += 3;
+    stats.t_gen_last = 5000;
+    timings = stats.to_json();
+    t.assert_equal("snapshot remains frozen", 4, timings.at("reasoning").at("draft_n").get<int>());
+    t.assert_equal("later answer drafts", 3, timings.at("answer").at("draft_n").get<int>());
+    t.assert_equal("later answer accepted", 2, timings.at("answer").at("draft_n_accepted").get<int>());
+    t.assert_equal("later answer duration", 2.0, timings.at("answer").at("predicted_ms").get<double>());
+
+    // A checkpoint replay accepts earlier drafts without drafting them again.
+    stats.n_draft_tokens += 5;
+    stats.n_draft_accepted += 3;
+    stats.n_gen += 4;
+    stats.t_gen_last = 7000;
+    timings = stats.to_json();
+    t.assert_equal("replayed drafts counted once", 8, timings.at("answer").at("draft_n").get<int>());
+    t.assert_equal("replayed accepted tokens counted once", 5, timings.at("answer").at("draft_n_accepted").get<int>());
+    t.assert_equal("draft totals preserved", 12, timings.at("draft_n").get<int>());
+    t.assert_equal("accepted totals preserved", 9, timings.at("draft_n_accepted").get<int>());
+
+    stats.update_reasoning();
+    timings = stats.to_json();
+    t.assert_equal("all-reasoning drafts", 12, timings.at("reasoning").at("draft_n").get<int>());
+    t.assert_equal("empty answer draft count", 0, timings.at("answer").at("draft_n").get<int>());
+    t.assert_equal("empty answer accepted count", 0, timings.at("answer").at("draft_n_accepted").get<int>());
+
+    stats = {};
+    t.assert_true("reset clears speculative phase stats", !stats.to_json().contains("reasoning"));
+}
+
 int main(int argc, char ** argv) {
     testing t;
 
@@ -1192,6 +1311,8 @@ int main(int argc, char ** argv) {
     t.test("speech_convert",  test_speech_convert);
     t.test("anthropic_text_content", test_anthropic_text_content);
     t.test("pcm_f32_to_s16",  test_pcm_f32_to_s16);
+    t.test("reasoning_timings", test_reasoning_timings);
+    t.test("speculative_reasoning_timings", test_speculative_reasoning_timings);
 
     return t.summary();
 }

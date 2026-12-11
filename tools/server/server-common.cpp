@@ -166,7 +166,82 @@ json server_slot_stats::to_json() const {
         base["draft_n_accepted"] = n_draft_accepted;
     }
 
+    if (n_gen_reasoning > 0) {
+        auto phase = [](uint64_t n, uint64_t steps, int64_t us) {
+            const double ms = us / 1000.0;
+            return json {
+                {"predicted_n", n},
+                {"predicted_ms", ms},
+                {"predicted_per_token_ms", steps > 0 ? ms / steps : 0.0},
+                {"predicted_per_second", ms > 0.0 ? 1e3 * steps / ms : 0.0},
+            };
+        };
+        // The first generated token belongs to prompt evaluation, as in the total rate.
+        base["reasoning"] = phase(n_gen_reasoning, n_gen_reasoning - 1, t_gen_reasoning_us);
+        base["answer"] = phase(n_gen - n_gen_reasoning, n_gen - n_gen_reasoning, t_gen_us() - t_gen_reasoning_us);
+        if (n_draft_tokens > 0) {
+            base["reasoning"]["draft_n"] = n_draft_tokens_reasoning;
+            base["reasoning"]["draft_n_accepted"] = n_draft_accepted_reasoning;
+            base["answer"]["draft_n"] = n_draft_tokens - n_draft_tokens_reasoning;
+            base["answer"]["draft_n_accepted"] = n_draft_accepted - n_draft_accepted_reasoning;
+        }
+    }
+
     return base;
+}
+
+void server_slot_stats::update_reasoning() {
+    n_gen_reasoning = n_gen;
+    t_gen_reasoning_us = t_gen_us();
+    n_draft_tokens_reasoning = n_draft_tokens;
+    n_draft_accepted_reasoning = n_draft_accepted;
+}
+
+void server_reasoning_tracker::init(const llama_tokens & start_tokens, const std::vector<llama_tokens> & end_tokens, const llama_tokens & prefill) {
+    *this = {};
+    if (start_tokens.empty()) {
+        return;
+    }
+    common_trie start_trie;
+    common_trie end_trie;
+    std::vector<common_trie::symbol> symbols;
+    for (llama_token token : start_tokens) {
+        symbols.push_back(common_trie::symbol::token(token));
+    }
+    start_trie.insert(symbols);
+    for (const auto & seq : end_tokens) {
+        if (seq.empty()) {
+            continue;
+        }
+        symbols.clear();
+        for (llama_token token : seq) {
+            symbols.push_back(common_trie::symbol::token(token));
+        }
+        end_trie.insert(symbols);
+    }
+    if (end_trie.nodes.size() == 1) {
+        return;
+    }
+    start = common_aho_corasick(std::move(start_trie));
+    end = common_aho_corasick(std::move(end_trie));
+    done = false;
+    for (llama_token token : prefill) {
+        accept(token);
+    }
+}
+
+bool server_reasoning_tracker::accept(llama_token token) {
+    if (done) {
+        return false;
+    }
+    if (!active) {
+        start_state = start.next(start_state, common_trie::symbol::token(token));
+        active = start.is_terminal(start_state);
+        return active;
+    }
+    end_state = end.next(end_state, common_trie::symbol::token(token));
+    done = end.is_terminal(end_state);
+    return true;
 }
 
 //
