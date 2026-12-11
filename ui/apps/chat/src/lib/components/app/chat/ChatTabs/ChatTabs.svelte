@@ -157,7 +157,9 @@
 <nav
 	aria-label="Open conversations"
 	class={[
-		'group sticky hidden md:block chat-top-fade transition-[padding] duration-200 ease-in-out',
+		// as wide as its tabs, so the fade behind them covers no more than they do; the max width
+		// below still caps it, and the tabs scroll past that
+		'group sticky hidden md:block w-fit chat-top-fade transition-[padding] duration-200 ease-in-out',
 		// with the title bar given to the page, in it, centered on the window buttons as tabs in a
 		// browser's title bar: over the drag region (z-20), which keeps the strip's bare
 		// background, and under the sidebar (z-26) and its toggle (z-30); and
