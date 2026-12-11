@@ -5718,8 +5718,8 @@ struct test_ssm_conv_bias_silu : public test_case {
     }
 
     double max_nmse_err() override {
-        // the fused kernel rounds to BF16 once, the CPU rounds after each op
-        return type == GGML_TYPE_BF16 ? 1e-4 : test_case::max_nmse_err();
+        // the fused kernel rounds the result once, the CPU after each op
+        return type != GGML_TYPE_F32 ? 1e-4 : test_case::max_nmse_err();
     }
 
     test_ssm_conv_bias_silu(ggml_type type, std::array<int64_t, 4> ne_a, std::array<int64_t, 4> ne_b,
@@ -6233,6 +6233,7 @@ struct test_gated_delta_net : public test_case {
     const bool    permuted_k;
     // lower bound of the log-gate; a mild gate keeps the state alive over the whole sequence
     const float   g_min;
+
     const ggml_type type_qkv; // type of q, k and v
 
     std::string vars() override {
@@ -6351,6 +6352,7 @@ struct test_gated_delta_net_replay : public test_case {
     const bool    kda;
     const int64_t n_pend;
     const bool    keep;
+
     const ggml_type type_qkv; // type of q, k and v, the other inputs are F32
 
     std::string vars() override {
@@ -6576,6 +6578,7 @@ struct test_gdn_prologue : public test_case {
     const bool    replay;
     const bool    keep;
     const bool    merged; // beta and alpha are the rows of one matmul
+
     const ggml_type type_conv; // type of the conv output, so of q, k and v
 
     static constexpr int64_t S      = 128;

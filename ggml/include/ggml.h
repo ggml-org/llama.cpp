@@ -2348,7 +2348,7 @@ extern "C" {
             struct ggml_tensor  * d,
             bool                  masked);
 
-    // the result is BF16 for a BF16 sx, else F32
+    // sx is F32, F16 or BF16, the result has the type of sx (F32 for an F16 sx)
     GGML_API struct ggml_tensor * ggml_ssm_conv(
             struct ggml_context * ctx,
             struct ggml_tensor  * sx,
