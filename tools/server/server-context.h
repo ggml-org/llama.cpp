@@ -141,6 +141,7 @@ struct server_routes {
     server_http_context::handler_t post_tts;
     server_http_context::handler_t post_speech_oai;
     server_http_context::handler_t post_systemone;
+    server_http_context::handler_t post_extraction;
     server_http_context::handler_t get_lora_adapters;
     server_http_context::handler_t post_lora_adapters;
 

@@ -1512,7 +1512,7 @@ bool llama_batch_ext::set_span(int32_t idx, int32_t span) {
 }
 
 bool llama_batch_ext::set_span_type(int32_t span, int32_t type) {
-    if (span <= 0 || type < LLAMA_POOL_SPAN_TYPE_DEFAULT || type > LLAMA_POOL_SPAN_TYPE_DECISION_OPTION) {
+    if (span <= 0 || type < LLAMA_POOL_SPAN_TYPE_DEFAULT || type > LLAMA_POOL_SPAN_TYPE_EXTRACT_DATE_ITEM) {
         return false;
     }
     span_types[span] = type;
