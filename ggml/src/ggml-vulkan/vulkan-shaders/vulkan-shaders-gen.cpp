@@ -867,12 +867,19 @@ void process_shaders() {
 
         shader = (tname == "f32" || tname == "f16" || tname == "bf16" || tname == "f8_e4m3") ? "get_rows.comp" : "get_rows_quant.comp";
 
-        if (tname == "f16") {
-            string_to_spv("get_rows_" + tname, shader, merge_maps(base_dict, {{"TEMP_TYPE", "FLOAT_TYPE"}, {data_a_key, "1"}, {"B_TYPE", "int"}, {"D_TYPE", "float16_t"}, {"OPTIMIZATION_ERROR_WORKAROUND", "1"}}));
-        } else {
-            string_to_spv("get_rows_" + tname, shader, merge_maps(base_dict, {{"TEMP_TYPE", "FLOAT_TYPE"}, {data_a_key, "1"}, {"B_TYPE", "int"}, {"D_TYPE", "float16_t"}}));
+        // f32 and f16 rows can also be copied four values at a time
+        std::map<std::string, std::string> vec4_f16_dst, vec4_f32_dst;
+        if (tname == "f32" || tname == "f16") {
+            const std::string a_vec4 = tname == "f32" ? "vec4" : "f16vec4";
+            vec4_f16_dst = {{"A_TYPE_VEC4", a_vec4}, {"D_TYPE_VEC4", "f16vec4"}};
+            vec4_f32_dst = {{"A_TYPE_VEC4", a_vec4}, {"D_TYPE_VEC4", "vec4"}};
         }
-        string_to_spv("get_rows_" + tname + "_f32", shader, merge_maps(base_dict, {{"TEMP_TYPE", "FLOAT_TYPE"}, {data_a_key, "1"}, {"B_TYPE", "int"}, {"D_TYPE", "float"}}));
+        if (tname == "f16") {
+            string_to_spv("get_rows_" + tname, shader, merge_maps(merge_maps(base_dict, {{"TEMP_TYPE", "FLOAT_TYPE"}, {data_a_key, "1"}, {"B_TYPE", "int"}, {"D_TYPE", "float16_t"}, {"OPTIMIZATION_ERROR_WORKAROUND", "1"}}), vec4_f16_dst));
+        } else {
+            string_to_spv("get_rows_" + tname, shader, merge_maps(merge_maps(base_dict, {{"TEMP_TYPE", "FLOAT_TYPE"}, {data_a_key, "1"}, {"B_TYPE", "int"}, {"D_TYPE", "float16_t"}}), vec4_f16_dst));
+        }
+        string_to_spv("get_rows_" + tname + "_f32", shader, merge_maps(merge_maps(base_dict, {{"TEMP_TYPE", "FLOAT_TYPE"}, {data_a_key, "1"}, {"B_TYPE", "int"}, {"D_TYPE", "float"}}), vec4_f32_dst));
     }
 
     string_to_spv("get_rows_i32", "get_rows.comp", {{"TEMP_TYPE", "uint"}, {"A_TYPE", "uint"}, {"B_TYPE", "int"}, {"D_TYPE", "uint"}});

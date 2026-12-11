@@ -13245,6 +13245,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             }
         }
     }
+    // i32 rows longer than one 512-wide workgroup
+    for (int n : {600, 1500}) {
+        test_cases.emplace_back(new test_get_rows(GGML_TYPE_I32, n, 5, 4, 1, 1, false, false));
+        test_cases.emplace_back(new test_get_rows(GGML_TYPE_I32, n, 5, 4, 2, 1, true, true, 3));
+    }
+    // quantized rows shorter than one workgroup
+    test_cases.emplace_back(new test_get_rows(GGML_TYPE_Q8_0, 96, 70, 50, 1, 1, true));
+    test_cases.emplace_back(new test_get_rows(GGML_TYPE_Q4_K, 512, 70, 50, 2, 1, false));
+    test_cases.emplace_back(new test_get_rows(GGML_TYPE_IQ2_XXS, 256, 70, 50, 1, 1, false));
     test_cases.emplace_back(new test_get_rows(GGML_TYPE_F32, 256, 8, 2, 1, 1, false, true, 3));
     test_cases.emplace_back(new test_get_rows(GGML_TYPE_F16, 256, 8, 2, 1, 1, false, true, 3));
     for (int n : { 31, 33, 64, 128, 256 }) {
@@ -16891,6 +16900,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     }
     for (int r : {1, 2048}) {
         test_cases.emplace_back(new test_get_rows(GGML_TYPE_F16, 2560, 65536, r, 1, 1, false));
+    }
+    // short rows: the qwen4exp QSA pooled-key gather reads 128 of every 256 idx cache columns
+    for (int r : {512, 8256}) {
+        test_cases.emplace_back(new test_get_rows(GGML_TYPE_F16, 128, 33024, r, 1, 1, false, true, 128));
     }
 
     // LoRA at prefill: B is [rank, n_out], so K = rank
