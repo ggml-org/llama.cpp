@@ -935,6 +935,7 @@ struct llama_moe_cache::impl {
         ggml_backend_buffer_type_t buft;
         size_t host_bytes = 0; // host experts of the layers it caches
         double split = 0.0;    // share of the budget
+        size_t alloc_limit = SIZE_MAX; // largest single allocation, see probe_alloc_limit
 
         // banks and their views
         ggml_context_ptr ctx;
@@ -1040,12 +1041,22 @@ struct llama_moe_cache::impl {
     // views used by copy_experts
     ggml_context_ptr ctx_views;
 
-    // largest single allocation per device, SIZE_MAX until probed
-    std::vector<size_t> alloc_limit;
-
     // the largest single allocation of the device that is less than limit_size
     // (Vulkan reports 1 GiB, drivers allow 2 or 4 GiB): This tries to find out the real supported allocation size
+    // only Vulkan devices are probed, the other devices use the max size reported by the buffer type
+    // the result is cached for the process per buffer type (the buffer types of the backends live as long as the process),
+    // so every device is probed only once, also by later MoE caches
+    // TODO: replace probe_alloc_limit with ggml_backend_buft_get_max_alloc_size needs ggml interface change
+    //  see pullrequest https://github.com/ggml-org/llama.cpp/pull/31139
     static size_t probe_alloc_limit(ggml_backend_buffer_type_t buft, size_t limit_size) {
+        static std::mutex mutex;
+        static std::unordered_map<ggml_backend_buffer_type_t, size_t> alloc_limit;
+
+        std::lock_guard<std::mutex> lock(mutex);
+        if (const auto it = alloc_limit.find(buft); it != alloc_limit.end()) {
+            return it->second;
+        }
+
         auto probe = [&](size_t size) {
             ggml_backend_buffer_t buf = ggml_backend_buft_alloc_buffer(buft, size);
             if (buf == nullptr) {
@@ -1056,10 +1067,19 @@ struct llama_moe_cache::impl {
         };
 
         const size_t max_size  = ggml_backend_buft_get_max_size(buft);
+
+        ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
+        ggml_backend_reg_t reg = dev != nullptr ? ggml_backend_dev_backend_reg(dev) : nullptr;
+        if (reg == nullptr || ggml_backend_reg_name(reg) != std::string("Vulkan")) {
+            alloc_limit[buft] = max_size;
+            return max_size;
+        }
+
         const size_t alignment = ggml_backend_buft_get_alignment(buft);
         // the sizes just under the GiB boundaries from 4 GiB down to max_size are tried until an allocation succeeds
         // (e.g. with max_size = 1 GiB: 4, 3 and 2 GiB), sizes not below limit_size are skipped
         const uint64_t gib = (uint64_t) 1 << 30;
+        size_t res = max_size;
         for (uint64_t n_gib = 4; n_gib >= 1; --n_gib) {
             const uint64_t size = n_gib*gib - alignment;
             if (size > SIZE_MAX || size >= limit_size) {
@@ -1069,37 +1089,30 @@ struct llama_moe_cache::impl {
                 break;
             }
             if (probe((size_t) size)) {
-                return (size_t) size;
+                res = (size_t) size;
+                break;
             }
         }
-        return max_size;
+        alloc_limit[buft] = res;
+        LLAMA_LOG_INFO("%s: %s: max probe allocation size %.2f MiB\n", __func__,
+            ggml_backend_dev_name(dev), res/1024.0/1024.0);
+        return res;
     }
 
     // splits the groups whose biggest bank does not fit in one allocation of the device into groups of
     // contiguous layers with slots proportional to the layers of each group, each with its own LRU
     // the zero and sentinel slots of the extra groups are taken from the cached slots, so the budget is kept
-    // cache_size is the MoE cache size in bytes, the probe does not try allocations beyond it
-    // with no_alloc the probe is skipped (no device memory is allocated), the max size reported by the buffer type is used
-    // alloc_limit caches the largest single allocation per device, SIZE_MAX until probed
-    static void split_groups(std::vector<group> & groups, const std::vector<device> & devices, std::vector<size_t> & alloc_limit, int32_t n_expert_used, int32_t n_zero, bool no_alloc, size_t cache_size) {
-        alloc_limit.resize(devices.size(), SIZE_MAX);
+    // the max allocation of each device is its alloc_limit, set by the constructor
+    static void split_groups(std::vector<group> & groups, const std::vector<device> & devices, int32_t n_expert_used, int32_t n_zero) {
         for (size_t ig = 0; ig < groups.size(); ++ig) {
             group & g = groups[ig];
             if (g.n_slots == 0) {
                 continue;
             }
-            size_t max_bank_bytes = ggml_backend_buft_get_max_size(devices[g.id].buft);
+            const size_t max_bank_bytes = devices[g.id].alloc_limit;
             if (max_bank_bytes == SIZE_MAX) {
                 continue;
             }
-            if (alloc_limit[g.id] == SIZE_MAX) {
-                // TODO: replace probe_alloc_limit with ggml_backend_buft_get_max_alloc_size needs ggml interface change
-                //  see pullrequest https://github.com/ggml-org/llama.cpp/pull/31139
-                alloc_limit[g.id] = no_alloc ? max_bank_bytes : probe_alloc_limit(devices[g.id].buft, cache_size);
-                LLAMA_LOG_INFO("%s: %s: max probe allocation size %.2f MiB\n", __func__,
-                ggml_type_name(g.ref.back()->type), alloc_limit[g.id]/1024.0/1024.0);
-            }
-            max_bank_bytes = alloc_limit[g.id];
             const char * dev_name = ggml_backend_dev_name(ggml_backend_buft_get_device(devices[g.id].buft));
             // slots that fit in one allocation, including the zero and sentinel slots
             const size_t alignment = ggml_backend_buft_get_alignment(devices[g.id].buft);
@@ -1194,6 +1207,12 @@ struct llama_moe_cache::impl {
         }
         if (model.hparams.n_expert == 0 || n_expert_used == 0) {
             throw std::runtime_error("MoE cache requires a MoE model");
+        }
+
+        // the probe allocates on the device: do it before anything else is allocated and before the free memory is queried
+        // the probe does not try allocations beyond the MoE cache size
+        for (device & d : devices) {
+            d.alloc_limit = probe_alloc_limit(d.buft, size);
         }
 
         // only cache layers that keep all of their experts in host memory, on the device the layer is assigned to
@@ -1315,7 +1334,7 @@ struct llama_moe_cache::impl {
         }
 
         // banks bigger than a single allocation of the device can not be allocated (4 GiB on RADV)
-        split_groups(groups, devices, alloc_limit, n_expert_used, n_zero, no_alloc, size);
+        split_groups(groups, devices, n_expert_used, n_zero);
 
         // the trace records the groups after the split
         if (const char * path = getenv("LLAMA_MOE_CACHE_TRACE"); path != nullptr && *path != '\0') {
