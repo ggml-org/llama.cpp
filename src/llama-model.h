@@ -1077,6 +1077,9 @@ struct llama_model {
     // graph size budget: max graph nodes per model tensor
     virtual uint32_t graph_nodes_per_tensor() const { return 8; }
 
+    // the layer whose weights cache slot il uses; the slot is placed on that layer's device
+    virtual int layer_dev_src(int il) const { return il; }
+
     // apply Hadamard transform to the lightning indexer keys
     virtual bool lid_k_hdmd() const { return false; }
 
