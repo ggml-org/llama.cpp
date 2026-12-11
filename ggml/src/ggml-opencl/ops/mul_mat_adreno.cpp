@@ -1638,6 +1638,7 @@ void ggml_cl_load_kernels_mul_mat_adreno(ggml_backend_opencl_context * backend_c
 
         CL_CHECK((backend_ctx->mul_mat.kernel_gemv_noshuffle_q4_0_f32 = clCreateKernel(prog, "kernel_gemv_noshuffle_q4_0_f32", &err), err));
         CL_CHECK((backend_ctx->mul_mat.kernel_gemv_noshuffle_q4_0_f32_mc3 = clCreateKernel(prog, "kernel_gemv_noshuffle_q4_0_f32_mc3", &err), err));
+        CL_CHECK((backend_ctx->mul_mat.kernel_gemv_noshuffle_q4_0_f32_splitk = clCreateKernel(prog, "kernel_gemv_noshuffle_q4_0_f32_splitk", &err), err));
         CL_CHECK(clReleaseProgram(prog));
         GGML_LOG_CONT(".");
     }
@@ -5063,6 +5064,47 @@ void ggml_cl_mul_mat_q4_0_f32_adreno(ggml_backend_t backend, const ggml_tensor *
         img_desc.image_width = K * N / 4;
         img_desc.buffer = b_sub_buf;
         CL_CHECK((b_img = clCreateImage(context, CL_MEM_READ_ONLY, &img_fmt, &img_desc, NULL, &err), err));
+
+        // A single-token GEMV over a narrow weight launches only CEIL_DIV(M/2, 64) workgroups.
+        // Split K across ~24 workgroups and sum the slices with the split-K reduce.
+        // Default on the X2-90 for M <= 4096; GGML_OPENCL_Q40_GEMV_SPLITK=0/1 forces it.
+        static const char * q40_sk_env = getenv("GGML_OPENCL_Q40_GEMV_SPLITK");
+        const bool q40_sk_on = q40_sk_env ? atoi(q40_sk_env) != 0
+                                          : backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E;
+        const int  q40_base_wg = (int)CEIL_DIV(ne01/2, 64);
+        const int  q40_ksplit  = std::min(8, CEIL_DIV(24, q40_base_wg));
+        if (q40_sk_on && !use_q40_mc3 && ne1 == 1 && ne01 <= 4096 && ne01 % 2 == 0 && q40_ksplit >= 2 &&
+            backend_ctx->mul_mat.kernel_gemv_noshuffle_q4_0_f32_splitk &&
+            backend_ctx->mul_mat.kernel_gemv_splitk_reduce_f32) {
+            backend_ctx->prealloc_splitk_partial.allocate(backend_ctx->context, (size_t)q40_ksplit * ne01 * sizeof(float));
+            cl_mem partial = backend_ctx->prealloc_splitk_partial.buffer;
+
+            cl_kernel ks = backend_ctx->mul_mat.kernel_gemv_noshuffle_q4_0_f32_splitk;
+            CL_CHECK(clSetKernelArg(ks, 0, sizeof(cl_mem), &q_img));
+            CL_CHECK(clSetKernelArg(ks, 1, sizeof(cl_mem), &extra0_q4_0->d));
+            CL_CHECK(clSetKernelArg(ks, 2, sizeof(cl_mem), &b_img));
+            CL_CHECK(clSetKernelArg(ks, 3, sizeof(cl_mem), &partial));
+            CL_CHECK(clSetKernelArg(ks, 4, sizeof(int),    &ne00));
+            CL_CHECK(clSetKernelArg(ks, 5, sizeof(int),    &ne01));
+            size_t lsk[3] = {64, 4, 1};
+            size_t gsk[3] = {(size_t)q40_base_wg * 64, (size_t)(4 * q40_ksplit), 1};
+            backend_ctx->enqueue_ndrange_kernel(ks, 3, gsk, lsk, dst);
+
+            cl_kernel kr = backend_ctx->mul_mat.kernel_gemv_splitk_reduce_f32;
+            CL_CHECK(clSetKernelArg(kr, 0, sizeof(cl_mem),   &partial));
+            CL_CHECK(clSetKernelArg(kr, 1, sizeof(cl_mem),   &extrad->data_device));
+            CL_CHECK(clSetKernelArg(kr, 2, sizeof(cl_ulong), &offsetd));
+            CL_CHECK(clSetKernelArg(kr, 3, sizeof(int),      &ne01));
+            CL_CHECK(clSetKernelArg(kr, 4, sizeof(int),      &q40_ksplit));
+            size_t lr[1] = {64};
+            size_t gr[1] = {(size_t)CEIL_DIV(ne01, 64) * 64};
+            backend_ctx->enqueue_ndrange_kernel(kr, 1, gr, lr, dst);
+
+            CL_CHECK(clReleaseMemObject(q_img));
+            CL_CHECK(clReleaseMemObject(b_sub_buf));
+            CL_CHECK(clReleaseMemObject(b_img));
+            return;
+        }
 
         if (use_q40_mc3) {
             kernel = backend_ctx->mul_mat.kernel_gemv_noshuffle_q4_0_f32_mc3;
