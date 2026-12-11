@@ -144,8 +144,7 @@ private:
         return ov::op::v0::Constant::create(ov::element::i64, ov::Shape{values.size()}, values);
     }
 
-    // The expert axis is the outermost axis whose length is not 1; -1 if its length is not E. An inner axis can also
-    // have length E (the group axis of group-128 weights of 128 experts).
+    // The expert axis is the outermost axis whose length is not 1; -1 if its length is not E. An inner axis can also have length E (the group axis of group-128 weights of 128 experts).
     int64_t expert_axis(const ov::Shape & shape) const {
         for (size_t i = 0; i < shape.size(); ++i) {
             if (shape[i] != 1) {

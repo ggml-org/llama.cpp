@@ -304,8 +304,7 @@ OutputVector translate_cpy(const NodeContext & context) {
 
     auto input = process_view_input_new(context, 0);
 
-    // K shift of a q8_0 / q4_0 KV cache (llama_kv_cache::build_rope_shift): the whole cache is cast to f32, rotated and
-    // copied back. The cache is i8 bytes in the ggml block layout (see GgmlOvDecoder::is_quantized_kvcache).
+    // K shift of a q8_0 / q4_0 KV cache (llama_kv_cache::build_rope_shift): the whole cache is cast to f32, rotated and copied back. The cache is i8 bytes in the ggml block layout (see GgmlOvDecoder::is_quantized_kvcache).
     const auto src_type = (ggml_type) context.get_input_ggml_type(0);
     const auto dst_type = (ggml_type) context.get_output_ggml_type();
     if (ggml_is_quantized(src_type) && context.get_input_type(0) == ov::element::i8) {

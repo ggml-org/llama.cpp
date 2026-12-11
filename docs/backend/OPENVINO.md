@@ -381,10 +381,10 @@ The defaults fit most models. The variables below trade one property for another
 | `GGML_OPENVINO_KV_ONLY_PREFILL` | NPU | Boolean | `1` | KV-only prefill for Gemma 3n, Gemma 4 E2B and Gemma 4 E4B. `0` turns it off. |
 | `GGML_OPENVINO_NPU_TOKEN_EMBD_QUANT` | NPU | Enum | `q8_0_c` | Layout of a `Q6_K` `token_embd.weight` on the NPU: `q8_0_c`, `f16`, `q4_0_128` or `q4_0_c`. |
 | `GGML_OPENVINO_NPU_HOST_GATHER` | NPU | Boolean | `1` | Read the rows of embedding tables of 64 MiB or more on the host, from the GGUF data. `0` turns it off. |
-| `GGML_OPENVINO_NPU_REQUANT_POLICY` | NPU | Enum | auto | Layout of quantized weights on the NPU: `group-128`, `channel-wise` or `int8`. Unset: see the notes. |
-| `GGML_OPENVINO_ROPE_SINCOS` | all | Enum | `auto` | Where RoPE computes cos and sin: `host`, `device`, `device_f32` or `auto`. |
-| `GGML_OPENVINO_GDN_DECOMPOSE` | NPU | Boolean | auto | Translate `GATED_DELTA_NET` (Qwen3.5) into MatMul operations. Unset: on for the Lunar Lake NPU, off elsewhere. |
-| `GGML_OPENVINO_MANUAL_GQA_ATTN` | all | Boolean | auto | Build grouped-query attention from separate MatMul operations. Unset: on for GPU, off for CPU and NPU. |
+| `GGML_OPENVINO_NPU_REQUANT_POLICY` | NPU | Enum | `group-128`, `int8` for `Q8_0` weights | Layout of quantized weights on the NPU: `group-128`, `channel-wise` or `int8`. See the notes. |
+| `GGML_OPENVINO_ROPE_SINCOS` | all | Enum | `host` on NPU, `device` on CPU and GPU | Where RoPE computes cos and sin: `host`, `device` or `device_f32`. |
+| `GGML_OPENVINO_GDN_DECOMPOSE` | NPU | Boolean | `1` on the Lunar Lake NPU, else `0` | Translate `GATED_DELTA_NET` (Qwen3.5) into MatMul operations. |
+| `GGML_OPENVINO_MANUAL_GQA_ATTN` | all | Boolean | `1` on GPU, `0` on CPU and NPU | Build grouped-query attention from separate MatMul operations. |
 | `GGML_OPENVINO_REQUANT_KQUANT` | CPU, GPU | Enum | unset | Select the requantized layout of quantized weights. See the notes. |
 | `GGML_OPENVINO_EXACT_ZERO_POINT` | CPU, GPU | Boolean | `0` | Keep the exact zero point of asymmetric weights, not an integer one. Higher accuracy, lower speed. |
 | `GGML_OPENVINO_ZP_CORRECTION` | GPU | Boolean | `0` | Keep the integer zero point of asymmetric weights and add its rounding error back with a small extra MatMul. Higher accuracy, lower speed, and faster than `GGML_OPENVINO_EXACT_ZERO_POINT`. |
@@ -409,7 +409,6 @@ Notes:
   - `host`: f32 tables on the host. Static graphs (NPU) only, normal and NeoX RoPE only.
   - `device`: on the device.
   - `device_f32`: on the device, with the angle in f32. For long prompts on the GPU.
-  - `auto`: `host` on the NPU, `device` elsewhere.
 - `GGML_OPENVINO_REQUANT_KQUANT` values:
   - `q4_asym64`: `Q6_K` and `Q5_K` to `Q4_1_64` (4-bit, asymmetric, group size 64).
   - `q4_asym64_all`: also `Q4_K`, `Q8_0`, `Q5_1`, `Q5_0` and `Q3_K`.

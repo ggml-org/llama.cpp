@@ -606,8 +606,7 @@ void extract_q5_k_data(const ggml_tensor * tensor,
     });
 }
 
-// The extractors below decode the same values as ggml's dequantize_row_* (ggml-quants.c) but keep the
-// integer part and the per-group scale apart, so the weights stay exact and compressed.
+// The extractors below decode the same values as ggml's dequantize_row_* (ggml-quants.c) but keep the integer part and the per-group scale apart, so the weights stay exact and compressed.
 
 // Q3_K: q = 2 low bits + 1 high bit (hmask) - 4, in [-4, 3], with one scale d * (sc - 32) per 16 weights.
 // Stored as i4 (two's complement nibbles, even element in the low nibble).
@@ -658,8 +657,7 @@ void extract_q3_k_data(const ggml_tensor * tensor, ov::Tensor & weights_arr, ov:
     });
 }
 
-// IQ4_NL: each 4-bit index selects an int8 value from the non-linear kvalues_iq4nl table; one scale d per
-// 32 weights. Stored as i8.
+// IQ4_NL: each 4-bit index selects an int8 value from the non-linear kvalues_iq4nl table; one scale d per 32 weights. Stored as i8.
 void extract_iq4_nl_data(const ggml_tensor * tensor, ov::Tensor & weights_arr, ov::Tensor & scales_arr) {
     GGML_ASSERT(weights_arr.get_element_type() == ov::element::i8);
     const auto * blocks = static_cast<const block_iq4_nl *>(tensor->data);
@@ -704,8 +702,7 @@ void extract_iq4_xs_data(const ggml_tensor * tensor, ov::Tensor & weights_arr, o
     });
 }
 
-// IQ3_XXS: each 8-bit index selects 4 magnitudes from iq3xxs_grid, with 7-bit sign patterns (ksigns_iq2xs) and
-// one 4-bit scale d * (0.5 + ls) * 0.5 per 32 weights. Stored as i8 (|value| <= 62).
+// IQ3_XXS: each 8-bit index selects 4 magnitudes from iq3xxs_grid, with 7-bit sign patterns (ksigns_iq2xs) and one 4-bit scale d * (0.5 + ls) * 0.5 per 32 weights. Stored as i8 (|value| <= 62).
 void extract_iq3_xxs_data(const ggml_tensor * tensor, ov::Tensor & weights_arr, ov::Tensor & scales_arr) {
     GGML_ASSERT(weights_arr.get_element_type() == ov::element::i8);
     const auto * blocks = static_cast<const block_iq3_xxs *>(tensor->data);
@@ -737,8 +734,7 @@ void extract_iq3_xxs_data(const ggml_tensor * tensor, ov::Tensor & weights_arr, 
     });
 }
 
-// IQ3_S: 9-bit indices into iq3s_grid (high bit in qh), explicit sign bits, and one 4-bit scale d * (1 + 2 * s)
-// per 32 weights. Stored as i8 (|value| <= 15).
+// IQ3_S: 9-bit indices into iq3s_grid (high bit in qh), explicit sign bits, and one 4-bit scale d * (1 + 2 * s) per 32 weights. Stored as i8 (|value| <= 15).
 void extract_iq3_s_data(const ggml_tensor * tensor, ov::Tensor & weights_arr, ov::Tensor & scales_arr) {
     GGML_ASSERT(weights_arr.get_element_type() == ov::element::i8);
     const auto * blocks = static_cast<const block_iq3_s *>(tensor->data);
@@ -1357,9 +1353,7 @@ void quantize_q8_1(const float * x,
     }
 }
 
-// Rounds the exact bias (dequant w * s + bias) to the integer zero point zp = -bias / s. Returns the rounding error
-// bias + zp * s of each group as an i8 [rows, groups] weight with one scale per row, which MUL_MAT adds back (see
-// translate_mulmat).
+// Rounds the exact bias (dequant w * s + bias) to the integer zero point zp = -bias / s. Returns the rounding error bias + zp * s of each group as an i8 [rows, groups] weight with one scale per row, which MUL_MAT adds back (see translate_mulmat).
 static std::shared_ptr<ov::Node> round_zero_points(ov::Tensor bias, ov::Tensor scales, ov::Tensor & zp, bool is_u4) {
     const ov::Shape shape = scales.get_shape();
     std::vector<float> e(scales.get_size());

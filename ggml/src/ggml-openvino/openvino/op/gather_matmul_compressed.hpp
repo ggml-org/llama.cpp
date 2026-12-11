@@ -3,8 +3,7 @@
 //
 // Local mirror of OpenVINO's internal GatherMatmulCompressed op.
 //
-// The op implementation is provided by OpenVINO's transformations library. Keep this
-// declaration in sync with openvino/src/common/transformations/include/ov_ops/gather_matmul_compressed.hpp.
+// The op implementation is provided by OpenVINO's transformations library. Keep this declaration in sync with openvino/src/common/transformations/include/ov_ops/gather_matmul_compressed.hpp.
 
 #pragma once
 

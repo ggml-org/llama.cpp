@@ -28,8 +28,7 @@ OutputVector translate_upscale(const NodeContext & context) {
 
     const bool dynamic = context.has_input("vision_size_" + context.get_name());
     if (!dynamic && input_shape == output_shape) {
-        // Same size: return the input unchanged and do not rename it. The input can be a model Parameter, whose name
-        // binds it to its ggml tensor.
+        // Same size: return the input unchanged and do not rename it. The input can be a model Parameter, whose name binds it to its ggml tensor.
         return {input};
     }
 

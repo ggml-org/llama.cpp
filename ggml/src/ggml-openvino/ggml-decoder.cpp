@@ -1452,17 +1452,10 @@ std::pair<ModelParams, ComputeParams> GgmlOvDecoder::compute_llm_params(ggml_cgr
             }
         }
 
-        // equal extents: tell the two masks apart by the layers that read them, the larger group gets the swa role
-        // (gemma-4: 4 of 5 layers). Groups of equal size (gpt-oss alternates the two) can not be told apart, so the
-        // group of the first layer takes the role. Leaving them unclassified would give both masks one parameter.
-        // Two masks do not imply swa (deepseek sparse attention builds two full masks), but the role does not need
-        // them to: it gives each group its own mask, KV write indices and attention size, which is right either way.
-        // The only use of the window itself, the stateful mask rebuild, reads it back from the mask, and on a full
-        // mask that gives back the causal mask. Decide from the first graph, before the window shows in the mask, so
-        // the graph does not change, and is not recompiled, when it does.
-        // TODO: "larger group is swa" is a model-level guess. Revisit when llama.cpp tells the backend which layers
-        // use a sliding window. Stateless graphs only need the two groups kept apart (separate mask, KV write index
-        // and attention size inputs), not the swa role itself, so the guess could be limited to stateful execution.
+        // equal extents: tell the two masks apart by the layers that read them, the larger group gets the swa role (gemma-4: 4 of 5 layers). Groups of equal size (gpt-oss alternates the two) can not be told apart, so the group of the first layer takes the role. Leaving them unclassified would give both masks one parameter.
+        // Two masks do not imply swa (deepseek sparse attention builds two full masks), but the role does not need them to: it gives each group its own mask, KV write indices and attention size, which is right either way.
+        // The only use of the window itself, the stateful mask rebuild, reads it back from the mask, and on a full mask that gives back the causal mask. Decide from the first graph, before the window shows in the mask, so the graph does not change, and is not recompiled, when it does.
+        // TODO: "larger group is swa" is a model-level guess. Revisit when llama.cpp tells the backend which layers use a sliding window. Stateless graphs only need the two groups kept apart (separate mask, KV write index and attention size inputs), not the swa role itself, so the guess could be limited to stateful execution.
         if (model_params.swa_layers.empty()) {
             std::map<const ggml_tensor *, std::vector<int>> mask_layers;
             for (const auto & [layer, mask] : layer_mask) {
@@ -1945,11 +1938,8 @@ ov::PartialShape GgmlOvDecoder::get_graph_input_shape(const ggml_tensor * op,
     else {
         input_shape = ov::PartialShape{get_shape(input)};
     }
-    // A static graph (NPU) keeps the fixed token count set above; only a split static graph, whose parts are
-    // fed by other backends, marks the dimension dynamic. Without this the token dimension of inp_tokens becomes
-    // dynamic in the NPU graph (and, for example, the GATED_DELTA_NET pad masking fails).
-    // the 4-D KV layout already has its ctx axis (1) dynamic; 3 - dynamic_dim_index would hit the head axis. A quantized
-    // KV cache read by the CPY of a K shift has no dynamic dim recorded; its row bytes stay static.
+    // A static graph (NPU) keeps the fixed token count set above; only a split static graph, whose parts are fed by other backends, marks the dimension dynamic. Without this the token dimension of inp_tokens becomes dynamic in the NPU graph (and, for example, the GATED_DELTA_NET pad masking fails).
+    // the 4-D KV layout already has its ctx axis (1) dynamic; 3 - dynamic_dim_index would hit the head axis. A quantized KV cache read by the CPY of a K shift has no dynamic dim recorded; its row bytes stay static.
     if (dynamic_dim_index != -1 && (!m_is_static || m_model_is_splitted) && !kv_layout_4d &&
         !is_quantized_kvcache(input)) {
         input_shape[3 - dynamic_dim_index] = -1;
@@ -3497,10 +3487,7 @@ void GgmlOvDecoder::compute_node_dynamic_dims() {
                     }
                 }
                 if (!same_size) {
-                    // The dynamic dim is merged with static dims, e.g. llama_mul_mat_hadamard reshapes
-                    // [head_size, n_heads, T] to [n_rot, head_size * n_heads * T / n_rot] and back; the stride match
-                    // above then finds a static dim. When the dynamic dim is the outermost non-1 dim of the source,
-                    // it stays in the outermost non-1 dim of the result.
+                    // The dynamic dim is merged with static dims, e.g. llama_mul_mat_hadamard reshapes [head_size, n_heads, T] to [n_rot, head_size * n_heads * T / n_rot] and back; the stride match above then finds a static dim. When the dynamic dim is the outermost non-1 dim of the source, it stays in the outermost non-1 dim of the result.
                     auto outermost = [](const ggml_tensor * t) {
                         int d = 0;
                         for (int i = 0; i < GGML_MAX_DIMS; i++) {

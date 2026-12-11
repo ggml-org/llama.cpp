@@ -36,8 +36,7 @@ OutputVector translate_mulmat(const NodeContext & context) {
     ov::Output<ov::Node> B = process_view_input_new(context, 0);
     ov::Output<ov::Node> A = process_view_input_new(context, 1);
     const auto & B_info = B.get_node()->get_rt_info();
-    // Only the weight node itself carries the zero-point correction (see extract_quantized_weights). A Slice or
-    // Reshape of the weight (a VIEW) has none and keeps the integer zero point.
+    // Only the weight node itself carries the zero-point correction (see extract_quantized_weights). A Slice or Reshape of the weight (a VIEW) has none and keeps the integer zero point.
     const auto zp_correction_it = B_info.find(GGML_OV_ZP_CORRECTION);
     const auto zp_correction = zp_correction_it != B_info.end() ?
                                    zp_correction_it->second.as<std::shared_ptr<ov::Node>>() :
@@ -144,8 +143,7 @@ OutputVector translate_mulmat(const NodeContext & context) {
     ov::Output<Node> res = make_matmul(A, B);
 
     if (zp_correction && transpose_b && A.get_partial_shape().rank().is_static()) {
-        // The weight has a rounded integer zero point: add back the rounding error of each group times the sum of
-        // A over the group, (A grouped and summed) x correction^T (see extract_quantized_weights).
+        // The weight has a rounded integer zero point: add back the rounding error of each group times the sum of A over the group, (A grouped and summed) x correction^T (see extract_quantized_weights).
         const auto groups = static_cast<int64_t>(zp_correction->get_output_shape(0).back());
         std::vector<int64_t> grouped(A.get_partial_shape().rank().get_length() - 1, 0);
         const int64_t axis = static_cast<int64_t>(grouped.size()) + 1;

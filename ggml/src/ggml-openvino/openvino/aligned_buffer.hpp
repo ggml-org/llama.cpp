@@ -1,17 +1,12 @@
 // Copyright (C) 2018-2026 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 //
-// Local mirror of OpenVINO's ov::AlignedBuffer, ov::IBufferDescriptor and ov::create_base_descriptor, for the early
-// weight release of GGML_OPENVINO_RELEASE_WEIGHTS.
+// Local mirror of OpenVINO's ov::AlignedBuffer, ov::IBufferDescriptor and ov::create_base_descriptor, for the early weight release of GGML_OPENVINO_RELEASE_WEIGHTS.
 //
-// The bodies are provided by the linked libopenvino.so; only the declarations are needed here, which avoids building
-// with OpenVINO's developer headers (same approach as the internal ops in op/). The backend derives from
-// ov::AlignedBuffer, so the data members and the order of the virtual functions must stay in sync with
+// The bodies are provided by the linked libopenvino.so; only the declarations are needed here, which avoids building with OpenVINO's developer headers (same approach as the internal ops in op/). The backend derives from ov::AlignedBuffer, so the data members and the order of the virtual functions must stay in sync with
 //   openvino/src/core/dev_api/openvino/runtime/aligned_buffer.hpp
 //   openvino/src/core/dev_api/openvino/runtime/shared_buffer.hpp
-// The declarations match OpenVINO 2026.5.0 and 2026.5.1. With other versions GGML_OPENVINO_HAS_EVICT_HINT stays undefined,
-// nothing is declared, and the weights are released after compilation. In 2027.0, ov::AlignedBuffer derives from
-// ov::util::IMutableBuffer (openvinotoolkit/openvino#40120): mirror that layout when the backend moves to 2027.0.
+// The declarations match OpenVINO 2026.5.0 and 2026.5.1. With other versions GGML_OPENVINO_HAS_EVICT_HINT stays undefined, nothing is declared, and the weights are released after compilation. In 2027.0, ov::AlignedBuffer derives from ov::util::IMutableBuffer (openvinotoolkit/openvino#40120): mirror that layout when the backend moves to 2027.0.
 
 #pragma once
 

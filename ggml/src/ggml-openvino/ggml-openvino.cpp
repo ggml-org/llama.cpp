@@ -413,8 +413,7 @@ struct ggml_backend_openvino_buffer_context {
     }
 
     bool try_allocate_npu_l0_host_buffer(const bool lazy_host_alloc) {
-        // Prefer importable Level Zero host memory on NPU: the plugin imports it without an
-        // extra host-to-device copy each infer.
+        // Prefer importable Level Zero host memory on NPU: the plugin imports it without an extra host-to-device copy each infer.
         if (lazy_host_alloc || !ggml_openvino_is_npu() || !ggml_openvino_npu_l0_host_tensors_enabled() ||
             ggml_openvino_model_cache_only()) {
             return false;
@@ -435,8 +434,7 @@ struct ggml_backend_openvino_buffer_context {
         }
     }
 
-    // GGML_OPENVINO_COMPILE_MEM_SPILL: back the buffer with a spill file. Returns false when the file cannot be
-    // made; the caller then uses anonymous memory.
+    // GGML_OPENVINO_COMPILE_MEM_SPILL: back the buffer with a spill file. Returns false when the file cannot be made; the caller then uses anonymous memory.
     bool try_allocate_spill_buffer(const double spill) {
 #ifdef _WIN32
         char temp_dir[MAX_PATH + 1] = "";  // GetTempPathA does not throw, unlike std::filesystem
@@ -460,9 +458,7 @@ struct ggml_backend_openvino_buffer_context {
     }
 
     bool allocate_anonymous_buffer() {
-        // Anonymous OS memory reads as zero without being touched, so a buffer becomes resident only as it
-        // is written: a weight buffer tensor by tensor while the model loads, the host-untouched prefill
-        // compute buffer never.
+        // Anonymous OS memory reads as zero without being touched, so a buffer becomes resident only as it is written: a weight buffer tensor by tensor while the model loads, the host-untouched prefill compute buffer never.
 #ifdef _WIN32
         data = VirtualAlloc(nullptr, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
         if (data == nullptr) {
@@ -483,19 +479,10 @@ struct ggml_backend_openvino_buffer_context {
     }
 
     bool allocate_host_buffer(const std::string & device_name, const bool lazy) {
-        // In strict warm-mmap mode the model weights are supplied via buffer_from_host_ptr,
-        // so every alloc_buffer here is graph scratch / KV. The large prefill compute buffer
-        // is never touched on the host by the on-device fused OV model, yet an L0 host tensor
-        // commits/zeroes it eagerly (fully resident). For such large buffers, reserve
-        // demand-zero pages instead (no L0, no memset) so they stay non-resident. KV and small
-        // I/O buffers keep the L0 host tensor for zero-copy import (decode throughput).
+        // In strict warm-mmap mode the model weights are supplied via buffer_from_host_ptr, so every alloc_buffer here is graph scratch / KV. The large prefill compute buffer is never touched on the host by the on-device fused OV model, yet an L0 host tensor commits/zeroes it eagerly (fully resident). For such large buffers, reserve demand-zero pages instead (no L0, no memset) so they stay non-resident. KV and small I/O buffers keep the L0 host tensor for zero-copy import (decode throughput).
         const bool strict_mmap = device_name == OPENVINO_NPU_DEVICE_NAME && ggml_openvino_self_contained_mmap_enabled();
         const double spill = ggml_openvino_spill_fraction();
-        // Buffers of at least this size skip L0 host memory, in two cases: in strict mmap mode they go lazy
-        // (spill file when the spill is on, else demand-zero pages); on Windows NPU with the spill on they take
-        // the spill file. The buffer usage is not known at allocation, so this is any buffer of that size: the
-        // weights, and also a large KV cache or compute buffer. 2 GiB keeps a large-context KV cache (~1 GiB at
-        // ctx 8K) on L0 while the bigger prefill compute buffer still goes lazy.
+        // Buffers of at least this size skip L0 host memory, in two cases: in strict mmap mode they go lazy (spill file when the spill is on, else demand-zero pages); on Windows NPU with the spill on they take the spill file. The buffer usage is not known at allocation, so this is any buffer of that size: the weights, and also a large KV cache or compute buffer. 2 GiB keeps a large-context KV cache (~1 GiB at ctx 8K) on L0 while the bigger prefill compute buffer still goes lazy.
         const size_t lazy_host_threshold = ggml_openvino_lazy_host_threshold_bytes();
         bool spill_big = false;
 #ifdef _WIN32
@@ -842,8 +829,7 @@ void ggml_openvino_release_weight_buffers() {
             continue;
         }
 #    endif
-        // Align down/up to page boundaries so only whole pages
-        // fully owned by this buffer are dropped.
+        // Align down/up to page boundaries so only whole pages fully owned by this buffer are dropped.
         const uintptr_t ustart = reinterpret_cast<uintptr_t>(b.data);
         const size_t offset_to_page = (page - (ustart & (page - 1))) & (page - 1);
         if (b.size > offset_to_page) {
@@ -851,8 +837,7 @@ void ggml_openvino_release_weight_buffers() {
             if (aligned_len > 0) {
                 char * astart = static_cast<char *>(b.data) + offset_to_page;
 #    ifdef _WIN32
-                // Decommit, not DiscardVirtualMemory: the pages leave the commit charge as well as the working
-                // set. Until the restore commits them again, touching them faults instead of reading zeros.
+                // Decommit, not DiscardVirtualMemory: the pages leave the commit charge as well as the working set. Until the restore commits them again, touching them faults instead of reading zeros.
                 const bool dropped = VirtualFree(astart, aligned_len, MEM_DECOMMIT) != 0;
 #    else
                 const bool dropped = madvise(astart, aligned_len, MADV_DONTNEED) == 0;
@@ -874,10 +859,8 @@ void ggml_openvino_release_weight_buffers() {
 }
 
 #ifdef GGML_OPENVINO_HAS_EVICT_HINT
-// The GPU plugin has uploaded a constant that lives in the weight buffer at |base|: drop the pages that hold only this
-// constant, and mark the buffer released so that it is written again from the model file before the next compile.
-// |evicted_gen| records the generation of the drop, see ggml_openvino_weight_view::hint_prefetch(). Buffers that cannot
-// be written again, or whose weights are read at run time, are kept.
+// The GPU plugin has uploaded a constant that lives in the weight buffer at |base|: drop the pages that hold only this constant, and mark the buffer released so that it is written again from the model file before the next compile.
+// |evicted_gen| records the generation of the drop, see ggml_openvino_weight_view::hint_prefetch(). Buffers that cannot be written again, or whose weights are read at run time, are kept.
 static void ggml_openvino_evict_weight_range(void * base,
                                              char * first,
                                              size_t size,
@@ -900,8 +883,7 @@ static void ggml_openvino_evict_weight_range(void * base,
         return;
     }
 #    ifdef _WIN32
-    // Decommit, as the full release does, and only a buffer that alloc_buffer got from VirtualAlloc. The pages then
-    // fault until the restore commits them again; hint_prefetch() restores before OpenVINO reads them.
+    // Decommit, as the full release does, and only a buffer that alloc_buffer got from VirtualAlloc. The pages then fault until the restore commits them again; hint_prefetch() restores before OpenVINO reads them.
     if (!it->decommittable || !VirtualFree(reinterpret_cast<void *>(lo), hi - lo, MEM_DECOMMIT)) {
         return;
     }
@@ -928,8 +910,7 @@ public:
     ~ggml_openvino_weight_source() override { m_aligned_buffer = nullptr; }
 };
 
-// The data of one weight Constant. OpenVINO forwards the evict hint (the GPU plugin gives it after uploading a
-// constant) only to buffers with a descriptor. |id| names the weight buffer for OpenVINO's weight sharing.
+// The data of one weight Constant. OpenVINO forwards the evict hint (the GPU plugin gives it after uploading a constant) only to buffers with a descriptor. |id| names the weight buffer for OpenVINO's weight sharing.
 class ggml_openvino_weight_view final : public ov::AlignedBuffer {
 public:
     ggml_openvino_weight_view(const std::shared_ptr<ov::AlignedBuffer> & source, void * data, size_t size, size_t id) :
@@ -952,8 +933,7 @@ public:
                                          evicted_gen_);
     }
 
-    // get_ptr() calls this before OpenVINO reads the data. Pages dropped since the last restore read back as zeros
-    // (anonymous memory), so write the released buffers again first.
+    // get_ptr() calls this before OpenVINO reads the data. Pages dropped since the last restore read back as zeros (anonymous memory), so write the released buffers again first.
     void hint_prefetch() const override {
         if (evicted_gen_.load() == ov_weight_registry().generation.load()) {
             GGML_LOG_INFO("%s: a weight is read after its evict hint, writing the host weights again\n", __func__);
@@ -1162,8 +1142,7 @@ static void ggml_openvino_read_backend_storage(const ggml_backend_openvino_buffe
     ggml_openvino_read_host_storage(ctx, src, dst, size);
 }
 
-// If the source lives in on-demand KV storage, materialize it into a temporary
-// contiguous host buffer before host-to-host copy paths consume it.
+// If the source lives in on-demand KV storage, materialize it into a temporary contiguous host buffer before host-to-host copy paths consume it.
 static const void * ggml_openvino_materialize_host_copy_source(const void * src,
                                                                size_t size,
                                                                std::vector<uint8_t> & staged) {
@@ -1479,8 +1458,7 @@ static void ggml_backend_openvino_buffer_set_tensor(ggml_backend_buffer_t buffer
         }
         ggml_openvino_spill_before_weight_write(ctx, data, size);
         try {
-            // A weight in device memory (the KV cache rotation matrices of a quantized cache are allocated with the
-            // cache buffer type) is not host-writable: build its node from a host copy and copy the data below
+            // A weight in device memory (the KV cache rotation matrices of a quantized cache are allocated with the cache buffer type) is not host-writable: build its node from a host copy and copy the data below
             auto result = process_weight_tensor(tensor, data, ctx->is_remote ? nullptr : tensor->data);
             if (ctx->is_remote && !result.is_quantized()) {
                 // without an output buffer the node refers to the caller's data: give it its own copy
@@ -2544,10 +2522,7 @@ static bool mul_mat_id_requires_large_tmp(const ggml_tensor * op) {
         return true;
     }
 
-    // The MXFP4 MUL_MAT_ID translation (translate_mul_mat_id_mxfp4 in mul_mat_id.cpp)
-    // materializes selected expert weights with shape [n_tokens, n_used, rows, k]. Skip cases that
-    // would create a very large temporary and let the scheduler fall back instead. Every other weight
-    // type goes through GatherMatmul, which never materializes this temporary.
+    // The MXFP4 MUL_MAT_ID translation (translate_mul_mat_id_mxfp4 in mul_mat_id.cpp) materializes selected expert weights with shape [n_tokens, n_used, rows, k]. Skip cases that would create a very large temporary and let the scheduler fall back instead. Every other weight type goes through GatherMatmul, which never materializes this temporary.
     size_t tmp_elems = 1;
     if (!checked_mul_size(tmp_elems, static_cast<size_t>(ids->ne[1]), tmp_elems) ||
         !checked_mul_size(tmp_elems, static_cast<size_t>(ids->ne[0]), tmp_elems) ||
@@ -2675,12 +2650,7 @@ static ggml_openvino_op_support is_op_supported_case(const ggml_tensor * op) {
                                  op->src[0]->type == GGML_TYPE_Q4_1 || op->src[0]->type == GGML_TYPE_Q5_1 ||
                                  op->src[0]->type == GGML_TYPE_Q3_K || op->src[0]->type == GGML_TYPE_IQ4_XS ||
                                  op->src[0]->type == GGML_TYPE_IQ3_XXS || op->src[0]->type == GGML_TYPE_IQ3_S)) {
-            // These are all f16-arithmetic dequant rounding errors that intermittently exceed the
-            // tight 1e-7 NMSE threshold depending on the random test data (see ggml-quants.cpp
-            // make_int8_weights/make_int4_weights: dequant is done in f16, not f32, to keep the
-            // Convert/Subtract/Multiply chain fusable into GatherMatmulCompressed/FullyConnectedCompressed
-            // for the shared non-test code paths). Q3_K, IQ4_XS, IQ3_XXS and IQ3_S also fold d and the
-            // integer group scale into one f16 scale per group, which rounds it by up to 2^-11.
+            // These are all f16-arithmetic dequant rounding errors that intermittently exceed the tight 1e-7 NMSE threshold depending on the random test data (see ggml-quants.cpp make_int8_weights/make_int4_weights: dequant is done in f16, not f32, to keep the Convert/Subtract/Multiply chain fusable into GatherMatmulCompressed/FullyConnectedCompressed for the shared non-test code paths). Q3_K, IQ4_XS, IQ3_XXS and IQ3_S also fold d and the integer group scale into one f16 scale per group, which rounds it by up to 2^-11.
             return {false, "GET_ROWS/SET_ROWS with ne[0] == 256 and type " + std::string(ggml_type_name(op->src[0]->type)) +
                            " rejected due to f16-arithmetic dequant rounding errors that intermittently exceed 1e-7 NMSE threshold"};
         }
@@ -2858,8 +2828,7 @@ static ggml_openvino_op_support is_op_supported_case(const ggml_tensor * op) {
         if (ggml_openvino_is_npu() && (op->src[0]->type == GGML_TYPE_BF16 || op->src[1]->type == GGML_TYPE_BF16)) {
             return {false, "CPY with BF16 is not supported on NPU"};
         }
-        // CPY to a quantized destination (e.g. f32 -> q4_0) is numerically unstable with OpenVINO backend. A K shift
-        // writes a quantized KV cache back in the ggml block layout.
+        // CPY to a quantized destination (e.g. f32 -> q4_0) is numerically unstable with OpenVINO backend. A K shift writes a quantized KV cache back in the ggml block layout.
         if (ggml_is_quantized(op->type) && !is_quantized_kv_tensor(op)) {
             return {false, "CPY to quantized destination (e.g. f32 -> q4_0) is numerically unstable"};
         }
@@ -2941,8 +2910,7 @@ static ggml_openvino_op_support is_op_supported_case(const ggml_tensor * op) {
         if (ggml_openvino_is_gpu() && op->src[0] != nullptr && op->src[0]->buffer == nullptr) {
             return {false, "MUL_MAT_ID with unbound expert tensors on GPU is not supported"};
         }
-        // Only raw-block MXFP4 still needs the large-temporary guard; every other quantized type goes
-        // through GatherMatmul, which never materializes the selected expert weights.
+        // Only raw-block MXFP4 still needs the large-temporary guard; every other quantized type goes through GatherMatmul, which never materializes the selected expert weights.
         if (!ggml_openvino_mxfp4_gather_matmul_enabled() && ggml_openvino_is_gpu() && op->src[0] != nullptr &&
             op->src[0]->type == GGML_TYPE_MXFP4 && mul_mat_id_requires_large_tmp(op)) {
             return {false, "MUL_MAT_ID with MXFP4 weights requires large temporary on GPU"};
@@ -3277,8 +3245,7 @@ static ggml_openvino_op_support ggml_backend_openvino_device_supports_op_impl(gg
         // one weight matrix per activation batch, e.g. MLA's per-head attn_k_b / attn_v_b (a batched MatMul)
         const bool is_supported_3d_batched_weight = op->op == GGML_OP_MUL_MAT && i == 0 && src->ne[3] == 1 &&
                                                     op->src[1]->ne[2] == src->ne[2] && op->src[1]->ne[3] == 1;
-        // SET_ROWS quantizes the new rows and the KV PERMUTE dequantizes the read ones; with `-fa off` MUL_MAT would
-        // read the quantized K cache directly. A K shift casts the whole cache to f32 and copies it back (CPY).
+        // SET_ROWS quantizes the new rows and the KV PERMUTE dequantizes the read ones; with `-fa off` MUL_MAT would read the quantized K cache directly. A K shift casts the whole cache to f32 and copies it back (CPY).
         const bool is_quantized_kv = is_quantized_kv_tensor(src);
         if (is_quantized_kv &&
             (ggml_openvino_is_static() || is_stateful_enabled() ||

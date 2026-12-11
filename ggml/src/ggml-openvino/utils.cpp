@@ -2136,8 +2136,7 @@ static void build_static_model(const static_build_args & a,
                         (ggml_time_us() - import_start_time) / 1000.0);
             }
         } catch (const std::exception & e) {
-            // out of memory says nothing about the entry, keep it. core.import_model() rethrows a plugin's
-            // std::bad_alloc as an ov::Exception with the same text, so match the text as well as the type.
+            // out of memory says nothing about the entry, keep it. core.import_model() rethrows a plugin's std::bad_alloc as an ov::Exception with the same text, so match the text as well as the type.
             const std::string what = e.what();
             if (dynamic_cast<const std::bad_alloc *>(&e) != nullptr || what.find("bad_alloc") != std::string::npos ||
                 what.find("bad allocation") != std::string::npos ||
@@ -2430,9 +2429,7 @@ static void static_select_weights(const static_graph_args & a, decoder_runtime_c
     e.weights_bank = bank;
 }
 
-// Why a cached blob cannot be imported, empty if it can: its manifest must match the graph and, for a weightless blob,
-// its weights file must be complete and not newer than the blob (a rewritten file invalidates the blobs exported
-// against the former one).
+// Why a cached blob cannot be imported, empty if it can: its manifest must match the graph and, for a weightless blob, its weights file must be complete and not newer than the blob (a rewritten file invalidates the blobs exported against the former one).
 static std::string static_blob_unusable_reason(const static_graph_args & a,
                                                const decoder_runtime_ctx & e,
                                                uint64_t fp) {
@@ -2497,8 +2494,7 @@ static ov::AnyMap static_variant_config(const static_graph_args & a,
     // NPUW properties, so not for cacheless graphs, which compile without NPUW, and not for the static path that
     // GGML_OPENVINO_FORCE_STATIC runs on the CPU or the GPU. The decoder finds the block once, when it is built.
     const bool moe = !a.no_kv_cache && a.device == "NPU" && decoder.has_moe_block();
-    // device-routed decode selects its experts in the graph: NPUW isolates none, folds 4 layers into a function
-    // (the expert weights are function inputs from the weights bank) and unfolds the calls
+    // device-routed decode selects its experts in the graph: NPUW isolates none, folds 4 layers into a function (the expert weights are function inputs from the weights bank) and unfolds the calls
     const bool device_routed = moe && !prefill && ggml_openvino_npu_moe_device_routed_enabled();
     const ov::AnyMap base = moe && !device_routed ? ggml_openvino_npu_moe_config(a.compile_config) : a.compile_config;
     ov::AnyMap config = prefill ? ggml_openvino_npu_prefill_config(base, decoder) :

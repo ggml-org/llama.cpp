@@ -72,8 +72,7 @@ OutputVector translate_pad(const NodeContext & context) {
 
     auto input = process_view_input_new(context, 0);
     if (context.get_input_shape(0) == context.get_output_shape()) {
-        // Zero padding: return the input unchanged and do not rename it. The input can be a model Parameter, and
-        // the Parameter name is the key that binds it to its ggml tensor.
+        // Zero padding: return the input unchanged and do not rename it. The input can be a model Parameter, and the Parameter name is the key that binds it to its ggml tensor.
         return {input};
     }
 

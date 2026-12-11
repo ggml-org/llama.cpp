@@ -380,15 +380,13 @@ uint64_t ggml_openvino_model_fingerprint(const ggml_cgraph * cgraph,
                                          const std::string & graph_signature) {
     uint64_t h = FNV_OFFSET;
     // Version 3 includes dense Q8_0/Q5_1 requantization in q4_asym64_all.
-    // Version 4 uses GatedDeltaNet output 1 for snapshots in snapshot mode; older
-    // graphs use the incompatible three-output contract.
+    // Version 4 uses GatedDeltaNet output 1 for snapshots in snapshot mode; older graphs use the incompatible three-output contract.
     // Version 5 requantizes K-quant MoE experts to Q4_1_64 on GPU by default.
     // Version 6 clears recurrent-cache slots with Select, so a NaN in a cleared slot does not survive.
     // Version 7 reads ROPE frequency factors named other than rope_freqs.weight as a Constant, not a Parameter.
     // Version 8 drops result_norm from the outputs when it has a consumer, and hashes the output flags.
     // Version 9 hashes GGML_OPENVINO_ROPE_F32_ANGLE, which became opt-in.
-    // Version 10 hashes only whether GGML_OPENVINO_PROFILING is 2 or more (it then compiles with enable_profiling),
-    // and no longer GGML_OPENVINO_DISABLE_REMOTE_OUTPUTS, which only changes the output bindings.
+    // Version 10 hashes only whether GGML_OPENVINO_PROFILING is 2 or more (it then compiles with enable_profiling), and no longer GGML_OPENVINO_DISABLE_REMOTE_OUTPUTS, which only changes the output bindings.
     // Version 11 honors explicit F32 MatMul input precision with node-level guards.
     // Version 12 keeps the Q5_0 layout (was Q4_0_64).
     // Version 13 keeps models converted from an ambiguous one-token graph apart (see can_run_tokens()).
@@ -396,8 +394,7 @@ uint64_t ggml_openvino_model_fingerprint(const ggml_cgraph * cgraph,
     // Version 15 runs plain GDN on GPU as PagedGatedDeltaNet, which updates the cache in place.
     // Version 16 keeps a KV cache read by several layers (gemma-4 KV sharing) out of the 4-D layout.
     // Version 17 gathers the addends of a post-norm residual before its Add on GPU (gemma-3 f16 overflow).
-    // Version 18 tells apart sliding-window and full-attention layer groups of equal size (gpt-oss) when the windowed
-    // cache is as large as the full one.
+    // Version 18 tells apart sliding-window and full-attention layer groups of equal size (gpt-oss) when the windowed cache is as large as the full one.
     h = fnv1a_u64(h, 18);
     h = fnv1a(h, graph_signature.data(), graph_signature.size());
     for (const char * name : cache_settings) {

@@ -330,8 +330,7 @@ namespace {
 constexpr const char * OPENVINO_GPU_PREFIX = "GPU";
 constexpr const char * OPENVINO_NPU_PREFIX = "NPU";
 
-// RAII guard for an OpenCL queue created during init: if any later step aborts,
-// the queue is released unless ownership is explicitly transferred.
+// RAII guard for an OpenCL queue created during init: if any later step aborts, the queue is released unless ownership is explicitly transferred.
 struct ggml_openvino_cl_queue_guard {
     cl_command_queue queue = nullptr;
 
@@ -353,8 +352,7 @@ static cl_context ggml_openvino_get_opencl_context(const std::string & device_na
         auto ov_ctx = ov_singleton_core().get_default_context(device_name).as<ov::intel_gpu::ocl::ClContext>();
         return ov_ctx.get();
     } catch (const std::exception & e) {
-        // The consumers of the remote context have no host fallback, and OpenVINO
-        // already reported the device as present.
+        // The consumers of the remote context have no host fallback, and OpenVINO already reported the device as present.
         GGML_ABORT("ggml-openvino: failed to get the OpenCL context for %s: %s", device_name.c_str(), e.what());
     }
 }
@@ -1082,8 +1080,7 @@ bool ggml_openvino_kv_4d_enabled() {
 }
 
 bool ggml_openvino_mxfp4_gather_matmul_enabled() {
-    // GPU only, off by default until an OpenVINO release runs GatherMatmulCompressed with f4e2m1 weights on the GPU
-    // (openvino#39555). The CPU plugin has no such kernel, so the CPU keeps the raw blocks.
+    // GPU only, off by default until an OpenVINO release runs GatherMatmulCompressed with f4e2m1 weights on the GPU (openvino#39555). The CPU plugin has no such kernel, so the CPU keeps the raw blocks.
     static const bool enabled = ggml_openvino_getenv_int("GGML_OPENVINO_ENABLE_MXFP4_GATHER_MATMUL") > 0;
     return enabled && ggml_openvino_is_gpu();
 }
@@ -1328,9 +1325,7 @@ ggml_openvino_extracted_layout ggml_openvino_get_extracted_layout(const ggml_ten
         return layout;
     }
 
-    // Most quantized weights use the existing 2D extraction path. 3D expert weights for
-    // MUL_MAT_ID (MoE) are also supported, either as MXFP4 (dedicated branch below) or via the
-    // generic sizing math below, which is shape-agnostic (based on total element count). Only reject 4D.
+    // Most quantized weights use the existing 2D extraction path. 3D expert weights for MUL_MAT_ID (MoE) are also supported, either as MXFP4 (dedicated branch below) or via the generic sizing math below, which is shape-agnostic (based on total element count). Only reject 4D.
     if (tensor->ne[3] != 1) {
         return layout;
     }

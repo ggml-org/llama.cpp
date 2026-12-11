@@ -708,9 +708,7 @@ public:
 
     bool is_direct_gdn_view(const ggml_tensor * node) const;
 
-    // A q8_0 or q4_0 KV cache, a view or reshape of it, or a SET_ROWS or CPY (K shift) into it. OpenVINO sees its bytes
-    // in the ggml block layout, i8 [.., row bytes]; SET_ROWS quantizes the new rows and the KV PERMUTE dequantizes the
-    // read ones.
+    // A q8_0 or q4_0 KV cache, a view or reshape of it, or a SET_ROWS or CPY (K shift) into it. OpenVINO sees its bytes in the ggml block layout, i8 [.., row bytes]; SET_ROWS quantizes the new rows and the KV PERMUTE dequantizes the read ones.
     static bool is_quantized_kvcache(const ggml_tensor * tensor) {
         if (tensor == nullptr || (tensor->type != GGML_TYPE_Q8_0 && tensor->type != GGML_TYPE_Q4_0) ||
             (tensor->op != GGML_OP_NONE && tensor->op != GGML_OP_VIEW && tensor->op != GGML_OP_RESHAPE &&

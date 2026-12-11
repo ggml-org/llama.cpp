@@ -4,7 +4,7 @@ This file lists the developer `GGML_OPENVINO_*` variables. They are for debuggin
 
 - User variables and the rules for values: [docs/backend/OPENVINO.md](../../../../docs/backend/OPENVINO.md#configuration).
 - Commands that use these variables: [COOKBOOK.md](COOKBOOK.md).
-- Default column: a literal value in backticks, unset (no value), or auto (the description gives the rule).
+- Default column: the value that applies when the variable is not set. unset: no value applies; the description or the notes say what happens.
 
 Contents:
 
@@ -108,14 +108,14 @@ These variables control how the backend binds the attention KV cache. Details: [
 | Variable | Device | Type | Default | Description |
 |---|---|---|---|---|
 | `GGML_OPENVINO_KV_SLICE` | all | Integer | `1` | Bind the KV cache, and size the KQ masks, at the attended length instead of the full context. `0`: off. |
-| `GGML_OPENVINO_ENABLE_KV_4D` | GPU | Boolean | auto | Bind the KV cache as `[1, ctx, n_heads_kv, head_size]` for in-place updates. See the notes. |
+| `GGML_OPENVINO_ENABLE_KV_4D` | GPU | Boolean | `1` with OpenVINO 2026.5 or later, else `0` | Bind the KV cache as `[1, ctx, n_heads_kv, head_size]` for in-place updates. See the notes. |
 | `GGML_OPENVINO_GPU_KV_ROUND_UP` | GPU | Boolean | `1` | Round the attended width up on dynamic stateless GPU. `0` uses the GGML mask width. |
 | `GGML_OPENVINO_NPU_BLOB_PREBUILD` | NPU | Boolean | `1` | One decode graph for each KV window. `0`: one decode graph for the whole context. See the notes. |
 
 Notes:
 
 - `GGML_OPENVINO_KV_SLICE`: `1` is on with KV window base 1024. `N` (a multiple of 256) is on with KV window base `N`. The base applies to the static NPU path; dynamic CPU and GPU graphs use the value only as on or off.
-- `GGML_OPENVINO_ENABLE_KV_4D`: auto is on with OpenVINO 2026.5 or later. `0` forces it off, a positive value forces it on. The cases that do not use it are in [4-D KV binding on the GPU](README.md#4-d-kv-binding-on-the-gpu).
+- `GGML_OPENVINO_ENABLE_KV_4D` unset: on with OpenVINO 2026.5 or later. `0` forces it off, a positive value forces it on. The cases that do not use it are in [4-D KV binding on the GPU](README.md#4-d-kv-binding-on-the-gpu).
 - `GGML_OPENVINO_NPU_BLOB_PREBUILD`: the backend builds the window graphs, or reads them from the compiled model cache, at the first call. The KV window base comes from `GGML_OPENVINO_KV_SLICE`.
 - Use the same `GGML_OPENVINO_NPU_BLOB_PREBUILD` value in the run that writes the compiled model cache and in the runs that read it.
 
@@ -162,10 +162,10 @@ These variables lower the RAM peak. They do not change the output. Commands: [Lo
 
 | Variable | Device | Type | Default | Description |
 |---|---|---|---|---|
-| `GGML_OPENVINO_COMPILE_MEM_SPILL` | all | Float | auto | Back the buffers in RAM (weights, KV cache, compute) with files. See the notes. |
+| `GGML_OPENVINO_COMPILE_MEM_SPILL` | all | Float | `0`; `0.1` with `GGML_OPENVINO_MEMORY_OPTIMIZE=1` (CPU, GPU) | Back the buffers in RAM (weights, KV cache, compute) with files. See the notes. |
 | `GGML_OPENVINO_COMPILE_MEM_SPILL_DIR` | all | String | `/var/tmp`, Windows: the temp directory | Directory for the `GGML_OPENVINO_COMPILE_MEM_SPILL` files. Use real storage, not tmpfs. |
 | `GGML_OPENVINO_MEMORY_OPTIMIZE` | all | Boolean | unset | Set the defaults of the other memory variables (see the notes). An explicit value wins. |
-| `GGML_OPENVINO_REDUCE_COMPILE_MEM` | all | Boolean | auto | Create fewer weight nodes during compilation. See the notes. |
+| `GGML_OPENVINO_REDUCE_COMPILE_MEM` | all | Boolean | `0`; `1` with `GGML_OPENVINO_MEMORY_OPTIMIZE=1` | Create fewer weight nodes during compilation. See the notes. |
 | `GGML_OPENVINO_RELEASE_WEIGHTS` | GPU | Boolean | `1` | Release the weight buffers in RAM once the GPU has its own copy. `0` keeps them. See the notes. |
 | `GGML_OPENVINO_LAZY_HOST_THRESHOLD_MB` | NPU | Integer | `2048` | With `GGML_OPENVINO_SELF_CONTAINED_MMAP=1`, or on Windows with the spill on, buffers of this size or larger do not use Level Zero host memory. See the notes. |
 
@@ -173,7 +173,7 @@ Notes:
 
 - `GGML_OPENVINO_MEMORY_OPTIMIZE=1` sets `GGML_OPENVINO_REDUCE_COMPILE_MEM=1`, `GGML_OPENVINO_COMPILE_MEM_SPILL=0.1` (CPU and GPU) and `GGML_OPENVINO_RELEASE_WEIGHTS=1` (GPU).
 - `GGML_OPENVINO_MEMORY_OPTIMIZE=0` also sets `GGML_OPENVINO_RELEASE_WEIGHTS=0`, so on the GPU the weights stay in RAM.
-- `GGML_OPENVINO_REDUCE_COMPILE_MEM` auto: the value of `GGML_OPENVINO_MEMORY_OPTIMIZE`, else `0`.
+- `GGML_OPENVINO_REDUCE_COMPILE_MEM` unset: the value of `GGML_OPENVINO_MEMORY_OPTIMIZE`, else `0`.
 - `GGML_OPENVINO_COMPILE_MEM_SPILL` backs the buffers with files, so the kernel can drop their pages. Values:
   - `0`: off.
   - `1`: on, but the kernel drops the pages only when RAM runs out. The RAM peak does not change while RAM is free.
@@ -266,7 +266,7 @@ The backend sets the properties below for the NPU. `GGML_OPENVINO_NPU_CONFIG` ca
 | `NPUW_DQ_FULL` | Boolean | `NO` | `YES` | Apply the full dynamic quantization pipeline in the plugin. |
 | `NPU_COMPILER_DYNAMIC_QUANTIZATION` | Boolean | `YES` | `NO` | Dynamic quantization in the NPU compiler. |
 | `NPU_COMPILER_TYPE` | String | `DRIVER` | `PREFER_PLUGIN` | The NPU compiler: `DRIVER` (in the NPU driver), `PLUGIN` (in OpenVINO) or `PREFER_PLUGIN`. |
-| `NPUW_CACHE_DIR` | String | auto | empty | Directory for the compiled parts. Auto: the value of `GGML_OPENVINO_CACHE_DIR`, when set. |
+| `NPUW_CACHE_DIR` | String | the value of `GGML_OPENVINO_CACHE_DIR` | empty | Directory for the compiled parts. |
 
 Notes:
 
@@ -298,11 +298,11 @@ Other properties for `GGML_OPENVINO_NPU_CONFIG`. The backend does not set them, 
 |---|---|---|---|---|
 | `COMPILATION_NUM_THREADS` | Integer | unset | number of CPU cores | Threads of the NPU compiler. Fewer threads lower the RAM peak of a large model compile. |
 | `LOG_LEVEL` | String | unset | `LOG_ERROR` | Log level of the NPU plugin, for example `LOG_INFO`. |
-| `NPUW_UNFOLD_IREQS` | Boolean | auto | `NO` | One infer request for each part, also for repeating blocks. |
+| `NPUW_UNFOLD_IREQS` | Boolean | `NO`, see the notes | `NO` | One infer request for each part, also for repeating blocks. |
 
 Notes:
 
-- `NPUW_UNFOLD_IREQS` auto: `NO` on graphs with a MoE block (`YES` on the decode graph with `GGML_OPENVINO_NPU_MOE_DEVICE_ROUTED=1`), `YES` on the decode graph with `GGML_OPENVINO_NPU_DECODE_UNFOLD=1`, else unset. A value from `GGML_OPENVINO_NPU_CONFIG` wins.
+- `NPUW_UNFOLD_IREQS`: `YES` on the decode graph with `GGML_OPENVINO_NPU_DECODE_UNFOLD=1`, and on the decode graph of a MoE model with `GGML_OPENVINO_NPU_MOE_DEVICE_ROUTED=1`. `NO` on the other graphs. A value from `GGML_OPENVINO_NPU_CONFIG` wins.
 - All NPU properties: [OpenVINO NPU device](https://docs.openvino.ai/2026/openvino-workflow/running-inference/inference-devices-and-modes/npu-device.html).
 - `NPUW_*` options, with type and default: `src/plugins/intel_npu/src/al/include/intel_npu/config/npuw_option_defs.inc` in the OpenVINO source.
 - To list the properties of the installed plugin, use the OpenVINO `hello_query_device` sample: see [Profiling and debug dumps](COOKBOOK.md#profiling-and-debug-dumps).
@@ -323,8 +323,8 @@ Each of these variables sets one NPU property. They still work. `GGML_OPENVINO_N
 
 | Variable | Device | Type | Default | Description |
 |---|---|---|---|---|
-| `GGML_OPENVINO_COMPILATION_NUM_THREADS` | NPU | String | unset | Sets `COMPILATION_NUM_THREADS`. |
+| `GGML_OPENVINO_COMPILATION_NUM_THREADS` | NPU | String | number of CPU cores | Sets `COMPILATION_NUM_THREADS`. |
 | `GGML_OPENVINO_NPU_COMPILE_CONFIG` | NPU | String | unset | Sets `NPU_COMPILATION_MODE_PARAMS`. |
-| `GGML_OPENVINO_NPU_COMPILER_TYPE` | NPU | String | unset | Sets `NPU_COMPILER_TYPE`. |
-| `GGML_OPENVINO_NPUW_FUNCALL_FOR_ALL` | NPU | String | unset | Sets `NPUW_FUNCALL_FOR_ALL`. |
-| `GGML_OPENVINO_NPUW_UNFOLD_IREQS` | NPU | String | unset | Sets `NPUW_UNFOLD_IREQS`. |
+| `GGML_OPENVINO_NPU_COMPILER_TYPE` | NPU | String | `DRIVER`, `PLUGIN` for `GATED_DELTA_NET` models | Sets `NPU_COMPILER_TYPE`. |
+| `GGML_OPENVINO_NPUW_FUNCALL_FOR_ALL` | NPU | String | `YES` | Sets `NPUW_FUNCALL_FOR_ALL`. |
+| `GGML_OPENVINO_NPUW_UNFOLD_IREQS` | NPU | String | `NO`, see [NPU plugin properties](#npu-plugin-properties) | Sets `NPUW_UNFOLD_IREQS`. |

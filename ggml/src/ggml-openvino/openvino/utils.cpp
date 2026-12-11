@@ -1613,8 +1613,7 @@ ov::Output<ov::Node> from_byte(const ov::Output<ov::Node> & x) {
                                                 std::make_shared<ov::op::v1::Add>(value, f16_scalar(256.0f)), value);
 }
 
-// The f16 scale bytes by table lookup (OpenVINO has no bitcast). The bits 0 .. 0x7BFF give the finite f16 values
-// >= 0 in ascending order, so the position of |d| among them is its bits.
+// The f16 scale bytes by table lookup (OpenVINO has no bitcast). The bits 0 .. 0x7BFF give the finite f16 values >= 0 in ascending order, so the position of |d| among them is its bits.
 constexpr int32_t F16_FINITE = 0x7C00;
 
 // The two bytes [.., 2] of the f16 scale with magnitude m [.., 1] and the sign bit `negative` (q4_0 only)
