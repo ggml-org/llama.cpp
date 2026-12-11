@@ -2392,7 +2392,7 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
                     ggml_backend_tensor_get(params->gen_state->slots[0], &base, 0, sizeof(float));
                     set_lfm3a_window_inputs((int) base, (int) ggml_nelements(get_inp_tensor("positions")), hparams.wav_tfm_swa);
                 } else {
-                    // rows of the merged per-codebook tables; a masked codebook (-1) takes row 0, the mask drops it
+                    // a masked codebook (-1) takes row 0, the mask drops it
                     std::vector<int32_t> codes(n_cb, -1);
                     if (params->codes) {
                         GGML_ASSERT(params->codes->size() == (size_t) n_cb);
@@ -2409,7 +2409,6 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
                         } else {
                             mask[i] = 1.0f;
                         }
-                        codes[i] += (int32_t) (i * n_vocab);
                     }
                     set_input_i32("inp_codes", codes);
                     if (ggml_graph_get_tensor(gf, "inp_mask") != nullptr) {
