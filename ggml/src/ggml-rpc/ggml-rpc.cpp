@@ -79,6 +79,7 @@ enum rpc_cmd {
     RPC_CMD_COMM_INIT,
     RPC_CMD_COMM_ALLREDUCE,
     RPC_CMD_COMM_FREE,
+    RPC_CMD_SUPPORTS_OP_BATCH,
     RPC_CMD_SUPPORTS_OP,
     RPC_CMD_NONE,
     RPC_CMD_COUNT,
@@ -111,6 +112,7 @@ static const char * rpc_cmd_name(enum rpc_cmd cmd) {
         case RPC_CMD_COMM_INIT:         return "COMM_INIT";
         case RPC_CMD_COMM_ALLREDUCE:    return "COMM_ALLREDUCE";
         case RPC_CMD_COMM_FREE:         return "COMM_FREE";
+        case RPC_CMD_SUPPORTS_OP_BATCH: return "SUPPORTS_OP_BATCH";
         case RPC_CMD_SUPPORTS_OP:       return "SUPPORTS_OP";
         case RPC_CMD_NONE:              return "NONE";
         default:                        return "UNKNOWN";
@@ -153,6 +155,18 @@ struct rpc_msg_get_alloc_size_req {
 
 struct rpc_msg_get_alloc_size_rsp {
     uint64_t alloc_size;
+};
+
+struct rpc_msg_supports_op_req {
+    uint32_t   device;
+    rpc_tensor tensor;
+    rpc_tensor srcs[GGML_MAX_SRC];
+    // view_src of the op, then of each src
+    rpc_tensor view_srcs[1 + GGML_MAX_SRC];
+};
+
+struct rpc_msg_supports_op_rsp {
+    uint8_t result;
 };
 
 struct rpc_msg_init_tensor_req {
@@ -318,6 +332,7 @@ RPC_MSG_TYPES(RPC_CMD_GRAPH_RECOMPUTE,   rpc_msg_graph_recompute_req,   void);
 RPC_MSG_TYPES(RPC_CMD_COMM_INIT,         rpc_msg_comm_init_req,         rpc_msg_comm_init_rsp);
 RPC_MSG_TYPES(RPC_CMD_COMM_ALLREDUCE,    rpc_msg_comm_allreduce_req,    void);
 RPC_MSG_TYPES(RPC_CMD_COMM_FREE,         rpc_msg_comm_free_req,         void);
+RPC_MSG_TYPES(RPC_CMD_SUPPORTS_OP,       rpc_msg_supports_op_req,       rpc_msg_supports_op_rsp);
 
 #undef RPC_MSG_TYPES
 
@@ -972,6 +987,21 @@ static rpc_tensor serialize_tensor(const ggml_tensor * tensor, const rpc_dispatc
     return result;
 }
 
+// serializes the op and its direct srcs only; view_srcs, if given, receives the view_src of the op and of each src
+static void serialize_op(const ggml_tensor * op, rpc_tensor & tensor, rpc_tensor (&srcs)[GGML_MAX_SRC],
+                         rpc_tensor * view_srcs = nullptr, const rpc_dispatcher * dispatcher = nullptr) {
+    tensor = serialize_tensor(op, dispatcher);
+    for (int i = 0; i < GGML_MAX_SRC; i++) {
+        srcs[i] = serialize_tensor(op->src[i], dispatcher);
+    }
+    if (view_srcs != nullptr) {
+        view_srcs[0] = serialize_tensor(op->view_src, dispatcher);
+        for (int i = 0; i < GGML_MAX_SRC; i++) {
+            view_srcs[1 + i] = serialize_tensor(op->src[i] ? op->src[i]->view_src : nullptr, dispatcher);
+        }
+    }
+}
+
 static enum ggml_status ggml_backend_rpc_buffer_init_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor) {
     ggml_backend_rpc_buffer_context * ctx = (ggml_backend_rpc_buffer_context *)buffer->context;
 
@@ -1207,12 +1237,7 @@ static size_t ggml_backend_rpc_buffer_type_get_alloc_size(ggml_backend_buffer_ty
 
         rpc_msg_get_alloc_size_req request = {};
         request.device = buft_ctx->device;
-        request.tensor = serialize_tensor(tensor);
-
-        // .get_alloc_size could be a function of the tensor's srcs, so we must serialize them as well
-        for (int i = 0; i < GGML_MAX_SRC; i++) {
-            request.srcs[i] = serialize_tensor(tensor->src[i]);
-        }
+        serialize_op(tensor, request.tensor, request.srcs);
 
         LOG_DBG2("[%s] cache miss: %s, querying server\n", __func__, rpc_log_format_tensor(tensor).c_str());
         auto dispatcher = get_dispatcher(buft_ctx->endpoint);
@@ -1627,7 +1652,8 @@ public:
     bool comm_free(const rpc_msg_comm_free_req & request);
     bool init_tensor(const rpc_msg_init_tensor_req & request);
     bool get_alloc_size(const rpc_msg_get_alloc_size_req & request, rpc_msg_get_alloc_size_rsp & response);
-    bool supports_op(const std::vector<uint8_t> & input, std::vector<uint8_t> & response);
+    bool supports_op_batch(const std::vector<uint8_t> & input, std::vector<uint8_t> & response);
+    bool supports_op(const rpc_msg_supports_op_req & request, rpc_msg_supports_op_rsp & response);
     bool get_device_memory(const rpc_msg_get_device_memory_req & request, rpc_msg_get_device_memory_rsp & response);
 
     struct stored_graph {
@@ -1652,6 +1678,8 @@ private:
     static bool comm_bootstrap_exchange(void * user_data, const void * send_buf, void * recv_buf, size_t size);
     bool get_cached_file(uint64_t hash, std::vector<uint8_t> & data);
     ggml_tensor * deserialize_tensor(struct ggml_context * ctx, const rpc_tensor * tensor);
+    ggml_tensor * deserialize_op(struct ggml_context * ctx, const rpc_tensor & tensor, const rpc_tensor (&srcs)[GGML_MAX_SRC],
+                                 const rpc_tensor * view_srcs = nullptr);
     bool deserialize_tensors(struct ggml_context * ctx, const rpc_tensor * tensors, uint32_t n_tensors,
                              std::vector<ggml_tensor *> & created, std::unordered_map<uint64_t, uint32_t> & tensor_idx);
 
@@ -1705,18 +1733,10 @@ bool rpc_server::get_alloc_size(const rpc_msg_get_alloc_size_req & request, rpc_
     ggml_backend_buffer_type_t buft;
     ggml_context * ctx = request_ctx();
 
-    ggml_tensor * tensor = deserialize_tensor(ctx, &request.tensor);
+    ggml_tensor * tensor = deserialize_op(ctx, request.tensor, request.srcs);
     if (tensor == nullptr) {
         LOG_ERROR("Null tensor pointer passed to server get_alloc_size function.\n");
         return false;
-    }
-    for (int i = 0; i < GGML_MAX_SRC; i++) {
-        if (request.srcs[i].id != 0) {
-            tensor->src[i] = deserialize_tensor(ctx, &request.srcs[i]);
-            if (tensor->src[i] == nullptr) {
-                return false;
-            }
-        }
     }
 
     LOG_DBG2("[%s] device: %u, tensor: %s, buffer: %p, data: %p\n", __func__, dev_id, rpc_log_format_tensor(tensor).c_str(),
@@ -1784,7 +1804,7 @@ bool rpc_server::deserialize_tensors(struct ggml_context * ctx, const rpc_tensor
     return true;
 }
 
-bool rpc_server::supports_op(const std::vector<uint8_t> & input, std::vector<uint8_t> & response) {
+bool rpc_server::supports_op_batch(const std::vector<uint8_t> & input, std::vector<uint8_t> & response) {
     // the request has the same format as GRAPH_COMPUTE, see serialize_graph
     rpc_reader reader(input);
     rpc_msg_graph_compute_req request;
@@ -1835,6 +1855,20 @@ bool rpc_server::supports_op(const std::vector<uint8_t> & input, std::vector<uin
         const ggml_tensor * node = created[it->second];
         response[i] = !rpc_op_has_client_pointers(node) && ggml_backend_dev_supports_op(dev, node);
     }
+    return true;
+}
+
+bool rpc_server::supports_op(const rpc_msg_supports_op_req & request, rpc_msg_supports_op_rsp & response) {
+    if (request.device >= backends.size()) {
+        return false;
+    }
+    ggml_tensor * op = deserialize_op(request_ctx(), request.tensor, request.srcs, request.view_srcs);
+    if (op == nullptr) {
+        return false;
+    }
+    ggml_backend_dev_t dev = ggml_backend_get_device(backends[request.device]);
+    response.result = ggml_backend_dev_supports_op(dev, op);
+    LOG_DBG2("[%s] device: %u, op: %s -> %d\n", __func__, request.device, rpc_log_format_tensor(op).c_str(), response.result);
     return true;
 }
 
@@ -1998,6 +2032,61 @@ ggml_tensor * rpc_server::deserialize_tensor(struct ggml_context * ctx, const rp
     return result;
 }
 
+// the op with its srcs set; srcs with a zero id stay null
+// with view_srcs (see rpc_msg_supports_op_req), also sets view_src and view_offs of the op and of each src
+ggml_tensor * rpc_server::deserialize_op(struct ggml_context * ctx, const rpc_tensor & tensor, const rpc_tensor (&srcs)[GGML_MAX_SRC],
+                                         const rpc_tensor * view_srcs) {
+    ggml_tensor * result = deserialize_tensor(ctx, &tensor);
+    if (result == nullptr) {
+        return nullptr;
+    }
+    for (int i = 0; i < GGML_MAX_SRC; i++) {
+        if (srcs[i].id != 0) {
+            result->src[i] = deserialize_tensor(ctx, &srcs[i]);
+            if (result->src[i] == nullptr) {
+                return nullptr;
+            }
+        }
+    }
+    if (view_srcs == nullptr) {
+        return result;
+    }
+    const rpc_tensor * wires[1 + GGML_MAX_SRC];
+    ggml_tensor *      tensors[1 + GGML_MAX_SRC];
+    for (int i = 0; i < 1 + GGML_MAX_SRC; i++) {
+        wires[i]   = i == 0 ? &tensor : &srcs[i - 1];
+        tensors[i] = i == 0 ? result  : result->src[i - 1];
+    }
+    for (int i = 0; i < 1 + GGML_MAX_SRC; i++) {
+        if (tensors[i] == nullptr || wires[i]->view_src == 0) {
+            continue;
+        }
+        if (view_srcs[i].id != wires[i]->view_src) {
+            LOG_ERROR("[%s] view_src %d has id %" PRIu64 ", expected %" PRIu64 "\n", __func__, i, view_srcs[i].id, wires[i]->view_src);
+            return nullptr;
+        }
+        // reuse the op or a src if it is the view_src
+        ggml_tensor * view_src = nullptr;
+        for (int j = 0; j < 1 + GGML_MAX_SRC && view_src == nullptr; j++) {
+            if (tensors[j] != nullptr && wires[j]->id == wires[i]->view_src) {
+                view_src = tensors[j];
+            }
+        }
+        if (view_src == nullptr) {
+            view_src = deserialize_tensor(ctx, &view_srcs[i]);
+            if (view_src == nullptr) {
+                return nullptr;
+            }
+        }
+        tensors[i]->view_src  = view_src;
+        tensors[i]->view_offs = wires[i]->view_offs;
+        if (view_src == tensors[i] || !rpc_check_view(tensors[i])) {
+            LOG_ERROR("[%s] invalid view %d (view_offs=%" PRIu64 ")\n", __func__, i, wires[i]->view_offs);
+            return nullptr;
+        }
+    }
+    return result;
+}
 
 bool rpc_server::set_tensor(socket_ptr sock, uint64_t input_size) {
     sync_all_backends();
@@ -2757,15 +2846,16 @@ static void rpc_serve_client(const std::vector<ggml_backend_t> & backends, const
                 }
                 case RPC_CMD_SET_TENSOR_2D:     ok = recv_msg(sock, input) && server.set_tensor_2d(input); break;
                 case RPC_CMD_GRAPH_COMPUTE:     ok = recv_msg(sock, input) && server.graph_compute(input); break;
-                case RPC_CMD_SUPPORTS_OP: {
+                case RPC_CMD_SUPPORTS_OP_BATCH: {
                     std::vector<uint8_t> response;
-                    ok = recv_msg(sock, input) && server.supports_op(input, response) && send_msg(sock, response.data(), response.size());
+                    ok = recv_msg(sock, input) && server.supports_op_batch(input, response) && send_msg(sock, response.data(), response.size());
                     break;
                 }
                 case RPC_CMD_ALLOC_BUFFER:      ok = rpc_serve<RPC_CMD_ALLOC_BUFFER>     (sock, server, &rpc_server::alloc_buffer);      break;
                 case RPC_CMD_GET_ALIGNMENT:     ok = rpc_serve<RPC_CMD_GET_ALIGNMENT>    (sock, server, &rpc_server::get_alignment);     break;
                 case RPC_CMD_GET_MAX_SIZE:      ok = rpc_serve<RPC_CMD_GET_MAX_SIZE>     (sock, server, &rpc_server::get_max_size);      break;
                 case RPC_CMD_GET_ALLOC_SIZE:    ok = rpc_serve<RPC_CMD_GET_ALLOC_SIZE>   (sock, server, &rpc_server::get_alloc_size);    break;
+                case RPC_CMD_SUPPORTS_OP:       ok = rpc_serve<RPC_CMD_SUPPORTS_OP>      (sock, server, &rpc_server::supports_op);       break;
                 case RPC_CMD_GET_DEVICE_MEMORY: ok = rpc_serve<RPC_CMD_GET_DEVICE_MEMORY>(sock, server, &rpc_server::get_device_memory); break;
                 case RPC_CMD_BUFFER_GET_BASE:   ok = rpc_serve<RPC_CMD_BUFFER_GET_BASE>  (sock, server, &rpc_server::buffer_get_base);   break;
                 case RPC_CMD_FREE_BUFFER:       ok = rpc_serve<RPC_CMD_FREE_BUFFER>      (sock, server, &rpc_server::free_buffer);       break;
@@ -2946,7 +3036,7 @@ static void ggml_backend_rpc_device_supports_op_prefetch(ggml_backend_dev_t dev,
 
     rpc_writer writer = serialize_graph(ctx->device, graph, dispatcher.get());
     std::vector<uint8_t> response(graph->n_nodes);
-    dispatcher->send(RPC_CMD_SUPPORTS_OP, writer.data(), writer.size(), nullptr, 0, response.data(), response.size());
+    dispatcher->send(RPC_CMD_SUPPORTS_OP_BATCH, writer.data(), writer.size(), nullptr, 0, response.data(), response.size());
 
     std::lock_guard<std::mutex> lock(ctx->supports_op_mutex);
     for (int i = 0; i < graph->n_nodes; i++) {
@@ -2969,23 +3059,18 @@ static bool ggml_backend_rpc_device_supports_op(ggml_backend_dev_t dev, const st
         }
     }
 
-    ggml_init_params params = {
-        /*.mem_size   =*/ ggml_graph_overhead_custom(1, false),
-        /*.mem_buffer =*/ NULL,
-        /*.no_alloc   =*/ true,
-    };
-    ggml_context_ptr ctx_ptr { ggml_init(params) };
-    if (ctx_ptr == nullptr) {
+    auto dispatcher = get_dispatcher(ctx->endpoint);
+    if (dispatcher == nullptr) {
         return false;
     }
-    ggml_cgraph * graph = ggml_new_graph_custom(ctx_ptr.get(), 1, false);
-    // TODO: consider adding a dedicated single-op command to avoid the const_cast here
-    ggml_graph_add_node(graph, const_cast<ggml_tensor *>(op));
-    ggml_backend_rpc_device_supports_op_prefetch(dev, graph);
+    rpc_msg_supports_op_req request = {};
+    request.device = ctx->device;
+    serialize_op(op, request.tensor, request.srcs, request.view_srcs, dispatcher.get());
+    const bool result = dispatcher->call<RPC_CMD_SUPPORTS_OP>(request).result != 0;
 
     std::lock_guard<std::mutex> lock(ctx->supports_op_mutex);
-    auto it = ctx->supports_op_cache.find(key);
-    return it != ctx->supports_op_cache.end() && it->second;
+    ctx->supports_op_cache[key] = result;
+    return result;
 }
 
 // called once per graph before scheduling; fetch everything we will need from the server
