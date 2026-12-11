@@ -1226,7 +1226,7 @@ static void test_sched_grow_graph_size() {
     ggml_build_forward_expand(big, x);
     GGML_ASSERT(big->n_nodes + big->n_leafs > 16);
 
-    // no reset since the previous graph, as mtmd does when the graph changes
+    // no reset since the previous graph: the copy of w is still in the hash table
     GGML_ASSERT(ggml_backend_sched_reserve(sched.get(), big));
 
     x = make_input_1d(ctx, 16);
