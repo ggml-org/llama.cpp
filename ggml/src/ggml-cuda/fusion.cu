@@ -3221,6 +3221,19 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
         }
     };
 
+    // the tensors that ggml_cuda_check_fusion_memory_ranges compares with the output of a fused chain
+    auto add_src_deps = [&](int first, int last) {
+        for (int k = first; k < last; ++k) {
+            for (int j = 0; j < GGML_MAX_SRC; ++j) {
+                ggml_tensor * src = cgraph->nodes[k]->src[j];
+                if (!src || src->op == GGML_OP_NONE || std::find(cgraph->nodes + first, cgraph->nodes + k, src) != cgraph->nodes + k) {
+                    continue;
+                }
+                params->add_alloc_dep(params->user_data, src, cgraph->nodes[last]);
+            }
+        }
+    };
+
     ggml_cuda_set_device(cuda_ctx->device);
     for (int i = 0; i < cgraph->n_nodes; ++i) {
         ggml_cuda_gather_ssm_conv_state(cgraph, i, params);
@@ -3256,6 +3269,26 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
             if (ok && ggml_cuda_mul_mat_q_fusion_matches(up, gate, glu, cuda_ctx->device)) {
                 add_alloc_deps(i, i + 2);
                 i += 2;
+                continue;
+            }
+            // the other fused gate/up/GLU kernels read their inputs while they write the GLU
+            if (ok && ggml_cuda_should_fuse_mul_mat(up, gate, glu)) {
+                add_src_deps(i, i + 2);
+                i += 2;
+                continue;
+            }
+        }
+        if (i + 4 < cgraph->n_nodes && cgraph->nodes[i + 4]->op == GGML_OP_GLU) {
+            ggml_tensor * glu       = cgraph->nodes[i + 4];
+            ggml_tensor * gate_bias = glu->src[0];
+            ggml_tensor * up_bias   = glu->src[1];
+            ggml_tensor * a         = cgraph->nodes[i];
+            ggml_tensor * b         = cgraph->nodes[i + 2];
+            const bool gate_first = gate_bias == cgraph->nodes[i + 1] && up_bias == cgraph->nodes[i + 3];
+            const bool up_first   = gate_bias == cgraph->nodes[i + 3] && up_bias == cgraph->nodes[i + 1];
+            if ((gate_first || up_first) && ggml_cuda_should_fuse_mul_mat(gate_first ? b : a, gate_first ? a : b, glu, up_bias, gate_bias)) {
+                add_src_deps(i, i + 4);
+                i += 4;
                 continue;
             }
         }

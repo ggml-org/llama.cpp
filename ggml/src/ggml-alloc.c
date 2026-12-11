@@ -146,7 +146,23 @@ static int ggml_dyn_tallocr_block_cmp(const void * a, const void * b) {
     return x->t_alloc - y->t_alloc;
 }
 
-// assigns the addresses: largest blocks first, each at the lowest offset that is free during its whole lifetime
+// a block avoids the memory that the allocator event right before it released, or that the event right after it takes, when another gap fits
+// backends that run consecutive nodes concurrently or fused have to split them when the output of a node lands on the inputs of the node before it
+#define GGML_TALLOCR_REUSE_DISTANCE 2
+
+// number of allocator events between the block and the closest use of the memory at offset, up to max_distance
+static int ggml_dyn_tallocr_reuse_distance(struct tallocr_block ** placed, int begin, int end, const struct tallocr_block * b, size_t offset, int max_distance) {
+    int distance = max_distance;
+    for (int k = begin; k < end && distance > 0 && placed[k]->addr.offset < offset + b->size; k++) {
+        const struct tallocr_block * p = placed[k];
+        if (offset < p->addr.offset + p->size) {
+            distance = MIN(distance, p->t_free <= b->t_alloc ? b->t_alloc - p->t_free : p->t_alloc - b->t_free);
+        }
+    }
+    return distance;
+}
+
+// assigns the addresses: largest blocks first, each in a gap that is free during its whole lifetime, the lowest one unless its memory was just used
 static void ggml_dyn_tallocr_plan(struct ggml_dyn_tallocr * alloc) {
     const int n = alloc->n_blocks;
     alloc->n_chunks = 0;
@@ -182,18 +198,38 @@ static void ggml_dyn_tallocr_plan(struct ggml_dyn_tallocr * alloc) {
                 end++;
             }
 
-            size_t offset = 0;
-            for (int k = begin; k < end; k++) {
-                const struct tallocr_block * p = placed[k];
-                if (p->t_alloc < b->t_free && b->t_alloc < p->t_free) {
-                    if (offset + b->size <= p->addr.offset) {
+            // among the gaps that fit without growing the chunk, the first whose memory was not used right before or after, else the least recently used
+            size_t offset   = 0;
+            size_t lowest   = SIZE_MAX;
+            int    distance = -1;
+            size_t gap      = 0;
+            for (int k = begin; k <= end; k++) {
+                const struct tallocr_block * p = k < end ? placed[k] : NULL;
+                if (p != NULL && (p->t_alloc >= b->t_free || b->t_alloc >= p->t_free)) {
+                    continue;
+                }
+                if (p == NULL || gap + b->size <= p->addr.offset) {
+                    if (lowest == SIZE_MAX) {
+                        lowest = gap;
+                    }
+                    if (gap + b->size > MAX(alloc->chunk_sizes[c], lowest + b->size)) {
                         break;
                     }
-                    offset = MAX(offset, p->addr.offset + p->size);
+                    const int d = ggml_dyn_tallocr_reuse_distance(placed, begin, end, b, gap, GGML_TALLOCR_REUSE_DISTANCE);
+                    if (d > distance) {
+                        distance = d;
+                        offset   = gap;
+                    }
+                    if (d >= GGML_TALLOCR_REUSE_DISTANCE) {
+                        break;
+                    }
+                }
+                if (p != NULL) {
+                    gap = MAX(gap, p->addr.offset + p->size);
                 }
             }
 
-            if (offset + b->size <= chunk_limits[c]) {
+            if (lowest + b->size <= chunk_limits[c]) {
                 int pos = begin;
                 while (pos < end && placed[pos]->addr.offset <= offset) {
                     pos++;
