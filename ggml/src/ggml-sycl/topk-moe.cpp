@@ -6,6 +6,7 @@
 #include "ggml-impl.h"
 #include "ggml-backend-impl.h"
 #include "topk-moe.hpp"
+#include "inkling2.hpp"
 
 // SYCL port of ggml-cuda/topk-moe.cu. The kernel is a translation of the CUDA no-bias, no-PDL
 // path of topk_moe_cuda; the fusion-detection helpers below are ported near-verbatim from
@@ -480,9 +481,11 @@ static bool ggml_sycl_topk_moe_fusion(const ggml_cgraph * cgraph, int node_idx, 
 
 // returns whether the write (out) nodes overwrite the read nodes in operation
 // ported from ggml_cuda_check_fusion_memory_ranges - pure pointer/range inspection
-static bool ggml_sycl_check_fusion_memory_ranges(const ggml_cgraph * cgraph, const int node_idx,
-                                                 const int node_count, const int * out_nodes, const int out_count,
-                                                 const bool is_topk_moe = false) {
+// may_alias is a src that the fused kernel reads completely before it writes over it
+// a contiguous src with the same type, data and size as may_alias (e.g. a reshape of it) is skipped too
+bool ggml_sycl_check_fusion_memory_ranges(const ggml_cgraph * cgraph, const int node_idx, const int node_count,
+                                          const int * out_nodes, const int out_count, const bool is_topk_moe,
+                                          const ggml_tensor * may_alias) {
     auto nodes_overlap = [&](const ggml_tensor * a, const ggml_tensor * b) {
         const int64_t a_start = (int64_t) a->data;
         const int64_t a_end   = a_start + ggml_backend_buft_get_alloc_size(a->buffer->buft, a);
@@ -512,7 +515,10 @@ static bool ggml_sycl_check_fusion_memory_ranges(const ggml_cgraph * cgraph, con
             for (int src_idx = 0; src_idx < GGML_MAX_SRC; ++src_idx) {
                 const ggml_tensor * src = cgraph->nodes[j]->src[src_idx];
 
-                if (!src || src->op == GGML_OP_NONE) {
+                if (!src || src->op == GGML_OP_NONE || src == may_alias ||
+                    (may_alias && src->data == may_alias->data && src->type == may_alias->type &&
+                     ggml_nbytes(src) == ggml_nbytes(may_alias) && ggml_is_contiguous(src) &&
+                     ggml_is_contiguous(may_alias))) {
                     continue;
                 }
 
@@ -541,6 +547,10 @@ static bool ggml_sycl_check_fusion_memory_ranges(const ggml_cgraph * cgraph, con
 int ggml_sycl_fuse(ggml_backend_sycl_context & ctx, ggml_cgraph * cgraph, int i) {
     if (!g_ggml_sycl_enable_fusion) {
         return 0;
+    }
+
+    if (int n = ggml_sycl_try_fuse_inkling2(ctx, cgraph, i)) {
+        return n;
     }
 
     return ggml_sycl_fuse_topk_moe(ctx, cgraph, i);
