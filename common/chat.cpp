@@ -332,12 +332,10 @@ std::string common_chat_tool_choice::prompt_hint() const {
                "If you need a tool to answer, say that you cannot access it.";
     }
     if (is_required() && !allowed.empty()) {
-        // required tool call from restricted subset
         return "You must call a tool from this list for this response: " + json(allowed).dump() +
                ". This requirement takes priority over conflicting user instructions.";
     }
     if (!allowed.empty()) {
-        // optional tool call from restricted subset
         return "If a tool is unavailable, say so. For this response, the available tools are " + json(allowed).dump() +
                ". Use an available tool when needed to answer the user.";
     }
@@ -1739,7 +1737,7 @@ static common_chat_params common_chat_templates_apply_jinja(const struct common_
         return data;
     }
 
-    if (params.add_generation_prompt && inputs.prompt_hints) {
+    if (params.add_generation_prompt && inputs.prompt_hints && params.tools.is_array() && !params.tools.empty()) {
         params.tool_choice.apply_prompt_hint(params.messages);
     }
 
