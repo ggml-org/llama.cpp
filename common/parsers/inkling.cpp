@@ -15,32 +15,55 @@ static void inkling_split_media(common_chat_prompt & prompt) {
 
     std::vector<common_chat_prompt_part> out;
     for (size_t i = 0; i < prompt.parts.size(); i++) {
-        const auto & part = prompt.parts[i];
-        const bool in_text_block = part.is_input && part.text.find(MEDIA_BEG) != std::string::npos &&
-            !out.empty() && !out.back().is_input && string_ends_with(out.back().text, TEXT) &&
-            i + 1 < prompt.parts.size() && !prompt.parts[i + 1].is_input && string_starts_with(prompt.parts[i + 1].text, END);
+        // the text block is a run of input parts [i, j), with at least one media part
+        size_t j = i;
+        bool has_media = false;
+        while (j < prompt.parts.size() && prompt.parts[j].is_input()) {
+            has_media = has_media || prompt.parts[j].is_media();
+            j++;
+        }
+        const bool in_text_block = has_media &&
+            !out.empty() && !out.back().is_input() && string_ends_with(out.back().text, TEXT) &&
+            j < prompt.parts.size() && string_starts_with(prompt.parts[j].text, END);
         const size_t header_pos = in_text_block ? out.back().text.rfind("<|message_") : std::string::npos;
         if (header_pos == std::string::npos) {
-            out.push_back(part);
+            out.push_back(prompt.parts[i]);
             continue;
         }
         const std::string header = out.back().text.substr(header_pos, out.back().text.size() - TEXT.size() - header_pos);
 
-        std::string rest = part.text;
-        for (bool first = true; !rest.empty(); first = false) {
-            const size_t beg      = rest.find(MEDIA_BEG);
-            const size_t end      = beg == std::string::npos ? beg : rest.find(MEDIA_END, beg);
-            const bool   is_media = beg == 0 && end != std::string::npos;
-            const size_t len      = is_media ? end + MEDIA_END.size() : (end == std::string::npos ? rest.size() : beg);
-            if (!first) {
-                out.push_back({ END + header + (is_media ? "" : TEXT), false });
-            } else if (is_media) {
+        // one segment per marker, neighbour markers are merged into one media part
+        std::vector<common_chat_prompt_part> segs;
+        for (size_t k = i; k < j; k++) {
+            const auto & part = prompt.parts[k];
+            if (!part.is_media()) {
+                if (!part.text.empty()) {
+                    segs.push_back(part);
+                }
+                continue;
+            }
+            std::string rest = part.text;
+            while (!rest.empty()) {
+                const size_t end = rest.find(MEDIA_END);
+                const size_t len = string_starts_with(rest, MEDIA_BEG) && end != std::string::npos ? end + MEDIA_END.size() : rest.size();
+                segs.push_back({ rest.substr(0, len), part.mark });
+                rest.erase(0, len);
+            }
+        }
+
+        bool prev_text = false;
+        for (size_t k = 0; k < segs.size(); k++) {
+            const bool is_media = segs[k].is_media();
+            if (k > 0 && (is_media || !prev_text)) {
+                out.push_back({ END + header + (is_media ? "" : TEXT), 0 });
+            } else if (k == 0 && is_media) {
                 // mtmd opens the media block
                 out.back().text.resize(out.back().text.size() - TEXT.size());
             }
-            out.push_back({ rest.substr(0, len), true });
-            rest.erase(0, len);
+            out.push_back(segs[k]);
+            prev_text = !is_media;
         }
+        i = j - 1;
     }
     prompt.parts = std::move(out);
 }

@@ -302,9 +302,16 @@ struct common_chat_templates_inputs {
     bool                                  force_pure_content = false;
 };
 
+// marks of common_chat_prompt_part, bit 0 is the same as jinja::MARK_INPUT
+constexpr uint32_t COMMON_CHAT_MARK_INPUT = 1u << 0; // from user input, special tokens inside must not be parsed
+constexpr uint32_t COMMON_CHAT_MARK_MEDIA = 1u << 1; // one or more media markers from media_marker content parts
+
 struct common_chat_prompt_part {
     std::string text;
-    bool        is_input = false; // from user input, special tokens inside must not be parsed
+    uint32_t    mark = 0; // 0 means template text
+
+    bool is_input() const { return mark != 0; }
+    bool is_media() const { return (mark & COMMON_CHAT_MARK_MEDIA) != 0; }
 };
 
 // rendered chat template, split into template parts and user input parts
@@ -314,11 +321,11 @@ struct common_chat_prompt {
     common_chat_prompt() = default;
 
     // single part of template text
-    explicit common_chat_prompt(std::string text) { parts.push_back({std::move(text), false}); }
+    explicit common_chat_prompt(std::string text) { parts.push_back({std::move(text), 0}); }
 
     std::string str() const;
 
-    void append(const std::string & text, bool is_input = false);
+    void append(const std::string & text, uint32_t mark = 0);
 
     // replace the last occurrence of `from`, user input parts are skipped
     void replace_last(const std::string & from, const std::string & to);
@@ -424,6 +431,8 @@ struct common_chat_session_params {
     bool echo  = false; // include the assistant prefill in the output when continuing a message
     bool debug = false; // enable debug output for the PEG parser
 
+    std::string media_marker; // text of the media_marker parts in the messages, kept for the caller
+
     // tokenize the generation prompt when there is no vocab for testing
     std::function<common_chat_input(const std::string &)> tokenize;
 };
@@ -441,6 +450,7 @@ class common_chat_session {
     common_chat_format       format()   const { return parser_params.format; }
     const common_chat_msg &  msg()      const { return result; }
     const common_peg_arena & parser()   const { return parser_params.parser; }
+    const std::string &      media_marker() const { return media_marker_text; }
 
     const std::string &              grammar()            const { return grammar_text; }
     const std::string &              generation_prompt()  const { return generation_prompt_text; }
@@ -468,6 +478,7 @@ class common_chat_session {
     std::string                         generation_prompt_text;
     std::string                         thinking_start;
     std::vector<std::string>            thinking_ends;
+    std::string                         media_marker_text;
 
     common_chat_parser_params  parser_params;
     common_chat_msg_delimiters delimiters;

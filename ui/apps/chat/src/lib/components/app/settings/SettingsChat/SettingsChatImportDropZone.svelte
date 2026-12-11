@@ -61,7 +61,7 @@
 />
 
 <button
-	class="flex w-full flex-col items-center justify-center gap-1 rounded-lg border-2 border-dashed px-6 py-10 text-center transition-colors focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none {isDragOver
+	class="flex w-full flex-col items-center justify-center gap-1 rounded-lg border-2 border-dashed px-6 py-4 text-center transition-colors focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none {isDragOver
 		? 'border-primary bg-accent'
 		: 'border-border hover:border-muted-foreground/50 hover:bg-muted/50'}"
 	onclick={() => input?.click()}
@@ -71,7 +71,7 @@
 	ondrop={handleDrop}
 	type="button"
 >
-	<FileDown class="mb-2 size-8 text-muted-foreground" />
+	<FileDown class="size-5 text-muted-foreground" />
 
 	<span class="text-label">Drop files here or click to browse</span>
 

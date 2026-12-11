@@ -2327,6 +2327,18 @@ struct llama_model_minicpm5_moe : public llama_model_base {
     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
 };
 
+struct llama_model_ergo : public llama_model_base {
+    llama_model_ergo(const struct llama_model_params & params) : llama_model_base(params) {}
+    void load_arch_hparams(llama_model_loader & ml) override;
+    void load_arch_tensors(llama_model_loader & ml) override;
+
+    struct graph : public llm_graph_context {
+        graph(const llm_graph_params & params);
+    };
+
+    std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
+};
+
 struct llama_model_beam : public llama_model_base {
     llama_model_beam(const struct llama_model_params & params) : llama_model_base(params) {}
     void load_arch_hparams(llama_model_loader & ml) override;
@@ -3172,13 +3184,14 @@ struct llama_model_qwen4exp : public llama_model_base {
                     ggml_tensor * inp_pos,
                             int   il);
 
-        // dense self-attention over the cells the QSA mask keeps
+        // dense self-attention over the cells the QSA mask keeps, or over the per-token lists of sel_rows
         ggml_tensor * build_attn_qsa(
         llm_graph_input_attn_kv * inp,
                     ggml_tensor * q_cur,
                     ggml_tensor * k_cur,
                     ggml_tensor * v_cur,
                     ggml_tensor * sel,
+                    ggml_tensor * sel_rows,
                         int64_t   n_sel,
                           float   kq_scale,
                             int   il);
@@ -3187,11 +3200,14 @@ struct llama_model_qwen4exp : public llama_model_base {
         llm_graph_input_kpool * build_inp_kpool(const llama_memory_hybrid_idx_context * mctx_hyb);
 
         // QSA: the additive mask [n_kv, n_tokens] of the top blocks and the tail
+        // with inp_kpool->n_group > 0: the selected cells per group of n_group tokens in sel_rows [n_res, n_groups]
+        // and each token's mask over its group's list [n_res, n_groups*n_group], the last group padded with -inf rows
         ggml_tensor * build_qsa_sel(
   const llama_memory_hybrid_idx_context * mctx_hyb,
           llm_graph_input_kpool * inp_kpool,
                     ggml_tensor * cur,
                     ggml_tensor * inp_pos,
+                    ggml_tensor ** sel_rows,
                             int   il);
 
         ggml_tensor * build_layer_attn_linear(
@@ -3614,12 +3630,12 @@ struct llama_model_k2_horizon : public llama_model_base {
     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
 };
 
-struct llama_model_kolibri1 : public llama_model_base {
-    llama_model_kolibri1(const struct llama_model_params & params) : llama_model_base(params) {}
+struct llama_model_bienenelfe1 : public llama_model_base {
+    llama_model_bienenelfe1(const struct llama_model_params & params) : llama_model_base(params) {}
     void load_arch_hparams(llama_model_loader & ml) override;
     void load_arch_tensors(llama_model_loader & ml) override;
 
-    // Kolibri-1.1 sparse attention: a long context query selects keys only from the keys of its
+    // Bienenelfe-1.1 sparse attention: a long context query selects keys only from the keys of its
     // n_pool_blocks best blocks of n_pool_block consecutive positions
     uint32_t n_pool_block  = 0;
     uint32_t n_pool_blocks = 0;
@@ -3629,7 +3645,7 @@ struct llama_model_kolibri1 : public llama_model_base {
     struct graph : public llm_graph_context {
         graph(const llm_graph_params & params);
 
-        // sparse attention of a full-attention layer of Kolibri-1.1
+        // sparse attention of a full-attention layer of Bienenelfe-1.1
         //   pool: in: key pool of the closest preceding indexer, out: the key pool for the next reindexers
         ggml_tensor * build_attn_sparse(
                 llm_graph_input_attn_kv_iswa * inp_attn,

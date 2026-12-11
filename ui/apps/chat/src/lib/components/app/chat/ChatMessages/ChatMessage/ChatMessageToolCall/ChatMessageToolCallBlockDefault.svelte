@@ -7,9 +7,14 @@
 	import ToolCallTitle from './ToolCallTitle.svelte';
 	import { simpleToolArgFields } from '@ggml-org/llama-harness';
 	import { Loader2 } from '@lucide/svelte';
-	import { MarkdownContent, SyntaxHighlightedCode } from '#lib/components/app/index.ts';
+	import {
+		ChatAttachmentsGalleryImage,
+		MarkdownContent,
+		SyntaxHighlightedCode
+	} from '#lib/components/app/index.ts';
 	import { MAX_HEIGHT_CODE_BLOCK } from '#lib/constants/index.ts';
 	import { AttachmentType, FileTypeText, MimeTypeAudio, ToolResultKind } from '#lib/enums/index.ts';
+	import { useFullHeightBlocks } from '#lib/hooks/use-full-height-blocks.svelte.ts';
 	import type { AgenticSection, DatabaseMessageExtra, ToolResultLine } from '#lib/types/index.ts';
 	import { createBase64DataUrl } from '#lib/utils/data-url.ts';
 	import {
@@ -27,6 +32,8 @@
 	}
 
 	let { attachments, isStreaming, onToggle, open, section }: Props = $props();
+
+	const { fullHeightBlocks } = useFullHeightBlocks();
 
 	const argFields = $derived(simpleToolArgFields(section.toolArgs));
 	const outputKind = $derived(classifyToolResult(section.toolResult));
@@ -67,7 +74,7 @@
 				<SyntaxHighlightedCode
 					code={formatJsonPretty(section.toolArgs)}
 					language={FileTypeText.JSON}
-					maxHeight={MAX_HEIGHT_CODE_BLOCK}
+					maxHeight={fullHeightBlocks ? undefined : MAX_HEIGHT_CODE_BLOCK}
 					streaming={ctx.isCodeStreaming}
 				/>
 			{:else if ctx.isStreaming}
@@ -94,7 +101,7 @@
 					<SyntaxHighlightedCode
 						code={formatJsonPretty(section.toolArgs ?? '')}
 						language={FileTypeText.JSON}
-						maxHeight={MAX_HEIGHT_CODE_BLOCK}
+						maxHeight={fullHeightBlocks ? undefined : MAX_HEIGHT_CODE_BLOCK}
 						streaming={ctx.isCodeStreaming}
 					/>
 				{/if}
@@ -121,7 +128,7 @@
 					<SyntaxHighlightedCode
 						code={formatJsonPretty(section.toolResult)}
 						language={FileTypeText.JSON}
-						maxHeight={MAX_HEIGHT_CODE_BLOCK}
+						maxHeight={fullHeightBlocks ? undefined : MAX_HEIGHT_CODE_BLOCK}
 					/>
 				{:else if outputKind === ToolResultKind.MARKDOWN}
 					<MarkdownContent {attachments} content={section.toolResult} />
@@ -145,11 +152,9 @@
 										</audio>
 									</div>
 								{:else}
-									<img
-										alt={line.media.name}
-										class="mt-2 mb-2 h-auto max-w-full rounded-lg"
-										loading="lazy"
-										src={line.media.base64Url}
+									<ChatAttachmentsGalleryImage
+										image={line.media}
+										imageClass="mt-2 mb-2 h-auto max-w-full rounded-lg"
 									/>
 								{/if}
 							{/if}

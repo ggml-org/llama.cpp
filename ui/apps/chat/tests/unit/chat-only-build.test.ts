@@ -1,6 +1,8 @@
 // A chat-only build (VITE_PUBLIC_AGENTIC=false) offers no tools, no MCP and no
-// agentic settings, and a full build offers them only for a server that has
-// them. The flag is read when the constants load, so each case loads them fresh.
+// agentic settings. A full build always gives the model the tools that run in
+// the browser, and shows tools, MCP and their settings only for a server that
+// offers its own. The flag is read when the constants load, so each case loads
+// them fresh.
 
 // loaded once up front, so the first case's fresh load is not the cold one
 import '#lib/constants/index.ts';
@@ -19,81 +21,128 @@ afterEach(() => {
 	vi.resetModules();
 });
 
-describe('chat-only build', () => {
+// each case loads the modules again, which takes a while
+describe('chat-only build', { timeout: 30_000 }, () => {
 	it('is off unless the build sets the flag to false', async () => {
-		expect((await loadConstants()).AGENTIC_ENABLED).toBe(true);
-		expect((await loadConstants('true')).AGENTIC_ENABLED).toBe(true);
-		expect((await loadConstants('false')).AGENTIC_ENABLED).toBe(false);
+		const flag = async (agentic?: string) => {
+			vi.resetModules();
+
+			if (agentic !== undefined) vi.stubEnv('VITE_PUBLIC_AGENTIC', agentic);
+
+			return (await import('#lib/constants/app.constants.ts')).AGENT_ENABLED;
+		};
+
+		expect(await flag()).toBe(true);
+		expect(await flag('true')).toBe(true);
+		expect(await flag('false')).toBe(false);
+	});
+
+	it('is composed without the MCP extension', async () => {
+		vi.resetModules();
+
+		const full = await import('#lib/extensions/builtin.ts');
+
+		expect(full.BUILT_IN_EXTENSIONS.map((extension) => extension.id)).toContain('mcp');
+
+		vi.resetModules();
+		vi.stubEnv('VITE_PUBLIC_AGENTIC', 'false');
+
+		const chatOnly = await import('#lib/extensions/builtin.ts');
+
+		expect(chatOnly.BUILT_IN_EXTENSIONS).toEqual([]);
+	});
+
+	it('has MCP in a full build whatever the server offers', async () => {
+		vi.resetModules();
+
+		const { BUILT_IN_EXTENSIONS } = await import('#lib/extensions/builtin.ts');
+
+		expect(BUILT_IN_EXTENSIONS.find((extension) => extension.id === 'mcp')).toBeDefined();
 	});
 
 	it('gives the tools store no tools', async () => {
 		vi.resetModules();
 		vi.stubEnv('VITE_PUBLIC_AGENTIC', 'false');
 
-		const { agenticMode } = await import('#lib/stores/agentic-mode.svelte.ts');
+		const { agentMode } = await import('#lib/stores/agent-mode.svelte.ts');
 		const { toolsStore } = await import('#lib/stores/tools.svelte.ts');
 
 		// even for a server that offers its tools
-		agenticMode.serverHasTools = true;
+		agentMode.serverHasTools = true;
 
-		expect(agenticMode.enabled).toBe(false);
+		expect(agentMode.enabled).toBe(false);
 		expect(toolsStore.allTools).toEqual([]);
 		expect(toolsStore.getEnabledToolsForLLM()).toEqual([]);
 	});
 });
 
-describe('agentic mode', () => {
-	it('is on only for a server that offers its tools or its proxy', async () => {
+describe('agent mode', { timeout: 30_000 }, () => {
+	it('always runs with the browser tools, whatever the server offers', async () => {
 		vi.resetModules();
 
-		const { agenticMode } = await import('#lib/stores/agentic-mode.svelte.ts');
-		const { serverStore } = await import('#lib/stores/llama-server.svelte.ts');
-		const { toolsStore } = await import('#lib/stores/tools.svelte.ts');
-
-		expect(agenticMode.enabled).toBe(false);
-		expect(toolsStore.allTools).toEqual([]);
-
-		agenticMode.serverHasTools = true;
-
-		expect(agenticMode.enabled).toBe(true);
-		expect(toolsStore.allTools.length).toBeGreaterThan(0);
-
-		agenticMode.serverHasTools = false;
-		serverStore.props = { cors_proxy_enabled: true } as typeof serverStore.props;
-
-		expect(agenticMode.enabled).toBe(true);
-	});
-
-	it('is on with the browser tools alone for a server started with --ui-agent', async () => {
-		vi.resetModules();
-
-		const { agenticMode } = await import('#lib/stores/agentic-mode.svelte.ts');
+		const { agentMode } = await import('#lib/stores/agent-mode.svelte.ts');
 		const { ToolSource } = await import('#lib/enums/index.ts');
-		const { serverStore } = await import('#lib/stores/llama-server.svelte.ts');
 		const { toolsStore } = await import('#lib/stores/tools.svelte.ts');
+		const { activateBuiltInTools } = await import('../helpers/built-in-tools');
 
-		serverStore.props = { ui_agent: true } as typeof serverStore.props;
+		await activateBuiltInTools();
 
-		expect(agenticMode.enabled).toBe(true);
+		expect(agentMode.enabled).toBe(true);
+		expect(agentMode.fromServer).toBe(false);
 		expect(toolsStore.allTools.length).toBeGreaterThan(0);
 		expect(toolsStore.allTools.every((tool) => tool.source === ToolSource.BROWSER)).toBe(true);
 	});
 
-	it('leaves the Tools and Agentic settings, Enable MCP among them, out when it is off', async () => {
+	it('shows the tools only for a server that offers its tools or its proxy', async () => {
+		vi.resetModules();
+
+		const { agentMode } = await import('#lib/stores/agent-mode.svelte.ts');
+		const { serverStore } = await import('#lib/stores/llama-server.svelte.ts');
+
+		expect(agentMode.fromServer).toBe(false);
+
+		agentMode.serverHasTools = true;
+
+		expect(agentMode.fromServer).toBe(true);
+
+		agentMode.serverHasTools = false;
+		serverStore.props = { cors_proxy_enabled: true } as typeof serverStore.props;
+
+		expect(agentMode.fromServer).toBe(true);
+	});
+
+	it('keeps the Agent settings for a server that runs agents, and leaves the tools to the panel', async () => {
 		const c = await loadConstants();
-		const slugs = (agentic: boolean) => c.settingsChatSections(agentic).map((s) => s.slug);
-		const keys = (agentic: boolean) =>
-			c.settingsChatSections(agentic).flatMap((s) => (s.fields ?? []).map((field) => field.key));
+		const slugs = (agent: boolean) =>
+			c.settingsAdvancedSections(agent).map((section) => section.slug);
+		const keys = (agent: boolean) =>
+			c
+				.settingsAdvancedSections(agent)
+				.flatMap((section) => (section.fields ?? []).map((field) => field.key));
 		const { AGENTIC, TOOLS } = c.SETTINGS_SECTION_SLUGS;
 
-		expect(slugs(true)).toEqual(expect.arrayContaining([TOOLS, AGENTIC]));
+		// the tools have no settings section of their own: the tools panel beside the chat
+		// form covers them in every chat, agent or not
+		expect(slugs(true)).not.toContain(TOOLS);
 		expect(slugs(false)).not.toContain(TOOLS);
+		expect(slugs(true)).toContain(AGENTIC);
+		// a plain chat has no agent to set up
 		expect(slugs(false)).not.toContain(AGENTIC);
-		expect(slugs(false).length).toBeGreaterThan(0);
+		expect(keys(false)).not.toContain(c.SETTINGS_KEYS.AGENTIC_MAX_TURNS);
+		expect(keys(false)).not.toContain(c.SETTINGS_KEYS.MENTION_SEARCH_MAX_DEPTH);
 
-		expect(keys(true)).toContain(c.SETTINGS_KEYS.ENABLE_MCP);
-		expect(keys(false)).not.toContain(c.SETTINGS_KEYS.ENABLE_MCP);
+		expect(c.SETTINGS_FEATURE_FIELDS.map((field) => field.key)).toContain(
+			c.SETTINGS_KEYS.ENABLE_MCP
+		);
 
 		expect(c.attachmentTooltipText(false)).not.toMatch(/tools|MCP/i);
+		expect(c.attachmentTooltipText(true, false)).not.toMatch(/MCP/i);
+	});
+
+	it('leaves the Agent settings out of a chat-only build', async () => {
+		const c = await loadConstants('false');
+		const slugs = c.settingsAdvancedSections(true).map((section) => section.slug);
+
+		expect(slugs).not.toContain(c.SETTINGS_SECTION_SLUGS.AGENTIC);
 	});
 });

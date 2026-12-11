@@ -1,20 +1,25 @@
 import '../src/app.css';
 import { MEDIA_QUERIES } from '#lib/constants/pwa.constants.ts';
-import { agenticMode } from '#lib/stores/agentic-mode.svelte.ts';
+import { agentMode } from '#lib/stores/agent-mode.svelte.ts';
 // the docs pages' styles, shared with the library's Storybook
 import '../../../lib/ui/.storybook/docs.css';
+import { activateBuiltInExtensions } from '../tests/stories/helpers/extensions';
 import { applyColorScheme } from './color-scheme';
+import { installDefaultFakeApi } from './fake-api';
 import ModeWatcherDecorator from './decorators/ModeWatcherDecorator.svelte';
 import TooltipProviderDecorator from './decorators/TooltipProviderDecorator.svelte';
 import type { Preview } from '@storybook/sveltekit';
 
 // the stories show the app as with a llama-server started with --agent
-agenticMode.serverHasTools = true;
+agentMode.serverHasTools = true;
 
+installDefaultFakeApi();
 applyColorScheme();
 window.matchMedia(MEDIA_QUERIES.PREFERS_DARK).addEventListener('change', applyColorScheme);
 
 const preview: Preview = {
+	// the app switches its extensions on at startup; the stories get them the same way, once
+	beforeAll: activateBuiltInExtensions,
 	parameters: {
 		controls: {
 			matchers: {

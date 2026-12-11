@@ -29,15 +29,26 @@
 static std::function<void(int)> shutdown_handler;
 static std::atomic_flag is_terminating = ATOMIC_FLAG_INIT;
 
-static inline void signal_handler(int signal) {
+#if !defined (_WIN32)
+// shutdown_handler locks mutexes, so it cannot run inside a signal handler
+// the signal handler wakes up server_signal_handlers, which calls shutdown_handler
+// never freed, so a late signal cannot use a destroyed waiter
+static server_fd_waiter * signal_waiter = nullptr;
+static std::atomic<int> signal_received{0};
+#endif
+
+static void signal_handler(int signal) {
     if (is_terminating.test_and_set()) {
         // in case it hangs, we can force terminate the server by hitting Ctrl+C twice
         // this is for better developer experience, we can remove when the server is stable enough
-        fprintf(stderr, "Received second interrupt, terminating immediately.\n");
-        exit(1);
+        server_signal_exit("Received second interrupt, terminating immediately.\n");
     }
-
+#if defined (_WIN32)
+    // the console handler runs on its own thread, so it can call shutdown_handler directly
     shutdown_handler(signal);
+#else
+    server_signal_notify(*signal_waiter, signal_received, signal);
+#endif
 }
 
 // how the server is run; everything is on when it is the llama-server binary
@@ -342,21 +353,50 @@ static bool server_setup_features(
     return true;
 }
 
-static void server_install_signal_handlers() {
+// must be declared after the variables used by shutdown_handler, so the thread is joined before they are destroyed
+struct server_signal_handlers {
+    std::thread th;
+    std::atomic<bool> stopping{false};
+
+    void install() {
 #if defined (__unix__) || (defined (__APPLE__) && defined (__MACH__))
-    struct sigaction sigint_action;
-    sigint_action.sa_handler = signal_handler;
-    sigemptyset (&sigint_action.sa_mask);
-    sigint_action.sa_flags = 0;
-    sigaction(SIGINT, &sigint_action, NULL);
-    sigaction(SIGTERM, &sigint_action, NULL);
+        if (signal_waiter == nullptr) {
+            signal_waiter = new server_fd_waiter();
+        }
+        th = std::thread([this]() {
+            std::vector<bool> ready;
+            while (!stopping.load()) {
+                signal_waiter->wait({}, ready, -1);
+                const int signal = signal_received.exchange(0);
+                if (signal != 0) {
+                    shutdown_handler(signal);
+                }
+            }
+        });
+        struct sigaction sigint_action;
+        sigint_action.sa_handler = signal_handler;
+        sigemptyset (&sigint_action.sa_mask);
+        sigint_action.sa_flags = 0;
+        sigaction(SIGINT, &sigint_action, NULL);
+        sigaction(SIGTERM, &sigint_action, NULL);
 #elif defined (_WIN32)
-    auto console_ctrl_handler = +[](DWORD ctrl_type) -> BOOL {
-        return (ctrl_type == CTRL_C_EVENT || ctrl_type == CTRL_BREAK_EVENT) ? (signal_handler(SIGINT), true) : false;
-    };
-    SetConsoleCtrlHandler(reinterpret_cast<PHANDLER_ROUTINE>(console_ctrl_handler), true);
+        auto console_ctrl_handler = +[](DWORD ctrl_type) -> BOOL {
+            return (ctrl_type == CTRL_C_EVENT || ctrl_type == CTRL_BREAK_EVENT) ? (signal_handler(SIGINT), true) : false;
+        };
+        SetConsoleCtrlHandler(reinterpret_cast<PHANDLER_ROUTINE>(console_ctrl_handler), true);
 #endif
-}
+    }
+
+    ~server_signal_handlers() {
+#if defined (__unix__) || (defined (__APPLE__) && defined (__MACH__))
+        if (th.joinable()) {
+            stopping.store(true);
+            signal_waiter->wake();
+            th.join();
+        }
+#endif
+    }
+};
 
 // once the HTTP server listens: log the addresses and spawn llama-connect if asked, so the port is
 // bound and the child startup health check reaches us. the destructor of connect_proc stops it
@@ -372,7 +412,7 @@ static bool server_on_listening(server_http_context & ctx_http, const common_par
     return true;
 }
 
-// throttled download progress, shared by the download worker and single-model mode
+// throttled download progress, shared by the download worker and the model instances
 struct server_download_progress : public common_download_callback {
     // called under the lock, the files are downloaded in parallel threads
     std::function<void(const common_download_progress &)> on_progress;
@@ -407,6 +447,22 @@ struct server_download_progress : public common_download_callback {
     }
 };
 
+// download messages a child sends to the router, see server_models::handle_child_state()
+static void server_notify_download_progress(server_role & role, const common_download_progress & p) {
+    role.notify_to_router(server_state_to_str(SERVER_STATE_DOWNLOADING), {
+        {"url", p.url},
+        {"downloaded", p.downloaded},
+        {"total", p.total},
+    });
+}
+
+// ends the download phase; the router acts on the role of the child that sent it
+static void server_notify_download_result(server_role & role, bool ok) {
+    role.notify_to_router(server_state_to_str(SERVER_STATE_DOWNLOADING), {
+        {"result", ok ? "download_finished" : "download_failed"},
+    });
+}
+
 //
 // download worker: a child of the router that pulls a model into the cache and reports the progress
 //
@@ -421,11 +477,7 @@ static int server_run_download(common_params & params, server_role & role) {
 
     server_download_progress dl;
     dl.on_progress = [&role](const common_download_progress & p) {
-        role.notify_to_router(server_state_to_str(SERVER_STATE_DOWNLOADING), {
-            {"url", p.url},
-            {"downloaded", p.downloaded},
-            {"total", p.total},
-        });
+        server_notify_download_progress(role, p);
     };
     dl.should_stop = [cancelled]() {
         return cancelled->load(std::memory_order_relaxed);
@@ -441,9 +493,7 @@ static int server_run_download(common_params & params, server_role & role) {
         ok = false;
     }
 
-    role.notify_to_router(server_state_to_str(SERVER_STATE_DOWNLOADING), {
-        {"result", ok ? "download_finished" : "download_failed"},
-    });
+    server_notify_download_result(role, ok);
 
     // router should send CMD_ROUTER_TO_CHILD_EXIT after receiving the result
     if (signal_thread.joinable()) {
@@ -611,8 +661,9 @@ static int server_run_router(common_params & params, int argc, char ** argv, con
         return 1;
     }
 
+    server_signal_handlers sig_handlers;
     if (opts.install_signal_handlers) {
-        server_install_signal_handlers();
+        sig_handlers.install();
     }
 
     server_connect connect_proc;
@@ -698,6 +749,14 @@ static int server_run_instance(common_params & params, server_role & role, commo
         llama_backend_free();
     };
 
+    // set before the model loads: a stop request during loading makes start_loop() return at once
+    shutdown_handler = [&](int) {
+        sse_stopping.store(true);
+        mcp_mgr.shutdown();
+        // this will unblock start_loop()
+        ctx_server.terminate();
+    };
+
     // start the HTTP server before downloading and loading the model to be able to serve /health and /models/sse requests
     if (!ctx_http.start()) {
         clean_up();
@@ -705,9 +764,9 @@ static int server_run_instance(common_params & params, server_role & role, commo
         return 1;
     }
 
-    // -hf / docker: download if needed and resolve the local path. a child resolves what the router downloaded
+    // -hf / docker: download if needed and resolve the local path; a router child relays the transfer to the router, a single-model server to its own SSE clients
     if (opts.resolve_model) {
-        json progress = json::object(); // url -> {done, total}, the same shape as the router sends
+        json progress = json::object(); // url -> {done, total}, empty when nothing was downloaded
         server_download_progress dl;
         dl.on_progress = [&](const common_download_progress & p) {
             if (p.total == 0) {
@@ -717,15 +776,28 @@ static int server_run_instance(common_params & params, server_role & role, commo
                 {"done",  p.downloaded},
                 {"total", p.total},
             };
-            notify("download_progress", {{"progress", progress}});
+            if (managed) {
+                server_notify_download_progress(role, p);
+            } else {
+                notify("download_progress", {{"progress", progress}});
+            }
         };
         try {
-            common_models_handler_apply(models_handler, params, managed ? nullptr : &dl);
+            common_models_handler_apply(models_handler, params, &dl);
             if (!progress.empty()) {
-                notify("download_finished");
+                if (managed) {
+                    // the router ends the download feed, the instance keeps loading the model
+                    server_notify_download_result(role, true);
+                } else {
+                    notify("download_finished");
+                }
             }
         } catch (const std::exception & e) {
             SRV_ERR("failed to download model: %s\n", e.what());
+            if (managed) {
+                // unconditional: the router client must see the result even when no file was downloaded yet
+                server_notify_download_result(role, false);
+            }
             notify("download_failed");
             notify_status(SERVER_MODEL_STATUS_UNLOADED, {{"exit_code", 1}});
             clean_up();
@@ -777,15 +849,9 @@ static int server_run_instance(common_params & params, server_role & role, commo
         notify_status(SERVER_MODEL_STATUS_LOADED, data);
     }
 
-    shutdown_handler = [&](int) {
-        sse_stopping.store(true);
-        mcp_mgr.shutdown();
-        // this will unblock start_loop()
-        ctx_server.terminate();
-    };
-
+    server_signal_handlers sig_handlers;
     if (opts.install_signal_handlers) {
-        server_install_signal_handlers();
+        sig_handlers.install();
     }
 
     server_connect connect_proc;

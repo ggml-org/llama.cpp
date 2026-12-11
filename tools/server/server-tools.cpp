@@ -2826,6 +2826,13 @@ struct server_mcp_tool : server_tool {
 
     std::string type() const override { return "mcp"; }
 
+    // names the server, so a client can group its tools without splitting <server>_<tool>
+    json to_json() const override {
+        json res = server_tool::to_json();
+        res["mcp_server"] = server_name;
+        return res;
+    }
+
     json get_definition() const override {
         json schema = def.input_schema;
         if (schema.is_null() || !schema.is_object()) {

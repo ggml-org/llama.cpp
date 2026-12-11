@@ -12,7 +12,7 @@
 	import type { ModelsDiscoverSizeRange } from '#lib/stores/models-discover/index.svelte.ts';
 	import type { HfModelInfo, HfModelSiblingRef } from '#lib/types/huggingface.js';
 	import type {
-		ModelDownloadProgress,
+		ModelDownloadFilesProgress,
 		ModelModalities,
 		ModelSidecarBadge
 	} from '#lib/types/models.js';
@@ -48,7 +48,7 @@
 		download?: {
 			isPaused: boolean;
 			/** Live while the download runs, frozen while it is paused. */
-			progress: ModelDownloadProgress | null;
+			progress: ModelDownloadFilesProgress | null;
 			repoWithTag: string;
 			/** Ask the list to confirm cancelling; the list owns the single dialog. */
 			onRequestCancel?: (repoWithTag: string) => void;
