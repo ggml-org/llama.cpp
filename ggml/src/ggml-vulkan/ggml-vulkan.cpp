@@ -5011,6 +5011,34 @@ static bool ggml_vk_has_rebar(const vk::PhysicalDevice & physical_device) {
 
 static void ggml_vk_device_start_keepalive(vk_device& device);
 
+// a device that a backend or a buffer still holds is kept, a static destructor may free them after this handler
+static void ggml_vk_instance_free() {
+    for (vk_device & device : vk_instance.devices) {
+        if (device == nullptr) {
+            continue;
+        }
+        // the device holds itself through its buffer type and through the buffers it owns
+        const long n_self = 1 + (device->sync_staging ? 1 : 0) + (device->iq_grid_buf ? 1 : 0);
+        if (device.use_count() != 1 + n_self) {
+            return;
+        }
+    }
+
+    for (vk_device & device : vk_instance.devices) {
+        if (device == nullptr) {
+            continue;
+        }
+        device->device.waitIdle();
+        delete (ggml_backend_vk_buffer_type_context *) device->buffer_type.context;
+        device->buffer_type.context = nullptr;
+        ggml_vk_destroy_buffer(device->sync_staging);
+        ggml_vk_destroy_buffer(device->iq_grid_buf);
+        device.reset();
+    }
+
+    vk_instance.instance.destroy();
+}
+
 vk_device ggml_vk_get_device(size_t idx) {
     VK_LOG_DEBUG("ggml_vk_get_device(" << idx << ")");
 
@@ -6075,6 +6103,15 @@ vk_device ggml_vk_get_device(size_t idx) {
 
         // publish the device only when it is fully built
         vk_instance.devices[idx] = device;
+
+#ifndef _WIN32
+        // registered after the driver is loaded, so that it runs before the exit handlers of the driver
+        static bool instance_free_registered = false;
+        if (!instance_free_registered) {
+            instance_free_registered = true;
+            atexit(ggml_vk_instance_free);
+        }
+#endif
 
         return device;
     }
