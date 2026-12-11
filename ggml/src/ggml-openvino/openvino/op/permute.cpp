@@ -9,6 +9,7 @@
 #include <openvino/op/add.hpp>
 #include <openvino/op/concat.hpp>
 #include <openvino/op/constant.hpp>
+#include <openvino/op/parameter.hpp>
 #include <openvino/op/reshape.hpp>
 #include <openvino/op/slice.hpp>
 #include <openvino/op/transpose.hpp>
@@ -131,9 +132,19 @@ OutputVector translate_permute(const NodeContext & context) {
         }
         auto split_lengths = std::make_shared<ov::op::v0::Concat>(
             ov::OutputVector{attention_size, ov::op::v0::Constant::create(ov::element::i64, {1}, {-1})}, 0);
-        auto tokens = std::make_shared<ov::op::v1::VariadicSplit>(
-            src, ov::op::v0::Constant::create(ov::element::i64, {}, {1}), split_lengths);
-        res = std::make_shared<ov::op::v1::Transpose>(tokens->output(0),
+        Output<Node> tokens = std::make_shared<ov::op::v1::VariadicSplit>(
+                                  src, ov::op::v0::Constant::create(ov::element::i64, {}, {1}), split_lengths)
+                                  ->output(0);
+        const auto & cache_ps = src.get_partial_shape();
+        if (ov::is_type<ov::op::v0::Parameter>(src.get_node()) && cache_ps[2].is_static() && cache_ps[3].is_static()) {
+            // The cache is only read in this graph (e.g. an MTP draft reading the target's KV), so no
+            // StatelessKVFusion absorbs the VariadicSplit, and the GPU plugin then loses the static head dims of its
+            // output. Restore them, or SDPA falls back to the reference kernel.
+            const std::vector<int64_t> shape{0, -1, cache_ps[2].get_length(), cache_ps[3].get_length()};
+            tokens = std::make_shared<ov::op::v1::Reshape>(
+                tokens, ov::op::v0::Constant::create(ov::element::i64, {4}, shape), true);
+        }
+        res = std::make_shared<ov::op::v1::Transpose>(tokens,
                                                       ov::op::v0::Constant::create(ov::element::i64, {4}, perm_values));
     } else {
         auto perm = ov::op::v0::Constant::create(ov::element::i64, {4}, perm_values);
