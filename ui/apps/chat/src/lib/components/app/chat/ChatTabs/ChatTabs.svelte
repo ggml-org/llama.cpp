@@ -60,6 +60,28 @@
 		void tabsStore.close(id, id === activeId, view);
 	}
 
+	/**
+	 * ⌘W (Ctrl+W) closes the active tab, as in a browser, while there is one to close: a
+	 * conversation, or a new-chat tab beside others. Closing the last conversation lands on a new
+	 * chat, and the next ⌘W is left alone, for the window to close. A browser keeps the shortcut
+	 * to itself, so this only takes effect in an app window that hands it to the page first, like
+	 * the Llama app's.
+	 */
+	function handleCloseShortcut(event: KeyboardEvent) {
+		const isCloseShortcut =
+			event.key.toLowerCase() === 'w' &&
+			(event.metaKey || event.ctrlKey) &&
+			!event.shiftKey &&
+			!event.altKey;
+
+		if (!isCloseShortcut || event.defaultPrevented || !activeId) return;
+
+		if (activeId === NEW_CHAT_TAB_ID && view.ids.length <= 1) return;
+
+		event.preventDefault();
+		handleClose(activeId);
+	}
+
 	function handleStop(id: string, event: MouseEvent) {
 		event.stopPropagation();
 		void chatStore.stopGenerationForChat(id);
@@ -153,6 +175,8 @@
 		/>
 	</ContextMenuActions>
 {/snippet}
+
+<svelte:window onkeydown={handleCloseShortcut} />
 
 <nav
 	aria-label="Open conversations"
