@@ -1214,6 +1214,35 @@ static void test_sched_grow_graph_size() {
     GGML_ASSERT(x->buffer != NULL);
 }
 
+// a tensor assigned to a backend before the scheduler grows keeps its backend
+static void test_sched_grow_graph_size_keeps_assignment() {
+    dummy_backend backend_0 = dummy_backend_init(SIZE_MAX);
+    dummy_backend backend_1 = dummy_backend_init(SIZE_MAX);
+    ggml_backend_t             backends[2] = { &backend_0.context->backend, &backend_1.context->backend };
+    ggml_backend_buffer_type_t bufts[2]    = { &backend_0.buffer_type,      &backend_1.buffer_type      };
+
+    ggml_backend_sched_ptr sched(ggml_backend_sched_new(backends, bufts, 2, 16, false, false));
+
+    auto [ctx, graph, ctx_ptr] = make_context();
+    ggml_tensor * x = make_input_with_size(ctx, 64);
+    ggml_tensor * assigned = nullptr;
+    for (int i = 0; i < 40; i++) {
+        x = ggml_scale(ctx, x, 2.0f);
+        if (i == 20) {
+            assigned = x;
+        }
+    }
+    ggml_set_output(x);
+    ggml_build_forward_expand(graph, x);
+    GGML_ASSERT(graph->n_nodes + graph->n_leafs > 16);
+
+    ggml_backend_sched_reset(sched.get());
+    // the last backend is the default one, assign to the other one
+    ggml_backend_sched_set_tensor_backend(sched.get(), assigned, backends[0]);
+    GGML_ASSERT(ggml_backend_sched_alloc_graph(sched.get(), graph));
+    GGML_ASSERT(ggml_backend_sched_get_tensor_backend(sched.get(), assigned) == backends[0]);
+}
+
 static void run(const char * name, void (*f)()) {
     printf("%s ", name);
     fflush(stdout);
@@ -1238,6 +1267,7 @@ int main() {
     run("test_graph_optimize_alloc_dep", test_graph_optimize_alloc_dep);
     run("test_graph_optimize_scratch", test_graph_optimize_scratch);
     run("test_sched_grow_graph_size", test_sched_grow_graph_size);
+    run("test_sched_grow_graph_size_keeps_assignment", test_sched_grow_graph_size_keeps_assignment);
     run("test_buft_alloc_buffer_n_single_buffer", test_buft_alloc_buffer_n_single_buffer);
     run("test_buft_alloc_buffer_n_multi_buffer", test_buft_alloc_buffer_n_multi_buffer);
     run("test_buft_alloc_buffer_n_zero_size", test_buft_alloc_buffer_n_zero_size);
