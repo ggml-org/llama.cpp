@@ -9561,6 +9561,7 @@ struct test_topk_moe : public test_case {
     ggml_tensor * logits {};
     ggml_tensor * exp_probs_b {};
     const bool norm_bias;
+    const float norm_min;
     ggml_tensor * weights {};
     ggml_tensor * selected_experts {};
 
@@ -9571,7 +9572,8 @@ struct test_topk_moe : public test_case {
                   MoeGatingFunc          gating_func     = GATING_FUNC_SOFTMAX,
                   float                  scale_w         = 0.0f,
                   int                    n_expert_groups = 1,
-                  bool                   norm_bias       = false) :
+                  bool                   norm_bias       = false,
+                  float                  norm_min        = 6.103515625e-5f) :
         ne(ne),
         n_expert_used(n_expert_used),
         with_norm(with_norm),
@@ -9579,14 +9581,15 @@ struct test_topk_moe : public test_case {
         gating_func(gating_func),
         scale_w(scale_w),
         n_expert_groups(n_expert_groups),
-        norm_bias(norm_bias) {
+        norm_bias(norm_bias),
+        norm_min(norm_min) {
         GGML_ASSERT(n_expert_used <= ne[0]);
         GGML_ASSERT(ne[0] % n_expert_groups == 0);
         GGML_ASSERT(n_expert_used <= ne[0] / n_expert_groups);
         GGML_ASSERT(!norm_bias || with_norm);
     }
 
-    std::string vars() override { return VARS_TO_STR8(ne, n_expert_used, with_norm, norm_bias, bias_probs, gating_func, scale_w, n_expert_groups); }
+    std::string vars() override { return VARS_TO_STR9(ne, n_expert_used, with_norm, norm_bias, norm_min, bias_probs, gating_func, scale_w, n_expert_groups); }
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
@@ -9747,7 +9750,7 @@ struct test_topk_moe : public test_case {
             if (norm_bias) {
                 weights_sum = ggml_scale_bias(ctx, weights_sum, 1.0f, 1e-20f);
             } else {
-                weights_sum = ggml_clamp(ctx, weights_sum, 6.103515625e-5, INFINITY);
+                weights_sum = ggml_clamp(ctx, weights_sum, norm_min, INFINITY);
             }
             weights = ggml_div(ctx, weights, weights_sum); // [n_expert_used, n_tokens]
             weights = ggml_reshape_3d(ctx, weights, 1, n_expert_used, n_tokens);
@@ -9774,6 +9777,52 @@ struct test_topk_moe : public test_case {
         std::sort(a2.begin(), a2.end());
         std::sort(b2.begin(), b2.end());
         return nmse(a2.data(), b2.data(), n);
+    }
+};
+
+struct test_topk_moe_norm_min : public test_topk_moe {
+    const std::array<float, 4> selected_logits = { -1.0f, -64.0f, -88.0f, -120.0f };
+
+    explicit test_topk_moe_norm_min(float norm_min) :
+        test_topk_moe({8, 4, 1, 1}, 1, true, true, GATING_FUNC_SOFTMAX, 0.0f, 1, false, norm_min) {}
+
+    void initialize_tensors(ggml_context *) override {
+        float data[4][8] = {};
+        for (size_t i = 0; i < selected_logits.size(); ++i) {
+            data[i][1] = selected_logits[i];
+        }
+        const float bias[8] = { 0.0f, 2.0f };
+        ggml_backend_tensor_set(logits, data, 0, sizeof(data));
+        ggml_backend_tensor_set(exp_probs_b, bias, 0, sizeof(bias));
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        test_topk_moe::build_graph(ctx);
+        ggml_tensor * ids = ggml_cast(ctx, selected_experts, GGML_TYPE_F32);
+        return ggml_concat(ctx, ggml_reshape_2d(ctx, weights, 1, ne[1]), ids, 0);
+    }
+
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return {}; }
+
+    double err(const float * a, const float * b, size_t n) override {
+        GGML_ASSERT(n == 2 * selected_logits.size());
+        const double min_normal = std::numeric_limits<float>::min();
+        for (size_t i = 0; i < selected_logits.size(); ++i) {
+            const double exp_logit = std::exp(double(selected_logits[i]));
+            const double prob = exp_logit / (7.0 + exp_logit);
+            const double divisor = std::max(prob, double(norm_min));
+            const double expected = prob / divisor;
+            // Backends can flush a subnormal probability or weight to zero.
+            const double atol = prob < min_normal ? min_normal / divisor : min_normal;
+            const double tol = atol + 2e-5 * expected;
+            for (const float * out : {a, b}) {
+                if (out[2*i + 1] != 1.0f || std::abs(out[2*i] - expected) > tol) {
+                    printf("row %zu: expert=%g (expected 1) weight=%g (expected %g) ", i, out[2*i + 1], out[2*i], expected);
+                    return 1.0;
+                }
+            }
+        }
+        return 0.0;
     }
 };
 
@@ -16665,6 +16714,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
                 }
             }
         }
+    }
+
+    for (float norm_min : {0x1p-90f, 1e-12f, 0.5f, 1.5f, 0x1p90f}) {
+        test_cases.emplace_back(new test_topk_moe_norm_min(norm_min));
     }
 
     // the sum is adjusted with an additive bias instead of a lower clamp (DeepSeek-V4.1)

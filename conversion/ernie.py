@@ -87,6 +87,10 @@ class Ernie4_5MoeModel(Ernie4_5Model):
         super().set_gguf_parameters()
         self.gguf_writer.add_expert_count(self.hparams["moe_num_experts"])
         self.gguf_writer.add_expert_used_count(self.hparams["moe_k"])
+        norm_min = self.hparams.get("moe_norm_min", 1e-12)
+        if type(norm_min) not in (int, float) or not 2.0 ** -90 <= norm_min <= 2.0 ** 90:
+            raise ValueError("moe_norm_min must be a number in [2^-90, 2^90] for float32 router normalization")
+        self.gguf_writer.add_expert_weights_norm_min(norm_min)
         self.gguf_writer.add_interleave_moe_layer_step(self.hparams["moe_layer_interval"])
         self.gguf_writer.add_leading_dense_block_count(self.hparams["moe_layer_start_index"])
         if (moe_intermediate_size := self.hparams.get("moe_intermediate_size")) is not None:

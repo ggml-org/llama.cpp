@@ -10,6 +10,12 @@ void llama_model_ernie4_5::load_arch_hparams(llama_model_loader & ml) {
         ml.get_key(LLM_KV_EXPERT_SHARED_FEED_FORWARD_LENGTH, hparams.n_ff_shexp, false);
         ml.get_key(LLM_KV_INTERLEAVE_MOE_LAYER_STEP,         hparams.n_moe_layer_step);
         ml.get_key(LLM_KV_LEADING_DENSE_BLOCK_COUNT,         hparams.n_layer_dense_lead, false);
+        hparams.has_expert_weights_norm_min = ml.get_key(LLM_KV_EXPERT_WEIGHTS_NORM_MIN, hparams.expert_weights_norm_min, false);
+        // Keep the divisor and its reciprocal normal and limit the effect of flushing small probabilities.
+        const float norm_min = hparams.expert_weights_norm_min;
+        if (!(norm_min >= 0x1p-90f && norm_min <= 0x1p90f)) {
+            throw std::runtime_error(ml.llm_kv(LLM_KV_EXPERT_WEIGHTS_NORM_MIN) + " must be in [2^-90, 2^90] for float32 router normalization");
+        }
     }
 
     switch (hparams.n_layer()) {

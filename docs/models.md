@@ -25,6 +25,10 @@ The Hugging Face platform provides a variety of online tools for converting, qua
 - Use the [GGUF-editor space](https://huggingface.co/spaces/CISCai/gguf-editor) to edit GGUF meta data in the browser (more info: https://github.com/ggml-org/llama.cpp/discussions/9268)
 - Use the [Inference Endpoints](https://ui.endpoints.huggingface.co/) to directly host `llama.cpp` in the cloud (more info: https://github.com/ggml-org/llama.cpp/discussions/9669)
 
+## ERNIE 4.5 MoE router normalization
+
+The converter writes `moe_norm_min` as `ernie4_5-moe.expert_weights_norm_min` (FLOAT32) and uses `1e-12` when the source config omits the field. The key sets the minimum divisor for the selected expert probabilities. Values from `2^-90` through `2^90` keep the divisor and its reciprocal in the normal float32 range with room for backends that flush subnormal probabilities or weights to zero. Existing GGUF files without this key keep the historical floor of `2^-14`.
+
 ## Exporting per-layer embeddings separately
 
 For models with a per-layer embedding (PLE) table, export the backbone and table from the same checkpoint:
