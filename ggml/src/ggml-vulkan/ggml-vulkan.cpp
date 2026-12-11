@@ -4879,6 +4879,13 @@ static bool ggml_vk_has_rebar(const vk::PhysicalDevice & physical_device) {
 
 static void ggml_vk_device_start_keepalive(vk_device& device);
 
+// Turnip on Adreno 6xx gives wrong results for the integer dot product (q8_1 matmul paths)
+// https://gitlab.freedesktop.org/mesa/mesa/-/work_items/17155
+// TODO: remove once that is fixed in Mesa
+static bool ggml_vk_integer_dot_broken(vk::DriverId driver_id, uint32_t device_id) {
+    return driver_id == vk::DriverId::eMesaTurnip && (device_id >> 24) == 6;
+}
+
 vk_device ggml_vk_get_device(size_t idx) {
     VK_LOG_DEBUG("ggml_vk_get_device(" << idx << ")");
 
@@ -5191,10 +5198,7 @@ vk_device ggml_vk_get_device(size_t idx) {
         device->integer_dot_mixed = shader_integer_dot_product_props.integerDotProduct4x8BitPackedMixedSignednessAccelerated;
         device->integer_dot_unsigned = shader_integer_dot_product_props.integerDotProduct4x8BitPackedUnsignedAccelerated;
         device->integer_dot_product = device->integer_dot_product && (device->integer_dot_signed || device->integer_dot_mixed);
-        // Turnip on Adreno 6xx gives wrong results for the mixed-signedness integer dot product (q8_1 matmul paths)
-        // https://gitlab.freedesktop.org/mesa/mesa/-/work_items/17155
-        // TODO: remove once that is fixed in Mesa
-        if (device->driver_id == vk::DriverId::eMesaTurnip && (device->properties.deviceID >> 24) == 6) {
+        if (ggml_vk_integer_dot_broken(device->driver_id, device->properties.deviceID)) {
             device->integer_dot_product = false;
         }
 
@@ -6172,7 +6176,8 @@ static void ggml_vk_print_gpu_info(size_t idx) {
     integer_dot_product = integer_dot_product
                        && (shader_integer_dot_product_props.integerDotProduct4x8BitPackedSignedAccelerated ||
                            shader_integer_dot_product_props.integerDotProduct4x8BitPackedMixedSignednessAccelerated)
-                       && shader_integer_dot_product_features.shaderIntegerDotProduct;
+                       && shader_integer_dot_product_features.shaderIntegerDotProduct
+                       && !ggml_vk_integer_dot_broken(driver_props.driverID, props2.properties.deviceID);
 
     coopmat_support = coopmat_support
 #if defined(GGML_VULKAN_COOPMAT_GLSLC_SUPPORT)
