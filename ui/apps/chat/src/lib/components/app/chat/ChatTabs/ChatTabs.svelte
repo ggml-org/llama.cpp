@@ -60,28 +60,6 @@
 		void tabsStore.close(id, id === activeId, view);
 	}
 
-	/**
-	 * ⌘W (Ctrl+W) closes the active tab, as in a browser, while there is one to close: a
-	 * conversation, or a new-chat tab beside others. Closing the last conversation lands on a new
-	 * chat, and the next ⌘W is left alone, for the window to close. A browser keeps the shortcut
-	 * to itself, so this only takes effect in an app window that hands it to the page first, like
-	 * the Llama app's.
-	 */
-	function handleCloseShortcut(event: KeyboardEvent) {
-		const isCloseShortcut =
-			event.key.toLowerCase() === 'w' &&
-			(event.metaKey || event.ctrlKey) &&
-			!event.shiftKey &&
-			!event.altKey;
-
-		if (!isCloseShortcut || event.defaultPrevented || !activeId) return;
-
-		if (activeId === NEW_CHAT_TAB_ID && view.ids.length <= 1) return;
-
-		event.preventDefault();
-		handleClose(activeId);
-	}
-
 	function handleStop(id: string, event: MouseEvent) {
 		event.stopPropagation();
 		void chatStore.stopGenerationForChat(id);
@@ -176,19 +154,12 @@
 	</ContextMenuActions>
 {/snippet}
 
-<svelte:window onkeydown={handleCloseShortcut} />
-
 <nav
 	aria-label="Open conversations"
 	class={[
-		// as wide as its tabs, so the fade behind them covers no more than they do; the max width
-		// below still caps it, and the tabs scroll past that
+		// as wide as its tabs, so the fade covers no more than they do
 		'group sticky hidden md:block w-fit chat-top-fade transition-[padding] duration-200 ease-in-out',
-		// with the title bar given to the page, in it, centered on the window buttons as tabs in a
-		// browser's title bar: over the drag region (z-20), which keeps the strip's bare
-		// background, and under the sidebar (z-26) and its toggle (z-30); and
-		// with the sidebar closed, clear of the buttons and the sidebar toggle beside them (the
-		// toggle ends 1.75rem past the title bar area's x, the column starts 3.5rem in)
+		// in the title bar strip, centered on the window buttons and clear of the sidebar toggle
 		deviceStore.isWindowControlsOverlay
 			? [
 					'top-0 z-25 md:-mt-(--titlebar-area-height) pt-[max(0px,calc((var(--titlebar-area-height)-2.5rem)/2))]',

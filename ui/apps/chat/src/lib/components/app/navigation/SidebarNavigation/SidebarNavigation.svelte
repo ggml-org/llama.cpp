@@ -96,10 +96,10 @@
 	);
 	// title bar given to the page: a key beside the window buttons toggles the sidebar, in place of the logo
 	const isTitlebarToggleShown = $derived(deviceStore.isWindowControlsOverlay && !isOnMobile);
-	// Chrome draws its window buttons where it likes, on a box of the theme color (the page
-	// background) that can't be see-through: there the sidebar stays below the title bar strip
-	// rather than running up under the buttons, and the toggle beside them stays shown
+	// Chrome paints an opaque box behind its window buttons: the sidebar stays below the strip there
 	const isChromeOverlay = $derived(isTitlebarToggleShown && deviceStore.isDesktopChromium);
+	// elsewhere the toggle shows on hover, as in a macOS sidebar
+	const isToggleOnHover = $derived(isTitlebarToggleShown && !isChromeOverlay);
 
 	/** Swaps between docked and floating without a transition, on the next frames. */
 	function snapDocked(docked: boolean, then?: () => void) {
@@ -608,15 +608,14 @@
 		}
 	}
 
-	/** Where the title bar toggle's strip and the open sidebar end, measured as they change rather
-	 *  than on every pointer move, which would force a layout per move while a reply streams. */
+	/** Where the toggle and the open sidebar end, measured on resize rather than per pointer move. */
 	let titlebarCorner = { bottom: 0, right: 0, sidebarRight: 0 };
 
 	$effect(() => {
 		const toggle = titlebarToggleEl;
 		const aside = asideEl;
 
-		if (!isTitlebarToggleShown || !toggle) return;
+		if (!isToggleOnHover || !toggle) return;
 
 		const measure = () => {
 			const { bottom, right } = toggle.getBoundingClientRect();
@@ -627,8 +626,6 @@
 				sidebarRight: aside?.getBoundingClientRect().right ?? right
 			};
 		};
-		// the toggle moves with the title bar (entering full screen resizes the window), the sidebar's
-		// edge with its width
 		const observer = new ResizeObserver(measure);
 
 		observer.observe(toggle);
@@ -645,15 +642,11 @@
 	});
 
 	/**
-	 * Shows the title bar's sidebar toggle while the pointer is near it, as in a macOS sidebar:
-	 * anywhere in the open sidebar's header, or in a corner around the window buttons and the
-	 * toggle while the sidebar is closed, reaching below the title bar so the pointer needn't
-	 * find the strip itself. Tracked from the pointer's position, not an element over the area,
-	 * which would take clicks from the page under it. A browser's title bar keeps pointer events
-	 * from its drag region, so there only the part below it reacts.
+	 * Shows the toggle while the pointer is in the open sidebar's header, or near the window buttons
+	 * while it is closed; tracked by position, since an element over the area would take its clicks.
 	 */
 	function trackTitlebarCorner({ clientX: x, clientY: y }: PointerEvent) {
-		if (!isTitlebarToggleShown) return;
+		if (!isToggleOnHover) return;
 
 		const { bottom, right, sidebarRight } = titlebarCorner;
 
@@ -696,11 +689,9 @@
 		bind:this={asideEl}
 		class={[
 			'fixed md:sticky top-0 left-0 md:left-0 md:ml-2 pt-2 z-0 w-(--sidebar-reveal)',
-			// over the chat's tabs (z-25) where it peeks over the page, when they sit in the title bar
+			// over the tabs in the title bar (z-25) while it peeks
 			isTitlebarToggleShown ? 'md:z-26' : 'md:z-20',
-			// with the title bar given to the page, up under the window buttons as in a macOS
-			// sidebar, which sit in its header, except in Chrome, below the strip; else right under
-			// the browser's title bar, or a little below the top
+			// up under the window buttons, below the strip in Chrome, else a little below the top
 			isChromeOverlay
 				? 'h-dvh md:top-[calc(var(--titlebar-area-height)+0.5rem)] md:mt-[calc(var(--titlebar-area-height)+0.5rem)] md:h-[calc(100dvh-var(--titlebar-area-height)-1.125rem)]'
 				: isFlushTop && !isTitlebarToggleShown
@@ -740,9 +731,7 @@
 			]}
 		>
 			{#if isTitlebarToggleShown}
-				<!-- the header the window buttons and the sidebar toggle sit in, centered in the title bar:
-				     the actions start a fixed distance below their center, whatever the title bar's height;
-				     in Chrome the sidebar starts below them, with no header -->
+				<!-- the header the window buttons and the toggle sit in -->
 				{#if !isChromeOverlay}
 					<div
 						aria-hidden="true"
@@ -925,15 +914,12 @@
 {/if}
 
 {#if isTitlebarToggleShown}
-	<!-- beside the window buttons, in the sidebar's header while it is open; out of the title bar's
-	     drag region. Shown while the pointer is near (see trackTitlebarCorner), and for keyboard focus
-	     too, so tabbing to it doesn't land on nothing; always in Chrome, whose title bar keeps the
-	     pointer from the page -->
+	<!-- beside the window buttons, out of the drag region; shown on hover and keyboard focus -->
 	<div
 		bind:this={titlebarToggleEl}
 		class={[
 			'titlebar-start fixed z-30 flex items-center transition-opacity duration-150 has-[:focus-visible]:opacity-100',
-			isChromeOverlay || isTitlebarCornerHovered ? 'opacity-100' : 'opacity-0'
+			!isToggleOnHover || isTitlebarCornerHovered ? 'opacity-100' : 'opacity-0'
 		]}
 	>
 		<!-- hover on the button itself, not the strip's full height, swaps the icon -->

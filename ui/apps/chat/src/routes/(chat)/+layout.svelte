@@ -23,15 +23,16 @@
 	});
 </script>
 
-<!-- the offset is the tab bar's full height (pt-3.25 + h-10), so the chat
-     column still fits the viewport and only scrolls when the messages overflow; in the title
-     bar strip, only what of the tab bar (h-10) the strip can't hold -->
+<!-- the tab bar's height (pt-3.25 + h-10), so the chat column still fits the viewport; in the
+     title bar strip, only what of it (h-10) the strip can't hold -->
 <div
-	class={showTabs
-		? deviceStore.isWindowControlsOverlay
-			? 'md:[--chat-tabs-height:max(0px,calc(2.5rem-var(--titlebar-area-height)))] md:[--chat-tabs-offset:max(0px,calc(2.5rem-var(--titlebar-area-height)))]'
-			: 'md:[--chat-tabs-height:3.3125rem] md:[--chat-tabs-offset:3.3125rem]'
-		: ''}
+	class={[
+		showTabs && 'md:[--chat-tabs-offset:var(--chat-tabs-height)]',
+		showTabs &&
+			(deviceStore.isWindowControlsOverlay
+				? 'md:[--chat-tabs-height:max(0px,calc(2.5rem-var(--titlebar-area-height)))]'
+				: 'md:[--chat-tabs-height:3.3125rem]')
+	]}
 >
 	{#if showTabs}
 		<ChatTabs />
