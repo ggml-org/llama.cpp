@@ -374,10 +374,9 @@ static constexpr __device__ int ggml_cuda_fattn_tile_get_nbatch_K(const int DKQ,
 }
 
 static constexpr __device__ int ggml_cuda_fattn_tile_get_stride_tile_K(const int nbatch_K_elems, const int cpy_ne) {
-    // Pad by cpy_ne (16B) only when nbatch_K_elems is an even multiple of cpy_ne (e.g. 32 -> 36 dwords).
-    // Odd multiples of cpy_ne (e.g. DKQ=112, nbatch_K=56 -> 28 half2s = 7*16B) are already conflict-free
-    // for 128-bit accesses, whereas adding +cpy_ne produces 32 dwords (128B) and max 8-way/15-way conflicts.
-    return nbatch_K_elems + ((nbatch_K_elems % (2*cpy_ne) == 0) ? cpy_ne : 0);
+    // Skip the +cpy_ne padding only when adding it lands on a multiple of 32 elements
+    // (128 bytes = 32 shared-memory banks, e.g. DKQ=112 with nbatch_K=56: 28 + 4 = 32).
+    return nbatch_K_elems + (((nbatch_K_elems + cpy_ne) % 32 == 0) ? 0 : cpy_ne);
 }
 
 #ifdef GGML_USE_HIP
