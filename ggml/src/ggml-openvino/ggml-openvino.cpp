@@ -2670,12 +2670,15 @@ static ggml_openvino_op_support is_op_supported_case(const ggml_tensor * op) {
             return {false, "SET_ROWS with non-contiguous output view is not supported"};
         }
         if (op->ne[0] == 256 && (op->src[0]->type == GGML_TYPE_Q4_K || op->src[0]->type == GGML_TYPE_Q5_K ||
-                                 op->src[0]->type == GGML_TYPE_Q4_1 || op->src[0]->type == GGML_TYPE_Q5_1)) {
+                                 op->src[0]->type == GGML_TYPE_Q4_1 || op->src[0]->type == GGML_TYPE_Q5_1 ||
+                                 op->src[0]->type == GGML_TYPE_Q3_K || op->src[0]->type == GGML_TYPE_IQ4_XS ||
+                                 op->src[0]->type == GGML_TYPE_IQ3_XXS || op->src[0]->type == GGML_TYPE_IQ3_S)) {
             // These are all f16-arithmetic dequant rounding errors that intermittently exceed the
             // tight 1e-7 NMSE threshold depending on the random test data (see ggml-quants.cpp
             // make_int8_weights/make_int4_weights: dequant is done in f16, not f32, to keep the
             // Convert/Subtract/Multiply chain fusable into GatherMatmulCompressed/FullyConnectedCompressed
-            // for the shared non-test code paths).
+            // for the shared non-test code paths). Q3_K, IQ4_XS, IQ3_XXS and IQ3_S also fold d and the
+            // integer group scale into one f16 scale per group, which rounds it by up to 2^-11.
             return {false, "GET_ROWS/SET_ROWS with ne[0] == 256 and type " + std::string(ggml_type_name(op->src[0]->type)) +
                            " rejected due to f16-arithmetic dequant rounding errors that intermittently exceed 1e-7 NMSE threshold"};
         }
