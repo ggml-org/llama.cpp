@@ -10,6 +10,7 @@
 #include "mtmd.h"
 #include "mtmd-helper.h"
 #include "mtmd-helper-common.h"
+#include "mtmd-helper-impl.h"
 #include "llama.h"
 #include "../src/llama-ext.h"
 
@@ -17,6 +18,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <numeric>
 #include <cinttypes>
 #include <climits>
 #include <vector>
@@ -309,11 +311,70 @@ static bool is_audio_file(const char * buf, size_t len) {
     return is_wav || is_mp3 || is_flac;
 }
 
+// the sinc kernel has one filter per output phase, a rate with a small common divisor with the target makes it huge
+static const size_t RESAMPLE_SINC_MAX_KERNEL = 1 << 22;
+static const int    RESAMPLE_SINC_ZEROS      = 6;
+
+static int resample_sinc_width(int n_old, int n_new) {
+    return (int) std::ceil(RESAMPLE_SINC_ZEROS * n_old / (std::min(n_old, n_new) * 0.99));
+}
+
+// the number of kernel values to resample from rate to target, rates must be > 0
+static size_t resample_sinc_kernel_size(int rate, int target) {
+    const int gcd   = std::gcd(rate, target);
+    const int n_old = rate / gcd;
+    const int n_new = target / gcd;
+    return (size_t) n_new * (size_t) (2 * resample_sinc_width(n_old, n_new) + n_old);
+}
+
+// mono pcm at rate resampled to target, as torchaudio.functional.resample does by default:
+// a Hann-windowed sinc over 6 zero crossings, cut at 0.99 of the lower Nyquist, one filter per output phase
+static std::vector<float> resample_sinc(const std::vector<float> & pcm, int rate, int target) {
+    const int     gcd   = std::gcd(rate, target);
+    const int     n_old = rate / gcd;
+    const int     n_new = target / gcd;
+    const int     zeros = RESAMPLE_SINC_ZEROS;
+    const double  cut   = std::min(n_old, n_new) * 0.99;
+    const int     width = resample_sinc_width(n_old, n_new);
+    const int     n_tap = 2 * width + n_old;
+
+    std::vector<float> kernel((size_t) n_new * n_tap);
+    for (int j = 0; j < n_new; j++) {
+        for (int k = 0; k < n_tap; k++) {
+            double t = std::clamp((-(double) j / n_new + (double) (k - width) / n_old) * cut, (double) -zeros, (double) zeros);
+            const double pi = 3.14159265358979323846;
+            const double window = std::pow(std::cos(t * pi / zeros / 2), 2);
+            t *= pi;
+            kernel[(size_t) j * n_tap + k] = (float) ((t == 0.0 ? 1.0 : std::sin(t) / t) * window * cut / n_old);
+        }
+    }
+
+    const size_t n_out    = (size_t) std::ceil((double) n_new * pcm.size() / n_old);
+    const size_t n_frames = pcm.size() / n_old + 1;
+    std::vector<float> out(n_frames * n_new);
+    for (size_t f = 0; f < n_frames; f++) {
+        for (int j = 0; j < n_new; j++) {
+            double sum = 0.0;
+            for (int k = 0; k < n_tap; k++) {
+                // the input is padded with width zeros before it
+                const int64_t i = (int64_t) (f * n_old + k) - width;
+                if (i >= 0 && i < (int64_t) pcm.size()) {
+                    sum += (double) pcm[i] * kernel[(size_t) j * n_tap + k];
+                }
+            }
+            out[f * n_new + j] = (float) sum;
+        }
+    }
+    out.resize(std::min(out.size(), n_out));
+    return out;
+}
+
 // returns true if the buffer is a valid audio file
-static bool decode_audio_from_buf(const unsigned char * buf_in, size_t len, int target_sampler_rate, std::vector<float> & pcmf32_mono) {
+static bool decode_audio_from_buf(const unsigned char * buf_in, size_t len, int target_sampler_rate, std::vector<float> & pcmf32_mono, bool use_sinc = false) {
     ma_result result;
     const int channels = 1;
-    ma_decoder_config decoder_config = ma_decoder_config_init(ma_format_f32, channels, target_sampler_rate);
+    // 0: the source rate, resampled below
+    ma_decoder_config decoder_config = ma_decoder_config_init(ma_format_f32, channels, use_sinc ? 0 : target_sampler_rate);
     ma_decoder decoder;
 
     result = ma_decoder_init_memory(buf_in, len, &decoder_config, &decoder);
@@ -345,11 +406,27 @@ static bool decode_audio_from_buf(const unsigned char * buf_in, size_t len, int 
     ma_encoder_uninit(&encoder);
 #endif
 
+    const int source_rate = (int) decoder.outputSampleRate;
     ma_decoder_uninit(&decoder);
+
+    if (use_sinc && source_rate != target_sampler_rate) {
+        if (source_rate <= 0 || target_sampler_rate <= 0) {
+            return false;
+        }
+        if (resample_sinc_kernel_size(source_rate, target_sampler_rate) > RESAMPLE_SINC_MAX_KERNEL) {
+            LOG_WRN("%s: no sinc resampling from %d Hz, the kernel would be too large\n", __func__, source_rate);
+            return decode_audio_from_buf(buf_in, len, target_sampler_rate, pcmf32_mono, false);
+        }
+        pcmf32_mono = resample_sinc(pcmf32_mono, source_rate, target_sampler_rate);
+    }
     return true;
 }
 
 } // namespace audio_helpers
+
+std::vector<float> mtmd_helper_resample_sinc(const std::vector<float> & pcm, int32_t rate, int32_t target) {
+    return audio_helpers::resample_sinc(pcm, rate, target);
+}
 
 struct mtmd_helper_resampler {
     ma_resampler       rs;
@@ -449,9 +526,13 @@ static mtmd_helper_bitmap_wrapper mtmd_helper_bitmap_init_impl(const mtmd_contex
             LOG_ERR("This model does not support audio input\n");
             return {nullptr, nullptr};
         }
-        if (!audio_helpers::decode_audio_from_buf(buf, len, sample_rate, pcmf32)) {
+        if (!audio_helpers::decode_audio_from_buf(buf, len, sample_rate, pcmf32, opt.audio_resample_sinc)) {
             LOG_ERR("Unable to read WAV audio file from buffer\n");
             return {nullptr, nullptr};
+        }
+        // the same file gives other samples with the other resampler
+        if (opt.audio_resample_sinc && !id.empty()) {
+            id += "-sinc";
         }
         result = mtmd_bitmap_init_from_audio(pcmf32.size(), placeholder ? nullptr : pcmf32.data());
         mtmd_bitmap_set_id(result, id.empty() ? nullptr : id.c_str());
@@ -878,11 +959,15 @@ static std::unique_ptr<mtmd_helper_video> video_open(const char * path, const un
     auto ctx = std::make_unique<mtmd_helper_video>();
     ctx->dec = *dec;
 
-    src = {0, 0, 0.0f, -1, -1.0f};
+    src = {0, 0, 0.0f, -1, -1.0f, 0, 0};
     ctx->state = ctx->dec.open(user_data, path, buf, len, &src);
     if (!ctx->state || src.width == 0 || src.height == 0 || src.fps <= 0.0f) {
         LOG_ERR("%s: the video decoder failed to open the video\n", __func__);
         return nullptr;
+    }
+    if (params.no_pixel_aspect && src.stored_width > 0 && src.stored_height > 0) {
+        src.width  = src.stored_width;
+        src.height = src.stored_height;
     }
     return ctx;
 }
@@ -995,12 +1080,14 @@ mtmd_helper_video_init_params mtmd_helper_video_init_params_default() {
         /* timestamp_interval_ms  */ 5000,
         /* no_soundtrack          */ false,
         /* decoder                */ nullptr,
+        /* no_pixel_aspect        */ false,
     };
 }
 
 mtmd_helper_init_opt mtmd_helper_init_opt_default() {
     return {
-        /* video_params */ mtmd_helper_video_init_params_default(),
+        /* video_params        */ mtmd_helper_video_init_params_default(),
+        /* audio_resample_sinc */ false,
     };
 }
 
