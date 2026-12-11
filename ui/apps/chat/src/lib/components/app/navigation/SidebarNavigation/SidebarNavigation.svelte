@@ -822,7 +822,7 @@
 				<!-- a phone has New chat and Settings pinned under the conversations instead -->
 				{#if !isOnMobile}
 					<SidebarNavigationActions
-						class="px-2 md:mb-3 {isTitlebarToggleShown && !isChromeOverlay ? '' : 'md:mt-3'}"
+						class="px-2 md:mb-3 {isTitlebarToggleShown ? '' : 'md:mt-3'}"
 						onAction={handleSidebarAction}
 						onNavigate={navigateBehind}
 					/>
