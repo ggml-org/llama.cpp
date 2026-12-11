@@ -3098,6 +3098,8 @@ static bool ggml_backend_cuda_cpy_tensor_async(ggml_backend_t backend_src, ggml_
 
         // wait on dst stream for the copy to complete
         CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx_dst->stream(), cuda_ctx_src->copy_event, 0));
+
+        cuda_ctx_dst->peer_copies_in = true;
     } else {
         // src and dst are on the same backend
         CUDA_CHECK(cudaMemcpyAsync(dst->data, src->data, ggml_nbytes(dst), cudaMemcpyDeviceToDevice, cuda_ctx_src->stream()));
@@ -3566,6 +3568,43 @@ static bool ggml_cuda_graph_set_enabled(ggml_backend_cuda_context * cuda_ctx, co
 
     return graph->is_enabled();
 }
+
+// a GPU that receives tensors from another GPU (e.g. a later pipeline stage) captures its prompt-sized graphs, although they change on every call:
+// eager launches fill its command buffer, and while the CPU waits there it cannot give work to the other GPUs
+static bool ggml_cuda_graph_prompt_enabled(const ggml_backend_cuda_context * cuda_ctx) {
+#if defined(GGML_USE_VMM) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    static const bool disabled = ggml_cuda_env_flag("GGML_CUDA_DISABLE_PROMPT_GRAPHS");
+    // the legacy pool can synchronize the device and free the CUDA graphs when it grows, which a capture does not allow
+    return !disabled && cuda_ctx->peer_copies_in && ggml_cuda_info().devices[cuda_ctx->device].vmm;
+#else
+    GGML_UNUSED(cuda_ctx);
+    return false;
+#endif // defined(GGML_USE_VMM) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+}
+
+// a prompt-sized graph multiplies a weight matrix with at least 256 tokens
+static bool ggml_cuda_graph_is_prompt(const ggml_cgraph * cgraph) {
+    const int64_t min_tokens = 256;
+
+    for (int i = 0; i < cgraph->n_nodes; i++) {
+        const ggml_tensor * node = cgraph->nodes[i];
+        // a hinted MUL_MAT (e.g. a Hadamard rotation) has the rows of all heads in src1
+        const bool mul_mat = node->op == GGML_OP_MUL_MAT && ggml_get_op_params_i32(node, 1) == GGML_HINT_NONE;
+        if (!mul_mat && node->op != GGML_OP_MUL_MAT_ID) {
+            continue;
+        }
+        const ggml_tensor * src0 = node->src[0];
+        ggml_backend_buffer_t buf = src0->view_src ? src0->view_src->buffer : src0->buffer;
+        if (buf == nullptr || ggml_backend_buffer_get_usage(buf) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
+            continue;
+        }
+        const int64_t n_tokens = node->src[1]->ne[node->op == GGML_OP_MUL_MAT_ID ? 2 : 1];
+        if (n_tokens >= min_tokens) {
+            return true;
+        }
+    }
+    return false;
+}
 #endif // USE_CUDA_GRAPH
 
 static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
@@ -3589,8 +3628,17 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
         const bool graph_compatible = graph_reused || ggml_cuda_graph_check_compability(cgraph);
         if (graph_compatible) {
             const bool properties_changed = ggml_cuda_graph_update_required(cuda_ctx, cgraph);
+            const bool is_prompt = properties_changed && ggml_cuda_graph_prompt_enabled(cuda_ctx) && ggml_cuda_graph_is_prompt(cgraph);
 
-            if (!graph->warmup_complete) {
+            // the first prompt-sized call runs without a CUDA graph: it creates resources on first use (e.g. cuBLAS handles)
+            if (is_prompt && graph->prompt_seen) {
+                graph->warmup_complete = true;
+                if (ggml_cuda_graph_debug_enabled()) {
+                    GGML_LOG_DEBUG("%s: device %d: capturing prompt-sized CUDA graph\n", __func__, cuda_ctx->device);
+                }
+                use_cuda_graph = true;
+                cuda_graph_update_required = true;
+            } else if (!graph->warmup_complete) {
                 // Warmup: need at least 2 calls with no property change on the 2nd call
                 if (!properties_changed) {
                     graph->warmup_complete = true;
@@ -3614,6 +3662,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
                     cuda_graph_update_required = graph->instances.empty();
                 }
             }
+            graph->prompt_seen = graph->prompt_seen || is_prompt;
         }
     }
 #endif // USE_CUDA_GRAPH
