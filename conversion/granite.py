@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+import string
 from typing import Any, Callable, Iterable, TYPE_CHECKING
 
 import torch
@@ -12,6 +13,82 @@ from .base import MmprojModel, ModelBase, gguf, jinja_str_or_json, logger
 
 from .llama import LlamaModel
 from .mamba import Mamba2Model
+
+
+# the server does not escape the text of a request, so the template breaks the special tokens in it
+_TOKEN_BREAK = "\u2060"
+_SENTINELS = {"state": "SYSTEMONESTATEQQ", "instructions": "SYSTEMONEINSTRUCTIONSQQ", "options": "SYSTEMONEOPTIONSQQ"}
+_SENTINEL_EXPRS = {"state": "{{ st }}", "instructions": "{{ ins }}", "options": "{{ ns.opts }}"}
+
+
+def _jinja_str(text: str) -> str:
+    text = text.replace("\\", "\\\\").replace("'", "\\'").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
+    return "'" + text + "'"
+
+
+def _jinja_text(text: str) -> str:
+    # text next to a jinja tag stays as it is only if no whitespace rule can change it
+    if text and "{" not in text and not text[0].isspace() and not text[-1].isspace():
+        return text
+    return "{{ " + _jinja_str(text) + " }}" if text else ""
+
+
+def _spec_messages(spec: dict[str, Any], state: str, instructions: str, options: str) -> list[dict[str, str]]:
+    values = {"state": state, "instructions": instructions, "options": options, "marker": spec["invocation_marker"]}
+    messages = [{"role": "system", "content": spec["system_prompt"]}] if spec["system_prompt"] else []
+    return messages + [{"role": m["role"], "content": m["content"].format(**values)} for m in spec["messages"]]
+
+
+def _systemone_template_from_rendering(spec: dict[str, Any], rendered: str, specials: list[str]) -> str:
+    """Systemone template of a decision spec, ``rendered`` is the chat template output for the sentinel strings."""
+    types = spec["question_types"]
+    for special in specials:
+        if any(special.startswith(special[-i:]) for i in range(1, len(special))):
+            raise ValueError(f"special string {special!r} overlaps itself, the template cannot break it")
+
+    def fallback(qtype: str) -> str:
+        texts = types[qtype]["fallback_text"]
+        if qtype == "noul":
+            return f"({_jinja_str(texts.get('yes', 'yes'))} if o.key == 'true' else {_jinja_str(texts.get('no', 'no'))})"
+        expr = "o.key"
+        for name, text in texts.items():
+            expr = f"({_jinja_str(text)} if o.key == {_jinja_str(name)} else {expr})"
+        return expr
+
+    line = ""
+    for literal, field, _, _ in string.Formatter().parse(spec["option_line"]):
+        line += _jinja_str(literal) + " + " if literal else ""
+        line += {"label": "o.label + ", "text": "txt + ", None: ""}[field]
+    line = line.removesuffix(" + ") or "''"
+
+    escape = "x"
+    for special in specials:
+        escape += f" | replace({_jinja_str(special)}, {_jinja_str(special[0] + _TOKEN_BREAK + special[1:])})"
+    present = [qtype for qtype in ("choice", "noul", "score") if qtype in types]
+    fallbacks = "o.key"
+    for qtype in reversed(present):
+        fallbacks = f"({fallback(qtype)} if type == {_jinja_str(qtype)} else {fallbacks})"
+
+    head = (
+        "{% if type not in " + str(present) + " %}{{ raise_exception('this decision adapter does not answer ' + type + ' questions') }}{% endif %}"
+        "{% macro esc(x) %}{{ " + escape + " }}{% endmacro %}"
+        "{% macro text(x) %}{% if x is none %}{% elif x is string %}{{ x }}{% elif x is boolean %}{{ 'True' if x else 'False' }}{% elif x is mapping or x is sequence %}{{ x | tojson }}{% else %}{{ x }}{% endif %}{% endmacro %}"
+        "{% set empty = state is none or ((state is string or state is mapping or state is sequence) and state | length == 0) %}"
+        "{% set st = " + _jinja_str(spec["empty_state"]) + " if empty else esc(text(state)) %}"
+        "{% set ins = esc(text(instructions)) %}"
+        "{% set ns = namespace(opts='') %}"
+        "{% for o in options %}"
+        "{% set d = o.description %}"
+        "{% set txt = esc(text(d) if d else " + fallbacks + ") %}"
+        "{% set ns.opts = ns.opts + " + line + " + ('' if loop.last else " + _jinja_str(spec["option_separator"]) + ") %}"
+        "{% endfor %}"
+    )
+
+    body = ""
+    for piece in re.split("(" + "|".join(_SENTINELS.values()) + ")", rendered):
+        name = next((name for name, sentinel in _SENTINELS.items() if sentinel == piece), None)
+        body += _SENTINEL_EXPRS[name] if name else _jinja_text(piece)
+    return head + body
 
 
 @ModelBase.register("GraniteForCausalLM", "Granite4VisionForConditionalGeneration")
@@ -282,14 +359,26 @@ class GraniteSwitchModel(GraniteMoeModel):
         self.gguf_writer.add_adapter_router_gain(router_gain)
         logger.info("gguf: (graniteswitch) num_adapters=%s max_lora_rank=%s n_slots=%s router_gain=%s", self._n_adapters, self._max_lora_rank, self._n_slots, router_gain)
 
+    def _decision_adapter(self) -> str:
+        return self.hparams.get("decision_adapter") or "decision"
+
     def _has_decision_adapter(self) -> bool:
-        return "decision" in self.hparams.get("adapter_names", [])
+        return self._decision_adapter() in self.hparams.get("adapter_names", [])
+
+    def _noul_order(self) -> list[str] | None:
+        # order of the yes/no options in the prompt, None is the order of the server (true first)
+        specs = self.hparams.get("decision_specs")
+        if not specs:
+            return None
+        return specs[self._decision_adapter()]["question_types"].get("noul", {}).get("order")
 
     def set_vocab(self):
         super().set_vocab()
         if self._has_decision_adapter():
-            systemone_template = self._systemone_template()
+            systemone_template = self._systemone_template_from_spec() if self.hparams.get("decision_specs") else self._systemone_template()
             logger.info("System One Template: %s", systemone_template)
+            if self._noul_order() == ["no", "yes"]:
+                self.gguf_writer.add_decision_noul_false_first(True)
             self.gguf_writer.add_chat_template([{"name": "systemone", "template": systemone_template}])
 
     def _systemone_template(self) -> str:
@@ -309,6 +398,60 @@ class GraniteSwitchModel(GraniteMoeModel):
             "{% for o in options %}" + option + "{{ '\n' }}{% endfor %}"
             "{{ '\nReply with exactly one option label.<|end_of_text|>\n<|start_of_role|>assistant<|end_of_role|>' }}"
         )
+
+    def _systemone_template_from_spec(self) -> str:
+        name = self._decision_adapter()
+        specs = self.hparams["decision_specs"]
+        if name not in specs:
+            raise ValueError(f"decision_adapter {name!r} is not in decision_specs {sorted(specs)}")
+        spec = specs[name]
+
+        from transformers import AutoTokenizer
+        tokenizer = AutoTokenizer.from_pretrained(self.dir_model)
+
+        if spec["labels"] != "letters":
+            # llama-server labels the options A..Z, then the two-letter codes that are one token, up to 255
+            codes = list(string.ascii_uppercase) + [a + b for a in string.ascii_uppercase for b in string.ascii_uppercase]
+            server_labels = [code for code in codes if len(tokenizer(code, add_special_tokens=False)["input_ids"]) == 1][:255]
+            if spec["labels"] != server_labels[:len(spec["labels"])]:
+                raise ValueError(f"the labels of decision adapter {name!r} are not the first labels of llama-server: {server_labels[:3]} ... {server_labels[-1:]}, one token each")
+
+        # the chat template of the checkpoint puts the control token, the converter does not know where
+        control = f"<|{name}|>"
+        kwargs = {"tokenize": False, "adapter_name": name, "enable_thinking": False}
+        messages = _spec_messages(spec, *_SENTINELS.values())
+        rendered = tokenizer.apply_chat_template(messages, add_generation_prompt=True, **kwargs)
+        if rendered.count(control) != 1:
+            raise ValueError(f"the chat template renders {rendered.count(control)} {control} tokens in a decision prompt, not one")
+        if spec["activation"] == "marker" and control not in tokenizer.apply_chat_template(messages, add_generation_prompt=False, **kwargs)[:-len(control)]:
+            raise ValueError(f"the chat template does not put {control} inside the question, check invocation_marker of {name!r}")
+
+        specials = set(tokenizer.get_added_vocab()) | ({spec["invocation_marker"]} - {""})
+        template = _systemone_template_from_rendering(spec, rendered, sorted(specials, key=lambda special: (-len(special), special)))
+
+        self._check_systemone_template(tokenizer, spec, template, kwargs)
+        return template
+
+    def _check_systemone_template(self, tokenizer: Any, spec: dict[str, Any], template: str, kwargs: dict[str, Any]) -> None:
+        # a chat template that changes the text of a message would make the template wrong, so try every question type
+        from transformers.utils.chat_template_utils import _compile_jinja_template
+        compiled = _compile_jinja_template(template)
+        names = {"true": "yes", "false": "no"}
+        probe = {"state": " probe state \n", "instructions": " probe question? "}
+        for qtype, settings in spec["question_types"].items():
+            fallbacks = settings["fallback_text"]
+            if qtype == "noul":
+                keys = ["false", "true"] if self._noul_order() == ["no", "yes"] else ["true", "false"]
+            else:
+                keys = ["first", *fallbacks, "second"]
+            for description in [" one ", None]:
+                options = [{"key": key, "label": string.ascii_uppercase[i], "description": description} for i, key in enumerate(keys)]
+                lines = [spec["option_line"].format(label=o["label"], text=description or fallbacks.get(names.get(o["key"], o["key"]), names.get(o["key"], o["key"]))) for o in options]
+                messages = _spec_messages(spec, probe["state"], probe["instructions"], spec["option_separator"].join(lines))
+                expected = tokenizer.apply_chat_template(messages, add_generation_prompt=True, **kwargs)
+                actual = compiled.render(**probe, type=qtype, options=options)
+                if actual != expected:
+                    raise ValueError(f"the chat template changes the text of a {qtype} message, so the systemone template differs from it:\n{actual!r}\n{expected!r}")
 
     def _lora_a(self, data: Tensor) -> Tensor:
         # on-disk A: [n_adapters, 1, max_rank, in] -> [n_adapters+1, max_rank, in]
