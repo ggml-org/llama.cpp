@@ -355,9 +355,10 @@
 	onvisibilitychange={handleVisibilityChange}
 />
 
-<!-- first in the page: drag regions apply in page order, so later no-drag ones cut out of it -->
+<!-- first in the page: drag regions apply in page order, so later no-drag ones cut out of it;
+     clear, so the chat scrolls up to the window's top edge under it -->
 {#if deviceStore.isWindowControlsOverlay}
-	<div aria-hidden="true" class="titlebar-drag-region z-20 bg-background"></div>
+	<div aria-hidden="true" class="titlebar-drag-region z-20"></div>
 {/if}
 
 <Tooltip.Provider delayDuration={TOOLTIP_DELAY_DURATION}>
