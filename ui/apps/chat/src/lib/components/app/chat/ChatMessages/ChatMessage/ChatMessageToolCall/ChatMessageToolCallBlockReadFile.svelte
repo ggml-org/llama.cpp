@@ -4,6 +4,7 @@
 	import ToolCallTitle from './ToolCallTitle.svelte';
 	import { SyntaxHighlightedCode } from '#lib/components/app/index.ts';
 	import { CODE_BLOCK, MAX_HEIGHT_CODE_BLOCK } from '#lib/constants/index.ts';
+	import { useFullHeightBlocks } from '#lib/hooks/use-full-height-blocks.svelte.ts';
 	import type { AgenticSection } from '#lib/types/index.ts';
 
 	interface Props {
@@ -14,6 +15,8 @@
 	}
 
 	let { isStreaming, onToggle, open, section }: Props = $props();
+
+	const { fullHeightBlocks } = useFullHeightBlocks();
 
 	const readFileMeta = $derived(parseReadFileMeta(section));
 </script>
@@ -34,7 +37,7 @@
 			<SyntaxHighlightedCode
 				code={section.toolResult}
 				language={readFileMeta?.language ?? CODE_BLOCK.DEFAULT_LANGUAGE}
-				maxHeight={MAX_HEIGHT_CODE_BLOCK}
+				maxHeight={fullHeightBlocks ? undefined : MAX_HEIGHT_CODE_BLOCK}
 			/>
 		{:else}
 			<div class="rounded bg-muted/20 p-2 text-caption text-muted-foreground/70 italic">

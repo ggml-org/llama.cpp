@@ -12,7 +12,7 @@
 
 <thead
 	bind:this={ref}
-	class={cn('[&_tr]:border-b', className)}
+	class={cn('[&_tr]:border-b [&_tr]:border-divider', className)}
 	data-slot="table-header"
 	{...restProps}
 >

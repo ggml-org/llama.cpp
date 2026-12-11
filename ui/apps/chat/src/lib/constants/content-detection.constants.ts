@@ -3,11 +3,6 @@
  * Used with startsWith/includes checks, not as discriminated values.
  */
 
-export const MIME_TYPE_PREFIXES = {
-	IMAGE: 'image/',
-	TEXT: 'text'
-} as const;
-
 export const MIME_TYPE_SUBSTRINGS = {
 	JAVASCRIPT: 'javascript',
 	JSON: 'json',

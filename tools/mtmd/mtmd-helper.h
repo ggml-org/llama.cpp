@@ -29,6 +29,8 @@ struct mtmd_helper_video_stream_info {
     float    fps;
     int32_t  n_frames; // -1 if unknown
     float    duration; // in seconds, -1 if unknown
+    uint32_t stored_width;  // as stored (rotation applied, pixel aspect ratio not), 0 if unknown
+    uint32_t stored_height;
 };
 
 // Video decoder: the built-in one runs ffmpeg/ffprobe (MTMD_VIDEO), an application can provide its own.
@@ -57,6 +59,7 @@ struct mtmd_helper_video_init_params {
     int64_t timestamp_interval_ms; // interval for adding timestamp as text chunk (example: "[10m50.5s]"); <= 0 means no timestamp, defaulted to 5000ms
     bool no_soundtrack;          // frames only, also for models that hear the soundtrack of a video (LFM3-Omni)
     const struct mtmd_helper_video_decoder * decoder; // NULL means ffmpeg (requires MTMD_VIDEO)
+    bool no_pixel_aspect;        // size the frames from the stored size, without the pixel aspect ratio (as torchcodec decodes them)
     // TODO @ngxson : allow "placeholder" bitmap output for counting tokens
 };
 
@@ -65,6 +68,8 @@ MTMD_API struct mtmd_helper_video_init_params mtmd_helper_video_init_params_defa
 // opt for mtmd_helper_bitmap_init_from_*()
 struct mtmd_helper_init_opt {
     struct mtmd_helper_video_init_params video_params;
+    // audio: decode at the source rate, then resample with a windowed sinc as torchaudio.functional.resample (default: false, miniaudio linear)
+    bool audio_resample_sinc;
 };
 typedef struct mtmd_helper_init_opt mtmd_helper_init_opt;
 

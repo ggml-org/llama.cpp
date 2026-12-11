@@ -54,6 +54,9 @@
 #define N_R0_NVFP4 2
 #define N_SG_NVFP4 2
 
+#define N_R0_F8_E4M3 2
+#define N_SG_F8_E4M3 4
+
 #define N_R0_Q2_K 4
 #define N_SG_Q2_K 2
 
@@ -302,6 +305,7 @@ typedef struct {
     uint64_t ids_nb0;
     uint64_t ids_nb1;
     int32_t  use_ids;
+    int32_t  has_ids;
 } ggml_metal_kargs_mul_mat_scale;
 
 typedef struct {

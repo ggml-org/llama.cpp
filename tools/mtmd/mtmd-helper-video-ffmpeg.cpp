@@ -18,6 +18,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <memory>
 #include <string>
@@ -35,6 +36,17 @@
 #endif
 
 namespace {
+
+// ffmpeg 5.1 added -fps_mode, later versions removed -vsync
+// version: as ffprobe reports it, for example "4.4.2-0ubuntu0.22.04.1", "n6.1", or "N-112233-g..." for a git build
+static bool ffmpeg_has_fps_mode(const char * version) {
+    int major = 0;
+    int minor = 0;
+    if (sscanf(version[0] == 'n' ? version + 1 : version, "%d.%d", &major, &minor) < 1) {
+        return true;
+    }
+    return major > 5 || (major == 5 && minor >= 1);
+}
 
 // RAII wrapper for managing subprocess
 struct subprocess_handle {
@@ -150,6 +162,8 @@ struct ffmpeg_video {
     // must be destroyed before input_buf, which its feeder thread reads
     subprocess_handle sp;
 
+    bool has_fps_mode = true;
+
     bool is_buf_input() const {
         return !input_buf.empty();
     }
@@ -161,6 +175,7 @@ struct ffmpeg_video {
         std::vector<const char *> cmd = {
             ffprobe_bin.c_str(),
             "-v", "quiet",
+            "-show_program_version",
             "-show_entries", "stream=width,height,sample_aspect_ratio,r_frame_rate,nb_frames,duration,start_time:stream_side_data=rotation",
             "-select_streams", "v:0",
             "-of", "default=noprint_wrappers=1",
@@ -222,6 +237,8 @@ struct ffmpeg_video {
                 }
             } else if (strcmp(key, "rotation") == 0) {
                 rotation = atoi(val);
+            } else if (strcmp(key, "version") == 0) {
+                has_fps_mode = ffmpeg_has_fps_mode(val);
             }
         }
 
@@ -239,6 +256,8 @@ struct ffmpeg_video {
             std::swap(src_width, src_height);
             std::swap(info.width, info.height);
         }
+        info.stored_width  = src_width;
+        info.stored_height = src_height;
         return info.width > 0 && info.height > 0 && info.fps > 0.0f;
     }
 
@@ -305,6 +324,11 @@ struct ffmpeg_video {
         if (vf[0]) {
             cmd.push_back("-vf");
             cmd.push_back(vf);
+        }
+        if (fps <= 0.0f) {
+            // the frames are picked by index: the decoded ones, without the frames a constant frame rate would duplicate or drop
+            cmd.push_back(has_fps_mode ? "-fps_mode" : "-vsync");
+            cmd.push_back("passthrough");
         }
 
         cmd.push_back("-f");
