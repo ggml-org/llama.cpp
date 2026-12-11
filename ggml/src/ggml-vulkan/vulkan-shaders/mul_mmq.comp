@@ -302,11 +302,11 @@ void main() {
                     const uint sums_idx = (wsic * TN + cc) * WMITER * TM + wsir * TM + cr;
 #ifdef MUL_MAT_ID
                     if (dr_warp + cr < p.M) {
-                        data_d[row_idx.y * p.batch_stride_d + row_idx.x * p.stride_d + dr_warp + cr] = D_TYPE(sums[sums_idx].x);
+                        data_d[row_idx.y * p.batch_stride_d + row_idx.x * p.stride_d + dr_warp + cr] = FLOAT_TO_D(sums[sums_idx].x);
                     }
 #else
                     if (dr_warp + cr < p.M && dc_warp + cc < p.N) {
-                        data_d[offsets + (dc_warp + cc) * p.stride_d + dr_warp + cr] = D_TYPE(sums[sums_idx].x);
+                        data_d[offsets + (dc_warp + cc) * p.stride_d + dr_warp + cr] = FLOAT_TO_D(sums[sums_idx].x);
                     }
 #endif // MUL_MAT_ID
                 }

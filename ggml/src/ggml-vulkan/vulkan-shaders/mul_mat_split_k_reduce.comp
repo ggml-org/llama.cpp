@@ -1,13 +1,20 @@
 #version 450
 
 #extension GL_EXT_control_flow_attributes : enable
+#ifdef DATA_D_BF16
+#include "types.glsl"
+#endif
 
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 layout (binding = 0) readonly buffer A {float data_a[];};
 layout (binding = 0) readonly buffer A4 {vec4 data_a4[];};
+#ifdef DATA_D_BF16
+layout (binding = 1) writeonly buffer D {D_TYPE data_d[];};
+#else
 layout (binding = 1) writeonly buffer D {float data_d[];};
 layout (binding = 1) writeonly buffer D4 {vec4 data_d4[];};
+#endif
 
 layout (push_constant) uniform parameter {
     uint ne;
@@ -22,8 +29,7 @@ void main() {
         return;
     }
 
-    // Check if all four components are in bounds and aligned,
-    // then use vector loads
+    // Every split must start at a vec4 boundary for the vector loads.
     if (idx + 3 < p.ne && (p.ne % 4) == 0) {
         vec4 result = vec4(0.0f);
 
@@ -31,7 +37,14 @@ void main() {
             result += data_a4[(i * p.ne + idx) / 4];
         }
 
+#ifdef DATA_D_BF16
+        data_d[idx]     = FLOAT_TO_D(result.x);
+        data_d[idx + 1] = FLOAT_TO_D(result.y);
+        data_d[idx + 2] = FLOAT_TO_D(result.z);
+        data_d[idx + 3] = FLOAT_TO_D(result.w);
+#else
         data_d4[idx / 4] = result;
+#endif
     } else {
         [[unroll]] for (uint j = 0; j < 4; ++j) {
             if (idx + j < p.ne) {
@@ -41,7 +54,11 @@ void main() {
                     result += data_a[i * p.ne + idx + j];
                 }
 
+#ifdef DATA_D_BF16
+                data_d[idx + j] = FLOAT_TO_D(result);
+#else
                 data_d[idx + j] = result;
+#endif
             }
         }
     }
