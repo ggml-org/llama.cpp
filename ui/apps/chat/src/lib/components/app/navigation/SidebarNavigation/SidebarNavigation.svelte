@@ -96,6 +96,10 @@
 	);
 	// title bar given to the page: a key beside the window buttons toggles the sidebar, in place of the logo
 	const isTitlebarToggleShown = $derived(deviceStore.isWindowControlsOverlay && !isOnMobile);
+	// Chrome draws its window buttons where it likes, on a box of the theme color from the window's
+	// corner: there the sidebar meets the window's top, left and bottom edges, so the box blends
+	// into it, rather than sitting inset with its corner curving around buttons it can't place
+	const isFlushToWindow = $derived(isTitlebarToggleShown && deviceStore.isDesktopChromium);
 
 	/** Swaps between docked and floating without a transition, on the next frames. */
 	function snapDocked(docked: boolean, then?: () => void) {
@@ -691,19 +695,22 @@
 	<aside
 		bind:this={asideEl}
 		class={[
-			'fixed md:sticky top-0 left-0 md:left-0 md:ml-2 pt-2 z-0 w-(--sidebar-reveal)',
+			'fixed md:sticky top-0 left-0 md:left-0 pt-2 z-0 w-(--sidebar-reveal)',
+			!isFlushToWindow && 'md:ml-2',
 			// over the chat's tabs (z-25) where it peeks over the page, when they sit in the title bar
 			isTitlebarToggleShown ? 'md:z-26' : 'md:z-20',
 			// with the title bar given to the page, up under the window buttons as in a macOS
 			// sidebar, which sit in its header; else right under the browser's title bar, or a
 			// little below the top
-			isFlushTop && !isTitlebarToggleShown
-				? 'h-dvh md:top-1 md:mt-1 md:h-[calc(100dvh-0.875rem)]'
-				: 'h-dvh md:top-2 md:mt-2 md:h-[calc(100dvh-1.125rem)]',
+			isFlushToWindow
+				? 'h-dvh'
+				: isFlushTop && !isTitlebarToggleShown
+					? 'h-dvh md:top-1 md:mt-1 md:h-[calc(100dvh-0.875rem)]'
+					: 'h-dvh md:top-2 md:mt-2 md:h-[calc(100dvh-1.125rem)]',
 			// phone: it stays put under the page, which slides aside to uncover it
 			isOnMobile && 'bg-(--sidebar-reveal-bg)',
 			// concentric with the footer group inset in it (--surface-sidebar-radius in app.css)
-			'md:rounded-(--surface-sidebar-radius)',
+			!isFlushToWindow && 'md:rounded-(--surface-sidebar-radius)',
 			'flex flex-col justify-between',
 			// desktop only: on a phone the background follows the reveal frame by frame
 			'md:transition-[width,padding,margin,background-color,box-shadow,backdrop-filter] md:duration-200 md:ease-out',
