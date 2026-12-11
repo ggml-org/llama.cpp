@@ -3353,7 +3353,7 @@ const void * ggml_cuda_convert_lookup(const ggml_backend_cuda_context & ctx, con
         return nullptr;
     }
 
-    // written in this evaluation, for all rows of src1
+    // written in the current graph_compute call, for all rows of src1
     if (ggml_get_op_params_i32(scratch, GGML_CUDA_CONVERT_PARAM_NROWS) != ggml_nrows(src1) ||
             ggml_get_op_params_i32(scratch, GGML_CUDA_CONVERT_PARAM_TYPE) != type) {
         return nullptr;

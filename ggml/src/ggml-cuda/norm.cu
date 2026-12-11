@@ -1011,7 +1011,7 @@ void ggml_cuda_op_rms_norm_fused(ggml_backend_cuda_context & ctx, ggml_tensor * 
                                       eps, stream, convert);
             });
             if (written) {
-                ggml_cuda_convert_scratch_set(scratch, nrows, GGML_TYPE_Q8_1);
+                ctx.convert_scratch_set(scratch, nrows, GGML_TYPE_Q8_1);
                 return;
             }
         }
