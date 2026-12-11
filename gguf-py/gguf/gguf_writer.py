@@ -1847,6 +1847,12 @@ class GGUFWriter:
     def add_gen_audio_sampling_penalty_last_n(self, value: int) -> None:
         self.add_int32(Keys.ClipGenAudio.SAMPLING_PENALTY_LAST_N, value)
 
+    def add_gen_audio_eos_threshold(self, value: float) -> None:
+        self.add_float32(Keys.ClipGenAudio.EOS_THRESHOLD, value)
+
+    def add_gen_audio_flow_time_rms_norm(self, value: bool) -> None:
+        self.add_bool(Keys.ClipGenAudio.FLOW_TIME_RMS_NORM, value)
+
     def add_gen_audio_head_count(self, value: int) -> None:
         self.add_uint32(Keys.ClipGenAudio.Attention.HEAD_COUNT, value)
 

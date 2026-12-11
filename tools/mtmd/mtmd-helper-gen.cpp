@@ -595,8 +595,11 @@ private:
 // the english packs share the same shapes and tokenizer, but disagree on these
 // both are 0 / false when the pack does not tune them, the model default is then used
 struct pockettts_pack_settings {
-    int  frames_after_eos = 0;
-    bool pad_short_text   = false;
+    int  frames_after_eos       = 0;
+    bool pad_short_text         = false;
+    // if > 0, a chunk of at most short_max_words words gets frames_after_eos_short frames instead
+    int  short_max_words        = 0;
+    int  frames_after_eos_short = 0;
 };
 
 static pockettts_pack_settings pockettts_pack(const char * variant) {
@@ -606,6 +609,8 @@ static pockettts_pack_settings pockettts_pack(const char * variant) {
         { "english_2026-04", { 0, false } },
         { "french_24l",      { 8, false } },
         { "italian",         { 0, false } },
+        // processor_config.json gives 1 and 3, +1 as the frame that crosses the threshold is dropped here
+        { "phonon",          { 2, false, 4, 4 } },
     };
     auto it = packs.find(variant ? variant : "");
     if (it == packs.end()) {
@@ -972,7 +977,11 @@ private:
         const int n_tok = (int) chunks[idx].size();
         chunk_budget = (int) std::ceil((n_tok / 3.0 + 2.0) * frame_rate);
         // the pack may pin the tail, else the reference guesses it from the word count
-        frames_after_eos = pack.frames_after_eos > 0 ? pack.frames_after_eos : (n_tok <= 6 ? 5 : 3);
+        if (pack.short_max_words > 0) {
+            frames_after_eos = count_chunk_words(chunks[idx]) <= pack.short_max_words ? pack.frames_after_eos_short : pack.frames_after_eos;
+        } else {
+            frames_after_eos = pack.frames_after_eos > 0 ? pack.frames_after_eos : (n_tok <= 6 ? 5 : 3);
+        }
         step_idx = 0;
         eos_step = -1;
     }
@@ -1053,6 +1062,20 @@ private:
             s = std::string(8, ' ') + s;
         }
         return s;
+    }
+
+    int count_chunk_words(const std::vector<llama_token> & ids) const {
+        std::string text;
+        std::string piece(64, '\0');
+        for (llama_token t : ids) {
+            int n = llama_token_to_piece(vocab, t, piece.data(), (int32_t) piece.size(), 0, false);
+            if (n < 0) {
+                piece.resize((size_t) -n);
+                n = llama_token_to_piece(vocab, t, piece.data(), (int32_t) piece.size(), 0, false);
+            }
+            text.append(piece.data(), (size_t) std::max(n, 0));
+        }
+        return count_words(text);
     }
 
     static int count_words(const std::string & s) {
