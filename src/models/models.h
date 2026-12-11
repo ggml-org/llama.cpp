@@ -3635,11 +3635,6 @@ struct llama_model_bienenelfe1 : public llama_model_base {
     void load_arch_hparams(llama_model_loader & ml) override;
     void load_arch_tensors(llama_model_loader & ml) override;
 
-    // Bienenelfe-1.1 sparse attention: a long context query selects keys only from the keys of its
-    // n_pool_blocks best blocks of n_pool_block consecutive positions
-    uint32_t n_pool_block  = 0;
-    uint32_t n_pool_blocks = 0;
-
     class llm_graph_input_sparse;
 
     struct graph : public llm_graph_context {

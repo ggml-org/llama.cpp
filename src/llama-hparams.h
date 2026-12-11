@@ -356,6 +356,10 @@ struct llama_hparams {
     uint32_t indexer_top_k     = 0;
     uint32_t indexer_kpool     = 0; // k-pool size
     bool     indexer_kpool_select_tail = true;
+
+    // a long context query selects keys only from its indexer_pool_n_blocks best blocks of indexer_pool_block_size consecutive positions
+    uint32_t indexer_pool_block_size = 0;
+    uint32_t indexer_pool_n_blocks   = 0;
     // head-size slots per cached indexer row, the last one holds the pooled key
     uint32_t indexer_kpool_row = 3;
     // pools are consecutive cells in sequence order, not runs of consecutive positions

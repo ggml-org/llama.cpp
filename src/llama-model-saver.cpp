@@ -377,6 +377,11 @@ void llama_model_saver::add_kv_from_model() {
         }
     }
 
+    if (hparams.indexer_pool_block_size > 0) {
+        add_kv(LLM_KV_ATTENTION_INDEXER_CANDIDATE_TOP_K_BLOCKS, hparams.indexer_pool_n_blocks);
+        add_kv(LLM_KV_ATTENTION_INDEXER_CANDIDATE_BLOCK_SIZE,   hparams.indexer_pool_block_size);
+    }
+
     if (model->arch == LLM_ARCH_HY_V4_FLASH && hparams.ple_n_heads > 0) {
         add_kv(LLM_KV_ENGRAM_PAD_TOKEN_ID, hparams.engram_pad_id);
         add_kv(LLM_KV_ENGRAM_TOKEN_MAP,    model->engram_token_map);

@@ -39,12 +39,12 @@ void llama_model_bienenelfe1::load_arch_hparams(llama_model_loader & ml) {
     // Bienenelfe-1.1: sparse attention in the full-attention layers
     ml.get_key(LLM_KV_ATTENTION_INDEXER_TOP_K, hparams.indexer_top_k, false);
     if (hparams.indexer_top_k > 0) {
-        ml.get_key(LLM_KV_ATTENTION_INDEXER_CANDIDATE_BLOCK_SIZE,   n_pool_block);
-        ml.get_key(LLM_KV_ATTENTION_INDEXER_CANDIDATE_TOP_K_BLOCKS, n_pool_blocks);
+        ml.get_key(LLM_KV_ATTENTION_INDEXER_CANDIDATE_BLOCK_SIZE,   hparams.indexer_pool_block_size);
+        ml.get_key(LLM_KV_ATTENTION_INDEXER_CANDIDATE_TOP_K_BLOCKS, hparams.indexer_pool_n_blocks);
         ml.get_key_or_arr(LLM_KV_ATTENTION_INDEXER_TYPES,  hparams.is_indexer_full_impl, hparams.n_layer());
         ml.get_key_or_arr(LLM_KV_ATTENTION_KV_SOURCE_MAP,  hparams.kv_source_impl,       hparams.n_layer());
 
-        if (n_pool_block == 0 || n_pool_blocks == 0 || hparams.n_embd_head_k() % 16 != 0 ||
+        if (hparams.indexer_pool_block_size == 0 || hparams.indexer_pool_n_blocks == 0 || hparams.n_embd_head_k() % 16 != 0 ||
                 hparams.n_embd_head_k() != hparams.n_embd_head_v()) {
             throw std::runtime_error("Bienenelfe-1.1: invalid sparse attention configuration");
         }
@@ -133,7 +133,7 @@ public:
 
     ggml_tensor * cand      = nullptr; // F16 [n_kv, n_tokens]   0 for the keys a query selects from, else -inf
     ggml_tensor * always    = nullptr; // I32 [N_SINK + N_RECENT, n_tokens] cells every query attends to, -1 if none
-    ggml_tensor * blk_cells = nullptr; // I32 [n_pool_block, n_blk] cells of each block of positions, nullptr without pool
+    ggml_tensor * blk_cells = nullptr; // I32 [indexer_pool_block_size, n_blk] cells of each block of positions, nullptr without pool
     ggml_tensor * blk_mask  = nullptr; // F16 [n_blk, n_tokens]  0 for the complete blocks of a query, else -inf
 
     const llama_kv_cache_context * mctx;
@@ -256,7 +256,6 @@ ggml_tensor * llama_model_bienenelfe1::graph::build_attn_sparse(
         ggml_tensor * & pool,
                 float   kq_scale,
                   int   il) const {
-    const auto & mk = static_cast<const llama_model_bienenelfe1 &>(model);
     const auto * mctx_cur = inp_attn->mctx->get_base();
 
     const int64_t n_embd_head = q_cur->ne[0];
@@ -317,7 +316,7 @@ ggml_tensor * llama_model_bienenelfe1::graph::build_attn_sparse(
             ggml_tensor * blk_score = ggml_lightning_indexer(ctx0, q_route, k_blk, w_route, inp_sparse->blk_mask);
             cb(blk_score, "pool_block_score", il);
 
-            ggml_tensor * blk_top = ggml_top_k(ctx0, blk_score, std::min<int64_t>(mk.n_pool_blocks, n_blk));
+            ggml_tensor * blk_top = ggml_top_k(ctx0, blk_score, std::min<int64_t>(hparams.indexer_pool_n_blocks, n_blk));
             pool = ggml_top_k_mask(ctx0, inp_sparse->cand, blk_top, blk_score, blk_cells, nullptr);
             cb(pool, "pool", il);
         }
@@ -358,7 +357,6 @@ llama_model_bienenelfe1::graph::graph(const llm_graph_params & params)
     // Bienenelfe 1.1 with sparse attention
     llm_graph_input_sparse * inp_sparse = nullptr;
     if (hparams.indexer_top_k > 0) {
-        const auto & mk = static_cast<const llama_model_bienenelfe1 &>(model);
         const auto * mctx_base = inp_attn->mctx->get_base();
         const int64_t n_kv = mctx_base->get_n_kv();
 
@@ -371,10 +369,10 @@ llama_model_bienenelfe1::graph::graph(const llm_graph_params & params)
         ggml_set_input(inp->always);
 
         // the pool is the whole context unless a query can see more keys than the pool holds
-        if (n_kv > (int64_t) mk.n_pool_block*mk.n_pool_blocks) {
-            const int64_t n_blk = n_kv/mk.n_pool_block;
+        if (n_kv > (int64_t) hparams.indexer_pool_block_size*hparams.indexer_pool_n_blocks) {
+            const int64_t n_blk = n_kv/hparams.indexer_pool_block_size;
 
-            inp->blk_cells = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, mk.n_pool_block, n_blk);
+            inp->blk_cells = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, hparams.indexer_pool_block_size, n_blk);
             ggml_set_input(inp->blk_cells);
 
             inp->blk_mask = ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, n_blk, n_tokens);
