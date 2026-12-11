@@ -2431,16 +2431,18 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_env("LLAMA_ARG_NO_HOST"));
     add_opt(common_arg(
         {"--cpu-host-buffer"}, "MODE",
-        "control CPU host buffer usage on iGPUs: auto (skip Vulkan iGPU host buffer), on (always use), off (never use) (default: auto)",
+        "where to store CPU weights on Vulkan iGPUs, whose host buffer shares the GTT pool with the device:\n"
+        "- auto: in CPU buffers (avoids exhausting GTT)\n"
+        "- on: in the Vulkan_Host buffer (large batches can be offloaded to the iGPU, needed by the MoE cache)\n"
+        "to disable host buffers for all devices, use --no-host\n"
+        "(default: auto)",
         [](common_params & params, const std::string & value) {
             if (value == "auto") {
-                params.cpu_host_buffer = common_params::cpu_host_buffer::AUTO;
+                params.cpu_host_buffer = false;
             } else if (value == "on") {
-                params.cpu_host_buffer = common_params::cpu_host_buffer::ON;
-            } else if (value == "off") {
-                params.cpu_host_buffer = common_params::cpu_host_buffer::OFF;
+                params.cpu_host_buffer = true;
             } else {
-                throw std::invalid_argument("invalid value for --cpu-host-buffer: " + value + " (expected auto, on, or off)");
+                throw std::invalid_argument("invalid value for --cpu-host-buffer: " + value + " (expected auto or on)");
             }
         }
     ).set_env("LLAMA_ARG_CPU_HOST_BUFFER"));
