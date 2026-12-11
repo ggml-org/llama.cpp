@@ -7,8 +7,8 @@ import { MimeTypeImage } from '#lib/enums/index.ts';
  *
  * For JPEGs the EXIF orientation is baked into the pixels in the same canvas
  * pass, the browser applies the rotation when decoding so naturalWidth and
- * naturalHeight already describe the upright image. Backends decoding with
- * stb_image ignore EXIF, see ggml-org/llama.cpp#20870. Images that need
+ * naturalHeight already describe the upright image. Wuffs ignores EXIF, see
+ * ggml-org/llama.cpp#20870. Images that need
  * neither capping nor rotation pass through untouched, so at most one
  * re-encode ever happens.
  * @param base64UrlImage - The Image base64 data URL to convert
