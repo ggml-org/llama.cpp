@@ -10484,7 +10484,13 @@ static vk_conv_shapes ggml_vk_conv_select_shape(ggml_backend_vk_context * ctx, c
     return shape;
 }
 
-static vk_pipeline ggml_vk_rms_norm_pipeline(const std::array<vk_pipeline, 3> & pipelines, int64_t ncols) {
+static vk_pipeline ggml_vk_rms_norm_pipeline(const vk_device & device, const std::array<vk_pipeline, 3> & pipelines, const ggml_tensor * src0) {
+    const int64_t ncols = src0->ne[0];
+    // Intel Xe1: with 16+ rows the 128-wide variant is faster at every row length measured
+    // (up to 5-10x at 512 rows), but with fewer rows the wider variants are faster.
+    if (pipelines[0] && device->architecture == vk_device_architecture::INTEL_XE1 && ggml_nrows(src0) >= 16) {
+        return pipelines[0];
+    }
     if (pipelines[0] && ncols <= 128) {
         return pipelines[0];
     }
@@ -10965,10 +10971,10 @@ static vk_pipeline ggml_vk_op_get_pipeline(ggml_backend_vk_context * ctx, const 
             if (ctx->do_add_rms_partials) {
                 return ctx->fused_rms_norm_mode == RMS_NORM_MUL ? ctx->device->pipeline_rms_norm_mul_partials_f32 : ctx->device->pipeline_rms_norm_partials_f32;
             }
-            return ggml_vk_rms_norm_pipeline(ctx->device->pipeline_rms_norm[0][ctx->fused_rms_norm_mode == RMS_NORM_MUL], src0->ne[0]);
+            return ggml_vk_rms_norm_pipeline(ctx->device, ctx->device->pipeline_rms_norm[0][ctx->fused_rms_norm_mode == RMS_NORM_MUL], src0);
         }
         if (src0->type == GGML_TYPE_BF16 && dst->type == GGML_TYPE_BF16 && !ctx->do_add_rms_partials) {
-            return ggml_vk_rms_norm_pipeline(ctx->device->pipeline_rms_norm[1][ctx->fused_rms_norm_mode == RMS_NORM_MUL], src0->ne[0]);
+            return ggml_vk_rms_norm_pipeline(ctx->device, ctx->device->pipeline_rms_norm[1][ctx->fused_rms_norm_mode == RMS_NORM_MUL], src0);
         }
         return nullptr;
     case GGML_OP_RMS_NORM_BACK:
@@ -13149,7 +13155,7 @@ void ggml_vk_rms_norm(ggml_backend_vk_context * ctx, vk_context& subctx, const s
         } else {
             const bool src0_bf16 = src0->type == GGML_TYPE_BF16;
             const bool residual_bf16 = residual->type == GGML_TYPE_BF16;
-            pipeline = ggml_vk_rms_norm_pipeline(ctx->device->pipeline_rms_norm_mul_add[src0_bf16][residual_bf16][do_post_multiply], src0->ne[0]);
+            pipeline = ggml_vk_rms_norm_pipeline(ctx->device, ctx->device->pipeline_rms_norm_mul_add[src0_bf16][residual_bf16][do_post_multiply], src0);
         }
         ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
         if (ctx->do_add_rms_partials) {
@@ -13226,7 +13232,7 @@ void ggml_vk_rms_norm(ggml_backend_vk_context * ctx, vk_context& subctx, const s
         const auto & pipelines = rms->src[0]->type == GGML_TYPE_BF16 ?
             (tensors[5]->type == GGML_TYPE_F16 ? ctx->device->pipeline_rms_norm_mul_rope_bf16_f16 : ctx->device->pipeline_rms_norm_mul_rope_bf16_bf16) :
             (tensors[5]->type == GGML_TYPE_F16 ? ctx->device->pipeline_rms_norm_mul_rope_f32_f16 : ctx->device->pipeline_rms_norm_mul_rope_f32_f32);
-        vk_pipeline pipeline = ggml_vk_rms_norm_pipeline(pipelines, src0->ne[0]);
+        vk_pipeline pipeline = ggml_vk_rms_norm_pipeline(ctx->device, pipelines, src0);
 
         ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
 
