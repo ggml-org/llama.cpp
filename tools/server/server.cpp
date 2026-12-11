@@ -144,6 +144,12 @@ static bool server_prepare_params(common_params & params, server_role_type role_
             params.n_batch = params.n_ubatch;
         }
 
+        // TODO @ngxson : fix this after the refactoring of the mtmd_encode interface, so the slots can run in parallel
+        if (params.n_parallel != 1 && common_get_gguf_info(params.model.path).is_enc_dec) {
+            SRV_WRN("%s", "encoder-decoder model, using n_parallel = 1\n");
+            params.n_parallel = 1;
+        }
+
         if (params.n_parallel < 0) {
             SRV_TRC("%s", "n_parallel is set to auto, using n_parallel = 4 and kv_unified = true\n");
 

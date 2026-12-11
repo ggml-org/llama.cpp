@@ -1529,6 +1529,10 @@ struct mtmd_context {
                 {
                     audio_preproc = std::make_unique<mtmd_audio_preprocessor_nemotron_transcribe>(models.a.get());
                 } break;
+            case PROJECTOR_TYPE_COHERE_ASR_V2:
+                {
+                    audio_preproc = std::make_unique<mtmd_audio_preprocessor_cohere_asr_v2>(models.a.get());
+                } break;
             case PROJECTOR_TYPE_GEMMA4UA:
                 {
                     aud_beg = "<|audio>";
@@ -1911,21 +1915,35 @@ struct mtmd_tokenizer {
         }
 
         if (vocab != nullptr) {
-            if (add_special && llama_vocab_get_add_bos(vocab)) {
+            // an encoder-decoder model starts the decoder sequence with its decoder start token instead of BOS
+            // its media chunks go to the encoder, so the token goes to the first text chunk, after them
+            const llama_model * tmodel = ctx->text_model;
+            const bool is_enc_dec = tmodel && llama_model_has_encoder(tmodel) && llama_model_has_decoder(tmodel);
+            llama_token tok_first = LLAMA_TOKEN_NULL;
+            if (is_enc_dec) {
+                tok_first = llama_model_decoder_start_token(tmodel);
+            } else if (llama_vocab_get_add_bos(vocab)) {
+                tok_first = llama_vocab_bos(vocab);
+            }
+            if (add_special && tok_first != LLAMA_TOKEN_NULL) {
+                size_t i_first = 0;
+                while (is_enc_dec && i_first < cur.entries.size() && cur.entries[i_first].type != MTMD_INPUT_CHUNK_TYPE_TEXT) {
+                    i_first++;
+                }
                 // if first chunk is text, we add BOS token to first text chunk
                 // otherwise, create a new text chunk with BOS token
-                if (!cur.entries.empty() && cur.entries[0].type == MTMD_INPUT_CHUNK_TYPE_TEXT) {
+                if (i_first < cur.entries.size() && cur.entries[i_first].type == MTMD_INPUT_CHUNK_TYPE_TEXT) {
                     // add BOS token to the beginning of first text chunk
-                    cur.entries[0].tokens_text.insert(cur.entries[0].tokens_text.begin(), llama_vocab_bos(vocab));
+                    cur.entries[i_first].tokens_text.insert(cur.entries[i_first].tokens_text.begin(), tok_first);
                 } else {
                     // create a new text chunk with BOS token at the beginning
                     mtmd_input_chunk bos_chunk{
                         MTMD_INPUT_CHUNK_TYPE_TEXT,
-                        {llama_vocab_bos(vocab)},
+                        {tok_first},
                         nullptr, // image tokens
                         nullptr, // audio tokens
                     };
-                    cur.entries.insert(cur.entries.begin(), std::move(bos_chunk));
+                    cur.entries.insert(cur.entries.begin() + i_first, std::move(bos_chunk));
                 }
             }
 
