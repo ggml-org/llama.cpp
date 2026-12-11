@@ -691,7 +691,9 @@
 	<aside
 		bind:this={asideEl}
 		class={[
-			'fixed md:sticky top-0 left-0 md:left-0 md:ml-2 pt-2 z-0 md:z-20 w-(--sidebar-reveal)',
+			'fixed md:sticky top-0 left-0 md:left-0 md:ml-2 pt-2 z-0 w-(--sidebar-reveal)',
+			// over the chat's tabs (z-25) where it peeks over the page, when they sit in the title bar
+			isTitlebarToggleShown ? 'md:z-26' : 'md:z-20',
 			// with the title bar given to the page, up under the window buttons as in a macOS
 			// sidebar, which sit in its header; else right under the browser's title bar, or a
 			// little below the top

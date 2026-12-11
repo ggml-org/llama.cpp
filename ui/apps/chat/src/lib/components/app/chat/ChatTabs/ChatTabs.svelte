@@ -16,7 +16,13 @@
 		UNNAMED_CHAT_LABEL
 	} from '#lib/constants/index.ts';
 	import { useScrollCarousel } from '#lib/hooks/use-scroll-carousel.svelte.ts';
-	import { chatStore, conversationsStore, tabsStore, uiStore } from '#lib/stores/index.ts';
+	import {
+		chatStore,
+		conversationsStore,
+		deviceStore,
+		tabsStore,
+		uiStore
+	} from '#lib/stores/index.ts';
 	import type { MenuAction } from '#lib/types/index.ts';
 	import { resolveTabView } from '#lib/utils/index.ts';
 	import { page } from '$app/state';
@@ -151,7 +157,20 @@
 <nav
 	aria-label="Open conversations"
 	class={[
-		'group sticky pl-1 top-(--titlebar-area-height) z-10 hidden md:block chat-top-fade transition-[padding] duration-200 ease-in-out pt-3.25',
+		'group sticky hidden md:block chat-top-fade transition-[padding] duration-200 ease-in-out',
+		// with the title bar given to the page, in it, centered on the window buttons as tabs in a
+		// browser's title bar: over the drag region (z-20), which keeps the strip's bare
+		// background, and under the sidebar (z-26) and its toggle (z-30); and
+		// with the sidebar closed, clear of the buttons and the sidebar toggle beside them (the
+		// toggle ends 1.75rem past the title bar area's x, the column starts 3.5rem in)
+		deviceStore.isWindowControlsOverlay
+			? [
+					'top-0 z-25 md:-mt-(--titlebar-area-height) pt-[max(0px,calc((var(--titlebar-area-height)-2.5rem)/2))]',
+					uiStore.isSidebarExpanded
+						? 'pl-1'
+						: 'pl-[max(0.25rem,calc(var(--titlebar-area-x)-1.25rem))]'
+				]
+			: 'top-(--titlebar-area-height) z-10 pl-1 pt-3.25',
 		uiStore.isSidebarExpanded
 			? CHAT_TABS_MAX_WIDTH.EXPANDED_SIDEBAR
 			: CHAT_TABS_MAX_WIDTH.COLLAPSED_SIDEBAR
@@ -162,7 +181,7 @@
 			{carousel}
 			class="h-10"
 			containerClass="flex h-10 min-w-0 items-center"
-			innerClass="items-center gap-1.25"
+			innerClass="items-center gap-1.25 *:[-webkit-app-region:no-drag] *:[app-region:no-drag]"
 		>
 			{#each tabs as tab (tab.id)}
 				<!-- a chat's tab also offers what its sidebar row does, after the tab's own actions -->
