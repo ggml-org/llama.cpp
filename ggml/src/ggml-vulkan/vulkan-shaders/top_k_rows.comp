@@ -1,0 +1,232 @@
+#version 450
+
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_KHR_memory_scope_semantics : enable
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+
+// The internal op ggml_internal_top_k_rows. It lists the cells of the live top-k picks, plus the extra cells of each row, either for each row (n_group == 1)
+// or for each group of n_group rows. The I32 output is the list itself, the F16/F32 outputs are each row's mask over
+// its list. Picks are listed in pick order, so the attention over the list always sums in the same order.
+
+layout(constant_id = 0) const uint BLOCK_SIZE = 256;
+layout(constant_id = 1) const uint MAX_TOP = 2048;
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform parameter
+{
+    uint n_res;
+    uint n_kv;
+    uint n_group;
+    uint n_top;
+    uint n_pick;
+    uint n_blk;
+    uint has_blocks; // 0: a pick is a cell
+    uint n_extra;
+    uint has_score;
+    uint ninf;       // bits of -inf in the mask type
+
+    uint ne1; uint ne2; uint n_grp1;
+
+    uint nbk1; uint nbk2; uint nbk3;
+    uint nbs1; uint nbs2; uint nbs3;
+    uint nbe1; uint nbe2; uint nbe3;
+    uint nbd1; uint nbd2; uint nbd3;
+
+    uint k_offset;
+    uint s_offset;
+    uint b_offset;
+    uint e_offset;
+    uint d_offset;
+};
+
+layout(binding = 0, std430) readonly buffer K { int data_k[]; };
+layout(binding = 1, std430) readonly buffer S { uint data_s[]; };
+layout(binding = 2, std430) readonly buffer B { int data_b[]; };
+layout(binding = 3, std430) readonly buffer E { int data_e[]; };
+layout(binding = 4, std430) writeonly buffer D { OUT_TYPE data_d[]; };
+// grouped path: for each pick, the rows of the group in which it is live (one bit per row)
+layout(binding = 5, std430) coherent buffer R { uint data_r[]; };
+
+// the sort keys of the row's picks, padded to a multiple of 4 with keys that sort last
+shared uvec4 sh_keys[MAX_TOP/4];
+shared uint sh_count[BLOCK_SIZE];
+
+// score > -inf, on the bits: NaN and -inf are not live
+bool is_live(const uint s) {
+    return s != 0xFF800000u && (s & 0x7FFFFFFFu) <= 0x7F800000u;
+}
+
+int valid_cell(const int c) {
+    return c >= 0 && uint(c) < n_kv ? c : -1;
+}
+
+void store(const uint idx, const int c, const bool keep) {
+#if IS_LIST
+    data_d[idx] = c;
+#else
+    data_d[idx] = OUT_TYPE(keep ? 0u : ninf);
+#endif
+}
+
+int pick_cell(const int p, const uint i) {
+    return has_blocks != 0 ? data_b[b_offset + uint(p)*n_blk + i] : p;
+}
+
+// One workgroup per row and chunk of BLOCK_SIZE list entries. Each pick goes to its rank among the row's picks,
+// which puts the picks in pick order and keeps the dead picks in place.
+void ungrouped() {
+    const uint tid = gl_LocalInvocationIndex;
+    const uint ir  = gl_WorkGroupID.x;
+    const uint i1  = ir % ne1;
+    const uint i2  = (ir / ne1) % ne2;
+    const uint i3  = ir / (ne1*ne2);
+
+    const uint k_row  = k_offset + i1*nbk1 + i2*nbk2 + i3*nbk3;
+    const uint n_top4 = (n_top + 3) / 4;
+
+    // A pick sorts by its value, then by its index j in the row. The picks out of [0, n_pick) are dead, so only
+    // their side matters, and (clamp(p, -1, n_pick) + 1)*MAX_TOP + j is a unique key in that order.
+    for (uint j = tid; j < n_top4; j += BLOCK_SIZE) {
+        uvec4 key;
+        for (uint i = 0; i < 4; ++i) {
+            const uint jj = 4*j + i;
+            key[i] = jj < n_top ? uint(clamp(data_k[k_row + jj], -1, int(n_pick)) + 1)*MAX_TOP + jj : 0xFFFFFFFFu;
+        }
+        sh_keys[j] = key;
+    }
+    barrier();
+
+    const uint e = gl_WorkGroupID.y*BLOCK_SIZE + tid;
+    if (e >= n_res) {
+        return;
+    }
+
+    int  c = -1;
+    uint d = e;
+    if (e < n_top*n_blk) {
+        const uint k   = e / n_blk;
+        const uint key = sh_keys[k / 4][k % 4];
+        const int  p   = int(key / MAX_TOP) - 1;
+
+        // load the cell and the score before ranking, to hide their latency
+        const bool in_range = p >= 0 && uint(p) < n_pick;
+        uint s = 0;
+        if (in_range) {
+            c = pick_cell(p, e % n_blk);
+            if (has_score != 0) {
+                s = data_s[s_offset + uint(p) + i1*nbs1 + i2*nbs2 + i3*nbs3];
+            }
+        }
+        // the rank of the pick puts the list in pick order
+        uint r = 0;
+        for (uint j = 0; j < n_top4; ++j) {
+            const uvec4 lt = uvec4(lessThan(sh_keys[j], uvec4(key)));
+            r += lt.x + lt.y + lt.z + lt.w;
+        }
+        d = r*n_blk + e % n_blk;
+
+        if (!in_range || (has_score != 0 && !is_live(s))) {
+            c = -1;
+        }
+    } else if (e < n_top*n_blk + n_extra) {
+        c = data_e[e_offset + (e - n_top*n_blk) + i1*nbe1 + i2*nbe2 + i3*nbe3];
+    }
+    c = valid_cell(c);
+
+    store(d_offset + i1*nbd1 + i2*nbd2 + i3*nbd3 + d, c, c >= 0);
+}
+
+// the list stores the cell once, the mask stores each row's visibility of it
+void emit(const uint g, const uint i2, const uint i3, const uint e, int c, const uint rows) {
+    c = valid_cell(c);
+#if IS_LIST
+    store(d_offset + g*nbd1 + i2*nbd2 + i3*nbd3 + e, c, false);
+#else
+    for (uint j = 0; j < n_group; ++j) {
+        store(d_offset + (g*n_group + j)*nbd1 + i2*nbd2 + i3*nbd3 + e, c, c >= 0 && ((rows >> j) & 1u) != 0);
+    }
+#endif
+}
+
+// One workgroup per group of n_group rows: mark the rows in which each pick is live, then list the marked picks in
+// pick order. The rows past ne1 that complete the last group have no picks and no extra cells.
+void grouped() {
+    const uint tid = gl_LocalInvocationIndex;
+    const uint ig  = gl_WorkGroupID.x;
+    const uint g   = ig % n_grp1;
+    const uint i2  = (ig / n_grp1) % ne2;
+    const uint i3  = ig / (n_grp1*ne2);
+
+    const uint r_base = ig*n_pick;
+
+    for (uint p = tid; p < n_pick; p += BLOCK_SIZE) {
+        data_r[r_base + p] = 0;
+    }
+    controlBarrier(gl_ScopeWorkgroup, gl_ScopeWorkgroup, gl_StorageSemanticsBuffer, gl_SemanticsAcquireRelease);
+
+    for (uint j = 0; j < n_group && g*n_group + j < ne1; ++j) {
+        const uint i1 = g*n_group + j;
+        for (uint k = tid; k < n_top; k += BLOCK_SIZE) {
+            const int p = data_k[k_offset + k + i1*nbk1 + i2*nbk2 + i3*nbk3];
+            if (p < 0 || uint(p) >= n_pick) {
+                continue;
+            }
+            if (has_score != 0 && !is_live(data_s[s_offset + uint(p) + i1*nbs1 + i2*nbs2 + i3*nbs3])) {
+                continue;
+            }
+            atomicOr(data_r[r_base + uint(p)], 1u << j);
+        }
+    }
+    controlBarrier(gl_ScopeWorkgroup, gl_ScopeWorkgroup, gl_StorageSemanticsBuffer, gl_SemanticsAcquireRelease);
+
+    // Compact the marked picks, BLOCK_SIZE picks at a time. The picks are assigned by subgroup and lane, so the list
+    // is in pick order. This needs full subgroups.
+    uint n_listed = 0;
+    for (uint p0 = 0; p0 < n_pick; p0 += BLOCK_SIZE) {
+        const uint p    = p0 + gl_SubgroupID*gl_SubgroupSize + gl_SubgroupInvocationID;
+        const uint rows = p < n_pick ? data_r[r_base + p] : 0;
+
+        const uvec4 ballot = subgroupBallot(rows != 0);
+        if (subgroupElect()) {
+            sh_count[gl_SubgroupID] = subgroupBallotBitCount(ballot);
+        }
+        barrier();
+        uint before = 0;
+        uint total  = 0;
+        for (uint w = 0; w < gl_NumSubgroups; ++w) {
+            before += w < gl_SubgroupID ? sh_count[w] : 0;
+            total  += sh_count[w];
+        }
+        barrier();
+
+        if (rows != 0) {
+            const uint e0 = (n_listed + before + subgroupBallotExclusiveBitCount(ballot))*n_blk;
+            for (uint i = 0; i < n_blk; ++i) {
+                emit(g, i2, i3, e0 + i, pick_cell(int(p), i), rows);
+            }
+        }
+        n_listed += total;
+    }
+
+    // each row's own extra cells, then the padding
+    const uint e_extra = n_listed*n_blk;
+    for (uint k = tid; k < n_group*n_extra; k += BLOCK_SIZE) {
+        const uint j  = k / n_extra;
+        const uint i1 = g*n_group + j;
+        const int  c  = i1 < ne1 ? data_e[e_offset + (k % n_extra) + i1*nbe1 + i2*nbe2 + i3*nbe3] : -1;
+        emit(g, i2, i3, e_extra + k, c, 1u << j);
+    }
+    for (uint e = e_extra + n_group*n_extra + tid; e < n_res; e += BLOCK_SIZE) {
+        emit(g, i2, i3, e, -1, 0);
+    }
+}
+
+void main() {
+    if (n_group > 1) {
+        grouped();
+    } else {
+        ungrouped();
+    }
+}
