@@ -242,11 +242,30 @@
 		updateFavicon();
 	});
 
-	// a desktop install colors its title bar from theme-color: keep one in step with the page background
+	/** The sidebar's own background (translucent, over the page), resolved from its token. */
+	function sidebarBackground(): string {
+		const probe = document.createElement('div');
+
+		probe.style.background = 'var(--sidebar-background)';
+		document.body.append(probe);
+
+		const color = getComputedStyle(probe).backgroundColor;
+
+		probe.remove();
+
+		return color;
+	}
+
+	// a desktop install colors its title bar from theme-color: keep one in step with the page background;
+	// with the title bar given to the page, Chrome paints the box behind the window buttons with it,
+	// over the open sidebar, so then it takes the sidebar's color as it shows on the page
 	$effect(() => {
 		if (!deviceStore.isDesktopWebApp) return;
 
 		void mode.current;
+
+		const isOverSidebar =
+			deviceStore.isWindowControlsOverlay && uiStore.isSidebarExpanded && !deviceStore.isMobile;
 
 		let meta = document.head.querySelector<HTMLMetaElement>(DESKTOP_APP_THEME_COLOR_SELECTOR);
 
@@ -261,7 +280,9 @@
 
 		// read once the theme class is on the page
 		requestAnimationFrame(() => {
-			themeColor.content = toRgb(getComputedStyle(document.body).backgroundColor);
+			const page = getComputedStyle(document.body).backgroundColor;
+
+			themeColor.content = isOverSidebar ? toRgb(sidebarBackground(), page) : toRgb(page);
 		});
 	});
 
