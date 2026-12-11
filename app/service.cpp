@@ -360,7 +360,7 @@ static int serve_through_service(const std::vector<std::string> & args) {
             unloading = true;
             fprintf(stderr, "\nunloading model %s\n", name.c_str());
             try {
-                server_service_request(lock->sock, "POST", "/models/unload", json{{"model", name}}.dump());
+                server_service_request(lock->sock, "POST", "/models/unload?wait=1", json{{"model", name}}.dump());
             } catch (const std::exception & e) {
                 fprintf(stderr, "error: %s, press Ctrl+C again to exit\n", e.what());
             }
