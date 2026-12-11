@@ -91,16 +91,16 @@ static bool common_imatrix_load_probes(const struct gguf_context * ctx_gguf, con
         { LLM_KV_IMATRIX_PROBE_TOKENS,  GGUF_TYPE_UINT32  },
     };
 
-    int64_t ids[5];
+    int64_t ids[std::size(arrays)];
     int n_found = 0;
-    for (int i = 0; i < 5; ++i) {
+    for (size_t i = 0; i < std::size(arrays); ++i) {
         ids[i] = gguf_find_key(ctx_gguf, arrays[i].key);
         n_found += ids[i] != -1;
     }
 
     if (n_found == 0) { return true; }
 
-    for (int i = 0; i < 5; ++i) {
+    for (size_t i = 0; i < std::size(arrays); ++i) {
         if (ids[i] == -1 || gguf_get_kv_type(ctx_gguf, ids[i]) != GGUF_TYPE_ARRAY || gguf_get_arr_type(ctx_gguf, ids[i]) != arrays[i].type) {
             LOG_ERR("%s: %s in %s is missing or is the wrong type\n", __func__, arrays[i].key, fname.c_str());
             return false;
@@ -108,7 +108,7 @@ static bool common_imatrix_load_probes(const struct gguf_context * ctx_gguf, con
     }
 
     const size_t n = gguf_get_arr_n(ctx_gguf, ids[0]);
-    for (int i = 1; i < 5; ++i) {
+    for (size_t i = 1; i < std::size(arrays); ++i) {
         if (gguf_get_arr_n(ctx_gguf, ids[i]) != n) {
             LOG_ERR("%s: %s in %s has %zu rows, %s has %zu\n", __func__, arrays[i].key, fname.c_str(), gguf_get_arr_n(ctx_gguf, ids[i]), arrays[0].key, n);
             return false;
