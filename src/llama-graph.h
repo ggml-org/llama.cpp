@@ -507,6 +507,9 @@ public:
 
     std::vector<ggml_tensor *> self_k_rot_lid;
 
+    // the indexer mask always selects the first indexer_init_tokens and the last indexer_local_tokens visible keys
+    bool forced_keys = false;
+
     const llama_hparams hparams;
     const llama_cparams cparams;
 
