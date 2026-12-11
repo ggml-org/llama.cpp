@@ -2444,11 +2444,9 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
     return GGML_STATUS_SUCCESS;
 }
 
-// size the tables that depend on the number of graph nodes
 // the tensors already in the hash table keep their backend assignment (e.g. ggml_backend_sched_set_tensor_backend) and copies,
 // and the backend ids of the previous graph are kept
 static void ggml_backend_sched_set_graph_size(ggml_backend_sched_t sched, size_t graph_size) {
-    // graph_size is only the initial capacity, ggml_backend_sched_fit_graph grows the table to fit the nodes and leafs of each graph
     struct ggml_hash_set hash_set = ggml_hash_set_new(graph_size);
 
     const size_t n_copies = sched->n_backends * sched->n_copies;
@@ -2497,7 +2495,7 @@ static void ggml_backend_sched_set_graph_size(ggml_backend_sched_t sched, size_t
     sched->context_buffer = (char *) malloc(sched->context_buffer_size);
 }
 
-// grow the tables to fit graph, the scheduler must not hold an allocated graph
+// the scheduler must not hold an allocated graph
 static void ggml_backend_sched_fit_graph(ggml_backend_sched_t sched, const struct ggml_cgraph * graph) {
     const size_t n = graph->n_nodes + graph->n_leafs;
     if (sched->hash_set.size >= n) {

@@ -1191,7 +1191,6 @@ static void test_view_init_after_max_size_split() {
     GGML_ASSERT(view1->view_src == parent);
 }
 
-// a graph with more nodes than the initial size of the scheduler grows it in place
 static void test_sched_grow_graph_size() {
     dummy_backend backend = dummy_backend_init(SIZE_MAX);
     ggml_backend_t             backend_ptr = &backend.context->backend;
@@ -1214,7 +1213,6 @@ static void test_sched_grow_graph_size() {
     GGML_ASSERT(x->buffer != NULL);
 }
 
-// a tensor assigned to a backend before the scheduler grows keeps its backend
 static void test_sched_grow_graph_size_keeps_assignment() {
     dummy_backend backend_0 = dummy_backend_init(SIZE_MAX);
     dummy_backend backend_1 = dummy_backend_init(SIZE_MAX);
