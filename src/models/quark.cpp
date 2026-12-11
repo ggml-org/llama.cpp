@@ -18,6 +18,13 @@ void llama_model_quark::load_arch_hparams(llama_model_loader & ml) {
         hparams.is_recr_impl[il] = hparams.is_swa(il);
     }
 
+    // the value residual mixes the values of layer 0 into every layer, so all layers share one head size
+    for (uint32_t il = 0; il < hparams.n_layer(); ++il) {
+        if (hparams.n_embd_head_k(il) != hparams.n_embd_head_k(0) || hparams.n_embd_head_v(il) != hparams.n_embd_head_k(0)) {
+            throw std::runtime_error("quark: all layers need the same key and value head size");
+        }
+    }
+
     switch (hparams.n_layer()) {
         case 16: type = LLM_TYPE_160M; break;
         default: type = LLM_TYPE_UNKNOWN;
@@ -86,12 +93,16 @@ void llama_model_quark::load_arch_tensors(llama_model_loader &) {
 llama_rope_params llama_model_quark::get_rope_params(const llama_cparams & cparams, int il) const {
     auto res = llama_model::get_rope_params(cparams, il);
 
-    // YaRN is in rope_freqs (global layers), the local layers use plain RoPE
-    res.ext_factor = 0.0f;
-    res.freq_scale = 1.0f;
     if (hparams.is_swa(il)) {
+        // the local layers use plain RoPE
+        res.ext_factor  = 0.0f;
+        res.freq_scale  = 1.0f;
         res.attn_factor = 1.0f;
         res.factors     = nullptr;
+    } else if (layers[il].rope_freqs != nullptr) {
+        // the YaRN frequencies of the global layers are in rope_freqs
+        res.ext_factor = 0.0f;
+        res.freq_scale = 1.0f;
     }
 
     return res;
@@ -130,9 +141,8 @@ ggml_tensor * llama_model_quark::graph::build_value_residual(ggml_tensor * x, gg
 }
 
 llama_model_quark::graph::graph(const llm_graph_params & params) : llm_build_lfm_base(params) {
+    // checked in load_arch_hparams: the same for keys and values in every layer
     const int64_t n_embd_head = hparams.n_embd_head_v();
-
-    GGML_ASSERT(n_embd_head == hparams.n_embd_head_k());
 
     ggml_tensor * cur = build_inp_embd(model.tok_embd);
 

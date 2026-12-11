@@ -850,7 +850,7 @@ class MODEL_TENSOR(IntEnum):
     ATTN_ROT_EMBD        = auto()
     ATTN_SINKS           = auto()
     ATTN_VALUE_RES_Z     = auto() # quark
-    ATTN_VALUE_RES_LAMBDA = auto() # quark
+    ATTN_VALUE_RES_LAMBDA= auto() # quark
     LOCAL_MIX            = auto() # quark
     ATTN_SSMAX           = auto()
     ATTN_GATE            = auto()

@@ -42,6 +42,10 @@ class QuarkModel(TextModel):
         eos_ids = self.hparams.get("eos_token_id")
         if isinstance(eos_ids, list):
             extra = [i for i in eos_ids if i != self.hparams.get("bos_token_id")]
+            n_vocab = self.hparams["vocab_size"]
+            for i in extra[:2]:
+                if not 0 <= i < n_vocab:
+                    raise ValueError(f"quark: stop token id {i} is outside the vocabulary (size {n_vocab})")
             if len(extra) > 0:
                 self.gguf_writer.add_eot_token_id(extra[0])
             if len(extra) > 1:

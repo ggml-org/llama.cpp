@@ -1595,7 +1595,7 @@ bool llm_arch_supports_mixed_batch(const llm_arch & arch) {
 
 bool llm_arch_supports_sm_tensor(const llm_arch & arch) {
     switch (arch) {
-        case LLM_ARCH_QUARK:
+        case LLM_ARCH_QUARK:  // the value residual mixes all KV heads of layer 0 into the values of every layer
         case LLM_ARCH_APERTUS:
         case LLM_ARCH_CLOVER_MOE:
         case LLM_ARCH_ZAYA1:
