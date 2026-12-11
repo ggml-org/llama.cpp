@@ -1424,9 +1424,10 @@ static bool compute_imatrix(llama_context * ctx, const common_params & params, c
     const llama_vocab * vocab = llama_model_get_vocab(model);
 
     const bool add_bos = llama_vocab_get_add_bos(vocab);
+    const bool add_eos = llama_vocab_get_add_eos(vocab);
 
-    if (llama_pooling_type(ctx) != LLAMA_POOLING_TYPE_LAST) {
-        GGML_ASSERT(!llama_vocab_get_add_eos(vocab));
+    if (llama_pooling_type(ctx) == LLAMA_POOLING_TYPE_NONE) {
+        GGML_ASSERT(!add_eos);
     }
 
     auto tim1 = std::chrono::high_resolution_clock::now();
@@ -1509,12 +1510,17 @@ static bool compute_imatrix(llama_context * ctx, const common_params & params, c
             for (int seq = 0; seq < n_seq_batch; seq++) {
                 int seq_start = batch_start + seq*n_ctx;
 
-                // save original token and restore it after eval
-                const auto token_org = tokens[seq_start];
+                // save original boundary tokens and restore them after eval
+                const auto token_org_start = tokens[seq_start];
+                const auto token_org_end   = tokens[seq_start + batch_size - 1];
 
                 // add BOS token for the first batch of each chunk
                 if (add_bos && j == 0) {
                     tokens[seq_start] = llama_vocab_bos(vocab);
+                }
+                // add EOS token for the last batch of each chunk (pooled models with add_eos)
+                if (add_eos && j == num_batches - 1 && batch_size > 1) {
+                    tokens[seq_start + batch_size - 1] = llama_vocab_eos(vocab);
                 }
                 for (int k = 0; k < batch_size; ++k) {
                     // NOTE: specifying all logits to get activations for the output.weight tensor
@@ -1524,8 +1530,9 @@ static bool compute_imatrix(llama_context * ctx, const common_params & params, c
                     batch.add(tokens[seq_start + k], j*n_batch + k, seq, true);
                 }
 
-                // restore the original token in case it was set to BOS
-                tokens[seq_start] = token_org;
+                // restore the original tokens in case they were overwritten with BOS/EOS
+                tokens[seq_start]                  = token_org_start;
+                tokens[seq_start + batch_size - 1] = token_org_end;
             }
 
             if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
