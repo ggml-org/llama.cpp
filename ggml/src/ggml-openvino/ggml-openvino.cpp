@@ -632,6 +632,9 @@ struct ov_weight_write {
     uint64_t file_offset;
     // written by process_weight_tensor, else copied
     bool processed;
+    // part of a weight that was processed in place after the upload, see ggml_openvino_note_weight_repacked()
+    bool repacked = false;
+    bool use_bias = false;
 };
 
 struct ov_weight_file {
@@ -696,6 +699,8 @@ bool ov_restore_weight_buffers(ov_weight_buffer_registry & reg) {
     size_t total = 0;
     bool restored = false;
     std::vector<const ov_weight_write *> writes;
+    // the parts of each repacked weight, read and processed again one weight at a time after the other writes
+    std::map<ggml_tensor *, std::vector<const ov_weight_write *>> repacked;
     for (auto & b : reg.buffers) {
         if (!b.released) {
             continue;
@@ -721,10 +726,22 @@ bool ov_restore_weight_buffers(ov_weight_buffer_registry & reg) {
                     return false;
                 }
             }
-            writes.push_back(&w);
+            if (w.repacked) {
+                repacked[w.tensor].push_back(&w);
+            } else {
+                writes.push_back(&w);
+            }
             total += w.size;
         }
     }
+    auto read_write = [&](const ov_weight_write & w, uint8_t * dst) {
+        if (!ggml_openvino_file_read(files[w.file], w.file_offset, dst, w.size)) {
+            GGML_LOG_ERROR("%s: cannot read %s: %s\n", __func__, reg.files[w.file].path.c_str(),
+                           ggml_openvino_file_error().c_str());
+            return false;
+        }
+        return true;
+    };
     // Each write is a different tensor, so the tensors are read and processed in parallel.
     std::atomic<bool> failed{false};
     ov::parallel_for(writes.size(), [&](size_t i) {
@@ -733,9 +750,7 @@ bool ov_restore_weight_buffers(ov_weight_buffer_registry & reg) {
         }
         const ov_weight_write & w = *writes[i];
         std::vector<uint8_t> src(w.size);
-        if (!ggml_openvino_file_read(files[w.file], w.file_offset, src.data(), w.size)) {
-            GGML_LOG_ERROR("%s: cannot read %s: %s\n", __func__, reg.files[w.file].path.c_str(),
-                           ggml_openvino_file_error().c_str());
+        if (!read_write(w, src.data())) {
             failed = true;
             return;
         }
@@ -748,6 +763,30 @@ bool ov_restore_weight_buffers(ov_weight_buffer_registry & reg) {
             }
         } else {
             memcpy((char *) w.tensor->data + w.offset, src.data(), w.size);
+        }
+    });
+    std::vector<const std::vector<const ov_weight_write *> *> repacked_parts;
+    for (const auto & [tensor, parts] : repacked) {
+        repacked_parts.push_back(&parts);
+    }
+    ov::parallel_for(repacked_parts.size(), [&](size_t i) {
+        if (failed) {
+            return;
+        }
+        const auto & parts = *repacked_parts[i];
+        ggml_tensor * tensor = parts.front()->tensor;
+        std::vector<uint8_t> src(ggml_nbytes(tensor));
+        for (const auto * w : parts) {
+            if (!read_write(*w, src.data() + w->offset)) {
+                failed = true;
+                return;
+            }
+        }
+        try {
+            process_weight_tensor(tensor, src.data(), tensor->data, parts.front()->use_bias);
+        } catch (const std::exception & e) {
+            GGML_LOG_ERROR("%s: failed to process weight tensor %s: %s\n", __func__, tensor->name, e.what());
+            failed = true;
         }
     });
     close_files();
@@ -810,6 +849,30 @@ static void ggml_openvino_record_weight_write(ggml_backend_buffer_t buffer,
     }
     b.writes.push_back(
         {tensor, offset, size, file, m->offset + (reinterpret_cast<uintptr_t>(data) - m->begin), processed});
+}
+
+// -sm tensor uploads a split weight row by row, and the first graph that uses it processes it in place.
+// Mark its writes, so that a restore reads the raw weight again and processes it again.
+void ggml_openvino_note_weight_repacked(const ggml_tensor * tensor, bool use_bias) {
+    auto * ctx = (ggml_backend_openvino_buffer_context *) tensor->buffer->context;
+    if (ctx->is_remote || !ctx->weight_registered) {
+        return;
+    }
+    auto & reg = ov_weight_registry();
+    std::lock_guard<std::mutex> lock(reg.mutex);
+    auto & b = ov_weight_buffer_of(reg, ctx->data, ctx->size);
+    size_t covered = 0;
+    for (auto & w : b.writes) {
+        if (w.tensor == tensor) {
+            w.repacked = true;
+            w.use_bias = use_bias;
+            covered += w.size;
+        }
+    }
+    // Without a file copy of all its parts, the weight cannot be written again, so keep the buffer.
+    if (covered != ggml_nbytes(tensor)) {
+        b.restorable = false;
+    }
 }
 
 void ggml_openvino_unregister_weight_buffer(const void * data) {
@@ -2264,6 +2327,10 @@ static ggml_backend_t ggml_backend_openvino_device_init(ggml_backend_dev_t dev, 
 
 static ggml_backend_buffer_type_t ggml_backend_openvino_device_get_buffer_type(ggml_backend_dev_t dev) {
     ggml_backend_openvino_device_context * ctx = (ggml_backend_openvino_device_context *) dev->context;
+    // A device that is not selected has no device memory. llama.cpp then skips it for -sm tensor.
+    if (!ggml_openvino_is_selected_device(ctx->ov_name)) {
+        return ggml_backend_cpu_buffer_type();
+    }
     return ggml_backend_openvino_buffer_type(ctx->device);
 }
 

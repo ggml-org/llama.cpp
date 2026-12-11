@@ -1325,11 +1325,11 @@ enum ggml_status ov_graph_compute_dynamic(ggml_cgraph * cgraph, const std::share
     bool model_is_splitted = key_seen ? false : is_model_splitted(cgraph);
     const int64_t model_split_check_time = ggml_time_us() - model_split_check_start_time;
 
-    if (ggml_openvino_model_cache_only() && (model_is_splitted || is_naive(cgraph))) {
+    if (ggml_openvino_model_cache_only() && (model_is_splitted || is_naive(cgraph, is_static))) {
         GGML_LOG_ERROR("ggml-openvino: cache-only mode requires a complete model graph\n");
         return GGML_STATUS_FAILED;
     }
-    if (is_naive(cgraph)) {
+    if (is_naive(cgraph, is_static)) {
         if (!model_is_splitted) {
             return naive_compute(cgraph, core, device, config, *r_ctx->compiled_cache);
         }
@@ -2726,7 +2726,7 @@ enum ggml_status ov_graph_compute_static(ggml_cgraph * cgraph, const std::shared
     auto prefill_chunk_size = get_prefill_chunk_size();
     const auto & config = ggml_openvino_get_compile_config();
 
-    if (is_naive(cgraph)) {
+    if (is_naive(cgraph, is_static)) {
         // naive_compute compiles from the host weights on every call, so they must stay in host memory
         if (ggml_openvino_npu_release_weights_enabled() && reads_openvino_weights(cgraph)) {
             ggml_openvino_keep_weight_buffers();
@@ -3454,12 +3454,13 @@ bool is_model_splitted(ggml_cgraph * cgraph) {
     return false;
 }
 
-bool is_naive(ggml_cgraph * cgraph) {
-    // Small graphs, and graphs without model weights (whole-graph op tests), are translated op by op; the model
-    // path relies on LLM graph patterns.
+bool is_naive(ggml_cgraph * cgraph, bool is_static) {
+    // Small graphs, and graphs without model weights (whole-graph op tests, -sm tensor reductions), are translated op by op; the model path relies on LLM graph patterns.
+    // A small graph with a weight matmul is a part of a model (-sm tensor gives 2 per layer). The dynamic path uses the model path for it; the static path needs a whole model.
     constexpr int naive_graph_size_threshold = 20;
     int count = 0;
     bool has_weights = false;
+    bool has_weight_matmul = false;
     for (int i = 0; i < cgraph->n_nodes; i++) {
         const ggml_tensor * node = cgraph->nodes[i];
         if (node->op != GGML_OP_NONE) {
@@ -3470,8 +3471,11 @@ bool is_naive(ggml_cgraph * cgraph) {
             has_weights =
                 src != nullptr && src->buffer != nullptr && src->buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS;
         }
+        has_weight_matmul = has_weight_matmul || ((node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID) &&
+                                                  node->src[0]->buffer != nullptr &&
+                                                  node->src[0]->buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
     }
-    return count < naive_graph_size_threshold || !has_weights;
+    return !has_weights || (count < naive_graph_size_threshold && (is_static || !has_weight_matmul));
 }
 
 void print_input_tensor_info(const std::string & name, const ov::Tensor & input) {

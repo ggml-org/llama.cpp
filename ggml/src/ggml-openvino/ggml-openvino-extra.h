@@ -418,6 +418,9 @@ bool ggml_openvino_buffer_is_remote(const ggml_tensor * tensor);
 // This sets tensor->extra and tracks the extra in the buffer context for cleanup.
 void ggml_openvino_buffer_register_extra(ggml_tensor * tensor, ggml_openvino_extra_base * extra);
 
+// Tell the weight release that a weight was processed in place after its upload
+void ggml_openvino_note_weight_repacked(const ggml_tensor * tensor, bool use_bias);
+
 // =====================================================
 // OpenVINO Backend Context and Interface
 // =====================================================

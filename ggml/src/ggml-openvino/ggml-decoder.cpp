@@ -2741,6 +2741,7 @@ std::shared_ptr<ov::Node> GgmlOvDecoder::create_weight_node(ggml_tensor * tensor
                 std::vector<uint8_t> tmp(raw_size);
                 memcpy(tmp.data(), tensor->data, raw_size);
                 ov_weight = process_weight_tensor(tensor, tmp.data(), tensor->data, use_bias);
+                ggml_openvino_note_weight_repacked(tensor, use_bias);
             }
         } else {
             ov_weight = process_weight_tensor(tensor, tensor->data, nullptr, use_bias);

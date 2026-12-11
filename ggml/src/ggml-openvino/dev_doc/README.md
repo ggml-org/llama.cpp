@@ -57,7 +57,7 @@ infer() -> replay writeback (query_state) -> ggml tensors
 - `ggml_backend_openvino_device_supports_op()` decides which ops the scheduler gives to the backend. See [Where to change what](#where-to-change-what).
 - `get_compute_graph()` drops the nodes without the COMPUTE flag. On the dynamic stateless path, it keeps the pure top-k sampling branches. See [Stable multi-slot draft sampling](QWEN-MTP.md#stable-multi-slot-draft-sampling).
 - `ggml_openvino_is_static()` selects the static path: the NPU, or any device with `GGML_OPENVINO_FORCE_STATIC=1`.
-- `is_naive()` is true for graphs with fewer than 20 ops and for graphs without weights, for example `test-backend-ops` graphs. `naive_compute()` translates them op by op and compiles them on every call.
+- `is_naive()` is true for graphs without weights, for example `test-backend-ops` graphs and the `-sm tensor` reductions, and for graphs with fewer than 20 ops. On the dynamic path, a small graph with a weight matmul (a `-sm tensor` part of a layer) uses the model path. `naive_compute()` translates them op by op and compiles them on every call.
 - `graph_key` is the key of the cache of each backend context. A hit reuses the decoder and the infer request. See [In-process caches](#in-process-caches).
 - `GgmlOvDecoder` walks the graph. It finds the inputs, outputs, weights and KV cache, and the dynamic dimensions.
 - The shared compiled-model cache serves all backend contexts of the process. A hit creates a new infer request from the compiled model.
