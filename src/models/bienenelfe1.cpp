@@ -49,6 +49,11 @@ void llama_model_bienenelfe1::load_arch_hparams(llama_model_loader & ml) {
             throw std::runtime_error("Bienenelfe-1.1: invalid sparse attention configuration");
         }
 
+        // the sparse attention ops have no tensor split state
+        if (split_mode() == LLAMA_SPLIT_MODE_TENSOR) {
+            throw std::runtime_error("LLAMA_SPLIT_MODE_TENSOR is not supported for Bienenelfe-1.1 sparse attention, use -sm layer");
+        }
+
         bool has_indexer = false;
         for (uint32_t il = 0; il < hparams.n_layer(); ++il) {
             const uint32_t il_src = hparams.kv_source(il);
