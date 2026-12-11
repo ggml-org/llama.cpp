@@ -92,6 +92,7 @@ public:
     void set_n_layer_nextn(int32_t n_layer_nextn) { m_n_layer_nextn = n_layer_nextn; }
     int32_t get_n_layer_nextn() const { return m_n_layer_nextn; }
     int32_t get_chunk_size() const { return e_chunk_size(); }
+    void set_chunk_size(int32_t chunk_size) { m_chunk_size = chunk_size; }
     void set_probe(probe_result probe) { m_probe = std::move(probe); m_has_probe = true; }
     const probe_result & get_loaded_probe() const { return m_loaded_probe; }
 private:
@@ -585,7 +586,7 @@ bool IMatrixCollector::collect_imatrix(struct ggml_tensor * t, bool ask, void * 
     const struct ggml_tensor * src1 = t->src[1];
     std::string wname = filter_tensor_name(src0->name);
 
-    const int32_t chunk_size = m_params.n_ctx / m_params.n_parallel;
+    const int32_t chunk_size = e_chunk_size();
 
     // when ask is true, the scheduler wants to know if we are interested in data from this tensor
     // if we return true, a follow-up call will be made with ask=false in which we can do the actual collection
@@ -1885,9 +1886,21 @@ static bool probe_tensors(llama_context * ctx, const common_params & params, int
         return true;
     };
 
-    // the unmodified model against its base, before and after the tensors
+    auto same_floor = [](const std::pair<double, double> & a, const std::pair<double, double> & b) {
+        return memcmp(&a.first, &b.first, sizeof(double)) == 0 && memcmp(&a.second, &b.second, sizeof(double)) == 0;
+    };
+
     std::pair<double, double> floor_start;
-    if (!score(floor_start)) { return false; }
+    std::pair<double, double> floor_repeat;
+    // measure the unmodified model against its base
+    if (!score(floor_start) || !score(floor_repeat)) { return false; }
+    // measure again to determine if the backend is deterministic and fail fast if not
+    if (!same_floor(floor_start, floor_repeat)) {
+        LOG_ERR("%s: two passes of the unmodified model produced different error floors (%.17g and %.17g); the backend is not deterministic!\n",
+            __func__, floor_start.first, floor_repeat.first);
+        return false;
+    }
+
     LOG_INF("%s: the error floor is %.6e ±%.6e over %zu tokens\n",
         __func__, floor_start.first, floor_start.second, kld.size());
 
@@ -2107,8 +2120,8 @@ static bool probe_tensors(llama_context * ctx, const common_params & params, int
 
     std::pair<double, double> floor_end;
     if (!score(floor_end)) { return false; }
-    if (memcmp(&floor_start.first, &floor_end.first, sizeof(double)) != 0 || memcmp(&floor_start.second, &floor_end.second, sizeof(double)) != 0) {
-        LOG_ERR("%s: the floor moved from %.17g to %.17g, a tensor was not restored\n", __func__, floor_start.first, floor_end.first);
+    if (!same_floor(floor_start, floor_end)) {
+        LOG_ERR("%s: the error floor moved from %.17g to %.17g; a tensor was not restored or the backend is not deterministic!\n", __func__, floor_start.first, floor_end.first);
         return false;
     }
 
@@ -2452,6 +2465,9 @@ int main(int argc, char ** argv) {
     }
 
     g_collector.set_params(params);
+
+    // set chunk size to its own n_ctx before loading any --in-file to prevent mismatch
+    if (!params.prompt.empty() && !probe_only) { g_collector.set_chunk_size(n_ctx); }
 
     for (const auto & in_file : params.in_files) {
         LOG_INF("%s : loading imatrix from '%s'\n", __func__, in_file.c_str());
