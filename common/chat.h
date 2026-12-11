@@ -298,6 +298,7 @@ struct common_chat_templates_inputs {
     // Parameters below only supported when use_jinja is true
     std::vector<common_chat_tool>         tools;
     common_chat_tool_choice               tool_choice         = COMMON_CHAT_TOOL_CHOICE_AUTO;
+    bool                                  prompt_hints        = true;
     bool                                  parallel_tool_calls = false;
     common_reasoning_format               reasoning_format    = COMMON_REASONING_FORMAT_NONE; // TODO: refactor this to "bool enable_thinking"
     bool                                  enable_thinking     = true;
@@ -403,8 +404,6 @@ common_chat_templates_ptr common_chat_templates_init(const struct llama_model * 
 
 // override special tokens for testing
 void        common_chat_templates_set_specials(struct common_chat_templates * tmpls, common_peg_tokens specials);
-
-void        common_chat_templates_set_tool_choice_hints(struct common_chat_templates * tmpls, bool enabled);
 
 bool        common_chat_templates_was_explicit(const struct common_chat_templates * tmpls);
 std::string common_chat_templates_source(const struct common_chat_templates * tmpls, const std::string & variant = "");
