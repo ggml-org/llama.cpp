@@ -38,6 +38,8 @@ def test_reasoning_effort_rejected_by_template():
     ]:
         res = server.make_request("POST", path, data=data)
         assert res.status_code == 400, f"{path}: {res.body}"
+        # "none" and "off" disable thinking for any template, so the error lists them
+        assert "none, off" in res.body["error"]["message"], f"{path}: {res.body}"
 
     res = server.make_request("POST", "/chat/completions/input_tokens", data={"messages": messages, "reasoning_effort": "high"})
     assert res.status_code == 200, res.body
