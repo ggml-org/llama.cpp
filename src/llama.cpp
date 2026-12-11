@@ -156,6 +156,20 @@ int64_t llama_time_us(void) {
 
 // returns true on success
 static bool llama_prepare_model_devices(const llama_model_params & params, llama_model * model) {
+    auto make_meta_device = [&](ggml_backend_dev_t * devs, size_t count) -> llama_device {
+        const auto rpc = ggml_backend_reg_by_name("RPC");
+        const bool all_rpc = rpc && std::all_of(devs, devs + count, [&](ggml_backend_dev_t dev) {
+            return ggml_backend_dev_backend_reg(dev) == rpc;
+        });
+        // RPC devices on the same server have the same endpoint description.
+        model->split_across_rpc_servers = all_rpc && std::any_of(devs + 1, devs + count, [&](ggml_backend_dev_t dev) {
+            return strcmp(ggml_backend_dev_description(dev), ggml_backend_dev_description(devs[0])) != 0;
+        });
+        model->get_split_state_ud.n_devices = count;
+        model->get_split_state_ud.model = model;
+        return {true, ggml_backend_meta_device(devs, count, llama_meta_device_get_split_state, &model->get_split_state_ud)};
+    };
+
     // create list of devices to use with this model
     if (params.devices) {
         if (params.split_mode == LLAMA_SPLIT_MODE_TENSOR) {
@@ -171,12 +185,7 @@ static bool llama_prepare_model_devices(const llama_model_params & params, llama
             for (size_t i = 0; i < n_devs; ++i) {
                 LLAMA_LOG_INFO("%s: - device %zu: %s\n", __func__, i, ggml_backend_dev_name(params.devices[i]));
             }
-            model->get_split_state_ud.n_devices = n_devs;
-            model->get_split_state_ud.model = model;
-            model->devices.push_back({
-                true, ggml_backend_meta_device(
-                params.devices, n_devs, llama_meta_device_get_split_state, &model->get_split_state_ud)
-            });
+            model->devices.push_back(make_meta_device(params.devices, n_devs));
         } else {
             for (ggml_backend_dev_t * dev = params.devices; *dev; ++dev) {
                 model->devices.push_back({false, *dev});
@@ -211,13 +220,7 @@ static bool llama_prepare_model_devices(const llama_model_params & params, llama
                 LLAMA_LOG_INFO("%s: - device %zu: %s (%s)\n", __func__, i, ggml_backend_dev_name(devs[i]), ggml_backend_dev_description(devs[i]));
             }
 
-            GGML_ASSERT(!devs.empty());
-            model->get_split_state_ud.n_devices = devs.size();
-            model->get_split_state_ud.model     = model;
-            gpus.push_back({
-                true, ggml_backend_meta_device(
-                devs.data(), devs.size(), llama_meta_device_get_split_state, &model->get_split_state_ud)
-            });
+            gpus.push_back(make_meta_device(devs.data(), devs.size()));
         } else {
             for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
                 ggml_backend_dev_t dev = ggml_backend_dev_get(i);
