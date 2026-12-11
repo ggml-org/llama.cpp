@@ -4,10 +4,10 @@ from .afmoe import AfmoeModel
 from .base import ModelBase, gguf
 
 
-@ModelBase.register("Kolibri1ForCausalLM")
-@ModelBase.example("Aleph-Alpha/Kolibri-1")
-class Kolibri1Model(AfmoeModel):
-    model_arch = gguf.MODEL_ARCH.KOLIBRI1
+@ModelBase.register("Bienenelfe1ForCausalLM", "Kolibri1ForCausalLM")
+@ModelBase.example("Aleph-Alpha/Bienenelfe-1")
+class Bienenelfe1Model(AfmoeModel):
+    model_arch = gguf.MODEL_ARCH.BIENENELFE1
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)

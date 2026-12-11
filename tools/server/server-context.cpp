@@ -1065,6 +1065,9 @@ public:
     // prompt of the "asr" chat template, for live ASR
     llama_tokens asr_prompt;
 
+    // its cross attention state is not part of the cached prompt, and it is shared by the slots
+    bool is_enc_dec = false;
+
     bool has_cap_tts() const {
         return mtmd_cap.audio_gen;
     }
@@ -1122,6 +1125,7 @@ private:
     common_speculative_init_result_ptr spec_init;
 
     common_context_seq_rm_type ctx_tgt_seq_rm_type = COMMON_CONTEXT_SEQ_RM_TYPE_NO;
+
     common_context_seq_rm_type ctx_dft_seq_rm_type = COMMON_CONTEXT_SEQ_RM_TYPE_NO;
 
     common_speculative_ptr spec;
@@ -1355,6 +1359,12 @@ private:
         }
 
         vocab = llama_model_get_vocab(model_tgt);
+
+        is_enc_dec = llama_model_has_encoder(model_tgt) && llama_model_has_decoder(model_tgt);
+        if (is_enc_dec && params_base.n_parallel != 1) {
+            SRV_ERR("%s", "encoder-decoder models only support one slot (-np 1)\n");
+            return false;
+        }
 
         try {
             decision.init(model_tgt);
@@ -4109,7 +4119,8 @@ private:
                                 return;
                             }
 
-                            if (slot.task->params.cache_prompt && !slot.task->is_stateless()) {
+                            // an encoder-decoder model processes the prompt again, so its media chunks go to the encoder again
+                            if (slot.task->params.cache_prompt && !slot.task->is_stateless() && !is_enc_dec) {
                                 // reuse any previously computed tokens that are common with the new prompt
                                 n_past = slot.prompt.tokens.get_common_prefix(input_tokens);
 
@@ -5361,6 +5372,12 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
         // tasks.reserve(inputs.size()); // TODO: this is inaccurate due to child tasks
 
         for (size_t i = 0; i < inputs.size(); i++) {
+            // the cross attention reads the output of one encode, a long audio gives one media chunk per segment
+            // TODO: one task per media chunk, then join the transcripts
+            if (ctx_server.is_enc_dec && inputs[i].n_media() > 1) {
+                throw std::invalid_argument("this encoder-decoder model takes a single media chunk, the audio may be too long");
+            }
+
             server_task task = server_task(type);
 
             task.id = rd.get_new_id();

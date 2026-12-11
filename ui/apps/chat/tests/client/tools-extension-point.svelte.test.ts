@@ -42,6 +42,8 @@ beforeAll(() => {
 });
 
 beforeEach(async () => {
+	// MCP is off by default
+	settingsStore.updateConfig('enableMcp', true);
 	settingsStore.updateConfig('mcpServers', '[]');
 	serverId = mcpStore.addServer({
 		displayName: 'Docs',

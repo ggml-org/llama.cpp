@@ -3,9 +3,125 @@
 
 #include <climits>
 
+#ifdef __linux__
+#include <sched.h>
+#endif
+
 static ggml_backend_opencl_context * ggml_cl_init(ggml_backend_dev_t dev);
 static bool ggml_opencl_is_device_supported(ggml_backend_dev_t dev);
 
+#ifdef __linux__
+// keep the queue's producer and consumer off a big.LITTLE CPU's little cores.
+static bool ggml_cl_fast_cores(cpu_set_t * set) {
+    struct fast_cores {
+        cpu_set_t set;
+        bool      ok;
+    };
+
+    static const fast_cores cached = [] {
+        fast_cores res;
+        CPU_ZERO(&res.set);
+
+        long cap[CPU_SETSIZE] = {};
+        int  n       = 0;
+        long biggest = 0;
+
+        for (int i = 0; i < CPU_SETSIZE; i++) {
+            char path[128];
+            snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/cpu_capacity", i);
+
+            std::ifstream f(path);
+            long v = 0;
+            if (!f || !(f >> v) || v <= 0) {
+                break;
+            }
+
+            cap[n++] = v;
+            biggest  = std::max(biggest, v);
+        }
+
+        for (int i = 0; i < n; i++) {
+            // an empirical ratio
+            if (3*cap[i] >= 2*biggest) {
+                CPU_SET(i, &res.set);
+            }
+        }
+
+        // Nothing to gain unless some core was actually left out.
+        res.ok = CPU_COUNT(&res.set) > 0 && CPU_COUNT(&res.set) < n;
+        return res;
+    }();
+
+    if (!cached.ok) {
+        return false;
+    }
+
+    *set = cached.set;
+    return true;
+}
+
+static bool ggml_cl_pin_cores_enabled() {
+    static const bool enabled = [] {
+        const char * env = getenv("GGML_OPENCL_PIN_DRIVER_CORES");
+        return !env || atoi(env) != 0;
+    }();
+    return enabled;
+}
+
+static bool ggml_cl_pin_current(cpu_set_t * prev_out) {
+    cpu_set_t fast;
+    cpu_set_t prev;
+    if (!ggml_cl_pin_cores_enabled() || !ggml_cl_fast_cores(&fast) ||
+        sched_getaffinity(0, sizeof(prev), &prev) != 0) {
+        return false;
+    }
+
+    cpu_set_t target;
+    CPU_ZERO(&target);
+    for (int i = 0; i < CPU_SETSIZE; i++) {
+        if (CPU_ISSET(i, &fast) && CPU_ISSET(i, &prev)) {
+            CPU_SET(i, &target);
+        }
+    }
+
+    // Nothing left to run on, or the thread is already confined to exactly these cores.
+    if (CPU_COUNT(&target) == 0 || CPU_EQUAL(&target, &prev)) {
+        return false;
+    }
+
+    if (sched_setaffinity(0, sizeof(target), &target) != 0) {
+        return false;
+    }
+
+    *prev_out = prev;
+    return true;
+}
+
+// Restore the caller's affinity before other backends run.
+struct ggml_cl_pin_self {
+    cpu_set_t prev;
+    bool      pinned = false;
+
+    ggml_cl_pin_self() { pinned = ggml_cl_pin_current(&prev); }
+
+    ~ggml_cl_pin_self() {
+        if (pinned) {
+            sched_setaffinity(0, sizeof(prev), &prev);
+        }
+    }
+};
+
+#else
+
+// Non-trivial constructor, so the scoped local is not flagged by -Wunused-variable (an error under
+// GGML_FATAL_WARNINGS).
+struct ggml_cl_pin_self {
+    ggml_cl_pin_self() {}
+};
+
+#endif // __linux__
+
+// Look for available and suitable devices.
 static std::vector<ggml_backend_device> ggml_opencl_probe_devices(ggml_backend_reg * reg) {
     std::vector<ggml_backend_device> found_devices;
 
@@ -184,8 +300,12 @@ static std::vector<ggml_backend_device> ggml_opencl_probe_devices(ggml_backend_r
     cl_context            shared_context;
     cl_context_properties properties[] = { (intptr_t) CL_CONTEXT_PLATFORM, (intptr_t) default_device->platform->id, 0 };
 
-    CL_CHECK(
-        (shared_context = clCreateContext(properties, device_ids.size(), device_ids.data(), NULL, NULL, &err), err));
+    {
+        // Driver threads created here inherit the caller's affinity.
+        ggml_cl_pin_self pin;
+        CL_CHECK(
+            (shared_context = clCreateContext(properties, device_ids.size(), device_ids.data(), NULL, NULL, &err), err));
+    }
 
     for (auto dev = candidate_devices, dev_end = candidate_devices + n_candidate_devices; dev != dev_end; dev++) {
         GGML_LOG_INFO("\nggml_opencl: device: '%s (%s)'\n", dev->name, dev->version);
@@ -693,13 +813,25 @@ static void ggml_backend_opencl_synchronize(ggml_backend_t backend) {
 // Synchronizes the 'backend_ctx's device with others so that commands
 // enqueued to it won't start until commands in the other devices have
 // completed.
-static bool ggml_cl_tensors_overlap(const ggml_tensor * x, const ggml_tensor * y) {
-    ggml_tensor_extra_cl * ex = (ggml_tensor_extra_cl *)x->extra;
-    ggml_tensor_extra_cl * ey = (ggml_tensor_extra_cl *)y->extra;
-    if (!ex || !ey || ex->data_device != ey->data_device) { return false; }
-    const cl_ulong xo = ex->offset + x->view_offs, xe = xo + ggml_nbytes(x);
-    const cl_ulong yo = ey->offset + y->view_offs, ye = yo + ggml_nbytes(y);
-    return xo < ye && yo < xe;
+static bool ggml_cl_tensors_overlap(const ggml_tensor * a, const ggml_tensor * b) {
+    if (!a || !b || !a->extra || !b->extra ||
+        ggml_is_quantized(a->type) || ggml_is_quantized(b->type)) {
+        return true;
+    }
+
+    const ggml_tensor_extra_cl * ea = (const ggml_tensor_extra_cl *) a->extra;
+    const ggml_tensor_extra_cl * eb = (const ggml_tensor_extra_cl *) b->extra;
+
+    if (!ea->data_device || !eb->data_device) {
+        return true;
+    }
+
+    if (ea->data_device != eb->data_device) {
+        return false;
+    }
+    const cl_ulong a0 = ea->offset + a->view_offs;
+    const cl_ulong b0 = eb->offset + b->view_offs;
+    return a0 < b0 + ggml_nbytes(b) && b0 < a0 + ggml_nbytes(a);
 }
 
 // Detect the MoE combine epilogue: router-weight MUL ([n_embd,k,nt] * [1,k,nt]) followed
@@ -957,6 +1089,13 @@ static bool ggml_opencl_can_fuse(const ggml_backend_opencl_context * backend_ctx
             !use_adreno_kernels(backend_ctx, up->src[0])) {
             return false;
         }
+        // In the unfused graph only the gate/up GEMVs read the activation, so the
+        // allocator may place the GLU output over it. The fused kernel reads the
+        // activation while it writes that output, so workgroups that finish early
+        // overwrite input that others still read -> keep the per-op path then.
+        if (ggml_cl_tensors_overlap(gate->src[1], glu)) {
+            return false;
+        }
         return true;
     }
 
@@ -1060,6 +1199,8 @@ static bool ggml_opencl_can_fuse(const ggml_backend_opencl_context * backend_ctx
 
 static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
     ggml_backend_opencl_context *backend_ctx = (ggml_backend_opencl_context *)backend->context;
+
+    ggml_cl_pin_self pin;
 
     for (int i = 0; i < cgraph->n_nodes; i++) {
         ggml_tensor * node = cgraph->nodes[i];
@@ -1758,10 +1899,7 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
                         return false;
                     }
                 } else {
-                    // prefill, BM-tile in its own FA_PREFILL_ONLY program
-                    if (!ggml_opencl_ensure_fa_f32_f16_prefill_512(backend_ctx, /*split=*/false)) {
-                        return false;
-                    }
+                    return ggml_opencl_supports_fa_prefill_512(backend_ctx, op);
                 }
             }
             return true;

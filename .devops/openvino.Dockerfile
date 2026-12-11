@@ -1,5 +1,5 @@
-ARG OPENVINO_VERSION_MAJOR=2026.5
-ARG OPENVINO_VERSION_FULL=2026.5.0.23836.73088206582
+ARG OPENVINO_VERSION_MAJOR=2026.5.1
+ARG OPENVINO_VERSION_FULL=2026.5.1.23908.ab249a03430
 ARG UBUNTU_VERSION=26.04
 
 # Intel GPU driver versions. https://github.com/intel/compute-runtime/releases
@@ -26,8 +26,9 @@ ARG NODE_VERSION=24
 FROM docker.io/node:$NODE_VERSION AS web
 
 ARG APP_VERSION
-# true builds the UI with sharing conversations to Hugging Face, as the llama-server images do
-ARG VITE_PUBLIC_HUGGING_FACE=false
+# The UI has an optional "Share to Hugging Face" button: nothing is uploaded unless a user
+# signs in and shares a conversation themselves. false leaves the button out of the UI
+ARG VITE_PUBLIC_HUGGING_FACE=true
 
 WORKDIR /app/ui/apps/chat
 

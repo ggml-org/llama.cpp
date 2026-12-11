@@ -21,6 +21,8 @@ describe('sidebar actions', () => {
 
 	beforeEach(async () => {
 		await page.viewport(1280, 900);
+		// MCP is off by default
+		settingsStore.updateConfig(SETTINGS_KEYS.ENABLE_MCP, true);
 	});
 
 	afterEach(() => {

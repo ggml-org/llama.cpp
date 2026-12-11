@@ -85,6 +85,7 @@ wget https://huggingface.co/bartowski/Llama-3.2-1B-Instruct-GGUF/resolve/main/Ll
 | `bge-reranker-v2-m3-Q8_0.gguf` | [gpustack/bge-reranker-v2-m3-GGUF][hf-bgererank] | [reranking](#reranking) |
 | `qwen3-reranker-0.6b-q8_0.gguf` | [ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF][hf-qwen3rerank] | [reranking](#reranking) |
 | `Llama-3.2-1B-Instruct-Q8_0.gguf` | [bartowski/Llama-3.2-1B-Instruct-GGUF][hf-llama32] | [NPU weight precision](#npu-weight-precision) |
+| `Qwen_Qwen3.5-0.8B-Q4_K_M.gguf` | [bartowski/Qwen_Qwen3.5-0.8B-GGUF][hf-qwen35-08b] | [NPU weight precision](#npu-weight-precision) |
 | `Qwen3.6-35B-A3B-Q4_K_M.gguf` | not given: a Qwen3.5 or Qwen3.6 file with MTP weights | [Qwen MTP](#qwen-mtp-on-the-gpu) |
 | `Muse-Glimmer-30B-Q4_K_M.gguf`, `<dflash-draft>.gguf` | not given | [DFlash](#muse-glimmer-30b-with-a-dflash-draft-on-the-gpu) |
 
@@ -92,6 +93,7 @@ wget https://huggingface.co/bartowski/Llama-3.2-1B-Instruct-GGUF/resolve/main/Ll
 [hf-gemma4]: https://huggingface.co/bartowski/google_gemma-4-E2B-it-GGUF
 [hf-qwen3vl]: https://huggingface.co/unsloth/Qwen3-VL-4B-Instruct-GGUF
 [hf-qwen35]: https://huggingface.co/bartowski/Qwen_Qwen3.5-2B-GGUF
+[hf-qwen35-08b]: https://huggingface.co/bartowski/Qwen_Qwen3.5-0.8B-GGUF
 [hf-qwen36]: https://huggingface.co/bartowski/Qwen_Qwen3.6-35B-A3B-GGUF
 [hf-qwen3emb]: https://huggingface.co/Qwen/Qwen3-Embedding-0.6B-GGUF
 [hf-bgererank]: https://huggingface.co/gpustack/bge-reranker-v2-m3-GGUF
@@ -101,16 +103,16 @@ wget https://huggingface.co/bartowski/Llama-3.2-1B-Instruct-GGUF/resolve/main/Ll
 
 Use when: you set up a new Ubuntu or Windows machine and build llama.cpp from source.
 
-The scripts install the build prerequisites and OpenVINO Runtime 2026.5. Then they build llama.cpp with the OpenVINO backend in `llama.cpp/build/ReleaseOV`.
+The scripts install the build prerequisites and OpenVINO Runtime 2026.5.1. Then they build llama.cpp with the OpenVINO backend in `llama.cpp/build/ReleaseOV`.
 
 - The scripts do not install the GPU and NPU drivers. The Ubuntu script installs only the `intel-opencl-icd` package of the distribution. See [Prerequisites](../../../../docs/backend/OPENVINO.md#prerequisites).
-- The scripts pin OpenVINO 2026.5 in `OPENVINO_VERSION_MAJOR` and `OPENVINO_VERSION_FULL`. Edit them to use another release.
+- The scripts pin OpenVINO 2026.5.1 in `OPENVINO_VERSION_MAJOR` and `OPENVINO_VERSION_FULL`. Edit them to use another release.
 - Save a script in the directory where the `llama.cpp` directory goes. The script clones llama.cpp there if the directory is missing.
 - Each run deletes `build/ReleaseOV` and builds again.
 
 ### Ubuntu build script
 
-The script installs the build tools and the OpenCL ICD with `sudo apt-get`. It downloads OpenVINO Runtime to `/opt/intel/openvino_2026.5` and points the symlink `/opt/intel/openvino` at it. Then it builds llama.cpp with Ninja. Save it as `build-llamacpp-ov.sh`, then run it:
+The script installs the build tools and the OpenCL ICD with `sudo apt-get`. It downloads OpenVINO Runtime to `/opt/intel/openvino_2026.5.1` and points the symlink `/opt/intel/openvino` at it. Then it builds llama.cpp with Ninja. Save it as `build-llamacpp-ov.sh`, then run it:
 
 ```bash
 chmod +x build-llamacpp-ov.sh
@@ -127,8 +129,8 @@ chmod +x build-llamacpp-ov.sh
 # ============================================
 set -euo pipefail
 
-OPENVINO_VERSION_MAJOR="2026.5"
-OPENVINO_VERSION_FULL="2026.5.0.23836.73088206582"
+OPENVINO_VERSION_MAJOR="2026.5.1"
+OPENVINO_VERSION_FULL="2026.5.1.23908.ab249a03430"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 OPENVINO_INSTALL_DIR="/opt/intel/openvino_${OPENVINO_VERSION_MAJOR}"
@@ -243,7 +245,7 @@ source /opt/intel/openvino/setupvars.sh
 
 ### Windows build script
 
-The script installs Git, Ninja, CMake, Visual Studio 2022 Build Tools and OpenCL (with vcpkg in `C:\vcpkg`). It downloads OpenVINO Runtime to `C:\Intel\openvino_2026.5` and points the junction `C:\Intel\openvino` at it. Then it builds llama.cpp with Ninja. Save it as `build-llamacpp-ov.bat`, then run it from Command Prompt or PowerShell:
+The script installs Git, Ninja, CMake, Visual Studio 2022 Build Tools and OpenCL (with vcpkg in `C:\vcpkg`). It downloads OpenVINO Runtime to `C:\Intel\openvino_2026.5.1` and points the junction `C:\Intel\openvino` at it. Then it builds llama.cpp with Ninja. Save it as `build-llamacpp-ov.bat`, then run it from Command Prompt or PowerShell:
 
 ```bat
 REM Command Prompt
@@ -266,8 +268,8 @@ REM ============================================
 REM llama.cpp OpenVINO Build Script (Ninja)
 REM ============================================
 
-set "OPENVINO_VERSION_MAJOR=2026.5"
-set "OPENVINO_VERSION_FULL=2026.5.0.23836.73088206582"
+set "OPENVINO_VERSION_MAJOR=2026.5.1"
+set "OPENVINO_VERSION_FULL=2026.5.1.23908.ab249a03430"
 
 set "SCRIPT_DIR=%~dp0"
 set "VCPKG_DIR=C:\vcpkg"
@@ -775,13 +777,14 @@ Cache-only mode requirements:
 
 Settings that must stay the same between the first run and cache-only runs, including set versus unset. A different value selects another cache entry, and cache-only mode then fails:
 
-- `GGML_OPENVINO_GPU_CONFIG`, `GGML_OPENVINO_CPU_CONFIG`, `GGML_OPENVINO_REQUANT_KQUANT`, `GGML_OPENVINO_EXACT_ZERO_POINT`, `GGML_OPENVINO_NATIVE_SOFTPLUS`, `GGML_OPENVINO_MANUAL_GQA_ATTN`
+- `GGML_OPENVINO_GPU_CONFIG`, `GGML_OPENVINO_CPU_CONFIG`, `GGML_OPENVINO_REQUANT_KQUANT`, `GGML_OPENVINO_EXACT_ZERO_POINT`, `GGML_OPENVINO_ZP_CORRECTION`, `GGML_OPENVINO_NATIVE_SOFTPLUS`, `GGML_OPENVINO_MANUAL_GQA_ATTN`
 - `GGML_OPENVINO_STATEFUL_EXECUTION`, `GGML_OPENVINO_DISABLE_KV_STATE_RELAYOUT`, `GGML_OPENVINO_KV_SCATTER_ELEMENTS`
 - `GGML_OPENVINO_GDN_NATIVE_STATE`, `GGML_OPENVINO_GDN_DECOMPOSE`, `GGML_OPENVINO_GDN_DECOMPOSE_CHUNK`, `GGML_OPENVINO_DISABLE_PAGED_GDN`
 - `GGML_OPENVINO_REDUCE_COMPILE_MEM`, `GGML_OPENVINO_MEMORY_OPTIMIZE`, `GGML_OPENVINO_DISABLE_SHAPE_FROM_MASK`, `GGML_OPENVINO_DISABLE_ELTWISE_RANK_ALIGN`, `GGML_OPENVINO_DEBUG_NODE`
 - `GGML_OPENVINO_ENABLE_KV_4D` and `GGML_OPENVINO_ROPE_SINCOS` (their effective values)
 - `GGML_OPENVINO_PROFILING` (only whether it is `2` or more)
 - On the GPU, `GGML_OPENVINO_MOE_OP=0`
+- `GGML_OPENVINO_ENABLE_MXFP4_GATHER_MATMUL` (its effective value)
 - `GGML_OPENVINO_DISABLE_FUSED_RECURRENCE` (Qwen MTP models): not part of the key, but `1` makes the backend reject the replay cache stores. The graph is then split, and cache-only mode does not support split graphs.
 
 Settings that can differ between the first run and cache-only runs:
@@ -854,7 +857,7 @@ Pick the setting for your case:
 |---|---|
 | GPU or CPU, large model, Linux: the lowest peak, also when RAM is free | `GGML_OPENVINO_COMPILE_MEM_SPILL=0.1` |
 | GPU or CPU: spill only when RAM runs out | `GGML_OPENVINO_COMPILE_MEM_SPILL=1` |
-| GPU, Linux | nothing: `GGML_OPENVINO_RELEASE_WEIGHTS=1` is the default |
+| GPU | nothing: `GGML_OPENVINO_RELEASE_WEIGHTS=1` is the default |
 | CPU, MoE model | `GGML_OPENVINO_REDUCE_COMPILE_MEM=1` |
 | All of the above at once | `GGML_OPENVINO_MEMORY_OPTIMIZE=1` |
 | CPU or GPU, the same model started again and again | cache-only mode: [CPU and GPU](#cpu-and-gpu) |
@@ -889,7 +892,7 @@ Verify, with `-lv 4`:
 
 - Spill: the log shows `buffer spilled to <directory> (<N> MB, file-backed)`. With a fraction, it also shows `at most <N> of <M> MB of the spilled weights stay in RAM`.
 - Too little disk space or a tmpfs directory gives a warning, and the backend uses RAM.
-- GPU on Linux: the log shows `released <N> MB of host weight buffers` (`GGML_OPENVINO_RELEASE_WEIGHTS=1`, the default).
+- GPU: the log shows `released <N> MB of host weight buffers` (`GGML_OPENVINO_RELEASE_WEIGHTS=1`, the default).
 
 Notes:
 
@@ -904,8 +907,9 @@ The defaults fit most models. Pick the setting for your case. The values and the
 
 | Case | Setting |
 |---|---|
-| GPU, `Q4_K_M` file: `Q6_K` and `Q5_K` weights in 4 bits | `GGML_OPENVINO_REQUANT_KQUANT=q4_asym64_all` (`q4_asym64` does not compile on the GPU) |
+| GPU, `Q4_K_M` file: `Q6_K`, `Q5_K`, `Q4_K` and dense `Q8_0`, `Q5_1`, `Q5_0` weights in 4 bits (group size 64) | `GGML_OPENVINO_REQUANT_KQUANT=q4_asym64_all` (`q4_asym64` does not compile on the GPU) |
 | CPU or GPU: higher accuracy, at a lower speed | `GGML_OPENVINO_EXACT_ZERO_POINT=1` |
+| GPU: higher accuracy, at a smaller speed cost | `GGML_OPENVINO_ZP_CORRECTION=1` |
 | GPU, long prompts | `GGML_OPENVINO_ROPE_SINCOS=device_f32` |
 | NPU: a smaller `Q6_K` token embedding (can lower accuracy) | `GGML_OPENVINO_NPU_TOKEN_EMBD_QUANT=q4_0_128` |
 | NPU, `Q8_0` weights: faster decode, lower accuracy | `GGML_OPENVINO_NPU_REQUANT_POLICY=group-128` |
@@ -930,9 +934,9 @@ Notes:
 
 ### NPU weight precision
 
-Use when: you run a `Q8_0` file, a `Q4_K_M` file with `Q8_0` tensors (for example Qwen3.5), or a `Q4_K_M` embedding model on the NPU.
+Use when: you run a `Q8_0` file, a `Q4_K_M` file with `Q8_0` tensors (for example Qwen3.5), a `Q4_K_M` embedding model, or a small `Q4_K_M` model on the NPU.
 
-On the NPU, `Q8_0` weights stay 8-bit (`Q8_0_C`) and the other quantized weights become 4-bit (`Q4_0_128`). `GGML_OPENVINO_NPU_REQUANT_POLICY` changes this. Values: [Advanced tuning](../../../../docs/backend/OPENVINO.md#advanced-tuning).
+On the NPU, `Q2_0` weights stay 2-bit, `Q8_0` weights stay 8-bit (`Q8_0_C`), and the other quantized weights become 4-bit (`Q4_0_128`, or `Q4_0_C` when the row width is not a multiple of 128). `GGML_OPENVINO_NPU_REQUANT_POLICY` changes this. Values: [Advanced tuning](../../../../docs/backend/OPENVINO.md#advanced-tuning).
 
 ```bash
 export GGML_OPENVINO_DEVICE=NPU
@@ -942,23 +946,27 @@ export GGML_OPENVINO_DEVICE=NPU
 GGML_OPENVINO_NPU_REQUANT_POLICY=group-128 ./build/ReleaseOV/bin/llama-bench -m ~/models/Llama-3.2-1B-Instruct-Q8_0.gguf -p 256 -n 64
 # Every quantized weight in 8 bits, for example a Q4_K_M embedding model
 GGML_OPENVINO_NPU_REQUANT_POLICY=int8 ./build/ReleaseOV/bin/llama-embedding -m ~/models/<embedding-model>-Q4_K_M.gguf -p "Hello world"
+# Every quantized weight in 8 bits, for a small Q4_K_M model: perplexity close to the ggml CPU backend, slower decode
+GGML_OPENVINO_NPU_REQUANT_POLICY=int8 ./build/ReleaseOV/bin/llama-perplexity -m ~/models/Qwen_Qwen3.5-0.8B-Q4_K_M.gguf -f wikitext-2-raw/wiki.test.raw -c 512 -b 512 -ub 256 --chunks 4
 ```
 
-Measured on the NPU of an Intel(R) Core(TM) Ultra 7 356H (Panther Lake, 16 GB), OpenVINO 2026.5.0, with `llama-bench -p 256 -n 64 -r 3` and `llama-perplexity -f wikitext-2-raw/wiki.test.raw -c 256 -b 256 --chunks 16`. The reference is the ggml CPU backend (`-dev none`):
+Measured on the NPU of an Intel(R) Core(TM) Ultra 7 356H (Panther Lake, 16 GB), OpenVINO 2026.5.0, with `llama-perplexity -f wikitext-2-raw/wiki.test.raw -c 256 -b 256 --chunks 16`. The reference is the ggml CPU backend (`-dev none`):
 
-| Model | `Q8_0` weights | pp256 (t/s) | tg64 (t/s) | Perplexity | ggml CPU perplexity |
-|---|---|---|---|---|---|
-| Llama-3.2-1B-Instruct-Q8_0 | 8-bit (default) | 3249 | 43.1 | 19.61 | 19.50 |
-|  | 4-bit (`group-128`) | 2604 | 58.3 | 24.45 |  |
-| Qwen3-1.7B-Q8_0 | 8-bit (default) | 2679 | 31.2 | 21.26 | 20.76 |
-|  | 4-bit (`group-128`) | 1934 | 37.4 | 27.61 |  |
-| Llama-3.2-3B-Instruct-Q8_0 | 8-bit (default) | 1495 | 19.4 | 14.77 | 14.79 |
-|  | 4-bit (`group-128`) | 922 | 25.5 | 15.98 |  |
+| Model | `Q8_0` weights | Perplexity | ggml CPU perplexity |
+|---|---|---|---|
+| Llama-3.2-1B-Instruct-Q8_0 | 8-bit (default) | 19.61 | 19.50 |
+|  | 4-bit (`group-128`) | 24.45 |  |
+| Qwen3-1.7B-Q8_0 | 8-bit (default) | 21.26 | 20.76 |
+|  | 4-bit (`group-128`) | 27.61 |  |
+| Llama-3.2-3B-Instruct-Q8_0 | 8-bit (default) | 14.77 | 14.79 |
+|  | 4-bit (`group-128`) | 15.98 |  |
 
 Notes:
 
 - The setting is part of the compiled model cache key. With `GGML_OPENVINO_COMPILED_MODEL_CACHE_DIR`, the first run after a change compiles each NPU model again.
 - To find the `Q8_0` tensors of a file, list its tensor types, for example with `gguf-py`: `python3 gguf-py/gguf/scripts/gguf_dump.py <model>.gguf | grep Q8_0`.
+- Small `Q4_K_M` models lose the most accuracy with the default 4-bit weights, for example Qwen3-0.6B, Qwen3.5-0.8B, Llama-3.2-1B and gemma-4-E2B. With `int8`, the perplexity of Qwen3.5-0.8B, Qwen3.5-2B and gemma-4-E2B is close to the ggml CPU backend.
+- `int8` on a `Q4_K_M` model: prompt processing is usually faster, and decode is slower. The decode cost depends on the model and on the NPU: Lunar Lake and Panther Lake differ.
 
 ## Large MoE models
 
@@ -972,6 +980,7 @@ Requirements:
 - A 32 GB system, and a small context. The model needs nearly all of the RAM. The backend and NPUW each hold a copy of the weights (about 18 GB each). The NPU can address 18 GB of the shared memory.
 - Tested with `Qwen_Qwen3.6-35B-A3B-Q4_0.gguf` on Panther Lake (Windows) and Lunar Lake (Windows, Ubuntu) systems with 32 GB.
 - NPUW runs only the routed experts for each token, with the router on the host. See [Known Limitations](../../../../docs/backend/OPENVINO.md#known-limitations).
+- Experimental: `GGML_OPENVINO_NPU_MOE_DEVICE_ROUTED=1` selects the experts on the device in the decode graph. See its note in [Experimental options](OpenVINO-ENV-VARS.md#experimental-options).
 
 Linux:
 
@@ -1054,7 +1063,7 @@ export GGML_OPENVINO_REQUANT_KQUANT=q4_asym64_all   # recommended for Qwen3.6-35
 
 Verify:
 
-- The server log shows `accepted <N>/<M> draft tokens` lines while it generates.
+- The server log shows `draft acceptance = <ratio> (<N> accepted / <M> generated)` in the timing summary of each request. With `LLAMA_TRACE=1`, it also shows `accepted <N>/<M> draft tokens` for each step.
 - Test the replay with one and with four active sequences. `test-backend-ops` does not cover the OpenVINO replay path. Send four requests at the same time to the server with `-np 4`:
 
 ```bash
@@ -1087,7 +1096,7 @@ Use when: you send an image with the prompt to a vision model. Image input is ex
 Gemma 4 E2B image input on the GPU (or the CPU):
 
 ```bash
-# The chat template of the model needs --jinja. The model writes its reasoning before the answer.
+# The model writes its reasoning before the answer.
 export GGML_OPENVINO_DEVICE=GPU
 ./build/ReleaseOV/bin/llama-mtmd-cli -m ~/models/google_gemma-4-E2B-it-Q4_K_M.gguf \
     --mmproj ~/models/mmproj-google_gemma-4-E2B-it-f16.gguf --jinja -c 4096 \
@@ -1143,6 +1152,8 @@ printf 'What is the capital of France?\tThe giant panda is a bear species endemi
 ```bash
 # llama-server: the /v1/rerank endpoint, one slot
 ./build/ReleaseOV/bin/llama-server -m ~/models/bge-reranker-v2-m3-Q8_0.gguf --rerank -c 512 -np 1 --port 8080 &
+# Wait until the model is loaded
+until curl -sf http://localhost:8080/health > /dev/null; do sleep 1; done
 curl -s http://localhost:8080/v1/rerank -H 'Content-Type: application/json' -d '{"query": "What is the capital of France?", "documents": ["The giant panda is a bear species endemic to China.", "Paris is the capital and most populous city of France."]}'
 ```
 
