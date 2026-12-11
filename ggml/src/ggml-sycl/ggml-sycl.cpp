@@ -7669,14 +7669,23 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
             return (ggml_is_contiguous(op->src[0]) && ggml_is_contiguous(op->src[1])) ||
                    (op->src[1]->nb[2] == ggml_type_size(op->src[1]->type) &&
                     op->src[0]->nb[3] == ggml_type_size(op->src[0]->type));
-        case GGML_OP_CONV_2D_DW:
-            return (op->src[0]->type == GGML_TYPE_F32 || op->src[0]->type == GGML_TYPE_F16
+        case GGML_OP_CONV_2D_DW: {
+            // WHCN: contiguous [KW,KH,1,C] kernel and [W,H,C,N] input
+            // CWHN: channel-fastest input and kernel (C fastest)
+            const ggml_tensor * kernel = op->src[0];
+            const ggml_tensor * input  = op->src[1];
+            const bool whcn = ggml_is_contiguous(kernel) && ggml_is_contiguous(input);
+            const bool cwhn = ggml_is_contiguous_channels(input) &&
+                              kernel->nb[3] == ggml_type_size(kernel->type) &&
+                              kernel->nb[0] == kernel->ne[3] * kernel->nb[3] &&
+                              kernel->nb[1] == kernel->ne[0] * kernel->nb[0];
+            return (kernel->type == GGML_TYPE_F32 || kernel->type == GGML_TYPE_F16
 #ifdef GGML_SYCL_HAS_BF16
-                    || op->src[0]->type == GGML_TYPE_BF16
+                    || kernel->type == GGML_TYPE_BF16
 #endif
                    ) &&
-                   op->src[1]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 &&
-                   (ggml_is_contiguous(op->src[1]) || ggml_is_contiguous_channels(op->src[1]));
+                   input->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 && (whcn || cwhn);
+        }
         case GGML_OP_CONV_TRANSPOSE_2D:
             return true;
         case GGML_OP_UNARY:
