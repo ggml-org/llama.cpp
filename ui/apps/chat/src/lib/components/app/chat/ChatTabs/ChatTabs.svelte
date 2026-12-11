@@ -158,7 +158,7 @@
 	aria-label="Open conversations"
 	class={[
 		// as wide as its tabs, so the fade covers no more than they do
-		'group sticky hidden md:block w-fit chat-top-fade transition-[padding] duration-200 ease-in-out',
+		'group sticky hidden md:block w-fit select-none chat-top-fade transition-[padding] duration-200 ease-in-out',
 		// in the title bar strip, centered on the window buttons and clear of the sidebar toggle
 		deviceStore.isWindowControlsOverlay
 			? [
