@@ -30,9 +30,9 @@
 		SETTINGS_KEYS,
 		SVG
 	} from '#lib/constants/index.ts';
-	import { BooleanString, ColorMode, UrlProtocol } from '#lib/enums/index.ts';
+	import { AttachmentType, BooleanString, ColorMode, UrlProtocol } from '#lib/enums/index.ts';
 	import { createStickToBottom } from '#lib/hooks/use-stick-to-bottom.svelte.ts';
-	import { settingsStore } from '#lib/stores/index.ts';
+	import { mediaGalleryStore, settingsStore } from '#lib/stores/index.ts';
 	import type { DatabaseMessageExtra } from '#lib/types/database.js';
 	import {
 		copyCodeToClipboard,
@@ -456,8 +456,23 @@
 	 * Also handles copy and preview button clicks for mermaid blocks.
 	 * Uses event delegation: a single handler on the container.
 	 */
-	async function handleMermaidClick(event: MouseEvent) {
+	async function handleContentClick(event: MouseEvent) {
 		const target = event.target as HTMLElement;
+		// an attachment's image opens the conversation's slideshow at it
+		const image = target.closest('img');
+		const attachment =
+			image &&
+			attachments?.find(
+				(extra) =>
+					extra.type === AttachmentType.IMAGE && extra.base64Url === image.getAttribute('src')
+			);
+
+		if (attachment) {
+			event.preventDefault();
+			mediaGalleryStore.show(attachment);
+
+			return;
+		}
 
 		if (toggleDiagramSource(target)) {
 			event.preventDefault();
@@ -645,10 +660,10 @@
 
 <MarkdownSurface
 	bind:ref={containerRef}
-	class="{className}{settingsStore.config[SETTINGS_KEYS.FULL_HEIGHT_CODE_BLOCKS]
+	class="{className}{settingsStore.config[SETTINGS_KEYS.FULL_HEIGHT_BLOCKS]
 		? ' full-height-code-blocks'
 		: ''}"
-	onclick={handleMermaidClick}
+	onclick={handleContentClick}
 >
 	{#each renderedBlocks as block (block.id)}
 		<div class="markdown-block" {...{ [MARKDOWN_DATA_ATTRS.BLOCK_ID]: block.id }}>

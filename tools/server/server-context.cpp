@@ -1065,6 +1065,9 @@ public:
     // prompt of the "asr" chat template, for live ASR
     llama_tokens asr_prompt;
 
+    // its cross attention state is not part of the cached prompt, and it is shared by the slots
+    bool is_enc_dec = false;
+
     bool has_cap_tts() const {
         return mtmd_cap.audio_gen;
     }
@@ -1122,6 +1125,7 @@ private:
     common_speculative_init_result_ptr spec_init;
 
     common_context_seq_rm_type ctx_tgt_seq_rm_type = COMMON_CONTEXT_SEQ_RM_TYPE_NO;
+
     common_context_seq_rm_type ctx_dft_seq_rm_type = COMMON_CONTEXT_SEQ_RM_TYPE_NO;
 
     common_speculative_ptr spec;
@@ -1276,6 +1280,7 @@ private:
         SRV_TRC("local path '%s'\n", params.model.path.c_str());
 
         std::string & mmproj_path = params_base.mmproj.path;
+        const std::string media_marker = get_media_marker();
         mtmd_context_params mparams = mtmd_context_params_default();
         if (has_mmproj) {
             mparams.use_gpu          = params_base.mmproj_use_gpu;
@@ -1287,7 +1292,7 @@ private:
             mparams.image_min_tokens = params_base.image_min_tokens;
             mparams.image_max_tokens = params_base.image_max_tokens;
             mparams.batch_max_tokens = params_base.mtmd_batch_max_tokens;
-            mparams.media_marker     = get_media_marker();
+            mparams.media_marker     = media_marker.c_str();
             // progress callback
             mparams.progress_callback           = load_progress_callback;
             mparams.progress_callback_user_data = &load_progress_mmproj;
@@ -1355,6 +1360,12 @@ private:
 
         vocab = llama_model_get_vocab(model_tgt);
 
+        is_enc_dec = llama_model_has_encoder(model_tgt) && llama_model_has_decoder(model_tgt);
+        if (is_enc_dec && params_base.n_parallel != 1) {
+            SRV_ERR("%s", "encoder-decoder models only support one slot (-np 1)\n");
+            return false;
+        }
+
         try {
             decision.init(model_tgt);
         } catch (const std::exception & e) {
@@ -1400,10 +1411,6 @@ private:
         }
 
         if (has_mmproj) {
-            if (callback_state) {
-                callback_state(SERVER_STATE_LOADING, {{"stage", "mmproj_model"}});
-            }
-
             if (!is_resume) {
                 mtmd_helper_log_set(common_log_default_callback, nullptr);
             }
@@ -2715,24 +2722,32 @@ private:
     void create_checkpoint(server_slot & slot, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max) {
         const int id_task = slot.task->id;
 
-        // evict checkpoints within min-step of a previous checkpoint, unless they were
-        // created by the current task
-        // only when the list is full, otherwise short prompts keep just the oldest checkpoint
-        int64_t last = -1;
-        for (auto it = slot.prompt.checkpoints.begin();
-                slot.prompt.checkpoints.size() + 1 >= (size_t) params_base.n_ctx_checkpoints &&
-                it != slot.prompt.checkpoints.end(); ) {
-            const auto & cur = **it;
-            if (cur.id_task != id_task && last >= 0 && cur.n_tokens <= last + params_base.checkpoint_min_step) {
-                SLT_TRC(slot, "erasing context checkpoint too close to an earlier one (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
-                        cur.pos_min, cur.pos_max, cur.n_tokens, (float) cur.size() / 1024 / 1024);
+        // the checkpoints of the current task, of the last min-step tokens and the oldest one are kept
+        // before the last min-step tokens, only the newest checkpoint of every min-step span is kept
+        {
+            const int64_t n_tokens_new = slot.prompt.n_tokens() - n_tokens_cur;
 
-                it = slot.prompt.checkpoints.erase(it);
-                continue;
+            int64_t next = n_tokens_new;
+            for (auto it = slot.prompt.checkpoints.end(); it != slot.prompt.checkpoints.begin(); ) {
+                --it;
+                const auto & cur = **it;
+
+                const bool keep =
+                    cur.id_task == id_task ||
+                    it == slot.prompt.checkpoints.begin() ||
+                    cur.n_tokens + params_base.checkpoint_min_step >= n_tokens_new ||
+                    cur.n_tokens + params_base.checkpoint_min_step <= next;
+
+                if (!keep) {
+                    SLT_TRC(slot, "erasing context checkpoint too close to a later one (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
+                            cur.pos_min, cur.pos_max, cur.n_tokens, (float) cur.size() / 1024 / 1024);
+
+                    it = slot.prompt.checkpoints.erase(it);
+                    continue;
+                }
+
+                next = cur.n_tokens;
             }
-
-            last = cur.n_tokens;
-            ++it;
         }
 
         while (slot.prompt.checkpoints.size() >= (size_t) params_base.n_ctx_checkpoints) {
@@ -3441,6 +3456,9 @@ private:
             if (slot.is_processing()) {
                 send_error(slot, reason, ERROR_TYPE_SERVER);
                 slot.release();
+
+                // the failed batch may not have reached the memory, so the cached prompt cannot be trusted
+                slot.prompt_clear();
             }
         }
     }
@@ -4101,7 +4119,8 @@ private:
                                 return;
                             }
 
-                            if (slot.task->params.cache_prompt && !slot.task->is_stateless()) {
+                            // an encoder-decoder model processes the prompt again, so its media chunks go to the encoder again
+                            if (slot.task->params.cache_prompt && !slot.task->is_stateless() && !is_enc_dec) {
                                 // reuse any previously computed tokens that are common with the new prompt
                                 n_past = slot.prompt.tokens.get_common_prefix(input_tokens);
 
@@ -5341,7 +5360,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
 
         if (chat_session.has_template()) {
             // OAI compatible chat path, the session holds the rendered prompt split into template and user input parts
-            inputs.push_back(tokenize_chat_prompt(ctx_server.vocab, ctx_server.mctx, chat_session.prompt(), files, params.chat_input_special, ctx_server.init_opt));
+            inputs.push_back(tokenize_chat_prompt(ctx_server.vocab, ctx_server.mctx, chat_session, files, params.chat_input_special, ctx_server.init_opt));
         } else if (res_type != TASK_RESPONSE_TYPE_NONE && ctx_server.mctx != nullptr) {
             // This is the case used by OAI compatible completions with MTMD. TODO It can be moved to the path below.
             inputs.push_back(process_mtmd_prompt(ctx_server.mctx, prompt.get<std::string>(), files, ctx_server.init_opt));
@@ -5353,6 +5372,12 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
         // tasks.reserve(inputs.size()); // TODO: this is inaccurate due to child tasks
 
         for (size_t i = 0; i < inputs.size(); i++) {
+            // the cross attention reads the output of one encode, a long audio gives one media chunk per segment
+            // TODO: one task per media chunk, then join the transcripts
+            if (ctx_server.is_enc_dec && inputs[i].n_media() > 1) {
+                throw std::invalid_argument("this encoder-decoder model takes a single media chunk, the audio may be too long");
+            }
+
             server_task task = server_task(type);
 
             task.id = rd.get_new_id();
@@ -5694,7 +5719,6 @@ static json get_res_props(const server_context_meta & meta, const common_params 
         { "build_info",                  meta.build_info },
         { "is_sleeping",                 is_sleeping },
         { "cors_proxy_enabled",          params.ui_mcp_proxy },
-        { "ui_agent",                    params.ui_agent },
     };
 
     if (!params.server_connect_code.empty()) {
@@ -6124,7 +6148,8 @@ void server_routes::init_routes() {
             body,
             meta->chat_params,
             files,
-            session);
+            session,
+            /* allow_media_marker_parts */ true);
         return handle_completions_impl(
             req,
             SERVER_TASK_TYPE_COMPLETION,
@@ -6783,6 +6808,12 @@ std::unique_ptr<server_res_generator> server_routes::handle_embeddings_impl(cons
         return res;
     }
 
+    // RANK pooling yields n_cls_out scores per sequence, not an n_embd_out embedding
+    if (meta->pooling_type == LLAMA_POOLING_TYPE_RANK) {
+        res->error(format_error_response("Pooling type 'rank' does not produce embeddings. Please use the /rerank endpoint instead", ERROR_TYPE_INVALID_REQUEST));
+        return res;
+    }
+
     const json body = json::parse(req.body);
 
     // for the shape of input/content, see tokenize_input_prompts()
@@ -7268,7 +7299,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_count_tokens(const s
             files,
             session);
 
-    size_t n_tokens = tokenize_chat_prompt(ctx_server.vocab, ctx_server.mctx, session.prompt(), files, params.chat_input_special, ctx_server.init_opt, /* is_placeholder */ true).size();
+    size_t n_tokens = tokenize_chat_prompt(ctx_server.vocab, ctx_server.mctx, session, files, params.chat_input_special, ctx_server.init_opt, /* is_placeholder */ true).size();
 
     json response = {{"input_tokens", static_cast<int64_t>(n_tokens)}};
     if (is_oai) {

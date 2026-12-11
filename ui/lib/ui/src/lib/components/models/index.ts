@@ -8,7 +8,8 @@ export { default as ModelCapabilityIcons } from './ModelCapabilityIcons.svelte';
 export { default as ModelDownloadProgressBar } from './ModelDownloadProgressBar.svelte';
 export { default as ModelFamilyCard } from './ModelFamilyCard.svelte';
 export { default as ModelId } from './ModelId.svelte';
-export { default as ModelMetadataItem } from './ModelMetadataItem.svelte';
+/** Deprecated: the generic MetadataChip from `app/metadata`, under the name it had here. */
+export { default as ModelMetadataItem } from '../app/metadata/MetadataChip.svelte';
 export { default as ModelOrgAvatar } from './ModelOrgAvatar.svelte';
 export { default as ModelQuantChip } from './ModelQuantChip.svelte';
 export { default as ModelQuantOptions } from './ModelQuantOptions.svelte';

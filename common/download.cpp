@@ -597,6 +597,10 @@ static gguf_split_info get_gguf_split_info(const std::string & path) {
     return {std::move(prefix), std::move(tag), index, count};
 }
 
+std::string common_download_get_tag(const std::string & path) {
+    return get_gguf_split_info(path).tag;
+}
+
 // Q4_0 -> 4, F16 -> 16, NVFP4 -> 4, Q8_K_M -> 8, etc
 static int extract_quant_bits(const std::string & filename) {
     auto split = get_gguf_split_info(filename);
@@ -774,7 +778,7 @@ static hf_cache::hf_file find_best_model(const hf_cache::hf_files & files,
     if (!tag.empty()) {
         tags.push_back(tag);
     } else {
-        tags = {"Q4_K_M", "Q8_0"};
+        tags = {"Q4_K_M", "Q4_K", "Q8_0"};
     }
 
     for (const auto & t : tags) {

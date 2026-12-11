@@ -247,12 +247,10 @@ llama_model_lfm2::graph<iswa>::graph(const llm_graph_params & params) :
     cb(cur, "result_norm", -1);
     res->t_embd = cur;
 
-    if (!cparams.embeddings) {
-        cur = build_lora_mm(model.output, cur);
-        cb(cur, "result_output", -1);
+    cur = build_lora_mm(model.output, cur);
+    cb(cur, "result_output", -1);
 
-        res->t_logits = cur;
-    }
+    res->t_logits = cur;
 }
 
 // media entries (an image or audio prefix) are embeddings, text entries are tokens

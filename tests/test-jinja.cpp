@@ -142,8 +142,8 @@ static void test_shared_render(testing & t) {
                     if (ctx.get_val("obj")->at("value")->stats.used != ctx.is_get_stats) {
                         return false;
                     }
-                    if (result->val_str.parts.empty() || !result->val_str.parts.front().is_input ||
-                        !result->val_str.parts.back().is_input) {
+                    if (result->val_str.parts.empty() || !result->val_str.parts.front().is_input() ||
+                        !result->val_str.parts.back().is_input()) {
                         return false;
                     }
                 }
@@ -1229,6 +1229,74 @@ static void test_filters(testing & t) {
         "3"
     );
 
+    test_template(t, "int from string beyond 32 bits",
+        "{{ '3000000000'|int }} {{ '-3000000000'|int }} {{ '1733500000000'|int }}",
+        json::object(),
+        "3000000000 -3000000000 1733500000000"
+    );
+
+    test_template(t, "int from string with trailing garbage",
+        "{{ '12abc'|int }} {{ '12abc'|int(7) }} {{ '1 2'|int(7) }}",
+        json::object(),
+        "0 7 7"
+    );
+
+    test_template(t, "int from string with surrounding whitespace and sign",
+        "{{ ' 42 '|int }} {{ '+5'|int }} {{ '-0'|int }}",
+        json::object(),
+        "42 5 0"
+    );
+
+    test_template(t, "int from string with hex base",
+        "{{ 'ff'|int(base=16) }} {{ '0xff'|int(base=16) }} {{ '0xff'|int(base=0) }} {{ 'ffffffffff'|int(base=16) }}",
+        json::object(),
+        "255 255 255 1099511627775"
+    );
+
+    test_template(t, "int from float string",
+        "{{ '42.9'|int }} {{ '-42.9'|int }} {{ '1e3'|int }} {{ '1.5e2'|int }} {{ '10000000000.0'|int }}",
+        json::object(),
+        "42 -42 1000 150 10000000000"
+    );
+
+    test_template(t, "int from string that is not a number",
+        "{{ 'nan'|int(5) }} {{ 'inf'|int(5) }} {{ '1e400'|int(5) }} {{ '0x10'|int(5) }} {{ '.'|int(5) }}",
+        json::object(),
+        "5 5 5 5 5"
+    );
+
+    test_template(t, "int from string with base 0 and leading zero",
+        "{{ '010'|int(base=0) }} {{ '077'|int(base=0) }} {{ '00'|int(base=0) }} {{ '0'|int(base=0) }} {{ '-010'|int(base=0) }}",
+        json::object(),
+        "10 77 0 0 -10"
+    );
+
+    test_template(t, "int from string with base 0 prefixes",
+        "{{ '0o17'|int(base=0) }} {{ '0b11'|int(base=0) }} {{ '0x10'|int(base=0) }} {{ '0o17'|int(base=8) }} {{ '0b11'|int(base=2) }}",
+        json::object(),
+        "15 3 16 15 3"
+    );
+
+    test_template(t, "int from string with sign or space after base prefix",
+        "{{ '0o-17'|int(5, base=0) }} {{ '0o 17'|int(5, base=0) }} {{ '0b+11'|int(5, base=0) }} "
+        "{{ '0x-1f'|int(5, base=0) }} {{ '0x 1f'|int(5, base=0) }} {{ '0x+1f'|int(5, base=0) }} "
+        "{{ '-0x1f'|int(5, base=0) }}",
+        json::object(),
+        "5 5 5 5 5 5 -31"
+    );
+
+    test_template(t, "int from float string at int64 min",
+        "{{ '-9223372036854775808.0'|int(5) }} {{ '-9223372036854775809.0'|int(5) }}",
+        json::object(),
+        "-9223372036854775808 -9223372036854775808"
+    );
+
+    test_template(t, "int from string with leading unicode whitespace",
+        "{{ '\u00A01'|int }} {{ '\u00A042\u00A0'|int }} {{ '\u00A0'|int(5) }}",
+        json::object(),
+        "1 42 5"
+    );
+
     test_template(t, "float from string",
         "{{ '3.14'|float }}",
         json::object(),
@@ -1431,6 +1499,33 @@ static void test_literals(testing & t) {
         "123"
     );
 
+    test_template(t, "tuple literals and trailing commas",
+        "{{ ()|string }}|{{ ()|length }}|{{ 'a' in () }}|{{ (1,)|string }}|{{ 'medium' in ('medium',) }}|{{ (1, 2,)|string }}",
+        json::object(),
+        "()|0|False|(1,)|True|(1, 2)"
+    );
+
+    test_template(t, "single-element tuple set and unpack",
+        "{% set x = 1, %}{% set y = 1, 2, %}{% set (a,) = [42] %}{{ x|string }}|{{ y|string }}|{{ a }}|{% for (v,) in [[7], [8]] %}{{ v }}{% endfor %}",
+        json::object(),
+        "(1,)|(1, 2)|42|78"
+    );
+
+    test_template_error(t, "invalid lone comma tuple",
+        "{{ (,) }}",
+        "Unexpected token: ,"
+    );
+
+    test_template_error(t, "invalid double comma tuple",
+        "{{ (1,,) }}",
+        "Unexpected token: ,"
+    );
+
+    test_template_error(t, "empty expression block",
+        "{{ }}",
+        "Expected expression"
+    );
+
     test_template(t, "dict literal",
         "{% set d = {'a': 1} %}{{ d.a }}",
         json::object(),
@@ -1496,6 +1591,13 @@ static void test_literals(testing & t) {
         "{{ a|string }} {{ b|string }} {{ (b * 10)|string }}",
         {{"a", 1.0}, {"b", 1e308}},
         "1.0 1e+308 inf"
+    );
+
+    // {{ x }} and ~ write a float as Python's str() does, the same as |string
+    test_template(t, "float output",
+        "{{ a }} {{ b }} {{ c }} {{ d }} {{ e }} {{ f }} {{ 'x=' ~ b }} {{ [b, a]|string }} {{ [a, b]|join(',') }}",
+        {{"a", 5e-07}, {"b", 40.6892494}, {"c", 0.30000000000000004}, {"d", 1e20}, {"e", 1.0}, {"f", -0.0}},
+        "5e-07 40.6892494 0.30000000000000004 1e+20 1.0 -0.0 x=40.6892494 [40.6892494, 5e-07] 5e-07,40.6892494"
     );
 
     // json.dumps writes NaN and Infinity, str() writes nan and inf
@@ -1795,6 +1897,60 @@ static void test_tests(testing & t) {
     test_template(t, "is ne",
         "{{ 'yes' if 2 is ne(3) }}",
         json::object(),
+        "yes"
+    );
+
+    test_template(t, "is eq on none",
+        "{{ 'yes' if none is eq(none) }}",
+        json::object(),
+        "yes"
+    );
+
+    test_template(t, "is ne on none",
+        "{{ 'yes' if none is ne(1) }}",
+        json::object(),
+        "yes"
+    );
+
+    test_template(t, "is ne on undefined",
+        "{{ 'yes' if x is ne(1) }}",
+        json::object(),
+        "yes"
+    );
+
+    test_template(t, "is eq on array",
+        "{{ 'yes' if x is eq([1, 2]) }}",
+        {{"x", json::array({1, 2})}},
+        "yes"
+    );
+
+    test_template(t, "is ne on array",
+        "{{ 'yes' if x is ne([1]) }}",
+        {{"x", json::array()}},
+        "yes"
+    );
+
+    test_template(t, "is eq on object",
+        "{{ 'yes' if x is eq({'a': 1}) }}",
+        {{"x", {{"a", 1}}}},
+        "yes"
+    );
+
+    test_template(t, "is ne on object",
+        "{{ 'yes' if x is ne({'a': 1}) }}",
+        {{"x", json::object()}},
+        "yes"
+    );
+
+    test_template(t, "is ne matches is not eq",
+        "{{ 'yes' if (x is ne(1)) == (x is not eq(1)) }}",
+        json::object(),
+        "yes"
+    );
+
+    test_template(t, "is ne on boolean",
+        "{{ 'yes' if x is ne(2) }}",
+        {{"x", true}},
         "yes"
     );
 
@@ -2208,6 +2364,26 @@ static void test_array_methods(testing & t) {
             json::array({2, "y"}),
         })}},
         "z y "
+    );
+
+    test_template(t, "array|selectattr ne keeps items without the attribute",
+        "{{ items|selectattr('value', 'ne', 5)|map(attribute='name')|join(',') }}",
+        {{"items", json::array({
+            {{"name", "a"}, {"value", 5}},
+            {{"name", "b"}},
+            {{"name", "c"}, {"value", 3}}
+        })}},
+        "b,c"
+    );
+
+    test_template(t, "array|rejectattr ne drops items without the attribute",
+        "{{ items|rejectattr('value', 'ne', 5)|map(attribute='name')|join(',') }}",
+        {{"items", json::array({
+            {{"name", "a"}, {"value", 5}},
+            {{"name", "b"}},
+            {{"name", "c"}, {"value", 3}}
+        })}},
+        "a"
     );
 
     test_template(t, "array|select with test",
@@ -3079,14 +3255,82 @@ static void test_string_parts(testing & t) {
                                    json{{"val", json{{"a", "A"}, {"b", "B"}, {"c", "C"}}}});
 
         if (t.assert_true("3 parts after the merge", res.parts.size() == 3)) {
-            t.assert_true("part 0 is the merged input", res.parts[0].val == "AB" && res.parts[0].is_input);
-            t.assert_true("part 1 is from the template", res.parts[1].val == "-" && !res.parts[1].is_input);
-            t.assert_true("part 2 is input",             res.parts[2].val == "C" && res.parts[2].is_input);
+            t.assert_true("part 0 is the merged input", res.parts[0].val == "AB" && res.parts[0].is_input());
+            t.assert_true("part 1 is from the template", res.parts[1].val == "-" && !res.parts[1].is_input());
+            t.assert_true("part 2 is input",             res.parts[2].val == "C" && res.parts[2].is_input());
         } else {
             t.log("parts: " + std::to_string(res.parts.size()) + ", rendered: " + json(res.str()).dump());
         }
     });
 
+    t.test("custom mark bitfield", [](testing & t) {
+        static constexpr uint32_t MARK_A = 1u << 1;
+        static constexpr uint32_t MARK_B = 1u << 2;
+        static auto render_marked = [](const std::string & tmpl) -> jinja::string {
+            jinja::lexer lexer;
+            jinja::program ast = jinja::parse_from_tokens(lexer.tokenize(tmpl));
+            jinja::context ctx(tmpl);
+            jinja::global_from_json(ctx, json{{"a", "A"}}, MARK_A);
+            ctx.set_val("b",  jinja::value_from_json(json("B"), MARK_B));
+            ctx.set_val("ab", jinja::value_from_json(json("X"), MARK_A | MARK_B));
+            ctx.set_val("i",  jinja::value_from_json(json("I"), true));
+            jinja::runtime runtime(ctx);
+            return runtime.gather_string_parts(runtime.execute(ast))->as_string();
+        };
+
+        jinja::string res = render_marked("{{ a }}{{ a }}{{ b }}-{{ i }}");
+        if (t.assert_true("4 parts", res.parts.size() == 4)) {
+            t.assert_true("same marks are merged", res.parts[0].val == "AA" && res.parts[0].mark == (jinja::MARK_INPUT | MARK_A));
+            t.assert_true("different marks are not merged", res.parts[1].val == "B" && res.parts[1].mark == (jinja::MARK_INPUT | MARK_B));
+            t.assert_true("template part has no mark", res.parts[2].val == "-" && res.parts[2].mark == 0);
+            t.assert_true("bool true is MARK_INPUT", res.parts[3].val == "I" && res.parts[3].mark == jinja::MARK_INPUT);
+        }
+
+        // many-to-one keeps only the common bits
+        res = render_marked("{{ (a ~ ab) | replace('x', 'y') }}");
+        t.assert_true("common bits of a and ab", res.parts.size() == 1 && res.parts[0].mark == (jinja::MARK_INPUT | MARK_A));
+
+        // no common downstream bit, but still input
+        res = render_marked("{{ (a ~ b) | replace('x', 'y') }}");
+        t.assert_true("a and b are still input", res.parts.size() == 1 && res.parts[0].mark == jinja::MARK_INPUT);
+
+        // mixed with template string, no longer input
+        res = render_marked("{{ (a ~ '-') | replace('x', 'y') }}");
+        t.assert_true("a and template is not input", res.parts.size() == 1 && res.parts[0].mark == 0);
+
+        res = render_marked("{{ ab | upper }}");
+        t.assert_true("one-to-one keeps the mark", res.parts.size() == 1 && res.parts[0].val == "X" && res.parts[0].mark == (jinja::MARK_INPUT | MARK_A | MARK_B));
+    });
+
+    t.test("value_mark_input", [](testing & t) {
+        constexpr uint32_t MARK_A = 1u << 1;
+        constexpr uint32_t MARK_B = 1u << 2;
+        const std::string tmpl = "{{ a }}-{{ arr[0] }}{{ arr[1].k }}-{{ obj['__value__'] }}-{{ obj['__mark__'] }}";
+        jinja::lexer lexer;
+        jinja::program ast = jinja::parse_from_tokens(lexer.tokenize(tmpl));
+        jinja::context ctx(tmpl);
+        // a __mark__ object from the JSON must stay a normal object
+        jinja::global_from_json(ctx, json{
+            {"a",   "A"},
+            {"arr", json::array({"B", {{"k", "C"}}})},
+            {"obj", {{"__mark__", 0}, {"__value__", "X"}}},
+        }, true);
+        jinja::value_mark_input(ctx.get_val("a"), MARK_A);
+        jinja::value_mark_input(ctx.get_val("arr"), MARK_B);
+        jinja::runtime runtime(ctx);
+        jinja::string res = runtime.gather_string_parts(runtime.execute(ast))->as_string();
+
+        if (t.assert_true("6 parts", res.parts.size() == 6)) {
+            t.assert_true("string is marked", res.parts[0].val == "A" && res.parts[0].mark == (jinja::MARK_INPUT | MARK_A));
+            t.assert_true("nested strings are marked", res.parts[2].val == "BC" && res.parts[2].mark == (jinja::MARK_INPUT | MARK_B));
+            t.assert_true("__mark__ in JSON is ignored", res.parts[4].val == "X" && res.parts[4].mark == jinja::MARK_INPUT);
+            t.assert_true("template part", res.parts[5].val == "-0" && res.parts[5].mark == 0);
+        } else {
+            for (const auto & p : res.parts) {
+                t.log(std::to_string(p.mark) + ": " + p.val);
+            }
+        }
+    });
 }
 
 // TTS normalization patterns: tts_norm_scan() and tts_norm_sub(), see docs/tts-norm-patterns.md

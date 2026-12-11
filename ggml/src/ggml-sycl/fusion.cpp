@@ -18,6 +18,10 @@ static bool ggml_sycl_should_fuse_mul_mat_glu(const ggml_tensor * gate, const gg
         return false;
     }
 
+    if (ggml_get_src_scale(gate, 0) != nullptr || ggml_get_src_scale(up, 0) != nullptr) {
+        return false;
+    }
+
     const ggml_tensor * wu  = up->src[0];
     const ggml_tensor * wg  = gate->src[0];
     const ggml_tensor * act = up->src[1];

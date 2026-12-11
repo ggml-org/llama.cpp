@@ -26,6 +26,7 @@
 #include <openvino/op/matmul.hpp>
 #include <openvino/op/maximum.hpp>
 #include <openvino/op/multiply.hpp>
+#include <openvino/op/not_equal.hpp>
 #include <openvino/op/reduce_logical_or.hpp>
 #include <openvino/op/reduce_sum.hpp>
 #include <openvino/op/reshape.hpp>
@@ -160,22 +161,91 @@ ov::Output<ov::Node> distinct_ids_for_skipped_slots(const ov::Output<ov::Node> &
     return std::make_shared<v1::Select>(skip, picked, ids);
 }
 
-ov::Output<ov::Node> translate_mul_mat_id_mxfp4_packed(const NodeContext & context,
-                                                       ov::Output<ov::Node> expert_weights,
-                                                       ov::Output<ov::Node> activations,
-                                                       ov::Output<ov::Node> ids) {
-    auto packed_shape = expert_weights.get_partial_shape().to_shape();
-    FRONT_END_OP_CONVERSION_CHECK(packed_shape.size() == 5 && packed_shape[4] == 17,
-                                  "Expected packed MXFP4 expert weights with shape [1, n_expert, m, k_blocks, 17]");
+bool is_mxfp4_planes(const ov::Output<ov::Node> & expert_weights) {
+    return expert_weights.get_node()->get_rt_info().count("__ggml_openvino_mxfp4_moe_planes") > 0;
+}
 
-    const int64_t n_expert = static_cast<int64_t>(packed_shape[1]);
-    const int64_t rows = static_cast<int64_t>(packed_shape[2]);
-    const int64_t k_blocks = static_cast<int64_t>(packed_shape[3]);
-    const int64_t qk = 32;
-    const int64_t cols = k_blocks * qk;
+bool is_mxfp4_packed(const ov::Output<ov::Node> & expert_weights) {
+    return expert_weights.get_element_type() == ov::element::u8 &&
+           expert_weights.get_partial_shape().rank().is_static() &&
+           expert_weights.get_partial_shape().rank().get_length() == 5;
+}
 
-    auto packed_shape_4d = const_i64({n_expert, rows, k_blocks, 17});
-    expert_weights = std::make_shared<ov::op::v1::Reshape>(expert_weights, packed_shape_4d, false);
+// Raw 17-byte blocks [n_expert, m, k_blocks, 17]: one E8M0 scale byte and 16 bytes of F4 pairs, decoded with lookup tables
+ov::Output<ov::Node> select_mxfp4_packed_experts(const ov::Output<ov::Node> & packed_weights,
+                                                 const ov::Output<ov::Node> & ids,
+                                                 const ov::Output<ov::Node> & gather_axis) {
+    static const std::vector<float> f4e2m1_lut = {0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,  4.0f,  6.0f,
+                                                  -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f};
+    std::vector<float> e8m0_lut(256);
+    for (size_t i = 0; i < e8m0_lut.size(); ++i) {
+        uint32_t bits = static_cast<uint32_t>(i) << 23;
+        memcpy(&e8m0_lut[i], &bits, sizeof(float));
+    }
+    e8m0_lut[0] = std::numeric_limits<float>::min() / 2.0f;
+    e8m0_lut[255] = std::numeric_limits<float>::quiet_NaN();
+
+    auto f4_lut = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{f4e2m1_lut.size()}, f4e2m1_lut);
+    auto scale_lut = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{e8m0_lut.size()}, e8m0_lut);
+
+    auto selected_packed_weights = std::make_shared<ov::op::v8::Gather>(packed_weights, ids, gather_axis);
+    auto scale_byte = slice_axis(selected_packed_weights, 4, 0, 1);
+    auto qs = slice_axis(selected_packed_weights, 4, 1, 17);
+    auto low = std::make_shared<ov::op::v13::BitwiseAnd>(
+        qs, ov::op::v0::Constant::create(ov::element::u8, ov::Shape{}, {0x0F}), ov::op::AutoBroadcastType::NUMPY);
+    auto high_shift = std::make_shared<ov::op::v15::BitwiseRightShift>(
+        qs, ov::op::v0::Constant::create(ov::element::u8, ov::Shape{}, {4}), ov::op::AutoBroadcastType::NUMPY);
+    auto nibbles = std::make_shared<ov::op::v0::Concat>(ov::OutputVector{low, high_shift}, 4);
+    auto nibble_indices = std::make_shared<ov::op::v0::Convert>(nibbles, ov::element::i32);
+    auto weights_f32 = std::make_shared<ov::op::v8::Gather>(f4_lut, nibble_indices, gather_axis);
+
+    auto scale_indices = std::make_shared<ov::op::v0::Convert>(scale_byte, ov::element::i32);
+    auto scales_f32 = std::make_shared<ov::op::v8::Gather>(scale_lut, scale_indices, gather_axis);
+    return std::make_shared<ov::op::v1::Multiply>(weights_f32, scales_f32, ov::op::AutoBroadcastType::NUMPY);
+}
+
+// Planes extracted at load time (GGML_OPENVINO_ENABLE_MXFP4_GATHER_MATMUL): f4e2m1 weights times f32 scales
+ov::Output<ov::Node> select_mxfp4_plane_experts(const std::shared_ptr<ov::op::v0::Convert> & convert,
+                                                const std::shared_ptr<ov::op::v1::Multiply> & product,
+                                                const ov::Output<ov::Node> & ids,
+                                                const ov::Output<ov::Node> & gather_axis) {
+    auto selected_quants = std::make_shared<ov::op::v8::Gather>(convert->input_value(0), ids, gather_axis);
+    auto weights_f32 = std::make_shared<ov::op::v0::Convert>(selected_quants, ov::element::f32);
+    auto scales_f32 = std::make_shared<ov::op::v8::Gather>(product->input_value(1), ids, gather_axis);
+    return std::make_shared<ov::op::v1::Multiply>(weights_f32, scales_f32, ov::op::AutoBroadcastType::NUMPY);
+}
+
+ov::Output<ov::Node> translate_mul_mat_id_mxfp4(const NodeContext & context,
+                                                ov::Output<ov::Node> expert_weights,
+                                                ov::Output<ov::Node> activations,
+                                                ov::Output<ov::Node> ids) {
+    const bool planes = is_mxfp4_planes(expert_weights);
+    std::shared_ptr<ov::op::v1::Multiply> product;
+    std::shared_ptr<ov::op::v0::Convert> convert;
+    int64_t rows = 0;
+    int64_t cols = 0;
+    if (planes) {
+        auto reshape = ov::as_type_ptr<ov::op::v1::Reshape>(expert_weights.get_node_shared_ptr());
+        product =
+            reshape ? ov::as_type_ptr<ov::op::v1::Multiply>(reshape->input_value(0).get_node_shared_ptr()) : nullptr;
+        convert =
+            product ? ov::as_type_ptr<ov::op::v0::Convert>(product->input_value(0).get_node_shared_ptr()) : nullptr;
+        FRONT_END_OP_CONVERSION_CHECK(convert && product, "Expected extracted MXFP4 expert planes");
+        const auto shape = expert_weights.get_shape();
+        FRONT_END_OP_CONVERSION_CHECK(shape.size() == 3, "Expected MXFP4 experts with shape [n_expert, m, k]");
+        rows = static_cast<int64_t>(shape[1]);
+        cols = static_cast<int64_t>(shape[2]);
+    } else {
+        auto packed_shape = expert_weights.get_partial_shape().to_shape();
+        FRONT_END_OP_CONVERSION_CHECK(packed_shape.size() == 5 && packed_shape[4] == 17,
+                                      "Expected packed MXFP4 expert weights with shape [1, n_expert, m, k_blocks, 17]");
+        const int64_t n_expert = static_cast<int64_t>(packed_shape[1]);
+        const int64_t k_blocks = static_cast<int64_t>(packed_shape[3]);
+        rows = static_cast<int64_t>(packed_shape[2]);
+        cols = k_blocks * 32;
+        expert_weights =
+            std::make_shared<ov::op::v1::Reshape>(expert_weights, const_i64({n_expert, rows, k_blocks, 17}), false);
+    }
 
     auto activations_shape_4d = std::make_shared<ov::op::v3::ShapeOf>(activations, ov::element::i64);
     auto ids_shape_4d = std::make_shared<ov::op::v3::ShapeOf>(ids, ov::element::i64);
@@ -197,34 +267,8 @@ ov::Output<ov::Node> translate_mul_mat_id_mxfp4_packed(const NodeContext & conte
 
     auto gather_axis = ov::op::v0::Constant::create(ov::element::i32, ov::Shape{}, {0});
 
-    static const std::vector<float> f4e2m1_lut = {0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,  4.0f,  6.0f,
-                                                  -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f};
-    std::vector<float> e8m0_lut(256);
-    for (size_t i = 0; i < e8m0_lut.size(); ++i) {
-        uint32_t bits = static_cast<uint32_t>(i) << 23;
-        memcpy(&e8m0_lut[i], &bits, sizeof(float));
-    }
-    e8m0_lut[0] = std::numeric_limits<float>::min() / 2.0f;
-    e8m0_lut[255] = std::numeric_limits<float>::quiet_NaN();
-
-    auto f4_lut = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{f4e2m1_lut.size()}, f4e2m1_lut);
-    auto scale_lut = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{e8m0_lut.size()}, e8m0_lut);
-
-    auto selected_packed_weights = std::make_shared<ov::op::v8::Gather>(expert_weights, ids, gather_axis);
-    auto scale_byte = slice_axis(selected_packed_weights, 4, 0, 1);
-    auto qs = slice_axis(selected_packed_weights, 4, 1, 17);
-    auto low = std::make_shared<ov::op::v13::BitwiseAnd>(
-        qs, ov::op::v0::Constant::create(ov::element::u8, ov::Shape{}, {0x0F}), ov::op::AutoBroadcastType::NUMPY);
-    auto high_shift = std::make_shared<ov::op::v15::BitwiseRightShift>(
-        qs, ov::op::v0::Constant::create(ov::element::u8, ov::Shape{}, {4}), ov::op::AutoBroadcastType::NUMPY);
-    auto nibbles = std::make_shared<ov::op::v0::Concat>(ov::OutputVector{low, high_shift}, 4);
-    auto nibble_indices = std::make_shared<ov::op::v0::Convert>(nibbles, ov::element::i32);
-    auto weights_f32 = std::make_shared<ov::op::v8::Gather>(f4_lut, nibble_indices, gather_axis);
-
-    auto scale_indices = std::make_shared<ov::op::v0::Convert>(scale_byte, ov::element::i32);
-    auto scales_f32 = std::make_shared<ov::op::v8::Gather>(scale_lut, scale_indices, gather_axis);
-    ov::Output<ov::Node> selected_weights = std::make_shared<ov::op::v1::Multiply>(weights_f32, scales_f32,
-                                                                                  ov::op::AutoBroadcastType::NUMPY);
+    ov::Output<ov::Node> selected_weights = planes ? select_mxfp4_plane_experts(convert, product, ids, gather_axis) :
+                                                     select_mxfp4_packed_experts(expert_weights, ids, gather_axis);
 
     auto ids_shape = std::make_shared<ov::op::v3::ShapeOf>(ids, ov::element::i64);
     auto selected_weights_target_dims = std::make_shared<ov::op::v0::Concat>(
@@ -263,8 +307,52 @@ ov::Output<ov::Node> translate_mul_mat_id_mxfp4_packed(const NodeContext & conte
 
 }  // namespace
 
+// Weight scale of ggml_mul_mat_id_ext (src[3]): per-tensor [1], per-expert [n_expert] or
+// per-channel-per-expert [n_out, n_expert] in GGML order. Picks each slot's scale by its expert id and
+// multiplies it into result, as the CPU backend does after its matmul.
+//   ids:    [n_tokens, n_used]
+//   result: [1, n_tokens, n_used, n_out], or [n_tokens, n_used, n_out] on the stateful path
+// The form is told apart by the element count against the expert weights' dims, as the CPU backend does
+// (ggml_compute_forward_mul_mat_id_scale), not by the shape the scale tensor happens to carry.
+static ov::Output<ov::Node> apply_weight_scale(const ov::Output<ov::Node> & result,
+                                               ov::Output<ov::Node> scale,
+                                               const ov::Output<ov::Node> & ids,
+                                               int64_t n_expert,
+                                               int64_t n_out) {
+    const auto & ps = scale.get_partial_shape();
+    FRONT_END_OP_CONVERSION_CHECK(ps.is_static(), "Expected a static shape for the MUL_MAT_ID weight scale");
+    const int64_t n_scale = static_cast<int64_t>(ov::shape_size(ps.to_shape()));
+    if (scale.get_element_type() != result.get_element_type()) {
+        scale = std::make_shared<ov::op::v0::Convert>(scale, result.get_element_type());
+    }
+    if (n_scale == 1) {
+        auto scalar = std::make_shared<ov::op::v1::Reshape>(scale, const_i64({1}), false);
+        return std::make_shared<ov::op::v1::Multiply>(result, scalar);
+    }
+    // Lookup table indexed by expert id: [n_expert], or [n_expert, n_out] (GGML [n_out, n_expert] reversed).
+    std::vector<int64_t> dims;
+    if (n_scale == n_expert) {
+        dims = { n_expert };
+    } else if (n_scale == n_expert * n_out) {
+        dims = { n_expert, n_out };
+    }
+    FRONT_END_OP_CONVERSION_CHECK(!dims.empty(), "MUL_MAT_ID weight scale shape ", ps, " fits neither n_expert=",
+                                  n_expert, " nor n_expert x n_out=", n_expert, "x", n_out);
+    auto table = std::make_shared<ov::op::v1::Reshape>(scale, const_i64(dims), false);
+    ov::Output<ov::Node> picked = std::make_shared<ov::op::v8::Gather>(table, ids, const_i64({0}));
+    if (dims.size() == 1) {
+        picked = std::make_shared<ov::op::v0::Unsqueeze>(picked, const_i64({-1}));  // [n_tokens, n_used, 1]
+    }
+    // Same rank as result, so the per-expert scale has the router weights' shape [1, n_tokens, n_used, 1]:
+    // FuseMoeCompressedFusedGateUp folds it into the routing weights only when the shapes match.
+    if (result.get_partial_shape().rank().get_length() == 4) {
+        picked = std::make_shared<ov::op::v0::Unsqueeze>(picked, const_i64({0}));
+    }
+    return std::make_shared<ov::op::v1::Multiply>(result, picked);
+}
+
 OutputVector translate_mul_mat_id(const NodeContext & context) {
-    num_inputs_check(context, 3, 3);
+    num_inputs_check(context, 3, 4);
 
     auto expert_weights = process_view_input_new(context, 0);
     auto activations = process_view_input_new(context, 1);
@@ -277,9 +365,8 @@ OutputVector translate_mul_mat_id(const NodeContext & context) {
         ids = std::make_shared<ov::op::v0::Unsqueeze>(ids, const_i64({0}));
     }
 
-    if (expert_weights.get_element_type() == ov::element::u8 && expert_weights.get_partial_shape().rank().is_static() &&
-        expert_weights.get_partial_shape().rank().get_length() == 5) {
-        return rename_outputs_with_suffix({translate_mul_mat_id_mxfp4_packed(context, expert_weights, activations, ids)},
+    if (is_mxfp4_planes(expert_weights) || is_mxfp4_packed(expert_weights)) {
+        return rename_outputs_with_suffix({translate_mul_mat_id_mxfp4(context, expert_weights, activations, ids)},
                                           context.get_name());
     }
 
@@ -348,8 +435,24 @@ OutputVector translate_mul_mat_id(const NodeContext & context) {
     if (result.get_element_type() != output_type) {
         result = std::make_shared<ov::op::v0::Convert>(result, output_type);
     }
+    if (context.get_input_size() > 3) {
+        // Expert weights are GGML [k, n_out, n_expert], i.e. [..., n_expert, n_out, k] here.
+        const auto weights_shape = context.get_input_shape(0);
+        const auto rank = weights_shape.rank();
+        FRONT_END_OP_CONVERSION_CHECK(rank.is_static() && rank.get_length() >= 3 &&
+                                          weights_shape[rank.get_length() - 3].is_static() &&
+                                          weights_shape[rank.get_length() - 2].is_static(),
+                                      "Expected static n_expert and n_out for a scaled MUL_MAT_ID, got ",
+                                      weights_shape);
+        const int64_t n_expert = weights_shape[rank.get_length() - 3].get_length();
+        const int64_t n_out = weights_shape[rank.get_length() - 2].get_length();
+        result = apply_weight_scale(result, process_view_input_new(context, 3), ids, n_expert, n_out);
+    }
     if (keep) {
-        result = std::make_shared<ov::op::v1::Multiply>(result, *keep);
+        // Select, not Multiply: a skipped slot stays zero even when the weight scale is infinite.
+        auto zero = ov::op::v0::Constant::create(result.get_element_type(), ov::Shape{}, {0});
+        result =
+            std::make_shared<ov::op::v1::Select>(std::make_shared<ov::op::v1::NotEqual>(*keep, zero), result, zero);
     }
 
     return rename_outputs_with_suffix({result}, context.get_name());

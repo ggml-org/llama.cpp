@@ -7,50 +7,19 @@ import { FileTypeCategory } from '#lib/enums/index.ts';
 import type { ModalityCapabilities } from '#lib/types/index.ts';
 import { getFileTypeCategory } from '#lib/utils/index.ts';
 
-/**
- * Check if a file type is supported by the given modalities
- * @param filename - The filename to check
- * @param mimeType - The MIME type of the file
- * @param capabilities - The modality capabilities to check against
- * @returns true if the file type is supported
- */
+/** Whether the model takes a file of this type: images, audio and video need its modality. */
 export function isFileTypeSupportedByModel(
-	filename: string,
 	mimeType: string | undefined,
 	capabilities: ModalityCapabilities
 ): boolean {
-	const category = mimeType ? getFileTypeCategory(mimeType) : null;
-
-	// If we can't determine the category from MIME type, fall back to general support check
-	if (!category) {
-		// For unknown types, only allow if they might be text files
-		// This is a conservative approach for edge cases
-		return true; // Let the existing isFileTypeSupported handle this
-	}
-
-	switch (category) {
-		case FileTypeCategory.TEXT:
-			// Text files are always supported
-			return true;
-
-		case FileTypeCategory.PDF:
-			// PDFs are always supported (will be processed as text for non-vision models)
-			return true;
-
+	switch (mimeType ? getFileTypeCategory(mimeType) : null) {
 		case FileTypeCategory.IMAGE:
-			// Images require vision support
 			return capabilities.hasVision;
-
 		case FileTypeCategory.AUDIO:
-			// Audio files require audio support
 			return capabilities.hasAudio;
-
 		case FileTypeCategory.VIDEO:
-			// Video files require video support
 			return capabilities.hasVideo;
-
 		default:
-			// Unknown categories - be conservative and allow
 			return true;
 	}
 }
@@ -125,47 +94,4 @@ export function filterFilesByModalities(
 	}
 
 	return { modalityReasons, supportedFiles, unsupportedFiles };
-}
-
-/**
- * Generate a user-friendly error message for unsupported files
- * @param unsupportedFiles - Array of unsupported files
- * @param modalityReasons - Reasons why files are unsupported
- * @param capabilities - The modality capabilities to check against
- * @returns Formatted error message
- */
-export function generateModalityErrorMessage(
-	unsupportedFiles: File[],
-	modalityReasons: Record<string, string>,
-	capabilities: ModalityCapabilities
-): string {
-	if (unsupportedFiles.length === 0) return '';
-
-	const { hasAudio, hasVideo, hasVision } = capabilities;
-
-	let message: string;
-
-	if (unsupportedFiles.length === 1) {
-		const file = unsupportedFiles[0];
-		const reason = modalityReasons[file.name];
-
-		message = `The file "${file.name}" cannot be uploaded: ${reason}.`;
-	} else {
-		const fileNames = unsupportedFiles.map((f) => f.name).join(', ');
-
-		message = `The following files cannot be uploaded: ${fileNames}.`;
-	}
-
-	// Add helpful information about what is supported
-	const supportedTypes: string[] = ['text files', 'PDFs'];
-
-	if (hasVision) supportedTypes.push('images');
-
-	if (hasAudio) supportedTypes.push('audio files');
-
-	if (hasVideo) supportedTypes.push('video files');
-
-	message += ` This model supports: ${supportedTypes.join(', ')}.`;
-
-	return message;
 }

@@ -65,14 +65,13 @@ static inline void __attribute__((always_inline)) dequant_q4_0_panel(float *    
 
     char * pbase = (char *) panel;
     for (int j = 0; j < TILE_M; ++j) {
-        const block_q4_0 * blk       = (const block_q4_0 *) (src0_batch + (mb + j) * nb1_0) + kb_block;
-        uint32_t           scale_raw = (uint32_t) blk->d;
-        const uint8_t *    qs        = blk->qs;
-        char *             col       = pbase + j * 4;  // column m=j of the panel
+        const block_q4_0 * blk        = (const block_q4_0 *) (src0_batch + (mb + j) * nb1_0) + kb_block;
+        const uint32_t     scale_bits = fp16_to_fp32_bits(blk->d);
+        const uint8_t *    qs         = blk->qs;
+        char *             col        = pbase + j * 4;  // column m=j of the panel
 
         __asm__ volatile(
-            "fbcx.ps     f3, %[sb]      \n\t"  // broadcast fp16 scale bits
-            "fcvt.ps.f16 f3, f3         \n\t"  // -> d in all 8 lanes (fp32)
+            "fbcx.ps     f3, %[sb]      \n\t"  // broadcast d (fp32 bits) to all 8 lanes
 
             "fgb.ps      f4, f2(%[qs0]) \n\t"  // gather qs[0..7]
             "fandi.pi    f5, f4, 15     \n\t"  // low nibble
@@ -100,7 +99,7 @@ static inline void __attribute__((always_inline)) dequant_q4_0_panel(float *    
             "fmul.ps     f6, f6, f3     \n\t"
             "fscw.ps     f6, f1(%[c24]) \n\t"  // k=24..31 -> lines 24..31
             :
-            : [sb] "r"(scale_raw), [qs0] "r"(qs), [qs8] "r"(qs + 8), [c0] "r"(col), [c8] "r"(col + 8 * 64),
+            : [sb] "r"(scale_bits), [qs0] "r"(qs), [qs8] "r"(qs + 8), [c0] "r"(col), [c8] "r"(col + 8 * 64),
               [c16] "r"(col + 16 * 64), [c24] "r"(col + 24 * 64)
             : "f3", "f4", "f5", "f6", "memory");
     }

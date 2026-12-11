@@ -180,7 +180,12 @@ class Qwen2MoeModel(TextModel):
                 raise ValueError(f"Unprocessed experts: {experts}")
 
 
-@ModelBase.register("Qwen3ForCausalLM", "Qwen3Model", "LlavaOnevision2ForConditionalGeneration")
+@ModelBase.register(
+    "Qwen3ForCausalLM",
+    "Qwen3Model",
+    "LlavaOnevision2ForConditionalGeneration",
+    "MageVLForConditionalGeneration",
+)
 @ModelBase.example("Qwen/Qwen3-8B")
 class Qwen3Model(Qwen2Model):
     model_arch = gguf.MODEL_ARCH.QWEN3
@@ -1093,6 +1098,8 @@ class DFlashModel(Qwen3Model):
     _ROPE_PERMUTE_SUFFIXES = (
         "self_attn.q_proj.weight",
         "self_attn.k_proj.weight",
+        "self_attn.q_proj.bias",
+        "self_attn.k_proj.bias",
         "self_attn.q_norm.weight",
         "self_attn.k_norm.weight",
     )

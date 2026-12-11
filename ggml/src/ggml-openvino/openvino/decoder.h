@@ -26,6 +26,8 @@ struct ModelExtraInputInfo {
     // when set, the value is read from dimension shape_axis of this model input instead of a Parameter
     std::string shape_source;
     int64_t shape_axis = -1;
+    // Optional model shape for runtime controls whose allocation changes per compute.
+    PartialShape parameter_shape = PartialShape::dynamic();
 };
 
 class GgmlDecoder : public DecoderBase {
@@ -81,6 +83,11 @@ public:
 
     virtual element::Type get_output_type(const int node_idx) const = 0;
 
+    // ggml type (enum ggml_type) of an input / the output, e.g. to tell a q8_0 KV cache from other u8 data
+    virtual int get_input_ggml_type(int node_idx, const std::string & name) const = 0;
+
+    virtual int get_output_ggml_type(int node_idx) const = 0;
+
     virtual std::vector<size_t> get_output_stride(int node_idx) const = 0;
 
     virtual int32_t * get_input_op_params(int node_idx, const std::string & name) const = 0;
@@ -119,6 +126,9 @@ public:
 
     virtual int32_t * get_rope_params() const = 0;
 
+    // KV cache size in cells (0 if unknown).
+    virtual int get_ctx_size() const { return 0; }
+
     virtual int get_ssm_state_size() const = 0;
 
     virtual std::map<std::string, std::string> get_kv_param_res_names() const = 0;
@@ -129,11 +139,16 @@ public:
 
     virtual bool is_prefill() const = 0;
 
+    // Tokens of a static graph: the prefill chunk size or 1 for decode
+    virtual int get_static_n_tokens() const = 0;
+
     virtual bool is_splited_model() const = 0;
 
     virtual int is_swa_layer(int layer) const = 0;
 
     virtual int32_t get_op_dynamic_dim(int node_idx) const = 0;
+    virtual int32_t get_view_input_dynamic_dim(int node_idx, const std::string & name, size_t view_index) const = 0;
+    virtual std::vector<int64_t> get_vision_reshape_pattern(int node_idx) const = 0;
 };
 
 }  // namespace ggml

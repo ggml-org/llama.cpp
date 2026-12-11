@@ -35,6 +35,7 @@ struct ModelParams {
     bool has_rs_rollback = false;
     bool mixed_rope_params = false;
     bool is_cacheless_attn = false;
+    bool is_dynamic_vision = false;
     // the graph writes a transposed V cache (`-fa off`: one value element per row, tokens along the row)
     bool v_trans = false;
     // the graph has FLASH_ATTN_EXT with logit soft-capping (gemma-2)
@@ -77,6 +78,19 @@ struct ModelParams {
     }
 
     bool kv_buffer_changed(const ModelParams & other) const { return kv_buffer_ctx_id != other.kv_buffer_ctx_id; }
+
+    // one KV head in some layer (MLA's compressed KV, MQA)
+    bool has_single_kv_head() const {
+        if (n_heads_kv == 1) {
+            return true;
+        }
+        for (const auto & layer : n_heads_kv_per_layer) {
+            if (layer.second == 1) {
+                return true;
+            }
+        }
+        return false;
+    }
 };
 
 struct ComputeParams {
@@ -140,6 +154,11 @@ struct ComputeParams {
     std::map<std::string, int64_t> sampling_rows;
     std::map<std::string, int64_t> gdn_attention_rows;
     std::map<std::string, std::vector<int64_t>> recurrent_controls;
+    // GGML layout metadata that cannot be recovered after flattening a vision grid.
+    std::map<std::string, std::vector<int64_t>> vision_shapes;
+    std::map<std::string, std::vector<float>> vision_projections;
+    // First cache slot of each read of the ubatch states from the cache (is_rs_cache_read), per batch.
+    std::map<std::string, int64_t> rs_read_slots;
 };
 
 // defined below; declared here because GgmlOvDecoder uses it inline
@@ -148,8 +167,27 @@ std::optional<int> extract_layer_from_name(const std::string & name);
 // detects the MoE expert-plane-sum ADD chain (see definition); used by supports_op too
 bool is_moe_expert_sum_add(const ggml_tensor * node);
 
+// The tensors of one MoE block (build_moe_ffn: softmax router, top-k, SwiGLU experts, weighted expert sum), found from the
+// outermost ADD of the expert sum. Used to translate the block as a whole (see translate_moe_tiled).
+struct moe_block {
+    const ggml_tensor * probs = nullptr;  // router SOFT_MAX
+    const ggml_tensor * x = nullptr;      // input of the gate and up projections
+    const ggml_tensor * gate = nullptr;   // expert weights [k, m, n_expert]
+    const ggml_tensor * up = nullptr;
+    const ggml_tensor * down = nullptr;
+    const ggml_tensor * down_out = nullptr;  // MUL_MAT_ID of the down projection, [n_embd, n_expert_used, n_tokens]
+    const ggml_tensor * clamp = nullptr;     // CLAMP of the weight sum when the top-k weights are normalized
+};
+bool match_moe_block(const ggml_tensor * sum_add, moe_block & block);
+
 class GgmlOvDecoder : public ov::frontend::ggml::GgmlDecoder {
 public:
+    static bool is_dynamic_vision_graph(const ggml_cgraph * cgraph);
+    // OV order: -2 reads the runtime target; -1 infers one extent; nonnegative values are invariant.
+    static std::vector<int64_t> vision_reshape_pattern(const ggml_tensor * node);
+    std::vector<int64_t> get_vision_reshape_pattern(int node_idx) const override {
+        return vision_reshape_pattern(m_node_info_list[node_idx].node);
+    }
     static std::string get_tensor_name(const ggml_cgraph * cgraph, const ggml_tensor * tensor);
     struct NodeInfo {
         ggml_tensor * node;
@@ -245,6 +283,10 @@ public:
 
     virtual ov::element::Type get_output_type(int node_idx) const override;
 
+    virtual int get_input_ggml_type(int node_idx, const std::string & name) const override;
+
+    virtual int get_output_ggml_type(int node_idx) const override;
+
     virtual std::vector<size_t> get_output_stride(int node_idx) const override;
 
     virtual int32_t * get_input_op_params(int node_idx, const std::string & name) const override;
@@ -268,6 +310,10 @@ public:
     virtual const std::string & get_op_name(int node_idx) const override;
 
     virtual int32_t get_op_dynamic_dim(int node_idx) const override;
+
+    virtual int32_t get_view_input_dynamic_dim(int node_idx,
+                                               const std::string & name,
+                                               size_t view_index) const override;
 
     virtual void visit_subgraph(
         std::function<void(std::shared_ptr<GgmlDecoder>, int node_idx)> node_visitor) const override;
@@ -324,7 +370,7 @@ public:
 
     const std::map<std::string, ggml_tensor *> & get_model_outputs() const { return m_model_outputs; }
 
-    virtual int get_ctx_size() const { return m_model_params.ctx; }
+    int get_ctx_size() const override { return m_model_params.ctx; }
 
     virtual int get_ctx_per_seq() const { return m_model_params.ctx_per_seq; }
 
@@ -362,9 +408,12 @@ public:
 
     virtual bool is_prefill() const override { return m_is_prefill; }
 
-    int get_static_n_tokens() const { return m_is_prefill ? m_prefill_chunk_size : 1; }
+    virtual int get_static_n_tokens() const override { return m_is_prefill ? m_prefill_chunk_size : 1; }
 
     virtual bool is_splited_model() const override { return m_model_is_splitted; }
+
+    // The graph has a MoE block that translate_moe_tiled translates (found in set_input_output)
+    bool has_moe_block() const { return m_has_moe_block; }
 
     ov::PartialShape get_graph_input_shape(const ggml_tensor * op,
                                            const ggml_tensor * input,
@@ -447,7 +496,10 @@ public:
 
     void clear_model_weights() { m_model_weights.clear(); }
 
-    static std::pair<ModelParams, ComputeParams> compute_llm_params(ggml_cgraph * cgraph, bool is_static);
+    // The execution path supplies the structural vision classification once per compute.
+    static std::pair<ModelParams, ComputeParams> compute_llm_params(ggml_cgraph * cgraph,
+                                                                  bool is_static,
+                                                                  bool dynamic_vision = false);
 
     const ModelParams & get_model_params() const { return m_model_params; }
 
@@ -486,6 +538,12 @@ public:
     // only (n_nodes, first/last node name), which cannot see a change in which tensors are marked
     // as outputs, and the compiled model's Results are fixed at compile time.
     bool has_same_graph_io(const ggml_cgraph * cgraph) const;
+
+    // Can this decoder run a graph with n_tokens tokens? The dynamic dims are read from the shapes. With one token and
+    // one KV head, the head dim and the token dim have the same size and stride (MLA's reshape_3d(kv, n, 1, n_tokens)).
+    bool can_run_tokens(int n_tokens) const { return !m_token_dim_ambiguous || n_tokens == 1; }
+
+    bool is_token_dim_ambiguous() const { return m_token_dim_ambiguous; }
 
     static bool is_inp_tok(const ggml_tensor * tensor, const ggml_tensor * op) {
         return op->op == GGML_OP_GET_ROWS && tensor == op->src[1] && op->src[0]->op == GGML_OP_NONE;
@@ -526,7 +584,10 @@ public:
             tensor->ne[3] != 1 || (tensor->buffer != nullptr && tensor->buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS)) {
             return false;
         }
-        return (op->op == GGML_OP_RMS_NORM || op->op == GGML_OP_L2_NORM) && op->src[0] == tensor &&
+        // Gemma applies per-token scaling to supplied image embeddings.
+        const bool scaled_input = op->op == GGML_OP_MUL && (tensor->flags & GGML_TENSOR_FLAG_INPUT) &&
+                                  is_inp_scale_rows(op->src[1], op);
+        return (op->op == GGML_OP_RMS_NORM || op->op == GGML_OP_L2_NORM || scaled_input) && op->src[0] == tensor &&
                (tensor->op == GGML_OP_NONE || tensor->op == GGML_OP_CPY);
     }
 
@@ -541,7 +602,9 @@ public:
     }
 
     static bool is_inp_mask(const ggml_tensor * tensor, const ggml_tensor * op) {
-        return op->op == GGML_OP_CPY || (op->op == GGML_OP_FLASH_ATTN_EXT && tensor == op->src[3]) ||
+        // a CPY of a quantized KV cache is the K shift (llama_kv_cache::build_rope_shift)
+        return (op->op == GGML_OP_CPY && !is_quantized_kvcache(tensor)) ||
+               (op->op == GGML_OP_FLASH_ATTN_EXT && tensor == op->src[3]) ||
                (op->op == GGML_OP_SOFT_MAX && tensor == op->src[1]);
     }
 
@@ -553,23 +616,36 @@ public:
 
     // per-token embedding scale [1, n_tokens] (inp->scale_rows in llama-graph.cpp)
     static bool is_inp_scale_rows(const ggml_tensor * tensor, const ggml_tensor * op) {
-        return op->op == GGML_OP_MUL && tensor == op->src[1] && strcmp(tensor->name, "inp_scale_rows") == 0;
+        return tensor && op->op == GGML_OP_MUL && tensor == op->src[1] &&
+               (tensor->flags & GGML_TENSOR_FLAG_INPUT) && tensor->type == GGML_TYPE_F32 &&
+               tensor->ne[0] == 1 && tensor->ne[2] == 1 && tensor->ne[3] == 1 &&
+               op->src[0]->ne[1] == tensor->ne[1] && op->src[0]->ne[2] == 1 && op->src[0]->ne[3] == 1;
     }
 
+    // ROPE frequency factors that are a weight (a leaf). Factors computed in the graph stay a regular input.
     static bool is_rope_freqs_weight(const ggml_tensor * tensor, const ggml_tensor * op) {
-        return op->op == GGML_OP_ROPE && tensor == op->src[2];
+        return op->op == GGML_OP_ROPE && tensor == op->src[2] && tensor->op == GGML_OP_NONE;
     }
 
     static bool is_recurrent_cache(const ggml_tensor * tensor) {
         return tensor != nullptr && (strncmp(tensor->name, "cache_r_l", strlen("cache_r_l")) == 0 ||
                                      strncmp(tensor->name, "cache_s_l", strlen("cache_s_l")) == 0 ||
-                                     strncmp(tensor->name, "cache_ple_r_l", strlen("cache_ple_r_l")) == 0);
+                                     strncmp(tensor->name, "cache_ple_r_l", strlen("cache_ple_r_l")) == 0 ||
+                                     strncmp(tensor->name, "cache_sp", strlen("cache_sp")) == 0);
     }
 
     static bool is_recurrent_cache_reset(const ggml_tensor * node) {
         const bool is_scale_or_fill = node->op == GGML_OP_SCALE || node->op == GGML_OP_FILL;
         return is_scale_or_fill && node->view_src != nullptr && is_recurrent_cache(node->view_src);
     }
+
+    // build_rs gathers the states to move into the ubatch cells from the cache: the index list is an offset-0
+    // VIEW of the s_copy leaf with all its rows, or none when the states are already in place
+    static bool is_rs_cache_gather(const ggml_tensor * node);
+
+    // build_rs reads the ubatch states from the cache after the move: a whole-row VIEW of the reshaped cache.
+    // The zeroed state and the move destination are views of the same shape, written by an in-place op.
+    static bool is_rs_cache_read(const ggml_cgraph * cgraph, const ggml_tensor * node);
 
     static bool is_gdn_snapshot_writeback(const ggml_tensor * node) {
         if (!(node != nullptr && node->op == GGML_OP_CPY && node->src[0] != nullptr &&
@@ -631,6 +707,18 @@ public:
     }
 
     bool is_direct_gdn_view(const ggml_tensor * node) const;
+
+    // A q8_0 or q4_0 KV cache, a view or reshape of it, or a SET_ROWS or CPY (K shift) into it. OpenVINO sees its bytes in the ggml block layout, i8 [.., row bytes]; SET_ROWS quantizes the new rows and the KV PERMUTE dequantizes the read ones.
+    static bool is_quantized_kvcache(const ggml_tensor * tensor) {
+        if (tensor == nullptr || (tensor->type != GGML_TYPE_Q8_0 && tensor->type != GGML_TYPE_Q4_0) ||
+            (tensor->op != GGML_OP_NONE && tensor->op != GGML_OP_VIEW && tensor->op != GGML_OP_RESHAPE &&
+             tensor->op != GGML_OP_SET_ROWS && tensor->op != GGML_OP_CPY)) {
+            return false;
+        }
+        const ggml_tensor * base = tensor->view_src != nullptr ? tensor->view_src : tensor;
+        return base->type == tensor->type &&
+               (strncmp(base->name, "cache_k_l", 9) == 0 || strncmp(base->name, "cache_v_l", 9) == 0);
+    }
 
     static bool is_kvcache(const ggml_tensor * tensor, const ggml_tensor * op) {
         if (tensor == nullptr || is_recurrent_cache(tensor)) {
@@ -744,6 +832,8 @@ public:
                op->src[0]->buffer->usage == GGML_BACKEND_BUFFER_USAGE_ANY;
     }
 
+    std::string get_position_input_ov_name(const ggml_tensor * tensor) const;
+
 private:
     void set_input_output();
     int compute_op_case(const ggml_tensor * node) const;
@@ -771,11 +861,18 @@ private:
     std::set<std::string> m_model_output_names;
     // The output set the compiled model was built from, for has_same_graph_io().
     std::set<std::string> m_built_output_names;
+    // The model was converted from a one-token graph of a model with one KV head, for can_run_tokens().
+    bool m_token_dim_ambiguous = false;
     bool m_kv_only_outputs = false;
     std::map<std::string, const ggml_tensor *> m_host_gather_rows;
     std::vector<NodeInfo> m_node_info_list;
     std::map<ggml_tensor *, int> m_node_dynamic_dims;
     std::set<const ggml_tensor *> m_kvcache_4d;
+    // The expert-plane VIEWs and inner ADDs of the expert sums that translate_moe_tiled replaces. They are not
+    // used, and are translated as pass-throughs: building them can fail, e.g. a VIEW of the last layer whose row
+    // count (the output rows) differs from the one its static shape was derived with.
+    std::set<const ggml_tensor *> m_moe_tiled_replaced;
+    bool m_has_moe_block = false;
 
     struct kv_tensor_entry {
         const void * data = nullptr;
