@@ -29,6 +29,10 @@
 	   (a native window embedding the page) sets these three instead */
 	--titlebar-area-x: env(titlebar-area-x, 0px);
 	--titlebar-area-y: env(titlebar-area-y, 0px);
+	/* the title bar's free space ends before the browser's own controls at its right end (Chrome's
+	   app menu); the full width where there are none */
+	--titlebar-area-width: env(titlebar-area-width, calc(100vw - var(--titlebar-area-x)));
+	--titlebar-area-end-inset: calc(100vw - var(--titlebar-area-x) - var(--titlebar-area-width));
 	/* where the phone's corner controls (menu toggle, context gauge, sidebar logo) sit */
 	--corner-control-top: calc(1rem + var(--safe-area-top));
 	/* where a phone page's title starts: a row below the corner controls */
