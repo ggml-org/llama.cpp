@@ -279,6 +279,9 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         // TODO: expand coverage to both GQA and MQA (see https://github.com/ggml-org/llama.cpp/pull/31401#pullrequestreview-5710165130)
         n_head = 4;
         n_layer = 10; // last 5 layers reuse KV, both SWA and full attention
+    } else if (arch == LLM_ARCH_BIENENELFE1) {
+        n_head = 4;
+        n_layer = 4; // sparse attention with an indexer and a reindexer layer, each followed by a SWA layer
     } else if (arch == LLM_ARCH_GEMMA3N) {
         n_embd = 64;
         n_head = 1;
@@ -692,6 +695,14 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
             }
             ms.add_kv(LLM_KV_ENGRAM_TOKEN_MAP,            token_map);
         }
+    }
+
+    if (arch == LLM_ARCH_BIENENELFE1) {
+        // layer 2 selects from the key pool of layer 0 and reads its KV cache
+        ms.add_kv(LLM_KV_ATTENTION_INDEXER_TYPES,                  std::vector<uint32_t>({1, 0, 0, 0}));
+        ms.add_kv(LLM_KV_ATTENTION_KV_SOURCE_MAP,                  std::vector<uint32_t>({0, 1, 0, 3}));
+        ms.add_kv(LLM_KV_ATTENTION_INDEXER_CANDIDATE_TOP_K_BLOCKS, uint32_t(4096));
+        ms.add_kv(LLM_KV_ATTENTION_INDEXER_CANDIDATE_BLOCK_SIZE,   uint32_t(4));
     }
 
     if (arch == LLM_ARCH_MISTRAL_LARGE4) {
@@ -1580,7 +1591,8 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                         model_and_ctx_cpu = get_model_and_ctx(gguf_ctx.get(), nullptr, seed, stdev, {}, LLAMA_SPLIT_MODE_LAYER, encode);
                         logits_cpu = get_logits(model_and_ctx_cpu.first.get(), model_and_ctx_cpu.second.get(), tokens, encode);
                     }
-                    if (dc.split_mode != LLAMA_SPLIT_MODE_TENSOR || llama_arch_supports_sm_tensor(arch)) {
+                    // the sparse attention of the bienenelfe1 fixture does not support the tensor split
+                    if (dc.split_mode != LLAMA_SPLIT_MODE_TENSOR || (llama_arch_supports_sm_tensor(arch) && arch != LLM_ARCH_BIENENELFE1)) {
                         test_executed = true;
                         model_and_ctx_dev = get_model_and_ctx(gguf_ctx.get(), nullptr, seed, stdev, dc.devs, dc.split_mode, encode, overrides, dc.moe_cache_size);
                         logits_dev = get_logits(model_and_ctx_dev.first.get(), model_and_ctx_dev.second.get(), tokens, encode);
