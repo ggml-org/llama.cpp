@@ -1806,7 +1806,26 @@ static __host__ bool ggml_cuda_mmq_kq_pipe_cc(const int cc) {
 // Whether the pipelined MoE kernel runs this type and J on this device.
 static __host__ bool ggml_cuda_mmq_kq_pipe_config(const ggml_type type, const int J, const int cc, const size_t smpbo) {
     return ggml_cuda_mmq_kq_pipe_type(type) && ggml_cuda_mmq_kq_pipe_cc(cc) && J % 8 == 0 && J <= 128 &&
+        ggml_cuda_mmq_get_type(type, J, false, cc, GGML_PREC_Q8) != GGML_TYPE_COUNT &&
         (size_t) ggml_cuda_mmq_kq_pipe_nbytes_shared(type, J) <= smpbo;
+}
+
+static __host__ bool ggml_cuda_mmq_moe_pipe_ok(
+        const ggml_type type, const int J, const bool has_fusion, const void * x, const void * gate,
+        const int64_t nrows_x, const int64_t ncols_x, const int64_t ncols_dst, const int64_t nchannels_x,
+        const int cc, const int nsm, const size_t smpbo) {
+    if (!ggml_cuda_mmq_kq_pipe_config(type, J, cc, smpbo) || nrows_x % GGML_CUDA_MMQ_KQ_PIPE_I != 0 ||
+            ncols_x % 256 != 0 || ncols_x/256 < 2 || ncols_dst < (int64_t) GGML_CUDA_MMQ_KQ_PIPE_J_MIN*nchannels_x) {
+        return false;
+    }
+    if (((uintptr_t) x | (uintptr_t) gate) % ggml_cuda_mmq_kq_pipe_copy_nbytes(type) != 0) {
+        return false;
+    }
+    const int64_t ntj    = (ncols_dst + J - 1)/J + nchannels_x;
+    const int64_t nti    = nrows_x / (has_fusion ? GGML_CUDA_MMQ_KQ_PIPE_I/2 : GGML_CUDA_MMQ_KQ_PIPE_I);
+    const int64_t ntiles = ntj*nti;
+    const int64_t nwaves = (ntiles + nsm - 1)/nsm;
+    return (has_fusion || 100*ntiles >= 90*nsm*nwaves) && ntiles < INT_MAX/2;
 }
 
 // The pipelined MoE kernel where the tiled kernel runs without a K split (fused gate/up, or >= 90% tile efficiency).
@@ -1817,24 +1836,16 @@ static bool ggml_cuda_mmq_moe_pipe_launch(const mmq_args & args, const int cc, c
         GGML_UNUSED_VARS(args, cc, nsm, smpbo, stream);
         return false;
     } else {
-        constexpr int CP_B   = ggml_cuda_mmq_kq_pipe_copy_nbytes(type);
         constexpr int I_dst  = has_fusion ? GGML_CUDA_MMQ_KQ_PIPE_I/2 : GGML_CUDA_MMQ_KQ_PIPE_I;
         constexpr int nbytes = ggml_cuda_mmq_kq_pipe_nbytes_shared(type, J);
-        if (!args.ids_dst || !args.tile_spec_expert_major || !ggml_cuda_mmq_kq_pipe_cc(cc) || (size_t) nbytes > smpbo ||
-                args.nchannels_y*args.nsamples_y != 1 || args.nrows_x % GGML_CUDA_MMQ_KQ_PIPE_I != 0 ||
-                args.ncols_x % 256 != 0 || args.ncols_x/256 < 2 ||
-                args.ncols_dst < (int64_t) GGML_CUDA_MMQ_KQ_PIPE_J_MIN*args.nchannels_x) {
-            return false;
-        }
-        if (((uintptr_t) args.x | (uintptr_t) args.fusion.gate) % CP_B != 0 || (uintptr_t) args.y % 16 != 0) {
+        if (!args.ids_dst || !args.tile_spec_expert_major || args.nchannels_y*args.nsamples_y != 1 ||
+                (uintptr_t) args.y % 16 != 0 ||
+                !ggml_cuda_mmq_moe_pipe_ok(type, J, has_fusion, args.x, args.fusion.gate, args.nrows_x, args.ncols_x,
+                    args.ncols_dst, args.nchannels_x, cc, nsm, smpbo)) {
             return false;
         }
         const int64_t nti    = args.nrows_x / I_dst;
         const int64_t ntiles = args.ntj*nti;
-        const int64_t nwaves = (ntiles + nsm - 1)/nsm;
-        if (!(has_fusion || 100*ntiles >= 90*nsm*nwaves) || ntiles >= INT_MAX/2) {
-            return false;
-        }
         CUDA_SET_SHARED_MEMORY_LIMIT((mul_mat_q_kq_pipe_moe<type, J, has_fusion>), nbytes);
         const int nblocks = std::min<int64_t>(ntiles, nsm);
         mul_mat_q_kq_pipe_moe<type, J, has_fusion><<<nblocks, dim3(WARP_SIZE, 8, 1), nbytes, stream>>>

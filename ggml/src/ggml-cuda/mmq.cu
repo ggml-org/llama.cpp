@@ -266,14 +266,16 @@ void ggml_cuda_mul_mat_q(
 
         // sm_12x MoE with few tokens per expert: the tokens per expert spread around their mean and the weight reads
         // dominate, so the pipelined kernel with wider tiles of max(mean + 16, 1.5 x mean) columns is faster.
-        moe_pipe = ids && !fallback && prec_src1 == GGML_PREC_Q8 && J_best > 0 && ncols_opt >= GGML_CUDA_MMQ_KQ_PIPE_J_MIN &&
-            ncols_opt < ggml_cuda_mmq_kq_pipe_ncols_max(src0->type) && ggml_cuda_mmq_kq_pipe_config(src0->type, J_best, cc, smpbo);
-        if (moe_pipe) {
+        if (ids && !fallback && prec_src1 == GGML_PREC_Q8 && J_best > 0 && ncols_opt >= GGML_CUDA_MMQ_KQ_PIPE_J_MIN &&
+                ncols_opt < ggml_cuda_mmq_kq_pipe_ncols_max(src0->type) &&
+                ggml_cuda_mmq_kq_pipe_config(src0->type, J_best, cc, smpbo)) {
             int J_pipe = GGML_PAD(std::min<int64_t>(128, std::max(ncols_opt + 16, 3*ncols_opt/2)), 8);
             while (J_pipe > 8 && !ggml_cuda_mmq_kq_pipe_config(src0->type, J_pipe, cc, smpbo)) {
                 J_pipe -= 8;
             }
-            if (ggml_cuda_mmq_kq_pipe_config(src0->type, J_pipe, cc, smpbo)) {
+            moe_pipe = ggml_cuda_mmq_moe_pipe_ok(src0->type, J_pipe, fusion_device.gate != nullptr, src0->data,
+                fusion_device.gate, ne01, ne00, ne12*ids->ne[0], ne02, cc, ggml_cuda_info().devices[id].nsm, smpbo);
+            if (moe_pipe) {
                 J_best = J_pipe;
             }
         }
