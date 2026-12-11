@@ -2444,8 +2444,8 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
     return GGML_STATUS_SUCCESS;
 }
 
-// the tensors already in the hash table keep their backend assignment (e.g. ggml_backend_sched_set_tensor_backend) and copies,
-// and the backend ids of the previous graph are kept
+// the tensors already in the hash table keep their backend assignment (e.g. ggml_backend_sched_set_tensor_backend) and the backend ids
+// of the previous graph are kept, but not their copies: they live in the context buffer freed below
 static void ggml_backend_sched_set_graph_size(ggml_backend_sched_t sched, size_t graph_size) {
     struct ggml_hash_set hash_set = ggml_hash_set_new(graph_size);
 
@@ -2467,7 +2467,6 @@ static void ggml_backend_sched_set_graph_size(ggml_backend_sched_t sched, size_t
         const size_t j = ggml_hash_insert(&hash_set, sched->hash_set.keys[i]);
         backend_ids[j]   = sched->hv_tensor_backend_ids[i];
         requires_copy[j] = sched->hv_tensor_requires_copy[i];
-        memcpy(&copies[j*n_copies], &sched->hv_tensor_copies[i*n_copies], n_copies*sizeof(struct ggml_tensor *));
     }
 
     ggml_hash_set_free(&sched->hash_set);
@@ -2493,9 +2492,9 @@ static void ggml_backend_sched_set_graph_size(ggml_backend_sched_t sched, size_t
     free(sched->context_buffer);
     sched->context_buffer_size = ggml_sched_max_splits*GGML_SCHED_MAX_SPLIT_INPUTS*2*sizeof(struct ggml_tensor) + ggml_graph_overhead_custom(graph_size, false);
     sched->context_buffer = (char *) malloc(sched->context_buffer_size);
+    GGML_ASSERT(sched->context_buffer != NULL);
 }
 
-// the scheduler must not hold an allocated graph
 static void ggml_backend_sched_fit_graph(ggml_backend_sched_t sched, const struct ggml_cgraph * graph) {
     const size_t n = graph->n_nodes + graph->n_leafs;
     if (sched->hash_set.size >= n) {
