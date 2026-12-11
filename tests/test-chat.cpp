@@ -6036,6 +6036,27 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             })
             .run();
 
+        // parallel_tool_calls=false: the tools section holds a single call, so a
+        // second call in the same section must not be parsed as another tool call.
+        // Partial because the grammar keeps a second call from being generated at
+        // all, so one can only ever show up mid-stream, never in a finished output.
+        tst.test("<|open|>response<|sep|><|close|>response<|sep|>"
+                 "<|open|>tools<|sep|>"
+                 "<|open|>call tool=\"special_function\" index=\"1\"<|sep|>"
+                 "<|open|>argument key=\"arg1\" type=\"number\"<|sep|>1<|close|>argument<|sep|>"
+                 "<|close|>call<|sep|>"
+                 "<|open|>call tool=\"special_function_with_opt\" index=\"2\"<|sep|>"
+                 "<|open|>argument key=\"arg1\" type=\"number\"<|sep|>1<|close|>argument<|sep|>"
+                 "<|open|>argument key=\"arg2\" type=\"number\"<|sep|>2<|close|>argument<|sep|>"
+                 "<|close|>call<|sep|><|close|>tools<|sep|><|close|>message<|sep|>")
+            .parallel_tool_calls(false)
+            .tools({ special_function_tool, special_function_tool_with_optional_param })
+            .expect_tool_calls({
+                { "special_function", R"({"arg1":1})", "" },
+            })
+            .is_partial(true)
+            .run();
+
         // String-typed argument keeps its literal text (no JSON coercion).
         tst.test("<|open|>response<|sep|><|close|>response<|sep|>"
                  "<|open|>tools<|sep|>"

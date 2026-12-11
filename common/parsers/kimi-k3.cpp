@@ -141,7 +141,9 @@ common_chat_params common_chat_params_init_kimi_k3(const common_chat_template & 
         // message closer is part of the trigger rule, or else the lazy grammar
         // rejects it once tool calls have started
         auto tools_section =
-            p.trigger_rule("kimi-k3-tool-call", p.literal(TOOLS_START) + p.one_or_more(tool_choices) +
+            p.trigger_rule("kimi-k3-tool-call", p.literal(TOOLS_START) +
+                                                    (inputs.parallel_tool_calls ? p.one_or_more(tool_choices) :
+                                                                                  tool_choices) +
                                                     p.literal(TOOLS_END) + p.optional(p.literal(MSG_END)) +
                                                     p.optional(p.literal(EOM_TOKEN)));
 
