@@ -11,9 +11,6 @@
 #include <string.h>
 
 #define MAX(a, b) ((a) > (b) ? (a) : (b))
-#define MAX_FREE_BLOCKS 256
-
-//#define GGML_ALLOCATOR_DEBUG
 
 //#define AT_PRINTF(...) GGML_LOG_DEBUG(__VA_ARGS__)
 #define AT_PRINTF(...)
@@ -101,293 +98,147 @@ struct buffer_address {
 
 static const struct buffer_address GGML_BUFFER_ADDRESS_INVALID = { -1, SIZE_MAX };
 
-static bool ggml_buffer_address_less(struct buffer_address a, struct buffer_address b) {
-    return a.chunk != b.chunk ? a.chunk < b.chunk : a.offset < b.offset;
-}
-
-struct free_block {
-    size_t offset;
+// an allocation and its lifetime, counted in allocator events
+struct tallocr_block {
     size_t size;
-};
-
-struct tallocr_chunk {
-    struct free_block free_blocks[MAX_FREE_BLOCKS];
-    int n_free_blocks;
-    size_t max_size;
+    int t_alloc;
+    int t_free;
+    struct buffer_address addr;
 };
 
 struct ggml_dyn_tallocr {
     size_t alignment;
     size_t max_chunk_size;
-    struct tallocr_chunk * chunks[GGML_VBUFFER_MAX_CHUNKS];
+    struct tallocr_block * blocks;
+    int n_blocks;
+    int capacity;
+    int time;
+    size_t chunk_sizes[GGML_VBUFFER_MAX_CHUNKS];
     int n_chunks;
-
-#ifdef GGML_ALLOCATOR_DEBUG
-    struct {
-        const struct ggml_tensor * tensor;
-        struct buffer_address addr;
-    } allocated_tensors[1024];
-#endif
 };
 
-static void ggml_dyn_tallocr_insert_block(struct tallocr_chunk * chunk, size_t offset, size_t size) {
-    GGML_ASSERT(chunk->n_free_blocks < MAX_FREE_BLOCKS && "out of free blocks");
-    // insert the new block in the correct position to keep the array sorted by address (to make merging blocks faster)
-    int insert_pos = 0;
-    while (insert_pos < chunk->n_free_blocks && chunk->free_blocks[insert_pos].offset < offset) {
-        insert_pos++;
+// returns the index of the block, its address is only known after ggml_dyn_tallocr_plan
+static int ggml_dyn_tallocr_alloc(struct ggml_dyn_tallocr * alloc, size_t size) {
+    if (alloc->n_blocks == alloc->capacity) {
+        alloc->capacity = MAX(64, 2*alloc->capacity);
+        alloc->blocks = realloc(alloc->blocks, alloc->capacity*sizeof(struct tallocr_block));
+        GGML_ASSERT(alloc->blocks != NULL);
     }
-    // shift all blocks from insert_pos onward to make room for the new block
-    for (int i = chunk->n_free_blocks; i > insert_pos; i--) {
-        chunk->free_blocks[i] = chunk->free_blocks[i-1];
-    }
-    // insert the new block
-    chunk->free_blocks[insert_pos].offset = offset;
-    chunk->free_blocks[insert_pos].size = size;
-    chunk->n_free_blocks++;
+    alloc->blocks[alloc->n_blocks] = (struct tallocr_block) {
+        /*.size    = */ aligned_offset(NULL, size, alloc->alignment),
+        /*.t_alloc = */ alloc->time++,
+        /*.t_free  = */ INT_MAX,
+        /*.addr    = */ GGML_BUFFER_ADDRESS_INVALID,
+    };
+    return alloc->n_blocks++;
 }
 
-static void ggml_dyn_tallocr_remove_block(struct tallocr_chunk * chunk, int idx) {
-    // shift all elements after idx by 1 to the left, overwriting the element at idx
-    for (int i = idx; i < chunk->n_free_blocks - 1; i++) {
-        chunk->free_blocks[i] = chunk->free_blocks[i+1];
-    }
-    chunk->n_free_blocks--;
+static void ggml_dyn_tallocr_free_block(struct ggml_dyn_tallocr * alloc, int block) {
+    alloc->blocks[block].t_free = alloc->time++;
 }
 
-static int ggml_dyn_tallocr_new_chunk(struct ggml_dyn_tallocr * alloc, size_t min_size) {
-    if (alloc->n_chunks >= GGML_VBUFFER_MAX_CHUNKS) {
-        return -1;
+static int ggml_dyn_tallocr_block_cmp(const void * a, const void * b) {
+    const struct tallocr_block * x = *(const struct tallocr_block * const *) a;
+    const struct tallocr_block * y = *(const struct tallocr_block * const *) b;
+    if (x->size != y->size) {
+        return x->size > y->size ? -1 : 1;
     }
-    struct tallocr_chunk * chunk = calloc(1, sizeof(struct tallocr_chunk));
-    chunk->n_free_blocks = 1;
-    chunk->free_blocks[0].offset = 0;
-    // available space in a chunk is limited to max_chunk_size, but can be higher if:
-    // 1. a single tensor exceeds the maximum, and cannot fit any other way
-    // 2. we are running out of chunks
-    // backends will either manage to allocate the larger size, or report an error.
-    chunk->free_blocks[0].size = MAX(min_size, alloc->max_chunk_size);
-    if (alloc->n_chunks == GGML_VBUFFER_MAX_CHUNKS - 1) {
-        chunk->free_blocks[0].size = SIZE_MAX/2;
-    }
-    alloc->chunks[alloc->n_chunks] = chunk;
-    alloc->n_chunks++;
-    return alloc->n_chunks - 1;
+    return x->t_alloc - y->t_alloc;
 }
 
-#ifdef GGML_ALLOCATOR_DEBUG
-static void add_allocated_tensor(struct ggml_dyn_tallocr * alloc, struct buffer_address addr, const struct ggml_tensor * tensor) {
-    for (int i = 0; i < 1024; i++) {
-        if (alloc->allocated_tensors[i].tensor == NULL) {
-            alloc->allocated_tensors[i].tensor = tensor;
-            alloc->allocated_tensors[i].addr = addr;
-            return;
-        }
+// assigns the addresses: largest blocks first, each at the lowest offset that is free during its whole lifetime
+static void ggml_dyn_tallocr_plan(struct ggml_dyn_tallocr * alloc) {
+    const int n = alloc->n_blocks;
+    alloc->n_chunks = 0;
+    if (n == 0) {
+        return;
     }
-    GGML_ABORT("out of allocated_tensors");
-}
-static void remove_allocated_tensor(struct ggml_dyn_tallocr * alloc, struct buffer_address addr, const struct ggml_tensor * tensor) {
-    for (int i = 0; i < 1024; i++) {
-        if (alloc->allocated_tensors[i].addr.chunk == addr.chunk && alloc->allocated_tensors[i].addr.offset == addr.offset) {
-            alloc->allocated_tensors[i].tensor = NULL;
-            return;
-        }
+
+    struct tallocr_block ** order  = malloc(n*sizeof(struct tallocr_block *));
+    struct tallocr_block ** placed = malloc(n*sizeof(struct tallocr_block *)); // sorted by chunk, then offset
+    GGML_ASSERT(order != NULL && placed != NULL);
+    for (int i = 0; i < n; i++) {
+        order[i] = &alloc->blocks[i];
     }
-    GGML_ABORT("tried to free tensor %s not found\n", tensor->name);
-}
-#endif
+    qsort(order, n, sizeof(order[0]), ggml_dyn_tallocr_block_cmp);
 
-static struct buffer_address ggml_dyn_tallocr_alloc(struct ggml_dyn_tallocr * alloc, size_t size, const struct ggml_tensor * tensor) {
-    size = aligned_offset(NULL, size, alloc->alignment);
-
-    AT_PRINTF("%s: allocating %s (%zu bytes) - ", __func__, tensor->name, size);
-
-    int best_fit_chunk = -1;
-    int best_fit_block = -1;
-    size_t max_avail = 0;
-
-    // find the best fitting free block besides the last block, within any chunk
-    for (int c = 0; c < alloc->n_chunks; ++c) {
-        struct tallocr_chunk * chunk = alloc->chunks[c];
-        size_t best_fit_size = SIZE_MAX;
-        for (int i = 0; i < chunk->n_free_blocks - 1; i++) {
-            struct free_block * block = &chunk->free_blocks[i];
-            max_avail = MAX(max_avail, block->size);
-            if (block->size >= size && block->size <= best_fit_size) {
-                best_fit_chunk = c;
-                best_fit_block = i;
-                best_fit_size = block->size;
+    size_t chunk_limits[GGML_VBUFFER_MAX_CHUNKS];
+    for (int i = 0; i < n; i++) {
+        struct tallocr_block * b = order[i];
+        int begin = 0;
+        for (int c = 0; c < GGML_VBUFFER_MAX_CHUNKS; c++) {
+            if (c == alloc->n_chunks) {
+                // available space in a chunk is limited to max_chunk_size, but can be higher if:
+                // 1. a single tensor exceeds the maximum, and cannot fit any other way
+                // 2. we are running out of chunks
+                // backends will either manage to allocate the larger size, or report an error.
+                chunk_limits[c] = c == GGML_VBUFFER_MAX_CHUNKS - 1 ? SIZE_MAX/2 : MAX(b->size, alloc->max_chunk_size);
+                alloc->chunk_sizes[c] = 0;
+                alloc->n_chunks++;
             }
-        }
-    }
 
-    if (best_fit_block == -1) {
-        // no suitable block found, try the last block (this may grow a chunks size)
-        int64_t best_reuse = INT64_MIN;
-        for (int c = 0; c < alloc->n_chunks; ++c) {
-            struct tallocr_chunk * chunk = alloc->chunks[c];
-            if (chunk->n_free_blocks > 0) {
-                struct free_block * block = &chunk->free_blocks[chunk->n_free_blocks - 1];
-                max_avail = MAX(max_avail, block->size);
-                int64_t reuse_factor = chunk->max_size - block->offset - size;
-                // reuse_factor < 0 : amount of extra memory that needs to be allocated
-                // reuse_factor = 0 : allocated free space exactly matches tensor size
-                // reuse_factor > 0 : superfluous memory that will remain unused
-                bool better_reuse = best_reuse < 0 && reuse_factor > best_reuse;
-                bool better_fit = reuse_factor >= 0 && reuse_factor < best_reuse;
-                if (block->size >= size && (better_reuse || better_fit)) {
-                    best_fit_chunk = c;
-                    best_fit_block = chunk->n_free_blocks - 1;
-                    best_reuse = reuse_factor;
+            int end = begin;
+            while (end < i && placed[end]->addr.chunk == c) {
+                end++;
+            }
+
+            size_t offset = 0;
+            for (int k = begin; k < end; k++) {
+                const struct tallocr_block * p = placed[k];
+                if (p->t_alloc < b->t_free && b->t_alloc < p->t_free) {
+                    if (offset + b->size <= p->addr.offset) {
+                        break;
+                    }
+                    offset = MAX(offset, p->addr.offset + p->size);
                 }
             }
-        }
-    }
 
-    if (best_fit_block == -1) {
-        // none of the existing chunks have enough space left
-        best_fit_chunk = ggml_dyn_tallocr_new_chunk(alloc, size);
-        best_fit_block = 0;
-    }
-    if (best_fit_chunk == -1) {
-        // since the last chunk always has virtually endless memory, this should never happen
-        GGML_LOG_ERROR("%s: not enough space in the buffer to allocate %zu bytes, largest block available %zu bytes\n",
-            __func__, size, max_avail);
-        GGML_ABORT("graph allocation: failed to reserve memory");
-    }
-
-    struct tallocr_chunk * chunk = alloc->chunks[best_fit_chunk];
-    struct free_block    * block = &chunk->free_blocks[best_fit_block];
-    struct buffer_address  addr  = {.chunk = best_fit_chunk, .offset = block->offset };
-    block->offset += size;
-    block->size -= size;
-    if (block->size == 0) {
-        // remove block if empty
-        ggml_dyn_tallocr_remove_block(chunk, best_fit_block);
-    }
-
-    AT_PRINTF("block %d, offset %zu, chunk %d\n", best_fit_block, addr.offset, addr.chunk);
-
-#ifdef GGML_ALLOCATOR_DEBUG
-    add_allocated_tensor(alloc, addr, tensor);
-    size_t cur_max = addr.offset + size;
-    if (cur_max > chunk->max_size) {
-        // sort allocated_tensors by chunk/offset
-        for (int i = 0; i < 1024; i++) {
-            for (int j = i + 1; j < 1024; j++) {
-                if (ggml_buffer_address_less(alloc->allocated_tensors[j].addr, alloc->allocated_tensors[i].addr)) {
-                    const struct ggml_tensor * tmp_tensor = alloc->allocated_tensors[i].tensor;
-                    struct buffer_address tmp_addr = alloc->allocated_tensors[i].addr;
-                    alloc->allocated_tensors[i].tensor = alloc->allocated_tensors[j].tensor;
-                    alloc->allocated_tensors[i].addr = alloc->allocated_tensors[j].addr;
-                    alloc->allocated_tensors[j].tensor = tmp_tensor;
-                    alloc->allocated_tensors[j].addr = tmp_addr;
+            if (offset + b->size <= chunk_limits[c]) {
+                int pos = begin;
+                while (pos < end && placed[pos]->addr.offset <= offset) {
+                    pos++;
                 }
+                memmove(&placed[pos + 1], &placed[pos], (i - pos)*sizeof(placed[0]));
+                placed[pos] = b;
+                b->addr = (struct buffer_address) { c, offset };
+                alloc->chunk_sizes[c] = MAX(alloc->chunk_sizes[c], offset + b->size);
+                break;
             }
+            begin = end;
         }
-        GGML_LOG_DEBUG("max_size[%d] = %.2f MB: tensors: ", addr.chunk, cur_max / 1024.0 / 1024.0);
-        for (int i = 0; i < 1024; i++) {
-            if (alloc->allocated_tensors[i].tensor) {
-                GGML_LOG_DEBUG("%s [%d: %zx-%zx] (%.2f MB) ", alloc->allocated_tensors[i].tensor->name,
-                    alloc->allocated_tensors[i].addr.chunk,
-                    alloc->allocated_tensors[i].addr.offset,
-                    alloc->allocated_tensors[i].addr.offset + ggml_nbytes(alloc->allocated_tensors[i].tensor),
-                    ggml_nbytes(alloc->allocated_tensors[i].tensor) / 1024.0 / 1024.0);
-            }
-        }
-        GGML_LOG_DEBUG("\n");
     }
-#endif
 
-    chunk->max_size = MAX(chunk->max_size, addr.offset + size);
-
-    return addr;
-
-    GGML_UNUSED(tensor);
+    free(order);
+    free(placed);
 }
 
-// this is a very naive implementation, but for our case the number of free blocks should be very small
-static void ggml_dyn_tallocr_free_bytes(struct ggml_dyn_tallocr * alloc, struct buffer_address addr, size_t size) {
-    size = aligned_offset(NULL, size, alloc->alignment);
-
-    struct tallocr_chunk * chunk = alloc->chunks[addr.chunk];
-
-    // see if we can merge with an existing block
-    for (int i = 0; i < chunk->n_free_blocks; i++) {
-        struct free_block * block = &chunk->free_blocks[i];
-        // check if ptr is at the end of the block
-        if (block->offset + block->size == addr.offset) {
-            block->size += size;
-            // check if we can merge with the next block
-            if (i < chunk->n_free_blocks - 1) {
-                struct free_block * next = &chunk->free_blocks[i+1];
-                if (block->offset + block->size == next->offset) {
-                    block->size += next->size;
-                    ggml_dyn_tallocr_remove_block(chunk, i+1);
-                }
-            }
-            return;
-        }
-        // check if ptr is at the beginning of the block
-        if (addr.offset + size == block->offset) {
-            block->offset = addr.offset;
-            block->size += size;
-            // check if we can merge with the previous block
-            if (i > 0) {
-                struct free_block * prev = &chunk->free_blocks[i-1];
-                if (prev->offset + prev->size == block->offset) {
-                    prev->size += block->size;
-                    ggml_dyn_tallocr_remove_block(chunk, i);
-                }
-            }
-            return;
-        }
-    }
-    // otherwise, add a new block
-    ggml_dyn_tallocr_insert_block(chunk, addr.offset, size);
+static struct buffer_address ggml_dyn_tallocr_addr(const struct ggml_dyn_tallocr * alloc, int block) {
+    return alloc->blocks[block].addr;
 }
 
 static void ggml_dyn_tallocr_reset(struct ggml_dyn_tallocr * alloc) {
-    for (int i = 0; i < GGML_VBUFFER_MAX_CHUNKS; i++) {
-        free(alloc->chunks[i]);
-        alloc->chunks[i] = NULL;
-    }
+    alloc->n_blocks = 0;
+    alloc->time = 0;
     alloc->n_chunks = 0;
-
-#ifdef GGML_ALLOCATOR_DEBUG
-    for (int i = 0; i < 1024; i++) {
-        alloc->allocated_tensors[i].tensor = NULL;
-    }
-#endif
 }
 
 static struct ggml_dyn_tallocr * ggml_dyn_tallocr_new(size_t alignment, size_t max_buffer_size) {
-    struct ggml_dyn_tallocr * alloc = (struct ggml_dyn_tallocr *)malloc(sizeof(struct ggml_dyn_tallocr));
+    struct ggml_dyn_tallocr * alloc = (struct ggml_dyn_tallocr *)calloc(1, sizeof(struct ggml_dyn_tallocr));
+    GGML_ASSERT(alloc != NULL);
 
-    *alloc = (struct ggml_dyn_tallocr) {
-        /*.alignment      = */ alignment,
-        /*.max_chunk_size = */ MIN(max_buffer_size, SIZE_MAX/2), // clamp to avoid overflows
-        /*.chunks         = */ {NULL},
-        /*.n_chunks       = */ 0,
-#ifdef GGML_ALLOCATOR_DEBUG
-        /*.allocated_tensors = */ {{0}},
-#endif
-    };
-
-    ggml_dyn_tallocr_reset(alloc);
+    alloc->alignment      = alignment;
+    alloc->max_chunk_size = MIN(max_buffer_size, SIZE_MAX/2); // clamp to avoid overflows
 
     return alloc;
 }
 
 static void ggml_dyn_tallocr_free(struct ggml_dyn_tallocr * alloc) {
-    for (int i = 0; i < alloc->n_chunks; ++i) {
-        free(alloc->chunks[i]);
-    }
+    free(alloc->blocks);
     free(alloc);
 }
 
 static size_t ggml_dyn_tallocr_max_size(struct ggml_dyn_tallocr * alloc, int chunk) {
-    return chunk < alloc->n_chunks ? alloc->chunks[chunk]->max_size : 0;
+    return chunk < alloc->n_chunks ? alloc->chunk_sizes[chunk] : 0;
 }
 
 
@@ -426,7 +277,7 @@ static struct vbuffer * ggml_vbuffer_alloc(ggml_backend_buffer_type_t buft, cons
     }
 
     for (int n = 0; n < talloc->n_chunks; n++) {
-        size_t chunk_size = talloc->chunks[n]->max_size;
+        size_t chunk_size = talloc->chunk_sizes[n];
         buf->chunks[n] = ggml_backend_buft_alloc_buffer(buft, chunk_size);
         if (buf->chunks[n] == NULL) {
             ggml_vbuffer_free(buf);
@@ -458,7 +309,7 @@ struct hash_node {
     int n_children;
     int n_views;
     int buffer_id;
-    struct buffer_address addr;
+    int block; // index of the allocation in the allocator of the buffer
     bool allocated;
 };
 
@@ -594,37 +445,12 @@ static bool ggml_gallocr_is_allocated(ggml_gallocr_t galloc, struct ggml_tensor 
         || ggml_gallocr_is_own(galloc, t); // tensor will be allocated by galloc
 }
 
-// free the extra space at the end if the new tensor is smaller
-static void ggml_gallocr_free_extra_space(ggml_gallocr_t galloc, struct ggml_tensor * node, struct ggml_tensor * parent) {
-    struct hash_node * hn = ggml_gallocr_hash_get(galloc, node);
-    struct hash_node * p_hn = ggml_gallocr_hash_get(galloc, parent);
-
-    size_t parent_size = ggml_backend_buft_get_alloc_size(galloc->bufts[p_hn->buffer_id], parent);
-    size_t node_size = ggml_backend_buft_get_alloc_size(galloc->bufts[hn->buffer_id], node);
-
-    GGML_ASSERT(parent_size >= node_size);
-
-    // note: we want after the freeing the chunks to continue to be aligned
-    struct ggml_dyn_tallocr * p_alloc = galloc->buf_tallocs[p_hn->buffer_id];
-    parent_size = aligned_offset(NULL, parent_size, p_alloc->alignment);
-    node_size = aligned_offset(NULL, node_size, p_alloc->alignment);
-
-    if (parent_size > node_size) {
-        struct buffer_address p_addr = p_hn->addr;
-        p_addr.offset += node_size;
-        size_t extra_size = parent_size - node_size;
-        AT_PRINTF("freeing extra %zu bytes from parent %s for %s\n", extra_size, parent->name, node->name);
-        ggml_dyn_tallocr_free_bytes(p_alloc, p_addr, extra_size);
-    }
-}
-
 static void ggml_gallocr_allocate_node(ggml_gallocr_t galloc, struct ggml_tensor * node, int buffer_id) {
     GGML_ASSERT(buffer_id >= 0);
     struct hash_node * hn = ggml_gallocr_hash_get(galloc, node);
 
     if (!ggml_gallocr_is_allocated(galloc, node) && !ggml_impl_is_view(node)) {
         hn->allocated = true;
-        assert(hn->addr.offset == 0);
 
         // try to reuse a parent's buffer (inplace)
         if (ggml_op_can_inplace(node->op)) {
@@ -659,17 +485,15 @@ static void ggml_gallocr_allocate_node(ggml_gallocr_t galloc, struct ggml_tensor
                         if (view_src_hn->n_views == 1 && view_src_hn->n_children == 0 && parent->view_offs == 0) {
                             AT_PRINTF("reusing view parent %s (%s) for %s\n", parent->name, view_src->name, node->name);
                             hn->buffer_id = view_src_hn->buffer_id;
-                            hn->addr = view_src_hn->addr;
+                            hn->block = view_src_hn->block;
                             view_src_hn->allocated = false; // avoid freeing the parent
-                            ggml_gallocr_free_extra_space(galloc, node, view_src);
                             return;
                         }
                     } else {
                         AT_PRINTF("reusing parent %s for %s\n", parent->name, node->name);
                         hn->buffer_id = p_hn->buffer_id;
-                        hn->addr = p_hn->addr;
+                        hn->block = p_hn->block;
                         p_hn->allocated = false; // avoid freeing the parent
-                        ggml_gallocr_free_extra_space(galloc, node, parent);
                         return;
                     }
                 }
@@ -680,7 +504,7 @@ static void ggml_gallocr_allocate_node(ggml_gallocr_t galloc, struct ggml_tensor
         ggml_backend_buffer_type_t buft = galloc->bufts[buffer_id];
         size_t size = ggml_backend_buft_get_alloc_size(buft, node);
         hn->buffer_id = buffer_id;
-        hn->addr = ggml_dyn_tallocr_alloc(alloc, size, node);
+        hn->block = ggml_dyn_tallocr_alloc(alloc, size);
     }
 }
 
@@ -692,18 +516,10 @@ static void ggml_gallocr_free_node(ggml_gallocr_t galloc, struct ggml_tensor * n
     }
 
     struct hash_node * hn = ggml_gallocr_hash_get(galloc, node);
-    int buffer_id = hn->buffer_id;
-    struct ggml_dyn_tallocr * alloc = galloc->buf_tallocs[buffer_id];
-    ggml_backend_buffer_type_t buft = galloc->bufts[buffer_id];
-    size_t size = ggml_backend_buft_get_alloc_size(buft, node);
 
-    AT_PRINTF("%s: freeing %s at {chunk=%d, offset=%zu} (%zu bytes) - n_free_blocks = %d\n",
-        __func__, node->name, hn->addr.chunk, hn->addr.offset, size, alloc->chunks[hn->addr.chunk]->n_free_blocks);
-#ifdef GGML_ALLOCATOR_DEBUG
-    remove_allocated_tensor(alloc, hn->addr, node);
-#endif
+    AT_PRINTF("%s: freeing %s\n", __func__, node->name);
 
-    ggml_dyn_tallocr_free_bytes(alloc, hn->addr, size);
+    ggml_dyn_tallocr_free_block(galloc->buf_tallocs[hn->buffer_id], hn->block);
     hn->allocated = false;
 }
 
@@ -843,6 +659,19 @@ static bool ggml_gallocr_reserve_n_impl(
     // allocate in hash table
     ggml_gallocr_alloc_graph_impl(galloc, graph, node_buffer_ids, leaf_buffer_ids);
 
+    for (int i = 0; i < galloc->n_buffers; i++) {
+        bool planned = false;
+        for (int j = 0; j < i; j++) {
+            if (galloc->buf_tallocs[j] == galloc->buf_tallocs[i]) {
+                planned = true;
+                break;
+            }
+        }
+        if (!planned) {
+            ggml_dyn_tallocr_plan(galloc->buf_tallocs[i]);
+        }
+    }
+
     // set the node_allocs from the hash table
     if (galloc->n_nodes < graph->n_nodes) {
         free(galloc->node_allocs);
@@ -860,7 +689,7 @@ static bool ggml_gallocr_reserve_n_impl(
         } else {
             struct hash_node * hn = ggml_gallocr_hash_get(galloc, node);
             node_alloc->dst.buffer_id = hn->buffer_id;
-            node_alloc->dst.addr = hn->addr;
+            node_alloc->dst.addr = ggml_dyn_tallocr_addr(galloc->buf_tallocs[hn->buffer_id], hn->block);
             node_alloc->dst.size_max  = ggml_backend_buft_get_alloc_size(galloc->bufts[hn->buffer_id], node);
         }
         for (int j = 0; j < GGML_MAX_SRC; j++) {
@@ -872,7 +701,7 @@ static bool ggml_gallocr_reserve_n_impl(
             } else {
                 struct hash_node * hn = ggml_gallocr_hash_get(galloc, src);
                 node_alloc->src[j].buffer_id = hn->buffer_id;
-                node_alloc->src[j].addr = hn->addr;
+                node_alloc->src[j].addr = ggml_dyn_tallocr_addr(galloc->buf_tallocs[hn->buffer_id], hn->block);
                 node_alloc->src[j].size_max = ggml_backend_buft_get_alloc_size(galloc->bufts[hn->buffer_id], src);
             }
         }
@@ -892,7 +721,7 @@ static bool ggml_gallocr_reserve_n_impl(
             galloc->leaf_allocs[i].leaf.size_max = 0;
         } else {
             galloc->leaf_allocs[i].leaf.buffer_id = hn->buffer_id;
-            galloc->leaf_allocs[i].leaf.addr = hn->addr;
+            galloc->leaf_allocs[i].leaf.addr = ggml_dyn_tallocr_addr(galloc->buf_tallocs[hn->buffer_id], hn->block);
             galloc->leaf_allocs[i].leaf.size_max = ggml_backend_buft_get_alloc_size(galloc->bufts[hn->buffer_id], leaf);
         }
     }
@@ -950,7 +779,7 @@ void ggml_gallocr_reserve_n_size(
     for (int i = 0; i < galloc->n_buffers; i++) {
         sizes[i] = 0;
         for (int c = 0; c < galloc->buf_tallocs[i]->n_chunks; c++) {
-            sizes[i] += galloc->buf_tallocs[i]->chunks[c]->max_size;
+            sizes[i] += ggml_dyn_tallocr_max_size(galloc->buf_tallocs[i], c);
         }
     }
 }
