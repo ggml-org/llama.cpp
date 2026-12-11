@@ -252,10 +252,7 @@ struct common_chat_tool_choice {
 
     bool allows(const std::string & name) const;
 
-    // Instruction telling the model what this tool choice asks of it, empty when there is nothing to say.
     std::string prompt_hint() const;
-
-    // Insert the prompt hint into the last user message.
     void apply_prompt_hint(common_json & messages) const;
 
     bool is_auto() const { return mode == COMMON_CHAT_TOOL_CHOICE_AUTO; }
