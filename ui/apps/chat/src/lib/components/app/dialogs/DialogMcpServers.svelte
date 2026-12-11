@@ -19,7 +19,7 @@
 <Dialog.Root onOpenChange={handleOpenChange} {open}>
 	<!-- as wide as the settings with their menu, two server cards to a row -->
 	<Dialog.Content
-		class="md:h-[calc(100vh-4rem)]! md:max-h-240! md:w-[calc(100vw-4rem)]! md:max-w-236!"
+		class="md:h-[calc(100vh-4rem)]! md:max-h-240! md:w-[calc(100vw-4rem)]! md:max-w-176!"
 		onOpenAutoFocus={(event) => deviceStore.isMobile && event.preventDefault()}
 		variant="panel"
 	>
