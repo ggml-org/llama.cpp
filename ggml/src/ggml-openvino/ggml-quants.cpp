@@ -759,8 +759,10 @@ void extract_iq3_s_data(const ggml_tensor * tensor, ov::Tensor & weights_arr, ov
             scales[i * (QK_K / 32) + ib32] = ov::float16(d * static_cast<float>(1 + 2 * s));
             const uint8_t qh = b.qh[ib32];
             for (int l = 0; l < 4; ++l) {
-                const auto * grid1 = reinterpret_cast<const uint8_t *>(iq3s_grid + (qs[2 * l + 0] | ((qh << (8 - 2 * l)) & 256)));
-                const auto * grid2 = reinterpret_cast<const uint8_t *>(iq3s_grid + (qs[2 * l + 1] | ((qh << (7 - 2 * l)) & 256)));
+                const auto * grid1 =
+                    reinterpret_cast<const uint8_t *>(iq3s_grid + (qs[2 * l + 0] | ((qh << (8 - 2 * l)) & 256)));
+                const auto * grid2 =
+                    reinterpret_cast<const uint8_t *>(iq3s_grid + (qs[2 * l + 1] | ((qh << (7 - 2 * l)) & 256)));
                 for (int j = 0; j < 4; ++j) {
                     w[j + 0] = static_cast<int8_t>((signs[l] & kmask_iq2xs[j + 0]) ? -grid1[j] : grid1[j]);
                     w[j + 4] = static_cast<int8_t>((signs[l] & kmask_iq2xs[j + 4]) ? -grid2[j] : grid2[j]);
@@ -1077,8 +1079,8 @@ ov::Output<ov::Node> make_mxfp4_weights(ov::Tensor & weight, ov::Tensor & scales
     weights_node->get_rt_info()["__gguf_tensor_holder"] = weight;
     auto weights_f32 = std::make_shared<ov::op::v0::Convert>(weights_node, ov::element::f32);
 
-    auto scales_node = std::make_shared<ov::op::v0::Constant>(scales.get_element_type(), scale_shape,
-                                                             scales.data(), nullptr);
+    auto scales_node =
+        std::make_shared<ov::op::v0::Constant>(scales.get_element_type(), scale_shape, scales.data(), nullptr);
     scales_node->get_rt_info()["__gguf_tensor_holder"] = scales;
     ov::Output<ov::Node> scales_f32 = scales_node;
     if (scales.get_element_type() != ov::element::f32) {
@@ -1770,8 +1772,8 @@ OvWeight process_weight_tensor(const ggml_tensor * tensor, const void * data, vo
     scale_shape.back() /= q2_0_is_group_128(tensor, data) ? 128 : layout.weights_per_block;
 
     const ov::element::Type scale_type = tensor->type == GGML_TYPE_MXFP4 ?
-                                            (tensor->ne[2] > 1 ? ov::element::f32 : ov::element::f8e8m0) :
-                                            ov::element::f16;
+                                             (tensor->ne[2] > 1 ? ov::element::f32 : ov::element::f8e8m0) :
+                                             ov::element::f16;
     ov::element::Type zp_type = layout.is_u4 ? ov::element::u4 : ov::element::u8;
     if (zp_is_f16) {
         zp_type = ov::element::f16;

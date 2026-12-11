@@ -936,7 +936,7 @@ Notes:
 
 Use when: you run a `Q8_0` file, a `Q4_K_M` file with `Q8_0` tensors (for example Qwen3.5), a `Q4_K_M` embedding model, or a small `Q4_K_M` model on the NPU.
 
-On the NPU, `Q8_0` weights stay 8-bit (`Q8_0_C`) and the other quantized weights become 4-bit (`Q4_0_128`). `GGML_OPENVINO_NPU_REQUANT_POLICY` changes this. Values: [Advanced tuning](../../../../docs/backend/OPENVINO.md#advanced-tuning).
+On the NPU, `Q2_0` weights stay 2-bit, `Q8_0` weights stay 8-bit (`Q8_0_C`), and the other quantized weights become 4-bit (`Q4_0_128`, or `Q4_0_C` when the row width is not a multiple of 128). `GGML_OPENVINO_NPU_REQUANT_POLICY` changes this. Values: [Advanced tuning](../../../../docs/backend/OPENVINO.md#advanced-tuning).
 
 ```bash
 export GGML_OPENVINO_DEVICE=NPU
@@ -1096,7 +1096,7 @@ Use when: you send an image with the prompt to a vision model. Image input is ex
 Gemma 4 E2B image input on the GPU (or the CPU):
 
 ```bash
-# The chat template of the model needs --jinja. The model writes its reasoning before the answer.
+# The model writes its reasoning before the answer.
 export GGML_OPENVINO_DEVICE=GPU
 ./build/ReleaseOV/bin/llama-mtmd-cli -m ~/models/google_gemma-4-E2B-it-Q4_K_M.gguf \
     --mmproj ~/models/mmproj-google_gemma-4-E2B-it-f16.gguf --jinja -c 4096 \
@@ -1152,6 +1152,8 @@ printf 'What is the capital of France?\tThe giant panda is a bear species endemi
 ```bash
 # llama-server: the /v1/rerank endpoint, one slot
 ./build/ReleaseOV/bin/llama-server -m ~/models/bge-reranker-v2-m3-Q8_0.gguf --rerank -c 512 -np 1 --port 8080 &
+# Wait until the model is loaded
+until curl -sf http://localhost:8080/health > /dev/null; do sleep 1; done
 curl -s http://localhost:8080/v1/rerank -H 'Content-Type: application/json' -d '{"query": "What is the capital of France?", "documents": ["The giant panda is a bear species endemic to China.", "Paris is the capital and most populous city of France."]}'
 ```
 

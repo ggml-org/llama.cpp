@@ -13,8 +13,8 @@
 #include <openvino/op/bitwise_right_shift.hpp>
 #include <openvino/op/bucketize.hpp>
 #include <openvino/op/clamp.hpp>
-#include <openvino/op/constant.hpp>
 #include <openvino/op/concat.hpp>
+#include <openvino/op/constant.hpp>
 #include <openvino/op/convert.hpp>
 #include <openvino/op/cos.hpp>
 #include <openvino/op/divide.hpp>

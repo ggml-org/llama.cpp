@@ -66,7 +66,7 @@ infer() -> replay writeback (query_state) -> ggml tensors
 - `core.compile_model()` compiles the model. With a cache directory, the backend exports the blob and its manifest.
 - The backend binds the ggml buffers as input and output tensors. On the GPU (stateless), the KV and recurrent cache buffers (`cache_*`) and the MTP feature buffers are USM device allocations, which the plugin uses in place. Weight and compute buffers stay in host memory; the GPU plugin keeps its own device copy of the weights. Small host inputs (up to 4 MiB) go through USM host staging tensors.
 - After `infer()`, the backend copies the replay cache states back to the ggml banks. See [Replay graph contract](QWEN-MTP.md#replay-graph-contract).
-- The static path follows the same stages. It compiles a prefill model with a fixed chunk (`GGML_OPENVINO_PREFILL_CHUNK_SIZE`) and one or more decode models. A cacheless graph (BERT-style embedding and reranking models) has no decode model; its chunk is its token count. See [KV cache binding](#kv-cache-binding), [Cacheless graphs on the NPU](#cacheless-graphs-on-the-npu) and [KV-only prefill](#kv-only-prefill).
+- The static path follows the same stages, except the shared compiled-model cache: each backend context keeps its own static models. It compiles a prefill model with a fixed chunk (`GGML_OPENVINO_PREFILL_CHUNK_SIZE`) and one or more decode models. A cacheless graph (BERT-style embedding and reranking models) has no decode model; its chunk is its token count. See [KV cache binding](#kv-cache-binding), [Cacheless graphs on the NPU](#cacheless-graphs-on-the-npu) and [KV-only prefill](#kv-only-prefill).
 
 ## Where to change what
 
@@ -126,6 +126,7 @@ Backend files, relative to `ggml/src/ggml-openvino/`:
 | `openvino/op_table.cpp` | `get_supported_ops()`: GGML op name to translator |
 | `openvino/translate_session.cpp` | `translate_graph()`: model construction, sampling aliases, replay `Assign` sinks; `apply_transformations()` |
 | `openvino/recurrent_replay_fusion.cpp` | `RecurrentReplayFusion`: GGML replay group recognition and standard-op replay translation |
+| `openvino/paged_gdn_fusion.cpp` | `PagedGdnFusion`: plain GDN on `PagedGatedDeltaNet`; `prepare_paged_gdn_banks()`: bank resets and row moves before the inference |
 | `openvino/utils.cpp` | Helpers for the translators: view inputs, KQ masks, RoPE sin/cos, compressed row gather |
 | `openvino/op/` | One translator for each GGML op. `recurrent_replay_graph.hpp` emits the replay pattern. |
 | `openvino/pass/` | OpenVINO graph passes, for example `keep_cache_results.cpp` for the KV-only prefill |
@@ -217,7 +218,7 @@ Without it, and on the CPU and the NPU, the backend keeps the raw 17-byte blocks
 - Each backend context keeps its decoders and infer requests by `graph_key` (`utils.h`).
 - `graph_key` holds the node and leaf counts, the names of the first and last nodes, and markers: F32 MatMul precision guards, sampler rows, output flags, weight allocation IDs, and the input shapes of static or unqualified image graphs.
 - `graph_key` does not hold the external inputs. `GGML_OPENVINO_FULL_GRAPH_KEY=1` adds them, for two graphs that could share a key ([In-process graph cache](OpenVINO-ENV-VARS.md#in-process-graph-cache)).
-- On a miss, the backend looks up the shared compiled-model cache of the process. Its key is the fingerprint when a cache directory is set, otherwise `compiled_graph_key()`: topology, layouts, op parameters, constant extra inputs and weight allocation IDs.
+- On a miss, the dynamic path looks up the shared compiled-model cache of the process. Its key is the fingerprint when a cache directory is set, otherwise `compiled_graph_key()`: topology, layouts, op parameters, constant extra inputs and weight allocation IDs.
 
 ### Cache entries
 
@@ -244,7 +245,7 @@ Without it, and on the CPU and the NPU, the backend keeps the raw 17-byte blocks
 - `ggml_openvino_model_cache_extra_cfg()` (`utils.cpp`) adds effective values, for example `GGML_OPENVINO_ENABLE_KV_4D` and `GGML_OPENVINO_ROPE_SINCOS`, whose default depends on the OpenVINO version or the device. On the NPU it also adds the weight layout of `GGML_OPENVINO_NPU_REQUANT_POLICY` and whether `Q8_0` weights stay 8-bit.
 - The fingerprint also holds whether `GGML_OPENVINO_PROFILING` is `2` or more, the value of `GGML_OPENVINO_DEBUG_NODE` and, on GPU, `GGML_OPENVINO_MOE_OP=0` and `GGML_OPENVINO_ENABLE_MXFP4_GATHER_MATMUL=1`.
 - It also holds the effective GDN decompose chunk (`0` when the decomposition is off).
-- For NPU graphs with `GATED_DELTA_NET`, it also holds the GDN q pre-scale factor (`GGML_OPENVINO_GDN_Q_SCALE`, `0` when off). It also holds whether the backend selects the `PLUGIN` compiler for the graph, which it does when `NPU_COMPILER_TYPE` is not set.
+- For NPU graphs with `GATED_DELTA_NET`, it also holds the GDN q pre-scale factor (`GGML_OPENVINO_GDN_Q_SCALE`, `0` when off). It also holds whether the backend selects the `PLUGIN` compiler for the graph, which it does when neither `GGML_OPENVINO_NPU_COMPILER_TYPE` nor `NPU_COMPILER_TYPE` in `GGML_OPENVINO_NPU_CONFIG` sets the compiler type.
 - NPU static graphs also mix `static_cache_base_extra()` (`utils.cpp`) into the key: `GGML_OPENVINO_NPU_TOKEN_EMBD_QUANT`, the `GGML_OPENVINO_KV_SLICE` window base, head-major KV (`GGML_OPENVINO_NPU_KV_ON_DEMAND`), KV-only prefill, the weightless weights bank, `GGML_OPENVINO_NPU_CONFIG` and the other NPU property variables, and `GGML_OPENVINO_NPU_MOE_DEVICE_ROUTED` when set. Decode graphs also hold whether `NPUW_UNFOLD_IREQS` is set (`GGML_OPENVINO_NPU_DECODE_UNFOLD`).
 - Rule: a setting that changes the converted or compiled graph goes into `cache_settings[]` (raw value) or `extra_cfg` (effective value). Otherwise a run with another value imports a wrong blob.
 - Rule: a translation change that makes old blobs wrong for the same key increases the version in `ggml_openvino_model_fingerprint()`. Add a comment line that names the change, as the existing lines do.

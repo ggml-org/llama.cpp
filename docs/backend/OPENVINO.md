@@ -305,7 +305,7 @@ Value rules:
 - A value that is not valid stops the backend. A `GGML_OPENVINO_*` name that the backend does not know gives a warning.
 - `-lv 4` logs the variables in effect, on the `settings from the environment` line.
 
-Example messages for a value that is not valid and for an unknown name:
+Example messages for a value that is not valid and for an unknown (misspelled) name:
 
 ```text
 ggml-openvino: GGML_OPENVINO_EXACT_ZERO_POINT=yes is not valid, use 1 (on) or 0 (off)
@@ -385,7 +385,7 @@ The defaults fit most models. The variables below trade one property for another
 | `GGML_OPENVINO_ROPE_SINCOS` | all | Enum | `auto` | Where RoPE computes cos and sin: `host`, `device`, `device_f32` or `auto`. |
 | `GGML_OPENVINO_GDN_DECOMPOSE` | NPU | Boolean | auto | Translate `GATED_DELTA_NET` (Qwen3.5) into MatMul operations. Unset: on for the Lunar Lake NPU, off elsewhere. |
 | `GGML_OPENVINO_MANUAL_GQA_ATTN` | all | Boolean | auto | Build grouped-query attention from separate MatMul operations. Unset: on for GPU, off for CPU and NPU. |
-| `GGML_OPENVINO_REQUANT_KQUANT` | CPU, GPU | Enum | unset | Select the layout of `Q6_K`, `Q5_K`, `Q3_K` and `IQ` weights. See the notes. |
+| `GGML_OPENVINO_REQUANT_KQUANT` | CPU, GPU | Enum | unset | Select the requantized layout of quantized weights. See the notes. |
 | `GGML_OPENVINO_EXACT_ZERO_POINT` | CPU, GPU | Boolean | `0` | Keep the exact zero point of asymmetric weights, not an integer one. Higher accuracy, lower speed. |
 | `GGML_OPENVINO_ZP_CORRECTION` | GPU | Boolean | `0` | Keep the integer zero point of asymmetric weights and add its rounding error back with a small extra MatMul. Higher accuracy, lower speed, and faster than `GGML_OPENVINO_EXACT_ZERO_POINT`. |
 
@@ -417,7 +417,7 @@ Notes:
   - `q4_sym128_all`: also `Q4_K`, `Q3_K`, `IQ4_NL`, `IQ4_XS`, `IQ3_XXS` and `IQ3_S`.
   - `native`: no requantization. `IQ4_NL`, `IQ4_XS`, `IQ3_XXS` and `IQ3_S` weights stay exact as 8-bit values with one scale per 32 weights: more memory and slower decoding than the default `Q4_1_64`.
 - `q4_asym64_all` in detail (recommended for Qwen3.6-35B-A3B `Q4_K_M`):
-  - It converts `Q4_K`, `Q5_K`, `Q6_K`, `Q8_0`, `Q5_1` and `Q5_0` weights to asymmetric INT4 with group size 64. This includes the dense `Q8_0` projections.
+  - It converts `Q4_K`, `Q5_K`, `Q6_K`, `Q8_0`, `Q5_1`, `Q5_0` and `Q3_K` weights to asymmetric INT4 with group size 64. This includes the dense `Q8_0` projections.
   - `token_embd.weight` and `output.weight` keep symmetric channel-wise INT8.
   - `Q8_0`, `Q5_1` and `Q5_0` rows whose width is not a multiple of 64 also use channel-wise INT8.
   - For these source types, it follows the primary and backup precision scheme of [NNCF](https://github.com/openvinotoolkit/nncf) `INT4_ASYM` with `ratio=1.0`, `group_size=64` and `backup_mode=INT8_SYM`.
@@ -451,7 +451,7 @@ Debug output, switches that turn a default optimization off, experimental option
 - Audio input is a work in progress. Gemma 4 audio input is not enabled. Its preprocessing and Conformer graphs still need dynamic length and block handling, runtime padding, view and state offsets, and compiled-model reuse across input lengths.
 - Qwen3-VL image input on the CPU needs a 32 GB system (peak about 14 GB of RAM).
 - Mamba-based models (for example Falcon-H1): on CPU and GPU, the perplexity is slightly higher than with the ggml CPU backend.
-- Quantized KV cache (`-ctk` / `-ctv`) is experimental. `q8_0` and `q4_0` run on CPU and GPU with flash attention on (`-fa on`); not on the NPU. It saves memory at long contexts (at 128K, Llama-3.1-8B uses 16.7 GiB with `q8_0` instead of 22.4 GiB with `f16`), but decode and prompt processing are slower than with `f16`, because the attended rows are converted to `f16` at each step. Use it when the KV cache does not fit in memory otherwise.
+- Quantized KV cache (`-ctk` / `-ctv`) is experimental. `q8_0` and `q4_0` run on CPU and GPU with flash attention on (`-fa on`); not on the NPU. It saves memory at long contexts, but decode and prompt processing are slower than with `f16`, because the attended rows are converted to `f16` at each step. Use it when the KV cache does not fit in memory otherwise.
 
 ### GPU
 
@@ -470,7 +470,7 @@ Debug output, switches that turn a default optimization off, experimental option
   - **Workaround:** set `-b` to the `-c` value. See [Perplexity](../../ggml/src/ggml-openvino/dev_doc/COOKBOOK.md#perplexity).
 - With OpenVINO 2026.5, `GGML_OPENVINO_ENABLE_KV_4D=0` can stop a process that runs two models on the GPU at the same time (`CL_OUT_OF_RESOURCES`).
   - **Workaround:** keep `GGML_OPENVINO_ENABLE_KV_4D` unset. It is then on with OpenVINO 2026.5 or later. See [KV cache binding](../../ggml/src/ggml-openvino/dev_doc/README.md#kv-cache-binding).
-- Qwen MTP serving in cache-only mode (`GGML_OPENVINO_COMPILED_MODEL_CACHE_ONLY=1`) needs the OpenVINO dynamic output-binding fix [openvino#39354](https://github.com/openvinotoolkit/openvino/pull/39354). The fix is on the OpenVINO master branch. It is not in a release yet.
+- Qwen MTP serving in cache-only mode (`GGML_OPENVINO_COMPILED_MODEL_CACHE_ONLY=1`) needs OpenVINO 2026.5.1 or later, which has the dynamic output-binding fix [openvino#39354](https://github.com/openvinotoolkit/openvino/pull/39354).
   - Imported MTP graphs need the fix even though the backend removes the recurrent cache Results. See [Speculative decoding](../../ggml/src/ggml-openvino/dev_doc/COOKBOOK.md#speculative-decoding).
 
 ### NPU

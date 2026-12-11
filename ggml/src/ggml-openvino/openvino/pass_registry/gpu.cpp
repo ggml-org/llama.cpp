@@ -1,5 +1,3 @@
-#include "pipeline.h"
-
 #include "ggml-openvino/ggml-openvino-extra.h"
 #include "ggml-openvino/openvino/pass/align_eltwise_ranks.h"
 #include "ggml-openvino/openvino/pass/convert_packed_mxfp4_matmul.h"
@@ -7,6 +5,7 @@
 #include "ggml-openvino/openvino/pass/fuse_moe_router.h"
 #include "ggml-openvino/openvino/pass/keep_sum_square_fp32.h"
 #include "ggml-openvino/openvino/pass/move_scale_before_matmul.h"
+#include "pipeline.h"
 
 namespace ov {
 namespace frontend {

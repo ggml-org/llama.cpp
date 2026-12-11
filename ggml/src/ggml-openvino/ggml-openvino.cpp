@@ -5,6 +5,7 @@
 #include "ggml-impl.h"
 #include "ggml-openvino-extra.h"
 #include "ggml-openvino-file.h"
+#include "ggml-openvino/openvino/aligned_buffer.hpp"  // defines GGML_OPENVINO_HAS_EVICT_HINT for OpenVINO 2026.5
 #include "ggml-openvino/openvino/op_table.h"
 #include "ggml-openvino/utils.h"
 #include "ggml-quants.h"
@@ -35,7 +36,6 @@
 #include <openvino/runtime/intel_npu/level_zero/level_zero.hpp>
 #include <openvino/runtime/properties.hpp>
 #include <openvino/runtime/tensor.hpp>
-#include "ggml-openvino/openvino/aligned_buffer.hpp"  // defines GGML_OPENVINO_HAS_EVICT_HINT for OpenVINO 2026.5
 #ifdef GGML_OPENVINO_HAS_EVICT_HINT
 #    include <set>
 #endif
@@ -346,8 +346,9 @@ constexpr int DEFAULT_LAZY_HOST_THRESHOLD_MB = 2048;
 constexpr const char * OPENVINO_NPU_DEVICE_NAME = "NPU";
 
 static size_t ggml_openvino_lazy_host_threshold_bytes() {
-    return static_cast<size_t>(ggml_openvino_getenv_int("GGML_OPENVINO_LAZY_HOST_THRESHOLD_MB",
-                                                        DEFAULT_LAZY_HOST_THRESHOLD_MB)) * BYTES_PER_MIB;
+    return static_cast<size_t>(
+               ggml_openvino_getenv_int("GGML_OPENVINO_LAZY_HOST_THRESHOLD_MB", DEFAULT_LAZY_HOST_THRESHOLD_MB)) *
+           BYTES_PER_MIB;
 }
 // Buffer context that manages per-tensor allocations (no contiguous buffer for weights)
 struct ggml_backend_openvino_buffer_context {
@@ -427,8 +428,8 @@ struct ggml_backend_openvino_buffer_context {
             ov_buffer = std::make_shared<ov::Tensor>(std::move(host_tensor));
             return true;
         } catch (const std::exception & e) {
-            GGML_LOG_WARN("%s: L0 host tensor allocation of %zu bytes failed (%s); using anonymous memory\n",
-                          __func__, size, e.what());
+            GGML_LOG_WARN("%s: L0 host tensor allocation of %zu bytes failed (%s); using anonymous memory\n", __func__,
+                          size, e.what());
             data = nullptr;
             return false;
         }
@@ -549,7 +550,8 @@ struct ggml_backend_openvino_buffer_context {
         }
 
         const auto & device_name = ggml_openvino_get_available_devices()[device];
-        const bool allocated = is_remote ? allocate_remote_usm_buffer(device_name) : allocate_host_buffer(device_name, lazy);
+        const bool allocated =
+            is_remote ? allocate_remote_usm_buffer(device_name) : allocate_host_buffer(device_name, lazy);
         if (!allocated) {
             return;
         }
@@ -1079,8 +1081,8 @@ static bool ggml_openvino_gpu_memfill(const ggml_backend_openvino_buffer_context
         return false;
     }
 
-    cl_int err = mem_fill_fn(ggml_openvino_get_queue_for_ctx(ctx), dst, &value, sizeof(value), size, 0, nullptr,
-                             nullptr);
+    cl_int err =
+        mem_fill_fn(ggml_openvino_get_queue_for_ctx(ctx), dst, &value, sizeof(value), size, 0, nullptr, nullptr);
     if (err != CL_SUCCESS) {
         ggml_openvino_log_cl_error(caller, "clEnqueueMemFillINTEL", transfer_purpose, err);
         return false;
@@ -1306,8 +1308,8 @@ static void ggml_backend_openvino_buffer_memset_tensor(ggml_backend_buffer_t buf
         // For remote (device) buffers, use OpenCL USM memfill.
         (void) ggml_openvino_gpu_memfill(ctx, (char *) tensor->data + offset, value, size, __func__, "GPU buffer");
     } else {
-        if (!ctx->kv_on_demand || !ggml_openvino_kv_storage_copy((char *) tensor->data + offset, &value, size,
-                                                                  GGML_OPENVINO_KV_FILL)) {
+        if (!ctx->kv_on_demand ||
+            !ggml_openvino_kv_storage_copy((char *) tensor->data + offset, &value, size, GGML_OPENVINO_KV_FILL)) {
             memset((char *) tensor->data + offset, value, size);
         }
     }
@@ -3170,10 +3172,10 @@ static ggml_openvino_op_support ggml_backend_openvino_device_supports_op_impl(gg
     }
 
     static std::unordered_set<ggml_type> supported_types{
-        GGML_TYPE_F32,  GGML_TYPE_F16,  GGML_TYPE_BF16, GGML_TYPE_I64,  GGML_TYPE_I32,  GGML_TYPE_Q4_0,
-        GGML_TYPE_Q4_1, GGML_TYPE_Q4_K, GGML_TYPE_Q5_0, GGML_TYPE_Q5_1, GGML_TYPE_Q5_K, GGML_TYPE_Q8_0, GGML_TYPE_Q6_K,
-        GGML_TYPE_MXFP4, GGML_TYPE_Q2_0, GGML_TYPE_IQ4_XS, GGML_TYPE_IQ4_NL, GGML_TYPE_Q3_K, GGML_TYPE_IQ3_XXS,
-        GGML_TYPE_IQ3_S};
+        GGML_TYPE_F32,    GGML_TYPE_F16,    GGML_TYPE_BF16, GGML_TYPE_I64,     GGML_TYPE_I32,
+        GGML_TYPE_Q4_0,   GGML_TYPE_Q4_1,   GGML_TYPE_Q4_K, GGML_TYPE_Q5_0,    GGML_TYPE_Q5_1,
+        GGML_TYPE_Q5_K,   GGML_TYPE_Q8_0,   GGML_TYPE_Q6_K, GGML_TYPE_MXFP4,   GGML_TYPE_Q2_0,
+        GGML_TYPE_IQ4_XS, GGML_TYPE_IQ4_NL, GGML_TYPE_Q3_K, GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S};
 
     // derive supported op sets from the op_table map, keys in
     // the map use the full macro name (e.g. "GGML_OP_ADD"), while

@@ -1,5 +1,7 @@
 #include "convert_packed_mxfp4_matmul.h"
 
+#include "../op/gather_matmul_compressed.hpp"
+
 #include <openvino/core/graph_util.hpp>
 #include <openvino/core/rt_info.hpp>
 #include <openvino/op/constant.hpp>
@@ -11,8 +13,6 @@
 #include <openvino/op/transpose.hpp>
 #include <openvino/op/unsqueeze.hpp>
 #include <openvino/pass/pattern/op/wrap_type.hpp>
-
-#include "../op/gather_matmul_compressed.hpp"
 
 namespace ov {
 namespace frontend {
@@ -38,8 +38,11 @@ bool is_expert_gather(const std::shared_ptr<v8::Gather> & gather) {
 ConvertPackedMxfp4MatMul::ConvertPackedMxfp4MatMul() {
     using namespace ov::pass::pattern;
 
-    auto matmul_pattern =
-        wrap_type<v0::MatMul>({any_input(), any_input()}, attrs_match({{"transpose_a", false}, {"transpose_b", true}}));
+    auto matmul_pattern = wrap_type<v0::MatMul>(
+        {
+            any_input(), any_input()
+    },
+        attrs_match({{"transpose_a", false}, {"transpose_b", true}}));
 
     const auto callback = [this](Matcher & matcher) {
         const auto matmul = ov::as_type_ptr<v0::MatMul>(matcher.get_match_root());
@@ -50,8 +53,8 @@ ConvertPackedMxfp4MatMul::ConvertPackedMxfp4MatMul() {
         auto expanded_activations = ov::as_type_ptr<v0::Unsqueeze>(matmul->input_value(0).get_node_shared_ptr());
         auto expanded_weights = ov::as_type_ptr<v1::Reshape>(matmul->input_value(1).get_node_shared_ptr());
         auto weight_scale_product =
-            expanded_weights ? ov::as_type_ptr<v1::Multiply>(expanded_weights->input_value(0).get_node_shared_ptr())
-                             : nullptr;
+            expanded_weights ? ov::as_type_ptr<v1::Multiply>(expanded_weights->input_value(0).get_node_shared_ptr()) :
+                               nullptr;
         if (!expanded_activations || !expanded_weights || !weight_scale_product ||
             matmul->get_input_partial_shape(0).rank() != 4 || matmul->get_input_partial_shape(1).rank() != 4 ||
             expanded_activations->input_value(0).get_partial_shape().rank() != 3) {
@@ -59,8 +62,8 @@ ConvertPackedMxfp4MatMul::ConvertPackedMxfp4MatMul() {
         }
 
         auto convert = ov::as_type_ptr<v0::Convert>(weight_scale_product->input_value(0).get_node_shared_ptr());
-        auto quant_gather = convert ? ov::as_type_ptr<v8::Gather>(convert->input_value(0).get_node_shared_ptr()) :
-                                     nullptr;
+        auto quant_gather =
+            convert ? ov::as_type_ptr<v8::Gather>(convert->input_value(0).get_node_shared_ptr()) : nullptr;
         auto scale_gather = ov::as_type_ptr<v8::Gather>(weight_scale_product->input_value(1).get_node_shared_ptr());
         if (!is_expert_gather(quant_gather) || !is_expert_gather(scale_gather) ||
             quant_gather->input_value(1) != scale_gather->input_value(1) ||
@@ -85,8 +88,8 @@ ConvertPackedMxfp4MatMul::ConvertPackedMxfp4MatMul() {
         // Constant's reshape constructor shares the source buffer, including its lifetime.
         auto weights = std::make_shared<v0::Constant>(
             *weight_plane, ov::Shape{weight_shape[0], weight_shape[1], weight_shape[2] * 32});
-        auto scales = std::make_shared<v0::Constant>(
-            *scale_plane, ov::Shape{weight_shape[0], weight_shape[1], weight_shape[2]});
+        auto scales =
+            std::make_shared<v0::Constant>(*scale_plane, ov::Shape{weight_shape[0], weight_shape[1], weight_shape[2]});
         ov::copy_runtime_info(weight_plane, weights);
         ov::copy_runtime_info(scale_plane, scales);
 
@@ -96,28 +99,16 @@ ConvertPackedMxfp4MatMul::ConvertPackedMxfp4MatMul() {
         auto activation_transpose = std::make_shared<v1::Transpose>(activations, activation_transpose_order);
         auto empty_bias = std::make_shared<v0::Constant>(ov::element::dynamic, ov::Shape{0});
         auto empty_zero_points = std::make_shared<v0::Constant>(ov::element::dynamic, ov::Shape{0});
-        auto gathered_matmul =
-            std::make_shared<ov::op::internal::GatherMatmulCompressed>(activation_transpose,
-                                                                       weights,
-                                                                       quant_gather->input_value(1),
-                                                                       empty_bias,
-                                                                       scales,
-                                                                       empty_zero_points);
+        auto gathered_matmul = std::make_shared<ov::op::internal::GatherMatmulCompressed>(
+            activation_transpose, weights, quant_gather->input_value(1), empty_bias, scales, empty_zero_points);
         auto output_transpose_order =
             v0::Constant::create(ov::element::i64, ov::Shape{3}, std::vector<int64_t>{1, 0, 2});
         auto output_transpose = std::make_shared<v1::Transpose>(gathered_matmul, output_transpose_order);
         auto restored_rank_axis = v0::Constant::create(ov::element::i64, ov::Shape{1}, std::vector<int64_t>{2});
         auto restored_rank = std::make_shared<v0::Unsqueeze>(output_transpose, restored_rank_axis);
-        ov::copy_runtime_info(matmul,
-                              {activation_transpose_order,
-                               activation_transpose,
-                               empty_bias,
-                               empty_zero_points,
-                               gathered_matmul,
-                               output_transpose_order,
-                               output_transpose,
-                               restored_rank_axis,
-                               restored_rank});
+        ov::copy_runtime_info(
+            matmul, {activation_transpose_order, activation_transpose, empty_bias, empty_zero_points, gathered_matmul,
+                     output_transpose_order, output_transpose, restored_rank_axis, restored_rank});
         const bool replaced = ov::replace_output_update_name(matmul->output(0), restored_rank->output(0));
         return replaced;
     };

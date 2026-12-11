@@ -38,9 +38,9 @@ void ggml_openvino_file_close(ggml_openvino_file file) {
 bool ggml_openvino_file_read(ggml_openvino_file file, uint64_t offset, uint8_t * dst, size_t size) {
     while (size > 0) {
         OVERLAPPED at = {};
-        at.Offset     = static_cast<DWORD>(offset);
+        at.Offset = static_cast<DWORD>(offset);
         at.OffsetHigh = static_cast<DWORD>(offset >> 32);
-        DWORD n       = 0;
+        DWORD n = 0;
         // ReadFile takes a DWORD size
         if (!ReadFile(file, dst, static_cast<DWORD>(std::min<size_t>(size, 1u << 30)), &n, &at) || n == 0) {
             return false;

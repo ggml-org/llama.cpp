@@ -166,7 +166,8 @@ bool is_mxfp4_planes(const ov::Output<ov::Node> & expert_weights) {
 }
 
 bool is_mxfp4_packed(const ov::Output<ov::Node> & expert_weights) {
-    return expert_weights.get_element_type() == ov::element::u8 && expert_weights.get_partial_shape().rank().is_static() &&
+    return expert_weights.get_element_type() == ov::element::u8 &&
+           expert_weights.get_partial_shape().rank().is_static() &&
            expert_weights.get_partial_shape().rank().get_length() == 5;
 }
 
@@ -225,10 +226,10 @@ ov::Output<ov::Node> translate_mul_mat_id_mxfp4(const NodeContext & context,
     int64_t cols = 0;
     if (planes) {
         auto reshape = ov::as_type_ptr<ov::op::v1::Reshape>(expert_weights.get_node_shared_ptr());
-        product = reshape ? ov::as_type_ptr<ov::op::v1::Multiply>(reshape->input_value(0).get_node_shared_ptr()) :
-                            nullptr;
-        convert = product ? ov::as_type_ptr<ov::op::v0::Convert>(product->input_value(0).get_node_shared_ptr()) :
-                            nullptr;
+        product =
+            reshape ? ov::as_type_ptr<ov::op::v1::Multiply>(reshape->input_value(0).get_node_shared_ptr()) : nullptr;
+        convert =
+            product ? ov::as_type_ptr<ov::op::v0::Convert>(product->input_value(0).get_node_shared_ptr()) : nullptr;
         FRONT_END_OP_CONVERSION_CHECK(convert && product, "Expected extracted MXFP4 expert planes");
         const auto shape = expert_weights.get_shape();
         FRONT_END_OP_CONVERSION_CHECK(shape.size() == 3, "Expected MXFP4 experts with shape [n_expert, m, k]");
@@ -242,8 +243,8 @@ ov::Output<ov::Node> translate_mul_mat_id_mxfp4(const NodeContext & context,
         const int64_t k_blocks = static_cast<int64_t>(packed_shape[3]);
         rows = static_cast<int64_t>(packed_shape[2]);
         cols = k_blocks * 32;
-        expert_weights = std::make_shared<ov::op::v1::Reshape>(expert_weights, const_i64({n_expert, rows, k_blocks, 17}),
-                                                               false);
+        expert_weights =
+            std::make_shared<ov::op::v1::Reshape>(expert_weights, const_i64({n_expert, rows, k_blocks, 17}), false);
     }
 
     auto activations_shape_4d = std::make_shared<ov::op::v3::ShapeOf>(activations, ov::element::i64);

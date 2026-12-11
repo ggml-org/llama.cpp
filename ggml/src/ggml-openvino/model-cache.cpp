@@ -197,16 +197,16 @@ static uint64_t file_identity(const struct stat & st) {
 // Identity and size of the open |file| (at least FILE_READ_ATTRIBUTES access); false if they cannot be read.
 static bool file_identity(HANDLE file, uint64_t & identity, uint64_t & file_size) {
     BY_HANDLE_FILE_INFORMATION info;
-    FILE_BASIC_INFO            basic;
+    FILE_BASIC_INFO basic;
     if (!GetFileInformationByHandle(file, &info) ||
         !GetFileInformationByHandleEx(file, FileBasicInfo, &basic, sizeof(basic))) {
         return false;
     }
     file_size = (uint64_t(info.nFileSizeHigh) << 32) | info.nFileSizeLow;
-    identity  = fnv1a(FNV_OFFSET, "win32", 5);
-    identity  = fnv1a_u64(identity, info.dwVolumeSerialNumber);
-    identity  = fnv1a_u64(identity, (uint64_t(info.nFileIndexHigh) << 32) | info.nFileIndexLow);
-    identity  = fnv1a_u64(identity, file_size);
+    identity = fnv1a(FNV_OFFSET, "win32", 5);
+    identity = fnv1a_u64(identity, info.dwVolumeSerialNumber);
+    identity = fnv1a_u64(identity, (uint64_t(info.nFileIndexHigh) << 32) | info.nFileIndexLow);
+    identity = fnv1a_u64(identity, file_size);
     identity =
         fnv1a_u64(identity, (uint64_t(info.ftLastWriteTime.dwHighDateTime) << 32) | info.ftLastWriteTime.dwLowDateTime);
     identity = fnv1a_u64(identity, static_cast<uint64_t>(basic.ChangeTime.QuadPart));
@@ -214,7 +214,7 @@ static bool file_identity(HANDLE file, uint64_t & identity, uint64_t & file_size
 }
 
 uint64_t ggml_openvino_file_identity(void * file) {
-    uint64_t identity  = 0;
+    uint64_t identity = 0;
     uint64_t file_size = 0;
     return file_identity(static_cast<HANDLE>(file), identity, file_size) ? identity : 0;
 }
@@ -289,18 +289,17 @@ const ggml_openvino_source_mapping * ggml_openvino_find_source_mapping(const voi
                                       FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
                                       OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
             if (file != INVALID_HANDLE_VALUE) {
-                uint64_t   identity  = 0;
-                uint64_t   file_size = 0;
-                const bool valid     = file_identity(file, identity, file_size);
+                uint64_t identity = 0;
+                uint64_t file_size = 0;
+                const bool valid = file_identity(file, identity, file_size);
                 CloseHandle(file);
                 if (valid) {
                     const uintptr_t begin = reinterpret_cast<uintptr_t>(memory.AllocationBase);
                     if (file_size <= std::numeric_limits<uintptr_t>::max() - begin) {
                         // A view created read-only can never be made writable.
                         const bool read_only = (memory.AllocationProtect & (PAGE_READONLY | PAGE_EXECUTE_READ)) != 0;
-                        ggml_openvino_source_mapping m{ begin,     begin + static_cast<uintptr_t>(file_size),
-                                                        0,         identity,
-                                                        read_only, {} };
+                        ggml_openvino_source_mapping m{
+                            begin, begin + static_cast<uintptr_t>(file_size), 0, identity, read_only, {}};
                         if (contains(m)) {
                             // UTF-8, so the released host weights can be read again from this path
                             const int n = WideCharToMultiByte(CP_UTF8, 0, path.c_str(), static_cast<int>(path.size()),
@@ -415,7 +414,8 @@ uint64_t ggml_openvino_model_fingerprint(const ggml_cgraph * cgraph,
         h = fnv1a(h, "GGML_OPENVINO_MOE_OP=0", sizeof("GGML_OPENVINO_MOE_OP=0"));
     }
     if (ggml_openvino_mxfp4_gather_matmul_enabled()) {
-        h = fnv1a(h, "GGML_OPENVINO_ENABLE_MXFP4_GATHER_MATMUL=1", sizeof("GGML_OPENVINO_ENABLE_MXFP4_GATHER_MATMUL=1"));
+        h = fnv1a(h, "GGML_OPENVINO_ENABLE_MXFP4_GATHER_MATMUL=1",
+                  sizeof("GGML_OPENVINO_ENABLE_MXFP4_GATHER_MATMUL=1"));
     }
 
     // Topology: node count + each node's op and name (cheap, and distinguishes

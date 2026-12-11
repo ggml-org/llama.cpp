@@ -24,11 +24,11 @@
 
 #ifdef GGML_OPENVINO_HAS_EVICT_HINT
 
-#include "openvino/core/core_visibility.hpp"
+#    include "openvino/core/core_visibility.hpp"
 
-#include <cstddef>
-#include <future>
-#include <memory>
+#    include <cstddef>
+#    include <future>
+#    include <memory>
 
 namespace ov {
 
