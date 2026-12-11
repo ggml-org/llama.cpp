@@ -25,6 +25,10 @@
 	--safe-area-bottom: env(safe-area-inset-bottom, 0px);
 	/* a desktop install's title bar when the page runs under it (window controls overlay), else 0 */
 	--titlebar-area-height: env(titlebar-area-height, 0px);
+	/* where the title bar's free space starts, past the window buttons; a host without env() values
+	   (a native window embedding the page) sets these three instead */
+	--titlebar-area-x: env(titlebar-area-x, 0px);
+	--titlebar-area-y: env(titlebar-area-y, 0px);
 	/* where the phone's corner controls (menu toggle, context gauge, sidebar logo) sit */
 	--corner-control-top: calc(1rem + var(--safe-area-top));
 	/* where a phone page's title starts: a row below the corner controls */
@@ -204,8 +208,8 @@
 
 	/* the title bar's free space next to the window buttons, clickable */
 	.titlebar-start {
-		top: env(titlebar-area-y, 0px);
-		left: env(titlebar-area-x, 0px);
+		top: var(--titlebar-area-y);
+		left: var(--titlebar-area-x);
 		height: var(--titlebar-area-height);
 		-webkit-app-region: no-drag;
 		app-region: no-drag;

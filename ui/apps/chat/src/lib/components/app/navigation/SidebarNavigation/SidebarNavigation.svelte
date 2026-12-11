@@ -38,7 +38,8 @@
 		SIDEBAR_OVERSTRETCH_PX,
 		SIDEBAR_REVEAL_ACTION_DELAY_MS,
 		SIDEBAR_SETTLE_MS,
-		SIDEBAR_TOGGLE_MS
+		SIDEBAR_TOGGLE_MS,
+		TITLEBAR_CORNER_REACH
 	} from '#lib/constants/index.ts';
 	import { SidebarAction, TooltipSide } from '#lib/enums/index.ts';
 	import { useKeyboardShortcuts } from '#lib/hooks/use-keyboard-shortcuts.svelte.ts';
@@ -64,6 +65,9 @@
 	let innerWidth = $state(0);
 	let logoHovered = $state(false);
 	let titlebarToggleHovered = $state(false);
+	/** Set while the pointer is in the area that shows the title bar's sidebar toggle. */
+	let isTitlebarCornerHovered = $state(false);
+	let titlebarToggleEl = $state<HTMLElement | null>(null);
 	/** Set while the collapsed sidebar is revealed by hovering its logo, until the pointer leaves it. */
 	let isPeeking = $state(false);
 	/** Set after the toggle closes the sidebar under the pointer, until the pointer leaves the logo. */
@@ -600,6 +604,60 @@
 		}
 	}
 
+	/** Where the title bar toggle's strip and the open sidebar end, measured as they change rather
+	 *  than on every pointer move, which would force a layout per move while a reply streams. */
+	let titlebarCorner = { bottom: 0, right: 0, sidebarRight: 0 };
+
+	$effect(() => {
+		const toggle = titlebarToggleEl;
+		const aside = asideEl;
+
+		if (!isTitlebarToggleShown || !toggle) return;
+
+		const measure = () => {
+			const { bottom, right } = toggle.getBoundingClientRect();
+
+			titlebarCorner = {
+				bottom,
+				right,
+				sidebarRight: aside?.getBoundingClientRect().right ?? right
+			};
+		};
+		// the toggle moves with the title bar (entering full screen resizes the window), the sidebar's
+		// edge with its width
+		const observer = new ResizeObserver(measure);
+
+		observer.observe(toggle);
+
+		if (aside) observer.observe(aside);
+
+		window.addEventListener('resize', measure);
+		measure();
+
+		return () => {
+			observer.disconnect();
+			window.removeEventListener('resize', measure);
+		};
+	});
+
+	/**
+	 * Shows the title bar's sidebar toggle while the pointer is near it, as in a macOS sidebar:
+	 * anywhere in the open sidebar's header, or in a corner around the window buttons and the
+	 * toggle while the sidebar is closed, reaching below the title bar so the pointer needn't
+	 * find the strip itself. Tracked from the pointer's position, not an element over the area,
+	 * which would take clicks from the page under it. A browser's title bar keeps pointer events
+	 * from its drag region, so there only the part below it reacts.
+	 */
+	function trackTitlebarCorner({ clientX: x, clientY: y }: PointerEvent) {
+		if (!isTitlebarToggleShown) return;
+
+		const { bottom, right, sidebarRight } = titlebarCorner;
+
+		isTitlebarCornerHovered = uiStore.isSidebarExpanded
+			? x <= sidebarRight && y <= bottom
+			: x <= right + TITLEBAR_CORNER_REACH.x && y <= bottom + TITLEBAR_CORNER_REACH.y;
+	}
+
 	/** Opens the settings on a section and a setting in it, or on their first page. */
 	function openSettingsAt(target: SettingsTarget | null): void {
 		// the MCP servers have a dialog of their own, reached from the sidebar while Enable MCP is
@@ -620,7 +678,13 @@
 	}
 </script>
 
-<svelte:window bind:innerWidth onkeydown={handleKeydown} />
+<svelte:window
+	bind:innerWidth
+	onblur={() => (isTitlebarCornerHovered = false)}
+	onkeydown={handleKeydown}
+	onpointermove={trackTitlebarCorner}
+/>
+<svelte:document onpointerleave={() => (isTitlebarCornerHovered = false)} />
 
 {#if innerWidth > 768 || page.route.id !== ROUTES.SEARCH}
 	<!-- svelte-ignore a11y_no_static_element_interactions -->
@@ -628,12 +692,12 @@
 		bind:this={asideEl}
 		class={[
 			'fixed md:sticky top-0 left-0 md:left-0 md:ml-2 pt-2 z-0 md:z-20 w-(--sidebar-reveal)',
-			// below the title bar strip when the page has it, else a little below the top
-			isTitlebarToggleShown
-				? 'h-dvh md:top-[calc(var(--titlebar-area-height)+0.25rem)] md:mt-[calc(var(--titlebar-area-height)+0.25rem)] md:h-[calc(100dvh-var(--titlebar-area-height)-0.875rem)]'
-				: isFlushTop
-					? 'h-dvh md:top-1 md:mt-1 md:h-[calc(100dvh-0.875rem)]'
-					: 'h-dvh md:top-2 md:mt-2 md:h-[calc(100dvh-1.125rem)]',
+			// with the title bar given to the page, up under the window buttons as in a macOS
+			// sidebar, which sit in its header; else right under the browser's title bar, or a
+			// little below the top
+			isFlushTop && !isTitlebarToggleShown
+				? 'h-dvh md:top-1 md:mt-1 md:h-[calc(100dvh-0.875rem)]'
+				: 'h-dvh md:top-2 md:mt-2 md:h-[calc(100dvh-1.125rem)]',
 			// phone: it stays put under the page, which slides aside to uncover it
 			isOnMobile && 'bg-(--sidebar-reveal-bg)',
 			// concentric with the footer group inset in it (--surface-sidebar-radius in app.css)
@@ -667,7 +731,14 @@
 				isOnMobile && 'sidebar-reveal-content px-2 pt-[calc(var(--corner-control-top)-0.5rem)]'
 			]}
 		>
-			{#if !isTitlebarToggleShown}
+			{#if isTitlebarToggleShown}
+				<!-- the header the window buttons and the sidebar toggle sit in, centered in the title bar:
+				     the actions start a fixed distance below their center, whatever the title bar's height -->
+				<div
+					aria-hidden="true"
+					class="h-[calc(var(--titlebar-area-height)/2+0.75rem)] shrink-0"
+				></div>
+			{:else}
 				<div class="px-2 flex items-center justify-between">
 					<div
 						class="relative"
@@ -843,8 +914,16 @@
 {/if}
 
 {#if isTitlebarToggleShown}
-	<!-- beside the window buttons, out of the title bar's drag region -->
-	<div class="titlebar-start fixed z-30 flex items-center">
+	<!-- beside the window buttons, in the sidebar's header while it is open; out of the title bar's
+	     drag region. Shown while the pointer is near (see trackTitlebarCorner), and for keyboard focus
+	     too, so tabbing to it doesn't land on nothing -->
+	<div
+		bind:this={titlebarToggleEl}
+		class={[
+			'titlebar-start fixed z-30 flex items-center transition-opacity duration-150 has-[:focus-visible]:opacity-100',
+			isTitlebarCornerHovered ? 'opacity-100' : 'opacity-0'
+		]}
+	>
 		<!-- hover on the button itself, not the strip's full height, swaps the icon -->
 		<span
 			class="flex"

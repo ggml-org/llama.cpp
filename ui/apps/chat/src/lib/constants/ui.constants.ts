@@ -133,6 +133,9 @@ export const SIDEBAR_COLLAPSED_WIDTH = '3rem';
 /** Bounds the expanded desktop sidebar can be dragged between. */
 export const SIDEBAR_MIN_WIDTH = '18rem';
 export const SIDEBAR_MAX_WIDTH = '32rem';
+/** How far past the title bar's sidebar toggle, in px, the pointer still shows it while the
+ *  sidebar is closed: across from it and down below the title bar, around the window buttons. */
+export const TITLEBAR_CORNER_REACH = { x: 24, y: 32 } as const;
 /** Dragging the sidebar edge narrower than this snaps it to the pointer; letting go hides it. */
 export const SIDEBAR_COLLAPSE_WIDTH = '9rem';
 /** How far past its min or max width a drag can stretch the sidebar before it resists fully. */
