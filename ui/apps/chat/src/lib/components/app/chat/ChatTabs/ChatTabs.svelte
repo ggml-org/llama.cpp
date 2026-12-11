@@ -162,7 +162,8 @@
 		// in the title bar strip, centered on the window buttons and clear of the sidebar toggle
 		deviceStore.isWindowControlsOverlay
 			? [
-					'top-0 z-25 md:-mt-(--titlebar-area-height) pt-[max(0px,calc((var(--titlebar-area-height)-2.5rem)/2))]',
+					// as much below as above, so it takes no room past the strip unless taller than it
+					'top-0 z-25 md:-mt-(--titlebar-area-height) pt-(--tabs-inset) mb-(--tabs-inset) [--tabs-inset:max(0px,calc((var(--titlebar-area-height)-2.5rem)/2))]',
 					uiStore.isSidebarExpanded
 						? 'pl-1'
 						: 'pl-[max(0.25rem,calc(var(--titlebar-area-x)-1.25rem))]'

@@ -323,7 +323,7 @@
 		style:--chat-form-bottom-position={chatFormBottomPosition}
 		style:--chat-form-side-inset={chatFormSideInset}
 		class={[
-			'chat-screen flex grow flex-col min-h-[calc(100dvh-1rem)] md:min-h-[calc(100dvh-var(--chat-tabs-offset,0px))] px-4 md:py-0 pt-(--page-top) pb-48',
+			'chat-screen flex grow flex-col min-h-[calc(100dvh-1rem)] md:min-h-[calc(100dvh-var(--titlebar-area-height)-var(--chat-tabs-offset,0px))] px-4 md:py-0 pt-(--page-top) pb-48',
 			// a chat's form row reaches the window's bottom (it pads itself, see ChatForm). By where
 			// the form is drawn, not by the route: that changes while the form is still in view
 			isFormCentered ? 'md:pb-4' : 'md:pb-0',
