@@ -11,17 +11,9 @@
  */
 
 /**
- * **DialogMcpServerAddNew** - Add new MCP server dialog
- *
- * Modal dialog for adding a new MCP server with URL and optional headers.
- * Validates URL format and integrates with mcpStore and conversationsStore.
- */
-export { default as DialogMcpServerAddNew } from './DialogMcpServerAddNew.svelte';
-
-/**
  * **DialogMcpServers** - MCP servers dialog, opened with `uiStore.openMcpServers`
  *
- * Lists the MCP servers, to add, edit, turn on and remove them.
+ * Shows the pages extensions contribute to manage from Settings, the MCP servers among them.
  */
 export { default as DialogMcpServers } from './DialogMcpServers.svelte';
 
@@ -95,6 +87,40 @@ export { default as DialogSearch } from './DialogSearch.svelte';
  * repo:tag.
  */
 export { default as DialogConfirmDownload } from './DialogConfirmDownload.svelte';
+
+/**
+ * **DialogConfirmToolChange** - Confirm changing tools mid-conversation
+ *
+ * Mounted once in the root layout: opens while a tools switch of a conversation the model has
+ * answered waits, since the change makes the next message process the whole conversation again.
+ */
+export { default as DialogConfirmToolChange } from './DialogConfirmToolChange.svelte';
+
+/**
+ * **DialogConversationArchive** - Confirm filing a conversation away
+ *
+ * Non-destructive confirmation shared by every conversation archive entry
+ * point: filing a chat away takes it out of the sidebar until it is restored.
+ *
+ * @example
+ * ```svelte
+ * <DialogConversationArchive
+ *   bind:open={showArchive}
+ *   onConfirm={handleArchive}
+ *   onCancel={() => (showArchive = false)}
+ * />
+ * ```
+ */
+export { default as DialogConversationArchive } from './DialogConversationArchive.svelte';
+
+/**
+ * **DialogConfirmDictationUnlink** - Confirm that a model stops transcribing dictation
+ *
+ * The conversation's model cannot hear, so the dictation model is loaded for the microphone
+ * alone and unlinking it unloads it too. Rendered by the model row's microphone and by the
+ * phone's row menu, while the surface keeps the pending model so its copy stays rendered.
+ */
+export { default as DialogConfirmDictationUnlink } from './DialogConfirmDictationUnlink.svelte';
 
 /**
  * **DialogConversationDelete** - Confirm deleting a conversation
@@ -482,60 +508,6 @@ export { default as DialogImportConversationPreview } from './DialogImportConver
  * ```
  */
 export { default as DialogImportConversationsResult } from './DialogImportConversationsResult.svelte';
-
-/**
- * **DialogMcpResourcesBrowser** - MCP resources browser dialog
- *
- * Dialog for browsing and attaching MCP resources to chat context.
- * Displays resources from connected MCP servers in a tree structure
- * with preview panel and multi-select support.
- *
- * **Architecture:**
- * - Uses ShadCN Dialog with two-panel layout
- * - Left panel: McpResourcesBrowser with tree navigation
- * - Right panel: McpResourcePreview for selected resource
- * - Integrates with mcpStore for resource fetching and attachment
- *
- * **Features:**
- * - Tree-based resource navigation by server and path
- * - Single and multi-select with shift+click
- * - Resource preview with content display
- * - Quick attach button per resource
- * - Batch attach for multiple selections
- *
- * @example
- * ```svelte
- * <DialogMcpResourcesBrowser
- *   bind:open={showResources}
- *   onAttach={handleResourceAttach}
- * />
- * ```
- */
-export { default as DialogMcpResourcesBrowser } from './DialogMcpResourcesBrowser.svelte';
-
-/**
- * **DialogMcpResourcePreview** - MCP resource content preview
- *
- * Dialog for previewing the content of a stored MCP resource attachment.
- * Displays the resource content with syntax highlighting for code,
- * image rendering for images, and plain text for other content.
- *
- * **Features:**
- * - Syntax highlighted code preview
- * - Image rendering for image resources
- * - Copy to clipboard and download actions
- * - Server name and favicon display
- * - MIME type badge
- *
- * @example
- * ```svelte
- * <DialogMcpResourcePreview
- *   bind:open={previewOpen}
- *   extra={mcpResourceExtra}
- * />
- * ```
- */
-export { default as DialogMcpResourcePreview } from './DialogMcpResourcePreview.svelte';
 
 /**
  * **DialogMermaidPreview** - Full-screen diagram preview with zoom and pan

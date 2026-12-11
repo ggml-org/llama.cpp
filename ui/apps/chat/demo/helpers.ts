@@ -104,13 +104,7 @@ export async function importTraces(page: Page, file: string): Promise<void> {
 
 	const scope = (await page.getByRole('dialog').count()) > 0 ? page.getByRole('dialog') : page;
 
-	// the section is Data in the regrouped settings, Import/Export before
-	await scope
-		.getByText(/^(Data|Import\/Export)$/)
-		.filter({ visible: true })
-		.first()
-		.click();
-
+	// import sits in General, the section settings open on, so there is no section to pick
 	const chooser = page.waitForEvent('filechooser');
 
 	await scope.getByRole('button', { name: /^Drop files here/ }).click();

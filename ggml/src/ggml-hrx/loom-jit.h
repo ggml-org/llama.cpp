@@ -23,9 +23,6 @@ struct ggml_hrx_loom_config_binding {
 };
 
 struct ggml_hrx_loom_compile_options {
-    ggml_hrx_loom_source                 source;
-    const ggml_hrx_loom_source *         deps     = nullptr;
-    size_t                               n_deps   = 0;
     const ggml_hrx_loom_config_binding * config   = nullptr;
     size_t                               n_config = 0;
     const char *                         symbol   = nullptr;
@@ -42,8 +39,8 @@ struct ggml_hrx_loom_compile_result {
     ggml_hrx_loom_launch_program * launch = nullptr; // On success, the caller owns this.
 };
 
-// processor: the device architecture. kernel_target: the AMDGPU target of @ggml_wave32 and @ggml_wave64.
-hrx_status_t ggml_hrx_loom_jit_create(const char * processor, const char * kernel_target, ggml_hrx_loom_jit ** out_jit);
+// processor: the device architecture. targets: the .loomb file of the target records of the device. It must stay valid while the jit lives.
+hrx_status_t ggml_hrx_loom_jit_create(const char * processor, const ggml_hrx_loom_source & targets, ggml_hrx_loom_jit ** out_jit);
 void         ggml_hrx_loom_jit_free(ggml_hrx_loom_jit * jit);
 
 // Not thread safe. Callers must lock each jit.

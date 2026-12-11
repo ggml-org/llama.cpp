@@ -224,7 +224,7 @@ def main():
     parser.add_argument("--hex-vmem", help="Maximum NPU VMEM size limit in MB to allocate (GGML_HEXAGON_VMEM)")
     parser.add_argument("--hex-mbuf", help="Host buffer size limits in MB (supports K/M/G suffix): <dyn>[,<static>[,<total>]] (default: 512,1024,0) (GGML_HEXAGON_MBUF)")
     parser.add_argument("--hex-mm-select", help="Select MUL_MAT and MUL_MAT_ID kernel (GGML_HEXAGON_MM_SELECT) 3:HMX-W8A8,2:HMX,1:HVX,0:disable")
-    parser.add_argument("--hex-mm-fwht", help="Enable (1) or disable (0) online block-32 FWHT rotation in W8A8 HMX matmul (GGML_HEXAGON_MM_FWHT)")
+    parser.add_argument("--hex-mm-fwht", help="Online block-32 FWHT rotation in W8A8 HMX matmul: 0=disabled, 1=auto (default, Q6_K/Q8_0/F8_E4M3), 2=always (GGML_HEXAGON_MM_FWHT)")
     parser.add_argument("--hex-fa-select", help="Select Flash Attention kernel (GGML_HEXAGON_FA_SELECT) 3:HMX-W8A8,2:HMX,1:HVX,0:disable")
     parser.add_argument("--hex-fa-split", "--hex-fa-head-split", dest="hex_fa_split", help="Enable (1) or disable (0) Flash Attention head/team split (GGML_HEXAGON_FA_SPLIT)")
     parser.add_argument("--hex-li-select", help="Select Lightning Indexer kernel (GGML_HEXAGON_LI_SELECT) 2:HMX,1:HVX,0:disable")

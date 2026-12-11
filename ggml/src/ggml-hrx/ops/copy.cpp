@@ -1,4 +1,5 @@
 #include "ggml-hrx-ops.h"
+#include "kernels.h"
 
 #include <climits>
 #include <string>
@@ -59,8 +60,7 @@ bool ggml_hrx_op_cpy(ggml_backend_hrx_context * ctx, const ggml_tensor * node) {
     const int64_t       groups = stream ? ggml_hrx_stream_groups(ctx->device, n) : 0;
     if (groups > 0) {
         ggml_hrx_kernel_desc desc;
-        desc.file   = "copy/cpy_f32.loom";
-        desc.symbol = "ggml_cpy_f32_stream";
+        desc.symbol = ggml_hrx_kernels::cpy_f32_stream;
         desc.config.push_back(ggml_hrx_elementwise_wg_config(ctx->device));
         return ggml_hrx_dispatch(ctx, ggml_hrx_get_kernel(ctx->device, desc), { groups }, { n, groups }, { src, dst });
     }
@@ -71,8 +71,7 @@ bool ggml_hrx_op_cpy(ggml_backend_hrx_context * ctx, const ggml_tensor * node) {
     ggml_hrx_launch_strides(dst, ts);
 
     ggml_hrx_kernel_desc desc;
-    desc.file   = "copy/cpy_f32.loom";
-    desc.symbol = "ggml_cpy_f32";
+    desc.symbol = ggml_hrx_kernels::cpy_f32;
     desc.config = { { "ggml.cpy.dst_type", std::to_string(ggml_hrx_cpy_dst_code(dst->type)) } };
     desc.config.push_back(ggml_hrx_elementwise_wg_config(ctx->device));
     ggml_hrx_kernel * kernel = ggml_hrx_get_kernel(ctx->device, desc);
@@ -118,8 +117,7 @@ bool ggml_hrx_op_set_rows(ggml_backend_hrx_context * ctx, const ggml_tensor * no
     ggml_hrx_elem_strides(node, ds);
 
     ggml_hrx_kernel_desc desc;
-    desc.file   = "rows/set_rows_f32.loom";
-    desc.symbol = "ggml_set_rows_f32";
+    desc.symbol = ggml_hrx_kernels::set_rows_f32;
     desc.config = { { "ggml.set_rows.dst_type", std::to_string(ggml_hrx_cpy_dst_code(node->type)) } };
     desc.config.push_back(ggml_hrx_elementwise_wg_config(ctx->device));
     ggml_hrx_kernel * kernel = ggml_hrx_get_kernel(ctx->device, desc);

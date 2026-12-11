@@ -10,6 +10,7 @@
 #define GGML_COMMON_DECL_C
 #include "ggml-common.h"
 #include "htp-ctx.h"
+#include "dma-pipeline.h"
 #include "dma-queue.h"
 #include "htp-trace.h"
 #include "htp-ops.h"
@@ -1166,6 +1167,107 @@ static void ssm_conv_thread_f32_decode(const htp_thread_t * th, unsigned int nth
 }
 
 // Multi-token prefill worker (n_t > 1)
+struct ssm_conv_prefill_pipe_state {
+    const struct htp_ssm_conv_context * scctx;
+
+    dma_addr_t src0_data;
+    dma_addr_t dst_data;
+    float *    src0_T;
+    float *    src1_T;
+
+    uint32_t ir0;
+    uint32_t d_inner_per_hvx;
+    uint32_t d_inner_stride;
+    uint32_t d_inner_tile;
+    uint32_t d_conv;
+    uint32_t n_t;
+    uint32_t n_t_tile;
+    uint32_t n_s;
+
+    size_t src0_elem_size;
+    size_t dst_elem_size;
+    size_t raw_stride_bytes;
+    size_t src0_stride_inner_bytes;
+    size_t src0_stride_seq_bytes;
+    size_t dst_stride_token_bytes;
+    size_t dst_stride_seq_bytes;
+    size_t dst_vtcm_stride_bytes;
+
+    uint32_t seq;
+    uint32_t tile_off;
+    uint32_t t_off;
+};
+
+static bool ssm_conv_prefill_next_task(void * ctx, struct dma_pipe_task * task) {
+    struct ssm_conv_prefill_pipe_state * s = (struct ssm_conv_prefill_pipe_state *) ctx;
+    if (s->seq >= s->n_s) {
+        return false;
+    }
+
+    task->row = s->tile_off;
+    task->off = s->t_off;
+    task->len = MIN(s->n_t_tile, s->n_t - s->t_off);
+    task->aux = s->seq;
+
+    s->t_off += s->n_t_tile;
+    if (s->t_off >= s->n_t) {
+        s->t_off = 0;
+        s->tile_off += s->d_inner_tile;
+        if (s->tile_off >= s->d_inner_per_hvx) {
+            s->tile_off = 0;
+            s->seq++;
+        }
+    }
+    return true;
+}
+
+static void ssm_conv_prefill_push_in(dma_queue * dma_q, void * ctx, const struct dma_pipe_task * task, void * in_spad) {
+    const struct ssm_conv_prefill_pipe_state * s = (const struct ssm_conv_prefill_pipe_state *) ctx;
+
+    const uint32_t   tile_n    = MIN(s->d_inner_tile, s->d_inner_per_hvx - task->row);
+    const size_t     cur_row_b = (size_t) (s->d_conv - 1 + task->len) * s->src0_elem_size;
+    const dma_addr_t fetch_ddr = s->src0_data + (task->aux * s->src0_stride_seq_bytes +
+                                 (s->ir0 + task->row) * s->src0_stride_inner_bytes +
+                                 task->off * s->src0_elem_size);
+    dma_queue_push(dma_q, dma_make_data((uint8_t *) in_spad, fetch_ddr),
+                   s->raw_stride_bytes, s->src0_stride_inner_bytes, cur_row_b, tile_n);
+}
+
+static void __attribute__((noinline)) ssm_conv_prefill_compute(
+        void * ctx, const struct dma_pipe_task * task, void * out_spad, void * in_spad) {
+    struct ssm_conv_prefill_pipe_state * s     = (struct ssm_conv_prefill_pipe_state *) ctx;
+    const struct htp_ssm_conv_context *  scctx = s->scctx;
+
+    const uint32_t tile_off        = task->row;
+    const uint32_t cur_n_t         = task->len;
+    const uint32_t cur_ncs         = s->d_conv - 1 + cur_n_t;
+    const uint32_t tile_n          = MIN(s->d_inner_tile, s->d_inner_per_hvx - tile_off);
+    const uint32_t dst_tile_stride = hex_round_up(tile_n, VLEN_FP32);
+
+    float * restrict out = (float *) out_spad;
+
+    for (uint32_t cb = 0; cb < tile_n; cb += VLEN_FP32) {
+        const uint32_t  cb_n   = MIN(VLEN_FP32, tile_n - cb);
+        const uint8_t * raw_ch = (const uint8_t *) in_spad + (size_t) cb * s->raw_stride_bytes;
+        scctx->transpose_block_fn(raw_ch, s->src0_T, s->raw_stride_bytes, cur_ncs, cb_n);
+        scctx->prefill_dot_fn(s->src0_T, s->src1_T + tile_off + cb, out + cb,
+                              cur_n_t, s->d_conv, s->d_inner_stride, dst_tile_stride);
+    }
+
+    s->dst_vtcm_stride_bytes = scctx->epilogue_fn(out, cur_n_t, tile_n);
+}
+
+static void ssm_conv_prefill_push_out(dma_queue * dma_q, void * ctx, const struct dma_pipe_task * task, void * out_spad) {
+    const struct ssm_conv_prefill_pipe_state * s = (const struct ssm_conv_prefill_pipe_state *) ctx;
+
+    const uint32_t   tile_n  = MIN(s->d_inner_tile, s->d_inner_per_hvx - task->row);
+    const dma_addr_t dst_ddr = s->dst_data + (task->aux * s->dst_stride_seq_bytes +
+                               task->off * s->dst_stride_token_bytes +
+                               (s->ir0 + task->row) * s->dst_elem_size);
+    dma_queue_push(dma_q, dma_make_data(dst_ddr, (uint8_t *) out_spad),
+                   s->dst_stride_token_bytes, s->dst_vtcm_stride_bytes, (size_t) tile_n * s->dst_elem_size, task->len);
+}
+
 static void ssm_conv_thread_f32_prefill(const htp_thread_t * th, unsigned int nth, unsigned int ith, void * data) {
     struct htp_ssm_conv_context *             scctx   = (struct htp_ssm_conv_context *) data;
     struct htp_ops_context *                  octx    = scctx->octx;
@@ -1179,15 +1281,12 @@ static void ssm_conv_thread_f32_prefill(const htp_thread_t * th, unsigned int nt
 
     const uint32_t d_conv   = kparams->d_conv;
     const uint32_t n_t      = kparams->n_t;
+    const uint32_t n_t_tile = kparams->n_t_tile;
     const uint32_t n_s      = kparams->n_s;
-    const uint32_t ncs      = src0->ne[0];
+    const uint32_t ncs_tile = d_conv - 1 + n_t_tile;
     const bool     src0_f16 = (src0->type == HTP_TYPE_F16);
     const bool     src1_f16 = (src1->type == HTP_TYPE_F16);
     const bool     dst_f16  = (dst->type  == HTP_TYPE_F16);
-
-    const htp_ssm_conv_transpose_block_fn_t transpose_block_fn = scctx->transpose_block_fn;
-    const htp_ssm_conv_prefill_dot_fn_t     prefill_dot_fn     = scctx->prefill_dot_fn;
-    const htp_ssm_conv_epilogue_fn_t        epilogue_fn        = scctx->epilogue_fn;
 
     const size_t src0_elem_size = src0_f16 ? sizeof(__fp16) : sizeof(float);
     const size_t src1_elem_size = src1_f16 ? sizeof(__fp16) : sizeof(float);
@@ -1205,11 +1304,6 @@ static void ssm_conv_thread_f32_prefill(const htp_thread_t * th, unsigned int nt
     const uint32_t d_inner_stride  = hex_round_up(d_inner_per_hvx, VLEN_FP32);
     const uint32_t d_inner_tile    = scctx->d_inner_tile;
 
-    const size_t src0_stride_inner_bytes = src0->nb[1];
-    const size_t src0_stride_seq_bytes   = src0->nb[2];
-    const size_t dst_stride_token_bytes  = dst->nb[1];
-    const size_t dst_stride_seq_bytes    = dst->nb[2];
-
     uint8_t * src1_spad_base = VTCM_LAYOUT_PTR(uint8_t, scctx->vtcm_base, scctx->layout.off_src1) + ith * scctx->layout.src1_bytes_per_hvx;
     uint8_t * src0_spad_base = VTCM_LAYOUT_PTR(uint8_t, scctx->vtcm_base, scctx->layout.off_src0) + ith * scctx->layout.src0_bytes_per_hvx;
     uint8_t * dst_spad_base  = VTCM_LAYOUT_PTR(uint8_t, scctx->vtcm_base, scctx->layout.off_dst)  + ith * scctx->layout.dst_bytes_per_hvx;
@@ -1221,56 +1315,20 @@ static void ssm_conv_thread_f32_prefill(const htp_thread_t * th, unsigned int nt
     float * src1_raw = (float *) src1_spad_base;
     float * src1_T   = (float *) (src1_spad_base + weight_raw_size);
 
-    // src0 spad holds two raw tiles (fetch of tile n+1 overlaps compute of tile n) plus
-    // the transposed block. dst spad holds two tiles so a writeback can stay in flight.
-    const size_t raw_stride_bytes    = htp_ssm_conv_raw_stride_bytes(ncs, src0_elem_size);
+    const size_t raw_stride_bytes    = htp_ssm_conv_raw_stride_bytes(ncs_tile, src0_elem_size);
     const size_t src0_tile_raw_bytes = hex_round_up(d_inner_tile * raw_stride_bytes, 128);
-    const size_t dst_tile_bytes      = hex_round_up(d_inner_tile * n_t * sizeof(float), 128);
+    const size_t dst_tile_bytes      = hex_round_up(d_inner_tile * n_t_tile * sizeof(float), 128);
 
-    float * src0_tile_raw[2] = { (float *) src0_spad_base, (float *) (src0_spad_base + src0_tile_raw_bytes) };
-    float * src0_T           = (float *) (src0_spad_base + 2 * src0_tile_raw_bytes);
-
-    float * dst_tile[2] = { (float *) dst_spad_base, (float *) (dst_spad_base + dst_tile_bytes) };
+    void *  in_buf[2]  = { src0_spad_base, src0_spad_base + src0_tile_raw_bytes };
+    float * src0_T     = (float *) (src0_spad_base + 2 * src0_tile_raw_bytes);
+    void *  out_buf[2] = { dst_spad_base, dst_spad_base + dst_tile_bytes };
 
     struct htp_thread_trace * tr = th->trace;
 
-    const uint32_t n_tiles   = fastdiv(d_inner_per_hvx + d_inner_tile - 1, &kparams->div_d_inner_tile);
-    const uint32_t n_chunks  = n_s * n_tiles;
-    const size_t   row_bytes = (size_t) ncs * src0_elem_size;
-
-    uint32_t s_fetch        = 0;
-    uint32_t tile_off_fetch = 0;
-
-    // Chunk c fetches into src0_tile_raw[c & 1] and writes back from dst_tile[c & 1].
-    // Two fetches run ahead with dummy writeback pushes in prologue: W-2 F0 W-1 F1 W0 F2 ...
-    #define SSM_CONV_PUSH_FETCH(c)                                                                \
-        do {                                                                                      \
-            const uint32_t   cur_tile_n = MIN(d_inner_tile, d_inner_per_hvx - tile_off_fetch);    \
-            const dma_addr_t fetch_ddr  = src0->data + (s_fetch * src0_stride_seq_bytes +         \
-                                          (ir0 + tile_off_fetch) * src0_stride_inner_bytes);      \
-            dma_queue_push(dma_q,                                                                 \
-                           dma_make_data((uint8_t *) src0_tile_raw[(c) & 1], fetch_ddr),          \
-                           raw_stride_bytes, src0_stride_inner_bytes, row_bytes, cur_tile_n);     \
-            tile_off_fetch += d_inner_tile;                                                       \
-            if (tile_off_fetch >= d_inner_per_hvx) {                                              \
-                tile_off_fetch = 0;                                                               \
-                s_fetch++;                                                                        \
-            }                                                                                     \
-        } while (0)
-
-    // Queue weights and initial input tiles together so DDR reads overlap
     const dma_addr_t src1_ddr      = src1->data + (size_t) ir0 * d_conv * src1_elem_size;
     uint8_t *        src1_dma_dest = src1_f16 ? (uint8_t *) src1_T : (uint8_t *) src1_raw;
     dma_queue_push(dma_q, dma_make_data(src1_dma_dest, src1_ddr), weight_dma_bytes, weight_dma_bytes, weight_dma_bytes, 1);
-
-    dma_queue_push(dma_q, dma_make_data(dst->data, (uint8_t *) dst_tile[0]), 0, 0, 0, 0);
-    SSM_CONV_PUSH_FETCH(0);
-    if (n_chunks > 1) {
-        dma_queue_push(dma_q, dma_make_data(dst->data, (uint8_t *) dst_tile[1]), 0, 0, 0, 0);
-        SSM_CONV_PUSH_FETCH(1);
-    }
-
-    dma_queue_pop(dma_q);  // weights
+    dma_queue_pop(dma_q);
 
     // Unpack/transpose src1_raw into src1_T {d_conv, d_inner_stride}
     htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_W_PREP, (uint16_t) ir0);
@@ -1280,62 +1338,36 @@ static void ssm_conv_thread_f32_prefill(const htp_thread_t * th, unsigned int nt
     hvx_ssm_conv_unpack_to_T(src1_raw, src1_T, d_inner_per_hvx, d_inner_stride, d_conv);
     htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_W_PREP, (uint16_t) ir0);
 
-    const uint32_t C_TILE = VLEN_FP32;
+    struct ssm_conv_prefill_pipe_state state = {
+        .scctx                   = scctx,
+        .src0_data               = src0->data,
+        .dst_data                = dst->data,
+        .src0_T                  = src0_T,
+        .src1_T                  = src1_T,
+        .ir0                     = ir0,
+        .d_inner_per_hvx         = d_inner_per_hvx,
+        .d_inner_stride          = d_inner_stride,
+        .d_inner_tile            = d_inner_tile,
+        .d_conv                  = d_conv,
+        .n_t                     = n_t,
+        .n_t_tile                = n_t_tile,
+        .n_s                     = n_s,
+        .src0_elem_size          = src0_elem_size,
+        .dst_elem_size           = dst_elem_size,
+        .raw_stride_bytes        = raw_stride_bytes,
+        .src0_stride_inner_bytes = src0->nb[1],
+        .src0_stride_seq_bytes   = src0->nb[2],
+        .dst_stride_token_bytes  = dst->nb[1],
+        .dst_stride_seq_bytes    = dst->nb[2],
+        .dst_vtcm_stride_bytes   = 0,
+        .seq                     = 0,
+        .tile_off                = 0,
+        .t_off                   = 0,
+    };
 
-    uint32_t i3       = 0;
-    uint32_t tile_off = 0;
-
-    for (uint32_t c = 0; c < n_chunks; ++c) {
-        const uint32_t tile_n = MIN(d_inner_tile, d_inner_per_hvx - tile_off);
-
-        const float * restrict raw = src0_tile_raw[c & 1];
-        float * restrict       out = dst_tile[c & 1];
-
-        dma_queue_pop(dma_q);      // writeback of chunk c-2, frees dst_tile[c & 1]
-        dma_queue_pop(dma_q);      // fetch chunk c
-
-        // Channel block outer, token inner: the taps and the sliding window stay in
-        // registers, so a new output row costs one src0_T load.
-        const uint32_t dst_tile_stride = hex_round_up(tile_n, C_TILE);
-
-        for (uint32_t cb = 0; cb < tile_n; cb += C_TILE) {
-            const uint32_t cb_n = MIN(C_TILE, tile_n - cb);
-
-            htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_A_PREP, (uint16_t) tile_off);
-            const uint8_t * raw_ch = (const uint8_t *) raw + (size_t) cb * raw_stride_bytes;
-            transpose_block_fn(raw_ch, src0_T, raw_stride_bytes, ncs, cb_n);
-            htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_A_PREP, (uint16_t) tile_off);
-
-            const float * restrict wp = src1_T + tile_off + cb;
-            float * restrict       op = out + cb;
-
-            htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) tile_off);
-            prefill_dot_fn(src0_T, wp, op, n_t, d_conv, d_inner_stride, dst_tile_stride);
-            htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) tile_off);
-        }
-
-        htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) tile_off);
-        const size_t dst_vtcm_stride_bytes = epilogue_fn(out, n_t, tile_n);
-        htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) tile_off);
-
-        // Writeback dst_tile VTCM -> DDR via 2D DMA
-        dma_queue_push(dma_q, dma_make_data(dst->data + (i3 * dst_stride_seq_bytes + (size_t) (ir0 + tile_off) * dst_elem_size), (uint8_t *) out),
-                       dst_stride_token_bytes, dst_vtcm_stride_bytes, (size_t) tile_n * dst_elem_size, n_t);
-
-        if (c + 2 < n_chunks) {
-            SSM_CONV_PUSH_FETCH(c + 2);
-        }
-
-        tile_off += d_inner_tile;
-        if (tile_off >= d_inner_per_hvx) {
-            tile_off = 0;
-            i3++;
-        }
-    }
-
-    dma_queue_flush(dma_q);
-
-    #undef SSM_CONV_PUSH_FETCH
+    dma_pipe_io_run(dma_q, tr, &state, in_buf, out_buf,
+                    ssm_conv_prefill_next_task, ssm_conv_prefill_push_in,
+                    ssm_conv_prefill_compute, ssm_conv_prefill_push_out);
 
     FARF(HIGH, "ssm-conv-f32-prefill %d/%d: %ux%ux%ux%u (%u:%u) * %ux%ux%ux%u -> %ux%ux%ux%u\n",
          ith, nth, src0->ne[0], src0->ne[1], src0->ne[2], src0->ne[3], ir0, ir1,
@@ -1558,7 +1590,7 @@ int op_ssm_conv_f32(struct htp_ops_context * octx) {
         htp_ssm_conv_token_vtcm_layout_build(&L, d_inner_per_hvx, kparams->d_conv, kparams->n_t_tile,
                                              kparams->d_inner_tile, n_hvx, x_elem_size, dst_elem_size);
     } else {
-        htp_ssm_conv_vtcm_layout_build(&L, d_inner_per_hvx, kparams->d_conv, kparams->n_t,
+        htp_ssm_conv_vtcm_layout_build(&L, d_inner_per_hvx, kparams->d_conv, kparams->n_t_tile,
                                        kparams->d_inner_tile, n_hvx, src0_elem_size);
     }
 

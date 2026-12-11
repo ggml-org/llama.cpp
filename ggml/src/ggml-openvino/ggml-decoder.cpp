@@ -658,12 +658,13 @@ int GgmlOvDecoder::compute_op_case(const ggml_tensor * node) const {
                 const auto * concat = consumer->src[0];
                 if (concat->op == GGML_OP_CONCAT && concat->src[1]->op == GGML_OP_TRANSPOSE) {
                     const auto * seq = concat->src[1]->src[0];
-                    // LFM2 short convolutions gate the input first: transpose(mul(view(node), view(node))).
+                    // Short convolutions may gate two views of the same projection before transposing.
                     if (seq->op == GGML_OP_MUL && seq->src[0]->op == GGML_OP_VIEW && seq->src[0]->src[0] == node &&
                         seq->src[1]->op == GGML_OP_VIEW && seq->src[1]->src[0] == node) {
                         seq = node;
                     }
-                    recurrent_sequence = seq == node;
+                    // Mamba splits the convolution input from its packed projection.
+                    recurrent_sequence = seq == node || (seq->op == GGML_OP_VIEW && seq->src[0] == node);
                 } else if (concat->op == GGML_OP_CONT && concat->src[0]->op == GGML_OP_TRANSPOSE) {
                     const auto * cols = concat->src[0]->src[0];
                     recurrent_sequence = cols->op == GGML_OP_CONCAT && cols->op_params[0] == 1 && cols->src[1] == node;
@@ -939,6 +940,16 @@ int GgmlOvDecoder::compute_op_case(const ggml_tensor * node) const {
                 // packed [attn | state] output, sliced by the norm. 5: pre-scaled, as in 3; 2: not.
                 op_case = is_gdn_out_prescaled(node->src[0]->src[0]) ? 5 : 2;
             }
+        }
+        break;
+    }
+    case GGML_OP_MUL: {
+        const auto * norm = node->src[0];
+        const auto * weight = node->src[1];
+        if (norm->op == GGML_OP_RMS_NORM && norm->src[0]->op == GGML_OP_RESHAPE &&
+            weight->op == GGML_OP_NONE && weight->ne[0] == norm->ne[0] && weight->ne[1] == norm->ne[1] &&
+            weight->ne[1] > 1 && weight->ne[2] == 1 && weight->ne[3] == 1 && ggml_openvino_is_gpu()) {
+            return 1;
         }
         break;
     }
@@ -1846,8 +1857,10 @@ ov::PartialShape GgmlOvDecoder::get_graph_input_shape(const ggml_tensor * op,
             // Both masks are named "attn_inp_kq_mask", so tell them apart by tensor identity.
             const bool swa_mask = is_swa_mask(input);
             int attention_size = swa_mask ? m_model_params.ctx_per_seq_swa * m_model_params.n_seq : m_model_params.ctx;
-            const bool kv_window = m_is_prefill ? ggml_openvino_kv_slice_enabled() :
-                                                  ggml_openvino_npu_decode_bucket() > 0;
+            // A cacheless (encoder) graph has no KV window: its mask spans its own tokens (ctx_per_seq is the mask
+            // width), and attention_size stays unset.
+            const bool kv_window = !m_model_params.is_cacheless_attn &&
+                                   (m_is_prefill ? ggml_openvino_kv_slice_enabled() : ggml_openvino_npu_decode_bucket() > 0);
             if (kv_window) {
                 attention_size = swa_mask ? m_compute_params.attention_size_swa : m_compute_params.attention_size;
             }
@@ -1937,8 +1950,11 @@ ov::PartialShape GgmlOvDecoder::get_graph_input_shape(const ggml_tensor * op,
     if (dynamic_dim_index != -1 && (!m_is_static || m_model_is_splitted) && !kv_layout_4d) {
         input_shape[3 - dynamic_dim_index] = -1;
     }
+    // A static cacheless (encoder) graph pads K and V up to the mask width (TAG_NO_CACHE_PAD, see translate_pad), so
+    // its softmax mask keeps the width set above.
+    const bool static_cacheless = m_is_static && m_model_params.is_cacheless_attn;
     if (op->op == GGML_OP_SOFT_MAX && op->src[1] != nullptr && op->src[1]->op == GGML_OP_NONE &&
-        op->src[1]->flags & GGML_TENSOR_FLAG_INPUT && op->src[1] == input) {
+        op->src[1]->flags & GGML_TENSOR_FLAG_INPUT && op->src[1] == input && !static_cacheless) {
         // for softmax input mask, the shape is [1, 1, seq_active, seq_active], where seq_active is determined by the input active sequence length instead of the kv cache sequence length
         if (m_is_static) {
             const int64_t seq_active = m_is_prefill ? m_prefill_chunk_size : 1;
@@ -2064,6 +2080,19 @@ void GgmlOvDecoder::add_extra_inputs() {
     if (m_compute_params.token_len_per_seq != -1) {
         create_1d_input("token_len_per_seq", m_compute_params.token_len_per_seq);
     }
+    // whisper writes the decoder KV of a batch at kv_head, the slot whisper_kv_cache_find_slot() picked. With beam
+    // search that is often a free run inside the cache rather than its end, so the start of each such write (CPY
+    // op_case 5) is a runtime input. It is named by the node index: the tensor names of the first graph after the
+    // cache is (re)allocated differ from the later ones (the views are named before ggml names the cache leaf).
+    // The naive decoder calls this before the node list is built; its graphs have no such write.
+    for (size_t i = 0; i < m_node_info_list.size(); i++) {
+        const ggml_tensor * node = m_node_info_list[i].node;
+        if (node->op == GGML_OP_CPY && m_node_info_list[i].node_op_case == 5) {
+            const ggml_tensor * dst = node->src[1];
+            create_1d_input("kv_write_start_n" + std::to_string(i), static_cast<int64_t>(dst->view_offs / dst->nb[0]),
+                            /*force_parameter=*/true);
+        }
+    }
     if (m_is_static && m_is_prefill && ggml_openvino_npu_hfa_prefill_enabled()) {
         if (m_compute_params.n_seq_active != 1) {
             throw std::runtime_error("GGML_OPENVINO_NPU_HFA_PREFILL currently requires one active sequence");
@@ -2174,6 +2203,20 @@ void GgmlOvDecoder::add_extra_inputs() {
             const auto B = gdn->src[2]->ne[3];
             const ggml_tensor * rows = gdn->src[5];
             while (rows && (rows->op == GGML_OP_VIEW || rows->op == GGML_OP_RESHAPE)) rows = rows->src[0];
+            if (rows && rows->op == GGML_OP_NONE) {
+                // the states are read in place from the cache: take the gather that moves them into their cells
+                const ggml_tensor * bank = rows;
+                rows = nullptr;
+                for (int j = 0; j < m_cgraph->n_nodes && !rows; ++j) {
+                    const ggml_tensor * src = m_cgraph->nodes[j]->src[0];
+                    while (src && (src->op == GGML_OP_VIEW || src->op == GGML_OP_RESHAPE)) {
+                        src = src->src[0];
+                    }
+                    if (m_cgraph->nodes[j]->op == GGML_OP_GET_ROWS && src == bank) {
+                        rows = m_cgraph->nodes[j];
+                    }
+                }
+            }
             if (!rows || rows->op != GGML_OP_GET_ROWS) continue;
             rows = rows->src[1];
             while (rows && rows->op == GGML_OP_VIEW) rows = rows->src[0];
@@ -2464,6 +2507,7 @@ bool GgmlOvDecoder::is_kvcache_4d(const ggml_tensor * cache) const {
         }
         return true;
     };
+    int n_reads = 0;
     for (int i = 0; i < m_cgraph->n_nodes; i++) {
         const auto * node = m_cgraph->nodes[i];
         bool uses_cache = false;
@@ -2481,11 +2525,14 @@ bool GgmlOvDecoder::is_kvcache_4d(const ggml_tensor * cache) const {
         if (node->op == GGML_OP_VIEW && node->src[0] == cache && node->view_offs == 0 &&
             node->ne[0] * node->ne[1] == cache->ne[0] && node->nb[2] == cache->nb[1] && node->ne[3] == 1 &&
             feeds_only_permutes(node)) {
+            n_reads++;
             continue;
         }
         return false;
     }
-    return true;
+    // A cache read by several layers (gemma-4 KV sharing) is not read in place in the 4-D layout, and the GPU plugin
+    // runs the attention of those layers on its reference SDPA (gemma-4 E4B 45x slower with `-fa on`).
+    return n_reads <= 1;
 }
 
 bool GgmlOvDecoder::is_kvcache_token_rows(const ggml_tensor * cache) const {
@@ -2667,7 +2714,7 @@ std::shared_ptr<ov::Node> GgmlOvDecoder::create_weight_node(ggml_tensor * tensor
     // GGML_LOG_DEBUG("%s: creating new weight node for %s\n", __func__, tensor->name);
     static const std::set<ggml_type> weight_types = {GGML_TYPE_F32,  GGML_TYPE_F16,  GGML_TYPE_BF16, GGML_TYPE_Q8_0,
                                                      GGML_TYPE_Q4_0, GGML_TYPE_Q4_1, GGML_TYPE_Q5_0, GGML_TYPE_Q5_1, GGML_TYPE_Q4_K,
-                                                     GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_MXFP4};
+                                                     GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_MXFP4, GGML_TYPE_Q2_0};
     if (weight_types.find(tensor->type) == weight_types.end()) {
         throw std::runtime_error("Unexpected weight tensor type: " + std::string(tensor->name) + " with type " +
                                  ggml_type_name(tensor->type));
@@ -3419,6 +3466,32 @@ void GgmlOvDecoder::compute_node_dynamic_dims() {
                     }
                 }
                 if (m_node_dynamic_dims[node] == -1) {
+                    // A reshape can also split or merge the dynamic axis (e.g. the blockwise Hadamard rotation: [T, K] <-> [T * K / block, block]), so the stride match above finds nothing.
+                    // Take the output axis that spans the same elements: the axes above it are static, and the axes up to and including it hold as many elements as in the source.
+                    int64_t src_below = 1;
+                    for (int i = 0; i < dynamic_dim_idx; i++) {
+                        src_below *= node->src[0]->ne[i];
+                    }
+                    int64_t src_above = 1;
+                    for (int i = dynamic_dim_idx + 1; i < GGML_MAX_DIMS; i++) {
+                        src_above *= node->src[0]->ne[i];
+                    }
+                    const int64_t src_upto = src_below * node->src[0]->ne[dynamic_dim_idx];
+
+                    int64_t dst_below = 1;
+                    for (int i = 0; i < GGML_MAX_DIMS; i++) {
+                        int64_t dst_above = 1;
+                        for (int j = i + 1; j < GGML_MAX_DIMS; j++) {
+                            dst_above *= node->ne[j];
+                        }
+                        if (dst_above == src_above && dst_below * node->ne[i] == src_upto) {
+                            m_node_dynamic_dims[node] = i;
+                            break;
+                        }
+                        dst_below *= node->ne[i];
+                    }
+                }
+                if (m_node_dynamic_dims[node] == -1) {
                     GGML_LOG_WARN("ggml-openvino: cannot determine dynamic dim for RESHAPE node '%s'\n", node->name);
                 }
             }
@@ -3533,6 +3606,8 @@ void GgmlOvDecoder::compute_node_dynamic_dims() {
         case GGML_OP_TRI:
         case GGML_OP_REPEAT:
         case GGML_OP_DUP:
+        case GGML_OP_SQR:
+        case GGML_OP_SQRT:
         // Shape-preserving elementwise ops: the dynamic dim is unchanged from src[0].
         // DIV/CLAMP are used in the MoE routing-weight normalization
         // (sum_rows -> clamp -> div). If they are left untracked here the dynamic
@@ -3550,9 +3625,9 @@ void GgmlOvDecoder::compute_node_dynamic_dims() {
             m_node_dynamic_dims[node] = m_node_dynamic_dims[node->src[0]];
             break;
         case GGML_OP_SUM_ROWS:
+        case GGML_OP_MEAN:
         case GGML_OP_POOL_1D:
-            // SUM_ROWS/POOL_1D change only ggml axis 0 and preserve all other axes, so the
-            // dynamic dim is preserved unless it was axis 0.
+            // Only axis 0 changes. Preserve a dynamic dimension on any other axis.
             m_node_dynamic_dims[node] =
                 (m_node_dynamic_dims[node->src[0]] == 0) ? -1 : m_node_dynamic_dims[node->src[0]];
             break;
@@ -3562,7 +3637,6 @@ void GgmlOvDecoder::compute_node_dynamic_dims() {
             break;
         case GGML_OP_CPY:
         case GGML_OP_SUM:
-        case GGML_OP_MEAN:
         case GGML_OP_ARANGE:
             m_node_dynamic_dims[node] = -1;
             break;

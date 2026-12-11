@@ -366,7 +366,7 @@ public:
 
     const std::map<std::string, ggml_tensor *> & get_model_outputs() const { return m_model_outputs; }
 
-    virtual int get_ctx_size() const { return m_model_params.ctx; }
+    int get_ctx_size() const override { return m_model_params.ctx; }
 
     virtual int get_ctx_per_seq() const { return m_model_params.ctx_per_seq; }
 
@@ -616,8 +616,9 @@ public:
                op->src[0]->ne[1] == tensor->ne[1] && op->src[0]->ne[2] == 1 && op->src[0]->ne[3] == 1;
     }
 
+    // ROPE frequency factors that are a weight (a leaf). Factors computed in the graph stay a regular input.
     static bool is_rope_freqs_weight(const ggml_tensor * tensor, const ggml_tensor * op) {
-        return op->op == GGML_OP_ROPE && tensor == op->src[2];
+        return op->op == GGML_OP_ROPE && tensor == op->src[2] && tensor->op == GGML_OP_NONE;
     }
 
     static bool is_recurrent_cache(const ggml_tensor * tensor) {
