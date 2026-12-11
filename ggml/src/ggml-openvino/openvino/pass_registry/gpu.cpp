@@ -16,6 +16,7 @@ void register_gpu_passes(ov::pass::Manager & manager, const GraphTraits & traits
     (void) traits;
 
     manager.register_pass<pass::KeepSumSquareFP32>();
+    manager.register_pass<pass::GatherResidualAddends>();
 
     // MoE: fuse router + experts into MOECompressed. It has no CPU plugin implementation, so it is a GPU
     // pass. GGML_OPENVINO_MOE_OP=0 keeps the unfused GatherMatmul path for fallback/debugging.

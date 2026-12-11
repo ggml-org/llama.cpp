@@ -4975,6 +4975,48 @@ struct test_l2_clip : public test_case {
     }
 };
 
+// the relative-position bias of Inkling 2: w padded with zero rows, times r, minus one sink value per column
+struct test_rel_bias : public test_case {
+    const int64_t K;
+    const int64_t n_rows;
+    const int     n_pad;
+    const int64_t n_head;
+    const int64_t n_tokens;
+    const int     n_pad_before; // zero rows before w, which the fusion does not handle
+    const int     n_pad_k;      // zero columns after the K values of w, which the fusion does not handle
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "REL_BIAS";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    double max_nmse_err() override {
+        return 5e-4;
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR7(K, n_rows, n_pad, n_head, n_tokens, n_pad_before, n_pad_k);
+    }
+
+    test_rel_bias(int64_t K = 16, int64_t n_rows = 1024, int n_pad = 1, int64_t n_head = 24, int64_t n_tokens = 1, int n_pad_before = 0, int n_pad_k = 0)
+        : K(K), n_rows(n_rows), n_pad(n_pad), n_head(n_head), n_tokens(n_tokens), n_pad_before(n_pad_before), n_pad_k(n_pad_k) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * w = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, n_rows);
+        ggml_set_name(w, "w");
+        ggml_tensor * r = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, K + n_pad_k, n_head, n_tokens);
+        ggml_set_name(r, "r");
+        ggml_tensor * s = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, n_head, n_tokens);
+        ggml_set_name(s, "s");
+
+        ggml_tensor * out = ggml_sub(ctx, ggml_mul_mat(ctx, ggml_pad_ext(ctx, w, 0, n_pad_k, n_pad_before, n_pad, 0, 0, 0, 0), r), s);
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
 // the causal short conv of Inkling 2 as convolve() builds it: CONCAT(past, cur^T), the state store (a CPY of the last
 // columns, or SET_ROWS of the windows of n_slots rollback slots), SSM_CONV, the optional input-dependent taps of H heads,
 // the residual ADD and SCALE, and an optional residual add after it. with in_place, past is read from the state cell it
@@ -5152,6 +5194,7 @@ struct test_depth_mix : public test_case {
 struct test_loop_ctrl : public test_case {
     const int64_t n, r, T;
     const int views; // 1: msg is a copy of a column of a [4, n, T] tensor as build_layer() makes it, 2: cur is one too
+    const bool in_place;
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
@@ -5159,24 +5202,33 @@ struct test_loop_ctrl : public test_case {
     }
 
     bool run_whole_graph() override { return true; }
+    bool use_weight_context() override { return in_place; }
 
     std::string vars() override {
-        return VARS_TO_STR4(n, r, T, views);
+        return VARS_TO_STR5(n, r, T, views, in_place);
     }
 
-    test_loop_ctrl(int64_t n = 2304, int64_t r = 64, int64_t T = 1, int views = 0) : n(n), r(r), T(T), views(views) {}
+    test_loop_ctrl(int64_t n = 2304, int64_t r = 64, int64_t T = 1, int views = 0, bool in_place = false) :
+        n(n), r(r), T(T), views(views), in_place(in_place) {}
 
     double max_nmse_err() override {
         return 5e-3;
     }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
+        return build_graph(ctx, ctx);
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx, ggml_context * ctx_weights) override {
         ggml_tensor * x = views ? ggml_scale(ctx, ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 4, n, T), 1.0f) : nullptr;
         auto column = [&](int j) {
             return ggml_reshape_2d(ctx, ggml_cont(ctx, ggml_view_3d(ctx, x, 1, n, T, x->nb[1], x->nb[2], j*x->nb[0])), n, T);
         };
 
-        ggml_tensor * cur = views == 2 ? column(1) : ggml_scale(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, T), 1.0f);
+        // in a model dst lands on cur because ggml-alloc reuses its buffer, which is hard to reproduce here,
+        // so in_place makes SUB a view of cur instead, which ggml_can_fuse_subgraph allows only for a weight
+        ggml_tensor * cur = in_place ? ggml_new_tensor_2d(ctx_weights, GGML_TYPE_F32, n, T) :
+            views == 2 ? column(1) : ggml_scale(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, T), 1.0f);
         ggml_tensor * msg = views >= 1 ? column(2) : ggml_scale(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, T), 1.0f);
         ggml_tensor * wd  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2*n, r);
         ggml_tensor * wg  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, r, n);
@@ -5191,7 +5243,9 @@ struct test_loop_ctrl : public test_case {
         ggml_tensor * gain   = ggml_tanh(ctx, ggml_mul_mat(ctx, wg, gate));
         ggml_tensor * forget = ggml_tanh(ctx, ggml_mul_mat(ctx, wf, gate));
 
-        ggml_tensor * out = ggml_add(ctx, ggml_sub(ctx, cur, ggml_mul(ctx, forget, cur)), ggml_mul(ctx, gain, msg));
+        ggml_tensor * fc  = ggml_mul(ctx, forget, cur);
+        ggml_tensor * gm  = ggml_mul(ctx, gain, msg);
+        ggml_tensor * out = in_place ? ggml_add_inplace(ctx, ggml_sub_inplace(ctx, cur, fc), gm) : ggml_add(ctx, ggml_sub(ctx, cur, fc), gm);
         ggml_set_name(out, "out");
         return out;
     }
@@ -5313,6 +5367,9 @@ struct test_dsv4_hc : public test_case {
 
     void initialize_tensors(ggml_context * ctx) override {
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (ggml_is_view_op(t->op)) {
+                continue;
+            }
             const std::string name = ggml_get_name(t);
             float lo;
             float hi;
@@ -5321,14 +5378,20 @@ struct test_dsv4_hc : public test_case {
                 continue;
             }
 
-            GGML_ASSERT(t->type == GGML_TYPE_F32);
+            GGML_ASSERT(t->type == GGML_TYPE_F32 || t->type == GGML_TYPE_BF16);
             std::mt19937 rng(tensor_seed(t));
             std::uniform_real_distribution<float> dist(lo, hi);
             std::vector<float> data(ggml_nelements(t));
             for (float & v : data) {
                 v = dist(rng);
             }
-            ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(float));
+            if (t->type == GGML_TYPE_BF16) {
+                std::vector<ggml_bf16_t> data_bf16(data.size());
+                ggml_fp32_to_bf16_row(data.data(), data_bf16.data(), data.size());
+                ggml_backend_tensor_set(t, data_bf16.data(), 0, data_bf16.size()*sizeof(ggml_bf16_t));
+            } else {
+                ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(float));
+            }
         }
     }
 };
@@ -5371,6 +5434,7 @@ struct test_dsv4_hc_pre : public test_dsv4_hc {
     const int64_t n_hc;
     const int64_t n_tokens;
     const bool    gated;
+    const ggml_type type;
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
@@ -5378,23 +5442,23 @@ struct test_dsv4_hc_pre : public test_dsv4_hc {
     }
 
     std::string vars() override {
-        return VARS_TO_STR4(n_embd, n_hc, n_tokens, gated);
+        return VARS_TO_STR5(type, n_embd, n_hc, n_tokens, gated);
     }
 
-    test_dsv4_hc_pre(int64_t n_embd = 31, int64_t n_hc = 4, int64_t n_tokens = 17, bool gated = false)
-        : n_embd(n_embd), n_hc(n_hc), n_tokens(n_tokens), gated(gated) {}
+    test_dsv4_hc_pre(int64_t n_embd = 31, int64_t n_hc = 4, int64_t n_tokens = 17, bool gated = false, ggml_type type = GGML_TYPE_F32)
+        : n_embd(n_embd), n_hc(n_hc), n_tokens(n_tokens), gated(gated), type(type) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
-        ggml_tensor * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, n_hc, n_tokens);
+        ggml_tensor * x = ggml_new_tensor_3d(ctx, type, n_embd, n_hc, n_tokens);
         ggml_set_name(x, "x");
 
         if (gated) {
-            ggml_tensor * gate = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, n_hc, n_tokens);
+            ggml_tensor * gate = ggml_new_tensor_3d(ctx, type, n_embd, n_hc, n_tokens);
             ggml_set_name(gate, "gate");
 
             out = ggml_dsv4_hc_pre_gated(ctx, x, gate, 1.0f/n_hc);
         } else {
-            ggml_tensor * weights = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_hc, n_tokens);
+            ggml_tensor * weights = ggml_new_tensor_2d(ctx, type, n_hc, n_tokens);
             ggml_set_name(weights, "weights");
 
             out = ggml_dsv4_hc_pre(ctx, x, weights);
@@ -5409,6 +5473,9 @@ struct test_dsv4_hc_post : public test_dsv4_hc {
     const int64_t n_tokens;
     const bool    identity;
     const bool    gated;
+    const bool    gate_prescaled;
+    const ggml_type type;
+    const bool    merged;
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
@@ -5416,36 +5483,96 @@ struct test_dsv4_hc_post : public test_dsv4_hc {
     }
 
     std::string vars() override {
-        return VARS_TO_STR4(n_embd, n_tokens, identity, gated);
+        return VARS_TO_STR7(type, n_embd, n_tokens, identity, gated, gate_prescaled, merged);
     }
 
-    // gated: post = 2*sigmoid(post/hc), as qwen4exp builds it, so backends can fuse the chain
+    // gated: post = 2*sigmoid(post/hc) if gate_prescaled, else post = 2*sigmoid(post) as qwen4exp builds it now, so backends can fuse the chain
+    // merged: post is a strided view of a wider tensor, as qwen4exp builds it with merged down_inject weights
     bool run_whole_graph() override { return gated; }
 
-    test_dsv4_hc_post(int64_t n_embd = 31, int64_t n_tokens = 17, bool identity = false, bool gated = false)
-        : n_embd(n_embd), n_tokens(n_tokens), identity(identity), gated(gated) {}
+    double max_nmse_err() override {
+        // with BF16 the CPU rounds the gate chain after each op, a fused kernel keeps it in F32
+        return type == GGML_TYPE_BF16 && gated ? 1e-4 : test_case::max_nmse_err();
+    }
+
+    test_dsv4_hc_post(int64_t n_embd = 31, int64_t n_tokens = 17, bool identity = false, bool gated = false, bool gate_prescaled = true, ggml_type type = GGML_TYPE_F32, bool merged = false)
+        : n_embd(n_embd), n_tokens(n_tokens), identity(identity), gated(gated), gate_prescaled(gate_prescaled), type(type), merged(merged) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
-        ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_tokens);
+        ggml_tensor * x = ggml_new_tensor_2d(ctx, type, n_embd, n_tokens);
         ggml_set_name(x, "x");
 
-        ggml_tensor * residual = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, hc, n_tokens);
+        ggml_tensor * residual = ggml_new_tensor_3d(ctx, type, n_embd, hc, n_tokens);
         ggml_set_name(residual, "residual");
 
-        ggml_tensor * post = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hc, n_tokens);
-        ggml_set_name(post, "post");
+        ggml_tensor * post;
+        if (merged) {
+            // the last hc columns of each row of [32 + hc, n_tokens]
+            ggml_tensor * down_inject = ggml_new_tensor_2d(ctx, type, 32 + hc, n_tokens);
+            ggml_set_name(down_inject, "post");
+            post = ggml_view_2d(ctx, down_inject, hc, n_tokens, down_inject->nb[1], ggml_row_size(type, 32));
+        } else {
+            post = ggml_new_tensor_2d(ctx, type, hc, n_tokens);
+            ggml_set_name(post, "post");
+        }
 
         if (gated) {
-            post = ggml_scale(ctx, ggml_sigmoid(ctx, ggml_scale(ctx, post, 1.0f / (float) hc)), 2.0f);
+            ggml_tensor * gate_in = gate_prescaled ? ggml_scale(ctx, post, 1.0f / (float) hc) : post;
+            post = ggml_scale(ctx, ggml_sigmoid(ctx, gate_in), 2.0f);
         }
 
         ggml_tensor * comb = nullptr;
         if (!identity) {
-            comb = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, hc, hc, n_tokens);
+            comb = ggml_new_tensor_3d(ctx, type, hc, hc, n_tokens);
             ggml_set_name(comb, "comb");
         }
 
         out = ggml_dsv4_hc_post(ctx, x, residual, post, comb);
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
+// MUL -> ADD -> SIGMOID -> SCALE of the pre/post weights, used by HC_PRE and HC_POST
+struct test_dsv4_hc_weights : public test_case {
+    const int64_t n_embd;
+    const int64_t n_tokens;
+    const bool    add_self; // ADD(m, m) of the MUL output, must not be fused
+
+    test_dsv4_hc_weights(int64_t n_embd = 31, int64_t n_tokens = 17, bool add_self = false)
+        : n_embd(n_embd), n_tokens(n_tokens), add_self(add_self) {}
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "DSV4_HC_WEIGHTS";
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR3(n_embd, n_tokens, add_self);
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        constexpr int64_t n_hc  = 4;
+        constexpr int64_t n_mix = (2 + n_hc)*n_hc;
+
+        ggml_tensor * x     = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, n_hc, n_tokens);
+        ggml_tensor * mixes = ggml_scale(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_mix, n_tokens), 0.5f);
+        ggml_tensor * scale = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 3);
+        ggml_tensor * base  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_mix);
+
+        ggml_tensor * w[2];
+        for (int i = 0; i < 2; ++i) {
+            ggml_tensor * cur = ggml_view_2d(ctx, mixes, n_hc, n_tokens, mixes->nb[1], i*n_hc*sizeof(float));
+            cur  = ggml_mul(ctx, cur, ggml_view_1d(ctx, scale, 1, i*sizeof(float)));
+            cur  = ggml_add(ctx, cur, add_self ? cur : ggml_view_1d(ctx, base, n_hc, i*n_hc*sizeof(float)));
+            cur  = ggml_sigmoid(ctx, cur);
+            w[i] = i == 0 ? ggml_scale_bias(ctx, cur, 1.0f, 0.25f) : ggml_scale(ctx, cur, 2.0f);
+        }
+
+        ggml_tensor * comb = ggml_dsv4_hc_comb(ctx, mixes, scale, base, 1e-6f, 4);
+        ggml_tensor * out  = ggml_dsv4_hc_post(ctx, ggml_dsv4_hc_pre(ctx, x, w[0]), x, w[1], comb);
         ggml_set_name(out, "out");
         return out;
     }
@@ -10944,6 +11071,42 @@ struct test_flash_attn_ext : public test_case {
     }
 };
 
+struct test_flash_attn_ext_swa : public test_flash_attn_ext {
+    const int64_t n_swa;
+    const int64_t pos_shift;
+    const bool hole_blocks;
+
+    test_flash_attn_ext_swa(int64_t nh, int64_t gqa, int64_t kv, int64_t nb, int64_t n_swa, int64_t pos_shift = 0, bool hole_blocks = false)
+        : test_flash_attn_ext(128, 128, nh, {gqa, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 2, 1, 3}),
+          n_swa(n_swa), pos_shift(pos_shift), hole_blocks(hole_blocks) {
+        GGML_ASSERT(kv > 0 && nb > 0 && nb <= kv);
+        GGML_ASSERT(n_swa >= 0 && n_swa <= kv && pos_shift >= 0 && pos_shift < kv);
+    }
+
+    std::string vars() override {
+        return test_flash_attn_ext::vars() + "," + VARS_TO_STR3(n_swa, pos_shift, hole_blocks);
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_flash_attn_ext::initialize_tensors(ctx);
+        ggml_tensor * m = ggml_get_tensor(ctx, "m");
+        std::vector<ggml_fp16_t> data(ggml_nelements(m), ggml_fp32_to_fp16(-INFINITY));
+
+        // Rotate logical key positions into physical cache slots without a sparse attention hint.
+        for (int64_t iq = 0; iq < nb; ++iq) {
+            const int64_t pos_q = kv - nb + iq;
+            for (int64_t ik = std::max<int64_t>(0, pos_q - n_swa + 1); ik <= pos_q; ++ik) {
+                if (hole_blocks && (ik/64)%3 == 1) {
+                    continue;
+                }
+                data[iq*kv + (ik + pos_shift)%kv] = ggml_fp32_to_fp16(0.0f);
+            }
+        }
+
+        ggml_backend_tensor_set(m, data.data(), 0, data.size()*sizeof(ggml_fp16_t));
+    }
+};
+
 // large Q values, so the online softmax has to rescale the partial results
 struct test_flash_attn_ext_large_logits : public test_flash_attn_ext {
     static constexpr int q_range = 20;
@@ -11960,6 +12123,62 @@ struct test_top_k_mask : public test_case {
     }
 };
 
+// GGML_OP_CUSTOM: the internal op "ggml_internal_top_k_rows" (qwen4exp QSA), the inputs of test_top_k_mask,
+// the result is a list of cells per group of n_group rows or the mask of each row over its group's list
+struct test_top_k_rows : public test_top_k_mask {
+    const ggml_type type_res;
+    const int64_t   n_pad;
+    const int64_t   n_group;
+
+    std::string vars() override {
+        return VARS_TO_STR11(type_res, n_kv, n_blk, n_pick, n_top, n_extra, score, nb, ns, n_pad, n_group);
+    }
+
+    test_top_k_rows(ggml_type type_res = GGML_TYPE_I32, int64_t n_kv = 256, int64_t n_blk = 4, int64_t n_pick = 64,
+            int64_t n_top = 16, int64_t n_extra = 3, bool score = true, int64_t nb = 32, int64_t ns = 1, int64_t n_pad = 5,
+            bool real = false, int64_t n_group = 1)
+        : test_top_k_mask(GGML_TYPE_F16, n_kv, n_blk, n_pick, n_top, n_extra, score, nb, 1, ns, real), type_res(type_res), n_pad(n_pad),
+          n_group(n_group) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * top_k = ggml_new_tensor_4d(ctx, GGML_TYPE_I32, n_top, nb, 1, ns);
+        ggml_set_name(top_k, "top_k");
+
+        ggml_tensor * s = nullptr;
+        if (score) {
+            s = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, n_pick, nb, 1, ns);
+            ggml_set_name(s, "score");
+        }
+
+        ggml_tensor * blocks = nullptr;
+        if (n_blk > 0) {
+            blocks = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_blk, n_pick);
+            ggml_set_name(blocks, "blocks");
+        }
+
+        ggml_tensor * extra = nullptr;
+        if (n_extra > 0) {
+            extra = ggml_new_tensor_4d(ctx, GGML_TYPE_I32, n_extra, nb, 1, ns);
+            ggml_set_name(extra, "extra");
+        }
+
+        const int64_t n_list = n_group == 1 ? n_top : std::min(n_pick, n_group*n_top);
+        const int64_t n_res  = n_list*std::max<int64_t>(n_blk, 1) + n_group*n_extra + n_pad;
+
+        const int64_t n_grp1 = (nb + n_group - 1)/n_group;
+        const int64_t ne1    = type_res == GGML_TYPE_I32 ? n_grp1 : n_grp1*n_group;
+
+        ggml_tensor * args[] = { top_k, s, blocks, extra };
+        ggml_tensor * out = ggml_custom_4d(ctx, type_res, n_res, ne1, 1, ns, args, 4, nullptr, GGML_N_TASKS_MAX,
+                const_cast<char *>("ggml_internal_top_k_rows"));
+        const int32_t params[2] = { (int32_t) n_kv, (int32_t) n_group };
+        memcpy(&out->op_params[GGML_INTERNAL_OP_PARAMS], params, sizeof(params));
+        ggml_set_name(out, "out");
+
+        return out;
+    }
+};
+
 // Deserializable generic test case
 struct input_tensor {
     ggml_type type;
@@ -12763,6 +12982,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             }
         }
     }
+    for (int64_t n_tokens : { 1, 3, 32 }) {
+        test_cases.emplace_back(new test_rel_bias(16, 1024, 1, 24, n_tokens));
+    }
+    test_cases.emplace_back(new test_rel_bias(16, 33, 0, 3, 2));
+    test_cases.emplace_back(new test_rel_bias(4, 7, 4, 63, 8201));     // several column tiles per block and a partial last tile
+    test_cases.emplace_back(new test_rel_bias(5, 37, 1, 6, 11));       // K < 16 and a partial last column tile
+    test_cases.emplace_back(new test_rel_bias(17, 50, 1, 6, 3));       // K > 16 takes the unfused path, the case checks only the result
+    test_cases.emplace_back(new test_rel_bias(16, 50, 1, 6, 3, 1));    // a zero row before w takes the unfused path, the case checks only the result
+    test_cases.emplace_back(new test_rel_bias(16, 50, 1, 6, 3, 0, 1)); // a zero column after the K values of w takes the unfused path, the case checks only the result
     for (int64_t H : { 0, 8 }) {
         for (int64_t n_slots : { 0, 4 }) {
             for (bool res : { false, true }) {
@@ -12818,6 +13046,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
         test_cases.emplace_back(new test_loop_ctrl(257, 40, 3, views));
     }
+    // dst is cur itself, with cur read directly and msg read directly or from its column
+    for (int views : { 0, 1 }) {
+        test_cases.emplace_back(new test_loop_ctrl(2304, 64, 4, views, true));
+    }
 
     test_cases.emplace_back(new test_dsv4_hc_comb(1, 1));
     test_cases.emplace_back(new test_dsv4_hc_comb(17, 4));
@@ -12835,11 +13067,18 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_dsv4_hc_pre(4096, 4, 21));
     test_cases.emplace_back(new test_dsv4_hc_pre(31, 4, 17, true));
     test_cases.emplace_back(new test_dsv4_hc_pre(4096, 4, 21, true));
+    test_cases.emplace_back(new test_dsv4_hc_pre(31, 4, 17, false, GGML_TYPE_BF16));
+    test_cases.emplace_back(new test_dsv4_hc_pre(31, 4, 17, true,  GGML_TYPE_BF16));
     for (int64_t n_hc : {1, 2, 3, 5, 8, 65}) {
         test_cases.emplace_back(new test_dsv4_hc_pre(128, n_hc, 17));
         test_cases.emplace_back(new test_dsv4_hc_pre(128, n_hc, 17, true));
     }
 
+    for (int64_t n_tokens : { 1, 7, 257 }) {
+        test_cases.emplace_back(new test_dsv4_hc_weights(31,   n_tokens));
+        test_cases.emplace_back(new test_dsv4_hc_weights(4096, n_tokens));
+        test_cases.emplace_back(new test_dsv4_hc_weights(31,   n_tokens, true));
+    }
     test_cases.emplace_back(new test_dsv4_hc_post(1, 1));
     test_cases.emplace_back(new test_dsv4_hc_post(31, 17));
     test_cases.emplace_back(new test_dsv4_hc_post(128, 257));
@@ -12851,6 +13090,18 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_dsv4_hc_post(31, 17, false, true));
     test_cases.emplace_back(new test_dsv4_hc_post(4096, 1));             // DeepSeek-V4-Flash decode
     test_cases.emplace_back(new test_dsv4_hc_post(2560, 1, true, true)); // Qwen4-Exp decode
+    test_cases.emplace_back(new test_dsv4_hc_post(31, 17, true, true, false));   // sigmoid -> scale gate chain
+    test_cases.emplace_back(new test_dsv4_hc_post(31, 17, false, true, false));
+    test_cases.emplace_back(new test_dsv4_hc_post(2048, 21, true, true, false)); // Qwen4-35B-A3B prompt
+    test_cases.emplace_back(new test_dsv4_hc_post(2048, 1, true, true, false));  // Qwen4-35B-A3B decode
+    for (bool identity : {false, true}) {
+        for (bool gated : {false, true}) {
+            test_cases.emplace_back(new test_dsv4_hc_post(31, 17, identity, gated, true, GGML_TYPE_BF16));
+        }
+    }
+    // the sigmoid -> scale gate chain on a strided post, as qwen4exp builds it
+    test_cases.emplace_back(new test_dsv4_hc_post(31, 17, true, true, false, GGML_TYPE_F32,  true));
+    test_cases.emplace_back(new test_dsv4_hc_post(31, 17, true, true, false, GGML_TYPE_BF16, true));
     for (int64_t n_embd : {96, 256}) {
         for (int64_t n_tokens : {1, 64}) {
             test_cases.emplace_back(new test_dsv4_hc_chain(GGML_TYPE_Q4_0, n_embd, n_tokens, true,  true));
@@ -12885,6 +13136,32 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         // one mask row for all rows and streams (QSA)
         test_cases.emplace_back(new test_top_k_mask(type, 1001, 4, 70, 16, 3, true, 7, 1, 1, false, true));
         test_cases.emplace_back(new test_top_k_mask(type, 512, 8, 16, 32, 7, true, 5, 1, 4, false, true));
+    }
+
+    for (ggml_type type : {GGML_TYPE_I32, GGML_TYPE_F16, GGML_TYPE_F32}) {
+        test_cases.emplace_back(new test_top_k_rows(type));
+        test_cases.emplace_back(new test_top_k_rows(type, 1001, 4, 70, 16, 3, true, 7, 1, 0));
+        test_cases.emplace_back(new test_top_k_rows(type, 512, 8, 16, 32, 7, true, 5, 4, 37));
+        test_cases.emplace_back(new test_top_k_rows(type, 256, 0, 0, 16, 0, false, 32, 1, 0));
+        test_cases.emplace_back(new test_top_k_rows(type, 1024, 4, 200, 32, 5, false, 3, 2, 11));
+        // QSA decode: 512 pools of 4 cells and 3 tail cells, padded to 2304
+        test_cases.emplace_back(new test_top_k_rows(type, 8192, 4, 2048, 512, 3, true, 1, 1, 253, true));
+        test_cases.emplace_back(new test_top_k_rows(type, 8192, 4, 2048, 512, 3, true, 4, 1, 253));
+        // one list per group of rows
+        test_cases.emplace_back(new test_top_k_rows(type, 256, 4, 64, 16, 3, true, 32, 1, 5, false, 8));
+        test_cases.emplace_back(new test_top_k_rows(type, 1001, 4, 70, 16, 3, true, 8, 1, 0, false, 4));
+        test_cases.emplace_back(new test_top_k_rows(type, 512, 8, 16, 32, 7, true, 10, 4, 37, false, 2));
+        test_cases.emplace_back(new test_top_k_rows(type, 256, 0, 0, 16, 0, false, 32, 1, 0, false, 8));
+        test_cases.emplace_back(new test_top_k_rows(type, 1024, 4, 200, 32, 5, false, 6, 2, 11, false, 3));
+        test_cases.emplace_back(new test_top_k_rows(type, 4096, 4, 1024, 16, 3, true, 64, 1, 7, false, 32));
+        // a partial last group
+        test_cases.emplace_back(new test_top_k_rows(type, 256, 4, 64, 16, 3, true, 10, 1, 5, false, 4));
+        test_cases.emplace_back(new test_top_k_rows(type, 1001, 4, 70, 16, 3, true, 13, 2, 0, false, 8));
+        test_cases.emplace_back(new test_top_k_rows(type, 256, 0, 0, 16, 2, false, 3, 1, 1, false, 8));
+        // QSA prefill: 8 tokens per list
+        test_cases.emplace_back(new test_top_k_rows(type, 32768, 4, 8192, 512, 3, true, 64, 1, 232, false, 8));
+        test_cases.emplace_back(new test_top_k_rows(type, 32768, 4, 8192, 512, 3, true, 16, 1, 232, true, 8));
+        test_cases.emplace_back(new test_top_k_rows(type, 32768, 4, 8192, 512, 3, true, 21, 1, 232, true, 8));
     }
 
     // glu ops
@@ -13320,6 +13597,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_conv_2d({ 19, 17, 16, 3 }, { 3, 3, 16, 33 }, GGML_TYPE_F16, 2, 3, 4, 2, 2, 1));
     test_cases.emplace_back(new test_conv_2d({ 13, 11, 16, 3 }, { 1, 1, 16, 33 }, GGML_TYPE_F16, 1, 1, 0, 0, 1, 1));
     test_cases.emplace_back(new test_conv_2d({ 19, 17, 8, 2 }, { 3, 3, 8, 17 }, GGML_TYPE_F16, 1, 1, 1, 1, 1, 1, false, 1));
+    // short output rows: 32 output pixels span more than 4 rows
+    for (int64_t W : { 2, 3, 5, 7, 9, 10, 11, 12, 20 }) {
+        test_cases.emplace_back(new test_conv_2d({ W, 8, 3, 2 }, { 3, 3, 3, 32 }, GGML_TYPE_F16, 1, 1, 1, 1, 1, 1, false));
+        test_cases.emplace_back(new test_conv_2d({ W, 8, 3, 2 }, { 3, 3, 3, 32 }, GGML_TYPE_F16, 1, 1, 1, 1, 1, 1, true));
+    }
 
     // Small versions of diffusion model convolutions (UNet and VAE blocks):
     // channel counts that are multiples of 16, odd spatial sizes and output
@@ -13373,6 +13655,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 
     test_cases.emplace_back(new test_conv_2d_dw({17, 34, 9, 1}, {3, 3, 1, 9},  GGML_TYPE_F16, 1, 0, 1, false));
     test_cases.emplace_back(new test_conv_2d_dw({17, 34, 9, 1}, {3, 3, 1, 9},  GGML_TYPE_F16, 1, 0, 1, true));
+    test_cases.emplace_back(new test_conv_2d_dw({17, 34, 9, 1}, {3, 3, 1, 9},  GGML_TYPE_BF16, 1, 0, 1, false));
+    test_cases.emplace_back(new test_conv_2d_dw({17, 34, 9, 1}, {3, 3, 1, 9},  GGML_TYPE_BF16, 1, 0, 1, true));
+    // dilated kernel, as used by the qwen4exp PLE conv
+    test_cases.emplace_back(new test_conv_2d_dw({32, 8, 64, 1}, {3, 3, 1, 64}, GGML_TYPE_BF16, 1, 0, 3, false));
+    test_cases.emplace_back(new test_conv_2d_dw({32, 8, 64, 1}, {3, 3, 1, 64}, GGML_TYPE_F16, 1, 0, 3, false));
+    // one-row images and a 4x1 kernel, the shape of the qwen4exp PLE conv
+    test_cases.emplace_back(new test_conv_2d_dw({41, 1, 64, 2}, {4, 1, 1, 64}, GGML_TYPE_F16, 1, 0, 3, false));
     // 5x5 s=1 p=2 d=1 (dedicated HTP kernel)
     test_cases.emplace_back(new test_conv_2d_dw({32, 24, 16, 1}, {5, 5, 1, 16}, GGML_TYPE_F16, 1, 2, 1, false));
     test_cases.emplace_back(new test_conv_2d_dw({33, 17, 9, 2},  {5, 5, 1, 9},  GGML_TYPE_F16, 1, 2, 1, false));
@@ -14393,6 +14682,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F16, 1, 512, 2048, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F32, 1, 509, 2051, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F16, 1, 509, 2051, {1, 1}, {1, 1}));
+    // f32 -> f16 convert of src1 with a launch range past INT_MAX (qwen4 PLE conv shape, n_tokens = 2048)
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F32, 1, 2048, 4, {8192, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F8_E4M3, GGML_TYPE_BF16, 16, 4, 3, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F8_E4M3, GGML_TYPE_BF16, 16, 4, 256, {1, 1}, {1, 1}));
     // FP8 views with an odd byte offset must use the cuBLAS fallback instead of MMVF.
@@ -15806,6 +16097,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
+    // Small head sizes can need fewer threads than the default scalar Vulkan workgroup.
+    for (int h : {8, 16}) {
+        for (int nb : {1, 5}) {
+            test_cases.emplace_back(new test_flash_attn_ext(h, h, 4, {2, 1}, 128, nb));
+        }
+    }
+
     // asymmetric head_dim (hsk != hsv) with one or both sides not 64-aligned
     test_cases.emplace_back(new test_flash_attn_ext(72, 64, 4, {1, 1}, 256, 2, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
     test_cases.emplace_back(new test_flash_attn_ext(64, 72, 4, {1, 1}, 256, 2, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
@@ -15834,6 +16132,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_flash_attn_ext(512, 512, 4, {1, 1}, 256, 32, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F8_E4M3, GGML_TYPE_F8_E4M3));
     test_cases.emplace_back(new test_flash_attn_ext(64, 64, 4, {1, 1}, 128, 2, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F8_E4M3, GGML_TYPE_F16));
     test_cases.emplace_back(new test_flash_attn_ext(64, 64, 4, {1, 1}, 128, 2, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F8_E4M3));
+    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {4, 1}, 1024, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0));
+    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {4, 1}, 1024, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_Q8_0));
 
     for (int hs : {32, 64, 96, 128, 192, 256, 512}) {
         for (ggml_type type_K : {GGML_TYPE_F16, GGML_TYPE_F8_E4M3}) {
@@ -15902,6 +16202,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_flash_attn_ext_kv_rows(128, 8, 4, 4096, 512,  nb, n_slices));
             test_cases.emplace_back(new test_flash_attn_ext_kv_rows(128, 4, 1, 1000, 256,  nb, n_slices));
             test_cases.emplace_back(new test_flash_attn_ext_kv_rows( 64, 4, 2, 3000, 768,  nb, n_slices, GGML_TYPE_Q8_0));
+            test_cases.emplace_back(new test_flash_attn_ext_kv_rows( 64, 4, 2, 3000, 768,  nb, n_slices, GGML_TYPE_Q4_0));
             test_cases.emplace_back(new test_flash_attn_ext_kv_rows(512, 2, 8, 4096, 1024, nb, n_slices));
             test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 8, 2, 4096, 1280, nb, n_slices));
             test_cases.emplace_back(new test_flash_attn_ext_kv_rows(512, 2, 8, 4096, 1024, nb, n_slices, GGML_TYPE_Q8_0));
@@ -15913,6 +16214,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         for (int64_t n_slices : {1, 3, 8}) {
             test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 12, 8192, 2304, 1, n_slices, type_KV));
             test_cases.emplace_back(new test_flash_attn_ext_kv_rows(128, 4, 4, 5000, 512, 2, n_slices, type_KV));
+        }
+    }
+    // QSA prefill: a few tokens per slice over their group's cells
+    for (ggml_type type_KV : {GGML_TYPE_F16, GGML_TYPE_Q8_0}) {
+        for (int64_t nb : {2, 7, 8}) {
+            test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 12, 32768, nb*2304, nb, 4, type_KV));
         }
     }
 
@@ -15958,6 +16265,22 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_flash_attn_ext(72, 72, 4, {1, 1}, 64, 65, false, false));
     test_cases.emplace_back(new test_flash_attn_ext(80, 80, 4, {1, 1}, 65, 65, false, false));
     test_cases.emplace_back(new test_flash_attn_ext(72, 72, 4, {1, 1}, 65, 65, false, false));
+
+    // Sliding windows without the sparse hint: circular cache slots, empty splits, and partial blocks.
+    for (int64_t gqa : {1, 6}) {
+        for (int64_t nb : {1, 4}) {
+            for (int64_t shift : {0, 129}) {
+                test_cases.emplace_back(new test_flash_attn_ext_swa(2, gqa, 2560, nb, 512, shift));
+            }
+        }
+        test_cases.emplace_back(new test_flash_attn_ext_swa(2, gqa, 2573, 4,  512, 29));
+        test_cases.emplace_back(new test_flash_attn_ext_swa(2, gqa, 2573, 4,    1));
+        test_cases.emplace_back(new test_flash_attn_ext_swa(2, gqa, 2560, 1,    0));
+        test_cases.emplace_back(new test_flash_attn_ext_swa(2, gqa, 2560, 4,    0));
+        test_cases.emplace_back(new test_flash_attn_ext_swa(2, gqa, 2560, 4, 2560));
+        test_cases.emplace_back(new test_flash_attn_ext_swa(2, gqa, 2560, 4,  512, 129, true));
+    }
+    test_cases.emplace_back(new test_flash_attn_ext_swa(2, 6, 2048, 8, 512, 129));
 
     // sparse mask with large batch size
     test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, { 8, 1}, 4096, 64, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false,  512));
@@ -16082,6 +16405,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_flash_attn_ext(64, 64, 4, {4, 1}, 512, 75, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 2, 1, 3}, false));
     test_cases.emplace_back(new test_flash_attn_ext(64, 64, 4, {1, 1}, 1024, 75, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 2, 1, 3}, false));
     test_cases.emplace_back(new test_flash_attn_ext(64, 64, 4, {1, 1}, 512, 75, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 1, 2, 3}, false));
+    test_cases.emplace_back(new test_flash_attn_ext(64, 64, 4, {1, 1}, 512, 75, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0, {0, 2, 1, 3}, false));
+    test_cases.emplace_back(new test_flash_attn_ext(64, 64, 4, {4, 1}, 512, 75, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0, {0, 2, 1, 3}, false));
+    test_cases.emplace_back(new test_flash_attn_ext(64, 64, 4, {1, 1}, 1024, 75, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0, {0, 2, 1, 3}, false));
+    test_cases.emplace_back(new test_flash_attn_ext(64, 64, 4, {1, 1}, 512, 75, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0, {0, 1, 2, 3}, false));
+    test_cases.emplace_back(new test_flash_attn_ext(64, 64, 4, {1, 1}, 512, 75, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, {0, 2, 1, 3}, false));
+    test_cases.emplace_back(new test_flash_attn_ext(64, 64, 4, {1, 1}, 512, 75, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q4_0, GGML_TYPE_Q8_0, {0, 2, 1, 3}, false));
 
     test_cases.emplace_back(new test_flash_attn_ext(128, 128, 4, {8, 1}, 1024, 320, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 2, 1, 3}, false));
     test_cases.emplace_back(new test_flash_attn_ext(96, 96, 8, {4, 1}, 512, 256, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 2, 1, 3}, false));
@@ -16581,6 +16910,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         test_cases.emplace_back(new test_dsv4_hc_post(4096, n_tokens));             // DeepSeek-V4-Flash
         test_cases.emplace_back(new test_dsv4_hc_post(7168, n_tokens));             // DeepSeek-V4-Pro
         test_cases.emplace_back(new test_dsv4_hc_post(2560, n_tokens, true, true)); // Qwen4-Exp, with the post gate chain
+        test_cases.emplace_back(new test_dsv4_hc_post(2048, n_tokens, true, true, false)); // Qwen4-35B-A3B, sigmoid -> scale gate chain
         test_cases.emplace_back(new test_dsv4_hc_post(2560, n_tokens, true));       // synthetic, Qwen4-Exp kernel without the gate chain
     }
 
@@ -16983,6 +17313,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     for (int64_t kv : {16384, 32768, 65536}) {
         for (int64_t nq : {1, 2, 4, 8, 16, 32, 64}) {
             test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {12, 1}, kv, nq, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false, 2048));
+        }
+    }
+
+    // Sliding-window and dense causal masks at the same decode shapes, without the sparse hint.
+    for (int64_t kv : {2560, 16384}) {
+        for (int64_t nb : {1, 4}) {
+            test_cases.emplace_back(new test_flash_attn_ext_swa(8, 6, kv, nb, 512));
+            test_cases.emplace_back(new test_flash_attn_ext_swa(8, 6, kv, nb,  kv));
         }
     }
 

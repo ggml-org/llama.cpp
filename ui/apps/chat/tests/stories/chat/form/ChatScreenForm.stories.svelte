@@ -170,7 +170,9 @@
 	args={{ class: FORM_CLASS }}
 	name="AddMenuOpen"
 	play={async ({ canvas, userEvent }) => {
-		await userEvent.click(await canvas.findByRole('button', { name: attachmentTooltipText(true) }));
+		await userEvent.click(
+			await canvas.findByRole('button', { name: attachmentTooltipText(true, false) })
+		);
 		await screen.findByRole('menu');
 	}}
 />

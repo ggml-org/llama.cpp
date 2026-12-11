@@ -3,6 +3,12 @@
 #extension GL_EXT_control_flow_attributes : enable
 #extension GL_EXT_shader_16bit_storage : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#if defined(KV_Q8_0) || defined(KV_Q4_0)
+#define KV_QUANT 1
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#endif
 #extension GL_KHR_memory_scope_semantics : enable
 #extension GL_KHR_shader_subgroup_basic : enable
 #extension GL_KHR_shader_subgroup_arithmetic : enable
@@ -12,7 +18,15 @@
 layout (local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
 
 layout (binding = 0) readonly buffer Q {float16_t data_q[];};
+#if defined(KV_QUANT)
+#include "flash_attn_decode_quant.glsl"
+#define KV_SCALE KV_BLOCK_SIZE
+#define KV_LOAD4(idx4) f16vec4(dequant_kv_4((idx4) * 4))
+#else
 layout (binding = 1) readonly buffer KV4 {f16vec4 data_kv4[];};
+#define KV_SCALE 1
+#define KV_LOAD4(idx4) data_kv4[idx4]
+#endif
 layout (binding = 2) readonly buffer M {float16_t data_m[];};
 layout (binding = 3) buffer P {float16_t data_p[];};
 layout (binding = 4) buffer MAX {float data_max[];};
@@ -111,22 +125,24 @@ void main() {
     const uint batch_mask_stride = p.nek1 * p.nem1 * p.nem2;
     const uint sg = gl_SubgroupID;
     const uint wg_lane = sg * SubGroupSize + lane;
-    const uint k_dim = p.nbk1;
+    const uint k_dim = p.nbk1 * KV_SCALE;
+    const uint k_stride2 = p.nbk2 * KV_SCALE;
+    const uint k_stride3 = p.nbk3 * KV_SCALE;
     const uint max_dim = (p.nek1 + p_reduce - 1) / p_reduce;
     const uint p_dim = max_dim * p_reduce;
     const uint out_row_idx = sg + out_idx * Br;
     const bool single_head_mask = p.nem2 == 1;
     uint q_offset = min(out_row_idx, p.neq1 - 1) * p.nbq1;
     q_offset = q_offset + batch_idx * p.nbq3 + head_k_idx * p.nbq2 * gqa_ratio;
-    const uint k_base = (batch_k_idx * p.nbk3 + (p_idx * p_reduce) * k_dim + head_k_idx * p.nbk2) / 4;
+    const uint k_base = (batch_k_idx * k_stride3 + (p_idx * p_reduce) * k_dim + head_k_idx * k_stride2) / 4;
     uint o_offset = batch_idx * p.neq2 * p.neq1 * p_dim + p_idx * p_reduce + head_k_idx * gqa_ratio * p_dim +
                     (sg * warp_o_row + out_idx * Br * p.neq2) * p_dim + lane;
     uint max_offset = batch_idx * p.neq2 * p.neq1 * max_dim + p_idx + head_k_idx * gqa_ratio * max_dim +
                       (sg * warp_o_row + out_idx * Br * p.neq2) * max_dim;
     const uint pvsh_load_offset = sg * warp_o_row * p_reduce + lane;
     const uint mask_base = p_idx * p_reduce + lane;
-    const uint k_seq_boundary = ((p.nek1 - 1) * k_dim + batch_k_idx * p.nbk3 + head_k_idx * p.nbk2 + HSK) / 4 - 1;
-    const uint k_head_base = (batch_k_idx * p.nbk3 + head_k_idx * p.nbk2) / 4;
+    const uint k_seq_boundary = ((p.nek1 - 1) * k_dim + batch_k_idx * k_stride3 + head_k_idx * k_stride2 + HSK) / 4 - 1;
+    const uint k_head_base = (batch_k_idx * k_stride3 + head_k_idx * k_stride2) / 4;
     const float NEG_FLT_MAX_OVER_2 = uintBitsToFloat(0xFEFFFFFF);
 #ifdef KV_ROWS
     const uint kv_rows_base = batch_idx * p.nek1;
@@ -174,7 +190,7 @@ void main() {
             const int kr = kv_row(kv_rows_base, p_idx * p_reduce + row_idx);
             F16V4Poolsh.F16V4sh[ksh_offset] = kr >= 0 ? data_kv4[k_head_base + uint(kr) * k_dim / 4 + col_idx] : f16vec4(0.0f);
 #else
-            F16V4Poolsh.F16V4sh[ksh_offset] = data_kv4[k_offset];
+            F16V4Poolsh.F16V4sh[ksh_offset] = KV_LOAD4(k_offset);
 #endif
         }
     }
@@ -194,7 +210,7 @@ void main() {
                     const int kr = kv_row(kv_rows_base, p_idx * p_reduce + row_idx);
                     kv4_temp[idx] = kr >= 0 ? data_kv4[k_head_base + uint(kr) * k_dim / 4 + col_idx] : f16vec4(0.0f);
 #else
-                    kv4_temp[idx] = data_kv4[k_offset];
+                    kv4_temp[idx] = KV_LOAD4(k_offset);
 #endif
                 }
             }
@@ -217,18 +233,18 @@ void main() {
                         coopMatLoad(KMat[c], F16Poolsh.F16sh, coord, TK, gl_CooperativeMatrixLayoutRowMajor);
                     } else {
                         const uint k_base_row = (c * TM + pl * pmat_count * TM + p_idx * p_reduce);
-                        const uint kv4_base_offset = k_head_base + k_base_row * p.nbk1 / 4 + loop * TK / 4;
+                        const uint kv4_base_offset = k_head_base + k_base_row * k_dim / 4 + loop * TK / 4;
                         [[unroll]] for (uint idx = 0; idx < TM * TK / 4 / SubGroupSize; ++idx) {
                             const uint flat_offset = idx * SubGroupSize + lane;
                             const uint row_idx = flat_offset / (TK / 4);
                             const uint col_idx = flat_offset % (TK / 4);
-                            const uint k_temp_offset = kv4_base_offset + row_idx * p.nbk1 / 4 + col_idx;
+                            const uint k_temp_offset = kv4_base_offset + row_idx * k_dim / 4 + col_idx;
                             const uint ksh_temp_offset = sg * TM * TK / 4 + idx * SubGroupSize + lane;
 #ifdef KV_ROWS
                             const int kr = kv_row(kv_rows_base, k_base_row + row_idx);
                             f16vec4 kv4_temp = kr >= 0 ? data_kv4[k_head_base + uint(kr) * p.nbk1 / 4 + loop * TK / 4 + col_idx] : f16vec4(0.0f);
 #else
-                            f16vec4 kv4_temp = (k_base_row + row_idx) < p.nek1 ? data_kv4[k_temp_offset] : f16vec4(0.0f, 0.0f, 0.0f, 0.0f);
+                            f16vec4 kv4_temp = (k_base_row + row_idx) < p.nek1 ? KV_LOAD4(k_temp_offset) : f16vec4(0.0f, 0.0f, 0.0f, 0.0f);
 #endif
                             F16V4Poolsh.F16V4sh[ksh_temp_offset] = kv4_temp;
                         }

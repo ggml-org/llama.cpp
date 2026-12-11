@@ -15,6 +15,7 @@ vi.mock('#lib/extensions/mcp/components/contributions/McpToolGroupIdentity.svelt
 	default: () => {}
 }));
 
+import { SETTINGS_KEYS } from '#lib/constants/index.ts';
 import { ToolSource } from '#lib/enums/index.ts';
 import type { ExtensionContext, FlowHook, ToolProvider } from '#lib/extensions/index.ts';
 import { mcpStore } from '#lib/extensions/mcp/stores/index.svelte.ts';
@@ -24,6 +25,7 @@ import {
 	policyEnabledServerIds
 } from '#lib/extensions/mcp/tools.ts';
 import { conversationsStore } from '#lib/stores/conversations/index.svelte.ts';
+import { settingsStore } from '#lib/stores/settings/index.svelte.ts';
 import { toolsStore } from '#lib/stores/tools.svelte.ts';
 import type { MCPServerSettingsEntry } from '#lib/types/index.ts';
 
@@ -58,6 +60,8 @@ function mockConnections(connections: Record<string, MCPConnection>) {
 
 beforeEach(() => {
 	vi.restoreAllMocks();
+	// MCP is off by default
+	settingsStore.updateConfig(SETTINGS_KEYS.ENABLE_MCP, true);
 	vi.spyOn(mcpStore, 'getServers').mockReturnValue(SERVERS);
 	mockConnections({});
 });

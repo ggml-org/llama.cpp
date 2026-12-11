@@ -1229,6 +1229,74 @@ static void test_filters(testing & t) {
         "3"
     );
 
+    test_template(t, "int from string beyond 32 bits",
+        "{{ '3000000000'|int }} {{ '-3000000000'|int }} {{ '1733500000000'|int }}",
+        json::object(),
+        "3000000000 -3000000000 1733500000000"
+    );
+
+    test_template(t, "int from string with trailing garbage",
+        "{{ '12abc'|int }} {{ '12abc'|int(7) }} {{ '1 2'|int(7) }}",
+        json::object(),
+        "0 7 7"
+    );
+
+    test_template(t, "int from string with surrounding whitespace and sign",
+        "{{ ' 42 '|int }} {{ '+5'|int }} {{ '-0'|int }}",
+        json::object(),
+        "42 5 0"
+    );
+
+    test_template(t, "int from string with hex base",
+        "{{ 'ff'|int(base=16) }} {{ '0xff'|int(base=16) }} {{ '0xff'|int(base=0) }} {{ 'ffffffffff'|int(base=16) }}",
+        json::object(),
+        "255 255 255 1099511627775"
+    );
+
+    test_template(t, "int from float string",
+        "{{ '42.9'|int }} {{ '-42.9'|int }} {{ '1e3'|int }} {{ '1.5e2'|int }} {{ '10000000000.0'|int }}",
+        json::object(),
+        "42 -42 1000 150 10000000000"
+    );
+
+    test_template(t, "int from string that is not a number",
+        "{{ 'nan'|int(5) }} {{ 'inf'|int(5) }} {{ '1e400'|int(5) }} {{ '0x10'|int(5) }} {{ '.'|int(5) }}",
+        json::object(),
+        "5 5 5 5 5"
+    );
+
+    test_template(t, "int from string with base 0 and leading zero",
+        "{{ '010'|int(base=0) }} {{ '077'|int(base=0) }} {{ '00'|int(base=0) }} {{ '0'|int(base=0) }} {{ '-010'|int(base=0) }}",
+        json::object(),
+        "10 77 0 0 -10"
+    );
+
+    test_template(t, "int from string with base 0 prefixes",
+        "{{ '0o17'|int(base=0) }} {{ '0b11'|int(base=0) }} {{ '0x10'|int(base=0) }} {{ '0o17'|int(base=8) }} {{ '0b11'|int(base=2) }}",
+        json::object(),
+        "15 3 16 15 3"
+    );
+
+    test_template(t, "int from string with sign or space after base prefix",
+        "{{ '0o-17'|int(5, base=0) }} {{ '0o 17'|int(5, base=0) }} {{ '0b+11'|int(5, base=0) }} "
+        "{{ '0x-1f'|int(5, base=0) }} {{ '0x 1f'|int(5, base=0) }} {{ '0x+1f'|int(5, base=0) }} "
+        "{{ '-0x1f'|int(5, base=0) }}",
+        json::object(),
+        "5 5 5 5 5 5 -31"
+    );
+
+    test_template(t, "int from float string at int64 min",
+        "{{ '-9223372036854775808.0'|int(5) }} {{ '-9223372036854775809.0'|int(5) }}",
+        json::object(),
+        "-9223372036854775808 -9223372036854775808"
+    );
+
+    test_template(t, "int from string with leading unicode whitespace",
+        "{{ '\u00A01'|int }} {{ '\u00A042\u00A0'|int }} {{ '\u00A0'|int(5) }}",
+        json::object(),
+        "1 42 5"
+    );
+
     test_template(t, "float from string",
         "{{ '3.14'|float }}",
         json::object(),

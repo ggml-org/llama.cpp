@@ -731,6 +731,7 @@ bool mtmd_audio_log_mel(const mtmd_audio_mel_config & config, const float * samp
 
 bool mtmd_subcontext::encode_image(int n_threads, const mtmd_image_f32 * img, std::vector<float> & out_vec) {
     mtmd_image_f32_batch imgs;
+    imgs.is_audio = model.modality == MTMD_MODALITY_AUDIO;
     mtmd_image_f32 img_copy = *img;
     imgs.entries.push_back(std::move(img_copy));
 
@@ -2391,7 +2392,7 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
                     ggml_backend_tensor_get(params->gen_state->slots[0], &base, 0, sizeof(float));
                     set_lfm3a_window_inputs((int) base, (int) ggml_nelements(get_inp_tensor("positions")), hparams.wav_tfm_swa);
                 } else {
-                    // rows of the merged per-codebook tables; a masked codebook (-1) takes row 0, the mask drops it
+                    // a masked codebook (-1) takes row 0, the mask drops it
                     std::vector<int32_t> codes(n_cb, -1);
                     if (params->codes) {
                         GGML_ASSERT(params->codes->size() == (size_t) n_cb);
@@ -2408,7 +2409,6 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
                         } else {
                             mask[i] = 1.0f;
                         }
-                        codes[i] += (int32_t) (i * n_vocab);
                     }
                     set_input_i32("inp_codes", codes);
                     if (ggml_graph_get_tensor(gf, "inp_mask") != nullptr) {
@@ -2846,6 +2846,15 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
                 if (ggml_graph_get_tensor(gf, "spk_prev") != nullptr) {
                     set_input_f32("spk_prev", params->enc_state->spk_prev);
                 }
+            } break;
+        case PROJECTOR_TYPE_COHERE_ASR_V2:
+            {
+                GGML_ASSERT(imgs.entries.size() == 1);
+                std::vector<int32_t> positions(ggml_nelements(get_inp_tensor("positions")));
+                for (size_t i = 0; i < positions.size(); i++) {
+                    positions[i] = (int32_t) i;
+                }
+                set_input_i32("positions", positions);
             } break;
         case PROJECTOR_TYPE_PARAKEET:
             {
