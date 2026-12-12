@@ -13,6 +13,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <cstdint>
 #include <filesystem>
@@ -1418,6 +1419,70 @@ static std::string get_device_label(ggml_backend_dev_t dev) {
     return std::string(desc) + " (" + name + ")";
 }
 
+static bool check_repacked_weights(ggml_backend_dev_t dev, bool & tested) {
+    ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+    if (!reg || strcmp(ggml_backend_reg_name(reg), "CUDA") != 0) {
+        return true;
+    }
+    auto get_extra = (ggml_backend_dev_get_extra_bufts_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_dev_get_extra_bufts");
+    if (!get_extra) {
+        return true;
+    }
+    ggml_backend_buffer_type_t native = ggml_backend_dev_buffer_type(dev);
+    ggml_backend_buffer_type_t packed = nullptr;
+    for (auto * p = get_extra(dev); p && *p; ++p) {
+        if (strstr(ggml_backend_buft_name(*p), "_REPACK")) {
+            packed = *p;
+            break;
+        }
+    }
+
+    const char * prec = std::getenv("GGML_CUDA_MMQ_PREC");
+    const bool force_q4 = prec && (strcmp(prec, "q4") == 0 || strcmp(prec, "Q4") == 0);
+    const bool force_q8 = prec && (strcmp(prec, "q8") == 0 || strcmp(prec, "Q8") == 0);
+    if (!packed && !force_q8) {
+        return true;
+    }
+    tested = true;
+    auto meta = get_gguf_ctx(LLM_ARCH_LLAMA, false);
+    ggml_context_ptr ctx(ggml_init({ 6 * ggml_tensor_overhead(), nullptr, true }));
+    const std::string gate = "blk.0.ffn_gate";
+    const std::string up   = "blk.0.ffn_up";
+    const std::string down = "blk.0.ffn_down";
+    for (const auto & name : { gate, up, down }) {
+        const bool transposed = name == down;
+        ggml_tensor * w = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_NVFP4, transposed ? 384 : 256, transposed ? 256 : 384);
+        ggml_tensor * s = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, 1);
+        gguf_add_tensor(meta.get(), ggml_format_name(w, "%s.weight", name.c_str()));
+        gguf_add_tensor(meta.get(), ggml_format_name(s, "%s.scale", name.c_str()));
+    }
+    // The third projection has no precision hint.
+    kv_writer writer(LLM_ARCH_LLAMA, meta.get());
+    writer.add_kv(LLM_KV_GENERAL_TENSOR_EXTRA_NAME, std::vector<std::string>{ gate + ".weight", up + ".weight" });
+    const uint8_t prec_a4[] = { 0, 1 };
+    gguf_set_arr_data(meta.get(), llama_arch_kv_name(LLM_ARCH_LLAMA, LLM_KV_GENERAL_TENSOR_EXTRA_PREC_A4).c_str(),
+                      GGUF_TYPE_BOOL, prec_a4, 2);
+
+    using placements = std::vector<std::pair<std::string, ggml_backend_buffer_type_t>>;
+    placements actual;
+    auto inspect = [](ggml_tensor * t, void * data) {
+        if (t->type == GGML_TYPE_NVFP4) {
+            static_cast<placements *>(data)->emplace_back(t->name, ggml_backend_buffer_get_type(t->buffer));
+        }
+    };
+    ggml_backend_dev_t devices[] = { dev, nullptr };
+    llama_model_params params = llama_model_default_params();
+    params.devices = devices;
+    params.progress_callback = silent_model_load_progress;
+    llama_model_ptr model(llama_model_init_from_user(meta.get(), inspect, &actual, params));
+    const placements expected = {
+        { gate + ".weight", force_q4 ? packed : native },
+        { up   + ".weight", force_q8 ? native : packed },
+        { down + ".weight", force_q8 ? native : packed },
+    };
+    return model && std::is_permutation(actual.begin(), actual.end(), expected.begin(), expected.end());
+}
+
 static int test_backends(const std::string & arch_filter, const size_t seed, const float stdev, const int verbosity, const char * target_backend) {
     struct user_data_t {
         struct {
@@ -1563,6 +1628,16 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
             for (device_config & dc : dev_configs) {
                 if (dc.host_experts && (!moe || !host_experts_test(arch))) {
                     continue;
+                }
+                if (!moe && arch == LLM_ARCH_LLAMA && dc.split_mode == LLAMA_SPLIT_MODE_LAYER && !dc.host_experts && dc.devs.size() == 1) {
+                    bool tested = false;
+                    const bool ok = check_repacked_weights(dc.devs.front(), tested);
+                    if (tested) {
+                        LOG("NVFP4 weight placement on %s (%s): %s\n", dc.label.c_str(), config_name.c_str(), ok ? "OK" : "FAIL");
+                        ++n_tests;
+                        n_failed += !ok;
+                        all_ok &= ok;
+                    }
                 }
                 const llama_model_tensor_buft_override * overrides = dc.host_experts ? host_experts_overrides : nullptr;
 

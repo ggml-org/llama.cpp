@@ -1446,9 +1446,6 @@ static buft_list_t make_gpu_buft_list(ggml_backend_dev_t dev, llama_split_mode s
         }
     }
 
-    // add the device default buffer type
-    buft_list.emplace_back(dev, ggml_backend_dev_buffer_type(dev));
-
     // add the device extra buffer type (if any)
     ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
     if (reg) {
@@ -1463,6 +1460,9 @@ static buft_list_t make_gpu_buft_list(ggml_backend_dev_t dev, llama_split_mode s
             }
         }
     }
+
+    // add the device default buffer type
+    buft_list.emplace_back(dev, ggml_backend_dev_buffer_type(dev));
 
     return buft_list;
 }
@@ -1530,43 +1530,6 @@ bool llama_prec_policy::apply(ggml_tensor * res, const ggml_tensor * w) const {
     }
 
     return applied;
-}
-
-void llama_prec_policy::load(llama_model_loader & ml, const llama_model & model) {
-    std::vector<std::string> tensor_names;
-    if (!ml.get_arr(LLM_KV_GENERAL_TENSOR_EXTRA_NAME, tensor_names, false)) {
-        return;
-    }
-
-    const gguf_context * ctx = ml.metadata;
-    const std::string key = ml.llm_kv(LLM_KV_GENERAL_TENSOR_EXTRA_PREC_A4);
-    const int kid = gguf_find_key(ctx, key.c_str());
-    if (kid < 0 || gguf_get_kv_type(ctx, kid) != GGUF_TYPE_ARRAY || gguf_get_arr_type(ctx, kid) != GGUF_TYPE_BOOL) {
-        throw std::runtime_error(format("%s must be a bool array", key.c_str()));
-    }
-
-    const size_t n_values = gguf_get_arr_n(ctx, kid);
-    if (n_values != tensor_names.size()) {
-        throw std::runtime_error(format(
-            "%s tensor/value length mismatch (%zu vs %zu)",
-            key.c_str(), tensor_names.size(), n_values));
-    }
-
-    // tensors that can not use 4-bit activations, keep src1 at higher precision
-    const int8_t * values = (const int8_t *) gguf_get_arr_data(ctx, kid);
-    std::unordered_set<std::string> want;
-    for (size_t i = 0; i < n_values; ++i) {
-        if (values[i] == 0) {
-            want.insert(tensor_names[i]);
-        }
-    }
-
-    // resolve names to tensor pointers
-    for (const auto & [name, w] : model.tensors_by_name) {
-        if (want.count(name)) {
-            prec_src1.emplace(w, GGML_PREC_Q8);
-        }
-    }
 }
 
 llama_model::llama_model(const llama_model_params & params) : params(params), pimpl(std::make_unique<impl>()) {
@@ -1856,8 +1819,14 @@ void llama_model_base::load_prec_policy(llama_model_loader & ml) {
         }
     }
 
-    // per-tensor activation precision policy
-    prec_policy.load(ml, *this);
+    if (!ml.tensor_prec_src1.empty()) {
+        for (const auto & [name, w] : tensors_by_name) {
+            const auto it = ml.tensor_prec_src1.find(name);
+            if (it != ml.tensor_prec_src1.end()) {
+                prec_policy.prec_src1.emplace(w, it->second);
+            }
+        }
+    }
 }
 
 bool llama_model_base::load_tensors(llama_model_loader & ml) {
@@ -1990,6 +1959,8 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         }
 
         layers.resize(n_layer_all);
+
+        ml.load_tensor_precisions();
 
         // call the per-model loading function
         load_arch_tensors(ml);

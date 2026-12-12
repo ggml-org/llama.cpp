@@ -1,4 +1,5 @@
 #include "quantize.cuh"
+#include "repack-cutlass-blockscaled.cuh"
 #include "convert.cuh"
 #include <cstdint>
 
@@ -289,7 +290,7 @@ static __device__ __forceinline__ uint8_t quantize_nvfp4_subblock(
 #endif // defined(BLACKWELL_MMA_AVAILABLE)
 
 // scatter: grid over tokens, quantize once, write to all the token's compact rows
-template <typename src_t, bool scatter, bool use_aligned_float8>
+template <typename src_t, bool scatter, bool use_aligned_float8, bool blockscaled = false>
 static __global__ void quantize_mmq_nvfp4(
         const src_t * __restrict__ x, const int32_t * __restrict__ ids, void * __restrict__ vy, float * __restrict__ scale,
         const int64_t ne00, const int64_t s01, const int64_t s02, const int64_t s03,
@@ -386,7 +387,14 @@ static __global__ void quantize_mmq_nvfp4(
         uint32_t q1;
         const uint8_t fp8_code = quantize_nvfp4_subblock(vals, row_scale, q0, q1);
 
-        if constexpr (scatter) {
+        if constexpr (blockscaled) {
+            static_assert(!scatter);
+            uint32_t * qs = (uint32_t *) vy + 2 * (blockIdx.x * n_subblocks + isb);
+            qs[0] = q0;
+            qs[1] = q1;
+            uint8_t * scales = (uint8_t *) vy + GGML_PAD(ne1 * (ne0 / 2), 128);
+            scales[ggml_cuda_cutlass_blockscaled_scale_offset(blockIdx.x, isb, n_subblocks)] = fp8_code;
+        } else if constexpr (scatter) {
 #pragma unroll
             for (int slot = 0; slot < n_expert_used; ++slot) {
                 const int64_t i = ids[(int64_t) blockIdx.x * n_expert_used + slot];
@@ -1266,3 +1274,23 @@ void quantize_mmq_fp4_cuda(
         quantize_mmq_fp4_cuda(x_t, ids, vy, scale, type_src0, use_aligned_float8, ne00, s01, s02, s03, ne0, ne1, ne2, ne3, stream);
     });
 }
+
+#ifdef GGML_CUDA_CUTLASS
+void quantize_cutlass_nvfp4_cuda(const ggml_tensor * src, void * dst, float * row_scale, int64_t k_padded, cudaStream_t stream) {
+    const int64_t k = src->ne[0];
+    const int64_t rows = src->ne[1];
+    quantize_launch_typed(src->data, src->type, [&](auto * x) {
+        using src_t = std::remove_cv_t<std::remove_pointer_t<decltype(x)>>;
+        const dim3 grid(rows, 1, 1);
+        const dim3 block(CUDA_QUANTIZE_BLOCK_SIZE_MMQ, 1, 1);
+        if (ggml_cuda_is_aligned(src, 32)) {
+            quantize_mmq_nvfp4<src_t, false, true, true><<<grid, block, 0, stream>>>(
+                x, nullptr, dst, row_scale, k, k, 0, 0, k_padded, rows, 1, 0);
+        } else {
+            quantize_mmq_nvfp4<src_t, false, false, true><<<grid, block, 0, stream>>>(
+                x, nullptr, dst, row_scale, k, k, 0, 0, k_padded, rows, 1, 0);
+        }
+    });
+    CUDA_CHECK(cudaGetLastError());
+}
+#endif // GGML_CUDA_CUTLASS
