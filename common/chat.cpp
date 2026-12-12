@@ -550,10 +550,12 @@ struct messages_inp_normalizer {
     // if string=true and array=false, convert array to string
     // if string=false and array=true, convert string to array
     // if both are true, do nothing
+    // a template that cannot render a tool_reference part gets the tool name as a text part
     json normalize(const json & messages) {
         bool only_string = caps.supports_string_content && !caps.supports_typed_content;
         bool only_typed  = !caps.supports_string_content && caps.supports_typed_content;
-        if ((!only_string && !only_typed) || !messages.is_array()) {
+        bool ref_as_text = !caps.supports_tool_reference;
+        if ((!only_string && !only_typed && !ref_as_text) || !messages.is_array()) {
             return messages;
         }
         json normalized = json::array();
@@ -561,6 +563,16 @@ struct messages_inp_normalizer {
             json copy = msg;
             if (copy.contains("content")) {
                 json & it = copy.at("content");
+                if (ref_as_text && it.is_array()) {
+                    for (auto & part : it) {
+                        if (part.is_object() && part.value("type", "") == "tool_reference") {
+                            part = json{
+                                {"type", "text"},
+                                {"text", part.value("name", "")},
+                            };
+                        }
+                    }
+                }
                 if (only_typed && it.is_string()) {
                     it = json::array({
                         json{
