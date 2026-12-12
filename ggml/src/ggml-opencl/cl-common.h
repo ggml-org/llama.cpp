@@ -865,6 +865,7 @@ struct ggml_backend_opencl_context {
                 fill.kernel_fill_f16,
                 xielu.kernel_xielu_f32,
                 xielu.kernel_xielu_f16,
+                relu.kernel_leaky_relu,
                 fa.kernel_mul_mm_f16_f32_kq_p8,
                 fa.kernel_mul_mm_q8_f32_kqv,
                 fa.kernel_fa_p8_fixup,

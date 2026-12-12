@@ -87,6 +87,7 @@ struct ggml_opencl_gelu_kernels {
 
 struct ggml_opencl_relu_kernels {
     cl_kernel kernel_relu;
+    cl_kernel kernel_leaky_relu;
 };
 
 struct ggml_opencl_sigmoid_kernels {
