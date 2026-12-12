@@ -2610,6 +2610,12 @@ bool rpc_server::comm_allreduce(const rpc_msg_comm_allreduce_req & request) {
         LOG_ERROR("[%s] error deserializing tensor\n", __func__);
         return false;
     }
+    // the reduction builds contiguous tensors with t_dst's shape over t_dst's data and over a
+    // scratch buffer sized by ggml_nbytes(t_dst), so both only fit if t_dst is contiguously allocated
+    if (!ggml_is_contiguously_allocated(t_dst)) {
+        LOG_ERROR("[%s] tensor %s is not contiguously allocated\n", __func__, t_dst->name);
+        return false;
+    }
     if (ggml_nbytes(t_dst) == 0) {
         return true;
     }
