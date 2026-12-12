@@ -1301,6 +1301,16 @@ struct ggml_tensor * llama_model_loader::create_tensor(
                 if (dev && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU && !ggml_backend_buft_is_host(it->second)) {
                     return ggml_backend_dev_buffer_type(dev);
                 }
+                // Extra weight buffers need not support the F32 scale tensors.
+                if (dev && ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU && it->second != ggml_backend_dev_buffer_type(dev)) {
+                    ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+                    auto get_extra = reg ? (ggml_backend_dev_get_extra_bufts_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_dev_get_extra_bufts") : nullptr;
+                    for (auto * extra = get_extra ? get_extra(dev) : nullptr; extra && *extra; ++extra) {
+                        if (*extra == it->second) {
+                            return ggml_backend_dev_buffer_type(dev);
+                        }
+                    }
+                }
                 return it->second;
             }
         }

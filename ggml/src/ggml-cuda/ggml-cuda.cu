@@ -34,6 +34,8 @@
 #include "ggml-cuda/im2col.cuh"
 #include "ggml-cuda/internal-ops.cuh"
 #include "ggml-cuda/mmf.cuh"
+#include "ggml-cuda/mmq-cutlass.cuh"
+#include "ggml-cuda/moe-cutlass.cuh"
 #include "ggml-cuda/mmq.cuh"
 #include "ggml-cuda/mmq-few.cuh"
 #include "ggml-cuda/mmvf.cuh"
@@ -85,6 +87,7 @@
 #include <cstdint>
 #include <cfloat>
 #include <initializer_list>
+#include <climits>
 #include <limits>
 #include <map>
 #include <memory>
@@ -1029,10 +1032,25 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
 
 // cuda buffer
 
+#ifdef GGML_CUDA_CUTLASS
+struct ggml_cuda_repacked_tensor : ggml_cuda_repack_metadata {
+    void * data;
+    ggml_cuda_cutlass_weight_layout layout;
+
+    ggml_cuda_repacked_tensor(void * data, const ggml_cuda_cutlass_weight_layout & layout) :
+        ggml_cuda_repack_metadata{GGML_CUDA_REPACK_TYPE_CUTLASS_BLOCKSCALED}, data(data), layout(layout) {
+    }
+};
+#endif
+
 struct ggml_backend_cuda_buffer_context {
     int device;
     void * dev_ptr = nullptr;
     std::string name;
+
+#ifdef GGML_CUDA_CUTLASS
+    std::vector<std::unique_ptr<ggml_cuda_repacked_tensor>> repacked_tensors;
+#endif
 
     ggml_backend_cuda_buffer_context(int device, void * dev_ptr) :
         device(device), dev_ptr(dev_ptr),
@@ -1052,6 +1070,14 @@ static void ggml_backend_cuda_buffer_free_buffer(ggml_backend_buffer_t buffer) {
 static bool ggml_backend_buffer_is_cuda(ggml_backend_buffer_t buffer) {
     return buffer->iface.free_buffer == ggml_backend_cuda_buffer_free_buffer;
 }
+
+#ifdef GGML_CUDA_CUTLASS
+static const char * ggml_backend_cuda_repacked_buffer_type_get_name(ggml_backend_buffer_type_t buft);
+
+bool ggml_backend_buft_is_cuda_repacked(ggml_backend_buffer_type_t buft) {
+    return buft != nullptr && buft->iface.get_name == ggml_backend_cuda_repacked_buffer_type_get_name;
+}
+#endif
 
 static void * ggml_backend_cuda_buffer_get_base(ggml_backend_buffer_t buffer) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
@@ -1175,6 +1201,9 @@ static void ggml_backend_cuda_buffer_get_tensor_n(ggml_backend_buffer_t buffer, 
 }
 
 static bool ggml_backend_cuda_buffer_cpy_tensor(ggml_backend_buffer_t buffer, const ggml_tensor * src, ggml_tensor * dst) {
+    if (ggml_cuda_is_repacked(src) || ggml_cuda_is_repacked(dst)) {
+        return false;
+    }
     if (ggml_backend_buffer_is_cuda(src->buffer)) {
         ggml_backend_cuda_buffer_context * src_ctx = (ggml_backend_cuda_buffer_context *)src->buffer->context;
         ggml_backend_cuda_buffer_context * dst_ctx = (ggml_backend_cuda_buffer_context *)dst->buffer->context;
@@ -1204,7 +1233,7 @@ static bool ggml_backend_cuda_buffer_cpy_tensor_n(ggml_backend_buffer_t buffer, 
 
     for (size_t i = 0; i < n_tensors; i++) {
         ggml_backend_buffer_t src_buf = srcs[i]->view_src ? srcs[i]->view_src->buffer : srcs[i]->buffer;
-        if (!ggml_backend_buffer_is_cuda(src_buf)) {
+        if (!ggml_backend_buffer_is_cuda(src_buf) || ggml_cuda_is_repacked(srcs[i]) || ggml_cuda_is_repacked(dsts[i])) {
             return false;
         }
     }
@@ -1285,7 +1314,9 @@ static const char * ggml_backend_cuda_buffer_type_get_name(ggml_backend_buffer_t
 }
 
 static bool ggml_backend_buft_is_cuda(ggml_backend_buffer_type_t buft) {
-    return buft->iface.get_name == ggml_backend_cuda_buffer_type_get_name;
+    return buft != nullptr &&
+        (buft->iface.get_name == ggml_backend_cuda_buffer_type_get_name ||
+         ggml_backend_buft_is_cuda_repacked(buft));
 }
 
 static ggml_backend_buffer_t ggml_backend_cuda_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
@@ -1368,6 +1399,318 @@ ggml_backend_buffer_type_t ggml_backend_cuda_buffer_type(int device) {
 
     return &ggml_backend_cuda_buffer_types[device];
 }
+
+#ifdef GGML_CUDA_CUTLASS
+
+static const char * ggml_backend_cuda_repacked_buffer_type_get_name(ggml_backend_buffer_type_t buft) {
+    ggml_backend_cuda_buffer_type_context * ctx = (ggml_backend_cuda_buffer_type_context *) buft->context;
+    return ctx->name.c_str();
+}
+
+static ggml_status ggml_backend_cuda_repacked_buffer_init_tensor(
+        ggml_backend_buffer_t buffer, ggml_tensor * tensor) {
+    if (tensor->view_src != nullptr) {
+        const ggml_tensor * src = tensor->view_src;
+        if (tensor->view_offs != 0 || tensor->type != src->type ||
+            !ggml_are_same_shape(tensor, src) || !ggml_are_same_stride(tensor, src) ||
+            src->buffer == nullptr || ggml_backend_buffer_get_type(src->buffer) != buffer->buft ||
+            !ggml_cuda_repack_is_cutlass_blockscaled(src)) {
+            return GGML_STATUS_FAILED;
+        }
+        tensor->extra = src->extra;
+        return GGML_STATUS_SUCCESS;
+    }
+
+    ggml_cuda_cutlass_weight_layout layout;
+    if (!ggml_cuda_cutlass_get_weight_layout(tensor, layout)) {
+        return GGML_STATUS_FAILED;
+    }
+    auto * ctx = static_cast<ggml_backend_cuda_buffer_context *>(buffer->context);
+    ctx->repacked_tensors.emplace_back(std::make_unique<ggml_cuda_repacked_tensor>(tensor->data, layout));
+    tensor->extra = static_cast<ggml_cuda_repack_metadata *>(ctx->repacked_tensors.back().get());
+    return GGML_STATUS_SUCCESS;
+}
+
+static ggml_cuda_repacked_tensor & ggml_cuda_repacked_tensor_state(const ggml_tensor * tensor) {
+    GGML_ASSERT(ggml_cuda_repack_is_cutlass_blockscaled(tensor));
+    return *static_cast<ggml_cuda_repacked_tensor *>(static_cast<ggml_cuda_repack_metadata *>(tensor->extra));
+}
+
+static void ggml_cuda_repacked_check_range(const ggml_tensor * tensor, size_t offset, size_t size,
+        size_t n_copies, size_t stride_tensor, size_t stride_data) {
+    const size_t tensor_size = ggml_nbytes(tensor);
+    GGML_ASSERT(offset <= tensor_size && size <= tensor_size - offset);
+    GGML_ASSERT(n_copies <= 1 || stride_tensor == 0 ||
+        n_copies - 1 <= (tensor_size - offset - size) / stride_tensor);
+    GGML_ASSERT(n_copies <= 1 || stride_data == 0 || n_copies - 1 <= (SIZE_MAX - size) / stride_data);
+}
+
+static void ggml_backend_cuda_repacked_buffer_update_tensor(
+        ggml_backend_buffer_t buffer,
+        ggml_tensor * tensor,
+        const void * data,
+        uint8_t value,
+        size_t offset,
+        size_t size,
+        cudaStream_t stream, size_t n_copies = 1, size_t stride_tensor = 0, size_t stride_data = 0) {
+    ggml_cuda_repacked_check_range(tensor, offset, size, n_copies, stride_tensor, stride_data);
+    const size_t tensor_size = ggml_nbytes(tensor);
+    if (size == 0 || n_copies == 0) {
+        return;
+    }
+
+    if (n_copies > 1 && (stride_tensor < size || stride_data < size)) {
+        GGML_ASSERT(data);
+        for (size_t i = 0; i < n_copies; ++i) {
+            ggml_backend_cuda_repacked_buffer_update_tensor(buffer, tensor, (const char *) data + i*stride_data, value, offset + i*stride_tensor, size, stream);
+        }
+        return;
+    }
+    auto & state = ggml_cuda_repacked_tensor_state(tensor);
+    auto * ctx = static_cast<ggml_backend_cuda_buffer_context *>(buffer->context);
+    ggml_cuda_set_device(ctx->device);
+    const size_t bytes = size * n_copies;
+    if (!state.packed && bytes != tensor_size) {
+        CUDA_CHECK(cudaMemsetAsync(tensor->data, 0, ggml_backend_buffer_get_alloc_size(buffer, tensor), stream));
+    }
+    void * staging = nullptr;
+    CUDA_CHECK(cudaMalloc(&staging, bytes));
+    if (!data) {
+        CUDA_CHECK(cudaMemsetAsync(staging, value, bytes, stream));
+    } else if (n_copies == 1 || stride_data == size) {
+        CUDA_CHECK(cudaMemcpyAsync(staging, data, bytes, cudaMemcpyHostToDevice, stream));
+    } else {
+        CUDA_CHECK(cudaMemcpy2DAsync(staging, size, data, stride_data, size, n_copies, cudaMemcpyHostToDevice, stream));
+    }
+    ggml_cuda_cutlass_copy_weight(tensor, staging, offset, size, n_copies, stride_tensor, true, stream);
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    CUDA_CHECK(cudaFree(staging));
+    state.packed = true;
+}
+
+static void ggml_backend_cuda_repacked_buffer_read_tensor(
+        ggml_backend_buffer_t buffer,
+        const ggml_tensor * tensor,
+        void * data,
+        size_t offset,
+        size_t size,
+        cudaStream_t stream, size_t n_copies = 1, size_t stride_tensor = 0, size_t stride_data = 0) {
+    ggml_cuda_repacked_check_range(tensor, offset, size, n_copies, stride_tensor, stride_data);
+    if (size == 0 || n_copies == 0) {
+        return;
+    }
+
+    if (n_copies > 1 && (stride_tensor < size || stride_data < size)) {
+        for (size_t i = 0; i < n_copies; ++i) {
+            ggml_backend_cuda_repacked_buffer_read_tensor(buffer, tensor, (char *) data + i*stride_data, offset + i*stride_tensor, size, stream);
+        }
+        return;
+    }
+    auto * ctx = static_cast<ggml_backend_cuda_buffer_context *>(buffer->context);
+    ggml_cuda_set_device(ctx->device);
+    const size_t bytes = size * n_copies;
+    void * staging = nullptr;
+    CUDA_CHECK(cudaMalloc(&staging, bytes));
+    ggml_cuda_cutlass_copy_weight(tensor, staging, offset, size, n_copies, stride_tensor, false, stream);
+    if (n_copies == 1 || stride_data == size) {
+        CUDA_CHECK(cudaMemcpyAsync(data, staging, bytes, cudaMemcpyDeviceToHost, stream));
+    } else {
+        CUDA_CHECK(cudaMemcpy2DAsync(data, stride_data, staging, size, size, n_copies, cudaMemcpyDeviceToHost, stream));
+    }
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    CUDA_CHECK(cudaFree(staging));
+}
+
+static void ggml_backend_cuda_repacked_buffer_memset_tensor(
+        ggml_backend_buffer_t buffer,
+        ggml_tensor * tensor,
+        uint8_t value,
+        size_t offset,
+        size_t size) {
+    ggml_backend_cuda_repacked_buffer_update_tensor(
+        buffer, tensor, nullptr, value, offset, size, cudaStreamPerThread);
+}
+
+static void ggml_backend_cuda_repacked_buffer_set_tensor(
+        ggml_backend_buffer_t buffer,
+        ggml_tensor * tensor,
+        const void * data,
+        size_t offset,
+        size_t size) {
+    GGML_ASSERT(data != nullptr);
+    ggml_backend_cuda_repacked_buffer_update_tensor(
+        buffer, tensor, data, 0, offset, size, cudaStreamPerThread);
+}
+
+static void ggml_backend_cuda_repacked_buffer_get_tensor(
+        ggml_backend_buffer_t buffer,
+        const ggml_tensor * tensor,
+        void * data,
+        size_t offset,
+        size_t size) {
+    ggml_backend_cuda_repacked_buffer_read_tensor(
+        buffer, tensor, data, offset, size, cudaStreamPerThread);
+}
+
+static void ggml_backend_cuda_repacked_buffer_set_tensor_2d(ggml_backend_buffer_t buffer, ggml_tensor * tensor,
+        const void * data, size_t offset, size_t size, size_t n_copies, size_t stride_tensor, size_t stride_data) {
+    GGML_ASSERT(data != nullptr);
+    ggml_backend_cuda_repacked_buffer_update_tensor(
+        buffer, tensor, data, 0, offset, size, cudaStreamPerThread, n_copies, stride_tensor, stride_data);
+}
+
+static void ggml_backend_cuda_repacked_buffer_get_tensor_2d(ggml_backend_buffer_t buffer, const ggml_tensor * tensor,
+        void * data, size_t offset, size_t size, size_t n_copies, size_t stride_tensor, size_t stride_data) {
+    ggml_backend_cuda_repacked_buffer_read_tensor(
+        buffer, tensor, data, offset, size, cudaStreamPerThread, n_copies, stride_tensor, stride_data);
+}
+
+static bool ggml_backend_cuda_repacked_buffer_cpy_tensor(
+        ggml_backend_buffer_t buffer, const ggml_tensor * src, ggml_tensor * dst) {
+    if (!ggml_cuda_repack_is_cutlass_blockscaled(src) || !ggml_cuda_repack_is_cutlass_blockscaled(dst) ||
+        src->type != dst->type || !ggml_are_same_shape(src, dst) || !ggml_are_same_stride(src, dst)) {
+        return false;
+    }
+
+    ggml_cuda_cutlass_weight_layout layout;
+    if (!ggml_cuda_cutlass_get_weight_layout(src, layout) ||
+        ggml_backend_buffer_get_alloc_size(dst->buffer, dst) != layout.size_allocation) {
+        return false;
+    }
+
+    ggml_backend_cuda_buffer_context * src_ctx = (ggml_backend_cuda_buffer_context *) src->buffer->context;
+    ggml_backend_cuda_buffer_context * dst_ctx = (ggml_backend_cuda_buffer_context *) dst->buffer->context;
+    const auto & src_state = ggml_cuda_repacked_tensor_state(src);
+    auto & dst_state = ggml_cuda_repacked_tensor_state(dst);
+    if (&src_state == &dst_state) {
+        return true;
+    }
+    ggml_cuda_set_device(src_ctx->device);
+    const int src_physical = ggml_cuda_get_physical_device(src_ctx->device);
+    const int dst_physical = ggml_cuda_get_physical_device(dst_ctx->device);
+    if (src_physical == dst_physical) {
+        CUDA_CHECK(cudaMemcpyAsync(dst->data, src->data, layout.size_allocation, cudaMemcpyDeviceToDevice, cudaStreamPerThread));
+    } else {
+#ifdef GGML_CUDA_NO_PEER_COPY
+        return false;
+#else
+        CUDA_CHECK(cudaMemcpyPeerAsync(dst->data, dst_physical, src->data, src_physical, layout.size_allocation, cudaStreamPerThread));
+#endif
+    }
+    CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+    dst_state.packed = src_state.packed;
+    GGML_UNUSED(buffer);
+    return true;
+}
+
+static __global__ void clear_padded_scales(uint8_t * scales, ggml_cuda_cutlass_weight_layout layout) {
+    const int row = blockIdx.x * blockDim.x + threadIdx.x;
+    if (row < layout.rows * layout.experts) {
+        for (int col = layout.scale_blocks; col < layout.scale_blocks_padded; ++col) {
+            scales[layout.tiled_offset(row, col)] = 0;
+        }
+    }
+}
+
+static void ggml_backend_cuda_repacked_buffer_clear(ggml_backend_buffer_t buffer, uint8_t value) {
+    auto * ctx = static_cast<ggml_backend_cuda_buffer_context *>(buffer->context);
+    ggml_backend_cuda_buffer_clear(buffer, value);
+    for (auto & state : ctx->repacked_tensors) {
+        state->packed = true;
+        const auto & layout = state->layout;
+        if (value != 0 && layout.scale_blocks != layout.scale_blocks_padded) {
+            auto * base = static_cast<uint8_t *>(state->data);
+            const size_t pitch = layout.k_padded / 2;
+            const size_t tail = (layout.k_padded - layout.k) / 2;
+            const int rows = layout.rows * layout.experts;
+            CUDA_CHECK(cudaMemset2DAsync(base + pitch - tail, pitch, 0, tail, rows, cudaStreamPerThread));
+            clear_padded_scales<<<(rows + 127) / 128, 128, 0, cudaStreamPerThread>>>(base + layout.offset_scales, layout);
+            CUDA_CHECK(cudaGetLastError());
+        }
+    }
+    if (value != 0) {
+        CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+    }
+}
+
+static void ggml_backend_cuda_repacked_buffer_reset(ggml_backend_buffer_t buffer) {
+    auto * ctx = static_cast<ggml_backend_cuda_buffer_context *>(buffer->context);
+    ctx->repacked_tensors.clear();
+}
+
+static const ggml_backend_buffer_i ggml_backend_cuda_repacked_buffer_interface = {
+    /* .free_buffer     = */ ggml_backend_cuda_buffer_free_buffer,
+    /* .get_base        = */ ggml_backend_cuda_buffer_get_base,
+    /* .init_tensor     = */ ggml_backend_cuda_repacked_buffer_init_tensor,
+    /* .memset_tensor   = */ ggml_backend_cuda_repacked_buffer_memset_tensor,
+    /* .set_tensor      = */ ggml_backend_cuda_repacked_buffer_set_tensor,
+    /* .get_tensor      = */ ggml_backend_cuda_repacked_buffer_get_tensor,
+    /* .set_tensor_2d   = */ ggml_backend_cuda_repacked_buffer_set_tensor_2d,
+    /* .get_tensor_2d   = */ ggml_backend_cuda_repacked_buffer_get_tensor_2d,
+    /* .cpy_tensor      = */ ggml_backend_cuda_repacked_buffer_cpy_tensor,
+    /* .clear           = */ ggml_backend_cuda_repacked_buffer_clear,
+    /* .reset           = */ ggml_backend_cuda_repacked_buffer_reset,
+    /* .set_tensor_n    = */ nullptr,
+    /* .get_tensor_n    = */ nullptr,
+    /* .cpy_tensor_n    = */ nullptr,
+};
+
+static ggml_backend_buffer_t ggml_backend_cuda_repacked_buffer_type_alloc_buffer(
+        ggml_backend_buffer_type_t buft, size_t size) {
+    ggml_backend_cuda_buffer_type_context * ctx = (ggml_backend_cuda_buffer_type_context *) buft->context;
+    ggml_backend_buffer_t buffer = ggml_backend_buft_alloc_buffer(ggml_backend_cuda_buffer_type(ctx->device), size);
+    if (buffer == nullptr) {
+        return nullptr;
+    }
+    buffer->buft  = buft;
+    buffer->iface = ggml_backend_cuda_repacked_buffer_interface;
+    return buffer;
+}
+
+static size_t ggml_backend_cuda_repacked_buffer_type_get_alloc_size(
+        ggml_backend_buffer_type_t buft, const ggml_tensor * tensor) {
+    ggml_cuda_cutlass_weight_layout layout;
+    GGML_ASSERT(ggml_cuda_cutlass_get_weight_layout(tensor, layout));
+    GGML_UNUSED(buft);
+    return layout.size_allocation;
+}
+
+static const ggml_backend_buffer_type_i ggml_backend_cuda_repacked_buffer_type_interface = {
+    /* .get_name            = */ ggml_backend_cuda_repacked_buffer_type_get_name,
+    /* .alloc_buffer        = */ ggml_backend_cuda_repacked_buffer_type_alloc_buffer,
+    /* .alloc_buffer_n      = */ nullptr,
+    /* .get_alignment       = */ ggml_backend_cuda_buffer_type_get_alignment,
+    /* .get_max_size        = */ nullptr,
+    /* .get_alloc_size      = */ ggml_backend_cuda_repacked_buffer_type_get_alloc_size,
+    /* .get_alloc_size_n    = */ nullptr,
+    /* .is_host             = */ nullptr,
+};
+
+static ggml_backend_buffer_type_t ggml_backend_cuda_repacked_buffer_type(int device) {
+    static std::mutex mutex;
+    std::lock_guard<std::mutex> lock(mutex);
+
+    if (device >= ggml_backend_cuda_get_device_count()) {
+        return nullptr;
+    }
+
+    static ggml_backend_buffer_type buffer_types[GGML_CUDA_MAX_DEVICES];
+    static bool initialized = false;
+    if (!initialized) {
+        for (int i = 0; i < ggml_backend_cuda_get_device_count(); ++i) {
+            buffer_types[i] = {
+                /* .iface    = */ ggml_backend_cuda_repacked_buffer_type_interface,
+                /* .device   = */ ggml_backend_reg_dev_get(ggml_backend_cuda_reg(), i),
+                /* .context  = */ new ggml_backend_cuda_buffer_type_context{
+                    i, GGML_CUDA_NAME + std::to_string(i) + "_REPACK"},
+            };
+        }
+        initialized = true;
+    }
+    return &buffer_types[device];
+}
+
+#endif
 
 // Communication context for multi-GPU AllReduce during tensor parallelism.
 //
@@ -2236,6 +2579,25 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         fusion.prec_src1 = ggml_prec_get_src(dst, 1);
     }
 
+#ifdef GGML_CUDA_CUTLASS
+    if (ggml_cuda_is_repacked(src0)) {
+        const int cc = ggml_cuda_info().devices[ctx.device].cc;
+        if (ggml_cuda_should_use_mmq_few(src0, src1, nullptr, dst, cc)) {
+            ggml_cuda_mul_mat_q_few(ctx, src0, src1, nullptr, dst, scale_fold ? &fusion : nullptr);
+            return scale_fold;
+        }
+        if (ggml_cuda_should_use_mmvq(src0->type, cc, ne11)) {
+            const bool fold = scale_fold && ggml_cuda_should_fuse_mul_mat_vec_q(dst);
+            ggml_cuda_mul_mat_vec_q(ctx, src0, src1, nullptr, dst, fold ? &fusion : nullptr);
+            return fold;
+        }
+        if (!ggml_cuda_mul_mat_cutlass(ctx, dst, nullptr, nullptr)) {
+            ggml_cuda_mul_mat_q(ctx, src0, src1, nullptr, dst, scale_fold ? &fusion : nullptr);
+        }
+        return scale_fold;
+    }
+#endif
+
     // If src0 is a temporary compute buffer it may have some padding that needs to be cleared for mul_mat_vec_q or mul_mat_q.
     // But if src0 is also a view of another tensor then this cannot be done safely because it may overwrite valid tensor data.
     // Therefore, in such cases use cuBLAS.
@@ -2381,6 +2743,15 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
             }
         }
 
+#ifdef GGML_CUDA_CUTLASS
+        if (ggml_cuda_is_repacked(src0)) {
+            if (ggml_cuda_mul_mat_id_cutlass(ctx, dst)) {
+                return true;
+            }
+            ggml_cuda_mul_mat_q(ctx, src0, src1, ids, dst, scale_fold ? &fusion : nullptr);
+            return scale_fold;
+        }
+#endif
         if (use_mmq_few) {
             ggml_cuda_mul_mat_q_few(ctx, src0, src1, ids, dst);
             return false;
@@ -3002,6 +3373,16 @@ static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tens
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
     ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
 
+#ifdef GGML_CUDA_CUTLASS
+    if (ggml_backend_buft_is_cuda_repacked(buf->buft)) {
+        GGML_ASSERT(buf->buft->device == backend->device);
+        GGML_ASSERT(data != nullptr);
+        ggml_backend_cuda_repacked_buffer_update_tensor(
+            buf, tensor, data, 0, offset, size, cuda_ctx->stream());
+        return;
+    }
+#endif
+
     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
 
     CUDA_CHECK(cudaMemcpyAsync((char *) tensor->data + offset, data, size, cudaMemcpyHostToDevice, cuda_ctx->stream()));
@@ -3010,6 +3391,15 @@ static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tens
 static void ggml_backend_cuda_get_tensor_async(ggml_backend_t backend, const ggml_tensor * tensor, void * data, size_t offset, size_t size) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
     ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
+
+#ifdef GGML_CUDA_CUTLASS
+    if (ggml_backend_buft_is_cuda_repacked(buf->buft)) {
+        GGML_ASSERT(buf->buft->device == backend->device);
+        ggml_backend_cuda_repacked_buffer_read_tensor(
+            buf, tensor, data, offset, size, cuda_ctx->stream());
+        return;
+    }
+#endif
 
     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
 
@@ -3021,6 +3411,16 @@ static void ggml_backend_cuda_set_tensor_2d_async(ggml_backend_t backend, struct
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
     ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
 
+#ifdef GGML_CUDA_CUTLASS
+    if (ggml_backend_buft_is_cuda_repacked(buf->buft)) {
+        GGML_ASSERT(buf->buft->device == backend->device);
+        GGML_ASSERT(data != nullptr);
+        ggml_backend_cuda_repacked_buffer_update_tensor(
+            buf, tensor, data, 0, offset, size, cuda_ctx->stream(), n_copies, stride_tensor, stride_data);
+        return;
+    }
+#endif
+
     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
 
     CUDA_CHECK(cudaMemcpy2DAsync(
@@ -3031,6 +3431,15 @@ static void ggml_backend_cuda_get_tensor_2d_async(ggml_backend_t backend, const 
         size_t offset, size_t size, size_t n_copies, size_t stride_tensor, size_t stride_data) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
     ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
+
+#ifdef GGML_CUDA_CUTLASS
+    if (ggml_backend_buft_is_cuda_repacked(buf->buft)) {
+        GGML_ASSERT(buf->buft->device == backend->device);
+        ggml_backend_cuda_repacked_buffer_read_tensor(
+            buf, tensor, data, offset, size, cuda_ctx->stream(), n_copies, stride_tensor, stride_data);
+        return;
+    }
+#endif
 
     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
 
@@ -3047,6 +3456,10 @@ static bool ggml_backend_cuda_cpy_tensor_async(ggml_backend_t backend_src, ggml_
     }
 
     if (!ggml_backend_buffer_is_cuda(buf_src) || !ggml_backend_buffer_is_cuda(buf_dst)) {
+        return false;
+    }
+    if (ggml_backend_buft_is_cuda_repacked(buf_src->buft) ||
+        ggml_backend_buft_is_cuda_repacked(buf_dst->buft)) {
         return false;
     }
 
@@ -3488,6 +3901,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     if (node->src[j] != nullptr) {
                         assert(node->src[j]->buffer);
                         assert(node->src[j]->buffer->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) ||
+                               (ggml_cuda_is_repacked(node->src[j]) && node->src[j]->buffer->buft->device == ggml_backend_cuda_buffer_type(cuda_ctx->device)->device) ||
                                (integrated && ggml_backend_buft_is_cuda_host(node->src[j]->buffer->buft)));
                     }
                 }
@@ -4186,6 +4600,58 @@ static ggml_backend_buffer_type_t ggml_backend_cuda_device_get_host_buffer_type(
     return ggml_backend_cuda_host_buffer_type();
 }
 
+#ifdef GGML_CUDA_CUTLASS
+static bool ggml_cuda_repacked_buffer_enabled(int device) {
+#ifdef GGML_CUDA_FORCE_CUBLAS
+    GGML_UNUSED(device);
+    return false;
+#else
+    const int cc = ggml_cuda_info().devices[device].cc;
+    return (cc == GGML_CUDA_CC_BLACKWELL || cc == GGML_CUDA_CC_GB10) && blackwell_mma_available(cc) &&
+        ggml_cuda_mmq_get_prec_src1(GGML_TYPE_NVFP4, GGML_PREC_UNDEFINED, cc) == GGML_PREC_Q4;
+#endif
+}
+
+static bool ggml_backend_cuda_repacked_supports_op(int device, const ggml_tensor * op) {
+    ggml_cuda_cutlass_weight_layout layout;
+    if (!ggml_cuda_repacked_buffer_enabled(device)) {
+        return false;
+    }
+    if (op->op == GGML_OP_VIEW) {
+        return op->view_src == op->src[0] && ggml_cuda_cutlass_get_weight_layout(op, layout);
+    }
+    const ggml_tensor * w = op->src[0];
+    const ggml_tensor * x = op->src[1];
+    if (op->op == GGML_OP_MUL_MAT_ID) {
+        const ggml_tensor * ids = op->src[2];
+        const ggml_tensor * scale = ggml_get_src_scale(op, 0);
+        return ggml_cuda_cutlass_get_weight_layout(w, layout) && layout.experts > 1 && layout.rows % 8 == 0 &&
+            x && ids && ids->type == GGML_TYPE_I32 && ggml_is_matrix(ids) && ids->nb[0] == sizeof(int32_t) &&
+            ids->nb[1] % sizeof(int32_t) == 0 && ids->ne[0] > 0 && ids->ne[1] > 0 &&
+            (x->type == GGML_TYPE_F32 || x->type == GGML_TYPE_BF16) && op->type == GGML_TYPE_F32 &&
+            x->ne[0] == w->ne[0] && x->ne[1] > 0 && ids->ne[0] % x->ne[1] == 0 && x->ne[2] == ids->ne[1] &&
+            x->ne[3] == 1 && op->ne[0] == w->ne[1] && op->ne[1] == ids->ne[0] && op->ne[2] == ids->ne[1] &&
+            op->ne[3] == 1 && ggml_is_contiguous(x) && ggml_is_contiguous(op) &&
+            ids->ne[0] <= INT_MAX / std::max<int64_t>(GGML_PAD(w->ne[0], MATRIX_ROW_PADDING), w->ne[1]) / ids->ne[1] &&
+            (!ggml_needs_scale(w->type) || scale) && ggml_cuda_mmq_prec_src1_supported(ggml_prec_get_src(op, 1));
+    }
+    if (op->op != GGML_OP_MUL_MAT || !ggml_cuda_cutlass_get_weight_layout(w, layout) || layout.experts != 1 || !x ||
+        (x->type != GGML_TYPE_F32 && x->type != GGML_TYPE_BF16) || op->type != GGML_TYPE_F32 ||
+        x->ne[0] != w->ne[0] || x->ne[1] < 1 || op->ne[0] != w->ne[1] || op->ne[1] != x->ne[1] ||
+        x->ne[1] > INT_MAX / std::max<int64_t>(GGML_PAD(x->ne[0], MATRIX_ROW_PADDING), w->ne[1]) ||
+        !ggml_is_matrix(x) || !ggml_is_matrix(op) || !ggml_is_contiguous(x) || !ggml_is_contiguous(op) ||
+        !ggml_cuda_mmq_prec_src1_supported(ggml_prec_get_src(op, 1))) {
+        return false;
+    }
+    const ggml_tensor * scale = ggml_get_src_scale(op, 0);
+    if (!scale || scale->type != GGML_TYPE_F32 || (!ggml_is_scalar(scale) && (!ggml_is_vector(scale) || scale->ne[0] != w->ne[1]))) {
+        return false;
+    }
+    const int cc = ggml_cuda_info().devices[device].cc;
+    return w->ne[1] % 4 == 0 || ggml_cuda_should_use_mmvq(w->type, cc, x->ne[1]);
+}
+#endif
+
 // TODO: move these functions here
 static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const ggml_tensor * op) {
     ggml_backend_cuda_device_context * dev_ctx = (ggml_backend_cuda_device_context *) dev->context;
@@ -4199,6 +4665,17 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
             }
         }
     }
+
+#ifdef GGML_CUDA_CUTLASS
+    for (int i = 1; i < GGML_MAX_SRC; ++i) {
+        if (ggml_cuda_is_repacked(op->src[i])) {
+            return false;
+        }
+    }
+    if (ggml_cuda_is_repacked(op->src[0])) {
+        return ggml_backend_cuda_repacked_supports_op(dev_ctx->device, op);
+    }
+#endif
 
     switch (op->op) {
         case GGML_OP_UNARY:
@@ -4889,6 +5366,16 @@ static ggml_backend_feature * ggml_backend_cuda_get_features(ggml_backend_reg_t 
     GGML_UNUSED(reg);
 }
 
+#ifdef GGML_CUDA_CUTLASS
+static ggml_backend_buffer_type_t * ggml_backend_cuda_device_get_extra_bufts(ggml_backend_dev_t dev) {
+    static thread_local ggml_backend_buffer_type_t bufts[2] = {};
+    ggml_backend_cuda_device_context * ctx = (ggml_backend_cuda_device_context *) dev->context;
+    bufts[0] = ggml_cuda_repacked_buffer_enabled(ctx->device) ?
+        ggml_backend_cuda_repacked_buffer_type(ctx->device) : nullptr;
+    return bufts;
+}
+#endif
+
 static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
     if (strcmp(name, "ggml_backend_comm_init") == 0) {
@@ -4914,6 +5401,11 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     if (strcmp(name, "ggml_backend_get_features") == 0) {
         return (void *)ggml_backend_cuda_get_features;
     }
+#ifdef GGML_CUDA_CUTLASS
+    if (strcmp(name, "ggml_backend_dev_get_extra_bufts") == 0) {
+        return (void *)ggml_backend_cuda_device_get_extra_bufts;
+    }
+#endif
     return nullptr;
 }
 

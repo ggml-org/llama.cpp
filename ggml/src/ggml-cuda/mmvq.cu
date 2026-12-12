@@ -1,5 +1,6 @@
 #include "mmvq.cuh"
 #include "quantize.cuh"
+#include "repack-cutlass-blockscaled.cuh"
 #include "unary.cuh"
 #include "vecdotq.cuh"
 
@@ -728,6 +729,116 @@ static constexpr __host__ __device__ int calc_rows_per_block(ggml_type type, int
     return 1;
 }
 
+#ifdef GGML_CUDA_CUTLASS
+template <ggml_type type>
+static __device__ __forceinline__ float vec_dot_repacked_q8_1(
+        const void * values, const uint8_t * scales, int64_t row, int stride, int blocks,
+        const block_q8_1 * y, int kbx, int kqs) {
+    const int64_t i = row * stride + kbx;
+    const int64_t j = row * blocks + kbx;
+    if constexpr (type == GGML_TYPE_MXFP4) {
+        return vec_dot_mxfp4_q8_1_impl((const uint8_t *) values + i * (QK_MXFP4/2), scales[j], y, kqs);
+    } else {
+        return vec_dot_nvfp4_q8_1_impl((const uint8_t *) values + i * (QK_NVFP4/2), scales + 4*j, y, kqs);
+    }
+}
+
+static __device__ __forceinline__ float vec_dot_nvfp4_repacked_f32(
+        const uint8_t * qs, const uint8_t scale, const float (&y)[QK_NVFP4_SUB]) {
+    uint64_t packed;
+    ggml_cuda_memcpy_1<sizeof(packed)>(&packed, qs);
+    float2 acc = make_float2(0.0f, 0.0f);
+#pragma unroll
+    for (int j = 0; j < QK_NVFP4_SUB / 2; ++j) {
+        const auto q = static_cast<__nv_fp4x2_storage_t>(packed >> (8*j));
+        const float2 w = __half22float2(static_cast<half2>(__nv_cvt_fp4x2_to_halfraw2(q, __NV_E2M1)));
+        acc.x = fmaf(w.x, y[j], acc.x);
+        acc.y = fmaf(w.y, y[j + QK_NVFP4_SUB / 2], acc.y);
+    }
+    return (acc.x + acc.y) * (2.0f * ggml_cuda_ue4m3_to_fp32(scale));
+}
+
+template <int rows_per_warp, bool has_gate>
+static __global__ void mul_mat_vec_nvfp4_repacked_f32(
+        const uint8_t * values, const float * y, ggml_cuda_mm_fusion_args_device fusion,
+        float * dst, int nrows, int blocks, int stride) {
+    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+    const int row0 = (blockIdx.x * blockDim.y + threadIdx.y) * rows_per_warp;
+    if (row0 >= nrows) {
+        return;
+    }
+    ggml_cuda_pdl_sync();
+    float up[rows_per_warp] = {};
+    float gate[rows_per_warp] = {};
+    for (int k = threadIdx.x; k < blocks; k += warp_size) {
+        __align__(16) float x[QK_NVFP4_SUB];
+#pragma unroll
+        for (int j = 0; j < QK_NVFP4_SUB; j += 4) {
+            ggml_cuda_memcpy_1<16>(x + j, y + k * QK_NVFP4_SUB + j);
+        }
+#pragma unroll
+        for (int i = 0; i < rows_per_warp; ++i) {
+            const int row = min(row0 + i, nrows - 1);
+            const int64_t off = int64_t(row) * stride + k * (QK_NVFP4_SUB / 2);
+            const int index = row * blocks + k;
+            up[i] += vec_dot_nvfp4_repacked_f32(values + off, fusion.x_scales_linear[index], x);
+            if constexpr (has_gate) {
+                gate[i] += vec_dot_nvfp4_repacked_f32((const uint8_t *) fusion.gate + off, fusion.gate_scales_linear[index], x);
+            }
+        }
+    }
+    ggml_cuda_pdl_lc();
+#pragma unroll
+    for (int i = 0; i < rows_per_warp; ++i) {
+        up[i] = warp_reduce_sum<warp_size>(up[i]);
+        if constexpr (has_gate) {
+            gate[i] = warp_reduce_sum<warp_size>(gate[i]);
+        }
+    }
+    if (threadIdx.x != 0) {
+        return;
+    }
+#pragma unroll
+    for (int i = 0; i < rows_per_warp; ++i) {
+        const int row = row0 + i;
+        if (row < nrows) {
+            float value = up[i];
+            if (fusion.x_scale) {
+                value *= *(const float *) fusion.x_scale;
+            }
+            if (fusion.x_bias) {
+                value += ((const float *) fusion.x_bias)[row];
+            }
+            if constexpr (has_gate) {
+                float g = gate[i];
+                if (fusion.gate_scale) {
+                    g *= *(const float *) fusion.gate_scale;
+                }
+                if (fusion.gate_bias) {
+                    g += ((const float *) fusion.gate_bias)[row];
+                }
+                value = ggml_cuda_op_glu_single(fusion.glu_op, g, value, fusion.glu_limit);
+            }
+            dst[row] = value;
+        }
+    }
+}
+
+template <int rows_per_warp, bool has_gate>
+static void launch_mul_mat_vec_nvfp4_repacked_f32(
+        const ggml_cuda_cutlass_weight & weight, const ggml_tensor * src1, const ggml_cuda_mm_fusion_args_device & fusion,
+        ggml_tensor * dst, cudaStream_t stream) {
+    constexpr int warps = 4;
+    constexpr int rows_per_block = warps * rows_per_warp;
+    const int rows = dst->ne[0];
+    const ggml_cuda_kernel_launch_params params(
+        dim3((rows + rows_per_block - 1) / rows_per_block), dim3(WARP_SIZE, warps), 0, stream);
+    ggml_cuda_kernel_launch(mul_mat_vec_nvfp4_repacked_f32<rows_per_warp, has_gate>, params,
+        (const uint8_t *) weight.values, (const float *) src1->data, fusion, (float *) dst->data,
+        rows, int(src1->ne[0] / QK_NVFP4_SUB), int(weight.k / 2));
+}
+#endif // GGML_CUDA_CUTLASS
+
 template <ggml_type type, int ncols_dst, bool has_fusion, bool small_k = false, bool halve_iters = false>
 __launch_bounds__(calc_nwarps(type, ncols_dst, get_device_table_id(), small_k, halve_iters)*ggml_cuda_get_physical_warp_size(), 1)
 static __global__ void mul_mat_vec_q(
@@ -875,7 +986,11 @@ static __global__ void mul_mat_vec_q(
             // loop iterations, not blocks; q3_K and q6_K keep the distance in blocks they had with vdr 1
             constexpr int pf_dist = type == GGML_TYPE_Q3_K || type == GGML_TYPE_Q6_K ? 1 : 2;
             const int kbx_pf = kbx + pf_dist*blocks_per_iter;
-            if (kbx_pf < blocks_per_row_x) {
+            if (kbx_pf < blocks_per_row_x
+#ifdef GGML_CUDA_CUTLASS
+                && !fusion.x_scales_linear
+#endif
+            ) {
 #pragma unroll
                 for (int i = 0; i < rows_per_cuda_block; ++i) {
                     const size_t off = (size_t)(kbx_offset + i*stride_row_x + kbx_pf) * ggml_cuda_type_traits<type>::bs;
@@ -894,6 +1009,26 @@ static __global__ void mul_mat_vec_q(
         for (int j = 0; j < ncols_dst; ++j) {
 #pragma unroll
             for (int i = 0; i < rows_per_cuda_block; ++i) {
+#ifdef GGML_CUDA_CUTLASS
+                if constexpr (type == GGML_TYPE_NVFP4 || type == GGML_TYPE_MXFP4) {
+                    if (fusion.x_scales_linear) {
+                        const uint32_t rows = ids ? stride_channel_dst : stride_col_dst;
+                        if (uint32_t(row0 + i) < rows) {
+                            const int64_t row = int64_t(channel_x) * rows + row0 + i;
+                            const block_q8_1 * yb = &y[j*stride_col_y + kby];
+                            tmp[j][i] += vec_dot_repacked_q8_1<type>(vx, fusion.x_scales_linear, row,
+                                stride_row_x, blocks_per_row_x, yb, kbx, kqs);
+                            if constexpr (has_fusion) {
+                                if (use_gate) {
+                                    tmp_gate[j][i] += vec_dot_repacked_q8_1<type>(vgate, fusion.gate_scales_linear, row,
+                                        stride_row_x, blocks_per_row_x, yb, kbx, kqs);
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                }
+#endif
                 tmp[j][i] += vec_dot_q_cuda(
                     vx, &y[j*stride_col_y + kby], kbx_offset + i*stride_row_x + kbx, kqs);
                 if constexpr (has_fusion) {
@@ -1088,6 +1223,24 @@ static __global__ void mul_mat_vec_q_moe(
 
 #pragma unroll
         for (int i = 0; i < c_rows_per_block; ++i) {
+#ifdef GGML_CUDA_CUTLASS
+            if constexpr (type == GGML_TYPE_NVFP4 || type == GGML_TYPE_MXFP4) {
+                if (fusion.x_scales_linear) {
+                    if (uint32_t(row0 + i) < nrows_x) {
+                        const int64_t row = int64_t(channel_x) * nrows_x + row0 + i;
+                        tmp[i] += vec_dot_repacked_q8_1<type>(vx, fusion.x_scales_linear, row,
+                            stride_row_x, blocks_per_row_x, &y[kby], kbx, kqs);
+                        if constexpr (has_fusion) {
+                            if (use_gate) {
+                                tmp_gate[i] += vec_dot_repacked_q8_1<type>(vgate, fusion.gate_scales_linear, row,
+                                    stride_row_x, blocks_per_row_x, &y[kby], kbx, kqs);
+                            }
+                        }
+                    }
+                    continue;
+                }
+            }
+#endif
             tmp[i] += vec_dot_q_cuda(vx, &y[kby], kbx_offset + i*stride_row_x + kbx, kqs);
             if constexpr (has_fusion) {
                 if (use_gate) {
@@ -1668,8 +1821,36 @@ void ggml_cuda_mul_mat_vec_q(
         fusion_local.glu_limit = fusion->glu_limit;
     }
 
+    int64_t s01 = src0->nb[1] / ts_src0;
+#ifdef GGML_CUDA_CUTLASS
+    if (ggml_cuda_is_repacked(src0)) {
+        ggml_cuda_cutlass_weight weight;
+        GGML_ASSERT(ggml_cuda_cutlass_weight_from_tensor(src0, weight));
+        fusion_local.x_scales_linear = weight.scales_linear;
+        if (fusion_local.gate) {
+            ggml_cuda_cutlass_weight gate;
+            GGML_ASSERT(ggml_cuda_cutlass_weight_from_tensor(fusion->gate, gate) && weight.k == gate.k);
+            fusion_local.gate_scales_linear = gate.scales_linear;
+        }
+        s01 = weight.k / ggml_blck_size(src0->type);
+
+        // Only the Q8_1 path makes a private copy of the input before writing dst.
+        const uintptr_t x = (uintptr_t) src1->data;
+        const uintptr_t d = (uintptr_t) dst->data;
+        const bool overlap = d < x ? x - d < ggml_nbytes(dst) : d - x < ggml_nbytes(src1);
+        if (!ids && src1->type == GGML_TYPE_F32 && ne11 == 1 && !overlap && ggml_cuda_is_aligned(src1, 16)) {
+            if (fusion_local.gate) {
+                launch_mul_mat_vec_nvfp4_repacked_f32<1, true>(weight, src1, fusion_local, dst, stream);
+            } else {
+                launch_mul_mat_vec_nvfp4_repacked_f32<8, false>(weight, src1, fusion_local, dst, stream);
+            }
+            return;
+        }
+    }
+#endif
+
     // If src0 is a temporary compute buffer, clear any potential padding.
-    if (ggml_backend_buffer_get_usage(src0->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE) {
+    if (!ggml_cuda_is_repacked(src0) && ggml_backend_buffer_get_usage(src0->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE) {
         const size_t size_data  = ggml_nbytes(src0);
         const size_t size_alloc = ggml_backend_buffer_get_alloc_size(src0->buffer, src0);
         if (size_alloc > size_data) {
@@ -1688,10 +1869,9 @@ void ggml_cuda_mul_mat_vec_q(
         quantize_row_q8_1_cuda(src1->data, src1->type, src1_q8_1.get(), ne10, s11, s12, s13, ne10_padded, ne11, ne12, ne13, stream);
     }
 
-    const int64_t s01 = src0->nb[1] / ts_src0;
     const int64_t s11 = ne10_padded / QK8_1;
     const int64_t s1  =  dst->nb[1] / ts_dst;
-    const int64_t s02 = src0->nb[2] / ts_src0;
+    const int64_t s02 = ggml_cuda_is_repacked(src0) ? ne01*s01 : src0->nb[2] / ts_src0;
     const int64_t s2  =  dst->nb[2] / ts_dst;
     const int64_t s03 = src0->nb[3] / ts_src0;
     const int64_t s3  =  dst->nb[3] / ts_dst;

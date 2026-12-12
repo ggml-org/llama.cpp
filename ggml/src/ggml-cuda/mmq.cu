@@ -1,3 +1,4 @@
+#include "repack-cutlass-blockscaled.cuh"
 #include "common.cuh"
 #include "mmq.cuh"
 #include "quantize.cuh"
@@ -113,7 +114,7 @@ static ggml_prec ggml_cuda_mmq_get_prec_env() {
 }
 
 // GGML_CUDA_MMQ_PREC if set, else the src1 precision requested by the graph
-static ggml_prec ggml_cuda_mmq_get_prec(const ggml_prec prec_requested) {
+ggml_prec ggml_cuda_mmq_get_prec(const ggml_prec prec_requested) {
     static const ggml_prec prec_env = ggml_cuda_mmq_get_prec_env();
     return prec_env != GGML_PREC_UNDEFINED ? prec_env : prec_requested;
 }
@@ -218,9 +219,23 @@ void ggml_cuda_mul_mat_q(
     const char  * src0_d = (const char  *) src0->data;
     float       *  dst_d = (float       *)  dst->data;
 
+#ifdef GGML_CUDA_CUTLASS
+    ggml_cuda_pool_alloc<char> canonical(ctx.pool());
+    if (ggml_cuda_is_repacked(src0)) {
+        GGML_ASSERT(!gate && (ids || src0->type == GGML_TYPE_NVFP4));
+        const size_t size = ggml_nbytes(src0);
+        const size_t tail = ggml_row_size(src0->type, GGML_PAD(ne00, MATRIX_ROW_PADDING) - ne00);
+        src0_d = canonical.alloc(size + tail);
+        ggml_cuda_cutlass_copy_weight(src0, canonical.get(), 0, size, 1, 0, false, stream);
+        if (tail) {
+            CUDA_CHECK(cudaMemsetAsync(canonical.get() + size, 0, tail, stream));
+        }
+    }
+#endif
+
     // If src0 (or the fused gate weight) is a temporary compute buffer, clear any potential padding.
     for (const ggml_tensor * t : { src0, gate }) {
-        if (t && ggml_backend_buffer_get_usage(t->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE) {
+        if (t && !ggml_cuda_is_repacked(t) && ggml_backend_buffer_get_usage(t->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE) {
             const size_t size_data  = ggml_nbytes(t);
             const size_t size_alloc = ggml_backend_buffer_get_alloc_size(t->buffer, t);
             if (size_alloc > size_data) {

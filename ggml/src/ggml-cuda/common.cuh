@@ -1586,6 +1586,10 @@ struct ggml_cuda_mm_fusion_args_host {
     ggml_tensor * shared_dst = nullptr;
 };
 struct ggml_cuda_mm_fusion_args_device {
+#ifdef GGML_CUDA_CUTLASS
+    const uint8_t * x_scales_linear = nullptr;
+    const uint8_t * gate_scales_linear = nullptr;
+#endif
     const void * x_bias = nullptr;
     const void * gate = nullptr;
     const void * gate_bias = nullptr;

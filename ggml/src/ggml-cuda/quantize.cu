@@ -1,5 +1,8 @@
 #include "quantize.cuh"
+#include "repack-cutlass-blockscaled.cuh"
 #include "convert.cuh"
+#include "moe-cutlass.cuh"
+#include "unary.cuh"
 #include <cstdint>
 
 // 4 consecutive values of x as float4, x + 4*i is aligned to 4 values
@@ -289,7 +292,7 @@ static __device__ __forceinline__ uint8_t quantize_nvfp4_subblock(
 #endif // defined(BLACKWELL_MMA_AVAILABLE)
 
 // scatter: grid over tokens, quantize once, write to all the token's compact rows
-template <typename src_t, bool scatter, bool use_aligned_float8>
+template <typename src_t, bool scatter, bool use_aligned_float8, bool blockscaled = false>
 static __global__ void quantize_mmq_nvfp4(
         const src_t * __restrict__ x, const int32_t * __restrict__ ids, void * __restrict__ vy, float * __restrict__ scale,
         const int64_t ne00, const int64_t s01, const int64_t s02, const int64_t s03,
@@ -386,7 +389,14 @@ static __global__ void quantize_mmq_nvfp4(
         uint32_t q1;
         const uint8_t fp8_code = quantize_nvfp4_subblock(vals, row_scale, q0, q1);
 
-        if constexpr (scatter) {
+        if constexpr (blockscaled) {
+            static_assert(!scatter);
+            uint32_t * qs = (uint32_t *) vy + 2 * (blockIdx.x * n_subblocks + isb);
+            qs[0] = q0;
+            qs[1] = q1;
+            uint8_t * scales = (uint8_t *) vy + GGML_PAD(ne1 * (ne0 / 2), 128);
+            scales[ggml_cuda_cutlass_blockscaled_scale_offset(blockIdx.x, isb, n_subblocks)] = fp8_code;
+        } else if constexpr (scatter) {
 #pragma unroll
             for (int slot = 0; slot < n_expert_used; ++slot) {
                 const int64_t i = ids[(int64_t) blockIdx.x * n_expert_used + slot];
@@ -1266,3 +1276,236 @@ void quantize_mmq_fp4_cuda(
         quantize_mmq_fp4_cuda(x_t, ids, vy, scale, type_src0, use_aligned_float8, ne00, s01, s02, s03, ne0, ne1, ne2, ne3, stream);
     });
 }
+
+#ifdef GGML_CUDA_CUTLASS
+void quantize_cutlass_nvfp4_cuda(const ggml_tensor * src, void * dst, float * row_scale, int64_t k_padded, cudaStream_t stream) {
+    const int64_t k = src->ne[0];
+    const int64_t rows = src->ne[1];
+    quantize_launch_typed(src->data, src->type, [&](auto * x) {
+        using src_t = std::remove_cv_t<std::remove_pointer_t<decltype(x)>>;
+        const dim3 grid(rows, 1, 1);
+        const dim3 block(CUDA_QUANTIZE_BLOCK_SIZE_MMQ, 1, 1);
+        if (ggml_cuda_is_aligned(src, 32)) {
+            quantize_mmq_nvfp4<src_t, false, true, true><<<grid, block, 0, stream>>>(
+                x, nullptr, dst, row_scale, k, k, 0, 0, k_padded, rows, 1, 0);
+        } else {
+            quantize_mmq_nvfp4<src_t, false, false, true><<<grid, block, 0, stream>>>(
+                x, nullptr, dst, row_scale, k, k, 0, 0, k_padded, rows, 1, 0);
+        }
+    });
+    CUDA_CHECK(cudaGetLastError());
+}
+
+struct moe_projection_params {
+    const float * scale;
+    const float * bias;
+    int channels;
+    int scale_stride;
+
+    __device__ float apply(float value, int e, int col) const {
+        if (scale) {
+            value *= scale[e * scale_stride + (scale_stride > 1 ? col : 0)];
+        }
+        if (bias) {
+            value += bias[e * channels + col];
+        }
+        return value;
+    }
+};
+
+static moe_projection_params moe_params(const ggml_cuda_moe_projection & proj) {
+    const ggml_tensor * scale = ggml_get_src_scale(proj.mm, 0);
+    const int n = proj.mm->ne[0];
+    return {
+        scale ? (const float *) scale->data : nullptr,
+        proj.bias ? (const float *) proj.bias->data : nullptr,
+        n, !scale || ggml_is_scalar(scale) ? 0 : ggml_is_vector(scale) ? 1 : n,
+    };
+}
+
+static constexpr int moe_threads = 128;
+
+#if defined(BLACKWELL_MMA_AVAILABLE)
+template <bool mx, typename T>
+static __device__ void quantize_moe_row(const T * x, int k, ggml_cuda_moe_input dst, ggml_cuda_moe_routes routes,
+        int start, int end, int step, float amax) {
+    constexpr int group = mx ? QK_MXFP4 : QK_NVFP4_SUB;
+    const int blocks = dst.k / group;
+    float row_scale = 1.0f;
+    if constexpr (!mx) {
+        __shared__ float maxima[moe_threads / WARP_SIZE];
+        row_scale = block_reduce<block_reduce_method::MAX, moe_threads>(amax, maxima) / (6.0f * 448.0f);
+    }
+
+    for (int b = threadIdx.x; b < blocks; b += moe_threads) {
+        float vals[group];
+#pragma unroll
+        for (int i = 0; i < group; ++i) {
+            vals[i] = b * group < k ? ggml_cuda_cast<float>(x[b * group + i]) : 0.0f;
+        }
+
+        uint8_t code;
+        uint32_t q[mx ? 8 : 2];
+        if constexpr (mx) {
+            float max_val = 0.0f;
+#pragma unroll
+            for (int i = 0; i < group; ++i) {
+                max_val = fmaxf(max_val, fabsf(vals[i]));
+            }
+            const int exponent = max_val > 0.0f ? __float2int_ru(log2f(max_val / 448.0f)) : 0;
+            code = max(1, min(254, exponent + 127));
+            const float inv = 1.0f / ggml_cuda_e8m0_to_fp32(code);
+            // GGUF stores the low and high nibbles of each byte 16 columns apart.
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const __nv_fp8x4_e4m3 v(make_float4(vals[2*i] * inv, vals[16 + 2*i] * inv,
+                                                    vals[2*i + 1] * inv, vals[17 + 2*i] * inv));
+                q[i] = v.__x;
+            }
+        } else {
+            code = quantize_nvfp4_subblock(vals, row_scale, q[0], q[1]);
+        }
+
+        for (int route = start; route < end; route += step) {
+            const int row = routes.rows[route];
+            if (row < 0) {
+                continue;
+            }
+            const int e = routes.expert(route);
+            const int64_t off = routes.scale_row(e) * blocks +
+                ggml_cuda_cutlass_blockscaled_scale_offset(row - routes.bounds[e], b, blocks);
+            dst.scales[off] = code;
+            memcpy(dst.values + (int64_t(row) * blocks + b) * sizeof(q), q, sizeof(q));
+            if (b == 0) {
+                dst.row_scale[row] = row_scale;
+            }
+        }
+    }
+}
+#endif
+
+template <bool mx, typename T>
+static __global__ void quantize_moe_input(const T * x, int k, int channels, ggml_cuda_moe_input dst, ggml_cuda_moe_routes routes) {
+#if defined(BLACKWELL_MMA_AVAILABLE)
+    const int token = blockIdx.x / channels;
+    const int channel = blockIdx.x % channels;
+    const T * row = x + int64_t(blockIdx.x) * k;
+    float amax = 0.0f;
+    if constexpr (!mx) {
+        for (int i = threadIdx.x; i < k; i += moe_threads) {
+            amax = fmaxf(amax, fabsf(ggml_cuda_cast<float>(row[i])));
+        }
+    }
+    quantize_moe_row<mx>(row, k, dst, routes, token * routes.slots + channel,
+                         (token + 1) * routes.slots, channels, amax);
+#else
+    GGML_UNUSED_VARS(x, k, channels, dst, routes);
+    NO_DEVICE_CODE;
+#endif
+}
+
+void ggml_cuda_quantize_moe_input(const ggml_tensor * x, ggml_cuda_moe_input dst, ggml_cuda_moe_routes routes,
+        bool mx, cudaStream_t stream) {
+    quantize_launch_typed(x->data, x->type, [&](auto * src) {
+        const int grid = x->ne[1] * x->ne[2];
+        if (mx) {
+            quantize_moe_input<true><<<grid, moe_threads, 0, stream>>>(src, x->ne[0], x->ne[1], dst, routes);
+        } else {
+            quantize_moe_input<false><<<grid, moe_threads, 0, stream>>>(src, x->ne[0], x->ne[1], dst, routes);
+        }
+    });
+    CUDA_CHECK(cudaGetLastError());
+}
+
+struct moe_glu_params {
+    moe_projection_params gate;
+    moe_projection_params up;
+    ggml_glu_op op;
+    float alpha;
+    float limit;
+    int width;
+};
+
+template <bool mx>
+static __global__ void quantize_moe_glu(moe_glu_params p, const float * acc, const float * row_scale,
+        ggml_cuda_moe_input dst, ggml_cuda_moe_routes routes) {
+#if defined(BLACKWELL_MMA_AVAILABLE)
+    const int route = blockIdx.x;
+    const int row = routes.rows[route];
+    if (row < 0) {
+        return;
+    }
+    extern __shared__ float values[];
+    const int e = routes.expert(route);
+    const bool merged = p.gate.channels == 2 * p.width;
+    const float * gate = acc + int64_t(row) * p.gate.channels;
+    const float * up = gate + (merged ? 1 : routes.count) * int64_t(p.width);
+    const float scale = row_scale[row];
+    float amax = 0.0f;
+    for (int col = threadIdx.x; col < p.width; col += moe_threads) {
+        const float g = p.gate.apply(gate[col] * scale, e, col);
+        const float u = p.up.apply(up[col] * scale, e, col + (merged ? p.width : 0));
+        const float v = p.op == GGML_GLU_OP_SWIGLU_OAI ? ggml_cuda_op_swiglu_oai_single(g, u, p.alpha, p.limit) :
+                                                         ggml_cuda_op_glu_single(p.op, g, u, p.limit);
+        values[col] = v;
+        if constexpr (!mx) {
+            amax = fmaxf(amax, fabsf(v));
+        }
+    }
+    __syncthreads();
+    quantize_moe_row<mx>(values, p.width, dst, routes, route, route + 1, 1, amax);
+#else
+    GGML_UNUSED_VARS(p, acc, row_scale, dst, routes);
+    NO_DEVICE_CODE;
+#endif
+}
+
+void ggml_cuda_quantize_moe_glu(const ggml_cuda_moe_ffn & ffn, const float * acc, const float * row_scale,
+        ggml_cuda_moe_input dst, ggml_cuda_moe_routes routes, bool mx, cudaStream_t stream) {
+    const moe_glu_params params = {
+        moe_params(ffn.gate), moe_params(ffn.up.mm ? ffn.up : ffn.gate), ggml_get_glu_op(ffn.glu),
+        ggml_get_op_params_f32(ffn.glu, 2), ggml_get_op_params_f32(ffn.glu, 3), int(ffn.glu->ne[0]),
+    };
+    const size_t shared = params.width * sizeof(float);
+    if (mx) {
+        quantize_moe_glu<true><<<routes.count, moe_threads, shared, stream>>>(params, acc, row_scale, dst, routes);
+    } else {
+        quantize_moe_glu<false><<<routes.count, moe_threads, shared, stream>>>(params, acc, row_scale, dst, routes);
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+template <bool reduce>
+static __global__ void moe_scatter(moe_projection_params p, const float * acc, const float * row_scale,
+        ggml_cuda_moe_routes routes, const float * weights, float * dst) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    const int slots = reduce ? routes.slots : 1;
+    if (i >= routes.count / slots * p.channels) {
+        return;
+    }
+    const int col = i % p.channels;
+    const int first = i / p.channels * slots;
+    float sum = 0.0f;
+    for (int route = first; route < first + slots; ++route) {
+        const int row = routes.rows[route];
+        if (row >= 0) {
+            const float value = acc[row * p.channels + col] * row_scale[row];
+            const float out = p.apply(value, routes.expert(route), col);
+            sum += reduce ? out * weights[route] : out;
+        }
+    }
+    dst[i] = sum;
+}
+
+void ggml_cuda_moe_scatter(const ggml_cuda_moe_projection & proj, const float * acc, const float * row_scale,
+        ggml_cuda_moe_routes routes, const ggml_tensor * weights, ggml_tensor * dst, cudaStream_t stream) {
+    const int grid = (ggml_nelements(dst) - 1) / moe_threads + 1;
+    if (weights) {
+        moe_scatter<true><<<grid, moe_threads, 0, stream>>>(moe_params(proj), acc, row_scale, routes,
+                                                          (const float *) weights->data, (float *) dst->data);
+    } else {
+        moe_scatter<false><<<grid, moe_threads, 0, stream>>>(moe_params(proj), acc, row_scale, routes, nullptr, (float *) dst->data);
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+#endif // GGML_CUDA_CUTLASS
