@@ -567,10 +567,11 @@ static __device__ __forceinline__ T warp_reduce_sum_impl(T x) {
 template<int width = WARP_SIZE, bool only_lane0_is_used = false>
 static __device__ __forceinline__ int warp_reduce_sum(int x) {
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE
-    return __reduce_add_sync(GGML_CUDA_FULL_THREAD_MASK, x);
-#else
-    return warp_reduce_sum_impl<int, width, only_lane0_is_used>(x);
+    if (width == WARP_SIZE) {
+        return __reduce_add_sync(GGML_CUDA_FULL_THREAD_MASK, x);
+    }
 #endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE
+    return warp_reduce_sum_impl<int, width, only_lane0_is_used>(x);
 }
 
 template<int width = WARP_SIZE, bool only_lane0_is_used = false>

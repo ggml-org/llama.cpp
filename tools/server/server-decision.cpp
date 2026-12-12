@@ -1,5 +1,6 @@
 #include "server-decision.h"
 
+#include "chat-auto-parser.h"
 #include "../../src/llama-ext.h" // staging API: llama_pool_span_type
 
 #include <algorithm>
@@ -175,7 +176,7 @@ void server_decision_context::init(const llama_model * model) {
             throw std::runtime_error("decision model has no mask token");
         }
         n_options_max = 255;
-    } else if (model_type == COMMON_DECISION_TYPE_H2O_LIGHTNING) {
+    } else if (model_type == COMMON_DECISION_TYPE_H2O_LIGHTNING || model_type == COMMON_DECISION_TYPE_NEMOTRON_DECISION) {
         // the answer is read at the token of a label, its text is given to the template
         for (uint32_t i = 0; llama_model_decision_label(model, i) != nullptr; i++) {
             const std::string text = llama_model_decision_label(model, i);
@@ -189,10 +190,24 @@ void server_decision_context::init(const llama_model * model) {
         if (labels.empty()) {
             throw std::runtime_error("decision model has no labels");
         }
-        // the texts of the control and user-defined tokens are quoted in the input, so that they stay text
-        init_quoted_spellings(LLAMA_TOKEN_ATTR_CONTROL | LLAMA_TOKEN_ATTR_USER_DEFINED, 1);
-        n_options_max   = labels.size();
-        noul_true_first = true;
+        n_options_max = labels.size();
+        if (model_type == COMMON_DECISION_TYPE_H2O_LIGHTNING) {
+            init_quoted_spellings(LLAMA_TOKEN_ATTR_CONTROL | LLAMA_TOKEN_ATTR_USER_DEFINED, 1);
+            noul_true_first = true;
+        } else {
+            max_input_tokens = llama_model_n_ctx_train(model);
+            token_marker = llama_vocab_mask(vocab);
+            if (token_marker == LLAMA_TOKEN_NULL || labels.size() < 2) {
+                throw std::runtime_error("decision model requires a mask token and at least two labels");
+            }
+            const std::string state_end = decision_meta_str(model, prefix + "state_end_token_id");
+            if (!state_end.empty()) {
+                token_sep = std::stoi(state_end);
+                if (token_sep < 0 || token_sep >= llama_vocab_n_tokens(vocab) || token_sep == token_marker) {
+                    throw std::runtime_error("invalid decision state-end token");
+                }
+            }
+        }
     } else if (model_type == COMMON_DECISION_TYPE_MINICPM_OCR_JEV) {
         // the classes come from the GGUF classifier labels, the request API is binary: [inconsistent, consistent]
         const uint32_t n_classes = llama_model_n_cls_out(model);
@@ -243,9 +258,10 @@ static bool decision_is_payload(const json & val) {
 }
 
 std::vector<server_decision_question> server_decision_context::parse_questions(const json & body, bool support_audio_input) const {
+    const bool is_nemotron = type == COMMON_DECISION_TYPE_NEMOTRON_DECISION;
     // lfm2-d1, lfm2-d1-omni, lfm3-d1 and vllm-d3 accept a null state, for example to ask about images only
     const bool null_state = type == COMMON_DECISION_TYPE_LFM2_D1 || type == COMMON_DECISION_TYPE_LFM2_D1_OMNI || type == COMMON_DECISION_TYPE_VLLM_D3 || type == COMMON_DECISION_TYPE_LFM3_D1 || type == COMMON_DECISION_TYPE_LFM3_D1_OMNI;
-    if (!body.contains("state") || (body.at("state").is_null() && !null_state)) {
+    if (!body.contains("state") || (body.at("state").is_null() && !null_state && !is_nemotron)) {
         throw std::invalid_argument("\"state\" must be provided");
     }
     if (strict_payload && !decision_is_payload(body.at("state"))) {
@@ -257,6 +273,9 @@ std::vector<server_decision_question> server_decision_context::parse_questions(c
     if (type == COMMON_DECISION_TYPE_MINICPM_OCR_JEV && body.at("questions").size() != 1) {
         throw std::invalid_argument("this model answers exactly one question");
     }
+    if (is_nemotron && body.at("questions").size() > 512) {
+        throw std::invalid_argument("this model supports at most 512 questions");
+    }
 
     std::vector<server_decision_question> questions;
     for (const auto & [id, q] : body.at("questions").items()) {
@@ -266,19 +285,29 @@ std::vector<server_decision_question> server_decision_context::parse_questions(c
         if (!q.is_object()) {
             throw err("must be an object");
         }
+        if (is_nemotron) {
+            if (id.empty() || !q.contains("instructions")) {
+                throw err("a question name and instructions are required");
+            }
+            for (const auto & field : q.items()) {
+                if (field.key() != "type" && field.key() != "instructions" && field.key() != "criteria") {
+                    throw err("unsupported field: " + field.key());
+                }
+            }
+        }
         // the vllm-d3 prompt has a default question
         // h2o-lightning: the instructions can be left out, the template has a default, and the type defaults to choice
         const bool is_h2o = type == COMMON_DECISION_TYPE_H2O_LIGHTNING;
         const json instructions = q.contains("instructions") ? q.at("instructions") : (is_h2o ? json(std::string()) : json());
         // minicpm-ocr-jev answers one fixed question, the prompt is entirely in the template
         const bool is_ocr_jev = type == COMMON_DECISION_TYPE_MINICPM_OCR_JEV;
-        if (instructions.is_null() && type != COMMON_DECISION_TYPE_VLLM_D3 && !is_h2o && !is_ocr_jev) {
+        if (instructions.is_null() && type != COMMON_DECISION_TYPE_VLLM_D3 && !is_h2o && !is_ocr_jev && !is_nemotron) {
             throw err("\"instructions\" must be provided");
         }
         if (strict_payload && (!decision_is_payload(instructions) || instructions == "")) {
             throw err("\"instructions\" must be non-empty text, an object or an array");
         }
-        if ((type != COMMON_DECISION_TYPE_LFM3_D1_OMNI || !support_audio_input) && decision_is_spoken(instructions)) {
+        if (!is_nemotron && (type != COMMON_DECISION_TYPE_LFM3_D1_OMNI || !support_audio_input) && decision_is_spoken(instructions)) {
             throw err("spoken instructions are only supported by lfm3-d1-omni with audio input");
         }
 
@@ -295,12 +324,15 @@ std::vector<server_decision_question> server_decision_context::parse_questions(c
                 throw err("\"criteria\" must be a non-empty object");
             }
             for (const auto & [key, description] : criteria.items()) {
+                if (is_nemotron && key.empty()) {
+                    throw err("option keys must be non-empty");
+                }
                 if (strict_payload && (key.empty() || !(description.is_null() || decision_is_payload(description)))) {
                     throw err("option keys must be non-empty, descriptions must be null, text, an object or an array");
                 }
                 question.options.push_back({key, description});
             }
-            if (strict_payload && question.options.size() < 2) {
+            if ((strict_payload || is_nemotron) && question.options.size() < 2) {
                 throw err("\"criteria\" must have at least 2 options");
             }
             if (choice_sorted) {
@@ -314,8 +346,9 @@ std::vector<server_decision_question> server_decision_context::parse_questions(c
             if (is_h2o && (!criteria.is_array() || criteria.empty())) {
                 throw err("\"criteria\" must be a non-empty array");
             }
-            if (!is_h2o && (!criteria.is_array() || criteria.size() < 2 || criteria.size() > 10)) {
-                throw err("\"criteria\" must be an array of 2 to 10 levels");
+            const size_t max_levels = is_nemotron ? n_options_max : 10;
+            if (!is_h2o && (!criteria.is_array() || criteria.size() < 2 || criteria.size() > max_levels)) {
+                throw err(string_format("\"criteria\" must be an array of 2 to %zu levels", max_levels));
             }
             for (size_t i = 0; i < criteria.size(); i++) {
                 if (strict_payload && !decision_is_payload(criteria.at(i))) {
@@ -328,10 +361,11 @@ std::vector<server_decision_question> server_decision_context::parse_questions(c
             if (!criteria.is_null() && !criteria.is_object()) {
                 throw err("\"criteria\" must be an object");
             }
-            if (strict_payload && criteria.is_object()) {
+            if ((strict_payload || is_nemotron) && criteria.is_object()) {
                 for (const auto & [key, description] : criteria.items()) {
-                    if ((key != "false" && key != "true") || !decision_is_payload(description)) {
-                        throw err("\"criteria\" may only describe \"false\" and \"true\" with text, an object or an array");
+                    if ((key != "false" && key != "true") || (strict_payload && !decision_is_payload(description))) {
+                        throw err(std::string("\"criteria\" may only describe \"false\" and \"true\"") +
+                                  (is_nemotron ? "" : " with text, an object or an array"));
                     }
                 }
             }
@@ -339,6 +373,8 @@ std::vector<server_decision_question> server_decision_context::parse_questions(c
                 json description;
                 if (criteria.is_object() && criteria.contains(key)) {
                     description = criteria.at(key);
+                } else if (is_nemotron) {
+                    description = std::string(key) == "true" ? "Yes, the condition holds." : "No, the condition does not hold.";
                 } else if (criteria.is_object() && (type == COMMON_DECISION_TYPE_LFM2_D1_OMNI || is_h2o)) {
                     // lfm2-d1-omni and h2o-lightning also read the descriptions under "no" and "yes"
                     const char * alias = std::string(key) == "true" ? "yes" : "no";
@@ -445,6 +481,20 @@ std::vector<raw_buffer> decision_order_media(const std::vector<raw_buffer> & fil
 }
 
 json server_decision_context::parse_state(const json & body, std::vector<raw_buffer> & files) const {
+    if (type == COMMON_DECISION_TYPE_NEMOTRON_DECISION) {
+        for (const auto & [key, value] : body.items()) {
+            if (key == "assets") {
+                if (!value.is_object() || !value.empty()) {
+                    throw std::invalid_argument("\"assets\" must be an empty object for text decisions");
+                }
+                continue;
+            }
+            if (key != "state" && key != "questions" && key != "model") {
+                throw std::invalid_argument("unsupported field for text decisions: " + key);
+            }
+        }
+        return body.at("state");
+    }
     if (type == COMMON_DECISION_TYPE_MINICPM_OCR_JEV && !body.at("state").is_string()) {
         throw std::invalid_argument("\"state\" must be the OCR text");
     }
@@ -1239,6 +1289,10 @@ void server_decision_context::fill_task(
         fill_task_d1omni(state, questions, question, variant, files, mctx, init_opt, task);
         return;
     }
+    if (type == COMMON_DECISION_TYPE_NEMOTRON_DECISION) {
+        fill_task_nemotron(state, question, task);
+        return;
+    }
 
     const std::string prompt = render(state, questions, question, variant, files.size());
 
@@ -1273,9 +1327,11 @@ void server_decision_context::fill_task(
     if (type == COMMON_DECISION_TYPE_OPENJEV || type == COMMON_DECISION_TYPE_LEV || type == COMMON_DECISION_TYPE_NIMBLE || type == COMMON_DECISION_TYPE_PPLX_DECIDER || type == COMMON_DECISION_TYPE_VLLM_D3 || type == COMMON_DECISION_TYPE_LFM2_D1 ||
         type == COMMON_DECISION_TYPE_H2O_LIGHTNING || type == COMMON_DECISION_TYPE_LFM3_D1 || type == COMMON_DECISION_TYPE_LFM3_D1_OMNI) {
         if (!media.empty()) {
-            // the d1 reference sees the frames of a video, not its soundtrack
+            // the d1 reference sees the frames of a video as stored, not its soundtrack, and resamples audio with a sinc
             mtmd_helper_init_opt opt = init_opt;
-            opt.video_params.no_soundtrack = is_lfm3_d1();
+            opt.video_params.no_soundtrack   = is_lfm3_d1();
+            opt.video_params.no_pixel_aspect = is_lfm3_d1();
+            opt.audio_resample_sinc          = is_lfm3_d1();
             task.tokens = process_mtmd_prompt(mctx, prompt, media, opt);
             return;
         }
@@ -1297,6 +1353,59 @@ void server_decision_context::fill_task(
         }
         task.decision.pointer = tokens.size() - 1;
     }
+    task.tokens = server_tokens(tokens, false);
+}
+
+void server_decision_context::fill_task_nemotron(const json & state, const server_decision_question & question, server_task & task) const {
+    json options = json::array();
+    for (size_t i = 0; i < question.options.size(); ++i) {
+        const auto & opt = question.options[i];
+        options.push_back(json{{"code", label_texts[i]}, {"label", opt.key}, {"meaning", opt.description}});
+    }
+    llama_tokens tokens;
+    const auto append_part = [&](const char * part_name, std::string content) {
+        // Transformers removes its private marking characters from user input.
+        constexpr const char * control_token_start = "\xF3\xB0\x80\x80"; // U+F0000
+        constexpr const char * control_token_end   = "\xF3\xB0\x80\x81"; // U+F0001
+        string_replace_all(content, control_token_start, "");
+        string_replace_all(content, control_token_end, "");
+        autoparser::generation_params inputs;
+        inputs.extra_context = {{"decision_content", std::move(content)}, {"decision_part", part_name}};
+        const auto prompt = common_chat_template_direct_apply(*tmpl, inputs);
+        for (const auto & part : prompt.parts) {
+            for (const auto id : common_tokenize(vocab, part.text, false, true)) {
+                if (part.is_input() && (llama_vocab_get_attr(vocab, id) & (LLAMA_TOKEN_ATTR_CONTROL | LLAMA_TOKEN_ATTR_UNKNOWN))) {
+                    // Encode this spelling separately to preserve the trained BPE boundaries on both sides.
+                    const auto plain = common_tokenize(vocab, llama_vocab_get_text(vocab, id), false, false);
+                    tokens.insert(tokens.end(), plain.begin(), plain.end());
+                } else {
+                    tokens.push_back(id);
+                }
+            }
+        }
+    };
+
+    auto prefix = decision_py_dumps(json{{"state", state}}, -1, ", ", ": ", false);
+    auto suffix = decision_py_dumps(json{{"question", question.instructions}, {"options", std::move(options)}}, -1, ", ", ": ", false);
+    prefix.pop_back();          // leave the outer JSON object open
+    suffix.replace(0, 1, ", ");
+    if (token_sep == LLAMA_TOKEN_NULL) {
+        append_part("full", prefix + suffix);
+    } else {
+        append_part("state", std::move(prefix));
+        tokens.push_back(token_sep);
+        append_part("question", std::move(suffix));
+        if (std::count(tokens.begin(), tokens.end(), token_sep) != 1) {
+            throw std::runtime_error("decision prompt requires a single state-end token");
+        }
+    }
+    if (tokens.empty() || tokens.back() != token_marker || std::count(tokens.begin(), tokens.end(), token_marker) != 1) {
+        throw std::runtime_error("decision prompt requires a single trailing mask token");
+    }
+    if (tokens.size() > max_input_tokens) {
+        throw std::invalid_argument(string_format("decision prompt exceeds the model limit of %zu tokens", max_input_tokens));
+    }
+    task.decision.labels.assign(labels.begin(), labels.begin() + question.options.size());
     task.tokens = server_tokens(tokens, false);
 }
 

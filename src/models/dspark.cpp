@@ -206,13 +206,13 @@ ggml_tensor * llama_model_dflash::build_dspark_inp_block(const llm_graph_context
         return ggml_get_rows(ctx0, tok_embd, inp_tokens);
     }
 
-    ggml_tensor * anchors = ggml_view_2d(ctx0, inp_tokens, 1, n_blocks, (size_t) block_drafts * inp_tokens->nb[0], 0);
-    anchors = ggml_get_rows(ctx0, tok_embd, ggml_cont_1d(ctx0, anchors, n_blocks));
+    // look up the whole block and view the anchor rows
+    ggml_tensor * embd = ggml_get_rows(ctx0, tok_embd, inp_tokens);
+    ggml_tensor * cur  = ggml_view_3d(ctx0, embd, n_embd, 1, n_blocks, embd->nb[1], (size_t) block_drafts * embd->nb[1], 0);
     if (model.tok_norm) {
-        anchors = g.build_norm(anchors, model.tok_norm, nullptr, LLM_NORM_RMS, -1);
+        cur = g.build_norm(cur, model.tok_norm, nullptr, LLM_NORM_RMS, -1);
     }
 
-    ggml_tensor * cur = ggml_reshape_3d(ctx0, anchors, n_embd, 1, n_blocks);
     if (block_drafts > 1) {
         ggml_tensor * masks = ggml_view_3d(ctx0, model.dspark_mask_embd, n_embd, block_drafts - 1, 1,
                 model.dspark_mask_embd->nb[1], model.dspark_mask_embd->nb[2], 0);

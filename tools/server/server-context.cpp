@@ -1065,6 +1065,9 @@ public:
     // prompt of the "asr" chat template, for live ASR
     llama_tokens asr_prompt;
 
+    // its cross attention state is not part of the cached prompt, and it is shared by the slots
+    bool is_enc_dec = false;
+
     bool has_cap_tts() const {
         return mtmd_cap.audio_gen;
     }
@@ -1122,6 +1125,7 @@ private:
     common_speculative_init_result_ptr spec_init;
 
     common_context_seq_rm_type ctx_tgt_seq_rm_type = COMMON_CONTEXT_SEQ_RM_TYPE_NO;
+
     common_context_seq_rm_type ctx_dft_seq_rm_type = COMMON_CONTEXT_SEQ_RM_TYPE_NO;
 
     common_speculative_ptr spec;
@@ -1355,6 +1359,12 @@ private:
         }
 
         vocab = llama_model_get_vocab(model_tgt);
+
+        is_enc_dec = llama_model_has_encoder(model_tgt) && llama_model_has_decoder(model_tgt);
+        if (is_enc_dec && params_base.n_parallel != 1) {
+            SRV_ERR("%s", "encoder-decoder models only support one slot (-np 1)\n");
+            return false;
+        }
 
         try {
             decision.init(model_tgt);
@@ -4109,7 +4119,8 @@ private:
                                 return;
                             }
 
-                            if (slot.task->params.cache_prompt && !slot.task->is_stateless()) {
+                            // an encoder-decoder model processes the prompt again, so its media chunks go to the encoder again
+                            if (slot.task->params.cache_prompt && !slot.task->is_stateless() && !is_enc_dec) {
                                 // reuse any previously computed tokens that are common with the new prompt
                                 n_past = slot.prompt.tokens.get_common_prefix(input_tokens);
 
@@ -5347,9 +5358,9 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
         // process prompt
         std::vector<server_tokens> inputs;
 
-        if (ctx_server.mctx != nullptr && chat_session.has_template()) {
-            // chat path, only the media markers from the chat template are replaced by files
-            inputs.push_back(process_mtmd_chat_prompt(ctx_server.mctx, chat_session, files, ctx_server.init_opt));
+        if (chat_session.has_template()) {
+            // OAI compatible chat path, the session holds the rendered prompt split into template and user input parts
+            inputs.push_back(tokenize_chat_prompt(ctx_server.vocab, ctx_server.mctx, chat_session, files, params.chat_input_special, ctx_server.init_opt));
         } else if (res_type != TASK_RESPONSE_TYPE_NONE && ctx_server.mctx != nullptr) {
             // OAI compatible path with MTMD and a raw prompt string. TODO It can be moved to the path below.
             inputs.push_back(process_mtmd_prompt(ctx_server.mctx, prompt.get<std::string>(), files, ctx_server.init_opt));
@@ -5361,6 +5372,12 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
         // tasks.reserve(inputs.size()); // TODO: this is inaccurate due to child tasks
 
         for (size_t i = 0; i < inputs.size(); i++) {
+            // the cross attention reads the output of one encode, a long audio gives one media chunk per segment
+            // TODO: one task per media chunk, then join the transcripts
+            if (ctx_server.is_enc_dec && inputs[i].n_media() > 1) {
+                throw std::invalid_argument("this encoder-decoder model takes a single media chunk, the audio may be too long");
+            }
+
             server_task task = server_task(type);
 
             task.id = rd.get_new_id();
@@ -6791,6 +6808,12 @@ std::unique_ptr<server_res_generator> server_routes::handle_embeddings_impl(cons
         return res;
     }
 
+    // RANK pooling yields n_cls_out scores per sequence, not an n_embd_out embedding
+    if (meta->pooling_type == LLAMA_POOLING_TYPE_RANK) {
+        res->error(format_error_response("Pooling type 'rank' does not produce embeddings. Please use the /rerank endpoint instead", ERROR_TYPE_INVALID_REQUEST));
+        return res;
+    }
+
     const json body = json::parse(req.body);
 
     // for the shape of input/content, see tokenize_input_prompts()
@@ -7269,22 +7292,14 @@ std::unique_ptr<server_res_generator> server_routes::handle_count_tokens(const s
     }
 
     common_chat_session session;
-    json body_parsed = oaicompat_chat_params_parse(
+    oaicompat_chat_params_parse(
             ctx_server.vocab,
             body,
             meta->chat_params,
             files,
             session);
-    json prompt = body_parsed.at("prompt");
-    // SRV_DBG("prompt = %s\n", prompt.dump().c_str());
 
-    // TODO @ngxson : refactor this code block, move this to server-common and reuse it in other places
-    size_t n_tokens;
-    if (ctx_server.mctx != nullptr) {
-        n_tokens = process_mtmd_chat_prompt(ctx_server.mctx, session, files, ctx_server.init_opt, true).size();
-    } else {
-        n_tokens = tokenize_mixed(ctx_server.vocab, prompt, true, true).size();
-    }
+    size_t n_tokens = tokenize_chat_prompt(ctx_server.vocab, ctx_server.mctx, session, files, params.chat_input_special, ctx_server.init_opt, /* is_placeholder */ true).size();
 
     json response = {{"input_tokens", static_cast<int64_t>(n_tokens)}};
     if (is_oai) {

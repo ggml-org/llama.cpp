@@ -1,6 +1,6 @@
 #include "models.h"
 
-void llama_model_kolibri1::load_arch_hparams(llama_model_loader & ml) {
+void llama_model_bienenelfe1::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS,       hparams.f_norm_rms_eps);
     ml.get_key_or_arr(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp_arr, hparams.n_layer_all);
     ml.get_key(LLM_KV_EXPERT_SHARED_COUNT,               hparams.n_expert_shared);
@@ -10,7 +10,7 @@ void llama_model_kolibri1::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_ATTENTION_SLIDING_WINDOW,          hparams.n_swa);
 
     if (hparams.n_swa == 0 || hparams.n_expert_shared != 1 || hparams.n_ff_shexp == 0) {
-        throw std::runtime_error("Kolibri-1: invalid sliding window or shared expert configuration");
+        throw std::runtime_error("Bienenelfe-1: invalid sliding window or shared expert configuration");
     }
 
     hparams.swa_type = LLAMA_SWA_TYPE_STANDARD;
@@ -26,7 +26,7 @@ void llama_model_kolibri1::load_arch_hparams(llama_model_loader & ml) {
     }
 }
 
-void llama_model_kolibri1::load_arch_tensors(llama_model_loader &) {
+void llama_model_bienenelfe1::load_arch_tensors(llama_model_loader &) {
     LLAMA_LOAD_LOCALS;
 
     const int64_t n_ff_exp   = hparams.n_ff_exp();
@@ -65,7 +65,7 @@ void llama_model_kolibri1::load_arch_tensors(llama_model_loader &) {
     }
 }
 
-llama_model_kolibri1::graph::graph(const llm_graph_params & params)
+llama_model_bienenelfe1::graph::graph(const llm_graph_params & params)
     : llm_graph_context(params) {
     const int64_t n_embd_head = hparams.n_embd_head_v();
     GGML_ASSERT(n_embd_head == hparams.n_embd_head_k());
@@ -169,6 +169,6 @@ llama_model_kolibri1::graph::graph(const llm_graph_params & params)
     res->t_logits = cur;
 }
 
-std::unique_ptr<llm_graph_context> llama_model_kolibri1::build_arch_graph(const llm_graph_params & params) const {
+std::unique_ptr<llm_graph_context> llama_model_bienenelfe1::build_arch_graph(const llm_graph_params & params) const {
     return std::make_unique<graph>(params);
 }

@@ -1928,6 +1928,110 @@ bool mtmd_audio_preprocessor_nemotron_transcribe::process(const float *         
     return true;
 }
 
+//
+// mtmd_audio_preprocessor_cohere_asr_v2 implementation
+//
+
+// ref: CohereAsrFeatureExtractor._split_audio_chunks_energy
+static std::vector<std::pair<size_t, size_t>> cohere_asr_v2_split(const float * samples, size_t n_samples, size_t chunk_size, size_t search_size, size_t win) {
+    std::vector<std::pair<size_t, size_t>> chunks;
+    size_t idx = 0;
+    while (idx < n_samples) {
+        if (idx + chunk_size >= n_samples) {
+            chunks.push_back({idx, n_samples});
+            break;
+        }
+
+        // cut at the quietest window in the last search_size samples of the chunk
+        const size_t s0 = idx + chunk_size - search_size;
+        const size_t s1 = idx + chunk_size;
+        size_t split = (s0 + s1) / 2;
+        if (s1 - s0 > win) {
+            double min_energy = INFINITY;
+            for (size_t i = s0; i + win < s1; i += win) {
+                double energy = 0.0;
+                for (size_t j = 0; j < win; j++) {
+                    energy += (double) samples[i + j] * samples[i + j];
+                }
+                if (energy < min_energy) {
+                    min_energy = energy;
+                    split = i;
+                }
+            }
+        }
+
+        split = std::max(idx + 1, std::min(split, n_samples));
+        chunks.push_back({idx, split});
+        idx = split;
+    }
+    return chunks;
+}
+
+bool mtmd_audio_preprocessor_cohere_asr_v2::process(const float *                 samples,
+                                                    size_t                        n_samples,
+                                                    std::vector<mtmd_audio_mel> & output,
+                                                    bool                          shape_only) const {
+    const size_t sr          = hparams.audio_sample_rate;
+    const size_t chunk_size  = (size_t) hparams.audio_chunk_len * sr;
+    const size_t search_size = 5 * sr;
+    const size_t win         = sr / 10;
+
+    // audio up to chunk_size - search_size is never cut
+    std::vector<std::pair<size_t, size_t>> chunks;
+    if (n_samples <= chunk_size - search_size) {
+        chunks.push_back({0, n_samples});
+    } else {
+        chunks = cohere_asr_v2_split(samples, n_samples, chunk_size, search_size, win);
+    }
+
+    // note: no dither here, the reference adds 1e-5 seeded noise
+    for (const auto & [start, end] : chunks) {
+        const size_t  n_cur    = end - start;
+        const int64_t n_frames = n_cur / hparams.audio_hop_len;
+        if (n_frames < 2) {
+            // too short to normalize, only a tail of a few ms can be this short
+            continue;
+        }
+
+        mtmd_audio_mel mel;
+        if (!log_mel(samples + start, n_cur, mel, shape_only)) {
+            return false;
+        }
+        GGML_ASSERT(mel.n_len >= n_frames);
+
+        // keep the valid frames only, normalize each mel bin over them
+        if (!shape_only) {
+            for (int64_t j = 0; j < mel.n_mel; j++) {
+                const float * src = mel.data.data() + j * mel.n_len;
+                float       * dst = mel.data.data() + j * n_frames;
+
+                double sum = 0.0;
+                for (int64_t i = 0; i < n_frames; i++) {
+                    sum += src[i];
+                }
+                const double mean = sum / n_frames;
+
+                double sq_sum = 0.0;
+                for (int64_t i = 0; i < n_frames; i++) {
+                    const double d = src[i] - mean;
+                    sq_sum += d * d;
+                }
+                const double denom = std::sqrt(sq_sum / (n_frames - 1)) + 1e-5;
+
+                // dst never runs ahead of src, so the rows can be packed in place
+                for (int64_t i = 0; i < n_frames; i++) {
+                    dst[i] = (float) ((src[i] - mean) / denom);
+                }
+            }
+        }
+        mel.n_len     = n_frames;
+        mel.n_len_org = n_frames;
+        mel.data.resize(mel.n_mel * n_frames);
+        output.push_back(std::move(mel));
+    }
+    return !output.empty();
+}
+
 
 // mtmd_audio_preprocessor_gemma4ua
 //
