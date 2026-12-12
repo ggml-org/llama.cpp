@@ -1,5 +1,5 @@
 // What `@ggml-org/llama-huggingface/svelte` resolves to in a build without sharing to
-// Hugging Face (a build not made with VITE_PUBLIC_HUGGING_FACE=true, see vite.config.ts):
+// Hugging Face (a build made with VITE_PUBLIC_HUGGING_FACE=false, see vite.config.ts):
 // an account that is never signed in and components that draw nothing, so the sign-in, the
 // upload and the dialogs are not in the bundle. The app reads HUGGING_FACE_ENABLED before it
 // shows or starts any of them.

@@ -61,6 +61,9 @@ enum htp_mm_kernel_type {
     // HVX quantized paths
     HTP_MM_KERNEL_HVX_QUANT_ROW,      // standard row-wise parallel quantization
     HTP_MM_KERNEL_HVX_QUANT_BLOCK,    // parallel block-wise quantization
+
+    // HVX tiny-K batched path
+    HTP_MM_KERNEL_HVX_SMALLK,
 };
 
 static inline bool htp_mm_kernel_is_hmx_w8a8(int32_t kt) {
@@ -88,7 +91,7 @@ static inline bool htp_is_hmx_w8a8_weight_type(int wtype) {
            wtype == HTP_TYPE_IQ2_XXS || wtype == HTP_TYPE_Q4_1  ||
            wtype == HTP_TYPE_Q4_K    || wtype == HTP_TYPE_Q5_1  ||
            wtype == HTP_TYPE_Q5_K    || wtype == HTP_TYPE_Q2_K  ||
-           wtype == HTP_TYPE_F8_E4M3;
+           wtype == HTP_TYPE_F8_E4M3 || wtype == HTP_TYPE_IQ4_XS;
 }
 
 static inline uint32_t htp_hmx_w8a8_min_k(int wtype) {
@@ -147,6 +150,8 @@ enum htp_mm_flags {
     HTP_MM_FLAG_PIPELINE = (1u << 0), // Pipelined execution
     HTP_MM_FLAG_FWHT     = (1u << 1), // Online block-32 FWHT rotation along K
     HTP_MM_FLAG_GROUPED  = (1u << 2), // Grouped batched HMX-F16 layout
+    HTP_MM_FLAG_SWAP     = (1u << 3), // Swap small-K operands (short = src1)
+    HTP_MM_FLAG_PAD_K    = (1u << 4), // Zero-pad flat weight K to 32 in VTCM
 };
 
 // Op-specific struct for precomputed matmul params
@@ -190,6 +195,7 @@ struct htp_mm_kernel_params {
 
     // Fused RMS_NORM_MUL -> HMX activation prep
     float    norm_eps;           // RMSNorm epsilon
+    uint8_t  vtcm_wtype;         // Worst-case weight type used for VTCM sizing (enum htp_data_type)
 };
 
 #if defined(__cplusplus)
@@ -296,6 +302,31 @@ static inline bool htp_mm_weight_has_offset(int weight_type) {
            weight_type == HTP_TYPE_Q2_K || weight_type == HTP_TYPE_Q2_0 || weight_type == HTP_TYPE_Q5_1;
 }
 
+enum htp_mm_hvx_act_format {
+    HTP_MM_HVX_ACT_F16      = 0,
+    HTP_MM_HVX_ACT_Q8_1_S16 = 1,
+    HTP_MM_HVX_ACT_Q8_1     = 2,
+    HTP_MM_HVX_ACT_Q8_0     = 3,
+};
+
+static inline int htp_mm_tiled_weight_type(int wtype) {
+    return (wtype == HTP_TYPE_F32 || wtype == HTP_TYPE_BF16) ? HTP_TYPE_F16 : wtype;
+}
+
+static inline enum htp_mm_hvx_act_format htp_mm_get_hvx_act_format(int weight_type) {
+    weight_type = htp_mm_tiled_weight_type(weight_type);
+    if (weight_type == HTP_TYPE_F16 || weight_type == HTP_TYPE_F8_E4M3) return HTP_MM_HVX_ACT_F16;
+    if (weight_type == HTP_TYPE_Q2_K)                                  return HTP_MM_HVX_ACT_Q8_1_S16;
+    if (htp_mm_weight_has_offset(weight_type))                         return HTP_MM_HVX_ACT_Q8_1;
+    return HTP_MM_HVX_ACT_Q8_0;
+}
+
+static inline size_t htp_mm_tiled_raw_bytes_per_col_tile(int wtype, uint32_t k) {
+    wtype = htp_mm_tiled_weight_type(wtype);
+    const uint32_t tk = htp_tensor_get_tile_k(wtype);
+    return tk ? ((size_t) ((k + tk - 1u) / tk) * htp_tensor_get_tile_padded_size(wtype)) : 0;
+}
+
 // --- Activation/Row Size Helpers ---
 static inline size_t htp_mm_q8_0_tiled_row_size(uint32_t ne) {
     const uint32_t ne_padded = hex_round_up(ne, HTP_MM_ACT_BLOCK_K);
@@ -316,10 +347,13 @@ static inline size_t htp_mm_f16_tiled_row_size(uint32_t ne) {
 }
 
 static inline size_t htp_mm_tiled_act_row_size(int weight_type, uint32_t ne) {
-    if (weight_type == HTP_TYPE_F16 || weight_type == HTP_TYPE_F8_E4M3) {
-        return htp_mm_f16_tiled_row_size(ne);
+    switch (htp_mm_get_hvx_act_format(weight_type)) {
+        case HTP_MM_HVX_ACT_F16:      return htp_mm_f16_tiled_row_size(ne);
+        case HTP_MM_HVX_ACT_Q8_1_S16:
+        case HTP_MM_HVX_ACT_Q8_1:     return htp_mm_q8_1_tiled_row_size(ne);
+        case HTP_MM_HVX_ACT_Q8_0:     return htp_mm_q8_0_tiled_row_size(ne);
     }
-    return htp_mm_weight_has_offset(weight_type) ? htp_mm_q8_1_tiled_row_size(ne) : htp_mm_q8_0_tiled_row_size(ne);
+    return htp_mm_q8_0_tiled_row_size(ne);
 }
 
 static inline size_t htp_mm_act_raw_row_size(uint32_t ne, size_t act_elem_size) {
@@ -1370,6 +1404,102 @@ static inline bool htp_mm_hmx_solve_2d_params(
     return htp_mm_hmx_solve_2d_params_ex(HTP_MM_KERNEL_HMX_F16_2D, wtype, k, m_id_rows, ne01_padded, ne11_padded, m_for_cost,
                                          n_hvx, pipeline, is_matmul_id, aligned_tile_size, bias_size, 0, res_out_elem_size, vtcm_budget,
                                          m_chunk_out, n_chunk_out, act_hvx_out, vtcm_size_out);
+}
+
+// --- Tiny-K batched MUL_MAT (HVX): dst[q,n] = sum_{k<K} S[k,q] * L[k,n] ---
+// S is the short operand (Q <= 4 columns of K values), L the long one (N columns of K values, K contiguous).
+// Both are F32 or F16.
+// A work unit is one batch x one block of CB columns of L.
+
+#define HTP_MM_SMALLK_MAX_K    8
+#define HTP_MM_SMALLK_MAX_Q    4
+#define HTP_MM_SMALLK_MAX_CB   512   // columns per unit, multiple of 64
+#define HTP_MM_SMALLK_MIN_N    32    // smaller L operands stay on the generic kernels
+
+struct htp_mm_smallk_vtcm_layout {
+    size_t x_bytes;     // L tile as read from DDR (K-contiguous columns), per buffer
+    size_t s_bytes;     // S slice, per buffer
+    size_t bc_bytes;    // S values broadcast to full vectors (Q*K vectors)
+    size_t xh_bytes;    // F16 L tile transposed to one row of CB halfwords per k (F16 L only)
+    size_t soa_bytes;   // L tile as F32, one row of CB values per k
+    size_t acc_bytes;   // F32 results, one row of CB values per q
+    size_t h16_bytes;   // F16 copy of the results (F16 dst with interleaved output only)
+    size_t out_bytes;   // output tile, per buffer (sized for F32 so the layout does not depend on the dst type)
+
+    size_t off_x;
+    size_t off_s;
+    size_t off_bc;
+    size_t off_xh;
+    size_t off_soa;
+    size_t off_acc;
+    size_t off_h16;
+    size_t off_out;
+    size_t total;
+};
+
+// Per-thread buffers are stored as arrays over threads: all sources first, then scratch, then destinations.
+static inline void htp_mm_smallk_vtcm_layout_build(
+    struct htp_mm_smallk_vtcm_layout * L,
+    uint32_t K,
+    uint32_t Q,
+    uint32_t CB,
+    uint32_t n_hvx
+) {
+    L->x_bytes   = hex_align_up((size_t) CB * K * sizeof(float), 128);
+    L->s_bytes   = 128;
+    L->bc_bytes  = (size_t) Q * K * 128;
+    L->xh_bytes  = (size_t) K * CB * 2;
+    L->soa_bytes = (size_t) K * CB * sizeof(float);
+    L->acc_bytes = (size_t) Q * CB * sizeof(float);
+    L->h16_bytes = (size_t) Q * CB * 2;
+    L->out_bytes = (size_t) Q * CB * sizeof(float);
+
+    size_t off = 0;
+    L->off_x   = off; off += (size_t) n_hvx * 2 * L->x_bytes;
+    L->off_s   = off; off += (size_t) n_hvx * 2 * L->s_bytes;
+    L->off_bc  = off; off += (size_t) n_hvx * L->bc_bytes;
+    L->off_xh  = off; off += (size_t) n_hvx * L->xh_bytes;
+    L->off_soa = off; off += (size_t) n_hvx * L->soa_bytes;
+    L->off_acc = off; off += (size_t) n_hvx * L->acc_bytes;
+    L->off_h16 = off; off += (size_t) n_hvx * L->h16_bytes;
+    L->off_out = off; off += (size_t) n_hvx * 2 * L->out_bytes;
+    L->total   = off;
+}
+
+// Pick the largest block of columns that fits the VTCM budget and still gives every thread at least two units.
+static inline bool htp_mm_smallk_solve(
+    uint32_t K,
+    uint32_t Q,
+    uint32_t N,
+    uint32_t n_batch,
+    uint32_t n_hvx,
+    size_t   vtcm_budget,
+    struct htp_mm_smallk_vtcm_layout * L_out,
+    uint32_t * cb_out
+) {
+    const uint32_t n_round = ((N + 63) / 64) * 64;
+    const uint32_t cb_cap  = n_round < HTP_MM_SMALLK_MAX_CB ? n_round : HTP_MM_SMALLK_MAX_CB;
+
+    uint32_t best = 0;
+    for (uint32_t cb = cb_cap; cb >= 64; cb -= 64) {
+        struct htp_mm_smallk_vtcm_layout L;
+        htp_mm_smallk_vtcm_layout_build(&L, K, Q, cb, n_hvx);
+        if (L.total > vtcm_budget) {
+            continue;
+        }
+        best = cb;
+        const uint32_t ncb = (N + cb - 1) / cb;
+        if ((uint64_t) n_batch * ncb >= 2ull * n_hvx) {
+            break;
+        }
+    }
+    if (best == 0) {
+        return false;
+    }
+
+    htp_mm_smallk_vtcm_layout_build(L_out, K, Q, best, n_hvx);
+    *cb_out = best;
+    return true;
 }
 
 #ifdef __cplusplus

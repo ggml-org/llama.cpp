@@ -35,7 +35,7 @@
 <div
 	bind:this={container}
 	transition:fly={{ duration: FLY_DURATION_MS, y: FLY_Y_PX }}
-	class="max-h-48 overflow-y-auto py-2"
+	class="max-h-48 overflow-y-auto"
 >
 	{#if isSearching && results.length === 0}
 		<div class="px-2 py-1.5 text-body-sm text-muted-foreground">Searching...</div>

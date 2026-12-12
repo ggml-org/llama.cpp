@@ -5,7 +5,7 @@
 // that has not streamed one still shows its diffs.
 
 import { extractToolArgPath, parseToolArgs } from './_shared';
-import { extractToolArgString, fileNameFromPath } from '@ggml-org/llama-harness';
+import { extractToolArgString, fileNameFromPath, memoizeBounded } from '@ggml-org/llama-harness';
 import { TOOL_ARG_PATH_KEYS } from '#lib/constants/index.ts';
 import { BuiltInTool, DiffLineKind } from '#lib/enums/index.ts';
 import type {
@@ -14,7 +14,7 @@ import type {
 	EditFileMeta,
 	EditFileTitleMeta
 } from '#lib/types/index.ts';
-import { computeLineDiff, memoizeBounded, tryParseToolResultObject } from '#lib/utils/index.ts';
+import { computeLineDiff, tryParseToolResultObject } from '#lib/utils/index.ts';
 
 export function parseEditFileMeta(section: AgenticSection): EditFileMeta | null {
 	const args = parseToolArgs(BuiltInTool.SERVER_EDIT_FILE, section, { partial: true });
