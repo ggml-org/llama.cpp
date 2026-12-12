@@ -363,6 +363,9 @@ private:
     // called by the monitor once a child exited and was reaped
     void on_child_exit(const std::string & name, const std::shared_ptr<server_subproc> & proc, server_role_type role, int exit_code);
 
+    // load the model if needed and wait until it is ready, the lock is held again on return
+    void wait_ready(std::unique_lock<std::mutex> & lk, const std::string & name, const std::function<bool()> & should_stop);
+
     // notify SSE clients
     void notify_sse(const std::string & event, const std::string & model_id, const json & data = nullptr);
 
@@ -462,19 +465,15 @@ public:
     void wait(const std::string & name, std::function<bool(const server_model_meta &)> predicate);
     void wait(std::unique_lock<std::mutex> & lk, const std::string & name, std::function<bool(const server_model_meta &)> predicate);
 
-    // ensure the model is in ready state (thread-safe)
-    // return false if model is ready
-    // otherwise, load the model and blocking wait until it's ready, then return true (meta may need to be refreshed)
+    // take a running model for one request, so that it cannot be evicted until release() (thread-safe)
+    // with autoload, load the model if needed and wait until it is ready; waited is set to true if the call had to wait
     // if models_max is reached, the request waits in a queue until a slot frees up
-    // throws if the load fails, or if should_stop fires while waiting
-    bool ensure_model_ready(const std::string & name, const std::function<bool()> & should_stop = nullptr);
+    // throws if the model does not run, if the load fails, or if should_stop fires while waiting
+    server_model_meta acquire(const std::string & name, bool update_last_used, bool autoload, const std::function<bool()> & should_stop, bool * waited = nullptr);
+    void release(const std::string & name);
 
-    // check that the model runs and is not stopping, and count the request, under one lock so that an eviction cannot pick the model in between
-    // with autoload, wait for the next instance of a stopping model. return nullopt if the model does not run
-    std::optional<server_model_meta> acquire(const std::string & name, bool update_last_used, bool autoload, const std::function<bool()> & should_stop);
-
-    // proxy an HTTP request to the model instance
-    server_http_res_ptr proxy_request(const server_http_req & req, const std::string & method, const std::string & name, bool update_last_used, bool autoload, bool detached = false);
+    // proxy an HTTP request to the model instance taken with acquire(), the response releases it
+    server_http_res_ptr proxy_request(const server_http_req & req, const std::string & method, const server_model_meta & meta, bool detached = false);
     // forward a websocket connection to the child, returns when either side closes
     void proxy_ws(const server_http_req & req, server_http_context::ws_conn & conn, const std::string & name, bool autoload);
 
