@@ -2293,6 +2293,11 @@ void ggml_cl_load_kernels_mul_mat_adreno(ggml_backend_opencl_context * backend_c
             cl_program prog = build_program_from_source(backend_ctx, kernel_src.c_str(), opts);
             CL_CHECK((backend_ctx->mul_mat.kernel_gemv_noshuffle_q4_k_f32_32b_trans =
                 clCreateKernel(prog, "gemv_noshuffle_q4_k_f32_32b_trans", &err), err));
+            backend_ctx->mul_mat.kernel_gemv_noshuffle_q4_k_f32_32b_trans_splitk =
+                clCreateKernel(prog, "gemv_noshuffle_q4_k_f32_32b_trans_splitk", &err);
+            if (err != CL_SUCCESS) {
+                backend_ctx->mul_mat.kernel_gemv_noshuffle_q4_k_f32_32b_trans_splitk = nullptr;
+            }
             CL_CHECK(clReleaseProgram(prog));
             GGML_LOG_CONT(".");
         }
@@ -7127,6 +7132,50 @@ static void ggml_cl_mul_mat_q4_k_f32_adreno_ila(ggml_backend_t backend, const gg
         img_desc.image_width = (size_t)K * N / 4;
         img_desc.buffer      = b_sub_buf;
         CL_CHECK((b_img = clCreateImage(context, CL_MEM_READ_ONLY, &img_fmt, &img_desc, NULL, &err), err));
+
+        // Split K across workgroups where the output alone cannot fill the GPU (X2E,
+        // m <= 2560: 40 workgroups of 64 rows on 16 compute units at m = 2560).
+        // GGML_OPENCL_Q4_K_BIN_SPLITK=0/1 turns it off/on.
+        static const int bin_splitk_env = [] {
+            const char * e = getenv("GGML_OPENCL_Q4_K_BIN_SPLITK");
+            return (e && e[0]) ? (e[0] != '0' ? 1 : 0) : -1;
+        }();
+        const bool bin_splitk = bin_splitk_env >= 0 ? bin_splitk_env == 1 : backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E;
+        if (bin_splitk && ne01 <= 2560 &&
+            backend_ctx->mul_mat.kernel_gemv_noshuffle_q4_k_f32_32b_trans_splitk != nullptr &&
+            backend_ctx->mul_mat.kernel_gemv_splitk_reduce_f32 != nullptr) {
+            const cl_int ksplit = (ne01 <= 512) ? 8 : 4;
+            backend_ctx->prealloc_splitk_partial.allocate(context, (size_t) ksplit * ne01 * sizeof(float));
+            cl_mem partial = backend_ctx->prealloc_splitk_partial.buffer;
+
+            cl_kernel ks = backend_ctx->mul_mat.kernel_gemv_noshuffle_q4_k_f32_32b_trans_splitk;
+            CL_CHECK(clSetKernelArg(ks, 0, sizeof(cl_mem), &extra0_q4_k->q_img));
+            CL_CHECK(clSetKernelArg(ks, 1, sizeof(cl_mem), &extra0_q4_k->d));
+            CL_CHECK(clSetKernelArg(ks, 2, sizeof(cl_mem), &extra0_q4_k->dm));
+            CL_CHECK(clSetKernelArg(ks, 3, sizeof(cl_mem), &extra0_q4_k->s));
+            CL_CHECK(clSetKernelArg(ks, 4, sizeof(cl_mem), &b_img));
+            CL_CHECK(clSetKernelArg(ks, 5, sizeof(cl_mem), &partial));
+            CL_CHECK(clSetKernelArg(ks, 6, sizeof(cl_int), &ne00));
+            CL_CHECK(clSetKernelArg(ks, 7, sizeof(cl_int), &ne01));
+            CL_CHECK(clSetKernelArg(ks, 8, sizeof(cl_int), &ksplit));
+            size_t lsk[3] = { 64, 8, 1 };
+            size_t gsk[3] = { (size_t) ne01, (size_t) (8 * ksplit), 1 };
+            backend_ctx->enqueue_ndrange_kernel(ks, 3, gsk, lsk, dst);
+
+            cl_kernel kr = backend_ctx->mul_mat.kernel_gemv_splitk_reduce_f32;
+            CL_CHECK(clSetKernelArg(kr, 0, sizeof(cl_mem),   &partial));
+            CL_CHECK(clSetKernelArg(kr, 1, sizeof(cl_mem),   &extrad->data_device));
+            CL_CHECK(clSetKernelArg(kr, 2, sizeof(cl_ulong), &offsetd));
+            CL_CHECK(clSetKernelArg(kr, 3, sizeof(cl_int),   &ne01));
+            CL_CHECK(clSetKernelArg(kr, 4, sizeof(cl_int),   &ksplit));
+            size_t lr[3] = { 64, 1, 1 };
+            size_t gr[3] = { (size_t) CEIL_DIV(ne01, 64) * 64, 1, 1 };
+            backend_ctx->enqueue_ndrange_kernel(kr, 3, gr, lr, dst);
+
+            CL_CHECK(clReleaseMemObject(b_sub_buf));
+            CL_CHECK(clReleaseMemObject(b_img));
+            return;
+        }
 
         kernel = backend_ctx->mul_mat.kernel_gemv_noshuffle_q4_k_f32_32b_trans;
         CL_CHECK(clSetKernelArg(kernel, 0, sizeof(cl_mem),   &extra0_q4_k->q_img));

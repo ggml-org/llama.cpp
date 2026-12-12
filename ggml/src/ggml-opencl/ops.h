@@ -767,6 +767,7 @@ struct ggml_opencl_mul_mat_kernels {
     cl_kernel kernel_gemm_noshuffle_q4_k_f32_32b_trans_ila_a7_bin;
     cl_kernel kernel_gemm_noshuffle_q4_k_q8_1_dp4a_ila_a8_bin;
     cl_kernel kernel_gemv_noshuffle_q4_k_f32_32b_trans;
+    cl_kernel kernel_gemv_noshuffle_q4_k_f32_32b_trans_splitk = nullptr;  // K split over workgroups
     cl_kernel kernel_gemm_noshuffle_q4_k_q8_1_dp4a;
     cl_kernel kernel_gemm_noshuffle_q4_k_q8_1_dp4a_act_vload4;
     cl_kernel kernel_gemm_noshuffle_q4_k_q8_1_dp4a_wimg;
