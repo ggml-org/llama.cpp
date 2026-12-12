@@ -43,7 +43,7 @@
 	class={[
 		'transition-opacity duration-300',
 		faded && 'opacity-0',
-		'pointer-events-none mb-4 hidden px-4 text-center text-balance',
+		'pointer-events-none mb-4 hidden px-4 text-center text-balance select-none',
 		isEmpty && 'md:mb-8 block!',
 		isEmpty && !faded && 'pointer-events-auto',
 		// held just above the middle of a phone screen, so the form growing into its

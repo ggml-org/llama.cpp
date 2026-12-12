@@ -455,7 +455,7 @@ json server_chat_convert_anthropic_to_oai(const json & body) {
                 std::string type = json_value(block, "type", std::string());
 
                 if (type == "text") {
-                    converted_content.push_back(block);
+                    converted_content.push_back({{"type", "text"}, {"text", json_value(block, "text", std::string())}});
                 } else if (type == "thinking") {
                     reasoning_content += json_value(block, "thinking", std::string());
                 } else if (type == "image") {
@@ -573,7 +573,9 @@ json server_chat_convert_anthropic_to_oai(const json & body) {
 
             if (!converted_content.empty() || has_tool_calls || !reasoning_content.empty()) {
                 json new_msg = {{"role", role}};
-                if (!converted_content.empty()) {
+                if (converted_content.size() == 1 && json_value(converted_content[0], "type", std::string()) == "text") {
+                    new_msg["content"] = converted_content[0].at("text");
+                } else if (!converted_content.empty()) {
                     new_msg["content"] = converted_content;
                 } else if (has_tool_calls || !reasoning_content.empty()) {
                     new_msg["content"] = "";
@@ -624,7 +626,12 @@ json server_chat_convert_anthropic_to_oai(const json & body) {
             std::string type = json_value(tc, "type", std::string());
             if (type == "auto") {
                 oai_body["tool_choice"] = "auto";
-            } else if (type == "any" || type == "tool") {
+            } else if (type == "tool") {
+                oai_body["tool_choice"] = {
+                    {"type", "function"},
+                    {"function", {{"name", tc.at("name")}}},
+                };
+            } else if (type == "any") {
                 oai_body["tool_choice"] = "required";
             }
         }

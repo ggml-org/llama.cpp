@@ -3,22 +3,24 @@
  * themselves are the registry's (settings.constants.ts); this only says where each one goes.
  * The settings of the first level (the essential ones) are left out here.
  */
-import { AGENTIC_ENABLED } from './app.constants';
+import { AGENT_ENABLED } from './app.constants';
 import {
+	SETTINGS_ADVANCED_SWITCH_FIELDS,
 	SETTINGS_CHAT_SECTIONS,
 	SETTINGS_ESSENTIAL_FIELDS,
 	SETTINGS_FEATURE_FIELDS,
+	SETTINGS_MODELS_MANAGER_FIELDS,
 	SETTINGS_SECTION_SLUGS,
 	SETTINGS_SECTION_TITLES
 } from './settings.constants';
 import { SETTINGS_KEYS } from './settings-keys.constants';
+import { SYSTEM_MESSAGE_PLACEHOLDER } from './ui.constants';
 import Bot from '@lucide/svelte/icons/bot';
 import Box from '@lucide/svelte/icons/box';
 import Code from '@lucide/svelte/icons/code';
 import Funnel from '@lucide/svelte/icons/funnel';
 import MessageSquare from '@lucide/svelte/icons/message-square';
 import Mic from '@lucide/svelte/icons/mic';
-import PencilRuler from '@lucide/svelte/icons/pencil-ruler';
 import SquarePen from '@lucide/svelte/icons/square-pen';
 import { SettingsFieldType } from '#lib/enums/settings.enums.ts';
 import type {
@@ -43,10 +45,6 @@ interface SettingsLayoutSection {
 	title: SettingsSectionTitle;
 	/** Only on a server that runs agents. */
 	requiresAgent?: boolean;
-	/** Only while chats get tools. */
-	requiresTools?: boolean;
-	/** Drawn by its own tab rather than from settings fields, so it is kept without any. */
-	hasOwnPage?: boolean;
 	/** Every setting of this registry section, drawn by that section's own tab. */
 	registrySlug?: string;
 	groups: SettingsLayoutGroup[];
@@ -61,7 +59,7 @@ export interface SettingsFieldGroup {
 /** A section of the advanced settings, with its fields resolved from the registry. */
 export interface SettingsAdvancedSection extends SettingsSection {
 	groups: SettingsFieldGroup[];
-	/** Drawn by its own tab, the tools' for one, with no groups of fields. */
+	/** Drawn by its own tab, the data's for one, with no groups of fields. */
 	hasOwnPage?: boolean;
 }
 
@@ -71,11 +69,7 @@ const SETTINGS_ADVANCED_LAYOUT: SettingsLayoutSection[] = [
 	{
 		groups: [
 			{
-				keys: [
-					SETTINGS_KEYS.LIVE_MARKDOWN_PREVIEW,
-					SETTINGS_KEYS.AUTO_MIC_ON_EMPTY,
-					SETTINGS_KEYS.PASTE_LONG_TEXT_TO_FILE_LEN
-				],
+				keys: [SETTINGS_KEYS.LIVE_MARKDOWN_PREVIEW, SETTINGS_KEYS.PASTE_LONG_TEXT_TO_FILE_LEN],
 				title: 'Input'
 			},
 			{
@@ -88,7 +82,6 @@ const SETTINGS_ADVANCED_LAYOUT: SettingsLayoutSection[] = [
 				title: 'Attachments'
 			},
 			{
-				agentKeys: [SETTINGS_KEYS.MENTION_SEARCH_MAX_DEPTH],
 				isAdvanced: true,
 				keys: [SETTINGS_KEYS.SHOW_FULL_PATH_IN_MENTIONS],
 				title: 'File mentions'
@@ -102,33 +95,16 @@ const SETTINGS_ADVANCED_LAYOUT: SettingsLayoutSection[] = [
 		groups: [
 			{
 				keys: [
-					SETTINGS_KEYS.ALWAYS_SHOW_SIDEBAR_ON_DESKTOP,
-					SETTINGS_KEYS.CONVERSATION_TABS,
-					SETTINGS_KEYS.SINGLE_ROW_CHAT_FORM
-				],
-				title: 'Layout'
-			},
-			{
-				keys: [
 					SETTINGS_KEYS.RENDER_USER_CONTENT_AS_MARKDOWN,
 					SETTINGS_KEYS.RENDER_THINKING_AS_MARKDOWN,
-					SETTINGS_KEYS.FULL_HEIGHT_CODE_BLOCKS
+					SETTINGS_KEYS.FULL_HEIGHT_BLOCKS,
+					SETTINGS_KEYS.ALWAYS_SHOW_MESSAGE_STATS
 				],
 				title: 'Rendering'
 			},
 			{
-				keys: [
-					SETTINGS_KEYS.SHOW_THOUGHT_IN_PROGRESS,
-					SETTINGS_KEYS.SHOW_TOOL_CALL_IN_PROGRESS,
-					SETTINGS_KEYS.ALWAYS_SHOW_TOOL_CALL_CONTENT,
-					SETTINGS_KEYS.DISABLE_AUTO_SCROLL
-				],
+				keys: [SETTINGS_KEYS.SHOW_WORK_IN_PROGRESS, SETTINGS_KEYS.DISABLE_AUTO_SCROLL],
 				title: 'While generating'
-			},
-			{
-				isAdvanced: true,
-				keys: [SETTINGS_KEYS.SHOW_AGENTIC_TURN_STATS, SETTINGS_KEYS.ALWAYS_SHOW_MESSAGE_STATS],
-				title: 'Statistics'
 			},
 			{
 				isAdvanced: true,
@@ -146,18 +122,18 @@ const SETTINGS_ADVANCED_LAYOUT: SettingsLayoutSection[] = [
 	{
 		groups: [
 			{
-				keys: [SETTINGS_KEYS.SHOW_MODELS_MANAGER, SETTINGS_KEYS.USE_HUGGING_FACE_HUB],
-				title: 'Models manager'
+				keys: [SETTINGS_KEYS.USE_HUGGING_FACE_HUB],
+				title: 'Hugging Face hub'
 			},
 			{
 				keys: [
+					SETTINGS_KEYS.GROUP_MODELS_BY_FAMILY,
+					SETTINGS_KEYS.SHOW_MODEL_CAPABILITIES_IN_SELECTOR,
+					SETTINGS_KEYS.SHOW_RAW_MODEL_NAMES,
 					SETTINGS_KEYS.SHOW_MODEL_ORG_NAME,
 					SETTINGS_KEYS.SHOW_MODEL_ORG_NAME_ON_MOBILE,
-					SETTINGS_KEYS.SHOW_RAW_MODEL_NAMES,
-					SETTINGS_KEYS.SHOW_MODEL_QUANTIZATION,
-					SETTINGS_KEYS.SHOW_MODEL_TAGS,
-					SETTINGS_KEYS.SHOW_MODEL_CAPABILITIES_IN_SELECTOR,
-					SETTINGS_KEYS.GROUP_MODELS_BY_FAMILY
+					SETTINGS_KEYS.SHOW_MODEL_BADGES_IN_SELECTOR,
+					SETTINGS_KEYS.SHOW_ALL_MODEL_BADGES_IN_SELECTOR
 				],
 				title: 'Names'
 			}
@@ -174,16 +150,13 @@ const SETTINGS_ADVANCED_LAYOUT: SettingsLayoutSection[] = [
 		title: SETTINGS_SECTION_TITLES.SAMPLING_PENALTIES
 	},
 	{
-		groups: [],
-		hasOwnPage: true,
-		icon: PencilRuler,
-		requiresTools: true,
-		slug: SETTINGS_SECTION_SLUGS.TOOLS,
-		title: SETTINGS_SECTION_TITLES.TOOLS
-	},
-	{
 		groups: [
 			{ keys: [SETTINGS_KEYS.AGENTIC_MAX_TURNS], title: 'Agent loop' },
+			{
+				isAdvanced: true,
+				keys: [SETTINGS_KEYS.MENTION_SEARCH_MAX_DEPTH],
+				title: 'File mentions'
+			},
 			{
 				isAdvanced: true,
 				keys: [SETTINGS_KEYS.COMPACTION_PROMPT, SETTINGS_KEYS.COMPACTION_PRESERVED_STEPS],
@@ -197,7 +170,8 @@ const SETTINGS_ADVANCED_LAYOUT: SettingsLayoutSection[] = [
 			{
 				keys: [SETTINGS_KEYS.TOOL_CALL_SHOWN_ARG, SETTINGS_KEYS.SYMBOLIC_MATH_ENABLED],
 				title: 'Tool calls'
-			}
+			},
+			{ keys: [SETTINGS_KEYS.SHOW_AGENTIC_TURN_STATS], title: 'Statistics' }
 		],
 		icon: Bot,
 		requiresAgent: true,
@@ -244,23 +218,21 @@ export const SETTINGS_API_KEY_FIELDS: SettingsFieldConfig[] = SETTINGS_CHAT_SECT
 ).filter((field) => field.key === SETTINGS_KEYS.API_KEY);
 
 /**
- * The advanced settings' sections with their fields: the agent's only on a server that runs
- * agents, the tools' while chats get tools (in a plain chat too, the browser's and the MCP
- * servers'). A section or group left with no field is dropped, unless the section draws its own
- * page; a registry setting no group names is listed under Other in the first section. The API key
- * is never here: General lists it for a server that asks for one.
- * @param serverRunsAgents - The server offers the agentic features
- * @param chatsGetTools - Chats get tools, the browser's at least
+ * The advanced settings' sections with their fields: the agent's only on a server that offers its
+ * tools. A section or group left with no field is dropped; a registry setting no group names is
+ * listed under Other in the first section. The API key is never here: General lists it for a
+ * server that asks for one. The tools have no section of their own: the tools panel beside the
+ * chat form covers them.
+ * @param serverOffersTools - llama-server offers its tools or its proxy
  */
-export function settingsAdvancedSections(
-	serverRunsAgents: boolean,
-	chatsGetTools = serverRunsAgents
-): SettingsAdvancedSection[] {
-	const offersAgent = AGENTIC_ENABLED && serverRunsAgents;
-	const offersTools = AGENTIC_ENABLED && chatsGetTools;
-	// what the first page already has is left out here
+export function settingsAdvancedSections(serverOffersTools: boolean): SettingsAdvancedSection[] {
+	const offersAgent = AGENT_ENABLED && serverOffersTools;
+	// what the first page already has is left out here: General's Features list the models
+	// manager's switch
 	const isOnFirstPage = (field: SettingsFieldConfig) =>
-		Boolean(field.isEssential) || field.key === SETTINGS_KEYS.API_KEY;
+		Boolean(field.isEssential) ||
+		field.key === SETTINGS_KEYS.API_KEY ||
+		field.key === SETTINGS_KEYS.SHOW_MODELS_MANAGER;
 	const all = SETTINGS_CHAT_SECTIONS.flatMap((section) => section.fields ?? []).filter(
 		(field) => !isOnFirstPage(field)
 	);
@@ -281,7 +253,7 @@ export function settingsAdvancedSections(
 	});
 	const hasFields = (group: SettingsFieldGroup) => group.fields.length > 0;
 	const sections = SETTINGS_ADVANCED_LAYOUT.filter(
-		(section) => (!section.requiresAgent || offersAgent) && (!section.requiresTools || offersTools)
+		(section) => !section.requiresAgent || offersAgent
 	).map((section): SettingsAdvancedSection => {
 		const own = section.registrySlug
 			? (SETTINGS_CHAT_SECTIONS.find((entry) => entry.slug === section.registrySlug)?.fields ?? [])
@@ -302,7 +274,6 @@ export function settingsAdvancedSections(
 		return {
 			fields: groups.flatMap((group) => group.fields),
 			groups,
-			hasOwnPage: section.hasOwnPage,
 			icon: section.icon,
 			slug: section.slug,
 			title: section.title
@@ -325,14 +296,15 @@ export function settingsAdvancedSections(
 		sections[0].groups.push({ fields: others, title: OTHER_GROUP_TITLE });
 	}
 
-	return sections.filter((section) => section.hasOwnPage || section.groups.length > 0);
+	return sections.filter((section) => section.groups.length > 0);
 }
 
-/** General's groups, in the order it shows them: the look, the system message, the features. */
+/** General's groups in the settings search, in the order General lists their settings. */
 export const SETTINGS_GENERAL_GROUP_TITLES = {
+	ADVANCED: 'Advanced',
 	DISPLAY: SETTINGS_SECTION_TITLES.DISPLAY,
 	FEATURES: 'Features',
-	SYSTEM_MESSAGE: 'System message'
+	SYSTEM_MESSAGE: SYSTEM_MESSAGE_PLACEHOLDER
 } as const;
 
 /** The texts of the search for settings, in the settings, the phone sheet and the app's search. */
@@ -346,12 +318,10 @@ export const SETTINGS_SEARCH_TEXT = {
 export interface SettingsSearchScope {
 	/** The API key's field shows: the server is not known to answer without one. */
 	apiKeyRequired: boolean;
-	/** Chats get tools, the browser's at least. */
-	chatsGetTools: boolean;
 	/** The MCP servers have their section. */
 	mcpServersShown: boolean;
-	/** The server offers the agentic features. */
-	serverRunsAgents: boolean;
+	/** The server offers its tools, and so the Agent settings. */
+	serverOffersTools: boolean;
 }
 
 /**
@@ -360,7 +330,7 @@ export interface SettingsSearchScope {
  * sections. A setting for another kind of device is still here: the search leaves it out.
  */
 export function settingsSearchSections(scope: SettingsSearchScope): SettingsAdvancedSection[] {
-	const { DISPLAY, FEATURES, SYSTEM_MESSAGE } = SETTINGS_GENERAL_GROUP_TITLES;
+	const { ADVANCED, DISPLAY, FEATURES, SYSTEM_MESSAGE } = SETTINGS_GENERAL_GROUP_TITLES;
 	const isText = (field: SettingsFieldConfig) => field.type === SettingsFieldType.TEXTAREA;
 	const display = SETTINGS_ESSENTIAL_FIELDS.filter((field) => !isText(field));
 	const generalGroups: SettingsFieldGroup[] = [
@@ -368,8 +338,15 @@ export function settingsSearchSections(scope: SettingsSearchScope): SettingsAdva
 			fields: scope.apiKeyRequired ? [...display, ...SETTINGS_API_KEY_FIELDS] : display,
 			title: DISPLAY
 		},
+		{
+			fields: [
+				...(AGENT_ENABLED ? SETTINGS_FEATURE_FIELDS : []),
+				...SETTINGS_MODELS_MANAGER_FIELDS
+			],
+			title: FEATURES
+		},
 		{ fields: SETTINGS_ESSENTIAL_FIELDS.filter(isText), title: SYSTEM_MESSAGE },
-		{ fields: AGENTIC_ENABLED ? SETTINGS_FEATURE_FIELDS : [], title: FEATURES }
+		{ fields: SETTINGS_ADVANCED_SWITCH_FIELDS, title: ADVANCED }
 	].filter((group) => group.fields.length > 0);
 	const general = SETTINGS_CHAT_SECTIONS.find(
 		(section) => section.slug === SETTINGS_SECTION_SLUGS.GENERAL
@@ -402,6 +379,6 @@ export function settingsSearchSections(scope: SettingsSearchScope): SettingsAdva
 				]
 			: []),
 		...ownPages,
-		...settingsAdvancedSections(scope.serverRunsAgents, scope.chatsGetTools)
+		...settingsAdvancedSections(scope.serverOffersTools)
 	];
 }

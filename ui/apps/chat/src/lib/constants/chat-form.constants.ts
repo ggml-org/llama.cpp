@@ -9,24 +9,34 @@ export const COMMAND_NAME_REGEX = /^[\w-]*$/;
 /** Where a working directory is typed, anywhere in the input: `/cwd <path>`. */
 export const CWD_COMMAND_PREFIX = `${PROMPT_TRIGGER_PREFIX}${CWD_COMMAND_NAME} `;
 /**
+ * The gap between the chat form's card and what opens against it: the tools panel, the
+ * pickers, and the menus of the keys inside the card.
+ */
+export const CHAT_FORM_PANEL_GAP_PX = 8;
+/**
  * The command picker fits its suggestions: as wide as the longest one, between a floor
  * that keeps short lists readable and a cap no wider than the form.
  */
 export const CHAT_FORM_PICKER_WIDTH_CLASS =
 	'w-max min-w-64 max-w-[min(36rem,var(--bits-popover-anchor-width))]';
 /**
- * The pickers that list paths (`@` mentions, `/cwd`) keep one width, so the list does not
- * resize as the results change with every keystroke.
+ * The `@` mention picker keeps one width, so the list does not resize as the results change
+ * with every keystroke. The folder picker is wider: it fills the chat form it sits under.
  */
 export const CHAT_FORM_PATH_PICKER_WIDTH_CLASS = 'w-[min(36rem,var(--bits-popover-anchor-width))]';
 export const NEW_CHAT_DRAFT_KEY = '__new_chat__';
-/** Lines of text from which the main chat form expands into its large editor. */
-export const CHAT_FORM_EXPAND_MIN_LINES = 4;
+/** What a markdown link's target ends with: `[name](target)`. */
+export const MARKDOWN_LINK_TARGET_END = ')';
+/** The toast when a file picked with an `@` mention cannot be read from the server. */
+export const MENTION_ATTACH_ERROR = (reason: string) =>
+	`Could not attach the mentioned file: ${reason}`;
+/**
+ * Height of an image or PDF thumbnail attached in the chat form: a thumb to glance at under the
+ * text, and tall enough that the page of a PDF still reads as a page rather than a smudge.
+ */
+export const CHAT_FORM_ATTACHMENT_IMAGE_HEIGHT_CLASS = 'h-16';
 /** Below this text height (a line and change) the main chat form keeps to one row. */
 export const CHAT_FORM_SINGLE_ROW_MAX_TEXT_LINES = 1.5;
-
-/** The gap between the chat form and a panel it opens, such as the tools panel, in px. */
-export const CHAT_FORM_PANEL_OFFSET = 12;
 
 /**
  * How far the chat form floats above the bottom of the screen: a phone browser's toolbar is
@@ -82,6 +92,28 @@ export const CHAT_FORM_SHEET_MS = 500;
  * sheet, and the new chat's form, whose top edge an overshoot would lift.
  */
 export const CHAT_FORM_EASE_OUT = 'cubic-bezier(0.32, 0.72, 0, 1)';
+
+/** The model and its gauge fading out of one place, in the form or under it, before they move. */
+export const CHAT_FORM_CONTROLS_FADE_MS = 200;
+
+/** The room under the form opening for the agent controls, or closing after them. */
+export const CHAT_FORM_CONTROLS_GROW_MS = 320;
+
+/** A whole swap: the fade out of one place, the room changing, the fade in of the other. */
+export const CHAT_FORM_CONTROLS_SWAP_MS =
+	CHAT_FORM_CONTROLS_FADE_MS * 2 + CHAT_FORM_CONTROLS_GROW_MS;
+
+/** A standard ease with no overshoot, so nothing bounces as the form moves. */
+export const CHAT_FORM_CONTROLS_EASE = 'cubic-bezier(0.4, 0, 0.2, 1)';
+
+/**
+ * The row under the form: its controls' 24px under a 6px gap from the card, and 4px beneath them,
+ * fixed so the card's place is known on the first frame rather than once the controls load.
+ */
+export const CHAT_FORM_ROW_HEIGHT_PX = 34;
+
+/** The room under the form with no agent controls in it: the form keeps this gap from below. */
+export const CHAT_FORM_PLAIN_GAP_PX = 8;
 
 /** The phone's corner keys and header stepping aside for the expanded form, and back. */
 export const CHAT_FORM_CHROME_FADE_MS = 150;
