@@ -720,6 +720,163 @@ void ggml_cuda_op_leaky_relu(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
 
 /* fused unary + mul */
 
+struct unary_mul_bcast_dims {
+    uint3 ne[3];
+    uint3 repeat[4];
+    size_t lhs_stride[4];
+    size_t rhs_stride[4];
+};
+
+template <float (*op)(float), typename T>
+static __device__ __forceinline__ T unary_mul_bcast_eval(const T x, const float g_val) {
+    const float u = op(ggml_cuda_cast<float>(x));
+    // Keep the intermediate rounding of a separate UNARY kernel.
+    const float rounded = ggml_cuda_cast<float>(ggml_cuda_cast<T>(u));
+    return ggml_cuda_cast<T>(rounded * g_val);
+}
+
+template <float (*op)(float), typename T>
+static __global__ void unary_mul_bcast_vec_kernel(const T * x, const T * g, T * dst, uint32_t k, uint3 vector_div) {
+    ggml_cuda_pdl_lc();
+    const uint32_t i = blockDim.x * blockIdx.x + threadIdx.x;
+    if (i >= k) {
+        return;
+    }
+
+    const size_t rhs = fastmodulo(i, vector_div);
+    ggml_cuda_pdl_sync();
+    dst[i] = unary_mul_bcast_eval<op, T>(x[i], ggml_cuda_cast<float>(g[rhs]));
+}
+
+template <float (*op)(float), typename T, bool rhs_ne0_is_1, bool rhs_ne0_eq_lhs>
+static __global__ void unary_mul_bcast_3d_kernel(const T * x, const T * g, T * dst,
+                                                 uint32_t ne0, uint32_t ne1, uint32_t ne2, uint3 ne3_div,
+                                                 unary_mul_bcast_dims dims) {
+    ggml_cuda_pdl_lc();
+    const uint32_t i0s = blockDim.x * blockIdx.x + threadIdx.x;
+    const uint32_t i1  = blockDim.y * blockIdx.y + threadIdx.y;
+    const uint32_t i23 = blockDim.z * blockIdx.z + threadIdx.z;
+    const uint32_t i2  = fastdiv(i23, ne3_div);
+    const uint32_t i3  = i23 - i2 * ne3_div.z;
+
+    if (i0s >= ne0 || i1 >= ne1 || i2 >= ne2 || i3 >= ne3_div.z) {
+        return;
+    }
+
+    const uint32_t r1 = fastmodulo(i1, dims.repeat[1]);
+    const uint32_t r2 = fastmodulo(i2, dims.repeat[2]);
+    const uint32_t r3 = fastmodulo(i3, dims.repeat[3]);
+
+    const size_t lhs_row = size_t(i1) * dims.lhs_stride[1] + size_t(i2) * dims.lhs_stride[2] + size_t(i3) * dims.lhs_stride[3];
+    const size_t rhs_row = size_t(r1) * dims.rhs_stride[1] + size_t(r2) * dims.rhs_stride[2] + size_t(r3) * dims.rhs_stride[3];
+    const size_t dst_row = size_t(i1) * ne0 + size_t(i2) * ne0 * ne1 + size_t(i3) * ne0 * ne1 * ne2;
+
+    const uint32_t s0 = blockDim.x * gridDim.x;
+    ggml_cuda_pdl_sync();
+
+    if constexpr (rhs_ne0_is_1) {
+        const float g_val = ggml_cuda_cast<float>(g[rhs_row]);
+        for (uint32_t i0 = i0s; i0 < ne0; i0 += s0) {
+            dst[dst_row + i0] = unary_mul_bcast_eval<op, T>(x[lhs_row + size_t(i0) * dims.lhs_stride[0]], g_val);
+        }
+    } else {
+        for (uint32_t i0 = i0s; i0 < ne0; i0 += s0) {
+            const uint32_t r0 = rhs_ne0_eq_lhs ? i0 : fastmodulo(i0, dims.repeat[0]);
+            dst[dst_row + i0] = unary_mul_bcast_eval<op, T>(x[lhs_row + size_t(i0) * dims.lhs_stride[0]],
+                                                            ggml_cuda_cast<float>(g[rhs_row + size_t(r0) * dims.rhs_stride[0]]));
+        }
+    }
+}
+
+template <float (*op)(float), typename T>
+static __global__ void unary_mul_bcast_unravel_kernel(const T * x, const T * g, T * dst, uint32_t k,
+                                                      unary_mul_bcast_dims dims) {
+    ggml_cuda_pdl_lc();
+    const uint32_t i = blockDim.x * blockIdx.x + threadIdx.x;
+    if (i >= k) {
+        return;
+    }
+
+    const uint2 div0 = fast_div_modulo(i, dims.ne[0]);
+    const uint2 div1 = fast_div_modulo(div0.x, dims.ne[1]);
+    const uint2 div2 = fast_div_modulo(div1.x, dims.ne[2]);
+    const uint32_t idx[4] = { div0.y, div1.y, div2.y, div2.x };
+    size_t lhs = 0;
+    size_t rhs = 0;
+#pragma unroll
+    for (int d = 0; d < 4; ++d) {
+        lhs += idx[d] * dims.lhs_stride[d];
+        rhs += fastmodulo(idx[d], dims.repeat[d]) * dims.rhs_stride[d];
+    }
+
+    ggml_cuda_pdl_sync();
+    dst[i] = unary_mul_bcast_eval<op, T>(x[lhs], ggml_cuda_cast<float>(g[rhs]));
+}
+
+template <float (*op)(float), typename T>
+static void unary_mul_bcast_cuda(const ggml_tensor * lhs, const ggml_tensor * rhs, ggml_tensor * dst,
+                                 cudaStream_t stream) {
+    const bool packed = ggml_is_contiguous(lhs) && ggml_is_contiguous(rhs);
+    const uint32_t k = ggml_nelements(dst);
+
+    if (packed && ggml_is_vector(rhs)) {
+        const uint3 vector_div = init_fastdiv_values((uint32_t) rhs->ne[0]);
+        const dim3 blocks((k + CUDA_GLU_BLOCK_SIZE - 1) / CUDA_GLU_BLOCK_SIZE);
+        const ggml_cuda_kernel_launch_params launch_params(blocks, CUDA_GLU_BLOCK_SIZE, 0, stream);
+        ggml_cuda_kernel_launch(unary_mul_bcast_vec_kernel<op, T>, launch_params,
+                               (const T *) lhs->data, (const T *) rhs->data, (T *) dst->data, k, vector_div);
+        return;
+    }
+
+    unary_mul_bcast_dims dims = {};
+    for (int d = 0; d < 4; ++d) {
+        if (d < 3) {
+            dims.ne[d] = init_fastdiv_values((uint32_t) lhs->ne[d]);
+        }
+        dims.repeat[d] = init_fastdiv_values((uint32_t) rhs->ne[d]);
+        dims.lhs_stride[d] = lhs->nb[d] / sizeof(T);
+        dims.rhs_stride[d] = rhs->ne[d] == 1 ? 0 : rhs->nb[d] / sizeof(T);
+    }
+
+    const int64_t ne0  = lhs->ne[0];
+    const int64_t ne1  = lhs->ne[1];
+    const int64_t ne2  = lhs->ne[2];
+    const int64_t ne3  = lhs->ne[3];
+    const int64_t hne0 = std::max<int64_t>(ne0 / 2, 1);
+    const unsigned int block_size = 128;
+    dim3 block_dims;
+    block_dims.x = std::min<unsigned int>(hne0, block_size);
+    block_dims.y = std::min<unsigned int>(ne1, block_size / block_dims.x);
+    block_dims.z = std::min<unsigned int>(std::min<int64_t>(ne2 * ne3, block_size / block_dims.x / block_dims.y), 64U);
+    dim3 block_nums((hne0 + block_dims.x - 1) / block_dims.x,
+                    (ne1  + block_dims.y - 1) / block_dims.y,
+                    (ne2 * ne3 + block_dims.z - 1) / block_dims.z);
+
+    if (block_nums.y <= 65535 && block_nums.z <= 65535) {
+        const uint3 ne3_div = init_fastdiv_values((uint32_t) ne3);
+        const ggml_cuda_kernel_launch_params launch_params(block_nums, block_dims, 0, stream);
+        if (rhs->ne[0] == 1) {
+            ggml_cuda_kernel_launch(unary_mul_bcast_3d_kernel<op, T, true, false>, launch_params,
+                                   (const T *) lhs->data, (const T *) rhs->data, (T *) dst->data,
+                                   (uint32_t) ne0, (uint32_t) ne1, (uint32_t) ne2, ne3_div, dims);
+        } else if (rhs->ne[0] == lhs->ne[0]) {
+            ggml_cuda_kernel_launch(unary_mul_bcast_3d_kernel<op, T, false, true>, launch_params,
+                                   (const T *) lhs->data, (const T *) rhs->data, (T *) dst->data,
+                                   (uint32_t) ne0, (uint32_t) ne1, (uint32_t) ne2, ne3_div, dims);
+        } else {
+            ggml_cuda_kernel_launch(unary_mul_bcast_3d_kernel<op, T, false, false>, launch_params,
+                                   (const T *) lhs->data, (const T *) rhs->data, (T *) dst->data,
+                                   (uint32_t) ne0, (uint32_t) ne1, (uint32_t) ne2, ne3_div, dims);
+        }
+        return;
+    }
+
+    const dim3 blocks((k + CUDA_GLU_BLOCK_SIZE - 1) / CUDA_GLU_BLOCK_SIZE);
+    const ggml_cuda_kernel_launch_params launch_params(blocks, CUDA_GLU_BLOCK_SIZE, 0, stream);
+    ggml_cuda_kernel_launch(unary_mul_bcast_unravel_kernel<op, T>, launch_params,
+                           (const T *) lhs->data, (const T *) rhs->data, (T *) dst->data, k, dims);
+}
+
 template <float (*op)(float)>
 static void ggml_cuda_op_unary_mul_impl(ggml_backend_cuda_context & ctx, ggml_tensor * unary_node, ggml_tensor * mul_node) {
     // unary_node: UNARY op applied to unary_node->src[0]
@@ -728,6 +885,24 @@ static void ggml_cuda_op_unary_mul_impl(ggml_backend_cuda_context & ctx, ggml_te
 
     const ggml_tensor * unary_src = unary_node->src[0];  // input to the unary op
     const ggml_tensor * other_src = (mul_node->src[0] == unary_node) ? mul_node->src[1] : mul_node->src[0];
+
+    if (!ggml_are_same_shape(unary_src, other_src)) {
+        GGML_ASSERT(mul_node->src[0] == unary_node);
+        switch (unary_src->type) {
+            case GGML_TYPE_F32:
+                unary_mul_bcast_cuda<op, float>(unary_src, other_src, mul_node, ctx.stream());
+                break;
+            case GGML_TYPE_F16:
+                unary_mul_bcast_cuda<op, half>(unary_src, other_src, mul_node, ctx.stream());
+                break;
+            case GGML_TYPE_BF16:
+                unary_mul_bcast_cuda<op, nv_bfloat16>(unary_src, other_src, mul_node, ctx.stream());
+                break;
+            default:
+                GGML_ABORT("Unsupported type for fused unary+mul");
+        }
+        return;
+    }
 
     GGML_ASSERT(ggml_is_contiguous_1(unary_src));
     GGML_ASSERT(unary_src->nb[0] == ggml_element_size(unary_src));
