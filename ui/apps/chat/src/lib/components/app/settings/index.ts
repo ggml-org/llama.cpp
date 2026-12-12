@@ -34,6 +34,9 @@ export { default as SettingsChatParameterSourceIndicator } from './SettingsChat/
  */
 export { default as SettingsGroup } from './SettingsGroup.svelte';
 
+/** **SettingsInfoTooltip** - info icon beside a setting's title, with its longer explanation. */
+export { default as SettingsInfoTooltip } from './SettingsInfoTooltip.svelte';
+
 /**
  * The Hugging Face account the app is signed in with, and its Sign out. Shows nothing until
  * a share has signed the app in.
@@ -59,6 +62,14 @@ export { default as SettingsResetButton } from './SettingsResetButton.svelte';
 export { default as SettingsChatImportExportTab } from './SettingsChat/SettingsChatImportExportTab.svelte';
 
 /**
+ * **SettingsChatMcpServersTab** - MCP section of the settings
+ *
+ * Lists the MCP servers, with an empty state until a server is added. While
+ * Enable MCP (General) is off it says so instead.
+ */
+export { default as SettingsChatMcpServersTab } from './SettingsChat/SettingsChatMcpServersTab.svelte';
+
+/**
  * **SettingsChatVoiceTab** - Voice section of the settings
  *
  * The registry's voice fields, with the transcription model picker between them:
@@ -74,10 +85,9 @@ export { default as SettingsChatVoiceTab } from './SettingsChat/SettingsChatVoic
 export { default as SettingsChatImportExportSection } from './SettingsChat/SettingsChatImportExportSection.svelte';
 
 /**
- * MCP Servers configuration panel.
- * Provides UI for managing Model Context Protocol (MCP) server connections.
+ * The few settings most people change, as rows with a toggle group, a switch or a text.
  */
-export { default as SettingsMcpServers } from './SettingsMcpServers.svelte';
+export { default as SettingsChatEssentials } from './SettingsChat/SettingsChatEssentials.svelte';
 
 /**
  * Form fields renderer for individual settings. Generates appropriate input
@@ -93,8 +103,8 @@ export { default as SettingsChatFields } from './SettingsChat/SettingsChatFields
 export { default as SettingsChatFieldsInset } from './SettingsChat/SettingsChatFieldsInset.svelte';
 
 /**
- * Phone settings: a full-height sheet whose rows push each section, its advanced settings and the
- * tools onto a stack of pages. Changes apply as they are made.
+ * Phone settings: a full-height sheet whose rows push each section and its advanced
+ * settings onto a stack of pages. Changes apply as they are made.
  */
 export { default as SettingsSheet } from './SettingsSheet/SettingsSheet.svelte';
 

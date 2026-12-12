@@ -66,7 +66,7 @@
 					<col />
 				</colgroup>
 
-				<tbody class="divide-y divide-border/50">
+				<tbody class="divide-y divide-divider">
 					{#if infoMeta.os}
 						<tr>
 							<th

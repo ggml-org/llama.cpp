@@ -36,6 +36,7 @@ class TensorNameMap:
             "embed_tokens",                              # qwen3-embedding
             "model.embed",                               # talkie
             "embedding",                                 # metis16
+            "transf_decoder._decoder.embedding.token_embedding", # cohere-asr-v2
         ),
 
         # Masked embeddings
@@ -124,6 +125,7 @@ class TensorNameMap:
             "final_norm",                              # modern-bert
             "model.norm",                              # cogvlm
             "model.embedding_norm",                    # lfm3
+            "transf_decoder._decoder.final_norm", # cohere-asr-v2
         ),
 
         MODEL_TENSOR.OUTPUT_RES_QUERY: (
@@ -294,6 +296,7 @@ class TensorNameMap:
             "head.layers.{bid}.norm1",  # laya
             "model.layers.{bid}.attn_norm",                         # inkling2
             "model.layers.{bid}.pre_attention_norm",                # domynedge
+            "transf_decoder._decoder.layers.{bid}.self_norm", # cohere-asr-v2
         ),
 
         # Attention norm 2
@@ -354,6 +357,7 @@ class TensorNameMap:
             "backbone.layers.{bid}.mixer.q_proj",                        # nemotron-h
             "model.blocks.{bid}.attn.attn_query",                        # talkie
             "model.layers.{bid}.attn.wq_du",                             # inkling2
+            "transf_decoder._decoder.layers.{bid}.self_attention.q_proj", # cohere-asr-v2
         ),
 
         # Attention key
@@ -377,6 +381,7 @@ class TensorNameMap:
             "backbone.layers.{bid}.mixer.k_proj",                      # nemotron-h
             "model.blocks.{bid}.attn.attn_key",                        # talkie
             "model.layers.{bid}.attn.wk_dv",                           # inkling2
+            "transf_decoder._decoder.layers.{bid}.self_attention.k_proj", # cohere-asr-v2
         ),
 
         # Attention value
@@ -399,6 +404,7 @@ class TensorNameMap:
             "backbone.layers.{bid}.mixer.v_proj",                        # nemotron-h
             "model.blocks.{bid}.attn.attn_value",                        # talkie
             "model.layers.{bid}.attn.wv_dv",                             # inkling2
+            "transf_decoder._decoder.layers.{bid}.self_attention.v_proj", # cohere-asr-v2
         ),
 
         # Attention output
@@ -444,6 +450,7 @@ class TensorNameMap:
             "head.layers.{bid}.self_attn.out_proj",  # laya
             "layers.{bid}.mixer.out",                                       # metis16
             "model.layers.{bid}.attn.wo_ud",                                # inkling2
+            "transf_decoder._decoder.layers.{bid}.self_attention.o_proj", # cohere-asr-v2
         ),
 
         # Attention output norm
@@ -460,7 +467,7 @@ class TensorNameMap:
             "model.layers.{bid}.post_attention_layernorm",       # gemma2 olmo2    # ge
             "layers.{bid}.post_attention_layernorm",             # embeddinggemma
             "model.layers.{bid}.post_self_attn_layernorm",       # glm-4-0414
-            "model.layers.{bid}.post_attn_norm",                 # kolibri1
+            "model.layers.{bid}.post_attn_norm",                 # bienenelfe1
             "model.layers.layers.{bid}.post_mixer_norm.weight",  # plamo2
             "model.layers.{bid}.post_operator_norm",             # lfm3
             "model.layers.{bid}.post_attention_norm",            # domynedge
@@ -656,6 +663,7 @@ class TensorNameMap:
             "layers.{bid}.mlp_norm",                                         # modern-bert
             "head.layers.{bid}.norm2",  # laya
             "model.layers.{bid}.mlp_norm",                                   # inkling2
+            "transf_decoder._decoder.layers.{bid}.ffn_norm", # cohere-asr-v2
         ),
 
         # Pre feed-forward norm
@@ -684,7 +692,7 @@ class TensorNameMap:
             "model.layers.{bid}.post_feedforward_layernorm",  # gemma2 olmo2
             "layers.{bid}.post_feedforward_layernorm",        # embeddinggemma
             "model.layers.{bid}.post_mlp_layernorm",          # glm-4-0414
-            "model.layers.{bid}.post_ffn_norm",               # kolibri1
+            "model.layers.{bid}.post_ffn_norm",               # bienenelfe1
             "model.layers.layers.{bid}.post_mlp_norm.weight", # plamo2
             "model.layers.{bid}.mlp.combine_output_norm",     # hy-v4-flash (MoE layers)
             "model.layers.{bid}.mlp.post_fc2_norm",           # hy-v4-flash (dense layers)
@@ -738,7 +746,7 @@ class TensorNameMap:
             "model.layers.{bid}.mlp.moe_statics.e_score_correction",        # ernie4.5-moe
             "model.layers.{bid}.mlp.gate.expert_bias",                      # bailingmoe2
             "model.layers.{bid}.mlp.expert_bias",                           # afmoe
-            "model.layers.{bid}.moe.router.expert_bias",                    # kolibri1
+            "model.layers.{bid}.moe.router.expert_bias",                    # bienenelfe1
             "model.layers.{bid}.feed_forward.expert_bias",                  # lfm2moe
             "model.layers.{bid}.block_sparse_moe.e_score_correction",       # minimax-m2
             "backbone.layers.{bid}.mixer.gate.e_score_correction",          # nemotron-h-moe
@@ -796,6 +804,7 @@ class TensorNameMap:
             "model.blocks.{bid}.mlp.mlp_linear",                      # talkie
             "head.layers.{bid}.linear1",  # laya
             "layers.{bid}.feed_forward.up",  # ergo
+            "transf_decoder._decoder.layers.{bid}.ffn.up_proj", # cohere-asr-v2
         ),
 
         MODEL_TENSOR.FFN_UP_EXP: (
@@ -855,6 +864,7 @@ class TensorNameMap:
             "model.layers.{bid}.mlp.language_mlp.gate_proj",  # cogvlm
             "model.blocks.{bid}.mlp.mlp_gate",                # talkie
             "model.layers.{bid}.feedforward.gate_proj",       # domynedge
+            "transf_decoder._decoder.layers.{bid}.ffn.gate_proj", # cohere-asr-v2
         ),
 
         MODEL_TENSOR.FFN_GATE_EXP: (
@@ -1039,6 +1049,7 @@ class TensorNameMap:
             "model.blocks.{bid}.mlp.mlp_resid",                       # talkie
             "head.layers.{bid}.linear2",  # laya
             "layers.{bid}.feed_forward.down",  # ergo
+            "transf_decoder._decoder.layers.{bid}.ffn.down_proj", # cohere-asr-v2
         ),
 
         MODEL_TENSOR.FFN_DOWN_EXP: (
@@ -1092,6 +1103,7 @@ class TensorNameMap:
             "model.layers.{bid}.attention.query_layernorm",                   # apertus
             "model.blocks.{bid}.attn.head_gain.head_g",                       # talkie
             "layers.{bid}.attention.q_norm",  # ergo
+            "transf_decoder._decoder.layers.{bid}.self_attention.q_norm", # cohere-asr-v2
         ),
 
         MODEL_TENSOR.ATTN_K_NORM: (
@@ -1111,6 +1123,7 @@ class TensorNameMap:
             "model.layers.{bid}.attention.key_layernorm",                     # apertus
             "model.layers.{bid}.attention.k_norm",                            # domynedge
             "layers.{bid}.attention.k_norm",  # ergo
+            "transf_decoder._decoder.layers.{bid}.self_attention.k_norm", # cohere-asr-v2
         ),
 
         MODEL_TENSOR.ROPE_FREQS: (
@@ -1615,34 +1628,47 @@ class TensorNameMap:
             "decoder.block.{bid}.layer.1.layer_norm", # t5
             "joint_head.layers.{bid}.norm2",  # clef
             "joint_head.evidence_layers.{bid}.query_norm",  # clef
+            "transf_decoder._decoder.layers.{bid}.cross_norm", # cohere-asr-v2
         ),
 
         MODEL_TENSOR.DEC_CROSS_ATTN_Q: (
             "decoder.block.{bid}.layer.1.EncDecAttention.q", # t5
             "joint_head.layers.{bid}.multihead_attn.q",  # clef
             "joint_head.evidence_layers.{bid}.attention.q",  # clef
+            "transf_decoder._decoder.layers.{bid}.cross_attention.q_proj", # cohere-asr-v2
         ),
 
         MODEL_TENSOR.DEC_CROSS_ATTN_K: (
             "decoder.block.{bid}.layer.1.EncDecAttention.k", # t5
             "joint_head.layers.{bid}.multihead_attn.k",  # clef
             "joint_head.evidence_layers.{bid}.attention.k",  # clef
+            "transf_decoder._decoder.layers.{bid}.cross_attention.k_proj", # cohere-asr-v2
         ),
 
         MODEL_TENSOR.DEC_CROSS_ATTN_V: (
             "decoder.block.{bid}.layer.1.EncDecAttention.v", # t5
             "joint_head.layers.{bid}.multihead_attn.v",  # clef
             "joint_head.evidence_layers.{bid}.attention.v",  # clef
+            "transf_decoder._decoder.layers.{bid}.cross_attention.v_proj", # cohere-asr-v2
         ),
 
         MODEL_TENSOR.DEC_CROSS_ATTN_OUT: (
             "decoder.block.{bid}.layer.1.EncDecAttention.o", # t5
             "joint_head.layers.{bid}.multihead_attn.out_proj",  # clef
             "joint_head.evidence_layers.{bid}.attention.out_proj",  # clef
+            "transf_decoder._decoder.layers.{bid}.cross_attention.o_proj", # cohere-asr-v2
         ),
 
         MODEL_TENSOR.DEC_CROSS_ATTN_REL_B: (
             "decoder.block.{bid}.layer.1.EncDecAttention.relative_attention_bias", # t5
+        ),
+
+        MODEL_TENSOR.DEC_CROSS_ATTN_Q_NORM: (
+            "transf_decoder._decoder.layers.{bid}.cross_attention.q_norm", # cohere-asr-v2
+        ),
+
+        MODEL_TENSOR.DEC_CROSS_ATTN_K_NORM: (
+            "transf_decoder._decoder.layers.{bid}.cross_attention.k_norm", # cohere-asr-v2
         ),
 
         MODEL_TENSOR.DEC_FFN_NORM: (
@@ -2878,6 +2904,7 @@ class TensorNameMap:
             "sound_encoder.encoder.subsampling.layers.{bid}", # parakeet
             "encoder.conv{bid}", # mimo-audio-tokenizer
             "speaker_encoder.blocks.{bid}.conv", # qwen3tts speaker encoder (only bid=0, the stem TDNN)
+            "encoder.pre_encode.conv.{bid}", # cohere-asr-v2
         ),
 
         MODEL_TENSOR.A_ENC_CONV1D_NORM: (
@@ -2913,6 +2940,7 @@ class TensorNameMap:
             "perception.encoder.asr_encoder.final_norm", # nemotron-transcribe
             "encoder.layer_norm", # mimo-audio-tokenizer
             "encoder.lfm.lfm.embedding_norm", # lfm3a
+            "encoder.final_norm", # cohere-asr-v2
         ),
 
         MODEL_TENSOR.A_ENC_ATTN_Q: (
@@ -2925,6 +2953,7 @@ class TensorNameMap:
             "sound_encoder.encoder.layers.{bid}.self_attn.q_proj", # parakeet
             "encoder.layers.{bid}.attn.to_q", # granite_speech
             "encoder.layers.{bid}.self_attn.q_proj", # mimo-audio-tokenizer
+            "encoder.layers.{bid}.self_attn.linear_q", # cohere-asr-v2
         ),
 
         MODEL_TENSOR.A_ENC_ATTN_K: (
@@ -2937,6 +2966,7 @@ class TensorNameMap:
             "sound_encoder.encoder.layers.{bid}.self_attn.k_proj", # parakeet
             "encoder.layers.{bid}.attn.to_k", # granite_speech (split from to_kv)
             "encoder.layers.{bid}.self_attn.k_proj", # mimo-audio-tokenizer
+            "encoder.layers.{bid}.self_attn.linear_k", # cohere-asr-v2
         ),
 
         MODEL_TENSOR.A_ENC_ATTN_V: (
@@ -2949,16 +2979,19 @@ class TensorNameMap:
             "sound_encoder.encoder.layers.{bid}.self_attn.v_proj", # parakeet
             "encoder.layers.{bid}.attn.to_v", # granite_speech (split from to_kv)
             "encoder.layers.{bid}.self_attn.v_proj", # mimo-audio-tokenizer
+            "encoder.layers.{bid}.self_attn.linear_v", # cohere-asr-v2
         ),
 
         MODEL_TENSOR.A_ENC_ATTN_Q_NORM: (
             "encoder.lfm.lfm.layers.{bid}.self_attn.q_layernorm", # lfm3a
             "perception.encoder.asr_encoder.layers.{bid}.attn.q_norm", # nemotron-transcribe
+            "encoder.layers.{bid}.self_attn.q_norm", # cohere-asr-v2
         ),
 
         MODEL_TENSOR.A_ENC_ATTN_K_NORM: (
             "encoder.lfm.lfm.layers.{bid}.self_attn.k_layernorm", # lfm3a
             "perception.encoder.asr_encoder.layers.{bid}.attn.k_norm", # nemotron-transcribe
+            "encoder.layers.{bid}.self_attn.k_norm", # cohere-asr-v2
         ),
 
         MODEL_TENSOR.A_ENC_ATTN_K_REL: (
@@ -2992,6 +3025,7 @@ class TensorNameMap:
             "perception.encoder.asr_encoder.layers.{bid}.norm1", # nemotron-transcribe
             "encoder.layers.{bid}.attn.pre_norm", # granite_speech
             "encoder.layers.{bid}.self_attn_layer_norm", # mimo-audio-tokenizer
+            "encoder.layers.{bid}.norm_self_att", # cohere-asr-v2
         ),
 
         MODEL_TENSOR.A_ENC_OUTPUT: (
@@ -3006,6 +3040,7 @@ class TensorNameMap:
             "perception.encoder.asr_encoder.layers.{bid}.attn.out_proj", # nemotron-transcribe
             "encoder.layers.{bid}.attn.to_out", # granite_speech
             "encoder.layers.{bid}.self_attn.out_proj", # mimo-audio-tokenizer
+            "encoder.layers.{bid}.self_attn.linear_out", # cohere-asr-v2
         ),
 
         MODEL_TENSOR.A_ENC_OUTPUT_NORM: (
@@ -3026,6 +3061,7 @@ class TensorNameMap:
             "conformer.layers.{bid}.feed_forward1.pre_layer_norm", # gemma4
             "sound_encoder.encoder.layers.{bid}.norm_feed_forward1", # parakeet
             "encoder.layers.{bid}.ff1.pre_norm", # granite_speech
+            "encoder.layers.{bid}.norm_feed_forward1", # cohere-asr-v2
         ),
 
         MODEL_TENSOR.A_ENC_FFN_POST_NORM: (
@@ -3049,12 +3085,14 @@ class TensorNameMap:
             "perception.encoder.asr_encoder.layers.{bid}.ffn.net.0", # nemotron-transcribe
             "encoder.layers.{bid}.ff1.up_proj", # granite_speech
             "encoder.layers.{bid}.fc1", # mimo-audio-tokenizer
+            "encoder.layers.{bid}.feed_forward1.up_proj", # cohere-asr-v2
         ),
 
         MODEL_TENSOR.A_ENC_FFN_GATE: (
             "audio_encoder.dots_encoder.speech_encoder.layers.{bid}.fc1_gate", # dots3note (split from fc1 in conversion code)
             "encoder.lfm.lfm.layers.{bid}.feed_forward.w1", # lfm3a
             "audio_tower.layers.{bid}.mlp.gate_proj", # voxtral realtime
+            "encoder.layers.{bid}.feed_forward1.gate_proj", # cohere-asr-v2
         ),
 
         MODEL_TENSOR.A_ENC_FFN_DOWN: (
@@ -3069,6 +3107,7 @@ class TensorNameMap:
             "perception.encoder.asr_encoder.layers.{bid}.ffn.net.3", # nemotron-transcribe
             "encoder.layers.{bid}.ff1.down_proj", # granite_speech
             "encoder.layers.{bid}.fc2", # mimo-audio-tokenizer
+            "encoder.layers.{bid}.feed_forward1.down_proj", # cohere-asr-v2
         ),
 
         MODEL_TENSOR.A_ENC_FFN_UP_1: (
@@ -3077,6 +3116,11 @@ class TensorNameMap:
             "conformer.layers.{bid}.feed_forward2.ffw_layer_1", # gemma4
             "sound_encoder.encoder.layers.{bid}.feed_forward2.linear1", # parakeet
             "encoder.layers.{bid}.ff2.up_proj", # granite_speech
+            "encoder.layers.{bid}.feed_forward2.up_proj", # cohere-asr-v2
+        ),
+
+        MODEL_TENSOR.A_ENC_FFN_GATE_1: (
+            "encoder.layers.{bid}.feed_forward2.gate_proj", # cohere-asr-v2
         ),
 
         MODEL_TENSOR.A_ENC_FFN_DOWN_1: (
@@ -3085,6 +3129,7 @@ class TensorNameMap:
             "conformer.layers.{bid}.feed_forward2.ffw_layer_2", # gemma4
             "sound_encoder.encoder.layers.{bid}.feed_forward2.linear2", # parakeet
             "encoder.layers.{bid}.ff2.down_proj", # granite_speech
+            "encoder.layers.{bid}.feed_forward2.down_proj", # cohere-asr-v2
         ),
 
         MODEL_TENSOR.A_ENC_FFN_NORM_1: (
@@ -3093,6 +3138,7 @@ class TensorNameMap:
             "conformer.layers.{bid}.feed_forward2.pre_layer_norm", # gemma4
             "sound_encoder.encoder.layers.{bid}.norm_feed_forward2", # parakeet
             "encoder.layers.{bid}.ff2.pre_norm", # granite_speech
+            "encoder.layers.{bid}.norm_feed_forward2", # cohere-asr-v2
         ),
 
         MODEL_TENSOR.A_ENC_DOWNSAMPLE_CONV: (
@@ -3139,6 +3185,7 @@ class TensorNameMap:
             "model.audio_tower.subsample_conv_projection.input_proj_linear", # gemma3n (note: it should be A_ENC_INP_PROJ, this is a mistake; it should be corrected in C++ code when it's supported)
             "conformer.output_proj", # gemma4
             "sound_encoder.encoder.subsampling.linear", # parakeet
+            "encoder.pre_encode.out", # cohere-asr-v2
         ),
 
         # note: some tensors below has "audio." pseudo-prefix, to prevent conflicts with vision tensors
@@ -3160,6 +3207,7 @@ class TensorNameMap:
             "model.audio_tower.output_proj", # gemma4
             "speaker_encoder.fc", # qwen3tts speaker encoder: final speaker embedding projection
             "perception.proj", # nemotron-transcribe
+            "transf_decoder._decoder.encoder_bridge", # cohere-asr-v2
         ),
 
         MODEL_TENSOR.A_MM_NORM_PRE: (
@@ -3214,6 +3262,7 @@ class TensorNameMap:
             "conformer.layers.{bid}.lconv1d.depthwise_conv1d", # gemma3n
             "sound_encoder.encoder.layers.{bid}.conv.depthwise_conv", # parakeet
             "encoder.layers.{bid}.conv.depth_conv.conv", # granite_speech
+            "encoder.layers.{bid}.conv.depthwise_conv", # cohere-asr-v2
         ),
 
         MODEL_TENSOR.A_ENC_CONV_NORM: (
@@ -3238,6 +3287,7 @@ class TensorNameMap:
             "sound_encoder.encoder.layers.{bid}.conv.pointwise_conv1", # parakeet
             "encoder.layers.{bid}.conv.up_conv", # granite_speech
             "speaker_encoder.blocks.{bid}.tdnn1.conv", # qwen3tts speaker encoder
+            "encoder.layers.{bid}.conv.pointwise_conv1", # cohere-asr-v2
         ),
 
         MODEL_TENSOR.A_ENC_CONV_PW2: (
@@ -3247,6 +3297,7 @@ class TensorNameMap:
             "sound_encoder.encoder.layers.{bid}.conv.pointwise_conv2", # parakeet
             "encoder.layers.{bid}.conv.down_conv", # granite_speech
             "speaker_encoder.blocks.{bid}.tdnn2.conv", # qwen3tts speaker encoder
+            "encoder.layers.{bid}.conv.pointwise_conv2", # cohere-asr-v2
         ),
 
         MODEL_TENSOR.A_ENC_SE_CONV1: (
@@ -3270,6 +3321,7 @@ class TensorNameMap:
             "conformer.layers.{bid}.lconv1d.conv_norm", # gemma3n
             "sound_encoder.encoder.layers.{bid}.norm_conv", # parakeet
             "encoder.layers.{bid}.conv.norm", # granite_speech
+            "encoder.layers.{bid}.norm_conv", # cohere-asr-v2
         ),
 
         MODEL_TENSOR.A_PER_DIM_K_SCALE: (

@@ -20,6 +20,8 @@
 			"@ggml-org/llama-voice/svelte": ["../../lib/voice/src/svelte/index.ts"],
 			"@ggml-org/llama-huggingface": ["../../lib/huggingface/src/index.ts"],
 			"@ggml-org/llama-huggingface/svelte": ["../../lib/huggingface/src/svelte/index.ts"],
+			"@ggml-org/llama-mcp": ["../../lib/mcp/src/index.ts"],
+			"@modelcontextprotocol/client": ["./node_modules/@modelcontextprotocol/client"],
 			"$llama-ui-stories/*": ["../../lib/ui/tests/stories/*"],
 			"@internationalized/date": ["./node_modules/@internationalized/date"],
 			"@internationalized/date/*": ["./node_modules/@internationalized/date/*"],
@@ -71,6 +73,7 @@
 		"../../lib/ui/tests/stories/svx.d.ts",
 		"../../lib/huggingface/src/**/*.ts",
 		"../../lib/huggingface/src/**/*.svelte",
+		"../../lib/mcp/src/**/*.ts",
 		".storybook/**/*.svelte"
 	],
 	"exclude": ["src/lib/services/sandbox-worker.js", "src/lib/vendors/**", "src/service-worker"]

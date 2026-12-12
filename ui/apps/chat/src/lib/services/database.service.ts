@@ -95,6 +95,31 @@ export class DatabaseService {
 	}
 
 	/**
+	 * Sets the archived state of each conversation in `ids` inside a single
+	 * transaction, filing them away or bringing them back. A chat's pin and
+	 * group are kept as they are, so restoring one puts it back where it was.
+	 *
+	 * @param ids - Conversation IDs to set
+	 * @param archived - True to file them away, false to bring them back
+	 */
+	static async bulkSetConversationsArchived(ids: string[], archived: boolean): Promise<void> {
+		const cleanIds = ids.filter((id): id is string => typeof id === 'string' && id.length > 0);
+
+		if (cleanIds.length === 0) return;
+
+		await db.transaction('rw', db[IDXDB_TABLES.conversations], async () => {
+			const convs = await db[IDXDB_TABLES.conversations].bulkGet(cleanIds);
+			const updates = convs
+				.filter((conv): conv is DatabaseConversation => !!conv)
+				.map((conv) => ({ ...conv, archived }));
+
+			if (updates.length === 0) return;
+
+			await db[IDXDB_TABLES.conversations].bulkPut(updates);
+		});
+	}
+
+	/**
 	 * Toggles the pinned status of each conversation in `ids` inside a single
 	 * transaction. Treats `pinned === undefined` as `false`, matching the
 	 * semantics of {@link toggleConversationPin} where `!undefined` evaluates
@@ -120,8 +145,12 @@ export class DatabaseService {
 				if (!conv) continue;
 
 				const newPinned = !conv.pinned;
+				const updated: DatabaseConversation = { ...conv, pinned: newPinned };
 
-				updates.push({ ...conv, pinned: newPinned });
+				// a pinned chat shows under Pinned, which files no archived chat away
+				if (newPinned) delete updated.archived;
+
+				updates.push(updated);
 				result.set(cleanIds[i], newPinned);
 			}
 
@@ -639,7 +668,8 @@ export class DatabaseService {
 
 	/**
 	 * Puts conversations into a group, or out of any group when `groupId` is null.
-	 * A conversation that joins a group is unpinned.
+	 * A conversation that joins a group is unpinned and no longer archived, since a
+	 * group section shows neither.
 	 *
 	 * @param ids - Conversation IDs
 	 * @param groupId - Target group, null to take them out of their group
@@ -653,6 +683,8 @@ export class DatabaseService {
 					conversation.groupId = groupId;
 
 					if (conversation.pinned) conversation.pinned = false;
+
+					if (conversation.archived) conversation.archived = false;
 				} else {
 					delete conversation.groupId;
 				}
