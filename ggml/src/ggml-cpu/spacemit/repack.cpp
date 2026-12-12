@@ -9,6 +9,7 @@
 #include "ime_kernels.h"
 
 #include <algorithm>
+#include <array>
 #include <cassert>
 #include <cmath>
 #include <cstring>
@@ -68,6 +69,7 @@ static_assert(sizeof(block<8, 16>) == 16 * sizeof(ggml_half) + QK4_0 * 16, "wron
 static_assert(sizeof(block<4, 32>) == 32 * sizeof(ggml_half) + QK4_0 * 16, "wrong block<4,32> size/padding");
 static_assert(sizeof(block_with_zp<4, 32>) == 32 * sizeof(ggml_half) + QK4_0 * 16 + 32 * sizeof(uint8_t),
               "wrong block_with_zp<4,32> size/padding");
+static_assert(sizeof(block<8, 32>) == 32 * sizeof(block_q8_0), "wrong block<8,32> size/padding");
 
 using block_q4_0x16 = block<4, 16>;
 using block_q4_1x16 = block_with_zp<4, 16>;
@@ -1447,6 +1449,130 @@ static int repack_q8_0_to_q8_0_32_bl(ggml_tensor *              t,
     GGML_UNUSED(data_size);
 }
 
+static inline void quantize_f8_e4m3_block_to_q8_0(const uint8_t * GGML_RESTRICT src,
+                                                  const float * GGML_RESTRICT   lut,
+                                                  ggml_half * GGML_RESTRICT     dst_d,
+                                                  int8_t * GGML_RESTRICT        dst_qs,
+                                                  size_t                        vl_full) {
+    const vfloat32m1_t vzero = __riscv_vfmv_v_f_f32m1(0.0f, 1);
+
+    if (vl_full == QK8_0) {
+        const vuint8m1_t   vbits = __riscv_vle8_v_u8m1(src, QK8_0);
+        const vuint32m4_t  vidx  = __riscv_vsll_vx_u32m4(__riscv_vzext_vf4_u32m4(vbits, QK8_0), 2, QK8_0);
+        const vfloat32m4_t vf    = __riscv_vluxei32_v_f32m4(lut, vidx, QK8_0);
+        const vfloat32m4_t vabs  = __riscv_vfabs_v_f32m4(vf, QK8_0);
+        const float        amax  = __riscv_vfmv_f_s_f32m1_f32(__riscv_vfredmax_vs_f32m4_f32m1(vabs, vzero, QK8_0));
+
+        const ggml_half d_fp16 = GGML_FP32_TO_FP16(amax / 127.0f);
+        const float     d_eff  = GGML_FP16_TO_FP32(d_fp16);
+        const float     id     = (d_eff != 0.0f) ? (1.0f / d_eff) : 0.0f;
+
+        *dst_d = d_fp16;
+
+        vfloat32m4_t vq_f       = __riscv_vfmul_vf_f32m4(vf, id, QK8_0);
+        vq_f                    = __riscv_vfmin_vf_f32m4(__riscv_vfmax_vf_f32m4(vq_f, -127.0f, QK8_0), 127.0f, QK8_0);
+        const vint16m2_t vq_i16 = __riscv_vfncvt_x_f_w_i16m2(vq_f, QK8_0);
+        const vint8m1_t  vq_i8  = __riscv_vncvt_x_x_w_i8m1(vq_i16, QK8_0);
+        __riscv_vse8_v_i8m1(dst_qs, vq_i8, QK8_0);
+        return;
+    }
+
+    float tmp[QK8_0];
+    float amax = 0.0f;
+    for (size_t off = 0; off < QK8_0;) {
+        const size_t       vl    = __riscv_vsetvl_e32m4(QK8_0 - off);
+        const vuint8m1_t   vbits = __riscv_vle8_v_u8m1(src + off, vl);
+        const vuint32m4_t  vidx  = __riscv_vsll_vx_u32m4(__riscv_vzext_vf4_u32m4(vbits, vl), 2, vl);
+        const vfloat32m4_t vf    = __riscv_vluxei32_v_f32m4(lut, vidx, vl);
+        __riscv_vse32_v_f32m4(tmp + off, vf, vl);
+        const vfloat32m4_t vabs = __riscv_vfabs_v_f32m4(vf, vl);
+        const float        m    = __riscv_vfmv_f_s_f32m1_f32(__riscv_vfredmax_vs_f32m4_f32m1(vabs, vzero, vl));
+        amax                    = std::max(amax, m);
+        off += vl;
+    }
+
+    const ggml_half d_fp16 = GGML_FP32_TO_FP16(amax / 127.0f);
+    const float     d_eff  = GGML_FP16_TO_FP32(d_fp16);
+    const float     id     = (d_eff != 0.0f) ? (1.0f / d_eff) : 0.0f;
+
+    *dst_d = d_fp16;
+
+    for (size_t off = 0; off < QK8_0;) {
+        const size_t     vl     = __riscv_vsetvl_e32m4(QK8_0 - off);
+        vfloat32m4_t     vq_f   = __riscv_vfmul_vf_f32m4(__riscv_vle32_v_f32m4(tmp + off, vl), id, vl);
+        vq_f                    = __riscv_vfmin_vf_f32m4(__riscv_vfmax_vf_f32m4(vq_f, -127.0f, vl), 127.0f, vl);
+        const vint16m2_t vq_i16 = __riscv_vfncvt_x_f_w_i16m2(vq_f, vl);
+        const vint8m1_t  vq_i8  = __riscv_vncvt_x_x_w_i8m1(vq_i16, vl);
+        __riscv_vse8_v_i8m1(dst_qs + off, vq_i8, vl);
+        off += vl;
+    }
+}
+
+static int repack_f8_e4m3_to_q8_0_32_bl(ggml_tensor *              t,
+                                        int                        interleave_block,
+                                        const void * GGML_RESTRICT data,
+                                        size_t                     data_size) {
+    GGML_ASSERT(t->type == GGML_TYPE_F8_E4M3);
+    GGML_ASSERT(interleave_block == 32);
+
+    constexpr int nrows_interleaved = 32;
+
+    if (t->data == nullptr || data == nullptr || t->ne[0] <= 0 || t->ne[0] % QK8_0 != 0) {
+        return -1;
+    }
+    if (ggml_n_dims(t) > 2 && t->ne[1] % nrows_interleaved != 0) {
+        return -1;
+    }
+
+    const int64_t nrow    = ggml_nrows(t);
+    const int64_t k       = t->ne[0];
+    const int64_t nblocks = k / QK8_0;
+
+    if (nrow <= 0 || static_cast<size_t>(nrow) > data_size / (static_cast<size_t>(k) * sizeof(ggml_fp8_e4m3_t))) {
+        return -1;
+    }
+
+    static const std::array<float, 256> lut = []() {
+        std::array<float, 256> table;
+        for (int i = 0; i < 256; ++i) {
+            const float v = ggml_f8_e4m3_to_fp32(static_cast<uint8_t>(i));
+            table[i]      = std::isfinite(v) ? v : 0.0f;
+        }
+        return table;
+    }();
+
+    block_q8_0x32 * dst     = (block_q8_0x32 *) t->data;
+    const uint8_t * src     = (const uint8_t *) data;
+    const size_t    vl_full = __riscv_vsetvl_e32m4(QK8_0);
+
+    for (int64_t b = 0; b < nrow; b += nrows_interleaved) {
+        const int64_t   nrow_real = std::min<int64_t>(nrow - b, nrows_interleaved);
+        block_q8_0x32 * tile_dst  = dst;
+        dst += nblocks;
+
+        for (int64_t i = 0; i < nrow_real; ++i) {
+            const uint8_t * srow = src + (b + i) * k;
+            for (int64_t x = 0; x < nblocks; ++x) {
+                block_q8_0x32 * dst_blk = tile_dst + x;
+                quantize_f8_e4m3_block_to_q8_0(srow + x * QK8_0, lut.data(), &dst_blk->d[i],
+                                               (int8_t *) (dst_blk->qs + i * QK8_0), vl_full);
+            }
+        }
+
+        if (nrow_real < nrows_interleaved) {
+            for (int64_t x = 0; x < nblocks; ++x) {
+                block_q8_0x32 * dst_blk = tile_dst + x;
+                for (int64_t i = nrow_real; i < nrows_interleaved; ++i) {
+                    dst_blk->d[i] = 0;
+                    memset(dst_blk->qs + i * QK8_0, 0, QK8_0);
+                }
+            }
+        }
+    }
+
+    return 0;
+}
+
 static void convert_mxfp4_to_5bit(const block_mxfp4 & src, spacemit_kernels::nrow_block_mxfp4<1> & dst) {
     dst.e[0] = src.e;
 
@@ -1846,6 +1972,10 @@ template <> int repack<block_q8_0, 32, 32>(ggml_tensor * t, const void * data, s
 #else
     return repack_q8_0_to_q8_0_32_bl(t, 32, data, data_size);
 #endif
+}
+
+template <> int repack<ggml_fp8_e4m3_t, 32, 32>(ggml_tensor * t, const void * data, size_t data_size) {
+    return repack_f8_e4m3_to_q8_0_32_bl(t, 32, data, data_size);
 }
 
 template <> int repack<block_mxfp4, 32, 32>(ggml_tensor * t, const void * data, size_t data_size) {
