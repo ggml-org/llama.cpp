@@ -1972,6 +1972,12 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     for (int il = 0; il < n_layer_all; ++il) {
         pimpl->dev_layer[il] = get_layer_buft_list(il);
     }
+    for (int il = 0; il < n_layer_all; ++il) {
+        const int src = layer_dev_src(il);
+        if (src != il) {
+            pimpl->dev_layer[il] = pimpl->dev_layer.at(src);
+        }
+    }
 
     // assign the output layer
     pimpl->dev_output = get_layer_buft_list(n_layer_all);
