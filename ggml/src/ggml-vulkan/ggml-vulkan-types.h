@@ -546,7 +546,9 @@ static constexpr uint32_t num_argsort_pipelines = 11;
 
 static constexpr uint32_t num_topk_moe_pipelines = 10;
 
-static constexpr uint32_t num_topk_pipelines = 11;
+// TOP_K tournament pipeline i takes blocks of 1 << i values; above the workgroup size (at most 1024) each invocation
+// holds several values
+static constexpr uint32_t num_topk_pipelines = 13;
 
 // FWHT block widths with a dedicated pipeline. The subgroup shader keeps n/subgroup_size
 // values per invocation, so widths above fwht_max_subgroup_n, or a subgroup narrow enough to

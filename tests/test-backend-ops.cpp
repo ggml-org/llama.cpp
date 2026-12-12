@@ -17552,6 +17552,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
             test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {cols, nrows, 1, 1}, 2048, true));
         }
     }
+    // qwen4exp pooled indexer: k = min(n_pool, 512) of n_pool = n_kv/4 pooled keys, one row per token
+    test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {   192,   1, 1, 1},  192)); // short context: every pool
+    test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {  1088,   1, 1, 1},  512)); // 4k context
+    test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {  8256,   1, 1, 1},  512)); // 32k decode
+    test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, { 32832,   1, 1, 1},  512)); // 128k decode
+    test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {131136,   1, 1, 1},  512)); // 512k decode
+    test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, { 32832,   8, 1, 1},  512)); // 128k, 8-token batch
+    test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {  8384, 512, 1, 1},  512)); // 32k prefill
+    // large k with a row of just over 4096 values
+    test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {  4160,   1, 1, 1}, 1000));
     for (int n_tps : {1, 16, 64}) {
         test_cases.emplace_back(new test_topk_qsa(516, 33024, n_tps, 1, 2051, true));
         test_cases.emplace_back(new test_topk_qsa(2064, 132096, n_tps, 1, 2051, true));
