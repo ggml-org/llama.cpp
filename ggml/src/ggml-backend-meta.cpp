@@ -1859,7 +1859,8 @@ static void ggml_backend_meta_buffer_set_tensor(ggml_backend_buffer_t buffer, gg
 
 static void ggml_backend_meta_buffer_get_tensor(ggml_backend_buffer_t buffer, const ggml_tensor * tensor, void * data, size_t offset, size_t size) {
     const size_t n_bufs = ggml_backend_meta_buffer_n_bufs(buffer);
-    const ggml_backend_meta_split_state split_state = ggml_backend_meta_get_split_state(tensor, /*assume_sync =*/ false);
+    // The graph has reduced its final partial sum before the caller reads it.
+    const ggml_backend_meta_split_state split_state = ggml_backend_meta_get_split_state(tensor, /*assume_sync =*/ true);
     GGML_ASSERT(ggml_is_contiguous(tensor) || split_state.axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED);
 
     if (split_state.n_segments != 1 || split_state.nr[0] != 1) {
@@ -2215,7 +2216,7 @@ static void ggml_backend_meta_get_tensor_async(ggml_backend_t backend, const ggm
     GGML_ASSERT(offset == 0);
     GGML_ASSERT(ggml_is_contiguous(tensor));
 
-    const ggml_backend_meta_split_state split_state = ggml_backend_meta_get_split_state(tensor, /*assume_sync =*/ false);
+    const ggml_backend_meta_split_state split_state = ggml_backend_meta_get_split_state(tensor, /*assume_sync =*/ true);
     GGML_ASSERT(split_state.n_segments == 1);
     GGML_ASSERT(split_state.nr[0]      == 1);
 
@@ -2341,7 +2342,6 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
                 int idr = i; // i_delayed return, last safe return value
 
                 ggml_tensor * node = cgraph->nodes[id];
-                int32_t n_used = ggml_node_get_use_count(cgraph, id);
 
                 // Skip MIRRORED nodes that don't consume node
                 auto skip_unrelated = [&]() {
@@ -2379,12 +2379,11 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
                             return false;
                         }
                         ggml_tensor * next = cgraph->nodes[id+1];
-                        if (next->op == GGML_OP_MUL && next->src[0] == node &&
+                        if (next->op == GGML_OP_MUL && next->src[0] == node && ggml_node_has_n_uses(cgraph, idr, 1) &&
                                 ggml_backend_meta_get_split_state(next->src[1], false).axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED) {
                             node = next;
                             id++;
                             idr = id;
-                            n_used = ggml_node_get_use_count(cgraph, id);
                         } else {
                             return true;
                         }
@@ -2397,22 +2396,24 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
                 }
                 {
                     ggml_tensor * next = cgraph->nodes[id+1];
-                    if (next->op == GGML_OP_ADD_ID && next->src[0] == node &&
+                    if (next->op == GGML_OP_ADD_ID && next->src[0] == node && ggml_node_has_n_uses(cgraph, idr, 1) &&
                             ggml_backend_meta_get_split_state(next->src[1], false).axis == GGML_BACKEND_SPLIT_AXIS_PARTIAL &&
                             ggml_backend_meta_get_split_state(next->src[2], false).axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED) {
                         node = next;
                         id++;
                         idr = id;
-                        n_used = ggml_node_get_use_count(cgraph, id);
                     }
                 }
                 if (!absorb_muls()) {
                     return idr;
                 }
 
-                if (n_used != node->ne[1] || id + 2*n_used-1 >= cgraph->n_nodes) {
+                // One view per expert followed by n_used - 1 additions.
+                const int64_t n_used = node->ne[1];
+                if (n_used < 2 || n_used > (cgraph->n_nodes - id)/2 || !ggml_node_has_n_uses(cgraph, idr, (int32_t) n_used)) {
                     return idr;
                 }
+                const int first_view = id + 1;
                 for (int32_t k = 0; k < n_used; k++) {
                     ggml_tensor * next = cgraph->nodes[id+1];
                     if (next->op != GGML_OP_VIEW || next->view_src != node || next->view_offs != k*node->nb[1] ||
@@ -2422,24 +2423,17 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
                     }
                     id++;
                 }
-                {
+                ggml_tensor * sum = cgraph->nodes[first_view];
+                for (int32_t k = 1; k < n_used; k++) {
                     ggml_tensor * next = cgraph->nodes[id+1];
-                    if (next->op != GGML_OP_ADD || next->src[0] != cgraph->nodes[id - (n_used-1)] ||
-                            next->src[1] != cgraph->nodes[id - (n_used-2)] || ggml_node_get_use_count(cgraph, id+1) != 1) {
+                    if (next->op != GGML_OP_ADD || next->src[0] != sum || next->src[1] != cgraph->nodes[first_view + k] ||
+                            !ggml_node_has_n_uses(cgraph, id+1, 1)) {
                         return idr;
                     }
+                    sum = next;
                     id++;
                 }
-                for (int32_t k = 0; k < n_used - 2; k++) {
-                    ggml_tensor * next = cgraph->nodes[id+1];
-                    if (next->op != GGML_OP_ADD || next->src[0] != cgraph->nodes[id] ||
-                            next->src[1] != cgraph->nodes[id - (n_used-2)] || ggml_node_get_use_count(cgraph, id+1) != 1) {
-                        return idr;
-                    }
-                    id++;
-                }
-                idr = id;
-                return idr;
+                return id;
             };
 
             // AllReduce(a) + AllReduce(b) == AllReduce(a + b) for independent partial branches.
@@ -2447,7 +2441,7 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
                 const int i_delayed = get_i_delayed_branch(i);
                 ggml_tensor * node = cgraph->nodes[i_delayed];
 
-                if (ggml_node_get_use_count(cgraph, i_delayed) != 1) {
+                if (!ggml_node_has_n_uses(cgraph, i_delayed, 1)) {
                     return i_delayed;
                 }
 
@@ -2472,7 +2466,7 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
                     const int i_other = id;
                     const int i_other_delayed = get_i_delayed_branch(i_other);
                     ggml_tensor * other = cgraph->nodes[i_other_delayed];
-                    if (ggml_node_get_use_count(cgraph, i_other_delayed) != 1 || i_other_delayed + 1 >= cgraph->n_nodes) {
+                    if (!ggml_node_has_n_uses(cgraph, i_other_delayed, 1) || i_other_delayed + 1 >= cgraph->n_nodes) {
                         return i_delayed;
                     }
 
@@ -2514,7 +2508,7 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
                     continue;
                 }
 
-                const int i_delayed = get_i_delayed(i);
+                const int i_delayed = allreduce ? get_i_delayed(i) : i;
 
                 // If we can delay the AllReduce we need to consider the interaction with zero-sized tensor slices.
                 // A backend with such a slice would normally have valid data after participating in the AllReduce with a node that has

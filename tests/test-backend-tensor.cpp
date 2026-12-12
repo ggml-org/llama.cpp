@@ -4,7 +4,6 @@
 #include "ggml.h"
 
 #include "../ggml/src/ggml-backend-impl.h"
-#include "../ggml/src/ggml-impl.h"
 
 #include <cstdint>
 #include <cstdio>
@@ -882,7 +881,10 @@ static bool test_meta_empty_shard_padding(ggml_backend_dev_t cpu) {
     return true;
 }
 
-static ggml_backend_meta_split_state dot_split(const ggml_tensor *, void *) {
+static ggml_backend_meta_split_state dot_split(const ggml_tensor * t, void *) {
+    if (ggml_is_scalar(t)) {
+        return { GGML_BACKEND_SPLIT_AXIS_MIRRORED, { 0 }, { 1 }, 1 };
+    }
     return { GGML_BACKEND_SPLIT_AXIS_0, { 2, 2 }, { 1 }, 1 };
 }
 
@@ -890,9 +892,10 @@ static bool test_meta_terminal_reduce(ggml_backend_dev_t cpu) {
     ggml_backend_dev_t devices[] = { cpu, cpu };
     ggml_backend_ptr backend(ggml_backend_dev_init(ggml_backend_meta_device(devices, 2, dot_split, nullptr), nullptr));
     auto * buft = ggml_backend_get_default_buffer_type(backend.get());
-    ggml_context_ptr weights(ggml_init({ 2*ggml_tensor_overhead(), nullptr, true }));
+    ggml_context_ptr weights(ggml_init({ 3*ggml_tensor_overhead(), nullptr, true }));
     auto * a = ggml_new_tensor_2d(weights.get(), GGML_TYPE_F32, 4, 1);
     auto * b = ggml_new_tensor_2d(weights.get(), GGML_TYPE_F32, 4, 1);
+    auto * scale = ggml_new_tensor_1d(weights.get(), GGML_TYPE_F32, 1);
     ggml_backend_buffer_ptr buffer(ggml_backend_alloc_ctx_tensors_from_buft(weights.get(), buft));
     if (!buffer) {
         return false;
@@ -900,29 +903,48 @@ static bool test_meta_terminal_reduce(ggml_backend_dev_t cpu) {
     ggml_backend_buffer_set_usage(buffer.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
     const float va[] = { 1, 2, 3, 4 };
     const float vb[] = { 1, 1, 1, 1 };
+    const float factor = 2.0f;
     ggml_backend_tensor_set(a, va, 0, sizeof(va));
     ggml_backend_tensor_set(b, vb, 0, sizeof(vb));
+    ggml_backend_tensor_set(scale, &factor, 0, sizeof(factor));
     ggml_context_ptr ctx(ggml_init({ 2*ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true }));
     auto * dot = ggml_mul_mat(ctx.get(), a, b);
-    auto * out = ggml_scale(ctx.get(), dot, 2.0f);
+    auto * out = ggml_mul(ctx.get(), dot, scale);
+    ggml_set_output(dot);
     auto * graph = ggml_new_graph(ctx.get());
     ggml_build_forward_expand(graph, out);
-    std::unique_ptr<ggml_gallocr, decltype(&ggml_gallocr_free)> alloc(ggml_gallocr_new(buft), ggml_gallocr_free);
-    if (graph->n_nodes != 2 || !ggml_gallocr_alloc_graph(alloc.get(), graph)) {
-        return false;
-    }
-    for (int i = 0; i < 2; ++i) {
-        ggml_cgraph part = *graph;
-        part.uid = 0;
-        part.n_nodes = 1;
-        part.nodes += i;
-        if (ggml_backend_graph_compute(backend.get(), &part) != GGML_STATUS_SUCCESS) {
-            return false;
+
+    // End the first graph at the partial sum and read it before the next graph uses it.
+    ggml_backend_ptr host(ggml_backend_dev_init(cpu, nullptr));
+    ggml_backend_t backends[] = { backend.get(), host.get() };
+    ggml_backend_sched_ptr sched(ggml_backend_sched_new(backends, nullptr, 2, 8, false, false));
+    float sum = 0;
+    ggml_backend_sched_set_eval_callback(sched.get(), [](ggml_tensor * t, bool ask, void * data) {
+        if (ask) {
+            return t->op == GGML_OP_MUL_MAT;
         }
+        ggml_backend_tensor_get(t, data, 0, sizeof(float));
+        return true;
+    }, &sum);
+    if (ggml_backend_sched_graph_compute(sched.get(), graph) != GGML_STATUS_SUCCESS || !ggml_backend_buffer_is_meta(dot->buffer)) {
+        return false;
     }
     float value = 0;
     ggml_backend_tensor_get(out, &value, 0, sizeof(value));
-    return value == 20.0f;
+    if (sum != 10.0f || value != 20.0f) {
+        return false;
+    }
+
+    // Without the callback the dot product is still a graph output.
+    ggml_backend_sched_set_eval_callback(sched.get(), nullptr, nullptr);
+    if (ggml_backend_sched_graph_compute(sched.get(), graph) != GGML_STATUS_SUCCESS) {
+        return false;
+    }
+    float sum_async = 0;
+    ggml_backend_tensor_get_async(backend.get(), dot, &sum_async, 0, sizeof(sum_async));
+    ggml_backend_synchronize(backend.get());
+    ggml_backend_tensor_get(out, &value, 0, sizeof(value));
+    return sum_async == sum && value == 20.0f;
 }
 
 int main() {
