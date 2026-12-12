@@ -11183,13 +11183,14 @@ struct test_flash_attn_ext_kv_rows : public test_case {
     const int64_t nb;       // queries per slice
     const int64_t n_slices;
     const ggml_type type_KV;
+    const ggml_type type_V;
     const bool empty_slice;
     const bool v_is_view_of_k;
 
     std::vector<int32_t> rows;
 
     std::string vars() override {
-        return VARS_TO_STR10(hs, nh, gqa, n_cells, kv, nb, n_slices, type_KV, empty_slice, v_is_view_of_k);
+        return VARS_TO_STR11(hs, nh, gqa, n_cells, kv, nb, n_slices, type_KV, type_V, empty_slice, v_is_view_of_k);
     }
 
     double max_nmse_err() override {
@@ -11197,8 +11198,10 @@ struct test_flash_attn_ext_kv_rows : public test_case {
     }
 
     test_flash_attn_ext_kv_rows(int64_t hs = 256, int64_t nh = 2, int64_t gqa = 8, int64_t n_cells = 2048, int64_t kv = 512,
-                                int64_t nb = 8, int64_t n_slices = 4, ggml_type type_KV = GGML_TYPE_F16, bool empty_slice = false, bool v_is_view_of_k = false)
-        : hs(hs), nh(nh), gqa(gqa), n_cells(n_cells), kv(kv), nb(nb), n_slices(n_slices), type_KV(type_KV), empty_slice(empty_slice), v_is_view_of_k(v_is_view_of_k) {}
+                                int64_t nb = 8, int64_t n_slices = 4, ggml_type type_KV = GGML_TYPE_F16,
+                                bool empty_slice = false, bool v_is_view_of_k = false, ggml_type type_V = GGML_TYPE_COUNT)
+        : hs(hs), nh(nh), gqa(gqa), n_cells(n_cells), kv(kv), nb(nb), n_slices(n_slices), type_KV(type_KV),
+          type_V(type_V == GGML_TYPE_COUNT ? type_KV : type_V), empty_slice(empty_slice), v_is_view_of_k(v_is_view_of_k) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, hs, nb, nh*gqa, n_slices);
@@ -11208,7 +11211,7 @@ struct test_flash_attn_ext_kv_rows : public test_case {
         ggml_tensor * k0 = ggml_new_tensor_3d(ctx, type_KV, hs, nh, n_cells);
         ggml_set_name(k0, "k0");
 
-        ggml_tensor * v0 = v_is_view_of_k ? k0 : ggml_new_tensor_3d(ctx, type_KV, hs, nh, n_cells);
+        ggml_tensor * v0 = v_is_view_of_k ? k0 : ggml_new_tensor_3d(ctx, type_V, hs, nh, n_cells);
         if (!v_is_view_of_k) {
             ggml_set_name(v0, "v0");
         }
@@ -16064,6 +16067,54 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
+    // decode-shaped quantized K/V cases that route to the fused MMA dequant path (DKQ=DV in {128, 256, 512},
+    // gqa > 1 -> ncols2 in {2, 4, 8}, small nb); kv must be a multiple of FATTN_KQ_STRIDE for the GQA opt.
+    // intentionally unguarded: f8_e4m3 dequant has an exact software fallback on every CUDA arch, and backends
+    // without quantized-KV support skip these cases via supports_op.
+    {
+        using kv_pair = std::pair<ggml_type, ggml_type>;
+        constexpr kv_pair qpairs[] = {
+            {GGML_TYPE_Q8_0,     GGML_TYPE_Q8_0},  {GGML_TYPE_Q8_0,     GGML_TYPE_Q4_0},  {GGML_TYPE_Q4_0,     GGML_TYPE_Q4_0},
+            {GGML_TYPE_F8_E4M3,  GGML_TYPE_F8_E4M3}, {GGML_TYPE_Q8_0,   GGML_TYPE_F8_E4M3}, {GGML_TYPE_F8_E4M3, GGML_TYPE_Q4_0},
+        };
+        for (auto [tk, tv] : qpairs) {
+            for (int64_t gqa : {2, 4, 6, 8, 16}) {
+                for (int64_t nb : {1, 2, 8}) {
+                    // q8_0-q8_0 @ gqa-16/nb-1: covered upstream (q8_0 KV decode block)
+                    if (tk == tv && tk == GGML_TYPE_Q8_0 && gqa == 16 && nb == 1) continue;
+                    test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {gqa, 1}, 512, nb, true, false, 0, 0, GGML_PREC_F32, tk, tv));
+                }
+            }
+        }
+        // the remaining compiled fused combinations, spot-checked instead of swept:
+        for (auto [tk, tv] : { kv_pair{GGML_TYPE_Q4_0, GGML_TYPE_Q8_0}, kv_pair{GGML_TYPE_Q4_0, GGML_TYPE_F8_E4M3}, kv_pair{GGML_TYPE_F8_E4M3, GGML_TYPE_Q8_0} }) {
+            test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {6, 1}, 512, 1, true, false, 0, 0, GGML_PREC_F32, tk, tv));
+        }
+        // the other fused head sizes, all three cache types:
+        for (int64_t hs : {128, 512}) {
+            for (ggml_type t : {GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, GGML_TYPE_F8_E4M3}) {
+                for (int64_t nb : {1, 8}) {
+                    test_cases.emplace_back(new test_flash_attn_ext(hs, hs, 2, {6, 1}, 512, nb, true, false, 0, 0, GGML_PREC_F32, t, t));
+                }
+            }
+        }
+        // longer-span highlights on deployed mixed pairs:
+        for (auto [tk, tv] : { qpairs[0], qpairs[4], qpairs[5] }) {
+            for (int64_t nb : {1, 8}) {
+                test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {6, 1}, 1024, nb, true, false, 0, 0, GGML_PREC_F32, tk, tv));
+            }
+        }
+
+        // boundaries where the fused route must stay silent, plus the uncompiled-pair fallback:
+        test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {1, 1},  512, 2, true, false, 0,    0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0)); // gqa 1
+        test_cases.emplace_back(new test_flash_attn_ext(192, 128, 2, {8, 1}, 512, 2, true, false, 0,    0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0)); // DKQ != DV
+        test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {6, 1}, 512, 1, true, false, 0, 30.0f, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0)); // softcap at ncols2 8 (fused)
+        test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {4, 1}, 512, 1, true, false, 0, 30.0f, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0)); // softcap at ncols2 4 (excluded)
+        for (int64_t nb : {1, 8}) {
+            test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {6, 1}, 512, nb, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q4_1)); // no compiled pair: f16 dequant fallback
+        }
+    }
+
     // KV-head counts that do not divide the device count
     for (int hs : { 128, 256, 512, }) {
         for (int nh : { 1, 2, 6, }) {
@@ -16256,6 +16307,22 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (ggml_type type_KV : {GGML_TYPE_F16, GGML_TYPE_Q8_0}) {
         for (int64_t nb : {2, 7, 8}) {
             test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 12, 32768, nb*2304, nb, 4, type_KV));
+        }
+    }
+
+    // quantized row-list decode cells: the op shape a unified KV cache produces, with the fused route active
+    // (list length must be a multiple of FATTN_KQ_STRIDE; the list is shuffled per slice with a -1 padding tail):
+    for (int64_t gqa : {2, 4, 6, 8, 16}) {
+        for (int64_t nb : {1, 2, 8}) {
+            test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, gqa, 4096, 512, nb, 4, GGML_TYPE_Q8_0));
+        }
+    }
+    for (int64_t hs : {128, 512}) {
+        test_cases.emplace_back(new test_flash_attn_ext_kv_rows(hs, 2, 6, 4096, 512, 1, 4, hs == 512 ? GGML_TYPE_Q4_0 : GGML_TYPE_F8_E4M3));
+    }
+    for (auto [tk, tv] : { std::pair{GGML_TYPE_Q8_0, GGML_TYPE_Q4_0}, std::pair{GGML_TYPE_Q8_0, GGML_TYPE_F8_E4M3}, std::pair{GGML_TYPE_F8_E4M3, GGML_TYPE_Q4_0} }) {
+        for (int64_t nb : {1, 8}) {
+            test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 6, 4096, 512, nb, 4, tk, false, false, tv)); // empty_slice, v_view, type_V
         }
     }
 
