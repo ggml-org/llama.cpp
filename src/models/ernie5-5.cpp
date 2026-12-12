@@ -110,11 +110,6 @@ void llama_model_ernie5_5::load_arch_hparams(llama_model_loader & ml) {
         }
         hparams.is_swa_impl[il] = ratio != 0;
     }
-
-    switch (hparams.n_layer()) {
-        case 43: type = LLM_TYPE_UNKNOWN; break;
-        default: type = LLM_TYPE_UNKNOWN;
-    }
 }
 
 void llama_model_ernie5_5::load_arch_tensors(llama_model_loader & ml) {
