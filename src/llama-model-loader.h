@@ -111,6 +111,10 @@ struct llama_model_loader {
         // lazy tensors are gathered on the host, so no offload setting applies to them
         static ggml_backend_buffer_type_t buft();
 
+        // the bytes of the tensors this reads a row at a time. They are laid out in a buffer like any other
+        // tensor, but nothing holds them in memory, so they are not something to ask a machine for room.
+        size_t n_bytes = 0;
+
     private:
         std::map<uint32_t, llama_mmap::ranges> ranges;
         std::set<std::string>                  tensors;
