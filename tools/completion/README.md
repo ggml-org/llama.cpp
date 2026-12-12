@@ -191,6 +191,9 @@ llama-completion.exe -m models\gemma-1.1-7b-it.Q4_K_M.gguf --ignore-eos -n -1
 | `-s, --seed SEED` | RNG seed (default: -1, use random seed for -1) |
 | `--sampler-seq, --sampling-seq SEQUENCE` | simplified sequence for samplers that will be used (default: edskypmxt) |
 | `--ignore-eos` | ignore end of stream token and continue generating (implies --logit-bias EOS-inf) |
+| `--blue-noise` | use blue noise for sampling instead of white noise, same as --rng-shaper blue-3 |
+| `--rng-shaper {none,blue-3,blue-5,blue-7}` | noise shaper for the sampling RNG (default: none)<br/>- none: white noise<br/>- blue-3: 16-bit blue noise, three-state random pairs, exactly stratified<br/>- blue-5: 16-bit blue noise, five-state error diffusion, 60/40 bias between even and odd samples<br/>- blue-7: 16-bit blue noise, seven-state error diffusion, 80/20 bias between even and odd samples |
+| `--rng-type {mt19937,lowbias32,mt19937-fe128,mt19937-numpy}` | RNG type for sampling (default: mt19937) |
 | `--temp, --temperature N` | temperature (default: 0.80)<br/>(env: LLAMA_ARG_TEMPERATURE) |
 | `--top-k N` | top-k sampling (default: 40, 0 = disabled)<br/>(env: LLAMA_ARG_TOP_K) |
 | `--top-p N` | top-p sampling (default: 0.95, 1.0 = disabled)<br/>(env: LLAMA_ARG_TOP_P) |

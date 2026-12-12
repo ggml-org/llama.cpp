@@ -6,6 +6,8 @@
 
 #include "ggml-cpp.h"
 
+#include "randutils/randutils.hpp"
+
 #include <array>
 #include <algorithm>
 #include <cassert>
@@ -215,7 +217,8 @@ static void llama_token_data_array_partial_sort_inplace(llama_token_data_array *
     cur_p->sorted = true;
 }
 
-static int llama_sample_dist(llama_token_data_array * cur_p, std::mt19937 & rng) {
+template<typename RNG>
+static int llama_sample_dist(llama_token_data_array * cur_p, RNG & rng) {
     // iterator for the probabilities
 #ifdef __GNUC__
     #pragma GCC diagnostic push
@@ -337,6 +340,538 @@ static void llama_sampler_top_k_impl(llama_token_data_array * cur_p, int32_t k) 
 
     cur_p->size = k;
 }
+
+// abstract RNG interface for the dist sampler
+struct llama_dist_rng {
+    virtual ~llama_dist_rng() = default;
+
+    // whether the RNG requires sorted input for proper properties
+    // this also indicates whether the RNG output itself must be consumed in a sequential order
+    virtual bool                            requires_sorted()  = 0;
+
+    virtual uint32_t                        next32()           = 0; // uniform 32 bits
+    virtual uint64_t                        next64()           = 0; // uniform 64 bits
+    virtual double                          nextf()            = 0; // uniform double in [0, 1)
+    virtual void                            reseed(uint32_t s) = 0;
+    virtual void                            reset()            = 0; // reset to post-seed state
+    virtual std::unique_ptr<llama_dist_rng> clone() const      = 0;
+};
+
+// node machines of the blue noise generator
+// a machine is a table: for a state and a routing bit it gives the next state, the output bit depends on the state alone
+// every transition moves between two classes of states, and the classes do not output 1 equally often,
+// so the output of a node is biased by the parity of its visits: 0.6 and 0.4 with five states, 0.8 and 0.2 with seven
+struct blue_noise_machine {
+    const uint8_t * init;       // start states in proportion to the stationary distribution
+    uint32_t        n_init;
+    uint8_t         out[7];     // output bit of each state
+    uint8_t         next[7][2]; // next state of each state, for routing bit 0 and 1
+};
+
+// 1D error diffusion dithering using binary weight perturbation
+// the states are the two error slots {err0, err1}: {0, 0}, {-1, 0}, {0, -1}, {-2, 0}, {-1, -1}
+// the output is err0 >= 0, routing bit 1 forwards the quantization error to t+1, routing bit 0 defers it to t+2
+// 5 states are reachable, stationary distribution 3:3:2:1:1
+static const uint8_t blue_noise_init_5[10] = { 0, 0, 0, 1, 1, 1, 2, 2, 3, 4 };
+static const blue_noise_machine blue_noise_machine_5 = {
+    blue_noise_init_5, 10,
+    { 1, 0, 1, 0, 0 },
+    { {2, 1}, {0, 0}, {4, 3}, {2, 1}, {1, 1} },
+};
+
+// 1D error diffusion dithering switching between a tight kernel that sends all error to t+1 (routing bit 1)
+// and a spread kernel that sends part of it to t+1 and the rest to t+2 (routing bit 0), in exact arithmetic
+// at 50% duty the weights of the spread kernel drop out and 7 states are reachable: Z, A, B, n, C, D, p
+// stationary distribution 15:8:8:4:2:2:1
+static const uint8_t blue_noise_init_7[40] = {
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    1, 1, 1, 1, 1, 1, 1, 1,
+    2, 2, 2, 2, 2, 2, 2, 2,
+    3, 3, 3, 3,
+    4, 4,
+    5, 5,
+    6,
+};
+static const blue_noise_machine blue_noise_machine_7 = {
+    blue_noise_init_7, 40,
+    { 1, 0, 0, 0, 1, 1, 1 },
+    { {2, 1}, {0, 0}, {3, 0}, {5, 4}, {0, 0}, {6, 0}, {2, 1} },
+};
+
+// generative blue noise for sequential sampling
+// pseudo-random number generator with ~6db/octave blue noise
+// this generator produces a uniform distribution
+// important: blue noise properties cannot be preserved when
+// the generator is used for multiple purposes simultaneously
+// nor when multiple next calls are used to construct a larger value
+// nor when integer outputs are used with the modulo operator
+// described in "Blue Noise Token Sampling" and "From Stateful to Stateless Blue Noise" by Jan Boon (Kaetemi),
+// https://polyverse.dev/articles/bluenoise-sampling.html
+// https://polyverse.dev/articles/bluenoise-generators.html
+// implementations derived from this code or from those articles must keep this reference and this notice
+//
+// a binary tree of 1-bit 50% duty cycle blue noise generators, one per population split
+// the 1-bit generators are implemented by blue_noise_rng_pair and blue_noise_rng_machine
+struct blue_noise_rng {
+    uint8_t  bit_depth = 0;
+    std::unique_ptr<llama_dist_rng> rng;
+
+    blue_noise_rng(uint8_t depth, std::unique_ptr<llama_dist_rng> source)
+        : bit_depth(std::clamp<uint8_t>(depth, 1, 16))
+        , rng(std::move(source)) {}
+
+    // custom copy (clone the underlying RNG)
+    blue_noise_rng(const blue_noise_rng & other)
+        : bit_depth(other.bit_depth)
+        , rng(other.rng ? other.rng->clone() : nullptr) {}
+
+    blue_noise_rng & operator=(const blue_noise_rng &) = delete;
+
+    virtual ~blue_noise_rng() = default;
+
+    // reset all tree nodes to their state after seeding
+    virtual void                            reset_states()      = 0;
+    // traverse the tree with one routing bit per level, taken from the upper bits of h
+    virtual uint16_t                        advance(uint32_t h) = 0;
+    virtual std::unique_ptr<blue_noise_rng> clone() const       = 0;
+
+    size_t n_nodes() const {
+        return ((size_t)1 << bit_depth) - 1;
+    }
+
+    void reseed(uint32_t s) {
+        rng->reseed(s);
+        reset_states();
+    }
+
+    uint16_t next() {
+        uint32_t h = rng->next32();
+        return advance(h);
+    }
+
+    // blue noise in the upper bit_depth bits, white noise in the lower bits
+    // do not use with modulo operator, as it would just produce white noise
+    uint32_t next32() {
+        uint32_t h   = rng->next32();
+        uint32_t val = advance(h);
+        return (val << (32 - bit_depth)) | (h & ((1u << (32 - bit_depth)) - 1));
+    }
+
+    // blue noise in the upper bits, white noise in the lower bits
+    uint64_t next64() {
+        uint64_t r   = rng->next64();
+        uint32_t val = advance((uint32_t)(r >> 32));
+        return ((uint64_t)val << (64 - bit_depth)) | (r & ((UINT64_C(1) << (64 - bit_depth)) - 1));
+    }
+
+    // uniform double in [0, 1) with blue noise temporal autocorrelation
+    double nextf() {
+        uint64_t combined = next64();
+        return (combined >> 11) * 0x1.0p-53;
+    }
+};
+
+// blue-3: every tree node outputs a random bit and then its complement
+// on its own such a node has three states: at the start of a pair, owing a 0, owing a 1
+// in the tree a node of a level is visited once in every 2^level samples, so the place of a node
+// within its pair follows from the sample index, and only the bit that it owes is stored
+struct blue_noise_rng_pair : blue_noise_rng {
+    std::vector<uint64_t> owed;         // owed bit per tree node, packed
+    uint32_t              position = 0; // sample index, only its low bit_depth bits are used, so it may wrap around
+
+    blue_noise_rng_pair(uint8_t depth, std::unique_ptr<llama_dist_rng> source)
+        : blue_noise_rng(depth, std::move(source)) {
+        owed.resize((n_nodes() + 63) / 64); // at 16-bit depth, this uses 8KB of state
+        reset_states();
+    }
+
+    void reset_states() override {
+        // every node is at the start of a pair, nothing is owed
+        position = 0;
+        std::fill(owed.begin(), owed.end(), 0);
+    }
+
+    uint16_t advance(uint32_t h) override {
+        // thresholding output at any value still produces blue noise
+        const uint32_t t = position++;
+        uint32_t acc = 0;
+        for (int level = 0; level < bit_depth; level++) {
+            const uint32_t idx  = (1u << level) - 1 + acc; // heap-style index
+            uint64_t &     word = owed[idx >> 6];
+            const uint64_t mask = UINT64_C(1) << (idx & 63);
+
+            uint32_t out;
+            if (((t >> level) & 1) == 0) {
+                out = (h >> (31 - level)) & 1; // first visit of a pair, a random bit
+                if (out) {
+                    word &= ~mask; // and its complement is owed
+                } else {
+                    word |= mask;
+                }
+            } else {
+                out = (word & mask) ? 1 : 0; // second visit of a pair, pay what is owed
+            }
+
+            acc = acc * 2 + out;
+        }
+        return (uint16_t)acc;
+    }
+
+    std::unique_ptr<blue_noise_rng> clone() const override {
+        return std::make_unique<blue_noise_rng_pair>(*this);
+    }
+};
+
+// blue-5, blue-7: every tree node is an error diffusion ditherer, a finite state machine
+struct blue_noise_rng_machine : blue_noise_rng {
+    const blue_noise_machine & machine;
+    std::vector<uint8_t>       states; // machine state per tree node
+
+    blue_noise_rng_machine(const blue_noise_machine & machine, uint8_t depth, std::unique_ptr<llama_dist_rng> source)
+        : blue_noise_rng(depth, std::move(source))
+        , machine(machine) {
+        states.resize(n_nodes()); // at 16-bit depth, this uses 64KB of state
+        reset_states();
+    }
+
+    void reset_states() override {
+        for (auto & s : states) {
+            uint32_t h = (uint32_t)(((uint64_t)rng->next32() * machine.n_init) >> 32);
+            s = machine.init[h]; // random initial state
+        }
+    }
+
+    uint16_t advance(uint32_t h) override {
+        // thresholding output at any value still produces blue noise
+        uint32_t acc = 0;
+        for (int level = 0; level < bit_depth; level++) {
+            uint8_t & s = states[(1u << level) - 1 + acc]; // heap-style index
+
+            const uint32_t out = machine.out[s];
+            s = machine.next[s][(h >> (31 - level)) & 1];
+
+            acc = acc * 2 + out;
+        }
+        return (uint16_t)acc;
+    }
+
+    std::unique_ptr<blue_noise_rng> clone() const override {
+        return std::make_unique<blue_noise_rng_machine>(*this);
+    }
+};
+
+// adapter to satisfy UniformRandomBitGenerator for std::discrete_distribution
+// note: not guaranteed to preserve blue noise properties
+// this is only used in a disabled branch of llama_sampler_dist_apply, added for compatibility
+struct llama_dist_urbg {
+    using result_type = uint32_t;
+
+    llama_dist_rng & rng;
+
+    static constexpr result_type min() { return 0; }
+    static constexpr result_type max() { return UINT32_MAX; }
+    result_type operator()() { return rng.next32(); }
+};
+
+// wrapper to use existing llama_sample_dist for mt19937, otherwise implements CDF walk directly
+// this is currently only used in a disabled branch of llama_sampler_dist_apply, added for compatibility and potential use by other samplers
+// flag normalized to skip recomputing the probability sum when probs already sum to 1
+static int llama_sample_dist_rng(llama_token_data_array * cur_p, llama_dist_rng & rng, bool normalized = false) {
+    if (!rng.requires_sorted()) {
+        llama_dist_urbg urbg{rng};
+        return llama_sample_dist(cur_p, urbg);
+    }
+
+    if (!cur_p->sorted) {
+        llama_token_data_array_partial_sort_inplace(cur_p, cur_p->size);
+    }
+    const double rnd = rng.nextf();
+
+    double sum_run = 0.0;
+
+    if (normalized) {
+        for (size_t i = 0; i < cur_p->size; ++i) {
+            sum_run += cur_p->data[i].p;
+            if (sum_run >= rnd) {
+                return i;
+            }
+        }
+    } else {
+        double sum_cum = 0.0;
+        for (size_t i = 0; i < cur_p->size; ++i) {
+            sum_cum += cur_p->data[i].p;
+        }
+
+        const double sum_tgt = sum_cum * rnd;
+
+        for (size_t i = 0; i < cur_p->size; ++i) {
+            sum_run += cur_p->data[i].p;
+            if (sum_run >= sum_tgt) {
+                return i;
+            }
+        }
+    }
+
+    return (int)(cur_p->size - 1);
+}
+
+struct llama_dist_rng_lowbias32 : llama_dist_rng {
+    uint32_t hashed_seed = 0;
+    uint32_t position    = 0;
+
+    llama_dist_rng_lowbias32(uint32_t seed) : hashed_seed(hash(seed)), position(0) {}
+
+    bool requires_sorted() override { return false; }
+
+    static uint32_t hash(uint32_t x) { // lowbias32
+        // coefficients from https://github.com/skeeto/hash-prospector/issues/19
+        x ^= x >> 16; x *= 0x21f0aaad;
+        x ^= x >> 15; x *= 0x735a2d97;
+        x ^= x >> 15;
+        return x;
+    }
+
+    uint32_t next() {
+        uint32_t val = hash(position ^ hashed_seed);
+        position++;
+        return val;
+    }
+
+    uint32_t next32() override {
+        return next();
+    }
+
+    uint64_t next64() override {
+        uint64_t lo = hash(position ^ ~hashed_seed); // secondary sequence using opposing seed
+        uint64_t hi = next();
+        return (hi << 32) | lo;
+    }
+
+    double nextf() override {
+        uint64_t combined = next64();
+        return (combined >> 11) * 0x1.0p-53;
+    }
+
+    void reseed(uint32_t s) override {
+        hashed_seed = hash(s);
+        position = 0;
+    }
+
+    void reset() override {
+        position = 0;
+    }
+
+    std::unique_ptr<llama_dist_rng> clone() const override {
+        return std::make_unique<llama_dist_rng_lowbias32>(*this);
+    }
+};
+
+struct llama_dist_rng_mt19937 : llama_dist_rng {
+    uint32_t     seed;
+    std::mt19937 rng;
+
+    llama_dist_rng_mt19937(uint32_t seed) : seed(seed), rng(seed) {}
+
+    bool requires_sorted() override { return false; }
+
+    uint32_t next32() override {
+        return rng();
+    }
+
+    uint64_t next64() override {
+        uint64_t hi = (uint64_t)rng() << 32;
+        uint64_t lo = (uint64_t)rng();
+        return hi | lo;
+    }
+
+    double nextf() override {
+        std::uniform_real_distribution<double> dist(0.0, 1.0);
+        return dist(rng);
+    }
+
+    void reseed(uint32_t s) override {
+        seed = s;
+        rng.seed(s);
+    }
+
+    void reset() override {
+        rng.seed(seed);
+    }
+
+    std::unique_ptr<llama_dist_rng> clone() const override {
+        return std::make_unique<llama_dist_rng_mt19937>(*this);
+    }
+};
+
+// mt19937 with the full state initialized through the seed_seq_fe128 seed sequence from randutils
+// https://www.pcg-random.org/posts/developing-a-seed_seq-alternative.html
+// the doubles are converted with a fixed 53-bit formula, so unlike llama_dist_rng_mt19937
+// the output does not depend on the standard library implementation
+struct llama_dist_rng_mt19937_fe128 : llama_dist_rng {
+    uint32_t     seed;
+    std::mt19937 rng;
+
+    llama_dist_rng_mt19937_fe128(uint32_t seed) : seed(seed) {
+        init();
+    }
+
+    bool requires_sorted() override { return false; }
+
+    void init() {
+        randutils::seed_seq_fe128 seq{seed};
+        rng.seed(seq);
+    }
+
+    uint32_t next32() override {
+        return (uint32_t)rng();
+    }
+
+    uint64_t next64() override {
+        uint64_t hi = (uint64_t)next32() << 32;
+        uint64_t lo = (uint64_t)next32();
+        return hi | lo;
+    }
+
+    // 53-bit resolution
+    double nextf() override {
+        const uint32_t a = next32() >> 5;
+        const uint32_t b = next32() >> 6;
+        return (a * 67108864.0 + b) / 9007199254740992.0;
+    }
+
+    void reseed(uint32_t s) override {
+        seed = s;
+        init();
+    }
+
+    void reset() override {
+        init();
+    }
+
+    std::unique_ptr<llama_dist_rng> clone() const override {
+        return std::make_unique<llama_dist_rng_mt19937_fe128>(*this);
+    }
+};
+
+// mt19937 producing the same stream as numpy.random.Generator(numpy.random.MT19937(seed))
+// numpy.random.SeedSequence is derived from seed_seq_fe128, but numpy loads the generated words
+// into the mt19937 state differently from the standard: the first state word is replaced and
+// the first output is taken from the last state word before the first twist
+// std::mt19937 cannot be put into that state portably, so this carries its own mt19937 core
+struct llama_dist_rng_mt19937_numpy : llama_dist_rng {
+    static constexpr uint32_t N = 624;
+    static constexpr uint32_t M = 397;
+
+    uint32_t                seed;
+    std::array<uint32_t, N> key;
+    uint32_t                pos;
+
+    llama_dist_rng_mt19937_numpy(uint32_t seed) : seed(seed) {
+        init();
+    }
+
+    bool requires_sorted() override { return false; }
+
+    void init() {
+        const randutils::seed_seq_fe128 seq{seed};
+        seq.generate(key.begin(), key.end());
+
+        // MSB is 1, assuring a non-zero initial state
+        key[0] = UINT32_C(0x80000000);
+        pos    = N - 1;
+    }
+
+    void twist() {
+        for (uint32_t i = 0; i < N; i++) {
+            const uint32_t y = (key[i] & UINT32_C(0x80000000)) | (key[(i + 1) % N] & UINT32_C(0x7fffffff));
+            key[i] = key[(i + M) % N] ^ (y >> 1) ^ ((y & 1) ? UINT32_C(0x9908b0df) : 0);
+        }
+        pos = 0;
+    }
+
+    uint32_t next() {
+        if (pos == N) {
+            twist();
+        }
+
+        uint32_t y = key[pos++];
+
+        // tempering
+        y ^= (y >> 11);
+        y ^= (y << 7)  & UINT32_C(0x9d2c5680);
+        y ^= (y << 15) & UINT32_C(0xefc60000);
+        y ^= (y >> 18);
+
+        return y;
+    }
+
+    uint32_t next32() override {
+        return next();
+    }
+
+    uint64_t next64() override {
+        uint64_t hi = (uint64_t)next() << 32;
+        uint64_t lo = (uint64_t)next();
+        return hi | lo;
+    }
+
+    // 53-bit resolution
+    double nextf() override {
+        const uint32_t a = next() >> 5;
+        const uint32_t b = next() >> 6;
+        return (a * 67108864.0 + b) / 9007199254740992.0;
+    }
+
+    void reseed(uint32_t s) override {
+        seed = s;
+        init();
+    }
+
+    void reset() override {
+        init();
+    }
+
+    std::unique_ptr<llama_dist_rng> clone() const override {
+        return std::make_unique<llama_dist_rng_mt19937_numpy>(*this);
+    }
+};
+
+struct llama_dist_rng_blue : llama_dist_rng {
+    std::unique_ptr<blue_noise_rng> bn_rng;
+
+    llama_dist_rng_blue(std::unique_ptr<blue_noise_rng> bn_rng)
+        : bn_rng(std::move(bn_rng)) {}
+
+    llama_dist_rng_blue(const llama_dist_rng_blue & other)
+        : bn_rng(other.bn_rng->clone()) {}
+
+    bool requires_sorted() override { return true; }
+
+    uint32_t next32() override {
+        return bn_rng->next32();
+    }
+
+    uint64_t next64() override {
+        return bn_rng->next64();
+    }
+
+    double nextf() override {
+        return bn_rng->nextf();
+    }
+
+    void reseed(uint32_t s) override {
+        bn_rng->reseed(s);
+    }
+
+    void reset() override {
+        bn_rng->rng->reset();
+        bn_rng->reset_states();
+    }
+
+    std::unique_ptr<llama_dist_rng> clone() const override {
+        return std::make_unique<llama_dist_rng_blue>(*this);
+    }
+};
 
 static uint32_t get_rng_seed(uint32_t seed) {
     if (seed == LLAMA_DEFAULT_SEED) {
@@ -1126,13 +1661,13 @@ struct llama_sampler_dist : public llama_sampler_backend {
     const uint32_t seed;
           uint32_t seed_cur;
 
-    std::mt19937 rng;
+    std::unique_ptr<llama_dist_rng> rng;
 
     // TODO: refactor + fix naming
     //       https://github.com/ggml-org/llama.cpp/pull/25532/changes#r3749906719
     // use a temporary RNG for multi-output sampling so rejected tokens do not advance rng
     bool backend_transactional;
-    std::mt19937 rng_backend;
+    std::unique_ptr<llama_dist_rng> rng_backend;
     size_t n_backend_draws_generated;
     size_t n_backend_draws_committed;
 
@@ -1142,8 +1677,8 @@ struct llama_sampler_dist : public llama_sampler_backend {
     void copy_state(const llama_sampler_dist & src) {
         // note: inp_uniforms and backend_transactional belong to the current sampling graph
         seed_cur                  = src.seed_cur;
-        rng                       = src.rng;
-        rng_backend               = src.rng_backend;
+        rng                       = src.rng->clone();
+        rng_backend               = src.rng_backend->clone();
         n_backend_draws_generated = src.n_backend_draws_generated;
         n_backend_draws_committed = src.n_backend_draws_committed;
     }
@@ -1165,13 +1700,16 @@ static void llama_sampler_dist_apply(struct llama_sampler * smpl, llama_token_da
 
     cur_p->selected = 0;
 
-    std::uniform_real_distribution<double> dist(0.0f, 1.0f);
-
     if (cur_p->size == 1) {
         // keep the RNG state aligned with backend sampling, which draws once per output
-        (void) dist(ctx->rng);
+        (void) ctx->rng->nextf();
         cur_p->data[0].p = 1.0f;
         return;
+    }
+
+    // sort if required by the RNG (e.g., blue noise needs sorted input for proper temporal properties)
+    if (ctx->rng->requires_sorted() && !cur_p->sorted) {
+        llama_token_data_array_partial_sort_inplace(cur_p, cur_p->size);
     }
 
     // max logit for numerical stability
@@ -1194,7 +1732,7 @@ static void llama_sampler_dist_apply(struct llama_sampler * smpl, llama_token_da
     // sample from the obtained probabilities and normalize the probs in a single pass
     // this is ~3x faster on Mac with full gpt-oss vocab than the version below
     //
-    const double rnd = dist(ctx->rng);
+    const double rnd = ctx->rng->nextf();
 
           double sum_run = 0.0f;
     const double sum_tgt = sum_cum*rnd;
@@ -1225,36 +1763,36 @@ static void llama_sampler_dist_apply(struct llama_sampler * smpl, llama_token_da
         cur_p->data[i].p /= sum_cum;
     }
 
-    cur_p->selected = llama_sample_dist(cur_p, ctx->rng);
+    cur_p->selected = llama_sample_dist_rng(cur_p, *ctx->rng, true);
 #endif
 }
 
 static void llama_sampler_dist_reset(struct llama_sampler * smpl) {
     auto * ctx = (llama_sampler_dist *) smpl->ctx;
     ctx->seed_cur = get_rng_seed(ctx->seed);
-    ctx->rng.seed(ctx->seed_cur);
-    ctx->rng_backend = ctx->rng;
+    ctx->rng->reseed(ctx->seed_cur);
+    ctx->rng_backend = ctx->rng->clone();
     ctx->n_backend_draws_generated = 0;
     ctx->n_backend_draws_committed = 0;
 }
 
 static struct llama_sampler * llama_sampler_dist_clone(const struct llama_sampler * smpl) {
     const auto * ctx = (const llama_sampler_dist *) smpl->ctx;
-    auto * result = llama_sampler_init_dist(ctx->seed);
 
-    // copy the state
-    {
-        auto * result_ctx = (llama_sampler_dist *) result->ctx;
-
-        result_ctx->seed_cur                  = ctx->seed_cur;
-        result_ctx->rng                       = ctx->rng;
-        result_ctx->backend_transactional     = ctx->backend_transactional;
-        result_ctx->rng_backend               = ctx->rng_backend;
-        result_ctx->n_backend_draws_generated = ctx->n_backend_draws_generated;
-        result_ctx->n_backend_draws_committed = ctx->n_backend_draws_committed;
-    }
-
-    return result;
+    return llama_sampler_init(
+        /* .iface = */ smpl->iface,
+        /* .ctx   = */ new llama_sampler_dist {
+            ("dist"),
+            /* .seed                      = */ ctx->seed,
+            /* .seed_cur                  = */ ctx->seed_cur,
+            /* .rng                       = */ ctx->rng->clone(),
+            /* .backend_transactional     = */ ctx->backend_transactional,
+            /* .rng_backend               = */ ctx->rng_backend->clone(),
+            /* .n_backend_draws_generated = */ ctx->n_backend_draws_generated,
+            /* .n_backend_draws_committed = */ ctx->n_backend_draws_committed,
+            /* .inp_uniforms              = */ {},
+        }
+    );
 }
 
 static void llama_sampler_dist_free(struct llama_sampler * smpl) {
@@ -1271,7 +1809,7 @@ static bool llama_sampler_dist_backend_init(
 
     sctx->init(res);
     sctx->backend_transactional = n_outputs_max_per_seq > 1;
-    sctx->rng_backend = sctx->rng;
+    sctx->rng_backend = sctx->rng->clone();
     sctx->n_backend_draws_generated = 0;
     sctx->n_backend_draws_committed = 0;
 
@@ -1294,6 +1832,31 @@ static void llama_sampler_dist_backend_apply(
 
     // flatten
     struct ggml_tensor * logits = ggml_reshape_1d(ctx, data->logits, ggml_nelements(data->logits));
+
+    // If the RNG requires sorted input (e.g., blue noise), sort logits first
+    // so the CDF walk operates in probability-rank space, not arbitrary vocab order.
+    if (sctx->rng->requires_sorted()) {
+        auto ggml_sort = [ctx](struct ggml_tensor * a, struct ggml_tensor * b) {
+            const int64_t n = ggml_nelements(a);
+            struct ggml_tensor * a_reshaped = ggml_reshape_2d(ctx, a, 1, n);
+            struct ggml_tensor * a_sorted   = ggml_get_rows(ctx, a_reshaped, b);
+            return ggml_reshape_1d(ctx, a_sorted, n);
+        };
+
+        struct ggml_tensor * sorted_idx = ggml_argsort(ctx, logits, GGML_SORT_ORDER_DESC);
+        ggml_set_name(sorted_idx, "dist_sorted_idx");
+
+        logits = ggml_sort(logits, sorted_idx);
+        ggml_set_name(logits, "dist_sorted_logits");
+        data->logits = logits;
+
+        if (data->candidates) {
+            data->candidates = ggml_sort(data->candidates, sorted_idx);
+        } else {
+            data->candidates = sorted_idx;
+        }
+        ggml_set_name(data->candidates, "dist_sorted_candidates");
+    }
 
     struct ggml_tensor * probs = ggml_soft_max(ctx, logits);
     ggml_set_name(probs, "dist_probs");
@@ -1352,14 +1915,14 @@ static void llama_sampler_dist_backend_set_input(struct llama_sampler * smpl) {
     // std::uniform_real_distribution<double> and
     // std::uniform_real_distribution<float> with same rng will produce
     // different sequences).
-    std::uniform_real_distribution<double> dist(0.0f, 1.0f);
+    // nextf returns double, equivalent to std::uniform_real_distribution<double>
 
     auto & rng = sctx->backend_transactional ? sctx->rng_backend : sctx->rng;
 
     for (auto * inp_uniform : sctx->inp_uniforms) {
         GGML_ASSERT(inp_uniform != nullptr);
 
-        const float rnd = dist(rng);
+        const float rnd = (float) rng->nextf();
         ggml_backend_tensor_set(inp_uniform, &rnd, 0, sizeof(float));
 
         if (sctx->backend_transactional) {
@@ -1383,8 +1946,7 @@ static void llama_sampler_dist_accept(struct llama_sampler * smpl, llama_token t
         return;
     }
 
-    std::uniform_real_distribution<double> dist(0.0f, 1.0f);
-    (void) dist(sctx->rng);
+    (void) sctx->rng->nextf();
     ++sctx->n_backend_draws_committed;
 }
 
@@ -1403,22 +1965,54 @@ static struct llama_sampler_i llama_sampler_dist_i = {
     /* .copy_state        = */ llama_sampler_backend_copy_state<llama_sampler_dist>,
 };
 
-struct llama_sampler * llama_sampler_init_dist(uint32_t seed) {
+static std::unique_ptr<llama_dist_rng> make_dist_rng(uint32_t seed, enum llama_rng_type rng_type) {
+    switch (rng_type) {
+        case LLAMA_RNG_TYPE_LOWBIAS32:     return std::make_unique<llama_dist_rng_lowbias32>(seed);
+        case LLAMA_RNG_TYPE_MT19937_FE128: return std::make_unique<llama_dist_rng_mt19937_fe128>(seed);
+        case LLAMA_RNG_TYPE_MT19937_NUMPY: return std::make_unique<llama_dist_rng_mt19937_numpy>(seed);
+        case LLAMA_RNG_TYPE_MT19937:
+        default:                       return std::make_unique<llama_dist_rng_mt19937>(seed);
+    }
+}
+
+static std::unique_ptr<llama_dist_rng> make_dist_rng_shaper(std::unique_ptr<llama_dist_rng> rng, enum llama_rng_shaper rng_shaper) {
+    const uint8_t bit_depth = 16;
+    switch (rng_shaper) {
+        case LLAMA_RNG_SHAPER_BLUE_3:
+            return std::make_unique<llama_dist_rng_blue>(std::make_unique<blue_noise_rng_pair>(bit_depth, std::move(rng)));
+        case LLAMA_RNG_SHAPER_BLUE_5:
+            return std::make_unique<llama_dist_rng_blue>(std::make_unique<blue_noise_rng_machine>(blue_noise_machine_5, bit_depth, std::move(rng)));
+        case LLAMA_RNG_SHAPER_BLUE_7:
+            return std::make_unique<llama_dist_rng_blue>(std::make_unique<blue_noise_rng_machine>(blue_noise_machine_7, bit_depth, std::move(rng)));
+        case LLAMA_RNG_SHAPER_NONE:
+        default:
+            return rng;
+    }
+}
+
+struct llama_sampler * llama_sampler_init_dist_rng(uint32_t seed, enum llama_rng_type rng_type, enum llama_rng_shaper rng_shaper) {
     auto seed_cur = get_rng_seed(seed);
+    auto rng = make_dist_rng(seed_cur, rng_type);
+    rng = make_dist_rng_shaper(std::move(rng), rng_shaper);
+    auto rng_backend = rng->clone();
     return llama_sampler_init(
         /* .iface = */ &llama_sampler_dist_i,
         /* .ctx   = */ new llama_sampler_dist {
             ("dist"),
             /* .seed                      = */ seed,
             /* .seed_cur                  = */ seed_cur,
-            /* .rng                       = */ std::mt19937(seed_cur),
+            /* .rng                       = */ std::move(rng),
             /* .backend_transactional     = */ false,
-            /* .rng_backend               = */ std::mt19937(seed_cur),
+            /* .rng_backend               = */ std::move(rng_backend),
             /* .n_backend_draws_generated = */ 0,
             /* .n_backend_draws_committed = */ 0,
             /* .inp_uniforms              = */ {},
         }
     );
+}
+
+struct llama_sampler * llama_sampler_init_dist(uint32_t seed) {
+    return llama_sampler_init_dist_rng(seed, LLAMA_RNG_TYPE_MT19937, LLAMA_RNG_SHAPER_NONE);
 }
 
 void llama_sampler_backend_begin(llama_sampler * sampler) {
@@ -1435,7 +2029,7 @@ void llama_sampler_backend_begin(llama_sampler * sampler) {
     } else if (sampler->iface == &llama_sampler_dist_i) {
         auto * ctx = (llama_sampler_dist *) sampler->ctx;
         if (ctx->backend_transactional) {
-            ctx->rng_backend = ctx->rng;
+            ctx->rng_backend = ctx->rng->clone();
             ctx->n_backend_draws_generated = 0;
             ctx->n_backend_draws_committed = 0;
         }
