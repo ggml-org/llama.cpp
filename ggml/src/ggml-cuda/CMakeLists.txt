@@ -29,6 +29,7 @@ if (CUDAToolkit_FOUND)
         # 86     == RTX 3000, needs CUDA v11.1
         # 89     == RTX 4000, needs CUDA v11.8
         # 90     == Hopper H100/200, needs CUDA v11.8
+        # 103    == Blackwell GB300, needs CUDA v12.9
         # 120    == Blackwell, needs CUDA v12.8, FP4 tensor cores
         #
         # XX-virtual == compile CUDA code as PTX, do JIT compilation to binary code on first run
@@ -64,7 +65,7 @@ if (CUDAToolkit_FOUND)
                 list(APPEND CMAKE_CUDA_ARCHITECTURES 120a-real)
             endif()
             if (CUDAToolkit_VERSION VERSION_GREATER_EQUAL "12.9")
-                list(APPEND CMAKE_CUDA_ARCHITECTURES 121a-real)
+                list(APPEND CMAKE_CUDA_ARCHITECTURES 103-real 121a-real)
             endif()
         endif()
     endif()
@@ -115,17 +116,12 @@ if (CUDAToolkit_FOUND)
     list(APPEND GGML_HEADERS_CUDA "../../include/ggml-cuda.h")
 
     file(GLOB   GGML_SOURCES_CUDA "*.cu")
-    set(GGML_CUDA_CUTLASS_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/mmq-cutlass.cu")
-    file(GLOB   SRCS "template-instances/fattn-tile*.cu")
-    list(APPEND GGML_SOURCES_CUDA ${SRCS})
-    file(GLOB   SRCS "template-instances/fattn-mma*.cu")
-    list(APPEND GGML_SOURCES_CUDA ${SRCS})
     file(GLOB   SRCS "template-instances/mmq*.cu")
     list(APPEND GGML_SOURCES_CUDA ${SRCS})
     file(GLOB   SRCS "template-instances/mmf*.cu")
     list(APPEND GGML_SOURCES_CUDA ${SRCS})
 
-    ggml_cuda_fattn_vec_instances(${CMAKE_CURRENT_SOURCE_DIR} SRCS)
+    ggml_cuda_fattn_instances(${CMAKE_CURRENT_SOURCE_DIR} SRCS)
     list(APPEND GGML_SOURCES_CUDA ${SRCS})
 
     if (GGML_CUDA_CUTLASS)
@@ -133,11 +129,15 @@ if (CUDAToolkit_FOUND)
             message(FATAL_ERROR "GGML_CUDA_CUTLASS requires CUDA 12.9 or newer")
         endif()
 
+        set(GGML_CUDA_CUTLASS_SOURCES
+            "${CMAKE_CURRENT_SOURCE_DIR}/mmq-cutlass.cu"
+            "${CMAKE_CURRENT_SOURCE_DIR}/moe-cutlass.cu")
         include(FetchContent)
         FetchContent_Declare(
             CUTLASS
             GIT_REPOSITORY https://github.com/NVIDIA/cutlass.git
             GIT_TAG        v4.7.0
+            GIT_SHALLOW    TRUE
             SOURCE_SUBDIR  source-only
         )
         FetchContent_MakeAvailable(CUTLASS)
@@ -146,13 +146,15 @@ if (CUDAToolkit_FOUND)
             license_add_file("CUTLASS" "${cutlass_SOURCE_DIR}/LICENSE.txt")
         endif()
 
-        list(REMOVE_ITEM GGML_SOURCES_CUDA "${GGML_CUDA_CUTLASS_SOURCE}")
+        list(REMOVE_ITEM GGML_SOURCES_CUDA ${GGML_CUDA_CUTLASS_SOURCES})
     endif()
 
     ggml_add_backend_library(ggml-cuda
                              ${GGML_HEADERS_CUDA}
                              ${GGML_SOURCES_CUDA}
                             )
+
+    target_link_libraries(ggml-cuda PRIVATE ${CMAKE_DL_LIBS})
 
     if (GGML_CUDA_GRAPHS)
         add_compile_definitions(GGML_CUDA_USE_GRAPHS)
@@ -185,7 +187,7 @@ if (CUDAToolkit_FOUND)
     if (GGML_STATIC)
         if (WIN32)
             # As of 12.3.1 CUDA Toolkit for Windows does not offer a static cublas library
-            target_link_libraries(ggml-cuda PRIVATE CUDA::cudart_static CUDA::cublas)
+            target_link_libraries(ggml-cuda PRIVATE CUDA::cudart_static CUDA::cublas CUDA::cublasLt)
         else ()
             if (CUDAToolkit_VERSION VERSION_GREATER_EQUAL "10.1")
                 target_link_libraries(ggml-cuda PRIVATE  CUDA::cudart_static CUDA::cublas_static CUDA::cublasLt_static)
@@ -194,7 +196,7 @@ if (CUDAToolkit_FOUND)
             endif()
         endif()
     else()
-        target_link_libraries(ggml-cuda PRIVATE CUDA::cudart CUDA::cublas)
+        target_link_libraries(ggml-cuda PRIVATE CUDA::cudart CUDA::cublas CUDA::cublasLt)
     endif()
 
     if (GGML_CUDA_NO_VMM)
@@ -204,11 +206,15 @@ if (CUDAToolkit_FOUND)
     endif()
 
     if (GGML_CUDA_CUTLASS)
-        add_library(ggml-cuda-cutlass OBJECT "${GGML_CUDA_CUTLASS_SOURCE}")
+        add_library(ggml-cuda-cutlass OBJECT ${GGML_CUDA_CUTLASS_SOURCES})
         set_target_properties(ggml-cuda-cutlass PROPERTIES
             CUDA_ARCHITECTURES OFF
             POSITION_INDEPENDENT_CODE ON)
         target_link_libraries(ggml-cuda-cutlass PRIVATE ggml-base)
+        target_compile_features(ggml-cuda-cutlass PRIVATE cuda_std_17)
+        if (GGML_CUDA_CCCL_VERSION)
+            target_link_libraries(ggml-cuda-cutlass PRIVATE CCCL::CCCL)
+        endif()
         target_include_directories(ggml-cuda-cutlass PRIVATE ..)
         target_include_directories(ggml-cuda-cutlass SYSTEM PRIVATE
             "${cutlass_SOURCE_DIR}/include"
@@ -231,6 +237,9 @@ if (CUDAToolkit_FOUND)
         if (NCCL_FOUND)
             add_compile_definitions(GGML_USE_NCCL)
             target_link_libraries(ggml-cuda PRIVATE NCCL::NCCL)
+            if (TARGET ggml-cuda-cutlass)
+                target_link_libraries(ggml-cuda-cutlass PRIVATE NCCL::NCCL)
+            endif()
         else()
             message(STATUS "Warning: NCCL not found, performance for multiple CUDA GPUs will be suboptimal")
         endif()
@@ -307,13 +316,10 @@ if (CUDAToolkit_FOUND)
         list(APPEND CUDA_FLAGS -Xcompiler ${CUDA_CXX_FLAGS_JOINED})
     endif()
 
-    set(GGML_CUDA_COMPILE_TARGETS ggml-cuda)
+    target_compile_options(ggml-cuda PRIVATE "$<$<COMPILE_LANGUAGE:CUDA>:${CUDA_FLAGS}>")
     if (TARGET ggml-cuda-cutlass)
-        list(APPEND GGML_CUDA_COMPILE_TARGETS ggml-cuda-cutlass)
+        target_compile_options(ggml-cuda-cutlass PRIVATE "$<$<COMPILE_LANGUAGE:CUDA>:${CUDA_FLAGS}>")
     endif()
-    foreach(GGML_CUDA_COMPILE_TARGET IN LISTS GGML_CUDA_COMPILE_TARGETS)
-        target_compile_options(${GGML_CUDA_COMPILE_TARGET} PRIVATE "$<$<COMPILE_LANGUAGE:CUDA>:${CUDA_FLAGS}>")
-    endforeach()
 else()
     message(FATAL_ERROR "CUDA Toolkit not found")
 endif()

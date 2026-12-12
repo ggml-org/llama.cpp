@@ -2,6 +2,7 @@
 #include "server-context.h"
 #include "server-http.h"
 #include "server-models.h"
+#include "server-service.h"
 #include "server-cors-proxy.h"
 #include "server-stream.h"
 #include "server-tools.h"
@@ -13,11 +14,14 @@
 #include "llama.h"
 #include "log.h"
 
+#include <algorithm>
 #include <atomic>
 #include <clocale>
 #include <exception>
+#include <mutex>
 #include <signal.h>
 #include <thread> // for std::thread::hardware_concurrency
+#include <unordered_map>
 
 #if defined(_WIN32)
 #include <windows.h>
@@ -26,15 +30,26 @@
 static std::function<void(int)> shutdown_handler;
 static std::atomic_flag is_terminating = ATOMIC_FLAG_INIT;
 
-static inline void signal_handler(int signal) {
+#if !defined (_WIN32)
+// shutdown_handler locks mutexes, so it cannot run inside a signal handler
+// the signal handler wakes up server_signal_handlers, which calls shutdown_handler
+// never freed, so a late signal cannot use a destroyed waiter
+static server_fd_waiter * signal_waiter = nullptr;
+static std::atomic<int> signal_received{0};
+#endif
+
+static void signal_handler(int signal) {
     if (is_terminating.test_and_set()) {
         // in case it hangs, we can force terminate the server by hitting Ctrl+C twice
         // this is for better developer experience, we can remove when the server is stable enough
-        fprintf(stderr, "Received second interrupt, terminating immediately.\n");
-        exit(1);
+        server_signal_exit("Received second interrupt, terminating immediately.\n");
     }
-
+#if defined (_WIN32)
+    // the console handler runs on its own thread, so it can call shutdown_handler directly
     shutdown_handler(signal);
+#else
+    server_signal_notify(*signal_waiter, signal_received, signal);
+#endif
 }
 
 // how the server is run; everything is on when it is the llama-server binary
@@ -106,6 +121,7 @@ static server_role_type server_role_detect(const common_params & params, server_
     }
     // a server given no model is a router
     const bool has_model = !params.model.path.empty()
+                        || !params.model.url.empty()
                         || !params.model.hf_repo.empty()
                         || !params.model.docker_repo.empty();
     return has_model ? SERVER_ROLE_INSTANCE : SERVER_ROLE_ROUTER;
@@ -113,6 +129,11 @@ static server_role_type server_role_detect(const common_params & params, server_
 
 // adjust the params for the role; returns false on a configuration error
 static bool server_prepare_params(common_params & params, server_role_type role_type) {
+    if (role_type != SERVER_ROLE_ROUTER && !params.service_sock.empty()) {
+        SRV_ERR("%s", "--service-sock needs router mode, remove the model options (-m, -hf, ...) and spawn models through the service\n");
+        return false;
+    }
+
     if (role_type != SERVER_ROLE_ROUTER) {
         // validate batch size for embeddings
         // embeddings require all tokens to be processed in a single ubatch
@@ -121,6 +142,12 @@ static bool server_prepare_params(common_params & params, server_role_type role_
             SRV_WRN("embeddings enabled with n_batch (%d) > n_ubatch (%d)\n", params.n_batch, params.n_ubatch);
             SRV_WRN("setting n_batch = n_ubatch = %d to avoid assertion failure\n", params.n_ubatch);
             params.n_batch = params.n_ubatch;
+        }
+
+        // TODO @ngxson : fix this after the refactoring of the mtmd_encode interface, so the slots can run in parallel
+        if (params.n_parallel != 1 && common_get_gguf_info(params.model.path).is_enc_dec) {
+            SRV_WRN("%s", "encoder-decoder model, using n_parallel = 1\n");
+            params.n_parallel = 1;
         }
 
         if (params.n_parallel < 0) {
@@ -186,6 +213,8 @@ static void server_register_routes(server_http_context & ctx_http, server_routes
     ctx_http.post("/v1/audio/transcriptions",  ex_wrapper(routes.post_transcriptions_oai));
     ctx_http.post("/audio/transcriptions",     ex_wrapper(routes.post_transcriptions_oai));
     ctx_http.post("/tts",                      ex_wrapper(routes.post_tts));
+    ctx_http.post("/v1/audio/speech",          ex_wrapper(routes.post_speech_oai));
+    ctx_http.post("/audio/speech",             ex_wrapper(routes.post_speech_oai));
     ctx_http.ws  ("/v1/realtime",              routes.ws_realtime);
     ctx_http.post("/v1/messages",              ex_wrapper(routes.post_anthropic_messages)); // anthropic messages API
     ctx_http.post("/infill",                   ex_wrapper(routes.post_infill));
@@ -254,6 +283,17 @@ static bool server_setup_features(
         SRV_WRN("%s", "security: no API key is set and CORS allows all origins (see https://github.com/ggml-org/llama.cpp/pull/25655)\n");
     }
 
+    // tools can run shell commands: do not expose them to the network without auth
+    const bool tools_enabled = !params.server_tools.empty() || !params.mcp_servers_config.empty() || !params.mcp_servers_json.empty() || params.ui_mcp_proxy;
+    const bool loopback_only = std::all_of(params.hostnames.begin(), params.hostnames.end(), [](const std::string & h) {
+        return string_ends_with(h, ".sock") || h == "localhost" || h == "::1" || h == "[::1]" || string_starts_with(h, "127.");
+    });
+    if (tools_enabled && !loopback_only && params.api_keys.empty() && !params.server_tools_allow_unauth) {
+        SRV_ERR("%s", "security: server tools, MCP servers or MCP proxy are enabled on a non-loopback address without an API key\n");
+        SRV_ERR("%s", "set --api-key, bind to 127.0.0.1, or pass --allow-unauthenticated-tools on a trusted network\n");
+        return false;
+    }
+
     std::vector<std::string> warn_names;
     if (role_type == SERVER_ROLE_ROUTER) {
         warn_names.push_back("router mode");
@@ -263,11 +303,13 @@ static bool server_setup_features(
         warn_names.push_back("peer-to-peer tunnel (llama-connect, experimental)");
     }
 
-    // CORS proxy (EXPERIMENTAL, only used by the Web UI for MCP)
+    // CORS proxy (EXPERIMENTAL, only used by Llama Chat for MCP)
     if (params.ui_mcp_proxy) {
-        ctx_http.get ("/cors-proxy",      ex_wrapper(proxy_handler_get));
-        ctx_http.post("/cors-proxy",      ex_wrapper(proxy_handler_post));
-        warn_names.push_back("MCP proxy (experimental)");
+        ctx_http.get ("/cors-proxy",      ex_wrapper(proxy_make_handler("GET",  params.ui_mcp_proxy_allow_private_urls)));
+        ctx_http.post("/cors-proxy",      ex_wrapper(proxy_make_handler("POST", params.ui_mcp_proxy_allow_private_urls)));
+        warn_names.push_back(params.ui_mcp_proxy_allow_private_urls
+            ? "MCP proxy (experimental, local and private addresses allowed)"
+            : "MCP proxy (experimental)");
     } else {
         ctx_http.get ("/cors-proxy",      ex_wrapper(res_403));
         ctx_http.post("/cors-proxy",      ex_wrapper(res_403));
@@ -289,6 +331,10 @@ static bool server_setup_features(
         }
         ctx_http.get ("/tools",           ex_wrapper(tools.handle_get));
         ctx_http.post("/tools",           ex_wrapper(tools.handle_post));
+        ctx_http.get ("/tools/tasks/events", ex_wrapper(tools.handle_tasks_events));
+        ctx_http.get ("/tools/tasks/output", ex_wrapper(tools.handle_tasks_output));
+        ctx_http.post("/tools/tasks",        ex_wrapper(tools.handle_tasks_create));
+        ctx_http.del ("/tools/tasks",        ex_wrapper(tools.handle_tasks_stop));
         if (!params.server_tools.empty()) {
             warn_names.push_back("server tools (experimental)");
         }
@@ -301,6 +347,10 @@ static bool server_setup_features(
     } else {
         ctx_http.get ("/tools",           ex_wrapper(res_403));
         ctx_http.post("/tools",           ex_wrapper(res_403));
+        ctx_http.get ("/tools/tasks/events", ex_wrapper(res_403));
+        ctx_http.get ("/tools/tasks/output", ex_wrapper(res_403));
+        ctx_http.post("/tools/tasks",        ex_wrapper(res_403));
+        ctx_http.del ("/tools/tasks",        ex_wrapper(res_403));
     }
 
     if (!warn_names.empty()) {
@@ -315,21 +365,50 @@ static bool server_setup_features(
     return true;
 }
 
-static void server_install_signal_handlers() {
+// must be declared after the variables used by shutdown_handler, so the thread is joined before they are destroyed
+struct server_signal_handlers {
+    std::thread th;
+    std::atomic<bool> stopping{false};
+
+    void install() {
 #if defined (__unix__) || (defined (__APPLE__) && defined (__MACH__))
-    struct sigaction sigint_action;
-    sigint_action.sa_handler = signal_handler;
-    sigemptyset (&sigint_action.sa_mask);
-    sigint_action.sa_flags = 0;
-    sigaction(SIGINT, &sigint_action, NULL);
-    sigaction(SIGTERM, &sigint_action, NULL);
+        if (signal_waiter == nullptr) {
+            signal_waiter = new server_fd_waiter();
+        }
+        th = std::thread([this]() {
+            std::vector<bool> ready;
+            while (!stopping.load()) {
+                signal_waiter->wait({}, ready, -1);
+                const int signal = signal_received.exchange(0);
+                if (signal != 0) {
+                    shutdown_handler(signal);
+                }
+            }
+        });
+        struct sigaction sigint_action;
+        sigint_action.sa_handler = signal_handler;
+        sigemptyset (&sigint_action.sa_mask);
+        sigint_action.sa_flags = 0;
+        sigaction(SIGINT, &sigint_action, NULL);
+        sigaction(SIGTERM, &sigint_action, NULL);
 #elif defined (_WIN32)
-    auto console_ctrl_handler = +[](DWORD ctrl_type) -> BOOL {
-        return (ctrl_type == CTRL_C_EVENT) ? (signal_handler(SIGINT), true) : false;
-    };
-    SetConsoleCtrlHandler(reinterpret_cast<PHANDLER_ROUTINE>(console_ctrl_handler), true);
+        auto console_ctrl_handler = +[](DWORD ctrl_type) -> BOOL {
+            return (ctrl_type == CTRL_C_EVENT || ctrl_type == CTRL_BREAK_EVENT) ? (signal_handler(SIGINT), true) : false;
+        };
+        SetConsoleCtrlHandler(reinterpret_cast<PHANDLER_ROUTINE>(console_ctrl_handler), true);
 #endif
-}
+    }
+
+    ~server_signal_handlers() {
+#if defined (__unix__) || (defined (__APPLE__) && defined (__MACH__))
+        if (th.joinable()) {
+            stopping.store(true);
+            signal_waiter->wake();
+            th.join();
+        }
+#endif
+    }
+};
 
 // once the HTTP server listens: log the addresses and spawn llama-connect if asked, so the port is
 // bound and the child startup health check reaches us. the destructor of connect_proc stops it
@@ -345,56 +424,60 @@ static bool server_on_listening(server_http_context & ctx_http, const common_par
     return true;
 }
 
-//
-// download worker: a child of the router that pulls a model into the cache and reports the progress
-//
-
-struct server_download_state : public common_download_callback {
-    server_role * role;
+// throttled download progress, shared by the download worker and the model instances
+struct server_download_progress : public common_download_callback {
+    // called under the lock, the files are downloaded in parallel threads
+    std::function<void(const common_download_progress &)> on_progress;
     std::function<bool()> should_stop;
-    std::atomic<int64_t> last_progress_time{0}; // multiple files downloading in different threads
-    bool is_ok = false;
+    // throttle each file on its own, a shared timer lets a small, fast file (e.g. a draft) starve the updates of the others
+    std::mutex mutex;
+    std::unordered_map<std::string, int64_t> last_progress_time;
 
-    server_download_state(server_role * r) : role(r) {}
-
-    bool run(common_params & params) {
-        try {
-            common_models_handler handler = common_models_handler_init(params, LLAMA_EXAMPLE_SERVER);
-            common_models_handler_apply(handler, params, this);
-            is_ok = true;
-        } catch (const std::exception & e) {
-            auto model_name = params.model.get_name();
-            SRV_ERR("download failed for model name=%s: %s\n", model_name.c_str(), e.what());
-            is_ok = false;
-        }
-        return is_ok;
-    }
-    void on_progress(const common_download_progress & p) {
-        json data = {
-            {"url", p.url},
-            {"downloaded", p.downloaded},
-            {"total", p.total},
-        };
-        role->notify_to_router(server_state_to_str(SERVER_STATE_DOWNLOADING), data);
+    void notify(const common_download_progress & p) {
+        std::lock_guard<std::mutex> lk(mutex);
+        on_progress(p);
     }
     void on_start(const common_download_progress & p) override {
-        on_progress(p);
+        notify(p);
     }
     void on_update(const common_download_progress & p) override {
         int64_t now = ggml_time_ms();
-        // throttle progress updates to avoid flooding logs
-        if (now - last_progress_time.load(std::memory_order_relaxed) >= 100) {
-            on_progress(p);
-            last_progress_time.store(now, std::memory_order_relaxed);
+        // the first update of a file always passes, it carries the file's total size
+        std::lock_guard<std::mutex> lk(mutex);
+        auto it = last_progress_time.find(p.url);
+        if (it != last_progress_time.end() && now - it->second < 100) {
+            return;
         }
+        last_progress_time[p.url] = now;
+        on_progress(p);
     }
     void on_done(const common_download_progress & p, bool) override {
-        on_progress(p);
+        notify(p);
     }
     bool is_cancelled() const override {
         return should_stop ? should_stop() : false;
     }
 };
+
+// download messages a child sends to the router, see server_models::handle_child_state()
+static void server_notify_download_progress(server_role & role, const common_download_progress & p) {
+    role.notify_to_router(server_state_to_str(SERVER_STATE_DOWNLOADING), {
+        {"url", p.url},
+        {"downloaded", p.downloaded},
+        {"total", p.total},
+    });
+}
+
+// ends the download phase; the router acts on the role of the child that sent it
+static void server_notify_download_result(server_role & role, bool ok) {
+    role.notify_to_router(server_state_to_str(SERVER_STATE_DOWNLOADING), {
+        {"result", ok ? "download_finished" : "download_failed"},
+    });
+}
+
+//
+// download worker: a child of the router that pulls a model into the cache and reports the progress
+//
 
 static int server_run_download(common_params & params, server_role & role) {
     auto cancelled = std::make_shared<std::atomic<bool>>(false);
@@ -404,16 +487,25 @@ static int server_run_download(common_params & params, server_role & role) {
         cancelled->store(true, std::memory_order_relaxed);
     });
 
-    server_download_state dl(&role);
+    server_download_progress dl;
+    dl.on_progress = [&role](const common_download_progress & p) {
+        server_notify_download_progress(role, p);
+    };
     dl.should_stop = [cancelled]() {
         return cancelled->load(std::memory_order_relaxed);
     };
 
-    bool ok = dl.run(params);
+    bool ok = true;
+    try {
+        common_models_handler handler = common_models_handler_init(params, LLAMA_EXAMPLE_SERVER);
+        common_models_handler_apply(handler, params, &dl);
+    } catch (const std::exception & e) {
+        auto model_name = params.model.get_name();
+        SRV_ERR("download failed for model name=%s: %s\n", model_name.c_str(), e.what());
+        ok = false;
+    }
 
-    role.notify_to_router(server_state_to_str(SERVER_STATE_DOWNLOADING), {
-        {"result", ok ? "download_finished" : "download_failed"},
-    });
+    server_notify_download_result(role, ok);
 
     // router should send CMD_ROUTER_TO_CHILD_EXIT after receiving the result
     if (signal_thread.joinable()) {
@@ -504,6 +596,7 @@ static int server_run_router(common_params & params, int argc, char ** argv, con
     routes.post_responses_oai          = models_routes->proxy_post;
     routes.post_transcriptions_oai     = models_routes->proxy_post;
     routes.post_tts                    = models_routes->proxy_post;
+    routes.post_speech_oai             = models_routes->proxy_post;
     routes.ws_realtime                 = models_routes->proxy_ws;
     routes.post_anthropic_messages     = models_routes->proxy_post;
     routes.post_anthropic_count_tokens = models_routes->proxy_post;
@@ -526,29 +619,44 @@ static int server_run_router(common_params & params, int argc, char ** argv, con
     routes.get_props                   = models_routes->get_router_props;
     routes.get_models                  = models_routes->get_router_models;
 
-    ctx_http.post("/models",               ex_wrapper(models_routes->post_router_models));
-    ctx_http.post("/models/load",          ex_wrapper(models_routes->post_router_models_load));
-    ctx_http.post("/models/unload",        ex_wrapper(models_routes->post_router_models_unload));
-    ctx_http.get ("/models/sse",           ex_wrapper(models_routes->get_router_models_sse));
-    ctx_http.del ("/models",               ex_wrapper(models_routes->del_router_models));
+    auto register_router_routes = [&](server_http_context & ctx) {
+        ctx.post("/models",               ex_wrapper(models_routes->post_router_models));
+        ctx.post("/models/load",          ex_wrapper(models_routes->post_router_models_load));
+        ctx.post("/models/unload",        ex_wrapper(models_routes->post_router_models_unload));
+        ctx.get ("/models/sse",           ex_wrapper(models_routes->get_router_models_sse));
+        ctx.del ("/models",               ex_wrapper(models_routes->del_router_models));
 
-    server_register_routes(ctx_http, routes);
-    server_register_stream_routes(ctx_http,
-        models_routes->router_stream_get,
-        models_routes->router_streams_lookup,
-        models_routes->router_stream_delete);
+        server_register_routes(ctx, routes);
+        server_register_stream_routes(ctx,
+            models_routes->router_stream_get,
+            models_routes->router_streams_lookup,
+            models_routes->router_stream_delete);
+    };
+    register_router_routes(ctx_http);
 
     if (!server_setup_features(ctx_http, params, mcp_mgr, tools, SERVER_ROLE_ROUTER)) {
         return 1;
     }
 
-    auto clean_up = [&models_routes, &mcp_mgr]() {
+    // the service socket: the router API without an API key, plus the service routes
+    std::optional<server_service> service;
+    if (!params.service_sock.empty()) {
+        service.emplace();
+        if (!service->init(params, *models_routes, register_router_routes, ex_wrapper, []() { llama_server_terminate(); })) {
+            return 1;
+        }
+    }
+
+    auto clean_up = [&]() {
         SRV_INF("%s: cleaning up before exit...\n", __func__);
         // stop the session GC first, it finalizes live sessions and wakes pending readers
         server_stream_session_manager_stop();
         if (models_routes.has_value()) {
             models_routes->stopping.store(true); // maybe redundant, but just to be safe
             models_routes->models.unload_all();
+        }
+        if (service.has_value()) {
+            service->shutdown();
         }
         mcp_mgr.shutdown();
         llama_backend_free();
@@ -559,6 +667,11 @@ static int server_run_router(common_params & params, int argc, char ** argv, con
         SRV_ERR("%s", "exiting due to HTTP server error\n");
         return 1;
     }
+    // the socket answers before /health does, so a client that saw the port up can use it
+    if (service.has_value() && !service->start()) {
+        clean_up();
+        return 1;
+    }
     ctx_http.is_ready.store(true);
 
     shutdown_handler = [&](int) {
@@ -567,6 +680,9 @@ static int server_run_router(common_params & params, int argc, char ** argv, con
             models_routes->stopping.store(true);
         }
         mcp_mgr.shutdown();
+        if (service.has_value()) {
+            service->stop();
+        }
         ctx_http.stop();
     };
 
@@ -580,8 +696,9 @@ static int server_run_router(common_params & params, int argc, char ** argv, con
         return 1;
     }
 
+    server_signal_handlers sig_handlers;
     if (opts.install_signal_handlers) {
-        server_install_signal_handlers();
+        sig_handlers.install();
     }
 
     server_connect connect_proc;
@@ -597,6 +714,18 @@ static int server_run_router(common_params & params, int argc, char ** argv, con
         SRV_WRN("%s", "      please only use presets that you can trust! Unknown presets may be unsafe\n");
     }
 
+    if (service.has_value()) {
+        try {
+            service->write_lock(ctx_http.port, argc, argv);
+        } catch (const std::exception & e) {
+            SRV_ERR("failed to write the service lock file: %s\n", e.what());
+            ctx_http.stop();
+            ctx_http.join();
+            clean_up();
+            return 1;
+        }
+    }
+
     ctx_http.join(); // keep the main thread alive
 
     // when the HTTP server stops, clean up and exit
@@ -610,15 +739,21 @@ static int server_run_router(common_params & params, int argc, char ** argv, con
 //
 
 static int server_run_instance(common_params & params, server_role & role, common_models_handler & models_handler, const server_run_opts & opts) {
-    // -hf / docker: download if needed and resolve the local path. a child resolves what the router downloaded
-    if (opts.resolve_model) {
-        try {
-            common_models_handler_apply(models_handler, params);
-        } catch (const std::exception & e) {
-            SRV_ERR("failed to download model: %s\n", e.what());
-            return 1;
+    // a router child reports its state to the router, a single-model server to its own /models/sse clients
+    const bool managed = role.is_managed_by_router();
+    const std::string model_name = server_get_model_name(params);
+    server_models_sse sse(/* replay_last */ true);
+    std::atomic<bool> sse_stopping = false;
+
+    auto notify = [&](const std::string & event, const json & data = nullptr) {
+        if (!managed) {
+            sse.notify(event, model_name, data);
         }
-    }
+    };
+    auto notify_status = [&](server_model_status status, json data = json::object()) {
+        data["status"] = server_model_status_to_string(status);
+        notify("status_change", data);
+    };
 
     // note: this is guaranteed to out-live ctx_http and tools
     server_mcp mcp_mgr;
@@ -639,37 +774,103 @@ static int server_run_instance(common_params & params, server_role & role, commo
         server_stream_make_get_handler(),
         server_stream_make_lookup_handler(),
         server_stream_make_delete_handler());
+    if (!managed) {
+        ctx_http.get("/models/sse", ex_wrapper(sse.make_handler([&sse_stopping]() {
+            return sse_stopping.load(std::memory_order_relaxed);
+        })));
+    }
 
     if (!server_setup_features(ctx_http, params, mcp_mgr, tools, SERVER_ROLE_INSTANCE)) {
         return 1;
     }
 
     // setup clean up function, to be called before exit
-    auto clean_up = [&ctx_http, &ctx_server, &mcp_mgr]() {
+    auto clean_up = [&ctx_http, &ctx_server, &mcp_mgr, &sse_stopping]() {
         SRV_INF("%s: cleaning up before exit...\n", __func__);
         // stop the session GC first, it finalizes live sessions and wakes pending readers
         server_stream_session_manager_stop();
+        sse_stopping.store(true); // disconnect the SSE clients
         ctx_http.stop();
         ctx_server.terminate();
         mcp_mgr.shutdown();
         llama_backend_free();
     };
 
-    // start the HTTP server before loading the model to be able to serve /health requests
+    // set before the model loads: a stop request during loading makes start_loop() return at once
+    shutdown_handler = [&](int) {
+        sse_stopping.store(true);
+        mcp_mgr.shutdown();
+        // this will unblock start_loop()
+        ctx_server.terminate();
+    };
+
+    // start the HTTP server before downloading and loading the model to be able to serve /health and /models/sse requests
     if (!ctx_http.start()) {
         clean_up();
         SRV_ERR("%s", "exiting due to HTTP server error\n");
         return 1;
     }
 
-    // setup communication child --> router if necessary
-    if (role.is_managed_by_router()) {
-        ctx_server.set_state_callback([&](server_state state, json payload) {
-            role.notify_to_router(server_state_to_str(state), payload);
-        });
+    // -hf / docker: download if needed and resolve the local path; a router child relays the transfer to the router, a single-model server to its own SSE clients
+    if (opts.resolve_model) {
+        json progress = json::object(); // url -> {done, total}, empty when nothing was downloaded
+        server_download_progress dl;
+        dl.on_progress = [&](const common_download_progress & p) {
+            if (p.total == 0) {
+                return; // not started yet, or found in the cache
+            }
+            progress[p.url] = {
+                {"done",  p.downloaded},
+                {"total", p.total},
+            };
+            if (managed) {
+                server_notify_download_progress(role, p);
+            } else {
+                notify("download_progress", {{"progress", progress}});
+            }
+        };
+        try {
+            common_models_handler_apply(models_handler, params, &dl);
+            if (!progress.empty()) {
+                if (managed) {
+                    // the router ends the download feed, the instance keeps loading the model
+                    server_notify_download_result(role, true);
+                } else {
+                    notify("download_finished");
+                }
+            }
+        } catch (const std::exception & e) {
+            SRV_ERR("failed to download model: %s\n", e.what());
+            if (managed) {
+                // unconditional: the router client must see the result even when no file was downloaded yet
+                server_notify_download_result(role, false);
+            }
+            notify("download_failed");
+            notify_status(SERVER_MODEL_STATUS_UNLOADED, {{"exit_code", 1}});
+            clean_up();
+            ctx_http.join();
+            return 1;
+        }
     }
 
+    // setup communication child --> router, or to the SSE clients
+    ctx_server.set_state_callback([&](server_state state, json payload) {
+        if (managed) {
+            role.notify_to_router(server_state_to_str(state), payload);
+            return;
+        }
+        switch (state) {
+            case SERVER_STATE_LOADING:  notify_status(SERVER_MODEL_STATUS_LOADING, {{"progress", payload}}); break;
+            case SERVER_STATE_READY:    notify_status(SERVER_MODEL_STATUS_LOADED);                           break; // wakeup from sleeping
+            case SERVER_STATE_SLEEPING: notify_status(SERVER_MODEL_STATUS_SLEEPING);                         break;
+            default:                                                                                         break;
+        }
+    });
+
+    notify_status(SERVER_MODEL_STATUS_LOADING);
+
     if (!ctx_server.load_model(params)) {
+        notify_status(SERVER_MODEL_STATUS_UNLOADED, {{"exit_code", 1}});
         clean_up();
         ctx_http.join();
         SRV_ERR("%s", "exiting due to model loading error\n");
@@ -681,14 +882,23 @@ static int server_run_instance(common_params & params, server_role & role, commo
 
     SRV_INF("%s", "model loaded\n");
 
-    shutdown_handler = [&](int) {
-        mcp_mgr.shutdown();
-        // this will unblock start_loop()
-        ctx_server.terminate();
-    };
+    json info = routes.get_model_info();
+    json memory;
+    if (const auto * ll_ctx = ctx_server.get_llama_context()) {
+        memory = server_model_memory(llama_n_ctx(ll_ctx), common_memory_breakdown_rows(ll_ctx)).to_json();
+    }
 
+    {
+        json data = {{"info", info}};
+        if (!memory.is_null()) {
+            data["memory"] = memory;
+        }
+        notify_status(SERVER_MODEL_STATUS_LOADED, data);
+    }
+
+    server_signal_handlers sig_handlers;
     if (opts.install_signal_handlers) {
-        server_install_signal_handlers();
+        sig_handlers.install();
     }
 
     server_connect connect_proc;
@@ -701,12 +911,11 @@ static int server_run_instance(common_params & params, server_role & role, commo
 
     // optionally, notify router server that this instance is ready
     std::thread monitor_thread;
-    if (role.is_managed_by_router()) {
+    if (managed) {
         monitor_thread = role.setup(shutdown_handler);
-        json info = routes.get_model_info();
         // the router tracks device memory from these reports
-        if (const auto * ll_ctx = ctx_server.get_llama_context()) {
-            info["memory"] = server_model_memory(llama_n_ctx(ll_ctx), common_memory_breakdown_rows(ll_ctx)).to_json();
+        if (!memory.is_null()) {
+            info["memory"] = memory;
         }
         role.notify_to_router(server_state_to_str(SERVER_STATE_READY), info);
     }

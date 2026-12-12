@@ -2,13 +2,6 @@
 
 #include "repack-cutlass-blockscaled.cuh"
 
-bool ggml_cuda_cutlass_compiled();
-
-bool ggml_cuda_cutlass_mul_mat_supported(
-        const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst);
-
-bool ggml_cuda_cutlass_mul_mat(
-        ggml_backend_cuda_context & ctx,
-        const ggml_tensor * src0,
-        const ggml_tensor * src1,
-        ggml_tensor * dst);
+#ifdef GGML_CUDA_CUTLASS
+bool ggml_cuda_mul_mat_cutlass(ggml_backend_cuda_context & ctx, ggml_tensor * up, ggml_tensor * gate, ggml_tensor * glu, const ggml_tensor * tmp = nullptr);
+#endif

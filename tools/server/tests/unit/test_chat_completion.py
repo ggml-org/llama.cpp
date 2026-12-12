@@ -238,6 +238,10 @@ def test_apply_chat_template():
     ({"type": "json_object", "schema": {"const": "42"}}, 6, "\"42\""),
     ({"type": "json_object", "schema": {"items": [{"type": "integer"}]}}, 10, "[ -3000 ]"),
     ({"type": "json_schema", "json_schema": {"schema": {"const": "foooooo"}}}, 10, "\"foooooo\""),
+    ({"type": "json_schema", "schema": {"const": "foooooo"}}, 10, "\"foooooo\""),
+    # the json_schema wrapper takes precedence over a top-level schema, even when its schema is {}
+    ({"type": "json_schema", "json_schema": {"schema": {"const": "foooooo"}}, "schema": {"const": "42"}}, 10, "\"foooooo\""),
+    ({"type": "json_schema", "json_schema": {"schema": {}}, "schema": {"type": "hiccup"}}, 10, ".+"),
     ({"type": "json_object"}, 10, "(\\{|John)+"),
     ({"type": "sound"}, 0, None),
     # invalid response format (expected to fail)
@@ -285,6 +289,23 @@ def test_completion_with_json_schema(jinja: bool, json_schema: dict, n_predicted
     assert res.status_code == 200, f'Expected 200, got {res.status_code}'
     choice = res.body["choices"][0]
     assert match_regex(re_content, choice["message"]["content"]), f'Expected {re_content}, got {choice["message"]["content"]}'
+
+
+@pytest.mark.parametrize("jinja", [False, True])
+def test_completion_with_server_json_schema(jinja: bool):
+    global server
+    server.jinja = jinja
+    server.json_schema = '{"const": "42"}'
+    server.start()
+    res = server.make_request("POST", "/chat/completions", data={
+        "max_tokens": 6,
+        "messages": [
+            {"role": "system", "content": "You are a coding assistant."},
+            {"role": "user", "content": "Write an example"},
+        ],
+    })
+    assert res.status_code == 200, f'Expected 200, got {res.status_code}'
+    assert match_regex("\"42\"", res.body["choices"][0]["message"]["content"])
 
 
 @pytest.mark.parametrize("jinja,grammar,n_predicted,re_content", [

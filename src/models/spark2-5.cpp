@@ -67,6 +67,7 @@ llama_model_spark2_5::graph::graph(const llm_graph_params & params) : llm_graph_
     const float kq_scale = 1.0f / sqrtf(float(n_embd_head));
 
     for (int il = 0; il < n_layer; ++il) {
+        res->t_layer_inp[il] = inpL;
         ggml_tensor * inpSA = inpL;
         ggml_tensor * cur = build_norm(inpL, model.layers[il].attn_norm, nullptr, LLM_NORM_RMS, il);
         cb(cur, "attn_norm", il);
@@ -83,9 +84,15 @@ llama_model_spark2_5::graph::graph(const llm_graph_params & params) : llm_graph_
         cb(Kcur, "Kcur_rope", il);
 
         cur = build_attn(inp_attn,
-                nullptr, nullptr, nullptr,
+                nullptr, nullptr,
                 Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, kq_scale, il);
         cb(cur, "attn_out", il);
+
+        if (il == n_layer - 1 && inp_out_ids) {
+            cur      = ggml_get_rows(ctx0, cur,      inp_out_ids);
+            attn_inp = ggml_get_rows(ctx0, attn_inp, inp_out_ids);
+            inpSA    = ggml_get_rows(ctx0, inpSA,    inp_out_ids);
+        }
 
         ggml_tensor * gate = build_lora_mm(model.layers[il].wqkv_gate, attn_inp);
         gate = ggml_sigmoid(ctx0, gate);
@@ -98,13 +105,8 @@ llama_model_spark2_5::graph::graph(const llm_graph_params & params) : llm_graph_
         cur = ggml_reshape_2d(ctx0, cur, n_embd_head * n_head_i, n_tokens_i);
         cb(cur, "attn_gated", il);
 
-        cur = build_lora_mm(model.layers[il].wo, cur, model.layers[il].wo_s);
+        cur = build_lora_mm(model.layers[il].wo, cur);
         cb(cur, "attn_out_proj", il);
-
-        if (il == n_layer - 1 && inp_out_ids) {
-            cur = ggml_get_rows(ctx0, cur, inp_out_ids);
-            inpSA = ggml_get_rows(ctx0, inpSA, inp_out_ids);
-        }
 
         ggml_tensor * ffn_inp = ggml_add(ctx0, cur, inpSA);
         cb(ffn_inp, "ffn_inp", il);
@@ -113,9 +115,9 @@ llama_model_spark2_5::graph::graph(const llm_graph_params & params) : llm_graph_
         cb(cur, "ffn_norm", il);
 
         cur = build_ffn(cur,
-                model.layers[il].ffn_up, nullptr, nullptr,
-                model.layers[il].ffn_gate, nullptr, nullptr,
-                model.layers[il].ffn_down, nullptr, nullptr,
+                model.layers[il].ffn_up, nullptr,
+                model.layers[il].ffn_gate, nullptr,
+                model.layers[il].ffn_down, nullptr,
                 nullptr,
                 LLM_FFN_GELU, LLM_FFN_PAR, il);
         cb(cur, "ffn_out", il);

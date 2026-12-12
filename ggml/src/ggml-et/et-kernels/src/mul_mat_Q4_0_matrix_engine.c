@@ -25,32 +25,11 @@
 #define A_L1_START 0   // L1 SCP lines  0..15 for A (activations)
 #define B_L1_START 16  // L1 SCP lines 16..31 for B (dequantized weights)
 
-// L2 SCP layout per minion (double-buffered dequant panel + sync counters).
+// L2 SCP layout per minion (double-buffered dequant panel).
 // panel = BLOCK_K k-lines x TILE_M m (FP32) = 32 * 64 = 2048 bytes, in TenB
 // [k][m] order: panel[k*TILE_M + m].
-#define SCP_PANEL_SIZE   (BLOCK_K * TILE_M * (uint64_t) sizeof(float))  // 2048
-#define SCP_READY_OFF    (2 * SCP_PANEL_SIZE)                           // 4096
-#define SCP_CONSUMED_OFF (SCP_READY_OFF + 64)                           // 4160
-#define SCP_PER_MINION   (SCP_CONSUMED_OFF + 64)                        // 4224
-
-// Signal a counter value to the other hart via L2 SCP.
-static inline void __attribute__((always_inline)) scp_signal(volatile uint32_t * flag, uint32_t value) {
-    *flag = value;
-    FENCE;
-    evict_to_l2((const void *) flag, 1, 64);
-    WAIT_CACHEOPS;
-}
-
-// Wait for a counter in L2 SCP to reach the expected value.
-static inline void __attribute__((always_inline)) scp_wait(volatile uint32_t * flag, uint32_t expected) {
-    while (1) {
-        evict_to_l2((const void *) flag, 1, 64);
-        WAIT_CACHEOPS;
-        if (*flag >= expected) {
-            return;
-        }
-    }
-}
+#define SCP_PANEL_SIZE (BLOCK_K * TILE_M * (uint64_t) sizeof(float))  // 2048
+#define SCP_PER_MINION (2 * SCP_PANEL_SIZE)                           // 4096
 
 // Dequantize one 32-element Q4_0 block of TILE_M weight rows into the FP32
 // panel, written directly in TenB [k][m] order: panel[k*TILE_M + m].
@@ -86,14 +65,13 @@ static inline void __attribute__((always_inline)) dequant_q4_0_panel(float *    
 
     char * pbase = (char *) panel;
     for (int j = 0; j < TILE_M; ++j) {
-        const block_q4_0 * blk       = (const block_q4_0 *) (src0_batch + (mb + j) * nb1_0) + kb_block;
-        uint32_t           scale_raw = (uint32_t) blk->d;
-        const uint8_t *    qs        = blk->qs;
-        char *             col       = pbase + j * 4;  // column m=j of the panel
+        const block_q4_0 * blk        = (const block_q4_0 *) (src0_batch + (mb + j) * nb1_0) + kb_block;
+        const uint32_t     scale_bits = fp16_to_fp32_bits(blk->d);
+        const uint8_t *    qs         = blk->qs;
+        char *             col        = pbase + j * 4;  // column m=j of the panel
 
         __asm__ volatile(
-            "fbcx.ps     f3, %[sb]      \n\t"  // broadcast fp16 scale bits
-            "fcvt.ps.f16 f3, f3         \n\t"  // -> d in all 8 lanes (fp32)
+            "fbcx.ps     f3, %[sb]      \n\t"  // broadcast d (fp32 bits) to all 8 lanes
 
             "fgb.ps      f4, f2(%[qs0]) \n\t"  // gather qs[0..7]
             "fandi.pi    f5, f4, 15     \n\t"  // low nibble
@@ -121,7 +99,7 @@ static inline void __attribute__((always_inline)) dequant_q4_0_panel(float *    
             "fmul.ps     f6, f6, f3     \n\t"
             "fscw.ps     f6, f1(%[c24]) \n\t"  // k=24..31 -> lines 24..31
             :
-            : [sb] "r"(scale_raw), [qs0] "r"(qs), [qs8] "r"(qs + 8), [c0] "r"(col), [c8] "r"(col + 8 * 64),
+            : [sb] "r"(scale_bits), [qs0] "r"(qs), [qs8] "r"(qs + 8), [c0] "r"(col), [c8] "r"(col + 8 * 64),
               [c16] "r"(col + 16 * 64), [c24] "r"(col + 24 * 64)
             : "f3", "f4", "f5", "f6", "memory");
     }
@@ -192,22 +170,17 @@ int entry_point(struct ggml_et_binary_params * params, void * env) {
     const int64_t kb_start          = k_split * k_steps_per_split;   // first block
     const int64_t kb_end            = kb_start + k_steps_per_split;  // one past last
 
-    // L2 SCP pointers for this minion's double-buffered panels + sync.
+    // L2 SCP pointers for this minion's double-buffered panels.
     uint64_t scp_base     = local_minion * SCP_PER_MINION;
     float *  scp_panel[2] = {
         (float *) et_shire_l2scp_local(scp_base),
         (float *) et_shire_l2scp_local(scp_base + SCP_PANEL_SIZE),
     };
-    volatile uint32_t * ready_ctr    = (volatile uint32_t *) et_shire_l2scp_local(scp_base + SCP_READY_OFF);
-    volatile uint32_t * consumed_ctr = (volatile uint32_t *) et_shire_l2scp_local(scp_base + SCP_CONSUMED_OFF);
 
     // ================================================================
     // Hart 1: Q4_0 weight dequant producer
     // ================================================================
     if (is_hart1) {
-        scp_signal(ready_ctr, 0);
-        scp_signal(consumed_ctr, 0);
-
         uint32_t chunk_id = 0;
 
         for (int64_t tile = (int64_t) shire_id + local_tile_idx * NUM_COMPUTE_SHIRES; tile < base_tiles;
@@ -229,20 +202,26 @@ int entry_point(struct ggml_et_binary_params * params, void * env) {
             for (int64_t kb = kb_start; kb < kb_end; ++kb) {
                 int buf = chunk_id & 1;
 
-                // Back-pressure: wait for hart 0 to finish with this buffer.
+                // Back-pressure via FCC 0 (avoids FLB 0 aliasing with uberkernel barriers).
                 if (chunk_id >= 2) {
-                    scp_wait(consumed_ctr, chunk_id - 1);
+                    et_sem_wait(ET_BARRIER_MINION);
                 }
 
                 dequant_q4_0_panel(scp_panel[buf], src0_batch, mb, kb, nb1_0);
 
                 FENCE;
-                flush_to_l2(scp_panel[buf], BLOCK_K, 64);
+                flush_to_l2_multi(scp_panel[buf], BLOCK_K, 64);
                 WAIT_CACHEOPS;
 
+                et_sem_post(ET_BARRIER_MINION);
                 chunk_id++;
-                scp_signal(ready_ctr, chunk_id);
             }
+        }
+
+        // Drain the up to 2 unconsumed FCC 0 credits from the wait-skip on chunks 0 and 1.
+        uint32_t drain = (chunk_id < 2) ? chunk_id : 2;
+        for (uint32_t d = 0; d < drain; ++d) {
+            et_sem_wait(ET_BARRIER_MINION);
         }
 
         FENCE;
@@ -260,11 +239,6 @@ int entry_point(struct ggml_et_binary_params * params, void * env) {
     ucache_control(1, REP_RATE, CACHEOP_MAX);
 #endif
     CLEAR_TENSOR_ERROR;
-
-    evict_to_l2((const void *) ready_ctr, 1, 64);
-    WAIT_CACHEOPS;
-    evict_to_l2((const void *) consumed_ctr, 1, 64);
-    WAIT_CACHEOPS;
 
     uint32_t chunk_id = 0;
 
@@ -307,8 +281,7 @@ int entry_point(struct ggml_et_binary_params * params, void * env) {
             int buf = chunk_id & 1;
 
             // Wait for hart 1 to finish dequantizing this block.
-            chunk_id++;
-            scp_wait(ready_ctr, chunk_id);
+            et_sem_wait(ET_BARRIER_MINION);
 
             // Two FMA passes over the 32-wide block (16 K-cols each).
             for (int half = 0; half < 2; ++half) {
@@ -337,7 +310,8 @@ int entry_point(struct ggml_et_binary_params * params, void * env) {
             }
 
             // Signal that this buffer is free for hart 1 to reuse.
-            scp_signal(consumed_ctr, chunk_id);
+            et_sem_post(ET_BARRIER_MINION);
+            chunk_id++;
         }
 
         // K-split ring reduce.

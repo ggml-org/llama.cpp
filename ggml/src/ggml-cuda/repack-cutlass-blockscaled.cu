@@ -1,276 +1,151 @@
 #include "repack-cutlass-blockscaled.cuh"
 
+#ifdef GGML_CUDA_CUTLASS
 #include <climits>
 #include <cstring>
 
 bool ggml_cuda_repack_is_cutlass_blockscaled(const ggml_tensor * tensor) {
-    if (tensor == nullptr || tensor->buffer == nullptr || tensor->extra == nullptr ||
-        !ggml_backend_buft_is_cuda_repacked(ggml_backend_buffer_get_type(tensor->buffer))) {
+    return ggml_cuda_is_repacked(tensor) && tensor->extra &&
+        static_cast<const ggml_cuda_repack_metadata *>(tensor->extra)->type == GGML_CUDA_REPACK_TYPE_CUTLASS_BLOCKSCALED;
+}
+
+bool ggml_cuda_cutlass_get_weight_layout(const ggml_tensor * tensor, ggml_cuda_cutlass_weight_layout & layout) {
+    if (!tensor || tensor->ne[3] != 1 || tensor->ne[2] < 1 || tensor->ne[2] > 1024 ||
+        (tensor->type != GGML_TYPE_NVFP4 && (tensor->type != GGML_TYPE_MXFP4 || tensor->ne[2] == 1)) ||
+        tensor->ne[0] <= 0 || tensor->ne[0] > INT_MAX - MATRIX_ROW_PADDING ||
+        tensor->ne[1] <= 0 || tensor->ne[1] > INT_MAX - 128 || tensor->ne[0] % ggml_blck_size(tensor->type) != 0) {
+        return false;
+    }
+    const ggml_tensor * src = tensor->view_src;
+    if (src && (tensor->view_offs || tensor->type != src->type || !ggml_are_same_shape(tensor, src) ||
+                !ggml_are_same_stride(tensor, src) || !ggml_cuda_repack_is_cutlass_blockscaled(src))) {
         return false;
     }
 
-    const auto * metadata = static_cast<const ggml_cuda_repack_metadata *>(tensor->extra);
-    return metadata->type == GGML_CUDA_REPACK_TYPE_CUTLASS_BLOCKSCALED;
+    const int group_size = tensor->type == GGML_TYPE_NVFP4 ? QK_NVFP4_SUB : QK_MXFP4;
+    layout.experts             = int(tensor->ne[2]);
+    layout.k                   = int(tensor->ne[0]);
+    layout.k_padded            = GGML_PAD(layout.k, 128);
+    layout.rows                = int(tensor->ne[1]);
+    layout.rows_padded         = GGML_PAD(layout.rows, 128);
+    layout.scale_blocks        = layout.k / group_size;
+    layout.scale_blocks_padded = layout.k_padded / group_size;
+    layout.k_blocks            = layout.k / ggml_blck_size(tensor->type);
+    const int64_t stride = int64_t(layout.rows_padded) * layout.scale_blocks_padded;
+    if (stride > INT_MAX / layout.experts || !ggml_is_contiguous(tensor)) {
+        return false;
+    }
+    const size_t n_scales = size_t(stride) * layout.experts;
+    if (n_scales > (SIZE_MAX - 127) / (group_size / 2 + 2)) {
+        return false;
+    }
+
+    layout.size_values          = size_t(layout.rows) * layout.experts * (layout.k_padded / 2);
+    layout.offset_scales        = GGML_PAD(layout.size_values, size_t(128));
+    layout.size_scales          = size_t(n_scales);
+    layout.offset_scales_linear = layout.offset_scales + layout.size_scales;
+    layout.size_scales_linear   = size_t(layout.rows_padded) * layout.experts * layout.scale_blocks;
+    layout.size_allocation      = layout.offset_scales_linear + layout.size_scales_linear;
+    return true;
 }
 
-#ifdef GGML_CUDA_CUTLASS
-
-static __device__ __forceinline__ uint8_t cutlass_repack_nvfp4_value(const block_nvfp4 & block, int subblock, int element) {
-    constexpr int packed_bytes = QK_NVFP4_SUB / 2;
-    const uint8_t packed = block.qs[subblock * packed_bytes + element % packed_bytes];
-    return element < packed_bytes ? packed & 0x0F : packed >> 4;
+bool ggml_cuda_cutlass_weight_from_tensor(const ggml_tensor * tensor, ggml_cuda_cutlass_weight & weight) {
+    ggml_cuda_cutlass_weight_layout layout;
+    if (!ggml_cuda_repack_is_cutlass_blockscaled(tensor) || !tensor->data ||
+        !ggml_cuda_cutlass_get_weight_layout(tensor, layout)) {
+        return false;
+    }
+    const auto * base = static_cast<const uint8_t *>(tensor->data);
+    weight = { (const char *) base, base + layout.offset_scales, base + layout.offset_scales_linear, layout.k_padded };
+    return true;
 }
 
-static __global__ void cutlass_repack_nvfp4(const block_nvfp4 * source,
-                                          char *              values,
-                                          uint8_t *           scales,
-                                          uint8_t *           scales_linear,
-                                          int                 k_blocks,
-                                          int                 scale_blocks_padded,
-                                          int                 rows) {
-    const int64_t index    = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    const int64_t n        = (int64_t) rows * scale_blocks_padded;
-    if (index >= n) {
+// Both GEMM operands use the same permutation within each scale group.
+template <typename block_t, bool upload>
+static __global__ void copy_fp4_blocks(uint8_t * base, block_t * blocks, ggml_cuda_cutlass_weight_layout layout) {
+    constexpr int scales = offsetof(block_t, qs);
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= layout.rows * layout.experts * layout.k_blocks) {
         return;
     }
-
-    constexpr int subblocks    = QK_NVFP4 / QK_NVFP4_SUB;
-    constexpr int packed_bytes = QK_NVFP4_SUB / 2;
-    const int     scale_blocks = k_blocks * subblocks;
-    const int     scale_block  = index % scale_blocks_padded;
-    const int     row          = index / scale_blocks_padded;
-    uint8_t *     values_dst   = (uint8_t *) values + index * packed_bytes;
-    const int     k_base       = scale_block * QK_NVFP4_SUB;
-    if (k_base >= k_blocks * QK_NVFP4) {
-        memset(values_dst, 0, packed_bytes);
-        return;
+    const int row = i / layout.k_blocks;
+    const int col = i % layout.k_blocks;
+    const int64_t off = int64_t(row) * (layout.k_padded / 2) + col * sizeof(block_t::qs);
+    uint8_t * linear = base + layout.offset_scales_linear + scales*i;
+    uint8_t * tiled  = base + layout.offset_scales + layout.tiled_offset(row, scales*col);
+    if constexpr (upload) {
+        memcpy(base + off, blocks[i].qs, sizeof(blocks[i].qs));
+        memcpy(linear, &blocks[i], scales);
+        memcpy(tiled, &blocks[i], scales);
+    } else {
+        memcpy(blocks[i].qs, base + off, sizeof(blocks[i].qs));
+        memcpy(&blocks[i], linear, scales);
     }
-
-    const int subblock = (k_base % QK_NVFP4) / QK_NVFP4_SUB;
-    const block_nvfp4 block = source[(int64_t) row * k_blocks + k_base / QK_NVFP4];
-#    pragma unroll
-    for (int i = 0; i < packed_bytes; ++i) {
-        const uint8_t q0 = cutlass_repack_nvfp4_value(block, subblock, 2 * i);
-        const uint8_t q1 = cutlass_repack_nvfp4_value(block, subblock, 2 * i + 1);
-        values_dst[i]    = q0 | (q1 << 4);
-    }
-
-    const uint8_t scale = block.d[subblock];
-    scales[ggml_cuda_cutlass_blockscaled_scale_offset(row, scale_block, scale_blocks_padded)] = scale;
-    scales_linear[(int64_t) row * scale_blocks + scale_block] = scale;
 }
 
-static __global__ void cutlass_unpack_nvfp4(const char *    values,
-                                          const uint8_t * scales,
-                                          block_nvfp4 *   dst,
-                                          int             k_blocks,
-                                          int             scale_blocks_padded,
-                                          int             rows) {
-    const int64_t index = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    const int64_t n     = (int64_t) rows * k_blocks;
-    if (index >= n) {
+template <typename block_t>
+static __global__ void copy_fp4_bytes(
+        uint8_t * base, uint8_t * data, ggml_cuda_cutlass_weight_layout layout,
+        size_t offset, size_t size, size_t count, size_t stride, bool upload) {
+    const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= count) {
         return;
     }
-
-    const int     k_block = index % k_blocks;
-    const int     row     = index / k_blocks;
-    block_nvfp4 block = {};
-
-    constexpr int subblocks    = QK_NVFP4 / QK_NVFP4_SUB;
-    constexpr int packed_bytes = QK_NVFP4_SUB / 2;
-#    pragma unroll
-    for (int subblock = 0; subblock < subblocks; ++subblock) {
-        const int scale_block = k_block * subblocks + subblock;
-        const uint8_t * values_src = (const uint8_t *) values +
-            ((int64_t) row * scale_blocks_padded + scale_block) * packed_bytes;
-#        pragma unroll
-        for (int i = 0; i < packed_bytes; ++i) {
-            const int     first_element  = i;
-            const int     second_element = i + packed_bytes;
-            const uint8_t first_byte     = values_src[first_element / 2];
-            const uint8_t second_byte    = values_src[second_element / 2];
-            const uint8_t q0             = first_element % 2 == 0 ? first_byte & 0x0F : first_byte >> 4;
-            const uint8_t q1             = second_element % 2 == 0 ? second_byte & 0x0F : second_byte >> 4;
-            block.qs[subblock * packed_bytes + i] = q0 | (q1 << 4);
+    const size_t pos = offset + (i / size) * stride + i % size;
+    const size_t b   = pos / sizeof(block_t);
+    const int byte   = pos % sizeof(block_t);
+    const int row    = b / layout.k_blocks;
+    const int col    = b % layout.k_blocks;
+    uint8_t * ptr;
+    if (byte < int(offsetof(block_t, qs))) {
+        ptr = base + layout.offset_scales_linear + offsetof(block_t, qs)*b + byte;
+        if (upload) {
+            base[layout.offset_scales + layout.tiled_offset(row, offsetof(block_t, qs)*col + byte)] = data[i];
         }
-        const uint8_t scale = scales[
-            ggml_cuda_cutlass_blockscaled_scale_offset(row, scale_block, scale_blocks_padded)];
-        block.d[subblock] = scale;
+    } else {
+        ptr = base + size_t(row) * (layout.k_padded / 2) + col * sizeof(block_t::qs) + byte - offsetof(block_t, qs);
     }
-    dst[index] = block;
+    if (upload) {
+        *ptr = data[i];
+    } else {
+        data[i] = *ptr;
+    }
 }
 
-static bool cutlass_size_mul(size_t a, size_t b, size_t & result) {
-    if (a != 0 && b > SIZE_MAX / a) {
-        return false;
-    }
-    result = a * b;
-    return true;
-}
-
-bool ggml_cuda_cutlass_get_weight_layout(
-        const ggml_tensor * tensor, ggml_cuda_cutlass_weight_layout & layout) {
-    layout = {};
-    if (tensor != nullptr && tensor->view_src != nullptr) {
-        const ggml_tensor * src = tensor->view_src;
-        return tensor->view_offs == 0 && tensor->type == src->type &&
-            ggml_are_same_shape(tensor, src) && ggml_are_same_stride(tensor, src) &&
-            ggml_cuda_repack_is_cutlass_blockscaled(src) &&
-            ggml_cuda_cutlass_get_weight_layout(src, layout);
-    }
-    if (tensor == nullptr || tensor->type != GGML_TYPE_NVFP4 ||
-        !ggml_is_contiguous(tensor) || tensor->ne[0] <= 0 || tensor->ne[1] <= 0 ||
-        tensor->ne[2] != 1 || tensor->ne[3] != 1 || tensor->ne[0] > INT_MAX - 127 ||
-        tensor->ne[1] > INT_MAX - 127) {
-        return false;
-    }
-
-    if (tensor->ne[0] % QK_NVFP4 != 0) {
-        return false;
-    }
-
-    layout.k_padded            = GGML_PAD((int) tensor->ne[0], 128);
-    layout.rows_padded         = GGML_PAD((int) tensor->ne[1], 128);
-    layout.scale_blocks        = (int) tensor->ne[0] / QK_NVFP4_SUB;
-    layout.scale_blocks_padded = layout.k_padded / QK_NVFP4_SUB;
-    layout.k_blocks            = (int) tensor->ne[0] / QK_NVFP4;
-    layout.rows                = (int) tensor->ne[1];
-    if ((int64_t) layout.rows_padded * layout.scale_blocks_padded > INT_MAX) {
-        return false;
-    }
-    size_t values_elements;
-    size_t repack_elements;
-    size_t unpack_elements;
-    if (!cutlass_size_mul((size_t) layout.rows, (size_t) layout.k_padded, values_elements) ||
-        !cutlass_size_mul((size_t) layout.rows_padded, (size_t) layout.scale_blocks_padded, layout.size_scales) ||
-        !cutlass_size_mul((size_t) layout.rows_padded, (size_t) layout.scale_blocks, layout.size_scales_linear) ||
-        !cutlass_size_mul((size_t) layout.rows, (size_t) layout.scale_blocks_padded, repack_elements) ||
-        !cutlass_size_mul((size_t) layout.rows, (size_t) layout.k_blocks, unpack_elements) ||
-        repack_elements > (size_t) INT_MAX * 256 || unpack_elements > (size_t) INT_MAX * 256) {
-        return false;
-    }
-    layout.size_values = values_elements / 2;
-    if (layout.size_values > SIZE_MAX - 127) {
-        return false;
-    }
-    layout.offset_scales = GGML_PAD(layout.size_values, (size_t) 128);
-    if (layout.size_scales > SIZE_MAX - layout.offset_scales) {
-        return false;
-    }
-    const size_t scales_end = layout.offset_scales + layout.size_scales;
-    if (scales_end > SIZE_MAX - 127) {
-        return false;
-    }
-    layout.offset_scales_linear = GGML_PAD(scales_end, (size_t) 128);
-    if (layout.size_scales_linear > SIZE_MAX - layout.offset_scales_linear) {
-        return false;
-    }
-    layout.size_allocation = layout.offset_scales_linear + layout.size_scales_linear;
-    return layout.size_allocation >= ggml_nbytes(tensor);
-}
-
-bool ggml_cuda_cutlass_weight_from_tensor(
-        const ggml_tensor * tensor, ggml_cuda_cutlass_weight & weight) {
+template <typename block_t>
+static void copy_weight(const ggml_tensor * tensor, void * data, size_t offset, size_t size,
+        size_t n_copies, size_t stride, bool upload, cudaStream_t stream) {
     ggml_cuda_cutlass_weight_layout layout;
-    if (tensor == nullptr || tensor->buffer == nullptr || tensor->data == nullptr ||
-        !ggml_cuda_repack_is_cutlass_blockscaled(tensor) ||
-        !ggml_cuda_cutlass_get_weight_layout(tensor, layout)) {
-        return false;
-    }
-    GGML_ASSERT(static_cast<const ggml_cuda_repack_metadata *>(tensor->extra)->packed && "weight upload incomplete");
-    weight = {
-        (const char *) tensor->data,
-        (const uint8_t *) tensor->data + layout.offset_scales,
-        (const uint8_t *) tensor->data + layout.offset_scales_linear,
-        layout.k_padded,
-    };
-    return true;
-}
-
-bool ggml_cuda_cutlass_weight_supported(const ggml_tensor * tensor) {
-    ggml_cuda_cutlass_weight_layout layout;
-    return tensor != nullptr && tensor->buffer != nullptr &&
-        ggml_backend_buft_is_cuda_repacked(ggml_backend_buffer_get_type(tensor->buffer)) &&
-        ggml_cuda_cutlass_get_weight_layout(tensor, layout);
-}
-
-bool ggml_cuda_cutlass_pack_weight(
-        ggml_tensor * tensor, const void * canonical, cudaStream_t stream) {
-    ggml_cuda_cutlass_weight_layout layout;
-    if (tensor == nullptr || tensor->data == nullptr || canonical == nullptr ||
-        !ggml_cuda_cutlass_get_weight_layout(tensor, layout)) {
-        return false;
-    }
-
-    uint8_t * scales = (uint8_t *) tensor->data + layout.offset_scales;
-    uint8_t * scales_linear = (uint8_t *) tensor->data + layout.offset_scales_linear;
-    CUDA_CHECK(cudaMemsetAsync((char *) tensor->data + layout.size_values, 0,
-        layout.size_allocation - layout.size_values, stream));
+    GGML_ASSERT(ggml_cuda_cutlass_get_weight_layout(tensor, layout));
+    auto * base = static_cast<uint8_t *>(tensor->data);
     constexpr int threads = 256;
-    const int64_t n = (int64_t) layout.rows * layout.scale_blocks_padded;
-    const int64_t grid_64 = (n + threads - 1) / threads;
-    if (grid_64 > INT_MAX) {
-        return false;
+    GGML_ASSERT(size > 0 && n_copies > 0 && n_copies <= ggml_nbytes(tensor) / size);
+    const size_t count = size * n_copies;
+    if (offset == 0 && count == ggml_nbytes(tensor) && (n_copies == 1 || stride == size)) {
+        auto * blocks = static_cast<block_t *>(data);
+        const int grid = (layout.rows * layout.experts * layout.k_blocks - 1) / threads + 1;
+        if (upload) {
+            if (layout.k_padded != tensor->ne[0] || layout.rows_padded != layout.rows) {
+                CUDA_CHECK(cudaMemsetAsync(base, 0, layout.size_allocation, stream));
+            }
+            copy_fp4_blocks<block_t, true><<<grid, threads, 0, stream>>>(base, blocks, layout);
+        } else {
+            copy_fp4_blocks<block_t, false><<<grid, threads, 0, stream>>>(base, blocks, layout);
+        }
+    } else {
+        const unsigned int grid = unsigned((count - 1) / threads + 1);
+        copy_fp4_bytes<block_t><<<grid, threads, 0, stream>>>(base, static_cast<uint8_t *>(data), layout, offset, size, count, stride, upload);
     }
-    cutlass_repack_nvfp4<<<(int) grid_64, threads, 0, stream>>>(
-        (const block_nvfp4 *) canonical, (char *) tensor->data, scales, scales_linear, layout.k_blocks,
-        layout.scale_blocks_padded, layout.rows);
     CUDA_CHECK(cudaGetLastError());
-    return true;
 }
 
-bool ggml_cuda_cutlass_unpack_weight(
-        const ggml_tensor * tensor, void * canonical, cudaStream_t stream) {
-    ggml_cuda_cutlass_weight_layout layout;
-    if (tensor == nullptr || tensor->data == nullptr || canonical == nullptr ||
-        !ggml_cuda_cutlass_get_weight_layout(tensor, layout)) {
-        return false;
+void ggml_cuda_cutlass_copy_weight(const ggml_tensor * tensor, void * data, size_t offset, size_t size,
+        size_t n_copies, size_t stride, bool upload, cudaStream_t stream) {
+    if (tensor->type == GGML_TYPE_MXFP4) {
+        copy_weight<block_mxfp4>(tensor, data, offset, size, n_copies, stride, upload, stream);
+    } else {
+        copy_weight<block_nvfp4>(tensor, data, offset, size, n_copies, stride, upload, stream);
     }
-
-    constexpr int threads = 256;
-    const int64_t n = (int64_t) layout.rows * layout.k_blocks;
-    const int64_t grid_64 = (n + threads - 1) / threads;
-    if (grid_64 > INT_MAX) {
-        return false;
-    }
-    const uint8_t * scales = (const uint8_t *) tensor->data + layout.offset_scales;
-    cutlass_unpack_nvfp4<<<(int) grid_64, threads, 0, stream>>>(
-        (const char *) tensor->data, scales, (block_nvfp4 *) canonical, layout.k_blocks,
-        layout.scale_blocks_padded, layout.rows);
-    CUDA_CHECK(cudaGetLastError());
-    return true;
 }
 
-#else
-
-bool ggml_cuda_cutlass_get_weight_layout(
-        const ggml_tensor * tensor, ggml_cuda_cutlass_weight_layout & layout) {
-    GGML_UNUSED(tensor);
-    layout = {};
-    return false;
-}
-
-bool ggml_cuda_cutlass_weight_from_tensor(
-        const ggml_tensor * tensor, ggml_cuda_cutlass_weight & weight) {
-    GGML_UNUSED_VARS(tensor, weight);
-    return false;
-}
-
-bool ggml_cuda_cutlass_weight_supported(const ggml_tensor * tensor) {
-    GGML_UNUSED(tensor);
-    return false;
-}
-
-bool ggml_cuda_cutlass_pack_weight(
-        ggml_tensor * tensor, const void * canonical, cudaStream_t stream) {
-    GGML_UNUSED_VARS(tensor, canonical, stream);
-    return false;
-}
-
-bool ggml_cuda_cutlass_unpack_weight(
-        const ggml_tensor * tensor, void * canonical, cudaStream_t stream) {
-    GGML_UNUSED_VARS(tensor, canonical, stream);
-    return false;
-}
-
-#endif
+#endif // GGML_CUDA_CUTLASS
