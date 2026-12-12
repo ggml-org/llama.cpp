@@ -23,3 +23,6 @@ export const FILE_URI_PREFIX = `${UrlProtocol.FILE}//`;
 
 /** Matches the leading `[file:///abs/path](display)` link; not anchored to the end so trailing guidance may follow. */
 export const CWD_LINK_REGEX = /^\[file:\/\/([\s\S]*?)\]\(([\s\S]*?)\)/;
+
+/** Separates the segments of a path or URI. */
+export const PATH_SEPARATOR = '/';

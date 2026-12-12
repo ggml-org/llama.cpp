@@ -1509,7 +1509,7 @@ class ModelBase:
         return is_ple if self.ple_only else not is_ple
 
     def _has_fp8_source_scale(self, name: str) -> bool:
-        scale_names = (name + "_scale", name + "_scale_inv", name.removesuffix("weight") + "qscale_weight")
+        scale_names = (name + "_scale", name + "_scale_inv", name.removesuffix("weight") + "qscale_weight", name.removesuffix(".weight") + ".scale")
         return any(scale_name in self.model_tensors for scale_name in scale_names)
 
     def prepare_tensors(self):
@@ -2558,6 +2558,9 @@ class TextModel(ModelBase):
         if chkhsh == "ffdae2f611dc6903980be2fbb108467cb97376d7d03cd332bb7e2602f87fa1f1":
             # ref: https://huggingface.co/KRAFTON/Raon-1-mini-preview
             res = "raon"
+        if chkhsh == "01afdd8ef5978ceb978175f65f846c9773537eeb4ae45ab9c5242bd8bf2224a6":
+            # ref: https://huggingface.co/BILGEM-AI/Bilge-9B-base
+            res = "bilge"
 
         if res is None:
             logger.warning("\n")

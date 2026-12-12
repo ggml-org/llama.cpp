@@ -104,6 +104,10 @@ columns `k = 0..31` are split into 8 groups `g = k / 4` of 4 consecutive columns
   - **Dequantization**:
     In HVX/HMX kernels, each 4-bit index is looked up in the 16-entry non-linear table (`iq4_nl_to_fp16_lut`) to produce an FP16 value, then multiplied by the row scale `d`.
 
+- **IQ4_XS** (stored as `IQ4_NL` tiles, 576 bytes per tile):
+  - **Quants**: the 4-bit indices of the 32-element group, same layout as `IQ4_NL`.
+  - **Scales**: 32 FP16 values, storing `d * (ls - 32)` of the group for each row (rounded to FP16, so the tile is larger than `block_iq4_xs` and not bit-exact).
+
 - **MXFP4** (544 bytes per tile, `HTP_TENSOR_TILE_SIZE_MXFP4`):
   - **Quants** (bytes 0..511, 512 bytes):
     Same 4-K-grouped nibble layout as `Q4_0`, storing 4-bit OCP Microscaling FP4 (E2M1) values.
@@ -236,27 +240,55 @@ Writing high-performance operators for Hexagon requires following specific guide
   `dma_addr_t` tensor base address. This permits a 64-bit mapped base address on newer platforms while retaining 32-bit
   relative addressing.
 - The DMA queue is a strict FIFO where operations must be pushed and popped in strict order.
-- Follow the pipelined multi-buffering sequence properly (typically 2x to 16x buffering) so every push has a corresponding pop:
-
-  1. In the prologue, push initial DDR -> VTCM transfers to prime the pipeline.
-  2. In the loop body, wait for buffer N via DMA pop, launch HVX/HMX compute on buffer N, push VTCM -> DDR writeback of result N,
-     and push DDR -> VTCM prefetch of buffer N+2.
-  3. In the epilogue, pop all remaining in-flight transfers to drain the pipeline.
-
-- Because every push must be matched by a pop, `dma_queue_flush()` is not required when the pipeline sequence is followed
-  properly. Flushing is only used in rare exceptions where a batch of operations is pushed without individual pops.
-- Use the DMA queue interface from [`dma-queue.h`](../../../ggml/src/ggml-hexagon/htp/dma-queue.h)
-  (`dma_queue_push()`, `dma_queue_pop()`, and `dma_queue_flush()`).
-- For new simple ops, prefer the generic double-buffered pipeline drivers in
+- **Default (`dma-pipeline.h`)**: for most ops, use the generic double-buffered pipeline drivers in
   [`dma-pipeline.h`](../../../ggml/src/ggml-hexagon/htp/dma-pipeline.h) (`dma_pipe_io_run`, `dma_pipe_in_run`,
-  `dma_pipe_out_run`), which use dummy pushes, `dma_queue_pop().src`/`.dst` slot recycling, and `dma_queue_flush()`
-  at the end of the op. See [`cumsum-ops.c`](../../../ggml/src/ggml-hexagon/htp/cumsum-ops.c),
+  `dma_pipe_out_run`) instead of rolling a custom DMA loop. They handle dummy output pushes,
+  `dma_queue_pop().src`/`.dst` slot recycling, and epilogue draining automatically. See
+  [`cumsum-ops.c`](../../../ggml/src/ggml-hexagon/htp/cumsum-ops.c),
   [`diag-ops.c`](../../../ggml/src/ggml-hexagon/htp/diag-ops.c), and
   [`pad-ops.c`](../../../ggml/src/ggml-hexagon/htp/pad-ops.c) for reference implementations.
+- **Custom pipelines (matmul, Flash Attention, GDN)**: only when a multi-stage or HMX-overlapped op does not fit
+  `dma-pipeline.h`, use [`dma-queue.h`](../../../ggml/src/ggml-hexagon/htp/dma-queue.h) directly and follow a strict
+  **prologue / steady-state loop / epilogue** structure so every push has a matching pop:
+  1. **Prologue**: guard `if (n == 0) return;`, prime all initial inputs and pipeline stages before the loop, and push zero-nrows dummy output descriptors (`dma_queue_push(q, dma_make_data(0, out_buf), 0, 0, 0, 0)`) to establish a fixed FIFO invariant on loop entry.
+  2. **Main loop**: pop free output slot (dummy on initial iterations) and next input, run compute, push current output, and prefetch next input (`if (i + K < n)`). Do **not** fold pipeline priming or draining into the main loop with `if (i == 0)`, `if (i > 0)`, or `if (i >= 2)` branches.
+  3. **Epilogue**: drain the remaining in-flight compute and DMA ops with no `if (n >= 2)` branches.
+
+  ```c
+  // GOOD: prologue primes inputs + dummy outputs; main loop is uniform
+  if (n == 0) return;
+  dma_queue_push(q, dma_make_data(0, out[0]), 0, 0, 0, 0); // dummy output
+  dma_queue_push(q, dma_make_data(in[0], src0), ...);
+  if (1 < n) {
+      dma_queue_push(q, dma_make_data(0, out[1]), 0, 0, 0, 0); // dummy output
+      dma_queue_push(q, dma_make_data(in[1], src1), ...);
+  }
+  for (uint32_t i = 0; i < n; ++i) {
+      void * obuf = (void *) dma_queue_pop(q).src;
+      void * ibuf = (void *) dma_queue_pop(q).dst;
+      compute(obuf, ibuf);
+      dma_queue_push(q, dma_make_data(dst_i, obuf), ...);
+      if (i + 2 < n) dma_queue_push(q, dma_make_data(ibuf, src_p2), ...);
+  }
+  dma_queue_flush(q); // drain remaining output(s)
+
+  // BAD: priming folded into the loop with index branches
+  for (uint32_t i = 0; i < n; ++i) {
+      if (i == 0) { ... } else { ... if (i >= 2) dma_queue_pop(q); ... }
+  }
+  ```
+
+- Because every push must be matched by a pop, `dma_queue_flush()` is only needed at the epilogue when draining a
+  variable number of remaining outputs (e.g. 1 vs 2) or in rare cases where a batch is pushed without individual pops.
 
 ### Avoid Scalar Reads and Writes to VTCM
 
 - Access VTCM data using DMA transfers or HVX/HMX vector instructions rather than scalar reads and writes.
+
+### Avoid HVX-to-Scalar Extracts in Hot Loops
+
+- Avoid `Q6_R_vextract_VR` inside inner compute loops. Moving values across the HVX-to-scalar boundary stalls the vector pipeline and forces scalar re-splats.
+- Keep intermediate reductions, scales, and masks in HVX vector registers using shuffles, rotates (`Q6_V_vror_VR`), broadcasts (`hvx_vec_repl_*`), and vector predicates instead.
 
 ### Avoid Scalar Division in Inner Loops
 
@@ -303,6 +335,12 @@ Writing high-performance operators for Hexagon requires following specific guide
   ```
 
 - Keep worker functions independent and re-entrant. Worker threads should only operate on their designated chunk of rows or elements.
+
+### Worker Stack Budget and `ddr_spad`
+
+- Worker threads run with a 16 KB stack (`WORK_QUEUE_STACK_SIZE`), and op dispatch can execute on the dspqueue callback thread which also has a small stack.
+- Never place multi-KB scratch arrays on the stack; audit compiled `allocframe` sizes via `hexagon-llvm-objdump` when adding local buffers.
+- For multi-KB L1D/L2-cached scratch, allocate from `octx->ctx->ddr_spad_base` (`HTP_DDR_SPAD_SIZE` = 512 KB), using 128-byte aligned slices per worker index `i` when accessed from worker threads.
 
 ### Avoid Redundant Defensive NULL Checks
 
@@ -353,18 +391,19 @@ Writing high-performance operators for Hexagon requires following specific guide
 
 ### Binary Inspection and Spill Analysis
 
-Use [`scripts/snapdragon/ggml-hexagon-inspect.py`](../../../scripts/snapdragon/ggml-hexagon-inspect.py) to audit Hexagon binaries for register
-spills, unexpected float promotions, or disassembly:
+Use [`scripts/snapdragon/ggml-hexagon-inspect.py`](../../../scripts/snapdragon/ggml-hexagon-inspect.py) to audit Hexagon binaries for register spills, unexpected float promotions, software divisions, or disassembly:
 
-- Always verify that compute kernels have zero in-loop vector spills (`--spills --strict`) and no float promotions (`--promotions`).
+- Minimize in-loop vector spills (`--spills`), especially `[V-ROUNDTRIP!]` store/load pairs (`--strict-stores-only`), and verify zero in-loop float promotions (`--promotions`) and software divisions (`--swdiv`).
+- Do **not** chase spills at the expense of VLIW packet count. A `v-readonly` reload of a hoisted constant hits L1D on a load slot in parallel with HVX ALU ops, whereas rematerializing constants or inserting `asm volatile` barriers inhibits scheduling and VLIW packetization. A ~1-2% packet increase may be acceptable when eliminating real roundtrip spills, but larger packet increases typically add net overhead - always check packet count and benchmark before keeping a spill-reduction change.
 - Avoid excessive loop unrolling (`#pragma unroll`), which increases register pressure and causes spills.
 
 ```bash
 # Check for vector and scalar register spills
 python3 scripts/snapdragon/ggml-hexagon-inspect.py --spills --strict --func "^compute_"
 
-# Check for float promotions
+# Check for float promotions and software divisions
 python3 scripts/snapdragon/ggml-hexagon-inspect.py --promotions --func "^compute_"
+python3 scripts/snapdragon/ggml-hexagon-inspect.py --swdiv --func "^compute_"
 
 # Disassemble with annotated loops and spill markers
 python3 scripts/snapdragon/ggml-hexagon-inspect.py --disasm compute_same_shape_div_f32

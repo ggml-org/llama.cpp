@@ -7,6 +7,10 @@ export const IMAGE = {
 	MEGAPIXELS_TO_PIXELS: 1_000_000
 } as const;
 
+/** What a screen reader calls an image that opens the slideshow at itself. */
+export const IMAGE_PREVIEW_LABEL = (name?: string): string =>
+	name ? `Preview ${name}` : 'Preview image';
+
 /**
  * JPEG and EXIF binary format constants for orientation parsing.
  */

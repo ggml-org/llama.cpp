@@ -1,10 +1,10 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-vi.mock('$app/navigation', () => ({ goto: vi.fn() }));
+vi.mock('#lib/utils/navigation.ts', () => ({ goto: vi.fn() }));
 
 import { CONVERSATION_TABS_LOCALSTORAGE_KEY, NEW_CHAT_TAB_ID } from '#lib/constants/index.ts';
 import { TabsStore } from '#lib/stores/tabs.svelte.ts';
-import { goto } from '$app/navigation';
+import { goto } from '#lib/utils/navigation.ts';
 
 const gotoMock = vi.mocked(goto);
 

@@ -91,6 +91,7 @@
 	--color-accent-foreground: var(--fg-default);
 	--color-destructive: var(--fg-danger);
 	--color-border: var(--line-default);
+	--color-divider: var(--line-divider);
 	--color-input: var(--line-field);
 	--color-ring: var(--line-focus);
 }

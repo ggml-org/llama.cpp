@@ -1,11 +1,9 @@
-// Guards the two Settings > Display toggles that drive the default expansion of
-// a tool call block.
+// Guards the one Settings > Messages switch that drives the default expansion of a
+// tool call block.
 //
-// "Show tool call in progress" mirrors "Show thought in progress": a call is
-// expanded by default only while it is in flight and folds back on its own once
-// the result lands. "Always show tool call content" is the one that keeps
-// finished calls open and wins on its own. A manual toggle always overrides the
-// default, in both directions.
+// "Show work in progress" expands a call by default only while it is in flight, and
+// folds it back on its own once the result lands; a finished call stays closed until
+// it is pointed at. A manual toggle always overrides the default, in both directions.
 
 import ChatMessageAgentTrace from '#lib/components/app/chat/ChatMessages/ChatMessageAgentTrace.svelte';
 import { COLLAPSIBLE_TRANSITION_MS, SETTINGS_KEYS } from '#lib/constants/index.ts';
@@ -55,16 +53,9 @@ function toolResultMessage(): DatabaseMessage {
 	};
 }
 
-function setSettings({
-	alwaysShow,
-	inProgress
-}: {
-	alwaysShow: boolean;
-	inProgress: boolean;
-}): void {
+function setSettings({ inProgress }: { inProgress: boolean }): void {
 	settingsStore.updateMultipleConfig({
-		[SETTINGS_KEYS.ALWAYS_SHOW_TOOL_CALL_CONTENT]: alwaysShow,
-		[SETTINGS_KEYS.SHOW_TOOL_CALL_IN_PROGRESS]: inProgress
+		[SETTINGS_KEYS.SHOW_WORK_IN_PROGRESS]: inProgress
 	});
 }
 
@@ -77,7 +68,7 @@ async function waitForCollapse(): Promise<void> {
 	await tick();
 }
 
-async function collapseBlock(screen: { container: Element }): Promise<void> {
+async function toggleBlock(screen: { container: Element }): Promise<void> {
 	const trigger = screen.container.querySelector(TRIGGER_SELECTOR);
 
 	if (!(trigger instanceof HTMLButtonElement)) throw new Error('trigger not found');
@@ -86,13 +77,13 @@ async function collapseBlock(screen: { container: Element }): Promise<void> {
 	await tick();
 }
 
-describe('Show tool call in progress', () => {
+describe('Show work in progress', () => {
 	beforeEach(() => {
-		setSettings({ alwaysShow: false, inProgress: false });
+		setSettings({ inProgress: false });
 	});
 
 	it('expands a call that is still executing when the setting is on', async () => {
-		setSettings({ alwaysShow: false, inProgress: true });
+		setSettings({ inProgress: true });
 
 		const { container } = render(ChatMessageAgentTrace, {
 			isLastAssistantMessage: true,
@@ -122,7 +113,7 @@ describe('Show tool call in progress', () => {
 	});
 
 	it('folds the call back when its result arrives', async () => {
-		setSettings({ alwaysShow: false, inProgress: true });
+		setSettings({ inProgress: true });
 
 		const screen = render(ChatMessageAgentTrace, {
 			isLastAssistantMessage: true,
@@ -151,7 +142,7 @@ describe('Show tool call in progress', () => {
 	});
 
 	it('keeps the manual choice once the result arrives', async () => {
-		setSettings({ alwaysShow: false, inProgress: true });
+		setSettings({ inProgress: true });
 
 		const screen = render(ChatMessageAgentTrace, {
 			isLastAssistantMessage: true,
@@ -163,7 +154,7 @@ describe('Show tool call in progress', () => {
 		await tick();
 
 		// Collapsed by hand while running, so the result must not reopen it.
-		await collapseBlock(screen);
+		await toggleBlock(screen);
 
 		screen.rerender({
 			isLastAssistantMessage: true,
@@ -177,10 +168,8 @@ describe('Show tool call in progress', () => {
 		expect(textOf(screen.container)).not.toContain(RESULT_BODY);
 	});
 
-	it('still expands a finished call when "always show" is on', async () => {
-		setSettings({ alwaysShow: true, inProgress: false });
-
-		const { container } = render(ChatMessageAgentTrace, {
+	it('opens a finished call when its trigger is pointed at', async () => {
+		const screen = render(ChatMessageAgentTrace, {
 			isLastAssistantMessage: true,
 			isStreaming: true,
 			message: assistantMessage(),
@@ -189,11 +178,16 @@ describe('Show tool call in progress', () => {
 
 		await tick();
 
-		expect(textOf(container)).toContain(RESULT_BODY);
+		// Nothing keeps a finished call open by itself anymore.
+		expect(textOf(screen.container)).not.toContain(RESULT_BODY);
+
+		await toggleBlock(screen);
+
+		expect(textOf(screen.container)).toContain(RESULT_BODY);
 	});
 
 	it('lets a manual collapse win over the in-progress default', async () => {
-		setSettings({ alwaysShow: false, inProgress: true });
+		setSettings({ inProgress: true });
 
 		const screen = render(ChatMessageAgentTrace, {
 			isLastAssistantMessage: true,
@@ -206,7 +200,7 @@ describe('Show tool call in progress', () => {
 
 		expect(textOf(screen.container)).toContain(PENDING_BODY);
 
-		await collapseBlock(screen);
+		await toggleBlock(screen);
 		await waitForCollapse();
 
 		expect(textOf(screen.container)).not.toContain(PENDING_BODY);
@@ -224,7 +218,7 @@ describe('Show tool call in progress', () => {
 
 		expect(textOf(screen.container)).not.toContain(PENDING_BODY);
 
-		await collapseBlock(screen);
+		await toggleBlock(screen);
 
 		expect(textOf(screen.container)).toContain(PENDING_BODY);
 	});
