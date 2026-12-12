@@ -1976,6 +1976,11 @@ llm_graph_amax_src1 llm_graph_context::build_amax_src1_f16(
     return result;
 }
 
+bool llm_graph_context::use_amax_for_down(const ggml_tensor * w) const {
+    GGML_UNUSED(w);
+    return false;
+}
+
 ggml_tensor * llm_graph_context::build_lora_mm_id(
           ggml_tensor * w,   // ggml_tensor * as
           ggml_tensor * cur, // ggml_tensor * b
@@ -2350,7 +2355,15 @@ ggml_tensor * llm_graph_context::build_ffn(
     }
 
     if (down) {
+        llm_graph_amax_src1 amax_src1 = { nullptr, nullptr };
+        if (use_amax_for_down(down)) {
+            amax_src1 = build_amax_src1_f16(cur);
+            cur = amax_src1.res;
+        }
         cur = build_lora_mm(down, cur);
+        if (amax_src1.scale_s) {
+            cur = ggml_mul(ctx0, cur, amax_src1.scale_s);
+        }
     }
 
     if (down_b) {
@@ -2739,7 +2752,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         //       ggml_prec_set_src(experts, GGML_PREC_BF16, 1);
         //       the amax op cannot be split across devices, so these architectures are denied -sm tensor [TAG_MOE_AMAX_SCALE]
         //       ref: https://github.com/ggml-org/llama.cpp/pull/30656#issuecomment-6269597922
-        const bool use_amax = llm_arch_mmid_down_bf16(arch) && prec_policy.get_src1(down_exps) != GGML_PREC_BF16;
+        const bool use_amax = use_amax_for_down(down_exps) || (llm_arch_mmid_down_bf16(arch) && prec_policy.get_src1(down_exps) != GGML_PREC_BF16);
 
         llm_graph_amax_src1 amax_src1 = { nullptr, nullptr };
 

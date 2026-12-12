@@ -1238,6 +1238,11 @@ struct llm_graph_context {
     llm_graph_amax_src1 build_amax_src1_f16(
               ggml_tensor * cur) const;
 
+protected:
+    // whether to use the amax workaround for ffn_down / ffn_down_exps
+    virtual bool use_amax_for_down(const ggml_tensor * w) const;
+
+public:
     ggml_tensor * build_norm(
              ggml_tensor * cur,
              ggml_tensor * mw,
