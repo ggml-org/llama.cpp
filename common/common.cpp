@@ -1729,6 +1729,11 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
     mparams.no_alloc                    = params.no_alloc;
     mparams.load_mtp                    = params.load_mtp || std::find(params.speculative.types.begin(), params.speculative.types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.speculative.types.end();
 
+    // process-wide, not a model parameter
+    if (params.hugepages) {
+        ggml_backend_cpu_set_hugepages(true);
+    }
+
     return mparams;
 }
 

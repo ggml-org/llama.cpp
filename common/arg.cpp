@@ -2694,6 +2694,14 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_LOAD_MODE"));
     add_opt(common_arg(
+        {"--hugepages"},
+        {"--no-hugepages"},
+        string_format("whether to use 2 MiB transparent huge pages for the CPU buffer type, incl. KV cache; mmap-ed weights are not affected, use --load-mode none or dio for those (Linux only) (default: %s)", params.hugepages ? "enabled" : "disabled"),
+        [](common_params & params, bool value) {
+            params.hugepages = value;
+        }
+    ).set_env("LLAMA_ARG_HUGEPAGES"));
+    add_opt(common_arg(
         {"-lzm", "--lazy-mode"}, "MODE",
         "on-demand reading of certain tensors, for example per-layer embeddings (default: auto)\n"
         "- on: read the rows of such tensors from disk on demand instead of keeping them resident (requires mmap)\n"
