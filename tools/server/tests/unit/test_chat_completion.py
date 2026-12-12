@@ -648,3 +648,130 @@ def test_verbose_debug():
             assert "Book" in res.body["__verbose"]["prompt"]
         else:
             assert "__verbose" not in res.body
+
+
+def test_chat_checkpoint_first_user_after_earlier_checkpoint():
+    global server
+    server = ServerPreset.tinylfm3omni()
+    server.n_slots = 2
+    server.n_ctx = 4096
+    server.n_batch = 128
+    server.n_ubatch = 128
+    server.cache_ram = 0
+    server.jinja = True
+    server.reasoning = "off"
+    server.temperature = 0.0
+    server.start()
+
+    system_prompt = (
+        "You are a precise assistant. "
+        + " ".join(f"rule_{i}" for i in range(45))
+    )
+
+    def chat(slot_id, messages):
+        res = server.make_request("POST", "/v1/chat/completions", data={
+            "messages": messages,
+            "max_tokens": 1,
+            "temperature": 0.0,
+            "cache_prompt": True,
+            "id_slot": slot_id,
+        })
+        assert res.status_code == 200
+        return res.body["timings"]
+
+    # Measure the exact shared system-prompt checkpoint position on a clean slot
+    chat(0, [
+        {"role": "system", "content": system_prompt},
+        {"role": "user", "content": "baseline turn one"},
+    ])
+    expected_cache_n = chat(0, [
+        {"role": "system", "content": system_prompt},
+        {"role": "user", "content": "baseline turn two"},
+    ])["cache_n"]
+    assert expected_cache_n > 64
+
+    # Plant an earlier checkpoint strictly inside the shared system prompt on slot 1
+    res = server.make_request("POST", "/apply-template", data={
+        "messages": [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": "seed"},
+        ],
+    })
+    assert res.status_code == 200
+    toks = server.make_request("POST", "/tokenize", data={"content": res.body["prompt"]})
+    assert toks.status_code == 200
+    prefix_short = toks.body["tokens"][: expected_cache_n - 16]
+    seed_res = server.make_request("POST", "/completion", data={
+        "prompt": prefix_short,
+        "n_predict": 1,
+        "temperature": 0.0,
+        "cache_prompt": True,
+        "id_slot": 1,
+    })
+    assert seed_res.status_code == 200
+
+    # A multi-turn chat request must still place a checkpoint at the first user boundary
+    # even though slot 1 already holds an earlier checkpoint within checkpoint_min_step
+    chat(1, [
+        {"role": "system", "content": system_prompt},
+        {"role": "user", "content": "turn1 " + " ".join(f"u{j}" for j in range(30))},
+        {"role": "assistant", "content": "turn1 " + " ".join(f"a{j}" for j in range(30))},
+        {"role": "user", "content": "turn1 final"},
+    ])
+    t = chat(1, [
+        {"role": "system", "content": system_prompt},
+        {"role": "user", "content": "turn2 " + " ".join(f"v{j}" for j in range(30))},
+        {"role": "assistant", "content": "turn2 " + " ".join(f"b{j}" for j in range(30))},
+        {"role": "user", "content": "turn2 final"},
+    ])
+    assert t["cache_n"] == expected_cache_n
+
+
+def test_chat_checkpoint_parallel_slots_shared_system_prompt():
+    global server
+    server = ServerPreset.tinylfm3omni()
+    server.n_slots = 8
+    server.n_ctx = 8192
+    server.n_batch = 128
+    server.n_ubatch = 128
+    server.cache_ram = 0
+    server.jinja = True
+    server.reasoning = "off"
+    server.temperature = 0.0
+    server.start()
+
+    system_prompt = (
+        "You are a precise assistant. "
+        + " ".join(f"rule_{i}" for i in range(45))
+    )
+
+    def send_slot(wave, slot_id, mid_words):
+        tag = f"w{wave}s{slot_id}"
+        res = server.make_request("POST", "/v1/chat/completions", data={
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": f"{tag} " + " ".join(f"u{j}" for j in range(mid_words))},
+                {"role": "assistant", "content": f"{tag} " + " ".join(f"a{j}" for j in range(mid_words))},
+                {"role": "user", "content": f"{tag} final question ok"},
+            ],
+            "max_tokens": 1,
+            "temperature": 0.0,
+            "cache_prompt": True,
+            "id_slot": slot_id,
+        })
+        assert res.status_code == 200
+        return res.body["timings"]["cache_n"]
+
+    mid_lens = [22, 8, 22, 8, 22, 8, 22, 8]
+    waves = []
+    for wave in (1, 2, 3):
+        cache_ns = parallel_function_calls([
+            (send_slot, (wave, slot_id, mid_lens[slot_id]))
+            for slot_id in range(8)
+        ])
+        waves.append(cache_ns)
+
+    expected_cache_n = max(waves[1])
+    assert expected_cache_n > 64
+    assert all(c == expected_cache_n for c in waves[1]), f"Wave 2 missed shared prefix: {waves[1]}"
+    assert all(c == expected_cache_n for c in waves[2]), f"Wave 3 missed shared prefix: {waves[2]}"
