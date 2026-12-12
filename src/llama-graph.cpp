@@ -3919,6 +3919,11 @@ ggml_tensor * llm_graph_context::build_attn(
 
     auto * k_rot = is_swa ? inp->self_k_rot_swa[il] : inp->self_k_rot[il];
 
+    // absorbed MLA reads V as a view of K and decomposes it with v_mla, so rotating Q/K would mix the rope dims into the latent
+    if (v_mla != nullptr) {
+        k_rot = nullptr;
+    }
+
     if (k_rot) {
         q_cur = llama_mul_mat_hadamard(ctx0, q_cur, k_rot);
         if (k_cur) {
