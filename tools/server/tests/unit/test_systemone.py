@@ -640,3 +640,48 @@ def test_systemone_minicpm_ocr_jev(n_images: int, questions: dict, status: int):
             assert 0.0 <= answer["noul"] <= 1.0
         else:
             assert abs(sum(answer["probabilities"].values()) - 1.0) < 1e-4
+
+
+def make_tinylaya_lora(path: str) -> str:
+    import numpy as np
+    from pathlib import Path
+    sys.path.insert(0, str(Path(__file__).resolve().parents[4] / "gguf-py"))
+    import gguf
+    n_embd, rank = 1024, 4  # tinylaya: attn_output is n_embd x n_embd
+    rng = np.random.default_rng(42)
+    writer = gguf.GGUFWriter(path, "modern-bert")
+    writer.add_type(gguf.GGUFType.ADAPTER)
+    writer.add_string(gguf.Keys.Adapter.TYPE, "lora")
+    writer.add_float32(gguf.Keys.Adapter.LORA_ALPHA, rank)
+    writer.add_tensor("blk.0.attn_output.weight.lora_a", rng.standard_normal((rank, n_embd), dtype=np.float32))
+    writer.add_tensor("blk.0.attn_output.weight.lora_b", rng.standard_normal((n_embd, rank), dtype=np.float32))
+    writer.write_header_to_file()
+    writer.write_kv_data_to_file()
+    writer.write_tensors_to_file()
+    writer.close()
+    return path
+
+
+def test_systemone_lora_per_request(tmp_path):
+    global server
+    server.lora_files = [make_tinylaya_lora(str(tmp_path / "lora.gguf"))]
+    server.start()
+
+    def route(lora=None) -> list[float]:
+        data = {"state": TEST_STATE, "questions": TEST_QUESTIONS}
+        if lora is not None:
+            data["lora"] = lora
+        res = server.make_request("POST", "/v1/systemone", data=data)
+        assert res.status_code == 200
+        return list(res.body["answers"]["route"]["probabilities"].values())
+
+    # the adapter is loaded with scale 1.0, a request that does not set "lora" uses it
+    applied = route()
+    base = route([{"id": 0, "scale": 0.0}])
+    assert max(abs(a - b) for a, b in zip(applied, base)) > 4e-3
+    assert route([{"id": 0, "scale": 1.0}]) == pytest.approx(applied, abs=1e-3)
+    assert route([]) == pytest.approx(applied, abs=1e-3)
+    assert route([{"id": 0, "scale": 0.0}]) == pytest.approx(base, abs=1e-3)
+
+    res = server.make_request("POST", "/v1/systemone", data={"state": TEST_STATE, "questions": TEST_QUESTIONS, "lora": {"id": 0}})
+    assert res.status_code == 400
