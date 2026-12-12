@@ -68,7 +68,7 @@ void iq2xxs_lut_copy(uint8_t * restrict lut) {
 
 // --- Shared Fused RMSNorm Helpers ---
 
-__attribute__((noinline)) void hvx_rms_norm_mul_rows_f32(
+static __attribute__((noinline)) void hvx_rms_norm_mul_rows_f32(
         uint8_t * restrict curr_buf,
         size_t row_bytes,
         uint32_t valid_rows,
@@ -114,7 +114,7 @@ __attribute__((noinline)) void hvx_rms_norm_mul_rows_f32(
     }
 }
 
-__attribute__((noinline)) void hvx_rms_norm_mul_rows_f16(
+static __attribute__((noinline)) void hvx_rms_norm_mul_rows_f16(
         uint8_t * restrict curr_buf,
         size_t row_bytes,
         uint32_t valid_rows,
@@ -464,7 +464,7 @@ static __attribute__((noinline)) void hvx_glu_f16z_f32d_inplace(
     }
 }
 
-__attribute__((noinline)) void hvx_rms_norm_mul_glu_rows_f16(
+static void hvx_rms_norm_mul_glu_rows_f16(
         uint8_t * restrict       curr_buf,
         size_t                   row_bytes,
         const uint8_t * restrict gate_buf,
@@ -532,7 +532,7 @@ __attribute__((noinline)) void hvx_rms_norm_mul_glu_rows_f16(
     }
 }
 
-__attribute__((noinline)) void hvx_rms_norm_mul_glu_rows_f32(
+static void hvx_rms_norm_mul_glu_rows_f32(
         uint8_t * restrict       curr_buf,
         size_t                   row_bytes,
         const uint8_t * restrict gate_buf,
@@ -575,6 +575,234 @@ __attribute__((noinline)) void hvx_rms_norm_mul_glu_rows_f32(
             hvx_glu_f16z_f32d_inplace((HVX_Vector *) (curr_buf + rr * row_bytes),
                                       (const HVX_Vector *) (gate_buf + rr * gate_row_bytes), nvec_f16, glu_op);
         }
+    }
+}
+
+static void pre_stage_rms_norm_f16(
+        const void * pre_ctx,
+        uint8_t *    stream_bufs[],
+        const size_t stream_strides[],
+        uint32_t     valid_rows,
+        uint32_t     k_valid) {
+    const htp_mm_act_preop_t * pre = (const htp_mm_act_preop_t *) pre_ctx;
+    hvx_rms_norm_mul_rows_f16(
+        stream_bufs[0], stream_strides[0], valid_rows, k_valid, pre->vtcm_norm, pre->norm_eps);
+}
+
+static void pre_stage_rms_norm_f32(
+        const void * pre_ctx,
+        uint8_t *    stream_bufs[],
+        const size_t stream_strides[],
+        uint32_t     valid_rows,
+        uint32_t     k_valid) {
+    const htp_mm_act_preop_t * pre = (const htp_mm_act_preop_t *) pre_ctx;
+    hvx_rms_norm_mul_rows_f32(
+        stream_bufs[0], stream_strides[0], valid_rows, k_valid, pre->vtcm_norm, pre->norm_eps);
+}
+
+static void pre_stage_rms_norm_glu_f16(
+        const void * pre_ctx,
+        uint8_t *    stream_bufs[],
+        const size_t stream_strides[],
+        uint32_t     valid_rows,
+        uint32_t     k_valid) {
+    const htp_mm_act_preop_t * pre = (const htp_mm_act_preop_t *) pre_ctx;
+    hvx_rms_norm_mul_glu_rows_f16(
+        stream_bufs[0], stream_strides[0], stream_bufs[1], stream_strides[1],
+        valid_rows, k_valid, pre->norm_group_size,
+        pre->vtcm_norm, pre->norm_eps, pre->norm_glu_op, pre->aux_is_f16);
+}
+
+static void pre_stage_rms_norm_glu_f32(
+        const void * pre_ctx,
+        uint8_t *    stream_bufs[],
+        const size_t stream_strides[],
+        uint32_t     valid_rows,
+        uint32_t     k_valid) {
+    const htp_mm_act_preop_t * pre = (const htp_mm_act_preop_t *) pre_ctx;
+    hvx_rms_norm_mul_glu_rows_f32(
+        stream_bufs[0], stream_strides[0], stream_bufs[1], stream_strides[1],
+        valid_rows, k_valid, pre->norm_group_size,
+        pre->vtcm_norm, pre->norm_eps, pre->norm_glu_op, pre->aux_is_f16);
+}
+
+void htp_mm_act_preop_init(
+        htp_mm_act_preop_t *                pre,
+        const struct htp_ops_context *      octx,
+        const struct htp_mm_kernel_params * kparams,
+        uint32_t                            act_elem_size,
+        uint32_t                            k_block,
+        uint32_t                            k_valid,
+        uint32_t                            m_start) {
+    memset(pre, 0, sizeof(*pre));
+    const struct htp_tensor * norm_w = (kparams->norm_w_idx != 0) ? octx->src[kparams->norm_w_idx] : NULL;
+    if (!norm_w) {
+        return;
+    }
+
+    const struct htp_tensor * norm_gate = (kparams->norm_glu_op != 0) ? octx->src[kparams->norm_w_idx + 1] : NULL;
+    const uint32_t norm_group_size      = (uint32_t) norm_w->ne[0];
+    const uint32_t norm_len_vtcm        = (norm_group_size < k_valid) ? norm_group_size : k_block;
+    const bool     act_is_f16           = (act_elem_size == sizeof(__fp16));
+
+    pre->norm_w            = norm_w;
+    pre->norm_gate         = norm_gate;
+    pre->vtcm_norm_bytes   = htp_mm_fused_norm_vtcm_bytes(norm_len_vtcm);
+    pre->norm_group_size   = norm_group_size;
+    pre->norm_eps          = kparams->norm_eps;
+    pre->norm_glu_op       = kparams->norm_glu_op;
+    pre->deinterleave_norm = act_is_f16 && !(norm_gate != NULL && norm_group_size == 128u);
+
+    if (norm_gate) {
+        pre->aux_elem_size = (norm_gate->type == HTP_TYPE_F16) ? sizeof(__fp16) : sizeof(float);
+        pre->aux_row_bytes = norm_gate->nb[1];
+        pre->aux_dma_addr  = norm_gate->data + (size_t) m_start * pre->aux_row_bytes;
+        pre->aux_is_f16    = (pre->aux_elem_size == sizeof(__fp16));
+        pre->pre_fn        = act_is_f16 ? pre_stage_rms_norm_glu_f16 : pre_stage_rms_norm_glu_f32;
+    } else {
+        pre->pre_fn        = act_is_f16 ? pre_stage_rms_norm_f16 : pre_stage_rms_norm_f32;
+    }
+}
+
+void htp_mm_act_preop_load(
+        htp_mm_act_preop_t * pre,
+        dma_queue *          dma_q,
+        float *              vtcm_norm,
+        void *               vtcm_tmp) {
+    if (!pre->norm_w) {
+        return;
+    }
+    pre->vtcm_norm = vtcm_norm;
+    htp_mm_load_norm(dma_q, vtcm_norm, vtcm_tmp, pre->norm_w, pre->norm_group_size, pre->deinterleave_norm);
+}
+
+// --- Generic N-Stream Activation DMA Pipeline ---
+
+static inline void htp_act_pipe_push_streams(
+        dma_queue *              dma_q,
+        const htp_act_stream_t * streams,
+        uint32_t                 n_streams,
+        uint8_t * const          bufs[],
+        uint32_t                 r,
+        uint32_t                 nf) {
+    dma_queue_push(
+        dma_q,
+        dma_make_data(bufs[0], streams[0].src_addr + (size_t) r * streams[0].src_row_bytes),
+        streams[0].vtcm_row_bytes,
+        streams[0].src_row_bytes,
+        streams[0].width_bytes,
+        nf);
+    if (n_streams > 1u) {
+        dma_queue_push(
+            dma_q,
+            dma_make_data(bufs[1], streams[1].src_addr + (size_t) r * streams[1].src_row_bytes),
+            streams[1].vtcm_row_bytes,
+            streams[1].src_row_bytes,
+            streams[1].width_bytes,
+            nf);
+    }
+}
+
+static void htp_act_pipe_run_range(
+        dma_queue *               dma_q,
+        const htp_act_pipe_t *    pipe,
+        uint32_t                  row_start,
+        uint32_t                  row_end,
+        uint8_t *                 spad,
+        struct htp_thread_trace * tr) {
+    const uint32_t n_streams = pipe->n_streams;
+    const uint32_t n_rows    = pipe->n_rows;
+    const uint32_t step_rows = pipe->step_rows;
+    const uint32_t k_valid   = pipe->k_valid;
+    const uint16_t trace_evt = pipe->trace_evt;
+
+    assert(n_streams >= 1u && n_streams <= HTP_ACT_PIPE_MAX_STREAMS && step_rows > 0u);
+
+    const size_t s0_bytes = hex_align_up((size_t) step_rows * pipe->streams[0].vtcm_row_bytes, 128);
+    size_t strides[HTP_ACT_PIPE_MAX_STREAMS] = { pipe->streams[0].vtcm_row_bytes, 0u };
+    size_t slot_bytes = s0_bytes;
+    if (n_streams > 1u) {
+        strides[1]  = pipe->streams[1].vtcm_row_bytes;
+        slot_bytes += hex_align_up((size_t) step_rows * strides[1], 128);
+    }
+    assert(pipe->scratch_per_hvx >= slot_bytes);
+
+    uint8_t * slot0[HTP_ACT_PIPE_MAX_STREAMS] = { spad, spad + s0_bytes };
+    uint8_t * slot1[HTP_ACT_PIPE_MAX_STREAMS] = { spad + slot_bytes, spad + slot_bytes + s0_bytes };
+
+    const bool     double_buf = (pipe->scratch_per_hvx >= 2u * slot_bytes);
+    const uint32_t valid_end  = hex_smin(row_end, n_rows);
+    uint32_t       r          = row_start;
+
+    if (double_buf) {
+        // prologue: prime up to 2 steps into DMA FIFO
+        if (row_start < valid_end) {
+            const uint32_t nf0 = hex_smin(valid_end - row_start, step_rows);
+            htp_act_pipe_push_streams(dma_q, pipe->streams, n_streams, slot0, row_start, nf0);
+        }
+        const uint32_t r1 = row_start + step_rows;
+        if (r1 < valid_end) {
+            const uint32_t nf1 = hex_smin(valid_end - r1, step_rows);
+            htp_act_pipe_push_streams(dma_q, pipe->streams, n_streams, slot1, r1, nf1);
+        }
+
+        for (; r < valid_end; r += step_rows) {
+            uint8_t * curr[HTP_ACT_PIPE_MAX_STREAMS] = { NULL, NULL };
+            curr[0] = (uint8_t *) dma_queue_pop(dma_q).dst;
+            if (n_streams > 1u) {
+                curr[1] = (uint8_t *) dma_queue_pop(dma_q).dst;
+            }
+            const uint32_t valid_rows = hex_smin(valid_end - r, step_rows);
+            htp_trace_event_start(tr, trace_evt, (uint16_t) r);
+            if (pipe->pre_fn) {
+                pipe->pre_fn(pipe->pre_ctx, curr, strides, valid_rows, k_valid);
+            }
+            pipe->pack_fn(pipe->pack_ctx, curr[0], strides[0], r, valid_rows);
+            htp_trace_event_stop(tr, trace_evt, (uint16_t) r);
+
+            const uint32_t next_r = r + 2u * step_rows;
+            if (next_r < valid_end) {
+                const uint32_t nf = hex_smin(valid_end - next_r, step_rows);
+                htp_act_pipe_push_streams(dma_q, pipe->streams, n_streams, curr, next_r, nf);
+            }
+        }
+    } else {
+        for (; r < valid_end; r += step_rows) {
+            const uint32_t valid_rows = hex_smin(valid_end - r, step_rows);
+            htp_act_pipe_push_streams(dma_q, pipe->streams, n_streams, slot0, r, valid_rows);
+            uint8_t * curr[HTP_ACT_PIPE_MAX_STREAMS] = { NULL, NULL };
+            curr[0] = (uint8_t *) dma_queue_pop(dma_q).dst;
+            if (n_streams > 1u) {
+                curr[1] = (uint8_t *) dma_queue_pop(dma_q).dst;
+            }
+            htp_trace_event_start(tr, trace_evt, (uint16_t) r);
+            if (pipe->pre_fn) {
+                pipe->pre_fn(pipe->pre_ctx, curr, strides, valid_rows, k_valid);
+            }
+            pipe->pack_fn(pipe->pack_ctx, curr[0], strides[0], r, valid_rows);
+            htp_trace_event_stop(tr, trace_evt, (uint16_t) r);
+        }
+    }
+
+    // tail tile zero-padding (DMA queue is empty)
+    for (; r < row_end; r += step_rows) {
+        htp_trace_event_start(tr, trace_evt, (uint16_t) r);
+        pipe->pack_fn(pipe->pack_ctx, slot0[0], strides[0], r, 0u);
+        htp_trace_event_stop(tr, trace_evt, (uint16_t) r);
+    }
+}
+
+void htp_act_pipe_worker(const htp_thread_t * th, unsigned int n, unsigned int i, void * data) {
+    const htp_act_pipe_t * pipe = (const htp_act_pipe_t *) data;
+    uint8_t *              spad = pipe->vtcm_scratch + (size_t) i * pipe->scratch_per_hvx;
+
+    for (unsigned int task_id = i; task_id < pipe->n_tasks; task_id += n) {
+        const uint32_t row_start = task_id * pipe->rows_per_task;
+        if (row_start >= pipe->n_rows_padded) {
+            break;
+        }
+        const uint32_t row_end = hex_smin(row_start + pipe->rows_per_task, pipe->n_rows_padded);
+        htp_act_pipe_run_range(th->dma_q, pipe, row_start, row_end, spad, th->trace);
     }
 }
 
@@ -1195,11 +1423,6 @@ static int hmx_mm_op_matmul(struct htp_ops_context * octx, const struct htp_mm_k
         scale_bytes          = scale_per_channel ? ((size_t) n * sizeof(float)) : sizeof(float);
     }
 
-    const struct htp_tensor * norm_gate = (kparams->norm_glu_op != 0) ? octx->src[kparams->norm_w_idx + 1] : NULL;
-    const uint32_t   gate_elem_size = norm_gate ? ((norm_gate->type == HTP_TYPE_F16) ? sizeof(__fp16) : sizeof(float)) : 0;
-    const size_t     gate_row_bytes = norm_gate ? norm_gate->nb[1] : 0;
-    const dma_addr_t gate_addr      = norm_gate ? (norm_gate->data + (size_t) m_start * gate_row_bytes) : 0;
-
     const int        dst_stride = (int) (dst->nb[1] / dst_elem_size);
     const dma_addr_t dst_addr   = dst->data + (size_t) m_start * dst_stride * dst_elem_size;
     const dma_addr_t act_addr   = act->data + (size_t) m_start * act_stride * act_elem_size;
@@ -1258,9 +1481,7 @@ static int hmx_mm_op_matmul(struct htp_ops_context * octx, const struct htp_mm_k
             .scale_bytes       = scale_bytes,
             .scale_per_channel = scale_per_channel,
             .act_dma_addr      = act_addr,
-            .gate_dma_addr     = gate_addr,
-            .gate_row_bytes    = gate_row_bytes,
-            .gate_elem_size    = gate_elem_size,
+            .m_start           = (uint32_t) m_start,
             .weight            = src0->data,
             .m                 = m_rows,
             .k                 = k,
