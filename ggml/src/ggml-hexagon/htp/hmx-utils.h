@@ -354,8 +354,29 @@ static inline void hmx_interleave_cols_to_tiles(__fp16 * restrict tiles_out,
 #define HMX_STORE_AFTER_F16(out, scale_reg) \
     "mxmem(" out ", " scale_reg "):after.hf = acc\n"
 
+#if defined(__HVX_ARCH__) && (__HVX_ARCH__ < 73)
+// On Hexagon v69, mxmem():after.hf = acc is a fixed-function identity pass (see Qualcomm qhl_hmx);
+// executing `bias = mxmem2(scales)` with v73 0x00003C00 scale blocks causes v69 HMX to clamp outputs to [-1.99902, +1.99902].
+#define HMX_SET_BIAS(scales) ""
+#define HMX_DEEP_F16_MAX_TILES 16u
+
+static inline void hmx_load_mpy_deep_f16_v69(const __fp16 * act, const __fp16 * wt, uint32_t n_tiles) {
+    const uint32_t act_ctrl = (n_tiles << 11) | 0x7Cu;
+    const uint32_t wgt_ctrl = n_tiles * HMX_FP16_TILE_SIZE - 1u;
+    asm volatile(
+        "{\n"
+        "    activation.hf = mxmem(%0, %2):deep\n"
+        "    weight.hf = mxmem(%1, %3)\n"
+        "}\n"
+        :
+        : "r"(act), "r"(wt), "r"(act_ctrl), "r"(wgt_ctrl)
+    );
+}
+#else
 #define HMX_SET_BIAS(scales) \
     "bias = mxmem2(" scales ")\n"
+#define HMX_DEEP_F16_MAX_TILES 32u
+#endif
 
 #define HMX_CLRACC_F16() \
     "mxclracc.hf\n"

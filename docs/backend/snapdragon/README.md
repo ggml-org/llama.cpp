@@ -81,6 +81,7 @@ To generate an installable "package" simply use cmake --install:
 -- Installing: /workspace/pkg-android/llama.cpp/lib/libggml-cpu.so
 -- Installing: /workspace/pkg-android/llama.cpp/lib/libggml-opencl.so
 -- Installing: /workspace/pkg-android/llama.cpp/lib/libggml-hexagon.so
+-- Installing: /workspace/pkg-android/llama.cpp/lib/libggml-htp-v69.so
 -- Installing: /workspace/pkg-android/llama.cpp/lib/libggml-htp-v73.so
 -- Installing: /workspace/pkg-android/llama.cpp/lib/libggml-htp-v75.so
 -- Installing: /workspace/pkg-android/llama.cpp/lib/libggml-htp-v79.so
@@ -328,6 +329,7 @@ Notes:
 - `FWHT`: `GGML_HEXAGON_MM_FWHT` (`--hex-mm-fwht` in `run.py`)
 - `OPLWR`: `GGML_HEXAGON_OPLOWER` (`--hex-oplower` in `run.py`)
 - Under `MMSEL=3`, projections tagged with `GGML_PREC_F32` automatically use `FP16` HMX.
+- On **Hexagon v69** (Snapdragon 8 Gen 1 / SM8450), W8A8 integer HMX instructions (`v73+`) are unavailable, so the backend automatically caps `MM_SELECT <= 2` and `FA_SELECT <= 2` (using `FP16` HMX for matmul, Gated DeltaNet, and Flash Attention with HVX fallback for small batches).
 
 ## Environment variables
 
