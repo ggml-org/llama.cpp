@@ -4312,6 +4312,10 @@ llama_model_base::nextn_flags_t llama_model_base::nextn_flags(llama_model_loader
 
     if (!ml.load_mtp) {
         mtp |= TENSOR_SKIP;
+        // The model has MTP layers and MTP is off. Say it one time. The per-tensor warnings do not say why.
+        if (hparams.n_layer_nextn > 0 && !(mtp & TENSOR_NOT_REQUIRED)) {
+            LLAMA_LOG_INFO("%s: model has %d MTP layer(s) that are not loaded because MTP is disabled; enable it with load_mtp, or with --spec-type draft-mtp in the CLI tools\n", __func__, hparams.n_layer_nextn);
+        }
     }
 
     return { trunk, mtp };
