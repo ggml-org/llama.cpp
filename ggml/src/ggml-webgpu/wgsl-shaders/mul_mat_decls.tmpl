@@ -5,14 +5,20 @@
 #define SRC1 src1
 #endif
 
+#ifdef SHMEM_F32
+#define SHMEM_ELEM_TYPE f32
+#else
+#define SHMEM_ELEM_TYPE f16
+#endif
+
 #ifdef VEC
 #define VEC_SIZE 4
-#define SHMEM_TYPE vec4<f16>
+#define SHMEM_TYPE vec4<SHMEM_ELEM_TYPE>
 #define DST_TYPE vec4<f32>
 #define SRC0_TYPE vec4<SRC0_INNER_TYPE>
 #define SRC1_TYPE vec4<SRC1_INNER_TYPE>
 
-fn store_shmem(val: vec4<f16>, idx: u32) {
+fn store_shmem(val: vec4<SHMEM_ELEM_TYPE>, idx: u32) {
     shmem[idx] = val.x;
     shmem[idx + 1] = val.y;
     shmem[idx + 2] = val.z;
@@ -22,12 +28,12 @@ fn store_shmem(val: vec4<f16>, idx: u32) {
 
 #ifdef SCALAR
 #define VEC_SIZE 1
-#define SHMEM_TYPE f16
+#define SHMEM_TYPE SHMEM_ELEM_TYPE
 #define DST_TYPE f32
 #define SRC0_TYPE SRC0_INNER_TYPE
 #define SRC1_TYPE SRC1_INNER_TYPE
 
-fn store_shmem(val: f16, idx: u32) {
+fn store_shmem(val: SHMEM_ELEM_TYPE, idx: u32) {
     shmem[idx] = val;
 }
 #endif // SCALAR
