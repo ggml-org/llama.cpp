@@ -232,7 +232,7 @@ static void fattn_dpas_kernel(const fa_dpas_params p, const int nkvh, const int 
         sycl::local_accessor<uint32_t, 1>       sKV(sycl::range<1>(ST ? TK * SW : 1), cgh);
         const sycl::nd_range<3> ndr(sycl::range<3>((size_t) ne03 * p.nqc, nkvh, (size_t) p.nsplit * FA_DPAS_WG),
                                     sycl::range<3>(1, 1, FA_DPAS_WG));
-        auto kern = [=](sycl::nd_item<3> it) [[sycl::reqd_sub_group_size(16)]] {
+        auto kern_raw = [=](sycl::nd_item<3> it) {
                 const int tid   = it.get_local_id(2);
                 const int split = it.get_group(2);
                 const int kvh   = it.get_group(1);
@@ -286,7 +286,7 @@ static void fattn_dpas_kernel(const fa_dpas_params p, const int nkvh, const int 
                     sL[tid] = sink ? 1.0f : 0.0f;
                     sA[tid] = 1.0f;
                 }
-                it.barrier(sycl::access::fence_space::local_space);
+                sycl::group_barrier(it.get_group());
 
                 const int    k_begin = split * p.chunk;
                 const int    k_end   = sycl::min(k_begin + p.chunk, p.ne11);
@@ -380,7 +380,7 @@ static void fattn_dpas_kernel(const fa_dpas_params p, const int nkvh, const int 
                 for (int t0 = k_begin; t0 < k_end; t0 += TK) {
                     if constexpr (ST) {
                         stage(Kh, p.nb11, t0);
-                        it.barrier(sycl::access::fence_space::local_space);
+                        sycl::group_barrier(it.get_group());
                     }
                     prefetch_rows(Vh, p.nb21, t0);
 
@@ -444,7 +444,7 @@ static void fattn_dpas_kernel(const fa_dpas_params p, const int nkvh, const int 
                             }
                         }
                     }
-                    it.barrier(sycl::access::fence_space::local_space);
+                    sycl::group_barrier(it.get_group());
                     if constexpr (ST) {
                         stage(Vh, p.nb21, t0); // the softmax does not use sKV
                     }
@@ -476,7 +476,7 @@ static void fattn_dpas_kernel(const fa_dpas_params p, const int nkvh, const int 
                             sM[r] = m_new;
                         }
                     }
-                    it.barrier(sycl::access::fence_space::local_space);
+                    sycl::group_barrier(it.get_group());
 
                     prefetch_rows(Kh, p.nb11, t0 + TK);
 
@@ -527,7 +527,7 @@ static void fattn_dpas_kernel(const fa_dpas_params p, const int nkvh, const int 
                             }
                         }
                     }
-                    it.barrier(sycl::access::fence_space::local_space);
+                    sycl::group_barrier(it.get_group());
                 }
 
 #pragma unroll
@@ -556,11 +556,24 @@ static void fattn_dpas_kernel(const fa_dpas_params p, const int nkvh, const int 
                     p.meta[jdu * p.nsplit + split] = sycl::float2(sM[tid], sL[tid]);
                 }
             };
-        if constexpr (LG) {
-            cgh.parallel_for(ndr, sycl::ext::oneapi::experimental::properties{ sycl::ext::intel::experimental::grf_size<256> }, kern);
-        } else {
-            cgh.parallel_for(ndr, kern);
-        }
+
+        struct kern_props {
+            decltype(kern_raw) k;
+            void operator()(sycl::nd_item<3> it) const { k(it); }
+            auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+                if constexpr (LG) {
+                    return sycl::ext::oneapi::experimental::properties{
+                        sycl::ext::intel::experimental::grf_size<256>,
+                        sycl::ext::oneapi::experimental::sub_group_size<16> };
+                } else {
+                    return sycl::ext::oneapi::experimental::properties{
+                        sycl::ext::oneapi::experimental::sub_group_size<16> };
+                }
+            }
+        };
+
+        kern_props kern{kern_raw};
+        cgh.parallel_for(ndr, kern);
     });
 }
 
