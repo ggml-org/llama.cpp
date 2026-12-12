@@ -922,6 +922,10 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
 
     // pool only the blocks this ubatch completes or regroups
     ggml_tensor * rows = kpool_cache.gather_key_gate(inp_kpool->new_pool_flat);
+    if (!cparams.offload_kqv) {
+        // the idx cache is in host memory: gather on the CPU so that only the gathered rows are copied
+        ggml_backend_sched_set_tensor_backend(sched, rows, backend_cpu);
+    }
     rows = ggml_reshape_3d(ctx0, rows, idx_dim, kpool, n_new);
 
     // mean over the members; kpool is small, so summing slices beats a transpose plus sum_rows
@@ -942,6 +946,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     // the older pools come from the rows earlier ubatches wrote
     ggml_build_forward_expand(gf, kpool_cache.scatter_pooled(pooled_new, inp_kpool->new_pool_rep));
     ggml_tensor * pooled = kpool_cache.gather_pooled(inp_kpool->pool_cells);
+    if (!cparams.offload_kqv) {
+        ggml_backend_sched_set_tensor_backend(sched, pooled, backend_cpu);
+    }
     pooled = ggml_reshape_3d(ctx0, pooled, idx_dim, 1, n_pool);
     cb(pooled, "indexer_k", il);
 
