@@ -126,6 +126,7 @@ class ServerProcess:
     spec_draft_n_max: int | None = None
     spec_draft_n_ubatch: int | None = None
     spec_draft_n_gpu_layer: int | None = None
+    spec_busy_max: int | None = None
     spec_synth_len: float | None = None
     spec_synth_rates: List[float] | None = None
     no_ui: bool | None = None
@@ -305,6 +306,8 @@ class ServerProcess:
             server_args.extend(["--spec-draft-n-ubatch", self.spec_draft_n_ubatch])
         if self.spec_draft_n_gpu_layer:
             server_args.extend(["--spec-draft-ngl", self.spec_draft_n_gpu_layer])
+        if self.spec_busy_max is not None:
+            server_args.extend(["--spec-busy-max", self.spec_busy_max])
         if self.spec_synth_len is not None:
             server_args.extend(["--spec-synth-len", self.spec_synth_len])
         if self.spec_synth_rates is not None:

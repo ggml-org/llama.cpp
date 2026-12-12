@@ -293,7 +293,12 @@ Use exactly one of these options:
                                         (env: LLAMA_ARG_SPEC_TYPE)
 --spec-default                          use default speculative decoding config
                                         (enables ngram-mod)
+--spec-busy-max N                       start new speculative drafts only while at most N slots are busy, 0 =
+                                        no limit (default: 0)
+                                        (env: LLAMA_ARG_SPEC_BUSY_MAX)
 ```
+
+`--spec-busy-max` (server only) trades drafting for batching. With several busy slots, each decode step already processes one token per slot, so a draft adds less. On a MoE model each drafted token also loads its own experts, so drafting can lower the total throughput. With `--spec-busy-max 2`, a slot drafts while at most 2 slots are busy. While more slots are busy, a slot that does not draft also skips the MTP drafter catch-up.
 
 ### Draft Model Parameters
 

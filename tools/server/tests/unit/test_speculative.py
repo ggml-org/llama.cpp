@@ -283,3 +283,38 @@ def test_mtp_draft_matches_target():
     assert res.status_code == 200
     assert res.body["timings"]["draft_n"] > 0
     assert res.body["tokens"] == tokens_no_draft
+
+
+def test_mtp_busy_max_matches_target():
+    # with --spec-busy-max 1 two parallel requests do not draft and skip the drafter catch-up
+    # the long request drafts again when the short one is done, greedy tokens must still match the target
+    global server
+    server = ServerPreset.small_test()
+    server.n_slots = 2
+    prompt = "<|im_start|>user\nList three colors.<|im_end|>\n<|im_start|>assistant\n"
+    req_long  = {"prompt": prompt, "n_predict": 64, "temperature": 0.0, "top_k": 1, "return_tokens": True}
+    req_short = {"prompt": prompt, "n_predict": 8,  "temperature": 0.0, "top_k": 1, "return_tokens": True}
+
+    server.start()
+    res = server.make_request("POST", "/completion", data=req_long)
+    assert res.status_code == 200
+    tokens_no_draft = res.body["tokens"]
+    server.stop()
+
+    server.spec_type = "draft-mtp"
+    server.spec_busy_max = 1
+    server.start()
+    results = parallel_function_calls([
+        (server.make_request, ("POST", "/completion", req_long)),
+        (server.make_request, ("POST", "/completion", req_short)),
+    ])
+    for res in results:
+        assert res.status_code == 200
+    assert results[0].body["tokens"] == tokens_no_draft
+    assert results[1].body["tokens"] == tokens_no_draft[:8]
+
+    # a request alone on the server drafts as usual
+    res = server.make_request("POST", "/completion", data=req_long)
+    assert res.status_code == 200
+    assert res.body["timings"]["draft_n"] > 0
+    assert res.body["tokens"] == tokens_no_draft

@@ -3854,6 +3854,20 @@ private:
         std::vector<server_slot *> generating;
         std::vector<server_slot *> drafting;
 
+        // with --spec-busy-max, start new drafts only while few slots are busy: on a busy server the slots already
+        // fill the batch, and on a MoE each drafted token loads its own experts, so drafting costs throughput there
+        int n_busy = 0;
+        iterate(slots, [&](server_slot & slot) {
+            if (slot.is_processing()) {
+                n_busy++;
+            }
+            if (spec) {
+                common_speculative_get_draft_params(spec.get(), slot.id).skip_catchup = false;
+            }
+        });
+        const int32_t n_busy_max = params_base.speculative.n_busy_max;
+        const bool spec_allowed = n_busy_max <= 0 || n_busy <= n_busy_max;
+
         // determine which slots are generating and drafting
         iterate(slots, [&](server_slot & slot) {
             if (slot.state != SLOT_STATE_GENERATING || slot.task->type == SERVER_TASK_TYPE_TTS || slot.task->type == SERVER_TASK_TYPE_REALTIME) {
@@ -3879,7 +3893,13 @@ private:
                 const bool use_ckpt_tgt = ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
                 const bool use_ckpt_dft = ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
 
-                const int n_draft_max = slot.get_n_draft_max();
+                // a draft that is already in flight finishes normally
+                const int n_draft_max = (spec_allowed || !slot.spec_draft.empty()) ? slot.get_n_draft_max() : 0;
+
+                // a slot that does not draft while busy also skips the drafter catch-up
+                if (!spec_allowed && n_draft_max <= 0 && slot.spec_draft.empty()) {
+                    common_speculative_get_draft_params(spec.get(), slot.id).skip_catchup = true;
+                }
 
                 if (n_draft_max > 0) {
                     GGML_ASSERT(slot.can_speculate());

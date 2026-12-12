@@ -193,6 +193,8 @@ struct common_speculative_impl {
 
     std::vector<size_t> n_acc_tokens_per_pos; // number of tokens accepted per draft position.
 
+    std::vector<uint8_t> skip_catchup; // per seq, copied from the draft params before each process() call
+
     // TODO: track performance of most recent calls
     const bool gen_perf = true; // whether to generate performance stats.
 
@@ -2156,6 +2158,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
         const size_t row_bytes = (size_t) n_embd * sizeof(float);
 
+        auto skipped = [&](llama_seq_id s) {
+            return !chain_heads && s < (llama_seq_id) skip_catchup.size() && skip_catchup[s];
+        };
+
         // if kv is shared with target (e.g Gemma4), then we can skip this catch-up decode
         if (!is_mem_shared) {
             batch.clear();
@@ -2169,7 +2175,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             if (dev_rows) {
                 GGML_ASSERT(n_tokens <= n_batch_tgt && "the target batch exceeds the h_nextn device buffer");
                 for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
-                    if (i_batch_beg[seq_id] >= 0) {
+                    if (i_batch_beg[seq_id] >= 0 && !skipped(seq_id)) {
                         llama_set_embeddings_nextn_rows(ctx_tgt, n_batch_tgt + seq_id, 1, pending_h[seq_id].data());
                     }
                 }
@@ -2181,6 +2187,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 const auto & t = batch_in.tokens[k];
 
                 const llama_seq_id seq_id = t.seq_id;
+
+                if (skipped(seq_id)) {
+                    continue;
+                }
 
                 // vision tokens carry an embedding instead of an id
                 const int32_t idx = t.id != LLAMA_TOKEN_NULL
@@ -2201,8 +2211,20 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
             auto * mem_dft = llama_get_memory(ctx_dft);
 
+            // a skipped catch-up leaves a position gap in the drafter memory, and the batch must continue at pos_max + 1
+            // clear such a sequence, so it starts again (drafts are weaker until it has history again)
+            for (llama_seq_id s = 0; s < (llama_seq_id) n_seq; ++s) {
+                if (i_batch_beg[s] < 0 || skipped(s)) {
+                    continue;
+                }
+                const llama_pos p_max = llama_memory_seq_pos_max(mem_dft, s);
+                if (p_max >= 0 && p_max < batch_in.tokens[i_batch_beg[s]].pos[0] - 1) {
+                    llama_memory_seq_rm(mem_dft, s, -1, -1);
+                }
+            }
+
             bool ok = true;
-            for (int head = 0; head < n_mtp_layers; ++head) {
+            for (int head = 0; head < n_mtp_layers && batch.size() > 0; ++head) {
                 if (chain_heads) {
                     // ref: https://github.com/ggml-org/llama.cpp/pull/24340/changes#r3413498544
                     for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
@@ -2233,6 +2255,11 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             if (i_batch_end[seq_id] < 0) {
+                continue;
+            }
+
+            // a skipped sequence does not draft in this step, so accept() does not read its rows
+            if (skipped(seq_id)) {
                 continue;
             }
 
@@ -2303,6 +2330,15 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             // a reset reseeds the chain, which breaks probabilistic drafting
             if (!dp.result_q) {
                 common_sampler_reset(smpls[seq_id].get());
+            }
+
+            // a skipped catch-up can leave a position gap, see process()
+            if (!is_mem_shared) {
+                auto * mem_dft = llama_get_memory(ctx_dft);
+                const llama_pos p_max = llama_memory_seq_pos_max(mem_dft, seq_id);
+                if (p_max >= 0 && p_max < dp.pos0 - 1) {
+                    llama_memory_seq_rm(mem_dft, seq_id, -1, -1);
+                }
             }
 
             const int32_t idx = batch.add(dp.id_last, dp.pos0, seq_id, true);
@@ -3585,6 +3621,10 @@ bool common_speculative_process(common_speculative * spec, const common_batch & 
     }
 
     for (auto & impl : spec->impls) {
+        impl->skip_catchup.resize(spec->dparams.size());
+        for (size_t s = 0; s < spec->dparams.size(); ++s) {
+            impl->skip_catchup[s] = spec->dparams[s].skip_catchup;
+        }
         result = result && impl->process(batch);
     }
 
