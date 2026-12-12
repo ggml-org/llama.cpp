@@ -15677,6 +15677,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_concat(GGML_TYPE_F32, {4, 2, 70000, 1}, 4, 0, 1));
     test_cases.emplace_back(new test_concat(GGML_TYPE_F32, {4, 2, 40000, 1}, 30000, 2, 1));
     test_cases.emplace_back(new test_concat(GGML_TYPE_F16, {4, 2, 1, 70000}, 4, 0, 1));
+    // transposed b with ne[2] > 65535 (tiled launch limit in z)
+    test_cases.emplace_back(new test_concat(GGML_TYPE_F32, {4, 8, 70000, 1}, 4, 0, 16));
 
     for (ggml_type type : { GGML_TYPE_F32, GGML_TYPE_F16 }) {
         test_cases.emplace_back(new test_concat(type, {64, 4, 512, 1}, 512, 2, 0));
@@ -16893,6 +16895,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     }
     for (int r : {1, 2048}) {
         test_cases.emplace_back(new test_get_rows(GGML_TYPE_F16, 2560, 65536, r, 1, 1, false));
+    }
+
+    // Qwen3.8 27B: PAD of the decode row and of a batch
+    for (int n : {1, 4, 512}) {
+        test_cases.emplace_back(new test_pad(GGML_TYPE_F32, { 5120, n, 1, 1 }, 3, 0, false));
     }
 
     // LoRA at prefill: B is [rank, n_out], so K = rank

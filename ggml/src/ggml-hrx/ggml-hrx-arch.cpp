@@ -13,7 +13,8 @@ static constexpr bool ggml_hrx_tune_valid(const ggml_hrx_tune & t) {
     }
     const bool wg_size = t.elementwise_wg_size >= 64 && t.elementwise_wg_size <= 1024 && t.elementwise_wg_size % 64 == 0;
     const bool stream  = t.stream_wg_per_cu >= 0 && t.stream_wg_per_cu <= 16;
-    return wg_size && stream;
+    const bool concat  = t.concat_tile == 16 || t.concat_tile == 32 || t.concat_tile == 64;
+    return wg_size && concat && stream;
 }
 
 // Tuned on gfx1151.
@@ -31,6 +32,7 @@ static constexpr ggml_hrx_tune ggml_hrx_tune_rdna3_5 = [] {
         };
     }
     t.elementwise_wg_size = 256;
+    t.concat_tile         = 32;
     t.stream_wg_per_cu    = 0;
     return t;
 }();
@@ -55,22 +57,22 @@ static constexpr ggml_hrx_tune ggml_hrx_tune_gfx1201 = [] {
 }();
 
 static constexpr uint32_t GGML_HRX_WG_32BIT = UINT32_MAX;
-// Architected workgroup ids pack y and z into one 32-bit register.
+// The x workgroup count has 32 bits on all architectures. Architected workgroup ids pack y and z into one 32-bit register.
 static constexpr uint32_t GGML_HRX_WG_16BIT = 65536;
 
 static constexpr ggml_hrx_arch ggml_hrx_archs[] = {
     // RDNA3. Untuned.
-    { "gfx1100", "gfx1100", true, GGML_HRX_MATRIX_OP_WMMA_GFX11, GGML_HRX_WG_32BIT, &ggml_hrx_tune_rdna3 },
-    { "gfx1101", "gfx1101", true, GGML_HRX_MATRIX_OP_WMMA_GFX11, GGML_HRX_WG_32BIT, &ggml_hrx_tune_rdna3 },
-    { "gfx1102", "gfx1102", true, GGML_HRX_MATRIX_OP_WMMA_GFX11, GGML_HRX_WG_32BIT, &ggml_hrx_tune_rdna3 },
-    { "gfx1103", "gfx1103", true, GGML_HRX_MATRIX_OP_WMMA_GFX11, GGML_HRX_WG_32BIT, &ggml_hrx_tune_rdna3 },
+    { "gfx1100", "gfx1100", true, GGML_HRX_MATRIX_OP_WMMA_GFX11, GGML_HRX_WG_32BIT, GGML_HRX_WG_32BIT, &ggml_hrx_tune_rdna3 },
+    { "gfx1101", "gfx1101", true, GGML_HRX_MATRIX_OP_WMMA_GFX11, GGML_HRX_WG_32BIT, GGML_HRX_WG_32BIT, &ggml_hrx_tune_rdna3 },
+    { "gfx1102", "gfx1102", true, GGML_HRX_MATRIX_OP_WMMA_GFX11, GGML_HRX_WG_32BIT, GGML_HRX_WG_32BIT, &ggml_hrx_tune_rdna3 },
+    { "gfx1103", "gfx1103", true, GGML_HRX_MATRIX_OP_WMMA_GFX11, GGML_HRX_WG_32BIT, GGML_HRX_WG_32BIT, &ggml_hrx_tune_rdna3 },
     // RDNA3.5. Only gfx1151 is tuned.
-    { "gfx1150", "gfx1150", true, GGML_HRX_MATRIX_OP_WMMA_GFX11, GGML_HRX_WG_32BIT, &ggml_hrx_tune_rdna3_5 },
-    { "gfx1151", "gfx1151", true, GGML_HRX_MATRIX_OP_WMMA_GFX11, GGML_HRX_WG_32BIT, &ggml_hrx_tune_rdna3_5 },
-    { "gfx1152", "gfx1152", true, GGML_HRX_MATRIX_OP_WMMA_GFX11, GGML_HRX_WG_32BIT, &ggml_hrx_tune_rdna3_5 },
+    { "gfx1150", "gfx1150", true, GGML_HRX_MATRIX_OP_WMMA_GFX11, GGML_HRX_WG_32BIT, GGML_HRX_WG_32BIT, &ggml_hrx_tune_rdna3_5 },
+    { "gfx1151", "gfx1151", true, GGML_HRX_MATRIX_OP_WMMA_GFX11, GGML_HRX_WG_32BIT, GGML_HRX_WG_32BIT, &ggml_hrx_tune_rdna3_5 },
+    { "gfx1152", "gfx1152", true, GGML_HRX_MATRIX_OP_WMMA_GFX11, GGML_HRX_WG_32BIT, GGML_HRX_WG_32BIT, &ggml_hrx_tune_rdna3_5 },
     // RDNA4. Only gfx1201 is tuned.
-    { "gfx1200", "gfx1200", true, GGML_HRX_MATRIX_OP_WMMA_GFX12, GGML_HRX_WG_16BIT, &ggml_hrx_tune_rdna4 },
-    { "gfx1201", "gfx1201", true, GGML_HRX_MATRIX_OP_WMMA_GFX12, GGML_HRX_WG_16BIT, &ggml_hrx_tune_gfx1201 },
+    { "gfx1200", "gfx1200", true, GGML_HRX_MATRIX_OP_WMMA_GFX12, GGML_HRX_WG_32BIT, GGML_HRX_WG_16BIT, &ggml_hrx_tune_rdna4 },
+    { "gfx1201", "gfx1201", true, GGML_HRX_MATRIX_OP_WMMA_GFX12, GGML_HRX_WG_32BIT, GGML_HRX_WG_16BIT, &ggml_hrx_tune_gfx1201 },
 };
 
 static constexpr bool ggml_hrx_archs_valid() {

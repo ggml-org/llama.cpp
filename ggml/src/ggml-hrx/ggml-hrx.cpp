@@ -333,9 +333,8 @@ bool ggml_hrx_dispatch(ggml_backend_hrx_context * ctx, ggml_hrx_kernel * kernel,
     if (!GGML_HRX_CHECK(ggml_hrx_loom_launch_program_eval(kernel->launch, workload.data(), workload.size(), &launch))) {
         return false;
     }
-    const uint32_t max_yz = ctx->device->arch->max_workgroups_yz;
-    if (launch.workgroup_count[1] > max_yz || launch.workgroup_count[2] > max_yz) {
-        GGML_LOG_ERROR("%s: workgroup count y or z is above %u\n", __func__, max_yz);
+    if (!ggml_hrx_launch_fits(ctx->device, launch.workgroup_count[0], launch.workgroup_count[1], launch.workgroup_count[2])) {
+        GGML_LOG_ERROR("%s: workgroup count is above the limit of the device\n", __func__);
         return false;
     }
 
@@ -559,9 +558,18 @@ static bool ggml_hrx_op_fill(ggml_backend_hrx_context * ctx, const ggml_tensor *
 static bool ggml_hrx_compute_node(ggml_backend_hrx_context * ctx, const ggml_tensor * node) {
     switch (node->op) {
         case GGML_OP_FILL:     return ggml_hrx_op_fill(ctx, node);
+        case GGML_OP_ADD:
+        case GGML_OP_SUB:
+        case GGML_OP_MUL:
+        case GGML_OP_DIV:      return ggml_hrx_op_binary(ctx, node);
+        case GGML_OP_SCALE:    return ggml_hrx_op_scale(ctx, node);
+        case GGML_OP_UNARY:    return ggml_hrx_op_unary(ctx, node);
+        case GGML_OP_GLU:      return ggml_hrx_op_glu(ctx, node);
         case GGML_OP_CPY:
         case GGML_OP_DUP:
         case GGML_OP_CONT:     return ggml_hrx_op_cpy(ctx, node);
+        case GGML_OP_CONCAT:   return ggml_hrx_op_concat(ctx, node);
+        case GGML_OP_PAD:      return ggml_hrx_op_pad(ctx, node);
         case GGML_OP_SET_ROWS: return ggml_hrx_op_set_rows(ctx, node);
         case GGML_OP_MUL_MAT:  return ggml_hrx_op_mul_mat(ctx, node);
         default:               return false;
@@ -690,9 +698,18 @@ static bool ggml_backend_hrx_device_supports_op(ggml_backend_dev_t dev, const gg
         case GGML_OP_PERMUTE:
         case GGML_OP_TRANSPOSE: return true;
         case GGML_OP_FILL:      return ggml_hrx_supports_fill(op);
+        case GGML_OP_ADD:
+        case GGML_OP_SUB:
+        case GGML_OP_MUL:
+        case GGML_OP_DIV:       return ggml_hrx_supports_binary(ctx, op);
+        case GGML_OP_SCALE:     return ggml_hrx_supports_scale(ctx, op);
+        case GGML_OP_UNARY:     return ggml_hrx_supports_unary(ctx, op);
+        case GGML_OP_GLU:       return ggml_hrx_supports_glu(ctx, op);
         case GGML_OP_CPY:
         case GGML_OP_DUP:
         case GGML_OP_CONT:      return ggml_hrx_supports_cpy(ctx, op);
+        case GGML_OP_CONCAT:    return ggml_hrx_supports_concat(ctx, op);
+        case GGML_OP_PAD:       return ggml_hrx_supports_pad(ctx, op);
         case GGML_OP_SET_ROWS:  return ggml_hrx_supports_set_rows(ctx, op);
         case GGML_OP_MUL_MAT:   return ggml_hrx_supports_mul_mat(ctx, op);
         default:                return false;
