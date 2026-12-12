@@ -1307,47 +1307,23 @@ static __global__ void flash_attn_combine_results(
         VKQ_denominator += meta[l].x * meta[l].y;
     }
 
-    constexpr int nunroll = 8;
-    int l0 = 0;
-#pragma unroll 1
-    for (; l0 + nunroll <= parallel_blocks; l0 += nunroll) {
-        float parts[nunroll];
-#pragma unroll
-        for (int l1 = 0; l1 < nunroll; ++l1) {
-            parts[l1] = VKQ_parts[(l0 + l1)*D + tid];
-        }
-#pragma unroll
-        for (int l1 = 0; l1 < nunroll; ++l1) {
-            VKQ_numerator += meta[l0 + l1].x * parts[l1];
-        }
-    }
-#pragma unroll 1
-    for (int l = l0; l < parallel_blocks; ++l) {
-        VKQ_numerator += meta[l].x * VKQ_parts[l*D + tid];
+    // 64-bit index lets the unrolled loads use one base address with immediate offsets
+#pragma unroll 8
+    for (int l = 0; l < parallel_blocks; ++l) {
+        VKQ_numerator += meta[l].x * VKQ_parts[(int64_t) l*D + tid];
     }
 #else
-    int l0 = 0;
 #ifdef GGML_USE_HIP
-    // keep several loads in flight
-    constexpr int nunroll = 8;
-    for (; l0 + nunroll <= parallel_blocks; l0 += nunroll) {
-        float parts[nunroll];
-#pragma unroll
-        for (int l1 = 0; l1 < nunroll; ++l1) {
-            parts[l1] = VKQ_parts[(l0 + l1)*D + tid];
-        }
-#pragma unroll
-        for (int l1 = 0; l1 < nunroll; ++l1) {
-            const float KQ_max_scale = expf(meta[l0 + l1].x - kqmax);
-            VKQ_numerator   += KQ_max_scale * parts[l1];
-            VKQ_denominator += KQ_max_scale * meta[l0 + l1].y;
-        }
-    }
+    // 64-bit index lets the unrolled loads use one base address with immediate offsets
+    using index_t = int64_t;
+#pragma unroll 8
+#else
+    using index_t = int;
 #endif // GGML_USE_HIP
-    for (int l = l0; l < parallel_blocks; ++l) {
+    for (int l = 0; l < parallel_blocks; ++l) {
         const float KQ_max_scale = expf(meta[l].x - kqmax);
 
-        VKQ_numerator   += KQ_max_scale * VKQ_parts[l*D + tid];
+        VKQ_numerator   += KQ_max_scale * VKQ_parts[(index_t) l*D + tid];
         VKQ_denominator += KQ_max_scale * meta[l].y;
     }
 #endif // defined(GCN) || defined(CDNA)
