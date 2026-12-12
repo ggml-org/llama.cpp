@@ -284,6 +284,11 @@ static bool server_setup_features(
     }
 
     if (!params.chat_input_special) {
+        // the legacy template engine does not mark user input
+        if (!params.use_jinja) {
+            SRV_ERR("%s", "--no-chat-input-special is not compatible with --no-jinja\n");
+            return false;
+        }
         SRV_WRN("%s", "--no-chat-input-special is experimental and not a security feature, do not rely on it to prevent prompt injection\n");
     }
 
