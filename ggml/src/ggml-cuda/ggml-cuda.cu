@@ -571,7 +571,13 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
     }
 
     size_t get_free_size() const override {
-        return pool_size;
+        size_t free_bytes = 0;
+        for (int i = 0; i < MAX_BUFFERS; ++i) {
+            if (buffer_pool[i].ptr != nullptr) {
+                free_bytes += buffer_pool[i].size;
+            }
+        }
+        return free_bytes;
     }
 
     // captured CUDA graphs can still use freed buffers, so they must be captured again
@@ -3212,8 +3218,9 @@ static bool ggml_backend_cuda_cpy_tensor_async(ggml_backend_t backend_src, ggml_
         // in which case a same-device copy (not a peer copy) is required
         const int src_physical = ggml_cuda_get_physical_device(cuda_ctx_src->device);
         const int dst_physical = ggml_cuda_get_physical_device(cuda_ctx_dst->device);
-        if (src_physical == dst_physical) {
-            const cudaMemcpyKind kind = ggml_cuda_memcpy_kind(buf_ctx_src->is_mapped || buf_ctx_dst->is_mapped, cudaMemcpyDeviceToDevice);
+        const bool any_mapped  = buf_ctx_src->is_mapped || buf_ctx_dst->is_mapped;
+        if (src_physical == dst_physical || any_mapped) {
+            const cudaMemcpyKind kind = ggml_cuda_memcpy_kind(any_mapped, cudaMemcpyDeviceToDevice);
             CUDA_CHECK(cudaMemcpyAsync(dst->data, src->data, ggml_nbytes(dst), kind, cuda_ctx_src->stream()));
         } else {
 #ifdef GGML_CUDA_NO_PEER_COPY
@@ -3268,11 +3275,8 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
         }
 
         // [TAG_MUL_MAT_ID_CUDA_GRAPHS]
-        if (node->op == GGML_OP_FLASH_ATTN_EXT && node->src[1] && node->src[2]) {
-            ggml_backend_buffer_t kbuf = node->src[1]->view_src ? node->src[1]->view_src->buffer : node->src[1]->buffer;
-            ggml_backend_buffer_t vbuf = node->src[2]->view_src ? node->src[2]->view_src->buffer : node->src[2]->buffer;
-            if ((ggml_backend_buffer_is_cuda_mapped(kbuf) || ggml_backend_buffer_is_cuda_mapped(vbuf)) &&
-                    (node->src[5] == nullptr || node->src[0]->ne[1] > 1 || node->src[0]->ne[3] > 1)) {
+        if (node->op == GGML_OP_FLASH_ATTN_EXT) {
+            if (ggml_cuda_flash_attn_ext_needs_sync(ggml_cuda_get_device(), node)) {
                 // mapped prefill and multi-slice kv_rows synchronize to read back sparse row counts, so skip CUDA graph capture
                 use_cuda_graph = false;
             }

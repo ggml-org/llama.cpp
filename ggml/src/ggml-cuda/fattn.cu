@@ -894,6 +894,71 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     return tile_kernel;
 }
 
+#if !defined(GGML_USE_MUSA)
+static bool ggml_cuda_mapped_prefill_type_supported(ggml_type type) {
+    switch (type) {
+        case GGML_TYPE_F16:
+        case GGML_TYPE_F32:
+        case GGML_TYPE_BF16:
+        case GGML_TYPE_F8_E4M3:
+        case GGML_TYPE_Q4_0:
+        case GGML_TYPE_Q4_1:
+        case GGML_TYPE_Q5_0:
+        case GGML_TYPE_Q5_1:
+        case GGML_TYPE_Q8_0:
+            return true;
+        default:
+            return false;
+    }
+}
+
+static bool ggml_cuda_mapped_prefill_layout_supported(const ggml_tensor * t) {
+    if (!ggml_cuda_mapped_prefill_type_supported(t->type)) {
+        return false;
+    }
+    const size_t bs = ggml_blck_size(t->type);
+    const size_t ts = ggml_type_size(t->type);
+    return t->nb[2] * bs == (size_t)t->ne[0] * ts &&
+           t->nb[1] == (size_t)t->ne[2] * t->nb[2] &&
+           (t->ne[0] * t->ne[2]) % 4 == 0;
+}
+
+static bool ggml_cuda_mapped_prefill_supported(const ggml_tensor * dst) {
+    const ggml_tensor * K = dst->src[1];
+    const ggml_tensor * V = dst->src[2];
+    if (!K || !V || dst->src[6] != nullptr) {
+        return false;
+    }
+    if (!ggml_cuda_tensor_is_mapped(K) && !ggml_cuda_tensor_is_mapped(V)) {
+        return false;
+    }
+    const bool v_is_k_view = V->view_src &&
+        (V->view_src == K || (V->view_src == K->view_src && V->view_offs == K->view_offs)) &&
+        V->type == K->type && V->nb[1] == K->nb[1] && V->nb[2] == K->nb[2];
+    return ggml_cuda_mapped_prefill_layout_supported(K) &&
+           (v_is_k_view || ggml_cuda_mapped_prefill_layout_supported(V));
+}
+
+static bool ggml_cuda_mapped_kv_rows_use_multi_slice(const ggml_tensor * dst) {
+    const ggml_tensor * Q       = dst->src[0];
+    const ggml_tensor * K       = dst->src[1];
+    const ggml_tensor * V       = dst->src[2];
+    const ggml_tensor * mask    = dst->src[3];
+    const ggml_tensor * kv_rows = dst->src[5];
+    if (kv_rows == nullptr || mask == nullptr) {
+        return false;
+    }
+    const int64_t n_seq = Q->ne[3];
+    return n_seq > 1 && K->ne[3] == 1 && V->ne[3] == 1 &&
+           kv_rows->ne[1] == n_seq && kv_rows->nb[1] == (size_t)kv_rows->ne[0] * sizeof(int32_t);
+}
+
+static bool ggml_cuda_flash_attn_ext_uses_mapped_prefill(const ggml_tensor * dst, const best_fattn_kernel kernel) {
+    return ggml_cuda_mapped_prefill_supported(dst) &&
+           (dst->src[5] == nullptr || dst->src[0]->ne[1] > 1 || dst->src[0]->ne[3] > 1 || kernel != BEST_FATTN_KERNEL_VEC);
+}
+#endif // !defined(GGML_USE_MUSA)
+
 size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * dst) {
     GGML_ASSERT(dst->op == GGML_OP_FLASH_ATTN_EXT);
 
@@ -904,10 +969,12 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
     GGML_ASSERT(K != nullptr);
     GGML_ASSERT(V != nullptr);
 
-    // skip permanent full-cache F16 scratch reservation for mapped KV; decode/prefill use small transient pool buffers
-    if (ggml_cuda_tensor_is_mapped(K) || ggml_cuda_tensor_is_mapped(V)) {
+#if !defined(GGML_USE_MUSA)
+    // skip permanent full-cache F16 scratch reservation when mapped prefill or compact vec decode handles the op
+    if (ggml_cuda_mapped_prefill_supported(dst)) {
         return ggml_nbytes(dst);
     }
+#endif // !defined(GGML_USE_MUSA)
 
     const best_fattn_kernel kernel = ggml_cuda_get_best_fattn_kernel(device, dst);
 
@@ -1293,34 +1360,6 @@ static void launch_gather_dequant_to_f16(
     launch_dequant_rows_to_f16(src->type, src_base, dst_f16, indices, n_live, n_live_pad, n_elems, row_bytes, stream);
 }
 
-static bool ggml_cuda_mapped_prefill_type_supported(ggml_type type) {
-    switch (type) {
-        case GGML_TYPE_F16:
-        case GGML_TYPE_F32:
-        case GGML_TYPE_BF16:
-        case GGML_TYPE_F8_E4M3:
-        case GGML_TYPE_Q4_0:
-        case GGML_TYPE_Q4_1:
-        case GGML_TYPE_Q5_0:
-        case GGML_TYPE_Q5_1:
-        case GGML_TYPE_Q8_0:
-            return true;
-        default:
-            return false;
-    }
-}
-
-static bool ggml_cuda_mapped_prefill_layout_supported(const ggml_tensor * t) {
-    if (!ggml_cuda_mapped_prefill_type_supported(t->type)) {
-        return false;
-    }
-    const size_t bs = ggml_blck_size(t->type);
-    const size_t ts = ggml_type_size(t->type);
-    return t->nb[2] * bs == (size_t)t->ne[0] * ts &&
-           t->nb[1] == (size_t)t->ne[2] * t->nb[2] &&
-           (t->ne[0] * t->ne[2]) % 4 == 0;
-}
-
 static void ggml_cuda_flash_attn_ext_mapped_prefill(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * Q       = dst->src[0];
     const ggml_tensor * K       = dst->src[1];
@@ -1351,8 +1390,7 @@ static void ggml_cuda_flash_attn_ext_mapped_prefill(ggml_backend_cuda_context & 
         const int32_t n_live_in = (int32_t)kv_rows->ne[0];
 
         // Multi-slice shared-KV kv_rows (e.g. grouped QSA prefill): deduplicate across slices and DMA or remap once per macro-group
-        if (n_seq > 1 && K->ne[3] == 1 && V->ne[3] == 1 && mask != nullptr &&
-                kv_rows->ne[1] == n_seq && kv_rows->nb[1] == (size_t)n_live_in * sizeof(int32_t)) {
+        if (ggml_cuda_mapped_kv_rows_use_multi_slice(dst)) {
             int64_t max_kv_rows = 256;
             size_t max_mask_scratch = 0;
             compute_mapped_scratch_budget(pool, kv_f16_row_bytes, max_kv_rows, max_mask_scratch);
@@ -1808,20 +1846,25 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
     ggml_cuda_set_device(ctx.device);
     const best_fattn_kernel kernel = ggml_cuda_get_best_fattn_kernel(ggml_cuda_get_device(), dst);
 #if !defined(GGML_USE_MUSA)
-    const bool mapped_kv = ggml_cuda_tensor_is_mapped(dst->src[1]) || ggml_cuda_tensor_is_mapped(dst->src[2]);
-    const bool v_is_k_view = dst->src[2]->view_src &&
-        (dst->src[2]->view_src == dst->src[1] || (dst->src[2]->view_src == dst->src[1]->view_src && dst->src[2]->view_offs == dst->src[1]->view_offs)) &&
-        dst->src[2]->type == dst->src[1]->type && dst->src[2]->nb[1] == dst->src[1]->nb[1] && dst->src[2]->nb[2] == dst->src[1]->nb[2];
-    const bool mapped_prefill_ok = mapped_kv &&
-        dst->src[6] == nullptr &&
-        ggml_cuda_mapped_prefill_layout_supported(dst->src[1]) &&
-        (v_is_k_view || ggml_cuda_mapped_prefill_layout_supported(dst->src[2]));
-    if (mapped_prefill_ok && (dst->src[5] == nullptr || dst->src[0]->ne[1] > 1 || dst->src[0]->ne[3] > 1 || kernel != BEST_FATTN_KERNEL_VEC)) {
+    if (ggml_cuda_flash_attn_ext_uses_mapped_prefill(dst, kernel)) {
         ggml_cuda_flash_attn_ext_mapped_prefill(ctx, dst);
         return;
     }
 #endif // !defined(GGML_USE_MUSA)
     ggml_cuda_flash_attn_ext_dispatch_kernel(ctx, dst, kernel);
+}
+
+bool ggml_cuda_flash_attn_ext_needs_sync(int device, const ggml_tensor * dst) {
+#if !defined(GGML_USE_MUSA)
+    const best_fattn_kernel kernel = ggml_cuda_get_best_fattn_kernel(device, dst);
+    if (!ggml_cuda_flash_attn_ext_uses_mapped_prefill(dst, kernel)) {
+        return false;
+    }
+    return dst->src[5] == nullptr || ggml_cuda_mapped_kv_rows_use_multi_slice(dst);
+#else
+    GGML_UNUSED_VARS(device, dst);
+    return false;
+#endif // !defined(GGML_USE_MUSA)
 }
 
 bool ggml_cuda_flash_attn_ext_supported(int device, const ggml_tensor * dst) {

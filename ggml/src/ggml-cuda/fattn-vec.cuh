@@ -573,11 +573,10 @@ void ggml_cuda_flash_attn_ext_vec_case_impl(ggml_backend_cuda_context & ctx, ggm
 
     const int nthreads = ggml_cuda_fattn_vec_get_nthreads_host(cc);
     const int nwarps   = nthreads / WARP_SIZE;
+    const bool need_f16_K = type_K == GGML_TYPE_F16;
+    const bool need_f16_V = type_V == GGML_TYPE_F16;
     fattn_kernel_t fattn_kernel = flash_attn_ext_vec<D, cols_per_block, type_K, type_V, use_logit_softcap, false, false>;
-    const bool mapped_kv = ggml_cuda_tensor_is_mapped(dst->src[1]) || ggml_cuda_tensor_is_mapped(dst->src[2]);
-    const bool use_compact_mapped = mapped_kv && dst->src[5] != nullptr && dst->src[0]->ne[1] == 1 && dst->src[0]->ne[3] == 1 &&
-        dst->src[1]->nb[1] == (size_t)dst->src[1]->ne[2] * dst->src[1]->nb[2] &&
-        dst->src[2]->nb[1] == (size_t)dst->src[2]->ne[2] * dst->src[2]->nb[2];
+    const bool use_compact_mapped = ggml_cuda_fattn_can_compact_mapped_kv(dst, need_f16_K, need_f16_V);
     if constexpr (cols_per_block == 1 && !use_logit_softcap) {
         if (dst->src[5] && !use_compact_mapped) {
             fattn_kernel = flash_attn_ext_vec<D, cols_per_block, type_K, type_V, use_logit_softcap, false, true>;
@@ -589,8 +588,6 @@ void ggml_cuda_flash_attn_ext_vec_case_impl(ggml_backend_cuda_context & ctx, ggm
                                        : flash_attn_ext_vec<D, cols_per_block, type_K, type_V, use_logit_softcap, true, false>;
         }
     }
-    const bool need_f16_K = type_K == GGML_TYPE_F16;
-    const bool need_f16_V = type_V == GGML_TYPE_F16;
     constexpr size_t nbytes_shared = 0;
     launch_fattn<D, cols_per_block, 1, char, char>(ctx, dst, fattn_kernel, nwarps, nbytes_shared, D, need_f16_K, need_f16_V, false, false);
 }

@@ -1313,6 +1313,20 @@ static inline bool ggml_cuda_tensor_is_mapped(const ggml_tensor * t) {
     return ggml_backend_buffer_is_cuda_mapped(buf);
 }
 
+static inline bool ggml_cuda_fattn_can_compact_mapped_kv(const ggml_tensor * dst, bool need_f16_K, bool need_f16_V) {
+    const ggml_tensor * Q       = dst->src[0];
+    const ggml_tensor * K       = dst->src[1];
+    const ggml_tensor * V       = dst->src[2];
+    const ggml_tensor * kv_rows = dst->src[5];
+    if (!K || !V || kv_rows == nullptr || dst->src[6] != nullptr) {
+        return false;
+    }
+    const bool mapped_kv = ggml_cuda_tensor_is_mapped(K) || ggml_cuda_tensor_is_mapped(V);
+    return mapped_kv && Q->ne[1] == 1 && Q->ne[3] == 1 &&
+           !(need_f16_K && K->type != GGML_TYPE_F16) && !(need_f16_V && V->type != GGML_TYPE_F16) &&
+           K->nb[1] == (size_t)K->ne[2] * K->nb[2] && V->nb[1] == (size_t)V->ne[2] * V->nb[2];
+}
+
 static __global__ void gather_kv_rows_raw_u4(
         const char * __restrict__ src,
         char * __restrict__ dst,
@@ -1446,10 +1460,7 @@ void launch_fattn(
 
     // gather mapped KV rows once into VRAM scratch so GQA heads do not re-read host memory across PCIe (WDDM L2 bypass)
     const ggml_tensor * kv_rows_for_kernel = kv_rows;
-    const bool mapped_kv = ggml_cuda_tensor_is_mapped(K) || ggml_cuda_tensor_is_mapped(V);
-    if (mapped_kv && kv_rows != nullptr && Q->ne[1] == 1 && Q->ne[3] == 1 &&
-            !(need_f16_K && K->type != GGML_TYPE_F16) && !(need_f16_V && V->type != GGML_TYPE_F16) &&
-            nb11 == (size_t)K->ne[2] * nb12 && nb21 == (size_t)V->ne[2] * nb22) {
+    if (ggml_cuda_fattn_can_compact_mapped_kv(KQV, need_f16_K, need_f16_V)) {
         K_compact.alloc((size_t)n_kv_cols * nb11);
         launch_gather_kv_rows_raw(K_data, K_compact.ptr, (const int32_t *)kv_rows->data, (int)n_kv_cols, nb11, main_stream);
         K_data = K_compact.ptr;
