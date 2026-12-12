@@ -2120,7 +2120,7 @@ struct ggml_backend_meta_context {
         int           offset      = 0; // Node offset vs. original graph
         bool          allreduce   = false;
 
-        std::vector<ggml_cgraph *> cgraphs_aux;
+        std::vector<ggml_tensor> disabled_nodes;
     };
     struct backend_config {
         ggml_backend_t backend;
@@ -2138,6 +2138,7 @@ struct ggml_backend_meta_context {
     ggml_context_ptr            ctx;
     std::vector<ggml_cgraph *>  cgraphs_aux;
     std::vector<ggml_tensor *>  nodes_aux;
+    std::vector<int>            delayed_nodes;
     size_t                      n_reduce_steps;
     int                         max_nnodes    = 0;
     size_t                      max_tmp_size  = 0;
@@ -2336,12 +2337,19 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
         }
 
         {
-            // For MoE models it may make sense to delay the AllReduce in order to reduce I/O:
+            // Only the matched nodes depend on the partial sum. Other nodes can run between them.
+            auto & delayed_nodes = backend_ctx->delayed_nodes;
             auto get_i_delayed_branch = [&](const int i) -> int {
                 int id = i; // i_delayed
                 int idr = i; // i_delayed return, last safe return value
 
                 ggml_tensor * node = cgraph->nodes[id];
+
+                auto absorb_next = [&]() {
+                    node = cgraph->nodes[++id];
+                    idr = id;
+                    delayed_nodes.push_back(id);
+                };
 
                 // Skip MIRRORED nodes that don't consume node
                 auto skip_unrelated = [&]() {
@@ -2381,9 +2389,7 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
                         ggml_tensor * next = cgraph->nodes[id+1];
                         if (next->op == GGML_OP_MUL && next->src[0] == node && ggml_node_has_n_uses(cgraph, idr, 1) &&
                                 ggml_backend_meta_get_split_state(next->src[1], false).axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED) {
-                            node = next;
-                            id++;
-                            idr = id;
+                            absorb_next();
                         } else {
                             return true;
                         }
@@ -2399,9 +2405,7 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
                     if (next->op == GGML_OP_ADD_ID && next->src[0] == node && ggml_node_has_n_uses(cgraph, idr, 1) &&
                             ggml_backend_meta_get_split_state(next->src[1], false).axis == GGML_BACKEND_SPLIT_AXIS_PARTIAL &&
                             ggml_backend_meta_get_split_state(next->src[2], false).axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED) {
-                        node = next;
-                        id++;
-                        idr = id;
+                        absorb_next();
                     }
                 }
                 if (!absorb_muls()) {
@@ -2433,11 +2437,15 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
                     sum = next;
                     id++;
                 }
+                for (int k = first_view; k <= id; ++k) {
+                    delayed_nodes.push_back(k);
+                }
                 return id;
             };
 
             // AllReduce(a) + AllReduce(b) == AllReduce(a + b) for independent partial branches.
             auto get_i_delayed = [&](const int i) -> int {
+                delayed_nodes.clear();
                 const int i_delayed = get_i_delayed_branch(i);
                 ggml_tensor * node = cgraph->nodes[i_delayed];
 
@@ -2487,6 +2495,7 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
                             return i_delayed;
                         }
                     }
+                    delayed_nodes.push_back(i_other_delayed + 1);
                     return i_other_delayed + 1;
                 }
                 return i_delayed;
@@ -2510,28 +2519,26 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
 
                 const int i_delayed = allreduce ? get_i_delayed(i) : i;
 
-                // If we can delay the AllReduce we need to consider the interaction with zero-sized tensor slices.
-                // A backend with such a slice would normally have valid data after participating in the AllReduce with a node that has
-                //     its compute flag disabled and thus gets its data zeroed out.
-                // If the AllReduce is delayed then the nodes until that point also need to have their compute flag disabled.
-                if (i_delayed > i) {
-                    for (size_t j = 0; j < n_backends; j++) {
-                        auto & bcj = backend_ctx->backend_configs[j];
-                        if ((bcj.nodes[i]->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
-                            for (int ii = i + 1; ii <= i_delayed; ii++) {
-                                bcj.nodes[ii]->flags &= ~GGML_TENSOR_FLAG_COMPUTE;
+                for (auto & bc : backend_ctx->backend_configs) {
+                    auto & cfg = bc.cgraphs[n_subgraphs];
+                    cfg.offset    = i_start;
+                    cfg.allreduce = allreduce;
+
+                    // Only this graph split skips the delayed operations on a zero-sized shard.
+                    if (i_delayed > i && !(bc.nodes[i]->flags & GGML_TENSOR_FLAG_COMPUTE)) {
+                        cfg.disabled_nodes.clear();
+                        cfg.disabled_nodes.reserve(delayed_nodes.size());
+                        for (int idx : delayed_nodes) {
+                            if (idx > i_delayed) {
+                                break; // the second branch did not match
                             }
+                            auto & disabled = cfg.disabled_nodes.emplace_back(*bc.nodes[idx]);
+                            disabled.flags &= ~GGML_TENSOR_FLAG_COMPUTE;
+                            bc.nodes[idx] = &disabled;
                         }
                     }
                 }
-
                 i = i_delayed;
-
-                for (size_t j = 0; j < n_backends; j++) {
-                    auto & bcj = backend_ctx->backend_configs[j];
-                    bcj.cgraphs[n_subgraphs].offset    = i_start;
-                    bcj.cgraphs[n_subgraphs].allreduce = allreduce;
-                }
                 n_subgraphs++;
                 i_start = i + 1;
             }

@@ -885,12 +885,12 @@ static ggml_backend_meta_split_state dot_split(const ggml_tensor * t, void *) {
     if (ggml_is_scalar(t)) {
         return { GGML_BACKEND_SPLIT_AXIS_MIRRORED, { 0 }, { 1 }, 1 };
     }
-    return { GGML_BACKEND_SPLIT_AXIS_0, { 2, 2 }, { 1 }, 1 };
+    return { GGML_BACKEND_SPLIT_AXIS_0, { 0, 2, 2 }, { 1 }, 1 };
 }
 
-static bool test_meta_terminal_reduce(ggml_backend_dev_t cpu) {
-    ggml_backend_dev_t devices[] = { cpu, cpu };
-    ggml_backend_ptr backend(ggml_backend_dev_init(ggml_backend_meta_device(devices, 2, dot_split, nullptr), nullptr));
+static bool test_meta_terminal_reduce(ggml_backend_dev_t cpu, bool output_dot) {
+    ggml_backend_dev_t devices[] = { cpu, cpu, cpu };
+    ggml_backend_ptr backend(ggml_backend_dev_init(ggml_backend_meta_device(devices, 3, dot_split, nullptr), nullptr));
     auto * buft = ggml_backend_get_default_buffer_type(backend.get());
     ggml_context_ptr weights(ggml_init({ 3*ggml_tensor_overhead(), nullptr, true }));
     auto * a = ggml_new_tensor_2d(weights.get(), GGML_TYPE_F32, 4, 1);
@@ -907,17 +907,42 @@ static bool test_meta_terminal_reduce(ggml_backend_dev_t cpu) {
     ggml_backend_tensor_set(a, va, 0, sizeof(va));
     ggml_backend_tensor_set(b, vb, 0, sizeof(vb));
     ggml_backend_tensor_set(scale, &factor, 0, sizeof(factor));
-    ggml_context_ptr ctx(ggml_init({ 2*ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true }));
+    ggml_context_ptr ctx(ggml_init({ 4*ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true }));
     auto * dot = ggml_mul_mat(ctx.get(), a, b);
-    auto * out = ggml_mul(ctx.get(), dot, scale);
-    ggml_set_output(dot);
+    auto * weight = ggml_mul(ctx.get(), scale, scale);
+    auto * out = ggml_add(ctx.get(), ggml_mul(ctx.get(), dot, weight), weight);
+    if (output_dot) {
+        ggml_set_output(dot);
+    }
     auto * graph = ggml_new_graph(ctx.get());
     ggml_build_forward_expand(graph, out);
 
-    // End the first graph at the partial sum and read it before the next graph uses it.
     ggml_backend_ptr host(ggml_backend_dev_init(cpu, nullptr));
     ggml_backend_t backends[] = { backend.get(), host.get() };
     ggml_backend_sched_ptr sched(ggml_backend_sched_new(backends, nullptr, 2, 8, false, false));
+
+    // An inactive rank still needs the mirrored weight after the delayed reduction.
+    if (ggml_backend_sched_graph_compute(sched.get(), graph) != GGML_STATUS_SUCCESS || !ggml_backend_buffer_is_meta(dot->buffer)) {
+        return false;
+    }
+    float value = 0;
+    ggml_backend_tensor_get(out, &value, 0, sizeof(value));
+    if (value != 44.0f) {
+        return false;
+    }
+
+    if (output_dot) {
+        float sum_async = 0;
+        ggml_backend_tensor_get_async(backend.get(), dot, &sum_async, 0, sizeof(sum_async));
+        ggml_backend_synchronize(backend.get());
+        if (sum_async != 10.0f) {
+            return false;
+        }
+    }
+
+    // Split the same graph at the dot product. Every rank now computes the multiplication.
+    const float next_factor = 3.0f;
+    ggml_backend_tensor_set(scale, &next_factor, 0, sizeof(next_factor));
     float sum = 0;
     ggml_backend_sched_set_eval_callback(sched.get(), [](ggml_tensor * t, bool ask, void * data) {
         if (ask) {
@@ -926,25 +951,11 @@ static bool test_meta_terminal_reduce(ggml_backend_dev_t cpu) {
         ggml_backend_tensor_get(t, data, 0, sizeof(float));
         return true;
     }, &sum);
-    if (ggml_backend_sched_graph_compute(sched.get(), graph) != GGML_STATUS_SUCCESS || !ggml_backend_buffer_is_meta(dot->buffer)) {
-        return false;
-    }
-    float value = 0;
-    ggml_backend_tensor_get(out, &value, 0, sizeof(value));
-    if (sum != 10.0f || value != 20.0f) {
-        return false;
-    }
-
-    // Without the callback the dot product is still a graph output.
-    ggml_backend_sched_set_eval_callback(sched.get(), nullptr, nullptr);
     if (ggml_backend_sched_graph_compute(sched.get(), graph) != GGML_STATUS_SUCCESS) {
         return false;
     }
-    float sum_async = 0;
-    ggml_backend_tensor_get_async(backend.get(), dot, &sum_async, 0, sizeof(sum_async));
-    ggml_backend_synchronize(backend.get());
     ggml_backend_tensor_get(out, &value, 0, sizeof(value));
-    return sum_async == sum && value == 20.0f;
+    return sum == 10.0f && value == 99.0f;
 }
 
 int main() {
@@ -988,7 +999,7 @@ int main() {
             printf("META SINGLE EXPERT DEVICE no_alloc=%d %s\n", no_alloc, ok ? "PASSED" : "FAILED");
             meta_ok &= ok;
         }
-        const bool reduce = test_meta_terminal_reduce(cpu);
+        const bool reduce = test_meta_terminal_reduce(cpu, false) && test_meta_terminal_reduce(cpu, true);
         printf("META TERMINAL REDUCE %s\n", reduce ? "PASSED" : "FAILED");
         meta_ok &= reduce;
         const bool padding = test_meta_empty_shard_padding(cpu);
