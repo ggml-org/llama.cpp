@@ -278,9 +278,9 @@ namespace GGUFMeta {
     llama_model_loader::get_arr_n(const std::string & key, T & result, bool required) {
         const int kid = gguf_find_key(metadata, key.c_str());
 
-        if (kid < 0) {
+        if (kid < 0 || gguf_get_kv_type(metadata, kid) != GGUF_TYPE_ARRAY) {
             if (required) {
-                throw std::runtime_error(format("key not found in model: %s", key.c_str()));
+                throw std::runtime_error(format("array key not found in model: %s", key.c_str()));
             }
             return false;
         }
