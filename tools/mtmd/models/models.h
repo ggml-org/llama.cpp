@@ -328,6 +328,25 @@ struct mtmd_graph_lfm3a : mtmd_graph {
     static bool encode_pieces(mtmd_subcontext * ctx, mtmd_subctx_encode_params * params);
 };
 
+struct mtmd_graph_wemm_audio : mtmd_graph {
+    // fixed shapes of the WeMM-Video audio tower; used as fallbacks when the GGUF has no clip.audio.* KVs
+    static constexpr int   whisper_n_layer = 32;
+    static constexpr int   whisper_n_embd  = 1280;
+    static constexpr int   whisper_n_head  = 20;
+    static constexpr int   whisper_n_ff    = 5120;
+    static constexpr int   qformer_layers  = 2;
+    static constexpr int   window_frames   = 5;   // whisper frames per output token (0.1 s)
+    static constexpr int   q_hidden        = 4104;
+    static constexpr int   q_n_heads       = 12;
+    static constexpr float q_ln_eps        = 1e-12f;
+    static constexpr float ln_eps_fall     = 1e-5f;
+    static constexpr int   n_mel_fall      = 128;
+    static constexpr int   proj_out        = 2048;
+
+    mtmd_graph_wemm_audio(mtmd_subcontext * ctx, const mtmd_image_f32 & img) : mtmd_graph(ctx, img) {}
+    ggml_cgraph * build() override;
+};
+
 struct mtmd_graph_granite_speech : mtmd_graph {
     mtmd_graph_granite_speech(mtmd_subcontext * ctx, const mtmd_image_f32 & img) : mtmd_graph(ctx, img) {}
     ggml_cgraph * build() override;
