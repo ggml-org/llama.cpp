@@ -163,7 +163,8 @@ common_chat_params common_chat_params_init_inkling(const common_chat_template & 
             });
 
             auto calls = inputs.parallel_tool_calls ? tool_choice + p.zero_or_more(header + tool_choice) : tool_choice;
-            return blocks + header + calls;
+            // only thinking may precede a forced call: a text block would leave no way to reach it
+            return p.zero_or_more(header + thinking) + header + calls;
         }
 
         auto name  = p.until(tool_json);
@@ -175,7 +176,8 @@ common_chat_params common_chat_params_init_inkling(const common_chat_template & 
         return blocks + p.optional(calls);
     });
 
-    if (has_response_format || use_tools) {
+    // with tool_choice none, only thinking and text blocks may be sampled, so a call can't be dropped by the parser
+    if (has_response_format || has_tools) {
         data.grammar_lazy = false;
         data.grammar      = build_grammar([&](const common_grammar_builder & builder) {
             data.parser.build_grammar(builder, !has_response_format && inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_AUTO);
