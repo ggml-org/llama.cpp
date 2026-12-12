@@ -13,6 +13,7 @@ import {
 	API_STREAM,
 	CONTROL_ACTION,
 	HEADERS,
+	HTTP_STATUS,
 	LEGACY_AGENTIC_REGEX,
 	SETTINGS_KEYS,
 	SSE_DATA_PREFIX,
@@ -43,9 +44,9 @@ import type {
 } from '#lib/types/api.js';
 import type {
 	DatabaseMessageExtraMcpPrompt,
-	DatabaseMessageExtraMcpResource
+	DatabaseMessageExtraMcpResource,
+	OpenAIToolDefinition
 } from '#lib/types/index.ts';
-import type { OpenAIToolDefinition } from '#lib/types/mcp.js';
 import { isAbortError } from '#lib/utils/abort.ts';
 import { ApiError } from '#lib/utils/api-fetch.ts';
 import { getAuthHeaders, getJsonHeaders } from '#lib/utils/api-headers.ts';
@@ -779,7 +780,7 @@ export class ChatService {
 					// an abort landing during the resume request is intentional, not a lost connection
 					if (abortSignal?.aborted) break;
 
-					if (response?.status === 200) {
+					if (response?.status === HTTP_STATUS.OK) {
 						resumeResp = response;
 
 						break;

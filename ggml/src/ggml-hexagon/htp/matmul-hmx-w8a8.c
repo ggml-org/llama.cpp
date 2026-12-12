@@ -661,7 +661,7 @@ typedef struct {
     bool                                  has_scale;
 } hmx_w8a8_mm_2d_rt_t;
 
-static __attribute__((noinline)) void hmx_w8a8_mm_2d_pipelined(hmx_w8a8_mm_2d_rt_t * rt) {
+static __attribute__((noinline)) void hmx_w8a8_mm_2d_pipe(hmx_w8a8_mm_2d_rt_t * rt) {
     struct htp_ops_context *              octx              = rt->octx;
     struct htp_context *                  ctx               = octx->ctx;
     const hmx_mm_2d_params_t *            p                 = rt->p;
@@ -694,6 +694,10 @@ static __attribute__((noinline)) void hmx_w8a8_mm_2d_pipelined(hmx_w8a8_mm_2d_rt
     const bool                            has_2d_bias       = rt->has_2d_bias;
     const bool                            has_scale         = rt->has_scale;
 
+    if (n_chunk_cnt == 0) {
+        return;
+    }
+
     hmx_w8a8_matmul_task_t task_slots[2];
 
     const size_t   dst_row_bytes        = (size_t) dst_stride * dst_elem_size;
@@ -709,11 +713,13 @@ static __attribute__((noinline)) void hmx_w8a8_mm_2d_pipelined(hmx_w8a8_mm_2d_rt
     const bool preissue_w0 = L->can_preissue_weight && n > 0;
 
     for (size_t mr = 0; mr < (size_t) m; mr += m_chunk_n_rows) {
-        const size_t n_rows = hex_smin((size_t) m - mr, m_chunk_n_rows);
+        const size_t n_rows      = hex_smin((size_t) m - mr, m_chunk_n_rows);
+        const size_t n_row_tiles = hmx_ceil_div(n_rows, 64u);
 
+        // Preamble: transfer activations and prime chunk 0 + dummy output writeback
+        const size_t   n_cols0   = hex_smin((size_t) n, n_chunk_n_cols);
+        const uint32_t height_A0 = hmx_ceil_div(n_cols0, 32) * n_weight_tiles;
         if (preissue_w0) {
-            const size_t   n_cols_A0 = hex_smin((size_t) n, n_chunk_n_cols);
-            const uint32_t height_A0 = hmx_ceil_div(n_cols_A0, 32) * n_weight_tiles;
             dma_proxy_push(ctx->dma_proxy, dma_make_data(rt->vtcm_weight_raw[0], weight),
                            aligned_tile_size, tile_size, tile_size, height_A0);
         }
@@ -723,8 +729,6 @@ static __attribute__((noinline)) void hmx_w8a8_mm_2d_pipelined(hmx_w8a8_mm_2d_rt
         hmx_w8a8_transfer_act(&rt->act_p);
 
         if (!preissue_w0) {
-            const size_t   n_cols_A0 = hex_smin((size_t) n, n_chunk_n_cols);
-            const uint32_t height_A0 = hmx_ceil_div(n_cols_A0, 32) * n_weight_tiles;
             dma_queue_push(weight_dma, dma_make_data(rt->vtcm_weight_raw[0], weight),
                            aligned_tile_size, tile_size, tile_size, height_A0);
         }
@@ -735,7 +739,7 @@ static __attribute__((noinline)) void hmx_w8a8_mm_2d_pipelined(hmx_w8a8_mm_2d_rt
                            aligned_tile_size, tile_size, tile_size, height_A1);
         }
         if (has_2d_bias) {
-            const int    vcols0 = hex_smin((int) hex_smin((size_t) n, n_chunk_n_cols), dst_cols);
+            const int    vcols0 = hex_smin((int) n_cols0, dst_cols);
             const size_t cbytes = (vcols0 > 0) ? (size_t) vcols0 * bias_elem_size : 0;
             dma_queue_push(weight_dma,
                            dma_make_data(rt->vtcm_res_in[0], bias_addr + (mr * bias_stride) * bias_elem_size),
@@ -744,104 +748,108 @@ static __attribute__((noinline)) void hmx_w8a8_mm_2d_pipelined(hmx_w8a8_mm_2d_rt
 
         rt->out_p.n_rows = (int) n_rows;
 
-        for (uint32_t i = 0; i < n_chunk_cnt; ++i) {
-            const size_t nc     = (size_t) i * n_chunk_n_cols;
-            const size_t n_cols = hex_smin((size_t) n - nc, n_chunk_n_cols);
+        void * raw0 = preissue_w0 ? (void *) dma_proxy_pop(ctx->dma_proxy).dst
+                                  : (void *) dma_queue_pop(weight_dma).dst;
+        rt->rescale_p.vtcm_weight_buf = rt->vtcm_scratch[0];
+        rt->rescale_p.dst_scales      = (float *) ((uint8_t *) rt->vtcm_scratch[0] + L->weight_scales_offset);
+        rt->rescale_p.src_raw         = raw0;
+        rt->rescale_p.n_cols          = (uint32_t) n_cols0;
+        rt->rescale_p.w_scale         = has_scale ? rt->vtcm_scale : NULL;
+        hmx_w8a8_rescale_weight_chunk(octx, &rt->rescale_p);
 
-            void * curr_raw;
-            if (i == 0 && preissue_w0) {
-                curr_raw = (void *) dma_proxy_pop(ctx->dma_proxy).dst;
-            } else {
-                curr_raw = (void *) dma_queue_pop(weight_dma).dst;
-            }
+        hmx_w8a8_matmul_task_init(&task_slots[0], rt->vtcm_output[0],
+                                  rt->vtcm_act, rt->vtcm_scratch[0], L->weight_bias_offset,
+                                  n_row_tiles,
+                                  hmx_ceil_div(n_cols0, HTP_MM_HMX_TILE_N_COLS),
+                                  (uint32_t) n_k_tiles, (uint32_t) n_groups);
+        hmx_queue_push(ctx->hmx_queue, hmx_queue_make_desc(hmx_w8a8_matmul_worker, &task_slots[0]));
 
-            rt->rescale_p.vtcm_weight_buf = rt->vtcm_scratch[i & 1];
-            rt->rescale_p.dst_scales      = (float *) ((uint8_t *) rt->vtcm_scratch[i & 1] + L->weight_scales_offset);
+        dma_queue_push(weight_dma, dma_make_data(0, rt->vtcm_res_out[0]), 0, 0, 0, 0);
+
+        if (2 < n_chunk_cnt) {
+            const size_t   nc2       = 2u * n_chunk_n_cols;
+            const size_t   n_cols_p2 = hex_smin((size_t) n - nc2, n_chunk_n_cols);
+            const uint32_t height_p2 = hmx_ceil_div(n_cols_p2, 32) * n_weight_tiles;
+            dma_queue_push(weight_dma, dma_make_data(rt->vtcm_weight_raw[0], weight + nc2 * weight_stride),
+                           aligned_tile_size, tile_size, tile_size, height_p2);
+        }
+        if (has_2d_bias && 1 < n_chunk_cnt) {
+            const size_t nc1    = n_chunk_n_cols;
+            const int    vcols1 = hex_smin((int) hex_smin((size_t) n - nc1, n_chunk_n_cols), dst_cols - (int) nc1);
+            const size_t cbytes = (vcols1 > 0) ? (size_t) vcols1 * bias_elem_size : 0;
+            dma_queue_push(weight_dma,
+                           dma_make_data(rt->vtcm_res_in[1], bias_addr + (mr * bias_stride + nc1) * bias_elem_size),
+                           res_in_stride_bytes, bias_row_bytes, cbytes, cbytes ? n_rows : 0);
+        }
+
+        // Main loop: weight_dma FIFO invariant is [W(i), B(i-1)?, O(i-2), W(i+1)?, B(i)?]
+        for (uint32_t i = 1; i < n_chunk_cnt; ++i) {
+            const int    cur      = i & 1;
+            const int    prev     = (i - 1) & 1;
+            const size_t nc       = (size_t) i * n_chunk_n_cols;
+            const size_t n_cols   = hex_smin((size_t) n - nc, n_chunk_n_cols);
+            const size_t nc_prev  = (size_t) (i - 1) * n_chunk_n_cols;
+            const size_t n_cols_p = hex_smin((size_t) n - nc_prev, n_chunk_n_cols);
+
+            void * curr_raw = (void *) dma_queue_pop(weight_dma).dst;
+
+            rt->rescale_p.vtcm_weight_buf = rt->vtcm_scratch[cur];
+            rt->rescale_p.dst_scales      = (float *) ((uint8_t *) rt->vtcm_scratch[cur] + L->weight_scales_offset);
             rt->rescale_p.src_raw         = curr_raw;
             rt->rescale_p.n_cols          = (uint32_t) n_cols;
             rt->rescale_p.w_scale         = has_scale ? (rt->vtcm_scale + (scale_per_channel ? nc : 0)) : NULL;
             hmx_w8a8_rescale_weight_chunk(octx, &rt->rescale_p);
 
-            if (i == 0) {
-                hmx_w8a8_matmul_task_init(&task_slots[0], rt->vtcm_output[0],
-                                          rt->vtcm_act, rt->vtcm_scratch[0], L->weight_bias_offset,
-                                          hmx_ceil_div(n_rows, 64u),
-                                          hmx_ceil_div(n_cols, HTP_MM_HMX_TILE_N_COLS),
-                                          (uint32_t) n_k_tiles, (uint32_t) n_groups);
-                hmx_queue_push(ctx->hmx_queue, hmx_queue_make_desc(hmx_w8a8_matmul_worker, &task_slots[0]));
+            hmx_queue_pop(ctx->hmx_queue);
+            hmx_w8a8_matmul_task_init(&task_slots[cur], rt->vtcm_output[cur],
+                                      rt->vtcm_act, rt->vtcm_scratch[cur], L->weight_bias_offset,
+                                      n_row_tiles,
+                                      hmx_ceil_div(n_cols, HTP_MM_HMX_TILE_N_COLS),
+                                      (uint32_t) n_k_tiles, (uint32_t) n_groups);
+            hmx_queue_push(ctx->hmx_queue, hmx_queue_make_desc(hmx_w8a8_matmul_worker, &task_slots[cur]));
 
-                if (2 < n_chunk_cnt) {
-                    const size_t   nc2       = 2u * n_chunk_n_cols;
-                    const size_t   n_cols_p2 = hex_smin((size_t) n - nc2, n_chunk_n_cols);
-                    const uint32_t height_p2 = hmx_ceil_div(n_cols_p2, 32) * n_weight_tiles;
-                    dma_queue_push(weight_dma, dma_make_data(rt->vtcm_weight_raw[0], weight + nc2 * weight_stride),
-                                   aligned_tile_size, tile_size, tile_size, height_p2);
-                }
-                if (has_2d_bias && 1 < n_chunk_cnt) {
-                    const size_t nc1    = n_chunk_n_cols;
-                    const int    vcols1 = hex_smin((int) hex_smin((size_t) n - nc1, n_chunk_n_cols), dst_cols - (int) nc1);
-                    const size_t cbytes = (vcols1 > 0) ? (size_t) vcols1 * bias_elem_size : 0;
-                    dma_queue_push(weight_dma,
-                                   dma_make_data(rt->vtcm_res_in[1], bias_addr + (mr * bias_stride + nc1) * bias_elem_size),
-                                   res_in_stride_bytes, bias_row_bytes, cbytes, cbytes ? n_rows : 0);
-                }
-            } else {
-                const int    prev     = (i - 1) & 1;
-                const size_t nc_prev  = (size_t) (i - 1) * n_chunk_n_cols;
-                const size_t n_cols_p = hex_smin((size_t) n - nc_prev, n_chunk_n_cols);
+            if (has_2d_bias) {
+                dma_queue_pop(weight_dma);
+            }
 
-                hmx_queue_pop(ctx->hmx_queue);
-                hmx_w8a8_matmul_task_init(&task_slots[i & 1], rt->vtcm_output[i & 1],
-                                          rt->vtcm_act, rt->vtcm_scratch[i & 1], L->weight_bias_offset,
-                                          hmx_ceil_div(n_rows, 64u),
-                                          hmx_ceil_div(n_cols, HTP_MM_HMX_TILE_N_COLS),
-                                          (uint32_t) n_k_tiles, (uint32_t) n_groups);
-                hmx_queue_push(ctx->hmx_queue, hmx_queue_make_desc(hmx_w8a8_matmul_worker, &task_slots[i & 1]));
+            const int chunk_dst_cols = dst_cols - (int) nc_prev;
+            if (chunk_dst_cols > 0) {
+                rt->out_p.dst                = rt->vtcm_res_out[prev];
+                rt->out_p.bias               = has_2d_bias ? rt->vtcm_res_in[prev]
+                                             : (has_bias ? ((const uint8_t *) rt->vtcm_bias + (mr * bias_stride + nc_prev) * bias_elem_size) : NULL);
+                rt->out_p.vtcm_src           = rt->vtcm_output[prev];
+                rt->out_p.vtcm_weight_scales = (const float *) ((const uint8_t *) rt->vtcm_scratch[prev] + L->weight_scales_offset);
+                rt->out_p.n_cols             = (int) n_cols_p;
+                rt->out_p.dst_cols           = chunk_dst_cols;
+                hmx_w8a8_transfer_output(octx, &rt->out_p);
+            }
 
-                if (has_2d_bias) {
-                    dma_queue_pop(weight_dma);
-                }
-
-                const int chunk_dst_cols = dst_cols - (int) nc_prev;
-                if (chunk_dst_cols > 0) {
-                    rt->out_p.dst                = rt->vtcm_res_out[prev];
-                    rt->out_p.bias               = has_2d_bias ? rt->vtcm_res_in[prev]
-                                                 : (has_bias ? ((const uint8_t *) rt->vtcm_bias + (mr * bias_stride + nc_prev) * bias_elem_size) : NULL);
-                    rt->out_p.vtcm_src           = rt->vtcm_output[prev];
-                    rt->out_p.vtcm_weight_scales = (const float *) ((const uint8_t *) rt->vtcm_scratch[prev] + L->weight_scales_offset);
-                    rt->out_p.n_cols             = (int) n_cols_p;
-                    rt->out_p.dst_cols           = chunk_dst_cols;
-                    hmx_w8a8_transfer_output(octx, &rt->out_p);
-                }
-
-                if (i >= 2) {
-                    dma_queue_pop(weight_dma);
-                }
-                {
-                    const int    vcols_o = hex_smin((int) n_cols_p, chunk_dst_cols);
-                    const size_t cbytes  = (vcols_o > 0) ? (size_t) vcols_o * dst_elem_size : 0;
-                    dma_queue_push(weight_dma,
-                                   dma_make_data(dst_dma_addr + (mr * dst_stride + nc_prev) * dst_elem_size, rt->vtcm_res_out[prev]),
-                                   dst_row_bytes, res_out_stride_bytes, cbytes, cbytes ? n_rows : 0);
-                }
-                if (i + 2 < n_chunk_cnt) {
-                    const size_t   nc_p2     = (size_t) (i + 2) * n_chunk_n_cols;
-                    const size_t   n_cols_p2 = hex_smin((size_t) n - nc_p2, n_chunk_n_cols);
-                    const uint32_t height_p2 = hmx_ceil_div(n_cols_p2, 32) * n_weight_tiles;
-                    dma_queue_push(weight_dma, dma_make_data(rt->vtcm_weight_raw[(i + 2) & 1], weight + nc_p2 * weight_stride),
-                                   aligned_tile_size, tile_size, tile_size, height_p2);
-                }
-                if (has_2d_bias && i + 1 < n_chunk_cnt) {
-                    const size_t nc_p1   = (size_t) (i + 1) * n_chunk_n_cols;
-                    const int    vcols_r = hex_smin((int) hex_smin((size_t) n - nc_p1, n_chunk_n_cols), dst_cols - (int) nc_p1);
-                    const size_t cbytes  = (vcols_r > 0) ? (size_t) vcols_r * bias_elem_size : 0;
-                    dma_queue_push(weight_dma,
-                                   dma_make_data(rt->vtcm_res_in[prev], bias_addr + (mr * bias_stride + nc_p1) * bias_elem_size),
-                                   res_in_stride_bytes, bias_row_bytes, cbytes, cbytes ? n_rows : 0);
-                }
+            dma_queue_pop(weight_dma);
+            {
+                const int    vcols_o = hex_smin((int) n_cols_p, chunk_dst_cols);
+                const size_t cbytes  = (vcols_o > 0) ? (size_t) vcols_o * dst_elem_size : 0;
+                dma_queue_push(weight_dma,
+                               dma_make_data(dst_dma_addr + (mr * dst_stride + nc_prev) * dst_elem_size, rt->vtcm_res_out[prev]),
+                               dst_row_bytes, res_out_stride_bytes, cbytes, cbytes ? n_rows : 0);
+            }
+            if (i + 2 < n_chunk_cnt) {
+                const size_t   nc_p2     = (size_t) (i + 2) * n_chunk_n_cols;
+                const size_t   n_cols_p2 = hex_smin((size_t) n - nc_p2, n_chunk_n_cols);
+                const uint32_t height_p2 = hmx_ceil_div(n_cols_p2, 32) * n_weight_tiles;
+                dma_queue_push(weight_dma, dma_make_data(rt->vtcm_weight_raw[(i + 2) & 1], weight + nc_p2 * weight_stride),
+                               aligned_tile_size, tile_size, tile_size, height_p2);
+            }
+            if (has_2d_bias && i + 1 < n_chunk_cnt) {
+                const size_t nc_p1   = (size_t) (i + 1) * n_chunk_n_cols;
+                const int    vcols_r = hex_smin((int) hex_smin((size_t) n - nc_p1, n_chunk_n_cols), dst_cols - (int) nc_p1);
+                const size_t cbytes  = (vcols_r > 0) ? (size_t) vcols_r * bias_elem_size : 0;
+                dma_queue_push(weight_dma,
+                               dma_make_data(rt->vtcm_res_in[prev], bias_addr + (mr * bias_stride + nc_p1) * bias_elem_size),
+                               res_in_stride_bytes, bias_row_bytes, cbytes, cbytes ? n_rows : 0);
             }
         }
 
+        // Epilogue: drain last chunk
         {
             const int    last        = (n_chunk_cnt - 1) & 1;
             const size_t nc_last     = (size_t) (n_chunk_cnt - 1) * n_chunk_n_cols;
@@ -849,9 +857,6 @@ static __attribute__((noinline)) void hmx_w8a8_mm_2d_pipelined(hmx_w8a8_mm_2d_rt
 
             hmx_queue_pop(ctx->hmx_queue);
             if (has_2d_bias) {
-                dma_queue_pop(weight_dma);
-            }
-            if (n_chunk_cnt >= 2) {
                 dma_queue_pop(weight_dma);
             }
 
@@ -867,6 +872,7 @@ static __attribute__((noinline)) void hmx_w8a8_mm_2d_pipelined(hmx_w8a8_mm_2d_rt
                 hmx_w8a8_transfer_output(octx, &rt->out_p);
             }
 
+            dma_queue_pop(weight_dma);
             const int    vcols_o = hex_smin((int) n_cols_last, chunk_dst_cols);
             const size_t cbytes  = (vcols_o > 0) ? (size_t) vcols_o * dst_elem_size : 0;
             dma_queue_push(weight_dma,
@@ -1173,7 +1179,7 @@ int hmx_w8a8_mm_2d(
     };
 
     if (pipeline) {
-        hmx_w8a8_mm_2d_pipelined(&rt);
+        hmx_w8a8_mm_2d_pipe(&rt);
     } else {
         hmx_w8a8_mm_2d_seq(&rt);
     }
@@ -1265,7 +1271,7 @@ typedef struct {
     bool                                  up_per_ch;
 } hmx_w8a8_mm_nx_glu_2d_rt_t;
 
-static __attribute__((noinline)) void hmx_w8a8_mm_nx_glu_2d_pipelined(hmx_w8a8_mm_nx_glu_2d_rt_t * rt) {
+static __attribute__((noinline)) void hmx_w8a8_mm_nx_glu_2d_pipe(hmx_w8a8_mm_nx_glu_2d_rt_t * rt) {
     struct htp_ops_context *              octx                 = rt->octx;
     struct htp_context *                  ctx                  = octx->ctx;
     const struct htp_mm_hmx_vtcm_layout * L                    = rt->L;
@@ -1286,6 +1292,10 @@ static __attribute__((noinline)) void hmx_w8a8_mm_nx_glu_2d_pipelined(hmx_w8a8_m
     const size_t                          res_out_stride_bytes = rt->res_out_stride_bytes;
     const int                             dst_cols             = rt->dst_cols;
 
+    if (n_chunk_cnt == 0) {
+        return;
+    }
+
     hmx_w8a8_matmul_task_t task_gate[2];
     hmx_w8a8_matmul_task_t task_up[2];
     const bool preissue_gate0 = L->can_preissue_weight && n > 0;
@@ -1294,9 +1304,12 @@ static __attribute__((noinline)) void hmx_w8a8_mm_nx_glu_2d_pipelined(hmx_w8a8_m
         const size_t n_rows      = hex_smin(mr_end - mr, m_chunk_n_rows);
         const size_t n_row_tiles = hmx_ceil_div(n_rows, 64u);
 
+        // Preamble: transfer activations and prime chunk 0 (gate + up) + dummy output writeback
+        const size_t   n_cols0      = hex_smin(n, (size_t) n_chunk_n_cols);
+        const size_t   n_col_tiles0 = hmx_ceil_div(n_cols0, HTP_MM_HMX_TILE_N_COLS);
+        const uint32_t height0      = hmx_ceil_div(n_cols0, 32) * n_weight_tiles;
+
         if (preissue_gate0) {
-            const size_t   n_cols0 = hex_smin(n, (size_t) n_chunk_n_cols);
-            const uint32_t height0 = hmx_ceil_div(n_cols0, 32) * n_weight_tiles;
             dma_proxy_push(ctx->dma_proxy, dma_make_data(rt->vtcm_weight_raw[0], rt->w_gate),
                            aligned_tile_size, tile_size, tile_size, height0);
         }
@@ -1305,32 +1318,72 @@ static __attribute__((noinline)) void hmx_w8a8_mm_nx_glu_2d_pipelined(hmx_w8a8_m
         rt->act_p.n_rows       = (int) n_rows;
         hmx_w8a8_transfer_act(&rt->act_p);
 
-        {
-            const size_t   n_cols0 = hex_smin(n, (size_t) n_chunk_n_cols);
-            const uint32_t height0 = hmx_ceil_div(n_cols0, 32) * n_weight_tiles;
-            if (!preissue_gate0) {
-                dma_queue_push(weight_dma, dma_make_data(rt->vtcm_weight_raw[0], rt->w_gate),
-                               aligned_tile_size, tile_size, tile_size, height0);
-            }
-            dma_queue_push(weight_dma, dma_make_data(rt->vtcm_weight_raw[1], rt->w_up),
+        if (!preissue_gate0) {
+            dma_queue_push(weight_dma, dma_make_data(rt->vtcm_weight_raw[0], rt->w_gate),
                            aligned_tile_size, tile_size, tile_size, height0);
         }
+        dma_queue_push(weight_dma, dma_make_data(rt->vtcm_weight_raw[1], rt->w_up),
+                       aligned_tile_size, tile_size, tile_size, height0);
 
-        for (uint32_t s = 0; s < n_chunk_cnt; ++s) {
+        if (preissue_gate0) {
+            dma_proxy_pop(ctx->dma_proxy);
+        } else {
+            dma_queue_pop(weight_dma);
+        }
+        rt->rescale_p.vtcm_weight_buf   = rt->vtcm_scratch[0];
+        rt->rescale_p.dst_scales        = rt->vtcm_wt_scales_gate[0];
+        rt->rescale_p.src_raw           = rt->vtcm_weight_raw[0];
+        rt->rescale_p.n_cols            = (uint32_t) n_cols0;
+        rt->rescale_p.w_scale           = rt->vtcm_scale_gate ? rt->vtcm_scale_gate : NULL;
+        rt->rescale_p.w_scale_ct_stride = rt->gate_ct_stride;
+        hmx_w8a8_rescale_weight_chunk(octx, &rt->rescale_p);
+
+        hmx_w8a8_matmul_task_init(&task_gate[0], rt->vtcm_gate[0],
+                                  rt->vtcm_act, rt->vtcm_scratch[0], L->weight_bias_offset,
+                                  n_row_tiles, n_col_tiles0, (uint32_t) n_k_tiles, (uint32_t) n_groups);
+        hmx_queue_push(ctx->hmx_queue, hmx_queue_make_desc(hmx_w8a8_matmul_worker, &task_gate[0]));
+
+        if (1 < n_chunk_cnt) {
+            const size_t   nc1     = (size_t) n_chunk_n_cols;
+            const size_t   n_cols1 = hex_smin(n - nc1, (size_t) n_chunk_n_cols);
+            const uint32_t height1 = hmx_ceil_div(n_cols1, 32) * n_weight_tiles;
+            dma_queue_push(weight_dma, dma_make_data(rt->vtcm_weight_raw[0], rt->w_gate + nc1 * rt->w_gate_stride),
+                           aligned_tile_size, tile_size, tile_size, height1);
+        }
+
+        dma_queue_pop(weight_dma);
+        rt->rescale_p.vtcm_weight_buf   = rt->vtcm_scratch[1];
+        rt->rescale_p.dst_scales        = rt->vtcm_wt_scales_up[0];
+        rt->rescale_p.src_raw           = rt->vtcm_weight_raw[1];
+        rt->rescale_p.w_scale           = rt->vtcm_scale_up ? rt->vtcm_scale_up : NULL;
+        rt->rescale_p.w_scale_ct_stride = rt->up_ct_stride;
+        hmx_w8a8_rescale_weight_chunk(octx, &rt->rescale_p);
+
+        hmx_w8a8_matmul_task_init(&task_up[0], rt->vtcm_up[0],
+                                  rt->vtcm_act, rt->vtcm_scratch[1], L->weight_bias_offset,
+                                  n_row_tiles, n_col_tiles0, (uint32_t) n_k_tiles, (uint32_t) n_groups);
+        hmx_queue_push(ctx->hmx_queue, hmx_queue_make_desc(hmx_w8a8_matmul_worker, &task_up[0]));
+
+        if (1 < n_chunk_cnt) {
+            const size_t   nc1     = (size_t) n_chunk_n_cols;
+            const size_t   n_cols1 = hex_smin(n - nc1, (size_t) n_chunk_n_cols);
+            const uint32_t height1 = hmx_ceil_div(n_cols1, 32) * n_weight_tiles;
+            dma_queue_push(weight_dma, dma_make_data(rt->vtcm_weight_raw[1], rt->w_up + nc1 * rt->w_up_stride),
+                           aligned_tile_size, tile_size, tile_size, height1);
+        }
+
+        dma_queue_push(weight_dma, dma_make_data(0, rt->vtcm_res_out[0]), 0, 0, 0, 0);
+
+        // Main loop: weight_dma FIFO invariant is [G(s), U(s), O(s-2)]
+        for (uint32_t s = 1; s < n_chunk_cnt; ++s) {
             const int    cur         = s & 1;
             const int    prev        = (s - 1) & 1;
             const size_t nc          = (size_t) s * n_chunk_n_cols;
             const size_t n_cols      = hex_smin(n - nc, (size_t) n_chunk_n_cols);
             const size_t n_col_tiles = hmx_ceil_div(n_cols, HTP_MM_HMX_TILE_N_COLS);
 
-            if (s == 0 && preissue_gate0) {
-                dma_proxy_pop(ctx->dma_proxy);
-            } else {
-                dma_queue_pop(weight_dma);
-            }
-            if (s > 0) {
-                hmx_queue_pop(ctx->hmx_queue);
-            }
+            dma_queue_pop(weight_dma);
+            hmx_queue_pop(ctx->hmx_queue);
             rt->rescale_p.vtcm_weight_buf   = rt->vtcm_scratch[0];
             rt->rescale_p.dst_scales        = rt->vtcm_wt_scales_gate[cur];
             rt->rescale_p.src_raw           = rt->vtcm_weight_raw[0];
@@ -1353,9 +1406,7 @@ static __attribute__((noinline)) void hmx_w8a8_mm_nx_glu_2d_pipelined(hmx_w8a8_m
             }
 
             dma_queue_pop(weight_dma);
-            if (s > 0) {
-                hmx_queue_pop(ctx->hmx_queue);
-            }
+            hmx_queue_pop(ctx->hmx_queue);
             rt->rescale_p.vtcm_weight_buf   = rt->vtcm_scratch[1];
             rt->rescale_p.dst_scales        = rt->vtcm_wt_scales_up[cur];
             rt->rescale_p.src_raw           = rt->vtcm_weight_raw[1];
@@ -1376,27 +1427,24 @@ static __attribute__((noinline)) void hmx_w8a8_mm_nx_glu_2d_pipelined(hmx_w8a8_m
                                aligned_tile_size, tile_size, tile_size, height_n);
             }
 
-            if (s > 0) {
-                const size_t nc_prev        = (size_t) (s - 1) * n_chunk_n_cols;
-                const size_t n_cols_p       = hex_smin(n - nc_prev, (size_t) n_chunk_n_cols);
-                const int    chunk_dst_cols = dst_cols - (int) nc_prev;
-                if (chunk_dst_cols > 0) {
-                    hmx_transfer_output_glu(
-                        octx, &rt->glu_state, rt->vtcm_res_out[prev], rt->vtcm_gate[prev], rt->vtcm_up[prev],
-                        rt->vtcm_wt_scales_gate[prev], rt->vtcm_wt_scales_up[prev],
-                        (int) n_rows, (int) n_cols_p, chunk_dst_cols);
-                }
-                if (s >= 2) {
-                    dma_queue_pop(weight_dma);
-                }
-                const int    vcols_o = hex_smin((int) n_cols_p, chunk_dst_cols);
-                const size_t cbytes  = (vcols_o > 0) ? (size_t) vcols_o * dst_elem_size : 0;
-                dma_queue_push(weight_dma,
-                               dma_make_data(rt->dst_dma_addr + (mr * dst_stride + nc_prev) * dst_elem_size, rt->vtcm_res_out[prev]),
-                               dst_row_bytes, res_out_stride_bytes, cbytes, cbytes ? n_rows : 0);
+            const size_t nc_prev        = (size_t) (s - 1) * n_chunk_n_cols;
+            const size_t n_cols_p       = hex_smin(n - nc_prev, (size_t) n_chunk_n_cols);
+            const int    chunk_dst_cols = dst_cols - (int) nc_prev;
+            if (chunk_dst_cols > 0) {
+                hmx_transfer_output_glu(
+                    octx, &rt->glu_state, rt->vtcm_res_out[prev], rt->vtcm_gate[prev], rt->vtcm_up[prev],
+                    rt->vtcm_wt_scales_gate[prev], rt->vtcm_wt_scales_up[prev],
+                    (int) n_rows, (int) n_cols_p, chunk_dst_cols);
             }
+            dma_queue_pop(weight_dma);
+            const int    vcols_o = hex_smin((int) n_cols_p, chunk_dst_cols);
+            const size_t cbytes  = (vcols_o > 0) ? (size_t) vcols_o * dst_elem_size : 0;
+            dma_queue_push(weight_dma,
+                           dma_make_data(rt->dst_dma_addr + (mr * dst_stride + nc_prev) * dst_elem_size, rt->vtcm_res_out[prev]),
+                           dst_row_bytes, res_out_stride_bytes, cbytes, cbytes ? n_rows : 0);
         }
 
+        // Epilogue: drain last chunk
         {
             const int    last           = (n_chunk_cnt - 1) & 1;
             const size_t nc_last        = (size_t) (n_chunk_cnt - 1) * n_chunk_n_cols;
@@ -1405,9 +1453,6 @@ static __attribute__((noinline)) void hmx_w8a8_mm_nx_glu_2d_pipelined(hmx_w8a8_m
 
             hmx_queue_pop(ctx->hmx_queue);
             hmx_queue_pop(ctx->hmx_queue);
-            if (n_chunk_cnt >= 2) {
-                dma_queue_pop(weight_dma);
-            }
 
             if (chunk_dst_cols > 0) {
                 hmx_transfer_output_glu(
@@ -1416,6 +1461,7 @@ static __attribute__((noinline)) void hmx_w8a8_mm_nx_glu_2d_pipelined(hmx_w8a8_m
                     (int) n_rows, (int) n_cols_last, chunk_dst_cols);
             }
 
+            dma_queue_pop(weight_dma);
             const int    vcols_o = hex_smin((int) n_cols_last, chunk_dst_cols);
             const size_t cbytes  = (vcols_o > 0) ? (size_t) vcols_o * dst_elem_size : 0;
             dma_queue_push(weight_dma,
@@ -1724,7 +1770,7 @@ int hmx_w8a8_mm_nx_glu_2d(struct htp_ops_context * octx, const struct htp_mm_ker
     };
 
     if (pipeline) {
-        hmx_w8a8_mm_nx_glu_2d_pipelined(&rt);
+        hmx_w8a8_mm_nx_glu_2d_pipe(&rt);
     } else {
         hmx_w8a8_mm_nx_glu_2d_seq(&rt);
     }
@@ -1754,13 +1800,10 @@ typedef struct {
     int                                   m_chunk_n_rows;
     int                                   n_chunk_n_cols;
     int                                   n_k_tiles;
-    int                                   n_weight_tiles;
-    int                                   tile_size;
-    int                                   aligned_tile_size;
     int                                   n_groups;
 } hmx_w8a8_mm_nx_2d_rt_t;
 
-static __attribute__((noinline)) void hmx_w8a8_mm_nx_2d_pipelined(hmx_w8a8_mm_nx_2d_rt_t * rt) {
+static __attribute__((noinline)) void hmx_w8a8_mm_nx_2d_pipe(hmx_w8a8_mm_nx_2d_rt_t * rt) {
     struct htp_ops_context *              octx              = rt->octx;
     struct htp_context *                  ctx               = octx->ctx;
     const struct htp_mm_kernel_params *   kparams           = rt->kparams;
@@ -1770,26 +1813,30 @@ static __attribute__((noinline)) void hmx_w8a8_mm_nx_2d_pipelined(hmx_w8a8_mm_nx
     const int                             m_chunk_n_rows    = rt->m_chunk_n_rows;
     const int                             n_chunk_n_cols    = rt->n_chunk_n_cols;
     const int                             n_k_tiles         = rt->n_k_tiles;
-    const int                             n_weight_tiles    = rt->n_weight_tiles;
-    const int                             tile_size         = rt->tile_size;
-    const int                             aligned_tile_size = rt->aligned_tile_size;
+    const int                             k                 = n_k_tiles << 5;
     const int                             n_groups          = rt->n_groups;
 
     hmx_w8a8_matmul_task_t task_slots[2];
 
     const bool preissue_p0 = L->can_preissue_weight && n_weights > 0
                              && octx->src[0] && octx->dsts[0] && octx->src[0]->ne[1] > 0;
+    const int  p0_wtype             = preissue_p0 ? (int) octx->src[0]->type : 0;
+    const int  p0_tile_size         = preissue_p0 ? (int) htp_tensor_get_tile_size(p0_wtype) : 0;
+    const int  p0_aligned_tile_size = preissue_p0 ? (int) htp_tensor_get_tile_padded_size(p0_wtype) : 0;
+    const int  p0_n_weight_tiles    = preissue_p0
+        ? ((p0_wtype == HTP_TYPE_Q4_0) ? n_k_tiles : (k / (int) htp_tensor_get_tile_k(p0_wtype))) : 0;
 
     for (size_t mr = rt->m_start; mr < mr_end; mr += m_chunk_n_rows) {
-        const size_t n_rows = hex_smin(mr_end - mr, m_chunk_n_rows);
+        const size_t n_rows      = hex_smin(mr_end - mr, m_chunk_n_rows);
+        const size_t n_row_tiles = hmx_ceil_div(n_rows, 64u);
 
         if (preissue_p0) {
             const struct htp_tensor * src_w0    = octx->src[0];
             const size_t              n0        = src_w0->ne[1];
             const size_t              n_cols_A0 = hex_smin(n0, (size_t) n_chunk_n_cols);
-            const uint32_t            height_A0 = hmx_ceil_div(n_cols_A0, 32) * n_weight_tiles;
+            const uint32_t            height_A0 = hmx_ceil_div(n_cols_A0, 32) * p0_n_weight_tiles;
             dma_proxy_push(ctx->dma_proxy, dma_make_data(rt->vtcm_weight_raw[0], src_w0->data),
-                           aligned_tile_size, tile_size, tile_size, height_A0);
+                           p0_aligned_tile_size, p0_tile_size, p0_tile_size, height_A0);
         }
 
         rt->act_p.act_dma_addr = rt->act_dma_addr + (size_t) mr * rt->act_stride * rt->act_elem_size;
@@ -1802,6 +1849,11 @@ static __attribute__((noinline)) void hmx_w8a8_mm_nx_2d_pipelined(hmx_w8a8_mm_nx
             const struct htp_tensor * restrict src_w = octx->src[p];
             const struct htp_tensor * restrict dst   = octx->dsts[p];
             if (!src_w || !dst) continue;
+
+            const int      p_wtype           = (int) src_w->type;
+            const int      tile_size         = (int) htp_tensor_get_tile_size(p_wtype);
+            const int      aligned_tile_size = (int) htp_tensor_get_tile_padded_size(p_wtype);
+            const int      n_weight_tiles    = (p_wtype == HTP_TYPE_Q4_0) ? n_k_tiles : (k / (int) htp_tensor_get_tile_k(p_wtype));
 
             const dma_addr_t weight       = src_w->data;
             dma_queue *      weight_dma   = octx->ctx->dma[0];
@@ -1826,17 +1878,19 @@ static __attribute__((noinline)) void hmx_w8a8_mm_nx_2d_pipelined(hmx_w8a8_mm_nx
                 htp_mm_load_scale(weight_dma, rt->vtcm_scale, p_scale->data, p_sbytes, !p_per_ch);
             }
 
+            rt->rescale_p.weight_type       = p_wtype;
+            rt->rescale_p.aligned_tile_size = (uint32_t) aligned_tile_size;
             rt->rescale_p.w_scale_ct_stride = p_ct_stride;
             rt->out_p.dst_stride            = res_out_stride_elems;
             rt->out_p.dst_elem_size         = dst_elem_size;
 
+            // Preamble: prime chunk 0 + dummy output writeback
+            const size_t n_cols0 = hex_smin(n, (size_t) n_chunk_n_cols);
             if (!p_preissued) {
-                const size_t   n_cols_A0 = hex_smin(n, (size_t) n_chunk_n_cols);
-                const uint32_t height_A0 = hmx_ceil_div(n_cols_A0, 32) * n_weight_tiles;
+                const uint32_t height_A0 = hmx_ceil_div(n_cols0, 32) * n_weight_tiles;
                 dma_queue_push(weight_dma, dma_make_data(rt->vtcm_weight_raw[0], weight),
                                aligned_tile_size, tile_size, tile_size, height_A0);
             }
-
             if (1 < n_chunk_cnt) {
                 const size_t   n_cols_A1 = hex_smin(n - (size_t) n_chunk_n_cols, (size_t) n_chunk_n_cols);
                 const uint32_t height_A1 = hmx_ceil_div(n_cols_A1, 32) * n_weight_tiles;
@@ -1844,91 +1898,92 @@ static __attribute__((noinline)) void hmx_w8a8_mm_nx_2d_pipelined(hmx_w8a8_mm_nx
                                aligned_tile_size, tile_size, tile_size, height_A1);
             }
 
-            for (uint32_t i = 0; i < n_chunk_cnt; ++i) {
-                const size_t nc     = (size_t) i * n_chunk_n_cols;
-                const size_t n_cols = hex_smin(n - nc, (size_t) n_chunk_n_cols);
+            void * raw0 = p_preissued ? (void *) dma_proxy_pop(ctx->dma_proxy).dst
+                                      : (void *) dma_queue_pop(weight_dma).dst;
+            rt->rescale_p.vtcm_weight_buf = rt->vtcm_scratch[0];
+            rt->rescale_p.dst_scales      = (float *) ((uint8_t *) rt->vtcm_scratch[0] + L->weight_scales_offset);
+            rt->rescale_p.src_raw         = raw0;
+            rt->rescale_p.n_cols          = (uint32_t) n_cols0;
+            rt->rescale_p.w_scale         = p_scale ? rt->vtcm_scale : NULL;
+            hmx_w8a8_rescale_weight_chunk(octx, &rt->rescale_p);
 
-                void * curr_raw;
-                if (i == 0 && p_preissued) {
-                    curr_raw = (void *) dma_proxy_pop(ctx->dma_proxy).dst;
-                } else {
-                    curr_raw = (void *) dma_queue_pop(weight_dma).dst;
-                }
+            hmx_w8a8_matmul_task_init(&task_slots[0], rt->vtcm_output[0],
+                                      rt->vtcm_act, rt->vtcm_scratch[0], L->weight_bias_offset,
+                                      n_row_tiles,
+                                      hmx_ceil_div(n_cols0, HTP_MM_HMX_TILE_N_COLS),
+                                      (uint32_t) n_k_tiles, (uint32_t) n_groups);
+            hmx_queue_push(ctx->hmx_queue, hmx_queue_make_desc(hmx_w8a8_matmul_worker, &task_slots[0]));
 
-                rt->rescale_p.vtcm_weight_buf = rt->vtcm_scratch[i & 1];
-                rt->rescale_p.dst_scales      = (float *) ((uint8_t *) rt->vtcm_scratch[i & 1] + L->weight_scales_offset);
+            dma_queue_push(weight_dma, dma_make_data(0, rt->vtcm_res_out[0]), 0, 0, 0, 0);
+
+            if (2 < n_chunk_cnt) {
+                const size_t   nc2       = 2u * (size_t) n_chunk_n_cols;
+                const size_t   n_cols_p2 = hex_smin(n - nc2, (size_t) n_chunk_n_cols);
+                const uint32_t height_p2 = hmx_ceil_div(n_cols_p2, 32) * n_weight_tiles;
+                dma_queue_push(weight_dma, dma_make_data(rt->vtcm_weight_raw[0], weight + nc2 * weight_stride),
+                               aligned_tile_size, tile_size, tile_size, height_p2);
+            }
+
+            // Main loop: weight_dma FIFO invariant is [W(i), O(i-2), W(i+1)?]
+            for (uint32_t i = 1; i < n_chunk_cnt; ++i) {
+                const int    cur      = i & 1;
+                const int    prev     = (i - 1) & 1;
+                const size_t nc       = (size_t) i * n_chunk_n_cols;
+                const size_t n_cols   = hex_smin(n - nc, (size_t) n_chunk_n_cols);
+                const size_t nc_prev  = (size_t) (i - 1) * n_chunk_n_cols;
+                const size_t n_cols_p = hex_smin(n - nc_prev, (size_t) n_chunk_n_cols);
+
+                void * curr_raw = (void *) dma_queue_pop(weight_dma).dst;
+
+                rt->rescale_p.vtcm_weight_buf = rt->vtcm_scratch[cur];
+                rt->rescale_p.dst_scales      = (float *) ((uint8_t *) rt->vtcm_scratch[cur] + L->weight_scales_offset);
                 rt->rescale_p.src_raw         = curr_raw;
                 rt->rescale_p.n_cols          = (uint32_t) n_cols;
                 rt->rescale_p.w_scale         = p_scale ? (rt->vtcm_scale + (p_per_ch ? nc : 0)) : NULL;
                 hmx_w8a8_rescale_weight_chunk(octx, &rt->rescale_p);
 
-                if (i == 0) {
-                    hmx_w8a8_matmul_task_init(&task_slots[0], rt->vtcm_output[0],
-                                              rt->vtcm_act, rt->vtcm_scratch[0], L->weight_bias_offset,
-                                              hmx_ceil_div(n_rows, 64u),
-                                              hmx_ceil_div(n_cols, HTP_MM_HMX_TILE_N_COLS),
-                                              (uint32_t) n_k_tiles, (uint32_t) n_groups);
-                    hmx_queue_push(ctx->hmx_queue, hmx_queue_make_desc(hmx_w8a8_matmul_worker, &task_slots[0]));
+                hmx_queue_pop(ctx->hmx_queue);
+                hmx_w8a8_matmul_task_init(&task_slots[cur], rt->vtcm_output[cur],
+                                          rt->vtcm_act, rt->vtcm_scratch[cur], L->weight_bias_offset,
+                                          n_row_tiles,
+                                          hmx_ceil_div(n_cols, HTP_MM_HMX_TILE_N_COLS),
+                                          (uint32_t) n_k_tiles, (uint32_t) n_groups);
+                hmx_queue_push(ctx->hmx_queue, hmx_queue_make_desc(hmx_w8a8_matmul_worker, &task_slots[cur]));
 
-                    if (2 < n_chunk_cnt) {
-                        const size_t   nc2       = 2u * (size_t) n_chunk_n_cols;
-                        const size_t   n_cols_p2 = hex_smin(n - nc2, (size_t) n_chunk_n_cols);
-                        const uint32_t height_p2 = hmx_ceil_div(n_cols_p2, 32) * n_weight_tiles;
-                        dma_queue_push(weight_dma, dma_make_data(rt->vtcm_weight_raw[0], weight + nc2 * weight_stride),
-                                       aligned_tile_size, tile_size, tile_size, height_p2);
-                    }
-                } else {
-                    const int    prev     = (i - 1) & 1;
-                    const size_t nc_prev  = (size_t) (i - 1) * n_chunk_n_cols;
-                    const size_t n_cols_p = hex_smin(n - nc_prev, (size_t) n_chunk_n_cols);
+                const int chunk_dst_cols = dst_cols - (int) nc_prev;
+                if (chunk_dst_cols > 0) {
+                    rt->out_p.dst                = rt->vtcm_res_out[prev];
+                    rt->out_p.vtcm_src           = rt->vtcm_output[prev];
+                    rt->out_p.vtcm_weight_scales = (const float *) ((const uint8_t *) rt->vtcm_scratch[prev] + L->weight_scales_offset);
+                    rt->out_p.n_cols             = (int) n_cols_p;
+                    rt->out_p.dst_cols           = chunk_dst_cols;
+                    hmx_w8a8_transfer_output(octx, &rt->out_p);
+                }
 
-                    hmx_queue_pop(ctx->hmx_queue);
-                    hmx_w8a8_matmul_task_init(&task_slots[i & 1], rt->vtcm_output[i & 1],
-                                              rt->vtcm_act, rt->vtcm_scratch[i & 1], L->weight_bias_offset,
-                                              hmx_ceil_div(n_rows, 64u),
-                                              hmx_ceil_div(n_cols, HTP_MM_HMX_TILE_N_COLS),
-                                              (uint32_t) n_k_tiles, (uint32_t) n_groups);
-                    hmx_queue_push(ctx->hmx_queue, hmx_queue_make_desc(hmx_w8a8_matmul_worker, &task_slots[i & 1]));
+                dma_queue_pop(weight_dma);
 
-                    const int chunk_dst_cols = dst_cols - (int) nc_prev;
-                    if (chunk_dst_cols > 0) {
-                        rt->out_p.dst                = rt->vtcm_res_out[prev];
-                        rt->out_p.vtcm_src           = rt->vtcm_output[prev];
-                        rt->out_p.vtcm_weight_scales = (const float *) ((const uint8_t *) rt->vtcm_scratch[prev] + L->weight_scales_offset);
-                        rt->out_p.n_cols             = (int) n_cols_p;
-                        rt->out_p.dst_cols           = chunk_dst_cols;
-                        hmx_w8a8_transfer_output(octx, &rt->out_p);
-                    }
+                const int    vcols_o = hex_smin((int) n_cols_p, chunk_dst_cols);
+                const size_t cbytes  = (vcols_o > 0) ? (size_t) vcols_o * dst_elem_size : 0;
+                dma_queue_push(weight_dma,
+                               dma_make_data(dst_dma_addr + (mr * dst_stride + nc_prev) * dst_elem_size, rt->vtcm_res_out[prev]),
+                               dst_row_bytes, res_out_stride_bytes, cbytes, cbytes ? n_rows : 0);
 
-                    if (i >= 2) {
-                        dma_queue_pop(weight_dma);
-                    }
-
-                    const int    vcols_o = hex_smin((int) n_cols_p, chunk_dst_cols);
-                    const size_t cbytes  = (vcols_o > 0) ? (size_t) vcols_o * dst_elem_size : 0;
-                    dma_queue_push(weight_dma,
-                                   dma_make_data(dst_dma_addr + (mr * dst_stride + nc_prev) * dst_elem_size, rt->vtcm_res_out[prev]),
-                                   dst_row_bytes, res_out_stride_bytes, cbytes, cbytes ? n_rows : 0);
-
-                    if (i + 2 < n_chunk_cnt) {
-                        const size_t   nc_p2     = (size_t) (i + 2) * n_chunk_n_cols;
-                        const size_t   n_cols_p2 = hex_smin(n - nc_p2, (size_t) n_chunk_n_cols);
-                        const uint32_t height_p2 = hmx_ceil_div(n_cols_p2, 32) * n_weight_tiles;
-                        dma_queue_push(weight_dma, dma_make_data(rt->vtcm_weight_raw[(i + 2) & 1], weight + nc_p2 * weight_stride),
-                                       aligned_tile_size, tile_size, tile_size, height_p2);
-                    }
+                if (i + 2 < n_chunk_cnt) {
+                    const size_t   nc_p2     = (size_t) (i + 2) * n_chunk_n_cols;
+                    const size_t   n_cols_p2 = hex_smin(n - nc_p2, (size_t) n_chunk_n_cols);
+                    const uint32_t height_p2 = hmx_ceil_div(n_cols_p2, 32) * n_weight_tiles;
+                    dma_queue_push(weight_dma, dma_make_data(rt->vtcm_weight_raw[(i + 2) & 1], weight + nc_p2 * weight_stride),
+                                   aligned_tile_size, tile_size, tile_size, height_p2);
                 }
             }
 
+            // Epilogue: drain last chunk
             {
                 const int    last        = (n_chunk_cnt - 1) & 1;
                 const size_t nc_last     = (size_t) (n_chunk_cnt - 1) * n_chunk_n_cols;
                 const size_t n_cols_last = hex_smin(n - nc_last, (size_t) n_chunk_n_cols);
 
                 hmx_queue_pop(ctx->hmx_queue);
-                if (n_chunk_cnt >= 2) {
-                    dma_queue_pop(weight_dma);
-                }
 
                 const int chunk_dst_cols = dst_cols - (int) nc_last;
                 if (chunk_dst_cols > 0) {
@@ -1940,6 +1995,7 @@ static __attribute__((noinline)) void hmx_w8a8_mm_nx_2d_pipelined(hmx_w8a8_mm_nx
                     hmx_w8a8_transfer_output(octx, &rt->out_p);
                 }
 
+                dma_queue_pop(weight_dma);
                 const int    vcols_o = hex_smin((int) n_cols_last, chunk_dst_cols);
                 const size_t cbytes  = (vcols_o > 0) ? (size_t) vcols_o * dst_elem_size : 0;
                 dma_queue_push(weight_dma,
@@ -1961,9 +2017,7 @@ static __attribute__((noinline)) void hmx_w8a8_mm_nx_2d_seq(hmx_w8a8_mm_nx_2d_rt
     const int                             m_chunk_n_rows    = rt->m_chunk_n_rows;
     const int                             n_chunk_n_cols    = rt->n_chunk_n_cols;
     const int                             n_k_tiles         = rt->n_k_tiles;
-    const int                             n_weight_tiles    = rt->n_weight_tiles;
-    const int                             tile_size         = rt->tile_size;
-    const int                             aligned_tile_size = rt->aligned_tile_size;
+    const int                             k                 = n_k_tiles << 5;
     const int                             n_groups          = rt->n_groups;
 
     hmx_w8a8_matmul_task_t task;
@@ -1987,6 +2041,11 @@ static __attribute__((noinline)) void hmx_w8a8_mm_nx_2d_seq(hmx_w8a8_mm_nx_2d_rt
             const struct htp_tensor * restrict dst   = octx->dsts[p];
             if (!src_w || !dst) continue;
 
+            const int      p_wtype           = (int) src_w->type;
+            const int      tile_size         = (int) htp_tensor_get_tile_size(p_wtype);
+            const int      aligned_tile_size = (int) htp_tensor_get_tile_padded_size(p_wtype);
+            const int      n_weight_tiles    = (p_wtype == HTP_TYPE_Q4_0) ? n_k_tiles : (k / (int) htp_tensor_get_tile_k(p_wtype));
+
             const dma_addr_t weight       = src_w->data;
             dma_queue *      weight_dma   = octx->ctx->dma[0];
             const dma_addr_t dst_dma_addr = dst->data;
@@ -2009,6 +2068,8 @@ static __attribute__((noinline)) void hmx_w8a8_mm_nx_2d_seq(hmx_w8a8_mm_nx_2d_rt
                 htp_mm_load_scale(weight_dma, rt->vtcm_scale, p_scale->data, p_sbytes, !p_per_ch);
             }
 
+            rt->rescale_p.weight_type       = p_wtype;
+            rt->rescale_p.aligned_tile_size = (uint32_t) aligned_tile_size;
             rt->rescale_p.w_scale_ct_stride = p_ct_stride;
             rt->out_p.dst_stride            = res_out_stride_elems;
             rt->out_p.dst_elem_size         = dst_elem_size;
@@ -2075,10 +2136,8 @@ int hmx_w8a8_mm_nx_2d(struct htp_ops_context * octx, const struct htp_mm_kernel_
 
     const uint32_t n_weights = kparams->n_weights;
 
-    const struct htp_tensor * restrict src0 = octx->src[0];
     const struct htp_tensor * restrict act  = octx->src[n_weights];
 
-    const int        weight_type   = (int) src0->type;
     const int        k             = (int) act->ne[0];
     const int        k_valid       = (int) act->ne[0];
     const int        m             = (int) (act->ne[1] * act->ne[2] * act->ne[3]);
@@ -2091,9 +2150,8 @@ int hmx_w8a8_mm_nx_2d(struct htp_ops_context * octx, const struct htp_mm_kernel_
     const struct fastdiv_values n_groups_div = kparams->div_hmx_n_groups;
 
     const int    n_k_tiles         = k >> 5;
-    const int    n_weight_tiles    = (weight_type == HTP_TYPE_Q4_0) ? n_k_tiles : (k / htp_tensor_get_tile_k(weight_type));
-    const int    tile_size         = kparams->tile_size;
-    const int    aligned_tile_size = kparams->aligned_tile_size;
+    const int    vtcm_wtype        = (int) kparams->vtcm_wtype;
+    const int    aligned_tile_size = (int) kparams->aligned_tile_size;
     const size_t vtcm_budget       = ctx->vtcm_size;
 
     const int m_chunk_n_rows                  = kparams->m_chunk;
@@ -2114,7 +2172,7 @@ int hmx_w8a8_mm_nx_2d(struct htp_ops_context * octx, const struct htp_mm_kernel_
     const size_t vtcm_norm_bytes     = norm_w ? htp_mm_fused_norm_vtcm_bytes((uint32_t) k) : 0;
 
     struct htp_mm_hmx_vtcm_layout L;
-    htp_mm_hmx_vtcm_layout_build_ex_scaled(&L, kernel_type, weight_type, k,
+    htp_mm_hmx_vtcm_layout_build_ex_scaled(&L, kernel_type, vtcm_wtype, k,
                                            m_chunk_n_rows, n_chunk_n_cols, 1, pipeline, act_hvx, aligned_tile_size, 0,
                                            (size_t) kparams->vtcm_scale_size, 0, max_dst_elem_size, vtcm_norm_bytes);
 
@@ -2167,7 +2225,7 @@ int hmx_w8a8_mm_nx_2d(struct htp_ops_context * octx, const struct htp_mm_kernel_
     }
 
     FARF(HIGH, "hmx-w8a8-mm-nx-2d: ktype %d n_weights %u m %d (%d..%d) k %d wtype %d mc %d nc %d vtcm %zu/%zu",
-         (int) kernel_type, n_weights, m, m_start, m_start + m_rows, k, weight_type, m_chunk_n_rows, n_chunk_n_cols, L.total_bytes, vtcm_budget);
+         (int) kernel_type, n_weights, m, m_start, m_start + m_rows, k, vtcm_wtype, m_chunk_n_rows, n_chunk_n_cols, L.total_bytes, vtcm_budget);
 
     htp_trace_event_stop(tr, HTP_TRACE_EVT_INIT, 0);
 
@@ -2197,8 +2255,6 @@ int hmx_w8a8_mm_nx_2d(struct htp_ops_context * octx, const struct htp_mm_kernel_
             .k_block            = (uint32_t) k,
             .n_groups           = (uint32_t) n_groups,
             .n_groups_div       = &n_groups_div,
-            .aligned_tile_size  = (uint32_t) aligned_tile_size,
-            .weight_type        = weight_type,
         },
         .out_p = {
             .vtcm_act_scales = vtcm_act_scales,
@@ -2220,14 +2276,11 @@ int hmx_w8a8_mm_nx_2d(struct htp_ops_context * octx, const struct htp_mm_kernel_
         .m_chunk_n_rows    = m_chunk_n_rows,
         .n_chunk_n_cols    = n_chunk_n_cols,
         .n_k_tiles         = n_k_tiles,
-        .n_weight_tiles    = n_weight_tiles,
-        .tile_size         = tile_size,
-        .aligned_tile_size = aligned_tile_size,
         .n_groups          = n_groups,
     };
 
     if (pipeline) {
-        hmx_w8a8_mm_nx_2d_pipelined(&rt);
+        hmx_w8a8_mm_nx_2d_pipe(&rt);
     } else {
         hmx_w8a8_mm_nx_2d_seq(&rt);
     }

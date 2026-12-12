@@ -2,7 +2,8 @@
 export enum AddSheetPage {
 	ROOT = 'root',
 	TOOL_GROUP = 'tool-group',
-	TOOLS = 'tools'
+	TOOLS = 'tools',
+	WORKING_DIRECTORY = 'working-directory'
 }
 
 /** Pages of the phone's model picker: the models in reach and all of them. */
@@ -14,9 +15,9 @@ export enum ModelsSheetPage {
 /** Pages of the phone's settings sheet. */
 export enum SettingsSheetPage {
 	ADVANCED = 'advanced',
-	MCP_SERVERS = 'mcp-servers',
 	ROOT = 'root',
 	SECTION = 'section',
+	// the tools views, which the add sheet draws as its Tools pages
 	TOOL = 'tool',
 	TOOL_GROUP = 'tool-group',
 	TOOLS = 'tools'
