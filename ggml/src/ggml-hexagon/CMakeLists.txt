@@ -1,3 +1,35 @@
+set(TARGET_NAME ggml-hexagon)
+
+set(HEXAGON_HOST_SOURCES
+    ggml-hexagon.cpp
+    htp-common.h
+    htp-kparams.cpp
+    htp-kparams.h
+    htp-opnode.cpp
+    htp-opnode.h
+    htp-fusion.cpp
+    htp-fusion.h
+    htp-lower.cpp
+    htp-lower.h
+    htp-repack.cpp
+    htp-repack.h
+    htp-drv.h
+    ../../include/ggml-hexagon.h)
+
+if (GGML_HEXAGON_STUB)
+    message(STATUS "hexagon: building with stubbed HTP/FastRPC (no Hexagon SDK)")
+
+    ggml_add_backend_library(${TARGET_NAME}
+        ${HEXAGON_HOST_SOURCES}
+        stub/htp-drv-stub.cpp)
+
+    target_include_directories(${TARGET_NAME} PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}
+        ${CMAKE_CURRENT_SOURCE_DIR}/stub
+        ${CMAKE_CURRENT_SOURCE_DIR}/htp)
+    return()
+endif()
+
 file(TO_CMAKE_PATH "${HEXAGON_SDK_ROOT}"   HEXAGON_SDK_ROOT)
 file(TO_CMAKE_PATH "${HEXAGON_TOOLS_ROOT}" HEXAGON_TOOLS_ROOT)
 
@@ -49,24 +81,10 @@ else()
     target_link_options(htp_iface PUBLIC -ldl)
 endif()
 
-set(TARGET_NAME ggml-hexagon)
 ggml_add_backend_library(${TARGET_NAME}
-    ggml-hexagon.cpp
-    htp-common.h
-    htp-kparams.cpp
-    htp-kparams.h
-    htp-opnode.cpp
-    htp-opnode.h
-    htp-fusion.cpp
-    htp-fusion.h
-    htp-lower.cpp
-    htp-lower.h
-    htp-repack.cpp
-    htp-repack.h
+    ${HEXAGON_HOST_SOURCES}
     htp-drv.cpp
-    htp-drv.h
-    libdl.h
-    ../../include/ggml-hexagon.h)
+    libdl.h)
 
 if (WIN32)
     # some clang-cl drivers do not predefine ARM64 macros for winnt.h
