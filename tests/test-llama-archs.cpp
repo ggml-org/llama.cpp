@@ -20,6 +20,7 @@
 #include <memory>
 #include <random>
 #include <regex>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -191,6 +192,7 @@ static void usage(char ** argv) {
     LOG("  -b, --backend <backend>  Run only on the given backend device\n");
     LOG("  --rpc <endpoints>        Add RPC servers (comma-separated host:port), must precede -b\n");
     LOG("  --kv-shift               Check K-shift against a decode at the shifted positions (CPU only)\n");
+    LOG("  --init-from-user         Check llama_model_init_from_user creates exactly the tensors its metadata lists\n");
     LOG("  -h, --help               Show this help message\n\n");
     LOG("Examples:\n");
     LOG("  %s\n", argv[0]);
@@ -2028,6 +2030,95 @@ static int test_kv_shift(const std::string & arch_filter, const size_t seed, con
     return n_failed == 0 ? 0 : 1;
 }
 
+static void record_tensor(struct ggml_tensor * t, void * user_data) {
+    static_cast<std::vector<std::string> *>(user_data)->emplace_back(t->name);
+}
+
+// llama_model_init_from_user must create exactly the tensors its metadata lists, not extra optional ones
+static int test_init_from_user_tensor_set(const size_t seed, const float stdev) {
+    (void) stdev;
+    const llm_arch arch = LLM_ARCH_LLAMA;
+
+    // a complete header: save a fixture model, then drop its optional bias tensors
+    gguf_context_ptr  fixture = get_gguf_ctx(arch, false);
+    const std::string path    = get_tmp_gguf_path();
+    {
+        llama_model_ptr model = get_model(fixture.get(), nullptr, seed, stdev, {});
+        llama_model_save_to_file(model.get(), path.c_str());
+    }
+
+    ggml_context *   ggml_ctx = nullptr;
+    gguf_init_params gp       = { /*.no_alloc =*/ true, /*.ctx =*/ &ggml_ctx };
+    gguf_context_ptr src(gguf_init_from_file(path.c_str(), gp));
+    std::filesystem::remove(path);
+    if (!src || !ggml_ctx) {
+        LOG_ERR("%s: failed to read the saved model\n", __func__);
+        return 1;
+    }
+
+    gguf_context_ptr full(gguf_init_empty());
+    gguf_set_kv(full.get(), src.get());
+    std::set<std::string> listed;
+    size_t                n_dropped = 0;
+    for (int64_t i = 0; i < gguf_get_n_tensors(src.get()); i++) {
+        const char * name = gguf_get_tensor_name(src.get(), i);
+        if (std::string(name).find(".bias") != std::string::npos) {
+            n_dropped++;
+            continue;
+        }
+        gguf_add_tensor(full.get(), ggml_get_tensor(ggml_ctx, name));
+        listed.insert(name);
+    }
+    if (n_dropped == 0) {
+        LOG_ERR("%s: the fixture has no bias tensors, the test would prove nothing\n", __func__);
+        ggml_free(ggml_ctx);
+        return 1;
+    }
+
+    auto create = [&](gguf_context * meta, std::vector<std::string> & created) {
+        llama_model_params mp        = llama_model_default_params();
+        mp.progress_callback         = silent_model_load_progress;
+        ggml_backend_dev_t no_devs[] = { nullptr };
+        mp.devices                   = no_devs;
+        llama_model_ptr m(llama_model_init_from_user(meta, record_tensor, &created, mp));
+        return (bool) m;
+    };
+
+    int rc = 0;
+
+    // 1. complete header: nothing created beyond what it lists
+    std::vector<std::string> created;
+    if (!create(full.get(), created)) {
+        LOG_ERR("%s: model creation failed\n", __func__);
+        rc = 1;
+    } else {
+        const std::set<std::string> created_set(created.begin(), created.end());
+        for (const auto & n : created_set) {
+            if (!listed.count(n)) {
+                LOG_ERR("phantom tensor: %s\n", n.c_str());
+                rc = 1;
+            }
+        }
+        for (const auto & n : listed) {
+            if (!created_set.count(n)) {
+                LOG_ERR("missing tensor: %s\n", n.c_str());
+                rc = 1;
+            }
+        }
+    }
+
+    // 2. KV-only header (no tensor infos): the old behavior must stay, every tensor is still created
+    gguf_context_ptr kv_only(gguf_init_empty());
+    gguf_set_kv(kv_only.get(), src.get());
+    std::vector<std::string> created_kv;
+    if (!create(kv_only.get(), created_kv) || created_kv.empty()) {
+        LOG_ERR("%s: KV-only metadata no longer creates tensors\n", __func__);
+        rc = 1;
+    }
+
+    ggml_free(ggml_ctx);
+    LOG("%s\n", rc == 0 ? "init-from-user tensor set: OK" : "init-from-user tensor set: FAIL");
+    return rc;
 // LLAMA4 reads the per-layer RoPE pattern from the GGUF: all-RoPE layouts (BOOL array as written by the converter,
 // scalar UINT32 as written by llama-model-saver) must differ from the default "every 4th layer is NoPE", and the two encodings must agree
 static int test_llama4_rope_pattern(const size_t seed, const float stdev, const int verbosity) {
@@ -2143,6 +2234,7 @@ int main(int argc, char ** argv) {
     std::string out;
     const char * target_backend = nullptr;
     bool kv_shift = false;
+    bool init_from_user = false;
 
     int verbosity = LOG_LEVEL_ERROR;
 
@@ -2222,6 +2314,8 @@ int main(int argc, char ** argv) {
             }
         } else if (strcmp(argv[i], "--kv-shift") == 0) {
             kv_shift = true;
+        } else if (strcmp(argv[i], "--init-from-user") == 0) {
+            init_from_user = true;
         } else {
             LOG_ERR("%s: unknown argument: %s\n", __func__, argv[i]);
             usage(argv);
@@ -2239,6 +2333,9 @@ int main(int argc, char ** argv) {
     try {
         if (!out.empty()) {
             return save_models(arch_filter, seed, stdev, verbosity, out);
+        }
+        if (init_from_user) {
+            return test_init_from_user_tensor_set(seed, stdev);
         }
         if (kv_shift) {
             return test_kv_shift(arch_filter, seed, stdev, verbosity);
