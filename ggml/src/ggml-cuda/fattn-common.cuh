@@ -1306,15 +1306,12 @@ static __global__ void flash_attn_combine_results(
     for (int l = 0; l < parallel_blocks; ++l) {
         VKQ_denominator += meta[l].x * meta[l].y;
     }
-
-    // 64-bit index lets the unrolled loads use one base address with immediate offsets
 #pragma unroll 8
     for (int l = 0; l < parallel_blocks; ++l) {
         VKQ_numerator += meta[l].x * VKQ_parts[(int64_t) l*D + tid];
     }
 #else
 #ifdef GGML_USE_HIP
-    // 64-bit index lets the unrolled loads use one base address with immediate offsets
     using index_t = int64_t;
 #pragma unroll 8
 #else
