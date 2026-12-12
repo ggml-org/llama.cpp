@@ -2335,36 +2335,34 @@ class ggml_webgpu_shader_lib {
 
         // short rows leave most threads idle (K = 1024 = 4 Q4_K blocks of 16 threads)
         // use the smallest power-of-two workgroup that covers the row
-        key.wg_size = WEBGPU_MUL_MAT_VEC_WG_SIZE;
-        if (!key.use_mmvq) {
-            uint32_t threads_per_block = 0;
-            switch (key.src0_type) {
-                case GGML_TYPE_Q4_0:
-                case GGML_TYPE_Q4_1:
-                case GGML_TYPE_Q5_0:
-                case GGML_TYPE_Q5_1:
-                case GGML_TYPE_Q8_0:
-                    threads_per_block = 4;
-                    break;
-                case GGML_TYPE_Q2_K:
-                case GGML_TYPE_Q3_K:
-                case GGML_TYPE_Q4_K:
-                case GGML_TYPE_Q5_K:
-                case GGML_TYPE_Q6_K:
-                    threads_per_block = 16;
-                    break;
-                default:
-                    break;
+        key.wg_size                = WEBGPU_MUL_MAT_VEC_WG_SIZE;
+        uint32_t threads_per_block = 0;
+        switch (key.src0_type) {
+            case GGML_TYPE_Q4_0:
+            case GGML_TYPE_Q4_1:
+            case GGML_TYPE_Q5_0:
+            case GGML_TYPE_Q5_1:
+            case GGML_TYPE_Q8_0:
+                threads_per_block = 4;
+                break;
+            case GGML_TYPE_Q2_K:
+            case GGML_TYPE_Q3_K:
+            case GGML_TYPE_Q4_K:
+            case GGML_TYPE_Q5_K:
+            case GGML_TYPE_Q6_K:
+                threads_per_block = 16;
+                break;
+            default:
+                break;
+        }
+        if (threads_per_block > 0) {
+            const uint64_t threads =
+                (uint64_t) (context.src0->ne[0] / ggml_blck_size(key.src0_type)) * threads_per_block;
+            uint32_t wg = 64;
+            while (wg < threads && wg < WEBGPU_MUL_MAT_VEC_WG_SIZE) {
+                wg <<= 1;
             }
-            if (threads_per_block > 0) {
-                const uint64_t threads =
-                    (uint64_t) (context.src0->ne[0] / ggml_blck_size(key.src0_type)) * threads_per_block;
-                uint32_t wg = 64;
-                while (wg < threads && wg < WEBGPU_MUL_MAT_VEC_WG_SIZE) {
-                    wg <<= 1;
-                }
-                key.wg_size = wg;
-            }
+            key.wg_size = wg;
         }
 
         auto it = mul_mat_vec_pipelines.find(key);
