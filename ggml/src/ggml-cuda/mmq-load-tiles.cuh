@@ -1172,9 +1172,9 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
         for (int l = 0; l < QR2_XXS; ++l) {
             const uint2 grid_pos = ((const uint2*)iq2xxs_grid)[aux8[l]];
 #if defined(GGML_USE_HIP)
-            const uint32_t srep = ggml_hip_unpack_ksigns_rep(aux32 >> (7 * l));
-            const int grid0 = ggml_hip_apply_signs_nz_swar(grid_pos.x, srep, 0x08040201u);
-            const int grid1 = ggml_hip_apply_signs_nz_swar(grid_pos.y, srep, 0x80402010u);
+            const uint32_t signs = unpack_ksigns_byte(aux32 >> (7 * l));
+            const int grid0 = ggml_hip_apply_signs_nz_swar(grid_pos.x, signs);
+            const int grid1 = ggml_hip_apply_signs_nz_swar(grid_pos.y, signs >> 4);
 #else
             const uint32_t signs = unpack_ksigns(aux32 >> (7 * l));
 
@@ -1243,9 +1243,9 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
         for (int l = 0; l < QR2_XS; ++l) {
             const uint2 grid_pos = ((const uint2*)iq2xs_grid)[q2[l] & 0x1FF];
 #if defined(GGML_USE_HIP)
-            const uint32_t srep = ggml_hip_unpack_ksigns_rep(q2[l] >> 9);
-            const int grid_l = ggml_hip_apply_signs_nz_swar(grid_pos.x, srep, 0x08040201u);
-            const int grid_h = ggml_hip_apply_signs_nz_swar(grid_pos.y, srep, 0x80402010u);
+            const uint32_t signs = unpack_ksigns_byte(q2[l] >> 9);
+            const int grid_l = ggml_hip_apply_signs_nz_swar(grid_pos.x, signs);
+            const int grid_h = ggml_hip_apply_signs_nz_swar(grid_pos.y, signs >> 4);
 #else
             const uint32_t signs = unpack_ksigns(q2[l] >> 9);
 
@@ -1320,9 +1320,9 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
         for (int l = 0; l < QR2_S; ++l) {
             const int * grid_pos = (const int *)(iq2s_grid + (qs[l] | ((qh << (8-2*l)) & 0x300)));
 #if defined(GGML_USE_HIP)
-            const uint32_t srep = (uint32_t) signs_packed_8[l] * 0x01010101u;
-            const int grid_l = ggml_hip_apply_signs_nz_swar((uint32_t) grid_pos[0], srep, 0x08040201u);
-            const int grid_h = ggml_hip_apply_signs_nz_swar((uint32_t) grid_pos[1], srep, 0x80402010u);
+            const uint32_t signs = signs_packed_8[l];
+            const int grid_l = ggml_hip_apply_signs_nz_swar((uint32_t) grid_pos[0], signs);
+            const int grid_h = ggml_hip_apply_signs_nz_swar((uint32_t) grid_pos[1], signs >> 4);
 #else
             const int signs0 = __vcmpne4(((signs_packed_8[l] & 0x03) << 7) | ((signs_packed_8[l] & 0x0C) << 21), 0x00000000);
             const int signs1 = __vcmpne4(((signs_packed_8[l] & 0x30) << 3) | ((signs_packed_8[l] & 0xC0) << 17), 0x00000000);
@@ -1392,9 +1392,9 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
         for (int l = 0; l < QR3_XXS; ++l) {
             const int2 grid_pos = make_int2(iq3xxs_grid[q3[2*l+0]], iq3xxs_grid[q3[2*l+1]]);
 #if defined(GGML_USE_HIP)
-            const uint32_t srep = ggml_hip_unpack_ksigns_rep(aux32 >> (7*l));
-            const int grid_l = ggml_hip_apply_signs_nz_swar((uint32_t) grid_pos.x, srep, 0x08040201u);
-            const int grid_h = ggml_hip_apply_signs_nz_swar((uint32_t) grid_pos.y, srep, 0x80402010u);
+            const uint32_t signs = unpack_ksigns_byte(aux32 >> (7*l));
+            const int grid_l = ggml_hip_apply_signs_nz_swar((uint32_t) grid_pos.x, signs);
+            const int grid_h = ggml_hip_apply_signs_nz_swar((uint32_t) grid_pos.y, signs >> 4);
 #else
             const uint32_t signs = unpack_ksigns(aux32 >> (7*l));
 
@@ -1470,9 +1470,9 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
                 iq3s_grid[qs[2*l+0] | ((qh << (8 - 2*l)) & 0x100)],
                 iq3s_grid[qs[2*l+1] | ((qh << (7 - 2*l)) & 0x100)]);
 #if defined(GGML_USE_HIP)
-            const uint32_t srep = (uint32_t) signs_packed_8[l] * 0x01010101u;
-            const int grid_l = ggml_hip_apply_signs_nz_swar((uint32_t) grid_pos.x, srep, 0x08040201u);
-            const int grid_h = ggml_hip_apply_signs_nz_swar((uint32_t) grid_pos.y, srep, 0x80402010u);
+            const uint32_t signs = signs_packed_8[l];
+            const int grid_l = ggml_hip_apply_signs_nz_swar((uint32_t) grid_pos.x, signs);
+            const int grid_h = ggml_hip_apply_signs_nz_swar((uint32_t) grid_pos.y, signs >> 4);
 #else
             const int signs0 = __vcmpne4(((signs_packed_8[l] & 0x03) << 7) | ((signs_packed_8[l] & 0x0C) << 21), 0x00000000);
             const int signs1 = __vcmpne4(((signs_packed_8[l] & 0x30) << 3) | ((signs_packed_8[l] & 0xC0) << 17), 0x00000000);
