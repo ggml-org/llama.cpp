@@ -1874,7 +1874,7 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
 
                 // the non-vec kernels attend over a contiguous copy of the referenced rows:
                 // - F16/BF16/F8_E4M3 K/V is gathered directly in the K/V cache type
-                // - quantized K/V is first dequantized with kernel_flash_attn_ext_kv_*_f16
+                // - quantized K/V is gathered and dequantized directly to F16 with kernel_flash_attn_ext_rows_*
                 // - other types keep attending to the whole cache (dense mask)
                 switch (op->src[1]->type) {
                     case GGML_TYPE_F16:
