@@ -107,7 +107,9 @@ export class ChatService {
 	 */
 	static async areAllSlotsIdle(model?: string | null, signal?: AbortSignal): Promise<boolean> {
 		try {
-			const url = model ? `${serverUrl(API_SLOTS.LIST)}?model=${encodeURIComponent(model)}` : serverUrl(API_SLOTS.LIST);
+			const url = model
+				? `${serverUrl(API_SLOTS.LIST)}?model=${encodeURIComponent(model)}`
+				: serverUrl(API_SLOTS.LIST);
 			const res = await fetch(url, { signal });
 
 			if (!res.ok) return true;
