@@ -3131,12 +3131,43 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             add_narrow_n_cm1(tc, key.type_a, key.mul_mat_id);
             if (!tc.empty()) create_mm_pipelines(key, tc, name, len, data, pc_size, pc, qs, false, true, 0, true, cm1_pin);
         };
+        auto add_narrow_n_cm1_mmq_tile = [&](std::vector<vk_tile_config>& configs, ggml_type type, uint32_t bm, uint32_t bn) {
+            constexpr uint32_t bk = 32;
+            const uint32_t itm = device->coopmat_int_m;
+            const uint32_t itn = device->coopmat_int_n;
+            const uint32_t itk = device->coopmat_int_k;
+            const uint32_t wm = std::max(itm, 16u);
+            const uint32_t wn = std::min(bn, std::max(itn, 16u));
+            if (itm == 0 || itn == 0 || itk == 0 ||
+                bm % wm != 0 || bn % wn != 0 ||
+                wm % itm != 0 || wn % itn != 0 || bk % itk != 0) {
+                return;
+            }
+            const uint32_t subgroup_count = (bm / wm) * (bn / wn);
+            const uint32_t workgroup_size = subgroup_count * cm1_sg;
+            if (cm1_sg == 0 || cm1_sg > itm * itn || (itm * itn) % cm1_sg != 0 ||
+                workgroup_size > device->properties.limits.maxComputeWorkGroupInvocations ||
+                workgroup_size > device->properties.limits.maxComputeWorkGroupSize[0]) {
+                return;
+            }
+            const std::vector<uint32_t> wt = {
+                workgroup_size, bm, bn, bk, wm, wn, 2,
+                itm, itn, itk, cm1_sg, (uint32_t)device->architecture, cm1_magic_bias
+            };
+            if (ggml_vk_matmul_cm1_int_shmem_support(device, wt, false, type)) {
+                configs.push_back({wt, {bm, bn, 1}, bk, bn});
+            }
+        };
         // int8 MMQ helper: per-type cm1 shader, warptile passed as-is (carries DEVICE_ARCH in
         // spec constant WARP_SIZE_IDX+1), subgroup size pinned to the warptile WARP element, no aligned variant.
         auto cm1_create_mmq = [&](vk_matmul_pipeline_key key, const std::vector<vk_tile_config>& tc_base,
                                   const std::string& name, size_t len, const void* data, uint32_t pc_size, uint32_t pc) {
             spec_fn_t identity = [](const std::vector<uint32_t>& wt, bool) { return wt; };
             auto tc = filter_tc(tc_base, key.type_a, key.mul_mat_id, true);
+            if (!key.mul_mat_id && !tc.empty()) {
+                add_narrow_n_cm1_mmq_tile(tc, key.type_a, 16, 16);
+                add_narrow_n_cm1_mmq_tile(tc, key.type_a, 64, 32);
+            }
             if (!tc.empty()) create_mm_pipelines(key, tc, name, len, data, pc_size, pc, identity, false, false, 0, false, true);
         };
 
