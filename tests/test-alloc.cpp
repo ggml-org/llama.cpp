@@ -645,6 +645,108 @@ static void test_reallocation() {
     }
 }
 
+struct orphan_leaf_graph {
+    ggml_cgraph *    graph;
+    ggml_context_ptr ctx_ptr;
+    ggml_tensor *    orphan;
+    ggml_tensor *    used;
+};
+
+static orphan_leaf_graph make_orphan_leaf_graph(size_t orphan_size, ggml_tensor * preallocated_orphan = nullptr) {
+    auto [ctx, graph, ctx_ptr] = make_context();
+    ggml_tensor * orphan = preallocated_orphan ? preallocated_orphan : make_input_with_size(ctx, orphan_size);
+    ggml_tensor * used   = make_input_with_size(ctx, 16);
+    ggml_tensor * out    = ggml_scale(ctx, used, 2.0f);
+    assign_names(ctx);
+
+    ggml_build_forward_expand(graph, orphan);
+    ggml_set_output(out);
+    ggml_build_forward_expand(graph, out);
+    GGML_ASSERT(graph->n_leafs == 2 && graph->n_nodes == 1);
+    return { graph, std::move(ctx_ptr), orphan, used };
+}
+
+// Reallocate when an unreferenced leaf grows with unchanged n_nodes and n_leafs, and reuse when it shrinks.
+static void test_reallocation_orphan_leaf() {
+    dummy_backend    backend = dummy_backend_init(SIZE_MAX, /*align*/ 4);
+    ggml_gallocr_ptr galloc(ggml_gallocr_new(&backend.buffer_type));
+    {
+        auto g = make_orphan_leaf_graph(16);
+        GGML_ASSERT(ggml_gallocr_reserve(galloc.get(), g.graph));
+        GGML_ASSERT(ggml_gallocr_alloc_graph(galloc.get(), g.graph));
+        GGML_ASSERT(backend.context->allocated_total() == 32);
+    }
+    ggml_backend_buffer_t grown_buf = nullptr;
+    {
+        auto g = make_orphan_leaf_graph(64);
+        GGML_ASSERT(ggml_gallocr_alloc_graph(galloc.get(), g.graph));
+        check_all_allocated(g.graph);
+        GGML_ASSERT(g.orphan->buffer != nullptr && g.orphan->data != nullptr);
+        GGML_ASSERT(!memory_overlap(g.orphan, g.used));
+        GGML_ASSERT(backend.context->allocated_total() == 80);
+        grown_buf = g.orphan->buffer;
+    }
+    {
+        auto g = make_orphan_leaf_graph(16);
+        GGML_ASSERT(ggml_gallocr_alloc_graph(galloc.get(), g.graph));
+        GGML_ASSERT(g.orphan->buffer == grown_buf);
+        GGML_ASSERT(backend.context->allocated_total() == 80);
+    }
+}
+
+// Multi-buffer gallocr returns false when an unreferenced leaf grows so the caller can re-reserve.
+static void test_reallocation_orphan_leaf_multi_buffer() {
+    dummy_backend              backend_a = dummy_backend_init(SIZE_MAX, /*align*/ 4);
+    dummy_backend              backend_b = dummy_backend_init(SIZE_MAX, /*align*/ 4);
+    ggml_backend_buffer_type_t bufts[2]  = { &backend_a.buffer_type, &backend_b.buffer_type };
+    ggml_gallocr_ptr           galloc(ggml_gallocr_new_n(bufts, 2));
+    int node_buffer_ids[1] = { 1 };
+    {
+        auto g = make_orphan_leaf_graph(16);
+        int leaf_buffer_ids[2];
+        leaf_buffer_ids[get_leaf_id(g.graph, "x0")] = 0;
+        leaf_buffer_ids[get_leaf_id(g.graph, "x1")] = 1;
+        GGML_ASSERT(ggml_gallocr_reserve_n(galloc.get(), g.graph, node_buffer_ids, leaf_buffer_ids));
+        GGML_ASSERT(ggml_gallocr_alloc_graph(galloc.get(), g.graph));
+        GGML_ASSERT(backend_a.context->allocated_total() == 16);
+    }
+    {
+        auto g = make_orphan_leaf_graph(64);
+        int leaf_buffer_ids[2];
+        leaf_buffer_ids[get_leaf_id(g.graph, "x0")] = 0;
+        leaf_buffer_ids[get_leaf_id(g.graph, "x1")] = 1;
+        GGML_ASSERT(!ggml_gallocr_alloc_graph(galloc.get(), g.graph));
+        GGML_ASSERT(ggml_gallocr_reserve_n(galloc.get(), g.graph, node_buffer_ids, leaf_buffer_ids));
+        GGML_ASSERT(ggml_gallocr_alloc_graph(galloc.get(), g.graph));
+        GGML_ASSERT(backend_a.context->allocated_total() == 64);
+        GGML_ASSERT(backend_b.context->allocated_total() == 16);
+    }
+}
+
+// Reallocate when an unreferenced leaf changes from pre-allocated to unallocated.
+static void test_reallocation_orphan_leaf_data_to_unallocated() {
+    dummy_backend    backend = dummy_backend_init(SIZE_MAX, /*align*/ 4);
+    ggml_gallocr_ptr galloc(ggml_gallocr_new(&backend.buffer_type));
+    {
+        ggml_init_params params { 4 * ggml_tensor_overhead(), nullptr, true };
+        ggml_context_ptr ctx_pre(ggml_init(params));
+        ggml_tensor * pre = make_input_with_size(ctx_pre.get(), 16);
+        ggml_backend_buffer_ptr buf_pre(ggml_backend_alloc_ctx_tensors_from_buft(ctx_pre.get(), &backend.buffer_type));
+        GGML_ASSERT(buf_pre != nullptr && pre->data != nullptr);
+
+        auto g = make_orphan_leaf_graph(0, pre);
+        GGML_ASSERT(ggml_gallocr_reserve(galloc.get(), g.graph));
+        GGML_ASSERT(ggml_gallocr_alloc_graph(galloc.get(), g.graph));
+    }
+    {
+        auto g = make_orphan_leaf_graph(16);
+        GGML_ASSERT(ggml_gallocr_alloc_graph(galloc.get(), g.graph));
+        GGML_ASSERT(g.orphan->buffer != nullptr && g.orphan->data != nullptr);
+        GGML_ASSERT(!memory_overlap(g.orphan, g.used));
+        GGML_ASSERT(backend.context->allocated_total() == 32);
+    }
+}
+
 static void test_backend_graph_optimize(ggml_backend_t /*backend*/, ggml_cgraph * graph, ggml_backend_graph_optimize_params * params) {
     GGML_ASSERT(graph->n_nodes == 3);
     params->add_alloc_dep(params->user_data, graph->nodes[0], graph->nodes[2]);
@@ -1270,6 +1372,9 @@ int main() {
     run("test_multiple_buffer_types", test_multiple_buffer_types);
     run("test_buffer_size_zero", test_buffer_size_zero);
     run("test_reallocation", test_reallocation);
+    run("test_reallocation_orphan_leaf", test_reallocation_orphan_leaf);
+    run("test_reallocation_orphan_leaf_multi_buffer", test_reallocation_orphan_leaf_multi_buffer);
+    run("test_reallocation_orphan_leaf_data_to_unallocated", test_reallocation_orphan_leaf_data_to_unallocated);
     run("test_graph_optimize_alloc_dep", test_graph_optimize_alloc_dep);
     run("test_graph_optimize_scratch", test_graph_optimize_scratch);
     run("test_sched_grow_graph_size", test_sched_grow_graph_size);
