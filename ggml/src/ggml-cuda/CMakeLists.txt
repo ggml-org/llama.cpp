@@ -129,9 +129,7 @@ if (CUDAToolkit_FOUND)
             message(FATAL_ERROR "GGML_CUDA_CUTLASS requires CUDA 12.9 or newer")
         endif()
 
-        set(GGML_CUDA_CUTLASS_SOURCES
-            "${CMAKE_CURRENT_SOURCE_DIR}/mmq-cutlass.cu"
-            "${CMAKE_CURRENT_SOURCE_DIR}/moe-cutlass.cu")
+        set(GGML_CUDA_CUTLASS_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/mmq-cutlass.cu")
         include(FetchContent)
         FetchContent_Declare(
             CUTLASS
@@ -146,7 +144,7 @@ if (CUDAToolkit_FOUND)
             license_add_file("CUTLASS" "${cutlass_SOURCE_DIR}/LICENSE.txt")
         endif()
 
-        list(REMOVE_ITEM GGML_SOURCES_CUDA ${GGML_CUDA_CUTLASS_SOURCES})
+        list(REMOVE_ITEM GGML_SOURCES_CUDA "${GGML_CUDA_CUTLASS_SOURCE}")
     endif()
 
     ggml_add_backend_library(ggml-cuda
@@ -206,7 +204,7 @@ if (CUDAToolkit_FOUND)
     endif()
 
     if (GGML_CUDA_CUTLASS)
-        add_library(ggml-cuda-cutlass OBJECT ${GGML_CUDA_CUTLASS_SOURCES})
+        add_library(ggml-cuda-cutlass OBJECT "${GGML_CUDA_CUTLASS_SOURCE}")
         set_target_properties(ggml-cuda-cutlass PROPERTIES
             CUDA_ARCHITECTURES OFF
             POSITION_INDEPENDENT_CODE ON)

@@ -138,17 +138,6 @@ ggml_prec ggml_cuda_mmq_get_prec_src1(const ggml_type type, const ggml_prec prec
     return GGML_PREC_Q4;
 }
 
-#ifdef GGML_CUDA_CUTLASS
-bool ggml_cuda_cutlass_prec_src1_supported(ggml_type type, ggml_prec prec_requested, int cc) {
-    // MXFP4 uses MXFP8 activations only when no explicit precision was requested.
-    if (type == GGML_TYPE_MXFP4 && ggml_cuda_mmq_get_prec(prec_requested) != GGML_PREC_UNDEFINED) {
-        return false;
-    }
-    return ggml_cuda_mmq_prec_src1_supported(prec_requested) &&
-        ggml_cuda_mmq_get_prec_src1(type, prec_requested, cc) == GGML_PREC_Q4;
-}
-#endif
-
 // Tile width in ne11 (dense) / ne12 (MoE) direction with the fewest tiles that fits into shared memory, 0 if there is none.
 static int ggml_cuda_mmq_get_J_best(
         const ggml_type type, const int64_t ncols, const bool fallback, const int cc, const size_t smpbo, const ggml_prec prec_src1,
@@ -233,7 +222,7 @@ void ggml_cuda_mul_mat_q(
 #ifdef GGML_CUDA_CUTLASS
     ggml_cuda_pool_alloc<char> canonical(ctx.pool());
     if (ggml_cuda_is_repacked(src0)) {
-        GGML_ASSERT(!gate && (ids || src0->type == GGML_TYPE_NVFP4));
+        GGML_ASSERT(!ids && !gate && src0->type == GGML_TYPE_NVFP4);
         const size_t size = ggml_nbytes(src0);
         const size_t tail = ggml_row_size(src0->type, GGML_PAD(ne00, MATRIX_ROW_PADDING) - ne00);
         src0_d = canonical.alloc(size + tail);

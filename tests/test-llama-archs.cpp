@@ -1413,7 +1413,7 @@ static std::string get_device_label(ggml_backend_dev_t dev) {
     return std::string(desc) + " (" + name + ")";
 }
 
-static bool check_repacked_weights(ggml_backend_dev_t dev, bool moe, bool & tested) {
+static bool check_repacked_weights(ggml_backend_dev_t dev, bool & tested) {
     ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
     if (!reg || strcmp(ggml_backend_reg_name(reg), "CUDA") != 0) {
         return true;
@@ -1438,16 +1438,15 @@ static bool check_repacked_weights(ggml_backend_dev_t dev, bool moe, bool & test
         return true;
     }
     tested = true;
-    auto meta = get_gguf_ctx(LLM_ARCH_LLAMA, moe);
+    auto meta = get_gguf_ctx(LLM_ARCH_LLAMA, false);
     ggml_context_ptr ctx(ggml_init({ 6 * ggml_tensor_overhead(), nullptr, true }));
-    const std::string suffix = moe ? "_exps" : "";
-    const std::string gate = "blk.0.ffn_gate" + suffix;
-    const std::string up   = "blk.0.ffn_up"   + suffix;
-    const std::string down = "blk.0.ffn_down" + suffix;
+    const std::string gate = "blk.0.ffn_gate";
+    const std::string up   = "blk.0.ffn_up";
+    const std::string down = "blk.0.ffn_down";
     for (const auto & name : { gate, up, down }) {
         const bool transposed = name == down;
-        ggml_tensor * w = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_NVFP4, transposed ? 384 : 256, transposed ? 256 : 384, moe ? 2 : 1);
-        ggml_tensor * s = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, moe ? 2 : 1);
+        ggml_tensor * w = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_NVFP4, transposed ? 384 : 256, transposed ? 256 : 384);
+        ggml_tensor * s = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, 1);
         gguf_add_tensor(meta.get(), ggml_format_name(w, "%s.weight", name.c_str()));
         gguf_add_tensor(meta.get(), ggml_format_name(s, "%s.scale", name.c_str()));
     }
@@ -1624,9 +1623,9 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                 if (dc.host_experts && (!moe || !host_experts_test(arch))) {
                     continue;
                 }
-                if (arch == LLM_ARCH_LLAMA && dc.split_mode == LLAMA_SPLIT_MODE_LAYER && !dc.host_experts && dc.devs.size() == 1) {
+                if (!moe && arch == LLM_ARCH_LLAMA && dc.split_mode == LLAMA_SPLIT_MODE_LAYER && !dc.host_experts && dc.devs.size() == 1) {
                     bool tested = false;
-                    const bool ok = check_repacked_weights(dc.devs.front(), moe, tested);
+                    const bool ok = check_repacked_weights(dc.devs.front(), tested);
                     if (tested) {
                         LOG("NVFP4 weight placement on %s (%s): %s\n", dc.label.c_str(), config_name.c_str(), ok ? "OK" : "FAIL");
                         ++n_tests;

@@ -226,7 +226,7 @@ bool ggml_cuda_mul_mat_cutlass(ggml_backend_cuda_context & ctx, ggml_tensor * up
         !ggml_is_contiguous(x) || (x->type != GGML_TYPE_F32 && x->type != GGML_TYPE_BF16) ||
         dst->type != GGML_TYPE_F32 || x->ne[0] != up->src[0]->ne[0] || dst->ne[0] != up->src[0]->ne[1] ||
         x->ne[1] != dst->ne[1] || x->ne[1] < 1 || x->ne[1] > INT_MAX - 128 ||
-        !ggml_cuda_cutlass_prec_src1_supported(up->src[0]->type, prec, cc) ||
+        !ggml_cuda_mmq_prec_src1_supported(prec) || ggml_cuda_mmq_get_prec_src1(up->src[0]->type, prec, cc) != GGML_PREC_Q4 ||
         !ggml_cuda_is_aligned(dst, 16) || !ggml_is_contiguous(dst) ||
         !x->buffer || !dst->buffer || ggml_backend_buffer_get_type(x->buffer) != buft ||
         ggml_backend_buffer_get_type(dst->buffer) != buft) {
@@ -241,11 +241,11 @@ bool ggml_cuda_mul_mat_cutlass(ggml_backend_cuda_context & ctx, ggml_tensor * up
     if (x->ne[1] > INT_MAX / std::max(weight.k, dst->ne[0])) {
         return false;
     }
+    // Both projections derive their activation scales from x. Each epilogue applies its own weight scale.
     if (gate && (!tmp || !tmp->data || !tmp->buffer || !glu ||
             ggml_backend_buffer_get_type(tmp->buffer) != buft ||
             tmp->type != GGML_TYPE_F32 || !ggml_cuda_is_aligned(tmp, 16) || !ggml_is_contiguous(tmp) ||
             !ggml_are_same_shape(tmp, up) || gate->src[1] != x || ggml_prec_get_src(gate, 1) != prec ||
-            ggml_get_src_scale(up, 1) != ggml_get_src_scale(gate, 1) ||
             !ggml_are_same_shape(up, gate) || !ggml_are_same_shape(up, glu) || glu->type != GGML_TYPE_F32 ||
             !ggml_cuda_cutlass_weight_from_tensor(gate->src[0], gate_weight) || gate_weight.k != weight.k ||
             ggml_cuda_should_use_mmvq(up->src[0]->type, cc, x->ne[1]) ||

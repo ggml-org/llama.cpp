@@ -35,7 +35,6 @@
 #include "ggml-cuda/internal-ops.cuh"
 #include "ggml-cuda/mmf.cuh"
 #include "ggml-cuda/mmq-cutlass.cuh"
-#include "ggml-cuda/moe-cutlass.cuh"
 #include "ggml-cuda/mmq.cuh"
 #include "ggml-cuda/mmq-few.cuh"
 #include "ggml-cuda/mmvf.cuh"
@@ -1603,15 +1602,6 @@ static bool ggml_backend_cuda_repacked_buffer_cpy_tensor(
     return true;
 }
 
-static __global__ void clear_padded_scales(uint8_t * scales, ggml_cuda_cutlass_weight_layout layout) {
-    const int row = blockIdx.x * blockDim.x + threadIdx.x;
-    if (row < layout.rows * layout.experts) {
-        for (int col = layout.scale_blocks; col < layout.scale_blocks_padded; ++col) {
-            scales[layout.tiled_offset(row, col)] = 0;
-        }
-    }
-}
-
 static void ggml_backend_cuda_repacked_buffer_clear(ggml_backend_buffer_t buffer, uint8_t value) {
     auto * ctx = static_cast<ggml_backend_cuda_buffer_context *>(buffer->context);
     ggml_backend_cuda_buffer_clear(buffer, value);
@@ -1621,11 +1611,11 @@ static void ggml_backend_cuda_repacked_buffer_clear(ggml_backend_buffer_t buffer
         if (value != 0 && layout.scale_blocks != layout.scale_blocks_padded) {
             auto * base = static_cast<uint8_t *>(state->data);
             const size_t pitch = layout.k_padded / 2;
-            const size_t tail = (layout.k_padded - layout.k) / 2;
-            const int rows = layout.rows * layout.experts;
-            CUDA_CHECK(cudaMemset2DAsync(base + pitch - tail, pitch, 0, tail, rows, cudaStreamPerThread));
-            clear_padded_scales<<<(rows + 127) / 128, 128, 0, cudaStreamPerThread>>>(base + layout.offset_scales, layout);
-            CUDA_CHECK(cudaGetLastError());
+            const size_t tail = QK_NVFP4 / 2;
+            CUDA_CHECK(cudaMemset2DAsync(base + pitch - tail, pitch, 0, tail, layout.rows, cudaStreamPerThread));
+            // The last 64 K values occupy one 512-byte scale tile per 128 rows.
+            const size_t stride = size_t(layout.scale_blocks_padded) * 128;
+            CUDA_CHECK(cudaMemset2DAsync(base + layout.offset_scales + stride - 512, stride, 0, 512, layout.rows_padded / 128, cudaStreamPerThread));
         }
     }
     if (value != 0) {
@@ -2743,15 +2733,6 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
             }
         }
 
-#ifdef GGML_CUDA_CUTLASS
-        if (ggml_cuda_is_repacked(src0)) {
-            if (ggml_cuda_mul_mat_id_cutlass(ctx, dst)) {
-                return true;
-            }
-            ggml_cuda_mul_mat_q(ctx, src0, src1, ids, dst, scale_fold ? &fusion : nullptr);
-            return scale_fold;
-        }
-#endif
         if (use_mmq_few) {
             ggml_cuda_mul_mat_q_few(ctx, src0, src1, ids, dst);
             return false;
@@ -4622,27 +4603,7 @@ static bool ggml_backend_cuda_repacked_supports_op(int device, const ggml_tensor
     }
     const ggml_tensor * w = op->src[0];
     const ggml_tensor * x = op->src[1];
-    const int cc = ggml_cuda_info().devices[device].cc;
-    const ggml_prec prec = ggml_prec_get_src(op, 1);
-    // The loader probes with a zero-sized buffer. Already packed weights can still fall back to MMQ.
-    if (!ggml_cuda_mmq_prec_src1_supported(prec) ||
-        (ggml_backend_buffer_get_size(w->buffer) == 0 && !ggml_cuda_cutlass_prec_src1_supported(w->type, prec, cc))) {
-        return false;
-    }
-    if (op->op == GGML_OP_MUL_MAT_ID) {
-        const ggml_tensor * ids = op->src[2];
-        const ggml_tensor * scale = ggml_get_src_scale(op, 0);
-        return ggml_cuda_cutlass_get_weight_layout(w, layout) && layout.experts > 1 && layout.rows % 8 == 0 &&
-            x && ids && ids->type == GGML_TYPE_I32 && ggml_is_matrix(ids) && ids->nb[0] == sizeof(int32_t) &&
-            ids->nb[1] % sizeof(int32_t) == 0 && ids->ne[0] > 0 && ids->ne[1] > 0 &&
-            (x->type == GGML_TYPE_F32 || x->type == GGML_TYPE_BF16) && op->type == GGML_TYPE_F32 &&
-            x->ne[0] == w->ne[0] && x->ne[1] > 0 && ids->ne[0] % x->ne[1] == 0 && x->ne[2] == ids->ne[1] &&
-            x->ne[3] == 1 && op->ne[0] == w->ne[1] && op->ne[1] == ids->ne[0] && op->ne[2] == ids->ne[1] &&
-            op->ne[3] == 1 && ggml_is_contiguous(x) && ggml_is_contiguous(op) &&
-            ids->ne[0] <= INT_MAX / std::max<int64_t>(GGML_PAD(w->ne[0], MATRIX_ROW_PADDING), w->ne[1]) / ids->ne[1] &&
-            (!ggml_needs_scale(w->type) || scale);
-    }
-    if (op->op != GGML_OP_MUL_MAT || !ggml_cuda_cutlass_get_weight_layout(w, layout) || layout.experts != 1 || !x ||
+    if (op->op != GGML_OP_MUL_MAT || !ggml_cuda_cutlass_get_weight_layout(w, layout) || !x ||
         (x->type != GGML_TYPE_F32 && x->type != GGML_TYPE_BF16) || op->type != GGML_TYPE_F32 ||
         x->ne[0] != w->ne[0] || x->ne[1] < 1 || op->ne[0] != w->ne[1] || op->ne[1] != x->ne[1] ||
         x->ne[1] > INT_MAX / std::max<int64_t>(GGML_PAD(x->ne[0], MATRIX_ROW_PADDING), w->ne[1]) ||
@@ -4651,6 +4612,13 @@ static bool ggml_backend_cuda_repacked_supports_op(int device, const ggml_tensor
     }
     const ggml_tensor * scale = ggml_get_src_scale(op, 0);
     if (!scale || scale->type != GGML_TYPE_F32 || (!ggml_is_scalar(scale) && (!ggml_is_vector(scale) || scale->ne[0] != w->ne[1]))) {
+        return false;
+    }
+    const int cc = ggml_cuda_info().devices[device].cc;
+    const ggml_prec prec = ggml_prec_get_src(op, 1);
+    // The loader probes with a zero-sized buffer. Already packed weights can still fall back to MMQ.
+    if (!ggml_cuda_mmq_prec_src1_supported(prec) ||
+        (ggml_backend_buffer_get_size(w->buffer) == 0 && ggml_cuda_mmq_get_prec_src1(w->type, prec, cc) != GGML_PREC_Q4)) {
         return false;
     }
     return w->ne[1] % 4 == 0 || ggml_cuda_should_use_mmvq(w->type, cc, x->ne[1]);

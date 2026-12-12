@@ -1430,7 +1430,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
 
         ggml_backend_buffer_type_t buft = nullptr;
         ggml_prec prec_src1 = GGML_PREC_UNDEFINED;
-        if (!tensor_prec_src1.empty() && (op == GGML_OP_MUL_MAT || op == GGML_OP_MUL_MAT_ID)) {
+        if (!tensor_prec_src1.empty() && op == GGML_OP_MUL_MAT && t_meta->type == GGML_TYPE_NVFP4) {
             const auto it = tensor_prec_src1.find(t_meta->name);
             if (it != tensor_prec_src1.end()) {
                 prec_src1 = it->second;

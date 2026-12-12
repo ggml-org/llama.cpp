@@ -30,19 +30,12 @@ struct ggml_cuda_cutlass_weight_layout {
     size_t size_scales_linear;
     size_t size_allocation;
 
-    int experts;
-    int k;
     int k_padded;
     int rows_padded;
     int scale_blocks;
     int scale_blocks_padded;
     int k_blocks;
     int rows;
-
-    __device__ int64_t tiled_offset(int row, int col) const {
-        return int64_t(row / rows) * rows_padded * scale_blocks_padded +
-            ggml_cuda_cutlass_blockscaled_scale_offset(row % rows, col, scale_blocks_padded);
-    }
 };
 
 enum ggml_cuda_repack_type {
