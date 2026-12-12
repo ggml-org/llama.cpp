@@ -215,12 +215,18 @@ struct common_speculative_impl {
     // (optional) serialize/restore per-seq internal state (e.g. eagle3's deferred boundary).
     virtual bool get_state(llama_seq_id /*seq_id*/, std::vector<uint8_t> & /*data*/) const { return false; }
     virtual void set_state(llama_seq_id /*seq_id*/, const std::vector<uint8_t> & /*data*/) {}
+
+    // true if the draft context KV can stay after a verify step, process() then decodes only the rows it does not hold
+    virtual bool keeps_draft_kv() const { return false; }
 };
 
 struct common_speculative_impl_draft_simple : public common_speculative_impl {
     common_params_speculative_draft params;
 
     common_batch batch;
+
+    // the KV of the drafted tokens is exact, so it can stay (only possible if partial seq_rm works)
+    bool keep_kv = false;
 
     // zero row at the draft input width, stands in for target embeddings the draft cannot read
     std::vector<float> zeros;
@@ -242,6 +248,8 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
         }
 
         zeros.assign(llama_model_n_embd_inp(llama_get_model(ctx_dft)), 0.0f);
+
+        keep_kv = common_context_can_seq_rm(ctx_dft) == COMMON_CONTEXT_SEQ_RM_TYPE_PART;
 
         SPC_TRC("%s", "adding speculative implementation 'draft-simple'\n");
         SPC_TRC("- n_max=%d, n_min=%d, p_min=%f\n", this->params.n_max, this->params.n_min, this->params.p_min);
@@ -309,9 +317,39 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
         // copy the entries to a batch owned by the draft context, only the last token is output
         batch.clear();
         const int32_t n_tokens = batch_in.size();
+
+        // rows already in the draft KV are not decoded again
+        // from the first row of a sequence that is not in the KV (or is not a plain token), all its next rows are decoded
+        std::vector<bool> decode(n_tokens, true);
+        if (keep_kv) {
+            auto * mem = llama_get_memory(ctx_dft);
+            std::vector<bool> reeval(n_seq, false);
+            for (int32_t k = 0; k < n_tokens; ++k) {
+                const auto & t = batch_in.tokens[k];
+                if (!reeval[t.seq_id] && (t.id == LLAMA_TOKEN_NULL || t.embd.data || t.pos[0] > llama_memory_seq_pos_max(mem, t.seq_id))) {
+                    reeval[t.seq_id] = true;
+                    if (!llama_memory_seq_rm(mem, t.seq_id, t.pos[0], -1)) {
+                        SPC_ERR("failed to remove draft KV, seq_id = %d, pos = %d\n", (int) t.seq_id, (int) t.pos[0]);
+                        return false;
+                    }
+                }
+                decode[k] = reeval[t.seq_id];
+            }
+        }
+
+        int32_t k_last = -1;
         for (int32_t k = 0; k < n_tokens; ++k) {
+            if (decode[k]) {
+                k_last = k;
+            }
+        }
+
+        for (int32_t k = 0; k < n_tokens; ++k) {
+            if (!decode[k]) {
+                continue;
+            }
             const auto & t = batch_in.tokens[k];
-            const bool output = k == n_tokens - 1;
+            const bool output = k == k_last;
             if (t.id != LLAMA_TOKEN_NULL) {
                 const int32_t idx = batch.add(t.id, t.pos[0], t.seq_id, output);
                 if (t.embd.data) {
@@ -347,6 +385,10 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
         }
 
         return true;
+    }
+
+    bool keeps_draft_kv() const override {
+        return keep_kv;
     }
 
     void draft(common_speculative_draft_params_vec & dparams) override {
@@ -3589,6 +3631,10 @@ bool common_speculative_process(common_speculative * spec, const common_batch & 
     }
 
     return result;
+}
+
+bool common_speculative_keep_draft_kv(const common_speculative * spec) {
+    return spec != nullptr && spec->impls.size() == 1 && spec->impls[0]->keeps_draft_kv();
 }
 
 void common_speculative_draft(common_speculative * spec) {
