@@ -218,6 +218,18 @@ typedef struct {
 } block_mxfp4;
 static_assert(sizeof(block_mxfp4) == sizeof(uint8_t) + QK_MXFP4/2, "wrong mxfp4 block size/padding");
 
+#ifndef GGML_FP8_E4M3_T_DEFINED
+#define GGML_FP8_E4M3_T_DEFINED
+typedef struct { uint8_t bits; } ggml_fp8_e4m3_t;
+#endif
+
+#define QK_MXFP8_E4M3 32
+typedef struct {
+    uint8_t e; // E8M0
+    ggml_fp8_e4m3_t qs[QK_MXFP8_E4M3];
+} block_mxfp8_e4m3;
+static_assert(sizeof(block_mxfp8_e4m3) == sizeof(uint8_t) + sizeof(ggml_fp8_e4m3_t)*QK_MXFP8_E4M3, "wrong mxfp8_e4m3 block size/padding");
+
 #define QK_NVFP4 64
 #define QK_NVFP4_SUB 16  // sub-block size for per-group scales
 typedef struct {

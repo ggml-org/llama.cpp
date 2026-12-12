@@ -502,18 +502,9 @@ static inline float ggml_e8m0_to_fp32(uint8_t x) {
         // - Mantissa: 0x400000 (0.5 in fractional form)
         // Value = 0.5 * 2^(-126) = 2^(-127)
         bits = 0x00400000;
-    }
-    // note: disabled as we don't need to handle NaNs
-    //// Handle special case for NaN (all bits set)
-    //else if (x == 0xFF) {
-    //    // Standard quiet NaN pattern:
-    //    // - Sign bit: 0
-    //    // - Exponent: all 1s (0xFF)
-    //    // - Mantissa: 0x400000 (quiet NaN flag)
-    //    bits = 0x7FC00000;
-    //}
-    // Normalized values (most common case)
-    else {
+    } else if (x == 0xFF) {
+        bits = 0x7FC00000; // E8M0 reserves 0xFF for NaN, not infinity.
+    } else {
         // Construct normalized float by shifting exponent into position:
         // - Exponent field: 8 bits (positions 30-23)
         // - Mantissa: 0 (implicit leading 1)
