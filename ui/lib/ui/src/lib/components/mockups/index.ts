@@ -7,5 +7,7 @@ export {
 } from "./MacMenu.svelte";
 export {
   default as WindowsTray,
+  type WindowsTrayEntry,
+  type WindowsTrayModel,
   type WindowsTrayPart,
 } from "./WindowsTray.svelte";

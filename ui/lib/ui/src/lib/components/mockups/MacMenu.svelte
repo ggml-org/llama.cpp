@@ -1,5 +1,5 @@
 <!--
-	Llama for Mac's menu (0.47), rebuilt from its source (ggml-org/Llama-macOS, Llama/Menu: Layout, Theme, HeaderView,
+	Llama for Mac's menu (0.51), rebuilt from its source (ggml-org/Llama-macOS, Llama/Menu: Layout, Theme, HeaderView,
 	ModelItemView, CatalogItemView, BrowseModelsRow, FooterView) in light mode, every size in points as the app sets it:
 	300 wide, rows inset 5 then 8, 40-point model rows with a 28-point round icon, 13 and 11-point system type at 85,
 	45 and 32% black. The header with the server's dot and address (and, with `network`, the QR code for phones), the
@@ -17,11 +17,14 @@
 
 	export interface MacMenuRow {
 		active?: boolean;
+		audio?: boolean;
 		logo: string;
 		name: string;
 		params?: string;
 		quant?: string;
 		subtitle: string;
+		/** filled chips after the quant, e.g. MTP */
+		tags?: string[];
 		vision?: boolean;
 	}
 </script>
@@ -38,6 +41,7 @@
 		ChevronRight,
 		Copy,
 		Glasses,
+		Headphones,
 		LayoutGrid,
 		QrCode
 	} from '@lucide/svelte';
@@ -82,7 +86,8 @@
 			params: '2B',
 			quant: 'Q8_0',
 			subtitle: '1.8 GB  ∣  32k ctx',
-			vision: true
+			vision: true,
+			audio: true
 		}
 	];
 	const RECOMMENDED: Row[] = [
@@ -117,7 +122,11 @@
 	<span class="title">
 		{row.name}{#if row.params}<i class="chip squared">{row.params}</i>{/if}{#if row.quant}<i
 				class="chip rounded">{row.quant}</i
-			>{/if}{#if row.vision}<Glasses class="vision" size={13} strokeWidth={1.75} />{/if}
+			>{/if}{#each row.tags ?? [] as tag (tag)}<i class="chip rounded">{tag}</i>{/each}{#if row.vision}<Glasses
+				class="vision"
+				size={13}
+				strokeWidth={1.75}
+			/>{/if}{#if row.audio}<Headphones class="vision" size={13} strokeWidth={1.75} />{/if}
 	</span>
 {/snippet}
 
@@ -200,7 +209,7 @@
 	<i class="separator"></i>
 
 	<div class="row footer">
-		<span>0.47.0<span class="tertiary"> · llama.cpp b12110</span></span>
+		<span>0.51.1 <span class="tertiary">· llama.cpp b13004</span></span>
 
 		<span class="buttons"><span>Settings</span><span>Quit</span></span>
 	</div>
