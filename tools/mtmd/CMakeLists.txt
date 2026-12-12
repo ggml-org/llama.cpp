@@ -103,6 +103,7 @@ add_library(mtmd
             models/tiny-voca.cpp
             models/step3vl.cpp
             models/siglip.cpp
+            models/tinycnn.cpp
             models/whisper-enc.cpp
             models/voxtral-rt.cpp
             models/deepseekocr.cpp

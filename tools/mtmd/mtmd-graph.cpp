@@ -766,6 +766,10 @@ std::unique_ptr<mtmd_graph> mtmd_get_graph_builder(mtmd_subcontext * ctx, const 
             {
                 builder = std::make_unique<mtmd_graph_mobilenetv5>(ctx, img);
             } break;
+        case PROJECTOR_TYPE_TINYCNN:
+            {
+                builder = std::make_unique<mtmd_graph_tinycnn>(ctx, img);
+            } break;
         case PROJECTOR_TYPE_GEMMA4V:
             {
                 builder = std::make_unique<mtmd_graph_gemma4v>(ctx, img);
