@@ -11708,6 +11708,24 @@ struct test_lightning_indexer : public test_case {
         return 1e-6;
     }
 
+    double max_nmse_err(ggml_backend_t backend) override {
+        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
+        if (nb >= 8 && pad % 8 == 0 && strcmp(ggml_backend_reg_name(reg), "SYCL") == 0) {
+            // BF16 XMX rounds both operands before the F32 accumulation.
+            const int type_bit = type_K == GGML_TYPE_F32 ? 1 : type_K == GGML_TYPE_F16 ? 2 : type_K == GGML_TYPE_BF16 ? 4 : 0;
+            const char * enabled   = std::getenv("GGML_SYCL_LIGHTNING_INDEXER");
+            const char * precision = std::getenv("GGML_SYCL_DYNAMIC_PRECISION");
+            const char * types     = std::getenv("GGML_SYCL_LIGHTNING_INDEXER_XMX_TYPES");
+            const char * shapes    = std::getenv("GGML_SYCL_LIGHTNING_INDEXER_XMX_SHAPES");
+            static const std::regex bf16("BF16", std::regex::icase);
+            if (enabled && std::atoi(enabled) && precision && std::regex_match(precision, bf16) &&
+                    ((types ? std::atoi(types) : 7) & type_bit) && (!shapes || (std::atoi(shapes) & (64 | 128)))) {
+                return 1e-5;
+            }
+        }
+        return test_case::max_nmse_err(backend);
+    }
+
     uint64_t op_flops(ggml_tensor * t) override {
         GGML_UNUSED(t);
         return ((2 * hsk + 2) * nh + 1) * kv * nb * ns;

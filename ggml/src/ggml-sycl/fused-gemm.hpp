@@ -20,11 +20,6 @@ struct ggml_sycl_grouped_gemm_rows {
 #    define FG_AOT_SG XMX_AOT_SG
 #endif
 
-// an XMX-emulation build (xmx-compat.hpp) launches every combination on hardware sub-groups of 16
-template <int SG> static constexpr bool fg_built() {
-    return xmx_built<SG>();
-}
-
 static constexpr int GGML_SYCL_FG_BN = 32;
 static constexpr int FG_KSPLIT = 4;
 static constexpr int64_t GGML_SYCL_MMID_SCHED_MAX_EXPERTS = 4096;

@@ -155,9 +155,11 @@ static void lightning_indexer_f32_sycl(
 static constexpr int LI_EMBD = 128;
 
 // Reuse each key across heads and score eight keys per sub-group.
-static constexpr int LI_VEC_KEYS   = 8;
-static constexpr int LI_VEC_SG     = 4;
-static constexpr int LI_VEC_LANE_E = LI_EMBD / WARP_SIZE;
+static constexpr int LI_VEC_KEYS        = 8;
+static constexpr int LI_VEC_SG          = 4;
+static constexpr int LI_VEC_LANE_E      = LI_EMBD / WARP_SIZE;
+static constexpr int LI_VEC_KEYS_PER_WG = LI_VEC_KEYS * LI_VEC_SG;
+static constexpr int LI_VEC_WG_SIZE     = LI_VEC_SG * WARP_SIZE;
 static_assert(LI_VEC_LANE_E == 8 && LI_VEC_KEYS == 8, "the transposed reduction maps lane pair 2j, 2j+1 to key j");
 
 template <typename k_t>
@@ -184,7 +186,7 @@ static inline void li_load8(const k_t * src, float * out) {
 template <typename k_t>
 static void lightning_indexer_vec_sycl(
         const char * q, const char * k, const char * w, const char * m, char * dst,
-        int n_head, int n_batch, int n_stream, int n_kv, int nem3,
+        int n_head, int n_batch, int n_stream, int n_kv, int nem3, int n_kv_groups,
         size_t nbq1, size_t nbq2, size_t nbq3,
         size_t nbk2, size_t nbk3,
         size_t nbw1, size_t nbw3,
@@ -192,19 +194,16 @@ static void lightning_indexer_vec_sycl(
         size_t nb1, size_t nb3,
         queue_ptr stream) {
 
-    constexpr int KEYS_PER_WG = LI_VEC_KEYS * LI_VEC_SG;
-    const int n_kv_groups = (n_kv + KEYS_PER_WG - 1) / KEYS_PER_WG;
-
     stream->parallel_for(
         sycl::nd_range<3>(
-            sycl::range<3>(n_stream, n_batch, (size_t) n_kv_groups * LI_VEC_SG * WARP_SIZE),
-            sycl::range<3>(1, 1, LI_VEC_SG * WARP_SIZE)),
+            sycl::range<3>(n_stream, n_batch, (size_t) n_kv_groups * LI_VEC_WG_SIZE),
+            sycl::range<3>(1, 1, LI_VEC_WG_SIZE)),
         [=](sycl::nd_item<3> item) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
             const auto sg       = item.get_sub_group();
             const int  lane     = sg.get_local_linear_id();
             const int  i_stream = item.get_group(0);
             const int  i_batch  = item.get_group(1);
-            const int  kv0      = item.get_group(2) * KEYS_PER_WG + sg.get_group_linear_id() * LI_VEC_KEYS;
+            const int  kv0      = item.get_group(2) * LI_VEC_KEYS_PER_WG + sg.get_group_linear_id() * LI_VEC_KEYS;
 
             float k_reg[LI_VEC_KEYS][LI_VEC_LANE_E];
 #pragma unroll
@@ -458,7 +457,7 @@ static void lightning_indexer_xmx_sycl(
 }
 
 template <typename k_t>
-static void lightning_indexer_fast_sycl(ggml_backend_sycl_context & ctx, ggml_tensor * dst, int xmx_combo) {
+static bool lightning_indexer_fast_sycl(ggml_backend_sycl_context & ctx, ggml_tensor * dst, int xmx_combo) {
     const ggml_tensor * q = dst->src[0];
     const ggml_tensor * k = dst->src[1];
     const ggml_tensor * w = dst->src[2];
@@ -493,13 +492,27 @@ static void lightning_indexer_fast_sycl(ggml_backend_sycl_context & ctx, ggml_te
             launched = true;
         });
     }
-    if (!launched) {
+    if (launched) {
+        return true;
+    }
+
+    // Limit each launch to INT32_MAX work-items. Use the generic kernel if one token does not fit.
+    const int n_kv_groups = (n_kv + LI_VEC_KEYS_PER_WG - 1) / LI_VEC_KEYS_PER_WG;
+    const int step = INT32_MAX / LI_VEC_WG_SIZE / n_kv_groups / n_stream;
+    if (step == 0) {
+        return false;
+    }
+    for (int b0 = 0; b0 < n_batch; ) {
+        const int count = std::min(step, n_batch - b0);
         lightning_indexer_vec_sycl<k_t>(
-            (const char *) q->data, (const char *) k->data, (const char *) w->data, (const char *) m->data, (char *) dst->data,
-            n_head, n_batch, n_stream, n_kv, nem3,
+            (const char *) q->data + b0*q->nb[2], (const char *) k->data, (const char *) w->data + b0*w->nb[1],
+            (const char *) m->data + b0*m->nb[1], (char *) dst->data + b0*dst->nb[1],
+            n_head, count, n_stream, n_kv, nem3, n_kv_groups,
             q->nb[1], q->nb[2], q->nb[3], k->nb[2], k->nb[3], w->nb[1], w->nb[3], m->nb[1], m->nb[3], dst->nb[1], dst->nb[3],
             ctx.stream());
+        b0 += count;
     }
+    return true;
 }
 
 // f16 16x16x16 (bit 2 of GGML_SYCL_LIGHTNING_INDEXER_XMX_SHAPES): B60, 4 heads 8-19% and 64 heads 33-47% faster than 8x16x16
@@ -561,11 +574,15 @@ void ggml_sycl_op_lightning_indexer(ggml_backend_sycl_context & ctx, ggml_tensor
             // the A operand is the f32 q
             xmx_pick_combo(ctx.stream(), GGML_TYPE_F32, k->type, GGML_PREC_UNDEFINED, g_ggml_sycl_lightning_indexer_xmx_shapes,
                            LI_XMX_PREFER) : -1;
+        bool launched = false;
         switch (k->type) {
-            case GGML_TYPE_F32:  lightning_indexer_fast_sycl<float>(ctx, dst, xmx_combo); return;
-            case GGML_TYPE_F16:  lightning_indexer_fast_sycl<sycl::half>(ctx, dst, xmx_combo); return;
-            case GGML_TYPE_BF16: lightning_indexer_fast_sycl<sycl::ext::oneapi::bfloat16>(ctx, dst, xmx_combo); return;
+            case GGML_TYPE_F32:  launched = lightning_indexer_fast_sycl<float>(ctx, dst, xmx_combo); break;
+            case GGML_TYPE_F16:  launched = lightning_indexer_fast_sycl<sycl::half>(ctx, dst, xmx_combo); break;
+            case GGML_TYPE_BF16: launched = lightning_indexer_fast_sycl<sycl::ext::oneapi::bfloat16>(ctx, dst, xmx_combo); break;
             default: break;
+        }
+        if (launched) {
+            return;
         }
     }
 
