@@ -14,8 +14,7 @@ import {
 	DISABLED_TOOL_KEYS_LOCALSTORAGE_KEY,
 	HOME_TILDE,
 	HTTP_STATUS,
-	TOOL_GROUP_LABELS,
-	UI_SETTINGS_BROWSER_TOOLS_KEY
+	TOOL_GROUP_LABELS
 } from '#lib/constants/index.ts';
 import { BuiltInTool, GlobSearchType, ServerToolType, ToolSource } from '#lib/enums/index.ts';
 import {
@@ -25,7 +24,6 @@ import {
 } from '#lib/extensions/index.ts';
 import { ToolsService } from '#lib/services/tools.service.ts';
 import { agentMode } from '#lib/stores/agent-mode.svelte.ts';
-import { serverStore } from '#lib/stores/llama-server.svelte.ts';
 import type {
 	OpenAIToolDefinition,
 	ServerToolInfo,
@@ -52,8 +50,6 @@ class ToolsStore {
 	private _serverToolInfos = $state<ServerToolInfo[]>([]);
 	private _serverTools = $state<OpenAIToolDefinition[]>([]);
 	private _toolsEndpointUnreachable = $state(false);
-	// the user has switched a tool category, so the server's default no longer applies
-	private categoriesChosen = false;
 	// server tools that resolve their paths against the working directory,
 	// as declared by the server in its `/tools` listing
 	private cwdAwareTools = $state(new SvelteSet<string>());
@@ -171,16 +167,6 @@ class ToolsStore {
 		}
 
 		return groups;
-	}
-
-	/** Start the browser's tools off when the server's `--ui-config` says so and the user has not switched them. */
-	applyServerDefaults(): void {
-		if (this.categoriesChosen) return;
-
-		// kept in memory only, so a later change of the server's default reaches the user
-		if (serverStore.uiSettings?.[UI_SETTINGS_BROWSER_TOOLS_KEY] === false) {
-			this._disabledToolCategories.add(ToolSource.BROWSER);
-		}
 	}
 
 	/** Enable several tools or tool groups by key, in one write */
@@ -381,8 +367,6 @@ class ToolsStore {
 			// nothing chosen yet: every place starts on. The computer's tools are there only when
 			// llama-server runs with --agent, which is the one switch for them
 			if (stored) {
-				this.categoriesChosen = true;
-
 				const parsed = JSON.parse(stored);
 
 				if (Array.isArray(parsed)) {
@@ -466,7 +450,6 @@ class ToolsStore {
 			this._disabledToolCategories.add(source);
 		}
 
-		this.categoriesChosen = true;
 		this.persistDisabledToolCategories();
 	}
 

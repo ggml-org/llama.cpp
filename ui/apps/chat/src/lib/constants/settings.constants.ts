@@ -533,10 +533,10 @@ export const SETTINGS_REGISTRY: SettingsSectionEntry[] = [
 		settings: [
 			{
 				defaultValue: false,
-				help: 'Use your MCP servers in chats.',
+				help: 'Let the model call tools in chats: your MCP servers, and the tools that run in the browser (current time, JavaScript sandbox, search chats).',
 				isEssential: true,
 				key: SETTINGS_KEYS.ENABLE_MCP,
-				label: 'Enable MCP',
+				label: 'Enable MCP and browser tools',
 				type: SettingsFieldType.CHECKBOX
 			},
 			{
