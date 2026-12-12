@@ -51,7 +51,10 @@ struct server_tools {
 
     void setup(const std::vector<std::string> & enabled_tools,
                server_mcp & mcp_mgr,
-               const std::string & tools_runtime);
+               const std::string & tools_runtime,
+               const std::string & runtime_prompt = "");
+
+    std::string get_runtime_instructions() const;
 
     server_http_context::handler_t handle_get;
     server_http_context::handler_t handle_post;
@@ -64,5 +67,7 @@ struct server_tools {
     ~server_tools();
 
 private:
+    std::string runtime_prompt;  // stored from setup(), empty if not configured
+
     void setup_tasks_routes();
 };

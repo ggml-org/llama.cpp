@@ -719,6 +719,7 @@ struct common_params {
     // enable built-in tools
     std::vector<std::string> server_tools;
     std::string server_tools_runtime;
+    std::string server_tools_runtime_prompt; // runtime description injected into system prompt when tools+runtime configured
     bool server_tools_allow_unauth = false; // allow tools/MCP on a non-loopback address without API key
 
     // MCP server configs (Cursor-compatible JSON)

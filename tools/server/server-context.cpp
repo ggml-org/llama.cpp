@@ -2,6 +2,7 @@
 #include <atomic>
 #include <thread>
 #include "base64.hpp"
+#include "server-tools.h"
 #include "server-chat.h"
 #include "server-common.h"
 #include "server-decision.h"
@@ -6043,6 +6044,7 @@ void server_routes::init_routes() {
         auto res = create_response();
         std::vector<raw_buffer> files;
         json body = json::parse(req.body);
+        inject_runtime_prompt(body);
         common_chat_session session;
         json body_parsed = oaicompat_chat_params_parse(
             ctx_server.vocab,
@@ -6106,6 +6108,7 @@ void server_routes::init_routes() {
         json body = server_chat_convert_responses_to_chatcmpl(json::parse(req.body));
         SRV_DBG("%s\n", "Request converted: OpenAI Responses -> OpenAI Chat Completions");
         SRV_DBG("converted request: %s\n", body.dump().c_str());
+        inject_runtime_prompt(body);
         common_chat_session session;
         json body_parsed = oaicompat_chat_params_parse(
             ctx_server.vocab,
@@ -6142,6 +6145,7 @@ void server_routes::init_routes() {
             files);
         SRV_DBG("%s\n", "Request converted: OpenAI Transcriptions -> OpenAI Chat Completions");
         SRV_DBG("converted request: %s\n", body.dump().c_str());
+        inject_runtime_prompt(body);
         common_chat_session session;
         json body_parsed = oaicompat_chat_params_parse(
             ctx_server.vocab,
@@ -6406,6 +6410,7 @@ void server_routes::init_routes() {
         json body = server_chat_convert_anthropic_to_oai(json::parse(req.body));
         SRV_DBG("%s\n", "Request converted: Anthropic -> OpenAI Chat Completions");
         SRV_DBG("converted request: %s\n", body.dump().c_str());
+        inject_runtime_prompt(body);
         common_chat_session session;
         json body_parsed = oaicompat_chat_params_parse(
             ctx_server.vocab,
@@ -6432,6 +6437,7 @@ void server_routes::init_routes() {
         std::vector<raw_buffer> files; // dummy, unused
         common_chat_session session;   // dummy, unused
         json body = json::parse(req.body);
+        inject_runtime_prompt(body);
         json data = oaicompat_chat_params_parse(
             ctx_server.vocab,
             body,
@@ -7315,6 +7321,33 @@ std::unique_ptr<server_res_generator> server_routes::handle_count_tokens(const s
     }
     res->ok(response);
     return res;
+}
+
+// inject runtime instructions as a system message when tools+runtime are configured
+void server_routes::inject_runtime_prompt(json & body) const {
+    if (!tools) {
+        return;
+    }
+    std::string instructions = tools->get_runtime_instructions();
+    if (instructions.empty()) {
+        return;
+    }
+    if (!body.contains("messages")) {
+        return;
+    }
+    json & messages = body.at("messages");
+    if (!messages.is_array() || messages.empty()) {
+        return;
+    }
+    // prepend as a system message
+    json runtime_msg = json::object();
+    runtime_msg["role"]   = "system";
+    runtime_msg["content"] = instructions;
+    json new_messages = json::array({runtime_msg});
+    for (auto & msg : messages) {
+        new_messages.push_back(msg);
+    }
+    messages = std::move(new_messages);
 }
 
 void server_routes::update_cached_responses(bool is_sleeping) {

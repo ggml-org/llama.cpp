@@ -3011,7 +3011,10 @@ static std::unique_ptr<server_tools_runtime> make_tools_runtime(const std::strin
 
 void server_tools::setup(const std::vector<std::string> & enabled_tools,
                          server_mcp & mcp_mgr,
-                         const std::string & tools_runtime) {
+                         const std::string & tools_runtime,
+                         const std::string & runtime_prompt) {
+    this->runtime_prompt = runtime_prompt;
+
     if (!tools_runtime.empty()) {
         runtime = make_tools_runtime(tools_runtime);
     }
@@ -3215,6 +3218,10 @@ struct tools_tasks_client {
         events.remove_waiting_task_id(id);
     }
 };
+
+std::string server_tools::get_runtime_instructions() const {
+    return runtime_prompt;
+}
 
 void server_tools::setup_tasks_routes() {
     auto res_error = [](int status, const std::string & msg) {
