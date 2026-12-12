@@ -12817,6 +12817,7 @@ static const ggml_type all_types[] = {
     GGML_TYPE_Q6_K,
     GGML_TYPE_TQ2_0,
     GGML_TYPE_TQ1_0,
+    GGML_TYPE_PTQ1_0,
     GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S,
     GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ1_S, GGML_TYPE_IQ1_M,
     GGML_TYPE_IQ4_NL, GGML_TYPE_IQ3_S, GGML_TYPE_IQ4_XS,
@@ -12846,6 +12847,7 @@ static const ggml_type other_types[] = {
     GGML_TYPE_Q6_K,
     GGML_TYPE_TQ2_0,
     GGML_TYPE_TQ1_0,
+    GGML_TYPE_PTQ1_0,
     GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S,
     GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ1_S, GGML_TYPE_IQ1_M,
     GGML_TYPE_IQ4_NL, GGML_TYPE_IQ3_S, GGML_TYPE_IQ4_XS,
@@ -14779,6 +14781,19 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 16, 4, true,   72, 13, 2048));
         test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32,  4, 2, false, 202, 24,  512));
     }
+    // PTQ1_0 dedicated mat-vec (CUDA): 1-8 columns, K below and above the 512 row padding, a partial last
+    // row group, BF16 activations, and MUL_MAT_ID, which must keep the generic path.
+    for (int64_t k : {128, 640, 2560}) {
+        for (int64_t m : {1, 17, 300}) {
+            for (int64_t n = 1; n <= 8; ++n) {
+                test_cases.emplace_back(new test_mul_mat(GGML_TYPE_PTQ1_0, GGML_TYPE_F32, m, n, k, {1, 1}, {1, 1}));
+            }
+        }
+    }
+    for (int64_t n : {1, 4}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_PTQ1_0, GGML_TYPE_BF16, 300, n, 640, {1, 1}, {1, 1}));
+    }
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_PTQ1_0, GGML_TYPE_F32, 4, 2, false, 16, 4, 256));
     // permuted and broadcast src0/src1 for the 2 byte aligned types
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K,  GGML_TYPE_F32, 64, 13, 2304, {2, 3}, {1, 1}, {0, 2, 1, 3}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K,  GGML_TYPE_F32, 63,  5, 2304, {3, 2}, {2, 2}));
@@ -16533,6 +16548,21 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             }
         }
     }
+
+    // PTQ1_0 dedicated mat-vec: gate fusion with SWIGLU/GEGLU (and SWIGLU_CLAMP, which falls back), with and
+    // without biases, single and multi-token, plus the expert path.
+    for (ggml_glu_op glu_op : {GGML_GLU_OP_SWIGLU, GGML_GLU_OP_GEGLU, GGML_GLU_OP_SWIGLU_CLAMP}) {
+        for (bool with_bias : {false, true}) {
+            for (int64_t m_batch : {1, 2, 4}) {
+                test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_PTQ1_0, glu_op, m_batch, 300, 640,
+                    false, 1, 1, false, with_bias, true, false, {1, 1}));
+            }
+        }
+        test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_PTQ1_0, glu_op, 1, 32, 256,
+            true, 16, 8, false, false, true, false));
+    }
+    test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_PTQ1_0, GGML_GLU_OP_SWIGLU, 1, 300, 640,
+        false, 1, 1, false, true, false, false, {1, 1}));
 
     for (bool b : {false, true}) {
         test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_IQ2_S, GGML_GLU_OP_SWIGLU_CLAMP, 1, 32, 256,
