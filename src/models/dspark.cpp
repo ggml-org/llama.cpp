@@ -574,8 +574,9 @@ llama_model_dflash::graph_dsv4::graph_dsv4(const llm_graph_params & params) :
             kv = build_norm(kv, layer.attn_kv_norm, nullptr, LLM_NORM_RMS, il);
             kv = ggml_reshape_3d(ctx0, kv, n_embd_head, 1, n_tokens);
 
-            kv = ggml_rope_ext(ctx0, kv, inp_pos, nullptr, n_embd_head_rope, rope_type, 0,
-                    freq_base, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
+            // the draft has no kv_lora_rank, so get_rope_params yields n_offs 0 and the nope offset
+            // stays explicit here
+            kv = build_rope(kv, inp_pos, il);
             kv = ggml_rope_set_offset(kv, n_embd_head_nope);
             cb(kv, "kv_injected", il);
 
@@ -705,10 +706,17 @@ llama_model_dflash::graph_dsv41::graph_dsv41(const llm_graph_params & params) :
 
     llm_graph_input_attn_k_iswa * inp_attn = build_attn_inp_k_iswa();
 
-    // ratio-0 layers: plain rope at rope_theta, no YaRN (original_seq_len 0)
-    const auto rope = [&](ggml_tensor * t) {
-        t = ggml_rope_ext(ctx0, t, inp_pos, nullptr, n_embd_head_rope, rope_type, 0,
-                freq_base, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
+    // the draft has no kv_lora_rank, so get_rope_params yields n_offs 0 and the nope offset
+    // stays explicit here
+    const auto rope = [&](ggml_tensor * t, int il) {
+        t = build_rope(t, inp_pos, il);
+        return ggml_rope_set_offset(t, n_embd_head_nope);
+    };
+
+    const auto derope = [&](ggml_tensor * t, int il) {
+        const llama_rope_params rp = model.get_rope_params(cparams, il);
+        t = ggml_rope_ext_back(ctx0, t, inp_pos, rp.factors, rp.n_rot, rp.type, rp.n_ctx_orig,
+                rp.freq_base, rp.freq_scale, rp.ext_factor, rp.attn_factor, rp.beta_fast, rp.beta_slow);
         return ggml_rope_set_offset(t, n_embd_head_nope);
     };
 
@@ -723,7 +731,7 @@ llama_model_dflash::graph_dsv41::graph_dsv41(const llm_graph_params & params) :
             ggml_tensor * kv = build_lora_mm(layer.wkv, inp_g);
             kv = build_norm(kv, layer.attn_kv_norm, nullptr, LLM_NORM_RMS, il);
             kv = ggml_reshape_3d(ctx0, kv, n_embd_head, 1, n_tokens);
-            kv = rope(kv);
+            kv = rope(kv, il);
             cb(kv, "kv_injected", il);
 
             if (inp_attn->self_k_rot_swa[il]) {
@@ -797,13 +805,13 @@ llama_model_dflash::graph_dsv41::graph_dsv41(const llm_graph_params & params) :
 
             ggml_tensor * q = build_lora_mm(layer.wq_b, qr);
             q = ggml_reshape_3d(ctx0, q, n_embd_head, n_head, n_tokens);
-            q = rope(q);
+            q = rope(q, il);
             cb(q, "q", il);
 
             ggml_tensor * kv = build_lora_mm(layer.wkv, cur);
             kv = build_norm(kv, layer.attn_kv_norm, nullptr, LLM_NORM_RMS, il);
             kv = ggml_reshape_3d(ctx0, kv, n_embd_head, 1, n_tokens);
-            kv = rope(kv);
+            kv = rope(kv, il);
             cb(kv, "kv", il);
 
             ggml_tensor * out = build_attn(inp_attn,
@@ -814,9 +822,7 @@ llama_model_dflash::graph_dsv41::graph_dsv41(const llm_graph_params & params) :
             cb(out, "attn_raw", il);
 
             out = ggml_reshape_3d(ctx0, out, n_embd_head, n_head, n_tokens);
-            out = ggml_rope_ext_back(ctx0, out, inp_pos, nullptr, n_embd_head_rope, rope_type, 0,
-                    freq_base, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
-            out = ggml_rope_set_offset(out, n_embd_head_nope);
+            out = derope(out, il);
             cb(out, "attn_derope", il);
 
             out = ggml_reshape_3d(ctx0, out, o_group_dim, n_groups, n_tokens);
@@ -998,10 +1004,17 @@ llama_model_dflash::graph_dspark_ernie::graph_dspark_ernie(const llm_graph_param
 
     llm_graph_input_attn_k_iswa * inp_attn = build_attn_inp_k_iswa();
 
-    // ratio-0 layers: plain rope at rope_theta, no YaRN (original_seq_len 0)
-    const auto rope = [&](ggml_tensor * t) {
-        t = ggml_rope_ext(ctx0, t, inp_pos, nullptr, n_embd_head_rope, rope_type, 0,
-                freq_base, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
+    // the draft has no kv_lora_rank, so get_rope_params yields n_offs 0 and the nope offset
+    // stays explicit here
+    const auto rope = [&](ggml_tensor * t, int il) {
+        t = build_rope(t, inp_pos, il);
+        return ggml_rope_set_offset(t, n_embd_head_nope);
+    };
+
+    const auto derope = [&](ggml_tensor * t, int il) {
+        const llama_rope_params rp = model.get_rope_params(cparams, il);
+        t = ggml_rope_ext_back(ctx0, t, inp_pos, rp.factors, rp.n_rot, rp.type, rp.n_ctx_orig,
+                rp.freq_base, rp.freq_scale, rp.ext_factor, rp.attn_factor, rp.beta_fast, rp.beta_slow);
         return ggml_rope_set_offset(t, n_embd_head_nope);
     };
 
@@ -1016,7 +1029,7 @@ llama_model_dflash::graph_dspark_ernie::graph_dspark_ernie(const llm_graph_param
             ggml_tensor * kv = build_lora_mm(layer.wkv, inp_g);
             kv = build_norm(kv, layer.attn_kv_norm, nullptr, LLM_NORM_RMS, il);
             kv = ggml_reshape_3d(ctx0, kv, n_embd_head, 1, n_tokens);
-            kv = rope(kv);
+            kv = rope(kv, il);
             cb(kv, "kv_injected", il);
 
             if (inp_attn->self_k_rot_swa[il]) {
@@ -1083,13 +1096,13 @@ llama_model_dflash::graph_dspark_ernie::graph_dspark_ernie(const llm_graph_param
             // official: weightless per-head RMSNorm before rope (vllm fused qnorm_rope kernel, mlx rms_norm(q, None))
             q = ggml_rms_norm(ctx0, q, hparams.f_norm_rms_eps);
             cb(q, "q_norm", il);
-            q = rope(q);
+            q = rope(q, il);
             cb(q, "q", il);
 
             ggml_tensor * kv = build_lora_mm(layer.wkv, cur);
             kv = build_norm(kv, layer.attn_kv_norm, nullptr, LLM_NORM_RMS, il);
             kv = ggml_reshape_3d(ctx0, kv, n_embd_head, 1, n_tokens);
-            kv = rope(kv);
+            kv = rope(kv, il);
             cb(kv, "kv", il);
 
             ggml_tensor * out = build_attn(inp_attn,
@@ -1100,9 +1113,7 @@ llama_model_dflash::graph_dspark_ernie::graph_dspark_ernie(const llm_graph_param
             cb(out, "attn_raw", il);
 
             out = ggml_reshape_3d(ctx0, out, n_embd_head, n_head, n_tokens);
-            out = ggml_rope_ext_back(ctx0, out, inp_pos, nullptr, n_embd_head_rope, rope_type, 0,
-                    freq_base, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
-            out = ggml_rope_set_offset(out, n_embd_head_nope);
+            out = derope(out, il);
             if (layer.attn_vha) {
                 out = build_head_mix(out, layer.attn_vha, il);
             }
@@ -1185,9 +1196,8 @@ llama_model_dflash::graph_mistral_large4::graph_mistral_large4(const llm_graph_p
     llm_graph_input_attn_k_iswa * inp_attn = build_attn_inp_k_iswa();
 
     // no LeRoPE in the draft
-    const auto rope = [&](ggml_tensor * t) {
-        return ggml_rope_ext(ctx0, t, inp_pos, nullptr, n_rot, rope_type, n_ctx_orig, freq_base, freq_scale,
-                ext_factor, attn_factor, beta_fast, beta_slow);
+    const auto rope = [&](ggml_tensor * t, int il) {
+        return build_rope(t, inp_pos, il);
     };
 
     const auto build_kv = [&](ggml_tensor * x, int il) -> std::pair<ggml_tensor *, ggml_tensor *> {
@@ -1206,7 +1216,7 @@ llama_model_dflash::graph_mistral_large4::graph_mistral_large4(const llm_graph_p
                 ggml_row_size(kv_cmpr_pe->type, kv_lora_rank + n_rot),
                 ggml_row_size(kv_cmpr_pe->type, kv_lora_rank + n_rot),
                 ggml_row_size(kv_cmpr_pe->type, kv_lora_rank));
-        k_pe = rope(k_pe);
+        k_pe = rope(k_pe, il);
         cb(k_pe, "k_pe", il);
 
         return { ggml_concat(ctx0, kv_cmpr, k_pe, 0), kv_cmpr };
@@ -1273,7 +1283,7 @@ llama_model_dflash::graph_mistral_large4::graph_mistral_large4(const llm_graph_p
                     ggml_row_size(q->type, n_embd_head_k_mla),
                     ggml_row_size(q->type, n_embd_head_k_mla) * n_head,
                     ggml_row_size(q->type, n_embd_head_nope));
-            q_pe = rope(q_pe);
+            q_pe = rope(q_pe, il);
             cb(q_pe, "q_pe", il);
 
             ggml_tensor * Qcur = ggml_concat(ctx0, q_nope_absorbed, q_pe, 0);
