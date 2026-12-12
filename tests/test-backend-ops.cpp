@@ -8415,15 +8415,20 @@ struct test_rope : public test_case {
         }
     }
 
-    double max_nmse_err() override {
-        // the f32 rotation angle of a position below n_ctx carries a rounding error of up to n_ctx*FLT_EPSILON radians
-        // backends compute the angle with different rounding sequences, so their agreement is bounded by that error
+    double max_nmse_err(ggml_backend_t backend) override {
+        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
+        const char * reg_name = reg ? ggml_backend_reg_name(reg) : "";
+        // CPU computes RoPE phase in double and CUDA/ROCm use pure-FP32 double-float with 2*pi range reduction, eliminating O(n_ctx * FLT_EPSILON) drift.
+        if (strcmp(reg_name, "CPU") == 0 || strcmp(reg_name, "CUDA") == 0 || strcmp(reg_name, "ROCm") == 0) {
+            return test_case::max_nmse_err(backend);
+        }
+        // Other backends still compute the angle in f32, carrying up to n_ctx*FLT_EPSILON radians of error.
         const double eps_theta = n_ctx * FLT_EPSILON;
         if (type == GGML_TYPE_BF16) {
             // with BF16 output that error can also change the rounding: a step of 2^-7 with a chance of about eps_theta/2^-7
-            return std::max(test_case::max_nmse_err(), eps_theta / 128.0);
+            return std::max(test_case::max_nmse_err(backend), eps_theta / 128.0);
         }
-        return std::max(test_case::max_nmse_err(), eps_theta * eps_theta);
+        return std::max(test_case::max_nmse_err(backend), eps_theta * eps_theta);
     }
 
     double max_maa_err() override {
@@ -15667,6 +15672,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
+    // Long-context (1M) RoPE precision across modes, freq_base, and YaRN.
+    for (int mode : {GGML_ROPE_TYPE_NORMAL, GGML_ROPE_TYPE_NEOX, GGML_ROPE_TYPE_MROPE, GGML_ROPE_TYPE_IMROPE}) {
+        test_cases.emplace_back(new test_rope(GGML_TYPE_F32, {128, 16, 4, 1}, 128, mode, 1048576, 1.0f, 0.0f, 1.0f, false, 0, true, false, 0, 0, 10000.0f));
+        test_cases.emplace_back(new test_rope(GGML_TYPE_F32, {128, 16, 4, 1}, 128, mode, 1048576, 0.25f, 1.0f, 1.0f, false, 0, true, false, 0, 262144, 1000000.0f, 32.0f, true));
+    }
+
     // Real-model RoPE: F32/F16 forward, packed Q, 512-token prefill.
     for (ggml_type type : {GGML_TYPE_F32, GGML_TYPE_F16}) {
         test_cases.emplace_back(new test_rope(type, {256,  8, 512, 1},  64, GGML_ROPE_TYPE_IMROPE, 512, 1.0f, 0.0f, 1.0f, false, 0, true)); // qwen3.5 0.8B
@@ -17531,6 +17542,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
                 }
             }
         }
+    }
+
+    // Long-context (1M) RoPE precision across modes, freq_base, and YaRN.
+    for (int mode : {GGML_ROPE_TYPE_NORMAL, GGML_ROPE_TYPE_NEOX, GGML_ROPE_TYPE_MROPE, GGML_ROPE_TYPE_IMROPE}) {
+        test_cases.emplace_back(new test_rope(GGML_TYPE_F32, {128, 16, 4, 1}, 128, mode, 1048576, 1.0f, 0.0f, 1.0f, false, 0, true, false, 0, 0, 10000.0f));
+        test_cases.emplace_back(new test_rope(GGML_TYPE_F32, {128, 16, 4, 1}, 128, mode, 1048576, 0.25f, 1.0f, 1.0f, false, 0, true, false, 0, 262144, 1000000.0f, 32.0f, true));
     }
 
     // Real-model RoPE: F32/F16 forward, packed Q, 512-token prefill.
