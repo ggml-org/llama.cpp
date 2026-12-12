@@ -1658,8 +1658,10 @@ private:
         SRV_TRC("%s", "for more info see https://github.com/ggml-org/llama.cpp/pull/16391\n");
 
         if (params_base.n_ctx_checkpoints > 0) {
-            SRV_TRC("context checkpoints enabled, max = %d, min spacing = %d\n",
-                    params_base.n_ctx_checkpoints, params_base.checkpoint_min_step);
+            common_ckpt_host_set_pinned_limit((size_t) params_base.ctx_checkpoints_pinned_mib * 1024 * 1024);
+
+            SRV_TRC("context checkpoints enabled, max = %d, min spacing = %d, page-locked host memory = %d MiB\n",
+                    params_base.n_ctx_checkpoints, params_base.checkpoint_min_step, params_base.ctx_checkpoints_pinned_mib);
         } else {
             SRV_TRC("%s", "context checkpoints disabled\n");
         }
