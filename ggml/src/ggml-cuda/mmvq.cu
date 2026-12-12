@@ -566,8 +566,10 @@ static constexpr __host__ __device__ int calc_nwarps(ggml_type type, int ncols_d
         // Q2_K / Q5_K / IQ4_XS regress in full quant sweeps.
         if (ncols_dst == 1) {
             switch (type) {
+                // 8 warps step 128 blocks, leaving half (K = 2048) or 3/4 (K = 5120) of the last step idle.
                 case GGML_TYPE_Q4_0:
                 case GGML_TYPE_Q4_1:
+                    return 4;
                 case GGML_TYPE_Q5_0:
                 case GGML_TYPE_Q5_1:
                 case GGML_TYPE_Q8_0:
@@ -575,7 +577,7 @@ static constexpr __host__ __device__ int calc_nwarps(ggml_type type, int ncols_d
                 case GGML_TYPE_Q6_K:
                     return 2;
                 case GGML_TYPE_IQ4_NL:
-                    return 8;
+                    return 4;
                 default:
                     return 1;
             }
