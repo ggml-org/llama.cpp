@@ -147,7 +147,7 @@ constexpr env_var env_vars[] = {
     {"GGML_OPENVINO_NPUW_DUMP_SUBS_ON_FAIL", env_type::STR},
     {"GGML_OPENVINO_NPUW_DUMP_IO", env_type::STR},
     // One of a fixed set of values
-    {"GGML_OPENVINO_NPU_REQUANT_POLICY", env_type::ENUM, "group-128|channel-wise"},
+    {"GGML_OPENVINO_NPU_REQUANT_POLICY", env_type::ENUM, "group-128|channel-wise|int8"},
     {"GGML_OPENVINO_NPU_TOKEN_EMBD_QUANT", env_type::ENUM, "f16|q8_0_c|q4_0_128|q4_0_c"},
     {"GGML_OPENVINO_REQUANT_KQUANT", env_type::ENUM, "q4_sym128|q4_sym128_all|q4_asym64|q4_asym64_all|native"},
     {"GGML_OPENVINO_ROPE_SINCOS", env_type::ENUM, "auto|host|device|device_f32"},
@@ -173,13 +173,16 @@ constexpr env_var env_vars[] = {
     {"GGML_OPENVINO_PRINT_CGRAPH_TENSOR_ADDRESS", env_type::BOOL},
     {"GGML_OPENVINO_DISABLE_CACHE", env_type::BOOL},
     {"GGML_OPENVINO_DISABLE_FUSED_RECURRENCE", env_type::BOOL},
+    {"GGML_OPENVINO_DISABLE_PAGED_GDN", env_type::BOOL},
     {"GGML_OPENVINO_ENABLE_KV_4D", env_type::BOOL},
+    {"GGML_OPENVINO_ENABLE_MXFP4_GATHER_MATMUL", env_type::BOOL},
     {"GGML_OPENVINO_ENABLE_FALLBACK", env_type::BOOL},
     {"GGML_OPENVINO_KV_SCATTER_ELEMENTS", env_type::BOOL},
     {"GGML_OPENVINO_MANUAL_GQA_ATTN", env_type::BOOL},
     {"GGML_OPENVINO_DISABLE_ELTWISE_RANK_ALIGN", env_type::BOOL},
     {"GGML_OPENVINO_MOE_OP", env_type::BOOL},
     {"GGML_OPENVINO_EXACT_ZERO_POINT", env_type::BOOL},
+    {"GGML_OPENVINO_ZP_CORRECTION", env_type::BOOL},
     {"GGML_OPENVINO_MEMORY_OPTIMIZE", env_type::BOOL},
     {"GGML_OPENVINO_RELEASE_WEIGHTS", env_type::BOOL},
     {"GGML_OPENVINO_REDUCE_COMPILE_MEM", env_type::BOOL},
@@ -198,6 +201,7 @@ constexpr env_var env_vars[] = {
     {"GGML_OPENVINO_KV_SLICE", env_type::INT},
     {"GGML_OPENVINO_GPU_KV_ROUND_UP", env_type::BOOL},
     {"GGML_OPENVINO_NPU_HFA_PREFILL", env_type::BOOL},
+    {"GGML_OPENVINO_NPU_MOE_DEVICE_ROUTED", env_type::BOOL},
     {"GGML_OPENVINO_NPU_DECODE_UNFOLD", env_type::BOOL},
     {"GGML_OPENVINO_SELF_CONTAINED_MMAP", env_type::BOOL},
     {"GGML_OPENVINO_KV_ONLY_PREFILL", env_type::BOOL},
@@ -321,6 +325,170 @@ void warn_unknown_env_vars() {
 // Device Configuration Implementations
 // =====================================================
 
+namespace {
+
+constexpr const char * OPENVINO_GPU_PREFIX = "GPU";
+constexpr const char * OPENVINO_NPU_PREFIX = "NPU";
+
+// RAII guard for an OpenCL queue created during init: if any later step aborts, the queue is released unless ownership is explicitly transferred.
+struct ggml_openvino_cl_queue_guard {
+    cl_command_queue queue = nullptr;
+
+    ~ggml_openvino_cl_queue_guard() {
+        if (queue != nullptr) {
+            clReleaseCommandQueue(queue);
+        }
+    }
+
+    cl_command_queue release() {
+        cl_command_queue out = queue;
+        queue = nullptr;
+        return out;
+    }
+};
+
+static cl_context ggml_openvino_get_opencl_context(const std::string & device_name) {
+    try {
+        auto ov_ctx = ov_singleton_core().get_default_context(device_name).as<ov::intel_gpu::ocl::ClContext>();
+        return ov_ctx.get();
+    } catch (const std::exception & e) {
+        // The consumers of the remote context have no host fallback, and OpenVINO already reported the device as present.
+        GGML_ABORT("ggml-openvino: failed to get the OpenCL context for %s: %s", device_name.c_str(), e.what());
+    }
+}
+
+static cl_device_id ggml_openvino_get_opencl_device(cl_context cl_ctx, const std::string & device_name) {
+    cl_device_id cl_device;
+    const cl_int err = clGetContextInfo(cl_ctx, CL_CONTEXT_DEVICES, sizeof(cl_device), &cl_device, nullptr);
+    if (err != CL_SUCCESS) {
+        GGML_ABORT("ggml-openvino: failed to get the OpenCL device for %s: %d", device_name.c_str(), err);
+    }
+    return cl_device;
+}
+
+static cl_platform_id ggml_openvino_get_opencl_platform(cl_device_id cl_device, const std::string & device_name) {
+    cl_platform_id cl_platform;
+    const cl_int err = clGetDeviceInfo(cl_device, CL_DEVICE_PLATFORM, sizeof(cl_platform), &cl_platform, nullptr);
+    if (err != CL_SUCCESS) {
+        GGML_ABORT("ggml-openvino: failed to get the OpenCL platform for %s: %d", device_name.c_str(), err);
+    }
+    return cl_platform;
+}
+
+static void ggml_openvino_set_opencl_ext_functions(ggml_openvino_device_config & cfg, cl_platform_id cl_platform) {
+    cfg.cl_mem_fill_fn =
+        (clEnqueueMemFillINTEL_fn) clGetExtensionFunctionAddressForPlatform(cl_platform, "clEnqueueMemFillINTEL");
+    cfg.cl_mem_cpy_fn =
+        (clEnqueueMemcpyINTEL_fn) clGetExtensionFunctionAddressForPlatform(cl_platform, "clEnqueueMemcpyINTEL");
+}
+
+static size_t ggml_openvino_get_max_alloc_size(cl_device_id cl_device) {
+    cl_ulong device_max_alloc = 0;
+    const cl_int err =
+        clGetDeviceInfo(cl_device, CL_DEVICE_MAX_MEM_ALLOC_SIZE, sizeof(device_max_alloc), &device_max_alloc, nullptr);
+    if (err != CL_SUCCESS) {
+        // not fatal, ggml then allocates one buffer
+        GGML_LOG_WARN("Failed to get OpenCL max allocation size: %d\n", err);
+        return SIZE_MAX;
+    }
+    return static_cast<size_t>(device_max_alloc);
+}
+
+static cl_command_queue ggml_openvino_create_opencl_queue(cl_context cl_ctx,
+                                                          cl_device_id cl_device,
+                                                          const std::string & device_name,
+                                                          const bool profiling_enabled) {
+    const cl_queue_properties profiling_properties[] = {
+        CL_QUEUE_PROPERTIES,
+        CL_QUEUE_PROFILING_ENABLE,
+        0,
+    };
+    const cl_queue_properties * queue_properties = profiling_enabled ? profiling_properties : nullptr;
+
+    cl_int err;
+    ggml_openvino_cl_queue_guard queue_guard;
+    queue_guard.queue = clCreateCommandQueueWithProperties(cl_ctx, cl_device, queue_properties, &err);
+    if (err != CL_SUCCESS) {
+        GGML_ABORT("ggml-openvino: failed to create the OpenCL queue for %s: %d", device_name.c_str(), err);
+    }
+    return queue_guard.release();
+}
+
+static void ggml_openvino_init_gpu_device_context(ggml_openvino_device_config & cfg,
+                                                  const std::string & device_name,
+                                                  const bool profiling_enabled) {
+    auto & gpu = cfg.gpu_contexts[device_name];
+
+    // Use the OpenCL context OpenVINO created for this device, so GPU.N gets its own device.
+    cl_context cl_ctx = ggml_openvino_get_opencl_context(device_name);
+    cl_device_id cl_device = ggml_openvino_get_opencl_device(cl_ctx, device_name);
+    cl_platform_id cl_platform = ggml_openvino_get_opencl_platform(cl_device, device_name);
+
+    ggml_openvino_set_opencl_ext_functions(cfg, cl_platform);
+    gpu.max_alloc_size = ggml_openvino_get_max_alloc_size(cl_device);
+
+    gpu.cl_queue = ggml_openvino_create_opencl_queue(cl_ctx, cl_device, device_name, profiling_enabled);
+
+    // Create OpenVINO remote context with queue sharing.
+    gpu.remote_context = ov::intel_gpu::ocl::ClContext(ov_singleton_core(), gpu.cl_queue);
+}
+
+static void ggml_openvino_init_npu_device_context(const std::string & device_name) {
+    GGML_UNUSED(device_name);
+    // Remote tensor is not used for NPU yet.
+    // remote_context = ov_singleton_core().get_default_context(device_name);
+}
+
+static bool ggml_openvino_is_gpu_device(const std::string & device_name) {
+    return has_prefix(device_name, OPENVINO_GPU_PREFIX);
+}
+
+static bool ggml_openvino_is_npu_device(const std::string & device_name) {
+    return has_prefix(device_name, OPENVINO_NPU_PREFIX);
+}
+
+// Build compile properties for the selected primary device only.
+// Runtime contexts for all selected devices are initialized separately below.
+static void ggml_openvino_build_compile_config_for_device(ggml_openvino_device_config & cfg, const char * cache_dir) {
+    if (ggml_openvino_is_npu_device(cfg.device_name)) {
+        cfg.compile_config = ggml_openvino_npu_build_compile_config(cache_dir);
+        return;
+    }
+
+    if (cache_dir != nullptr && strlen(cache_dir) > 0) {
+        cfg.compile_config.insert(ov::cache_dir(cache_dir));
+        cfg.compile_config.insert(ov::cache_mode(ov::CacheMode::OPTIMIZE_SIZE));
+    }
+
+    // Plugin properties of the selected device, applied last.
+    const bool gpu = ggml_openvino_is_gpu_device(cfg.device_name);
+    ggml_openvino_apply_config_overrides(
+        cfg.compile_config, ggml_openvino_getenv_str(gpu ? "GGML_OPENVINO_GPU_CONFIG" : "GGML_OPENVINO_CPU_CONFIG"),
+        gpu ? "GPU" : "CPU");
+}
+
+static void ggml_openvino_init_runtime_context_for_device(ggml_openvino_device_config & cfg,
+                                                          const std::string & device_name,
+                                                          const bool profiling_enabled) {
+    if (ggml_openvino_is_gpu_device(device_name)) {
+        ggml_openvino_init_gpu_device_context(cfg, device_name, profiling_enabled);
+        return;
+    }
+
+    if (ggml_openvino_is_npu_device(device_name)) {
+        ggml_openvino_init_npu_device_context(device_name);
+    }
+}
+
+static void ggml_openvino_release_opencl_queue(cl_command_queue & queue) {
+    if (queue != nullptr) {
+        clReleaseCommandQueue(queue);
+        queue = nullptr;
+    }
+}
+
+}  // namespace
+
 void ggml_openvino_device_config::init() {
     static std::mutex mutex;
     std::lock_guard<std::mutex> lock(mutex);
@@ -371,99 +539,29 @@ void ggml_openvino_device_config::init() {
         selected_devices.push_back(resolve_openvino_device_name(available_devices, nullptr));
     }
     device_name = selected_devices.front();
-    is_npu = has_prefix(device_name, "NPU");
+    is_npu = ggml_openvino_is_npu_device(device_name);
 
     ggml_openvino_model_cache_init();
 
     const char * cache_dir = ggml_openvino_getenv_str("GGML_OPENVINO_CACHE_DIR");
-    if (has_prefix(device_name, "NPU")) {
-        compile_config = ggml_openvino_npu_build_compile_config(cache_dir);
-    } else {
-        if (cache_dir && strlen(cache_dir) > 0) {
-            compile_config.insert(ov::cache_dir(cache_dir));
-            compile_config.insert(ov::cache_mode(ov::CacheMode::OPTIMIZE_SIZE));
-        }
-        // Plugin properties of the selected device, applied last
-        const bool gpu = has_prefix(device_name, "GPU");
-        ggml_openvino_apply_config_overrides(
-            compile_config, ggml_openvino_getenv_str(gpu ? "GGML_OPENVINO_GPU_CONFIG" : "GGML_OPENVINO_CPU_CONFIG"),
-            gpu ? "GPU" : "CPU");
-    }
+    ggml_openvino_build_compile_config_for_device(*this, cache_dir);
 
     if (ggml_openvino_getenv_int("GGML_OPENVINO_PROFILING") >= 2) {
         compile_config.insert(ov::enable_profiling(true));
     }
 
+    // Read once, then thread through helper calls to keep init control flow explicit.
+    const bool profiling_enabled = ggml_openvino_getenv_int("GGML_OPENVINO_PROFILING") >= 2;
+
     for (const auto & name : selected_devices) {
-        // Initialize remote context with queue sharing for GPU
-        if (has_prefix(name, "GPU")) {
-            auto & gpu = gpu_contexts[name];
-            // Use the OpenCL context OpenVINO created for this device, so GPU.N gets its own device
-            cl_context cl_ctx;
-            try {
-                auto ov_ctx = ov_singleton_core().get_default_context(name).as<ov::intel_gpu::ocl::ClContext>();
-                cl_ctx = ov_ctx.get();
-            } catch (const std::exception & e) {
-                // The consumers of the remote context have no host fallback, and OpenVINO
-                // already reported the device as present.
-                GGML_ABORT("ggml-openvino: failed to get the OpenCL context for %s: %s", name.c_str(), e.what());
-            }
-
-            cl_int err;
-            cl_device_id cl_device;
-            err = clGetContextInfo(cl_ctx, CL_CONTEXT_DEVICES, sizeof(cl_device), &cl_device, nullptr);
-            if (err != CL_SUCCESS) {
-                GGML_ABORT("ggml-openvino: failed to get the OpenCL device for %s: %d", name.c_str(), err);
-            }
-
-            cl_platform_id cl_platform;
-            err = clGetDeviceInfo(cl_device, CL_DEVICE_PLATFORM, sizeof(cl_platform), &cl_platform, nullptr);
-            if (err != CL_SUCCESS) {
-                GGML_ABORT("ggml-openvino: failed to get the OpenCL platform for %s: %d", name.c_str(), err);
-            }
-
-            cl_mem_fill_fn = (clEnqueueMemFillINTEL_fn) clGetExtensionFunctionAddressForPlatform(
-                cl_platform, "clEnqueueMemFillINTEL");
-            cl_mem_cpy_fn =
-                (clEnqueueMemcpyINTEL_fn) clGetExtensionFunctionAddressForPlatform(cl_platform, "clEnqueueMemcpyINTEL");
-
-            cl_ulong device_max_alloc = 0;
-            err = clGetDeviceInfo(cl_device, CL_DEVICE_MAX_MEM_ALLOC_SIZE, sizeof(device_max_alloc), &device_max_alloc,
-                                  nullptr);
-            if (err == CL_SUCCESS) {
-                gpu.max_alloc_size = device_max_alloc;
-            } else {
-                // not fatal, ggml then allocates one buffer
-                GGML_LOG_WARN("Failed to get OpenCL max allocation size: %d\n", err);
-            }
-
-            const cl_queue_properties profiling_properties[] = {
-                CL_QUEUE_PROPERTIES,
-                CL_QUEUE_PROFILING_ENABLE,
-                0,
-            };
-            const cl_queue_properties * queue_properties =
-                ggml_openvino_getenv_int("GGML_OPENVINO_PROFILING") >= 2 ? profiling_properties : nullptr;
-            gpu.cl_queue = clCreateCommandQueueWithProperties(cl_ctx, cl_device, queue_properties, &err);
-            if (err != CL_SUCCESS) {
-                GGML_ABORT("ggml-openvino: failed to create the OpenCL queue for %s: %d", name.c_str(), err);
-            }
-
-            // Create OpenVINO remote context with queue sharing
-            gpu.remote_context = ov::intel_gpu::ocl::ClContext(ov_singleton_core(), gpu.cl_queue);
-        } else if (has_prefix(name, "NPU")) {
-            // remote tensor is not used for NPU yet
-            // remote_context = ov_singleton_core().get_default_context(name);
-        }
+        ggml_openvino_init_runtime_context_for_device(*this, name, profiling_enabled);
     }
 }
 
 ggml_openvino_device_config::~ggml_openvino_device_config() {
     for (auto & [name, gpu] : gpu_contexts) {
-        if (gpu.cl_queue != nullptr) {
-            clReleaseCommandQueue(gpu.cl_queue);
-            gpu.cl_queue = nullptr;
-        }
+        GGML_UNUSED(name);
+        ggml_openvino_release_opencl_queue(gpu.cl_queue);
     }
 }
 
@@ -661,6 +759,10 @@ bool ggml_openvino_npu_l0_host_tensors_enabled() {
 
 bool ggml_openvino_npu_hfa_prefill_enabled() {
     return ggml_openvino_is_npu() && ggml_openvino_getenv_int("GGML_OPENVINO_NPU_HFA_PREFILL") != 0;
+}
+
+bool ggml_openvino_npu_moe_device_routed_enabled() {
+    return ggml_openvino_is_npu() && ggml_openvino_getenv_int("GGML_OPENVINO_NPU_MOE_DEVICE_ROUTED") != 0;
 }
 
 bool ggml_openvino_npu_decode_unfold_enabled() {
@@ -977,6 +1079,12 @@ bool ggml_openvino_kv_4d_enabled() {
     return enabled;
 }
 
+bool ggml_openvino_mxfp4_gather_matmul_enabled() {
+    // GPU only, off by default until an OpenVINO release runs GatherMatmulCompressed with f4e2m1 weights on the GPU (openvino#39555). The CPU plugin has no such kernel, so the CPU keeps the raw blocks.
+    static const bool enabled = ggml_openvino_getenv_int("GGML_OPENVINO_ENABLE_MXFP4_GATHER_MATMUL") > 0;
+    return enabled && ggml_openvino_is_gpu();
+}
+
 bool ggml_openvino_gpu_u2_matmul_broken() {
     // OpenVINO 2026.5 and older: the GPU plugin runs oneDNN's u2 matmul in multi-token graphs so that later kernels fault (CL_OUT_OF_RESOURCES). Fixed in 2027.0.
     static const bool broken = [] {
@@ -1158,6 +1266,27 @@ std::optional<ExtraQuantType> ggml_openvino_get_requant_type(const ggml_tensor *
             return std::nullopt;
         }
         return ExtraQuantType::Q8_0_C;
+    case GGML_TYPE_Q3_K:
+        if (sym128_all) {
+            return ExtraQuantType::Q4_0_128;
+        }
+        if (asym64_all) {
+            return tensor->ne[0] % 64 == 0 ? ExtraQuantType::Q4_1_64 : ExtraQuantType::Q8_0_C;
+        }
+        return std::nullopt;
+    case GGML_TYPE_IQ3_XXS:
+    case GGML_TYPE_IQ3_S:
+    case GGML_TYPE_IQ4_XS:
+    case GGML_TYPE_IQ4_NL:
+        if (sym128_all) {
+            return ExtraQuantType::Q4_0_128;
+        }
+        // Unpacked, these weights are exact but take 8 bits each (i8 + one scale per 32). Q4_1_64 keeps 4 bits:
+        // less memory and faster decoding, at a small accuracy cost. GGML_OPENVINO_REQUANT_KQUANT=native keeps i8.
+        if (!is_opt("native")) {
+            return tensor->ne[0] % 64 == 0 ? ExtraQuantType::Q4_1_64 : ExtraQuantType::Q8_0_C;
+        }
+        return std::nullopt;
     default:
         return std::nullopt;
     }
@@ -1168,6 +1297,20 @@ bool ggml_openvino_use_exact_zero_point(const ggml_tensor * tensor) {
     // on u4 weights with an f16 zero point (CL_OUT_OF_RESOURCES), so the opt-in covers 2D weights only.
     const bool is_moe_expert = tensor->ne[2] > 1 && strstr(tensor->name, "exps") != nullptr;
     return is_moe_expert || (tensor->ne[2] == 1 && ggml_openvino_getenv_int("GGML_OPENVINO_EXACT_ZERO_POINT") > 0);
+}
+
+bool ggml_openvino_use_zp_correction(const ggml_tensor * tensor) {
+    switch (tensor->type) {
+    case GGML_TYPE_Q4_1:
+    case GGML_TYPE_Q4_K:
+    case GGML_TYPE_Q5_1:
+    case GGML_TYPE_Q5_K:
+        break;
+    default:
+        return false;
+    }
+    return ggml_openvino_is_gpu() && tensor->ne[2] == 1 && tensor->ne[3] == 1 &&
+           !ggml_openvino_use_exact_zero_point(tensor) && ggml_openvino_getenv_int("GGML_OPENVINO_ZP_CORRECTION") > 0;
 }
 
 // =====================================================
@@ -1182,9 +1325,7 @@ ggml_openvino_extracted_layout ggml_openvino_get_extracted_layout(const ggml_ten
         return layout;
     }
 
-    // Most quantized weights use the existing 2D extraction path. 3D expert weights for
-    // MUL_MAT_ID (MoE) are also supported, either as MXFP4 (packed, dedicated branch below) or via the
-    // generic sizing math below, which is shape-agnostic (based on total element count). Only reject 4D.
+    // Most quantized weights use the existing 2D extraction path. 3D expert weights for MUL_MAT_ID (MoE) are also supported, either as MXFP4 (dedicated branch below) or via the generic sizing math below, which is shape-agnostic (based on total element count). Only reject 4D.
     if (tensor->ne[3] != 1) {
         return layout;
     }
@@ -1199,9 +1340,19 @@ ggml_openvino_extracted_layout ggml_openvino_get_extracted_layout(const ggml_ten
     if (tensor->type == GGML_TYPE_MXFP4 && (tensor->ne[2] > 1 || tensor->ne[3] > 1)) {
         layout.weights_per_block = 32;
         layout.is_symmetric = true;
-        layout.weights_size = ggml_nbytes(tensor);
+        if (!ggml_openvino_mxfp4_gather_matmul_enabled()) {
+            // The raw 17-byte blocks, decoded in the MUL_MAT_ID graph
+            layout.weights_size = ggml_nbytes(tensor);
+            layout.weights_offset = 0;
+            layout.total_size = layout.weights_size;
+            return layout;
+        }
+        layout.is_u4 = true;
+        layout.weights_size = n_elements / 2;
+        layout.scales_size = (n_elements / layout.weights_per_block) * sizeof(float);
         layout.weights_offset = 0;
-        layout.total_size = layout.weights_size;
+        layout.scales_offset = GGML_PAD(layout.weights_size, alignment);
+        layout.total_size = layout.scales_offset + layout.scales_size;
         return layout;
     }
 
@@ -1313,6 +1464,21 @@ ggml_openvino_extracted_layout ggml_openvino_get_extracted_layout(const ggml_ten
 
     case GGML_TYPE_Q6_K:
         layout.weights_per_block = 16;
+        layout.is_symmetric = true;
+        break;
+
+    case GGML_TYPE_Q3_K:
+        // i4 weights in [-4, 3], one scale per 16
+        layout.is_u4 = true;
+        layout.weights_per_block = 16;
+        layout.is_symmetric = true;
+        break;
+
+    case GGML_TYPE_IQ4_NL:
+    case GGML_TYPE_IQ4_XS:
+    case GGML_TYPE_IQ3_XXS:
+    case GGML_TYPE_IQ3_S:
+        // i8 weights from the lookup tables, one scale per 32
         layout.is_symmetric = true;
         break;
 

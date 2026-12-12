@@ -22,8 +22,7 @@ import RetryIcon from '@lucide/svelte/icons/rotate-cw';
 import ShareIcon from '@lucide/svelte/icons/share';
 import VideoIcon from '@lucide/svelte/icons/video';
 import CancelLoadIcon from '@lucide/svelte/icons/x';
-import { FileTypeCategory, ModelCapability } from '#lib/enums/index.ts';
-import type { ModelCapabilities } from '#lib/types/models.js';
+import { FileTypeCategory } from '#lib/enums/index.ts';
 export {
 	CAPABILITY_ICONS,
 	CAPABILITY_LABELS,
@@ -40,8 +39,6 @@ export const FILE_TYPE_ICONS = {
 	[FileTypeCategory.TEXT]: FileTextIcon,
 	[FileTypeCategory.VIDEO]: VideoIcon
 } as const;
-
-export const DEFAULT_FILE_ICON = FileIcon;
 
 /** The mark for a model, wherever one is listed. */
 export const MODEL_ICON = ModelIcon;
@@ -62,12 +59,6 @@ export type ModalityKey = (typeof MODALITY_FLAG_KEYS)[keyof typeof MODALITY_FLAG
 export const MODALITY_KEYS: ModalityKey[] = MODALITY_ORDER.map(
 	(modality) => MODALITY_FLAG_KEYS[modality]
 );
-
-/** Maps a ModelCapability to the boolean flag it drives on the ModelCapabilities type */
-export const CAPABILITY_FLAG_KEYS: Record<ModelCapability, keyof ModelCapabilities> = {
-	[ModelCapability.REASONING]: 'reasoning',
-	[ModelCapability.TOOL_USE]: 'tools'
-};
 
 /** Icons of the download control a manager row shows while it downloads. */
 export const MODEL_DOWNLOAD_ICONS = {

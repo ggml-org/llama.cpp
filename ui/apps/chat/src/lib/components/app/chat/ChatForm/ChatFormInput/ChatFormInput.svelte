@@ -48,8 +48,8 @@
 		`${settingsStore.config[SETTINGS_KEYS.SHOW_FULL_PATH_IN_MENTIONS]}|${toolsStore.serverHome ?? ''}`
 	);
 
-	// CSS can not transition a height that follows its content, so the editor's content
-	// height is mirrored onto this wrapper as a length the stylesheet transitions
+	// The editor's content height, mirrored onto this wrapper as a length and reported to the
+	// form, which picks its rows by it
 	$effect(() => {
 		const content = editor?.getContentDOM();
 
@@ -193,7 +193,8 @@
 		min-height: 2.25rem;
 		max-height: var(--max-message-height);
 		line-height: 1.5rem;
-		transition: height 400ms cubic-bezier(0.3, 1.12, 0.5, 1);
+		/* No height transition: each of its frames fires the form's ResizeObservers, and each of
+		   those lays out the whole conversation again */
 	}
 
 	.chat-form-input.expanded {
@@ -202,12 +203,6 @@
 
 	.chat-form-input.compact {
 		min-height: 1.5rem;
-	}
-
-	@media (prefers-reduced-motion: reduce) {
-		.chat-form-input {
-			transition: none;
-		}
 	}
 
 	/* Every box down to the editor takes the wrapper's height, so the editor scrolls inside it */

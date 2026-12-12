@@ -57,18 +57,19 @@ export const ATTACHMENT_FILE_ITEMS: AttachmentMenuItem[] = [
 ];
 
 /**
- * What the add button offers: tools only while chats get tools, and MCP servers only while
- * Enable MCP is on too.
+ * What the add button offers: tools only with the agent features on, and MCP servers only
+ * while Enable MCP is on too.
  */
 export function attachmentTooltipText(tools: boolean, mcp = tools): string {
 	if (!tools) return 'Add files or prompts';
 
-	return mcp ? 'Add files, prompts, tools or MCP Servers' : 'Add files, prompts or tools';
+	return mcp ? 'Add files, prompts, tools or MCP servers' : 'Add files, prompts or tools';
 }
 
 /** Text shared by the add menu's two surfaces: the desktop dropdown and the mobile drawer. */
 export const ATTACHMENT_MENU_TEXT = {
 	ADD_FILES: 'Add files',
+	ADD_MCP_SERVERS: 'Add MCP Servers',
 	ADD_TO_CHAT: 'Add to chat',
 	ALL_TOOLS: 'All tools',
 	BACK: 'Back',
@@ -77,11 +78,12 @@ export const ATTACHMENT_MENU_TEXT = {
 	DESCRIPTION: 'Add files, system prompt or pick the tools the model may call',
 	DISABLE_GROUP: (group: string) => `Disable ${group}`,
 	ENABLE_GROUP: (group: string) => `Enable ${group}`,
+	ENABLE_SERVER_FAILED: (server: string, error: unknown) =>
+		`Could not turn on ${server}: ${error instanceof Error ? error.message : String(error)}`,
 	LOADING_TOOLS: 'Loading tools...',
+	MANAGE_MCP_SERVERS: 'Manage MCP Servers',
+	MANAGE_TOOLS: 'Manage tools',
 	MCP_SERVERS: 'MCP Servers',
-	NO_ENABLED_MCP_SERVERS: 'Enable MCP Servers in Settings to use their tools',
-	NO_MCP_SERVERS: 'Add MCP Servers in Settings to use their tools',
-	NO_MCP_TOOLS: 'Your MCP Servers have no tools to offer yet: check them in Settings',
 	NO_TOOLS: 'No tools available',
 	NONE: 'None',
 	SYSTEM_MESSAGE: 'System Message',

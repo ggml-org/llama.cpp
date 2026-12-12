@@ -6,8 +6,10 @@
 	import * as Popover from '@ggml-org/llama-ui/ui/popover';
 	import { cn } from '@ggml-org/llama-ui/utils';
 	import GlassKey from '#lib/components/app/actions/GlassKey.svelte';
+	import { CHAT_FORM_PANEL_GAP_PX } from '#lib/constants/index.ts';
 	import { useContextGauge } from '#lib/hooks/use-context-gauge.svelte.ts';
 	import { chatStore, conversationsStore, deviceStore } from '#lib/stores/index.ts';
+	import { chatFormCardAnchor } from '#lib/utils/index.ts';
 	import { untrack } from 'svelte';
 
 	interface Props {
@@ -20,6 +22,13 @@
 	let { class: className = '', corner = false }: Props = $props();
 
 	const gauge = useContextGauge();
+
+	/** The gap to the dial where it sits under the chat form. */
+	const DIAL_SIDE_OFFSET = 8;
+
+	let triggerRef = $state<HTMLElement | null>(null);
+	// inside the chat form's card the panel opens clear of the card
+	const cardAnchor = $derived(gaugePopup.open ? chatFormCardAnchor(triggerRef) : null);
 
 	$effect(() => {
 		const conv = conversationsStore.activeConversation;
@@ -50,7 +59,13 @@
 </script>
 
 {#snippet dial(size: 'sm' | 'md' | 'key')}
-	<ContextGaugeDial level={gauge.colorLevel} percent={gauge.contextPercent} {size} />
+	<!-- the dial spins its own arc while the model loads: the popover shows its progress -->
+	<ContextGaugeDial
+		level={gauge.colorLevel}
+		loading={gauge.isActiveModelLoading}
+		percent={gauge.contextPercent}
+		{size}
+	/>
 {/snippet}
 
 <!-- a phone's tap opens the drawer the chat form renders; elsewhere a click opens the popover -->
@@ -82,6 +97,7 @@
 {:else}
 	<Popover.Root bind:open={gaugePopup.open}>
 		<Popover.Trigger
+			bind:ref={triggerRef}
 			aria-label="Context usage"
 			class={cn(
 				buttonVariants({ variant: 'ghost' }),
@@ -92,15 +108,20 @@
 			{@render dial('sm')}
 		</Popover.Trigger>
 
+		<!-- under the dial, and above it where the form sits at the screen's bottom, as the model and
+		     permission menus do; the dial ends the chip row, so the panel hangs from its right edge -->
 		<!-- bits-ui sets aria-haspopup="dialog" on the trigger but gives the content no role -->
 		<Popover.Content
+			align="end"
 			aria-label="Context"
-			class="w-64 rounded-xl p-1.5 text-body-sm"
+			class="w-80 rounded-xl p-3 text-body-sm"
+			customAnchor={cardAnchor}
 			role="dialog"
-			side="top"
-			sideOffset={8}
+			side="bottom"
+			sideOffset={cardAnchor ? CHAT_FORM_PANEL_GAP_PX : DIAL_SIDE_OFFSET}
 		>
-			<ContextGaugePanel />
+			<!-- the popover keeps to the basics -->
+			<ContextGaugePanel basic />
 		</Popover.Content>
 	</Popover.Root>
 {/if}
