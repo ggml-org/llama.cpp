@@ -166,6 +166,9 @@ struct llama_model_loader {
     // buffer types of the matmul weights, their scales are placed with them
     std::unordered_map<std::string, ggml_backend_buffer_type_t> matmul_weight_bufts;
 
+    // The buffer type is selected before the model has weight tensor pointers.
+    std::unordered_map<std::string, ggml_prec> tensor_prec_src1;
+
     // track tensors that had to be moved for debugging:
     size_t n_tensors_moved = 0;
     std::string first_tensor_moved_name;
@@ -229,6 +232,8 @@ struct llama_model_loader {
     struct ggml_tensor * get_tensor_meta(const char * name) const;
 
     struct ggml_tensor * require_tensor_meta(const std::string & name) const;
+
+    void load_tensor_precisions();
 
     const struct ggml_tensor * check_tensor_dims(
             const std::string & name,

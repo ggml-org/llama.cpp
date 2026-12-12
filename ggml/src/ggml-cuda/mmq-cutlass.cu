@@ -226,8 +226,7 @@ bool ggml_cuda_mul_mat_cutlass(ggml_backend_cuda_context & ctx, ggml_tensor * up
         !ggml_is_contiguous(x) || (x->type != GGML_TYPE_F32 && x->type != GGML_TYPE_BF16) ||
         dst->type != GGML_TYPE_F32 || x->ne[0] != up->src[0]->ne[0] || dst->ne[0] != up->src[0]->ne[1] ||
         x->ne[1] != dst->ne[1] || x->ne[1] < 1 || x->ne[1] > INT_MAX - 128 ||
-        !ggml_cuda_mmq_prec_src1_supported(prec) ||
-        ggml_cuda_mmq_get_prec_src1(GGML_TYPE_NVFP4, prec, cc) != GGML_PREC_Q4 ||
+        !ggml_cuda_cutlass_prec_src1_supported(up->src[0]->type, prec, cc) ||
         !ggml_cuda_is_aligned(dst, 16) || !ggml_is_contiguous(dst) ||
         !x->buffer || !dst->buffer || ggml_backend_buffer_get_type(x->buffer) != buft ||
         ggml_backend_buffer_get_type(dst->buffer) != buft) {

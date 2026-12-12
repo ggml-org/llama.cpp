@@ -4622,6 +4622,13 @@ static bool ggml_backend_cuda_repacked_supports_op(int device, const ggml_tensor
     }
     const ggml_tensor * w = op->src[0];
     const ggml_tensor * x = op->src[1];
+    const int cc = ggml_cuda_info().devices[device].cc;
+    const ggml_prec prec = ggml_prec_get_src(op, 1);
+    // The loader probes with a zero-sized buffer. Already packed weights can still fall back to MMQ.
+    if (!ggml_cuda_mmq_prec_src1_supported(prec) ||
+        (ggml_backend_buffer_get_size(w->buffer) == 0 && !ggml_cuda_cutlass_prec_src1_supported(w->type, prec, cc))) {
+        return false;
+    }
     if (op->op == GGML_OP_MUL_MAT_ID) {
         const ggml_tensor * ids = op->src[2];
         const ggml_tensor * scale = ggml_get_src_scale(op, 0);
@@ -4633,21 +4640,19 @@ static bool ggml_backend_cuda_repacked_supports_op(int device, const ggml_tensor
             x->ne[3] == 1 && op->ne[0] == w->ne[1] && op->ne[1] == ids->ne[0] && op->ne[2] == ids->ne[1] &&
             op->ne[3] == 1 && ggml_is_contiguous(x) && ggml_is_contiguous(op) &&
             ids->ne[0] <= INT_MAX / std::max<int64_t>(GGML_PAD(w->ne[0], MATRIX_ROW_PADDING), w->ne[1]) / ids->ne[1] &&
-            (!ggml_needs_scale(w->type) || scale) && ggml_cuda_mmq_prec_src1_supported(ggml_prec_get_src(op, 1));
+            (!ggml_needs_scale(w->type) || scale);
     }
     if (op->op != GGML_OP_MUL_MAT || !ggml_cuda_cutlass_get_weight_layout(w, layout) || layout.experts != 1 || !x ||
         (x->type != GGML_TYPE_F32 && x->type != GGML_TYPE_BF16) || op->type != GGML_TYPE_F32 ||
         x->ne[0] != w->ne[0] || x->ne[1] < 1 || op->ne[0] != w->ne[1] || op->ne[1] != x->ne[1] ||
         x->ne[1] > INT_MAX / std::max<int64_t>(GGML_PAD(x->ne[0], MATRIX_ROW_PADDING), w->ne[1]) ||
-        !ggml_is_matrix(x) || !ggml_is_matrix(op) || !ggml_is_contiguous(x) || !ggml_is_contiguous(op) ||
-        !ggml_cuda_mmq_prec_src1_supported(ggml_prec_get_src(op, 1))) {
+        !ggml_is_matrix(x) || !ggml_is_matrix(op) || !ggml_is_contiguous(x) || !ggml_is_contiguous(op)) {
         return false;
     }
     const ggml_tensor * scale = ggml_get_src_scale(op, 0);
     if (!scale || scale->type != GGML_TYPE_F32 || (!ggml_is_scalar(scale) && (!ggml_is_vector(scale) || scale->ne[0] != w->ne[1]))) {
         return false;
     }
-    const int cc = ggml_cuda_info().devices[device].cc;
     return w->ne[1] % 4 == 0 || ggml_cuda_should_use_mmvq(w->type, cc, x->ne[1]);
 }
 #endif

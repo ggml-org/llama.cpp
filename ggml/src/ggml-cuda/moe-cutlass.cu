@@ -279,16 +279,13 @@ static bool supported(ggml_backend_cuda_context & ctx, const ggml_tensor * mm) {
     const ggml_tensor * ids = mm->src[2];
     const ggml_tensor * scale = ggml_get_src_scale(mm, 0);
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
-    const ggml_prec prec = ggml_cuda_mmq_get_prec(ggml_prec_get_src(mm, 1));
-    const bool mx = w->type == GGML_TYPE_MXFP4;
     return ggml_cuda_repack_is_cutlass_blockscaled(w) && w->ne[1] % 4 == 0 &&
         (x->type == GGML_TYPE_F32 || x->type == GGML_TYPE_BF16) && ggml_is_contiguous(x) &&
         mm->type == GGML_TYPE_F32 && ggml_is_contiguous(mm) && ids->nb[0] == sizeof(int32_t) &&
         ids->nb[1] % sizeof(int32_t) == 0 && ids->ne[1] > get_mmvq_mmid_max_batch(w->type, cc) &&
         ggml_nelements(ids) <= INT_MAX / std::max<int64_t>(GGML_PAD(w->ne[0], 128), w->ne[1]) &&
         (!scale || (scale->type == GGML_TYPE_F32 && ggml_is_contiguous(scale))) &&
-        ggml_cuda_mmq_prec_src1_supported(prec) && (!mx || prec == GGML_PREC_UNDEFINED) &&
-        ggml_cuda_mmq_get_prec_src1(w->type, prec, cc) == GGML_PREC_Q4;
+        ggml_cuda_cutlass_prec_src1_supported(w->type, ggml_prec_get_src(mm, 1), cc);
 }
 
 template <bool mx>

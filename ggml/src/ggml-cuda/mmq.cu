@@ -114,7 +114,7 @@ static ggml_prec ggml_cuda_mmq_get_prec_env() {
 }
 
 // GGML_CUDA_MMQ_PREC if set, else the src1 precision requested by the graph
-ggml_prec ggml_cuda_mmq_get_prec(const ggml_prec prec_requested) {
+static ggml_prec ggml_cuda_mmq_get_prec(const ggml_prec prec_requested) {
     static const ggml_prec prec_env = ggml_cuda_mmq_get_prec_env();
     return prec_env != GGML_PREC_UNDEFINED ? prec_env : prec_requested;
 }
@@ -137,6 +137,17 @@ ggml_prec ggml_cuda_mmq_get_prec_src1(const ggml_type type, const ggml_prec prec
     }
     return GGML_PREC_Q4;
 }
+
+#ifdef GGML_CUDA_CUTLASS
+bool ggml_cuda_cutlass_prec_src1_supported(ggml_type type, ggml_prec prec_requested, int cc) {
+    // MXFP4 uses MXFP8 activations only when no explicit precision was requested.
+    if (type == GGML_TYPE_MXFP4 && ggml_cuda_mmq_get_prec(prec_requested) != GGML_PREC_UNDEFINED) {
+        return false;
+    }
+    return ggml_cuda_mmq_prec_src1_supported(prec_requested) &&
+        ggml_cuda_mmq_get_prec_src1(type, prec_requested, cc) == GGML_PREC_Q4;
+}
+#endif
 
 // Tile width in ne11 (dense) / ne12 (MoE) direction with the fewest tiles that fits into shared memory, 0 if there is none.
 static int ggml_cuda_mmq_get_J_best(
