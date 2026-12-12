@@ -289,6 +289,297 @@ static void top_k_radix_cuda(
     }
 }
 
+static __device__ __forceinline__ uint32_t top_k_min_u32(uint32_t a, uint32_t b) {
+    return a < b ? a : b;
+}
+
+static __device__ __forceinline__ uint32_t top_k_max_u32(uint32_t a, uint32_t b) {
+    return a > b ? a : b;
+}
+
+static __device__ __forceinline__ void top_k_cas_u32(uint32_t & a, uint32_t & b) {
+    const uint32_t lo = top_k_min_u32(a, b);
+    const uint32_t hi = top_k_max_u32(a, b);
+    a = lo;
+    b = hi;
+}
+
+static __device__ __forceinline__ uint32_t top_k_warp_cas_u32(uint32_t x, int mask, bool keep_max) {
+    const uint32_t p = ggml_cuda_shfl_xor(x, mask, 32);
+    return keep_max ? top_k_max_u32(x, p) : top_k_min_u32(x, p);
+}
+
+template <int M>
+static __device__ __forceinline__ void top_k_warp_cas_vec(uint32_t v[M], int mask, bool keep_max) {
+#pragma unroll
+    for (int t = 0; t < M; ++t) {
+        v[t] = top_k_warp_cas_u32(v[t], mask, keep_max);
+    }
+}
+
+template <int M>
+static __device__ __forceinline__ void top_k_bmerge_u32(uint32_t r[M], bool desc) {
+#pragma unroll
+    for (int stride = M >> 1; stride > 0; stride >>= 1) {
+#pragma unroll
+        for (int b = 0; b < M; b += stride * 2) {
+#pragma unroll
+            for (int i = 0; i < stride; ++i) {
+                if (!desc) {
+                    top_k_cas_u32(r[b + i], r[b + i + stride]);
+                } else {
+                    top_k_cas_u32(r[b + i + stride], r[b + i]);
+                }
+            }
+        }
+    }
+}
+
+template <int R>
+static __device__ __forceinline__ void top_k_sort_u32(uint32_t r[R]) {
+    if constexpr (R == 2) {
+        top_k_cas_u32(r[0], r[1]);
+    } else if constexpr (R == 4) {
+        top_k_cas_u32(r[0], r[1]); top_k_cas_u32(r[2], r[3]);
+        top_k_cas_u32(r[0], r[2]); top_k_cas_u32(r[1], r[3]);
+        top_k_cas_u32(r[1], r[2]);
+    } else if constexpr (R == 8) {
+        top_k_cas_u32(r[0], r[2]); top_k_cas_u32(r[1], r[3]); top_k_cas_u32(r[4], r[6]); top_k_cas_u32(r[5], r[7]);
+        top_k_cas_u32(r[0], r[4]); top_k_cas_u32(r[1], r[5]); top_k_cas_u32(r[2], r[6]); top_k_cas_u32(r[3], r[7]);
+        top_k_cas_u32(r[0], r[1]); top_k_cas_u32(r[2], r[3]); top_k_cas_u32(r[4], r[5]); top_k_cas_u32(r[6], r[7]);
+        top_k_cas_u32(r[2], r[4]); top_k_cas_u32(r[3], r[5]);
+        top_k_cas_u32(r[1], r[4]); top_k_cas_u32(r[3], r[6]);
+        top_k_cas_u32(r[1], r[2]); top_k_cas_u32(r[3], r[4]); top_k_cas_u32(r[5], r[6]);
+    } else if constexpr (R == 16) {
+        top_k_cas_u32(r[0],  r[1]);  top_k_cas_u32(r[2],  r[3]);  top_k_cas_u32(r[4],  r[5]);  top_k_cas_u32(r[6],  r[7]);
+        top_k_cas_u32(r[8],  r[9]);  top_k_cas_u32(r[10], r[11]); top_k_cas_u32(r[12], r[13]); top_k_cas_u32(r[14], r[15]);
+        top_k_cas_u32(r[0],  r[2]);  top_k_cas_u32(r[1],  r[3]);  top_k_cas_u32(r[4],  r[6]);  top_k_cas_u32(r[5],  r[7]);
+        top_k_cas_u32(r[8],  r[10]); top_k_cas_u32(r[9],  r[11]); top_k_cas_u32(r[12], r[14]); top_k_cas_u32(r[13], r[15]);
+        top_k_cas_u32(r[0],  r[4]);  top_k_cas_u32(r[1],  r[5]);  top_k_cas_u32(r[2],  r[6]);  top_k_cas_u32(r[3],  r[7]);
+        top_k_cas_u32(r[8],  r[12]); top_k_cas_u32(r[9],  r[13]); top_k_cas_u32(r[10], r[14]); top_k_cas_u32(r[11], r[15]);
+        top_k_cas_u32(r[0],  r[8]);  top_k_cas_u32(r[1],  r[9]);  top_k_cas_u32(r[2],  r[10]); top_k_cas_u32(r[3],  r[11]);
+        top_k_cas_u32(r[4],  r[12]); top_k_cas_u32(r[5],  r[13]); top_k_cas_u32(r[6],  r[14]); top_k_cas_u32(r[7],  r[15]);
+        top_k_cas_u32(r[5],  r[10]); top_k_cas_u32(r[6],  r[9]);  top_k_cas_u32(r[3],  r[12]); top_k_cas_u32(r[13], r[14]);
+        top_k_cas_u32(r[7],  r[11]); top_k_cas_u32(r[1],  r[2]);  top_k_cas_u32(r[4],  r[8]);
+        top_k_cas_u32(r[1],  r[4]);  top_k_cas_u32(r[7],  r[13]); top_k_cas_u32(r[2],  r[8]);  top_k_cas_u32(r[11], r[14]);
+        top_k_cas_u32(r[2],  r[4]);  top_k_cas_u32(r[5],  r[6]);  top_k_cas_u32(r[9],  r[10]); top_k_cas_u32(r[11], r[13]);
+        top_k_cas_u32(r[3],  r[8]);  top_k_cas_u32(r[7],  r[12]);
+        top_k_cas_u32(r[6],  r[8]);  top_k_cas_u32(r[10], r[12]); top_k_cas_u32(r[3],  r[5]);  top_k_cas_u32(r[7],  r[9]);
+        top_k_cas_u32(r[3],  r[4]);  top_k_cas_u32(r[5],  r[6]);  top_k_cas_u32(r[7],  r[8]);  top_k_cas_u32(r[9],  r[10]);
+        top_k_cas_u32(r[11], r[12]);
+        top_k_cas_u32(r[6],  r[7]);  top_k_cas_u32(r[8],  r[9]);
+    }
+}
+
+static constexpr __device__ int top_k_log2_pow2(int x) {
+    return x <= 1 ? 0 : 1 + top_k_log2_pow2(x >> 1);
+}
+
+// Recursive register-halving merge of opposing sorted K_CAP-blocks across warp lanes.
+// At stage H, blocks pair across xor (1 << H), keeping only the max half and halving registers M -> M / 2.
+template <int M, int H, int L, int K_BITS>
+static __device__ __forceinline__ uint32_t top_k_warp_halve_rec(int lane, const uint32_t v[M]) {
+    if constexpr (H == 5) {
+        uint32_t w = v[0];
+#pragma unroll
+        for (int i = 0; i < K_BITS; ++i) {
+            const int b = i < L ? (L - 1 - i) : i;
+            w = top_k_warp_cas_u32(w, 1 << b, ((lane >> b) & 1) == 0);
+        }
+        return w;
+    } else if constexpr (M > 1) {
+        constexpr int M2 = M / 2;
+        const bool    odd = ((lane >> H) & 1) != 0;
+        uint32_t      next[M2];
+#pragma unroll
+        for (int t = 0; t < M2; ++t) {
+            const uint32_t send = odd ? v[t] : v[M2 + t];
+            const uint32_t mine = odd ? v[M2 + t] : v[t];
+            next[t] = top_k_max_u32(mine, ggml_cuda_shfl_xor(send, 1 << H, 32));
+        }
+        if constexpr (H < 4) {
+            const bool desc = ((lane >> (H + 1)) & 1) != 0;
+#pragma unroll
+            for (int i = 0; i <= H; ++i) {
+                const int b = i < L ? (L - 1 - i) : i;
+                top_k_warp_cas_vec<M2>(next, 1 << b, (((lane >> b) & 1) != 0) ^ desc);
+            }
+            top_k_bmerge_u32<M2>(next, desc);
+        }
+        return top_k_warp_halve_rec<M2, H + 1, L, K_BITS>(lane, next);
+    } else {
+        uint32_t next[1];
+        next[0] = top_k_max_u32(v[0], ggml_cuda_shfl_xor(v[0], 1 << H, 32));
+        if constexpr (H < 4) {
+            const bool desc = ((lane >> (H + 1)) & 1) != 0;
+#pragma unroll
+            for (int i = 0; i < K_BITS; ++i) {
+                const int b = i < L ? (L - 1 - i) : i;
+                next[0] = top_k_warp_cas_u32(next[0], 1 << b, (((lane >> b) & 1) != 0) ^ desc);
+            }
+        }
+        return top_k_warp_halve_rec<1, H + 1, L, K_BITS>(lane, next);
+    }
+}
+
+template <int R, int K_CAP>
+static __device__ __forceinline__ uint32_t top_k_warp_kth_largest_u32(int lane, const uint32_t orig[R], int k) {
+    constexpr int L      = top_k_log2_pow2(K_CAP / R);
+    constexpr int K_BITS = top_k_log2_pow2(K_CAP);
+    const int     p      = k - 1;
+
+    uint32_t v[R];
+#pragma unroll
+    for (int t = 0; t < R; ++t) {
+        v[t] = orig[t];
+    }
+
+    top_k_sort_u32<R>(v);
+    if constexpr (R > 1) {
+        if ((lane & 1) != 0) {
+#pragma unroll
+            for (int i = 0; i < R / 2; ++i) {
+                const uint32_t tmp = v[i];
+                v[i] = v[R - 1 - i];
+                v[R - 1 - i] = tmp;
+            }
+        }
+    }
+
+#pragma unroll
+    for (int s = 0; s < L; ++s) {
+        const bool desc = (s + 1 < 5) ? (((lane >> (s + 1)) & 1) != 0) : true;
+#pragma unroll
+        for (int b = s; b >= 0; --b) {
+            top_k_warp_cas_vec<R>(v, 1 << b, (((lane >> b) & 1) != 0) ^ desc);
+        }
+        top_k_bmerge_u32<R>(v, desc);
+    }
+
+    if constexpr (L == 5) {
+        return ggml_cuda_shfl(v[0], p, 32);
+    } else {
+        const uint32_t w = top_k_warp_halve_rec<R, L, L, K_BITS>(lane, v);
+        int src_lane = 0;
+#pragma unroll
+        for (int i = 0; i < K_BITS; ++i) {
+            const int b = i < L ? (L - 1 - i) : i;
+            src_lane |= ((p >> (K_BITS - 1 - i)) & 1) << b;
+        }
+        return ggml_cuda_shfl(w, src_lane, 32);
+    }
+}
+
+template <int R, int K_CAP>
+static __global__ void top_k_warp_kernel(
+        const float * __restrict__ src, int * __restrict__ dst, const int ncols, const int64_t nrows, const int k) {
+    if constexpr (ggml_cuda_get_physical_warp_size() != 32) {
+        NO_DEVICE_CODE;
+    } else {
+        const int64_t row = (int64_t) blockIdx.x * blockDim.y + threadIdx.y;
+        if (row >= nrows) {
+            return;
+        }
+
+        const int     lane    = threadIdx.x;
+        const float * row_src = src + (size_t) row * ncols;
+        int *         row_dst = dst + (size_t) row * k;
+
+        uint32_t orig[R];
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const int col = r * 32 + lane;
+            orig[r] = col < ncols ? top_k_float_to_ordered(row_src[col]) : 0u;
+        }
+
+        uint32_t threshold;
+        if (k == 1) {
+            uint32_t mx = orig[0];
+#pragma unroll
+            for (int r = 1; r < R; ++r) {
+                mx = top_k_max_u32(mx, orig[r]);
+            }
+#pragma unroll
+            for (int m = 16; m > 0; m >>= 1) {
+                mx = top_k_max_u32(mx, ggml_cuda_shfl_xor(mx, m, 32));
+            }
+            threshold = mx;
+        } else {
+            threshold = top_k_warp_kth_largest_u32<R, K_CAP>(lane, orig, k);
+        }
+
+        // emit strictly greater elements first, then fill ties in ascending column order
+        int pos = 0;
+        const ggml_cuda_thread_mask_t lt_mask = ((ggml_cuda_thread_mask_t) 1 << lane) - 1;
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const int col = r * 32 + lane;
+            const bool gt = col < ncols && orig[r] > threshold;
+            const ggml_cuda_thread_mask_t mask = ggml_cuda_ballot(gt);
+            if (gt) {
+                row_dst[pos + ggml_cuda_popc(mask & lt_mask)] = col;
+            }
+            pos += ggml_cuda_popc(mask);
+        }
+        if (pos < k) {
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+                const int col = r * 32 + lane;
+                const bool eq = col < ncols && orig[r] == threshold;
+                const ggml_cuda_thread_mask_t mask = ggml_cuda_ballot(eq);
+                const int idx = pos + ggml_cuda_popc(mask & lt_mask);
+                if (eq && idx < k) {
+                    row_dst[idx] = col;
+                }
+                pos += ggml_cuda_popc(mask);
+                if (pos >= k) {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+static void top_k_warp_cuda(
+        const float * src, int * dst, const int ncols, const int64_t nrows, const int k, cudaStream_t stream) {
+    constexpr int     rows_per_block = 4;
+    constexpr int64_t max_chunk_rows = (int64_t) INT32_MAX * rows_per_block;
+
+    for (int64_t row_off = 0; row_off < nrows; row_off += max_chunk_rows) {
+        const int64_t chunk_rows = std::min(max_chunk_rows, nrows - row_off);
+        const dim3    block_dims(32, rows_per_block, 1);
+        const dim3    grid_dims((unsigned int) ((chunk_rows + rows_per_block - 1) / rows_per_block), 1, 1);
+        const float * src_chunk = src + (size_t) row_off * ncols;
+        int *         dst_chunk = dst + (size_t) row_off * k;
+
+        if (ncols <= 32) {
+            top_k_warp_kernel<1, 32><<<grid_dims, block_dims, 0, stream>>>(src_chunk, dst_chunk, ncols, chunk_rows, k);
+        } else if (ncols <= 64) {
+            top_k_warp_kernel<2, 32><<<grid_dims, block_dims, 0, stream>>>(src_chunk, dst_chunk, ncols, chunk_rows, k);
+        } else if (ncols <= 128) {
+            if (k <= 16) {
+                top_k_warp_kernel<4, 16><<<grid_dims, block_dims, 0, stream>>>(src_chunk, dst_chunk, ncols, chunk_rows, k);
+            } else {
+                top_k_warp_kernel<4, 32><<<grid_dims, block_dims, 0, stream>>>(src_chunk, dst_chunk, ncols, chunk_rows, k);
+            }
+        } else if (ncols <= 256) {
+            if (k <= 8) {
+                top_k_warp_kernel<8, 8><<<grid_dims, block_dims, 0, stream>>>(src_chunk, dst_chunk, ncols, chunk_rows, k);
+            } else if (k <= 16) {
+                top_k_warp_kernel<8, 16><<<grid_dims, block_dims, 0, stream>>>(src_chunk, dst_chunk, ncols, chunk_rows, k);
+            } else {
+                top_k_warp_kernel<8, 32><<<grid_dims, block_dims, 0, stream>>>(src_chunk, dst_chunk, ncols, chunk_rows, k);
+            }
+        } else {
+            if (k <= 16) {
+                top_k_warp_kernel<16, 16><<<grid_dims, block_dims, 0, stream>>>(src_chunk, dst_chunk, ncols, chunk_rows, k);
+            } else {
+                top_k_warp_kernel<16, 32><<<grid_dims, block_dims, 0, stream>>>(src_chunk, dst_chunk, ncols, chunk_rows, k);
+            }
+        }
+    }
+}
+
 static void top_k_argsort_cuda(
         ggml_cuda_pool & pool,
         const float * src, int * dst, int ncols, int64_t nrows, int k, bool use_cub, cudaStream_t stream) {
@@ -334,6 +625,12 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     ggml_cuda_pool & pool  = ctx.pool();
 
     const int device = ggml_cuda_get_device();
+
+    if (ggml_cuda_info().devices[device].warp_size == 32 &&
+        nrows > 0 && ncols > 0 && ncols <= 512 && k > 0 && k <= 32 && k <= ncols) {
+        top_k_warp_cuda(src0_d, dst_d, (int) ncols, nrows, (int) k, stream);
+        return;
+    }
 
 #ifdef CUB_TOP_K_AVAILABLE
     // a single row always uses DeviceTopK if available
