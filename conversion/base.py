@@ -1545,14 +1545,11 @@ class ModelBase:
         def repack(t: Tensor) -> Tensor:
             qs = torch.bitwise_and(t, 0xFF).to(torch.uint8)
             e_exp = torch.bitwise_and(torch.bitwise_right_shift(t, 8), 0xFF).to(torch.uint8)
-            e_blocks = e_exp.reshape(*e_exp.shape[:-1], -1, 32)
+            e_blocks = e_exp.reshape(*e_exp.shape[:-1], n, block_size)
             if not torch.equal(e_blocks, e_blocks[..., :1].expand_as(e_blocks)):
                 raise ValueError(f"Cannot preserve MXFP8 for {name!r}: architecture broke 32-element MXFP8 scale grouping")
-            e = e_blocks[..., 0]
-            return torch.cat(
-                (qs.reshape(*qs.shape[:-1], n, block_size), e.reshape(*e.shape[:-1], n, block_size // 32)),
-                dim=-1,
-            ).reshape(*out_shape)
+            qs_blocks = qs.reshape(*qs.shape[:-1], n, block_size)
+            return torch.cat((e_blocks[..., :1], qs_blocks), dim=-1).reshape(*out_shape)
 
         if isinstance(packed, LazyTorchTensor):
             lazy = LazyTorchTensor(
@@ -1574,7 +1571,7 @@ class ModelBase:
         # Pair each E4M3 element with its E8M0 scale in int16 so logical shapes pass through modify_tensors intact.
         def pack_with_scale(weight: Tensor, scale: Tensor) -> Tensor:
             qs = weight.view(torch.uint8).to(torch.int16)
-            e = scale.view(torch.uint8).repeat_interleave(32, dim=-1).to(torch.int16)
+            e = scale.view(torch.uint8).repeat_interleave(block_size, dim=-1).to(torch.int16)
             return torch.bitwise_or(qs, torch.bitwise_left_shift(e, 8))
 
         candidates: dict[str, str] = {}
@@ -1593,13 +1590,10 @@ class ModelBase:
             if not (
                 weight.dtype == torch.float8_e4m3fn
                 and weight.ndim >= 2
-                and weight.shape[-1] % 32 == 0
+                and weight.shape[-1] % block_size == 0
                 and scale.dtype in e8m0_dtypes
-                and scale.shape == (*weight.shape[:-1], weight.shape[-1] // 32)
+                and scale.shape == (*weight.shape[:-1], weight.shape[-1] // block_size)
             ):
-                continue
-            if weight.shape[-1] % block_size != 0:
-                logger.warning(f"Skipping MXFP8 repack for {name!r}: row width {weight.shape[-1]} is not a multiple of {block_size}")
                 continue
             new_names = self._map_fp8_weight_names(expert_pattern.sub(r"\1.", name))
             bid = next((int(p) for p in new_names[0].split(".") if p.isdecimal()), None) if new_names else None

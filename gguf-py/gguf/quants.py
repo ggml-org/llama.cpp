@@ -838,15 +838,12 @@ class F8_E4M3(__Quant, qtype=GGMLQuantizationType.F8_E4M3):
 class MXFP8_E4M3(__Quant, qtype=GGMLQuantizationType.MXFP8_E4M3):
     @classmethod
     def dequantize_blocks(cls, blocks: np.ndarray) -> np.ndarray:
-        n_blocks = blocks.shape[0]
-        n_sub = cls.block_size // 32
-
-        qs, e = np.hsplit(blocks, [cls.block_size])
-        values = F8_E4M3.dequantize_blocks(qs).reshape(n_blocks, n_sub, 32)
+        e, qs = np.hsplit(blocks, [1])
+        values = F8_E4M3.dequantize_blocks(qs)
 
         with np.errstate(over="ignore", invalid="ignore"):
             scale = np.ldexp(np.float32(1.0), e.astype(np.int32) - 127)
-            return (scale[..., None] * values).reshape(-1, cls.block_size).astype(np.float32, copy=False)
+            return (scale * values).astype(np.float32, copy=False)
 
 
 class IQ2_XXS(__Quant, qtype=GGMLQuantizationType.IQ2_XXS):
