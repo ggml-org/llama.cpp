@@ -4313,6 +4313,20 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_BACKEND_SAMPLING"));
     add_opt(common_arg(
+        {"--spec-draft-feature-source"}, "{auto,mean,attn_mix}",
+        string_format("which target layer inputs a DFlash draft is fed on targets with hyper-connections: the mean of "
+                      "the residual streams or the mixed stream the attention reads. auto reads the draft's "
+                      "dflash.target.feature_source metadata and otherwise measures it at start-up (default: %s)",
+                      params.speculative.draft.feature_source.c_str()),
+        [](common_params & params, const std::string & value) {
+            if (value == "auto" || value == "mean" || value == "attn_mix") {
+                params.speculative.draft.feature_source = value;
+            } else {
+                throw std::invalid_argument("invalid --spec-draft-feature-source: " + value);
+            }
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_FEATURE_SOURCE"));
+    add_opt(common_arg(
         {"--spec-draft-sampling"}, "{greedy,probabilistic}",
         string_format("how the draft is sampled: greedy takes its argmax, probabilistic samples it and has "
                       "the target verify by rejection sampling (default: %s)",

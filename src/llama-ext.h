@@ -176,3 +176,13 @@ LLAMA_API uint32_t llama_model_n_tokens_delay(const struct llama_model * model);
 
 // each sequence is paired with an unconditional one at n_seq_max / 2 + seq_id, in a unified KV cache
 LLAMA_API bool llama_model_classifier_free_guidance(const struct llama_model * model);
+
+// Which collapse of a hyper-connection target's residual streams is exposed to drafters as the layer input: the mean of the streams or the single mixed stream the layer's attention reads.
+// The drafter was trained on one of them, so the choice belongs to the draft, not to the target.
+enum llama_layer_input_source {
+    LLAMA_LAYER_INPUT_SOURCE_DEFAULT = 0,
+    LLAMA_LAYER_INPUT_SOURCE_ATTN_MIX = 1,
+};
+
+// Set the layer-input source used when the target's layer inputs are captured for a drafter.
+LLAMA_API void llama_set_layer_input_source(struct llama_context * ctx, enum llama_layer_input_source source);

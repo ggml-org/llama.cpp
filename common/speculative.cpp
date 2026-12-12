@@ -4,6 +4,7 @@
 #include "ggml.h"
 #include "ggml-cpp.h"
 #include "llama.h"
+#include "../src/llama-ext.h"
 #include "log.h"
 #include "ngram-cache.h"
 #include "ngram-map.h"
@@ -14,6 +15,7 @@
 #include <cassert>
 #include <cmath>
 #include <cstring>
+#include <cstdlib>
 #include <fstream>
 #include <iomanip>
 #include <map>
@@ -980,6 +982,61 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
     }
 };
 
+// Built-in calibration text for the feature-source self-test, about 1100 tokens with the Qwen tokenizer.
+static const char * DFLASH_SELFTEST_TEXT = R"DFST(Inference engines for large language models spend most of their time in two places. Prefill processes the prompt and fills the key-value cache; decode produces one token at a time and is limited by memory bandwidth rather than arithmetic. Speculative decoding attacks the decode bottleneck: a small draft model proposes several tokens in parallel, and the target model verifies them in a single batched pass. If the draft agrees with the target, several tokens are accepted for the price of one target step. If it does not, the first mismatch is kept and the rest of the block is discarded, so the output stays exactly what the target would have produced.
+
+A draft model needs a compact view of the target's context. One popular design taps the hidden states of a few target layers, projects them into the draft's width, and injects the result into the draft's own key-value cache. The draft never re-reads the text; it reads the target's intermediate representations. This is fast, but it ties the draft to the exact layer whose features it was trained on. Two research teams can pick different features from the same target model, and a draft fed the wrong feature will still run, quietly accepting far fewer tokens.
+
+Consider a small service that keeps a ledger of measurements. Each record carries a name, a timestamp and a value. The service should reject duplicate timestamps, round values to three decimal places and return the median of the last ten records. A first version might look like this:
+
+    import math
+    from collections import deque
+    from statistics import median
+
+    class Ledger:
+        def __init__(self, capacity=10):
+            self.capacity = capacity
+            self.rows = deque(maxlen=capacity)
+            self.seen = set()
+
+        def add(self, name, ts, value):
+            if ts in self.seen:
+                raise ValueError('duplicate timestamp: %r' % (ts,))
+            self.seen.add(ts)
+            row = (name, ts, round(float(value), 3))
+            self.rows.append(row)
+            return row
+
+        def summary(self):
+            if not self.rows:
+                return {'count': 0, 'median': None}
+            values = [r[2] for r in self.rows]
+            return {'count': len(values), 'median': median(values), 'mean': round(sum(values) / len(values), 3)}
+
+The code is short, but it already contains a subtle bug: the set of seen timestamps grows without bound even though the deque forgets old rows. A long-running service would slowly leak memory. The fix is to drop the oldest timestamp when the deque evicts a row, or to bound the set in the same way as the deque.
+
+"Did you run the tests on the fix?" asked Mara.
+"Yes, all fourteen pass, and the leak test stays flat at ten thousand inserts," said Tomas.
+"Then write down why the bound matters. The next person will not read the diff."
+
+Measurements were taken every morning for a week: Monday 12.5, Tuesday 12.9, Wednesday 12.4, Thursday 13.1, Friday 13.0, Saturday 12.7 and Sunday 12.8. The median of the week is 12.8 and the mean is 12.77, which rounds to 12.8 as well. A single outlier on Thursday would have moved the mean twice as much as the median, which is exactly why robust summaries prefer the median.
+
+When a request arrives, the router decides which model answers it. Long prompts go to the model with the larger context window, short prompts to the faster one, and requests that carry tool definitions stay on the lane whose template knows how to render them. The router logs its decision together with the measured latency, so that the policy can be tuned against numbers rather than impressions.
+
+Everything above is ordinary text: prose, a dialogue, code, numbers. A drafter that has learned the distribution of such text from the target's own representations will accept a large fraction of its blocks here, and a drafter fed the wrong representations will not. That contrast is the signal.
+)DFST";
+
+// A small integer GGUF value; 0 when missing, truncated or outside [0, 4096].
+static int32_t meta_int(const llama_model * model, const char * key, char * buf, size_t buf_size) {
+    const int32_t n = llama_model_meta_val_str(model, key, buf, buf_size);
+    if (n <= 0 || n >= (int32_t) buf_size) {
+        return 0;
+    }
+    char * end = nullptr;
+    const long v = std::strtol(buf, &end, 10);
+    return (end && *end == '\0' && v >= 0 && v <= 4096) ? (int32_t) v : 0;
+}
+
 // DFlash: block-diffusion drafting with a draft-side KV cache injection
 struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     common_params_speculative_draft params;
@@ -1152,6 +1209,8 @@ protected:
 
         llama_set_embeddings_nextn(ctx_dft, true, opt.nextn_masked);
         llama_set_causal_attn(ctx_dft, causal_attn); // DFlash needs non-causal attention unless the model says otherwise
+
+        selftest_feature_source();
     }
 
     // LiliCorr and the Inkling2 DSpark keep context features from h_nextn; the other heads only need the KV cache
@@ -1171,6 +1230,211 @@ public:
             llama_sampler_free(backend_chains[seq_id]);
         }
         backend_chains.clear();
+    }
+
+    // Layer-input source for the draft: flag, then card metadata, then self-test (qwen4exp targets only).
+    int32_t fs_source = 0;                // llama_layer_input_source in effect for drafting
+    double  fs_score[2] = { 0.0, 0.0 };   // self-test: accepted draft tokens per block, [mean, attn_mix]
+    double  fs_pos0[2] = { 0.0, 0.0 };    // self-test: share of blocks whose first proposal was accepted
+    int32_t fs_blocks = 0;
+    std::string fs_note;                  // how the source was chosen (logged once)
+
+    // greedy proposals of the block decoded last, rows [beg, beg + n_block_tokens); the base takes the logit argmax
+    virtual std::vector<llama_token> block_proposals_greedy(int32_t beg, int32_t n_block_tokens) {
+        auto * ctx_dft = params.ctx_dft;
+        std::vector<llama_token> out;
+        const int32_t n_vocab = (int32_t) llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx_dft)));
+        for (int32_t i = 1; i < n_block_tokens; ++i) {
+            const float * logits = llama_get_logits_ith(ctx_dft, beg + i);
+            if (!logits) {
+                break;
+            }
+            out.push_back((llama_token) std::distance(logits, std::max_element(logits, logits + n_vocab)));
+        }
+        return out;
+    }
+
+    void fs_apply(int32_t src, const char * why) {
+        if (src != fs_source) {
+            llama_set_layer_input_source(params.ctx_tgt, (llama_layer_input_source) src);
+        }
+        fs_source = src;
+        fs_note = why;
+    }
+
+    // Teacher-forced self-test: one draft block per C-token chunk, count the accepted prefix.
+    // Decode and injection alternate: the injected rows come from the target's latest batch.
+    bool fs_measure(int32_t src, const std::vector<llama_token> & toks, double & accepted, int32_t & n_blocks, double & pos0) {
+        auto * ctx_tgt = params.ctx_tgt;
+        auto * ctx_dft = params.ctx_dft;
+
+        llama_set_layer_input_source(ctx_tgt, (llama_layer_input_source) src);
+
+        common_batch batch_tgt(ctx_tgt);
+
+        const int32_t N = (int32_t) toks.size();
+        const int32_t n_draft = params.n_max;
+        const int32_t C = std::min<int32_t>(32, (int32_t) llama_n_batch(ctx_tgt));
+
+        accepted = 0.0;
+        n_blocks = 0;
+        pos0 = 0.0;
+        for (int32_t t = C; t + n_draft + 1 < N; t += C) {
+            batch_tgt.clear();
+            for (int32_t i = 0; i < C; ++i) {
+                batch_tgt.add(toks[t - C + i], t - C + i, 0, i == C - 1);   // one output row: llama_decode wants one
+            }
+            if (llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch_tgt.get()) != 0) {
+                LOG_WRN("%s: feature-source self-test: target decode failed at pos %d\n", __func__, t);
+                return false;
+            }
+            if (!process(batch_tgt)) {
+                LOG_WRN("%s: feature-source self-test: injection failed at pos %d\n", __func__, t);
+                return false;
+            }
+
+            batch.clear();
+            for (int32_t i = 0; i < n_draft + 1; ++i) {
+                batch.add(i == 0 ? toks[t] : mask_token_id, t + i, 0, true); // logits on: the DFlash base reads them
+            }
+            if (llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
+                LOG_WRN("%s: feature-source self-test: draft decode failed at pos %d\n", __func__, t);
+                return false;
+            }
+
+            const auto props = block_proposals_greedy(0, n_draft + 1);
+            int32_t k = 0;
+            while (k < (int32_t) props.size() && t + 1 + k < N && props[k] == toks[t + 1 + k]) {
+                ++k;
+            }
+            accepted += k;
+            pos0 += k >= 1 ? 1.0 : 0.0;
+            ++n_blocks;
+
+            // the drafted block occupied positions t.. on the draft; the next injection starts at t
+            llama_memory_seq_rm(llama_get_memory(ctx_dft), 0, t, -1);
+        }
+
+        return true;
+    }
+
+    void selftest_feature_source() {
+        fs_apply(LLAMA_LAYER_INPUT_SOURCE_DEFAULT, "default");
+
+        // only the plain DFlash and DFlash2 blocks know how to turn their last decode into greedy proposals
+        if (type != COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH && type != COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2) {
+            return;
+        }
+
+        auto * ctx_tgt = params.ctx_tgt;
+        auto * ctx_dft = params.ctx_dft;
+        const llama_model * model_tgt = llama_get_model(ctx_tgt);
+        const llama_model * model_dft = llama_get_model(ctx_dft);
+
+        // only qwen4exp builds the mixed stream; a target with a single residual stream has nothing to choose
+        {
+            char arch[64] = {};
+            char hc[32] = {};
+            if (llama_model_meta_val_str(model_tgt, "general.architecture", arch, sizeof(arch)) < 0 ||
+                std::strcmp(arch, "qwen4exp") != 0) {
+                return;
+            }
+            const std::string key = std::string(arch) + ".hyper_connection.count";
+            if (meta_int(model_tgt, key.c_str(), hc, sizeof(hc)) <= 1) {
+                return;
+            }
+        }
+
+        if (params.feature_source == "mean") {
+            fs_apply(LLAMA_LAYER_INPUT_SOURCE_DEFAULT, "flag --spec-draft-feature-source mean");
+            LOG_INF("%s: DFlash feature source for this draft: mean (flag --spec-draft-feature-source mean)\n", __func__);
+            return;
+        }
+        if (params.feature_source == "attn_mix") {
+            fs_apply(LLAMA_LAYER_INPUT_SOURCE_ATTN_MIX, "flag --spec-draft-feature-source attn_mix");
+            LOG_INF("%s: DFlash feature source for this draft: attn_mix (flag --spec-draft-feature-source attn_mix)\n", __func__);
+            return;
+        }
+
+        char card[32] = {};
+        const int32_t n_card = llama_model_meta_val_str(model_dft, "dflash.target.feature_source", card, sizeof(card));
+        if (n_card > 0 && n_card < (int32_t) sizeof(card)) {
+            if (std::strcmp(card, "mean") == 0) {
+                fs_apply(LLAMA_LAYER_INPUT_SOURCE_DEFAULT, "declared by the card: dflash.target.feature_source mean");
+                LOG_INF("%s: DFlash feature source for this draft: mean (declared by the card: dflash.target.feature_source mean)\n", __func__);
+                return;
+            }
+            if (std::strcmp(card, "attn_mix") == 0) {
+                fs_apply(LLAMA_LAYER_INPUT_SOURCE_ATTN_MIX, "declared by the card: dflash.target.feature_source attn_mix");
+                LOG_INF("%s: DFlash feature source for this draft: attn_mix (declared by the card: dflash.target.feature_source attn_mix)\n", __func__);
+                return;
+            }
+        }
+
+        // the self-test uses sequence 0 of both contexts: it must be idle, with room for the calibration text
+        auto * mem_tgt = llama_get_memory(ctx_tgt);
+        auto * mem_dft = llama_get_memory(ctx_dft);
+        for (llama_seq_id s = 0; s < (llama_seq_id) n_seq; ++s) {
+            if (llama_memory_seq_pos_max(mem_tgt, s) >= 0 || llama_memory_seq_pos_max(mem_dft, s) >= 0) {
+                LOG_INF("%s: DFlash feature source: default (mean) -- context busy, self-test skipped\n", __func__);
+                return;
+            }
+        }
+
+        // the text must fit both contexts, with room for a block after the last chunk
+        const int32_t room = std::min<int32_t>((int32_t) llama_n_ctx_seq(ctx_tgt), (int32_t) llama_n_ctx_seq(ctx_dft)) - 64;
+        const int32_t n_want = std::max<int32_t>(0, std::min<int32_t>(std::min<int32_t>(1024, (int32_t) llama_n_batch(ctx_tgt)), room));
+        std::vector<llama_token> toks(n_want);
+        const int32_t n_text = (int32_t) std::strlen(DFLASH_SELFTEST_TEXT);   // llama_tokenize takes an explicit length
+        int32_t N = llama_tokenize(llama_model_get_vocab(model_tgt), DFLASH_SELFTEST_TEXT, n_text, toks.data(), n_want, false, false);
+        if (N < 0) {
+            toks.resize(std::min<int32_t>(-N, n_want));
+            N = llama_tokenize(llama_model_get_vocab(model_tgt), DFLASH_SELFTEST_TEXT, n_text, toks.data(), (int32_t) toks.size(), false, false);
+        }
+        if (N < 0) {
+            LOG_WRN("%s: DFlash feature source: default (mean) -- the calibration text needs %d tokens, room for %d; self-test skipped\n",
+                    __func__, -N, (int32_t) toks.size());
+            return;
+        }
+        if (N < 128) {
+            LOG_WRN("%s: DFlash feature source: default (mean) -- calibration text tokenized to %d tokens\n", __func__, N);
+            return;
+        }
+        toks.resize(N);
+
+        double acc[2] = { 0.0, 0.0 };
+        double p0[2] = { 0.0, 0.0 };
+        int32_t nb[2] = { 0, 0 };
+        bool ok = true;
+        for (int32_t src = 0; src < 2 && ok; ++src) {
+            ok = fs_measure(src, toks, acc[src], nb[src], p0[src]);
+            llama_memory_seq_rm(mem_tgt, 0, -1, -1);
+            llama_memory_seq_rm(mem_dft, 0, -1, -1);
+        }
+        if (!ok || nb[0] < 4) {
+            fs_apply(LLAMA_LAYER_INPUT_SOURCE_DEFAULT, "self-test failed: default (mean)");
+            return;
+        }
+
+        fs_score[0] = acc[0] / nb[0];
+        fs_score[1] = acc[1] / nb[1];
+        fs_pos0[0] = p0[0] / nb[0];
+        fs_pos0[1] = p0[1] / nb[1];
+        fs_blocks  = nb[0];
+
+        // the better source wins unless the gap is inside the noise of a few dozen blocks
+        const double lo = std::min(fs_score[0], fs_score[1]);
+        const double hi = std::max(fs_score[0], fs_score[1]);
+        if (hi - lo >= 0.15 && hi - lo >= 0.10 * hi) {
+            fs_apply(fs_score[1] > fs_score[0] ? LLAMA_LAYER_INPUT_SOURCE_ATTN_MIX : LLAMA_LAYER_INPUT_SOURCE_DEFAULT, "self-test");
+        } else {
+            fs_apply(LLAMA_LAYER_INPUT_SOURCE_DEFAULT, "self-test inconclusive: default (mean)");
+        }
+
+        LOG_INF("%s: DFlash feature source for this draft: %s (%s); teacher-forced accepted tokens per block: "
+                "mean %.3f, attn_mix %.3f, %d blocks; position-0 acceptance: mean %.3f, attn_mix %.3f\n",
+                __func__, fs_source == LLAMA_LAYER_INPUT_SOURCE_ATTN_MIX ? "attn_mix" : "mean", fs_note.c_str(),
+                fs_score[0], fs_score[1], fs_blocks, fs_pos0[0], fs_pos0[1]);
     }
 
     void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
@@ -1688,6 +1952,25 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
         }
 
         common_speculative_impl_draft_dflash::begin(seq_id, prompt);
+    }
+
+    // the selector lattice is in h_nextn: row = top_k candidates, then top_k transition scores per predecessor
+    std::vector<llama_token> block_proposals_greedy(int32_t beg, int32_t n_block_tokens) override {
+        auto * ctx_dft = params.ctx_dft;
+        std::vector<llama_token> out;
+        const float * lattice = llama_get_embeddings_nextn(ctx_dft);
+        if (!lattice) {
+            return out;
+        }
+        const int32_t top_k = selector_top_k;
+        int32_t predecessor = 0;
+        for (int32_t i = 1; i < n_block_tokens; ++i) {
+            const float * row = lattice + (size_t) (beg + i) * n_embd_dec;
+            const float * scores = row + top_k + (size_t) predecessor * top_k;
+            predecessor = (int32_t) std::distance(scores, std::max_element(scores, scores + top_k));
+            out.push_back((llama_token) row[predecessor]);
+        }
+        return out;
     }
 
     void draft(common_speculative_draft_params_vec & dparams) override {

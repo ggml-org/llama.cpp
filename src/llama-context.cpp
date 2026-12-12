@@ -216,6 +216,9 @@ llama_context::llama_context(
     cparams.offload_kqv             = params.offload_kqv;
     cparams.no_perf                 = params.no_perf;
 
+    // Layer-input source for drafters; the speculative layer sets it per draft.
+    cparams.layer_inp_source = LLAMA_LAYER_INPUT_SOURCE_DEFAULT;
+
     // +1: id n_layer() taps the output of the last layer ("input" of the head)
     cparams.embeddings_layer_inp.resize(hparams.n_layer() + 1, false);
     cparams.embeddings_layer_inp_dev = false;
@@ -4820,6 +4823,24 @@ bool llama_supports_embd_row(const llama_context * ctx) {
 
 void llama_set_embeddings_layer_inp(llama_context * ctx, uint32_t lid, bool value) {
     ctx->set_embeddings_layer_inp(lid, value);
+}
+
+void llama_context::set_layer_input_source(int32_t source) {
+    LLAMA_LOG_DEBUG("%s: source = %d\n", __func__, source);
+
+    cparams.layer_inp_source = source;
+
+    // the graph reads the flag when it builds the captured layer inputs
+    sched_need_reserve = true;
+}
+
+void llama_set_layer_input_source(llama_context * ctx, enum llama_layer_input_source source) {
+    if (source != LLAMA_LAYER_INPUT_SOURCE_DEFAULT && source != LLAMA_LAYER_INPUT_SOURCE_ATTN_MIX) {
+        LLAMA_LOG_ERROR("%s: unknown layer input source %d\n", __func__, source);
+        return;
+    }
+
+    ctx->set_layer_input_source((int32_t) source);
 }
 
 void llama_set_nextn_layer_offset(llama_context * ctx, int32_t offset) {
