@@ -498,17 +498,20 @@ void ggml_backend_tensor_set_2d_async(ggml_backend_t backend, struct ggml_tensor
     GGML_ASSERT(tensor);
     GGML_ASSERT(tensor->data != NULL && "tensor not allocated");
 
-    if (n_copies <= 1 || backend->iface.set_tensor_2d_async == NULL) {
+    if (size == 0 || n_copies == 0) {
+        return;
+    }
+    if (n_copies == 1 || (stride_tensor == size && stride_data == size)) {
+        ggml_backend_tensor_set_async(backend, tensor, data, offset, n_copies*size);
+        return;
+    }
+    if (backend->iface.set_tensor_2d_async == NULL) {
         for (size_t i = 0; i < n_copies; i++) {
             ggml_backend_tensor_set_async(backend, tensor, (const char *) data + i*stride_data, offset + i*stride_tensor, size);
         }
         return;
     }
-    if (size == 0) {
-        return;
-    }
 
-    GGML_ASSERT(tensor->data != NULL && "tensor not allocated");
     GGML_ASSERT(offset + (n_copies-1)*stride_tensor + size <= ggml_nbytes(tensor) && "tensor write out of bounds");
     backend->iface.set_tensor_2d_async(backend, tensor, data, offset, size, n_copies, stride_tensor, stride_data);
 }
@@ -519,17 +522,20 @@ void ggml_backend_tensor_get_2d_async(ggml_backend_t backend, const struct ggml_
     GGML_ASSERT(tensor);
     GGML_ASSERT(tensor->data != NULL && "tensor not allocated");
 
-    if (n_copies <= 1 || backend->iface.get_tensor_2d_async == NULL) {
+    if (size == 0 || n_copies == 0) {
+        return;
+    }
+    if (n_copies == 1 || (stride_tensor == size && stride_data == size)) {
+        ggml_backend_tensor_get_async(backend, tensor, data, offset, n_copies*size);
+        return;
+    }
+    if (backend->iface.get_tensor_2d_async == NULL) {
         for (size_t i = 0; i < n_copies; i++) {
             ggml_backend_tensor_get_async(backend, tensor, (char *) data + i*stride_data, offset + i*stride_tensor, size);
         }
         return;
     }
-    if (size == 0) {
-        return;
-    }
 
-    GGML_ASSERT(tensor->data != NULL && "tensor not allocated");
     GGML_ASSERT(offset + (n_copies-1)*stride_tensor + size <= ggml_nbytes(tensor) && "tensor read out of bounds");
     backend->iface.get_tensor_2d_async(backend, tensor, data, offset, size, n_copies, stride_tensor, stride_data);
 }
@@ -570,13 +576,17 @@ void ggml_backend_tensor_set_2d(struct ggml_tensor * tensor, const void * data, 
     ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
     GGML_ASSERT(buf != NULL && "tensor buffer not set");
 
-    if (n_copies <= 1 || buf->iface.set_tensor_2d == NULL) {
+    if (size == 0 || n_copies == 0) {
+        return;
+    }
+    if (n_copies == 1 || (stride_tensor == size && stride_data == size)) {
+        ggml_backend_tensor_set(tensor, data, offset, n_copies*size);
+        return;
+    }
+    if (buf->iface.set_tensor_2d == NULL) {
         for (size_t i = 0; i < n_copies; i++) {
             ggml_backend_tensor_set(tensor, (const char *) data + i*stride_data, offset + i*stride_tensor, size);
         }
-        return;
-    }
-    if (size == 0) {
         return;
     }
 
@@ -592,13 +602,17 @@ void ggml_backend_tensor_get_2d(const struct ggml_tensor * tensor, void * data, 
     ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
     GGML_ASSERT(buf != NULL && "tensor buffer not set");
 
-    if (n_copies <= 1 || buf->iface.get_tensor_2d == NULL) {
+    if (size == 0 || n_copies == 0) {
+        return;
+    }
+    if (n_copies == 1 || (stride_tensor == size && stride_data == size)) {
+        ggml_backend_tensor_get(tensor, data, offset, n_copies*size);
+        return;
+    }
+    if (buf->iface.get_tensor_2d == NULL) {
         for (size_t i = 0; i < n_copies; i++) {
             ggml_backend_tensor_get(tensor, (char *) data + i*stride_data, offset + i*stride_tensor, size);
         }
-        return;
-    }
-    if (size == 0) {
         return;
     }
 
