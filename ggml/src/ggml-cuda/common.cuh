@@ -1379,6 +1379,7 @@ struct ggml_cuda_device_info {
         bool    vmm;                            // virtual memory support
         size_t  vmm_granularity;                // granularity of virtual memory
         size_t  total_vram;
+        size_t  max_pitch;                      // maximum pitch for 2D copies, in bytes
         int     warp_size;                      // Number of threads in a dispatch
         bool    supports_cooperative_launch;    // whether cooperative launch is supported
         bool    prefer_fp32_acc;                // prefer BF16 inputs with FP32 accumulation for quantized cuBLAS

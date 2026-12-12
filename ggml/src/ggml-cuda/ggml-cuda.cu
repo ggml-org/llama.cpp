@@ -415,6 +415,7 @@ static ggml_cuda_device_info ggml_cuda_init() {
         info.devices[id].nsm        = prop.multiProcessorCount;
         info.devices[id].smpb       = prop.sharedMemPerBlock;
         info.devices[id].warp_size  = prop.warpSize;
+        info.devices[id].max_pitch  = prop.memPitch;
 
         int supports_coop_launch = 0;
         CUDA_CHECK(cudaDeviceGetAttribute(&supports_coop_launch, cudaDevAttrCooperativeLaunch, physical_id));
@@ -4453,6 +4454,9 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                 }
                 if (src0_type == src1_type && ggml_is_contiguous(op->src[0]) && ggml_is_contiguous(op->src[1])) {
                     return true;
+                }
+                if (src0_type == GGML_TYPE_I64 && src0_type == src1_type) {
+                    return ggml_cuda_supports_pitched_cpy(op->src[0], op->src[1], ggml_cuda_info().devices[dev_ctx->device].max_pitch);
                 }
                 return false;
             }

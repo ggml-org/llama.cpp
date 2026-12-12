@@ -426,6 +426,28 @@ static bool ggml_cuda_cpy_as_memcpy_2d(const ggml_tensor * src0, const ggml_tens
     return spitch >= width && dpitch >= width;
 }
 
+bool ggml_cuda_supports_pitched_cpy(const ggml_tensor * src, const ggml_tensor * dst, size_t max_pitch) {
+    const ggml_tensor * src_root = src->view_src ? src->view_src : src;
+    const ggml_tensor * dst_root = dst->view_src ? dst->view_src : dst;
+    if (src_root == dst_root || ggml_is_empty(src) || ggml_nelements(src) > INT64_MAX / (int64_t) ggml_element_size(src)) {
+        return false;
+    }
+
+    // Distinct roots can also refer to the same preallocated storage.
+    if (src_root->data && dst_root->data) {
+        const uintptr_t s = (uintptr_t) src_root->data;
+        const uintptr_t d = (uintptr_t) dst_root->data;
+        if (s <= d ? d - s < ggml_nbytes(src_root) : s - d < ggml_nbytes(dst_root)) {
+            return false;
+        }
+    }
+
+    size_t width, height, spitch, dpitch;
+    return ggml_cuda_cpy_as_memcpy_2d(src, dst, width, height, spitch, dpitch) &&
+           spitch <= max_pitch && dpitch <= max_pitch &&
+           height - 1 <= (SIZE_MAX - width) / std::max(spitch, dpitch);
+}
+
 void ggml_cuda_cpy(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, ggml_tensor * src1) {
     const int64_t ne = ggml_nelements(src0);
     GGML_ASSERT(ne == ggml_nelements(src1));

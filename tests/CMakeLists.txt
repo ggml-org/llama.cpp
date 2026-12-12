@@ -377,6 +377,13 @@ llama_build(test-backend-ops.cpp LINK ggml Threads::Threads)
 llama_build_and_test(test-moe-cache-ops.cpp LINK ggml)
 
 llama_build_and_test(test-backend-tensor.cpp LINK ggml)
+
+if (GGML_CUDA)
+    find_package(CUDAToolkit REQUIRED)
+    llama_build_and_test(test-cuda-copy.cpp LINK ggml CUDA::cudart)
+    set_tests_properties(test-cuda-copy PROPERTIES SKIP_RETURN_CODE 77)
+endif()
+
 llama_build_and_test(test-sleep.cpp LINK ggml)
 llama_build_and_test(test-backend-sched.cpp LINK ggml)
 
