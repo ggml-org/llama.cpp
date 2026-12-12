@@ -28,6 +28,7 @@
 
 #define GGML_WEBGPU_ARGSORT_MERGE_MAX_WG_SIZE 512u
 #define GGML_WEBGPU_COUNT_EQUAL_WG_SIZE       256u
+#define GGML_WEBGPU_TOP_K_MASK_TILE_SIZE      4096u
 
 // Matrix multiplication parameters
 
@@ -1305,6 +1306,7 @@ class ggml_webgpu_shader_lib {
     std::unordered_map<int, webgpu_pipeline> argmax_pipelines;              // key is vec4
     std::unordered_map<int, webgpu_pipeline> argsort_pipelines;             // key is order
     std::unordered_map<int, webgpu_pipeline> argsort_merge_pipelines;       // key is order
+    std::unordered_map<int, webgpu_pipeline> top_k_mask_pipelines;          // key is mask type
     std::unordered_map<int, webgpu_pipeline> cumsum_pipelines;              // key is fixed, no variants yet
     std::unordered_map<int, webgpu_pipeline> col2im_1d_pipelines;           // key is fixed, no variants yet
     std::unordered_map<int, webgpu_pipeline> conv_transpose_1d_pipelines;   // key is kernel type
@@ -1695,6 +1697,21 @@ class ggml_webgpu_shader_lib {
         auto processed                  = preprocessor.preprocess(wgsl_timestep_embedding, defines);
         timestep_embedding_pipelines[1] = ggml_webgpu_create_pipeline(device, processed, "timestep_embedding");
         return timestep_embedding_pipelines[1];
+    }
+
+    webgpu_pipeline get_top_k_mask_pipeline(ggml_type type) {
+        auto it = top_k_mask_pipelines.find(type);
+        if (it != top_k_mask_pipelines.end()) {
+            return it->second;
+        }
+        std::vector<std::string> defines = { "TILE_SIZE=" + std::to_string(GGML_WEBGPU_TOP_K_MASK_TILE_SIZE) + "u" };
+        if (type == GGML_TYPE_F16) {
+            defines.push_back("MASK_F16");
+        }
+        auto processed             = preprocessor.preprocess(wgsl_top_k_mask, defines);
+        auto variant               = std::string("top_k_mask_") + ggml_type_name(type);
+        top_k_mask_pipelines[type] = ggml_webgpu_create_pipeline(device, processed, variant);
+        return top_k_mask_pipelines[type];
     }
 
     webgpu_pipeline get_argsort_pipeline(const ggml_webgpu_shader_lib_context & context) {
