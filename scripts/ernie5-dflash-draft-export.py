@@ -168,6 +168,8 @@ def main():
     n_expert_latent = trunk_md("expert_latent_length")
     situ_beta = trunk_md("activation.situ_beta")
     situ_linear_beta = trunk_md("activation.situ_linear_beta")
+    trunk_target_layers = list(trunk_md("target_layers"))
+    trunk_ff_exp = int(trunk_md("expert_feed_forward_length"))
     MULTIMAX_FIELD = trunk.fields["ernie5_5.logit_multimax"]
     assert MULTIMAX_FIELD.types[0] == GGUFValueType.ARRAY and MULTIMAX_FIELD.types[-1] == GGUFValueType.FLOAT32, \
         f"trunk logit_multimax is {MULTIMAX_FIELD.types}, expected a float32 array"
@@ -264,10 +266,10 @@ def main():
     w.add_context_length(1048576)
     w.add_embedding_length(4096)
     w.add_vocab_size(201216)
-    w.add_feed_forward_length(2048)
+    w.add_feed_forward_length(trunk_ff_exp)  # stages are MoE blocks, their dense ff == trunk expert ff
     w.add_head_count(64)
     w.add_head_count_kv(1)
-    w.add_key_length(512)
+    w.add_key_length(512)   # draft head is [nope 448 | rope 64], not the trunk MLA row of 576
     w.add_value_length(512)
     w.add_rope_dimension_count(64)
     w.add_rope_freq_base(8000000.0)
@@ -275,23 +277,23 @@ def main():
     w.add_layer_norm_rms_eps(9.999999974752427e-07)
     w.add_expert_count(N_EXPERTS)
     w.add_expert_used_count(10)
-    w.add_expert_feed_forward_length([2048] * N_STAGES)   # array length must == n_layer_all (get_key_or_arr)
+    w.add_expert_feed_forward_length([trunk_ff_exp] * N_STAGES)   # array length must == n_layer_all (get_key_or_arr)
     w.add_expert_shared_count(1)
     w.add_expert_weights_scale(3.0)          # official config routed_scaling_factor (trunk GGUF has no such key)
     w.add_expert_weights_norm(True)
     w.add_expert_gating_func(ExpertGatingFuncType.SIGMOID)  # =2 (trunk GGUF=2; the SQRTSOFTPLUS assertion in the dsv41 branch is relaxed by the stage branch)
     w.add_swiglu_clamp_exp([0.0] * N_STAGES)  # trunk has no clamp semantics
-    w.add_sliding_window(128)
-    w.add_q_lora_rank(1024)
-    w.add_attention_output_group_count(8)
-    w.add_attention_output_lora_rank(1024)
+    w.add_sliding_window(int(trunk_md("attention.sliding_window")))
+    w.add_q_lora_rank(int(trunk_md("attention.q_lora_rank")))
+    w.add_attention_output_group_count(int(trunk_md("attention.output_group_count")))
+    w.add_attention_output_lora_rank(int(trunk_md("attention.output_lora_rank")))
     w.add_attention_compress_ratios([0] * N_STAGES)
-    w.add_hyper_connection_count(4)
-    w.add_hyper_connection_sinkhorn_iterations(20)
-    w.add_hyper_connection_epsilon(9.999999974752427e-07)  # f32(1e-6), same as trunk
+    w.add_hyper_connection_count(int(trunk_md("hyper_connection.count")))
+    w.add_hyper_connection_sinkhorn_iterations(int(trunk_md("hyper_connection.sinkhorn_iterations")))
+    w.add_hyper_connection_epsilon(float(trunk_md("hyper_connection.epsilon")))  # f32(1e-6), same as trunk
     w.add_hyper_connection_single_pass(True)
     w.add_expert_latent_length(n_expert_latent)  # stage_ernie REQUIRED (dflash.cpp:102); trunk truth 2048
-    w.add_target_layers([41, 42, 43])        # shifted by +1 (V4 convention); trunk feature-extraction layers, not per-stage
+    w.add_target_layers([t + 1 for t in trunk_target_layers])  # shifted by +1 (V4 convention); trunk feature-extraction layers, not per-stage
     w.add_block_size(7)
     w.add_sample_from_anchor(True)
     w.add_has_confidence_head(True)
