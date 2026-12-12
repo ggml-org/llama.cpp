@@ -310,6 +310,10 @@ Consider setting `CUDA_SCALE_LAUNCH_QUEUES=4x`, which increases the CUDA command
 Override default, speed-optimized compute types for cuBLAS matrix multiplications.
 Legal values: `auto`, `f16`, `fp16`, `bf16`, `f32`, `fp32`.
 
+#### GGML_CUDA_DISABLE_PROMPT_GRAPHS
+
+When a model is split over several GPUs, the CPU can wait for the full command buffer of one GPU while the other GPUs have no work. To avoid this, a GPU that receives tensors from another GPU runs prompt micro-batches (`-ub`) of at least 256 tokens as CUDA graphs, from the second such micro-batch on. Builds and GPUs without VMM (`GGML_CUDA_NO_VMM`), HIP and MUSA do not do this. Set `GGML_CUDA_DISABLE_PROMPT_GRAPHS=1` to disable it.
+
 #### GGML_CUDA_MMQ_PREC
 
 Override the activation precision that the model requests for NVFP4 and MXFP4 matrix multiplications.
