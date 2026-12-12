@@ -788,8 +788,7 @@ void llama_context::sched_new(const sched_params & params) {
     sched_params_cur = params;
 }
 
-// LLAMA_FATTN_VEC_ROWS_FORCE selects the in-place vec kernel for flash-attn with kv_rows, see
-// ggml_cuda_get_best_fattn_kernel in ggml-cuda/fattn.cu
+// LLAMA_FATTN_VEC_ROWS_FORCE selects the in-place vec kernel for flash-attn with kv_rows, see ggml_cuda_get_best_fattn_kernel in ggml-cuda/fattn.cu
 static void llama_fattn_vec_rows_force_set(int force) {
 #if defined(_WIN32)
     _putenv_s("LLAMA_FATTN_VEC_ROWS_FORCE", force ? "1" : "");
@@ -882,8 +881,7 @@ void llama_context::sched_reserve() {
                 gf = graph_reserve(n_tokens, n_seqs, n_outputs_pp, mctx.get());
             }
             if (!gf && !model.no_alloc()) {
-                // the MMA flash-attn kernels convert the whole KV cache to f16 for row-list attention, and that
-                // buffer alone can exceed the free memory; retry with the vec kernel reading the rows in place
+                // the MMA flash-attn kernels convert the whole KV cache to f16 for row-list attention, and that buffer alone can exceed the free memory; retry with the vec kernel reading the rows in place
                 LLAMA_LOG_WARN("%s: compute buffer allocation failed, retrying with the vec flash-attn kernel for kv_rows\n", __func__);
                 llama_fattn_vec_rows_force_set(1);
                 sched_new({

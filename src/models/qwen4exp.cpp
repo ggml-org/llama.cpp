@@ -920,8 +920,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     // the raw keys and the persistent pooled slots, see llama_memory_hybrid_idx::mem_idx_stale
     auto kpool_cache = mctx_hyb->get_kpool_access(ctx0, il, idx_dim);
 
-    // pool only the blocks this ubatch completes or regroups, in bounded chunks: a sequence edit can re-pool every
-    // block of the cache, and gathering all of them at once would size the compute buffers by the cache length
+    // pool only the blocks this ubatch completes or regroups, in bounded chunks: a sequence edit can re-pool every block of the cache, and gathering all of them at once would size the compute buffers by the cache length
     const uint32_t n_pool_cap   = llama_memory_hybrid_idx_kpool_chunk();
     const int64_t  n_pool_chunk = n_pool_cap == 0 ? n_new : std::min<int64_t>(n_new, n_pool_cap);
     for (int64_t off = 0; off < n_new; off += n_pool_chunk) {

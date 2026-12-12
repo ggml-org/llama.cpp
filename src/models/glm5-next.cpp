@@ -907,9 +907,8 @@ ggml_tensor * llama_model_glm5_next::graph::build_kpool_select(
     const ggml_type type_mask = cparams.flash_attn ? GGML_TYPE_F16 : GGML_TYPE_F32;
 
     // Pool the entries completed by this ubatch. The last one is a dummy when the ubatch completes none.
-    // A sequence edit can complete every pool of the cache, so bound the pools of one step: the gather and the
-    // softmax would otherwise size the compute buffers by the cache length. The fresh pooled keys go into their
-    // rep rows, the older pools come from the rows earlier ubatches wrote
+    // A sequence edit can complete every pool of the cache, so bound the pools of one step: the gather and the softmax would otherwise size the compute buffers by the cache length.
+    // The fresh pooled keys go into their rep rows, the older pools come from the rows earlier ubatches wrote.
     const uint32_t n_pool_cap   = llama_memory_hybrid_idx_kpool_chunk();
     const int64_t  n_pool_chunk = n_pool_cap == 0 ? n_new : std::min<int64_t>(n_new, n_pool_cap);
     for (int64_t off = 0; off < n_new; off += n_pool_chunk) {
