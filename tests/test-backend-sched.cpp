@@ -840,6 +840,9 @@ static test_result test_host_weight_read_by_several_splits(ggml_backend_t gpu, g
 
         ggml_backend_sched_reset(sched.get());
         for (ggml_tensor * node : nodes) {
+            if (!backend_supports_op(gpu, node)) {
+                return skip("%s does not support %s", ggml_backend_name(gpu), ggml_op_name(node->op));
+            }
             ggml_backend_sched_set_tensor_backend(sched.get(), node, gpu);
         }
 
