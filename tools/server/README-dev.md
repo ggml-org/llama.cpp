@@ -317,11 +317,13 @@ The service is the router with a second `server_http_context` bound to a UNIX so
 
 `POST /service/spawn` goes to `server_models::spawn()`:
 - the args are parsed with `common_preset_context::load_from_args()`, the router-reserved options are dropped (`ROUTER_RESERVED_ARGS`), and the result is merged over the router's own args, so the request wins
-- the model is registered with `SERVER_MODEL_SOURCE_SPAWNED`, a reload keeps it while it runs. It is evicted like any other model: `mark_evicted()` sets `meta.evicted`, so `on_child_exit()` keeps the spawned entry (args, cwd, env) instead of restoring the shadow, and a reload keeps it too
+- the model is registered with `SERVER_MODEL_SOURCE_SPAWNED` and is evicted like any other model. A reload keeps it while it runs, and after an eviction too: `mark_evicted()` sets `meta.evicted`, so `on_child_exit()` keeps the spawned entry (args, cwd, env) instead of restoring the shadow
 - if an entry of that name exists (for ex. the cached model), it is kept in `instance_t::shadow` and restored by `on_child_exit()`
 - the cwd and the whitelisted env of the request are stored in the meta (`spawn_cwd`, `spawn_env`) and applied by `load()`, so a later autoload of the same entry runs it the same way
 
 Each child's stderr lines go through `server_models::on_child_log()` into a `server_log_ring` (one per instance, 2000 lines), which `GET /service/logs` drains.
+
+`llama serve` (`llama_serve()` in `app/service.cpp`) runs `llama_server()` as before when it has no model. A router started by the `llama` binary starts its children with the hidden `llama serve-child`, which always runs `llama_server()`, so a child never goes through the service. With a model, `llama serve` starts the service if needed, posts the args, the cwd and `server_models_spawn_env()` to `/service/spawn`, and follows `/service/logs` until the model exits; Ctrl+C posts `/models/unload`.
 
 `llama service start` spawns `llama service run --detached` with `common_subproc` and waits for the lock file. The detached process calls `setsid()` (POSIX) and redirects its stdio to `service.log` before running `llama_server()`; on Windows `subprocess_option_no_window` keeps it off the console. `service.lock` is held with `common_file_lock` for the life of the process: it decides which process is the service before anything binds, and the OS releases it when the process dies, so a crash or a reused pid never blocks the next start. The lock file `service.json` (pid, host, port, sock, build, args) only describes the running service: it is written once the listeners are up and removed by `clean_up()`; `llama service stop` posts `/service/stop`, waits for `service.lock` to be released and kills the pid after 30 s.
 

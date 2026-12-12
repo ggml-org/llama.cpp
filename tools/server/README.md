@@ -2607,6 +2607,14 @@ llama service restart   # same options as the last start
 llama service run       # in the foreground, for systemd or launchd
 ```
 
+`llama serve` with a model (`-m`, `-hf`, `-mu` or `-dr`) runs it through the service, and starts the service first if none is running:
+
+```sh
+llama serve -hf ggml-org/gemma-3-1b-it-GGUF -c 8192
+```
+
+The model is spawned with these arguments (see `POST /service/spawn` below), and its output is streamed to the terminal. Ctrl+C unloads the model, the service keeps running. The model is served on the port of the service, so the router options such as `--port` are ignored. `llama serve` without a model, and `llama-server`, still run a single server in the foreground as before.
+
 The service is a router that also listens on a UNIX socket, `service.sock` in the user config directory (`~/.config/llama.cpp` on Linux and macOS, `%APPDATA%\llama.cpp` on Windows). The socket serves the whole router API without an API key, plus a few routes only available there:
 
 - `GET /service/status`: pid, address, build and the running models
