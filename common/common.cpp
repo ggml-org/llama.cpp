@@ -1611,12 +1611,15 @@ common_context_seq_rm_type common_context_can_seq_rm(llama_context * ctx) {
     tmp.push_back(0);
     tmp.push_back(0);
 
-    int ret;
+    int ret = 0;
     {
         common_batch batch = common_batch_get_one(ctx, tmp);
         std::vector<float> zeros;
         common_batch_set_zero_state(batch, llama_get_model(ctx), zeros);
-        ret = llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+        // one token per sub-batch, so that it also works with n_batch = 1
+        for (int32_t i = 0; i < batch.size() && ret == 0; ++i) {
+            ret = llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get_sub_batch(i, 1));
+        }
     }
     if (ret != 0) {
         COM_ERR("llama_process() failed: %d\n", ret);
