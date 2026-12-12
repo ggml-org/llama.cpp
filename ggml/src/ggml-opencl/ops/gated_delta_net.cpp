@@ -24,7 +24,7 @@ void ggml_cl_load_kernels_gated_delta_net(ggml_backend_opencl_context * backend_
         for (int si = 0; si < 4; si++) {
             const int S_V = gdn_sizes[si];
 
-            // MUST match the dispatcher heuristic in ggml_cl_gated_delta_net exactly.
+            // MUST match the dispatcher heuristic in ggml_cl_gated_delta_net_recurrent exactly.
             int lanes_per_column;
             if (S_V >= 128) {
                 lanes_per_column = 8;
@@ -74,6 +74,7 @@ void ggml_cl_load_kernels_gated_delta_net(ggml_backend_opencl_context * backend_
 
                     for (int replay = 0; replay < 2; replay++) {
                         const std::string opts_rep = opts + " -DREPLAY=" + std::to_string(replay);
+                        backend_ctx->gated_delta_net_opts[si][kda][tgpp][replay] = opts_rep;
                         cl_program prog = build_program_from_source(backend_ctx, kernel_src.c_str(), opts_rep);
 
                         CL_CHECK((backend_ctx->gated_delta_net.kernel_gated_delta_net_f32[si][kda][tgpp][replay] =
@@ -85,9 +86,161 @@ void ggml_cl_load_kernels_gated_delta_net(ggml_backend_opencl_context * backend_
         }
         GGML_LOG_CONT(".");
     }
+
+    // gated_delta_net chunkwise prefill (S_V=128, scalar gate). Adreno only: the
+    // kernels are written for the 64-wide wave (lane = token of a 64-token chunk).
+    if (backend_ctx->gpu_family == GPU_FAMILY::ADRENO) {
+    #ifdef GGML_OPENCL_EMBED_KERNELS
+        const std::string kernel_src {
+            #include "gated_delta_net_chunk.cl.h"
+        };
+    #else
+        const std::string kernel_src = read_file("gated_delta_net_chunk.cl");
+    #endif
+        // Default on for X2E and A8X except the Adreno 850 (E17), where the recurrent kernel is better;
+        // other gens opt in. GGML_OPENCL_GDN_CHUNK: 0 forces it off, any other integer forces it on.
+        const bool x2_class = backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E ||
+                              backend_ctx->adreno_gen == ADRENO_GPU_GEN::A8X;
+        bool gdn_chunk = x2_class && backend_ctx->adreno_cl_compiler_version.type != ADRENO_CL_COMPILER_TYPE::E17;
+        if (const char * e = getenv("GGML_OPENCL_GDN_CHUNK")) {
+            if (e[0] != '\0') {
+                gdn_chunk = atoi(e) != 0;
+            }
+        }
+        backend_ctx->gdn_chunk = gdn_chunk;
+        std::string opts = compile_opts;
+        opts += " -DS_V=128 -DNCOL=" + std::to_string(backend_ctx->gdn_chunk_ncol);
+        // Not fatal: a compiler that rejects these kernels only loses the chunked path.
+        cl_program prog = build_program_from_source_ex(backend_ctx->context, backend_ctx->device,
+                                                       kernel_src.c_str(), opts, /*fatal=*/false, "gated_delta_net_chunk");
+        if (prog != nullptr) {
+            CL_CHECK((backend_ctx->gated_delta_net.kernel_gdn_chunk_prep = clCreateKernel(prog, "kernel_gdn_chunk_prep", &err), err));
+            CL_CHECK((backend_ctx->gated_delta_net.kernel_gdn_chunk_scan = clCreateKernel(prog, "kernel_gdn_chunk_scan", &err), err));
+            CL_CHECK(clReleaseProgram(prog));
+        } else {
+            GGML_LOG_WARN("ggml_opencl: gated_delta_net_chunk did not build; the chunked prefill path is off\n");
+        }
+        GGML_LOG_CONT(".");
+    }
 }
 
-void ggml_cl_gated_delta_net(ggml_backend_t backend, ggml_tensor * dst) {
+// The GDN_FUSED_IO=1 build of a gated_delta_net kernel, compiled the first time a fusion needs it.
+static cl_kernel ggml_cl_gated_delta_net_fused_kernel(ggml_backend_opencl_context * backend_ctx, int si, int kda, int tgpp, int replay) {
+    cl_kernel & kernel = backend_ctx->gated_delta_net.kernel_gated_delta_net_f32_fused[si][kda][tgpp][replay];
+    if (kernel == nullptr) {
+    #ifdef GGML_OPENCL_EMBED_KERNELS
+        const std::string kernel_src {
+            #include "gated_delta_net.cl.h"
+        };
+    #else
+        const std::string kernel_src = read_file("gated_delta_net.cl");
+    #endif
+        cl_int err;
+        cl_program prog = build_program_from_source(backend_ctx, kernel_src.c_str(),
+                                                    backend_ctx->gated_delta_net_opts[si][kda][tgpp][replay] + " -DGDN_FUSED_IO=1");
+        CL_CHECK((kernel = clCreateKernel(prog, "kernel_gated_delta_net", &err), err));
+        CL_CHECK(clReleaseProgram(prog));
+    }
+    return kernel;
+}
+
+// Tokens the chunked prefill takes (whole 64-token chunks before the reserved tail), 0 when
+// the op runs on the recurrent kernel alone. At least two chunks: a single chunk does not
+// amortise the prep. The fusions below are wired into the recurrent kernel only, so they
+// decline any op this returns non-zero for.
+static int64_t ggml_cl_gdn_chunk_tokens(const ggml_backend_opencl_context * backend_ctx, const ggml_tensor * dst) {
+    const ggml_tensor * src_v = dst->src[2];
+    const int64_t S_v      = src_v->ne[0];
+    const int64_t n_tokens = src_v->ne[2];
+    const int64_t K        = ggml_get_op_params_i32(dst, 0);
+    const bool    kda      = dst->src[3]->ne[0] == S_v;
+    const int64_t CH       = 64;
+    // Not with replay inputs (src[6..9]): the pending tokens must update the state before the
+    // first chunk, and only the recurrent kernel replays them.
+    if (!backend_ctx->gdn_chunk || backend_ctx->gated_delta_net.kernel_gdn_chunk_scan == nullptr || S_v != 128 || kda ||
+        dst->src[6] != nullptr) {
+        return 0;
+    }
+    const int64_t reserve = K > 1 ? K : 0;
+    return n_tokens - reserve >= 2 * CH ? ((n_tokens - reserve) / CH) * CH : 0;
+}
+
+// gated_delta_net -> cpy(snapshot tail -> recurrent cache): the kernel writes its K state
+// snapshots straight into the cache (slot s -> rollback group s, slot 0 newest) and the cpy
+// is skipped. Mirrors ggml_cuda_try_gdn_cache_fusion. Returns the number of nodes to skip
+// after the gdn (0 = no fusion).
+int ggml_opencl_try_gdn_cache_fusion(ggml_backend_opencl_context * backend_ctx, const ggml_cgraph * cgraph, int node_idx,
+                                     ggml_opencl_gdn_fused & fused) {
+    const ggml_tensor * gdn = cgraph->nodes[node_idx];
+    // the kernel leaves the snapshot tail unwritten, so the gdn output must not be a graph output
+    if (gdn->op != GGML_OP_GATED_DELTA_NET || gdn->type != GGML_TYPE_F32 ||
+        (gdn->flags & GGML_TENSOR_FLAG_OUTPUT) || ggml_cl_gdn_chunk_tokens(backend_ctx, gdn) > 0) {
+        return 0;
+    }
+
+    const ggml_tensor * src_v     = gdn->src[2];
+    const int64_t       S_v       = src_v->ne[0];
+    const int64_t       H         = src_v->ne[1];
+    const int64_t       n_tokens  = src_v->ne[2];
+    const int64_t       n_seqs    = src_v->ne[3];
+    const int64_t       D         = S_v * S_v * H;
+    const int64_t       K         = ggml_get_op_params_i32(gdn, 0);
+    const int64_t       n_written = std::min<int64_t>(n_tokens, K);
+
+    // the snapshot tail starts right after the attention scores
+    const size_t tail_off = ggml_row_size(GGML_TYPE_F32, S_v * H * n_tokens * n_seqs);
+
+    // the snapshot cpy is the first real node after the gdn (skip views/no-ops)
+    const ggml_tensor * cpy  = nullptr;
+    int                 skip = 0;
+    for (int j = node_idx + 1; j < cgraph->n_nodes && cpy == nullptr; ++j) {
+        const ggml_tensor * n = cgraph->nodes[j];
+        if (ggml_is_empty(n) || n->op == GGML_OP_RESHAPE || n->op == GGML_OP_TRANSPOSE ||
+            n->op == GGML_OP_VIEW || n->op == GGML_OP_PERMUTE || n->op == GGML_OP_NONE) {
+            continue;
+        }
+        if (n->op != GGML_OP_CPY || (n->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+            return 0;
+        }
+        cpy  = n;
+        skip = j - node_idx;
+    }
+    if (cpy == nullptr) {
+        return 0;
+    }
+
+    const ggml_tensor * src = cpy->src[0]; // view of the gdn snapshot tail
+    const ggml_tensor * dst = cpy->src[1]; // cache view the kernel writes to
+
+    if (src->op != GGML_OP_VIEW || src->view_src != gdn || src->view_offs != tail_off ||
+        !ggml_is_contiguous(src)) {
+        return 0;
+    }
+
+    // dst is the [D, n_seqs, n_written] cache view with the per-seq stride the kernel assumes
+    if (dst->op != GGML_OP_VIEW || dst->type != GGML_TYPE_F32 || dst->extra == nullptr ||
+        dst->ne[0] != D || dst->ne[1] != n_seqs || dst->ne[2] != n_written || dst->ne[3] != 1 ||
+        dst->nb[0] != ggml_type_size(GGML_TYPE_F32) || dst->nb[1] != (size_t) ggml_row_size(GGML_TYPE_F32, D)) {
+        return 0;
+    }
+
+    const cl_ulong slot_stride = K > 1 ? (cl_ulong) (dst->nb[2] / sizeof(float)) : 0;
+    // the kernel forms slot*stride + D*n_seqs as a uint
+    if (slot_stride * (cl_ulong) K + (cl_ulong) D * n_seqs > (cl_ulong) UINT32_MAX) {
+        return 0;
+    }
+
+    fused.snap_view   = dst;
+    fused.slot_stride = slot_stride;
+    return skip;
+}
+
+// The recurrent kernel over tokens t0..n_tokens-1. tail_state (when set) replaces the
+// op's input state: the chunked path leaves the state after its whole chunks there.
+// fused (when set) is a fusion the graph loop matched, only ever for an op that does not
+// take the chunked path.
+void ggml_cl_gated_delta_net_recurrent(ggml_backend_t backend, ggml_tensor * dst, const ggml_opencl_gdn_fused * fused,
+                                       cl_uint t0, cl_mem tail_state, cl_ulong off_tail_state) {
     GGML_ASSERT(dst);
     GGML_ASSERT(dst->extra);
 
@@ -148,7 +301,8 @@ void ggml_cl_gated_delta_net(ggml_backend_t backend, ggml_tensor * dst) {
     // spw needs adjustment when S_v != 128
     const int spw  = (tgpp == 0) ? 1 : 1;
 
-    cl_kernel kernel = backend_ctx->gated_delta_net.kernel_gated_delta_net_f32[si][kda][tgpp][replay];
+    cl_kernel kernel = fused ? ggml_cl_gated_delta_net_fused_kernel(backend_ctx, si, kda, tgpp, replay)
+                             : backend_ctx->gated_delta_net.kernel_gated_delta_net_f32[si][kda][tgpp][replay];
     GGML_ASSERT(kernel != nullptr);
 
     const cl_uint s_off = S_v * H_v * n_tokens * n_seqs;
@@ -198,8 +352,10 @@ void ggml_cl_gated_delta_net(ggml_backend_t backend, ggml_tensor * dst) {
     CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(cl_ulong), &off_g));
     CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(cl_mem),   &extra_beta->data_device));
     CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(cl_ulong), &off_beta));
-    CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(cl_mem),   &extra_state->data_device));
-    CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(cl_ulong), &off_state));
+    const cl_mem   state_mem    = tail_state != nullptr ? tail_state : extra_state->data_device;
+    const cl_ulong off_state_in = tail_state != nullptr ? off_tail_state : off_state;
+    CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(cl_mem),   &state_mem));
+    CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(cl_ulong), &off_state_in));
     CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(cl_mem),   &extra_dst->data_device));
     CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(cl_ulong), &off_dst));
     CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(cl_uint),  &H_v));
@@ -274,6 +430,31 @@ void ggml_cl_gated_delta_net(ggml_backend_t backend, ggml_tensor * dst) {
         CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(cl_ulong), &off_rep));
     }
     CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(cl_uint), &K));
+    CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(cl_uint), &t0));
+
+    if (fused) {
+        // snapshots: the cache view the skipped cpy would have filled, or the dst tail
+        cl_mem   snap_mem         = extra_dst->data_device;
+        cl_ulong off_snap         = off_dst + (cl_ulong) s_off * sizeof(float);
+        cl_uint  snap_slot_stride = S_v * S_v * H_v * n_seqs;
+        if (fused->snap_view != nullptr) {
+            ggml_tensor_extra_cl * extra_cache = (ggml_tensor_extra_cl *) fused->snap_view->extra;
+            GGML_ASSERT(extra_cache);
+            snap_mem         = extra_cache->data_device;
+            off_snap         = extra_cache->offset + fused->snap_view->view_offs;
+            snap_slot_stride = (cl_uint) fused->slot_stride;
+        }
+        // input state: src_state as passed above (row stride 0)
+        cl_mem   rows_mem         = extra_state->data_device;
+        cl_ulong off_rows         = 0;
+        cl_ulong state_row_stride = 0;
+        CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(cl_mem),   &snap_mem));
+        CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(cl_ulong), &off_snap));
+        CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(cl_uint),  &snap_slot_stride));
+        CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(cl_mem),   &rows_mem));
+        CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(cl_ulong), &off_rows));
+        CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(cl_ulong), &state_row_stride));
+    }
 
     // Subgroup size is 64 for Adreno and 32 for Intel
     const int sg_size = backend_ctx->gpu_family == GPU_FAMILY::ADRENO ? 64 : backend_ctx->gpu_family == GPU_FAMILY::INTEL ? 32 : -1;
@@ -325,4 +506,170 @@ void ggml_cl_gated_delta_net(ggml_backend_t backend, ggml_tensor * dst) {
     local_work_size[2]  = 1;
 
     backend_ctx->enqueue_ndrange_kernel(kernel, 3, global_work_size, local_work_size, dst);
+}
+
+// Chunkwise (WY) prefill: whole 64-token chunks through kernel_gdn_chunk_prep +
+// kernel_gdn_chunk_scan, then the recurrent kernel finishes the tail (the tokens past
+// the last whole chunk, plus the last K tokens when snapshots are wanted, since only
+// the recurrent kernel writes per-token states).
+void ggml_cl_gated_delta_net(ggml_backend_t backend, ggml_tensor * dst) {
+    ggml_backend_opencl_context * backend_ctx = (ggml_backend_opencl_context *) backend->context;
+
+    const ggml_tensor * src_q     = dst->src[0];
+    const ggml_tensor * src_k     = dst->src[1];
+    const ggml_tensor * src_v     = dst->src[2];
+    const ggml_tensor * src_g     = dst->src[3];
+    const ggml_tensor * src_beta  = dst->src[4];
+    const ggml_tensor * src_state = dst->src[5];
+
+    const int64_t S_v      = src_v->ne[0];
+    const int64_t H_v      = src_v->ne[1];
+    const int64_t n_tokens = src_v->ne[2];
+    const int64_t n_seqs   = src_v->ne[3];
+
+    const int64_t CH     = 64;
+    const int64_t n_full = ggml_cl_gdn_chunk_tokens(backend_ctx, dst);
+
+    const int64_t n_chunks = n_full / CH;
+    const int64_t n_tail   = n_tokens - n_full;
+    const int64_t n_ch     = n_chunks * H_v * n_seqs;
+
+    // scratch: W, Qg, Kg, U, Kb, Qb (S_v*64 floats each), P (64*64), gamma (1) per chunk-head
+    const cl_ulong sz_mat = (cl_ulong) n_ch * S_v * CH * sizeof(float);
+    const cl_ulong sz_p   = (cl_ulong) n_ch * CH * CH * sizeof(float);
+    const cl_ulong off_w = 0, off_qg = sz_mat, off_kg = 2 * sz_mat, off_u = 3 * sz_mat, off_kb = 4 * sz_mat, off_qb = 5 * sz_mat;
+    const cl_ulong off_p = 6 * sz_mat;
+    const cl_ulong off_gamma = off_p + sz_p;
+    const cl_ulong scr_bytes = off_gamma + ((cl_ulong) n_ch * sizeof(float) + 255) / 256 * 256;
+    const size_t state_bytes = (size_t) S_v * S_v * H_v * n_seqs * sizeof(float);
+
+    // The scratch grows with the ubatch: when the device cannot allocate it in one buffer,
+    // the whole op stays on the recurrent kernel.
+    if (n_full == 0 || scr_bytes > backend_ctx->max_alloc_size ||
+        (n_tail > 0 && state_bytes > backend_ctx->max_alloc_size)) {
+        ggml_cl_gated_delta_net_recurrent(backend, dst, nullptr, 0, nullptr, 0);
+        return;
+    }
+
+    backend_ctx->prealloc_gdn_chunk.allocate(backend_ctx->context, scr_bytes);
+    if (n_tail > 0) {
+        backend_ctx->prealloc_gdn_state.allocate(backend_ctx->context, state_bytes);
+    }
+
+    ggml_tensor_extra_cl * extra_q     = (ggml_tensor_extra_cl *) src_q->extra;
+    ggml_tensor_extra_cl * extra_k     = (ggml_tensor_extra_cl *) src_k->extra;
+    ggml_tensor_extra_cl * extra_v     = (ggml_tensor_extra_cl *) src_v->extra;
+    ggml_tensor_extra_cl * extra_g     = (ggml_tensor_extra_cl *) src_g->extra;
+    ggml_tensor_extra_cl * extra_beta  = (ggml_tensor_extra_cl *) src_beta->extra;
+    ggml_tensor_extra_cl * extra_state = (ggml_tensor_extra_cl *) src_state->extra;
+    ggml_tensor_extra_cl * extra_dst   = (ggml_tensor_extra_cl *) dst->extra;
+
+    const cl_ulong off_q     = extra_q->offset     + src_q->view_offs;
+    const cl_ulong off_k     = extra_k->offset     + src_k->view_offs;
+    const cl_ulong off_v     = extra_v->offset     + src_v->view_offs;
+    const cl_ulong off_g     = extra_g->offset     + src_g->view_offs;
+    const cl_ulong off_beta  = extra_beta->offset  + src_beta->view_offs;
+    const cl_ulong off_dst   = extra_dst->offset   + dst->view_offs;
+
+    const cl_uint H_v_u = (cl_uint) H_v;
+    const cl_uint H_k   = (cl_uint) src_q->ne[1];
+    const cl_uint rq3   = (cl_uint)(src_v->ne[3] / src_q->ne[3]);
+    // v-heads h and h + H_k share k-head h: one prep workgroup serves both when H_v == 2 H_k
+    const cl_uint hpair = (H_v_u == 2 * H_k) ? 2 : 1;
+    const cl_uint n_chunks_u = (cl_uint) n_chunks;
+    const cl_uint n_tokens_u = (cl_uint) n_tokens;
+    const cl_uint sq1 = (cl_uint)(src_q->nb[1] / sizeof(float)), sq2 = (cl_uint)(src_q->nb[2] / sizeof(float)), sq3 = (cl_uint)(src_q->nb[3] / sizeof(float));
+    const cl_uint sk1 = (cl_uint)(src_k->nb[1] / sizeof(float)), sk2 = (cl_uint)(src_k->nb[2] / sizeof(float)), sk3 = (cl_uint)(src_k->nb[3] / sizeof(float));
+    const cl_uint sv1 = (cl_uint)(src_v->nb[1] / sizeof(float)), sv2 = (cl_uint)(src_v->nb[2] / sizeof(float)), sv3 = (cl_uint)(src_v->nb[3] / sizeof(float));
+    const cl_uint sb1 = (cl_uint)(src_beta->nb[1] / sizeof(float)), sb2 = (cl_uint)(src_beta->nb[2] / sizeof(float)), sb3 = (cl_uint)(src_beta->nb[3] / sizeof(float));
+    const float scale = 1.0f / sqrtf((float) S_v);
+
+    cl_mem scr = backend_ctx->prealloc_gdn_chunk.buffer;
+
+    {
+        cl_kernel kernel = backend_ctx->gated_delta_net.kernel_gdn_chunk_prep;
+        int idx = 0;
+        CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(cl_mem),   &extra_q->data_device));
+        CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(cl_ulong), &off_q));
+        CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(cl_mem),   &extra_k->data_device));
+        CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(cl_ulong), &off_k));
+        CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(cl_mem),   &extra_v->data_device));
+        CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(cl_ulong), &off_v));
+        CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(cl_mem),   &extra_g->data_device));
+        CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(cl_ulong), &off_g));
+        CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(cl_mem),   &extra_beta->data_device));
+        CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(cl_ulong), &off_beta));
+        CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(cl_mem),   &scr));
+        CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(cl_ulong), &off_w));
+        CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(cl_ulong), &off_qg));
+        CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(cl_ulong), &off_kg));
+        CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(cl_ulong), &off_u));
+        CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(cl_ulong), &off_p));
+        CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(cl_ulong), &off_gamma));
+        CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(cl_ulong), &off_kb));
+        CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(cl_ulong), &off_qb));
+        CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(cl_uint),  &H_v_u));
+        CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(cl_uint),  &H_k));
+        CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(cl_uint),  &hpair));
+        CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(cl_uint),  &n_chunks_u));
+        CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(cl_uint),  &rq3));
+        CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(cl_uint),  &sq1));
+        CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(cl_uint),  &sq2));
+        CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(cl_uint),  &sq3));
+        CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(cl_uint),  &sk1));
+        CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(cl_uint),  &sk2));
+        CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(cl_uint),  &sk3));
+        CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(cl_uint),  &sv1));
+        CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(cl_uint),  &sv2));
+        CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(cl_uint),  &sv3));
+        CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(cl_uint),  &sb1));
+        CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(cl_uint),  &sb2));
+        CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(cl_uint),  &sb3));
+        CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(float),    &scale));
+
+        size_t global_work_size[3] = { (size_t) n_chunks * CH, (size_t) (H_v / hpair), (size_t) n_seqs };
+        size_t local_work_size[3]  = { (size_t) CH, 1, 1 };
+        backend_ctx->enqueue_ndrange_kernel(kernel, 3, global_work_size, local_work_size, dst);
+    }
+
+    // input state: the [S_v, S_v, H_v, n_seqs] tensor
+    cl_mem   state_mem    = extra_state->data_device;
+    cl_ulong off_state_in = extra_state->offset + src_state->view_offs;
+
+    // output state: the tail scratch, or (no tail, so K == 1) the final-state slot of dst
+    cl_mem   sout_mem = backend_ctx->prealloc_gdn_state.buffer;
+    cl_ulong off_sout = 0;
+    if (n_tail == 0) {
+        sout_mem = extra_dst->data_device;
+        off_sout = off_dst + (cl_ulong) S_v * H_v * n_tokens * n_seqs * sizeof(float);
+    }
+
+    {
+        cl_kernel kernel = backend_ctx->gated_delta_net.kernel_gdn_chunk_scan;
+        int idx = 0;
+        CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(cl_mem),   &scr));
+        CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(cl_ulong), &off_w));
+        CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(cl_ulong), &off_qg));
+        CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(cl_ulong), &off_kg));
+        CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(cl_ulong), &off_u));
+        CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(cl_ulong), &off_p));
+        CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(cl_ulong), &off_gamma));
+        CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(cl_mem),   &state_mem));
+        CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(cl_ulong), &off_state_in));
+        CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(cl_mem),   &extra_dst->data_device));
+        CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(cl_ulong), &off_dst));
+        CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(cl_mem),   &sout_mem));
+        CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(cl_ulong), &off_sout));
+        CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(cl_uint),  &H_v_u));
+        CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(cl_uint),  &n_tokens_u));
+        CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(cl_uint),  &n_chunks_u));
+
+        size_t global_work_size[3] = { (size_t) (S_v / backend_ctx->gdn_chunk_ncol) * CH, (size_t) H_v, (size_t) n_seqs };
+        size_t local_work_size[3]  = { (size_t) CH, 1, 1 };
+        backend_ctx->enqueue_ndrange_kernel(kernel, 3, global_work_size, local_work_size, dst);
+    }
+
+    if (n_tail > 0) {
+        ggml_cl_gated_delta_net_recurrent(backend, dst, nullptr, (cl_uint) n_full, backend_ctx->prealloc_gdn_state.buffer, 0);
+    }
 }
