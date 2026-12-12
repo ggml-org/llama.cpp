@@ -85,6 +85,8 @@ static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params
             return new llama_model_neo_bert(params);
         case LLM_ARCH_EUROBERT:
             return new llama_model_eurobert(params);
+        case LLM_ARCH_GTE:
+            return new llama_model_gte(params);
         case LLM_ARCH_BLOOM:
             return new llama_model_bloom(params);
         case LLM_ARCH_MPT:
@@ -3080,6 +3082,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
         case LLM_ARCH_NOMIC_BERT_MOE:
         case LLM_ARCH_NEO_BERT:
         case LLM_ARCH_EUROBERT:
+        case LLM_ARCH_GTE:
         case LLM_ARCH_WAVTOKENIZER_DEC:
         case LLM_ARCH_MODERN_BERT:
         case LLM_ARCH_GEMMA_EMBEDDING:
@@ -3936,6 +3939,7 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
         case LLM_ARCH_NOMIC_BERT:
         case LLM_ARCH_NOMIC_BERT_MOE:
         case LLM_ARCH_EUROBERT:
+        case LLM_ARCH_GTE:
         case LLM_ARCH_STABLELM:
         case LLM_ARCH_BITNET:
         case LLM_ARCH_QWEN:

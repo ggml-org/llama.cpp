@@ -1312,7 +1312,8 @@ static bool arch_supported(const llm_arch arch) {
         return false; // FIXME RWKV models hang indefinitely.
     }
     if (arch == LLM_ARCH_BERT || arch == LLM_ARCH_MODERN_BERT || arch == LLM_ARCH_NOMIC_BERT || arch == LLM_ARCH_NOMIC_BERT_MOE ||
-            arch == LLM_ARCH_NEO_BERT || arch == LLM_ARCH_JINA_BERT_V2 || arch == LLM_ARCH_JINA_BERT_V3 || arch == LLM_ARCH_EUROBERT) {
+            arch == LLM_ARCH_NEO_BERT || arch == LLM_ARCH_JINA_BERT_V2 || arch == LLM_ARCH_JINA_BERT_V3 || arch == LLM_ARCH_EUROBERT ||
+            arch == LLM_ARCH_GTE) {
         return false; // TODO vocab
     }
     if (arch == LLM_ARCH_KOKORO || arch == LLM_ARCH_TINY_VOCA) {
