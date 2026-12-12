@@ -1081,6 +1081,9 @@ public:
 
     std::map<std::pair<const ggml_tensor *, const ggml_tensor *>, ggml_tensor *> hdmd_inputs;
 
+    // F32 copies of BF16 activations, see llm_graph_context::build_f32_input()
+    std::map<const ggml_tensor *, ggml_tensor *> f32_inputs;
+
     ggml_context_ptr ctx_compute;
 
     // memory buffers used to evaluate the model
@@ -1218,6 +1221,9 @@ struct llm_graph_context {
     // scale tensor of a weight, nullptr if it has none
     ggml_tensor * get_weight_scale(const ggml_tensor * w) const;
     ggml_tensor * get_input_scale(const ggml_tensor * w) const;
+
+    // F32 copy of a BF16 activation, shared by the matmuls that read it with float weights
+    ggml_tensor * build_f32_input(ggml_tensor * cur) const;
 
     // do mat_mul, while optionally apply lora and the weight scale
     ggml_tensor * build_lora_mm(
@@ -1584,6 +1590,9 @@ struct llm_graph_context {
             ggml_tensor * sinks, // [n_head_q]
                   float   kq_scale,
                     int   il) const;
+
+    // make the outputs F32 with BF16 activations, and build the rest of the graph in F32
+    void build_out_f32() const;
 
     //
     // pooling

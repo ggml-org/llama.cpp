@@ -332,7 +332,9 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn(
         ggml_element_size(Qcur_full) * n_embd_head * 2,
         ggml_element_size(Qcur_full) * n_embd_head * 2 * n_head,
         ggml_element_size(Qcur_full) * n_embd_head);
-    gate = ggml_cont_2d(ctx0, gate, n_embd_head * n_head, n_tokens);
+    // the gate multiplies the F32 attention output
+    gate = gate->type == GGML_TYPE_F32 ? ggml_cont_2d(ctx0, gate, n_embd_head * n_head, n_tokens) :
+        ggml_reshape_2d(ctx0, ggml_cast(ctx0, gate, GGML_TYPE_F32), n_embd_head * n_head, n_tokens);
     cb(gate, "gate_reshaped", il);
 
     Vcur = ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_tokens);
@@ -382,6 +384,10 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn_linear(
     GGML_ASSERT(n_seqs != 0);
     GGML_ASSERT(ubatch.equal_seqs());
     GGML_ASSERT(ubatch.n_tokens == n_seq_tokens * n_seqs);
+
+    // the gated delta net runs in F32, only its output projection writes the activation type
+    const ggml_type act_type = ggml_get_compute_type(ctx0);
+    ggml_set_compute_type(ctx0, GGML_TYPE_F32);
 
     // Input projections
     auto qkvz = build_qkvz(cur, il);
@@ -494,6 +500,8 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn_linear(
     // Final reshape: [head_dim, n_heads, n_tokens, n_seqs] -> [n_heads * head_dim , n_tokens * n_seqs ]
     ggml_tensor * final_output = ggml_reshape_2d(ctx0, attn_out_norm, head_v_dim * num_v_heads, n_seq_tokens * n_seqs);
     cb(final_output, "final_output", il);
+
+    ggml_set_compute_type(ctx0, act_type);
 
     // Output projection
     cur = build_lora_mm(model.layers[il].ssm_out, final_output);
@@ -615,7 +623,9 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llm_graph_params & params)
             ggml_element_size(Qcur_full) * n_embd_head * 2,
             ggml_element_size(Qcur_full) * n_embd_head * 2 * n_head,
             ggml_element_size(Qcur_full) * n_embd_head);
-    gate = ggml_cont_2d(ctx0, gate, n_embd_head * n_head, n_tokens);
+    // the gate multiplies the F32 attention output
+    gate = gate->type == GGML_TYPE_F32 ? ggml_cont_2d(ctx0, gate, n_embd_head * n_head, n_tokens) :
+        ggml_reshape_2d(ctx0, ggml_cast(ctx0, gate, GGML_TYPE_F32), n_embd_head * n_head, n_tokens);
     cb(gate, "mtp_gate", il);
 
     Kcur = ggml_reshape_3d(ctx0, Kcur, n_embd_head, n_head_kv, n_tokens);
@@ -675,6 +685,8 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llm_graph_params & params)
     if (model.d2t) {
         GGML_ASSERT(head_w->ne[1] == model.d2t->ne[0] && "QWEN MTP: selected LM head output dimension must match d2t draft vocabulary size");
     }
+    // the logits stay F32: with d2t the LM head result is scattered before build_out_f32 sees it
+    ggml_set_compute_type(ctx0, GGML_TYPE_F32);
     cur = build_lora_mm(head_w, cur);
     cb(cur, "result_output", -1);
 

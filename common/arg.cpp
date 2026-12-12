@@ -2456,6 +2456,24 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_CACHE_TYPE_V"));
     add_opt(common_arg(
+        {"--act-type"}, "TYPE",
+        string_format(
+            "activation data type, bf16 is used only where the model and the devices support it, else f32\n"
+            "allowed values: f32, bf16\n"
+            "(default: %s)",
+            ggml_type_name(params.act_type)
+        ),
+        [](common_params & params, const std::string & value) {
+            if (value == "f32") {
+                params.act_type = GGML_TYPE_F32;
+            } else if (value == "bf16") {
+                params.act_type = GGML_TYPE_BF16;
+            } else {
+                throw std::invalid_argument("invalid value: " + value);
+            }
+        }
+    ).set_env("LLAMA_ARG_ACT_TYPE"));
+    add_opt(common_arg(
         {"--hellaswag"},
         "compute HellaSwag score over random tasks from datafile supplied with -f",
         [](common_params & params) {
