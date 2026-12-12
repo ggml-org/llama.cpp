@@ -453,6 +453,82 @@ static __global__ void mul_mat_vec_f(
     }
 }
 
+#if !defined(GGML_USE_HIP)
+// one warp per row at niter == 1; lane 0 replays mul_mat_vec_f's cross-warp reduction, so results are bitwise equal
+template <int nw>
+static __global__ void mul_mat_vec_f_bf16_warp_rows(
+        const nv_bfloat16 * x_ptr, const float * y_ptr, const float * x_bias, float * dst_ptr,
+        const int ncols2, const int nrows, const int stride_row) {
+    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+    static_assert(warp_size == 32, "the replayed butterfly assumes 32 lanes");
+    static_assert(nw >= 2 && nw <= 8, "the replayed butterfly covers at most 8 warps");
+
+    const nv_bfloat16 * GGML_CUDA_RESTRICT x   = x_ptr;
+    const float       * GGML_CUDA_RESTRICT y   = y_ptr;
+    float             * GGML_CUDA_RESTRICT dst = dst_ptr;
+
+    const int row  = blockIdx.x*(blockDim.x/warp_size) + threadIdx.x/warp_size;
+    const int lane = threadIdx.x % warp_size;
+
+    ggml_cuda_pdl_sync();
+    if (row >= nrows) {
+        return;
+    }
+
+    const nv_bfloat162 * x2 = (const nv_bfloat162 *) (x + int64_t(row)*stride_row);
+    const float2       * y2 = (const float2 *) y;
+
+    float sumw[nw];
+#pragma unroll
+    for (int w = 0; w < nw; ++w) {
+        float sumf = 0.0f;
+        const int col2 = w*warp_size + lane;
+        if (col2 < ncols2) {
+            const nv_bfloat162 tmpx = x2[col2];
+            const float2       tmpy = y2[col2];
+            ggml_cuda_mad(sumf, tmpx.x, tmpy.x);
+            ggml_cuda_mad(sumf, tmpx.y, tmpy.y);
+        }
+        sumw[w] = sumf;
+    }
+
+    ggml_cuda_pdl_lc();
+#pragma unroll
+    for (int w = 0; w < nw; ++w) {
+        sumw[w] = warp_reduce_sum<warp_size, true>(sumw[w]);
+    }
+
+    if (lane != 0) {
+        return;
+    }
+
+    // replays warp_reduce_sum over mul_mat_vec_f's buf_iw: offsets 16 and 8 add the zero lanes (+ 0.0f keeps signed zeros equal), offsets 4, 2 and 1 combine the warp sums
+    float v[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        v[j] = ((j < nw ? sumw[j] : 0.0f) + 0.0f) + 0.0f;
+    }
+#pragma unroll
+    for (int offset = 4; offset > 0; offset >>= 1) {
+        float t[8];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            t[j] = v[j] + v[j ^ offset];
+        }
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            v[j] = t[j];
+        }
+    }
+
+    float value = v[0];
+    if (x_bias) {
+        value += x_bias[row];
+    }
+    dst[row] = value;
+}
+#endif // !defined(GGML_USE_HIP)
+
 template<typename T, typename type_acc, int ncols_dst, int block_size, bool is_multi_token_id = false, typename T_y = float>
 static void mul_mat_vec_f_switch_fusion(
         const T * x, const T_y * y, const int32_t * ids, const ggml_cuda_mm_fusion_args_device fusion, float * dst,
@@ -519,6 +595,29 @@ void launch_mul_mat_vec_f_cuda(
             block_size_best = block_size;
         }
     }
+
+#if !defined(GGML_USE_HIP)
+    if constexpr (ncols_dst == 1 && !is_multi_token_id && std::is_same_v<T, nv_bfloat16> && std::is_same_v<T_y, float>) {
+        // short BF16 rows (e.g. a vocab-wide projection of a small rank): one warp per row instead of a block-wide reduction through shared memory
+        if (warp_size == 32 && !ids && niter_best == 1 && block_size_best > warp_size && nchannels_dst == 1 && nsamples_or_ntokens == 1 &&
+                !fusion.gate && !fusion.gate_bias && !fusion.x_scale && !fusion.gate_scale) {
+            constexpr int rows_per_block = 8;
+            const ggml_cuda_kernel_launch_params launch_params = {
+                dim3((nrows + rows_per_block - 1) / rows_per_block, 1, 1), dim3(rows_per_block*warp_size, 1, 1), 0, stream};
+            const float * x_bias = (const float *) fusion.x_bias;
+            switch (block_size_best / warp_size) {
+                case 2: ggml_cuda_kernel_launch(mul_mat_vec_f_bf16_warp_rows<2>, launch_params, x, y, x_bias, dst, ncols/2, nrows, stride_row); return;
+                case 3: ggml_cuda_kernel_launch(mul_mat_vec_f_bf16_warp_rows<3>, launch_params, x, y, x_bias, dst, ncols/2, nrows, stride_row); return;
+                case 4: ggml_cuda_kernel_launch(mul_mat_vec_f_bf16_warp_rows<4>, launch_params, x, y, x_bias, dst, ncols/2, nrows, stride_row); return;
+                case 5: ggml_cuda_kernel_launch(mul_mat_vec_f_bf16_warp_rows<5>, launch_params, x, y, x_bias, dst, ncols/2, nrows, stride_row); return;
+                case 6: ggml_cuda_kernel_launch(mul_mat_vec_f_bf16_warp_rows<6>, launch_params, x, y, x_bias, dst, ncols/2, nrows, stride_row); return;
+                case 7: ggml_cuda_kernel_launch(mul_mat_vec_f_bf16_warp_rows<7>, launch_params, x, y, x_bias, dst, ncols/2, nrows, stride_row); return;
+                case 8: ggml_cuda_kernel_launch(mul_mat_vec_f_bf16_warp_rows<8>, launch_params, x, y, x_bias, dst, ncols/2, nrows, stride_row); return;
+                default: break;
+            }
+        }
+    }
+#endif // !defined(GGML_USE_HIP)
 
     const bool has_fusion = fusion.gate != nullptr || fusion.x_bias != nullptr || fusion.gate_bias != nullptr;
 
