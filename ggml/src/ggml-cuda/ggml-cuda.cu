@@ -3272,8 +3272,8 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
             ggml_backend_buffer_t kbuf = node->src[1]->view_src ? node->src[1]->view_src->buffer : node->src[1]->buffer;
             ggml_backend_buffer_t vbuf = node->src[2]->view_src ? node->src[2]->view_src->buffer : node->src[2]->buffer;
             if ((ggml_backend_buffer_is_cuda_mapped(kbuf) || ggml_backend_buffer_is_cuda_mapped(vbuf)) &&
-                    (node->src[5] == nullptr || node->src[0]->ne[1] > 1)) {
-                // mapped prefill reads back sparse row counts from device to size compact F16 tiles
+                    (node->src[5] == nullptr || node->src[0]->ne[1] > 1 || node->src[0]->ne[3] > 1)) {
+                // mapped prefill and multi-slice kv_rows synchronize to read back sparse row counts, so skip CUDA graph capture
                 use_cuda_graph = false;
             }
         }
