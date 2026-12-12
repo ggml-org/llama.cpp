@@ -218,6 +218,7 @@ option(GGML_HIP_GRAPHS                      "ggml: use HIP graph"               
 option(GGML_HIP_RCCL                        "ggml: use ROCm Collective Comm. Library"         OFF)
 option(GGML_HIP_NO_VMM                      "ggml: do not try to use HIP VMM"                 ON)
 option(GGML_HRX                             "ggml: use HRX (experimental)"                    OFF)
+option(GGML_KUNLUN                          "ggml: use Kunlun XPU (experimental)"             OFF)
 option(GGML_HIP_MMQ_MFMA                    "ggml: enable MFMA MMA for CDNA in MMQ"           ON)
 option(GGML_HIP_EXPORT_METRICS              "ggml: enable kernel perf metrics output"         OFF)
 option(GGML_MUSA_GRAPHS                     "ggml: use MUSA graph, experimental, unstable"    OFF)
@@ -339,6 +340,7 @@ set(GGML_PUBLIC_HEADERS
     include/ggml-cann.h
     include/ggml-cpp.h
     include/ggml-cuda.h
+    include/ggml-kunlun.h
     include/ggml-opt.h
     include/ggml-metal.h
     include/ggml-rpc.h

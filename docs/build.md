@@ -21,6 +21,7 @@ The following sections describe how to build with different backends and options
 * [MUSA](#musa)
 * [HIP](#hip)
 * [HRX](#hrx)
+* [Kunlun](#kunlun)
 * [Vulkan](#vulkan)
 * [CANN](#cann)
 * [ZenDNN](#zendnn)
@@ -627,6 +628,22 @@ This is the only step different from [above](#common-steps) instructions.
 cmake -B build -DGGML_VULKAN=1 -DGGML_METAL=OFF
 cmake --build build --config Release
 ```
+
+## Kunlun
+
+This experimental backend targets Kunlun P800 OAM cards on Linux.
+
+Set `KUNLUN_SDK_ROOT` to a matching Kunlun SDK with XRE under `xre`, XBLAS headers under `xhpc/xblas`, and `libxpu_blas.so` in the SDK root.
+
+```sh
+export KUNLUN_SDK_ROOT=/path/to/kunlun-sdk
+export LD_LIBRARY_PATH="$KUNLUN_SDK_ROOT:$KUNLUN_SDK_ROOT/xre/so:$KUNLUN_SDK_ROOT/xhpc/xblas/dependency_so${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+cmake -B build -DGGML_KUNLUN=ON -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j
+build/bin/llama-cli --list-devices
+```
+
+The backend offloads `MUL_MAT` with F32 inputs and output to XBLAS. To test matrix multiplication, run `build/bin/test-backend-ops test -b Kunlun0 -o MUL_MAT`.
 
 ## CANN
 This provides NPU acceleration using the AI cores of your Ascend NPU. And [CANN](https://www.hiascend.com/en/software/cann) is a hierarchical APIs to help you to quickly build AI applications and service based on Ascend NPU.
