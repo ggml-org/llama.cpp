@@ -740,9 +740,9 @@ static ggml_backend_meta_split_state expert_split(const ggml_tensor * t, void * 
         return { GGML_BACKEND_SPLIT_AXIS_MIRRORED, { 0 }, { 1 }, 1 };
     }
     if (*static_cast<const bool *>(ud)) {
-        return { GGML_BACKEND_SPLIT_AXIS_1, { 1, 2 }, { 2 }, 1 };
+        return { GGML_BACKEND_SPLIT_AXIS_1, { 1, 2, 0 }, { 2 }, 1 };
     }
-    return { GGML_BACKEND_SPLIT_AXIS_0, { 32, 64 }, { 1 }, 1 };
+    return { GGML_BACKEND_SPLIT_AXIS_0, { 32, 64, 0 }, { 1 }, 1 };
 }
 
 static bool test_meta_experts(ggml_backend_dev_t cpu, bool & fused, bool no_alloc) {
@@ -750,15 +750,16 @@ static bool test_meta_experts(ggml_backend_dev_t cpu, bool & fused, bool no_allo
     limited.iface.supports_op = [](ggml_backend_dev_t, const ggml_tensor * op) {
         return op->op != GGML_OP_MUL_MAT_ID || ggml_nbytes(op->src[0]) <= 1000;
     };
-    ggml_backend_dev_t devices[] = { &limited, &limited };
-    ggml_backend_ptr backend(ggml_backend_dev_init(ggml_backend_meta_device(devices, 2, expert_split, &fused), nullptr));
+    constexpr size_t n_devices = 3;
+    ggml_backend_dev_t devices[n_devices] = { &limited, &limited, &limited };
+    ggml_backend_ptr backend(ggml_backend_dev_init(ggml_backend_meta_device(devices, n_devices, expert_split, &fused), nullptr));
     auto * buft = ggml_backend_get_default_buffer_type(backend.get());
     ggml_context_ptr ctx(ggml_init({ 8*ggml_tensor_overhead(), nullptr, true }));
     auto * bank = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_Q4_0, 96, 6, 6);
     const size_t slot = bank->nb[2];
     auto * fit = ggml_view_3d(ctx.get(), bank, 96, 6, 4, bank->nb[1], slot, 0);
     auto * slice = ggml_view_3d(ctx.get(), bank, 96, 6, 2, bank->nb[1], slot, slot);
-    size_t sizes[] = { 0, 0 };
+    size_t sizes[n_devices] = {};
     if (!ggml_backend_meta_buft_add_alloc_sizes(buft, bank, sizes)) {
         return false;
     }
@@ -782,16 +783,20 @@ static bool test_meta_experts(ggml_backend_dev_t cpu, bool & fused, bool no_allo
     auto mirrored = [](const ggml_tensor *, void *) -> ggml_backend_meta_split_state {
         return { GGML_BACKEND_SPLIT_AXIS_MIRRORED, { 0 }, { 1 }, 1 };
     };
-    if (!ggml_backend_dev_supports_op(ggml_backend_meta_device(devices, 2, mirrored, nullptr), op_fit) ||
+    if (!ggml_backend_dev_supports_op(ggml_backend_meta_device(devices, n_devices, mirrored, nullptr), op_fit) ||
             ggml_backend_dev_supports_op(ggml_backend_meta_device(devices, 1, mirrored, nullptr), op_fit)) {
         return false;
     }
     if (no_alloc) {
         return true;
     }
-    if (sizes[0] >= sizes[1] || sizes[0] != ggml_backend_meta_buffer_get_shard_size(buffer.get(), 0) ||
-            sizes[1] != ggml_backend_meta_buffer_get_shard_size(buffer.get(), 1)) {
+    if (sizes[0] >= sizes[1] || sizes[2] != 0) {
         return false;
+    }
+    for (size_t i = 0; i < n_devices; ++i) {
+        if (sizes[i] != ggml_backend_meta_buffer_get_shard_size(buffer.get(), i)) {
+            return false;
+        }
     }
     ggml_backend_buffer_clear(buffer.get(), 0);
     std::vector<uint8_t> data(2*slot);
@@ -808,6 +813,16 @@ static bool test_meta_experts(ggml_backend_dev_t cpu, bool & fused, bool no_allo
         return false;
     }
     ggml_backend_tensor_get(slice, actual.data(), 0, data.size());
+    if (memcmp(actual.data(), data.data(), data.size()) != 0) {
+        return false;
+    }
+
+    // Read the two slots from the bank after overwriting only the first one.
+    ggml_backend_tensor_memset(bank, 0x5a, slot, slot);
+    memset(data.data(), 0x5a, slot);
+    memset(actual.data(), 0, data.size());
+    ggml_backend_tensor_get_async(backend.get(), bank, actual.data(), slot, data.size());
+    ggml_backend_synchronize(backend.get());
     return memcmp(actual.data(), data.data(), data.size()) == 0;
 }
 
