@@ -1460,7 +1460,9 @@ void llama_context::set_embeddings_nextn(bool value, bool masked) {
 void llama_context::set_embeddings_layer_inp(uint32_t lid, bool enable) {
     LLAMA_LOG_DEBUG("%s: lid = %d, enable = %d\n", __func__, lid, enable);
 
-    GGML_ASSERT(lid <= model.hparams.n_layer());
+    if (lid > model.hparams.n_layer()) {
+        throw std::runtime_error(format("%s: layer id %u out of range [0, %u]\n", __func__, lid, model.hparams.n_layer()));
+    }
 
     cparams.embeddings_layer_inp[lid] = enable;
 

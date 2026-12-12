@@ -2062,7 +2062,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
             for (uint32_t k = 0; k < tgt_layer_ids_n; ++k) {
                 // id == n_layer_tgt is valid: it selects the post-stack fused state captured after the last layer
-                GGML_ASSERT(tgt_layer_ids[k] >= 0 && (uint32_t) tgt_layer_ids[k] <= n_layer_tgt && "MTP target layer id out of range");
+                if (tgt_layer_ids[k] < 0 || (uint32_t) tgt_layer_ids[k] > n_layer_tgt) {
+                    throw std::runtime_error(string_format(
+                        "MTP target layer id %d out of range [0, %u]", tgt_layer_ids[k], n_layer_tgt));
+                }
                 llama_set_embeddings_layer_inp(ctx_tgt, (uint32_t) tgt_layer_ids[k], true);
             }
         }
