@@ -216,6 +216,7 @@ inline void get_scale_min_k4(
     total_sums.s1 += (((bits4.s7 & 0x0F00) >> 8)  * scale.s1 - minv.s1) * shared_y.s6; \
     total_sums.s1 += (((bits4.s7 & 0xF000) >> 12) * scale.s1 - minv.s1) * shared_y.s7; \
 
+#if !defined(GGML_CL_ONLY) || GGML_CL_ONLY == 1
 #ifdef ADRENO_GPU
 REQD_SUBGROUP_SIZE_64
 #endif
@@ -349,6 +350,7 @@ kernel void kernel_gemv_noshuffle_q4_k_f32(
     }
 
 }
+#endif // GGML_CL_ONLY == 1
 
 // --- Fused gate+up GEMV + GLU epilogue (FFN) ------------------------------------
 // Folds the FFN's two decode GEMVs (ffn_gate, ffn_up) and the following GLU into a
@@ -383,6 +385,7 @@ inline float glu_apply(int glu_op, float g, float u) {
     return act*u;
 }
 
+#if !defined(GGML_CL_ONLY) || GGML_CL_ONLY == 2
 #ifdef ADRENO_GPU
 REQD_SUBGROUP_SIZE_64
 #endif
@@ -497,7 +500,9 @@ kernel void kernel_gemv_noshuffle_q4_k_f32_glu(
         }
     }
 }
+#endif // GGML_CL_ONLY == 2
 
+#if !defined(GGML_CL_ONLY) || GGML_CL_ONLY == 3
 // --- Split-K-across-workgroups decode GEMV (small-M projections) ----------------
 // A single-token GEMV makes only ceil(M/2/64) workgroups; a WG runs on one Adreno
 // compute unit, so for small M (Kcur/Vcur, M=512 -> 4 WGs) most of the 16 CUs sit
@@ -596,7 +601,9 @@ kernel void kernel_gemv_noshuffle_q4_k_f32_splitk(
         if (gid * 2 + 1 < M) partial[kslice * M + gid * 2 + 1] = totalSum.s1;
     }
 }
+#endif // GGML_CL_ONLY == 3
 
+#if !defined(GGML_CL_ONLY) || GGML_CL_ONLY == 4
 // Sum the per-slice partials [ksplit * M] into dst[M]; applies the dst byte offset.
 kernel void kernel_gemv_splitk_reduce_f32(
         global float * partial,
@@ -614,6 +621,7 @@ kernel void kernel_gemv_splitk_reduce_f32(
     dst = (global float*)((global char*)dst + offsetd);
     dst[r] = acc;
 }
+#endif // GGML_CL_ONLY == 4
 
 
 // --- Dequant-once macros for the mc3 verify GEMV (Q4K_MC3_DEQUANT_ONCE) ---
@@ -665,6 +673,7 @@ kernel void kernel_gemv_splitk_reduce_f32(
     ts.s1 += wq[12].s1*sy.s4; ts.s1 += wq[13].s1*sy.s5; ts.s1 += wq[14].s1*sy.s6; ts.s1 += wq[15].s1*sy.s7; \
 }
 
+#if !defined(GGML_CL_ONLY) || GGML_CL_ONLY == 5
 // Multi-column (N=3) variant of the q4_K decode GEMV, for the speculative /
 // MTP verify batch (ne1=3 = 2 drafts + 1 bonus). Stays on the efficient GEMV
 // path (subgroup-broadcast activation, NSUBGROUPS K-split) instead of the
@@ -845,3 +854,4 @@ kernel void kernel_gemv_noshuffle_q4_k_f32_mc3(
         }
     }
 }
+#endif // GGML_CL_ONLY == 5

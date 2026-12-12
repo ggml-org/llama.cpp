@@ -474,6 +474,10 @@ struct ggml_backend_opencl_context {
     bool fp16_support;
     bool has_vector_subgroup_broadcast;
     bool has_khr_subgroup_shuffle = false;
+    // Some Adreno compilers fail (build error -6, or a crash) on a program that defines any kernel
+    // after one that calls a subgroup builtin (sub_group_reduce_*, _scan_*, _shuffle_*). Such a
+    // device gets one program per kernel (see cl_create_kernel_for).
+    bool split_kernel_programs = false;
     bool has_subgroup_shuffle = false;       // cl_khr_subgroup_shuffle or cl_qcom_subgroup_shuffle
     bool has_integer_dot      = false;       // cl_khr_integer_dot_product or cl_qcom_dot_product8
     bool has_qcom_subgroup_shuffle = false;  // specifically cl_qcom_subgroup_shuffle
@@ -2435,6 +2439,14 @@ cl_program build_program_from_source_ex(
 cl_program build_program_from_source(
         ggml_backend_opencl_context * backend_ctx, const char * program_buffer,
         const std::string & compile_opts, bool fatal = true);
+// Creates kernel `name` from `kernel_src`. Normally the file is built once into `shared` (on first
+// use; the caller releases it). Where a program may hold only one kernel (split_kernel_programs),
+// the kernel is built alone with -DGGML_CL_ONLY=<idx>, idx being its guard in the .cl source, and
+// that program is released once the kernel holds it.
+cl_kernel cl_create_kernel_for(
+        ggml_backend_opencl_context * backend_ctx, const std::string & kernel_src,
+        const std::string & compile_opts, cl_program & shared, int idx,
+        const char * name, cl_int * err);
 cl_program build_program_from_binary(
         cl_context ctx, cl_device_id dev, const char * program_buffer,
         const std::string & compile_opts, size_t bin_size = 0);
