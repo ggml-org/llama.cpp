@@ -622,6 +622,13 @@ endforeach()
 
 target_link_libraries(ggml-base PRIVATE Threads::Threads)
 
+if (CMAKE_SYSTEM_NAME STREQUAL "OS400")
+    target_link_libraries(ggml PRIVATE Threads::Threads)
+    if (TARGET ggml-cpu)
+        target_link_libraries(ggml-cpu PRIVATE Threads::Threads)
+    endif()
+endif()
+
 if (MATH_LIBRARY)
     target_link_libraries(ggml-base PRIVATE ${MATH_LIBRARY})
 elseif (NOT WIN32 AND NOT DEFINED ENV{ONEAPI_ROOT})
