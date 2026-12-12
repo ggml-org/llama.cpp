@@ -799,8 +799,11 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
                 ggml_cuda_flash_attn_ext_mma_f16_may_use_sparse(K->ne[0], V->ne[0], 1, 8) &&
                 ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(cc, dst, 1, 8);
             if (!quantized) {
+                // On L4 and RTX 4090, MMA is faster from 4K for this shape. Three KV heads can still favor VEC.
+                const int64_t mma_min_kv = cc == GGML_CUDA_CC_ADA_LOVELACE && Q->ne[0] == 128 && gqa_ratio == 8 &&
+                        K->ne[2] == 2 && K->type == GGML_TYPE_F16 && V->type == GGML_TYPE_F16 ? 4096 : 8192;
                 if (!sparse_decode && cc >= GGML_CUDA_CC_ADA_LOVELACE && Q->ne[1] == 1 && Q->ne[3] == 1 &&
-                        !(gqa_ratio > 4 && (Q->ne[0] >= 256 || K->ne[1] >= 8192))) {
+                        !(gqa_ratio > 4 && (Q->ne[0] >= 256 || K->ne[1] >= mma_min_kv))) {
                     return BEST_FATTN_KERNEL_VEC;
                 }
             } else if (!sparse_decode) {
