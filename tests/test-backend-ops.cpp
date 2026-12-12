@@ -8862,6 +8862,55 @@ struct test_conv_1d_dw : public test_case {
     }
 };
 
+// verify height-1 ggml_conv_2d_dw_direct matches ggml_conv_1d_dw (im2col + mul_mat)
+struct test_conv_1d_dw_direct : public test_conv_1d_dw {
+    using test_conv_1d_dw::test_conv_1d_dw;
+    mutable int64_t expected_nelems = 0;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "CONV_1D_DW_DIRECT";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    double err(const float * a, const float * b, size_t n) override {
+        if (expected_nelems == 0 || (int64_t) n != expected_nelems) {
+            return test_case::err(a, b, n);
+        }
+        const size_t half = n / 2;
+        return std::max({
+            nmse(a, b, n),
+            nmse(a, b + half, half),
+            nmse(b, b + half, half),
+        });
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * input = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne_input.data());
+        ggml_set_name(input, "input");
+
+        ggml_tensor * kernel = ggml_new_tensor(ctx, type_kernel, 4, ne_kernel.data());
+        ggml_set_name(kernel, "kernel");
+
+        ggml_tensor * out_ref = ggml_conv_1d_dw(ctx, kernel, input, stride, padding, dilation);
+
+        ggml_tensor * knl = ggml_reshape_4d(ctx, kernel, kernel->ne[0], 1, 1, kernel->ne[2]);
+        ggml_tensor * img = ggml_reshape_4d(ctx, input, input->ne[0], 1, input->ne[1], input->ne[2]);
+        ggml_tensor * y   = ggml_conv_2d_dw_direct(ctx, knl, img, stride, 1, padding, 0, dilation, 1);
+        ggml_tensor * out_dir = ggml_reshape_3d(ctx, y, y->ne[0], y->ne[2], y->ne[3]);
+
+        const int64_t ne = ggml_nelements(out_dir);
+        expected_nelems = 2 * ne;
+
+        ggml_tensor * out = ggml_concat(ctx,
+                ggml_reshape_1d(ctx, out_dir, ne),
+                ggml_reshape_1d(ctx, out_ref, ne), 0);
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
 // GGML_OP_CONV_2D_DW
 struct test_conv_2d_dw : public test_case {
     const std::array<int64_t, 4> ne_input;
@@ -13646,6 +13695,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_conv_1d_dw({64, 16, 1, 1}, {3, 1, 16, 1}, kernel_type, 1, 0, 1));
         test_cases.emplace_back(new test_conv_1d_dw({64, 16, 1, 1}, {7, 1, 16, 1}, kernel_type, 1, 3, 1));
         test_cases.emplace_back(new test_conv_1d_dw({97, 33, 1, 1}, {5, 1, 33, 1}, kernel_type, 2, 2, 2));
+    }
+
+    for (ggml_type kernel_type : {GGML_TYPE_F32, GGML_TYPE_F16}) {
+        test_cases.emplace_back(new test_conv_1d_dw_direct({64, 16, 1, 1}, {3, 1, 16, 1}, kernel_type, 1, 0, 1));
+        test_cases.emplace_back(new test_conv_1d_dw_direct({64, 16, 1, 1}, {7, 1, 16, 1}, kernel_type, 1, 3, 1));
+        test_cases.emplace_back(new test_conv_1d_dw_direct({97, 33, 1, 1}, {5, 1, 33, 1}, kernel_type, 2, 2, 2));
+        test_cases.emplace_back(new test_conv_1d_dw_direct({85, 24, 1, 1}, {4, 1, 24, 1}, kernel_type, 1, 0, 3));
     }
 
     test_cases.emplace_back(new test_conv_2d_dw({17, 34, 9, 1}, {3, 3, 1, 9},  GGML_TYPE_F32, 1, 0, 1, false));
