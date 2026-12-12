@@ -9,8 +9,12 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <random>
 #include <regex>
 #include <string>
 #include <thread>
@@ -232,6 +236,300 @@ static void test_server_tokens_prefix_hashes(testing & t) {
         t.assert_equal("block ends inside the image", i_image, a.get_common_prefix_lower(make_mtmd(true, 2).get_prefix_hashes()));
         t.assert_equal("text in place of the image",  (size_t) 0, a.get_common_prefix_lower(make_mtmd(false, 1).get_prefix_hashes()));
     }
+}
+
+//
+// server_prompt_cache_disk
+//
+
+// the prompts share the first n_tokens - 1 tokens when only "last" differs
+static server_prompt_cache_state make_cache_state(size_t n_tokens, llama_token last, size_t size_main) {
+    llama_tokens toks(n_tokens);
+    for (size_t i = 0; i < n_tokens; i++) {
+        toks[i] = 100 + (llama_token) i;
+    }
+    toks.back() = last;
+
+    server_prompt_cache_state res;
+    res.prompt.tokens = server_tokens(toks, false);
+    res.data.main.assign(size_main, (uint8_t) last);
+    res.data.drft.assign(3, 7);
+
+    auto ckpt = std::make_shared<common_prompt_checkpoint>();
+    ckpt->n_tokens  = n_tokens / 2;
+    ckpt->pos_min   = 1;
+    ckpt->pos_max   = (llama_pos) n_tokens / 2;
+    ckpt->data_tgt  = { 1, 2, 3, 4 };
+    ckpt->data_spec = { 5 };
+    res.prompt.checkpoints.push_back(std::move(ckpt));
+
+    return res;
+}
+
+static void test_server_prompt_cache_disk(testing & t) {
+    namespace fs = std::filesystem;
+
+    const size_t n_blk = server_tokens::hash_block_size;
+    const size_t n_tok = 2 * n_blk + 10;
+
+    const fs::path dir = fs::temp_directory_path() / ("test-server-cache-disk-" + std::to_string(std::random_device{}()));
+    fs::create_directories(dir);
+
+    const std::string compat   = "0123456789abcdef";
+    const auto        state    = make_cache_state(n_tok, 1, 1000);
+    const auto &      tokens   = state.prompt.tokens;
+
+    {
+        // a fifth of the available memory is kept as a margin, an unknown available size allows the save
+        t.assert_true("memory, nothing needed",       server_prompt_cache_disk_fits_memory(0, 0));
+        t.assert_true("memory, fits with the margin", server_prompt_cache_disk_fits_memory(80, 100));
+        t.assert_true("memory, too large",           !server_prompt_cache_disk_fits_memory(81, 100));
+        t.assert_true("memory, more than available", !server_prompt_cache_disk_fits_memory(101, 100));
+        t.assert_true("memory, not known",            server_prompt_cache_disk_fits_memory((size_t) 20 << 30, SIZE_MAX));
+        t.assert_true("memory, 20 of 43 GiB",         server_prompt_cache_disk_fits_memory((size_t) 20 << 30, (size_t) 43 << 30));
+        t.assert_true("memory, 20 of 23 GiB",        !server_prompt_cache_disk_fits_memory((size_t) 20 << 30, (size_t) 23 << 30));
+    }
+
+    {
+        // the size that over_limit() compares with the limit: both states with the checkpoints
+        server_prompt_cache cache(1, 0);
+
+        t.assert_equal("state size", 103 + state.prompt.checkpoints.front()->size(), cache.state_size(state.prompt, 100, 3));
+        t.assert_true("under the limit", !cache.over_limit(state.prompt, 100, 3));
+        t.assert_true("over the limit",   cache.over_limit(state.prompt, 1024ull * 1024ull + 1, 0));
+    }
+
+    {
+        const auto other = make_cache_state(n_tok, 2, 1000);
+        t.assert_true("get_hash, same tokens",      tokens.get_hash(n_tok) == tokens.clone().get_hash(n_tok));
+        t.assert_true("get_hash, same prefix",      tokens.get_hash(n_tok - 1) == other.prompt.tokens.get_hash(n_tok - 1));
+        t.assert_true("get_hash, other last token", tokens.get_hash(n_tok) != other.prompt.tokens.get_hash(n_tok));
+        t.assert_true("get_hash, other length",     tokens.get_hash(n_tok) != tokens.get_hash(n_tok - 1));
+        t.assert_true("get_hash, not a chain hash", tokens.get_hash(n_blk) != tokens.get_prefix_hashes()[0]);
+    }
+
+    {
+        server_prompt_cache_disk disk(dir.string(), compat, 0, 0, false);
+        t.assert_equal("empty dir", (size_t) 0, disk.get_entries().size());
+        t.assert_true("save", disk.save(state));
+        t.assert_true("save again", disk.save(state));
+        t.assert_equal("one file", (size_t) 1, disk.get_entries().size());
+        t.assert_equal("size", (size_t) fs::file_size(dir / disk.get_entries().front().name), disk.size());
+    }
+
+    {
+        server_prompt_cache_disk disk(dir.string(), compat, 0, 0, false);
+        t.assert_true("save for the wrapped header", disk.save(make_cache_state(n_tok, 2, 1000)));
+
+        // size_main and size_checkpoints (offsets 40 and 56) grow by 2^63 each: the sizes add up to the size of the file again
+        const fs::path path = dir / disk.get_entries().back().name;
+        std::vector<char> data(fs::file_size(path));
+        std::ifstream in(path, std::ios::binary);
+        in.read(data.data(), data.size());
+        t.assert_true("file is read", in.good());
+        in.close();
+
+        for (const size_t offset : { (size_t) 40, (size_t) 56 }) {
+            uint64_t size = 0;
+            memcpy(&size, data.data() + offset, sizeof(size));
+            size += (uint64_t) 1 << 63;
+            memcpy(data.data() + offset, &size, sizeof(size));
+        }
+
+        std::ofstream out(path, std::ios::binary | std::ios::trunc);
+        out.write(data.data(), data.size());
+        out.close();
+
+        // the header is not trusted, the file is removed by the scan
+        server_prompt_cache_disk disk_new(dir.string(), compat, 0, 0, false);
+        t.assert_equal("wrapped sizes removed by the scan", (size_t) 1, disk_new.get_entries().size());
+        t.assert_true("wrapped sizes deleted", !fs::exists(path));
+    }
+
+    {
+        // the files are found again after a restart
+        server_prompt_cache_disk disk(dir.string(), compat, 0, 0, false);
+        t.assert_equal("scan", (size_t) 1, disk.get_entries().size());
+
+        const auto & entry = disk.get_entries().front();
+        t.assert_equal("n_tokens", n_tok, entry.n_tokens);
+        t.assert_true("hashes", entry.hashes == tokens.get_prefix_hashes());
+
+        const auto other = make_cache_state(n_tok + 50, 2, 10);
+        t.assert_equal("lookup", 2 * n_blk, other.prompt.tokens.get_common_prefix_lower(entry.hashes));
+
+        const size_t n_max = 100000;
+
+        server_prompt_cache_state loaded;
+        t.assert_true("load, not enough shared",  !disk.load(other.prompt.tokens, 2 * n_blk, n_max, loaded));
+        t.assert_true("load, prompt is too long", !disk.load(other.prompt.tokens, 0, n_tok - 1, loaded));
+        t.assert_true("load", disk.load(other.prompt.tokens, 2 * n_blk - 1, n_max, loaded));
+        t.assert_equal("tokens", n_tok, loaded.prompt.tokens.get_common_prefix(tokens));
+        t.assert_equal("tokens size", n_tok, loaded.prompt.tokens.size());
+        t.assert_true("state", loaded.data.main == state.data.main);
+        t.assert_true("draft state", loaded.data.drft == state.data.drft);
+        t.assert_equal("checkpoints", (size_t) 1, loaded.prompt.checkpoints.size());
+
+        const auto & ckpt     = *loaded.prompt.checkpoints.front();
+        const auto & ckpt_ref = *state.prompt.checkpoints.front();
+        t.assert_equal("checkpoint n_tokens", ckpt_ref.n_tokens, ckpt.n_tokens);
+        t.assert_equal("checkpoint pos_min", ckpt_ref.pos_min, ckpt.pos_min);
+        t.assert_equal("checkpoint pos_max", ckpt_ref.pos_max, ckpt.pos_max);
+        t.assert_true("checkpoint data", ckpt.data_tgt == ckpt_ref.data_tgt && ckpt.data_dft.empty() && ckpt.data_spec == ckpt_ref.data_spec);
+
+        // same length, other last token: both are kept
+        t.assert_true("save other", disk.save(make_cache_state(n_tok, 2, 1000)));
+        t.assert_equal("two files", (size_t) 2, disk.get_entries().size());
+
+        // a longer prompt replaces the prompts that are its prefix
+        auto longer = make_cache_state(n_tok, 1, 1000);
+        longer.prompt.tokens.push_back(3);
+        t.assert_true("save longer", disk.save(longer));
+        t.assert_equal("prefix removed", (size_t) 2, disk.get_entries().size());
+        t.assert_equal("longer is the newest", n_tok + 1, disk.get_entries().back().n_tokens);
+    }
+
+    {
+        // a file that is not a cache file is left alone
+        const fs::path path_other = dir / "notes.cache";
+        std::ofstream(path_other) << "not a cache file";
+
+        // another model sees the files but cannot use them
+        server_prompt_cache_disk disk(dir.string(), "fedcba9876543210", 0, 0, false);
+        t.assert_equal("other compat, files", (size_t) 2, disk.get_entries().size());
+        t.assert_equal("other compat, n_tokens", (size_t) 0, disk.get_entries().front().n_tokens);
+        t.assert_true("other compat, size", disk.size() > 2000);
+        t.assert_true("file name", string_starts_with(disk.get_entries().front().name, "0123456789abcdef-") && string_ends_with(disk.get_entries().front().name, ".cache"));
+    }
+
+    {
+        // room for two files of this size
+        server_prompt_cache_disk disk(dir.string(), compat, 4000, 0, false);
+        const std::string oldest = disk.get_entries().front().name;
+
+        t.assert_true("save over the limit", disk.save(make_cache_state(n_tok, 4, 1000)));
+        t.assert_equal("oldest removed", (size_t) 2, disk.get_entries().size());
+        t.assert_true("oldest file removed", !fs::exists(dir / oldest));
+        t.assert_true("too large", !disk.save(make_cache_state(n_tok, 5, 5000)));
+        t.assert_equal("too large, skips counted", (uint64_t) 1, disk.get_stats().n_skips_quota);
+    }
+
+    {
+        // a broken file is removed
+        server_prompt_cache_disk disk(dir.string(), compat, 0, 0, false);
+        const auto & entry = disk.get_entries().front();
+        const fs::path path = dir / entry.name;
+        fs::resize_file(path, fs::file_size(path) - 1);
+
+        // the other file matches the same prompt and is loaded in its place
+        server_prompt_cache_state loaded;
+        t.assert_true("load with a broken file", disk.load(tokens, 0, 100000, loaded));
+        t.assert_equal("broken file removed", (size_t) 1, disk.get_entries().size());
+        t.assert_true("broken file deleted", !fs::exists(path));
+
+        const fs::path path_last = dir / disk.get_entries().front().name;
+        fs::resize_file(path_last, fs::file_size(path_last) - 1);
+        server_prompt_cache_disk disk_new(dir.string(), compat, 0, 0, false);
+        t.assert_equal("broken file removed by the scan", (size_t) 0, disk_new.get_entries().size());
+    }
+
+    t.assert_true("other file is kept", fs::exists(dir / "notes.cache"));
+
+    {
+        // two caches with different models on one directory, both started on an empty directory
+        fs::remove_all(dir);
+        fs::create_directories(dir);
+
+        server_prompt_cache_disk disk_a(dir.string(), compat, 0, 0, false);
+        server_prompt_cache_disk disk_b(dir.string(), "fedcba9876543210", 4000, 0, false);
+
+        t.assert_true("rescan, save a", disk_a.save(make_cache_state(n_tok, 1, 1000)));
+        t.assert_true("rescan, save a again", disk_a.save(make_cache_state(n_tok, 2, 1000)));
+        const std::string oldest = disk_a.get_entries().front().name;
+
+        // b sees the files of a and removes the oldest one to stay under its limit
+        t.assert_true("rescan, save b", disk_b.save(make_cache_state(n_tok, 3, 1000)));
+        t.assert_equal("rescan, b sees all files", (size_t) 2, disk_b.get_entries().size());
+        t.assert_true("rescan, oldest file removed", !fs::exists(dir / oldest));
+
+        // a finds out when it looks for the removed prompt, the other one is still there
+        const auto state_1 = make_cache_state(n_tok, 1, 1000);
+        const auto state_2 = make_cache_state(n_tok, 2, 1000);
+        server_prompt_cache_state loaded;
+        t.assert_true("rescan, removed prompt", !disk_a.load(state_1.prompt.tokens, n_tok - 1, 100000, loaded));
+        t.assert_equal("rescan, a sees all files", (size_t) 2, disk_a.get_entries().size());
+        t.assert_true("rescan, kept prompt", disk_a.load(state_2.prompt.tokens, 0, 100000, loaded));
+        t.assert_equal("rescan, kept prompt tokens", n_tok, loaded.prompt.tokens.get_common_prefix(state_2.prompt.tokens));
+
+        // a file left by a killed server is removed
+        const fs::path path_tmp = dir / (oldest + ".tmp");
+        std::ofstream(path_tmp) << "partial";
+        t.assert_true("rescan, save a after tmp", disk_a.save(make_cache_state(n_tok, 4, 1000)));
+        t.assert_true("rescan, tmp file removed", !fs::exists(path_tmp));
+    }
+
+    {
+        // a state is saved only if its file is larger than the floor
+        fs::remove_all(dir);
+        fs::create_directories(dir);
+
+        server_prompt_cache_disk disk(dir.string(), compat, 0, 0, false);
+        t.assert_true("no floor, small state", disk.save(make_cache_state(n_tok, 6, 1000)));
+        const size_t size_file = disk.get_entries().back().size;
+
+        // the floor is the size of that file, the same prompt with another last token gives a file of the same size
+        server_prompt_cache_disk disk_at(dir.string(), compat, 0, size_file, false);
+        t.assert_true("at the floor",    !disk_at.save(make_cache_state(n_tok, 7, 1000)));
+        t.assert_true("below the floor", !disk_at.save(make_cache_state(n_tok, 8, 500)));
+        t.assert_equal("floor, files", (size_t) 1, disk_at.get_entries().size());
+        t.assert_equal("floor, size",  size_file, disk_at.size());
+        t.assert_equal("floor, saves", (uint64_t) 0, disk_at.get_stats().n_saves);
+        t.assert_equal("floor, skips", (uint64_t) 2, disk_at.get_stats().n_skips_floor);
+
+        server_prompt_cache_disk disk_above(dir.string(), compat, 0, size_file - 1, false);
+        t.assert_true("above the floor", disk_above.save(make_cache_state(n_tok, 7, 1000)));
+        t.assert_equal("above the floor, files", (size_t) 2, disk_above.get_entries().size());
+    }
+
+    {
+        // the skipped saves are counted by reason
+        fs::remove_all(dir);
+        fs::create_directories(dir);
+
+        server_prompt_cache_disk disk(dir.string(), compat, 0, 0, false);
+
+        t.assert_true("short prompt", !disk.save(make_cache_state(n_blk - 1, 1, 10)));
+        t.assert_equal("short, skips", (uint64_t) 1, disk.get_stats().n_skips_short);
+
+        auto state_lora = make_cache_state(n_tok, 2, 10);
+        state_lora.prompt.lora_changed = true;
+        t.assert_true("other lora config", !disk.save(state_lora));
+        t.assert_equal("lora, skips", (uint64_t) 1, disk.get_stats().n_skips_lora);
+        t.assert_equal("skipped, files", (size_t) 0, disk.get_entries().size());
+    }
+
+    {
+        // the check tells what a save does, the state is written only after it
+        fs::remove_all(dir);
+        fs::create_directories(dir);
+
+        server_prompt_cache_disk disk(dir.string(), compat, 0, 0, false);
+
+        const auto state_new = make_cache_state(n_tok, 1, 1000);
+        t.assert_equal("check, new prompt", SERVER_CACHE_DISK_WRITE, disk.check_save(state_new.prompt, 1000, 3));
+        t.assert_equal("check, nothing written", (uint64_t) 0, disk.get_stats().n_saves);
+
+        t.assert_true("write", disk.write(state_new));
+        t.assert_equal("check, file is there", SERVER_CACHE_DISK_EXISTS, disk.check_save(state_new.prompt, 1000, 3));
+        t.assert_equal("check, one file", (size_t) 1, disk.get_entries().size());
+
+        auto state_lora = make_cache_state(n_tok, 2, 10);
+        state_lora.prompt.lora_changed = true;
+        t.assert_equal("check, skipped", SERVER_CACHE_DISK_SKIP, disk.check_save(state_lora.prompt, 10, 3));
+        t.assert_equal("check, skip counted once", (uint64_t) 1, disk.get_stats().n_skips_lora);
+    }
+
+    fs::remove_all(dir);
 }
 
 static void test_server_tokens(testing & t) {
@@ -1172,6 +1470,7 @@ int main(int argc, char ** argv) {
     }
 
     t.test("server_tokens", test_server_tokens);
+    t.test("server_prompt_cache_disk", test_server_prompt_cache_disk);
     t.test("utf8",          test_utf8);
     t.test("sse",           test_sse);
     t.test("json_helpers",  test_json_helpers);
