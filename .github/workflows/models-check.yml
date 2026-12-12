@@ -154,6 +154,11 @@ jobs:
         run: |
           ./build/bin/test-llama-archs --kv-shift
 
+      - name: Test graph reuse
+        id: test_graph_reuse
+        run: |
+          ./build/bin/test-llama-archs --graph-reuse
+
       - name: Test fusion
         id: test_fusion
         run: |
@@ -307,6 +312,11 @@ jobs:
         id: test_kv_shift
         run: |
           ./build/bin/test-llama-archs --kv-shift
+
+      - name: Test graph reuse
+        id: test_graph_reuse
+        run: |
+          ./build/bin/test-llama-archs --graph-reuse
 
       - name: Test archs
         id: test_archs
