@@ -16864,6 +16864,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
+    // iq4_nl mat-vec: m > 8192 takes the small-workgroup path on Intel, and m = 9218
+    // leaves a short last row group (m % 4 != 0). n spans both TPB branches.
+    // Only f32 activations are checked: the CPU reference does not support
+    // iq4_nl weights with f16 src1.
+    for (int64_t m : {9216, 9218}) {
+        for (int64_t n : {1, 5, 8}) {
+            test_cases.emplace_back(new test_mul_mat(GGML_TYPE_IQ4_NL, GGML_TYPE_F32, m, n, 2560, {1, 1}, {1, 1}));
+        }
+    }
+
     return test_cases;
 }
 #ifdef _MSC_VER
