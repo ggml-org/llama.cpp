@@ -132,7 +132,7 @@ void iter_aligned_nonquant(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const uint
             const uint ib = (ibi + col)/QUANT_K; // block index
             ibi += p.ncols;
 
-            const vec4 v = dequantize4_2aligned(ib, iqs, a_offset);
+            const vec4 v = dequantize4_aligned(ib, iqs, a_offset);
 
             // matrix multiplication
             temp[j][n] += dot(v, b);
@@ -164,10 +164,14 @@ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
     if (num_iters * K_PER_ITER * BLOCK_SIZE + K_PER_ITER*tid < p.ncols) {
         num_iters++;
     }
-    int unroll_count = 4;
-    uint unrolled_iters = num_iters & ~(unroll_count - 1);
-
     uint i = 0;
+    int unroll_count;
+    uint unrolled_iters;
+
+    // The four-way unroll makes the FP8 shader large.
+#if !defined(DATA_A_F8_E4M3)
+    unroll_count = 4;
+    unrolled_iters = num_iters & ~(unroll_count - 1);
 
 #if K_PER_ITER == 4
     // If the K dimension is odd, we need lastiter==true on the last iteration
@@ -196,6 +200,7 @@ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
     }
 #if K_PER_ITER == 4
     }
+#endif
 #endif
 
     unroll_count = 2;
