@@ -1193,6 +1193,24 @@ static inline void ggml_deinterleave_f32(
 
 // ggml_compute_forward_mul_mat
 
+static bool ggml_mul_mat_should_copy_src1(
+        const struct ggml_tensor * src1,
+        const enum ggml_type       vec_dot_type,
+        const int                  nth) {
+    if (nth <= 1 || src1->type != vec_dot_type || !ggml_is_contiguous(src1)) {
+        return false;
+    }
+    const int64_t ne10 = src1->ne[0];
+    const int64_t ne11 = src1->ne[1];
+    const int64_t ne12 = src1->ne[2];
+    const int64_t ne13 = src1->ne[3];
+    return ne10 > 0 && ne10 <= 16384 &&
+           ne11 > 0 && ne11 <= 16 &&
+           ne12 > 0 && ne12 <= 16 &&
+           ne13 > 0 && ne13 <= 16 &&
+           ne11*ne12*ne13 <= 16;
+}
+
 static void ggml_compute_forward_mul_mat_one_chunk(
     const struct ggml_compute_params * params,
     struct ggml_tensor * dst,
@@ -1201,7 +1219,8 @@ static void ggml_compute_forward_mul_mat_one_chunk(
     const int64_t ir0_start,
     const int64_t ir0_end,
     const int64_t ir1_start,
-    const int64_t ir1_end) {
+    const int64_t ir1_end,
+    const bool use_wdata) {
 
     const struct ggml_tensor * src0 = dst->src[0];
     const struct ggml_tensor * src1 = dst->src[1];
@@ -1224,7 +1243,7 @@ static void ggml_compute_forward_mul_mat_one_chunk(
         return;
     }
 
-    const void * wdata = (src1->type == vec_dot_type) ? src1->data : params->wdata;
+    const void * wdata = (use_wdata || src1->type != vec_dot_type) ? params->wdata : src1->data;
     const size_t row_size = ggml_row_size(vec_dot_type, ne10);
 
     assert(ne12 % ne02 == 0);
@@ -1465,6 +1484,18 @@ UseGgmlGemm1:;
     #endif
     }
 
+    // copy small same-type src1 onto thread 0 cache lines before the barrier so vec_dot avoids cross-core dirty reads
+    bool use_wdata = false;
+    if (ggml_mul_mat_should_copy_src1(src1, vec_dot_type, nth) && params->wdata != NULL && src1->data != NULL) {
+        const size_t need_bytes = (size_t) (ne11*ne12*ne13) * ggml_row_size(src1->type, ne10);
+        if (need_bytes > 0 && params->wsize >= need_bytes) {
+            if (ith == 0) {
+                memcpy(params->wdata, src1->data, need_bytes);
+            }
+            use_wdata = true;
+        }
+    }
+
     if (ith == 0) {
         // Every thread starts at ith, so the first unprocessed chunk is nth.  This save a bit of coordination right at the start.
         atomic_store_explicit(&params->threadpool->current_chunk, nth, memory_order_relaxed);
@@ -1551,7 +1582,7 @@ UseGgmlGemm2:;
         if ((nr0 % 2 != 0) || (ne11 % 2 != 0) || ((ir0_end - ir0_start) % 2 != 0) || ((ir1_end - ir1_start) % 2 != 0)) {
             num_rows_per_vec_dot = 1;
         }
-        ggml_compute_forward_mul_mat_one_chunk(params, dst, src0->type, num_rows_per_vec_dot, ir0_start, ir0_end, ir1_start, ir1_end);
+        ggml_compute_forward_mul_mat_one_chunk(params, dst, src0->type, num_rows_per_vec_dot, ir0_start, ir0_end, ir1_start, ir1_end, use_wdata);
 
         if (nth >= nchunk0 * nchunk1) {
             break;
@@ -3037,9 +3068,10 @@ struct ggml_cplan ggml_graph_plan(
                     } break;
                 case GGML_OP_MUL_MAT:
                     {
+                        const struct ggml_tensor * src1 = node->src[1];
                         const enum ggml_type vec_dot_type = type_traits_cpu[node->src[0]->type].vec_dot_type;
-                        if (node->src[1]->type != vec_dot_type) {
-                            cur = ggml_row_size(vec_dot_type, ggml_nelements(node->src[1]));
+                        if (src1->type != vec_dot_type || ggml_mul_mat_should_copy_src1(src1, vec_dot_type, n_tasks)) {
+                            cur = ggml_row_size(vec_dot_type, ggml_nelements(src1));
                         }
                         // Workspace for tiled (see tiled.h)
                         cur = GGML_PAD(cur, 64);
