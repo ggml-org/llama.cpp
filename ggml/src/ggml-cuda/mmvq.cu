@@ -728,7 +728,23 @@ static constexpr __host__ __device__ int calc_rows_per_block(ggml_type type, int
     return 1;
 }
 
-template <ggml_type type, int ncols_dst, bool has_fusion, bool small_k = false, bool halve_iters = false>
+// The weights and outputs of MUL_MATs on one src1; matrix m owns the row blocks [m > 0 ? block_end[m - 1] : 0, block_end[m]).
+struct mmvq_group_args {
+    const void * x[MMVQ_MAX_GROUP_SIZE];
+    float      * dst[MMVQ_MAX_GROUP_SIZE];
+    uint32_t     stride_row_x[MMVQ_MAX_GROUP_SIZE];
+    uint32_t     stride_col_dst[MMVQ_MAX_GROUP_SIZE]; // The row count dst->ne[0], also the column stride as dst is contiguous.
+    uint32_t     block_end[MMVQ_MAX_GROUP_SIZE];
+    int          n;
+};
+
+// The group args from the parameter pack of a group mul_mat_vec_q.
+static __device__ __forceinline__ const mmvq_group_args & mmvq_group(const mmvq_group_args & group) {
+    return group;
+}
+
+// For a group launch, group holds the mmvq_group_args (one weight type, 2D src1, no fusion, ids, channels or samples), otherwise it is empty.
+template <ggml_type type, int ncols_dst, bool has_fusion, bool small_k = false, bool halve_iters = false, typename... group_t>
 __launch_bounds__(calc_nwarps(type, ncols_dst, get_device_table_id(), small_k, halve_iters)*ggml_cuda_get_physical_warp_size(), 1)
 static __global__ void mul_mat_vec_q(
         const void * vx_ptr, const void * vy_ptr, const int32_t * ids_ptr, const ggml_cuda_mm_fusion_args_device fusion, float * dst_ptr,
@@ -736,7 +752,17 @@ static __global__ void mul_mat_vec_q(
         uint32_t stride_col_dst, const uint3 channel_ratio, const uint32_t stride_channel_x,
         const uint32_t stride_channel_y, const uint32_t stride_channel_dst, const uint3 sample_ratio,
         const uint32_t stride_sample_x, const uint32_t stride_sample_y, const uint32_t stride_sample_dst,
-        const uint32_t ids_stride) {
+        const uint32_t ids_stride, group_t... group) {
+    constexpr bool is_group = sizeof...(group_t) > 0;
+    static_assert(sizeof...(group_t) <= 1 && !(is_group && has_fusion), "MMVQ groups take one mmvq_group_args and no fusion");
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < GGML_CUDA_CC_VOLTA
+    // groups only run with Volta+ device code (ggml_cuda_mul_mat_vec_q_group_supported), so older archs get a stub
+    if constexpr (is_group) {
+        NO_DEVICE_CODE;
+        return;
+    }
+#endif // defined(__CUDA_ARCH__) && __CUDA_ARCH__ < GGML_CUDA_CC_VOLTA
+
     const void    * GGML_CUDA_RESTRICT vx  = vx_ptr;
     const void    * GGML_CUDA_RESTRICT vy  = vy_ptr;
     const int32_t * GGML_CUDA_RESTRICT ids = ids_ptr;
@@ -752,10 +778,36 @@ static __global__ void mul_mat_vec_q(
 
     constexpr vec_dot_q_cuda_t vec_dot_q_cuda = get_vec_dot_q_cuda(type);
 
+    // in a group, find this block's matrix m, its first block and its row stride
+    uint32_t block0 = 0;
+    [[maybe_unused]] uint32_t group_stride_row_x = 0;
+    if constexpr (is_group) {
+        const mmvq_group_args & args = mmvq_group(group...);
+        int m = 0;
+        while (m < args.n - 1 && blockIdx.x >= args.block_end[m]) {
+            ++m;
+        }
+        block0             = m > 0 ? args.block_end[m - 1] : 0;
+        vx                 = args.x[m];
+        dst                = args.dst[m];
+        stride_col_dst     = args.stride_col_dst[m];
+        group_stride_row_x = args.stride_row_x[m];
+        ids                = nullptr; // groups have no ids, so the ids branch below compiles out
+    }
+
     const     int tid = warp_size*threadIdx.y + threadIdx.x;
-    const     int row0 = rows_per_cuda_block*blockIdx.x;
+    const     int row0 = rows_per_cuda_block*(blockIdx.x - block0);
     const     int blocks_per_row_x = ncols_x / qk;
     constexpr int blocks_per_iter = vdr * nwarps*warp_size / qi;
+
+    // rows past the end of a group matrix read its last row, their results are not written
+    [[maybe_unused]] int row_offset[rows_per_cuda_block];
+    if constexpr (is_group) {
+#pragma unroll
+        for (int i = 0; i < rows_per_cuda_block; ++i) {
+            row_offset[i] = min(row0 + i, int(stride_col_dst) - 1) * int(group_stride_row_x);
+        }
+    }
 
     const bool shared_expert = has_fusion && fusion.shared_up && blockIdx.y == gridDim.y - 1;
     const uint32_t channel_dst = shared_expert ? 0 : blockIdx.y;
@@ -785,6 +837,11 @@ static __global__ void mul_mat_vec_q(
     } else {
         channel_x = shared_expert ? 0 : fastdiv(channel_dst, channel_ratio);
         channel_y = channel_dst;
+    }
+    // zero in a group, which lets the compiler fold the zero channel and sample strides
+    if constexpr (is_group) {
+        channel_y  = 0;
+        sample_dst = 0;
     }
 
     const uint32_t sample_x    = fastdiv(sample_dst, sample_ratio);
@@ -861,7 +918,16 @@ static __global__ void mul_mat_vec_q(
     float tmp_gate[ncols_dst][rows_per_cuda_block] = {{0.0f}};
 
     const block_q8_1 * y = ((const block_q8_1 *) vy) + sample_y*stride_sample_y + channel_y*stride_channel_y;
-    const int kbx_offset = sample_x*stride_sample_x + channel_x*stride_channel_x + row0*stride_row_x;
+    [[maybe_unused]] const int kbx_offset = sample_x*stride_sample_x + channel_x*stride_channel_x + row0*stride_row_x;
+
+    // x block where row i of this block starts
+    const auto x_row = [&](const int i) {
+        if constexpr (is_group) {
+            return row_offset[i];
+        } else {
+            return kbx_offset + i*stride_row_x;
+        }
+    };
 
     for (int kbx = tid / (qi/vdr); kbx < blocks_per_row_x; kbx += blocks_per_iter) {
         const int kby = kbx * (qk/QK8_1); // y block index that aligns with kbx
@@ -878,7 +944,7 @@ static __global__ void mul_mat_vec_q(
             if (kbx_pf < blocks_per_row_x) {
 #pragma unroll
                 for (int i = 0; i < rows_per_cuda_block; ++i) {
-                    const size_t off = (size_t)(kbx_offset + i*stride_row_x + kbx_pf) * ggml_cuda_type_traits<type>::bs;
+                    const size_t off = (size_t)(x_row(i) + kbx_pf) * ggml_cuda_type_traits<type>::bs;
                     ggml_cuda_prefetch_l2((const char *) vx + off);
                     if constexpr (has_fusion) {
                         if (use_gate) {
@@ -895,11 +961,11 @@ static __global__ void mul_mat_vec_q(
 #pragma unroll
             for (int i = 0; i < rows_per_cuda_block; ++i) {
                 tmp[j][i] += vec_dot_q_cuda(
-                    vx, &y[j*stride_col_y + kby], kbx_offset + i*stride_row_x + kbx, kqs);
+                    vx, &y[j*stride_col_y + kby], x_row(i) + kbx, kqs);
                 if constexpr (has_fusion) {
                     if (use_gate) {
                         tmp_gate[j][i] += vec_dot_q_cuda(
-                            vgate, &y[j*stride_col_y + kby], kbx_offset + i*stride_row_x + kbx, kqs);
+                            vgate, &y[j*stride_col_y + kby], x_row(i) + kbx, kqs);
                     }
                 }
             }
@@ -1240,30 +1306,10 @@ static void mul_mat_vec_q_moe_launch(
     }
 }
 
-template <ggml_type type>
-static void mul_mat_vec_q_switch_ncols_dst(
-        const void * vx, const void * vy, const int32_t * ids, const ggml_cuda_mm_fusion_args_device fusion, float * dst,
-        const int ncols_x, const int nrows_x, const int ncols_dst,
-        const int stride_row_x, const int stride_col_y, const int stride_col_dst,
-        const int nchannels_x, const int nchannels_y, const int nchannels_dst,
-        const int stride_channel_x, const int stride_channel_y, const int stride_channel_dst,
-        const int nsamples_x, const int nsamples_dst, const int stride_sample_x, const int stride_sample_y, const int stride_sample_dst,
-        const int ids_stride, cudaStream_t stream) {
-
-    GGML_ASSERT(ncols_x % ggml_blck_size(type) == 0);
-    GGML_ASSERT(ncols_dst <= MMVQ_MAX_BATCH_SIZE);
-
-    const uint3 nchannels_y_fd   = ids ? init_fastdiv_values(nchannels_y) : make_uint3(0, 0, 0);
-    const uint3 channel_ratio_fd = ids ? make_uint3(0, 0, 0)              : init_fastdiv_values(nchannels_dst / nchannels_x);
-    const uint3 sample_ratio_fd  = init_fastdiv_values(nsamples_dst  / nsamples_x);
-
-    const int device = ggml_cuda_get_device();
-    const int                     cc        = ggml_cuda_info().devices[device].cc;
-    const int warp_size = ggml_cuda_info().devices[device].warp_size;
-    const mmvq_parameter_table_id table_id  = get_device_table_id(cc);
-
-    const bool has_ids = ids != nullptr;
-
+// Calls launch with the small_k and halve_iters tags of the ncols_dst == 1 kernel.
+template <ggml_type type, typename launch_t>
+static void mmvq_launch_ncols_dst_1(const int cc, const mmvq_parameter_table_id table_id, const int warp_size, const int ncols_x,
+        const bool has_ids, const launch_t & launch) {
     // How the K loop divides up at the baseline block width, both decisions below use these.
     constexpr int qk                    = ggml_cuda_type_traits<type>::qk;
     constexpr int qi                    = ggml_cuda_type_traits<type>::qi;
@@ -1271,10 +1317,10 @@ static void mul_mat_vec_q_switch_ncols_dst(
     const int     blocks_per_row_x      = ncols_x / qk;
     const int     blocks_per_iter_1warp = vdr * warp_size / qi;
 
-    const auto should_use_small_k = [&](int c_ncols_dst) {
+    const auto should_use_small_k = [&] {
         // When K is small, increase rows_per_block to match nwarps so each warp has more work to do
         // Trigger when the full thread block covers all K blocks in a single loop iteration and few threads remain idle.
-        const int  nwarps = calc_nwarps(type, c_ncols_dst, table_id);
+        const int  nwarps = calc_nwarps(type, 1, table_id);
         bool       use    = nwarps > 1 && blocks_per_row_x < nwarps * blocks_per_iter_1warp;
 
         constexpr std::array<ggml_type, 2> iq_slow_turing = {
@@ -1295,11 +1341,10 @@ static void mul_mat_vec_q_switch_ncols_dst(
         const bool is_nvidia_pascal_older = GGML_CUDA_CC_IS_NVIDIA(cc) && cc < GGML_CUDA_CC_VOLTA;
 
         if (is_nvidia_turing_plus) {
-            if (ncols_dst == 1 &&
-                    std::find(iq_slow_turing.begin(), iq_slow_turing.end(), type) != iq_slow_turing.end()) {
+            if (std::find(iq_slow_turing.begin(), iq_slow_turing.end(), type) != iq_slow_turing.end()) {
                 use = false;
             }
-        } else if ((ncols_dst == 1 && std::find(iq_slow_other.begin(), iq_slow_other.end(), type) != iq_slow_other.end()) ||
+        } else if (std::find(iq_slow_other.begin(), iq_slow_other.end(), type) != iq_slow_other.end() ||
                 (is_nvidia_pascal_older && std::find(slow_pascal.begin(), slow_pascal.end(), type) != slow_pascal.end()) ||
                 GGML_CUDA_CC_IS_RDNA(cc)) {
             use = false;
@@ -1330,6 +1375,44 @@ static void mul_mat_vec_q_switch_ncols_dst(
         return idle * 8 <= iters_wide * 2;
     };
 
+    // Types the table does not promote would compile a second, identical kernel.
+    constexpr bool c_promoted =
+        calc_nwarps(type, 1, MMVQ_PARAMETERS_GB10, false, true) !=
+        calc_nwarps(type, 1, MMVQ_PARAMETERS_GB10, false, false);
+
+    if (should_use_small_k()) {
+        launch(std::true_type{},  std::false_type{});
+    } else if (should_halve_iters()) {
+        launch(std::false_type{}, std::integral_constant<bool, c_promoted>{});
+    } else {
+        launch(std::false_type{}, std::false_type{});
+    }
+}
+
+template <ggml_type type>
+static void mul_mat_vec_q_switch_ncols_dst(
+        const void * vx, const void * vy, const int32_t * ids, const ggml_cuda_mm_fusion_args_device fusion, float * dst,
+        const int ncols_x, const int nrows_x, const int ncols_dst,
+        const int stride_row_x, const int stride_col_y, const int stride_col_dst,
+        const int nchannels_x, const int nchannels_y, const int nchannels_dst,
+        const int stride_channel_x, const int stride_channel_y, const int stride_channel_dst,
+        const int nsamples_x, const int nsamples_dst, const int stride_sample_x, const int stride_sample_y, const int stride_sample_dst,
+        const int ids_stride, cudaStream_t stream) {
+
+    GGML_ASSERT(ncols_x % ggml_blck_size(type) == 0);
+    GGML_ASSERT(ncols_dst <= MMVQ_MAX_BATCH_SIZE);
+
+    const uint3 nchannels_y_fd   = ids ? init_fastdiv_values(nchannels_y) : make_uint3(0, 0, 0);
+    const uint3 channel_ratio_fd = ids ? make_uint3(0, 0, 0)              : init_fastdiv_values(nchannels_dst / nchannels_x);
+    const uint3 sample_ratio_fd  = init_fastdiv_values(nsamples_dst  / nsamples_x);
+
+    const int device = ggml_cuda_get_device();
+    const int                     cc        = ggml_cuda_info().devices[device].cc;
+    const int warp_size = ggml_cuda_info().devices[device].warp_size;
+    const mmvq_parameter_table_id table_id  = get_device_table_id(cc);
+
+    const bool has_ids = ids != nullptr;
+
     if (has_ids && ncols_dst > 1) {
         // Multi-token MUL_MAT_ID path - dedicated MoE kernel
         mul_mat_vec_q_moe_launch<type>(
@@ -1342,35 +1425,20 @@ static void mul_mat_vec_q_switch_ncols_dst(
 
     switch (ncols_dst) {
         case 1: {
-            // static, else MSVC lambda capture breaks the constexpr uses below
-            static constexpr int c_ncols_dst = 1;
-
             // Tag types keep the flags compile-time, so __launch_bounds__ matches what is launched.
             const auto launch = [&](auto small_k_tag, auto halve_iters_tag) {
                 constexpr bool c_small_k = decltype(small_k_tag)::value;
-                // Types the table does not promote would compile a second, identical kernel.
-                constexpr bool c_promoted =
-                    calc_nwarps(type, c_ncols_dst, MMVQ_PARAMETERS_GB10, false, true) !=
-                    calc_nwarps(type, c_ncols_dst, MMVQ_PARAMETERS_GB10, false, false);
+                constexpr bool c_halve_iters = decltype(halve_iters_tag)::value;
 
-                constexpr bool c_halve_iters = decltype(halve_iters_tag)::value && c_promoted;
-
-                const std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst + (fusion.shared_up != nullptr),
+                const std::pair<dim3, dim3> dims = calc_launch_params<type>(1, nrows_x, nchannels_dst + (fusion.shared_up != nullptr),
                                                                               nsamples_dst, warp_size, table_id, c_small_k, c_halve_iters);
-                mul_mat_vec_q_switch_fusion<type, c_ncols_dst, c_small_k, c_halve_iters>(
+                mul_mat_vec_q_switch_fusion<type, 1, c_small_k, c_halve_iters>(
                     vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
                     channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst, sample_ratio_fd,
                     stride_sample_x, stride_sample_y, stride_sample_dst, dims.first, dims.second, 0, ids_stride,
                     stream);
             };
-
-            if (should_use_small_k(c_ncols_dst)) {
-                launch(std::true_type{},  std::false_type{});
-            } else if (should_halve_iters()) {
-                launch(std::false_type{}, std::true_type{});
-            } else {
-                launch(std::false_type{}, std::false_type{});
-            }
+            mmvq_launch_ncols_dst_1<type>(cc, table_id, warp_size, ncols_x, has_ids, launch);
         } break;
         case 2: {
             constexpr int c_ncols_dst = 2;
@@ -1583,6 +1651,163 @@ static void mul_mat_vec_q_switch_type(
             GGML_ABORT("fatal error");
     }
 }
+
+// Grouped MMVQ is only used on NVIDIA GPUs, see ggml_cuda_mul_mat_vec_q_group_supported.
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+
+template <ggml_type type, int c_ncols_dst, bool small_k = false, bool halve_iters = false>
+static void mul_mat_vec_q_group_launch(
+        mmvq_group_args args, const void * vy, const int ncols_x, const int stride_col_y,
+        const int warp_size, const mmvq_parameter_table_id table_id, cudaStream_t stream) {
+    uint32_t nblocks = 0;
+    for (int m = 0; m < args.n; ++m) {
+        nblocks += calc_launch_params<type>(c_ncols_dst, args.stride_col_dst[m], 1, 1, warp_size, table_id, small_k, halve_iters).first.x;
+        args.block_end[m] = nblocks;
+    }
+
+    const dim3 block_nums(nblocks, 1, 1);
+    const dim3 block_dims = calc_launch_params<type>(c_ncols_dst, 1, 1, 1, warp_size, table_id, small_k, halve_iters).second;
+    const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(block_nums, block_dims, 0, stream);
+    // x, dst and their strides come from args, a group has no ids, fusion, channels or samples
+    const uint3 one = init_fastdiv_values(1);
+    ggml_cuda_kernel_launch(mul_mat_vec_q<type, c_ncols_dst, false, small_k, halve_iters, mmvq_group_args>, launch_params,
+        nullptr, vy, nullptr, ggml_cuda_mm_fusion_args_device{}, nullptr, (uint32_t) ncols_x, one, 0u, (uint32_t) stride_col_y, 0u,
+        one, 0u, 0u, 0u, one, 0u, 0u, 0u, 0u, args);
+}
+
+template <ggml_type type>
+static void mul_mat_vec_q_group_switch_ncols_dst(
+        const mmvq_group_args & args, const void * vy, const int ncols_x, const int ncols_dst, const int stride_col_y,
+        cudaStream_t stream) {
+    GGML_ASSERT(ncols_x % ggml_blck_size(type) == 0);
+
+    const int                     device    = ggml_cuda_get_device();
+    const int                     cc        = ggml_cuda_info().devices[device].cc;
+    const int                     warp_size = ggml_cuda_info().devices[device].warp_size;
+    const mmvq_parameter_table_id table_id  = get_device_table_id(cc);
+
+    switch (ncols_dst) {
+        case 1: {
+            const auto launch = [&](auto small_k_tag, auto halve_iters_tag) {
+                constexpr bool c_small_k     = decltype(small_k_tag)::value;
+                constexpr bool c_halve_iters = decltype(halve_iters_tag)::value;
+                mul_mat_vec_q_group_launch<type, 1, c_small_k, c_halve_iters>(args, vy, ncols_x, stride_col_y, warp_size, table_id, stream);
+            };
+            // the kernel flags of each MUL_MAT alone, so the outputs match mul_mat_vec_q_switch_ncols_dst
+            mmvq_launch_ncols_dst_1<type>(cc, table_id, warp_size, ncols_x, /*has_ids =*/ false, launch);
+        } break;
+        case 2: mul_mat_vec_q_group_launch<type, 2>(args, vy, ncols_x, stride_col_y, warp_size, table_id, stream); break;
+        case 3: mul_mat_vec_q_group_launch<type, 3>(args, vy, ncols_x, stride_col_y, warp_size, table_id, stream); break;
+        case 4: mul_mat_vec_q_group_launch<type, 4>(args, vy, ncols_x, stride_col_y, warp_size, table_id, stream); break;
+        case 5: mul_mat_vec_q_group_launch<type, 5>(args, vy, ncols_x, stride_col_y, warp_size, table_id, stream); break;
+        case 6: mul_mat_vec_q_group_launch<type, 6>(args, vy, ncols_x, stride_col_y, warp_size, table_id, stream); break;
+        case 7: mul_mat_vec_q_group_launch<type, 7>(args, vy, ncols_x, stride_col_y, warp_size, table_id, stream); break;
+        case 8: mul_mat_vec_q_group_launch<type, 8>(args, vy, ncols_x, stride_col_y, warp_size, table_id, stream); break;
+        default: GGML_ABORT("fatal error");
+    }
+}
+
+// Calls f with type as an std::integral_constant if MMVQ groups support it, returns whether they do.
+template <typename F>
+static bool mul_mat_vec_q_group_switch_type(const ggml_type type, const F & f) {
+    switch (type) {
+        case GGML_TYPE_Q1_0:    f(std::integral_constant<ggml_type, GGML_TYPE_Q1_0>{});    return true;
+        case GGML_TYPE_Q2_0:    f(std::integral_constant<ggml_type, GGML_TYPE_Q2_0>{});    return true;
+        case GGML_TYPE_Q4_0:    f(std::integral_constant<ggml_type, GGML_TYPE_Q4_0>{});    return true;
+        case GGML_TYPE_Q4_1:    f(std::integral_constant<ggml_type, GGML_TYPE_Q4_1>{});    return true;
+        case GGML_TYPE_Q5_0:    f(std::integral_constant<ggml_type, GGML_TYPE_Q5_0>{});    return true;
+        case GGML_TYPE_Q5_1:    f(std::integral_constant<ggml_type, GGML_TYPE_Q5_1>{});    return true;
+        case GGML_TYPE_Q8_0:    f(std::integral_constant<ggml_type, GGML_TYPE_Q8_0>{});    return true;
+        case GGML_TYPE_MXFP4:   f(std::integral_constant<ggml_type, GGML_TYPE_MXFP4>{});   return true;
+        case GGML_TYPE_Q2_K:    f(std::integral_constant<ggml_type, GGML_TYPE_Q2_K>{});    return true;
+        case GGML_TYPE_Q3_K:    f(std::integral_constant<ggml_type, GGML_TYPE_Q3_K>{});    return true;
+        case GGML_TYPE_Q4_K:    f(std::integral_constant<ggml_type, GGML_TYPE_Q4_K>{});    return true;
+        case GGML_TYPE_Q5_K:    f(std::integral_constant<ggml_type, GGML_TYPE_Q5_K>{});    return true;
+        case GGML_TYPE_Q6_K:    f(std::integral_constant<ggml_type, GGML_TYPE_Q6_K>{});    return true;
+        case GGML_TYPE_IQ2_XXS: f(std::integral_constant<ggml_type, GGML_TYPE_IQ2_XXS>{}); return true;
+        case GGML_TYPE_IQ2_XS:  f(std::integral_constant<ggml_type, GGML_TYPE_IQ2_XS>{});  return true;
+        case GGML_TYPE_IQ2_S:   f(std::integral_constant<ggml_type, GGML_TYPE_IQ2_S>{});   return true;
+        case GGML_TYPE_IQ3_XXS: f(std::integral_constant<ggml_type, GGML_TYPE_IQ3_XXS>{}); return true;
+        case GGML_TYPE_IQ1_S:   f(std::integral_constant<ggml_type, GGML_TYPE_IQ1_S>{});   return true;
+        case GGML_TYPE_IQ1_M:   f(std::integral_constant<ggml_type, GGML_TYPE_IQ1_M>{});   return true;
+        case GGML_TYPE_IQ4_NL:  f(std::integral_constant<ggml_type, GGML_TYPE_IQ4_NL>{});  return true;
+        case GGML_TYPE_IQ4_XS:  f(std::integral_constant<ggml_type, GGML_TYPE_IQ4_XS>{});  return true;
+        case GGML_TYPE_IQ3_S:   f(std::integral_constant<ggml_type, GGML_TYPE_IQ3_S>{});   return true;
+        // not NVFP4: its MUL_MATs always carry a scale in src[2], which groups do not take
+        default:                return false;
+    }
+}
+
+bool ggml_cuda_mul_mat_vec_q_group_supports_type(const ggml_type type) {
+    return mul_mat_vec_q_group_switch_type(type, [](auto) {});
+}
+
+void ggml_cuda_mul_mat_vec_q_group(ggml_backend_cuda_context & ctx, ggml_tensor * const * dsts, const int n) {
+    GGML_ASSERT(n >= 1 && n <= MMVQ_MAX_GROUP_SIZE);
+
+    const ggml_tensor * src1 = dsts[0]->src[1];
+    const int64_t       ne10 = src1->ne[0];
+    const int64_t       ne11 = src1->ne[1];
+    GGML_ASSERT(src1->type == GGML_TYPE_F32 && ggml_is_contiguous(src1));
+    GGML_ASSERT(ne11 <= MMVQ_MAX_BATCH_SIZE && src1->ne[2] == 1 && src1->ne[3] == 1);
+
+    for (int i = 0; i < n; ++i) {
+        const ggml_tensor * src0 = dsts[i]->src[0];
+        GGML_ASSERT(dsts[i]->src[1] == src1 && ggml_is_matrix(src0) && src0->nb[0] == ggml_type_size(src0->type));
+        // the weight padding is not cleared here, see ggml_cuda_mul_mat_vec_q
+        GGML_ASSERT(ggml_backend_buffer_get_usage(src0->buffer) != GGML_BACKEND_BUFFER_USAGE_COMPUTE);
+        GGML_ASSERT(dsts[i]->type == GGML_TYPE_F32 && ggml_is_contiguous(dsts[i]) && dsts[i]->ne[0] == src0->ne[1]);
+    }
+
+    cudaStream_t stream = ctx.stream();
+
+    // src1 is contiguous and 2D, so it is quantized as ne11 rows
+    const int64_t ne10_padded = GGML_PAD(ne10, MATRIX_ROW_PADDING);
+    ggml_cuda_pool_alloc<char> src1_q8_1(ctx.pool(), ne11*ne10_padded * sizeof(block_q8_1)/QK8_1);
+    quantize_row_q8_1_cuda(src1->data, src1->type, src1_q8_1.get(), ne10, ne10, ne10*ne11, ne10*ne11, ne10_padded, ne11, 1, 1, stream);
+
+    // one launch per weight type, in the order of first appearance
+    bool done[MMVQ_MAX_GROUP_SIZE] = {};
+    for (int i = 0; i < n; ++i) {
+        if (done[i]) {
+            continue;
+        }
+        const ggml_type type = dsts[i]->src[0]->type;
+
+        mmvq_group_args args = {};
+        for (int j = i; j < n; ++j) {
+            const ggml_tensor * src0 = dsts[j]->src[0];
+            if (done[j] || src0->type != type) {
+                continue;
+            }
+            args.x[args.n]              = src0->data;
+            args.dst[args.n]            = (float *) dsts[j]->data;
+            args.stride_row_x[args.n]   = src0->nb[1] / ggml_type_size(type);
+            args.stride_col_dst[args.n] = dsts[j]->ne[0];
+            args.n++;
+            done[j] = true;
+        }
+
+        const bool supported = mul_mat_vec_q_group_switch_type(type, [&](auto type_tag) {
+            mul_mat_vec_q_group_switch_ncols_dst<decltype(type_tag)::value>(args, src1_q8_1.get(), ne10, ne11, ne10_padded/QK8_1, stream);
+        });
+        GGML_ASSERT(supported);
+    }
+}
+
+#else // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+
+void ggml_cuda_mul_mat_vec_q_group(ggml_backend_cuda_context & ctx, ggml_tensor * const * dsts, const int n) {
+    GGML_UNUSED_VARS(ctx, dsts, n);
+    GGML_ABORT("MMVQ groups are not supported on HIP and MUSA");
+}
+
+bool ggml_cuda_mul_mat_vec_q_group_supports_type(const ggml_type type) {
+    GGML_UNUSED(type);
+    return false;
+}
+
+#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 
 void ggml_cuda_mul_mat_vec_q(
         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
