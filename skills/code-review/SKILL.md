@@ -48,7 +48,13 @@ These are the patterns that get PRs closed without a full review. Check them fir
 - Is there a prior issue/discussion for this? Features are supposed to start as an issue, not a PR (`CONTRIBUTING.md`). If this is a nontrivial feature with no linked issue, flag it and suggest opening one first.
 - Is it a duplicate of existing/in-flight work? Suggest `gh search prs` / `gh search issues` for the feature. Many closed PRs were duplicates of something already queued.
 - Is it self-contained and single-purpose? Multiple unrelated changes/optimizations bundled together get sent back to be split. Flag unrelated changes and suggest separate PRs.
+- Is the scope as small as it can be? This matters most for routine work, like adding a model or fixing a small bug: change only what the task needs. Each of these areas normally gets its own PR; flag a PR that mixes two of them:
+  - New model support (conversion, `src/models/`, arch and hparams).
+  - ggml backend changes. Exception: new CPU ops needed by a new model can go in the same PR as the model. CUDA, Metal, Vulkan, etc. go in follow-up PRs.
+  - Jinja engine changes (`common/jinja`). These are almost always a dedicated PR, even when a new model needs them.
+- For a new model, the first PR should focus on making it run correctly in the basic case. More complex work, like model state save/load, perf or memory usage improvements, or anything that changes a large part of the code, should go in follow-up PRs.
 - Does it touch multiple ggml backends at once? Initial support should be CPU-only, other backends as follow-ups (`CONTRIBUTING.md`). Flag CUDA/Metal/Vulkan/etc. changes bundled into a feature's first PR.
+- Does it add a new CLI tool (a new binary under `tools/` or `examples/`)? This is a no-go without a prior discussion with maintainers. Each new tool adds significant maintenance work and fragments the UX. Extend an existing tool instead.
 - Does it add a new `ggml_type` / quantization type? That carries a disproportionate maintenance burden and needs the full justification package (GGUF sample upload, perplexity vs FP16/BF16 and similar sizes, KL-divergence data, CPU perf numbers). Absent that, it will be rejected regardless of code quality.
 - Is it invasive - new subsystem, core-API reshaping, changes to shared graph/sampler code that other models don't need? Flag it and suggest a discussion with maintainers before investing further.
 - Does it add a model-specific CLI argument to any binary (`common/arg.cpp`, tools, examples) or conversion script (`convert_*.py`)? Not allowed - model-specific behavior must come from GGUF metadata or be detected automatically, not from a per-model flag.
@@ -90,6 +96,7 @@ Run this whenever the diff adds a new component, subsystem, or piece of infrastr
 See the `add-new-model` skill and `docs/development/HOWTO-add-model.md` for the full workflow; this is the review-time subset that reviewers most often catch:
 
 - Don't branch on `model.arch` when the real dependency is a config/capability value - gate on the hparam/capability, not the architecture enum.
+- Keep the code clean and follow the existing patterns. No hacks or extra branches just to load GGUFs made by a fork or another unofficial converter; only GGUFs from the official conversion scripts are supported.
 - If the model is a close variant of an existing arch, is the delta justified? Prefer reusing or subclassing the existing arch/model class over duplicating it. A near-duplicate class or `src/models/<name>.cpp` will be asked to merge with its sibling.
 - New tensor names go through `tensor_mapping.py`, not ad-hoc name matching.
 - For QKV, split the *activation* with `ggml_view`, not the *weight* tensor; rely on ggml broadcasting instead of manually duplicating tensors.
@@ -131,6 +138,7 @@ Public API changes carry a higher bar than internal ones (`CONTRIBUTING.md`). Re
 - Is the feature within server's defined scope? Check `tools/server/README-dev.md` - out-of-scope features get declined.
 - Security: don't trust client-supplied headers (e.g. `X-Forwarded-For`) or add footguns; things like IP allowlisting belong at a reverse proxy unless there's a trusted-proxy design.
 - Wire new behavior into the existing request/response and checkpoint paths correctly; watch for resource leaks across requests.
+- Keep `server.cpp` clean: it only calls the highest-level functions (route registration, startup, shutdown). Feature logic goes into the matching `server-*.cpp` file, not into `server.cpp`.
 
 ## Llama Chat (`ui/apps/chat/`)
 
@@ -243,7 +251,11 @@ Enforce the `AGENTS.md` / `CONTRIBUTING.md` coding and naming guidelines on ever
 - 4-space indentation, brackets on the same line, `void * ptr`, `int & a`, no trailing whitespace; match the surrounding style.
 - Before pushing the PR, run the code style check and editorconfig check locally (see `.github/workflows/code-style.yml` and `.github/workflows/editorconfig.yml`). If the change touches Python code, also run the Python type check (`.github/workflows/python-type-check.yml`).
 - Reuse existing infrastructure over introducing new components; no new third-party dependencies, extra headers, or files unless clearly justified.
+- Before adding a new source file, check if the feature relates to an existing file. If it does, extend that file. A big file is fine: maintainers refactor periodically, once the feature is mature and the right split is clear.
 - Keep it simple: a simpler change doing 90% is often preferable to a complex one doing 100%. Flag unnecessary templates/fancy STL; basic `for` loops are fine here.
+- Avoid `mutable` unless it is absolutely needed. Flag a `mutable` member used to work around `const` instead of fixing the design.
+- Code shared by many models (graph helpers, `llama-graph`, KV cache, `llama-model` loading, sampling, chat parsing, etc.) can break models other than the target. Do a static check of every caller, and test the affected models with real weights or at least with a slice (see the `slice-model` skill). The PR description must state explicitly which models were tested this way. A missing test or statement is a blocking finding.
+- Perf changes: the PR description must include reproducible steps and full `llama-bench` / `llama-perplexity` (or equivalent) output in a collapsible `<details>` block, plus the hardware and backend used. Flag headline-style or overstated claims, and gains measured on one setup presented as general.
 - Every added line should be something the contributor can explain and defend to a reviewer without AI help - flag anything that looks copied-in without understanding.
 - `Co-authored-by:` must be reserved for human co-authors; AI contributions (claude, cursor, codex, etc.) must use `Assisted-by:`; if this point is violated, it's a blocking finding.
 - Any mentions of Minja must be treated as blocking; see `AGENTS.md` for why.

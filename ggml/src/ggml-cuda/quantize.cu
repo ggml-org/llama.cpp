@@ -2,6 +2,10 @@
 #include "convert.cuh"
 #include <cstdint>
 
+// HIP char4 can contain unsigned plain char. Q8_1 codes must be signed.
+struct alignas(4) mmq_i8x4 { int8_t x, y, z, w; };
+static_assert(sizeof(mmq_i8x4) == 4);
+
 static mmq_q8_1_ds_layout mmq_get_q8_1_ds_layout(const ggml_type type_x) {
     switch (type_x) {
         case GGML_TYPE_Q1_0:
@@ -624,7 +628,7 @@ static __global__ void quantize_mmq_q8_1(
     }
 
     const float d_inv = 127.0f / amax;
-    char4 q;
+    mmq_i8x4 q;
     q.x = roundf(xi.x*d_inv);
     q.y = roundf(xi.y*d_inv);
     q.z = roundf(xi.z*d_inv);
@@ -658,8 +662,7 @@ static __global__ void quantize_mmq_q8_1(
         }
 
         // Write back 4 int8 values as a single 32 bit value for better memory bandwidth:
-        char4 * yqs4 = (char4 *) y[ib].qs;
-        yqs4[iqs/4] = q;
+        ggml_cuda_memcpy_1<4>(y[ib].qs + iqs, &q);
 
         if (ds_layout == MMQ_Q8_1_DS_LAYOUT_D2S6) {
             if (iqs % 16 == 0 && iqs < 96) {
@@ -762,24 +765,23 @@ static __device__ __forceinline__ void quantize_mmq_few_store(const float4 xi, i
     amax = warp_reduce_max<8>(amax);
 
     const float d_inv = amax == 0.0f ? 0.0f : 127.0f / amax;
-    char4 q;
+    mmq_i8x4 q;
     q.x = roundf(xi.x*d_inv);
     q.y = roundf(xi.y*d_inv);
     q.z = roundf(xi.z*d_inv);
     q.w = roundf(xi.w*d_inv);
     const float d = amax == 0.0f ? 0.0f : 1.0f / d_inv;
 
-    // as in quantize_mmq_q8_1: the sum of the quantized values; the int warp_reduce_sum reduces the whole warp on Ampere+
     [[maybe_unused]] float sum = 0.0f;
     if constexpr (ds_layout != MMQ_Q8_1_DS_LAYOUT_D4) {
-        sum = d*warp_reduce_sum<8, true>(float(q.x + q.y + q.z + q.w));
+        sum = d*warp_reduce_sum<8, true>(q.x + q.y + q.z + q.w);
     }
 
     const int s = iu / QK8_1; // sub-block
     const int k = iu % QK8_1; // first value in sub-block
 
     if constexpr (wmma) {
-        ((int *) yg)[(s*MMQ_FEW_WMMA_NCOLS + g)*8 + k/4] = *(const int *) &q;
+        ggml_cuda_memcpy_1<4>((int *) yg + (s*MMQ_FEW_WMMA_NCOLS + g)*8 + k/4, &q);
         if (k == 0) {
             int * ds = (int *) (yg + 8*MMQ_FEW_WMMA_NCOLS*2) + (s*2 + g % 2)*8 + g/2;
             if constexpr (ds_layout == MMQ_Q8_1_DS_LAYOUT_D4) {
@@ -791,7 +793,7 @@ static __device__ __forceinline__ void quantize_mmq_few_store(const float4 xi, i
         return;
     }
 
-    ((int *) (yg + (s/2)*WARP_SIZE + 4*g + (k % 16)/4))[2*(s % 2) + k/16] = *(const int *) &q;
+    ggml_cuda_memcpy_1<4>((int *) (yg + (s/2)*WARP_SIZE + 4*g + (k % 16)/4) + 2*(s % 2) + k/16, &q);
     if (k == 0) {
         int4 * ds = yg + 4*WARP_SIZE + 4*(g/2) + s/2;
         if constexpr (ds_layout == MMQ_Q8_1_DS_LAYOUT_D4) {

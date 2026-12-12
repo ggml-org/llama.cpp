@@ -91,7 +91,7 @@ static inline bool htp_is_hmx_w8a8_weight_type(int wtype) {
            wtype == HTP_TYPE_IQ2_XXS || wtype == HTP_TYPE_Q4_1  ||
            wtype == HTP_TYPE_Q4_K    || wtype == HTP_TYPE_Q5_1  ||
            wtype == HTP_TYPE_Q5_K    || wtype == HTP_TYPE_Q2_K  ||
-           wtype == HTP_TYPE_F8_E4M3;
+           wtype == HTP_TYPE_F8_E4M3 || wtype == HTP_TYPE_IQ4_XS;
 }
 
 static inline uint32_t htp_hmx_w8a8_min_k(int wtype) {
@@ -193,9 +193,10 @@ struct htp_mm_kernel_params {
     struct fastdiv_values div_hmx_n_groups;
     struct fastdiv_values div_n_k_tiles;
 
-    // Fused RMS_NORM_MUL -> HMX activation prep
+    // Fused RMS_NORM_MUL[_GLU] -> activation prep
     float    norm_eps;           // RMSNorm epsilon
     uint8_t  vtcm_wtype;         // Worst-case weight type used for VTCM sizing (enum htp_data_type)
+    uint8_t  norm_glu_op;        // HTP_OP_GLU_* for fused RMS_NORM_MUL_GLU (0 if none; gate at norm_w_idx + 1)
 };
 
 #if defined(__cplusplus)
@@ -473,8 +474,10 @@ struct htp_mm_hvx_vtcm_layout {
     size_t off_src0;          // vtcm_src0 (weight/Wk)
     size_t off_bias;          // vtcm_bias (bias / fused add only)
     size_t off_scale;         // vtcm_scale (fused weight scale)
+    size_t off_norm;          // vtcm_norm (fused RMSNorm weight in F32)
     size_t off_dst;           // vtcm_dst (output scratch)
     size_t off_act_raw;       // vtcm_act_raw (raw activation DMA staging)
+    size_t off_gate_raw;      // vtcm_gate_raw (raw gate DMA staging for norm-glu)
     size_t off_lut;           // vtcm_lut (IQ2_XXS grid + sign tables)
 
     // Cached sizes
@@ -482,8 +485,10 @@ struct htp_mm_hvx_vtcm_layout {
     size_t act_bytes;
     size_t bias_bytes;
     size_t scale_bytes;
+    size_t norm_bytes;
     size_t dst_bytes;
     size_t act_raw_bytes;
+    size_t gate_raw_bytes;
     size_t lut_bytes;
 
     size_t total_bytes;
@@ -786,6 +791,8 @@ static inline void htp_mm_hvx_vtcm_layout_build_ex(
     size_t act_elem_size,
     size_t bias_row_size,
     size_t scale_size,
+    size_t norm_size,
+    size_t gate_elem_size,
     uint32_t n_prefetch,
     bool is_matmul_id,
     bool is_fused_nx
@@ -796,6 +803,9 @@ static inline void htp_mm_hvx_vtcm_layout_build_ex(
     size_t act_sz     = 0;
     size_t bias_sz    = bias_row_size > 0 ? htp_mm_round_up(bias_row_size, 128) : 0;
     const size_t scale_sz = scale_size > 0 ? htp_mm_round_up(scale_size, 128) : 0;
+    const size_t norm_sz  = norm_size > 0 ? htp_mm_round_up(norm_size, 128) : 0;
+    const size_t gate_row_sz = gate_elem_size > 0 ? hex_round_up((size_t) ne10 * gate_elem_size, 128) : 0;
+    const size_t gate_raw_sz = gate_elem_size > 0 ? hex_round_up(gate_row_sz * act_nrows, 128) : 0;
     size_t dst_sz     = 0;
     size_t act_raw_sz = 0;
     const size_t lut_sz = (wtype == HTP_TYPE_IQ2_XXS) ? HTP_IQ2XXS_LUT_BYTES : 0;
@@ -889,6 +899,7 @@ static inline void htp_mm_hvx_vtcm_layout_build_ex(
     VTCM_LAYOUT_ALLOC(off_group_a, off_act, act_sz);
     VTCM_LAYOUT_ALLOC_OPTIONAL(off_group_a, off_bias, bias_sz, bias_sz > 0);
     VTCM_LAYOUT_ALLOC_OPTIONAL(off_group_a, off_scale, scale_sz, scale_sz > 0);
+    VTCM_LAYOUT_ALLOC_OPTIONAL(off_group_a, off_norm, norm_sz, norm_sz > 0);
     VTCM_LAYOUT_ALLOC_OPTIONAL(off_group_a, off_lut, lut_sz, lut_sz > 0);
 
     // Group B: Compute-only buffers (starts at off_group_a)
@@ -900,16 +911,19 @@ static inline void htp_mm_hvx_vtcm_layout_build_ex(
     // Group C: Raw activation staging buffer (overlaps Group B, starts at off_group_a)
     size_t off_group_c = off_group_a;
     VTCM_LAYOUT_ALLOC_OPTIONAL(off_group_c, off_act_raw, act_raw_sz, act_raw_sz > 0);
+    VTCM_LAYOUT_ALLOC_OPTIONAL(off_group_c, off_gate_raw, gate_raw_sz, gate_raw_sz > 0);
     const size_t group_c_size = off_group_c - off_group_a;
 
-    L->src0_bytes    = src0_sz;
-    L->act_bytes     = act_sz;
-    L->bias_bytes    = bias_sz;
-    L->scale_bytes   = scale_sz;
-    L->dst_bytes     = dst_sz;
-    L->act_raw_bytes = act_raw_sz;
-    L->lut_bytes     = lut_sz;
-    L->total_bytes   = off_group_a + hex_smax(group_b_size, group_c_size);
+    L->src0_bytes     = src0_sz;
+    L->act_bytes      = act_sz;
+    L->bias_bytes     = bias_sz;
+    L->scale_bytes    = scale_sz;
+    L->norm_bytes     = norm_sz;
+    L->dst_bytes      = dst_sz;
+    L->act_raw_bytes  = act_raw_sz;
+    L->gate_raw_bytes = gate_raw_sz;
+    L->lut_bytes      = lut_sz;
+    L->total_bytes    = off_group_a + hex_smax(group_b_size, group_c_size);
 }
 
 static inline void htp_mm_hvx_vtcm_layout_build(
@@ -929,7 +943,7 @@ static inline void htp_mm_hvx_vtcm_layout_build(
 ) {
     htp_mm_hvx_vtcm_layout_build_ex(
         L, kernel_type, wtype, ne10, act_nrows, n_hvx,
-        dst_row_size, src0_row_size, act_elem_size, bias_row_size, 0, n_prefetch, is_matmul_id, is_fused_nx
+        dst_row_size, src0_row_size, act_elem_size, bias_row_size, 0, 0, 0, n_prefetch, is_matmul_id, is_fused_nx
     );
 }
 
@@ -944,6 +958,8 @@ static inline bool htp_mm_hvx_solve_vtcm_params_ex(
     size_t act_elem_size,
     size_t bias_row_size,
     size_t scale_size,
+    size_t norm_size,
+    size_t gate_elem_size,
     uint32_t n_prefetch,
     size_t vtcm_budget,
     struct htp_mm_hvx_vtcm_layout * L_out,
@@ -953,7 +969,7 @@ static inline bool htp_mm_hvx_solve_vtcm_params_ex(
     struct htp_mm_hvx_vtcm_layout L;
     htp_mm_hvx_vtcm_layout_build_ex(
         &L, kernel_type, wtype, ne10, act_nrows, n_hvx,
-        dst_row_size, src0_row_size, raw_elem_size, bias_row_size, scale_size, n_prefetch, false, false
+        dst_row_size, src0_row_size, raw_elem_size, bias_row_size, scale_size, norm_size, gate_elem_size, n_prefetch, false, false
     );
 
     if (L.total_bytes <= vtcm_budget) {
@@ -962,7 +978,7 @@ static inline bool htp_mm_hvx_solve_vtcm_params_ex(
         return true;
     }
 
-    const size_t fixed_bytes = L.src0_bytes + L.bias_bytes + L.scale_bytes + L.dst_bytes + L.lut_bytes;
+    const size_t fixed_bytes = L.src0_bytes + L.bias_bytes + L.scale_bytes + L.norm_bytes + L.dst_bytes + L.lut_bytes;
     if (vtcm_budget <= fixed_bytes) {
         return false;
     }
@@ -984,6 +1000,9 @@ static inline bool htp_mm_hvx_solve_vtcm_params_ex(
     if (kernel_type == HTP_MM_KERNEL_HVX_QUANT_ROW || kernel_type == HTP_MM_KERNEL_HVX_QUANT_BLOCK) {
         eff_row_size += htp_mm_act_raw_row_size(ne10, raw_elem_size);
     }
+    if (gate_elem_size > 0) {
+        eff_row_size += hex_round_up((size_t) ne10 * gate_elem_size, 128);
+    }
 
     uint32_t m_chunk = (uint32_t) (avail_act / eff_row_size);
     if (m_chunk > 1) {
@@ -998,14 +1017,14 @@ static inline bool htp_mm_hvx_solve_vtcm_params_ex(
 
     htp_mm_hvx_vtcm_layout_build_ex(
         &L, kernel_type, wtype, ne10, m_chunk, n_hvx,
-        dst_row_size, src0_row_size, raw_elem_size, bias_row_size, scale_size, n_prefetch, false, false
+        dst_row_size, src0_row_size, raw_elem_size, bias_row_size, scale_size, norm_size, gate_elem_size, n_prefetch, false, false
     );
 
     while (m_chunk > 2 && L.total_bytes > vtcm_budget) {
         m_chunk -= 2;
         htp_mm_hvx_vtcm_layout_build_ex(
             &L, kernel_type, wtype, ne10, m_chunk, n_hvx,
-            dst_row_size, src0_row_size, raw_elem_size, bias_row_size, scale_size, n_prefetch, false, false
+            dst_row_size, src0_row_size, raw_elem_size, bias_row_size, scale_size, norm_size, gate_elem_size, n_prefetch, false, false
         );
     }
 
@@ -1013,7 +1032,7 @@ static inline bool htp_mm_hvx_solve_vtcm_params_ex(
         m_chunk = 1;
         htp_mm_hvx_vtcm_layout_build_ex(
             &L, kernel_type, wtype, ne10, m_chunk, n_hvx,
-            dst_row_size, src0_row_size, raw_elem_size, bias_row_size, scale_size, n_prefetch, false, false
+            dst_row_size, src0_row_size, raw_elem_size, bias_row_size, scale_size, norm_size, gate_elem_size, n_prefetch, false, false
         );
     }
 
@@ -1043,7 +1062,7 @@ static inline bool htp_mm_hvx_solve_vtcm_params(
 ) {
     return htp_mm_hvx_solve_vtcm_params_ex(
         kernel_type, wtype, ne10, act_nrows, n_hvx,
-        dst_row_size, src0_row_size, act_elem_size, bias_row_size, 0, n_prefetch, vtcm_budget,
+        dst_row_size, src0_row_size, act_elem_size, bias_row_size, 0, 0, 0, n_prefetch, vtcm_budget,
         L_out, m_chunk_out
     );
 }

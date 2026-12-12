@@ -678,7 +678,10 @@ static void convert_unary_nc_sycl(const void * __restrict__ vx, dst_t * __restri
 
     // decrease global range when it exceeds the max int
     // TODO: Downsample logic is separated from the kernel, a rewrite is desirable
-    int64_t        downsized_workgroup = downsample_sycl_global_range(global_size[0], SYCL_DEQUANTIZE_BLOCK_SIZE);
+    // count every dimension: the range is (ne02*ne03) x ne01 x blocks, so ne01 alone can push it past INT_MAX
+    int64_t        downsized_workgroup = downsample_sycl_global_range(
+        (int64_t) (global_size[0] * global_size[1] * global_size[2]), SYCL_DEQUANTIZE_BLOCK_SIZE);
+    GGML_ASSERT(downsized_workgroup >= 1);
     sycl::range<3> workgroup_size(1, 1, downsized_workgroup);
 
     queue->parallel_for(sycl::nd_range<3>(global_size * workgroup_size, workgroup_size), [=](sycl::nd_item<3> item_ct1) {

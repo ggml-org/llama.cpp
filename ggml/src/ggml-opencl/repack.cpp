@@ -1,5 +1,12 @@
 #include "cl-common.h"
 
+static size_t align_to(size_t value, size_t to_alignment) {
+    GGML_ASSERT(to_alignment && "Invalid alignment (must be non-zero)");
+    GGML_ASSERT((to_alignment & (to_alignment - 1)) == 0 && "to_alignment must be power-of-two");
+
+    return ((value + to_alignment - 1) / to_alignment) * to_alignment;
+}
+
 void ggml_cl_load_kernels_repack(ggml_backend_opencl_context * backend_ctx) {
     cl_int err;
     const std::string & compile_opts = backend_ctx->kernel_compile_opts;
@@ -12,8 +19,14 @@ void ggml_cl_load_kernels_repack(ggml_backend_opencl_context * backend_ctx) {
 #else
         const std::string kernel_src = read_file("cvt.cl");
 #endif
+        // On E17, a printf in one program slows down every kernel built after it
+        // (each launch gets a 1 MB printf buffer). E17 does not need cvt.cl's
+        // printf workaround, so leave it out.
+        const std::string cvt_opts =
+            backend_ctx->adreno_cl_compiler_version.type == E17
+                ? compile_opts + " -DGGML_CL_NO_PRINTF_WA" : compile_opts;
         cl_program prog =
-            build_program_from_source(backend_ctx, kernel_src.c_str(), compile_opts);
+            build_program_from_source(backend_ctx, kernel_src.c_str(), cvt_opts);
 
         CL_CHECK((backend_ctx->repack.kernel_convert_block_q1_0  = clCreateKernel(prog, "kernel_convert_block_q1_0", &err), err));
         CL_CHECK((backend_ctx->repack.kernel_restore_block_q1_0  = clCreateKernel(prog, "kernel_restore_block_q1_0", &err), err));
@@ -1026,7 +1039,7 @@ void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_te
     // buffers for quantized bits and scales, which are then populated by the
     // conversion kernel.
     if (tensor->type == GGML_TYPE_Q4_0) {
-        // Views can't SoA-ify here — parent owns the layout (see q8_0 guard).
+        // Views can't SoA-ify here - parent owns the layout (see q8_0 guard).
         // A view of an AoS tensor (the KV cache, written by a state restore)
         // is written in place.
         if (tensor->view_src != nullptr || !ggml_is_contiguous(tensor)) {

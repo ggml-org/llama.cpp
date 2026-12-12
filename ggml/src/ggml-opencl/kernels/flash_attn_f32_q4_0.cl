@@ -1165,7 +1165,7 @@ __kernel void flash_attn_f32_q4_0_q1_vec_mq_split(
 // split, port of flash_attn_f32_f16_q1_vec_mq_split_c8
 // Requires dp4a + subgroup shuffles
 
-#if defined(FA_HAVE_INT_DOT) && defined(HAS_SUBGROUP_SHUFFLE)
+#if defined(FA_HAVE_INT_DOT) && defined(HAS_SUBGROUP_SHUFFLE) && !defined(FA_NO_C8)
 
 #ifndef FA_CL_C
 #define FA_CL_C 8
