@@ -224,7 +224,8 @@ static std::string format_kernel_params(const htp_opnode & node) {
         const char * mode = (kparams->flags & HTP_SSM_CONV_FLAG_TOKEN_MAJOR)
             ? (kparams->n_t == 1 ? "tok-decode" : "tok-prefill")
             : (kparams->n_t == 1 ? "decode"     : "prefill");
-        snprintf(str, max_size, "%s nhvx %u vtcm %u", mode,
+        const char * l2   = (kparams->flags & HTP_SSM_CONV_FLAG_L2_NORM) ? "+l2norm" : "";
+        snprintf(str, max_size, "%s%s nhvx %u vtcm %u", mode, l2,
                  (unsigned int) kparams->n_hvx, (unsigned int) kparams->vtcm_size);
     } else if (node.opcode == HTP_OP_SSM_SCAN) {
         const auto * kparams = node.kparams<htp_ssm_scan_kernel_params>();
