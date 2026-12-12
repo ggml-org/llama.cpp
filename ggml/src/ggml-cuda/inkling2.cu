@@ -354,8 +354,8 @@ void ggml_cuda_op_depth_mix(ggml_backend_cuda_context & ctx, const ggml_tensor *
 // one block per (rank row, token): the sums of squares of cur and msg and their dot products with the two halves of the row
 template <int block_size>
 static __global__ void loop_ctrl_down_f32(
-        const float * cur, const float * msg, const float * w, float * gate, const int n,
-        const int64_t cur_s1, const int64_t msg_s1, const int64_t w_s1, const int64_t gate_s1, const float eps) {
+        const float * cur, const float * msg, const float * w, float * gate, const int n, const int64_t cur_s0, const int64_t cur_s1,
+        const int64_t msg_s0, const int64_t msg_s1, const int64_t w_s1, const int64_t gate_s1, const float eps) {
     ggml_cuda_pdl_lc();
     const int r   = blockIdx.x;
     const int t   = blockIdx.y;
@@ -365,13 +365,20 @@ static __global__ void loop_ctrl_down_f32(
     const float * xm = msg + t*msg_s1;
     const float * wr = w   + r*w_s1;
 
+    // the token 0 block prefetches the constant row into L2 while the previous kernel runs, one prefetch per 32 byte sector
+    if (t == 0) {
+        for (int k = tid*8; k < 2*n; k += block_size*8) {
+            ggml_cuda_prefetch_l2(wr + k);
+        }
+    }
+
     ggml_cuda_pdl_sync();
 
     float2 ss = make_float2(0.0f, 0.0f);
     float2 dd = make_float2(0.0f, 0.0f);
     for (int i = tid; i < n; i += block_size) {
-        const float c = xc[i];
-        const float m = xm[i];
+        const float c = xc[i*cur_s0];
+        const float m = xm[i*msg_s0];
         ss.x += c*c;
         ss.y += m*m;
         dd.x += wr[i]*c;
@@ -391,12 +398,20 @@ static __global__ void loop_ctrl_down_f32(
 // one warp per (output channel, token): the gain and forget dot products over the rank and the combine
 static __global__ void loop_ctrl_up_f32(
         const float * cur, const float * msg, const float * gate, const float * wg, const float * wf, float * dst,
-        const int n, const int rank, const int64_t cur_s1, const int64_t msg_s1, const int64_t gate_s1,
-        const int64_t wg_s1, const int64_t wf_s1, const int64_t dst_s1) {
+        const int n, const int rank, const int64_t cur_s0, const int64_t cur_s1, const int64_t msg_s0, const int64_t msg_s1,
+        const int64_t gate_s1, const int64_t wg_s1, const int64_t wf_s1, const int64_t dst_s1) {
     ggml_cuda_pdl_lc();
     const int i    = blockIdx.x*blockDim.y + threadIdx.y;
     const int t    = blockIdx.y;
     const int lane = threadIdx.x;
+
+    // the token 0 warps prefetch the constant weight rows into L2 while the down kernel runs, one prefetch per 32 byte sector
+    if (t == 0 && i < n) {
+        for (int k = lane*8; k < rank; k += WARP_SIZE*8) {
+            ggml_cuda_prefetch_l2(wg + i*wg_s1 + k);
+            ggml_cuda_prefetch_l2(wf + i*wf_s1 + k);
+        }
+    }
 
     ggml_cuda_pdl_sync();
     if (i >= n) {
@@ -404,6 +419,8 @@ static __global__ void loop_ctrl_up_f32(
     }
 
     const float * gt = gate + t*gate_s1;
+    const float   c  = cur[t*cur_s1 + i*cur_s0];
+    const float   m  = msg[t*msg_s1 + i*msg_s0];
 
     float g = 0.0f;
     float f = 0.0f;
@@ -416,22 +433,33 @@ static __global__ void loop_ctrl_up_f32(
     f = warp_reduce_sum(f);
 
     if (lane == 0) {
-        const float c = cur[t*cur_s1 + i];
-        const float m = msg[t*msg_s1 + i];
         const float a = __fsub_rn(c, __fmul_rn(tanhf(f), c));
         dst[t*dst_s1 + i] = __fadd_rn(a, __fmul_rn(tanhf(g), m));
     }
 }
 
+// the strides in elements between the channels and the tokens of x, which is [n, T] or [1, n, T]
+static void loop_ctrl_strides(const ggml_tensor * x, const int64_t n, const int64_t T, int64_t & s0, int64_t & s1) {
+    const int d = x->ne[0] == n && x->ne[1] == T ? 0 : 1;
+    GGML_ASSERT(x->type == GGML_TYPE_F32 && x->ne[d] == n && x->ne[d + 1] == T && ggml_nelements(x) == n*T);
+    GGML_ASSERT(x->nb[d] % sizeof(float) == 0 && x->nb[d + 1] % sizeof(float) == 0);
+    s0 = x->nb[d]/sizeof(float);
+    s1 = x->nb[d + 1]/sizeof(float);
+}
+
 void ggml_cuda_op_loop_ctrl(ggml_backend_cuda_context & ctx, const ggml_tensor * cur, const ggml_tensor * msg, float eps,
         const ggml_tensor * w_down, const ggml_tensor * w_gain, const ggml_tensor * w_forget, ggml_tensor * gate, ggml_tensor * dst) {
-    const int64_t n    = cur->ne[0];
-    const int64_t T    = cur->ne[1];
+    const int64_t n    = dst->ne[0];
+    const int64_t T    = dst->ne[1];
     const int64_t rank = w_down->ne[1];
 
-    GGML_ASSERT(cur->nb[0] == sizeof(float) && msg->nb[0] == sizeof(float) && gate->nb[0] == sizeof(float) && dst->nb[0] == sizeof(float));
+    GGML_ASSERT(gate->nb[0] == sizeof(float) && dst->nb[0] == sizeof(float));
     GGML_ASSERT(w_down->ne[0] == 2*n && w_gain->ne[0] == rank && w_forget->ne[0] == rank && w_gain->ne[1] == n && w_forget->ne[1] == n);
     GGML_ASSERT(T <= GGML_CUDA_LOOP_CTRL_MAX_TOKENS);
+
+    int64_t cur_s0, cur_s1, msg_s0, msg_s1;
+    loop_ctrl_strides(cur, n, T, cur_s0, cur_s1);
+    loop_ctrl_strides(msg, n, T, msg_s0, msg_s1);
 
     cudaStream_t stream = ctx.stream();
 
@@ -440,8 +468,7 @@ void ggml_cuda_op_loop_ctrl(ggml_backend_cuda_context & ctx, const ggml_tensor *
         const ggml_cuda_kernel_launch_params params(dim3(rank, T, 1), dim3(block_size, 1, 1), 0, stream);
         ggml_cuda_kernel_launch(loop_ctrl_down_f32<block_size>, params,
                 (const float *) cur->data, (const float *) msg->data, (const float *) w_down->data, (float *) gate->data, (int) n,
-                (int64_t) (cur->nb[1]/sizeof(float)), (int64_t) (msg->nb[1]/sizeof(float)),
-                (int64_t) (w_down->nb[1]/sizeof(float)), (int64_t) (gate->nb[1]/sizeof(float)), eps);
+                cur_s0, cur_s1, msg_s0, msg_s1, (int64_t) (w_down->nb[1]/sizeof(float)), (int64_t) (gate->nb[1]/sizeof(float)), eps);
     }
     {
         const int rows_per_block = 8;
@@ -449,7 +476,74 @@ void ggml_cuda_op_loop_ctrl(ggml_backend_cuda_context & ctx, const ggml_tensor *
         ggml_cuda_kernel_launch(loop_ctrl_up_f32, params,
                 (const float *) cur->data, (const float *) msg->data, (const float *) gate->data,
                 (const float *) w_gain->data, (const float *) w_forget->data, (float *) dst->data, (int) n, (int) rank,
-                (int64_t) (cur->nb[1]/sizeof(float)), (int64_t) (msg->nb[1]/sizeof(float)), (int64_t) (gate->nb[1]/sizeof(float)),
+                cur_s0, cur_s1, msg_s0, msg_s1, (int64_t) (gate->nb[1]/sizeof(float)),
                 (int64_t) (w_gain->nb[1]/sizeof(float)), (int64_t) (w_forget->nb[1]/sizeof(float)), (int64_t) (dst->nb[1]/sizeof(float)));
     }
+}
+
+// one thread per bias row j, keeping its K <= GGML_CUDA_REL_BIAS_MAX_K weights in registers; a block takes the columns in tiles of REL_BIAS_COLS
+// the dot product is full FP32 in k order, while the unfused MUL_MAT may use TF32 in cuBLAS, so the result is not bit-identical
+static constexpr int REL_BIAS_COLS = 8;
+
+static __global__ void rel_bias_f32(const float * w, const float * r, const float * s, float * dst,
+        const int K, const int nrows_w, const int nrows, const int64_t ncols) {
+    __shared__ float r_tile[REL_BIAS_COLS][GGML_CUDA_REL_BIAS_MAX_K];
+    __shared__ float s_tile[REL_BIAS_COLS];
+
+    ggml_cuda_pdl_lc();
+    const int j = blockIdx.x*blockDim.x + threadIdx.x;
+
+    ggml_cuda_pdl_sync();
+    float wj[GGML_CUDA_REL_BIAS_MAX_K];
+#pragma unroll
+    for (int k = 0; k < GGML_CUDA_REL_BIAS_MAX_K; ++k) {
+        wj[k] = k < K && j < nrows_w ? w[(int64_t) j*K + k] : 0.0f;
+    }
+
+    for (int64_t c0 = (int64_t) blockIdx.y*REL_BIAS_COLS; c0 < ncols; c0 += (int64_t) gridDim.y*REL_BIAS_COLS) {
+        const int nc = (int) min((int64_t) REL_BIAS_COLS, ncols - c0);
+
+        __syncthreads();
+        for (int t = threadIdx.x; t < nc*K; t += blockDim.x) {
+            r_tile[t/K][t%K] = r[c0*K + t];
+        }
+        for (int t = threadIdx.x; t < nc; t += blockDim.x) {
+            s_tile[t] = s[c0 + t];
+        }
+        __syncthreads();
+
+        if (j >= nrows) {
+            continue;
+        }
+        for (int c = 0; c < nc; ++c) {
+            float acc = 0.0f;
+#pragma unroll
+            for (int k = 0; k < GGML_CUDA_REL_BIAS_MAX_K; ++k) {
+                if (k < K) {
+                    acc += wj[k]*r_tile[c][k];
+                }
+            }
+            dst[(c0 + c)*nrows + j] = acc - s_tile[c];
+        }
+    }
+}
+
+void ggml_cuda_op_rel_bias(ggml_backend_cuda_context & ctx, const ggml_tensor * w, const ggml_tensor * r, const ggml_tensor * s,
+        ggml_tensor * dst) {
+    GGML_ASSERT(w->type == GGML_TYPE_F32 && r->type == GGML_TYPE_F32 && s->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_is_contiguous(w) && ggml_is_contiguous(r) && ggml_is_contiguous(s) && ggml_is_contiguous(dst));
+
+    const int     K     = (int) w->ne[0];
+    const int     nrows = (int) dst->ne[0];
+    const int64_t ncols = ggml_nrows(dst);
+    GGML_ASSERT(K <= GGML_CUDA_REL_BIAS_MAX_K && r->ne[0] == K && w->ne[1] <= nrows && ggml_nelements(s) == ncols);
+
+    const int  block_size = 64;
+    // grid.y at most the SM count, so with more column tiles than SMs a block reuses the weights in its registers across tiles
+    const int  nsm        = ggml_cuda_info().devices[ctx.device].nsm;
+    const dim3 grid((nrows + block_size - 1)/block_size, (unsigned) std::min<int64_t>((ncols + REL_BIAS_COLS - 1)/REL_BIAS_COLS, nsm), 1);
+
+    const ggml_cuda_kernel_launch_params params(grid, dim3(block_size, 1, 1), 0, ctx.stream());
+    ggml_cuda_kernel_launch(rel_bias_f32, params,
+            (const float *) w->data, (const float *) r->data, (const float *) s->data, (float *) dst->data, K, (int) w->ne[1], nrows, ncols);
 }

@@ -257,23 +257,43 @@ static inline float et_cosf(float x) {
 // FP16 <-> FP32 Conversion Functions
 //******************************************************************************
 
-// Convert FP16 (IEEE 754 half precision) to FP32 (single precision)
-// Uses ET hardware FCVT.PS.F16 instruction for accurate conversion
+// Convert FP16 to FP32 bit pattern in integer code.
+// ET-SoC-1 fcvt.ps.f16 flushes subnormal halves (|x| < 2^-14) to zero,
+// which zeroes quantized weight blocks with small scales.
+static inline uint32_t __attribute__((always_inline)) fp16_to_fp32_bits_slow(uint16_t h) {
+    const uint32_t sign = (uint32_t) (h & 0x8000u) << 16;
+    uint32_t       exp  = (h >> 10) & 0x1Fu;
+    uint32_t       mant = h & 0x3FFu;
+    if (exp == 0x1Fu) {
+        return sign | 0x7F800000u | (mant << 13);
+    }
+    if (mant == 0) {
+        return sign;
+    }
+    exp = 127 - 15 + 1;
+    while ((mant & 0x400u) == 0) {
+        mant <<= 1;
+        exp--;
+    }
+    mant &= 0x3FFu;
+    return sign | (exp << 23) | (mant << 13);
+}
+
+// Fast path for normal halves (exponent 1..30): rebias exponent and shift into place.
+// Kept pure-integer and always_inline so callers with live vector accumulators never emit a call.
+static inline uint32_t __attribute__((always_inline)) fp16_to_fp32_bits(uint16_t h) {
+    const uint32_t e = h & 0x7C00u;
+    if (__builtin_expect(e != 0 && e != 0x7C00u, 1)) {
+        return ((uint32_t) (h & 0x8000u) << 16) | (((uint32_t) (h & 0x7FFFu) + (112u << 10)) << 13);
+    }
+    return fp16_to_fp32_bits_slow(h);
+}
+
 static inline float fp16_to_fp32(uint16_t h) {
-    float         result;
-    unsigned long temp;
-    uint32_t      raw = (uint32_t) h;
-
-    __asm__ volatile(
-        "mova.x.m  %[temp]              \n\t"    // Save current mask state
-        "mov.m.x   m0, x0, 1            \n\t"    // Set mask register m0 to enable element 0
-        "fbcx.ps   %[result], %[raw]    \n\t"    // Broadcast raw FP16 bits into vector register
-        "fcvt.ps.f16 %[result], %[result] \n\t"  // Convert FP16 to FP32
-        "mova.m.x  %[temp]              \n\t"    // Restore mask state
-        : [temp] "=&r"(temp), [result] "=&f"(result)
-        : [raw] "r"(raw));
-
-    return result;
+    const uint32_t bits = fp16_to_fp32_bits(h);
+    float          out;
+    __builtin_memcpy(&out, &bits, sizeof(out));
+    return out;
 }
 
 // Convert FP32 (single precision) to FP16 (IEEE 754 half precision)

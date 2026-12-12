@@ -1,4 +1,4 @@
-import { PWA_FILE_PATHS, SW_CONFIG } from '#lib/constants/index.ts';
+import { HTTP_STATUS, PWA_FILE_PATHS, SW_CONFIG } from '#lib/constants/index.ts';
 import { withBase } from '#lib/utils/base-path.ts';
 import { dev } from '$app/env';
 import { updated } from '$app/state';
@@ -59,7 +59,7 @@ export function usePwa() {
 							}
 						});
 
-						if (resp?.status === 200) {
+						if (resp?.status === HTTP_STATUS.OK) {
 							await r.update();
 						}
 					} catch (e) {

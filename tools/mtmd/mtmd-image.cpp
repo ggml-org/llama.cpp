@@ -919,6 +919,18 @@ mtmd_image_preproc_out mtmd_image_preprocessor_qwen3vl::resize_to(const mtmd_ima
 // mtmd_image_preprocessor_lfm3vl
 //
 
+mtmd_image_preproc_out mtmd_image_preprocessor_lfm3vl::preprocess(const mtmd_image_u8 & img) const {
+    const auto size = img.get_size();
+    const int64_t n_pixels = (int64_t) size.width * size.height;
+    if (hparams.image_input_max_pixels <= 0 || n_pixels <= hparams.image_input_max_pixels) {
+        return mtmd_image_preprocessor_qwen3vl::preprocess(img);
+    }
+    const double scale = std::sqrt((double) hparams.image_input_max_pixels / n_pixels);
+    mtmd_image_u8 capped;
+    img_tool::resize(img, capped, {std::max(1, (int) (size.width * scale)), std::max(1, (int) (size.height * scale))}, RESIZE_ALGO_BICUBIC, PAD_NONE);
+    return mtmd_image_preprocessor_qwen3vl::preprocess(capped);
+}
+
 mtmd_image_size mtmd_image_preprocessor_lfm3vl::target_size(const mtmd_image_size & original_size) const {
     return smart_resize(original_size.width, original_size.height, hparams.patch_size * hparams.n_merge,
                         hparams.image_min_pixels, hparams.image_max_pixels);

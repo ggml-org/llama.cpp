@@ -500,6 +500,7 @@ typedef struct {
     int         weight_stride;
     int         weight_type;
     int         k_valid;
+    int         weight_k_valid;  // flat weight rows hold only this many valid K (0 or >= k: no zero-padding)
     int         dst_stride;
     uint32_t    bias_stride;
     int         dst_cols;

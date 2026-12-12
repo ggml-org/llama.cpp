@@ -17,9 +17,8 @@ export {
 	MENTION_BADGE_FOLDER_ICON_PATHS
 } from '#lib/constants/index.ts';
 
-// `)` is allowed in a path only when not followed by whitespace or `[`,
-// so macOS paths parse while adjacent badges still terminate the match.
-const FILE_MENTION_LINK_SOURCE = String.raw`\[([^\]\n]+?)\]\(file:\/\/((?:[^)\n]|\)(?![\s[]))+)\)`;
+// Parens in a path must be balanced (as in CommonMark), so `Pic (1).png` parses and the first `)` after it ends the link.
+const FILE_MENTION_LINK_SOURCE = String.raw`\[([^\]\n]+?)\]\(file:\/\/((?:[^()\n]|\([^()\n]*\))+)\)`;
 
 export function fileMentionLinkRe(flags = ''): RegExp {
 	return new RegExp(FILE_MENTION_LINK_SOURCE, flags);
@@ -34,8 +33,12 @@ export function containsFileMentionLink(value: string): boolean {
 export function encodeFileLinkPath(path: string): string {
 	return path
 		.split('/')
-		.map((segment) => encodeURIComponent(segment))
+		.map((segment) => encodeURIComponent(segment).replace(/[()]/g, encodeParen))
 		.join('/');
+}
+
+function encodeParen(paren: string): string {
+	return `%${paren.charCodeAt(0).toString(16).toUpperCase()}`;
 }
 
 // Malformed escape sequences fall back to the input unchanged.
