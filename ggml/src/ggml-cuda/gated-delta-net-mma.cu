@@ -436,7 +436,9 @@ enum class gdn_path {
 
 static gdn_path select_gdn_mma_path(int device, const ggml_cuda_gdn_mma_args & a) {
     GGML_ASSERT(device >= 0 && device < GGML_CUDA_MAX_DEVICES);
-    if (!a.eligible || a.H_k != 16 || (a.H != 16 && a.H != 32 && a.H != 48 && a.H != 64) || a.n_tokens < 64 ||
+    // value head h reads key head h % H_k, so H_k can be any divisor of H (e.g. H_k = 8, H = 24 per device with -sm tensor on 2 GPUs)
+    const bool heads_ok = a.H_k > 0 && a.H_k % 8 == 0 && a.H % a.H_k == 0 && a.H % 8 == 0 && a.H <= 64;
+    if (!a.eligible || !heads_ok || a.n_tokens < 64 ||
         a.n_tokens > INT64_MAX - 32 || a.rq3 <= 0 || a.n_seqs <= 0 || a.n_seqs > INT_MAX / (a.H * 4)) {
         return gdn_path::ar;
     }
