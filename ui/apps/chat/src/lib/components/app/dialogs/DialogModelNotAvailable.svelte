@@ -1,6 +1,6 @@
 <script lang="ts">
 	import * as AlertDialog from '@ggml-org/llama-ui/ui/alert-dialog';
-	import { AlertTriangle, ArrowRight } from '@lucide/svelte';
+	import { ArrowRight } from '@lucide/svelte';
 	import { ICON_CLASS_DEFAULT, URL_PARAMS } from '#lib/constants/index.ts';
 	import { goto } from '#lib/utils/navigation.ts';
 	import { page } from '$app/state';
@@ -34,10 +34,7 @@
 <AlertDialog.Root onOpenChange={handleOpenChange} {open}>
 	<AlertDialog.Content class="max-w-lg">
 		<AlertDialog.Header>
-			<AlertDialog.Title class="flex items-center gap-2">
-				<AlertTriangle class="size-icon-lg text-amber-500" />
-				Model Not Available
-			</AlertDialog.Title>
+			<AlertDialog.Title>Model Not Available</AlertDialog.Title>
 
 			<AlertDialog.Description>
 				The requested model could not be found. Select an available model to continue.

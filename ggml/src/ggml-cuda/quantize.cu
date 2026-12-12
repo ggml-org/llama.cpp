@@ -727,10 +727,9 @@ static __device__ __forceinline__ void quantize_mmq_few_store(const float4 xi, i
     q.w = roundf(xi.w*d_inv);
     const float d = amax == 0.0f ? 0.0f : 1.0f / d_inv;
 
-    // as in quantize_mmq_q8_1: the sum of the quantized values; the int warp_reduce_sum reduces the whole warp on Ampere+
     [[maybe_unused]] float sum = 0.0f;
     if constexpr (ds_layout != MMQ_Q8_1_DS_LAYOUT_D4) {
-        sum = d*warp_reduce_sum<8, true>(float(q.x + q.y + q.z + q.w));
+        sum = d*warp_reduce_sum<8, true>(q.x + q.y + q.z + q.w);
     }
 
     const int s = iu / QK8_1; // sub-block
@@ -805,11 +804,13 @@ static __global__ void quantize_mmq_few_q8_1(
 }
 
 // MUL_MAT_ID: block x is the (token, slot) entry, ids are as in mm_ids_helper. Each block finds the pair of its entry in shared memory, block (0, 0) also writes all pairs.
+// A skipped slot has no pair, its dst row is zeroed here.
 // Entry rank r = number of earlier tokens with the same expert, pair = first pair of the expert + r/MMQ_FEW_NCOLS, column = r % MMQ_FEW_NCOLS.
 template <typename src_t, mmq_q8_1_ds_layout ds_layout>
 static __global__ void quantize_mmq_few_id_q8_1(
         const src_t * x_ptr, const int32_t * ids, void * vy_ptr, int * pairs, const int64_t ne00, const int64_t s11, const int64_t s12,
-        const int ne11, const int n_experts, const int n_expert_used, const int64_t si1, const int npairs_max) {
+        const int ne11, const int n_experts, const int n_expert_used, const int64_t si1, const int npairs_max,
+        float * dst, const int nrows_dst, const int64_t stride_channel_dst, const int64_t stride_col_dst) {
     // per expert: bit t set if token t uses it and the index of its first pair; then the total number of pairs
     extern __shared__ unsigned int data_mmq_few_id[];
     unsigned int * tokens = data_mmq_few_id;
@@ -882,11 +883,17 @@ static __global__ void quantize_mmq_few_id_q8_1(
 
     const int     e  = expert_of(blockIdx.x);
     const int64_t i0 = ((int64_t)blockDim.x*blockIdx.y + threadIdx.x)*4;
+    const int     it = blockIdx.x / n_expert_used;
+    const int     is = blockIdx.x % n_expert_used;
+    if (e < 0 && blockIdx.y == 0) {
+        float * dst_row = dst + it*stride_col_dst + is*stride_channel_dst;
+        for (int i = threadIdx.x; i < nrows_dst; i += blockDim.x) {
+            dst_row[i] = 0.0f;
+        }
+    }
     if (e < 0 || i0 >= ne00) {
         return;
     }
-    const int    it = blockIdx.x / n_expert_used;
-    const int    is = blockIdx.x % n_expert_used;
     const float4 xi = quantize_load4(x + it*s12 + (is % ne11)*s11 + i0, 0);
 
     const int r = rank(blockIdx.x, e);
@@ -1012,6 +1019,74 @@ void quantize_mmq_few_nvfp4_cuda(
     });
 }
 
+// A warp converts one unit of 256 values of one column, each thread 8 values. Columns beyond ne1 are zero.
+// The scale is a power of 2, so the FP16 values are the src1 values rounded to 11 bits, without overflow.
+template <typename src_t>
+static __global__ void quantize_mmq_few_f16(
+        const src_t * x_ptr, void * vy_ptr, const int64_t ne00, const int64_t s01, const int64_t s02, const int64_t s03,
+        const int ne1, const int ne2) {
+    ggml_cuda_pdl_lc();
+    const src_t * GGML_CUDA_RESTRICT x  = x_ptr;
+    int4        * GGML_CUDA_RESTRICT vy = (int4 *) vy_ptr;
+    const int64_t i0 = ((int64_t)blockDim.x*blockIdx.y + threadIdx.x)*8;
+
+    if (i0 >= ne00) { // ne00 % QK_K == 0, so all threads of a warp return
+        return;
+    }
+    ggml_cuda_pdl_sync();
+
+    const int64_t i2 = blockIdx.z % ne2;
+    const int64_t i3 = blockIdx.z / ne2;
+    float4 lo = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float4 hi = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    if ((int) blockIdx.x < ne1) {
+        const src_t * xc = x + i3*s03 + i2*s02 + blockIdx.x*s01;
+        lo = quantize_load4(xc + i0, 0);
+        hi = quantize_load4(xc + i0, 1);
+    }
+
+    float amax = fmaxf(fmaxf(fmaxf(fabsf(lo.x), fabsf(lo.y)), fmaxf(fabsf(lo.z), fabsf(lo.w))),
+                       fmaxf(fmaxf(fabsf(hi.x), fabsf(hi.y)), fmaxf(fabsf(hi.z), fabsf(hi.w))));
+    amax = warp_reduce_max<WARP_SIZE>(amax);
+
+    // amax/d in [2^14, 2^15) for amax in [2^-110, 2^128), e is the exponent of amax
+    const int   e     = min(max((__float_as_int(amax) >> 23) - 127, -110), 127);
+    const float d_inv = amax > 0.0f ? __int_as_float((127 + 14 - e) << 23) : 0.0f;
+    const float d     = amax > 0.0f ? __int_as_float((127 - 14 + e) << 23) : 0.0f;
+
+    __align__(16) half2 h[4];
+    h[0] = __floats2half2_rn(lo.x*d_inv, lo.y*d_inv);
+    h[1] = __floats2half2_rn(lo.z*d_inv, lo.w*d_inv);
+    h[2] = __floats2half2_rn(hi.x*d_inv, hi.y*d_inv);
+    h[3] = __floats2half2_rn(hi.z*d_inv, hi.w*d_inv);
+
+    const int g  = blockIdx.x % MMQ_FEW_NCOLS; // column in group
+    const int iv = threadIdx.x % WARP_SIZE;    // the values [8iv, 8iv + 8) of the unit
+    const int b  = iv / 8;                     // block of 64 values
+    const int t  = (iv % 8) / 2;
+    const int q  = iv % 2;
+    int4 * yg = vy + ((blockIdx.z*(ne00/QK_K) + i0/QK_K)*(gridDim.x/MMQ_FEW_NCOLS) + blockIdx.x/MMQ_FEW_NCOLS)*MMQ_FEW_F16_INT4;
+    yg[(2*b + q)*WARP_SIZE + 4*g + t] = *(const int4 *) h;
+    if (iv == 0) {
+        ((float *) (yg + 8*WARP_SIZE))[g] = d;
+    }
+}
+
+void quantize_mmq_few_f16_cuda(
+        const void * x, const ggml_type type_src1, void * vy, const int64_t ne00, const int64_t s01, const int64_t s02, const int64_t s03,
+        const int64_t ne1, const int64_t ne2, const int64_t ne3, cudaStream_t stream) {
+    GGML_ASSERT(ne00 % QK_K == 0);
+
+    const int64_t block_num_y = (ne00 + 8*CUDA_QUANTIZE_BLOCK_SIZE_MMQ - 1) / (8*CUDA_QUANTIZE_BLOCK_SIZE_MMQ);
+    const dim3 num_blocks(GGML_PAD(ne1, MMQ_FEW_NCOLS), block_num_y, ne2*ne3);
+    const dim3 block_size(CUDA_QUANTIZE_BLOCK_SIZE_MMQ, 1, 1);
+    const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(num_blocks, block_size, 0, stream);
+    quantize_launch_typed(x, type_src1, [&](auto * x_t) {
+        using src_t = std::remove_cv_t<std::remove_pointer_t<decltype(x_t)>>;
+        ggml_cuda_kernel_launch(quantize_mmq_few_f16<src_t>, launch_params, x_t, vy, ne00, s01, s02, s03, (int) ne1, (int) ne2);
+    });
+}
+
 void quantize_mmq_few_q8_1_cuda(
         const void * x, const ggml_type type_src1, void * vy, const mmq_q8_1_ds_layout ds_layout, const bool nvfp4_order, const int64_t ne00, const int64_t s01, const int64_t s02, const int64_t s03,
         const int64_t ne1, const int64_t ne2, const int64_t ne3, cudaStream_t stream) {
@@ -1031,7 +1106,8 @@ void quantize_mmq_few_wmma_q8_1_cuda(
 template <typename src_t>
 static void quantize_mmq_few_id_q8_1_cuda(
         const src_t * x, const int32_t * ids, void * vy, int * pairs, const mmq_q8_1_ds_layout ds_layout, const int64_t ne00, const int64_t s11, const int64_t s12,
-        const int64_t ne11, const int64_t n_experts, const int64_t n_expert_used, const int64_t n_tokens, const int64_t si1, const int64_t npairs_max, cudaStream_t stream) {
+        const int64_t ne11, const int64_t n_experts, const int64_t n_expert_used, const int64_t n_tokens, const int64_t si1, const int64_t npairs_max,
+        float * dst, const int64_t nrows_dst, const int64_t stride_channel_dst, const int64_t stride_col_dst, cudaStream_t stream) {
     GGML_ASSERT(ne00 % QK_K == 0);
     GGML_ASSERT(n_tokens <= 32); // one bit per token
 
@@ -1044,11 +1120,13 @@ static void quantize_mmq_few_id_q8_1_cuda(
     switch (ds_layout) {
         case MMQ_Q8_1_DS_LAYOUT_D4:
             ggml_cuda_kernel_launch(quantize_mmq_few_id_q8_1<src_t, MMQ_Q8_1_DS_LAYOUT_D4>, launch_params,
-                x, ids, vy, pairs, ne00, s11, s12, (int) ne11, (int) n_experts, (int) n_expert_used, si1, (int) npairs_max);
+                x, ids, vy, pairs, ne00, s11, s12, (int) ne11, (int) n_experts, (int) n_expert_used, si1, (int) npairs_max,
+                dst, (int) nrows_dst, stride_channel_dst, stride_col_dst);
             break;
         case MMQ_Q8_1_DS_LAYOUT_DS4:
             ggml_cuda_kernel_launch(quantize_mmq_few_id_q8_1<src_t, MMQ_Q8_1_DS_LAYOUT_DS4>, launch_params,
-                x, ids, vy, pairs, ne00, s11, s12, (int) ne11, (int) n_experts, (int) n_expert_used, si1, (int) npairs_max);
+                x, ids, vy, pairs, ne00, s11, s12, (int) ne11, (int) n_experts, (int) n_expert_used, si1, (int) npairs_max,
+                dst, (int) nrows_dst, stride_channel_dst, stride_col_dst);
             break;
         default:
             GGML_ABORT("fatal error");
@@ -1057,9 +1135,11 @@ static void quantize_mmq_few_id_q8_1_cuda(
 
 void quantize_mmq_few_id_q8_1_cuda(
         const void * x, const ggml_type type_src1, const int32_t * ids, void * vy, int * pairs, const mmq_q8_1_ds_layout ds_layout, const int64_t ne00, const int64_t s11, const int64_t s12,
-        const int64_t ne11, const int64_t n_experts, const int64_t n_expert_used, const int64_t n_tokens, const int64_t si1, const int64_t npairs_max, cudaStream_t stream) {
+        const int64_t ne11, const int64_t n_experts, const int64_t n_expert_used, const int64_t n_tokens, const int64_t si1, const int64_t npairs_max,
+        float * dst, const int64_t nrows_dst, const int64_t stride_channel_dst, const int64_t stride_col_dst, cudaStream_t stream) {
     quantize_launch_typed(x, type_src1, [&](auto * x_t) {
-        quantize_mmq_few_id_q8_1_cuda(x_t, ids, vy, pairs, ds_layout, ne00, s11, s12, ne11, n_experts, n_expert_used, n_tokens, si1, npairs_max, stream);
+        quantize_mmq_few_id_q8_1_cuda(x_t, ids, vy, pairs, ds_layout, ne00, s11, s12, ne11, n_experts, n_expert_used, n_tokens, si1, npairs_max,
+            dst, nrows_dst, stride_channel_dst, stride_col_dst, stream);
     });
 }
 

@@ -494,7 +494,7 @@ extern char ** environ;
 
 // a pipe no concurrent spawn inherits
 static bool subprocess_pipe(int fd[2]) {
-#if defined(__APPLE__)
+#if defined(__APPLE__) || defined(_AIX)
     if (pipe(fd) != 0) {
         return false;
     }
