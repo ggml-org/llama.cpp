@@ -34,6 +34,8 @@ The files read and modified, the searches and the commands run are listed after 
 	FINISH_CUT: 'length',
 	MAX_BUDGET_PERCENT: 100,
 	MIN_BUDGET_PERCENT: 1,
+	// Non-ASCII characters (such as CJK scripts) pack denser per token than ASCII prose.
+	NON_ASCII_CHARS_PER_TOKEN: 1.5,
 	// Steps a compaction keeps as written after the context overflowed a run: their sizes were
 	// guessed too low, so all but the latest are summarized.
 	OVERFLOW_KEPT_STEPS: 1,
@@ -46,6 +48,8 @@ The files read and modified, the searches and the commands run are listed after 
 	// bare conversation id can never reattach it as a chat turn.
 	STREAM_ID_PREFIX: `compact${CONVERSATION_ID_SEPARATOR}`,
 	SUMMARY_PLACEHOLDER,
+	// End thinking at token 0 during compaction so the cached prompt prefix stays intact.
+	SUMMARY_THINKING_BUDGET_TOKENS: 0,
 	// What a run reports when the output limit cut a tool call before it finished.
 	TOOL_CALL_CUT_ERROR:
 		'The response reached its output limit in the middle of a tool call, so the call did not run. Raise Max tokens in Settings and try again.'

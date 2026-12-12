@@ -24,7 +24,8 @@ import {
 	MessageRole,
 	MessageType,
 	ReasoningEffort,
-	StreamConnectionState
+	StreamConnectionState,
+	ToolChoice
 } from '#lib/enums/index.ts';
 import { extensions } from '#lib/extensions/index.ts';
 import { ChatService } from '#lib/services/chat.service.ts';
@@ -1961,7 +1962,10 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 						this.processing.applyStreamTimings(timings, promptProgress, convId);
 					},
 					stream: true,
+					// End thinking at token 0 and disable tool parsing while keeping the prompt prefix intact for KV cache reuse.
+					thinkingBudgetTokens: COMPACTION.SUMMARY_THINKING_BUDGET_TOKENS,
 					timings_per_token: true,
+					toolChoice: request.tools?.length ? ToolChoice.NONE : undefined,
 					tools: request.tools
 				},
 				// Registered under the prefixed identity: the visibility kick

@@ -7,6 +7,15 @@ export enum ToolCallType {
 	FUNCTION = 'function'
 }
 
+/**
+ * OpenAI-compatible tool_choice wire values.
+ */
+export enum ToolChoice {
+	AUTO = 'auto',
+	NONE = 'none',
+	REQUIRED = 'required'
+}
+
 /** Types of sections in agentic content display: the harness's trace step types. */
 export { TraceStepType as AgenticSectionType } from '@ggml-org/llama-harness';
 
