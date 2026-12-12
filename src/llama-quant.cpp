@@ -287,6 +287,8 @@ static void llama_tensor_dequantize_impl(ggml_type type,
 // do we allow this tensor to be quantized?
 static bool tensor_allows_quantization(const llama_model_quantize_params * params, llm_arch arch, const ggml_tensor * tensor) {
     if (params->only_copy) { return false; }
+    // Preserve the original MXFP8 Engram bytes, despite the reference encoder.
+    if (tensor->type == GGML_TYPE_MXFP8) { return false; }
 
     // quantize only 2D+ tensors (matrices, experts, conv kernels)
     if (ggml_n_dims(tensor) < 2) { return false; }

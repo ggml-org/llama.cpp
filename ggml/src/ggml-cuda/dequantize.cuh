@@ -1,6 +1,15 @@
 #include "common.cuh"
 #include "convert.cuh"
 
+// Gather-only MXFP8 Engram block: E8M0 scale, then 32 E4M3 values.
+static __device__ __forceinline__ void dequantize_mxfp8(
+        const void * vx, const int64_t ib, const int iqs, float2 & v) {
+    const block_mxfp8 * x = (const block_mxfp8 *) vx;
+    const float scale = x[ib].e == 0xFF ? NAN : ggml_cuda_e8m0_to_fp32(x[ib].e);
+    v.x = ggml_cuda_f8_e4m3_to_fp32(x[ib].qs[iqs    ]) * scale;
+    v.y = ggml_cuda_f8_e4m3_to_fp32(x[ib].qs[iqs + 1]) * scale;
+}
+
 static __device__ __forceinline__ void dequantize_q1_0(const void * vx, const int64_t ib, const int iqs, float2 & v){
     const block_q1_0 * x = (const block_q1_0 *) vx;
 

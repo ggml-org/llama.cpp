@@ -217,6 +217,12 @@ typedef struct {
     uint8_t qs[QK_MXFP4/2];
 } block_mxfp4;
 static_assert(sizeof(block_mxfp4) == sizeof(uint8_t) + QK_MXFP4/2, "wrong mxfp4 block size/padding");
+#define QK_MXFP8 32
+typedef struct {
+    uint8_t e; // E8M0 exponent shared by 32 OCP E4M3 values
+    uint8_t qs[QK_MXFP8];
+} block_mxfp8;
+static_assert(sizeof(block_mxfp8) == 33, "wrong mxfp8 block size/padding");
 
 #define QK_NVFP4 64
 #define QK_NVFP4_SUB 16  // sub-block size for per-group scales
