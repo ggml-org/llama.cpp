@@ -5537,10 +5537,11 @@ struct test_dsv4_hc_post : public test_dsv4_hc {
 struct test_dsv4_hc_weights : public test_case {
     const int64_t n_embd;
     const int64_t n_tokens;
-    const bool    add_self; // ADD(m, m) of the MUL output, must not be fused
+    const bool    add_self;   // ADD(m, m) of the MUL output, must not be fused
+    const bool    pre_shared; // the HC_PRE weights have another use, so HC_PRE must not compute them
 
-    test_dsv4_hc_weights(int64_t n_embd = 31, int64_t n_tokens = 17, bool add_self = false)
-        : n_embd(n_embd), n_tokens(n_tokens), add_self(add_self) {}
+    test_dsv4_hc_weights(int64_t n_embd = 31, int64_t n_tokens = 17, bool add_self = false, bool pre_shared = false)
+        : n_embd(n_embd), n_tokens(n_tokens), add_self(add_self), pre_shared(pre_shared) {}
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
@@ -5548,7 +5549,7 @@ struct test_dsv4_hc_weights : public test_case {
     }
 
     std::string vars() override {
-        return VARS_TO_STR3(n_embd, n_tokens, add_self);
+        return VARS_TO_STR4(n_embd, n_tokens, add_self, pre_shared);
     }
 
     bool run_whole_graph() override { return true; }
@@ -5573,6 +5574,9 @@ struct test_dsv4_hc_weights : public test_case {
 
         ggml_tensor * comb = ggml_dsv4_hc_comb(ctx, mixes, scale, base, 1e-6f, 4);
         ggml_tensor * out  = ggml_dsv4_hc_post(ctx, ggml_dsv4_hc_pre(ctx, x, w[0]), x, w[1], comb);
+        if (pre_shared) {
+            out = ggml_add(ctx, out, ggml_sum(ctx, w[0]));
+        }
         ggml_set_name(out, "out");
         return out;
     }
@@ -13078,6 +13082,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_dsv4_hc_weights(31,   n_tokens));
         test_cases.emplace_back(new test_dsv4_hc_weights(4096, n_tokens));
         test_cases.emplace_back(new test_dsv4_hc_weights(31,   n_tokens, true));
+        test_cases.emplace_back(new test_dsv4_hc_weights(31,   n_tokens, false, true));
     }
     test_cases.emplace_back(new test_dsv4_hc_post(1, 1));
     test_cases.emplace_back(new test_dsv4_hc_post(31, 17));
