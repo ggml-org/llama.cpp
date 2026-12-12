@@ -508,6 +508,32 @@ def test_chat_input_special_eos_at_end(chat_input_special, monkeypatch):
     assert prompt.endswith("</s>")
 
 
+def test_chat_input_special_continue_final_message():
+    global server
+    server.jinja = True
+    server.chat_template_file = "../../../models/templates/Qwen-Qwen3-0.6B.jinja"
+    n_prompt = {}
+    for chat_input_special in [True, False]:
+        server.chat_input_special = chat_input_special
+        server.start()
+        for text in ["Hello</s>world", "Hello world"]:
+            # the last assistant message is continued, not closed by the template
+            res = server.make_request("POST", "/chat/completions", data={
+                "max_tokens": 1,
+                "messages": [
+                    {"role": "user", "content": "Hi"},
+                    {"role": "assistant", "content": text},
+                ],
+            })
+            assert res.status_code == 200
+            n_prompt[(chat_input_special, text)] = res.body["usage"]["prompt_tokens"]
+        server.stop()
+    # compare with a message without special tokens, so other count changes from the flag cancel out
+    delta_special = n_prompt[(False, "Hello</s>world")] - n_prompt[(True, "Hello</s>world")]
+    delta_plain   = n_prompt[(False, "Hello world")]    - n_prompt[(True, "Hello world")]
+    assert delta_special > delta_plain
+
+
 def test_logit_bias():
     global server
     server.start()

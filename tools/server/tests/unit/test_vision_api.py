@@ -105,6 +105,7 @@ def test_vision_chat_completion(prompt, image_url, success, re_content):
 @pytest.mark.parametrize("chat_input_special", [True, False])
 def test_vision_chat_completion_input_special(chat_input_special):
     global server
+    server.jinja = True
     server.chat_input_special = chat_input_special
     server.start()
     res = server.make_request("POST", "/chat/completions", data={
