@@ -1368,6 +1368,7 @@ private:
 
         try {
             decision.init(model_tgt);
+            decision.n_spans_max = llama_n_spans_max(ctx_tgt);
         } catch (const std::exception & e) {
             SRV_ERR("failed to init decision model: %s\n", e.what());
             return false;
