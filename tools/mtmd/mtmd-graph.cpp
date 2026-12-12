@@ -931,6 +931,10 @@ std::unique_ptr<mtmd_graph> mtmd_get_graph_builder(mtmd_subcontext * ctx, const 
              {
                 builder = std::make_unique<mtmd_graph_deepseekocr2>(ctx, img);
             } break;
+        case PROJECTOR_TYPE_DEEPSEEKVL2:
+            {
+                builder = std::make_unique<mtmd_graph_deepseekvl2>(ctx, img);
+            } break;
         case PROJECTOR_TYPE_LFM2A:
         case PROJECTOR_TYPE_D1OMNI_A:
             {

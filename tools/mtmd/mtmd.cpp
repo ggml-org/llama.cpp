@@ -1383,6 +1383,12 @@ struct mtmd_context {
                     img_end = "<image|>";
                     image_preproc = std::make_unique<mtmd_image_preprocessor_dyn_size>(models.v.get());
                 } break;
+            case PROJECTOR_TYPE_DEEPSEEKVL2:
+                {
+                    // global view first, then the tile rows
+                    image_preproc = std::make_unique<mtmd_image_preprocessor_deepseekvl2>(models.v.get());
+                    ov_img_first = true;
+                } break;
             case PROJECTOR_TYPE_DEEPSEEKOCR:
             case PROJECTOR_TYPE_DEEPSEEKOCR2:
                 {

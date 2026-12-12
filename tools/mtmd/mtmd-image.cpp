@@ -1665,6 +1665,46 @@ mtmd_image_preproc_out mtmd_image_preprocessor_deepseek41v::preprocess(const mtm
     return out;
 }
 
+mtmd_image_preproc_out mtmd_image_preprocessor_deepseekvl2::preprocess(const mtmd_image_u8 & img) const {
+    GGML_ASSERT(!hparams.image_res_candidates.empty());
+    const int tile_size = hparams.image_size;
+    mtmd_image_preproc_out output;
+
+    mtmd_image_u8 overview;
+    img_tool::resize(img, overview, {tile_size, tile_size}, hparams.image_resize_algo, PAD_NEAREST, hparams.image_pad_color);
+    output.append_overview(hparams, overview, true);
+    output.overview.add_viewsep = true;
+
+    // there is always at least one tile, even for a small image
+    const mtmd_image_size best = select_best_resolution(img.get_size(), hparams.image_res_candidates);
+    const int grid_w = best.width  / tile_size;
+    const int grid_h = best.height / tile_size;
+
+    mtmd_image_u8 refined;
+    img_tool::resize(img, refined, best, hparams.image_resize_algo, PAD_NEAREST, hparams.image_pad_color);
+
+    // stack the tiles of one row on Y so the graph stitches the row in one pass
+    for (int row = 0; row < grid_h; row++) {
+        mtmd_image_u8 row_img;
+        row_img.set_size({tile_size, tile_size * grid_w}, refined.is_placeholder());
+        if (!refined.is_placeholder()) {
+            for (int col = 0; col < grid_w; col++) {
+                for (int py = 0; py < tile_size; py++) {
+                    for (int px = 0; px < tile_size; px++) {
+                        row_img.set_pixel(px, col * tile_size + py, refined.get_pixel(col * tile_size + px, row * tile_size + py));
+                    }
+                }
+            }
+        }
+        output.append(hparams, row_img, true);
+    }
+
+    LOG_DBG("%s: grid size: %d x %d + global view\n", __func__, grid_w, grid_h);
+    output.grid_x = 1;
+    output.grid_y = grid_h;
+    return output;
+}
+
 mtmd_image_preproc_out mtmd_image_preprocessor_deepseekocr::preprocess(const mtmd_image_u8 & img) const {
     mtmd_image_preproc_out output;
     int grid_w = 0;

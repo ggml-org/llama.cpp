@@ -284,6 +284,12 @@ struct mtmd_image_preprocessor_cohere2v : mtmd_image_preprocessor_llava_uhd {
     slice_instructions get_slice_instructions(const mtmd_image_size & original_size) const override;
 };
 
+// DeepSeek-VL2: global view + llava-style best-fit tile grid, both padded to keep the aspect ratio
+struct mtmd_image_preprocessor_deepseekvl2 : mtmd_image_preprocessor_llava_uhd {
+    mtmd_image_preprocessor_deepseekvl2(const mtmd_model * model) : mtmd_image_preprocessor_llava_uhd(model) {}
+    mtmd_image_preproc_out preprocess(const mtmd_image_u8 & img) const override;
+};
+
 // DeepSeek-OCR (v1/v2) global view + optional local tile grid
 struct mtmd_image_preprocessor_deepseekocr : mtmd_image_preprocessor {
     mtmd_image_preprocessor_deepseekocr(const mtmd_model * model)

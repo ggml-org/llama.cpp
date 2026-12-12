@@ -2163,6 +2163,7 @@ class TensorNameMap:
 
         MODEL_TENSOR.V_ENC_EMBD_VSEP: (
             "model.view_seperator",  # Deepseek-OCR
+            "model.view_separator",  # Deepseek-VL2
             "vit.perceive.image_sep", # HunyuanVL
         ),
 
