@@ -5902,6 +5902,17 @@ vk_device ggml_vk_get_device(size_t idx) {
             device_extensions.push_back("VK_KHR_cooperative_matrix");
         }
 #endif
+
+        if (device->buffer_device_address) {
+            // Buffer device addressing is core in Vulkan 1.2, but must be enabled via the extension on Vulkan 1.1 devices.
+            for (const auto & properties : device->physical_device.enumerateDeviceExtensionProperties()) {
+                if (strcmp("VK_KHR_buffer_device_address", properties.extensionName) == 0) {
+                    device_extensions.push_back("VK_KHR_buffer_device_address");
+                    break;
+                }
+            }
+        }
+
         device->name = GGML_VK_NAME + std::to_string(idx);
 
         device_create_info
@@ -6453,6 +6464,11 @@ void ggml_vk_instance_init() {
     // See https://github.com/KhronosGroup/Vulkan-Hpp?tab=readme-ov-file#extensions--per-device-function-pointers-
     VULKAN_HPP_DEFAULT_DISPATCHER.init(vk_instance.instance);
 
+    // Some Android loaders resolve vkGetBufferDeviceAddress to a trampoline that dispatches to a null driver entry, while the KHR alias works. Prefer the KHR entry point when available.
+    if (auto pfn_khr = (PFN_vkGetBufferDeviceAddressKHR)vkGetInstanceProcAddr(vk_instance.instance, "vkGetBufferDeviceAddressKHR")) {
+        ggml_vk_default_dispatcher().vkGetBufferDeviceAddress = reinterpret_cast<PFN_vkGetBufferDeviceAddress>(pfn_khr);
+    }
+
     std::vector<vk::PhysicalDevice> devices = vk_instance.instance.enumeratePhysicalDevices();
 
     // Emulate behavior of CUDA_VISIBLE_DEVICES for Vulkan
@@ -6578,11 +6594,11 @@ void ggml_vk_instance_init() {
             }
         }
 
-        // If no GPUs found, fall back to the first non-CPU device.
+        // If no GPUs found, fall back to the first supported non-CPU device.
         // If only CPU devices are available, return without devices.
         if (vk_instance.device_indices.empty()) {
             for (size_t i = 0; i < devices.size(); i++) {
-                if (devices[i].getProperties().deviceType != vk::PhysicalDeviceType::eCpu) {
+                if (devices[i].getProperties().deviceType != vk::PhysicalDeviceType::eCpu && ggml_vk_device_is_supported(devices[i])) {
                     vk_instance.device_indices.push_back(i);
                     break;
                 }
@@ -18885,9 +18901,25 @@ bool ggml_vk_device_is_supported(const vk::PhysicalDevice & vkdev) {
     vk11_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES;
     device_features2.pNext = &vk11_features;
 
+    VkPhysicalDeviceVulkan12Features vk12_features{};
+    vk12_features.pNext = nullptr;
+    vk12_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
+    vk11_features.pNext = &vk12_features;
+
     vkGetPhysicalDeviceFeatures2(vkdev, &device_features2);
 
-    return vk11_features.storageBuffer16BitAccess;
+    // ggml-vulkan creates timeline semaphores unconditionally, so devices without them (e.g. Vulkan 1.1 Adreno) cannot be used.
+    bool timeline_semaphore = vk12_features.timelineSemaphore;
+    if (!timeline_semaphore) {
+        for (const auto & properties : vkdev.enumerateDeviceExtensionProperties()) {
+            if (strcmp("VK_KHR_timeline_semaphore", properties.extensionName) == 0) {
+                timeline_semaphore = true;
+                break;
+            }
+        }
+    }
+
+    return vk11_features.storageBuffer16BitAccess && timeline_semaphore;
 }
 
 bool ggml_vk_khr_cooperative_matrix_support(const vk::PhysicalDeviceProperties& props, const vk::PhysicalDeviceDriverProperties& driver_props, vk_device_architecture arch) {
