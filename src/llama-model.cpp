@@ -1392,24 +1392,28 @@ static buft_list_t make_cpu_buft_list(const std::vector<llama_device> & devices,
     }
     if (!no_host) {
         bool skipped = false;
+        std::string skipped_dev;
         for (const auto & dev : devices) {
-            // on Vulkan iGPUs the host buffer type (Vulkan_Host) allocates from the same GTT pool as the
-            // device-local allocations: CPU-assigned weights stored there can exhaust GTT and lose the device
-            // (vk::Queue::submit: ErrorDeviceLost), so keep them in the CPU (or CPU_REPACK) buffer types
-            if (cpu_host_buffer == LLAMA_CPU_HOST_BUFFER_AUTO && llama_dev_is_vulkan_igpu(dev.dev)) {
-                if (!skipped) {
-                    LLAMA_LOG_INFO("%s: not storing CPU weights in the host buffer of Vulkan iGPU %s: they are not offloaded "
-                        "to it for large batches and the MoE cache cannot use them (use --cpu-host-buffer on to change this)\n",
-                        __func__, ggml_backend_dev_name(dev.dev));
-                    skipped = true;
-                }
+            // on Vulkan iGPUs the host buffer type (Vulkan_Host) allocates from the same GTT pool as the device-local allocations: CPU-assigned weights stored there can exhaust GTT and lose the device (vk::Queue::submit: ErrorDeviceLost), so keep them in the CPU (or CPU_REPACK) buffer types
+            if (cpu_host_buffer != LLAMA_CPU_HOST_BUFFER_ON && llama_dev_is_vulkan_igpu(dev.dev)) {
+                skipped = true;
+                skipped_dev = ggml_backend_dev_name(dev.dev);
                 continue;
             }
             ggml_backend_buffer_type_t buft = ggml_backend_dev_host_buffer_type(dev.dev);
             if (buft) {
+                // the host buffer type can be backed by a different device than the one that provides it (e.g. Vulkan_Host is always allocated on the first Vulkan device): skip it too when that device is a Vulkan iGPU
+                if (cpu_host_buffer != LLAMA_CPU_HOST_BUFFER_ON && llama_dev_is_vulkan_igpu(ggml_backend_buft_get_device(buft))) {
+                    skipped = true;
+                    skipped_dev = ggml_backend_dev_name(ggml_backend_buft_get_device(buft));
+                    continue;
+                }
                 buft_list.emplace_back(dev.dev, buft);
                 break;
             }
+        }
+        if (skipped) {
+            LLAMA_LOG_INFO("%s: not storing CPU weights in the host buffer of Vulkan iGPU %s: plain CPU weights keep large-batch offload to the iGPU and MoE cache support, but repacked weights (CPU_REPACK) lose both (use --cpu-host-buffer on to change this)\n", __func__, skipped_dev.c_str());
         }
     }
 

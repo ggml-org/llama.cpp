@@ -2432,8 +2432,8 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     add_opt(common_arg(
         {"--cpu-host-buffer"}, "MODE",
         "where to store CPU weights on Vulkan iGPUs, whose host buffer shares the GTT pool with the device:\n"
-        "- auto: in CPU buffers (avoids exhausting GTT)\n"
-        "- on: in the Vulkan_Host buffer (large batches can be offloaded to the iGPU, needed by the MoE cache)\n"
+        "- auto: in CPU buffers (avoids exhausting GTT; plain CPU weights keep large-batch offload to the iGPU and MoE cache support, repacked weights lose both)\n"
+        "- on: in the Vulkan_Host buffer (large-batch offload and MoE cache support work for repacked weights too)\n"
         "to disable host buffers for all devices, use --no-host\n"
         "(default: auto)",
         [](common_params & params, const std::string & value) {
