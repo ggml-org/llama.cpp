@@ -1214,11 +1214,17 @@ server_tokens tokenize_chat_prompt(
     const common_chat_prompt prompt = chat_input_special ? common_chat_prompt(session.prompt().str()) : session.prompt();
 
     if (mctx == nullptr) {
+        // BOS and EOS go around the whole sequence, not around each part (same as mtmd_tokenize)
         llama_tokens tokens;
-        for (size_t i = 0; i < prompt.parts.size(); i++) {
-            const auto & part = prompt.parts[i];
-            auto tmp = common_tokenize(vocab, part.text, /* add_special */ i == 0, /* parse_special */ !part.is_input());
+        if (llama_vocab_get_add_bos(vocab)) {
+            tokens.push_back(llama_vocab_bos(vocab));
+        }
+        for (const auto & part : prompt.parts) {
+            auto tmp = common_tokenize(vocab, part.text, /* add_special */ false, /* parse_special */ !part.is_input());
             tokens.insert(tokens.end(), tmp.begin(), tmp.end());
+        }
+        if (llama_vocab_get_add_eos(vocab)) {
+            tokens.push_back(llama_vocab_eos(vocab));
         }
         return server_tokens(tokens, false);
     }

@@ -482,6 +482,32 @@ def test_chat_input_special(chat_input_special, n_prompt):
     assert res.body["usage"]["prompt_tokens"] == n_prompt
 
 
+@pytest.mark.parametrize("chat_input_special", [True, False])
+def test_chat_input_special_eos_at_end(chat_input_special, monkeypatch):
+    global server
+    monkeypatch.setenv("LLAMA_SERVER_SLOTS_DEBUG", "1") # /slots returns the prompt text
+    server.jinja = True
+    server.chat_template = "chatml"
+    server.chat_input_special = chat_input_special
+    server.override_kv = "tokenizer.ggml.add_eos_token=bool:true"
+    server.server_slots = True
+    server.n_slots = 1
+    server.start()
+    res = server.make_request("POST", "/chat/completions", data={
+        "max_tokens": 1,
+        "messages": [
+            {"role": "user", "content": "Hello world"},
+        ],
+    })
+    assert res.status_code == 200
+    res = server.make_request("GET", "/slots")
+    assert res.status_code == 200
+    # EOS must be added once, at the end of the full prompt
+    prompt = res.body[0]["prompt"]
+    assert prompt.count("</s>") == 1
+    assert prompt.endswith("</s>")
+
+
 def test_logit_bias():
     global server
     server.start()
