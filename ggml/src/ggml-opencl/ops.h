@@ -632,6 +632,14 @@ struct ggml_opencl_mul_mat_kernels {
     cl_kernel kernel_mul_mm_f16_f32_l4_lm;
     cl_kernel kernel_mul_mm_f16_f32_l4_lm_n8;
     cl_kernel kernel_mul_mm_f16_f32_skinny_direct_img[11] = {}; // by N, 2..10
+    cl_kernel kernel_mul_mm_f16_f32_l4_lm_splitk_reduce = nullptr;
+    cl_kernel kernel_mul_mm_f16_f32_skinny = nullptr;
+    // skinny tile: rows per cluster, columns per lane, lanes per cluster (K step 8*kl), clusters per group
+    int mm_skinny_tr = 2;
+    int mm_skinny_tc = 16;
+    int mm_skinny_kl = 4;
+    int mm_skinny_cr = 16;
+    int mm_skinny_bn_max = 64;
     cl_kernel kernel_mul_mm_q1_0_f32_l4_lm;
     cl_kernel kernel_mul_mm_q2_k_f32_l4_lm;
     cl_kernel kernel_mul_mm_q3_k_f32_l4_lm;

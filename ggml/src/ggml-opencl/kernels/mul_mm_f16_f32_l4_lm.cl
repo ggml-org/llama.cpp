@@ -3,16 +3,38 @@
 #define LOAD_VEC_A 4
 #define LOAD_VEC_B 4
 
+// Tile shape is overridable at build time so the same source can be compiled
+// as a second, NARROW instance for skinny-N matmuls (the KQ/KQV of a
+// speculative/MTP verify batch, where ne11 is the verify width 2..8).
+//
+// With the default BN=64/TN=8 the N dimension is tiled 64 wide: at ne11=4 the
+// grid is CEIL_DIV(4,64)=1 column tile, so 7 of the 8 column groups
+// (th_c = tid/(BM/TM)) hold no valid column at all, and the one that does uses
+// 4 of its TN=8 slots -> 4/64 of the tile does useful work. The masked lanes
+// still execute every mad; the bounds test only guards the final store.
+//
+// The narrow instance uses BN=8/TN=1 with the same 128 threads, which covers a
+// verify width of up to 8 in a single column tile with no waste at w=8 and
+// half-occupancy at w=4, instead of 6.25%.
+#ifndef BM
 #define BM 64
+#endif
 #ifndef BN
 #define BN 64
 #endif
+#ifndef BK
 #define BK 16
+#endif
+#ifndef TM
 #define TM 4
+#endif
 #ifndef TN
 #define TN 8
 #endif
 
+// The narrow instance is compiled from this same source, so it must export a
+// DIFFERENT symbol -- otherwise the two are indistinguishable in a profile and
+// an env-gated A/B cannot be checked for which variant actually ran.
 #ifndef KERNEL_NAME_LM
 #define KERNEL_NAME_LM kernel_mul_mm_f16_f32_l4_lm
 #endif
@@ -40,7 +62,15 @@ kernel void KERNEL_NAME_LM(
     int batch_stride_d,
 
     int r2,
-    int r3
+    int r3,
+
+    // Split-K: the grid's third dimension is nsplit copies of the batch
+    // range, copy ks owning the K range [ks*kslice, min((ks+1)*kslice, ne00)),
+    // and dst is then a partial-sum scratch laid out [nsplit][batches][...]
+    // that kernel_mul_mm_f16_f32_l4_lm_splitk_reduce folds. nsplit = 1 with
+    // kslice = ne00 is the plain matmul. kslice must be a multiple of BK.
+    int nsplit,
+    int kslice
 ) {
     src0 = (global half4*)((global char*)src0 + offset0);
     src1 = (global float4*)((global char*)src1 + offset1);
@@ -49,7 +79,12 @@ kernel void KERNEL_NAME_LM(
     local half  buf_a[BM * BK];
     local float buf_b[BN * BK];
 
-    const int batch_idx = get_global_id(2);
+    const int nbatch    = get_global_size(2) / nsplit;
+    const int ks        = get_global_id(2) / nbatch;
+    const int batch_idx = get_global_id(2) - ks * nbatch;
+
+    const int k_begin = ks * kslice;
+    const int k_end   = min(k_begin + kslice, ne00);
 
     const int i13 = batch_idx / ne12;
     const int i12 = batch_idx % ne12;
@@ -74,18 +109,21 @@ kernel void KERNEL_NAME_LM(
     const int loadstride_a = get_local_size(0) * LOAD_VEC_A / BK;
     const int loadstride_b = get_local_size(0) * LOAD_VEC_B / BK;
 
-    int pos_a = (batch_idx_a * batch_stride_a + ir * BM * stride_a) / LOAD_VEC_A;
-    int pos_b = (batch_idx   * batch_stride_b + ic * BN * stride_b) / LOAD_VEC_B;
+    int pos_a = (batch_idx_a * batch_stride_a + ir * BM * stride_a) / LOAD_VEC_A + k_begin / LOAD_VEC_A;
+    int pos_b = (batch_idx   * batch_stride_b + ic * BN * stride_b) / LOAD_VEC_B + k_begin / LOAD_VEC_B;
 
-    float sums[TM * TN];
-    half  cache_a[TM];
-    float cache_b[TN];
+    // Accumulate four rows at a time. buf_a is contiguous in the row index, so a
+    // whole TM slice arrives as float4 loads instead of TM scalar ones, and each
+    // vector mad replaces four scalar ones. Same operands in the same order, so
+    // the result is unchanged.
+    float4 sums4[(TM/4) * TN];
+    half4  cache_a4[TM/4];
 
-    for (int i = 0; i < TM * TN; i++) {
-        sums[i] = 0.0f;
+    for (int i = 0; i < (TM/4) * TN; i++) {
+        sums4[i] = (float4)(0.0f);
     }
 
-    for (int block = 0; block < ne00; block += BK) {
+    for (int block = k_begin; block < k_end; block += BK) {
         for (int l = 0; l < BM; l += loadstride_a) {
             if (ir*BM + loadc_a + l < ne01) {
                 const int idx = pos_a + (loadc_a + l) * stride_a / LOAD_VEC_A + loadr_a;
@@ -101,9 +139,14 @@ kernel void KERNEL_NAME_LM(
             }
         }
 
-        // BN=8 uses only the threads that load a column inside the tile.
-        for (int l = 0; loadc_b + l < BN; l += loadstride_b) {
-            if (ic*BN + loadc_b + l < ne11) {
+        // loadc_b is derived from the thread id and spans get_local_size(0)/(BK/LOAD_VEC_B)
+        // regardless of BN, so once BN is narrowed below that span the extra threads must
+        // sit the load out -- otherwise they write past buf_b[BN*BK]. With the default
+        // BN=64 this is true for every thread and the guard is free.
+        for (int l = 0; l < BN; l += loadstride_b) {
+            if (loadc_b + l >= BN) {
+                // nothing to load for this thread at this tile width
+            } else if (ic*BN + loadc_b + l < ne11) {
                 const int idx = pos_b + (loadc_b + l) * stride_b / LOAD_VEC_B + loadr_b;
                 buf_b[(loadr_b * LOAD_VEC_B + 0) * BN + loadc_b + l] = src1[idx].s0;
                 buf_b[(loadr_b * LOAD_VEC_B + 1) * BN + loadc_b + l] = src1[idx].s1;
@@ -123,17 +166,15 @@ kernel void KERNEL_NAME_LM(
         pos_b += BK / LOAD_VEC_B;
 
         for (int i = 0; i < BK; i++) {
-            for (int j = 0; j < TM; j++) {
-                cache_a[j] = buf_a[(i) * BM + th_r * TM + j];
-            }
-            for (int j = 0; j < TN; j++) {
-                cache_b[j] = buf_b[(i) * BN + th_c * TN + j];
+            for (int a = 0; a < TM/4; a++) {
+                cache_a4[a] = vload4(a, buf_a + (i) * BM + th_r * TM);
             }
 
             for (int cc = 0; cc < TN; cc++) {
-                for (int cr = 0; cr < TM; cr++) {
-                    const int sums_idx = cc*TM + cr;
-                    sums[sums_idx] = mad(convert_float(cache_a[cr]), cache_b[cc], sums[sums_idx]);
+                const float cache_b = buf_b[(i) * BN + th_c * TN + cc];
+                for (int a = 0; a < TM/4; a++) {
+                    const int sums_idx = cc*(TM/4) + a;
+                    sums4[sums_idx] = mad(convert_float4(cache_a4[a]), (float4)cache_b, sums4[sums_idx]);
                 }
             }
         }
@@ -143,12 +184,16 @@ kernel void KERNEL_NAME_LM(
     const int dr = ir * BM + th_r * TM;
     const int dc = ic * BN + th_c * TN;
 
-    const int offsets = batch_idx * batch_stride_d;
+    const int offsets = (ks * nbatch + batch_idx) * batch_stride_d;
 
     for (int cc = 0; cc < TN; cc++) {
-        for (int cr = 0; cr < TM; cr++) {
-            if (dr + cr < ne01 && dc + cc < ne11) {
-                dst[offsets + (dc + cc) * stride_d + dr + cr] = sums[cc * TM + cr];
+        for (int a = 0; a < TM/4; a++) {
+            const float4 v = sums4[cc * (TM/4) + a];
+            const float  vs[4] = { v.s0, v.s1, v.s2, v.s3 };
+            for (int k = 0; k < 4; k++) {
+                if (dr + 4*a + k < ne01 && dc + cc < ne11) {
+                    dst[offsets + (dc + cc) * stride_d + dr + 4*a + k] = vs[k];
+                }
             }
         }
     }
@@ -247,3 +292,26 @@ DECLARE_SKINNY_DIRECT_KERNEL(kernel_mul_mm_f16_f32_skinny_n8_direct_img, 8)
 
 #undef DECLARE_SKINNY_DIRECT_KERNEL
 #undef SKINNY_DIRECT_REDUCE
+
+// Folds the [nsplit][tot] partial sums of a split-K dispatch into dst.
+// tot4 = tot / 4; the host guarantees tot % 4 == 0 and a float4-aligned dst.
+kernel void kernel_mul_mm_f16_f32_l4_lm_splitk_reduce(
+    global const float4 * partial,
+    global float4 * dst,
+    ulong offsetd,
+    int tot4,
+    int nsplit
+) {
+    dst = (global float4*)((global char*)dst + offsetd);
+
+    const int idx = get_global_id(0);
+    if (idx >= tot4) {
+        return;
+    }
+
+    float4 sum = partial[idx];
+    for (int s = 1; s < nsplit; s++) {
+        sum += partial[s * tot4 + idx];
+    }
+    dst[idx] = sum;
+}

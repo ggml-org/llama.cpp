@@ -795,8 +795,40 @@ void ggml_cl_load_kernels_mul_mat(ggml_backend_opencl_context * backend_ctx) {
             }
         }
 #endif
+        cl_kernel reduce = clCreateKernel(prog, "kernel_mul_mm_f16_f32_l4_lm_splitk_reduce", &err);
+        backend_ctx->mul_mat.kernel_mul_mm_f16_f32_l4_lm_splitk_reduce = err == CL_SUCCESS ? reduce : nullptr;
         CL_CHECK(clReleaseProgram(prog));
         CL_CHECK(clReleaseProgram(narrow_prog));
+        GGML_LOG_CONT(".");
+    }
+
+    // mul_mm_f16_f32_skinny
+    if (backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E || backend_ctx->adreno_gen == ADRENO_GPU_GEN::A8X) {
+#ifdef GGML_OPENCL_EMBED_KERNELS
+        const std::string kernel_src {
+            #include "mul_mm_f16_f32_skinny.cl.h"
+        };
+#else
+        const std::string kernel_src = read_file("mul_mm_f16_f32_skinny.cl");
+#endif
+        auto & mm = backend_ctx->mul_mat;
+        std::string skinny_opts = compile_opts +
+            " -DTR=" + std::to_string(mm.mm_skinny_tr) +
+            " -DTC=" + std::to_string(mm.mm_skinny_tc) +
+            " -DKL=" + std::to_string(mm.mm_skinny_kl) +
+            " -DCR=" + std::to_string(mm.mm_skinny_cr) +
+            " -DBN_MAX=" + std::to_string(mm.mm_skinny_bn_max);
+        // the compiler does not predefine the shuffle extension macro
+        if (backend_ctx->has_subgroup_shuffle) {
+            skinny_opts += backend_ctx->has_qcom_subgroup_shuffle
+                ? " -D cl_qcom_subgroup_shuffle=1"
+                : " -D cl_khr_subgroup_shuffle=1";
+        }
+        cl_program skinny_prog =
+            build_program_from_source(backend_ctx, kernel_src.c_str(), skinny_opts);
+        cl_kernel skinny = clCreateKernel(skinny_prog, "kernel_mul_mm_f16_f32_skinny", &err);
+        mm.kernel_mul_mm_f16_f32_skinny = err == CL_SUCCESS ? skinny : nullptr;
+        CL_CHECK(clReleaseProgram(skinny_prog));
         GGML_LOG_CONT(".");
     }
 
@@ -2010,14 +2042,42 @@ static bool ggml_cl_mm_f16_f32(ggml_backend_t backend, const ggml_tensor * src0,
         if (src1_sub != nullptr) { CL_CHECK(clReleaseMemObject(src1_sub)); }
     }
 
-    static const char * mm_narrow_n_env = getenv("GGML_OPENCL_MM_NARROW_N");
-    const bool use_narrow_n = (mm_narrow_n_env == nullptr || mm_narrow_n_env[0] != '0') && ne11 >= 2 && ne11 <= 8;
-    cl_kernel kernel = use_narrow_n ? backend_ctx->mul_mat.kernel_mul_mm_f16_f32_l4_lm_n8 : backend_ctx->mul_mat.kernel_mul_mm_f16_f32_l4_lm;
-    const int nth0 = 128; // calculated as (BM*BN)/(TM*TN)
+    // Verify-batch KQ / KQV (ne11 <= 8 per head; prefill unchanged). Default on for X2E and A8X,
+    // GGML_OPENCL_MM_VERIFY=0/1 forces it:
+    //  - GQA fold: the r2 query heads sharing a K/V head have adjacent src1 and
+    //    dst columns, so dispatch ne02 batches of ne11*r2 columns and read src0 once.
+    //  - read a permuted K or transposed V cache view in place instead of copying it.
+    //  - a skinny-N kernel for the folded widths (8 < N <= 64).
+    //  - split K when the grid is small and K is long.
+    static const int mm_verify_env = [] {
+        const char * env = getenv("GGML_OPENCL_MM_VERIFY");
+        return env && *env ? atoi(env) : -1;
+    }();
+    const bool mm_verify = ne11 <= 8 && (mm_verify_env >= 0 ? mm_verify_env != 0 :
+        (backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E || backend_ctx->adreno_gen == ADRENO_GPU_GEN::A8X));
 
-    int batch_stride_a = ne00*ne01;
-    int batch_stride_b = ne10*ne11;
-    int batch_stride_d = ne0*ne1;
+    const bool gqa_fold = mm_verify && r2 > 1 && r3 == 1 && ne11 >= 2 && ggml_is_contiguous(dst);
+    const int ne11_mm = gqa_fold ? ne11 * r2 : ne11;
+    const int ne12_mm = gqa_fold ? ne02      : ne12;
+    const int r2_mm   = gqa_fold ? 1         : r2;
+
+    static const char * mm_narrow_n_env = getenv("GGML_OPENCL_MM_NARROW_N");
+    const bool use_narrow_n = (mm_narrow_n_env == nullptr || mm_narrow_n_env[0] != '0') && ne11_mm >= 2 && ne11_mm <= 8;
+    cl_kernel kernel = use_narrow_n ? backend_ctx->mul_mat.kernel_mul_mm_f16_f32_l4_lm_n8 : backend_ctx->mul_mat.kernel_mul_mm_f16_f32_l4_lm;
+    int nth0 = 128; // calculated as (BM*BN)/(TM*TN)
+
+    // The kernels step src0 batches by (i03*ne02 + i02)*batch_stride_a; the stride of
+    // a size-1 dim is arbitrary, so with ne02 == 1 take it from ne03.
+    const cl_ulong nb02_a = (ne02 == 1 && ne03 > 1) ? nb03 : nb02;
+    const bool src0_in_place = ggml_is_contiguous(src0) ||
+        (mm_verify && nb00 == sizeof(ggml_fp16_t) && nb01 % 8 == 0 && nb02_a % 8 == 0 &&
+         (ne03 == 1 || nb03 == nb02_a*(cl_ulong)ne02) &&
+         nb02_a/2*(cl_ulong)ne02*(cl_ulong)ne03 + nb01/2*(cl_ulong)ne01 < (cl_ulong)INT_MAX);
+
+    int stride_a       = src0_in_place ? (int)(nb01/2)   : ne00;
+    int batch_stride_a = src0_in_place ? (int)(nb02_a/2) : ne00*ne01;
+    int batch_stride_b = ne10*ne11_mm;
+    int batch_stride_d = ne0*ne11_mm;
 
     cl_mem mem_src0 = extra0->data_device;
     cl_mem mem_src1 = extra1->data_device;
@@ -2035,7 +2095,7 @@ static bool ggml_cl_mm_f16_f32(ggml_backend_t backend, const ggml_tensor * src0,
     cl_ulong offset0_cont = offset0;
     cl_ulong offset1_cont = offset1;
 
-    if (!ggml_is_contiguous(src0)) {
+    if (!src0_in_place) {
         backend_ctx->prealloc_src0.allocate(backend_ctx->context, ggml_nbytes(src0));
         ggml_cl_copy_to_contiguous(backend, src0, backend_ctx->prealloc_src0.buffer,
             nb00_cont, nb01_cont, nb02_cont, nb03_cont);
@@ -2051,32 +2111,91 @@ static bool ggml_cl_mm_f16_f32(ggml_backend_t backend, const ggml_tensor * src0,
         offset1_cont = 0;
     }
 
+    const auto & mm = backend_ctx->mul_mat;
+    const bool use_skinny = mm_verify && !use_narrow_n &&
+        ne11_mm > 8 && ne11_mm <= mm.mm_skinny_bn_max &&
+        mm.kernel_mul_mm_f16_f32_skinny != nullptr &&
+        ne00 % 8 == 0 && ne10 % 4 == 0 && offset1_cont % 16 == 0;
+    if (use_skinny) {
+        kernel = mm.kernel_mul_mm_f16_f32_skinny;
+        nth0   = mm.mm_skinny_kl * mm.mm_skinny_cr * CEIL_DIV(ne11_mm, mm.mm_skinny_tc);
+    }
+
+    // BN=8/TN=1 keeps 128 threads for small batches, including attention KQ/KQV.
+    const int bn = use_narrow_n ? 8 : 64;
+    const int bm = use_skinny ? mm.mm_skinny_cr * mm.mm_skinny_tr : 64;
+    const int n_col_tiles = use_skinny ? 1 : CEIL_DIV(ne11_mm, bn);
+    const size_t n_wg = (size_t)CEIL_DIV(ne01, bm) * (size_t)n_col_tiles * (size_t)ne12_mm*ne13;
+
+    // Split K into slices dispatched as extra batches when the grid is small,
+    // then fold the partial sums. The slice length is a multiple of the K step.
+    const int splitk_wgs = 64;
+    int nsplit = 1;
+    int kslice = ne00;
+    const int k_step      = use_skinny ? 8 * mm.mm_skinny_kl : 16;
+    const int k_min       = use_skinny ? 256 : 512;
+    const int k_slice_min = use_skinny ? 128 : 256;
+    if (mm_verify && n_wg < (size_t)splitk_wgs && ne00 >= k_min &&
+        ggml_is_contiguous(dst) && ggml_nelements(dst) % 4 == 0 && offsetd % 16 == 0 &&
+        mm.kernel_mul_mm_f16_f32_l4_lm_splitk_reduce != nullptr) {
+        int want = (int)CEIL_DIV((size_t)splitk_wgs, n_wg);
+        if (want > ne00 / k_slice_min) {
+            want = ne00 / k_slice_min;
+        }
+        if (want > 1) {
+            kslice = CEIL_DIV(CEIL_DIV(ne00, want), k_step) * k_step;
+            nsplit = CEIL_DIV(ne00, kslice);
+        }
+    }
+    const bool use_splitk = nsplit > 1;
+
+    cl_mem   mem_dst    = extrad->data_device;
+    cl_ulong offsetd_mm = offsetd;
+    if (use_splitk) {
+        backend_ctx->prealloc_splitk_partial.allocate(backend_ctx->context, (size_t)nsplit * ggml_nbytes(dst));
+        mem_dst    = backend_ctx->prealloc_splitk_partial.buffer;
+        offsetd_mm = 0;
+    }
+
     CL_CHECK(clSetKernelArg(kernel,  0, sizeof(cl_mem),   &mem_src0));
     CL_CHECK(clSetKernelArg(kernel,  1, sizeof(cl_ulong), &offset0_cont));
     CL_CHECK(clSetKernelArg(kernel,  2, sizeof(cl_mem),   &mem_src1));
     CL_CHECK(clSetKernelArg(kernel,  3, sizeof(cl_ulong), &offset1_cont));
-    CL_CHECK(clSetKernelArg(kernel,  4, sizeof(cl_mem),   &extrad->data_device));
-    CL_CHECK(clSetKernelArg(kernel,  5, sizeof(cl_ulong), &offsetd));
+    CL_CHECK(clSetKernelArg(kernel,  4, sizeof(cl_mem),   &mem_dst));
+    CL_CHECK(clSetKernelArg(kernel,  5, sizeof(cl_ulong), &offsetd_mm));
     CL_CHECK(clSetKernelArg(kernel,  6, sizeof(int),      &ne00));
     CL_CHECK(clSetKernelArg(kernel,  7, sizeof(int),      &ne01));
     CL_CHECK(clSetKernelArg(kernel,  8, sizeof(int),      &ne02));
-    CL_CHECK(clSetKernelArg(kernel,  9, sizeof(int),      &ne11));
-    CL_CHECK(clSetKernelArg(kernel, 10, sizeof(int),      &ne12));
-    CL_CHECK(clSetKernelArg(kernel, 11, sizeof(int),      &ne10)); // stride_a
+    CL_CHECK(clSetKernelArg(kernel,  9, sizeof(int),      &ne11_mm));
+    CL_CHECK(clSetKernelArg(kernel, 10, sizeof(int),      &ne12_mm));
+    CL_CHECK(clSetKernelArg(kernel, 11, sizeof(int),      &stride_a));
     CL_CHECK(clSetKernelArg(kernel, 12, sizeof(int),      &ne10)); // stride_b
     CL_CHECK(clSetKernelArg(kernel, 13, sizeof(int),      &ne01)); // stride_d
     CL_CHECK(clSetKernelArg(kernel, 14, sizeof(int),      &batch_stride_a));
     CL_CHECK(clSetKernelArg(kernel, 15, sizeof(int),      &batch_stride_b));
     CL_CHECK(clSetKernelArg(kernel, 16, sizeof(int),      &batch_stride_d));
-    CL_CHECK(clSetKernelArg(kernel, 17, sizeof(int),      &r2));
+    CL_CHECK(clSetKernelArg(kernel, 17, sizeof(int),      &r2_mm));
     CL_CHECK(clSetKernelArg(kernel, 18, sizeof(int),      &r3));
+    CL_CHECK(clSetKernelArg(kernel, 19, sizeof(int),      &nsplit));
+    CL_CHECK(clSetKernelArg(kernel, 20, sizeof(int),      &kslice));
 
-    // BN=8/TN=1 keeps 128 threads for small batches, including attention KQ/KQV.
-    const int bn = use_narrow_n ? 8 : 64;
-    size_t global_work_size[] = {(size_t)(CEIL_DIV(ne01, 64)*nth0), (size_t)(CEIL_DIV(ne11, bn)), (size_t)ne12*ne13};
+    size_t global_work_size[] = {(size_t)(CEIL_DIV(ne01, bm)*nth0), (size_t)n_col_tiles, (size_t)ne12_mm*ne13*nsplit};
     size_t local_work_size[] = {(size_t)nth0, 1, 1};
 
     backend_ctx->enqueue_ndrange_kernel(kernel, 3, global_work_size, local_work_size, dst);
+
+    if (use_splitk) {
+        cl_kernel rk = mm.kernel_mul_mm_f16_f32_l4_lm_splitk_reduce;
+        const int tot4 = (int)(ggml_nelements(dst) / 4);
+        CL_CHECK(clSetKernelArg(rk, 0, sizeof(cl_mem),   &backend_ctx->prealloc_splitk_partial.buffer));
+        CL_CHECK(clSetKernelArg(rk, 1, sizeof(cl_mem),   &extrad->data_device));
+        CL_CHECK(clSetKernelArg(rk, 2, sizeof(cl_ulong), &offsetd));
+        CL_CHECK(clSetKernelArg(rk, 3, sizeof(int),      &tot4));
+        CL_CHECK(clSetKernelArg(rk, 4, sizeof(int),      &nsplit));
+        size_t r_global[] = {(size_t)CEIL_DIV(tot4, 64) * 64};
+        size_t r_local[]  = {64};
+        backend_ctx->enqueue_ndrange_kernel(rk, 1, r_global, r_local, dst);
+    }
     return true;
 }
 
