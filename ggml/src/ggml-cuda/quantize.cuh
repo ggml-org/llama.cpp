@@ -63,6 +63,17 @@ void quantize_mmq_few_f16_cuda(
 // A pair is MMQ_FEW_PAIR_INTS ints: expert, number of entries (0 for an unused pair), then the entries token*n_expert_used + slot.
 static constexpr int MMQ_FEW_PAIR_INTS = 2 + MMQ_FEW_NCOLS;
 
+// Up to MMQ_FEW_ID_HASH_MAX_ENTRIES entries the quantize kernel counts the entries per expert in a hash table, a slot holds (expert + 1) << MMQ_FEW_ID_KEY_SHIFT | count.
+static constexpr int          MMQ_FEW_ID_HASH_MAX_ENTRIES = 1024;
+static constexpr int          MMQ_FEW_ID_KEY_SHIFT        = 12;
+static constexpr unsigned int MMQ_FEW_ID_COUNT_MASK       = (1u << MMQ_FEW_ID_KEY_SHIFT) - 1u;
+static_assert(MMQ_FEW_ID_HASH_MAX_ENTRIES <= (int) MMQ_FEW_ID_COUNT_MASK, "the entries of an expert must fit in MMQ_FEW_ID_KEY_SHIFT bits");
+
+static inline bool quantize_mmq_few_id_use_hash(const int64_t n_experts, const int64_t n_expert_used, const int64_t n_tokens) {
+    return n_tokens > 0 && n_expert_used <= MMQ_FEW_ID_HASH_MAX_ENTRIES / n_tokens &&
+        n_experts < (int64_t(1) << (32 - MMQ_FEW_ID_KEY_SHIFT));
+}
+
 void quantize_mmq_few_id_q8_1_cuda(
         const void * x, ggml_type type_src1, const int32_t * ids, void * vy, int * pairs, mmq_q8_1_ds_layout ds_layout, int64_t ne00, int64_t s11, int64_t s12,
         int64_t ne11, int64_t n_experts, int64_t n_expert_used, int64_t n_tokens, int64_t si1, int64_t npairs_max,

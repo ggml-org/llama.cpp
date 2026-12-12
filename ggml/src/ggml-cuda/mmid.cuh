@@ -9,6 +9,11 @@ struct ggml_cuda_mm_id_tile_spec {
 };
 static_assert(sizeof(ggml_cuda_mm_id_tile_spec) == 16, "bad ggml_cuda_mm_id_tile_spec size");
 
+// With more experts than columns most of the n_experts extra tiles would be empty, tile_spec then has one element per column instead, see mm_ids_helper.
+static inline bool ggml_cuda_mm_ids_tiles_by_col(const int64_t n_experts, const int64_t ne_get_rows) {
+    return n_experts > ne_get_rows;
+}
+
 void ggml_cuda_launch_mm_ids_helper(
         const int32_t * __restrict__ ids,
         int32_t * __restrict__ ids_src1, int32_t * __restrict__ ids_dst, ggml_cuda_mm_id_tile_spec * __restrict__ tile_spec,

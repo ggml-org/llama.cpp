@@ -1555,8 +1555,10 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
 
     // Stream-K adds scheduling and fixup overhead when regular tiling already provides enough parallel work.
     const int ntiles_dst = args.ntj * nti * ntzw;
-    const int tiles_nwaves = (ntiles_dst + nsm - 1) / nsm;
-    const int tiles_efficiency_percent = 100 * ntiles_dst / (nsm*tiles_nwaves);
+    // MUL_MAT_ID decides with the tile count without ggml_cuda_mm_ids_tiles_by_col: with its smaller count stream-k is picked for sparse tiles and is slower.
+    const int64_t ntiles_sched = args.ids_dst ? ((args.ncols_dst + J - 1)/J + args.nchannels_x) * nti * ntzw : ntiles_dst;
+    const int64_t tiles_nwaves = (ntiles_sched + nsm - 1) / nsm;
+    const int64_t tiles_efficiency_percent = 100 * ntiles_sched / (nsm*tiles_nwaves);
     // GCN and CDNA configs run several blocks per CU, so stream-k uses one block per occupancy slot.
     const bool multi_block_cu = GGML_CUDA_CC_IS_GCN(cc) || GGML_CUDA_CC_IS_CDNA(cc);
     const int stream_k_blocks = multi_block_cu ? nsm * config.occupancy : nsm;
@@ -1566,7 +1568,7 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
     // With at least 2 full waves of tiles, tiling already saturates the device and Stream-K only adds overhead.
     // With few K chunks per tile, the extra parallelism of Stream-K is not needed.
     const bool force_tiling = multi_block_cu &&
-        (tiles_efficiency_percent >= 90 || ntiles_dst >= 2*stream_k_blocks ||
+        (tiles_efficiency_percent >= 90 || ntiles_sched >= 2*stream_k_blocks ||
          k_chunks <= config.occupancy * tiles_nwaves);
 
     if (force_tiling) {
@@ -1586,7 +1588,7 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
 
     const int nwork = ntiles_dst * k_chunks; // Maximum number of CUDA blocks that can do useful work.
     int nblocks_stream_k = GGML_CUDA_CC_IS_NVIDIA(cc) && tiles_efficiency_percent >= 90 ? ntiles_dst : std::min(stream_k_blocks, nwork);
-    if (multi_block_cu && ntiles_dst < nsm) {
+    if (multi_block_cu && ntiles_sched < nsm) {
         // Use a 512-thread budget per CU when the tiles do not fill the device.
         nblocks_stream_k = std::min(nwork, nsm * std::max(1, 512 / config.nthreads));
     }
