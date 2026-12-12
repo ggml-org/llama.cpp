@@ -66,7 +66,15 @@ int64_t ggml_zdnn_q_group_size(const ggml_tensor * tensor) {
     return GGML_PAD((ne0 + n_groups - 1) / n_groups, 128);
 }
 
+void ggml_zdnn_alloc_ztensor(ggml_backend_zdnn_buffer * buffer) {
+    if (buffer->ztensor.buffer == nullptr) {
+        ZDNN_CHECK(zdnn_allochelper_ztensor(&buffer->ztensor));
+    }
+}
+
 void ggml_zdnn_load_tensor_q(ggml_backend_zdnn_buffer * buffer, const ggml_tensor * tensor) {
+    ggml_zdnn_alloc_ztensor(buffer);
+
     const int64_t ne0 = tensor->ne[0];
     const int64_t ne1 = tensor->ne[1];
 
@@ -155,6 +163,7 @@ void ggml_zdnn_load_weights(ggml_backend_zdnn_buffer * buffer, const ggml_tensor
     if (ggml_is_quantized(tensor->type)) {
         ggml_zdnn_load_tensor_q(buffer, tensor);
     } else {
+        ggml_zdnn_alloc_ztensor(buffer);
         ggml_zdnn_load_tensor(buffer->ztensor, tensor->data);
     }
 }
@@ -242,7 +251,11 @@ void ggml_zdnn_init_tensor(ggml_backend_zdnn_buffer * buffer, const ggml_tensor 
         zdnn_init_ztensor(&buffer->pre_tfm_desc, &buffer->tfm_desc, &buffer->ztensor);
     }
 
-    // mapped buffers are read-only and have no room for the ztensor
+    // mapped weights have no room for the ztensor, so it is allocated on first use
+    if (mapped && tensor->op == GGML_OP_NONE) {
+        return;
+    }
+
     if (mapped || !ggml_zdnn_ztensor_in_alloc(tensor)) {
         ZDNN_CHECK(zdnn_allochelper_ztensor(&buffer->ztensor));
         return;

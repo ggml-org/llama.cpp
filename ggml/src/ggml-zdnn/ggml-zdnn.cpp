@@ -393,6 +393,7 @@ static void ggml_backend_zdnn_buffer_set_tensor(ggml_backend_buffer_t buffer, gg
     // see: https://github.com/ggml-org/llama.cpp/issues/15414
     // only complete writes to weights are transformed here, others on first use, as not every op reads the ztensor and some data (masks) is not finite
     if (tensor->buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS && size == ggml_nbytes(tensor)) {
+        ggml_zdnn_alloc_ztensor(extra);
         ggml_zdnn_load_tensor(extra->ztensor, tensor->data);
     }
 
@@ -706,6 +707,8 @@ static ggml_backend_buffer_type_t ggml_backend_zdnn_device_get_buffer_type(ggml_
 }
 
 static ggml_backend_buffer_t ggml_backend_zdnn_device_buffer_from_host_ptr(ggml_backend_dev_t dev, void * ptr, size_t size, size_t max_tensor_size) {
+    GGML_ASSERT((uintptr_t)ptr % TENSOR_ALIGNMENT == 0 && "buffer pointer must be aligned");
+
     ggml_backend_zdnn_buffer_context * ctx = new ggml_backend_zdnn_buffer_context();
 
     ctx->all_data  = ptr;
