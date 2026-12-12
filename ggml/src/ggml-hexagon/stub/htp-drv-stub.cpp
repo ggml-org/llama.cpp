@@ -183,6 +183,17 @@ static uint32_t stub_process_batch(const htp_opbatch_req & req, const struct dsp
                            i, op.opcode, op.flags, src_str.c_str(), dst_str.c_str());
         }
 
+        if (op.opcode != HTP_OP_FENCE && op.opcode != HTP_OP_MDEV_GROUP) {
+            for (uint32_t k = 0; k < HTP_OP_MAX_OUTPUTS; k++) {
+                const uint16_t di = op.dst[k];
+                if (di != 0xffff) {
+                    const htp_tensor &   t = tensors[di];
+                    const htp_buf_desc & b = bufs[t.bi];
+                    memset(reinterpret_cast<void *>(static_cast<uintptr_t>(b.base + t.data)), 0, t.size);
+                }
+            }
+        }
+
         if (op.opcode == HTP_OP_FENCE && op.params[1] == 1) {
             const uint16_t ti = op.src[0];
             if (ti == 0xffff) {

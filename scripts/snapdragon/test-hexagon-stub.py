@@ -9,9 +9,10 @@ validates host-side invariants:
               and feature toggle sweeps run without crashes or wire errors
   - archs:    all architectures in test-llama-archs run without crashes/wire
               errors, and flagship architectures have 0 rejected ops
-  - fusion:   OPFUSION=1 reduces serialized n-ops and emits expected fused ops
-  - lowering: OPLOWER=1 lowers F32 roots and saves memory
-  - cache:    repeated graph executions hit the host graph cache
+  - fusion:     OPFUSION=1 reduces serialized n-ops and emits expected fused ops
+  - ops-fusion: test-backend-ops fusion cases run cleanly and fire all fusion ops
+  - lowering:   OPLOWER=1 lowers F32 roots and saves memory
+  - cache:      repeated graph executions hit the host graph cache
 """
 
 import argparse
@@ -265,6 +266,40 @@ def suite_fusion(bin_dir: Path, verbose: bool) -> Tuple[bool, str]:
     return True, f"serialized ops {ops_off} -> {ops_on} (-{ops_off - ops_on}), fused ops present"
 
 
+def suite_ops_fusion(bin_dir: Path, verbose: bool) -> Tuple[bool, str]:
+    ops_bin = str(bin_dir / "test-backend-ops")
+    op_filter = "RMS_NORM_MUL|NORM_MUL_ADD|ADD_RMS_NORM|MUL_MAT_ADD|MUL_MAT_ID_FUSION|UNARY_SCALE|ADD_UNARY_MUL|FUSION"
+    cmd = [ops_bin, "test", "-b", "HTP0", "-o", op_filter]
+
+    rc, out = run_cmd(cmd, env_overrides={"GGML_HEXAGON_VERBOSE": "1"}, timeout=300)
+    err = check_no_crash(rc, out, allow_rc1=True)
+    if err:
+        return False, f"test-backend-ops fusion run failed: {err}\n{out[-2000:]}"
+
+    exec_ops = RE_EXECUTE_OP.findall(out)
+    exec_set = set(exec_ops)
+    expected_fused = [
+        "RMS_NORM+MUL",
+        "RMS_NORM+MUL+ADD",
+        "MUL_MAT+ADD",
+        "MUL_MAT_NX",
+        "MUL_MAT_NX_SWIGLU",
+        "MUL_MAT_NX_GEGLU",
+        "MUL_MAT_ID_NX",
+        "ADD_NX",
+        "SSM_CONV+CONCAT+SILU",
+        "GATED_DELTA_NET+CPY",
+        "SCALE+TANH+SCALE",
+    ]
+    missing = [op for op in expected_fused if op not in exec_set]
+    if missing:
+        return False, f"expected fused ops missing in test-backend-ops: {missing}"
+
+    if verbose:
+        print(f"  ops-fusion: {len(exec_ops)} executed ops, {len(exec_set)} unique opcodes")
+    return True, f"{len(exec_ops)} ops executed, all {len(expected_fused)} fusion patterns fired"
+
+
 def suite_lowering(bin_dir: Path, verbose: bool) -> Tuple[bool, str]:
     arch_bin = str(bin_dir / "test-llama-archs")
     cmd = [arch_bin, "-b", "HTP0", "-a", "^llama$", "-v", "5"]
@@ -313,7 +348,7 @@ def main() -> int:
     parser.add_argument("--bin-dir", help="Directory containing built test binaries")
     parser.add_argument(
         "--suite",
-        choices=["all", "support", "sweep", "archs", "fusion", "lowering", "cache"],
+        choices=["all", "support", "sweep", "archs", "fusion", "ops-fusion", "lowering", "cache"],
         default="all",
         help="Test suite to run (default: all)",
     )
@@ -323,12 +358,13 @@ def main() -> int:
 
     bin_dir = find_bin_dir(args.bin_dir)
     suites = [
-        ("support",  lambda: suite_support(bin_dir, args.verbose)),
-        ("sweep",    lambda: suite_sweep(bin_dir, args.verbose)),
-        ("archs",    lambda: suite_archs(bin_dir, args.arch_filter, args.verbose)),
-        ("fusion",   lambda: suite_fusion(bin_dir, args.verbose)),
-        ("lowering", lambda: suite_lowering(bin_dir, args.verbose)),
-        ("cache",    lambda: suite_cache(bin_dir, args.verbose)),
+        ("support",    lambda: suite_support(bin_dir, args.verbose)),
+        ("sweep",      lambda: suite_sweep(bin_dir, args.verbose)),
+        ("archs",      lambda: suite_archs(bin_dir, args.arch_filter, args.verbose)),
+        ("fusion",     lambda: suite_fusion(bin_dir, args.verbose)),
+        ("ops-fusion", lambda: suite_ops_fusion(bin_dir, args.verbose)),
+        ("lowering",   lambda: suite_lowering(bin_dir, args.verbose)),
+        ("cache",      lambda: suite_cache(bin_dir, args.verbose)),
     ]
 
     if args.suite != "all":
