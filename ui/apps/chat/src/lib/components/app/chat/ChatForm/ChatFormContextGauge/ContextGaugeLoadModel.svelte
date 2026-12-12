@@ -12,9 +12,7 @@
 </script>
 
 {#if modelId !== null && !isLoading}
-	<div
-		class="flex flex-col gap-2 border-t border-divider pt-2 text-caption text-muted-foreground"
-	>
+	<div class="flex flex-col gap-2 border-t border-divider pt-2 text-caption text-muted-foreground">
 		<span>Available context size is only visible once the model is loaded.</span>
 
 		<Button class="self-start" onclick={onLoad} size="sm" variant="outline">Load model</Button>

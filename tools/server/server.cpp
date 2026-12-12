@@ -144,6 +144,12 @@ static bool server_prepare_params(common_params & params, server_role_type role_
             params.n_batch = params.n_ubatch;
         }
 
+        // TODO @ngxson : fix this after the refactoring of the mtmd_encode interface, so the slots can run in parallel
+        if (params.n_parallel != 1 && common_get_gguf_info(params.model.path).is_enc_dec) {
+            SRV_WRN("%s", "encoder-decoder model, using n_parallel = 1\n");
+            params.n_parallel = 1;
+        }
+
         if (params.n_parallel < 0) {
             SRV_TRC("%s", "n_parallel is set to auto, using n_parallel = 4 and kv_unified = true\n");
 
@@ -275,6 +281,15 @@ static bool server_setup_features(
 
     if (params.cors_origins == "*" && params.api_keys.empty()) {
         SRV_WRN("%s", "security: no API key is set and CORS allows all origins (see https://github.com/ggml-org/llama.cpp/pull/25655)\n");
+    }
+
+    if (!params.chat_input_special) {
+        // the legacy template engine does not mark user input
+        if (!params.use_jinja) {
+            SRV_ERR("%s", "--no-chat-input-special is not compatible with --no-jinja\n");
+            return false;
+        }
+        SRV_WRN("%s", "--no-chat-input-special is experimental and not a security feature, do not rely on it to prevent prompt injection\n");
     }
 
     // tools can run shell commands: do not expose them to the network without auth

@@ -183,7 +183,12 @@ OutputVector translate_set_rows(const NodeContext & context) {
     auto data = process_view_input_new(context, 0);
     auto indices = process_view_input_new(context, 1);
 
-    data = std::make_shared<ov::op::v0::Convert>(data, context.get_output_type());
+    if (ggml_is_quantized((ggml_type) context.get_output_ggml_type())) {
+        // q8_0 / q4_0 KV cache, written as bytes in the ggml block layout (see GgmlOvDecoder::is_quantized_kvcache)
+        data = quantize_kv_rows(data, context.get_output_ggml_type());
+    } else {
+        data = std::make_shared<ov::op::v0::Convert>(data, context.get_output_type());
+    }
 
     const auto indices_shape = context.get_input_shape(1);
     const bool multidim_indices = indices_shape.rank().is_static() &&

@@ -76,9 +76,7 @@
 	</div>
 {/snippet}
 
-<div
-	class="mt-1 flex flex-col gap-4 border-t border-divider pt-4 text-caption max-md:text-body-sm"
->
+<div class="mt-1 flex flex-col gap-4 border-t border-divider pt-4 text-caption max-md:text-body-sm">
 	<!-- the run's own summary, always in view: not one turn's speed but every token of that phase
 	     over every millisecond the run spent on it -->
 	{#if averagePrefillSpeed !== null || averageDecodeSpeed !== null}

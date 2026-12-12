@@ -176,7 +176,8 @@ static std::string format_kernel_params(const htp_opnode & node) {
         int32_t type = kparams->kernel_type;
         if (htp_mm_kernel_is_hmx_w8a8(type)) {
             snprintf(str, max_size, "hmx-w8a8%s nhvx %u vtcm %u",
-                     kparams->norm_w_idx ? "+norm" : "", (unsigned int) kparams->n_hvx, (unsigned int) kparams->vtcm_size);
+                     kparams->norm_glu_op ? "+norm-glu" : (kparams->norm_w_idx ? "+norm" : ""),
+                     (unsigned int) kparams->n_hvx, (unsigned int) kparams->vtcm_size);
         } else {
             const char * path = "unknown";
             if (htp_mm_kernel_is_hmx_f16(type)) {
@@ -189,7 +190,8 @@ static std::string format_kernel_params(const htp_opnode & node) {
             } else if (type == HTP_MM_KERNEL_HVX_SMALLK) {
                 path = "hvx-smallk";
             }
-            snprintf(str, max_size, "%s%s nhvx %u vtcm %u", path, kparams->norm_w_idx ? "+norm" : "",
+            snprintf(str, max_size, "%s%s nhvx %u vtcm %u", path,
+                     kparams->norm_glu_op ? "+norm-glu" : (kparams->norm_w_idx ? "+norm" : ""),
                      (unsigned int) kparams->n_hvx, (unsigned int) kparams->vtcm_size);
         }
     } else if (node.opcode == HTP_OP_FLASH_ATTN_EXT) {
@@ -222,7 +224,8 @@ static std::string format_kernel_params(const htp_opnode & node) {
         const char * mode = (kparams->flags & HTP_SSM_CONV_FLAG_TOKEN_MAJOR)
             ? (kparams->n_t == 1 ? "tok-decode" : "tok-prefill")
             : (kparams->n_t == 1 ? "decode"     : "prefill");
-        snprintf(str, max_size, "%s nhvx %u vtcm %u", mode,
+        const char * l2   = (kparams->flags & HTP_SSM_CONV_FLAG_L2_NORM) ? "+l2norm" : "";
+        snprintf(str, max_size, "%s%s nhvx %u vtcm %u", mode, l2,
                  (unsigned int) kparams->n_hvx, (unsigned int) kparams->vtcm_size);
     } else if (node.opcode == HTP_OP_SSM_SCAN) {
         const auto * kparams = node.kparams<htp_ssm_scan_kernel_params>();

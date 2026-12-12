@@ -7,7 +7,6 @@
 #include "mtmd-helper.h"
 #include "chat.h"
 #include "base64.hpp"
-#include "hash/hash.h"
 
 #include "server-common.h"
 
@@ -243,6 +242,7 @@ std::vector<std::string> server_model_output_modalities(common_decision_type dec
         case COMMON_DECISION_TYPE_LFM2_D1:
         case COMMON_DECISION_TYPE_LFM2_D1_OMNI:
         case COMMON_DECISION_TYPE_H2O_LIGHTNING:
+        case COMMON_DECISION_TYPE_NEMOTRON_DECISION:
         case COMMON_DECISION_TYPE_MINICPM_OCR_JEV:
         case COMMON_DECISION_TYPE_LFM3_D1:
         case COMMON_DECISION_TYPE_LFM3_D1_OMNI:
@@ -532,7 +532,6 @@ server_tokens::server_tokens(mtmd::input_chunks & mtmd_chunks, bool has_mtmd) : 
 }
 
 server_tokens::server_tokens(const llama_tokens & tokens, bool has_mtmd) : has_mtmd(has_mtmd), tokens(tokens) {
-    update_hashes();
 }
 
 llama_pos server_tokens::pos_next(int64_t n_tokens) const {
@@ -649,7 +648,6 @@ void server_tokens::push_back(llama_token tok) {
         throw std::runtime_error("Invalid token");
     }
     tokens.emplace_back(tok);
-    update_hashes();
 }
 
 void server_tokens::push_back(const mtmd_input_chunk * chunk) {
@@ -663,7 +661,6 @@ void server_tokens::push_back(const mtmd_input_chunk * chunk) {
         }
         mtmd::input_chunk_ptr new_chunk(mtmd_input_chunk_copy(chunk));
         map_idx_to_media[start_idx] = std::move(new_chunk);
-        update_hashes();
     } else if (type == MTMD_INPUT_CHUNK_TYPE_TEXT) {
         size_t n_tokens;
         const auto * text_tokens = mtmd_input_chunk_get_tokens_text(chunk, &n_tokens);
@@ -687,7 +684,6 @@ void server_tokens::push_back_placeholder(const mtmd_input_chunk * chunk) {
             tokens.emplace_back(LLAMA_TOKEN_NULL);
         }
         map_idx_to_media[start_idx] = std::move(new_chunk);
-        update_hashes();
     } else {
         push_back(chunk);
     }
@@ -712,7 +708,6 @@ void server_tokens::push_back(server_tokens & tokens) {
 
 void server_tokens::insert(const llama_tokens & inp_tokens) {
     tokens.insert(tokens.end(), inp_tokens.begin(), inp_tokens.end());
-    update_hashes();
 }
 
 const llama_tokens & server_tokens::get_tokens() const {
@@ -780,10 +775,6 @@ server_tokens server_tokens::deserialize(const llama_tokens & packed, bool has_m
         result.map_idx_to_media[start_idx] = std::move(chunk);
     }
 
-    // the hashes from the constructor do not include the media chunks
-    result.hashes.clear();
-    result.update_hashes();
-
     if (reader.remaining() >= sizeof(llama_token)) {
         throw std::runtime_error("Trailing data in server tokens state");
     }
@@ -805,7 +796,6 @@ llama_tokens server_tokens::get_text_tokens() const {
 void server_tokens::set_token(llama_pos pos, llama_token id) {
     GGML_ASSERT(!has_mtmd); // only allow this if mtmd is disabled
     tokens[pos] = id;
-    hashes.resize(std::min(hashes.size(), (size_t) pos / hash_block_size));
 }
 
 void server_tokens::keep_first(size_t n) {
@@ -839,7 +829,6 @@ void server_tokens::keep_first(size_t n) {
         }
     }
     tokens.resize(n);
-    hashes.resize(std::min(hashes.size(), n / hash_block_size));
 }
 
 std::string server_tokens::detokenize(const llama_context * ctx, bool special) const {
@@ -856,11 +845,8 @@ std::string server_tokens::detokenize(const llama_context * ctx, bool special) c
 size_t server_tokens::get_common_prefix(const server_tokens & b) const {
     const size_t max_idx = std::min(tokens.size(), b.tokens.size());
 
-    // the blocks with equal hashes are not compared again
-    const size_t min_idx = get_common_prefix_lower(b.get_prefix_hashes());
-
     if (!has_mtmd) {
-        for (size_t i = min_idx; i < max_idx; ++i) {
+        for (size_t i = 0; i < max_idx; ++i) {
             if (tokens[i] == b.tokens[i]) {
                 continue;
             }
@@ -871,7 +857,7 @@ size_t server_tokens::get_common_prefix(const server_tokens & b) const {
         return max_idx;
     }
 
-    for (size_t i = min_idx; i < max_idx; ++i) {
+    for (size_t i = 0; i < max_idx; ++i) {
         const llama_token ai =   tokens[i];
         const llama_token bi = b.tokens[i];
 
@@ -904,66 +890,6 @@ size_t server_tokens::get_common_prefix(const server_tokens & b) const {
     }
 
     return max_idx; // all tokens are equal
-}
-
-void server_tokens::update_hashes() {
-    const size_t n_blocks = tokens.size() / hash_block_size;
-
-    std::string buf;
-    const auto append = [&buf](const void * data, size_t len) {
-        buf.append((const char *) data, len);
-    };
-
-    for (size_t k = hashes.size(); k < n_blocks; k++) {
-        const size_t i_begin = k * hash_block_size;
-        const size_t i_end   = i_begin + hash_block_size;
-
-        // the previous hash comes first, zeros for the first block
-        const prefix_hash prev = k > 0 ? hashes[k - 1] : prefix_hash{};
-
-        buf.clear();
-        append(prev.data(), prev.size());
-        append(tokens.data() + i_begin, hash_block_size * sizeof(llama_token));
-
-        // a media chunk is hashed in the block of its first token, it can span over many blocks
-        for (auto it = map_idx_to_media.lower_bound(i_begin); it != map_idx_to_media.end() && it->first < i_end; ++it) {
-            const std::string_view id = mtmd_input_chunk_get_id(it->second.get());
-            const uint64_t fields[]   = { it->first, mtmd_input_chunk_get_n_tokens(it->second.get()), id.size() };
-            append(fields, sizeof(fields));
-            append(id.data(), id.size());
-        }
-
-        hashes.push_back(hash_sha256(buf.data(), buf.size()));
-    }
-}
-
-size_t server_tokens::get_common_prefix_lower(const std::vector<prefix_hash> & b_hashes) const {
-    const auto & a_hashes = hashes;
-
-    // a hash covers all the tokens before it, so the equal entries come first
-    size_t lo = 0;
-    size_t hi = std::min(a_hashes.size(), b_hashes.size());
-    while (lo < hi) {
-        const size_t mid = lo + (hi - lo) / 2;
-        if (a_hashes[mid] == b_hashes[mid]) {
-            lo = mid + 1;
-        } else {
-            hi = mid;
-        }
-    }
-
-    size_t n = lo * hash_block_size;
-
-    // do not cut a media chunk, go back to its start
-    auto it = map_idx_to_media.upper_bound(n);
-    if (it != map_idx_to_media.begin()) {
-        --it;
-        if (it->first < n && n < it->first + mtmd_input_chunk_get_n_tokens(it->second.get())) {
-            n = it->first;
-        }
-    }
-
-    return n;
 }
 
 common_chat_msg_spans server_tokens::find_message_spans(const common_chat_msg_delimiters & delims) const {
@@ -1014,7 +940,6 @@ server_tokens server_tokens::clone() const {
     server_tokens res;
     res.has_mtmd = has_mtmd;
     res.tokens   = tokens;
-    res.hashes   = hashes;
     for (auto it = map_idx_to_media.begin(); it != map_idx_to_media.end(); ++it) {
         size_t idx = it->first;
         const mtmd::input_chunk_ptr & chunk = it->second;
@@ -1169,68 +1094,6 @@ static void load_mtmd_bitmaps(
     }
 }
 
-server_tokens process_mtmd_chat_prompt(
-        mtmd_context * mctx,
-        const common_chat_session & session,
-        const std::vector<raw_buffer> & files,
-        const mtmd_helper_init_opt & init_opt,
-        bool is_placeholder) {
-    const std::string text = session.prompt().str();
-    const std::string & marker = session.media_marker();
-
-    // the marker is new for each request, so user text cannot contain it
-    // search the full text: jinja ops like replace() or join() can drop COMMON_CHAT_MARK_MEDIA but keep the marker text
-    struct segment {
-        bool        is_media;
-        std::string text;
-    };
-    std::vector<segment> segs;
-    size_t start = 0;
-    if (!marker.empty()) {
-        size_t pos;
-        while ((pos = text.find(marker, start)) != std::string::npos) {
-            if (pos > start) {
-                segs.push_back({ false, text.substr(start, pos - start) });
-            }
-            segs.push_back({ true, "" });
-            start = pos + marker.size();
-        }
-    }
-    if (start < text.size()) {
-        segs.push_back({ false, text.substr(start) });
-    }
-
-    const size_t n_media = std::count_if(segs.begin(), segs.end(), [](const segment & s) { return s.is_media; });
-    if (n_media != files.size()) {
-        throw std::invalid_argument(string_format("number of media markers in the prompt (%zu) does not match number of media files (%zu)", n_media, files.size()));
-    }
-
-    // these will be freed upon going out of scope
-    mtmd::bitmaps bitmaps;
-    std::vector<mtmd_helper::video_ptr> videos;
-    load_mtmd_bitmaps(mctx, files, init_opt, is_placeholder, bitmaps, videos);
-
-    std::vector<mtmd_input_text> texts(segs.size());
-    std::vector<mtmd_input_part> parts(segs.size());
-    std::vector<const mtmd_input_part *> parts_ptr(segs.size());
-    size_t i_bm = 0;
-    for (size_t i = 0; i < segs.size(); i++) {
-        if (segs[i].is_media) {
-            parts[i] = { nullptr, bitmaps.entries[i_bm++].ptr.get() };
-        } else {
-            texts[i] = { segs[i].text.data(), segs[i].text.size(), /* add_special */ true, /* parse_special */ true };
-            parts[i] = { &texts[i], nullptr };
-        }
-        parts_ptr[i] = &parts[i];
-    }
-
-    mtmd::input_chunks chunks(mtmd_input_chunks_init());
-    if (mtmd_tokenize_from_parts(mctx, chunks.ptr.get(), parts_ptr.data(), parts_ptr.size(), /* add_special */ true) != 0) {
-        throw std::runtime_error("Failed to tokenize prompt");
-    }
-    return server_tokens(chunks, true);
-}
-
 server_tokens process_mtmd_prompt(
         mtmd_context * mctx,
         const std::string & prompt,
@@ -1262,6 +1125,90 @@ server_tokens process_mtmd_prompt(
     }
     auto result = server_tokens(chunks, true);
     return result;
+}
+
+server_tokens tokenize_chat_prompt(
+        const llama_vocab * vocab,
+        mtmd_context * mctx,
+        const common_chat_session & session,
+        const std::vector<raw_buffer> & files,
+        bool chat_input_special,
+        const mtmd_helper_init_opt & init_opt,
+        bool is_placeholder) {
+    // with chat_input_special, the whole prompt is one template part
+    const common_chat_prompt prompt = chat_input_special ? common_chat_prompt(session.prompt().str()) : session.prompt();
+
+    if (mctx == nullptr) {
+        // BOS and EOS go around the whole sequence, not around each part (same as mtmd_tokenize)
+        llama_tokens tokens;
+        if (llama_vocab_get_add_bos(vocab)) {
+            tokens.push_back(llama_vocab_bos(vocab));
+        }
+        for (const auto & part : prompt.parts) {
+            auto tmp = common_tokenize(vocab, part.text, /* add_special */ false, /* parse_special */ !part.is_input());
+            tokens.insert(tokens.end(), tmp.begin(), tmp.end());
+        }
+        if (llama_vocab_get_add_eos(vocab)) {
+            tokens.push_back(llama_vocab_eos(vocab));
+        }
+        return server_tokens(tokens, false);
+    }
+
+    // the marker is new for each request, so user text cannot contain it
+    // search the text of every part: jinja ops like replace() or join() can drop COMMON_CHAT_MARK_MEDIA but keep the marker text
+    struct segment {
+        std::string text;
+        bool        is_input;
+        bool        is_media;
+    };
+    std::vector<segment> segs;
+    const std::string & marker = session.media_marker();
+    for (const auto & part : prompt.parts) {
+        size_t start = 0;
+        if (!marker.empty()) {
+            size_t pos;
+            while ((pos = part.text.find(marker, start)) != std::string::npos) {
+                if (pos > start) {
+                    segs.push_back({ part.text.substr(start, pos - start), part.is_input(), false });
+                }
+                segs.push_back({ "", false, true });
+                start = pos + marker.size();
+            }
+        }
+        if (start < part.text.size()) {
+            segs.push_back({ part.text.substr(start), part.is_input(), false });
+        }
+    }
+
+    const size_t n_media = std::count_if(segs.begin(), segs.end(), [](const segment & s) { return s.is_media; });
+    if (n_media != files.size()) {
+        throw std::invalid_argument(string_format("number of media markers in the prompt (%zu) does not match number of media files (%zu)", n_media, files.size()));
+    }
+
+    // these will be freed upon going out of scope
+    mtmd::bitmaps bitmaps;
+    std::vector<mtmd_helper::video_ptr> videos;
+    load_mtmd_bitmaps(mctx, files, init_opt, is_placeholder, bitmaps, videos);
+
+    std::vector<mtmd_input_text> texts(segs.size());
+    std::vector<mtmd_input_part> parts(segs.size());
+    std::vector<const mtmd_input_part *> parts_ptr(segs.size());
+    size_t i_bm = 0;
+    for (size_t i = 0; i < segs.size(); i++) {
+        if (segs[i].is_media) {
+            parts[i] = { nullptr, bitmaps.entries[i_bm++].ptr.get() };
+        } else {
+            texts[i] = { segs[i].text.data(), segs[i].text.size(), /* add_special */ false, /* parse_special */ !segs[i].is_input };
+            parts[i] = { &texts[i], nullptr };
+        }
+        parts_ptr[i] = &parts[i];
+    }
+
+    mtmd::input_chunks chunks(mtmd_input_chunks_init());
+    if (mtmd_tokenize_from_parts(mctx, chunks.ptr.get(), parts_ptr.data(), parts_ptr.size(), /* add_special */ true) != 0) {
+        throw std::runtime_error("Failed to tokenize prompt");
+    }
+    return server_tokens(chunks, true);
 }
 
 /**

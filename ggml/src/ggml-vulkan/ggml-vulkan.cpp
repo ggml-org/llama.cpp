@@ -1399,8 +1399,10 @@ static vk_fa_tuning_params get_fa_tuning_params_coopmat1(const vk_device& device
 
     // Br=32 spills registers, only prefill benefits
     // AMD proprietary driver crashes compiling the loop-indexed Qreg array
+    // Slower prefill on discrete RDNA3 except for small heads
     result.q_in_regs = result.block_rows == coopmat_block_rows && device->vendor_id == VK_VENDOR_ID_AMD && n_rows >= 64 &&
-                       device->driver_id != vk::DriverId::eAmdProprietary;
+                       device->driver_id != vk::DriverId::eAmdProprietary &&
+                       !(device->architecture == AMD_RDNA3 && !device->uma && hsk > 64);
 
     // Flipped ownership: each subgroup owns 16 Q rows.
     // uma, nvidia: K/V tiles staged in separate LDS buffers; discrete AMD GQA: K/V loaded directly from global memory.
@@ -17438,6 +17440,9 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
                     graph->nodes[j]->op == GGML_OP_MUL &&
                     graph->nodes[j-1]->op == GGML_OP_RMS_NORM) {
                     for (int k = j + 1; k < std::min(j + 15, graph->n_nodes); ++k) {
+                        if (graph->nodes[k]->op == GGML_OP_ROPE && graph->nodes[k]->src[0] == graph->nodes[j]) {
+                            params->add_alloc_dep(params->user_data, graph->nodes[j-1]->src[0], graph->nodes[k]);
+                        }
                         if (graph->nodes[k]->op == GGML_OP_ROPE &&
                             graph->nodes[k]->src[0] == graph->nodes[j] &&
                             // Check that other srcs are already valid

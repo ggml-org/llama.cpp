@@ -1,7 +1,7 @@
 // A chat-only build (VITE_PUBLIC_AGENTIC=false) offers no tools, no MCP and no
-// agentic settings. A full build always gives the model the tools that run in
-// the browser, and shows tools, MCP and their settings only for a server that
-// offers its own. The flag is read when the constants load, so each case loads
+// agentic settings. A full build gives the model the tools that run in the
+// browser with Enable MCP on or for a server that offers its own tools, and
+// shows tools and their settings only for such a server. The flag is read when the constants load, so each case loads
 // them fresh.
 
 // loaded once up front, so the first case's fresh load is not the cold one
@@ -77,20 +77,33 @@ describe('chat-only build', { timeout: 30_000 }, () => {
 });
 
 describe('agent mode', { timeout: 30_000 }, () => {
-	it('always runs with the browser tools, whatever the server offers', async () => {
+	it('gives the browser tools only with Enable MCP on or a server that offers its tools', async () => {
 		vi.resetModules();
 
 		const { agentMode } = await import('#lib/stores/agent-mode.svelte.ts');
+		const { SETTINGS_KEYS } = await import('#lib/constants/index.ts');
 		const { ToolSource } = await import('#lib/enums/index.ts');
+		const { settingsStore } = await import('#lib/stores/settings/index.svelte.ts');
 		const { toolsStore } = await import('#lib/stores/tools.svelte.ts');
 		const { activateBuiltInTools } = await import('../helpers/built-in-tools');
+		const hasBrowserTools = () =>
+			toolsStore.allTools.some((tool) => tool.source === ToolSource.BROWSER);
 
 		await activateBuiltInTools();
 
 		expect(agentMode.enabled).toBe(true);
 		expect(agentMode.fromServer).toBe(false);
-		expect(toolsStore.allTools.length).toBeGreaterThan(0);
-		expect(toolsStore.allTools.every((tool) => tool.source === ToolSource.BROWSER)).toBe(true);
+		expect(settingsStore.config[SETTINGS_KEYS.ENABLE_MCP]).toBe(false);
+		expect(hasBrowserTools()).toBe(false);
+
+		settingsStore.config[SETTINGS_KEYS.ENABLE_MCP] = true;
+
+		expect(hasBrowserTools()).toBe(true);
+
+		settingsStore.config[SETTINGS_KEYS.ENABLE_MCP] = false;
+		agentMode.serverHasTools = true;
+
+		expect(hasBrowserTools()).toBe(true);
 	});
 
 	it('shows the tools only for a server that offers its tools or its proxy', async () => {

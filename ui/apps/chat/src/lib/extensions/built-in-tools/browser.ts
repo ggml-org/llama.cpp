@@ -1,7 +1,8 @@
 /**
  * The tools that run in the browser: the time, the JavaScript sandbox, searching earlier
  * chats, reading media from the working folder, and the browser's `get_info` where
- * llama-server has none.
+ * llama-server has none. They are offered with Enable MCP on, or when llama-server offers its own
+ * tools (`--agent` or `--tools`), so a plain chat gives the model no tools.
  */
 
 import {
@@ -9,6 +10,7 @@ import {
 	buildGetDatetimeToolDefinition,
 	buildReadMediaToolDefinition,
 	buildSearchChatsToolDefinition,
+	SETTINGS_KEYS,
 	TOOL_SERVER_LABELS
 } from '#lib/constants/index.ts';
 import { BuiltInTool, ToolSource } from '#lib/enums/index.ts';
@@ -17,6 +19,7 @@ import { conversationCwd } from '#lib/extensions/built-in-tools/cwd.ts';
 import type { ToolProvider } from '#lib/extensions/points/tools.ts';
 import { SandboxService, SearchChatsService } from '#lib/services/index.ts';
 import { ReadMediaService } from '#lib/services/read-media.service.ts';
+import { agentMode } from '#lib/stores/agent-mode.svelte.ts';
 import { modelsStore, settingsStore, toolsStore } from '#lib/stores/index.ts';
 import type { OpenAIToolDefinition } from '#lib/types/index.ts';
 import {
@@ -64,6 +67,7 @@ function definitions(): OpenAIToolDefinition[] {
 }
 
 export const browserToolProvider: ToolProvider = {
+	enabled: () => agentMode.fromServer || settingsStore.config[SETTINGS_KEYS.ENABLE_MCP] !== false,
 	entries: () => definitions().map((definition) => ({ definition })),
 
 	async execute(call, { conversationId, model, signal }) {

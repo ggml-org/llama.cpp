@@ -308,6 +308,12 @@ struct mtmd_audio_preprocessor_nemotron_transcribe : mtmd_audio_preprocessor_par
     bool process(const float * samples, size_t n_samples, std::vector<mtmd_audio_mel> & output, bool shape_only) const override;
 };
 
+// long audio is cut at the quietest point near the max chunk length, each chunk is normalized on its own
+struct mtmd_audio_preprocessor_cohere_asr_v2 : mtmd_audio_preprocessor_parakeet {
+    mtmd_audio_preprocessor_cohere_asr_v2(const mtmd_model * model) : mtmd_audio_preprocessor_parakeet(model) { }
+    bool process(const float * samples, size_t n_samples, std::vector<mtmd_audio_mel> & output, bool shape_only) const override;
+};
+
 //
 // zonos3 iSTFT head, streaming: 2 iSTFT branches, FIR mixer, 44160 -> 44100 Hz resampler
 // ported from the reference ggml runtime (zac.cpp)

@@ -414,6 +414,8 @@ struct mtmd_layer {
     ggml_tensor * ff_norm_1_b   = nullptr;
     ggml_tensor * ff_up_1_w     = nullptr;
     ggml_tensor * ff_up_1_b     = nullptr;
+    ggml_tensor * ff_gate_1_w   = nullptr;
+    ggml_tensor * ff_gate_1_b   = nullptr;
     ggml_tensor * ff_down_1_w   = nullptr;
     ggml_tensor * ff_down_1_b   = nullptr;
     ggml_tensor * pos_bias_u    = nullptr;

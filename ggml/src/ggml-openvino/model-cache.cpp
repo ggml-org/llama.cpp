@@ -3,6 +3,7 @@
 #include "device/npu_config.h"
 #include "ggml-backend-impl.h"
 #include "ggml-backend.h"
+#include "ggml-decoder.h"
 #include "ggml-impl.h"
 #include "ggml-openvino-extra.h"
 #include "openvino/rt_info/weightless_caching_attributes.hpp"
@@ -64,12 +65,13 @@ constexpr uint64_t FNV_OFFSET = 0xcbf29ce484222325ull;
 constexpr size_t WEIGHT_SAMPLE_BYTES = 4096;
 
 // Is this src a model weight, mirroring create_weight_nodes()'s selection:
-// non-view tensor whose buffer is USAGE_WEIGHTS or whose type is quantized.
+// non-view tensor whose buffer is USAGE_WEIGHTS or whose type is quantized (not a quantized KV cache).
 bool is_weight_src(const ggml_tensor * src) {
     if (src == nullptr || src->view_src != nullptr || src->buffer == nullptr) {
         return false;
     }
-    return src->buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS || ggml_is_quantized(src->type);
+    return src->buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS ||
+           (ggml_is_quantized(src->type) && !GgmlOvDecoder::is_quantized_kvcache(src));
 }
 
 // Weight metadata and source identity; do not read repacked or unloaded buffers.
@@ -141,6 +143,7 @@ static const char * cache_settings[] = {
     "GGML_OPENVINO_DISABLE_PAGED_GDN",
     "GGML_OPENVINO_MANUAL_GQA_ATTN",
     "GGML_OPENVINO_EXACT_ZERO_POINT",
+    "GGML_OPENVINO_ZP_CORRECTION",
     "GGML_OPENVINO_STATEFUL_EXECUTION",
     "GGML_OPENVINO_DISABLE_KV_STATE_RELAYOUT",
     "GGML_OPENVINO_REDUCE_COMPILE_MEM",
@@ -190,17 +193,44 @@ static uint64_t file_identity(const struct stat & st) {
 }
 #endif
 
+#ifdef _WIN32
+// Identity and size of the open |file| (at least FILE_READ_ATTRIBUTES access); false if they cannot be read.
+static bool file_identity(HANDLE file, uint64_t & identity, uint64_t & file_size) {
+    BY_HANDLE_FILE_INFORMATION info;
+    FILE_BASIC_INFO basic;
+    if (!GetFileInformationByHandle(file, &info) ||
+        !GetFileInformationByHandleEx(file, FileBasicInfo, &basic, sizeof(basic))) {
+        return false;
+    }
+    file_size = (uint64_t(info.nFileSizeHigh) << 32) | info.nFileSizeLow;
+    identity = fnv1a(FNV_OFFSET, "win32", 5);
+    identity = fnv1a_u64(identity, info.dwVolumeSerialNumber);
+    identity = fnv1a_u64(identity, (uint64_t(info.nFileIndexHigh) << 32) | info.nFileIndexLow);
+    identity = fnv1a_u64(identity, file_size);
+    identity =
+        fnv1a_u64(identity, (uint64_t(info.ftLastWriteTime.dwHighDateTime) << 32) | info.ftLastWriteTime.dwLowDateTime);
+    identity = fnv1a_u64(identity, static_cast<uint64_t>(basic.ChangeTime.QuadPart));
+    return true;
+}
+
+uint64_t ggml_openvino_file_identity(void * file) {
+    uint64_t identity = 0;
+    uint64_t file_size = 0;
+    return file_identity(static_cast<HANDLE>(file), identity, file_size) ? identity : 0;
+}
+#else
 uint64_t ggml_openvino_file_identity(int fd) {
-#ifdef __linux__
+#    ifdef __linux__
     struct stat st;
     if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode)) {
         return file_identity(st);
     }
-#else
+#    else
     GGML_UNUSED(fd);
-#endif
+#    endif
     return 0;
 }
+#endif
 
 const ggml_openvino_source_mapping * ggml_openvino_find_source_mapping(const void * data, size_t size,
                                                                      std::vector<ggml_openvino_source_mapping> & mappings) {
@@ -259,26 +289,26 @@ const ggml_openvino_source_mapping * ggml_openvino_find_source_mapping(const voi
                                       FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
                                       OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
             if (file != INVALID_HANDLE_VALUE) {
-                BY_HANDLE_FILE_INFORMATION info;
-                FILE_BASIC_INFO basic;
-                const bool valid = GetFileInformationByHandle(file, &info) &&
-                                   GetFileInformationByHandleEx(file, FileBasicInfo, &basic, sizeof(basic));
+                uint64_t identity = 0;
+                uint64_t file_size = 0;
+                const bool valid = file_identity(file, identity, file_size);
                 CloseHandle(file);
                 if (valid) {
-                    const uint64_t file_size = (uint64_t(info.nFileSizeHigh) << 32) | info.nFileSizeLow;
                     const uintptr_t begin = reinterpret_cast<uintptr_t>(memory.AllocationBase);
                     if (file_size <= std::numeric_limits<uintptr_t>::max() - begin) {
                         // A view created read-only can never be made writable.
                         const bool read_only = (memory.AllocationProtect & (PAGE_READONLY | PAGE_EXECUTE_READ)) != 0;
-                        ggml_openvino_source_mapping m{begin, begin + static_cast<uintptr_t>(file_size), 0,
-                                                       fnv1a(FNV_OFFSET, "win32", 5), read_only, {}};
+                        ggml_openvino_source_mapping m{
+                            begin, begin + static_cast<uintptr_t>(file_size), 0, identity, read_only, {}};
                         if (contains(m)) {
-                            m.identity = fnv1a_u64(m.identity, info.dwVolumeSerialNumber);
-                            m.identity = fnv1a_u64(m.identity, (uint64_t(info.nFileIndexHigh) << 32) | info.nFileIndexLow);
-                            m.identity = fnv1a_u64(m.identity, file_size);
-                            m.identity = fnv1a_u64(m.identity, (uint64_t(info.ftLastWriteTime.dwHighDateTime) << 32) |
-                                                                 info.ftLastWriteTime.dwLowDateTime);
-                            m.identity = fnv1a_u64(m.identity, static_cast<uint64_t>(basic.ChangeTime.QuadPart));
+                            // UTF-8, so the released host weights can be read again from this path
+                            const int n = WideCharToMultiByte(CP_UTF8, 0, path.c_str(), static_cast<int>(path.size()),
+                                                              nullptr, 0, nullptr, nullptr);
+                            if (n > 0) {
+                                m.path.resize(n);
+                                WideCharToMultiByte(CP_UTF8, 0, path.c_str(), static_cast<int>(path.size()),
+                                                    m.path.data(), n, nullptr, nullptr);
+                            }
                             mappings.push_back(m);
                             return &mappings.back();
                         }
@@ -350,15 +380,13 @@ uint64_t ggml_openvino_model_fingerprint(const ggml_cgraph * cgraph,
                                          const std::string & graph_signature) {
     uint64_t h = FNV_OFFSET;
     // Version 3 includes dense Q8_0/Q5_1 requantization in q4_asym64_all.
-    // Version 4 uses GatedDeltaNet output 1 for snapshots in snapshot mode; older
-    // graphs use the incompatible three-output contract.
+    // Version 4 uses GatedDeltaNet output 1 for snapshots in snapshot mode; older graphs use the incompatible three-output contract.
     // Version 5 requantizes K-quant MoE experts to Q4_1_64 on GPU by default.
     // Version 6 clears recurrent-cache slots with Select, so a NaN in a cleared slot does not survive.
     // Version 7 reads ROPE frequency factors named other than rope_freqs.weight as a Constant, not a Parameter.
     // Version 8 drops result_norm from the outputs when it has a consumer, and hashes the output flags.
     // Version 9 hashes GGML_OPENVINO_ROPE_F32_ANGLE, which became opt-in.
-    // Version 10 hashes only whether GGML_OPENVINO_PROFILING is 2 or more (it then compiles with enable_profiling),
-    // and no longer GGML_OPENVINO_DISABLE_REMOTE_OUTPUTS, which only changes the output bindings.
+    // Version 10 hashes only whether GGML_OPENVINO_PROFILING is 2 or more (it then compiles with enable_profiling), and no longer GGML_OPENVINO_DISABLE_REMOTE_OUTPUTS, which only changes the output bindings.
     // Version 11 honors explicit F32 MatMul input precision with node-level guards.
     // Version 12 keeps the Q5_0 layout (was Q4_0_64).
     // Version 13 keeps models converted from an ambiguous one-token graph apart (see can_run_tokens()).
@@ -366,7 +394,8 @@ uint64_t ggml_openvino_model_fingerprint(const ggml_cgraph * cgraph,
     // Version 15 runs plain GDN on GPU as PagedGatedDeltaNet, which updates the cache in place.
     // Version 16 keeps a KV cache read by several layers (gemma-4 KV sharing) out of the 4-D layout.
     // Version 17 gathers the addends of a post-norm residual before its Add on GPU (gemma-3 f16 overflow).
-    h = fnv1a_u64(h, 17);
+    // Version 18 tells apart sliding-window and full-attention layer groups of equal size (gpt-oss) when the windowed cache is as large as the full one.
+    h = fnv1a_u64(h, 18);
     h = fnv1a(h, graph_signature.data(), graph_signature.size());
     for (const char * name : cache_settings) {
         const char * value = ggml_openvino_getenv_str(name, "");
@@ -380,6 +409,10 @@ uint64_t ggml_openvino_model_fingerprint(const ggml_cgraph * cgraph,
     }
     if (ggml_openvino_is_gpu() && ggml_openvino_getenv_int("GGML_OPENVINO_MOE_OP", 1) == 0) {
         h = fnv1a(h, "GGML_OPENVINO_MOE_OP=0", sizeof("GGML_OPENVINO_MOE_OP=0"));
+    }
+    if (ggml_openvino_mxfp4_gather_matmul_enabled()) {
+        h = fnv1a(h, "GGML_OPENVINO_ENABLE_MXFP4_GATHER_MATMUL=1",
+                  sizeof("GGML_OPENVINO_ENABLE_MXFP4_GATHER_MATMUL=1"));
     }
 
     // Topology: node count + each node's op and name (cheap, and distinguishes

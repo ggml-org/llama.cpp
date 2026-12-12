@@ -4653,6 +4653,42 @@ static inline void fa_push_bias_idx_dma(dma_queue * dma_q, struct hmx_fa_context
                    kv_rows * sizeof(int32_t), n_rows_q);
 }
 
+// Push Q, optional bias table, and block-0 K/V/mask/bias_idx DMAs for one kv_head.
+static inline void fa_push_kv_head_init(
+        dma_queue * dma_q, struct hmx_fa_context * factx,
+        const struct htp_tensor * q, const struct htp_tensor * k, const struct htp_tensor * v, const struct htp_tensor * mask,
+        uint32_t q_start, uint32_t kv_head, uint32_t ib3, uint32_t ik3, uint32_t iv3, uint32_t im3,
+        uint32_t n_rows_q, uint32_t q_elem_row_bytes, bool q_transposed,
+        uint32_t n_active_blocks, uint32_t b0_start, uint32_t b0_rows,
+        uint32_t size_k_row_padded, uint32_t size_k_row, uint32_t size_v_row_padded, uint32_t size_v_row,
+        uint32_t m_line_bytes) {
+    fa_push_q_dma(dma_q, q, factx->vtcm_q_dma, q_start, kv_head, ib3, factx->G, n_rows_q, q_elem_row_bytes, q_transposed);
+
+    if (n_active_blocks > 0) {
+        if (factx->bias_mode) {
+            fa_push_bias_tab_dma(dma_q, factx, q_start, kv_head, n_rows_q);
+        }
+
+        const dma_addr_t k_src = k->data + b0_start * k->nb[1] + kv_head * k->nb[2] + ik3 * k->nb[3];
+        dma_queue_push(dma_q, dma_make_data(factx->vtcm_k_fp16[0], k_src), size_k_row_padded, k->nb[1], size_k_row, b0_rows);
+
+        const dma_addr_t v_src = v->data + b0_start * v->nb[1] + kv_head * v->nb[2] + iv3 * v->nb[3];
+        dma_queue_push(dma_q, dma_make_data(factx->vtcm_v_fp16[0], v_src), size_v_row_padded, v->nb[1], size_v_row, b0_rows);
+
+        if (factx->pipeline && mask) {
+            if (__builtin_expect(factx->mask_broadcast, true)) {
+                const dma_addr_t ms_src = mask->data + q_start * mask->nb[1] + im3 * mask->nb[3] + b0_start * sizeof(__fp16);
+                dma_cache_fa_push(dma_q, factx->m_cache, ms_src, m_line_bytes, mask->nb[1], b0_rows * sizeof(__fp16), n_rows_q);
+            } else {
+                fa_push_mask_dma_gqa(dma_q, mask, q_start, im3, b0_start, kv_head, factx->G, m_line_bytes, b0_rows, n_rows_q, factx);
+            }
+        }
+        if (factx->bias_mode && factx->pipeline) {
+            fa_push_bias_idx_dma(dma_q, factx, q_start, b0_start, b0_rows, n_rows_q, 0);
+        }
+    }
+}
+
 static inline void fa_prefetch_block(dma_queue * dma_q, const struct htp_tensor * k, const struct htp_tensor * v, const struct htp_tensor * mask,
                                      uint32_t b, size_t Bc, size_t size_k_row_padded, size_t size_k_row, size_t size_v_row_padded, size_t size_v_row,
                                      uint32_t ik2, uint32_t ik3, uint32_t iv2, uint32_t iv3, uint32_t q_start, uint32_t im3, uint32_t kv_head, uint32_t G,
@@ -5014,50 +5050,34 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
             const uint32_t b0_start = b0 * Bc;
             const uint32_t b0_rows  = hex_smin(Bc, nek1 - b0_start);
 
-            // Dummy O writeback so every kv_head iteration pops prev O then curr Q unconditionally.
+            const uint32_t ik3 = fastdiv(ib3, &kparams->broadcast_rk3);
+            const uint32_t iv3 = fastdiv(ib3, &kparams->broadcast_rv3);
+
+            // Prologue: dummy O writeback + first kv_head Q/bias_tab/b0 DMAs.
             dma_queue_push(dma_q, dma_make_data(dst->data, factx.vtcm_o_tiles[0]), 0, 0, 0, 0);
+            if (kv_head_min < kv_head_max) {
+                fa_push_kv_head_init(dma_q, &factx, q, k, v, mask,
+                                     q_start, kv_head_min, ib3, ik3, iv3, im3,
+                                     n_rows_q, q_elem_row_bytes, q_transposed,
+                                     n_active_blocks, b0_start, b0_rows,
+                                     size_k_row_padded, size_k_row, size_v_row_padded, size_v_row,
+                                     m_line_bytes);
+            }
 
             for (uint32_t kv_head = kv_head_min; kv_head < kv_head_max; ++kv_head) {
                 const uint32_t ik2 = kv_head;
-                const uint32_t ik3 = fastdiv(ib3, &kparams->broadcast_rk3);
                 const uint32_t iv2 = kv_head;
-                const uint32_t iv3 = fastdiv(ib3, &kparams->broadcast_rv3);
 
-                // 1. Push Q and KV DMAs for the first kv_head of this q_start block.
-                // Subsequent kv_head iterations are enqueued early at the end of the previous iteration.
-                if (kv_head == kv_head_min) {
-                    fa_push_q_dma(dma_q, q, factx.vtcm_q_dma, q_start, kv_head, ib3, factx.G, n_rows_q, q_elem_row_bytes, q_transposed);
-
-                    if (n_active_blocks > 0) {
-                        const dma_addr_t k_src = k->data + b0_start * k->nb[1] + ik2 * k->nb[2] + ik3 * k->nb[3];
-                        dma_queue_push(dma_q, dma_make_data(factx.vtcm_k_fp16[0], k_src), size_k_row_padded, k->nb[1], size_k_row, b0_rows);
-
-                        const dma_addr_t v_src = v->data + b0_start * v->nb[1] + iv2 * v->nb[2] + iv3 * v->nb[3];
-                        dma_queue_push(dma_q, dma_make_data(factx.vtcm_v_fp16[0], v_src), size_v_row_padded, v->nb[1], size_v_row, b0_rows);
-
-                        if (factx.pipeline && mask) {
-                            if (__builtin_expect(factx.mask_broadcast, true)) {
-                                const dma_addr_t ms_src = mask->data + q_start * mask->nb[1] + im3 * mask->nb[3] + b0_start * sizeof(__fp16);
-                                dma_cache_fa_push(dma_q, factx.m_cache, ms_src, m_line_bytes, mask->nb[1], b0_rows * sizeof(__fp16), n_rows_q);
-                            } else {
-                                fa_push_mask_dma_gqa(dma_q, mask, q_start, im3, b0_start, kv_head, G, m_line_bytes, b0_rows, n_rows_q, &factx);
-                            }
-                        }
-                        if (factx.bias_mode) {
-                            if (factx.pipeline) {
-                                fa_push_bias_idx_dma(dma_q, &factx, q_start, b0_start, b0_rows, n_rows_q, 0);
-                            }
-                            fa_push_bias_tab_dma(dma_q, &factx, q_start, kv_head, n_rows_q);
-                        }
-                    }
-                }
-
-                // 2. Pop previous kv_head's O writeback and current Q DMA.
+                // Pop previous kv_head's O writeback and current Q DMA.
                 dma_queue_pop(dma_q);
                 dma_queue_pop(dma_q);
 
                 // ---- Load Q block & Initialize per-block state ----
                 fa_phase_q_load(&factx, q, q_start, n_rows_g);
+
+                if (factx.bias_mode && n_active_blocks > 0) {
+                    dma_queue_pop(dma_q); // bias table slab pushed behind Q
+                }
 
                 __fp16 * o_tile_prev = factx.vtcm_o_tiles[0];
                 __fp16 * o_tile_curr = factx.vtcm_o_tiles[1];
@@ -5136,9 +5156,6 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
                         const uint8_t * current_bias_idx = NULL;
                         if (factx.bias_mode) {
                             current_bias_idx = (const uint8_t *) dma_queue_pop(dma_q).dst;
-                            if (step == 0) {
-                                dma_queue_pop(dma_q);  // table slab, pushed behind the first block's mask/index
-                            }
                         }
 
                         // ---- 3. Start HMX O update / PV for step - 1 (reads P[1 - buf_idx], V[1 - buf_idx]) ----
@@ -5363,9 +5380,6 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
                         // Wait for current V DMA and interleave
                         void * curr_v = (void *) dma_queue_pop(dma_q).dst;
                         fa_phase_v_interleave(&factx, kv_rows, v_src_stride, curr_v, factx.vtcm_v_tiles[0], n_tiles_per_bc, kv_start, 0);
-                        if (factx.bias_mode && step == 0) {
-                            dma_queue_pop(dma_q);  // table slab, pushed behind the first block's K/V
-                        }
 
                         // ---- Phase 3: softmax + build_D ----
                         __fp16 * current_mask_vtcm = NULL;
@@ -5460,33 +5474,12 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
                 const bool     has_next     = (next_kv_head < kv_head_max);
 
                 if (has_next) {
-                    fa_push_q_dma(dma_q, q, factx.vtcm_q_dma, q_start, next_kv_head, ib3, factx.G, n_rows_q, q_elem_row_bytes, q_transposed);
-
-                    if (n_active_blocks > 0) {
-                        const uint32_t next_ik2 = next_kv_head;
-                        const uint32_t next_iv2 = next_kv_head;
-
-                        const dma_addr_t next_k_src = k->data + b0_start * k->nb[1] + next_ik2 * k->nb[2] + ik3 * k->nb[3];
-                        dma_queue_push(dma_q, dma_make_data(factx.vtcm_k_fp16[0], next_k_src), size_k_row_padded, k->nb[1], size_k_row, b0_rows);
-
-                        const dma_addr_t next_v_src = v->data + b0_start * v->nb[1] + next_iv2 * v->nb[2] + iv3 * v->nb[3];
-                        dma_queue_push(dma_q, dma_make_data(factx.vtcm_v_fp16[0], next_v_src), size_v_row_padded, v->nb[1], size_v_row, b0_rows);
-
-                        if (factx.pipeline && mask) {
-                            if (__builtin_expect(factx.mask_broadcast, true)) {
-                                const dma_addr_t ms_src = mask->data + q_start * mask->nb[1] + im3 * mask->nb[3] + b0_start * sizeof(__fp16);
-                                dma_cache_fa_push(dma_q, factx.m_cache, ms_src, m_line_bytes, mask->nb[1], b0_rows * sizeof(__fp16), n_rows_q);
-                            } else {
-                                fa_push_mask_dma_gqa(dma_q, mask, q_start, im3, b0_start, next_kv_head, G, m_line_bytes, b0_rows, n_rows_q, &factx);
-                            }
-                        }
-                        if (factx.bias_mode) {
-                            if (factx.pipeline) {
-                                fa_push_bias_idx_dma(dma_q, &factx, q_start, b0_start, b0_rows, n_rows_q, 0);
-                            }
-                            fa_push_bias_tab_dma(dma_q, &factx, q_start, next_kv_head, n_rows_q);
-                        }
-                    }
+                    fa_push_kv_head_init(dma_q, &factx, q, k, v, mask,
+                                         q_start, next_kv_head, ib3, ik3, iv3, im3,
+                                         n_rows_q, q_elem_row_bytes, q_transposed,
+                                         n_active_blocks, b0_start, b0_rows,
+                                         size_k_row_padded, size_k_row, size_v_row_padded, size_v_row,
+                                         m_line_bytes);
                 }
             }
 

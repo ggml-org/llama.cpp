@@ -495,6 +495,11 @@ std::shared_ptr<Model> TranslateSession::translate_graph(const frontend::InputMo
         size_t index = 0;
         std::vector<const ov::Node *> stack;
         if (weight) {
+            // The zero-point correction of the weight (see translate_mulmat) comes after the weight's own constants.
+            const auto & info = weight->get_rt_info();
+            if (const auto it = info.find(GGML_OV_ZP_CORRECTION); it != info.end()) {
+                stack.push_back(it->second.as<std::shared_ptr<ov::Node>>().get());
+            }
             stack.push_back(weight.get());
         }
         while (!stack.empty()) {
