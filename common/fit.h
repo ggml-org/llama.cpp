@@ -58,6 +58,9 @@ struct common_memory_breakdown_row {
     size_t      model   = 0; // bytes held by this context, by kind of buffer
     size_t      context = 0;
     size_t      compute = 0;
+    // bytes of the weights laid out in this memory that are read from the file on demand: they are not part of
+    // `model`, which is what the memory has to hold
+    size_t      lazy    = 0;
 };
 
 // memory a model needs at the min and max context --fit may pick

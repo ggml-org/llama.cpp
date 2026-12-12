@@ -109,6 +109,16 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
         }
     }
 
+    // the weights a model reads from the file a row at a time are laid out in the buffer of the memory they are
+    // placed in, but nothing holds them there, so a fit is not to pay for them out of the room of the machine
+    const size_t n_bytes_held = ret.back().mb.model;
+    const size_t n_bytes_lazy = llama_model_n_bytes_lazy_read(model);
+    ret.back().mb.model = n_bytes_held > n_bytes_lazy ? n_bytes_held - n_bytes_lazy : 0;
+    if (n_bytes_lazy > 0) {
+        LOG_DBG("%s: %zu MiB of the weights are read on demand and are not counted against the host\n",
+                __func__, n_bytes_lazy / 1024 / 1024);
+    }
+
     {
         ggml_backend_dev_t cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
         if (cpu_dev == nullptr) {
@@ -1082,7 +1092,11 @@ std::vector<common_memory_breakdown_row> common_memory_breakdown_rows(const stru
         common_memory_breakdown_row row;
         row.kind    = common_memory_breakdown_row::HOST;
         row.name    = "Host";
-        row.model   = mb_host.model;
+        // the weights a model reads from the file a row at a time are laid out in the memory of the host, but
+        // nothing holds them there, so they are reported apart from what the host has to hold
+        const size_t n_bytes_lazy = llama_model_n_bytes_lazy_read(model);
+        row.lazy    = mb_host.model > n_bytes_lazy ? n_bytes_lazy : mb_host.model;
+        row.model   = mb_host.model - row.lazy;
         row.context = mb_host.context;
         row.compute = mb_host.compute;
         rows.push_back(std::move(row));
@@ -1153,6 +1167,7 @@ void common_memory_breakdown_print(const struct llama_context * ctx) {
                 {"context",     row.context / MiB},
                 {"compute",     row.compute / MiB},
                 {"unaccounted", unaccounted / static_cast<int64_t>(MiB)},
+                {"lazy",        row.lazy / MiB},
             });
             continue;
         }
@@ -1175,6 +1190,7 @@ void common_memory_breakdown_print(const struct llama_context * ctx) {
             {"model",   row.model / MiB},
             {"context", row.context / MiB},
             {"compute", row.compute / MiB},
+            {"lazy",    row.lazy / MiB},
         });
     }
 
@@ -1191,6 +1207,15 @@ void common_memory_breakdown_print(const struct llama_context * ctx) {
         LOG_TRC(td[0].c_str(),
             __func__, td[1].c_str(), td[2].c_str(), td[3].c_str(), td[4].c_str(), td[5].c_str(),
             td[6].c_str(), td[7].c_str(), td[8].c_str());
+    }
+
+    size_t n_bytes_lazy = 0;
+    for (const auto & row : rows) {
+        n_bytes_lazy += row.lazy;
+    }
+    if (n_bytes_lazy > 0) {
+        LOG_TRC("%s:   - %zu MiB of weights are read from the file on demand, and are not in the rows above\n",
+            __func__, n_bytes_lazy / MiB);
     }
 
     LOG_JSON("fit_memory_breakdown", common_json({
