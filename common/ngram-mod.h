@@ -30,9 +30,16 @@ struct common_ngram_mod {
     size_t size_bytes() const;
 
 private:
+    struct slot {
+        uint32_t check; // upper half of the n-gram hash
+        entry_t  token;
+    };
+
+    uint64_t hash(const entry_t * tokens) const;
+
     size_t n; // ngram size to hash
 
     size_t used;
 
-    std::vector<entry_t> entries;
+    std::vector<slot> entries;
 };
