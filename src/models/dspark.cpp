@@ -251,22 +251,26 @@ ggml_tensor * llama_model_dflash::build_dspark_inp_block(const llm_graph_context
 
 // ERNIE multimax calibration, shared by the graph tail and the in-chain argmax.
 // l + t0*relu(r0 - l) + t1*relu(l - r1) + t2*relu(r2 - l)^2 + t3*relu(l - r3)^2
+// input is clamped to keep the squared terms finite in f32, masked rows (-inf) are restored after
 static ggml_tensor * dspark_multimax(ggml_context * ctx0, ggml_tensor * logits, const std::array<float, 8> & mm) {
     const float * r = mm.data();
     const float * t = mm.data() + 4;
 
-    ggml_tensor * below0 = ggml_relu(ctx0, ggml_scale_bias(ctx0, logits, -1.0f,  r[0]));
-    ggml_tensor * above1 = ggml_relu(ctx0, ggml_scale_bias(ctx0, logits,  1.0f, -r[1]));
-    ggml_tensor * below2 = ggml_relu(ctx0, ggml_scale_bias(ctx0, logits, -1.0f,  r[2]));
-    ggml_tensor * above3 = ggml_relu(ctx0, ggml_scale_bias(ctx0, logits,  1.0f, -r[3]));
+    ggml_tensor * x      = ggml_clamp(ctx0, logits, -1e18f, 1e18f);
+    ggml_tensor * below0 = ggml_relu(ctx0, ggml_scale_bias(ctx0, x, -1.0f,  r[0]));
+    ggml_tensor * above1 = ggml_relu(ctx0, ggml_scale_bias(ctx0, x,  1.0f, -r[1]));
+    ggml_tensor * below2 = ggml_relu(ctx0, ggml_scale_bias(ctx0, x, -1.0f,  r[2]));
+    ggml_tensor * above3 = ggml_relu(ctx0, ggml_scale_bias(ctx0, x,  1.0f, -r[3]));
 
-    ggml_tensor * out = logits;
+    ggml_tensor * out = x;
     out = ggml_add(ctx0, out, ggml_scale(ctx0, below0, t[0]));
     out = ggml_add(ctx0, out, ggml_scale(ctx0, above1, t[1]));
     out = ggml_add(ctx0, out, ggml_scale(ctx0, ggml_sqr(ctx0, below2), t[2]));
     out = ggml_add(ctx0, out, ggml_scale(ctx0, ggml_sqr(ctx0, above3), t[3]));
 
-    return out;
+    // nonzero only where the input was clamped, i.e. masked rows: restores -inf/+inf
+    ggml_tensor * mask = ggml_scale(ctx0, ggml_sub(ctx0, x, logits), -1.0f);
+    return ggml_add(ctx0, out, mask);
 }
 
 // DSpark (DFlash + Markov & Confidence head): Markov bias on the draft logits, chained per block position
@@ -1159,11 +1163,8 @@ llama_model_dflash::graph_dspark_ernie::graph_dspark_ernie(const llm_graph_param
         build_dspark_markov_head(*this, model, inp_tokens, nullptr, nullptr, false, &hparams.ernie_multimax);
     }
 
-    // multimax last, with masked_fill_ semantics: -inf stays -inf (clamp input, restore masked rows after)
-    ggml_tensor * mm_in = ggml_clamp(ctx0, res->t_logits, -1e30f, 1e30f);
-    ggml_tensor * mm    = build_multimax(mm_in);
-    ggml_tensor * mask  = ggml_scale(ctx0, ggml_sub(ctx0, mm_in, res->t_logits), -1.0f);
-    cur = ggml_add(ctx0, mm, mask);
+    // multimax last, with masked_fill_ semantics: -inf stays -inf (handled inside dspark_multimax)
+    cur = build_multimax(res->t_logits);
     cb(cur, "result_output", -1);
     res->t_logits = cur;
 }
