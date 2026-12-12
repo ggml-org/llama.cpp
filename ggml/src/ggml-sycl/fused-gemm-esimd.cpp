@@ -1,5 +1,17 @@
 #include "fused-gemm-esimd.hpp"
 
+// This file is compiled twice: as itself, it instantiates the Xe-HPG kernels (dpas 8 wide), and
+// fused-gemm-esimd-xe2.cpp includes it with GGML_SYCL_GROUPED_GEMM_ESIMD_NW 16 for the Xe2 / Xe-HPC
+// ones. Two translation units are two JIT device images, so a device only builds the image of its own
+// dpas width. DG2 has no 2D block loads, and IGC (2.40.13) crashes instead of rejecting the 2 KB ones
+// of the 16-wide f16/bf16 kernels when it builds them for acm-g10; and each device's first MoE prefill
+// compiles half the kernels.
+#ifndef GGML_SYCL_GROUPED_GEMM_ESIMD_NW
+#    define GGML_SYCL_GROUPED_GEMM_ESIMD_NW 8
+#endif
+static_assert(GGML_SYCL_GROUPED_GEMM_ESIMD_NW == 8 || GGML_SYCL_GROUPED_GEMM_ESIMD_NW == 16,
+              "the dpas widths of Xe-HPG and of Xe2 / Xe-HPC");
+
 #include <sycl/ext/intel/esimd.hpp>
 #include <sycl/ext/intel/esimd/xmx/dpas.hpp>
 #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
@@ -1651,13 +1663,15 @@ static int ggml_sycl_grouped_gemm_esimd_mode() {
     return g_ggml_sycl_mmid_esimd;
 }
 
+#if GGML_SYCL_GROUPED_GEMM_ESIMD_NW == 8
 bool ggml_sycl_grouped_gemm_esimd_enabled() {
-#if defined(GGML_SYCL_SUPPORT_XMX)
+#    if defined(GGML_SYCL_SUPPORT_XMX)
     return g_ggml_sycl_enable_esimd && ggml_sycl_grouped_gemm_esimd_mode() != 0;
-#else
+#    else
     return false;
-#endif
+#    endif
 }
+#endif
 
 template <typename block_q_t, typename T, bool AOS, typename A>
 static void grouped_gemm_esimd_launch(const char *                        src0_dd,
@@ -1747,11 +1761,9 @@ bool ggml_sycl_grouped_gemm_esimd(const char *                        src0_dd,
     template bool ggml_sycl_grouped_gemm_esimd<block_q_t, T, NW>(                                     \
         const char *, size_t, const ggml_sycl_grouped_gemm_tile *, const T *, float *, int, int, int, \
         const ggml_sycl_grouped_gemm_rows &, bool, int64_t, dpct::queue_ptr);
-#define GROUPED_GEMM_ESIMD_INSTANCE(block_q_t)                                       \
-    GROUPED_GEMM_ESIMD_INSTANCE_T(block_q_t, sycl::half, 16)                                    \
-    GROUPED_GEMM_ESIMD_INSTANCE_T(block_q_t, sycl::ext::oneapi::bfloat16, 16)                   \
-    GROUPED_GEMM_ESIMD_INSTANCE_T(block_q_t, sycl::half, 8)                                     \
-    GROUPED_GEMM_ESIMD_INSTANCE_T(block_q_t, sycl::ext::oneapi::bfloat16, 8)
+#define GROUPED_GEMM_ESIMD_INSTANCE(block_q_t)                                                  \
+    GROUPED_GEMM_ESIMD_INSTANCE_T(block_q_t, sycl::half, GGML_SYCL_GROUPED_GEMM_ESIMD_NW) \
+    GROUPED_GEMM_ESIMD_INSTANCE_T(block_q_t, sycl::ext::oneapi::bfloat16, GGML_SYCL_GROUPED_GEMM_ESIMD_NW)
 GROUPED_GEMM_ESIMD_INSTANCE(block_q8_0)
 GROUPED_GEMM_ESIMD_INSTANCE(block_iq4_nl)
 GROUPED_GEMM_ESIMD_INSTANCE(block_iq4_xs)
