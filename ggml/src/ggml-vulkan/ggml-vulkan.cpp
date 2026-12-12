@@ -1333,6 +1333,22 @@ static vk_fa_tuning_params get_fa_tuning_params_scalar(const vk_device& device, 
 
     result.shmem_staging = (device->vendor_id == VK_VENDOR_ID_NVIDIA && hsk < 256 && hsv < 256) ? 1 : 0;
 
+#if VK_HEADER_VERSION >= 287
+    // Honeykrisp: with row split, K/V loads from the buffer are the bottleneck. Staging them and 8 subgroups for 16-row blocks is 1.4x to 2.5x faster (M3 Max).
+    // Without row split (hsk <= 64) staging is slower, so keep the defaults there.
+    if (device->driver_id == vk::DriverId::eMesaHoneykrisp && result.row_split == 4) {
+        vk_fa_tuning_params staged = result;
+        staged.shmem_staging = 1;
+        if (staged.block_rows == 16 && device->properties.limits.maxComputeWorkGroupInvocations >= staged.subgroup_size * 8) {
+            staged.row_split = 8;
+            staged.workgroup_size = std::min(staged.subgroup_size * 8, staged.block_cols * staged.d_split * staged.row_split);
+        }
+        if (ggml_vk_flash_attn_scalar_shmem_support(device, staged, hsk, hsv, f32acc, k_type, v_type)) {
+            result = staged;
+        }
+    }
+#endif
+
     if (!reduce_block_rows && result.block_rows > 1 && !ggml_vk_flash_attn_scalar_shmem_support(device, result, hsk, hsv, f32acc, k_type, v_type)) {
         result.block_rows /= 2;
     }
