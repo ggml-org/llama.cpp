@@ -980,7 +980,8 @@ static bool silent_model_load_progress(float /*progress*/, void * /*user_data*/)
 
 static std::string get_tmp_gguf_path() {
     static size_t id = 0;
-    return (std::filesystem::temp_directory_path() / ("test-llama-archs-" + std::to_string(++id) + ".gguf")).string();
+    static const unsigned int proc_id = std::random_device{}();
+    return (std::filesystem::temp_directory_path() / ("test-llama-archs-" + std::to_string(proc_id) + "-" + std::to_string(++id) + ".gguf")).string();
 }
 
 static llama_model_ptr get_model(
@@ -1675,7 +1676,7 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                         status_nmse = "\033[1;32mOK\033[0m";
                         // hrm_text repeats its stacks, which accumulates rounding error
                         const double nmse_max = arch == LLM_ARCH_HRM_TEXT ? 5e-4 : 1e-4;
-                        if (nmse_val > nmse_max) {
+                        if (!(nmse_val <= nmse_max)) {
                             test_ok = false;
                             status_nmse = "\033[1;31mFAIL\033[0m";
                         }
@@ -1699,7 +1700,7 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                                 const double nmse_mixed = nmse(logits_chunks, logits_mixed);
                                 snprintf(mixed_str, sizeof(mixed_str), "(%.2e)", nmse_mixed);
                                 status_mixed = "\033[1;32mOK\033[0m";
-                                if (nmse_mixed > 1e-4) {
+                                if (!(nmse_mixed <= 1e-4)) {
                                     test_ok = false;
                                     status_mixed = "\033[1;31mFAIL\033[0m";
                                 }

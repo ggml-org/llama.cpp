@@ -779,6 +779,14 @@ static bool test_meta_experts(ggml_backend_dev_t cpu, bool & fused, bool no_allo
     if (!ggml_backend_supports_op(backend.get(), op_fit) || ggml_backend_supports_op(backend.get(), op_over)) {
         return false;
     }
+    // A compatible Meta device uses the weight's split. A different device list needs a full copy.
+    auto mirrored = [](const ggml_tensor *, void *) -> ggml_backend_meta_split_state {
+        return { GGML_BACKEND_SPLIT_AXIS_MIRRORED, { 0 }, { 1 }, 1 };
+    };
+    if (!ggml_backend_dev_supports_op(ggml_backend_meta_device(devices, 2, mirrored, nullptr), op_fit) ||
+            ggml_backend_dev_supports_op(ggml_backend_meta_device(devices, 1, mirrored, nullptr), op_fit)) {
+        return false;
+    }
     if (no_alloc) {
         return true;
     }

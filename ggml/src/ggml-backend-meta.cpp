@@ -157,20 +157,15 @@ static bool ggml_backend_meta_device_supports_op(ggml_backend_dev_t dev, const g
 static bool ggml_backend_meta_device_supports_buft(ggml_backend_dev_t dev, ggml_backend_buffer_type_t buft) {
     GGML_ASSERT(ggml_backend_dev_is_meta(dev));
     ggml_backend_dev_t dev_buft = ggml_backend_buft_get_device(buft);
+    if (dev == dev_buft) {
+        return true;
+    }
     if (!ggml_backend_dev_is_meta(dev_buft)) {
         return false;
     }
     const ggml_backend_meta_device_context * meta_dev_ctx      = (const ggml_backend_meta_device_context *) dev->context;
     const ggml_backend_meta_device_context * meta_buft_dev_ctx = (const ggml_backend_meta_device_context *) dev_buft->context;
-    if (meta_dev_ctx->simple_devs.size() != meta_buft_dev_ctx->simple_devs.size()) {
-        return false;
-    }
-    for (size_t i = 0; i < meta_dev_ctx->simple_devs.size(); i++) {
-        if (meta_dev_ctx->simple_devs[i] != meta_buft_dev_ctx->simple_devs[i]) {
-            return false;
-        }
-    }
-    return true;
+    return meta_dev_ctx->simple_devs == meta_buft_dev_ctx->simple_devs;
 }
 
 static const ggml_backend_device_i ggml_backend_meta_device_iface = {
@@ -282,6 +277,11 @@ static ggml_backend_buffer_type_t ggml_backend_meta_buft_simple_buft(ggml_backen
     const ggml_backend_meta_buffer_type_context * meta_buft_ctx = (const ggml_backend_meta_buffer_type_context *) meta_buft->context;
     GGML_ASSERT(index < meta_buft_ctx->simple_bufts.size());
     return meta_buft_ctx->simple_bufts[index];
+}
+
+static ggml_backend_meta_split_state ggml_backend_meta_buft_get_split_state(ggml_backend_buffer_type_t buft, const ggml_tensor * tensor) {
+    const auto * ctx = static_cast<const ggml_backend_meta_device_context *>(buft->device->context);
+    return ctx->get_split_state(tensor, ctx->get_split_state_ud);
 }
 
 static ggml_backend_buffer_t ggml_backend_meta_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size);
@@ -901,9 +901,7 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
             return {GGML_BACKEND_SPLIT_AXIS_UNKNOWN, {0}, {1}, 1};
         }
         if (ggml_backend_buffer_get_usage(tensor->buffer) != GGML_BACKEND_BUFFER_USAGE_COMPUTE && tensor->view_src == nullptr) {
-            ggml_backend_dev_t dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(tensor->buffer));
-            const ggml_backend_meta_device_context * dev_ctx = (const ggml_backend_meta_device_context *) dev->context;
-            ggml_backend_meta_split_state ret = dev_ctx->get_split_state(tensor, dev_ctx->get_split_state_ud);
+            ggml_backend_meta_split_state ret = ggml_backend_meta_buft_get_split_state(tensor->buffer->buft, tensor);
             if (ret.axis >= 0 && ret.axis < GGML_MAX_DIMS) {
                 const int64_t granularity = ret.axis == GGML_BACKEND_SPLIT_AXIS_0 ? ggml_blck_size(tensor->type) : 1;
                 int64_t ne_sum = 0;
@@ -1358,8 +1356,7 @@ static void ggml_backend_meta_slice_layout(const ggml_tensor * tensor, const ggm
 
 bool ggml_backend_meta_buft_add_alloc_sizes(ggml_backend_buffer_type_t buft, const ggml_tensor * tensor, size_t * sizes) {
     const size_t n_bufts = ggml_backend_meta_buft_n_bufts(buft);
-    const auto * ctx = static_cast<const ggml_backend_meta_device_context *>(buft->device->context);
-    const auto split = ctx->get_split_state(tensor, ctx->get_split_state_ud);
+    const auto split = ggml_backend_meta_buft_get_split_state(buft, tensor);
     ggml_tensor shard = *tensor;
     for (size_t i = 0; i < n_bufts; ++i) {
         ggml_backend_meta_slice_layout(tensor, split, n_bufts, i, shard.ne, shard.nb);
@@ -1379,9 +1376,8 @@ bool ggml_backend_meta_buft_add_alloc_sizes(ggml_backend_buffer_type_t buft, con
 
 // A zero-size reservation buffer has a Meta buffer type but no physical tensors.
 // A cache view retains both split dimensions and starts at offset zero in its bank.
-static bool ggml_backend_meta_static_layout(const ggml_backend_meta_device_context * ctx,
-        const ggml_tensor * t, ggml_backend_meta_split_state & split) {
-    if (!t->buffer || !ggml_backend_buft_is_meta(t->buffer->buft)) {
+static bool ggml_backend_meta_static_layout(ggml_backend_dev_t dev, const ggml_tensor * t, ggml_backend_meta_split_state & split) {
+    if (!t->buffer || !ggml_backend_buft_is_meta(t->buffer->buft) || !ggml_backend_meta_device_supports_buft(dev, t->buffer->buft)) {
         return false;
     }
     if (ggml_backend_buffer_is_meta(t->buffer)) {
@@ -1393,7 +1389,7 @@ static bool ggml_backend_meta_static_layout(const ggml_backend_meta_device_conte
             base->op != GGML_OP_NONE || t->view_offs != 0) {
         return false;
     }
-    split = ctx->get_split_state(base, ctx->get_split_state_ud);
+    split = ggml_backend_meta_buft_get_split_state(t->buffer->buft, base);
     return split.axis < 0 || split.axis >= GGML_MAX_DIMS || t->ne[split.axis] == base->ne[split.axis];
 }
 
@@ -1404,7 +1400,7 @@ static bool ggml_backend_meta_device_supports_op(ggml_backend_dev_t dev, const g
     GGML_ASSERT(ggml_backend_dev_is_meta(dev));
     const auto * ctx = static_cast<const ggml_backend_meta_device_context *>(dev->context);
     ggml_backend_meta_split_state split;
-    if (op->op != GGML_OP_MUL_MAT_ID || !op->src[0] || !ggml_backend_meta_static_layout(ctx, op->src[0], split) ||
+    if (op->op != GGML_OP_MUL_MAT_ID || !op->src[0] || !ggml_backend_meta_static_layout(dev, op->src[0], split) ||
             (split.axis != GGML_BACKEND_SPLIT_AXIS_0 && split.axis != GGML_BACKEND_SPLIT_AXIS_1 &&
              split.axis != GGML_BACKEND_SPLIT_AXIS_NONE)) {
         return std::all_of(ctx->simple_devs.begin(), ctx->simple_devs.end(),
@@ -1416,17 +1412,12 @@ static bool ggml_backend_meta_device_supports_op(ggml_backend_dev_t dev, const g
     for (size_t rank = 0; rank < n; ++rank) {
         ggml_tensor local = *op;
         ggml_tensor src[GGML_MAX_SRC];
-        ggml_backend_meta_slice_layout(op->src[0], split, n, rank, src[0].ne, src[0].nb);
-        if (split.axis == GGML_BACKEND_SPLIT_AXIS_NONE ? split.ne[rank] == 0 : src[0].ne[split.axis] == 0) {
-            continue;
-        }
-        active = true;
         for (int i = 0; i < GGML_MAX_SRC; ++i) {
             const auto * t = op->src[i];
             if (!t) {
                 continue;
             }
-            if (ggml_backend_buffer_is_meta(t->buffer)) {
+            if (ggml_backend_buffer_is_meta(t->buffer) && ggml_backend_meta_device_supports_buft(dev, t->buffer->buft)) {
                 if (ggml_tensor * shard = ggml_backend_meta_buffer_simple_tensor(t, rank)) {
                     local.src[i] = shard;
                     continue;
@@ -1438,13 +1429,17 @@ static bool ggml_backend_meta_device_supports_op(ggml_backend_dev_t dev, const g
                 src[i].view_src = nullptr;
             }
             ggml_backend_meta_split_state src_split;
-            if (i == 0 || (i >= 3 && ggml_backend_meta_static_layout(ctx, t, src_split))) {
-                ggml_backend_meta_slice_layout(t, i == 0 ? split : src_split, n, rank, src[i].ne, src[i].nb);
-            } else if (i == 1 && split.axis == GGML_BACKEND_SPLIT_AXIS_0) {
+            if (i == 0 || (i == 1 && split.axis == GGML_BACKEND_SPLIT_AXIS_0)) {
                 ggml_backend_meta_slice_layout(t, split, n, rank, src[i].ne, src[i].nb);
+            } else if (i >= 3 && ggml_backend_meta_static_layout(dev, t, src_split)) {
+                ggml_backend_meta_slice_layout(t, src_split, n, rank, src[i].ne, src[i].nb);
             }
             local.src[i] = &src[i];
         }
+        if (ggml_is_empty(local.src[0])) {
+            continue;
+        }
+        active = true;
         if (split.axis == GGML_BACKEND_SPLIT_AXIS_1) {
             auto output_split = split;
             output_split.axis = GGML_BACKEND_SPLIT_AXIS_0;

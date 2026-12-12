@@ -375,6 +375,13 @@ static bool llama_moe_cache_is_host_weight(const ggml_tensor * t) {
         ggml_backend_buffer_is_host(t->buffer);
 }
 
+static bool llama_moe_cache_supports_mul_mat_id(ggml_backend_t backend, ggml_context * ctx, ggml_tensor * experts,
+        ggml_tensor * ids, bool down, const llama_moe_cache_scales & scales) {
+    ggml_tensor * input = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, experts->ne[0], down ? ids->ne[0] : 1, ids->ne[1]);
+    return ggml_backend_supports_op(backend, ggml_mul_mat_id_ext(ctx, experts, input, ids,
+            scales[LLAMA_MOE_CACHE_SCALE_WEIGHT], scales[LLAMA_MOE_CACHE_SCALE_INPUT]));
+}
+
 // memory the page cache of the model files can use: MemAvailable, or less under a cgroup memory limit, 0 if unknown
 static size_t llama_moe_cache_mem_available() {
 #if defined(__linux__)
@@ -1156,7 +1163,8 @@ struct llama_moe_cache::impl {
             }
             return res;
         };
-        ggml_context_ptr ctx_plan = tensor_parallel ? init_ctx(9) : nullptr;
+        // A bank and view for the weights and each scale, plus the IDs, input and result.
+        ggml_context_ptr ctx_plan = tensor_parallel ? init_ctx(2*(1 + LLAMA_MOE_CACHE_SCALE_COUNT) + 3) : nullptr;
         ggml_backend_buffer_ptr probe_buf(tensor_parallel ? ggml_backend_buft_alloc_buffer(devices[groups[0].id].buft, 0) : nullptr);
         if (probe_buf) {
             ggml_backend_buffer_set_usage(probe_buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
@@ -1170,6 +1178,16 @@ struct llama_moe_cache::impl {
                 ggml_set_name(bank, k < 0 ? w->name : g.ref_scales[ip][k]->name);
             }
             return bank;
+        };
+        // Keep the padding slot out of both the support check and the graph.
+        auto expert_view = [](ggml_context * ctx, ggml_tensor * bank, const ggml_tensor * w) {
+            ggml_tensor * view = ggml_view_3d(ctx, bank, bank->ne[0], bank->ne[1], bank->ne[2] - 1, bank->nb[1], bank->nb[2], 0);
+            return ggml_format_name(view, "moe_cache.%s", w->name);
+        };
+        auto scale_view = [](ggml_context * ctx, ggml_tensor * bank, const ggml_tensor * scale) {
+            ggml_tensor * view = bank->ne[0] == 1 ? ggml_view_1d(ctx, bank, bank->ne[1] - 1, 0) :
+                ggml_view_2d(ctx, bank, bank->ne[0], bank->ne[1] - 1, bank->nb[1], 0);
+            return ggml_format_name(view, "moe_cache.%s", scale->name);
         };
         auto alloc_size = [&](const group & g, int32_t n_slots) -> size_t {
             if (tensor_parallel) {
@@ -1187,7 +1205,7 @@ struct llama_moe_cache::impl {
                     if (!ggml_backend_meta_buft_add_alloc_sizes(d.buft, bank, sizes.data())) {
                         return SIZE_MAX;
                     }
-                    auto * view = ggml_view_3d(ctx, bank, bank->ne[0], bank->ne[1], entries - 1, bank->nb[1], bank->nb[2], 0);
+                    auto * view = expert_view(ctx, bank, w);
                     view->buffer = bank->buffer = probe_buf.get();
                     llama_moe_cache_scales scale = {};
                     for (int k = 0; k < LLAMA_MOE_CACHE_SCALE_COUNT; ++k) {
@@ -1205,15 +1223,13 @@ struct llama_moe_cache::impl {
                         if (!ggml_backend_meta_buft_add_alloc_sizes(d.buft, b, sizes.data())) {
                             return SIZE_MAX;
                         }
-                        scale[k] = rows == 1 ? ggml_view_1d(ctx, b, entries - 1, 0) :
-                            ggml_view_2d(ctx, b, rows, entries - 1, b->nb[1], 0);
+                        scale[k] = scale_view(ctx, b, g.ref_scales[ip][k]);
                         scale[k]->buffer = b->buffer = probe_buf.get();
                     }
                     // Check the child operation limits before committing storage to a bank.
                     auto * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_expert_used, 1);
                     const bool down = model.layers[g.layers.front()].ffn_down_exps == w;
-                    auto * input = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, w->ne[0], down ? n_expert_used : 1, 1);
-                    if (!ggml_backend_supports_op(d.backend, ggml_mul_mat_id_ext(ctx, view, input, ids, scale[0], scale[1]))) {
+                    if (!llama_moe_cache_supports_mul_mat_id(d.backend, ctx, view, ids, down, scale)) {
                         return SIZE_MAX;
                     }
                 }
@@ -1385,9 +1401,7 @@ struct llama_moe_cache::impl {
                 l.experts = llama_moe_cache_layer_experts(model.layers[il], &model.w_scales, &scales);
                 l.scales.resize(l.experts.size());
                 for (size_t ip = 0; ip < l.experts.size(); ++ip) {
-                    ggml_tensor * bank   = g.banks[ip];
-                    ggml_tensor * cached = ggml_view_3d(ctx, bank, bank->ne[0], bank->ne[1], g.n_slots + n_zero, bank->nb[1], bank->nb[2], 0);
-                    ggml_format_name(cached, "moe_cache.%s", l.experts[ip]->name);
+                    ggml_tensor * cached = expert_view(ctx, g.banks[ip], l.experts[ip]);
                     llama_moe_cache_scales bound = scales[ip];
                     for (int k = 0; k < LLAMA_MOE_CACHE_SCALE_COUNT; ++k) {
                         ggml_tensor * scale      = scales[ip][k];
@@ -1404,10 +1418,7 @@ struct llama_moe_cache::impl {
                             l.scales[ip][k].resize(ggml_nelements(scale));
                             ggml_backend_tensor_get(scale, l.scales[ip][k].data(), 0, ggml_nbytes(scale));
                         }
-                        const int64_t rows = g.scale_rows[ip][k];
-                        bound[k] = rows == 1 ? ggml_view_1d(ctx, scale_bank, g.n_slots + n_zero, 0) :
-                            ggml_view_2d(ctx, scale_bank, rows, g.n_slots + n_zero, scale_bank->nb[1], 0);
-                        ggml_format_name(bound[k], "moe_cache.%s", scale->name);
+                        bound[k] = scale_view(ctx, scale_bank, scale);
                     }
                     bindings[l.experts[ip]] = { il, (int32_t) ip, cached, bound };
                 }
@@ -2130,8 +2141,7 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
         // the device of the cache must compute the matmul, else the scheduler copies the cache to another backend
         ggml_tensor * w_s = g.get_weight_scale(w) ? pimpl->get_scales(w, LLAMA_MOE_CACHE_SCALE_WEIGHT) : nullptr;
         ggml_tensor * x_s = g.get_input_scale(w)  ? pimpl->get_scales(w, LLAMA_MOE_CACHE_SCALE_INPUT)  : nullptr;
-        ggml_tensor * b   = ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, experts->ne[0], w == layer.down_exps ? selected_experts->ne[0] : 1, selected_experts->ne[1]);
-        if (!ggml_backend_supports_op(pimpl->backend(il), ggml_mul_mat_id_ext(ctx0, experts, b, selected_experts, w_s, x_s))) {
+        if (!llama_moe_cache_supports_mul_mat_id(pimpl->backend(il), ctx0, experts, selected_experts, w == layer.down_exps, { w_s, x_s })) {
             return {};
         }
     }
