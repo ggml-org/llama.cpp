@@ -3454,6 +3454,28 @@ void llama_vocab::impl::load(llama_model_loader & ml, const LLM_KV & kv) {
                 LLAMA_LOG_WARN("%s: '</s>' is a normal token here, removing it from EOG list\n", __func__);
             }
         }
+
+        // granite-docling: DocTags tokens are model output, older GGUFs have them as CONTROL which hides them
+        if (pre_type == LLAMA_VOCAB_PRE_TYPE_GRANITE_DOCLING && token_to_id.count("<doctag>") > 0) {
+            uint32_t n_override = 0;
+
+            for (const auto & t : token_to_id) {
+                auto & attr = id_to_token[t.second].attr;
+
+                const std::string & text = t.first;
+                const bool is_chat_or_image = text.substr(0, 2) == "<|" || text.substr(0, 5) == "<row_"
+                    || text == "<image>" || text == "<fake_token_around_image>" || text == "<global-img>";
+
+                if ((attr & LLAMA_TOKEN_ATTR_CONTROL) && !(attr & LLAMA_TOKEN_ATTR_UNUSED) && !is_chat_or_image && special_eog_ids.count(t.second) == 0) {
+                    attr = LLAMA_TOKEN_ATTR_USER_DEFINED;
+                    n_override++;
+                }
+            }
+
+            if (n_override > 0) {
+                LLAMA_LOG_WARN("%s: %u DocTags tokens were CONTROL, overriding to USER_DEFINED - re-convert the model to fix the GGUF\n", __func__, n_override);
+            }
+        }
     }
 
     // build special tokens cache
