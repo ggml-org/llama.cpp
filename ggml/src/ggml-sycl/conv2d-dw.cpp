@@ -114,8 +114,8 @@ static void conv2d_dw_sycl(const float * x_d, const KernelT * w_d, float * y_d,
 }
 
 template <typename KernelT>
-static void conv2d_dw_sycl_any_layout(const ggml_tensor * input, const float * x_d, const ggml_tensor * kernel,
-                                      float * y_d, const conv2d_dw_params p, const queue_ptr & stream) {
+static void conv2d_dw_sycl_launch(const ggml_tensor * input, const float * x_d, const ggml_tensor * kernel,
+                                  float * y_d, const conv2d_dw_params p, const queue_ptr & stream) {
     const KernelT * w_d = (const KernelT *) kernel->data;
     if (ggml_is_contiguous(input)) {
         conv2d_dw_sycl<KernelT, dw_whcn_layout>(x_d, w_d, y_d, p, stream);
@@ -162,14 +162,14 @@ void ggml_sycl_op_conv2d_dw(ggml_backend_sycl_context & ctx, ggml_tensor * dst) 
 
     switch (kernel->type) {
         case GGML_TYPE_F32:
-            conv2d_dw_sycl_any_layout<float>(input, x_d, kernel, y_d, params, stream);
+            conv2d_dw_sycl_launch<float>(input, x_d, kernel, y_d, params, stream);
             break;
         case GGML_TYPE_F16:
-            conv2d_dw_sycl_any_layout<sycl::half>(input, x_d, kernel, y_d, params, stream);
+            conv2d_dw_sycl_launch<sycl::half>(input, x_d, kernel, y_d, params, stream);
             break;
 #ifdef GGML_SYCL_HAS_BF16
         case GGML_TYPE_BF16:
-            conv2d_dw_sycl_any_layout<sycl::ext::oneapi::bfloat16>(input, x_d, kernel, y_d, params, stream);
+            conv2d_dw_sycl_launch<sycl::ext::oneapi::bfloat16>(input, x_d, kernel, y_d, params, stream);
             break;
 #endif
         default:
