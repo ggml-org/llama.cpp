@@ -1107,6 +1107,52 @@ class TestMXFP8Conversion(unittest.TestCase):
                         np.testing.assert_array_equal(data, expected_raw)
                         np.testing.assert_array_equal(gguf.dequantize(data, dtype).view(np.uint32), expected_f32.view(np.uint32))
 
+    def test_qwen2moe_all_and_mixed_precision_mxfp8(self):
+        n_experts, rows, cols = 2, 4, 64
+        for mode in ("all_mxfp8", "down_bf16", "gate_up_bf16"):
+            for eager in (False, True):
+                with self.subTest(mode=mode, eager=eager):
+                    tensors = {}
+                    expected = {}
+                    for proj in ("down_proj", "gate_proj", "up_proj"):
+                        is_mxfp8 = (
+                            mode == "all_mxfp8"
+                            or (mode == "down_bf16" and proj != "down_proj")
+                            or (mode == "gate_up_bf16" and proj == "down_proj")
+                        )
+                        parts = []
+                        for xid in range(n_experts):
+                            name = f"model.layers.0.mlp.experts.{xid}.{proj}.weight"
+                            if is_mxfp8:
+                                w, s, raw, f32 = self._make_mxfp8((rows, cols), offset=xid * 3 + len(proj))
+                                tensors[name] = w
+                                tensors[name + "_scale"] = s
+                                parts.append(raw if mode == "all_mxfp8" else f32)
+                            else:
+                                vals = (torch.arange(rows * cols, dtype=torch.float32).reshape(rows, cols) / 16.0 - 1.5).to(torch.bfloat16)
+                                tensors[name] = vals
+                                parts.append(vals.float().numpy())
+                        expected[proj] = np.stack(parts, axis=0)
+                    result = self.convert(
+                        Qwen2MoeModel,
+                        tensors,
+                        eager=eager,
+                        check_lazy=not eager,
+                        hparams_override={"hidden_size": cols, "num_experts": n_experts, "quantization_config": {"quant_method": "mxfp8"}},
+                    )
+                    for proj, gguf_name in (
+                        ("down_proj", "blk.0.ffn_down_exps.weight"),
+                        ("gate_proj", "blk.0.ffn_gate_exps.weight"),
+                        ("up_proj", "blk.0.ffn_up_exps.weight"),
+                    ):
+                        dtype, data = result[gguf_name]
+                        if mode == "all_mxfp8":
+                            self.assertEqual(dtype, gguf.GGMLQuantizationType.MXFP8_E4M3)
+                            np.testing.assert_array_equal(data, expected[proj])
+                        else:
+                            self.assertEqual(dtype, gguf.GGMLQuantizationType.BF16)
+                            np.testing.assert_array_equal(data, gguf.quantize(expected[proj].astype(np.float32), gguf.GGMLQuantizationType.BF16))
+
 
 if __name__ == "__main__":
     unittest.main()

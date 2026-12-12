@@ -1581,13 +1581,13 @@ class ModelBase:
             return torch.bitwise_or(qs, torch.bitwise_left_shift(e, 8))
 
         candidates: dict[str, str] = {}
-        expert_groups: dict[tuple[str, str], list[str]] = {}
+        expert_groups: dict[str, list[str]] = {}
 
         for name in list(self.model_tensors.keys()):
             if not name.endswith(".weight"):
                 continue
             if (match := expert_pattern.search(name)):
-                expert_groups.setdefault((name[:match.end(1)], name[match.end():]), []).append(name)
+                expert_groups.setdefault(name[:match.end(1)], []).append(name)
             scale_name = next((s for s in (name + "_scale", name + "_scale_inv") if s in self.model_tensors), None)
             if scale_name is None:
                 continue
