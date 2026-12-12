@@ -466,6 +466,8 @@ static const std::map<llm_kv, const char *> LLM_KV_NAMES = {
     { LLM_KV_DFLASH_STAGE_VARIANT,                     "%s.stage_variant"                     },
     { LLM_KV_DFLASH_SELECTOR_SOFTCAP_AFTER_CORRECTION, "%s.selector_softcap_after_correction" },
     { LLM_KV_DFLASH_HAS_MARKOV_CONTEXT,                "%s.has_markov_context"                },
+    { LLM_KV_DFLASH_SAMPLE_FROM_ANCHOR,                 "%s.sample_from_anchor"                },
+    { LLM_KV_DFLASH_HAS_CONFIDENCE_HEAD,                "%s.has_confidence_head"               },
 
     { LLM_KV_LILICORR_HIDDEN_SIZE,       "lilicorr.hidden_size"      },
     { LLM_KV_LILICORR_CANDIDATE_TOPK,    "lilicorr.candidate_topk"   },
