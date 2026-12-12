@@ -1332,7 +1332,12 @@ size_t ggml_nbytes(const struct ggml_tensor * tensor) {
         }
     }
     else {
-        nbytes = tensor->ne[0]*tensor->nb[0]/blck_size;
+        // divide before multiplying: ne[0]*nb[0] can overflow size_t
+        const size_t nblocks = (size_t) tensor->ne[0]/blck_size;
+        if (tensor->nb[0] != 0 && nblocks > SIZE_MAX/tensor->nb[0]) {
+            return SIZE_MAX;
+        }
+        nbytes = nblocks*tensor->nb[0] + (size_t) (tensor->ne[0] % (int64_t) blck_size)*tensor->nb[0]/blck_size;
         for (int i = 1; i < GGML_MAX_DIMS; ++i) {
             nbytes += (tensor->ne[i] - 1)*tensor->nb[i];
         }
@@ -1361,7 +1366,14 @@ size_t ggml_row_size(enum ggml_type type, int64_t ne) {
     assert(type >= 0);
     assert(type < GGML_TYPE_COUNT);
     assert(ne % ggml_blck_size(type) == 0);
-    return ggml_type_size(type)*ne/ggml_blck_size(type);
+    const size_t type_size = ggml_type_size(type);
+    const size_t blck_size = (size_t) ggml_blck_size(type);
+    const size_t nblocks = (size_t) ne/blck_size;
+    // divide before multiplying: type_size*ne can overflow size_t
+    if (type_size != 0 && nblocks > SIZE_MAX/type_size) {
+        return SIZE_MAX;
+    }
+    return nblocks*type_size + (size_t) (ne % ggml_blck_size(type))*type_size/blck_size;
 }
 
 const char * ggml_type_name(enum ggml_type type) {
