@@ -1358,6 +1358,65 @@ class vk_perf_logger {
     uint32_t print_count {};
 };
 
+// Command buffer reuse: a repeated graph replays the command buffers captured on its second run.
+struct vk_graph_node_properties {
+    ggml_tensor node;
+    void * src_data_ptrs[GGML_MAX_SRC];
+    // data pointers are offsets from a fake base shared by all buffers, so they don't identify the buffer
+    ggml_backend_buffer_t src_buffers[GGML_MAX_SRC];
+    int64_t src_ne[GGML_MAX_SRC][GGML_MAX_DIMS];
+    size_t src_nb[GGML_MAX_SRC][GGML_MAX_DIMS];
+    ggml_type src_types[GGML_MAX_SRC];
+    // fusion checks whether a source is a leaf, which the node itself doesn't record
+    ggml_op src_ops[GGML_MAX_SRC];
+    // fusion checks use counts, and a scheduler split takes them from the whole graph
+    int32_t use_count;
+};
+
+// everything one capture owns; the descriptor sets and command buffers are freed with their pools
+struct vk_graph_resources {
+    vk_command_pool cmd_pool;
+    std::vector<vk::DescriptorPool> descriptor_pools;
+    std::vector<vk::DescriptorSet> descriptor_sets;
+    // in submission order
+    std::vector<vk::CommandBuffer> cmd_buffers;
+    // the almost-ready fence is signaled after this many command buffers (0 for none)
+    size_t almost_ready_count = 0;
+
+    void destroy(vk::Device & dev) {
+        if (cmd_pool.pool) {
+            cmd_pool.destroy(dev);
+        }
+        for (auto & pool : descriptor_pools) {
+            dev.destroyDescriptorPool(pool);
+        }
+        descriptor_pools.clear();
+    }
+};
+
+struct vk_cached_graph {
+    uint64_t uid = 0;
+    // a capture was started for the current graph
+    bool warmup_complete = false;
+    // submitted and not waited on yet; without SIMULTANEOUS_USE the command buffers can't be resubmitted until then
+    bool in_flight = false;
+    // the graph does something a replay can't repeat, so don't capture it until the graph changes
+    bool disabled = false;
+    // the capture missed part of the graph; try again on the next computation
+    bool capture_aborted = false;
+    // the device's fusion setting when the nodes were last compared, since a capture contains the fusion decisions
+    bool disable_fusion = false;
+    // the context's lookup count at this graph's last lookup, to find the least recently used graph
+    uint64_t last_use = 0;
+
+    std::vector<vk_graph_node_properties> node_props;
+
+    vk_graph_resources resources;
+
+    // buffer_destroy_count when the capture started; any destroy since then may have freed a buffer the capture uses
+    uint64_t destroy_count_at_capture = 0;
+};
+
 struct ggml_backend_vk_context {
     std::string name;
 
@@ -1413,6 +1472,13 @@ struct ggml_backend_vk_context {
 
     vk_command_pool compute_cmd_pool;
     vk_command_pool transfer_cmd_pool;
+
+    // captured graphs, keyed by the graph's first node
+    std::unordered_map<const void *, std::unique_ptr<vk_cached_graph>> vk_graphs;
+    uint64_t vk_graph_lookup_count = 0;
+    vk_cached_graph * active_capture_graph = nullptr;
+    // pools of dropped captures, freed after the next synchronize
+    std::vector<vk_graph_resources> vk_graphs_retired;
 
     // number of additional consecutive nodes that are being fused with the
     // node currently being processed
