@@ -990,6 +990,7 @@ struct llm_graph_params {
             cparams.embeddings_nextn        == other.cparams.embeddings_nextn        &&
             cparams.embeddings_nextn_masked == other.cparams.embeddings_nextn_masked &&
             cparams.causal_attn             == other.cparams.causal_attn             &&
+            cparams.moe_stats               == other.cparams.moe_stats               &&
             layer_inp_dev == other.layer_inp_dev &&
             layer_inp_src == other.layer_inp_src &&
             h_nextn_dev   == other.h_nextn_dev   &&
@@ -1074,6 +1075,16 @@ public:
 
     // [0] is the LLAMA_MOE_RANDOM_ROUTING input, the rest are views of it
     std::vector<ggml_tensor *> t_moe_ids;
+
+    // MoE router outputs captured when cparams.moe_stats is enabled
+    struct moe_layer_tensors {
+        int32_t       layer_idx;
+        int32_t       n_expert;
+        int32_t       n_expert_used;
+        ggml_tensor * ids;
+        ggml_tensor * weights;
+    };
+    std::vector<moe_layer_tensors> t_moe_layers;
 
     std::vector<llm_graph_input_ptr> inputs;
     std::vector<llm_graph_fused_node> fused_nodes;

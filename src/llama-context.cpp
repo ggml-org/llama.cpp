@@ -214,6 +214,7 @@ llama_context::llama_context(
     cparams.embeddings_layer_inp.resize(hparams.n_layer() + 1, false);
     cparams.embeddings_layer_inp_dev = false;
     cparams.embeddings_nextn_dev     = false;
+    cparams.moe_stats                = false;
     cparams.ctx_state_src            = nullptr;
     embd_layer_inp.resize(hparams.n_layer() + 1);
 
@@ -939,6 +940,10 @@ void llama_context::synchronize() {
     }
 
     ggml_backend_sched_synchronize(sched.get());
+
+    if (moe_pending.active) {
+        flush_moe_stats();
+    }
 
     // FIXME: if multiple single tokens are evaluated without a synchronization,
     // the stats will be added to the prompt evaluation stats
@@ -1820,6 +1825,12 @@ bool llama_context::set_adapter_cvec(
 }
 
 llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
+    // If a prior ubatch left pending MoE graph tensors (e.g. multi-ubatch prompt),
+    // finish and read them before this ubatch overwrites the graph buffers.
+    if (moe_pending.active) {
+        synchronize();
+    }
+
     if (mctx && !mctx->apply()) {
         LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
         ret = GGML_STATUS_FAILED;
@@ -2525,6 +2536,10 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         // [TAG_EXTRACT_TARGET_EMBEDDINGS]
         bool extract_all_idxs = extract_layer_inputs(res, n_tokens_prev, ubatch.n_tokens);
 
+        if (cparams.moe_stats && !res->t_moe_layers.empty() && ubatch.n_tokens > 0) {
+            capture_moe_stats(res, ubatch);
+        }
+
         // extract nextn embeddings before
         // only meaningful in LLAMA_POOLING_TYPE_NONE (per-token); other pooling modes are ignored.
         {
@@ -2566,6 +2581,8 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         n_outputs_prev += n_outputs;
         n_tokens_prev  += ubatch.n_tokens;
     } while (mctx->next());
+
+    moe_phase_hint.clear();
 
     if (layer_inp_dev && ev_layer_inp_written) {
         ggml_backend_event_record(ev_layer_inp_written.get(), layer_inp_backend);
@@ -2847,6 +2864,330 @@ bool llama_context::extract_layer_inputs(const llm_graph_result * res, size_t to
         extracted = true;
     }
     return extracted;
+}
+
+void llama_context::capture_moe_stats(const llm_graph_result * res, const llama_ubatch & ubatch) {
+    const uint32_t n_tokens = ubatch.n_tokens;
+    if (n_tokens == 0 || res == nullptr || res->t_moe_layers.empty()) {
+        return;
+    }
+
+    // Record lightweight metadata only; the actual batched read runs inside synchronize()
+    // via ggml_backend_tensor_get_n() (direct memcpy on unified/shared memory, 1 batched copy on discrete GPUs).
+    moe_pending.res      = res;
+    moe_pending.n_tokens = n_tokens;
+    moe_pending.is_prompt.resize(n_tokens);
+    moe_pending.out_is_prompt.clear();
+
+    const bool have_hint = !moe_phase_hint.empty() && ubatch.data && ubatch.data->batch_idxs.size() == n_tokens;
+    const uint8_t fallback_prompt = (n_tokens > std::max<uint32_t>(1, ubatch.n_seqs_unq)) ? 1 : 0;
+    for (uint32_t t = 0; t < n_tokens; ++t) {
+        uint8_t p = fallback_prompt;
+        if (have_hint) {
+            const int32_t bidx = ubatch.data->batch_idxs[t];
+            p = (bidx >= 0 && (size_t) bidx < moe_phase_hint.size()) ? moe_phase_hint[bidx] : fallback_prompt;
+        }
+        moe_pending.is_prompt[t] = p;
+        if (!ubatch.output || ubatch.output[t] != 0) {
+            moe_pending.out_is_prompt.push_back(p);
+        }
+    }
+    moe_pending.active = true;
+}
+
+void llama_context::flush_moe_stats() {
+    if (!moe_pending.active || moe_pending.res == nullptr) {
+        moe_pending.active = false;
+        return;
+    }
+
+    const llm_graph_result * res      = moe_pending.res;
+    const uint32_t           n_tokens = moe_pending.n_tokens;
+    moe_pending.active                = false;
+    moe_pending.res                   = nullptr;
+
+    if (n_tokens == 0 || res->t_moe_layers.empty()) {
+        return;
+    }
+
+    struct layer_read_desc {
+        int32_t  layer_idx;
+        int32_t  n_experts;
+        int32_t  n_expert_used;
+        uint32_t layer_n_tokens;
+        bool     output_sliced;
+        size_t   ids_buf_off;
+        size_t   ids_buf_len;
+        size_t   ids_k_stride;
+        size_t   ids_tok_stride;
+        size_t   w_buf_off;
+        size_t   w_buf_len;
+        size_t   w_k_stride;
+        size_t   w_tok_stride;
+    };
+
+    std::vector<const ggml_tensor *> tensors;
+    std::vector<size_t>              offsets;
+    std::vector<size_t>              sizes;
+    std::vector<size_t>              data_offsets;
+    std::vector<layer_read_desc>     descs;
+
+    const size_t n_moe = res->t_moe_layers.size();
+    tensors.reserve(n_moe * 2);
+    offsets.reserve(n_moe * 2);
+    sizes.reserve(n_moe * 2);
+    data_offsets.reserve(n_moe * 2);
+    descs.reserve(n_moe);
+
+    size_t total_bytes = 0;
+
+    for (const auto & moe : res->t_moe_layers) {
+        ggml_tensor * t_ids = moe.ids;
+        ggml_tensor * t_w   = moe.weights;
+        if (t_ids == nullptr || t_w == nullptr) {
+            continue;
+        }
+        if (t_ids->type != GGML_TYPE_I32 || t_w->type != GGML_TYPE_F32) {
+            continue;
+        }
+        if (t_ids->data == nullptr || t_w->data == nullptr) {
+            continue;
+        }
+
+        const int32_t k = moe.n_expert_used;
+        if (k <= 0 || moe.n_expert <= 0 || t_ids->ne[0] != k) {
+            continue;
+        }
+
+        // Most layers process all `n_tokens`; the final layer may be sliced to `out_is_prompt.size()` via inp_out_ids.
+        const uint32_t layer_n_tokens = (uint32_t) t_ids->ne[1];
+        bool output_sliced = false;
+        if (layer_n_tokens == n_tokens) {
+            output_sliced = false;
+        } else if (layer_n_tokens > 0 && layer_n_tokens == (uint32_t) moe_pending.out_is_prompt.size()) {
+            output_sliced = true;
+        } else {
+            continue;
+        }
+
+        size_t w_k_stride   = 0;
+        size_t w_tok_stride = 0;
+        if (t_w->ne[0] == 1 && t_w->ne[1] == k && t_w->ne[2] == (int64_t) layer_n_tokens) {
+            w_k_stride   = t_w->nb[1];
+            w_tok_stride = t_w->nb[2];
+        } else if (t_w->ne[0] == k && t_w->ne[1] == (int64_t) layer_n_tokens) {
+            w_k_stride   = t_w->nb[0];
+            w_tok_stride = t_w->nb[1];
+        } else {
+            continue;
+        }
+
+        const size_t ids_nbytes = ggml_nbytes(t_ids);
+        const size_t w_nbytes   = ggml_nbytes(t_w);
+        if (ids_nbytes == 0 || w_nbytes == 0) {
+            continue;
+        }
+
+        const size_t ids_off = (total_bytes + 7) & ~size_t(7);
+        total_bytes = ids_off + ids_nbytes;
+        const size_t w_off = (total_bytes + 7) & ~size_t(7);
+        total_bytes = w_off + w_nbytes;
+
+        tensors.push_back(t_ids);
+        offsets.push_back(0);
+        sizes.push_back(ids_nbytes);
+        data_offsets.push_back(ids_off);
+
+        tensors.push_back(t_w);
+        offsets.push_back(0);
+        sizes.push_back(w_nbytes);
+        data_offsets.push_back(w_off);
+
+        descs.push_back({
+            moe.layer_idx,
+            moe.n_expert,
+            k,
+            layer_n_tokens,
+            output_sliced,
+            ids_off,
+            ids_nbytes,
+            t_ids->nb[0],
+            t_ids->nb[1],
+            w_off,
+            w_nbytes,
+            w_k_stride,
+            w_tok_stride,
+        });
+    }
+
+    if (descs.empty() || total_bytes == 0) {
+        return;
+    }
+
+    if (moe_read_buf.size() < total_bytes) {
+        moe_read_buf.resize(total_bytes);
+    }
+
+    // Batched host read across all MoE layers (direct memcpy on shared/unified memory).
+    ggml_backend_tensor_get_n(
+            tensors.data(),
+            moe_read_buf.data(),
+            offsets.data(),
+            sizes.data(),
+            data_offsets.data(),
+            tensors.size());
+
+    std::lock_guard<std::mutex> lock(moe_stats_mtx);
+
+    uint64_t batch_prefill = 0;
+    uint64_t batch_decode  = 0;
+    for (uint8_t p : moe_pending.is_prompt) {
+        if (p) {
+            ++batch_prefill;
+        } else {
+            ++batch_decode;
+        }
+    }
+    moe_prefill_tokens += batch_prefill;
+    moe_decode_tokens  += batch_decode;
+
+    for (const auto & layer : descs) {
+        auto it = moe_layer_index.find(layer.layer_idx);
+        size_t slot = 0;
+        if (it == moe_layer_index.end()) {
+            slot = moe_layer_stats.size();
+            moe_layer_index[layer.layer_idx] = slot;
+            moe_layer_accum acc;
+            acc.layer_idx     = layer.layer_idx;
+            acc.n_experts     = layer.n_experts;
+            acc.n_expert_used = layer.n_expert_used;
+            acc.prefill_counts.assign(layer.n_experts, 0);
+            acc.prefill_weight_sum.assign(layer.n_experts, 0.0);
+            acc.decode_counts.assign(layer.n_experts, 0);
+            acc.decode_weight_sum.assign(layer.n_experts, 0.0);
+            moe_layer_stats.push_back(std::move(acc));
+        } else {
+            slot = it->second;
+        }
+
+        auto & acc = moe_layer_stats[slot];
+        if (acc.n_experts != layer.n_experts) {
+            continue;
+        }
+
+        const uint8_t * ids_base = moe_read_buf.data() + layer.ids_buf_off;
+        const uint8_t * w_base   = moe_read_buf.data() + layer.w_buf_off;
+        const auto & phase_vec   = layer.output_sliced ? moe_pending.out_is_prompt : moe_pending.is_prompt;
+
+        for (uint32_t t = 0; t < layer.layer_n_tokens; ++t) {
+            const bool is_p = phase_vec[t] != 0;
+            uint64_t * counts = is_p ? acc.prefill_counts.data()     : acc.decode_counts.data();
+            double   * wsum   = is_p ? acc.prefill_weight_sum.data() : acc.decode_weight_sum.data();
+
+            const size_t ids_row_off = (size_t) t * layer.ids_tok_stride;
+            const size_t w_row_off   = (size_t) t * layer.w_tok_stride;
+
+            for (int32_t k = 0; k < layer.n_expert_used; ++k) {
+                const size_t id_off = ids_row_off + (size_t) k * layer.ids_k_stride;
+                const size_t w_off  = w_row_off   + (size_t) k * layer.w_k_stride;
+                if (id_off + sizeof(int32_t) > layer.ids_buf_len || w_off + sizeof(float) > layer.w_buf_len) {
+                    continue;
+                }
+                int32_t eid = 0;
+                float   w   = 0.0f;
+                std::memcpy(&eid, ids_base + id_off, sizeof(int32_t));
+                std::memcpy(&w,   w_base   + w_off,  sizeof(float));
+                if (eid >= 0 && eid < acc.n_experts) {
+                    counts[eid] += 1;
+                    wsum[eid]   += (double) w;
+                } else if (!moe_warned_oob) {
+                    moe_warned_oob = true;
+                    LLAMA_LOG_WARN("%s: unexpected MoE expert id %d (n_experts=%d, layer=%d, n_tokens=%u, t=%u, k=%d, ids_tok_stride=%zu)\n",
+                            __func__, eid, acc.n_experts, layer.layer_idx, n_tokens, t, k, layer.ids_tok_stride);
+                }
+            }
+        }
+    }
+}
+
+void llama_context::set_moe_stats(bool enable) {
+    if (cparams.moe_stats == enable) {
+        return;
+    }
+    if (!enable && moe_pending.active) {
+        synchronize();
+    }
+    cparams.moe_stats = enable;
+    // Force ggml_gallocr to re-reserve so GGML_TENSOR_FLAG_OUTPUT changes take effect
+    // (ggml_gallocr_needs_realloc only checks node counts and sizes, not OUTPUT flags).
+    sched_need_reserve = true;
+}
+
+bool llama_context::get_moe_stats_enabled() const {
+    return cparams.moe_stats;
+}
+
+void llama_context::reset_moe_stats() {
+    if (moe_pending.active) {
+        synchronize();
+    }
+    std::lock_guard<std::mutex> lock(moe_stats_mtx);
+    moe_prefill_tokens = 0;
+    moe_decode_tokens  = 0;
+    moe_layer_stats.clear();
+    moe_layer_index.clear();
+    moe_warned_oob = false;
+}
+
+void llama_context::set_moe_stats_phase(const uint8_t * is_prompt, int32_t n_tokens) {
+    if (is_prompt == nullptr || n_tokens <= 0) {
+        moe_phase_hint.clear();
+        return;
+    }
+    moe_phase_hint.assign(is_prompt, is_prompt + n_tokens);
+}
+
+llama_moe_stats_info llama_context::get_moe_stats_info() const {
+    std::lock_guard<std::mutex> lock(moe_stats_mtx);
+    llama_moe_stats_info info = {};
+    info.enabled         = cparams.moe_stats;
+    info.n_layers        = (int32_t) model.hparams.n_layer();
+    info.n_moe_layers    = (int32_t) moe_layer_stats.size();
+    info.n_experts       = (int32_t) model.hparams.n_expert;
+    info.n_expert_used   = (int32_t) model.hparams.n_expert_used_max();
+    info.n_expert_groups = (int32_t) model.hparams.n_expert_groups;
+    info.n_group_used    = (int32_t) model.hparams.n_group_used;
+    info.prefill_tokens  = moe_prefill_tokens;
+    info.decode_tokens   = moe_decode_tokens;
+    return info;
+}
+
+bool llama_context::get_moe_stats_layer(
+        int32_t    idx,
+        int32_t  * layer_idx_out,
+        int32_t  * n_experts_out,
+        int32_t  * n_expert_used_out,
+        uint64_t * prefill_counts_out,
+        double   * prefill_weight_sum_out,
+        uint64_t * decode_counts_out,
+        double   * decode_weight_sum_out,
+        int32_t    capacity) const {
+    std::lock_guard<std::mutex> lock(moe_stats_mtx);
+    if (idx < 0 || (size_t) idx >= moe_layer_stats.size()) {
+        return false;
+    }
+    const auto & acc = moe_layer_stats[(size_t) idx];
+    if (layer_idx_out)     { *layer_idx_out     = acc.layer_idx;     }
+    if (n_experts_out)     { *n_experts_out     = acc.n_experts;     }
+    if (n_expert_used_out) { *n_expert_used_out = acc.n_expert_used; }
+    if (capacity < acc.n_experts) {
+        return false;
+    }
+    if (prefill_counts_out)     { std::memcpy(prefill_counts_out,     acc.prefill_counts.data(),     acc.n_experts * sizeof(uint64_t)); }
+    if (prefill_weight_sum_out) { std::memcpy(prefill_weight_sum_out, acc.prefill_weight_sum.data(), acc.n_experts * sizeof(double));   }
+    if (decode_counts_out)      { std::memcpy(decode_counts_out,      acc.decode_counts.data(),      acc.n_experts * sizeof(uint64_t)); }
+    if (decode_weight_sum_out)  { std::memcpy(decode_weight_sum_out,  acc.decode_weight_sum.data(),  acc.n_experts * sizeof(double));   }
+    return true;
 }
 
 void llama_context::output_reorder() {
@@ -4797,6 +5138,61 @@ void llama_set_embeddings_layer_inp_dev(llama_context * ctx, bool value) {
 
 bool llama_supports_embd_row(const llama_context * ctx) {
     return ctx->supports_embd_row();
+}
+
+void llama_set_moe_stats(llama_context * ctx, bool enable) {
+    if (ctx) {
+        ctx->set_moe_stats(enable);
+    }
+}
+
+bool llama_get_moe_stats_enabled(const llama_context * ctx) {
+    return ctx ? ctx->get_moe_stats_enabled() : false;
+}
+
+void llama_reset_moe_stats(llama_context * ctx) {
+    if (ctx) {
+        ctx->reset_moe_stats();
+    }
+}
+
+void llama_set_moe_stats_phase(llama_context * ctx, const uint8_t * is_prompt, int32_t n_tokens) {
+    if (ctx) {
+        ctx->set_moe_stats_phase(is_prompt, n_tokens);
+    }
+}
+
+llama_moe_stats_info llama_get_moe_stats_info(const llama_context * ctx) {
+    if (!ctx) {
+        return {};
+    }
+    return ctx->get_moe_stats_info();
+}
+
+bool llama_get_moe_stats_layer(
+        const llama_context * ctx,
+        int32_t               idx,
+        int32_t             * layer_idx_out,
+        int32_t             * n_experts_out,
+        int32_t             * n_expert_used_out,
+        uint64_t            * prefill_counts_out,
+        double              * prefill_weight_sum_out,
+        uint64_t            * decode_counts_out,
+        double              * decode_weight_sum_out,
+        int32_t               capacity) {
+    if (!ctx) {
+        return false;
+    }
+    return ctx->get_moe_stats_layer(
+            idx,
+            layer_idx_out,
+            n_experts_out,
+            n_expert_used_out,
+            prefill_counts_out,
+            prefill_weight_sum_out,
+            decode_counts_out,
+            decode_weight_sum_out,
+            capacity);
 }
 
 void llama_set_embeddings_layer_inp(llama_context * ctx, uint32_t lid, bool value) {

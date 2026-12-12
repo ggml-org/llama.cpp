@@ -1636,6 +1636,7 @@ void llm_graph_result::reset() {
     t_candidates.clear();
     t_sampling_all.clear();
     t_moe_ids.clear();
+    t_moe_layers.clear();
 
     params = {};
 
@@ -1696,6 +1697,16 @@ void llm_graph_result::set_outputs(const llm_graph_params & params) {
     for (auto * tensor : t_sampling_all) {
         if (tensor != nullptr) {
             ggml_set_output(tensor);
+        }
+    }
+    if (params.cparams.moe_stats) {
+        for (const auto & moe : t_moe_layers) {
+            if (moe.ids != nullptr) {
+                ggml_set_output(moe.ids);
+            }
+            if (moe.weights != nullptr) {
+                ggml_set_output(moe.weights);
+            }
         }
     }
 }
@@ -2576,6 +2587,10 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
 
     //call early so that topk-moe can be used
     ggml_build_forward_expand(gf, weights);
+
+    if (cparams.moe_stats && il >= 0 && il < (int) hparams.n_layer() && selected_experts != nullptr && weights != nullptr) {
+        res->t_moe_layers.push_back({ il, (int32_t) n_expert, (int32_t) n_expert_used, selected_experts, weights });
+    }
 
     // benchmark only: the expert GEMMs use random ids, the router above is not changed
     if (cparams.moe_random_routing && n_expert == hparams.n_expert && n_expert_used <= hparams.n_expert_used_max() && n_tokens <= ubatch.n_tokens) {

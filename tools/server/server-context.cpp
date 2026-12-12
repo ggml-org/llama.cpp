@@ -1103,6 +1103,117 @@ public:
         metrics.reset_bucket();
     }
 
+    json get_expert_stats_json() const {
+        if (!ctx_tgt || !model_tgt) {
+            return {
+                { "schema_version", "1.0" },
+                { "recording",      false },
+                { "is_moe",         false },
+                { "model",          json::object() },
+                { "tokens",         { { "prefill", 0 }, { "decode", 0 } } },
+                { "layers",         json::array() },
+            };
+        }
+
+        const auto info = llama_get_moe_stats_info(ctx_tgt);
+
+        char arch_buf[128] = {};
+        std::string arch;
+        if (llama_model_meta_val_str(model_tgt, "general.architecture", arch_buf, sizeof(arch_buf)) > 0) {
+            arch = arch_buf;
+        }
+
+        json layers = json::array();
+        if (info.n_moe_layers > 0 && info.n_experts > 0) {
+            std::vector<uint64_t> prefill_counts;
+            std::vector<double>   prefill_wsum;
+            std::vector<uint64_t> decode_counts;
+            std::vector<double>   decode_wsum;
+
+            for (int32_t i = 0; i < info.n_moe_layers; ++i) {
+                int32_t layer_idx     = 0;
+                int32_t n_experts     = 0;
+                int32_t n_expert_used = 0;
+                // Query dimensions first if capacity is too small
+                if ((int32_t) prefill_counts.size() < info.n_experts) {
+                    prefill_counts.resize((size_t) info.n_experts);
+                    prefill_wsum.resize((size_t) info.n_experts);
+                    decode_counts.resize((size_t) info.n_experts);
+                    decode_wsum.resize((size_t) info.n_experts);
+                }
+                if (!llama_get_moe_stats_layer(
+                        ctx_tgt, i,
+                        &layer_idx, &n_experts, &n_expert_used,
+                        prefill_counts.data(), prefill_wsum.data(),
+                        decode_counts.data(),  decode_wsum.data(),
+                        (int32_t) prefill_counts.size())) {
+                    if (n_experts > (int32_t) prefill_counts.size()) {
+                        prefill_counts.resize((size_t) n_experts);
+                        prefill_wsum.resize((size_t) n_experts);
+                        decode_counts.resize((size_t) n_experts);
+                        decode_wsum.resize((size_t) n_experts);
+                        if (!llama_get_moe_stats_layer(
+                                ctx_tgt, i,
+                                &layer_idx, &n_experts, &n_expert_used,
+                                prefill_counts.data(), prefill_wsum.data(),
+                                decode_counts.data(),  decode_wsum.data(),
+                                (int32_t) prefill_counts.size())) {
+                            continue;
+                        }
+                    } else {
+                        continue;
+                    }
+                }
+
+                json p_counts = json::array();
+                json p_wsum   = json::array();
+                json d_counts = json::array();
+                json d_wsum   = json::array();
+                for (int32_t e = 0; e < n_experts; ++e) {
+                    p_counts.push_back(prefill_counts[(size_t) e]);
+                    p_wsum.push_back(prefill_wsum[(size_t) e]);
+                    d_counts.push_back(decode_counts[(size_t) e]);
+                    d_wsum.push_back(decode_wsum[(size_t) e]);
+                }
+
+                layers.push_back({
+                    { "layer_idx",     layer_idx },
+                    { "n_experts",     n_experts },
+                    { "n_expert_used", n_expert_used },
+                    { "prefill", {
+                        { "counts",     std::move(p_counts) },
+                        { "weight_sum", std::move(p_wsum)   },
+                    } },
+                    { "decode", {
+                        { "counts",     std::move(d_counts) },
+                        { "weight_sum", std::move(d_wsum)   },
+                    } },
+                });
+            }
+        }
+
+        return {
+            { "schema_version", "1.0" },
+            { "recording",      info.enabled },
+            { "is_moe",         info.n_experts > 1 },
+            { "model", {
+                { "name",            params_base.model.get_name() },
+                { "architecture",    arch },
+                { "n_layers",        info.n_layers },
+                { "n_moe_layers",    info.n_moe_layers },
+                { "n_experts",       info.n_experts },
+                { "n_expert_used",   info.n_expert_used },
+                { "n_expert_groups", info.n_expert_groups },
+                { "n_group_used",    info.n_group_used },
+            } },
+            { "tokens", {
+                { "prefill", info.prefill_tokens },
+                { "decode",  info.decode_tokens  },
+            } },
+            { "layers", std::move(layers) },
+        };
+    }
+
 private:
     // note: accessing these fields outside of this class is not thread-safe
     // use server_context methods instead
@@ -1352,6 +1463,10 @@ private:
         if (ctx_tgt == nullptr) {
             SRV_ERR("failed to create_context with model '%s'\n", params_base.model.path.c_str());
             return false;
+        }
+
+        if (params_base.expert_stats_record) {
+            llama_set_moe_stats(ctx_tgt, true);
         }
 
         vocab = llama_model_get_vocab(model_tgt);
@@ -2996,7 +3111,7 @@ private:
     // returns false to decline the task, it is offered again after the decode is done
     bool process_single_task(server_task && task, bool is_yielding) {
         // while yielding, an encode / decode is running and only reading the server state is safe
-        if (is_yielding && task.type != SERVER_TASK_TYPE_METRICS && task.type != SERVER_TASK_TYPE_SLOT_GET) {
+        if (is_yielding && task.type != SERVER_TASK_TYPE_METRICS && task.type != SERVER_TASK_TYPE_EXPERT_STATS && task.type != SERVER_TASK_TYPE_SLOT_GET) {
             SRV_DBG("decoding, decline task, id_task = %d\n", task.id);
             return false;
         }
@@ -3178,6 +3293,40 @@ private:
                     if (task.metrics_reset_bucket) {
                         metrics.reset_bucket();
                     }
+                    queue_results.send(std::move(res));
+                } break;
+            case SERVER_TASK_TYPE_EXPERT_STATS:
+                {
+                    auto res = std::make_unique<server_task_result_expert_stats>();
+                    res->id   = task.id;
+                    res->data = get_expert_stats_json();
+                    queue_results.send(std::move(res));
+                } break;
+            case SERVER_TASK_TYPE_EXPERT_STATS_CONTROL:
+                {
+                    if (task.expert_stats_action == "start") {
+                        llama_set_moe_stats(ctx_tgt, true);
+                    } else if (task.expert_stats_action == "pause") {
+                        llama_set_moe_stats(ctx_tgt, false);
+                    } else if (task.expert_stats_action == "reset") {
+                        llama_reset_moe_stats(ctx_tgt);
+                    } else {
+                        send_error(task, "Invalid action: expected 'start', 'pause', or 'reset'", ERROR_TYPE_INVALID_REQUEST);
+                        break;
+                    }
+                    const auto info = llama_get_moe_stats_info(ctx_tgt);
+                    auto res = std::make_unique<server_task_result_expert_stats>();
+                    res->id   = task.id;
+                    res->data = {
+                        { "ok",        true },
+                        { "action",    task.expert_stats_action },
+                        { "recording", info.enabled },
+                        { "is_moe",    info.n_experts > 1 },
+                        { "tokens", {
+                            { "prefill", info.prefill_tokens },
+                            { "decode",  info.decode_tokens  },
+                        } },
+                    };
                     queue_results.send(std::move(res));
                 } break;
             case SERVER_TASK_TYPE_SLOT_GET:
@@ -4668,6 +4817,15 @@ private:
         // yield to the queue, so we can still handle metrics tasks while decoding
         // note: the sync is done here too, so that the wait is also covered by the yield
         int ret = 0;
+        std::vector<uint8_t> moe_is_prompt;
+        if (llama_get_moe_stats_enabled(ctx_tgt)) {
+            const int32_t n_tok = batch.view.size();
+            moe_is_prompt.resize((size_t) n_tok, 0);
+            for (int32_t i = 0; i < n_tok; ++i) {
+                moe_is_prompt[(size_t) i] = batch.tokens[off + i].is_prompt ? 1 : 0;
+            }
+            llama_set_moe_stats_phase(ctx_tgt, moe_is_prompt.data(), n_tok);
+        }
         queue_tasks.yield_to_queue([&]() {
             ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
             if (ret == 0 && has_output) {
@@ -5685,6 +5843,7 @@ static json get_res_props(const server_context_meta & meta, const common_params 
         { "endpoint_slots",              params.endpoint_slots },
         { "endpoint_props",              params.endpoint_props },
         { "endpoint_metrics",            params.endpoint_metrics },
+        { "endpoint_expert_stats",       params.endpoint_expert_stats },
         { "ui",                          params.ui },
         { "ui_settings",                 meta.json_ui_settings },
         { "chat_template",               tmpl_default },
@@ -5811,6 +5970,83 @@ void server_routes::init_routes() {
             res->data = res_task->to_metrics();
         }
 
+        return res;
+    };
+
+    this->get_experts = [this](const server_http_req & req) {
+        auto res = create_response(true);
+        if (!params.endpoint_expert_stats) {
+            res->error(format_error_response("This server does not support expert stats endpoint. Start it with `--expert-stats`", ERROR_TYPE_NOT_SUPPORTED));
+            return res;
+        }
+
+        auto use_cached_experts = [&]() {
+            std::unique_lock<std::mutex> lock(mutex_cache);
+            res->ok(cached_experts.is_null() ? json::object() : cached_experts);
+        };
+
+        if (queue_tasks.is_sleeping()) {
+            use_cached_experts();
+        } else {
+            {
+                server_task task(SERVER_TASK_TYPE_EXPERT_STATS);
+                task.id = res->rd.get_new_id();
+                res->rd.post_task(std::move(task), true); // high-priority task
+            }
+
+            auto result = res->rd.next([&]{
+                return req.should_stop() || queue_tasks.is_sleeping();
+            });
+            if (!result) {
+                if (!req.should_stop()) {
+                    use_cached_experts();
+                }
+                return res;
+            }
+
+            if (result->is_error()) {
+                res->error(result->to_json());
+                return res;
+            }
+
+            res->ok(result->to_json());
+        }
+
+        return res;
+    };
+
+    this->post_experts_control = [this](const server_http_req & req) {
+        auto res = create_response();
+        if (!params.endpoint_expert_stats) {
+            res->error(format_error_response("This server does not support expert stats endpoint. Start it with `--expert-stats`", ERROR_TYPE_NOT_SUPPORTED));
+            return res;
+        }
+
+        json body = json::parse(req.body);
+        if (!body.is_object() || !body.contains("action") || !body["action"].is_string()) {
+            res->error(format_error_response("Missing required string field 'action' ('start' | 'pause' | 'reset')", ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+
+        {
+            server_task task(SERVER_TASK_TYPE_EXPERT_STATS_CONTROL);
+            task.id = res->rd.get_new_id();
+            task.expert_stats_action = body["action"].get<std::string>();
+            res->rd.post_task(std::move(task), true);
+        }
+
+        auto result = res->rd.next(req.should_stop);
+        if (!result) {
+            GGML_ASSERT(req.should_stop());
+            return res;
+        }
+
+        if (result->is_error()) {
+            res->error(result->to_json());
+            return res;
+        }
+
+        res->ok(result->to_json());
         return res;
     };
 
@@ -7295,6 +7531,7 @@ void server_routes::update_cached_responses(bool is_sleeping) {
         cached_models  = get_res_models(*meta);
         cached_props   = get_res_props(*meta, params, true);
         cached_metrics = ctx_server.get_metrics();
+        cached_experts = ctx_server.get_expert_stats_json();
 
         should_reset_buckets = false;
 

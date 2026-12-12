@@ -3665,6 +3665,21 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_ENDPOINT_METRICS"));
     add_opt(common_arg(
+        {"--expert-stats"},
+        string_format("enable MoE expert activation telemetry endpoints (/experts, /experts/control) (default: %s)", params.endpoint_expert_stats ? "enabled" : "disabled"),
+        [](common_params & params) {
+            params.endpoint_expert_stats = true;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_ENDPOINT_EXPERT_STATS"));
+    add_opt(common_arg(
+        {"--expert-stats-record"},
+        string_format("start recording MoE expert activations immediately on load; implies --expert-stats (default: %s)", params.expert_stats_record ? "enabled" : "disabled"),
+        [](common_params & params) {
+            params.endpoint_expert_stats = true;
+            params.expert_stats_record   = true;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_EXPERT_STATS_RECORD"));
+    add_opt(common_arg(
         {"--props"},
         string_format("enable changing global properties via POST /props (default: %s)", params.endpoint_props ? "enabled" : "disabled"),
         [](common_params & params) {

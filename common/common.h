@@ -708,9 +708,11 @@ struct common_params {
     std::string ui_config_json;
 
     // "advanced" endpoints are disabled by default for better security
-    bool endpoint_slots   = true;
-    bool endpoint_props   = false; // only control POST requests, not GET
-    bool endpoint_metrics = false;
+    bool endpoint_slots        = true;
+    bool endpoint_props        = false; // only control POST requests, not GET
+    bool endpoint_metrics      = false;
+    bool endpoint_expert_stats = false;
+    bool expert_stats_record   = false;
 
     // enable built-in tools
     std::vector<std::string> server_tools;

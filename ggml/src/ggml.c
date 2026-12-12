@@ -8049,7 +8049,24 @@ bool ggml_can_fuse_subgraph_ext(const struct ggml_cgraph * cgraph,
         }
 
         if (node->flags & GGML_TENSOR_FLAG_OUTPUT) {
-            return false;
+            // ggml_set_output(output_view) propagates GGML_TENSOR_FLAG_OUTPUT up view_src.
+            // Allow fusion when this node is only flagged because it backs one of the subgraph's outputs.
+            bool backs_output = false;
+            for (int k = 0; k < num_outputs; ++k) {
+                const struct ggml_tensor * out_t = cgraph->nodes[outputs[k]];
+                for (const struct ggml_tensor * v = out_t->view_src; v != NULL; v = v->view_src) {
+                    if (v == node) {
+                        backs_output = true;
+                        break;
+                    }
+                }
+                if (backs_output) {
+                    break;
+                }
+            }
+            if (!backs_output) {
+                return false;
+            }
         }
 
         int subgraph_uses = 0;

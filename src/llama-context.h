@@ -14,6 +14,7 @@
 
 #include <array>
 #include <map>
+#include <mutex>
 #include <vector>
 
 struct llama_model;
@@ -262,6 +263,29 @@ private:
     // from backend into host-side embd_layer_inp buffers
     bool extract_layer_inputs(const llm_graph_result * res, size_t token_offset, size_t n_tokens);
 
+    // MoE expert activation telemetry helpers
+    void capture_moe_stats(const llm_graph_result * res, const llama_ubatch & ubatch);
+    void flush_moe_stats();
+
+public:
+    void set_moe_stats(bool enable);
+    bool get_moe_stats_enabled() const;
+    void reset_moe_stats();
+    void set_moe_stats_phase(const uint8_t * is_prompt, int32_t n_tokens);
+    llama_moe_stats_info get_moe_stats_info() const;
+    bool get_moe_stats_layer(
+            int32_t    idx,
+            int32_t  * layer_idx_out,
+            int32_t  * n_experts_out,
+            int32_t  * n_expert_used_out,
+            uint64_t * prefill_counts_out,
+            double   * prefill_weight_sum_out,
+            uint64_t * decode_counts_out,
+            double   * decode_weight_sum_out,
+            int32_t    capacity) const;
+
+private:
+
     // (re)allocate the device buffer for cparams.embeddings_layer_inp_dev
     void layer_inp_dev_alloc();
 
@@ -366,6 +390,35 @@ private:
     // populated when cparams.output_layer_inp[il] is true
     std::vector<buffer_view<float>> embd_layer_inp;
     std::vector<int32_t> embd_batch_idxs; // extracted index -> original batch index
+
+    // MoE expert activation telemetry (opt-in via llama_set_moe_stats)
+    struct moe_layer_accum {
+        int32_t layer_idx     = 0;
+        int32_t n_experts     = 0;
+        int32_t n_expert_used = 0;
+        std::vector<uint64_t> prefill_counts;
+        std::vector<double>   prefill_weight_sum;
+        std::vector<uint64_t> decode_counts;
+        std::vector<double>   decode_weight_sum;
+    };
+
+    struct moe_pending_graph {
+        bool                     active   = false;
+        const llm_graph_result * res      = nullptr;
+        uint32_t                 n_tokens = 0;
+        std::vector<uint8_t>     is_prompt;
+        std::vector<uint8_t>     out_is_prompt; // phase flags for output-only tokens (final layer when sliced by inp_out_ids)
+    };
+
+    mutable std::mutex           moe_stats_mtx;
+    uint64_t                     moe_prefill_tokens = 0;
+    uint64_t                     moe_decode_tokens  = 0;
+    std::vector<moe_layer_accum> moe_layer_stats;
+    std::map<int32_t, size_t>    moe_layer_index; // layer_idx -> index in moe_layer_stats
+    moe_pending_graph            moe_pending;     // flushed via batched ggml_backend_tensor_get_n() on synchronize()
+    std::vector<uint8_t>         moe_read_buf;    // reusable host staging buffer (zero allocs in steady state)
+    std::vector<uint8_t>         moe_phase_hint;  // optional per-batch-token is_prompt hint (cleared after decode)
+    bool                         moe_warned_oob   = false;
 
     struct sampling_info {
         // !samplers.empty() to check if any samplers are active

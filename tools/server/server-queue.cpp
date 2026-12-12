@@ -22,7 +22,7 @@
 //
 
 static bool task_resets_idle_timer(server_task_type type) {
-    return type != SERVER_TASK_TYPE_METRICS;
+    return type != SERVER_TASK_TYPE_METRICS && type != SERVER_TASK_TYPE_EXPERT_STATS;
 }
 
 int server_queue::post(server_task && task, bool front) {

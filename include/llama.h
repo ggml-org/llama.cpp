@@ -1212,6 +1212,46 @@ extern "C" {
     // (needs a DFlash/DSpark decoder context whose ctx_other has a layer input device buffer).
     LLAMA_API bool llama_supports_embd_row(const struct llama_context * ctx);
 
+    //
+    // MoE expert activation telemetry (opt-in, batched post-decode readback)
+    //
+
+    struct llama_moe_stats_info {
+        bool     enabled;
+        int32_t  n_layers;         // total transformer layers in model
+        int32_t  n_moe_layers;     // number of MoE layers recorded
+        int32_t  n_experts;        // model hparams.n_expert (0 if dense)
+        int32_t  n_expert_used;    // model hparams.n_expert_used
+        int32_t  n_expert_groups;  // model hparams.n_expert_groups
+        int32_t  n_group_used;     // model hparams.n_group_used
+        uint64_t prefill_tokens;
+        uint64_t decode_tokens;
+    };
+
+    LLAMA_API void llama_set_moe_stats(struct llama_context * ctx, bool enable);
+    LLAMA_API bool llama_get_moe_stats_enabled(const struct llama_context * ctx);
+    LLAMA_API void llama_reset_moe_stats(struct llama_context * ctx);
+
+    // Optional per-token phase hint (1 = prefill, 0 = decode) for the next decode batch.
+    // Automatically cleared after the batch is consumed. If unset, falls back to ubatch heuristic.
+    LLAMA_API void llama_set_moe_stats_phase(struct llama_context * ctx, const uint8_t * is_prompt, int32_t n_tokens);
+
+    LLAMA_API struct llama_moe_stats_info llama_get_moe_stats_info(const struct llama_context * ctx);
+
+    // Thread-safe copy of one MoE layer's accumulators at index `idx` in [0, info.n_moe_layers).
+    // Returns false if idx is out of range or `capacity` < layer's n_experts.
+    LLAMA_API bool llama_get_moe_stats_layer(
+            const struct llama_context * ctx,
+            int32_t                      idx,
+            int32_t                    * layer_idx_out,
+            int32_t                    * n_experts_out,
+            int32_t                    * n_expert_used_out,
+            uint64_t                   * prefill_counts_out,
+            double                     * prefill_weight_sum_out,
+            uint64_t                   * decode_counts_out,
+            double                     * decode_weight_sum_out,
+            int32_t                      capacity);
+
     // Write the unmasked h_nextn rows (see llama_set_embeddings_nextn) of each decode to a device buffer
     // [n_embd_out, n_batch + n_seq_max] instead of host memory: row r < n_batch is the token at batch index r of the last decode,
     // row n_batch + s is free for the caller, e.g. for seq s (see llama_set_embeddings_nextn_rows()).
