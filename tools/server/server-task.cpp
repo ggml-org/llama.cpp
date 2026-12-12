@@ -83,6 +83,7 @@ json task_params::to_json(bool only_metrics) const {
             {"post_sampling_probs",       post_sampling_probs},
             {"backend_sampling",          sampling.backend_sampling},
             {"lora",                      lora},
+            {"control_vector_scale",      control_vector_scale},
         };
     }
 
@@ -142,6 +143,7 @@ json task_params::to_json(bool only_metrics) const {
         {"post_sampling_probs",       post_sampling_probs},
         {"backend_sampling",          sampling.backend_sampling},
         {"lora",                      lora},
+        {"control_vector_scale",      control_vector_scale},
     };
 }
 
