@@ -250,10 +250,10 @@ static inline std::string stop_type_to_str(stop_type type) {
     switch (type) {
         case STOP_TYPE_EOS:               return "eos";
         case STOP_TYPE_WORD:              return "word";
-        case STOP_TYPE_TOKEN_LIMIT:
-        case STOP_TYPE_CONTEXT_LIMIT:
-        case STOP_TYPE_INDENTATION_LIMIT:
-        case STOP_TYPE_TIME_LIMIT:        return "limit";
+        case STOP_TYPE_LIMIT_TOKEN:
+        case STOP_TYPE_LIMIT_CONTEXT:
+        case STOP_TYPE_LIMIT_INDENTATION:
+        case STOP_TYPE_LIMIT_TIME:        return "limit";
         default:                          return "none";
     }
 }
@@ -536,10 +536,10 @@ struct responses_termination {
 
 static const char * responses_incomplete_reason(stop_type stop) {
     switch (stop) {
-        case STOP_TYPE_TOKEN_LIMIT:       return "max_output_tokens";
-        case STOP_TYPE_CONTEXT_LIMIT:     return "context_limit";
-        case STOP_TYPE_INDENTATION_LIMIT: return "indentation_limit";
-        case STOP_TYPE_TIME_LIMIT:        return "time_limit";
+        case STOP_TYPE_LIMIT_TOKEN:       return "max_output_tokens";
+        case STOP_TYPE_LIMIT_CONTEXT:     return "context_limit";
+        case STOP_TYPE_LIMIT_INDENTATION: return "indentation_limit";
+        case STOP_TYPE_LIMIT_TIME:        return "time_limit";
         case STOP_TYPE_NONE:
         case STOP_TYPE_EOS:
         case STOP_TYPE_WORD:              return nullptr;

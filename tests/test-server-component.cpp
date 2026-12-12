@@ -1165,7 +1165,7 @@ static void test_responses_tool_output_items(testing & t, stop_type stop, size_t
     result.oaicompat_msg.role              = "assistant";
     result.oaicompat_msg.reasoning_content = "Choose the tools.";
     result.oaicompat_msg.content           = "Checking.";
-    const char * clock_args = stop == STOP_TYPE_TOKEN_LIMIT ? "{\"zone\":" : "{}";
+    const char * clock_args = stop == STOP_TYPE_LIMIT_TOKEN ? "{\"zone\":" : "{}";
     result.oaicompat_msg.tool_calls = {
         {"weather", "{\"city\":\"Paris\"}", "weather_id"},
         {"clock",   clock_args,             "clock_id"},
@@ -1174,7 +1174,7 @@ static void test_responses_tool_output_items(testing & t, stop_type stop, size_t
 
     const json events = result.to_json_oaicompat_resp_stream();
     const json & terminal = events.at(events.size() - 1);
-    const char * terminal_type = stop == STOP_TYPE_TOKEN_LIMIT ? "response.incomplete" : "response.completed";
+    const char * terminal_type = stop == STOP_TYPE_LIMIT_TOKEN ? "response.incomplete" : "response.completed";
     t.assert_true("response ends last", terminal.at("event") == terminal_type);
     const json & output = terminal.at("data").at("response").at("output");
 
@@ -1223,7 +1223,7 @@ static void test_responses_truncated_item_status(testing & t) {
     for (const std::string last_type : {"reasoning", "message", "function_call"}) {
         t.test(last_type, [&](testing & t) {
             server_task_result_cmpl_final result{};
-            result.stop = STOP_TYPE_TOKEN_LIMIT;
+            result.stop = STOP_TYPE_LIMIT_TOKEN;
             result.oaicompat_msg.role = "assistant";
             if (last_type == "reasoning" || last_type == "function_call") {
                 result.oaicompat_msg.reasoning_content = "Thinking.";
@@ -1260,7 +1260,7 @@ static void test_responses_truncated_item_status(testing & t) {
 
 static void test_responses_time_limit(testing & t) {
     server_task_result_cmpl_final result{};
-    result.stop = STOP_TYPE_TIME_LIMIT;
+    result.stop = STOP_TYPE_LIMIT_TIME;
 
     // Verify the wire mapping without depending on a real-time deadline during generation.
     const auto   response = result.to_json_oaicompat_resp();
@@ -1308,7 +1308,7 @@ int main(int argc, char ** argv) {
     t.test("anthropic_text_content",          test_anthropic_text_content);
     t.test("pcm_f32_to_s16",                  test_pcm_f32_to_s16);
     t.test("responses_tool_output_items",     [](testing & t) { test_responses_tool_output_items(t, STOP_TYPE_EOS, 2); });
-    t.test("responses_truncated_tool",        [](testing & t) { test_responses_tool_output_items(t, STOP_TYPE_TOKEN_LIMIT, 1); });
+    t.test("responses_truncated_tool",        [](testing & t) { test_responses_tool_output_items(t, STOP_TYPE_LIMIT_TOKEN, 1); });
     t.test("responses_truncated_item_status", test_responses_truncated_item_status);
     t.test("responses_time_limit",            test_responses_time_limit);
 
