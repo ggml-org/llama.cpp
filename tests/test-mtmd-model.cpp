@@ -4885,6 +4885,16 @@ int main(int argc, char ** argv) {
                 }
             }
         }
+        if (proj == PROJECTOR_TYPE_MLP) {
+            std::filesystem::resize_file(fname, std::filesystem::file_size(fname) - GGUF_DEFAULT_ALIGNMENT);
+            mtmd_context_params params = mtmd_context_params_default();
+            params.use_gpu = false;
+            mtmd::context_ptr truncated(mtmd_init_from_file(fname.c_str(), text_model.get(), params));
+            if (truncated) {
+                printf("    CPU: truncated projector loaded\n");
+                ok = false;
+            }
+        }
         std::filesystem::remove(fname);
 
         printf("  %s\n", ok ? "OK" : "FAIL");
