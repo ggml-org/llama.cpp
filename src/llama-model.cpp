@@ -487,6 +487,7 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
     static const std::regex pattern_attn_q_b_weight ("blk\\.\\d*\\.attn_q_b\\.weight");
     static const std::regex pattern_attn_kv_b_weight("blk\\.\\d*\\.attn_(k|v)_b\\.weight");
     static const std::regex pattern_attn_gate_weight("blk\\.\\d*\\.attn_gate.weight");
+    static const std::regex pattern_attn_vha_weight ("blk\\.\\d*\\.attn_vha\\.weight");
 
     static const std::regex pattern_ssm_dt          ("blk\\.\\d*\\.ssm_dt.bias");
     static const std::regex pattern_ssm_a           ("blk\\.\\d*\\.ssm_a");
@@ -603,11 +604,33 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
                     std::regex_match(tensor_name, pattern_dsv4_state)) {
                 return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_MIRRORED);
             }
+            // MLA layers (compression ratio 0) carry a plain output projection instead of the split pair
+            const bool is_mla_layer = ud->model->arch == LLM_ARCH_ERNIE5_5 &&
+                tensor_name.rfind("blk.", 0) == 0 && hparams.dsv4_compress_ratios[std::stoull(tensor_name.substr(4))] == 0;
             if (std::regex_match(tensor_name, pattern_attn_sinks)) {
-                return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_0, "attn_output_a.weight");
+                return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_0, "attn_output_a.weight", "attn_output.weight");
             }
             if (std::regex_match(tensor_name, pattern_attn_q_b_weight)) {
-                return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_1, "attn_output_a.weight");
+                return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_1, "attn_output_a.weight", "attn_output.weight");
+            }
+            if (std::regex_match(tensor_name, pattern_attn_gate_weight)) {
+                // the MLA gate multiplies the head mix output, which the head reduction leaves mirrored, so it is replicated
+                if (is_mla_layer) {
+                    return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_MIRRORED);
+                }
+                return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_1, "attn_output_a.weight", "attn_output.weight");
+            }
+            // the head mix reduces over the attention heads, so it must split like the head axis of its input
+            if (std::regex_match(tensor_name, pattern_attn_vha_weight)) {
+                return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_0, "attn_sinks.weight");
+            }
+            // the MLA per-head up-projections are batched over heads, so the head batch must match the input heads
+            if (std::regex_match(tensor_name, pattern_attn_kv_b_weight)) {
+                return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_2);
+            }
+            // the MLA output projection consumes the mirrored head mix, so its rows cannot be split
+            if (is_mla_layer && std::regex_match(tensor_name, pattern_attn_out_weight)) {
+                return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_MIRRORED);
             }
             if (std::regex_match(tensor_name, pattern_attn_out_a_weight)) {
                 return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_2);
@@ -989,6 +1012,11 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
                     // the grouped output projection requires each device to hold whole groups of heads
                     const int64_t n_head_group = hparams.n_head(il) / hparams.dsv4_o_group_count;
                     return {n_head_group * hparams.n_embd_head_k(il)};
+                }
+                if (std::regex_match(tensor_name, pattern_attn_vha_weight)) {
+                    GGML_ASSERT(segments.size() == 1);
+                    // the head mix reduces over the heads, so its rows must split exactly like the heads of its input
+                    return {hparams.n_head(il) / hparams.dsv4_o_group_count};
                 }
                 if (std::regex_match(tensor_name, pattern_attn_out_a_weight)) {
                     GGML_ASSERT(segments.size() == 1);
