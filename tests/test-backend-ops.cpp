@@ -17888,6 +17888,285 @@ static bool run_fa_vec_slice(ggml_backend_t backend, ggml_backend_t backend_cpu,
     return n_fail == 0;
 }
 
+// Covers CUDA_Mapped zero-copy K/V decode (kv_rows), multi-slice kv_rows, and sparse/dense prefill paths.
+static bool run_cuda_mapped_fa(ggml_backend_t backend, ggml_backend_t backend_cpu, const char * op_names_filter, const char * params_filter, const char * test_file_path) {
+    if (test_file_path != nullptr || !op_names_filter_selects(op_names_filter, "FLASH_ATTN_EXT")) {
+        return true;
+    }
+
+    ggml_backend_dev_t dev = ggml_backend_get_device(backend);
+    ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+    using cuda_mapped_buft_t = ggml_backend_buffer_type_t (*)(ggml_backend_dev_t);
+    using cuda_set_max_scratch_t = void (*)(size_t);
+    auto get_mapped_buft = (cuda_mapped_buft_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_dev_mapped_buffer_type");
+    auto set_max_scratch = (cuda_set_max_scratch_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_set_mapped_fa_max_scratch");
+    if (!get_mapped_buft) {
+        return true;
+    }
+    ggml_backend_buffer_type_t mapped_buft = get_mapped_buft(dev);
+    if (!mapped_buft) {
+        return true;
+    }
+
+    std::regex params_filter_regex;
+    if (params_filter != nullptr) { params_filter_regex = std::regex(params_filter); }
+
+    struct mapped_case_t {
+        const char * label;
+        int64_t hs;
+        int64_t nh;
+        int64_t gqa;
+        int64_t n_cells;
+        int64_t kv;
+        int64_t nb;
+        int64_t n_slices;
+        int64_t n_kv_max;
+        int64_t mask_heads;
+        ggml_type type_k;
+        ggml_type type_v;
+        bool use_kv_rows;
+        bool use_mask;
+        bool empty_slice;
+        bool all_masked;
+        bool v_is_k_view;
+        size_t max_scratch_bytes;
+    };
+
+    const mapped_case_t cases[] = {
+        { "decode_kv_rows",  256, 2, 8, 1024,  256,   1, 1,   0, 1, GGML_TYPE_F16,  GGML_TYPE_F16,  true,  true,  false, false, false, 0 },
+        { "decode_kv_rows",  256, 2, 8, 1024,  256,   1, 1,   0, 1, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, true,  true,  false, false, false, 0 },
+        { "decode_kv_rows",  256, 2, 8, 1024,  256,   1, 1,   0, 1, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, true,  true,  false, false, false, 0 },
+        { "decode_kv_rows",  256, 2, 8, 1024,  256,   1, 1,   0, 1, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0, true,  true,  false, false, false, 0 },
+        { "decode_kv_rows",  256, 2, 8, 1024,  256,   1, 1,   0, 1, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, true,  true,  false, false, true,  0 },
+        { "decode_kv_rows",  256, 2, 8, 1024,  256,   1, 1,   0, 1, GGML_TYPE_F16,  GGML_TYPE_F16,  true,  true,  false, false, true,  0 },
+        { "multi_kv_rows",   256, 2, 8, 1024,  256,   4, 4,   0, 1, GGML_TYPE_F16,  GGML_TYPE_F16,  true,  true,  false, false, false, 0 },
+        { "multi_kv_rows",   256, 2, 8, 1024,  256,   4, 4,   0, 1, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, true,  true,  false, false, false, 0 },
+        { "multi_kv_rows",   256, 2, 8, 1024,  256,   4, 4,   0, 1, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, true,  true,  false, false, false, 0 },
+        { "multi_kv_rows",   256, 2, 8, 1024,  256,   4, 4,   0, 1, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, true,  true,  false, false, true,  0 },
+        { "multi_kv_rows",   256, 2, 8, 1024,  256,   4, 4,   0, 1, GGML_TYPE_F16,  GGML_TYPE_F16,  true,  true,  true,  false, false, 0 },
+        { "multi_kv_rows",   256, 2, 8, 1024,  300,   4, 4,   0, 1, GGML_TYPE_F16,  GGML_TYPE_F16,  true,  true,  false, false, false, 0 },
+        { "multi_kv_rows",   256, 2, 8, 1024,  300,   4, 4,   0, 1, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, true,  true,  false, false, false, 0 },
+        { "multi_kv_nb1",    256, 2, 8, 1024,  256,   1, 4,   0, 1, GGML_TYPE_F16,  GGML_TYPE_F16,  true,  true,  false, false, false, 0 },
+        { "multi_kv_nb1",    256, 2, 8, 1024,  256,   1, 4,   0, 1, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, true,  true,  false, false, false, 0 },
+        { "multi_kv_sparse", 256, 2, 8, 8192,  256,   8, 8,   0, 1, GGML_TYPE_F16,  GGML_TYPE_F16,  true,  true,  false, false, false, 0 },
+        { "multi_kv_sparse", 256, 2, 8, 8192,  256,   8, 8,   0, 1, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, true,  true,  false, false, false, 0 },
+        { "multi_kv_macro",  256, 2, 8, 4096,  512,   8, 8,   0, 1, GGML_TYPE_F16,  GGML_TYPE_F16,  true,  true,  false, false, false, 2ULL << 20 },
+        { "multi_kv_macro",  256, 2, 8, 4096,  512,   8, 8,   0, 1, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, true,  true,  false, false, false, 2ULL << 20 },
+        { "multi_kv_macro",  256, 2, 8, 4096,  512,   8, 8,   0, 1, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, true,  true,  true,  false, false, 2ULL << 20 },
+        { "prefill_sparse",  256, 2, 8, 4096, 4096,   8, 1, 256, 1, GGML_TYPE_F16,  GGML_TYPE_F16,  false, true,  false, false, false, 0 },
+        { "prefill_sparse",  256, 2, 8, 4096, 4096,   8, 1, 256, 1, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, false, true,  false, false, false, 0 },
+        { "prefill_sparse",  256, 2, 8, 4096, 4096,   8, 1, 256, 1, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, false, true,  false, false, false, 0 },
+        { "prefill_sparse",  256, 2, 8, 4096, 4096,   8, 1, 256, 1, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, false, true,  false, false, true,  0 },
+        { "prefill_sparse",  256, 2, 8, 4096, 4096,  64, 1, 256, 1, GGML_TYPE_F16,  GGML_TYPE_F16,  false, true,  false, false, false, 0 },
+        { "prefill_sparse",  256, 2, 8, 4096, 4096,  64, 1, 256, 1, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, false, true,  false, false, false, 0 },
+        { "prefill_sparse",  256, 2, 8, 4096, 4096,  64, 1, 256, 1, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, false, true,  false, false, false, 0 },
+        { "prefill_sparse",  256, 2, 8, 4096, 4096,  64, 1, 256, 1, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0, false, true,  false, false, false, 0 },
+        { "prefill_sparse",  256, 2, 8, 4096, 4096,  64, 1, 256, 1, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, false, true,  false, false, true,  0 },
+        { "prefill_sparse",  256, 2, 8, 4096, 4096, 128, 1, 256, 1, GGML_TYPE_F16,  GGML_TYPE_F16,  false, true,  false, false, false, 0 },
+        { "prefill_sparse",  256, 2, 8, 4096, 4096, 128, 1, 256, 1, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, false, true,  false, false, false, 0 },
+        { "prefill_empty",   256, 2, 8, 4096, 4096,   8, 1, 256, 1, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, false, true,  false, true,  false, 0 },
+        { "prefill_dense",   256, 2, 8,  300,  300,  16, 1,   0, 1, GGML_TYPE_F16,  GGML_TYPE_F16,  false, true,  false, false, false, 0 },
+        { "prefill_dense",   256, 2, 8,  300,  300,  16, 1,   0, 1, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, false, true,  false, false, false, 0 },
+        { "prefill_nomask",  256, 2, 8,  512,  512,  16, 1,   0, 1, GGML_TYPE_F16,  GGML_TYPE_F16,  false, false, false, false, false, 0 },
+        { "prefill_nomask",  256, 2, 8,  512,  512,  16, 1,   0, 1, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, false, false, false, false, false, 0 },
+        { "prefill_mhead",   256, 2, 8,  300,  300,  16, 1,   0, 2, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, false, true,  false, false, false, 0 },
+        { "prefill_macro",   256, 2, 8, 4096, 4096,  64, 1, 256, 1, GGML_TYPE_F16,  GGML_TYPE_F16,  false, true,  false, false, false, 2ULL << 20 },
+        { "prefill_macro",   256, 2, 8, 4096, 4096,  64, 1, 256, 1, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, false, true,  false, false, false, 2ULL << 20 },
+        { "prefill_macro",   256, 2, 8, 4096, 4096,  64, 1, 256, 1, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, false, true,  false, false, false, 2ULL << 20 },
+        { "prefill_macro",   256, 2, 8, 4096, 4096,  64, 1, 256, 1, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, false, true,  false, false, true,  2ULL << 20 },
+    };
+
+    int n_run = 0;
+    int n_fail = 0;
+
+    for (const auto & tc : cases) {
+        std::string var_str = std::string("mapped_fa=") + tc.label +
+            ",type_k=" + ggml_type_name(tc.type_k) +
+            ",type_v=" + ggml_type_name(tc.type_v) +
+            ",kv=" + std::to_string(tc.kv) +
+            ",nb=" + std::to_string(tc.nb) +
+            ",n_slices=" + std::to_string(tc.n_slices) +
+            ",v_is_k_view=" + std::to_string((int) tc.v_is_k_view);
+        if (params_filter != nullptr && !std::regex_search(var_str, params_filter_regex)) {
+            continue;
+        }
+        if (n_run == 0) {
+            printf("Running CUDA_Mapped FLASH_ATTN_EXT tests\n");
+        }
+
+        ggml_init_params params = {
+            /* .mem_size = */ ggml_tensor_overhead()*128 + ggml_graph_overhead(),
+            /* .mem_base = */ NULL,
+            /* .no_alloc = */ true,
+        };
+        ggml_context_ptr ctx(ggml_init(params));
+        ggml_context_ptr ctx_kv(ggml_init(params));
+        GGML_ASSERT(ctx && ctx_kv);
+
+        ggml_tensor * k0 = ggml_new_tensor_3d(ctx_kv.get(), tc.type_k, tc.hs, tc.nh, tc.n_cells);
+        ggml_set_name(k0, "k0");
+        ggml_tensor * v0 = tc.v_is_k_view ? k0 : ggml_new_tensor_3d(ctx_kv.get(), tc.type_v, tc.hs, tc.nh, tc.n_cells);
+        if (!tc.v_is_k_view) {
+            ggml_set_name(v0, "v0");
+        }
+
+        ggml_tensor * q = ggml_new_tensor_4d(ctx.get(), GGML_TYPE_F32, tc.hs, tc.nb, tc.nh*tc.gqa, tc.n_slices);
+        ggml_set_name(q, "q");
+        ggml_tensor * k = ggml_permute(ctx.get(), k0, 0, 2, 1, 3);
+        ggml_tensor * v = ggml_permute(ctx.get(), v0, 0, 2, 1, 3);
+        ggml_tensor * m = tc.use_mask ? ggml_new_tensor_4d(ctx.get(), GGML_TYPE_F16, tc.kv, tc.nb, tc.mask_heads, tc.n_slices) : nullptr;
+        if (m) {
+            ggml_set_name(m, "m");
+        }
+        ggml_tensor * r = tc.use_kv_rows ? ggml_new_tensor_2d(ctx.get(), GGML_TYPE_I32, tc.kv, tc.n_slices) : nullptr;
+        if (r) {
+            ggml_set_name(r, "r");
+        }
+
+        ggml_tensor * out = tc.use_kv_rows
+            ? ggml_flash_attn_ext_rows(ctx.get(), q, k, v, m, r, 1.0f/sqrtf((float)tc.hs), 0.0f, 0.0f)
+            : ggml_flash_attn_ext(ctx.get(), q, k, v, m, 1.0f/sqrtf((float)tc.hs), 0.0f, 0.0f);
+        if (!tc.use_kv_rows && tc.n_kv_max > 0) {
+            ggml_flash_attn_ext_set_n_kv_max(out, tc.n_kv_max);
+        }
+        ggml_prec_set_acc(out, GGML_PREC_F32);
+        ggml_set_name(out, "out");
+
+        if (!ggml_backend_supports_op(backend, out) || !ggml_backend_supports_op(backend_cpu, out)) {
+            continue;
+        }
+
+        ggml_backend_buffer_ptr buf_kv(ggml_backend_alloc_ctx_tensors_from_buft(ctx_kv.get(), mapped_buft));
+        ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors(ctx.get(), backend));
+        if (!buf_kv || !buf) {
+            printf("  FAIL %s: buffer allocation failed\n", var_str.c_str());
+            n_fail++;
+            n_run++;
+            continue;
+        }
+
+        init_tensor_uniform(k0);
+        if (!tc.v_is_k_view) {
+            init_tensor_uniform(v0);
+        }
+        init_tensor_uniform(q);
+
+        if (tc.use_kv_rows) {
+            std::mt19937 gen(0x6B76);
+            std::vector<int32_t> rows(tc.kv*tc.n_slices, -1);
+            std::vector<int32_t> order(tc.n_cells);
+            for (int64_t s = 0; s < tc.n_slices - tc.empty_slice; ++s) {
+                for (int64_t i = 0; i < tc.n_cells; ++i) {
+                    order[i] = (int32_t) i;
+                }
+                std::shuffle(order.begin(), order.end(), gen);
+                const int64_t n_used = std::min<int64_t>(tc.n_cells, tc.kv - (s*37) % std::max<int64_t>(1, tc.kv/2));
+                for (int64_t i = 0; i < n_used; ++i) {
+                    rows[s*tc.kv + i] = order[i];
+                }
+            }
+            ggml_backend_tensor_set(r, rows.data(), 0, rows.size()*sizeof(int32_t));
+
+            std::vector<float> f(ggml_nelements(m));
+            std::uniform_real_distribution<float> dis(-1.0f, 1.0f);
+            for (int64_t s = 0; s < tc.n_slices; ++s) {
+                for (int64_t j = 0; j < tc.nb; ++j) {
+                    for (int64_t i = 0; i < tc.kv; ++i) {
+                        const bool pad = rows[s*tc.kv + i] < 0;
+                        const bool drop = (i + 3*j + 5*s) % 11 == 0;
+                        f[(s*tc.nb + j)*tc.kv + i] = pad || drop ? -INFINITY : dis(gen);
+                    }
+                }
+            }
+            std::vector<ggml_fp16_t> h(f.size());
+            ggml_fp32_to_fp16_row(f.data(), h.data(), f.size());
+            ggml_backend_tensor_set(m, h.data(), 0, h.size()*sizeof(ggml_fp16_t));
+        } else if (m != nullptr) {
+            if (tc.all_masked) {
+                std::vector<float> f(ggml_nelements(m), -INFINITY);
+                std::vector<ggml_fp16_t> h(f.size());
+                ggml_fp32_to_fp16_row(f.data(), h.data(), f.size());
+                ggml_backend_tensor_set(m, h.data(), 0, h.size()*sizeof(ggml_fp16_t));
+            } else if (tc.mask_heads > 1) {
+                std::vector<ggml_fp16_t> data(ggml_nelements(m));
+                for (int64_t b = 0; b < m->ne[3]; ++b) {
+                    for (int64_t h = 0; h < m->ne[2]; ++h) {
+                        for (int64_t qi = 0; qi < m->ne[1]; ++qi) {
+                            for (int64_t ki = 0; ki < m->ne[0]; ++ki) {
+                                const int64_t idx = ((b*m->ne[2] + h)*m->ne[1] + qi)*m->ne[0] + ki;
+                                const float bias = 0.125f*((ki + 3*qi + 5*h + 7*b) % 17 - 8);
+                                data[idx] = ggml_fp32_to_fp16(ki < (h + 1)*tc.kv/tc.mask_heads ? bias : -INFINITY);
+                            }
+                        }
+                    }
+                }
+                ggml_backend_tensor_set(m, data.data(), 0, data.size()*sizeof(ggml_fp16_t));
+            } else if (tc.n_kv_max > 0) {
+                init_tensor_kq_mask_sparse(m, tc.n_kv_max);
+            } else {
+                init_tensor_kq_mask(m);
+            }
+        }
+
+        ggml_cgraph * gf = ggml_new_graph(ctx.get());
+        ggml_build_forward_expand(gf, out);
+
+        struct cmp_state {
+            bool ok = true;
+            double err = 0.0;
+        } state;
+
+        auto cb = [](int index, ggml_tensor * t1, ggml_tensor * t2, void * user_data) -> bool {
+            GGML_UNUSED(index);
+            auto * st = (cmp_state *) user_data;
+            std::vector<float> f1 = tensor_to_float(t1);
+            std::vector<float> f2 = tensor_to_float(t2);
+            double max_abs = 0.0;
+            double ref_norm = 0.0;
+            for (size_t i = 0; i < f1.size(); ++i) {
+                if (std::isnan(f1[i]) || std::isnan(f2[i]) || isinf_or_max(f1[i]) || isinf_or_max(f2[i])) {
+                    st->ok = false;
+                    return true;
+                }
+                max_abs = std::max<double>(max_abs, std::fabs(f1[i] - f2[i]));
+                ref_norm += (double) f2[i] * f2[i];
+            }
+            if (ref_norm == 0.0) {
+                st->err = max_abs;
+                if (max_abs > 1e-6) {
+                    st->ok = false;
+                }
+            } else {
+                st->err = nmse(f2.data(), f1.data(), f1.size());
+                if (st->err > 5e-4) {
+                    st->ok = false;
+                }
+            }
+            return true;
+        };
+
+        const ggml_tensor * test_node = out;
+        if (set_max_scratch && tc.max_scratch_bytes > 0) {
+            set_max_scratch(tc.max_scratch_bytes);
+        }
+        const bool cmp_ok = ggml_backend_compare_graph_backend(backend, backend_cpu, gf, cb, &state, &test_node, 1);
+        if (set_max_scratch && tc.max_scratch_bytes > 0) {
+            set_max_scratch(0);
+        }
+        if (!cmp_ok || !state.ok) {
+            printf("  FAIL %s (err=%.9f)\n", var_str.c_str(), state.err);
+            n_fail++;
+        }
+        n_run++;
+    }
+
+    if (n_run > 0) {
+        printf("  CUDA_Mapped FLASH_ATTN_EXT: %d cases run, %d failed\n", n_run, n_fail);
+    }
+
+    return n_fail == 0;
+}
+
 static std::vector<std::unique_ptr<test_case>> make_test_cases(test_mode mode, const char * params_filter, const char * test_file_path) {
     std::vector<std::unique_ptr<test_case>> test_cases;
 
@@ -18049,9 +18328,10 @@ static bool test_backend(ggml_backend_t backend, ggml_backend_dev_t dev, test_mo
             ran_any = false;
         }
 
-        const bool slice_ok = run_fa_vec_slice(backend, backend_cpu.get(), op_names_filter, params_filter, test_file_path);
+        const bool slice_ok  = run_fa_vec_slice(backend, backend_cpu.get(), op_names_filter, params_filter, test_file_path);
+        const bool mapped_ok = run_cuda_mapped_fa(backend, backend_cpu.get(), op_names_filter, params_filter, test_file_path);
 
-        return n_ok == tests_run && slice_ok && ran_any;
+        return n_ok == tests_run && slice_ok && mapped_ok && ran_any;
     }
 
     if (mode == MODE_GRAD) {
