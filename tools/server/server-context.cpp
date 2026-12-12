@@ -146,6 +146,7 @@ enum slot_state {
     SLOT_STATE_PROCESSING_PROMPT,
     SLOT_STATE_DONE_PROMPT,
     SLOT_STATE_GENERATING,
+    SLOT_STATE_PREEMPTED,  // KV cells freed because the cache was full
 };
 
 struct server_slot; // forward declaration
@@ -230,6 +231,14 @@ struct server_batch {
             }
         }
         tokens.resize(n);
+    }
+
+    // remove the entries of a slot from index `from` on, only for slots that feed tokens, not embeddings
+    void remove_slot(int32_t id_slot, int32_t from) {
+        tokens.erase(std::remove_if(tokens.begin() + from, tokens.end(), [&](const auto & t) {
+            GGML_ASSERT(t.id_slot != id_slot || t.i_embd < 0);
+            return t.id_slot == id_slot;
+        }), tokens.end());
     }
 
     void set_output(int32_t idx, bool output) {
@@ -352,6 +361,11 @@ struct server_slot {
 
     server_prompt prompt;
 
+    // KV preemption: tokens to recompute, the state to go back to and the number of releases seen when it was paused
+    llama_tokens preempt_tokens;
+    slot_state   preempt_state = SLOT_STATE_IDLE;
+    uint64_t     preempt_epoch = 0;
+
     bool prompt_save(server_prompt_cache & prompt_cache) const {
         if (prompt.tokens.size() == 0) {
             return false;
@@ -459,6 +473,8 @@ struct server_slot {
         generated_tokens.clear();
         generated_token_probs.clear();
         json_schema = json();
+
+        preempt_tokens.clear();
 
         task_prev = std::move(task);
         task.reset();
@@ -1150,6 +1166,9 @@ private:
 
     int n_empty_consecutive = 0;
 
+    // KV preemption: number of released slots, a paused request retries only after this changes
+    uint64_t n_slot_release = 0;
+
     std::unique_ptr<server_prompt_cache> prompt_cache;
 
     server_metrics metrics;
@@ -1588,6 +1607,7 @@ private:
             SLT_TRC(slot, "new slot, n_ctx = %d\n", slot.n_ctx);
 
             slot.callback_on_release = [this](int id_slot) {
+                n_slot_release++;
                 queue_tasks.pop_deferred_task(id_slot);
             };
 
@@ -1842,7 +1862,17 @@ private:
     std::vector<server_slot_info> get_slot_infos() const {
         std::vector<server_slot_info> res;
         for (const server_slot & slot : slots) {
-            res.push_back({ slot.id, slot.task.get(), slot.is_processing(), slot.t_last_used, &slot.prompt });
+            server_slot_info info = { slot.id, slot.task.get(), slot.is_processing(), slot.t_last_used, &slot.prompt };
+
+            info.is_running = slot.state == SLOT_STATE_PROCESSING_PROMPT || slot.state == SLOT_STATE_DONE_PROMPT || slot.state == SLOT_STATE_GENERATING;
+            info.is_paused = slot.state == SLOT_STATE_PREEMPTED;
+            info.is_alora = lora_all_alora(slot.lora);
+            info.is_text_only = !slot.is_processing() || slot.prompt.tokens.get_text_tokens().size() == slot.prompt.tokens.size();
+            info.audio_wait = slot.audio_wait;
+            info.preempt_epoch = slot.preempt_epoch;
+            info.n_preempt_tokens = (int32_t) slot.preempt_tokens.size();
+
+            res.push_back(info);
         }
         return res;
     }
@@ -3777,6 +3807,19 @@ private:
     }
 
     void pre_decode() {
+        // the recomputed tokens of a paused request are decoded by now, it goes on where it was
+        iterate(slots, [&](server_slot & slot) {
+            if (slot.state == SLOT_STATE_PREEMPTED && slot.prompt.n_tokens() == (int32_t) slot.preempt_tokens.size()) {
+                SLT_INF(slot, "recomputed %d tokens, resuming the request\n", slot.prompt.n_tokens());
+                slot.state = slot.preempt_state;
+                slot.preempt_tokens.clear();
+
+                if (slot.state == SLOT_STATE_GENERATING && slot.can_speculate()) {
+                    common_speculative_begin(spec.get(), slot.id, slot.prompt.tokens.get_text_tokens());
+                }
+            }
+        });
+
         // apply context-shift if needed
         // TODO: simplify and improve
         iterate(slots, [&](server_slot & slot) {
@@ -4020,6 +4063,24 @@ private:
 
                 // no prompt, the rows come from the audio stream
                 if (slot.task->type == SERVER_TASK_TYPE_TRANSCRIBE_RT) {
+                    return;
+                }
+
+                // paused because the KV cache was full: recompute the tokens it had, then go on where it was
+                if (slot.state == SLOT_STATE_PREEMPTED) {
+                    if (!slot_sched.can_resume(get_slot_infos(), slot.id, n_slot_release, (int32_t) llama_n_ctx(ctx_tgt))) {
+                        return;
+                    }
+
+                    while (slot.prompt.n_tokens() < (int32_t) slot.preempt_tokens.size() && batch.size() < n_batch) {
+                        const llama_token cur_tok = slot.preempt_tokens[slot.prompt.n_tokens()];
+                        add_ok &= batch.add(slot.id, cur_tok, slot.prompt.tokens.pos_next(), slot.need_embd(), true);
+                        slot.prompt.tokens.push_back(cur_tok);
+                    }
+
+                    if (!slot_batched) {
+                        slot_batched = &slot;
+                    }
                     return;
                 }
 
@@ -4651,6 +4712,72 @@ private:
         return true;
     }
 
+    // the KV cache is full: pause the request that the scheduler picks so that the others can go on
+    // the batch entries from `off` on are not decoded yet, the ones of the paused request are dropped
+    // returns false when no request can be paused to make room
+    bool preempt_slot(int32_t off) {
+        GGML_ASSERT(off >= 0 && off < batch.size());
+
+        // tokens of each slot in the batch that are not decoded yet
+        std::vector<int32_t> n_undecoded;
+        for (const auto & slot : slots) {
+            n_undecoded.push_back((int32_t) std::count_if(batch.tokens.begin() + off, batch.tokens.end(), [&](const auto & t) { return t.id_slot == slot.id; }));
+        }
+
+        const int id_victim = slot_sched.select_preempt_victim(get_slot_infos(), batch.tokens[off].id_slot, n_undecoded);
+        if (id_victim < 0) {
+            return false;
+        }
+
+        server_slot * victim = get_slot_by_id(id_victim);
+
+        // the entries of the victim that are not decoded yet and sit before batch index i
+        const auto n_removed_before = [&](int32_t i) {
+            return (int32_t) std::count_if(batch.tokens.begin() + off, batch.tokens.begin() + std::max(i, off),
+                    [&](const auto & t) { return t.id_slot == victim->id; });
+        };
+
+        // fix the batch index of the other slots, then drop the entries of the victim
+        victim->i_batch = -1;
+
+        for (auto & slot : slots) {
+            if (slot.i_batch >= 0) {
+                slot.i_batch -= n_removed_before(slot.i_batch);
+            }
+            for (auto & i : slot.spec_i_batch) {
+                i -= n_removed_before(i);
+            }
+        }
+
+        const int32_t n_removed = n_removed_before(batch.size());
+        batch.remove_slot(victim->id, off);
+
+        victim->prompt.tokens.keep_first(victim->prompt.n_tokens() - n_removed);
+
+        // the drafts were in the entries removed above, they are made again after resuming
+        if (victim->can_speculate()) {
+            victim->spec_draft.clear();
+            victim->spec_draft_q.clear();
+            victim->spec_i_batch.clear();
+            victim->spec_ckpt.clear();
+            victim->spec_is_replay = false;
+        }
+
+        if (victim->state != SLOT_STATE_PREEMPTED) {
+            victim->preempt_tokens = victim->prompt.tokens.get_text_tokens();
+            victim->preempt_state  = victim->state == SLOT_STATE_GENERATING ? SLOT_STATE_GENERATING : SLOT_STATE_PROCESSING_PROMPT;
+        }
+
+        metrics.n_kv_preempted++;
+        metrics.n_kv_preempted_tokens += victim->prompt.n_tokens();
+
+        victim->prompt_clear();
+        victim->state         = SLOT_STATE_PREEMPTED;
+        victim->preempt_epoch = n_slot_release;
+
+        return true;
+    }
+
     // returns true = success ; false = retry with smaller batch size
     // throw std::runtime_error on fatal error
     bool decode(int32_t & n_batch, int32_t off) {
@@ -4695,6 +4822,18 @@ private:
         });
 
         if (ret != 0) {
+            // a failing batch is retried in halves, so with a single token the one at `off` is the one that cannot
+            // get a cell and no smaller batch can fit: make room by pausing a request.
+            // A smaller batch splits the drafts of a slot, which is not supported, so with speculative decoding
+            // a request is paused at the first failure
+            // TODO: should a request be paused before n_batch is halved down to 1?
+            if (ret == 1 && params_base.kv_unified_preempt && params_base.kv_unified && (n_batch == 1 || spec)) {
+                // idle slots keep their cells until the next task, free them before pausing a running request
+                if (try_clear_idle_slots() || preempt_slot(off)) {
+                    return false; // retry, cells were freed
+                }
+            }
+
             {
                 std::string err;
 

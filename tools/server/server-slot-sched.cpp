@@ -455,3 +455,133 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
 
     return { ret->id, update_cache };
 }
+
+// can the request of this slot be paused and recomputed later?
+static bool can_preempt(const server_slot_info & slot) {
+    // an idle slot holds no request, and only plain completions are replayed: the other task types are stateless (embedding, rerank) or run their own decode loop (TTS, realtime)
+    if (!slot.is_processing || !slot.task || slot.task->type != SERVER_TASK_TYPE_COMPLETION) {
+        return false;
+    }
+
+    // parallel completions (several outputs from one prompt): the children wait for the shared prefix of the parent and share its cells, pausing either side could break that hand-over
+    // requests that only reuse a cached prefix are fine
+    if (slot.task->is_parent() || slot.task->is_child() || slot.task->n_tokens_shared > 0) {
+        return false;
+    }
+
+    // the tokens before the invocation of an aLoRA are processed without the adapter, the recompute does not
+    if (slot.is_alora) {
+        return false;
+    }
+
+    if (slot.is_paused) {
+        // only when the recompute is under way, otherwise it holds no cells
+        if (slot.prompt->n_tokens() == 0) {
+            return false;
+        }
+    } else if (!slot.is_running) {
+        return false;
+    }
+
+    return slot.is_text_only;
+}
+
+// is the request of this slot running and able to release cells when it ends?
+static bool can_release_cells(const server_slot_info & slot) {
+    if (!slot.is_processing || slot.audio_wait) {
+        return false;
+    }
+
+    // they drive their own decode loop and may stay open, nothing is gained by waiting for them
+    if (slot.task->type == SERVER_TASK_TYPE_TTS || slot.task->type == SERVER_TASK_TYPE_REALTIME) {
+        return false;
+    }
+
+    // paused requests that are not recomputing yet do not run
+    return !slot.is_paused || slot.prompt->n_tokens() > 0;
+}
+
+int server_slot_sched::select_preempt_victim(const std::vector<server_slot_info> & slots, int id_failed, const std::vector<int32_t> & n_undecoded) const {
+    GGML_ASSERT(slots.size() == n_undecoded.size());
+
+    const server_slot_info * victim = nullptr;
+    int32_t n_cached_victim = 0;
+    int n_candidates = 0;
+
+    for (size_t i = 0; i < slots.size(); i++) {
+        const auto & slot = slots[i];
+
+        if (!can_preempt(slot)) {
+            continue;
+        }
+
+        // tokens of this slot with cells in the cache
+        const int32_t n_cached = slot.prompt->n_tokens() - n_undecoded[i];
+        GGML_ASSERT(n_cached >= 0);
+
+        // a request with nothing in the cache frees nothing
+        if (n_cached == 0) {
+            continue;
+        }
+
+        n_candidates++;
+
+        // pause the newest request
+        if (!victim || slot.task->id > victim->task->id) {
+            victim = &slot;
+            n_cached_victim = n_cached;
+        }
+    }
+
+    if (!victim) {
+        return -1;
+    }
+
+    // the request that cannot get a cell is the only one that can be paused, it waits for the others that cannot be paused, unless they do not exist: then it does not fit on its own
+    if (n_candidates == 1 && victim->id == id_failed) {
+        const bool has_others = std::any_of(slots.begin(), slots.end(), [&](const server_slot_info & slot) {
+            return slot.id != victim->id && can_release_cells(slot);
+        });
+
+        if (!has_others) {
+            return -1;
+        }
+    }
+
+    SLT_WRN(*victim, "KV cache is full, pausing the request to recompute it later, n_tokens = %d, n_slots_busy = %d\n", n_cached_victim, n_candidates);
+
+    return victim->id;
+}
+
+bool server_slot_sched::can_resume(const std::vector<server_slot_info> & slots, int id_slot, uint64_t n_release, int32_t n_ctx) const {
+    const server_slot_info * slot = nullptr;
+    for (const auto & other : slots) {
+        if (other.id == id_slot) {
+            slot = &other;
+            break;
+        }
+    }
+
+    GGML_ASSERT(slot);
+
+    if (slot->prompt->n_tokens() > 0) {
+        return true; // recompute under way
+    }
+
+    // tokens held by the running requests, each one also needs a cell for its next token
+    int64_t n_others = 0;
+
+    for (const auto & other : slots) {
+        if (other.id != slot->id && can_release_cells(other)) {
+            n_others += other.prompt->n_tokens() + 1;
+        }
+    }
+
+    if (n_others == 0) {
+        return true;
+    }
+
+    // the recompute would fill the cache and pause a request again, which wastes the work
+    return slot->preempt_epoch != n_release &&
+           n_others + (int64_t) slot->n_preempt_tokens + 1 <= (int64_t) n_ctx;
+}
