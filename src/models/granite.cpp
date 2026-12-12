@@ -114,6 +114,25 @@ void llama_model_granite::load_arch_tensors(llama_model_loader &) {
             }
         }
     }
+
+    // Granite Docling MTP tensors are preserved in GGUF for a future MTP
+    // runtime, but the current Granite graph does not consume these layers.
+    for (int i = n_layer; i < n_layer_all; ++i) {
+        const int flags = TENSOR_SKIP;
+        create_tensor(tn(LLM_TENSOR_ATTN_Q, "weight", i), {n_embd, n_embd}, flags);
+        create_tensor(tn(LLM_TENSOR_ATTN_K, "weight", i), {n_embd, n_embd_gqa}, flags);
+        create_tensor(tn(LLM_TENSOR_ATTN_V, "weight", i), {n_embd, n_embd_gqa}, flags);
+        create_tensor(tn(LLM_TENSOR_ATTN_OUT, "weight", i), {n_embd_head_k * n_head, n_embd}, flags);
+        create_tensor(tn(LLM_TENSOR_FFN_GATE, "weight", i), {n_embd, n_ff}, flags);
+        create_tensor(tn(LLM_TENSOR_FFN_UP, "weight", i), {n_embd, n_ff}, flags);
+        create_tensor(tn(LLM_TENSOR_FFN_DOWN, "weight", i), {n_ff, n_embd}, flags);
+        create_tensor(tn(LLM_TENSOR_NEXTN_EH_PROJ, "weight", i), {2 * n_embd, n_embd}, flags);
+        create_tensor(tn(LLM_TENSOR_NEXTN_ENORM, "weight", i), {n_embd}, flags);
+        create_tensor(tn(LLM_TENSOR_NEXTN_HNORM, "weight", i), {n_embd}, flags);
+        create_tensor(tn(LLM_TENSOR_NEXTN_INPUT_LAYERNORM, "weight", i), {n_embd}, flags);
+        create_tensor(tn(LLM_TENSOR_NEXTN_POST_ATTN_NORM, "weight", i), {n_embd}, flags);
+        create_tensor(tn(LLM_TENSOR_NEXTN_POST_NORM, "weight", i), {n_embd}, flags);
+    }
 }
 
 std::unique_ptr<llm_graph_context> llama_model_granite::build_arch_graph(const llm_graph_params & params) const {
