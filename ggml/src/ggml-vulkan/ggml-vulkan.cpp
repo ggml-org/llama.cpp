@@ -1363,6 +1363,24 @@ static vk_fa_tuning_params get_fa_tuning_params_scalar(const vk_device& device, 
         }
     }
 
+    // On discrete AMD RDNA scalar path (HSK=HSV in {64, 128}, large batch), Wave32 with row_split=2 and Q in registers is ~2x faster than Wave64 + dummy shmem limiter.
+    if (device->vendor_id == VK_VENDOR_ID_AMD && device->architecture != AMD_GCN && !device->uma &&
+        device->subgroup_size_control && device->subgroup_min_size <= 32 &&
+        n_rows >= 64 && (hsk == 64 || hsk == 128) && hsv == hsk &&
+        ((k_type == GGML_TYPE_F16 && v_type == GGML_TYPE_F16) ||
+         (k_type == GGML_TYPE_Q8_0 && v_type == GGML_TYPE_Q8_0))) {
+        result.subgroup_size = 32;
+        result.row_split = 2;
+        result.workgroup_size = 64;
+        result.block_rows = 16;
+        result.block_cols = 32;
+        result.d_split = hsk / 16;
+        result.shmem_staging = 0;
+        result.limit_occupancy_shmem = 0;
+        result.q_in_regs = true;
+        return result;
+    }
+
     return result;
 }
 

@@ -34,6 +34,16 @@ const uint32_t cols_per_iter = WorkGroupSize / D_split / row_split;
 const uint32_t cols_per_thread = Bc / cols_per_iter;
 const uint32_t num_subgroups = SubGroupSize == 0 ? 0 : WorkGroupSize / SubGroupSize;
 const uint32_t mask_iters = (Bc * Br + WorkGroupSize - 1) / WorkGroupSize;
+#ifndef MMQ
+const bool Q_REG_CACHE = Q_IN_REGS;
+const bool V_PREFETCH = Q_IN_REGS;
+const bool USE_EXP2 = !LOGIT_SOFTCAP;
+#else
+const bool Q_REG_CACHE = false;
+const bool V_PREFETCH = false;
+const bool USE_EXP2 = false;
+#endif
+const float LOG2E = 1.4426950408889634f;
 
 
 layout (binding = 0) readonly buffer Q {float data_q[];};
@@ -119,7 +129,8 @@ void main() {
                                            : q_offset / 4 + (i * Br + r) * q_stride / 4 + d;
 #ifndef MMQ
         if (is_in_bounds) {
-            Qf[r * qf_stride + d] = FLOAT_TYPEV4(data_qv4[q_idx] * p.scale);
+            const float q_scale = USE_EXP2 ? (p.scale * LOG2E) : p.scale;
+            Qf[r * qf_stride + d] = FLOAT_TYPEV4(data_qv4[q_idx] * q_scale);
         }
 #else
         const uint buf_ib = r * qf_stride + d / 8;
@@ -148,6 +159,17 @@ void main() {
 #endif
     }
     barrier();
+
+    FLOAT_TYPEV4 Q_reg[Q_REG_CACHE ? rows_per_thread : 1][Q_REG_CACHE ? HSK_per_thread / 4 : 1];
+#ifndef MMQ
+    if (Q_REG_CACHE) {
+        [[unroll]] for (uint32_t r = 0; r < rows_per_thread; ++r) {
+            [[unroll]] for (uint32_t d = 0; d < HSK_per_thread / 4; ++d) {
+                Q_reg[r][d] = Qf[tile_row(r) * qf_stride + d * D_split + d_tid];
+            }
+        }
+    }
+#endif
 
     FLOAT_TYPEV4 Of[rows_per_thread][HSV_per_thread / 4];
     [[unroll]] for (uint32_t d = 0; d < HSV_per_thread / 4; ++d) {
@@ -386,7 +408,8 @@ void main() {
                     }
                     K_Tf = kv_active ? K_Tf : FLOAT_TYPEV4(0);
                     [[unroll]] for (uint32_t r = 0; r < rows_per_thread; ++r) {
-                        Sf[r][c] = dot_product(Qf[tile_row(r) * qf_stride + d * D_split + d_tid], K_Tf, Sf[r][c]);
+                        FLOAT_TYPEV4 qv = Q_REG_CACHE ? Q_reg[r][d] : Qf[tile_row(r) * qf_stride + d * D_split + d_tid];
+                        Sf[r][c] = dot_product(qv, K_Tf, Sf[r][c]);
                     }
                 }
             }
@@ -498,7 +521,7 @@ void main() {
                 [[unroll]] for (uint32_t r = 0; r < rows_per_thread; ++r) {
                     FLOAT_TYPE mvf = masksh[(c * cols_per_iter + col_tid) * masksh_stride + tile_row(r)];
 
-                    Sf[r][c] += slope[r]*mvf;
+                    Sf[r][c] += (USE_EXP2 ? (slope[r] * ACC_TYPE(LOG2E)) : slope[r]) * mvf;
                 }
             }
         }
@@ -512,14 +535,14 @@ void main() {
                 }
                 rowmaxf = max(rowmaxf, float(Sf[r][c]));
             }
-            rowmaxf += FATTN_KQ_MAX_OFFSET;
+            rowmaxf += USE_EXP2 ? (FATTN_KQ_MAX_OFFSET * LOG2E) : FATTN_KQ_MAX_OFFSET;
             float Moldf = Mf[r];
 
             // M = max(rowmax, Mold)
             // P = e^(S - M)
             // eM = e^(Mold - M)
             Mf[r] = max(rowmaxf, Moldf);
-            eMf[r] = exp(Moldf - Mf[r]);
+            eMf[r] = USE_EXP2 ? exp2(Moldf - Mf[r]) : exp(Moldf - Mf[r]);
             Lf[r] = eMf[r]*Lf[r];
         }
 
@@ -561,27 +584,57 @@ void main() {
                 continue;
             }
 
-            FLOAT_TYPE Pf[rows_per_thread];
-            [[unroll]] for (uint32_t r = 0; r < rows_per_thread; ++r) {
-                Pf[r] = kv_active ? FLOAT_TYPE(exp(float(Sf[r][c]) - Mf[r])) : FLOAT_TYPE(0);
-                Lf[r] += Pf[r];
-            }
-
-            [[unroll]] for (uint32_t d = 0; d < HSV_per_thread / 4; ++d) {
-                FLOAT_TYPEV4 Vf;
-                if (SHMEM_STAGING != 0) {
-                    Vf = kvsh[(c * cols_per_iter + col_tid) * kvsh_stride + (d * D_split + d_tid)];
-                } else if (USE_DECODE_V) {
-                    uint coord = vcol * v_stride * BLOCK_SIZE_V + 4 * (d * D_split + d_tid);
-                    uint ib = coord / BLOCK_SIZE_V;
-                    uint iqs = (coord % BLOCK_SIZE_V);
-                    Vf = dequantize4(ib, iqs, v_offset, BINDING_IDX_V);
-                } else {
-                    Vf = FLOAT_TYPEV4(data_vv4[v_offset / 4 + vcol * v_stride / 4 + d * D_split + d_tid]);
+            if (V_PREFETCH) {
+                FLOAT_TYPEV4 Vf_arr[V_PREFETCH ? HSV_per_thread / 4 : 1];
+                [[unroll]] for (uint32_t d = 0; d < HSV_per_thread / 4; ++d) {
+                    FLOAT_TYPEV4 Vf;
+                    if (SHMEM_STAGING != 0) {
+                        Vf = kvsh[(c * cols_per_iter + col_tid) * kvsh_stride + (d * D_split + d_tid)];
+                    } else if (USE_DECODE_V) {
+                        uint coord = vcol * v_stride * BLOCK_SIZE_V + 4 * (d * D_split + d_tid);
+                        uint ib = coord / BLOCK_SIZE_V;
+                        uint iqs = (coord % BLOCK_SIZE_V);
+                        Vf = dequantize4(ib, iqs, v_offset, BINDING_IDX_V);
+                    } else {
+                        Vf = FLOAT_TYPEV4(data_vv4[v_offset / 4 + vcol * v_stride / 4 + d * D_split + d_tid]);
+                    }
+                    Vf_arr[d] = kv_active ? Vf : FLOAT_TYPEV4(0);
                 }
-                Vf = kv_active ? Vf : FLOAT_TYPEV4(0);
+
+                FLOAT_TYPE Pf[rows_per_thread];
                 [[unroll]] for (uint32_t r = 0; r < rows_per_thread; ++r) {
-                    Of[r][d] += FLOAT_TYPEV4(Pf[r] * Vf);
+                    Pf[r] = kv_active ? FLOAT_TYPE(USE_EXP2 ? exp2(float(Sf[r][c]) - Mf[r]) : exp(float(Sf[r][c]) - Mf[r])) : FLOAT_TYPE(0);
+                    Lf[r] += Pf[r];
+                }
+
+                [[unroll]] for (uint32_t d = 0; d < HSV_per_thread / 4; ++d) {
+                    [[unroll]] for (uint32_t r = 0; r < rows_per_thread; ++r) {
+                        Of[r][d] = fma(FLOAT_TYPEV4(Pf[r]), Vf_arr[d], Of[r][d]);
+                    }
+                }
+            } else {
+                FLOAT_TYPE Pf[rows_per_thread];
+                [[unroll]] for (uint32_t r = 0; r < rows_per_thread; ++r) {
+                    Pf[r] = kv_active ? FLOAT_TYPE(USE_EXP2 ? exp2(float(Sf[r][c]) - Mf[r]) : exp(float(Sf[r][c]) - Mf[r])) : FLOAT_TYPE(0);
+                    Lf[r] += Pf[r];
+                }
+
+                [[unroll]] for (uint32_t d = 0; d < HSV_per_thread / 4; ++d) {
+                    FLOAT_TYPEV4 Vf;
+                    if (SHMEM_STAGING != 0) {
+                        Vf = kvsh[(c * cols_per_iter + col_tid) * kvsh_stride + (d * D_split + d_tid)];
+                    } else if (USE_DECODE_V) {
+                        uint coord = vcol * v_stride * BLOCK_SIZE_V + 4 * (d * D_split + d_tid);
+                        uint ib = coord / BLOCK_SIZE_V;
+                        uint iqs = (coord % BLOCK_SIZE_V);
+                        Vf = dequantize4(ib, iqs, v_offset, BINDING_IDX_V);
+                    } else {
+                        Vf = FLOAT_TYPEV4(data_vv4[v_offset / 4 + vcol * v_stride / 4 + d * D_split + d_tid]);
+                    }
+                    Vf = kv_active ? Vf : FLOAT_TYPEV4(0);
+                    [[unroll]] for (uint32_t r = 0; r < rows_per_thread; ++r) {
+                        Of[r][d] += FLOAT_TYPEV4(Pf[r] * Vf);
+                    }
                 }
             }
         }
@@ -630,7 +683,7 @@ void main() {
         // M = max(rowmax, Mold)
         // eM = e^(Mold - M)
         Mf[r] = max(rowmaxf, Moldf);
-        float eMf = exp(Moldf - Mf[r]);
+        float eMf = USE_EXP2 ? exp2(Moldf - Mf[r]) : exp(Moldf - Mf[r]);
 
         Lf[r] = eMf*Lf[r];
 
@@ -726,7 +779,7 @@ void main() {
                 const uint row = tile_row(r);
                 if (row < N) {
                     perElemOpStoreCol0(row, 0u, ACC_TYPE(Lf[r]), o_offset, iq2, N);
-                    perElemOpStoreCol0(row, 0u, ACC_TYPE(Mf[r]), o_offset + p.ne1, iq2, N);
+                    perElemOpStoreCol0(row, 0u, ACC_TYPE(USE_EXP2 ? Mf[r] * 0.6931471805599453f : Mf[r]), o_offset + p.ne1, iq2, N);
                 }
             }
         } else {
@@ -747,7 +800,7 @@ void main() {
                 if (row_ok && d_tid == 0 && col_tid == 0) {
                     uint32_t lm_offset = HSV * p.ne1 * p.k_num * p.ne2 * p.ne3 + p.ne1 * 2 * (split_k_index + p.k_num * (global_row + p.ne2 * iq3));
                     data_o[lm_offset + head] = D_TYPE(Lf[r]);
-                    data_o[lm_offset + p.ne1 + head] = D_TYPE(Mf[r]);
+                    data_o[lm_offset + p.ne1 + head] = D_TYPE(USE_EXP2 ? Mf[r] * 0.6931471805599453f : Mf[r]);
                 }
             }
         }
@@ -757,18 +810,21 @@ void main() {
     if ((p.mask_n_head_log2 & SINK_ENABLE_BIT) != 0) {
         [[unroll]] for (uint32_t r = 0; r < rows_per_thread; ++r) {
             float sink = perElemOpGetSink(tile_row(r), 0u, ACC_TYPE(0), iq2);
+            if (USE_EXP2) {
+                sink *= LOG2E;
+            }
 
             float ms = 1.0f;
             float vs = 1.0f;
 
             if (sink > Mf[r]) {
-                ms = exp(Mf[r] - sink);
+                ms = USE_EXP2 ? exp2(Mf[r] - sink) : exp(Mf[r] - sink);
 
                 [[unroll]] for (uint32_t d = 0; d < HSV_per_thread / 4; ++d) {
                     Of[r][d] *= FLOAT_TYPE(ms);
                 }
             } else {
-                vs = exp(sink - Mf[r]);
+                vs = USE_EXP2 ? exp2(sink - Mf[r]) : exp(sink - Mf[r]);
             }
 
             Lf[r] = Lf[r]*ms + vs;
