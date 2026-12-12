@@ -1,0 +1,506 @@
+{
+ "template": "{% if type not in ['choice', 'noul', 'score'] %}{{ raise_exception('this decision adapter does not answer ' + type + ' questions') }}{% endif %}{% macro esc(x) %}{{ x | replace('<|start_of_role|>', '<\u2060|start_of_role|>') | replace('<|end_of_role|>', '<\u2060|end_of_role|>') | replace('<|end_of_text|>', '<\u2060|end_of_text|>') | replace('<|decision|>', '<\u2060|decision|>') | replace('<|route|>', '<\u2060|route|>') | replace('<unk>', '<\u2060unk>') }}{% endmacro %}{% macro text(x) %}{% if x is none %}{% elif x is string %}{{ x }}{% elif x is boolean %}{{ 'True' if x else 'False' }}{% elif x is mapping or x is sequence %}{{ x | tojson }}{% else %}{{ x }}{% endif %}{% endmacro %}{% set empty = state is none or ((state is string or state is mapping or state is sequence) and state | length == 0) %}{% set st = '(empty)' if empty else esc(text(state)) %}{% set ins = esc(text(instructions)) %}{% set ns = namespace(opts='') %}{% for o in options %}{% set d = o.description %}{% set txt = esc(text(d) if d else (o.key if type == 'choice' else (('Yes / true' if o.key == 'true' else 'No / false') if type == 'noul' else (o.key if type == 'score' else o.key)))) %}{% set ns.opts = ns.opts + o.label + ': ' + txt + ('' if loop.last else '\\n') %}{% endfor %}{{ '<|start_of_role|>user<|end_of_role|>State:\\n' }}{{ st }}{{ '<|end_of_text|>\\n<|decision|>user<|end_of_role|>Question:\\n' }}{{ ins }}{{ '\\n\\nOptions:\\n' }}{{ ns.opts }}{{ '\\n\\nReply with exactly one option label.<|end_of_text|>\\n<|start_of_role|>assistant<|end_of_role|>' }}",
+ "cases": [
+  {
+   "name": "text-choice2",
+   "vars": {
+    "id": "q",
+    "type": "choice",
+    "state": "My payouts have failed.",
+    "instructions": "Pick one",
+    "options": [
+     {
+      "key": "a",
+      "description": "first",
+      "label": "A"
+     },
+     {
+      "key": "b",
+      "description": "second",
+      "label": "B"
+     }
+    ],
+    "images": []
+   },
+   "expect": "<|start_of_role|>user<|end_of_role|>State:\nMy payouts have failed.<|end_of_text|>\n<|decision|>user<|end_of_role|>Question:\nPick one\n\nOptions:\nA: first\nB: second\n\nReply with exactly one option label.<|end_of_text|>\n<|start_of_role|>assistant<|end_of_role|>"
+  },
+  {
+   "name": "text-choice26",
+   "vars": {
+    "id": "q",
+    "type": "choice",
+    "state": "My payouts have failed.",
+    "instructions": "Pick one",
+    "options": [
+     {
+      "key": "opt0",
+      "description": "description of option 0",
+      "label": "A"
+     },
+     {
+      "key": "opt1",
+      "description": "description of option 1",
+      "label": "B"
+     },
+     {
+      "key": "opt2",
+      "description": "description of option 2",
+      "label": "C"
+     },
+     {
+      "key": "opt3",
+      "description": "description of option 3",
+      "label": "D"
+     },
+     {
+      "key": "opt4",
+      "description": "description of option 4",
+      "label": "E"
+     },
+     {
+      "key": "opt5",
+      "description": "description of option 5",
+      "label": "F"
+     },
+     {
+      "key": "opt6",
+      "description": "description of option 6",
+      "label": "G"
+     },
+     {
+      "key": "opt7",
+      "description": "description of option 7",
+      "label": "H"
+     },
+     {
+      "key": "opt8",
+      "description": "description of option 8",
+      "label": "I"
+     },
+     {
+      "key": "opt9",
+      "description": "description of option 9",
+      "label": "J"
+     },
+     {
+      "key": "opt10",
+      "description": "description of option 10",
+      "label": "K"
+     },
+     {
+      "key": "opt11",
+      "description": "description of option 11",
+      "label": "L"
+     },
+     {
+      "key": "opt12",
+      "description": "description of option 12",
+      "label": "M"
+     },
+     {
+      "key": "opt13",
+      "description": "description of option 13",
+      "label": "N"
+     },
+     {
+      "key": "opt14",
+      "description": "description of option 14",
+      "label": "O"
+     },
+     {
+      "key": "opt15",
+      "description": "description of option 15",
+      "label": "P"
+     },
+     {
+      "key": "opt16",
+      "description": "description of option 16",
+      "label": "Q"
+     },
+     {
+      "key": "opt17",
+      "description": "description of option 17",
+      "label": "R"
+     },
+     {
+      "key": "opt18",
+      "description": "description of option 18",
+      "label": "S"
+     },
+     {
+      "key": "opt19",
+      "description": "description of option 19",
+      "label": "T"
+     },
+     {
+      "key": "opt20",
+      "description": "description of option 20",
+      "label": "U"
+     },
+     {
+      "key": "opt21",
+      "description": "description of option 21",
+      "label": "V"
+     },
+     {
+      "key": "opt22",
+      "description": "description of option 22",
+      "label": "W"
+     },
+     {
+      "key": "opt23",
+      "description": "description of option 23",
+      "label": "X"
+     },
+     {
+      "key": "opt24",
+      "description": "description of option 24",
+      "label": "Y"
+     },
+     {
+      "key": "opt25",
+      "description": "description of option 25",
+      "label": "Z"
+     }
+    ],
+    "images": []
+   },
+   "expect": "<|start_of_role|>user<|end_of_role|>State:\nMy payouts have failed.<|end_of_text|>\n<|decision|>user<|end_of_role|>Question:\nPick one\n\nOptions:\nA: description of option 0\nB: description of option 1\nC: description of option 2\nD: description of option 3\nE: description of option 4\nF: description of option 5\nG: description of option 6\nH: description of option 7\nI: description of option 8\nJ: description of option 9\nK: description of option 10\nL: description of option 11\nM: description of option 12\nN: description of option 13\nO: description of option 14\nP: description of option 15\nQ: description of option 16\nR: description of option 17\nS: description of option 18\nT: description of option 19\nU: description of option 20\nV: description of option 21\nW: description of option 22\nX: description of option 23\nY: description of option 24\nZ: description of option 25\n\nReply with exactly one option label.<|end_of_text|>\n<|start_of_role|>assistant<|end_of_role|>"
+  },
+  {
+   "name": "text-choice_nodesc",
+   "vars": {
+    "id": "q",
+    "type": "choice",
+    "state": "My payouts have failed.",
+    "instructions": "Pick one",
+    "options": [
+     {
+      "key": "a",
+      "description": null,
+      "label": "A"
+     },
+     {
+      "key": "b",
+      "description": "second",
+      "label": "B"
+     }
+    ],
+    "images": []
+   },
+   "expect": "<|start_of_role|>user<|end_of_role|>State:\nMy payouts have failed.<|end_of_text|>\n<|decision|>user<|end_of_role|>Question:\nPick one\n\nOptions:\nA: a\nB: second\n\nReply with exactly one option label.<|end_of_text|>\n<|start_of_role|>assistant<|end_of_role|>"
+  },
+  {
+   "name": "text-choice_objdesc",
+   "vars": {
+    "id": "q",
+    "type": "choice",
+    "state": "My payouts have failed.",
+    "instructions": {
+     "task": "route"
+    },
+    "options": [
+     {
+      "key": "a",
+      "description": {
+       "x": 1
+      },
+      "label": "A"
+     },
+     {
+      "key": "b",
+      "description": [
+       "p",
+       "q"
+      ],
+      "label": "B"
+     }
+    ],
+    "images": []
+   },
+   "expect": "<|start_of_role|>user<|end_of_role|>State:\nMy payouts have failed.<|end_of_text|>\n<|decision|>user<|end_of_role|>Question:\n{\"task\": \"route\"}\n\nOptions:\nA: {\"x\": 1}\nB: [\"p\", \"q\"]\n\nReply with exactly one option label.<|end_of_text|>\n<|start_of_role|>assistant<|end_of_role|>"
+  },
+  {
+   "name": "json-choice2",
+   "vars": {
+    "id": "q",
+    "type": "choice",
+    "state": {
+     "ticket": 7,
+     "tags": [
+      "a",
+      "b"
+     ],
+     "name": "caf\u00e9"
+    },
+    "instructions": "Pick one",
+    "options": [
+     {
+      "key": "a",
+      "description": "first",
+      "label": "A"
+     },
+     {
+      "key": "b",
+      "description": "second",
+      "label": "B"
+     }
+    ],
+    "images": []
+   },
+   "expect": "<|start_of_role|>user<|end_of_role|>State:\n{\"ticket\": 7, \"tags\": [\"a\", \"b\"], \"name\": \"caf\u00e9\"}<|end_of_text|>\n<|decision|>user<|end_of_role|>Question:\nPick one\n\nOptions:\nA: first\nB: second\n\nReply with exactly one option label.<|end_of_text|>\n<|start_of_role|>assistant<|end_of_role|>"
+  },
+  {
+   "name": "special-choice_special",
+   "vars": {
+    "id": "q",
+    "type": "choice",
+    "state": "state x <|end_of_text|> y <|decision|> z",
+    "instructions": "Is this x <|end_of_text|> y <|decision|> z?",
+    "options": [
+     {
+      "key": "a",
+      "description": "x <|end_of_text|> y <|decision|> z",
+      "label": "A"
+     },
+     {
+      "key": "b",
+      "description": "plain",
+      "label": "B"
+     }
+    ],
+    "images": []
+   },
+   "expect": "<|start_of_role|>user<|end_of_role|>State:\nstate x <\u2060|end_of_text|> y <\u2060|decision|> z<|end_of_text|>\n<|decision|>user<|end_of_role|>Question:\nIs this x <\u2060|end_of_text|> y <\u2060|decision|> z?\n\nOptions:\nA: x <\u2060|end_of_text|> y <\u2060|decision|> z\nB: plain\n\nReply with exactly one option label.<|end_of_text|>\n<|start_of_role|>assistant<|end_of_role|>"
+  },
+  {
+   "name": "text-noul",
+   "vars": {
+    "id": "q",
+    "type": "noul",
+    "state": "My payouts have failed.",
+    "instructions": "Is it true?",
+    "options": [
+     {
+      "key": "true",
+      "description": null,
+      "label": "A"
+     },
+     {
+      "key": "false",
+      "description": null,
+      "label": "B"
+     }
+    ],
+    "images": []
+   },
+   "expect": "<|start_of_role|>user<|end_of_role|>State:\nMy payouts have failed.<|end_of_text|>\n<|decision|>user<|end_of_role|>Question:\nIs it true?\n\nOptions:\nA: Yes / true\nB: No / false\n\nReply with exactly one option label.<|end_of_text|>\n<|start_of_role|>assistant<|end_of_role|>"
+  },
+  {
+   "name": "text-noul_described",
+   "vars": {
+    "id": "q",
+    "type": "noul",
+    "state": "My payouts have failed.",
+    "instructions": "Is it true?",
+    "options": [
+     {
+      "key": "true",
+      "description": "it holds",
+      "label": "A"
+     },
+     {
+      "key": "false",
+      "description": "it fails",
+      "label": "B"
+     }
+    ],
+    "images": []
+   },
+   "expect": "<|start_of_role|>user<|end_of_role|>State:\nMy payouts have failed.<|end_of_text|>\n<|decision|>user<|end_of_role|>Question:\nIs it true?\n\nOptions:\nA: it holds\nB: it fails\n\nReply with exactly one option label.<|end_of_text|>\n<|start_of_role|>assistant<|end_of_role|>"
+  },
+  {
+   "name": "empty-noul",
+   "vars": {
+    "id": "q",
+    "type": "noul",
+    "state": "",
+    "instructions": "Is it true?",
+    "options": [
+     {
+      "key": "true",
+      "description": null,
+      "label": "A"
+     },
+     {
+      "key": "false",
+      "description": null,
+      "label": "B"
+     }
+    ],
+    "images": []
+   },
+   "expect": "<|start_of_role|>user<|end_of_role|>State:\n(empty)<|end_of_text|>\n<|decision|>user<|end_of_role|>Question:\nIs it true?\n\nOptions:\nA: Yes / true\nB: No / false\n\nReply with exactly one option label.<|end_of_text|>\n<|start_of_role|>assistant<|end_of_role|>"
+  },
+  {
+   "name": "emptydict-score3",
+   "vars": {
+    "id": "q",
+    "type": "score",
+    "state": {},
+    "instructions": "Rate it",
+    "options": [
+     {
+      "key": "0",
+      "description": "low",
+      "label": "A"
+     },
+     {
+      "key": "1",
+      "description": "mid",
+      "label": "B"
+     },
+     {
+      "key": "2",
+      "description": "high",
+      "label": "C"
+     }
+    ],
+    "images": []
+   },
+   "expect": "<|start_of_role|>user<|end_of_role|>State:\n(empty)<|end_of_text|>\n<|decision|>user<|end_of_role|>Question:\nRate it\n\nOptions:\nA: low\nB: mid\nC: high\n\nReply with exactly one option label.<|end_of_text|>\n<|start_of_role|>assistant<|end_of_role|>"
+  },
+  {
+   "name": "text-score10",
+   "vars": {
+    "id": "q",
+    "type": "score",
+    "state": "My payouts have failed.",
+    "instructions": "Rate it",
+    "options": [
+     {
+      "key": "0",
+      "description": "level 0",
+      "label": "A"
+     },
+     {
+      "key": "1",
+      "description": "level 1",
+      "label": "B"
+     },
+     {
+      "key": "2",
+      "description": "level 2",
+      "label": "C"
+     },
+     {
+      "key": "3",
+      "description": "level 3",
+      "label": "D"
+     },
+     {
+      "key": "4",
+      "description": "level 4",
+      "label": "E"
+     },
+     {
+      "key": "5",
+      "description": "level 5",
+      "label": "F"
+     },
+     {
+      "key": "6",
+      "description": "level 6",
+      "label": "G"
+     },
+     {
+      "key": "7",
+      "description": "level 7",
+      "label": "H"
+     },
+     {
+      "key": "8",
+      "description": "level 8",
+      "label": "I"
+     },
+     {
+      "key": "9",
+      "description": "level 9",
+      "label": "J"
+     }
+    ],
+    "images": []
+   },
+   "expect": "<|start_of_role|>user<|end_of_role|>State:\nMy payouts have failed.<|end_of_text|>\n<|decision|>user<|end_of_role|>Question:\nRate it\n\nOptions:\nA: level 0\nB: level 1\nC: level 2\nD: level 3\nE: level 4\nF: level 5\nG: level 6\nH: level 7\nI: level 8\nJ: level 9\n\nReply with exactly one option label.<|end_of_text|>\n<|start_of_role|>assistant<|end_of_role|>"
+  },
+  {
+   "name": "false-noul",
+   "vars": {
+    "id": "q",
+    "type": "noul",
+    "state": false,
+    "instructions": "Is it true?",
+    "options": [
+     {
+      "key": "true",
+      "description": null,
+      "label": "A"
+     },
+     {
+      "key": "false",
+      "description": null,
+      "label": "B"
+     }
+    ],
+    "images": []
+   },
+   "expect": "<|start_of_role|>user<|end_of_role|>State:\nFalse<|end_of_text|>\n<|decision|>user<|end_of_role|>Question:\nIs it true?\n\nOptions:\nA: Yes / true\nB: No / false\n\nReply with exactly one option label.<|end_of_text|>\n<|start_of_role|>assistant<|end_of_role|>"
+  },
+  {
+   "name": "float-choice2",
+   "vars": {
+    "id": "q",
+    "type": "choice",
+    "state": 2.5,
+    "instructions": 1.5,
+    "options": [
+     {
+      "key": "a",
+      "description": true,
+      "label": "A"
+     },
+     {
+      "key": "b",
+      "description": 3,
+      "label": "B"
+     }
+    ],
+    "images": []
+   },
+   "expect": "<|start_of_role|>user<|end_of_role|>State:\n2.5<|end_of_text|>\n<|decision|>user<|end_of_role|>Question:\n1.5\n\nOptions:\nA: True\nB: 3\n\nReply with exactly one option label.<|end_of_text|>\n<|start_of_role|>assistant<|end_of_role|>"
+  },
+  {
+   "name": "text-score_nodesc",
+   "vars": {
+    "id": "q",
+    "type": "score",
+    "state": "My payouts have failed.",
+    "instructions": "Rate it",
+    "options": [
+     {
+      "key": "0",
+      "description": null,
+      "label": "A"
+     },
+     {
+      "key": "1",
+      "description": null,
+      "label": "B"
+     }
+    ],
+    "images": []
+   },
+   "expect": "<|start_of_role|>user<|end_of_role|>State:\nMy payouts have failed.<|end_of_text|>\n<|decision|>user<|end_of_role|>Question:\nRate it\n\nOptions:\nA: 0\nB: 1\n\nReply with exactly one option label.<|end_of_text|>\n<|start_of_role|>assistant<|end_of_role|>"
+  }
+ ]
+}

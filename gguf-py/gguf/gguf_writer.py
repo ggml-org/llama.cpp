@@ -1560,6 +1560,9 @@ class GGUFWriter:
         for i, value in enumerate(values):
             self.add_float32(Keys.Decision.SCORE_BIAS.format(arch=self.arch, n=len(values), i=i), value)
 
+    def add_decision_noul_false_first(self, value: bool) -> None:
+        self.add_bool(Keys.Decision.NOUL_FALSE_FIRST.format(arch=self.arch), value)
+
     # for vision models
 
     def add_clip_has_vision_encoder(self, value: bool) -> None:
