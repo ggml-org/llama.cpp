@@ -66,7 +66,15 @@ int64_t ggml_zdnn_q_group_size(const ggml_tensor * tensor) {
     return GGML_PAD((ne0 + n_groups - 1) / n_groups, 128);
 }
 
+void ggml_zdnn_alloc_ztensor(ggml_backend_zdnn_buffer * buffer) {
+    if (buffer->ztensor.buffer == nullptr) {
+        ZDNN_CHECK(zdnn_allochelper_ztensor(&buffer->ztensor));
+    }
+}
+
 void ggml_zdnn_load_tensor_q(ggml_backend_zdnn_buffer * buffer, const ggml_tensor * tensor) {
+    ggml_zdnn_alloc_ztensor(buffer);
+
     const int64_t ne0 = tensor->ne[0];
     const int64_t ne1 = tensor->ne[1];
 
@@ -155,6 +163,7 @@ void ggml_zdnn_load_weights(ggml_backend_zdnn_buffer * buffer, const ggml_tensor
     if (ggml_is_quantized(tensor->type)) {
         ggml_zdnn_load_tensor_q(buffer, tensor);
     } else {
+        ggml_zdnn_alloc_ztensor(buffer);
         ggml_zdnn_load_tensor(buffer->ztensor, tensor->data);
     }
 }
@@ -228,7 +237,7 @@ void ggml_zdnn_init_tensor_desc(zdnn_tensor_desc & pre_tfm_desc,
     ZDNN_CHECK(zdnn_generate_transformed_desc(&pre_tfm_desc, &tfm_desc));
 }
 
-void ggml_zdnn_init_tensor(ggml_backend_zdnn_buffer * buffer, const ggml_tensor * tensor) {
+void ggml_zdnn_init_tensor(ggml_backend_zdnn_buffer * buffer, const ggml_tensor * tensor, bool mapped) {
     ggml_zdnn_init_tensor_desc(buffer->pre_tfm_desc, buffer->tfm_desc, tensor);
 
     if (ggml_is_quantized(tensor->type)) {
@@ -238,10 +247,17 @@ void ggml_zdnn_init_tensor(ggml_backend_zdnn_buffer * buffer, const ggml_tensor 
         buffer->channel_scales.resize(tensor->ne[0]);
 
         zdnn_init_quantized_ztensor(&buffer->pre_tfm_desc, &buffer->tfm_desc, 1.0f, 0.0f, &buffer->ztensor);
-    } else if (ggml_zdnn_ztensor_in_alloc(tensor)) {
-        zdnn_init_ztensor(&buffer->pre_tfm_desc, &buffer->tfm_desc, &buffer->ztensor);
     } else {
-        ZDNN_CHECK(zdnn_init_ztensor_with_malloc(&buffer->pre_tfm_desc, &buffer->tfm_desc, &buffer->ztensor));
+        zdnn_init_ztensor(&buffer->pre_tfm_desc, &buffer->tfm_desc, &buffer->ztensor);
+    }
+
+    // mapped weights have no room for the ztensor, so it is allocated on first use
+    if (mapped && tensor->op == GGML_OP_NONE) {
+        return;
+    }
+
+    if (mapped || !ggml_zdnn_ztensor_in_alloc(tensor)) {
+        ZDNN_CHECK(zdnn_allochelper_ztensor(&buffer->ztensor));
         return;
     }
 
