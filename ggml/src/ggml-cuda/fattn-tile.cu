@@ -89,11 +89,6 @@ bool ggml_cuda_flash_attn_ext_tile_can_use_quant(const int cc, const ggml_tensor
         return false;
     }
 
-    // With many Q columns per KV head, dequantizing K/V in each tile can be slower than converting them to FP16 once.
-    if (Q->ne[1]*(Q->ne[2]/K->ne[2]) > 64) {
-        return false;
-    }
-
 #ifdef GGML_USE_HIP
     return !ggml_cuda_flash_attn_ext_tile_shall_use_sparse(cc, dst, K->ne[0], V->ne[0]);
 #else
@@ -114,6 +109,11 @@ bool ggml_cuda_flash_attn_ext_tile_shall_use_quant(const int cc, const ggml_tens
     memcpy(&logit_softcap, (const float *) dst->op_params + 2, sizeof(float));
 
     if (!ggml_cuda_flash_attn_ext_tile_can_use_quant(cc, dst) || logit_softcap != 0.0f) {
+        return false;
+    }
+
+    // With many Q columns per KV head, dequantizing K/V in each tile can be slower than converting them to FP16 once.
+    if (Q->ne[1]*(Q->ne[2]/K->ne[2]) > 64) {
         return false;
     }
 
