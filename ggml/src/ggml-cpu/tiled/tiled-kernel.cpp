@@ -82,6 +82,10 @@ static void tiled_run_microtile_scalar(const tiled_tile_src0 & src0, const tiled
 
 #if defined(__AVX512VNNI__) && defined(__AVX512VL__) && defined(__AVX512DQ__)
 
+// broadcast 4 bytes straight from memory: MSVC lowers _mm512_set1_epi32(*p) through a GPR
+static inline __m512i tiled_bcast32(const void * p) {
+    return _mm512_broadcastd_epi32(_mm_loadu_si32(p));
+}
 
 // VNNI microkernel
 // 8x16 band pass: 8 src0 rows (i0, i0+8) x 16 src1 cols (j0, j0+16)
@@ -139,17 +143,21 @@ static void tiled_run_micro_vnni_8x16(const tiled_tile_src0 & src0, const tiled_
         __m512i acc16[NUM_ROWS];
         for (int t = 0; t < NUM_ROWS; t++) { acc16[t] = _mm512_setzero_si512(); }
 
+        // in-place interleave layout: [kg%16 @ TILED_TILE_K][kg/16 @ 64][row @ 4]
+        // NG divides 16, so within one subblock kg%16 is contiguous and kg/16 is fixed: hoist the address
+        static_assert(TILED_MICRO % NG == 0, "subblock groups must not wrap the 16-row interleave");
+        const int kg0 = s * NG;
+        const int8_t * cbase = &src1.q[(j0 / TILED_MICRO) * (TILED_MICRO * qk_stride) + qk_off
+            + (kg0 % TILED_MICRO) * qk_stride + (kg0 / TILED_MICRO) * (TILED_MICRO * 4)];
+
 #ifdef __GNUC__
         #pragma GCC unroll 8 // pragma unrolled justified by measuing with/without
 #endif
         for (int g = 0; g < NG; g++) {
-            const int kg = s * NG + g;
-            // in-place interleave layout: [kg%16 @ TILED_TILE_K][kg/16 @ 64][row @ 4]
-            const __m512i codes = _mm512_load_si512((const __m512i *) &src1.q[(j0 / TILED_MICRO) * (TILED_MICRO * qk_stride)
-                + qk_off + (kg % TILED_MICRO) * qk_stride + (kg / TILED_MICRO) * (TILED_MICRO * 4)]);
+            const int kg = kg0 + g;
+            const __m512i codes = _mm512_load_si512((const __m512i *) (cbase + g * qk_stride));
             for (int t = 0; t < NUM_ROWS; t++) {
-                const uint32_t u4 = *(const uint32_t *) &src0.q[(i0 + t) * qk_stride + qk_off + kg * 4];
-                const __m512i u4b = _mm512_set1_epi32((int) u4);
+                const __m512i u4b = tiled_bcast32(&src0.q[(i0 + t) * qk_stride + qk_off + kg * 4]);
                 acc16[t] = _mm512_dpbusd_epi32(acc16[t], u4b, codes);
             }
         }
@@ -162,7 +170,7 @@ static void tiled_run_micro_vnni_8x16(const tiled_tile_src0 & src0, const tiled_
                 rawi = _mm512_sub_epi32(rawi, bias32);
             }
             s1_acc[t] = _mm512_add_epi32(s1_acc[t],
-                _mm512_mullo_epi32(rawi, _mm512_set1_epi32(src0.scales[ar * nb_stride + nb_off + s])));
+                _mm512_mullo_epi32(rawi, tiled_bcast32(&src0.scales[ar * nb_stride + nb_off + s])));
         }
     }
 
