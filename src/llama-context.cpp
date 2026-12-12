@@ -2021,8 +2021,8 @@ int llama_context::encode(const llama_batch_ext & batch_inp) {
         ggml_backend_tensor_get_async(backend_res, t_logits, logits.data, 0, n_outputs*n_vocab*sizeof(float));
     }
 
-    // extract embeddings
-    if (embd.data && t_embd_span) {
+    // extract embeddings, a decision head can also give span results next to the logits (lfm3-d1 reads)
+    if (t_embd_span) {
         output_embd_spans(ubatch, t_embd_span);
     } else if (embd.data && t_embd) {
         ggml_backend_t backend_embd = ggml_backend_sched_get_tensor_backend(sched.get(), t_embd);
@@ -2463,7 +2463,8 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             t_embd = res->get_embd_pooled();
         }
 
-        auto * t_embd_span = cparams.embeddings && ubatch.span ? res->get_embd_span() : nullptr;
+        // a decision head can also give span results next to the logits (lfm3-d1 reads)
+        auto * t_embd_span = ubatch.span ? res->get_embd_span() : nullptr;
 
         // extract logits
         if (logits.data && t_logits && n_outputs > 0 && needs_raw_logits(ubatch, sampling.samplers)) {
@@ -2481,7 +2482,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         }
 
         // extract embeddings
-        if (embd.data && t_embd_span) {
+        if (t_embd_span) {
             output_embd_spans(ubatch, t_embd_span);
         } else if (embd.data && t_embd && n_outputs > 0) {
             ggml_backend_t backend_embd = ggml_backend_sched_get_tensor_backend(sched.get(), t_embd);

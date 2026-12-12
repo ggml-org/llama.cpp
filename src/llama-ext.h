@@ -134,7 +134,7 @@ LLAMA_API void llama_model_set_attn_rot(struct llama_model * model, bool value);
 //   cls / last = result of the first / last span
 LLAMA_API bool llama_batch_ext_set_pool_span(struct llama_batch_ext * batch, int32_t idx, int32_t span);
 
-// role of a span, read by a decision head (clef, vllm-decision2)
+// role of a span, read by a decision head (clef, vllm-decision2, lfm3-d1)
 // See https://github.com/ggml-org/llama.cpp/pull/29831 for details
 // An option belongs to the last question before it
 enum llama_pool_span_type {
@@ -143,11 +143,13 @@ enum llama_pool_span_type {
     LLAMA_POOL_SPAN_TYPE_DECISION_QUESTION_CHOICE = 2,
     LLAMA_POOL_SPAN_TYPE_DECISION_QUESTION_SCORE  = 3,
     LLAMA_POOL_SPAN_TYPE_DECISION_OPTION          = 4, // text of an option
+    LLAMA_POOL_SPAN_TYPE_DECISION_READ            = 5, // lfm3-d1: a read slot, its result is its score at each entry of the batch
 };
 LLAMA_API bool llama_batch_ext_set_pool_span_type(struct llama_batch_ext * batch, int32_t span, enum llama_pool_span_type type);
 
 // result of a span of the last batch, nullptr if none
-// n_embd_out pooled values, or 1 score for an option span of a decision head
+// n_embd_out pooled values, or 1 score for an option span of a decision head,
+// or n_tokens scores for a read span of lfm3-d1 (one per entry of the batch)
 LLAMA_API float * llama_get_embeddings_pool_span(struct llama_context * ctx, int32_t span);
 
 // entries packed after a shared prefix in one sequence, contexts without memory only
@@ -156,6 +158,9 @@ LLAMA_API bool llama_batch_ext_set_attn_scope(struct llama_batch_ext * batch, in
 
 // Label of option i of a decision model ("<arch>.decision.labels"), nullptr past the last one
 LLAMA_API const char * llama_model_decision_label(const struct llama_model * model, uint32_t i);
+
+// Calibration table of a decision model ("<arch>.decision.calibration.<name>"): raw, calibrated, raw, calibrated, ...; empty if none
+LLAMA_API std::vector<float> llama_model_decision_calibration(const struct llama_model * model, const char * name);
 
 //
 // model/context data extraction
