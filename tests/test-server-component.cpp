@@ -468,6 +468,29 @@ static void test_server_pipe(testing & t) {
 // server_response
 //
 
+static void test_server_response_subsecond_polling(testing & t) {
+    server_queue queue_tasks;
+    server_response queue_results;
+    server_response_reader rd(queue_tasks, queue_results, std::chrono::milliseconds(50));
+
+    server_task task(SERVER_TASK_TYPE_COMPLETION);
+    task.id = rd.get_new_id();
+    rd.post_task(std::move(task));
+
+    int polls = 0;
+    const auto t0 = std::chrono::steady_clock::now();
+    auto res = rd.next([&polls]() {
+        return ++polls >= 2;
+    });
+    const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - t0
+    ).count();
+
+    t.assert_true("returns nullptr when stopped", res == nullptr);
+    t.assert_equal("polled twice", 2, polls);
+    t.assert_true("completed under 1s", elapsed_ms < 1000);
+}
+
 static void test_server_response_terminate(testing & t) {
     auto is_unavailable = [](const server_task_result_ptr & res) {
         const auto * err = dynamic_cast<const server_task_result_error *>(res.get());
@@ -484,12 +507,12 @@ static void test_server_response_terminate(testing & t) {
     server_response queue_results;
 
     // task loop is not running, so no result will ever be sent
-    server_response_reader rd(queue_tasks, queue_results, 1);
+    server_response_reader rd(queue_tasks, queue_results, std::chrono::seconds(1));
     post_completion(rd);
     queue_results.terminate();
     t.assert_true("waiting reader gets an error", is_unavailable(rd.next(stop_now)));
 
-    server_response_reader rd_late(queue_tasks, queue_results, 1);
+    server_response_reader rd_late(queue_tasks, queue_results, std::chrono::seconds(1));
     post_completion(rd_late);
     t.assert_true("reader added later gets an error", is_unavailable(rd_late.next(stop_now)));
 }
@@ -1101,6 +1124,7 @@ int main(int argc, char ** argv) {
     t.test("lora_helpers",  test_lora_helpers);
     t.test("server_prompt_reuse", test_server_prompt_reuse);
     t.test("server_pipe",   test_server_pipe);
+    t.test("server_response_subsecond_polling", test_server_response_subsecond_polling);
     t.test("server_response_terminate", test_server_response_terminate);
     t.test("decision_escape", test_decision_escape);
     t.test("rerank_template", test_rerank_template);

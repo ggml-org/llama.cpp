@@ -45,7 +45,7 @@
 #include <windows.h>
 #endif
 
-constexpr int HTTP_POLLING_SECONDS = 1;
+constexpr auto HTTP_POLLING_INTERVAL = std::chrono::milliseconds(100);
 
 static common_speculative_output_limits server_output_limits(const common_params & params) {
     if (!params.mmproj.path.empty()) {
@@ -5072,7 +5072,7 @@ private:
     }
 
     server_response_reader get_response_reader() {
-        return server_response_reader(queue_tasks, queue_results, HTTP_POLLING_SECONDS);
+        return server_response_reader(queue_tasks, queue_results, HTTP_POLLING_INTERVAL);
     }
 
     //
@@ -5280,7 +5280,7 @@ struct server_res_generator : server_res_spipe {
     server_response_reader rd;
     server_queue * queue_awake = nullptr; // set while this response keeps the server awake
     server_res_generator(server_queue & queue_tasks, server_response & queue_results, int sleep_idle_seconds, bool bypass_sleep = false)
-            : rd(queue_tasks, queue_results, HTTP_POLLING_SECONDS) {
+            : rd(queue_tasks, queue_results, HTTP_POLLING_INTERVAL) {
         // fast path in case sleeping is disabled
         bypass_sleep |= sleep_idle_seconds < 0;
         if (!bypass_sleep) {
@@ -6252,7 +6252,7 @@ void server_routes::init_routes() {
         };
 
         auto post_control = [&](server_control_action action, std::vector<float> && audio) {
-            server_response_reader ctl(queue_tasks, queue_results, HTTP_POLLING_SECONDS);
+            server_response_reader ctl(queue_tasks, queue_results, HTTP_POLLING_INTERVAL);
             server_task task(SERVER_TASK_TYPE_CONTROL);
             task.id                     = ctl.get_new_id();
             task.params.control_action  = action;

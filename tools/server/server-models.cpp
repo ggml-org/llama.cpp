@@ -2216,8 +2216,8 @@ struct server_models_sse_client {
     // note: if one error is received, it will stop further processing and return error result
     server_task_result_ptr next(const std::function<bool()> & should_stop) {
         while (true) {
-            static const int http_polling_seconds = 1; // check should_stop every 1 second
-            server_task_result_ptr result = queue_results.recv_with_timeout({client_id}, http_polling_seconds);
+            static constexpr auto http_polling_interval = std::chrono::seconds(1); // check should_stop every 1 second
+            server_task_result_ptr result = queue_results.recv_with_timeout({client_id}, http_polling_interval);
             if (result == nullptr) {
                 // timeout, check stop condition
                 if (should_stop()) {
