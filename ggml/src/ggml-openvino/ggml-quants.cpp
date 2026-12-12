@@ -1,5 +1,8 @@
 #include "ggml-quants.h"
 
+// Block structs and the IQ lookup tables (kvalues_iq4nl, iq3xxs_grid, iq3s_grid, ksigns_iq2xs, kmask_iq2xs)
+#define GGML_COMMON_DECL_CPP
+#define GGML_COMMON_IMPL_CPP
 #include "ggml-common.h"
 #include "ggml-impl.h"
 #include "ggml-openvino-extra.h"
@@ -11,6 +14,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <memory>
 #include <openvino/core/except.hpp>
@@ -78,17 +82,25 @@ void pack_32_mxfp4_for_openvino(const uint8_t * data, uint8_t * dst) {
 void extract_mxfp4_data(const ggml_tensor * tensor, ov::Tensor & weights_arr, ov::Tensor & scales_arr) {
     GGML_ASSERT(tensor->type == GGML_TYPE_MXFP4);
     GGML_ASSERT(weights_arr.get_element_type() == ov::element::f4e2m1);
-    GGML_ASSERT(scales_arr.get_element_type() == ov::element::f8e8m0);
+    GGML_ASSERT(scales_arr.get_element_type() == ov::element::f8e8m0 ||
+                scales_arr.get_element_type() == ov::element::f32);
 
     const auto * data = static_cast<const uint8_t *>(tensor->data);
     auto * weights = static_cast<uint8_t *>(weights_arr.data());
-    auto * scales = scales_arr.data<ov::element_type_traits<ov::element::f8e8m0>::value_type>();
     const size_t n_blocks = scales_arr.get_size();
+    const bool f32_scales = scales_arr.get_element_type() == ov::element::f32;
+    auto * scales_f32 = f32_scales ? scales_arr.data<float>() : nullptr;
+    auto * scales_e8m0 = f32_scales ? nullptr : scales_arr.data<ov::float8_e8m0>();
 
     ov::parallel_for(n_blocks, [&](size_t i) {
         const uint8_t * block = data + i * MXFP4_BLOCK_BYTES;
         pack_32_mxfp4_for_openvino(block + sizeof(uint8_t), weights + i * MXFP4_BLOCK_QS_SIZE);
-        scales[i] = ov::float8_e8m0::from_bits(block[0]);
+        const auto scale = ov::float8_e8m0::from_bits(block[0]);
+        if (f32_scales) {
+            scales_f32[i] = static_cast<float>(scale);
+        } else {
+            scales_e8m0[i] = scale;
+        }
     });
 }
 
@@ -594,6 +606,171 @@ void extract_q5_k_data(const ggml_tensor * tensor,
     });
 }
 
+// The extractors below decode the same values as ggml's dequantize_row_* (ggml-quants.c) but keep the integer part and the per-group scale apart, so the weights stay exact and compressed.
+
+// Q3_K: q = 2 low bits + 1 high bit (hmask) - 4, in [-4, 3], with one scale d * (sc - 32) per 16 weights.
+// Stored as i4 (two's complement nibbles, even element in the low nibble).
+void extract_q3_k_data(const ggml_tensor * tensor, ov::Tensor & weights_arr, ov::Tensor & scales_arr) {
+    GGML_ASSERT(weights_arr.get_element_type() == ov::element::i4);
+    const auto * blocks = static_cast<const block_q3_K *>(tensor->data);
+    auto * weights = static_cast<uint8_t *>(weights_arr.data());
+    auto * scales = scales_arr.data<ov::element_type_traits<ov::element::f16>::value_type>();
+    const size_t n_blocks = ggml_nelements(tensor) / QK_K;
+
+    ov::parallel_for(n_blocks, [&](size_t i) {
+        const block_q3_K & b = blocks[i];
+        const float d = static_cast<float>(ov::float16::from_bits(b.d));
+
+        // Unpack the 16 6-bit scales
+        const uint32_t kmask1 = 0x03030303;
+        const uint32_t kmask2 = 0x0f0f0f0f;
+        uint32_t aux[4];
+        memcpy(aux, b.scales, 12);
+        const uint32_t tmp = aux[2];
+        aux[2] = ((aux[0] >> 4) & kmask2) | (((tmp >> 4) & kmask1) << 4);
+        aux[3] = ((aux[1] >> 4) & kmask2) | (((tmp >> 6) & kmask1) << 4);
+        aux[0] = (aux[0] & kmask2) | (((tmp >> 0) & kmask1) << 4);
+        aux[1] = (aux[1] & kmask2) | (((tmp >> 2) & kmask1) << 4);
+        const auto * sc = reinterpret_cast<const int8_t *>(aux);
+        for (int j = 0; j < QK_K / 16; ++j) {
+            scales[i * (QK_K / 16) + j] = ov::float16(d * static_cast<float>(sc[j] - 32));
+        }
+
+        int8_t q[QK_K];
+        const uint8_t * qs = b.qs;
+        uint8_t m = 1;
+        int y = 0;
+        for (int n = 0; n < QK_K; n += 128) {
+            for (int shift = 0; shift < 8; shift += 2) {
+                for (int l = 0; l < 32; ++l) {
+                    q[y++] = static_cast<int8_t>(((qs[l] >> shift) & 3) - ((b.hmask[l] & m) ? 0 : 4));
+                }
+                m <<= 1;
+            }
+            qs += 32;
+        }
+
+        uint8_t * dst = weights + i * (QK_K / 2);
+        for (int k = 0; k < QK_K / 2; ++k) {
+            dst[k] = static_cast<uint8_t>((q[2 * k] & 0x0F) | ((q[2 * k + 1] & 0x0F) << 4));
+        }
+    });
+}
+
+// IQ4_NL: each 4-bit index selects an int8 value from the non-linear kvalues_iq4nl table; one scale d per 32 weights. Stored as i8.
+void extract_iq4_nl_data(const ggml_tensor * tensor, ov::Tensor & weights_arr, ov::Tensor & scales_arr) {
+    GGML_ASSERT(weights_arr.get_element_type() == ov::element::i8);
+    const auto * blocks = static_cast<const block_iq4_nl *>(tensor->data);
+    auto * weights = static_cast<int8_t *>(weights_arr.data());
+    auto * scales = scales_arr.data<ov::element_type_traits<ov::element::f16>::value_type>();
+    const size_t n_blocks = ggml_nelements(tensor) / QK4_NL;
+
+    ov::parallel_for(n_blocks, [&](size_t i) {
+        const block_iq4_nl & b = blocks[i];
+        scales[i] = ov::float16::from_bits(b.d);
+        int8_t * w = weights + i * QK4_NL;
+        for (int j = 0; j < QK4_NL / 2; ++j) {
+            w[j] = kvalues_iq4nl[b.qs[j] & 0xf];
+            w[j + QK4_NL / 2] = kvalues_iq4nl[b.qs[j] >> 4];
+        }
+    });
+}
+
+// IQ4_XS: IQ4_NL values in 256-weight super-blocks, with one 6-bit scale d * (ls - 32) per 32 weights.
+// Stored as i8.
+void extract_iq4_xs_data(const ggml_tensor * tensor, ov::Tensor & weights_arr, ov::Tensor & scales_arr) {
+    GGML_ASSERT(weights_arr.get_element_type() == ov::element::i8);
+    const auto * blocks = static_cast<const block_iq4_xs *>(tensor->data);
+    auto * weights = static_cast<int8_t *>(weights_arr.data());
+    auto * scales = scales_arr.data<ov::element_type_traits<ov::element::f16>::value_type>();
+    const size_t n_blocks = ggml_nelements(tensor) / QK_K;
+
+    ov::parallel_for(n_blocks, [&](size_t i) {
+        const block_iq4_xs & b = blocks[i];
+        const float d = static_cast<float>(ov::float16::from_bits(b.d));
+        const uint8_t * qs = b.qs;
+        for (int ib = 0; ib < QK_K / 32; ++ib) {
+            const int ls = ((b.scales_l[ib / 2] >> 4 * (ib % 2)) & 0xf) | (((b.scales_h >> 2 * ib) & 3) << 4);
+            scales[i * (QK_K / 32) + ib] = ov::float16(d * static_cast<float>(ls - 32));
+            int8_t * w = weights + i * QK_K + ib * 32;
+            for (int j = 0; j < 16; ++j) {
+                w[j] = kvalues_iq4nl[qs[j] & 0xf];
+                w[j + 16] = kvalues_iq4nl[qs[j] >> 4];
+            }
+            qs += 16;
+        }
+    });
+}
+
+// IQ3_XXS: each 8-bit index selects 4 magnitudes from iq3xxs_grid, with 7-bit sign patterns (ksigns_iq2xs) and one 4-bit scale d * (0.5 + ls) * 0.5 per 32 weights. Stored as i8 (|value| <= 62).
+void extract_iq3_xxs_data(const ggml_tensor * tensor, ov::Tensor & weights_arr, ov::Tensor & scales_arr) {
+    GGML_ASSERT(weights_arr.get_element_type() == ov::element::i8);
+    const auto * blocks = static_cast<const block_iq3_xxs *>(tensor->data);
+    auto * weights = static_cast<int8_t *>(weights_arr.data());
+    auto * scales = scales_arr.data<ov::element_type_traits<ov::element::f16>::value_type>();
+    const size_t n_blocks = ggml_nelements(tensor) / QK_K;
+
+    ov::parallel_for(n_blocks, [&](size_t i) {
+        const block_iq3_xxs & b = blocks[i];
+        const float d = static_cast<float>(ov::float16::from_bits(b.d));
+        const uint8_t * qs = b.qs;
+        const uint8_t * scales_and_signs = b.qs + QK_K / 4;
+        for (int ib32 = 0; ib32 < QK_K / 32; ++ib32) {
+            uint32_t aux32;
+            memcpy(&aux32, scales_and_signs + 4 * ib32, sizeof(uint32_t));
+            scales[i * (QK_K / 32) + ib32] = ov::float16(d * (0.5f + static_cast<float>(aux32 >> 28)) * 0.5f);
+            int8_t * w = weights + i * QK_K + ib32 * 32;
+            for (int l = 0; l < 4; ++l) {
+                const uint8_t signs = ksigns_iq2xs[(aux32 >> 7 * l) & 127];
+                const auto * grid1 = reinterpret_cast<const uint8_t *>(iq3xxs_grid + qs[2 * l + 0]);
+                const auto * grid2 = reinterpret_cast<const uint8_t *>(iq3xxs_grid + qs[2 * l + 1]);
+                for (int j = 0; j < 4; ++j) {
+                    w[8 * l + j] = static_cast<int8_t>((signs & kmask_iq2xs[j + 0]) ? -grid1[j] : grid1[j]);
+                    w[8 * l + j + 4] = static_cast<int8_t>((signs & kmask_iq2xs[j + 4]) ? -grid2[j] : grid2[j]);
+                }
+            }
+            qs += 8;
+        }
+    });
+}
+
+// IQ3_S: 9-bit indices into iq3s_grid (high bit in qh), explicit sign bits, and one 4-bit scale d * (1 + 2 * s) per 32 weights. Stored as i8 (|value| <= 15).
+void extract_iq3_s_data(const ggml_tensor * tensor, ov::Tensor & weights_arr, ov::Tensor & scales_arr) {
+    GGML_ASSERT(weights_arr.get_element_type() == ov::element::i8);
+    const auto * blocks = static_cast<const block_iq3_s *>(tensor->data);
+    auto * weights = static_cast<int8_t *>(weights_arr.data());
+    auto * scales = scales_arr.data<ov::element_type_traits<ov::element::f16>::value_type>();
+    const size_t n_blocks = ggml_nelements(tensor) / QK_K;
+
+    ov::parallel_for(n_blocks, [&](size_t i) {
+        const block_iq3_s & b = blocks[i];
+        const float d = static_cast<float>(ov::float16::from_bits(b.d));
+        const uint8_t * qs = b.qs;
+        const uint8_t * signs = b.signs;
+        int8_t * w = weights + i * QK_K;
+
+        // Each sub-block of 32 uses one qh byte, 8 qs bytes and 4 sign bytes.
+        for (int ib32 = 0; ib32 < QK_K / 32; ++ib32) {
+            const uint8_t s = (ib32 % 2 == 0) ? (b.scales[ib32 / 2] & 0xf) : (b.scales[ib32 / 2] >> 4);
+            scales[i * (QK_K / 32) + ib32] = ov::float16(d * static_cast<float>(1 + 2 * s));
+            const uint8_t qh = b.qh[ib32];
+            for (int l = 0; l < 4; ++l) {
+                const auto * grid1 =
+                    reinterpret_cast<const uint8_t *>(iq3s_grid + (qs[2 * l + 0] | ((qh << (8 - 2 * l)) & 256)));
+                const auto * grid2 =
+                    reinterpret_cast<const uint8_t *>(iq3s_grid + (qs[2 * l + 1] | ((qh << (7 - 2 * l)) & 256)));
+                for (int j = 0; j < 4; ++j) {
+                    w[j + 0] = static_cast<int8_t>((signs[l] & kmask_iq2xs[j + 0]) ? -grid1[j] : grid1[j]);
+                    w[j + 4] = static_cast<int8_t>((signs[l] & kmask_iq2xs[j + 4]) ? -grid2[j] : grid2[j]);
+                }
+                w += 8;
+            }
+            qs += 8;
+            signs += 4;
+        }
+    });
+}
+
 // TODO Reorder for make_intX_weights
 
 // If for_gather_matmul is true, weight may be N-D (e.g. 3D MoE expert weights [n_expert, rows, cols]).
@@ -898,14 +1075,26 @@ ov::Output<ov::Node> make_mxfp4_weights(ov::Tensor & weight, ov::Tensor & scales
     weights_node->get_rt_info()["__gguf_tensor_holder"] = weight;
     auto weights_f32 = std::make_shared<ov::op::v0::Convert>(weights_node, ov::element::f32);
 
-    auto scales_node = std::make_shared<ov::op::v0::Constant>(scales);
-    auto scales_f32 = std::make_shared<ov::op::v0::Convert>(scales_node, ov::element::f32);
+    auto scales_node =
+        std::make_shared<ov::op::v0::Constant>(scales.get_element_type(), scale_shape, scales.data(), nullptr);
+    scales_node->get_rt_info()["__gguf_tensor_holder"] = scales;
+    ov::Output<ov::Node> scales_f32 = scales_node;
+    if (scales.get_element_type() != ov::element::f32) {
+        scales_f32 = std::make_shared<ov::op::v0::Convert>(scales_node, ov::element::f32);
+    }
     ov::Output<ov::Node> result =
         std::make_shared<ov::op::v1::Multiply>(weights_f32, scales_f32, ov::op::AutoBroadcastType::NUMPY);
 
     auto final_shape_node =
         std::make_shared<ov::op::v0::Constant>(ov::element::i64, ov::Shape{final_shape.size()}, final_shape);
-    return std::make_shared<ov::op::v1::Reshape>(result, final_shape_node, false);
+    auto reshaped = std::make_shared<ov::op::v1::Reshape>(result, final_shape_node, false);
+    if (final_shape.size() == 3) {
+        ov::pass::disable_constant_folding(weights_f32);
+        ov::pass::disable_constant_folding(result.get_node_shared_ptr());
+        ov::pass::disable_constant_folding(reshaped);
+        reshaped->get_rt_info()["__ggml_openvino_mxfp4_moe_planes"] = true;
+    }
+    return reshaped;
 }
 
 ov::Output<ov::Node> make_mxfp4_moe_packed_weights(ov::Tensor & weight) {
@@ -1164,6 +1353,58 @@ void quantize_q8_1(const float * x,
     }
 }
 
+// Rounds the exact bias (dequant w * s + bias) to the integer zero point zp = -bias / s. Returns the rounding error bias + zp * s of each group as an i8 [rows, groups] weight with one scale per row, which MUL_MAT adds back (see translate_mulmat).
+static std::shared_ptr<ov::Node> round_zero_points(ov::Tensor bias, ov::Tensor scales, ov::Tensor & zp, bool is_u4) {
+    const ov::Shape shape = scales.get_shape();
+    std::vector<float> e(scales.get_size());
+    const auto * b = bias.data<ov::float16>();
+    const auto * s = scales.data<ov::float16>();
+    auto * z = static_cast<uint8_t *>(zp.data());
+    const size_t n = scales.get_size();
+    const long zp_max = is_u4 ? 15 : 255;
+    // One iteration per u4 zero point byte, so no two threads write the same byte.
+    ov::parallel_for((n + 1) / 2, [&](size_t pair) {
+        uint8_t packed = 0;
+        for (size_t i = 2 * pair; i < std::min(2 * pair + 2, n); i++) {
+            const float scale = static_cast<float>(s[i]);
+            const float bias_i = static_cast<float>(b[i]);
+            const long zp_val = scale != 0.0f ? std::clamp(std::lround(-bias_i / scale), 0L, zp_max) : 0;
+            e[i] = bias_i + static_cast<float>(zp_val) * scale;
+            if (is_u4) {
+                packed |= (i % 2 == 0) ? (uint8_t) zp_val : (uint8_t) (zp_val << 4);
+            } else {
+                z[i] = (uint8_t) zp_val;
+            }
+        }
+        if (is_u4) {
+            z[pair] = packed;
+        }
+    });
+
+    const size_t rows = shape[0];
+    const size_t groups = shape[1];
+    ov::Tensor q(ov::element::i8, shape);
+    ov::Tensor row_scales(ov::element::f16, {rows, 1});
+    auto * q_data = q.data<int8_t>();
+    auto * rs = row_scales.data<ov::float16>();
+    ov::parallel_for(rows, [&](size_t r) {
+        float amax = 0.0f;
+        for (size_t g = 0; g < groups; g++) {
+            amax = std::max(amax, std::fabs(e[r * groups + g]));
+        }
+        const float d = amax / 127.0f;
+        rs[r] = ov::float16(d);
+        for (size_t g = 0; g < groups; g++) {
+            q_data[r * groups + g] = d != 0.0f ? (int8_t) std::lround(e[r * groups + g] / d) : 0;
+        }
+    });
+    auto q_node = std::make_shared<ov::op::v0::Constant>(q);
+    auto q_f16 = std::make_shared<ov::op::v0::Convert>(q_node, ov::element::f16);
+    auto dequant = std::make_shared<ov::op::v1::Multiply>(q_f16, std::make_shared<ov::op::v0::Constant>(row_scales),
+                                                          ov::op::AutoBroadcastType::NUMPY);
+    return std::make_shared<ov::op::v0::Convert>(dequant, ov::element::f32);
+}
+
 // Extract quantized weights from tensor and create weight subgraph
 // If weights/scales/zp are provided (non-empty), uses them as output buffers
 // Otherwise allocates new ov::Tensors internally
@@ -1206,10 +1447,18 @@ std::shared_ptr<ov::Node> extract_quantized_weights(const ggml_tensor * tensor,
         is_u4 = true;
         weights_per_block = 32;
         break;
+    case GGML_TYPE_Q3_K:
+        is_u4 = true;
+        weights_per_block = 16;
+        break;
     case GGML_TYPE_Q8_0:
     case GGML_TYPE_Q5_0:
     case GGML_TYPE_Q5_1:
     case GGML_TYPE_Q5_K:
+    case GGML_TYPE_IQ4_NL:
+    case GGML_TYPE_IQ4_XS:
+    case GGML_TYPE_IQ3_XXS:
+    case GGML_TYPE_IQ3_S:
         is_u4 = false;
         weights_per_block = 32;
         break;
@@ -1227,6 +1476,10 @@ std::shared_ptr<ov::Node> extract_quantized_weights(const ggml_tensor * tensor,
     // weights still fuse into GatherMatmulCompressed / compressed FullyConnected.
     const bool for_gather_matmul = tensor->ne[2] > 1;
     use_bias = use_bias || ggml_openvino_use_exact_zero_point(tensor);
+    // The zero-point correction extracts the exact bias first, and rounds it to the integer zero point after.
+    const bool zp_correction = !use_bias && ggml_openvino_use_zp_correction(tensor);
+    ov::Tensor bias = zp_correction ? ov::Tensor(ov::element::f16, scales.get_shape()) : zp;
+    const bool extract_bias = use_bias || zp_correction;
 
     // Extract quantized data
     switch (tensor->type) {
@@ -1234,16 +1487,16 @@ std::shared_ptr<ov::Node> extract_quantized_weights(const ggml_tensor * tensor,
         extract_q4_0_data(&temp_tensor, weights, scales, zp);
         break;
     case GGML_TYPE_Q4_1:
-        extract_q4_1_data(&temp_tensor, weights, scales, zp, use_bias);
+        extract_q4_1_data(&temp_tensor, weights, scales, bias, extract_bias);
         break;
     case GGML_TYPE_Q4_K:
-        extract_q4_k_data(&temp_tensor, weights, scales, zp, use_bias);
+        extract_q4_k_data(&temp_tensor, weights, scales, bias, extract_bias);
         break;
     case GGML_TYPE_Q5_0:
         extract_q5_0_data(&temp_tensor, weights, scales);
         break;
     case GGML_TYPE_Q5_1:
-        extract_q5_1_data(&temp_tensor, weights, scales, zp, use_bias);
+        extract_q5_1_data(&temp_tensor, weights, scales, bias, extract_bias);
         break;
     case GGML_TYPE_Q8_0:
         extract_q8_0_data(&temp_tensor, weights, scales, zp);
@@ -1252,10 +1505,29 @@ std::shared_ptr<ov::Node> extract_quantized_weights(const ggml_tensor * tensor,
         extract_q6_k_data(&temp_tensor, weights, scales, zp);
         break;
     case GGML_TYPE_Q5_K:
-        extract_q5_k_data(&temp_tensor, weights, scales, zp, use_bias);
+        extract_q5_k_data(&temp_tensor, weights, scales, bias, extract_bias);
+        break;
+    case GGML_TYPE_Q3_K:
+        extract_q3_k_data(&temp_tensor, weights, scales);
+        break;
+    case GGML_TYPE_IQ4_NL:
+        extract_iq4_nl_data(&temp_tensor, weights, scales);
+        break;
+    case GGML_TYPE_IQ4_XS:
+        extract_iq4_xs_data(&temp_tensor, weights, scales);
+        break;
+    case GGML_TYPE_IQ3_XXS:
+        extract_iq3_xxs_data(&temp_tensor, weights, scales);
+        break;
+    case GGML_TYPE_IQ3_S:
+        extract_iq3_s_data(&temp_tensor, weights, scales);
         break;
     default:
         throw std::runtime_error("Unsupported quantized type: " + std::string(ggml_type_name(tensor->type)));
+    }
+    std::shared_ptr<ov::Node> correction;
+    if (zp_correction) {
+        correction = round_zero_points(bias, scales, zp, is_u4);
     }
 
     // Create the OpenVINO weight subgraph. 3D expert weights (MoE) are routed through the
@@ -1269,6 +1541,9 @@ std::shared_ptr<ov::Node> extract_quantized_weights(const ggml_tensor * tensor,
 
     auto result = weight_node.get_node_shared_ptr();
     result->set_friendly_name(tensor->name);
+    if (zp_correction) {
+        result->get_rt_info()[GGML_OV_ZP_CORRECTION] = correction;
+    }
     return result;
 }
 
@@ -1430,7 +1705,7 @@ OvWeight process_weight_tensor(const ggml_tensor * tensor, const void * data, vo
     const bool zp_is_f16 = !layout.is_requant && (use_bias || ggml_openvino_use_exact_zero_point(tensor));
 
     const bool is_3d_mxfp4_moe = tensor->type == GGML_TYPE_MXFP4 && (tensor->ne[2] > 1 || tensor->ne[3] > 1);
-    if (is_3d_mxfp4_moe) {
+    if (is_3d_mxfp4_moe && !ggml_openvino_mxfp4_gather_matmul_enabled()) {
         ov::Shape packed_shape = {static_cast<size_t>(tensor->ne[3]),
                                   static_cast<size_t>(tensor->ne[2]),
                                   static_cast<size_t>(tensor->ne[1]),
@@ -1490,21 +1765,9 @@ OvWeight process_weight_tensor(const ggml_tensor * tensor, const void * data, vo
     // A merged Q2_0 tensor needs half the scales the layout reserves.
     scale_shape.back() /= q2_0_is_group_128(tensor, data) ? 128 : layout.weights_per_block;
 
-    if (tensor->type == GGML_TYPE_MXFP4) {
-        if (tensor->ne[2] == 1 && tensor->ne[3] == 1) {
-            node_shape = {static_cast<size_t>(tensor->ne[1]), static_cast<size_t>(tensor->ne[0])};
-        } else {
-            node_shape.clear();
-            for (int i = GGML_MAX_DIMS - 1; i >= 0; --i) {
-                node_shape.push_back(static_cast<size_t>(tensor->ne[i]));
-            }
-        }
-
-        scale_shape = node_shape;
-        scale_shape.back() /= layout.weights_per_block;
-    }
-
-    const ov::element::Type scale_type = tensor->type == GGML_TYPE_MXFP4 ? ov::element::f8e8m0 : ov::element::f16;
+    const ov::element::Type scale_type = tensor->type == GGML_TYPE_MXFP4 ?
+                                             (tensor->ne[2] > 1 ? ov::element::f32 : ov::element::f8e8m0) :
+                                             ov::element::f16;
     ov::element::Type zp_type = layout.is_u4 ? ov::element::u4 : ov::element::u8;
     if (zp_is_f16) {
         zp_type = ov::element::f16;

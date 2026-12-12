@@ -107,7 +107,7 @@ jobs:
             -Rpass-analysis=kernel-resource-usage --save-temps \
             -Xarch_device -fsave-optimization-record=yaml \
             -Xarch_device -foptimization-record-passes=kernel-resource-usage
-          for metric in NumVGPR Occupancy VGPRSpill SGPRSpill; do
+          for metric in NumVGPR Occupancy VGPRSpill SGPRSpill ScratchSize; do
             grep -q "Name: *$metric$" probe.opt.yaml || { echo "Missing $metric in GPU optimization records"; exit 1; }
           done
           python3 ../scripts/hip/gcn-cdna-metrics.py vgpr probe.opt.yaml

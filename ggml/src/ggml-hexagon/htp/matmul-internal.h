@@ -390,21 +390,83 @@ static inline void htp_mm_load_norm(
     }
 }
 
-void hvx_rms_norm_mul_rows_f32(
-        uint8_t * restrict curr_buf,
-        size_t row_bytes,
-        uint32_t valid_rows,
-        uint32_t k_valid,
-        const float * restrict vtcm_norm,
-        float norm_eps);
+#define HTP_ACT_PIPE_MAX_STREAMS 2u
 
-void hvx_rms_norm_mul_rows_f16(
-        uint8_t * restrict curr_buf,
-        size_t row_bytes,
-        uint32_t valid_rows,
-        uint32_t k_valid,
-        const float * restrict vtcm_norm,
-        float norm_eps);
+typedef struct {
+    dma_addr_t src_addr;
+    size_t     src_row_bytes;
+    size_t     vtcm_row_bytes;
+    size_t     width_bytes;
+} htp_act_stream_t;
+
+typedef void (*htp_act_pre_stage_fn_t)(
+        const void * pre_ctx,
+        uint8_t *    stream_bufs[],
+        const size_t stream_strides[],
+        uint32_t     valid_rows,
+        uint32_t     k_valid);
+
+typedef void (*htp_act_pack_stage_fn_t)(
+        const void * pack_ctx,
+        uint8_t *    act_buf,
+        size_t       act_row_bytes,
+        uint32_t     r,
+        uint32_t     valid_rows);
+
+typedef struct {
+    htp_act_stream_t        streams[HTP_ACT_PIPE_MAX_STREAMS];
+    uint32_t                n_streams;
+    uint32_t                n_rows;
+    uint32_t                n_rows_padded;
+    uint32_t                step_rows;
+    uint32_t                k_valid;
+    uint32_t                n_tasks;
+    uint32_t                rows_per_task;
+    uint8_t *               vtcm_scratch;
+    size_t                  scratch_per_hvx;
+    htp_act_pre_stage_fn_t  pre_fn;
+    const void *            pre_ctx;
+    htp_act_pack_stage_fn_t pack_fn;
+    const void *            pack_ctx;
+    uint16_t                trace_evt;
+} htp_act_pipe_t;
+
+void htp_act_pipe_worker(const htp_thread_t * th, unsigned int n, unsigned int i, void * data);
+
+typedef struct {
+    dma_addr_t                aux_dma_addr;
+    size_t                    aux_row_bytes;
+    uint32_t                  aux_elem_size;
+    const struct htp_tensor * norm_w;
+    const struct htp_tensor * norm_gate;
+    float *                   vtcm_norm;
+    size_t                    vtcm_norm_bytes;
+    uint32_t                  norm_group_size;
+    float                     norm_eps;
+    uint8_t                   norm_glu_op;
+    bool                      deinterleave_norm;
+    bool                      aux_is_f16;
+    htp_act_pre_stage_fn_t    pre_fn;
+} htp_mm_act_preop_t;
+
+void htp_mm_act_preop_init(
+        htp_mm_act_preop_t *                pre,
+        const struct htp_ops_context *      octx,
+        const struct htp_mm_kernel_params * kparams,
+        uint32_t                            act_elem_size,
+        uint32_t                            k_block,
+        uint32_t                            k_valid,
+        uint32_t                            m_start);
+
+void htp_mm_act_preop_load(
+        htp_mm_act_preop_t * pre,
+        dma_queue *          dma_q,
+        float *              vtcm_norm,
+        void *               vtcm_tmp);
+
+static inline dma_addr_t htp_mm_act_preop_aux_addr(const htp_mm_act_preop_t * pre, size_t m_row) {
+    return (pre && pre->aux_dma_addr != 0) ? (pre->aux_dma_addr + m_row * pre->aux_row_bytes) : 0;
+}
 
 typedef void (*hmx_glu_store_quad_fn_t)(
         void * restrict dst_ptr,
@@ -491,6 +553,7 @@ typedef struct {
     size_t      scale_bytes;
     bool        scale_per_channel;
     dma_addr_t  act_dma_addr;
+    uint32_t    m_start;
     dma_addr_t  weight;
     int         m;
     int         k;
