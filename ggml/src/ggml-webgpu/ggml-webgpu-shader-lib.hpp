@@ -699,14 +699,18 @@ inline void ggml_webgpu_flash_attn_hash_common_pipeline_key(size_t &            
 
 struct ggml_webgpu_flash_attn_vec_pipeline_key {
     ggml_webgpu_flash_attn_common_pipeline_key common;
+    bool                                       use_sg_matrix = false;
 
-    bool operator==(const ggml_webgpu_flash_attn_vec_pipeline_key & other) const { return common == other.common; }
+    bool operator==(const ggml_webgpu_flash_attn_vec_pipeline_key & other) const {
+        return common == other.common && use_sg_matrix == other.use_sg_matrix;
+    }
 };
 
 struct ggml_webgpu_flash_attn_vec_pipeline_key_hash {
     size_t operator()(const ggml_webgpu_flash_attn_vec_pipeline_key & key) const {
         size_t seed = 0;
         ggml_webgpu_flash_attn_hash_common_pipeline_key(seed, key.common);
+        ggml_webgpu_hash_combine(seed, key.use_sg_matrix);
         return seed;
     }
 };
@@ -732,6 +736,7 @@ struct ggml_webgpu_flash_attn_pipeline_key_hash {
 struct ggml_webgpu_flash_attn_vec_decisions {
     uint32_t kv_tile = 0;
     uint32_t wg_size = 0;
+    uint32_t q_tile  = 1;
 };
 
 struct ggml_webgpu_flash_attn_decisions {
@@ -1021,6 +1026,33 @@ inline bool ggml_webgpu_flash_attn_can_use_subgroup_matrix_path(bool            
                                                                 const ggml_tensor * Q,
                                                                 const ggml_tensor * V) {
     return supports_subgroup_matrix && Q->ne[0] % sg_mat_k == 0 && V->ne[0] % sg_mat_n == 0;
+}
+
+inline bool ggml_webgpu_flash_attn_vec_can_use_sg_matrix(const ggml_webgpu_shader_lib_context &             context,
+                                                         const ggml_webgpu_flash_attn_common_pipeline_key & key) {
+    const ggml_tensor * Q        = context.src0;
+    const int64_t       q_per_kv = Q->ne[2] / context.src1->ne[2];
+    return key.k_direct && key.v_direct && key.k_type == GGML_TYPE_F16 && key.v_type == GGML_TYPE_F16 &&
+           ggml_webgpu_flash_attn_can_use_subgroup_matrix_path(context.supports_subgroup_matrix, context.sg_mat_k,
+                                                               context.sg_mat_n, Q, context.src2) &&
+           (Q->ne[1] * q_per_kv) % context.sg_mat_m == 0;
+}
+
+inline uint32_t ggml_webgpu_flash_attn_get_vec_sg_matrix_kv_tile(
+    const ggml_webgpu_shader_lib_context &             context,
+    const ggml_webgpu_flash_attn_common_pipeline_key & key) {
+    const uint32_t max_kv_tile =
+        ggml_webgpu_flash_attn_max_kv_tile(context.wg_mem_limit_bytes, context.sg_mat_m, context.sg_mat_n,
+                                           key.head_dim_qk, key.head_dim_v, key.has_mask, true);
+    uint32_t kv_tile = std::min(max_kv_tile, context.sg_mat_n * GGML_WEBGPU_FLASH_ATTN_PREFERRED_KV_SG_TILES);
+    // get_alloc_size reserves scratch for the vec KV tile (<= VEC_MAX_KV_TILE), so stay at or above it.
+    while (kv_tile >= GGML_WEBGPU_FLASH_ATTN_VEC_MAX_KV_TILE) {
+        if (GGML_WEBGPU_KV_SEQ_PAD % kv_tile == 0) {
+            return kv_tile;
+        }
+        kv_tile -= context.sg_mat_n;
+    }
+    return 0;
 }
 
 /** Matrix Multiplication **/
@@ -3386,21 +3418,33 @@ class ggml_webgpu_shader_lib {
         ggml_webgpu_flash_attn_vec_pipeline_key key = {};
         key.common = ggml_webgpu_flash_attn_make_common_pipeline_key(context, GGML_WEBGPU_FLASH_ATTN_TILE_KV_VEC_WIDTH,
                                                                      kv_overlap);
+        const uint32_t sg_kv_tile = ggml_webgpu_flash_attn_vec_can_use_sg_matrix(context, key.common) ?
+                                        ggml_webgpu_flash_attn_get_vec_sg_matrix_kv_tile(context, key.common) :
+                                        0;
+        key.use_sg_matrix         = sg_kv_tile != 0;
 
         auto it = flash_attn_vec_pipelines.find(key);
         if (it != flash_attn_vec_pipelines.end()) {
             return it->second;
         }
 
-        ggml_webgpu_flash_attn_vec_decisions decisions = {};
-        decisions.kv_tile = ggml_webgpu_flash_attn_get_vec_kv_tile(context.wg_mem_limit_bytes, key.common.head_dim_qk,
-                                                                   key.common.head_dim_v, key.common.has_mask,
-                                                                   key.common.k_direct, key.common.v_direct);
-        decisions.wg_size = context.max_subgroup_size;
+        const bool use_sg_matrix = key.use_sg_matrix;
 
-        std::string              variant = "flash_attn_vec";
-        std::vector<std::string> defines =
-            ggml_webgpu_flash_attn_common_defines(key.common, variant, 1u, decisions.kv_tile, decisions.wg_size);
+        ggml_webgpu_flash_attn_vec_decisions decisions = {};
+        if (use_sg_matrix) {
+            decisions.q_tile  = context.sg_mat_m;
+            decisions.kv_tile = sg_kv_tile;
+            decisions.wg_size = std::max(context.max_subgroup_size, GGML_WEBGPU_FLASH_ATTN_PREFERRED_WG_SIZE);
+        } else {
+            decisions.kv_tile = ggml_webgpu_flash_attn_get_vec_kv_tile(
+                context.wg_mem_limit_bytes, key.common.head_dim_qk, key.common.head_dim_v, key.common.has_mask,
+                key.common.k_direct, key.common.v_direct);
+            decisions.wg_size = context.max_subgroup_size;
+        }
+
+        std::string              variant = use_sg_matrix ? "flash_attn_vec_sg_mat" : "flash_attn_vec";
+        std::vector<std::string> defines = ggml_webgpu_flash_attn_common_defines(key.common, variant, decisions.q_tile,
+                                                                                 decisions.kv_tile, decisions.wg_size);
         if (key.common.has_mask) {
             defines.push_back("BLK");
             variant.resize(variant.size() - (sizeof("_mask") - 1));
@@ -3412,12 +3456,21 @@ class ggml_webgpu_shader_lib {
         const uint32_t D_lsb   = D & (~(D - 1u));
         d_split                = std::min(std::min(context.min_subgroup_size, 4u), std::max(D_lsb / 4u, 1u));
 
-        defines.push_back(std::string("D_SPLIT=") + std::to_string(d_split));
-        variant += "_dsplit" + std::to_string(d_split);
+        if (use_sg_matrix) {
+            defines.push_back("FOLD_Q_HEADS");
+            defines.push_back("FLASH_ATTN_VEC_SPLIT");
+            defines.push_back("SG_MAT_M=" + std::to_string(context.sg_mat_m));
+            defines.push_back("SG_MAT_N=" + std::to_string(context.sg_mat_n));
+            defines.push_back("SG_MAT_K=" + std::to_string(context.sg_mat_k));
+        } else {
+            defines.push_back(std::string("D_SPLIT=") + std::to_string(d_split));
+            variant += "_dsplit" + std::to_string(d_split);
+        }
 
         auto            pipeline_decisions = std::make_shared<ggml_webgpu_flash_attn_vec_decisions>(decisions);
-        webgpu_pipeline pipeline =
-            ggml_webgpu_create_pipeline(device, preprocessor.preprocess(wgsl_flash_attn_vec_split, defines), variant);
+        webgpu_pipeline pipeline           = ggml_webgpu_create_pipeline(
+            device, preprocessor.preprocess(use_sg_matrix ? wgsl_flash_attn : wgsl_flash_attn_vec_split, defines),
+            variant);
         pipeline.context              = pipeline_decisions;
         flash_attn_vec_pipelines[key] = pipeline;
         return flash_attn_vec_pipelines[key];
