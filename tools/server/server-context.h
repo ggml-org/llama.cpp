@@ -12,6 +12,7 @@
 #include <set>
 
 struct server_context_impl; // private implementation
+struct server_tools;
 struct mtmd_helper_video_decoder; // see mtmd-helper.h
 
 struct server_context_meta {
@@ -147,6 +148,9 @@ struct server_routes {
     // to be used in router mode
     json get_model_info() const;
 
+public:
+    server_tools * tools = nullptr;  // set by server_setup_features, used for runtime prompt injection
+
 private:
     std::unique_ptr<server_res_generator> handle_completions_impl(
             const server_http_req & req,
@@ -162,6 +166,9 @@ private:
     std::unique_ptr<server_res_generator> handle_rerank_impl(const server_http_req & req);
     std::unique_ptr<server_res_generator> handle_tts_impl(const server_http_req & req, json body);
     std::unique_ptr<server_res_generator> handle_count_tokens(const server_http_req & req, task_response_type res_type);
+
+    // inject runtime instructions as a system message when tools+runtime are configured
+    void inject_runtime_prompt(json & body) const;
 
     // using unique_ptr to allow late initialization of const
     std::unique_ptr<const server_context_meta> meta;

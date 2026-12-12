@@ -265,6 +265,7 @@ static bool server_setup_features(
         const common_params & params,
         server_mcp & mcp_mgr,
         server_tools & tools,
+        server_routes & routes,
         server_role_type role_type) {
     // return 403 for disabled features
     server_http_context::handler_t res_403 = [](const server_http_req &) {
@@ -324,7 +325,8 @@ static bool server_setup_features(
 
     if (!params.server_tools.empty() || !mcp_mgr.empty()) {
         try {
-            tools.setup(params.server_tools, mcp_mgr, params.server_tools_runtime);
+            tools.setup(params.server_tools, mcp_mgr, params.server_tools_runtime,
+                        params.server_tools_runtime_prompt);
         } catch (const std::exception & e) {
             SRV_ERR("tools setup failed: %s\n", e.what());
             return false;
@@ -344,6 +346,7 @@ static bool server_setup_features(
         if (!mcp_mgr.empty()) {
             warn_names.push_back("MCP servers (experimental)");
         }
+        routes.tools = &tools;
     } else {
         ctx_http.get ("/tools",           ex_wrapper(res_403));
         ctx_http.post("/tools",           ex_wrapper(res_403));
@@ -634,7 +637,7 @@ static int server_run_router(common_params & params, int argc, char ** argv, con
     };
     register_router_routes(ctx_http);
 
-    if (!server_setup_features(ctx_http, params, mcp_mgr, tools, SERVER_ROLE_ROUTER)) {
+    if (!server_setup_features(ctx_http, params, mcp_mgr, tools, routes, SERVER_ROLE_ROUTER)) {
         return 1;
     }
 
@@ -780,7 +783,7 @@ static int server_run_instance(common_params & params, server_role & role, commo
         })));
     }
 
-    if (!server_setup_features(ctx_http, params, mcp_mgr, tools, SERVER_ROLE_INSTANCE)) {
+    if (!server_setup_features(ctx_http, params, mcp_mgr, tools, routes, SERVER_ROLE_INSTANCE)) {
         return 1;
     }
 

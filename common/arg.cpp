@@ -3468,6 +3468,17 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_TOOLS_RUNTIME"));
     add_opt(common_arg(
+        {"--tools-runtime-prompt"}, "FILE",
+        "path to a file containing runtime instructions for tools; injected into system prompt when --tools and --tools-runtime are set",
+        [](common_params & params, const std::string & value) {
+            params.server_tools_runtime_prompt = read_file(value);
+            if (!params.server_tools_runtime_prompt.empty() &&
+                params.server_tools_runtime_prompt.back() == '\n') {
+                params.server_tools_runtime_prompt.pop_back();
+            }
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_TOOLS_RUNTIME_PROMPT"));
+    add_opt(common_arg(
         {"--allow-unauthenticated-tools"},
         "allow server tools, MCP servers or MCP proxy on a non-loopback address without an API key - only for trusted networks (default: disabled)",
         [](common_params & params) {
