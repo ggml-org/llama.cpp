@@ -140,5 +140,5 @@ def test_chat_input_audio_no_audio_model():
             {"type": "input_audio", "input_audio": {"data": base64.b64encode(make_wav()).decode(), "format": "wav"}},
         ]}],
     })
-    assert res.status_code != 200
+    assert res.status_code == 400
     assert "audio input is not supported" in res.body["error"]["message"]

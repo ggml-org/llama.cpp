@@ -136,7 +136,7 @@ def test_embedding_invalid_input(input):
     global server
     server.start()
     res = server.make_request("POST", "/v1/embeddings", data={"input": input})
-    assert res.status_code != 200
+    assert res.status_code == 400
 
 
 def test_embedding_pooling_mean():
