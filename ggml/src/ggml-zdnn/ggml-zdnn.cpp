@@ -95,8 +95,11 @@ static int64_t ggml_zdnn_mul_mat_min_batch(ggml_type type, int32_t n_threads) {
     }
 }
 
+static ggml_backend_buffer_type_t ggml_backend_zdnn_buffer_from_ptr_type(void);
+
 static bool ggml_zdnn_is_tensor_own(const ggml_tensor * tensor) {
-    return tensor->buffer != nullptr && tensor->buffer->buft == ggml_backend_zdnn_buffer_type();
+    return tensor->buffer != nullptr && (tensor->buffer->buft == ggml_backend_zdnn_buffer_type() ||
+                                         tensor->buffer->buft == ggml_backend_zdnn_buffer_from_ptr_type());
 }
 
 static bool ggml_zdnn_supports_op(const ggml_backend_zdnn_device_context * ctx_dev, const ggml_tensor * op) {
@@ -314,7 +317,7 @@ static enum ggml_status ggml_backend_zdnn_buffer_init_tensor(ggml_backend_buffer
     zdnn_buffer->extra = nullptr;
     snprintf(zdnn_buffer->name, GGML_MAX_NAME, "%s", tensor->name);
 
-    ggml_zdnn_init_tensor(zdnn_buffer.get(), tensor);
+    ggml_zdnn_init_tensor(zdnn_buffer.get(), tensor, buffer->buft == ggml_backend_zdnn_buffer_from_ptr_type());
     tensor->extra = zdnn_buffer.get();
 
     switch (tensor->op) {
@@ -553,6 +556,36 @@ ggml_backend_buffer_type_t ggml_backend_zdnn_buffer_type(void) {
 }
 
 //
+// mapped buffer type
+//
+
+static const char * ggml_backend_zdnn_buffer_from_ptr_type_get_name(ggml_backend_buffer_type_t buft) {
+    return GGML_ZDNN_NAME "_Mapped";
+
+    GGML_UNUSED(buft);
+}
+
+// the ztensors of mapped buffers are allocated outside of the buffer
+static ggml_backend_buffer_type_t ggml_backend_zdnn_buffer_from_ptr_type(void) {
+    static ggml_backend_buffer_type ggml_backend_buffer_type_zdnn_from_ptr = {
+        /* .iface   = */ {
+            /* .get_name            = */ ggml_backend_zdnn_buffer_from_ptr_type_get_name,
+            /* .alloc_buffer        = */ ggml_backend_zdnn_buffer_type_alloc_buffer,
+            /* .alloc_buffer_n      = */ NULL,
+            /* .get_alignment       = */ ggml_backend_zdnn_buffer_type_get_alignment,
+            /* .get_max_size        = */ NULL,
+            /* .get_alloc_size      = */ NULL,  // defaults to ggml_nbytes
+            /* .get_alloc_size_n    = */ NULL,
+            /* .is_host             = */ ggml_backend_zdnn_buffer_type_is_host,
+        },
+        /* .device  = */ &g_ggml_backend_zdnn_device,
+        /* .context = */ NULL,
+    };
+
+    return &ggml_backend_buffer_type_zdnn_from_ptr;
+}
+
+//
 // backend
 //
 
@@ -639,7 +672,7 @@ static void ggml_backend_zdnn_device_get_props(ggml_backend_dev_t dev, ggml_back
     props->caps = {
         /* .async                 = */ false,
         /* .host_buffer           = */ false,
-        /* .buffer_from_host_ptr  = */ false,
+        /* .buffer_from_host_ptr  = */ true,
         /* .events                = */ false,
         /* .mmap_support          = */ true,
         /* .fast_async_host_input = */ false,
@@ -672,6 +705,25 @@ static ggml_backend_buffer_type_t ggml_backend_zdnn_device_get_buffer_type(ggml_
     GGML_UNUSED(dev);
 }
 
+static ggml_backend_buffer_t ggml_backend_zdnn_device_buffer_from_host_ptr(ggml_backend_dev_t dev, void * ptr, size_t size, size_t max_tensor_size) {
+    ggml_backend_zdnn_buffer_context * ctx = new ggml_backend_zdnn_buffer_context();
+
+    ctx->all_data  = ptr;
+    ctx->all_size  = size;
+    ctx->owned     = false;
+    ctx->n_buffers = 1;
+
+    std::unique_ptr<ggml_backend_zdnn_buffer> zdnn_buffer = std::make_unique<ggml_backend_zdnn_buffer>();
+    zdnn_buffer->data = ptr;
+    zdnn_buffer->size = size;
+    ctx->buffers.push_back(std::move(zdnn_buffer));
+
+    return ggml_backend_buffer_init(ggml_backend_zdnn_buffer_from_ptr_type(), ggml_backend_zdnn_buffer_i, ctx, size);
+
+    GGML_UNUSED(dev);
+    GGML_UNUSED(max_tensor_size);
+}
+
 static bool ggml_backend_zdnn_device_supports_op(ggml_backend_dev_t dev, const ggml_tensor * op) {
     ggml_backend_zdnn_device_context * ctx_dev = (ggml_backend_zdnn_device_context *) dev->context;
 
@@ -693,7 +745,7 @@ static ggml_backend_device_i ggml_backend_zdnn_device_i = {
     /* .init_backend         = */ ggml_backend_zdnn_device_init,
     /* .get_buffer_type      = */ ggml_backend_zdnn_device_get_buffer_type,
     /* .get_host_buffer_type = */ NULL,
-    /* .buffer_from_host_ptr = */ NULL,
+    /* .buffer_from_host_ptr = */ ggml_backend_zdnn_device_buffer_from_host_ptr,  // for mmap support
     /* .supports_op          = */ ggml_backend_zdnn_device_supports_op,
     /* .supports_buft        = */ ggml_backend_zdnn_device_supports_buft,
     /* .offload_op           = */ NULL,

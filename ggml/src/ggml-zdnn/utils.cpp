@@ -228,7 +228,7 @@ void ggml_zdnn_init_tensor_desc(zdnn_tensor_desc & pre_tfm_desc,
     ZDNN_CHECK(zdnn_generate_transformed_desc(&pre_tfm_desc, &tfm_desc));
 }
 
-void ggml_zdnn_init_tensor(ggml_backend_zdnn_buffer * buffer, const ggml_tensor * tensor) {
+void ggml_zdnn_init_tensor(ggml_backend_zdnn_buffer * buffer, const ggml_tensor * tensor, bool mapped) {
     ggml_zdnn_init_tensor_desc(buffer->pre_tfm_desc, buffer->tfm_desc, tensor);
 
     if (ggml_is_quantized(tensor->type)) {
@@ -238,10 +238,13 @@ void ggml_zdnn_init_tensor(ggml_backend_zdnn_buffer * buffer, const ggml_tensor 
         buffer->channel_scales.resize(tensor->ne[0]);
 
         zdnn_init_quantized_ztensor(&buffer->pre_tfm_desc, &buffer->tfm_desc, 1.0f, 0.0f, &buffer->ztensor);
-    } else if (ggml_zdnn_ztensor_in_alloc(tensor)) {
-        zdnn_init_ztensor(&buffer->pre_tfm_desc, &buffer->tfm_desc, &buffer->ztensor);
     } else {
-        ZDNN_CHECK(zdnn_init_ztensor_with_malloc(&buffer->pre_tfm_desc, &buffer->tfm_desc, &buffer->ztensor));
+        zdnn_init_ztensor(&buffer->pre_tfm_desc, &buffer->tfm_desc, &buffer->ztensor);
+    }
+
+    // mapped buffers are read-only and have no room for the ztensor
+    if (mapped || !ggml_zdnn_ztensor_in_alloc(tensor)) {
+        ZDNN_CHECK(zdnn_allochelper_ztensor(&buffer->ztensor));
         return;
     }
 

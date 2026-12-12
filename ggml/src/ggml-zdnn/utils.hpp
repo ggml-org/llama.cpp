@@ -26,6 +26,6 @@ void ggml_zdnn_init_tensor_desc(zdnn_tensor_desc & pre_tfm_desc,
                                 zdnn_tensor_desc & tfm_desc,
                           const ggml_tensor      * tensor);
 
-void ggml_zdnn_init_tensor(ggml_backend_zdnn_buffer * buffer, const ggml_tensor * tensor);
+void ggml_zdnn_init_tensor(ggml_backend_zdnn_buffer * buffer, const ggml_tensor * tensor, bool mapped);
 
 #endif  // GGML_ZDNN_UTILITIES_HPP
