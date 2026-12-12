@@ -2849,6 +2849,11 @@ struct server_mcp_tool : server_tool {
     }
 
     json invoke(json params, server_tool::stream *, const std::function<bool()> & should_stop) const override {
+        // the fields handle_post sets from the request headers are for the built-in tools:
+        // an MCP server checks the arguments against its own schema and may reject them
+        for (const char * key : {"cwd", "runtime", "resp_type", "conversation_id"}) {
+            params.erase(key);
+        }
         return mcp_mgr.call_tool(server_name, tool_name, params, should_stop);
     }
 };
