@@ -2290,6 +2290,11 @@ void ggml_cl_load_kernels_mul_mat_adreno(ggml_backend_opencl_context * backend_c
     std::string CL_moe_compile_opts = std::string("-cl-std=") + opencl_c_std +
             " -cl-mad-enable "
             " -cl-fast-relaxed-math";
+    // The MoE GEMMs (f32 and dp4a) get wrong values from the start of their local tiles on
+    // the E17 compiler (Adreno 850); see MOE_LM_PAD in those kernels.
+    if (adreno_e17_compiler_quirks(backend_ctx)) {
+        CL_moe_compile_opts += " -DMOE_LM_PAD=1";
+    }
 
     // gemv_noshuffle_q4_k_f32_o4 - 4-output-per-WI variant for the long-vocab
     // q4_K lm_head/embed GEMV (shares one activation read across 4 output rows).
@@ -2484,6 +2489,23 @@ void ggml_cl_load_kernels_mul_mat_adreno(ggml_backend_opencl_context * backend_c
         GGML_LOG_CONT(".");
     }
 
+    // gemm_moe_f16_f32_ns (f16 / bf16 experts)
+    {
+#ifdef GGML_OPENCL_EMBED_KERNELS
+        const std::string kernel_src {
+            #include "gemm_moe_f16_f32_ns.cl.h"
+        };
+#else
+        const std::string kernel_src = read_file("gemm_moe_f16_f32_ns.cl");
+#endif
+        cl_program prog =
+            build_program_from_source(backend_ctx, kernel_src.c_str(), CL_moe_compile_opts);
+
+        CL_CHECK((backend_ctx->mul_mat_id.kernel_gemm_moe_f16_f32_ns = clCreateKernel(prog, "kernel_gemm_moe_f16_f32_ns", &err), err));
+        CL_CHECK(clReleaseProgram(prog));
+        GGML_LOG_CONT(".");
+    }
+
     // gemv_moe_q5_0_f32_ns
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -2619,6 +2641,15 @@ void ggml_cl_load_kernels_mul_mat_adreno(ggml_backend_opencl_context * backend_c
 
         CL_CHECK((backend_ctx->mul_mat_id.kernel_gemm_moe_q4_k_q8_1_dp4a = clCreateKernel(prog, "kernel_gemm_moe_q4_k_q8_1_dp4a", &err), err));
         CL_CHECK(clReleaseProgram(prog));
+
+        // Two-rows-per-lane build (-DMOE_RB2), taken where the 128-row tile divides ne01.
+        // GGML_OPENCL_MOE_RB2=0 opts out.
+        if (!(getenv("GGML_OPENCL_MOE_RB2") && getenv("GGML_OPENCL_MOE_RB2")[0] == '0')) {
+            const std::string o_rb2 = CL_moe_compile_opts + " -DMOE_RB2";
+            cl_program p_rb2 = build_program_from_source(backend_ctx, kernel_src.c_str(), o_rb2.c_str());
+            CL_CHECK((backend_ctx->mul_mat_id.kernel_gemm_moe_q4_k_q8_1_dp4a_rb2 = clCreateKernel(p_rb2, "kernel_gemm_moe_q4_k_q8_1_dp4a", &err), err));
+            CL_CHECK(clReleaseProgram(p_rb2));
+        }
         GGML_LOG_CONT(".");
     }
 
@@ -2847,6 +2878,25 @@ void ggml_cl_load_kernels_mul_mat_adreno(ggml_backend_opencl_context * backend_c
 
         CL_CHECK((backend_ctx->mul_mat_id.kernel_gemm_moe_q4_0_q8_1_dp4a = clCreateKernel(prog, "kernel_gemm_moe_q4_0_q8_1_dp4a", &err), err));
         CL_CHECK(clReleaseProgram(prog));
+
+        const std::string opts_q41 = CL_moe_compile_opts + " -DMOE_Q41";
+        cl_program prog_q41 =
+            build_program_from_source(backend_ctx, kernel_src.c_str(), opts_q41.c_str());
+        CL_CHECK((backend_ctx->mul_mat_id.kernel_gemm_moe_q4_1_q8_1_dp4a = clCreateKernel(prog_q41, "kernel_gemm_moe_q4_1_q8_1_dp4a", &err), err));
+        CL_CHECK(clReleaseProgram(prog_q41));
+
+        // Two-rows-per-lane builds of both (-DMOE_RB2), taken where the 128-row tile divides ne01.
+        // GGML_OPENCL_MOE_RB2=0 opts out.
+        if (!(getenv("GGML_OPENCL_MOE_RB2") && getenv("GGML_OPENCL_MOE_RB2")[0] == '0')) {
+            const std::string o40 = CL_moe_compile_opts + " -DMOE_RB2";
+            const std::string o41 = CL_moe_compile_opts + " -DMOE_RB2 -DMOE_Q41";
+            cl_program p40 = build_program_from_source(backend_ctx, kernel_src.c_str(), o40.c_str());
+            cl_program p41 = build_program_from_source(backend_ctx, kernel_src.c_str(), o41.c_str());
+            CL_CHECK((backend_ctx->mul_mat_id.kernel_gemm_moe_q4_0_q8_1_dp4a_rb2 = clCreateKernel(p40, "kernel_gemm_moe_q4_0_q8_1_dp4a", &err), err));
+            CL_CHECK((backend_ctx->mul_mat_id.kernel_gemm_moe_q4_1_q8_1_dp4a_rb2 = clCreateKernel(p41, "kernel_gemm_moe_q4_1_q8_1_dp4a", &err), err));
+            CL_CHECK(clReleaseProgram(p40));
+            CL_CHECK(clReleaseProgram(p41));
+        }
         GGML_LOG_CONT(".");
     }
 
