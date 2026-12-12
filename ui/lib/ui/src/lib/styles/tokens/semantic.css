@@ -44,6 +44,9 @@
 	--line-control: var(--neutral-300);
 	--line-focus: var(--neutral-400);
 	--line-danger: var(--fill-danger);
+	/* a line that separates content (under a header, beside a sidebar, between rows and menu items): the edge of
+	   a raised surface, quieter than line-default, so it reads as part of the frame */
+	--line-divider: var(--edge-raised);
 
 	/* status: a fill per meaning (dots, lamps, solid marks), brighter than its text colour, and a soft surface and
 	   line mixed from the fill (in oklab, so the hue holds). The two shares are the only part a theme sets */
@@ -159,6 +162,7 @@
 	--line-field: var(--white-a30);
 	--line-control: var(--white-a12);
 	--line-focus: var(--neutral-500);
+	--line-divider: var(--edge-raised);
 
 	/* the dark status fills, and a larger share of them in the soft surfaces and lines */
 	--fill-success: var(--green-450);

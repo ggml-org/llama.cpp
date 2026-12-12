@@ -567,10 +567,11 @@ static __device__ __forceinline__ T warp_reduce_sum_impl(T x) {
 template<int width = WARP_SIZE, bool only_lane0_is_used = false>
 static __device__ __forceinline__ int warp_reduce_sum(int x) {
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE
-    return __reduce_add_sync(GGML_CUDA_FULL_THREAD_MASK, x);
-#else
-    return warp_reduce_sum_impl<int, width, only_lane0_is_used>(x);
+    if (width == WARP_SIZE) {
+        return __reduce_add_sync(GGML_CUDA_FULL_THREAD_MASK, x);
+    }
 #endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE
+    return warp_reduce_sum_impl<int, width, only_lane0_is_used>(x);
 }
 
 template<int width = WARP_SIZE, bool only_lane0_is_used = false>
@@ -1466,6 +1467,9 @@ struct ggml_tensor_extra_gpu {
 struct ggml_cuda_graph;
 struct ggml_cuda_stream_context;
 
+// defined in internal-ops.cuh
+struct ggml_cuda_internal_async;
+
 struct ggml_backend_cuda_context {
     int device;
     std::string name;
@@ -1503,6 +1507,7 @@ struct ggml_backend_cuda_context {
     explicit ggml_backend_cuda_context(int device);
 
     std::unique_ptr<ggml_cuda_stream_context> concurrent_stream_context;
+    std::unique_ptr<ggml_cuda_internal_async> internal_async;
 
     ~ggml_backend_cuda_context();
 

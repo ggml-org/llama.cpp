@@ -895,6 +895,11 @@ static bool is_qwen3_asr_template(const std::string & src) {
     return src.find("<asr_text>") != std::string::npos;
 }
 
+// Cohere Transcribe 2: the decoder prompt, the system turn selects the transcript mode and the language
+static bool is_cohere_asr_template(const std::string & src) {
+    return src.find("<|startofcontext|><|startoftranscript|>") != std::string::npos;
+}
+
 // LFM3-Audio: language code -> name
 static std::string lfm3_language_name(const std::string & language) {
     static const std::map<std::string, std::string> names = {
@@ -945,6 +950,12 @@ common_chat_prompt_preset common_chat_get_asr_prompt(const common_chat_templates
             // Context belongs in the system turn and the user turn is audio only.
             // Language is detected from the audio, so do not append it to the user text.
             asr_preset.system       = context;
+            asr_preset.user         = "";
+            asr_preset.has_context  = true;
+            asr_preset.has_language = true;
+        } else if (is_cohere_asr_template(src)) {
+            // no language = auto detect, the model takes no context
+            asr_preset.system       = "<|verbatim|><|" + (language.empty() ? std::string("unklang") : string_lower(language)) + "|>";
             asr_preset.user         = "";
             asr_preset.has_context  = true;
             asr_preset.has_language = true;

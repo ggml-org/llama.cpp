@@ -12,6 +12,31 @@
 // float4 form (vector ternaries need select()).
 //------------------------------------------------------------------------------
 
+// Adreno expm1 loses relative precision near zero. Use the Taylor series up to x^8 for |x| <= 0.5.
+inline float expm1_acc(float x) {
+    float p = 1.0f / 40320.0f;
+    p = p * x + 1.0f / 5040.0f;
+    p = p * x + 1.0f / 720.0f;
+    p = p * x + 1.0f / 120.0f;
+    p = p * x + 1.0f / 24.0f;
+    p = p * x + 1.0f / 6.0f;
+    p = p * x + 1.0f / 2.0f;
+    p = p * x + 1.0f;
+    return fabs(x) <= 0.5f ? x * p : expm1(x);
+}
+
+inline float4 expm1_acc4(float4 x) {
+    float4 p = (float4)(1.0f / 40320.0f);
+    p = p * x + 1.0f / 5040.0f;
+    p = p * x + 1.0f / 720.0f;
+    p = p * x + 1.0f / 120.0f;
+    p = p * x + 1.0f / 24.0f;
+    p = p * x + 1.0f / 6.0f;
+    p = p * x + 1.0f / 2.0f;
+    p = p * x + 1.0f;
+    return select(expm1(x), x * p, fabs(x) <= 0.5f);
+}
+
 #define UNARY_EXT(NAME, SEXPR, VEXPR)                                           \
 kernel void kernel_##NAME##_f32(                                               \
         global const float * src0, ulong offset0,                             \
@@ -77,7 +102,7 @@ kernel void kernel_##NAME##_f16_nc(                                       \
 UNARY_EXT(log,          log(x),                                            log(x))
 UNARY_EXT(sgn,          sign(x),                                           sign(x))
 UNARY_EXT(step,         x > 0.0f ? 1.0f : 0.0f,                            select((float4)0.0f, (float4)1.0f, x > 0.0f))
-UNARY_EXT(elu,          x > 0.0f ? x : expm1(x),                           select(expm1(x), x, x > 0.0f))
+UNARY_EXT(elu,          x > 0.0f ? x : expm1_acc(x),                       select(expm1_acc4(x), x, x > 0.0f))
 UNARY_EXT(hardswish,    x * fmin(1.0f, fmax(0.0f, (x + 3.0f) / 6.0f)),     x * fmin((float4)1.0f, fmax((float4)0.0f, (x + 3.0f) / 6.0f)))
 UNARY_EXT(hardsigmoid,  fmin(1.0f, fmax(0.0f, (x + 3.0f) / 6.0f)),         fmin((float4)1.0f, fmax((float4)0.0f, (x + 3.0f) / 6.0f)))
 UNARY_EXT(floor,        floor(x),                                          floor(x))

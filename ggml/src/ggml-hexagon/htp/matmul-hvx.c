@@ -3,6 +3,7 @@
 #include "ggml-common.h"
 #include "hvx-mm-kernels-tiled.h"
 #include "hvx-mm-kernels-float.h"
+#include "hvx-mm-kernels-smallk.h"
 
 #define htp_matmul_preamble                                                          \
     struct htp_mm_context * mmctx                      = data;                       \
@@ -1682,6 +1683,7 @@ static int hvx_mm_init_tiled_vec_dot(struct htp_mm_context * mmctx, enum htp_dat
             mmctx->vec_dot_32x2 = tiled_vec_dot_q2_0_32x2;
             return 0;
         case HTP_TYPE_IQ4_NL:
+        case HTP_TYPE_IQ4_XS:
             mmctx->type         = "iq4nl_tiled-f32";
             mmctx->vec_dot_32x1 = tiled_vec_dot_iq4nl_32x1;
             mmctx->vec_dot_32x2 = tiled_vec_dot_iq4nl_32x2;

@@ -3378,6 +3378,20 @@ static inline void hvx_vec_gelu_quick_pair_f16_f32(HVX_Vector u_lo,
     *y_hi = hvx_vec_mul_f32_f32(u_hi, Q6_V_hi_W(sp));
 }
 
+static inline void hvx_vec_tanh_pair_f16_f32(HVX_Vector u_lo,
+                                             HVX_Vector u_hi,
+                                             HVX_Vector * restrict y_lo,
+                                             HVX_Vector * restrict y_hi) {
+    const HVX_Vector c_two  = hvx_vec_splat_f32(2.0f);
+    const HVX_Vector c_neg1 = hvx_vec_splat_f32(-1.0f);
+    HVX_Vector in_lo = hvx_vec_clamp_sig_f16_f32(hvx_vec_mul_f32_f32(u_lo, c_two));
+    HVX_Vector in_hi = hvx_vec_clamp_sig_f16_f32(hvx_vec_mul_f32_f32(u_hi, c_two));
+    HVX_Vector s_f16 = hvx_vec_fast_sigmoid_f16(hvx_vec_f32_to_f16_shuff(in_lo, in_hi));
+    HVX_VectorPair sp = hvx_vec_f16_to_f32_shuff(s_f16);
+    *y_lo = hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32(Q6_V_lo_W(sp), c_two), c_neg1);
+    *y_hi = hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32(Q6_V_hi_W(sp), c_two), c_neg1);
+}
+
 #define DEFINE_UNARY_SCALE_BIAS_FNS_EX(NAME, VEC_ATTR, VEC_FN, PAIR_F16_FN)                                            \
     static VEC_ATTR HVX_Vector unary_vec_##NAME##_scale_bias_f32(                                                      \
         HVX_Vector x,                                                                                                  \
@@ -3500,7 +3514,7 @@ DEFINE_UNARY_SCALE_BIAS_FNS(gelu,             inline,                    __attri
 DEFINE_UNARY_SCALE_BIAS_FNS_EX(gelu_quick,    inline,                    hvx_vec_gelu_quick_f32_inline, hvx_vec_gelu_quick_pair_f16_f32)
 DEFINE_UNARY_SCALE_BIAS_FNS(gelu_erf,         __attribute__((noinline)), __attribute__((noinline)), hvx_vec_gelu_erf_f32)
 DEFINE_UNARY_SCALE_BIAS_FNS(softplus,         __attribute__((noinline)), __attribute__((noinline)), hvx_vec_softplus_f32_inline)
-DEFINE_UNARY_SCALE_BIAS_FNS(tanh,             inline,                    __attribute__((noinline)), hvx_vec_tanh_f32)
+DEFINE_UNARY_SCALE_BIAS_FNS_EX(tanh,          inline,                    hvx_vec_tanh_f32,             hvx_vec_tanh_pair_f16_f32)
 
 static void abs_f32(const void * restrict src,
                     void * restrict dst,

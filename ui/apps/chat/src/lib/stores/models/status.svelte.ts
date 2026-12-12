@@ -775,6 +775,11 @@ export class ModelStatusManager {
 			this.loadProgress.delete(model);
 		}
 
+		// an instance killed while it downloads its files never sends the download result
+		if (status === ServerModelStatus.UNLOADED) {
+			this.downloadProgress.delete(model);
+		}
+
 		if (status === ServerModelStatus.LOADED) {
 			void this.host.props.updateModelModalities(model);
 		}
@@ -866,7 +871,10 @@ export class ModelStatusManager {
 		await ModelsService.watchModelEvents(signal, (event) => this.applyStatusEvent(event));
 	}
 
-	private setPausedDownload(repoWithTag: string, progress: ModelDownloadFilesProgress | null): void {
+	private setPausedDownload(
+		repoWithTag: string,
+		progress: ModelDownloadFilesProgress | null
+	): void {
 		this.pausedDownloads.set(repoWithTag, progress);
 	}
 

@@ -8,7 +8,7 @@
  */
 
 // API utilities
-export { getAuthHeaders, getJsonHeaders, sanitizeHeaders } from './api-headers';
+export { getAuthHeaders, getJsonHeaders } from './api-headers';
 export { ApiError, apiDelete, apiFetch, apiFetchWithParams, apiPost } from './api-fetch';
 export { withBase } from './base-path';
 export { getServerBase, loadServerConfig, serverUrl, setServerBase } from './server-config';
@@ -69,7 +69,7 @@ export {
 export { revealSetting, searchSettingsSections, SETTING_ROW_ATTRIBUTE } from './settings-search';
 
 // CORS Proxy
-export { buildProxiedIconUrl, buildProxiedUrl, buildProxiedHeaders } from './cors-proxy';
+export { buildProxiedUrl } from './cors-proxy';
 
 // URL utilities
 export { extractRootDomain, sanitizeExternalUrl, canonicalizeServerUrl } from './url';
@@ -120,6 +120,7 @@ export {
 	getFileTypeCategory,
 	getFileTypeCategoryByExtension,
 	getFileTypeByExtension,
+	getAttachableMimeTypeByExtension,
 	isFileTypeSupported
 } from './file-type';
 
@@ -147,7 +148,7 @@ export { shouldTypeToFocus } from './type-to-focus';
 export { maskInlineLaTeX, preprocessLaTeX } from './latex-protection';
 
 // Modality file validation utilities
-export { filterFilesByModalities } from './modality-file-validation';
+export { filterFilesByModalities, isFileTypeSupportedByModel } from './modality-file-validation';
 
 // Model name utilities
 export {
@@ -197,26 +198,8 @@ export { extractSseDataPayload, parseSseJsonStream, splitSseRecords } from './ss
 // Stream session identity (conversation-id based)
 export { streamIdentity } from './stream-identity';
 
-// MCP utilities
-export {
-	detectMcpTransportFromUrl,
-	parseMcpServerSettings,
-	getMcpLogLevelIcon,
-	getMcpLogLevelClass,
-	isImageMimeType,
-	parseResourcePath,
-	getDisplayName,
-	getResourceDisplayName,
-	isCodeResource,
-	isImageResource,
-	getResourceIcon,
-	getResourceTextContent,
-	getResourceBlobContent,
-	downloadResourceContent,
-	getMcpIconUrl,
-	getMcpServerFaviconFallback,
-	getMcpServerLabel
-} from './mcp';
+// MCP server settings
+export { parseMcpServerSettings } from './mcp';
 
 // URI Template utilities
 export {
@@ -271,6 +254,7 @@ export { runFolderSearch, runGlobSearch, runGlobSearchWithChildren } from './glo
 // Mention-token detection (for the `@`-triggered file/folder mention picker)
 export {
 	findMentionToken,
+	isMentionDismissed,
 	takeMentionDismissSnapshot,
 	type MentionDismissSnapshot
 } from './mention-token';
@@ -278,6 +262,7 @@ export {
 // Slash-command token detection (for the `/`-triggered command picker)
 export {
 	type CommandToken,
+	cwdArgumentAtCaret,
 	findCommandToken,
 	insertCwdCommand,
 	isCommandDismissed,
@@ -348,20 +333,6 @@ export {
 
 // Cache utilities
 export { TTLCache } from './cache-ttl';
-
-// Redaction utilities
-export { redactValue } from './redact';
-
-// Request inspection utilities
-export {
-	getRequestUrl,
-	getRequestMethod,
-	getRequestBody,
-	summarizeRequestBody,
-	formatDiagnosticErrorMessage,
-	extractJsonRpcMethods,
-	type RequestBodySummary
-} from './request-helpers';
 
 // Abort signal utilities
 export {
