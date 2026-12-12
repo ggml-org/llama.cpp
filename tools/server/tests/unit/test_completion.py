@@ -695,6 +695,64 @@ def test_cancel_request():
     raise AssertionError("slot is still processing after the request was cancelled")
 
 
+def _start_endless_stream():
+    # context shift keeps the generation running until the connection is closed
+    res = requests.post(server.make_url("/completion"), json={
+        "prompt": "I believe the meaning of life is",
+        "ignore_eos": True,
+        "stream": True,
+    }, stream=True, timeout=10)
+    assert res.status_code == 200
+    # keep the iterator alive, the connection closes when it is collected
+    lines = res.iter_lines()
+    next(lines) # the slot is busy from here
+    return res, lines
+
+
+def test_stream_headers_sent_while_queued():
+    global server
+    server.n_ctx = 4096
+    server.n_predict = -1
+    server.n_slots = 1
+    server.enable_ctx_shift = True
+    server.start()
+    busy, _busy_lines = _start_endless_stream()
+    try:
+        # the slot is busy, but headers and pings must arrive right away
+        res = requests.post(server.make_url("/completion"), json={
+            "prompt": "Once upon a time",
+            "stream": True,
+            "sse_ping_interval": 1,
+        }, stream=True, timeout=30)
+        assert res.status_code == 200
+        assert res.headers["Content-Type"].startswith("text/event-stream")
+        lines = res.iter_lines()
+        assert next(lines) == b":"
+        res.close()
+    finally:
+        busy.close()
+
+
+def test_stream_invalid_request_rejected_while_queued():
+    global server
+    server.n_ctx = 512
+    server.n_predict = -1
+    server.n_slots = 1
+    server.enable_ctx_shift = True
+    server.start()
+    busy, _busy_lines = _start_endless_stream()
+    try:
+        # the error is returned as HTTP status, without waiting for the slot
+        res = requests.post(server.make_url("/completion"), json={
+            "prompt": "I believe the meaning of life is" * 100,
+            "stream": True,
+        }, timeout=5)
+        assert res.status_code == 400
+        assert res.json()["error"]["type"] == "exceed_context_size_error"
+    finally:
+        busy.close()
+
+
 # this test exercises the host-memory prompt cache
 # ref: https://github.com/ggml-org/llama.cpp/pull/16391
 # ref: https://github.com/ggml-org/llama.cpp/pull/17078
