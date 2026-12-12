@@ -1,7 +1,7 @@
 import { isIMEComposing } from './is-ime-composing';
+import { EDITING_HOST_SELECTOR } from '#lib/constants/index.ts';
 
-const EDITABLE_SELECTOR =
-	'input, textarea, select, [contenteditable]:not([contenteditable="false"])';
+const EDITABLE_SELECTOR = `input, textarea, select, ${EDITING_HOST_SELECTOR}`;
 // widgets that take typed letters themselves (typeahead) or trap focus
 const KEY_CAPTURING_SELECTOR =
 	'[role="dialog"], [role="alertdialog"], [role="menu"], [role="listbox"]';
