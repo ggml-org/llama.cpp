@@ -253,3 +253,33 @@ void reduce_result(FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const in uint32_t d_offs
 #endif
 }
 #endif
+
+// Row groups: with less superblocks per row than groups of 16 threads, group g computes the rows g%row_groups + n*row_groups.
+// temp[j][n] holds the partial sum of the row rs + n*row_groups. Move it to the slot of that row and reduce.
+#define MMV_MOVE_ROW_GROUPS(G)                                                       \
+    [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {                                 \
+        [[unroll]] for (uint r = 0; r < NUM_ROWS; ++r) {                             \
+            rows[j][r] = (r % G == rs) ? temp[j][r / G] : FLOAT_TYPE(0);              \
+        }                                                                            \
+    }
+
+void reduce_result_row_groups(const in FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const in uint row_groups, const in uint rs, const in uint32_t d_offset, const in uint32_t first_row, const in uint32_t tid) {
+    FLOAT_TYPE rows[NUM_COLS][NUM_ROWS];
+    if (row_groups == 2) {
+        MMV_MOVE_ROW_GROUPS(2)
+    } else if (row_groups == 4) {
+        MMV_MOVE_ROW_GROUPS(4)
+    } else {
+        MMV_MOVE_ROW_GROUPS(8)
+    }
+    reduce_result(rows, d_offset, first_row, NUM_ROWS, tid);
+}
+
+// the number of row groups for a full workgroup of NUM_ROWS rows, 1 if every group of 16 threads has a superblock of each row
+uint mmv_row_groups(const uint num_blocks_per_row, const uint it_size, const uint num_rows) {
+    if (num_rows != NUM_ROWS || num_blocks_per_row >= it_size || it_size % num_blocks_per_row != 0) {
+        return 1;
+    }
+    const uint g = it_size / num_blocks_per_row;
+    return (g <= 8 && NUM_ROWS % g == 0) ? g : 1;
+}
