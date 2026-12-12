@@ -670,6 +670,7 @@ struct vk_op_im2col_push_constants {
     int32_t p0; int32_t p1;
     int32_t d0; int32_t d1;
     uint32_t batch_IC;
+    uint32_t small_chw;
 };
 
 struct vk_op_im2col_3d_push_constants {
