@@ -305,9 +305,11 @@ common_chat_params common_chat_params_init_deepseek_v3_2(const common_chat_templ
             data.parser.build_grammar(builder, data.grammar_lazy);
         });
 
-        data.grammar_triggers = {
-            { COMMON_GRAMMAR_TRIGGER_TYPE_WORD, FC_START },
-        };
+        if (data.grammar_lazy) {
+            data.grammar_triggers = {
+                { COMMON_GRAMMAR_TRIGGER_TYPE_WORD, FC_START },
+            };
+        }
     }
 
     return data;

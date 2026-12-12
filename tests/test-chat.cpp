@@ -4949,6 +4949,30 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             .expect_reasoning("I'm thinking")
             .expect_content("Hello, world!\nWhat's up?")
             .run();
+
+        tst.test(
+               "```json\n"
+               R"({"amount": 123.45, "date": "2025-12-03"})"
+               "\n```")
+            .enable_thinking(false)
+            .reasoning_format(COMMON_REASONING_FORMAT_DEEPSEEK)
+            .tools({ get_time_tool })
+            .json_schema(invoice_schema)
+            .expect_content(R"({"amount": 123.45, "date": "2025-12-03"})")
+            .run();
+
+        tst.test(
+               "I need to output the invoice details in JSON</think>"
+               "```json\n"
+               R"({"amount": 123.45, "date": "2025-12-03"})"
+               "\n```")
+            .enable_thinking(true)
+            .reasoning_format(COMMON_REASONING_FORMAT_DEEPSEEK)
+            .tools({ get_time_tool })
+            .json_schema(invoice_schema)
+            .expect_reasoning("I need to output the invoice details in JSON")
+            .expect_content(R"({"amount": 123.45, "date": "2025-12-03"})")
+            .run();
     }
 
     // DeepSeek V4 tests - same DSML markup as V3.2, but the tool call block is named
@@ -5101,6 +5125,19 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             .expect_reasoning("Let me check the time")
             .expect_tool_calls({ { "get_time", R"({"city": "Tokyo"})", {} } })
             .run();
+
+        tst.test(
+               "I need to output the invoice details in JSON</think>"
+               "```json\n"
+               R"({"amount": 123.45, "date": "2025-12-03"})"
+               "\n```")
+            .enable_thinking(true)
+            .reasoning_format(COMMON_REASONING_FORMAT_DEEPSEEK)
+            .tools({ get_time_tool })
+            .json_schema(invoice_schema)
+            .expect_reasoning("I need to output the invoice details in JSON")
+            .expect_content(R"({"amount": 123.45, "date": "2025-12-03"})")
+            .run();
     }
 
     // DeepSeek V4.1: V4 behaviour, DSML tag names with a leading space
@@ -5197,6 +5234,19 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             .tools({ get_time_tool })
             .expect_reasoning("Let me check the time")
             .expect_tool_calls({ { "get_time", R"({"city": "Tokyo"})", {} } })
+            .run();
+
+        tst.test(
+               "I need to output the invoice details in JSON</think>"
+               "```json\n"
+               R"({"amount": 123.45, "date": "2025-12-03"})"
+               "\n```")
+            .enable_thinking(true)
+            .reasoning_format(COMMON_REASONING_FORMAT_DEEPSEEK)
+            .tools({ get_time_tool })
+            .json_schema(invoice_schema)
+            .expect_reasoning("I need to output the invoice details in JSON")
+            .expect_content(R"({"amount": 123.45, "date": "2025-12-03"})")
             .run();
     }
 
@@ -8984,6 +9034,15 @@ static void test_template_generation_prompt() {
         check(tmpls, basic(),                  "");
         check(tmpls, continuation_content(),   "[THINK]I'm thinking[/THINK]Hello, ");
         check(tmpls, continuation_reasoning(), "[THINK]I'm");
+
+        common_chat_templates_inputs rf_inputs;
+        rf_inputs.messages    = { system_msg, message_user };
+        rf_inputs.tools       = { special_function_tool };
+        rf_inputs.tool_choice = COMMON_CHAT_TOOL_CHOICE_AUTO;
+        rf_inputs.json_schema = R"({"type":"object","properties":{"answer":{"type":"string"}}})";
+        auto rf_params = common_chat_templates_apply(tmpls.get(), rf_inputs);
+        assert_equals(false, rf_params.grammar_lazy);
+        assert_equals(true, rf_params.grammar_triggers.empty());
     }
 
     {
@@ -9109,10 +9168,14 @@ static void test_template_generation_prompt() {
             common_log_flush(common_log_main());
             throw std::runtime_error("Test failed");
         }
+        assert_equals(false, response_format_params.grammar_lazy);
+        assert_equals(true, response_format_params.grammar_triggers.empty());
         assert_contains(response_format_params.prompt.str(), R"("answer": {"type": "string"})");
 
         response_format_inputs.json_schema = "{}";
         auto json_object_params = common_chat_templates_apply(tmpls.get(), response_format_inputs);
+        assert_equals(false, json_object_params.grammar_lazy);
+        assert_equals(true, json_object_params.grammar_triggers.empty());
         assert_contains(json_object_params.prompt.str(),
                         "## Response Format:\n\nYou MUST strictly adhere to the following schema to reply:\n{}");
 
