@@ -13,7 +13,8 @@ export {
 	HarnessEventType,
 	InferenceEventType,
 	ToolResultKind,
-	ToolCallType
+	ToolCallType,
+	ToolChoice
 } from './agentic.enums';
 
 export {

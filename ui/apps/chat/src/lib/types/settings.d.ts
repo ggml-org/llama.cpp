@@ -9,7 +9,8 @@ import type {
 	SettingsFieldType,
 	SettingsPlatform,
 	StreamConnectionState,
-	SyncableParameterType
+	SyncableParameterType,
+	ToolChoice
 } from '#lib/enums/index.ts';
 import type { Component } from 'svelte';
 
@@ -114,6 +115,7 @@ export interface SettingsChatServiceOptions {
 	reasoningEffort?: ReasoningEffort;
 	// Token budget for thinking, sent as thinking_budget_tokens
 	thinkingBudgetTokens?: number;
+	toolChoice?: ToolChoice;
 	tools?: OpenAIToolDefinition[];
 	// Generation parameters
 	temperature?: number;

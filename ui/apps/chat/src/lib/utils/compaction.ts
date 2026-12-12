@@ -164,11 +164,29 @@ export function contextTokensOf(messages: DatabaseMessage[]): number | null {
 	return null;
 }
 
+function countTextTokens(text: string): number {
+	let ascii = 0;
+	let nonAscii = 0;
+
+	for (let i = 0; i < text.length; i++) {
+		if (text.charCodeAt(i) <= 0x7f) {
+			ascii++;
+		} else {
+			nonAscii++;
+		}
+	}
+
+	return ascii / COMPACTION.CHARS_PER_TOKEN + nonAscii / COMPACTION.NON_ASCII_CHARS_PER_TOKEN;
+}
+
 /** The text attachments carry, e.g. a file's or a prompt's; media is not counted. */
-function extraChars(extras: DatabaseMessageExtra[] | undefined): number {
+function extraTokens(extras: DatabaseMessageExtra[] | undefined): number {
 	return (extras ?? []).reduce(
 		(sum, extra) =>
-			sum + ('content' in extra && typeof extra.content === 'string' ? extra.content.length : 0),
+			sum +
+			('content' in extra && typeof extra.content === 'string'
+				? countTextTokens(extra.content)
+				: 0),
 		0
 	);
 }
@@ -177,17 +195,17 @@ function extraChars(extras: DatabaseMessageExtra[] | undefined): number {
 export function estimateTokens(
 	messages: Array<Pick<DatabaseMessage, 'content'> & Partial<DatabaseMessage>>
 ): number {
-	const chars = messages.reduce(
+	const tokens = messages.reduce(
 		(sum, m) =>
 			sum +
-			m.content.length +
-			(m.reasoningContent?.length ?? 0) +
-			(m.toolCalls?.length ?? 0) +
-			extraChars(m.extra),
+			countTextTokens(m.content) +
+			(m.reasoningContent ? countTextTokens(m.reasoningContent) : 0) +
+			(m.toolCalls ? countTextTokens(m.toolCalls) : 0) +
+			extraTokens(m.extra),
 		0
 	);
 
-	return Math.ceil(chars / COMPACTION.CHARS_PER_TOKEN);
+	return Math.ceil(tokens);
 }
 
 /**
