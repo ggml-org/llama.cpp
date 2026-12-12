@@ -3,7 +3,49 @@
 #define MAX_GRIDDIM_Y 65535
 #define MAX_GRIDDIM_Z 65535
 
-template <typename T, bool several_pos>
+template <typename T>
+static __global__ void im2col_kernel_flat(
+        const float * x_ptr, T * dst_ptr,
+        const uint32_t total,
+        const uint3 ic_khw_fd, const uint3 ow_fd, const uint3 oh_fd, const uint3 khw_fd, const uint3 kw_fd,
+        const int64_t IW, const int64_t IH, const int64_t IC_IH_IW, const int64_t IH_IW,
+        const int s0, const int s1, const int p0, const int p1, const int d0, const int d1) {
+    const float * GGML_CUDA_RESTRICT x   = x_ptr;
+    T           * GGML_CUDA_RESTRICT dst = dst_ptr;
+    ggml_cuda_pdl_lc();
+
+    const uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) {
+        return;
+    }
+
+    const uint2 dm0 = fast_div_modulo(idx,   ic_khw_fd);
+    const uint2 dm1 = fast_div_modulo(dm0.x, ow_fd);
+    const uint2 dm2 = fast_div_modulo(dm1.x, oh_fd);
+    const uint2 dm3 = fast_div_modulo(dm0.y, khw_fd);
+    const uint2 dm4 = fast_div_modulo(dm3.y, kw_fd);
+
+    const int64_t in  = dm2.x;
+    const int64_t ioh = dm2.y;
+    const int64_t iow = dm1.y;
+    const int64_t iic = dm3.x;
+    const int64_t ikh = dm4.x;
+    const int64_t ikw = dm4.y;
+
+    const int64_t iiw = iow * s0 + ikw * d0 - p0;
+    const int64_t iih = ioh * s1 + ikh * d1 - p1;
+
+    ggml_cuda_pdl_sync();
+
+    if (iih < 0 || iih >= IH || iiw < 0 || iiw >= IW) {
+        dst[idx] = 0.0f;
+    } else {
+        const int64_t offset_src = iic * IC_IH_IW + in * IH_IW;
+        dst[idx] = x[offset_src + iih * IW + iiw];
+    }
+}
+
+template <typename T>
 static  __global__ void im2col_kernel(
         const float * x, T * dst,
         int64_t IC, int64_t IW, int64_t IH, int64_t OH, int64_t OW, int64_t KW, int64_t KH,
@@ -16,8 +58,7 @@ static  __global__ void im2col_kernel(
     const int64_t start_ch = tid;
     const int64_t stride_ch = threads_per_pos;
 
-    // without several_pos iow is the same for the whole block, which keeps the index math warp-uniform
-    for (int64_t iow = several_pos ? (int64_t) blockIdx.x*blockDim.y + threadIdx.y : (int64_t) blockIdx.x; iow < OW; iow += several_pos ? (int64_t) gridDim.x*blockDim.y : (int64_t) MAX_GRIDDIM_Y) {
+    for (int64_t iow = blockIdx.x; iow < OW; iow += MAX_GRIDDIM_Y) {
         for (int64_t iz = blockIdx.y; iz < N_OH; iz += MAX_GRIDDIM_Z) {
             const int64_t in = iz / OH;
             const int64_t ioh = iz - in * OH;
@@ -54,16 +95,28 @@ static void im2col_cuda(const float * x, T* dst,
     const int64_t IC_KH_KW = IC * KH * KW;
     const int64_t N_OH = N * OH;
     const int64_t KH_KW = KW*KH;
+    const int64_t total = N_OH * OW * IC_KH_KW;
+    if (total == 0) {
+        return;
+    }
+    if (IC_KH_KW < CUDA_IM2COL_BLOCK_SIZE && total <= int64_t(INT32_MAX)) {
+        const uint3 ic_khw_fd = init_fastdiv_values(IC_KH_KW);
+        const uint3 ow_fd     = init_fastdiv_values(OW);
+        const uint3 oh_fd     = init_fastdiv_values(OH);
+        const uint3 khw_fd    = init_fastdiv_values(KH_KW);
+        const uint3 kw_fd     = init_fastdiv_values(KW);
+        const dim3 block_nums((unsigned int) ((total + CUDA_IM2COL_BLOCK_SIZE - 1) / CUDA_IM2COL_BLOCK_SIZE), 1, 1);
+        const dim3 block_dims(CUDA_IM2COL_BLOCK_SIZE, 1, 1);
+        ggml_cuda_kernel_launch(im2col_kernel_flat<T>, {block_nums, block_dims, 0, stream},
+            x, dst, (uint32_t) total, ic_khw_fd, ow_fd, oh_fd, khw_fd, kw_fd,
+            IW, IH, IC_IH_IW, IH_IW, s0, s1, p0, p1, d0, d1);
+        return;
+    }
     const int threads_per_pos = (int) MIN(IC_KH_KW, CUDA_IM2COL_BLOCK_SIZE);
-    // a small IC*KH*KW leaves most of the block idle: give each block several output positions instead
-    // only if at least 3 fit: with room for just 2 the gain is small and the per-thread index math can make it slower
-    const int pos_per_block_max = CUDA_IM2COL_BLOCK_SIZE / threads_per_pos;
-    const int pos_per_block     = pos_per_block_max >= 3 ? (int) MIN(pos_per_block_max, OW) : 1;
-    const dim3 block_dims(threads_per_pos, pos_per_block, 1);
-    dim3 block_nums(MIN((OW + pos_per_block - 1) / pos_per_block, MAX_GRIDDIM_Y), MIN(N_OH, MAX_GRIDDIM_Z));
+    const dim3 block_nums(MIN(OW, MAX_GRIDDIM_Y), MIN(N_OH, MAX_GRIDDIM_Z));
+    const dim3 block_dims(threads_per_pos, 1, 1);
 
-    const auto kernel = pos_per_block > 1 ? im2col_kernel<T, true> : im2col_kernel<T, false>;
-    kernel<<<block_nums, block_dims, 0, stream>>>(
+    im2col_kernel<T><<<block_nums, block_dims, 0, stream>>>(
         x, dst, IC, IW, IH, OH, OW, KW, KH,
         N, IC_IH_IW, IH_IW, N_OH, KH_KW, IC_KH_KW,
         s0, s1, p0, p1, d0, d1);
