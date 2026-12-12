@@ -687,34 +687,70 @@ static __global__ void leaky_relu_kernel(const T * x, T * dst, const int k, cons
         return;
     }
 
-    dst[i] = (T)op_leaky_relu((float)x[i], negative_slope);
+    dst[i] = ggml_cuda_cast<T>(op_leaky_relu(ggml_cuda_cast<float>(x[i]), negative_slope));
 }
 
 template <class T>
-static void leaky_relu_cuda(const T * x, T * dst, const int k, const float negative_slope, cudaStream_t stream) {
-    const int num_blocks = (k + CUDA_RELU_BLOCK_SIZE - 1) / CUDA_RELU_BLOCK_SIZE;
-    leaky_relu_kernel<<<num_blocks, CUDA_RELU_BLOCK_SIZE, 0, stream>>>(x, dst, k, negative_slope);
+static __global__ void leaky_relu_kernel_strided(
+        const T * x, T * dst, const int k, const float negative_slope,
+        const int64_t ne00, const int64_t ne01, const int64_t ne02,
+        const size_t nb00, const size_t nb01, const size_t nb02, const size_t nb03,
+        const size_t nb0,  const size_t nb1,  const size_t nb2,  const size_t nb3) {
+
+    const int  i = blockDim.x * blockIdx.x + threadIdx.x;
+
+    if (i >= k){
+        return;
+    }
+
+    int64_t rem = i;
+    const int64_t i0 = rem % ne00; rem /=ne00;
+    const int64_t i1 = rem % ne01; rem /=ne01;
+    const int64_t i2 = rem % ne02;
+    const int64_t i3 = rem / ne02;
+    const T * src_ptr = (const T *)((const char *)x + i0*nb00 + i1*nb01 + i2*nb02 + i3*nb03);
+
+    T * dst_ptr = (T *)((char *)dst + i0*nb0  + i1*nb1  + i2*nb2  + i3*nb3);
+
+    *dst_ptr = ggml_cuda_cast<T>(op_leaky_relu(ggml_cuda_cast<float>(*src_ptr), negative_slope));
+}
+
+template <class T>
+static void leaky_relu_cuda(const ggml_tensor * src0, ggml_tensor * dst, const float negative_slope, cudaStream_t stream) {
+    const T * x = (const T *) src0->data;
+
+    T * d = (T *) dst->data;
+
+    const int k = ggml_nelements(src0);
+    const int num_blocks = (k + CUDA_RELU_BLOCK_SIZE -1) / CUDA_RELU_BLOCK_SIZE;
+
+    if (ggml_is_contiguous(src0) && ggml_is_contiguous(dst)) {
+        leaky_relu_kernel<<<num_blocks, CUDA_RELU_BLOCK_SIZE, 0, stream>>>(x, d, k, negative_slope);
+    } else {
+        leaky_relu_kernel_strided<<<num_blocks, CUDA_RELU_BLOCK_SIZE, 0, stream>>>(x, d, k, negative_slope,
+                src0->ne[0], src0->ne[1], src0->ne[2],
+                src0->nb[0], src0->nb[1], src0->nb[2], src0->nb[3],
+                dst->nb[0],  dst->nb[1],  dst->nb[2],  dst->nb[3]);
+    }
 }
 
 void ggml_cuda_op_leaky_relu(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * src0 = dst->src[0];
-    const void * src0_d = src0->data;
-    void * dst_d = dst->data;
     cudaStream_t stream = ctx.stream();
 
-    GGML_ASSERT(ggml_is_contiguous(src0));
-
-    GGML_ASSERT(src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16);
-    GGML_ASSERT( dst->type == GGML_TYPE_F32 ||  dst->type == GGML_TYPE_F16);
+    GGML_ASSERT(src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16 || src0->type == GGML_TYPE_BF16);
     GGML_ASSERT(src0->type == dst->type);
+    GGML_ASSERT(ggml_are_same_shape(src0, dst));
 
     float negative_slope;
     memcpy(&negative_slope, dst->op_params, sizeof(float));
 
     if (src0->type == GGML_TYPE_F16) {
-        leaky_relu_cuda((const half *)src0_d, (half *)dst_d, ggml_nelements(src0), negative_slope, stream);
+        leaky_relu_cuda<half>(src0, dst, negative_slope, stream);
+    } else if (src0->type == GGML_TYPE_BF16){
+        leaky_relu_cuda<nv_bfloat16>(src0, dst, negative_slope, stream);
     } else {
-        leaky_relu_cuda((const float *)src0_d, (float *)dst_d, ggml_nelements(src0), negative_slope, stream);
+        leaky_relu_cuda<float>(src0, dst, negative_slope, stream);
     }
 }
 
