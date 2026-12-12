@@ -1574,6 +1574,7 @@ struct ggml_backend_cuda_context {
 
 struct ggml_cuda_mm_fusion_args_host {
     const ggml_tensor * x_bias = nullptr;
+    const ggml_tensor * x_res = nullptr; // MMVQ and MMVF without ids: a residual with the type and layout of dst (F32 ones are x_bias)
     const ggml_tensor * gate = nullptr;
     const ggml_tensor * gate_bias = nullptr;
     const ggml_tensor * x_scale = nullptr;
@@ -1595,8 +1596,9 @@ struct ggml_cuda_mm_fusion_args_device {
     float glu_limit = 0.0f;
     const void * shared_up = nullptr;
     const void * shared_gate = nullptr;
-    float * shared_dst = nullptr;
+    void * shared_dst = nullptr; // of the type of dst
     uint32_t shared_stride_col_dst = 0;
+    const void * x_res = nullptr; // of the type of dst
 };
 
 struct ggml_cuda_kernel_launch_params {

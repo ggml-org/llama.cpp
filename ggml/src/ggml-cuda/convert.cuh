@@ -100,3 +100,9 @@ template<typename dst_t, typename src_t>
         return float(x);
     }
 }
+
+// The CUDA type of the values of a tensor of type `type`.
+template <ggml_type type> struct ggml_cuda_float_type;
+template <> struct ggml_cuda_float_type<GGML_TYPE_F32>  { typedef float       type; };
+template <> struct ggml_cuda_float_type<GGML_TYPE_BF16> { typedef nv_bfloat16 type; };
+template <ggml_type type> using ggml_cuda_float_type_t = typename ggml_cuda_float_type<type>::type;
