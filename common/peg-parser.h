@@ -205,11 +205,18 @@ struct common_peg_tokens {
     llama_token token_id(const std::string & text) const;
 };
 
+struct common_peg_rest_progress {
+    size_t start = 0;
+    size_t end   = 0;
+};
+
 struct common_peg_parse_context {
     std::string input;               // [h,   e,  l,  l,  o,  _,  w,  o,  r,  l,  d]
     std::vector<llama_token> tokens; // [id, -1, -1, -1, -1, id, -1, -1, -1, -1, -1]
     common_peg_parse_flags flags;
     common_peg_ast_arena ast;
+    // Only set by a caller that appends to the same input between parses.
+    common_peg_rest_progress * rest_progress = nullptr;
 
     int parse_depth;
     std::vector<int> rule_depth; // index: rule child id

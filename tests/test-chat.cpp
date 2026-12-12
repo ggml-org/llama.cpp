@@ -9707,6 +9707,21 @@ static void test_chat_session() {
         "</function>\n"
         "</tool_call>";
 
+    // Resuming a plain text scan must preserve split characters and invalid UTF-8.
+    {
+        auto plain = inputs;
+        plain.force_pure_content = true;
+        const std::string text = "plain \xc3\xa9 text \xe2\x82\xac \xff tail \xf0\x9f";
+        common_chat_session session(tmpls.get(), nullptr, plain);
+        for (size_t i = 0; i < text.size(); ++i) {
+            common_chat_session reference(tmpls.get(), nullptr, plain);
+            assert_msg_equals(reference.feed(common_chat_input(text.substr(0, i + 1))),
+                              session.feed(common_chat_input(text.substr(i, 1))));
+        }
+        common_chat_session reference(tmpls.get(), nullptr, plain);
+        assert_msg_equals(reference.finish(common_chat_input(text)), session.finish());
+    }
+
     // the session renders the prompt and parses the output fed to it in small chunks
     {
         common_chat_session session(tmpls.get(), nullptr, inputs);

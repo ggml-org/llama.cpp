@@ -484,6 +484,7 @@ class common_chat_session {
     common_chat_msg_delimiters delimiters;
     common_chat_input          input;
     common_chat_msg            result;
+    common_peg_rest_progress   rest_progress;
     bool                       templated = false;
     bool                       finished  = false;
 };
