@@ -5,6 +5,7 @@
 
 #include <atomic>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <mutex>
@@ -46,6 +47,7 @@ size_t                                  g_pinned_bytes = 0;
 
 std::atomic<uint64_t> g_next_handle { 1 };
 std::atomic<uint64_t> g_next_queue_id { 1 };
+bool                  g_stub_zerofill = true;
 
 static domain g_stub_domains[] = {
     { 3, "cdsp"  },
@@ -183,7 +185,7 @@ static uint32_t stub_process_batch(const htp_opbatch_req & req, const struct dsp
                            i, op.opcode, op.flags, src_str.c_str(), dst_str.c_str());
         }
 
-        if (op.opcode != HTP_OP_FENCE && op.opcode != HTP_OP_MDEV_GROUP) {
+        if (g_stub_zerofill && op.opcode != HTP_OP_FENCE && op.opcode != HTP_OP_MDEV_GROUP) {
             for (uint32_t k = 0; k < HTP_OP_MAX_OUTPUTS; k++) {
                 const uint16_t di = op.dst[k];
                 if (di != 0xffff) {
@@ -232,7 +234,9 @@ struct dspqueue_s {
 int htpdrv_init(void) {
     static bool initialized = false;
     if (!initialized) {
-        GGML_LOG_INFO("ggml-hex: running in stub mode (no Hexagon NPU/FastRPC)\n");
+        const char * env_zerofill = getenv("GGML_HEXAGON_STUB_ZEROFILL");
+        g_stub_zerofill = !env_zerofill || atoi(env_zerofill) != 0;
+        GGML_LOG_INFO("ggml-hex: running in stub mode (no Hexagon NPU/FastRPC, zerofill=%d)\n", (int) g_stub_zerofill);
         initialized = true;
     }
     return AEE_SUCCESS;
