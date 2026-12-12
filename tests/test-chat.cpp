@@ -3651,6 +3651,163 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             .expect(message_with_tool_calls("shape", R"({"edits":[],"headers":{"content-type":"text"},"path":"f"})"))
             .run();
 
+        // Gemma 4 also writes values as JSON strings with double quotes
+        tst.test(R"(<|tool_call>call:get_time{city:"London"}<tool_call|>)")
+            .tools({ get_time_tool })
+            .expect(message_with_tool_calls("get_time", R"({"city": "London"})"))
+            .run();
+
+        tst.test(R"(<|tool_call>call:get_time{city:"London"}<tool_call|>)")
+            .tools({ get_time_tool })
+            .tool_choice(COMMON_CHAT_TOOL_CHOICE_REQUIRED)
+            .expect(message_with_tool_calls("get_time", R"({"city": "London"})"))
+            .run();
+
+        // A whole JSON object as a value, inside a generic dict
+        tst.test(R"(<|tool_call>call:set_config{config:{"nodes":[{"id":"browser","name":"Browser"}],"view":"diagram"}}<tool_call|>)")
+            .tools({ config_tool })
+            .expect(message_with_tool_calls("set_config", R"({"config":{"nodes":[{"id":"browser","name":"Browser"}],"view":"diagram"}})"))
+            .run();
+
+        // Generic dict at the top level
+        tst.test(R"(<|tool_call>call:empty_args_no_props{"a":"x",b:["y",<|"|>z<|"|>]}<tool_call|>)")
+            .tools({ empty_args_tool_no_properties })
+            .expect(message_with_tool_calls("empty_args_no_props", R"({"a":"x","b":["y","z"]})"))
+            .run();
+
+        // Typed array items and typed object properties
+        tst.test(R"(<|tool_call>call:nested_args{entries:[{id:1,label:"a"},{id:2,label:<|"|>b<|"|>}],tags:["x","y"]}<tool_call|>)")
+            .tools({ nested_args_tool })
+            .expect(message_with_tool_calls("nested_args", R"({"entries":[{"id":1,"label":"a"},{"id":2,"label":"b"}],"tags":["x","y"]})"))
+            .run();
+
+        // All value forms mixed in one call
+        tst.test(R"(<|tool_call>call:shape{count:3,edits:[{newText:"b",oldText:<|"|>a<|"|>}],headers:{"content-type":"text"},mode:"fast",options:{b:"x",a:[1,"y",null,true,<|"|>z<|"|>]},path:<|"|>f.c<|"|>}<tool_call|>)")
+            .tools({ shape_tool })
+            .expect(message_with_tool_calls("shape", R"({"count":3,"edits":[{"newText":"b","oldText":"a"}],"headers":{"content-type":"text"},"mode":"fast","options":{"b":"x","a":[1,"y",null,true,"z"]},"path":"f.c"})"))
+            .run();
+
+        // Union typed properties
+        tst.test(R"(<|tool_call>call:union_args{filter:{field:"name",op:"eq"},label:"x"}<tool_call|>)")
+            .tools({ union_args_tool })
+            .expect(message_with_tool_calls("union_args", R"({"filter":{"field":"name","op":"eq"},"label":"x"})"))
+            .run();
+
+        // JSON escapes are kept as written in the arguments
+        tst.test(R"(<|tool_call>call:get_time{city:"a\"b\\c\/d\ne\tf"}<tool_call|>)")
+            .tools({ get_time_tool })
+            .expect(message_with_tool_calls("get_time", R"({"city":"a\"b\\c/d\ne\tf"})"))
+            .run();
+
+        tst.test("<|tool_call>call:get_time{city:\"Z\\u00fcrich \\ud83d\\ude00 Z\xc3\xbcrich \xe6\x9d\xb1\"}<tool_call|>")
+            .tools({ get_time_tool })
+            .expect(message_with_tool_calls("get_time", "{\"city\":\"Z\xc3\xbcrich \xf0\x9f\x98\x80 Z\xc3\xbcrich \xe6\x9d\xb1\"}"))
+            .run();
+
+        // Raw control characters inside a JSON string are escaped in the arguments
+        tst.test("<|tool_call>call:get_time{city:\"a\nb\tc\"}<tool_call|>")
+            .tools({ get_time_tool })
+            .expect(message_with_tool_calls("get_time", R"({"city":"a\nb\tc"})"))
+            .run();
+
+        // Delimiters inside a JSON string are text, and a JSON string may be empty
+        tst.test(R"(<|tool_call>call:edit{filename:"a}b,c:d]",newString:"x\",oldString:\"y",oldString:""}<tool_call|>)")
+            .tools({ edit_tool })
+            .expect(message_with_tool_calls("edit", R"({"filename":"a}b,c:d]","newString":"x\",oldString:\"y","oldString":""})"))
+            .run();
+
+        // Double quotes inside a <|"|> string stay text
+        tst.test(R"(<|tool_call>call:get_time{city:<|"|>{"a":"b"}, "c"<|"|>}<tool_call|>)")
+            .tools({ get_time_tool })
+            .expect(message_with_tool_calls("get_time", R"({"city":"{\"a\":\"b\"}, \"c\""})"))
+            .run();
+
+        tst.test(
+                "<|tool_call>call:get_time{city:\"London\"}<tool_call|>"
+                "<|tool_call>call:get_weather{city:<|\"|>Paris<|\"|>}<tool_call|>")
+            .tools({ get_time_tool, get_weather_tool })
+            .parallel_tool_calls(true)
+            .expect_tool_calls({
+                { "get_time", R"({"city": "London"})", "" },
+                { "get_weather", R"({"city": "Paris"})", "" },
+            })
+            .run();
+
+        // Streaming, the call is not closed yet
+        tst.test(R"(<|tool_call>call:get_time{city:"London"})")
+            .tools({ get_time_tool })
+            .is_partial(true)
+            .expect(message_with_tool_calls("get_time", R"({"city": "London"})"))
+            .run();
+
+        {
+            // JSON string values checked on the raw arguments, since .expect() hides invalid JSON
+            auto tmpls = read_templates("models/templates/google-gemma-4-31B-it.jinja");
+            common_chat_templates_inputs inputs;
+            inputs.messages = { message_user };
+            inputs.tools    = { get_time_tool };
+            auto params     = common_chat_templates_apply(tmpls.get(), inputs);
+            auto args_of = [&](const std::string & text, bool is_partial) -> std::string {
+                auto msg = common_chat_peg_parse(params.parser, common_chat_input(text), is_partial, common_chat_parser_params(params));
+                return msg.tool_calls.empty() ? "" : msg.tool_calls[0].arguments;
+            };
+            auto call = [](const std::string & value) { return "<|tool_call>call:get_time{city:\"" + value; };
+            const std::string FFFD = "\xef\xbf\xbd";
+
+            // Complete calls: arguments must be valid JSON with the expected decoded value
+            const std::vector<std::pair<std::string, std::string>> complete_cases = {
+                { R"(a\ud800b)",         "a" + FFFD + "b" },              // lone high surrogate
+                { R"(a\udc00b)",         "a" + FFFD + "b" },              // lone low surrogate
+                { R"(ab\ud800)",         "ab" + FFFD },                   // high surrogate at the end
+                { R"(\ud800A)",          FFFD + "A" },                    // high surrogate, then plain text
+                { R"(\ud800\u0041)",     FFFD + "A" },              // high surrogate, then a non-low escape
+                { R"(\ud800\n)",         FFFD + "\n" },
+                { R"(\udc00\ud800)",     FFFD + FFFD },                   // low then high, both unpaired
+                { R"(\ud800\ud83d\ude00)", FFFD + "\xf0\x9f\x98\x80" },   // unpaired high, then a valid pair
+                { R"(\ud83d\ude00)",     "\xf0\x9f\x98\x80" },            // valid pair
+                { R"(\\ud800)",          "\\ud800" },                     // escaped backslash, literal text
+                { R"(\\\ud800)",         "\\" + FFFD },                   // escaped backslash, then a lone surrogate
+            };
+            for (const auto & [value, expected] : complete_cases) {
+                auto args = args_of(call(value) + "\"}<tool_call|>", false);
+                json parsed;
+                try {
+                    parsed = json::parse(args);
+                } catch (const std::exception & e) {
+                    throw std::runtime_error("Gemma 4: invalid arguments JSON for city:\"" + value + "\": " + args + " (" + e.what() + ")");
+                }
+                assert_equals(expected, parsed.at("city").get<std::string>());
+
+                // also through peg_tester, which streams every byte prefix
+                tst.test(call(value) + "\"}<tool_call|>")
+                    .tools({ get_time_tool })
+                    .expect(message_with_tool_calls("get_time", json{{"city", expected}}.dump()))
+                    .run();
+            }
+
+            // Partial calls: each cut's arguments must be a prefix of the next cut's and of the final arguments
+            const std::vector<std::pair<std::string, std::vector<std::string>>> partial_cases = {
+                { "London",                 { "Lond" } },                                 // inside the string
+                { R"(Lon\"don)",            { "Lon", R"(Lon\)", R"(Lon\")" } },           // right after a backslash
+                { R"(Lon\u00fcd)",          { R"(Lon\)", R"(Lon\u)", R"(Lon\u00)", R"(Lon\u00f)" } }, // inside \u
+                { R"(Lon\ud83d\ude00x)",    { R"(Lon\ud83d)", R"(Lon\ud83d\)", R"(Lon\ud83d\ude0)" } }, // after a high surrogate
+                { R"(Lon\ud800x)",          { R"(Lon\ud8)", R"(Lon\ud800)", R"(Lon\ud800x)" } }, // after an unpaired high surrogate
+                { R"(Lon\\ud800)",          { R"(Lon\\)", R"(Lon\\ud800)" } },            // escaped backslash
+            };
+            for (const auto & [value, cuts] : partial_cases) {
+                const auto final_args = args_of(call(value) + "\"}<tool_call|>", false);
+                std::string prev;
+                for (const auto & cut : cuts) {
+                    auto args = args_of(call(cut), true);
+                    if (args.find("Lon") == std::string::npos || !string_starts_with(final_args, args) || !string_starts_with(args, prev)) {
+                        throw std::runtime_error("Gemma 4: partial arguments for city:\"" + cut + "\" are " + args +
+                                                 ", previous " + prev + ", final " + final_args);
+                    }
+                    prev = args;
+                }
+            }
+        }
+
         // Edge cases
         tst.test(
                 "<|channel>thought\n<channel|>Hello, world!\nWhat's up?<channel|>")

@@ -28,6 +28,9 @@ void gemma4_value_rules(common_chat_peg_builder & p) {
 
     p.rule("gemma4-string", p.tag(gemma4::STRING, string_delim + p.tag(gemma4::STRING_CONTENT, p.until(string_delim)) + string_delim));
 
+    // Gemma 4 also writes values as JSON strings
+    p.rule("gemma4-json-string", p.tag(gemma4::JSON_STRING, p.json_string()));
+
     p.rule("gemma4-bool", p.tag(gemma4::BOOL, p.json_bool()));
 
     p.rule("gemma4-null", p.tag(gemma4::NULL_, p.json_null()));
@@ -66,7 +69,7 @@ void gemma4_value_rules(common_chat_peg_builder & p) {
 
     p.rule("gemma4-value", [&]() {
         return p.choice({
-            p.ref("gemma4-string"), p.ref("gemma4-dict"), p.ref("gemma4-array"),
+            p.ref("gemma4-string"), p.ref("gemma4-json-string"), p.ref("gemma4-dict"), p.ref("gemma4-array"),
             p.ref("gemma4-number"), p.ref("gemma4-bool"), p.ref("gemma4-null")
         });
     });
