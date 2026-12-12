@@ -1081,6 +1081,12 @@ class TestMXFP8Conversion(unittest.TestCase):
         expected_f32 = (weight.float() * (exps.float() - 127.0).exp2().repeat_interleave(32, dim=-1)).numpy()
         return weight, scale, expected_raw, expected_f32
 
+    def test_mxfp8_nan_scale(self):
+        codes = torch.arange(256, dtype=torch.uint8).reshape(8, 32)
+        scale = torch.full((8, 1), 0xFF, dtype=torch.uint8)
+        raw = torch.cat((scale, codes), dim=1).numpy()
+        self.assertTrue(np.isnan(gguf.dequantize(raw, gguf.GGMLQuantizationType.MXFP8_E4M3)).all())
+
     def test_mxfp8_native_widths_and_scales(self):
         for width in (32, 96, 256, 288, 512, 640):
             for use_e8m0 in (False, True):

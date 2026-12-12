@@ -404,7 +404,7 @@ class ModelBase:
                     # E8M0 exponent stored as raw bytes or float8_e8m0fnu (MXFP8)
                     if block_size is None and weight.ndim >= 2 and weight.shape[-1] % 32 == 0 and scale.shape == (*weight.shape[:-1], weight.shape[-1] // 32):
                         block_size = (32,)
-                    scale = (scale.float() - 127.0).exp2() if scale.dtype == torch.uint8 else scale.float()
+                    scale = self._decode_e8m0(scale)
                 else:
                     scale = scale.float()
 
@@ -1533,6 +1533,12 @@ class ModelBase:
     def _has_fp8_source_scale(self, name: str) -> bool:
         scale_names = (name + "_scale", name + "_scale_inv", name.removesuffix("weight") + "qscale_weight", name.removesuffix(".weight") + ".scale")
         return any(scale_name in self.model_tensors for scale_name in scale_names)
+
+    @staticmethod
+    def _decode_e8m0(scale: Tensor) -> Tensor:
+        if scale.dtype != torch.uint8:
+            return scale.float()
+        return (scale.float() - 127.0).masked_fill(scale == 0xFF, float("nan")).exp2()
 
     @staticmethod
     def _repack_mxfp8(packed: Tensor, name: str) -> Tensor:

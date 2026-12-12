@@ -843,6 +843,7 @@ class MXFP8_E4M3(__Quant, qtype=GGMLQuantizationType.MXFP8_E4M3):
 
         with np.errstate(over="ignore", invalid="ignore"):
             scale = np.ldexp(np.float32(1.0), e.astype(np.int32) - 127)
+            scale[e == 0xFF] = np.nan
             return (scale * values).astype(np.float32, copy=False)
 
 

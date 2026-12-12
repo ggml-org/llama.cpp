@@ -361,6 +361,23 @@ static int test_mxfp8_e4m3(bool verbose) {
         }
     }
 
+    // A NaN scale overrides every E4M3 code, including signed zeros.
+    raw[0] = 0xFF;
+    for (int first = 0; first < 256; first += 32) {
+        for (int j = 0; j < 32; ++j) {
+            raw[1 + j] = (uint8_t) (first + j);
+        }
+        traits->to_float(raw.data(), decoded.data(), 32);
+        for (int j = 0; j < 32; ++j) {
+            if (!std::isnan(decoded[j])) {
+                num_failed++;
+                if (verbose) {
+                    printf("mxfp8_e4m3 NaN scale with code 0x%02x: got=%a\n", first + j, decoded[j]);
+                }
+            }
+        }
+    }
+
     // Test quantize, dequantize, and unaligned vec_dot across non-256 and 256-aligned widths.
     for (int n : {32, 64, 96, 128, 224, 256, 288, 512, 640}) {
         std::vector<float> a(n);
