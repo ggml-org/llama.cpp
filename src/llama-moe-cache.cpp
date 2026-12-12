@@ -1112,7 +1112,7 @@ struct llama_moe_cache::impl {
             }
             const int32_t id = (int32_t) (it_dev - devices.begin());
             std::vector<ggml_backend_meta_split_state> splits;
-            if (split_ud.n_devices > 1) {
+            if (tensor_parallel) {
                 splits.reserve(experts.size());
                 for (const auto * expert : experts) {
                     splits.push_back(llama_meta_device_get_split_state(expert, &split_ud));
