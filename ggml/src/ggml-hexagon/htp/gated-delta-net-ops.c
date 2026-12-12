@@ -2003,6 +2003,16 @@ static inline void gdn_hmx_dot_tile_deep(
     __fp16 *       out_tile,
     uint32_t       dot_range
 ) {
+#if defined(__HVX_ARCH__) && (__HVX_ARCH__ < 73)
+    // v69 :deep needs its own activation control word; n_tiles <= 4 here (S_v <= 128)
+    hmx_load_mpy_deep_f16_v69(row_tiles, col_tiles, (dot_range + 1u) / HMX_FP16_TILE_SIZE);
+    asm volatile(
+        HMX_STORE_AFTER_F16("%0", "%1")
+        :
+        : "r"(out_tile), "r"(0)
+        : "memory"
+    );
+#else
     asm volatile(
         HMX_LOAD_MPY_DEEP_F16("%1", "%2", "%0")
         HMX_STORE_AFTER_F16("%3", "%4")
@@ -2010,6 +2020,7 @@ static inline void gdn_hmx_dot_tile_deep(
         : "r"(dot_range), "r"(row_tiles), "r"(col_tiles), "r"(out_tile), "r"(0)
         : "memory"
     );
+#endif
 }
 
 static inline void gdn_hmx_run_gemm(
