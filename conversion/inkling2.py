@@ -240,8 +240,8 @@ class Inkling2Model(TextModel):
         name = name.replace("mlp.gate.bias", "mlp.gate.e_score_correction_bias")
         return name, gen
 
-    def get_vocab_base(self):
-        tokens, types, pre = super().get_vocab_base()
+    def get_vocab_base(self, trust_remote_code: bool = False):
+        tokens, types, pre = super().get_vocab_base(trust_remote_code=trust_remote_code)
         n = self.hparams["unpadded_vocab_size"]
         return tokens[:n], types[:n], pre
 

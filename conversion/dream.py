@@ -13,7 +13,7 @@ from .base import ModelBase, TextModel, gguf
 class DreamModel(TextModel):
     model_arch = gguf.MODEL_ARCH.DREAM
 
-    def get_vocab_base(self) -> tuple[list[str], list[int], str]:
+    def get_vocab_base(self, trust_remote_code: bool = False) -> tuple[list[str], list[int], str]:
         tokens: list[str] = []
         toktypes: list[int] = []
 
