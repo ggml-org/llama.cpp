@@ -304,6 +304,9 @@ struct ggml_opencl_fa_kernels {
     std::map<std::tuple<int, int, int>, size_t>    f32_f16_mq_decode_wg;
     std::map<std::tuple<int, int, int>, int>       f32_f16_mq_decode_hs;
     std::set<std::tuple<int, int, int>>           f32_f16_mq_decode_attempted;
+    // the same decode with K read through an image (X2E, head_sub 1)
+    std::map<std::tuple<int, int, int>, cl_kernel> f32_f16_mq_decode_k_img;
+    std::map<std::tuple<int, int, int>, size_t>    f32_f16_mq_decode_k_img_wg;
     ggml_cl_buffer fd_partial;
     cl_uint compute_units = 0;
     // kv-head-coalesced vec decode

@@ -2301,7 +2301,10 @@ __kernel void flash_attn_f32_f16_q1_vec_mq_split_c8(
 
 #endif  // DK_VEC/DV_VEC divisible by FA_CL_C
 #endif  // HAS_SUBGROUP_SHUFFLE (q1_vec_mq_split_c8)
+#endif  // !FA_MQ_SPLIT_ONLY
 
+// FA_MQ_KIMG keeps the K-image form in an FA_MQ_SPLIT_ONLY program.
+#if !defined(FA_MQ_SPLIT_ONLY) || defined(FA_MQ_KIMG)
 REQD_SUBGROUP_SIZE_64
 __kernel void flash_attn_f32_f16_q1_vec_mq_split_k_img(
     const global void * q_void, ulong q_offset,
@@ -2428,6 +2431,16 @@ __kernel void flash_attn_f32_f16_q1_vec_mq_split_k_img(
         const ulong v_row_off = batch_idx * v_nb3 + head_kv_idx * v_nb2 + k_idx * v_nb1;
         const global KV_DATA_TYPE4 * v_ptr = (const global KV_DATA_TYPE4 *) (v_base + v_row_off);
 
+#ifdef FA_MQS_VPRE
+        // load V before the K dot so its latency hides behind the score and softmax chain
+        ACC_TYPE4 v_pre[Q1V_DV_PER_THREAD];
+        #pragma unroll
+        for (int i = 0; i < Q1V_DV_PER_THREAD; ++i) {
+            const int dv = tid_sg + i * Q1_WG_SIZE;
+            v_pre[i] = (dv < DV_VEC) ? CONVERT_KV_ACC4(v_ptr[dv]) : (ACC_TYPE4)(0.0f);
+        }
+#endif
+
         ACC_TYPE4 dot4[MQ_GQA];
         #pragma unroll
         for (int h = 0; h < MQ_GQA; ++h) dot4[h] = (ACC_TYPE4)(0.0f);
@@ -2466,6 +2479,17 @@ __kernel void flash_attn_f32_f16_q1_vec_mq_split_k_img(
             m_i[h]  = m_new;
         }
 
+#ifdef FA_MQS_VPRE
+        #pragma unroll
+        for (int i = 0; i < Q1V_DV_PER_THREAD; ++i) {
+            if (tid_sg + i * Q1_WG_SIZE < DV_VEC) {
+                #pragma unroll
+                for (int h = 0; h < MQ_GQA; ++h) {
+                    o_acc[h][i] = mad(p_h[h], v_pre[i], o_acc[h][i] * sp_h[h]);
+                }
+            }
+        }
+#else
         int idx = 0;
         for (int dv_idx = tid_sg; dv_idx < DV_VEC; dv_idx += Q1_WG_SIZE, ++idx) {
             const ACC_TYPE4 v_vec = CONVERT_KV_ACC4(v_ptr[dv_idx]);
@@ -2474,6 +2498,7 @@ __kernel void flash_attn_f32_f16_q1_vec_mq_split_k_img(
                 o_acc[h][idx] = mad(p_h[h], v_vec, o_acc[h][idx] * sp_h[h]);
             }
         }
+#endif
     }
 
     __local ACC_TYPE  sg_m[MQ_GQA][MQ_NSG_SPLIT];
@@ -2534,7 +2559,7 @@ __kernel void flash_attn_f32_f16_q1_vec_mq_split_k_img(
         barrier(CLK_LOCAL_MEM_FENCE);
     }
 }
-#endif  // !FA_MQ_SPLIT_ONLY
+#endif  // !FA_MQ_SPLIT_ONLY || FA_MQ_KIMG
 #endif  // !FA_DECODE_ONLY
 
 #ifndef FA_MQ_ONLY  // q1_split + merge excluded from the MQ-only (g8) program
