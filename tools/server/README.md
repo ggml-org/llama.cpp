@@ -780,6 +780,21 @@ This endpoint also supports multimodal embeddings. See the documentation for the
   >2: P-Norm
 ```
 
+`pool_groups`: Return one pooled embedding per group of ranges, instead of one per input. Each group is a list of `[start, end)` ranges. The ranges of a group can be disjoint, and can overlap other groups. Requires `--pooling mean`, `cls` or `last`, and exactly one text input. After the ranges are cut at every bound, a request can have at most 64 pieces. With `cls` or `last` pooling, the output of a group is its first or last token.
+
+`pool_unit`: Unit of the `pool_groups` ranges, `token` (default) or `byte`. With `token`, the positions are the ones returned by `/tokenize` with `add_special: true`. With `byte`, the positions are byte offsets in `content` (a string), and a range covers every token that it overlaps. If the tokenizer changes the text (for example, WordPiece removes accents), `byte` returns an error and `token` must be used.
+
+Example:
+
+```json
+{
+  "content": "Paris is the capital of France.",
+  "pool_groups": [[[1, 2]], [[4, 5], [6, 7]], [[1, 7]]]
+}
+```
+
+The response has the same shape as without `pool_groups`, with one row in `embedding` per group.
+
 ### POST `/reranking`: Rerank documents according to a given query
 
 > [!IMPORTANT]

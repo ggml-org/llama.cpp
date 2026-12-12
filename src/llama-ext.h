@@ -150,6 +150,9 @@ LLAMA_API bool llama_batch_ext_set_pool_span_type(struct llama_batch_ext * batch
 // n_embd_out pooled values, or 1 score for an option span of a decision head
 LLAMA_API float * llama_get_embeddings_pool_span(struct llama_context * ctx, int32_t span);
 
+// max number of spans pooled in one batch
+#define LLAMA_MAX_POOL_SPANS 64
+
 // entries packed after a shared prefix in one sequence, contexts without memory only
 // 0 (default) is seen by all, scope k > 0 is hidden from other scopes in full attn layers
 LLAMA_API bool llama_batch_ext_set_attn_scope(struct llama_batch_ext * batch, int32_t idx, int32_t scope);

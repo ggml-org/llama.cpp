@@ -430,6 +430,24 @@ server_tokens tokenize_oai_content_array(
     bool parse_special,
     const mtmd_helper_init_opt & init_opt);
 
+// byte offset in text of the first byte of each token, plus text.size() at the end
+// tokens that are not in the text (BOS, EOS) have zero width
+// throws std::invalid_argument if the pieces cannot be matched to the text
+std::vector<size_t> tokens_byte_offsets(const llama_vocab * vocab, const llama_tokens & tokens, const std::string & text);
+
+// parse "pool_groups": a list of groups, each a list of [start, end) ranges
+// the ranges are cut into non-overlapping spans
+// out_span: span id of each token, 0 = none; out_groups: span ids of each group
+// byte_offsets: if set, the ranges are in bytes (see tokens_byte_offsets), else in tokens
+// throws std::invalid_argument on invalid input
+void parse_pool_groups(
+        const json & groups,
+        size_t n_tokens,
+        const std::vector<size_t> * byte_offsets,
+        size_t n_spans_max,
+        std::vector<int32_t> & out_span,
+        std::vector<std::vector<int32_t>> & out_groups);
+
 // TODO: move it to server-task.cpp
 json format_embeddings_response_oaicompat(
     const json & request,
