@@ -4699,8 +4699,6 @@ private:
                 std::string err;
 
                 if (n_batch == 1 && ret == 1) {
-                    // TODO: try to terminate only the largest active slot/sequence and continue with the rest
-                    //       need to remove the tokens from the current batch too
                     err = "Context size has been exceeded.";
                 }
 
@@ -4717,6 +4715,256 @@ private:
 
                 if (!err.empty()) {
                     SRV_ERR("%s off = %d, n_batch = %d, ret = %d\n", err.c_str(), off, n_batch, ret);
+
+                    // evict ranked sessions to free KV cells before the broadcast + throw fallback
+                    if (n_batch == 1 && ret == 1 && params_base.kv_unified) {
+                        const int32_t T       = std::max(1, (n_ctx + 19) / 20);
+                        int32_t       freed   = 0;
+                        const int32_t nslots  = (int32_t)slots.size();
+                        const int32_t b_end   = (int32_t)batch.tokens.size();
+
+                        // tail entries in [off, b_end) belonging to id_slot
+                        auto tail_count = [&](int32_t id_slot) {
+                            int32_t cnt = 0;
+                            for (int32_t i = off; i < b_end; ++i) {
+                                cnt += (batch.tokens[i].id_slot == id_slot);
+                            }
+                            return cnt;
+                        };
+
+                        // shared prefix length between parent_slot and its children
+                        auto shared_len = [](const server_slot & ps) -> int32_t {
+                            if (!ps.task) return 0;
+                            return ps.task->n_tokens_shared > 0
+                                ? ps.task->n_tokens_shared
+                                : ps.task->n_tokens();
+                        };
+
+                        // Step 1: clear idle slots that still hold KV cache
+                        while (freed < T) {
+                            server_slot * idle = nullptr;
+                            for (auto & s : slots) {
+                                if (!s.is_processing() && s.prompt.n_tokens() > 0) {
+                                    idle = &s;
+                                    break;
+                                }
+                            }
+                            if (!idle) break;
+
+                            // freed estimate, minus tokens shared with a processing slot
+                            int32_t est = idle->prompt.n_tokens();
+                            if (idle->task_prev) {
+                                const int32_t prev_id = idle->task_prev->id;
+                                for (const auto & s : slots) {
+                                    if (s.is_processing() && s.task && s.task->id_parent == prev_id) {
+                                        int32_t sl = idle->task_prev->n_tokens_shared > 0
+                                            ? idle->task_prev->n_tokens_shared
+                                            : idle->task_prev->n_tokens();
+                                        est = std::max(0, est - sl);
+                                        break;
+                                    }
+                                }
+                            }
+
+                            if (!try_clear_idle_slots()) break;
+                            freed += est;
+                        }
+
+                        // Step 2: clear the largest STARTED/WAIT_OTHER slot without releasing it
+                        while (freed < T) {
+                            server_slot * best   = nullptr;
+                            int32_t       best_n = 0;
+                            for (auto & s : slots) {
+                                if ((s.state == SLOT_STATE_STARTED || s.state == SLOT_STATE_WAIT_OTHER)
+                                        && s.prompt.n_tokens() > best_n) {
+                                    best_n = s.prompt.n_tokens();
+                                    best   = &s;
+                                }
+                            }
+                            if (!best) break;
+
+                            int32_t est = best->prompt.n_tokens();
+                            if (best->task && best->task->is_child()) {
+                                for (const auto & ps : slots) {
+                                    if (ps.is_processing() && ps.task
+                                            && ps.task->id == best->task->id_parent) {
+                                        int32_t excl = est - shared_len(ps);
+                                        est = excl > 0 ? excl : 0;
+                                        break;
+                                    }
+                                }
+                            }
+                            best->prompt_clear();
+                            freed += est;
+                        }
+
+                        // Step 3: enough freed by the clearing above; no eviction needed
+                        if (freed >= T) {
+                            return false;
+                        }
+
+                        // Step 4: build victim units, rank, and select greedily
+                        struct victim_unit {
+                            std::vector<server_slot *> members;
+                            int32_t cells_freed;
+                            int32_t prompt_toks; // tie-break: parent's n_tokens for group
+                            int32_t min_id;      // tie-break: lowest slot id in unit
+                        };
+
+                        std::vector<victim_unit> units;
+                        std::vector<bool> grouped(nslots, false);
+
+                        auto is_eligible = [](const server_slot & s) {
+                            if (!s.is_processing() || !s.task) return false;
+                            if (s.state == SLOT_STATE_STARTED || s.state == SLOT_STATE_WAIT_OTHER) return false;
+                            if (s.prompt.n_tokens() == 0 || s.task->n_tokens() == 0) return false;
+                            if (s.task->type == SERVER_TASK_TYPE_TRANSCRIBE_RT) return false;
+                            if (s.task->type == SERVER_TASK_TYPE_TTS) return false;
+                            if (s.task->type == SERVER_TASK_TYPE_REALTIME) return false;
+                            return true;
+                        };
+
+                        // a victim group is an eligible parent plus all its processing children
+                        for (auto & parent_slot : slots) {
+                            if (!is_eligible(parent_slot) || !parent_slot.task->is_parent()) continue;
+                            if (grouped[parent_slot.id]) continue;
+
+                            victim_unit unit;
+                            unit.members.push_back(&parent_slot);
+                            unit.min_id = parent_slot.id;
+                            grouped[parent_slot.id] = true;
+
+                            const int32_t pid = parent_slot.task->id;
+                            for (auto & child : slots) {
+                                if (!child.is_processing() || !child.task) continue;
+                                if (child.task->id_parent != pid) continue;
+                                unit.members.push_back(&child);
+                                if (child.id < unit.min_id) unit.min_id = child.id;
+                                grouped[child.id] = true;
+                            }
+
+                            // total cells = parent tokens + each child's non-shared tokens
+                            const int32_t sl = shared_len(parent_slot);
+                            int32_t union_booked = parent_slot.prompt.n_tokens();
+                            for (size_t mi = 1; mi < unit.members.size(); ++mi) {
+                                int32_t excl = unit.members[mi]->prompt.n_tokens() - sl;
+                                if (excl > 0) union_booked += excl;
+                            }
+
+                            int32_t tail = 0;
+                            for (const auto * m : unit.members) tail += tail_count(m->id);
+                            unit.cells_freed = std::max(0, union_booked - tail);
+                            unit.prompt_toks = parent_slot.prompt.n_tokens();
+                            units.push_back(std::move(unit));
+                        }
+
+                        // Single-slot units (not part of any group)
+                        for (auto & slot : slots) {
+                            if (!is_eligible(slot) || grouped[slot.id]) continue;
+                            victim_unit unit;
+                            unit.members.push_back(&slot);
+                            unit.min_id      = slot.id;
+                            unit.cells_freed = std::max(0, slot.prompt.n_tokens() - tail_count(slot.id));
+                            unit.prompt_toks = slot.prompt.n_tokens();
+                            units.push_back(std::move(unit));
+                        }
+
+                        if (units.empty()) {
+                            if (freed > 0) return false;
+                            // fall through to broadcast + throw
+                        } else {
+                            std::sort(units.begin(), units.end(), [](const victim_unit & a, const victim_unit & b) {
+                                if (a.cells_freed != b.cells_freed) return a.cells_freed > b.cells_freed;
+                                if (a.prompt_toks != b.prompt_toks) return a.prompt_toks > b.prompt_toks;
+                                return a.min_id < b.min_id;
+                            });
+
+                            // greedily select victims until cumulative freed covers the remaining need
+                            std::vector<size_t> selected;
+                            int32_t cum_freed = 0;
+                            const int32_t needed = T - freed;
+                            for (size_t i = 0; i < units.size(); ++i) {
+                                if (units[i].cells_freed == 0) continue; // defensive skip
+                                selected.push_back(i);
+                                cum_freed += units[i].cells_freed;
+                                if (cum_freed >= needed) break;
+                            }
+
+                            if (!selected.empty()) {
+                                // build victim slot id set
+                                std::vector<bool> is_victim(nslots, false);
+                                for (size_t ui : selected) {
+                                    for (const auto * m : units[ui].members) is_victim[m->id] = true;
+                                }
+
+                                // Step 5: evict each selected unit
+                                for (size_t ui : selected) {
+                                    auto & unit = units[ui];
+
+                                    // send the error to one processing member that has tokens
+                                    for (auto * m : unit.members) {
+                                        if (m->is_processing() && m->task && m->task->n_tokens() > 0) {
+                                            send_error(*m, err, ERROR_TYPE_EXCEED_CONTEXT_SIZE);
+                                            break;
+                                        }
+                                    }
+
+                                    // clear draft params so a stale drafting flag cannot cause a phantom decode
+                                    if (spec) {
+                                        for (auto * m : unit.members) {
+                                            common_speculative_get_draft_params(spec.get(), m->id).drafting = false;
+                                        }
+                                    }
+
+                                    // clear all victim state so nothing leaks into a later request
+                                    for (auto * m : unit.members) {
+                                        m->i_batch = -1;
+                                        m->release();
+                                        m->prompt_clear();
+                                    }
+                                }
+
+                                // remove victim entries from the batch and re-index i_batch
+                                if (b_end > off) {
+                                    const int32_t range = b_end - off;
+
+                                    // adj[k] = number of victim entries in [off, off+k)
+                                    std::vector<int32_t> adj(range + 1, 0);
+                                    for (int32_t k = 0; k < range; ++k) {
+                                        adj[k + 1] = adj[k] + (is_victim[batch.tokens[off + k].id_slot] ? 1 : 0);
+                                    }
+
+                                    // compact batch.tokens in-place
+                                    int32_t wr = off;
+                                    for (int32_t rd = off; rd < b_end; ++rd) {
+                                        if (!is_victim[batch.tokens[rd].id_slot]) {
+                                            if (wr != rd) batch.tokens[wr] = batch.tokens[rd];
+                                            ++wr;
+                                        }
+                                    }
+                                    batch.tokens.resize(wr);
+
+                                    // re-index i_batch and spec_i_batch for surviving slots
+                                    for (auto & s : slots) {
+                                        if (s.i_batch >= off && s.i_batch < b_end) {
+                                            s.i_batch -= adj[s.i_batch - off];
+                                        }
+                                        for (auto & si : s.spec_i_batch) {
+                                            if (si >= off && si < b_end) {
+                                                si -= adj[si - off];
+                                            }
+                                        }
+                                    }
+                                }
+
+                                n_batch = llama_n_batch(ctx_tgt);
+                                return false;
+                            }
+
+                            if (freed > 0) return false;
+                            // fall through to broadcast + throw
+                        }
+                    }
 
                     for (auto & slot : slots) {
                         if (slot.is_processing()) {
