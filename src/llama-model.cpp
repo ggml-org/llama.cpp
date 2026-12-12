@@ -3786,6 +3786,14 @@ llama_dflash_variant llama_model_dflash_variant(const llama_model * model) {
     return LLAMA_DFLASH_VARIANT_NONE;
 }
 
+llama_layer_input llama_model_dflash2_default_layer_input(const llama_model * target) {
+    // The original RadixArk Qwen4-35B-A3B checkpoint was trained on the input to attention.
+    if (target->arch == LLM_ARCH_QWEN4EXP && target->type == LLM_TYPE_35B_A3B) {
+        return LLAMA_LAYER_INPUT_ATTN_MIX;
+    }
+    return LLAMA_LAYER_INPUT_DEFAULT;
+}
+
 int32_t llama_model_dflash_selector_top_k(const llama_model * model) {
     return model->hparams.dflash_selector_top_k;
 }

@@ -35,6 +35,18 @@ LLAMA_API bool llama_arch_supports_mixed_batch(llm_arch arch);
 // FIXME temporary function for better error messages
 LLAMA_API bool llama_arch_supports_save(llm_arch arch);
 
+enum llama_layer_input : uint8_t {
+    LLAMA_LAYER_INPUT_NONE,
+    LLAMA_LAYER_INPUT_DEFAULT,
+    LLAMA_LAYER_INPUT_ATTN_MIX,
+};
+
+// Fallback for DFlash2 checkpoints that predate declared capture sources.
+LLAMA_API llama_layer_input llama_model_dflash2_default_layer_input(const llama_model * target);
+
+// Enable the chosen source at each target layer requested by the draft.
+LLAMA_API void llama_set_dflash_layer_inputs(llama_context * ctx, const llama_model * draft, llama_layer_input source);
+
 // Reserve a new compute graph. It is valid until the next call to llama_graph_reserve.
 LLAMA_API struct ggml_cgraph * llama_graph_reserve(
         struct llama_context * ctx,
