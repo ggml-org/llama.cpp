@@ -13112,6 +13112,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_F32}) {
         // blocks with extra cells and scores (k-pool)
         test_cases.emplace_back(new test_top_k_mask(type));
+        // top-k boundaries: one pick, every pick, every cell
+        test_cases.emplace_back(new test_top_k_mask(type, 512, 4, 128, 1, 0, true, 8));
+        test_cases.emplace_back(new test_top_k_mask(type, 256, 4, 64, 64, 2, false, 5));
+        test_cases.emplace_back(new test_top_k_mask(type, 256, 0, 0, 256, 0, false, 32));
         test_cases.emplace_back(new test_top_k_mask(type, 1001, 4, 70, 16, 3, true, 7));
         test_cases.emplace_back(new test_top_k_mask(type, 256, 4, 64, 64, 0, true, 33));
         test_cases.emplace_back(new test_top_k_mask(type, 512, 8, 16, 32, 7, true, 5, 1, 4));
@@ -13140,6 +13144,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 
     for (ggml_type type : {GGML_TYPE_I32, GGML_TYPE_F16, GGML_TYPE_F32}) {
         test_cases.emplace_back(new test_top_k_rows(type));
+        // top-k boundaries: one pick, every pick
+        test_cases.emplace_back(new test_top_k_rows(type, 512, 4, 128, 1, 2, true, 8, 1, 1));
+        test_cases.emplace_back(new test_top_k_rows(type, 512, 4, 128, 128, 3, false, 5, 1, 0, true));
         test_cases.emplace_back(new test_top_k_rows(type, 1001, 4, 70, 16, 3, true, 7, 1, 0));
         test_cases.emplace_back(new test_top_k_rows(type, 512, 8, 16, 32, 7, true, 5, 4, 37));
         test_cases.emplace_back(new test_top_k_rows(type, 256, 0, 0, 16, 0, false, 32, 1, 0));
@@ -16187,6 +16194,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 
     // flash attention over a list of K/V rows per slice (unified KV cache)
     test_cases.emplace_back(new test_flash_attn_ext_kv_rows(128, 4, 1, 1000, 257, 3, 2, GGML_TYPE_F16, true));
+    // a one-row list, a list of every cell, an empty list of every row
+    test_cases.emplace_back(new test_flash_attn_ext_kv_rows(64, 2, 1, 1000, 1, 8, 2, GGML_TYPE_F16));
+    test_cases.emplace_back(new test_flash_attn_ext_kv_rows(64, 2, 1, 3000, 3000, 8, 2, GGML_TYPE_F16));
+    test_cases.emplace_back(new test_flash_attn_ext_kv_rows(64, 2, 1, 1000, 256, 8, 1, GGML_TYPE_F16, true));
     test_cases.emplace_back(new test_flash_attn_ext_kv_rows(64, 2, 1, 1000, 257, 256, 2, GGML_TYPE_F16, true));
     test_cases.emplace_back(new test_flash_attn_ext_kv_rows(128, 4, 1, 1000, 256, 8, 2, GGML_TYPE_BF16));
     test_cases.emplace_back(new test_flash_attn_ext_kv_rows(128, 4, 1, 1000, 256, 256, 2, GGML_TYPE_BF16));
