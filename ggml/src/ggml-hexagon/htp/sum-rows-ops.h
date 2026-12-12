@@ -15,6 +15,7 @@ struct htp_sum_rows_kernel_params {
     uint32_t              chunk_elems;
     uint32_t              src0_contig;
     uint32_t              vtcm_size;
+    float                 scale;
     struct fastdiv_values div_ne01;
     struct fastdiv_values div_ne02;
     struct fastdiv_values div_ne012;

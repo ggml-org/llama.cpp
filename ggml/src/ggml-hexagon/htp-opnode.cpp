@@ -316,7 +316,7 @@ static std::string format_kernel_params(const htp_opnode & node) {
         const auto * kparams = node.kparams<htp_solve_tri_kernel_params>();
         snprintf(str, max_size, "%s nhvx %u vtcm %u", (kparams->flags & HTP_SOLVE_TRI_FLAG_BATCHED) ? "batched" : "chunked",
                  (unsigned int) kparams->n_hvx, (unsigned int) kparams->vtcm_size);
-    } else if (node.opcode == HTP_OP_SUM_ROWS || node.opcode == HTP_OP_SUM || node.opcode == HTP_OP_ARGMAX) {
+    } else if (node.opcode == HTP_OP_SUM_ROWS || node.opcode == HTP_OP_MEAN || node.opcode == HTP_OP_SUM || node.opcode == HTP_OP_ARGMAX) {
         const auto * kparams = node.kparams<htp_sum_rows_kernel_params>();
         snprintf(str, max_size, "nhvx %u vtcm %u", (unsigned int) kparams->n_hvx, (unsigned int) kparams->vtcm_size);
     } else if (node.opcode == HTP_OP_SET_ROWS) {
