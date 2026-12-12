@@ -1210,6 +1210,15 @@ bool llama_model_loader::lazy_read::add(const std::string & name, const ggml_ten
     return true;
 }
 
+static bool metadata_lists_blocks(const gguf_context * metadata) {
+    for (int64_t i = 0; i < gguf_get_n_tensors(metadata); i++) {
+        if (strncmp(gguf_get_tensor_name(metadata, i), "blk.", 4) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
 struct ggml_tensor * llama_model_loader::create_tensor(
         const llama_hparams & hparams, const buft_list_t * buft_list_cpu, const buft_list_t * buft_list_input, const buft_list_t * buft_list_output,
         const buft_list_t * buft_list_layer, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags) {
@@ -1455,6 +1464,10 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         const int64_t tid = gguf_find_tensor(metadata, tn.str().c_str());
         if (tid != -1) {
             type = gguf_get_tensor_type(metadata, tid);
+        } else if ((flags & TENSOR_NOT_REQUIRED) && metadata_lists_blocks(metadata)) {
+            // a header that lists block tensors is complete: optional tensors it does not list are not created, like the file loader
+            // metadata without block tensors keeps the F32 fallback below
+            return nullptr;
         }
 
         // for tensors that are not required some of the dimensions can be invalid:

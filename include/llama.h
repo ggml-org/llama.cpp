@@ -528,6 +528,7 @@ extern "C" {
     // Create a new model from GGUF metadata as well as a function to set the tensor data
     //   - tensors are created as GGML_TYPE_F32 by default,
     //     override by adding a tensor with the same name but a different name to the context
+    //   - if the metadata lists blk.* tensors, optional tensors it does not list are not created
     LLAMA_API struct llama_model * llama_model_init_from_user(
                     struct gguf_context * metadata,
           llama_model_set_tensor_data_t   set_tensor_data,    // function to initialize tensor data with
