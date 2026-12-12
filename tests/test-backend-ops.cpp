@@ -10918,6 +10918,14 @@ struct test_leaky_relu : public test_case {
     }
 };
 
+// K/V layout modes for test_flash_attn_ext
+enum test_fa_kv_view {
+    KVM_DENSE           = 0, // plain K/V tensors
+    KVM_PADDED_SEQ_VIEW = 1, // view of a 2x-row buffer, nb[2] > ne[1]*nb[1]
+    KVM_BATCHED_VIEW    = 2, // stream block holds 2x rows, nb[3] = 2*ne[2]*nb[2]
+    KVM_INTERLEAVED     = 3, // one row packs all KV heads, nb[2] < ne[1]*nb[1]
+};
+
 // GGML_OP_FLASH_ATTN_EXT
 struct test_flash_attn_ext : public test_case {
     const int64_t hsk; // K head size
@@ -10937,7 +10945,7 @@ struct test_flash_attn_ext : public test_case {
     const ggml_type type_K;
     const ggml_type type_V;
     std::array<int32_t, 4> permute;
-    const bool kv_view; // create K/V as views of a larger buffer (like a KV cache)
+    const int kv_view; // K/V layout mode, see test_fa_kv_view
     const bool v_is_view_of_k;
     const int64_t n_kv_max;
     const int64_t q_head_padding;
@@ -10962,7 +10970,7 @@ struct test_flash_attn_ext : public test_case {
     test_flash_attn_ext(int64_t hsk = 128, int64_t hsv = 128, int64_t nh = 32, std::array<int64_t, 2> nr23 = {1, 1}, int64_t kv = 96, int64_t nb = 8,
                         bool mask = true, bool sinks = false, float max_bias = 0.0f, float logit_softcap = 0.0f, ggml_prec prec = GGML_PREC_F32,
                         ggml_type type_K = GGML_TYPE_F16, ggml_type type_V = GGML_TYPE_F16, std::array<int32_t, 4> permute = {0, 1, 2, 3},
-                        bool kv_view = true, bool v_is_view_of_k = false, int64_t n_kv_max = 0, int64_t q_head_padding = 0, int64_t mask_heads = 1, bool mask_padded = false)
+                        int kv_view = KVM_PADDED_SEQ_VIEW, bool v_is_view_of_k = false, int64_t n_kv_max = 0, int64_t q_head_padding = 0, int64_t mask_heads = 1, bool mask_padded = false)
         : hsk(hsk), hsv(hsv), nh(nh), nr23(nr23), kv(kv), nb(nb), mask(mask), sinks(sinks), max_bias(max_bias), logit_softcap(logit_softcap), prec(prec),
           type_K(type_K), type_V(type_V), permute(permute), kv_view(kv_view), v_is_view_of_k(v_is_view_of_k), n_kv_max(n_kv_max), q_head_padding(q_head_padding), mask_heads(mask_heads), mask_padded(mask_padded) {}
 
@@ -10970,18 +10978,39 @@ struct test_flash_attn_ext : public test_case {
         const int64_t hsk_padded = GGML_PAD(hsk, ggml_blck_size(type_K));
         const int64_t hsv_padded = GGML_PAD(hsv, ggml_blck_size(type_V));
 
-        auto const &create_permuted = [&](ggml_type type, int64_t ne0, int64_t ne1, int64_t ne2, int64_t ne3, bool is_view) -> ggml_tensor * {
+        auto const &create_permuted = [&](ggml_type type, int64_t ne0, int64_t ne1, int64_t ne2, int64_t ne3, int layout) -> ggml_tensor * {
             int64_t ne[4] = {ne0, ne1, ne2, ne3};
             int64_t ne_perm[4];
             for (int i = 0; i < 4; ++i) {
                 ne_perm[permute[i]] = ne[i];
             }
             ggml_tensor * t;
-            if (is_view) {
-                ggml_tensor * t0 = ggml_new_tensor_4d(ctx, type, ne_perm[0], 2*ne_perm[1], ne_perm[2], ne_perm[3]);
-                t = ggml_view_4d(ctx, t0, ne_perm[0], ne_perm[1], ne_perm[2], ne_perm[3], t0->nb[1], t0->nb[2], t0->nb[3], 0);
-            } else {
-                t = ggml_new_tensor_4d(ctx, type, ne_perm[0], ne_perm[1], ne_perm[2], ne_perm[3]);
+            switch (layout) {
+                case KVM_PADDED_SEQ_VIEW: {
+                    ggml_tensor * t0 = ggml_new_tensor_4d(ctx, type, ne_perm[0], 2*ne_perm[1], ne_perm[2], ne_perm[3]);
+                    t = ggml_view_4d(ctx, t0, ne_perm[0], ne_perm[1], ne_perm[2], ne_perm[3], t0->nb[1], t0->nb[2], t0->nb[3], 0);
+                    break;
+                }
+                case KVM_BATCHED_VIEW: {
+                    // each stream block holds 2x rows and the view uses ne_perm[2] of them,
+                    // so the batch stride is 2x the natural stride: nb[3] != ne[2]*nb[2].
+                    // mirrors a KV cache with kv_size > n_kv. needs ne_perm[3] >= 2 to matter.
+                    ggml_tensor * t0 = ggml_new_tensor_4d(ctx, type, ne_perm[0], ne_perm[1], 2*ne_perm[2], ne_perm[3]);
+                    t = ggml_view_4d(ctx, t0, ne_perm[0], ne_perm[1], ne_perm[2], ne_perm[3], t0->nb[1], t0->nb[2], t0->nb[3], 0);
+                    break;
+                }
+                case KVM_INTERLEAVED: {
+                    // one row packs all KV heads: seq stride = row of ne_perm[0]*ne_perm[2] elements,
+                    // head stride = one head. gives nb[2] < ne[1]*nb[1] for ne_perm[1]*ne_perm[2] > 1.
+                    ggml_tensor * t0 = ggml_new_tensor_4d(ctx, type, ne_perm[0]*ne_perm[2], ne_perm[1], 1, ne_perm[3]);
+                    t = ggml_view_4d(ctx, t0, ne_perm[0], ne_perm[1], ne_perm[2], ne_perm[3],
+                            t0->nb[1], ggml_row_size(type, ne_perm[0]), t0->nb[3], 0);
+                    break;
+                }
+                default: {
+                    t = ggml_new_tensor_4d(ctx, type, ne_perm[0], ne_perm[1], ne_perm[2], ne_perm[3]);
+                    break;
+                }
             }
             if (permute != std::array<int32_t, 4>{0, 1, 2, 3}) {
                 t = ggml_permute(ctx, t, permute[0], permute[1], permute[2], permute[3]);
@@ -16062,6 +16091,18 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
                 }
             }
         }
+    }
+
+    // batched KV view: nb[3] != ne[2]*nb[2], like a KV cache with kv_size > n_kv.
+    // exercises the batch offset (ib * nb3) added in #30761.
+    for (ggml_type type_KV : { GGML_TYPE_F16, GGML_TYPE_Q8_0 }) {
+        test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {4, 2}, 1024, 32, true, false, 0, 0, GGML_PREC_F32, type_KV, type_KV, {0, 1, 2, 3}, KVM_BATCHED_VIEW));
+    }
+
+    // interleaved KV: heads packed within a row, nb[2] < ne[1]*nb[1].
+    // #30761 removed the stride reconstruction for this layout (review finding F-09).
+    for (ggml_type type_KV : { GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, GGML_TYPE_F16 }) {
+        test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {4, 1}, 1024, 32, true, false, 0, 0, GGML_PREC_F32, type_KV, type_KV, {0, 1, 2, 3}, KVM_INTERLEAVED));
     }
 
     // KV-head counts that do not divide the device count
