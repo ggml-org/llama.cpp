@@ -10081,7 +10081,8 @@ void ggml_compute_forward_flash_attn_back(
 
 // ggml_compute_forward_ssm_conv
 
-static void ggml_compute_forward_ssm_conv_f32(
+template <typename T>
+static void ggml_compute_forward_ssm_conv_t(
         const ggml_compute_params * params,
         ggml_tensor * dst) {
     const ggml_tensor * src0 = dst->src[0]; // conv_x
@@ -10097,9 +10098,11 @@ static void ggml_compute_forward_ssm_conv_f32(
     const int n_s =  dst->ne[2]; // number of sequences in the batch
 
     GGML_ASSERT( dst->ne[0] == nr);
-    GGML_ASSERT(src0->nb[0] == sizeof(float));
+    GGML_ASSERT( dst->type == src0->type);
+    GGML_ASSERT(src1->type == GGML_TYPE_F32);
+    GGML_ASSERT(src0->nb[0] == sizeof(T));
     GGML_ASSERT(src1->nb[0] == sizeof(float));
-    GGML_ASSERT(src0->nb[1] == src0->ne[0]*sizeof(float));
+    GGML_ASSERT(src0->nb[1] == src0->ne[0]*sizeof(T));
 
     // rows per thread
     const int dr = (nr + nth - 1)/nth;
@@ -10113,9 +10116,9 @@ static void ggml_compute_forward_ssm_conv_f32(
         for (int i2 = 0; i2 < n_t; ++i2) {
             // {d_conv - 1 + n_t, d_inner, n_seqs}
             // sliding window
-            const float * s = (const float *) ((const char *) src0->data + ir0*(src0->nb[1]) + i2*(src0->nb[0]) + i3*(src0->nb[2])); // {d_conv, d_inner, n_s}
+            const T * s = (const T *) ((const char *) src0->data + ir0*(src0->nb[1]) + i2*(src0->nb[0]) + i3*(src0->nb[2])); // {d_conv, d_inner, n_s}
             const float * c = (const float *) ((const char *) src1->data + ir0*(src1->nb[1])); // {d_conv, d_inner}
-            float * x = (float *) ((char *) dst->data + ir0*(dst->nb[0]) + i2*(dst->nb[1]) + i3*(dst->nb[2])); // {d_inner, n_t, n_s}
+            T * x = (T *) ((char *) dst->data + ir0*(dst->nb[0]) + i2*(dst->nb[1]) + i3*(dst->nb[2])); // {d_inner, n_t, n_s}
 
             // TODO: transpose the output for smaller strides for big batches?
             // d_inner
@@ -10126,9 +10129,9 @@ static void ggml_compute_forward_ssm_conv_f32(
 
                 // d_conv
                 for (int i0 = 0; i0 < nc; ++i0) {
-                    sumf += s[i0 + i1*ncs] * c[i0 + i1*nc];
+                    sumf += type_conversion_table<T>::to_f32(s[i0 + i1*ncs]) * c[i0 + i1*nc];
                 }
-                x[i1] = sumf;
+                x[i1] = type_conversion_table<T>::from_f32(sumf);
             }
         }
     }
@@ -10140,7 +10143,11 @@ void ggml_compute_forward_ssm_conv(
     switch (dst->src[0]->type) {
         case GGML_TYPE_F32:
             {
-                ggml_compute_forward_ssm_conv_f32(params, dst);
+                ggml_compute_forward_ssm_conv_t<float>(params, dst);
+            } break;
+        case GGML_TYPE_BF16:
+            {
+                ggml_compute_forward_ssm_conv_t<ggml_bf16_t>(params, dst);
             } break;
         default:
             {
@@ -11294,6 +11301,8 @@ void ggml_compute_forward_solve_tri(const struct ggml_compute_params * params, s
 }
 
 // ggml_compute_forward_gated_delta_net
+// T: type of q, k and v
+template <typename T>
 static void ggml_compute_forward_gated_delta_net_one_chunk(
     const ggml_compute_params * params,
     ggml_tensor * dst,
@@ -11348,11 +11357,16 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
     const int64_t n_pend = src_pk ? ggml_get_op_params_i32(dst, 1) : 0;
     const bool    keep   = src_pk && ggml_get_op_params_i32(dst, 2) != 0;
 
-    const int64_t per_thread = S_v + (K > 1 || keep ? S_v * S_v : 0);
+    // q, k and v rows that are not F32 are converted to F32 rows in the work buffer
+    constexpr bool convert_qkv = !std::is_same_v<T, float>;
+
+    const int64_t per_thread = S_v + (K > 1 || keep ? S_v * S_v : 0) + (convert_qkv ? 3 * S_v : 0);
     const int ith = params->ith;
+    GGML_ASSERT(params->wsize >= (params->nth * per_thread + CACHE_LINE_SIZE_F32) * sizeof(float));
 
     float * delta       = (float *)params->wdata + ith * per_thread + CACHE_LINE_SIZE_F32;
     float * state_work  = K > 1 || keep ? (delta + S_v) : nullptr;
+    float * qkv_rows    = convert_qkv ? (delta + S_v + (state_work ? S_v * S_v : 0)) : nullptr;
 
     // output layout: [attn_scores | new_states]
     // attn_scores: S_v * H * n_tokens * n_seqs    floats
@@ -11441,9 +11455,27 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
         float * attn_data = attn_out_base + (iv3 * n_tokens * H + iv1) * S_v;
 
         for (int64_t t = 0; t < n_tokens; t++) {
-            const float * q_d = (const float *)((const char *)src_q->data + iq3 * nbq3 + t * nbq2 + iq1 * nbq1);
-            const float * k_d = (const float *)((const char *)src_k->data + ik3 * nbk3 + t * nbk2 + ik1 * nbk1);
-            const float * v_d = (const float *)((const char *)src_v->data + iv3 * nbv3 + t * nbv2 + iv1 * nbv1);
+            const T * q_t = (const T *)((const char *)src_q->data + iq3 * nbq3 + t * nbq2 + iq1 * nbq1);
+            const T * k_t = (const T *)((const char *)src_k->data + ik3 * nbk3 + t * nbk2 + ik1 * nbk1);
+            const T * v_t = (const T *)((const char *)src_v->data + iv3 * nbv3 + t * nbv2 + iv1 * nbv1);
+
+            const float * q_d;
+            const float * k_d;
+            const float * v_d;
+            if constexpr (convert_qkv) {
+                for (int64_t i = 0; i < S_v; ++i) {
+                    qkv_rows[i]           = type_conversion_table<T>::to_f32(q_t[i]);
+                    qkv_rows[S_v + i]     = type_conversion_table<T>::to_f32(k_t[i]);
+                    qkv_rows[2 * S_v + i] = type_conversion_table<T>::to_f32(v_t[i]);
+                }
+                q_d = qkv_rows;
+                k_d = qkv_rows + S_v;
+                v_d = qkv_rows + 2 * S_v;
+            } else {
+                q_d = q_t;
+                k_d = k_t;
+                v_d = v_t;
+            }
 
             const float beta_val = *(const float *)((const char *)src_beta->data + iv3 * nbb3 + t * nbb2 + iv1 * nbb1);
             const float * g_d    =  (const float *)((const char *)src_g->data    + iv3 * nbg3 + t * nbg2 + iv1 * nbg1);
@@ -11498,7 +11530,8 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
 }
 
 
-static void ggml_compute_forward_gated_delta_net_f32(
+template <typename T>
+static void ggml_compute_forward_gated_delta_net_t(
         const ggml_compute_params * params,
         ggml_tensor * dst) {
 
@@ -11534,7 +11567,7 @@ static void ggml_compute_forward_gated_delta_net_f32(
         const int64_t ir0 = dr * current_chunk;
         const int64_t ir1 = MIN(ir0 + dr, nr);
 
-        ggml_compute_forward_gated_delta_net_one_chunk(params, dst, ir0, ir1);
+        ggml_compute_forward_gated_delta_net_one_chunk<T>(params, dst, ir0, ir1);
         current_chunk = ggml_threadpool_chunk_add(params->threadpool, 1);
     }
 }
@@ -11547,7 +11580,11 @@ void ggml_compute_forward_gated_delta_net(
     switch (src0->type) {
         case GGML_TYPE_F32:
             {
-                ggml_compute_forward_gated_delta_net_f32(params, dst);
+                ggml_compute_forward_gated_delta_net_t<float>(params, dst);
+            } break;
+        case GGML_TYPE_BF16:
+            {
+                ggml_compute_forward_gated_delta_net_t<ggml_bf16_t>(params, dst);
             } break;
         default:
             {

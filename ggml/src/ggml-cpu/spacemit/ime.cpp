@@ -1165,7 +1165,7 @@ class tensor_traits_common : public tensor_traits_base {
                         spacemit_kernels::rvv::forward_gated_delta_net_f32(params, op);
                         return true;
                     default:
-                        GGML_ABORT("fatal error");
+                        return false;
                 }
             default:
                 break;
