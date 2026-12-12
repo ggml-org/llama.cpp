@@ -301,7 +301,11 @@
 {#snippet renderSection(section: AgenticSection, index: number, inOpenGroup = false)}
 	{#if section.type === AgenticSectionType.TEXT}
 		<div class="agent-trace-text">
-			<MarkdownContent attachments={message?.extra} content={section.content} />
+			<MarkdownContent
+				attachments={message?.extra}
+				content={section.content}
+				streaming={isStreaming}
+			/>
 		</div>
 	{:else if section.type === AgenticSectionType.REASONING || section.type === AgenticSectionType.REASONING_PENDING}
 		<ChatMessageReasoningBlock

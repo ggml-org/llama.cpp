@@ -141,7 +141,12 @@
 		onscroll={handleScrollEvent}
 	>
 		{#if currentConfig.renderThinkingAsMarkdown}
-			<MarkdownContent {attachments} class="text-muted-foreground" content={section.content} />
+			<MarkdownContent
+				{attachments}
+				class="text-muted-foreground"
+				content={section.content}
+				streaming={isStreaming}
+			/>
 		{:else}
 			<div
 				class="text-body-sm leading-relaxed wrap-break-word whitespace-pre-wrap text-muted-foreground"

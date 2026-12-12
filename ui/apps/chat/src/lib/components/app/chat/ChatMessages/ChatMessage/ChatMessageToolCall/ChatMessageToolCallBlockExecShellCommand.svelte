@@ -9,6 +9,7 @@
 
 	import { parseExecShellCommandMeta } from './parsers/exec-shell-command';
 	import ToolCallBlock from './ToolCallBlock.svelte';
+	import ToolCallText from './ToolCallText.svelte';
 	import { Button } from '@ggml-org/llama-ui/ui/button';
 	import {
 		AlertTriangle,
@@ -258,7 +259,8 @@
 		<span class="flex min-w-0 items-baseline gap-1.5">
 			<span
 				class={phrase.described ? 'min-w-0 truncate' : 'shrink-0'}
-				title={phrase.described ? phrase.label : undefined}>{phrase.label}</span
+				title={phrase.described ? phrase.label : undefined}
+				><ToolCallText text={phrase.label} /></span
 			>
 
 			{#if execShellMeta?.command}
@@ -266,7 +268,7 @@
 					class="exec-title-command min-w-[2ch] shrink-[1000] truncate font-mono"
 					title={execShellMeta.command}
 				>
-					{execShellMeta.command}
+					<ToolCallText text={execShellMeta.command} />
 				</span>
 			{/if}
 		</span>

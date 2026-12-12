@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { parseGrepSearchMeta } from './parsers/grep-search';
 	import ToolCallBlock from './ToolCallBlock.svelte';
+	import ToolCallText from './ToolCallText.svelte';
 	import { XCircle } from '@lucide/svelte';
 	import { toolsStore } from '#lib/stores/index.ts';
 	import type { AgenticSection } from '#lib/types/index.ts';
@@ -22,13 +23,15 @@
 <ToolCallBlock {isStreaming} meta={grepMeta} {onToggle} {open} {section}>
 	{#snippet titleSnippet(phrase)}
 		{#if grepMeta}
-			<span class="text-muted-foreground">{phrase.label}&nbsp;</span>
+			<span class="text-muted-foreground"><ToolCallText text={phrase.label} />&nbsp;</span>
 
-			<span class="font-mono">{grepMeta.pattern}</span>
+			<span class="font-mono"><ToolCallText text={grepMeta.pattern} /></span>
 
 			<span class="text-muted-foreground">&nbsp;in&nbsp;</span>
 
-			<span class="font-mono" title={grepMeta.path}>{abbreviateHome(grepMeta.path, home)}</span>
+			<span class="font-mono" title={grepMeta.path}
+				><ToolCallText text={abbreviateHome(grepMeta.path, home)} /></span
+			>
 		{/if}
 	{/snippet}
 

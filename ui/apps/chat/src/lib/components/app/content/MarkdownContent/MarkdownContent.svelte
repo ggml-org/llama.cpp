@@ -15,6 +15,7 @@
 	} from './markdown-utils';
 	import MarkdownSurface from './MarkdownSurface.svelte';
 	import { SAFE_HTML_CONFIG } from './safe-html-config';
+	import { fadeInStreamedText } from '@ggml-org/llama-ui/code';
 	import {
 		ActionIconCopyToClipboard,
 		CodeBlockActions,
@@ -24,7 +25,9 @@
 	import {
 		CODE_BLOCK_CLASS,
 		IMAGE_NOT_ERROR_BOUND_SELECTOR,
+		MARKDOWN_BLOCK_CLASS,
 		MARKDOWN_DATA_ATTRS,
+		MARKDOWN_STREAM_FADE_SKIP_SELECTOR,
 		MERMAID_BLOCK_CLASS,
 		MERMAID_LANGUAGE,
 		SETTINGS_KEYS,
@@ -63,6 +66,8 @@
 		disableMath?: boolean;
 		/** Render raw HTML found in the markdown (sanitized) instead of escaping it. */
 		allowHtml?: boolean;
+		/** The content is still being generated: it fades in a line at a time. */
+		streaming?: boolean;
 	}
 
 	interface MarkdownBlock {
@@ -76,7 +81,8 @@
 		attachments,
 		class: className = '',
 		content,
-		disableMath = false
+		disableMath = false,
+		streaming = false
 	}: Props = $props();
 
 	let containerRef = $state<HTMLDivElement>();
@@ -653,6 +659,15 @@
 		return () => streamingScroll.detach();
 	});
 
+	$effect(() => {
+		if (!streaming || !containerRef) return;
+
+		return fadeInStreamedText(containerRef, {
+			keepTextSelector: `.${MARKDOWN_BLOCK_CLASS}`,
+			skipSelector: MARKDOWN_STREAM_FADE_SKIP_SELECTOR
+		});
+	});
+
 	onDestroy(() => {
 		cleanupEventListeners();
 	});
@@ -666,14 +681,14 @@
 	onclick={handleContentClick}
 >
 	{#each renderedBlocks as block (block.id)}
-		<div class="markdown-block" {...{ [MARKDOWN_DATA_ATTRS.BLOCK_ID]: block.id }}>
+		<div class={MARKDOWN_BLOCK_CLASS} {...{ [MARKDOWN_DATA_ATTRS.BLOCK_ID]: block.id }}>
 			{@html block.html}
 		</div>
 	{/each}
 
 	{#if unstableBlockHtml}
 		<div
-			class="markdown-block markdown-block--unstable"
+			class="{MARKDOWN_BLOCK_CLASS} markdown-block--unstable"
 			{...{ [MARKDOWN_DATA_ATTRS.BLOCK_ID]: 'unstable' }}
 		>
 			<!-- eslint-disable-next-line no-at-html-tags -->

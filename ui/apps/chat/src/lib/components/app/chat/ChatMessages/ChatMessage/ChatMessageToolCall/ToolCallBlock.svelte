@@ -9,7 +9,9 @@
 	// snippet - everything around them is this single source of truth.
 
 	import { useToolCallElapsed } from './tool-call-elapsed';
+	import { setToolCallStreamingContext } from './tool-call-streaming';
 	import ToolCallElapsed from './ToolCallElapsed.svelte';
+	import ToolCallText from './ToolCallText.svelte';
 	import {
 		formatToolCallLine,
 		isToolCallRunning,
@@ -76,6 +78,8 @@
 		titleSnippet: blockTitle
 	}: Props = $props();
 
+	setToolCallStreamingContext(() => isStreaming);
+
 	const isPending = $derived(section.type === AgenticSectionType.TOOL_CALL_PENDING);
 	const isStreamingCall = $derived(section.type === AgenticSectionType.TOOL_CALL_STREAMING);
 	const showSpinner = $derived(isPending || (isStreamingCall && isStreaming) || extraLiveStreaming);
@@ -134,7 +138,7 @@
 		{#if blockTitle}
 			{@render blockTitle(phrase)}
 		{:else}
-			{title ?? formatToolCallLine(phrase)}
+			<ToolCallText text={title ?? formatToolCallLine(phrase)} />
 		{/if}
 	{/snippet}
 

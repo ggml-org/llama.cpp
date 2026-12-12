@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { parseFileGlobSearchMeta } from './parsers/file-glob-search';
 	import ToolCallBlock from './ToolCallBlock.svelte';
+	import ToolCallText from './ToolCallText.svelte';
 	import { XCircle } from '@lucide/svelte';
 	import { toolsStore } from '#lib/stores/index.ts';
 	import type { AgenticSection } from '#lib/types/index.ts';
@@ -22,16 +23,16 @@
 <ToolCallBlock {isStreaming} meta={fileGlobMeta} {onToggle} {open} {section}>
 	{#snippet titleSnippet(phrase)}
 		{#if fileGlobMeta}
-			<span class="text-muted-foreground">{phrase.label}&nbsp;</span>
+			<span class="text-muted-foreground"><ToolCallText text={phrase.label} />&nbsp;</span>
 
 			{#if fileGlobMeta.include !== '**'}
-				<span class="font-mono">{fileGlobMeta.include}</span>
+				<span class="font-mono"><ToolCallText text={fileGlobMeta.include} /></span>
 			{/if}
 
 			<span class="text-muted-foreground">&nbsp;in&nbsp;</span>
 
 			<span class="font-mono" title={fileGlobMeta.path}
-				>{abbreviateHome(fileGlobMeta.path, home)}</span
+				><ToolCallText text={abbreviateHome(fileGlobMeta.path, home)} /></span
 			>
 		{/if}
 	{/snippet}

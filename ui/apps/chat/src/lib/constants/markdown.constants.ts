@@ -10,6 +10,13 @@ export const MARKDOWN_DATA_ATTRS = {
 	ORIGINAL_SRC: 'data-original-src'
 } as const;
 
+/** The block Svelte renders a piece of the Markdown into; its direct children are Svelte's to manage. */
+export const MARKDOWN_BLOCK_CLASS = 'markdown-block';
+
+/** What never fades in while a message streams: code, diagrams, math and controls. */
+export const MARKDOWN_STREAM_FADE_SKIP_SELECTOR =
+	'pre, svg, button, .katex, .code-block-wrapper, .mermaid-block-wrapper, .svg-block-wrapper';
+
 /** Markdown structural markers used by `looksLikeMarkdown`. Inline / line-level. */
 export const MARKDOWN = {
 	ATX_HEADING_REGEX: /^#{1,6}\s+\S/,

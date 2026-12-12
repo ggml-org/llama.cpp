@@ -5,6 +5,7 @@
 	// thumbnails under it. Expanding it lists each call as its own row.
 
 	import ToolCallElapsed from './ToolCallElapsed.svelte';
+	import { StreamedText } from '@ggml-org/llama-ui/app/content';
 	import {
 		ChatAttachmentsGalleryImage,
 		CollapsibleContentBlock,
@@ -66,7 +67,7 @@
 				<!-- collapsed, the summary steps back behind the answer; a live title keeps its shimmer -->
 				<span
 					class={['min-w-0 truncate', !open && !activity && 'font-normal text-muted-foreground']}
-					title={summary}>{summary}</span
+					title={summary}><StreamedText streaming={isStreaming && !status} text={summary} /></span
 				>
 			</span>
 		{/snippet}
