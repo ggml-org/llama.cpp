@@ -5270,6 +5270,7 @@ server_context_meta server_context::get_meta() const {
         /* model_n_embd_inp        */ llama_model_n_embd(impl->model_tgt),
         /* model_n_params          */ llama_model_n_params(impl->model_tgt),
         /* model_size              */ llama_model_size(impl->model_tgt),
+        /* model_size_lazy_read    */ llama_model_n_bytes_lazy_read(impl->model_tgt),
         /* model_ftype             */ ftype_name,
     };
 }
@@ -5701,6 +5702,7 @@ static json get_res_props(const server_context_meta & meta, const common_params 
         { "model_alias",                 meta.model_name },
         { "model_ftype",                 meta.model_ftype },
         { "model_path",                  meta.model_path },
+        { "model_size_lazy_read",        meta.model_size_lazy_read },
         { "modalities",                  json {
             {"vision", meta.has_inp_image},
             {"video",  meta.has_inp_video},
