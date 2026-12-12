@@ -3566,7 +3566,7 @@ static bool ggml_cl_flash_attn_can_decompose(
     }
 
     static const char * p8_env = getenv("GGML_OPENCL_FA_KQ_P8");
-    const bool kq_p8 = (!p8_env || p8_env[0] != '0') && measured_gen &&
+    bool kq_p8 = (!p8_env || p8_env[0] != '0') && measured_gen &&
         backend_ctx->fa.kernel_mul_mm_f16_f32_kq_p8 != nullptr &&
         backend_ctx->fa.kernel_mul_mm_q8_f32_kqv != nullptr &&
         backend_ctx->fa.kernel_fa_v_transpose_q8 != nullptr &&
@@ -3590,6 +3590,15 @@ static bool ggml_cl_flash_attn_can_decompose(
         v->ne[1] == n_kv && v->ne[2] == n_head_kv &&
         n_q <= 32 / (n_head / n_head_kv) && dv >= 128 && dv <= INT_MAX && (dv % 128) == 0 &&
         n_head <= INT_MAX / (n_q * dv) && (v->nb[1] % 4) == 0 && (v->nb[2] % 4) == 0;
+    // A sparse mask (the n_kv_max hint) leaves masked entries in nearly every 32-entry block, and the
+    // int8 KQV GEMM sums each such block again from the F16 V. Use the F16 path there.
+    const int32_t n_kv_max = ggml_get_op_params_i32(dst, 4);
+    if (n_kv_max > 0 && n_kv_max < n_kv && kq_p8 && !kqv_direct) {
+        if (dk < 128) {
+            return false;
+        }
+        kq_p8 = false;
+    }
     const bool small_p8 = backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E &&
         kq_p8 && dk >= 128 && n_kv >= 1024;
     // Small batches without direct PV need P8 and a long KV cache on X2E.
