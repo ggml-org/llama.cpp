@@ -210,6 +210,41 @@ def test_slot_erase():
     assert res.body["timings"]["prompt_n"] == 21  # all tokens are processed
 
 
+# completion requests wrap an out-of-range id_slot, but slot actions must reject it and leave the other slots alone
+def test_slot_action_invalid_id():
+    global server
+    server.start()
+
+    res = server.make_request("POST", "/completion", data={
+        "prompt": "What is the capital of France?",
+        "id_slot": 1,
+        "cache_prompt": True,
+    })
+    assert res.status_code == 200
+
+    res = server.make_request("POST", "/slots/1?action=save", data={
+        "filename": "slot1.bin",
+    })
+    assert res.status_code == 200
+
+    for action in ["erase", "save", "restore"]:
+        for id_slot in [server.n_slots + 1, -1]:
+            res = server.make_request("POST", f"/slots/{id_slot}?action={action}", data={
+                "filename": "slot1.bin",
+            })
+            assert res.status_code == 400
+            assert "Invalid slot ID" in res.body["error"]["message"]
+
+    # slot 1 keeps its cache
+    res = server.make_request("POST", "/completion", data={
+        "prompt": "What is the capital of France?",
+        "id_slot": 1,
+        "cache_prompt": True,
+    })
+    assert res.status_code == 200
+    assert res.body["timings"]["prompt_n"] == 1
+
+
 #
 # Multimodal server (mmproj loaded) slot save/restore.
 #
