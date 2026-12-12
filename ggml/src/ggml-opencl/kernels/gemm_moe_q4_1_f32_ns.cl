@@ -194,6 +194,8 @@ kernel void kernel_gemm_moe_q4_1_f32_ns(
     const uint col = block_id_n * TILESIZE_N;
 
     uint sub_block_id_m = get_local_id(0);
+    const uint row_idx  = row + sub_block_id_m;
+    const uint row_load = min(row_idx, ne01 - 1);
     uint2 b_global_offset;
     b_global_offset.x = ((sub_block_id_m & 3) << 2) + (sub_block_id_m >> 2) * ne00;
     b_global_offset.y = b_global_offset.x + (16 * ne00);
@@ -204,19 +206,18 @@ kernel void kernel_gemm_moe_q4_1_f32_ns(
     // Loop along K axis, 32 elements (one block) for each iteration, divided into 2 sub-blocks
     for (uint step = 0; step < ne00; step += TILESIZE_K * 2) {
         // First sub-block
-        uint q_sub_offset = row + ((ne01 * step) >> 3) + ((expert_id * ne00 * ne01) >> 3);
-        uint s_sub_offset = row + ((ne01 * step) >> 5) + ((expert_id * ne00 * ne01) >> 5);
+        uint q_sub_offset = row_load + ((ne01 * step) >> 3) + ((expert_id * ne00 * ne01) >> 3);
+        uint sm_offset    = row_load + ((ne01 * step) >> 5) + ((expert_id * ne00 * ne01) >> 5);
         uint b_sub_offset = col * ne00 + step;
 
         // Load scale and m for current Q4_1 block
-        uint sm_offset = s_sub_offset + get_global_id(0);
         half s = src0_d[sm_offset];
         half m = src0_m[sm_offset];
 
         // Load 16 q (64-bits) in transposed layout
         uint2 q4x16;
-        q4x16.x = read_imageui(src0_q, q_sub_offset + sub_block_id_m).x;
-        q4x16.y = read_imageui(src0_q, q_sub_offset + sub_block_id_m + ne01).x;
+        q4x16.x = read_imageui(src0_q, q_sub_offset).x;
+        q4x16.y = read_imageui(src0_q, q_sub_offset + ne01).x;
 
         // Load 16x32 floats from matrix B, each fiber out of 64 in a sub-group loads 8 elements
         float8 bx8_f32;
@@ -241,12 +242,12 @@ kernel void kernel_gemm_moe_q4_1_f32_ns(
 
         // Repeat for second sub-block
         uint half_step = step + TILESIZE_K;
-        q_sub_offset = row + ((ne01 * half_step) >> 3) + ((expert_id * ne00 * ne01) >> 3);
+        q_sub_offset = row_load + ((ne01 * half_step) >> 3) + ((expert_id * ne00 * ne01) >> 3);
         b_sub_offset = col * ne00 + half_step;
 
         // Load next 16 q (64-bits) in transposed layout
-        q4x16.x = read_imageui(src0_q, q_sub_offset + sub_block_id_m).x;
-        q4x16.y = read_imageui(src0_q, q_sub_offset + sub_block_id_m + ne01).x;
+        q4x16.x = read_imageui(src0_q, q_sub_offset).x;
+        q4x16.y = read_imageui(src0_q, q_sub_offset + ne01).x;
 
         // Load 16x32 floats from matrix B, each fiber out of 64 in a sub-group loads 8 elements
         bx8_f32.lo = read_imagef(src1, (b_sub_offset + b_global_offset.x) / 4);
@@ -268,10 +269,6 @@ kernel void kernel_gemm_moe_q4_1_f32_ns(
         if (!skip_g3) { dotx8_reduce4(reg_a, shared_b, reg_c.hi.hi, 24); }
     }
 
-    if ((get_global_id(0) + block_id_m * TILESIZE_M) >= ne01) {
-        return;
-    }
-
     // Load poster router and share in LM
     __local uint out_idx[TILESIZE_N];
 
@@ -286,41 +283,44 @@ kernel void kernel_gemm_moe_q4_1_f32_ns(
     barrier(CLK_LOCAL_MEM_FENCE);
 
     // Scatter results back to original position in output grid
-    uint m_offset = row + get_local_id(0);
-
-    write_imagef(dst, out_idx[1] + m_offset, (reg_c.s1));
-    write_imagef(dst, out_idx[2] + m_offset, (reg_c.s2));
-    write_imagef(dst, out_idx[3] + m_offset, (reg_c.s3));
-    write_imagef(dst, out_idx[4] + m_offset, (reg_c.s4));
-    write_imagef(dst, out_idx[5] + m_offset, (reg_c.s5));
-    write_imagef(dst, out_idx[6] + m_offset, (reg_c.s6));
-    write_imagef(dst, out_idx[7] + m_offset, (reg_c.s7));
-    write_imagef(dst, out_idx[8] + m_offset, (reg_c.s8));
-    write_imagef(dst, out_idx[9] + m_offset, (reg_c.s9));
-    write_imagef(dst, out_idx[10] + m_offset, (reg_c.sa));
-    write_imagef(dst, out_idx[11] + m_offset, (reg_c.sb));
-    write_imagef(dst, out_idx[12] + m_offset, (reg_c.sc));
-    write_imagef(dst, out_idx[13] + m_offset, (reg_c.sd));
-    write_imagef(dst, out_idx[14] + m_offset, (reg_c.se));
-    write_imagef(dst, out_idx[15] + m_offset, (reg_c.sf));
-    write_imagef(dst, out_idx[16] + m_offset, (reg_c.sg));
-    write_imagef(dst, out_idx[17] + m_offset, (reg_c.sh));
-    write_imagef(dst, out_idx[18] + m_offset, (reg_c.si));
-    write_imagef(dst, out_idx[19] + m_offset, (reg_c.sj));
-    write_imagef(dst, out_idx[20] + m_offset, (reg_c.sk));
-    write_imagef(dst, out_idx[21] + m_offset, (reg_c.sl));
-    write_imagef(dst, out_idx[22] + m_offset, (reg_c.sm));
-    write_imagef(dst, out_idx[23] + m_offset, (reg_c.sn));
-    write_imagef(dst, out_idx[24] + m_offset, (reg_c.so));
-    write_imagef(dst, out_idx[25] + m_offset, (reg_c.sp));
-    write_imagef(dst, out_idx[26] + m_offset, (reg_c.sq));
-    write_imagef(dst, out_idx[27] + m_offset, (reg_c.sr));
-    write_imagef(dst, out_idx[28] + m_offset, (reg_c.ss));
-    write_imagef(dst, out_idx[29] + m_offset, (reg_c.st));
-    write_imagef(dst, out_idx[30] + m_offset, (reg_c.su));
-    write_imagef(dst, out_idx[31] + m_offset, (reg_c.sv));
+    uint m_offset = row_idx;
+    if (row_idx < ne01) {
+        write_imagef(dst, out_idx[1] + m_offset, (reg_c.s1));
+        write_imagef(dst, out_idx[2] + m_offset, (reg_c.s2));
+        write_imagef(dst, out_idx[3] + m_offset, (reg_c.s3));
+        write_imagef(dst, out_idx[4] + m_offset, (reg_c.s4));
+        write_imagef(dst, out_idx[5] + m_offset, (reg_c.s5));
+        write_imagef(dst, out_idx[6] + m_offset, (reg_c.s6));
+        write_imagef(dst, out_idx[7] + m_offset, (reg_c.s7));
+        write_imagef(dst, out_idx[8] + m_offset, (reg_c.s8));
+        write_imagef(dst, out_idx[9] + m_offset, (reg_c.s9));
+        write_imagef(dst, out_idx[10] + m_offset, (reg_c.sa));
+        write_imagef(dst, out_idx[11] + m_offset, (reg_c.sb));
+        write_imagef(dst, out_idx[12] + m_offset, (reg_c.sc));
+        write_imagef(dst, out_idx[13] + m_offset, (reg_c.sd));
+        write_imagef(dst, out_idx[14] + m_offset, (reg_c.se));
+        write_imagef(dst, out_idx[15] + m_offset, (reg_c.sf));
+        write_imagef(dst, out_idx[16] + m_offset, (reg_c.sg));
+        write_imagef(dst, out_idx[17] + m_offset, (reg_c.sh));
+        write_imagef(dst, out_idx[18] + m_offset, (reg_c.si));
+        write_imagef(dst, out_idx[19] + m_offset, (reg_c.sj));
+        write_imagef(dst, out_idx[20] + m_offset, (reg_c.sk));
+        write_imagef(dst, out_idx[21] + m_offset, (reg_c.sl));
+        write_imagef(dst, out_idx[22] + m_offset, (reg_c.sm));
+        write_imagef(dst, out_idx[23] + m_offset, (reg_c.sn));
+        write_imagef(dst, out_idx[24] + m_offset, (reg_c.so));
+        write_imagef(dst, out_idx[25] + m_offset, (reg_c.sp));
+        write_imagef(dst, out_idx[26] + m_offset, (reg_c.sq));
+        write_imagef(dst, out_idx[27] + m_offset, (reg_c.sr));
+        write_imagef(dst, out_idx[28] + m_offset, (reg_c.ss));
+        write_imagef(dst, out_idx[29] + m_offset, (reg_c.st));
+        write_imagef(dst, out_idx[30] + m_offset, (reg_c.su));
+        write_imagef(dst, out_idx[31] + m_offset, (reg_c.sv));
+    }
 
     // Store zero padding parts to the index of first output in tile, override correct result in the end
     barrier(CLK_GLOBAL_MEM_FENCE);
-    write_imagef(dst, out_idx[0] + m_offset, (reg_c.s0));
+    if (row_idx < ne01) {
+        write_imagef(dst, out_idx[0] + m_offset, (reg_c.s0));
+    }
 }
