@@ -118,8 +118,8 @@ class NemotronForDecision(Mistral3Model.Ministral3Model):
         for name, temperature in config["temperature"].items():
             self.gguf_writer.add_decision_temperature(name, temperature)
 
-    def get_vocab_base(self):
-        tokens, types, pre = super().get_vocab_base()
+    def get_vocab_base(self, trust_remote_code: bool = False):
+        tokens, types, pre = super().get_vocab_base(trust_remote_code=trust_remote_code)
         config = json.loads((self.dir_model / "tokenizer_config.json").read_text(encoding="utf-8"))
         for control in config["chat_control_tokens"]:
             types[tokens.index(control)] = gguf.TokenType.CONTROL

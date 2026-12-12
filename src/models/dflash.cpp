@@ -41,6 +41,9 @@ void llama_model_dflash::load_arch_hparams(llama_model_loader & ml) {
     const bool has_lilicorr = ml.get_key(LLM_KV_LILICORR_HIDDEN_SIZE, hparams.lilicorr_hidden_size, false);
     if (has_markov) {
         variant = VARIANT_DSPARK;
+        if (hparams.dflash_block_size == 0) {
+            throw std::runtime_error("DSpark model requires a positive 'dflash.block_size' in GGUF metadata");
+        }
         ml.get_key(LLM_KV_DFLASH_HAS_MARKOV_CONTEXT, hparams.dspark_f_rnn, false);
         if (!hparams.dspark_f_rnn && ml.get_tensor_meta("markov_ctx_norm.weight")) {
             throw std::runtime_error("DSpark model has 'markov_ctx_norm.weight' but 'has_markov_context' is not true in GGUF metadata");
@@ -70,7 +73,27 @@ void llama_model_dflash::load_arch_hparams(llama_model_loader & ml) {
 
     ml.get_key(LLM_KV_HYPER_CONNECTION_COUNT, hparams.dsv4_hc_mult, false);
     if (hparams.dsv4_hc_mult > 0) {
-        load_hparams_dsv4(ml);
+        ml.get_key(LLM_KV_DFLASH_STAGE_VARIANT, dflash_stage_variant, false);
+        const bool stage_ernie = dflash_stage_variant == "ernie5_5";
+
+        load_hparams_dsv4(ml, stage_ernie);
+
+        if (stage_ernie) {
+            // the ERNIE graph is only reachable through the single-pass DSV41 backbone, and the
+            // trunk head expects four residual streams, so reject a draft that would silently
+            // dispatch to another graph
+            if (hparams.dsv4_hc_mult != 4 || !hparams.dsv4_hc_single_pass) {
+                throw std::runtime_error("DSpark ernie5_5 draft expects hc_mult 4 and single-pass mHC");
+            }
+
+            ml.get_key(LLM_KV_EXPERT_LATENT_LENGTH,        hparams.n_expert_latent);
+            ml.get_key(LLM_KV_ACTIVATION_SITU_BETA,        hparams.situ_beta);
+            ml.get_key(LLM_KV_ACTIVATION_SITU_LINEAR_BETA, hparams.situ_linear_beta);
+            ml.get_arr(LLM_KV_LOGIT_MULTIMAX,              hparams.ernie_multimax);
+
+            LLAMA_LOG_INFO("%s: DSpark stage variant = ernie5_5\n", __func__);
+        }
+
         backbone = hparams.dsv4_hc_single_pass ? BACKBONE_DSV41 : BACKBONE_DSV4;
     } else if (ml.get_key(LLM_KV_ATTENTION_KV_LORA_RANK, hparams.n_lora_kv, false)) {
         load_hparams_mistral_large4(ml);
@@ -677,7 +700,11 @@ std::unique_ptr<llm_graph_context> llama_model_dflash::build_arch_graph(const ll
             switch (backbone) {
                 case BACKBONE_BASE:           break;
                 case BACKBONE_DSV4:           return std::make_unique<graph_dsv4>(params);
-                case BACKBONE_DSV41:          return std::make_unique<graph_dsv41>(params);
+                case BACKBONE_DSV41:
+                    if (dflash_stage_variant == "ernie5_5") {
+                        return std::make_unique<graph_dspark_ernie>(params);
+                    }
+                    return std::make_unique<graph_dsv41>(params);
                 case BACKBONE_MISTRAL_LARGE4: return std::make_unique<graph_mistral_large4>(params);
             }
             switch (variant) {
