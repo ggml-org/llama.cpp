@@ -79,6 +79,13 @@ void llama_model_dflash::load_arch_hparams(llama_model_loader & ml) {
         load_hparams_dsv4(ml, stage_ernie);
 
         if (stage_ernie) {
+            // the ERNIE graph is only reachable through the single-pass DSV41 backbone, and the
+            // trunk head expects four residual streams, so reject a draft that would silently
+            // dispatch to another graph
+            if (hparams.dsv4_hc_mult != 4 || !hparams.dsv4_hc_single_pass) {
+                throw std::runtime_error("DSpark ernie5_5 draft expects hc_mult 4 and single-pass mHC");
+            }
+
             ml.get_key(LLM_KV_EXPERT_LATENT_LENGTH,        hparams.n_expert_latent);
             ml.get_key(LLM_KV_ACTIVATION_SITU_BETA,        hparams.situ_beta);
             ml.get_key(LLM_KV_ACTIVATION_SITU_LINEAR_BETA, hparams.situ_linear_beta);
