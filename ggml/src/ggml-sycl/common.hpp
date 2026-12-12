@@ -70,6 +70,10 @@ void ggml_sycl_host_free(void* ptr);
 
 extern int g_ggml_sycl_debug;
 extern int g_ggml_sycl_enable_optimize;
+extern int g_ggml_sycl_xmx_ptl;
+extern int g_ggml_sycl_q2_0_fast;
+extern int g_ggml_sycl_mmid_shared;
+extern int g_ggml_sycl_mmid_small_batch;
 extern int g_ggml_sycl_enable_fusion;
 extern int g_ggml_sycl_fuse_conv_window;
 extern int g_ggml_sycl_enable_esimd;
@@ -284,13 +288,22 @@ static inline bool ggml_sycl_xmx_supports_type(ggml_type type) {
 }
 
 // the DPAS shapes and 2D block loads used by the XMX kernel are those of Xe2
+static inline bool ggml_sycl_xmx_is_xe3(gpu_arch arch) {
+    return arch == gpu_arch::intel_gpu_ptl_h || arch == gpu_arch::intel_gpu_ptl_u || arch == gpu_arch::intel_gpu_wcl;
+}
+
 static inline bool ggml_sycl_xmx_supports_arch(gpu_arch arch) {
+    // also Xe3 (Panther Lake, Wildcat Lake), same DPAS shapes and 2D block loads; GGML_SYCL_XMX_PTL=0 turns it off there
     return arch == gpu_arch::intel_gpu_bmg_g21 || arch == gpu_arch::intel_gpu_bmg_g31 ||
-           arch == gpu_arch::intel_gpu_lnl_m;
+           arch == gpu_arch::intel_gpu_lnl_m || (g_ggml_sycl_xmx_ptl != 0 && ggml_sycl_xmx_is_xe3(arch));
 }
 
 // fewest columns for which the XMX kernel is faster than the other kernels
-static inline int ggml_sycl_xmx_min_cols(ggml_type type) {
+static inline int ggml_sycl_xmx_min_cols(ggml_type type, gpu_arch arch) {
+    // on Xe3 one column is faster on the ESIMD mat-vec
+    if (ggml_sycl_xmx_is_xe3(arch)) {
+        return 2;
+    }
     return type == GGML_TYPE_Q2_K || type == GGML_TYPE_Q3_K || type == GGML_TYPE_Q4_K ? 1 : 2;
 }
 

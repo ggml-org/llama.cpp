@@ -163,6 +163,10 @@ int g_ggml_sycl_enable_sparse_fa = 0;
 int g_ggml_sycl_debug_sparse_fa = 0;
 int g_ggml_sycl_sparse_fa_margin = 256;
 int g_ggml_sycl_graph_eviction_timeout = 10;
+int g_ggml_sycl_xmx_ptl = 1;
+int g_ggml_sycl_q2_0_fast = 1;
+int g_ggml_sycl_mmid_shared = 1;
+int g_ggml_sycl_mmid_small_batch = -1; // -1: not set, 8 for Q2_0 experts and 0 for the other types
 
 #if GGML_SYCL_DNNL
 // ask oneDNN which matmul it picks for a small f16 problem
@@ -441,6 +445,10 @@ static void ggml_check_sycl() try {
         g_ggml_sycl_dev_debug = ggml_sycl_get_env("GGML_SYCL_DEV_DEBUG", 0);
         g_ggml_sycl_fa_tile_debug = ggml_sycl_get_env("GGML_SYCL_FA_TILE_DEBUG", 0);
         g_ggml_sycl_enable_optimize = ggml_sycl_get_env("GGML_SYCL_ENABLE_OPT", 1);
+        g_ggml_sycl_xmx_ptl = ggml_sycl_get_env("GGML_SYCL_XMX_PTL", 1);
+        g_ggml_sycl_q2_0_fast = ggml_sycl_get_env("GGML_SYCL_Q2_0_FAST", 1);
+        g_ggml_sycl_mmid_shared = ggml_sycl_get_env("GGML_SYCL_MMID_SHARED", 1);
+        g_ggml_sycl_mmid_small_batch = ggml_sycl_get_env("GGML_SYCL_MMID_SMALL_BATCH", -1);
         g_ggml_sycl_enable_graph = ggml_sycl_get_env("GGML_SYCL_ENABLE_GRAPH", 0);
         g_ggml_sycl_enable_dnn = ggml_sycl_get_env("GGML_SYCL_ENABLE_DNN", 1);
         g_ggml_sycl_fa_onednn = ggml_sycl_get_env("GGML_SYCL_FA_ONEDNN", 1);
@@ -600,6 +608,14 @@ static void ggml_check_sycl() try {
 #endif
 
         GGML_LOG_INFO("  GGML_SYCL_ENABLE_OPT: %d\n", g_ggml_sycl_enable_optimize);
+        GGML_LOG_INFO("  GGML_SYCL_XMX_PTL: %d\n", g_ggml_sycl_xmx_ptl);
+        GGML_LOG_INFO("  GGML_SYCL_Q2_0_FAST: %d\n", g_ggml_sycl_q2_0_fast);
+        GGML_LOG_INFO("  GGML_SYCL_MMID_SHARED: %d\n", g_ggml_sycl_mmid_shared);
+        if (g_ggml_sycl_mmid_small_batch < 0) {
+            GGML_LOG_INFO("  GGML_SYCL_MMID_SMALL_BATCH: not set (8 for Q2_0 experts)\n");
+        } else {
+            GGML_LOG_INFO("  GGML_SYCL_MMID_SMALL_BATCH: %d\n", g_ggml_sycl_mmid_small_batch);
+        }
         GGML_LOG_INFO("  GGML_SYCL_XMX_GATHER_TYPES: %d\n", g_ggml_sycl_xmx_gather_types);
         GGML_LOG_INFO("  GGML_SYCL_MMID_SCHED: %d\n", g_ggml_sycl_mmid_sched);
         GGML_LOG_INFO("  GGML_SYCL_MMID_ESIMD: %d\n", g_ggml_sycl_mmid_esimd);
@@ -5355,7 +5371,7 @@ static void ggml_sycl_mul_mat(ggml_backend_sycl_context & ctx, const ggml_tensor
 
     // check data types and tensor shapes for custom matrix multiplication kernels:
     bool use_dequantize_mul_mat_vec = can_use_dequantize_mul_mat_vec(src0, src1, dst);
-    if (src1->ne[1] == 1 && ggml_sycl_xmx_min_cols(src0->type) == 1 && can_use_xmx_batch(ctx.device, src0, src1)) {
+    if (src1->ne[1] == 1 && ggml_sycl_xmx_min_cols(src0->type, ggml_sycl_info().devices[ctx.device].hw_info.arch) == 1 && can_use_xmx_batch(ctx.device, src0, src1)) {
         use_dequantize_mul_mat_vec = false;
     }
 #ifdef GGML_SYCL_F16
@@ -5562,7 +5578,7 @@ static bool ggml_sycl_mul_mat_glu_fused(ggml_backend_sycl_context & ctx, ggml_cg
 
     // gate and up of one type the XMX kernel handles, it needs the reorder layout like the unfused mmvq path
     if (wg->type == wu->type && ggml_sycl_xmx_supports_type(wu->type) && gate->src[1] == act &&
-        act->ne[1] >= ggml_sycl_xmx_min_cols(wu->type) && act->ne[1] <= g_ggml_sycl_xmx_glu_max_cols) {
+        act->ne[1] >= ggml_sycl_xmx_min_cols(wu->type, ggml_sycl_info().devices[ctx.device].hw_info.arch) && act->ne[1] <= g_ggml_sycl_xmx_glu_max_cols) {
         opt_for_reorder(&ctx, wu, act, up, mul_mat_algo::MMVQ);
         opt_for_reorder(&ctx, wg, act, gate, mul_mat_algo::MMVQ);
         if (can_use_xmx_batch(ctx.device, wu, act) && can_use_xmx_batch(ctx.device, wg, act) &&
@@ -5810,6 +5826,10 @@ static bool ggml_sycl_mul_mat_id_mmvq_fused(
     const ggml_tensor_extra_gpu * src0_extra =
         static_cast<const ggml_tensor_extra_gpu *>(src0->extra);
     const bool use_reorder = src0_extra && src0_extra->optimized_feature.reorder;
+    // the Q2_0 fast kernel reads block pairs as dwords
+    const bool q2_0_fast = !use_reorder && src0->type == GGML_TYPE_Q2_0 && ggml_sycl_q2_0_fast_enabled() &&
+                           (ne10 / QK2_0) % 2 == 0 && src0->nb[1] % 4 == 0 && src0->nb[2] % 4 == 0 &&
+                           ((uintptr_t) src0->data) % 4 == 0;
 
 #ifdef GGML_SYCL_DMMV_HAS_ESIMD
     // reads the f32 activation itself, so the q8_1 quantize below is skipped
@@ -5825,7 +5845,12 @@ static bool ggml_sycl_mul_mat_id_mmvq_fused(
     ggml_sycl_pool_alloc<char> src1_q8_alloc(ctx.pool(),
         (size_t) ne11 * src1_padded_cols * sizeof(block_q8_1) / QK8_1);
     char * src1_ddq = src1_q8_alloc.get();
-    if (use_reorder) {
+    if (q2_0_fast) {
+        // weights stay in their original layout (no reorder), only the q8_1 activations are written as SoA
+        quantize_row_q8_1_sycl<quantize_q8_1_soa>(
+            (const float *) src1->data, src1_ddq, (int) ne10, (int) ne11,
+            src1_padded_cols, stream);
+    } else if (use_reorder) {
         quantize_row_q8_1_sycl<quantize_and_reorder_q8_1_soa>(
             (const float *) src1->data, src1_ddq, (int) ne10, (int) ne11,
             src1_padded_cols, stream);
@@ -5838,6 +5863,15 @@ static bool ggml_sycl_mul_mat_id_mmvq_fused(
     const size_t bytes_per_qrow = (size_t) src1_padded_cols * sizeof(block_q8_1) / QK8_1;
     const size_t src1_row_stride = (ne11 == 1) ? 0 : bytes_per_qrow;
 
+    if (q2_0_fast) {
+        ggml_sycl_mul_mat_vec_q2_0_fast_id(
+            src0->data, src1_ddq, (const int32_t *) ids->data,
+            (float *) dst->data, (int) ne10, nrows, n_experts_used,
+            /*expert_weight_stride=*/ src0->nb[2],
+            /*dst_row_stride=*/ dst->nb[1],
+            src1_row_stride, stream);
+        return true;
+    }
     if (use_reorder) {
         return ggml_sycl_mul_mat_vec_q_id_reorder(
             src0->type, src0->data, src1_ddq, (const int32_t *) ids->data,
@@ -5907,6 +5941,104 @@ static void mmid_counting_sort_rows(
     routed_row_src.resize(expert_row_offsets[n_as]);
 }
 
+// GGML_SYCL_MMID_SHARED (default 1): 2..8 tokens of Q2_0 experts in one launch. Returns false (nothing written) when the per-token path must be used.
+static bool ggml_sycl_mul_mat_id_q2_0_shared(ggml_backend_sycl_context & ctx, const ggml_tensor * src0,
+                                             const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst) {
+    const int64_t ne10 = src1->ne[0];
+    const int64_t ne11 = src1->ne[1];
+    const int64_t ne12 = src1->ne[2];
+    if (ne12 < 2 || ne12 > 8 || ids->ne[1] != ne12 || ids->ne[0] > 16 || ids->type != GGML_TYPE_I32) {
+        return false;
+    }
+    {
+        // the checks of the one-token path, on the first token's slice
+        ggml_tensor src1_t = *src1;
+        src1_t.ne[2]       = 1;
+        ggml_tensor ids_t  = *ids;
+        ids_t.ne[1]        = 1;
+        ggml_tensor dst_t  = *dst;
+        dst_t.ne[2]        = 1;
+        dst_t.src[0]       = const_cast<ggml_tensor *>(src0);
+        dst_t.src[1]       = &src1_t;
+        dst_t.src[2]       = &ids_t;
+        if (!ggml_sycl_mul_mat_id_should_use_mmvq(&dst_t)) {
+            return false;
+        }
+    }
+    // all tokens' rows must be one contiguous block, so one quantize launch covers them
+    if (src1->nb[2] != src1->nb[1] * (size_t) ne11) {
+        return false;
+    }
+    opt_for_reorder_id(&ctx, src0);
+    const ggml_tensor_extra_gpu * src0_extra = static_cast<const ggml_tensor_extra_gpu *>(src0->extra);
+    const bool use_reorder = src0_extra && src0_extra->optimized_feature.reorder;
+    const bool q2_0_fast   = !use_reorder && src0->type == GGML_TYPE_Q2_0 && ggml_sycl_q2_0_fast_enabled() &&
+                             (ne10 / QK2_0) % 2 == 0 && src0->nb[1] % 4 == 0 && src0->nb[2] % 4 == 0 &&
+                             ((uintptr_t) src0->data) % 4 == 0;
+    if (!q2_0_fast) {
+        return false;
+    }
+
+    const queue_ptr stream           = ctx.stream();
+    const int       src1_padded_cols = GGML_PAD((int) ne10, MATRIX_ROW_PADDING);
+    const size_t    bytes_per_qrow   = (size_t) src1_padded_cols * sizeof(block_q8_1) / QK8_1;
+
+    ggml_sycl_pool_alloc<char> src1_q8_alloc(ctx.pool(), (size_t) (ne11 * ne12) * bytes_per_qrow);
+    char * src1_ddq = src1_q8_alloc.get();
+    quantize_row_q8_1_sycl<quantize_q8_1_soa>((const float *) src1->data, src1_ddq, (int) ne10, (int) (ne11 * ne12),
+                                              src1_padded_cols, stream);
+
+    ggml_sycl_mul_mat_vec_q2_0_shared_id(src0->data, src1_ddq, (const int32_t *) ids->data, (float *) dst->data,
+                                         (int) ne10, (int) src0->ne[1], (int) ne12, (int) ids->ne[0],
+                                         /*ids_stride_e=*/ ids->nb[0], /*ids_stride_t=*/ ids->nb[1],
+                                         /*expert_weight_stride=*/ src0->nb[2],
+                                         /*dst_stride_e=*/ dst->nb[1], /*dst_stride_t=*/ dst->nb[2],
+                                         /*vy_stride_e=*/ (ne11 == 1) ? 0 : bytes_per_qrow,
+                                         /*vy_stride_t=*/ (size_t) ne11 * bytes_per_qrow, stream);
+    return true;
+}
+
+// GGML_SYCL_MMID_SMALL_BATCH=N: MUL_MAT_ID with 2..N tokens (speculative verify) stays on the fused MMVQ kernels.
+// Not set: 8 for Q2_0 experts with the Q2_0 kernel on, 0 for the other types.
+static int64_t ggml_sycl_mmid_small_batch(ggml_type type) {
+    if (g_ggml_sycl_mmid_small_batch >= 0) {
+        return g_ggml_sycl_mmid_small_batch;
+    }
+    return type == GGML_TYPE_Q2_0 && ggml_sycl_q2_0_fast_enabled() ? 8 : 0;
+}
+
+// runs the one-token fused path once per token; false (nothing written) when the slices are not eligible
+static bool ggml_sycl_mul_mat_id_mmvq_small_batch(ggml_backend_sycl_context & ctx, const ggml_tensor * src0,
+                                                  const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst) {
+    const int64_t ne12 = src1->ne[2];
+    if (ne12 < 2 || ne12 > ggml_sycl_mmid_small_batch(src0->type) || ids->ne[1] != ne12) {
+        return false;
+    }
+    if (ggml_sycl_mmid_shared_enabled() && ggml_sycl_mul_mat_id_q2_0_shared(ctx, src0, src1, ids, dst)) {
+        return true;
+    }
+    for (int64_t t = 0; t < ne12; ++t) {
+        ggml_tensor src1_t = *src1;
+        src1_t.data  = (char *) src1->data + t * src1->nb[2];
+        src1_t.ne[2] = 1;
+        ggml_tensor ids_t = *ids;
+        ids_t.data  = (char *) ids->data + t * ids->nb[1];
+        ids_t.ne[1] = 1;
+        ggml_tensor dst_t = *dst;
+        dst_t.data   = (char *) dst->data + t * dst->nb[2];
+        dst_t.ne[2]  = 1;
+        dst_t.src[0] = const_cast<ggml_tensor *>(src0);
+        dst_t.src[1] = &src1_t;
+        dst_t.src[2] = &ids_t;
+        if (!ggml_sycl_mul_mat_id_mmvq_fused(ctx, src0, &src1_t, &ids_t, &dst_t)) {
+            // all slices share type and shape, so only the first can refuse
+            GGML_ASSERT(t == 0);
+            return false;
+        }
+    }
+    return true;
+}
+
 // true when the device MoE schedule may handle this MUL_MAT_ID: enabled, prefill, and an
 // f32/i32 layout it accepts; ggml_sycl_grouped_dequant_gemm_device decides type and width
 static bool ggml_sycl_mul_mat_id_device_sched_eligible(const ggml_tensor * dst) {
@@ -5940,6 +6072,10 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
         }
     }
     GGML_ASSERT(!ggml_sycl_mul_mat_id_should_use_mmvq(dst));
+
+    if (ggml_sycl_mul_mat_id_mmvq_small_batch(ctx, src0, src1, ids, dst)) {
+        return;
+    }
 
     // The per-expert loop below reads the experts in whatever layout they have: reorder MXFP4 here as well, so prompt processing does not depend on a single-token decode having run first.
     if (src0->type == GGML_TYPE_MXFP4) {
