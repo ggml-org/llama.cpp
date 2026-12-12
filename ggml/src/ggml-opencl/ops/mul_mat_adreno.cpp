@@ -5716,6 +5716,29 @@ void ggml_cl_mul_mat_q5_0_f32_adreno(ggml_backend_t backend, const ggml_tensor *
         return;
     }
 
+    // 2..8 columns (MTP / speculative verify): the single-column GEMV once per column. At this
+    // width the prefill GEMM below costs ~10x the GEMV per call on small weights (the q5_0 shared
+    // experts of Qwen4-35B-A3B Q4_0). GGML_OPENCL_Q5_SMALLN_GEMV=0 opts out; =N sets the widest batch.
+    static const int q5_smalln = [] {
+        const char * e = getenv("GGML_OPENCL_Q5_SMALLN_GEMV");
+        return e ? atoi(e) : 8;
+    }();
+    if (ne1 >= 2 && ne1 <= q5_smalln &&
+        src1->ne[2] == 1 && src1->ne[3] == 1 && dst->ne[2] == 1 && dst->ne[3] == 1 &&
+        src1->nb[1] == (size_t) K * sizeof(float) && dst->nb[1] == (size_t) M * sizeof(float) &&
+        ((size_t) K * sizeof(float)) % backend_ctx->alignment == 0 && offset1 % backend_ctx->alignment == 0) {
+        for (int c = 0; c < ne1; ++c) {
+            ggml_tensor src1_c = *src1;
+            ggml_tensor dst_c  = *dst;
+            src1_c.ne[1] = 1;
+            dst_c.ne[1]  = 1;
+            src1_c.view_offs += (size_t) c * src1->nb[1];
+            dst_c.view_offs  += (size_t) c * dst->nb[1];
+            ggml_cl_mul_mat_q5_0_f32_adreno(backend, src0, &src1_c, &dst_c);
+        }
+        return;
+    }
+
     if (ne1 == 1) {
         cl_mem qs_img = nullptr;
         cl_mem b_sub_buf = nullptr;
