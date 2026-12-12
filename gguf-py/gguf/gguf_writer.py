@@ -1547,6 +1547,9 @@ class GGUFWriter:
     def add_decision_max_head_tokens(self, value: int) -> None:
         self.add_uint32(Keys.Decision.MAX_HEAD_TOKENS.format(arch=self.arch), value)
 
+    def add_decision_state_end_token_id(self, value: int) -> None:
+        self.add_uint32(Keys.Decision.STATE_END_TOKEN_ID.format(arch=self.arch), value)
+
     def add_decision_labels(self, labels: Sequence[str]) -> None:
         self.add_array(Keys.Decision.LABELS.format(arch=self.arch), labels)
 
@@ -1606,6 +1609,9 @@ class GGUFWriter:
 
     def add_vision_max_pixels(self, value: int) -> None:
         self.add_uint32(Keys.ClipVision.IMAGE_MAX_PIXELS, value)
+
+    def add_vision_image_input_max_pixels(self, value: int) -> None:
+        self.add_uint32(Keys.ClipVision.IMAGE_INPUT_MAX_PIXELS, value)
 
     def add_vision_min_pixels(self, value: int) -> None:
         self.add_uint32(Keys.ClipVision.IMAGE_MIN_PIXELS, value)
@@ -1939,8 +1945,8 @@ class GGUFWriter:
             if not isinstance(val, Sequence):
                 raise ValueError("Invalid GGUF metadata array, expecting sequence")
 
-            if len(val) == 0:
-                raise ValueError("Invalid GGUF metadata array. Empty array")
+            if len(val) == 0 and sub_type is None:
+                raise ValueError("Invalid GGUF metadata array. Empty array with no sub_type")
 
             if sub_type is not None:
                 ltype = sub_type

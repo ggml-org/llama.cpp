@@ -139,6 +139,7 @@ static best_fattn_kernel ggml_sycl_get_best_fattn_kernel(const int device, const
     const ggml_tensor * V     = dst->src[2];
     const ggml_tensor * mask  = dst->src[3];
     const ggml_tensor * sinks = dst->src[4];
+    const bool bias_indexed = ggml_flash_attn_ext_bias_is_indexed(dst);
 
     const int gqa_ratio = Q->ne[2] / K->ne[2];
     GGML_ASSERT(Q->ne[2] % K->ne[2] == 0);
@@ -183,7 +184,7 @@ static best_fattn_kernel ggml_sycl_get_best_fattn_kernel(const int device, const
         V->ne[0] == 512 && gqa_ratio == 20 &&
         K->type == GGML_TYPE_F16 && V->type == GGML_TYPE_F16;
 
-    if (g_ggml_sycl_enable_mkl_fa == 1 && mask && !sinks && gqa_ratio >= 2 &&
+    if (g_ggml_sycl_enable_mkl_fa == 1 && !bias_indexed && mask && !sinks && gqa_ratio >= 2 &&
         (standard_shape || glm_mla_shape) &&
         Q->ne[1] >= 32 && K->ne[1] >= 1024 &&
         max_bias == 0.0f && logit_softcap == 0.0f &&
@@ -236,12 +237,23 @@ static best_fattn_kernel ggml_sycl_get_best_fattn_kernel(const int device, const
             if (V->ne[0] != 512) {
                 return BEST_FATTN_KERNEL_NONE;
             }
-            if (!gqa_opt_applies) {
+            // TILE only supports DKQ=576, DV=512 when gqa_ratio is a multiple of 4
+            if (!gqa_opt_applies || gqa_ratio % 4 != 0) {
                 return BEST_FATTN_KERNEL_NONE;
             }
             break;
         default:
             return BEST_FATTN_KERNEL_NONE;
+    }
+
+    // TILE and VEC implement softcap only for head sizes 128 and 256; for other sizes the kernel returns early.
+    if (logit_softcap != 0.0f && V->ne[0] != 128 && V->ne[0] != 256) {
+        return BEST_FATTN_KERNEL_NONE;
+    }
+
+    // The indexed bias is supported for head size 128, and 64 without softcap, as in CUDA's kernel selection.
+    if (bias_indexed && (K->ne[0] != V->ne[0] || !(K->ne[0] == 128 || (K->ne[0] == 64 && logit_softcap == 0.0f)))) {
+        return BEST_FATTN_KERNEL_NONE;
     }
 
 #ifndef GGML_SYCL_FA_ALL_QUANTS
@@ -257,6 +269,11 @@ static best_fattn_kernel ggml_sycl_get_best_fattn_kernel(const int device, const
     // q4_0 / q8_0 K/V decode and small batches on Xe2: read the cache directly, no F16 copy of K and V
     if (ggml_sycl_flash_attn_ext_dpas_supported(device, dst)) {
         return BEST_FATTN_KERNEL_DPAS;
+    }
+
+    // only the tile kernel implements the indexed bias
+    if (bias_indexed) {
+        return BEST_FATTN_KERNEL_TILE;
     }
 
     // For small batch sizes the vector kernel may be preferable over the kernels optimized for large batch sizes.

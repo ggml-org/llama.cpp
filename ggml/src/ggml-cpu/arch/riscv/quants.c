@@ -6594,3 +6594,33 @@ void ggml_vec_dot_mxfp4_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const vo
     ggml_vec_dot_mxfp4_q8_0_generic(n, s, bs, vx, bx, vy, by, nrc);
 #endif
 }
+
+void ggml_vec_dot_f8_e4m3_f32(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+#if defined(__riscv_v)
+    assert(nrc == 1);
+    UNUSED(nrc);
+    UNUSED(bx);
+    UNUSED(by);
+    UNUSED(bs);
+
+    const ggml_fp8_e4m3_t * GGML_RESTRICT x = vx;
+    const float * GGML_RESTRICT y = vy;
+
+    const size_t vlmax = __riscv_vsetvlmax_e32m4();
+    vfloat32m4_t vsum = __riscv_vfmv_v_f_f32m4(0.0f, vlmax);
+    for (int pos = 0; pos < n; ) {
+        const size_t vl = __riscv_vsetvl_e32m4(n - pos);
+        const vuint8m1_t   vbits = __riscv_vle8_v_u8m1((const uint8_t *) (x + pos), vl);
+        const vuint32m4_t  vidx  = __riscv_vsll_vx_u32m4(__riscv_vzext_vf4_u32m4(vbits, vl), 2, vl);
+        const vfloat32m4_t vax   = __riscv_vluxei32_v_f32m4(ggml_table_f32_f8_e4m3, vidx, vl);
+        const vfloat32m4_t vay   = __riscv_vle32_v_f32m4(y + pos, vl);
+        vsum = __riscv_vfmacc_vv_f32m4_tu(vsum, vax, vay, vl);
+        pos += (int) vl;
+    }
+    const size_t vl_red = __riscv_vsetvl_e32m4(n > 0 ? n : 1);
+    const vfloat32m1_t vzero = __riscv_vfmv_v_f_f32m1(0.0f, 1);
+    *s = __riscv_vfmv_f_s_f32m1_f32(__riscv_vfredusum_vs_f32m4_f32m1(vsum, vzero, vl_red));
+#else
+    ggml_vec_dot_f8_e4m3_f32_generic(n, s, bs, vx, bx, vy, by, nrc);
+#endif
+}

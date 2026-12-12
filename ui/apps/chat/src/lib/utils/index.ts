@@ -2,13 +2,13 @@
  * Unified exports for all utility functions
  * Import utilities from '#lib/utils/index.ts' for cleaner imports
  *
- * For browser-only utilities (pdf-processing, audio-recording, svg-to-png,
- * webp-to-png, process-uploaded-files, convert-files-to-extra), use:
+ * For browser-only utilities (pdf-processing, audio-recording, image-to-png,
+ * process-uploaded-files, convert-files-to-extra), use:
  * import { ... } from '#lib/utils/browser-only.ts'
  */
 
 // API utilities
-export { getAuthHeaders, getJsonHeaders, sanitizeHeaders } from './api-headers';
+export { getAuthHeaders, getJsonHeaders } from './api-headers';
 export { ApiError, apiDelete, apiFetch, apiFetchWithParams, apiPost } from './api-fetch';
 export { withBase } from './base-path';
 export { getServerBase, loadServerConfig, serverUrl, setServerBase } from './server-config';
@@ -69,20 +69,24 @@ export {
 export { revealSetting, searchSettingsSections, SETTING_ROW_ATTRIBUTE } from './settings-search';
 
 // CORS Proxy
-export { buildProxiedIconUrl, buildProxiedUrl, buildProxiedHeaders } from './cors-proxy';
+export { buildProxiedUrl } from './cors-proxy';
 
 // URL utilities
 export { extractRootDomain, sanitizeExternalUrl, canonicalizeServerUrl } from './url';
 
 // Model list helpers
 export {
+	badgedDraftSidecars,
 	filterModelOptions,
-	groupFavoriteOptions,
 	groupModelOptions,
+	modelItemGroups,
+	optionsByRepo,
 	pickQuickModels,
+	quantOf,
 	windowLocalGroups,
 	type GroupedModelOptions,
 	type ModelItem,
+	type ModelItemGroup,
 	type OrgGroup
 } from './model-list';
 
@@ -92,7 +96,6 @@ export { modelLoadFraction, modelLoadProgressText } from './progress';
 // Conversation utilities
 export {
 	createMessageCountMap,
-	getMessageCount,
 	getConversationModel,
 	buildConversationTree,
 	collectForkFamily,
@@ -117,6 +120,7 @@ export {
 	getFileTypeCategory,
 	getFileTypeCategoryByExtension,
 	getFileTypeByExtension,
+	getAttachableMimeTypeByExtension,
 	isFileTypeSupported
 } from './file-type';
 
@@ -131,7 +135,8 @@ export {
 	formatElapsedTime,
 	formatPerformanceTime,
 	formatRelativeTime,
-	formatAttachmentText
+	formatAttachmentText,
+	formatTokensPerSecond
 } from './formatters';
 
 // IME utilities
@@ -143,14 +148,16 @@ export { shouldTypeToFocus } from './type-to-focus';
 export { maskInlineLaTeX, preprocessLaTeX } from './latex-protection';
 
 // Modality file validation utilities
-export {
-	isFileTypeSupportedByModel,
-	filterFilesByModalities,
-	generateModalityErrorMessage
-} from './modality-file-validation';
+export { filterFilesByModalities, isFileTypeSupportedByModel } from './modality-file-validation';
 
 // Model name utilities
-export { isValidModelName, normalizeModelName, orgOf, repoOf } from './model-names';
+export {
+	isDefaultOrgModel,
+	isValidModelName,
+	normalizeModelName,
+	orgOf,
+	repoOf
+} from './model-names';
 
 // Sidecar token utilities
 export {
@@ -162,21 +169,18 @@ export {
 	sidecarFromTag
 } from './sidecars';
 
-// Portal utilities
-export { portalToBody } from './portal-to-body';
-
 // Haptic utilities
 export { hapticTap } from './haptics';
 
 // Precision utilities
-export { normalizeFloatingPoint, normalizeNumber } from './precision';
+export { normalizeFloatingPoint } from './precision';
 
 // Syntax highlighting utilities
 export { loadHighlightTheme } from './highlight-theme';
 export { getLanguageFromFilename } from './syntax-highlight-language';
 
 // Text file utilities
-export { isTextFileByName, readFileAsText, isLikelyTextFile } from './text-files';
+export { readFileAsText, isLikelyTextFile } from './text-files';
 
 // Debounce utilities
 export { debounce } from './debounce';
@@ -194,26 +198,8 @@ export { extractSseDataPayload, parseSseJsonStream, splitSseRecords } from './ss
 // Stream session identity (conversation-id based)
 export { streamIdentity } from './stream-identity';
 
-// MCP utilities
-export {
-	detectMcpTransportFromUrl,
-	parseMcpServerSettings,
-	getMcpLogLevelIcon,
-	getMcpLogLevelClass,
-	isImageMimeType,
-	parseResourcePath,
-	getDisplayName,
-	getResourceDisplayName,
-	isCodeResource,
-	isImageResource,
-	getResourceIcon,
-	getResourceTextContent,
-	getResourceBlobContent,
-	downloadResourceContent,
-	getMcpIconUrl,
-	getMcpServerFaviconFallback,
-	getMcpServerLabel
-} from './mcp';
+// MCP server settings
+export { parseMcpServerSettings } from './mcp';
 
 // URI Template utilities
 export {
@@ -268,6 +254,7 @@ export { runFolderSearch, runGlobSearch, runGlobSearchWithChildren } from './glo
 // Mention-token detection (for the `@`-triggered file/folder mention picker)
 export {
 	findMentionToken,
+	isMentionDismissed,
 	takeMentionDismissSnapshot,
 	type MentionDismissSnapshot
 } from './mention-token';
@@ -275,6 +262,7 @@ export {
 // Slash-command token detection (for the `/`-triggered command picker)
 export {
 	type CommandToken,
+	cwdArgumentAtCaret,
 	findCommandToken,
 	insertCwdCommand,
 	isCommandDismissed,
@@ -305,10 +293,7 @@ export {
 } from './mention-badge';
 
 // Chat template utilities
-export {
-	detectThinkingSupport,
-	detectThinkingSupportWithReason
-} from './chat-template-thinking-detector';
+export { detectThinkingSupport } from './chat-template-thinking-detector';
 
 // Agentic content utilities (structured section derivation)
 export {
@@ -327,7 +312,6 @@ export {
 export { computeLineDiff, prefixFor, renderUnifiedDiff, type DiffLine } from './compute-line-diff';
 
 // Partial-incremental JSON parser for streaming tool arguments
-export { memoizeBounded } from './memoize-bounded';
 
 // `exec_shell_command` result parsing
 export { parseExecShellCommandError } from './parse-exec-shell-error';
@@ -348,21 +332,7 @@ export {
 } from './search-results';
 
 // Cache utilities
-export { TTLCache, ReactiveTTLMap } from './cache-ttl';
-
-// Redaction utilities
-export { redactValue } from './redact';
-
-// Request inspection utilities
-export {
-	getRequestUrl,
-	getRequestMethod,
-	getRequestBody,
-	summarizeRequestBody,
-	formatDiagnosticErrorMessage,
-	extractJsonRpcMethods,
-	type RequestBodySummary
-} from './request-helpers';
+export { TTLCache } from './cache-ttl';
 
 // Abort signal utilities
 export {
@@ -393,14 +363,22 @@ export { getChatCommands } from './chat-commands';
 export {
 	canCompactMessages,
 	compactionCut,
+	compactionThreshold,
 	compactionTokensBefore,
+	contextTokensOf,
+	estimateTokens,
+	keptSteps,
 	lastContextBearingMessage,
-	sliceAtLastCompaction
+	overflowKeptSteps,
+	percentOfContext,
+	shouldAutoCompact,
+	sliceAtLastCompaction,
+	timingsTokens,
+	toolActivityOf
 } from './compaction';
 
 // Sandbox tool definition
-// SANDBOX_TOOL_DEFINITION is deprecated; kept for backward compatibility.
-export { buildSandboxToolDefinition, SANDBOX_TOOL_DEFINITION } from './sandbox-tool';
+export { buildSandboxToolDefinition } from './sandbox-tool';
 
 // Browser `get_datetime` executor (the browser clock, not the server's)
 export { executeGetDatetimeTool } from './get-datetime';
@@ -424,9 +402,22 @@ export { uuid } from './uuid';
 // CSS utilities
 export { remToPx } from './css';
 
+// Menus opened from the chat form, or from the row under it
+export {
+	chatFormCardAnchor,
+	type ChatFormMenuAnchor,
+	sideOffsetToChatFormBottom
+} from './chat-form-menu';
+
 // Audio format helper (used by agentic store and chat service)
 export { getAudioInputFormat } from './audio-format';
-export { groupModelFamilies, modelFamilyKey, type ModelFamilyGroup } from './model-families';
+export {
+	groupModelFamilies,
+	modelFamilyKey,
+	modelsUnderSharedFamilies,
+	type ModelFamilyGroup,
+	NO_SHARED_FAMILY_MODELS
+} from './model-families';
 
 // Svelte actions
 export { nearViewport } from './near-viewport';

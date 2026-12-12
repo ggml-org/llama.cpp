@@ -163,8 +163,10 @@ struct mtmd_image_preprocessor_qwen3vl : mtmd_image_preprocessor_dyn_size {
 };
 
 // LFM3-VL, same as qwen3vl but images are sized exactly as the transformers Qwen2-VL smart_resize
+// an image above image_input_max_pixels is first downscaled to it, as Pillow does (d1 media.py cap_pixels)
 struct mtmd_image_preprocessor_lfm3vl : mtmd_image_preprocessor_qwen3vl {
     using mtmd_image_preprocessor_qwen3vl::mtmd_image_preprocessor_qwen3vl;
+    mtmd_image_preproc_out preprocess(const mtmd_image_u8 & img) const override;
     mtmd_image_size target_size(const mtmd_image_size & original_size) const override;
 };
 

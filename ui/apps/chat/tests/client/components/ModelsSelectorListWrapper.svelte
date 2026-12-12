@@ -8,19 +8,13 @@
 		favorites?: ModelItem[];
 		groups: GroupedModelOptions;
 		loaded?: ModelItem[];
+		onSelect?: (modelId: string) => void;
 	}
 
-	let { currentModel, favorites = [], groups, loaded = [] }: Props = $props();
+	let { currentModel, favorites = [], groups, loaded = [], onSelect = () => {} }: Props = $props();
 </script>
 
 <!-- The rows mount tooltips, which need the provider +layout.svelte supplies. -->
 <Tooltip.Provider>
-	<ModelsSelectorList
-		activeId={null}
-		{currentModel}
-		{favorites}
-		{groups}
-		{loaded}
-		onSelect={() => {}}
-	/>
+	<ModelsSelectorList activeId={null} {currentModel} {favorites} {groups} {loaded} {onSelect} />
 </Tooltip.Provider>
