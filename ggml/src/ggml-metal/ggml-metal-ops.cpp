@@ -2402,7 +2402,21 @@ int ggml_metal_op_cpy(ggml_metal_op_t ctx, int idx) {
     GGML_TENSOR_LOCALS( int32_t, ne,  op,         ne);
     GGML_TENSOR_LOCALS(uint64_t, nb,  op,         nb);
 
-    auto pipeline = ggml_metal_library_get_pipeline_cpy(lib, op->src[0]->type, op->type);
+    const ggml_type tsrc = op->src[0]->type;
+    const ggml_type tdst = op->type;
+
+    // source contiguous along dim 1 (e.g. ggml_cont(ggml_transpose(x))): copy in 32x32 tiles, so reads and writes are both coalesced
+    // only when the tiles are at least a quarter full, smaller matrices are faster with the regular kernel
+    const bool use_transpose =
+        (tsrc == GGML_TYPE_F32 || tsrc == GGML_TYPE_F16) &&
+        (tdst == GGML_TYPE_F32 || tdst == GGML_TYPE_F16) &&
+        ggml_are_same_shape(op->src[0], op) &&
+        std::min<int64_t>(ne00, 32)*std::min<int64_t>(ne01, 32) >= 256 &&
+        nb01 == ggml_type_size(tsrc) && nb00 >= ne01*nb01 && nb0 == ggml_type_size(tdst);
+
+    auto pipeline = use_transpose ?
+        ggml_metal_library_get_pipeline_cpy_transpose(lib, tsrc, tdst) :
+        ggml_metal_library_get_pipeline_cpy(lib, tsrc, tdst);
 
     GGML_ASSERT(ne00 % ggml_blck_size(op->src[0]->type) == 0);
 
@@ -2459,7 +2473,12 @@ int ggml_metal_op_cpy(ggml_metal_op_t ctx, int idx) {
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[0]), 1);
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op),         2);
 
-    ggml_metal_encoder_dispatch_threadgroups(enc, nw0*(ne01 + nrptg - 1)/nrptg, ne02, ne03, nth, nrptg, 1);
+    if (use_transpose) {
+        ggml_metal_encoder_set_threadgroup_memory_size(enc, 32*33*sizeof(float), 0);
+        ggml_metal_encoder_dispatch_threadgroups(enc, (ne00 + 31)/32, (ne01 + 31)/32, ne02*ne03, 32, 8, 1);
+    } else {
+        ggml_metal_encoder_dispatch_threadgroups(enc, nw0*(ne01 + nrptg - 1)/nrptg, ne02, ne03, nth, nrptg, 1);
+    }
 
     return 1;
 }
