@@ -648,3 +648,51 @@ def test_verbose_debug():
             assert "Book" in res.body["__verbose"]["prompt"]
         else:
             assert "__verbose" not in res.body
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("enable_thinking", [False, True])
+@pytest.mark.parametrize("spec_type", [None, "draft-mtp"])
+def test_reasoning_phase_timings(stream, enable_thinking, spec_type):
+    global server
+    server = ServerPreset.small_test()
+    server.jinja = True
+    server.reasoning_format = "deepseek"
+    server.spec_type = spec_type
+    server.spec_draft_n_min = 1
+    server.spec_draft_n_max = 4
+    with open("../../../models/templates/Qwen-Qwen3-0.6B.jinja", encoding="utf-8") as template:
+        server.chat_template = template.read() + "{% if add_generation_prompt and enable_thinking|default(true) %}<think>\n{% endif %}"
+    # Prefill the marker so the tiny test model need not generate it itself.
+    server.start()
+    body = {
+        "messages": [{"role": "user", "content": "What is 1+1?"}],
+        "stream": stream,
+        "stream_options": {"include_usage": True},
+        "max_tokens": 64,
+        "reasoning_budget_tokens": 4,
+        "ignore_eos": True,
+        "chat_template_kwargs": {"enable_thinking": enable_thinking},
+    }
+    if stream:
+        events = list(server.make_stream_request("POST", "/chat/completions", data=body))
+        timings = next(event["timings"] for event in reversed(events) if "timings" in event)
+    else:
+        response = server.make_request("POST", "/chat/completions", data=body)
+        assert response.status_code == 200
+        timings = response.body["timings"]
+    if enable_thinking:
+        reasoning, answer = timings["reasoning"], timings["answer"]
+        assert reasoning["predicted_n"] > 0
+        assert answer["predicted_n"] > 0
+        assert reasoning["predicted_n"] + answer["predicted_n"] == timings["predicted_n"]
+        assert reasoning["predicted_ms"] + answer["predicted_ms"] == pytest.approx(timings["predicted_ms"])
+        if spec_type is not None:
+            assert timings["draft_n"] > 0
+            assert reasoning["draft_n"] + answer["draft_n"] == timings["draft_n"]
+            assert reasoning["draft_n_accepted"] + answer["draft_n_accepted"] == timings["draft_n_accepted"]
+            for phase in (reasoning, answer):
+                assert 0 <= phase["draft_n_accepted"] <= phase["draft_n"]
+    else:
+        assert "reasoning" not in timings
+        assert "answer" not in timings
