@@ -870,6 +870,22 @@ static void test_type_flags(testing & t, const fixture & f) {
     t.assert_equal("--output-tensor-type alone pins one tensor", (size_t) 1, count_matches(output_only.log, "(pinned)"));
 }
 
+static void test_override_layer_counters(testing & t, const fixture & f) {
+    llama_model_quantize_params params = llama_model_quantize_default_params();
+    params.nthread = 4;
+    params.ftype   = LLAMA_FTYPE_MOSTLY_Q4_K_M;
+    const quant_run base = quantize(f.fname_model, f.fname_out, f.im, params);
+
+    const llama_model_tensor_override one[] = { { "^blk\\.1\\.ffn_down\\.weight$", GGML_TYPE_Q5_K }, { nullptr, GGML_TYPE_COUNT } };
+    params.tt_overrides = one;
+    const quant_run named = quantize(f.fname_model, f.fname_out, f.im, params);
+
+    t.assert_equal("quantize succeeds", 0u, base.rc);
+    t.assert_equal("quantize succeeds", 0u, named.rc);
+    t.assert_equal("--tensor-type sets the tensor", std::string("q5_K"), type_name_of(named, "blk.1.ffn_down.weight"));
+    t.assert_equal("--tensor-type on one tensor changes no other tensor", (size_t) 1, count_type_changes(base, named));
+}
+
 static int run_tests(testing & t, const std::filesystem::path & dir) {
     fixture f;
     f.fname_model = (dir / "model-f32.gguf").string();
@@ -913,6 +929,7 @@ static int run_tests(testing & t, const std::filesystem::path & dir) {
     t.test("interrupt_first_call", [&](testing & t) { test_interrupt_first_call(t, f); });
     t.test("signal_handlers",      [&](testing & t) { test_signal_handlers(t, f); });
     t.test("type_flags",           [&](testing & t) { test_type_flags(t, f); });
+    t.test("override_counters",    [&](testing & t) { test_override_layer_counters(t, f); });
 
     return t.summary();
 }
