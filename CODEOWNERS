@@ -59,6 +59,7 @@
 /ggml/src/ggml-hip/                     @ggml-org/ggml-hip
 /ggml/src/ggml-hrx/                     @ggml-org/ggml-hrx @AaronStGeorge @Geramy @IMbackK @pwilkin
 /ggml/src/ggml-et/                      @marty1885
+/ggml/src/ggml-freetpu/                 @saariuslystoned @saarius
 /ggml/src/ggml-impl.h                   @ggerganov
 /ggml/src/ggml-metal/                   @ggml-org/ggml-metal
 /ggml/src/ggml-opencl/                  @ggml-org/ggml-opencl
