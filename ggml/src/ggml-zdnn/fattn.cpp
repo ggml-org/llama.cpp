@@ -111,9 +111,9 @@ static void ggml_zdnn_fattn_tile(ggml_backend_zdnn_context * ctx, const ggml_ten
     ZDNN_CHECK(zdnn_generate_transformed_desc(&v_pre_tfm_desc, &v_tfm_desc));
     ZDNN_CHECK(zdnn_generate_transformed_desc(&o_pre_tfm_desc, &o_tfm_desc));
 
-    ggml_zdnn_init_scratch_ztensor_dlf16(ctx, &k_pre_tfm_desc, &k_tfm_desc, &k_ztensor, k_ztensor_alloc);
-    ggml_zdnn_init_scratch_ztensor_dlf16(ctx, &v_pre_tfm_desc, &v_tfm_desc, &v_ztensor, v_ztensor_alloc);
-    ggml_zdnn_init_scratch_ztensor_dlf16(ctx, &o_pre_tfm_desc, &o_tfm_desc, &o_ztensor, o_ztensor_alloc);
+    ggml_zdnn_init_scratch_ztensor_dlf16(&k_pre_tfm_desc, &k_tfm_desc, &k_ztensor, k_ztensor_alloc.alloc(ctx->pool, zdnn_getsize_ztensor(&k_tfm_desc)));
+    ggml_zdnn_init_scratch_ztensor_dlf16(&v_pre_tfm_desc, &v_tfm_desc, &v_ztensor, v_ztensor_alloc.alloc(ctx->pool, zdnn_getsize_ztensor(&v_tfm_desc)));
+    ggml_zdnn_init_scratch_ztensor_dlf16(&o_pre_tfm_desc, &o_tfm_desc, &o_ztensor, o_ztensor_alloc.alloc(ctx->pool, zdnn_getsize_ztensor(&o_tfm_desc)));
 
     ZDNN_CHECK(zdnn_transform_ztensor(&k_ztensor, k_host));
     ZDNN_CHECK(zdnn_transform_ztensor(&v_ztensor, v_host));
@@ -133,8 +133,8 @@ static void ggml_zdnn_fattn_tile(ggml_backend_zdnn_context * ctx, const ggml_ten
             zdnn_init_pre_transformed_desc(ZDNN_3DS, FP32, &r_pre_tfm_desc, n_head, n_q, 1);
         }
         ZDNN_CHECK(zdnn_generate_transformed_desc(&r_pre_tfm_desc, &r_tfm_desc));
-        ggml_zdnn_init_scratch_ztensor_dlf16(ctx, &r_pre_tfm_desc, &r_tfm_desc, &m_ztensor, m_ztensor_alloc);
-        ggml_zdnn_init_scratch_ztensor_dlf16(ctx, &r_pre_tfm_desc, &r_tfm_desc, &p_ztensor, p_ztensor_alloc);
+        ggml_zdnn_init_scratch_ztensor_dlf16(&r_pre_tfm_desc, &r_tfm_desc, &m_ztensor, m_ztensor_alloc.alloc(ctx->pool, zdnn_getsize_ztensor(&r_tfm_desc)));
+        ggml_zdnn_init_scratch_ztensor_dlf16(&r_pre_tfm_desc, &r_tfm_desc, &p_ztensor, p_ztensor_alloc.alloc(ctx->pool, zdnn_getsize_ztensor(&r_tfm_desc)));
     }
 
     zdnn_tensor_desc s_pre_tfm_desc, s_tfm_desc;
@@ -160,15 +160,15 @@ static void ggml_zdnn_fattn_tile(ggml_backend_zdnn_context * ctx, const ggml_ten
 
             zdnn_init_pre_transformed_desc(ZDNN_2DS, FP32, &bias_pre_tfm_desc, n_head_kv, n_kv);
             ZDNN_CHECK(zdnn_generate_transformed_desc(&bias_pre_tfm_desc, &bias_tfm_desc));
-            ggml_zdnn_init_scratch_ztensor_dlf16(ctx, &bias_pre_tfm_desc, &bias_tfm_desc, &bias_ztensor, bias_ztensor_alloc);
+            ggml_zdnn_init_scratch_ztensor_dlf16(&bias_pre_tfm_desc, &bias_tfm_desc, &bias_ztensor, bias_ztensor_alloc.alloc(ctx->pool, zdnn_getsize_ztensor(&bias_tfm_desc)));
             ZDNN_CHECK(zdnn_transform_ztensor(&bias_ztensor, mask_host));
             bias = &bias_ztensor;
         }
 
         zdnn_init_pre_transformed_desc(ZDNN_3DS, FP32, &s_pre_tfm_desc, n_head_kv, group, n_kv);
         ZDNN_CHECK(zdnn_generate_transformed_desc(&s_pre_tfm_desc, &s_tfm_desc));
-        ggml_zdnn_init_scratch_ztensor_dlf16(ctx, &s_pre_tfm_desc, &s_tfm_desc, &s_ztensor,  s_ztensor_alloc);
-        ggml_zdnn_init_scratch_ztensor_dlf16(ctx, &s_pre_tfm_desc, &s_tfm_desc, &s2_ztensor, s2_ztensor_alloc);
+        ggml_zdnn_init_scratch_ztensor_dlf16(&s_pre_tfm_desc, &s_tfm_desc, &s_ztensor, s_ztensor_alloc.alloc(ctx->pool, zdnn_getsize_ztensor(&s_tfm_desc)));
+        ggml_zdnn_init_scratch_ztensor_dlf16(&s_pre_tfm_desc, &s_tfm_desc, &s2_ztensor, s2_ztensor_alloc.alloc(ctx->pool, zdnn_getsize_ztensor(&s_tfm_desc)));
 
         ZDNN_CHECK(zdnn_matmul_transpose_op(&q_ztensor, &k_ztensor, bias, false, true, MATMUL_OP_ADDITION, &s_ztensor));
         ZDNN_CHECK(zdnn_softmax(&s_ztensor, softmax_save_area.get(), SOFTMAX_ACT_NONE, &s2_ztensor));
@@ -196,14 +196,14 @@ static void ggml_zdnn_fattn_tile(ggml_backend_zdnn_context * ctx, const ggml_ten
 
             zdnn_init_pre_transformed_desc(ZDNN_3DS, FP32, &mask_pre_tfm_desc, 1, n_q, n_kv);
             ZDNN_CHECK(zdnn_generate_transformed_desc(&mask_pre_tfm_desc, &mask_tfm_desc));
-            ggml_zdnn_init_scratch_ztensor_dlf16(ctx, &mask_pre_tfm_desc, &mask_tfm_desc, &mask_ztensor, mask_ztensor_alloc);
+            ggml_zdnn_init_scratch_ztensor_dlf16(&mask_pre_tfm_desc, &mask_tfm_desc, &mask_ztensor, mask_ztensor_alloc.alloc(ctx->pool, zdnn_getsize_ztensor(&mask_tfm_desc)));
             ZDNN_CHECK(zdnn_transform_ztensor(&mask_ztensor, mask_host));
         }
 
         zdnn_init_pre_transformed_desc(ZDNN_3DS, FP32, &s_pre_tfm_desc, 1, n_q, n_kv);
         ZDNN_CHECK(zdnn_generate_transformed_desc(&s_pre_tfm_desc, &s_tfm_desc));
-        ggml_zdnn_init_scratch_ztensor_dlf16(ctx, &s_pre_tfm_desc, &s_tfm_desc, &s_ztensor,  s_ztensor_alloc);
-        ggml_zdnn_init_scratch_ztensor_dlf16(ctx, &s_pre_tfm_desc, &s_tfm_desc, &s2_ztensor, s2_ztensor_alloc);
+        ggml_zdnn_init_scratch_ztensor_dlf16(&s_pre_tfm_desc, &s_tfm_desc, &s_ztensor, s_ztensor_alloc.alloc(ctx->pool, zdnn_getsize_ztensor(&s_tfm_desc)));
+        ggml_zdnn_init_scratch_ztensor_dlf16(&s_pre_tfm_desc, &s_tfm_desc, &s2_ztensor, s2_ztensor_alloc.alloc(ctx->pool, zdnn_getsize_ztensor(&s_tfm_desc)));
 
         const zdnn_ztensor & k_bias = ggml_zdnn_zero_bias(ctx, 1, n_kv);
         const zdnn_ztensor & v_bias = ggml_zdnn_zero_bias(ctx, 1, d_v);
@@ -314,7 +314,7 @@ void ggml_zdnn_flash_attn_ext(ggml_backend_zdnn_context * ctx, ggml_tensor * dst
         zdnn_init_pre_transformed_desc(ZDNN_3DS, FP32, &q_pre_tfm_desc, n_head, n_q, d_k);
     }
     ZDNN_CHECK(zdnn_generate_transformed_desc(&q_pre_tfm_desc, &q_tfm_desc));
-    ggml_zdnn_init_scratch_ztensor_dlf16(ctx, &q_pre_tfm_desc, &q_tfm_desc, &q_ztensor, q_ztensor_alloc);
+    ggml_zdnn_init_scratch_ztensor_dlf16(&q_pre_tfm_desc, &q_tfm_desc, &q_ztensor, q_ztensor_alloc.alloc(ctx->pool, zdnn_getsize_ztensor(&q_tfm_desc)));
     ZDNN_CHECK(zdnn_transform_ztensor(&q_ztensor, q_host));
 
     if (n_tiles == 1) {
