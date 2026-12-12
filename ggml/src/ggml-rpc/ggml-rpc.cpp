@@ -2959,6 +2959,9 @@ static bool ggml_backend_rpc_device_supports_op(ggml_backend_dev_t dev, const st
     if (rpc_op_has_client_pointers(op)) {
         return false;
     }
+    if (op->op == GGML_OP_SSM_SCAN && ggml_get_op_params_i32(op, 1) != 0) {
+        return false;
+    }
     ggml_backend_rpc_device_context * ctx = (ggml_backend_rpc_device_context *)dev->context;
     const uint64_t key = op_layout_key(op);
     {

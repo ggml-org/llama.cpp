@@ -134,7 +134,7 @@ static bool rs_replay_keep(const llama_cparams & cparams, int64_t n_seq_tokens) 
     return n_seq_tokens >= 2 && n_seq_tokens <= (int64_t) cparams.n_rs_seq + 1;
 }
 
-ggml_tensor * llm_build_delta_net_base::build_conv_state_replay(
+ggml_tensor * llm_graph_context::build_conv_state_replay(
         llm_graph_input_rs * inp,
         ggml_tensor *        conv_states_all,
         ggml_tensor *        x,
@@ -142,7 +142,7 @@ ggml_tensor * llm_build_delta_net_base::build_conv_state_replay(
         int64_t              channels,
         int                  il,
         ggml_tensor *        hist_rows,
-        int64_t              blk) {
+        int64_t              blk) const {
     const auto * mctx_cur = inp->mctx;
 
     const auto kv_head = mctx_cur->get_head();

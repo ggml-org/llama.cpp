@@ -3174,6 +3174,13 @@ struct ggml_cplan ggml_graph_plan(
                         }
                     } break;
 
+                case GGML_OP_SSM_SCAN:
+                    if (ggml_get_op_params_i32(node, 1)) {
+                        const int64_t window = ggml_get_op_params_i32(node, 1);
+                        const int64_t capacity = node->src[2]->ne[0]/node->src[0]->ne[2];
+                        // Each worker replays one state column with one decay factor per buffered row.
+                        cur = sizeof(float)*(node->src[0]->ne[0] + MAX(window, capacity - window))*n_tasks;
+                    } break;
                 case GGML_OP_CROSS_ENTROPY_LOSS:
                     {
                         cur = ggml_type_size(node->type)*(n_tasks + node->src[0]->ne[0]*n_tasks);

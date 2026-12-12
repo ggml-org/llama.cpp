@@ -242,6 +242,109 @@ __global__ void __launch_bounds__(d_state, 1)
     }
 }
 
+// Match the native CUDA scan: round the decayed state before the fused input update.
+static __device__ __forceinline__ float ssm_replay_update(float s, float decay, float b, float x_dt) {
+    return fmaf(b, x_dt, __fmul_rn(s, decay));
+}
+
+template<int state>
+static __global__ void ssm_replay_checkpoint(float * s, const float * A, const int32_t * counts,
+        const float * x, const float * dt, const float * B, int64_t heads, int64_t width, int64_t groups, int capacity, int window, int64_t nt) {
+    const int64_t seq = blockIdx.z, head = blockIdx.y, group = head/(heads/groups);
+    const int h = counts[seq];
+    const bool verify = capacity > window;
+    if (h < 0 || (verify ? h > max(window, capacity-window) : h >= window)) { __trap(); }
+    const int steps = h + (!verify && nt == 1);
+    if (steps == 0 || (verify ? nt <= capacity-window && h+nt <= window : nt == 1 && steps < window)) { return; }
+
+    const int lane = threadIdx.x%WARP_SIZE, warps = blockDim.x/WARP_SIZE;
+    for (int64_t m = blockIdx.x*warps + threadIdx.x/WARP_SIZE; m < width; m += gridDim.x*warps) {
+        const int64_t col = head*width + m;
+        const int64_t offset = (seq*heads*width + col)*state + lane;
+        float acc[state/WARP_SIZE];
+#pragma unroll
+        for (int n = 0; n < state/WARP_SIZE; ++n) {
+            acc[n] = s[offset + n*WARP_SIZE];
+        }
+        for (int j = 0; j < steps; ++j) {
+            const int64_t t = seq*capacity + j;
+            const float step = dt[t*heads + head];
+            const float decay = expf(step*A[head]);
+            const float x_dt = x[t*heads*width + col]*step;
+            const float * key = B + (t*groups + group)*state + lane;
+#pragma unroll
+            for (int n = 0; n < state/WARP_SIZE; ++n) {
+                acc[n] = ssm_replay_update(acc[n], decay, key[n*WARP_SIZE], x_dt);
+            }
+        }
+#pragma unroll
+        for (int n = 0; n < state/WARP_SIZE; ++n) {
+            s[offset + n*WARP_SIZE] = acc[n];
+        }
+    }
+}
+
+static __device__ int ssm_readout_length(int h, int token, int nt, int capacity, int window) {
+    if (capacity == window) {
+        return h + 1 == window ? 0 : h + 1;
+    }
+    return (h + (int64_t) nt <= window ? h : 0) + token + 1;
+}
+
+// One warp keeps a channel's state in registers across all verification rows.
+template<int state>
+static __global__ void ssm_replay_readout(
+        const float * s, const float * x, const float * dt, const float * A, const float * B, const float * C,
+        const int32_t * counts, float * y, int64_t width, int64_t heads, int64_t groups,
+        int64_t c_token, int64_t c_seq, int nt, int capacity, int window) {
+    const int64_t seq = blockIdx.z, head = blockIdx.y, group = head/(heads/groups);
+    const int64_t channel = (int64_t) blockIdx.x*(blockDim.x/WARP_SIZE) + threadIdx.x/WARP_SIZE;
+    if (channel >= width) {
+        return;
+    }
+
+    const int h = counts[seq];
+    if (h < 0 || (capacity == window ? h >= window : h > max(window, capacity-window))) { __trap(); }
+    const int lane = threadIdx.x%WARP_SIZE;
+    const int64_t inner = heads*width, col = head*width + channel;
+    const float * checkpoint = s + (seq*inner + col)*state + lane;
+    float acc[state/WARP_SIZE];
+#pragma unroll
+    for (int k = 0; k < state/WARP_SIZE; ++k) {
+        acc[k] = checkpoint[k*WARP_SIZE];
+    }
+
+    int j = 0;
+    for (int token = 0; token < nt; ++token) {
+        const int pending = ssm_readout_length(h, token, nt, capacity, window);
+        for (; j < pending; ++j) {
+            const int64_t t = seq*capacity + j;
+            const float step = dt[t*heads + head];
+            const float decay = expf(step*A[head]);
+            const float x_dt = x[t*inner + col]*step;
+            const float * key = B + (t*groups + group)*state + lane;
+#pragma unroll
+            for (int k = 0; k < state/WARP_SIZE; ++k) {
+                acc[k] = ssm_replay_update(acc[k], decay, key[k*WARP_SIZE], x_dt);
+            }
+        }
+
+        const float * query = C + seq*c_seq + token*c_token + group*state + lane;
+        float sum = 0.0f;
+#pragma unroll
+        for (int k = 0; k < state/WARP_SIZE; ++k) {
+            sum += acc[k]*query[k*WARP_SIZE];
+        }
+        sum = warp_reduce_sum<WARP_SIZE, true>(sum);
+        if (lane == 0) {
+            y[(seq*nt + token)*inner + col] = sum;
+            if (col == 0 && capacity == window) {
+                y[(int64_t) gridDim.z*nt*inner + seq] = (float) pending;
+            }
+        }
+    }
+}
+
 static void ssm_scan_f32_cuda(const float * src0, const float * src1, const float * src2, const float * src3,
                               const float * src4, const float * src5, const int32_t * src6, float * dst,
                               const int src0_nb2, const int src0_nb3, const int src1_nb2, const int src1_nb3, const int src2_nb1,
@@ -890,7 +993,48 @@ static void ggml_cuda_op_ssm_scan_impl(ggml_backend_cuda_context & ctx, ggml_ten
                       s_off, nc, nr, nh, ng, n_t, n_s, K, cache, stream);
 }
 
+static void ggml_cuda_op_ssm_replay_checkpoint(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const int64_t state = dst->ne[0], width = dst->ne[1], heads = dst->ne[2], ns = dst->ne[3];
+    const int window = ggml_get_op_params_i32(dst, 1);
+    const int capacity = dst->src[2]->ne[0]/heads;
+    const auto kernel = state == 64 ? ssm_replay_checkpoint<64> : state == 96 ? ssm_replay_checkpoint<96> :
+                        state == 128 ? ssm_replay_checkpoint<128> : ssm_replay_checkpoint<256>;
+    constexpr int warps = 4;
+    // Verification can flush a single sequence while the other blocks return immediately.
+    const int64_t blocks = (capacity > window ? 16 : 4)*ggml_cuda_info().devices[ctx.device].nsm;
+    const int64_t tiles = std::min((width + warps-1)/warps, (blocks + heads*ns-1)/(heads*ns));
+    kernel<<<dim3(tiles, heads, ns), warps*WARP_SIZE, 0, ctx.stream()>>>((float *) dst->data,
+            (const float *) dst->src[3]->data, (const int32_t *) dst->src[5]->data, (const float *) dst->src[1]->data,
+            (const float *) dst->src[2]->data, (const float *) dst->src[4]->data, heads, width, dst->src[4]->ne[0]/capacity/state,
+            capacity, window, ggml_get_op_params_i32(dst, 0));
+}
+
+static void ggml_cuda_op_ssm_scan_replay(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const ggml_tensor * s = dst->src[0], * C = dst->src[6];
+    const int64_t state = s->ne[0], width = s->ne[1], heads = s->ne[2], ns = s->ne[3], groups = C->ne[1];
+    const int64_t c_token = C->nb[2]/sizeof(float), c_seq = C->nb[3]/sizeof(float);
+    const int nt = C->ne[2], capacity = dst->src[2]->ne[0]/heads;
+    const int window = ggml_get_op_params_i32(dst, 1);
+    const int32_t * counts = (const int32_t *) dst->src[5]->data;
+    const int warps = 4, threads = warps*WARP_SIZE;
+    const auto kernel = state == 64  ? ssm_replay_readout<64>  : state == 96 ? ssm_replay_readout<96> :
+                        state == 128 ? ssm_replay_readout<128> : ssm_replay_readout<256>;
+    kernel<<<dim3((width + warps - 1)/warps, heads, ns), threads, 0, ctx.stream()>>>(
+            (const float *) s->data, (const float *) dst->src[1]->data, (const float *) dst->src[2]->data,
+            (const float *) dst->src[3]->data, (const float *) dst->src[4]->data, (const float *) C->data,
+            counts, (float *) dst->data, width, heads, groups, c_token, c_seq, nt, capacity, window);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 void ggml_cuda_op_ssm_scan(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    if (ggml_get_op_params_i32(dst, 1) != 0) {
+        if (!dst->src[6]) {
+            ggml_cuda_op_ssm_replay_checkpoint(ctx, dst);
+        } else {
+            ggml_cuda_op_ssm_scan_replay(ctx, dst);
+        }
+        return;
+    }
     ggml_cuda_op_ssm_scan_impl(ctx, dst, nullptr);
 }
 
