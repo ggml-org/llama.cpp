@@ -4,6 +4,7 @@
 #include "llama-batch.h"
 #include "llama-hparams.h"
 #include "llama-adapter.h"
+#include "llama-ext.h"
 
 #include <cstdint>
 #include <cstdlib>
@@ -283,9 +284,6 @@ public:
 
     const int64_t n_expert;
 };
-
-// max number of spans pooled in one ubatch
-#define LLAMA_MAX_POOL_SPANS 64
 
 // true if the context pools spans instead of sequences
 bool llm_graph_pools_spans(const llama_cparams & cparams);
