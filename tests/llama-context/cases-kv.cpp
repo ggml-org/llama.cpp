@@ -118,6 +118,42 @@ struct case_seq_rm_isolated : ctx_test {
     }
 };
 
+// - probe the partial removal support of a context with n_batch = 1
+// - verify that it matches the result of a context with the default n_batch
+struct case_seq_rm_probe_b1 : ctx_test {
+    const char * name() const override { return "probe_b1"; }
+
+    const char * description() const override {
+        return "the seq_rm probe works with n_batch = 1 and agrees with the default n_batch";
+    }
+
+    case_result run(model_run & mr) const override {
+        ctx_opts opts;
+        opts.n_ctx     = 32;
+        opts.n_seq_max = 1;
+
+        auto ctx_ref = mr.ctx(opts);
+        if (!ctx_ref) {
+            return case_result::fail();
+        }
+
+        opts.n_batch  = 1;
+        opts.n_ubatch = 1;
+
+        auto ctx_b1 = mr.ctx(opts);
+        if (!ctx_b1) {
+            return case_result::fail();
+        }
+
+        const auto type_ref = common_context_can_seq_rm(ctx_ref.get());
+        const auto type_b1  = common_context_can_seq_rm(ctx_b1.get());
+
+        CTX_REQUIRE(type_ref == type_b1, "the seq_rm probe gave a different result with n_batch = 1");
+
+        return case_result::pass();
+    }
+};
+
 // - load the state saved by the baseline case
 // - replay its last token
 // - generate again and compare against the baseline logits
@@ -849,6 +885,7 @@ std::vector<ctx_test_ptr> make_kv_cases() {
 
     cases.push_back(std::make_unique<case_baseline>());
     cases.push_back(std::make_unique<case_seq_rm_isolated>());
+    cases.push_back(std::make_unique<case_seq_rm_probe_b1>());
     cases.push_back(std::make_unique<case_state_load>());
     cases.push_back(std::make_unique<case_seq_cp>(false));
     cases.push_back(std::make_unique<case_seq_cp>(true));

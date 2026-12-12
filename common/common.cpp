@@ -1611,12 +1611,17 @@ common_context_seq_rm_type common_context_can_seq_rm(llama_context * ctx) {
     tmp.push_back(0);
     tmp.push_back(0);
 
-    int ret;
+    int ret = 0;
     {
-        common_batch batch = common_batch_get_one(ctx, tmp);
+        // decode in chunks of n_batch, the batch can be smaller than the probe (e.g. -b 1)
+        const int32_t n_batch = (int32_t) llama_n_batch(ctx);
         std::vector<float> zeros;
-        common_batch_set_zero_state(batch, llama_get_model(ctx), zeros);
-        ret = llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+        for (int32_t i = 0; i < (int32_t) tmp.size() && ret == 0; i += n_batch) {
+            const int32_t n = std::min(n_batch, (int32_t) tmp.size() - i);
+            common_batch batch = common_batch_get_one(ctx, tmp.data() + i, n);
+            common_batch_set_zero_state(batch, llama_get_model(ctx), zeros);
+            ret = llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+        }
     }
     if (ret != 0) {
         COM_ERR("llama_process() failed: %d\n", ret);
