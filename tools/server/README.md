@@ -2709,6 +2709,12 @@ You can also set the DPI used when parsing a PDF as images (default 108), e.g. 2
 ./llama-server -m model.gguf --ui-config '{"pdfAsImage": true, "pdfDpi": 216}'
 ```
 
+To start the tools that run in the browser (current time, JavaScript sandbox, ...) switched off, for every user who has not switched them on in the + menu's Tools:
+
+```bash
+./llama-server -m model.gguf --ui-config '{"browserTools": false}'
+```
+
 > **Note:** The old flags `--webui-config` and `--webui-config-file` are deprecated but still work as aliases.
 
 You may find available preferences in [settings-keys.ts](../ui/src/lib/constants/settings-keys.ts).

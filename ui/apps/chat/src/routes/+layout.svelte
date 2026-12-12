@@ -41,6 +41,7 @@
 		serverStore,
 		settingsStore,
 		tabsStore,
+		toolsStore,
 		uiStore,
 		versionStore
 	} from '#lib/stores/index.ts';
@@ -265,6 +266,7 @@
 		if (serverProps) {
 			untrack(() => {
 				settingsStore.syncWithServerDefaults();
+				toolsStore.applyServerDefaults();
 			});
 		}
 	});

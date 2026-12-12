@@ -7,6 +7,9 @@ import type { Component } from 'svelte';
 export const BUILT_IN_TOOLS_GROUP_KEY = 'built-in';
 export const BUILT_IN_TOOLS_LABEL = 'Built-in';
 
+/** `--ui-config` key: false starts the browser's tools off for a user who has not switched them. */
+export const UI_SETTINGS_BROWSER_TOOLS_KEY = 'browserTools';
+
 /**
  * Where the tools of a source run. A tool is built in when its source is here; the tools of
  * an MCP server and the ones written as JSON schema run elsewhere and have no environment.
