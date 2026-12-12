@@ -227,7 +227,7 @@ static __device__ void soft_max_f32_parallelize_cols_single_row(const float * __
             local_max     = fmaxf(local_max, local_vals[i]);
         }
 
-        local_max = block_reduce<block_reduce_method::MAX>(local_max, shared_vals_max);
+        local_max = block_reduce<block_reduce_method::MAX, 8*WARP_SIZE, true>(local_max, shared_vals_max);
 
         if (tid == 0) {
             tmp_maxs[blockIdx.x] = local_max;
@@ -238,7 +238,7 @@ static __device__ void soft_max_f32_parallelize_cols_single_row(const float * __
         for (int i = tid; i < (int) gridDim.x; i += blockDim.x) {
             local_max = fmaxf(local_max, tmp_maxs[i]);
         }
-        local_max = block_reduce<block_reduce_method::MAX>(local_max, shared_vals_max);
+        local_max = block_reduce<block_reduce_method::MAX, 8*WARP_SIZE>(local_max, shared_vals_max);
 
         float tmp_expf = 0.0f;
 #pragma unroll
@@ -251,7 +251,7 @@ static __device__ void soft_max_f32_parallelize_cols_single_row(const float * __
             }
         }
 
-        tmp_expf = block_reduce<block_reduce_method::SUM>(tmp_expf, shared_vals_sum);
+        tmp_expf = block_reduce<block_reduce_method::SUM, 8*WARP_SIZE, true>(tmp_expf, shared_vals_sum);
 
         if (tid == 0) {
             tmp_sums[blockIdx.x] = tmp_expf;
@@ -262,7 +262,7 @@ static __device__ void soft_max_f32_parallelize_cols_single_row(const float * __
         for (int i = tid; i < (int) gridDim.x; i += blockDim.x) {
             tmp_expf += tmp_sums[i];
         }
-        tmp_expf = block_reduce<block_reduce_method::SUM>(tmp_expf, shared_vals_sum);
+        tmp_expf = block_reduce<block_reduce_method::SUM, 8*WARP_SIZE>(tmp_expf, shared_vals_sum);
 
         const float inv_sum = 1.0f / tmp_expf;
 
@@ -293,7 +293,7 @@ static __device__ void soft_max_f32_parallelize_cols_single_row(const float * __
         }
 
         // Compute CTA-level max
-        local_max = block_reduce<block_reduce_method::MAX>(local_max, shared_vals_max);
+        local_max = block_reduce<block_reduce_method::MAX, 8*WARP_SIZE, true>(local_max, shared_vals_max);
 
         // Store CTA-level max to GMEM
         if (tid == 0) {
@@ -306,7 +306,7 @@ static __device__ void soft_max_f32_parallelize_cols_single_row(const float * __
         for (int i = tid; i < (int) gridDim.x; i += blockDim.x) {
             local_max = fmaxf(local_max, tmp_maxs[i]);
         }
-        local_max = block_reduce<block_reduce_method::MAX>(local_max, shared_vals_max);
+        local_max = block_reduce<block_reduce_method::MAX, 8*WARP_SIZE>(local_max, shared_vals_max);
 
         // Compute softmax dividends, accumulate divisor
         float tmp_expf = 0.0f;
@@ -329,7 +329,7 @@ static __device__ void soft_max_f32_parallelize_cols_single_row(const float * __
         }
 
         // Reduce divisor within CTA
-        tmp_expf = block_reduce<block_reduce_method::SUM>(tmp_expf, shared_vals_sum);
+        tmp_expf = block_reduce<block_reduce_method::SUM, 8*WARP_SIZE, true>(tmp_expf, shared_vals_sum);
 
         // Store CTA-level sum to GMEM
         if (tid == 0) {
@@ -342,7 +342,7 @@ static __device__ void soft_max_f32_parallelize_cols_single_row(const float * __
         for (int i = tid; i < (int) gridDim.x; i += blockDim.x) {
             tmp_expf += tmp_sums[i];
         }
-        tmp_expf = block_reduce<block_reduce_method::SUM>(tmp_expf, shared_vals_sum);
+        tmp_expf = block_reduce<block_reduce_method::SUM, 8*WARP_SIZE>(tmp_expf, shared_vals_sum);
 
         // Divide dividend by global sum + store data
         for (int col = col_start; col < p.ncols;) {
@@ -389,6 +389,25 @@ static __global__ void soft_max_back_f32(
     }
 }
 
+template<bool use_shared, int... Bs, typename T>
+static void launch_soft_max_fallback(const float * x, const T * mask, const float * sinks, float * dst,
+                                    const soft_max_params & p, cudaStream_t stream, dim3 block_dims, dim3 block_nums, size_t nbytes_shared) {
+    auto launch_kernel = [=](auto I) -> bool {
+        constexpr int block = decltype(I)::value;
+        if (block_dims.x != block) {
+            return false;
+        }
+        if constexpr (use_shared) {
+            const size_t smpbo = ggml_cuda_info().devices[ggml_cuda_get_device()].smpbo;
+            CUDA_SET_SHARED_MEMORY_LIMIT((soft_max_f32<true, 0, block, T>), smpbo);
+        }
+        soft_max_f32<use_shared, 0, block><<<block_nums, block_dims, nbytes_shared, stream>>>(x, mask, sinks, dst, p);
+        return true;
+    };
+
+    GGML_ASSERT((launch_kernel(std::integral_constant<int, Bs>{}) || ...));
+}
+
 template<int... Ns, typename T>
 static void launch_soft_max_kernels(const float * x, const T * mask, const float * sinks, float * dst,
                              const soft_max_params & p, cudaStream_t stream, dim3 block_dims, dim3 block_nums, size_t nbytes_shared)
@@ -414,9 +433,8 @@ static void launch_soft_max_kernels(const float * x, const T * mask, const float
         return;
     }
 
-    //default case
-    CUDA_SET_SHARED_MEMORY_LIMIT((soft_max_f32<true, 0, 0, T>), smpbo);
-    soft_max_f32<true, 0, 0><<<block_nums, block_dims, nbytes_shared, stream>>>(x, mask, sinks, dst, p);
+    // default case
+    launch_soft_max_fallback<true, 32, 64, 128, 256, 512, 1024>(x, mask, sinks, dst, p, stream, block_dims, block_nums, nbytes_shared);
 }
 
 template <int n_elem_per_thread = 0>
@@ -510,8 +528,7 @@ static void soft_max_f32_cuda(const float *                                x,
                                                    dim3(WARP_SIZE * 8, 1, 1), kernel_args, 0, stream));
         } else {
             const size_t nbytes_shared_low = WARP_SIZE * sizeof(float);
-            soft_max_f32<false, 0, 0>
-                <<<block_nums, block_dims, nbytes_shared_low, stream>>>(x, mask, sinks, dst, params);
+            launch_soft_max_fallback<false, 32, 64, 128, 256, 512, 1024>(x, mask, sinks, dst, params, stream, block_dims, block_nums, nbytes_shared_low);
         }
     }
 }

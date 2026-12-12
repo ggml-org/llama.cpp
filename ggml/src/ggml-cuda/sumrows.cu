@@ -12,15 +12,12 @@ void sum_rows_f32_cuda(const float * x, float * dst, const int ncols, const int 
         return;
     }
     const dim3 block_nums(nrows, 1, 1);
-    if ((nrows / nsm) < 2) {
-        const dim3 block_dims(512, 1, 1);
-        const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(block_nums, block_dims, 0, stream);
-        ggml_cuda_kernel_launch(reduce_rows_f32</*norm=*/false>, launch_params, x, dst, ncols);
-    } else {
-        const dim3 block_dims(ncols < 1024 ? 32 : 128, 1, 1);
-        const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(block_nums, block_dims, 0, stream);
-        ggml_cuda_kernel_launch(reduce_rows_f32</*norm=*/false>, launch_params, x, dst, ncols);
-    }
+    const dim3 block_dims((nrows / nsm) < 2 ? 512 : (ncols < 1024 ? 32 : 128), 1, 1);
+    const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(block_nums, block_dims, 0, stream);
+    const auto kernel = block_dims.x == 512 ? reduce_rows_f32</*norm=*/false, 512> :
+                        block_dims.x == 32  ? reduce_rows_f32</*norm=*/false, 32> :
+                                              reduce_rows_f32</*norm=*/false, 128>;
+    ggml_cuda_kernel_launch(kernel, launch_params, x, dst, ncols);
 }
 
 void ggml_cuda_op_sum_rows(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
@@ -55,6 +52,9 @@ void ggml_cuda_op_sum_rows(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     }
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(block_nums, block_dims, 0, stream);
     const char * src0_d_bytes = (const char *) src0->data;
-    ggml_cuda_kernel_launch(reduce_rows_f32_strided</*norm=*/false>, launch_params, src0_d_bytes, dst_d, ncols,
+    const auto kernel = block_dims.x == 512 ? reduce_rows_f32_strided</*norm=*/false, 512> :
+                        block_dims.x == 32  ? reduce_rows_f32_strided</*norm=*/false, 32> :
+                                              reduce_rows_f32_strided</*norm=*/false, 128>;
+    ggml_cuda_kernel_launch(kernel, launch_params, src0_d_bytes, dst_d, ncols,
             src0->ne[1], src0->ne[2], src0->nb[1], src0->nb[2], src0->nb[3]);
 }

@@ -725,9 +725,12 @@ template<typename...>
 inline constexpr bool ggml_cuda_dependent_false_v = false;
 
 template <typename T> struct block_reduce_policy<block_reduce_method::SUM, T> {
+    template<int width = WARP_SIZE, bool only_lane0_is_used = false>
     static __device__ T reduce(T val) {
-        if constexpr(is_any<T, float, float2, half2, int>) {
-            return warp_reduce_sum(val);
+        if constexpr (is_any<T, float, float2, int>) {
+            return warp_reduce_sum<width, only_lane0_is_used>(val);
+        } else if constexpr (std::is_same_v<T, half2>) {
+            return warp_reduce_sum<width>(val);
         } else {
             static_assert(ggml_cuda_dependent_false_v<T>, "Unsupported type for block reduce sum");
         }
@@ -749,9 +752,11 @@ template <typename T> struct block_reduce_policy<block_reduce_method::SUM, T> {
 };
 
 template <typename T> struct block_reduce_policy<block_reduce_method::MAX, T> {
+    template<int width = WARP_SIZE, bool only_lane0_is_used = false>
     static __device__ T reduce(T val) {
         if constexpr (is_any<T, float, half2>) {
-            return warp_reduce_max(val);
+            // TODO: Forward only_lane0_is_used when warp_reduce_max supports it.
+            return warp_reduce_max<width>(val);
         } else {
             static_assert(ggml_cuda_dependent_false_v<T>, "Unsupported type for block reduce max");
         }
@@ -768,11 +773,45 @@ template <typename T> struct block_reduce_policy<block_reduce_method::MAX, T> {
     }
 };
 
-template <block_reduce_method reduce_method_t, const unsigned int block_size_template = 0, typename T>
+// If only_thread0_is_used is true, only thread 0 is guaranteed to have the correct result.
+template <block_reduce_method reduce_method_t, const unsigned int block_size_template = 0, bool only_thread0_is_used = false, typename T>
 static __device__ T block_reduce(T val, [[maybe_unused]] T * shared_vals) {
     // for multi-warp reductions, callers must not reuse shared_vals until all reads from this invocation have completed
-    val                           = block_reduce_policy<reduce_method_t, T>::reduce(val);
+    using policy = block_reduce_policy<reduce_method_t, T>;
     const unsigned int block_size = block_size_template == 0 ? blockDim.x : block_size_template;
+#if defined(GGML_USE_HIP)
+    // TODO: Enable wave64 for MAX when the DPP warp_reduce_max implementation is available.
+    if constexpr (ggml_cuda_get_physical_warp_size() == 64 && reduce_method_t == block_reduce_method::SUM && !std::is_same_v<T, half2>) {
+        if (block_size >= 64 && block_size % 64 == 0) {
+            assert(block_size <= 1024);
+            if (block_size == 64) {
+                return policy::template reduce<64, only_thread0_is_used>(val);
+            }
+
+            val = policy::template reduce<64, true>(val);
+            const int warp_id = threadIdx.x / 64;
+            const int lane_id = threadIdx.x % 64;
+            if (lane_id == 0) {
+                shared_vals[warp_id] = val;
+            }
+            __syncthreads();
+
+            if constexpr (only_thread0_is_used) {
+                if (warp_id != 0) {
+                    return val;
+                }
+            }
+
+            // Repeat the partial results in each lane group so no final broadcast is needed.
+            constexpr int width = block_size_template == 0 ? 16 : block_size_template <= 128 ? 2 : block_size_template <= 256 ? 4 : block_size_template <= 512 ? 8 : 16;
+            const int i = lane_id % width;
+            val = i < static_cast<int>(block_size / 64) ? shared_vals[i] : policy::sentinel();
+            return policy::template reduce<width, only_thread0_is_used>(val);
+        }
+    }
+#endif // defined(GGML_USE_HIP)
+
+    val = policy::reduce(val);
     if (block_size > WARP_SIZE) {
         assert((block_size <= 1024) && (block_size % WARP_SIZE) == 0);
         const int warp_id = threadIdx.x / WARP_SIZE;
@@ -781,6 +820,14 @@ static __device__ T block_reduce(T val, [[maybe_unused]] T * shared_vals) {
             shared_vals[warp_id] = val;
         }
         __syncthreads();
+#if defined(GGML_USE_HIP)
+        if constexpr (only_thread0_is_used) {
+            // Keep the entire first physical warp active for cross-lane operations.
+            if (threadIdx.x >= ggml_cuda_get_physical_warp_size()) {
+                return val;
+            }
+        }
+#endif // defined(GGML_USE_HIP)
         val = block_reduce_policy<reduce_method_t, T>::sentinel();
         if (lane_id < (static_cast<int>(block_size) / WARP_SIZE)) {
             val = shared_vals[lane_id];
