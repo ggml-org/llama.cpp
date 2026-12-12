@@ -2096,7 +2096,7 @@ static bool ggml_vk_fa_type_needs_shmem(ggml_type type) {
 
 static bool ggml_vk_fa_scalar_uses_mmq(const vk_device& device, ggml_type k_type, ggml_type v_type) {
 #if defined(GGML_VULKAN_INTEGER_DOT_GLSLC_SUPPORT)
-    return device->integer_dot_product && device->integer_dot_signed && device->subgroup_clustered &&
+    return device->integer_dot_product && !device->integer_dot_emulated && device->integer_dot_signed && device->subgroup_clustered &&
            !ggml_vk_fa_type_needs_shmem(v_type) &&
            (k_type == GGML_TYPE_Q4_0 || k_type == GGML_TYPE_Q4_1 ||
             k_type == GGML_TYPE_Q5_0 || k_type == GGML_TYPE_Q5_1 ||
@@ -5320,6 +5320,12 @@ vk_device ggml_vk_get_device(size_t idx) {
         device->integer_dot_signed = shader_integer_dot_product_props.integerDotProduct4x8BitPackedSignedAccelerated;
         device->integer_dot_mixed = shader_integer_dot_product_props.integerDotProduct4x8BitPackedMixedSignednessAccelerated;
         device->integer_dot_unsigned = shader_integer_dot_product_props.integerDotProduct4x8BitPackedUnsignedAccelerated;
+        // GCN has no packed 4x8 bit dot instructions, the emulated ones are still faster than the dequant mat-vec for some types
+        device->integer_dot_emulated = device->integer_dot_product && !device->integer_dot_signed && !device->integer_dot_mixed &&
+                                       device->vendor_id == VK_VENDOR_ID_AMD && device->architecture == AMD_GCN;
+        if (device->integer_dot_emulated) {
+            device->integer_dot_signed = true;
+        }
         device->integer_dot_product = device->integer_dot_product && (device->integer_dot_signed || device->integer_dot_mixed);
 
         device->min_imported_host_pointer_alignment = external_memory_host_props.minImportedHostPointerAlignment;
@@ -5543,6 +5549,11 @@ vk_device ggml_vk_get_device(size_t idx) {
         }
 
         vkGetPhysicalDeviceFeatures2(device->physical_device, &device_features2);
+
+        if (device->integer_dot_product && !shader_integer_dot_product_features.shaderIntegerDotProduct) {
+            device->integer_dot_product  = false;
+            device->integer_dot_emulated = false;
+        }
 
         device->device_fault = device->device_fault && fault_features.deviceFault;
 
@@ -7708,7 +7719,7 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
     ggml_type f16_type = src0->type == GGML_TYPE_BF16 ? GGML_TYPE_BF16 : GGML_TYPE_F16;
 
     const bool is_coopmat = ctx->device->coopmat_support || ctx->device->coopmat2;
-    const bool can_quantize_y = (ctx->device->integer_dot_product || ctx->device->coopmat_int_support) &&
+    const bool can_quantize_y = ((ctx->device->integer_dot_product && !ctx->device->integer_dot_emulated) || ctx->device->coopmat_int_support) &&
                                 src1->type == GGML_TYPE_F32 && ggml_is_contiguous(src1) && (ne11 * ne10) % 4 == 0 && ggml_vk_src1_prec_allows_q8(dst);
     // coopmat shaders are fast enough that memory bandwidth reduction from f16 activations helps
     const bool prefer_f16_b = is_coopmat && ggml_is_quantized(src0->type) && src1->type == GGML_TYPE_F32;
@@ -7968,6 +7979,22 @@ static bool ggml_vk_should_use_mmvq(const vk_device& device, uint32_t m, uint32_
         return true;
     } else if (device->mmvq_mode == -1) {
         return false;
+    }
+
+    // Emulated integer dot (GCN, measured on Polaris): MMVQ only wins for these types with enough k, also for n > 1
+    if (device->integer_dot_emulated) {
+        switch (src0_type) {
+        case GGML_TYPE_Q4_0:
+        case GGML_TYPE_Q4_1:
+        case GGML_TYPE_Q5_0:
+        case GGML_TYPE_Q5_1:
+        case GGML_TYPE_Q3_K:
+        case GGML_TYPE_Q4_K:
+        case GGML_TYPE_Q5_K:
+            return k >= 2048;
+        default:
+            return false;
+        }
     }
 
     // On Mali (measured on G720) MMVQ is slower than the dequant shader, also for n > 1.
@@ -8907,7 +8934,7 @@ static void ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
 #else
     const bool y_decode_vector_staging = false;
 #endif
-    const bool can_quantize_y = ctx->device->integer_dot_product && src1->type == GGML_TYPE_F32 &&
+    const bool can_quantize_y = ctx->device->integer_dot_product && !ctx->device->integer_dot_emulated && src1->type == GGML_TYPE_F32 &&
                                 ggml_is_contiguous(src1) && (ne11 * ne10) % 4 == 0 && ggml_vk_src1_prec_allows_q8(dst);
     // Intel coopmat1 matrix cores prefer f16 activations for quantized weights
     const bool prefer_f16_b = ctx->device->coopmat_support && !ctx->device->coopmat2 &&

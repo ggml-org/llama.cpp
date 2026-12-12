@@ -806,6 +806,9 @@ struct vk_device_struct {
     bool integer_dot_signed {};
     bool integer_dot_mixed {};
     bool integer_dot_unsigned {};
+    // the 4x8 bit packed integer dot products are not accelerated but still beat the dequant mat-vec on some devices:
+    // MMVQ only, for the types and shapes in ggml_vk_should_use_mmvq, no MMQ and no quantized flash attention
+    bool integer_dot_emulated {};
     // 0: default, 1: force mmvq, -1: disable mmvq
     int32_t mmvq_mode;
 
