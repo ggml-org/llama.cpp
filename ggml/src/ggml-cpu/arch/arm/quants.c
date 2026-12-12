@@ -943,6 +943,62 @@ static inline svbool_t load_as_svbool(const uint8_t * p, uint64_t vector_length)
 }
 #endif
 
+#if defined(__ARM_FEATURE_SVE) && defined(__ARM_FEATURE_FMA)
+
+inline static svfloat32_t ggml_sve_fma_f8_e4m3(svfloat32_t acc, svuint32_t v, const float * y, svbool_t pg) {
+    const svuint32_t table_offset = svlsl_n_u32_x(pg, v, 2);
+    const svfloat32_t ax = svld1_gather_u32offset_f32(pg, ggml_table_f32_f8_e4m3, table_offset);
+
+    return svmla_f32_x(pg, acc, ax, svld1_f32(pg, y));
+}
+
+#endif
+
+void ggml_vec_dot_f8_e4m3_f32(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    assert(nrc == 1);
+    UNUSED(nrc);
+    UNUSED(bx);
+    UNUSED(by);
+    UNUSED(bs);
+
+    const ggml_fp8_e4m3_t * GGML_RESTRICT x = vx;
+    const float * GGML_RESTRICT y = vy;
+
+#if defined(__ARM_FEATURE_SVE) && defined(__ARM_FEATURE_FMA)
+    const svbool_t pg = svptrue_b32();
+    const int step = svcntw();
+    const int np = n - n % step;
+
+    svfloat32_t acc0 = svdup_n_f32(0.0f);
+    svfloat32_t acc1 = svdup_n_f32(0.0f);
+    svfloat32_t acc2 = svdup_n_f32(0.0f);
+    svfloat32_t acc3 = svdup_n_f32(0.0f);
+
+    int pos = 0;
+    for (; pos + 4 * step <= np; pos += 4 * step) {
+        acc0 = ggml_sve_fma_f8_e4m3(acc0, svld1ub_u32(pg, (const uint8_t *) (x + pos + 0 * step)), y + pos + 0 * step, pg);
+        acc1 = ggml_sve_fma_f8_e4m3(acc1, svld1ub_u32(pg, (const uint8_t *) (x + pos + 1 * step)), y + pos + 1 * step, pg);
+        acc2 = ggml_sve_fma_f8_e4m3(acc2, svld1ub_u32(pg, (const uint8_t *) (x + pos + 2 * step)), y + pos + 2 * step, pg);
+        acc3 = ggml_sve_fma_f8_e4m3(acc3, svld1ub_u32(pg, (const uint8_t *) (x + pos + 3 * step)), y + pos + 3 * step, pg);
+    }
+    for (; pos + step <= np; pos += step) {
+        acc0 = ggml_sve_fma_f8_e4m3(acc0, svld1ub_u32(pg, (const uint8_t *) (x + pos)), y + pos, pg);
+    }
+
+    const svfloat32_t sum = svadd_f32_x(pg, svadd_f32_x(pg, acc0, acc1), svadd_f32_x(pg, acc2, acc3));
+    float sumf = svaddv_f32(pg, sum);
+
+    for (; pos < n; ++pos) {
+        sumf += ggml_table_f32_f8_e4m3[x[pos].bits] * y[pos];
+    }
+    *s = sumf;
+#else
+    UNUSED(x);
+    UNUSED(y);
+    ggml_vec_dot_f8_e4m3_f32_generic(n, s, bs, vx, bx, vy, by, nrc);
+#endif
+}
+
 void ggml_vec_dot_q5_0_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
     const int qk = QK8_0;
     const int nb = n / qk;
