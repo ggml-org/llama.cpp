@@ -2999,6 +2999,7 @@ struct llama_model_qwen35 : public llama_model_base {
         llm_graph_input_attn_kv * inp_attn,
                     ggml_tensor * cur,
                     ggml_tensor * inp_pos,
+                    ggml_tensor * inp_out_ids,
                             int   il);
 
         ggml_tensor * build_layer_attn_linear(
@@ -3286,6 +3287,7 @@ struct llama_model_qwen35moe : public llama_model_base {
         llm_graph_input_attn_kv * inp_attn,
                     ggml_tensor * cur,
                     ggml_tensor * inp_pos,
+                    ggml_tensor * inp_out_ids,
                             int   il);
 
         ggml_tensor * build_layer_attn_linear(
