@@ -72,6 +72,103 @@ def test_chat_completion_cached_tokens():
         assert res.body["usage"]["prompt_tokens"] == n_prompt
         assert res.body["usage"]["prompt_tokens_details"]["cached_tokens"] == n_cache
 
+
+def test_chat_completion_multiturn_kv_cache_reuse():
+    global server
+    server.n_slots = 1
+    server.temperature = 0.0
+    server.start()
+    grammar = r'root ::= "\"Here," [^\x00]*'
+    res1 = server.make_request("POST", "/v1/chat/completions", data={
+        "max_tokens": 32,
+        "temperature": 0.0,
+        "grammar": grammar,
+        "messages": [
+            {"role": "system", "content": "Book"},
+            {"role": "user", "content": "Hey"},
+        ],
+    })
+    assert res1.status_code == 200
+    assistant_reply = res1.body["choices"][0]["message"]["content"]
+    assert assistant_reply.startswith('"Here,')
+    expected_cached = res1.body["usage"]["prompt_tokens"] + res1.body["usage"]["completion_tokens"] - 1
+
+    res2 = server.make_request("POST", "/v1/chat/completions", data={
+        "max_tokens": 4,
+        "temperature": 0.0,
+        "messages": [
+            {"role": "system", "content": "Book"},
+            {"role": "user", "content": "Hey"},
+            {"role": "assistant", "content": assistant_reply},
+            {"role": "user", "content": "Continue"},
+        ],
+    })
+    assert res2.status_code == 200
+    assert res2.body["usage"]["prompt_tokens_details"]["cached_tokens"] == expected_cached
+
+
+@pytest.mark.xfail(
+    reason="https://github.com/ggml-org/llama.cpp/issues/11970: "
+           "re-tokenizing a non-canonical assistant reply merges split tokens and truncates the slot KV cache",
+    strict=True,
+)
+def test_chat_completion_multiturn_kv_cache_non_canonical_retokenize():
+    global server
+    server.n_slots = 1
+    server.temperature = 0.0
+    server.start()
+
+    # Locate a multi-character token in the canonical tokenization of '"Here'
+    # so Turn 1 can be forced via grammar + logit_bias to emit equivalent split tokens.
+    tok_res = server.make_request("POST", "/tokenize", data={
+        "content": '"Here',
+        "add_special": False,
+    })
+    assert tok_res.status_code == 200
+    merged_tok = None
+    for tid in tok_res.body["tokens"]:
+        piece = server.make_request("POST", "/detokenize", data={"tokens": [tid]}).body["content"]
+        if len(piece.strip()) >= 2:
+            merged_tok = tid
+            break
+    assert merged_tok is not None
+
+    grammar = r'root ::= "\"Here," [^\x00]*'
+    res1 = server.make_request("POST", "/v1/chat/completions", data={
+        "max_tokens": 32,
+        "temperature": 0.0,
+        "grammar": grammar,
+        "logit_bias": [[merged_tok, False]],
+        "logprobs": True,
+        "messages": [
+            {"role": "system", "content": "Book"},
+            {"role": "user", "content": "Hey"},
+        ],
+    })
+    assert res1.status_code == 200
+    assistant_reply = res1.body["choices"][0]["message"]["content"]
+    assert assistant_reply.startswith('"Here,')
+    gen_ids = [entry["id"] for entry in res1.body["choices"][0]["logprobs"]["content"]]
+    assert merged_tok not in gen_ids[:6], "expected Turn 1 to emit split tokens instead of the merged token"
+    expected_cached = res1.body["usage"]["prompt_tokens"] + res1.body["usage"]["completion_tokens"] - 1
+
+    res2 = server.make_request("POST", "/v1/chat/completions", data={
+        "max_tokens": 4,
+        "temperature": 0.0,
+        "messages": [
+            {"role": "system", "content": "Book"},
+            {"role": "user", "content": "Hey"},
+            {"role": "assistant", "content": assistant_reply},
+            {"role": "user", "content": "Continue"},
+        ],
+    })
+    assert res2.status_code == 200
+    cached_tokens = res2.body["usage"]["prompt_tokens_details"]["cached_tokens"]
+    assert cached_tokens >= expected_cached - 1, (
+        f"KV cache truncated on multi-turn re-tokenization: expected >= {expected_cached - 1} cached tokens, "
+        f"got {cached_tokens} ({expected_cached - cached_tokens} cached tokens discarded)"
+    )
+
 @pytest.mark.parametrize(
     "system_prompt,user_prompt,max_tokens,re_content,n_prompt,n_predicted,finish_reason",
     [
