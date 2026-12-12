@@ -292,6 +292,9 @@ public:
 private:
     llm_graph_result * get_gf_res_prev();
 
+    // let the devices look at a new graph before it is scheduled
+    void graph_preprocess(ggml_cgraph * gf);
+
     llm_graph_params graph_params(
                         llm_graph_result * res,
                       const llama_ubatch & ubatch,
