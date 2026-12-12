@@ -820,8 +820,12 @@ static bool htp_lower_is_seed_owner(const htp_opnode & owner, const ggml_tensor 
         case HTP_OP_RMS_NORM_MUL_GLU:
         case HTP_OP_REPEAT:
             return true;
-        case HTP_OP_SSM_CONV:
-            return owner.outputs[0] == root;
+        case HTP_OP_SSM_CONV: {
+            const auto * kp = owner.kparams<htp_ssm_conv_kernel_params>();
+            const bool is_state = (kp->flags & HTP_SSM_CONV_FLAG_HAS_DST_STATE) &&
+                                  owner.outputs.size() > 1 && owner.outputs[1] == root;
+            return !is_state;
+        }
         case HTP_OP_GET_ROWS:
             return owner.inputs[0]->type != GGML_TYPE_F32 || ggml_hexagon_tensor_is_tiled(owner.inputs[0]);
         default:
@@ -955,8 +959,13 @@ struct htp_lower_ctx {
         if (owner->opcode == HTP_OP_GATED_DELTA_NET && !safe_gdn_output(*owner, r)) {
             return false;
         }
-        if (owner->opcode == HTP_OP_SSM_CONV && r != owner->outputs[0]) {
-            return false;
+        if (owner->opcode == HTP_OP_SSM_CONV) {
+            const auto * kp = owner->kparams<htp_ssm_conv_kernel_params>();
+            const bool is_state = (kp->flags & HTP_SSM_CONV_FLAG_HAS_DST_STATE) &&
+                                  owner->outputs.size() > 1 && r == owner->outputs[1];
+            if (is_state) {
+                return false;
+            }
         }
         if (out_owner) {
             *out_owner = owner;
