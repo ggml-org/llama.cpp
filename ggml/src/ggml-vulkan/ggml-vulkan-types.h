@@ -933,6 +933,9 @@ struct vk_device_struct {
 
     bool serialize_submissions {};
 
+    // wait for the whole graph by polling the fence instead of sleeping in waitForFences
+    bool spin_wait {};
+
     const ggml_cgraph * diag_cgraph {};
     int diag_prev_start = -1;
     int diag_prev_end = -1;
