@@ -269,6 +269,8 @@ struct ggml_backend_opencl_device_context {
     std::regex *opfilter = nullptr; // regex of ops to not claim
     std::string opfilter_str = ""; // regex string for opfilter
     size_t global_mem_size = 0;
+    size_t alignment = 0;
+    size_t max_alloc_size = 0;
 };
 
 // Lazily-compiled flash-attention kernels and their per-(dk,dv) tile metadata.
