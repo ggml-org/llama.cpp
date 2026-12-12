@@ -67,6 +67,14 @@ public:
     // llama_kv_cache_dsa_iswa specific API
     //
 
+    struct dfly_row {
+        std::vector<float> hidden;
+        std::map<int32_t, std::vector<int32_t>> picks;
+    };
+
+    std::map<std::pair<llama_seq_id, llama_pos>, dfly_row> dfly_rows;
+    void discard_dfly_rows(llama_seq_id seq_id, llama_pos first);
+
     llama_kv_cache_dsa * get_dsa() const;
     llama_kv_cache     * get_swa() const;
 

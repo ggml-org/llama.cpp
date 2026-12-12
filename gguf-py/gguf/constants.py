@@ -169,6 +169,9 @@ class Keys:
         HIDDEN_ACT                        = "{arch}.hidden_activation"
         DENSE_FEAT_IN_SIZE                = "{arch}.{dense}_feat_in"
         DENSE_FEAT_OUT_SIZE               = "{arch}.{dense}_feat_out"
+        KIND                              = "{arch}.kind"
+        TARGET_KV_LAYERS                  = "{arch}.target_kv_layers"
+        TARGET_INDEX_LAYERS               = "{arch}.target_index_layers"
         TARGET_LAYERS                     = "{arch}.target_layers"
         TARGET_HIDDEN_SIZE                = "{arch}.target_hidden_size"
         BLOCK_SIZE                        = "{arch}.block_size"
@@ -1574,6 +1577,28 @@ class MODEL_TENSOR(IntEnum):
     DFLASH_ATTN_K_CTX      = auto()  # per-layer context K projection
     DFLASH_ATTN_V_CTX      = auto()  # per-layer context V projection
     DFLASH_ATTN_K_CTX_NORM = auto()
+    DFLY_MTP_ENORM           = auto()
+    DFLY_MTP_HNORM           = auto()
+    DFLY_MTP_EH_PROJ         = auto()
+    DFLY_MTP_GATE            = auto()
+    DFLY_HC_HNORM            = auto()
+    DFLY_HC_ENORM            = auto()
+    DFLY_HC_GATE             = auto()
+    DFLY_HC_UP               = auto()
+    DFLY_HC_DOWN             = auto()
+    DFLY_CORR_QA             = auto()
+    DFLY_CORR_QNORM          = auto()
+    DFLY_CORR_QB             = auto()
+    DFLY_CORR_KV             = auto()
+    DFLY_CORR_KNORM          = auto()
+    DFLY_CORR_KVB            = auto()
+    DFLY_CORR_OUT            = auto()
+    DFLY_CORR_SINKS          = auto()
+    DFLY_BLOCK_SINKS         = auto()
+    DFLY_BLOCK_GATE          = auto()
+    DFLY_BLOCK_REL_BIAS      = auto()
+    DFLY_BLOCK_GATE_BIAS     = auto()
+    DFLY_COMBINE_NORM        = auto()
     LILICORR_TOKEN_PROJ           = auto()
     LILICORR_PASS_HIDDEN_PROJ     = auto()
     LILICORR_SLOT_EMBD            = auto()
@@ -2651,6 +2676,28 @@ TENSOR_NAMES: dict[MODEL_TENSOR, str] = {
     MODEL_TENSOR.DFLASH_ATTN_K_CTX:         "blk.{bid}.attn_k_ctx",
     MODEL_TENSOR.DFLASH_ATTN_V_CTX:         "blk.{bid}.attn_v_ctx",
     MODEL_TENSOR.DFLASH_ATTN_K_CTX_NORM:    "blk.{bid}.attn_k_ctx_norm",
+    MODEL_TENSOR.DFLY_MTP_ENORM:            "fusion.enorm",
+    MODEL_TENSOR.DFLY_MTP_HNORM:            "fusion.hnorm",
+    MODEL_TENSOR.DFLY_MTP_EH_PROJ:          "fusion.eh_proj",
+    MODEL_TENSOR.DFLY_MTP_GATE:             "fusion.gate",
+    MODEL_TENSOR.DFLY_HC_HNORM:             "corr.hidden_norm",
+    MODEL_TENSOR.DFLY_HC_ENORM:             "corr.embed_norm",
+    MODEL_TENSOR.DFLY_HC_GATE:              "corr.ffn_gate",
+    MODEL_TENSOR.DFLY_HC_UP:                "corr.ffn_up",
+    MODEL_TENSOR.DFLY_HC_DOWN:              "corr.ffn_down",
+    MODEL_TENSOR.DFLY_CORR_QA:              "corr.attn_q_a",
+    MODEL_TENSOR.DFLY_CORR_QNORM:           "corr.attn_q_a_norm",
+    MODEL_TENSOR.DFLY_CORR_QB:              "corr.attn_q_b",
+    MODEL_TENSOR.DFLY_CORR_KV:              "corr.attn_kv",
+    MODEL_TENSOR.DFLY_CORR_KNORM:           "corr.attn_kv_a_norm",
+    MODEL_TENSOR.DFLY_CORR_KVB:             "corr.attn_kv_b",
+    MODEL_TENSOR.DFLY_CORR_OUT:             "corr.attn_output",
+    MODEL_TENSOR.DFLY_CORR_SINKS:           "corr.attn_sinks",
+    MODEL_TENSOR.DFLY_BLOCK_SINKS:          "corr.block_sinks",
+    MODEL_TENSOR.DFLY_BLOCK_GATE:           "corr.block_gate",
+    MODEL_TENSOR.DFLY_BLOCK_REL_BIAS:       "corr.block_rel_bias",
+    MODEL_TENSOR.DFLY_BLOCK_GATE_BIAS:      "corr.block_gate_bias",
+    MODEL_TENSOR.DFLY_COMBINE_NORM:         "blk.{bid}.ffn_combine_norm",
     MODEL_TENSOR.LILICORR_TOKEN_PROJ:                   "lilicorr.token_proj",
     MODEL_TENSOR.LILICORR_PASS_HIDDEN_PROJ:             "lilicorr.pass_hidden_proj",
     MODEL_TENSOR.LILICORR_SLOT_EMBD:                    "lilicorr.slot_embedding",
@@ -6766,6 +6813,29 @@ MODEL_TENSORS: dict[MODEL_ARCH, list[MODEL_TENSOR]] = {
         MODEL_TENSOR.DFLASH_ATTN_K_CTX,
         MODEL_TENSOR.DFLASH_ATTN_V_CTX,
         MODEL_TENSOR.DFLASH_ATTN_K_CTX_NORM,
+        MODEL_TENSOR.ATTN_KV_B,
+        MODEL_TENSOR.DFLY_MTP_ENORM,
+        MODEL_TENSOR.DFLY_MTP_HNORM,
+        MODEL_TENSOR.DFLY_MTP_EH_PROJ,
+        MODEL_TENSOR.DFLY_MTP_GATE,
+        MODEL_TENSOR.DFLY_HC_HNORM,
+        MODEL_TENSOR.DFLY_HC_ENORM,
+        MODEL_TENSOR.DFLY_HC_GATE,
+        MODEL_TENSOR.DFLY_HC_UP,
+        MODEL_TENSOR.DFLY_HC_DOWN,
+        MODEL_TENSOR.DFLY_CORR_QA,
+        MODEL_TENSOR.DFLY_CORR_QNORM,
+        MODEL_TENSOR.DFLY_CORR_QB,
+        MODEL_TENSOR.DFLY_CORR_KV,
+        MODEL_TENSOR.DFLY_CORR_KNORM,
+        MODEL_TENSOR.DFLY_CORR_KVB,
+        MODEL_TENSOR.DFLY_CORR_OUT,
+        MODEL_TENSOR.DFLY_CORR_SINKS,
+        MODEL_TENSOR.DFLY_BLOCK_SINKS,
+        MODEL_TENSOR.DFLY_BLOCK_GATE,
+        MODEL_TENSOR.DFLY_BLOCK_REL_BIAS,
+        MODEL_TENSOR.DFLY_BLOCK_GATE_BIAS,
+        MODEL_TENSOR.DFLY_COMBINE_NORM,
         MODEL_TENSOR.LILICORR_TOKEN_PROJ,
         MODEL_TENSOR.LILICORR_PASS_HIDDEN_PROJ,
         MODEL_TENSOR.LILICORR_SLOT_EMBD,

@@ -1,7 +1,10 @@
+#include "llama-graph.h"
 #include "llama-kv-cache.h"
+#include "llama-kv-cache-dsa-iswa.h"
 #include "llama-model.h"
 
 #include <algorithm>
+#include <cmath>
 #include <numeric>
 #include <string>
 #include <vector>
@@ -103,6 +106,64 @@ int main() {
                 GGML_ASSERT(shared.get_v_scale(0) == source.get_v_scale(2));
                 GGML_ASSERT(shared.get_k_scale(1) == nullptr);
                 GGML_ASSERT(shared.get_v_scale(1) == nullptr);
+            }
+        }
+    }
+
+    {
+        std::unique_ptr<llama_model> model(llama_model_create(LLM_ARCH_HY_V4_FLASH, llama_model_default_params()));
+        init_model(*model, 2);
+        model->hparams.indexer_head_size = 4;
+        model->hparams.n_embd_head_k_swa = 4;
+        model->hparams.n_embd_head_v_swa = 4;
+        model->hparams.is_swa_impl[1] = true;
+        llama_kv_cache_dsa_iswa cache(*model, false, GGML_TYPE_F16, GGML_TYPE_F16,
+                false, false, true, true, 32, 2, 8, nullptr, nullptr, nullptr);
+        for (auto seq : { 0, 1 }) {
+            for (auto pos : { 4, 5 }) {
+                cache.dfly_rows[{seq, pos}].hidden = { float(pos) };
+            }
+        }
+        GGML_ASSERT(cache.seq_rm(0, 5, -1));
+        GGML_ASSERT(cache.dfly_rows.size() == 3 && !cache.dfly_rows.count({0, 5}));
+        GGML_ASSERT(cache.seq_rm(-1, 5, -1));
+        GGML_ASSERT(cache.dfly_rows.size() == 2 && !cache.dfly_rows.count({1, 5}));
+        cache.clear(false);
+        GGML_ASSERT(cache.dfly_rows.empty());
+    }
+
+    {
+        ggml_backend_ptr cpu(ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr));
+        GGML_ASSERT(cpu);
+        llm_graph_result result(64);
+        for (bool need_probs : { true, false }) {
+            result.reset();
+            ggml_tensor * logits[2];
+            for (auto & slot : logits) {
+                slot = ggml_new_tensor_1d(result.get_ctx(), GGML_TYPE_F32, 3);
+                result.add_dfly_output(slot, need_probs);
+            }
+            ggml_build_forward_expand(result.get_gf(), result.t_dfly_tokens);
+            if (need_probs) {
+                ggml_build_forward_expand(result.get_gf(), result.t_dfly_probs);
+            }
+            ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors(result.get_ctx(), cpu.get()));
+            const float inputs[2][3] = { {0, 0, std::log(2.0f)}, {std::log(6.0f), 0, 0} };
+            for (int i = 0; i < 2; ++i) {
+                ggml_backend_tensor_set(logits[i], inputs[i], 0, sizeof(inputs[i]));
+            }
+            GGML_ASSERT(ggml_backend_graph_compute(cpu.get(), result.get_gf()) == GGML_STATUS_SUCCESS);
+            int32_t tokens[2];
+            GGML_ASSERT(ggml_nelements(result.t_dfly_tokens) == 2);
+            ggml_backend_tensor_get(result.t_dfly_tokens, tokens, 0, sizeof(tokens));
+            GGML_ASSERT(tokens[0] == 2 && tokens[1] == 0);
+            if (need_probs) {
+                float probs[2];
+                GGML_ASSERT(ggml_nelements(result.t_dfly_probs) == 2);
+                ggml_backend_tensor_get(result.t_dfly_probs, probs, 0, sizeof(probs));
+                GGML_ASSERT(std::abs(probs[0] - 0.5f) < 1e-5f && std::abs(probs[1] - 0.75f) < 1e-5f);
+            } else {
+                GGML_ASSERT(!result.t_dfly_probs);
             }
         }
     }

@@ -62,6 +62,11 @@ Use `SPEC_METHODS=nightly` for DFlash2 and LiLiCorr, or a comma-separated subset
 verified compact DFlash2 GGUF or compact LiLiCorr checkpoint is available. `SPEC_METHODS=all` runs both
 tiers and downloads about 47.693 GiB.
 
+Use `SPEC_METHODS=dfly2` to test the external Hy4-flash DFly2-B6 on CPU with Flash Attention.
+This separate case needs about 92.0 GiB of pinned GGUFs, or local files named by `HY4_TARGET_GGUF` and
+`HY4_DFLY2_GGUF`. It checks greedy token IDs against the target alone with F16 and Q8_0 KV caches,
+including a prompt beyond the sparse indexer budget.
+
 The `Server (speculative decoding)` workflow runs the compact suite on the dedicated DGX Spark runner for pull requests and pushes to master that change the speculative decoding code, the model files of the speculative methods, the test or the workflow.
 A manual dispatch runs the suite selected by its `spec_methods` input: `compact` (default), `nightly` or `all`.
 It does not use the GitHub Actions cache: the models are kept in the directory of the `SPEC_METHOD_MODEL_DIR` repository variable.

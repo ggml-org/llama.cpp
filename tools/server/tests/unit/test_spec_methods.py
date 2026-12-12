@@ -84,6 +84,17 @@ CASES = [
         min_accept_rate=0.6399,
         min_accept_len=5.40,
     ),
+    SpecCase(
+        name="dfly2",
+        spec_type="draft-dfly2",
+        target=(f"{HF}/Serveurperso/Hy4-flash-GGUF/resolve/464fd7168644641a12baba1bba812bb30ae959e4/"
+                "Hy4-flash-220B-A12B-v1.0-Q2_K_L.gguf"),
+        draft=(f"{HF}/mxxm-t/Hy4-flash-DFly2-GGUF/resolve/e3fd9bea306c793fcce7ff86068e3609884e92c0/"
+               "Hy4-flash-DFly2-Q8_0.gguf"),
+        n_max=5,
+        min_accept_rate=0.01,
+        min_accept_len=1.01,
+    ),
 ]
 
 COMPACT_METHODS = {"mtp", "dflash", "dspark", "eagle3"}
@@ -95,24 +106,34 @@ PROMPTS = [
     "Question: What is the capital of France, and what river flows through it?\nAnswer:",
 ]
 
+# The final DFly2 prompt crosses the target indexer's 2048-token budget.
+DFLY2_PROMPTS = [
+    'def fibonacci(n):\n    """Return the nth Fibonacci number."""\n',
+    "The capital of France is",
+    "The word is blue. " * 420 + "The word is",
+]
+
 N_PREDICT = 128
 
 
 def model_path(file: str) -> str:
-    """Download a pinned GGUF from the consolidated test repository."""
+    """Resolve a pinned model URL or a filename in the consolidated test repository."""
     model_dir = os.environ.get("SPEC_MODEL_DIR", "./tmp")
     os.makedirs(model_dir, exist_ok=True)
     return download_file(
-        f"{HF}/{MODEL_REPO}/resolve/{MODEL_REVISION}/{file}",
-        os.path.join(model_dir, file),
+        file if file.startswith(HF + "/") else f"{HF}/{MODEL_REPO}/resolve/{MODEL_REVISION}/{file}",
+        os.path.join(model_dir, os.path.basename(file)),
     )
 
 
-def make_server(case: SpecCase) -> ServerProcess:
+def make_server(case: SpecCase, cache_type: str | None) -> ServerProcess:
     server = ServerProcess()
     server.model_hf_repo = None
     server.model_hf_file = None
-    server.model_file = model_path(case.target)
+    dfly2 = case.name == "dfly2"
+    target = os.environ.get("HY4_TARGET_GGUF") if dfly2 else None
+    server.model_file = target or model_path(case.target)
+    server.ctk = server.ctv = cache_type
     server.n_ctx = 1024
     server.n_slots = 1
     server.n_gpu_layer = int(os.environ.get("N_GPU_LAYERS", 99))
@@ -122,29 +143,47 @@ def make_server(case: SpecCase) -> ServerProcess:
     server.spec_type = case.spec_type
     server.spec_draft_n_gpu_layer = server.n_gpu_layer
     if case.draft:
-        server.model_draft = model_path(case.draft)
+        draft = os.environ.get("HY4_DFLY2_GGUF") if dfly2 else None
+        server.model_draft = draft or model_path(case.draft)
     if case.n_max:
         server.spec_draft_n_max = case.n_max
+    if dfly2:
+        server.n_gpu_layer = server.spec_draft_n_gpu_layer = 0
+        server.n_ctx = 3072
+        server.n_batch = 64
+        # Q8_0 target logits can change with the verification batch shape.
+        server.n_ubatch = 1 if cache_type == "q8_0" else 64
     return server
 
 
-def generate(server: ServerProcess) -> list[list[int]]:
+def generate(server: ServerProcess, case: SpecCase) -> list[list[int]]:
+    dfly2 = case.name == "dfly2"
+    prompts = DFLY2_PROMPTS if dfly2 else PROMPTS
+    n_predict = 24 if dfly2 else N_PREDICT
     outputs = []
-    for prompt in PROMPTS:
+    for prompt in prompts:
         res = server.make_request(
             "POST",
             "/completion",
+            timeout=900,
             data={
                 "prompt": prompt,
                 "temperature": 0.0,
                 "top_k": 1,
                 "seed": 42,
-                "n_predict": N_PREDICT,
+                "n_predict": n_predict,
+                "ignore_eos": dfly2,
                 "cache_prompt": False,
                 "return_tokens": True,
             },
         )
         assert res.status_code == 200
+        if dfly2:
+            assert len(res.body["tokens"]) == n_predict
+            if prompt == DFLY2_PROMPTS[-1]:
+                assert res.body["timings"]["prompt_n"] > 2048
+            if server.model_draft:
+                assert res.body["timings"]["draft_n_accepted"] > 0
         outputs.append(res.body["tokens"])
     return outputs
 
@@ -169,7 +208,7 @@ def selected_cases():
     if not wanted:
         return []
     aliases = {
-        "all": {case.name for case in CASES},
+        "all": COMPACT_METHODS | NIGHTLY_METHODS,
         "compact": COMPACT_METHODS,
         "nightly": NIGHTLY_METHODS,
     }
@@ -184,12 +223,25 @@ def selected_cases():
 
 @pytest.mark.heavy
 @pytest.mark.slow
-@pytest.mark.parametrize("case", selected_cases(), ids=lambda c: c.name)
-def test_spec_method(case: SpecCase):
-    server = make_server(case)
+@pytest.mark.parametrize("case,cache_type", [
+    pytest.param(case, cache_type, id=f"{case.name}-{cache_type}" if cache_type else case.name)
+    for case in selected_cases()
+    for cache_type in (("f16", "q8_0") if case.name == "dfly2" else (None,))
+])
+def test_spec_method(case: SpecCase, cache_type: str | None):
+    server = make_server(case, cache_type)
+    baseline = None
+    if case.name == "dfly2":
+        reference = make_server(case, cache_type)
+        reference.model_draft = reference.spec_type = None
+        try:
+            reference.start(timeout_seconds=1800)
+            baseline = generate(reference, case)
+        finally:
+            reference.stop()
     try:
         server.start(timeout_seconds=1800)
-        outputs = generate(server)
+        outputs = generate(server, case)
         m = spec_metrics(server)
     finally:
         server.stop()
@@ -201,6 +253,8 @@ def test_spec_method(case: SpecCase):
         f"steps={m['drafts']:.0f} accept_rate={accept_rate:.4f} accept_len={accept_len:.4f}"
     )
 
+    if baseline is not None:
+        assert outputs == baseline
     assert all(outputs), f"{case.name}: at least one request returned no tokens"
     assert m["draft_tokens"] > 0, f"{case.name}: no tokens were drafted"
     assert m["drafts"] > 0, f"{case.name}: no speculative verification steps ran"

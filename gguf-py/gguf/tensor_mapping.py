@@ -233,6 +233,27 @@ class TensorNameMap:
         MODEL_TENSOR.RES_SCALE_IN: (
             "model.input_hidden_states",  # zaya1
         ),
+        MODEL_TENSOR.DFLY_MTP_ENORM: ("model.mtp_fusion.enorm",),
+        MODEL_TENSOR.DFLY_MTP_HNORM: ("model.mtp_fusion.hnorm",),
+        MODEL_TENSOR.DFLY_MTP_EH_PROJ: ("model.mtp_fusion.eh_proj",),
+        MODEL_TENSOR.DFLY_MTP_GATE: ("model.mtp_fusion.gate",),
+        MODEL_TENSOR.DFLY_HC_HNORM: ("model.hidden_correction.hidden_norm",),
+        MODEL_TENSOR.DFLY_HC_ENORM: ("model.hidden_correction.embed_norm",),
+        MODEL_TENSOR.DFLY_HC_GATE: ("model.hidden_correction.gate_proj",),
+        MODEL_TENSOR.DFLY_HC_UP: ("model.hidden_correction.up_proj",),
+        MODEL_TENSOR.DFLY_HC_DOWN: ("model.hidden_correction.down_proj",),
+        MODEL_TENSOR.DFLY_CORR_QA: ("model.hidden_correction.attention.q_in",),
+        MODEL_TENSOR.DFLY_CORR_QNORM: ("model.hidden_correction.attention.q_a_layernorm",),
+        MODEL_TENSOR.DFLY_CORR_QB: ("model.hidden_correction.attention.q_b_proj",),
+        MODEL_TENSOR.DFLY_CORR_KV: ("model.hidden_correction.attention.kv_in",),
+        MODEL_TENSOR.DFLY_CORR_KNORM: ("model.hidden_correction.attention.kv_a_layernorm",),
+        MODEL_TENSOR.DFLY_CORR_KVB: ("model.hidden_correction.attention.kv_b_proj",),
+        MODEL_TENSOR.DFLY_CORR_OUT: ("model.hidden_correction.attention.o_proj",),
+        MODEL_TENSOR.DFLY_CORR_SINKS: ("model.hidden_correction.attention.learnable_sink_param",),
+        MODEL_TENSOR.DFLY_BLOCK_SINKS: ("model.hidden_correction.attention.block_sink",),
+        MODEL_TENSOR.DFLY_BLOCK_GATE: ("model.hidden_correction.attention.block_gate",),
+        MODEL_TENSOR.DFLY_BLOCK_REL_BIAS: ("model.hidden_correction.attention.block_rel_bias",),
+        MODEL_TENSOR.DFLY_BLOCK_GATE_BIAS: ("model.hidden_correction.attention.block_gate_bias",),
     }
 
     block_mappings_cfg: dict[MODEL_TENSOR, tuple[str, ...]] = {
@@ -680,6 +701,8 @@ class TensorNameMap:
             "model.layers.{bid}.post_ffn_norm",               # lfm3
             "model.layers.{bid}.post_feedforward_norm",       # domynedge
         ),
+
+        MODEL_TENSOR.DFLY_COMBINE_NORM: ("model.layers.{bid}.mlp.combine_output_norm",),
 
         MODEL_TENSOR.FFN_POST_NORM_1: (
             "model.layers.{bid}.post_feedforward_layernorm_1", # gemma4
