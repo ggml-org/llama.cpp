@@ -11,6 +11,11 @@
 // llama_memory_hybrid_idx
 //
 
+// A sequence edit can mark every pool of the k-pool cache for re-pooling; gathering them in a single step
+// would size the compute buffers by the cache length, so the indexers re-pool in bounded chunks.
+// LLAMA_KPOOL_REPOOL_CHUNK=0 restores the single-step path; the default is an internal constant.
+uint32_t llama_memory_hybrid_idx_kpool_chunk();
+
 // llama_memory_hybrid plus a third cache with one indexer key per token, for block-sparse attention (qwen4exp QSA)
 // the indexer is a side buffer over the attention cells: same size, padding, streams and slots, so cell j is one token in both
 

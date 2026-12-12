@@ -8,9 +8,20 @@
 #include <algorithm>
 #include <cassert>
 #include <cmath>
+#include <cstdlib>
 #include <iterator>
 #include <stdexcept>
 #include <type_traits>
+
+uint32_t llama_memory_hybrid_idx_kpool_chunk() {
+    // the whole cache after a sequence edit, a few blocks for a decode step
+    static const uint32_t n_chunk = []() {
+        const char * v = getenv("LLAMA_KPOOL_REPOOL_CHUNK");
+        const int64_t  n = v ? atoll(v) : 4096;
+        return n > 0 ? (uint32_t) n : 0;
+    }();
+    return n_chunk;
+}
 
 //
 // llama_memory_hybrid_idx
