@@ -323,7 +323,7 @@
 		<SettingsChatFieldsInset fields={fields.slice(splitAt)} {localConfig} {onConfigChange} />
 	</div>
 {:else}
-	<div class="space-y-6">
+	<div class="space-y-5">
 		<SettingsChatFields fields={fields.slice(0, splitAt)} {localConfig} {onConfigChange} />
 
 		{#if showPickers}

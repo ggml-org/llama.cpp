@@ -146,6 +146,9 @@ struct task_result_state {
     bool thinking_block_started = false;
     bool text_block_started = false;
 
+    // transcriptions API: true if a non-space char was sent
+    bool asr_text_started = false;
+
     // for OpenAI Responses streaming API
     bool oai_resp_created = false;
     const std::string oai_resp_id;
@@ -512,6 +515,7 @@ struct server_task_result_cmpl_partial : server_task_result {
     // Streaming state copied from task_result_state for this chunk
     bool thinking_block_started = false;
     bool text_block_started     = false;
+    bool asr_text_started       = false;
 
     // for OpenAI Responses API
     bool oai_resp_created = false;

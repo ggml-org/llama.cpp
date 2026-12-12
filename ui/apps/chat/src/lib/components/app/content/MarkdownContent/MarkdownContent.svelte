@@ -660,7 +660,7 @@
 
 <MarkdownSurface
 	bind:ref={containerRef}
-	class="{className}{settingsStore.config[SETTINGS_KEYS.FULL_HEIGHT_CODE_BLOCKS]
+	class="{className}{settingsStore.config[SETTINGS_KEYS.FULL_HEIGHT_BLOCKS]
 		? ' full-height-code-blocks'
 		: ''}"
 	onclick={handleContentClick}

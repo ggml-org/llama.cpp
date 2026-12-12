@@ -78,8 +78,9 @@ describe('ChatForm expansion', () => {
 	it('stays expanded while the message has text', async () => {
 		const { isExpanded, toggle, write } = await renderForm();
 
-		await toggle();
+		// an empty form is a single row, without the expand button
 		await write('one\ntwo\nthree\nfour');
+		await toggle();
 		await write('one');
 
 		expect(isExpanded()).toBe(true);

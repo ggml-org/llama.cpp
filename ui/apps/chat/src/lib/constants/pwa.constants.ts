@@ -47,10 +47,6 @@ export const FAVICON_SELECTORS = {
 	SVG_ANY: 'link[rel="icon"][type="image/svg+xml"]'
 } as const;
 
-export const APPLE_ASSETS = {
-	TOUCH_ICON: 'apple-touch-icon-180x180.png'
-} as const;
-
 /**
  * The web app manifest. In the browser APP_NAME follows the env; the manifest plugin runs in
  * Node, where import.meta.env is not set, so it names the manifest with pwaManifest().
@@ -85,13 +81,6 @@ export function pwaManifest(env: Record<string, string | undefined>) {
 	return { ...PWA_MANIFEST, name, short_name: name };
 }
 
-export const PWA_ICON_PATHS = {
-	MASKABLE_512: '/maskable-icon-512x512.png',
-	PWA_64: '/pwa-64x64.png',
-	PWA_192: '/pwa-192x192.png',
-	PWA_512: '/pwa-512x512.png'
-} as const;
-
 /** Apple device dimensions (logical points) and DPR, from Apple HIG. */
 export const APPLE_DEVICES = {
 	'640x1136': { dpr: 2, height: 568, width: 320 }, // iPhone 6/7/8 Plus
@@ -111,8 +100,6 @@ export const APPLE_DEVICES = {
 	'2048x2732': { dpr: 2, height: 1366, width: 1024 } // iPad Pro 12.9"
 } as const;
 
-export type AppleDeviceKey = keyof typeof APPLE_DEVICES;
-
 export const PWA_FILE_PATHS = {
 	LEGACY_SERVICE_WORKER: '/sw.js',
 	MANIFEST: '/manifest.webmanifest',
@@ -127,82 +114,6 @@ export const PWA_MANIFEST_PLUGIN = {
 	ENVIRONMENT: 'client',
 	NAME: 'llamacpp:pwa-manifest'
 } as const;
-
-// Used by the server middleware to skip API key validation.
-// Keep in sync with tools/server/server-http.cpp public_endpoints list.
-
-export const PUBLIC_ENDPOINTS = [
-	'/health',
-	'/v1/health',
-	'/models',
-	'/v1/models',
-	'/props',
-	'/metrics',
-	'/',
-	'/index.html',
-
-	'/favicon.ico',
-	'/favicon-dark.ico',
-	'/favicon.svg',
-	'/favicon-dark.svg',
-	'/pwa-64x64.png',
-	'/pwa-192x192.png',
-	'/pwa-512x512.png',
-	'/maskable-icon-512x512.png',
-	'/apple-touch-icon-180x180.png',
-	'/apple-splash-portrait-640x1136.png',
-	'/apple-splash-landscape-640x1136.png',
-	'/apple-splash-portrait-750x1334.png',
-	'/apple-splash-landscape-750x1334.png',
-	'/apple-splash-portrait-1170x2532.png',
-	'/apple-splash-landscape-1170x2532.png',
-	'/apple-splash-portrait-1179x2556.png',
-	'/apple-splash-landscape-1179x2556.png',
-	'/apple-splash-portrait-1206x2622.png',
-	'/apple-splash-landscape-1206x2622.png',
-	'/apple-splash-portrait-1284x2778.png',
-	'/apple-splash-landscape-1284x2778.png',
-	'/apple-splash-portrait-1290x2796.png',
-	'/apple-splash-landscape-1290x2796.png',
-	'/apple-splash-portrait-1320x2868.png',
-	'/apple-splash-landscape-1320x2868.png',
-	'/apple-splash-portrait-1488x2266.png',
-	'/apple-splash-landscape-1488x2266.png',
-	'/apple-splash-portrait-1640x2360.png',
-	'/apple-splash-landscape-1640x2360.png',
-	'/apple-splash-portrait-1668x2388.png',
-	'/apple-splash-landscape-1668x2388.png',
-	'/apple-splash-portrait-2048x2732.png',
-	'/apple-splash-landscape-2048x2732.png',
-	'/apple-splash-portrait-dark-640x1136.png',
-	'/apple-splash-landscape-dark-640x1136.png',
-	'/apple-splash-portrait-dark-750x1334.png',
-	'/apple-splash-landscape-dark-750x1334.png',
-	'/apple-splash-portrait-dark-1170x2532.png',
-	'/apple-splash-landscape-dark-1170x2532.png',
-	'/apple-splash-portrait-dark-1179x2556.png',
-	'/apple-splash-landscape-dark-1179x2556.png',
-	'/apple-splash-portrait-dark-1206x2622.png',
-	'/apple-splash-landscape-dark-1206x2622.png',
-	'/apple-splash-portrait-dark-1284x2778.png',
-	'/apple-splash-landscape-dark-1284x2778.png',
-	'/apple-splash-portrait-dark-1290x2796.png',
-	'/apple-splash-landscape-dark-1290x2796.png',
-	'/apple-splash-portrait-dark-1320x2868.png',
-	'/apple-splash-landscape-dark-1320x2868.png',
-	'/apple-splash-portrait-dark-1488x2266.png',
-	'/apple-splash-landscape-dark-1488x2266.png',
-	'/apple-splash-portrait-dark-1640x2360.png',
-	'/apple-splash-landscape-dark-1640x2360.png',
-	'/apple-splash-portrait-dark-1668x2388.png',
-	'/apple-splash-landscape-dark-1668x2388.png',
-	'/apple-splash-portrait-dark-2048x2732.png',
-	'/apple-splash-landscape-dark-2048x2732.png',
-	'/manifest.webmanifest',
-	'/service-worker.js',
-	'/sw.js',
-	'/version.json'
-] as const;
 
 export const BUILD_CONFIG = {
 	GUIDE_COMMENT: `

@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { DialogModelNotAvailable } from '#lib/components/app/index.ts';
-	import { APP_NAME, ROUTES, URL_PARAMS } from '#lib/constants/index.ts';
+	import { APP_NAME, ROUTES } from '#lib/constants/index.ts';
+	import { useDeepLinkParams } from '#lib/hooks/use-deep-link-params.svelte.ts';
 	import { chatStore, conversationsStore, modelsStore } from '#lib/stores/index.ts';
 	import { goto } from '#lib/utils/navigation.ts';
 	import { afterNavigate } from '$app/navigation';
@@ -10,67 +11,13 @@
 	let chatId = $derived(page.params.id);
 	let currentChatId: string | undefined = undefined;
 
-	// URL parameters for prompt and model selection
-	let qParam = $derived(page.url.searchParams.get(URL_PARAMS.QUERY));
-	let modelParam = $derived(page.url.searchParams.get(URL_PARAMS.MODEL));
-
-	// Dialog state for model not available error
-	let showModelNotAvailable = $state(false);
-	let requestedModelName = $state('');
-	let availableModelNames = $derived(modelsStore.models.map((m) => m.model));
+	const deepLink = useDeepLinkParams((query) => chatStore.sendMessage(query));
 
 	// Track if URL params have been processed for this chat
 	let urlParamsProcessed = $state(false);
 
-	/**
-	 * Clear URL params after message is sent to prevent re-sending on refresh
-	 */
-	function clearUrlParams() {
-		const url = new URL(page.url.href);
-
-		url.searchParams.delete(URL_PARAMS.QUERY);
-		url.searchParams.delete(URL_PARAMS.MODEL);
-
-		goto(url.toString(), { replace: true, shallow: true });
-	}
-
 	async function handleUrlParams() {
-		// Ensure models are loaded first
-		await modelsStore.fetch();
-
-		// Handle model parameter - select model if provided
-		if (modelParam) {
-			const model = modelsStore.findModelByName(modelParam);
-
-			if (model) {
-				try {
-					await modelsStore.selectModelById(model.id);
-				} catch (error) {
-					console.error('Failed to select model:', error);
-					requestedModelName = modelParam;
-					showModelNotAvailable = true;
-
-					return;
-				}
-			} else {
-				// Model not found - show error dialog
-				requestedModelName = modelParam;
-				showModelNotAvailable = true;
-
-				return;
-			}
-		}
-
-		// Handle ?q= parameter - send message in current conversation
-		if (qParam !== null) {
-			await chatStore.sendMessage(qParam);
-			// Clear URL params after message is sent
-			clearUrlParams();
-		} else if (modelParam) {
-			// Clear params even if no message was sent (just model selection)
-			clearUrlParams();
-		}
-
+		await deepLink.handle();
 		urlParamsProcessed = true;
 	}
 
@@ -89,7 +36,7 @@
 			if (conversationsStore.activeConversation?.id === chatId) {
 				void chatStore.discoverActiveStream(chatId);
 
-				if ((qParam !== null || modelParam !== null) && !urlParamsProcessed) {
+				if (deepLink.hasParams && !urlParamsProcessed) {
 					handleUrlParams();
 				}
 
@@ -111,7 +58,7 @@
 				// a message queued here may have finished its turn while another chat was open
 				await chatStore.flushPendingMessage(chatId);
 
-				if ((qParam !== null || modelParam !== null) && !urlParamsProcessed) {
+				if (deepLink.hasParams && !urlParamsProcessed) {
 					await handleUrlParams();
 				}
 			})();
@@ -142,7 +89,7 @@
 </svelte:head>
 
 <DialogModelNotAvailable
-	bind:open={showModelNotAvailable}
-	availableModels={availableModelNames}
-	modelName={requestedModelName}
+	bind:open={deepLink.showModelNotAvailable}
+	availableModels={deepLink.availableModelNames}
+	modelName={deepLink.requestedModelName}
 />
