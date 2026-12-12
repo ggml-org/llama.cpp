@@ -1948,7 +1948,7 @@ llm_graph_amax_src1 llm_graph_context::build_amax_src1_f16(
 
     const int64_t n_embd = cur->ne[0];
 
-    // amax = max|cur| along the rows for each [expert, token] -> [1, n_expert, n_tokens]
+    // amax = max|cur| along ne[0] -> [1, n_tokens] (2D) or [1, n_expert, n_tokens] (3D)
     ggml_tensor * ab = ggml_abs(ctx0, cur);
     ggml_tensor * amax = ggml_pool_1d(ctx0, ab, GGML_OP_POOL_MAX, n_embd, n_embd, 0);
 
@@ -2350,7 +2350,21 @@ ggml_tensor * llm_graph_context::build_ffn(
     }
 
     if (down) {
+        // TODO: same stopgap as build_moe_ffn() [TAG_MOE_AMAX_SCALE]; remove once all backends support BF16/F32 src1 for quantized MUL_MAT
+        const bool use_amax = arch == LLM_ARCH_ERGO;
+
+        llm_graph_amax_src1 amax_src1 = { nullptr, nullptr };
+
+        if (use_amax) {
+            amax_src1 = build_amax_src1_f16(cur);
+            cur = amax_src1.res;
+        }
+
         cur = build_lora_mm(down, cur);
+
+        if (amax_src1.scale_s) {
+            cur = ggml_mul(ctx0, cur, amax_src1.scale_s);
+        }
     }
 
     if (down_b) {
