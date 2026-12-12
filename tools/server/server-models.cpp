@@ -1857,39 +1857,18 @@ void server_models::wait(std::unique_lock<std::mutex> & lk, const std::string & 
     });
 }
 
-bool server_models::ensure_model_ready(const std::string & name, const std::function<bool()> & should_stop) {
-    auto meta = get_meta(name);
-    if (!meta.has_value()) {
-        throw std::runtime_error("model name=" + name + " is not found");
-    }
-    bool stopping;
-    {
-        std::lock_guard<std::mutex> lk(mutex);
-        stopping = stopping_models.count(name) > 0;
-    }
-    if (!stopping && meta->is_ready()) {
-        return false; // ready for taking requests
-    }
-    if (!stopping && meta->status == SERVER_MODEL_STATUS_SLEEPING) {
-        return false; // child is sleeping but still running; new request will wake it up
-    }
-
+void server_models::wait_ready(std::unique_lock<std::mutex> & lk, const std::string & name, const std::function<bool()> & should_stop) {
     bool queued   = false;
     bool did_load = false;
-    {
-        std::unique_lock<std::mutex> lk(mutex);
-        auto it = mapping.find(name);
-        if (it != mapping.end() && it->second.meta.status == SERVER_MODEL_STATUS_UNLOADED) {
-            // the queue entry protects the model from eviction until its waiters leave
-            sched->join(lk, name);
-            sched->tick(lk);
-            queued = true;
-        }
+    if (mapping[name].meta.status == SERVER_MODEL_STATUS_UNLOADED) {
+        // the queue entry protects the model from eviction until its waiters leave
+        sched->join(lk, name);
+        sched->tick(lk);
+        queued = true;
     }
 
     // while queued, this is also where the load happens: the head of the queue does it
     SRV_INF("waiting until model name=%s is fully loaded...\n", name.c_str());
-    std::unique_lock<std::mutex> lk(mutex);
     auto leave_queue = [this, &queued, &lk, &name]() {
         if (queued) {
             sched->leave(lk, name);
@@ -1972,30 +1951,50 @@ bool server_models::ensure_model_ready(const std::string & name, const std::func
         throw;
     }
     leave_queue();
-
-    return true;
 }
 
-server_http_res_ptr server_models::proxy_request(const server_http_req & req, const std::string & method, const std::string & name, bool update_last_used, bool detached) {
-    auto meta = get_meta(name);
-    if (!meta.has_value()) {
+server_model_meta server_models::acquire(const std::string & name, bool update_last_used, bool autoload, const std::function<bool()> & should_stop, bool * waited) {
+    std::unique_lock<std::mutex> lk(mutex);
+    auto it = mapping.find(name);
+    if (it == mapping.end()) {
         throw std::runtime_error("model name=" + name + " is not found");
     }
-    if (!meta->is_running()) {
+    // a sleeping child is still running, the request wakes it up
+    if (autoload && (stopping_models.count(name) || !it->second.meta.is_ready_or_sleep())) {
+        wait_ready(lk, name, should_stop);
+        if (waited) {
+            *waited = true;
+        }
+        it = mapping.find(name);
+    }
+    if (it == mapping.end() || stopping_models.count(name) || !it->second.meta.is_running()) {
         throw std::invalid_argument("model name=" + name + " is not running");
     }
-    {
-        std::unique_lock<std::mutex> lk(mutex);
-        if (update_last_used) {
-            mapping[name].meta.last_used = ggml_time_ms();
-        }
-        mapping[name].req_count++;
+    if (update_last_used) {
+        it->second.meta.last_used = ggml_time_ms();
     }
+    it->second.req_count++;
+    return it->second.meta;
+}
+
+void server_models::release(const std::string & name) {
+    std::unique_lock<std::mutex> lk(mutex);
+    auto it = mapping.find(name);
+    if (it != mapping.end() && it->second.req_count > 0) {
+        it->second.req_count--;
+        if (it->second.req_count == 0) {
+            sched->tick(lk);
+        }
+    }
+}
+
+server_http_res_ptr server_models::proxy_request(const server_http_req & req, const std::string & method, const server_model_meta & meta, bool detached) {
+    const std::string name = meta.name;
     if (debug_fake_timing) {
         // sleep after req_count++, so the model counts as busy while we wait here
         std::this_thread::sleep_for(std::chrono::seconds(2));
     }
-    SRV_TRC("proxying request to model %s on port %d\n", name.c_str(), meta->port);
+    SRV_TRC("proxying request to model %s on port %d\n", name.c_str(), meta.port);
     std::string proxy_path = req.path;
     if (!req.query_string.empty()) {
         proxy_path += '?' + req.query_string;
@@ -2004,7 +2003,7 @@ server_http_res_ptr server_models::proxy_request(const server_http_req & req, co
             method,
             "http",
             CHILD_ADDR,
-            meta->port,
+            meta.port,
             proxy_path,
             child_request_headers(req.headers),
             req.body,
@@ -2018,20 +2017,13 @@ server_http_res_ptr server_models::proxy_request(const server_http_req & req, co
             );
 
     proxy->cleanup = [this, name]() {
-        std::unique_lock<std::mutex> lk(mutex);
-        auto it = mapping.find(name);
-        if (it != mapping.end() && it->second.req_count > 0) {
-            it->second.req_count--;
-            if (it->second.req_count == 0) {
-                sched->tick(lk);
-            }
-        }
+        release(name);
     };
 
     return proxy;
 }
 
-void server_models::proxy_ws(const server_http_req & req, server_http_context::ws_conn & conn, const std::string & name) {
+void server_models::proxy_ws(const server_http_req & req, server_http_context::ws_conn & conn, const std::string & name, bool autoload) {
     auto send_error = [&conn](const std::string & message) {
         conn.send(safe_json_to_str(json {
             {"type", "error"},
@@ -2040,19 +2032,16 @@ void server_models::proxy_ws(const server_http_req & req, server_http_context::w
         conn.close();
     };
 
-    auto meta = get_meta(name);
-    if (!meta.has_value() || !meta->is_running()) {
-        send_error("model name=" + name + " is not running");
+    server_model_meta meta;
+    try {
+        meta = acquire(name, true, autoload, req.should_stop);
+    } catch (const std::exception & e) {
+        send_error(e.what());
         return;
     }
-    {
-        std::unique_lock<std::mutex> lk(mutex);
-        mapping[name].meta.last_used = ggml_time_ms();
-        mapping[name].req_count++;
-    }
-    SRV_TRC("proxying websocket to model %s on port %d\n", name.c_str(), meta->port);
+    SRV_TRC("proxying websocket to model %s on port %d\n", name.c_str(), meta.port);
 
-    std::string url = std::string("ws://") + CHILD_ADDR + ":" + std::to_string(meta->port) + req.path;
+    std::string url = std::string("ws://") + CHILD_ADDR + ":" + std::to_string(meta.port) + req.path;
     if (!req.query_string.empty()) {
         url += '?' + req.query_string;
     }
@@ -2097,14 +2086,7 @@ void server_models::proxy_ws(const server_http_req & req, server_http_context::w
         }
     }
 
-    std::unique_lock<std::mutex> lk(mutex);
-    auto it = mapping.find(name);
-    if (it != mapping.end() && it->second.req_count > 0) {
-        it->second.req_count--;
-        if (it->second.req_count == 0) {
-            sched->tick(lk);
-        }
-    }
+    release(name);
 }
 
 void server_models::handle_child_state(const std::string & name, server_role_type role, const std::string & raw_input) {
@@ -2409,10 +2391,8 @@ void server_models_routes::init_routes() {
         if (!router_validate_model(name, models, autoload, error_res)) {
             return error_res;
         }
-        if (autoload) {
-            models.ensure_model_ready(name, req.should_stop);
-        }
-        return models.proxy_request(req, method, name, false);
+        auto meta = models.acquire(name, false, autoload, req.should_stop);
+        return models.proxy_request(req, method, meta);
     };
 
     this->proxy_ws = [this](const server_http_req & req, server_http_context::ws_conn & conn) {
@@ -2427,10 +2407,7 @@ void server_models_routes::init_routes() {
             conn.close();
             return;
         }
-        if (autoload) {
-            models.ensure_model_ready(name, req.should_stop);
-        }
-        models.proxy_ws(req, conn, name);
+        models.proxy_ws(req, conn, name, autoload);
     };
 
     this->proxy_post = [this](const server_http_req & req) {
@@ -2450,8 +2427,10 @@ void server_models_routes::init_routes() {
         uint64_t ticket = models.conv_models.remember(conv_id, name);
         // a dead socket must not cancel a session request, only a stop does (checked right below)
         auto should_stop = ticket == 0 ? req.should_stop : nullptr;
-        bool waited = autoload && models.ensure_model_ready(name, should_stop);
+        bool waited = false;
+        auto meta = models.acquire(name, true, autoload, should_stop, &waited); // update last usage for POST request only
         if (ticket != 0 && !models.conv_models.alive(conv_id, ticket)) {
+            models.release(name);
             SRV_INF("request for conv_id=%s cancelled while model name=%s was loading\n",
                     conv_id.c_str(), name.c_str());
             res_err(error_res, format_error_response(
@@ -2461,7 +2440,7 @@ void server_models_routes::init_routes() {
         // a session request that waited for a load detaches from the client socket: the
         // client may have dropped during the wait (page reload) and the session buffer must
         // still receive the generation for a later resume
-        return models.proxy_request(req, method, name, true, waited && ticket != 0); // update last usage for POST request only
+        return models.proxy_request(req, method, meta, waited && ticket != 0);
     };
 
     this->post_router_models_load = [this](const server_http_req & req) {
