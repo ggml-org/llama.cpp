@@ -12,29 +12,158 @@ struct mrope_sections {
     int v[4];
 };
 
-static __device__ float rope_yarn_ramp(const float low, const float high, const int i0) {
-    const float y = (i0 / 2 - low) / max(0.001f, high - low);
-    return 1.0f - min(1.0f, max(0.0f, y));
+// Pure-FP32 double-float (hi + lo) pair for long-context RoPE phase math using __f*_rn intrinsics so -use_fast_math cannot contract error-free transformations.
+struct rope_df {
+    float hi;
+    float lo;
+};
+
+static inline rope_df rope_df_from_double(double v) {
+    const float hi = (float) v;
+    const float lo = (float) (v - (double) hi);
+    return {hi, lo};
+}
+
+static __device__ __forceinline__ rope_df rope_df_quick_two_sum(float a, float b) {
+    const float s = __fadd_rn(a, b);
+    const float e = __fsub_rn(b, __fsub_rn(s, a));
+    return {s, e};
+}
+
+static __device__ __forceinline__ rope_df rope_df_two_sum(float a, float b) {
+    const float s = __fadd_rn(a, b);
+    const float v = __fsub_rn(s, a);
+    const float e = __fadd_rn(__fsub_rn(a, __fsub_rn(s, v)), __fsub_rn(b, v));
+    return {s, e};
+}
+
+static __device__ __forceinline__ rope_df rope_df_add(rope_df a, rope_df b) {
+    const rope_df s = rope_df_two_sum(a.hi, b.hi);
+    return rope_df_quick_two_sum(s.hi, __fadd_rn(s.lo, __fadd_rn(a.lo, b.lo)));
+}
+
+static __device__ __forceinline__ rope_df rope_df_mul(rope_df a, rope_df b) {
+    const float p_hi = __fmul_rn(a.hi, b.hi);
+    const float p_lo = __fmaf_rn(a.lo, b.hi, __fmaf_rn(a.hi, b.lo, __fmaf_rn(a.hi, b.hi, -p_hi)));
+    return rope_df_quick_two_sum(p_hi, p_lo);
+}
+
+static __device__ __forceinline__ rope_df rope_df_mul_f(rope_df a, float b) {
+    const float p_hi = __fmul_rn(a.hi, b);
+    const float p_lo = __fmaf_rn(a.lo, b, __fmaf_rn(a.hi, b, -p_hi));
+    return rope_df_quick_two_sum(p_hi, p_lo);
+}
+
+static __device__ __forceinline__ rope_df rope_df_div_f(rope_df a, float b) {
+    const float q_hi = a.hi / b;
+    const float r_hi = __fmaf_rn(-q_hi, b, a.hi);
+    const float q_lo = __fadd_rn(r_hi, a.lo) / b;
+    return rope_df_quick_two_sum(q_hi, q_lo);
+}
+
+// 2^(j/16) for j = 0..15 as exact (hi, lo) double-float pairs (128 bytes in read-only L1).
+static __device__ const rope_df rope_exp2_tab[16] = {
+    { 1.000000000e+00f,  0.000000000e+00f },
+    { 1.044273734e+00f,  4.833470157e-08f },
+    { 1.090507746e+00f, -1.307753994e-08f },
+    { 1.138788581e+00f,  5.386222313e-08f },
+    { 1.189207077e+00f,  3.797635273e-08f },
+    { 1.241857767e+00f,  4.496838102e-08f },
+    { 1.296839595e+00f, -4.018999533e-08f },
+    { 1.354255557e+00f, -1.012334927e-08f },
+    { 1.414213538e+00f,  2.420323497e-08f },
+    { 1.476826191e+00f, -4.500898854e-08f },
+    { 1.542210817e+00f,  8.070904833e-09f },
+    { 1.610490322e+00f,  9.836217174e-09f },
+    { 1.681792855e+00f, -2.475532668e-08f },
+    { 1.756252170e+00f, -9.235770371e-09f },
+    { 1.834008098e+00f, -1.123927795e-08f },
+    { 1.915206552e+00f,  9.845328108e-09f },
+};
+
+// Compute 2^x in double-float without FP64 instructions.
+static __device__ __forceinline__ rope_df rope_df_exp2(rope_df x) {
+    constexpr float ln2_hi =  6.931471825e-01f;
+    constexpr float ln2_lo = -1.904654212e-09f;
+
+    const float mf   = rintf(x.hi * 16.0f);
+    const int   m    = (int) mf;
+    const int   k    = m >> 4;
+    const int   j    = m & 15;
+    const float f_hi = __fsub_rn(x.hi, mf * 0.0625f);
+
+    float u_hi = __fmul_rn(f_hi, ln2_hi);
+    float u_lo = __fmaf_rn(x.lo, ln2_hi, __fmaf_rn(f_hi, ln2_lo, __fmaf_rn(f_hi, ln2_hi, -u_hi)));
+    const rope_df u = rope_df_two_sum(u_hi, u_lo);
+
+    // |u| <= ln(2)/32 ~= 0.02166, so 5th-order Taylor matches ~42-bit precision.
+    float p = __fmaf_rn(u.hi, 1.0f / 120.0f, 1.0f / 24.0f);
+    p       = __fmaf_rn(u.hi, p, 1.0f / 6.0f);
+    const float u2_hi  = __fmul_rn(u.hi, u.hi);
+    const float u2_lo  = __fmaf_rn(u.hi, u.hi, -u2_hi);
+    const float e_tail = __fmaf_rn(0.5f, u2_lo, __fmaf_rn(u.hi, u.lo, (u2_hi * u.hi) * p));
+    const rope_df e0   = rope_df_two_sum(u.hi, u2_hi * 0.5f);
+    const rope_df e    = rope_df_quick_two_sum(e0.hi, __fadd_rn(e0.lo, __fadd_rn(u.lo, e_tail)));
+
+    const rope_df tab  = rope_exp2_tab[j];
+    const float te_hi  = __fmul_rn(tab.hi, e.hi);
+    const float te_lo  = __fmaf_rn(tab.lo, e.hi, __fmaf_rn(tab.hi, e.lo, __fmaf_rn(tab.hi, e.hi, -te_hi)));
+    const rope_df y0   = rope_df_quick_two_sum(tab.hi, te_hi);
+    const rope_df y    = rope_df_quick_two_sum(y0.hi, __fadd_rn(y0.lo, __fadd_rn(tab.lo, te_lo)));
+
+    const float scale = (k >= -100 && k <= 100) ? __int_as_float((k + 127) << 23) : ldexpf(1.0f, k);
+    return { y.hi * scale, y.lo * scale };
+}
+
+// 3-term Cody-Waite 2*pi reduction (72-bit 2*pi) into [-pi, pi].
+static __device__ __forceinline__ float rope_df_reduce_2pi(rope_df theta) {
+    constexpr float inv_2pi  =  1.591549367e-01f;
+    constexpr float two_pi_0 =  6.283185482e+00f;
+    constexpr float two_pi_1 = -1.748455531e-07f;
+    constexpr float two_pi_2 = -7.105427358e-15f;
+
+    const float kf    = rintf(theta.hi * inv_2pi);
+    const float p0_hi = __fmul_rn(kf, two_pi_0);
+    const float p0_lo = __fmaf_rn(kf, two_pi_0, -p0_hi);
+    float r = __fsub_rn(theta.hi, p0_hi);
+    r       = __fmaf_rn(-kf, two_pi_1, r);
+    return __fadd_rn(r, __fmaf_rn(-kf, two_pi_2, __fsub_rn(theta.lo, p0_lo)));
+}
+
+static __device__ __forceinline__ rope_df rope_df_yarn_ramp(const float low, const float high, const int i0) {
+    const float den = max(0.001f, __fsub_rn(high, low));
+    const float num = __fsub_rn((float) (i0 / 2), low);
+    const rope_df y = rope_df_div_f({ num, 0.0f }, den);
+    if (y.hi <= 0.0f) {
+        return { 1.0f, 0.0f };
+    }
+    if (y.hi >= 1.0f) {
+        return { 0.0f, 0.0f };
+    }
+    return rope_df_add({ 1.0f, 0.0f }, { -y.hi, -y.lo });
 }
 
 // YaRN algorithm based on LlamaYaRNScaledRotaryEmbedding.py from https://github.com/jquesnelle/yarn
 // MIT licensed. Copyright (c) 2023 Jeffrey Quesnelle and Bowen Peng.
 template<bool forward>
 static __device__ void rope_yarn(
-        const float theta_extrap, const float freq_scale, const rope_corr_dims corr_dims, const int64_t i0, const float ext_factor,
+        const rope_df theta_extrap, const float freq_scale, const rope_corr_dims corr_dims, const int64_t i0, const float ext_factor,
         float mscale, float & cos_theta, float & sin_theta) {
     // Get n-d rotational scaling corrected for extrapolation
-    float theta_interp = freq_scale * theta_extrap;
-    float theta = theta_interp;
+    const rope_df theta_interp = (freq_scale == 1.0f) ? theta_extrap : rope_df_mul_f(theta_extrap, freq_scale);
+    rope_df theta = theta_interp;
     if (ext_factor != 0.0f) {
-        float ramp_mix = rope_yarn_ramp(corr_dims.v[0], corr_dims.v[1], i0) * ext_factor;
-        theta = theta_interp * (1 - ramp_mix) + theta_extrap * ramp_mix;
+        const rope_df ramp_mix = rope_df_mul_f(rope_df_yarn_ramp(corr_dims.v[0], corr_dims.v[1], i0), ext_factor);
+        const rope_df one_minus_ramp = rope_df_add({ 1.0f, 0.0f }, { -ramp_mix.hi, -ramp_mix.lo });
+        theta = rope_df_add(rope_df_mul(theta_interp, one_minus_ramp), rope_df_mul(theta_extrap, ramp_mix));
 
         // Get n-d magnitude scaling corrected for interpolation
         mscale *= 1.0f + 0.1f * logf(1.0f / freq_scale);
     }
-    cos_theta = cosf(theta) * mscale;
-    sin_theta = sinf(theta) * mscale;
+    const float theta_red = rope_df_reduce_2pi(theta);
+    sincosf(theta_red, &sin_theta, &cos_theta);
+    cos_theta *= mscale;
+    sin_theta *= mscale;
     if (!forward) {
         sin_theta *= -1.0f;
     }
@@ -59,7 +188,7 @@ static __global__ void rope_norm(const T *            x,
                                  const float          ext_factor,
                                  const float          attn_factor,
                                  const rope_corr_dims corr_dims,
-                                 const float          theta_scale,
+                                 const rope_df        log2_theta_scale,
                                  const float *        freq_factors,
                                  const int64_t *      row_indices,
                                  const int            set_rows_stride,
@@ -107,14 +236,15 @@ static __global__ void rope_norm(const T *            x,
 
     const int iw = i0 - n_offs; // relative idx
 
-    const float theta_base = pos[i2]*powf(theta_scale, iw/2.0f);
-
-    const float freq_factor = has_ff ? freq_factors[iw/2] : 1.0f;
+    rope_df theta_base = rope_df_mul_f(rope_df_exp2(rope_df_mul_f(log2_theta_scale, (float) (iw / 2))), (float) pos[i2]);
+    if constexpr (has_ff) {
+        theta_base = rope_df_div_f(theta_base, freq_factors[iw/2]);
+    }
 
     float cos_theta;
     float sin_theta;
 
-    rope_yarn<forward>(theta_base/freq_factor, freq_scale, corr_dims, iw, ext_factor, attn_factor, cos_theta, sin_theta);
+    rope_yarn<forward>(theta_base, freq_scale, corr_dims, iw, ext_factor, attn_factor, cos_theta, sin_theta);
 
     const float x0 = ggml_cuda_cast<float>(x[ix + 0]);
     const float x1 = ggml_cuda_cast<float>(x[ix + 1]);
@@ -141,7 +271,7 @@ static __global__ void rope_neox(const T *            x,
                                  const float          ext_factor,
                                  const float          attn_factor,
                                  const rope_corr_dims corr_dims,
-                                 const float          theta_scale,
+                                 const rope_df        log2_theta_scale,
                                  const float *        freq_factors,
                                  const int64_t *      row_indices,
                                  const int            set_rows_stride,
@@ -182,14 +312,15 @@ static __global__ void rope_neox(const T *            x,
 
     const int iw = i0 - n_offs; // relative idx
 
-    const float theta_base = pos[i2]*powf(theta_scale, iw/2.0f);
-
-    const float freq_factor = has_ff ? freq_factors[iw/2] : 1.0f;
+    rope_df theta_base = rope_df_mul_f(rope_df_exp2(rope_df_mul_f(log2_theta_scale, (float) (iw / 2))), (float) pos[i2]);
+    if constexpr (has_ff) {
+        theta_base = rope_df_div_f(theta_base, freq_factors[iw/2]);
+    }
 
     float cos_theta;
     float sin_theta;
 
-    rope_yarn<forward>(theta_base/freq_factor, freq_scale, corr_dims, iw, ext_factor, attn_factor, cos_theta, sin_theta);
+    rope_yarn<forward>(theta_base, freq_scale, corr_dims, iw, ext_factor, attn_factor, cos_theta, sin_theta);
 
     // idst/ix point at channel i0/2; the first channel of the rotated pair is n_offs + iw/2 = i0/2 + n_offs/2
     const float x0 = ggml_cuda_cast<float>(x[ix + n_offs/2 + 0]);
@@ -248,7 +379,7 @@ static __global__ void rope_multi(const T *            x,
                                   const float          ext_factor,
                                   const float          attn_factor,
                                   const rope_corr_dims corr_dims,
-                                  const float          theta_scale,
+                                  const rope_df        log2_theta_scale,
                                   const float *        freq_factors,
                                   const mrope_sections sections,
                                   const bool           is_imrope,
@@ -291,14 +422,17 @@ static __global__ void rope_multi(const T *            x,
 
     const int iw = i0 - n_offs; // relative idx
 
-    const float theta_base = pos[rope_mrope_pos_idx(iw, i2, ne02, sections, is_imrope)] * powf(theta_scale, iw / 2.0f);
-
-    const float freq_factor = has_ff ? freq_factors[iw/2] : 1.0f;
+    rope_df theta_base = rope_df_mul_f(
+        rope_df_exp2(rope_df_mul_f(log2_theta_scale, (float) (iw / 2))),
+        (float) pos[rope_mrope_pos_idx(iw, i2, ne02, sections, is_imrope)]);
+    if constexpr (has_ff) {
+        theta_base = rope_df_div_f(theta_base, freq_factors[iw/2]);
+    }
 
     float cos_theta;
     float sin_theta;
 
-    rope_yarn<forward>(theta_base/freq_factor, freq_scale, corr_dims, iw, ext_factor, attn_factor, cos_theta, sin_theta);
+    rope_yarn<forward>(theta_base, freq_scale, corr_dims, iw, ext_factor, attn_factor, cos_theta, sin_theta);
 
     // idst/ix point at channel i0/2; the first channel of the rotated pair is n_offs + iw/2 = i0/2 + n_offs/2
     const float x0 = ggml_cuda_cast<float>(x[ix + n_offs/2 + 0]);
@@ -326,7 +460,7 @@ static __global__ void rope_vision(const T *            x,
                                    const float          ext_factor,
                                    const float          attn_factor,
                                    const rope_corr_dims corr_dims,
-                                   const float          theta_scale,
+                                   const rope_df        log2_theta_scale,
                                    const float *        freq_factors,
                                    const mrope_sections sections) {
     const int i0 = 2*(blockDim.y*blockIdx.y + threadIdx.y);
@@ -349,21 +483,22 @@ static __global__ void rope_vision(const T *            x,
     const int sec_w     = sections.v[1] + sections.v[0];
     const int sector    = (i0 / 2) % sect_dims;
 
-    float theta_base = 0.0;
+    rope_df theta_base = { 0.0f, 0.0f };
     if (sector < sections.v[0]) {
         const int p = sector;
-        theta_base  = pos[i2] * powf(theta_scale, p);
+        theta_base  = rope_df_mul_f(rope_df_exp2(rope_df_mul_f(log2_theta_scale, (float) p)), (float) pos[i2]);
     } else if (sector >= sections.v[0] && sector < sec_w) {
         const int p = sector - sections.v[0];
-        theta_base  = pos[i2 + ne02] * powf(theta_scale, p);
+        theta_base  = rope_df_mul_f(rope_df_exp2(rope_df_mul_f(log2_theta_scale, (float) p)), (float) pos[i2 + ne02]);
     }
-
-    const float freq_factor = has_ff ? freq_factors[i0/2] : 1.0f;
+    if constexpr (has_ff) {
+        theta_base = rope_df_div_f(theta_base, freq_factors[i0/2]);
+    }
 
     float cos_theta;
     float sin_theta;
 
-    rope_yarn<forward>(theta_base/freq_factor, freq_scale, corr_dims, i0, ext_factor, attn_factor, cos_theta, sin_theta);
+    rope_yarn<forward>(theta_base, freq_scale, corr_dims, i0, ext_factor, attn_factor, cos_theta, sin_theta);
 
     const float x0 = ggml_cuda_cast<float>(x[ix + 0]);
     const float x1 = ggml_cuda_cast<float>(x[ix + n_dims]);
@@ -403,16 +538,16 @@ static void rope_norm_cuda(const T *            x,
     const int  n_blocks_x = (ne00 + 2 * CUDA_ROPE_BLOCK_SIZE - 1) / (2 * CUDA_ROPE_BLOCK_SIZE);
     const dim3 block_nums(nr, n_blocks_x, 1);
 
-    const float theta_scale = powf(freq_base, -2.0f / n_dims);
+    const rope_df log2_theta_scale = rope_df_from_double(-2.0 * log2((double) freq_base) / n_dims);
 
     if (freq_factors == nullptr) {
         rope_norm<forward, false><<<block_nums, block_dims, 0, stream>>>(
             x, dst, ne00, ne01, ne02, s01, s02, s03, s1, s2, s3, n_dims, n_offs, pos, freq_scale, ext_factor,
-            attn_factor, corr_dims, theta_scale, freq_factors, row_indices, set_rows_stride, inplace);
+            attn_factor, corr_dims, log2_theta_scale, freq_factors, row_indices, set_rows_stride, inplace);
     } else {
         rope_norm<forward, true><<<block_nums, block_dims, 0, stream>>>(
             x, dst, ne00, ne01, ne02, s01, s02, s03, s1, s2, s3, n_dims, n_offs, pos, freq_scale, ext_factor,
-            attn_factor, corr_dims, theta_scale, freq_factors, row_indices, set_rows_stride, inplace);
+            attn_factor, corr_dims, log2_theta_scale, freq_factors, row_indices, set_rows_stride, inplace);
     }
 }
 
@@ -447,17 +582,17 @@ static void rope_neox_cuda(const T *            x,
     const int  n_blocks_x = (ne00 + 2 * CUDA_ROPE_BLOCK_SIZE - 1) / (2 * CUDA_ROPE_BLOCK_SIZE);
     const dim3 block_nums(nr, n_blocks_x, 1);
 
-    const float theta_scale = powf(freq_base, -2.0f / n_dims);
+    const rope_df log2_theta_scale = rope_df_from_double(-2.0 * log2((double) freq_base) / n_dims);
     const ggml_cuda_kernel_launch_params launch_params = {block_nums, block_dims, 0, stream};
 
     if (freq_factors == nullptr) {
         ggml_cuda_kernel_launch(rope_neox<forward, false, T, D>, launch_params,
             x, dst, ne00, ne01, ne02, s01, s02, s03, s1, s2, s3, n_dims, n_offs, pos, freq_scale, ext_factor,
-            attn_factor, corr_dims, theta_scale, freq_factors, row_indices, set_rows_stride, inplace);
+            attn_factor, corr_dims, log2_theta_scale, freq_factors, row_indices, set_rows_stride, inplace);
     } else {
         ggml_cuda_kernel_launch(rope_neox<forward, true, T, D>, launch_params,
             x, dst, ne00, ne01, ne02, s01, s02, s03, s1, s2, s3, n_dims, n_offs, pos, freq_scale, ext_factor,
-            attn_factor, corr_dims, theta_scale, freq_factors, row_indices, set_rows_stride, inplace);
+            attn_factor, corr_dims, log2_theta_scale, freq_factors, row_indices, set_rows_stride, inplace);
     }
 }
 
@@ -494,18 +629,18 @@ static void rope_multi_cuda(const T *            x,
     const int  n_blocks_x = (ne00 + 2 * CUDA_ROPE_BLOCK_SIZE - 1) / (2 * CUDA_ROPE_BLOCK_SIZE);
     const dim3 block_nums(nr, n_blocks_x, 1);
 
-    const float theta_scale = powf(freq_base, -2.0f / n_dims);
+    const rope_df log2_theta_scale = rope_df_from_double(-2.0 * log2((double) freq_base) / n_dims);
 
     if (freq_factors == nullptr) {
         const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(block_nums, block_dims, 0, stream);
         ggml_cuda_kernel_launch(rope_multi<forward, false, T, D>, launch_params,
             x, dst, ne00, ne01, ne02, s01, s02, s03, s1, s2, s3, n_dims, n_offs, pos, freq_scale, ext_factor,
-            attn_factor, corr_dims, theta_scale, freq_factors, sections, is_imrope, row_indices, set_rows_stride, inplace);
+            attn_factor, corr_dims, log2_theta_scale, freq_factors, sections, is_imrope, row_indices, set_rows_stride, inplace);
     } else {
         const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(block_nums, block_dims, 0, stream);
         ggml_cuda_kernel_launch(rope_multi<forward, true, T, D>, launch_params,
             x, dst, ne00, ne01, ne02, s01, s02, s03, s1, s2, s3, n_dims, n_offs, pos, freq_scale, ext_factor,
-            attn_factor, corr_dims, theta_scale, freq_factors, sections, is_imrope, row_indices, set_rows_stride, inplace);
+            attn_factor, corr_dims, log2_theta_scale, freq_factors, sections, is_imrope, row_indices, set_rows_stride, inplace);
     }
 }
 
@@ -539,16 +674,16 @@ static void rope_vision_cuda(const T *            x,
     // break down (head_dim, heads, seq) into (CUDA_ROPE_BLOCK_SIZE, x, heads * seq)
     // where x ~= ceil(head_dim / CUDA_ROPE_BLOCK_SIZE);
 
-    const float theta_scale = powf(freq_base, -2.0f/n_dims);
+    const rope_df log2_theta_scale = rope_df_from_double(-2.0 * log2((double) freq_base) / n_dims);
 
     if (freq_factors == nullptr) {
         rope_vision<forward, false, T><<<block_nums, block_dims, 0, stream>>>(
             x, dst, ne00, ne01, ne02, s01, s02, s03, s1, s2, s3, n_dims, pos, freq_scale, ext_factor,
-            attn_factor, corr_dims, theta_scale, freq_factors, sections);
+            attn_factor, corr_dims, log2_theta_scale, freq_factors, sections);
     } else {
         rope_vision<forward, true, T><<<block_nums, block_dims, 0, stream>>>(
             x, dst, ne00, ne01, ne02, s01, s02, s03, s1, s2, s3, n_dims, pos, freq_scale, ext_factor,
-            attn_factor, corr_dims, theta_scale, freq_factors, sections);
+            attn_factor, corr_dims, log2_theta_scale, freq_factors, sections);
     }
 }
 
@@ -779,7 +914,7 @@ static __global__ void rms_norm_mul_rope_f32(
         const uint3 mul_nchannels_packed, const uint3 mul_nsamples_packed,
         const int n_dims, const int32_t * pos,
         const float freq_scale, const float ext_factor, const float attn_factor,
-        const rope_corr_dims corr_dims, const float theta_scale,
+        const rope_corr_dims corr_dims, const rope_df log2_theta_scale,
         const float * freq_factors,
         const mrope_sections sections,
         const int64_t * row_indices, const int set_rows_stride,
@@ -841,12 +976,16 @@ static __global__ void rms_norm_mul_rope_f32(
 
                 const int pos_idx = supports_mrope && is_mrope ? rope_mrope_pos_idx(i0, channel, nchannels, sections, is_imrope) : channel;
 
-                const float theta_base  = pos[pos_idx]*powf(theta_scale, i0/2.0f);
-                const float freq_factor = has_ff ? freq_factors[i0/2] : 1.0f;
+                rope_df theta_base = rope_df_mul_f(
+                    rope_df_exp2(rope_df_mul_f(log2_theta_scale, (float) (i0 / 2))),
+                    (float) pos[pos_idx]);
+                if constexpr (has_ff) {
+                    theta_base = rope_df_div_f(theta_base, freq_factors[i0/2]);
+                }
 
                 float cos_theta;
                 float sin_theta;
-                rope_yarn<true>(theta_base/freq_factor, freq_scale, corr_dims, i0, ext_factor, attn_factor, cos_theta, sin_theta);
+                rope_yarn<true>(theta_base, freq_scale, corr_dims, i0, ext_factor, attn_factor, cos_theta, sin_theta);
 
                 dstc[ix0] = ggml_cuda_cast<D>(x0*cos_theta - x1*sin_theta);
                 dstc[ix1] = ggml_cuda_cast<D>(x0*sin_theta + x1*cos_theta);
@@ -882,7 +1021,7 @@ static void rms_norm_mul_rope_cuda(
 
     const dim3 blocks_num(nrows, MIN(nchannels, UINT16_MAX), MIN(nsamples, UINT16_MAX));
 
-    const float theta_scale = powf(freq_base, -2.0f/n_dims);
+    const rope_df log2_theta_scale = rope_df_from_double(-2.0 * log2((double) freq_base) / n_dims);
 
     const uint3 mul_ncols_packed     = init_fastdiv_values(mul_ncols);
     const uint3 mul_nrows_packed     = init_fastdiv_values(mul_nrows);
@@ -899,13 +1038,13 @@ static void rms_norm_mul_rope_cuda(
             ggml_cuda_kernel_launch(rms_norm_mul_rope_f32<block_size, false, D, supports_mrope>, launch_params,
                 x, dst, ncols, nchannels, nsamples, s01, s02, s03, s1, s2, s3, eps, mul, mul_s01, mul_s02, mul_s03,
                 mul_ncols_packed, mul_nrows_packed, mul_nchannels_packed, mul_nsamples_packed,
-                n_dims, pos, freq_scale, ext_factor, attn_factor, corr_dims, theta_scale,
+                n_dims, pos, freq_scale, ext_factor, attn_factor, corr_dims, log2_theta_scale,
                 freq_factors, sections, row_indices, set_rows_stride, is_neox, is_mrope, is_imrope);
         } else {
             ggml_cuda_kernel_launch(rms_norm_mul_rope_f32<block_size, true, D, supports_mrope>, launch_params,
                 x, dst, ncols, nchannels, nsamples, s01, s02, s03, s1, s2, s3, eps, mul, mul_s01, mul_s02, mul_s03,
                 mul_ncols_packed, mul_nrows_packed, mul_nchannels_packed, mul_nsamples_packed,
-                n_dims, pos, freq_scale, ext_factor, attn_factor, corr_dims, theta_scale,
+                n_dims, pos, freq_scale, ext_factor, attn_factor, corr_dims, log2_theta_scale,
                 freq_factors, sections, row_indices, set_rows_stride, is_neox, is_mrope, is_imrope);
         }
     };
