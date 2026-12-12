@@ -1447,3 +1447,179 @@ class IQ4_XS(__Quant, qtype=GGMLQuantizationType.IQ4_XS):
         qs = np.take_along_axis(kvalues, qs, axis=-1).astype(np.float32).reshape((n_blocks, -1, 32))
 
         return (dl * qs).reshape((n_blocks, -1))
+
+
+class JQ2_K(__Quant, qtype=GGMLQuantizationType.JQ2_K):
+    kvalues = (-18, -4, 8, 24)
+    phase = 7
+    @classmethod
+    def dequantize_blocks(cls, blocks: np.ndarray) -> np.ndarray:
+        n_blocks = blocks.shape[0]
+
+        d, rest = np.hsplit(blocks, [2])
+        extra, rest = np.hsplit(rest, [2])
+        scales, qs = np.hsplit(rest, [QK_K // 32])
+
+        d = d.view(np.float16).astype(np.float32)
+
+        scales = scales.reshape((n_blocks, -1, 1)) >> np.array([0, 4], dtype=np.uint8).reshape((1, 1, 2))
+        scales = (scales.reshape((n_blocks, -1)) & np.uint8(0x0F)).astype(np.int8) - np.int8(8)
+        dl = (d * scales.astype(np.float32)).reshape((n_blocks, -1, 1))
+
+        extra = extra.view(np.uint16) >> np.arange(QK_K // 16, dtype=np.uint16).reshape((1, -1))
+        ph = ((extra & np.uint16(1)) * np.uint16(cls.phase)).astype(np.float32).reshape((n_blocks, -1, 1))
+
+        qs = qs.reshape((n_blocks, 2, 2, 16, 1)) >> np.array([0, 2, 4, 6], dtype=np.uint8).reshape((1, 1, 1, 1, 4))
+        qs = qs.transpose(0, 1, 4, 2, 3).reshape((n_blocks, -1, 1)) & np.uint8(0x03)
+
+        kvalues = np.array(cls.kvalues, dtype=np.int8).reshape((1, 1, -1))
+        qs = np.take_along_axis(kvalues, qs, axis=-1).astype(np.float32).reshape((n_blocks, -1, 16))
+
+        return (dl * (qs + ph)).reshape((n_blocks, -1))
+
+
+class JQ3_K(__Quant, qtype=GGMLQuantizationType.JQ3_K):
+    kvalues = (-51, -30, -16, -4, 7, 20, 36, 58)
+    phase = 5
+
+    @classmethod
+    def dequantize_blocks(cls, blocks: np.ndarray) -> np.ndarray:
+        n_blocks = blocks.shape[0]
+
+        d, rest = np.hsplit(blocks, [2])
+        extra, rest = np.hsplit(rest, [2])
+        scales_h, rest = np.hsplit(rest, [2])
+        scales_l, rest = np.hsplit(rest, [QK_K // 32])
+        qs, qh = np.hsplit(rest, [QK_K // 4])
+
+        d = d.view(np.float16).astype(np.float32)
+
+        # the sub-block scale is an odd magnitude with a separate sign bit, so it is never zero
+        scales_l = scales_l.reshape((n_blocks, -1, 1)) >> np.array([0, 4], dtype=np.uint8).reshape((1, 1, 2))
+        scales_l = (scales_l.reshape((n_blocks, -1)) & np.uint8(0x0F)).astype(np.int8)
+        scales_h = scales_h.view(np.uint16) >> np.arange(QK_K // 16, dtype=np.uint16).reshape((1, -1))
+        scales = np.int8(2) * scales_l + np.int8(1)
+        scales = np.where(scales_h & np.uint16(1) == 0, scales, -scales)
+        dl = (d * scales.astype(np.float32)).reshape((n_blocks, -1, 1))
+
+        extra = extra.view(np.uint16) >> np.arange(QK_K // 16, dtype=np.uint16).reshape((1, -1))
+        ph = ((extra & np.uint16(1)) * np.uint16(cls.phase)).astype(np.float32).reshape((n_blocks, -1, 1))
+
+        qs = qs.reshape((n_blocks, 2, 2, 16, 1)) >> np.array([0, 2, 4, 6], dtype=np.uint8).reshape((1, 1, 1, 1, 4))
+        qs = qs.transpose(0, 1, 4, 2, 3).reshape((n_blocks, -1)) & np.uint8(0x03)
+        qh = qh.reshape((n_blocks, 1, 2, 16)) >> np.arange(8, dtype=np.uint8).reshape((1, -1, 1, 1))
+        qh = qh.reshape((n_blocks, -1)) & np.uint8(0x01)
+        qs = (qs | (qh << np.uint8(2))).reshape((n_blocks, -1, 1))
+
+        kvalues = np.array(cls.kvalues, dtype=np.int8).reshape((1, 1, -1))
+        qs = np.take_along_axis(kvalues, qs, axis=-1).astype(np.float32).reshape((n_blocks, -1, 16))
+
+        return (dl * (qs + ph)).reshape((n_blocks, -1))
+
+
+class JQ4_K(__Quant, qtype=GGMLQuantizationType.JQ4_K):
+    kvalues = (-127, -96, -78, -62, -47, -34, -22, -11, -1, 11, 23, 36, 51, 67, 85, 104)
+    phase = 15
+
+    @classmethod
+    def dequantize_blocks(cls, blocks: np.ndarray) -> np.ndarray:
+        n_blocks = blocks.shape[0]
+
+        d, rest = np.hsplit(blocks, [2])
+        extra, rest = np.hsplit(rest, [2])
+        scales_h, rest = np.hsplit(rest, [QK_K // 64])
+        scales_l, qs = np.hsplit(rest, [QK_K // 32])
+
+        d = d.view(np.float16).astype(np.float32)
+
+        scales_l = scales_l.reshape((n_blocks, -1, 1)) >> np.array([0, 4], dtype=np.uint8).reshape((1, 1, 2))
+        scales_h = scales_h.reshape((n_blocks, -1, 1)) >> np.array([0, 2, 4, 6], dtype=np.uint8).reshape((1, 1, 4))
+        scales_l = scales_l.reshape((n_blocks, -1)) & np.uint8(0x0F)
+        scales_h = scales_h.reshape((n_blocks, -1)) & np.uint8(0x03)
+        scales = (scales_l | (scales_h << np.uint8(4))).astype(np.int8) - np.int8(32)
+        dl = (d * scales.astype(np.float32)).reshape((n_blocks, -1, 1))
+
+        extra = extra.view(np.uint16) >> np.arange(QK_K // 16, dtype=np.uint16).reshape((1, -1))
+        ph = ((extra & np.uint16(1)) * np.uint16(cls.phase)).astype(np.float32).reshape((n_blocks, -1, 1))
+
+        qs = qs.reshape((n_blocks, -1, 16, 1)) >> np.array([0, 4], dtype=np.uint8).reshape((1, 1, 1, 2))
+        qs = qs.transpose(0, 1, 3, 2).reshape((n_blocks, -1, 1)) & np.uint8(0x0F)
+
+        kvalues = np.array(cls.kvalues, dtype=np.int8).reshape((1, 1, -1))
+        qs = np.take_along_axis(kvalues, qs, axis=-1).astype(np.float32).reshape((n_blocks, -1, 16))
+
+        return (dl * (qs + ph)).reshape((n_blocks, -1))
+
+
+class JQ5_K(__Quant, qtype=GGMLQuantizationType.JQ5_K):
+    kvalues = (-117, -107, -96, -85, -75, -66, -59, -52, -46, -39, -33, -28, -22, -17, -12,  -7,
+                 -2,    3,   9,  14,  20,  26,  32,  39,  46,  53,  61,  69,  78,  87, 106, 114)
+    phase = 12
+
+    @classmethod
+    def dequantize_blocks(cls, blocks: np.ndarray) -> np.ndarray:
+        n_blocks = blocks.shape[0]
+
+        d, rest = np.hsplit(blocks, [2])
+        extra, rest = np.hsplit(rest, [2])
+        scales_h, rest = np.hsplit(rest, [QK_K // 64])
+        scales_l, rest = np.hsplit(rest, [QK_K // 32])
+        qs, qh = np.hsplit(rest, [QK_K // 2])
+
+        d = d.view(np.float16).astype(np.float32)
+
+        scales_l = scales_l.reshape((n_blocks, -1, 1)) >> np.array([0, 4], dtype=np.uint8).reshape((1, 1, 2))
+        scales_h = scales_h.reshape((n_blocks, -1, 1)) >> np.array([0, 2, 4, 6], dtype=np.uint8).reshape((1, 1, 4))
+        scales_l = scales_l.reshape((n_blocks, -1)) & np.uint8(0x0F)
+        scales_h = scales_h.reshape((n_blocks, -1)) & np.uint8(0x03)
+        scales = (scales_l | (scales_h << np.uint8(4))).astype(np.int8) - np.int8(32)
+        dl = (d * scales.astype(np.float32)).reshape((n_blocks, -1, 1))
+
+        extra = extra.view(np.uint16) >> np.arange(QK_K // 16, dtype=np.uint16).reshape((1, -1))
+        ph = ((extra & np.uint16(1)) * np.uint16(cls.phase)).astype(np.float32).reshape((n_blocks, -1, 1))
+
+        qs = qs.reshape((n_blocks, 4, 2, 16, 1)) >> np.array([0, 4], dtype=np.uint8).reshape((1, 1, 1, 1, 2))
+        qs = qs.transpose(0, 1, 4, 2, 3).reshape((n_blocks, -1)) & np.uint8(0x0F)
+        qh = qh.reshape((n_blocks, 1, 2, 16)) >> np.arange(8, dtype=np.uint8).reshape((1, -1, 1, 1))
+        qh = qh.reshape((n_blocks, -1)) & np.uint8(0x01)
+        qs = (qs | (qh << np.uint8(4))).reshape((n_blocks, -1, 1))
+
+        kvalues = np.array(cls.kvalues, dtype=np.int8).reshape((1, 1, -1))
+        qs = np.take_along_axis(kvalues, qs, axis=-1).astype(np.float32).reshape((n_blocks, -1, 16))
+
+        return (dl * (qs + ph)).reshape((n_blocks, -1))
+
+
+class JQ6_K(__Quant, qtype=GGMLQuantizationType.JQ6_K):
+    kvalues = (-127, -122, -114, -109, -105, -99, -93, -88, -84, -80, -74, -70, -66, -62, -58, -54,
+                -51,  -47,  -44,  -40,  -37, -34, -31, -28, -25, -22, -19, -16, -14, -11,  -8,  -5,
+                 -2,    0,    3,    6,    9,  12,  14,  17,  20,  23,  26,  30,  33,  36,  40,  43,
+                 47,   51,   55,   59,   64,  68,  72,  77,  81,  86,  91,  98, 102, 110, 116, 121)
+    phase = 4
+
+    @classmethod
+    def dequantize_blocks(cls, blocks: np.ndarray) -> np.ndarray:
+        n_blocks = blocks.shape[0]
+
+        d, rest = np.hsplit(blocks, [2])
+        extra, rest = np.hsplit(rest, [2])
+        scales, rest = np.hsplit(rest, [QK_K // 16])
+        qs, qh = np.hsplit(rest, [QK_K // 2])
+
+        d = d.view(np.float16).astype(np.float32)
+
+        dl = (d * scales.view(np.int8).astype(np.float32)).reshape((n_blocks, -1, 1))
+
+        extra = extra.view(np.uint16) >> np.arange(QK_K // 16, dtype=np.uint16).reshape((1, -1))
+        ph = ((extra & np.uint16(1)) * np.uint16(cls.phase)).astype(np.float32).reshape((n_blocks, -1, 1))
+
+        qs = qs.reshape((n_blocks, 4, 2, 16, 1)) >> np.array([0, 4], dtype=np.uint8).reshape((1, 1, 1, 1, 2))
+        qs = qs.transpose(0, 1, 4, 2, 3).reshape((n_blocks, -1)) & np.uint8(0x0F)
+        qh = qh.reshape((n_blocks, 2, 2, 16, 1)) >> np.array([0, 2, 4, 6], dtype=np.uint8).reshape((1, 1, 1, 1, 4))
+        qh = qh.transpose(0, 1, 4, 2, 3).reshape((n_blocks, -1)) & np.uint8(0x03)
+        qs = (qs | (qh << np.uint8(4))).reshape((n_blocks, -1, 1))
+
+        kvalues = np.array(cls.kvalues, dtype=np.int8).reshape((1, 1, -1))
+        qs = np.take_along_axis(kvalues, qs, axis=-1).astype(np.float32).reshape((n_blocks, -1, 16))
+
+        return (dl * (qs + ph)).reshape((n_blocks, -1))
