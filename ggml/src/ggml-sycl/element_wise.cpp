@@ -115,7 +115,14 @@ static __dpct_inline__ T op_relu(T x) {
 
 template<typename T>
 static __dpct_inline__ T op_sigmoid(T x) {
-    return static_cast<T>(1.0f) / (static_cast<T>(1.0f) + op_exp(-x));
+    float xf = static_cast<float>(x);
+    if (xf >= 0.0f) {
+        return static_cast<T>(1.0f / (1.0f + sycl::exp(-xf)));
+    } else {
+        // Alternative form of equivalent expression, avoid overflow of exp function for large negative x
+        float ex = sycl::exp(xf);
+        return static_cast<T>(ex / (1.0f + ex));
+    }
 }
 
 template<typename T>
@@ -147,23 +154,12 @@ static __dpct_inline__ T op_cos(T x) {
 
 template<typename T>
 static __dpct_inline__ T op_hardsigmoid(T x) {
-    if constexpr (std::is_same_v<T, sycl::ext::oneapi::bfloat16>) {
-        return sycl::ext::oneapi::experimental::fmin(
-            static_cast<T>(1.0f), sycl::ext::oneapi::experimental::fmax(
-                                      static_cast<T>(0.0f), (x + static_cast<T>(3.0f)) / static_cast<T>(6.0f)));
-    } else {
-        return sycl::fmin(static_cast<T>(1.0f),
-                          sycl::fmax(static_cast<T>(0.0f), (x + static_cast<T>(3.0f)) / static_cast<T>(6.0f)));
-    }
+    return static_cast<T>(sycl::clamp((static_cast<float>(x) + 3.0f) / 6.0f, 0.0f, 1.0f));
 }
 
 template<typename T>
 static __dpct_inline__ T op_hardswish(T x) {
-    if constexpr (std::is_same_v<T, sycl::ext::oneapi::bfloat16>) {
-        return x * sycl::ext::oneapi::experimental::fmin(static_cast<T>(1.0f), sycl::ext::oneapi::experimental::fmax(static_cast<T>(0.0f), (x + static_cast<T>(3.0f)) / static_cast<T>(6.0f)));
-    } else {
-        return x * sycl::fmin(static_cast<T>(1.0f), sycl::fmax(static_cast<T>(0.0f), (x + static_cast<T>(3.0f)) / static_cast<T>(6.0f)));
-    }
+    return static_cast<T>(static_cast<float>(x) * sycl::clamp((static_cast<float>(x) + 3.0f) / 6.0f, 0.0f, 1.0f));
 }
 
 template<typename T>
