@@ -11,8 +11,8 @@ from unittest.mock import patch
 
 import yaml
 
-SCRIPT = Path(__file__).with_name('gcn-cdna-metrics.py')
-spec = importlib.util.spec_from_file_location('gcn_cdna_metrics', SCRIPT)
+SCRIPT = Path(__file__).with_name('hip-kernel-metrics.py')
+spec = importlib.util.spec_from_file_location('hip_kernel_metrics', SCRIPT)
 if spec is None or spec.loader is None:
     raise RuntimeError(f'Cannot load {SCRIPT}')
 metrics = importlib.util.module_from_spec(spec)
@@ -279,7 +279,7 @@ class MetricsTests(unittest.TestCase):
         write_records(self.pr, 'a.opt.yaml', {'same': {'Occupancy': 4, 'NumVGPR': 64}})
         tsv = self.root / 'diff.tsv'
         report = self.root / 'report.md'
-        argv = ['gcn-cdna-metrics.py', 'compare', str(self.base), str(self.pr), '--dump', str(tsv)]
+        argv = ['hip-kernel-metrics.py', 'compare', str(self.base), str(self.pr), '--dump', str(tsv)]
         with patch('sys.argv', argv), redirect_stdout(io.StringIO()):
             self.assertEqual(metrics.main(), 0)
         self.assertIn('warning', tsv.read_text())
@@ -288,7 +288,7 @@ class MetricsTests(unittest.TestCase):
         with patch('sys.argv', argv), redirect_stdout(io.StringIO()):
             self.assertEqual(metrics.main(), 1)
         self.assertIn('regression', tsv.read_text())
-        with patch('sys.argv', ['gcn-cdna-metrics.py', 'report', str(tsv), '-o', str(report)]), redirect_stdout(io.StringIO()):
+        with patch('sys.argv', ['hip-kernel-metrics.py', 'report', str(tsv), '-o', str(report)]), redirect_stdout(io.StringIO()):
             self.assertEqual(metrics.main(), 0)
         self.assertIn('## Occupancy [waves/SIMD] regressions (1)', report.read_text())
 
@@ -388,6 +388,28 @@ class MetricsTests(unittest.TestCase):
         write_records(self.pr, 'a.opt.yaml', {'same': {'Occupancy': 'invalid'}})
         with self.assertRaisesRegex(ValueError, 'Invalid Occupancy value'):
             metrics.parse_remarks(self.pr)
+
+    def test_vgpr_allowlist_is_specific_to_gfx908(self):
+        write_records(self.pr, 'a.opt.yaml', {'allowed': {'NumVGPR': 256, 'VGPRSpill': 1}})
+        metrics.IGNORED_VGPR.add('allowed')
+        self.addCleanup(metrics.IGNORED_VGPR.discard, 'allowed')
+        data = metrics.parse_remarks(self.pr)
+        with redirect_stdout(io.StringIO()):
+            for gpu_target in metrics.GPU_TARGETS:
+                with self.subTest(gpu_target=gpu_target):
+                    self.assertEqual(metrics.check_vgpr(data, 'PR', gpu_target=gpu_target), int(gpu_target != 'gfx908'))
+
+    def test_gpu_target_in_report(self):
+        write_records(self.base, 'a.opt.yaml', {'same': {'Occupancy': 5}})
+        write_records(self.pr, 'a.opt.yaml', {'same': {'Occupancy': 5}})
+        tsv = self.root / 'diff.tsv'
+        report = self.root / 'report.md'
+        code, _ = self.compare(dump=tsv, gpu_target='gfx1102')
+        self.assertEqual(code, 0)
+        meta, rows = metrics.read_deltas(tsv)
+        self.assertEqual(meta['gpu_target'], 'gfx1102')
+        metrics.write_report(report, meta, rows)
+        self.assertIn('- GPU target: `gfx1102`', report.read_text())
 
 
 if __name__ == '__main__':

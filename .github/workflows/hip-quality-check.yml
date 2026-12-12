@@ -1,7 +1,56 @@
 name: HIP quality check
 
 on:
-  workflow_dispatch: # allows manual triggering
+  workflow_call:
+    secrets:
+      HF_TOKEN_CI:
+        required: false
+  workflow_dispatch:
+    inputs:
+      gfx906:
+        description: 'GCN (gfx906)'
+        type: boolean
+        default: false
+      gfx908:
+        description: 'CDNA1 (gfx908)'
+        type: boolean
+        default: true
+      gfx90a:
+        description: 'CDNA2 (gfx90a)'
+        type: boolean
+        default: false
+      gfx942:
+        description: 'CDNA3 (gfx942)'
+        type: boolean
+        default: false
+      gfx950:
+        description: 'CDNA4 (gfx950)'
+        type: boolean
+        default: false
+      gfx1010:
+        description: 'RDNA1 (gfx1010)'
+        type: boolean
+        default: false
+      gfx1030:
+        description: 'RDNA2 (gfx1030)'
+        type: boolean
+        default: false
+      gfx1102:
+        description: 'RDNA3 (gfx1102)'
+        type: boolean
+        default: false
+      gfx1150:
+        description: 'RDNA3.5 (gfx1150)'
+        type: boolean
+        default: false
+      gfx1201:
+        description: 'RDNA4 (gfx1201)'
+        type: boolean
+        default: false
+      baseline_ref:
+        description: 'Baseline branch or commit SHA'
+        type: string
+        default: master
   push:
     branches:
       - master
@@ -11,8 +60,8 @@ on:
       '**/*.cuh',
       'ggml/src/ggml-hip/CMakeLists.txt',
       'ggml/src/ggml-cuda/vendors/hip.h',
-      'scripts/hip/gcn-cdna-metrics.py',
-      'scripts/hip/test_gcn_cdna_metrics.py'
+      'scripts/hip/hip-kernel-metrics.py',
+      'scripts/hip/test_hip_kernel_metrics.py'
     ]
 
   pull_request:
@@ -23,8 +72,8 @@ on:
       '**/*.cuh',
       'ggml/src/ggml-hip/CMakeLists.txt',
       'ggml/src/ggml-cuda/vendors/hip.h',
-      'scripts/hip/gcn-cdna-metrics.py',
-      'scripts/hip/test_gcn_cdna_metrics.py'
+      'scripts/hip/hip-kernel-metrics.py',
+      'scripts/hip/test_hip_kernel_metrics.py'
     ]
 
 cache-mode: none
@@ -43,15 +92,92 @@ env:
   LLAMA_ARG_LOG_TIMESTAMPS: 1
 
 jobs:
+  prepare:
+    runs-on: ubuntu-22.04
+    outputs:
+      gpu_targets: ${{ steps.targets.outputs.gpu_targets }}
+      baseline_sha: ${{ steps.baseline.outputs.sha }}
+      compare: ${{ steps.baseline.outputs.compare }}
+    steps:
+      - name: Select GPU targets
+        id: targets
+        shell: bash
+        env:
+          INPUTS: ${{ toJSON(inputs) }}
+          EVENT_ACTION: ${{ github.event.action }}
+          LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = pull_request ] && [ "$EVENT_ACTION" = labeled ]; then
+            targets=$(python3 - <<'PY'
+          import json
+          import os
+
+          groups = {
+              'hip-check:gcn': ['gfx906'],
+              'hip-check:cdna1': ['gfx908'],
+              'hip-check:cdna2': ['gfx90a'],
+              'hip-check:cdna3': ['gfx942'],
+              'hip-check:cdna4': ['gfx950'],
+              'hip-check:cdna': ['gfx908', 'gfx90a', 'gfx942', 'gfx950'],
+              'hip-check:rdna1': ['gfx1010'],
+              'hip-check:rdna2': ['gfx1030'],
+              'hip-check:rdna3': ['gfx1102'],
+              'hip-check:rdna3.5': ['gfx1150'],
+              'hip-check:rdna4': ['gfx1201'],
+              'hip-check:rdna': ['gfx1010', 'gfx1030', 'gfx1102', 'gfx1150', 'gfx1201'],
+              'hip-check:all': ['gfx906', 'gfx908', 'gfx90a', 'gfx942', 'gfx950', 'gfx1010', 'gfx1030', 'gfx1102', 'gfx1150', 'gfx1201'],
+          }
+          labels = {name.lower() for name in json.loads(os.environ['LABELS'])}
+          targets = list(dict.fromkeys(target for label, group in groups.items() if label in labels for target in group))
+          print(json.dumps(targets, separators=(',', ':')))
+          PY
+            )
+          elif [ "$GITHUB_EVENT_NAME" = pull_request ] || [ "$GITHUB_EVENT_NAME" = push ]; then
+            targets='["gfx908"]'
+          else
+            targets=$(jq -c '["gfx906", "gfx908", "gfx90a", "gfx942", "gfx950", "gfx1010", "gfx1030", "gfx1102", "gfx1150", "gfx1201"] as $targets | . as $inputs | [$targets[] | select($inputs[.] == true)]' <<< "$INPUTS")
+          fi
+          if [ "$targets" = '[]' ]; then
+            echo "Select at least one GPU target"
+            exit 1
+          fi
+          echo "gpu_targets=$targets" >> "$GITHUB_OUTPUT"
+
+      - name: Resolve comparison baseline
+        id: baseline
+        shell: bash
+        env:
+          BASELINE_REF: ${{ inputs.baseline_ref || 'master' }}
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            echo "compare=true" >> "$GITHUB_OUTPUT"
+          elif [ "$GITHUB_EVENT_NAME" = workflow_dispatch ] && { [ "$GITHUB_REF" != refs/heads/master ] || [ "$BASELINE_REF" != master ]; }; then
+            if [[ "$BASELINE_REF" =~ ^[0-9a-f]{40}$ ]]; then
+              baseline_sha="$BASELINE_REF"
+            else
+              git check-ref-format "refs/heads/$BASELINE_REF"
+              baseline_sha=$(git ls-remote --exit-code "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "refs/heads/$BASELINE_REF" | cut -f1)
+            fi
+            [[ "$baseline_sha" =~ ^[0-9a-f]{40}$ ]]
+            printf 'sha=%s\ncompare=true\n' "$baseline_sha" >> "$GITHUB_OUTPUT"
+          else
+            echo "compare=false" >> "$GITHUB_OUTPUT"
+          fi
+
   ubuntu-22-hip-quality-check:
-    name: ubuntu-22-hip-quality-check
+    name: ${{ (github.event_name == 'workflow_dispatch' || github.event.action == 'labeled') && format('HIP metrics ({0})', matrix.gpu_target) || 'ubuntu-22-hip-quality-check' }}
+    needs: prepare
     strategy:
+      fail-fast: false
+      max-parallel: 3
       matrix:
         rocm_version: ['7.2.4']
+        gpu_target: ${{ fromJSON(needs.prepare.outputs.gpu_targets) }}
     runs-on: ubuntu-22.04
     container: rocm/dev-ubuntu-22.04:${{ matrix.rocm_version }}
     env:
-      HIP_BASELINE_CACHE_PREFIX: hf://buckets/ggml-org/cache/llama.cpp/hip-quality-check-yaml-device-rocm-${{ matrix.rocm_version }}-gfx908
+      HIP_METRICS_TARGET: ${{ matrix.gpu_target }}
+      HIP_BASELINE_CACHE_PREFIX: hf://buckets/ggml-org/cache/llama.cpp/hip-quality-check-yaml-device-rocm-${{ matrix.rocm_version }}-${{ matrix.gpu_target }}
     steps:
       - name: Dependencies
         id: depends
@@ -65,28 +191,37 @@ jobs:
         with:
           fetch-depth: 2
 
-      # The first parent of the tested merge commit is the exact baseline.
+      # For PRs, compare against the first parent of the tested merge commit.
       - name: Get baseline SHA
-        if: ${{ github.event_name == 'pull_request' }}
+        if: ${{ needs.prepare.outputs.compare == 'true' }}
         id: master_sha
+        shell: bash
+        env:
+          MANUAL_BASELINE_SHA: ${{ needs.prepare.outputs.baseline_sha }}
         run: |
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
-          git rev-parse --verify HEAD^2 > /dev/null
-          baseline_sha=$(git rev-parse HEAD^1)
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            git rev-parse --verify HEAD^2 > /dev/null
+            baseline_sha=$(git rev-parse HEAD^1)
+          else
+            baseline_sha="$MANUAL_BASELINE_SHA"
+          fi
           pr_sha=$(git rev-parse HEAD)
           printf 'sha=%s\npr_sha=%s\n' "$baseline_sha" "$pr_sha" >> "$GITHUB_OUTPUT"
-          printf 'Baseline commit: %s\nPR merge commit: %s\n' "$baseline_sha" "$pr_sha"
+          printf 'Baseline commit: %s\nTested commit: %s\n' "$baseline_sha" "$pr_sha"
 
       - name: Test HIP kernel metrics scripts
-        run: python3 -m unittest discover -s scripts/hip -p 'test_gcn_cdna_metrics.py'
+        run: python3 -m unittest discover -s scripts/hip -p 'test_hip_kernel_metrics.py'
 
       - name: ccache
+        if: ${{ github.event.action != 'labeled' && matrix.gpu_target == fromJSON(needs.prepare.outputs.gpu_targets)[0] }}
         uses: ggml-org/ccache-action@v1.2.24
         with:
           restore: false
           save: false
 
       - name: ccache-buckets-restore
+        if: ${{ github.event.action != 'labeled' && matrix.gpu_target == fromJSON(needs.prepare.outputs.gpu_targets)[0] }}
         uses: ./.github/actions/ccache-buckets
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN_CI }}
@@ -94,6 +229,13 @@ jobs:
           key: hip-quality-check-ubuntu-22.04
           folder: llama.cpp
           hf_bucket: ggml-org/cache
+
+      - name: Install Hugging Face Hub CLI
+        if: ${{ github.event.action == 'labeled' || matrix.gpu_target != fromJSON(needs.prepare.outputs.gpu_targets)[0] }}
+        shell: bash
+        run: |
+          python3 -m venv .venv-hf
+          .venv-hf/bin/pip install -U huggingface_hub==1.28.0
 
       # Verify device optimization records before starting the expensive builds.
       - name: Validate HIP resource remarks
@@ -103,17 +245,18 @@ jobs:
           mkdir -p hip-metrics-probe
           cd hip-metrics-probe
           printf '%s\n' '#include <hip/hip_runtime.h>' '__global__ void metrics_probe(float * out) { *out = 1.0f; }' > probe.hip
-          "$(hipconfig -l)/clang" -x hip --offload-arch=gfx908 -O2 -c probe.hip -o probe.o \
+          "$(hipconfig -l)/clang" -x hip --offload-arch="$HIP_METRICS_TARGET" -O2 -c probe.hip -o probe.o \
             -Rpass-analysis=kernel-resource-usage --save-temps \
             -Xarch_device -fsave-optimization-record=yaml \
             -Xarch_device -foptimization-record-passes=kernel-resource-usage
           for metric in NumVGPR Occupancy VGPRSpill SGPRSpill; do
             grep -q "Name: *$metric$" probe.opt.yaml || { echo "Missing $metric in GPU optimization records"; exit 1; }
           done
-          python3 ../scripts/hip/gcn-cdna-metrics.py vgpr probe.opt.yaml
+          python3 ../scripts/hip/hip-kernel-metrics.py vgpr probe.opt.yaml --gpu-target "$HIP_METRICS_TARGET"
           find . -type f -name '*-hip-amdgcn-*.out' -exec /usr/bin/llvm-nm --defined-only --format=posix --print-size --radix=d {} + | awk '$1 ~ /^_Z[0-9]+metrics_probe/ && NF == 4 && $2 ~ /^[TtWw]$/ && $4 ~ /^[0-9]+$/ && $4 > 0 { print; found = 1 } END { if (!found) { print "Missing metrics_probe code size" > "/dev/stderr"; exit 1 } }'
 
       - name: Build with Werror
+        if: ${{ github.event.action != 'labeled' && matrix.gpu_target == fromJSON(needs.prepare.outputs.gpu_targets)[0] }}
         id: cmake_build
         run: |
           cmake -B build -S . \
@@ -132,7 +275,7 @@ jobs:
         run: |
           cmake -B build -S . \
             -DCMAKE_HIP_COMPILER="$(hipconfig -l)/clang" \
-            -DGPU_TARGETS=gfx908 \
+            -DGPU_TARGETS="$HIP_METRICS_TARGET" \
             -DGGML_HIP=ON \
             -DGGML_HIP_EXPORT_METRICS=On \
             -DCMAKE_HIP_FLAGS="-Xarch_device -fsave-optimization-record=yaml -Xarch_device -foptimization-record-passes=kernel-resource-usage" \
@@ -150,14 +293,14 @@ jobs:
           echo "GPU resource diagnostics in compiler log:"
           grep -m 3 'Function Name:' metrics.log || true
 
-      # The PR comparison evaluates every rule and reports all failures at the end.
+      # The comparison evaluates every rule and reports all failures at the end.
       - name: Check VGPR limit on master
-        if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' }}
-        run: python3 scripts/hip/gcn-cdna-metrics.py vgpr build/ggml/src/ggml-hip
+        if: ${{ github.ref == 'refs/heads/master' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && needs.prepare.outputs.compare == 'false')) }}
+        run: python3 scripts/hip/hip-kernel-metrics.py vgpr build/ggml/src/ggml-hip --gpu-target "$HIP_METRICS_TARGET"
 
-      # On master pushes, cache the device optimization records as the baseline for PR checks.
+      # On master, cache the device optimization records as the baseline for PR checks.
       - name: Save master metrics baseline
-        if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' }}
+        if: ${{ github.ref == 'refs/heads/master' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && needs.prepare.outputs.compare == 'false')) }}
         shell: bash
         run: |
           mkdir -p hip-baseline-metrics
@@ -167,7 +310,7 @@ jobs:
           test -s hip-baseline-metrics/code-sizes.tsv
 
       - name: Cache master metrics baseline
-        if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' }}
+        if: ${{ github.ref == 'refs/heads/master' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && needs.prepare.outputs.compare == 'false')) }}
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN_CACHE_OUTPUT }}
         run: |
@@ -177,7 +320,7 @@ jobs:
           fi
 
       - name: Remove old HIP metrics baselines
-        if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' }}
+        if: ${{ github.ref == 'refs/heads/master' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && needs.prepare.outputs.compare == 'false')) }}
         shell: bash
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN_CACHE_OUTPUT }}
@@ -186,7 +329,7 @@ jobs:
             exit 0
           fi
 
-          if ! cache_files=$(.venv-hf/bin/hf buckets list "hf://buckets/ggml-org/cache/llama.cpp/hip-quality-check-yaml-device-rocm-" --json | jq -r '
+          if ! cache_files=$(.venv-hf/bin/hf buckets list "$HIP_BASELINE_CACHE_PREFIX-" --json | jq -r '
             .[]
             | select(.type == "file")
             | select(.path | endswith(".tar.gz"))
@@ -204,7 +347,7 @@ jobs:
 
       # Restore the device optimization records for the exact baseline commit.
       - name: Restore master metrics baseline
-        if: ${{ github.event_name == 'pull_request' }}
+        if: ${{ needs.prepare.outputs.compare == 'true' }}
         id: baseline_cache
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN_CI }}
@@ -226,20 +369,20 @@ jobs:
 
       # Fallback when the baseline commit has no cached metrics.
       - name: Checkout baseline (master)
-        if: ${{ github.event_name == 'pull_request' && steps.baseline_cache.outputs.cache-hit != 'true' }}
+        if: ${{ needs.prepare.outputs.compare == 'true' && steps.baseline_cache.outputs.cache-hit != 'true' }}
         uses: actions/checkout@v6
         with:
           ref: ${{ steps.master_sha.outputs.sha }}
           path: hip-baseline
 
       - name: Build master metrics baseline
-        if: ${{ github.event_name == 'pull_request' && steps.baseline_cache.outputs.cache-hit != 'true' }}
+        if: ${{ needs.prepare.outputs.compare == 'true' && steps.baseline_cache.outputs.cache-hit != 'true' }}
         shell: bash
         run: |
           cd hip-baseline
           cmake -B build -S . \
             -DCMAKE_HIP_COMPILER="$(hipconfig -l)/clang" \
-            -DGPU_TARGETS=gfx908 \
+            -DGPU_TARGETS="$HIP_METRICS_TARGET" \
             -DGGML_HIP=ON \
             -DGGML_HIP_EXPORT_METRICS=On \
             -DCMAKE_HIP_FLAGS="-Xarch_device -fsave-optimization-record=yaml -Xarch_device -foptimization-record-passes=kernel-resource-usage" \
@@ -255,39 +398,39 @@ jobs:
           test -s ../hip-baseline-metrics/code-sizes.tsv
 
       - name: Check kernel resource rules vs master
-        if: ${{ github.event_name == 'pull_request' }}
+        if: ${{ needs.prepare.outputs.compare == 'true' }}
         id: occupancy_check
         env:
           BASELINE_SHA: ${{ steps.master_sha.outputs.sha }}
           PR_SHA: ${{ steps.master_sha.outputs.pr_sha }}
         run: |
-          # The PR optimization records come from the VGPR spill check build above, so
+          # The tested optimization records come from the VGPR spill check build above, so
           # this step adds no extra build when the baseline cache hits.
-          python3 scripts/hip/gcn-cdna-metrics.py compare hip-baseline-metrics build/ggml/src/ggml-hip \
-            --baseline-sizes hip-baseline-metrics/code-sizes.tsv \
+          python3 scripts/hip/hip-kernel-metrics.py compare hip-baseline-metrics build/ggml/src/ggml-hip \
+            --gpu-target "$HIP_METRICS_TARGET" --baseline-sizes hip-baseline-metrics/code-sizes.tsv \
             --dump hip-kernel-metrics-deltas.tsv || check_failed=true
           if [ ! -s hip-kernel-metrics-deltas.tsv ]; then
             echo "Kernel metrics comparison failed before producing a TSV report"
             exit 1
           fi
-          python3 scripts/hip/gcn-cdna-metrics.py report hip-kernel-metrics-deltas.tsv \
+          python3 scripts/hip/hip-kernel-metrics.py report hip-kernel-metrics-deltas.tsv \
             -o hip-kernel-metrics-report.md
-          sed -i "3i\\- Baseline commit: $BASELINE_SHA\\n- PR merge commit: $PR_SHA" hip-kernel-metrics-report.md
+          sed -i "3i\\- Baseline commit: $BASELINE_SHA\\n- Tested commit: $PR_SHA" hip-kernel-metrics-report.md
           if [ -n "$check_failed" ]; then
             echo "check_failed=true" >> "$GITHUB_OUTPUT"
           fi
           exit 0
 
       - name: Upload kernel metrics report
-        if: ${{ github.event_name == 'pull_request' }}
+        if: ${{ needs.prepare.outputs.compare == 'true' }}
         id: metrics_report
         uses: actions/upload-artifact@v7
         with:
-          name: hip-kernel-metrics-report
+          name: ${{ (github.event_name == 'workflow_dispatch' || github.event.action == 'labeled') && format('hip-kernel-metrics-report-{0}', matrix.gpu_target) || 'hip-kernel-metrics-report' }}
           path: hip-kernel-metrics-report.md
 
       - name: Publish kernel metrics summary
-        if: ${{ github.event_name == 'pull_request' }}
+        if: ${{ needs.prepare.outputs.compare == 'true' }}
         shell: bash
         env:
           ARTIFACT_URL: ${{ steps.metrics_report.outputs.artifact-url }}
@@ -296,14 +439,14 @@ jobs:
             if [ "$(wc -c < hip-kernel-metrics-report.md)" -le 1000000 ]; then
               cat hip-kernel-metrics-report.md
             else
-              sed -n -e '/^# /p' -e '/^- Baseline/p' -e '/^- PR/p' -e '/^Kernels compared:/p' -e 's/^## /- /p' hip-kernel-metrics-report.md
+              sed -n -e '/^# /p' -e '/^- Baseline/p' -e '/^- PR/p' -e '/^- GPU target/p' -e '/^- Tested commit/p' -e '/^Kernels compared:/p' -e 's/^## /- /p' hip-kernel-metrics-report.md
               printf '\nThe full report exceeds the GitHub job summary size limit.\n'
             fi
             printf '\n[Download the full kernel metrics report](%s)\n' "$ARTIFACT_URL"
           } | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Fail on blocking regressions
-        if: ${{ github.event_name == 'pull_request' && steps.occupancy_check.outputs.check_failed == 'true' }}
+        if: ${{ needs.prepare.outputs.compare == 'true' && steps.occupancy_check.outputs.check_failed == 'true' }}
         run: |
           echo "Blocking kernel metrics regressions detected, see the job summary and hip-kernel-metrics-report artifact"
           exit 1
