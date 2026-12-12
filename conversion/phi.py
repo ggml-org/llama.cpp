@@ -26,7 +26,7 @@ class Phi2Model(TextModel):
         self.gguf_writer.add_context_length(self.find_hparam(["n_positions", "max_position_embeddings"]))
 
         self.gguf_writer.add_embedding_length(n_embd)
-        self.gguf_writer.add_feed_forward_length(4 * n_embd)
+        self.gguf_writer.add_feed_forward_length(self.hparams.get("intermediate_size") or 4 * n_embd)
         self.gguf_writer.add_block_count(self.block_count)
         self.gguf_writer.add_head_count(n_head)
         self.gguf_writer.add_head_count_kv(n_head)
