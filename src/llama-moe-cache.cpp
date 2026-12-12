@@ -1072,7 +1072,7 @@ struct llama_moe_cache::impl {
             throw std::runtime_error("MoE cache requires a MoE model");
         }
 
-        auto split_ud = model.get_split_state_ud;
+        auto split_ud = tensor_parallel ? model.get_split_state_ud : llama_meta_device_get_split_state_userdata{};
         auto same_split = [&](const ggml_backend_meta_split_state & a, const ggml_backend_meta_split_state & b) {
             return a.axis == b.axis && a.n_segments == b.n_segments &&
                 std::equal(a.nr, a.nr + a.n_segments, b.nr) &&
@@ -1112,7 +1112,8 @@ struct llama_moe_cache::impl {
             }
             const int32_t id = (int32_t) (it_dev - devices.begin());
             std::vector<ggml_backend_meta_split_state> splits;
-            if (tensor_parallel) {
+            if (split_ud.n_devices > 1) {
+                splits.reserve(experts.size());
                 for (const auto * expert : experts) {
                     splits.push_back(llama_meta_device_get_split_state(expert, &split_ud));
                 }
