@@ -5,12 +5,17 @@
 #include "common.cuh"
 #include "sum.cuh"
 
+static __device__ __forceinline__ bool argmax_better(
+        const float val, const int col, const float maxval, const int argmax) {
+    return val > maxval || (val == maxval && col > argmax);
+}
+
 static __device__ __forceinline__ void argmax_warp_reduce(float & maxval, int & argmax) {
 #pragma unroll
     for (int offset = WARP_SIZE/2; offset > 0; offset >>= 1) {
         const float val = ggml_cuda_shfl_xor(maxval, offset, WARP_SIZE);
         const int   col = ggml_cuda_shfl_xor(argmax, offset, WARP_SIZE);
-        if (val > maxval) {
+        if (argmax_better(val, col, maxval, argmax)) {
             maxval = val;
             argmax = col;
         }
@@ -26,7 +31,7 @@ static __global__ void argmax_f32(const float * __restrict__ x, int32_t * __rest
 
     for (int32_t col = threadIdx.x; col < ncols; col += blockDim.x) {
         const float val = rowx[col];
-        if (val > maxval || (argmax < 0 && val == maxval)) {
+        if (val >= maxval) {
             maxval = val;
             argmax = col;
         }
@@ -52,6 +57,9 @@ static __global__ void argmax_f32(const float * __restrict__ x, int32_t * __rest
             if (lane_id < n_warps) {
                 maxval = shared_maxval[lane_id];
                 argmax = shared_argmax[lane_id];
+            } else {
+                maxval = -INFINITY;
+                argmax = -1;
             }
             argmax_warp_reduce(maxval, argmax);
         }
@@ -78,12 +86,12 @@ static __global__ void argmax_f32_tile(
     const int64_t beg  = tile * ARGMAX_TILE;
     const int64_t end  = beg + ARGMAX_TILE < ncols ? beg + ARGMAX_TILE : ncols;
 
-    float maxval = -FLT_MAX;
+    float maxval = -INFINITY;
     int   argmax = -1;
 
     for (int64_t col = beg + threadIdx.x; col < end; col += ARGMAX_BLOCK) {
         const float val = x[row * ncols + col];
-        if (val > maxval) { maxval = val; argmax = (int) col; }
+        if (val >= maxval) { maxval = val; argmax = (int) col; }
     }
 
     smem_val[threadIdx.x] = maxval;
@@ -91,9 +99,13 @@ static __global__ void argmax_f32_tile(
     __syncthreads();
 
     for (int s = ARGMAX_BLOCK / 2; s > 0; s >>= 1) {
-        if (threadIdx.x < s && smem_val[threadIdx.x + s] > smem_val[threadIdx.x]) {
-            smem_val[threadIdx.x] = smem_val[threadIdx.x + s];
-            smem_idx[threadIdx.x] = smem_idx[threadIdx.x + s];
+        if (threadIdx.x < s) {
+            const float val = smem_val[threadIdx.x + s];
+            const int   col = smem_idx[threadIdx.x + s];
+            if (argmax_better(val, col, smem_val[threadIdx.x], smem_idx[threadIdx.x])) {
+                smem_val[threadIdx.x] = val;
+                smem_idx[threadIdx.x] = col;
+            }
         }
         __syncthreads();
     }
@@ -109,12 +121,16 @@ static __global__ void argmax_f32_combine(
         int32_t * __restrict__ dst, const int64_t ntiles) {
     const int64_t row = blockIdx.x;
 
-    float maxval = -FLT_MAX;
+    float maxval = -INFINITY;
     int   argmax = -1;
 
-    for (int i = threadIdx.x; i < ntiles; i += WARP_SIZE) {
+    for (int64_t i = threadIdx.x; i < ntiles; i += WARP_SIZE) {
         const float val = part_val[row * ntiles + i];
-        if (val > maxval) { maxval = val; argmax = part_idx[row * ntiles + i]; }
+        const int   col = part_idx[row * ntiles + i];
+        if (argmax_better(val, col, maxval, argmax)) {
+            maxval = val;
+            argmax = col;
+        }
     }
 
     argmax_warp_reduce(maxval, argmax);
