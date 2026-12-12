@@ -122,8 +122,30 @@ else
     fi
 fi
 
-echo "Checking container images for commit ${SHA}..."
+echo "Checking nightly release binaries for commit ${SHA}..."
 NIGHTLY_TAG="$(git tag --points-at "${SHA}" | grep -E '(^|-)b[0-9]+(-[0-9a-f]{7})?$' | head -n 1 || true)"
+if [[ -z "${NIGHTLY_TAG}" ]]; then
+    echo "Warning: no nightly tag points at ${SHA} - semver release will not get binaries"
+elif [[ -z "${GITHUB_REPOSITORY:-}" ]]; then
+    echo "Warning: GITHUB_REPOSITORY not set - skipping nightly asset check (local run)"
+else
+    set +e
+    bash "$SCRIPT_DIR/attach-nightly-assets.sh" --check "${NIGHTLY_TAG}"
+    ASSET_RC=$?
+    set -e
+    if [[ ${ASSET_RC} -ne 0 ]]; then
+        ASSET_ERR="nightly release ${NIGHTLY_TAG} is not ready to attach. The Publish Release workflow must finish before making a semver release."
+        if [[ "$DRY_RUN" == "true" ]]; then
+            echo "Warning: ${ASSET_ERR} (dry run, continuing)."
+            CHECKS_PASSED=false
+        else
+            echo "Error: ${ASSET_ERR}"
+            exit 1
+        fi
+    fi
+fi
+
+echo "Checking container images for commit ${SHA}..."
 if [[ -z "${NIGHTLY_TAG}" ]]; then
     echo "Warning: no nightly tag points at ${SHA} - skipping container image check"
 elif [[ -z "${GITHUB_REPOSITORY:-}" ]]; then
