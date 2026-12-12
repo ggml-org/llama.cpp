@@ -873,6 +873,15 @@ public:
 // callback that allows us to apply custom logic to each tensor (e.g. ggml-alloc, offloading, etc.)
 using llm_graph_cb = std::function<void(const llama_ubatch & ubatch, ggml_tensor * cur, const char * name, int il)>;
 
+// the graph copies the recurrent state after the first `off` tokens of the ubatch into r, s and p (see llama_state_seq_snapshot_add)
+struct llm_graph_rs_snapshot {
+    int32_t off; // 1 .. n_seq_tokens
+
+    std::vector<ggml_tensor *> r; // per layer conv state rows, nullptr for layers without recurrent state
+    std::vector<ggml_tensor *> s; // per layer ssm state rows
+    std::vector<ggml_tensor *> p; // per layer PLE conv history rows, nullptr for layers without one
+};
+
 class llm_graph_result;
 
 struct llm_graph_params {
@@ -900,6 +909,8 @@ struct llm_graph_params {
     const llama_weight_scales * w_scales = nullptr;
 
     std::map<llama_seq_id, llama_sampler *> samplers;
+
+    std::vector<llm_graph_rs_snapshot> rs_snapshots;
 
     static bool samplers_equal(
           const std::map<llama_seq_id, llama_sampler *> & lhs,
@@ -964,6 +975,11 @@ struct llm_graph_params {
         }
 
         if (!samplers_equal(samplers, other.samplers)) {
+            return false;
+        }
+
+        // the snapshot copies change the topology
+        if (!rs_snapshots.empty() || !other.rs_snapshots.empty()) {
             return false;
         }
 
@@ -1076,6 +1092,9 @@ public:
     // [0] is the LLAMA_MOE_RANDOM_ROUTING input, the rest are views of it
     std::vector<ggml_tensor *> t_moe_ids;
 
+    // the snapshot rows the graph writes, see llm_graph_context::build_rs_snapshot_cpy
+    std::vector<const ggml_tensor *> t_rs_snaps;
+
     std::vector<llm_graph_input_ptr> inputs;
     std::vector<llm_graph_fused_node> fused_nodes;
 
@@ -1179,6 +1198,8 @@ struct llm_graph_context {
     const llama_weight_scales * w_scales;
 
     std::map<llama_seq_id, llama_sampler *> samplers;
+
+    const std::vector<llm_graph_rs_snapshot> & rs_snapshots;
 
     const llm_graph_cb & cb_func;
 
@@ -1507,6 +1528,9 @@ struct llm_graph_context {
     //
     // recurrent
     //
+
+    // copy src to the start of a snapshot row of n_row elements; a row of another size is not written
+    void build_rs_snapshot_cpy(ggml_tensor * src, ggml_tensor * row, int64_t n_row);
 
     // TODO: move this implementation to llama_memory_recurrent.
     //       this is analogous to llama_kv_cache::cpy_k / cpy_v

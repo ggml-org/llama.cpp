@@ -158,6 +158,21 @@ LLAMA_API bool llama_batch_ext_set_attn_scope(struct llama_batch_ext * batch, in
 LLAMA_API const char * llama_model_decision_label(const struct llama_model * model, uint32_t i);
 
 //
+// in-pass snapshots of the recurrent state
+//
+
+// ask the next llama_decode() to keep the partial state of seq_id before pos, without a batch split at pos
+// false if not supported: then split the batch at pos
+LLAMA_API bool llama_state_seq_snapshot_add(struct llama_context * ctx, llama_seq_id seq_id, llama_pos pos);
+
+// the snapshot taken by the last llama_decode(), in the format of llama_state_seq_get_data_ext() with
+// LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY; 0 if it was not taken
+LLAMA_API size_t llama_state_seq_snapshot_get_size(struct llama_context * ctx, llama_seq_id seq_id, llama_pos pos);
+
+LLAMA_API size_t llama_state_seq_snapshot_get_data(
+        struct llama_context * ctx, uint8_t * dst, size_t size, llama_seq_id seq_id, llama_pos pos);
+
+//
 // model/context data extraction
 //
 

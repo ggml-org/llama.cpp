@@ -2493,6 +2493,25 @@ void common_prompt_checkpoint::update_dft(
     }
 }
 
+bool common_prompt_checkpoint::update_tgt_snapshot(
+        llama_context * ctx,
+        llama_seq_id seq_id,
+        llama_pos pos) {
+    const size_t ckpt_size = llama_state_seq_snapshot_get_size(ctx, seq_id, pos);
+    if (ckpt_size == 0) {
+        return false;
+    }
+
+    data_tgt.resize(ckpt_size);
+
+    const size_t n = llama_state_seq_snapshot_get_data(ctx, data_tgt.data(), ckpt_size, seq_id, pos);
+    if (n != ckpt_size) {
+        GGML_ABORT("checkpoint size mismatch: expected %zu, got %zu\n", ckpt_size, n);
+    }
+
+    return true;
+}
+
 bool common_prompt_checkpoint::load_tgt(
         llama_context * ctx,
         llama_seq_id seq_id,

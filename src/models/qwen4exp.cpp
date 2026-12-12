@@ -1530,6 +1530,16 @@ ggml_tensor * llama_model_qwen4exp::graph::build_conv_state_at(
 
     build_conv_state_store(inp, conv_states_all, conv_input, state_cols, 0);
 
+    // in-pass snapshots: the window after `off` tokens starts at column `off`
+    const bool is_p = conv_states_all == inp->mctx->get_p_l(il);
+    for (const auto & snap : rs_snapshots) {
+        GGML_ASSERT(n_seqs == 1);
+
+        ggml_tensor * src = ggml_view_2d(ctx0, conv_input, state_cols, channels, conv_input->nb[1],
+                ggml_row_size(conv_input->type, snap.off));
+        build_rs_snapshot_cpy(src, is_p ? snap.p[il] : snap.r[il], row_total);
+    }
+
     return conv_input;
 }
 

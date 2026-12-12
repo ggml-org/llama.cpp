@@ -1636,6 +1636,7 @@ void llm_graph_result::reset() {
     t_candidates.clear();
     t_sampling_all.clear();
     t_moe_ids.clear();
+    t_rs_snaps.clear();
 
     params = {};
 
@@ -1804,6 +1805,7 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     h_nextn_src      (params.h_nextn_src),
     w_scales         (params.w_scales),
     samplers         (params.samplers),
+    rs_snapshots     (params.rs_snapshots),
     cb_func          (params.cb),
     res              (params.res),
     ctx0             (res->get_ctx()),
@@ -4188,6 +4190,18 @@ llm_graph_input_dsv4 * llm_graph_context::build_inp_dsv4() const {
     inp->inp_lid.k_rot = mctx_cur->get_lid()->get_k_rot();
 
     return (llm_graph_input_dsv4 *) res->add_input(std::move(inp));
+}
+
+void llm_graph_context::build_rs_snapshot_cpy(ggml_tensor * src, ggml_tensor * row, int64_t n_row) {
+    // a row that is not written makes the context refuse the snapshots of this graph (see rs_snaps_written)
+    if (row == nullptr || ggml_nelements(row) != n_row || ggml_nelements(src) > n_row) {
+        return;
+    }
+
+    ggml_tensor * dst = ggml_view_1d(ctx0, row, ggml_nelements(src), 0);
+    ggml_build_forward_expand(gf, ggml_cpy(ctx0, src, ggml_reshape(ctx0, dst, src)));
+
+    res->t_rs_snaps.push_back(row);
 }
 
 ggml_tensor * llm_graph_context::build_rs(

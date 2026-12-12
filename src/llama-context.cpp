@@ -7,6 +7,8 @@
 #include "llama-batch.h"
 #include "llama-io.h"
 #include "llama-memory.h"
+#include "llama-memory-hybrid.h"
+#include "llama-memory-recurrent.h"
 #include "llama-mmap.h"
 #include "llama-model.h"
 #include "llama-moe-cache.h"
@@ -783,6 +785,12 @@ void llama_context::sched_new(const sched_params & params) {
     ggml_backend_sched_set_copy_callback(sched.get(), sched_copy_experts, this);
     ggml_backend_sched_set_realloc_callback(sched.get(), sched_graph_realloc, this);
 
+    // recreated on first use, with these parameters
+    gf_res_snap.reset();
+    sched_snap.reset();
+
+    sched_last = sched.get();
+
     sched_params_cur = params;
 }
 
@@ -1063,6 +1071,10 @@ bool llama_context::memory_update(bool optimize) {
         }
         gf_res_prev_active = nullptr;
 
+        if (gf_res_snap) {
+            gf_res_snap->reset();
+        }
+
         if (!mctx->apply()) {
             LLAMA_LOG_ERROR("%s: failed to apply memory update\n", __func__);
         }
@@ -1198,7 +1210,7 @@ float * llama_context::get_embeddings_span(int32_t span) {
 }
 
 void llama_context::output_embd_spans(const llama_ubatch & ubatch, ggml_tensor * t_embd_span) {
-    ggml_backend_t backend_embd = ggml_backend_sched_get_tensor_backend(sched.get(), t_embd_span);
+    ggml_backend_t backend_embd = ggml_backend_sched_get_tensor_backend(sched_last, t_embd_span);
     GGML_ASSERT(backend_embd != nullptr);
 
     const auto spans = llama_ubatch_get_spans(ubatch);
@@ -1839,6 +1851,24 @@ bool llama_context::set_adapter_cvec(
     return res;
 }
 
+// true if the graph writes every row of the snapshots
+static bool rs_snaps_written(const llm_graph_result * res, const std::vector<llm_graph_rs_snapshot> & snaps) {
+    const auto & written = res->t_rs_snaps;
+    const auto has = [&](const ggml_tensor * t) {
+        return t == nullptr || std::find(written.begin(), written.end(), t) != written.end();
+    };
+
+    for (const auto & snap : snaps) {
+        for (size_t il = 0; il < snap.s.size(); ++il) {
+            if (!has(snap.r[il]) || !has(snap.s[il]) || !has(snap.p[il])) {
+                return false;
+            }
+        }
+    }
+
+    return true;
+}
+
 llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
     if (mctx && !mctx->apply()) {
         LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
@@ -1846,23 +1876,50 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         return nullptr;
     }
 
-    auto * res = get_gf_res_prev();
+    auto * res = process_ubatch_graph(ubatch, gtype, mctx, ret);
+
+    if (!res && !rs_snaps_cur.empty() && (ret == GGML_STATUS_ALLOC_FAILED || rs_snaps_unsupported)) {
+        // the memory context is already applied, run the ubatch again without its snapshots
+        rs_snaps_disable(ubatch, rs_snaps_unsupported ? "the model graph does not take them" : "failed to allocate the snapshot graph");
+
+        res = process_ubatch_graph(ubatch, gtype, mctx, ret);
+    }
+
+    return res;
+}
+
+llm_graph_result * llama_context::process_ubatch_graph(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
+    // ubatches with in-pass snapshots use their own scheduler and graph result (see sched_snap)
+    ggml_backend_sched_t sched_s = !rs_snaps_cur.empty() ? get_sched_snap() : nullptr;
+    GGML_ASSERT(rs_snaps_cur.empty() || sched_s != nullptr);
+
+    const bool use_snap = sched_s != nullptr;
+
+    ggml_backend_sched_t sched_ub = use_snap ? sched_s : sched.get();
+
+    auto * res = use_snap ? get_gf_res_snap() : get_gf_res_prev();
     auto * gf  = res->get_gf();
+
+    const bool res_active = !use_snap && gf_res_prev_active == res;
+
+    sched_last = sched_ub;
 
     // the new graph parameters
     // in order to correctly reuse a graph, it's full topology has to be uniquely determined by these parameters
-    const auto gparams = graph_params(res, ubatch, mctx, gtype);
+    const auto gparams = graph_params(res, ubatch, mctx, gtype, sched_ub);
 
-    if (!graph_reuse_disable && gf_res_prev_active == res && res->can_reuse(gparams)) {
+    if (!graph_reuse_disable && res_active && res->can_reuse(gparams)) {
         //LLAMA_LOG_DEBUG("%s: reusing previous graph\n", __func__);
 
         n_reused++;
     } else {
-        gf_res_prev_active = nullptr;
+        if (!use_snap) {
+            gf_res_prev_active = nullptr;
+        }
         res->reset();
 
-        ggml_backend_sched_reset(sched.get());
-        ggml_backend_sched_set_eval_callback(sched.get(), cparams.cb_eval, cparams.cb_eval_user_data);
+        ggml_backend_sched_reset(sched_ub);
+        ggml_backend_sched_set_eval_callback(sched_ub, cparams.cb_eval, cparams.cb_eval_user_data);
 
         //const auto t_start_us = ggml_time_us();
 
@@ -1876,13 +1933,22 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             return nullptr;
         }
 
-        if (!ggml_backend_sched_alloc_graph(sched.get(), gf)) {
+        // the model graph takes the snapshots only if it writes every row (see build_rs_snapshot_cpy)
+        if (use_snap && !rs_snaps_written(res, gparams.rs_snapshots)) {
+            rs_snaps_unsupported = true;
+            ret = GGML_STATUS_FAILED;
+            return nullptr;
+        }
+
+        if (!ggml_backend_sched_alloc_graph(sched_ub, gf)) {
             LLAMA_LOG_ERROR("%s: failed to allocate graph\n", __func__);
             ret = GGML_STATUS_ALLOC_FAILED;
             return nullptr;
         }
 
-        gf_res_prev_active = res;
+        if (!use_snap) {
+            gf_res_prev_active = res;
+        }
     }
 
     // set the input data for the input tensors
@@ -1895,7 +1961,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
     }
 
-    const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
+    const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1, sched_ub);
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
         ret = status;
@@ -2014,7 +2080,7 @@ int llama_context::encode(const llama_batch_ext & batch_inp) {
 
     // extract logits
     if (logits.data && t_logits) {
-        ggml_backend_t backend_res = ggml_backend_sched_get_tensor_backend(sched.get(), t_logits);
+        ggml_backend_t backend_res = ggml_backend_sched_get_tensor_backend(sched_last, t_logits);
         GGML_ASSERT(backend_res != nullptr);
         GGML_ASSERT(logits.data != nullptr);
 
@@ -2025,7 +2091,7 @@ int llama_context::encode(const llama_batch_ext & batch_inp) {
     if (embd.data && t_embd_span) {
         output_embd_spans(ubatch, t_embd_span);
     } else if (embd.data && t_embd) {
-        ggml_backend_t backend_embd = ggml_backend_sched_get_tensor_backend(sched.get(), t_embd);
+        ggml_backend_t backend_embd = ggml_backend_sched_get_tensor_backend(sched_last, t_embd);
         GGML_ASSERT(backend_embd != nullptr);
 
         switch (cparams.pooling_type) {
@@ -2080,7 +2146,7 @@ int llama_context::encode(const llama_batch_ext & batch_inp) {
 
     // extract nextn embeddings (hidden state before the final output norm)
     if (embd_nextn.data && t_h_nextn && cparams.pooling_type == LLAMA_POOLING_TYPE_NONE) {
-        ggml_backend_t backend_h = ggml_backend_sched_get_tensor_backend(sched.get(), t_h_nextn);
+        ggml_backend_t backend_h = ggml_backend_sched_get_tensor_backend(sched_last, t_h_nextn);
         GGML_ASSERT(backend_h != nullptr);
 
         const uint32_t n_embd = hparams.n_embd_out();
@@ -2243,6 +2309,17 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         LLAMA_LOG_ERROR("%s: failed to initialize batch\n", __func__);
         return -1;
     }
+
+    // remove the snapshots of the previous decode
+    rs_snaps.erase(std::remove_if(rs_snaps.begin(), rs_snaps.end(), [](const rs_snapshot & snap) { return snap.taken; }), rs_snaps.end());
+
+    if (rs_snaps_off) {
+        rs_snaps.clear();
+        rs_snap_storages.clear();
+    }
+
+    // a snapshot is only taken in a ubatch that holds its sequence alone
+    balloc->split_set_one_seq(!rs_snaps.empty());
 
     const uint32_t n_tokens_all  = balloc->get_n_tokens();
     const uint32_t n_outputs_all = balloc->get_n_outputs();
@@ -2417,7 +2494,11 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
         ggml_status status;
 
+        rs_snaps_prepare(ubatch);
+
         const auto * res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status);
+
+        rs_snaps_cur.clear();
 
         if (!res) {
             // the last ubatch failed or was aborted -> remove all positions of that ubatch from the memory module
@@ -2467,7 +2548,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
         // extract logits
         if (logits.data && t_logits && n_outputs > 0 && needs_raw_logits(ubatch, sampling.samplers)) {
-            ggml_backend_t backend_res = ggml_backend_sched_get_tensor_backend(sched.get(), t_logits);
+            ggml_backend_t backend_res = ggml_backend_sched_get_tensor_backend(sched_last, t_logits);
             GGML_ASSERT(backend_res != nullptr);
             GGML_ASSERT(logits.data != nullptr);
 
@@ -2484,7 +2565,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         if (embd.data && t_embd_span) {
             output_embd_spans(ubatch, t_embd_span);
         } else if (embd.data && t_embd && n_outputs > 0) {
-            ggml_backend_t backend_embd = ggml_backend_sched_get_tensor_backend(sched.get(), t_embd);
+            ggml_backend_t backend_embd = ggml_backend_sched_get_tensor_backend(sched_last, t_embd);
             GGML_ASSERT(backend_embd != nullptr);
 
             switch (cparams.pooling_type) {
@@ -2554,7 +2635,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
             // the device buffer replaces the host extraction, see build_h_nextn_dev()
             if (embd_nextn.data && t_h_nextn && n_rows > 0 && cparams.pooling_type == LLAMA_POOLING_TYPE_NONE && !write_h_nextn) {
-                ggml_backend_t backend_h = ggml_backend_sched_get_tensor_backend(sched.get(), t_h_nextn);
+                ggml_backend_t backend_h = ggml_backend_sched_get_tensor_backend(sched_last, t_h_nextn);
                 GGML_ASSERT(backend_h != nullptr);
 
                 const uint32_t n_embd  = hparams.n_embd_out();
@@ -2577,15 +2658,18 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             const auto stride = n_vocab;
 
             // async copy the sampling data from the backend to the host
-            copy_tensor_async_rows(res->t_sampled,        sampling.sampled,    1,      n_outputs_prev, sched.get());
-            copy_tensor_async_rows(res->t_sampled_logits, sampling.logits,     stride, n_outputs_prev, sched.get(), &sampling.logits_count);
-            copy_tensor_async_rows(res->t_sampled_probs,  sampling.probs,      stride, n_outputs_prev, sched.get(), &sampling.probs_count);
-            copy_tensor_async_rows(res->t_candidates,     sampling.candidates, stride, n_outputs_prev, sched.get(), &sampling.candidates_count);
+            copy_tensor_async_rows(res->t_sampled,        sampling.sampled,    1,      n_outputs_prev, sched_last);
+            copy_tensor_async_rows(res->t_sampled_logits, sampling.logits,     stride, n_outputs_prev, sched_last, &sampling.logits_count);
+            copy_tensor_async_rows(res->t_sampled_probs,  sampling.probs,      stride, n_outputs_prev, sched_last, &sampling.probs_count);
+            copy_tensor_async_rows(res->t_candidates,     sampling.candidates, stride, n_outputs_prev, sched_last, &sampling.candidates_count);
         }
 
         n_outputs_prev += n_outputs;
         n_tokens_prev  += ubatch.n_tokens;
     } while (mctx->next());
+
+    // remove the requests that this batch did not take
+    rs_snaps.erase(std::remove_if(rs_snaps.begin(), rs_snaps.end(), [](const rs_snapshot & snap) { return !snap.taken; }), rs_snaps.end());
 
     if (layer_inp_dev && ev_layer_inp_written) {
         ggml_backend_event_record(ev_layer_inp_written.get(), layer_inp_backend);
@@ -2860,7 +2944,7 @@ bool llama_context::extract_layer_inputs(const llm_graph_result * res, size_t to
         const size_t dst_offset = token_offset * row_floats;
         GGML_ASSERT(dst_offset + nfloats <= embd_layer_inp[il].size);
 
-        ggml_backend_t backend = ggml_backend_sched_get_tensor_backend(sched.get(), t);
+        ggml_backend_t backend = ggml_backend_sched_get_tensor_backend(sched_last, t);
         GGML_ASSERT(backend != nullptr);
         // Tensor-split backends require a zero source offset.
         ggml_backend_tensor_get_async(backend, t, embd_layer_inp[il].data + dst_offset, 0, nbytes);
@@ -2993,6 +3077,30 @@ llm_graph_result * llama_context::get_gf_res_prev() {
     return gf_res_prev[n_outputs > 0].get();
 }
 
+llm_graph_result * llama_context::get_gf_res_snap() {
+    if (!gf_res_snap) {
+        gf_res_snap.reset(new llm_graph_result(gf_res_reserve->get_max_nodes()));
+    }
+    return gf_res_snap.get();
+}
+
+ggml_backend_sched_t llama_context::get_sched_snap() {
+    if (sched_params_cur.parallel) {
+        return nullptr;
+    }
+
+    if (!sched_snap) {
+        // not reserved, the snapshot graphs allocate the compute buffers on first use
+        sched_snap.reset(ggml_backend_sched_new(
+                backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), sched_params_cur.max_nodes, false, sched_params_cur.op_offload));
+
+        ggml_backend_sched_set_copy_callback(sched_snap.get(), sched_copy_experts, this);
+        ggml_backend_sched_set_realloc_callback(sched_snap.get(), sched_graph_realloc, this);
+    }
+
+    return sched_snap.get();
+}
+
 // pack sampler outputs into as few sequences as possible before using sequences without samplers
 static void ubatch_prepare_reserve(
               llama_ubatch                            & ubatch,
@@ -3068,6 +3176,12 @@ ggml_cgraph * llama_context::graph_reserve(
     }
     gf_res_prev_active = nullptr;
 
+    if (gf_res_snap) {
+        gf_res_snap->reset();
+    }
+
+    sched_last = sched.get();
+
     // store the n_outputs as it is, and restore it afterwards
     // TODO: not sure if needed, might simplify in the future by removing this
     const auto save_n_outputs = this->n_outputs;
@@ -3126,13 +3240,18 @@ llm_graph_params llama_context::graph_params(
                         llm_graph_result * res,
                       const llama_ubatch & ubatch,
             const llama_memory_context_i * mctx,
-                          llm_graph_type   gtype) const {
+                          llm_graph_type   gtype,
+                    ggml_backend_sched_t   sched_graph) const {
+    if (!sched_graph) {
+        sched_graph = sched.get();
+    }
+
     return {
         /*.model       =*/ &model,
         /*.cparams     =*/ cparams,
         /*.ubatch      =*/ ubatch,
         /*.gtype       =*/ gtype,
-        /*.sched       =*/ sched.get(),
+        /*.sched       =*/ sched_graph,
         /*.backend_cpu =*/ backend_cpu,
         /*.cvec        =*/ cvec.get(),
         /*.loras       =*/ loras.get(),
@@ -3145,8 +3264,9 @@ llm_graph_params llama_context::graph_params(
         /*.h_nextn_src   =*/ supports_state_row() ? cparams.ctx_state_src->get_h_nextn_dev() : nullptr,
         /*.w_scales    =*/ &model.w_scales,
         /*.samplers    =*/ sampling.samplers,
+        /*.rs_snapshots =*/ rs_snaps_cur,
         /*.n_outputs   =*/ n_outputs,
-        /*.cb          =*/ graph_get_cb(),
+        /*.cb          =*/ graph_get_cb(sched_graph),
         /*.res         =*/ res,
     };
 }
@@ -3158,6 +3278,12 @@ void llama_context::sched_graph_realloc(ggml_backend_sched_t sched, ggml_cgraph 
     }
 
     auto * lctx = static_cast<llama_context *>(user_data);
+
+    // the snapshot graphs change with each ubatch, do not count their reallocations
+    if (sched == lctx->sched_snap.get()) {
+        LLAMA_LOG_DEBUG("%s: snapshot graph reallocation: nodes = %d (changed = %d)\n", __func__, ggml_graph_n_nodes(gf), graph_size_changed);
+        return;
+    }
 
     if (graph_size_changed) {
         lctx->n_reallocs_diff++;
@@ -3172,7 +3298,12 @@ void llama_context::sched_graph_realloc(ggml_backend_sched_t sched, ggml_cgraph 
 
 ggml_status llama_context::graph_compute(
             ggml_cgraph * gf,
-                   bool   batched) {
+                   bool   batched,
+   ggml_backend_sched_t   sched_compute) {
+    if (!sched_compute) {
+        sched_compute = sched.get();
+    }
+
     int n_threads        = batched ? cparams.n_threads_batch : cparams.n_threads;
     ggml_threadpool_t tp = batched ? threadpool_batch        : threadpool;
 
@@ -3194,13 +3325,13 @@ ggml_status llama_context::graph_compute(
 
     copy_experts.reset();
 
-    auto status = ggml_backend_sched_graph_compute_async(sched.get(), gf);
+    auto status = ggml_backend_sched_graph_compute_async(sched_compute, gf);
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: ggml_backend_sched_graph_compute_async failed with error %d\n", __func__, status);
     }
 
     // stop polling while the other backends wrap up
-    if (tp != nullptr && pause_fn != nullptr && ggml_backend_sched_get_n_splits(sched.get()) > 1) {
+    if (tp != nullptr && pause_fn != nullptr && ggml_backend_sched_get_n_splits(sched_compute) > 1) {
         pause_fn(tp);
     }
 
@@ -3302,8 +3433,8 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
     return true;
 }
 
-llm_graph_cb llama_context::graph_get_cb() const {
-    return [&](const llama_ubatch & ubatch, ggml_tensor * cur, const char * name, int il) {
+llm_graph_cb llama_context::graph_get_cb(ggml_backend_sched_t sched_graph) const {
+    return [this, sched_graph](const llama_ubatch & ubatch, ggml_tensor * cur, const char * name, int il) {
         if (il >= 0) {
             ggml_format_name(cur, "%s-%d", name, il);
         } else {
@@ -3320,7 +3451,7 @@ llm_graph_cb llama_context::graph_get_cb() const {
                 for (const auto & backend : backends) {
                     if (ggml_backend_get_device(backend.get()) == dev_layer) {
                         if (ggml_backend_supports_op(backend.get(), cur)) {
-                            ggml_backend_sched_set_tensor_backend(sched.get(), cur, backend.get());
+                            ggml_backend_sched_set_tensor_backend(sched_graph, cur, backend.get());
                         }
                     }
                 }
@@ -3905,6 +4036,298 @@ size_t llama_context::state_set_data(const uint8_t * src, size_t size) {
 
 static constexpr uint32_t io_magic = 0xaf143cd8;
 
+//
+// in-pass snapshots [TAG_RECURRENT_SNAPSHOTS]
+//
+
+static ggml_context * rs_snap_ctx_init(const llama_memory_recurrent * mem) {
+    ggml_init_params params = {
+        /*.mem_size   =*/ 3*mem->r_l.size()*ggml_tensor_overhead(),
+        /*.mem_buffer =*/ NULL,
+        /*.no_alloc   =*/ true,
+    };
+    return ggml_init(params);
+}
+
+// one snapshot row per recurrent row of the memory, in the context that ctx_for returns for the buffer type of the row
+static bool rs_snap_rows(
+        const llama_memory_recurrent * mem,
+        const std::function<ggml_context * (ggml_backend_buffer_type_t)> & ctx_for,
+        std::vector<ggml_tensor *> & r,
+        std::vector<ggml_tensor *> & s,
+        std::vector<ggml_tensor *> & p) {
+    r.assign(mem->r_l.size(), nullptr);
+    s.assign(mem->s_l.size(), nullptr);
+    p.assign(mem->r_l.size(), nullptr);
+
+    const auto new_row = [&](const ggml_tensor * t) -> ggml_tensor * {
+        ggml_context * ctx = ctx_for(ggml_backend_buffer_get_type(t->buffer));
+        return ctx ? ggml_new_tensor_1d(ctx, t->type, t->ne[0]) : nullptr;
+    };
+
+    for (size_t il = 0; il < mem->r_l.size(); ++il) {
+        if (mem->r_l[il] == nullptr || mem->s_l[il] == nullptr || mem->r_l[il]->buffer == nullptr || mem->s_l[il]->buffer == nullptr) {
+            continue;
+        }
+        r[il] = new_row(mem->r_l[il]);
+        s[il] = new_row(mem->s_l[il]);
+        if (r[il] == nullptr || s[il] == nullptr) {
+            return false;
+        }
+
+        // the PLE conv history is a second row of the layer
+        const ggml_tensor * p_l = il < mem->p_l.size() ? mem->p_l[il] : nullptr;
+        if (p_l != nullptr && p_l->buffer != nullptr) {
+            p[il] = new_row(p_l);
+            if (p[il] == nullptr) {
+                return false;
+            }
+        }
+    }
+
+    return true;
+}
+
+llama_memory_recurrent * llama_context::rs_snap_memory() const {
+    // whether the model graph takes the snapshots is checked on the first snapshot graph (see process_ubatch_graph)
+    if (cparams.n_rs_seq > 0 && !cparams.rs_replay) {
+        return nullptr;
+    }
+
+    llama_memory_recurrent * mem = dynamic_cast<llama_memory_recurrent *>(memory.get());
+    if (!mem) {
+        // the partial state of a hybrid memory is only its recurrent part if the attention does not use SWA
+        auto * hybrid = dynamic_cast<llama_memory_hybrid *>(memory.get());
+        if (hybrid && model.hparams.swa_type == LLAMA_SWA_TYPE_NONE) {
+            mem = hybrid->get_mem_recr();
+        }
+    }
+
+    return mem;
+}
+
+int32_t llama_context::rs_snap_storage_get() {
+    for (int32_t i = 0; i < (int32_t) rs_snap_storages.size(); ++i) {
+        const bool used = std::any_of(rs_snaps.begin(), rs_snaps.end(), [i](const rs_snapshot & snap) { return snap.storage == i; });
+        if (!used) {
+            return i;
+        }
+    }
+
+    if (rs_snap_storages.size() >= rs_snap_storages_max) {
+        LLAMA_LOG_DEBUG("%s: %zu in-pass snapshot storages in use, the batch will be split instead\n", __func__, rs_snap_storages.size());
+        return -1;
+    }
+
+    const auto * mem = rs_snap_memory();
+    GGML_ASSERT(mem != nullptr);
+
+    // one row per layer, in the buffer type of the memory rows
+    rs_snap_storage st;
+
+    std::map<ggml_backend_buffer_type_t, ggml_context *> ctx_map;
+    const auto ctx_for = [&](ggml_backend_buffer_type_t buft) -> ggml_context * {
+        auto it = ctx_map.find(buft);
+        if (it != ctx_map.end()) {
+            return it->second;
+        }
+        ggml_context * ctx = rs_snap_ctx_init(mem);
+        if (ctx != nullptr) {
+            st.ctxs.emplace_back(ctx);
+            ctx_map[buft] = ctx;
+        }
+        return ctx;
+    };
+
+    if (!rs_snap_rows(mem, ctx_for, st.r, st.s, st.p)) {
+        LLAMA_LOG_WARN("%s: failed to create the snapshot tensors, the batch will be split instead\n", __func__);
+        return -1;
+    }
+
+    size_t total = 0;
+    for (auto & [buft, ctx] : ctx_map) {
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft);
+        if (buf == nullptr) {
+            LLAMA_LOG_WARN("%s: failed to allocate a snapshot buffer, the batch will be split instead\n", __func__);
+            return -1;
+        }
+        // the graph does not write the pending columns of the conv rows, clear them
+        ggml_backend_buffer_clear(buf, 0);
+        total += ggml_backend_buffer_get_size(buf);
+        st.bufs.emplace_back(buf);
+    }
+
+    LLAMA_LOG_DEBUG("%s: allocated in-pass snapshot storage %zu, %.2f MiB\n", __func__, rs_snap_storages.size(), total/1024.0/1024.0);
+
+    rs_snap_storages.push_back(std::move(st));
+
+    return (int32_t) rs_snap_storages.size() - 1;
+}
+
+void llama_context::rs_snaps_prepare(const llama_ubatch & ubatch) {
+    rs_snaps_cur.clear();
+
+    // a snapshot of the live state does not survive the next ubatch of its sequence, or a ubatch with several sequences (it can move the cells)
+    for (auto & snap : rs_snaps) {
+        if (snap.taken && snap.n_pend >= 0 && (ubatch.n_seqs_unq != 1 || ubatch.seq_id_unq[0] == snap.seq_id)) {
+            snap.taken  = false;
+            snap.n_pend = -1;
+        }
+    }
+
+    if (rs_snaps.empty() || rs_snaps_off || ubatch.n_seqs_unq != 1 || ubatch.n_tokens == 0) {
+        return;
+    }
+
+    const llama_seq_id seq_id = ubatch.seq_id[0][0];
+    const int64_t      n      = ubatch.n_seq_tokens;
+    const llama_pos    p0     = ubatch.pos[0];
+
+    if (ubatch.n_tokens != n || ubatch.pos[n - 1] != p0 + n - 1) {
+        return;
+    }
+
+    // the ubatch keeps all its tokens pending (see rs_replay_keep), take the snapshots from the live state
+    const bool keep = cparams.rs_replay && n >= 2 && n <= (int64_t) cparams.n_rs_seq + 1;
+
+    for (auto & snap : rs_snaps) {
+        if (snap.taken || snap.seq_id != seq_id) {
+            continue;
+        }
+
+        // off == 0 is not in-pass, it is the state after the previous ubatch
+        const int64_t off = snap.pos - p0;
+        if (off < 1 || off > n) {
+            continue;
+        }
+
+        if (keep) {
+            snap.n_pend = (int32_t) off;
+            snap.taken  = true;
+            continue;
+        }
+
+        if (snap.storage < 0) {
+            continue;
+        }
+
+        const auto & st = rs_snap_storages[snap.storage];
+
+        rs_snaps_cur.push_back({ (int32_t) off, st.r, st.s, st.p });
+        snap.n_pend = -1;
+        snap.taken  = true;
+    }
+}
+
+void llama_context::rs_snaps_disable(const llama_ubatch & ubatch, const char * reason) {
+    LLAMA_LOG_WARN("%s: %s, in-pass snapshots are disabled\n", __func__, reason);
+
+    // the snapshots that rs_snaps_prepare() assigned to this ubatch
+    const llama_seq_id seq_id = ubatch.seq_id[0][0];
+    const llama_pos    p0     = ubatch.pos[0];
+    for (auto & snap : rs_snaps) {
+        if (snap.taken && snap.n_pend < 0 && snap.seq_id == seq_id && snap.pos > p0 && snap.pos <= p0 + (llama_pos) ubatch.n_tokens) {
+            snap.taken = false;
+        }
+    }
+
+    rs_snaps_cur.clear();
+    rs_snaps_off = true;
+
+    // the outputs of an earlier snapshot ubatch can still be copied from its compute buffer
+    if (sched_snap) {
+        ggml_backend_sched_synchronize(sched_snap.get());
+    }
+
+    sched_last = sched.get();
+    gf_res_snap.reset();
+    sched_snap.reset();
+}
+
+bool llama_context::state_seq_snapshot_add(llama_seq_id seq_id, llama_pos pos) {
+    if (rs_snap_memory() == nullptr || seq_id < 0 || pos <= 0) {
+        return false;
+    }
+
+    // without a snapshot scheduler (pipeline parallelism, see get_sched_snap, or rs_snaps_disable) the caller splits the batch
+    if (sched_params_cur.parallel || rs_snaps_off) {
+        return false;
+    }
+
+    // a non-final ubatch could keep all its tokens pending, then its snapshot would not survive the next ubatch
+    if (cparams.rs_replay && cparams.n_rs_seq > 0 && cparams.n_ubatch < 2*(cparams.n_rs_seq + 1)) {
+        return false;
+    }
+
+    for (const auto & snap : rs_snaps) {
+        if (!snap.taken && snap.seq_id == seq_id && snap.pos == pos) {
+            return true;
+        }
+    }
+
+    // allocate the storage now, the batch split is only known at decode time
+    const int32_t storage = rs_snap_storage_get();
+    if (storage < 0) {
+        return false;
+    }
+
+    rs_snapshot snap;
+    snap.seq_id  = seq_id;
+    snap.pos     = pos;
+    snap.storage = storage;
+
+    rs_snaps.push_back(snap);
+
+    return true;
+}
+
+size_t llama_context::state_seq_snapshot_get_data(llama_seq_id seq_id, llama_pos pos, uint8_t * dst, size_t size) {
+    auto * mem = rs_snap_memory();
+
+    const auto it = std::find_if(rs_snaps.begin(), rs_snaps.end(), [&](const rs_snapshot & snap) {
+        return snap.taken && snap.seq_id == seq_id && snap.pos == pos;
+    });
+
+    if (mem == nullptr || it == rs_snaps.end()) {
+        return 0;
+    }
+
+    const auto & snap = *it;
+
+    const std::vector<ggml_tensor *> * r = nullptr;
+    const std::vector<ggml_tensor *> * s = nullptr;
+    const std::vector<ggml_tensor *> * p = nullptr;
+    if (snap.n_pend < 0) {
+        r = &rs_snap_storages[snap.storage].r;
+        s = &rs_snap_storages[snap.storage].s;
+        p = &rs_snap_storages[snap.storage].p;
+    }
+
+    const uint32_t n_pend = snap.n_pend < 0 ? 0 : (uint32_t) snap.n_pend;
+
+    std::unique_ptr<llama_io_write_i> io;
+    if (dst == nullptr) {
+        io = std::make_unique<llama_io_write_dummy>(false);
+    } else {
+        io = std::make_unique<llama_io_write_host>(dst, size);
+    }
+
+    try {
+        io->write(&io_magic, sizeof(io_magic));
+        io->write(&seq_id, sizeof(seq_id));
+
+        // same layout as state_seq_write_data() with LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY, the attention part (no SWA) is empty
+        if (!mem->state_write_snapshot(*io, seq_id, pos - 1, n_pend, r, s, p)) {
+            return 0;
+        }
+
+        return io->n_bytes();
+    } catch (const std::exception & err) {
+        LLAMA_LOG_ERROR("%s: error writing the snapshot: %s\n", __func__, err.what());
+        return 0;
+    }
+}
+
 size_t llama_context::state_seq_get_size(llama_seq_id seq_id, llama_state_seq_flags flags) {
     llama_io_write_dummy io(flags & LLAMA_STATE_SEQ_FLAGS_ON_DEVICE);
     try {
@@ -4218,6 +4641,11 @@ llama_memory_breakdown llama_context::memory_breakdown() const {
             ret[buft].context += size;
         }
     }
+    for (const auto & st : rs_snap_storages) {
+        for (const auto & buf : st.bufs) {
+            ret[ggml_backend_buffer_get_type(buf.get())].context += ggml_backend_buffer_get_size(buf.get());
+        }
+    }
     if (model.no_alloc()) {
         for (size_t i = 0; i < backends.size(); ++i) {
             ggml_backend_t             backend = backends[i].get();
@@ -4229,6 +4657,9 @@ llama_memory_breakdown llama_context::memory_breakdown() const {
             ggml_backend_t             backend = backend_ptr.get();
             ggml_backend_buffer_type_t buft    = ggml_backend_sched_get_buffer_type(sched.get(), backend);
             ret[buft].compute += ggml_backend_sched_get_buffer_size(sched.get(), backend);
+            if (sched_snap) {
+                ret[buft].compute += ggml_backend_sched_get_buffer_size(sched_snap.get(), backend);
+            }
         }
     }
     return ret;
@@ -5108,6 +5539,20 @@ size_t llama_state_seq_set_data_ext(llama_context * ctx, const uint8_t * src, si
     ctx->synchronize();
 
     return ctx->state_seq_set_data(seq_id, src, size, flags);
+}
+
+bool llama_state_seq_snapshot_add(llama_context * ctx, llama_seq_id seq_id, llama_pos pos) {
+    return ctx->state_seq_snapshot_add(seq_id, pos);
+}
+
+size_t llama_state_seq_snapshot_get_size(llama_context * ctx, llama_seq_id seq_id, llama_pos pos) {
+    return ctx->state_seq_snapshot_get_data(seq_id, pos, nullptr, 0);
+}
+
+size_t llama_state_seq_snapshot_get_data(llama_context * ctx, uint8_t * dst, size_t size, llama_seq_id seq_id, llama_pos pos) {
+    ctx->synchronize();
+
+    return ctx->state_seq_snapshot_get_data(seq_id, pos, dst, size);
 }
 
 size_t llama_state_seq_save_file(llama_context * ctx, const char * filepath, llama_seq_id seq_id, const llama_token * tokens, size_t n_token_count) {

@@ -68,6 +68,12 @@ public:
     void state_write(llama_io_write_i & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) const override;
     void state_read (llama_io_read_i  & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) override;
 
+    // write the state of seq_id at pos as state_write() would, from the rows r, s and p (one per layer) [TAG_RECURRENT_SNAPSHOTS]
+    // if they are null, write the live state with only its first n_pend pending tokens
+    bool state_write_snapshot(llama_io_write_i & io, llama_seq_id seq_id, llama_pos pos, uint32_t n_pend,
+            const std::vector<ggml_tensor *> * r, const std::vector<ggml_tensor *> * s,
+            const std::vector<ggml_tensor *> * p) const;
+
     uint32_t head = 0; // the location where the batch will be placed in the cache (see find_slot())
     uint32_t size = 0; // total number of cells, shared across all sequences
     uint32_t used = 0; // used cells (i.e. at least one seq_id)
@@ -150,7 +156,10 @@ private:
     size_t size_p_bytes() const;
 
     void state_write_meta(llama_io_write_i & io, const std::vector<std::pair<uint32_t, uint32_t>> & cell_ranges, llama_seq_id seq_id = -1) const;
-    void state_write_data(llama_io_write_i & io, const std::vector<std::pair<uint32_t, uint32_t>> & cell_ranges) const;
+    // r_src/s_src/p_src: rows that replace the r/s/p rows of a single cell
+    void state_write_data(llama_io_write_i & io, const std::vector<std::pair<uint32_t, uint32_t>> & cell_ranges,
+            const std::vector<ggml_tensor *> * r_src = nullptr, const std::vector<ggml_tensor *> * s_src = nullptr,
+            const std::vector<ggml_tensor *> * p_src = nullptr) const;
 
     bool state_read_meta(llama_io_read_i & io, uint32_t cell_count, llama_seq_id dest_seq_id = -1);
     bool state_read_data(llama_io_read_i & io, uint32_t cell_count);
