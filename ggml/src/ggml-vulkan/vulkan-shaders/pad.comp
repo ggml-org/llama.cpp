@@ -20,7 +20,11 @@ uint get_aoffset() { return p.misalign_offsets >> 16; }
 uint get_doffset() { return p.misalign_offsets & 0xFFFF; }
 
 uint wrap_around(int coord, uint size) {
-    return (uint(coord + int(size))) % size; // add size to avoid issues with negative
+    if (coord >= 0) {
+        return uint(coord) % size;
+    }
+    uint rem = (uint(0) - uint(coord)) % size;
+    return rem == 0u ? 0u : size - rem;
 }
 
 layout (binding = 0) readonly buffer A {A_TYPE data_a[];};
