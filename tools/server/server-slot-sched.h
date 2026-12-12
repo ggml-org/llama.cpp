@@ -24,8 +24,7 @@ struct server_prompt {
     // a checkpoint does not change after it is created, so the prompt cache shares it with the slot instead of a copy
     std::list<std::shared_ptr<const common_prompt_checkpoint>> checkpoints;
 
-    // the lora config that the tokens were processed with, it follows the state to the prompt cache and back
-    // TODO: slot files do not store it
+    // the lora config that the tokens were processed with, it follows the state to the prompt cache, to slot files and back
     std::vector<common_adapter_lora_info> lora;
 
     void clear() {
