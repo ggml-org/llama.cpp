@@ -924,3 +924,38 @@ def test_prompt_cache_swa_window(swa_window_server):
 
     assert cached["cache_n"]  == direct["cache_n"]
     assert cached["prompt_n"] == direct["prompt_n"]
+
+
+# with --swa-full the saved state holds every cell, so a restored slot can branch deeper than the window
+def test_slot_restore_swa_full_branch_beyond_window(swa_window_server):
+    server = swa_window_server
+    server.swa_full = True
+    server.cache_ram = 0
+    server.start()
+
+    common = tokenize(server, SWA_PROMPT)
+    prompt_a = common + tokenize(server, " The first ending of this story is a happy one." * 10)
+    prompt_b = common + tokenize(server, " But the second ending was different and sad." * 10)
+    assert len(prompt_a) - len(common) > 64  # the branch point is outside the SWA window of the saved state
+
+    # the live divergence is the reference: prompt_b reuses the common prefix of prompt_a
+    swa_next(server, 1, prompt_a)
+    live = swa_next(server, 1, prompt_b)
+    assert 0 < live["cache_n"] < len(prompt_b)
+
+    res = server.make_request("POST", "/slots/1?action=erase")
+    assert res.status_code == 200
+
+    swa_next(server, 1, prompt_a)
+    res = server.make_request("POST", "/slots/1?action=save", data={"filename": "swa_full_slot1.bin"})
+    assert res.status_code == 200
+    assert res.body["n_saved"] > 0
+
+    # fill the slot with an unrelated prompt, then bring the saved state back
+    swa_next(server, 1, tokenize(server, "Once upon a time " * 60))
+    res = server.make_request("POST", "/slots/1?action=restore", data={"filename": "swa_full_slot1.bin"})
+    assert res.status_code == 200
+
+    restored = swa_next(server, 1, prompt_b)
+    assert restored["cache_n"]  == live["cache_n"]
+    assert restored["prompt_n"] == live["prompt_n"]
