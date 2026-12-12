@@ -220,7 +220,16 @@ llama_model_wavtokenizer_dec::graph::graph(const llm_graph_params & params) : ll
 
         cur = inpL;
 
-        cur = ggml_conv_1d_dw_ph(ctx0, layer.dw, cur, 1, 1);
+        const int pad = (int) layer.dw->ne[0] / 2;
+        ggml_tensor * knl = ggml_reshape_4d(ctx0, layer.dw, layer.dw->ne[0], 1, 1, layer.dw->ne[2]);
+        ggml_tensor * img = ggml_reshape_4d(ctx0, cur, cur->ne[0], 1, cur->ne[1], cur->ne[2]);
+        ggml_tensor * y   = ggml_conv_2d_dw_direct(ctx0, knl, img, 1, 1, pad, 0, 1, 1);
+
+        if (ggml_backend_dev_supports_op(model.dev_layer(il), y)) {
+            cur = ggml_reshape_3d(ctx0, y, y->ne[0], y->ne[2], y->ne[3]);
+        } else {
+            cur = ggml_conv_1d_dw_ph(ctx0, layer.dw, cur, 1, 1);
+        }
         cur = ggml_add(ctx0, cur, layer.dw_b);
 
         cur = ggml_cont(ctx0, ggml_transpose(ctx0, cur));
