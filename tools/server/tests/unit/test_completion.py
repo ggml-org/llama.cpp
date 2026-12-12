@@ -695,6 +695,59 @@ def test_cancel_request():
     raise AssertionError("slot is still processing after the request was cancelled")
 
 
+def test_cancel_request_mid_prefill():
+    global server
+    server.n_ctx = 2048
+    server.n_slots = 1
+    server.n_batch = 8
+    server.n_ubatch = 8
+    server.n_threads = 1
+    server.server_slots = True
+    server.server_metrics = True
+    server.start()
+
+    prompt = "The quick brown fox jumps over the lazy dog. " * 40
+    res_tok = server.make_request("POST", "/tokenize", data={
+        "content": prompt,
+        "add_special": True,
+    })
+    assert res_tok.status_code == 200
+    full_prompt_tokens = len(res_tok.body["tokens"])
+    assert full_prompt_tokens > 500
+
+    # with return_progress=False, no chunks are sent during prefill, but it should still stop before processing the full prompt
+    try:
+        server.make_request("POST", "/completion", data={
+            "prompt": prompt,
+            "n_predict": 16,
+            "stream": True,
+            "return_progress": False,
+            "cache_prompt": False,
+        }, timeout=0.05)
+    except (requests.exceptions.ReadTimeout, requests.exceptions.ConnectionError):
+        pass # expected
+
+    deadline = time.time() + 10
+    while time.time() < deadline:
+        res = server.make_request("GET", "/slots")
+        if not res.body[0]["is_processing"]:
+            break
+        time.sleep(0.05)
+    else:
+        raise AssertionError("slot is still processing after mid-prefill cancel")
+
+    res_metrics = server.make_request("GET", "/metrics")
+    assert res_metrics.status_code == 200
+    metrics = {}
+    for line in res_metrics.body.splitlines():
+        if line.startswith("llamacpp:") and "{" not in line:
+            k, v = line.split(" ", 1)
+            metrics[k] = float(v)
+
+    assert metrics["llamacpp:prompt_tokens_total"] < full_prompt_tokens
+    assert metrics["llamacpp:tokens_predicted_total"] == 0
+
+
 # this test exercises the host-memory prompt cache
 # ref: https://github.com/ggml-org/llama.cpp/pull/16391
 # ref: https://github.com/ggml-org/llama.cpp/pull/17078

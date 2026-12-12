@@ -250,7 +250,7 @@ struct realtime_conversation {
 
     bool control(server_control_action action, std::string text = {}, std::vector<float> audio = {},
                  server_control_response response = {}) {
-        server_response_reader ctl(deps.queue_tasks, deps.queue_results, 1);
+        server_response_reader ctl(deps.queue_tasks, deps.queue_results, std::chrono::seconds(1));
         server_task task(SERVER_TASK_TYPE_CONTROL);
         task.id                       = ctl.get_new_id();
         task.params.control_action    = action;
@@ -986,7 +986,7 @@ struct realtime_conversation {
             return;
         }
 
-        server_response_reader rd(deps.queue_tasks, deps.queue_results, 1);
+        server_response_reader rd(deps.queue_tasks, deps.queue_results, std::chrono::seconds(1));
         {
             server_task task(SERVER_TASK_TYPE_REALTIME);
             task.id                       = rd.get_new_id();
