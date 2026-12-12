@@ -6,7 +6,6 @@ common_chat_params common_chat_params_init_qwen3_coder(const common_chat_templat
 
     const std::string GEN_PREFIX = "<|im_start|>assistant\n";
 
-    data.prompt            = common_chat_template_direct_apply_impl(tmpl, inputs);
     data.generation_prompt = common_chat_template_generation_prompt_impl(tmpl, inputs);
     data.format            = COMMON_CHAT_FORMAT_PEG_NATIVE;
 
@@ -33,6 +32,24 @@ common_chat_params common_chat_params_init_qwen3_coder(const common_chat_templat
         } catch (const std::exception &) {
             // a template that cannot render without thinking keeps the default layout
         }
+    }
+
+    // LFM3 without thinking: a past turn with only tool calls ends in "<think></think>" like the generation prompt, and the model calls a tool again.
+    // A space as content keeps the two apart.
+    if (compact_think && !inputs.enable_thinking && inputs.messages.is_array() && is_lfm3_template(tmpl.source())) {
+        autoparser::generation_params adjusted = inputs;
+        for (auto & message : adjusted.messages) {
+            const bool calls_tools = message.contains("tool_calls") && message.at("tool_calls").is_array() &&
+                                     !message.at("tool_calls").empty();
+            const bool no_content  = !message.contains("content") || message.at("content").is_null() ||
+                                     (message.at("content").is_string() && message.at("content").get<std::string>().empty());
+            if (message.value("role", "") == "assistant" && calls_tools && no_content) {
+                message["content"] = " ";
+            }
+        }
+        data.prompt = common_chat_template_direct_apply_impl(tmpl, adjusted);
+    } else {
+        data.prompt = common_chat_template_direct_apply_impl(tmpl, inputs);
     }
 
     if (supports_reasoning) {

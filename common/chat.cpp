@@ -876,7 +876,7 @@ static std::string common_chat_template_render(const common_chat_template & tmpl
 }
 
 // LFM3 format detection: template renders deferred tools inside <additional_tools>...</additional_tools>
-static bool is_lfm3_template(const std::string & src) {
+bool is_lfm3_template(const std::string & src) {
     return src.find("<additional_tools>") != std::string::npos;
 }
 

@@ -6508,6 +6508,37 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             .expect_content(R"({"answer":42})")
             .run();
 
+        // without thinking, a past turn with only tool calls must not end like the generation prompt
+        {
+            auto tmpls = read_templates("models/templates/LFM3.jinja");
+            common_chat_templates_inputs inputs;
+            inputs.messages = common_chat_msgs_parse_oaicompat(json::parse(R"([
+                {"role": "user", "content": "Update the description"},
+                {"role": "assistant", "content": "", "tool_calls": [{"id": "c0", "type": "function",
+                 "function": {"name": "special_function", "arguments": "{\"arg1\": 1}"}}]},
+                {"role": "tool", "tool_call_id": "c0", "content": "{\"success\": true}"}
+            ])"));
+            inputs.tools                 = { special_function_tool };
+            inputs.add_generation_prompt = true;
+
+            inputs.enable_thinking = false;
+            const auto off = common_chat_templates_apply(tmpls.get(), inputs).prompt.str();
+            assert_contains(off, "<|im_start|>assistant\n<think></think> <tool_call>");
+            assert_not_contains(off, "<think></think><tool_call>");
+            assert_equals(true, string_ends_with(off, "<|im_start|>assistant\n<think></think>"));
+
+            // with thinking, no change
+            inputs.enable_thinking = true;
+            const auto on = common_chat_templates_apply(tmpls.get(), inputs).prompt.str();
+            assert_not_contains(on, "<think></think> <tool_call>");
+
+            // Qwen4 has the same layout, no change
+            auto qwen4 = read_templates("models/templates/Qwen4-35B-A3B.jinja");
+            inputs.enable_thinking = false;
+            const auto qwen4_off = common_chat_templates_apply(qwen4.get(), inputs).prompt.str();
+            assert_not_contains(qwen4_off, "<think></think> <tool_call>");
+        }
+
         // a deferred tool is left out of <tools>, a tool_reference renders it, and its schema types the call
         const auto deferred_tools = common_chat_tools_parse_oaicompat(json::parse(R"([
             {"type": "function", "function": {"name": "tool_search", "description": "Search for tools",

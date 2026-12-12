@@ -23,6 +23,9 @@ void foreach_function(const json & tools, const std::function<void(size_t, const
 // iterate over the parameters of a function tool, passing each parameter with its index and the document that owns it
 void foreach_parameter(const json & function, const std::function<void(size_t, const common_chat_schema_property &, const common_chat_schema_document_ptr &)> & fn);
 
+// LFM3 format detection: the template renders deferred tools inside <additional_tools>...</additional_tools>
+bool is_lfm3_template(const std::string & src);
+
 // render a template; the override arguments let a parser feed in messages, tools or context it has rewritten
 common_chat_prompt common_chat_template_direct_apply_impl(
     const common_chat_template & tmpl,
