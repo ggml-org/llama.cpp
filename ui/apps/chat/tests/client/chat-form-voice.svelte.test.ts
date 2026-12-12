@@ -32,7 +32,6 @@ function seed(
 	restore = seedStores({
 		config: {
 			...config,
-			autoMicOnEmpty: true,
 			[SETTINGS_KEYS.VOICE_INPUT_MODE]: inputMode,
 			[SETTINGS_KEYS.VOICE_TRANSCRIBE_MESSAGES]: true
 		},

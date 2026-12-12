@@ -110,6 +110,12 @@ public:
 
     ov::element::Type get_output_type() const { return m_decoder->get_output_type(m_node_idx); }
 
+    int get_input_ggml_type(size_t index) const {
+        return m_decoder->get_input_ggml_type(m_node_idx, m_input_names[index]);
+    }
+
+    int get_output_ggml_type() const { return m_decoder->get_output_ggml_type(m_node_idx); }
+
     std::vector<size_t> get_output_stride() const { return m_decoder->get_output_stride(m_node_idx); }
 
     Output<Node> get_input(int idx) const override {
@@ -159,6 +165,8 @@ public:
 
     int get_op_case() const { return m_decoder->get_op_case(m_node_idx); }
 
+    int get_node_idx() const { return m_node_idx; }
+
     bool is_static() const { return m_decoder->is_static(); }
 
     bool is_stateful() const { return m_decoder->is_stateful(); }
@@ -168,6 +176,8 @@ public:
     int get_static_n_tokens() const { return m_decoder->get_static_n_tokens(); }
 
     int get_ssm_state_size() const { return m_decoder->get_ssm_state_size(); }
+
+    int get_ctx_size() const { return m_decoder->get_ctx_size(); }
 
 private:
     std::shared_ptr<GgmlDecoder> m_decoder;

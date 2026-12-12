@@ -1,4 +1,5 @@
 #include "loom-jit.h"
+#include "kernels.generated.h"
 
 #include "loomc/launch_config.h"
 #include "loomc/loomc.h"
@@ -11,6 +12,31 @@
 #include <new>
 #include <string>
 #include <vector>
+
+// From Loom source to a running GPU kernel.
+//
+// Build time (.loom files -> embedded .loomb files)
+//   loom-link encodes each kernel, library, and architecture's target definitions as Loom bytecode.
+//   kernels.generated.h embeds the bytes in the backend and records each file's name and size.
+//
+// JIT initialization (embedded bytecode + device target definitions -> frozen link index)
+//   The index is a read-only database for Loom IR. It records where each symbol is defined
+//   and which symbols it directly references. All kernel variants on this device share it.
+//
+// Linking (index + kernel name + tuning bindings + device profile -> linked Loom IR)
+//   Starting at the named kernel, the linker follows its dependencies and assembles their IR
+//   into one module. It applies the supplied bindings. Some template choices can remain open.
+//
+// Compilation (linked Loom IR -> prepared AMDGPU Low IR + host launch-program bytecode)
+//   The compiler requires resolved tuning values and lowers the kernel to instruction-level
+//   IR for the target GPU. It also produces the program that computes the launch dimensions.
+//
+// Emission (prepared AMDGPU Low IR -> HSACO)
+//   The emitter encodes the GPU instructions in an AMDGPU code object that HRX can load.
+//
+// Dispatch (workload + launch program + loaded executable -> GPU execution)
+//   The host evaluates the launch program to get workgroup counts, workgroup sizes and
+//   subgroup size. HRX dispatches the kernel with those dimensions, scalars and buffers.
 
 static constexpr size_t GGML_HRX_LOOM_MAX_LAUNCH_RESULTS = 1024;
 
@@ -34,9 +60,10 @@ struct ggml_hrx_loom_jit {
     loomc_target_profile_t *     target_profile     = nullptr;
     loomc_compiler_t *           compiler           = nullptr;
     loomc_pass_program_t *       pass_program       = nullptr;
-    std::string                  targets; // Loom source that defines the kernel targets.
+    loomc_link_index_t *         index              = nullptr;
 
     ~ggml_hrx_loom_jit() {
+        loomc_link_index_release(index);
         loomc_pass_program_release(pass_program);
         loomc_compiler_release(compiler);
         loomc_target_profile_release(target_profile);
@@ -77,7 +104,6 @@ using loom_source             = loom_handle<loomc_source_t, loomc_source_release
 using loom_module             = loom_handle<loomc_module_t, loomc_module_release>;
 using loom_result             = loom_handle<loomc_result_t, loomc_result_release>;
 using loom_link_index_builder = loom_handle<loomc_link_index_builder_t, loomc_link_index_builder_free>;
-using loom_link_index         = loom_handle<loomc_link_index_t, loomc_link_index_release>;
 using loom_linker             = loom_handle<loomc_linker_t, loomc_linker_release>;
 
 #if defined(LOOMC_ARTIFACT_ROLE_COMPILE_REPORT)
@@ -153,6 +179,13 @@ static hrx_status_t status_from_result(const loomc_result_t * result, const char
                 continue;
             }
             message += "\n  ";
+            if (diag->range.source != nullptr) {
+                const loomc_string_view_t name = loomc_source_identifier(diag->range.source);
+                if (name.size) {
+                    message.append(name.data, name.size);
+                    message += ": ";
+                }
+            }
             message.append(diag->code.data, diag->code.size);
             message += ": ";
             message.append(diag->message.data, diag->message.size);
@@ -191,93 +224,66 @@ static hrx_status_t copy_artifact(const loomc_artifact_t * artifact, std::vector
     return hrx_ok_status();
 }
 
-static hrx_status_t create_source(const ggml_hrx_loom_source & src, loomc_source_t ** out) {
+static hrx_status_t add_index_source(loomc_link_index_builder_t * builder, const ggml_hrx_loom_source & file) {
     loomc_source_options_t options = {};
     options.type           = LOOMC_STRUCTURE_TYPE_SOURCE_OPTIONS;
     options.structure_size = sizeof(options);
-    options.format         = LOOMC_SOURCE_FORMAT_TEXT;
-    options.identifier     = loomc_make_cstring_view(src.identifier);
-    options.contents       = loomc_make_byte_span(src.data, src.size);
+    options.format         = LOOMC_SOURCE_FORMAT_BYTECODE;
+    options.identifier     = loomc_make_cstring_view(file.identifier);
+    options.contents       = loomc_make_byte_span(file.data, file.size);
     options.storage        = LOOMC_SOURCE_STORAGE_BORROWED;
-    return status_from_loom(loomc_source_create(&options, loomc_allocator_system(), out), "create Loom source");
+    loom_source source;
+    hrx_status_t status = status_from_loom(loomc_source_create(&options, loomc_allocator_system(), source.out()), "create Loom source");
+    if (!hrx_status_is_ok(status)) {
+        return status;
+    }
+
+    loomc_link_index_source_options_t provider = {};
+    provider.provider_name = options.identifier;
+    provider.role          = LOOMC_LINK_PROVIDER_ROLE_INPUT;
+    return status_from_loom(loomc_link_index_builder_add_source(builder, source.get(), &provider, nullptr), "index Loom source");
 }
 
-static hrx_status_t index_source(loomc_link_index_builder_t * builder, loomc_source_t * source, const char * name) {
-    loomc_link_index_source_options_t options = {};
-    options.provider_name = loomc_make_cstring_view(name);
-    options.role          = LOOMC_LINK_PROVIDER_ROLE_INPUT;
-    return status_from_loom(loomc_link_index_builder_add_source(builder, source, &options, nullptr), "index Loom source");
-}
-
-static hrx_status_t finish_index(loomc_link_index_builder_t * builder, loom_link_index & index) {
-    loom_result  result;
-    hrx_status_t status = status_from_loom(loomc_link_index_builder_finish(builder, index.out(), result.out()), "finish Loom link index");
+// Build one index for the device JIT. Every kernel and tuning configuration on this device shares it.
+static hrx_status_t build_kernel_index(ggml_hrx_loom_jit * jit, const ggml_hrx_loom_source & targets) {
+    loom_link_index_builder builder;
+    hrx_status_t status = status_from_loom(loomc_link_index_builder_allocate(jit->context, nullptr, loomc_allocator_system(), builder.out()),
+                                           "allocate Loom link index");
+    if (!hrx_status_is_ok(status)) {
+        return status;
+    }
+    // Register the bytecode for each kernel source and library. The filename identifies the source in Loom diagnostics.
+    for (const auto & file : ggml_hrx_loomb_files) {
+        status = add_index_source(builder.get(), { file.data, file.size, file.name });
+        if (!hrx_status_is_ok(status)) {
+            return status;
+        }
+    }
+    // Resolve target declarations such as @ggml_wave64 from this device's embedded target file.
+    status = add_index_source(builder.get(), targets);
+    if (!hrx_status_is_ok(status)) {
+        return status;
+    }
+    loom_result result;
+    // The frozen index is a read-only database for Loom IR. It records where to find each symbol's definition and its direct dependencies.
+    status = status_from_loom(loomc_link_index_builder_finish(builder.get(), &jit->index, result.out()), "finish Loom link index");
     if (!hrx_status_is_ok(status)) {
         return status;
     }
     return status_from_result(result.get(), "Loom source indexing failed");
 }
 
-// config.decl ops are not call edges. A selective link drops them. Thus link all library sources into one archive first, then write it back as text.
-static hrx_status_t archive_sources(ggml_hrx_loom_jit * jit, loomc_linker_t * linker, loomc_workspace_t * workspace,
-                                   const char * name, loom_link_index & index, loom_source & archived) {
-    loom_module          module;
-    loom_result          result;
-    loomc_link_options_t options = {};
-    options.type           = LOOMC_STRUCTURE_TYPE_LINK_OPTIONS;
-    options.structure_size = sizeof(options);
-    options.link_index     = index.get();
-    options.module_name    = loomc_make_cstring_view(name);
-    options.flags          = LOOMC_LINK_FLAG_STRIP_TEST_SYMBOLS;
-    hrx_status_t status = status_from_loom(loomc_link_module(linker, workspace, &options, module.out(), result.out()), "archive Loom module");
-    if (!hrx_status_is_ok(status)) {
-        return status;
-    }
-    status = status_from_result(result.get(), "Loom archive link failed");
-    if (!hrx_status_is_ok(status)) {
-        return status;
-    }
-
-    loomc_module_serialize_options_t serialize = {};
-    serialize.type           = LOOMC_STRUCTURE_TYPE_MODULE_SERIALIZE_OPTIONS;
-    serialize.structure_size = sizeof(serialize);
-    serialize.format         = LOOMC_SOURCE_FORMAT_TEXT;
-    serialize.identifier     = loomc_make_cstring_view(name);
-    status = status_from_loom(loomc_module_serialize_to_source(module.get(), &serialize, loomc_allocator_system(), archived.out()),
-                              "serialize Loom archive");
-    if (!hrx_status_is_ok(status)) {
-        return status;
-    }
-
-    loom_link_index_builder builder;
-    status = status_from_loom(loomc_link_index_builder_allocate(jit->context, nullptr, loomc_allocator_system(), builder.out()),
-                              "allocate Loom archive index");
-    if (!hrx_status_is_ok(status)) {
-        return status;
-    }
-    status = index_source(builder.get(), archived.get(), name);
-    if (!hrx_status_is_ok(status)) {
-        return status;
-    }
-    return finish_index(builder.get(), index);
-}
-
 } // namespace
 
-hrx_status_t ggml_hrx_loom_jit_create(const char * processor, const char * kernel_target, ggml_hrx_loom_jit ** out_jit) {
+hrx_status_t ggml_hrx_loom_jit_create(const char * processor, const ggml_hrx_loom_source & targets, ggml_hrx_loom_jit ** out_jit) {
     *out_jit = nullptr;
-    if (processor == nullptr || processor[0] == '\0' || kernel_target == nullptr || kernel_target[0] == '\0') {
+    if (processor == nullptr || processor[0] == 0 || targets.data == nullptr || targets.size == 0) {
         return make_status(HRX_STATUS_INVALID_ARGUMENT, "Loom JIT needs a target processor");
     }
     std::unique_ptr<ggml_hrx_loom_jit> jit(new (std::nothrow) ggml_hrx_loom_jit());
     if (!jit) {
         return make_status(HRX_STATUS_OUT_OF_MEMORY, "allocate Loom JIT");
     }
-    // Kernels and library providers use target.decl. The family records are requirements and do not follow the device.
-    jit->targets = std::string("amdgpu.target<") + kernel_target + "> @ggml_wave32 {subgroup_size = 32}\n" +
-                   "amdgpu.target<" + kernel_target + "> @ggml_wave64 {subgroup_size = 64}\n" +
-                   "amdgpu.target<gfx11-generic> @ggml_gfx11\n" +
-                   "amdgpu.target<gfx12-generic> @ggml_gfx12\n";
 
     hrx_status_t status = status_from_loom(loomc_target_environment_create_amdgpu(loomc_allocator_system(), &jit->target_environment),
                                            "create AMDGPU target environment");
@@ -332,6 +338,11 @@ hrx_status_t ggml_hrx_loom_jit_create(const char * processor, const char * kerne
         return status;
     }
 
+    status = build_kernel_index(jit.get(), targets);
+    if (!hrx_status_is_ok(status)) {
+        return status;
+    }
+
     *out_jit = jit.release();
     return hrx_ok_status();
 }
@@ -344,8 +355,8 @@ hrx_status_t ggml_hrx_loom_compile(ggml_hrx_loom_jit * jit, const ggml_hrx_loom_
                                    ggml_hrx_loom_compile_result * out_result) {
     out_result->hsaco.clear();
     out_result->launch = nullptr;
-    if (options->source.data == nullptr || options->source.size == 0 || options->symbol == nullptr) {
-        return make_status(HRX_STATUS_INVALID_ARGUMENT, "Loom compile needs a source and a symbol");
+    if (options->symbol == nullptr) {
+        return make_status(HRX_STATUS_INVALID_ARGUMENT, "Loom compile needs a kernel symbol");
     }
     const char * symbol = options->symbol;
 
@@ -356,44 +367,8 @@ hrx_status_t ggml_hrx_loom_compile(ggml_hrx_loom_jit * jit, const ggml_hrx_loom_
         return status;
     }
 
-    loom_link_index_builder builder;
-    status = status_from_loom(loomc_link_index_builder_allocate(jit->context, nullptr, loomc_allocator_system(), builder.out()),
-                              "allocate Loom link index");
-    if (!hrx_status_is_ok(status)) {
-        return status;
-    }
-
-    std::vector<ggml_hrx_loom_source> inputs = { options->source };
-    inputs.insert(inputs.end(), options->deps, options->deps + options->n_deps);
-    inputs.push_back({ jit->targets.data(), jit->targets.size(), "ggml-hrx-targets.loom" });
-
-    // The sources must stay alive until the index is complete.
-    std::vector<std::unique_ptr<loom_source>> sources;
-    for (const ggml_hrx_loom_source & src : inputs) {
-        sources.emplace_back(new loom_source());
-        status = create_source(src, sources.back()->out());
-        if (!hrx_status_is_ok(status)) {
-            return status;
-        }
-        status = index_source(builder.get(), sources.back()->get(), src.identifier);
-        if (!hrx_status_is_ok(status)) {
-            return status;
-        }
-    }
-    loom_link_index index;
-    status = finish_index(builder.get(), index);
-    if (!hrx_status_is_ok(status)) {
-        return status;
-    }
-
     loom_linker linker;
     status = status_from_loom(loomc_linker_create(jit->context, nullptr, loomc_allocator_system(), linker.out()), "create Loom linker");
-    if (!hrx_status_is_ok(status)) {
-        return status;
-    }
-
-    loom_source archived;
-    status = archive_sources(jit, linker.get(), workspace.get(), options->source.identifier, index, archived);
     if (!hrx_status_is_ok(status)) {
         return status;
     }
@@ -411,13 +386,15 @@ hrx_status_t ggml_hrx_loom_compile(ggml_hrx_loom_jit * jit, const ggml_hrx_loom_
     target_options.specializations      = &specialization;
     target_options.specialization_count = 1;
 
+    // Starting at the named kernel, the linker follows references in the index to compute the dependency closure.
+    // It materializes the selected IR into one module using the tuning bindings and device profile.
     const loomc_string_view_t roots[] = { loomc_make_cstring_view(symbol) };
     loomc_link_options_t link = {};
     link.type                  = LOOMC_STRUCTURE_TYPE_LINK_OPTIONS;
     link.structure_size        = sizeof(link);
     link.next                  = &target_options;
     link.mode                  = LOOMC_LINK_MODE_LINK;
-    link.link_index            = index.get();
+    link.link_index            = jit->index;
     link.module_name           = loomc_make_cstring_view(symbol);
     link.root_symbols          = roots;
     link.root_symbol_count     = 1;
@@ -436,6 +413,7 @@ hrx_status_t ggml_hrx_loom_compile(ggml_hrx_loom_jit * jit, const ggml_hrx_loom_
         return status;
     }
 
+    // The compiler requires resolved config values. It lowers the linked module in place for AMDGPU and produces launch-config bytecode.
     loomc_compile_options_t compile = {};
     compile.type           = LOOMC_STRUCTURE_TYPE_COMPILE_OPTIONS;
     compile.structure_size = sizeof(compile);
@@ -454,6 +432,7 @@ hrx_status_t ggml_hrx_loom_compile(ggml_hrx_loom_jit * jit, const ggml_hrx_loom_
         return status;
     }
 
+    // Load the launch bytecode and select this kernel's function. At dispatch it maps the workload to workgroup counts, workgroup sizes and subgroup size.
     const loomc_artifact_t * launch_artifact = find_artifact(result.get(), LOOM_ARTIFACT_LAUNCH_CONFIG, LOOMC_ARTIFACT_FORMAT_LOOM_BYTECODE);
     if (launch_artifact == nullptr) {
         return make_status(HRX_STATUS_NOT_FOUND, "Loom did not return a launch config");
@@ -473,6 +452,7 @@ hrx_status_t ggml_hrx_loom_compile(ggml_hrx_loom_jit * jit, const ggml_hrx_loom_
         return status;
     }
 
+    // Emit the lowered module as an AMDGPU code object and copy its HSACO bytes into out_result for the runtime to load.
     loomc_emit_options_t emit = {};
     emit.type            = LOOMC_STRUCTURE_TYPE_EMIT_OPTIONS;
     emit.structure_size  = sizeof(emit);

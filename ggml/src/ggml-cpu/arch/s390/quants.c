@@ -1390,6 +1390,8 @@ void ggml_vec_dot_iq4_nl_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const v
     const int8x16_t v_k = vec_xl(0, kvalues_iq4nl);
     const uint8x16_t v_m = vec_splat_u8(0x0F);
 
+    float32x4_t acc = vec_splats(0.0f);
+
     for (; ib < nb; ++ib) {
         const block_iq4_nl * GGML_RESTRICT x0 = &x[ib];
         const block_q8_0   * GGML_RESTRICT y0 = &y[ib];
@@ -1404,9 +1406,12 @@ void ggml_vec_dot_iq4_nl_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const v
         const int8x16_t v_yl = vec_xl(0      , y0->qs);
         const int8x16_t v_yh = vec_xl(QK8_0/2, y0->qs);
         const int32x4_t v_xy = ggml_vec_dot_s32(ggml_vec_dot_s32(vec_splats(0), v_xl, v_yl), v_xh, v_yh);
+        const float32x4_t v_d = vec_splats(GGML_CPU_FP16_TO_FP32(x0->d) * GGML_CPU_FP16_TO_FP32(y0->d));
 
-        sumf += GGML_CPU_FP16_TO_FP32(x0->d) * GGML_CPU_FP16_TO_FP32(y0->d) * vec_hsum_i32x4(v_xy);
+        acc = vec_madd(vec_float(v_xy), v_d, acc);
     }
+
+    sumf = vec_hsum_f32x4(acc);
 
     *s = sumf;
 #else

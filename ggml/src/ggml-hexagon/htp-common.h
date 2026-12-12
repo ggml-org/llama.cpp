@@ -86,11 +86,11 @@ static inline bool htp_tensor_is_stored_f16(const struct ggml_tensor * t) {
 }
 
 static inline enum ggml_type htp_effective_type(const struct ggml_tensor * t) {
-    return ggml_hexagon_tensor_is_lowered_f16(t) ? GGML_TYPE_F16 : t->type;
+    return htp_tensor_is_stored_f16(t) ? GGML_TYPE_F16 : t->type;
 }
 
 static inline uint8_t * htp_tensor_data_ptr(const struct ggml_tensor * t) {
-    if (!ggml_hexagon_tensor_is_lowered_f16(t) || !t->view_src) {
+    if (!htp_tensor_is_stored_f16(t) || !t->view_src) {
         return (uint8_t *) t->data;
     }
     const struct ggml_tensor * root = htp_tensor_root(t);
@@ -98,13 +98,13 @@ static inline uint8_t * htp_tensor_data_ptr(const struct ggml_tensor * t) {
 }
 
 static inline size_t htp_tensor_nbytes(const struct ggml_tensor * t) {
-    return ggml_hexagon_tensor_is_lowered_f16(t) ? (ggml_nbytes(t) / 2) : ggml_nbytes(t);
+    return htp_tensor_is_stored_f16(t) ? (ggml_nbytes(t) / 2) : ggml_nbytes(t);
 }
 
 // Lower a tagged F32 tensor to F16 on the stack and clear HTP_TENSOR_LOWERED_F16 so lowering is idempotent.
 static inline struct ggml_tensor htp_tensor_lower_f16(const struct ggml_tensor * t) {
     struct ggml_tensor m = *t;
-    if (ggml_hexagon_tensor_is_lowered_f16(t)) {
+    if (htp_tensor_is_stored_f16(t)) {
         m.type = GGML_TYPE_F16;
         for (int d = 0; d < GGML_MAX_DIMS; ++d) {
             m.nb[d] /= 2;

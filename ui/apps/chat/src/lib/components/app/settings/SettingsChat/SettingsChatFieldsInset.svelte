@@ -2,40 +2,36 @@
 	The settings fields as a phone's native inset list: switches, pickers and numbers as rows of
 	one group, prompts and choices of one as groups of their own, each help text under its label.
 	A change is handed on when it is made: a switch or a pick at once, typed text once it is left.
+	Rows given as children close the last group, a feature's own page beside its switch for one.
 -->
 <script lang="ts">
+	import SettingsFieldRevert from './SettingsFieldRevert.svelte';
 	import { NativeSelect } from '@ggml-org/llama-ui/app/forms';
 	import { InsetList, InsetListRow } from '@ggml-org/llama-ui/app/sheets';
 	import { Switch } from '@ggml-org/llama-ui/ui/switch';
 	import { Textarea } from '@ggml-org/llama-ui/ui/textarea';
 	import { Check, FlaskConical, RotateCcw } from '@lucide/svelte';
-	import McpLogo from '#lib/components/app/mcp/McpLogo.svelte';
-	import {
-		MANAGE_MCP_SERVERS_LABEL,
-		NUMERIC_FIELDS,
-		SETTING_CONFIG_INFO,
-		SETTINGS_KEYS,
-		SETTINGS_SHEET_TEXT
-	} from '#lib/constants/index.ts';
+	import { NUMERIC_FIELDS, SETTINGS_KEYS, SETTINGS_SHEET_TEXT } from '#lib/constants/index.ts';
 	import { SettingsFieldBlock, SettingsFieldType } from '#lib/enums/settings.enums.ts';
 	import { useSettingsFieldDefaults } from '#lib/hooks/use-settings-field-defaults.svelte.ts';
-	import { settingsStore, uiStore } from '#lib/stores/index.ts';
+	import { settingsStore } from '#lib/stores/index.ts';
+	import { settingsReverts } from '#lib/stores/settings-reverts.svelte.ts';
 	import { normalizeFloatingPoint } from '#lib/utils/precision.ts';
-	import { tick } from 'svelte';
+	import { SETTING_ROW_ATTRIBUTE } from '#lib/utils/settings-search.ts';
+	import { type Snippet, tick } from 'svelte';
 
 	interface Props {
+		/** Rows of the caller's, at the end of the last group, or in one of their own after a prompt. */
+		children?: Snippet;
 		/** The subgroup's title, shown above its first group of rows. */
 		title?: string;
 		fields: SettingsFieldConfig[];
 		localConfig: SettingsConfigType;
 		onConfigChange: (key: string, value: string | boolean) => void;
-		/** Opens the MCP servers as a page of the sheet; without it, they open in their dialog */
-		onManageMcpServers?: () => void;
 		onThemeChange?: (theme: string) => void;
 	}
 
-	let { fields, localConfig, onConfigChange, onManageMcpServers, onThemeChange, title }: Props =
-		$props();
+	let { children, fields, localConfig, onConfigChange, onThemeChange, title }: Props = $props();
 
 	/** Rows share a group; a prompt or a choice of one gets a group of its own. */
 	type Block =
@@ -81,9 +77,7 @@
 		return title && field.label.toLowerCase() === title.toLowerCase() ? null : field.label;
 	}
 
-	function helpOf(field: SettingsFieldConfig): string | undefined {
-		return field.help || SETTING_CONFIG_INFO[field.key] || undefined;
-	}
+	const helpOf = fieldDefaults.helpOf;
 
 	function valueOf(key: string): string {
 		return String(localConfig[key] ?? '');
@@ -97,11 +91,19 @@
 		const input = event.currentTarget;
 		const key = input.name;
 
+		// a field left as it was commits nothing, and once the change has committed the blur
+		// after it finds the value in place
+		if (input.value === valueOf(key)) return;
+
 		onConfigChange(key, input.value);
+		// at once, so the blur that follows a change sees the value the change left
+		input.value = valueOf(key);
 		void tick().then(() => (input.value = valueOf(key)));
 	}
 
+	// the value before the reset is the one to offer back, so it is held before the reset writes
 	function resetToDefault(key: string) {
+		settingsReverts.record(key, settingsStore.config[key]);
 		settingsStore.resetParameterToServerDefault(key);
 		onConfigChange(key, '');
 	}
@@ -125,28 +127,18 @@
 							{:else}
 								{@render numberRow(field)}
 							{/if}
-
-							{#if field.key === SETTINGS_KEYS.ENABLE_MCP && Boolean(localConfig[field.key])}
-								<InsetListRow
-									chevron
-									onclick={() =>
-										onManageMcpServers ? onManageMcpServers() : uiStore.openMcpServers()}
-								>
-									{#snippet leading()}
-										<McpLogo class="size-icon-md shrink-0" />
-									{/snippet}
-
-									<span class="flex-1">{MANAGE_MCP_SERVERS_LABEL}</span>
-								</InsetListRow>
-							{/if}
 						{/each}
+
+						{#if index === blocks.length - 1}
+							{@render children?.()}
+						{/if}
 					</InsetList>
 				{:else}
 					{@const field = block.field}
 					{@const help = helpOf(field)}
 					{@const showCaption = index > 0 || ownCaption(field) !== null}
 
-					<div class="flex flex-col gap-1.5">
+					<div class="flex flex-col gap-1.5" {...{ [SETTING_ROW_ATTRIBUTE]: field.key }}>
 						{#if showCaption}
 							<h3
 								class={[
@@ -168,13 +160,14 @@
 									aria-label={field.label}
 									class="min-h-32 resize-none rounded-none border-0! bg-transparent! px-4 py-3 text-body shadow-none! focus-visible:ring-0 dark:bg-transparent!"
 									name={field.key}
+									onblur={handleTextChange}
 									onchange={handleTextChange}
 									placeholder={field.placeholder ?? ''}
 									value={valueOf(field.key)}
 								/>
 
 								{#if field.key === SETTINGS_KEYS.SYSTEM_MESSAGE}
-									<InsetListRow as="label" bodyClass="gap-4 py-3">
+									<InsetListRow as="label" bodyClass="gap-8 py-3">
 										<span class="flex-1">{SETTINGS_SHEET_TEXT.SHOW_SYSTEM_MESSAGE}</span>
 
 										<Switch
@@ -222,6 +215,7 @@
 									autocomplete={field.isPrivate ? 'new-password' : 'off'}
 									class="min-h-12 w-full border-0 bg-transparent px-4 text-body shadow-none outline-none placeholder:text-muted-foreground focus:ring-0"
 									name={field.key}
+									onblur={handleTextChange}
 									onchange={handleTextChange}
 									placeholder={field.placeholder ?? ''}
 									type={field.isPrivate ? 'password' : 'text'}
@@ -237,6 +231,10 @@
 					</div>
 				{/if}
 			{/each}
+
+			{#if children && blocks[blocks.length - 1].kind !== SettingsFieldBlock.ROWS}
+				<InsetList>{@render children()}</InsetList>
+			{/if}
 		</div>
 	</div>
 {/if}
@@ -261,17 +259,20 @@
 {/snippet}
 
 {#snippet switchRow(field: SettingsFieldConfig)}
-	{@const locked = fieldDefaults.isLocked(field.key)}
+	{@const locked = fieldDefaults.isLocked(field)}
 
 	<InsetListRow
+		{...{ [SETTING_ROW_ATTRIBUTE]: field.key }}
 		as="label"
-		bodyClass={['gap-4', field.dependsOn && 'pl-4']}
+		bodyClass={['gap-8', field.dependsOn && 'pl-4']}
 		class={locked ? 'cursor-default opacity-60' : undefined}
 	>
 		{@render rowLabel(field)}
 
+		<SettingsFieldRevert fieldKey={field.key} />
+
 		<Switch
-			checked={Boolean(localConfig[field.key])}
+			checked={fieldDefaults.isForcedOn(field) || Boolean(localConfig[field.key])}
 			disabled={locked}
 			onCheckedChange={(checked) => onConfigChange(field.key, checked)}
 			size="lg"
@@ -280,8 +281,10 @@
 {/snippet}
 
 {#snippet selectRow(field: SettingsFieldConfig)}
-	<InsetListRow as="div" bodyClass="gap-4">
+	<InsetListRow {...{ [SETTING_ROW_ATTRIBUTE]: field.key }} as="div" bodyClass="gap-4">
 		{@render rowLabel(field)}
+
+		<SettingsFieldRevert fieldKey={field.key} />
 
 		<NativeSelect
 			label={field.label}
@@ -303,8 +306,10 @@
 	{@const custom = fieldDefaults.isCustom(field)}
 	{@const serverDefault = fieldDefaults.serverDefaults[field.key]}
 
-	<InsetListRow as="div" bodyClass="gap-3">
+	<InsetListRow {...{ [SETTING_ROW_ATTRIBUTE]: field.key }} as="div" bodyClass="gap-3">
 		{@render rowLabel(field)}
+
+		<SettingsFieldRevert fieldKey={field.key} />
 
 		{#if custom}
 			<button
@@ -327,6 +332,7 @@
 			]}
 			inputmode="decimal"
 			name={field.key}
+			onblur={handleTextChange}
 			onchange={handleTextChange}
 			placeholder={serverDefault != null
 				? String(normalizeFloatingPoint(serverDefault))
