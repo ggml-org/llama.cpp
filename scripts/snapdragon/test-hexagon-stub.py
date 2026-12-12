@@ -16,6 +16,7 @@ validates host-side invariants:
 """
 
 import argparse
+import logging
 import os
 import re
 import subprocess
@@ -23,6 +24,8 @@ import sys
 import time
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
+
+logger = logging.getLogger("test-hexagon-stub")
 
 FATAL_PATTERNS = [
     re.compile(r"ggml-hex: stub opbatch #\d+:"),
@@ -144,7 +147,7 @@ def suite_support(bin_dir: Path, verbose: bool) -> Tuple[bool, str]:
         return False, "0 supported ops reported"
 
     if verbose:
-        print(out)
+        logger.info(out)
     return True, f"{n_sup} supported, {n_unsup} not supported"
 
 
@@ -183,7 +186,7 @@ def suite_sweep(bin_dir: Path, verbose: bool) -> Tuple[bool, str]:
                     return False, f"case 'profile-1' saw non-zero profile counters: {m.group(0)}"
 
         if verbose:
-            print(f"  sweep/{name}: ok")
+            logger.info(f"  sweep/{name}: ok")
 
     return True, f"{len(cases)}/{len(cases)} configs passed"
 
@@ -229,7 +232,7 @@ def suite_archs(bin_dir: Path, arch_filter: Optional[str], verbose: bool) -> Tup
         return False, f"{n_no} rejected ops across {len(archs_to_check)} 0-reject archs (expected 0): {bad}"
 
     if verbose:
-        print(f"  0-reject archs ({len(archs_to_check)}): {n_yes} supported, 0 rejected")
+        logger.info(f"  0-reject archs ({len(archs_to_check)}): {n_yes} supported, 0 rejected")
 
     return True, f"{n_executed} arch configs ran cleanly; {len(archs_to_check)} covered archs: {n_yes} supported, 0 rejected"
 
@@ -262,7 +265,7 @@ def suite_fusion(bin_dir: Path, verbose: bool) -> Tuple[bool, str]:
         return False, f"expected fused ops missing with OPFUSION=1: {missing}"
 
     if verbose:
-        print(f"  fusion: ops {ops_off} -> {ops_on}, fused={expected_fused}")
+        logger.info(f"  fusion: ops {ops_off} -> {ops_on}, fused={expected_fused}")
     return True, f"serialized ops {ops_off} -> {ops_on} (-{ops_off - ops_on}), fused ops present"
 
 
@@ -296,7 +299,7 @@ def suite_ops_fusion(bin_dir: Path, verbose: bool) -> Tuple[bool, str]:
         return False, f"expected fused ops missing in test-backend-ops: {missing}"
 
     if verbose:
-        print(f"  ops-fusion: {len(exec_ops)} executed ops, {len(exec_set)} unique opcodes")
+        logger.info(f"  ops-fusion: {len(exec_ops)} executed ops, {len(exec_set)} unique opcodes")
     return True, f"{len(exec_ops)} ops executed, all {len(expected_fused)} fusion patterns fired"
 
 
@@ -319,7 +322,7 @@ def suite_lowering(bin_dir: Path, verbose: bool) -> Tuple[bool, str]:
         return False, f"F16 lowering had no effect (roots={total_roots}, saved={total_saved}B)"
 
     if verbose:
-        print(f"  lowering: {len(matches)} graphs, {total_roots} roots, {total_saved}B saved")
+        logger.info(f"  lowering: {len(matches)} graphs, {total_roots} roots, {total_saved}B saved")
     return True, f"{len(matches)} graphs lowered, {total_roots} roots, {total_saved // 1024} KiB saved"
 
 
@@ -339,11 +342,13 @@ def suite_cache(bin_dir: Path, verbose: bool) -> Tuple[bool, str]:
         return False, f"no graph cache hits observed (computes={n_computes}, misses={n_lowers})"
 
     if verbose:
-        print(f"  cache: {cache_hits}/{n_computes} graph cache hits")
+        logger.info(f"  cache: {cache_hits}/{n_computes} graph cache hits")
     return True, f"{cache_hits}/{n_computes} graph cache hits"
 
 
 def main() -> int:
+    logging.basicConfig(level=logging.INFO, format="%(message)s")
+
     parser = argparse.ArgumentParser(description="Run host-side stub tests for ggml-hexagon.")
     parser.add_argument("--bin-dir", help="Directory containing built test binaries")
     parser.add_argument(
@@ -358,13 +363,13 @@ def main() -> int:
 
     bin_dir = find_bin_dir(args.bin_dir)
     suites = [
-        ("support",    lambda: suite_support(bin_dir, args.verbose)),
-        ("sweep",      lambda: suite_sweep(bin_dir, args.verbose)),
-        ("archs",      lambda: suite_archs(bin_dir, args.arch_filter, args.verbose)),
-        ("fusion",     lambda: suite_fusion(bin_dir, args.verbose)),
+        ("support", lambda: suite_support(bin_dir, args.verbose)),
+        ("sweep", lambda: suite_sweep(bin_dir, args.verbose)),
+        ("archs", lambda: suite_archs(bin_dir, args.arch_filter, args.verbose)),
+        ("fusion", lambda: suite_fusion(bin_dir, args.verbose)),
         ("ops-fusion", lambda: suite_ops_fusion(bin_dir, args.verbose)),
-        ("lowering",   lambda: suite_lowering(bin_dir, args.verbose)),
-        ("cache",      lambda: suite_cache(bin_dir, args.verbose)),
+        ("lowering", lambda: suite_lowering(bin_dir, args.verbose)),
+        ("cache", lambda: suite_cache(bin_dir, args.verbose)),
     ]
 
     if args.suite != "all":
@@ -377,12 +382,12 @@ def main() -> int:
         ok, detail = fn()
         dt = time.monotonic() - t0
         status = "PASS" if ok else "FAIL"
-        print(f"[{status}] {name:<10s} ({dt:5.1f}s) {detail}")
+        logger.info(f"[{status}] {name:<10s} ({dt:5.1f}s) {detail}")
         if not ok:
             failed += 1
 
     total_dt = time.monotonic() - t_start
-    print(f"\nCompleted {len(suites)} suite(s) in {total_dt:.1f}s: {len(suites) - failed} passed, {failed} failed")
+    logger.info(f"\nCompleted {len(suites)} suite(s) in {total_dt:.1f}s: {len(suites) - failed} passed, {failed} failed")
     return 1 if failed else 0
 
 
