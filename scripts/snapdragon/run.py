@@ -523,7 +523,7 @@ def main():
         if target_type == "linux":
             env_parts.insert(0, f"HOME={args.home_dir or '/home'}")
         for k, v in env_vars.items():
-            env_parts.append(f"{k}={v}")
+            env_parts.append(f"{k}={shlex.quote(str(v))}")
         env_str = " ".join(env_parts)
 
         cmd_str = shlex_join(cmd_args)
@@ -543,7 +543,7 @@ def main():
         # Linux remote run via SSH
         env_parts = library_env_parts("./lib")
         for k, v in env_vars.items():
-            env_parts.append(f"{k}={v}")
+            env_parts.append(f"{k}={shlex.quote(str(v))}")
         env_str = " ".join(env_parts)
 
         cmd_str = shlex_join(cmd_args)
