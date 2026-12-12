@@ -47,6 +47,3 @@ export function buildSandboxToolDefinition(includeSymbolicMath: boolean): OpenAI
 		type: ToolCallType.FUNCTION
 	};
 }
-
-/** @deprecated Use {@link buildSandboxToolDefinition} instead. Kept for backward compatibility. */
-export const SANDBOX_TOOL_DEFINITION = buildSandboxToolDefinition(true);

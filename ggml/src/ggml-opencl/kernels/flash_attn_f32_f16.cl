@@ -1903,7 +1903,9 @@ __kernel void flash_attn_f32_f16_q1_vec_mq_split(
 // Register cost vs baseline: o_acc grows from DV_VEC/64 to DV_VEC/FA_CL_C
 // float4 per lane per head — FA_CL_C=8 / MQ_GQA=4 => 16 float4 (256B).
 
-#ifdef HAS_SUBGROUP_SHUFFLE  // cluster reduce/merge needs shuffles; absent -> kernel dropped, dispatch falls back
+// cluster reduce/merge needs shuffles; absent -> kernel dropped, dispatch falls back.
+// FA_NO_C8 drops it on compilers that crash building it.
+#if defined(HAS_SUBGROUP_SHUFFLE) && !defined(FA_NO_C8)
 
 #ifndef FA_CL_C
 #define FA_CL_C 8

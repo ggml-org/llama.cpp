@@ -36,10 +36,7 @@ ov::AnyMap ggml_openvino_npu_build_compile_config(const char * cache_dir) {
     };
     // Legacy alias for GGML_OPENVINO_NPU_CONFIG=NPU_COMPILATION_MODE_PARAMS=...
     set_compile_option_from_env("GGML_OPENVINO_NPU_COMPILE_CONFIG", "NPU_COMPILATION_MODE_PARAMS");
-    // PLUGIN | DRIVER | PREFER_PLUGIN. The in-plugin compiler and the driver compiler
-    // can differ substantially in generated code quality for the same op. On the Intel
-    // NPU the driver compiler emits markedly faster prefill kernels (~1940 vs ~1540 t/s
-    // pp1024 on phi-4-mini), matching OpenVINO GenAI, so default to DRIVER below.
+    // PLUGIN | DRIVER | PREFER_PLUGIN. The in-plugin compiler and the driver compiler can differ substantially in generated code quality for the same op. On the Intel NPU the driver compiler emits faster prefill kernels, matching OpenVINO GenAI, so default to DRIVER below.
     set_compile_option_from_env("GGML_OPENVINO_NPU_COMPILER_TYPE", "NPU_COMPILER_TYPE");
     // NPUW_FUNCALL_FOR_ALL=YES hangs the NPU (device lost via TDR) for context
     // lengths >= ~786 on the 2026.3 in-plugin compiler. Allow turning it off.

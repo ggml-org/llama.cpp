@@ -15,9 +15,10 @@ import {
 	SIDEBAR_SECTION_ORDER_LOCALSTORAGE_KEY,
 	SIDEBAR_WIDTH_LOCALSTORAGE_KEY
 } from '#lib/constants/index.ts';
-import { SidebarAction } from '#lib/enums/index.ts';
+import { SidebarAction, ToolSource } from '#lib/enums/index.ts';
 import { deviceStore } from '#lib/stores/device.svelte.ts';
 import { settingsStore } from '#lib/stores/settings/index.svelte.ts';
+import { toolsStore } from '#lib/stores/tools.svelte.ts';
 import type { Group } from '#lib/types/groups.js';
 import { remToPx } from '#lib/utils/css.ts';
 import { goto } from '#lib/utils/navigation.ts';
@@ -123,6 +124,7 @@ class UiStore {
 	modelsReturnRoute: ResolvedPathname = resolve(ROUTES.START);
 	/** Bumped to close every open models selector; a counter, so no selector has to reset it. */
 	modelsSelectorCloseSignal = $state(0);
+	settingsSectionRequest = $state<string | null>(null);
 	/** Section ids in the order the user dragged them into, kept across reloads. */
 	sidebarSectionOrder = $state<string[]>(loadSidebarSectionOrder());
 	/** Expanded desktop sidebar width in px; null keeps the stylesheet default. */
@@ -207,6 +209,9 @@ class UiStore {
 	isSidebarActionShown(action: SidebarAction | undefined): boolean {
 		if (action === SidebarAction.MANAGE_MODELS) return this.isModelsManagerShown;
 
+		// the MCP servers wait behind Enable MCP, on any llama-server
+		if (action === SidebarAction.MCP_SERVERS) return toolsStore.isSourceEnabled(ToolSource.MCP);
+
 		return true;
 	}
 
@@ -271,6 +276,11 @@ class UiStore {
 		if (!this.isModelsManagerShown || this.isModelsPageOpen) return;
 
 		void goto(resolve(ROUTES.MODELS));
+	}
+
+	/** Asks for the settings dialog open on a section; the sidebar, which owns the dialog, takes it. */
+	openSettingsSection(slug: string): void {
+		this.settingsSectionRequest = slug;
 	}
 
 	/**

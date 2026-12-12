@@ -5,6 +5,7 @@
 #include "ggml-openvino/openvino/node_context.h"
 #include "ggml-openvino/openvino/utils.h"
 #include "input_model.h"
+#include "paged_gdn_fusion.h"
 #include "recurrent_replay_fusion.h"
 #include "pass/mark_decompression_convert_constant_folding.h"
 #include "pass/mark_dequantization_subgraph.h"
@@ -299,6 +300,7 @@ std::shared_ptr<Model> TranslateSession::translate_graph(const frontend::InputMo
     }
 
     RecurrentReplayFusion replay_fusion(ggml_model_decoder, tensor_map);
+    PagedGdnFusion paged_gdn(ggml_model_decoder, tensor_map);
     auto translate_node = [&](const std::shared_ptr<GgmlDecoder> & decoder, int node_idx) {
         auto operation_type = decoder->get_op_type(node_idx);
         if (operation_type == "GGML_OP_NONE") {
@@ -320,6 +322,9 @@ std::shared_ptr<Model> TranslateSession::translate_graph(const frontend::InputMo
                                       " is not implemented.");
         NodeContext node_context(decoder, tensor_map, node_idx);
         auto converted_outputs = replay_fusion.translate(node_idx, node_context);
+        if (converted_outputs.empty()) {
+            converted_outputs = paged_gdn.translate(node_idx, node_context);
+        }
         if (converted_outputs.empty()) {
             converted_outputs = it->second(node_context);
         }
@@ -387,6 +392,9 @@ std::shared_ptr<Model> TranslateSession::translate_graph(const frontend::InputMo
     for (const auto & name : ggml_model_decoder->get_model_output_names()) {
         FRONT_END_GENERAL_CHECK(tensor_map->find(name) != tensor_map->end(),
                                 "Output name not found in tensor map: ", name);
+        if (paged_gdn.inplace_banks().count(name)) {
+            continue;
+        }
         if (const auto bank = replay_fusion.updated_banks().find(name);
             bank != replay_fusion.updated_banks().end() && actual_decoder &&
             ggml_openvino_buffer_is_remote(actual_decoder->get_model_outputs().at(name))) {
@@ -487,6 +495,11 @@ std::shared_ptr<Model> TranslateSession::translate_graph(const frontend::InputMo
         size_t index = 0;
         std::vector<const ov::Node *> stack;
         if (weight) {
+            // The zero-point correction of the weight (see translate_mulmat) comes after the weight's own constants.
+            const auto & info = weight->get_rt_info();
+            if (const auto it = info.find(GGML_OV_ZP_CORRECTION); it != info.end()) {
+                stack.push_back(it->second.as<std::shared_ptr<ov::Node>>().get());
+            }
             stack.push_back(weight.get());
         }
         while (!stack.empty()) {

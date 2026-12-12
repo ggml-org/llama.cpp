@@ -5,6 +5,7 @@
 	Rows given as children close the last group, a feature's own page beside its switch for one.
 -->
 <script lang="ts">
+	import SettingsFieldRevert from './SettingsFieldRevert.svelte';
 	import { NativeSelect } from '@ggml-org/llama-ui/app/forms';
 	import { InsetList, InsetListRow } from '@ggml-org/llama-ui/app/sheets';
 	import { Switch } from '@ggml-org/llama-ui/ui/switch';
@@ -14,6 +15,7 @@
 	import { SettingsFieldBlock, SettingsFieldType } from '#lib/enums/settings.enums.ts';
 	import { useSettingsFieldDefaults } from '#lib/hooks/use-settings-field-defaults.svelte.ts';
 	import { settingsStore } from '#lib/stores/index.ts';
+	import { settingsReverts } from '#lib/stores/settings-reverts.svelte.ts';
 	import { normalizeFloatingPoint } from '#lib/utils/precision.ts';
 	import { SETTING_ROW_ATTRIBUTE } from '#lib/utils/settings-search.ts';
 	import { type Snippet, tick } from 'svelte';
@@ -89,11 +91,19 @@
 		const input = event.currentTarget;
 		const key = input.name;
 
+		// a field left as it was commits nothing, and once the change has committed the blur
+		// after it finds the value in place
+		if (input.value === valueOf(key)) return;
+
 		onConfigChange(key, input.value);
+		// at once, so the blur that follows a change sees the value the change left
+		input.value = valueOf(key);
 		void tick().then(() => (input.value = valueOf(key)));
 	}
 
+	// the value before the reset is the one to offer back, so it is held before the reset writes
 	function resetToDefault(key: string) {
+		settingsReverts.record(key, settingsStore.config[key]);
 		settingsStore.resetParameterToServerDefault(key);
 		onConfigChange(key, '');
 	}
@@ -150,6 +160,7 @@
 									aria-label={field.label}
 									class="min-h-32 resize-none rounded-none border-0! bg-transparent! px-4 py-3 text-body shadow-none! focus-visible:ring-0 dark:bg-transparent!"
 									name={field.key}
+									onblur={handleTextChange}
 									onchange={handleTextChange}
 									placeholder={field.placeholder ?? ''}
 									value={valueOf(field.key)}
@@ -204,6 +215,7 @@
 									autocomplete={field.isPrivate ? 'new-password' : 'off'}
 									class="min-h-12 w-full border-0 bg-transparent px-4 text-body shadow-none outline-none placeholder:text-muted-foreground focus:ring-0"
 									name={field.key}
+									onblur={handleTextChange}
 									onchange={handleTextChange}
 									placeholder={field.placeholder ?? ''}
 									type={field.isPrivate ? 'password' : 'text'}
@@ -257,8 +269,10 @@
 	>
 		{@render rowLabel(field)}
 
+		<SettingsFieldRevert fieldKey={field.key} />
+
 		<Switch
-			checked={Boolean(localConfig[field.key])}
+			checked={fieldDefaults.isForcedOn(field) || Boolean(localConfig[field.key])}
 			disabled={locked}
 			onCheckedChange={(checked) => onConfigChange(field.key, checked)}
 			size="lg"
@@ -269,6 +283,8 @@
 {#snippet selectRow(field: SettingsFieldConfig)}
 	<InsetListRow {...{ [SETTING_ROW_ATTRIBUTE]: field.key }} as="div" bodyClass="gap-4">
 		{@render rowLabel(field)}
+
+		<SettingsFieldRevert fieldKey={field.key} />
 
 		<NativeSelect
 			label={field.label}
@@ -293,6 +309,8 @@
 	<InsetListRow {...{ [SETTING_ROW_ATTRIBUTE]: field.key }} as="div" bodyClass="gap-3">
 		{@render rowLabel(field)}
 
+		<SettingsFieldRevert fieldKey={field.key} />
+
 		{#if custom}
 			<button
 				aria-label={SETTINGS_SHEET_TEXT.RESET_FIELD(field.label)}
@@ -314,6 +332,7 @@
 			]}
 			inputmode="decimal"
 			name={field.key}
+			onblur={handleTextChange}
 			onchange={handleTextChange}
 			placeholder={serverDefault != null
 				? String(normalizeFloatingPoint(serverDefault))

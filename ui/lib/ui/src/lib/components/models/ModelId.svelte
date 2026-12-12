@@ -10,6 +10,8 @@
 	import { Database, ScrollText } from '@lucide/svelte';
 	import {
 		MODEL_BADGE_CLASS,
+		MODEL_NAME_WEIGHT_CLASS,
+		MODEL_QUANT_BADGE_CLASS,
 		MODEL_TAG_BADGE_CLASS,
 		MODEL_VARIANT_BADGE_CLASS
 	} from '../../models/constants';
@@ -33,6 +35,8 @@
 		draftKinds?: string[];
 		/** Draft sidecars the model comes with, badged with their own quant. */
 		draftSidecars?: ModelDraftSidecarBadge[];
+		/** Write each draft badge's quant into it, the way a row wearing drafts lists them. */
+		showDraftQuant?: boolean;
 		/**
 		 * Names the model is served under. One alias replaces the name, which moves to a badge; more than one are
 		 * badged after the name, two at most and then `+x more`.
@@ -60,6 +64,8 @@
 		title?: string;
 		/** Shown in a tooltip over the name and badges, e.g. the raw id the name was parsed from. */
 		tooltip?: string;
+		/** Classes for the name, e.g. a lighter weight in a list under headings. */
+		nameClass?: string;
 		class?: string;
 	}
 
@@ -70,6 +76,7 @@
 		contextLength,
 		draftKinds = [],
 		draftSidecars = [],
+		showDraftQuant = false,
 		hideCapabilities = false,
 		hideModalities = false,
 		hideName = false,
@@ -77,6 +84,7 @@
 		iconsOnNewLine = false,
 		modalities,
 		name,
+		nameClass = MODEL_NAME_WEIGHT_CLASS,
 		org,
 		params,
 		quantization,
@@ -117,7 +125,7 @@
 
 {#snippet nameAndBadges()}
 	{#if !hideName}
-		<span class="min-w-0 truncate font-medium {stackId ? 'basis-full' : ''}">
+		<span class="min-w-0 truncate {nameClass} {stackId ? 'basis-full' : ''}">
 			{#if !hideOrgName && org}{org}/{/if}{displayName}
 		</span>
 	{/if}
@@ -129,6 +137,7 @@
 			class="inline-flex min-w-0 items-center gap-1 overflow-hidden {wrap
 				? 'flex-wrap'
 				: 'shrink-0'}"
+			data-slot="model-id-badges"
 		>
 			{#if sidecar}
 				<span class={MODEL_VARIANT_BADGE_CLASS} title={`${sidecar.toUpperCase()} draft model`}>
@@ -143,7 +152,7 @@
 			{/if}
 
 			{#if quantization}
-				<span class={MODEL_BADGE_CLASS}>{quantization}</span>
+				<span class={MODEL_QUANT_BADGE_CLASS}>{quantization}</span>
 			{/if}
 
 			{#each uniqueDraftKinds as kind (kind)}
@@ -152,7 +161,7 @@
 				</span>
 			{/each}
 
-			<ModelDraftSidecars {draftSidecars} />
+			<ModelDraftSidecars {draftSidecars} showQuant={showDraftQuant} />
 
 			{#if primaryAlias}
 				{#if primaryAlias !== name}
@@ -185,9 +194,7 @@
 	{title}
 	{...rest}
 >
-	<span
-		class="flex min-w-0 items-center gap-1.5 max-md:gap-0.5 {wrap || stackId ? 'flex-wrap' : ''}"
-	>
+	<span class="flex min-w-0 items-center gap-1.5 max-md:gap-2 {wrap || stackId ? 'flex-wrap' : ''}">
 		{#if tooltip}
 			<Tooltip.Root>
 				<Tooltip.Trigger class="flex min-w-0 items-center gap-1.5">
