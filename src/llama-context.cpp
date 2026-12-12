@@ -3242,16 +3242,35 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
     const size_t  expert_size = src->nb[2];
 
     if (ids != st.ids || (int64_t) st.used.size() != n_expert) {
-        st.ids_data.resize(ggml_nbytes(ids)/sizeof(int32_t));
-        ggml_backend_tensor_get_async(backend, ids, st.ids_data.data(), 0, ggml_nbytes(ids));
-        ggml_backend_synchronize(backend);
-
         st.used.assign(n_expert, false);
-        for (int64_t i1 = 0; i1 < ids->ne[1]; i1++) {
-            for (int64_t i0 = 0; i0 < ids->ne[0]; i0++) {
-                const int32_t id = st.ids_data[i1*ids->nb[1]/sizeof(int32_t) + i0*ids->nb[0]/sizeof(int32_t)];
+
+        const size_t row_bytes = (size_t) ids->ne[0]*sizeof(int32_t);
+        if (ids->nb[0] == sizeof(int32_t) && (ids->ne[1] <= 1 || ids->nb[1] >= row_bytes)) {
+            st.ids_data.resize((size_t) ids->ne[0]*ids->ne[1]);
+            if (ids->nb[1] == row_bytes || ids->ne[1] <= 1) {
+                ggml_backend_tensor_get_async(backend, ids, st.ids_data.data(), 0, st.ids_data.size()*sizeof(int32_t));
+            } else {
+                ggml_backend_tensor_get_2d_async(
+                    backend, ids, st.ids_data.data(),
+                    0, row_bytes, ids->ne[1], ids->nb[1], row_bytes);
+            }
+            ggml_backend_synchronize(backend);
+
+            for (const int32_t id : st.ids_data) {
                 GGML_ASSERT(id >= 0 && id < n_expert);
                 st.used[id] = true;
+            }
+        } else {
+            st.ids_data.resize(ggml_nbytes(ids)/sizeof(int32_t));
+            ggml_backend_tensor_get_async(backend, ids, st.ids_data.data(), 0, ggml_nbytes(ids));
+            ggml_backend_synchronize(backend);
+
+            for (int64_t i1 = 0; i1 < ids->ne[1]; i1++) {
+                for (int64_t i0 = 0; i0 < ids->ne[0]; i0++) {
+                    const int32_t id = st.ids_data[i1*ids->nb[1]/sizeof(int32_t) + i0*ids->nb[0]/sizeof(int32_t)];
+                    GGML_ASSERT(id >= 0 && id < n_expert);
+                    st.used[id] = true;
+                }
             }
         }
 
