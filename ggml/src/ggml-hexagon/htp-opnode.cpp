@@ -176,7 +176,8 @@ static std::string format_kernel_params(const htp_opnode & node) {
         int32_t type = kparams->kernel_type;
         if (htp_mm_kernel_is_hmx_w8a8(type)) {
             snprintf(str, max_size, "hmx-w8a8%s nhvx %u vtcm %u",
-                     kparams->norm_w_idx ? "+norm" : "", (unsigned int) kparams->n_hvx, (unsigned int) kparams->vtcm_size);
+                     kparams->norm_glu_op ? "+norm-glu" : (kparams->norm_w_idx ? "+norm" : ""),
+                     (unsigned int) kparams->n_hvx, (unsigned int) kparams->vtcm_size);
         } else {
             const char * path = "unknown";
             if (htp_mm_kernel_is_hmx_f16(type)) {
@@ -186,8 +187,11 @@ static std::string format_kernel_params(const htp_opnode & node) {
                 path = "hvx-flat";
             } else if (type == HTP_MM_KERNEL_HVX_QUANT_ROW || type == HTP_MM_KERNEL_HVX_QUANT_BLOCK) {
                 path = "hvx-tiled";
+            } else if (type == HTP_MM_KERNEL_HVX_SMALLK) {
+                path = "hvx-smallk";
             }
-            snprintf(str, max_size, "%s%s nhvx %u vtcm %u", path, kparams->norm_w_idx ? "+norm" : "",
+            snprintf(str, max_size, "%s%s nhvx %u vtcm %u", path,
+                     kparams->norm_glu_op ? "+norm-glu" : (kparams->norm_w_idx ? "+norm" : ""),
                      (unsigned int) kparams->n_hvx, (unsigned int) kparams->vtcm_size);
         }
     } else if (node.opcode == HTP_OP_FLASH_ATTN_EXT) {
@@ -247,6 +251,12 @@ static std::string format_kernel_params(const htp_opnode & node) {
         const auto * kparams = node.kparams<htp_dsv4_hc_post_kernel_params>();
         const char * ktype_str = kparams->kernel_type == HTP_DSV4_HC_POST_KERNEL_COMB ? "comb" : "identity";
         snprintf(str, max_size, "%s nhvx %u vtcm %u", ktype_str,
+                 (unsigned int) kparams->n_hvx, (unsigned int) kparams->vtcm_size);
+    } else if (node.opcode == HTP_OP_DSV4_HC_COMB) {
+        const auto * kparams = node.kparams<htp_dsv4_hc_comb_kernel_params>();
+        static const char * layout_str[] = { "rows", "lanes", "gather" };
+        const char * in_str = kparams->in_layout < 3 ? layout_str[kparams->in_layout] : "?";
+        snprintf(str, max_size, "in %s nhvx %u vtcm %u", in_str,
                  (unsigned int) kparams->n_hvx, (unsigned int) kparams->vtcm_size);
     } else if (node.opcode == HTP_OP_LIGHTNING_INDEXER) {
         const auto * kparams = node.kparams<htp_lid_kernel_params>();

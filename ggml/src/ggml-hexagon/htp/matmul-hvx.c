@@ -3,6 +3,7 @@
 #include "ggml-common.h"
 #include "hvx-mm-kernels-tiled.h"
 #include "hvx-mm-kernels-float.h"
+#include "hvx-mm-kernels-smallk.h"
 
 #define htp_matmul_preamble                                                          \
     struct htp_mm_context * mmctx                      = data;                       \
@@ -36,6 +37,16 @@ struct htp_mm_context {
          const void * restrict sz, hvx_tiled_store_row_fn_t store_row);
 
     void (*vec_dot_32x2)(const uint32_t n, void * restrict s0, void * restrict s1,
+         const void * restrict vx,
+         const void * restrict vy0, const void * restrict vy1, uint32_t valid_rows,
+         const void * restrict sz0, const void * restrict sz1, hvx_tiled_store_row_fn_t store_row);
+
+    void (*vec_dot_32x1_nx[HTP_OP_MAX_OUTPUTS])(const uint32_t n, void * restrict s,
+         const void * restrict vx,
+         const void * restrict vy, uint32_t valid_rows,
+         const void * restrict sz, hvx_tiled_store_row_fn_t store_row);
+
+    void (*vec_dot_32x2_nx[HTP_OP_MAX_OUTPUTS])(const uint32_t n, void * restrict s0, void * restrict s1,
          const void * restrict vx,
          const void * restrict vy0, const void * restrict vy1, uint32_t valid_rows,
          const void * restrict sz0, const void * restrict sz1, hvx_tiled_store_row_fn_t store_row);
@@ -79,6 +90,14 @@ struct htp_mm_context {
     float   * vtcm_scale;
     uint8_t * vtcm_dst;
     uint8_t * vtcm_act_raw;
+    uint8_t * vtcm_gate_raw;
+
+    htp_mm_act_preop_t preop;
+    uint8_t * norm_act_buf;
+    size_t    norm_act_stride;
+    size_t    vtcm_gate_raw_stride;
+    uint32_t  n_norm_rows;
+    uint32_t  n_norm_rows_per_hvx;
 
     uint32_t scale_ct_stride;
     uint32_t scale_exp_stride;
@@ -307,8 +326,8 @@ static void hvx_mm_nx_2d_tiled(const htp_thread_t * th, unsigned int nth, unsign
         if (!src_w || !dst) continue;
         dma_queue * dma_q = th->dma_q;
 
-        const uint32_t tile_size = kparams->tile_size;
-        const uint32_t aligned_tile_size = kparams->aligned_tile_size;
+        const uint32_t tile_size = htp_tensor_get_tile_size(src_w->type);
+        const uint32_t aligned_tile_size = htp_tensor_get_tile_padded_size(src_w->type);
         const uint32_t ne00 = src_w->ne[0];
         const uint32_t ne01 = src_w->ne[1];
         const size_t dst_row_size = dst->nb[1];
@@ -359,7 +378,7 @@ static void hvx_mm_nx_2d_tiled(const htp_thread_t * th, unsigned int nth, unsign
 
                 htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_COMP, ct);
                 void * dst_ptr = vtcm_dst_ptr + (size_t) (ct - ct_start) * 32 * dst_elem_size;
-                mmctx->vec_dot_32x1(ne10, dst_ptr, w_tile, act_data, valid_rows, w_scale_ptr, store_row);
+                mmctx->vec_dot_32x1_nx[widx](ne10, dst_ptr, w_tile, act_data, valid_rows, w_scale_ptr, store_row);
                 htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_COMP, ct);
 
                 if (push_ct < ct_end) {
@@ -391,12 +410,12 @@ static void hvx_mm_nx_2d_tiled(const htp_thread_t * th, unsigned int nth, unsign
                         const uint8_t * restrict act_col1 = (const uint8_t *) (act_data + (m0 + r + 1) * act_stride);
                         void * dst_ptr0 = vtcm_dst_ptr + (size_t) (r + 0) * 128;
                         void * dst_ptr1 = vtcm_dst_ptr + (size_t) (r + 1) * 128;
-                        mmctx->vec_dot_32x2(ne10, dst_ptr0, dst_ptr1, w_tile, act_col0, act_col1, valid_rows, w_scale_ptr, w_scale_ptr, store_row);
+                        mmctx->vec_dot_32x2_nx[widx](ne10, dst_ptr0, dst_ptr1, w_tile, act_col0, act_col1, valid_rows, w_scale_ptr, w_scale_ptr, store_row);
                     }
                     for (; r < m_cnt; ++r) {
                         const uint8_t * restrict act_col = (const uint8_t *) (act_data + (m0 + r) * act_stride);
                         void * dst_ptr = vtcm_dst_ptr + (size_t) r * 128;
-                        mmctx->vec_dot_32x1(ne10, dst_ptr, w_tile, act_col, valid_rows, w_scale_ptr, store_row);
+                        mmctx->vec_dot_32x1_nx[widx](ne10, dst_ptr, w_tile, act_col, valid_rows, w_scale_ptr, store_row);
                     }
                     const dma_addr_t dst_addr = dst->data + (dma_addr_t) m0 * dst_row_size + ct_dst_off;
                     dma_queue_push(dma_q, dma_make_data(dst_addr, vtcm_dst_ptr), dst_row_size, 128, row_bytes, m_cnt);
@@ -474,6 +493,70 @@ static void hvx_mm_transfer_act(
         }
         htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_A_PREP, (uint16_t) m_start);
     }
+}
+
+static void hvx_mm_norm_rows(
+    struct htp_mm_context * mmctx,
+    uint8_t * act_buf,
+    size_t act_row_bytes,
+    uint8_t * gate_buf,
+    size_t gate_row_bytes,
+    uint32_t valid_rows,
+    struct htp_thread_trace * tr,
+    uint16_t trace_info
+) {
+    uint8_t *    bufs[2]    = { act_buf, gate_buf };
+    const size_t strides[2] = { act_row_bytes, gate_row_bytes };
+    htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_A_PREP, trace_info);
+    mmctx->preop.pre_fn(&mmctx->preop, bufs, strides, valid_rows, mmctx->act->ne[0]);
+    htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_A_PREP, trace_info);
+}
+
+static void hvx_mm_norm_worker(const htp_thread_t * th, unsigned int nth, unsigned int ith, void * data) {
+    (void) nth;
+    struct htp_mm_context * mmctx = data;
+    const uint32_t nrows = mmctx->n_norm_rows;
+    const uint32_t nrows_per_hvx = mmctx->n_norm_rows_per_hvx;
+    const uint32_t ir_first = nrows_per_hvx * ith;
+    if (ir_first >= nrows) {
+        return;
+    }
+    const uint32_t ir_last = MIN(ir_first + nrows_per_hvx, nrows);
+    uint8_t * act_buf  = mmctx->norm_act_buf + (size_t) ir_first * mmctx->norm_act_stride;
+    uint8_t * gate_buf = mmctx->vtcm_gate_raw
+        ? (mmctx->vtcm_gate_raw + (size_t) ir_first * mmctx->vtcm_gate_raw_stride) : NULL;
+    hvx_mm_norm_rows(mmctx, act_buf, mmctx->norm_act_stride, gate_buf, mmctx->vtcm_gate_raw_stride,
+                     ir_last - ir_first, th->trace, (uint16_t) ir_first);
+}
+
+static void hvx_mm_prep_norm(
+    struct htp_ops_context * octx,
+    const struct htp_mm_kernel_params * kparams,
+    struct htp_mm_context * mmctx,
+    uint8_t * act_buf,
+    size_t act_row_bytes,
+    uint32_t m_start,
+    uint32_t cur_m_rows
+) {
+    if (!mmctx->preop.pre_fn || cur_m_rows == 0) {
+        return;
+    }
+    if (mmctx->preop.norm_gate) {
+        hvx_mm_transfer_act(octx, kparams, mmctx->preop.norm_gate, mmctx->vtcm_gate_raw,
+                            mmctx->vtcm_gate_raw_stride, m_start, cur_m_rows);
+    }
+    if (cur_m_rows == 1) {
+        hvx_mm_norm_rows(mmctx, act_buf, act_row_bytes, mmctx->vtcm_gate_raw,
+                         mmctx->vtcm_gate_raw_stride, 1u, &octx->ctx->trace[0], (uint16_t) m_start);
+        return;
+    }
+    const uint32_t n_tasks = MIN(cur_m_rows, octx->n_hvx);
+    mmctx->norm_act_buf        = act_buf;
+    mmctx->norm_act_stride     = act_row_bytes;
+    mmctx->n_norm_rows         = cur_m_rows;
+    mmctx->n_norm_rows_per_hvx = (cur_m_rows <= octx->n_hvx)
+        ? 1u : fastdiv(cur_m_rows + octx->n_hvx - 1u, &octx->n_hvx_div);
+    work_queue_run(octx->ctx->hvx_queue, hvx_mm_norm_worker, mmctx, n_tasks);
 }
 
 #define QUANTIZE_IMPL(name, log_name, kernel_fn, dst_row_size_expr)                                        \
@@ -733,31 +816,24 @@ static void quantize_f16_q8_1_s16_tiled_block(const htp_thread_t * th, unsigned 
     htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_A_QUANT, mmctx->quant_ib_first[ith]);
 }
 
-// q8_1 for weight types with offsets (q8_1_s16 for Q2_K), f16_tiled for F16/F8_E4M3, otherwise q8_0
 static inline work_queue_func_t htp_mm_act_quant_row_func(int weight_type, int act_type) {
     const bool act_f16 = (act_type == HTP_TYPE_F16);
-    if (weight_type == HTP_TYPE_F16 || weight_type == HTP_TYPE_F8_E4M3) {
-        return act_f16 ? quantize_f16_f16_tiled : quantize_f32_f16_tiled;
-    }
-    if (weight_type == HTP_TYPE_Q2_K) {
-        return act_f16 ? quantize_f16_q8_1_s16_tiled : quantize_f32_q8_1_s16_tiled;
-    }
-    if (htp_mm_weight_has_offset(weight_type)) {
-        return act_f16 ? quantize_f16_q8_1_tiled : quantize_f32_q8_1_tiled;
+    switch (htp_mm_get_hvx_act_format(weight_type)) {
+        case HTP_MM_HVX_ACT_F16:      return act_f16 ? quantize_f16_f16_tiled      : quantize_f32_f16_tiled;
+        case HTP_MM_HVX_ACT_Q8_1_S16: return act_f16 ? quantize_f16_q8_1_s16_tiled : quantize_f32_q8_1_s16_tiled;
+        case HTP_MM_HVX_ACT_Q8_1:     return act_f16 ? quantize_f16_q8_1_tiled     : quantize_f32_q8_1_tiled;
+        case HTP_MM_HVX_ACT_Q8_0:     return act_f16 ? quantize_f16_q8_0_tiled     : quantize_f32_q8_0_tiled;
     }
     return act_f16 ? quantize_f16_q8_0_tiled : quantize_f32_q8_0_tiled;
 }
 
 static inline work_queue_func_t htp_mm_act_quant_block_func(int weight_type, int act_type) {
     const bool act_f16 = (act_type == HTP_TYPE_F16);
-    if (weight_type == HTP_TYPE_F16 || weight_type == HTP_TYPE_F8_E4M3) {
-        return act_f16 ? quantize_f16_f16_tiled_block : quantize_f32_f16_tiled_block;
-    }
-    if (weight_type == HTP_TYPE_Q2_K) {
-        return act_f16 ? quantize_f16_q8_1_s16_tiled_block : quantize_f32_q8_1_s16_tiled_block;
-    }
-    if (htp_mm_weight_has_offset(weight_type)) {
-        return act_f16 ? quantize_f16_q8_1_tiled_block : quantize_f32_q8_1_tiled_block;
+    switch (htp_mm_get_hvx_act_format(weight_type)) {
+        case HTP_MM_HVX_ACT_F16:      return act_f16 ? quantize_f16_f16_tiled_block      : quantize_f32_f16_tiled_block;
+        case HTP_MM_HVX_ACT_Q8_1_S16: return act_f16 ? quantize_f16_q8_1_s16_tiled_block : quantize_f32_q8_1_s16_tiled_block;
+        case HTP_MM_HVX_ACT_Q8_1:     return act_f16 ? quantize_f16_q8_1_tiled_block     : quantize_f32_q8_1_tiled_block;
+        case HTP_MM_HVX_ACT_Q8_0:     return act_f16 ? quantize_f16_q8_0_tiled_block     : quantize_f32_q8_0_tiled_block;
     }
     return act_f16 ? quantize_f16_q8_0_tiled_block : quantize_f32_q8_0_tiled_block;
 }
@@ -1679,6 +1755,7 @@ static int hvx_mm_init_tiled_vec_dot(struct htp_mm_context * mmctx, enum htp_dat
             mmctx->vec_dot_32x2 = tiled_vec_dot_q2_0_32x2;
             return 0;
         case HTP_TYPE_IQ4_NL:
+        case HTP_TYPE_IQ4_XS:
             mmctx->type         = "iq4nl_tiled-f32";
             mmctx->vec_dot_32x1 = tiled_vec_dot_iq4nl_32x1;
             mmctx->vec_dot_32x2 = tiled_vec_dot_iq4nl_32x2;
@@ -1858,6 +1935,8 @@ int hvx_mm_matmul(struct htp_ops_context * octx) {
         }
     }
 
+    htp_mm_act_preop_init(&mmctx->preop, octx, kparams, (uint32_t) act_elem_size, ne10, ne10, 0u);
+
     const uint32_t m_chunk = (kparams->m_chunk > 0 && (uint32_t) kparams->m_chunk < act_nrows)
                            ? (uint32_t) kparams->m_chunk : act_nrows;
     const uint32_t m_layout_rows = m_chunk;
@@ -1865,7 +1944,8 @@ int hvx_mm_matmul(struct htp_ops_context * octx) {
     struct htp_mm_hvx_vtcm_layout L;
     htp_mm_hvx_vtcm_layout_build_ex(&L, kparams->kernel_type, src0->type, ne10, m_layout_rows, octx->n_hvx,
                                     dst_row_size, src0_row_size, act_elem_size, bias ? bias->nb[1] : 0,
-                                    (size_t) kparams->vtcm_scale_size, kparams->n_prefetch, false, false);
+                                    (size_t) kparams->vtcm_scale_size, mmctx->preop.vtcm_norm_bytes,
+                                    mmctx->preop.aux_elem_size, kparams->n_prefetch, false, false);
 
     mmctx->vtcm_act_size_per_hvx  = L.act_bytes;
     mmctx->vtcm_src0_size_per_hvx = fastdiv(L.src0_bytes, &octx->n_hvx_div);
@@ -1893,6 +1973,7 @@ int hvx_mm_matmul(struct htp_ops_context * octx) {
     mmctx->vtcm_scale    = VTCM_LAYOUT_PTR_OPTIONAL(float, base, L.off_scale, scale != NULL);
     mmctx->vtcm_dst      = VTCM_LAYOUT_PTR(uint8_t, base, L.off_dst);
     mmctx->vtcm_act_raw  = VTCM_LAYOUT_PTR(uint8_t, base, L.off_act_raw);
+    mmctx->vtcm_gate_raw = VTCM_LAYOUT_PTR_OPTIONAL(uint8_t, base, L.off_gate_raw, mmctx->preop.norm_gate != NULL);
     hvx_mm_iq2xxs_lut_init(base, &L);
 
     if (scale) {
@@ -1901,6 +1982,12 @@ int hvx_mm_matmul(struct htp_ops_context * octx) {
         const size_t scale_bytes = per_ch ? ((size_t) ne01 * sizeof(float)) : sizeof(float);
         mmctx->scale_ct_stride = per_ch ? 32u : 0u;
         htp_mm_load_scale(octx->ctx->dma[0], mmctx->vtcm_scale, scale->data, scale_bytes, !per_ch);
+    }
+    htp_mm_act_preop_load(&mmctx->preop, octx->ctx->dma[0],
+                          VTCM_LAYOUT_PTR_OPTIONAL(float, base, L.off_norm, mmctx->preop.norm_w != NULL),
+                          mmctx->vtcm_src0);
+    if (mmctx->preop.aux_elem_size != 0u) {
+        mmctx->vtcm_gate_raw_stride = hex_round_up((size_t) ne10 * mmctx->preop.aux_elem_size, 128);
     }
 
     mmctx->vtcm_src0_stride = src0_row_size_padded;
@@ -1926,6 +2013,7 @@ int hvx_mm_matmul(struct htp_ops_context * octx) {
 
             if (need_quant) {
                 hvx_mm_transfer_act(octx, kparams, act, mmctx->vtcm_act_raw, mmctx->vtcm_act_raw_stride, m_start, cur_m_rows);
+                hvx_mm_prep_norm(octx, kparams, mmctx, mmctx->vtcm_act_raw, mmctx->vtcm_act_raw_stride, m_start, cur_m_rows);
 
                 const uint32_t qk = HTP_MM_ACT_BLOCK_K;
                 const uint32_t nb = (ne10 + qk - 1) / qk;
@@ -1952,6 +2040,7 @@ int hvx_mm_matmul(struct htp_ops_context * octx) {
                 work_queue_run(octx->ctx->hvx_queue, q_func, mmctx, quant_tasks);
             } else {
                 hvx_mm_transfer_act(octx, kparams, act, mmctx->vtcm_act, mmctx->vtcm_act_stride, m_start, cur_m_rows);
+                hvx_mm_prep_norm(octx, kparams, mmctx, mmctx->vtcm_act, mmctx->vtcm_act_stride, m_start, cur_m_rows);
             }
 
             work_queue_run(octx->ctx->hvx_queue, matmul_task_func, mmctx, octx->n_hvx);
@@ -1962,11 +2051,13 @@ int hvx_mm_matmul(struct htp_ops_context * octx) {
 
         if (need_quant) {
             hvx_mm_transfer_act(octx, kparams, act, mmctx->vtcm_act_raw, mmctx->vtcm_act_raw_stride, 0, act_nrows);
+            hvx_mm_prep_norm(octx, kparams, mmctx, mmctx->vtcm_act_raw, mmctx->vtcm_act_raw_stride, 0, act_nrows);
             mmctx->n_quant_rows_per_hvx = (act_nrows + n_quant_tasks - 1) / n_quant_tasks;
             mmctx->n_quant_tasks = n_quant_tasks;
             work_queue_run(octx->ctx->hvx_queue, quant_task_func, mmctx, n_quant_tasks);
         } else {
             hvx_mm_transfer_act(octx, kparams, act, mmctx->vtcm_act, mmctx->vtcm_act_stride, 0, act_nrows);
+            hvx_mm_prep_norm(octx, kparams, mmctx, mmctx->vtcm_act, mmctx->vtcm_act_stride, 0, act_nrows);
         }
 
         work_queue_run(octx->ctx->hvx_queue, matmul_task_func, mmctx, octx->n_hvx);
@@ -2019,7 +2110,7 @@ static int hvx_mm_matmul_id_impl(
     struct htp_mm_hvx_vtcm_layout L;
     htp_mm_hvx_vtcm_layout_build_ex(&L, kparams->kernel_type, src0->type, ne10, act_nrows, octx->n_hvx,
                                     dst_row_size, src0_row_size, act_elem_size, 0,
-                                    (size_t) kparams->vtcm_scale_size, kparams->n_prefetch, true, false);
+                                    (size_t) kparams->vtcm_scale_size, 0, 0, kparams->n_prefetch, true, false);
 
     const size_t vtcm_size = L.total_bytes;
 
@@ -2201,7 +2292,7 @@ static int hvx_mm_matmul_id_nx_impl(
     struct htp_mm_hvx_vtcm_layout L;
     htp_mm_hvx_vtcm_layout_build_ex(&L, kparams->kernel_type, src0->type, act->ne[0], act_nrows, octx->n_hvx,
                                     max_dst_row_size, src0_row_size, act_elem_size, 0,
-                                    (size_t) kparams->vtcm_scale_size, kparams->n_prefetch, true, false);
+                                    (size_t) kparams->vtcm_scale_size, 0, 0, kparams->n_prefetch, true, false);
 
     const size_t vtcm_size = L.total_bytes;
 
@@ -2338,9 +2429,14 @@ int hvx_mm_matmul_nx(struct htp_ops_context * octx) {
     mmctx->cur_m_rows  = act_nrows;
 
     const size_t src0_row_size = src0->nb[1];
-
-    if (hvx_mm_init_tiled_vec_dot(mmctx, src0->type) != 0) {
-        return HTP_STATUS_NO_SUPPORT;
+    for (uint32_t p = 0; p < n_weights; ++p) {
+        const struct htp_tensor * sw = octx->src[p];
+        if (!sw) continue;
+        if (hvx_mm_init_tiled_vec_dot(mmctx, sw->type) != 0) {
+            return HTP_STATUS_NO_SUPPORT;
+        }
+        mmctx->vec_dot_32x1_nx[p] = mmctx->vec_dot_32x1;
+        mmctx->vec_dot_32x2_nx[p] = mmctx->vec_dot_32x2;
     }
 
     const uint32_t qk = HTP_MM_ACT_BLOCK_K;
@@ -2375,10 +2471,13 @@ int hvx_mm_matmul_nx(struct htp_ops_context * octx) {
             if (sz > max_dst_row_size) max_dst_row_size = sz;
         }
     }
+    htp_mm_act_preop_init(&mmctx->preop, octx, kparams, (uint32_t) act_elem_size, act->ne[0], act->ne[0], 0u);
+
     struct htp_mm_hvx_vtcm_layout L;
-    htp_mm_hvx_vtcm_layout_build_ex(&L, kparams->kernel_type, src0->type, act->ne[0], act_nrows, octx->n_hvx,
+    htp_mm_hvx_vtcm_layout_build_ex(&L, kparams->kernel_type, (int) kparams->vtcm_wtype, act->ne[0], act_nrows, octx->n_hvx,
                                     max_dst_row_size, src0_row_size, act_elem_size, 0,
-                                    (size_t) kparams->vtcm_scale_size, kparams->n_prefetch, false, true);
+                                    (size_t) kparams->vtcm_scale_size, mmctx->preop.vtcm_norm_bytes,
+                                    mmctx->preop.aux_elem_size, kparams->n_prefetch, false, true);
 
     const size_t vtcm_size = L.total_bytes;
 
@@ -2393,6 +2492,7 @@ int hvx_mm_matmul_nx(struct htp_ops_context * octx) {
     mmctx->vtcm_act      = VTCM_LAYOUT_PTR(uint8_t, base, L.off_act);
     mmctx->vtcm_dst      = VTCM_LAYOUT_PTR(uint8_t, base, L.off_dst);
     mmctx->vtcm_act_raw  = VTCM_LAYOUT_PTR_OPTIONAL(uint8_t, base, L.off_act_raw, quant_task_func != NULL);
+    mmctx->vtcm_gate_raw = VTCM_LAYOUT_PTR_OPTIONAL(uint8_t, base, L.off_gate_raw, mmctx->preop.norm_gate != NULL);
     hvx_mm_iq2xxs_lut_init(base, &L);
 
     if (kparams->scale_mask != 0) {
@@ -2415,6 +2515,12 @@ int hvx_mm_matmul_nx(struct htp_ops_context * octx) {
             scale_off += hex_round_up(scale_bytes, 128);
         }
     }
+    htp_mm_act_preop_load(&mmctx->preop, octx->ctx->dma[0],
+                          VTCM_LAYOUT_PTR_OPTIONAL(float, base, L.off_norm, mmctx->preop.norm_w != NULL),
+                          mmctx->vtcm_src0);
+    if (mmctx->preop.aux_elem_size != 0u) {
+        mmctx->vtcm_gate_raw_stride = hex_round_up((size_t) act->ne[0] * mmctx->preop.aux_elem_size, 128);
+    }
 
     mmctx->vtcm_src0_stride    = 0;
     mmctx->vtcm_act_stride     = act_row_size;
@@ -2428,11 +2534,13 @@ int hvx_mm_matmul_nx(struct htp_ops_context * octx) {
 
     if (quant_task_func) {
         hvx_mm_transfer_act(octx, kparams, act, mmctx->vtcm_act_raw, mmctx->vtcm_act_raw_stride, 0, act_nrows);
+        hvx_mm_prep_norm(octx, kparams, mmctx, mmctx->vtcm_act_raw, mmctx->vtcm_act_raw_stride, 0, act_nrows);
         mmctx->n_quant_rows_per_hvx = (act_nrows + n_quant_tasks - 1) / n_quant_tasks;
         mmctx->n_quant_tasks = n_quant_tasks;
         work_queue_run(octx->ctx->hvx_queue, quant_task_func, mmctx, n_quant_tasks);
     } else {
         hvx_mm_transfer_act(octx, kparams, act, mmctx->vtcm_act, mmctx->vtcm_act_stride, 0, act_nrows);
+        hvx_mm_prep_norm(octx, kparams, mmctx, mmctx->vtcm_act, mmctx->vtcm_act_stride, 0, act_nrows);
     }
 
     work_queue_run(octx->ctx->hvx_queue, hvx_mm_nx_2d_tiled, mmctx, octx->n_hvx);

@@ -10,7 +10,6 @@
 
 #include "json.h"
 
-#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -108,8 +107,9 @@ std::string random_string();
 std::string gen_chatcmplid();
 std::string gen_tool_call_id();
 
-// get a random marker; note: each time the server restarts, the marker will be different
-const char * get_media_marker();
+// use_global = true: random marker shared by the whole process, it changes each time the server restarts
+// use_global = false: new random marker on each call, use it when user text must not be able to fake the marker
+std::string get_media_marker(bool use_global = true);
 
 //
 // audio utils
@@ -168,10 +168,6 @@ std::vector<size_t> lora_get_enabled_ids(const std::vector<common_adapter_lora_i
 struct server_tokens {
     bool has_mtmd = false;
 
-    static constexpr size_t hash_block_size = 64;
-
-    using prefix_hash = std::array<uint8_t, 32>; // SHA-256
-
 private: // disallow accessing these members directly, risking out-of-sync
 
     // map a **start** index in tokens to the image chunk
@@ -190,12 +186,6 @@ private: // disallow accessing these members directly, risking out-of-sync
     // idx  0   1   2   3   4   5      6      7      8      9      10
     // pos  0   1   2   3   4   5      5      5      7      7      7
     // map_idx_to_media will contain: {5, img0}, {8, img1}
-
-    // chained hashes: entry k covers the first (k + 1) * hash_block_size tokens
-    // set_token() drops the entries after the change, the next append brings them back
-    std::vector<prefix_hash> hashes;
-
-    void update_hashes();
 
 public:
     server_tokens() = default;
@@ -227,6 +217,8 @@ public:
     size_t size_up_to_pos(llama_pos max_pos) const;
 
     const mtmd::input_chunk_ptr & find_chunk(size_t idx) const;
+
+    size_t n_media() const { return map_idx_to_media.size(); }
 
     // find next media chunk after idx
     // returns a pair of pointer to the chunk (nullptr if not found) and its start index in tokens
@@ -265,7 +257,6 @@ public:
     void clear() {
         map_idx_to_media.clear();
         tokens.clear();
-        hashes.clear();
     }
 
     void keep_first(size_t n);
@@ -273,12 +264,6 @@ public:
     std::string detokenize(const llama_context * ctx, bool special) const;
 
     size_t get_common_prefix(const server_tokens & b) const;
-
-    const std::vector<prefix_hash> & get_prefix_hashes() const { return hashes; }
-
-    // lower bound of get_common_prefix(), b is known only by its prefix hashes
-    // the result is less than one block plus one media chunk below the exact value
-    size_t get_common_prefix_lower(const std::vector<prefix_hash> & b_hashes) const;
 
     // split the tokens into message spans, skipping over media chunks
     common_chat_msg_spans find_message_spans(const common_chat_msg_delimiters & delims) const;
@@ -339,6 +324,15 @@ server_tokens process_mtmd_prompt(
                                         const std::vector<raw_buffer> & files,
                                          const mtmd_helper_init_opt & init_opt,
                                           bool is_placeholder = false);
+
+// same as process_mtmd_prompt(), but takes the prompt of the chat session
+// only the session's media marker is replaced by files, other markers are normal text
+server_tokens process_mtmd_chat_prompt(
+        mtmd_context * mctx,
+        const common_chat_session & session,
+        const std::vector<raw_buffer> & files,
+        const mtmd_helper_init_opt & init_opt,
+        bool is_placeholder = false);
 
 // decode one media url (http/file/data-uri) into out_files; throws on failure
 void handle_media(std::vector<raw_buffer> & out_files, const std::string & url, const std::string & media_path, bool allow_private_urls);
@@ -405,7 +399,8 @@ json oaicompat_chat_params_parse(
     json & body, /* openai api json semantics */
     const server_chat_params & opt,
     std::vector<raw_buffer> & out_files,
-    common_chat_session & out_session);
+    common_chat_session & out_session,
+    bool allow_media_marker_parts = false); // only for messages built by the server, never from the request
 
 // used by /embeddings endpoint, content has the same format as a chat message content array
 server_tokens tokenize_oai_content_array(

@@ -439,6 +439,7 @@ int mtmd_graph_kokoro::har_source(const mtmd_model & model, const std::vector<fl
     // STFT: periodic hann window, centered with reflect padding
     const int n_bins = KOKORO_N_FFT / 2 + 1;
     const int n_har  = (int) (n_wav / KOKORO_HOP) + 1;
+    GGML_ASSERT(n_f0 % 2 == 0 && n_har == n_har_of(n_f0 / 2));
     float win[KOKORO_N_FFT], tab_cos[KOKORO_N_FFT], tab_sin[KOKORO_N_FFT];
     for (int i = 0; i < KOKORO_N_FFT; i++) {
         win[i]     = 0.5f - 0.5f * cosf(2.0f * (float) M_PI * i / KOKORO_N_FFT);
@@ -471,6 +472,11 @@ int mtmd_graph_kokoro::har_source(const mtmd_model & model, const std::vector<fl
         }
     }
     return n_har;
+}
+
+// F0 has 2 steps per frame
+int mtmd_graph_kokoro::n_har_of(int n_frames) {
+    return 2 * n_frames * KOKORO_UPS / KOKORO_HOP + 1;
 }
 
 // conv_post rows [n_frames, 22] -> waveform: magnitude exp(x), phase sin(x), hann overlap-add

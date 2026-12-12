@@ -1,4 +1,5 @@
 #include "ggml-hrx-ops.h"
+#include "kernels.h"
 
 #include <climits>
 #include <string>
@@ -94,13 +95,7 @@ bool ggml_hrx_op_mul_mat(ggml_backend_hrx_context * ctx, const ggml_tensor * nod
     const int64_t n_batch = x->ne[2] * x->ne[3];
 
     ggml_hrx_kernel_desc desc;
-    desc.file   = wmma ? "matmul/mul_mat_wmma.loom" : "matmul/mul_mat.loom";
-    desc.symbol = wmma ? "ggml_mul_mat_wmma" : vec ? "ggml_mul_mat_vec_xs" : "ggml_mul_mat_tiled";
-    desc.libs   = { "motifs/common.loom", "motifs/q4_0.loom", "matmul/lib/mm_core.loom", "matmul/lib/mm_vec.loom" };
-    if (wmma) {
-        desc.libs.push_back("matmul/lib/mm_wmma.loom");
-        desc.libs.push_back("motifs/wmma.loom");
-    }
+    desc.symbol = wmma ? ggml_hrx_kernels::mul_mat_wmma : vec ? ggml_hrx_kernels::mul_mat_vec_xs : ggml_hrx_kernels::mul_mat_tiled;
     desc.config = { { "ggml.mul_mat.weight_type", std::to_string(ggml_hrx_mul_mat_weight_type(w->type)) } };
     if (vec) {
         desc.config.push_back({ "ggml.mul_mat.vec_cols", std::to_string(x->ne[1]) });

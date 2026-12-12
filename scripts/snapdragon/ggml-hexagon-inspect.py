@@ -1509,15 +1509,23 @@ def main():
     # Dispatch commands
     if args.addr2line is not None:
         sys.exit(run_addr2line(toolchain, lib_path, args))
-    elif args.disasm is not None:
+    if args.disasm is not None:
         sys.exit(run_disasm(toolchain, lib_path, args))
-    elif args.promotions:
-        sys.exit(run_promotions(toolchain, lib_path, args))
-    elif args.swdiv:
-        sys.exit(run_swdiv(toolchain, lib_path, args))
-    else:
-        # Default action is --spills
-        sys.exit(run_spills(toolchain, lib_path, args))
+
+    checks = []
+    if args.spills:
+        checks.append(run_spills)
+    if args.promotions:
+        checks.append(run_promotions)
+    if args.swdiv:
+        checks.append(run_swdiv)
+    if not checks:
+        checks.append(run_spills)
+
+    rc = 0
+    for check in checks:
+        rc |= check(toolchain, lib_path, args)
+    sys.exit(rc)
 
 
 if __name__ == "__main__":

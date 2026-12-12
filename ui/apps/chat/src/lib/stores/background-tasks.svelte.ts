@@ -19,7 +19,7 @@ import {
 } from '#lib/constants/index.ts';
 import { BackgroundTasksServerEvent, BackgroundTaskStatus, BuiltInTool } from '#lib/enums/index.ts';
 import { BackgroundTasksService } from '#lib/services/background-tasks.service.ts';
-import { agenticMode } from '#lib/stores/agentic-mode.svelte.ts';
+import { agentMode } from '#lib/stores/agent-mode.svelte.ts';
 import { toolsStore } from '#lib/stores/tools.svelte.ts';
 import type { BackgroundTask, BackgroundTaskLog, BackgroundTasksEvent } from '#lib/types/index.ts';
 import { appendTaskOutput, emptyTaskLog, sleep } from '#lib/utils/index.ts';
@@ -52,7 +52,7 @@ class BackgroundTasksStore {
 
 	/** The server runs commands, and keeps the ones that outlive their call */
 	get available(): boolean {
-		return agenticMode.enabled && toolsStore.hasServerTool(BuiltInTool.SERVER_BACKGROUND_TASK);
+		return agentMode.enabled && toolsStore.hasServerTool(BuiltInTool.SERVER_BACKGROUND_TASK);
 	}
 
 	/** The conversation's running tasks, the newest first */
