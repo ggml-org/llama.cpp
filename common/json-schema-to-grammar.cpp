@@ -45,7 +45,8 @@ static std::string build_repetition(const std::string & item_rule, int min_items
     return result;
 }
 
-static void build_min_max_int(int64_t min_value, int64_t max_value, std::stringstream & out, int decimals_left = 16, bool top_level = true) {
+// min_len: digit count of min_value with its leading zeros, used below the top level
+static void build_min_max_int(int64_t min_value, int64_t max_value, std::stringstream & out, int decimals_left = 16, bool top_level = true, size_t min_len = 1) {
     auto has_min = min_value != std::numeric_limits<int64_t>::min();
     auto has_max = max_value != std::numeric_limits<int64_t>::max();
 
@@ -59,6 +60,7 @@ static void build_min_max_int(int64_t min_value, int64_t max_value, std::strings
         out << "]";
     };
     auto more_digits = [&](int min_digits, int max_digits) {
+        max_digits = std::max(max_digits, min_digits);
         out << "[0-9]";
         if (min_digits == max_digits && min_digits == 1) {
             return;
@@ -171,9 +173,9 @@ static void build_min_max_int(int64_t min_value, int64_t max_value, std::strings
                 out << "[0] | [1-9] ";
                 more_digits(0, less_decimals);
             } else {
-                more_digits(1, decimals_left);
+                more_digits(min_len, decimals_left);
             }
-        } else if (min_value <= 9) {
+        } else if (min_value <= 9 && min_len == 1) {
             char c = '0' + min_value;
             auto range_start = top_level ? '1' : '0';
             if (c > range_start) {
@@ -187,18 +189,22 @@ static void build_min_max_int(int64_t min_value, int64_t max_value, std::strings
             more_digits(0, less_decimals);
         } else {
             auto min_s = std::to_string(min_value);
+            if (min_s.length() < min_len) {
+                min_s.insert(0, min_len - min_s.length(), '0');
+            }
             auto len = min_s.length();
             auto c = min_s[0];
+            auto range_start = top_level ? '1' : '0';
 
-            if (c > '1') {
-                digit_range(top_level ? '1' : '0', c - 1);
+            if (c > range_start) {
+                digit_range(range_start, c - 1);
                 out << " ";
                 more_digits(len, less_decimals);
                 out << " | ";
             }
             digit_range(c, c);
             out << " (";
-            build_min_max_int(std::stoll(min_s.substr(1)), std::numeric_limits<int64_t>::max(), out, less_decimals, /* top_level= */ false);
+            build_min_max_int(std::stoll(min_s.substr(1)), std::numeric_limits<int64_t>::max(), out, less_decimals, /* top_level= */ false, len - 1);
             out << ")";
             if (c < '9') {
                 out << " | ";
@@ -220,7 +226,7 @@ static void build_min_max_int(int64_t min_value, int64_t max_value, std::strings
             build_min_max_int(0, max_value, out, decimals_left, /* top_level= */ true);
         } else {
             out << "\"-\" (";
-            build_min_max_int(-max_value, std::numeric_limits<int64_t>::max(), out, decimals_left, /* top_level= */ false);
+            build_min_max_int(-max_value, std::numeric_limits<int64_t>::max(), out, decimals_left, /* top_level= */ true);
             out << ")";
         }
         return;
@@ -608,10 +614,14 @@ private:
                     seq.back().second = false;
                 } else {
                     std::string literal;
+                    size_t last_start = i;
+                    size_t last_literal_len = 0;
                     auto is_non_literal = [&](char c) {
                         return NON_LITERAL_SET.find(c) != NON_LITERAL_SET.end();
                     };
                     while (i < length) {
+                        size_t start = i;
+                        size_t literal_len = literal.length();
                         if (sub_pattern[i] == '\\') {
                             if (i == length - 1) {
                                 throw invalid_pattern("trailing backslash");
@@ -632,13 +642,23 @@ private:
                         } else if (sub_pattern[i] == '"') {
                             literal += "\\\"";
                             i++;
-                        } else if (!is_non_literal(sub_pattern[i]) &&
-                                (i == length - 1 || literal.empty() || sub_pattern[i + 1] == '.' || !is_non_literal(sub_pattern[i + 1]))) {
-                            literal += sub_pattern[i];
-                            i++;
+                        } else if (!is_non_literal(sub_pattern[i])) {
+                            // keep UTF-8 continuation bytes with their lead byte
+                            do {
+                                literal += sub_pattern[i];
+                                i++;
+                            } while (i < length && (sub_pattern[i] & 0xC0) == 0x80);
                         } else {
                             break;
                         }
+                        last_start = start;
+                        last_literal_len = literal_len;
+                    }
+                    // a quantifier applies only to the last char, so leave that char for the next literal
+                    char next = i < length ? sub_pattern[i] : '\0';
+                    if (last_literal_len > 0 && (next == '*' || next == '+' || next == '?' || next == '{')) {
+                        i = last_start;
+                        literal.resize(last_literal_len);
                     }
                     if (literal.empty()) { // nothing was consumed, ex. a stray ']' or '}'
                         throw unsupported_pattern(std::string("unsupported character: ") + c);
