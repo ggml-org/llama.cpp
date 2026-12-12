@@ -7,6 +7,7 @@
 
 #include "common.h"
 
+#include "../../src/llama-context.h"
 #include "../../src/llama-ext.h" // llama_model_set_attn_rot, llama_arch_from_string
 
 #include <algorithm>
@@ -776,6 +777,19 @@ struct case_noalloc : ctx_test {
             CTX_REQUIRE(n_ctx_mem > 0, "the simulated memory breakdown is zero");
         } else {
             CTX_REQUIRE(n_ctx_mem == 0, "a model without memory reported context memory");
+        }
+
+        llama_set_embeddings_nextn(ctx.get(), true, /*masked=*/ false);
+        if (llama_set_embeddings_nextn_dev(ctx.get(), true)) {
+            auto * h = ctx->get_h_nextn_dev();
+            CTX_REQUIRE(h && h->buffer && ggml_backend_buffer_get_base(h->buffer) == nullptr, "the MTP hidden states were really allocated");
+            size_t with_rows = 0;
+            for (const auto & [_, data] : llama_get_memory_breakdown(ctx.get())) {
+                with_rows += data.context;
+            }
+            const uint64_t rows = (uint64_t) llama_n_batch(ctx.get()) + llama_n_seq_max(ctx.get());
+            const uint64_t bytes = rows * llama_model_n_embd_out(model.get()) * sizeof(float);
+            CTX_REQUIRE(with_rows >= n_ctx_mem + bytes, "the simulated breakdown omits the MTP hidden states");
         }
 
         for (ggml_backend_buffer_t buf : llama_memory_get_buffers(llama_get_memory(ctx.get()))) {
