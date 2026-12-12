@@ -1,6 +1,6 @@
 #include "common.cuh"
 #include "lightning-indexer.cuh"
-#include "fattn-common.cuh"
+#include "fattn-vec-quant.cuh"
 #include "convert.cuh"
 #include "mma.cuh"
 
