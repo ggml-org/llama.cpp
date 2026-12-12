@@ -529,6 +529,11 @@ struct llama_layer {
     // openai-moe
     struct ggml_tensor * attn_sinks = nullptr;
 
+    // quark
+    struct ggml_tensor * attn_value_res_z      = nullptr;
+    struct ggml_tensor * attn_value_res_lambda = nullptr;
+    struct ggml_tensor * local_mix             = nullptr;
+
     // DeepSeek-V4
     struct ggml_tensor * attn_kv_norm = nullptr;
     struct ggml_tensor * hc_attn_fn   = nullptr;
