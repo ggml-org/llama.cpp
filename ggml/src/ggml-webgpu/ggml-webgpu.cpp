@@ -16,6 +16,10 @@
 
 #include <webgpu/webgpu_cpp.h>
 
+#if !defined(__EMSCRIPTEN__) && !defined(__wasi__)
+#    include <dawn/native/DawnNative.h>
+#endif
+
 #include <atomic>
 #include <cstdint>
 #include <cstring>
@@ -29,6 +33,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -305,19 +310,26 @@ struct webgpu_context_struct {
 
 typedef std::shared_ptr<webgpu_context_struct> webgpu_context;
 
+// Per-device struct for the global logical device interface
+struct ggml_backend_webgpu_device_context {
+    webgpu_global_context      webgpu_global_ctx;
+    std::string                device_name;
+    std::string                device_desc;
+    enum ggml_backend_dev_type device_type = GGML_BACKEND_DEVICE_TYPE_GPU;
+    ggml_backend_buffer_type   buffer_type = {};
+};
+
 // Metadata required for the ggml backend registration/discovery interface
 struct ggml_backend_webgpu_reg_context {
     // Since the Instance is a global entrypoint into the WebGPU API, it lives here
     webgpu_global_context webgpu_global_ctx;
     size_t                device_count;
     const char *          name;
-};
+    std::mutex            mutex;
 
-// Per-device struct for the global logical device interface
-struct ggml_backend_webgpu_device_context {
-    webgpu_global_context webgpu_global_ctx;
-    std::string           device_name;
-    std::string           device_desc;
+    std::vector<wgpu::Adapter>                      adapters;
+    std::vector<ggml_backend_webgpu_device_context> device_ctxs;
+    std::vector<ggml_backend_device>                devices;
 };
 
 // Per-thread data required to actually run WebGPU operations in a backend instance
@@ -4805,6 +4817,17 @@ static size_t ggml_backend_webgpu_buffer_type_get_alloc_size(ggml_backend_buffer
     return res;
 }
 
+static ggml_backend_buffer_type_i ggml_backend_webgpu_buffer_type_i = {
+    /* .get_name         = */ ggml_backend_webgpu_buffer_type_get_name,
+    /* .alloc_buffer     = */ ggml_backend_webgpu_buffer_type_alloc_buffer,
+    /* .alloc_buffer_n   = */ NULL,
+    /* .get_alignment    = */ ggml_backend_webgpu_buffer_type_get_alignment,
+    /* .get_max_size     = */ ggml_backend_webgpu_buffer_type_get_max_size,
+    /* .get_alloc_size   = */ ggml_backend_webgpu_buffer_type_get_alloc_size,
+    /* .get_alloc_size_n = */ NULL,
+    /* .is_host          = */ NULL,  // defaults to false
+};
+
 /* End GGML Backend Buffer Type Interface */
 
 /* GGML Backend Device Interface */
@@ -4836,8 +4859,8 @@ static void ggml_backend_webgpu_device_get_memory(ggml_backend_dev_t dev, size_t
 }
 
 static enum ggml_backend_dev_type ggml_backend_webgpu_device_get_type(ggml_backend_dev_t dev) {
-    GGML_UNUSED(dev);
-    return GGML_BACKEND_DEVICE_TYPE_GPU;
+    ggml_backend_webgpu_device_context * ctx = static_cast<ggml_backend_webgpu_device_context *>(dev->context);
+    return ctx->device_type;
 }
 
 static void ggml_backend_webgpu_device_get_props(ggml_backend_dev_t dev, struct ggml_backend_dev_props * props) {
@@ -4875,14 +4898,30 @@ static void ggml_webgpu_init_scatter_write_pipeline(webgpu_global_context & ctx)
     ctx->set_tensor_n_pipeline = ggml_webgpu_create_pipeline(ctx->device, wgsl_set_tensor_n, "set_tensor_n", constants);
 }
 
+#if !defined(__EMSCRIPTEN__) && !defined(__wasi__)
+// TODO: track need for these toggles: https://issues.chromium.org/issues/42251215
+static constexpr const char * webgpu_adapter_enabled_toggles[] = { "vulkan_enable_f16_on_nvidia",
+                                                                   "use_vulkan_memory_model" };
+#endif
+
+static bool ggml_webgpu_adapter_is_supported(const wgpu::Adapter & adapter) {
+    if (adapter == nullptr || !adapter.HasFeature(wgpu::FeatureName::ShaderF16)) {
+        return false;
+    }
+#if !defined(__EMSCRIPTEN__) && !defined(__wasi__)
+    if (!adapter.HasFeature(wgpu::FeatureName::ImplicitDeviceSynchronization)) {
+        return false;
+    }
+#endif
+    return true;
+}
+
 static void ggml_backend_webgpu_request_adapter(wgpu::Instance & instance, wgpu::Adapter & adapter) {
     wgpu::RequestAdapterOptions options = {};
 
 #if !defined(__EMSCRIPTEN__) && !defined(__wasi__)
-    // TODO: track need for these toggles: https://issues.chromium.org/issues/42251215
-    const char * const          adapterEnabledToggles[] = { "vulkan_enable_f16_on_nvidia", "use_vulkan_memory_model" };
     wgpu::DawnTogglesDescriptor adapterTogglesDesc;
-    adapterTogglesDesc.enabledToggles     = adapterEnabledToggles;
+    adapterTogglesDesc.enabledToggles     = webgpu_adapter_enabled_toggles;
     adapterTogglesDesc.enabledToggleCount = 2;
     options.nextInChain                   = &adapterTogglesDesc;
 #endif
@@ -4900,8 +4939,7 @@ static void ggml_backend_webgpu_request_adapter(wgpu::Instance & instance, wgpu:
         UINT64_MAX);
 }
 
-static void create_webgpu_device(ggml_backend_webgpu_reg_context * ctx) {
-    ggml_backend_webgpu_request_adapter(ctx->webgpu_global_ctx->instance, ctx->webgpu_global_ctx->adapter);
+static void create_webgpu_device(ggml_backend_webgpu_device_context * ctx) {
     GGML_ASSERT(ctx->webgpu_global_ctx->adapter != nullptr);
 
     ctx->webgpu_global_ctx->adapter.GetLimits(&ctx->webgpu_global_ctx->capabilities.limits);
@@ -5096,30 +5134,12 @@ static ggml_backend_t ggml_backend_webgpu_backend_init(ggml_backend_dev_t dev, c
 }
 
 static ggml_backend_buffer_type_t ggml_backend_webgpu_device_get_buffer_type(ggml_backend_dev_t dev) {
-    // See GGML Backend Buffer Type Interface section
-
-    static struct ggml_backend_buffer_type ggml_backend_webgpu_buffer_type = {
-        /* .iface = */ {
-                        /* .get_name            = */ ggml_backend_webgpu_buffer_type_get_name,
-                        /* .alloc_buffer        = */ ggml_backend_webgpu_buffer_type_alloc_buffer,
-                        /* .alloc_buffer_n      = */ NULL,
-                        /* .get_alignment       = */ ggml_backend_webgpu_buffer_type_get_alignment,
-                        /* .get_max_size        = */ ggml_backend_webgpu_buffer_type_get_max_size,
-                        /* .get_alloc_size      = */ ggml_backend_webgpu_buffer_type_get_alloc_size,
-                        /* .get_alloc_size_n    = */ NULL,
-                        /* .is_host             = */ NULL,  // defaults to false
-        },
-        /* .device  = */
-        dev,
-        /* .context = */ NULL
-    };
-
-    return &ggml_backend_webgpu_buffer_type;
+    ggml_backend_webgpu_device_context * ctx = static_cast<ggml_backend_webgpu_device_context *>(dev->context);
+    return &ctx->buffer_type;
 }
 
 static bool ggml_backend_webgpu_device_supports_buft(ggml_backend_dev_t dev, ggml_backend_buffer_type_t buft) {
-    GGML_UNUSED(dev);
-    return buft->iface.get_name == ggml_backend_webgpu_buffer_type_get_name;
+    return buft->iface.get_name == ggml_backend_webgpu_buffer_type_get_name && buft->device == dev;
 }
 
 static bool ggml_webgpu_supported_qtype(ggml_type type) {
@@ -5636,27 +5656,59 @@ static size_t ggml_backend_webgpu_reg_get_device_count(ggml_backend_reg_t reg) {
     return ctx->device_count;
 }
 
-// Only one device is supported for now
 static ggml_backend_dev_t ggml_backend_webgpu_reg_get_device(ggml_backend_reg_t reg, size_t index) {
-    GGML_ASSERT(index == 0);
     WEBGPU_LOG_DEBUG("ggml_backend_reg_get_device()");
 
     WEBGPU_CPU_PROFILE_TOTAL_START(reg_get_device);
 
     ggml_backend_webgpu_reg_context * reg_ctx = static_cast<ggml_backend_webgpu_reg_context *>(reg->context);
+    GGML_ASSERT(index < reg_ctx->device_count);
 
-    create_webgpu_device(reg_ctx);
+    std::lock_guard<std::mutex> lock(reg_ctx->mutex);
 
-    static ggml_backend_webgpu_device_context device_ctx;
-    device_ctx.device_name            = GGML_WEBGPU_NAME;
-    device_ctx.device_desc            = GGML_WEBGPU_NAME;
-    device_ctx.webgpu_global_ctx      = reg_ctx->webgpu_global_ctx;
-    // See GGML Backend Device Interface section
-    static ggml_backend_device device = {
-        /* .iface   = */ ggml_backend_webgpu_device_i,
-        /* .reg     = */ reg,
-        /* .context = */ &device_ctx,
-    };
+    ggml_backend_webgpu_device_context & device_ctx = reg_ctx->device_ctxs[index];
+    ggml_backend_device &                device     = reg_ctx->devices[index];
+
+    if (device.context == nullptr) {
+        wgpu::AdapterInfo info{};
+        reg_ctx->adapters[index].GetInfo(&info);
+
+        device_ctx.device_name = GGML_WEBGPU_NAME + std::to_string(index);
+
+        std::string_view device_str(info.device);
+        std::string_view desc_str(info.description);
+        if (!device_str.empty()) {
+            device_ctx.device_desc = std::string(device_str);
+        } else if (!desc_str.empty()) {
+            device_ctx.device_desc = std::string(desc_str);
+        } else {
+            device_ctx.device_desc = GGML_WEBGPU_NAME;
+        }
+
+        if (info.adapterType == wgpu::AdapterType::IntegratedGPU) {
+            device_ctx.device_type = GGML_BACKEND_DEVICE_TYPE_IGPU;
+        } else {
+            device_ctx.device_type = GGML_BACKEND_DEVICE_TYPE_GPU;
+        }
+
+        device_ctx.webgpu_global_ctx           = webgpu_global_context(new webgpu_global_context_struct());
+        device_ctx.webgpu_global_ctx->instance = reg_ctx->webgpu_global_ctx->instance;
+        device_ctx.webgpu_global_ctx->adapter  = reg_ctx->adapters[index];
+        create_webgpu_device(&device_ctx);
+
+        device_ctx.buffer_type = {
+            /* .iface   = */ ggml_backend_webgpu_buffer_type_i,
+            /* .device  = */ &device,
+            /* .context = */ NULL,
+        };
+
+        // See GGML Backend Device Interface section
+        device = {
+            /* .iface   = */ ggml_backend_webgpu_device_i,
+            /* .reg     = */ reg,
+            /* .context = */ &device_ctx,
+        };
+    }
 
     WEBGPU_CPU_PROFILE_TOTAL_END(reg_get_device, reg_ctx->webgpu_global_ctx);
     return &device;
@@ -5684,8 +5736,7 @@ ggml_backend_reg_t ggml_backend_webgpu_reg() {
         /* .context     = */ ctx,
     };
 
-    ctx->name         = GGML_WEBGPU_NAME;
-    ctx->device_count = 0;
+    std::lock_guard<std::mutex> lock(ctx->mutex);
 
     // Keep one Dawn/WebGPU instance alive for the lifetime of the static backend
     // registry. Recreating it on repeated registry lookups can invalidate
@@ -5693,6 +5744,9 @@ ggml_backend_reg_t ggml_backend_webgpu_reg() {
     if (ctx->webgpu_global_ctx != nullptr && ctx->webgpu_global_ctx->instance != nullptr) {
         return &reg;
     }
+
+    ctx->name         = GGML_WEBGPU_NAME;
+    ctx->device_count = 0;
 
     wgpu::InstanceDescriptor               instance_descriptor{};
     std::vector<wgpu::InstanceFeatureName> instance_features = { wgpu::InstanceFeatureName::TimedWaitAny };
@@ -5705,26 +5759,69 @@ ggml_backend_reg_t ggml_backend_webgpu_reg() {
     instanceTogglesDesc.enabledToggles     = instanceEnabledToggles;
     instanceTogglesDesc.enabledToggleCount = 1;
     instance_descriptor.nextInChain        = &instanceTogglesDesc;
+
+    // dawn::native::Instance is needed to enumerate all adapters
+    dawn::native::Instance dawn_instance(&instance_descriptor);
+    wgpu::Instance         inst = dawn_instance.Get();
+#else
+    wgpu::Instance inst = wgpu::CreateInstance(&instance_descriptor);
 #endif
 
-    wgpu::Instance inst              = wgpu::CreateInstance(&instance_descriptor);
     ctx->webgpu_global_ctx           = webgpu_global_context(new webgpu_global_context_struct());
     ctx->webgpu_global_ctx->instance = std::move(inst);
 
-    // Probe for adapter support
+    // Probe for default adapter
     wgpu::Adapter adapter;
     if (ctx->webgpu_global_ctx->instance != nullptr) {
         ggml_backend_webgpu_request_adapter(ctx->webgpu_global_ctx->instance, adapter);
     }
 
-    // WebGPU backend requires f16 support and, on native, implicit device synchronization.
-    if (adapter != nullptr && adapter.HasFeature(wgpu::FeatureName::ShaderF16)
 #if !defined(__EMSCRIPTEN__) && !defined(__wasi__)
-        && adapter.HasFeature(wgpu::FeatureName::ImplicitDeviceSynchronization)
-#endif
-    ) {
-        ctx->device_count = 1;
+    wgpu::AdapterInfo default_info{};
+    const bool        has_default = adapter != nullptr;
+    if (has_default) {
+        adapter.GetInfo(&default_info);
     }
+
+    wgpu::RequestAdapterOptions options = {};
+    wgpu::DawnTogglesDescriptor adapterTogglesDesc;
+    adapterTogglesDesc.enabledToggles     = webgpu_adapter_enabled_toggles;
+    adapterTogglesDesc.enabledToggleCount = 2;
+    options.backendType                   = has_default ? default_info.backendType : wgpu::BackendType::Undefined;
+    options.nextInChain                   = &adapterTogglesDesc;
+
+    wgpu::BackendType selected_backend = options.backendType;
+    bool              moved_default    = false;
+    for (const dawn::native::Adapter & native_adapter : dawn_instance.EnumerateAdapters(&options)) {
+        wgpu::Adapter     candidate = native_adapter.Get();
+        wgpu::AdapterInfo info{};
+        candidate.GetInfo(&info);
+        if (info.adapterType == wgpu::AdapterType::CPU || !ggml_webgpu_adapter_is_supported(candidate)) {
+            continue;
+        }
+        if (selected_backend == wgpu::BackendType::Undefined) {
+            selected_backend = info.backendType;
+        }
+        if (info.backendType != selected_backend) {
+            continue;
+        }
+        if (has_default && !moved_default && info.vendorID == default_info.vendorID &&
+            info.deviceID == default_info.deviceID) {
+            ctx->adapters.insert(ctx->adapters.begin(), candidate);
+            moved_default = true;
+        } else {
+            ctx->adapters.push_back(candidate);
+        }
+    }
+#else
+    if (ggml_webgpu_adapter_is_supported(adapter)) {
+        ctx->adapters.push_back(adapter);
+    }
+#endif
+
+    ctx->device_count = ctx->adapters.size();
+    ctx->device_ctxs.resize(ctx->device_count);
+    ctx->devices.resize(ctx->device_count);
 
     return &reg;
 }
