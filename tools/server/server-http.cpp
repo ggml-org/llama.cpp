@@ -283,7 +283,20 @@ bool server_http_context::init_listener(const common_params & params) {
         SRV_ERR("got exception: %s\n", message.c_str());
     });
 
-    srv->set_error_handler([](const httplib::Request &, httplib::Response & res) {
+    srv->set_error_handler([max_request_body_mib = params.max_request_body_mib](const httplib::Request & req, httplib::Response & res) {
+        if (res.status == 413) {
+            SRV_WRN("request body exceeds --max-request-body (%d MiB): %s %s\n", max_request_body_mib, req.method.c_str(), req.path.c_str());
+            res.set_content(
+                safe_json_to_str(json {
+                    {"error", {
+                        {"message", string_format("request body exceeds the limit of %d MiB, increase it with --max-request-body", max_request_body_mib)},
+                        {"type", "request_too_large"},
+                        {"code", 413}
+                    }}
+                }),
+                "application/json; charset=utf-8"
+            );
+        }
         if (res.status == 404) {
             res.set_content(
                 safe_json_to_str(json {
@@ -302,6 +315,8 @@ bool server_http_context::init_listener(const common_params & params) {
     // set timeouts and change hostname and port
     srv->set_read_timeout (params.timeout_read);
     srv->set_write_timeout(params.timeout_write);
+    // 0 means no limit in httplib
+    srv->set_payload_max_length((size_t) params.max_request_body_mib * 1024 * 1024);
     srv->set_socket_options([reuse_port = params.reuse_port](const socket_t sock) {
         httplib::set_socket_opt(sock, SOL_SOCKET, SO_REUSEADDR, 1);
         if (reuse_port) {
