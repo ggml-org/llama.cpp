@@ -1031,6 +1031,10 @@ struct llama_model {
     llama_ftype ftype() const;
 
     size_t size() const; // file size
+
+    // the bytes of the weights that are read from the file a row at a time instead of being held in memory;
+    // they are laid out in a buffer, but nothing holds them there
+    size_t n_bytes_lazy_read() const;
     size_t n_tensors() const;
     size_t n_devices() const;
     const float * tensor_split() const;

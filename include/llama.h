@@ -662,6 +662,12 @@ extern "C" {
     // Returns the total size of all the tensors in the model in bytes
     LLAMA_API uint64_t llama_model_size(const struct llama_model * model);
 
+    // Returns the size in bytes of the tensors of the model that are read from the file one row at a time
+    // instead of being held in memory (the tensors of a model with TENSOR_READ_LAZY, when the lazy read is on).
+    // They are laid out in a buffer like any other tensor, but nothing holds them in memory, so they are not
+    // bytes to ask a machine for room for. Returns 0 when the model holds all of its tensors.
+    LLAMA_API uint64_t llama_model_n_bytes_lazy_read(const struct llama_model * model);
+
     // Get the default chat template. Returns nullptr if not available
     // If name is NULL, returns the default chat template
     LLAMA_API const char * llama_model_chat_template(const struct llama_model * model, const char * name);

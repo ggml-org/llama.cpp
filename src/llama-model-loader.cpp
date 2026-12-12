@@ -1199,6 +1199,10 @@ bool llama_model_loader::lazy_read::add(const std::string & name, const ggml_ten
         return false;
     }
 
+    // counted whether the weight is recorded or not: a load that allocates nothing has no weight to record,
+    // and still has to say what it leaves on disk
+    n_bytes += ggml_nbytes(t);
+
     if (w) {
         ranges[w->idx].emplace_back(w->offs, w->offs + ggml_nbytes(t));
         tensors.insert(name);
