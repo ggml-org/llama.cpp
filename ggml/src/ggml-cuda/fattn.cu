@@ -145,6 +145,15 @@ bool ggml_cuda_flash_attn_ext_tile_shall_use_sparse(const int cc, const ggml_ten
     }
 
     if (GGML_CUDA_CC_IS_GCN(cc)) {
+        if (ggml_cuda_fattn_vec_sparse_eligible(cc, dst)) {
+            const char * mode = ggml_cuda_fattn_gcn_bench_mode();
+            if (strcmp(mode, "tile-dense") == 0) {
+                return false;
+            }
+            if (strcmp(mode, "tile-sparse") == 0) {
+                return true;
+            }
+        }
         // Sparse compaction is not beneficial when the selected positions exceed 25% of the KV cache.
         if (n_kv_max > n_kv/4) {
             return false;
@@ -868,6 +877,36 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     if (amd_wmma_available(cc) && !mask && Q->ne[0] <= 256 && Q->ne[1] >= 128) {
         return BEST_FATTN_KERNEL_MMA_F16;
     }
+
+    // Experimental decode kernel selection for GCN benchmarks.
+#ifdef GGML_USE_HIP
+    if (can_use_vector_kernel && ggml_cuda_fattn_vec_sparse_eligible(cc, dst)) {
+        const char * mode = ggml_cuda_fattn_gcn_bench_mode();
+        if ((strcmp(mode, "vec-dense") == 0 || strcmp(mode, "vec-sparse") == 0) &&
+                ggml_cuda_get_fattn_vec_case(Q->ne[0], K->type, V->type)) {
+            return BEST_FATTN_KERNEL_VEC;
+        }
+        if (strcmp(mode, "tile-dense") == 0) {
+            return tile_kernel;
+        }
+        if (strcmp(mode, "tile-sparse") == 0 && gqa_opt_applies && gqa_ratio % 2 == 0) {
+            const int ncols2_tile = gqa_ratio % 8 == 0 ? 8 : gqa_ratio % 4 == 0 ? 4 : 2;
+            if (ggml_cuda_flash_attn_ext_tile_may_use_sparse(K->ne[0], V->ne[0], ncols2_tile, false)) {
+                return tile_kernel;
+            }
+        }
+        if (mode[0] == '\0' && cc == GGML_CUDA_CC_VEGA20 && gqa_opt_applies && Q->ne[3] == 1 && gqa_ratio == 64 &&
+                K->type == V->type && n_kv >= 24576 && n_kv <= 57344) {
+            const int n_kv_max = ggml_get_op_params_i32(dst, 4);
+            if (Q->ne[0] == 128 && (K->type == GGML_TYPE_Q4_0 || K->type == GGML_TYPE_Q8_0) && n_kv_max >= n_kv/8 &&
+                    (K->ne[2] == 1 || (K->ne[2] == 4 && n_kv_max == n_kv/4)) &&
+                    ggml_cuda_flash_attn_ext_tile_may_use_sparse(K->ne[0], V->ne[0], 8, false) &&
+                    ggml_cuda_flash_attn_ext_tile_shall_use_sparse(cc, dst, K->ne[0], V->ne[0])) {
+                return tile_kernel;
+            }
+        }
+    }
+#endif // GGML_USE_HIP
 
     // If there are no tensor cores available, use the generic tile kernel:
     if (can_use_vector_kernel) {
