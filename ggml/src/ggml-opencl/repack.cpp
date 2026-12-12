@@ -19,8 +19,14 @@ void ggml_cl_load_kernels_repack(ggml_backend_opencl_context * backend_ctx) {
 #else
         const std::string kernel_src = read_file("cvt.cl");
 #endif
+        // On E17, a printf in one program slows down every kernel built after it
+        // (each launch gets a 1 MB printf buffer). E17 does not need cvt.cl's
+        // printf workaround, so leave it out.
+        const std::string cvt_opts =
+            backend_ctx->adreno_cl_compiler_version.type == E17
+                ? compile_opts + " -DGGML_CL_NO_PRINTF_WA" : compile_opts;
         cl_program prog =
-            build_program_from_source(backend_ctx, kernel_src.c_str(), compile_opts);
+            build_program_from_source(backend_ctx, kernel_src.c_str(), cvt_opts);
 
         CL_CHECK((backend_ctx->repack.kernel_convert_block_q1_0  = clCreateKernel(prog, "kernel_convert_block_q1_0", &err), err));
         CL_CHECK((backend_ctx->repack.kernel_restore_block_q1_0  = clCreateKernel(prog, "kernel_restore_block_q1_0", &err), err));
