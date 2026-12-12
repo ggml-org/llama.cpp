@@ -51,6 +51,7 @@ struct mtmd_graph {
     ggml_context_ptr ctx0_ptr;
     ggml_context * ctx0;
     ggml_cgraph * gf;
+    ggml_backend_t backend = nullptr;
 
     mtmd_graph(mtmd_subcontext * ctx, const mtmd_image_f32 & img);
 
@@ -64,6 +65,8 @@ struct mtmd_graph {
     // tensor w should be the weight matrix, and tensor x should be the input
     virtual ggml_tensor * build_mm(ggml_tensor * w, ggml_tensor * x) const;
     // TODO: build_mm(w, b, x) to support bias
+
+    ggml_tensor * build_conv_1d_dw(ggml_tensor * w, ggml_tensor * x, int s0, int p0, int d0) const;
 
     virtual bool support_batch() const {
         return false;

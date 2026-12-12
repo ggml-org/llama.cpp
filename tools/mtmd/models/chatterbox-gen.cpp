@@ -222,7 +222,7 @@ ggml_cgraph * mtmd_graph_chatterbox::build_s3tok(int T) {
         ggml_tensor * fsm = ggml_cont(ctx0, ggml_transpose(ctx0, v)); // [T2, 1280]
         {
             ggml_tensor * w = blk.fsmn_w;
-            ggml_tensor * m = ggml_conv_1d_dw(ctx0, w, fsm, 1, ((int) w->ne[0] - 1) / 2, 1);
+            ggml_tensor * m = build_conv_1d_dw(w, fsm, 1, ((int) w->ne[0] - 1) / 2, 1);
             fsm = ggml_add(ctx0, ggml_reshape_2d(ctx0, m, fsm->ne[0], fsm->ne[1]), fsm);
         }
         fsm = ggml_cont(ctx0, ggml_transpose(ctx0, fsm)); // [1280, T2]
