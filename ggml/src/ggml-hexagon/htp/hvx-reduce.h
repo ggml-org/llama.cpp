@@ -8,6 +8,7 @@
 
 #include "hex-utils.h"
 #include "hvx-base.h"
+#include "hvx-repl.h"
 #include "hvx-types.h"
 
 static inline HVX_Vector hvx_vec_reduce_sum_n_i32(HVX_Vector in, unsigned int n) {
@@ -324,6 +325,92 @@ static inline int32_t hvx_reduce_max_i32(const uint8_t * restrict src, const int
     } else {
         return hvx_reduce_max_i32_u(src, num_elems);
     }
+}
+
+static inline void hvx_argmax_f32(
+    const float * restrict src,
+    uint32_t n,
+    uint32_t offset,
+    float * out_val,
+    int32_t * out_idx
+) {
+    if (n == 0) {
+        *out_val = -INFINITY;
+        *out_idx = (int32_t) offset;
+        return;
+    }
+
+    if (n < 32 || !hex_is_aligned((void *) src, 128)) {
+        float best_val = src[0];
+        int32_t best_idx = (int32_t) offset;
+        for (uint32_t i = 1; i < n; i++) {
+            if (src[i] > best_val) {
+                best_val = src[i];
+                best_idx = (int32_t) (offset + i);
+            }
+        }
+        *out_val = best_val;
+        *out_idx = best_idx;
+        return;
+    }
+
+    static const int32_t c_lane_idx[32] __attribute__((aligned(128))) = {
+         0,  1,  2,  3,  4,  5,  6,  7,  8,  9, 10, 11, 12, 13, 14, 15,
+        16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31
+    };
+
+    const HVX_Vector v_init_idx = *(const HVX_Vector *) c_lane_idx;
+    const HVX_Vector v_step     = Q6_V_vsplat_R(32);
+    HVX_Vector v_cur_idx        = Q6_Vw_vadd_VwVw(v_init_idx, Q6_V_vsplat_R((int32_t) offset));
+    HVX_Vector v_max_val        = hvx_vec_splat_f32(-INFINITY);
+    HVX_Vector v_max_idx        = v_cur_idx;
+
+    const HVX_Vector * vsrc = (const HVX_Vector *) src;
+    const uint32_t nvec = n / 32;
+
+    for (uint32_t vi = 0; vi < nvec; vi++) {
+        HVX_Vector v = vsrc[vi];
+        HVX_VectorPred pred = Q6_Q_vcmp_gt_VsfVsf(v, v_max_val);
+        v_max_val = Q6_V_vmux_QVV(pred, v, v_max_val);
+        v_max_idx = Q6_V_vmux_QVV(pred, v_cur_idx, v_max_idx);
+        v_cur_idx = Q6_Vw_vadd_VwVw(v_cur_idx, v_step);
+    }
+
+    HVX_VectorAlias u_val, u_idx;
+    u_val.v = v_max_val;
+    u_idx.v = v_max_idx;
+
+    float best_val = u_val.fp32[0];
+    int32_t best_idx = (int32_t) u_idx.w[0];
+    for (int i = 1; i < 32; i++) {
+        if (u_val.fp32[i] > best_val) {
+            best_val = u_val.fp32[i];
+            best_idx = (int32_t) u_idx.w[i];
+        }
+    }
+
+    for (uint32_t i = nvec * 32; i < n; i++) {
+        if (src[i] > best_val) {
+            best_val = src[i];
+            best_idx = (int32_t) (offset + i);
+        }
+    }
+
+    *out_val = best_val;
+    *out_idx = best_idx;
+}
+
+// Reduce abs-max independently across low 32 and high 32 F16 lanes
+static inline HVX_Vector hvx_vec_reduce_abs_max_half_f16(HVX_Vector v) {
+    HVX_Vector m = hvx_vec_abs_f16(v);
+    m = Q6_Vhf_vmax_VhfVhf(m, Q6_V_vror_VR(m, 2));
+    m = Q6_Vhf_vmax_VhfVhf(m, Q6_V_vror_VR(m, 4));
+    m = Q6_Vhf_vmax_VhfVhf(m, Q6_V_vror_VR(m, 8));
+    m = Q6_Vhf_vmax_VhfVhf(m, Q6_V_vror_VR(m, 16));
+    m = Q6_Vhf_vmax_VhfVhf(m, Q6_V_vror_VR(m, 32));
+    HVX_Vector m_lo = hvx_vec_repl_f16(m);
+    HVX_Vector m_hi = hvx_vec_repl_f16(Q6_V_vror_VR(m, 64));
+    return Q6_V_vmux_QVV(Q6_Q_vsetq_R(64), m_lo, m_hi);
 }
 
 #undef hvx_reduce_loop_body

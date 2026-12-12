@@ -5,6 +5,7 @@ struct rope_params {
     uint rope_mode;
     uint nrows;
     uint n_dims;
+    uint n_offs;
     float freq_scale;
     float freq_base;
     float ext_factor;
@@ -29,6 +30,8 @@ struct rope_params {
 
     uint a_offset;
     uint d_offset;
+    uint pos_offset;
+    uint ff_offset;
 };
 
 #endif // !defined(GGML_ROPE_PARAMS)

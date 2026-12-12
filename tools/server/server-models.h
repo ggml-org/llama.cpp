@@ -5,16 +5,22 @@
 #include "preset.h"
 #include "server-common.h"
 #include "server-http.h"
+#include "server-models-sched.h"
 #include "server-queue.h"
 
+#include <atomic>
+#include <chrono>
+#include <deque>
 #include <mutex>
 #include <condition_variable>
+#include <thread>
 #include <functional>
 #include <memory>
 #include <optional>
 #include <set>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 /**
  * state diagram:
@@ -30,6 +36,7 @@
 enum server_model_status {
     // TODO: also add downloading state when the logic is added
     SERVER_MODEL_STATUS_DOWNLOADING,
+    SERVER_MODEL_STATUS_INCOMPLETE, // a download that never finished, listed without an instance
     SERVER_MODEL_STATUS_DOWNLOADED,
     SERVER_MODEL_STATUS_UNLOADED,
     SERVER_MODEL_STATUS_LOADING,
@@ -41,16 +48,13 @@ enum server_model_source {
     SERVER_MODEL_SOURCE_PRESET,
     SERVER_MODEL_SOURCE_MODELS_DIR,
     SERVER_MODEL_SOURCE_CACHE,
-};
-
-enum server_child_mode {
-    SERVER_CHILD_MODE_NORMAL,   // load the model and run normally
-    SERVER_CHILD_MODE_DOWNLOAD, // download the model and exit
+    SERVER_MODEL_SOURCE_SPAWNED, // started through the service API with its own args
 };
 
 static std::string server_model_status_to_string(server_model_status status) {
     switch (status) {
         case SERVER_MODEL_STATUS_DOWNLOADING: return "downloading";
+        case SERVER_MODEL_STATUS_INCOMPLETE:  return "incomplete";
         case SERVER_MODEL_STATUS_DOWNLOADED:  return "downloaded";
         case SERVER_MODEL_STATUS_UNLOADED:    return "unloaded";
         case SERVER_MODEL_STATUS_LOADING:     return "loading";
@@ -65,6 +69,7 @@ static std::string server_model_source_to_string(server_model_source source) {
         case SERVER_MODEL_SOURCE_PRESET:     return "preset";
         case SERVER_MODEL_SOURCE_MODELS_DIR: return "models_dir";
         case SERVER_MODEL_SOURCE_CACHE:      return "cache";
+        case SERVER_MODEL_SOURCE_SPAWNED:    return "spawned";
         default:                             return "unknown";
     }
 }
@@ -83,8 +88,23 @@ struct server_model_meta {
     json progress; // reflect load or download progress info, if any
     int exit_code = 0; // exit code of the model instance process (only valid if status == FAILED)
     int stop_timeout = 0; // seconds to wait before force-killing the model instance during shutdown
-    mtmd_caps multimodal; // multimodal capabilities
-    // bool need_download = false; // whether the model needs to be downloaded before loading // TODO @ngxson: implement this
+    bool hidden = false; // hidden from GET /models, but still accept if requested
+    json architecture = server_model_architecture_json(false, false, false, {"text"});
+    uint32_t n_ctx_train = 0; // trained context, read from the GGUF metadata; 0 when unknown
+
+    // only populated with --models-memory-margin, see server_models_sched
+    server_model_memory_info memory = {};
+
+    // a spawned model runs in the cwd and with the extra env of the request that started it
+    std::string              spawn_cwd = {};
+    std::vector<std::string> spawn_env = {}; // KEY=VALUE
+
+    // a spawned model stopped to make room keeps its entry, so an autoload runs it with the same args
+    bool evicted = false;
+
+    bool is_spawned() const {
+        return source == SERVER_MODEL_SOURCE_SPAWNED;
+    }
 
     bool is_ready() const {
         return status == SERVER_MODEL_STATUS_LOADED;
@@ -94,40 +114,167 @@ struct server_model_meta {
         return status == SERVER_MODEL_STATUS_LOADED || status == SERVER_MODEL_STATUS_LOADING || status == SERVER_MODEL_STATUS_SLEEPING;
     }
 
+    bool is_ready_or_sleep() const {
+        return status == SERVER_MODEL_STATUS_LOADED || status == SERVER_MODEL_STATUS_SLEEPING;
+    }
+
     bool is_failed() const {
         return status == SERVER_MODEL_STATUS_UNLOADED && exit_code != 0;
     }
 
     void update_args(common_preset_context & ctx_presets, std::string bin_path);
-    void update_caps();
+    void update_caps(const common_params & base);
+};
+
+// a download that never finished: the tag it was asked under, the sidecar kinds it
+// pulls and the partial files its plan writes
+struct server_unfinished_download {
+    std::string                          model;
+    std::vector<std::string>             sidecars;
+    std::vector<common_download_partial> partials;
+};
+
+// the downloads that never finished, recorded next to the model cache. The cache names
+// partial files after their content hash, so this record is the only trace of what is
+// still incomplete: it lets a restarted router list, resume or remove them
+// a partial another recorded download also writes is never deleted
+// these functions are thread-safe
+struct server_unfinished_downloads {
+    // read the record an earlier run left
+    void load();
+
+    // record a download that starts, replacing an earlier record of the same model,
+    // and delete the partials of that record the new plan no longer writes
+    void add(const server_unfinished_download & download);
+
+    // forget a download whose files are complete
+    void forget(const std::string & model);
+
+    // forget a download and delete its partials; returns false when it is not recorded
+    bool remove(const std::string & model);
+
+    // drop the sidecar `kind` from a download and delete its partials; returns false
+    // when the download is not recorded with that kind
+    bool remove_sidecar(const std::string & model, const std::string & kind);
+
+    // every recorded download
+    std::vector<server_unfinished_download> get_all();
+
+private:
+    std::mutex mutex;
+    std::vector<server_unfinished_download> downloads;
+
+    // write the record back; callers hold the mutex
+    void save();
+
+    // delete the partials of `parts` no recorded download writes; callers hold the mutex
+    void delete_partials(const std::vector<common_download_partial> & parts);
+};
+
+// broadcasts model events to the clients of GET /models/sse, used by both router and single-model mode
+struct server_models_sse {
+    // send the last event to each new client, for single-model mode where GET /models is unavailable while loading
+    const bool replay_last;
+
+    server_models_sse(bool replay_last = false) : replay_last(replay_last) {}
+
+    // thread-safe
+    void notify(const std::string & event, const std::string & model_id, const json & data = nullptr);
+
+    // handler for GET /models/sse, a client is disconnected once should_stop() returns true
+    server_http_context::handler_t make_handler(std::function<bool()> should_stop);
+
+private:
+    std::mutex      mutex;
+    json            last_event;
+    server_response queue;
 };
 
 struct server_models_routes;
-struct server_subproc; // defined in server-models.cpp
+struct server_monitor; // defined in server-models.cpp
+
+// the last lines a child wrote, for the service logs route; closed once the child exited
+struct server_log_ring {
+    static constexpr size_t max_lines = 2000;
+
+    std::mutex mutex;
+    std::condition_variable cv;
+    std::deque<std::string> lines;
+    uint64_t first  = 0; // sequence number of lines.front()
+    bool     closed = false;
+
+    void push(const std::string & line) {
+        std::lock_guard<std::mutex> lk(mutex);
+        lines.push_back(line);
+        if (lines.size() > max_lines) {
+            lines.pop_front();
+            first++;
+        }
+        cv.notify_all();
+    }
+
+    void close() {
+        std::lock_guard<std::mutex> lk(mutex);
+        closed = true;
+        cv.notify_all();
+    }
+
+    // the lines from `seq` on, waiting up to timeout_ms for new ones; false once closed and drained
+    bool read(uint64_t & seq, std::vector<std::string> & out, int timeout_ms) {
+        std::unique_lock<std::mutex> lk(mutex);
+        cv.wait_for(lk, std::chrono::milliseconds(timeout_ms), [&]() { return closed || first + lines.size() > seq; });
+        if (seq < first) {
+            seq = first; // the reader fell behind the ring
+        }
+        for (size_t i = seq - first; i < lines.size(); i++) {
+            out.push_back(lines[i]);
+        }
+        seq = first + lines.size();
+        return !(closed && out.empty());
+    }
+};
 
 struct server_models {
     friend struct server_models_routes;
+    friend struct server_models_sched;
+    friend struct server_monitor;
 
 private:
     struct instance_t {
-        std::shared_ptr<server_subproc> subproc; // shared between main thread and monitoring thread
-        std::thread th;
+        std::shared_ptr<server_subproc> subproc; // shared with the monitor thread
         server_model_meta meta;
+        int req_count = 0; // number of active proxy requests
+        bool download_stop_requested = false; // a client asked the download to stop (pause or cancel)
+
+        // the entry a spawned model took the name of, put back when it exits
+        std::optional<server_model_meta> shadow = std::nullopt;
+
+        // the output of this child, also in log_rings under the model name
+        std::shared_ptr<server_log_ring> log = nullptr;
+
+        // ask the child to exit (it handles the command on its stdin, see server_role::setup)
+        void request_exit() const;
     };
 
     std::mutex mutex;
     std::condition_variable cv;
     std::map<std::string, instance_t> mapping;
 
-    // for stopping models
-    std::condition_variable cv_stop;
+    // models asked to stop, still counted as running until the monitor records their exit
     std::set<std::string> stopping_models;
+
+    // downloads that never finished, with the sidecar kinds they pull
+    server_unfinished_downloads unfinished_downloads;
 
     // set to true while load_models() is executing a reload; load() will wait until clear
     bool is_reloading = false;
 
     // if true, the next get_meta() will trigger a reload of model list
     bool need_reload = false;
+
+    // models marked with load-on-startup, unset once load_startup_models() drains it
+    // no value means the startup phase is over, so a reload must not queue anything
+    std::optional<std::vector<std::string>> startup_models{std::in_place};
 
     // conv_id -> model name that currently serves its stream session, lets the resumable stream
     // routes go straight to the owning child instead of polling every one. populated when
@@ -191,13 +338,30 @@ private:
     std::vector<std::string> base_env;
     common_preset base_preset; // base preset from llama-server CLI args
 
-    void update_meta(const std::string & name, const server_model_meta & meta);
+    // request queue (models_max) and memory accounting
+    std::unique_ptr<server_models_sched> sched;
 
-    // unload least recently used models if the limit is reached
-    void unload_lru();
+    // if true, add some delay to simulate works (useful for testing)
+    bool debug_fake_timing = false;
+
+    // the recent output of each child, by model name; guarded by logs_mutex
+    std::mutex logs_mutex;
+    std::map<std::string, std::shared_ptr<struct server_log_ring>> log_rings;
+
+    void update_meta(const std::string & name, const server_model_meta & meta);
 
     // not thread-safe, caller must hold mutex
     void add_model(server_model_meta && meta);
+
+    // ask the monitor to stop a running instance; send_exit is false for a child that was already force-killed
+    // not thread-safe, caller must hold mutex
+    void request_stop(const std::string & name, bool send_exit = true);
+
+    // let the monitor watch a child; kill_after > 0 force-kills it after that many seconds
+    void watch_child(const std::string & name, std::shared_ptr<server_subproc> proc, server_role_type role, int port, int kill_after = 0);
+
+    // called by the monitor once a child exited and was reaped
+    void on_child_exit(const std::string & name, const std::shared_ptr<server_subproc> & proc, server_role_type role, int exit_code);
 
     // notify SSE clients
     void notify_sse(const std::string & event, const std::string & model_id, const json & data = nullptr);
@@ -207,8 +371,9 @@ public:
     conv_model_tracker conv_models;
 
     server_models(const common_params & params, int argc, char ** argv);
+    ~server_models();
 
-    server_response sse; // for real-time updates via SSE endpoint
+    server_models_sse sse; // for real-time updates via SSE endpoint
 
     // (re-)load the list of models from various sources and prepare the metadata mapping
     // - if this is called the first time, simply populate the metadata
@@ -217,8 +382,21 @@ public:
     //   - if a model is not running, it will be added or updated according to the source
     void load_models();
 
+    // lazy-load startup_models, to be called after main() setup phase
+    void load_startup_models();
+
     // check if a model instance exists (thread-safe)
     bool has_model(const std::string & name);
+
+    // downloads that never finished, with their sidecar kinds (thread-safe)
+    std::vector<server_unfinished_download> unfinished_downloads_get();
+
+    // drop a download that will never be resumed, its record and its partial files;
+    // throws for a name that is not recorded (thread-safe)
+    void unfinished_downloads_remove(const std::string & name);
+
+    // remove the sidecar `kind` of a model that is not in use, its files and partials (thread-safe)
+    bool remove_sidecar(const std::string & name, const std::string & kind);
 
     // return a copy of model metadata (thread-safe)
     std::optional<server_model_meta> get_meta(const std::string & name);
@@ -227,9 +405,13 @@ public:
     std::vector<server_model_meta> get_all_meta();
 
     struct load_options {
-        server_child_mode mode = SERVER_CHILD_MODE_NORMAL;
+        server_role_type role = SERVER_ROLE_INSTANCE;
         // used for spawning a downloading child process
         std::optional<server_model_meta> custom_meta = std::nullopt;
+        // download mode: the sidecar kinds pulled with the model, as -hf would, and
+        // the partial files the download plan writes
+        std::vector<std::string>             sidecars;
+        std::vector<common_download_partial> partials;
     };
 
     // load and unload model instances
@@ -239,11 +421,31 @@ public:
     void unload(const std::string & name);
     void unload_all();
 
+    // a model started through the service API: the args of a `llama serve` invocation
+    struct spawn_options {
+        std::vector<std::string>           args; // server CLI args, without the program name
+        std::string                        cwd;
+        std::map<std::string, std::string> env; // only the variables of the arg table are forwarded
+        std::string                        name;  // defaults to the model name derived from the args
+        bool                               replace = false; // unload a running model of the same name first
+    };
+
+    // register the model and start it; returns its name
+    // throws std::invalid_argument on a bad request, std::runtime_error when it cannot start (thread-safe)
+    std::string spawn(const spawn_options & opts);
+
+    // the output of a model, nullptr when nothing was spawned under this name yet (thread-safe)
+    std::shared_ptr<server_log_ring> get_log_ring(const std::string & name);
+
+    // called by the monitor for every log line of a child
+    void on_child_log(const std::string & name, const std::string & line);
+
     struct update_status_args {
         server_model_status status;
         int exit_code = 0; // only valid if status == UNLOADED
         json loaded_info = nullptr;
         json progress = nullptr;
+        std::optional<server_model_memory> memory = std::nullopt; // what the instance allocated, sent with READY
     };
     // update the status of a model instance (thread-safe)
     // also send SSE notification to /models/sse endpoint
@@ -263,38 +465,32 @@ public:
     // ensure the model is in ready state (thread-safe)
     // return false if model is ready
     // otherwise, load the model and blocking wait until it's ready, then return true (meta may need to be refreshed)
-    bool ensure_model_ready(const std::string & name);
+    // if models_max is reached, the request waits in a queue until a slot frees up
+    // throws if the load fails, or if should_stop fires while waiting
+    bool ensure_model_ready(const std::string & name, const std::function<bool()> & should_stop = nullptr);
 
     // proxy an HTTP request to the model instance
     server_http_res_ptr proxy_request(const server_http_req & req, const std::string & method, const std::string & name, bool update_last_used, bool detached = false);
+    // forward a websocket connection to the child, returns when either side closes
+    void proxy_ws(const server_http_req & req, server_http_context::ws_conn & conn, const std::string & name);
 
-    // handle message sent from server_child::notify_to_router()
+    // handle message sent from server_role::notify_to_router()
     // raw input must starts with CMD_CHILD_TO_ROUTER_STATE, followed by a JSON string
-    // this function is not thread-safe, must be called from instance's monitoring thread
+    // called from the monitor thread
     // payload per state:
+    //     state = downloading -> payload = {url, downloaded, total}, or {result: "download_finished" | "download_failed"} to end it
     //     state = loading     -> payload = {} (TODO: add progress info)
-    //     state = ready       -> payload = model_info (json), or {} if wakeup from sleeping
+    //     state = ready       -> payload = model_info (json) with a "memory" field, or {} if wakeup from sleeping
     //     state = sleeping    -> payload = {}
-    void handle_child_state(const std::string & name, const std::string & raw_input);
-};
+    //     state = measuring   -> payload = {result: "measured", min, max} or {result: "failed", error}
+    void handle_child_state(const std::string & name, server_role_type role, const std::string & raw_input);
 
-struct server_child {
-    // serializes the notify_to_router writes
-    std::mutex mtx_stdout;
-    std::atomic<bool> is_finished_downloading = false; // set by run_download
+private:
+    // end the download feed of an instance that pulls files while loading (thread-safe)
+    void finish_instance_download(const std::string & name, bool ok);
 
-    // return true if the current process is a child server instance
-    bool is_child();
-    server_child_mode get_mode();
-    int run_download(common_params & params);
-
-    // register the shutdown_handler to be called by the router
-    // return the monitoring thread (to be joined by the caller)
-    std::thread setup(const std::function<void(int)> & shutdown_handler);
-
-    // notify router server for status changes (e.g. loading, downloading, sleeping, etc.)
-    // message will be handled by server_models::handle_child_state() on the router side
-    void notify_to_router(const std::string & state_name, const json & payload);
+    // one thread watching every child; keep last, the destructor joins the thread
+    std::unique_ptr<server_monitor> monitor;
 };
 
 struct server_models_routes {
@@ -322,6 +518,8 @@ struct server_models_routes {
     server_http_context::handler_t get_router_props;
     server_http_context::handler_t proxy_get;
     server_http_context::handler_t proxy_post;
+    server_http_context::ws_handler_t proxy_ws;
+
     server_http_context::handler_t get_router_models;
     server_http_context::handler_t post_router_models_load;
     server_http_context::handler_t post_router_models_unload;
@@ -343,7 +541,6 @@ struct server_models_routes {
  */
 struct server_http_proxy : server_http_res {
     std::function<void()> cleanup = nullptr;
-public:
     server_http_proxy(const std::string & method,
                       const std::string & scheme,
                       const std::string & host,
@@ -354,14 +551,19 @@ public:
                       const std::map<std::string, uploaded_file> & files,
                       const std::function<bool()> should_stop,
                       int32_t timeout_read,
-                      int32_t timeout_write
+                      int32_t timeout_write,
+                      const std::string & resolved_addr = "" // if set: connect to this address only, do not follow redirects
                       );
     ~server_http_proxy() {
+        if (cleanup_pipes) {
+            cleanup_pipes();
+        }
         if (cleanup) {
             cleanup();
         }
     }
 private:
+    std::function<void()> cleanup_pipes = nullptr;
     std::thread thread;
     struct msg_t {
         std::map<std::string, std::string> headers;

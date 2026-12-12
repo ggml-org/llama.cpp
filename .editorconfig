@@ -12,6 +12,12 @@ charset = utf-8
 indent_style = space
 indent_size = 4
 
+[*.bat]
+end_of_line = crlf
+
+[*.ps1]
+end_of_line = crlf
+
 [Makefile]
 indent_style = tab
 
@@ -45,7 +51,10 @@ insert_final_newline = unset
 trim_trailing_whitespace = unset
 insert_final_newline = unset
 
-[tools/ui/**]
+[vendor/**.patch]
+trim_trailing_whitespace = unset
+
+[ui/**]
 indent_style = unset
 indent_size = unset
 end_of_line = unset
@@ -60,3 +69,9 @@ end_of_line = unset
 charset = unset
 trim_trailing_whitespace = unset
 insert_final_newline = unset
+
+[examples/sycl/win-check-dlls.bat]
+end_of_line = crlf
+
+[examples/sycl/win-check-dlls.ps1]
+end_of_line = crlf
