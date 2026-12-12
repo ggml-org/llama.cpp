@@ -12,6 +12,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <regex>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <utility>
@@ -1082,6 +1083,40 @@ static void test_pcm_f32_to_s16(testing & t) {
     t.assert_true ("empty",          pcm_f32_to_s16(nullptr, 0).empty());
 }
 
+static void test_saved_state_buffer(testing & t) {
+    constexpr size_t size = 8 * 1024 * 1024;
+    for (const bool use_thp : {false, true}) {
+        common_state_data data;
+        data.resize_for_overwrite(3 * 1024 * 1024, use_thp);
+        data.resize_for_overwrite(size, use_thp);
+        memset(data.data(), 0x73, data.size());
+
+        const uint8_t * old = data.data();
+        common_state_data moved = std::move(data);
+        t.assert_true("move kept storage", moved.data() == old && moved.size() == size);
+
+        try {
+            moved.resize_for_overwrite(SIZE_MAX, use_thp);
+            t.assert_true("oversized allocation rejected", false);
+        } catch (const std::length_error &) {
+            if (t.assert_true("failed overwrite kept storage", moved.data() == old && moved.size() == size)) {
+                t.assert_equal("failed overwrite kept data", 0x73, int(moved.data()[size - 1]));
+            }
+        }
+
+        moved.resize_for_overwrite(17, use_thp);
+        t.assert_equal("size after shrink", size_t(17), moved.size());
+        moved.clear();
+        t.assert_true("cleared buffer is empty", moved.empty());
+    }
+}
+
+static void test_prompt_cache_empty_target(testing & t) {
+    server_prompt prompt;
+    server_prompt_cache cache(0, 0);
+    t.assert_true("empty target rejected", cache.alloc(prompt, 0, 1, false) == nullptr);
+}
+
 int main(int argc, char ** argv) {
     testing t;
 
@@ -1100,6 +1135,8 @@ int main(int argc, char ** argv) {
     t.test("json_helpers",  test_json_helpers);
     t.test("lora_helpers",  test_lora_helpers);
     t.test("server_prompt_reuse", test_server_prompt_reuse);
+    t.test("saved_state_buffer", test_saved_state_buffer);
+    t.test("prompt_cache_empty_target", test_prompt_cache_empty_target);
     t.test("server_pipe",   test_server_pipe);
     t.test("server_response_terminate", test_server_response_terminate);
     t.test("decision_escape", test_decision_escape);
