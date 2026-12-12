@@ -63,7 +63,7 @@ class Rwkv6Model(TextModel):
             rescale_every_n_layers = self.hparams["rescale_every"]
             if rescale_every_n_layers > 0:
                 if new_name.endswith("time_mix_output.weight") or new_name.endswith("channel_mix_value.weight"):
-                    data_torch = data_torch.div_(2 ** int(bid // rescale_every_n_layers))
+                    data_torch = data_torch / (2 ** int(bid // rescale_every_n_layers))
         except KeyError:
             pass
 

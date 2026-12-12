@@ -29,6 +29,7 @@ from conversion.nemotron import NemotronHModel
 from conversion.phi import PhiMoeModel
 from conversion.qwen import Qwen2MoeModel, Qwen3NextModel
 from conversion.qwen4exp import Qwen4ExpTextModel
+from conversion.rwkv import Rwkv6Model
 
 
 class ForcedF16Model(Qwen2MoeModel):
@@ -126,7 +127,8 @@ class TestFP8Conversion(unittest.TestCase):
             model.prepare_metadata(vocab_only=False)
             self.assertEqual(model.ftype, expected_ftype)
         if check_lazy:
-            deferred = {name for name, tensor in tensors.items() if name in model.model_tensors and (tensor.numel() != 1 or name.endswith((".weight", ".bias")))}
+            deferred = {model._source_tensor_names[name] for name, tensor in tensors.items()
+                        if model._source_tensor_names.get(name) in model.model_tensors and (tensor.numel() != 1 or name.endswith((".weight", ".bias")))}
             self.assertFalse(deferred.intersection(reads), f"Materialized during preparation: {reads}")
             for name, info in model.gguf_writer.tensors[0].items():
                 if name.endswith((".weight", ".bias")):
@@ -1237,6 +1239,52 @@ class TestMXFP8Conversion(unittest.TestCase):
                     expected_type = gguf.GGMLQuantizationType.MXFP8_E4M3 if ref.dtype == np.uint8 else gguf.GGMLQuantizationType.F16
                     self.assertEqual(dtype, expected_type)
                     np.testing.assert_array_equal(data, ref)
+
+        # The same scaling must work when the JSON value is an integer and the result is still block-aligned
+        name = "model.value_embeds.weight"
+        weight, scale, _, values = self._make_mxfp8((4, 64))
+        hp = dict(hparams, num_key_value_heads=2, ve_dim=16, ve_gate_scale=2)
+        for eager in (False, True):
+            with self.subTest(eager=eager):
+                result = self.convert(LimiteModel, {name: weight, name + "_scale": scale}, eager=eager, check_lazy=not eager, hparams_override=hp)
+                dtype, data = result["value_embd.weight"]
+                self.assertEqual(dtype, gguf.GGMLQuantizationType.F16)
+                np.testing.assert_array_equal(data, (values[:, :32] * 2).astype(np.float16))
+
+    def test_mxfp8_qwen4_mtp(self):
+        hp = {"model_type": "qwen4exp", "architectures": ["Qwen4ExpForCausalLM"], "mtp_num_hidden_layers": 1,
+              "hidden_size": 64, "quantization_config": {"quant_method": "mxfp8"}}
+        for packed in ("embedding", "hidden", "both", "neither"):
+            tensors, parts = {}, []
+            for i, part in enumerate(("embedding", "hidden")):
+                name = f"mtp.fc_{part}.weight"
+                if packed in (part, "both"):
+                    weight, scale, raw, values = self._make_mxfp8((4, 64), offset=i + 1)
+                    tensors[name], tensors[name + "_scale"] = weight, scale
+                    parts.append(raw if packed == "both" else values)
+                else:
+                    tensors[name] = torch.full((4, 64), i + 0.5, dtype=torch.bfloat16)
+                    parts.append(tensors[name].float().numpy())
+            expected = np.concatenate(parts, axis=1)
+            if packed != "both":
+                expected = gguf.quantize(expected, gguf.GGMLQuantizationType.BF16)
+            for eager in (False, True):
+                with self.subTest(packed=packed, eager=eager):
+                    result = self.convert(Qwen4ExpTextModel, tensors, eager=eager, check_lazy=not eager, hparams_override=hp)
+                    dtype, data = result["blk.1.nextn.eh_proj.weight"]
+                    self.assertEqual(dtype, gguf.GGMLQuantizationType.MXFP8_E4M3 if packed == "both" else gguf.GGMLQuantizationType.BF16)
+                    np.testing.assert_array_equal(data, expected)
+
+    def test_mxfp8_rwkv_rescale(self):
+        name = "rwkv.blocks.1.attention.output.weight"
+        weight, scale, _, values = self._make_mxfp8((4, 32), offset=2)
+        hp = {"num_hidden_layers": 2, "rescale_every": 1, "hidden_size": 32, "quantization_config": {"quant_method": "mxfp8"}}
+        for eager in (False, True):
+            with self.subTest(eager=eager):
+                result = self.convert(Rwkv6Model, {name: weight, name + "_scale": scale}, eager=eager, check_lazy=not eager, hparams_override=hp)
+                dtype, data = result["blk.1.time_mix_output.weight"]
+                self.assertEqual(dtype, gguf.GGMLQuantizationType.F16)
+                np.testing.assert_array_equal(data, (values / 2).astype(np.float16))
 
     def test_fuse_qkv_partial_numeric_fallback(self):
         tensors, values = {}, {}

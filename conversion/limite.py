@@ -122,7 +122,7 @@ class LimiteModel(TextModel):
         if name == "model.value_embeds.weight":
             ve = data_torch.reshape(data_torch.shape[0], -1, hp["ve_dim"])[:, :self.n_head_kv]
             ve = torch.nn.functional.pad(ve, (0, self.head_dim - hp["ve_dim"]))
-            yield self.format_tensor_name(T.VALUE_EMBD), ve.reshape(ve.shape[0], -1) * hp["ve_gate_scale"]
+            yield self.format_tensor_name(T.VALUE_EMBD), ve.reshape(ve.shape[0], -1) * float(hp["ve_gate_scale"])
             return
 
         if name == "model.mudd.dense1":
