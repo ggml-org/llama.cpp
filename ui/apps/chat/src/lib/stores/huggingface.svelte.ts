@@ -6,6 +6,7 @@
  * starts in the share dialog, and Settings > General shows the account once there is one.
  */
 
+import { isHuggingFaceMcpUrl } from '@ggml-org/llama-huggingface';
 import { HfAccount } from '@ggml-org/llama-huggingface/svelte';
 import { HUGGING_FACE_ENABLED } from '#lib/constants/app.constants.ts';
 import {
@@ -13,12 +14,17 @@ import {
 	HUGGING_FACE_DEFAULT_DATASET_NAME,
 	HUGGING_FACE_LOGO_URL,
 	HUGGING_FACE_POPUP_CLOSE_GRACE_MS,
-	HUGGING_FACE_REQUIRED_SCOPE,
 	HUGGING_FACE_SCOPES,
+	HUGGING_FACE_SHARE_SCOPE,
 	HUGGING_FACE_SIGN_IN_TEXT
 } from '#lib/constants/huggingface-account.constants.ts';
+import { SETTINGS_KEYS } from '#lib/constants/index.ts';
 import { STORAGE_APP_NAME } from '#lib/constants/storage.constants.ts';
+import { ToolSource } from '#lib/enums/index.ts';
+import { settingsStore } from '#lib/stores/settings/index.svelte.ts';
+import { toolsStore } from '#lib/stores/tools.svelte.ts';
 import { withBase } from '#lib/utils/base-path.ts';
+import { parseMcpServerSettings } from '#lib/utils/index.ts';
 import { toast } from 'svelte-sonner';
 
 export const huggingFace = new HfAccount({
@@ -26,10 +32,36 @@ export const huggingFace = new HfAccount({
 	clientName: HUGGING_FACE_CLIENT_NAME,
 	defaultDatasetName: HUGGING_FACE_DEFAULT_DATASET_NAME,
 	logoUrl: HUGGING_FACE_LOGO_URL,
-	requiredScope: HUGGING_FACE_REQUIRED_SCOPE,
 	scopes: HUGGING_FACE_SCOPES,
+	shareScope: HUGGING_FACE_SHARE_SCOPE,
 	storagePrefix: STORAGE_APP_NAME
 });
+
+/**
+ * Whether Llama Chat reads from the Hugging Face Hub API: model details and avatars, and
+ * Discover. The Hub's MCP server turns it on: it is the Hugging Face MCP server, so the Hub is
+ * used while that server is added and on, and MCP is on.
+ */
+export function isHuggingFaceHubOn(): boolean {
+	return toolsStore.isSourceEnabled(ToolSource.MCP) && hasHubServerOn();
+}
+
+// asked for every model avatar: the saved servers are parsed once per change
+let hubServerSettings: unknown;
+let hubServerOn = false;
+
+function hasHubServerOn(): boolean {
+	const raw = settingsStore.config[SETTINGS_KEYS.MCP_SERVERS];
+
+	if (raw !== hubServerSettings) {
+		hubServerSettings = raw;
+		hubServerOn = parseMcpServerSettings(raw).some(
+			(server) => server.enabled && isHuggingFaceMcpUrl(server.url)
+		);
+	}
+
+	return hubServerOn;
+}
 
 const { CLOSE_WINDOW, FAILED, SIGNED_IN } = HUGGING_FACE_SIGN_IN_TEXT;
 

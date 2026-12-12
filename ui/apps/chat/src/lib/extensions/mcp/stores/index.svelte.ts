@@ -9,6 +9,7 @@
  * MCPService for the protocol layer.
  */
 
+import { isHuggingFaceMcpUrl } from '@ggml-org/llama-huggingface';
 import {
 	getMcpIconUrl,
 	type GetPromptResult,
@@ -20,11 +21,20 @@ import {
 	type MCPServerConfig,
 	type Tool
 } from '@ggml-org/llama-mcp';
-import { AGENT_ENABLED, SETTINGS_KEYS } from '#lib/constants/index.ts';
+import { SETTINGS_KEYS } from '#lib/constants/index.ts';
 import { CACHE, DEFAULT_MCP_CONFIG, MCP_SERVER_ID_PREFIX } from '#lib/constants/index.ts';
 import { ColorMode, ServerToolType } from '#lib/enums/index.ts';
+import { bearerTokenOf } from '#lib/extensions/mcp/bearer-token.ts';
 import { mcpOAuthStorage, MCPService, reconnectWithBackoff } from '#lib/extensions/mcp/client.ts';
+import { mcpConfigFile, type McpConfigFileServer } from '#lib/extensions/mcp/config-file.svelte.ts';
+import { MCP_CONFIG_NAME_FALLBACK } from '#lib/extensions/mcp/constants/index.ts';
 import { HealthCheckStatus } from '#lib/extensions/mcp/enums.ts';
+import {
+	currentHuggingFaceAccountHeaders,
+	refreshHuggingFaceAccount,
+	signInHuggingFaceAccountWithToken,
+	signOutHuggingFaceAccount
+} from '#lib/extensions/mcp/hf-account.ts';
 import { mcpOAuthFlow } from '#lib/extensions/mcp/oauth/flow.svelte.ts';
 // direct imports between stores, not via the barrel, to avoid circular deps
 import {
@@ -52,9 +62,50 @@ import type {
 	ToolExecutionResult
 } from '#lib/types/index.ts';
 import type { SettingsConfigType } from '#lib/types/settings.js';
-import { parseMcpServerSettings, uuid } from '#lib/utils/index.ts';
+import {
+	canonicalizeServerUrl,
+	parseHeadersToArray,
+	parseMcpServerSettings,
+	serializeHeaders,
+	uuid
+} from '#lib/utils/index.ts';
 import { browser } from '$app/env';
 import { mode } from 'mode-watcher';
+
+/** The server as llama-server's mcp.json keeps it, under `name`. */
+function toConfigFileServer(server: MCPServerSettingsEntry, name: string): McpConfigFileServer {
+	const headers = parseHeadersToArray(server.headers ?? '');
+
+	return {
+		headers: Object.fromEntries(headers.map(({ key, value }) => [key, value])),
+		name,
+		url: server.url
+	};
+}
+
+/** A name in mcp.json no other server there has: the server's own name, else its host. */
+function configNameFor(server: MCPServerSettingsEntry, taken: Set<string>): string {
+	let host = '';
+
+	try {
+		host = new URL(server.url).hostname;
+	} catch {
+		// an unparsable URL keeps the fallback name
+	}
+
+	const base = server.displayName?.trim() || host || MCP_CONFIG_NAME_FALLBACK;
+
+	let name = base;
+
+	for (let n = 2; taken.has(name); n++) name = `${base}-${n}`;
+
+	return name;
+}
+
+/** Write a change to mcp.json; a failure leaves the server in the browser only. */
+function saveToConfigFile(change: Promise<void>): void {
+	change.catch((error) => console.warn('[MCP] Could not save to mcp.json:', error));
+}
 
 class MCPStore implements McpHealthHost {
 	private _error = $state<string | null>(null);
@@ -150,7 +201,16 @@ class MCPStore implements McpHealthHost {
 			useProxy: serverData.useProxy
 		};
 
+		// kept in llama-server's mcp.json too, where the page may write it
+		if (mcpConfigFile.writable) {
+			const taken = new Set(mcpConfigFile.file?.servers.map((server) => server.name));
+
+			newServer.configName = configNameFor(newServer, taken);
+		}
+
 		settingsStore.updateConfig(SETTINGS_KEYS.MCP_SERVERS, JSON.stringify([...servers, newServer]));
+		this.addToConfigFile(newServer);
+		signInHuggingFaceAccountWithToken(newServer);
 
 		return newServer;
 	}
@@ -310,6 +370,14 @@ class MCPStore implements McpHealthHost {
 			}
 		}
 
+		// a server set to use the Hugging Face account is signed in with its token, unless it was
+		// given a token of its own, which wins
+		const accountHeaders = bearerTokenOf(entry.headers)
+			? null
+			: currentHuggingFaceAccountHeaders(entry);
+
+		if (accountHeaders) headers = { ...headers, ...accountHeaders };
+
 		return {
 			handshakeTimeoutMs: connectionTimeoutMs,
 			headers,
@@ -378,6 +446,13 @@ class MCPStore implements McpHealthHost {
 		if (!browser) {
 			return false;
 		}
+
+		// the Hugging Face account's token is renewed when due, before a config carries it
+		const hubServer = this.getServers().find(
+			(server) => server.enabled && isHuggingFaceMcpUrl(server.url)
+		);
+
+		if (hubServer) await refreshHuggingFaceAccount(hubServer);
 
 		const mcpConfig = this.buildMcpClientConfig(settingsStore.config);
 		const signature = mcpConfig ? JSON.stringify(mcpConfig) : null;
@@ -798,10 +873,28 @@ class MCPStore implements McpHealthHost {
 		return getMcpServerLabel(server, this.getServers(), this.health.checks);
 	}
 
-	getServers(): MCPServerSettingsEntry[] {
-		// a chat-only build keeps the saved servers and connects to none
-		if (!AGENT_ENABLED) return [];
+	/** The prompts one connected server offers; empty when it offers none or is not connected. */
+	async getServerPrompts(serverId: string): Promise<MCPPromptInfo[]> {
+		const connection = this.connections.get(serverId);
 
+		if (!connection?.serverCapabilities?.prompts) return [];
+
+		const prompts = await MCPService.listPrompts(connection);
+
+		return prompts.map((prompt) => ({
+			arguments: prompt.arguments?.map((arg) => ({
+				description: arg.description,
+				name: arg.name,
+				required: arg.required
+			})),
+			description: prompt.description,
+			name: prompt.name,
+			serverName: serverId,
+			title: prompt.title
+		}));
+	}
+
+	getServers(): MCPServerSettingsEntry[] {
 		const raw = settingsStore.config.mcpServers;
 
 		// cache the parse: the config string rarely changes and getServers is
@@ -1017,6 +1110,17 @@ class MCPStore implements McpHealthHost {
 				.signOut({ id, url: removed.url, useProxy: removed.useProxy })
 				.catch((error) => console.warn(`[MCPStore] Could not sign out of ${id}:`, error))
 				.finally(() => mcpOAuthStorage.remove(id));
+
+			// the last Hub MCP server takes the Hugging Face sign-in with it
+			const isLastHubServer =
+				isHuggingFaceMcpUrl(removed.url) &&
+				!servers.some((s) => s.id !== id && isHuggingFaceMcpUrl(s.url));
+
+			if (isLastHubServer) signOutHuggingFaceAccount();
+
+			if (removed.configName && mcpConfigFile.writable) {
+				saveToConfigFile(mcpConfigFile.remove(removed.configName));
+			}
 		}
 
 		settingsStore.updateConfig(
@@ -1026,6 +1130,7 @@ class MCPStore implements McpHealthHost {
 		this.clearHealthCheck(id);
 		// a reconnect loop waiting on the server ends
 		this.serverConfigs.delete(id);
+		void this.disconnectServer(id);
 	}
 
 	async runHealthCheck(server: HealthCheckParams, promoteToActive = false): Promise<void> {
@@ -1116,6 +1221,99 @@ class MCPStore implements McpHealthHost {
 	}
 
 	/**
+	 * Mirror the URL servers of llama-server's mcp.json into the list: those new here are
+	 * added switched on (or a server with the same URL takes their name), changed URLs and
+	 * headers follow the file, and servers gone from it go. Servers kept only in the browser
+	 * move into the file, where the page may write it. Returns the servers added.
+	 */
+	syncConfigFile(): MCPServerSettingsEntry[] {
+		const file = mcpConfigFile.file;
+
+		if (!file) return [];
+
+		const servers = this.getServers();
+		// eslint-disable-next-line svelte/prefer-svelte-reactivity -- a local, read once here
+		const pending = new Map(file.servers.map((server) => [server.name, server]));
+		const headersOf = (server: McpConfigFileServer, fallback?: string) =>
+			server.headers
+				? serializeHeaders(Object.entries(server.headers).map(([key, value]) => ({ key, value })))
+				: fallback;
+		const gone: string[] = [];
+		const synced = servers.flatMap((server) => {
+			// copies, so the cached list still tells what changed
+			if (!server.configName) return [{ ...server }];
+
+			const entry = pending.get(server.configName);
+
+			if (!entry) {
+				// no file is listed (servers given as JSON, say): nothing says this one left it
+				if (!file.writable && file.servers.length === 0) return [{ ...server }];
+
+				gone.push(server.id);
+
+				return [];
+			}
+
+			pending.delete(server.configName);
+
+			return [{ ...server, headers: headersOf(entry, server.headers), url: entry.url }];
+		});
+		const added: MCPServerSettingsEntry[] = [];
+
+		for (const entry of pending.values()) {
+			const sameUrl = synced.find(
+				(server) =>
+					!server.configName &&
+					canonicalizeServerUrl(server.url) === canonicalizeServerUrl(entry.url)
+			);
+
+			if (sameUrl) {
+				sameUrl.configName = entry.name;
+
+				continue;
+			}
+
+			const server: MCPServerSettingsEntry = {
+				configName: entry.name,
+				displayName: entry.name,
+				enabled: true,
+				headers: headersOf(entry),
+				id: uuid() ?? `${MCP_SERVER_ID_PREFIX}-${entry.name}`,
+				url: entry.url
+			};
+
+			synced.push(server);
+			added.push(server);
+		}
+
+		// servers kept only in the browser so far move into the file
+		const moved = file.writable
+			? synced.filter((server) => !server.configName && server.url.trim())
+			: [];
+		// eslint-disable-next-line svelte/prefer-svelte-reactivity -- a local, read once here
+		const taken = new Set(file.servers.map((server) => server.name));
+
+		for (const server of moved) {
+			server.configName = configNameFor(server, taken);
+			taken.add(server.configName);
+		}
+
+		const raw = JSON.stringify(synced);
+
+		if (raw !== JSON.stringify(servers)) settingsStore.updateConfig(SETTINGS_KEYS.MCP_SERVERS, raw);
+
+		for (const server of moved) this.addToConfigFile(server);
+
+		for (const id of gone) {
+			this.clearHealthCheck(id);
+			void this.disconnectServer(id);
+			mcpOAuthStorage.remove(id);
+		}
+
+		return added;
+	}
+
+	/**
 	 * Unsubscribe from resource updates.
 	 */
 	async unsubscribeFromResource(uri: string): Promise<boolean> {
@@ -1156,6 +1354,29 @@ class MCPStore implements McpHealthHost {
 				servers.map((server) => (server.id === id ? { ...server, ...updates } : server))
 			)
 		);
+
+		const updated = this.getServers().find((server) => server.id === id);
+		const changesFile = updates.url !== undefined || updates.headers !== undefined;
+
+		if (updated?.configName && changesFile && mcpConfigFile.writable) {
+			saveToConfigFile(mcpConfigFile.save(toConfigFileServer(updated, updated.configName)));
+		}
+
+		// a token put on the Hub's MCP server is the Hugging Face account's too
+		if (updated && updates.headers !== undefined) signInHuggingFaceAccountWithToken(updated);
+	}
+
+	/**
+	 * Write a server new to mcp.json there. If that fails, it loses its name there and stays
+	 * in the browser only: else the next load, not finding it in the file, would drop it.
+	 */
+	private addToConfigFile(server: MCPServerSettingsEntry): void {
+		if (!server.configName) return;
+
+		mcpConfigFile.save(toConfigFileServer(server, server.configName)).catch((error) => {
+			console.warn('[MCP] Could not save to mcp.json:', error);
+			this.updateServer(server.id, { configName: undefined });
+		});
 	}
 
 	/**

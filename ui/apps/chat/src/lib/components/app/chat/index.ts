@@ -205,9 +205,6 @@ export { default as ChatFormActionReasoning } from './ChatForm/ChatFormActions/C
 /** The tool permission mode under the composer: its name, opening a menu of the modes. */
 export { default as ChatFormPermissionMode } from './ChatForm/ChatFormPermissionMode/ChatFormPermissionMode.svelte';
 
-/** The + menu's MCP servers submenu: each MCP server with its switch, and Manage MCP servers. */
-export { default as ChatFormActionAddMcpServersSubmenu } from './ChatForm/ChatFormActions/ChatFormActionAdd/ChatFormActionAddMcpServersSubmenu.svelte';
-
 /** The + menu's Tools row: every tool counted, opening the tools panel under the chat form. */
 export { default as ChatFormActionAddToolsRow } from './ChatForm/ChatFormActions/ChatFormActionAdd/ChatFormActionAddToolsRow.svelte';
 

@@ -3,28 +3,19 @@
  * MCP prompts, and the resources attached to the next message.
  */
 
-import { ToolSource } from '#lib/enums/index.ts';
 import ComposerMcpPrompts from '#lib/extensions/mcp/components/contributions/ComposerMcpPrompts.svelte';
 import ComposerMcpResources from '#lib/extensions/mcp/components/contributions/ComposerMcpResources.svelte';
 import { mcpStore } from '#lib/extensions/mcp/stores/index.svelte.ts';
 import type { ExtensionContext } from '#lib/extensions/types.ts';
-import { conversationsStore } from '#lib/stores/index.ts';
 
 export const MCP_PROMPTS_PICKER_ID = 'mcp-prompts';
 
 /**
- * Whether a server could offer prompts. Policy-aware, same rule as the agentic
- * flow: MCP category on and at least one globally-enabled server whose group
- * key is not disabled.
+ * Whether a server could offer prompts: any saved server, whether or not its tools are on.
+ * Prompts are picked by hand, so the tools policy does not apply to them.
  */
 export function hasPromptServers(): boolean {
-	const prefs = conversationsStore.preferences;
-
-	if (!mcpStore.isFeatureEnabled || !prefs.isCategoryEnabled(ToolSource.MCP)) return false;
-
-	return mcpStore
-		.getServers()
-		.some((s) => s.enabled && prefs.isServerToolsEnabled(s.id) && s.url.trim());
+	return mcpStore.isFeatureEnabled && mcpStore.getServers().some((s) => s.url.trim());
 }
 
 export function contributeComposer(ctx: ExtensionContext): void {

@@ -18,6 +18,7 @@ import {
 } from '@ggml-org/llama-mcp';
 import { MCPService } from '#lib/extensions/mcp/client.ts';
 import { HealthCheckStatus } from '#lib/extensions/mcp/enums.ts';
+import { refreshHuggingFaceAccount } from '#lib/extensions/mcp/hf-account.ts';
 import type {
 	HealthCheckParams,
 	HealthCheckState,
@@ -93,6 +94,7 @@ export class MCPHealthCheckManager {
 				);
 
 				this.setState(server.id, {
+					...(await this.countOffers(existingConnection)),
 					capabilities,
 					connectionTimeMs: existingConnection.connectionTimeMs,
 					instructions: existingConnection.instructions,
@@ -140,6 +142,9 @@ export class MCPHealthCheckManager {
 			status: HealthCheckStatus.CONNECTING
 		});
 
+		// a server set to use the Hugging Face account is signed in with its token, renewed when due
+		await refreshHuggingFaceAccount(server);
+
 		// a config for every entry with a URL
 		const serverConfig = this.host.buildServerConfig({ ...server, url: trimmedUrl })!;
 
@@ -175,6 +180,7 @@ export class MCPHealthCheckManager {
 			);
 
 			this.setState(server.id, {
+				...(await this.countOffers(connection)),
 				capabilities,
 				connectionTimeMs: connection.connectionTimeMs,
 				instructions: connection.instructions,
@@ -234,9 +240,6 @@ export class MCPHealthCheckManager {
 		}
 	}
 
-	/**
-	 * Builds capabilities info from server and client capabilities.
-	 */
 	private buildCapabilitiesInfo(
 		serverCaps?: ServerCapabilities,
 		clientCaps?: ClientCapabilities
@@ -263,6 +266,31 @@ export class MCPHealthCheckManager {
 				tasks: !!serverCaps?.tasks,
 				tools: serverCaps?.tools ? { listChanged: serverCaps.tools.listChanged } : undefined
 			}
+		};
+	}
+
+	/**
+	 * How many prompts and resources a server offers, for its card. A list that fails leaves its
+	 * count out rather than failing the connection: the tools still work without it.
+	 */
+	private async countOffers(
+		connection: MCPConnection
+	): Promise<{ promptCount?: number; resourceCount?: number }> {
+		const [prompts, resources, templates] = await Promise.all([
+			connection.serverCapabilities?.prompts
+				? MCPService.listPrompts(connection).catch(() => undefined)
+				: undefined,
+			MCPService.supportsResources(connection)
+				? MCPService.listAllResources(connection).catch(() => undefined)
+				: undefined,
+			MCPService.supportsResources(connection)
+				? MCPService.listAllResourceTemplates(connection).catch(() => [])
+				: []
+		]);
+
+		return {
+			promptCount: prompts?.length,
+			resourceCount: resources && resources.length + templates.length
 		};
 	}
 

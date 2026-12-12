@@ -92,8 +92,9 @@ async function ensureOk(response: Response, action: HfAction): Promise<void> {
 }
 
 /**
- * A sign-in with Hugging Face reaches only the datasets the app created, so the Hub turns down
- * a share to any other dataset: a 403, or a 409 for creating one the sign-in cannot see.
+ * The Hub turns down a share to a dataset the token cannot write to (one of another account, or
+ * any not created by the app for a sign-in without `write-repos`): a 403, or a 409 for creating
+ * one the sign-in cannot see.
  */
 function ensureWritable(response: Response, repoId: string): void {
 	if (response.status !== HF_HTTP_FORBIDDEN && response.status !== HF_HTTP_CONFLICT) return;

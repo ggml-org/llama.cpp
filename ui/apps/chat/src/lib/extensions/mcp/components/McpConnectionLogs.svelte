@@ -51,7 +51,7 @@
 
 		<Collapsible.Content>
 			<div
-				class="mt-2 max-h-64 space-y-0.5 overflow-y-auto rounded bg-muted/50 p-2 font-mono text-caption-sm"
+				class="mt-2 max-h-64 space-y-1 overflow-y-auto rounded-2xl bg-muted/50 px-4 py-3 font-mono text-caption-sm"
 			>
 				{#each logs as log (log.timestamp.getTime() + log.message)}
 					{@const IconComponent = getMcpLogLevelIcon(log.level)}
@@ -73,7 +73,7 @@
 							</summary>
 
 							<pre
-								class="mt-1 overflow-x-auto rounded bg-background/70 p-2 text-caption-sm break-all whitespace-pre-wrap text-foreground/80">
+								class="mt-1 overflow-x-auto rounded-lg bg-background/70 px-3 py-2 text-caption-sm break-all whitespace-pre-wrap text-foreground/80">
 {formatLogDetails(log.details)}</pre>
 						</details>
 					{/if}

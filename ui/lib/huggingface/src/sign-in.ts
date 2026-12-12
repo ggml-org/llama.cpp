@@ -26,7 +26,7 @@ import {
 } from './constants.js';
 import { HfOAuthErrorCode, HfOAuthFlowMode, HfOAuthParam } from './enums.js';
 import { HfTokenRejectedError } from './errors.js';
-import { HF_MESSAGE } from './messages.js';
+import { HF_MESSAGE, scopesGrantedMessage } from './messages.js';
 import { readJsonStorage, writeJsonStorage } from './storage.js';
 import type {
 	HfOAuthCallbackOutcome,
@@ -62,6 +62,13 @@ export class HfOAuthSignIn {
 	/** The stored access token, which may have expired: freshToken() renews it. */
 	get accessToken(): string | null {
 		return this.#read()?.tokens?.accessToken ?? null;
+	}
+
+	/** Whether the stored tokens carry a scope; a sign-in without tokens grants none. */
+	grants(scope: string): boolean {
+		const tokens = this.#read()?.tokens;
+
+		return tokens ? hasScope(tokens, scope) : false;
 	}
 
 	/** The page Hugging Face sends the browser back to: the app's callback page, with a marker. */
@@ -252,7 +259,10 @@ export class HfOAuthSignIn {
 			});
 
 			if (requiredScope && !hasScope(tokens, requiredScope)) {
-				return { error: HF_MESSAGE.SCOPE_NOT_GRANTED, ok: false };
+				return {
+					error: `${HF_MESSAGE.SCOPE_NOT_GRANTED} ${scopesGrantedMessage(tokens.scope)}`,
+					ok: false
+				};
 			}
 
 			this.#write({ ...record, pending: undefined, tokens });

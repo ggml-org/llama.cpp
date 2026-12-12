@@ -1,6 +1,8 @@
 <script lang="ts">
 	import { Button } from '@ggml-org/llama-ui/ui/button';
-	import { Pencil, RefreshCw, Trash2 } from '@lucide/svelte';
+	import * as DropdownMenu from '@ggml-org/llama-ui/ui/dropdown-menu';
+	import { Ellipsis, Pencil, RefreshCw, Trash2 } from '@lucide/svelte';
+	import { MCP_SERVER_CARD_TEXT as TEXT } from '#lib/extensions/mcp/constants/index.ts';
 
 	interface Props {
 		isHealthChecking: boolean;
@@ -12,29 +14,41 @@
 	let { isHealthChecking, onDelete, onEdit, onRefresh }: Props = $props();
 </script>
 
-<div class="flex shrink-0 items-center gap-1">
-	<Button aria-label="Edit" class="size-7" onclick={onEdit} size="icon" variant="ghost">
-		<Pencil class="size-icon-md" />
-	</Button>
+<!-- the everyday changes, one click away; the details carry everything else -->
+<DropdownMenu.Root>
+	<DropdownMenu.Trigger>
+		{#snippet child({ props })}
+			<Button
+				{...props}
+				aria-label={TEXT.MORE}
+				class="size-7 text-muted-foreground"
+				size="icon"
+				variant="ghost"
+			>
+				<Ellipsis class="size-icon-md" />
+			</Button>
+		{/snippet}
+	</DropdownMenu.Trigger>
 
-	<Button
-		aria-label="Refresh"
-		class="size-7"
-		disabled={isHealthChecking}
-		onclick={onRefresh}
-		size="icon"
-		variant="ghost"
-	>
-		<RefreshCw class="size-icon-md" />
-	</Button>
+	<DropdownMenu.Content align="end">
+		<DropdownMenu.Item onclick={onEdit}>
+			<Pencil />
 
-	<Button
-		aria-label="Delete"
-		class="hover:text-destructive-foreground size-7 text-destructive hover:bg-destructive/10"
-		onclick={onDelete}
-		size="icon"
-		variant="ghost"
-	>
-		<Trash2 class="size-icon-md" />
-	</Button>
-</div>
+			{TEXT.EDIT}
+		</DropdownMenu.Item>
+
+		<DropdownMenu.Item disabled={isHealthChecking} onclick={onRefresh}>
+			<RefreshCw />
+
+			{TEXT.RECONNECT}
+		</DropdownMenu.Item>
+
+		<DropdownMenu.Separator />
+
+		<DropdownMenu.Item onclick={onDelete} variant="destructive">
+			<Trash2 />
+
+			{TEXT.REMOVE}
+		</DropdownMenu.Item>
+	</DropdownMenu.Content>
+</DropdownMenu.Root>

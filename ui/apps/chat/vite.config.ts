@@ -170,6 +170,7 @@ export default defineConfig(({ mode }) => {
 			},
 			proxy: {
 				'/cors-proxy': toServer(),
+				'/mcp': toServer(),
 				'/models': toServer(),
 				'/props': toServer(),
 				'/slots': toServer(),

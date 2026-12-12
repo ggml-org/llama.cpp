@@ -1,8 +1,7 @@
 import {
 	GGUF_KEY_HAS_AUDIO_ENCODER,
 	GGUF_KEY_HAS_VISION_ENCODER,
-	PATH_SEPARATOR,
-	SETTINGS_KEYS
+	PATH_SEPARATOR
 } from '#lib/constants/index.ts';
 import {
 	BYTE,
@@ -76,7 +75,7 @@ import {
 } from '#lib/constants/index.ts';
 import { MODEL_ID, type ModelSidecar } from '#lib/constants/index.ts';
 import { FileMentionEntryType, HfModelSort, SidecarForm } from '#lib/enums/index.ts';
-import { settingsStore } from '#lib/stores/settings/index.svelte.ts';
+import { isHuggingFaceHubOn } from '#lib/stores/huggingface.svelte.ts';
 import type {
 	HfCatalogEntry,
 	HfMmprojEncoders,
@@ -762,12 +761,12 @@ export class HuggingFaceService {
 
 	/**
 	 * True when the UI may read from the Hugging Face Hub API: model display data
-	 * (avatars, context length, chat template) and the Discover Models view. With
-	 * it off, callers only see what the server's /v1/models reports and the org
-	 * avatars stay hidden.
+	 * (avatars, context length, chat template) and the Discover Models view, while
+	 * the Hub's MCP server is added and on. Without it, callers only see what the
+	 * server's /v1/models reports and the org avatars stay hidden.
 	 */
 	static isEnabled(): boolean {
-		return settingsStore.config[SETTINGS_KEYS.USE_HUGGING_FACE_HUB] ?? false;
+		return isHuggingFaceHubOn();
 	}
 
 	/**

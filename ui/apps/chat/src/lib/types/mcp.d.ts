@@ -10,6 +10,8 @@ export interface MCPServerDisplayInfo {
 }
 
 export type MCPServerSettingsEntry = MCPServerDisplayInfo & {
+	/** The server's name in llama-server's mcp.json, when it is kept there. */
+	configName?: string;
 	enabled: boolean;
 	headers?: string;
 	iconUrl?: string;

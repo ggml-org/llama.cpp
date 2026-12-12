@@ -10,6 +10,8 @@
 
 	let { onOpenChange, open = $bindable(false) }: Props = $props();
 
+	const TITLE = 'MCP Servers';
+
 	function handleOpenChange(value: boolean) {
 		open = value;
 		onOpenChange?.(value);
@@ -17,14 +19,22 @@
 </script>
 
 <Dialog.Root onOpenChange={handleOpenChange} {open}>
-	<!-- as wide as the settings with their menu, two server cards to a row -->
+	<!-- one column of server cards, at the measure of the settings dialog without its menu -->
 	<Dialog.Content
-		class="md:h-[calc(100vh-4rem)]! md:max-h-240! md:w-[calc(100vw-4rem)]! md:max-w-236!"
+		class="md:h-[calc(100vh-4rem)]! md:max-h-240! md:w-[calc(100vw-4rem)]! md:max-w-176! backdrop-filter-none!"
 		onOpenAutoFocus={(event) => deviceStore.isMobile && event.preventDefault()}
 		variant="panel"
 	>
+		<!-- the dialog's own frosting, on a layer beside the content and not on the dialog: WebKit
+		     draws no backdrop blur inside an element that has one, and the back button of a
+		     server's details needs its own over what scrolls under it -->
+		<div
+			aria-hidden="true"
+			class="pointer-events-none absolute inset-0 -z-10 rounded-[inherit] backdrop-blur-(--blur-surface) backdrop-saturate-150"
+		></div>
+
 		<Dialog.Header variant="bar">
-			<Dialog.Title>MCP Servers</Dialog.Title>
+			<Dialog.Title>{TITLE}</Dialog.Title>
 		</Dialog.Header>
 
 		<!-- the pages extensions contribute, the MCP servers among them -->

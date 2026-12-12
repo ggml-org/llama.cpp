@@ -272,7 +272,7 @@
 			</Dialog.Title>
 
 			<Dialog.Description>
-				Browse and attach resources from connected MCP servers to your chat context.
+				Browse and attach resources from your MCP servers to your chat context.
 			</Dialog.Description>
 
 			<!-- the body is flush with the dialog, so the corner close needs its own inset -->

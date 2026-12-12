@@ -18,7 +18,9 @@
 	args={{ account: fakeAccountWith('alpha') }}
 	name="DialogIsNamedAndTakesFocus"
 	play={async () => {
-		const dialog = await screen.findByRole('alertdialog', { name: /Share to Hugging Face/ });
+		const dialog = await screen.findByRole('alertdialog', {
+			name: /Share Llama Traces on Hugging Face/
+		});
 
 		await waitFor(() => expect(dialog).toContainElement(document.activeElement as HTMLElement));
 	}}

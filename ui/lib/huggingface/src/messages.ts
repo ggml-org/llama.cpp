@@ -37,7 +37,7 @@ export const HF_MESSAGE = {
 	lfsNotSupported: (repoId: string) =>
 		`${repoId} stores .jsonl files with LFS, which sharing does not support yet.`,
 	notWritable: (repoId: string) =>
-		`You cannot add traces to ${repoId}. Signing in with Hugging Face lets the app write only to datasets it created: pick a new dataset name, or sign in with an access token that has write access.`,
+		`This sign-in cannot add traces to ${repoId}: it reaches only the datasets this app created. Pick another dataset or a new name, or use an access token with write access to reach all of them.`,
 	registrationRefused: (origin: string, detail: string) =>
 		`Hugging Face does not allow signing in from ${origin} (${detail}).`,
 	requestFailed: (action: HfAction, status: number, detail: string) =>
@@ -46,3 +46,7 @@ export const HF_MESSAGE = {
 	tokenRequestFailed: (action: HfAction, detail: string) => `${action} failed: ${detail}.`,
 	tokenRequestUnreachable: (action: HfAction) => `${action} could not reach Hugging Face.`
 } as const;
+
+/** What a sign-in was granted instead of what it asked for, so the missing scope can be told. */
+export const scopesGrantedMessage = (granted: string | undefined): string =>
+	`It granted: ${granted || 'nothing'}.`;

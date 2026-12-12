@@ -1,6 +1,6 @@
 // What the MCP extension gives Settings and startup: the MCP servers page in
-// the MCP section, and the background health checks, which stop while Enable
-// MCP is off.
+// MCP servers, and the background health checks, which stop while Enable MCP
+// is off.
 
 import { SETTINGS_KEYS } from '#lib/constants/index.ts';
 import type { ExtensionContext, SettingsAction } from '#lib/extensions/index.ts';

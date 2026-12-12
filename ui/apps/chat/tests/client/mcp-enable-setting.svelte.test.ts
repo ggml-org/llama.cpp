@@ -28,6 +28,11 @@ describe('Enable MCP setting', () => {
 		await extensions.activate(MCP_EXTENSION_ID);
 	});
 
+	afterEach(() => {
+		settingsStore.updateConfig(SETTINGS_KEYS.ENABLE_MCP, false);
+		settingsStore.updateConfig(SETTINGS_KEYS.MCP_SERVERS, '[]');
+	});
+
 	beforeEach(() => {
 		settingsStore.updateConfig(SETTINGS_KEYS.MCP_SERVERS, '[]');
 		settingsStore.updateConfig(SETTINGS_KEYS.ENABLE_MCP, false);

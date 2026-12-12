@@ -305,6 +305,12 @@ size_t validate_utf8(const std::string& text);
 // true if the address is publicly routable
 bool server_addr_is_public(const std::string & addr);
 
+// true if the address is loopback: 127.0.0.0/8, ::1 or an IPv4 mapped 127.0.0.0/8
+bool server_addr_is_loopback(const std::string & addr);
+
+// true if every listen address is a UNIX socket or resolves to loopback addresses only
+bool server_listens_on_loopback_only(const std::vector<std::string> & hostnames);
+
 // resolve host to an address to connect to; throws if not resolvable or not public (unless allow_private)
 std::string server_resolve_public_addr(const std::string & host, bool allow_private);
 

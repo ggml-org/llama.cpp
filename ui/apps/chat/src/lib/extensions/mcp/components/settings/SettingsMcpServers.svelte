@@ -4,25 +4,33 @@
 	import { Plus } from '@lucide/svelte';
 	import {
 		DialogMcpResourcesBrowser,
-		DialogMcpServerAddNew,
+		McpServerAdd,
 		McpServerCard,
 		McpServerCardSkeleton
 	} from '#lib/extensions/mcp/components/index.ts';
 	import McpLlamaServerCard from '#lib/extensions/mcp/components/McpLlamaServerCard.svelte';
+	import McpLlamaServerDetails from '#lib/extensions/mcp/components/McpLlamaServerDetails.svelte';
+	import McpServerDetails from '#lib/extensions/mcp/components/McpServerCard/McpServerDetails.svelte';
+	import { mcpConfigFile } from '#lib/extensions/mcp/config-file.svelte.ts';
+	import { MCP_CONFIG_FILE_TEXT } from '#lib/extensions/mcp/constants/index.ts';
 	import { HealthCheckStatus } from '#lib/extensions/mcp/enums.ts';
 	import { llamaServerMcpServers } from '#lib/extensions/mcp/llama-server.ts';
 	import { mcpStore } from '#lib/extensions/mcp/stores/index.svelte.ts';
-	import { enableAllToolsForServer } from '#lib/extensions/mcp/tools.ts';
 	import { goto } from '#lib/utils/navigation.ts';
 	import { page } from '$app/state';
-	import { onMount } from 'svelte';
+	import { onMount, type Snippet } from 'svelte';
 	import { fade } from 'svelte/transition';
+
+	/** How long the list, a server's details or the add form takes to fade, one after the other. */
+	const VIEW_FADE_MS = 150;
 
 	interface Props {
 		class?: string;
+		/** The host's heading: above the list, and gone while a server's details or the add form are open. */
+		title?: Snippet;
 	}
 
-	let { class: className }: Props = $props();
+	let { class: className, title }: Props = $props();
 
 	let servers = $derived(mcpStore.getServers());
 	// the servers llama-server runs from its config file, read-only here
@@ -30,6 +38,22 @@
 
 	let isAddingServer = $state(false);
 	let isResourcesDialogOpen = $state(false);
+
+	// the server whose details are open, a level below the list; gone with the server
+	let detailsServerId = $state<string | null>(null);
+	let detailsServer = $derived(servers.find((server) => server.id === detailsServerId));
+	// or the details of a server llama-server runs, found by its tool group
+	let detailsLlamaGroupId = $state<string | null>(null);
+	let detailsLlamaServer = $derived(
+		llamaServers.find((server) => server.groupId === detailsLlamaGroupId)
+	);
+	/** The details open on the server's form, when the card's Edit or token button asked. */
+	let isEditingDetails = $state(false);
+
+	function openDetails(id: string, editing = false) {
+		isEditingDetails = editing;
+		detailsServerId = id;
+	}
 
 	onMount(() => {
 		if (page.url.searchParams.has('add')) {
@@ -46,22 +70,69 @@
 	// Each card decides for itself whether to render based on its own
 	// health-check state, so adding a server only flashes the new card
 	// (not every other already-loaded card) until its health check resolves.
-	// Disabled servers never receive a startup health check, so IDLE only
-	// counts as pending when the server is enabled; otherwise the real card
-	// renders and keeps the enable toggle reachable.
-	function isServerPending(serverId: string, enabled: boolean): boolean {
+	function isServerPending(serverId: string): boolean {
 		const status = mcpStore.getHealthCheckState(serverId).status;
 
-		return (
-			status === HealthCheckStatus.CONNECTING || (status === HealthCheckStatus.IDLE && enabled)
-		);
+		return status === HealthCheckStatus.CONNECTING || status === HealthCheckStatus.IDLE;
 	}
 </script>
 
-<div in:fade={{ duration: 150 }} class="flex flex-col h-full">
-	<DialogMcpServerAddNew bind:open={isAddingServer} />
-
+<!-- the list, a server's details and the add form share one cell, so one fades out where the other fades in -->
+<div in:fade={{ duration: VIEW_FADE_MS }} class="grid h-full">
 	<DialogMcpResourcesBrowser bind:open={isResourcesDialogOpen} />
+
+	{#if detailsServer}
+		{@const shown = detailsServer}
+
+		<div
+			in:fade={{ delay: VIEW_FADE_MS, duration: VIEW_FADE_MS }}
+			out:fade={{ duration: VIEW_FADE_MS }}
+			class="col-start-1 row-start-1 min-w-0"
+		>
+			<McpServerDetails
+				editing={isEditingDetails}
+				onBack={() => (detailsServerId = null)}
+				onBrowseResources={() => (isResourcesDialogOpen = true)}
+				onDelete={() => mcpStore.removeServer(shown.id)}
+				onUpdate={(updates) => mcpStore.updateServer(shown.id, updates)}
+				server={shown}
+			/>
+		</div>
+	{:else if detailsLlamaServer}
+		{@const shown = detailsLlamaServer}
+
+		<div
+			in:fade={{ delay: VIEW_FADE_MS, duration: VIEW_FADE_MS }}
+			out:fade={{ duration: VIEW_FADE_MS }}
+			class="col-start-1 row-start-1 min-w-0"
+		>
+			<McpLlamaServerDetails onBack={() => (detailsLlamaGroupId = null)} server={shown} />
+		</div>
+	{:else if isAddingServer}
+		<div
+			in:fade={{ delay: VIEW_FADE_MS, duration: VIEW_FADE_MS }}
+			out:fade={{ duration: VIEW_FADE_MS }}
+			class="col-start-1 row-start-1 min-w-0"
+		>
+			<McpServerAdd onBack={() => (isAddingServer = false)} />
+		</div>
+	{:else}
+		<div
+			in:fade={{ delay: VIEW_FADE_MS, duration: VIEW_FADE_MS }}
+			out:fade={{ duration: VIEW_FADE_MS }}
+			class="col-start-1 row-start-1 flex min-w-0 flex-col"
+		>
+			{@render serverList()}
+		</div>
+	{/if}
+</div>
+
+{#snippet serverList()}
+	{#if title}
+		<div class="mb-6 md:mb-8">
+			{@render title()}
+		</div>
+	{/if}
 
 	{#if servers.length === 0 && llamaServers.length === 0}
 		<div class="flex flex-1 items-center justify-center pb-20 pt-10 my-auto">
@@ -73,74 +144,63 @@
 
 					<Empty.Title>Add your first MCP server</Empty.Title>
 
-					<Empty.Description>Connect a remote MCP server by URL.</Empty.Description>
+					<Empty.Description>Connect one by its URL.</Empty.Description>
 				</Empty.Header>
 
 				<Empty.Content>
 					<Button onclick={() => (isAddingServer = true)} size="sm">
 						<Plus />
 
-						Add New Server
+						Add MCP server
 					</Button>
 				</Empty.Content>
 			</Empty.Root>
 		</div>
 	{:else}
-		<div
-			class="grid gap-4 {className}"
-			style="grid-template-columns: repeat(auto-fill, minmax(min(25rem, calc(100dvw - 4rem)), 1fr));"
-		>
+		<!-- one column: a card reads as a row of the list, and its details open in the same width -->
+		<div class="grid gap-4 {className}">
 			{#each servers as server (server.id)}
-				{#if isServerPending(server.id, server.enabled)}
+				{#if isServerPending(server.id)}
 					<McpServerCardSkeleton />
 				{:else}
 					<McpServerCard
-						enabled={server.enabled}
-						onBrowseResources={() => (isResourcesDialogOpen = true)}
 						onDelete={() => mcpStore.removeServer(server.id)}
-						onToggle={async () => {
-							const wasEnabled = server.enabled;
-
-							mcpStore.updateServer(server.id, { enabled: !wasEnabled });
-
-							if (!wasEnabled) {
-								// Promote the connection so tools/prompts/resources become
-								// available right away instead of waiting for the next chat-init.
-								await mcpStore.runHealthCheck(server, true);
-								enableAllToolsForServer(server.id);
-							}
-						}}
-						onUpdate={(updates) => mcpStore.updateServer(server.id, updates)}
+						onDetails={() => openDetails(server.id)}
+						onEdit={() => openDetails(server.id, true)}
 						{server}
 					/>
 				{/if}
 			{/each}
 
 			{#each llamaServers as server (server.groupId)}
-				<McpLlamaServerCard {server} />
+				<McpLlamaServerCard onDetails={() => (detailsLlamaGroupId = server.groupId)} {server} />
 			{/each}
 
-			{#if !isAddingServer}
-				<Empty.Root class="border">
-					<Empty.Header>
-						<Empty.Media variant="icon">
-							<Plus />
-						</Empty.Media>
+			<Empty.Root class="border">
+				<Empty.Header>
+					<Empty.Media variant="icon">
+						<Plus />
+					</Empty.Media>
 
-						<Empty.Title>Add another MCP server</Empty.Title>
+					<Empty.Title>Add another MCP server</Empty.Title>
 
-						<Empty.Description>Connect a remote MCP server by URL.</Empty.Description>
-					</Empty.Header>
+					<Empty.Description>Connect one by its URL.</Empty.Description>
+				</Empty.Header>
 
-					<Empty.Content>
-						<Button onclick={() => (isAddingServer = true)} size="sm">
-							<Plus />
+				<Empty.Content>
+					<Button onclick={() => (isAddingServer = true)} size="sm">
+						<Plus />
 
-							Add New Server
-						</Button>
-					</Empty.Content>
-				</Empty.Root>
-			{/if}
+						Add MCP server
+					</Button>
+				</Empty.Content>
+			</Empty.Root>
 		</div>
 	{/if}
-</div>
+
+	{#if mcpConfigFile.file?.path}
+		<p class="mt-3 text-caption text-muted-foreground">
+			{MCP_CONFIG_FILE_TEXT.savedIn(mcpConfigFile.file.path)}
+		</p>
+	{/if}
+{/snippet}

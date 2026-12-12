@@ -42,3 +42,33 @@ describe('real-world Exa fixture', () => {
 		expect(extractSearchQuery(QUERY_ARGS)).toBe('FIFA World Cup 2026 schedule');
 	});
 });
+
+// the DuckDuckGo MCP server's numbered list; a long URL comes as a ref:// token
+const DUCKDUCKGO_SAMPLE = `Found 3 search results:
+
+1. Stosunki Rosja - Polska - najnowsze informacje w TVN24
+   URL: https://tvn24.pl/tagi/rosja-polska
+   Summary: Czytaj najnowsze informacje i oglądaj wideo w portalu informacyjnym TVN24!
+
+2. Rosja - Najnowsze informacje - WP Wiadomości
+   URL: https://wiadomosci.wp.pl/tag/rosja
+   Summary: Podczas konferencji prasowej Mark Rutte został zapytany o działania Rosji.
+
+3. A page with a long address
+   URL: ref://abc123 (long URL shortened; pass to fetch_content as-is, or call expand_link to get the full URL)
+   Summary: Left out: no http(s) URL to open.
+`;
+
+describe('real-world DuckDuckGo fixture', () => {
+	it('reads the numbered list, its summaries as highlights', () => {
+		const results = extractSearchResults(DUCKDUCKGO_SAMPLE);
+
+		expect(results.length).toBe(2);
+		expect(results[0]).toEqual({
+			highlights: 'Czytaj najnowsze informacje i oglądaj wideo w portalu informacyjnym TVN24!',
+			title: 'Stosunki Rosja - Polska - najnowsze informacje w TVN24',
+			url: 'https://tvn24.pl/tagi/rosja-polska'
+		});
+		expect(results[1].url).toBe('https://wiadomosci.wp.pl/tag/rosja');
+	});
+});

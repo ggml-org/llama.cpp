@@ -7,10 +7,16 @@
  */
 
 import {
+	HF_OAUTH_POPUP_BLANK_URL,
+	HF_OAUTH_POPUP_FEATURES,
+	HF_OAUTH_POPUP_NAME,
+	HF_OAUTH_SCOPE_WRITE_REPOS,
+	HF_REFUSED_DATASETS_MAX,
 	HF_REPO_ID_SEPARATOR,
 	HF_SHARED_DATASETS_MAX,
 	HF_STORAGE_KEY_DATASET,
 	HF_STORAGE_KEY_OAUTH,
+	HF_STORAGE_KEY_REFUSED_DATASETS,
 	HF_STORAGE_KEY_SEPARATOR,
 	HF_STORAGE_KEY_SHARED_DATASETS,
 	HF_STORAGE_KEY_TOKEN
@@ -32,7 +38,7 @@ import type {
 import { errorMessage } from '../util.js';
 
 /** The datasets each account shared to from this browser, as stored: account name to repo IDs. */
-function readSharedDatasets(key: string): Record<string, string[]> {
+function readDatasetsByAccount(key: string): Record<string, string[]> {
 	const parsed = readJsonStorage(key);
 
 	if (!parsed || typeof parsed !== 'object') return {};
@@ -75,20 +81,27 @@ export class HfAccount {
 	#oauth: HfOAuthSignIn;
 	/** The pasted access token; a sign-in with Hugging Face keeps its own. */
 	#pastedToken = $state<string | null>(null);
+	/** The datasets the Hub turned each account's sign-in down for, until it signs in anew. */
+	#refused = $state<Record<string, string[]>>({});
+	#refusedKey: string;
 	/** The datasets each account shared to from this browser, the most recent first. */
 	#shared = $state<Record<string, string[]>>({});
 	#sharedKey: string;
+	#shareScope: string | undefined;
 	#tokenKey: string;
 
 	constructor(options: HfAccountOptions) {
-		const { defaultDatasetName, storagePrefix, ...signIn } = options;
+		const { defaultDatasetName, shareScope, storagePrefix, ...signIn } = options;
 		const key = (name: string) => [storagePrefix, name].join(HF_STORAGE_KEY_SEPARATOR);
 
 		this.#datasetKey = key(HF_STORAGE_KEY_DATASET);
 		this.#tokenKey = key(HF_STORAGE_KEY_TOKEN);
 		this.#sharedKey = key(HF_STORAGE_KEY_SHARED_DATASETS);
+		this.#refusedKey = key(HF_STORAGE_KEY_REFUSED_DATASETS);
 		this.#defaultDatasetName = defaultDatasetName;
-		this.#shared = readSharedDatasets(this.#sharedKey);
+		this.#shareScope = shareScope;
+		this.#shared = readDatasetsByAccount(this.#sharedKey);
+		this.#refused = readDatasetsByAccount(this.#refusedKey);
 		this.#pastedToken = readStorage(this.#tokenKey);
 		this.lastDataset = readStorage(this.#datasetKey);
 		this.#oauth = new HfOAuthSignIn({
@@ -98,9 +111,36 @@ export class HfAccount {
 		});
 	}
 
-	/** A read-only access token signs in, but cannot share. */
+	/**
+	 * The token held right now, not renewed: the pasted one, else the sign-in's. For where a
+	 * request is built without waiting; call freshToken() first to have it current.
+	 */
+	get accessToken(): string | null {
+		return this.#pastedToken ?? this.#oauth.accessToken;
+	}
+
+	/**
+	 * Whether the token carries a scope. A pasted token does not say which it carries: it is let
+	 * through, and the Hub refuses what it cannot do.
+	 */
+	grants(scope: string): boolean {
+		return this.#pastedToken ? true : this.#oauth.grants(scope);
+	}
+
+	/** Signed in with a pasted access token, not with Hugging Face. */
+	get usesAccessToken(): boolean {
+		return this.#pastedToken !== null;
+	}
+
+	/**
+	 * Signed in, but cannot share: a read-only access token, or a sign-in with Hugging Face that
+	 * was not granted the scope a share needs.
+	 */
 	get isReadOnly(): boolean {
-		return this.user?.tokenRole === HfTokenRole.READ;
+		return (
+			this.user?.tokenRole === HfTokenRole.READ ||
+			(!!this.#shareScope && !this.grants(this.#shareScope))
+		);
 	}
 
 	/**
@@ -123,25 +163,45 @@ export class HfAccount {
 		return this.user ? [this.user.name, this.#defaultDatasetName].join(HF_REPO_ID_SEPARATOR) : '';
 	}
 
+	/** Whether the sign-in writes to every dataset of the account: a pasted token, or `write-repos`. */
+	get #reachesAll(): boolean {
+		return this.usesAccessToken || this.grants(HF_OAUTH_SCOPE_WRITE_REPOS);
+	}
+
 	/**
-	 * The datasets a share can go to, the one the last share went to first. An access token that
-	 * was pasted reaches all of the account's datasets. A sign-in with Hugging Face reaches only
-	 * the ones the app created, which this browser knows as the ones it shared to.
+	 * The datasets a share is offered: the account's own, the ones it shared to first (the last
+	 * one leading), without the ones the Hub turned down. A sign-in that reaches only the datasets
+	 * the app created cannot tell which those are, so the rest are offered to be tried.
 	 */
 	get writableDatasets(): HfDataset[] {
 		const user = this.user;
 
 		if (!user || this.isReadOnly) return [];
 
-		const shared = this.#shared[user.name] ?? [];
-		const writable = this.#pastedToken
-			? this.datasets
-			: this.datasets.filter(
-					(dataset) => dataset.id === this.lastDataset || shared.includes(dataset.id)
-				);
-		const last = writable.find((dataset) => dataset.id === this.lastDataset);
+		const refused = this.#refused[user.name] ?? [];
+		const known = [this.lastDataset, ...(this.#shared[user.name] ?? [])];
+		const rank = (dataset: HfDataset) => {
+			const index = known.indexOf(dataset.id);
 
-		return last ? [last, ...writable.filter((dataset) => dataset !== last)] : writable;
+			return index === -1 ? known.length : index;
+		};
+
+		return this.datasets
+			.filter((dataset) => !refused.includes(dataset.id))
+			.sort((a, b) => rank(a) - rank(b));
+	}
+
+	/** The dataset a share starts on: one known to take traces, never one only offered to be tried. */
+	get defaultDataset(): string | null {
+		const user = this.user;
+		const first = this.writableDatasets[0];
+
+		if (!user || !first) return null;
+
+		const isKnown =
+			first.id === this.lastDataset || (this.#shared[user.name] ?? []).includes(first.id);
+
+		return this.#reachesAll || isKnown ? first.id : null;
 	}
 
 	/** Stop waiting for a sign-in the user gave up on, e.g. by closing the popup. */
@@ -226,6 +286,7 @@ export class HfAccount {
 
 			// one way of signing in at a time
 			this.#oauth.signOut();
+			this.#forgetRefused();
 			this.hasListedDatasets = false;
 			this.#pastedToken = trimmed;
 			writeStorage(this.#tokenKey, trimmed);
@@ -252,8 +313,20 @@ export class HfAccount {
 		}
 	}
 
+	/** Signs in with Hugging Face in a popup of its own. For a click: a popup opened later is blocked. */
+	signInWithHuggingFacePopup(): void {
+		const popup = window.open(
+			HF_OAUTH_POPUP_BLANK_URL,
+			HF_OAUTH_POPUP_NAME,
+			HF_OAUTH_POPUP_FEATURES
+		);
+
+		void this.signInWithHuggingFace(popup);
+	}
+
 	signOut(): void {
 		this.#forgetAccount();
+		this.#forgetRefused();
 		this.#oauth.signOut();
 		// the next account has its own datasets
 		this.#rememberDataset(null);
@@ -276,6 +349,7 @@ export class HfAccount {
 			// the Hub says this dataset is not one the account can write to: stop offering it
 			if (error instanceof HfNotWritableError) {
 				this.#rememberShared(upload.repoId, false);
+				this.#rememberRefused(upload.repoId);
 
 				if (this.lastDataset === upload.repoId) this.#rememberDataset(null);
 			}
@@ -307,6 +381,24 @@ export class HfAccount {
 		writeStorage(this.#tokenKey, null);
 	}
 
+	/** Another sign-in may reach what the last one could not: its refusals are forgotten. */
+	#forgetRefused(): void {
+		this.#refused = {};
+		writeJsonStorage(this.#refusedKey, this.#refused);
+	}
+
+	/** Remembers that the Hub turned the signed-in account down for a dataset. */
+	#rememberRefused(repoId: string): void {
+		const user = this.user;
+
+		if (!user) return;
+
+		const ids = [repoId, ...(this.#refused[user.name] ?? []).filter((id) => id !== repoId)];
+
+		this.#refused = { ...this.#refused, [user.name]: ids.slice(0, HF_REFUSED_DATASETS_MAX) };
+		writeJsonStorage(this.#refusedKey, this.#refused);
+	}
+
 	/** Remembers that a dataset can be written to by the account that is signed in, or that it cannot. */
 	#rememberShared(repoId: string, isWritable: boolean): void {
 		const user = this.user;
@@ -329,6 +421,7 @@ export class HfAccount {
 
 		// one way of signing in at a time; the tab that came back stored the tokens
 		this.#forgetAccount();
+		this.#forgetRefused();
 		void this.restoreSession().then(() => this.loadDatasets());
 	}
 }

@@ -182,7 +182,7 @@ export { default as McpServerCardSkeleton } from './McpServerCardSkeleton.svelte
  * **McpServerCardCompact** - Condensed MCP server card
  *
  * Static card for picker-style UIs (e.g. recommended MCP servers in the
- * Add New Server dialog). Shows an optional favicon, the server name, and
+ * Add MCP server dialog). Shows an optional favicon, the server name, and
  * a short description. Performs no network requests - safe to render
  * without contacting any upstream server until the user explicitly adds
  * the server.
@@ -375,12 +375,12 @@ export { default as ChatMessageMcpPromptContent } from './chat/ChatMessageMcpPro
  */
 
 /**
- * **DialogMcpServerAddNew** - Add new MCP server dialog
+ * **McpServerAdd** - Add an MCP server
  *
- * Modal dialog for adding a new MCP server with URL and optional headers.
- * Validates URL format and integrates with mcpStore and conversationsStore.
+ * The form for a new MCP server, with the recommended ones, shown inside the MCP servers
+ * list in the place of the list, as a server's details are.
  */
-export { default as DialogMcpServerAddNew } from './dialogs/DialogMcpServerAddNew.svelte';
+export { default as McpServerAdd } from './McpServerAdd.svelte';
 
 /**
  * **DialogMcpResourcesBrowser** - MCP resources browser dialog

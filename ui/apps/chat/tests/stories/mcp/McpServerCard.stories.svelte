@@ -16,7 +16,8 @@
 
 	const handlers = {
 		onDelete: () => console.log('delete'),
-		onToggle: (enabled: boolean) => console.log('toggle', enabled),
+		onDetails: () => console.log('details'),
+		onEdit: () => console.log('edit'),
 		onUpdate: (updates: object) => console.log('update', updates)
 	};
 </script>
@@ -24,19 +25,15 @@
 <Story asChild beforeEach={seedServerHealth} name="Default">
 	<StateGallery columns={2} minItemWidth="24rem">
 		<StateGalleryItem label="Connected">
-			<McpServerCard {...handlers} enabled server={servers.connected} />
+			<McpServerCard {...handlers} server={servers.connected} />
 		</StateGalleryItem>
 
 		<StateGalleryItem label="Connecting">
-			<McpServerCard {...handlers} enabled server={servers.connecting} />
+			<McpServerCard {...handlers} server={servers.connecting} />
 		</StateGalleryItem>
 
 		<StateGalleryItem label="Error">
-			<McpServerCard {...handlers} enabled server={servers.error} />
-		</StateGalleryItem>
-
-		<StateGalleryItem label="Disabled">
-			<McpServerCard {...handlers} enabled={false} server={servers.disabled} />
+			<McpServerCard {...handlers} server={servers.error} />
 		</StateGalleryItem>
 	</StateGallery>
 </Story>
@@ -46,32 +43,31 @@
 	beforeEach={seedSignInStates}
 	name="Sign-in"
 	play={async ({ canvas }) => {
-		await expect(
-			await canvas.findByRole('button', { name: 'Sign in with auth.example.com' })
-		).toBeInTheDocument();
-		await expect(
-			canvas.getByText('Finish signing in in the window that opened.')
-		).toBeInTheDocument();
+		await expect(await canvas.findByText('Sign in required')).toBeInTheDocument();
+		await expect(canvas.getByRole('button', { name: 'Sign in' })).toBeInTheDocument();
+		await expect(canvas.getByText('Finish signing in')).toBeInTheDocument();
 		await expect(canvas.getByLabelText('Client ID')).toBeInTheDocument();
-		await expect(canvas.getByText('Signed in with auth.example.com')).toBeInTheDocument();
+		// The gallery labels its item with the same words as the card's status
+		await expect(canvas.getAllByText('Signed in').length).toBeGreaterThan(1);
+		await expect(canvas.getAllByText('With auth.example.com.')).toHaveLength(2);
 		await expect(canvas.getByRole('button', { name: 'Sign out' })).toBeInTheDocument();
 	}}
 >
 	<StateGallery columns={2} minItemWidth="24rem">
 		<StateGalleryItem label="Needs a sign-in">
-			<McpServerCard {...handlers} enabled server={signInServers.needsSignIn} />
+			<McpServerCard {...handlers} server={signInServers.needsSignIn} />
 		</StateGalleryItem>
 
 		<StateGalleryItem label="Signing in">
-			<McpServerCard {...handlers} enabled server={signInServers.signingIn} />
+			<McpServerCard {...handlers} server={signInServers.signingIn} />
 		</StateGalleryItem>
 
 		<StateGalleryItem label="Needs a client ID">
-			<McpServerCard {...handlers} enabled server={signInServers.needsClientId} />
+			<McpServerCard {...handlers} server={signInServers.needsClientId} />
 		</StateGalleryItem>
 
 		<StateGalleryItem label="Signed in">
-			<McpServerCard {...handlers} enabled server={signInServers.signedIn} />
+			<McpServerCard {...handlers} server={signInServers.signedIn} />
 		</StateGalleryItem>
 	</StateGallery>
 </Story>

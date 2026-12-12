@@ -1,12 +1,7 @@
 <script lang="ts">
 	import type { HfAccount } from './account.svelte.js';
 	import HfLogo from './HfLogo.svelte';
-	import {
-		HF_NEW_TOKEN_URL,
-		HF_OAUTH_POPUP_BLANK_URL,
-		HF_OAUTH_POPUP_FEATURES,
-		HF_OAUTH_POPUP_NAME
-	} from '../constants.js';
+	import { HF_NEW_TOKEN_URL } from '../constants.js';
 	import { errorMessage } from '../util.js';
 	import { ModelOrgAvatar } from '@ggml-org/llama-ui/models';
 	import { Button } from '@ggml-org/llama-ui/ui/button';
@@ -32,14 +27,7 @@
 	function handleSignInWithHf() {
 		tokenError = null;
 
-		// opened in the click itself: a popup opened after an await is blocked
-		const popup = window.open(
-			HF_OAUTH_POPUP_BLANK_URL,
-			HF_OAUTH_POPUP_NAME,
-			HF_OAUTH_POPUP_FEATURES
-		);
-
-		void account.signInWithHuggingFace(popup);
+		account.signInWithHuggingFacePopup();
 	}
 
 	async function handleSignInWithToken(event: SubmitEvent) {
@@ -75,12 +63,14 @@
 
 		{#if account.isReadOnly}
 			<p class="text-caption text-destructive">
-				This token can only read. <a
-					class="underline"
-					href={HF_NEW_TOKEN_URL}
-					rel="noopener noreferrer"
-					target="_blank">Create one with write access</a
-				>, then sign out and in again.
+				{#if account.usesAccessToken}
+					This token can only read.
+				{:else}
+					Hugging Face did not grant this sign-in write access. Use an access token instead.
+				{/if}
+				<a class="underline" href={HF_NEW_TOKEN_URL} rel="noopener noreferrer" target="_blank"
+					>Create a token with write access</a
+				>.
 			</p>
 		{/if}
 	</div>
