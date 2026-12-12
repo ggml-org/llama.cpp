@@ -1376,7 +1376,7 @@ static std::unique_ptr<nextn_collector> nextn_collector_init(llama_model * model
 
     auto res = std::make_unique<nextn_collector>();
     res->ctx.reset(ctx);
-    res->n_embd = llama_model_n_embd_out(model);
+    res->n_embd = llama_model_n_embd_nextn(model);
     res->own_lm_head = own_lm_head;
     res->batch = common_batch(ctx);
 
