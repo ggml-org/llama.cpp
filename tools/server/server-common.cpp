@@ -1169,68 +1169,6 @@ static void load_mtmd_bitmaps(
     }
 }
 
-server_tokens process_mtmd_chat_prompt(
-        mtmd_context * mctx,
-        const common_chat_session & session,
-        const std::vector<raw_buffer> & files,
-        const mtmd_helper_init_opt & init_opt,
-        bool is_placeholder) {
-    const std::string text = session.prompt().str();
-    const std::string & marker = session.media_marker();
-
-    // the marker is new for each request, so user text cannot contain it
-    // search the full text: jinja ops like replace() or join() can drop COMMON_CHAT_MARK_MEDIA but keep the marker text
-    struct segment {
-        bool        is_media;
-        std::string text;
-    };
-    std::vector<segment> segs;
-    size_t start = 0;
-    if (!marker.empty()) {
-        size_t pos;
-        while ((pos = text.find(marker, start)) != std::string::npos) {
-            if (pos > start) {
-                segs.push_back({ false, text.substr(start, pos - start) });
-            }
-            segs.push_back({ true, "" });
-            start = pos + marker.size();
-        }
-    }
-    if (start < text.size()) {
-        segs.push_back({ false, text.substr(start) });
-    }
-
-    const size_t n_media = std::count_if(segs.begin(), segs.end(), [](const segment & s) { return s.is_media; });
-    if (n_media != files.size()) {
-        throw std::invalid_argument(string_format("number of media markers in the prompt (%zu) does not match number of media files (%zu)", n_media, files.size()));
-    }
-
-    // these will be freed upon going out of scope
-    mtmd::bitmaps bitmaps;
-    std::vector<mtmd_helper::video_ptr> videos;
-    load_mtmd_bitmaps(mctx, files, init_opt, is_placeholder, bitmaps, videos);
-
-    std::vector<mtmd_input_text> texts(segs.size());
-    std::vector<mtmd_input_part> parts(segs.size());
-    std::vector<const mtmd_input_part *> parts_ptr(segs.size());
-    size_t i_bm = 0;
-    for (size_t i = 0; i < segs.size(); i++) {
-        if (segs[i].is_media) {
-            parts[i] = { nullptr, bitmaps.entries[i_bm++].ptr.get() };
-        } else {
-            texts[i] = { segs[i].text.data(), segs[i].text.size(), /* add_special */ true, /* parse_special */ true };
-            parts[i] = { &texts[i], nullptr };
-        }
-        parts_ptr[i] = &parts[i];
-    }
-
-    mtmd::input_chunks chunks(mtmd_input_chunks_init());
-    if (mtmd_tokenize_from_parts(mctx, chunks.ptr.get(), parts_ptr.data(), parts_ptr.size(), /* add_special */ true) != 0) {
-        throw std::runtime_error("Failed to tokenize prompt");
-    }
-    return server_tokens(chunks, true);
-}
-
 server_tokens process_mtmd_prompt(
         mtmd_context * mctx,
         const std::string & prompt,
@@ -1272,13 +1210,8 @@ server_tokens tokenize_chat_prompt(
         bool chat_input_special,
         const mtmd_helper_init_opt & init_opt,
         bool is_placeholder) {
-    const common_chat_prompt & prompt = session.prompt();
-    if (chat_input_special) {
-        if (mctx != nullptr) {
-            return process_mtmd_chat_prompt(mctx, session, files, init_opt, is_placeholder);
-        }
-        return server_tokens(common_tokenize(vocab, prompt.str(), true, true), false);
-    }
+    // with chat_input_special, the whole prompt is one template part
+    const common_chat_prompt prompt = chat_input_special ? common_chat_prompt(session.prompt().str()) : session.prompt();
 
     if (mctx == nullptr) {
         llama_tokens tokens;
@@ -1290,7 +1223,8 @@ server_tokens tokenize_chat_prompt(
         return server_tokens(tokens, false);
     }
 
-    // split each part on the media marker of the session, see process_mtmd_chat_prompt()
+    // the marker is new for each request, so user text cannot contain it
+    // search the text of every part: jinja ops like replace() or join() can drop COMMON_CHAT_MARK_MEDIA but keep the marker text
     struct segment {
         std::string text;
         bool        is_input;
