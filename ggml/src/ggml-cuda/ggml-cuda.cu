@@ -79,6 +79,7 @@
 #include <array>
 #include <atomic>
 #include <charconv>
+#include <chrono>
 #include <cinttypes>
 #include <condition_variable>
 #include <cstddef>
@@ -93,6 +94,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <string>
+#include <thread>
 #include <vector>
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
@@ -669,6 +671,36 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
 
 // pool with virtual memory
 #if defined(GGML_USE_VMM)
+static CUresult ggml_cuda_vmm_set_access(
+        CUdeviceptr ptr, size_t size, const CUmemAccessDesc * desc, size_t count) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    constexpr int max_retries  = 12;
+    constexpr int max_delay_ms = 256;
+    int delay_ms = 1;
+
+    CUresult status = CUDA_SUCCESS;
+    for (int attempt = 0; attempt <= max_retries; ++attempt) {
+        status = cuMemSetAccess(ptr, size, desc, count);
+        if (status != CUDA_ERROR_NOT_READY) {
+            if (attempt > 0 && status == CUDA_SUCCESS) {
+                GGML_LOG_DEBUG("%s: cuMemSetAccess succeeded after %d %s\n",
+                    __func__, attempt, attempt == 1 ? "retry" : "retries");
+            }
+            return status;
+        }
+        if (attempt < max_retries) {
+            GGML_LOG_DEBUG("%s: cuMemSetAccess returned CUDA_ERROR_NOT_READY (retry %d/%d, waiting %d ms)\n",
+                __func__, attempt + 1, max_retries, delay_ms);
+            std::this_thread::sleep_for(std::chrono::milliseconds(delay_ms));
+            delay_ms = std::min(delay_ms * 2, max_delay_ms);
+        }
+    }
+    return status;
+#else
+    return cuMemSetAccess(ptr, size, desc, count);
+#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+}
+
 struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
     static const size_t CUDA_POOL_VMM_MAX_SIZE = 1ull << 35; // 32 GB
 
@@ -784,14 +816,14 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
                     access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
                     access_descs.push_back(access);
                 }
-                CU_CHECK(cuMemSetAccess(start_ptr, reserve_size, access_descs.data(), access_descs.size()));
+                CU_CHECK(ggml_cuda_vmm_set_access(start_ptr, reserve_size, access_descs.data(), access_descs.size()));
             } else {
                 // set access for non P2P
                 CUmemAccessDesc access = {};
                 access.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
                 access.location.id = physical_device;
                 access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
-                CU_CHECK(cuMemSetAccess(start_ptr, reserve_size, &access, 1));
+                CU_CHECK(ggml_cuda_vmm_set_access(start_ptr, reserve_size, &access, 1));
             }
 
             // add to the pool
