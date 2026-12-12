@@ -270,5 +270,7 @@ llama_model_dflash::graph_lilicorr::graph_lilicorr(const llm_graph_params & para
 
     if (is_block) {
         build_lilicorr_scores(*this, model, get_tok_embd(*this, model), inp_anchor);
+    } else {
+        build_shortlist(cur);
     }
 }

@@ -13,6 +13,18 @@
 #include <unordered_map>
 #include <unordered_set>
 
+// Physical cache positions in a tree batch are root + node index. Model
+// positions and attention visibility follow the parent links instead.
+struct llama_tree_batch {
+    static constexpr int max_nodes = 8;
+    int n_nodes = 0;
+    llama_seq_id seq_id;
+    llama_pos root;
+    std::array<int32_t, max_nodes> parent;
+    std::array<int32_t, max_nodes> depth;
+    std::array<unsigned, max_nodes> ancestors;
+};
+
 // keep this struct lightweight
 struct llama_ubatch {
     bool equal_seqs() const {
@@ -87,6 +99,8 @@ struct llama_ubatch {
 
     // the llama_ubatch pointers above point to this data if set. otherwise - point to external non-owning data
     std::shared_ptr<data_t> data;
+    std::shared_ptr<const llama_tree_batch> tree = nullptr;
+    bool tree_history = false; // includes all-linear verification batches
 };
 
 // a span of a ubatch, see llama_batch_ext_set_pool_span()
