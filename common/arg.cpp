@@ -308,6 +308,11 @@ static ggml_type kv_cache_type_from_str(const std::string & s) {
     return type;
 }
 
+ggml_type common_parse_ssm_cache_type(const std::string & s) {
+    const ggml_type type = common_parse_kv_cache_type(s);
+    return type == GGML_TYPE_F32 || type == GGML_TYPE_F16 ? type : GGML_TYPE_COUNT;
+}
+
 static std::string get_all_kv_cache_types() {
     std::ostringstream msg;
     for (const auto & type : kv_cache_types) {
@@ -2455,6 +2460,20 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.cache_type_v = kv_cache_type_from_str(value);
         }
     ).set_env("LLAMA_ARG_CACHE_TYPE_V"));
+    add_opt(common_arg(
+        {"-cts", "--cache-type-s"}, "TYPE",
+        string_format(
+            "Mamba-2 recurrent state cache data type\n"
+            "allowed values: f32, f16\n"
+            "(default: %s)", ggml_type_name(params.cache_type_s)
+        ),
+        [](common_params & params, const std::string & value) {
+            params.cache_type_s = common_parse_ssm_cache_type(value);
+            if (params.cache_type_s == GGML_TYPE_COUNT) {
+                throw std::invalid_argument("unsupported SSM cache type: " + value);
+            }
+        }
+    ).set_env("LLAMA_ARG_CACHE_TYPE_S"));
     add_opt(common_arg(
         {"--hellaswag"},
         "compute HellaSwag score over random tasks from datafile supplied with -f",

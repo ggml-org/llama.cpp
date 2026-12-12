@@ -20,6 +20,7 @@
 //
 
 ggml_type common_parse_kv_cache_type(const std::string & value);
+ggml_type common_parse_ssm_cache_type(const std::string & value);
 
 struct common_arg {
     std::set<enum llama_example> examples = {LLAMA_EXAMPLE_COMMON};

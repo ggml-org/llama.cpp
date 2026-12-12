@@ -535,6 +535,68 @@ struct case_clear : ctx_test {
     }
 };
 
+// On the first token both scans start from zero. The stored S rows should differ only by the FP16 cast.
+struct case_ssm_f16_rounding : ctx_test {
+    test_group group() const override { return TEST_GROUP_RS; }
+    const char * name() const override { return "ssm-f16-rounding"; }
+    const char * description() const override { return "check the first token's S cache against rounded FP32 state"; }
+    bool uses_fill() const override { return false; }
+
+    std::string skip_reason(model_run & mr) const override {
+        char arch_name[64] = {};
+        llama_model_meta_val_str(mr.model, "general.architecture", arch_name, sizeof(arch_name));
+        const llm_arch arch = llama_arch_from_string(arch_name);
+        if (arch != LLM_ARCH_MAMBA2 && arch != LLM_ARCH_NEMOTRON_H) {
+            return "requires Mamba-2 or Nemotron-H";
+        }
+        return {};
+    }
+
+    case_result run(model_run & mr) const override {
+        ctx_opts opts;
+        opts.n_ctx     = 32;
+        opts.n_seq_max = 1;
+        common_params params = mr.params;
+        params.cache_type_s = GGML_TYPE_F16;
+        auto ctx = make_ctx(mr.model, params, opts);
+        params.cache_type_s = GGML_TYPE_F32;
+        auto ref = make_ctx(mr.model, params, opts);
+        CTX_REQUIRE(ctx && ref, "failed to create the FP16 and FP32 contexts");
+        const auto tok = gen_token(llama_vocab_n_tokens(llama_model_get_vocab(mr.model)), 0, 0);
+        CTX_REQUIRE(decode_one(ctx.get(), tok, 0) && decode_one(ref.get(), tok, 0), "first token decode failed");
+        llama_synchronize(ctx.get());
+        llama_synchronize(ref.get());
+
+        const auto tensors = llama_memory_get_tensors(llama_get_memory(ctx.get()));
+        const auto refs    = llama_memory_get_tensors(llama_get_memory(ref.get()));
+        bool found = false, rounded = false;
+        for (const auto * s : tensors) {
+            const std::string name = ggml_get_name(s);
+            if (name.find("cache_s_l") != 0) {
+                continue;
+            }
+            found = true;
+            const auto it = std::find_if(refs.begin(), refs.end(), [&](const ggml_tensor * t) {
+                return ggml_get_name(t) == name;
+            });
+            CTX_REQUIRE(it != refs.end() && (*it)->ne[0] == s->ne[0], "missing matching FP32 row for " + name);
+            CTX_REQUIRE(s->type == GGML_TYPE_F16 && (*it)->type == GGML_TYPE_F32, "unexpected S cache types");
+            std::vector<ggml_fp16_t> actual(s->ne[0]);
+            std::vector<float>       values(s->ne[0]);
+            ggml_backend_tensor_get(s, actual.data(), 0, actual.size() * sizeof(actual[0]));
+            ggml_backend_tensor_get(*it, values.data(), 0, values.size() * sizeof(values[0]));
+            for (size_t i = 0; i < values.size(); ++i) {
+                const auto expected = ggml_fp32_to_fp16(values[i]);
+                CTX_REQUIRE(std::isfinite(values[i]) && actual[i] == expected,
+                        "wrong rounded value in " + name + " at " + std::to_string(i));
+                rounded |= ggml_fp16_to_fp32(expected) != values[i];
+            }
+        }
+        CTX_REQUIRE(found, "no recurrent S cache tensors");
+        return rounded ? case_result::pass() : case_result::skip("all reference values are exactly representable in FP16");
+    }
+};
+
 std::vector<ctx_test_ptr> make_rs_cases() {
     std::vector<ctx_test_ptr> cases;
 
@@ -543,6 +605,7 @@ std::vector<ctx_test_ptr> make_rs_cases() {
     cases.push_back(std::make_unique<case_multi_seq_split_replay>());
     cases.push_back(std::make_unique<case_shared_seq_reserve>());
     cases.push_back(std::make_unique<case_clear>());
+    cases.push_back(std::make_unique<case_ssm_f16_rounding>());
 
     return cases;
 }

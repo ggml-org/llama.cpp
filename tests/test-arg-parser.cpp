@@ -257,6 +257,16 @@ static void test(void) {
     assert(params.model.path == "model_file.gguf");
 
     {
+        common_params cache_params;
+        assert(common_context_params_to_llama(cache_params).type_s == GGML_TYPE_F32);
+        argv = {"binary_name", "-m", "model_file.gguf", "--cache-type-s", "f16"};
+        assert(common_params_parse(argv.size(), list_str_to_char(argv).data(), cache_params, LLAMA_EXAMPLE_COMMON));
+        assert(common_context_params_to_llama(cache_params).type_s == GGML_TYPE_F16);
+        argv = {"binary_name", "-cts", "bf16"};
+        assert(!common_params_parse(argv.size(), list_str_to_char(argv).data(), cache_params, LLAMA_EXAMPLE_COMMON));
+    }
+
+    {
         auto parse_shards = [&list_str_to_char](std::vector<std::string> args) {
             common_params shard_params;
             args.insert(args.begin(), {"binary_name", "-m", "model_file.gguf"});
