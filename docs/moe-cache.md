@@ -43,7 +43,7 @@ build/bin/llama-server -m model.gguf --moe-cache-fit
 |---|---|
 | experts in host memory | none and no cache, when the model fits in the free device memory with the margin of `--fit-target`; all of them (as `-cmoe`) otherwise |
 | `--ubatch-size` | `--batch-size` (at most 2048), when the larger compute buffers take at most a quarter of the memory left for the cache; else 1024 by the same test. A prompt uploads the experts that it uses once per ubatch |
-| `--load-mode` | `none`, with the CUDA backend and when the host weights and 4 GiB more fit in the available RAM: the host experts are in pinned memory, which the lookup within the graph needs. `dio` when the RAM cannot hold the file in the page cache next to the pinned copy |
+| `--load-mode` | `none`, with the CUDA backend and when the host weights and 4 GiB more fit in the available RAM: the host experts are in pinned memory, which the lookup within the graph needs. `dio` when the RAM cannot hold the file in the page cache next to the pinned copy. Tensors that are read on demand (`--lazy-mode`) are not loaded and do not count |
 | `--moe-cache-cpu-share` | by the part of the host experts that the cache holds. With pinned host experts: 0.75 below a quarter, 0.5 below a half. With mmap'd host experts that fit in the available RAM: 0.9 below a half. 0 from a half on, on an integrated GPU, with other backends, and when the given `--threads` leave fewer than 2 CPUs free |
 | `--threads`, `--threads-batch` | lowered to the number of CPUs minus 2, if they are higher and the CPU share can run within the graph |
 | `--moe-cache-mib` | the free device memory minus the model, the context, the compute buffers and the margin of `--fit-target` |

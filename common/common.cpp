@@ -1311,6 +1311,10 @@ void common_moe_cache_fit(common_params & params) {
     auto used = [](const common_device_memory_data & d) {
         return (int64_t) (d.model + d.context + d.compute);
     };
+    // the host weights that a load reads into the RAM: tensors that are read on demand stay in the mapped file
+    auto host_weights = [](const measurement & m) {
+        return (int64_t) m.mem.back().model - (int64_t) m.mem.back().model_lazy;
+    };
     // the memory that device i has for the cache: what the cache gets when it is created, after the model and the context
     auto weight = [&](const measurement & m, size_t i) {
         return (double) std::max<int64_t>(m.mem[i].free - (int64_t) (m.mem[i].model + m.mem[i].context), 1);
@@ -1319,7 +1323,7 @@ void common_moe_cache_fit(common_params & params) {
     // the free memory of an integrated GPU is the RAM, which the host weights need too
     auto room_dev = [&](const measurement & m, size_t i) {
         const auto & host = m.mem.back();
-        const int64_t shared = ggml_backend_dev_type(m.devs[i]) == GGML_BACKEND_DEVICE_TYPE_IGPU ? (int64_t) (host.model + host.context + host.compute) : 0;
+        const int64_t shared = ggml_backend_dev_type(m.devs[i]) == GGML_BACKEND_DEVICE_TYPE_IGPU ? host_weights(m) + (int64_t) (host.context + host.compute) : 0;
         return m.mem[i].free - used(m.mem[i]) - margin(i) - 64*MiB - shared;
     };
     // the largest cache that leaves this on every device, the cache splits its size among the devices by their free memory
@@ -1372,7 +1376,7 @@ void common_moe_cache_fit(common_params & params) {
         LOG_WRN("%s: %s, nothing is changed\n", __func__, m.devs.empty() ? "no device to offload to" : "the model has no experts");
         return;
     }
-    const int64_t host_before = m.mem.back().model;
+    const int64_t host_before = host_weights(m);
 
     std::string line_placement = "kept as given";
     if (!placement_user) {
@@ -1405,7 +1409,7 @@ void common_moe_cache_fit(common_params & params) {
         }
         line_placement = string_format("all, as -cmoe (the model needs %" PRId64 " MiB, the devices have %" PRId64 " MiB free)", used_sum/MiB, free_sum/MiB);
     }
-    const int64_t host_model   = m.mem.back().model;
+    const int64_t host_model   = host_weights(m);
     const int64_t host_experts = placement_user ? host_model : host_model - host_before;
 
     // ubatch: a prompt uploads the experts that it uses once per ubatch, so larger is faster, and the compute buffers of the devices grow with it
@@ -1447,7 +1451,7 @@ void common_moe_cache_fit(common_params & params) {
         igpu = igpu || ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_IGPU;
     }
     const int64_t ram_avail = (int64_t) llama_mem_available();
-    const int64_t ram_need  = (int64_t) (m.mem.back().model + m.mem.back().context + m.mem.back().compute);
+    const int64_t ram_need  = host_model + (int64_t) (m.mem.back().context + m.mem.back().compute);
     std::string line_load = string_format("%s, kept as given", llama_load_mode_name(params.load_mode));
     if (!keep.load_mode) {
         if (cuda && !params.no_host && ram_avail > 0 && ram_need + 4096*MiB <= ram_avail) {

@@ -104,6 +104,7 @@ struct llama_device_memory_data {
     int64_t total;
     int64_t free;
     llama_memory_breakdown_data mb;
+    size_t model_lazy = 0; // part of mb.model that is read on demand from the mapped file and not loaded (host only)
 };
 
 // TODO: convert to C-style data structure
@@ -111,6 +112,9 @@ using llama_memory_breakdown = std::map<ggml_backend_buffer_type_t, llama_memory
 
 LLAMA_API int32_t llama_model_n_expert (const struct llama_model * model);
 LLAMA_API int32_t llama_model_n_devices(const struct llama_model * model);
+
+// bytes of the host tensors that are read on demand from the mapped file (--lazy-mode), whatever the load mode
+LLAMA_API size_t llama_model_lazy_size(const struct llama_model * model);
 
 LLAMA_API ggml_backend_dev_t llama_model_get_device(const struct llama_model * model, int i);
 
