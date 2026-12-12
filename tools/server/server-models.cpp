@@ -2365,6 +2365,84 @@ static std::optional<server_model_meta> resolve_child_for_conv(
     return std::nullopt;
 }
 
+
+// parse an integer preset option, rejecting negative or out-of-range values and trailing characters that std::stoi would silently accept
+static bool parse_preset_int(const std::string & str, int64_t min_value, int64_t max_value, int64_t & value) {
+    try {
+        size_t pos = 0;
+        const int64_t parsed = std::stoll(str, &pos);
+        if (pos != str.size() || parsed < min_value || parsed > max_value) {
+            return false;
+        }
+        value = parsed;
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+// read an integer option from the model preset (which already has the router CLI args merged into it), falling back to the router value when the preset does not set a valid one
+static int64_t resolve_preset_int(const common_preset & preset, const char * key, int64_t min_value, int64_t max_value, int64_t fallback) {
+    std::string str;
+    int64_t value = 0;
+    if (preset.get_option(key, str) && parse_preset_int(str, min_value, max_value, value)) {
+        return value;
+    }
+    return fallback;
+}
+
+// the slot context a model will report once loaded, computed from its resolved configuration with the same steps the child applies when it starts (see server_context::n_ctx_slot): an auto --parallel becomes 4 slots over a unified KV cache, --kv-unified-per-slot sizes the KV pool when no ctx size is pinned, a ctx size of 0 allocates the trained maximum, the total is padded to a multiple of 256 and split by --parallel, and the result is capped by --kv-unified-per-slot and by the trained maximum
+static uint32_t resolve_slot_context_length(const server_model_meta & meta, const common_params & params) {
+    if (meta.n_ctx_train == 0) {
+        return 0;
+    }
+
+    int64_t n_ctx = 0;
+    bool ctx_size_resolved = false;
+    std::string ctx_size;
+    if (meta.preset.get_option("LLAMA_ARG_CTX_SIZE", ctx_size)) {
+        // an explicitly configured ctx size wins over the router value, including 0 (the trained maximum)
+        ctx_size_resolved = parse_preset_int(ctx_size, 0, INT32_MAX, n_ctx);
+    }
+    if (!ctx_size_resolved) {
+        n_ctx = params.n_ctx;
+    }
+    if (n_ctx < 0) {
+        n_ctx = 0;
+    }
+
+    int64_t n_parallel = resolve_preset_int(meta.preset, "LLAMA_ARG_N_PARALLEL", -1, INT32_MAX, params.n_parallel);
+
+    std::string kv_unified_str;
+    bool kv_unified = meta.preset.get_option("LLAMA_ARG_KV_UNIFIED", kv_unified_str)
+        ? common_arg_utils::is_truthy(kv_unified_str)
+        : params.kv_unified;
+
+    const int64_t kv_unified_per_slot = resolve_preset_int(meta.preset, "LLAMA_ARG_KV_UNIFIED_PER_SLOT", 0, INT32_MAX, params.kv_unified_per_slot);
+
+    if (n_parallel < 0) {
+        // --parallel auto: the child starts 4 slots over a unified KV cache
+        n_parallel = 4;
+        kv_unified = true;
+    }
+    if (kv_unified_per_slot > 0 && n_ctx == 0 && !ctx_size_resolved) {
+        // no ctx size pinned: the child sizes the KV pool from the per-slot limit
+        n_ctx = n_parallel * kv_unified_per_slot;
+    }
+
+    uint32_t total = n_ctx == 0 ? meta.n_ctx_train : uint32_t(n_ctx);
+    total = GGML_PAD(total, 256);
+
+    uint32_t slot = kv_unified
+        ? total
+        : GGML_PAD(total / uint32_t(std::max<int64_t>(1, n_parallel)), 256);
+
+    if (kv_unified_per_slot > 0) {
+        slot = std::min(slot, uint32_t(kv_unified_per_slot));
+    }
+    return std::min(slot, meta.n_ctx_train);
+}
+
 void server_models_routes::init_routes() {
     if (!common_subproc::is_supported()) {
         throw std::runtime_error("subprocess is not enabled on this build");
@@ -2539,19 +2617,8 @@ void server_models_routes::init_routes() {
                 context_length = json_value(child_meta, "n_ctx", uint32_t(0));
             }
             if (context_length == 0) {
-                // not loaded (or the child has not reported yet): resolve the ctx size the model will run with from its preset, which already has the router CLI args merged into it
-                std::string ctx_size;
-                if (meta.preset.get_option("LLAMA_ARG_CTX_SIZE", ctx_size)) {
-                    try {
-                        context_length = uint32_t(std::stoi(ctx_size));
-                    } catch (...) {
-                        context_length = 0;
-                    }
-                }
-                if (context_length == 0) {
-                    // a ctx size of 0 allocates the trained maximum when the model loads
-                    context_length = params.n_ctx > 0 ? uint32_t(params.n_ctx) : meta.n_ctx_train;
-                }
+                // not loaded (or the child has not reported yet): compute the slot context the model will run with from its resolved configuration, so the value is the same in every load state
+                context_length = resolve_slot_context_length(meta, params);
             }
             if (context_length > 0) {
                 model_info["context_length"] = context_length;

@@ -168,17 +168,94 @@ def test_router_models_context_length():
 
 
 def test_router_models_context_length_parallel():
-    """With --parallel > 1, a loaded model reports its per-slot context window, not the total allocated ctx size."""
+    """With --parallel > 1, context_length is the per-slot context window in every load state, not the total allocated ctx size."""
     global server
     server.n_slots = 2
     server.start()
     model_id = "ggml-org-dev/tinygemma3-GGUF:Q8_0"
+
+    # not loaded yet: the per-slot value the model will run with
+    entry = _get_model_entry(model_id)
+    assert entry["status"]["value"] == "unloaded"
+    assert entry["context_length"] == server.n_ctx // server.n_slots
 
     _load_model_and_wait(model_id)
 
     entry = _get_model_entry(model_id)
     assert entry["meta"]["n_ctx"] == server.n_ctx // server.n_slots
     assert entry["context_length"] == entry["meta"]["n_ctx"]
+
+    # after unload the value must not flip back to the total ctx size
+    unload_res = server.make_request("POST", "/models/unload", data={"model": model_id})
+    assert unload_res.status_code == 200
+    assert unload_res.body.get("success") is True
+    _wait_for_model_status(model_id, {"unloaded"})
+    entry = _get_model_entry(model_id)
+    assert entry["context_length"] == server.n_ctx // server.n_slots
+
+
+def test_router_models_context_length_preset():
+    """Per-model preset values resolve the unloaded context_length: a preset ctx-size applies when the router does not set one, an explicit 0 resolves to the trained maximum, an invalid value is ignored instead of wrapping, and --kv-unified-per-slot caps the slot."""
+    global server
+    # no --ctx-size on the router CLI, so the per-model preset values reach the router as-is
+    server.n_ctx = 0
+
+    preset_path = os.path.join(TMP_DIR, "test_ctx_preset.ini")
+    with open(preset_path, "w") as f:
+        f.write(
+            "[model-ctx-preset]\n"
+            "hf-repo = ggml-org-dev/tinygemma3-GGUF:Q8_0\n"
+            "ctx-size = 512\n"
+            "\n"
+            "[model-ctx-zero]\n"
+            "hf-repo = ggml-org-dev/tinygemma3-GGUF:Q8_0\n"
+            "ctx-size = 0\n"
+            "\n"
+            "[model-ctx-negative]\n"
+            "hf-repo = ggml-org-dev/tinygemma3-GGUF:Q8_0\n"
+            "ctx-size = -1\n"
+            "\n"
+            "[model-ctx-junk]\n"
+            "hf-repo = ggml-org-dev/tinygemma3-GGUF:Q8_0\n"
+            "ctx-size = 512junk\n"
+            "\n"
+            "[model-ctx-per-slot]\n"
+            "hf-repo = ggml-org-dev/tinygemma3-GGUF:Q8_0\n"
+            "ctx-size = 1024\n"
+            "kv-unified-per-slot = 256\n"
+        )
+
+    server.models_preset = preset_path
+    server.start()
+
+    try:
+        entry = _get_model_entry("model-ctx-preset")
+        assert entry["context_length"] == 512
+
+        entry = _get_model_entry("model-ctx-per-slot")
+        assert entry["context_length"] == 256
+
+        # calibrate the trained maximum from a loaded instance of the same model file
+        _load_model_and_wait("model-ctx-zero")
+        entry = _get_model_entry("model-ctx-zero")
+        n_ctx_train = entry["meta"]["n_ctx_train"]
+        assert entry["context_length"] == entry["meta"]["n_ctx"]
+
+        unload_res = server.make_request("POST", "/models/unload", data={"model": "model-ctx-zero"})
+        assert unload_res.status_code == 200
+        _wait_for_model_status("model-ctx-zero", {"unloaded"})
+
+        # an explicit 0 allocates the trained maximum, it does not fall back to another value
+        entry = _get_model_entry("model-ctx-zero")
+        assert entry["context_length"] == n_ctx_train
+
+        # invalid values are rejected: no wraparound to 4294967295, no silent partial parse
+        entry = _get_model_entry("model-ctx-negative")
+        assert entry["context_length"] == n_ctx_train
+        entry = _get_model_entry("model-ctx-junk")
+        assert entry["context_length"] == n_ctx_train
+    finally:
+        os.remove(preset_path)
 
 
 def test_router_models_max_evicts_lru():

@@ -136,50 +136,15 @@ function entry(model: string, nCtxTrain: number): ApiModelDataEntry {
 }
 
 it('sorts by the meta context of a listing without the router field', async () => {
-	// a listing that skips the router's GGUF read reports the trained context
-	// only as meta.n_ctx_train, so the option mapping falls back to it
-	vi.spyOn(globalThis, 'fetch').mockImplementation(async (input: RequestInfo | URL) => {
-		const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
-
-		if (url.includes('/props')) {
-			return new Response(
-				JSON.stringify({
-					default_generation_settings: { n_ctx: 0, params: {} },
-					model_alias: 'llama-server',
-					model_path: 'none',
-					role: 'router'
-				}),
-				{ headers: { 'Content-Type': 'application/json' }, status: 200 }
-			);
-		}
-
-		if (url.includes('/server')) {
-			return new Response(
-				JSON.stringify({ git_branch: 'test', git_commit: 'test', mode: 'router', version: 'test' }),
-				{ headers: { 'Content-Type': 'application/json' }, status: 200 }
-			);
-		}
-
-		if (/\/v1\/models|\/models\b/.test(url)) {
-			return new Response(
-				JSON.stringify({
-					data: [
-						entry('org/alpha-8b:Q4_K_M', 8192),
-						entry('org/beta-8b:Q4_K_M', 131072),
-						entry('org/gamma-8b:Q4_K_M', 32768)
-					],
-					object: 'list'
-				}),
-				{ headers: { 'Content-Type': 'application/json' }, status: 200 }
-			);
-		}
-
-		throw new Error(`unexpected fetch in the test: ${url}`);
-	});
+	// a listing without the router field reports the trained context only as meta.n_ctx_train
+	mockRouterFetch([
+		entry('org/alpha-8b:Q4_K_M', 8192),
+		entry('org/beta-8b:Q4_K_M', 131072),
+		entry('org/gamma-8b:Q4_K_M', 32768)
+	]);
 
 	const screen = render(ModelsManagerWrapper);
 
-	// the fetch maps the listing into options, the meta context fills in
 	await modelsStore.fetch(true);
 
 	await expect.element(screen.getByText(/gamma\s+8B/)).toBeVisible();
@@ -233,8 +198,7 @@ function mockRouterFetch(entries: ApiModelDataEntry[]) {
 }
 
 it('sorts by the trained context when the listing also reports a running context', async () => {
-	// the running contexts order the rows the opposite way, so the sort only
-	// comes out like this if the mapping prefers the trained size from meta
+	// the running contexts order the rows the opposite way, so this order only holds if the mapping prefers the trained size from meta
 	mockRouterFetch([
 		entryWithRouterContext('org/alpha-8b:Q4_K_M', 4096, 8192),
 		entryWithRouterContext('org/beta-8b:Q4_K_M', 2048, 131072),
@@ -243,7 +207,6 @@ it('sorts by the trained context when the listing also reports a running context
 
 	const screen = render(ModelsManagerWrapper);
 
-	// the fetch maps the listing into options, the meta context fills in
 	await modelsStore.fetch(true);
 
 	await expect.element(screen.getByText(/gamma\s+8B/)).toBeVisible();

@@ -106,8 +106,7 @@ export interface ApiModelDataEntry {
 	tags?: string[];
 	/** Modality capabilities, reported by the router for every model regardless of load state */
 	architecture?: ApiModelArchitecture;
-	/** Context the model runs with, as the router reports it; the trained
-	 * context rides in meta.n_ctx_train */
+	/** Context the model runs with, as the router reports it; the trained context rides in meta.n_ctx_train */
 	context_length?: number;
 	/** Sidecar kinds a cached model or an unfinished download has on disk, as -hf resolves them */
 	sidecars?: ModelSidecar[];

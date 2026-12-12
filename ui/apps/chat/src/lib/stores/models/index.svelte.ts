@@ -684,10 +684,7 @@ class ModelsStore implements ModelPropsHost, ModelStatusHost {
 						capabilities: rawCapabilities.filter((value: unknown): value is string =>
 							Boolean(value)
 						),
-						// the trained size rides in meta.n_ctx_train; the router reports
-						// the context a model runs with as context_length, so the meta
-						// value wins and the listing field is the fallback for listings
-						// that only report the trained size there
+						// prefer the trained size from meta; context_length is the running size and only a fallback
 						contextLength:
 							(typeof item.meta?.n_ctx_train === 'number' && item.meta.n_ctx_train > 0
 								? item.meta.n_ctx_train
