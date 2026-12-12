@@ -6,6 +6,7 @@
 
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <memory>
 
 #if defined(GGML_USE_HIP)
@@ -1470,6 +1471,25 @@ struct ggml_cuda_stream_context;
 // defined in internal-ops.cuh
 struct ggml_cuda_internal_async;
 
+// [TAG_CONVERT_SCRATCH]
+// A producer node can also write its output converted to another type, for the matmuls that read it (now: q8_1 rows of a fused RMS_NORM -> MUL for MMVQ).
+// graph_optimize reserves the scratch with add_scratch. producer->extra points to the scratch, scratch->extra points back to the producer.
+// The producer sets the op_params of the scratch when it writes converted rows. They are cleared at the end of the graph_compute call that wrote them: graph_optimize only sees the producer's split, so the scratch is freed after the last reader in that split and must not be read from a later split or evaluation.
+enum ggml_cuda_convert_param {
+    GGML_CUDA_CONVERT_PARAM_NROWS = 0, // rows written in the current graph_compute call, 0: none
+    GGML_CUDA_CONVERT_PARAM_TYPE  = 1, // ggml_type of the rows
+};
+
+// the convert scratch of a producer, or nullptr; only the MUL of a fused RMS_NORM -> MUL has one
+static inline ggml_tensor * ggml_cuda_convert_scratch(const ggml_tensor * producer) {
+    if (producer->op != GGML_OP_MUL || producer->extra == nullptr) {
+        return nullptr;
+    }
+    ggml_tensor * scratch = (ggml_tensor *) producer->extra;
+    GGML_ASSERT(scratch->op == GGML_OP_NONE && scratch->type == GGML_TYPE_I8 && scratch->extra == producer && "extra of a MUL must be its convert scratch");
+    return scratch;
+}
+
 struct ggml_backend_cuda_context {
     int device;
     std::string name;
@@ -1484,6 +1504,25 @@ struct ggml_backend_cuda_context {
 #endif
 
     int curr_stream_no = 0;
+
+    // [TAG_CONVERT_SCRATCH] convert scratches written in the current graph_compute call
+    std::vector<ggml_tensor *> convert_written;
+
+    // at the producer: nrows rows of type were written to the scratch
+    void convert_scratch_set(ggml_tensor * scratch, const int64_t nrows, const ggml_type type) {
+        GGML_ASSERT(nrows > 0 && nrows <= INT32_MAX);
+        ggml_set_op_params_i32(scratch, GGML_CUDA_CONVERT_PARAM_NROWS, (int32_t) nrows);
+        ggml_set_op_params_i32(scratch, GGML_CUDA_CONVERT_PARAM_TYPE,  (int32_t) type);
+        convert_written.push_back(scratch);
+    }
+
+    // at the end of graph_compute: the rows are not valid outside the call that wrote them
+    void convert_scratch_clear() {
+        for (ggml_tensor * scratch : convert_written) {
+            memset(scratch->op_params, 0, sizeof(scratch->op_params));
+        }
+        convert_written.clear();
+    }
 
 #ifdef USE_CUDA_GRAPH
     // Map from first_node_ptr to cuda_graph - allows multiple graphs per context
