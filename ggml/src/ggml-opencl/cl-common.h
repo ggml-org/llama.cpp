@@ -172,6 +172,37 @@ struct ggml_cl_buffer {
     }
 };
 
+// A 2D image kept across calls and grown when a larger one is needed. Users pass their own
+// extents to the kernels, so the image may be larger than one call needs. One format per object.
+struct ggml_cl_image2d {
+    cl_mem image  = nullptr;
+    size_t width  = 0;
+    size_t height = 0;
+
+    ~ggml_cl_image2d() {
+        if (image) {
+            CL_CHECK(clReleaseMemObject(image));
+        }
+    }
+
+    cl_mem get(cl_context context, const cl_image_format & fmt, size_t w, size_t h) {
+        if (image == nullptr || w > width || h > height) {
+            if (image) {
+                CL_CHECK(clReleaseMemObject(image));
+            }
+            width  = std::max(width, w);
+            height = std::max(height, h);
+            cl_image_desc desc = {};
+            desc.image_type   = CL_MEM_OBJECT_IMAGE2D;
+            desc.image_width  = width;
+            desc.image_height = height;
+            cl_int err;
+            CL_CHECK((image = clCreateImage(context, CL_MEM_READ_WRITE, &fmt, &desc, nullptr, &err), err));
+        }
+        return image;
+    }
+};
+
 #ifdef GGML_OPENCL_PROFILING
 // Profiling
 struct ProfilingInfo {
@@ -607,6 +638,10 @@ struct ggml_backend_opencl_context {
 
 #ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     ggml_cl_buffer prealloc_adreno_xmem_const;
+    // xmem GEMM scratch, reused across calls: packed weights, packed activations, packed result
+    ggml_cl_buffer  prealloc_adreno_xmem_weight;
+    ggml_cl_image2d adreno_xmem_src_img;
+    ggml_cl_image2d adreno_xmem_dst_img;
     bool adreno_xmem_gemm_enabled = false;
 #endif
 
