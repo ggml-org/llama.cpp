@@ -1,5 +1,11 @@
 #include "models.h"
 
+ggml_tensor * mtmd_graph_pixtral::build_mm(ggml_tensor * w, ggml_tensor * x) const {
+    ggml_tensor * cur = ggml_mul_mat(ctx0, w, x);
+    ggml_prec_set_acc(cur, GGML_PREC_BF16);
+    return cur;
+}
+
 ggml_cgraph * mtmd_graph_pixtral::build() {
     const int n_merge = hparams.n_merge;
 
