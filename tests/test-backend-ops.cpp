@@ -2596,6 +2596,26 @@ struct test_get_rows : public test_case {
 
 };
 
+struct test_get_rows_q4_k_small_scale : public test_get_rows {
+    test_get_rows_q4_k_small_scale() : test_get_rows(GGML_TYPE_Q4_K, 256, 1, 1) {}
+
+    std::string vars() override {
+        return test_get_rows::vars() + ",small_scale=1";
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_get_rows::initialize_tensors(ctx);
+        ggml_tensor * in = ggml_get_tensor(ctx, "in");
+        std::vector<float> data(ggml_nelements(in));
+        for (size_t i = 0; i < data.size(); ++i) {
+            data[i] = i % 2 ? 0.0005f : 0.0f;
+        }
+        std::vector<uint8_t> dataq(ggml_nbytes(in));
+        ggml_quantize_chunk(in->type, data.data(), dataq.data(), 0, in->ne[1], in->ne[0], nullptr);
+        ggml_backend_tensor_set(in, dataq.data(), 0, dataq.size());
+    }
+};
+
 // GGML_OP_GET_ROWS on a weight also used by GGML_OP_MUL_MAT (tied embeddings)
 // that the preceding mul_mat may have put in the SYCL reorder layout. The
 // mul_mat runs first, so a backend that changes the weight layout in place
@@ -13245,6 +13265,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             }
         }
     }
+    test_cases.emplace_back(new test_get_rows_q4_k_small_scale());
     test_cases.emplace_back(new test_get_rows(GGML_TYPE_F32, 256, 8, 2, 1, 1, false, true, 3));
     test_cases.emplace_back(new test_get_rows(GGML_TYPE_F16, 256, 8, 2, 1, 1, false, true, 3));
     for (int n : { 31, 33, 64, 128, 256 }) {
