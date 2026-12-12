@@ -69,7 +69,7 @@
             "PREBUILT_LIB_DIR": "linux_aarch64",
             "GGML_OPENMP":      "OFF",
             "GGML_LLAMAFILE":   "OFF",
-            "GGML_OPENCL":      "OFF",
+            "GGML_OPENCL":      "ON",
             "GGML_HEXAGON":     "ON",
             "LLAMA_OPENSSL":    "OFF"
         }

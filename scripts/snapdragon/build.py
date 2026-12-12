@@ -97,7 +97,8 @@ def get_uid_gid():
 def main():
     logging.basicConfig(level=logging.INFO, format='%(message)s')
     parser = argparse.ArgumentParser(
-        description="Build llama.cpp for Snapdragon using cross-compilation docker containers or natively."
+        description="Build llama.cpp for Snapdragon using cross-compilation docker containers or natively.",
+        allow_abbrev=False,
     )
     parser.add_argument("--target", default="android", help="Compilation target and deployment definition (e.g. android[:serial]/adb[:serial], ubuntu:adb[:serial], linux:[user@]host/lnx:[user@]host/ubuntu:[user@]host, windows/wos) (default: android)")
     parser.add_argument("--build-dir", help="Build directory name (defaults to build-TARGET[-dbg], e.g. build-android)")
@@ -107,7 +108,9 @@ def main():
     parser.add_argument("--preset", help="Override the CMake preset to use")
     parser.add_argument("--debug", action="store_true", help="Build in debug mode (uses -debug presets instead of -release)")
     parser.add_argument("--hex-debug", "--hexagon-debug", action="store_true", help="Enable Hexagon HTP debug output (sets GGML_HEXAGON_HTP_DEBUG=ON)")
-    parser.add_argument("--hex-only", "--hexagon-only", action="store_true", help="Only build and push ggml-hexagon and libggml-htp libraries")
+    backend_group = parser.add_mutually_exclusive_group()
+    backend_group.add_argument("--hexagon-only", "--hex-only", dest="hex_only", action="store_true", help="Enable only Hexagon; build and push ggml-hexagon and libggml-htp libraries (default: both backends)")
+    backend_group.add_argument("--opencl-only", action="store_true", help="Enable only OpenCL; build and push the application package (default: both backends)")
     parser.add_argument("--hex-arch", choices=["v73", "v75", "v79", "v81", "v85", "73", "75", "79", "81", "85"], help="Specific Hexagon DSP architecture to build with --hex-only (default: all)")
 
     # Push options
@@ -186,6 +189,11 @@ def main():
     else:
         logger.warning("Warning: CMakeUserPresets.json not found in docs/backend/snapdragon/.")
 
+    configure_args = [
+        f"-DGGML_HEXAGON={'OFF' if args.opencl_only else 'ON'}",
+        f"-DGGML_OPENCL={'OFF' if args.hex_only else 'ON'}",
+    ]
+
     jobs = args.jobs if args.jobs else os.cpu_count() or 4
 
     hex_arch = None
@@ -206,7 +214,7 @@ def main():
         install_prefix = os.path.join(repo_root, install_dir, "llama.cpp")
 
         # Configure
-        configure_cmd = ["cmake", f"--preset={preset}", hex_debug_arg, "-B", build_dir]
+        configure_cmd = ["cmake", f"--preset={preset}", hex_debug_arg, "-B", build_dir] + configure_args
         logger.info(f"+ {' '.join(configure_cmd)}")
         res = subprocess.run(configure_cmd, cwd=repo_root)
         if res.returncode != 0:
@@ -241,7 +249,7 @@ def main():
 
         target_args = f"--target {' '.join(hex_targets)} " if args.hex_only else ""
         build_sh_cmd = (
-            f"cmake --preset {preset} {hex_debug_arg} -B /workspace/{build_dir} && "
+            f"cmake --preset {preset} {hex_debug_arg} -B /workspace/{build_dir} {shlex.join(configure_args)} && "
             f"cmake --build /workspace/{build_dir} {target_args}-j {jobs} && "
             f"cmake --install /workspace/{build_dir} --prefix {install_prefix_container}"
         )
