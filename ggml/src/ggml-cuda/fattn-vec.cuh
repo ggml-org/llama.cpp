@@ -574,7 +574,7 @@ void ggml_cuda_flash_attn_ext_vec_case_impl(ggml_backend_cuda_context & ctx, ggm
     const int nthreads = ggml_cuda_fattn_vec_get_nthreads_host(cc);
     const int nwarps   = nthreads / WARP_SIZE;
     fattn_kernel_t fattn_kernel = flash_attn_ext_vec<D, cols_per_block, type_K, type_V, use_logit_softcap, false, false>;
-    if constexpr (cols_per_block == 1 && !use_logit_softcap) {
+    if constexpr ((cols_per_block == 1 || cols_per_block == 2) && !use_logit_softcap) {
         if (dst->src[5]) {
             fattn_kernel = flash_attn_ext_vec<D, cols_per_block, type_K, type_V, use_logit_softcap, false, true>;
         }
@@ -599,8 +599,8 @@ void ggml_cuda_flash_attn_ext_vec_case(ggml_backend_cuda_context & ctx, ggml_ten
     float logit_softcap;
     memcpy(&logit_softcap, (const float *) KQV->op_params + 2, sizeof(float));
 
-    // the kv_rows variant exists for one query per sequence without softcap
-    GGML_ASSERT(!dst->src[5] || (Q->ne[1] == 1 && logit_softcap == 0.0f));
+    // the kv_rows variant exists without softcap; the row lists are per slice of queries (Q->ne[3]), as in the tile kernel
+    GGML_ASSERT(!dst->src[5] || logit_softcap == 0.0f);
 
     if (Q->ne[1] == 1) {
         constexpr int cols_per_block = 1;

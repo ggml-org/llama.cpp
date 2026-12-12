@@ -773,11 +773,14 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
         float logit_softcap = 0.0f;
         memcpy(&logit_softcap, (const float *) KQV->op_params + 2, sizeof(float));
 
-        // the vec kernel reads quantized/bf16/f8 K/V in place, the MMA kernel would convert the whole cache to f16
-        // only for K/V pairs with a compiled vec kernel, the f16 fallback of the vec kernel also converts the whole cache
+        // the vec kernel reads quantized/bf16/f8 K/V in place, the MMA kernel converts the whole cache to f16, and the f16 fallback of the vec kernel does too
+        // a prefill over a long cache can make that conversion buffer alone exceed the free memory of small GPUs, so llama-context retries the reserve with the vec kernel forced (LLAMA_FATTN_VEC_ROWS_FORCE=1) when the compute buffer does not fit
+        const char * vec_rows_env = getenv("LLAMA_FATTN_VEC_ROWS_FORCE");
+        const bool vec_rows_force = vec_rows_env != nullptr && atoi(vec_rows_env) != 0;
+
         const bool vec_rows = n_kv % FATTN_KQ_STRIDE == 0 &&
             (K->type != GGML_TYPE_F16 || V->type != GGML_TYPE_F16) && K->type != GGML_TYPE_F32 && V->type != GGML_TYPE_F32 &&
-            Q->ne[1] == 1 && logit_softcap == 0.0f && ggml_cuda_get_fattn_vec_case(Q->ne[0], K->type, V->type) != nullptr;
+            (Q->ne[1] == 1 || vec_rows_force) && logit_softcap == 0.0f && ggml_cuda_get_fattn_vec_case(Q->ne[0], K->type, V->type) != nullptr;
         if (vec_rows) {
             return BEST_FATTN_KERNEL_VEC;
         }

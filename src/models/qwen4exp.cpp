@@ -920,27 +920,38 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     // the raw keys and the persistent pooled slots, see llama_memory_hybrid_idx::mem_idx_stale
     auto kpool_cache = mctx_hyb->get_kpool_access(ctx0, il, idx_dim);
 
-    // pool only the blocks this ubatch completes or regroups
-    ggml_tensor * rows = kpool_cache.gather_key_gate(inp_kpool->new_pool_flat);
-    rows = ggml_reshape_3d(ctx0, rows, idx_dim, kpool, n_new);
+    // pool only the blocks this ubatch completes or regroups, in bounded chunks: a sequence edit can re-pool every block of the cache, and gathering all of them at once would size the compute buffers by the cache length
+    const uint32_t n_pool_cap   = llama_memory_hybrid_idx_kpool_chunk();
+    const int64_t  n_pool_chunk = n_pool_cap == 0 ? n_new : std::min<int64_t>(n_new, n_pool_cap);
+    for (int64_t off = 0; off < n_new; off += n_pool_chunk) {
+        const int64_t n = std::min(n_pool_chunk, n_new - off);
 
-    // mean over the members; kpool is small, so summing slices beats a transpose plus sum_rows
-    ggml_tensor * pooled_new = nullptr;
-    for (int64_t i = 0; i < kpool; ++i) {
-        ggml_tensor * slice = ggml_view_2d(ctx0, rows, idx_dim, n_new, rows->nb[2], i*rows->nb[1]);
-        pooled_new = pooled_new ? ggml_add(ctx0, pooled_new, slice) : ggml_cont(ctx0, slice);
+        ggml_tensor * idxs = ggml_view_1d(ctx0, inp_kpool->new_pool_flat, kpool*n,
+                kpool*off*ggml_element_size(inp_kpool->new_pool_flat));
+        ggml_tensor * rows = kpool_cache.gather_key_gate(idxs);
+        rows = ggml_reshape_3d(ctx0, rows, idx_dim, kpool, n);
+
+        // mean over the members; kpool is small, so summing slices beats a transpose plus sum_rows
+        ggml_tensor * pooled_new = nullptr;
+        for (int64_t i = 0; i < kpool; ++i) {
+            ggml_tensor * slice = ggml_view_2d(ctx0, rows, idx_dim, n, rows->nb[2], i*rows->nb[1]);
+            pooled_new = pooled_new ? ggml_add(ctx0, pooled_new, slice) : ggml_cont(ctx0, slice);
+        }
+        pooled_new = ggml_scale(ctx0, pooled_new, 1.0f/(float) kpool);
+        pooled_new = build_norm(pooled_new, model.layers[il].index_k_norm, nullptr, LLM_NORM_RMS, il);
+
+        ggml_tensor * pos = ggml_view_1d(ctx0, inp_kpool->new_pool_pos, 4*n,
+                4*off*ggml_element_size(inp_kpool->new_pool_pos));
+        pooled_new = ggml_reshape_3d(ctx0, pooled_new, idx_dim, 1, n);
+        pooled_new = build_rope(pooled_new, pos, il);
+        pooled_new = ggml_reshape_2d(ctx0, pooled_new, idx_dim, n);
+        cb(pooled_new, "indexer_pool_k_new", il);
+
+        // the fresh pooled keys go into their rep rows; the older pools come from the rows earlier ubatches wrote
+        ggml_tensor * rep = ggml_view_1d(ctx0, inp_kpool->new_pool_rep, n,
+                off*ggml_element_size(inp_kpool->new_pool_rep));
+        ggml_build_forward_expand(gf, kpool_cache.scatter_pooled(pooled_new, rep));
     }
-    pooled_new = ggml_scale(ctx0, pooled_new, 1.0f/(float) kpool);
-    pooled_new = build_norm(pooled_new, model.layers[il].index_k_norm, nullptr, LLM_NORM_RMS, il);
-
-    pooled_new = ggml_reshape_3d(ctx0, pooled_new, idx_dim, 1, n_new);
-    pooled_new = build_rope(pooled_new, inp_kpool->new_pool_pos, il);
-    pooled_new = ggml_reshape_2d(ctx0, pooled_new, idx_dim, n_new);
-    cb(pooled_new, "indexer_pool_k_new", il);
-
-    // scatter the fresh pooled keys into their rep rows, then gather all n_pool of them by cell:
-    // the older pools come from the rows earlier ubatches wrote
-    ggml_build_forward_expand(gf, kpool_cache.scatter_pooled(pooled_new, inp_kpool->new_pool_rep));
     ggml_tensor * pooled = kpool_cache.gather_pooled(inp_kpool->pool_cells);
     pooled = ggml_reshape_3d(ctx0, pooled, idx_dim, 1, n_pool);
     cb(pooled, "indexer_k", il);
