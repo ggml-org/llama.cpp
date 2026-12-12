@@ -1085,8 +1085,11 @@ static float make_qkx3_quants(int n, int nmax, const float * GGML_RESTRICT x, co
 
 static float make_qp_quants(int n, int nmax, const float * GGML_RESTRICT x, uint8_t * GGML_RESTRICT L, const float * quant_weights) {
     float max = 0;
+    // Zero-weight groups must not set the shared scale.
     for (int i = 0; i < n; ++i) {
-        max = MAX(max, x[i]);
+        if (quant_weights[i] > 0) {
+            max = MAX(max, x[i]);
+        }
     }
     if (max < GROUP_MAX_EPS) { // all zero
         for (int i = 0; i < n; ++i) { L[i] = 0; }
@@ -1094,7 +1097,7 @@ static float make_qp_quants(int n, int nmax, const float * GGML_RESTRICT x, uint
     }
     float iscale = nmax / max;
     for (int i = 0; i < n; ++i) {
-        L[i] = nearest_int(iscale * x[i]);
+        L[i] = nearest_int(MIN(nmax, iscale * x[i]));
     }
     float scale = 1/iscale;
     float best_mse = 0;
@@ -1109,8 +1112,7 @@ static float make_qp_quants(int n, int nmax, const float * GGML_RESTRICT x, uint
         float scale_is = 1/iscale_is;
         float mse = 0;
         for (int i = 0; i < n; ++i) {
-            int l = nearest_int(iscale_is*x[i]);
-            l = MIN(nmax, l);
+            int l = nearest_int(MIN(nmax, iscale_is*x[i]));
             float diff = x[i] - scale_is*l;
             float w = quant_weights[i];
             mse += w*diff*diff;
@@ -1123,8 +1125,7 @@ static float make_qp_quants(int n, int nmax, const float * GGML_RESTRICT x, uint
     float sumlx = 0;
     float suml2 = 0;
     for (int i = 0; i < n; ++i) {
-        int l = nearest_int(iscale * x[i]);
-        l = MIN(nmax, l);
+        int l = nearest_int(MIN(nmax, iscale * x[i]));
         L[i] = l;
         float w = quant_weights[i];
         sumlx += w*x[i]*l;
@@ -1137,8 +1138,7 @@ static float make_qp_quants(int n, int nmax, const float * GGML_RESTRICT x, uint
             float slx = sumlx - w*x[i]*L[i];
             float sl2 = suml2 - w*L[i]*L[i];
             if (slx > 0 && sl2 > 0) {
-                int new_l = nearest_int(x[i] * sl2 / slx);
-                new_l = MIN(nmax, new_l);
+                int new_l = nearest_int(MIN(nmax, x[i] * sl2 / slx));
                 if (new_l != L[i]) {
                     slx += w*x[i]*new_l;
                     sl2 += w*new_l*new_l;
