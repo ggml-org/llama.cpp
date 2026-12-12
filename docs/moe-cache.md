@@ -4,8 +4,12 @@ When the experts of MoE layers stay in host memory (`-cmoe`, `-ncmoe`, `-ot`), t
 
 | Argument | |
 |---|---|
-| `--moe-cache-mib N` | cache size in MiB, split among the GPUs like the layers (default: 0, disabled) |
+| `--moe-cache-mib N` | cache size in MiB (default: 0, disabled). With `--split-mode tensor` this is the total budget across the expert shards. With layer split it is split among the GPUs like the layers. |
 | `--moe-cache-cpu-share F` | share of the cache misses computed on the CPU from the host experts instead of uploaded, once the cache is full (default: 0) |
+
+With `--split-mode tensor`, the host looks up the slots and GGML Meta splits each upload like the model weights. The cache does not use in-graph fills, pin mmap'd experts in place or read them with direct I/O in this mode.
+
+The cache needs the original layout of the host experts. If the loader places them in `CPU_REPACK`, use `--no-repack` and check the reported cache size at startup.
 
 With the CUDA backend and host experts that are loaded into pinned memory (`-lm none`, `-lm mlock`, `-lm dio`), batches of up to 8 tokens look up the cache and copy the missing experts on the device, within the graph, without a round trip to the host per layer. This is used without a CPU share and not with mmap'd experts, also when they are pinned in place; `LLAMA_MOE_CACHE_IN_GRAPH=0` turns it off.
 
@@ -32,6 +36,8 @@ Closer to the limit, the page cache still holds most of the experts used in deco
 
 ## Picking the arguments
 
+Set `--moe-cache-mib` and `--moe-cache-cpu-share` manually with tensor split.
+
 Put the script in front of your server command:
 
 ```bash
@@ -43,5 +49,5 @@ It starts the server 6 times, at two cache sizes × shares 0, 0.5 and 0.95, and 
 From these runs it fits the upload and CPU speeds of the machine, then replays the routing of all the runs through a copy of the cache logic for other sizes and shares. It prints the measured speeds, the predicted t/s and the recommended arguments: the lowest share within 5% of the fastest.
 
 - **Server command:** keep your own arguments (`-t`, `-c`, expert placement, load mode); the speeds and the free device memory depend on them.
-- **`--max-mib N`:** tunes a smaller cache than what fits on the device. The runs in `--out` are reused while the command stays the same, so trying another value is instant.
+- **`--max-mib N`:** tunes a smaller cache than what fits on the device. The runs in `--out` are reused for the same command and calibration sizes.
 - **`--markdown`:** prints Markdown tables to paste in a PR.

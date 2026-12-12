@@ -735,6 +735,244 @@ static bool test_mock() {
         test_mock_memset(false);
 }
 
+static ggml_backend_meta_split_state expert_split(const ggml_tensor * t, void * ud) {
+    if (t->type != GGML_TYPE_Q4_0) {
+        return { GGML_BACKEND_SPLIT_AXIS_MIRRORED, { 0 }, { 1 }, 1 };
+    }
+    if (*static_cast<const bool *>(ud)) {
+        return { GGML_BACKEND_SPLIT_AXIS_1, { 1, 2, 0 }, { 2 }, 1 };
+    }
+    return { GGML_BACKEND_SPLIT_AXIS_0, { 32, 64, 0 }, { 1 }, 1 };
+}
+
+static bool test_meta_experts(ggml_backend_dev_t cpu, bool & fused, bool no_alloc) {
+    static ggml_backend_device limited = *cpu;
+    limited.iface.supports_op = [](ggml_backend_dev_t, const ggml_tensor * op) {
+        return op->op != GGML_OP_MUL_MAT_ID || ggml_nbytes(op->src[0]) <= 1000;
+    };
+    constexpr size_t n_devices = 3;
+    ggml_backend_dev_t devices[n_devices] = { &limited, &limited, &limited };
+    ggml_backend_ptr backend(ggml_backend_dev_init(ggml_backend_meta_device(devices, n_devices, expert_split, &fused), nullptr));
+    auto * buft = ggml_backend_get_default_buffer_type(backend.get());
+    ggml_context_ptr ctx(ggml_init({ 8*ggml_tensor_overhead(), nullptr, true }));
+    auto * bank = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_Q4_0, 96, 6, 6);
+    const size_t slot = bank->nb[2];
+    auto * fit = ggml_view_3d(ctx.get(), bank, 96, 6, 4, bank->nb[1], slot, 0);
+    auto * slice = ggml_view_3d(ctx.get(), bank, 96, 6, 2, bank->nb[1], slot, slot);
+    size_t sizes[n_devices] = {};
+    if (!ggml_backend_meta_buft_add_alloc_sizes(buft, bank, sizes)) {
+        return false;
+    }
+    ggml_backend_buffer_ptr buffer(no_alloc ? ggml_backend_buft_alloc_buffer(buft, 0) :
+        ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), buft));
+    if (!buffer) {
+        return false;
+    }
+    ggml_backend_buffer_set_usage(buffer.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    if (no_alloc) {
+        bank->buffer = fit->buffer = buffer.get();
+    }
+    auto * a = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, 96, 1, 1);
+    auto * ids = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_I32, 1, 1);
+    auto * op_fit = ggml_mul_mat_id(ctx.get(), fit, a, ids);
+    auto * op_over = ggml_mul_mat_id(ctx.get(), bank, a, ids);
+    if (!ggml_backend_supports_op(backend.get(), op_fit) || ggml_backend_supports_op(backend.get(), op_over)) {
+        return false;
+    }
+    // A compatible Meta device uses the weight's split. A different device list needs a full copy.
+    auto mirrored = [](const ggml_tensor *, void *) -> ggml_backend_meta_split_state {
+        return { GGML_BACKEND_SPLIT_AXIS_MIRRORED, { 0 }, { 1 }, 1 };
+    };
+    if (!ggml_backend_dev_supports_op(ggml_backend_meta_device(devices, n_devices, mirrored, nullptr), op_fit) ||
+            ggml_backend_dev_supports_op(ggml_backend_meta_device(devices, 1, mirrored, nullptr), op_fit)) {
+        return false;
+    }
+    if (no_alloc) {
+        return true;
+    }
+    if (sizes[0] >= sizes[1] || sizes[2] != 0) {
+        return false;
+    }
+    for (size_t i = 0; i < n_devices; ++i) {
+        if (sizes[i] != ggml_backend_meta_buffer_get_shard_size(buffer.get(), i)) {
+            return false;
+        }
+    }
+    ggml_backend_buffer_clear(buffer.get(), 0);
+    std::vector<uint8_t> data(2*slot);
+    for (size_t i = 0; i < data.size(); ++i) {
+        data[i] = i % 251 + 1;
+    }
+    ggml_backend_tensor_set_async(backend.get(), bank, data.data(), slot, data.size());
+    ggml_backend_synchronize(backend.get());
+    std::vector<uint8_t> actual(ggml_nbytes(bank));
+    std::vector<uint8_t> expected(actual.size());
+    memcpy(expected.data() + slot, data.data(), data.size());
+    ggml_backend_tensor_get(bank, actual.data(), 0, actual.size());
+    if (actual != expected) {
+        return false;
+    }
+    ggml_backend_tensor_get(slice, actual.data(), 0, data.size());
+    if (memcmp(actual.data(), data.data(), data.size()) != 0) {
+        return false;
+    }
+
+    // Read the two slots from the bank after overwriting only the first one.
+    ggml_backend_tensor_memset(bank, 0x5a, slot, slot);
+    memset(data.data(), 0x5a, slot);
+    memset(actual.data(), 0, data.size());
+    ggml_backend_tensor_get_async(backend.get(), bank, actual.data(), slot, data.size());
+    ggml_backend_synchronize(backend.get());
+    return memcmp(actual.data(), data.data(), data.size()) == 0;
+}
+
+static bool test_meta_single_expert_device(ggml_backend_dev_t cpu, bool no_alloc) {
+    static ggml_backend_device inactive = *cpu;
+    inactive.iface.supports_op = [](ggml_backend_dev_t, const ggml_tensor * op) {
+        return op->op != GGML_OP_MUL_MAT_ID;
+    };
+    auto split = [](const ggml_tensor * t, void *) -> ggml_backend_meta_split_state {
+        return { GGML_BACKEND_SPLIT_AXIS_0, { t->ne[0], 0 }, { 1 }, 1 };
+    };
+    ggml_backend_dev_t devices[] = { cpu, &inactive };
+    ggml_backend_ptr backend(ggml_backend_dev_init(ggml_backend_meta_device(devices, 2, split, nullptr), nullptr));
+    auto * buft = ggml_backend_get_default_buffer_type(backend.get());
+    ggml_context_ptr ctx(ggml_init({ 4*ggml_tensor_overhead(), nullptr, true }));
+    auto * bank = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_Q4_0, 96, 6, 2);
+    ggml_backend_buffer_ptr buffer(no_alloc ? ggml_backend_buft_alloc_buffer(buft, 0) :
+        ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), buft));
+    if (!buffer) {
+        return false;
+    }
+    ggml_backend_buffer_set_usage(buffer.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    if (no_alloc) {
+        bank->buffer = buffer.get();
+    }
+    auto * a = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, 96, 1, 1);
+    auto * ids = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_I32, 1, 1);
+    return ggml_backend_supports_op(backend.get(), ggml_mul_mat_id(ctx.get(), bank, a, ids));
+}
+
+static bool test_meta_empty_shard_padding(ggml_backend_dev_t cpu) {
+    static ggml_backend_device padded = *cpu;
+    static ggml_backend_buffer_type padded_buft = *ggml_backend_cpu_buffer_type();
+    padded_buft.iface.get_alloc_size = [](ggml_backend_buffer_type_t, const ggml_tensor * t) {
+        const int64_t remainder = t->ne[0] % 512;
+        return ggml_nbytes(t) + (ggml_is_quantized(t->type) && remainder ? ggml_row_size(t->type, 512 - remainder) : 0);
+    };
+    padded.iface.get_buffer_type = [](ggml_backend_dev_t) { return &padded_buft; };
+    ggml_backend_dev_t devices[] = { cpu, cpu, &padded };
+    auto split = [](const ggml_tensor * t, void *) -> ggml_backend_meta_split_state {
+        if (t->type == GGML_TYPE_Q4_0) {
+            return { GGML_BACKEND_SPLIT_AXIS_1, { 3, 3, 0 }, { 1 }, 1 };
+        }
+        return { GGML_BACKEND_SPLIT_AXIS_MIRRORED, { 0 }, { 1 }, 1 };
+    };
+    auto * buft = ggml_backend_dev_buffer_type(ggml_backend_meta_device(devices, 3, split, nullptr));
+    for (bool with_scalar : { true, false }) {
+        ggml_context_ptr ctx(ggml_init({ 3*ggml_tensor_overhead(), nullptr, true }));
+        auto * bank = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_Q4_0, 96, 6, 2);
+        size_t sizes[3] = {};
+        if (!ggml_backend_meta_buft_add_alloc_sizes(buft, bank, sizes)) {
+            return false;
+        }
+        ggml_view_3d(ctx.get(), bank, 96, 6, 1, bank->nb[1], bank->nb[2], 0);
+        if (with_scalar) {
+            auto * scalar = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, 1);
+            if (!ggml_backend_meta_buft_add_alloc_sizes(buft, scalar, sizes)) {
+                return false;
+            }
+        }
+        ggml_backend_buffer_ptr buffer(ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), buft));
+        if (!buffer) {
+            return false;
+        }
+        const size_t actual = ggml_backend_meta_buffer_get_shard_size(buffer.get(), 2);
+        if (sizes[2] != actual) {
+            fprintf(stderr, "empty shard: planned %zu bytes, allocated %zu\n", sizes[2], actual);
+            return false;
+        }
+    }
+    return true;
+}
+
+static ggml_backend_meta_split_state dot_split(const ggml_tensor * t, void *) {
+    if (ggml_is_scalar(t)) {
+        return { GGML_BACKEND_SPLIT_AXIS_MIRRORED, { 0 }, { 1 }, 1 };
+    }
+    return { GGML_BACKEND_SPLIT_AXIS_0, { 0, 2, 2 }, { 1 }, 1 };
+}
+
+static bool test_meta_terminal_reduce(ggml_backend_dev_t cpu, bool output_dot) {
+    ggml_backend_dev_t devices[] = { cpu, cpu, cpu };
+    ggml_backend_ptr backend(ggml_backend_dev_init(ggml_backend_meta_device(devices, 3, dot_split, nullptr), nullptr));
+    auto * buft = ggml_backend_get_default_buffer_type(backend.get());
+    ggml_context_ptr weights(ggml_init({ 3*ggml_tensor_overhead(), nullptr, true }));
+    auto * a = ggml_new_tensor_2d(weights.get(), GGML_TYPE_F32, 4, 1);
+    auto * b = ggml_new_tensor_2d(weights.get(), GGML_TYPE_F32, 4, 1);
+    auto * scale = ggml_new_tensor_1d(weights.get(), GGML_TYPE_F32, 1);
+    ggml_backend_buffer_ptr buffer(ggml_backend_alloc_ctx_tensors_from_buft(weights.get(), buft));
+    if (!buffer) {
+        return false;
+    }
+    ggml_backend_buffer_set_usage(buffer.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    const float va[] = { 1, 2, 3, 4 };
+    const float vb[] = { 1, 1, 1, 1 };
+    const float factor = 2.0f;
+    ggml_backend_tensor_set(a, va, 0, sizeof(va));
+    ggml_backend_tensor_set(b, vb, 0, sizeof(vb));
+    ggml_backend_tensor_set(scale, &factor, 0, sizeof(factor));
+    ggml_context_ptr ctx(ggml_init({ 4*ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true }));
+    auto * dot = ggml_mul_mat(ctx.get(), a, b);
+    auto * weight = ggml_mul(ctx.get(), scale, scale);
+    auto * out = ggml_add(ctx.get(), ggml_mul(ctx.get(), dot, weight), weight);
+    if (output_dot) {
+        ggml_set_output(dot);
+    }
+    auto * graph = ggml_new_graph(ctx.get());
+    ggml_build_forward_expand(graph, out);
+
+    ggml_backend_ptr host(ggml_backend_dev_init(cpu, nullptr));
+    ggml_backend_t backends[] = { backend.get(), host.get() };
+    ggml_backend_sched_ptr sched(ggml_backend_sched_new(backends, nullptr, 2, 8, false, false));
+
+    // An inactive rank still needs the mirrored weight after the delayed reduction.
+    if (ggml_backend_sched_graph_compute(sched.get(), graph) != GGML_STATUS_SUCCESS || !ggml_backend_buffer_is_meta(dot->buffer)) {
+        return false;
+    }
+    float value = 0;
+    ggml_backend_tensor_get(out, &value, 0, sizeof(value));
+    if (value != 44.0f) {
+        return false;
+    }
+
+    if (output_dot) {
+        float sum_async = 0;
+        ggml_backend_tensor_get_async(backend.get(), dot, &sum_async, 0, sizeof(sum_async));
+        ggml_backend_synchronize(backend.get());
+        if (sum_async != 10.0f) {
+            return false;
+        }
+    }
+
+    // Split the same graph at the dot product. Every rank now computes the multiplication.
+    const float next_factor = 3.0f;
+    ggml_backend_tensor_set(scale, &next_factor, 0, sizeof(next_factor));
+    float sum = 0;
+    ggml_backend_sched_set_eval_callback(sched.get(), [](ggml_tensor * t, bool ask, void * data) {
+        if (ask) {
+            return t->op == GGML_OP_MUL_MAT;
+        }
+        ggml_backend_tensor_get(t, data, 0, sizeof(float));
+        return true;
+    }, &sum);
+    if (ggml_backend_sched_graph_compute(sched.get(), graph) != GGML_STATUS_SUCCESS) {
+        return false;
+    }
+    ggml_backend_tensor_get(out, &value, 0, sizeof(value));
+    return sum == 10.0f && value == 99.0f;
+}
+
 int main() {
     ggml_backend_load_all();
 
@@ -761,5 +999,27 @@ int main() {
     const bool mock_ok = test_buft(mock_buft()) && test_mock();
     printf("MOCK %s\n", mock_ok ? "PASSED" : "FAILED");
 
-    return n_ok == n_devs && mock_ok ? 0 : 1;
+    bool meta_ok = true;
+    if (auto * cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU)) {
+        static bool fused[] = { false, true };
+        for (bool & f : fused) {
+            for (bool no_alloc : { false, true }) {
+                const bool ok = test_meta_experts(cpu, f, no_alloc);
+                printf("META EXPERTS fused=%d no_alloc=%d %s\n", f, no_alloc, ok ? "PASSED" : "FAILED");
+                meta_ok &= ok;
+            }
+        }
+        for (bool no_alloc : { false, true }) {
+            const bool ok = test_meta_single_expert_device(cpu, no_alloc);
+            printf("META SINGLE EXPERT DEVICE no_alloc=%d %s\n", no_alloc, ok ? "PASSED" : "FAILED");
+            meta_ok &= ok;
+        }
+        const bool reduce = test_meta_terminal_reduce(cpu, false) && test_meta_terminal_reduce(cpu, true);
+        printf("META TERMINAL REDUCE %s\n", reduce ? "PASSED" : "FAILED");
+        meta_ok &= reduce;
+        const bool padding = test_meta_empty_shard_padding(cpu);
+        printf("META EMPTY SHARD PADDING %s\n", padding ? "PASSED" : "FAILED");
+        meta_ok &= padding;
+    }
+    return n_ok == n_devs && mock_ok && meta_ok ? 0 : 1;
 }
