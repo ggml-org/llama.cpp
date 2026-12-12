@@ -809,6 +809,7 @@ User can use the device management in [docs/multi-gpu.md](https://github.com/ggm
 | GGML_SYCL_ENABLE_FLASH_ATTN | 1 (default) or 0| Enable Flash-Attention. It can reduce memory usage. The performance impact depends on the LLM.|
 | GGML_SYCL_ENABLE_OPT | 0 or 1 (default)| Enable optimize features for Intel GPUs. (Recommended to 0 for Intel devices older than Gen 10) |
 | GGML_SYCL_ENABLE_GRAPH | 0 (default) or 1 | Enable running computations through SYCL Graphs feature. Disabled by default because SYCL Graph is still in development, performance depends on model and device. [1.](#sycl-graph-footnote) |
+| GGML_SYCL_GRAPH_WARMUP | 8 (default) or positive integer | Number of consecutive calls with an unchanged graph shape required before a SYCL graph is recorded. Only used with `GGML_SYCL_ENABLE_GRAPH=1`. [2.](#sycl-graph-warmup-footnote) |
 | GGML_SYCL_GRAPH_EVICTION_TIMEOUT | 10 (default) or positive integer | Seconds a cached SYCL graph can go unused before it is evicted. Checked on a sweep that runs every half of this timeout. |
 | GGML_SYCL_ENABLE_HOST_PINNED_MEM | 0 or 1 (default) | Enable host pinned memory to speed up copy data from host to device. When disable it, host memory will common malloc() on CPU. Disable it when use `--load-mode mlock`.|
 | GGML_SYCL_HOST_PINNED_MEM_2G | 0 (default) or 1 | Limit the max memory allocation to be no more than 2GB when enable host pinned memory. USM allocations above 2 GiB take the relaxed/large-allocation path, which serializes H2D copies with compute and prevents copy/compute overlap. It will impact the startup time. Need more test. Depend on `GGML_SYCL_ENABLE_HOST_PINNED_MEM=1`.|
@@ -855,6 +856,15 @@ User can use the device management in [docs/multi-gpu.md](https://github.com/ggm
    To check whether graphs are supported for your workload, enable INFO logging (`-lv 4`) and look for `enabling SYCL graphs` or `disabling SYCL graphs`.
    Support may differ between prefill and decode, so check the status for the phases that matter to you.
    DEBUG logging (`-lv 5`) reports why graphs are disabled.
+
+2. <a id="sycl-graph-warmup-footnote"></a>Recording a graph costs more time than one replay saves, so a graph only pays off when the same graph is used many times in a row.
+   The default of 8 skips graphs that repeat only briefly. There are two scenarios where the default may need tuning:
+
+   1. Prompt processing with a small `--ubatch-size`: for ubatch sizes smaller than 32, it is recommended to use `256 / ubatch`.
+   This prevents recording graphs that will only repeat briefly (the KV length changes every 256 tokens, so the same graph repeats for `256 / ubatch` chunks in a row).
+
+   2. Speculative decoding: with a `--spec-draft-n-max` larger than 8, use at least that option's value.
+   In tests with a draft model, the default of 8 removed most of the slowdown for `--spec-draft-n-max` up to 8.
 
    Then benchmark with your preferred tool, such as `llama-bench`.
    For graph activity details (including reuse), set `GGML_SYCL_DEBUG=1` and look for `[SYCL-GRAPH]` messages.
