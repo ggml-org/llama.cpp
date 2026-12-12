@@ -6,6 +6,7 @@ When the experts of MoE layers stay in host memory (`-cmoe`, `-ncmoe`, `-ot`), t
 |---|---|
 | `--moe-cache-mib N` | cache size in MiB, split among the GPUs like the layers (default: 0, disabled) |
 | `--moe-cache-cpu-share F` | share of the cache misses computed on the CPU from the host experts instead of uploaded, once the cache is full (default: 0) |
+| `--moe-cache-fit` | pick the arguments that are not given, see [Picking the arguments](#picking-the-arguments) |
 
 With the CUDA backend and host experts that are loaded into pinned memory (`-lm none`, `-lm mlock`, `-lm dio`), batches of up to 8 tokens look up the cache and copy the missing experts on the device, within the graph, without a round trip to the host per layer. With a CPU share, the device passes the misses of the CPU to the host from within the graph, and the CPU computes them while the device computes the other experts. This needs all the cached layers on one device and threads (`-t`, `-tb`) that leave at least 2 CPUs free. This is not used with mmap'd experts, also when they are pinned in place; `LLAMA_MOE_CACHE_IN_GRAPH=0` turns it off.
 
@@ -31,6 +32,23 @@ Closer to the limit, the page cache still holds most of the experts used in deco
 - `LLAMA_MOE_CACHE_DIRECT_IO=1` uses direct I/O for the unpinned experts whatever the model size
 
 ## Picking the arguments
+
+`--moe-cache-fit` picks the arguments from the free memory and the CPUs when the model is loaded. An argument that you give is kept. The choices are logged in one block, with a command line that gives the same result.
+
+```bash
+build/bin/llama-server -m model.gguf --moe-cache-fit
+```
+
+| Argument | Choice |
+|---|---|
+| experts in host memory | none and no cache, when the model fits in the free device memory with the margin of `--fit-target`; all of them (as `-cmoe`) otherwise |
+| `--ubatch-size` | `--batch-size` (at most 2048), when the larger compute buffers take at most a quarter of the memory left for the cache; else 1024 by the same test. A prompt uploads the experts that it uses once per ubatch |
+| `--load-mode` | `none`, with the CUDA backend and when the host weights and 4 GiB more fit in the available RAM: the host experts are in pinned memory, which the lookup within the graph needs. `dio` when the RAM cannot hold the file in the page cache next to the pinned copy. Tensors that are read on demand (`--lazy-mode`) are not loaded and do not count |
+| `--moe-cache-cpu-share` | by the part of the host experts that the cache holds. With pinned host experts: 0.75 below a quarter, 0.5 below a half. With mmap'd host experts that fit in the available RAM: 0.9 below a half. 0 from a half on, on an integrated GPU, with other backends, and when the given `--threads` leave fewer than 2 CPUs free |
+| `--threads`, `--threads-batch` | lowered to the number of CPUs minus 2, if they are higher and the CPU share can run within the graph |
+| `--moe-cache-mib` | the free device memory minus the model, the context, the compute buffers and the margin of `--fit-target` |
+
+The CPU share is not measured on the machine: the best value is higher when the RAM is fast against the link to the device, and lower when it is slow. The script below measures it, with the lookup on the host.
 
 Put the script in front of your server command:
 
