@@ -1380,6 +1380,11 @@ static buft_list_t make_cpu_buft_list(const std::vector<llama_device> & devices,
     // function of the device to determine if it would benefit from being stored in a host buffer
     if (!no_host) {
         for (const auto & dev : devices) {
+            // a pinned host buffer gives no benefit on a Vulkan iGPU (shared memory) and large ones make the submit fail
+            if (ggml_backend_dev_type(dev.dev) == GGML_BACKEND_DEVICE_TYPE_IGPU &&
+                strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev.dev)), "Vulkan") == 0) {
+                continue;
+            }
             ggml_backend_buffer_type_t buft = ggml_backend_dev_host_buffer_type(dev.dev);
             if (buft) {
                 buft_list.emplace_back(dev.dev, buft);
