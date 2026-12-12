@@ -648,8 +648,8 @@ class ModernBertModel(BertModel):
         self.gguf_writer.add_add_sep_token(True)
         self._set_vocab_gpt2()
 
-    def get_vocab_base(self) -> tuple[list[str], list[int], str]:
-        tokens, toktypes, tokpre = super().get_vocab_base()
+    def get_vocab_base(self, trust_remote_code: bool = False) -> tuple[list[str], list[int], str]:
+        tokens, toktypes, tokpre = super().get_vocab_base(trust_remote_code=trust_remote_code)
         if tokpre == "mmbert":
             # the added tokens for runs of spaces are never matched by the reference tokenizer
             space = b"\xe2\x96\x81".decode("utf-8")
