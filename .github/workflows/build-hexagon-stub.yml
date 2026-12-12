@@ -39,15 +39,7 @@ concurrency:
 
 jobs:
   ubuntu:
-    strategy:
-      matrix:
-        include:
-          - build: 'x64'
-            os: ubuntu-26.04
-          - build: 'arm64'
-            os: ubuntu-26.04-arm
-
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-26.04-arm
 
     steps:
       - name: Clone
