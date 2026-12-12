@@ -1315,6 +1315,7 @@ struct mtmd_model_loader {
                         hparams.set_default_max_patches();
                     } break;
                     case PROJECTOR_TYPE_HY_V4_FLASH:
+                    case PROJECTOR_TYPE_HY_V4_VL:
                     {
                         hparams.n_merge = 2;
                         hparams.set_image_resize_algo(RESIZE_ALGO_BICUBIC, true); // HF processor replaces lanczos with bicubic
@@ -3973,6 +3974,7 @@ struct mtmd_model_loader {
                     }
                 } break;
             case PROJECTOR_TYPE_HY_V4_FLASH:
+            case PROJECTOR_TYPE_HY_V4_VL:
                 {
                     model.mm_0_w            = get_tensor(mtmd_format(TN_LLAVA_PROJ, 0, "weight"));
                     model.mm_0_b            = get_tensor(mtmd_format(TN_LLAVA_PROJ, 0, "bias"));
@@ -4825,6 +4827,7 @@ int mtmd_model::n_output_tokens_x(const mtmd_image_f32 * img) const {
         case PROJECTOR_TYPE_LFM3VL:
             return (img->nx() / params.patch_size) / 2;
         case PROJECTOR_TYPE_HY_V4_FLASH:
+        case PROJECTOR_TYPE_HY_V4_VL:
             return (img->nx() / params.patch_size) / params.n_merge + 1; // +1 for newline
         case PROJECTOR_TYPE_STEP3VL:
         case PROJECTOR_TYPE_MINICPMV4_6:
@@ -4862,6 +4865,7 @@ int mtmd_model::n_output_tokens_y(const mtmd_image_f32 * img) const {
         case PROJECTOR_TYPE_LFM3VL:
             return (img->ny() / params.patch_size) / 2;
         case PROJECTOR_TYPE_HY_V4_FLASH:
+        case PROJECTOR_TYPE_HY_V4_VL:
             return (img->ny() / params.patch_size) / params.n_merge;
         case PROJECTOR_TYPE_STEP3VL:
         case PROJECTOR_TYPE_MINICPMV4_6:
@@ -5135,6 +5139,7 @@ int mtmd_model::n_output_tokens(const mtmd_image_f32 * img) const {
                 n_patches = (ow + 1) * oh + 2;
             } break;
         case PROJECTOR_TYPE_HY_V4_FLASH:
+        case PROJECTOR_TYPE_HY_V4_VL:
             {
                 int merge = hparams.n_merge;
                 int ow = (img->nx() / patch_size) / merge;
@@ -5391,6 +5396,7 @@ int mtmd_model::n_mmproj_embd() const {
         case PROJECTOR_TYPE_HUNYUANVL:
             return mm_model_proj->ne[1];
         case PROJECTOR_TYPE_HY_V4_FLASH:
+        case PROJECTOR_TYPE_HY_V4_VL:
             return mm_1_w->ne[3];
         case PROJECTOR_TYPE_COGVLM:
             return mm_4h_to_h_w->ne[1];

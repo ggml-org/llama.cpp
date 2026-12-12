@@ -1398,6 +1398,7 @@ struct mtmd_context {
                     image_preproc = std::make_unique<mtmd_image_preprocessor_dyn_size>(models.v.get());
                 } break;
             case PROJECTOR_TYPE_HY_V4_FLASH:
+            case PROJECTOR_TYPE_HY_V4_VL:
                 {
                     if (text_model && pos_type != MTMD_POS_TYPE_MROPE) {
                         throw std::runtime_error("the hy_v4_flash projector needs a text model with M-RoPE rope sections");

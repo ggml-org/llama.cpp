@@ -2553,6 +2553,7 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
             } break;
         case PROJECTOR_TYPE_HUNYUANVL:
         case PROJECTOR_TYPE_HY_V4_FLASH:
+        case PROJECTOR_TYPE_HY_V4_VL:
             {
                 // resize position embedding on CPU, using bilinear with sf=(target+0.1)/n_grid
                 GGML_ASSERT(model.position_embeddings != nullptr);

@@ -2496,6 +2496,10 @@ struct llama_model_hy_v4 : public llama_model_base {
                 float kq_scale,
                 int il) const;
 
+        ggml_tensor * build_rope_mla(ggml_tensor * x, ggml_tensor * pos, int il) const;
+
+        ggml_tensor * build_indexer_rope(ggml_tensor * x, ggml_tensor * pos, int il) const;
+
         // DSA lightning indexer: top-k KV positions for this layer. Only "full" layers compute
         // it, "shared" layers reuse the last preceding full layer result through last_top_k.
         ggml_tensor * build_indexer_top_k(
