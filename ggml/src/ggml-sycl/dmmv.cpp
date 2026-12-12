@@ -1582,7 +1582,6 @@ struct esimd_dmmv_glu_policy {
     ESIMD_INLINE const void * w_a() const { return vgate; }
     ESIMD_INLINE const void * w_b() const { return vup; }
 
-    ESIMD_INLINE int  ngroups(int nrows) const { return nrows; }
     ESIMD_INLINE int  row_a(int g) const { return g; }
     ESIMD_INLINE int  row_b(int g) const { return g; }
     ESIMD_INLINE bool has_b(int, int) const { return true; } // up always contributes
@@ -1685,6 +1684,8 @@ ESIMD_INLINE void dequantize_mul_mat_vec_reorder_esimd(
         dequantize_mul_mat_vec_reorder_esimd_rows<T>(policy, y, num_blocks_per_row, nrows, pa, pb, lmem, it,
                                                      it.get_group(0), 0);
     } else {
+        static_assert(std::is_same_v<Policy, esimd_dmmv_row_pair_policy>,
+                      "staged traits need the local memory and grid of dequantize_mul_mat_vec_reorder_esimd_sycl");
         traits::stage(lmem, it.get_local_id(0));
         it.barrier(sycl::access::fence_space::local_space);
 
@@ -1715,7 +1716,8 @@ static void dequantize_mul_mat_vec_reorder_esimd_sycl(const void *    vx,
                                                       const int       max_workgroups = INT_MAX) {
     GGML_ASSERT(ncols % QK_K == 0);
     constexpr int slm        = esimd_reorder_slm_words<ggml_sycl_esimd::esimd_reorder_q_traits<T>>::value;
-    const int     workgroups = std::min((nrows + 1) / 2, max_workgroups);
+    // only the staged kernel loops over row pairs, the others need one work-group per pair
+    const int     workgroups = slm > 0 ? std::min((nrows + 1) / 2, max_workgroups) : (nrows + 1) / 2;
     stream->submit([&](sycl::handler & h) {
         sycl::local_accessor<float, 1> lmem(sycl::range<1>(slm + GGML_SYCL_DMMV_ESIMD_WG_SIZE * 4), h);
         h.parallel_for(sycl::nd_range<1>(sycl::range<1>((size_t) workgroups * GGML_SYCL_DMMV_ESIMD_WG_SIZE),

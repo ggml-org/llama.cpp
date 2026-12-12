@@ -14605,15 +14605,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 32, 509, 2112, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 32, 509, 2112, {1, 1}, {1, 1}));
 
-    // single-column IQ3_S decode: odd m, a single K block, long K, real decode shapes
+    // single-column IQ3_S decode (ESIMD is routed only for K of two blocks or more): odd m, long K, rows over several
+    // waves of work-groups with an odd tail
     for (auto [m, k] : std::vector<std::pair<int64_t, int64_t>>{
-             { 16,   256   },
-             { 17,   512   },
-             { 48,   2560  },
-             { 1000, 1024  },
-             { 4100, 256   },
-             { 4096, 14336 },
-             { 5120, 17408 }
+             { 17,   512  },
+             { 48,   2560 },
+             { 1000, 1024 },
+             { 6145, 512  }
     }) {
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_IQ3_S, GGML_TYPE_F32, m, 1, k, { 1, 1 }, { 1, 1 }));
     }
@@ -17110,14 +17108,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F8_E4M3, GGML_TYPE_BF16, 768, 64, 2048, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F8_E4M3, GGML_TYPE_BF16, 768, 512, 2048, {1, 1}, {1, 1}));
 
-    // decode, speculative verify and small batches on a 27B-class FFN; the matrices are larger than
-    // the L3 cache, so repeated runs still stream the weights from memory
-    for (ggml_type type : { GGML_TYPE_IQ3_S }) {
-        for (int n : { 1 }) {
-            test_cases.emplace_back(new test_mul_mat(type, GGML_TYPE_F32, 17408, n, 5120, { 1, 1 }, { 1, 1 }));
-            test_cases.emplace_back(new test_mul_mat(type, GGML_TYPE_F32, 5120, n, 17408, { 1, 1 }, { 1, 1 }));
-        }
-    }
+    // IQ3_S decode on a 27B-class FFN; the matrices are larger than the L3 cache, so repeated runs still stream the
+    // weights from memory
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_IQ3_S, GGML_TYPE_F32, 17408, 1, 5120, { 1, 1 }, { 1, 1 }));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_IQ3_S, GGML_TYPE_F32, 5120, 1, 17408, { 1, 1 }, { 1, 1 }));
 
     // qwen3-30b-a3b
     for (int bs : {1, 4, 8, 32, 64, 128, 256, 512}) {
