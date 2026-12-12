@@ -252,6 +252,9 @@ struct common_chat_tool_choice {
 
     bool allows(const std::string & name) const;
 
+    std::string prompt_hint() const;
+    void apply_prompt_hint(common_json & messages) const;
+
     bool is_auto() const { return mode == COMMON_CHAT_TOOL_CHOICE_AUTO; }
     bool is_required() const { return mode == COMMON_CHAT_TOOL_CHOICE_REQUIRED; }
     bool is_none() const { return mode == COMMON_CHAT_TOOL_CHOICE_NONE; }
@@ -292,6 +295,7 @@ struct common_chat_templates_inputs {
     // Parameters below only supported when use_jinja is true
     std::vector<common_chat_tool>         tools;
     common_chat_tool_choice               tool_choice         = COMMON_CHAT_TOOL_CHOICE_AUTO;
+    bool                                  prompt_hints        = true;
     bool                                  parallel_tool_calls = false;
     common_reasoning_format               reasoning_format    = COMMON_REASONING_FORMAT_NONE; // TODO: refactor this to "bool enable_thinking"
     bool                                  enable_thinking     = true;

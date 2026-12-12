@@ -124,3 +124,28 @@ def test_add_generation_prompt(template_name: str, expected_generation_prompt: s
         assert expected_generation_prompt in prompt, f"Expected generation prompt ({expected_generation_prompt}) in content ({prompt})"
     else:
         assert expected_generation_prompt not in prompt, f"Did not expect generation prompt ({expected_generation_prompt}) in content ({prompt})"
+
+
+@pytest.mark.parametrize("server_prompt_hints,default_enabled", [
+    (None, True),
+    ("off", False),
+])
+def test_prompt_hints(server_prompt_hints: Literal['off'] | None, default_enabled: bool, monkeypatch):
+    global server
+    monkeypatch.delenv("LLAMA_ARG_PROMPT_HINTS", raising=False)
+    server.jinja = True
+    server.chat_template_file = "../../../models/templates/Qwen-Qwen3-0.6B.jinja"
+    server.prompt_hints = server_prompt_hints
+    server.start()
+
+    request = {
+        "messages": [{"role": "user", "content": "Say hello."}],
+        "tools": [TEST_TOOL],
+        "tool_choice": "none",
+    }
+    hint = "Tool calling is disabled for this response."
+    for overrides, expected in [({}, default_enabled), ({"prompt_hints": not default_enabled}, not default_enabled)]:
+        res = server.make_request("POST", "/apply-template", data={**request, **overrides})
+        assert res.status_code == 200, res.body
+        prompt = res.body["prompt"]
+        assert (hint in prompt) == expected, prompt

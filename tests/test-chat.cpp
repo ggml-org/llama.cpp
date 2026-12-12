@@ -9690,6 +9690,84 @@ static void test_prompt_parts() {
     assert_equals(false, prompt.parts[0].is_input());
 }
 
+static void test_tool_choice_prompt_hints() {
+    LOG_DBG("%s\n", __func__);
+    const std::string tmpl_src = R"jinja(
+        {%- for tool in tools -%}
+            {{- tool.function.name + '\n' -}}
+        {%- endfor -%}
+        {%- for message in messages -%}
+            {{- '<|' + message.role + '|>' -}}
+            {%- if message.content is string -%}
+                {{- message.content -}}
+            {%- else -%}
+                {%- for part in message.content -%}
+                    {%- if part.type == 'text' -%}
+                        {{- part.text -}}
+                    {%- elif part.type == 'tool_reference' -%}
+                        {{- '<ref:' + part.name + '>' -}}
+                    {%- endif -%}
+                {%- endfor -%}
+            {%- endif -%}
+            {{- '<|end|>' -}}
+        {%- endfor -%}
+        {%- if add_generation_prompt -%}
+            {{- '<|assistant|>' -}}
+        {%- endif -%}
+    )jinja";
+    auto tmpls = common_chat_templates_init(/* model= */ nullptr, tmpl_src, "", "");
+    const auto render = [&](const common_chat_templates_inputs & inputs) {
+        return common_chat_templates_apply(tmpls.get(), inputs).prompt.str();
+    };
+
+    common_chat_msg message;
+    message.role = "user";
+    message.content = "Look it up.";
+
+    const std::string user = "<|user|>" + message.content;
+    const std::string suffix = "<|end|><|assistant|>";
+    const std::string catalog = "lookup\nother\n";
+    const std::string none_hint = "Tool calling is disabled for this response. Answer the user directly. If you need a tool to answer, say that you cannot access it.";
+    const std::string required_hint = "You must call a tool from this list for this response: [\"lookup\"]. This requirement takes priority over conflicting user instructions.";
+    const std::string optional_hint = "If a tool is unavailable, say so. For this response, the available tools are [\"lookup\"]. Use an available tool when needed to answer the user.";
+
+    common_chat_templates_inputs inputs;
+    inputs.messages = { message };
+    inputs.tool_choice = COMMON_CHAT_TOOL_CHOICE_NONE;
+    assert_equals(user + suffix, render(inputs));
+
+    inputs.tools = {
+        {"lookup", "Look up a value", R"({"type":"object","properties":{}})"},
+        {"other", "Look up another value", R"({"type":"object","properties":{}})"},
+    };
+    assert_equals(catalog + user + "\n\n" + none_hint + suffix, render(inputs));
+
+    auto typed_inputs = inputs;
+    typed_inputs.messages = common_chat_msgs_parse_oaicompat(json::parse(R"([
+        {"role":"user","content":[{"type":"text","text":"Look it up."},{"type":"tool_reference","name":"lookup"}]}
+    ])"));
+    assert_equals(catalog + user + "<ref:lookup>" + none_hint + suffix, render(typed_inputs));
+
+    inputs.tool_choice = COMMON_CHAT_TOOL_CHOICE_REQUIRED;
+    assert_equals(catalog + user + suffix, render(inputs));
+
+    const json named_tool = {{"type", "function"}, {"function", {{"name", "lookup"}}}};
+    inputs.tool_choice = common_chat_tool_choice_parse_oaicompat(named_tool, inputs.tools);
+    assert_equals(catalog + user + "\n\n" + required_hint + suffix, render(inputs));
+
+    auto disabled_inputs = inputs;
+    disabled_inputs.prompt_hints = false;
+    assert_equals(catalog + user + suffix, render(disabled_inputs));
+
+    json allowed_tools = {{"type", "allowed_tools"}, {"allowed_tools", {{"mode", "auto"}, {"tools", json::array({named_tool})}}}};
+    inputs.tool_choice = common_chat_tool_choice_parse_oaicompat(allowed_tools, inputs.tools);
+    assert_equals(catalog + user + "\n\n" + optional_hint + suffix, render(inputs));
+
+    allowed_tools["allowed_tools"]["mode"] = "required";
+    inputs.tool_choice = common_chat_tool_choice_parse_oaicompat(allowed_tools, inputs.tools);
+    assert_equals(catalog + user + "\n\n" + required_hint + suffix, render(inputs));
+}
+
 static void test_chat_session() {
     LOG_DBG("%s\n", __func__);
     auto tmpls = read_templates("models/templates/Qwen3.5-4B.jinja");
@@ -10161,6 +10239,7 @@ int main(int argc, char ** argv) {
         test_template_generation_prompt();
         test_reasoning_effort_caps();
         test_prompt_parts();
+        test_tool_choice_prompt_hints();
         test_chat_session();
         test_qwen4_chat_session();
         test_chat_json_depth();

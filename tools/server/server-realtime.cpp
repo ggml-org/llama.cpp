@@ -283,6 +283,7 @@ struct realtime_conversation {
         inputs.messages              = messages;
         inputs.add_generation_prompt = add_generation_prompt;
         inputs.use_jinja             = chat.use_jinja;
+        inputs.prompt_hints          = chat.prompt_hints;
         inputs.enable_thinking       = false;
         inputs.reasoning_format      = chat.reasoning_format;
         inputs.chat_template_kwargs  = chat.chat_template_kwargs;
