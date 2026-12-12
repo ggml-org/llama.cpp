@@ -302,7 +302,7 @@ class ServerProcess:
             server_args.extend(["--chat-template", self.chat_template])
         if self.chat_template_file:
             server_args.extend(["--chat-template-file", self.chat_template_file])
-        if self.prompt_hints is not None:
+        if self.prompt_hints:
             server_args.extend(["--prompt-hints", self.prompt_hints])
         if self.json_schema:
             server_args.extend(["--json-schema", self.json_schema])

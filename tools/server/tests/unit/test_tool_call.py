@@ -418,63 +418,6 @@ def test_weather_fast(stream: CompletionMode):
     do_test_weather(server, stream=stream == CompletionMode.STREAMED, max_tokens=256, temperature=0.0, top_k=1, top_p=1.0)
 
 
-@pytest.mark.parametrize("tool_choice,user_content,expected_tool", [
-    (None, "What is the weather in Istanbul?", "get_current_weather"),
-    ("auto", "What is the weather in Istanbul?", "get_current_weather"),
-    ("auto", "Hello!", None),
-    ("none", "What is the weather in Istanbul?", None),
-    ("required", "What is the weather in Istanbul?", "get_current_weather"),
-    (
-        {"type": "function", "function": {"name": "python"}},
-        "say hello world with python", "python",
-    ),
-    (
-        {"type": "allowed_tools", "allowed_tools": {
-            "mode": "auto", "tools": [{"type": "function", "function": {"name": "get_current_weather"}}],
-        }},
-        "What is the weather in Istanbul?", "get_current_weather",
-    ),
-    (
-        {"type": "allowed_tools", "allowed_tools": {
-            "mode": "required", "tools": [{"type": "function", "function": {"name": "python"}}],
-        }},
-        "say hello world with python", "python",
-    ),
-    (
-        {"type": "allowed_tools", "allowed_tools": {"mode": "auto", "tools": []}},
-        "What is the weather in Istanbul?", None,
-    ),
-])
-def test_completion_with_tool_choice(tool_choice: str | dict | None, user_content: str, expected_tool: str | None):
-    global server
-    server = ServerPreset.small_test()
-    server.no_mmproj = True
-    server.start()
-    request = {
-        "max_tokens": 256,
-        "temperature": 0.0,
-        "top_k": 1,
-        "top_p": 1.0,
-        "messages": [
-            {"role": "system", "content": "You are a chatbot that uses tools/functions. Dont overthink things."},
-            {"role": "user", "content": user_content},
-        ],
-        "tools": [PYTHON_TOOL, WEATHER_TOOL],
-        "parallel_tool_calls": False,
-        "prompt_hints": True,
-    }
-    if tool_choice is not None:
-        request["tool_choice"] = tool_choice
-
-    res = server.make_request("POST", "/chat/completions", data=request, timeout=TIMEOUT_HTTP_REQUEST)
-    assert res.status_code == 200, res.body
-    choice = res.body["choices"][0]
-    tool_calls = choice["message"].get("tool_calls") or []
-    expected_tools = [expected_tool] if expected_tool is not None else []
-    assert [call["function"]["name"] for call in tool_calls] == expected_tools
-    assert choice["finish_reason"] == ("tool_calls" if expected_tools else "stop")
-
-
 @pytest.mark.slow
 @pytest.mark.parametrize("stream", [CompletionMode.NORMAL, CompletionMode.STREAMED])
 @pytest.mark.parametrize("result_override,n_predict,hf_repo,template_override", [

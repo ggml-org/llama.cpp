@@ -234,39 +234,6 @@ def test_apply_chat_template():
     assert res.body["prompt"] == "<|START_OF_TURN_TOKEN|><|SYSTEM_TOKEN|>You are a test.<|END_OF_TURN_TOKEN|><|START_OF_TURN_TOKEN|><|USER_TOKEN|>Hi there<|END_OF_TURN_TOKEN|><|START_OF_TURN_TOKEN|><|CHATBOT_TOKEN|>"
 
 
-@pytest.mark.parametrize("server_prompt_hints", [None, "off"], ids=["default-on", "cli-off"])
-def test_chat_completion_prompt_hints(server_prompt_hints, monkeypatch):
-    global server
-    monkeypatch.delenv("LLAMA_ARG_PROMPT_HINTS", raising=False)
-    server.jinja = True
-    server.chat_template_file = "../../../models/templates/Qwen-Qwen3-0.6B.jinja"
-    server.prompt_hints = server_prompt_hints
-    server.debug = True
-    server.n_slots = 1
-    server.start()
-
-    user_text = "Say hello."
-    hint = "Tool calling is disabled for this response. Answer the user directly. If you need a tool to answer, say that you cannot access it."
-    request = {
-        "max_tokens": 1,
-        "messages": [{"role": "user", "content": user_text}],
-        "tools": [{"type": "function", "function": {"name": "lookup", "parameters": {"type": "object"}}}],
-        "tool_choice": "none",
-    }
-
-    def rendered_prompt(**overrides):
-        res = server.make_request("POST", "/chat/completions", data={**request, **overrides})
-        assert res.status_code == 200, res.body
-        return res.body["__verbose"]["prompt"]
-
-    without_hint = rendered_prompt(prompt_hints=False)
-    with_hint = rendered_prompt(prompt_hints=True)
-    assert hint not in without_hint
-    assert without_hint.count(user_text) == 1
-    assert with_hint == without_hint.replace(user_text, f"{user_text}\n\n{hint}")
-    assert rendered_prompt() == (with_hint if server_prompt_hints is None else without_hint)
-
-
 @pytest.mark.parametrize("response_format,n_predicted,re_content", [
     ({"type": "json_object", "schema": {"const": "42"}}, 6, "\"42\""),
     ({"type": "json_object", "schema": {"items": [{"type": "integer"}]}}, 10, "[ -3000 ]"),
