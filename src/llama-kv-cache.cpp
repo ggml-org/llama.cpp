@@ -330,7 +330,9 @@ llama_kv_cache::llama_kv_cache(
 
             // TODO: investigate if using the smallest rotation matrix is beneficial also for K (similar as for V)
             // ref: https://github.com/ggml-org/llama.cpp/pull/21038#issuecomment-4141323088
-            while (n_embd_head_k_all % (2*n_rot_k) == 0) {
+            // n_embd_head_k_all can be 0 when the cache holds no layers (e.g. an empty indexer sub-cache forced
+            // on by lid rotation) - 0 % x == 0 always, so guard the loop to keep it finite
+            while (n_embd_head_k_all > 0 && n_embd_head_k_all % (2*n_rot_k) == 0) {
                 n_rot_k *= 2;
             }
         }
