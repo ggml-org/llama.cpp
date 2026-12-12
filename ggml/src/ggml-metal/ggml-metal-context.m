@@ -323,7 +323,42 @@ static struct ggml_metal_buffer_id ggml_metal_get_buffer_id(const struct ggml_te
     return ggml_metal_buffer_get_id(buffer->context, t);
 }
 
+static bool ggml_metal_tensor_is_shared(const struct ggml_tensor * t) {
+    if (!t || !t->data) {
+        return false;
+    }
+
+    ggml_backend_buffer_t buffer = t->view_src ? t->view_src->buffer : t->buffer;
+    if (!buffer || !buffer->context) {
+        return false;
+    }
+
+    return ggml_metal_buffer_is_shared((ggml_metal_buffer_t) buffer->context);
+}
+
+static bool ggml_metal_is_idle(ggml_metal_t ctx) {
+    if (ctx->cmd_buf_last == nil) {
+        return true;
+    }
+
+    if ([ctx->cmd_buf_last status] == MTLCommandBufferStatusCompleted) {
+        ggml_metal_synchronize(ctx);
+        return true;
+    }
+
+    return false;
+}
+
 void ggml_metal_set_tensor_async(ggml_metal_t ctx, struct ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
+    if (size == 0) {
+        return;
+    }
+
+    if (ggml_metal_tensor_is_shared(tensor) && ggml_metal_is_idle(ctx)) {
+        memcpy((char *) tensor->data + offset, data, size);
+        return;
+    }
+
     @autoreleasepool {
         // wrap the source data into a Metal buffer
         id<MTLDevice> device = ggml_metal_device_get_obj(ctx->dev);
@@ -370,6 +405,15 @@ void ggml_metal_set_tensor_async(ggml_metal_t ctx, struct ggml_tensor * tensor, 
 }
 
 void ggml_metal_get_tensor_async(ggml_metal_t ctx, const struct ggml_tensor * tensor, void * data, size_t offset, size_t size) {
+    if (size == 0) {
+        return;
+    }
+
+    if (ggml_metal_tensor_is_shared(tensor) && ggml_metal_is_idle(ctx)) {
+        memcpy(data, (const char *) tensor->data + offset, size);
+        return;
+    }
+
     @autoreleasepool {
         id<MTLDevice> device = ggml_metal_device_get_obj(ctx->dev);
         id<MTLBuffer> buf_dst = [device newBufferWithBytesNoCopy:data
@@ -416,6 +460,21 @@ void ggml_metal_get_tensor_async(ggml_metal_t ctx, const struct ggml_tensor * te
 }
 
 bool ggml_metal_cpy_tensor_async(ggml_metal_t ctx_src, ggml_metal_t ctx_dst, const struct ggml_tensor * src, struct ggml_tensor * dst) {
+    const size_t size = ggml_nbytes(src);
+    if (size == 0) {
+        return true;
+    }
+
+    if (ctx_src == ctx_dst &&
+        ggml_metal_tensor_is_shared(src) &&
+        ggml_metal_tensor_is_shared(dst) &&
+        ggml_metal_is_idle(ctx_src)) {
+        if (dst->data != src->data) {
+            memmove(dst->data, src->data, size);
+        }
+        return true;
+    }
+
     @autoreleasepool {
         struct ggml_metal_buffer_id bid_src = ggml_metal_get_buffer_id(src);
         struct ggml_metal_buffer_id bid_dst = ggml_metal_get_buffer_id(dst);
@@ -424,35 +483,42 @@ bool ggml_metal_cpy_tensor_async(ggml_metal_t ctx_src, ggml_metal_t ctx_dst, con
             return false;
         }
 
-        id<MTLCommandQueue> dst_queue = ggml_metal_device_get_queue(ctx_dst->dev);
-        id<MTLCommandBuffer> sync_cmd_buf = [dst_queue commandBuffer];
+        if (ctx_src != ctx_dst) {
+            id<MTLCommandQueue> dst_queue = ggml_metal_device_get_queue(ctx_dst->dev);
+            id<MTLCommandBuffer> sync_cmd_buf = [dst_queue commandBuffer];
 
-        ggml_metal_event_encode_signal(ctx_dst->ev_sync, sync_cmd_buf);
+            ggml_metal_event_encode_signal(ctx_dst->ev_sync, sync_cmd_buf);
 
-        [sync_cmd_buf commit];
+            [sync_cmd_buf commit];
 
-        [ctx_dst->cmd_bufs_ext addObject:sync_cmd_buf];
-        ctx_dst->cmd_buf_last = sync_cmd_buf;
+            [ctx_dst->cmd_bufs_ext addObject:sync_cmd_buf];
+            ctx_dst->cmd_buf_last = sync_cmd_buf;
 
-        [sync_cmd_buf retain];
+            [sync_cmd_buf retain];
+        }
 
         // queue the copy operation into the Metal context
         // this will be queued at the end, after any currently ongoing GPU operations
         id<MTLCommandQueue> queue = ggml_metal_device_get_queue(ctx_src->dev);
         id<MTLCommandBuffer> cmd_buf = [queue commandBuffer];
-        ggml_metal_event_encode_wait(ctx_dst->ev_sync, cmd_buf);
+        if (ctx_src != ctx_dst) {
+            ggml_metal_event_encode_wait(ctx_dst->ev_sync, cmd_buf);
+        }
         id<MTLBlitCommandEncoder> encoder = [cmd_buf blitCommandEncoder];
 
         [encoder copyFromBuffer:bid_src.metal
                    sourceOffset:bid_src.offs
                        toBuffer:bid_dst.metal
               destinationOffset:bid_dst.offs
-                           size:ggml_nbytes(src)];
+                           size:size];
 
         [encoder endEncoding];
 
-        ggml_metal_event_t ev_cpy = ggml_metal_get_ev_cpy(ctx_src);
-        ggml_metal_event_encode_signal(ev_cpy, cmd_buf);
+        ggml_metal_event_t ev_cpy = NULL;
+        if (ctx_src != ctx_dst) {
+            ev_cpy = ggml_metal_get_ev_cpy(ctx_src);
+            ggml_metal_event_encode_signal(ev_cpy, cmd_buf);
+        }
 
         [cmd_buf commit];
 
@@ -465,7 +531,9 @@ bool ggml_metal_cpy_tensor_async(ggml_metal_t ctx_src, ggml_metal_t ctx_dst, con
 
         [cmd_buf retain];
 
-        ggml_metal_event_wait(ctx_dst, ev_cpy);
+        if (ctx_src != ctx_dst) {
+            ggml_metal_event_wait(ctx_dst, ev_cpy);
+        }
 
         return true;
     }
