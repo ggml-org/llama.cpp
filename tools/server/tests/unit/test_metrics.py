@@ -1,3 +1,6 @@
+import re
+import threading
+
 import pytest
 from utils import *
 
@@ -32,6 +35,14 @@ def parse_metrics(text: str) -> dict:
             name, value = line.split(" ", 1)
             assert name in types, f"{name} has no # TYPE line"
             out[name] = (types[name], float(value))
+    return out
+
+
+def parse_errors_total(text: str) -> dict:
+    """parse the labeled series llamacpp:errors_total{type="..."} into {type: int}"""
+    out = {}
+    for m in re.finditer(r'llamacpp:errors_total\{type="([^"]+)"\} (\d+)', text):
+        out[m.group(1)] = int(m.group(2))
     return out
 
 
@@ -225,3 +236,106 @@ def test_metrics_embedding_prompt_is_counted():
     assert metrics["llamacpp:prompt_tokens_total"][1] > 0
     assert metrics["llamacpp:n_decode_total"][1] > 0
     assert metrics["llamacpp:tokens_predicted_total"][1] == 0
+
+
+def test_errors_total_format():
+    global server
+    server.start()
+
+    text = fetch_metrics(server)
+
+    # the metric is a labeled counter
+    assert "# TYPE llamacpp:errors_total counter" in text
+    assert "# HELP llamacpp:errors_total " in text
+
+    # a fresh server reports all six series, all at zero
+    errors_total = parse_errors_total(text)
+    expected = [
+        "context_full",
+        "invalid_batch",
+        "compute_error",
+        "prompt_too_large",
+        "state_restore",
+        "other",
+    ]
+    assert sorted(errors_total) == sorted(expected)
+    for t in expected:
+        assert errors_total[t] == 0, f"{t} should be 0 on a fresh server"
+
+
+def test_errors_total_prompt_too_large():
+    global server
+    # a context smaller than the batch, so the context check fires before the batch-size check
+    server.n_ctx = 128
+    server.n_batch = 4096
+    server.n_ubatch = 4096
+    server.n_slots = 1
+    server.start()
+
+    # the context may be clamped up to a model minimum, so size the prompt from the
+    # server's actual context; a few tokens over it is "too large"
+    n_ctx = server.make_request("GET", "/props").body["default_generation_settings"]["n_ctx"]
+    res = server.make_request("POST", "/completion", data={"prompt": [1] * (n_ctx + 8), "n_predict": 4})
+    assert res.status_code == 400
+
+    errors_total = parse_errors_total(fetch_metrics(server))
+    assert errors_total["prompt_too_large"] == 1
+    for t in ["context_full", "invalid_batch", "compute_error", "state_restore", "other"]:
+        assert errors_total[t] == 0, f"{t} should stay 0"
+
+
+def test_errors_total_context_full_is_per_event():
+    global server
+    # one shared KV pool too small for all the slots to run at once
+    server.kv_unified = True
+    server.n_ctx = 128
+    server.n_batch = 256
+    server.n_slots = 4
+    server.start()
+
+    # the pool may be clamped up to a model minimum, so size the requests from the
+    # server's actual shared context; each wants just over half of it, so any two
+    # running together overflow the pool
+    n_ctx = server.make_request("GET", "/props").body["default_generation_settings"]["n_ctx"]
+    n_predict = max(min(n_ctx // 2, 256), 16)
+
+    n_requests = 4
+    results = [None] * n_requests
+
+    def fire(i):
+        results[i] = server.make_request("POST", "/completion", data={
+            "prompt": f"request {i} the quick brown fox jumps over the lazy dog",
+            "n_predict": n_predict,
+        })
+
+    threads = [threading.Thread(target=fire, args=(i,)) for i in range(n_requests)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=180)
+
+    n_errors = sum(1 for r in results if r is not None and r.status_code == 500)
+    errors_total = parse_errors_total(fetch_metrics(server))
+
+    # the shared pool overflowed while several slots were running, so the same
+    # incident aborted more than one slot
+    assert n_errors >= 2, f"expected at least two aborted slots, got {n_errors}"
+    # the per-event guarantee: one context-full incident counts once, not once
+    # per aborted slot
+    assert errors_total["context_full"] >= 1
+    assert errors_total["context_full"] < n_errors
+
+
+def test_errors_total_other():
+    global server
+    server.start()
+
+    # a prompt given as raw token ids, one outside the vocabulary, is rejected
+    res = server.make_request("POST", "/completion", data={
+        "prompt": [2**30],
+        "n_predict": 4,
+    })
+    assert res.status_code == 400
+
+    errors_total = parse_errors_total(fetch_metrics(server))
+    assert errors_total["other"] == 1

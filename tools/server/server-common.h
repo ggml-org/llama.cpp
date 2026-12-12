@@ -563,6 +563,15 @@ struct server_metrics {
     uint64_t n_draft_verif_steps = 0; // Total draft token verification steps by the target model
     std::vector<uint64_t> n_accepted_per_pos; // Accepted tokens per draft position
 
+    // per-event error counters
+    // a failed decode is one event even if it errors out several slots
+    uint64_t n_err_ctx_full         = 0; // llama_process() ret == 1 after retries, KV cache full
+    uint64_t n_err_invalid_batch    = 0; // llama_process() ret == -1
+    uint64_t n_err_compute          = 0; // llama_process() ret < -1
+    uint64_t n_err_prompt_too_large = 0; // request rejected, prompt does not fit the slot context
+    uint64_t n_err_state_restore    = 0; // prompt cache restore failed, request continues uncached
+    uint64_t n_err_other            = 0; // all other error events
+
     void init() {
         t_start = ggml_time_us();
     }
