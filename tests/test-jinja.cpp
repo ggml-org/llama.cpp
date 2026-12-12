@@ -682,6 +682,13 @@ static void test_expressions(testing & t) {
         "-3"
     );
 
+    // Python integers do not wrap at 64 bits.
+    test_template(t, "unary minus with INT64_MIN",
+        "{{ -n }}",
+        {{"n", INT64_MIN}},
+        g_python_mode ? "9223372036854775808" : "-9223372036854775808"
+    );
+
     test_template(t, "unary plus variable",
         "{{ +n }}",
         {{"n", -3}},

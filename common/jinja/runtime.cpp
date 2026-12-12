@@ -495,7 +495,8 @@ value unary_expression::execute_impl(context & ctx) const {
         return mk_val<value_bool>(!operand_val->as_bool());
     } else if (op.value == "-") {
         if (is_val<value_int>(operand_val)) {
-            return mk_val<value_int>(-operand_val->as_int());
+            const int64_t x = operand_val->as_int();
+            return mk_val<value_int>(x == INT64_MIN ? x : -x);
         } else if (is_val<value_float>(operand_val)) {
             return mk_val<value_float>(-operand_val->as_float());
         } else {
