@@ -153,9 +153,7 @@ struct llama_file::impl {
         }();
 
         if (!ok) {
-            CloseHandle(fp_win32_direct);
-            fp_win32_direct = INVALID_HANDLE_VALUE;
-            alignment = 1;
+            close_direct_io();
             return false;
         }
 
@@ -278,9 +276,7 @@ struct llama_file::impl {
         if (error == ERROR_INVALID_PARAMETER || error == ERROR_INVALID_USER_BUFFER || error == ERROR_NOACCESS) {
             LLAMA_LOG_WARN("%s: file '%s' falling back to buffered I/O due to %s\n",
                            __func__, fname.c_str(), GetErrorMessageWin32(error).c_str());
-            CloseHandle(fp_win32_direct);
-            fp_win32_direct = INVALID_HANDLE_VALUE;
-            alignment = 1;
+            close_direct_io();
             seek(read_offset, SEEK_SET);
             read_raw_unsafe(ptr, len);
             return;
@@ -390,10 +386,16 @@ struct llama_file::impl {
         return fp_win32_direct != INVALID_HANDLE_VALUE && alignment > 1;
     }
 
-    ~impl() {
+    void close_direct_io() {
         if (fp_win32_direct != INVALID_HANDLE_VALUE) {
             CloseHandle(fp_win32_direct);
+            fp_win32_direct = INVALID_HANDLE_VALUE;
         }
+        alignment = 1;
+    }
+
+    ~impl() {
+        close_direct_io();
         if (fp && owns_fp) {
             std::fclose(fp);
         }
@@ -404,7 +406,7 @@ struct llama_file::impl {
 #ifdef __linux__
         // Try unbuffered I/O for read only
         if (use_direct_io && std::strcmp(mode, "rb") == 0) {
-            if (init_fd()) {
+            if (init_fd(fname)) {
                 LLAMA_LOG_INFO("%s: file '%s' opened with direct I/O (alignment: %zu bytes)\n",
                                __func__, fname, alignment);
                 return;
@@ -417,23 +419,21 @@ struct llama_file::impl {
     }
 
 #ifdef __linux__
-    bool init_fd() {
-        fd = open(fname.c_str(), O_RDONLY | O_DIRECT);
-
-        if (fd != -1) {
-            struct stat file_stats{};
-            fstat(fd, &file_stats);
-
-            size = file_stats.st_size;
-            alignment = file_stats.st_blksize;
-
-            off_t ret = lseek(fd, 0, SEEK_SET);
-            if (ret == -1) {
-                throw std::runtime_error(format("seek error: %s", strerror(errno)));
-            }
-            return true;
+    bool init_fd(const char * path, off_t offset = 0) {
+        fd = open(path, O_RDONLY | O_DIRECT | O_CLOEXEC);
+        if (fd == -1) {
+            return false;
         }
-        return false;
+
+        struct stat st{};
+        if (fstat(fd, &st) != 0 || lseek(fd, offset, SEEK_SET) == -1) {
+            close(fd);
+            fd = -1;
+            return false;
+        }
+        size = st.st_size;
+        alignment = st.st_blksize;
+        return true;
     }
 #endif
 
@@ -513,10 +513,10 @@ struct llama_file::impl {
                         LLAMA_LOG_WARN("%s: file '%s' falling back to buffered I/O due to %s\n",
                                        __func__, fname.c_str(), strerror(errno));
                         const size_t read_offset = tell();
-                        close(fd);
-                        fd = -1;
-                        alignment = 1;
-                        init_fp("rb");
+                        close_direct_io();
+                        if (!fp) {
+                            init_fp("rb");
+                        }
                         seek(read_offset, SEEK_SET);
                         read_raw_unsafe(static_cast<char *>(ptr) + bytes_read, to_read);
                         return;
@@ -617,10 +617,17 @@ struct llama_file::impl {
         return fd != -1 && alignment > 1;
     }
 
-    ~impl() {
+    void close_direct_io() {
         if (fd != -1) {
             close(fd);
-        } else if (fp && owns_fp) {
+            fd = -1;
+        }
+        alignment = 1;
+    }
+
+    ~impl() {
+        close_direct_io();
+        if (fp && owns_fp) {
             std::fclose(fp);
         }
     }
@@ -651,6 +658,33 @@ size_t llama_file::size() const { return pimpl->size; }
 
 size_t llama_file::read_alignment() const { return pimpl->read_alignment(); }
 bool llama_file::has_direct_io() const { return pimpl->has_direct_io(); }
+
+bool llama_file::try_direct_io(const llama_files & files) {
+#if defined(__linux__) || defined(_WIN32)
+    for (size_t i = 0; i < files.size(); ++i) {
+        auto & file = *files[i];
+        GGML_ASSERT(!file.has_direct_io());
+        // Reopen the original file object even if the pathname has changed.
+#ifdef _WIN32
+        DWORD error;
+        const bool ok = file.pimpl->owns_fp && file.pimpl->init_direct_io(error);
+#else
+        const auto path = "/proc/self/fd/" + std::to_string(file.file_id());
+        const bool ok = file.pimpl->owns_fp && file.pimpl->init_fd(path.c_str(), file.tell());
+#endif
+        if (!ok) {
+            while (i > 0) {
+                files[--i]->pimpl->close_direct_io();
+            }
+            return false;
+        }
+    }
+    return !files.empty();
+#else
+    GGML_UNUSED(files);
+    return false;
+#endif
+}
 
 const char * llama_file::path() const { return pimpl->fname.c_str(); }
 

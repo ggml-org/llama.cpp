@@ -996,6 +996,7 @@ struct llama_model {
 
     // list of devices used in this model
     std::vector<llama_device> devices;
+    bool split_across_rpc_servers = false;
 
     // the model files memory mapped in host memory
     struct mapping {
