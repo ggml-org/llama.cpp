@@ -1674,9 +1674,24 @@ json oaicompat_chat_params_parse(
         } else if (!reasoning_effort.empty()) {
             const auto rejected = caps.at("reasoning_effort_rejected").get<std::vector<std::string>>();
             if (std::find(rejected.begin(), rejected.end(), reasoning_effort) != rejected.end()) {
-                throw std::invalid_argument("reasoning_effort \"" + reasoning_effort + "\" is not supported by the chat template, supported levels: " + string_join(levels, ", "));
+                // "none" and "off" are handled above and always work, so list them too
+                auto supported = levels;
+                for (const std::string off : { "none", "off" }) {
+                    if (std::find(supported.begin(), supported.end(), off) == supported.end()) {
+                        supported.push_back(off);
+                    }
+                }
+                throw std::invalid_argument("reasoning_effort \"" + reasoning_effort + "\" is not supported by the chat template, supported levels: " + string_join(supported, ", "));
             }
             inputs.chat_template_kwargs["reasoning_effort"] = json(reasoning_effort).dump();
+        }
+    }
+
+    // reasoning_effort=off as a template kwarg also disables thinking; some templates (e.g. Qwen4) reject it with enable_thinking=true
+    if (enable_thinking_kwarg.empty()) {
+        auto reasoning_effort_kwarg = json_value(inputs.chat_template_kwargs, "reasoning_effort", std::string(""));
+        if (reasoning_effort_kwarg == "\"off\"" || reasoning_effort_kwarg == "\"none\"") {
+            inputs.enable_thinking = false;
         }
     }
 
