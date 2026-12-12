@@ -1712,6 +1712,17 @@ See [OpenAI Responses API documentation](https://platform.openai.com/docs/api-re
 
 `extra_params`: llama.cpp parameters that the Responses API has no field for, such as `seed`, `min_p` or `repeat_penalty`, as an object (e.g. `{"seed": 42, "min_p": 0.05}`). Its keys are merged into the converted request and behave as on `/v1/chat/completions`.
 
+When generation hits a limit, the response has `status: "incomplete"` with `incomplete_details.reason` set to one of:
+
+| `incomplete_details.reason` | Return Conditions | Interoperability |
+| --- | --- | --- |
+| `max_output_tokens` | The output token budget was exhausted | OpenAI-defined |
+| `context_limit` | The context window reached limit (when context shifting disabled) | llama.cpp extension |
+| `indentation_limit` | A generated line fell below `n_indent` | llama.cpp extension |
+| `time_limit` | Generation reached a newline after exceeding `t_max_predict_ms` | llama.cpp extension |
+
+The llama.cpp-specific extensions are not part of OpenAI's `incomplete_details.reason` enum. Clients that strictly validate that enum must allow these values when using this endpoint.
+
 *Examples:*
 
 You can use either Python `openai` library with appropriate checkpoints:
