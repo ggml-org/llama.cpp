@@ -1835,17 +1835,35 @@ void common_threadpools::init(llama_context * ctx, const common_params & params)
     struct ggml_threadpool_params tpp =
             ggml_threadpool_params_from_cpu_params(params.cpuparams);
 
-    // each pool needs to match the respective n_threads exactly
-    // see: https://github.com/ggml-org/llama.cpp/pull/27138#issuecomment-5332307332
     if (!ggml_threadpool_params_match(&tpp, &tpp_batch)) {
-        threadpool_batch = ggml_threadpool_new_fn(&tpp_batch);
-        if (!threadpool_batch) {
-            COM_WRN("batch threadpool create failed : n_threads %d\n", tpp_batch.n_threads);
-            return;
+        // a team size mismatch alone can share the larger pool
+        // the graph carries the active team size, so extra workers do not join the smaller graph
+        ggml_threadpool_params tpp_larger = tpp_batch.n_threads > tpp.n_threads ? tpp_batch : tpp;
+        ggml_threadpool_params tpp_smaller = tpp_batch.n_threads > tpp.n_threads ? tpp : tpp_batch;
+        tpp_smaller.n_threads = tpp_larger.n_threads;
+
+        bool has_cpumask = false;
+        for (int i = 0; i < GGML_MAX_N_THREADS; i++) {
+            if (tpp.cpumask[i]) {
+                has_cpumask = true;
+                break;
+            }
         }
 
-        // start the non-batch threadpool in the paused state
-        tpp.paused = true;
+        // strict placement pins workers by pool index; keep explicit masks on separate pools too
+        if (!tpp.strict_cpu && !has_cpumask && ggml_threadpool_params_match(&tpp_smaller, &tpp_larger)) {
+            COM_INF("shared threadpool for decode (%d) and batch (%d) threads\n", tpp.n_threads, tpp_batch.n_threads);
+            tpp = tpp_larger;
+        } else {
+            threadpool_batch = ggml_threadpool_new_fn(&tpp_batch);
+            if (!threadpool_batch) {
+                COM_WRN("batch threadpool create failed : n_threads %d\n", tpp_batch.n_threads);
+                return;
+            }
+
+            // start the non-batch threadpool in the paused state
+            tpp.paused = true;
+        }
     }
 
     threadpool = ggml_threadpool_new_fn(&tpp);
