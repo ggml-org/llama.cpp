@@ -98,14 +98,14 @@ static decision2_rows decision2_get_rows(const llama_ubatch & ubatch) {
 }
 
 // no decision order (e.g. reserve): use the max number of options
-static size_t decision2_n_options(const llama_ubatch & ubatch, uint32_t n_outputs) {
-    return ubatch.span ? decision2_get_rows(ubatch).options.size() : std::max<uint32_t>(n_outputs, 1);
+static size_t decision2_n_options(const llama_ubatch & ubatch, uint32_t n_outputs, uint32_t n_spans) {
+    return ubatch.span ? decision2_get_rows(ubatch).options.size() : std::max<uint32_t>(std::min(n_outputs, n_spans), 1);
 }
 
 class llama_model_vllm_decision2::input_decision : public llm_graph_input_i {
 public:
-    input_decision(const llama_ubatch & ubatch, uint32_t n_outputs) :
-        n_tokens(ubatch.n_tokens), n_options(decision2_n_options(ubatch, n_outputs)) {}
+    input_decision(const llama_ubatch & ubatch, uint32_t n_outputs, uint32_t n_spans) :
+        n_tokens(ubatch.n_tokens), n_options(decision2_n_options(ubatch, n_outputs, n_spans)) {}
 
     void set_input(const llama_ubatch * ubatch) override {
         auto rows = decision2_get_rows(*ubatch);
@@ -129,7 +129,8 @@ public:
 
     bool can_reuse(const llm_graph_params & params) override {
         // the values are computed again in set_input(), only the shapes must match
-        return params.ubatch.n_tokens == (uint32_t) n_tokens && decision2_n_options(params.ubatch, params.n_outputs) == n_options;
+        const uint32_t n_spans = llm_graph_n_spans(params.cparams, params.ubatch.n_tokens);
+        return params.ubatch.n_tokens == (uint32_t) n_tokens && decision2_n_options(params.ubatch, params.n_outputs, n_spans) == n_options;
     }
 
     ggml_tensor * options     = nullptr; // I32 [n_options]
@@ -143,7 +144,7 @@ public:
 
 llama_model_vllm_decision2::graph::graph(const llm_graph_params & params) :
     llama_model_qwen3::graph(params, no_build()), model(static_cast<const llama_model_vllm_decision2 &>(*params.model)) {
-    auto inp_decision_ptr = std::make_unique<input_decision>(ubatch, n_outputs);
+    auto inp_decision_ptr = std::make_unique<input_decision>(ubatch, n_outputs, llm_graph_n_spans(cparams, ubatch.n_tokens));
     auto * inp_decision   = inp_decision_ptr.get();
     res->add_input(std::move(inp_decision_ptr));
 
