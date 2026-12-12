@@ -16,10 +16,3 @@ export function normalizeFloatingPoint(value: unknown): unknown {
 		? Math.round(value * PRECISION_MULTIPLIER) / PRECISION_MULTIPLIER
 		: value;
 }
-
-/**
- * Type-safe version that only accepts numbers
- */
-export function normalizeNumber(value: number): number {
-	return Math.round(value * PRECISION_MULTIPLIER) / PRECISION_MULTIPLIER;
-}

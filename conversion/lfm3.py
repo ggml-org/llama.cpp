@@ -197,6 +197,9 @@ class LFM3VLVisionMixin(MmprojModel):
         size = self.preprocessor_config["size"]
         self.gguf_writer.add_vision_min_pixels(size["shortest_edge"])
         self.gguf_writer.add_vision_max_pixels(size["longest_edge"])
+        # d1 bounds the pictures before the processor, bicubic (d1 media.py cap_pixels)
+        if (d1_max_pixels := self.global_config.get("d1_vision_max_pixels")) is not None:
+            self.gguf_writer.add_vision_image_input_max_pixels(d1_max_pixels)
         # PIL resample enum, the torchvision backend has no lanczos
         resample = self.preprocessor_config["resample"]
         resize_algo = {2: "bilinear", 3: "bicubic"}.get(resample)

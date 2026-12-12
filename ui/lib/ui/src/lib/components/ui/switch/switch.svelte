@@ -115,7 +115,7 @@
 	bind:checked
 	bind:ref
 	class={cn(
-		'peer group/switch inline-flex h-4.5 w-9 px-[1.5px] data-[size=md]:px-0.5 data-[size=lg]:px-0.75 data-[size=md]:h-5.5 data-[size=md]:w-11 data-[size=lg]:h-7 data-[size=lg]:w-14 shrink-0 cursor-pointer touch-pan-y items-center rounded-full border border-transparent bg-(--surface-muted) shadow-(--elevation-inset) transition-all outline-none focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 disabled:cursor-not-allowed disabled:opacity-50 data-[state=checked]:bg-fill-info',
+		'peer group/switch inline-flex h-4.5 w-9 px-[1.5px] data-[size=md]:px-0.5 data-[size=lg]:px-0.75 data-[size=md]:h-5.5 data-[size=md]:w-11 data-[size=lg]:h-7 data-[size=lg]:w-14 shrink-0 cursor-pointer touch-pan-y items-center rounded-full border border-transparent bg-(--line-control) shadow-(--elevation-inset) transition-all outline-none focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 disabled:cursor-not-allowed disabled:opacity-50 data-[state=checked]:bg-fill-info',
 		dragProgress !== null && 'transition-none',
 		className
 	)}
@@ -123,7 +123,7 @@
 	data-slot="switch"
 	style={dragProgress === null
 		? undefined
-		: `background-color: color-mix(in oklab, var(--fill-info) ${dragProgress}%, var(--surface-muted));`}
+		: `background-color: color-mix(in oklab, var(--fill-info) ${dragProgress}%, var(--line-control));`}
 	{disabled}
 	{...restProps}
 	onclickcapture={handleClickCapture}

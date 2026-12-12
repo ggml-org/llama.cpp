@@ -120,7 +120,7 @@ static bool sparse_fa_applicable(const ggml_tensor * dst, int64_t & n_kv_g_out) 
     const ggml_tensor * V    = dst->src[2];
     const ggml_tensor * mask = dst->src[3];
 
-    if (!Q || !K || !V || !mask) {
+    if (!Q || !K || !V || !mask || ggml_flash_attn_ext_has_bias(dst)) {
         return false;
     }
 

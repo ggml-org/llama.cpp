@@ -1,6 +1,8 @@
 #include "cl-common.h"
 #include "ops.h"
 
+#include <fstream>
+
 std::string read_file(const std::string &path) {
     std::ifstream ifs(path);
     if (!ifs) {
@@ -46,7 +48,7 @@ cl_program build_program_from_source_ex(cl_context ctx, cl_device_id dev, const 
         const bool transient = (err == CL_OUT_OF_HOST_MEMORY || err == CL_OUT_OF_RESOURCES);
         if (retry_queue && transient && attempt + 1 < max_attempts) {
             clReleaseProgram(p);
-            GGML_LOG_WARN("ggml_opencl: transient compile failure (err=%d)%s%s — clFinish + retry (%d/%d)\n",
+            GGML_LOG_WARN("ggml_opencl: transient compile failure (err=%d)%s%s - clFinish + retry (%d/%d)\n",
                 err, tag ? " building " : "", tag ? tag : "", attempt + 2, max_attempts);
             clFinish(retry_queue);  // drain in-flight ops holding driver host-heap
             continue;
@@ -127,7 +129,7 @@ bool use_adreno_bin_kernels(ggml_backend_opencl_context * backend_ctx) {
 }
 
 #ifdef GGML_OPENCL_USE_ADRENO_KERNELS
-void transpose_2d(
+static void transpose_2d(
     ggml_backend_opencl_context * backend_ctx,
     cl_kernel kernel,
     cl_mem src, cl_mem dst, size_t size,
@@ -209,6 +211,9 @@ void transpose_2d_as_32b(
 std::vector<ggml_backend_device> g_ggml_backend_opencl_devices;
 std::vector<std::unique_ptr<ggml_backend_opencl_device_context>> g_ggml_backend_opencl_dev_ctxs;
 
+// Synchronizes the 'backend_ctx's device with others so that commands
+// enqueued to it won't start until commands in the other devices have
+// completed.
 void sync_with_other_backends(ggml_backend_opencl_context * backend_ctx) {
     if (g_ggml_backend_opencl_devices.size() < 2) {
         return; // No other devices to synchronize with.
@@ -298,9 +303,6 @@ cl_mem ggml_cl_img_pool_get_or_create(
     return img;
 }
 
-// True if two tensors share a device buffer with overlapping byte ranges. The pool
-// allocator may place a fused op's output over a sequentially-dead input (safe for the
-// original separate kernels, but a read/write race inside one fused kernel).
 bool use_adreno_kernels(const ggml_backend_opencl_context *backend_ctx, const ggml_tensor *tensor) {
     int64_t threshold_ne0 = 512;
     int64_t threshold_ne1 = 512;
@@ -587,11 +589,11 @@ bool enable_adreno_trans_weight(const ggml_backend_opencl_context *backend_ctx, 
     return ((elem_num < 128 * 1024 * 1024) && adreno_kernel && shape_ok);  // max element num: 2**27
 }
 
-inline bool tiled_gemv_default_on(const ggml_backend_opencl_context *backend_ctx) {
+static inline bool tiled_gemv_default_on(const ggml_backend_opencl_context *backend_ctx) {
     return backend_ctx && (backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E ||
                            backend_ctx->adreno_gen == ADRENO_GPU_GEN::A8X);
 }
-inline bool q6k_gemv_tiled_enabled(const ggml_backend_opencl_context *backend_ctx) {
+static inline bool q6k_gemv_tiled_enabled(const ggml_backend_opencl_context *backend_ctx) {
     static const char * e = std::getenv("GGML_OPENCL_Q6K_GEMV_TILED");
     if (e && e[0] != '\0') {
         return e[0] != '0';
@@ -603,7 +605,7 @@ bool use_q6k_tiled(const ggml_backend_opencl_context *backend_ctx, const ggml_te
            tensor->ne[1] >= 32768 && tensor->ne[1] % 64 == 0 &&
            use_adreno_kernels(backend_ctx, tensor);
 }
-inline bool q4k_gemv_tiled_enabled(const ggml_backend_opencl_context *backend_ctx) {
+static inline bool q4k_gemv_tiled_enabled(const ggml_backend_opencl_context *backend_ctx) {
     if (!backend_ctx->has_integer_dot) {
         return false;
     }
@@ -888,16 +890,7 @@ void load_cl_kernels(ggml_backend_opencl_context * backend_ctx) {
     ggml_cl_load_kernels_mul_mat_id(backend_ctx);
     ggml_cl_load_kernels_mul_mat_adreno(backend_ctx);
     ggml_cl_load_kernels_unary_ext(backend_ctx);
-    ggml_cl_load_kernels_nop(backend_ctx);
-    ggml_cl_load_kernels_dup(backend_ctx);
-    ggml_cl_load_kernels_cont(backend_ctx);
-    ggml_cl_load_kernels_reshape(backend_ctx);
-    ggml_cl_load_kernels_view(backend_ctx);
-    ggml_cl_load_kernels_permute(backend_ctx);
-    ggml_cl_load_kernels_transpose(backend_ctx);
-    ggml_cl_load_kernels_set(backend_ctx);
     ggml_cl_load_kernels_flash_attn(backend_ctx);
-    ggml_cl_load_kernels_unpack(backend_ctx);
     GGML_LOG_CONT("\n");
     backend_ctx->kernels_loaded = true;
 }

@@ -1,0 +1,7 @@
+# Instructions for ui/lib/voice
+
+These add to the repository's [AGENTS.md](../../../AGENTS.md) for Llama Voice: microphone capture, live levels, transcription and the recorder the chat's voice messages and dictation run on.
+
+- **Safari forgets a microphone grant; the page cannot keep it.** With a site on "Ask", WebKit keeps an Allow only for the loaded page: a reload or a relaunch of a Dock or Home Screen web app drops it, and so does 10 minutes without a capture. A Home Screen web app on iOS asks again on every launch. Only the browser's own setting for the site (Allow) makes it last; no code here can.
+- **Without a press, WebKit asks sooner.** A `getUserMedia` call outside a user gesture is granted only within a minute (on iOS) of the last capture, while `navigator.permissions.query` keeps answering `granted` for as long as the page holds the grant, as if a press were coming. So anything that opens the microphone ahead of a press (`MicrophoneWarmup`) checks `microphoneAllowedWithoutPress`, which in WebKit also needs a microphone let go moments ago (`stopStream` records when), or the prompt appears on a hover.
+- **A press keeps its gesture through promises.** WebKit carries the gesture of a click or a mouse press through awaited promises and `enumerateDevices`, so a recording may resolve its device and options before it calls `getUserMedia`. Anything else in between, such as a timer or a network round trip, may drop it.

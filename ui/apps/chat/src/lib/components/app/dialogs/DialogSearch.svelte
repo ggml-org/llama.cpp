@@ -3,7 +3,9 @@
 	import {
 		Archive,
 		ArrowDown,
+		ArrowLeft,
 		ArrowUp,
+		ChevronDown,
 		CornerDownLeft,
 		Loader2,
 		MessageSquare,
@@ -20,18 +22,18 @@
 		CONVERSATION_SEARCH_HUB_LIMIT,
 		CONVERSATION_SEARCH_MATCH_LIMIT,
 		CONVERSATION_SEARCH_RECENT_LIMIT,
+		CONVERSATION_SEARCH_SECTION_LIMIT,
 		DISCOVER_ICON,
 		ICON_CLASS_DEFAULT,
 		ICON_CLASS_SM,
 		ICON_CLASS_XS,
-		SETTINGS_KEYS,
 		SETTINGS_SEARCH_TEXT,
 		SETTINGS_SECTION_SLUGS,
 		settingsChatSections,
 		settingsSearchSections,
 		SIDEBAR_ACTIONS_ITEMS
 	} from '#lib/constants/index.ts';
-	import { KeyboardKey, SidebarAction } from '#lib/enums/index.ts';
+	import { KeyboardKey, SidebarAction, ToolSource } from '#lib/enums/index.ts';
 	import { useDebouncedSearch } from '#lib/hooks/use-debounced-search.svelte.ts';
 	import {
 		type ConversationContentMatch,
@@ -39,13 +41,12 @@
 		HuggingFaceService
 	} from '#lib/services/index.ts';
 	import { RouterService } from '#lib/services/router.service.ts';
-	import { agenticMode } from '#lib/stores/agentic-mode.svelte.ts';
+	import { agentMode } from '#lib/stores/agent-mode.svelte.ts';
 	import {
 		conversationsStore,
 		deviceStore,
 		modelsDiscoverStore,
 		serverStore,
-		settingsStore,
 		toolsStore,
 		uiStore
 	} from '#lib/stores/index.ts';
@@ -98,6 +99,10 @@
 		entries: SearchEntry[];
 		/** Renders a toggle under the entries, revealing the chats filed away in the archive. */
 		archivedToggle?: boolean;
+		/** Whether the category has more results than it shows beside the others. */
+		hasMore?: boolean;
+		/** What "Show more" holds on to; the title changes with the query, this does not. */
+		id: string;
 		/** Results still on their way; the section shows while they load. */
 		loading?: boolean;
 		title: string;
@@ -110,6 +115,8 @@
 	let inputRef = $state<HTMLInputElement | null>(null);
 	/** The Hub repo picked from the results, shown in place of them. */
 	let selectedModel = $state<SearchEntry | null>(null);
+	/** The category "Show more" opened, alone; without it every category shows its top few. */
+	let expandedSection = $state<string | null>(null);
 
 	const needle = $derived(query.trim().toLowerCase());
 	const limit = $derived(
@@ -171,18 +178,24 @@
 		if (!hasArchivedMatches) showArchived = false;
 	});
 
+	// a category opened on its own gives up no room to its neighbours, so it lists all it has
 	const chatEntries = $derived(
 		titleMatches
 			.filter((conversation) => !conversation.archived)
-			.slice(0, limit)
+			.slice(0, expandedSection === 'chats' ? titleMatches.length : limit)
 			.map((conversation) => chatEntry(conversation))
 	);
 
-	const archivedEntries = $derived(
-		showArchived
-			? archivedMatchConversations.slice(0, limit).map((conversation) => chatEntry(conversation))
-			: []
-	);
+	// opened on their own, or with the chats, the archived chats list all they have
+	const archivedEntries = $derived.by((): SearchEntry[] => {
+		if (!showArchived) return [];
+
+		const all = expandedSection === 'chats' || expandedSection === 'archived';
+
+		return archivedMatchConversations
+			.slice(0, all ? archivedMatchConversations.length : limit)
+			.map((conversation) => chatEntry(conversation));
+	});
 
 	// chats found by what was said in them, not by their title; scanned once typing settles
 	let contentMatches = $state.raw<ConversationContentMatch[]>([]);
@@ -254,14 +267,28 @@
 		inputRef?.focus();
 	}
 
-	const suggestedEntries = $derived.by((): SearchEntry[] =>
-		isDiscoverEnabled && needle
-			? modelsDiscoverStore.catalogModels
-					.filter((model) => matches(model.id))
-					.slice(0, limit)
-					.map((model) => modelEntry(model, 'suggested'))
-			: []
-	);
+	/** One category on its own, to read past the few it shows beside the others. */
+	function showSection(id: string) {
+		expandedSection = id;
+		highlighted = 0;
+	}
+
+	/** Back from a single category to the top results of every one. */
+	function collapseSection() {
+		expandedSection = null;
+		highlighted = 0;
+		inputRef?.focus();
+	}
+
+	const suggestedEntries = $derived.by((): SearchEntry[] => {
+		if (!isDiscoverEnabled || !needle) return [];
+
+		const inCatalog = modelsDiscoverStore.catalogModels.filter((model) => matches(model.id));
+
+		return inCatalog
+			.slice(0, expandedSection === 'suggested' ? inCatalog.length : limit)
+			.map((model) => modelEntry(model, 'suggested'));
+	});
 
 	// the dialog keeps its own results: the Discover search stays as it was
 	let hubResults = $state.raw<HfModelInfo[]>([]);
@@ -353,13 +380,12 @@
 		const found = searchSettingsSections(
 			settingsSearchSections({
 				apiKeyRequired: serverStore.asksForApiKey !== false,
-				chatsGetTools: toolsStore.isAvailable,
 				mcpServersShown: settingsChatSections(
-					agenticMode.enabled,
-					settingsStore.config[SETTINGS_KEYS.ENABLE_MCP] !== false,
+					agentMode.fromServer,
+					toolsStore.isSourceEnabled(ToolSource.MCP),
 					false
 				).some((section) => section.slug === SETTINGS_SECTION_SLUGS.EXTENSIONS),
-				serverRunsAgents: agenticMode.enabled
+				serverOffersTools: agentMode.fromServer
 			}),
 			query,
 			deviceStore.isMobile
@@ -374,14 +400,17 @@
 		);
 		const named = found.filter((entry) => matches(entry.label));
 		const rest = found.filter((entry) => !matches(entry.label));
+		const entries = [...named, ...rest];
 
-		return [...named, ...rest].slice(0, limit).map(({ label, section, target }) => ({
-			icon: section.icon,
-			id: `setting-${target.key ?? target.slug}`,
-			label,
-			meta: section.title,
-			run: () => close(() => onOpenSetting?.(target))
-		}));
+		return entries
+			.slice(0, expandedSection === 'settings' ? entries.length : limit)
+			.map(({ label, section, target }) => ({
+				icon: section.icon,
+				id: `setting-${target.key ?? target.slug}`,
+				label,
+				meta: section.title,
+				run: () => close(() => onOpenSetting?.(target))
+			}));
 	});
 
 	// your own chats first; the Hub answers last, so it comes last and never moves a row above it
@@ -390,19 +419,24 @@
 			{
 				archivedToggle: hasArchivedMatches,
 				entries: chatEntries,
+				id: 'chats',
 				title: needle ? 'Chats' : 'Recents'
 			},
-			...(archivedEntries.length > 0 ? [{ entries: archivedEntries, title: 'Archived' }] : []),
+			...(archivedEntries.length > 0
+				? [{ entries: archivedEntries, id: 'archived', title: 'Archived' }]
+				: []),
 			{
 				entries: contentEntries,
+				id: 'messages',
 				loading: contentSearch.isSearching && !!needle,
 				title: 'In messages'
 			},
-			{ entries: suggestedEntries, title: 'Suggested models' },
-			{ entries: actionEntries, title: 'Actions' },
-			{ entries: settingEntries, title: SETTINGS_SEARCH_TEXT.SECTION },
+			{ entries: suggestedEntries, id: 'suggested', title: 'Suggested models' },
+			{ entries: actionEntries, id: 'actions', title: 'Actions' },
+			{ entries: settingEntries, id: 'settings', title: SETTINGS_SEARCH_TEXT.SECTION },
 			{
 				entries: hubEntries,
+				id: 'hub',
 				loading: hubSearch.isSearching && !!needle,
 				title: 'On Hugging Face'
 			}
@@ -410,7 +444,30 @@
 		].filter((section) => section.entries.length > 0 || section.loading || section.archivedToggle)
 	);
 
-	const entries = $derived(sections.flatMap((section) => section.entries));
+	// every category keeps its top few beside the others; the one opened by "Show more" stands
+	// alone with all of its results
+	const visibleSections = $derived.by((): SearchSection[] => {
+		if (expandedSection) {
+			return (
+				sections
+					// the archived chats a query found stay with the chats they were filed from
+					.filter(
+						(section) =>
+							section.id === expandedSection ||
+							(expandedSection === 'chats' && section.id === 'archived')
+					)
+					.map((section) => ({ ...section, hasMore: false }))
+			);
+		}
+
+		return sections.map((section) => ({
+			...section,
+			entries: section.entries.slice(0, CONVERSATION_SEARCH_SECTION_LIMIT),
+			hasMore: section.entries.length > CONVERSATION_SEARCH_SECTION_LIMIT
+		}));
+	});
+
+	const entries = $derived(visibleSections.flatMap((section) => section.entries));
 	const activeIndex = $derived(Math.min(highlighted, entries.length - 1));
 
 	const emptyMessage = $derived(needle ? 'No results found' : 'No chats yet');
@@ -453,6 +510,7 @@
 			highlighted = 0;
 			selectedModel = null;
 			showArchived = false;
+			expandedSection = null;
 		}
 
 		open = nextOpen;
@@ -539,7 +597,7 @@
 {/snippet}
 
 {#snippet search()}
-	<div class="border-b border-border/30 px-4 py-3 dark:border-border/20">
+	<div class="border-b border-divider px-4 py-3">
 		<div class="flex items-center gap-2">
 			<input
 				bind:this={inputRef}
@@ -554,6 +612,7 @@
 				oninput={() => {
 					highlighted = 0;
 					selectedModel = null;
+					expandedSection = null;
 				}}
 				onkeydown={handleKeydown}
 				placeholder="Search"
@@ -573,7 +632,7 @@
 
 	{#if selectedModel}
 		<!-- the picked repo stays in sight; picking it again goes back to the results -->
-		<div class="border-b border-border/30 p-2 dark:border-border/20" role="listbox">
+		<div class="border-b border-divider p-2" role="listbox">
 			{@render row({ ...selectedModel, run: clearSelectedModel }, null, true)}
 		</div>
 
@@ -583,8 +642,21 @@
 		</div>
 	{:else}
 		<div class="min-h-0 flex-1 overflow-y-auto p-2" id="search-results" role="listbox">
-			{#each sections as section, sectionIndex (section.title)}
-				{@const offset = sections
+			{#if expandedSection}
+				<!-- the other categories are a click away again -->
+				<button
+					class="mb-1 flex w-full cursor-pointer items-center gap-2.5 rounded-md px-2.5 py-2 text-left text-body-sm text-muted-foreground transition-colors hover:bg-accent hover:text-accent-foreground max-md:rounded-xl max-md:py-3 max-md:text-body"
+					onclick={collapseSection}
+					type="button"
+				>
+					<ArrowLeft class="{ICON_CLASS_DEFAULT} shrink-0" />
+
+					<span class="min-w-0 flex-1 truncate">All results</span>
+				</button>
+			{/if}
+
+			{#each visibleSections as section, sectionIndex (section.id)}
+				{@const offset = visibleSections
 					.slice(0, sectionIndex)
 					.reduce((total, previous) => total + previous.entries.length, 0)}
 
@@ -606,6 +678,19 @@
 						<!-- a phone has no keyboard to move a highlight with: no row is lit there -->
 						{@render row(entry, index, isActive)}
 					{/each}
+
+					{#if section.hasMore}
+						<!-- the rest of this category, on its own, with the way back above it -->
+						<button
+							class="mt-0.5 flex w-full cursor-pointer items-center gap-2.5 rounded-md px-2.5 py-2 text-left text-body-sm text-muted-foreground transition-colors hover:bg-accent hover:text-accent-foreground max-md:rounded-xl max-md:py-3 max-md:text-body"
+							onclick={() => showSection(section.id)}
+							type="button"
+						>
+							<ChevronDown class="{ICON_CLASS_DEFAULT} shrink-0" />
+
+							<span class="min-w-0 flex-1 truncate">Show more</span>
+						</button>
+					{/if}
 
 					{#if section.archivedToggle}
 						<!-- the filed-away chats a query matched, one click away -->
@@ -636,7 +721,7 @@
 	{/if}
 
 	<div
-		class="flex items-center gap-5 border-t border-border/30 px-4 py-2.5 text-caption text-muted-foreground max-md:hidden dark:border-border/20"
+		class="flex items-center gap-5 border-t border-divider px-4 py-2.5 text-caption text-muted-foreground max-md:hidden"
 	>
 		{#if selectedModel}
 			{@render hint('Back', ['Esc'])}
@@ -655,11 +740,13 @@
 	<Dialog.Content
 		class="top-[12%] flex h-[min(36rem,76dvh)]! w-full max-w-3xl! md:w-[calc(100%-2rem)] translate-y-0 flex-col gap-0 overflow-hidden rounded-xl p-0"
 		onEscapeKeydown={(event) => {
-			// Esc steps back from a picked repo before it closes the search
-			if (!selectedModel) return;
+			// Esc steps back from a picked repo, then from a single category, before it closes
+			if (!selectedModel && !expandedSection) return;
 
 			event.preventDefault();
-			clearSelectedModel();
+
+			if (selectedModel) clearSelectedModel();
+			else collapseSection();
 		}}
 		onOpenAutoFocus={(event) => {
 			event.preventDefault();

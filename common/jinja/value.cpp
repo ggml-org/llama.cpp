@@ -696,11 +696,15 @@ const func_builtins & value_int_t::get_builtins() const {
 }
 
 
+string value_float_t::as_string() const {
+    return float_repr(val_flt);
+}
+
 const func_builtins & value_float_t::get_builtins() const {
     // Python's str() of a float, nan and inf stay as they are (tojson writes NaN and Infinity)
     static const func_handler tostring = [](const func_args & args) -> value {
         args.ensure_vals<value_float>();
-        return mk_val<value_string>(float_repr(args.get_pos(0)->as_float()));
+        return mk_val<value_string>(args.get_pos(0)->as_string());
     };
     static const func_builtins builtins = {
         {"default", default_value},
@@ -947,12 +951,56 @@ const func_builtins & value_string_t::get_builtins() const {
             if (is_val<value_string>(val_input) == false) {
                 throw raised_exception("int() first argument must be a string");
             }
-            std::string str = val_input->as_string().str();
-            try {
-                return mk_val<value_int>(std::stoi(str, nullptr, base));
-            } catch (...) {
-                return mk_val<value_int>(val_default->is_undefined() ? 0 : val_default->as_int());
+            // remove leading and trailing whitespace so the parsers must use the whole string
+            std::string str = val_input->as_string().strip(true, true).str();
+            // in base 0, python uses the 0x, 0o and 0b prefixes, and reads a leading 0 as decimal, not octal
+            // a matching prefix is also allowed when the base is 16, 8 or 2
+            std::string int_str = str;
+            int parse_base = base == 0 ? 10 : base;
+            size_t prefix_pos = !str.empty() && (str[0] == '+' || str[0] == '-') ? 1 : 0;
+            if (prefix_pos + 2 < str.size() && str[prefix_pos] == '0') {
+                const char c = str[prefix_pos + 1];
+                int prefix_base = 0;
+                if (c == 'x' || c == 'X') {
+                    prefix_base = 16;
+                } else if (c == 'o' || c == 'O') {
+                    prefix_base = 8;
+                } else if (c == 'b' || c == 'B') {
+                    prefix_base = 2;
+                }
+                if (prefix_base != 0 && (base == 0 || base == prefix_base)) {
+                    parse_base = prefix_base;
+                    // stoll does not know the 0o prefix, drop "0o" or "0b" and keep the sign
+                    // only if a digit or letter follows, else "0o-17" would turn into "-17"
+                    if (prefix_base != 16 && std::isalnum(static_cast<unsigned char>(str[prefix_pos + 2]))) {
+                        int_str.erase(prefix_pos, 2);
+                    }
+                }
             }
+            try {
+                size_t pos = 0;
+                const int64_t res = std::stoll(int_str, &pos, parse_base);
+                if (pos == int_str.size()) {
+                    return mk_val<value_int>(res);
+                }
+            } catch (...) {
+                // try the float parse below
+            }
+            // like jinja2, fall back to int(float(str)), so "1e3"|int is 1000
+            // std::stod accepts hex floats like "0x10", but python does not
+            if (str.find_first_of("xX") == std::string::npos) {
+                try {
+                    size_t pos = 0;
+                    const double res = std::stod(str, &pos);
+                    // the range check is false for nan, and keeps the cast to int64_t safe
+                    if (pos == str.size() && res >= -9223372036854775808.0 && res < 9223372036854775808.0) {
+                        return mk_val<value_int>(float_to_int(res));
+                    }
+                } catch (...) {
+                    // fall through to the default
+                }
+            }
+            return mk_val<value_int>(val_default->is_undefined() ? 0 : val_default->as_int());
         }},
         {"float", [](const func_args & args) -> value {
             args.ensure_vals<value_string>();
@@ -1663,9 +1711,12 @@ bool value_compare(const value & a, const value & b, value_compare_op op) {
                 throw std::runtime_error("Unsupported comparison operator for bool type");
             }
         }
-        // compare by type
-        if (a->type() != b->type()) {
-            return false;
+        // any other pair: equality follows the == and != operators, ordering is not defined
+        if (op == value_compare_op::eq) {
+            return *a == *b;
+        }
+        if (op == value_compare_op::ne) {
+            return !(*a == *b);
         }
         return false;
     };

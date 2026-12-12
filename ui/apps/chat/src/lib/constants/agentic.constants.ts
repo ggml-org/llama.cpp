@@ -1,3 +1,4 @@
+import { MimeTypeAudio, MimeTypeImage } from '#lib/enums/index.ts';
 import type { AgenticConfig } from '#lib/types/agentic.js';
 
 export const ATTACHMENT_SAVED_REGEX = /\[Attachment saved: ([^\]]+)\]/;
@@ -38,19 +39,6 @@ export const REASONING_TAGS = {
 } as const;
 
 /**
- * @deprecated Legacy marker tags - only used for migration of old stored messages.
- * New messages use structured fields (reasoningContent, toolCalls, toolCallId).
- */
-export const LEGACY_AGENTIC_TAGS = {
-	TAG_SUFFIX: '>>>',
-	TOOL_ARGS_END: '<<<TOOL_ARGS_END>>>',
-	TOOL_ARGS_START: '<<<TOOL_ARGS_START>>>',
-	TOOL_CALL_END: '<<<AGENTIC_TOOL_CALL_END>>>',
-	TOOL_CALL_START: '<<<AGENTIC_TOOL_CALL_START>>>',
-	TOOL_NAME_PREFIX: '<<<TOOL_NAME:'
-} as const;
-
-/**
  * @deprecated Legacy reasoning tags - only used for migration of old stored messages.
  * New messages use the dedicated reasoningContent field.
  */
@@ -71,4 +59,43 @@ export const LEGACY_AGENTIC_REGEX = {
 	REASONING_BLOCK: /<<<reasoning_content_start>>>[\s\S]*?<<<reasoning_content_end>>>/g,
 	REASONING_EXTRACT: /<<<reasoning_content_start>>>([\s\S]*?)<<<reasoning_content_end>>>/,
 	REASONING_OPEN: /<<<reasoning_content_start>>>[\s\S]*$/
+} as const;
+
+// Regex for matching base64-encoded data URIs
+export const DATA_URI_BASE64_REGEX = /^data:([^;]+);base64,([A-Za-z0-9+/]+=*)$/;
+
+// Prefix for the filenames of the images and audio a tool result returns
+export const MCP_ATTACHMENT_NAME_PREFIX = 'mcp-attachment';
+
+// Default file extension for unknown image types
+export const DEFAULT_IMAGE_EXTENSION = 'img';
+
+// Default file extension for unknown audio types
+export const DEFAULT_AUDIO_EXTENSION = 'mp3';
+
+/**
+ * Mapping from image MIME types to file extensions.
+ * Used for generating attachment filenames from MIME types.
+ */
+export const IMAGE_MIME_TO_EXTENSION: Record<string, string> = {
+	[MimeTypeImage.GIF]: 'gif',
+	[MimeTypeImage.JPEG]: 'jpg',
+	[MimeTypeImage.JPG]: 'jpg',
+	[MimeTypeImage.PNG]: 'png',
+	[MimeTypeImage.WEBP]: 'webp'
+} as const;
+
+/**
+ * Mapping from audio MIME types to file extensions.
+ * Used for generating attachment filenames from MIME types.
+ */
+export const AUDIO_MIME_TO_EXTENSION: Record<string, string> = {
+	[MimeTypeAudio.MP3]: 'mp3',
+	[MimeTypeAudio.MP3_MPEG]: 'mp3',
+	[MimeTypeAudio.VND_WAVE]: 'wav',
+	[MimeTypeAudio.WAV]: 'wav',
+	[MimeTypeAudio.WAVE]: 'wav',
+	[MimeTypeAudio.X_PN_WAV]: 'wav',
+	[MimeTypeAudio.X_WAV]: 'wav',
+	[MimeTypeAudio.X_WAVE]: 'wav'
 } as const;
