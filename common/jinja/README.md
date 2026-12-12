@@ -62,9 +62,9 @@ The llama.cpp Jinja engine introduces `jinja::string` (see `jinja/string.h`), wh
 - String transformations preserve the mark according to:
   - **One-to-one** (e.g., uppercase, lowercase): preserve the mark
   - **One-to-many** (e.g., split): result gets the bits common to **ALL** input parts (bitwise AND), so it is input **only if ALL** input parts are input
-  - **Many-to-one** (e.g., join): same as one-to-many
+  - **Many-to-one** (e.g., replace): same as one-to-many
 
-For string concatenation, string parts will be appended to the new string as-is, while preserving their marks. Consecutive output parts are merged only when their marks are equal.
+For string concatenation (`~`, `+` and `join`), string parts will be appended to the new string as-is, while preserving their marks. Consecutive output parts are merged only when their marks are equal.
 
 **Enabling Input Marking:**
 

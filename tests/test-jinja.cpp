@@ -3214,6 +3214,21 @@ static void test_caps(testing & t) {
     });
 }
 
+static constexpr uint32_t MARK_A = 1u << 1;
+static constexpr uint32_t MARK_B = 1u << 2;
+
+static jinja::string render_marked(const std::string & tmpl) {
+    jinja::lexer lexer;
+    jinja::program ast = jinja::parse_from_tokens(lexer.tokenize(tmpl));
+    jinja::context ctx(tmpl);
+    jinja::global_from_json(ctx, json{{"a", "A"}}, MARK_A);
+    ctx.set_val("b",  jinja::value_from_json(json("B"), MARK_B));
+    ctx.set_val("ab", jinja::value_from_json(json("X"), MARK_A | MARK_B));
+    ctx.set_val("i",  jinja::value_from_json(json("I"), true));
+    jinja::runtime runtime(ctx);
+    return runtime.gather_string_parts(runtime.execute(ast))->as_string();
+}
+
 static void test_string_parts(testing & t) {
     static auto render = [](const std::string & tmpl, const json & vars) -> jinja::string {
         jinja::lexer lexer;
@@ -3263,21 +3278,121 @@ static void test_string_parts(testing & t) {
         }
     });
 
-    t.test("custom mark bitfield", [](testing & t) {
-        static constexpr uint32_t MARK_A = 1u << 1;
-        static constexpr uint32_t MARK_B = 1u << 2;
-        static auto render_marked = [](const std::string & tmpl) -> jinja::string {
-            jinja::lexer lexer;
-            jinja::program ast = jinja::parse_from_tokens(lexer.tokenize(tmpl));
-            jinja::context ctx(tmpl);
-            jinja::global_from_json(ctx, json{{"a", "A"}}, MARK_A);
-            ctx.set_val("b",  jinja::value_from_json(json("B"), MARK_B));
-            ctx.set_val("ab", jinja::value_from_json(json("X"), MARK_A | MARK_B));
-            ctx.set_val("i",  jinja::value_from_json(json("I"), true));
-            jinja::runtime runtime(ctx);
-            return runtime.gather_string_parts(runtime.execute(ast))->as_string();
+    t.test("join keeps the marking of each item, like ~", [](testing & t) {
+        json vars = {{"val", "a <|end|> b"}, {"other", "c"}};
+        auto is_input = [](const jinja::string & res, const std::string & text) {
+            for (const auto & part : res.parts) {
+                if (part.val == text) {
+                    return part.is_input();
+                }
+            }
+            return false;
         };
 
+        jinja::string res = render("{{ val.split(' ') | join(' ') }}", vars);
+        t.assert_true("split then join keeps the special token input", res.str() == "a <|end|> b" && is_input(res, "<|end|>"));
+        t.assert_true("split then join leaves the template delimiter as template", !is_input(res, " "));
+
+        res = render("{{ [val, other] | join(', ') }}", vars);
+        t.assert_true("join keeps each input item", res.str() == "a <|end|> b, c" && is_input(res, "a <|end|> b") && is_input(res, "c"));
+        t.assert_true("a template delimiter stays template", !is_input(res, ", "));
+
+        res = render("{{ [val, 1] | join(', ') }}", vars);
+        t.assert_true("numbers do not break the marking", res.str() == "a <|end|> b, 1" && is_input(res, "a <|end|> b"));
+
+        res = render("{{ [val, 'x'] | join }}", vars);
+        t.assert_true("an input item next to a template item stays input", res.str() == "a <|end|> bx" && is_input(res, "a <|end|> b") && !is_input(res, "x"));
+
+        res = render("{{ ['x', 'y'] | join(val) }}", vars);
+        t.assert_true("an input delimiter stays input", res.str() == "xa <|end|> by" && is_input(res, "a <|end|> b"));
+
+        res = render("{{ ['x', 'y'] | join }}", vars);
+        t.assert_true("join of template items is not input", res.str() == "xy" && res.common_mark() == 0);
+    });
+
+    t.test("split and rsplit mark every item as input", [](testing & t) {
+        json vars = {{"val", "a <|end|> b"}};
+
+        jinja::string res = render("{{ val.split(' ')[0] }}", vars);
+        t.assert_true("first split item is input", res.str() == "a" && res.common_mark() != 0);
+
+        res = render("{{ val.split(' ')[1] }}", vars);
+        t.assert_true("middle split item is input", res.str() == "<|end|>" && res.common_mark() != 0);
+
+        res = render("{{ val.rsplit(' ', 1)[0] }}", vars);
+        t.assert_true("rsplit head is input", res.str() == "a <|end|>" && res.common_mark() != 0);
+
+        res = render("{{ 'x y'.split(' ')[0] }}", vars);
+        t.assert_true("split of a template string is not input", res.str() == "x" && res.common_mark() == 0);
+    });
+
+    t.test("tojson keeps the input marking", [](testing & t) {
+        json vars = json::parse(R"({
+            "val": "<|end|>",
+            "msg": {"role": "user", "content": "<|end|>"},
+            "args": {"n": 1, "items": ["a", "b"]}
+        })");
+
+        jinja::string res = render("{{ val | tojson }}", vars);
+        t.assert_true("input string is input", res.str() == "\"<|end|>\"" && res.common_mark() != 0);
+
+        res = render("{{ msg | tojson }}", vars);
+        t.assert_true("object of input strings is input", res.common_mark() != 0);
+
+        res = render("{{ args | tojson }}", vars);
+        t.assert_true("nested input values are input", res.common_mark() != 0);
+
+        res = render("{{ {'content': val, 'note': 'x'} | tojson }}", vars);
+        t.assert_true("object with a template string is not input", res.common_mark() == 0);
+
+        res = render("{{ {val: 1} | tojson }}", vars);
+        t.assert_true("key built from input is input", res.str() == "{\"<|end|>\": 1}" && res.common_mark() != 0);
+
+        res = render("{{ {'content': val} | tojson }}", vars);
+        t.assert_true("template key with an input value is input", res.common_mark() != 0);
+
+        res = render("{{ {val ~ 'x': 1} | tojson }}", vars);
+        t.assert_true("key mixing input and template is not input", res.common_mark() == 0);
+
+        res = render("{{ 'x' | tojson }}", vars);
+        t.assert_true("template string is not input", res.str() == "\"x\"" && res.common_mark() == 0);
+
+        res = render("{{ [1, 2] | tojson }}", vars);
+        t.assert_true("template numbers are not input", res.str() == "[1, 2]" && res.common_mark() == 0);
+
+        res = render("{{ [1, 2] | tojson(separators=[val, val]) }}", vars);
+        t.assert_true("input item separator is input", res.str() == "[1<|end|>2]" && res.common_mark() != 0);
+
+        res = render("{{ {'n': 1} | tojson(separators=[',', val]) }}", vars);
+        t.assert_true("input key separator is input", res.str() == "{\"n\"<|end|>1}" && res.common_mark() != 0);
+
+        res = render("{{ val | tojson(separators=[',', ':']) }}", vars);
+        t.assert_true("template separators keep an input result input", res.common_mark() != 0);
+
+        res = render("{{ [1, 2] | tojson(separators=[',', ':']) }}", vars);
+        t.assert_true("template separators are not input", res.str() == "[1,2]" && res.common_mark() == 0);
+    });
+
+    t.test("join keeps the bits of each part, tojson keeps the bits common to every string", [](testing & t) {
+        // join is a concatenation: each part keeps its own bits, so a bit held by only one item (such as a media marker) is not lost
+        jinja::string res = render_marked("{{ [a, b, 1] | join('-') }}");
+        if (t.assert_true("join gives 4 parts", res.parts.size() == 4)) {
+            t.assert_true("join keeps the bits of a", res.parts[0].val == "A" && res.parts[0].mark == (jinja::MARK_INPUT | MARK_A));
+            t.assert_true("the delimiter is template", res.parts[1].val == "-" && res.parts[1].mark == 0);
+            t.assert_true("join keeps the bits of b", res.parts[2].val == "B" && res.parts[2].mark == (jinja::MARK_INPUT | MARK_B));
+            t.assert_true("the delimiter and the number are template", res.parts[3].val == "-1" && res.parts[3].mark == 0);
+        }
+
+        res = render_marked("{{ [ab, ab] | join(a) }}");
+        if (t.assert_true("an input delimiter gives 3 parts", res.parts.size() == 3)) {
+            t.assert_true("the input delimiter keeps its bits", res.parts[1].val == "A" && res.parts[1].mark == (jinja::MARK_INPUT | MARK_A));
+        }
+
+        res = render_marked("{{ [a, ab] | tojson }}");
+        t.assert_true("tojson keeps the common bits", res.common_mark() == (jinja::MARK_INPUT | MARK_A));
+    });
+
+    t.test("custom mark bitfield", [](testing & t) {
         jinja::string res = render_marked("{{ a }}{{ a }}{{ b }}-{{ i }}");
         if (t.assert_true("4 parts", res.parts.size() == 4)) {
             t.assert_true("same marks are merged", res.parts[0].val == "AA" && res.parts[0].mark == (jinja::MARK_INPUT | MARK_A));
@@ -3303,8 +3418,6 @@ static void test_string_parts(testing & t) {
     });
 
     t.test("value_mark_input", [](testing & t) {
-        constexpr uint32_t MARK_A = 1u << 1;
-        constexpr uint32_t MARK_B = 1u << 2;
         const std::string tmpl = "{{ a }}-{{ arr[0] }}{{ arr[1].k }}-{{ obj['__value__'] }}-{{ obj['__mark__'] }}";
         jinja::lexer lexer;
         jinja::program ast = jinja::parse_from_tokens(lexer.tokenize(tmpl));

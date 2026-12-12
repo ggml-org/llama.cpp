@@ -266,6 +266,38 @@ static std::string json_ensure_ascii_preserving_format(const std::string & json_
 
 static std::string float_repr(double val);
 
+// unmarked text is structure and is skipped; text with any input part counts like any other string
+static void add_input_text_mark(const string & text, uint32_t & mark, bool & has_string) {
+    if (std::any_of(text.parts.begin(), text.parts.end(), [](const string_part & p) { return p.is_input(); })) {
+        has_string = true;
+        mark &= text.common_mark();
+    }
+}
+
+// many-to-one: keep in mark only the bits common to every string inside val; numbers and other scalars carry no text
+static void common_string_mark(const value & val, uint32_t & mark, bool & has_string, int depth = 0) {
+    if (is_val<value_string>(val)) {
+        has_string = true;
+        mark &= val->as_string().common_mark();
+        return;
+    }
+    if ((is_val<value_array>(val) || is_val<value_object>(val)) && depth >= JINJA_RECURSIVE_LIMIT) {
+        throw std::runtime_error("value is nested more than " + std::to_string(JINJA_RECURSIVE_LIMIT) + " levels deep");
+    }
+    if (is_val<value_array>(val)) {
+        for (const auto & item : val->as_array()) {
+            common_string_mark(item, mark, has_string, depth + 1);
+        }
+    } else if (is_val<value_object>(val)) {
+        for (const auto & pair : val->as_ordered_object()) {
+            if (is_val<value_string>(pair.first)) {
+                add_input_text_mark(pair.first->as_string(), mark, has_string);
+            }
+            common_string_mark(pair.second, mark, has_string, depth + 1);
+        }
+    }
+}
+
 static value tojson(const func_args & args) {
     args.ensure_count(1, 5);
     value val_ascii      = args.get_kwarg_or_pos("ensure_ascii", 1);
@@ -290,7 +322,19 @@ static value tojson(const func_args & args) {
     if (ensure_ascii) {
         json_str = json_ensure_ascii_preserving_format(json_str);
     }
-    return mk_val<value_string>(json_str);
+    auto res = mk_val<value_string>(json_str);
+    uint32_t mark = ~0u;
+    bool has_string = false;
+    common_string_mark(args.get_pos(0), mark, has_string);
+    for (size_t i = 0; i < separators.size() && i < 2; ++i) {
+        if (is_val<value_string>(separators[i])) {
+            add_input_text_mark(separators[i]->as_string(), mark, has_string);
+        }
+    }
+    if (has_string && mark != 0) {
+        res->mark_input(mark);
+    }
+    return res;
 }
 
 static value & get_attribute(const value & val, const value & attr, value & default_val) {
@@ -831,18 +875,20 @@ const func_builtins & value_string_t::get_builtins() const {
                 throw raised_exception("empty separator");
             }
             int64_t maxsplit = (args.count() > 2) ? args.get_pos(2)->as_int() : -1;
+            const auto & input_str = cast_val<value_string>(val_input)->val_str;
+            auto mk_token = [&input_str](const std::string & token) {
+                auto res = mk_val<value_string>(token);
+                res->val_str.mark_input_based_on(input_str);
+                return res;
+            };
             auto result = mk_val<value_array>();
             size_t pos = 0;
-            std::string token;
             while ((pos = str.find(delim)) != std::string::npos && maxsplit != 0) {
-                token = str.substr(0, pos);
-                result->push_back(mk_val<value_string>(token));
+                result->push_back(mk_token(str.substr(0, pos)));
                 str.erase(0, pos + delim.length());
                 --maxsplit;
             }
-            auto res = mk_val<value_string>(str);
-            res->val_str.mark_input_based_on(cast_val<value_string>(args.get_pos(0))->val_str);
-            result->push_back(std::move(res));
+            result->push_back(mk_token(str));
             return result;
         }},
         {"rsplit", [](const func_args & args) -> value {
@@ -858,18 +904,20 @@ const func_builtins & value_string_t::get_builtins() const {
                 throw raised_exception("empty separator");
             }
             int64_t maxsplit = (args.count() > 2) ? args.get_pos(2)->as_int() : -1;
+            const auto & input_str = cast_val<value_string>(val_input)->val_str;
+            auto mk_token = [&input_str](const std::string & token) {
+                auto res = mk_val<value_string>(token);
+                res->val_str.mark_input_based_on(input_str);
+                return res;
+            };
             auto result = mk_val<value_array>();
             size_t pos = 0;
-            std::string token;
             while ((pos = str.rfind(delim)) != std::string::npos && maxsplit != 0) {
-                token = str.substr(pos + delim.length());
-                result->push_back(mk_val<value_string>(token));
+                result->push_back(mk_token(str.substr(pos + delim.length())));
                 str.erase(pos);
                 --maxsplit;
             }
-            auto res = mk_val<value_string>(str);
-            res->val_str.mark_input_based_on(cast_val<value_string>(args.get_pos(0))->val_str);
-            result->push_back(std::move(res));
+            result->push_back(mk_token(str));
             result->reverse();
             return result;
         }},
@@ -1244,8 +1292,9 @@ const func_builtins & value_array_t::get_builtins() const {
             value attribute = args.get_kwarg_or_pos("attribute", 2);
             value undef = mk_val<value_undefined>();
             const auto & arr = args.get_pos(0)->as_array();
-            const std::string delim = val_delim->is_undefined() ? "" : val_delim->as_string().str();
-            std::string result;
+            // join is a concatenation, like ~: every item and delimiter keeps the marks of its own parts
+            const string delim = val_delim->is_undefined() ? string() : val_delim->as_string();
+            auto res = mk_val<value_string>();
             for (size_t i = 0; i < arr.size(); ++i) {
                 value val_arr = arr[i];
                 if (!attribute->is_undefined()) {
@@ -1254,12 +1303,12 @@ const func_builtins & value_array_t::get_builtins() const {
                 if (!is_val<value_string>(val_arr) && !is_val<value_int>(val_arr) && !is_val<value_float>(val_arr)) {
                     throw raised_exception("join() can only join arrays of strings or numerics");
                 }
-                result += val_arr->as_string().str();
+                res->val_str.append(val_arr->as_string());
                 if (i < arr.size() - 1) {
-                    result += delim;
+                    res->val_str.append(delim);
                 }
             }
-            return mk_val<value_string>(result);
+            return res;
         }},
         {"string", [](const func_args & args) -> value {
             args.ensure_vals<value_array>();
