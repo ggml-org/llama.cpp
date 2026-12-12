@@ -45,6 +45,13 @@ void llama_model_gptneox::load_arch_hparams(llama_model_loader & ml) {
             } break;
         default: type = LLM_TYPE_UNKNOWN;
     }
+
+    // GPT-NeoX-20B uses gelu_fast, other models use exact gelu
+    hparams.llm_ffn_op = type == LLM_TYPE_20B ? LLM_FFN_GELU : LLM_FFN_GELU_ERF;
+    std::string hidden_act;
+    if (ml.get_key(LLM_KV_HIDDEN_ACT, hidden_act, false)) {
+        hparams.llm_ffn_op = llm_ffn_op_type_from_string(hidden_act, hparams.llm_ffn_op, false);
+    }
 }
 
 void llama_model_gptneox::load_arch_tensors(llama_model_loader &) {
@@ -148,7 +155,7 @@ llama_model_gptneox::graph::graph(const llm_graph_params & params) : llm_graph_c
                     NULL,                      NULL,
                     model.layers[il].ffn_down, model.layers[il].ffn_down_b,
                     NULL,
-                    LLM_FFN_GELU, LLM_FFN_SEQ, il);
+                    hparams.llm_ffn_op, LLM_FFN_SEQ, il);
             cb(cur, "ffn_out", il);
 
             cur = ggml_add(ctx0, cur, inpL);
@@ -180,7 +187,7 @@ llama_model_gptneox::graph::graph(const llm_graph_params & params) : llm_graph_c
                     NULL,                      NULL,
                     model.layers[il].ffn_down, model.layers[il].ffn_down_b,
                     NULL,
-                    LLM_FFN_GELU, LLM_FFN_SEQ, il);
+                    hparams.llm_ffn_op, LLM_FFN_SEQ, il);
             cb(cur, "ffn_out", il);
 
             cur = ggml_add(ctx0, cur, ffn_inp);
