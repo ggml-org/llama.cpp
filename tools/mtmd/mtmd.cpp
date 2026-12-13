@@ -2284,7 +2284,10 @@ struct mtmd_tokenizer {
                     n_samples = dummy.size();
                 } else {
                     const auto & buf = bitmap->get_ro_buf();
-                    GGML_ASSERT(buf.size() > sizeof(float));
+                    if (buf.size() <= sizeof(float)) {
+                        LOG_ERR("%s: error: audio data is too short\n", __func__);
+                        return 2;
+                    }
                     GGML_ASSERT(buf.size() % sizeof(float) == 0);
 
                     samples = (const float *)buf.data();

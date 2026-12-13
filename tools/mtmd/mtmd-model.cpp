@@ -1301,9 +1301,13 @@ struct mtmd_model_loader {
                         // unlimited-ocr shares the v1 projector but tiles up to 32
                         get_u32(KEY_PREPROC_MIN_TILES, hparams.preproc_min_tiles, false);
                         get_u32(KEY_PREPROC_MAX_TILES, hparams.preproc_max_tiles, false);
-                        GGML_ASSERT(hparams.preproc_min_tiles >= 0
-                                    && hparams.preproc_min_tiles <= hparams.preproc_max_tiles
-                                    && hparams.preproc_max_tiles <= 256);
+                        if (hparams.preproc_min_tiles < 0
+                                || hparams.preproc_min_tiles > hparams.preproc_max_tiles
+                                || hparams.preproc_max_tiles > 256) {
+                            throw std::runtime_error(mtmd_format(
+                                "%s: invalid preproc tiles (min=%d max=%d), expected 0 <= min <= max <= 256\n",
+                                __func__, hparams.preproc_min_tiles, hparams.preproc_max_tiles));
+                        }
                      } break;
                 case PROJECTOR_TYPE_HUNYUANVL:
                     {
