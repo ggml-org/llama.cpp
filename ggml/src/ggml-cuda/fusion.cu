@@ -50,6 +50,7 @@ static bool ggml_cuda_should_fuse_mul_mat(const ggml_tensor * ffn_up,
         return false;
     }
 
+    // TODO: support F16 src1 in fused quantized gate/up matmuls.
     if (ggml_cuda_mul_mat_quantized_src1_f16(ffn_up->src[0], ffn_up) ||
             ggml_cuda_mul_mat_quantized_src1_f16(ffn_gate->src[0], ffn_gate)) {
         return false;
@@ -158,6 +159,7 @@ bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
     ggml_tensor *       src1 = tensor->src[1];
     const ggml_tensor * dst  = tensor;
 
+    // TODO: support F16 src1 in fused MMVQ.
     if (ggml_cuda_mul_mat_quantized_src1_f16(src0, dst)) {
         return false;
     }
