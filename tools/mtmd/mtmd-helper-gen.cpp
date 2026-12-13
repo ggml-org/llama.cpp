@@ -595,8 +595,11 @@ private:
 // the english packs share the same shapes and tokenizer, but disagree on these
 // both are 0 / false when the pack does not tune them, the model default is then used
 struct pockettts_pack_settings {
-    int  frames_after_eos = 0;
-    bool pad_short_text   = false;
+    int  frames_after_eos       = 0;
+    bool pad_short_text         = false;
+    // if > 0, a chunk of at most short_max_words words gets frames_after_eos_short frames instead
+    int  short_max_words        = 0;
+    int  frames_after_eos_short = 0;
 };
 
 static pockettts_pack_settings pockettts_pack(const char * variant) {
@@ -606,6 +609,8 @@ static pockettts_pack_settings pockettts_pack(const char * variant) {
         { "english_2026-04", { 0, false } },
         { "french_24l",      { 8, false } },
         { "italian",         { 0, false } },
+        // processor_config.json gives 1 and 3, +1 as the frame that crosses the threshold is dropped here
+        { "phonon",          { 2, false, 4, 4 } },
     };
     auto it = packs.find(variant ? variant : "");
     if (it == packs.end()) {
@@ -972,7 +977,11 @@ private:
         const int n_tok = (int) chunks[idx].size();
         chunk_budget = (int) std::ceil((n_tok / 3.0 + 2.0) * frame_rate);
         // the pack may pin the tail, else the reference guesses it from the word count
-        frames_after_eos = pack.frames_after_eos > 0 ? pack.frames_after_eos : (n_tok <= 6 ? 5 : 3);
+        if (pack.short_max_words > 0) {
+            frames_after_eos = count_chunk_words(chunks[idx]) <= pack.short_max_words ? pack.frames_after_eos_short : pack.frames_after_eos;
+        } else {
+            frames_after_eos = pack.frames_after_eos > 0 ? pack.frames_after_eos : (n_tok <= 6 ? 5 : 3);
+        }
         step_idx = 0;
         eos_step = -1;
     }
@@ -1053,6 +1062,20 @@ private:
             s = std::string(8, ' ') + s;
         }
         return s;
+    }
+
+    int count_chunk_words(const std::vector<llama_token> & ids) const {
+        std::string text;
+        std::string piece(64, '\0');
+        for (llama_token t : ids) {
+            int n = llama_token_to_piece(vocab, t, piece.data(), (int32_t) piece.size(), 0, false);
+            if (n < 0) {
+                piece.resize((size_t) -n);
+                n = llama_token_to_piece(vocab, t, piece.data(), (int32_t) piece.size(), 0, false);
+            }
+            text.append(piece.data(), (size_t) std::max(n, 0));
+        }
+        return count_words(text);
     }
 
     static int count_words(const std::string & s) {
@@ -2521,7 +2544,8 @@ public:
         }
 
         // the speech stop token is the backbone eos, the multilingual speech positions end the stream too
-        if (llama_vocab_is_eog(vocab, sampled) || (mtl && (size_t) ar_idx >= speech_pos.size() / (size_t) n_embd)) {
+        if (llama_vocab_is_eog(vocab, sampled) || (int) codes_buf.size() >= max_new_tokens ||
+            (mtl && (size_t) ar_idx >= speech_pos.size() / (size_t) n_embd)) {
             *out_stop    = true;
             *h_state_out = nullptr;
             return 0;
@@ -2708,6 +2732,8 @@ private:
     // start_text_token and stop_text_token of the reference, only the multilingual prompt uses them
     static constexpr llama_token text_start = 255;
     static constexpr llama_token text_stop  = 0;
+    // max_new_tokens of the reference t3, see mtmd_graph_chatterbox::n_gen_tokens_max
+    static constexpr int max_new_tokens = 1000;
 
     // per-generation state, cleared by reset()
     llama_seq_id seq_id     = 0;
@@ -4250,6 +4276,7 @@ private:
     static constexpr int64_t n_ctx_max    = 24576;
     static constexpr size_t  stream_chunk = 750; // 30 s
     static constexpr size_t  n_latent     = 64;
+    // a tile (vae_core + 2 * vae_halo) must fit in mtmd_graph_yue2_gen::n_vae_rows_max
     static constexpr size_t  vae_core     = 128; // frames kept per tile
     static constexpr size_t  vae_halo     = 16;  // frames of context on each side
     static constexpr size_t  vae_ratio    = 1920;
@@ -4813,7 +4840,7 @@ private:
     static constexpr int32_t     top_k           = 50;
 
     // windows of the flow matching and their crop, see before_denoise.py and decoders.py of the reference
-    static constexpr size_t win_frames = 200;
+    static constexpr size_t win_frames = 200; // see mtmd_graph_music3_gen::n_win_frames_max
     static constexpr size_t win_hop    = 100;
     static constexpr size_t crop_left  = 86;       // latent frames
     static constexpr size_t crop_right = 344 - 86; // latent frames

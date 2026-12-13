@@ -84,7 +84,7 @@ layout (constant_id = 8) const uint TN = 16;
 layout (constant_id = 9) const uint TK = 16;
 layout (constant_id = 10) const uint WARP = 32;
 layout (constant_id = 11) const uint DEVICE_ARCH = 0; // vk_device_architecture (ggml-vulkan.cpp)
-#define VK_ARCH_AMD_RDNA3 4u
+layout (constant_id = 12) const bool USE_MAGIC_BIAS = true;
 #define VK_ARCH_AMD_RDNA4 5u
 
 #define BK 32
@@ -126,8 +126,6 @@ shared int8_t cm1_kvalues[16];
 const uint CM_ELEMS = (TM * TN) / WARP;
 #define ACC_BIAS_BITS 0x4B400000
 #define ACC_BIAS_F    12582912.0f
-// wave32: the bias measured faster on RDNA3 for all tested models, but slower on RDNA4 for MoE models
-#define USE_MAGIC_BIAS (WARP != 32 || DEVICE_ARCH == VK_ARCH_AMD_RDNA3)
 
 // Accumulator row for element e: RDNA4 blocked, RDNA3/3.5 interleaved.
 uint cm_elem_row(uint e) {

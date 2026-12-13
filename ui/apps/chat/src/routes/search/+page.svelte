@@ -21,7 +21,10 @@
 
 		if (query.length === 0) return [];
 
-		return conversationsStore.conversations.filter((c) => c.name.toLowerCase().includes(query));
+		// a filed-away chat rests out of the results; the search dialog is where it is found
+		return conversationsStore.conversations.filter(
+			(c) => !c.archived && c.name.toLowerCase().includes(query)
+		);
 	});
 
 	// Search page is intended for mobile; on desktop the sidebar already exposes

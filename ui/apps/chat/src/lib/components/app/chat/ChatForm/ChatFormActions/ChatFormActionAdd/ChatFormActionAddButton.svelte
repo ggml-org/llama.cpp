@@ -3,7 +3,9 @@
 	import * as Tooltip from '@ggml-org/llama-ui/ui/tooltip';
 	import { Plus } from '@lucide/svelte';
 	import { attachmentTooltipText, ICON_CLASS_DEFAULT } from '#lib/constants/index.ts';
-	import { agenticMode } from '#lib/stores/agentic-mode.svelte.ts';
+	import { ToolSource } from '#lib/enums/index.ts';
+	import { agentMode } from '#lib/stores/agent-mode.svelte.ts';
+	import { toolsStore } from '#lib/stores/index.ts';
 
 	interface Props {
 		disabled?: boolean;
@@ -11,6 +13,9 @@
 	}
 
 	let { disabled = false, onclick }: Props = $props();
+
+	// the tools store says whether MCP servers are in use: the MCP store belongs to the MCP extension
+	const isMcpOn = $derived(toolsStore.isSourceEnabled(ToolSource.MCP));
 </script>
 
 <Tooltip.Root>
@@ -22,13 +27,13 @@
 			type="button"
 			variant="ghost"
 		>
-			<span class="sr-only">{attachmentTooltipText(agenticMode.enabled)}</span>
+			<span class="sr-only">{attachmentTooltipText(agentMode.enabled, isMcpOn)}</span>
 
 			<Plus class={ICON_CLASS_DEFAULT} />
 		</Button>
 	</Tooltip.Trigger>
 
 	<Tooltip.Content>
-		<p>{attachmentTooltipText(agenticMode.enabled)}</p>
+		<p>{attachmentTooltipText(agentMode.enabled, isMcpOn)}</p>
 	</Tooltip.Content>
 </Tooltip.Root>

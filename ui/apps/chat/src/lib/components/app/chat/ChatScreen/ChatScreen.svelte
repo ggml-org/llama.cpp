@@ -26,6 +26,7 @@
 		CHAT_FORM_MOVE_TO_BOTTOM_OUT_MS,
 		ROUTES
 	} from '#lib/constants/index.ts';
+	import { MessageRole } from '#lib/enums/index.ts';
 	import { useChatScreenActiveModel } from '#lib/hooks/use-chat-screen-active-model.svelte.ts';
 	import { useChatScreenDragAndDrop } from '#lib/hooks/use-chat-screen-drag-and-drop.svelte.ts';
 	import { useChatScreenFileUpload } from '#lib/hooks/use-chat-screen-file-upload.svelte.ts';
@@ -148,16 +149,32 @@
 			return false;
 		}
 
-		// Sending re-arms following: the message glides to the top of the screen
-		// and the reply streams in under it.
-		stick.glideToBottom();
+		// Sending glides to the bottom; a new conversation's first message lands at the top instead
+		const sendLanding = conversationsStore.activeConversation ? null : { id: null };
 
-		await chatStore.sendMessage(message, result?.extras);
+		if (sendLanding) {
+			landing = sendLanding;
+			stick.holdForLanding();
+		} else {
+			stick.glideToBottom();
+		}
+
+		try {
+			await chatStore.sendMessage(message, result?.extras);
+		} finally {
+			// the send ended without its message landing (it failed or was aborted)
+			if (sendLanding && landing === sendLanding) {
+				landing = null;
+				stick.releaseLanding();
+			}
+		}
 
 		return true;
 	}
 
 	let lastScrolledConversationId: string | null = null;
+	/** The new conversation a send is landing in; its id is set once it shows up. */
+	let landing: { id: string | null } | null = null;
 
 	// Every navigation lands anew: this screen outlives its routes, so coming
 	// back to the conversation it last landed on (via the new-chat screen)
@@ -167,6 +184,8 @@
 	onNavigate((navigation) => {
 		lastScrolledConversationId = null;
 
+		if (landing?.id && navigation.to?.params?.id !== landing.id) landing = null;
+
 		if (navigation.to?.params?.id) disableScrollHandling();
 	});
 
@@ -174,14 +193,30 @@
 	// The resize observer keeps it there while the list settles (lazy rows,
 	// syntax highlighting, images) without polling for a stable height.
 	async function handleMessagesReady(messageCount: number) {
-		if (messageCount === 0) return;
-
 		const id = conversationsStore.activeConversation?.id ?? null;
 
-		if (!id || id === lastScrolledConversationId) return;
+		// the conversation a send creates is the first one to show up after it
+		if (landing && !landing.id) landing.id = id;
+
+		const isLanding = !!id && landing?.id === id;
+
+		// the reply's row comes after the first message: that message is on the page
+		if (
+			isLanding &&
+			conversationsStore.activeMessages.some((m) => m.role === MessageRole.ASSISTANT)
+		) {
+			landing = null;
+			stick.releaseLanding();
+		}
+
+		if (messageCount === 0 || !id || id === lastScrolledConversationId) return;
 
 		lastScrolledConversationId = id;
 		await tick();
+
+		// the first message stays at the top, where the page put it
+		if (isLanding) return;
+
 		stick.scrollToBottom();
 	}
 
@@ -287,7 +322,15 @@
 	<div
 		style:--chat-form-bottom-position={chatFormBottomPosition}
 		style:--chat-form-side-inset={chatFormSideInset}
-		class="chat-screen flex grow flex-col min-h-[calc(100dvh-1rem)] md:min-h-[calc(100dvh-var(--chat-tabs-offset,0px))] px-4 md:py-0 pt-(--page-top) pb-48 md:pb-4"
+		class={[
+			'chat-screen flex grow flex-col min-h-[calc(100dvh-1rem)] md:min-h-[calc(100dvh-var(--chat-tabs-offset,0px))] px-4 md:py-0 pt-(--page-top) pb-48',
+			// a chat's form row reaches the window's bottom (it pads itself, see ChatForm). By where
+			// the form is drawn, not by the route: that changes while the form is still in view
+			isFormCentered ? 'md:pb-4' : 'md:pb-0',
+			// the lifted form's row hangs below it; measured from the sticky form's place at the
+			// bottom, it would make an empty page scroll
+			isFormLifted && 'md:overflow-y-clip'
+		]}
 		ondragenter={dragAndDrop.dragHandlers.dragenter}
 		ondragleave={dragAndDrop.dragHandlers.dragleave}
 		ondragover={dragAndDrop.dragHandlers.dragover}
@@ -350,7 +393,8 @@
 				isFormLifted && 'md:[--chat-form-drop:calc(50dvh-1rem-var(--chat-form-resting-height))]',
 				isFormLifted && !uiStore.isComposerExpanded
 					? 'md:bottom-[calc(var(--chat-form-drop)+1rem)]'
-					: 'md:bottom-4',
+					: // the row under the form reaches the bottom and pads itself (see ChatForm)
+						'md:bottom-0',
 				!isFormMoving &&
 					'transition-[left,right,bottom] duration-400 ease-[var(--chat-form-resize-ease,cubic-bezier(0.3,1.12,0.5,1))] max-md:transition-none motion-reduce:transition-none'
 			]}
@@ -379,9 +423,12 @@
 				bind:uploadedFiles={fileUpload.uploadedFiles}
 				class="pointer-events-auto conversation-chat-form"
 				disabled={hasPropsError || chatStore.isEditing()}
+				isAttaching={fileUpload.isReadingMention}
 				isLoading={isCurrentConversationLoading}
+				onFileMention={fileUpload.handleFileMention}
 				onFileRemove={fileUpload.handleFileRemove}
 				onFileUpload={fileUpload.handleFileUpload}
+				onMessageChange={fileUpload.syncFileMentions}
 				onSend={handleSendMessage}
 				onStop={() => chatStore.stopGeneration()}
 			/>

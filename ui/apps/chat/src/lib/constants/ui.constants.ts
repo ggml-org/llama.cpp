@@ -6,9 +6,11 @@ import {
 	SHORTCUT_SETTINGS
 } from './keyboard-shortcuts.constants';
 import { ROUTES } from './routes.constants';
+import { UI_DATA_ATTRS as LIB_UI_DATA_ATTRS } from '@ggml-org/llama-ui/constants';
+import Plus from '@lucide/svelte/icons/plus';
 import Search from '@lucide/svelte/icons/search';
 import Settings from '@lucide/svelte/icons/settings';
-import SquarePen from '@lucide/svelte/icons/square-pen';
+import McpLogo from '#lib/components/app/misc/McpLogo.svelte';
 import { SidebarAction, ToolSource } from '#lib/enums/index.ts';
 import type { DesktopIconStripItem } from '#lib/types/index.ts';
 
@@ -71,12 +73,20 @@ export const SYSTEM_MESSAGE_PLACEHOLDER = 'System message';
 
 /** Data attributes for app-level DOM contracts. */
 export const UI_DATA_ATTRS = {
+	...LIB_UI_DATA_ATTRS,
 	ACTIVE: 'data-active',
 	ACTIVE_TAB: 'data-active-tab',
+	/** On every item of an attachments list. */
+	ATTACHMENT: 'data-attachment',
 	/** On <html> while the main chat form is expanded (a full-screen sheet on a phone). */
 	CHAT_FORM_SHEET: 'data-chat-form-sheet',
 	CONVERSATION_ROW: 'data-conversation-row',
-	HIGHLIGHT_THEME_PREVIEW: 'data-highlight-theme-preview',
+	/** On the mention and the attachment being pointed at, while `MENTION_FOCUS` is set. */
+	MENTION_ACTIVE: 'data-mention-active',
+	/** On the chat form's card while a mention or the attachment it added is hovered. */
+	MENTION_FOCUS: 'data-mention-focus',
+	/** The file path of a mention badge, and of the attachment a mention added. */
+	MENTION_PATH: 'data-mention-path',
 	PICKER_INDEX: 'data-picker-index',
 	RESULT_INDEX: 'data-result-index',
 	THUMBNAIL_INDEX: 'data-thumbnail-index'
@@ -85,7 +95,8 @@ export const UI_DATA_ATTRS = {
 export const TOOL_GROUP_LABELS = {
 	[ToolSource.BROWSER]: 'Browser',
 	[ToolSource.CUSTOM]: 'JSON Schema',
-	[ToolSource.SERVER]: 'Server'
+	// the machine llama-server runs on, which may not be the one in front of you
+	[ToolSource.SERVER]: 'Computer'
 } as const;
 
 export const TOOL_SERVER_LABELS = {
@@ -96,22 +107,14 @@ export const TOOL_SERVER_LABELS = {
 
 export const TOOLTIP_DELAY_DURATION = 500;
 
-export const VIEWPORT_GUTTER = 8;
-export const MENU_OFFSET = 6;
-
-export const PROCESSING_INFO_TIMEOUT = 2000;
-
 /**
  * Statistics units labels
  */
 export const STATS_UNITS = {
-	TOKENS_PER_SECOND: 't/s'
+	TOKENS_PER_SECOND: 'tk/s'
 } as const;
 
 export const DEFAULT_MOBILE_BREAKPOINT = 768;
-
-/** Models listed per remote provider before the "+ X more" line; search covers the rest. */
-export const REMOTE_PROVIDER_MODEL_LIMIT = 12;
 
 /** Model rows mounted before the list scrolls; a local catalog can hold hundreds. */
 export const MODEL_ROW_WINDOW = 50;
@@ -167,25 +170,30 @@ export const ROW_LONG_PRESS_SLOP_PX = 8;
 /** Max height for tool-result code blocks (json / source / diff / streaming code). */
 export const MAX_HEIGHT_CODE_BLOCK = '22rem';
 
-/** The sidebar's actions at its top: starting, finding and organizing chats. */
+/**
+ * The sidebar's actions, all at its top: a new chat and a search, then the app around the chats -
+ * the models, the MCP servers while Enable MCP is on, and the settings, each waiting behind its
+ * own setting.
+ */
 export const SIDEBAR_ACTIONS_ITEMS: DesktopIconStripItem[] = [
 	{
 		action: SidebarAction.NEW_CHAT,
-		icon: SquarePen,
+		icon: Plus,
 		keys: SHORTCUT_NEW_CHAT,
-		tooltip: 'New chat'
+		tooltip: 'New'
 	},
-	{ action: SidebarAction.SEARCH, icon: Search, keys: SHORTCUT_SEARCH, tooltip: 'Search' }
-];
-
-/** The sidebar's footer: managing the app around the chats. */
-export const SIDEBAR_FOOTER_ITEMS: DesktopIconStripItem[] = [
+	{ action: SidebarAction.SEARCH, icon: Search, keys: SHORTCUT_SEARCH, tooltip: 'Search' },
 	{
 		action: SidebarAction.MANAGE_MODELS,
 		activeRouteId: ROUTES.MODELS,
 		icon: MODEL_ICON,
 		keys: SHORTCUT_MODELS,
 		tooltip: 'Models'
+	},
+	{
+		action: SidebarAction.MCP_SERVERS,
+		icon: McpLogo,
+		tooltip: 'MCP'
 	},
 	{
 		action: SidebarAction.SETTINGS,

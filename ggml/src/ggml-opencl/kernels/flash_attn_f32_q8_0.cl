@@ -977,7 +977,7 @@ __kernel void flash_attn_f32_q8_0_q1_vec_mq_split(
 // flash_attn_f32_q8_0_q1_vec_mq_split_c8 — cluster-parallel variant of the MQ
 // split above, port of the f16/q4_0 c8 kernels
 
-#ifdef HAS_SUBGROUP_SHUFFLE
+#if defined(HAS_SUBGROUP_SHUFFLE) && !defined(FA_NO_C8)
 
 #ifndef FA_CL_C
 #define FA_CL_C 8

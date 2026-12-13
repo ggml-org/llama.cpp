@@ -94,6 +94,7 @@ colors:
   line-control: '{colors.neutral-300}'
   line-focus: '{colors.neutral-400}'
   line-danger: '{colors.fill-danger}'
+  line-divider: '{colors.edge-raised}'
   fill-success: '{colors.green-550}'
   fill-warning: '{colors.amber-400}'
   fill-danger: '{colors.red-550}'
@@ -114,6 +115,8 @@ colors:
   action-primary-hover: 'color-mix(in oklch, {colors.action-primary} 90%, transparent)'
   action-danger: '{colors.fill-danger}'
   action-danger-hover: 'color-mix(in oklch, {colors.action-danger} 90%, transparent)'
+  action-danger-secondary: 'color-mix(in oklch, {colors.fill-danger} 8%, transparent)'
+  action-danger-secondary-hover: 'color-mix(in oklch, {colors.fill-danger} 16%, transparent)'
   action-quiet: 'oklch(0.97 0 0 / 0.3)'
   action-quiet-hover: '{colors.neutral-100}'
   action-ghost-hover: 'oklch(0.556 0 0 / 0.1)'
@@ -145,6 +148,7 @@ colors:
   line-control-dark: '{colors.white-a12}'
   line-focus-dark: '{colors.neutral-500}'
   line-danger-dark: '{colors.fill-danger-dark}'
+  line-divider-dark: '{colors.edge-raised-dark}'
   fill-success-dark: '{colors.green-450}'
   fill-warning-dark: '{colors.amber-250}'
   fill-danger-dark: '{colors.red-450}'
@@ -165,6 +169,8 @@ colors:
   action-primary-hover-dark: 'color-mix(in oklch, {colors.action-primary-dark} 90%, transparent)'
   action-danger-dark: 'color-mix(in oklch, {colors.fill-danger-dark} 58%, transparent)'
   action-danger-hover-dark: 'color-mix(in oklch, {colors.fill-danger-dark} 68%, transparent)'
+  action-danger-secondary-dark: 'color-mix(in oklch, {colors.fill-danger-dark} 12%, transparent)'
+  action-danger-secondary-hover-dark: 'color-mix(in oklch, {colors.fill-danger-dark} 22%, transparent)'
   action-quiet-dark: 'oklch(0.708 0 0 / 0.15)'
   action-quiet-hover-dark: 'oklch(0.708 0 0 / 0.25)'
   action-ghost-hover-dark: 'oklch(0.708 0 0 / 0.1)'
@@ -196,6 +202,11 @@ typography:
   caption:
     fontFamily: 'Llama Sans'
     fontSize: 0.75rem
+    fontWeight: 400
+    lineHeight: 1rem
+  caption-lg:
+    fontFamily: 'Llama Sans'
+    fontSize: 0.8125rem
     fontWeight: 400
     lineHeight: 1rem
   caption-sm:
@@ -508,16 +519,16 @@ components:
     backgroundColor: '#363636'
     textColor: '{colors.fg-default-dark}'
   switch-track:
-    backgroundColor: '{colors.surface-muted}'
+    backgroundColor: '{colors.line-control}'
     rounded: '{rounded.full}'
     height: '18px'
     width: '32px'
   switch-track-dark:
-    backgroundColor: '{colors.surface-muted-dark}'
+    backgroundColor: '{colors.line-control-dark}'
   switch-track-on:
-    backgroundColor: '{colors.action-primary}'
+    backgroundColor: '{colors.fill-info}'
   switch-track-on-dark:
-    backgroundColor: '{colors.action-primary-dark}'
+    backgroundColor: '{colors.fill-info-dark}'
   switch-thumb:
     backgroundColor: '{colors.surface-lifted}'
     rounded: '{rounded.full}'
@@ -525,9 +536,7 @@ components:
   switch-thumb-dark:
     backgroundColor: '{colors.surface-lifted-dark}'
   switch-thumb-on:
-    backgroundColor: '{colors.surface-lifted}'
-  switch-thumb-on-dark:
-    backgroundColor: '{colors.surface-raised-dark}'
+    backgroundColor: '{colors.fg-on-danger}'
   copy-feedback:
     backgroundColor: '{colors.surface-page}'
     textColor: '{colors.fg-success}'
@@ -1074,8 +1083,9 @@ screens. Status lamps, avatars and the round icon buttons in the chat form are f
   same track for their list, with the active tab raised; a `line` variant
   underlines the active tab instead. The chip or underline slides between tabs in 300ms on a
   plain ease-out, with a stretch of at most 5% along the move that is gone by the time it
-  lands; with reduced motion it jumps instead. The switch is the same track with a raised
-  thumb; switched on, the track takes the primary colour. The message statistics view switcher
+  lands; with reduced motion it jumps instead. The switch is a `line-control` track with a raised
+  thumb; switched on, the track takes the info blue (`fill-info`) and the thumb turns white in both
+  themes: the one control that shows its state in colour, so on reads apart from off at a glance. The message statistics view switcher
   uses the tabs tokens.
 - **Toggle groups:** a row of keys, like an old stereo's, not a track. At rest the group is
   a secondary button, the same glass fill, border and shadow as a select trigger, with a
@@ -1091,8 +1101,8 @@ screens. Status lamps, avatars and the round icon buttons in the chat form are f
 - **Sidebar:** `sidebar-surface`, the muted fill at 60% with no inner highlight and the
   ambient edge. On small screens it keeps a plain `shadow-md` instead.
 - **Inset groups:** `inset-group-surface` gathers rows inside a glass panel, like the
-  sidebar footer's Models, MCP and Settings, instead of a rule between them and the rows
-  above. In light mode it is a soft white (`surface-raised` at 85%) on the grey glass; in dark
+  rows of a phone's settings sheet, instead of a rule between them and the rows above. In
+  light mode it is a soft white (`surface-raised` at 85%) on the grey glass; in dark
   mode a raised fill would be darker than the glass, so it is a 3% tint of the text colour. It
   takes the sidebar's ambient edge, no inner highlight and only a faint, wide shade under it
   (`0 2px 8px -4px`, 8% black in light, 40% in dark), with the card radius. It reads as part of
@@ -1124,6 +1134,18 @@ screens. Status lamps, avatars and the round icon buttons in the chat form are f
   on a phone is a drawer. A new chat has no header yet: it offers "Set working directory" in
   the + menu instead, and no chip sits under the form on a phone. The header steps aside with
   the corner keys while the expanded chat form covers the screen.
+- **Dialog title bar:** a dialog that holds a page of its own, like Settings, MCP Servers,
+  Discover or the background tasks, is a `panel` (`Dialog.Content variant="panel"`) with a
+  `bar` header (`Dialog.Header variant="bar"`): the title, any actions for the whole dialog
+  and the close in one 44px row over a line, and a `Dialog.Body` under it that scrolls on its
+  own while the bar stays put. The bar's title is `text-label` at medium weight. Lines inside
+  a dialog, under its bar or beside its sidebar, are dividers (see Dividers). Dialog and
+  alert titles are words alone, with no icon beside them.
+- **Dividers:** every line that separates content, under a header or over a footer, beside a
+  sidebar, between list or table rows and between menu items, takes `line-divider`, the edge
+  of a raised surface (`edge-raised`), not `line-default`, so it reads as part of the frame:
+  `border-divider` (`DIVIDER_CLASS`), `divide-divider` or `bg-divider` for a 1px rule, and
+  `Separator` draws it too. Outlines of controls, fields and cards keep their own lines.
 - **Dialogs on phones:** below `md` every dialog is full screen, whatever size it takes on a
   desktop. The shared `Dialog.Content` does this, so a dialog sets only its desktop size and
   never its own phone size. Its top and bottom borders take the height of the status bar and
@@ -1197,6 +1219,8 @@ screens. Status lamps, avatars and the round icon buttons in the chat form are f
 - Don't stack two glass surfaces with blur directly on top of each other.
 - Don't give a dialog its own size on a phone: every dialog is full screen there. Only alerts
   stay small and centred.
+- Don't put an icon in a dialog's or an alert's title, or build a dialog's title bar by hand:
+  use the `bar` header.
 - Don't put more than one floating key on a phone page, or use one for anything but the
   page's main action.
 - Don't lift a bottom corner action above the home indicator's inset in the installed app,
