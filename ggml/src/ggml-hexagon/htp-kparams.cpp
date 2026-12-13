@@ -1267,8 +1267,8 @@ finalize:
     }
     kparams->div_ne12_ne1 = init_fastdiv_values(ne12 * ne11);
     kparams->div_ne1      = init_fastdiv_values(ne11);
-    kparams->div_r2       = init_fastdiv_values(ne02 > 0 ? ne12 / ne02 : 1);
-    kparams->div_r3       = init_fastdiv_values(ne03 > 0 ? ne13 / ne03 : 1);
+    kparams->div_r2       = init_fastdiv_values((ne02 > 0 && ne12 >= ne02) ? ne12 / ne02 : 1);
+    kparams->div_r3       = init_fastdiv_values((ne03 > 0 && ne13 >= ne03) ? ne13 / ne03 : 1);
     kparams->div_ne12     = init_fastdiv_values(ne12);
 
     if (kparams->kernel_type == HTP_MM_KERNEL_UNSUPPORTED || (size_t) kparams->vtcm_size > vtcm_budget) {
@@ -1544,8 +1544,8 @@ static bool htp_kparams_solve_mmnx(
 finalize:
     kparams->div_ne12_ne1 = init_fastdiv_values(ne12 * ne11);
     kparams->div_ne1      = init_fastdiv_values(ne11);
-    kparams->div_r2       = init_fastdiv_values(ne02 > 0 ? ne12 / ne02 : 1);
-    kparams->div_r3       = init_fastdiv_values(ne03 > 0 ? ne13 / ne03 : 1);
+    kparams->div_r2       = init_fastdiv_values((ne02 > 0 && ne12 >= ne02) ? ne12 / ne02 : 1);
+    kparams->div_r3       = init_fastdiv_values((ne03 > 0 && ne13 >= ne03) ? ne13 / ne03 : 1);
     kparams->div_ne12     = init_fastdiv_values(ne12);
     return (size_t) kparams->vtcm_size <= vtcm_budget;
 }
@@ -1608,8 +1608,8 @@ static bool htp_kparams_solve_mmnx_glu(
     kparams->glu_op       = glu_op;
     kparams->div_ne12_ne1 = init_fastdiv_values(ne12 * ne11);
     kparams->div_ne1      = init_fastdiv_values(ne11);
-    kparams->div_r2       = init_fastdiv_values(ne02 > 0 ? ne12 / ne02 : 1);
-    kparams->div_r3       = init_fastdiv_values(ne03 > 0 ? ne13 / ne03 : 1);
+    kparams->div_r2       = init_fastdiv_values((ne02 > 0 && ne12 >= ne02) ? ne12 / ne02 : 1);
+    kparams->div_r3       = init_fastdiv_values((ne03 > 0 && ne13 >= ne03) ? ne13 / ne03 : 1);
     kparams->div_ne12     = init_fastdiv_values(ne12);
     return kparams->n_hmx == 1 && htp_mm_kernel_is_hmx_2d(kparams->kernel_type) && (size_t) kparams->vtcm_size <= vtcm_budget;
 }
