@@ -15103,6 +15103,13 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
 
     ctx->tensor_ctxs[node_idx] = compute_ctx;
 
+    if (last_node && vk_perf_logger_enabled && vk_perf_logger_concurrent) {
+        // end timestamp for the nodes after the last sync, in the command buffer of the last dispatch
+        // so that the time until the next submission is not counted
+        ctx->query_node_idx[ctx->query_idx] = cgraph->n_nodes;
+        compute_ctx->s->buffer->buf.writeTimestamp(vk::PipelineStageFlagBits::eAllCommands, ctx->query_pool, ctx->query_idx++);
+    }
+
 #if defined(GGML_VULKAN_CHECK_RESULTS)
     // Force context reset on each node so that each tensor ends up in its own context
     // and can be run and compared to its CPU equivalent separately
@@ -17157,11 +17164,6 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         // End the command buffer and submit/wait
         GGML_ASSERT(!ctx->compute_ctx.expired());
         compute_ctx = ctx->compute_ctx.lock();
-        if (vk_perf_logger_concurrent) {
-            // end timestamp for the nodes after the last sync
-            ctx->query_node_idx[ctx->query_idx] = cgraph->n_nodes;
-            compute_ctx->s->buffer->buf.writeTimestamp(vk::PipelineStageFlagBits::eAllCommands, ctx->query_pool, ctx->query_idx++);
-        }
         ggml_vk_ctx_end(compute_ctx);
 
         ggml_vk_submit(compute_ctx, ctx->device->fence);
