@@ -1697,6 +1697,7 @@ bool llm_arch_mmid_down_bf16(const llm_arch & arch) {
 bool llama_arch_supports_save(llm_arch arch) {
     switch (arch) {
         case LLM_ARCH_SENSENOVA_U1:
+        case LLM_ARCH_SENSENOVA_LOOP:
         case LLM_ARCH_GEMMA3N:
         case LLM_ARCH_BITNET:
         case LLM_ARCH_T5:
