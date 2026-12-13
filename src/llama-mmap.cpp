@@ -688,6 +688,9 @@ static llama_mmap::ranges ranges_complement(llama_mmap::ranges ranges, size_t li
 
     size_t pos = 0;
     for (const auto & range : ranges) {
+        if (range.first >= range.second) {
+            continue;
+        }
         const size_t beg = std::min(range.first,  limit);
         const size_t end = std::min(range.second, limit);
         if (beg > pos) {
@@ -756,12 +759,19 @@ struct llama_mmap::impl {
         mapped_fragments.emplace_back(0, file->size());
     }
 
-    static void align_range(size_t * first, size_t * last, size_t page_size) {
+    static void align_range(size_t * first, size_t * last, size_t page_size, size_t size) {
         size_t offset_in_page = *first & (page_size - 1);
         size_t offset_to_page = offset_in_page == 0 ? 0 : page_size - offset_in_page;
+        if (offset_to_page >= *last - *first) {
+            *first = *last;
+            return;
+        }
         *first += offset_to_page;
 
-        *last = *last & ~(page_size - 1);
+        // also unmap the tail page when unmapping up to EOF
+        if (*last < size) {
+            *last = *last & ~(page_size - 1);
+        }
 
         if (*last <= *first) {
             *last = *first;
@@ -769,36 +779,47 @@ struct llama_mmap::impl {
     }
 
     void unmap_fragment(size_t first, size_t last) {
-        int page_size = sysconf(_SC_PAGESIZE);
-        align_range(&first, &last, page_size);
-        size_t len = last - first;
+        if (first >= size || first >= last) {
+            return;
+        }
+        last = std::min(last, size);
 
-        if (len == 0) {
+        static const long page_size_l = sysconf(_SC_PAGESIZE);
+        if (page_size_l <= 0) {
+            return;
+        }
+        const size_t page_size = (size_t) page_size_l;
+
+        align_range(&first, &last, page_size, size);
+        if (last <= first) {
             return;
         }
 
         GGML_ASSERT(first % page_size == 0);
-        GGML_ASSERT(last % page_size == 0);
+        GGML_ASSERT(last % page_size == 0 || last == size);
         GGML_ASSERT(last > first);
 
-        void * next_page_start = (uint8_t *) addr + first;
-
-        if (munmap(next_page_start, len)) {
-            LLAMA_LOG_WARN("warning: munmap failed: %s\n", strerror(errno));
-        }
-
         std::vector<std::pair<size_t, size_t>> new_mapped_fragments;
+        new_mapped_fragments.reserve(mapped_fragments.size() + 1);
         for (const auto & frag : mapped_fragments) {
-            if (frag.first < first && frag.second > last) {
-                new_mapped_fragments.emplace_back(frag.first, first);
-                new_mapped_fragments.emplace_back(last, frag.second);
-            } else if (frag.first < first && frag.second > first) {
-                new_mapped_fragments.emplace_back(frag.first, first);
-            } else if (frag.first < last && frag.second > last) {
-                new_mapped_fragments.emplace_back(last, frag.second);
-            } else if (frag.first >= first && frag.second <= last) {
-            } else {
+            if (frag.second <= first || frag.first >= last) {
                 new_mapped_fragments.push_back(frag);
+                continue;
+            }
+
+            const size_t unmap_beg = std::max(frag.first, first);
+            const size_t unmap_end = std::min(frag.second, last);
+            if (munmap((uint8_t *) addr + unmap_beg, unmap_end - unmap_beg)) {
+                LLAMA_LOG_WARN("warning: munmap failed: %s\n", strerror(errno));
+                new_mapped_fragments.push_back(frag);
+                continue;
+            }
+
+            if (frag.first < unmap_beg) {
+                new_mapped_fragments.emplace_back(frag.first, unmap_beg);
+            }
+            if (frag.second > unmap_end) {
+                new_mapped_fragments.emplace_back(unmap_end, frag.second);
             }
         }
         mapped_fragments = std::move(new_mapped_fragments);
@@ -912,6 +933,16 @@ size_t llama_mmap::size() const { return pimpl->size; }
 void * llama_mmap::addr() const { return pimpl->addr; }
 
 void llama_mmap::unmap_fragment(size_t first, size_t last) { pimpl->unmap_fragment(first, last); }
+
+void llama_mmap::unmap_unused(const ranges & used) {
+#if defined(_POSIX_MAPPED_FILES) || defined(_WIN32)
+    for (const auto & gap : ranges_complement(used, size())) {
+        unmap_fragment(gap.first, gap.second);
+    }
+#else
+    GGML_UNUSED(used);
+#endif
+}
 
 #if defined(_POSIX_MEMLOCK_RANGE) || defined(_WIN32)
 const bool llama_mmap::SUPPORTED  = true;
