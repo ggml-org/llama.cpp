@@ -7817,6 +7817,7 @@ class VisionProjectorType:
     DOTS3NOTE_V = "dots3note_v"
     DOTS3NOTE_A = "dots3note_a" # audio
     DEEPSEEKOCR = "deepseekocr"
+    UNLIMITEDSVG = "unlimitedsvg"
     DEEPSEEKOCR2 = "deepseekocr2"
     DEEPSEEK4V = "deepseek4v"
     DEEPSEEK41V = "deepseek41v"
