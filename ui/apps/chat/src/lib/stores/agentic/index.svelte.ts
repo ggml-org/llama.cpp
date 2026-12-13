@@ -11,6 +11,8 @@
  */
 
 import {
+	ContextOverflowError,
+	type ContextOverflowInfo,
 	createHarness,
 	type InferenceClient,
 	type InferenceEvent,
@@ -20,17 +22,21 @@ import {
 	type ToolContext,
 	type ToolResult
 } from '@ggml-org/llama-harness';
-import { DEFAULT_AGENTIC_CONFIG, NEWLINE, SETTINGS_KEYS } from '#lib/constants/index.ts';
+import {
+	COMPACTION,
+	DEFAULT_AGENTIC_CONFIG,
+	NEWLINE,
+	SETTINGS_KEYS
+} from '#lib/constants/index.ts';
 import {
 	AUDIO_MIME_TO_EXTENSION,
 	DATA_URI_BASE64_REGEX,
 	DEFAULT_AUDIO_EXTENSION,
 	DEFAULT_IMAGE_EXTENSION,
 	IMAGE_MIME_TO_EXTENSION,
-	MCP_ATTACHMENT_NAME_PREFIX,
-	MIME_TYPE_PREFIXES
+	MCP_ATTACHMENT_NAME_PREFIX
 } from '#lib/constants/index.ts';
-import { BuiltInTool, ToolPermissionDecision, ToolSource } from '#lib/enums/index.ts';
+import { ToolPermissionDecision } from '#lib/enums/index.ts';
 import {
 	AttachmentType,
 	HarnessEventType,
@@ -39,16 +45,11 @@ import {
 	MimeTypePrefix,
 	ToolCallType
 } from '#lib/enums/index.ts';
+import { extensions } from '#lib/extensions/index.ts';
 import { ChatService } from '#lib/services/index.ts';
-import { ReadMediaService } from '#lib/services/read-media.service.ts';
-import { SandboxService } from '#lib/services/sandbox.service.ts';
-import { SearchChatsService } from '#lib/services/search-chats.service.ts';
-import { ToolsService } from '#lib/services/tools.service.ts';
 // direct imports between stores, not via the barrel, to avoid circular deps
 import { AgenticGates } from '#lib/stores/agentic/gates.svelte.ts';
-import { backgroundTasksStore } from '#lib/stores/background-tasks.svelte.ts';
 import { conversationsStore } from '#lib/stores/conversations/index.svelte.ts';
-import { mcpStore } from '#lib/stores/mcp/index.svelte.ts';
 import { modelsStore } from '#lib/stores/models/index.svelte.ts';
 import { settingsStore } from '#lib/stores/settings/index.svelte.ts';
 import { toolsStore } from '#lib/stores/tools.svelte.ts';
@@ -68,20 +69,31 @@ import type {
 	AgenticFlowParams,
 	AgenticFlowResult,
 	AgenticSession,
-	MCPToolCall,
+	OpenAIToolDefinition,
 	SettingsConfigType,
 	ToolExecutionResult
 } from '#lib/types/index.ts';
-import type { OpenAIToolDefinition } from '#lib/types/mcp.js';
 import { createAsyncQueue } from '#lib/utils/async-queue.ts';
-import {
-	executeBrowserInfoTool,
-	executeGetDatetimeTool,
-	isAbortError,
-	throwIfAborted
-} from '#lib/utils/index.ts';
+import { isAbortError, throwIfAborted, timingsTokens } from '#lib/utils/index.ts';
 import { toolResultMediaParts } from '#lib/utils/media-content-parts.ts';
 import { SvelteMap } from 'svelte/reactivity';
+
+/** A server error about the context's size, as the harness's overflow error a run recovers from. */
+function asContextOverflow(error: unknown): unknown {
+	const contextInfo = (error as { contextInfo?: ContextOverflowInfo } | null)?.contextInfo;
+
+	return contextInfo ? new ContextOverflowError((error as Error).message, contextInfo) : error;
+}
+
+/**
+ * Whether a response's timings show it filled the context of `model`, the run's, or else the active
+ * conversation's: the server stops one token short of it.
+ */
+function fillsContext(timings: ChatMessageTimings | undefined, model?: string): boolean {
+	const contextTotal = model ? modelsStore.contextSizeOf(model) : modelsStore.activeContextSize;
+
+	return !!timings && contextTotal !== null && timingsTokens(timings) + 1 >= contextTotal;
+}
 
 function createDefaultSession(): AgenticSession {
 	return {
@@ -157,18 +169,6 @@ class AgenticStore {
 	private gates = new AgenticGates();
 	private sessions = new SvelteMap<string, AgenticSession>();
 
-	get isAnyRunning(): boolean {
-		for (const session of this.sessions.values()) {
-			if (session.isRunning) return true;
-		}
-
-		return false;
-	}
-
-	get isReady(): boolean {
-		return true;
-	}
-
 	clearError(conversationId: string): void {
 		this.updateSession(conversationId, { lastError: null });
 	}
@@ -202,32 +202,16 @@ class AgenticStore {
 		return this.gates.consumePendingSteeringMessage(conversationId);
 	}
 
-	getActiveSessions(): Array<{ conversationId: string; session: AgenticSession }> {
-		const active: Array<{ conversationId: string; session: AgenticSession }> = [];
-
-		for (const [conversationId, session] of this.sessions.entries()) {
-			if (session.isRunning) active.push({ conversationId, session });
-		}
-
-		return active;
-	}
-
 	getConfig(settings: SettingsConfigType): AgenticConfig {
 		const maxTurns = Number(settings.agenticMaxTurns) || DEFAULT_AGENTIC_CONFIG.maxTurns;
-		const hasTools =
-			mcpStore.hasEnabledServers() ||
-			toolsStore.serverTools.length > 0 ||
-			toolsStore.browserTools.length > 0 ||
-			toolsStore.customTools.length > 0;
+		const hasTools = toolsStore.providers.some(
+			(provider) => (provider.enabled?.() ?? true) && provider.isConfigured()
+		);
 
 		return {
 			enabled: hasTools && DEFAULT_AGENTIC_CONFIG.enabled,
 			maxTurns
 		};
-	}
-
-	getCurrentTurn(conversationId: string): number {
-		return this.sessions.get(conversationId)?.currentTurn ?? 0;
 	}
 
 	getExecutingToolCallId(conversationId: string): string | null {
@@ -278,10 +262,6 @@ class AgenticStore {
 	/** When the running flow started (ms since epoch), or null when idle. */
 	getStartedAt(conversationId: string): number | null {
 		return this.sessions.get(conversationId)?.startedAt ?? null;
-	}
-
-	getStreamingToolCall(conversationId: string): { name: string; arguments: string } | null {
-		return this.sessions.get(conversationId)?.streamingToolCall ?? null;
 	}
 
 	/** When a call of the running flow started (ms since epoch), or null when it has not. */
@@ -360,8 +340,6 @@ class AgenticStore {
 			return { handled: false };
 		}
 
-		const hasMcpServers = conversationsStore.preferences.policyEnabledServerIds().length > 0;
-
 		console.log(`[AgenticStore] Starting agentic flow with ${tools.length} tools`);
 
 		const normalizedMessages: ApiChatMessageData[] = await ChatService.normalizeMessagesForApi(
@@ -380,7 +358,7 @@ class AgenticStore {
 			totalToolCalls: 0
 		});
 
-		if (hasMcpServers) mcpStore.acquireConnection();
+		const flowCleanups = this.startFlowHooks(conversationId);
 
 		try {
 			await this.executeAgenticLoop({
@@ -410,12 +388,12 @@ class AgenticStore {
 				toolCallStartedAt: {}
 			});
 
-			if (hasMcpServers) {
-				await mcpStore
-					.releaseConnection()
-					.catch((err: unknown) =>
-						console.warn('[AgenticStore] Failed to release MCP connection:', err)
-					);
+			for (const cleanup of flowCleanups) {
+				try {
+					await cleanup();
+				} catch (err) {
+					console.warn('[AgenticStore] A flow hook failed to clean up:', err);
+				}
 			}
 		}
 	}
@@ -429,8 +407,8 @@ class AgenticStore {
 	}
 
 	/**
-	 * Run a tool call where its source runs it: on llama-server, in the
-	 * browser or on an MCP server. Throws when the call fails.
+	 * Run a tool call with the provider that lists it: llama-server's, the
+	 * browser's or an extension's. Throws when the call fails.
 	 */
 	private async dispatchTool(params: {
 		callbacks: AgenticFlowCallbacks;
@@ -440,103 +418,26 @@ class AgenticStore {
 		toolCall: ToolCall;
 	}): Promise<ToolExecutionResult> {
 		const { callbacks, context, conversationId, effectiveModel, toolCall } = params;
-		const { signal } = context;
 		const toolName = toolCall.function.name;
-		const toolSource = toolsStore.getToolSource(toolName);
+		const source = toolsStore.getToolSource(toolName);
+		const provider = source ? toolsStore.providerFor(source) : undefined;
 
-		if (
-			toolSource === ToolSource.SERVER &&
-			toolName === BuiltInTool.SERVER_EXEC_SHELL_COMMAND &&
-			callbacks.createToolResultMessage &&
-			callbacks.updateToolResultMessage
-		) {
-			const args = this.parseToolArguments(toolCall.function.arguments);
-			const cwd = conversationsStore.activeConversation?.cwd;
+		if (!provider) throw new Error(`Unknown tool: ${toolName}`);
 
-			// the first update creates the result message, so the output shows live
-			context.update('');
+		// live output needs a result message that can change while the tool runs
+		const showsLiveOutput = !!(
+			callbacks.createToolResultMessage && callbacks.updateToolResultMessage
+		);
 
-			let accumulated = '';
-			let isError = false;
-
-			// the command can move to the background from its row while it runs, as a task of
-			// this conversation
-			try {
-				for await (const ev of ToolsService.streamTool(
-					toolName,
-					args,
-					signal,
-					cwd,
-					conversationId
-				)) {
-					if (ev.execId !== undefined) {
-						backgroundTasksStore.attach(conversationId, toolCall.id, ev.execId);
-					}
-
-					if (ev.chunk !== null) {
-						accumulated += ev.chunk;
-						context.update(accumulated);
-					}
-
-					if (ev.done) {
-						if (ev.error) {
-							accumulated = accumulated
-								? `${accumulated}\nError: ${ev.error}`
-								: `Error: ${ev.error}`;
-							context.update(accumulated);
-							isError = true;
-						}
-
-						break;
-					}
-				}
-			} finally {
-				backgroundTasksStore.forget(toolCall.id);
+		return provider.execute(
+			{ arguments: toolCall.function.arguments, id: toolCall.id, name: toolName },
+			{
+				conversationId,
+				model: effectiveModel,
+				signal: context.signal,
+				update: showsLiveOutput ? (content) => context.update(content) : undefined
 			}
-
-			return { content: accumulated, isError };
-		}
-
-		if (toolSource === ToolSource.SERVER) {
-			const args = this.parseToolArguments(toolCall.function.arguments);
-			const cwd = conversationsStore.activeConversation?.cwd;
-
-			return ToolsService.executeTool(toolName, args, signal, cwd, conversationId);
-		}
-
-		if (toolSource === ToolSource.BROWSER) {
-			const args = this.parseToolArguments(toolCall.function.arguments);
-
-			if (toolName === BuiltInTool.BROWSER_GET_DATETIME) return executeGetDatetimeTool();
-
-			if (toolName === BuiltInTool.SERVER_GET_INFO) return executeBrowserInfoTool();
-
-			if (toolName === BuiltInTool.BROWSER_SEARCH_CHATS) {
-				return SearchChatsService.executeTool(args, conversationId);
-			}
-
-			if (toolName === BuiltInTool.BROWSER_READ_MEDIA) {
-				return ReadMediaService.executeTool(
-					args,
-					{
-						audio: modelsStore.props.modelSupportsAudio(effectiveModel),
-						vision: modelsStore.props.modelSupportsVision(effectiveModel)
-					},
-					signal,
-					conversationsStore.activeConversation?.cwd
-				);
-			}
-
-			return SandboxService.executeTool(toolName, args, signal);
-		}
-
-		const mcpCall: MCPToolCall = {
-			function: { arguments: toolCall.function.arguments, name: toolName },
-			id: toolCall.id
-		};
-		const executionResult = await mcpStore.executeTool(mcpCall, signal);
-
-		return { content: executionResult.content, isError: false };
+		);
 	}
 
 	/**
@@ -565,6 +466,7 @@ class AgenticStore {
 			onTimings,
 			onToolCallsStreaming,
 			onTurnComplete,
+			prepareTurn,
 			updateToolResultMessage
 		} = callbacks;
 		// the task's wall time, waits included, is stamped on every timings the run reports
@@ -578,6 +480,10 @@ class AgenticStore {
 		}));
 		// result messages of streaming tools, created while the tool runs, by tool call id
 		const streamedResults = new SvelteMap<string, { content: string; messageId: string }>();
+
+		// what the last request read and wrote, to measure the context before the next one
+		let lastTimings: ChatMessageTimings | undefined;
+
 		const events = harness.run(toAgenticMessages(messages) as Message[], harnessTools, signal, {
 			interrupted: () => this.gates.hasPendingSteeringMessage(conversationId),
 			maxTurns: agenticConfig.maxTurns,
@@ -589,6 +495,11 @@ class AgenticStore {
 				await new Promise((r) => setTimeout(r, 0));
 
 				return shouldContinue;
+			},
+			prepareTurn: async () => {
+				const prepared = await prepareTurn?.(lastTimings);
+
+				return prepared && (toAgenticMessages(prepared) as Message[]);
 			}
 		});
 
@@ -645,6 +556,8 @@ class AgenticStore {
 
 				case HarnessEventType.TIMINGS:
 					onTimings?.(event.timings, event.progress);
+
+					if (event.timings) lastTimings = event.timings;
 
 					// completed turns + in-flight turn live counts
 					if (event.llm) this.updateSession(conversationId, { liveLlm: event.llm });
@@ -739,6 +652,10 @@ class AgenticStore {
 
 				case HarnessEventType.DONE:
 					onFlowComplete?.(withTotalTime(event.timings, startedAt));
+
+					// the output limit cut a tool call short, so it never ran: say so rather than end quietly
+					if (event.reason === COMPACTION.FINISH_CUT && lastStreamingToolCallName)
+						throw new Error(COMPACTION.TOOL_CALL_CUT_ERROR);
 
 					break;
 
@@ -859,7 +776,7 @@ class AgenticStore {
 			attachmentIndex += 1;
 			const name = this.buildAttachmentName(mimeType, attachmentIndex);
 
-			if (mimeType.startsWith(MIME_TYPE_PREFIXES.IMAGE)) {
+			if (mimeType.startsWith(MimeTypePrefix.IMAGE)) {
 				attachments.push({ base64Url: trimmedLine, name, type: AttachmentType.IMAGE });
 
 				return `[Attachment saved: ${name}]`;
@@ -892,14 +809,27 @@ class AgenticStore {
 			stream: ({ messages, signal, tools }) => {
 				const events = createAsyncQueue<InferenceEvent>();
 
+				// a response the server stopped at the end of the context did not fit: no answer
+				let reachedContextEnd = false;
+
 				ChatService.sendMessage(
 					messages as ApiChatMessageData[],
 					{
 						...options,
 						onChunk: (chunk: string) =>
 							events.push({ delta: chunk, type: InferenceEventType.TEXT }),
-						onComplete: () => {
-							/* Completion handled after sendMessage resolves */
+						onComplete: (
+							_content: string,
+							_reasoning?: string,
+							timings?: ChatMessageTimings,
+							_toolCalls?: string,
+							finishReason?: string
+						) => {
+							if (!finishReason) return;
+
+							events.push({ reason: finishReason, type: InferenceEventType.FINISH });
+							reachedContextEnd =
+								finishReason === COMPACTION.FINISH_CUT && fillsContext(timings, options.model);
 						},
 						onCompletionId: (id: string) =>
 							events.push({ id, type: InferenceEventType.COMPLETION_ID }),
@@ -927,8 +857,11 @@ class AgenticStore {
 					conversationId,
 					signal
 				).then(
-					() => events.close(),
-					(error: unknown) => events.fail(error)
+					() =>
+						reachedContextEnd
+							? events.fail(new ContextOverflowError(COMPACTION.CONTEXT_END_ERROR))
+							: events.close(),
+					(error: unknown) => events.fail(asContextOverflow(error))
 				);
 
 				return events;
@@ -936,28 +869,41 @@ class AgenticStore {
 		};
 	}
 
-	private parseToolArguments(args: string | Record<string, unknown>): Record<string, unknown> {
-		if (typeof args === 'object') return args;
+	/**
+	 * Run the `flow` hooks of the extensions and collect what they want run
+	 * when the flow ends. A hook that throws is skipped.
+	 */
+	private startFlowHooks(conversationId: string): Array<() => void | Promise<void>> {
+		const cleanups: Array<() => void | Promise<void>> = [];
 
-		const trimmed = args.trim();
+		for (const hook of extensions.contributions('flow')) {
+			try {
+				const cleanup = hook({ conversationId });
 
-		if (trimmed === '') return {};
+				if (cleanup) cleanups.push(cleanup);
+			} catch (err) {
+				console.warn('[AgenticStore] A flow hook failed:', err);
+			}
+		}
 
-		return JSON.parse(trimmed) as Record<string, unknown>;
+		return cleanups;
 	}
 
 	/**
 	 * The tools a flow under this policy offers the model, none when agentic
 	 * is off. Server tools are fetched first: a disabled /tools endpoint stays
 	 * disabled for the life of the server, so the tools panel is the only
-	 * place that probes it again. Every settings-enabled MCP server is
-	 * initialized, and the collection filters by the policy, so switching
-	 * policies never re-initializes connections; a caller without a policy
-	 * falls back to the global defaults.
+	 * place that probes it again. The providers get their tools ready next,
+	 * and the collection filters by the policy, so switching policies never
+	 * makes a provider start over; a caller without a policy falls back to
+	 * the global defaults.
 	 */
 	private async toolsFor(toolPolicy?: AgenticToolPolicy): Promise<OpenAIToolDefinition[]> {
+		// a message sent right after the app opened still gets the extensions' tools and flow hooks
+		await extensions.settled;
+
 		if (
-			toolsStore.serverTools.length === 0 &&
+			!toolsStore.hasServerTools &&
 			!toolsStore.loading &&
 			!toolsStore.isToolsEndpointUnreachable
 		) {
@@ -971,13 +917,7 @@ class AgenticStore {
 			toolPolicy?.disabledToolCategories ?? toolsStore.disabledToolCategories
 		);
 
-		if (conversationsStore.preferences.policyEnabledServerIds().length > 0) {
-			const initialized = await mcpStore.ensureInitialized();
-
-			if (!initialized) {
-				console.log('[AgenticStore] MCP not initialized');
-			}
-		}
+		for (const provider of toolsStore.providers) await provider.prepare?.();
 
 		return toolsStore.getEnabledToolsForLLM(disabledTools, disabledToolCategories);
 	}

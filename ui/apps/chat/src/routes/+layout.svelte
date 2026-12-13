@@ -3,6 +3,7 @@
 	import * as Tooltip from '@ggml-org/llama-ui/ui/tooltip';
 	import {
 		DialogConfirmation,
+		DialogConfirmToolChange,
 		DialogConversationSelection,
 		DialogImportConversationPreview,
 		DialogImportConversationsResult,
@@ -19,11 +20,13 @@
 		FAVICON_PATHS,
 		FAVICON_SELECTORS,
 		HEADERS,
+		HTTP_STATUS,
 		NEW_CHAT_TAB_ID,
 		ROUTES,
 		SETTINGS_KEYS,
 		TOOLTIP_DELAY_DURATION
 	} from '#lib/constants/index.ts';
+	import { MimeTypeApplication } from '#lib/enums/index.ts';
 	import { useDropImport } from '#lib/hooks/use-drop-import.svelte.ts';
 	import { useKeyboardShortcuts } from '#lib/hooks/use-keyboard-shortcuts.svelte.ts';
 	import { usePwa } from '#lib/hooks/use-pwa.svelte.ts';
@@ -34,7 +37,6 @@
 		chatStore,
 		conversationsStore,
 		deviceStore,
-		mcpStore,
 		modelsStore,
 		serverStore,
 		settingsStore,
@@ -191,17 +193,20 @@
 				(page.route.id === ROUTES.START ||
 					page.route.id === ROUTES.CHAT ||
 					page.route.id === ROUTES.MODELS) &&
-				page.status !== 401 &&
-				page.status !== 403
+				page.status !== HTTP_STATUS.UNAUTHORIZED &&
+				page.status !== HTTP_STATUS.FORBIDDEN
 			) {
 				const headers: Record<string, string> = {
-					'Content-Type': 'application/json',
-					[HEADERS.AUTHORIZATION]: `${HEADERS.BEARER}${apiKey.trim()}`
+					[HEADERS.AUTHORIZATION]: `${HEADERS.BEARER}${apiKey.trim()}`,
+					[HEADERS.CONTENT_TYPE]: MimeTypeApplication.JSON
 				};
 
 				fetch(serverUrl('/props'), { headers })
 					.then((response) => {
-						if (response.status === 401 || response.status === 403) {
+						if (
+							response.status === HTTP_STATUS.UNAUTHORIZED ||
+							response.status === HTTP_STATUS.FORBIDDEN
+						) {
 							window.location.reload();
 						}
 					})
@@ -301,38 +306,6 @@
 		return () => {
 			modelsStore.status.unsubscribe();
 		};
-	});
-
-	// Background MCP server health checks on app load.
-	// Health-check every configured server with a URL - including disabled ones -
-	// so the MCP servers dialog can display health metadata for servers that are
-	// currently turned off. Disabled servers never get promoted to active
-	// connections (see runHealthCheck), so their tools/prompts/resources stay
-	// out of the chat-side stores.
-	// Only IDLE servers are checked; already-resolved (SUCCESS / ERROR) servers
-	// keep their existing state, so adding or removing a server does not flash
-	// every other card back through skeleton state.
-	$effect(() => {
-		if (!browser) return;
-
-		// Enable MCP off: no server is checked or connected, open connections close
-		if (!mcpStore.isFeatureEnabled) {
-			untrack(() => void mcpStore.shutdown());
-
-			return;
-		}
-
-		const mcpServers = mcpStore.getServers();
-		const serversWithUrls = mcpServers.filter((s) => s.url.trim());
-
-		if (serversWithUrls.length > 0) {
-			untrack(() => {
-				// Run health checks in background (don't await)
-				mcpStore.runHealthChecksForServers(serversWithUrls, true).catch((error) => {
-					console.warn('[layout] MCP health checks failed:', error);
-				});
-			});
-		}
 	});
 
 	// Monitor API key changes and redirect to error page if removed or changed when required
@@ -528,6 +501,8 @@
 		onClose={dropImport.cancelBulk}
 		onOpen={dropImport.openConversation}
 	/>
+
+	<DialogConfirmToolChange />
 
 	<!-- a debug tool, kept with the tests and loaded on demand, so it stays out of the production bundle -->
 	{#if import.meta.env.DEV && import.meta.env.VITE_DEBUG}

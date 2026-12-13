@@ -1,3 +1,4 @@
+import type { ToolActivity } from '@ggml-org/llama-harness';
 import { AttachmentType, ReasoningEffort, ToolSource } from '#lib/enums/index.ts';
 import type { ChatMessageTimings, ChatMessageType, ChatRole } from '#lib/types/chat.js';
 import type { Group } from '#lib/types/groups.js';
@@ -148,6 +149,8 @@ export interface DatabaseMessage {
 	isSynthetic?: boolean;
 	/** Steps a compaction node keeps as written before it, read by the model after its summary */
 	kept?: number;
+	/** What the tool calls a compaction node summarizes acted on, its earlier compactions' included */
+	toolActivity?: ToolActivity;
 	children: string[];
 	extra?: DatabaseMessageExtra[];
 	timings?: ChatMessageTimings;

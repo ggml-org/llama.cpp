@@ -1,10 +1,12 @@
 <script lang="ts">
-	import { colorLevelBgClass, colorLevelValueTextClass } from './context-gauge';
+	import { colorLevelValueTextClass } from './context-gauge';
+	import ContextGaugeBreakdown from './ContextGaugeBreakdown.svelte';
 	import ContextGaugeDetails from './ContextGaugeDetails.svelte';
 	import ContextGaugeLoadModel from './ContextGaugeLoadModel.svelte';
 	import { gaugePopupClose } from './gauge-popup.svelte';
 	import { Button } from '@ggml-org/llama-ui/ui/button';
 	import { FoldVertical, Loader2 } from '@lucide/svelte';
+	import { useContextBreakdown } from '#lib/hooks/use-context-breakdown.svelte.ts';
 	import { useContextGauge } from '#lib/hooks/use-context-gauge.svelte.ts';
 	import { agenticStore, chatStore, conversationsStore, deviceStore } from '#lib/stores/index.ts';
 	import { formatParameters } from '#lib/utils/formatters.ts';
@@ -19,6 +21,7 @@
 	let { basic = false, inDrawer = false }: Props = $props();
 
 	const gauge = useContextGauge();
+	const breakdown = useContextBreakdown();
 
 	// The gauge hook wraps a processing state instance that only follows the
 	// live stream while its own monitoring flag is set, so the panel instance
@@ -104,17 +107,7 @@
 			</span>
 		</div>
 
-		<!-- the gauge's own meter: blue while the context is simply being used, the warning's and
-		     then the danger's colour as it runs short -->
-		<div class="h-1.5 w-full overflow-hidden rounded-full bg-muted">
-			<div
-				style:width="{gauge.contextPercent}%"
-				class={[
-					'h-full rounded-full transition-[width] duration-300',
-					colorLevelBgClass(gauge.colorLevel)
-				]}
-			></div>
-		</div>
+		<ContextGaugeBreakdown parts={breakdown.parts} used={breakdown.used} />
 	{:else}
 		<div class="text-caption text-muted-foreground max-md:text-body-sm">
 			No context info available
