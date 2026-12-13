@@ -1261,7 +1261,21 @@ static void mul_mat_vec_q_moe_launch(
 }
 
 #if defined(GGML_USE_HIP) && !defined(GGML_CUDA_FORCE_CUBLAS)
-static constexpr int mmvq_prepared_max_cols(ggml_type type, int64_t k) {
+static constexpr int mmvq_prepared_max_cols(ggml_type type, int64_t m, int64_t k) {
+    if (m > 128) {
+        if (type != GGML_TYPE_Q4_K) {
+            return 0;
+        }
+        if (m <= 512 && k <= 2304) {
+            // At 512 rows, MMQ can win at the upper end of the Q4_K K and N ranges.
+            return m == 512 && k > 2048 ? 19 : 23;
+        }
+        if (m <= 256 && k <= 4096) {
+            return 12;
+        }
+        return 0;
+    }
+
     switch (type) {
         case GGML_TYPE_Q4_K:
         case GGML_TYPE_Q5_K:
@@ -1304,8 +1318,8 @@ static void mul_mat_vec_q_switch_ncols_dst(
 #if defined(GGML_USE_HIP) && !defined(GGML_CUDA_FORCE_CUBLAS)
     if (use_prepared) {
         GGML_ASSERT(!ids && nchannels_x == 1 && nchannels_y == 1 && nchannels_dst == 1 && nsamples_x == 1 && nsamples_dst == 1);
-        // At the minimum supported K, a zero column limit means the type is unsupported.
-        if constexpr (mmvq_prepared_max_cols(type, 512) > 0) {
+        // For small matrices, a zero column limit means the type is unsupported.
+        if constexpr (mmvq_prepared_max_cols(type, 128, 512) > 0) {
             constexpr int tile_cols = MMVQ_PREPARED_TILE_COLS;
             const int warp_size = ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size;
             const dim3 grid(nrows_x, (ncols_dst + tile_cols - 1)/tile_cols);
@@ -1801,14 +1815,9 @@ bool ggml_cuda_should_use_mmvq_prepared(const ggml_tensor * src0, const ggml_ten
     const int64_t n = src1->ne[1];
     const int64_t k = src0->ne[0];
     const int64_t min_cols = src0->type == GGML_TYPE_IQ4_NL ? 7 : 6;
+    const int64_t max_cols = mmvq_prepared_max_cols(src0->type, m, k);
     if (src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 ||
-            m < 1 || n < min_cols || k < 512 || k > 8192 || n > mmvq_prepared_max_cols(src0->type, k)) {
-        return false;
-    }
-    // At 512 rows, MMQ can win at the upper end of the Q4_K K and N ranges.
-    const int64_t medium_q4_k_max_n = m == 512 && k > 2048 ? 19 : 23;
-    if (m > 128 && !(src0->type == GGML_TYPE_Q4_K &&
-            ((m <= 256 && n <= 12 && k <= 4096) || (m <= 512 && n <= medium_q4_k_max_n && k <= 2304)))) {
+            m < 1 || k < 512 || k > 8192 || n < min_cols || n > max_cols) {
         return false;
     }
     const ggml_prec prec = ggml_prec_get_src(dst, 1);
