@@ -3,15 +3,62 @@
 #include "server-http.h"
 
 #include <atomic>
+#include <condition_variable>
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <vector>
 
 // streaming buffer for one generation, survives HTTP disconnect. the producer appends SSE bytes,
 // readers drain from any offset via read_from. keyed by conversation_id, one conv = one live session
 
-struct stream_session;
+enum class stream_read_status {
+    OK,
+    OFFSET_LOST,
+};
+
+struct stream_session {
+    std::string conversation_id;
+    int64_t     started_ts; // unix seconds at construction
+
+    stream_session(std::string conversation_id_, size_t max_bytes_);
+    stream_session(const stream_session &)             = delete;
+    stream_session & operator=(const stream_session &) = delete;
+
+    bool append(const char * data, size_t len);
+
+    void finalize();
+
+    // drain from offset into sink, blocking for more bytes or finalize. OFFSET_LOST if offset
+    // fell below the dropped prefix
+    stream_read_status read_from(size_t offset,
+        const std::function<bool(const char *, size_t)> & sink,
+        const std::function<bool()> & should_stop);
+
+    // append what is buffered from offset to out without waiting. OFFSET_LOST if offset fell below the dropped prefix
+    stream_read_status read_available(size_t offset, std::string & out) const;
+
+    bool    is_done() const;
+    bool    is_cancelled() const;
+    size_t  total_size() const;     // bytes that ever entered the session
+    size_t  dropped_prefix() const; // bytes evicted from the front due to cap
+    int64_t completed_at() const;   // 0 while alive, unix seconds after finalize
+
+    void cancel();
+
+private:
+    mutable std::mutex      mu;
+    std::condition_variable cv;
+    std::vector<char>       buffer;
+    size_t                  prefix_dropped;
+    size_t                  cap_bytes;
+    bool                    done;
+    std::atomic<bool>       cancelled; // polled lock-free by the should_stop closure, no mu
+    int64_t                 completed_ts;
+};
 
 using stream_session_ptr = std::shared_ptr<stream_session>;
 
@@ -50,7 +97,7 @@ void server_stream_session_manager_stop();
 // decoded path would split before the param is captured
 server_http_context::handler_t server_stream_make_get_handler();
 // POST /v1/streams/lookup with body {"conversation_ids": [...]}: only answers for ids the
-// caller already owns (the WebUI passes the convs visible in its sidebar), the server never
+// caller already owns (Llama Chat passes the convs visible in its sidebar), the server never
 // lists ids it has not been asked about, so a random caller cannot enumerate live sessions
 server_http_context::handler_t server_stream_make_lookup_handler();
 server_http_context::handler_t server_stream_make_delete_handler();

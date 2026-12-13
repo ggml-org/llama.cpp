@@ -142,7 +142,65 @@ static __global__ void soft_max_f32(
     }
 }
 
-// TODO: Template to allow keeping ncols in registers if they fit
+#define CUDA_SOFT_MAX_SHORT_NCOLS 8
+
+template <typename T>
+static __global__ void soft_max_f32_short(
+        const float * x, const T * mask, const float * sinks, float * dst, const soft_max_params p,
+        const uint3 ne01_fdv, const uint3 ne02_fdv, const uint3 ne12_fdv, const uint3 ne13_fdv) {
+    const uint32_t rowx = blockIdx.x*blockDim.x + threadIdx.x;
+    if (rowx >= p.nrows_x) {
+        return;
+    }
+
+    const uint32_t i012 = fastdiv(rowx, ne01_fdv);
+    const uint32_t i01  = rowx - i012*ne01_fdv.z;
+    const uint32_t i03  = fastdiv(i012, ne02_fdv);
+    const uint32_t i02  = i012 - i03*ne02_fdv.z;
+
+    const uint32_t i12 = fastmodulo(i02, ne12_fdv);
+    const uint32_t i13 = fastmodulo(i03, ne13_fdv);
+
+    const int ncols = p.ncols;
+
+    x    += (int64_t) rowx*ncols;
+    mask += (i01*p.nb11 + i12*p.nb12 + i13*p.nb13) / sizeof(T) * (mask != nullptr);
+    dst  += (int64_t) rowx*ncols;
+
+    const float slope = get_alibi_slope(p.max_bias, i02, p.n_head_log2, p.m0, p.m1);
+
+    float vals[CUDA_SOFT_MAX_SHORT_NCOLS];
+    float max_val = sinks ? sinks[i02] : -INFINITY;
+
+#pragma unroll
+    for (int col = 0; col < CUDA_SOFT_MAX_SHORT_NCOLS; ++col) {
+        if (col < ncols) {
+            vals[col] = x[col]*p.scale + (mask ? slope*t2f32(mask[col]) : 0.0f);
+            max_val = max(max_val, vals[col]);
+        }
+    }
+
+    float sum = sinks ? expf(sinks[i02] - max_val) : 0.0f;
+
+#pragma unroll
+    for (int col = 0; col < CUDA_SOFT_MAX_SHORT_NCOLS; ++col) {
+        if (col < ncols) {
+            vals[col] = expf(vals[col] - max_val);
+            sum += vals[col];
+        }
+    }
+
+    const float inv_sum = 1.0f / sum;
+
+#pragma unroll
+    for (int col = 0; col < CUDA_SOFT_MAX_SHORT_NCOLS; ++col) {
+        if (col < ncols) {
+            dst[col] = vals[col]*inv_sum;
+        }
+    }
+}
+
+template <int n_elem_per_thread = 0>
 static __device__ void soft_max_f32_parallelize_cols_single_row(const float * __restrict__ x,
                                                                 float * __restrict__ dst,
                                                                 float * __restrict__ tmp_maxs,
@@ -154,98 +212,154 @@ static __device__ void soft_max_f32_parallelize_cols_single_row(const float * __
 
     const cg::grid_group g = cg::this_grid();
 
-    const int tid               = threadIdx.x;
-    const int col_start         = blockIdx.x * blockDim.x + tid;
-    const int n_elem_per_thread = 4;
+    const int tid       = threadIdx.x;
+    const int col_start = blockIdx.x * blockDim.x + tid;
+    const int step_size = gridDim.x * blockDim.x;
 
-    float     local_vals[n_elem_per_thread] = { -INFINITY, -INFINITY, -INFINITY, -INFINITY };
-    float     local_max                     = -INFINITY;
-    const int step_size                     = gridDim.x * blockDim.x;
+    if constexpr (n_elem_per_thread > 0) {
+        float local_vals[n_elem_per_thread];
+        float local_max = -INFINITY;
 
-    // Compute thread-local max
-    for (int col = col_start; col < p.ncols;) {
 #pragma unroll
         for (int i = 0; i < n_elem_per_thread; i++) {
-            const int idx = col + i * step_size;
+            const int idx = col_start + i * step_size;
             local_vals[i] = idx < p.ncols ? x[idx] : -INFINITY;
+            local_max     = fmaxf(local_max, local_vals[i]);
         }
-#pragma unroll
-        for (int i = 0; i < n_elem_per_thread; i++) {
-            local_max = fmaxf(local_max, local_vals[i]);
+
+        local_max = block_reduce<block_reduce_method::MAX>(local_max, shared_vals_max);
+
+        if (tid == 0) {
+            tmp_maxs[blockIdx.x] = local_max;
         }
-        col += step_size * n_elem_per_thread;
-    }
+        g.sync();
 
-    // Compute CTA-level max
-    local_max = block_reduce<block_reduce_method::MAX>(local_max, shared_vals_max);
-
-    // Store CTA-level max to GMEM
-    if (tid == 0) {
-        tmp_maxs[blockIdx.x] = local_max;
-    }
-    g.sync();
-
-    // Compute compute global max from CTA-level maxs
-    assert(gridDim.x < blockDim.x);  // currently we only support this case
-    if (tid < gridDim.x) {
-        local_max = tmp_maxs[tid];
-    } else {
         local_max = -INFINITY;
-    }
-    local_max = block_reduce<block_reduce_method::MAX>(local_max, shared_vals_max);
-
-    // Compute softmax dividends, accumulate divisor
-    float tmp_expf = 0.0f;
-    for (int col = col_start; col < p.ncols;) {
-#pragma unroll
-        for (int i = 0; i < n_elem_per_thread; i++) {
-            const int idx = col + i * step_size;
-            local_vals[i] = idx < p.ncols ? x[idx] : -INFINITY;
+        for (int i = tid; i < (int) gridDim.x; i += blockDim.x) {
+            local_max = fmaxf(local_max, tmp_maxs[i]);
         }
+        local_max = block_reduce<block_reduce_method::MAX>(local_max, shared_vals_max);
+
+        float tmp_expf = 0.0f;
 #pragma unroll
         for (int i = 0; i < n_elem_per_thread; i++) {
-            const int idx = col + i * step_size;
+            const int idx = col_start + i * step_size;
             if (idx < p.ncols) {
                 const float tmp = expf(local_vals[i] - local_max);
-                tmp_expf += tmp;
-                dst[idx] = tmp;
+                local_vals[i]   = tmp;
+                tmp_expf       += tmp;
             }
         }
-        col += step_size * n_elem_per_thread;
-    }
 
-    // Reduce divisor within CTA
-    tmp_expf = block_reduce<block_reduce_method::SUM>(tmp_expf, shared_vals_sum);
+        tmp_expf = block_reduce<block_reduce_method::SUM>(tmp_expf, shared_vals_sum);
 
-    // Store CTA-level sum to GMEM
-    if (tid == 0) {
-        tmp_sums[blockIdx.x] = tmp_expf;
-    }
-    g.sync();
+        if (tid == 0) {
+            tmp_sums[blockIdx.x] = tmp_expf;
+        }
+        g.sync();
 
-    // Compute global sum from CTA-level sums
-    if (tid < gridDim.x) {
-        tmp_expf = tmp_sums[tid];
-    } else {
         tmp_expf = 0.0f;
-    }
-    tmp_expf = block_reduce<block_reduce_method::SUM>(tmp_expf, shared_vals_sum);
-
-    // Divide dividend by global sum + store data
-    for (int col = col_start; col < p.ncols;) {
-#pragma unroll
-        for (int i = 0; i < n_elem_per_thread; i++) {
-            const int idx = col + i * step_size;
-            local_vals[i] = idx < p.ncols ? dst[idx] : -INFINITY;
+        for (int i = tid; i < (int) gridDim.x; i += blockDim.x) {
+            tmp_expf += tmp_sums[i];
         }
+        tmp_expf = block_reduce<block_reduce_method::SUM>(tmp_expf, shared_vals_sum);
+
+        const float inv_sum = 1.0f / tmp_expf;
+
 #pragma unroll
         for (int i = 0; i < n_elem_per_thread; i++) {
-            const int idx = col + i * step_size;
+            const int idx = col_start + i * step_size;
             if (idx < p.ncols) {
-                dst[idx] = local_vals[i] / tmp_expf;
+                dst[idx] = local_vals[i] * inv_sum;
             }
         }
-        col += step_size * n_elem_per_thread;
+    } else {
+        const int n_elem = 4;
+        float local_vals[n_elem] = { -INFINITY, -INFINITY, -INFINITY, -INFINITY };
+        float local_max          = -INFINITY;
+
+        // Compute thread-local max
+        for (int col = col_start; col < p.ncols;) {
+#pragma unroll
+            for (int i = 0; i < n_elem; i++) {
+                const int idx = col + i * step_size;
+                local_vals[i] = idx < p.ncols ? x[idx] : -INFINITY;
+            }
+#pragma unroll
+            for (int i = 0; i < n_elem; i++) {
+                local_max = fmaxf(local_max, local_vals[i]);
+            }
+            col += step_size * n_elem;
+        }
+
+        // Compute CTA-level max
+        local_max = block_reduce<block_reduce_method::MAX>(local_max, shared_vals_max);
+
+        // Store CTA-level max to GMEM
+        if (tid == 0) {
+            tmp_maxs[blockIdx.x] = local_max;
+        }
+        g.sync();
+
+        // Compute compute global max from CTA-level maxs
+        local_max = -INFINITY;
+        for (int i = tid; i < (int) gridDim.x; i += blockDim.x) {
+            local_max = fmaxf(local_max, tmp_maxs[i]);
+        }
+        local_max = block_reduce<block_reduce_method::MAX>(local_max, shared_vals_max);
+
+        // Compute softmax dividends, accumulate divisor
+        float tmp_expf = 0.0f;
+        for (int col = col_start; col < p.ncols;) {
+#pragma unroll
+            for (int i = 0; i < n_elem; i++) {
+                const int idx = col + i * step_size;
+                local_vals[i] = idx < p.ncols ? x[idx] : -INFINITY;
+            }
+#pragma unroll
+            for (int i = 0; i < n_elem; i++) {
+                const int idx = col + i * step_size;
+                if (idx < p.ncols) {
+                    const float tmp = expf(local_vals[i] - local_max);
+                    tmp_expf += tmp;
+                    dst[idx] = tmp;
+                }
+            }
+            col += step_size * n_elem;
+        }
+
+        // Reduce divisor within CTA
+        tmp_expf = block_reduce<block_reduce_method::SUM>(tmp_expf, shared_vals_sum);
+
+        // Store CTA-level sum to GMEM
+        if (tid == 0) {
+            tmp_sums[blockIdx.x] = tmp_expf;
+        }
+        g.sync();
+
+        // Compute global sum from CTA-level sums
+        tmp_expf = 0.0f;
+        for (int i = tid; i < (int) gridDim.x; i += blockDim.x) {
+            tmp_expf += tmp_sums[i];
+        }
+        tmp_expf = block_reduce<block_reduce_method::SUM>(tmp_expf, shared_vals_sum);
+
+        // Divide dividend by global sum + store data
+        for (int col = col_start; col < p.ncols;) {
+#pragma unroll
+            for (int i = 0; i < n_elem; i++) {
+                const int idx = col + i * step_size;
+                local_vals[i] = idx < p.ncols ? dst[idx] : -INFINITY;
+            }
+#pragma unroll
+            for (int i = 0; i < n_elem; i++) {
+                const int idx = col + i * step_size;
+                if (idx < p.ncols) {
+                    dst[idx] = local_vals[i] / tmp_expf;
+                }
+            }
+            col += step_size * n_elem;
+        }
     }
 }
 
@@ -305,6 +419,7 @@ static void launch_soft_max_kernels(const float * x, const T * mask, const float
     soft_max_f32<true, 0, 0><<<block_nums, block_dims, nbytes_shared, stream>>>(x, mask, sinks, dst, p);
 }
 
+template <int n_elem_per_thread = 0>
 __launch_bounds__(8*WARP_SIZE, 1) static __global__ void soft_max_f32_parallelize_cols(const float * __restrict__ x,
                                                      float * __restrict__ dst,
                                                      float * __restrict__ tmp_maxs,
@@ -319,8 +434,8 @@ __launch_bounds__(8*WARP_SIZE, 1) static __global__ void soft_max_f32_paralleliz
     __shared__ float shared_vals[2][32];
 
     for (int rowx = 0; rowx < p.ne01 * p.ne02 * p.ne03; rowx++) {
-        soft_max_f32_parallelize_cols_single_row(x + int64_t(rowx) * p.ncols, dst + int64_t(rowx) * p.ncols, tmp_maxs,
-                                                 tmp_sums, shared_vals[0], shared_vals[1], p);
+        soft_max_f32_parallelize_cols_single_row<n_elem_per_thread>(x + int64_t(rowx) * p.ncols, dst + int64_t(rowx) * p.ncols, tmp_maxs,
+                                                                    tmp_sums, shared_vals[0], shared_vals[1], p);
     }
 }
 
@@ -334,6 +449,15 @@ static void soft_max_f32_cuda(const float *                                x,
                               [[maybe_unused]] ggml_backend_cuda_context & ctx) {
     int nth = WARP_SIZE;
     const int64_t ncols_x = params.ncols;
+
+    if (ncols_x <= CUDA_SOFT_MAX_SHORT_NCOLS && params.nrows_x <= INT_MAX) {
+        const uint3 ne01_fdv = init_fastdiv_values(params.ne01);
+        const uint3 ne02_fdv = init_fastdiv_values(params.ne02);
+        const uint3 ne12_fdv = init_fastdiv_values(params.ne12);
+        const uint3 ne13_fdv = init_fastdiv_values(params.ne13);
+        soft_max_f32_short<<<(params.nrows_x + 255) / 256, 256, 0, stream>>>(x, mask, sinks, dst, params, ne01_fdv, ne02_fdv, ne12_fdv, ne13_fdv);
+        return;
+    }
 
     while (nth < ncols_x && nth < CUDA_SOFT_MAX_BLOCK_SIZE) nth *= 2;
     const dim3 block_dims(nth,     1, 1);
@@ -360,7 +484,28 @@ static void soft_max_f32_cuda(const float *                                x,
 
             void * kernel_args[] = { (void *) &x, (void *) &dst, (void *) &tmp_maxs_alloc.ptr,
                                      (void *) &tmp_sums_alloc.ptr, (void *) const_cast<soft_max_params *>(&params) };
-            CUDA_CHECK(cudaLaunchCooperativeKernel((void *) soft_max_f32_parallelize_cols,
+
+            const int total_threads   = ggml_cuda_info().devices[id].nsm * (WARP_SIZE * 8);
+            const int required_n_elem = (params.ncols + total_threads - 1) / total_threads;
+
+            void * kernel_fn = nullptr;
+            if (required_n_elem <= 1) {
+                kernel_fn = (void *) soft_max_f32_parallelize_cols<1>;
+            } else if (required_n_elem <= 2) {
+                kernel_fn = (void *) soft_max_f32_parallelize_cols<2>;
+            } else if (required_n_elem <= 4) {
+                kernel_fn = (void *) soft_max_f32_parallelize_cols<4>;
+            } else if (required_n_elem <= 8) {
+                kernel_fn = (void *) soft_max_f32_parallelize_cols<8>;
+            } else if (required_n_elem <= 16) {
+                kernel_fn = (void *) soft_max_f32_parallelize_cols<16>;
+            } else if (required_n_elem <= 32) {
+                kernel_fn = (void *) soft_max_f32_parallelize_cols<32>;
+            } else {
+                kernel_fn = (void *) soft_max_f32_parallelize_cols<0>;
+            }
+
+            CUDA_CHECK(cudaLaunchCooperativeKernel(kernel_fn,
                                                    dim3(ggml_cuda_info().devices[id].nsm, 1, 1),
                                                    dim3(WARP_SIZE * 8, 1, 1), kernel_args, 0, stream));
         } else {
