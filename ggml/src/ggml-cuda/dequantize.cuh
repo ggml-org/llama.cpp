@@ -410,7 +410,7 @@ static __device__ __forceinline__ void dequantize_iq1_m(const void * vx, const i
 #if defined(GGML_USE_HIP)
 template<typename dst_t>
 static __device__ __forceinline__ void dequantize_q4_table(const uint8_t * q4, const int8_t * table, const float d, dst_t * y, const float post_scale = 1.0f) {
-    // Packed lookups can increase VGPR pressure in BF16 GET_ROWS on GCN.
+    // Packed lookups can increase VGPR pressure in BF16 GET_ROWS on HIP.
     if constexpr (std::is_same_v<dst_t, nv_bfloat16>) {
         for (int j = 0; j < 4; ++j) {
             y[j+ 0] = ggml_cuda_cast<dst_t>(d * table[q4[j] & 0xf] * post_scale);
