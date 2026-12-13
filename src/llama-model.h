@@ -731,8 +731,6 @@ struct llama_prec_policy {
         const auto it = prec_src1.find(w);
         return it != prec_src1.end() ? it->second : GGML_PREC_UNDEFINED;
     }
-
-    void load(llama_model_loader & ml, const llama_model & model);
 };
 
 // transform of a folded weight, applied to the matmul input: optional sign flip, then the normalized block Hadamard rotation

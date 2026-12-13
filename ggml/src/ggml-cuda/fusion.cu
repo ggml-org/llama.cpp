@@ -5,7 +5,9 @@
 #include "fp8.cuh"
 #include "gated_delta_net.cuh"
 #include "inkling2.cuh"
+#include "internal-ops.cuh"
 #include "mmq.cuh"
+#include "mmq-cutlass.cuh"
 #include "mmq-few.cuh"
 #include "mmvf.cuh"
 #include "mmvq.cuh"
@@ -182,6 +184,19 @@ bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
     return use_mul_mat_vec_q;
 }
 
+static bool ggml_cuda_can_fuse_repacked(const ggml_tensor * up, const ggml_tensor * gate, const ggml_tensor * glu) {
+    const bool up_packed   = ggml_cuda_is_repacked(up->src[0]);
+    const bool gate_packed = ggml_cuda_is_repacked(gate->src[0]);
+    if (!up_packed && !gate_packed) {
+        return true;
+    }
+    const ggml_glu_op op = ggml_get_glu_op(glu);
+    return up_packed && gate_packed && up->op == GGML_OP_MUL_MAT &&
+        (op == GGML_GLU_OP_SWIGLU || op == GGML_GLU_OP_GEGLU) &&
+        ggml_prec_get_src(up, 1) == ggml_prec_get_src(gate, 1) &&
+        ggml_is_contiguous(glu) && ggml_are_same_shape(up, glu);
+}
+
 static bool ggml_cuda_match_shared_expert(const ggml_cgraph * graph, int routed_idx, int shared_idx) {
     if (routed_idx + 2 >= graph->n_nodes || shared_idx + 2 >= graph->n_nodes || shared_idx < routed_idx + 3) {
         return false;
@@ -218,6 +233,9 @@ static bool ggml_cuda_match_shared_expert(const ggml_cgraph * graph, int routed_
     const ggml_tensor * input = up->src[1];
     const ggml_tensor * weight = up->src[0];
     const ggml_tensor * shared_weight = shared_up->src[0];
+    if (ggml_cuda_is_repacked(shared_weight) || ggml_cuda_is_repacked(shared_gate->src[0])) {
+        return false;
+    }
     if (input->op != GGML_OP_RESHAPE || input->src[0] != shared_up->src[1] ||
             input->ne[1] != 1 || input->ne[3] != 1 || !ggml_is_contiguous(input) ||
             !ggml_is_contiguous(shared_up->src[1]) || !ggml_is_matrix(shared_up->src[1]) ||
@@ -269,6 +287,9 @@ static bool ggml_cuda_mul_mat_q_fusion_matches(const ggml_tensor * up, const ggm
 }
 
 static bool ggml_cuda_should_fuse_mul_mat_q(const ggml_tensor * up, const ggml_tensor * gate, const ggml_tensor * glu) {
+    if (ggml_cuda_is_repacked(up->src[0]) || ggml_cuda_is_repacked(gate->src[0])) {
+        return false;
+    }
     // A hinted matmul can be fused, but its unfused path may be faster (e.g. FWHT for GGML_HINT_SRC0_IS_HADAMARD).
     if (ggml_get_op_params_i32(up, 1) != GGML_HINT_NONE || ggml_get_op_params_i32(gate, 1) != GGML_HINT_NONE) {
         return false;
@@ -1074,8 +1095,11 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
         const ggml_tensor * glu      = cgraph->nodes[node_idx + 2];
 
         if (ggml_cuda_should_fuse_mul_mat(ffn_up, ffn_gate, glu)) {
-            // mmvq quantizes src1 into a pool buffer before the matmul writes, so the output may overlap src1
-            const bool src1_quantized = !ggml_cuda_should_fuse_mul_mat_vec_f(ffn_up, ffn_gate) && ggml_cuda_should_fuse_mul_mat_vec_q(ffn_up);
+            // MMVQ and dense CUTLASS quantize src1 before either projection writes its output.
+            const bool repacked = ffn_up->op == GGML_OP_MUL_MAT &&
+                ggml_cuda_is_repacked(ffn_up->src[0]) && ggml_cuda_is_repacked(ffn_gate->src[0]);
+            const bool src1_quantized = repacked ||
+                (!ggml_cuda_should_fuse_mul_mat_vec_f(ffn_up, ffn_gate) && ggml_cuda_should_fuse_mul_mat_vec_q(ffn_up));
             int out_nodes[] = { node_idx + 2 };
             return ggml_cuda_check_fusion_memory_ranges(cgraph, node_idx, (int)ops.size(), out_nodes, 1, src1_quantized ? ffn_up->src[1] : nullptr);
         }
@@ -2981,7 +3005,7 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                 break;
             }
 
-            if (ggml_cuda_should_fuse_mul_mat_vec_q(up_n)) {
+            if (ggml_cuda_should_fuse_mul_mat_vec_q(up_n) && ggml_cuda_can_fuse_repacked(up_n, gate_n, glu)) {
                 ggml_cuda_mm_fusion_args_host fusion_data{};
                 fusion_data.gate       = gate_n->src[0];
                 fusion_data.x_bias     = up_bias_tensor;
@@ -3026,6 +3050,9 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                 break;
             }
 
+            if (!ggml_cuda_can_fuse_repacked(up, gate, glu)) {
+                continue;
+            }
             if (ggml_cuda_should_fuse_mul_mat_vec_q(up)) {
                 ggml_cuda_mm_fusion_args_host fusion_data{};
                 fusion_data.gate       = gate->src[0];
@@ -3039,6 +3066,23 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                 fused_node_count  = 3;
                 break;
             }
+
+#ifdef GGML_CUDA_CUTLASS
+            if (ggml_cuda_is_repacked(src0) && !ggml_cuda_internal_async_reads(*cuda_ctx, cgraph->nodes[i + 1]) &&
+                    !ggml_cuda_internal_async_reads(*cuda_ctx, glu)) {
+                for (int j : { i, i + 1 }) {
+                    const ggml_tensor * tmp = cgraph->nodes[j];
+                    if (ggml_cuda_tensors_overlap(tmp, glu) ||
+                            !ggml_cuda_check_fusion_memory_ranges(cgraph, i, 3, &j, 1, src1)) {
+                        continue;
+                    }
+                    if (ggml_cuda_mul_mat_cutlass(*cuda_ctx, up, gate, glu, tmp)) {
+                        return 2;
+                    }
+                    break;
+                }
+            }
+#endif
 
             if (ggml_cuda_should_fuse_mul_mat_q(up, gate, glu)) {
                 ggml_cuda_mm_fusion_args_host fusion_data{};

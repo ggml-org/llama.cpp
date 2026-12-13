@@ -1011,8 +1011,38 @@ const struct ggml_tensor * llama_model_loader::check_tensor_dims(
     return cur;
 }
 
+void llama_model_loader::load_tensor_precisions() {
+    std::vector<std::string> tensor_names;
+    if (!get_arr(LLM_KV_GENERAL_TENSOR_EXTRA_NAME, tensor_names, false)) {
+        return;
+    }
+
+    const gguf_context * ctx = metadata;
+    const std::string key = llm_kv(LLM_KV_GENERAL_TENSOR_EXTRA_PREC_A4);
+    const int kid = gguf_find_key(ctx, key.c_str());
+    if (kid < 0 || gguf_get_kv_type(ctx, kid) != GGUF_TYPE_ARRAY || gguf_get_arr_type(ctx, kid) != GGUF_TYPE_BOOL) {
+        throw std::runtime_error(format("%s must be a bool array", key.c_str()));
+    }
+
+    const size_t n_values = gguf_get_arr_n(ctx, kid);
+    if (n_values != tensor_names.size()) {
+        throw std::runtime_error(format(
+            "%s tensor/value length mismatch (%zu vs %zu)",
+            key.c_str(), tensor_names.size(), n_values));
+    }
+
+    // A false flag sets a minimum precision, a true flag leaves the backend default.
+    const int8_t * values = (const int8_t *) gguf_get_arr_data(ctx, kid);
+    for (size_t i = 0; i < n_values; ++i) {
+        if (values[i] == 0) {
+            tensor_prec_src1.emplace(tensor_names[i], GGML_PREC_Q8);
+        }
+    }
+}
+
 // checks if the weight tensor can be used with the specified buffer type and device
-static bool weight_buft_supported(const llama_hparams & hparams, ggml_tensor * w, const ggml_tensor * scale_meta, ggml_op op, ggml_backend_buffer_type_t buft, ggml_backend_dev_t dev) {
+static bool weight_buft_supported(const llama_hparams & hparams, ggml_tensor * w, const ggml_tensor * scale_meta,
+        ggml_op op, ggml_prec prec_src1, ggml_backend_buffer_type_t buft, ggml_backend_dev_t dev) {
     GGML_ASSERT(w != nullptr);
 
     if (op == GGML_OP_NONE) {
@@ -1150,6 +1180,10 @@ static bool weight_buft_supported(const llama_hparams & hparams, ggml_tensor * w
             GGML_ABORT("%s: missing test for op %s for tensor %s", __func__, ggml_op_name(op), w->name);
     }
 
+    if (prec_src1 != GGML_PREC_UNDEFINED) {
+        ggml_prec_set_src(op_tensor, prec_src1, 1);
+    }
+
     // create a temporary dummy buffer for the weight so that supports_op can check the buffer type
     GGML_ASSERT(w->buffer == nullptr);
     w->buffer = ggml_backend_buft_alloc_buffer(buft, 0);
@@ -1161,12 +1195,13 @@ static bool weight_buft_supported(const llama_hparams & hparams, ggml_tensor * w
 }
 
 // find the first buffer type in the list that can use the tensor
-static ggml_backend_buffer_type_t select_weight_buft(const llama_hparams & hparams, ggml_tensor * tensor, const ggml_tensor * scale_meta, ggml_op op, const buft_list_t * buft_list) {
+static ggml_backend_buffer_type_t select_weight_buft(const llama_hparams & hparams, ggml_tensor * tensor,
+        const ggml_tensor * scale_meta, ggml_op op, ggml_prec prec_src1, const buft_list_t * buft_list) {
     GGML_ASSERT(!buft_list->empty());
     for (const auto & cur : *buft_list) {
         ggml_backend_dev_t cur_dev = cur.first;
         ggml_backend_buffer_type_t cur_buft = cur.second;
-        if (weight_buft_supported(hparams, tensor, scale_meta, op, cur_buft, cur_dev)) {
+        if (weight_buft_supported(hparams, tensor, scale_meta, op, prec_src1, cur_buft, cur_dev)) {
             return cur_buft;
         }
     }
@@ -1301,6 +1336,16 @@ struct ggml_tensor * llama_model_loader::create_tensor(
                 if (dev && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU && !ggml_backend_buft_is_host(it->second)) {
                     return ggml_backend_dev_buffer_type(dev);
                 }
+                // Extra weight buffers need not support the F32 scale tensors.
+                if (dev && ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU && it->second != ggml_backend_dev_buffer_type(dev)) {
+                    ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+                    auto get_extra = reg ? (ggml_backend_dev_get_extra_bufts_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_dev_get_extra_bufts") : nullptr;
+                    for (auto * extra = get_extra ? get_extra(dev) : nullptr; extra && *extra; ++extra) {
+                        if (*extra == it->second) {
+                            return ggml_backend_dev_buffer_type(dev);
+                        }
+                    }
+                }
                 return it->second;
             }
         }
@@ -1384,6 +1429,13 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         }
 
         ggml_backend_buffer_type_t buft = nullptr;
+        ggml_prec prec_src1 = GGML_PREC_UNDEFINED;
+        if (!tensor_prec_src1.empty() && op == GGML_OP_MUL_MAT && t_meta->type == GGML_TYPE_NVFP4) {
+            const auto it = tensor_prec_src1.find(t_meta->name);
+            if (it != tensor_prec_src1.end()) {
+                prec_src1 = it->second;
+            }
+        }
 
         // check overrides
         if (tensor_buft_overrides) {
@@ -1393,7 +1445,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
                 if (std::regex_search(tensor_name, pattern)) {
                     if (overrides->buft == ggml_backend_cpu_buffer_type()) {
                         // when overriding to a CPU buffer, consider the extra buffer types
-                        buft = select_weight_buft(hparams, t_meta, scale_meta, op, buft_list_cpu);
+                        buft = select_weight_buft(hparams, t_meta, scale_meta, op, prec_src1, buft_list_cpu);
                         if (use_mmap) {
                             static std::once_flag once;
                             std::call_once(once, [] {
@@ -1414,7 +1466,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         }
 
         if (!buft) {
-            buft = select_weight_buft(hparams, t_meta, scale_meta, op, buft_list);
+            buft = select_weight_buft(hparams, t_meta, scale_meta, op, prec_src1, buft_list);
             if (!buft) {
                 throw std::runtime_error(format("failed to find a compatible buffer type for tensor %s", tn.str().c_str()));
             }

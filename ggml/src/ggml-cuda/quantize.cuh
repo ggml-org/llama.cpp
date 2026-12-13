@@ -124,3 +124,7 @@ void quantize_scatter_mmq_q8_1_cuda(const void *    x,
                                     int64_t         nrows_dst,
                                     int             n_expert_used,
                                     cudaStream_t    stream);
+
+#ifdef GGML_CUDA_CUTLASS
+void quantize_cutlass_nvfp4_cuda(const ggml_tensor * src, void * dst, float * row_scale, int64_t k_padded, cudaStream_t stream);
+#endif
