@@ -3591,7 +3591,10 @@ template<typename T, int BASE=10> std::string vec_to_str(std::vector<T> v) {
     std::stringstream ss;
     ss << std::setbase(BASE) << std::showbase;
     for (auto i : v) { ss << i << ','; }
-    auto str = ss.str(); str.pop_back(); // drop last comma
+    auto str = ss.str();
+    if (!str.empty()) {
+        str.pop_back(); // drop last comma
+    }
     return str;
 }
 
