@@ -344,6 +344,11 @@ static bool fast_fp16_available(const int cc) {
         (GGML_CUDA_CC_IS_MTHREADS(cc) && fp16_available(cc));
 }
 
+// MMVQ and MMQ quantize src1 to Q8 or Q4, below the requested F16 precision.
+static inline bool ggml_cuda_mul_mat_quantized_src1_f16(const ggml_tensor * src0, const ggml_tensor * dst) {
+    return ggml_is_quantized(src0->type) && ggml_prec_get_src(dst, 1) == GGML_PREC_F16;
+}
+
 // To be used for feature selection of external libraries, e.g. cuBLAS.
 static bool fast_fp16_hardware_available(const int cc) {
     return (GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= GGML_CUDA_CC_PASCAL && cc != 610) || GGML_CUDA_CC_IS_AMD(cc) ||
