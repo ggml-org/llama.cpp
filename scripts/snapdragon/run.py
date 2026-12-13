@@ -46,6 +46,7 @@ MANAGED_ENV_NAMES = (
     "GGML_HEXAGON_ARCH",
     "GGML_HEXAGON_OPTRACE",
     "GGML_HEXAGON_LIBHTP_DIR",
+    "GGML_HEXAGON_STUB_ZEROFILL",
     "GGML_OPENCL_PLATFORM",
     "GGML_OPENCL_DEVICE",
     "GGML_OPENCL_OPFILTER",
@@ -236,6 +237,7 @@ def main():
     parser.add_argument("--hex-arch", help="Target Hexagon NPU architecture version override (v73, v75, v79, v81, etc.) (GGML_HEXAGON_ARCH)")
     parser.add_argument("--hex-libhtp-dir", default=os.environ.get("GGML_HEXAGON_LIBHTP_DIR"), help="Directory containing libggml-htp-v<arch>.so (GGML_HEXAGON_LIBHTP_DIR)")
     parser.add_argument("--hex-optrace", help="Trace buffer size in number of records (GGML_HEXAGON_OPTRACE)")
+    parser.add_argument("--hex-stub-zerofill", help="Zero-fill op outputs in stub mode (1: enabled, 0: disabled for host profiling) (GGML_HEXAGON_STUB_ZEROFILL)")
 
     # OpenCL specific parameters
     parser.add_argument("--cl-platform", help="Select OpenCL platform name/regex (e.g. Qualified Qualcomm OpenCL platform) (GGML_OPENCL_PLATFORM)")
@@ -394,6 +396,7 @@ def main():
     set_env("GGML_HEXAGON_ARCH", args.hex_arch)
     set_env("GGML_HEXAGON_LIBHTP_DIR", args.hex_libhtp_dir)
     set_env("GGML_HEXAGON_OPTRACE", args.hex_optrace)
+    set_env("GGML_HEXAGON_STUB_ZEROFILL", args.hex_stub_zerofill)
     set_env("MTMD_BACKEND_DEVICE", args.mtmd_device)
 
     # OpenCL environment variables
@@ -501,7 +504,7 @@ def main():
 
     if basename in ("llama-cli", "llama-completion", "llama-server", "llama-bench"):
         if "-t" not in cmd_args and "--threads" not in cmd_args:
-            cmd_args += ["-t", "6"]
+            cmd_args += ["-t", "4"]
         if getattr(args, "no_embd_offload", False):
             if not any("token_embd" in arg or "output.weight" in arg for arg in cmd_args):
                 cmd_args += ["-ot", r"^(token_embd|output)\.weight$=CPU"]

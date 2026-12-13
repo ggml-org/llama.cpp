@@ -114,6 +114,56 @@ int main(int argc, char ** argv) {
         ggml_free(ctx_get);
     }
 
+    // Freeing a buffer drops the server's cached graphs, so the next compute of a cached graph
+    // must resend it instead of asking the server to recompute a graph it no longer has.
+    {
+        ggml_init_params params_graph = {
+            /* .mem_size   = */ 4*ggml_tensor_overhead() + ggml_graph_overhead_custom(4, false),
+            /* .mem_buffer = */ nullptr,
+            /* .no_alloc   = */ true,
+        };
+        ggml_context * ctx_graph = ggml_init(params_graph);
+        ggml_tensor * a = ggml_new_tensor_1d(ctx_graph, GGML_TYPE_F32, 4);
+        ggml_tensor * b = ggml_new_tensor_1d(ctx_graph, GGML_TYPE_F32, 4);
+        ggml_tensor * c = ggml_add(ctx_graph, a, b);
+        ggml_backend_buffer_t buffer_graph = ggml_backend_alloc_ctx_tensors(ctx_graph, backend_a);
+        GGML_ASSERT(buffer_graph != nullptr);
+
+        const float data_a[4] = { 1.0f, 2.0f, 3.0f, 4.0f };
+        const float data_b[4] = { 10.0f, 20.0f, 30.0f, 40.0f };
+        ggml_backend_tensor_set(a, data_a, 0, sizeof(data_a));
+        ggml_backend_tensor_set(b, data_b, 0, sizeof(data_b));
+
+        ggml_cgraph * graph_add = ggml_new_graph_custom(ctx_graph, 4, false);
+        ggml_build_forward_expand(graph_add, c);
+        graph_add->uid = 0x7e57; // any nonzero uid makes the client cache the graph
+
+        // the first compute caches the graph on the server, the second one reuses it
+        GGML_ASSERT(ggml_backend_graph_compute(backend_a, graph_add) == GGML_STATUS_SUCCESS);
+        GGML_ASSERT(ggml_backend_graph_compute(backend_a, graph_add) == GGML_STATUS_SUCCESS);
+
+        // an unrelated buffer is freed, e.g. a temporary allocation of another model
+        ggml_context * ctx_tmp = ggml_init(params);
+        ggml_new_tensor_1d(ctx_tmp, GGML_TYPE_F32, 4);
+        ggml_backend_buffer_t buffer_tmp = ggml_backend_alloc_ctx_tensors(ctx_tmp, backend_a);
+        GGML_ASSERT(buffer_tmp != nullptr);
+        ggml_backend_buffer_free(buffer_tmp);
+        ggml_free(ctx_tmp);
+
+        const float data_b2[4] = { 100.0f, 200.0f, 300.0f, 400.0f };
+        ggml_backend_tensor_set(b, data_b2, 0, sizeof(data_b2));
+        GGML_ASSERT(ggml_backend_graph_compute(backend_a, graph_add) == GGML_STATUS_SUCCESS);
+
+        float result[4] = {};
+        ggml_backend_tensor_get(c, result, 0, sizeof(result));
+        for (int i = 0; i < 4; i++) {
+            GGML_ASSERT(result[i] == data_a[i] + data_b2[i]);
+        }
+
+        ggml_backend_buffer_free(buffer_graph);
+        ggml_free(ctx_graph);
+    }
+
     ggml_free(ctx);
     ggml_backend_free(backend_b);
     ggml_backend_free(backend_a);

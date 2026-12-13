@@ -85,12 +85,6 @@ export { default as SettingsChatVoiceTab } from './SettingsChat/SettingsChatVoic
 export { default as SettingsChatImportExportSection } from './SettingsChat/SettingsChatImportExportSection.svelte';
 
 /**
- * MCP Servers configuration panel.
- * Provides UI for managing Model Context Protocol (MCP) server connections.
- */
-export { default as SettingsMcpServers } from './SettingsMcpServers.svelte';
-
-/**
  * The few settings most people change, as rows with a toggle group, a switch or a text.
  */
 export { default as SettingsChatEssentials } from './SettingsChat/SettingsChatEssentials.svelte';
