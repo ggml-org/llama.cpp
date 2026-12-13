@@ -301,14 +301,14 @@ static __global__ void flash_attn_ext_vec(
             KQ_max_new[j] = KQ_max[j];
         }
 
-#ifdef CDNA
-        // Limit VGPR pressure in the KQ and V loops, especially when both bias and KV rows use indirect loads.
+#if defined(GCN) || defined(CDNA)
+        // FIXME: Remove the KQ and V unroll limits once full unrolling no longer reduces occupancy or causes spills.
         constexpr bool limit_unroll = warp_size > WARP_SIZE && (Q_q8_1 || ncols == 1);
-        constexpr int unroll = bias_indexed && use_kv_rows ? 1 : 4;
+        constexpr int unroll = use_kv_rows ? 1 : 4;
 #pragma clang loop unroll_count(limit_unroll ? unroll : nthreads_KQ)
 #else
 #pragma unroll
-#endif // CDNA
+#endif // defined(GCN) || defined(CDNA)
         for (int i_KQ_0 = 0; i_KQ_0 < nthreads_KQ; ++i_KQ_0) {
             const int i_KQ = threadIdx.y*warp_size + (nthreads_KQ == warp_size ? 0 : (threadIdx.x & ~(nthreads_KQ-1))) + i_KQ_0;
             const char * K_row = use_kv_rows ? K + int64_t(max(rows[k_VKQ_0 + i_KQ], 0))*s11 : K + i_KQ*s11;
@@ -372,11 +372,11 @@ static __global__ void flash_attn_ext_vec(
 
         ggml_cuda_syncwarp(); // Needed for KQ synchronization.
 
-#ifdef CDNA
+#if defined(GCN) || defined(CDNA)
 #pragma clang loop unroll_count(limit_unroll ? unroll : nthreads_V)
 #else
 #pragma unroll
-#endif // CDNA
+#endif // defined(GCN) || defined(CDNA)
         for (int k0 = 0; k0 < warp_size; k0 += V_cols_per_iter) {
             // Assign consecutive V rows to each wave64 group. Keep the wave32 addition order to avoid extra VGPRs on CDNA.
             const int group = nthreads_V == warp_size ? 0 : threadIdx.x / nthreads_V;
