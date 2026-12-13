@@ -8,7 +8,7 @@ Usage:
     llama-chat "your question"                 # one-shot
     llama-chat                                 # interactive REPL (Ctrl-D or /exit to quit)
     llama-chat --port 8080 --sys "You are terse." "question"
-    llama-chat --no-think "question"           # skip reasoning (faster answers)
+    llama-chat --think "question"             # show reasoning (slower)
 
 REPL commands: /exit /clear /reset /think on|off /tokens N /save FILE
 Env: PORT (8080), MODEL_NAME (ignored by server, cosmetic).
@@ -252,7 +252,9 @@ def main():
     ap.add_argument("--temp", type=float, default=0.2)
     ap.add_argument("--max-tokens", type=int, default=2048)
     ap.add_argument("--no-think", action="store_true",
-                    help="disable model reasoning for this call (faster)")
+                    help="(kept for compatibility; thinking is off by default now)")
+    ap.add_argument("--think", action="store_true",
+                    help="enable model reasoning: shows thinking, ~9x slower")
     ap.add_argument("--enc", choices=("utf-8", "cp1251", "koi8-r"),
                     help="force terminal input encoding (auto-detected by default)")
     ap.add_argument("prompt", nargs="*")
@@ -265,7 +267,7 @@ def main():
     if json.load(health).get("status") != "ok":
         sys.exit("server not healthy")
 
-    think = not args.no_think
+    think = args.think  # opt-in: measured 8.8x slower with reasoning on
     max_tokens = args.max_tokens
 
     def one(messages):

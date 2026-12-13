@@ -340,3 +340,64 @@ Also measured on this box: E16C reports nproc=8 (not 16), t=8 is the
 scaling ceiling; t=12 hangs on thread oversubscription (killed at 8 min,
 no output). Thread scaling on the patched lib: t1 0.70, t2 1.34, t4 2.56,
 t8 4.64 tg64 - near-linear to t4, DRAM-flat after.
+
+## Where decode time actually goes (sampling profiler, IQ2_XXS t8)
+
+ptrace is blocked on this box (yama), perf is absent, gdb/e2k-stack do not
+unwind e2k PIE text (there is no PC register - the interrupted PC lives in
+`cr0_hi`, which shows up as word 6 of `ucontext` on lcc's sigcontext). So
+profiling went through a custom LD_PRELOAD sampler (prof4.c): ITIMER_PROF at
+10 ms, SIGPROF handler reading the PC from the ucontext word, SIGUSR2 to
+arm/disarm; ITIMER_PROF accounts all 8 threads process-wide (validated on
+an 8-thread spin test: 121 samples/1.2 s). Analyzer maps PCs to symbols via
+maps + nm. Steady-state decode (`-p 0 -n 512`, 17 972 samples):
+
+| symbol                        | share |
+|-------------------------------|-------|
+| libggml-cpu.so (total)        | 96.0% |
+| ggml_vec_dot_q6_K_q8_K        | 17.5% |
+| gemv_q4_K_8x8_q8_K            | 14.7% |
+| ggml_vec_dot_q8_0_q8_0        | 11.5% |
+| ggml_barrier (spin)           | 10.2% |
+| ggml_vec_dot_q5_K_q8_K        |  9.0% |
+| ggml_vec_dot_iq2_xxs_q8_K     |  8.3% |
+| ggml_vec_dot_iq2_xs_q8_K      |  4.2% |
+| ggml_vec_dot_iq2_s_q8_K       |  3.1% |
+| mul_mat_id_one_chunk          |  3.1% |
+| everything else               |  <2% each |
+
+The exotic-architecture hypothesis is dead: QSA indexer, PLE ngram and
+hyper-connections together are < 3% of decode. Decode is plain quant-dot
+kernel work, exactly the same picture as dense models. The one genuinely
+"new" line item is ggml_barrier at ~10% - the noomp spin barrier waiting
+for DRAM-straggler threads, i.e. a symptom of the bandwidth wall, not an
+independent cost.
+
+### q5_K/q6_K dot H-patch (shuffle hoist + full unroll): no gain (rejected)
+
+q6_K + q5_K are 26.5% of decode combined, so they got the same e2k H-patch
+that gave q4_K dot +14% (hoist `get_scale_shuffle*()` tables into named
+consts, fully unroll the 2x/4x inner loop, fold `set1()` masks). Bit-identical
+output verified end-to-end (greedy temp-0 completion identical modulo
+spinner/timing lines). Isolated 256 MB DRAM A/B (kern10, dlopen both libs,
+8 threads, best of 3):
+
+| kernel | old      | H-patch  | SSE branch |
+|--------|----------|----------|------------|
+| q5_K   | 11.1 GB/s| 11.1     | 11.1 (-2%) |
+| q6_K   |  6.1 GB/s|  6.1     |  6.1     |
+
+Model A/B (llama-bench r3, alternated): old 14.32/4.61 vs patched
+14.29/4.65 - within noise. Unlike q4_K dot (called through the repack
+path with nb small enough that lcc spill pressure dominates), these two
+kernels are already DRAM- or issue-bound at lcc -O3; hoisting changes
+nothing. This reproduces the earlier Q4_K_M-model regression result from
+the opposite side. Reverted; the H-patch stays applied to q4_K only.
+Note the q8_0 dot (11.5%) is NOT patchable this way - it has no shuffle
+tables; its cost is inherent DRAM streaming of the attention/KV side.
+
+The practical conclusion from this and the iq2_xxs experiment, stated once
+more with numbers: t8 decode sits on the DRAM roof (~3.5-3.6 GB/s
+delivered for the MoE expert-read mix); kernel-level micro-optimization is
+exhausted for the t8 regime. The remaining levers were taken (warm page
+cache, `-lm none` THP, thinking off by default).
