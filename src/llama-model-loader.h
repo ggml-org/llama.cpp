@@ -205,16 +205,16 @@ struct llama_model_loader {
     bool get_arr(enum llm_kv kid, T & result, bool required = true);
 
     template<typename T>
-    bool get_key(const std::string & key, T & result, bool required = true);
+    bool get_key(const std::string & key, T & result, bool required = true, bool allow_override = true);
 
     template<typename T>
-    bool get_key(enum llm_kv kid, T & result, bool required = true);
+    bool get_key(enum llm_kv kid, T & result, bool required = true, bool allow_override = true);
 
     template<typename T, size_t N_MAX>
-    bool get_key_or_arr(const std::string & key, std::array<T, N_MAX> & result, uint32_t n, bool required = true);
+    bool get_key_or_arr(const std::string & key, std::array<T, N_MAX> & result, uint32_t n, bool required = true, bool allow_override = true);
 
     template<typename T>
-    bool get_key_or_arr(enum llm_kv kid, T & result, uint32_t n, bool required = true);
+    bool get_key_or_arr(enum llm_kv kid, T & result, uint32_t n, bool required = true, bool allow_override = true);
 
     bool get_key_or_arr(enum llm_kv kid, uint32_t & result, bool required = true);
 
