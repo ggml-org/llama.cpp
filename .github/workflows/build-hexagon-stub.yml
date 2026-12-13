@@ -56,10 +56,12 @@ jobs:
           cmake -B build -G Ninja \
             -DCMAKE_C_COMPILER=clang \
             -DCMAKE_CXX_COMPILER=clang++ \
-            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
             -DGGML_NATIVE=OFF \
             -DGGML_HEXAGON=ON \
             -DGGML_HEXAGON_STUB=ON \
+            -DGGML_SANITIZE_ADDRESS=ON \
+            -DGGML_SANITIZE_UNDEFINED=ON \
             -DLLAMA_BUILD_TESTS=ON \
             -DLLAMA_BUILD_EXAMPLES=OFF \
             -DLLAMA_BUILD_TOOLS=OFF \
@@ -67,5 +69,9 @@ jobs:
           cmake --build build -j $(nproc) --target test-backend-ops test-llama-archs
 
       - name: Test
+        env:
+          ASAN_OPTIONS: detect_leaks=0:halt_on_error=1
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1:suppressions=build/ubsan.supp
         run: |
+          printf 'function:ggml-cpu.c\nfunction:ops.cpp\n' > build/ubsan.supp
           python3 scripts/snapdragon/test-hexagon-stub.py --bin-dir build/bin
