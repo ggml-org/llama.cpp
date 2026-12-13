@@ -303,19 +303,7 @@ static __device__ __forceinline__ unsigned int __vcmpeq4(unsigned int a, unsigne
     return c;
 }
 
-static __device__ __forceinline__ unsigned int __vcmpne4(unsigned int a, unsigned int b) {
-    const unsigned int x = a ^ b;
-
-    // any non-equal bit in a byte will set the high bit of that byte here
-    // the addition will not overflow in the byte as op1 and op2 are both less than 0x80
-    const unsigned int ne_low_7bits = ((x & 0x7f7f7f7f) + 0x7f7f7f7f) & 0x80808080;
-    const unsigned int ne_high_1bit = x & 0x80808080;
-    const unsigned int ne_any_bit = ne_low_7bits | ne_high_1bit;
-
-    return (ne_any_bit >> 7) * 0xff;
-}
-
-// v_perm_b32 with selector bytes in [0, 7]: 0-3 pick bytes of lo, 4-7 pick bytes of hi.
+// v_perm_b32 selects bytes from lo and hi, sign bits from halfwords, or constants.
 static __device__ __forceinline__ uint32_t ggml_hip_perm(const uint32_t hi, const uint32_t lo, const uint32_t sel) {
 #if __has_builtin(__builtin_amdgcn_is_invocable)
     if (__builtin_amdgcn_is_invocable(__builtin_amdgcn_perm)) {
@@ -325,13 +313,34 @@ static __device__ __forceinline__ uint32_t ggml_hip_perm(const uint32_t hi, cons
     uint32_t res = 0;
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
-        const uint32_t byte_sel = (sel >> (8 * i)) & 0x07;
-        res |= (uint32_t) ((src >> (8 * byte_sel)) & 0xFF) << (8 * i);
+        const uint32_t byte_sel = (sel >> (8 * i)) & 0xff;
+        uint32_t byte;
+        if (byte_sel < 8) {
+            byte = (src >> (8 * byte_sel)) & 0xff;
+        } else if (byte_sel < 12) {
+            byte = ((src >> (16 * (byte_sel - 8) + 15)) & 1) * 0xff;
+        } else {
+            byte = byte_sel == 12 ? 0 : 0xff;
+        }
+        res |= byte << (8 * i);
     }
     return res;
 #else
     return __builtin_amdgcn_perm(hi, lo, sel);
 #endif // __has_builtin(__builtin_amdgcn_is_invocable)
+}
+
+static __device__ __forceinline__ unsigned int __vcmpne4(unsigned int a, unsigned int b) {
+    const unsigned int x = a ^ b;
+
+    // any non-equal bit in a byte will set the high bit of that byte here
+    // the addition will not overflow in the byte as op1 and op2 are both less than 0x80
+    const unsigned int ne_low_7bits = ((x & 0x7f7f7f7f) + 0x7f7f7f7f) & 0x80808080;
+    const unsigned int ne_high_1bit = x & 0x80808080;
+    const unsigned int ne_any_bit = ne_low_7bits | ne_high_1bit;
+
+    // A selector of 0x80 yields 0xff. A selector of zero picks a zero byte.
+    return ggml_hip_perm(0, 0, ne_any_bit);
 }
 
 // DPP control codes.
