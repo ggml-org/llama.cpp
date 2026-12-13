@@ -50,10 +50,10 @@ bool ggml_sycl_flash_attn_ext_dpas_supported(int device, const ggml_tensor * dst
 
     const bool f16kv = K->type == GGML_TYPE_F16 && V->type == GGML_TYPE_F16;
     if (f16kv) {
-        // Experimental F16-KV arm (GGML_SYCL_FA_DPAS_FP16_KG, default 0 = off): decode shapes only.
+        // Experimental F16-KV arm (GGML_SYCL_FA_DPAS_F16_KV=1, default 0 = off): decode shapes only.
         // Reads the F16 cache directly with hf-hf DPAS (same instruction the P.V stage already
         // uses) -- no cache-format change, no dequant; the F16 rows are the dpas b-operands.
-        if (!g_ggml_sycl_fa_dpas_fp16_kg) {
+        if (!g_ggml_sycl_fa_dpas_f16_kv) {
             return false;
         }
     } else if (Q->type != GGML_TYPE_F32 || (K->type != GGML_TYPE_Q4_0 && K->type != GGML_TYPE_Q8_0) ||
@@ -221,7 +221,7 @@ struct fa_dpas_params {
 // raw K blocks, online softmax, O^T += V^T P^T by f16 DPAS. KG: key groups per tile (16 keys each, TK = 16*KG).
 // ST: stage K/V tiles in SLM (1: 16-byte, 2: dword loads).
 // LG: 256-register file (no spills at 32 rows, same occupancy). Q8: K/V are q8_0, else q4_0.
-// F16: K/V are plain f16 -- hf-hf DPAS both stages, no block unpacking (experimental GGML_SYCL_FA_DPAS_FP16_KG arm).
+// F16: K/V are plain f16 -- hf-hf DPAS both stages, no block unpacking (experimental GGML_SYCL_FA_DPAS_F16_KV arm).
 template <int D, int NR16, int KG, int TC, int ST, bool LG, bool Q8, bool F16 = false>
 static void fattn_dpas_kernel(const fa_dpas_params p, const int nkvh, const int ne03, dpct::queue_ptr stream) {
     constexpr int RMAX  = 16 * NR16;
@@ -234,19 +234,14 @@ static void fattn_dpas_kernel(const fa_dpas_params p, const int nkvh, const int 
     constexpr int DPS   = D <= 128 ? 8 : D <= 256 ? 16 : 32; // head dims per sub-group in P.V, inside one 32-dim block
     constexpr int NPV   = D / DPS;                          // sub-groups doing P.V, the rest only reach its barrier
     constexpr bool ALLPV = NPV == FA_DPAS_NSG;              // every sub-group does P.V: no runtime check in the loops
-    static_assert(ST != 3 || ALLPV, "half staging restages V behind a barrier, so every sub-group must do P.V");
     constexpr int XT    = DPS / 8;                          // 8-dim tiles per sub-group in P.V
     constexpr int PS    = TK + 16;                          // f16 row stride of P
     constexpr int RW    = F16 ? D / 2 : NB * BB / 4;        // dwords per row
     constexpr bool ODD  = !F16 && (NB * BB) % 4 != 0;       // odd block count: rows may start 2 bytes into a dword
     constexpr int SW    = RW + 1;                           // odd SLM row stride: no bank conflicts for lane = key
     constexpr int NC    = D / 16;                           // f16 dpas chunks: 16 dims per hf-hf call
-    // ST == 3: half-staged -- K/V tiles move through SLM in KG/2-key halves so KG=8
-    // fits the same SLM that KG=4 uses; QK^T covers 2x the key-groups per SLM byte
-    static_assert(ST != 3 || (KG % 2 == 0 && TK % 2 == 0), "half staging needs even KG");
     static_assert(D % QK4_0 == 0 && D % DPS == 0 && NPV <= FA_DPAS_NSG && QK4_0 % DPS == 0, "unsupported head size");
     static_assert(ST != 1 || RW % 4 == 0, "16-byte staging needs rows of 16-byte multiples");
-    static_assert(ST != 3 || RW % 4 == 0, "half staging (16-byte) needs rows of 16-byte multiples");
 
     stream->submit([&](sycl::handler & cgh) {
         sycl::local_accessor<fa_dpas_short8, 1> sQ8(sycl::range<1>(F16 ? RTMAX * NC * 16 : RTMAX * NB * 16), cgh); // Q s8 / Q f16 [tile][chunk][lane]
@@ -256,7 +251,7 @@ static void fattn_dpas_kernel(const fa_dpas_params p, const int nkvh, const int 
         sycl::local_accessor<float, 1>          sM(sycl::range<1>(RMAX), cgh);
         sycl::local_accessor<float, 1>          sL(sycl::range<1>(RMAX), cgh);
         sycl::local_accessor<float, 1>          sA(sycl::range<1>(RMAX), cgh);
-        sycl::local_accessor<uint32_t, 1>       sKV(sycl::range<1>(ST == 3 ? (TK / 2) * SW : (ST ? TK * SW : 1)), cgh);
+        sycl::local_accessor<uint32_t, 1>       sKV(sycl::range<1>(ST ? TK * SW : 1), cgh);
         const sycl::nd_range<3> ndr(sycl::range<3>((size_t) ne03 * p.nqc, nkvh, (size_t) p.nsplit * FA_DPAS_WG),
                                     sycl::range<3>(1, 1, FA_DPAS_WG));
         auto kern_raw = [=](sycl::nd_item<3> it) [[sycl::reqd_sub_group_size(16)]] {
@@ -355,9 +350,8 @@ static void fattn_dpas_kernel(const fa_dpas_params p, const int nkvh, const int 
 
                 // keys past k_end repeat key k_begin, their scores are -inf
                 auto stage = [&](const char * base, int64_t nb, int t0) {
-                    const int NS = ST == 3 ? TK / 2 : TK;
                     if constexpr (ST == 2) {
-                        for (int e = tid; e < NS * RW; e += FA_DPAS_WG) {
+                        for (int e = tid; e < TK * RW; e += FA_DPAS_WG) {
                             const int key = e / RW;
                             const int q   = e - key * RW;
                             const int j   = t0 + key < k_end ? t0 + key : k_begin;
@@ -365,8 +359,8 @@ static void fattn_dpas_kernel(const fa_dpas_params p, const int nkvh, const int 
                         }
                         return;
                     }
-                    constexpr int RV  = (ST == 1 || ST == 3) ? RW / 4 : 1;
-                    constexpr int NV  = (ST == 3 ? TK / 2 : TK) * RV;
+                    constexpr int RV  = ST == 1 ? RW / 4 : 1;
+                    constexpr int NV  = TK * RV;
                     constexpr int PER = (NV + FA_DPAS_WG - 1) / FA_DPAS_WG;
                     sycl::uint4 v[PER];
 #pragma unroll
@@ -415,7 +409,7 @@ static void fattn_dpas_kernel(const fa_dpas_params p, const int nkvh, const int 
                 // start loading the rows of keys t0 .. t0 + NK - 1 into L1 while the current phase computes
                 auto prefetch_rows = [&](const char * base, int64_t nb, int t0) {
                     constexpr int NL = RW * 4 / 64 + 1; // cache lines per row
-                    constexpr int NK = ST == 3 ? TK / 2 : TK;
+                    constexpr int NK = TK;
                     for (int e = tid; e < NK * NL; e += FA_DPAS_WG) {
                         const int j = t0 + e / NL;
                         if (j < k_end) {
@@ -427,92 +421,6 @@ static void fattn_dpas_kernel(const fa_dpas_params p, const int nkvh, const int 
 
                 const int nch = (RT + TC - 1) / TC;
                 for (int t0 = k_begin; t0 < k_end; t0 += TK) {
-                    if constexpr (ST == 3) {
-                        // half-staged: keys arrive in two KG/2 halves; QK^T covers 2x the
-                        // key-groups per SLM byte vs ST=1/2 (F16 rows are 2x the dword width)
-                        for (int half = 0; half < 2; ++half) {
-                            stage(Kh, p.nb11, t0 + half * (TK / 2));
-                            it.barrier(sycl::access::fence_space::local_space);
-                            prefetch_rows(Vh, p.nb21, t0 + half * (TK / 2));
-                            for (int job = w; job < (KG / 2) * nch; job += FA_DPAS_NSG) {
-                                const int kgl = job % (KG / 2);
-                                const int ch  = job / (KG / 2);
-                                const int kg  = half * (KG / 2) + kgl;
-                                const int j   = t0 + kg * 16 + lane;
-                                const bool jv = j < k_end;
-                                const char *     kb = Kh + (int64_t) (jv ? j : k_begin) * p.nb11;
-                                fa_dpas_float8 s[TC];
-#pragma unroll
-                                for (int tt = 0; tt < TC; ++tt) {
-                                    s[tt] = 0.0f;
-                                }
-                                if constexpr (F16) {
-#pragma unroll
-                                    for (int tt = 0; tt < TC; ++tt) {
-                                        const int t = ch * TC + tt;
-                                        if (t < RT) {
-#pragma unroll
-                                            for (int ct = 0; ct < NC; ++ct) {
-                                                const int w0 = (kgl * 16 + lane) * SW + ct * 8;
-                                                fa_dpas_int8 kv8 = fa_dpas_int8{ (int) sKV[w0 + 0], (int) sKV[w0 + 1],
-                                                                                 (int) sKV[w0 + 2], (int) sKV[w0 + 3],
-                                                                                 (int) sKV[w0 + 4], (int) sKV[w0 + 5],
-                                                                                 (int) sKV[w0 + 6], (int) sKV[w0 + 7] };
-                                                fa_dpas_f16(sQ8[(t * NC + ct) * 16 + lane], kv8, s[tt]);
-                                            }
-                                        }
-                                    }
-                                } else {
-#pragma unroll
-                                    for (int tt = 0; tt < TC; ++tt) {
-                                        const int t = ch * TC + tt;
-                                        if (t < RT) {
-                                            const int        kp = 0; // ST==3 rows are staged dword-aligned
-                                            const uint32_t * kr = (const uint32_t *) kb;
-                                            fa_dpas_int8 ia;
-#pragma unroll
-                                            for (int b = 0; b < NB; ++b) {
-                                                uint32_t wv[NQ + 1];
-                                                uint32_t sc;
-                                                uint32_t q[NQ];
-                                                load_block(kr, kp, kgl * 16 + lane, b, wv);
-                                                fa_dpas_split_block<NQ>(wv, (b + kp) % 2 != 0, sc, q);
-                                                const float dk = static_cast<float>(sycl::bit_cast<sycl::half>((uint16_t) sc));
-                                                if constexpr (Q8) {
-                                                    const fa_dpas_int8 bv = { (int) q[0], (int) q[1], (int) q[2], (int) q[3],
-                                                                              (int) q[4], (int) q[5], (int) q[6], (int) q[7] };
-                                                    fa_dpas_s8_s8(sQ8[(t * NB + b) * 16 + lane], bv, ia);
-                                                } else {
-                                                    const fa_dpas_int4 bv = { (int) (q[0] ^ 0x88888888u), (int) (q[1] ^ 0x88888888u),
-                                                                              (int) (q[2] ^ 0x88888888u), (int) (q[3] ^ 0x88888888u) };
-                                                    fa_dpas_s8_s4(sQ8[(t * NB + b) * 16 + lane], bv, ia);
-                                                }
-                                                const fa_dpas_float8 ds = sDQ[t * NB + b] * dk;
-                                                s[tt] += __builtin_convertvector(ia, fa_dpas_float8) * ds;
-                                            }
-                                        }
-                                    }
-                                }
-#pragma unroll
-                                for (int tt = 0; tt < TC; ++tt) {
-                                    const int t = ch * TC + tt;
-                                    if (t < RT) {
-#pragma unroll
-                                        for (int m = 0; m < 8; ++m) {
-                                            const int r = t * 8 + m;
-                                            const int c = c0 + r / G;
-                                            if (r < R) {
-                                                const bool  ok = jv && c < p.ne01;
-                                                const float mv = (ok && mrow) ? static_cast<float>(mrow[((int64_t) c * p.nb31) / (int64_t) sizeof(sycl::half) + j]) : 0.0f;
-                                                sS[r * TK + kg * 16 + lane] = ok ? s[tt][m] + mv : -INFINITY;
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            it.barrier(sycl::access::fence_space::local_space);
-                        }
-                    } else {
                     if constexpr (ST) {
                         stage(Kh, p.nb11, t0);
                         sycl::group_barrier(it.get_group());
@@ -608,7 +516,6 @@ static void fattn_dpas_kernel(const fa_dpas_params p, const int nkvh, const int 
                             }
                         }
                     }
-                    } // else (ST 1/2: full-tile staging)
                     sycl::group_barrier(it.get_group());
                     if constexpr (ST) {
                         stage(Vh, p.nb21, t0); // the softmax does not use sKV
@@ -656,24 +563,15 @@ static void fattn_dpas_kernel(const fa_dpas_params p, const int nkvh, const int 
                     }
 #pragma unroll 1
                     for (int kg = 0; kg < ((ALLPV || w < NPV) ? KG : 0); ++kg) {
-                        if constexpr (ST == 3) {
-                            // restage V for the second key half; the barrier is uniform (ALLPV)
-                            if (kg == KG / 2) {
-                                it.barrier(sycl::access::fence_space::local_space);
-                                stage(Vh, p.nb21, t0 + TK / 2);
-                                it.barrier(sycl::access::fence_space::local_space);
-                            }
-                        }
                         const int  j  = t0 + kg * 16 + lane;
                         const bool jv = j < k_end;
                         const char *     vbp = Vh + (int64_t) (jv ? j : k_begin) * p.nb21;
                         const int        vp  = (ST || !ODD) ? 0 : (int) (((uintptr_t) vbp >> 1) & 1);
                         const uint32_t * vr  = (const uint32_t *) (vbp - 2 * vp);
-                        const int        kgl = ST == 3 ? kg % (KG / 2) : kg; // sKV row: staged half-local
-                        uint32_t wv[NQ + 1];
+                                                uint32_t wv[NQ + 1];
                         uint32_t sc;
                         uint32_t q[NQ];
-                        load_block(vr, vp, kgl * 16 + lane, vb, wv);
+                        load_block(vr, vp, kg * 16 + lane, vb, wv);
                         fa_dpas_split_block<NQ>(wv, (vb + vp) % 2 != 0, sc, q);
                         const float dv = jv ? static_cast<float>(sycl::bit_cast<sycl::half>((uint16_t) sc)) : 0.0f;
                         fa_dpas_short8 va[XT];
@@ -684,7 +582,7 @@ static void fattn_dpas_kernel(const fa_dpas_params p, const int nkvh, const int 
                             for (int x = 0; x < XT; ++x) {
                                 const int d0 = w * DPS + x * 8;
                                 if constexpr (ST) {
-                                    const int w0 = (kgl * 16 + lane) * SW + d0 / 2;
+                                    const int w0 = (kg * 16 + lane) * SW + d0 / 2;
                                     const uint32_t c0w = sKV[w0 + 0], c1w = sKV[w0 + 1], c2w = sKV[w0 + 2], c3w = sKV[w0 + 3];
                                     va[x] = fa_dpas_short8{ (short) (c0w & 0xFFFFu), (short) (c0w >> 16),
                                                             (short) (c1w & 0xFFFFu), (short) (c1w >> 16),
@@ -876,11 +774,11 @@ template <bool Q8> static void fattn_dpas_dispatch(ggml_backend_sycl_context & c
     }
 
     // single token decode: staged K/V tiles are faster at long context.
-    // GGML_SYCL_FA_DPAS_Q8_0_KG=4 re-tiles the Q8_0 arm: the staged tile halves to ~17.7 KB SLM (KG is
-    // the number of key groups per Q.K^T tile, 16 keys per group), doubling work-group co-residency --
-    // measured +9.8-10.5% tg128 at 128k context on 27B models. Any other value keeps the upstream tiling.
-    const int kgq = g_ggml_sycl_fa_dpas_q8_0_kg;
-    if (Q8 && D == 256 && ne01 == 1 && G <= 16 && kgq == 4 && aligned16) {
+    // GGML_SYCL_FA_DPAS_Q8_0_RETILE=1 re-tiles the Q8_0 arm: the staged tile halves to ~17.7 KB SLM
+    // (64 keys per tile), doubling work-group co-residency -- measured +9.8-10.5% tg128 at 128k
+    // context on 27B models. 0 (default) keeps the upstream tiling.
+    const bool retile = g_ggml_sycl_fa_dpas_q8_0_retile;
+    if (Q8 && D == 256 && ne01 == 1 && G <= 16 && retile && aligned16) {
         fattn_dpas_case<256, 1, 4, 1, 1, Q8>(ctx, dst);
         return;
     }
@@ -923,7 +821,7 @@ template <bool Q8> static void fattn_dpas_dispatch(ggml_backend_sycl_context & c
 #undef FATTN_DPAS_D
 }
 
-// experimental F16-KV arm (GGML_SYCL_FA_DPAS_FP16_KG): D=256 decode shapes only
+// experimental F16-KV arm (GGML_SYCL_FA_DPAS_F16_KV=1): D=256 decode shapes only
 // (single token, or verify batches up to 32 rows). supported() gates the same shapes, the knob
 // and the 16-byte alignment of the K/V rows, so no per-arm alignment checks are needed here.
 static void fattn_dpas_dispatch_f16(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
@@ -934,17 +832,11 @@ static void fattn_dpas_dispatch_f16(ggml_backend_sycl_context & ctx, ggml_tensor
     const int G    = Q->ne[2] / K->ne[2];
     const int ne01 = Q->ne[1];
 
-    // GGML_SYCL_FA_DPAS_FP16_KG selects the single-token arm (default 0 = off, checked in supported()):
-    //   4: staged 64-key tiles (KG=4, ST=1) -- measured best at deep KV
-    //   8: half-staged 128-key tiles (KG=8, ST=3) -- 2x the QK^T key-groups per SLM byte, but 2x the
-    //      stage passes and barriers, measured slower than KG=4 at deep KV
-    const int kgf = g_ggml_sycl_fa_dpas_fp16_kg;
-    if (D == 256 && ne01 == 1 && G <= 16 && kgf == 4) {
+    // GGML_SYCL_FA_DPAS_F16_KV=1 selects the single-token arm (default 0 = off, checked in supported()):
+    // staged 64-key tiles (KG=4, ST=1) -- measured best at deep KV
+    const bool f16_dpas = g_ggml_sycl_fa_dpas_f16_kv;
+    if (D == 256 && ne01 == 1 && G <= 16 && f16_dpas) {
         fattn_dpas_case<256, 1, 4, 1, 1, false, true>(ctx, dst);
-        return;
-    }
-    if (D == 256 && ne01 == 1 && G <= 16 && kgf == 8) {
-        fattn_dpas_case<256, 1, 8, 1, 3, false, true>(ctx, dst);
         return;
     }
     // small verify batches (speculative decoding n_q = 2..5, or single token with more than 16 query
