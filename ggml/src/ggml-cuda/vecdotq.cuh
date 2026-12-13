@@ -115,87 +115,106 @@ static __device__ __forceinline__ uint32_t unpack_ksigns(const uint8_t v) {
 #define VDR_Q4_0_Q8_1_MMVQ 2
 #define VDR_Q4_0_Q8_1_MMQ  4
 
-template <int vdr> static __device__ __forceinline__ float vec_dot_q4_0_q8_1_impl(
-    const int * v, const int * u, const float & d4, const half2 & ds8) {
+static __device__ __forceinline__ int vec_dot_q4_q8_1_accumulate(const int v, const int u0, const int u1, int sumi) {
+    const int vi0 = (v >> 0) & 0x0F0F0F0F;
+    const int vi1 = (v >> 4) & 0x0F0F0F0F;
+    sumi = ggml_cuda_dp4a(vi0, u0, sumi);
+    return ggml_cuda_dp4a(vi1, u1, sumi);
+}
 
+static __device__ __forceinline__ int vec_dot_q5_q8_1_accumulate(const int vl, const int vh, const int u0, const int u1, int sumi) {
+    int vi0 = (vl >>  0) & 0x0F0F0F0F; // lower 4 qs bits, still need qh as 5th bits
+    vi0    |= (vh <<  4) & 0x00000010; // 0 ->  4
+    vi0    |= (vh << 11) & 0x00001000; // 1 -> 12
+    vi0    |= (vh << 18) & 0x00100000; // 2 -> 20
+    vi0    |= (vh << 25) & 0x10000000; // 3 -> 28
+    sumi = ggml_cuda_dp4a(vi0, u0, sumi);
+
+    int vi1 = (vl >>  4) & 0x0F0F0F0F; // upper 4 qs bits, still need qh as 5th bits
+    vi1    |= (vh >> 12) & 0x00000010; // 16 ->  4
+    vi1    |= (vh >>  5) & 0x00001000; // 17 -> 12
+    vi1    |= (vh <<  2) & 0x00100000; // 18 -> 20
+    vi1    |= (vh <<  9) & 0x10000000; // 19 -> 28
+    return ggml_cuda_dp4a(vi1, u1, sumi);
+}
+
+template <int vdr, bool is_prepared = false>
+static __device__ __forceinline__ float vec_dot_q4_0_q8_1_impl(
+    const int * v, const int * u, const float & d4, const half2 * ds8,
+    const block_q8_1 * y = nullptr, const int iqs = 0) {
     int sumi = 0;
-
 #pragma unroll
     for (int i = 0; i < vdr; ++i) {
-        const int vi0 = (v[i] >> 0) & 0x0F0F0F0F;
-        const int vi1 = (v[i] >> 4) & 0x0F0F0F0F;
-
-        // SIMD dot product of quantized values
-        sumi = ggml_cuda_dp4a(vi0, u[2*i+0], sumi);
-        sumi = ggml_cuda_dp4a(vi1, u[2*i+1], sumi);
+        const int u0 = is_prepared ? get_int_b4(y->qs, iqs + i)          : u[2*i+0];
+        const int u1 = is_prepared ? get_int_b4(y->qs, iqs + i + QI4_0) : u[2*i+1];
+        sumi = vec_dot_q4_q8_1_accumulate(v[i], u0, u1, sumi);
     }
 
-    const float2 ds8f = __half22float2(ds8);
-
+    const float2 ds8f = __half22float2(is_prepared ? y->ds : *ds8);
     // second part effectively subtracts 8 from each quant value
     return d4 * (sumi * ds8f.x - (8*vdr/QI4_0) * ds8f.y);
+}
+
+template <int vdr> static __device__ __forceinline__ float vec_dot_q4_0_q8_1_impl(
+    const int * v, const int * u, const float & d4, const half2 & ds8) {
+    return vec_dot_q4_0_q8_1_impl<vdr, false>(v, u, d4, &ds8);
 }
 
 #define VDR_Q4_1_Q8_1_MMVQ 2
 #define VDR_Q4_1_Q8_1_MMQ  4
 
-template <int vdr> static __device__ __forceinline__ float vec_dot_q4_1_q8_1_impl(
-    const int * v, const int * u, const half2 & dm4, const half2 & ds8) {
-
+template <int vdr, bool is_prepared = false, typename Dm = half2>
+static __device__ __forceinline__ float vec_dot_q4_1_q8_1_impl(
+    const int * v, const int * u, const Dm & dm4, const half2 * ds8,
+    const block_q8_1 * y = nullptr, const int iqs = 0) {
     int sumi = 0;
-
 #pragma unroll
     for (int i = 0; i < vdr; ++i) {
-        const int vi0 = (v[i] >> 0) & 0x0F0F0F0F;
-        const int vi1 = (v[i] >> 4) & 0x0F0F0F0F;
-
-        // SIMD dot product of quantized values
-        sumi = ggml_cuda_dp4a(vi0, u[2*i+0], sumi);
-        sumi = ggml_cuda_dp4a(vi1, u[2*i+1], sumi);
+        const int u0 = is_prepared ? get_int_b4(y->qs, iqs + i)          : u[2*i+0];
+        const int u1 = is_prepared ? get_int_b4(y->qs, iqs + i + QI4_1) : u[2*i+1];
+        sumi = vec_dot_q4_q8_1_accumulate(v[i], u0, u1, sumi);
     }
 
-#ifdef FAST_FP16_AVAILABLE
-    const float2 tmp = __half22float2(__hmul2(dm4, ds8));
-    const float d4d8 = tmp.x;
-    const float m4s8 = tmp.y;
-#else
-    const float2 dm4f = __half22float2(dm4);
-    const float2 ds8f = __half22float2(ds8);
-    const float d4d8 = dm4f.x * ds8f.x;
-    const float m4s8 = dm4f.y * ds8f.y;
-#endif // FAST_FP16_AVAILABLE
-
     // scale second part of sum by QI8_1/(vdr * QR4_1) to compensate for multiple threads adding it
-    return sumi * d4d8 + m4s8 / (QI8_1 / (vdr * QR4_1));
+    if constexpr (is_prepared) {
+        const float2 ds8f = __half22float2(y->ds);
+        return sumi * (dm4.x * ds8f.x) + (dm4.y * ds8f.y) / (QI8_1 / (vdr * QR4_1));
+    } else {
+#ifdef FAST_FP16_AVAILABLE
+        const float2 tmp = __half22float2(__hmul2(dm4, *ds8));
+        const float dxd8 = tmp.x;
+        const float mxs8 = tmp.y;
+#else
+        const float2 dmf = __half22float2(dm4);
+        const float2 ds8f = __half22float2(*ds8);
+        const float dxd8 = dmf.x * ds8f.x;
+        const float mxs8 = dmf.y * ds8f.y;
+#endif // FAST_FP16_AVAILABLE
+        return sumi * dxd8 + mxs8 / (QI8_1 / (vdr * QR4_1));
+    }
+}
+
+template <int vdr> static __device__ __forceinline__ float vec_dot_q4_1_q8_1_impl(
+    const int * v, const int * u, const half2 & dm4, const half2 & ds8) {
+    return vec_dot_q4_1_q8_1_impl<vdr, false>(v, u, dm4, &ds8);
 }
 
 #define VDR_Q5_0_Q8_1_MMVQ 2
 #define VDR_Q5_0_Q8_1_MMQ  4
 
-template <int vdr> static __device__ __forceinline__ float vec_dot_q5_0_q8_1_impl(
-    const int * vl, const int * vh, const int * u, const float & d5, const half2 & ds8) {
-
+template <int vdr, bool is_prepared = false>
+static __device__ __forceinline__ float vec_dot_q5_0_q8_1_impl(
+    const int * vl, const int * vh, const int * u, const float & d5, const half2 * ds8,
+    const block_q8_1 * y = nullptr, const int iqs = 0) {
     int sumi = 0;
-
 #pragma unroll
     for (int i = 0; i < vdr; ++i) {
-        int vi0 = (vl[i] >>  0) & 0x0F0F0F0F; // lower 4 qs bits, still need qh as 5th bits
-        vi0    |= (vh[i] <<  4) & 0x00000010; // 0 ->  4
-        vi0    |= (vh[i] << 11) & 0x00001000; // 1 -> 12
-        vi0    |= (vh[i] << 18) & 0x00100000; // 2 -> 20
-        vi0    |= (vh[i] << 25) & 0x10000000; // 3 -> 28
-        sumi = ggml_cuda_dp4a(vi0, u[2*i+0], sumi); // SIMD dot product of quantized values
-
-        int vi1 = (vl[i] >>  4) & 0x0F0F0F0F; // upper 4 qs bits, still need qh as 5th bits
-        vi1    |= (vh[i] >> 12) & 0x00000010; // 16 ->  4
-        vi1    |= (vh[i] >>  5) & 0x00001000; // 17 -> 12
-        vi1    |= (vh[i] <<  2) & 0x00100000; // 18 -> 20
-        vi1    |= (vh[i] <<  9) & 0x10000000; // 19 -> 28
-        sumi = ggml_cuda_dp4a(vi1, u[2*i+1], sumi); // SIMD dot product of quantized values
+        const int u0 = is_prepared ? get_int_b4(y->qs, iqs + i)          : u[2*i+0];
+        const int u1 = is_prepared ? get_int_b4(y->qs, iqs + i + QI5_0) : u[2*i+1];
+        sumi = vec_dot_q5_q8_1_accumulate(vl[i], vh[i], u0, u1, sumi);
     }
 
-    const float2 ds8f = __half22float2(ds8);
-
+    const float2 ds8f = __half22float2(is_prepared ? y->ds : *ds8);
     // second part effectively subtracts 16 from each quant value
     return d5 * (sumi * ds8f.x - (16*vdr/QI5_0) * ds8f.y);
 }
@@ -203,41 +222,35 @@ template <int vdr> static __device__ __forceinline__ float vec_dot_q5_0_q8_1_imp
 #define VDR_Q5_1_Q8_1_MMVQ 2
 #define VDR_Q5_1_Q8_1_MMQ  4
 
-template <int vdr> static __device__ __forceinline__ float vec_dot_q5_1_q8_1_impl(
-    const int * vl, const int * vh, const int * u, const half2 & dm5, const half2 & ds8) {
-
+template <int vdr, bool is_prepared = false, typename Dm = half2>
+static __device__ __forceinline__ float vec_dot_q5_1_q8_1_impl(
+    const int * vl, const int * vh, const int * u, const Dm & dm5, const half2 * ds8,
+    const block_q8_1 * y = nullptr, const int iqs = 0) {
     int sumi = 0;
-
 #pragma unroll
     for (int i = 0; i < vdr; ++i) {
-        int vi0 = (vl[i] >>  0) & 0x0F0F0F0F; // lower 4 qs bits, still need qh as 5th bits
-        vi0    |= (vh[i] <<  4) & 0x00000010; // 0 ->  4
-        vi0    |= (vh[i] << 11) & 0x00001000; // 1 -> 12
-        vi0    |= (vh[i] << 18) & 0x00100000; // 2 -> 20
-        vi0    |= (vh[i] << 25) & 0x10000000; // 3 -> 28
-        sumi = ggml_cuda_dp4a(vi0, u[2*i+0], sumi); // SIMD dot product of quantized values
-
-        int vi1 = (vl[i] >>  4) & 0x0F0F0F0F; // upper 4 qs bits, still need qh as 5th bits
-        vi1    |= (vh[i] >> 12) & 0x00000010; // 16 ->  4
-        vi1    |= (vh[i] >>  5) & 0x00001000; // 17 -> 12
-        vi1    |= (vh[i] <<  2) & 0x00100000; // 18 -> 20
-        vi1    |= (vh[i] <<  9) & 0x10000000; // 19 -> 28
-        sumi = ggml_cuda_dp4a(vi1, u[2*i+1], sumi); // SIMD dot product of quantized values
+        const int u0 = is_prepared ? get_int_b4(y->qs, iqs + i)          : u[2*i+0];
+        const int u1 = is_prepared ? get_int_b4(y->qs, iqs + i + QI5_1) : u[2*i+1];
+        sumi = vec_dot_q5_q8_1_accumulate(vl[i], vh[i], u0, u1, sumi);
     }
 
-#ifdef FAST_FP16_AVAILABLE
-    const float2 tmp = __half22float2(__hmul2(dm5, ds8));
-    const float d5d8 = tmp.x;
-    const float m5s8 = tmp.y;
-#else
-    const float2 dm5f = __half22float2(dm5);
-    const float2 ds8f = __half22float2(ds8);
-    const float d5d8 = dm5f.x * ds8f.x;
-    const float m5s8 = dm5f.y * ds8f.y;
-#endif // FAST_FP16_AVAILABLE
-
     // scale second part of sum by QI5_1 / vdr to compensate for multiple threads adding it
-    return sumi*d5d8 + m5s8 / (QI5_1 / vdr);
+    if constexpr (is_prepared) {
+        const float2 ds8f = __half22float2(y->ds);
+        return sumi * (dm5.x * ds8f.x) + (dm5.y * ds8f.y) / (QI8_1 / (vdr * QR5_1));
+    } else {
+#ifdef FAST_FP16_AVAILABLE
+        const float2 tmp = __half22float2(__hmul2(dm5, *ds8));
+        const float dxd8 = tmp.x;
+        const float mxs8 = tmp.y;
+#else
+        const float2 dmf = __half22float2(dm5);
+        const float2 ds8f = __half22float2(*ds8);
+        const float dxd8 = dmf.x * ds8f.x;
+        const float mxs8 = dmf.y * ds8f.y;
+#endif // FAST_FP16_AVAILABLE
+        return sumi * dxd8 + mxs8 / (QI5_1 / vdr);
+    }
 }
 
 #define VDR_Q8_0_Q8_1_MMVQ 2
@@ -797,81 +810,157 @@ static __device__ __forceinline__ float vec_dot_q2_0_q8_1(
     return d2 * d8 * sumi;
 }
 
-static __device__ __forceinline__ float vec_dot_q4_0_q8_1(
-    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
-
+template <int ncols>
+static __device__ __forceinline__ void vec_dot_q4_0_q8_1(
+        const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int kbx, const int iqs,
+        const uint32_t stride_y, const int valid_cols, float (&sum)[ncols][1]) {
     const block_q4_0 * bq4_0 = (const block_q4_0 *) vbq + kbx;
-
     int v[VDR_Q4_0_Q8_1_MMVQ];
     int u[2*VDR_Q4_0_Q8_1_MMVQ];
 
 #pragma unroll
     for (int i = 0; i < VDR_Q4_0_Q8_1_MMVQ; ++i) {
-        v[i]     = get_int_b2(bq4_0->qs, iqs + i);
-        u[2*i+0] = get_int_b4(bq8_1->qs, iqs + i);
-        u[2*i+1] = get_int_b4(bq8_1->qs, iqs + i + QI4_0);
+        v[i] = get_int_b2(bq4_0->qs, iqs + i);
+        if constexpr (ncols == 1) {
+            u[2*i+0] = get_int_b4(bq8_1->qs, iqs + i);
+            u[2*i+1] = get_int_b4(bq8_1->qs, iqs + i + QI4_0);
+        }
     }
 
-    return vec_dot_q4_0_q8_1_impl<VDR_Q4_0_Q8_1_MMVQ>(v, u, bq4_0->d, bq8_1->ds);
+    if constexpr (ncols == 1) {
+        sum[0][0] = vec_dot_q4_0_q8_1_impl<VDR_Q4_0_Q8_1_MMVQ>(v, u, bq4_0->d, bq8_1->ds);
+    } else {
+        const float d = __half2float(bq4_0->d);
+#pragma unroll
+        for (int j = 0; j < ncols; ++j) {
+            if (j < valid_cols) {
+                sum[j][0] += vec_dot_q4_0_q8_1_impl<VDR_Q4_0_Q8_1_MMVQ, true>(v, nullptr, d, nullptr, bq8_1 + j*stride_y, iqs);
+            }
+        }
+    }
+}
+
+static __device__ __forceinline__ float vec_dot_q4_0_q8_1(
+        const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+    float sum[1][1];
+    vec_dot_q4_0_q8_1<1>(vbq, bq8_1, kbx, iqs, 0, 1, sum);
+    return sum[0][0];
 }
 
 
-static __device__ __forceinline__ float vec_dot_q4_1_q8_1(
-    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
-
+template <int ncols>
+static __device__ __forceinline__ void vec_dot_q4_1_q8_1(
+        const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int kbx, const int iqs,
+        const uint32_t stride_y, const int valid_cols, float (&sum)[ncols][1]) {
     const block_q4_1 * bq4_1 = (const block_q4_1 *) vbq + kbx;
-
     int v[VDR_Q4_1_Q8_1_MMVQ];
     int u[2*VDR_Q4_1_Q8_1_MMVQ];
 
 #pragma unroll
     for (int i = 0; i < VDR_Q4_1_Q8_1_MMVQ; ++i) {
-        v[i]     = get_int_b4(bq4_1->qs, iqs + i);
-        u[2*i+0] = get_int_b4(bq8_1->qs, iqs + i);
-        u[2*i+1] = get_int_b4(bq8_1->qs, iqs + i + QI4_1);
+        v[i] = get_int_b4(bq4_1->qs, iqs + i);
+        if constexpr (ncols == 1) {
+            u[2*i+0] = get_int_b4(bq8_1->qs, iqs + i);
+            u[2*i+1] = get_int_b4(bq8_1->qs, iqs + i + QI4_1);
+        }
     }
 
-    return vec_dot_q4_1_q8_1_impl<VDR_Q4_1_Q8_1_MMVQ>(v, u, bq4_1->dm, bq8_1->ds);
+    if constexpr (ncols == 1) {
+        sum[0][0] = vec_dot_q4_1_q8_1_impl<VDR_Q4_1_Q8_1_MMVQ>(v, u, bq4_1->dm, bq8_1->ds);
+    } else {
+        const float2 dm = __half22float2(bq4_1->dm);
+#pragma unroll
+        for (int j = 0; j < ncols; ++j) {
+            if (j < valid_cols) {
+                sum[j][0] += vec_dot_q4_1_q8_1_impl<VDR_Q4_1_Q8_1_MMVQ, true>(v, nullptr, dm, nullptr, bq8_1 + j*stride_y, iqs);
+            }
+        }
+    }
 }
 
-static __device__ __forceinline__ float vec_dot_q5_0_q8_1(
-    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+static __device__ __forceinline__ float vec_dot_q4_1_q8_1(
+        const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+    float sum[1][1];
+    vec_dot_q4_1_q8_1<1>(vbq, bq8_1, kbx, iqs, 0, 1, sum);
+    return sum[0][0];
+}
 
+template <int ncols>
+static __device__ __forceinline__ void vec_dot_q5_0_q8_1(
+        const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int kbx, const int iqs,
+        const uint32_t stride_y, const int valid_cols, float (&sum)[ncols][1]) {
     const block_q5_0 * bq5_0 = (const block_q5_0 *) vbq + kbx;
-
     int vl[VDR_Q5_0_Q8_1_MMVQ];
     int vh[VDR_Q5_0_Q8_1_MMVQ];
-    int  u[2*VDR_Q5_0_Q8_1_MMVQ];
+    int u[2*VDR_Q5_0_Q8_1_MMVQ];
 
 #pragma unroll
     for (int i = 0; i < VDR_Q5_0_Q8_1_MMVQ; ++i) {
-        vl[i]    = get_int_b2(bq5_0->qs, iqs + i);
-        vh[i]    = get_int_b2(bq5_0->qh, 0) >> (4 * (iqs + i));
-        u[2*i+0] = get_int_b4(bq8_1->qs, iqs + i);
-        u[2*i+1] = get_int_b4(bq8_1->qs, iqs + i + QI5_0);
+        vl[i] = get_int_b2(bq5_0->qs, iqs + i);
+        vh[i] = get_int_b2(bq5_0->qh, 0) >> (4 * (iqs + i));
+        if constexpr (ncols == 1) {
+            u[2*i+0] = get_int_b4(bq8_1->qs, iqs + i);
+            u[2*i+1] = get_int_b4(bq8_1->qs, iqs + i + QI5_0);
+        }
     }
 
-    return vec_dot_q5_0_q8_1_impl<VDR_Q5_0_Q8_1_MMVQ>(vl, vh, u, bq5_0->d, bq8_1->ds);
+    if constexpr (ncols == 1) {
+        sum[0][0] = vec_dot_q5_0_q8_1_impl<VDR_Q5_0_Q8_1_MMVQ>(vl, vh, u, bq5_0->d, &bq8_1->ds);
+    } else {
+        const float d = __half2float(bq5_0->d);
+#pragma unroll
+        for (int j = 0; j < ncols; ++j) {
+            if (j < valid_cols) {
+                sum[j][0] += vec_dot_q5_0_q8_1_impl<VDR_Q5_0_Q8_1_MMVQ, true>(vl, vh, nullptr, d, nullptr, bq8_1 + j*stride_y, iqs);
+            }
+        }
+    }
 }
 
-static __device__ __forceinline__ float vec_dot_q5_1_q8_1(
-    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+static __device__ __forceinline__ float vec_dot_q5_0_q8_1(
+        const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+    float sum[1][1];
+    vec_dot_q5_0_q8_1<1>(vbq, bq8_1, kbx, iqs, 0, 1, sum);
+    return sum[0][0];
+}
 
+template <int ncols>
+static __device__ __forceinline__ void vec_dot_q5_1_q8_1(
+        const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int kbx, const int iqs,
+        const uint32_t stride_y, const int valid_cols, float (&sum)[ncols][1]) {
     const block_q5_1 * bq5_1 = (const block_q5_1 *) vbq + kbx;
-
     int vl[VDR_Q5_1_Q8_1_MMVQ];
     int vh[VDR_Q5_1_Q8_1_MMVQ];
-    int  u[2*VDR_Q5_1_Q8_1_MMVQ];
+    int u[2*VDR_Q5_1_Q8_1_MMVQ];
 
 #pragma unroll
     for (int i = 0; i < VDR_Q5_1_Q8_1_MMVQ; ++i) {
-        vl[i]    = get_int_b4(bq5_1->qs, iqs + i);
-        vh[i]    = get_int_b4(bq5_1->qh, 0) >> (4 * (iqs + i));
-        u[2*i+0] = get_int_b4(bq8_1->qs, iqs + i);
-        u[2*i+1] = get_int_b4(bq8_1->qs, iqs + i + QI5_1);
+        vl[i] = get_int_b4(bq5_1->qs, iqs + i);
+        vh[i] = get_int_b4(bq5_1->qh, 0) >> (4 * (iqs + i));
+        if constexpr (ncols == 1) {
+            u[2*i+0] = get_int_b4(bq8_1->qs, iqs + i);
+            u[2*i+1] = get_int_b4(bq8_1->qs, iqs + i + QI5_1);
+        }
     }
 
-    return vec_dot_q5_1_q8_1_impl<VDR_Q5_1_Q8_1_MMVQ>(vl, vh, u, bq5_1->dm, bq8_1->ds);
+    if constexpr (ncols == 1) {
+        sum[0][0] = vec_dot_q5_1_q8_1_impl<VDR_Q5_1_Q8_1_MMVQ>(vl, vh, u, bq5_1->dm, &bq8_1->ds);
+    } else {
+        const float2 dm = __half22float2(bq5_1->dm);
+#pragma unroll
+        for (int j = 0; j < ncols; ++j) {
+            if (j < valid_cols) {
+                sum[j][0] += vec_dot_q5_1_q8_1_impl<VDR_Q5_1_Q8_1_MMVQ, true>(vl, vh, nullptr, dm, nullptr, bq8_1 + j*stride_y, iqs);
+            }
+        }
+    }
+}
+
+static __device__ __forceinline__ float vec_dot_q5_1_q8_1(
+        const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+    float sum[1][1];
+    vec_dot_q5_1_q8_1<1>(vbq, bq8_1, kbx, iqs, 0, 1, sum);
+    return sum[0][0];
 }
 
 static __device__ __forceinline__ float vec_dot_q8_0_q8_1(
