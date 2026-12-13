@@ -9485,6 +9485,34 @@ struct test_mul_mat_src1_pow2 : public test_mul_mat {
     }
 };
 
+struct test_mul_mat_zero_column : public test_mul_mat {
+    const int64_t zero_col;
+
+    test_mul_mat_zero_column(ggml_type type_a, int64_t zero_col) : test_mul_mat(type_a, GGML_TYPE_F32, 127, 9, 2048, {1, 1}, {1, 1}), zero_col(zero_col) {
+        GGML_ASSERT(zero_col >= 0 && zero_col < n);
+    }
+
+    std::string vars() override {
+        return test_mul_mat::vars() + ",zero_col=" + std::to_string(zero_col);
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_mul_mat::initialize_tensors(ctx);
+        ggml_tensor * b = ggml_get_tensor(ctx, "b");
+        GGML_ASSERT(b && b->type == GGML_TYPE_F32 && ggml_is_contiguous(b));
+        ggml_backend_tensor_memset(b, 0, zero_col*b->nb[1], b->nb[1]);
+    }
+
+    double err(const float * a, const float * b, size_t count) override {
+        const size_t offset = zero_col*m;
+        if (count == size_t(m*n) && (!std::all_of(a + offset, a + offset + m, [](float x) { return x == 0.0f; }) ||
+                                    !std::all_of(b + offset, b + offset + m, [](float x) { return x == 0.0f; }))) {
+            return std::numeric_limits<double>::infinity();
+        }
+        return test_mul_mat::err(a, b, count);
+    }
+};
+
 enum mul_mat_add_mode {
     MUL_MAT_ADD_MM_RES,     // mm + res
     MUL_MAT_ADD_RES_MM,     // res + mm
@@ -14086,6 +14114,56 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         // MUL_MAT_ID: K = 8 units (the warps split K, broadcast src1), K = 2 units (the warps split the rows, more than 8 tokens per expert, unaligned experts)
         test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 16, 4, true,   72, 13, 2048));
         test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32,  4, 2, false, 202, 24,  512));
+    }
+    // Prepared MMVQ: full and partial four-column tiles.
+    for (ggml_type type_a : {GGML_TYPE_Q2_K, GGML_TYPE_Q3_K, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K,
+                             GGML_TYPE_Q4_0, GGML_TYPE_Q4_1, GGML_TYPE_Q5_0, GGML_TYPE_Q5_1, GGML_TYPE_Q8_0,
+                             GGML_TYPE_IQ3_S, GGML_TYPE_IQ4_NL, GGML_TYPE_IQ4_XS, GGML_TYPE_MXFP4, GGML_TYPE_NVFP4}) {
+        for (int64_t n : {7, 12}) {
+            test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 127, n, 2048, {1, 1}, {1, 1}));
+        }
+    }
+    // Column limits and all tile tails.
+    for (int64_t n : {5, 6, 9, 10, 11, 32, 33}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32, 127, n, 2048, {1, 1}, {1, 1}));
+    }
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_IQ4_NL, GGML_TYPE_F32, 127, 6, 2048, {1, 1}, {1, 1}));
+    for (int64_t n : {28, 29}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32, 127, n, 2048, {1, 1}, {1, 1}));
+    }
+    for (int64_t n : {24, 25}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q2_K, GGML_TYPE_F32, 127, n, 2048, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32, 127, n, 4352, {1, 1}, {1, 1}));
+    }
+    // Row and K limits, including the extended Q4_K cases.
+    for (int64_t m : {128, 129}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, m, 20, 2048, {1, 1}, {1, 1}));
+    }
+    for (int64_t m : {256, 257}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32, m, 12, 4096, {1, 1}, {1, 1}));
+    }
+    for (int64_t m : {512, 513}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32, m, 23, 2048, {1, 1}, {1, 1}));
+    }
+    for (int64_t n : {19, 20}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32, 512, n, 2304, {1, 1}, {1, 1}));
+    }
+    for (int64_t k : {256, 512, 1792, 2304, 8192, 8448}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32, 127, 9, k, {1, 1}, {1, 1}));
+    }
+    // Aligned and unaligned row strides, explicit Q8 precision and external scales.
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0,   GGML_TYPE_F32, 127, 9, 2080, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0,   GGML_TYPE_F32, 127, 9, 2112, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_IQ4_NL, GGML_TYPE_F32, 127, 9, 2112, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat_w4a8(GGML_TYPE_NVFP4, GGML_TYPE_F32, 127, 9, 2112));
+    test_cases.emplace_back(new test_mul_mat_w4a8(GGML_TYPE_MXFP4,  GGML_TYPE_F32, 127, 9, 2048));
+    for (int scale_gran : {1, 2}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_NVFP4, GGML_TYPE_F32, 127, 9, 2048, {1, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, false, 0, 0, 0, false, scale_gran, true));
+    }
+    test_cases.emplace_back(new test_mul_mat_pos(GGML_TYPE_Q4_K, GGML_TYPE_F32, 127, 11, 2048, {1, 1}, {1, 1}));
+    for (int64_t zero_col : {0, 8}) {
+        test_cases.emplace_back(new test_mul_mat_zero_column(GGML_TYPE_Q4_K, zero_col));
+        test_cases.emplace_back(new test_mul_mat_zero_column(GGML_TYPE_Q8_0, zero_col));
     }
     // permuted and broadcast src0/src1 for the 2 byte aligned types
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K,  GGML_TYPE_F32, 64, 13, 2304, {2, 3}, {1, 1}, {0, 2, 1, 3}));
