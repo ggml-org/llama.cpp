@@ -8721,7 +8721,7 @@ static void ggml_vk_top_k_rows(ggml_backend_vk_context * ctx, vk_context& subctx
         if (ctx->prealloc_x_need_sync) {
             ggml_vk_sync_buffers(ctx, subctx);
         }
-        r_buf = { ctx->prealloc_x, 0, ctx->prealloc_x->size };
+        r_buf = { ctx->prealloc_x, 0, scratch_size };
     }
 
     vk_op_top_k_rows_push_constants pc = {
