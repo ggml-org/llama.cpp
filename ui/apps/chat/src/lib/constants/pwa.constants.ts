@@ -47,6 +47,9 @@ export const FAVICON_PATHS = {
 /** The theme-color a desktop install keeps in step with the page background, for its title bar. */
 export const DESKTOP_APP_THEME_COLOR_SELECTOR = 'meta[name="theme-color"][data-desktop-app]';
 
+/** On <html> while this page runs a conversation, so a native window hosting it keeps it alive. */
+export const CHAT_RUNNING_ATTRIBUTE = 'data-chat-running';
+
 export const FAVICON_SELECTORS = {
 	ICO_48X48: 'link[rel="icon"][sizes="48x48"]',
 	SVG_ANY: 'link[rel="icon"][type="image/svg+xml"]'

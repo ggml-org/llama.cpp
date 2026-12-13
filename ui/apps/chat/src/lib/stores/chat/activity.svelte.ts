@@ -23,6 +23,8 @@ export class ChatActivityStore {
 	private local = new SvelteSet<string>();
 	/** Convs the backend reports as having a running session (snapshot sync). */
 	private remote = new SvelteSet<string>();
+	/** True while this page pipes a stream for any conversation. */
+	hasLocal = $derived(this.local.size > 0);
 	/** Convs with any activity, the union the sidebar spinners render. */
 	loadingConvs = $derived.by(() => {
 		const out = new SvelteSet<string>(this.local);

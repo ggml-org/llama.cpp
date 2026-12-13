@@ -17,6 +17,7 @@
 	import {
 		BOX_BORDER,
 		CHAT_FORM_CHROME_FADE_MS,
+		CHAT_RUNNING_ATTRIBUTE,
 		DESKTOP_APP_THEME_COLOR_SELECTOR,
 		FAVICON_PATHS,
 		FAVICON_SELECTORS,
@@ -263,6 +264,10 @@
 		requestAnimationFrame(() => {
 			themeColor.content = toRgb(getComputedStyle(document.body).backgroundColor);
 		});
+	});
+
+	$effect(() => {
+		document.documentElement.toggleAttribute(CHAT_RUNNING_ATTRIBUTE, chatStore.isAnyLoading);
 	});
 
 	// an installed app replaces history on link clicks too, see #lib/utils/navigation.ts
