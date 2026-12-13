@@ -8713,7 +8713,9 @@ static void ggml_vk_top_k_rows(ggml_backend_vk_context * ctx, vk_context& subctx
     if (n_group > 1) {
         const size_t scratch_size = sizeof(uint32_t) * n_pick * n_groups;
         if (ctx->prealloc_size_x < scratch_size) {
-            ctx->prealloc_size_x = scratch_size;
+            // The scratch grows with the KV cache, and growing it during a graph waits for the GPU.
+            // A power-of-two size keeps a long prompt from growing it on every ubatch.
+            ctx->prealloc_size_x = size_t(1) << (uint32_t) ceil(log2(double(scratch_size)));
             ggml_vk_preallocate_buffers(ctx, subctx);
         }
         if (ctx->prealloc_x_need_sync) {
