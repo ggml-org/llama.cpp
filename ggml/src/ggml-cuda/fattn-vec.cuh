@@ -11,7 +11,9 @@ static constexpr __device__ int ggml_cuda_fattn_vec_get_nthreads_device() {
 }
 
 static constexpr __host__ __device__ bool ggml_cuda_fattn_vec_use_wave64_gcn(ggml_type type_K, ggml_type type_V) {
-    return type_K == type_V && (type_K == GGML_TYPE_Q8_0 || type_K == GGML_TYPE_Q4_0);
+    return type_K == type_V &&
+        (type_K == GGML_TYPE_F16  || type_K == GGML_TYPE_Q4_0 || type_K == GGML_TYPE_Q4_1 ||
+         type_K == GGML_TYPE_Q5_0 || type_K == GGML_TYPE_Q5_1 || type_K == GGML_TYPE_Q8_0);
 }
 
 // Currently llvm with the amdgcn target does not support unrolling loops
