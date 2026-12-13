@@ -504,7 +504,7 @@ def main():
 
     if basename in ("llama-cli", "llama-completion", "llama-server", "llama-bench"):
         if "-t" not in cmd_args and "--threads" not in cmd_args:
-            cmd_args += ["-t", "6"]
+            cmd_args += ["-t", "4"]
         if getattr(args, "no_embd_offload", False):
             if not any("token_embd" in arg or "output.weight" in arg for arg in cmd_args):
                 cmd_args += ["-ot", r"^(token_embd|output)\.weight$=CPU"]
