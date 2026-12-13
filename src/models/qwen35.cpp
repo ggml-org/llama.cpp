@@ -138,9 +138,7 @@ void llama_model_qwen35::load_arch_tensors(llama_model_loader & ml) {
     };
 
     for (int i = 0; i < n_layer; ++i) {
-        if (!layer_tensor_sources.empty() && layer_tensor_sources[i] != (uint32_t) i) {
-            layers[i] = layers[layer_tensor_sources[i]];
-        } else {
+        if (layer_tensor_sources.empty() || layer_tensor_sources[i] == (uint32_t) i) {
             load_block_trunk(i, trunk_flags);
         }
     }
