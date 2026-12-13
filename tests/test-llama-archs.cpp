@@ -16,6 +16,7 @@
 #include <cstring>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <random>
 #include <regex>
@@ -692,6 +693,11 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
             }
             ms.add_kv(LLM_KV_ENGRAM_TOKEN_MAP,            token_map);
         }
+    }
+
+    if (arch == LLM_ARCH_LLAMA4) {
+        // NoPE layer in the middle instead of the default "every 4th layer", to exercise loading and the K-shift path with a non-default pattern
+        ms.add_kv(LLM_KV_ATTENTION_ROPE_PATTERN, std::vector<uint32_t>({1, 0, 1, 1}));
     }
 
     if (arch == LLM_ARCH_MISTRAL_LARGE4) {
@@ -2022,6 +2028,82 @@ static int test_kv_shift(const std::string & arch_filter, const size_t seed, con
     return n_failed == 0 ? 0 : 1;
 }
 
+// LLAMA4 reads the per-layer RoPE pattern from the GGUF: all-RoPE layouts (BOOL array as written by the converter,
+// scalar UINT32 as written by llama-model-saver) must differ from the default "every 4th layer is NoPE", and the two encodings must agree
+static int test_llama4_rope_pattern(const size_t seed, const float stdev, const int verbosity) {
+    struct user_data_t {
+        struct {
+            ggml_log_callback callback;
+            void * user_data;
+        } log_old;
+
+        int verbosity;
+
+        user_data_t(int verbosity) : verbosity(verbosity) {
+            llama_log_get(&log_old.callback, &log_old.user_data);
+        }
+    };
+    user_data_t ud(verbosity);
+
+    llama_log_set([](ggml_log_level level, const char * text, void * user_data) {
+        const user_data_t * ud = (const user_data_t *) user_data;
+        int verbosity = common_log_get_verbosity(level);
+        if (verbosity <= ud->verbosity) {
+            ud->log_old.callback(level, text, ud->log_old.user_data);
+        }
+    }, &ud);
+
+    const std::vector<llama_token> tokens = get_tokens(16, 128, seed);
+    const std::string key = llama_arch_kv_name(LLM_ARCH_LLAMA4, LLM_KV_ATTENTION_ROPE_PATTERN);
+
+    auto run = [&](const char * name, const std::function<void(gguf_context *)> & set_pattern) {
+        gguf_context_ptr gguf_ctx = get_gguf_ctx(LLM_ARCH_LLAMA4, true);
+        gguf_remove_key(gguf_ctx.get(), key.c_str());
+        set_pattern(gguf_ctx.get());
+        auto mc = get_model_and_ctx(gguf_ctx.get(), nullptr, seed, stdev, {});
+        std::vector<float> logits = get_logits(mc.first.get(), mc.second.get(), tokens);
+        LOG_INF("%s: %s\n", __func__, name);
+        return logits;
+    };
+
+    const uint8_t all_rope[4] = {1, 1, 1, 1};
+    const std::vector<float> l_default = run("default", [](gguf_context *) {});
+    const std::vector<float> l_bool    = run("BOOL array 1,1,1,1", [&](gguf_context * g) {
+        gguf_set_arr_data(g, key.c_str(), GGUF_TYPE_BOOL, all_rope, 4);
+    });
+    const std::vector<float> l_u32     = run("UINT32 scalar 1", [&](gguf_context * g) {
+        gguf_set_val_u32(g, key.c_str(), 1);
+    });
+    const std::vector<float> l_mixed   = run("UINT32 array 1,0,1,1", [&](gguf_context * g) {
+        const uint32_t v[4] = {1, 0, 1, 1};
+        gguf_set_arr_data(g, key.c_str(), GGUF_TYPE_UINT32, v, 4);
+    });
+
+    const double nmse_enc     = nmse(l_bool, l_u32);
+    const double nmse_default = nmse(l_default, l_bool);
+    const double nmse_mixed   = nmse(l_mixed, l_bool);
+    LOG("llama4 rope_pattern: nmse(BOOL, scalar) = %.2e, nmse(default, all-RoPE) = %.2e, nmse(1,0,1,1, all-RoPE) = %.2e\n",
+        nmse_enc, nmse_default, nmse_mixed);
+
+    size_t n_failed = 0;
+    if (!(nmse_enc < 1e-10)) {
+        LOG("FAIL: BOOL array and scalar UINT32 all-RoPE patterns disagree\n");
+        n_failed++;
+    }
+    if (!(nmse_default > 1e-6)) {
+        LOG("FAIL: all-RoPE pattern behaves like the default pattern (rope_pattern ignored?)\n");
+        n_failed++;
+    }
+    if (!(nmse_mixed > 1e-6)) {
+        LOG("FAIL: pattern 1,0,1,1 behaves like all-RoPE\n");
+        n_failed++;
+    }
+    LOG(n_failed == 0 ? "Summary: llama4 rope_pattern test passed\n" : "Summary: llama4 rope_pattern test failed\n");
+
+    llama_log_set(ud.log_old.callback, ud.log_old.user_data);
+    return n_failed == 0 ? 0 : 1;
+}
+
 static bool add_rpc_devices(const std::string & endpoints) {
     ggml_backend_reg_t rpc_reg = ggml_backend_reg_by_name("RPC");
     if (rpc_reg == nullptr) {
@@ -2161,7 +2243,11 @@ int main(int argc, char ** argv) {
         if (kv_shift) {
             return test_kv_shift(arch_filter, seed, stdev, verbosity);
         }
-        return test_backends(arch_filter, seed, stdev, verbosity, target_backend);
+        const int ret = test_backends(arch_filter, seed, stdev, verbosity, target_backend);
+        if (ret == 0 && arch_matches(arch_filter, LLM_ARCH_LLAMA4) && target_backend == nullptr) {
+            return test_llama4_rope_pattern(seed, stdev, verbosity);
+        }
+        return ret;
     } catch (const std::exception & err) {
         fprintf(stderr, "encountered runtime error: %s\n", err.what());
         return -1;

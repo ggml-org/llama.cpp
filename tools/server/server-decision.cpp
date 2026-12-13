@@ -1784,6 +1784,10 @@ void server_decision_context::fill_task_joint(
     if (i_question != questions.size() || n_scores != n_options) {
         throw invalid;
     }
+    if (n_spans_max > 0 && task.decision.span_types.size() > n_spans_max) {
+        throw std::invalid_argument(string_format("too many questions and options (%zu), the maximum is %u",
+            task.decision.span_types.size(), n_spans_max));
+    }
 }
 
 //

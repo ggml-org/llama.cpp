@@ -1,13 +1,12 @@
 /**
  * agentMode - What of the agent features is on
  *
- * A build that has them (see AGENT_ENABLED) always runs the agentic loop,
- * with the tools that run in the browser: they are on, and only Settings >
- * Tools lists them. llama-server's own tools (files and commands on its
- * machine), the working folder and the Agent settings come only when it
- * offers the agent features: its built-in tools or its proxy, which
- * `--agent` turns on together. MCP is not one of them: Enable MCP alone
- * switches it, on any llama-server.
+ * A build that has them (see AGENT_ENABLED) always runs the agentic loop.
+ * llama-server's own tools (files and commands on its machine), the working
+ * folder and the Agent settings come only when it offers the agent features:
+ * its built-in tools or its proxy, which `--agent` turns on together. The
+ * tools that run in the browser come with them, or with Enable MCP, which
+ * also switches MCP on any llama-server. Without either the model gets no tools.
  *
  * The server says what it offers in two places: `/props` reports the proxy,
  * and `/tools` lists the built-in tools, which the tools store reports here.
@@ -23,7 +22,7 @@ class AgentMode {
 	/** Set by the tools store once the server has answered about its tools, either way. */
 	serverToolsKnown = $state(false);
 
-	/** The loop runs and the model gets tools, the browser's own at least. */
+	/** The agentic loop runs. The model gets tools only with `fromServer` or Enable MCP. */
 	get enabled(): boolean {
 		return AGENT_ENABLED;
 	}
