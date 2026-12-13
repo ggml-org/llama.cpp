@@ -8,6 +8,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <limits>
+#include <random>
 #include <string>
 #include <vector>
 
@@ -297,6 +299,312 @@ static void test_sampler_queue(const size_t n_vocab, const std::string & sampler
            samplers_sequence.c_str(), n_vocab, top_k, top_p, min_p);
 }
 
+static std::vector<llama_token_data> ref_top_p(const std::vector<llama_token_data> & input, float p, size_t min_keep) {
+    std::vector<llama_token_data> out = input;
+
+    float max_l = out[0].logit;
+    for (size_t i = 1; i < out.size(); ++i) {
+        max_l = std::max(max_l, out[i].logit);
+    }
+
+    float z = 0.0f;
+    for (auto & tok : out) {
+        const float w = expf(tok.logit - max_l);
+        tok.p = w;
+        z += w;
+    }
+    for (auto & tok : out) {
+        tok.p /= z;
+    }
+
+    std::sort(out.begin(), out.end(), [](const llama_token_data & a, const llama_token_data & b) {
+        return a.logit > b.logit;
+    });
+
+    float cum_sum = 0.0f;
+    size_t last_idx = out.size();
+    for (size_t i = 0; i < out.size(); ++i) {
+        cum_sum += out[i].p;
+        if (cum_sum >= p && i + 1 >= min_keep) {
+            last_idx = i + 1;
+            break;
+        }
+    }
+    out.resize(last_idx);
+    return out;
+}
+
+static std::vector<llama_token_data> ref_min_p(const std::vector<llama_token_data> & input, float p, size_t min_keep) {
+    std::vector<llama_token_data> out = input;
+    std::sort(out.begin(), out.end(), [](const llama_token_data & a, const llama_token_data & b) {
+        return a.logit > b.logit;
+    });
+
+    const float min_logit = out[0].logit + logf(p);
+    size_t i = 1;
+    for (; i < out.size(); ++i) {
+        if (out[i].logit < min_logit && i >= min_keep) {
+            break;
+        }
+    }
+    out.resize(i);
+    return out;
+}
+
+static std::vector<llama_token_data> make_test_logits(size_t n_vocab, uint32_t seed, float bulk_mean, float top_base) {
+    std::mt19937 rng(seed);
+    std::normal_distribution<float> bulk(bulk_mean, 3.0f);
+    std::vector<llama_token_data> data(n_vocab);
+    for (size_t i = 0; i < n_vocab; ++i) {
+        data[i] = { (llama_token) i, bulk(rng), 0.0f };
+    }
+    // place distinct top tokens so ordering is unique and verifiable by id
+    for (size_t j = 0; j < 64 && j < n_vocab; ++j) {
+        const size_t idx = (j * 997 + 13) % n_vocab;
+        data[idx].logit = top_base - 0.35f * (float) j;
+    }
+    return data;
+}
+
+static void check_top_p_parity(llama_sampler * smpl, const std::vector<llama_token_data> & input, float p, size_t min_keep) {
+    std::vector<llama_token_data> cur = input;
+    llama_token_data_array cur_p = { cur.data(), cur.size(), -1, false };
+    llama_sampler_apply(smpl, &cur_p);
+
+    const auto ref = ref_top_p(input, p, min_keep);
+    GGML_ASSERT(cur_p.sorted);
+    GGML_ASSERT(cur_p.size == ref.size());
+    for (size_t i = 0; i < cur_p.size; ++i) {
+        GGML_ASSERT(cur_p.data[i].id == ref[i].id);
+        GGML_ASSERT(fabsf(cur_p.data[i].logit - ref[i].logit) == 0.0f);
+        GGML_ASSERT(fabsf(cur_p.data[i].p - ref[i].p) < 1e-5f);
+    }
+}
+
+static void check_min_p_parity(llama_sampler * smpl, const std::vector<llama_token_data> & input, float p, size_t min_keep) {
+    std::vector<llama_token_data> cur = input;
+    llama_token_data_array cur_p = { cur.data(), cur.size(), -1, false };
+    llama_sampler_apply(smpl, &cur_p);
+
+    std::vector<llama_token_data> got(cur_p.data, cur_p.data + cur_p.size);
+    std::sort(got.begin(), got.end(), [](const llama_token_data & a, const llama_token_data & b) {
+        return a.logit > b.logit;
+    });
+
+    const auto ref = ref_min_p(input, p, min_keep);
+    GGML_ASSERT(got.size() == ref.size());
+    for (size_t i = 0; i < got.size(); ++i) {
+        GGML_ASSERT(got[i].id == ref[i].id);
+        GGML_ASSERT(fabsf(got[i].logit - ref[i].logit) == 0.0f);
+    }
+}
+
+static void test_large_vocab_parity_and_edge_cases() {
+    // 1. Parity across non-power-of-two and large vocabs (sharp, high >10.0, negative, grammar-masked)
+    const size_t vocabs[] = { 2051, 65539 };
+    for (size_t V : vocabs) {
+        const auto sharp    = make_test_logits(V, 101, -15.0f,  35.0f); // hits logit cutoff pre-filter
+        const auto high_log = make_test_logits(V, 102,  15.0f,  45.0f); // all logits > 10.0f
+        const auto neg_log  = make_test_logits(V, 103, -45.0f, -15.0f); // all logits < -10.0f
+
+        std::vector<llama_token_data> masked = sharp;
+        for (size_t i = 0; i < V; ++i) {
+            if (i % 10 != 0) {
+                masked[i].logit = -INFINITY;
+            }
+        }
+        masked[0].logit = 30.0f;
+        masked[10].logit = 29.5f;
+        masked[20].logit = 28.0f;
+
+        // Reuse the same top-p sampler across distributions to test scratch reuse
+        {
+            auto * smpl = llama_sampler_init_top_p(0.95f, 1);
+            check_top_p_parity(smpl, sharp,    0.95f, 1);
+            check_top_p_parity(smpl, high_log, 0.95f, 1);
+            check_top_p_parity(smpl, neg_log,  0.95f, 1);
+            check_top_p_parity(smpl, masked,   0.95f, 1);
+            check_top_p_parity(smpl, sharp,    0.95f, 1);
+            llama_sampler_free(smpl);
+        }
+
+        // top-p with min_keep larger than surviving cutoff count
+        {
+            std::vector<llama_token_data> tiny_tail(V);
+            for (size_t i = 0; i < V; ++i) {
+                tiny_tail[i] = { (llama_token) i, -80.0f - 0.0001f * (float) i, 0.0f };
+            }
+            for (size_t j = 0; j < 5; ++j) {
+                tiny_tail[j * 100 + 7].logit = 20.0f - (float) j;
+            }
+            auto * smpl = llama_sampler_init_top_p(0.9f, 32);
+            check_top_p_parity(smpl, tiny_tail, 0.9f, 32);
+            llama_sampler_free(smpl);
+        }
+
+        // top-p with p very close to 1.0f
+        {
+            auto * smpl = llama_sampler_init_top_p(0.999999f, 1);
+            check_top_p_parity(smpl, sharp, 0.999999f, 1);
+            llama_sampler_free(smpl);
+        }
+
+        // min-p with min_keep=1 (in-place SIMD) and min_keep > surviving count (scratch + fallback)
+        {
+            auto * smpl_1 = llama_sampler_init_min_p(0.05f, 1);
+            check_min_p_parity(smpl_1, sharp,    0.05f, 1);
+            check_min_p_parity(smpl_1, high_log, 0.05f, 1);
+            check_min_p_parity(smpl_1, masked,   0.05f, 1);
+            llama_sampler_free(smpl_1);
+
+            auto * smpl_32 = llama_sampler_init_min_p(0.05f, 32);
+            check_min_p_parity(smpl_32, sharp,    0.05f, 32);
+            check_min_p_parity(smpl_32, high_log, 0.05f, 32);
+            check_min_p_parity(smpl_32, masked,   0.05f, 32);
+            llama_sampler_free(smpl_32);
+
+            // min_p > 1.0f must fall back and keep top token
+            auto * smpl_gt1 = llama_sampler_init_min_p(1.05f, 1);
+            check_min_p_parity(smpl_gt1, sharp, 1.05f, 1);
+            llama_sampler_free(smpl_gt1);
+        }
+
+        // top-k small (<=128 SIMD heap) and large (>128 dynamic histogram partial sort) with reuse
+        for (int k : { 1, 40, 200 }) {
+            auto * smpl = llama_sampler_init_top_k(k);
+            for (const auto & src : { sharp, high_log, neg_log, masked }) {
+                std::vector<llama_token_data> cur = src;
+                llama_token_data_array cur_p = { cur.data(), cur.size(), -1, false };
+                llama_sampler_apply(smpl, &cur_p);
+
+                std::vector<llama_token_data> ref = src;
+                std::partial_sort(ref.begin(), ref.begin() + k, ref.end(),
+                        [](const llama_token_data & a, const llama_token_data & b) {
+                            return a.logit > b.logit;
+                        });
+
+                GGML_ASSERT(cur_p.sorted);
+                GGML_ASSERT(cur_p.size == (size_t) k);
+                for (int i = 0; i < k; ++i) {
+                    GGML_ASSERT(cur_p.data[i].logit == ref[i].logit);
+                    if (i > 0) {
+                        GGML_ASSERT(cur_p.data[i - 1].logit >= cur_p.data[i].logit);
+                    }
+                }
+            }
+            llama_sampler_free(smpl);
+        }
+    }
+
+    // 2. Uniform constant logits and equal finite + -INFINITY
+    {
+        const size_t V = 4096;
+        std::vector<llama_token_data> uniform(V);
+        for (size_t i = 0; i < V; ++i) {
+            uniform[i] = { (llama_token) i, 25.0f, 0.0f };
+        }
+
+        auto * smpl_p = llama_sampler_init_top_p(0.5f, 1);
+        auto cur = uniform;
+        llama_token_data_array cur_p = { cur.data(), cur.size(), -1, false };
+        llama_sampler_apply(smpl_p, &cur_p);
+        GGML_ASSERT(cur_p.sorted);
+        GGML_ASSERT(cur_p.size == V / 2);
+        llama_sampler_free(smpl_p);
+
+        // half equal finite, half -INFINITY
+        for (size_t i = 0; i < V; ++i) {
+            uniform[i].logit = (i % 2 == 0) ? 12.0f : -INFINITY;
+        }
+        auto * smpl_k = llama_sampler_init_top_k(200);
+        cur = uniform;
+        cur_p = { cur.data(), cur.size(), -1, false };
+        llama_sampler_apply(smpl_k, &cur_p);
+        GGML_ASSERT(cur_p.sorted);
+        GGML_ASSERT(cur_p.size == 200);
+        for (size_t i = 0; i < cur_p.size; ++i) {
+            GGML_ASSERT(cur_p.data[i].logit == 12.0f);
+        }
+        llama_sampler_free(smpl_k);
+    }
+
+    // 3. NaN, +INFINITY, and all -INFINITY edge cases (must not crash or violate invariants)
+    {
+        const size_t V = 2051;
+        std::vector<llama_token_data> all_ninf(V);
+        for (size_t i = 0; i < V; ++i) {
+            all_ninf[i] = { (llama_token) i, -INFINITY, 0.0f };
+        }
+        {
+            auto cur = all_ninf;
+            llama_token_data_array cur_p = { cur.data(), cur.size(), -1, false };
+            auto * smpl = llama_sampler_init_top_k(200);
+            llama_sampler_apply(smpl, &cur_p);
+            GGML_ASSERT(cur_p.sorted);
+            GGML_ASSERT(cur_p.size == 200);
+            llama_sampler_free(smpl);
+        }
+
+        // Single NaN mixed with finite logits
+        auto with_nan = make_test_logits(V, 200, 0.0f, 10.0f);
+        with_nan[1025].logit = std::numeric_limits<float>::quiet_NaN();
+        {
+            auto cur = with_nan;
+            llama_token_data_array cur_p = { cur.data(), cur.size(), -1, false };
+            auto * smpl = llama_sampler_init_top_p(0.9f, 1);
+            llama_sampler_apply(smpl, &cur_p);
+            GGML_ASSERT(cur_p.size > 0);
+            llama_sampler_free(smpl);
+        }
+        {
+            auto cur = with_nan;
+            llama_token_data_array cur_p = { cur.data(), cur.size(), -1, false };
+            auto * smpl = llama_sampler_init_min_p(0.1f, 5);
+            llama_sampler_apply(smpl, &cur_p);
+            GGML_ASSERT(cur_p.size >= 5);
+            llama_sampler_free(smpl);
+        }
+        {
+            auto cur = with_nan;
+            llama_token_data_array cur_p = { cur.data(), cur.size(), -1, false };
+            auto * smpl = llama_sampler_init_top_k(200);
+            llama_sampler_apply(smpl, &cur_p);
+            GGML_ASSERT(cur_p.size == 200);
+            GGML_ASSERT(!std::isnan(cur_p.data[0].logit));
+            llama_sampler_free(smpl);
+        }
+
+        // +INFINITY logit
+        auto with_pinf = make_test_logits(V, 201, 0.0f, 10.0f);
+        with_pinf[777].logit = INFINITY;
+        {
+            auto cur = with_pinf;
+            llama_token_data_array cur_p = { cur.data(), cur.size(), -1, false };
+            auto * smpl = llama_sampler_init_top_k(200);
+            llama_sampler_apply(smpl, &cur_p);
+            GGML_ASSERT(cur_p.size == 200);
+            GGML_ASSERT(cur_p.data[0].id == 777);
+            llama_sampler_free(smpl);
+        }
+    }
+
+    // 4. Repeated calls across changing vocab sizes on a single sampler instance
+    {
+        auto * smpl_p = llama_sampler_init_top_p(0.95f, 1);
+        auto * smpl_m = llama_sampler_init_min_p(0.05f, 8);
+        const size_t seq[] = { 2051, 65539, 4096, 65536, 512, 65539 };
+        for (size_t idx = 0; idx < sizeof(seq) / sizeof(seq[0]); ++idx) {
+            const auto logits = make_test_logits(seq[idx], (uint32_t) (300 + idx), -10.0f, 30.0f);
+            check_top_p_parity(smpl_p, logits, 0.95f, 1);
+            check_min_p_parity(smpl_m, logits, 0.05f, 8);
+        }
+        llama_sampler_free(smpl_p);
+        llama_sampler_free(smpl_m);
+    }
+
+    printf("Large-vocab parity and edge cases OK\n");
+}
+
 static void bench(llama_sampler * cnstr, const char * cnstr_name, const std::vector<llama_token_data> & data, int n_iter) {
     std::vector<llama_token_data> cur(data.size());
     std::copy(data.begin(), data.end(), cur.begin());
@@ -423,6 +731,8 @@ int main(void) {
     test_sampler_queue(10000, "pmk", 100, 0.8f, 0.1f);
     test_sampler_queue(10000, "mkp", 100, 0.8f, 0.1f);
     test_sampler_queue(10000, "mpk", 100, 0.8f, 0.1f);
+
+    test_large_vocab_parity_and_edge_cases();
 
     printf("OK\n");
 
