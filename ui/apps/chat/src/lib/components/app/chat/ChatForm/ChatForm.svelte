@@ -959,6 +959,7 @@
 					'!bg-muted !outline-2 -outline-offset-2 !outline-dashed !outline-border/50 [--glass-edge-focus:transparent] [--glass-edge:transparent]',
 				disabled && 'cursor-not-allowed opacity-60'
 			]}
+			onpointerdowncapture={() => (isToolsPanelOpen = false)}
 			{...{ [UI_DATA_ATTRS.MENTION_FOCUS]: focusedMentionPath !== null || undefined }}
 			data-single-row={isSingleRow || undefined}
 			data-slot="input-area"
