@@ -33,14 +33,18 @@ static inline void htp_solve_tri_vtcm_layout_build(
     L->total_bytes = off;
 }
 
+enum htp_solve_tri_flags {
+    HTP_SOLVE_TRI_FLAG_BATCHED = (1u << 0),
+    HTP_SOLVE_TRI_FLAG_A_FULL  = (1u << 1),
+};
+
 struct htp_solve_tri_kernel_params {
     uint32_t n_hvx;
     uint32_t total_batches;
     uint32_t total_jobs;
     uint32_t k_chunks;
     uint32_t col_block;
-    uint32_t batched;
-    uint32_t a_full;
+    uint32_t flags;              // bitmask of enum htp_solve_tri_flags
     uint32_t vtcm_size;
 
     struct fastdiv_values div_ne02;

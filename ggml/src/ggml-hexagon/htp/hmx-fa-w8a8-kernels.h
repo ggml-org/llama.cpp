@@ -6,7 +6,7 @@
 #include <stdint.h>
 
 #include "hex-fastdiv.h"
-#include "hmx-int-utils.h"
+#include "hmx-w8a8-utils.h"
 #include "hmx-utils.h"
 #include "hvx-utils.h"
 
@@ -406,7 +406,7 @@ static inline HVX_Vector hmx_fa_w8a8_k_pack4(const uint8_t * p, size_t stride) {
     return Q6_V_lo_W(Q6_W_vshuff_VVR(p23, p01, -8));
 }
 
-// Same math as int_hmx_rescale_pair_wb, using vadd(-1) instead of vcombine+vmpyacc to avoid Vdd pair spills.
+// Same math as hmx_w8a8_rescale_pair_wb, using vadd(-1) instead of vcombine+vmpyacc to avoid Vdd pair spills.
 static inline void hmx_fa_w8a8_k_rescale_pair(
         HVX_Vector v_q0,
         HVX_Vector v_q1,
@@ -431,7 +431,7 @@ static inline void hmx_fa_w8a8_k_rescale_pair(
     HVX_Vector v_W1 = Q6_Vb_vround_VhVh_sat(Q6_Vh_vasl_VhR(v_p23_hi, 1),
                                             Q6_Vh_vasl_VhR(v_p23_lo, 1));
 #endif
-    int_hmx_store_and_accum_pair(tile_dst, pair_idx, v_W0, v_W1, v_sum_w, v_l1_w);
+    hmx_w8a8_store_and_accum_pair(tile_dst, pair_idx, v_W0, v_W1, v_sum_w, v_l1_w);
 }
 
 // Q8_0 K -> S8 weight.b 32x32 tiles for one column tile (32 KV rows).
@@ -469,10 +469,10 @@ static __attribute__((noinline)) void hmx_fa_w8a8_k_prep_tile(
     }
 
     HVX_Vector v_max_sf, v_inv127_qf;
-    int_hmx_inv127_from_max_f16(v_max_sc, &v_max_sf, &v_inv127_qf);
+    hmx_w8a8_inv127_from_max_f16(v_max_sc, &v_max_sf, &v_inv127_qf);
 
     for (uint32_t kt = 0; kt < n_dot; ++kt) {
-        tile_dst_all[kt * 8 + 7] = int_hmx_m_b4_from_f16(tile_dst_all[kt * 8 + 7], v_inv127_qf);
+        tile_dst_all[kt * 8 + 7] = hmx_w8a8_m_b4_from_f16(tile_dst_all[kt * 8 + 7], v_inv127_qf);
     }
 
     // Step 2: 32x32-byte vshuffvdd transpose of int8 quants and rescale in-place to weight.b
@@ -527,7 +527,7 @@ static __attribute__((noinline)) void hmx_fa_w8a8_k_prep_tile(
     }
 
     // Step 3: emit per-channel scales and HMX bias banks
-    emit_int_hmx_scales_and_bias(v_max_sf, 128.0f / 127.0f, v_sum_w, v_l1_w, dst_scales, bias_out);
+    hmx_w8a8_emit_scales_and_bias(v_max_sf, 128.0f / 127.0f, v_sum_w, v_l1_w, dst_scales, bias_out);
 }
 
 // Decode one 4-row x 32-col W8A8 S tile (out_hi + out_lo) into 4 FP32 vectors.
@@ -535,10 +535,10 @@ static inline void hmx_fa_w8a8_eval_s_tile_quad(
         const uint8_t * restrict tile_base,
         const float * restrict dw_base,
         size_t c,
-        uint32_t da0,
-        uint32_t da1,
-        uint32_t da2,
-        uint32_t da3,
+        HVX_Vector v_da0,
+        HVX_Vector v_da1,
+        HVX_Vector v_da2,
+        HVX_Vector v_da3,
         HVX_Vector sign_80,
         HVX_Vector * v_out0,
         HVX_Vector * v_out1,
@@ -554,10 +554,10 @@ static inline void hmx_fa_w8a8_eval_s_tile_quad(
     HVX_VectorPair   vp_i32_01 = Q6_Ww_vunpack_Vh(Q6_V_lo_W(vp_i16));
     HVX_VectorPair   vp_i32_23 = Q6_Ww_vunpack_Vh(Q6_V_hi_W(vp_i16));
 
-    *v_out0 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_Vqf32Vqf32(hvx_qf32_mul_sf_scalar(Q6_Vsf_equals_Vw(Q6_V_lo_W(vp_i32_01)), da0), v_dw_qf));
-    *v_out1 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_Vqf32Vqf32(hvx_qf32_mul_sf_scalar(Q6_Vsf_equals_Vw(Q6_V_hi_W(vp_i32_01)), da1), v_dw_qf));
-    *v_out2 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_Vqf32Vqf32(hvx_qf32_mul_sf_scalar(Q6_Vsf_equals_Vw(Q6_V_lo_W(vp_i32_23)), da2), v_dw_qf));
-    *v_out3 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_Vqf32Vqf32(hvx_qf32_mul_sf_scalar(Q6_Vsf_equals_Vw(Q6_V_hi_W(vp_i32_23)), da3), v_dw_qf));
+    *v_out0 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vw(Q6_V_lo_W(vp_i32_01)), v_da0), v_dw_qf));
+    *v_out1 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vw(Q6_V_hi_W(vp_i32_01)), v_da1), v_dw_qf));
+    *v_out2 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vw(Q6_V_lo_W(vp_i32_23)), v_da2), v_dw_qf));
+    *v_out3 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vw(Q6_V_hi_W(vp_i32_23)), v_da3), v_dw_qf));
 }
 
 // Pack 4 rows x 64 FP16 values in [0, 255] (zp = 0) into 1 or 2 U8 SM 64x32 tiles.
@@ -657,7 +657,7 @@ static __attribute__((noinline)) void hmx_fa_w8a8_v_prep_tile(
     v_max_sc = hvx_vec_reduce_max_f16(v_max_sc);
 
     HVX_Vector v_max_sf, v_inv127_qf;
-    int_hmx_inv127_from_max_f16(v_max_sc, &v_max_sf, &v_inv127_qf);
+    hmx_w8a8_inv127_from_max_f16(v_max_sc, &v_max_sf, &v_inv127_qf);
 
     // Pass 2: 4-row vshuff interleave + per-KV-row int8 scale multiply -> S8 weight.b
     const HVX_Vector v_one_f16 = hvx_vec_splat_f16(1.0f);
@@ -668,10 +668,10 @@ static __attribute__((noinline)) void hmx_fa_w8a8_v_prep_tile(
     for (uint32_t kt = 0; kt < n_col_tiles; ++kt) {
         HVX_Vector * tile_dst = tile_dst_all + kt * 8;
 
-        HVX_Vector v_sc_qf    = Q6_V_lo_W(Q6_Wqf32_vmpy_VhfVhf(Q6_Vh_vshuff_Vh(tile_dst[7]), v_one_f16));
-        HVX_Vector v_m_biased = hvx_vec_i32_from_qf32_rnd(Q6_Vqf32_vmpy_Vqf32Vqf32(v_sc_qf, v_inv127_qf));
-        HVX_Vector v_m_h      = Q6_Vh_vpacke_VwVw(v_m_biased, v_m_biased);
-        HVX_Vector v_m_b      = Q6_Vb_vpacke_VhVh(v_m_h, v_m_h);
+        HVX_Vector v_sc_qf = Q6_V_lo_W(Q6_Wqf32_vmpy_VhfVhf(Q6_Vh_vshuff_Vh(tile_dst[7]), v_one_f16));
+        HVX_Vector v_m_u8  = hmx_qf32_to_i32_zp128(Q6_Vqf32_vmpy_Vqf32Vqf32(v_sc_qf, v_inv127_qf));
+        HVX_Vector v_m_h   = Q6_Vh_vpacke_VwVw(v_m_u8, v_m_u8);
+        HVX_Vector v_m_b   = Q6_V_vxor_VV(Q6_Vb_vpacke_VhVh(v_m_h, v_m_h), Q6_Vb_vsplat_R(0x80));
 
         #pragma clang loop pipeline(disable) unroll(disable)
         for (uint32_t g = 0; g < 8; ++g) {
@@ -686,7 +686,7 @@ static __attribute__((noinline)) void hmx_fa_w8a8_v_prep_tile(
             HVX_Vector v13 = Q6_V_lo_W(Q6_W_vshuff_VVR(r3, r1, -1));
             HVX_Vector v_q = Q6_V_lo_W(Q6_W_vshuff_VVR(v13, v02, -1));
 
-            HVX_Vector     v_m = Q6_V_vsplat_R(Q6_R_vextract_VR(v_m_b, (int) (g * 4)));
+            HVX_Vector     v_m = hvx_vec_repl_f32(Q6_V_vror_VR(v_m_b, g * 4));
             HVX_VectorPair vp  = Q6_Wh_vmpy_VbVb(v_q, v_m);
 #if __HVX_ARCH__ >= 79
             HVX_Vector v_W = Q6_Vb_vasr_VhVhR_rnd_sat(Q6_V_hi_W(vp), Q6_V_lo_W(vp), 7);
@@ -700,7 +700,7 @@ static __attribute__((noinline)) void hmx_fa_w8a8_v_prep_tile(
     }
 
     // Pass 3: emit zp=0 per-channel scales and HMX bias banks
-    emit_int_hmx_scales_and_bias_zp0(v_max_sf, 128.0f / 127.0f, v_l1_w, dst_scales, bias_out);
+    hmx_w8a8_emit_scales_and_bias_zp0(v_max_sf, 128.0f / 127.0f, v_l1_w, dst_scales, bias_out);
 }
 
 static inline void hmx_fa_w8a8_gemm_run(

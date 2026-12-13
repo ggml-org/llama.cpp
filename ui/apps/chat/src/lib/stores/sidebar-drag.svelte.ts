@@ -8,6 +8,7 @@
  * copy of its row; either glides from where it was let go into its new place.
  */
 
+import { UI_DATA_ATTRS } from '#lib/constants/ui.constants.ts';
 import { uiStore } from '#lib/stores/ui.svelte.ts';
 import { tick } from 'svelte';
 
@@ -29,7 +30,7 @@ const AUTO_SCROLL_MAX_SPEED = 14;
 const SETTLE_EASING = 'cubic-bezier(0.23, 1, 0.32, 1)';
 const SECTION_SLOT_ATTR = 'data-sidebar-slot';
 const SECTION_ATTR = 'data-sidebar-section';
-const CONVERSATION_ROW_ATTR = 'data-conversation-row';
+const CONVERSATION_ROW_ATTR = UI_DATA_ATTRS.CONVERSATION_ROW;
 
 interface Gesture {
 	kind: 'section' | 'conversation';

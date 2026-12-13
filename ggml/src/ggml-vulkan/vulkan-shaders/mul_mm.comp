@@ -50,6 +50,7 @@ layout (constant_id = 12) const uint MmTypeA = 0;
 #endif
 
 layout (constant_id = 11) const uint ALIGNED = 0;
+const uint ALIGNED_K_TAIL = 2;
 
 #ifdef MULMAT_QUANT
 
@@ -87,6 +88,8 @@ layout (binding = 0) readonly buffer A_SCALAR {float data_a_scalar[];};
 layout (binding = 0) readonly buffer A_SCALAR {float16_t data_a_scalar[];};
 #elif defined(DATA_A_BF16)
 layout (binding = 0) readonly buffer A_SCALAR {uint16_t data_a_scalar[];};
+#elif defined(DATA_A_F8_E4M3)
+layout (binding = 0) readonly buffer A_SCALAR {uint8_t data_a_scalar[];};
 #endif
 #if defined(A_TYPE_PACKED16)
 layout (binding = 0) readonly buffer A_PACKED16 {A_TYPE_PACKED16 data_a_packed16[];};
@@ -205,6 +208,7 @@ layout(constant_id = 13) const bool APPLY_SLM_A_RESHAPE = false;
 const uint SHMEM_STRIDE_PAD = 1;
 const bool APPLY_SLM_A_RESHAPE = false;
 #endif
+
 #ifndef MUL_MAT_ID
 layout(constant_id = 15) const bool stream_k = false;
 #endif
@@ -283,7 +287,7 @@ void main() {
     const uint warp_r = warp_i % (BM / WM);
     const uint warp_c = warp_i / (BM / WM);
 
-#if defined(DATA_A_F32) || defined(DATA_A_F16) || defined(DATA_A_BF16)
+#if defined(DATA_A_F32) || defined(DATA_A_F16) || defined(DATA_A_BF16) || defined(DATA_A_F8_E4M3)
     const uint LOAD_VEC_A_EFF = (ALIGNED != 0) ? LOAD_VEC_A : 1;
     const uint LOAD_VEC_BATCH_A = (ALIGNED != 0) ? 1 : 2;
 #elif !defined(MULMAT_QUANT)

@@ -412,7 +412,11 @@ class GGUFWriter:
     def write_padding(self, fp: IO[bytes], n: int, align: int | None = None) -> None:
         pad = GGUFWriter.ggml_pad(n, align if align is not None else self.data_alignment) - n
         if pad != 0:
-            fp.write(bytes([0] * pad))
+            zeros = bytes(8 * 1024)
+            while pad > 0:
+                chunk = zeros[:pad]
+                fp.write(chunk)
+                pad -= len(chunk)
 
     def write_tensor_data(self, tensor: np.ndarray[Any, Any], tensor_endianess: GGUFEndian | None = None) -> None:
         if self.state is not WriterState.TI_DATA and self.state is not WriterState.WEIGHTS:
@@ -700,6 +704,9 @@ class GGUFWriter:
 
     def add_vocab_size(self, size: int) -> None:
         self.add_uint32(Keys.LLM.VOCAB_SIZE.format(arch=self.arch), size)
+
+    def add_vocab_size_out(self, size: int) -> None:
+        self.add_uint32(Keys.LLM.VOCAB_SIZE_OUT.format(arch=self.arch), size)
 
     def add_vocab_size_unpadded(self, size: int) -> None:
         self.add_uint32(Keys.LLM.VOCAB_SIZE_UNPADDED.format(arch=self.arch), size)
@@ -1540,6 +1547,9 @@ class GGUFWriter:
     def add_decision_max_head_tokens(self, value: int) -> None:
         self.add_uint32(Keys.Decision.MAX_HEAD_TOKENS.format(arch=self.arch), value)
 
+    def add_decision_state_end_token_id(self, value: int) -> None:
+        self.add_uint32(Keys.Decision.STATE_END_TOKEN_ID.format(arch=self.arch), value)
+
     def add_decision_labels(self, labels: Sequence[str]) -> None:
         self.add_array(Keys.Decision.LABELS.format(arch=self.arch), labels)
 
@@ -1599,6 +1609,9 @@ class GGUFWriter:
 
     def add_vision_max_pixels(self, value: int) -> None:
         self.add_uint32(Keys.ClipVision.IMAGE_MAX_PIXELS, value)
+
+    def add_vision_image_input_max_pixels(self, value: int) -> None:
+        self.add_uint32(Keys.ClipVision.IMAGE_INPUT_MAX_PIXELS, value)
 
     def add_vision_min_pixels(self, value: int) -> None:
         self.add_uint32(Keys.ClipVision.IMAGE_MIN_PIXELS, value)
@@ -1837,6 +1850,12 @@ class GGUFWriter:
     def add_gen_audio_sampling_penalty_last_n(self, value: int) -> None:
         self.add_int32(Keys.ClipGenAudio.SAMPLING_PENALTY_LAST_N, value)
 
+    def add_gen_audio_eos_threshold(self, value: float) -> None:
+        self.add_float32(Keys.ClipGenAudio.EOS_THRESHOLD, value)
+
+    def add_gen_audio_flow_time_rms_norm(self, value: bool) -> None:
+        self.add_bool(Keys.ClipGenAudio.FLOW_TIME_RMS_NORM, value)
+
     def add_gen_audio_head_count(self, value: int) -> None:
         self.add_uint32(Keys.ClipGenAudio.Attention.HEAD_COUNT, value)
 
@@ -1932,8 +1951,8 @@ class GGUFWriter:
             if not isinstance(val, Sequence):
                 raise ValueError("Invalid GGUF metadata array, expecting sequence")
 
-            if len(val) == 0:
-                raise ValueError("Invalid GGUF metadata array. Empty array")
+            if len(val) == 0 and sub_type is None:
+                raise ValueError("Invalid GGUF metadata array. Empty array with no sub_type")
 
             if sub_type is not None:
                 ltype = sub_type

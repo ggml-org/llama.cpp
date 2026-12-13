@@ -321,12 +321,6 @@ int op_repeat(struct htp_ops_context * octx) {
     const struct htp_tensor * src0 = octx->src[0];
     const struct htp_tensor * dst  = octx->dst;
 
-    if ((src0->type != HTP_TYPE_F32 && src0->type != HTP_TYPE_F16) ||
-        (dst->type != src0->type && !(src0->type == HTP_TYPE_F32 && dst->type == HTP_TYPE_F16))) {
-        FARF(ERROR, "repeat: unsupported types %u -> %u\n", src0->type, dst->type);
-        return HTP_STATUS_NO_SUPPORT;
-    }
-
     const uint32_t src_elem_size = (src0->type == HTP_TYPE_F16) ? 2 : 4;
     const uint32_t dst_elem_size = (dst->type  == HTP_TYPE_F16) ? 2 : 4;
 
@@ -390,10 +384,10 @@ int op_repeat(struct htp_ops_context * octx) {
         .dst_reps          = kparams->dst_reps,
     };
 
-    FARF(HIGH, "repeat: (%ux%ux%ux%u) -> (%ux%ux%ux%u) nr=(%u,%u,%u,%u) pipe=%u\n",
+    FARF(HIGH, "repeat: (%ux%ux%ux%u) -> (%ux%ux%ux%u) nr0=%u pipe=%u\n",
          src0->ne[0], src0->ne[1], src0->ne[2], src0->ne[3],
          dst->ne[0], dst->ne[1], dst->ne[2], dst->ne[3],
-         kparams->nr0, kparams->nr1, kparams->nr2, kparams->nr3, kparams->pipelined);
+         kparams->nr0, kparams->pipelined);
 
     work_queue_func_t worker = kparams->pipelined ? repeat_thread : repeat_thread_tiled;
     work_queue_run(octx->ctx->hvx_queue, worker, &rctx, n_hvx);

@@ -2,17 +2,23 @@
 	import type { Snippet } from 'svelte';
 
 	interface Props {
-		title: string;
+		title?: string;
+		/** Heads something that cannot be undone, in the danger colour. */
+		destructive?: boolean;
 		children: Snippet;
 	}
 
-	let { children, title }: Props = $props();
+	let { children, destructive = false, title }: Props = $props();
 </script>
 
 <div>
-	<h3 class="mb-6 text-body font-semibold">{title}</h3>
+	{#if title}
+		<h4 class={['mb-3 text-body', destructive ? 'text-destructive' : 'text-muted-foreground']}>
+			{title}
+		</h4>
+	{/if}
 
-	<div class="space-y-8">
+	<div class="space-y-5">
 		{@render children()}
 	</div>
 </div>

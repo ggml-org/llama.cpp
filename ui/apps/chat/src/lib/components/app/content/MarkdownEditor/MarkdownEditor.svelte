@@ -13,6 +13,7 @@
 <script lang="ts">
 	import '#lib/styles/katex-custom.scss';
 	import MarkdownSurface from '../MarkdownContent/MarkdownSurface.svelte';
+	import { autoCloseCodeFence } from './markdown-code-fence';
 	import {
 		markdownLivePreview,
 		type MarkdownLivePreviewOptions,
@@ -166,6 +167,8 @@
 					),
 					keymap.of([...markdownKeymap, ...defaultKeymap, ...historyKeymap]),
 					markdownSupport,
+					// the third backtick of a fence opens a code block that is already closed
+					autoCloseCodeFence(),
 					previewCompartment.of(previewExtension()),
 					editableCompartment.of(EditorView.editable.of(!disabled)),
 					EditorView.lineWrapping,

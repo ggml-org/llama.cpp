@@ -64,12 +64,13 @@
 	--toggle-group-key-background-idle: var(--surface-muted);
 	--toggle-group-key-background-idle-hover: var(--surface-emphasis);
 
-	/* switch: on, the thumb keeps the raised colour in light */
-	--switch-thumb-on: var(--surface-lifted);
+	/* switch: on, the track is the info blue and the thumb the white that sits on a filled
+	   colour, in both themes */
+	--switch-thumb-on: var(--fg-on-danger);
 
 	/* badges: primary, danger and outline take semantic tokens as they are */
-	--badge-secondary-background: color-mix(in oklch, var(--fg-default) 15%, transparent);
-	--badge-secondary-background-hover: color-mix(in oklch, var(--fg-default) 25%, transparent);
+	--badge-secondary-background: color-mix(in oklch, var(--fg-default) 6%, transparent);
+	--badge-secondary-background-hover: color-mix(in oklch, var(--fg-default) 12%, transparent);
 	--badge-danger-background-hover: var(--action-danger-hover);
 
 	/* status lamps and orbs read the status tokens through orb-danger and friends */
@@ -90,8 +91,6 @@
 	--badge-danger-background-hover: var(--action-danger);
 	--toggle-group-key-background-idle: transparent;
 	--toggle-group-key-background-idle-hover: var(--action-ghost-hover);
-	/* on the near-white track the thumb stays dark and opaque */
-	--switch-thumb-on: var(--surface-raised);
 	--float-panel-background-modal: color-mix(in oklch, var(--surface-page) 86%, transparent);
 	/* the matte finish again, from the dark fills. The danger key is matte glass: a frosted, translucent red over the
 	   page (--action-danger), its edge a soft tint of the red rather than a lighter rim, and no sheen (a lit rim and sheen on red read

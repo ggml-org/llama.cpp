@@ -4,7 +4,7 @@
 
 import { MessageRole, MessageType } from '#lib/enums/index.ts';
 import type { DatabaseMessage } from '#lib/types/database.js';
-import { buildSiblingInfoMap, findLeafNode } from '#lib/utils/branching.ts';
+import { buildSiblingInfoMap, filterByLeafNodeId, findLeafNode } from '#lib/utils/branching.ts';
 import { describe, expect, it } from 'vitest';
 
 function msg(id: string, parent: string | null, children: string[] = []): DatabaseMessage {
@@ -91,5 +91,14 @@ describe('buildSiblingInfoMap', () => {
 		for (const m of messages) {
 			expect(findLeafNode(messages, m.id), `leaf of ${m.id}`).toBe(leafId);
 		}
+	});
+});
+
+describe('filterByLeafNodeId', () => {
+	it('keeps the path order for messages of the same timestamp', () => {
+		// every message of the chain has timestamp 0, as parallel tool results can
+		const ids = filterByLeafNodeId(linearChain(3), 'm3').map((message) => message.id);
+
+		expect(ids).toEqual(['m0', 'm1', 'm2', 'm3']);
 	});
 });
