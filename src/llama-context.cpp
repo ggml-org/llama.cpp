@@ -3542,15 +3542,32 @@ class llama_io_write_file : public llama_io_write_i {
 public:
     llama_io_write_file(llama_file * f) : file(f) {}
 
+    ~llama_io_write_file() {
+        if (host_buf) {
+            ggml_backend_buffer_free(host_buf);
+        }
+    }
+
     void write(const void * src, size_t size) override {
         file->write_raw(src, size);
         size_written += size;
     }
 
     void write_tensor(ggml_tensor * tensor, size_t offset, size_t size) override {
-        temp_buffer.resize(size);
-        ggml_backend_tensor_get(tensor, temp_buffer.data(), offset, size);
-        write(temp_buffer.data(), temp_buffer.size());
+        if (!init_host_buf(tensor)) {
+            temp_buffer.resize(size);
+            ggml_backend_tensor_get(tensor, temp_buffer.data(), offset, size);
+            write(temp_buffer.data(), temp_buffer.size());
+            return;
+        }
+
+        uint8_t * ptr = (uint8_t *) ggml_backend_buffer_get_base(host_buf);
+        for (size_t done = 0; done < size; ) {
+            const size_t n = std::min(host_buf_size, size - done);
+            ggml_backend_tensor_get(tensor, ptr, offset + done, n);
+            write(ptr, n);
+            done += n;
+        }
     }
 
     size_t n_bytes() override {
@@ -3558,9 +3575,37 @@ public:
     }
 
 private:
+    // returns true if `tensor` can be read through a pinned host buffer of its device
+    bool init_host_buf(const ggml_tensor * tensor) {
+        if (!tensor->buffer || ggml_backend_buffer_is_host(tensor->buffer)) {
+            return false;
+        }
+
+        auto * dev       = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(tensor->buffer));
+        auto * host_buft = dev ? ggml_backend_dev_host_buffer_type(dev) : nullptr;
+        if (!host_buft) {
+            return false;
+        }
+
+        if (host_buft != host_buf_type) {
+            if (host_buf) {
+                ggml_backend_buffer_free(host_buf);
+            }
+            host_buf      = ggml_backend_buft_alloc_buffer(host_buft, host_buf_size);
+            host_buf_type = host_buft;
+        }
+
+        return host_buf != nullptr;
+    }
+
     llama_file * file;
     size_t size_written = 0;
     std::vector<uint8_t> temp_buffer;
+
+    static constexpr size_t host_buf_size = 64 * 1024 * 1024;
+
+    ggml_backend_buffer_t      host_buf      = nullptr;
+    ggml_backend_buffer_type_t host_buf_type = nullptr;
 };
 
 class llama_io_read_file : public llama_io_read_i {
