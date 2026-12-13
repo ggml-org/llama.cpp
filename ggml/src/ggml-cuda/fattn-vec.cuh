@@ -16,7 +16,7 @@ static constexpr __device__ int ggml_cuda_fattn_vec_get_nthreads_device() {
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wpass-failed"
 #endif // __clang__
-template<int D, int ncols, ggml_type type_K, ggml_type type_V, bool use_logit_softcap, bool bias_indexed, bool use_kv_rows> // D == head size
+template<int D, int ncols, ggml_type type_K, ggml_type type_V, bool use_logit_softcap, bool bias_indexed, bool use_kv_rows, bool use_sparse = false> // D == head size
 __launch_bounds__(ggml_cuda_fattn_vec_get_nthreads_device(), 1)
 static __global__ void flash_attn_ext_vec(
         const float2 * Q_ptr,
@@ -271,16 +271,22 @@ static __global__ void flash_attn_ext_vec(
 #endif // V_DOT2_F32_F16_AVAILABLE
     }
 
-    const int k_VKQ_max = KV_max ? KV_max[sequence*gridDim.x + blockIdx.x] : ne11;
-    const int32_t * rows = use_kv_rows ? KV_rows_ptr + int64_t(sequence)*ne11 : nullptr;
-    if constexpr (!use_kv_rows) {
+    static_assert(!use_sparse || (ncols == 1 && !bias_indexed && !use_kv_rows && !use_logit_softcap), "bad sparse configuration");
+    const int64_t list = use_sparse ? int64_t(sequence % ne33)*gridDim.x + blockIdx.x : 0;
+    const int k_VKQ_max = use_sparse ? KV_max[int64_t(gridDim.x)*ne33*ne11 + list] :
+        KV_max ? KV_max[sequence*gridDim.x + blockIdx.x] : ne11;
+    const int32_t * rows = use_sparse ? KV_max + list*ne11 :
+        use_kv_rows ? KV_rows_ptr + int64_t(sequence)*ne11 : nullptr;
+    if constexpr (!use_kv_rows && !use_sparse) {
         K += blockIdx.y*nthreads * s11;
         V += blockIdx.y*nthreads * s21;
     }
-    maskh += blockIdx.y*nthreads;
+    if constexpr (!use_sparse) {
+        maskh += blockIdx.y*nthreads;
+    }
     for (int k_VKQ_0 = blockIdx.y*nthreads; k_VKQ_0 < k_VKQ_max; k_VKQ_0 += gridDim.y*nthreads,
              // Increment pointers after each loop:
-             K += use_kv_rows ? 0 : gridDim.y*nthreads*s11, V += use_kv_rows ? 0 : gridDim.y*nthreads*s21, maskh += gridDim.y*nthreads) {
+             K += use_kv_rows || use_sparse ? 0 : gridDim.y*nthreads*s11, V += use_kv_rows || use_sparse ? 0 : gridDim.y*nthreads*s21, maskh += use_sparse ? 0 : gridDim.y*nthreads) {
 
         // Calculate KQ tile and keep track of new maximum KQ values:
         float KQ_reg[ncols]; // KQ in registers.
@@ -294,7 +300,9 @@ static __global__ void flash_attn_ext_vec(
 #pragma unroll
         for (int i_KQ_0 = 0; i_KQ_0 < nthreads_KQ; ++i_KQ_0) {
             const int i_KQ = threadIdx.y*WARP_SIZE + (nthreads_KQ == WARP_SIZE ? 0 : (threadIdx.x & ~(nthreads_KQ-1))) + i_KQ_0;
-            const char * K_row = use_kv_rows ? K + int64_t(max(rows[k_VKQ_0 + i_KQ], 0))*s11 : K + i_KQ*s11;
+            const int row = use_sparse ? (k_VKQ_0 + i_KQ < k_VKQ_max ? rows[k_VKQ_0 + i_KQ] : -1) :
+                use_kv_rows ? rows[k_VKQ_0 + i_KQ] : i_KQ;
+            const char * K_row = use_sparse || use_kv_rows ? K + int64_t(max(row, 0))*s11 : K + i_KQ*s11;
 
 #pragma unroll
             for (int j = 0; j < ncols; ++j) {
@@ -306,7 +314,9 @@ static __global__ void flash_attn_ext_vec(
                 }
 
                 if constexpr (!bias_indexed) {
-                    if (mask && (ncols == 1 || ic0 + j < int(ne01.z))) {
+                    if constexpr (use_sparse) {
+                        sum = row >= 0 ? sum + __half2float(maskh[row]) : -INFINITY;
+                    } else if (mask && (ncols == 1 || ic0 + j < int(ne01.z))) {
                         sum += slope*__half2float(maskh[j*ne11 + i_KQ]);
                     }
 
@@ -358,7 +368,9 @@ static __global__ void flash_attn_ext_vec(
 #pragma unroll
         for (int k0 = 0; k0 < WARP_SIZE; k0 += V_cols_per_iter) {
             const int k = threadIdx.y*WARP_SIZE + k0 + (nthreads_V == WARP_SIZE ? 0 : threadIdx.x / nthreads_V);
-            const char * V_row = V + (use_kv_rows ? int64_t(max(rows[k_VKQ_0 + k], 0))*s21 : k*s21);
+            const int row = use_sparse ? (k_VKQ_0 + k < k_VKQ_max ? rows[k_VKQ_0 + k] : -1) :
+                use_kv_rows ? rows[k_VKQ_0 + k] : k;
+            const char * V_row = V + (use_sparse || use_kv_rows ? int64_t(max(row, 0))*s21 : k*s21);
 
 #ifdef V_DOT2_F32_F16_AVAILABLE
             half2 KQ_k[ncols];
@@ -567,6 +579,32 @@ static __global__ void flash_attn_ext_vec(
 #pragma clang diagnostic pop
 #endif // __clang__
 
+static constexpr bool ggml_cuda_fattn_vec_sparse_type(const ggml_type type) {
+    return type == GGML_TYPE_F16 || type == GGML_TYPE_Q8_0 || type == GGML_TYPE_Q4_0;
+}
+
+static inline bool ggml_cuda_fattn_vec_sparse_eligible(const int cc, const ggml_tensor * dst) {
+    const ggml_tensor * Q = dst->src[0];
+    const ggml_tensor * K = dst->src[1];
+    const ggml_tensor * V = dst->src[2];
+    const ggml_tensor * mask = dst->src[3];
+    const int n_kv_max = ggml_get_op_params_i32(dst, 4);
+    float max_bias = 0.0f;
+    float logit_softcap = 0.0f;
+    memcpy(&max_bias,      (const float *) dst->op_params + 1, sizeof(float));
+    memcpy(&logit_softcap, (const float *) dst->op_params + 2, sizeof(float));
+
+    return GGML_CUDA_CC_IS_GCN(cc) && Q->ne[1] == 1 && !dst->src[5] && !ggml_flash_attn_ext_bias_is_indexed(dst) &&
+        ggml_cuda_fattn_vec_sparse_type(K->type) && ggml_cuda_fattn_vec_sparse_type(V->type) &&
+        mask && mask->ne[0] == K->ne[1] && mask->ne[1] >= Q->ne[1] && mask->ne[2] == 1 &&
+        n_kv_max > 0 && n_kv_max <= K->ne[1] && max_bias == 0.0f && logit_softcap == 0.0f;
+}
+
+static inline const char * ggml_cuda_fattn_gcn_bench_mode() {
+    static const char * mode = std::getenv("GGML_CUDA_FATTN_GCN_BENCH");
+    return mode ? mode : "";
+}
+
 template <int D, int cols_per_block, ggml_type type_K, ggml_type type_V, bool use_logit_softcap>
 void ggml_cuda_flash_attn_ext_vec_case_impl(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
@@ -585,10 +623,24 @@ void ggml_cuda_flash_attn_ext_vec_case_impl(ggml_backend_cuda_context & ctx, ggm
                                        : flash_attn_ext_vec<D, cols_per_block, type_K, type_V, use_logit_softcap, true, false>;
         }
     }
+    bool use_sparse = false;
+#ifdef GGML_USE_HIP
+    if constexpr (cols_per_block == 1 && !use_logit_softcap && ggml_cuda_fattn_vec_sparse_type(type_K) && ggml_cuda_fattn_vec_sparse_type(type_V)) {
+        const char * mode = ggml_cuda_fattn_gcn_bench_mode();
+        if (ggml_cuda_fattn_vec_sparse_eligible(cc, dst) && dst->src[1]->type == type_K && dst->src[2]->type == type_V) {
+            const int n_kv_max = ggml_get_op_params_i32(dst, 4);
+            const int64_t n_kv = dst->src[1]->ne[1];
+            use_sparse = strcmp(mode, "vec-sparse") == 0 || (mode[0] == '\0' && n_kv >= 8192 && n_kv_max <= n_kv/4);
+            if (use_sparse) {
+                fattn_kernel = flash_attn_ext_vec<D, cols_per_block, type_K, type_V, use_logit_softcap, false, false, true>;
+            }
+        }
+    }
+#endif // GGML_USE_HIP
     const bool need_f16_K = type_K == GGML_TYPE_F16;
     const bool need_f16_V = type_V == GGML_TYPE_F16;
     constexpr size_t nbytes_shared = 0;
-    launch_fattn<D, cols_per_block, 1, char, char>(ctx, dst, fattn_kernel, nwarps, nbytes_shared, D, need_f16_K, need_f16_V, false, false);
+    launch_fattn<D, cols_per_block, 1, char, char>(ctx, dst, fattn_kernel, nwarps, nbytes_shared, use_sparse ? nthreads : D, need_f16_K, need_f16_V, false, use_sparse);
 }
 
 template <int D, ggml_type type_K, ggml_type type_V>

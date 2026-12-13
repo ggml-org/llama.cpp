@@ -145,6 +145,15 @@ bool ggml_cuda_flash_attn_ext_tile_shall_use_sparse(const int cc, const ggml_ten
     }
 
     if (GGML_CUDA_CC_IS_GCN(cc)) {
+        if (ggml_cuda_fattn_vec_sparse_eligible(cc, dst)) {
+            const char * mode = ggml_cuda_fattn_gcn_bench_mode();
+            if (strcmp(mode, "tile-dense") == 0) {
+                return false;
+            }
+            if (strcmp(mode, "tile-sparse") == 0) {
+                return true;
+            }
+        }
         // Sparse compaction is not beneficial when the selected positions exceed 25% of the KV cache.
         if (n_kv_max > n_kv/4) {
             return false;
@@ -189,6 +198,26 @@ bool ggml_cuda_flash_attn_ext_tile_shall_use_sparse(const int cc, const ggml_ten
     }
 
     return false;
+}
+
+bool ggml_cuda_flash_attn_ext_tile_use_native_q8_K(const int cc, const ggml_tensor * dst) {
+    const ggml_tensor * Q = dst->src[0];
+    const ggml_tensor * K = dst->src[1];
+    const ggml_tensor * V = dst->src[2];
+    if (cc != GGML_CUDA_CC_VEGA20 || Q->ne[0] != 128 || K->ne[0] != 128 || V->ne[0] != 128 ||
+            K->type != GGML_TYPE_Q8_0 || V->type != GGML_TYPE_Q8_0 || Q->ne[3] != 1 ||
+            (K->ne[2] != 1 && K->ne[2] != 4) || Q->ne[2] != 64*K->ne[2] || K->ne[1] % FATTN_KQ_STRIDE != 0 ||
+            !ggml_cuda_fattn_vec_sparse_eligible(cc, dst)) {
+        return false;
+    }
+    // V still uses the half conversion and must not alias an unconverted K buffer.
+    if (V->view_src && (V->view_src == K || (V->view_src == K->view_src && V->view_offs == K->view_offs))) {
+        return false;
+    }
+    return K->nb[0] == sizeof(block_q8_0) && K->nb[1] % sizeof(block_q8_0) == 0 &&
+        K->nb[2] % sizeof(block_q8_0) == 0 && K->nb[3] % sizeof(block_q8_0) == 0 &&
+        K->nb[1]/sizeof(block_q8_0) <= INT_MAX && K->nb[2]/sizeof(block_q8_0) <= INT_MAX &&
+        K->view_offs % alignof(block_q8_0) == 0 && ggml_cuda_flash_attn_ext_tile_shall_use_sparse(cc, dst, 128, 128);
 }
 #endif // GGML_USE_HIP
 
@@ -869,6 +898,36 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
         return BEST_FATTN_KERNEL_MMA_F16;
     }
 
+    // Experimental decode kernel selection for GCN benchmarks.
+#ifdef GGML_USE_HIP
+    if (can_use_vector_kernel && ggml_cuda_fattn_vec_sparse_eligible(cc, dst)) {
+        const char * mode = ggml_cuda_fattn_gcn_bench_mode();
+        if ((strcmp(mode, "vec-dense") == 0 || strcmp(mode, "vec-sparse") == 0) &&
+                ggml_cuda_get_fattn_vec_case(Q->ne[0], K->type, V->type)) {
+            return BEST_FATTN_KERNEL_VEC;
+        }
+        if (strcmp(mode, "tile-dense") == 0) {
+            return tile_kernel;
+        }
+        if (strcmp(mode, "tile-sparse") == 0 && gqa_opt_applies && gqa_ratio % 2 == 0) {
+            const int ncols2_tile = gqa_ratio % 8 == 0 ? 8 : gqa_ratio % 4 == 0 ? 4 : 2;
+            if (ggml_cuda_flash_attn_ext_tile_may_use_sparse(K->ne[0], V->ne[0], ncols2_tile, false)) {
+                return tile_kernel;
+            }
+        }
+        if (mode[0] == '\0' && cc == GGML_CUDA_CC_VEGA20 && gqa_opt_applies && Q->ne[3] == 1 && gqa_ratio == 64 &&
+                K->type == V->type && n_kv >= 24576 && n_kv <= 57344) {
+            const int n_kv_max = ggml_get_op_params_i32(dst, 4);
+            if (Q->ne[0] == 128 && (K->type == GGML_TYPE_Q4_0 || K->type == GGML_TYPE_Q8_0) && n_kv_max >= n_kv/8 &&
+                    (K->ne[2] == 1 || (K->ne[2] == 4 && n_kv_max == n_kv/4)) &&
+                    ggml_cuda_flash_attn_ext_tile_may_use_sparse(K->ne[0], V->ne[0], 8, false) &&
+                    ggml_cuda_flash_attn_ext_tile_shall_use_sparse(cc, dst, K->ne[0], V->ne[0])) {
+                return tile_kernel;
+            }
+        }
+    }
+#endif // GGML_USE_HIP
+
     // If there are no tensor cores available, use the generic tile kernel:
     if (can_use_vector_kernel) {
         if (!ggml_is_quantized(K->type) && !ggml_is_quantized(V->type)) {
@@ -902,9 +961,16 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
     bool need_f16_V = false;
 
     switch (kernel) {
-        case BEST_FATTN_KERNEL_TILE:
         case BEST_FATTN_KERNEL_MMA_F16:
             need_f16_K = true;
+            need_f16_V = true;
+            break;
+        case BEST_FATTN_KERNEL_TILE:
+#ifdef GGML_USE_HIP
+            need_f16_K = !ggml_cuda_flash_attn_ext_tile_use_native_q8_K(ggml_cuda_info().devices[device].cc, dst);
+#else
+            need_f16_K = true;
+#endif // GGML_USE_HIP
             need_f16_V = true;
             break;
         case BEST_FATTN_KERNEL_VEC: {
