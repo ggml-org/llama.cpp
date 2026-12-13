@@ -4,6 +4,7 @@
 #include "llama.h"
 
 #include <string>
+#include <utility>
 #include <vector>
 
 enum common_params_fit_status {
@@ -11,6 +12,15 @@ enum common_params_fit_status {
     COMMON_PARAMS_FIT_STATUS_FAILURE = 1, // could not find allocations that are projected to fit
     COMMON_PARAMS_FIT_STATUS_ERROR   = 2, // a hard error occurred, e.g. because no model could be found at the specified path
 };
+
+// additional per-device memory margins (e.g. mmproj), matched by device pointer against the model's device list
+using common_fit_dev_margins = std::vector<std::pair<ggml_backend_dev_t, size_t>>;
+
+// combine per-slot target margins with per-device extra margins resolved against the model's device list
+std::vector<int64_t> common_fit_resolve_margins(
+        const std::vector<ggml_backend_dev_t> & devs,
+        const size_t                          * margins_s,
+        const common_fit_dev_margins          * extra_dev_margins);
 
 // a second model that shares the devices of the main model, e.g. a draft model
 //   - its context follows the context of the main model, so its memory is measured again whenever that context changes
@@ -35,8 +45,9 @@ common_params_fit_status common_fit_params(
    llama_model_tensor_buft_override * tensor_buft_overrides, // writable buffer for overrides, needs at least llama_max_tensor_buft_overrides elements
                              size_t * margins,               // margins of memory to leave per device in bytes
                            uint32_t   n_ctx_min,             // minimum context size to set when trying to reduce memory use
-       const common_fit_extra_model * extra,                  // model to fit alongside the main one, nullptr if there is none
-                     ggml_log_level   log_level);            // minimum log level to print during fitting, lower levels go to debug log
+       const common_fit_extra_model * extra,                 // model to fit alongside the main one, nullptr if there is none
+                     ggml_log_level   log_level,             // minimum log level to print during fitting, lower levels go to debug log
+       const common_fit_dev_margins * extra_dev_margins = nullptr); // optional per-device extra margins (e.g. mmproj)
 
 // print estimated memory to stdout
 void common_fit_print(
