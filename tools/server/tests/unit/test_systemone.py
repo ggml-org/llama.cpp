@@ -2,6 +2,8 @@ import pytest
 from utils import *
 from test_vision_api import get_img_url
 
+pytestmark = pytest.mark.reuse_server
+
 server = ServerPreset.tinylaya()
 
 
@@ -135,6 +137,7 @@ def test_systemone_invalid_request(data: dict):
     assert "error" in res.body
 
 
+@pytest.mark.fresh_server
 def test_systemone_shared_prompt(tmp_path):
     global server
     server = ServerPreset.tinyopenjev()
@@ -186,6 +189,7 @@ def test_systemone_shared_prompt(tmp_path):
 
 
 @pytest.mark.parametrize("cache_ram", [None, 100])
+@pytest.mark.fresh_server
 def test_systemone_prompt_cache(cache_ram, tmp_path):
     global server
     server.n_slots = 1
@@ -211,6 +215,7 @@ def test_systemone_prompt_cache(cache_ram, tmp_path):
     assert ("__TEST_TAG_PROMPT_CACHE_RESTORE__" in log) == (cache_ram is not None)
 
 
+@pytest.mark.fresh_server
 def test_systemone_prompt_cache_child_slots(tmp_path):
     global server
     server = ServerPreset.tinyopenjev()
