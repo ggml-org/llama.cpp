@@ -10,10 +10,11 @@ static constexpr __device__ int ggml_cuda_fattn_vec_get_nthreads_device() {
     return 128;
 }
 
-static constexpr __host__ __device__ bool ggml_cuda_fattn_vec_use_wave64_gcn(ggml_type type_K, ggml_type type_V) {
-    return type_K == type_V &&
+static constexpr __host__ __device__ int ggml_cuda_fattn_vec_get_warp_size(ggml_type type_K, ggml_type type_V, int physical_warp_size) {
+    const bool use_native = type_K == type_V &&
         (type_K == GGML_TYPE_F16  || type_K == GGML_TYPE_Q4_0 || type_K == GGML_TYPE_Q4_1 ||
          type_K == GGML_TYPE_Q5_0 || type_K == GGML_TYPE_Q5_1 || type_K == GGML_TYPE_Q8_0);
+    return use_native ? physical_warp_size : WARP_SIZE;
 }
 
 // Currently llvm with the amdgcn target does not support unrolling loops
@@ -79,11 +80,7 @@ static __global__ void flash_attn_ext_vec(
     constexpr int cpy_nb = ggml_cuda_get_max_cpy_bytes();
     constexpr int cpy_ne = cpy_nb / 4;
 
-#ifdef GCN
-    constexpr int warp_size = ggml_cuda_fattn_vec_use_wave64_gcn(type_K, type_V) ? ggml_cuda_get_physical_warp_size() : WARP_SIZE;
-#else
-    constexpr int warp_size = WARP_SIZE;
-#endif // GCN
+    constexpr int warp_size = ggml_cuda_fattn_vec_get_warp_size(type_K, type_V, ggml_cuda_get_physical_warp_size());
 
 #ifdef GGML_USE_HIP
 #ifdef RDNA
@@ -304,7 +301,14 @@ static __global__ void flash_attn_ext_vec(
             KQ_max_new[j] = KQ_max[j];
         }
 
+#ifdef CDNA
+        // Limit VGPR pressure in the KQ and V loops, especially when both bias and KV rows use indirect loads.
+        constexpr bool limit_unroll = warp_size > WARP_SIZE && (Q_q8_1 || ncols == 1);
+        constexpr int unroll = bias_indexed && use_kv_rows ? 1 : 4;
+#pragma clang loop unroll_count(limit_unroll ? unroll : nthreads_KQ)
+#else
 #pragma unroll
+#endif // CDNA
         for (int i_KQ_0 = 0; i_KQ_0 < nthreads_KQ; ++i_KQ_0) {
             const int i_KQ = threadIdx.y*warp_size + (nthreads_KQ == warp_size ? 0 : (threadIdx.x & ~(nthreads_KQ-1))) + i_KQ_0;
             const char * K_row = use_kv_rows ? K + int64_t(max(rows[k_VKQ_0 + i_KQ], 0))*s11 : K + i_KQ*s11;
@@ -368,11 +372,15 @@ static __global__ void flash_attn_ext_vec(
 
         ggml_cuda_syncwarp(); // Needed for KQ synchronization.
 
+#ifdef CDNA
+#pragma clang loop unroll_count(limit_unroll ? unroll : nthreads_V)
+#else
 #pragma unroll
+#endif // CDNA
         for (int k0 = 0; k0 < warp_size; k0 += V_cols_per_iter) {
-            // On wave64 each group of nthreads_V lanes processes consecutive V rows.
+            // Assign consecutive V rows to each wave64 group. Keep the wave32 addition order to avoid extra VGPRs on CDNA.
             const int group = nthreads_V == warp_size ? 0 : threadIdx.x / nthreads_V;
-            const int k = threadIdx.y*warp_size + (warp_size > WARP_SIZE ? group*nthreads_V + k0/V_cols_per_iter : k0 + group);
+            const int k = warp_size > WARP_SIZE ? threadIdx.y*warp_size + (group*nthreads_V + k0/V_cols_per_iter) : threadIdx.y*warp_size + k0 + group;
             const char * V_row = V + (use_kv_rows ? int64_t(max(rows[k_VKQ_0 + k], 0))*s21 : k*s21);
 
 #ifdef V_DOT2_F32_F16_AVAILABLE
@@ -586,12 +594,8 @@ template <int D, int cols_per_block, ggml_type type_K, ggml_type type_V, bool us
 void ggml_cuda_flash_attn_ext_vec_case_impl(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const auto & device = ggml_cuda_info().devices[ggml_cuda_get_device()];
 
-    // Match the GCN targets in vendors/hip.h. GGML_CUDA_CC_IS_GCN also includes targets such as gfx902.
-    const int cc = device.cc;
-    const bool is_gcn = cc == GGML_CUDA_CC_GCN4 || cc == GGML_CUDA_CC_VEGA || cc == GGML_CUDA_CC_VEGA20 || GGML_CUDA_CC_IS_GCN_APU(cc);
-
-    const int nthreads  = ggml_cuda_fattn_vec_get_nthreads_host(cc);
-    const int warp_size = is_gcn && ggml_cuda_fattn_vec_use_wave64_gcn(type_K, type_V) ? device.warp_size : WARP_SIZE;
+    const int nthreads  = ggml_cuda_fattn_vec_get_nthreads_host(device.cc);
+    const int warp_size = ggml_cuda_fattn_vec_get_warp_size(type_K, type_V, device.warp_size);
     const int nwarps    = nthreads / warp_size;
     fattn_kernel_t fattn_kernel = flash_attn_ext_vec<D, cols_per_block, type_K, type_V, use_logit_softcap, false, false>;
     if constexpr (cols_per_block == 1 && !use_logit_softcap) {
