@@ -368,7 +368,9 @@ static __global__ void flash_attn_ext_vec(
 
 #pragma unroll
         for (int k0 = 0; k0 < warp_size; k0 += V_cols_per_iter) {
-            const int k = threadIdx.y*warp_size + k0 + (nthreads_V == warp_size ? 0 : threadIdx.x / nthreads_V);
+            // On wave64 each group of nthreads_V lanes processes consecutive V rows.
+            const int group = nthreads_V == warp_size ? 0 : threadIdx.x / nthreads_V;
+            const int k = threadIdx.y*warp_size + (warp_size > WARP_SIZE ? group*nthreads_V + k0/V_cols_per_iter : k0 + group);
             const char * V_row = V + (use_kv_rows ? int64_t(max(rows[k_VKQ_0 + k], 0))*s21 : k*s21);
 
 #ifdef V_DOT2_F32_F16_AVAILABLE
