@@ -6060,25 +6060,7 @@ static void ggml_compute_forward_soft_max_f32(
 #endif
                     }
                 } else {
-#if defined(GGML_SIMD)
-                    // no mask: vectorized scale
-                    const int np = (ne00 & ~(GGML_F32_STEP - 1));
-                    const GGML_F32_VEC vscale = GGML_F32_VEC_SET1(scale);
-                    for (int i = 0; i < np; i += GGML_F32_STEP) {
-                        for (int j = 0; j < GGML_F32_ARR; j++) {
-                            GGML_F32_VEC va = GGML_F32_VEC_LOAD(sp + i + j*GGML_F32_EPR);
-                            va = GGML_F32_VEC_MUL(va, vscale);
-                            GGML_F32_VEC_STORE(dp + i + j*GGML_F32_EPR, va);
-                        }
-                    }
-                    for (int i = np; i < ne00; ++i) {
-                        dp[i] = sp[i]*scale;
-                    }
-#else
-                    for (int i = 0; i < ne00; ++i) {
-                        dp[i] = sp[i]*scale;
-                    }
-#endif
+                    ggml_vec_mad1_f32(ne00, dp, sp, scale, 0.0f);
                 }
 
 #ifndef NDEBUG
