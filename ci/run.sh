@@ -40,6 +40,9 @@
 # with HRX support
 # GG_BUILD_HRX=1 HRX_SDK_PATH=/path/to/hrx-sdk bash ./ci/run.sh ./tmp/results ./tmp/mnt
 #
+# with XDNA support
+# GG_BUILD_XDNA=1 bash ./ci/run.sh ./tmp/results ./tmp/mnt
+#
 
 if [ -z "$2" ]; then
     echo "usage: $0 <output-dir> <mnt-dir>"
@@ -112,6 +115,10 @@ if [ ! -z ${GG_BUILD_HRX} ]; then
     # TODO: HRX has no quantized KV cache yet (SET_ROWS into q8_0)
     # TODO: HRX cannot run the sampling ops of test-backend-sampler yet
     CTEST_EXTRA="-E test-llama-context|test-backend-sampler"
+fi
+
+if [ ! -z ${GG_BUILD_XDNA} ]; then
+    CMAKE_EXTRA="${CMAKE_EXTRA} -DGGML_XDNA=ON"
 fi
 
 if [ ! -z ${GG_BUILD_SYCL} ]; then
@@ -655,6 +662,11 @@ function gg_run_test_backend_ops {
 
     # TODO: OpenVINO GPU plugin crashes (CL_OUT_OF_RESOURCES) with 2 concurrent workers on GPU.
     if [ ! -z "${GG_BUILD_OPENVINO}" ] && [ "${GGML_OPENVINO_DEVICE:-}" = "GPU" ]; then
+        args_extra=""
+    fi
+
+    # Physical XDNA2 overlays allocate the full 8-column NPU array, so serialize concurrent workers on hardware.
+    if [ ! -z "${GG_BUILD_XDNA}" ] && [ -z "${GGML_XDNA_EMULATE:-}" ]; then
         args_extra=""
     fi
 

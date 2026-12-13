@@ -152,3 +152,9 @@ HRX:
             - ggml/include/ggml-hrx.h
             - ggml/src/ggml-hrx/**
             - docs/backend/HRX.md
+AMD XDNA:
+    - changed-files:
+        - any-glob-to-any-file:
+            - ggml/include/ggml-xdna.h
+            - ggml/src/ggml-xdna/**
+            - docs/backend/XDNA.md

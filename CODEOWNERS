@@ -39,6 +39,7 @@
 /conversion/                            @CISC
 /convert_*.py                           @CISC
 /docs/backend/snapdragon/               @ggml-org/ggml-hexagon
+/docs/backend/XDNA.md                   @nipegun
 /examples/                              @ggml-org/llama-examples
 /examples/debug/                        @danbev @pwilkin
 /examples/diffusion/                    @am17an
@@ -47,6 +48,7 @@
 /examples/model-conversion/             @danbev
 /ggml/cmake/                            @ggerganov
 /ggml/include/                          @ggerganov
+/ggml/include/ggml-xdna.h               @nipegun
 /ggml/src/ggml-backend-meta.cpp         @JohannesGaessler
 /ggml/src/ggml-cann/                    @ggml-org/ggml-cann
 /ggml/src/ggml-common.h                 @ggerganov
@@ -71,6 +73,7 @@
 /ggml/src/ggml-virtgpu/                 @kpouget
 /ggml/src/ggml-vulkan/                  @ggml-org/ggml-vulkan
 /ggml/src/ggml-webgpu/                  @ggml-org/ggml-webgpu
+/ggml/src/ggml-xdna/                    @nipegun
 /ggml/src/ggml-zdnn/                    @ggml-org/ggml-zdnn
 /ggml/src/ggml-zendnn/                  @avinashcpandey @Jiten1parmar
 /ggml/src/ggml.c                        @ggerganov

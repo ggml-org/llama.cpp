@@ -257,15 +257,21 @@ static bool llama_prepare_model_devices(const llama_model_params & params, llama
                         break;
                     }
 
-                    case GGML_BACKEND_DEVICE_TYPE_IGPU:
+                    case GGML_BACKEND_DEVICE_TYPE_IGPU: {
+                        // XDNA NPUs require explicit selection via --device XDNA0
+                        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+                        if (ggml_backend_reg_name(reg) == std::string("XDNA")) {
+                            break;
+                        }
                         // igpus.empty() - workaround for integrated devices seen by multiple backends
                         // ref: https://github.com/ggml-org/llama.cpp/pull/23897
                         // ggml_backend_dev_backend_reg - allow devices of the same backend regardless if integrated
                         // ref: https://github.com/ggml-org/llama.cpp/pull/23897#issuecomment-5264222997
-                        if (igpus.empty() || ggml_backend_dev_backend_reg(dev) == ggml_backend_dev_backend_reg(igpus.back().dev)) {
+                        if (igpus.empty() || reg == ggml_backend_dev_backend_reg(igpus.back().dev)) {
                             igpus.push_back({false, dev});
                         }
                         break;
+                    }
                     case GGML_BACKEND_DEVICE_TYPE_META:
                         GGML_ABORT("fatal error");
                 }
