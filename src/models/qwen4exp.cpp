@@ -122,7 +122,7 @@ void llama_model_qwen4exp::load_arch_hparams(llama_model_loader & ml) {
         }
         const uint64_t ple_n_heads = (uint64_t)(hparams.ple_ngram_size - 1) * hparams.ple_heads_per_ngram;
         if (ple_n_heads == 0 || ple_n_heads > LLAMA_MAX_PLE_HEADS) {
-            throw std::runtime_error("PLE head count is out of range");
+            throw std::runtime_error(format("PLE head count %" PRIu64 " is out of range", ple_n_heads));
         }
         hparams.ple_n_heads  = (uint32_t) ple_n_heads;
         hparams.ple_head_dim = hparams.n_embd_per_layer;

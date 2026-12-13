@@ -265,10 +265,17 @@ llama_context::llama_context(
         if (params.ctx_other) {
             const auto & hparams_tgt = llama_get_model(params.ctx_other)->hparams;
 
+            for (const auto id : model.target_layer_ids) {
+                if (id < 0 || (uint32_t) id > hparams_tgt.n_layer()) {
+                    throw std::runtime_error(format("%s target layer id %d is out of range [0, %u]",
+                                                    model.arch_name().c_str(), id, hparams_tgt.n_layer()));
+                }
+            }
+
             const uint64_t n_embd_inp_enc = (uint64_t) model.target_layer_ids.size() * hparams_tgt.n_embd;
             if (n_embd_inp_enc != hparams.n_embd_inp_enc()) {
-                throw std::runtime_error(model.arch_name() + " encoder width mismatch: " +
-                                         std::to_string(hparams.n_embd_inp_enc()) + " != " + std::to_string(n_embd_inp_enc));
+                throw std::runtime_error(model.arch_name() + " encoder width mismatch: draft " +
+                                         std::to_string(hparams.n_embd_inp_enc()) + " != target " + std::to_string(n_embd_inp_enc));
             }
         }
     }

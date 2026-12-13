@@ -54,14 +54,14 @@ void llama_model_dflash::load_arch_hparams(llama_model_loader & ml) {
     }
 
     if (!ml.get_arr(LLM_KV_TARGET_LAYERS, target_layer_ids, false)) {
-        throw std::runtime_error("DFlash requires target_layers in GGUF metadata");
+        throw std::runtime_error("DFlash requires 'target_layers' in GGUF metadata");
     }
-    if (target_layer_ids.empty() || target_layer_ids.size() > 64) {
-        throw std::runtime_error("DFlash target_layers size is out of range");
+    if (target_layer_ids.empty()) {
+        throw std::runtime_error("DFlash 'target_layers' is empty");
     }
     for (const auto & id : target_layer_ids) {
         if (id < 0) {
-            throw std::runtime_error("DFlash target_layers has a negative entry");
+            throw std::runtime_error(format("DFlash 'target_layers' has a negative entry %d", id));
         }
     }
 
