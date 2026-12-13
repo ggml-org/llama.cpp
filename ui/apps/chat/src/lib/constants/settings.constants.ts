@@ -1,5 +1,5 @@
 import { DEFAULT_AGENTIC_CONFIG } from './agentic.constants';
-import { AGENTIC_ENABLED } from './app.constants';
+import { AGENT_ENABLED } from './app.constants';
 import { CLI_FLAGS } from './cli-flags.constants';
 import { COMPACTION } from './compaction.constants';
 import { DEFAULT_MCP_CONFIG } from './mcp.constants';
@@ -22,7 +22,7 @@ import PencilRuler from '@lucide/svelte/icons/pencil-ruler';
 import SlidersVertical from '@lucide/svelte/icons/sliders-vertical';
 import Sun from '@lucide/svelte/icons/sun';
 import TextCursorInput from '@lucide/svelte/icons/text-cursor-input';
-import McpLogo from '#lib/components/app/mcp/McpLogo.svelte';
+import McpLogo from '#lib/components/app/misc/McpLogo.svelte';
 import { SettingsPlatform, SyncableParameterType, VoiceInputMode } from '#lib/enums/index.ts';
 import { SettingsFieldType } from '#lib/enums/settings.enums.ts';
 import { ColorMode } from '#lib/enums/ui.enums.ts';
@@ -109,7 +109,7 @@ export const SETTINGS_REGISTRY: SettingsSectionEntry[] = [
 			},
 			{
 				defaultValue: false,
-				help: 'Adds Models to the sidebar and "Manage models" to the model selector, to see, load and configure the models on the server.',
+				help: 'Adds Models to the sidebar, to load and configure models.',
 				key: SETTINGS_KEYS.SHOW_MODELS_MANAGER,
 				label: 'Enable Models Manager',
 				type: SettingsFieldType.CHECKBOX
@@ -123,10 +123,10 @@ export const SETTINGS_REGISTRY: SettingsSectionEntry[] = [
 			},
 			{
 				defaultValue: '',
-				help: 'The starting message that defines how model should behave.',
+				help: 'Tells the model how to respond.',
 				isEssential: true,
 				key: SETTINGS_KEYS.SYSTEM_MESSAGE,
-				label: 'System Message',
+				label: 'System message',
 				placeholder:
 					'You are a helpful assistant. Answer briefly and ask when something is unclear.',
 				type: SettingsFieldType.TEXTAREA
@@ -148,7 +148,7 @@ export const SETTINGS_REGISTRY: SettingsSectionEntry[] = [
 			},
 			{
 				defaultValue: true,
-				help: 'Use Enter to send messages, and Shift + Enter or Ctrl/Cmd + Enter for new lines. When disabled, and always on a touch screen, Enter adds a line and Ctrl/Cmd + Enter sends.',
+				help: 'When off, Enter adds a new line and Ctrl/Cmd + Enter sends.',
 				isEssential: true,
 				key: SETTINGS_KEYS.SEND_ON_ENTER,
 				label: 'Send message on Enter',
@@ -215,7 +215,7 @@ export const SETTINGS_REGISTRY: SettingsSectionEntry[] = [
 			},
 			{
 				defaultValue: COMPACTION.DEFAULT_PRESERVED_STEPS,
-				help: 'Last steps a compaction keeps as written after the summary: a user message, or an assistant message with its tool results.',
+				help: `Last steps a compaction keeps as written after the summary: a user message, or an assistant message with its tool results. Past ${COMPACTION.RETAINED_CONTEXT_PERCENT}% of the model context, the older ones are summarized too.`,
 				isPositiveInteger: true,
 				key: SETTINGS_KEYS.COMPACTION_PRESERVED_STEPS,
 				label: 'Compaction preserved steps',
@@ -256,7 +256,7 @@ export const SETTINGS_REGISTRY: SettingsSectionEntry[] = [
 			},
 			{
 				defaultValue: false,
-				help: 'List the advanced settings — Writing, Messages, Models, Sampling & Penalties, Agent, Voice and Developer — beside the main sections in the menu.',
+				help: '',
 				isEssential: true,
 				key: SETTINGS_KEYS.SHOW_ADVANCED_SETTINGS,
 				label: 'Show advanced settings',
@@ -341,7 +341,7 @@ export const SETTINGS_REGISTRY: SettingsSectionEntry[] = [
 			},
 			{
 				defaultValue: false,
-				help: 'Show open chats as browser-style tabs above the conversation, one per open chat. When disabled, only one chat is shown at a time.',
+				help: 'Show open chats as tabs above the conversation.',
 				isEssential: true,
 				key: SETTINGS_KEYS.CONVERSATION_TABS,
 				label: 'Conversation tabs',
@@ -532,12 +532,30 @@ export const SETTINGS_REGISTRY: SettingsSectionEntry[] = [
 		icon: ListRestart,
 		settings: [
 			{
-				defaultValue: true,
-				help: 'Use your MCP servers in chats.',
+				defaultValue: false,
+				help: 'Let the model call tools in chats: your MCP servers, and the tools that run in the browser (current time, JavaScript sandbox, search chats).',
 				isEssential: true,
 				key: SETTINGS_KEYS.ENABLE_MCP,
-				label: 'Enable MCP',
+				label: 'Enable MCP and browser tools',
 				type: SettingsFieldType.CHECKBOX
+			},
+			{
+				defaultValue: false,
+				help: 'Summarize an agentic conversation once it reaches the budget below: before a message goes out, between the steps of a run, and when a run ends. A run that overflows the model context is compacted and runs again once.',
+				key: SETTINGS_KEYS.AGENTIC_AUTO_COMPACT,
+				label: 'Compact automatically',
+				type: SettingsFieldType.CHECKBOX
+			},
+			{
+				defaultValue: COMPACTION.DEFAULT_BUDGET_PERCENT,
+				help: 'The percentage of the model context an agentic conversation may hold, keeping room for a response of Max tokens when that is set. Past it the conversation is compacted; below it nothing is summarized.',
+				isPositiveInteger: true,
+				key: SETTINGS_KEYS.AGENTIC_AUTO_COMPACT_BUDGET_PERCENT,
+				label: 'Auto-compact context budget (%)',
+				max: COMPACTION.MAX_BUDGET_PERCENT,
+				min: COMPACTION.MIN_BUDGET_PERCENT,
+				placeholder: `${COMPACTION.DEFAULT_BUDGET_PERCENT}`,
+				type: SettingsFieldType.INPUT
 			},
 			{
 				defaultValue: DEFAULT_AGENTIC_CONFIG.maxTurns,
@@ -952,7 +970,7 @@ export const SETTINGS_ESSENTIAL_FIELDS: SettingsFieldConfig[] = FIRST_LEVEL_FIEL
 ).sort((a, b) => ESSENTIAL_TYPE_ORDER.indexOf(a.type) - ESSENTIAL_TYPE_ORDER.indexOf(b.type));
 
 /**
- * The sections to show: without the agentic features there are no server tools and no agent to
+ * The sections to show: without the agent features there are no server tools and no agent to
  * set up, which are in Tools and Agent. MCP shows while Enable MCP is on, for a plain chat too.
  */
 export function settingsChatSections(
@@ -964,7 +982,7 @@ export function settingsChatSections(
 		if (!showAdvanced && !ESSENTIAL_SECTION_SLUGS.includes(section.slug)) return false;
 
 		if (section.slug === SETTINGS_SECTION_SLUGS.EXTENSIONS) {
-			return AGENTIC_ENABLED && mcpServersEnabled;
+			return AGENT_ENABLED && mcpServersEnabled;
 		}
 
 		if (

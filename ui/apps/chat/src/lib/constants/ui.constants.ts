@@ -10,7 +10,7 @@ import { UI_DATA_ATTRS as LIB_UI_DATA_ATTRS } from '@ggml-org/llama-ui/constants
 import Plus from '@lucide/svelte/icons/plus';
 import Search from '@lucide/svelte/icons/search';
 import Settings from '@lucide/svelte/icons/settings';
-import McpLogo from '#lib/components/app/mcp/McpLogo.svelte';
+import McpLogo from '#lib/components/app/misc/McpLogo.svelte';
 import { SidebarAction, ToolSource } from '#lib/enums/index.ts';
 import type { DesktopIconStripItem } from '#lib/types/index.ts';
 
@@ -76,9 +76,17 @@ export const UI_DATA_ATTRS = {
 	...LIB_UI_DATA_ATTRS,
 	ACTIVE: 'data-active',
 	ACTIVE_TAB: 'data-active-tab',
+	/** On every item of an attachments list. */
+	ATTACHMENT: 'data-attachment',
 	/** On <html> while the main chat form is expanded (a full-screen sheet on a phone). */
 	CHAT_FORM_SHEET: 'data-chat-form-sheet',
 	CONVERSATION_ROW: 'data-conversation-row',
+	/** On the mention and the attachment being pointed at, while `MENTION_FOCUS` is set. */
+	MENTION_ACTIVE: 'data-mention-active',
+	/** On the chat form's card while a mention or the attachment it added is hovered. */
+	MENTION_FOCUS: 'data-mention-focus',
+	/** The file path of a mention badge, and of the attachment a mention added. */
+	MENTION_PATH: 'data-mention-path',
 	PICKER_INDEX: 'data-picker-index',
 	RESULT_INDEX: 'data-result-index',
 	THUMBNAIL_INDEX: 'data-thumbnail-index'
@@ -87,13 +95,13 @@ export const UI_DATA_ATTRS = {
 export const TOOL_GROUP_LABELS = {
 	[ToolSource.BROWSER]: 'Browser',
 	[ToolSource.CUSTOM]: 'JSON Schema',
-	[ToolSource.SERVER]: 'Server'
+	// the machine llama-server runs on, which may not be the one in front of you
+	[ToolSource.SERVER]: 'Computer'
 } as const;
 
 export const TOOL_SERVER_LABELS = {
 	[ToolSource.BROWSER]: 'Browser Tools',
 	[ToolSource.CUSTOM]: 'Custom Tools',
-	[ToolSource.MCP]: 'MCP Tools',
 	[ToolSource.SERVER]: 'Server Tools'
 } as const;
 

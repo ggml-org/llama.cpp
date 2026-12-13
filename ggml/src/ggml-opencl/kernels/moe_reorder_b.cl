@@ -27,7 +27,7 @@ kernel void kernel_moe_reorder_b(
         return;
     }
 
-    ushort activation_idx = router_idx / map_ratio;
+    uint activation_idx = router_idx / map_ratio;
     dst[post_router_idx * K / 4 + k_4] = src[activation_idx * K / 4 + k_4];
 }
 

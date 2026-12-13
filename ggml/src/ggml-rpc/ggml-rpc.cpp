@@ -691,6 +691,7 @@ public:
     void busy_spin_acquire();
     void busy_spin_release();
     void graph_compute(uint32_t device, const ggml_cgraph * cgraph);
+    void free_buffer(uint64_t remote_ptr);
 
     bool start(const std::string & endpoint);
     void work();
@@ -905,7 +906,7 @@ static std::shared_ptr<rpc_dispatcher> get_dispatcher(const std::string & endpoi
 static void ggml_backend_rpc_buffer_free_buffer(ggml_backend_buffer_t buffer) {
     ggml_backend_rpc_buffer_context * ctx = (ggml_backend_rpc_buffer_context *)buffer->context;
     LOG_DBG2("[%s] remote_ptr: 0x%" PRIx64 "\n", __func__, ctx->remote_ptr);
-    ctx->dispatcher->call<RPC_CMD_FREE_BUFFER>({ ctx->remote_ptr });
+    ctx->dispatcher->free_buffer(ctx->remote_ptr);
     delete ctx;
 }
 
@@ -1352,6 +1353,13 @@ void rpc_dispatcher::graph_compute(uint32_t device, const ggml_cgraph * cgraph) 
     }
 }
 
+void rpc_dispatcher::free_buffer(uint64_t remote_ptr) {
+    // the server discards all of its cached graphs when a buffer is freed, forget them here too
+    std::lock_guard<std::mutex> lock(graph_mutex);
+    graph_uids.clear();
+    call<RPC_CMD_FREE_BUFFER>({ remote_ptr });
+}
+
 static enum ggml_status ggml_backend_rpc_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
     ggml_backend_rpc_context * rpc_ctx = (ggml_backend_rpc_context *)backend->context;
     rpc_ctx->dispatcher->graph_compute(rpc_ctx->device, cgraph);
@@ -1550,7 +1558,23 @@ static bool rpc_check_view(const ggml_tensor * tensor) {
 }
 
 // a computed node and its sources must be allocated on this server
+// the op params of these ops are client pointers: a function and its userdata, or the id string of an internal op
+static bool rpc_op_has_client_pointers(const ggml_tensor * op) {
+    switch (op->op) {
+        case GGML_OP_MAP_CUSTOM1:
+        case GGML_OP_MAP_CUSTOM2:
+        case GGML_OP_MAP_CUSTOM3:
+        case GGML_OP_CUSTOM:
+            return true;
+        default:
+            return false;
+    }
+}
+
 static bool rpc_check_node(const ggml_tensor * node) {
+    if (rpc_op_has_client_pointers(node)) {
+        return false;
+    }
     if (ggml_op_is_empty(node->op)) {
         return true;
     }
@@ -1808,7 +1832,8 @@ bool rpc_server::supports_op(const std::vector<uint8_t> & input, std::vector<uin
             LOG_ERROR("[%s] node %u (id=%" PRIu64 ") is not in the tensor list\n", __func__, i, id);
             return false;
         }
-        response[i] = ggml_backend_dev_supports_op(dev, created[it->second]);
+        const ggml_tensor * node = created[it->second];
+        response[i] = !rpc_op_has_client_pointers(node) && ggml_backend_dev_supports_op(dev, node);
     }
     return true;
 }
@@ -2241,7 +2266,7 @@ bool rpc_server::graph_compute(const std::vector<uint8_t> & input) {
         }
         ggml_tensor * node = created[it->second];
         if (!rpc_check_node(node)) {
-            LOG_ERROR("[%s] graph node %u (%s) or one of its sources is not allocated on this server\n", __func__, i, node->name);
+            LOG_ERROR("[%s] graph node %u (%s) is a custom op, or it or one of its sources is not allocated on this server\n", __func__, i, node->name);
             return false;
         }
         const size_t hash_pos = ggml_hash_insert(&graph->visited_hash_set, node);
@@ -2931,6 +2956,9 @@ static void ggml_backend_rpc_device_supports_op_prefetch(ggml_backend_dev_t dev,
 
 // cached answer if the layout was seen, else ask the server about this op
 static bool ggml_backend_rpc_device_supports_op(ggml_backend_dev_t dev, const struct ggml_tensor * op) {
+    if (rpc_op_has_client_pointers(op)) {
+        return false;
+    }
     ggml_backend_rpc_device_context * ctx = (ggml_backend_rpc_device_context *)dev->context;
     const uint64_t key = op_layout_key(op);
     {

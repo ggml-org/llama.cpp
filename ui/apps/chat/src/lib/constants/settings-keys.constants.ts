@@ -5,6 +5,8 @@
  * in settings field configurations to ensure consistency.
  */
 export const SETTINGS_KEYS = {
+	AGENTIC_AUTO_COMPACT: 'agenticAutoCompact',
+	AGENTIC_AUTO_COMPACT_BUDGET_PERCENT: 'agenticAutoCompactBudgetPercent',
 	AGENTIC_MAX_TURNS: 'agenticMaxTurns',
 	ALWAYS_SHOW_MESSAGE_STATS: 'alwaysShowMessageStats',
 	API_KEY: 'apiKey',

@@ -1,7 +1,7 @@
-import type { OpenAIToolDefinition } from './mcp';
 import type {
 	BackgroundTasksServerEvent,
 	BackgroundTaskStatus,
+	ServerToolType,
 	ToolSource
 } from '#lib/enums/index.ts';
 import type { Component } from 'svelte';
@@ -17,11 +17,11 @@ export interface ToolUiEntry {
 
 export interface ToolEntry {
 	source: ToolSource;
-	/** For MCP tools, the server display name (used for UI grouping) */
+	/** For a tool listed under a group, the group's display name (an MCP server's label) */
 	serverName?: string;
-	/** For MCP tools, the server ID (used for permission keys) */
+	/** For a tool listed under a group, the group's id (an MCP server's id), part of the keys */
 	serverId?: string;
-	/** Stable selection identity: server:name, mcp-<serverId>:name, mcp:name, custom:name */
+	/** Stable selection identity: <source>:name, or <source>-<serverId>:name under a group */
 	key: string;
 	definition: OpenAIToolDefinition;
 }
@@ -31,7 +31,7 @@ export interface ToolGroup {
 	/** Stable identity for keyed rendering and toggles, unique per group */
 	key: string;
 	label: string;
-	/** For MCP groups, the server ID */
+	/** For a group a tool provider lists, its id (an MCP server's id); unset for a category group */
 	serverId?: string;
 	tools: ToolEntry[];
 }
@@ -132,3 +132,31 @@ export type BackgroundTasksEvent =
 	  }
 	/** a task printed: the offset its output reaches now */
 	| { event: BackgroundTasksServerEvent.TASK_OUTPUT; id: number; offset: number };
+
+export interface OpenAIToolDefinition {
+	type: 'function';
+	function: {
+		name: string;
+		description?: string;
+		parameters: Record<string, unknown>;
+	};
+}
+
+export interface ServerToolInfo {
+	display_name: string;
+	/** The MCP server llama-server runs the tool from, for a tool of type `mcp`; missing on older servers. */
+	mcp_server?: string;
+	tool: string;
+	type: ServerToolType;
+	permissions: {
+		write: boolean;
+	};
+	uses_cwd: boolean;
+	definition: OpenAIToolDefinition;
+}
+
+/** What running a tool gives the model: its text, and whether it failed. */
+export interface ToolExecutionResult {
+	content: string;
+	isError: boolean;
+}

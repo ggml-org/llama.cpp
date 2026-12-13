@@ -28,12 +28,15 @@ ui/
 - [`lib/huggingface`](lib/huggingface/README.md) gives an app a Hugging Face account: signing in from the browser,
   and sharing a conversation to a dataset as an agent trace, with the components for both. It knows no app; apps in
   this repo compile its sources too. It is not published yet.
+- [`lib/mcp`](lib/mcp/README.md) is the MCP client: transports, the stateless protocol with its fallback, tools, prompts,
+  resources and OAuth sign-in, in plain TypeScript with no UI. Apps in this repo compile its sources and give it the
+  MCP SDK they install. It is not published yet.
 - [`apps/chat`](apps/chat/README.md) talks to llama-server, stores conversations and runs the agentic loop through the
   harness. CMake builds it into llama-server (see `scripts/ui-assets.cmake`), and it is published to npm as
   `@ggml-org/llama-chat` (with `llama-chat` as its short name), so `npx llama-chat` runs it against any llama-server.
 
 Each folder is its own npm package with its own `package-lock.json`: run `npm ci` in the one you work on. Building,
-checking and testing `apps/chat` needs no install in `lib/ui`, `lib/voice`, `lib/harness` or `lib/demo`.
+checking and testing `apps/chat` needs no install in `lib/ui`, `lib/voice`, `lib/harness`, `lib/mcp` or `lib/demo`.
 
 The split between library and app is not finished. Llama Chat takes its tokens, fonts, surfaces and base components
 from `lib/ui`, but still has its own versions of what the library holds above those (ActionIcon, SearchInput, Logo,

@@ -11,3 +11,10 @@ export { SSE_DATA_PREFIX, SSE_DONE_MARKER } from '../../../../../../lib/harness/
 export function createHarness(): never {
 	throw new Error('This build of Llama Chat has no agentic loop.');
 }
+
+// no run, so nothing outgrows the context; the agentic store still names the error
+export class ContextOverflowError extends Error {}
+
+export function isContextOverflowError(): false {
+	return false;
+}

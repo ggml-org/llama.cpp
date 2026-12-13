@@ -33,6 +33,14 @@ OutputVector translate_permute(const NodeContext & context) {
 
     ov::Output<Node> res;
     ov::Output<Node> src;
+    // a q8_0 / q4_0 KV cache comes as bytes in the ggml block layout: dequantize the rows that are read
+    const int kv_type = context.get_input_ggml_type(0);
+    const bool quantized_kv = (op_case == 3 || op_case == 4) && ggml_is_quantized((ggml_type) kv_type);
+    FRONT_END_OP_CONVERSION_CHECK(!quantized_kv || (!context.is_static() && !context.is_stateful()),
+                                  "A quantized KV cache needs dynamic stateless execution");
+    auto dequantized = [&](const ov::Output<Node> & rows) {
+        return quantized_kv ? dequantize_kv_rows(rows, kv_type) : rows;
+    };
     if (op_case == 3 || op_case == 4 || op_case == 5 || op_case == 6) {
         src = context.get_input(0);
     } else {
@@ -133,7 +141,9 @@ OutputVector translate_permute(const NodeContext & context) {
             ov::OutputVector{attention_size, ov::op::v0::Constant::create(ov::element::i64, {1}, {-1})}, 0);
         auto tokens = std::make_shared<ov::op::v1::VariadicSplit>(
             src, ov::op::v0::Constant::create(ov::element::i64, {}, {1}), split_lengths);
-        res = std::make_shared<ov::op::v1::Transpose>(tokens->output(0),
+        auto rows =
+            quantized_kv ? dequantize_kv_rows(tokens->output(0), kv_type, src, attention_size) : tokens->output(0);
+        res = std::make_shared<ov::op::v1::Transpose>(rows,
                                                       ov::op::v0::Constant::create(ov::element::i64, {4}, perm_values));
     } else {
         auto perm = ov::op::v0::Constant::create(ov::element::i64, {4}, perm_values);
@@ -196,7 +206,7 @@ OutputVector translate_permute(const NodeContext & context) {
             // heads. The reshape after the slice also restates the head count and head size: the GPU plugin loses
             // all dimensions of a slice with a runtime end, and SDPA would then run its reference kernel
             auto two = ov::op::v0::Constant::create(ov::element::i64, {1}, {2});
-            auto sliced = std::make_shared<ov::op::v8::Slice>(src, zero, attention_size, one, two);
+            auto sliced = dequantized(std::make_shared<ov::op::v8::Slice>(src, zero, attention_size, one, two));
             if (n_heads == 1) {
                 res = std::make_shared<ov::op::v1::Reshape>(
                     sliced,
@@ -212,8 +222,8 @@ OutputVector translate_permute(const NodeContext & context) {
             }
         } else if (op_case == 3 || op_case == 4) {
             auto src_reshaped = std::make_shared<ov::op::v1::Reshape>(
-                src, ov::op::v0::Constant::create(ov::element::i64, {4}, {n_seq, ctx_per_seq, n_heads, head_size}),
-                false);
+                dequantized(src),
+                ov::op::v0::Constant::create(ov::element::i64, {4}, {n_seq, ctx_per_seq, n_heads, head_size}), false);
             ov::Output<ov::Node> after_seq_slice;
             if (n_seq == 1) {
                 after_seq_slice = src_reshaped;

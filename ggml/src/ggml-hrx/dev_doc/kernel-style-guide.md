@@ -2,6 +2,7 @@
 
 ## Table of contents
 
+- [Kernel files](#kernel-files) covers how the build converts Loom files to `.loomb` files and how the ops refer to the kernels.
 - [Kernel routing](#kernel-routing) covers where to select an implementation and how to keep its Loom launch geometry and device code in agreement.
 - [Adding a quantization format](#adding-a-quantization-format) explains how a format-specific Loom kernel reuses scales and packed weights across packets.
 
@@ -17,11 +18,11 @@ For `GGML_OP_MUL_MAT` with one input vector, either C++ or Loom can choose betwe
 
 #### C++ chooses the schedule
 
-C++ checks whether the paired-row schedule is eligible and sets the kernel symbol in the HRX descriptor.
+C++ checks whether the paired-row schedule is eligible and sets the kernel in the HRX descriptor.
 
 ```cpp
 const bool paired = can_use_mul_mat_vec_pair(dst, input_format, token_capacity, publish_format);
-desc.symbol = paired ? "ggml_mul_mat_vec_pair" : "ggml_mul_mat_vec_dot";
+desc.kernel = paired ? &ggml_hrx_kernel_mul_mat_vec_pair : &ggml_hrx_kernel_mul_mat_vec_dot;
 ggml_hrx_kernel * kernel = ggml_hrx_get_kernel(ctx->device, desc);
 ```
 
@@ -45,10 +46,10 @@ kernel.def @ggml_mul_mat_vec_dot(...) {
 
 #### Loom chooses the schedule
 
-C++ supplies one kernel symbol and passes the information that Loom needs to choose the schedule.
+C++ supplies one kernel and passes the information that Loom needs to choose the schedule.
 
 ```cpp
-desc.symbol = "ggml_mul_mat_vec";
+desc.kernel = &ggml_hrx_kernel_mul_mat_vec;
 desc.config = { ... }; // src0->ne[0], bound input format, token capacity and output mode.
 ggml_hrx_kernel * kernel = ggml_hrx_get_kernel(ctx->device, desc);
 ```
