@@ -387,14 +387,15 @@ static __device__ __forceinline__ float vec_dot_fattn_vec_KQ_q8_0(
     return sum;
 }
 
-template <typename Tds, int ni>
+template <typename Tds, int ni, int warp_size>
 static __device__ __forceinline__ void quantize_q8_1_to_shared(
     const float * GGML_CUDA_RESTRICT x, const float scale, int * GGML_CUDA_RESTRICT yq32, void * GGML_CUDA_RESTRICT yds) {
 
+    const bool active = ni == warp_size || threadIdx.x < ni;
     float vals[sizeof(int)] = {0.0f};
 #pragma unroll
     for (int l = 0; l < int(sizeof(int)); ++l) {
-        vals[l] = (ni == WARP_SIZE || threadIdx.x < ni) ? scale * x[4*threadIdx.x + l] : 0.0f;
+        vals[l] = active ? scale * x[4*threadIdx.x + l] : 0.0f;
     }
 
     float amax = fabsf(vals[0]);
@@ -406,8 +407,13 @@ static __device__ __forceinline__ void quantize_q8_1_to_shared(
     }
 #pragma unroll
     for (int mask = QI8_1/2; mask > 0; mask >>= 1) {
-        amax = fmaxf(amax, ggml_cuda_shfl_xor(amax, mask, 32));
-        sum +=             ggml_cuda_shfl_xor(sum,  mask, 32);
+        amax = fmaxf(amax, ggml_cuda_shfl_xor(amax, mask, warp_size));
+        sum +=             ggml_cuda_shfl_xor(sum,  mask, warp_size);
+    }
+
+    // Keep all lanes in the shuffles, then skip stores that would overwrite the scales after yq32.
+    if (!active) {
+        return;
     }
 
     const float d = amax / 127;
@@ -422,7 +428,7 @@ static __device__ __forceinline__ void quantize_q8_1_to_shared(
     }
 
     yq32[threadIdx.x] = q32;
-    if (threadIdx.x % QI8_1 == 0 && (ni == WARP_SIZE || threadIdx.x < ni)) {
+    if (threadIdx.x % QI8_1 == 0) {
         if (std::is_same<Tds, half2>::value) {
             ((half2  *) yds)[threadIdx.x/QI8_1] =  make_half2(d, sum);
         } else {
