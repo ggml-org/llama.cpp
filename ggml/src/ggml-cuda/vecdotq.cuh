@@ -1528,44 +1528,62 @@ static __device__ __forceinline__ float vec_dot_iq3_xxs_q8_1(
 #define VDR_IQ3_S_Q8_1_MMVQ 2
 #define VDR_IQ3_S_Q8_1_MMQ  2
 
-// TODO: don't use lookup table for signs
-static __device__ __forceinline__ float vec_dot_iq3_s_q8_1(
-    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+static __device__ __forceinline__ int2 vec_dot_iq3_s_signed_grid(const uint8_t * qs, const int qh, const uint8_t sign, const int l0) {
+    const int2 grid_pos = make_int2(
+        iq3s_grid[qs[l0 + 0] | ((qh << (8 - l0)) & 0x100)],
+        iq3s_grid[qs[l0 + 1] | ((qh << (7 - l0)) & 0x100)]);
+    const int signs0 = __vcmpne4(((sign & 0x03) << 7) | ((sign & 0x0C) << 21), 0x00000000);
+    const int signs1 = __vcmpne4(((sign & 0x30) << 3) | ((sign & 0xC0) << 17), 0x00000000);
+    return make_int2(__vsub4(grid_pos.x ^ signs0, signs0), __vsub4(grid_pos.y ^ signs1, signs1));
+}
 
+template <int ncols>
+static __device__ __forceinline__ void vec_dot_iq3_s_q8_1(
+        const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int kbx, const int iqs,
+        const uint32_t stride_y, const int valid_cols, float (&sum)[ncols][1]) {
+    constexpr bool is_prepared = ncols > 1;
     const block_iq3_s * bq3 = (const block_iq3_s *) vbq + kbx;
-
-    const int2      qs_packed = make_int2(get_int_b2(bq3->qs, iqs + 0), get_int_b2(bq3->qs, iqs + 1));
-    const uint8_t * qs        = (const uint8_t *) &qs_packed;
-
+    const int2 qs_packed = make_int2(get_int_b2(bq3->qs, iqs + 0), get_int_b2(bq3->qs, iqs + 1));
+    const uint8_t * qs = (const uint8_t *) &qs_packed;
     const int qh = bq3->qh[iqs/2];
+    const int signs_packed_32 = get_int_b2(bq3->signs, iqs/2);
+    const uint8_t * signs_packed_8 = (const uint8_t *) &signs_packed_32;
 
-    const int       signs_packed_32 = get_int_b2(bq3->signs, iqs/2);
-    const uint8_t * signs_packed_8  = (const uint8_t *) &signs_packed_32;
-
-    int sumi = 0;
+    int2 weights[4];
+    if constexpr (is_prepared) {
 #pragma unroll
-    for (int l0 = 0; l0 < 8; l0 += 2) {
-        const int2 grid_pos = make_int2(
-            iq3s_grid[qs[l0 + 0] | ((qh << (8 - l0)) & 0x100)],
-            iq3s_grid[qs[l0 + 1] | ((qh << (7 - l0)) & 0x100)]);
-
-        const int signs0 = __vcmpne4(((signs_packed_8[l0/2] & 0x03) << 7) | ((signs_packed_8[l0/2] & 0x0C) << 21), 0x00000000);
-        const int signs1 = __vcmpne4(((signs_packed_8[l0/2] & 0x30) << 3) | ((signs_packed_8[l0/2] & 0xC0) << 17), 0x00000000);
-
-        const int grid_l = __vsub4(grid_pos.x ^ signs0, signs0);
-        const int grid_h = __vsub4(grid_pos.y ^ signs1, signs1);
-
-        const int u0 = get_int_b4(bq8_1[iqs/2].qs, l0 + 0);
-        const int u1 = get_int_b4(bq8_1[iqs/2].qs, l0 + 1);
-
-        sumi = ggml_cuda_dp4a(grid_l, u0, sumi);
-        sumi = ggml_cuda_dp4a(grid_h, u1, sumi);
+        for (int l0 = 0; l0 < 8; l0 += 2) {
+            weights[l0/2] = vec_dot_iq3_s_signed_grid(qs, qh, signs_packed_8[l0/2], l0);
+        }
     }
+    const int ls = is_prepared ? 1 + 2*((bq3->scales[iqs/4] >> ((iqs << 1) & 0x04)) & 0x0F) : 0;
+    const float d0 = is_prepared ? __half2float(bq3->d) : 0.0f;
+#pragma unroll
+    for (int j = 0; j < ncols; ++j) {
+        if (!is_prepared || j < valid_cols) {
+            const block_q8_1 * y = bq8_1 + j*stride_y + iqs/2;
+            int sumi = 0;
+#pragma unroll
+            for (int l0 = 0; l0 < 8; l0 += 2) {
+                const int2 grid = is_prepared ? weights[l0/2] : vec_dot_iq3_s_signed_grid(qs, qh, signs_packed_8[l0/2], l0);
+                const int u0 = get_int_b4(y->qs, l0 + 0);
+                const int u1 = get_int_b4(y->qs, l0 + 1);
+                sumi = ggml_cuda_dp4a(grid.x, u0, sumi);
+                sumi = ggml_cuda_dp4a(grid.y, u1, sumi);
+            }
+            sumi *= is_prepared ? ls : 1 + 2*((bq3->scales[iqs/4] >> ((iqs << 1) & 0x04)) & 0x0F);
+            const float d = (is_prepared ? d0 : __half2float(bq3->d)) * __low2float(y->ds);
+            const float dot = d * sumi;
+            sum[j][0] = is_prepared ? sum[j][0] + dot : dot;
+        }
+    }
+}
 
-    sumi *= 1 + 2*((bq3->scales[iqs/4] >> ((iqs << 1) & 0x04)) & 0x0F);
-
-    const float d = __half2float(bq3->d) * __low2float(bq8_1[iqs/2].ds);
-    return d * sumi;
+static __device__ __forceinline__ float vec_dot_iq3_s_q8_1(
+        const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+    float sum[1][1];
+    vec_dot_iq3_s_q8_1<1>(vbq, bq8_1, kbx, iqs, 0, 1, sum);
+    return sum[0][0];
 }
 
 #define VDR_IQ1_S_Q8_1_MMVQ 1
