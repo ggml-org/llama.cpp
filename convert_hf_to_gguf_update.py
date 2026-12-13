@@ -170,6 +170,7 @@ models = [
     {"name": "inkling2",         "tokt": TOKENIZER_TYPE.BPE, "repo": "https://huggingface.co/thinkingmachines/Inkling-2-Small", },
     {"name": "domyn-edge",       "tokt": TOKENIZER_TYPE.BPE, "repo": "https://huggingface.co/domyn/Domyn-Edge-Teacher-IF", },
     {"name": "raon",             "tokt": TOKENIZER_TYPE.BPE, "repo": "https://huggingface.co/KRAFTON/Raon-1-mini-preview", },
+    {"name": "bilge",            "tokt": TOKENIZER_TYPE.BPE, "repo": "https://huggingface.co/BILGEM-AI/Bilge-9B-base", },
 ]
 
 # some models are known to be broken upstream, so we will skip them as exceptions
@@ -211,6 +212,8 @@ pre_computed_hashes = [
     {"name": "spark2_5", "tokt": TOKENIZER_TYPE.BPE, "repo": "https://huggingface.co/XHToken/Spark-X2.5-1.7B", "chkhsh": "0a766d034107bc736a3f2dc4968fd62e54a3570f1454443e0c5a4cc6bd7941ed"},
     # k2-horizon variants
     {"name": "k2-horizon", "tokt": TOKENIZER_TYPE.BPE, "repo": "https://huggingface.co/IFM/K2-Horizon-0.9B", "chkhsh": "1f9825a388f700a6b591722f17d470cbbcf10973ece35d2fd14239a14110ae1a"},
+    # MiniMind (jingyaogong/minimind-3): standard ByteLevel BPE with GPT-2 regex - same pre-tokenizer as gpt-2
+    {"name": "gpt-2", "tokt": TOKENIZER_TYPE.BPE, "repo": "https://huggingface.co/jingyaogong/minimind-3", "chkhsh": "a39372c92460bbbac950b7bc25ddc61768b9aa10ae4bd07d3336ef66f6b9fd41"},
 ]
 
 

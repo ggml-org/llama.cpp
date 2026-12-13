@@ -54,10 +54,23 @@ void llama_model_dflash::load_arch_hparams(llama_model_loader & ml) {
     }
 
     if (!ml.get_arr(LLM_KV_TARGET_LAYERS, target_layer_ids, false)) {
-        throw std::runtime_error("DFlash model requires 'target_layers' in GGUF metadata");
+        throw std::runtime_error("DFlash requires 'target_layers' in GGUF metadata");
+    }
+    if (target_layer_ids.empty()) {
+        throw std::runtime_error("DFlash 'target_layers' is empty");
+    }
+    for (const auto & id : target_layer_ids) {
+        if (id < 0) {
+            throw std::runtime_error(format("DFlash 'target_layers' has a negative entry %d", id));
+        }
     }
 
-    hparams.n_embd_inp_enc_impl = (uint32_t) target_layer_ids.size() * hparams.n_embd;
+    // the cast below must not wrap
+    const uint64_t n_embd_inp_enc = (uint64_t) target_layer_ids.size() * hparams.n_embd;
+    if (n_embd_inp_enc == 0 || n_embd_inp_enc > UINT32_MAX) {
+        throw std::runtime_error("DFlash encoder input width is out of range");
+    }
+    hparams.n_embd_inp_enc_impl = (uint32_t) n_embd_inp_enc;
 
     std::string layers;
     const char * sep = "";

@@ -7,6 +7,8 @@ from websockets.sync.client import connect, ClientConnection
 from websockets.sync.connection import Connection
 from utils import *
 
+pytestmark = pytest.mark.reuse_server
+
 server: ServerProcess
 
 
@@ -364,6 +366,7 @@ def test_transcription_session():
 #
 
 @pytest.mark.parametrize("path", ["/v1/realtime", "/v1/realtime?intent=transcription"])
+@pytest.mark.fresh_server
 def test_realtime_disconnect_frees_slot(path: str):
     server.n_slots = 1
     server.start()
@@ -381,6 +384,7 @@ def test_realtime_disconnect_frees_slot(path: str):
     assert res.status_code == 200
 
 
+@pytest.mark.fresh_server
 def test_realtime_router():
     global server
     model = server.model_hf_repo
@@ -394,6 +398,7 @@ def test_realtime_router():
         assert recv_until(ws, "response.done")[-1]["response"]["status"] == "completed"
 
 
+@pytest.mark.fresh_server
 def test_realtime_sleep():
     server.sleep_idle_seconds = 1
     server.start()

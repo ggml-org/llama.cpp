@@ -180,7 +180,12 @@ class MetricsTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn('Occupancy [waves/SIMD]: 5 -> 4, VGPRs: 64 -> 96 (REGRESSION)', output)
         self.assertIn('1 blocking regression(s), 0 warning(s)', output)
-        self.assertIn('occupancy\tsame\twkv.cu:69\t5\t4\tregression', tsv.read_text())
+        self.assertIn('occupancy\tsame\twkv.cu:69\t5\t4\tregression\tVGPRs: 64 -> 96', tsv.read_text())
+        report = self.root / 'report.md'
+        meta, rows = metrics.read_deltas(tsv)
+        metrics.write_report(report, meta, rows)
+        self.assertIn('| Location | Kernel | Baseline | PR | Reason |', report.read_text())
+        self.assertIn('| wkv.cu:69 | `same` | 5 | 4 | VGPRs: 64 -> 96 |', report.read_text())
 
     def test_occupancy_drop_with_fewer_vgprs_warns(self):
         write_records(self.base, 'a.opt.yaml', {'same': {'Occupancy': 5, 'NumVGPR': 96}})
@@ -388,6 +393,67 @@ class MetricsTests(unittest.TestCase):
         write_records(self.pr, 'a.opt.yaml', {'same': {'Occupancy': 'invalid'}})
         with self.assertRaisesRegex(ValueError, 'Invalid Occupancy value'):
             metrics.parse_remarks(self.pr)
+
+    def test_scratch_size_changes_are_non_blocking(self):
+        write_records(self.base, 'a.opt.yaml', {'new_scratch': {'ScratchSize': 0},
+                                                'more': {'ScratchSize': 64},
+                                                'less': {'ScratchSize': 128},
+                                                'removed_scratch': {'ScratchSize': 128},
+                                                'same': {'ScratchSize': 64}})
+        write_records(self.pr, 'a.opt.yaml', {'new_scratch': {'ScratchSize': 16},
+                                              'more': {'ScratchSize': 128},
+                                              'less': {'ScratchSize': 64},
+                                              'removed_scratch': {'ScratchSize': 0},
+                                              'same': {'ScratchSize': 64}})
+        tsv = self.root / 'diff.tsv'
+        report = self.root / 'report.md'
+        code, output = self.compare(dump=tsv)
+        self.assertEqual(code, 0)
+        self.assertIn('0 blocking regression(s), 2 warning(s)', output)
+        self.assertIn('Scratch size [bytes/lane]: 0 -> 16 (WARNING)', output)
+        self.assertIn('Scratch size [bytes/lane]: 128 -> 0 (improved)', output)
+        self.assertNotIn('same - Scratch size', output)
+        meta, rows = metrics.read_deltas(tsv)
+        metrics.write_report(report, meta, rows)
+        self.assertIn('## Scratch size [bytes/lane] warnings (2)', report.read_text())
+        self.assertIn('## Scratch size [bytes/lane] improvements (2)', report.read_text())
+
+    def test_scratch_size_uses_worst_value_and_skips_missing_remarks(self):
+        write_records(self.base, 'a.opt.yaml', {'same': {'ScratchSize': 16}, 'missing': {'Occupancy': 5}})
+        write_records(self.base, 'b.opt.yaml', {'same': {'ScratchSize': 64}})
+        write_records(self.pr, 'a.opt.yaml', {'same': {'ScratchSize': 32}, 'missing': {'Occupancy': 5, 'ScratchSize': 32}})
+        code, output = self.compare()
+        self.assertEqual(code, 0)
+        self.assertIn('Scratch size [bytes/lane]: 64 -> 32 (improved)', output)
+        self.assertNotIn('missing - Scratch size', output)
+
+    def test_scratch_size_does_not_override_blocking_spill_regression(self):
+        write_records(self.base, 'a.opt.yaml', {'same': {'ScratchSize': 64, 'VGPRSpill': 0}})
+        write_records(self.pr, 'a.opt.yaml', {'same': {'ScratchSize': 0, 'VGPRSpill': 1}})
+        code, output = self.compare()
+        self.assertEqual(code, 1)
+        self.assertIn('VGPRs Spill: 0 -> 1 (REGRESSION)', output)
+        self.assertIn('Scratch size [bytes/lane]: 64 -> 0 (improved)', output)
+
+    def test_scratch_size_for_added_and_removed_kernels(self):
+        write_records(self.base, 'a.opt.yaml', {'removed': {'ScratchSize': 64}})
+        write_records(self.pr, 'a.opt.yaml', {'added': {'ScratchSize': 32}})
+        tsv = self.root / 'diff.tsv'
+        report = self.root / 'report.md'
+        code, _ = self.compare(dump=tsv)
+        self.assertEqual(code, 0)
+        meta, rows = metrics.read_deltas(tsv)
+        metrics.write_report(report, meta, rows)
+        self.assertIn('| wkv.cu:69 | `added` |  |  |  | 32 |', report.read_text())
+        self.assertIn('| wkv.cu:69 | `removed` |  |  |  | 64 |', report.read_text())
+
+    def test_report_accepts_legacy_tsv_without_detail(self):
+        tsv = self.root / 'diff.tsv'
+        report = self.root / 'report.md'
+        tsv.write_text('metric\tkernel\tlocation\tbaseline\tpr\tstatus\noccupancy\tsame\twkv.cu:69\t5\t4\tregression\n')
+        meta, rows = metrics.read_deltas(tsv)
+        metrics.write_report(report, meta, rows)
+        self.assertIn('| wkv.cu:69 | `same` | 5 | 4 |  |', report.read_text())
 
 
 if __name__ == '__main__':

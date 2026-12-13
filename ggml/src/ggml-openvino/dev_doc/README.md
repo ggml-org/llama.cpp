@@ -15,6 +15,7 @@ Contents:
 - [Where to change what](#where-to-change-what)
 - [Source layout](#source-layout)
 - [Weight layouts](#weight-layouts)
+- [MXFP4 expert weights](#mxfp4-expert-weights)
 - [Compiled model cache](#compiled-model-cache)
 - [KV cache binding](#kv-cache-binding)
 - [Cacheless graphs on the NPU](#cacheless-graphs-on-the-npu)
@@ -63,9 +64,9 @@ infer() -> replay writeback (query_state) -> ggml tensors
 - With `GGML_OPENVINO_COMPILED_MODEL_CACHE_DIR`, a matching fingerprint imports the blob instead of converting and compiling the graph. See [Compiled model cache](#compiled-model-cache).
 - `FrontEnd::convert()` runs a `TranslateSession`, which builds an `ov::Model`. `translate_graph()` calls one translator for each node, then `apply_transformations()` runs the pass pipeline of the device.
 - `core.compile_model()` compiles the model. With a cache directory, the backend exports the blob and its manifest.
-- The backend binds the ggml buffers as input and output tensors. On the GPU, the backend buffers are USM device allocations, which the plugin uses in place. Small host tensors go through USM host staging tensors.
+- The backend binds the ggml buffers as input and output tensors. On the GPU (stateless), the KV and recurrent cache buffers (`cache_*`) and the MTP feature buffers are USM device allocations, which the plugin uses in place. Weight and compute buffers stay in host memory; the GPU plugin keeps its own device copy of the weights. Small host inputs (up to 4 MiB) go through USM host staging tensors.
 - After `infer()`, the backend copies the replay cache states back to the ggml banks. See [Replay graph contract](QWEN-MTP.md#replay-graph-contract).
-- The static path follows the same stages. It compiles a prefill model with a fixed chunk (`GGML_OPENVINO_PREFILL_CHUNK_SIZE`) and one or more decode models. A cacheless graph (BERT-style embedding and reranking models) has no decode model; its chunk is its token count. See [KV cache binding](#kv-cache-binding), [Cacheless graphs on the NPU](#cacheless-graphs-on-the-npu) and [KV-only prefill](#kv-only-prefill).
+- The static path follows the same stages, except the shared compiled-model cache: each backend context keeps its own static models. It compiles a prefill model with a fixed chunk (`GGML_OPENVINO_PREFILL_CHUNK_SIZE`) and one or more decode models. A cacheless graph (BERT-style embedding and reranking models) has no decode model; its chunk is its token count. See [KV cache binding](#kv-cache-binding), [Cacheless graphs on the NPU](#cacheless-graphs-on-the-npu) and [KV-only prefill](#kv-only-prefill).
 
 ## Where to change what
 
@@ -125,6 +126,7 @@ Backend files, relative to `ggml/src/ggml-openvino/`:
 | `openvino/op_table.cpp` | `get_supported_ops()`: GGML op name to translator |
 | `openvino/translate_session.cpp` | `translate_graph()`: model construction, sampling aliases, replay `Assign` sinks; `apply_transformations()` |
 | `openvino/recurrent_replay_fusion.cpp` | `RecurrentReplayFusion`: GGML replay group recognition and standard-op replay translation |
+| `openvino/paged_gdn_fusion.cpp` | `PagedGdnFusion`: plain GDN on `PagedGatedDeltaNet`; `prepare_paged_gdn_banks()`: bank resets and row moves before the inference |
 | `openvino/utils.cpp` | Helpers for the translators: view inputs, KQ masks, RoPE sin/cos, compressed row gather |
 | `openvino/op/` | One translator for each GGML op. `recurrent_replay_graph.hpp` emits the replay pattern. |
 | `openvino/pass/` | OpenVINO graph passes, for example `keep_cache_results.cpp` for the KV-only prefill |
@@ -137,9 +139,12 @@ Local copies of internal OpenVINO declarations. The linked OpenVINO runtime prov
 | Backend file | OpenVINO file |
 |---|---|
 | `openvino/op/gather_matmul.hpp` | `<tf>/ov_ops/gather_matmul.hpp` |
+| `openvino/op/gather_matmul_compressed.hpp` | `<tf>/ov_ops/gather_matmul_compressed.hpp` |
 | `openvino/op/moe_compressed.hpp` | `src/core/dev_api/openvino/op/moe.hpp`, `<tf>/ov_ops/moe_compressed.hpp` |
 | `openvino/op/selective_ssm.hpp` | `src/core/dev_api/openvino/op/selective_ssm.hpp` |
 | `openvino/op/gated_delta_net.hpp` | `src/core/dev_api/openvino/op/gated_delta_net.hpp` |
+| `openvino/op/paged_gated_delta_net.hpp` | `src/core/dev_api/openvino/op/paged_gated_delta_net.hpp` |
+| `openvino/aligned_buffer.hpp` | `src/core/dev_api/openvino/runtime/aligned_buffer.hpp`, `src/core/dev_api/openvino/runtime/shared_buffer.hpp` |
 | `openvino/pass/mark_dequantization_subgraph.h` | `<tf>/transformations/low_precision/mark_dequantization_subgraph.hpp` |
 | `openvino/pass/mark_decompression_convert_constant_folding.h` | `<tf>/transformations/fp16_compression/mark_decompression_convert_constant_folding.hpp` |
 | `openvino/rt_info/weightless_caching_attributes.hpp` | `src/core/dev_api/openvino/core/rt_info/weightless_caching_attributes.hpp` |
@@ -162,14 +167,16 @@ All devices:
 
 - `FP16` and `BF16` tensors are used as they are.
 - A quantized token embedding (`token_embd.weight`) and output weight (`output.weight`) are converted to `Q8_0_C`, except `Q2_0`.
-- `Q2_0` tensors stay 2-bit, with one scale per 64 weights, also for the token embedding and output weight. A `Q2_0` tensor that stores each scale twice (from a group-128 checkpoint) loads at group 128.
-- `MXFP4` MoE expert tensors stay packed, with one E8M0 scale per 32 weights.
+- `Q2_0` tensors stay 2-bit, with one scale per 64 weights, also for the token embedding and output weight. A `Q2_0` tensor that stores each scale twice (from a group-128 checkpoint) loads at group 128. On the GPU with OpenVINO 2026.x, the graph unpacks `Q2_0` weights to 4 bits (twice the memory), except ternary group-128 weights, because the GPU plugin's 2-bit matmul fails in multi-token graphs.
+- `MXFP4` MoE expert tensors stay packed, with one E8M0 scale per 32 weights. On the GPU, `GGML_OPENVINO_ENABLE_MXFP4_GATHER_MATMUL=1` splits them into planes: see [MXFP4 expert weights](#mxfp4-expert-weights).
 
 CPU and GPU:
 
 - By default, `Q4_0`, `Q4_1`, `Q4_K` and `Q8_0` tensors keep their layout: weights, scales and zero points are extracted directly. `q4_sym128_all` and `q4_asym64_all` of `GGML_OPENVINO_REQUANT_KQUANT` requantize `Q4_K`; `q4_asym64_all` also requantizes `Q8_0`, `Q5_0` and `Q5_1` to `Q4_1_64`.
 - By default, `Q5_0` and `Q5_1` tensors become 8-bit values with the same scales per 32 weights (`Q5_1` also keeps its zero points).
 - `Q5_K` and `Q6_K` tensors are converted to `Q8_0_C`. `GGML_OPENVINO_REQUANT_KQUANT` selects a 4-bit layout instead, or `native`, which keeps 8-bit values with the scales per 32 (`Q5_K`) or 16 (`Q6_K`) weights. Values: [Advanced tuning](../../../../docs/backend/OPENVINO.md#advanced-tuning).
+- `Q3_K` tensors keep their values (in [-4, 3], stored as 4-bit) with one scale per 16 weights. `q4_sym128_all` gives `Q4_0_128` and `q4_asym64_all` gives `Q4_1_64`.
+- `IQ4_NL`, `IQ4_XS`, `IQ3_XXS` and `IQ3_S` tensors are converted to `Q4_1_64` (`Q8_0_C` when the row width is not a multiple of 64). `q4_sym128_all` gives `Q4_0_128`. `native` keeps the exact 8-bit values from the lookup tables, with one scale per 32 weights.
 - MoE expert tensors in `Q5_0`, `Q5_1` or `Q8_0`: `q4_sym128` and `q4_sym128_all` give `Q4_0_64`, and `q4_asym64` and `q4_asym64_all` give `Q4_1_64`.
 
 GPU:
@@ -194,6 +201,14 @@ Layout names:
 - `Q4_0_C`: 4-bit, symmetric, one scale per row.
 - `Q4_1_64`: 4-bit, asymmetric, one scale and one zero point per 64 weights.
 
+## MXFP4 expert weights
+
+With `GGML_OPENVINO_ENABLE_MXFP4_GATHER_MATMUL=1` (GPU only), MXFP4 expert weights are extracted once during loading into backend-buffer planes: 16 bytes of adjacent F4 pairs and one F32 scale (4 bytes) per 32 weights, with an aligned scale-plane offset. The raw 17-byte blocks are not retained in the regular backend weight buffer. The fallback graph and GPU conversion pass share these planes; the pass only creates Constant views and graph nodes, without allocating or converting weight data.
+
+Non-backend weights and self-contained-blob paths that preserve raw bytes still require separate extracted storage. Source GGUF mappings can also remain mapped; load-time extraction does not unmap those files.
+
+Without it, and on the CPU and the NPU, the backend keeps the raw 17-byte blocks, and `MUL_MAT_ID` decodes the selected experts with lookup tables. On the GPU, a `MUL_MAT_ID` whose decoded experts would exceed 1 GiB runs on the CPU backend.
+
 ## Compiled model cache
 
 `GGML_OPENVINO_COMPILED_MODEL_CACHE_DIR` exports compiled graphs. This section covers the internals. Commands: [Compiled model cache](COOKBOOK.md#compiled-model-cache). Cache-only requirements and the settings that must match between runs: [CPU and GPU](COOKBOOK.md#cpu-and-gpu).
@@ -203,7 +218,7 @@ Layout names:
 - Each backend context keeps its decoders and infer requests by `graph_key` (`utils.h`).
 - `graph_key` holds the node and leaf counts, the names of the first and last nodes, and markers: F32 MatMul precision guards, sampler rows, output flags, weight allocation IDs, and the input shapes of static or unqualified image graphs.
 - `graph_key` does not hold the external inputs. `GGML_OPENVINO_FULL_GRAPH_KEY=1` adds them, for two graphs that could share a key ([In-process graph cache](OpenVINO-ENV-VARS.md#in-process-graph-cache)).
-- On a miss, the backend looks up the shared compiled-model cache of the process. Its key is the fingerprint when a cache directory is set, otherwise `compiled_graph_key()`: topology, layouts, op parameters, constant extra inputs and weight allocation IDs.
+- On a miss, the dynamic path looks up the shared compiled-model cache of the process. Its key is the fingerprint when a cache directory is set, otherwise `compiled_graph_key()`: topology, layouts, op parameters, constant extra inputs and weight allocation IDs.
 
 ### Cache entries
 
@@ -216,6 +231,7 @@ Layout names:
 
 - CPU and GPU: each blob holds its weights, so it can approach the model size for each compiled graph. Import still reads the blob and initializes the device.
 - NPU: weightless blobs plus one shared weights file. Graphs without a KV cache (cacheless graphs) compile without NPUW, so the NPU does not cache them.
+- NPU: a weightless blob that fails to import is removed with its manifest, and the next run builds it again. An import that runs out of host or device memory keeps the entry, and the error names the blob.
 - Compatible prefill and decode graphs share one blob and manifest. A graph with different ports or incompatible shapes gets an exact entry instead (`compiled_graph_key()` with the disk-cache form).
 - The backend writes the blob and the manifest to temporary files, then renames the blob first and the manifest last. So an interrupted export is not a cache hit.
 - Changing only the dynamic token or KV sizes does not require a new entry.
@@ -227,10 +243,10 @@ Layout names:
 - `ggml_openvino_model_fingerprint()` (`model-cache.cpp`) hashes a version number, the graph signature, the raw values of `cache_settings[]`, a few more variables, the topology and output flags, the weights (source identity), the device, the model parameters, `extra_cfg` and the OpenVINO version.
 - `cache_settings[]` (`model-cache.cpp`) lists the variables whose raw value is part of the key, including set versus unset.
 - `ggml_openvino_model_cache_extra_cfg()` (`utils.cpp`) adds effective values, for example `GGML_OPENVINO_ENABLE_KV_4D` and `GGML_OPENVINO_ROPE_SINCOS`, whose default depends on the OpenVINO version or the device. On the NPU it also adds the weight layout of `GGML_OPENVINO_NPU_REQUANT_POLICY` and whether `Q8_0` weights stay 8-bit.
-- The fingerprint also holds whether `GGML_OPENVINO_PROFILING` is `2` or more, the value of `GGML_OPENVINO_DEBUG_NODE` and, on GPU, `GGML_OPENVINO_MOE_OP=0`.
+- The fingerprint also holds whether `GGML_OPENVINO_PROFILING` is `2` or more, the value of `GGML_OPENVINO_DEBUG_NODE` and, on GPU, `GGML_OPENVINO_MOE_OP=0` and `GGML_OPENVINO_ENABLE_MXFP4_GATHER_MATMUL=1`.
 - It also holds the effective GDN decompose chunk (`0` when the decomposition is off).
-- For NPU graphs with `GATED_DELTA_NET`, it also holds the GDN q pre-scale factor (`GGML_OPENVINO_GDN_Q_SCALE`, `0` when off). It also holds whether the backend selects the `PLUGIN` compiler for the graph, which it does when `NPU_COMPILER_TYPE` is not set.
-- NPU static graphs also mix `static_cache_base_extra()` (`utils.cpp`) into the key: `GGML_OPENVINO_NPU_TOKEN_EMBD_QUANT`, the `GGML_OPENVINO_KV_SLICE` window base, head-major KV (`GGML_OPENVINO_NPU_KV_ON_DEMAND`), KV-only prefill, the weightless weights bank, `GGML_OPENVINO_NPU_CONFIG` and the other NPU property variables.
+- For NPU graphs with `GATED_DELTA_NET`, it also holds the GDN q pre-scale factor (`GGML_OPENVINO_GDN_Q_SCALE`, `0` when off). It also holds whether the backend selects the `PLUGIN` compiler for the graph, which it does when neither `GGML_OPENVINO_NPU_COMPILER_TYPE` nor `NPU_COMPILER_TYPE` in `GGML_OPENVINO_NPU_CONFIG` sets the compiler type.
+- NPU static graphs also mix `static_cache_base_extra()` (`utils.cpp`) into the key: `GGML_OPENVINO_NPU_TOKEN_EMBD_QUANT`, the `GGML_OPENVINO_KV_SLICE` window base, head-major KV (`GGML_OPENVINO_NPU_KV_ON_DEMAND`), KV-only prefill, the weightless weights bank, `GGML_OPENVINO_NPU_CONFIG` and the other NPU property variables, and `GGML_OPENVINO_NPU_MOE_DEVICE_ROUTED` when set. Decode graphs also hold whether `NPUW_UNFOLD_IREQS` is set (`GGML_OPENVINO_NPU_DECODE_UNFOLD`).
 - Rule: a setting that changes the converted or compiled graph goes into `cache_settings[]` (raw value) or `extra_cfg` (effective value). Otherwise a run with another value imports a wrong blob.
 - Rule: a translation change that makes old blobs wrong for the same key increases the version in `ggml_openvino_model_fingerprint()`. Add a comment line that names the change, as the existing lines do.
 
@@ -253,7 +269,7 @@ Layout names:
 ### Import limits
 
 - The manifest records the OpenVINO build.
-- The CPU plugin cannot import MoE graphs with `GatherMatmul` ops. The backend writes no blob for them (`ggml_openvino_cpu_blob_importable()`). `MXFP4` MoE graphs do not use `GatherMatmul`.
+- The CPU plugin cannot import MoE graphs with `GatherMatmul` ops. The backend writes no blob for them (`ggml_openvino_cpu_blob_importable()`). On the CPU, `MXFP4` MoE graphs do not use `GatherMatmul` (the MXFP4 GatherMatmul path is GPU only).
 
 ## KV cache binding
 
@@ -373,4 +389,4 @@ Image input is experimental. Supported models and limits: [Known Limitations](..
 - **Static path**: NPU execution, or any device with `GGML_OPENVINO_FORCE_STATIC=1`. Shapes are fixed: a prefill model with a fixed chunk and decode models, or one model per token count for a cacheless graph.
 - **Stateless**: the default execution. The KV cache and the recurrent state stay in ggml buffers, which the backend binds as model inputs and outputs. Stateful execution (deprecated) keeps the KV cache inside the OpenVINO model.
 - **UD**: Unsloth Dynamic, the quantization recipe of the Unsloth GGUF files.
-- **USM**: Unified Shared Memory, the Intel OpenCL extension for device, host and shared allocations. The GPU buffers of the backend are USM device allocations.
+- **USM**: Unified Shared Memory, the Intel OpenCL extension for device, host and shared allocations. On the GPU, the backend allocates the KV and recurrent cache buffers as USM device memory.
