@@ -244,6 +244,21 @@ public:
         ids.resize((size_t) n_ids);
 
         std::vector<std::vector<float>> prompt;
+
+        // optional instruct block, plain text rows (no codec_pad) placed before the role tokens,
+        // same as upstream: "<|im_start|>user\n{instruct}<|im_end|>\n"
+        if (inp->instruct && inp->instruct[0]) {
+            const std::string ins = "<|im_start|>user\n" + std::string(inp->instruct) + "<|im_end|>\n";
+            std::vector<llama_token> ins_ids(ins.size() + 16);
+            const int n_ins = llama_tokenize(vocab, ins.c_str(), (int32_t) ins.size(), ins_ids.data(),
+                                             (int32_t) ins_ids.size(), false, true);
+            if (n_ins <= 0) {
+                LOG_ERR("mtmd_helper_gen_audio: instruct tokenization failed\n");
+                return 1;
+            }
+            for (int i = 0; i < n_ins; i++) prompt.push_back(row(ins_ids[(size_t) i]));
+        }
+
         for (int i = 0; i < 3; i++) prompt.push_back(row(ids[(size_t) i]));
         prompt.push_back(sum_row(tts_pad, c_think));
         prompt.push_back(sum_row(tts_pad, c_think_b));
@@ -506,7 +521,7 @@ private:
     llama_token tts_eos    = LLAMA_TOKEN_NULL;
     std::unordered_map<llama_token, std::vector<float>> tok_embd_rows;
 
-    // must match hparams.wav_tfm_swa hardcoded in clip.cpp
+    // must match hparams.wav_tfm_swa hardcoded in mtmd-model.cpp
     size_t window_frames = 72;
 
     // per-generation state, cleared by reset()
@@ -2303,7 +2318,7 @@ private:
     // repetition-aware sampling: if a semantic draw repeats one of the last ras_window main tokens, draw again with fixed settings
     static constexpr size_t ras_window = 16;
     static constexpr size_t n_cb       = 10;
-    // codebook tower KV rows (clip_graph_drama3_gen::n_pos_max): one per prompt row but the last, one per frame
+    // codebook tower KV rows (mtmd_graph_drama3_gen::n_pos_max): one per prompt row but the last, one per frame
     static constexpr size_t n_tower_rows = 4096;
     // frames per codec call when streaming (0.33 s)
     static constexpr size_t stream_frames = 7;
