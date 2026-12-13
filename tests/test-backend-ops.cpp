@@ -3202,21 +3202,30 @@ struct test_argmax : public test_case {
     const ggml_type type;
     const std::array<int64_t, 4> ne;
     const bool neg_inf;
+    const bool non_cont;
 
     std::string vars() override {
-        return VARS_TO_STR3(type, ne, neg_inf);
+        return VARS_TO_STR4(type, ne, neg_inf, non_cont);
     }
 
     test_argmax(ggml_type type = GGML_TYPE_F32,
             std::array<int64_t, 4> ne = {10, 100, 1, 1},
-            bool neg_inf = false)
-        : type(type), ne(ne), neg_inf(neg_inf) {}
+            bool neg_inf = false,
+            bool non_cont = false)
+        : type(type), ne(ne), neg_inf(neg_inf), non_cont(non_cont) {}
 
     bool run_whole_graph() override { return neg_inf; }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
-        ggml_tensor * a = ggml_new_tensor(ctx, type, 4, ne.data());
+        ggml_tensor * a = non_cont
+            ? ggml_new_tensor_2d(ctx, type, ne[0]*2, ne[1])
+            : ggml_new_tensor(ctx, type, 4, ne.data());
         ggml_set_name(a, "a");
+
+        if (non_cont) {
+            a = ggml_view_2d(ctx, a, ne[0], ne[1], a->nb[1], 0);
+            ggml_set_name(a, "view_of_a");
+        }
 
         ggml_tensor * out = ggml_argmax(ctx, a);
         ggml_set_name(out, "out");
@@ -3228,6 +3237,9 @@ struct test_argmax : public test_case {
         std::random_device rd;
         std::default_random_engine rng(rd());
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->view_src != NULL || t->op != GGML_OP_NONE) {
+                continue;
+            }
             if (neg_inf && strcmp(t->name, "a") == 0) {
                 std::vector<float> data(ggml_nelements(t), -INFINITY);
                 ggml_backend_tensor_set(t, data.data(), 0, data.size() * sizeof(float));
@@ -11427,27 +11439,43 @@ struct test_flash_attn_ext_bias_indexed : public test_case {
 struct test_cross_entropy_loss : public test_case {
     const ggml_type type;
     const std::array<int64_t, 4> ne;
+    const bool non_cont;
 
     std::string vars() override {
-        return VARS_TO_STR2(type, ne);
+        return VARS_TO_STR3(type, ne, non_cont);
     }
 
     test_cross_entropy_loss(ggml_type type = GGML_TYPE_F32,
-            std::array<int64_t, 4> ne = {10, 5, 4, 3})
-        : type(type), ne(ne) {}
+            std::array<int64_t, 4> ne = {10, 5, 4, 3},
+            bool non_cont = false)
+        : type(type), ne(ne), non_cont(non_cont) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
-        ggml_tensor * logits = ggml_new_tensor(ctx, type, 4, ne.data());
+        ggml_tensor * logits = non_cont
+            ? ggml_new_tensor_2d(ctx, type, ne[0]*2, ne[1])
+            : ggml_new_tensor(ctx, type, 4, ne.data());
         ggml_set_param(logits);
         ggml_set_name(logits, "logits");
 
-        ggml_tensor * labels = ggml_new_tensor(ctx, type, 4, ne.data());
+        if (non_cont) {
+            logits = ggml_view_2d(ctx, logits, ne[0], ne[1], logits->nb[1], 0);
+            ggml_set_name(logits, "view_of_logits");
+        }
+
+        ggml_tensor * labels = non_cont
+            ? ggml_new_tensor_2d(ctx, type, ne[0], ne[1]*2)
+            : ggml_new_tensor(ctx, type, 4, ne.data());
         // The labels are assumed to be constant -> no gradients.
         ggml_set_name(labels, "labels");
 
         // Ensure labels add up to 1:
         labels = ggml_soft_max(ctx, labels);
         ggml_set_name(labels, "labels_normalized");
+
+        if (non_cont) {
+            labels = ggml_view_2d(ctx, labels, ne[0], ne[1], labels->nb[1]*2, 0);
+            ggml_set_name(labels, "view_of_labels");
+        }
 
         ggml_tensor * out = ggml_cross_entropy_loss(ctx, logits, labels);
         ggml_set_name(out, "out");
@@ -13880,6 +13908,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {1,     1, 1, 1}, true));
     test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {512,   4, 1, 1}, true));
     test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {5438,  3, 1, 1}, true));
+    test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {100,  10, 1, 1}, false, true));
+    test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {5438,  3, 1, 1}, false, true));
 
     for (int ne3 : {1, 3}) { // CUDA backward pass only supports ne3 == 1
         test_cases.emplace_back(new test_repeat(GGML_TYPE_F32, {10, 5, 4, ne3}, {1, 1, 1, 1}));
@@ -16534,6 +16564,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 
     test_cases.emplace_back(new test_cross_entropy_loss     (GGML_TYPE_F32, {   10, 5, 4, 3}));
     test_cases.emplace_back(new test_cross_entropy_loss     (GGML_TYPE_F32, {30000, 1, 1, 1}));
+    test_cases.emplace_back(new test_cross_entropy_loss     (GGML_TYPE_F32, {   10, 5, 1, 1}, true));
+    test_cases.emplace_back(new test_cross_entropy_loss     (GGML_TYPE_F32, {30000, 2, 1, 1}, true));
     test_cases.emplace_back(new test_cross_entropy_loss_back(GGML_TYPE_F32, {   10, 5, 4, 3}));
     test_cases.emplace_back(new test_cross_entropy_loss_back(GGML_TYPE_F32, {30000, 1, 1, 1}));
 
