@@ -1,6 +1,8 @@
 import pytest
 from utils import *
 
+pytestmark = pytest.mark.reuse_server
+
 server = ServerPreset.tinyllama_infill()
 
 @pytest.fixture(autouse=True)

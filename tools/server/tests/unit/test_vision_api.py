@@ -3,6 +3,8 @@ from utils import *
 import base64
 import requests
 
+pytestmark = pytest.mark.reuse_server
+
 server: ServerProcess
 
 def get_img_url(id: str) -> str:
