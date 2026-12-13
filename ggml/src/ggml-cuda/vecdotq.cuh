@@ -709,9 +709,10 @@ static __device__ __forceinline__ float vec_dot_q5_K_q8_1_impl_mmq(
 #define VDR_Q6_K_Q8_1_MMQ  8
 
 // contiguous v/x values
+template <bool is_prepared = false>
 static __device__ __forceinline__ float vec_dot_q6_K_q8_1_impl_mmvq(
     const int * __restrict__ vl, const int * __restrict__ vh, const int * __restrict__ u, const int8_t * __restrict__ scales,
-    const float & d, const float * __restrict__ d8) {
+    const float & d, const float * __restrict__ d8, const block_q8_1 * y = nullptr, const int iqs8 = 0) {
 
     float sumf = 0.0f;
 
@@ -720,17 +721,19 @@ static __device__ __forceinline__ float vec_dot_q6_K_q8_1_impl_mmvq(
         const int sc = scales[4*i];
 
         int sumi = 0;
+        const float d8i = is_prepared ? __low2float(y[2*i].ds) : d8[i];
 #pragma unroll
         for (int j = 0; j < VDR_Q6_K_Q8_1_MMVQ; ++j) {
+            const int uj = is_prepared ? get_int_b4(y[2*i].qs, iqs8 + j) : u[VDR_Q6_K_Q8_1_MMVQ*i + j];
             const int vil = (vl[j] >> (4*i)) & 0x0F0F0F0F;
             const int vih = ((vh[j] >> (4*i)) << 4) & 0x30303030;
 
-            // (vil | vih) - 32 for each byte, the - 32 is done by the second dp4a
-            sumi = ggml_cuda_dp4a(vil | vih,  u[VDR_Q6_K_Q8_1_MMVQ*i + j], sumi); // SIMD dot product
-            sumi = ggml_cuda_dp4a(0xE0E0E0E0, u[VDR_Q6_K_Q8_1_MMVQ*i + j], sumi);
+            // Subtract 32 from each weight byte through the second dp4a.
+            sumi = ggml_cuda_dp4a(vil | vih,  uj, sumi);
+            sumi = ggml_cuda_dp4a(0xE0E0E0E0, uj, sumi);
         }
 
-        sumf += d8[i] * (sumi * sc);
+        sumf += d8i * (sumi * sc);
     }
 
     return d*sumf;
@@ -1309,9 +1312,10 @@ static __device__ __forceinline__ float vec_dot_q5_K_q8_1(
     return sum[0][0];
 }
 
-static __device__ __forceinline__ float vec_dot_q6_K_q8_1(
-    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
-
+template <int ncols>
+static __device__ __forceinline__ void vec_dot_q6_K_q8_1(
+        const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int kbx, const int iqs,
+        const uint32_t stride_y, const int valid_cols, float (&sum)[ncols][1]) {
     const block_q6_K * bq6_K = (const block_q6_K *) vbq + kbx;
 
     const int bq8_offset = 2 * QR6_K * (iqs / (QI6_K/2)) + (iqs % (QI6_K/2)) / (QI6_K/4);
@@ -1328,19 +1332,35 @@ static __device__ __forceinline__ float vec_dot_q6_K_q8_1(
 
     const int8_t * scales = bq6_K->scales + scale_offset;
 
-    int    u[VDR_Q6_K_Q8_1_MMVQ*QR6_K];
-    float d8[QR6_K];
+    if constexpr (ncols == 1) {
+        int    u[VDR_Q6_K_Q8_1_MMVQ*QR6_K];
+        float d8[QR6_K];
 
 #pragma unroll
-    for (int i = 0; i < QR6_K; ++i) {
+        for (int i = 0; i < QR6_K; ++i) {
 #pragma unroll
-        for (int j = 0; j < VDR_Q6_K_Q8_1_MMVQ; ++j) {
-            u[VDR_Q6_K_Q8_1_MMVQ*i + j] = get_int_b4(bq8_1[bq8_offset + 2*i].qs, iqs % QI8_1 + j);
+            for (int j = 0; j < VDR_Q6_K_Q8_1_MMVQ; ++j) {
+                u[VDR_Q6_K_Q8_1_MMVQ*i + j] = get_int_b4(bq8_1[bq8_offset + 2*i].qs, iqs % QI8_1 + j);
+            }
+            d8[i] = __low2float(bq8_1[bq8_offset + 2*i].ds);
         }
-        d8[i] = __low2float(bq8_1[bq8_offset + 2*i].ds);
+        sum[0][0] = vec_dot_q6_K_q8_1_impl_mmvq(vl, vh, u, scales, bq6_K->d, d8);
+    } else {
+        const float d = __half2float(bq6_K->d);
+#pragma unroll
+        for (int j = 0; j < ncols; ++j) {
+            if (j < valid_cols) {
+                sum[j][0] += vec_dot_q6_K_q8_1_impl_mmvq<true>(vl, vh, nullptr, scales, d, nullptr, bq8_1 + j*stride_y + bq8_offset, iqs % QI8_1);
+            }
+        }
     }
+}
 
-    return vec_dot_q6_K_q8_1_impl_mmvq(vl, vh, u, scales, bq6_K->d, d8);
+static __device__ __forceinline__ float vec_dot_q6_K_q8_1(
+        const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+    float sum[1][1];
+    vec_dot_q6_K_q8_1<1>(vbq, bq8_1, kbx, iqs, 0, 1, sum);
+    return sum[0][0];
 }
 
 #define VDR_IQ2_XXS_Q8_1_MMVQ 2
