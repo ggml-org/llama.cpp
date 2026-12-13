@@ -235,6 +235,48 @@ static void llama_token_data_find_min_max_logit(
     min_finite = _mm_cvtss_f32(vmin);
 
     has_ninf = _mm_movemask_ps(vninf) != 0;
+#else
+    float max0 = -INFINITY, max1 = -INFINITY, max2 = -INFINITY, max3 = -INFINITY;
+    float min0 =  INFINITY, min1 =  INFINITY, min2 =  INFINITY, min3 =  INFINITY;
+    bool ninf0 = false, ninf1 = false, ninf2 = false, ninf3 = false;
+    bool nan0  = false, nan1  = false, nan2  = false, nan3  = false;
+    for (; i + 4 <= n; i += 4) {
+        const float v0 = data[i + 0].logit;
+        const float v1 = data[i + 1].logit;
+        const float v2 = data[i + 2].logit;
+        const float v3 = data[i + 3].logit;
+        max0 = v0 > max0 ? v0 : max0;
+        max1 = v1 > max1 ? v1 : max1;
+        max2 = v2 > max2 ? v2 : max2;
+        max3 = v3 > max3 ? v3 : max3;
+        nan0 |= (v0 != v0);
+        nan1 |= (v1 != v1);
+        nan2 |= (v2 != v2);
+        nan3 |= (v3 != v3);
+        const bool ni0 = (v0 == -INFINITY);
+        const bool ni1 = (v1 == -INFINITY);
+        const bool ni2 = (v2 == -INFINITY);
+        const bool ni3 = (v3 == -INFINITY);
+        ninf0 |= ni0;
+        ninf1 |= ni1;
+        ninf2 |= ni2;
+        ninf3 |= ni3;
+        const float f0 = ni0 ? INFINITY : v0;
+        const float f1 = ni1 ? INFINITY : v1;
+        const float f2 = ni2 ? INFINITY : v2;
+        const float f3 = ni3 ? INFINITY : v3;
+        min0 = f0 < min0 ? f0 : min0;
+        min1 = f1 < min1 ? f1 : min1;
+        min2 = f2 < min2 ? f2 : min2;
+        min3 = f3 < min3 ? f3 : min3;
+    }
+    if (nan0 | nan1 | nan2 | nan3) {
+        max_l = NAN;
+        return;
+    }
+    max_l      = std::max(std::max(max0, max1), std::max(max2, max3));
+    min_finite = std::min(std::min(min0, min1), std::min(min2, min3));
+    has_ninf   = ninf0 | ninf1 | ninf2 | ninf3;
 #endif
 
     for (; i < n; ++i) {
@@ -297,6 +339,20 @@ static bool llama_token_data_for_each_ge(const llama_token_data * data, size_t n
         if ((mask & 2) && !on_match(data[i + 1])) return false;
         if ((mask & 4) && !on_match(data[i + 2])) return false;
         if ((mask & 8) && !on_match(data[i + 3])) return false;
+    }
+#else
+    for (; i + 4 <= n; i += 4) {
+        const bool m0 = data[i + 0].logit >= threshold;
+        const bool m1 = data[i + 1].logit >= threshold;
+        const bool m2 = data[i + 2].logit >= threshold;
+        const bool m3 = data[i + 3].logit >= threshold;
+        if (!(m0 | m1 | m2 | m3)) {
+            continue;
+        }
+        if (m0 && !on_match(data[i + 0])) return false;
+        if (m1 && !on_match(data[i + 1])) return false;
+        if (m2 && !on_match(data[i + 2])) return false;
+        if (m3 && !on_match(data[i + 3])) return false;
     }
 #endif
 
@@ -609,6 +665,20 @@ static void llama_token_data_array_partial_sort_inplace(
             if (mask & 4) push_candidate(data[i + 2]);
             if (mask & 8) push_candidate(data[i + 3]);
             vthresh = _mm_set1_ps(thresh);
+        }
+#else
+        for (; i + 4 <= n; i += 4) {
+            const bool m0 = data[i + 0].logit > thresh;
+            const bool m1 = data[i + 1].logit > thresh;
+            const bool m2 = data[i + 2].logit > thresh;
+            const bool m3 = data[i + 3].logit > thresh;
+            if (!(m0 | m1 | m2 | m3)) {
+                continue;
+            }
+            if (m0) push_candidate(data[i + 0]);
+            if (m1) push_candidate(data[i + 1]);
+            if (m2) push_candidate(data[i + 2]);
+            if (m3) push_candidate(data[i + 3]);
         }
 #endif
         for (; i < n; ++i) {
