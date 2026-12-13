@@ -609,6 +609,67 @@ static void test_token_rule_utf8() {
     );
 }
 
+static void test_negated_char_partial_utf8() {
+    // U+4E00 = E4 B8 80, a byte-level token can end inside it
+    test_grammar(
+        "negated char class with byte-split characters",
+        R"""(root ::= [^\u4E00-\u4E01\u5000] "x")""",
+        // Passing strings
+        {
+            "\xE4\xB8\x82x",
+            token(1, "\xE4") + token(2, "\xB8\x82x"),
+            token(1, "\xE4\xB8") + token(2, "\x82x"),
+        },
+        // Failing strings
+        {
+            "\xE4\xB8\x80x",
+            "\xE4\xB8\x81x",
+            "\xE5\x80\x80x",
+        }
+    );
+
+    // U+1F600 = F0 9F 98 80, split after each of the first 3 bytes
+    test_grammar(
+        "negated char class with byte-split 4-byte characters",
+        R"""(root ::= [^\U0001F600] "x")""",
+        // Passing strings
+        {
+            "\xF0\x9F\x98\x81x",
+            token(1, "\xF0") + token(2, "\x9F\x98\x81x"),
+            token(1, "\xF0\x9F") + token(2, "\x98\x81x"),
+            token(1, "\xF0\x9F\x98") + token(2, "\x81x"),
+        },
+        // Failing strings
+        {
+            "\xF0\x9F\x98\x80x",
+        }
+    );
+
+    // the mask rejects a partial token only if the excluded chars cover every char it can complete to
+    struct partial_case {
+        const char * grammar;
+        const char * piece;
+        bool         allowed;
+    };
+    const partial_case cases[] = {
+        { R"""(root ::= [^\u4E00-\u4E3F])""",              "\xE4\xB8", false },
+        { R"""(root ::= [^\u4E20-\u4E3F\u4E00-\u4E1F])""", "\xE4\xB8", false },
+        { R"""(root ::= [^\u4E00-\u4E1F\u4E21-\u4E3F])""", "\xE4\xB8", true  },
+        { R"""(root ::= [^\u4000-\u4FFF])""",              "\xE4",     false },
+        { R"""(root ::= [^\u4000-\u4FFE])""",              "\xE4",     true  },
+        { R"""(root ::= [^\U00010000-\U0003FFFF])""",      "\xF0",     false },
+        { R"""(root ::= [^\U00010001-\U0003FFFF])""",      "\xF0",     true  },
+        { R"""(root ::= [^\U0001F620-\U0001F63F\U0001F600-\U0001F61F])""", "\xF0\x9F\x98", false },
+    };
+    for (const auto & c : cases) {
+        fprintf(stderr, "Testing partial token mask for grammar: %s\n", c.grammar);
+        llama_grammar * grammar = build_grammar(c.grammar);
+        assert(grammar != nullptr);
+        assert(mask_allows(grammar, {1, c.piece}) == c.allowed);
+        llama_grammar_free_impl(grammar);
+    }
+}
+
 static void test_token_sets() {
     test_grammar(
         "token set with alternatives and ranges",
@@ -1702,6 +1763,7 @@ int main() {
     test_simple_grammar();
     test_complex_grammar();
     test_token_rule_utf8();
+    test_negated_char_partial_utf8();
     test_token_sets();
     test_opaque_tokens();
     test_special_chars();
