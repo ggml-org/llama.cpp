@@ -1475,7 +1475,7 @@ ggml_tensor * llama_kv_cache::get_v(ggml_context * ctx, int32_t il, uint32_t n_k
 }
 
 ggml_tensor * llama_kv_cache::get_k_scale(int32_t il) const {
-    if (!ggml_needs_scale(type_k())) {
+    if (type_k() != GGML_TYPE_F8_E4M3) {
         return nullptr;
     }
 
@@ -1485,7 +1485,7 @@ ggml_tensor * llama_kv_cache::get_k_scale(int32_t il) const {
 }
 
 ggml_tensor * llama_kv_cache::get_v_scale(int32_t il) const {
-    if (!ggml_needs_scale(type_v())) {
+    if (type_v() != GGML_TYPE_F8_E4M3) {
         return nullptr;
     }
 

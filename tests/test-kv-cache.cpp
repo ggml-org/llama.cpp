@@ -105,6 +105,16 @@ int main() {
                 GGML_ASSERT(shared.get_v_scale(1) == nullptr);
             }
         }
+
+        // NVFP4 KV cache uses per-16-element UE4M3 block scales and must not borrow FP8 k_cache_s/v_cache_s
+        target->hparams.n_embd_head_k_full = 64;
+        target->hparams.n_embd_head_v_full = 64;
+        {
+            llama_kv_cache kv_nvfp4(*target, false, target->hparams, GGML_TYPE_NVFP4, GGML_TYPE_NVFP4,
+                    false, false, true, 32, 1, 0, LLAMA_SWA_TYPE_NONE, nullptr, nullptr, nullptr, nullptr);
+            GGML_ASSERT(kv_nvfp4.get_k_scale(2) == nullptr);
+            GGML_ASSERT(kv_nvfp4.get_v_scale(2) == nullptr);
+        }
     }
 
     // seq_rm removes [p0, p1) of one sequence, a negative bound is open
