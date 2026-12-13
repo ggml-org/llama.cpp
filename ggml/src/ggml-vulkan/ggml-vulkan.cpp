@@ -9706,9 +9706,14 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
                                  (k->nb[1] != (uint64_t)HSK * ggml_type_size(k->type) ||
                                   v->nb[1] != (uint64_t)HSV * ggml_type_size(v->type)) &&
                                  (HSK % 8) == 0 && (HSV % 8) == 0);
+    // if row lists would read each quantized cache cell 4+ times on average, dequantize the whole cache instead
+    const bool dequant_cache = kv_rows && !rows_compact && k_quant && v_quant &&
+                               (uint64_t)neq3 * std::min<int64_t>(KV, nek1) >= 4 * (uint64_t)nek1 * nek3;
+    // rows per head in the f16 scratch
+    const uint32_t kv_scratch_rows = dequant_cache ? (uint32_t)nek1 : KV;
     const size_t kv_scratch_ts = kv_raw_strided ? ggml_type_size(k->type) : sizeof(ggml_fp16_t);
-    const uint64_t k_nel = (uint64_t)HSK * nek2 * KV * (kv_rows ? neq3 : nek3);
-    const uint64_t v_nel = (uint64_t)HSV * nev2 * KV * (kv_rows ? neq3 : nev3);
+    const uint64_t k_nel = (uint64_t)HSK * nek2 * kv_scratch_rows * (kv_rows && !dequant_cache ? neq3 : nek3);
+    const uint64_t v_nel = (uint64_t)HSV * nev2 * kv_scratch_rows * (kv_rows && !dequant_cache ? neq3 : nev3);
     const uint64_t k_sz = k_nel * kv_scratch_ts;
     const uint64_t v_sz = v_nel * kv_scratch_ts;
     const uint64_t v_scratch_offset = ROUNDUP_POW2(k_sz, ctx->device->properties.limits.minStorageBufferOffsetAlignment);
@@ -9724,7 +9729,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     const uint32_t cm2_min_reuse = KV >= 8192 ? 4096 : 8192;
     // Query reuse must cover the conversion and synchronization cost.
     const bool cm2_dequant_kv = KV >= 4096 && neq1 >= cm2_min_queries && (uint64_t) neq1 * qk_ratio >= cm2_min_reuse;
-    const bool use_dequant_kv = ((k_quant && v_quant) || kv_raw_strided) && neq1 >= 64 &&
+    const bool use_dequant_kv = (dequant_cache || (((k_quant && v_quant) || kv_raw_strided) && neq1 >= 64)) &&
                                 is_dense_kv_cache(k) && is_dense_kv_cache(v) &&
                                 k_nel <= UINT32_MAX && v_nel <= UINT32_MAX &&
                                 k_sz <= ctx->device->properties.limits.maxStorageBufferRange &&
@@ -9735,9 +9740,9 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
                                 // Intel Xe1 regresses, see PR 25494
                                 (ctx->device->vendor_id != VK_VENDOR_ID_INTEL || xe_fa_rows_prefill ||
                                  (ctx->device->coopmat_support && ctx->device->architecture != vk_device_architecture::INTEL_XE1)) &&
-                                (!ctx->device->coopmat2 || cm2_dequant_kv || rows_compact);
-    const bool use_kv_rows = kv_rows && !use_dequant_kv;
-    const bool compact_kv = kv_rows && use_dequant_kv;
+                                (dequant_cache || !ctx->device->coopmat2 || cm2_dequant_kv || rows_compact);
+    const bool use_kv_rows = kv_rows && (!use_dequant_kv || dequant_cache);
+    const bool compact_kv = kv_rows && use_dequant_kv && !dequant_cache;
     // RDNA4 direct flip is slower on the head-major scratch
     const bool compact_cell_major = compact_kv && kv_raw_strided && ctx->device->architecture == vk_device_architecture::AMD_RDNA4;
     const ggml_type k_type_eff = (use_dequant_kv && !kv_raw_strided) ? GGML_TYPE_F16 : k->type;
@@ -9873,10 +9878,10 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     } else if (use_dequant_kv) {
         k_stride = HSK;
         v_stride = HSV;
-        nbk2_eff = (uint32_t)((uint64_t)HSK * KV * sizeof(ggml_fp16_t));
-        nbk3_eff = (uint32_t)((uint64_t)HSK * KV * nek2 * sizeof(ggml_fp16_t));
-        nbv2_eff = (uint32_t)((uint64_t)HSV * KV * sizeof(ggml_fp16_t));
-        nbv3_eff = (uint32_t)((uint64_t)HSV * KV * nev2 * sizeof(ggml_fp16_t));
+        nbk2_eff = (uint32_t)((uint64_t)HSK * kv_scratch_rows * sizeof(ggml_fp16_t));
+        nbk3_eff = (uint32_t)((uint64_t)HSK * kv_scratch_rows * nek2 * sizeof(ggml_fp16_t));
+        nbv2_eff = (uint32_t)((uint64_t)HSV * kv_scratch_rows * sizeof(ggml_fp16_t));
+        nbv3_eff = (uint32_t)((uint64_t)HSV * kv_scratch_rows * nev2 * sizeof(ggml_fp16_t));
     }
     auto fa_aligned = [&](const vk_fa_tuning_params & tp) {
         // CM2 decoded K/V strides count whole blocks and do not need to be multiples of eight blocks.
@@ -10197,7 +10202,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
             }
             const uint32_t n_kv_cache = compact_kv ? (uint32_t)nek1 : 0;
             // n_cols = 1 keeps the cache's cell-major layout
-            const uint32_t n_cols = compact_cell_major ? 1 : KV;
+            const uint32_t n_cols = compact_cell_major ? 1 : kv_scratch_rows;
             { const std::vector<uint32_t> pc = { HSK, (uint32_t)nek2, n_cols, n_kv_cache, (uint32_t)k_nel };
               ggml_vk_dispatch_pipeline(ctx, subctx, pack_k, { k_buf, k_dst, indices_buf }, pc, { (uint32_t)k_nel, 1, 1 }); }
             { const std::vector<uint32_t> pc = { HSV, (uint32_t)nev2, n_cols, n_kv_cache, (uint32_t)v_nel };
