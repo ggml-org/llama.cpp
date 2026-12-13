@@ -1311,12 +1311,11 @@ static bool ggml_opencl_can_fuse(const ggml_backend_opencl_context * backend_ctx
     if (ops.size() == 2 && ops.begin()[0] == GGML_OP_RMS_NORM && ops.begin()[1] == GGML_OP_MUL) {
         const ggml_tensor *rms_norm = cgraph->nodes[node_idx];
         const ggml_tensor *mul      = cgraph->nodes[node_idx+1];
-
-        GGML_ASSERT(rms_norm->src[0]->type == GGML_TYPE_F32);
-        GGML_ASSERT(rms_norm->type == GGML_TYPE_F32);
+        const ggml_tensor *w        = mul->src[0] == rms_norm ? mul->src[1] : mul->src[0];
 
         // rms_norm only supports f32
-        if (mul->src[0]->type != GGML_TYPE_F32 ||
+        if (rms_norm->src[0]->type != GGML_TYPE_F32 || rms_norm->type != GGML_TYPE_F32 ||
+            mul->src[0]->type != GGML_TYPE_F32 ||
             mul->src[1]->type != GGML_TYPE_F32 ||
             mul->type != GGML_TYPE_F32) {
             return false;
@@ -1325,6 +1324,10 @@ static bool ggml_opencl_can_fuse(const ggml_backend_opencl_context * backend_ctx
         // if rms_norm is the B operand, then we don't handle broadcast
         if (rms_norm == mul->src[1] &&
             !ggml_are_same_shape(mul->src[0], rms_norm)) {
+            return false;
+        }
+        // the kernel reads w as float4 and broadcasts it by whole float4s
+        if (w->ne[0] % 4 != 0) {
             return false;
         }
 
@@ -1351,6 +1354,11 @@ static bool ggml_opencl_can_fuse(const ggml_backend_opencl_context * backend_ctx
         if (!ggml_is_contiguous(norm->src[0]) || !ggml_is_contiguous(w) || !ggml_is_contiguous(b)) {
             return false;
         }
+        // the kernel writes the norm's shape and reads full w and b rows (rows may broadcast)
+        if (!ggml_are_same_shape(add, norm) ||
+            w->ne[0] != norm->ne[0] || b->ne[0] != norm->ne[0]) {
+            return false;
+        }
     } else if (ops.size() == 3 && ops.begin()[0] == GGML_OP_RMS_NORM && ops.begin()[1] == GGML_OP_MUL && ops.begin()[2] == GGML_OP_ADD) {
         // rms_norm(x) * w + b, fused (residual). Mirrors the RMS_NORM+MUL gate
         // plus the residual-add operand's constraints.
@@ -1360,14 +1368,16 @@ static bool ggml_opencl_can_fuse(const ggml_backend_opencl_context * backend_ctx
         const ggml_tensor *w        = mul->src[0] == rms_norm ? mul->src[1] : mul->src[0];
         const ggml_tensor *b        = add->src[0] == mul      ? add->src[1] : add->src[0];
 
-        GGML_ASSERT(rms_norm->src[0]->type == GGML_TYPE_F32);
-        GGML_ASSERT(rms_norm->type == GGML_TYPE_F32);
-
-        if (w->type != GGML_TYPE_F32 || mul->type != GGML_TYPE_F32 ||
+        if (rms_norm->src[0]->type != GGML_TYPE_F32 || rms_norm->type != GGML_TYPE_F32 ||
+            w->type != GGML_TYPE_F32 || mul->type != GGML_TYPE_F32 ||
             b->type != GGML_TYPE_F32 || add->type != GGML_TYPE_F32) {
             return false;
         }
         if (rms_norm->src[0]->ne[0] % 4 != 0) {
+            return false;
+        }
+        // the kernel reads w as float4 and broadcasts it by whole float4s
+        if (w->ne[0] % 4 != 0) {
             return false;
         }
         // if rms_norm is the B operand of mul, broadcast is not handled
