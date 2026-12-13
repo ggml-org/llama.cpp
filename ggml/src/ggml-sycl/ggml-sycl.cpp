@@ -164,7 +164,7 @@ int g_ggml_sycl_debug_sparse_fa = 0;
 int g_ggml_sycl_sparse_fa_margin = 256;
 int g_ggml_sycl_graph_eviction_timeout = 10;
 int g_ggml_sycl_xmx_ptl = 1;
-int g_ggml_sycl_q2_0_fast = 1;
+int g_ggml_sycl_q2_0_fast = 0;
 int g_ggml_sycl_mmid_shared = 1;
 int g_ggml_sycl_mmid_small_batch = -1; // -1: not set, 8 for Q2_0 experts and 0 for the other types
 
@@ -446,7 +446,7 @@ static void ggml_check_sycl() try {
         g_ggml_sycl_fa_tile_debug = ggml_sycl_get_env("GGML_SYCL_FA_TILE_DEBUG", 0);
         g_ggml_sycl_enable_optimize = ggml_sycl_get_env("GGML_SYCL_ENABLE_OPT", 1);
         g_ggml_sycl_xmx_ptl = ggml_sycl_get_env("GGML_SYCL_XMX_PTL", 1);
-        g_ggml_sycl_q2_0_fast = ggml_sycl_get_env("GGML_SYCL_Q2_0_FAST", 1);
+        g_ggml_sycl_q2_0_fast = ggml_sycl_get_env("GGML_SYCL_Q2_0_FAST", 0);
         g_ggml_sycl_mmid_shared = ggml_sycl_get_env("GGML_SYCL_MMID_SHARED", 1);
         g_ggml_sycl_mmid_small_batch = ggml_sycl_get_env("GGML_SYCL_MMID_SMALL_BATCH", -1);
         g_ggml_sycl_enable_graph = ggml_sycl_get_env("GGML_SYCL_ENABLE_GRAPH", 0);
@@ -612,7 +612,7 @@ static void ggml_check_sycl() try {
         GGML_LOG_INFO("  GGML_SYCL_Q2_0_FAST: %d\n", g_ggml_sycl_q2_0_fast);
         GGML_LOG_INFO("  GGML_SYCL_MMID_SHARED: %d\n", g_ggml_sycl_mmid_shared);
         if (g_ggml_sycl_mmid_small_batch < 0) {
-            GGML_LOG_INFO("  GGML_SYCL_MMID_SMALL_BATCH: not set (8 for Q2_0 experts)\n");
+            GGML_LOG_INFO("  GGML_SYCL_MMID_SMALL_BATCH: not set (8 for Q2_0 experts with GGML_SYCL_Q2_0_FAST=1)\n");
         } else {
             GGML_LOG_INFO("  GGML_SYCL_MMID_SMALL_BATCH: %d\n", g_ggml_sycl_mmid_small_batch);
         }
@@ -5826,8 +5826,9 @@ static bool ggml_sycl_mul_mat_id_mmvq_fused(
     const ggml_tensor_extra_gpu * src0_extra =
         static_cast<const ggml_tensor_extra_gpu *>(src0->extra);
     const bool use_reorder = src0_extra && src0_extra->optimized_feature.reorder;
-    // the Q2_0 fast kernel reads block pairs as dwords
-    const bool q2_0_fast = !use_reorder && src0->type == GGML_TYPE_Q2_0 && ggml_sycl_q2_0_fast_enabled() &&
+    // the Q2_0 fast kernel reads block pairs as dwords; like the generic kernel below it takes weights and
+    // activations in their original layouts
+    const bool q2_0_fast = !use_reorder && src0->type == GGML_TYPE_Q2_0 && g_ggml_sycl_q2_0_fast != 0 &&
                            (ne10 / QK2_0) % 2 == 0 && src0->nb[1] % 4 == 0 && src0->nb[2] % 4 == 0 &&
                            ((uintptr_t) src0->data) % 4 == 0;
 
@@ -5845,12 +5846,7 @@ static bool ggml_sycl_mul_mat_id_mmvq_fused(
     ggml_sycl_pool_alloc<char> src1_q8_alloc(ctx.pool(),
         (size_t) ne11 * src1_padded_cols * sizeof(block_q8_1) / QK8_1);
     char * src1_ddq = src1_q8_alloc.get();
-    if (q2_0_fast) {
-        // weights stay in their original layout (no reorder), only the q8_1 activations are written as SoA
-        quantize_row_q8_1_sycl<quantize_q8_1_soa>(
-            (const float *) src1->data, src1_ddq, (int) ne10, (int) ne11,
-            src1_padded_cols, stream);
-    } else if (use_reorder) {
+    if (use_reorder) {
         quantize_row_q8_1_sycl<quantize_and_reorder_q8_1_soa>(
             (const float *) src1->data, src1_ddq, (int) ne10, (int) ne11,
             src1_padded_cols, stream);
@@ -5972,7 +5968,7 @@ static bool ggml_sycl_mul_mat_id_q2_0_shared(ggml_backend_sycl_context & ctx, co
     opt_for_reorder_id(&ctx, src0);
     const ggml_tensor_extra_gpu * src0_extra = static_cast<const ggml_tensor_extra_gpu *>(src0->extra);
     const bool use_reorder = src0_extra && src0_extra->optimized_feature.reorder;
-    const bool q2_0_fast   = !use_reorder && src0->type == GGML_TYPE_Q2_0 && ggml_sycl_q2_0_fast_enabled() &&
+    const bool q2_0_fast   = !use_reorder && src0->type == GGML_TYPE_Q2_0 && g_ggml_sycl_q2_0_fast != 0 &&
                              (ne10 / QK2_0) % 2 == 0 && src0->nb[1] % 4 == 0 && src0->nb[2] % 4 == 0 &&
                              ((uintptr_t) src0->data) % 4 == 0;
     if (!q2_0_fast) {
@@ -5985,8 +5981,8 @@ static bool ggml_sycl_mul_mat_id_q2_0_shared(ggml_backend_sycl_context & ctx, co
 
     ggml_sycl_pool_alloc<char> src1_q8_alloc(ctx.pool(), (size_t) (ne11 * ne12) * bytes_per_qrow);
     char * src1_ddq = src1_q8_alloc.get();
-    quantize_row_q8_1_sycl<quantize_q8_1_soa>((const float *) src1->data, src1_ddq, (int) ne10, (int) (ne11 * ne12),
-                                              src1_padded_cols, stream);
+    quantize_row_q8_1_sycl<quantize_q8_1>((const float *) src1->data, src1_ddq, (int) ne10, (int) (ne11 * ne12),
+                                          src1_padded_cols, stream);
 
     ggml_sycl_mul_mat_vec_q2_0_shared_id(src0->data, src1_ddq, (const int32_t *) ids->data, (float *) dst->data,
                                          (int) ne10, (int) src0->ne[1], (int) ne12, (int) ids->ne[0],
@@ -5999,12 +5995,12 @@ static bool ggml_sycl_mul_mat_id_q2_0_shared(ggml_backend_sycl_context & ctx, co
 }
 
 // GGML_SYCL_MMID_SMALL_BATCH=N: MUL_MAT_ID with 2..N tokens (speculative verify) stays on the fused MMVQ kernels.
-// Not set: 8 for Q2_0 experts with the Q2_0 kernel on, 0 for the other types.
+// Not set: 8 for Q2_0 experts with GGML_SYCL_Q2_0_FAST=1, 0 otherwise.
 static int64_t ggml_sycl_mmid_small_batch(ggml_type type) {
     if (g_ggml_sycl_mmid_small_batch >= 0) {
         return g_ggml_sycl_mmid_small_batch;
     }
-    return type == GGML_TYPE_Q2_0 && ggml_sycl_q2_0_fast_enabled() ? 8 : 0;
+    return type == GGML_TYPE_Q2_0 && g_ggml_sycl_q2_0_fast != 0 ? 8 : 0;
 }
 
 // runs the one-token fused path once per token; false (nothing written) when the slices are not eligible
@@ -6014,7 +6010,7 @@ static bool ggml_sycl_mul_mat_id_mmvq_small_batch(ggml_backend_sycl_context & ct
     if (ne12 < 2 || ne12 > ggml_sycl_mmid_small_batch(src0->type) || ids->ne[1] != ne12) {
         return false;
     }
-    if (ggml_sycl_mmid_shared_enabled() && ggml_sycl_mul_mat_id_q2_0_shared(ctx, src0, src1, ids, dst)) {
+    if (g_ggml_sycl_mmid_shared != 0 && ggml_sycl_mul_mat_id_q2_0_shared(ctx, src0, src1, ids, dst)) {
         return true;
     }
     for (int64_t t = 0; t < ne12; ++t) {

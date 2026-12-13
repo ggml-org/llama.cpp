@@ -293,9 +293,9 @@ static inline bool ggml_sycl_xmx_is_xe3(gpu_arch arch) {
 }
 
 static inline bool ggml_sycl_xmx_supports_arch(gpu_arch arch) {
-    // also Xe3 (Panther Lake, Wildcat Lake), same DPAS shapes and 2D block loads; GGML_SYCL_XMX_PTL=0 turns it off there
+    // also Xe3 (Panther Lake, Wildcat Lake): same DPAS shapes and 2D block loads
     return arch == gpu_arch::intel_gpu_bmg_g21 || arch == gpu_arch::intel_gpu_bmg_g31 ||
-           arch == gpu_arch::intel_gpu_lnl_m || (g_ggml_sycl_xmx_ptl != 0 && ggml_sycl_xmx_is_xe3(arch));
+           arch == gpu_arch::intel_gpu_lnl_m || ggml_sycl_xmx_is_xe3(arch);
 }
 
 // fewest columns for which the XMX kernel is faster than the other kernels
@@ -399,7 +399,10 @@ struct ggml_sycl_device_info {
 ggml_sycl_device_info & ggml_sycl_info();
 
 static inline bool ggml_sycl_xmx_enabled(int device) {
-    return g_ggml_sycl_enable_xmx_esimd && ggml_sycl_xmx_supports_arch(ggml_sycl_info().devices[device].hw_info.arch);
+    const gpu_arch arch = ggml_sycl_info().devices[device].hw_info.arch;
+    // GGML_SYCL_XMX_PTL=0 turns the XMX kernel off on Xe3
+    return g_ggml_sycl_enable_xmx_esimd && ggml_sycl_xmx_supports_arch(arch) &&
+           (g_ggml_sycl_xmx_ptl != 0 || !ggml_sycl_xmx_is_xe3(arch));
 }
 
 static constexpr size_t SYCL_BUFFER_ALIGNMENT = 128;
