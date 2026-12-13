@@ -1525,7 +1525,8 @@ static inline void resolve_int_weight_rescale_fns(
     switch (weight_type) {
         case HTP_TYPE_Q4_0:    RESOLVE_RESCALE_FNS(q4_0);    break;
         case HTP_TYPE_Q8_0:    RESOLVE_RESCALE_FNS(q8_0);    break;
-        case HTP_TYPE_IQ4_NL:  RESOLVE_RESCALE_FNS(iq4_nl);  break;
+        case HTP_TYPE_IQ4_NL:
+        case HTP_TYPE_IQ4_XS:  RESOLVE_RESCALE_FNS(iq4_nl);  break;
         case HTP_TYPE_MXFP4:   RESOLVE_RESCALE_FNS(mxfp4);   break;
         case HTP_TYPE_Q5_0:    RESOLVE_RESCALE_FNS(q5_0);    break;
         case HTP_TYPE_Q1_0:    RESOLVE_RESCALE_FNS(q1_0);    break;

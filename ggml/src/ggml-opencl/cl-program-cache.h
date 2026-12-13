@@ -48,7 +48,8 @@
 // clCompileProgram + clLinkProgram, or changing how multiple sources
 // are concatenated). Most commits — including kernel changes — do NOT
 // require bumping this; the source bytes already capture those.
-#define CL_PROGRAM_CACHE_FORMAT_VERSION 1u
+// 2: drop E17 binaries built with the printf slowdown (see repack.cpp).
+#define CL_PROGRAM_CACHE_FORMAT_VERSION 2u
 
 struct cl_program_cache_state {
     // Empty string means cache is disabled.

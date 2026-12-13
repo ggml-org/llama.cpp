@@ -109,7 +109,7 @@
 </script>
 
 <div class="space-y-0">
-	<div class="flex items-center gap-3 border-b border-border/30 py-2.5">
+	<div class="flex items-center gap-3 border-b border-divider py-2.5">
 		<span class="text-body-sm text-muted-foreground">Model</span>
 
 		<span class="ml-auto flex min-w-0 flex-1 items-center gap-2">
@@ -126,7 +126,7 @@
 	</div>
 
 	{#each visibleRows as row (row.label)}
-		<div class="flex items-center gap-3 border-b border-border/30 py-2.5 last:border-b-0">
+		<div class="flex items-center gap-3 border-b border-divider py-2.5 last:border-b-0">
 			<span class="text-body-sm text-muted-foreground">{row.label}</span>
 
 			<span class="ml-auto flex min-w-0 items-center gap-2 {row.isCopyable ? 'flex-1' : ''}">
@@ -168,7 +168,7 @@
 	{/if}
 
 	{#if modalities.length > 0}
-		<div class="flex items-center gap-3 border-b border-border/30 py-2.5 last:border-b-0">
+		<div class="flex items-center gap-3 border-b border-divider py-2.5 last:border-b-0">
 			<span class="text-body-sm text-muted-foreground">Modalities</span>
 
 			<span class="ml-auto flex flex-wrap gap-1"><BadgesModality {modalities} /></span>

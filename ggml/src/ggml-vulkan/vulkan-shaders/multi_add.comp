@@ -64,36 +64,36 @@ layout(constant_id = 0) const uint num_srcs = 2;
 
 FLOAT_TYPE load_a(uint b, uint i) {
     switch (b) {
-    case 0:  return FLOAT_TYPE(a0.data_a[i]);
-    case 1:  return FLOAT_TYPE(a1.data_a[i]);
-    case 2:  return FLOAT_TYPE(a2.data_a[i]);
-    case 3:  return FLOAT_TYPE(a3.data_a[i]);
-    case 4:  return FLOAT_TYPE(a4.data_a[i]);
-    case 5:  return FLOAT_TYPE(a5.data_a[i]);
-    case 6:  return FLOAT_TYPE(a6.data_a[i]);
-    case 7:  return FLOAT_TYPE(a7.data_a[i]);
-    case 8:  return FLOAT_TYPE(a8.data_a[i]);
-    case 9:  return FLOAT_TYPE(a9.data_a[i]);
-    case 10: return FLOAT_TYPE(a10.data_a[i]);
-    case 11: return FLOAT_TYPE(a11.data_a[i]);
+    case 0:  return A_TO_FLOAT(a0.data_a[i]);
+    case 1:  return A_TO_FLOAT(a1.data_a[i]);
+    case 2:  return A_TO_FLOAT(a2.data_a[i]);
+    case 3:  return A_TO_FLOAT(a3.data_a[i]);
+    case 4:  return A_TO_FLOAT(a4.data_a[i]);
+    case 5:  return A_TO_FLOAT(a5.data_a[i]);
+    case 6:  return A_TO_FLOAT(a6.data_a[i]);
+    case 7:  return A_TO_FLOAT(a7.data_a[i]);
+    case 8:  return A_TO_FLOAT(a8.data_a[i]);
+    case 9:  return A_TO_FLOAT(a9.data_a[i]);
+    case 10: return A_TO_FLOAT(a10.data_a[i]);
+    case 11: return A_TO_FLOAT(a11.data_a[i]);
     default: return FLOAT_TYPE(0);
     }
 }
 
 void store_d(uint b, uint i, FLOAT_TYPE v) {
     switch (b) {
-    case 0:  d0.data_d[i] = D_TYPE(v); break;
-    case 1:  d1.data_d[i] = D_TYPE(v); break;
-    case 2:  d2.data_d[i] = D_TYPE(v); break;
-    case 3:  d3.data_d[i] = D_TYPE(v); break;
-    case 4:  d4.data_d[i] = D_TYPE(v); break;
-    case 5:  d5.data_d[i] = D_TYPE(v); break;
-    case 6:  d6.data_d[i] = D_TYPE(v); break;
-    case 7:  d7.data_d[i] = D_TYPE(v); break;
-    case 8:  d8.data_d[i] = D_TYPE(v); break;
-    case 9:  d9.data_d[i] = D_TYPE(v); break;
-    case 10: d10.data_d[i] = D_TYPE(v); break;
-    case 11: d11.data_d[i] = D_TYPE(v); break;
+    case 0:  d0.data_d[i] = FLOAT_TO_D(v); break;
+    case 1:  d1.data_d[i] = FLOAT_TO_D(v); break;
+    case 2:  d2.data_d[i] = FLOAT_TO_D(v); break;
+    case 3:  d3.data_d[i] = FLOAT_TO_D(v); break;
+    case 4:  d4.data_d[i] = FLOAT_TO_D(v); break;
+    case 5:  d5.data_d[i] = FLOAT_TO_D(v); break;
+    case 6:  d6.data_d[i] = FLOAT_TO_D(v); break;
+    case 7:  d7.data_d[i] = FLOAT_TO_D(v); break;
+    case 8:  d8.data_d[i] = FLOAT_TO_D(v); break;
+    case 9:  d9.data_d[i] = FLOAT_TO_D(v); break;
+    case 10: d10.data_d[i] = FLOAT_TO_D(v); break;
+    case 11: d11.data_d[i] = FLOAT_TO_D(v); break;
     default: break;
     }
 }

@@ -46,24 +46,12 @@ env:
 
 jobs:
   cpu-x64-high-perf:
-    runs-on: hf-jobs-cpu-upgrade:ubuntu26_04
-
-    # note: this runner has 8 CPUs, but std::thread::hardware_concurrency reports the cores of the
-    #   host (https://github.com/ggml-org/llama.cpp/pull/31439#issuecomment-6683386059)
-    env:
-      TEST_ARG_HARDWARE_CONCURRENCY: 8
-      TEST_ARG_PARALLEL_WORKERS: 4
+    runs-on: [self-hosted, Linux, strix-halo, devlab-dispatch]
 
     steps:
       - name: Clone
         id: checkout
         uses: actions/checkout@v6
-
-      - name: Dependencies
-        id: depends
-        run: |
-          sudo apt update
-          sudo apt install -y build-essential cmake libssl-dev time unzip wget python3 python3-venv python3-dev
 
       - name: ccache
         uses: ggml-org/ccache-action@v1.2.24
@@ -74,14 +62,14 @@ jobs:
       - name: ccache-buckets-restore
         uses: ./.github/actions/ccache-buckets
         with:
-          key: self-hosted-cpu-x64-high-perf
+          key: self-hosted-cpu-x64-high-perf-strix
           folder: llama.cpp
           hf_bucket: ggml-org/cache
 
       - name: Test
         id: ggml-ci
         run: |
-          LLAMA_ARG_THREADS=$(nproc) GG_BUILD_HIGH_PERF=1 GG_BUILD_EXTRA_TESTS_0=1 bash ./ci/run.sh ~/results/llama.cpp/$RUNNER_NAME ~/mnt/llama.cpp
+          LLAMA_ARG_THREADS=$(nproc) GG_BUILD_HIGH_PERF=1 GG_BUILD_EXTRA_TESTS_0=1 bash ./ci/run.sh "$RUNNER_TEMP/results/llama.cpp" "$RUNNER_TEMP/mnt/llama.cpp"
 
       - name: ccache-buckets-save
         if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' }}
@@ -89,7 +77,7 @@ jobs:
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN_CACHE_OUTPUT }}
         with:
-          key: self-hosted-cpu-x64-high-perf
+          key: self-hosted-cpu-x64-high-perf-strix
           folder: llama.cpp
           evict-old-files: 1d
           hf_bucket: ggml-org/cache

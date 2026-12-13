@@ -2,6 +2,7 @@
 
 #include "ggml-hrx-common.h"
 #include "ggml-hrx-ops.h"
+#include "kernels.h"
 
 #include <algorithm>
 #include <cinttypes>
@@ -239,49 +240,31 @@ ggml_hrx_kernel::~ggml_hrx_kernel() {
     }
 }
 
-static const ggml_hrx_kernel_source * ggml_hrx_find_source(const char * path) {
-    for (size_t i = 0; i < ggml_hrx_kernel_source_count; ++i) {
-        if (std::strcmp(ggml_hrx_kernel_sources[i].path, path) == 0) {
-            return &ggml_hrx_kernel_sources[i];
-        }
-    }
-    GGML_LOG_ERROR("%s: kernel source %s is not embedded\n", __func__, path);
-    return nullptr;
-}
-
 static std::unique_ptr<ggml_hrx_kernel> ggml_hrx_build_kernel(ggml_hrx_device_context * dev, const ggml_hrx_kernel_desc & desc) {
-    if (dev->jit == nullptr && !GGML_HRX_CHECK(ggml_hrx_loom_jit_create(dev->arch->name, dev->arch->loom_target, &dev->jit))) {
-        return nullptr;
-    }
-
-    const ggml_hrx_kernel_source * source = ggml_hrx_find_source(desc.file);
-    if (source == nullptr) {
-        return nullptr;
-    }
-    std::vector<ggml_hrx_loom_source> deps;
-    for (const char * lib : desc.libs) {
-        const ggml_hrx_kernel_source * dep = ggml_hrx_find_source(lib);
-        if (dep == nullptr) {
+    if (dev->jit == nullptr) {
+        const ggml_hrx_loomb_file * target = ggml_hrx_find_target(dev->arch->loom_target);
+        if (target == nullptr) {
+            GGML_LOG_ERROR("%s: there is no Loom target file for %s\n", __func__, dev->arch->loom_target);
             return nullptr;
         }
-        deps.push_back({ dep->data, dep->size, dep->path });
+        if (!GGML_HRX_CHECK(ggml_hrx_loom_jit_create(dev->arch->name, { target->data, target->size, target->name }, &dev->jit))) {
+            return nullptr;
+        }
     }
+
     std::vector<ggml_hrx_loom_config_binding> config;
     for (const auto & kv : desc.config) {
         config.push_back({ kv.first.c_str(), kv.second.c_str() });
     }
 
     ggml_hrx_loom_compile_options options;
-    options.source   = { source->data, source->size, source->path };
-    options.deps     = deps.data();
-    options.n_deps   = deps.size();
     options.config   = config.data();
     options.n_config = config.size();
     options.symbol   = desc.symbol;
 
     ggml_hrx_loom_compile_result compiled;
     if (!GGML_HRX_CHECK(ggml_hrx_loom_compile(dev->jit, &options, &compiled))) {
-        GGML_LOG_ERROR("%s: failed to compile %s from %s\n", __func__, desc.symbol, desc.file);
+        GGML_LOG_ERROR("%s: failed to compile %s\n", __func__, desc.symbol);
         return nullptr;
     }
 
@@ -316,7 +299,11 @@ static std::unique_ptr<ggml_hrx_kernel> ggml_hrx_build_kernel(ggml_hrx_device_co
 }
 
 ggml_hrx_kernel * ggml_hrx_get_kernel(ggml_hrx_device_context * dev, const ggml_hrx_kernel_desc & desc) {
-    std::string key = std::string(desc.file) + "|" + desc.symbol;
+    if (desc.symbol == nullptr) {
+        GGML_LOG_ERROR("%s: the kernel descriptor has no kernel\n", __func__);
+        return nullptr;
+    }
+    std::string key = desc.symbol;
     for (const auto & kv : desc.config) {
         key += "|" + kv.first + "=" + kv.second;
     }

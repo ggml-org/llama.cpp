@@ -27,7 +27,6 @@ import {
 	generateConversationTitle
 } from '#lib/utils/index.ts';
 import { goto } from '#lib/utils/navigation.ts';
-import { withSearchChatsDisabled } from '#lib/utils/search-chats.ts';
 import { browser } from '$app/env';
 import { resolve } from '$app/paths';
 import { SvelteSet } from 'svelte/reactivity';
@@ -562,13 +561,7 @@ class ConversationsStore implements ConversationsPreferencesHost {
 	async importConversationsData(
 		data: ExportedConversations
 	): Promise<{ imported: DatabaseConversation[]; skipped: DatabaseConversation[] }> {
-		// exports can predate search_chats or come from another device, keep it off like for existing chats
-		const result = await DatabaseService.importConversations(
-			(Array.isArray(data) ? data : [data]).map(({ conv, messages }) => ({
-				conv: { ...conv, disabledTools: withSearchChatsDisabled(conv.disabledTools) },
-				messages
-			}))
-		);
+		const result = await DatabaseService.importConversations(Array.isArray(data) ? data : [data]);
 
 		await this.loadConversations();
 

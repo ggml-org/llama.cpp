@@ -37,12 +37,17 @@ struct ggml_openvino_source_mapping {
     uint64_t identity;
     // The mapping cannot be written, so its pages always hold the file's bytes.
     bool read_only;
-    // The mapped file (Linux), empty when unknown.
+    // The mapped file (UTF-8 on Windows), empty when unknown.
     std::string path;
 };
 
-// Identity of the open file |fd| (Linux), the same value find_source_mapping() stores; 0 if unknown.
-uint64_t ggml_openvino_file_identity(int fd);
+// Identity of the open file, the same value find_source_mapping() stores; 0 if unknown.
+#ifdef _WIN32
+// |file| is a HANDLE with at least FILE_READ_ATTRIBUTES access.
+uint64_t ggml_openvino_file_identity(void * file);
+#else
+uint64_t ggml_openvino_file_identity(int fd);  // Linux
+#endif
 
 // Find the file mapping that holds [data, data + size), or nullptr. Cache mappings for one buffer lifetime.
 const ggml_openvino_source_mapping * ggml_openvino_find_source_mapping(const void * data, size_t size,

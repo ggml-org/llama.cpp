@@ -37,7 +37,6 @@
 		chatStore,
 		conversationsStore,
 		deviceStore,
-		mcpStore,
 		modelsStore,
 		serverStore,
 		settingsStore,
@@ -198,8 +197,8 @@
 				page.status !== HTTP_STATUS.FORBIDDEN
 			) {
 				const headers: Record<string, string> = {
-					[HEADERS.CONTENT_TYPE]: MimeTypeApplication.JSON,
-					[HEADERS.AUTHORIZATION]: `${HEADERS.BEARER}${apiKey.trim()}`
+					[HEADERS.AUTHORIZATION]: `${HEADERS.BEARER}${apiKey.trim()}`,
+					[HEADERS.CONTENT_TYPE]: MimeTypeApplication.JSON
 				};
 
 				fetch(serverUrl('/props'), { headers })
@@ -307,38 +306,6 @@
 		return () => {
 			modelsStore.status.unsubscribe();
 		};
-	});
-
-	// Background MCP server health checks on app load.
-	// Health-check every configured server with a URL - including disabled ones -
-	// so the MCP servers dialog can display health metadata for servers that are
-	// currently turned off. Disabled servers never get promoted to active
-	// connections (see runHealthCheck), so their tools/prompts/resources stay
-	// out of the chat-side stores.
-	// Only IDLE servers are checked; already-resolved (SUCCESS / ERROR) servers
-	// keep their existing state, so adding or removing a server does not flash
-	// every other card back through skeleton state.
-	$effect(() => {
-		if (!browser) return;
-
-		// Enable MCP off: no server is checked or connected, open connections close
-		if (!mcpStore.isFeatureEnabled) {
-			untrack(() => void mcpStore.shutdown());
-
-			return;
-		}
-
-		const mcpServers = mcpStore.getServers();
-		const serversWithUrls = mcpServers.filter((s) => s.url.trim());
-
-		if (serversWithUrls.length > 0) {
-			untrack(() => {
-				// Run health checks in background (don't await)
-				mcpStore.runHealthChecksForServers(serversWithUrls, true).catch((error) => {
-					console.warn('[layout] MCP health checks failed:', error);
-				});
-			});
-		}
 	});
 
 	// Monitor API key changes and redirect to error page if removed or changed when required

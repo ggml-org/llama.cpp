@@ -119,6 +119,22 @@ def test_router_unload_model():
     _wait_for_model_status(model_id, {"unloaded"})
 
 
+def test_router_unload_model_wait():
+    global server
+    server.models_max = 1
+    server.start()
+    model_a = "ggml-org-dev/tinygemma3-GGUF:Q8_0"
+    model_b = "ggml-org-dev/test-model-stories260K:F32"
+
+    _load_model_and_wait(model_a)
+
+    # the process has exited when the answer comes, so its slot is free right away
+    unload_res = server.make_request("POST", "/models/unload?wait=1", data={"model": model_a})
+    assert unload_res.status_code == 200
+    assert _get_model_status(model_a) == "unloaded"
+    _load_model_and_wait(model_b)
+
+
 def test_router_models_max_evicts_lru():
     global server
     server.models_max = 2

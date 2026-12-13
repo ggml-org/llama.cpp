@@ -14,24 +14,24 @@
 	let { header, isActive, onSectionChange, sections }: Props = $props();
 
 	const ITEM_CLASS =
-		'flex w-full cursor-pointer items-center gap-3 rounded-lg px-3 py-2 text-left text-body-sm transition-colors hover:bg-accent';
+		'flex w-full cursor-pointer items-center gap-2 rounded-md px-3 py-1.5 text-left text-body-sm transition-colors';
 </script>
 
-<div class="sticky top-12 hidden w-64 flex-col gap-6 self-start md:flex">
+<div class="sticky top-4 hidden flex-col gap-3 md:flex">
 	{@render header?.()}
 
-	<nav class="space-y-1">
+	<nav>
 		{#each sections as section (section.title)}
 			<button
 				class={[
 					ITEM_CLASS,
-					isActive(section) ? 'bg-accent text-accent-foreground' : 'text-muted-foreground'
+					isActive(section) ? 'bg-accent text-accent-foreground' : 'hover:bg-accent/50'
 				]}
 				onclick={() => onSectionChange?.(section.title)}
 			>
 				<section.icon class={ICON_CLASS_DEFAULT} />
 
-				<span class="ml-2">{section.title}</span>
+				<span>{section.title}</span>
 			</button>
 		{/each}
 	</nav>

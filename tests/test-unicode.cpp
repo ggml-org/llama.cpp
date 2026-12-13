@@ -2,6 +2,7 @@
 
 #include <cstdio>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -121,6 +122,114 @@ int main() {
         fprintf(stderr, "\n");
         success = false;
     }
+
+    // flint pre-tokenizer: the std::regex fallback recurses per whitespace char and overflows the stack
+    const std::vector<std::string> flint_exprs = {
+        "\\p{N}{1,3}",
+        "[一-龥぀-ゟ゠-ヿ]+",
+        "[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?| ?[\\p{P}\\p{S}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+",
+    };
+    // the 1M-newline case only overflows on musl-sized stacks; on glibc it passes with the std::regex fallback too
+    const struct {
+        std::string text;
+        std::vector<std::string> expected;
+    } flint_tests[] = {
+        { "abc" + std::string(1000000, '\n') + "def", { "abc", std::string(1000000, '\n'), "def" } },
+        { "a  b",              { "a", " ", " b" } },
+        { "ABCdef's tail",     { "ABCdef's", " tail" } },
+        { "1234567",           { "123", "456", "7" } },
+        { "你好world",          { "你好", "world" } },
+        { "it'ſ",              { "it", "'ſ" } },
+        { "123don't",          { "123", "don't" } },
+        { "123don'",           { "123", "don", "'" } },
+        { "hi .\n",            { "hi", " .\n" } },
+        { "a\x01 b",           { "a", "\x01", " b" } },
+        { "a  ",               { "a", "  " } },
+        { "a1b22c333",         { "a", "1", "b", "22", "c", "333" } },
+        { "getUserByID",       { "get", "User", "By", "ID" } },
+        { "AbC",               { "Ab", "C" } },
+        { "aBc",               { "a", "Bc" } },
+        { "ABC",               { "ABC" } },
+        { "\u0301" "B",        { "\u0301", "B" } },
+        { "getUserByID HTTPServer ÀbcDÉf", { "get", "User", "By", "ID", " HTTPServer", " Àbc", "DÉf" } },
+    };
+    // run on a worker thread: musl gives pthreads a small stack, where the std::regex fallback overflows
+    bool flint_success = true;
+    std::thread flint_thread([&] {
+        for (const auto & test : flint_tests) {
+            const auto actual = unicode_regex_split(test.text, flint_exprs, false);
+            if (actual != test.expected) {
+                fprintf(stderr, "unexpected flint split:");
+                for (const auto & piece : actual) {
+                    fprintf(stderr, " [%s]", piece.c_str());
+                }
+                fprintf(stderr, "\n");
+                flint_success = false;
+            }
+        }
+    });
+    flint_thread.join();
+    success &= flint_success;
+
+    const auto check_splits = [&success] (
+            const char * name,
+            const std::vector<std::string> & exprs,
+            const std::vector<std::pair<std::string, std::vector<std::string>>> & tests) {
+        for (const auto & test : tests) {
+            const auto actual = unicode_regex_split(test.first, exprs, false);
+            if (actual != test.second) {
+                fprintf(stderr, "unexpected %s split:", name);
+                for (const auto & piece : actual) {
+                    fprintf(stderr, " [%s]", piece.c_str());
+                }
+                fprintf(stderr, "\n");
+                success = false;
+            }
+        }
+    };
+
+    // \p{N}: each digit is its own chunk
+    const std::vector<std::string> digit_exprs = {
+        "\\p{N}",
+    };
+    check_splits("digit", digit_exprs, {
+        { "a1b22",   { "a", "1", "b", "2", "2" } },
+        { "a١٢٣b",   { "a", "١", "٢", "٣", "b" } },
+    });
+
+    // \p{N}+: whole digit runs
+    const std::vector<std::string> digit_run_exprs = {
+        "\\p{N}+",
+    };
+    check_splits("digit_run", digit_run_exprs, {
+        { "a1b22",   { "a", "1", "b", "22" } },
+        { "a١٢٣b",   { "a", "١٢٣", "b" } },
+    });
+
+    // youtu first pattern: one run per character class
+    const std::vector<std::string> youtu_exprs = {
+        "[가-힣ㄱ-ㆎ]+|[！…“”‘’—：；，、-〿︰-﹏]+|[ㄅ-ㄯ]+|[一-龥぀-ゟ゠-ヿ]+",
+        "[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+",
+        "\\p{N}",
+    };
+    check_splits("youtu", youtu_exprs, {
+        { "가나！",   { "가나", "！" } },    // adjacent runs of two classes
+        { "a가나",    { "a", "가나" } },     // gap before a run
+        { "가！나",   { "가", "！", "나" } },  // Hangul next to fullwidth punctuation
+        { "、　、",   { "、", "　", "、" } },  // U+3000 is whitespace, not punctuation
+    });
+
+    // minicpm5: a modified list end to end, both digit alternatives are standalone entries
+    const std::vector<std::string> minicpm5_exprs = {
+        "\\p{N}{1,3}",
+        "(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+",
+        "\\p{N}+",
+    };
+    check_splits("minicpm5", minicpm5_exprs, {
+        { "1234567",  { "123", "456", "7" } },
+        { "a1b22",    { "a", "1", "b", "22" } },
+        { "don't123", { "don", "'t", "123" } },
+    });
 
     return success ? 0 : 1;
 }

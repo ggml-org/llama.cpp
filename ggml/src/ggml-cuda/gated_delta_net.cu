@@ -32,10 +32,10 @@ struct gdn_replay_args {
 
 // the scale of rms_norm_f32<float, 32, 1, true> for a row of 128 values, with the same order of the sums
 static __device__ __forceinline__ float gdn_rms_norm_scale(const float * row, const int lane, const float eps) {
-    const float4 x = ((const float4 *) row)[lane];
+    const float4 x = ((const float4 *) row)[lane % 32];
     float tmp = 0.0f;
     tmp += x.x*x.x + x.y*x.y + x.z*x.z + x.w*x.w;
-    tmp = warp_reduce_sum(tmp);
+    tmp = warp_reduce_sum<32>(tmp);
     return rsqrtf(tmp / 128 + eps);
 }
 
@@ -69,11 +69,6 @@ gated_delta_net_cuda(const float * q,
                                      int           K,
                                      const gdn_replay_args rep) {
     static_assert(!prologue || (!KDA && !keep_rs_t && S_v == 128), "the prologue is for S_v 128 without KDA");
-    if constexpr (prologue && ggml_cuda_get_physical_warp_size() != 32) {
-        // the prologue norms a row of 128 values per warp of 32 lanes, the host only launches it on such devices
-        NO_DEVICE_CODE;
-        return;
-    }
     const uint32_t h_idx    = blockIdx.x;
     const uint32_t sequence = blockIdx.y;
 
@@ -347,10 +342,9 @@ static void launch_gated_delta_net(
     const uint3 rq3_magic   = init_fastdiv_values(rq3);
 
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(grid_dims, block_dims, 0, stream);
-    // devices with warps of 64 lanes have no prologue variant (see ggml_cuda_gated_delta_net_prologue_supported)
     if constexpr (!KDA && !keep_rs_t) {
         if (prologue) {
-            GGML_ASSERT(S_v == 128 && warp_size == 32);
+            GGML_ASSERT(S_v == 128);
             ggml_cuda_kernel_launch(gated_delta_net_cuda<128, false, false, replay, gdn_cols_per_warp, true>, launch_params,
                 q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H,
                 n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
@@ -431,7 +425,7 @@ static ggml_cuda_gdn_mma_args ggml_cuda_gdn_mma_args_from_tensor(const ggml_tens
 
 bool ggml_cuda_gated_delta_net_prologue_supported(int device, const ggml_tensor * dst, const ggml_cuda_gated_delta_net_fused_cache & cache) {
     const ggml_tensor * v = dst->src[2];
-    if (v->ne[0] != 128 || dst->src[3]->ne[0] != 1 || ggml_get_op_params_i32(dst, 0) > 1 || ggml_cuda_info().devices[device].warp_size != 32) {
+    if (v->ne[0] != 128 || dst->src[3]->ne[0] != 1 || ggml_get_op_params_i32(dst, 0) > 1) {
         return false;
     }
     if (dst->src[6] != nullptr) {

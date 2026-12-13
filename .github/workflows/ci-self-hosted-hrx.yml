@@ -72,15 +72,16 @@ jobs:
         id: hrx-sdk
         run: |
           HRX_SDK_PATH=${HRX_SDK_PATH:-$RUNNER_TOOL_CACHE/hrx-sdk/v0.2.0}
-          if [ ! -f "$HRX_SDK_PATH/lib/cmake/hrx/hrx-config.cmake" ]; then
+          if [ ! -f "$HRX_SDK_PATH/lib/cmake/hrx/hrx-config.cmake" ] || [ ! -x "$HRX_SDK_PATH/bin/loom-link" ]; then
             curl -L https://github.com/ROCm/hrx-system/archive/refs/tags/v0.2.0.tar.gz | tar xz -C "$RUNNER_TEMP"
             cd "$RUNNER_TEMP/hrx-system-0.2.0"
             python3 dev.py cmake setup
             source .venv/bin/activate
             cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DBUILD_SHARED_LIBS=OFF -DIREE_ENABLE_WERROR_FLAG=OFF \
                   -DLIBHRX_BUILD=ON -DLIBHRX_BUILD_HIP_BINDING=OFF -DLIBHRX_BUILD_PASSTHROUGH=OFF -DLIBHRX_BUILD_CTS=OFF
-            cmake --build build --target hrx hrx-info loomc_shared
+            cmake --build build --target hrx hrx-info loomc_shared loom-link
             cmake --install build --prefix "$HRX_SDK_PATH" --component HrxPublicDist
+            cmake --install build --prefix "$HRX_SDK_PATH" --component IREETool-loom-link
           fi
           echo "HRX_SDK_PATH=$HRX_SDK_PATH" >> "$GITHUB_ENV"
 

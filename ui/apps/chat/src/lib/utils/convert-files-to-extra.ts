@@ -1,6 +1,6 @@
+import { imageBase64UrlToPngDataUrl, isSvgMimeType, isWebpMimeType } from './image-to-png';
 import { clampPdfDpi } from './pdf-dpi';
 import { convertPdfToImage, convertPdfToText } from './pdf-processing';
-import { imageBase64UrlToPngDataUrl, isSvgMimeType, isWebpMimeType } from './image-to-png';
 import { isLikelyTextFile, readFileAsText } from './text-files';
 import { AttachmentType, FileTypeCategory, SpecialFileType } from '#lib/enums/index.ts';
 import { modelsStore } from '#lib/stores/models/index.svelte.ts';
