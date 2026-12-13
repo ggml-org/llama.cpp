@@ -1151,9 +1151,6 @@ void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer, const g
     if (tensor->type == GGML_TYPE_IQ4_NL) {
         ggml_tensor_extra_cl_iq4_nl * extra = (ggml_tensor_extra_cl_iq4_nl *)tensor->extra;
 
-        cl_mem data_device = ggml_cl_create_temp_download_buffer(context, queue, ggml_nbytes(tensor), tensor->name);
-        GGML_ASSERT(data_device != NULL && "get_tensor: temp download buffer alloc failed");
-
 #ifdef GGML_OPENCL_USE_ADRENO_KERNELS
         if (use_adreno_kernels(backend_ctx, tensor)) {
             ggml_cl_buffer buf_trans_q;
@@ -1197,6 +1194,10 @@ void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer, const g
             return;
         }
 #endif
+
+        cl_mem data_device = ggml_cl_create_temp_download_buffer(context, queue, ggml_nbytes(tensor), tensor->name);
+        GGML_ASSERT(data_device != NULL && "get_tensor: temp download buffer alloc failed");
+
         cl_kernel kernel = backend_ctx->repack.kernel_restore_block_iq4_nl;
         cl_ulong n_blk = ggml_nelements(tensor)/ggml_blck_size(tensor->type);
 
@@ -1332,9 +1333,6 @@ void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer, const g
             return;
         }
         if (use_adreno_moe_kernels(backend_ctx, tensor)) {
-            cl_mem data_device = ggml_cl_create_temp_download_buffer(context, queue, ggml_nbytes(tensor), tensor->name);
-            GGML_ASSERT(data_device != NULL && "get_tensor: temp download buffer alloc failed");
-
             cl_kernel kernel = backend_ctx->repack.kernel_restore_block_q4_k_trans4_ns;
 
             int ne00 = tensor->ne[0];
@@ -1446,8 +1444,6 @@ void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer, const g
 
 #ifdef GGML_OPENCL_USE_ADRENO_KERNELS
         if (use_adreno_moe_kernels(backend_ctx, tensor)) {
-            cl_mem data_device = ggml_cl_create_temp_download_buffer(context, queue, ggml_nbytes(tensor), tensor->name);
-            GGML_ASSERT(data_device != NULL && "get_tensor: temp download buffer alloc failed");
             cl_kernel kernel = backend_ctx->repack.kernel_restore_block_q5_k_trans4_ns;
 
             int ne00 = tensor->ne[0];
