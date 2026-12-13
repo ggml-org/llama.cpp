@@ -2381,14 +2381,13 @@ static bool parse_preset_int(const std::string & str, int64_t min_value, int64_t
     }
 }
 
-// read an integer option from the model preset (which already has the router CLI args merged into it), falling back to the router value when the preset does not set a valid one
-static int64_t resolve_preset_int(const common_preset & preset, const char * key, int64_t min_value, int64_t max_value, int64_t fallback) {
+// read an integer option from the model preset (the per-model values with the router's explicit CLI args applied on top); returns false when the option is set but invalid, and leaves value untouched when it is not set
+static bool read_preset_int(const common_preset & preset, const char * key, int64_t min_value, int64_t max_value, int64_t & value) {
     std::string str;
-    int64_t value = 0;
-    if (preset.get_option(key, str) && parse_preset_int(str, min_value, max_value, value)) {
-        return value;
+    if (!preset.get_option(key, str)) {
+        return true;
     }
-    return fallback;
+    return parse_preset_int(str, min_value, max_value, value);
 }
 
 // the slot context a model will report once loaded, computed from its resolved configuration with the same steps the child applies when it starts (see server_context::n_ctx_slot): an auto --parallel becomes 4 slots over a unified KV cache, --kv-unified-per-slot sizes the KV pool when no ctx size is pinned, a ctx size of 0 allocates the trained maximum, the total is padded to a multiple of 256 and split by --parallel, and the result is capped by --kv-unified-per-slot and by the trained maximum
@@ -2397,28 +2396,26 @@ static uint32_t resolve_slot_context_length(const server_model_meta & meta, cons
         return 0;
     }
 
-    int64_t n_ctx = 0;
-    bool ctx_size_resolved = false;
+    int64_t n_ctx = params.n_ctx;
+    int64_t n_parallel = params.n_parallel;
+    int64_t kv_unified_per_slot = params.kv_unified_per_slot;
+    // the child parses these with std::stoi, so an invalid preset value makes it load with a different size or fail: report nothing rather than guess
+    if (!read_preset_int(meta.preset, "LLAMA_ARG_CTX_SIZE", 0, INT32_MAX, n_ctx) ||
+        !read_preset_int(meta.preset, "LLAMA_ARG_N_PARALLEL", -1, INT32_MAX, n_parallel) || n_parallel == 0 ||
+        !read_preset_int(meta.preset, "LLAMA_ARG_KV_UNIFIED_PER_SLOT", 0, INT32_MAX, kv_unified_per_slot)) {
+        return 0;
+    }
+    // a ctx size set in the merged preset (per-model, or the router's CLI value applied on top) wins over the router params, including 0 (the trained maximum)
     std::string ctx_size;
-    if (meta.preset.get_option("LLAMA_ARG_CTX_SIZE", ctx_size)) {
-        // an explicitly configured ctx size wins over the router value, including 0 (the trained maximum)
-        ctx_size_resolved = parse_preset_int(ctx_size, 0, INT32_MAX, n_ctx);
-    }
-    if (!ctx_size_resolved) {
-        n_ctx = params.n_ctx;
-    }
+    const bool ctx_size_resolved = meta.preset.get_option("LLAMA_ARG_CTX_SIZE", ctx_size);
     if (n_ctx < 0) {
         n_ctx = 0;
     }
-
-    int64_t n_parallel = resolve_preset_int(meta.preset, "LLAMA_ARG_N_PARALLEL", -1, INT32_MAX, params.n_parallel);
 
     std::string kv_unified_str;
     bool kv_unified = meta.preset.get_option("LLAMA_ARG_KV_UNIFIED", kv_unified_str)
         ? common_arg_utils::is_truthy(kv_unified_str)
         : params.kv_unified;
-
-    const int64_t kv_unified_per_slot = resolve_preset_int(meta.preset, "LLAMA_ARG_KV_UNIFIED_PER_SLOT", 0, INT32_MAX, params.kv_unified_per_slot);
 
     if (n_parallel < 0) {
         // --parallel auto: the child starts 4 slots over a unified KV cache
@@ -2428,6 +2425,9 @@ static uint32_t resolve_slot_context_length(const server_model_meta & meta, cons
     if (kv_unified_per_slot > 0 && n_ctx == 0 && !ctx_size_resolved) {
         // no ctx size pinned: the child sizes the KV pool from the per-slot limit
         n_ctx = n_parallel * kv_unified_per_slot;
+    }
+    if (n_ctx > INT32_MAX) {
+        return 0;
     }
 
     uint32_t total = n_ctx == 0 ? meta.n_ctx_train : uint32_t(n_ctx);

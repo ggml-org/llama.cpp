@@ -136,7 +136,6 @@ function entry(model: string, nCtxTrain: number): ApiModelDataEntry {
 }
 
 it('sorts by the meta context of a listing without the router field', async () => {
-	// a listing without the router field reports the trained context only as meta.n_ctx_train
 	mockRouterFetch([
 		entry('org/alpha-8b:Q4_K_M', 8192),
 		entry('org/beta-8b:Q4_K_M', 131072),
