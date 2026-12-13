@@ -267,6 +267,28 @@ def test_draft_token_probs():
     assert any(tok["logprob"] < -1e-4 for tok in probs_draft)
 
 
+def test_draft_token_probs_post_sampling():
+    server.start()
+    res = server.make_request("POST", "/completion", data={
+        "prompt": "I believe the meaning of life is",
+        "seed": 4242,
+        "temperature": 1.0,
+        "top_k": 4,
+        "samplers": ["top_k", "temperature"],
+        "backend_sampling": False,
+        "n_predict": 16,
+        "n_probs": 4,
+        "post_sampling_probs": True,
+    })
+    assert res.status_code == 200, res.body
+    assert res.body["timings"]["draft_n"] > 0
+    rows = res.body["completion_probabilities"]
+    assert len(rows) == res.body["timings"]["predicted_n"]
+    for row in rows:
+        assert len(row["top_probs"]) == 4, row
+        assert 0.0 < row["prob"] < 1.0, row
+
+
 def test_mtp_draft_matches_target():
     # greedy tokens are identical with and without the MTP head of small-test, and the draft is actually used
     global server
