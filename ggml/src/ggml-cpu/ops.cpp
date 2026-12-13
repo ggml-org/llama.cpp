@@ -6027,7 +6027,6 @@ static void ggml_compute_forward_soft_max_f32(
                 float       * mp_f32 = src1 ? (float       *)((char *) src1->data + i11*nb11 + i12*nb12 + i13*nb13) : NULL;
 
                 // scale src0 and add the mask/ALiBi bias straight into dst, saving the per-thread workspace and one to two sweeps per row.
-                // The f32 paths use the same GGML_F32_VEC macros as ggml_vec_scale_f32, so every arch keeps hand-SIMD quality.
                 if (mp_f32) {
                     if (use_f16) {
                         // f16 mask: f16->f32 blocks SIMD, keep scalar
@@ -6038,16 +6037,25 @@ static void ggml_compute_forward_soft_max_f32(
                     } else {
 #if defined(GGML_SIMD)
                         // f32 mask: one vectorized scale + mask pass
-                        const int np = (ne00 & ~(GGML_F32_STEP - 1));
+#if defined(__ARM_FEATURE_SVE)
+                        const int f32_epr  = svcntw();
+                        const int f32_arr  = 2;
+                        const int f32_step = f32_epr * f32_arr;
+#else
+                        const int f32_epr  = GGML_F32_EPR;
+                        const int f32_arr  = GGML_F32_ARR;
+                        const int f32_step = GGML_F32_STEP;
+#endif
+                        const int np = (ne00 / f32_step) * f32_step;
                         const GGML_F32_VEC vscale = GGML_F32_VEC_SET1(scale);
                         const GGML_F32_VEC vslope = GGML_F32_VEC_SET1(slope);
-                        for (int i = 0; i < np; i += GGML_F32_STEP) {
-                            for (int j = 0; j < GGML_F32_ARR; j++) {
-                                GGML_F32_VEC va = GGML_F32_VEC_LOAD(sp + i + j*GGML_F32_EPR);
+                        for (int i = 0; i < np; i += f32_step) {
+                            for (int j = 0; j < f32_arr; j++) {
+                                GGML_F32_VEC va = GGML_F32_VEC_LOAD(sp + i + j*f32_epr);
                                 va = GGML_F32_VEC_MUL(va, vscale);
-                                GGML_F32_VEC vm = GGML_F32_VEC_LOAD(mp_f32 + i + j*GGML_F32_EPR);
+                                GGML_F32_VEC vm = GGML_F32_VEC_LOAD(mp_f32 + i + j*f32_epr);
                                 va = GGML_F32_VEC_FMA(va, vm, vslope);
-                                GGML_F32_VEC_STORE(dp + i + j*GGML_F32_EPR, va);
+                                GGML_F32_VEC_STORE(dp + i + j*f32_epr, va);
                             }
                         }
                         for (int i = np; i < ne00; ++i) {
