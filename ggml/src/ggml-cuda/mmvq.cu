@@ -39,6 +39,7 @@ using vec_dot_q_cuda_prepared_t = void (*)(const void *, const block_q8_1 *, int
 
 template <int ncols = 1>
 static constexpr __device__ std::conditional_t<ncols == 1, vec_dot_q_cuda_t, vec_dot_q_cuda_prepared_t<ncols>> get_vec_dot_q_cuda(ggml_type type) {
+    // TODO: add prepared MMVQ support for the types restricted to ncols == 1.
     switch (type) {
         case GGML_TYPE_Q1_0:    if constexpr (ncols == 1) { return vec_dot_q1_0_q8_1; } break;
         case GGML_TYPE_Q2_0:    if constexpr (ncols == 1) { return vec_dot_q2_0_q8_1; } break;
