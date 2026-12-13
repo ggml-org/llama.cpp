@@ -741,6 +741,28 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 	 * Saves the system message written in the chat form or its dialog. A new chat keeps it
 	 * pending until the first message is sent, so no empty conversation is created.
 	 */
+	/**
+	 * Hand the message queued while `convId` is busy back to its input box as
+	 * a draft: when the user cancels it, or the run ends without it (stopped or
+	 * failed). It is not sent on its own, but stays with the user to edit or
+	 * send again; a reply still streaming carries on.
+	 */
+	returnQueuedMessages(convId: string): void {
+		const queued = [
+			agenticStore.consumePendingSteeringMessage(convId),
+			this.consumePendingMessage(convId)
+		].filter((msg) => msg !== null);
+
+		if (queued.length === 0) return;
+
+		draftMessagesStore.returnQueuedMessage(
+			convId,
+			queued.map((msg) => msg.content).join('\n\n'),
+			queued.flatMap((msg) => msg.extras ?? []),
+			conversationsStore.activeConversation?.id === convId
+		);
+	}
+
 	async saveSystemPrompt(content: string): Promise<void> {
 		if (!conversationsStore.activeConversation) {
 			this.pendingSystemMessage = content;
@@ -1747,27 +1769,6 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 		await DatabaseService.deleteMessage(message.id);
 
 		if (message.parent) await conversationsStore.updateCurrentNode(message.parent);
-	}
-
-	/**
-	 * Hand the message queued while `convId` was busy back to its input box as
-	 * a draft, for a run that ended without it (stopped or failed): it is not
-	 * sent on its own, but stays with the user to edit or send again.
-	 */
-	private returnQueuedMessages(convId: string): void {
-		const queued = [
-			agenticStore.consumePendingSteeringMessage(convId),
-			this.consumePendingMessage(convId)
-		].filter((msg) => msg !== null);
-
-		if (queued.length === 0) return;
-
-		draftMessagesStore.returnQueuedMessage(
-			convId,
-			queued.map((msg) => msg.content).join('\n\n'),
-			queued.flatMap((msg) => msg.extras ?? []),
-			conversationsStore.activeConversation?.id === convId
-		);
 	}
 
 	private async savePartialResponseIfNeeded(convId?: string): Promise<void> {
