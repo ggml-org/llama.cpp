@@ -2,7 +2,7 @@
 """stress test for the /v1/systemone (decision) endpoint of llama-server
 
 start one server per config, send many request shapes (prompt length, number of questions and options,
-images, concurrent requests), report crashes, 5xx answers and compute buffer sizes
+images, audio, concurrent requests), report crashes, 5xx answers and compute buffer sizes
 GGML_SCHED_DEBUG_REALLOC=1 is set by default, so any graph realloc aborts the server
 
 usage:
@@ -14,7 +14,9 @@ usage:
 import argparse
 import base64
 import collections
+import io
 import json
+import math
 import os
 import re
 import socket
@@ -23,6 +25,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import wave
 import zlib
 from concurrent.futures import ThreadPoolExecutor
 
@@ -44,6 +47,18 @@ def make_png(w: int = 64, h: int = 64) -> str:
     png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
     png += chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b"")
     return "data:image/png;base64," + base64.b64encode(png).decode()
+
+
+def make_wav(seconds: float, rate: int = 16000) -> str:
+    # 440 Hz sine tone, mono PCM16
+    n = int(seconds * rate)
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(rate)
+        w.writeframes(struct.pack(f"<{n}h", *(int(0.3 * 32767 * math.sin(2 * math.pi * 440 * i / rate)) for i in range(n))))
+    return "data:audio/wav;base64," + base64.b64encode(buf.getvalue()).decode()
 
 
 def q_noul():
@@ -140,7 +155,7 @@ def parse_buffers(text: str) -> dict:
     return res
 
 
-def run_config(args, cfg: dict, cfg_name: str, image: str) -> dict:
+def run_config(args, cfg: dict, cfg_name: str, image: str, audio: dict) -> dict:
     log_path = os.path.join(args.log_dir, f"server_{cfg_name}.log")
     srv = Server(args, cfg, log_path)
     out = {"cfg": cfg_name, "results": [], "died": None, "buffers": {}, "log": log_path}
@@ -166,14 +181,20 @@ def run_config(args, cfg: dict, cfg_name: str, image: str) -> dict:
             send("image1", {"state": SENT, "questions": {"a": q_noul(), "b": q_choice(4)}, "images": [image]})
             send("image2", {"state": SENT, "questions": {"a": q_noul()}, "images": [image, image]})
             send("image_null_state", {"state": None, "questions": {"a": q_noul()}, "images": [image]})
+        if not args.no_audio:
+            send("audio_1s",  {"state": SENT, "questions": {"a": q_noul(), "b": q_choice(4)}, "audio": [audio["short"]]})
+            send("audio_10s", {"state": SENT, "questions": {"a": q_noul()}, "audio": [audio["long"]]})
+            send("audio_null_state", {"state": None, "questions": {"a": q_noul()}, "audio": [audio["short"]]})
 
-        # mixed shapes, some with images, all sent at the same time
+        # mixed shapes, some with images or audio, all sent at the same time
         bodies = []
         for i in range(cfg["n_parallel"] * 4):
             body = {"state": SENT * (1 + (i * 7) % 20),
                     "questions": [{"a": q_noul()}, {"a": q_choice(2 + i)}, {f"q{j}": q_noul() for j in range(1 + i)}][i % 3]}
             if not args.no_image and i % 4 == 3:
                 body["images"] = [image]
+            if not args.no_audio and i % 4 == 1:
+                body["audio"] = [audio["short"] if i % 8 == 1 else audio["long"]]
             bodies.append((f"concurrent{i}", body))
         with ThreadPoolExecutor(max_workers=cfg["n_parallel"] * 2) as ex:
             list(ex.map(lambda b: send(*b), bodies))
@@ -200,6 +221,7 @@ def main():
     parser.add_argument("--timeout", type=float, default=120, help="timeout of one request, in seconds")
     parser.add_argument("--start-timeout", type=float, default=300, help="timeout of the server start, in seconds")
     parser.add_argument("--no-image", action="store_true", help="skip the requests with images")
+    parser.add_argument("--no-audio", action="store_true", help="skip the requests with audio")
     parser.add_argument("--allow-realloc", action="store_true", help="do not set GGML_SCHED_DEBUG_REALLOC=1")
     parser.add_argument("--json", default=None, help="write all results to this file")
     parser.add_argument("server_args", nargs=argparse.REMAINDER, help="-- <llama-server args>")
@@ -211,6 +233,7 @@ def main():
     os.makedirs(args.log_dir, exist_ok=True)
 
     image = make_png()
+    audio = {"short": make_wav(1.0), "long": make_wav(10.0)}
     all_out = []
     n_bad = 0
     for spec in args.configs.split(","):
@@ -218,7 +241,7 @@ def main():
         cfg = {"n_ctx": int(n_ctx), "n_batch": int(n_batch), "n_ubatch": int(n_ubatch), "n_parallel": int(n_parallel), "fa": fa}
         name = f"c{n_ctx}_ub{n_ubatch}_np{n_parallel}_fa{fa}"
         t0 = time.time()
-        out = run_config(args, cfg, name, image)
+        out = run_config(args, cfg, name, image, audio)
         all_out.append(out)
 
         counts = collections.Counter(str(s) for _, s, _ in out["results"])

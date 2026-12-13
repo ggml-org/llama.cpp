@@ -266,6 +266,22 @@ def test_systemone_images_then_text_no_realloc(decision_type: str, monkeypatch):
         assert res.status_code == 200
 
 
+@pytest.mark.parametrize("decision_type", ["clef-omni", "lfm2-d1-omni", "lfm3-d1-omni"])
+def test_systemone_audio_then_text_no_realloc(decision_type: str, monkeypatch):
+    global server
+    monkeypatch.setenv("GGML_SCHED_DEBUG_REALLOC", "1")
+    server = ServerPreset.tinydecision(decision_type)
+    server.start()
+    audio = "data:audio/wav;base64," + get_wav_base64()
+    for data in [
+        {"state": TEST_STATE, "questions": TEST_QUESTIONS, "audio": [audio]},
+        {"state": TEST_STATE, "questions": TEST_QUESTIONS},
+        {"state": TEST_STATE * 20, "questions": TEST_QUESTIONS},
+    ]:
+        res = server.make_request("POST", "/v1/systemone", data=data)
+        assert res.status_code == 200
+
+
 def test_systemone_images():
     global server
     server = ServerPreset.tinyopenjev()
