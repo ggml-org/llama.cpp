@@ -100,7 +100,11 @@ static __device__ __forceinline__ uint32_t unpack_ksigns(const uint8_t v) {
     const uint32_t p = __popc(v) & 1;
     const uint32_t s = v ^ p << 7;
     // broadcast over uint to allow for 0x08040201 / 0x80402010 as selectors
+#if defined(GGML_USE_HIP)
+    return ggml_hip_perm(s, s, 0);
+#else
     return s * 0x01010101;
+#endif // defined(GGML_USE_HIP)
 }
 
 // VDR = vec dot ratio, how many contiguous integers each thread processes when the vec dot kernel is called
