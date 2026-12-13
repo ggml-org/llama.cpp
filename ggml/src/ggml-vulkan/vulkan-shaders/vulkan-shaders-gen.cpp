@@ -497,7 +497,7 @@ void process_shaders() {
         // dequant_funcs.glsl; the transpose indexing lives only there.
         if (tname == "q8_0" || tname == "q4_0" || tname == "q5_1" || tname == "q5_0" ||
             tname == "q4_1" || tname == "iq4_nl") {
-            string_to_spv("dequant_" + tname + "_transpose", "dequant_transpose.comp", merge_maps(base_dict, {{data_a_key, "1"}, {"D_TYPE", "float16_t"}}));
+            string_to_spv("dequant_" + tname + "_transpose", "dequant_transpose.comp", merge_maps(base_dict, {{data_a_key, "1"}}));
         }
 
         shader = (tname == "f32" || tname == "f16" || tname == "bf16" || tname == "f8_e4m3") ? "get_rows.comp" : "get_rows_quant.comp";
