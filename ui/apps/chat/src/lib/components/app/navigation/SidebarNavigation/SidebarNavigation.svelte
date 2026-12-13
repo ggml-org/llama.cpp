@@ -1,13 +1,6 @@
 <script lang="ts">
 	import { Button } from '@ggml-org/llama-ui/ui/button';
-	import {
-		PanelLeft,
-		PanelLeftClose,
-		PanelLeftOpen,
-		Search,
-		Settings,
-		SquarePen
-	} from '@lucide/svelte';
+	import { Settings, SquarePen } from '@lucide/svelte';
 	import {
 		ActionIcon,
 		DialogConversationArchive,
@@ -20,11 +13,12 @@
 		DialogMcpServers,
 		DialogSearch,
 		DialogSettingsChat,
-		Logo,
 		ModelsManagerModelDrawer,
 		SettingsSheet,
 		SidebarNavigationActions,
-		SidebarNavigationConversationList
+		SidebarNavigationConversationList,
+		SidebarNavigationHeader,
+		SidebarNavigationTitlebarToggle
 	} from '#lib/components/app/index.ts';
 	import {
 		ROUTES,
@@ -38,10 +32,9 @@
 		SIDEBAR_OVERSTRETCH_PX,
 		SIDEBAR_REVEAL_ACTION_DELAY_MS,
 		SIDEBAR_SETTLE_MS,
-		SIDEBAR_TOGGLE_MS,
-		TITLEBAR_CORNER_REACH
+		SIDEBAR_TOGGLE_MS
 	} from '#lib/constants/index.ts';
-	import { SidebarAction, TooltipSide } from '#lib/enums/index.ts';
+	import { SidebarAction } from '#lib/enums/index.ts';
 	import { useKeyboardShortcuts } from '#lib/hooks/use-keyboard-shortcuts.svelte.ts';
 	import { useMarqueeSelection } from '#lib/hooks/use-marquee-selection.svelte.ts';
 	import { RouterService } from '#lib/services/router.service.ts';
@@ -49,7 +42,6 @@
 	import type { SettingsTarget } from '#lib/types/index.ts';
 	import { buildConversationTree, hapticTap, remToPx } from '#lib/utils/index.ts';
 	import { goto } from '#lib/utils/navigation.ts';
-	import { resolve } from '$app/paths';
 	import { page } from '$app/state';
 	import { tick, untrack } from 'svelte';
 	import { SvelteSet } from 'svelte/reactivity';
@@ -63,11 +55,6 @@
 	});
 
 	let innerWidth = $state(0);
-	let logoHovered = $state(false);
-	let titlebarToggleHovered = $state(false);
-	/** Set while the pointer is in the area that shows the title bar's sidebar toggle. */
-	let isTitlebarCornerHovered = $state(false);
-	let titlebarToggleEl = $state<HTMLElement | null>(null);
 	/** Set while the collapsed sidebar is revealed by hovering its logo, until the pointer leaves it. */
 	let isPeeking = $state(false);
 	/** Set after the toggle closes the sidebar under the pointer, until the pointer leaves the logo. */
@@ -608,53 +595,6 @@
 		}
 	}
 
-	/** Where the toggle and the open sidebar end, measured on resize rather than per pointer move. */
-	let titlebarCorner = { bottom: 0, right: 0, sidebarRight: 0 };
-
-	$effect(() => {
-		const toggle = titlebarToggleEl;
-		const aside = asideEl;
-
-		if (!isToggleOnHover || !toggle) return;
-
-		const measure = () => {
-			const { bottom, right } = toggle.getBoundingClientRect();
-
-			titlebarCorner = {
-				bottom,
-				right,
-				sidebarRight: aside?.getBoundingClientRect().right ?? right
-			};
-		};
-		const observer = new ResizeObserver(measure);
-
-		observer.observe(toggle);
-
-		if (aside) observer.observe(aside);
-
-		window.addEventListener('resize', measure);
-		measure();
-
-		return () => {
-			observer.disconnect();
-			window.removeEventListener('resize', measure);
-		};
-	});
-
-	/**
-	 * Shows the toggle while the pointer is in the open sidebar's header, or near the window buttons
-	 * while it is closed; tracked by position, since an element over the area would take its clicks.
-	 */
-	function trackTitlebarCorner({ clientX: x, clientY: y }: PointerEvent) {
-		if (!isToggleOnHover) return;
-
-		const { bottom, right, sidebarRight } = titlebarCorner;
-
-		isTitlebarCornerHovered = uiStore.isSidebarExpanded
-			? x <= sidebarRight && y <= bottom
-			: x <= right + TITLEBAR_CORNER_REACH.x && y <= bottom + TITLEBAR_CORNER_REACH.y;
-	}
-
 	/** Opens the settings on a section and a setting in it, or on their first page. */
 	function openSettingsAt(target: SettingsTarget | null): void {
 		// the MCP servers have a dialog of their own, reached from the sidebar while Enable MCP is
@@ -675,13 +615,7 @@
 	}
 </script>
 
-<svelte:window
-	bind:innerWidth
-	onblur={() => (isTitlebarCornerHovered = false)}
-	onkeydown={handleKeydown}
-	onpointermove={trackTitlebarCorner}
-/>
-<svelte:document onpointerleave={() => (isTitlebarCornerHovered = false)} />
+<svelte:window bind:innerWidth onkeydown={handleKeydown} />
 
 {#if innerWidth > 768 || page.route.id !== ROUTES.SEARCH}
 	<!-- svelte-ignore a11y_no_static_element_interactions -->
@@ -739,62 +673,15 @@
 					></div>
 				{/if}
 			{:else}
-				<div class="px-2 flex items-center justify-between">
-					<div
-						class="relative"
-						onmouseenter={() => {
-							logoHovered = true;
-							peek();
-						}}
-						onmouseleave={() => {
-							logoHovered = false;
-							isPeekSuppressed = false;
-						}}
-						role="button"
-						tabindex="0"
-					>
-						<!-- the chat form's add-button key whenever the sidebar shows, open or peeking;
-						     no fill while it is hidden; hover and focus never change the fill -->
-						<ActionIcon
-							ariaLabel={!uiStore.isSidebarExpanded
-								? 'Expand navigation'
-								: isLogoToggle
-									? 'Collapse navigation'
-									: 'Go to start'}
-							class="pointer-events-auto size-10 rounded-full! md:size-9 {isStripHidden
-								? 'bg-transparent! hover:bg-transparent!'
-								: 'matte-key bg-card! hover:bg-card! dark:bg-muted-foreground/15! dark:hover:bg-muted-foreground/15!'}"
-							href={uiStore.isSidebarExpanded && !isLogoToggle ? resolve(ROUTES.START) : undefined}
-							icon={isLogoToggle && logoHovered
-								? uiStore.isSidebarExpanded
-									? PanelLeftClose
-									: PanelLeftOpen
-								: Logo}
-							iconSize="size-4.5 md:size-4"
-							onclick={!uiStore.isSidebarExpanded || isLogoToggle ? toggleExpandedMode : undefined}
-							size="lg"
-							tooltip={!uiStore.isSidebarExpanded
-								? 'Open Sidebar'
-								: isLogoToggle
-									? 'Close Sidebar'
-									: undefined}
-							tooltipSide={TooltipSide.RIGHT}
-						/>
-					</div>
-
-					<!-- a phone reaches search from a round key across from the logo, in place of the
-					     Search row among the sidebar's actions -->
-					{#if isOnMobile}
-						<ActionIcon
-							ariaLabel="Search"
-							class="matte-key size-10 rounded-full! bg-card! hover:bg-card! dark:bg-muted-foreground/15! dark:hover:bg-muted-foreground/15!"
-							icon={Search}
-							iconSize="size-4.5"
-							onclick={() => handleSidebarAction(SidebarAction.SEARCH)}
-							size="lg"
-						/>
-					{/if}
-				</div>
+				<SidebarNavigationHeader
+					{isLogoToggle}
+					{isOnMobile}
+					{isStripHidden}
+					onLogoEnter={peek}
+					onLogoLeave={() => (isPeekSuppressed = false)}
+					onSearch={() => handleSidebarAction(SidebarAction.SEARCH)}
+					onToggle={toggleExpandedMode}
+				/>
 			{/if}
 
 			<!-- the hidden strip's content goes inert, not only invisible: descendants can opt
@@ -914,35 +801,11 @@
 {/if}
 
 {#if isTitlebarToggleShown}
-	<!-- beside the window buttons, out of the drag region; shown on hover and keyboard focus -->
-	<div
-		bind:this={titlebarToggleEl}
-		class={[
-			'titlebar-start fixed z-30 flex items-center transition-opacity duration-150 has-[:focus-visible]:opacity-100',
-			!isToggleOnHover || isTitlebarCornerHovered ? 'opacity-100' : 'opacity-0'
-		]}
-	>
-		<!-- hover on the button itself, not the strip's full height, swaps the icon -->
-		<span
-			class="flex"
-			onmouseenter={() => (titlebarToggleHovered = true)}
-			onmouseleave={() => (titlebarToggleHovered = false)}
-			role="presentation"
-		>
-			<ActionIcon
-				ariaLabel={uiStore.isSidebarExpanded ? 'Collapse navigation' : 'Expand navigation'}
-				class="size-7 rounded-md text-foreground hover:bg-muted-foreground/15!"
-				icon={titlebarToggleHovered
-					? uiStore.isSidebarExpanded
-						? PanelLeftClose
-						: PanelLeftOpen
-					: PanelLeft}
-				iconSize="size-4"
-				onclick={toggleExpandedMode}
-				tooltip={uiStore.isSidebarExpanded ? 'Close Sidebar' : 'Open Sidebar'}
-			/>
-		</span>
-	</div>
+	<SidebarNavigationTitlebarToggle
+		aside={asideEl}
+		onToggle={toggleExpandedMode}
+		showOnHover={isToggleOnHover}
+	/>
 {/if}
 
 <DialogConversationRename
