@@ -79,21 +79,23 @@ static __global__ void flash_attn_ext_vec(
 
     constexpr int warp_size = ggml_cuda_fattn_vec_get_warp_size(type_K, type_V, ggml_cuda_get_physical_warp_size());
 
+    // On wave64, use the same group size for KQ and V to reduce register pressure.
+    constexpr int nthreads_f16 = warp_size > WARP_SIZE ? D/(2*cpy_ne) : 128 / cpy_nb;
     constexpr int nthreads_V_q = (D/4 < 32 ? D/4 : 32);
 #ifdef GGML_USE_HIP
 #ifdef RDNA
     constexpr int nthreads_KQ_q = bias_indexed && type_K == GGML_TYPE_F8_E4M3 ? 16 : 2;
 #else
-    constexpr int nthreads_KQ_f8 = warp_size > WARP_SIZE ? nthreads_V_q : (D == 256 && ncols == 2 ? 16 : 4);
-    constexpr int nthreads_KQ_q  = type_K == GGML_TYPE_F8_E4M3 ? nthreads_KQ_f8 : warp_size/8;
+    constexpr int nthreads_KQ_q32 = type_K == GGML_TYPE_F8_E4M3 && D == 256 && ncols == 2 ? 16 : 4;
+    constexpr int nthreads_KQ_q   = warp_size > WARP_SIZE ? nthreads_V_q : nthreads_KQ_q32;
 #endif // RDNA
 #else
     constexpr int nthreads_KQ_q = nthreads_V_q;
 #endif // GGML_USE_HIP
 
     constexpr int nthreads    = ggml_cuda_fattn_vec_get_nthreads_device();
-    constexpr int nthreads_KQ = (type_K == GGML_TYPE_F16 || type_K == GGML_TYPE_BF16) ? 128 / cpy_nb : nthreads_KQ_q;
-    constexpr int nthreads_V  = (type_V == GGML_TYPE_F16 || type_V == GGML_TYPE_BF16) ? 128 / cpy_nb : nthreads_V_q;
+    constexpr int nthreads_KQ = (type_K == GGML_TYPE_F16 || type_K == GGML_TYPE_BF16) ? nthreads_f16 : nthreads_KQ_q;
+    constexpr int nthreads_V  = (type_V == GGML_TYPE_F16 || type_V == GGML_TYPE_BF16) ? nthreads_f16 : nthreads_V_q;
 
     static_assert(warp_size % nthreads_KQ == 0, "bad nthreads_K");
     static_assert(warp_size % nthreads_V  == 0, "bad nthreads_V");
@@ -300,7 +302,7 @@ static __global__ void flash_attn_ext_vec(
 
 #if defined(GCN) || defined(CDNA)
         // FIXME: Remove the KQ and V unroll limits once full unrolling no longer reduces occupancy or causes spills.
-        constexpr bool limit_unroll = warp_size > WARP_SIZE && (Q_q8_1 || type_K == GGML_TYPE_F8_E4M3 || ncols == 1);
+        constexpr bool limit_unroll = warp_size > WARP_SIZE;
         constexpr int unroll = use_kv_rows ? 1 : 4;
 #pragma clang loop unroll_count(limit_unroll ? unroll : nthreads_KQ)
 #else
