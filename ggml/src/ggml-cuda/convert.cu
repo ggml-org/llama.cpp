@@ -428,18 +428,6 @@ static __global__ void dequantize_block_nvfp4(
     const block_nvfp4 * x = (const block_nvfp4 *) vx;
     const block_nvfp4 & xb = x[i];
 
-#if defined(GGML_USE_HIP)
-    if constexpr (!std::is_same_v<dst_t, nv_bfloat16>) {
-        constexpr int half_sub = QK_NVFP4_SUB / 2;
-        const int iq  = 4 * tid;
-        const int sub = iq / half_sub;
-        const int j   = iq % half_sub;
-        const float d = ggml_cuda_ue4m3_to_fp32(xb.d[sub]);
-        dequantize_q4_table<half_sub>(xb.qs + iq, kvalues_mxfp4, d, yy + base + sub * QK_NVFP4_SUB + j);
-        return;
-    }
-#endif // defined(GGML_USE_HIP)
-
     const int sub = tid / (QK_NVFP4_SUB / 2);
     const int j = tid % (QK_NVFP4_SUB / 2);
 
@@ -460,15 +448,7 @@ static void dequantize_row_nvfp4_cuda(
         const int64_t k,
         cudaStream_t stream) {
     GGML_ASSERT(k % QK_NVFP4 == 0);
-    const int64_t nb = k / QK_NVFP4;
-
-#if defined(GGML_USE_HIP)
-    if constexpr (!std::is_same_v<dst_t, nv_bfloat16>) {
-        dequantize_block_nvfp4<<<(nb + 31)/32, dim3(8, 32), 0, stream>>>(vx, y, k);
-        return;
-    }
-#endif // defined(GGML_USE_HIP)
-
+    const int nb = k / QK_NVFP4;
     dequantize_block_nvfp4<<<(nb + 7)/8, dim3(32, 8), 0, stream>>>(vx, y, k);
 }
 template <typename src_t, typename dst_t>
