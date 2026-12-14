@@ -55,6 +55,9 @@ class ZayaModel(TextModel):
             scores.append(score)
             if added.get(i):
                 toktype = gguf.TokenType.CONTROL
+            elif i in added:
+                # non-special added tokens match whole, as in HF
+                toktype = gguf.TokenType.USER_DEFINED
             toktypes.append(toktype)
 
         self.gguf_writer.add_tokenizer_model("gemma4")
