@@ -1334,6 +1334,26 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
                 tail.resize(hparams.n_embd, 0.0f);
                 set_input_f32("inp_stem_tail", tail);
             } break;
+        case PROJECTOR_TYPE_FISH_RT_A:
+            {
+                const int n_pos  = (int) ggml_nelements(get_inp_tensor("inp_pos"));
+                const int window = hparams.attn_window_size;
+
+                std::vector<int32_t> positions(n_pos);
+                for (int i = 0; i < n_pos; i++) {
+                    positions[i] = i;
+                }
+                set_input_i32("inp_pos", positions);
+
+                // each token sees itself and the window - 1 tokens before it
+                std::vector<float> mask((size_t) n_pos * n_pos, -INFINITY);
+                for (int q = 0; q < n_pos; q++) {
+                    for (int k = std::max(0, q - window + 1); k <= q; k++) {
+                        mask[(size_t) q * n_pos + k] = 0.0f;
+                    }
+                }
+                set_input_attn_mask(mask);
+            } break;
         case PROJECTOR_TYPE_INKLING2V:
             {
                 // CLS is at position 0, the patches are 1-indexed

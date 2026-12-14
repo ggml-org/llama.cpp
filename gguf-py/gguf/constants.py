@@ -7799,6 +7799,7 @@ class VisionProjectorType:
     INTERNVL = "internvl"
     QWEN2A = "qwen2a" # audio
     QWEN3A = "qwen3a" # audio
+    FISH_RT_A = "fish_rt_a" # audio: Fish Realtime1 thinker, causal Qwen3-Omni audio tower
     GLMA = "glma" # audio
     HIGGS_AUDIO = "higgs_audio" # audio
     VIBEVOICE_ASR = "vibevoice_asr" # audio

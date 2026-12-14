@@ -1471,6 +1471,13 @@ struct mtmd_context {
                     aud_end = "<|audio_end|>";
                     audio_preproc = std::make_unique<mtmd_audio_preprocessor_qwen3a>(models.a.get());
                 } break;
+            case PROJECTOR_TYPE_FISH_RT_A:
+                {
+                    // see mtmd_fish_rt_encode() for the markers between the blocks
+                    aud_beg = "<|audio_start|>";
+                    aud_end = "<|audio_end|>";
+                    audio_preproc = std::make_unique<mtmd_audio_preprocessor_fish_rt>(models.a.get());
+                } break;
             case PROJECTOR_TYPE_VOXTRAL:
                 {
                     // [BEGIN_AUDIO] ... (embeddings) ...
@@ -2344,6 +2351,9 @@ struct mtmd_tokenizer {
                 mtmd_image_f32 mel_f32 = source->entries[i];
 
                 size_t n_tokens = ctx->ctx_a->model.n_output_tokens(&mel_f32);
+                if (ctx->ctx_a->model.proj_type == PROJECTOR_TYPE_FISH_RT_A) {
+                    n_tokens = mtmd_graph_fish_rt_a::n_tokens(n_tokens, i == 0);
+                }
 
                 mtmd_image_f32_batch batch_f32;
                 batch_f32.is_audio = true;
@@ -2687,6 +2697,46 @@ static bool mtmd_audio_batch_encode(mtmd_context * ctx, const mtmd_image_f32_bat
     return mtmd_audio_batch_prepare(ctx, batch_f32, source, idx, batch) && ctx->ctx_a->encode_batch(ctx->n_threads, &batch, out_embd);
 }
 
+static bool mtmd_audio_stream_marker_rows(const mtmd_context * ctx, const std::string & text, std::vector<float> & rows);
+
+// fish_rt_a: <|audio_end|><|audio_start|> between two blocks of rows, and before a segment that is not the first one
+static int32_t mtmd_fish_rt_encode(mtmd_context * ctx, const mtmd_audio_tokens * audio_tokens, std::vector<float> & out_embd) {
+    using g = mtmd_graph_fish_rt_a;
+
+    if (!ctx->text_model) {
+        LOG_ERR("%s: this model needs the text model to embed the audio markers\n", __func__);
+        return 1;
+    }
+
+    GGML_ASSERT(audio_tokens->batch_f32.entries.size() == 1);
+    const size_t n_embd = ctx->ctx_a->model.n_mmproj_embd();
+    const int64_t n_rows = ctx->ctx_a->model.n_output_tokens(&audio_tokens->batch_f32.entries[0]);
+    const int64_t n_lead = (int64_t) audio_tokens->n_tokens - g::n_tokens(n_rows, true);
+    GGML_ASSERT(n_lead == 0 || n_lead == 2);
+
+    std::vector<float> rows((size_t) n_rows * n_embd);
+    if (!mtmd_audio_batch_encode(ctx, audio_tokens->batch_f32, audio_tokens->source.get(), audio_tokens->source_idx, rows)) {
+        return 1;
+    }
+
+    std::vector<float> sep;
+    if (!mtmd_audio_stream_marker_rows(ctx, ctx->aud_end + ctx->aud_beg, sep) || sep.size() != 2 * n_embd) {
+        LOG_ERR("%s: cannot get the embeddings of the audio markers\n", __func__);
+        return 1;
+    }
+
+    out_embd.clear();
+    out_embd.reserve((size_t) audio_tokens->n_tokens * n_embd);
+    for (int64_t r = 0; r < n_rows; r += g::block_rows) {
+        if (r > 0 || n_lead > 0) {
+            out_embd.insert(out_embd.end(), sep.begin(), sep.end());
+        }
+        const int64_t n = std::min(g::block_rows, n_rows - r);
+        out_embd.insert(out_embd.end(), rows.begin() + r * n_embd, rows.begin() + (r + n) * n_embd);
+    }
+    return 0;
+}
+
 // fish_s2_spkenc: one backbone row per reference frame, the codes go to ctx->gen_ref, see mtmd_gen_state_set_ref()
 static int32_t mtmd_fish_s2_ref_encode(mtmd_context * ctx, const mtmd_audio_tokens * audio_tokens, std::vector<float> & out_embd) {
     mtmd_image_f32_batch batch;
@@ -2822,6 +2872,9 @@ static int32_t mtmd_encode_chunk_impl(mtmd_context * ctx, const mtmd_input_chunk
         }
         if (ctx->ctx_a->model.proj_type == PROJECTOR_TYPE_QWEN3TTS_SPKENC && chunk->tokens_audio->batch_f32.entries.size() == 2) {
             return mtmd_qwen3tts_ref_encode(ctx, chunk->tokens_audio.get(), out_embd);
+        }
+        if (ctx->ctx_a->model.proj_type == PROJECTOR_TYPE_FISH_RT_A) {
+            return mtmd_fish_rt_encode(ctx, chunk->tokens_audio.get(), out_embd);
         }
         // the audio graph writes rows of the audio width; pad to the vision width if wider
         const size_t n_tokens = chunk->tokens_audio->n_tokens;

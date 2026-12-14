@@ -961,6 +961,10 @@ std::unique_ptr<mtmd_graph> mtmd_get_graph_builder(mtmd_subcontext * ctx, const 
             {
                 builder = std::make_unique<mtmd_graph_qwen3a>(ctx, img);
             } break;
+        case PROJECTOR_TYPE_FISH_RT_A:
+            {
+                builder = std::make_unique<mtmd_graph_fish_rt_a>(ctx, img);
+            } break;
         case PROJECTOR_TYPE_MIMO_AUDIO:
             {
                 builder = std::make_unique<mtmd_graph_mimo_audio>(ctx, img);

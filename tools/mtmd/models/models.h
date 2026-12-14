@@ -423,6 +423,27 @@ struct mtmd_graph_qwen3a : mtmd_graph {
     // audio tokens from n_frames mel frames: 13 per 100-frame chunk, ceil^3(tail) otherwise.
     // shared with mtmd_model::n_output_tokens so they cannot drift
     static int64_t qwen3a_tokens_for_frames(int64_t n_frames);
+
+  protected:
+    // mel [n_frames, n_mel] -> [n_embd, 13 * n_chunks], the padding of the last chunk is not removed
+    ggml_tensor * build_conv_stem(ggml_tensor * inp);
+    ggml_tensor * build_projector(ggml_tensor * cur);
+};
+
+struct mtmd_graph_fish_rt_a : mtmd_graph_qwen3a {
+    mtmd_graph_fish_rt_a(mtmd_subcontext * ctx, const mtmd_image_f32 & img) : mtmd_graph_qwen3a(ctx, img) {}
+    ggml_cgraph * build() override;
+
+    // see mel_calibration.json and the frontend config of the thinker
+    static constexpr float   log_floor    = -6.558402478694916f;
+    static constexpr int32_t pad_multiple = 640;
+    // long audio is cut in segments, each one is encoded on its own
+    static constexpr int32_t max_seconds  = 120;
+    // the prompt has <|audio_end|><|audio_start|> between two blocks of 13 rows (1 s of audio)
+    static constexpr int64_t block_rows   = 13;
+
+    // input tokens of a segment: its rows, plus the markers between its blocks and before it (if not the first one)
+    static int64_t n_tokens(int64_t n_rows, bool first_segment);
 };
 
 struct mtmd_graph_mimo_audio : mtmd_graph {
