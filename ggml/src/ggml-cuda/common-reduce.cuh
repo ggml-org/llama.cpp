@@ -41,6 +41,32 @@ static __device__ __forceinline__ int ggml_cuda_any(int predicate, ggml_cuda_thr
     return __any_sync(mask, predicate);
 }
 
+#if defined(GGML_USE_HIP)
+template<typename T>
+static __device__ __forceinline__ T ggml_hip_sum_xor16(T x) {
+#if defined(GGML_HIP_PERMLANE_SWAP_AVAILABLE)
+    return ggml_hip_permlane_swap_sum<16>(x);
+#elif defined(GGML_HIP_PERMLANEX16_AVAILABLE)
+    return x + ggml_hip_permlanex16<ggml_hip_permlane::XOR16>(x);
+#else
+    return x + ggml_hip_swizzle<GGML_HIP_SWIZZLE_SWAP16>(x);
+#endif
+}
+
+template<typename T>
+static __device__ __forceinline__ T ggml_hip_sum_xor32(T x) {
+#if defined(GGML_HIP_PERMLANE_SWAP_AVAILABLE)
+    return ggml_hip_permlane_swap_sum<32>(x);
+#elif defined(GCN) || defined(CDNA)
+    return x + ggml_hip_swap_wave_halves(x);
+#elif defined(GGML_HIP_PERMLANE64_AVAILABLE)
+    return x + ggml_hip_permlane64(x);
+#else
+    return x + ggml_cuda_shfl_xor(x, 32);
+#endif
+}
+#endif // defined(GGML_USE_HIP)
+
 enum class warp_reduce_result {
     ALL_LANE,
     FIRST_LANE,
@@ -57,9 +83,6 @@ static __device__ __forceinline__ T warp_reduce_sum_impl(T x) {
     static_assert(width*stride <= 64, "reduction group exceeds maximum warp size");
 #if defined(GGML_USE_HIP)
     if constexpr (width*stride <= ggml_cuda_get_physical_warp_size()) {
-        // The XOR offsets are powers of two from stride to width*stride/2.
-        constexpr auto has_offset = [](int offset) { return stride <= offset && offset < width*stride; };
-
         if constexpr (stride == 1) {
             if constexpr (width >= 2) {
                 x += ggml_hip_dpp_update<GGML_HIP_DPP_QUAD_PERM_1032>(x);
@@ -74,10 +97,13 @@ static __device__ __forceinline__ T warp_reduce_sum_impl(T x) {
                 x += ggml_hip_dpp_update<GGML_HIP_DPP_ROW_ROR_8>(x);
             }
 
-#if defined(GCN) || defined(CDNA)
-            if constexpr (width == 32 && result == warp_reduce_result::LAST_LANE) {
-                // The final sum is in lanes 31 and 63.
-                return x + ggml_hip_dpp_update<GGML_HIP_DPP_ROW_BCAST_15>(x);
+#if defined(GGML_HIP_ROW_BCAST_AVAILABLE)
+            if constexpr (width == 32) {
+                if constexpr (result == warp_reduce_result::LAST_LANE) {
+                    // The final sum is in lanes 31 and 63.
+                    return x + ggml_hip_dpp_update<GGML_HIP_DPP_ROW_BCAST_15>(x);
+                }
+                return ggml_hip_sum_xor16(x);
             }
             if constexpr (width == 64) {
                 x += ggml_hip_dpp_update<GGML_HIP_DPP_ROW_BCAST_15>(x);
@@ -90,8 +116,18 @@ static __device__ __forceinline__ T warp_reduce_sum_impl(T x) {
                     return ggml_hip_readlane<63>(x);
                 }
             }
-#endif // defined(GCN) || defined(CDNA)
+#else
+            if constexpr (width == 64) {
+                x = ggml_hip_sum_xor32(x);
+            }
+            if constexpr (width >= 32) {
+                x = ggml_hip_sum_xor16(x);
+            }
+#endif // defined(GGML_HIP_ROW_BCAST_AVAILABLE)
         } else {
+            // The XOR offsets are powers of two from stride to width*stride/2.
+            constexpr auto has_offset = [](int offset) { return stride <= offset && offset < width*stride; };
+
             if constexpr (has_offset(2)) {
                 x += ggml_hip_dpp_update<GGML_HIP_DPP_QUAD_PERM_2301>(x);
             }
@@ -114,28 +150,14 @@ static __device__ __forceinline__ T warp_reduce_sum_impl(T x) {
                 }
 #endif // defined(RDNA)
             }
-        }
 
-        // XOR32 first can shorten the lifetime of the lane ID VGPR across the XOR16 swizzle.
-        if constexpr (has_offset(32)) {
-#if defined(GGML_HIP_PERMLANE_SWAP_AVAILABLE)
-            x = ggml_hip_permlane_swap_sum<32>(x);
-#elif defined(GCN) || defined(CDNA)
-            x += ggml_hip_swap_wave_halves(x);
-#elif defined(GGML_HIP_PERMLANE64_AVAILABLE)
-            x += ggml_hip_permlane64(x);
-#else
-            x += ggml_cuda_shfl_xor(x, 32, width*stride);
-#endif
-        }
-        if constexpr (has_offset(16)) {
-#if defined(GGML_HIP_PERMLANE_SWAP_AVAILABLE)
-            x = ggml_hip_permlane_swap_sum<16>(x);
-#elif defined(GGML_HIP_PERMLANEX16_AVAILABLE)
-            x += ggml_hip_permlanex16<ggml_hip_permlane::XOR16>(x);
-#else
-            x += ggml_hip_swizzle<GGML_HIP_SWIZZLE_SWAP16>(x);
-#endif
+            // XOR32 first can shorten the lifetime of the lane ID VGPR across the XOR16 swizzle.
+            if constexpr (has_offset(32)) {
+                x = ggml_hip_sum_xor32(x);
+            }
+            if constexpr (has_offset(16)) {
+                x = ggml_hip_sum_xor16(x);
+            }
         }
         return x;
     } else

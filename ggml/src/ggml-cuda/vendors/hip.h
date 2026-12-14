@@ -334,6 +334,10 @@ static __device__ __forceinline__ uint32_t ggml_hip_perm(const uint32_t hi, cons
 #endif // __has_builtin(__builtin_amdgcn_is_invocable)
 }
 
+#if defined(GCN) || defined(CDNA)
+#define GGML_HIP_ROW_BCAST_AVAILABLE
+#endif
+
 // DPP control codes.
 #define GGML_HIP_DPP_QUAD_PERM_1032  0x0b1 // quad_perm:[1,0,3,2]
 #define GGML_HIP_DPP_QUAD_PERM_2301  0x04e // quad_perm:[2,3,0,1]
