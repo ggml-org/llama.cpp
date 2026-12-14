@@ -131,7 +131,7 @@ static __device__ __forceinline__ T warp_reduce_sum_impl(T x) {
         if constexpr (has_offset(16)) {
 #if defined(GGML_HIP_PERMLANE_SWAP_AVAILABLE)
             x = ggml_hip_permlane_swap_sum<16>(x);
-#elif defined(GGML_HIP_PERMLANEX16_AVAILABLE)
+#elif defined(RDNA) && defined(GGML_HIP_PERMLANEX16_AVAILABLE)
             x += ggml_hip_permlanex16<ggml_hip_permlane::XOR16>(x);
 #else
             x += ggml_hip_swizzle<GGML_HIP_SWIZZLE_SWAP16>(x);
@@ -227,7 +227,7 @@ static __device__ __forceinline__ float warp_reduce_max(float x) {
 template<typename T, int width = WARP_SIZE>
 static __device__ __forceinline__ T warp_prefix_inclusive_sum(T x) {
     static_assert(width <= ggml_cuda_get_physical_warp_size(), "width must not exceed the physical warp size");
-#if defined(GGML_USE_HIP)
+#if defined(GGML_USE_HIP) && (defined(GCN) || defined(CDNA) || defined(GGML_HIP_PERMLANEX16_AVAILABLE))
     if constexpr (std::is_same_v<T, float> && (width == 32 || width == 64)) {
         x += ggml_hip_dpp_update<GGML_HIP_DPP_ROW_SHR_1, 0xf, false>(x);
         x += ggml_hip_dpp_update<GGML_HIP_DPP_ROW_SHR_2, 0xf, false>(x);
@@ -252,7 +252,7 @@ static __device__ __forceinline__ T warp_prefix_inclusive_sum(T x) {
 #endif // defined(GCN) || defined(CDNA)
         return x;
     }
-#endif // defined(GGML_USE_HIP)
+#endif // defined(GGML_USE_HIP) && (defined(GCN) || defined(CDNA) || defined(GGML_HIP_PERMLANEX16_AVAILABLE))
     const int lane_id = threadIdx.x % width;
 #pragma unroll
     for (int offset = 1; offset < width; offset <<= 1) {

@@ -375,11 +375,9 @@ static __device__ __forceinline__ T ggml_hip_swizzle(T x) {
     return value.t;
 }
 
-#if defined(RDNA) && __has_builtin(__builtin_amdgcn_permlanex16)
+#if __has_builtin(__builtin_amdgcn_permlanex16)
 #define GGML_HIP_PERMLANEX16_AVAILABLE
-#endif
 
-#if !defined(GCN) && !defined(CDNA)
 enum class ggml_hip_permlane {
     XOR16,
     BCAST_15,
