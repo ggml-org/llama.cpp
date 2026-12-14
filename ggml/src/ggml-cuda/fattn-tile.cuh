@@ -14,8 +14,9 @@
 // TODO optimize kernel parameters for FP16 NVIDIA (P100)
 // TODO optimize kernel parameters for head sizes 40, 72, 80, 96, 112
 
-static constexpr __host__ __device__ bool ggml_cuda_fattn_tile_may_use(const bool has_turing_mma) {
-    return !has_turing_mma;
+// Turing and newer use the mma kernel, except for head sizes 40 and 72 and the indexed bias (see ggml_cuda_get_best_fattn_kernel)
+static constexpr __host__ __device__ bool ggml_cuda_fattn_tile_may_use(const bool has_turing_mma, const int DKQ, const bool bias_indexed) {
+    return !has_turing_mma || bias_indexed || DKQ == 40 || DKQ == 72;
 }
 
 // The ROCm compiler cannot handle templating in __launch_bounds__.
@@ -832,7 +833,7 @@ static __global__ void flash_attn_tile(
     constexpr bool has_turing_mma = false;
 #endif // TURING_MMA_AVAILABLE
 
-    if (!ggml_cuda_fattn_tile_may_use(has_turing_mma) || (use_logit_softcap && !(DV == 128 || DV == 256 || DV == 512))) {
+    if (!ggml_cuda_fattn_tile_may_use(has_turing_mma, DKQ, bias_indexed) || (use_logit_softcap && !(DV == 128 || DV == 256 || DV == 512))) {
         GGML_UNUSED_VARS(Q, K, V, mask, sinks, KV_max, dst, dst_meta, scale,
             max_bias, m0, m1, n_head_log2, logit_softcap,
             ne00, ne01, ne02, ne03,
