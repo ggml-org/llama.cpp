@@ -1622,7 +1622,7 @@ public:
         stored_graphs.resize(backends.size());
         comm_states.resize(backends.size());
         ggml_init_params params {
-            /*.mem_size   =*/ ggml_tensor_overhead()*(1 + GGML_MAX_SRC),
+            /*.mem_size   =*/ ggml_tensor_overhead()*2*(1 + GGML_MAX_SRC),
             /*.mem_buffer =*/ NULL,
             /*.no_alloc   =*/ true,
         };
