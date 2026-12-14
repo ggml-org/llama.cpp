@@ -1,7 +1,7 @@
 #pragma once
 
 #include "common.cuh"
-#include "mmq.cuh"
+#include "quantize-types.cuh"
 
 #include <cstdint>
 

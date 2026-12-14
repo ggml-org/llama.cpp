@@ -3,6 +3,7 @@
 #include "common.cuh"
 
 // fused op chains of the Inkling 2 graph
+int ggml_cuda_try_fuse_inkling2(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i);
 
 // largest conv width and stack depth the fused kernels handle
 #define GGML_CUDA_SHORT_CONV_MAX_K   8
