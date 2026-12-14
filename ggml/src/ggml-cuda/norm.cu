@@ -134,7 +134,7 @@ struct rms_norm_convert_dst {
 // x and dst are float or nv_bfloat16, mul is float, add is float or the type of x
 // T_convert block_q8_1: also write dst as q8_1 rows in the MMVQ src1 layout, same bits as quantize_q8_1
 template <typename T, int block_size, int vpt, bool do_vec, bool do_multiply = false, bool do_add = false, bool do_scale = false, typename T_add = float, typename T_convert = void>
-static __global__ void rms_norm_f32(const T *     x,
+static __global__ void __launch_bounds__(block_size) rms_norm_f32(const T *     x,
                                     T *           dst,
                                     const int     ncols,
                                     const int     nchannels,
