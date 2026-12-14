@@ -426,6 +426,87 @@ static int test_quantize_imatrix_degenerate(bool verbose) {
     return num_failed;
 }
 
+// Directed finite inputs with magnitudes the fp16-scale formats can store (scales and offsets of at most 65504); larger ones overflow the stored scale to inf.
+// The row must validate, dequantize to finite values and be identical when quantized twice; the second buffer is poisoned to catch unwritten bytes.
+// With weights through ggml_quantize_chunk, without them through from_float where they are optional.
+static int test_quantize_directed_inputs(bool verbose) {
+    struct mode {
+        const char * name;
+        float (* value)(size_t i, size_t bs);
+    };
+    const mode modes[] = {
+        { "zeros",      [](size_t, size_t) { return 0.0f; } },
+        { "constant",   [](size_t, size_t) { return 1.0f; } },
+        { "sign_flip",  [](size_t i, size_t) { return i & 1 ? -1.0f : 1.0f; } },
+        { "dc_offset",  [](size_t i, size_t) { return 1000.0f + 1e-3f * std::cos(float(i)); } },
+        { "tiny",       [](size_t i, size_t) { return i & 1 ? -1e-30f : 1e-30f; } },
+        { "huge",       [](size_t i, size_t) { return i & 1 ? -6e4f : 6e4f; } },
+        { "wide_range", [](size_t i, size_t) { return std::copysign(std::exp2(-20.0f + 35.0f * float((i * 7919) % 1024) / 1024.0f), i & 1 ? -1.0f : 1.0f); } },
+        { "outlier",    [](size_t i, size_t bs) { return i % bs == 0 ? 1e4f : 0.1f * std::cos(float(i)); } },
+        { "single",     [](size_t i, size_t bs) { return i % bs == bs / 2 ? -3.0f : 0.0f; } },
+    };
+
+    const size_t n = 1024; // a multiple of every block size
+    const size_t nrows = 3; // odd, so the row loop of ggml_quantize_chunk is exercised
+    const size_t nall = n * nrows;
+    std::vector<float> x(nall);
+    std::vector<float> w(nall);
+    std::vector<float> out(nall);
+    for (size_t i = 0; i < nall; ++i) {
+        w[i] = 0.5f + 0.25f * float(i % 16);
+    }
+    int num_failed = 0;
+
+    printf("Testing directed inputs:\n");
+    for (int t = 0; t < GGML_TYPE_COUNT; t++) {
+        const ggml_type type = (ggml_type) t;
+        const auto * qfns = ggml_get_type_traits(type);
+        const auto * qfns_cpu = ggml_get_type_traits_cpu(type);
+        // F32, F16 and BF16 are float copies without a scale; ggml_quantize_chunk has no case for Q8_K
+        if (!qfns->to_float || qfns->blck_size == 0 || type == GGML_TYPE_F32 || type == GGML_TYPE_F16 || type == GGML_TYPE_BF16 || type == GGML_TYPE_Q8_K) {
+            continue;
+        }
+        const bool unweighted = qfns_cpu->from_float && !ggml_quantize_requires_imatrix(type);
+        const size_t bs = qfns->blck_size;
+        const size_t nbytes = ggml_row_size(type, n) * nrows;
+        std::vector<uint8_t> q1(nbytes);
+        std::vector<uint8_t> q2(nbytes);
+        ggml_quantize_init(type);
+        printf("  - %s\n", ggml_type_name(type));
+
+        for (int pass = 0; pass < (unweighted ? 2 : 1); pass++) {
+            const bool weights = pass == 0;
+            int failed_modes = 0;
+            for (const mode & m : modes) {
+                for (size_t i = 0; i < nall; ++i) {
+                    x[i] = m.value(i, bs);
+                }
+                std::fill(q2.begin(), q2.end(), 0xFF); // catches bytes the quantizer does not write
+                if (weights) {
+                    ggml_quantize_chunk(type, x.data(), q1.data(), 0, nrows, n, w.data());
+                    ggml_quantize_chunk(type, x.data(), q2.data(), 0, nrows, n, w.data());
+                } else {
+                    qfns_cpu->from_float(x.data(), q1.data(), nall);
+                    qfns_cpu->from_float(x.data(), q2.data(), nall);
+                }
+                qfns->to_float(q1.data(), out.data(), nall);
+                const bool valid = ggml_validate_row_data(type, q1.data(), nbytes);
+                const bool finite = std::all_of(out.begin(), out.end(), [](float v) { return std::isfinite(v); });
+                const bool same = q1 == q2;
+                const bool failed = !valid || !finite || !same;
+                failed_modes += failed;
+                if (failed || verbose) {
+                    printf("%5s directed %-10s %-10s %s%s%s%s\n", ggml_type_name(type), m.name, weights ? "weights" : "no weights", RESULT_STR[failed],
+                           valid ? "" : " (validate)", finite ? "" : " (finite)", same ? "" : " (deterministic)");
+                }
+            }
+            num_failed += failed_modes;
+        }
+    }
+
+    return num_failed;
+}
+
 int main(int argc, char * argv[]) {
     bool verbose = false;
 
@@ -449,6 +530,7 @@ int main(int argc, char * argv[]) {
     num_failed += test_f8_e4m3(verbose);
     num_failed += test_vec_dot_q(verbose);
     num_failed += test_quantize_imatrix_degenerate(verbose);
+    num_failed += test_quantize_directed_inputs(verbose);
 
     if (num_failed || verbose) {
         printf("%d tests failed\n", num_failed);
