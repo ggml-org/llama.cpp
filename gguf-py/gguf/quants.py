@@ -6,7 +6,7 @@ from math import log2, ceil
 from numpy.typing import DTypeLike
 
 from .constants import GGML_QUANT_SIZES, GGMLQuantizationType, QK_K
-from .lazy import LazyNumpyTensor
+from .lazy import LazyChunkedTensor, LazyNumpyTensor
 
 import numpy as np
 
@@ -75,6 +75,54 @@ def dequantize(data: np.ndarray, qtype: GGMLQuantizationType) -> np.ndarray:
         return q.dequantize(data)
     else:
         raise NotImplementedError(f"Dequantization for {qtype.name} is not yet implemented")
+
+
+# byte offset and type of the multi-byte fields in each block, all other fields are single bytes
+# use the width ggml reads the field with, e.g. Q5_0 qh is uint8_t[4] but read as uint32_t
+BYTESWAP_FIELDS: dict[GGMLQuantizationType, tuple[tuple[int, type[np.unsignedinteger]], ...]] = {
+    GGMLQuantizationType.BF16:   ((0,   np.uint16),),                                 # value
+    GGMLQuantizationType.Q1_0:   ((0,   np.uint16),),                                 # d
+    GGMLQuantizationType.Q2_0:   ((0,   np.uint16),),                                 # d
+    GGMLQuantizationType.Q4_0:   ((0,   np.uint16),),                                 # d
+    GGMLQuantizationType.Q4_1:   ((0,   np.uint16), (2, np.uint16)),                  # d, m
+    GGMLQuantizationType.Q5_0:   ((0,   np.uint16), (2, np.uint32)),                  # d, qh
+    GGMLQuantizationType.Q5_1:   ((0,   np.uint16), (2, np.uint16), (4, np.uint32)),  # d, m, qh
+    GGMLQuantizationType.Q8_0:   ((0,   np.uint16),),                                 # d
+    GGMLQuantizationType.Q2_K:   ((80,  np.uint16), (82, np.uint16)),                 # d, dmin
+    GGMLQuantizationType.Q3_K:   ((108, np.uint16),),                                 # d
+    GGMLQuantizationType.Q4_K:   ((0,   np.uint16), (2, np.uint16)),                  # d, dmin
+    GGMLQuantizationType.Q5_K:   ((0,   np.uint16), (2, np.uint16)),                  # d, dmin
+    GGMLQuantizationType.Q6_K:   ((208, np.uint16),),                                 # d
+    GGMLQuantizationType.IQ4_NL: ((0,   np.uint16),),                                 # d
+    GGMLQuantizationType.IQ4_XS: ((0,   np.uint16), (2, np.uint16)),                  # d, scales_h
+    GGMLQuantizationType.TQ1_0:  ((52,  np.uint16),),                                 # d
+    GGMLQuantizationType.TQ2_0:  ((64,  np.uint16),),                                 # d
+    GGMLQuantizationType.PTQ1_0: ((26,  np.uint16),),                                 # d
+    GGMLQuantizationType.MXFP4:  (),                                                  # noop
+    GGMLQuantizationType.NVFP4:  (),                                                  # noop
+    GGMLQuantizationType.F8_E4M3: (),                                                 # noop
+    GGMLQuantizationType.I8:      (),                                                 # noop
+}
+
+
+def _byteswap_blocks(data: np.ndarray, qtype: GGMLQuantizationType) -> np.ndarray:
+    if qtype not in BYTESWAP_FIELDS:
+        raise NotImplementedError(f"Byteswap for {qtype.name} is not yet implemented")
+    out = data.copy()
+    blocks = out.reshape(-1, GGML_QUANT_SIZES[qtype][1])
+    for offs, dtype in BYTESWAP_FIELDS[qtype]:
+        size = np.dtype(dtype).itemsize
+        blocks[:, offs:offs + size].view(dtype)[:, 0].byteswap(inplace=True)
+    return out
+
+
+# raw quantized bytes are uint8, so a plain byteswap would leave the multi-byte block fields as they are
+def byteswap(data: np.ndarray, qtype: GGMLQuantizationType | None = None) -> np.ndarray:
+    if isinstance(data, LazyChunkedTensor) or qtype is None or data.dtype != np.uint8:
+        return data.byteswap(inplace=False)
+    if isinstance(data, LazyNumpyTensor):
+        return LazyNumpyTensor._wrap_fn(_byteswap_blocks, meta_noop=True)(data, qtype)
+    return _byteswap_blocks(data, qtype)
 
 
 class __Quant(ABC):
