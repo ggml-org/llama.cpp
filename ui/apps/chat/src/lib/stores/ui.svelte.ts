@@ -389,7 +389,12 @@ class UiStore {
 	private loadSidebarExpanded(): boolean {
 		if (!browser || deviceStore.isMobile) return false;
 
-		return localStorage.getItem(SIDEBAR_EXPANDED_LOCALSTORAGE_KEY) === 'true';
+		const saved = localStorage.getItem(SIDEBAR_EXPANDED_LOCALSTORAGE_KEY);
+
+		// an installed desktop app opens with its sidebar shown until the user closes it
+		if (saved === null) return deviceStore.isDesktopWebApp;
+
+		return saved === 'true';
 	}
 
 	private loadSidebarWidth(): number | null {

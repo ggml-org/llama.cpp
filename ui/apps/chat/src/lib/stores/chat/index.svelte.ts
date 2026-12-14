@@ -81,6 +81,8 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 		{ response: string; messageId: string; model?: string | null }
 	>();
 	errorDialogState = $state<ErrorDialogState | null>(null);
+	// true while any conversation has a local pipe, not only the active one
+	isAnyLoading = $derived(this.activity.hasLocal);
 	// true while the active conversation has a local pipe (send, attach or resume-wait)
 	isLoading = $derived(this.activity.isLocal(conversationsStore.activeConversation?.id ?? ''));
 	// true while the active conversation streams reasoning content but no visible content yet

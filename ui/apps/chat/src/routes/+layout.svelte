@@ -17,6 +17,7 @@
 	import {
 		BOX_BORDER,
 		CHAT_FORM_CHROME_FADE_MS,
+		CHAT_RUNNING_ATTRIBUTE,
 		FAVICON_PATHS,
 		FAVICON_SELECTORS,
 		HEADERS,
@@ -24,6 +25,7 @@
 		NEW_CHAT_TAB_ID,
 		ROUTES,
 		SETTINGS_KEYS,
+		THEME_COLOR_OWNERS,
 		TOOLTIP_DELAY_DURATION
 	} from '#lib/constants/index.ts';
 	import { MimeTypeApplication } from '#lib/enums/index.ts';
@@ -45,7 +47,7 @@
 		versionStore
 	} from '#lib/stores/index.ts';
 	import { initStores } from '#lib/stores/init.ts';
-	import { hapticTap } from '#lib/utils/index.ts';
+	import { hapticTap, syncThemeColor } from '#lib/utils/index.ts';
 	import { goto, syncLinkHistoryMode } from '#lib/utils/navigation.ts';
 	import { serverUrl } from '#lib/utils/server-config.ts';
 	import { browser } from '$app/env';
@@ -241,6 +243,20 @@
 		updateFavicon();
 	});
 
+	// a desktop install colors its title bar from theme-color: keep one in step with the page background
+	$effect(() => {
+		if (!deviceStore.isDesktopWebApp) return;
+
+		void mode.current;
+
+		// read once the theme class is on the page
+		requestAnimationFrame(() => syncThemeColor(THEME_COLOR_OWNERS.DESKTOP_APP));
+	});
+
+	$effect(() => {
+		document.documentElement.toggleAttribute(CHAT_RUNNING_ATTRIBUTE, chatStore.isAnyLoading);
+	});
+
 	// an installed app replaces history on link clicks too, see #lib/utils/navigation.ts
 	$effect(() => {
 		void deviceStore.isStandalone;
@@ -331,6 +347,12 @@
 	onvisibilitychange={handleVisibilityChange}
 />
 
+<!-- first in the page: drag regions apply in page order, so later no-drag ones cut out of it;
+     clear, so the chat scrolls up to the window's top edge under it -->
+{#if deviceStore.isWindowControlsOverlay}
+	<div aria-hidden="true" class="titlebar-drag-region z-20"></div>
+{/if}
+
 <Tooltip.Provider delayDuration={TOOLTIP_DELAY_DURATION}>
 	<!-- clip, not hide: the page slid aside for the phone sidebar must not widen the document,
 		 or iOS pans it sideways and leaves it stuck there -->
@@ -344,7 +366,8 @@
 		<div
 			style:transform={revealTransform}
 			class={[
-				'min-w-0 flex-1',
+				// clear of the title bar strip when the page runs under the title bar
+				'min-w-0 flex-1 md:pt-(--titlebar-area-height)',
 				deviceStore.isMobile && 'relative z-10 bg-background',
 				// the installed iOS app sizes the locked, slid page to the screen less its status bar,
 				// so it reaches down by that much more; locked, it cannot scroll by it

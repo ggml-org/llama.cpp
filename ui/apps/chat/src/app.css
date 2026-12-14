@@ -23,6 +23,17 @@
 	   with the pt-safe / pb-safe utilities (see lib/styles/safe-area.css) */
 	--safe-area-top: env(safe-area-inset-top, 0px);
 	--safe-area-bottom: env(safe-area-inset-bottom, 0px);
+	/* a desktop install's title bar when the page runs under it (window controls overlay), else 0 */
+	--titlebar-area-height: env(titlebar-area-height, 0px);
+	/* the title bar's free space past the window buttons; a native host without env() sets them */
+	--titlebar-area-x: env(titlebar-area-x, 0px);
+	--titlebar-area-y: env(titlebar-area-y, 0px);
+	/* ends before the browser's own controls at the right (Chrome's app menu) */
+	--titlebar-area-width: env(titlebar-area-width, calc(100vw - var(--titlebar-area-x)));
+	--titlebar-area-end-inset: calc(100vw - var(--titlebar-area-x) - var(--titlebar-area-width));
+	/* the conversation tab bar, and its padding above it below a title bar */
+	--chat-tabs-bar-height: 2.5rem;
+	--chat-tabs-padding-top: 0.8125rem;
 	/* where the phone's corner controls (menu toggle, context gauge, sidebar logo) sit */
 	--corner-control-top: calc(1rem + var(--safe-area-top));
 	/* where a phone page's title starts: a row below the corner controls */
@@ -189,7 +200,30 @@
 	}
 }
 
+/* cut out of the title bar's drag region, so it takes clicks; a utility, so variants apply */
+@utility titlebar-no-drag {
+	-webkit-app-region: no-drag;
+	app-region: no-drag;
+}
+
 @layer utilities {
+	/* the title bar strip of the window controls overlay: it drags the window */
+	.titlebar-drag-region {
+		position: fixed;
+		inset-inline: 0;
+		top: 0;
+		height: var(--titlebar-area-height);
+		-webkit-app-region: drag;
+		app-region: drag;
+	}
+
+	/* the title bar's free space next to the window buttons */
+	.titlebar-start {
+		top: var(--titlebar-area-y);
+		left: var(--titlebar-area-x);
+		height: var(--titlebar-area-height);
+	}
+
 	.scrollbar-hide {
 		/* Hide scrollbar for Chrome, Safari and Opera */
 		&::-webkit-scrollbar {
