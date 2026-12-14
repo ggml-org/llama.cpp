@@ -31,6 +31,14 @@ void quantize_row_q2_0(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, in
     quantize_row_q2_0_ref(x, y, k);
 }
 
+void quantize_row_mkv2(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k) {
+    quantize_row_mkv2_ref(x, (block_mkv2 *)y, k);
+}
+
+void quantize_row_mkv4(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k) {
+    quantize_row_mkv4_ref(x, (block_mkv4 *)y, k);
+}
+
 void quantize_row_q4_0(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k) {
     quantize_row_q4_0_ref(x, y, k);
 }
@@ -397,6 +405,62 @@ void ggml_vec_dot_f8_e4m3_f32_generic(int n, float * GGML_RESTRICT s, size_t bs,
 #endif
     for (; pos < n; ++pos) {
         sumf += ggml_table_f32_f8_e4m3[x[pos].bits] * y[pos];
+    }
+    *s = sumf;
+}
+
+void ggml_vec_dot_mkv2_f32(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    assert(nrc == 1);
+    UNUSED(nrc);
+    UNUSED(bx);
+    UNUSED(by);
+    UNUSED(bs);
+    assert(n % QK_MKV2 == 0);
+
+    const int nb = n / QK_MKV2;
+    const block_mkv2 * GGML_RESTRICT x = vx;
+    const float * GGML_RESTRICT y = vy;
+
+    float sumf = 0.0f;
+    for (int i = 0; i < nb; ++i) {
+        const float d = GGML_CPU_FP16_TO_FP32(x[i].d);
+        const float * yb = y + i * QK_MKV2;
+        float acc = 0.0f;
+        for (int b = 0; b < QK_MKV2 / 4; ++b) {
+            const uint8_t byte = x[i].qs[b];
+            acc += kvalues_mkv2[(byte >> 0) & 0x03u] * yb[b * 4 + 0];
+            acc += kvalues_mkv2[(byte >> 2) & 0x03u] * yb[b * 4 + 1];
+            acc += kvalues_mkv2[(byte >> 4) & 0x03u] * yb[b * 4 + 2];
+            acc += kvalues_mkv2[(byte >> 6) & 0x03u] * yb[b * 4 + 3];
+        }
+        sumf += d * acc;
+    }
+    *s = sumf;
+}
+
+void ggml_vec_dot_mkv4_f32(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    assert(nrc == 1);
+    UNUSED(nrc);
+    UNUSED(bx);
+    UNUSED(by);
+    UNUSED(bs);
+    assert(n % QK_MKV4 == 0);
+
+    const int nb = n / QK_MKV4;
+    const block_mkv4 * GGML_RESTRICT x = vx;
+    const float * GGML_RESTRICT y = vy;
+
+    float sumf = 0.0f;
+    for (int i = 0; i < nb; ++i) {
+        const float d = GGML_CPU_FP16_TO_FP32(x[i].d);
+        const float * yb = y + i * QK_MKV4;
+        float acc = 0.0f;
+        for (int b = 0; b < QK_MKV4 / 2; ++b) {
+            const uint8_t byte = x[i].qs[b];
+            acc += kvalues_mkv4[byte & 0x0Fu] * yb[b * 2 + 0];
+            acc += kvalues_mkv4[byte >> 4]    * yb[b * 2 + 1];
+        }
+        sumf += d * acc;
     }
     *s = sumf;
 }

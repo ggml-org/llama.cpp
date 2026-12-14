@@ -99,6 +99,12 @@ typedef sycl::half2 ggml_half2;
 #define QI2_0 (QK2_0 / 32)
 #define QR2_0 1
 
+#define QI_MKV2 (QK_MKV2 / 16)
+#define QR_MKV2 1
+
+#define QI_MKV4 (QK_MKV4 / 8)
+#define QR_MKV4 1
+
 
 #define QI4_0 (QK4_0 / (4 * QR4_0))
 #define QR4_0 2
@@ -190,6 +196,21 @@ typedef struct {
     uint8_t qs[QK2_0 / 4];   // 2 bits per element
 } block_q2_0;
 static_assert(sizeof(block_q2_0) == sizeof(ggml_half) + QK2_0 / 4, "wrong q2_0 block size/padding");
+
+// ManifoldKV 2-bit and 4-bit N(0, 1) Lloyd-Max KV cache blocks (64 rotated elements per block)
+#define QK_MKV2 64
+typedef struct {
+    ggml_half d;                // fp16 OLS scale (<c, y> / ||c||^2)
+    uint8_t   qs[QK_MKV2 / 4];  // 64 x 2-bit Lloyd-Max codes: elem j at byte (j >> 2), shift ((j & 3) * 2)
+} block_mkv2;
+static_assert(sizeof(block_mkv2) == sizeof(ggml_half) + QK_MKV2 / 4, "wrong mkv2 block size/padding");
+
+#define QK_MKV4 64
+typedef struct {
+    ggml_half d;                // fp16 OLS scale (<c, y> / ||c||^2)
+    uint8_t   qs[QK_MKV4 / 2];  // 64 x 4-bit Lloyd-Max codes: elem j at byte (j >> 1), low/high nibble
+} block_mkv4;
+static_assert(sizeof(block_mkv4) == sizeof(ggml_half) + QK_MKV4 / 2, "wrong mkv4 block size/padding");
 
 #define QK4_0 32
 typedef struct {
@@ -1119,6 +1140,18 @@ GGML_TABLE_END()
 // TODO: fix name to kvalues_iq4_nl
 GGML_TABLE_BEGIN(int8_t, kvalues_iq4nl, 16)
     -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
+GGML_TABLE_END()
+
+// ManifoldKV exact symmetric N(0, 1) Lloyd-Max centroids (Max 1960 / Panter-Dite)
+GGML_TABLE_BEGIN(float, kvalues_mkv2, 4)
+    -1.5104176f, -0.4527800f, 0.4527800f, 1.5104176f,
+GGML_TABLE_END()
+
+GGML_TABLE_BEGIN(float, kvalues_mkv4, 16)
+    -2.7325926f, -2.0690169f, -1.6180494f, -1.2561598f,
+    -0.9423438f, -0.6567580f, -0.3880492f, -0.1283978f,
+     0.1283978f,  0.3880492f,  0.6567580f,  0.9423438f,
+     1.2561598f,  1.6180494f,  2.0690169f,  2.7325926f,
 GGML_TABLE_END()
 
 // e2m1 values (doubled), shared by MXFP4 and NVFP4

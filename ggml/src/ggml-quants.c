@@ -106,6 +106,96 @@ void quantize_row_q2_0_ref(const float * GGML_RESTRICT x, block_q2_0 * GGML_REST
     }
 }
 
+static inline uint8_t mkv2_nearest_idx(float z) {
+    // Symmetric N(0, 1) 2-bit Lloyd-Max midpoints: -0.9815988, 0.0, +0.9815988
+    const float a = fabsf(z);
+    const uint8_t hi = a > 0.9815988f ? 1u : 0u;
+    return z < 0.0f ? (uint8_t)(1u - hi) : (uint8_t)(2u + hi);
+}
+
+static inline uint8_t mkv4_nearest_idx(float z) {
+    // Symmetric N(0, 1) 4-bit Lloyd-Max positive half midpoints
+    const float a = fabsf(z);
+    uint8_t p;
+    if (a < 1.0992518f) {
+        if (a < 0.5224036f) {
+            p = a < 0.2582235f ? 0u : 1u;
+        } else {
+            p = a < 0.7995509f ? 2u : 3u;
+        }
+    } else {
+        if (a < 1.84353315f) {
+            p = a < 1.4371046f ? 4u : 5u;
+        } else {
+            p = a < 2.40080475f ? 6u : 7u;
+        }
+    }
+    return z < 0.0f ? (uint8_t)(7u - p) : (uint8_t)(8u + p);
+}
+
+void quantize_row_mkv2_ref(const float * GGML_RESTRICT x, block_mkv2 * GGML_RESTRICT y, int64_t k) {
+    static const int qk = QK_MKV2;
+    assert(k % qk == 0);
+    const int64_t nb = k / qk;
+
+    for (int64_t i = 0; i < nb; ++i) {
+        const float * xb = x + i * qk;
+        float yy = 0.0f;
+        for (int j = 0; j < qk; ++j) {
+            yy += xb[j] * xb[j];
+        }
+        const float sigma = sqrtf(yy * (1.0f / (float)qk));
+        const float inv_sigma = sigma > 0.0f ? (1.0f / sigma) : 0.0f;
+
+        float cy = 0.0f, cc = 0.0f;
+        for (int b = 0; b < qk / 4; ++b) {
+            uint8_t packed = 0;
+            for (int m = 0; m < 4; ++m) {
+                const float v = xb[b * 4 + m];
+                const uint8_t q = mkv2_nearest_idx(v * inv_sigma);
+                const float c = kvalues_mkv2[q];
+                cy += c * v;
+                cc += c * c;
+                packed |= (uint8_t)(q << (m * 2));
+            }
+            y[i].qs[b] = packed;
+        }
+        const float scale = (sigma > 0.0f) ? ((cc > 1e-12f) ? (cy / cc) : sigma) : 0.0f;
+        y[i].d = GGML_FP32_TO_FP16(scale);
+    }
+}
+
+void quantize_row_mkv4_ref(const float * GGML_RESTRICT x, block_mkv4 * GGML_RESTRICT y, int64_t k) {
+    static const int qk = QK_MKV4;
+    assert(k % qk == 0);
+    const int64_t nb = k / qk;
+
+    for (int64_t i = 0; i < nb; ++i) {
+        const float * xb = x + i * qk;
+        float yy = 0.0f;
+        for (int j = 0; j < qk; ++j) {
+            yy += xb[j] * xb[j];
+        }
+        const float sigma = sqrtf(yy * (1.0f / (float)qk));
+        const float inv_sigma = sigma > 0.0f ? (1.0f / sigma) : 0.0f;
+
+        float cy = 0.0f, cc = 0.0f;
+        for (int b = 0; b < qk / 2; ++b) {
+            const float v0 = xb[b * 2 + 0];
+            const float v1 = xb[b * 2 + 1];
+            const uint8_t q0 = mkv4_nearest_idx(v0 * inv_sigma);
+            const uint8_t q1 = mkv4_nearest_idx(v1 * inv_sigma);
+            const float c0 = kvalues_mkv4[q0];
+            const float c1 = kvalues_mkv4[q1];
+            cy += c0 * v0 + c1 * v1;
+            cc += c0 * c0 + c1 * c1;
+            y[i].qs[b] = (uint8_t)(q0 | (q1 << 4));
+        }
+        const float scale = (sigma > 0.0f) ? ((cc > 1e-12f) ? (cy / cc) : sigma) : 0.0f;
+        y[i].d = GGML_FP32_TO_FP16(scale);
+    }
+}
+
 // reference implementation for deterministic creation of model files
 void quantize_row_q4_0_ref(const float * GGML_RESTRICT x, block_q4_0 * GGML_RESTRICT y, int64_t k) {
     static const int qk = QK4_0;
@@ -455,6 +545,38 @@ void dequantize_row_q2_0(const block_q2_0 * GGML_RESTRICT x, float * GGML_RESTRI
             const uint8_t q = (x[i].qs[byte_index] >> bit_offset) & 0x03;
             // 00=-1, 01=0, 10=+1, 11=+2
             y[i*qk + j] = ((int)q - 1) * d;
+        }
+    }
+}
+
+void dequantize_row_mkv2(const block_mkv2 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    static const int qk = QK_MKV2;
+    assert(k % qk == 0);
+    const int64_t nb = k / qk;
+
+    for (int64_t i = 0; i < nb; ++i) {
+        const float d = GGML_FP16_TO_FP32(x[i].d);
+        for (int b = 0; b < qk / 4; ++b) {
+            const uint8_t byte = x[i].qs[b];
+            y[i*qk + b*4 + 0] = kvalues_mkv2[(byte >> 0) & 0x03u] * d;
+            y[i*qk + b*4 + 1] = kvalues_mkv2[(byte >> 2) & 0x03u] * d;
+            y[i*qk + b*4 + 2] = kvalues_mkv2[(byte >> 4) & 0x03u] * d;
+            y[i*qk + b*4 + 3] = kvalues_mkv2[(byte >> 6) & 0x03u] * d;
+        }
+    }
+}
+
+void dequantize_row_mkv4(const block_mkv4 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    static const int qk = QK_MKV4;
+    assert(k % qk == 0);
+    const int64_t nb = k / qk;
+
+    for (int64_t i = 0; i < nb; ++i) {
+        const float d = GGML_FP16_TO_FP32(x[i].d);
+        for (int b = 0; b < qk / 2; ++b) {
+            const uint8_t byte = x[i].qs[b];
+            y[i*qk + b*2 + 0] = kvalues_mkv4[byte & 0x0Fu] * d;
+            y[i*qk + b*2 + 1] = kvalues_mkv4[byte >> 4]    * d;
         }
     }
 }
@@ -2133,6 +2255,18 @@ size_t quantize_q2_0(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, 
         qrow += row_size;
     }
     return nrow * row_size;
+}
+
+size_t quantize_mkv2(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrow, int64_t n_per_row, const float * quant_weights) {
+    GGML_UNUSED(quant_weights);
+    quantize_row_mkv2_ref(src, (block_mkv2 *)dst, nrow * n_per_row);
+    return nrow * ggml_row_size(GGML_TYPE_MKV2, n_per_row);
+}
+
+size_t quantize_mkv4(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrow, int64_t n_per_row, const float * quant_weights) {
+    GGML_UNUSED(quant_weights);
+    quantize_row_mkv4_ref(src, (block_mkv4 *)dst, nrow * n_per_row);
+    return nrow * ggml_row_size(GGML_TYPE_MKV4, n_per_row);
 }
 
 size_t quantize_q4_0(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrow, int64_t n_per_row, const float * quant_weights) {

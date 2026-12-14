@@ -260,7 +260,9 @@ extern "C" {
         GGML_TYPE_Q1_0    = 41,
         GGML_TYPE_Q2_0    = 42,
         GGML_TYPE_F8_E4M3 = 43,
-        GGML_TYPE_COUNT   = 44,
+        GGML_TYPE_MKV2    = 44, // ManifoldKV 2-bit Lloyd-Max (64 vals/block, 2.25 bpw)
+        GGML_TYPE_MKV4    = 45, // ManifoldKV 4-bit Lloyd-Max (64 vals/block, 4.25 bpw)
+        GGML_TYPE_COUNT   = 46,
     };
 
     // [TAG_GGML_PREC]
