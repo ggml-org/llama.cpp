@@ -71,7 +71,7 @@ jobs:
 
       # note: sparing some ccache since these jobs run on dedicated runners that are not part of the organitzation
       #- name: ccache
-      #  uses: ggml-org/ccache-action@v1.2.24
+      #  uses: ggml-org/ccache-action@v1.2.28
       #  with:
       #    key: riscv-ubuntu-native
       #    evict-old-files: 1d

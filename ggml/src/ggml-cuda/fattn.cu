@@ -224,23 +224,22 @@ bool ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(const int cc, const ggml_
 #endif // !defined(GGML_USE_MUSA)
 }
 
-// The two helpers below mirror switch_ncols1's inline predicates verbatim so get_alloc_size can predict the routing (a mismatch
-// sizes the f16 scratch region wrong for fused-eligible quantized-KV ops; the GGML_CUDA_FATTN_MMA_FUSED=2 pin in case() aborts
-// on it). Keep these in sync with upstream's switch_ncols1.
+// The ncols1 choice of the MMA dispatch, factored out of switch_ncols1 so get_alloc_size can predict the routing (a mismatch
+// sizes the f16 scratch region wrong for fused-eligible quantized-KV ops; the GGML_CUDA_FATTN_MMA_FUSED=2 pin in case() aborts on it).
 // Note that case checks the sparse predicate again at its own ncols1 (wide sparse variants compile at ncols1 > 1): callers of
 // the fused gate must mirror that check too, see ggml_cuda_fattn_mma_f16_fused_q_applies_dkq.
 // Predicts whether switch_ncols1 routes to the sparse kernel at ncols1=1. Must be called with the same may_use_sparse guard as switch_ncols1:
 template <int DKQ, int DV, int ncols2>
-static bool ggml_cuda_fattn_ext_mma_f16_use_sparse_full_tile(const int cc, const ggml_tensor * dst) {
+static bool ggml_cuda_flash_attn_ext_mma_f16_use_sparse_full_tile(const int cc, const ggml_tensor * dst) {
     // a sparse variant at the full tile width gathers the union of its queries once, prefer it for large batches
     constexpr bool has_wide_sparse = ggml_cuda_flash_attn_ext_mma_f16_may_use_sparse(DKQ, DV, 64/ncols2, ncols2);
     const ggml_tensor * Q = dst->src[0];
     return !(has_wide_sparse && Q->ne[1] > 32/ncols2) && ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(cc, dst, 1, ncols2);
 }
-// Dense (non-sparse) ncols1 selection made from the same predicates as switch_ncols1:
+// The dense (non-sparse) ncols1 choice of switch_ncols1:
 template <int DKQ>
-static int ggml_cuda_fattn_ext_mma_f16_get_ncols1(const int cc, const int ne11, const int ncols2) {
-    // for ncols2 > 8/16 the 8/ncols2, 16/ncols2 terms round to 0 and ne11 >= 1, i.e. those branches are skipped like in switch_ncols1
+static int ggml_cuda_flash_attn_ext_mma_f16_get_ncols1(const int cc, const int ne11, const int ncols2) {
+    // for ncols2 > 8/16 the 8/ncols2, 16/ncols2 terms round to 0 and ne11 >= 1, so these branches stay unselected like switch_ncols1's if constexpr guards
     if (turing_mma_available(cc) && ne11 <= 8/ncols2) {
         return 8/ncols2;
     }
@@ -261,31 +260,30 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1(ggml_backend_cuda_con
 
 #if !defined(GGML_USE_MUSA)
     if constexpr (ggml_cuda_flash_attn_ext_mma_f16_may_use_sparse(DKQ, DV, 1, ncols2)) {
-        // a sparse variant at the full tile width gathers the union of its queries once, prefer it for large batches
-        constexpr bool has_wide_sparse = ggml_cuda_flash_attn_ext_mma_f16_may_use_sparse(DKQ, DV, 64/ncols2, ncols2);
-        if (!(has_wide_sparse && Q->ne[1] > 32/ncols2) && ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(cc, dst, 1, ncols2)) {
+        if (ggml_cuda_flash_attn_ext_mma_f16_use_sparse_full_tile<DKQ, DV, ncols2>(cc, dst)) {
             ggml_cuda_flash_attn_ext_mma_f16_case<DKQ, DV, 1, ncols2, type_K, type_V>(ctx, dst);
             return;
         }
     }
 #endif // !defined(GGML_USE_MUSA)
 
+    const int ncols1 = ggml_cuda_flash_attn_ext_mma_f16_get_ncols1<DKQ>(cc, Q->ne[1], ncols2);
+
     if constexpr (ncols2 <= 8) {
-        if (turing_mma_available(cc) && Q->ne[1] <= 8/ncols2) {
+        if (ncols1 == 8/ncols2) {
             ggml_cuda_flash_attn_ext_mma_f16_case<DKQ, DV, 8/ncols2, ncols2, type_K, type_V>(ctx, dst);
             return;
         }
     }
 
     if constexpr (ncols2 <= 16) {
-        if (Q->ne[1] <= 16/ncols2) {
+        if (ncols1 == 16/ncols2) {
             ggml_cuda_flash_attn_ext_mma_f16_case<DKQ, DV, 16/ncols2, ncols2, type_K, type_V>(ctx, dst);
             return;
         }
     }
 
-    if (Q->ne[1] <= 32/ncols2 || (GGML_CUDA_CC_IS_NVIDIA(cc) && ggml_cuda_highest_compiled_arch(cc) == GGML_CUDA_CC_TURING) ||
-            (GGML_CUDA_CC_IS_AMD(cc) && DKQ > 256)) {
+    if (ncols1 == 32/ncols2) {
         ggml_cuda_flash_attn_ext_mma_f16_case<DKQ, DV, 32/ncols2, ncols2, type_K, type_V>(ctx, dst);
         return;
     }
@@ -825,6 +823,11 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
         return Q->ne[0] != 40 && Q->ne[0] != 72 ? BEST_FATTN_KERNEL_MMA_F16 : BEST_FATTN_KERNEL_NONE;
     }
 
+    // On RDNA4 and RDNA3 the tile kernel is used for q4_0 and q8_0 K/V with GQA and few Q columns, its configs were tuned on RDNA4.
+    if ((GGML_CUDA_CC_IS_RDNA4(cc) || GGML_CUDA_CC_IS_RDNA3(cc)) && ggml_cuda_flash_attn_ext_tile_shall_use_quant(cc, dst)) {
+        return BEST_FATTN_KERNEL_TILE;
+    }
+
     // For small batch sizes the vector kernel may be preferable over the kernels optimized for large batch sizes:
     // 192 satisfies % 64 == 0 but has no vec instance (DKQ != DV); force it onto the MMA path.
     const bool can_use_vector_kernel = Q->ne[0] <= 256 && Q->ne[0] % 64 == 0 && Q->ne[0] != 192 && K->ne[1] % FATTN_KQ_STRIDE == 0;
@@ -934,7 +937,7 @@ template <int DKQ>
 static bool ggml_cuda_fattn_mma_f16_fused_q_applies_dkq(
         const int cc, const ggml_tensor * Q, const ggml_tensor * K, const ggml_tensor * V, const ggml_tensor * dst,
         const int ncols2, const bool use_logit_softcap) {
-    const int ncols1  = ggml_cuda_fattn_ext_mma_f16_get_ncols1<DKQ>(cc, Q->ne[1], ncols2);
+    const int ncols1  = ggml_cuda_flash_attn_ext_mma_f16_get_ncols1<DKQ>(cc, Q->ne[1], ncols2);
     const int nstages = ggml_cuda_fattn_mma_get_nstages(DKQ, DKQ, ncols1, ncols2, cc);
     bool use_sparse = false;
     if constexpr (DKQ != 128) { // may_use_sparse has no 128 entries
@@ -942,7 +945,7 @@ static bool ggml_cuda_fattn_mma_f16_fused_q_applies_dkq(
         // compiled ncols1); the sparse kernel has its own fused gather path, so the flag feeds the gate below, not a
         // disqualification. Sparse instances exist only at ncols2 = 8, so the non-gqa-opt-8 passes are dense by definition.
         if (ncols2 == 8) {
-            use_sparse = ggml_cuda_fattn_ext_mma_f16_use_sparse_full_tile<DKQ, DKQ, 8>(cc, dst) ||
+            use_sparse = ggml_cuda_flash_attn_ext_mma_f16_use_sparse_full_tile<DKQ, DKQ, 8>(cc, dst) ||
                 (ggml_cuda_flash_attn_ext_mma_f16_may_use_sparse(DKQ, DKQ, ncols1, 8) &&
                  ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(cc, dst, ncols1, 8));
         }
@@ -994,8 +997,8 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
 
     switch (kernel) {
         case BEST_FATTN_KERNEL_TILE:
-            need_f16_K = true;
-            need_f16_V = true;
+            need_f16_K = !ggml_cuda_flash_attn_ext_tile_can_use_quant(ggml_cuda_info().devices[device].cc, dst);
+            need_f16_V = need_f16_K;
             break;
         case BEST_FATTN_KERNEL_MMA_F16: {
             // The fused quantized dequant path reads the raw cache, no f16 scratch needed:

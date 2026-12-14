@@ -41,6 +41,7 @@
 		settingsStore,
 		uiStore
 	} from '#lib/stores/index.ts';
+	import type { DatabaseMessageExtra } from '#lib/types/index.ts';
 	import { parseFilesToMessageExtras } from '#lib/utils/browser-only.ts';
 	import { disableScrollHandling, onNavigate } from '$app/navigation';
 	import { page } from '$app/state';
@@ -116,19 +117,27 @@
 		showDeleteDialog = false;
 	}
 
-	async function handleSendMessage(message: string, files?: ChatUploadedFile[]): Promise<boolean> {
+	async function handleSendMessage(
+		message: string,
+		files?: ChatUploadedFile[],
+		attachments?: DatabaseMessageExtra[]
+	): Promise<boolean> {
 		// before the cleared form collapses: it fades into the conversation from the bottom
 		isFormHeldAtBottom = isEmpty && uiStore.isComposerExpanded;
 
 		try {
-			return await sendMessage(message, files);
+			return await sendMessage(message, files, attachments);
 		} finally {
 			// the send failed or was refused: the new chat stays, and so may the centering
 			if (isEmpty) isFormHeldAtBottom = false;
 		}
 	}
 
-	async function sendMessage(message: string, files?: ChatUploadedFile[]): Promise<boolean> {
+	async function sendMessage(
+		message: string,
+		files?: ChatUploadedFile[],
+		attachments: DatabaseMessageExtra[] = []
+	): Promise<boolean> {
 		const plainFiles = files ? $state.snapshot(files) : undefined;
 		const result = plainFiles
 			? await parseFilesToMessageExtras(plainFiles, activeModel.activeModelId ?? undefined)
@@ -159,8 +168,10 @@
 			stick.glideToBottom();
 		}
 
+		const extras = [...attachments, ...(result?.extras ?? [])];
+
 		try {
-			await chatStore.sendMessage(message, result?.extras);
+			await chatStore.sendMessage(message, extras.length > 0 ? extras : undefined);
 		} finally {
 			// the send ended without its message landing (it failed or was aborted)
 			if (sendLanding && landing === sendLanding) {
@@ -323,7 +334,7 @@
 		style:--chat-form-bottom-position={chatFormBottomPosition}
 		style:--chat-form-side-inset={chatFormSideInset}
 		class={[
-			'chat-screen flex grow flex-col min-h-[calc(100dvh-1rem)] md:min-h-[calc(100dvh-var(--chat-tabs-offset,0px))] px-4 md:py-0 pt-(--page-top) pb-48',
+			'chat-screen flex grow flex-col min-h-[calc(100dvh-1rem)] md:min-h-[calc(100dvh-var(--titlebar-area-height)-var(--chat-tabs-offset,0px))] px-4 md:py-0 pt-(--page-top) pb-48',
 			// a chat's form row reaches the window's bottom (it pads itself, see ChatForm). By where
 			// the form is drawn, not by the route: that changes while the form is still in view
 			isFormCentered ? 'md:pb-4' : 'md:pb-0',

@@ -32,6 +32,8 @@ layout (binding = 5) writeonly buffer R_D {ROPE_D_TYPE rope_data_d[];};
 layout (binding = 6) readonly buffer R_I {uvec2 rope_data_i[];}; // indices for set_rows
 
 #include "rope_params.glsl"
+// rope reads the shared-memory norm output, which is always FLOAT_TYPE regardless of the input type
+#define ROPE_LOAD(x) float(x)
 #include "rope_funcs.glsl"
 
 #define GGML_ROPE_TYPE_NORMAL 0
@@ -91,7 +93,7 @@ void rms_norm(uint num_iters) {
 #if RMS_NORM_ROPE_FUSION
             for (uint col = tid; col < ncols; col += BLOCK_SIZE) {
                 // The min clamp is a workaround for an Nvidia compiler bug
-                const FLOAT_TYPE xi = FLOAT_TYPE(data_a[a_offset + min(col, ncols - 1)]);
+                const FLOAT_TYPE xi = FLOAT_TYPE(A_TO_FLOAT(data_a[a_offset + min(col, ncols - 1)]));
                 sum += xi * xi;
             }
 #else
@@ -143,9 +145,9 @@ void rms_norm(uint num_iters) {
 #if RMS_NORM_ROPE_FUSION
             for (uint col = tid; col < ncols; col += BLOCK_SIZE) {
                 // The min clamp is a workaround for an Nvidia compiler bug
-                FLOAT_TYPE value = scale * FLOAT_TYPE(data_a[a_offset + min(col, ncols - 1)]);
+                FLOAT_TYPE value = scale * FLOAT_TYPE(A_TO_FLOAT(data_a[a_offset + min(col, ncols - 1)]));
                 if (do_multiply) {
-                    value *= FLOAT_TYPE(data_b[b_offset + fastmod(col, p.ne10)]);
+                    value *= FLOAT_TYPE(B_TO_FLOAT(data_b[b_offset + fastmod(col, p.ne10)]));
                 }
                 data_d[d_offset + col] = D_TYPE(value);
             }
