@@ -1319,16 +1319,11 @@ private:
                 }
                 SRV_TRC("[mtmd] estimated worst-case memory usage of mmproj is %.2f MiB (took %.2f ms)\n", total / (1024.0 * 1024.0), t_elapsed / 1000.0);
                 GGML_ASSERT(!params_base.fit_params_target.empty());
-                for (auto & [dev, size] : mmproj_mem) {
-                    for (size_t i = 0; i < ggml_backend_dev_count(); i++) {
-                        if (ggml_backend_dev_get(i) == dev) {
-                            if (i < params_base.fit_params_target.size()) {
-                                SRV_DBG("[mtmd] adding %.2f MiB to fit_params_target for device %s\n", size / (1024.0 * 1024.0), ggml_backend_dev_name(dev));
-                                params_base.fit_params_target[i] += size;
-                            }
-                            break;
-                        }
-                    }
+                params_base.fit_params_dev_margins.clear();
+                for (const auto & [dev, size] : mmproj_mem) {
+                    params_base.fit_params_dev_margins.emplace_back(dev, size);
+                    SRV_DBG("[mtmd] queueing %.2f MiB fit margin for device %s\n",
+                        size / (1024.0 * 1024.0), dev ? ggml_backend_dev_name(dev) : "host");
                 }
             } else {
                 SRV_ERR("%s", "[mtmd] failed to get memory usage of mmproj\n");
