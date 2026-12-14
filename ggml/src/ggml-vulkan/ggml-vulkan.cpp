@@ -15243,6 +15243,9 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
                     break;
                 }
             }
+            if (ggml_op_is_empty(cur_node->op) || ggml_is_empty(cur_node)) {
+                continue;
+            }
             for (uint32_t j = 0; j < GGML_MAX_SRC; ++j) {
                 if (!cur_node->src[j] || internal(cur_node->src[j])) {
                     continue;
@@ -15279,6 +15282,9 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
                 if (expensive) {
                     ctx->unsynced_nodes_written_expensive.push_back(cur_node);
                 }
+            }
+            if (ggml_op_is_empty(cur_node->op) || ggml_is_empty(cur_node)) {
+                continue;
             }
             for (uint32_t j = 0; j < GGML_MAX_SRC; ++j) {
                 if (!cur_node->src[j] || internal(cur_node->src[j])) {
