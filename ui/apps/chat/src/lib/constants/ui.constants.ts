@@ -130,6 +130,11 @@ export const ICON_STRIP_TRANSITION_DELAY_MULTIPLIER = 50;
 
 /** Collapsed desktop sidebar strip width, matching its `md:w-12`. */
 export const SIDEBAR_COLLAPSED_WIDTH = '3rem';
+/** The settings dialog's width with its menu and without, which other wide dialogs match. */
+export const SETTINGS_DIALOG_MAX_WIDTH = {
+	WITH_MENU: 'md:max-w-236!',
+	WITHOUT_MENU: 'md:max-w-176!'
+} as const;
 /** Bounds the expanded desktop sidebar can be dragged between. */
 export const SIDEBAR_MIN_WIDTH = '18rem';
 export const SIDEBAR_MAX_WIDTH = '32rem';
