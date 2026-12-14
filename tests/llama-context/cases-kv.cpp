@@ -435,6 +435,43 @@ struct case_state_restore_failure : ctx_test {
             return case_result::fail();
         }
 
+        const auto restore_truncated_file = [&](const std::function<size_t(size_t)> & new_size, bool clear_target_first) {
+            struct temp_rm { const std::string & p; ~temp_rm() { std::remove(p.c_str()); } } rm { path };
+
+            const size_t saved = llama_state_seq_save_file(ctx.get(), path.c_str(), 0, tokens_save.data(), tokens_save.size());
+            if (saved <= 2) {
+                return false;
+            }
+            if (clear_target_first) {
+                llama_memory_seq_rm(mem, 0, -1, -1);
+            }
+
+            std::vector<uint8_t> data;
+            {
+                std::ifstream f(path, std::ios::binary);
+                if (!f) {
+                    return false;
+                }
+                data.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+            }
+            if (data.size() != saved) {
+                return false;
+            }
+
+            data.resize(new_size(saved));
+            {
+                std::ofstream f(path, std::ios::binary | std::ios::trunc);
+                f.write((const char *) data.data(), data.size());
+                if (!f) {
+                    return false;
+                }
+            }
+
+            llama_tokens tokens_out(tokens_save.size());
+            size_t n_token_count = 0;
+            return llama_state_seq_load_file(ctx.get(), path.c_str(), 0, tokens_out.data(), tokens_out.size(), &n_token_count) == 0;
+        };
+
         const std::vector<std::pair<const char *, std::function<bool()>>> sub_cases = {
             { "buffer", [&]() {
                 std::vector<uint8_t> state(llama_state_seq_get_size(ctx.get(), 0));
@@ -474,6 +511,9 @@ struct case_state_restore_failure : ctx_test {
 
                 return nread == 0;
             }},
+            { "file-trunc-tail",     [&]() { return restore_truncated_file([](size_t n) { return n - 1; }, true); } },
+            { "file-trunc-mid",      [&]() { return restore_truncated_file([](size_t n) { return n / 2; }, true); } },
+            { "file-trunc-existing", [&]() { return restore_truncated_file([](size_t n) { return n / 2; }, false); } },
             { "device", [&]() {
                 std::vector<uint8_t> state(llama_state_seq_get_size_ext(ctx.get(), 0, LLAMA_STATE_SEQ_FLAGS_ON_DEVICE));
                 GGML_ASSERT(llama_state_seq_get_data_ext(ctx.get(), state.data(), state.size(), 0, LLAMA_STATE_SEQ_FLAGS_ON_DEVICE) == state.size());
@@ -881,6 +921,197 @@ struct case_comp_padding : ctx_test {
     }
 };
 
+// file-backed state save/load roundtrip across FA modes, fragmented unified KV, poisoned slots, appendix data, and full context
+struct case_state_file_roundtrip : ctx_test {
+    const char * name() const override { return "file-rt"; }
+
+    const char * description() const override {
+        return "file-backed state save/load is byte-exact across FA modes, fragmented KV, appendix data, and full context";
+    }
+
+    std::string skip_reason(model_run & mr) const override {
+        if (arch_reserves_single_seq(mr.model)) {
+            return "the interleaved batch is a multi-seq graph";
+        }
+
+        return ctx_test::skip_reason(mr);
+    }
+
+    case_result run(model_run & mr) const override {
+        const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(mr.model));
+
+        struct temp_files_guard {
+            std::vector<std::string> paths;
+            ~temp_files_guard() {
+                for (const auto & p : paths) {
+                    std::remove(p.c_str());
+                }
+            }
+        } tmp { {
+            "state-file-rt-seq-a." + mr.name + ".tmp.bin",
+            "state-file-rt-seq-b." + mr.name + ".tmp.bin",
+            "state-file-rt-ctx-a." + mr.name + ".tmp.bin",
+            "state-file-rt-ctx-b." + mr.name + ".tmp.bin",
+        } };
+        const std::string & path_seq_a = tmp.paths[0];
+        const std::string & path_seq_b = tmp.paths[1];
+        const std::string & path_ctx_a = tmp.paths[2];
+        const std::string & path_ctx_b = tmp.paths[3];
+
+        const auto read_file = [](const std::string & path, std::vector<uint8_t> & out) {
+            std::ifstream f(path, std::ios::binary);
+            if (!f) {
+                return false;
+            }
+            out.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+            return !f.bad() && !out.empty();
+        };
+
+        const llama_pos n_tokens = (llama_pos) std::min<size_t>(70, mr.tokens.size());
+
+        // distinct token sequences per stream plus a distinct poison sequence to reduce stale-byte false positives
+        llama_tokens tok_s[3];
+        llama_tokens tok_poison(n_tokens);
+        for (int s = 0; s < 3; ++s) {
+            tok_s[s].resize(n_tokens);
+            for (llama_pos i = 0; i < n_tokens; ++i) {
+                tok_s[s][i] = gen_token(n_vocab, s, i);
+            }
+        }
+        for (llama_pos i = 0; i < n_tokens; ++i) {
+            tok_poison[i] = gen_token(n_vocab, 7, i);
+        }
+
+        const llama_flash_attn_type fa_modes[2] = {
+            LLAMA_FLASH_ATTN_TYPE_DISABLED,
+            LLAMA_FLASH_ATTN_TYPE_ENABLED,
+        };
+
+        int n_tested = 0;
+
+        for (llama_flash_attn_type fa : fa_modes) {
+            ctx_opts opts;
+            opts.n_ctx      = 256;
+            opts.n_seq_max  = 3;
+            opts.kv_unified = 1;
+            opts.fa         = fa;
+            opts.n_batch    = 3 * 70;
+            opts.n_ubatch   = 3 * 70;
+            opts.quiet      = true;
+
+            llama_context_ptr ctx      = mr.ctx(opts);
+            llama_context_ptr ctx_keep = mr.ctx(opts);
+            if (!ctx || !ctx_keep) {
+                TLOG_INF("%s: skipping FA mode %d (context init unsupported for this model/config)\n", __func__, (int) fa);
+                continue;
+            }
+
+            llama_memory_t mem = llama_get_memory(ctx.get());
+            if (mem == nullptr) {
+                return case_result::skip("no memory to test");
+            }
+
+            ++n_tested;
+
+            const auto decode_interleaved = [&](llama_context * cur) {
+                common_batch batch(cur);
+                for (llama_pos i = 0; i < n_tokens; ++i) {
+                    for (llama_seq_id s = 0; s < 3; ++s) {
+                        batch.add(tok_s[s][i], i, s, false);
+                    }
+                }
+                batch.set_output(batch.size() - 1, true);
+                return llama_process(cur, LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0;
+            };
+
+            if (!decode_interleaved(ctx.get()) || !decode_interleaved(ctx_keep.get())) {
+                return case_result::fail();
+            }
+
+            // 1. Sequence file save -> append trailing appendix -> poison freed slots -> load -> verify exact offset, bytes & logits
+            const size_t n_saved = llama_state_seq_save_file(ctx.get(), path_seq_a.c_str(), 1, tok_s[1].data(), tok_s[1].size());
+            CTX_REQUIRE(n_saved > 0, "llama_state_seq_save_file failed");
+
+            std::vector<uint8_t> payload_before;
+            CTX_REQUIRE(read_file(path_seq_a, payload_before) && payload_before.size() == n_saved,
+                    "saved file size does not match returned byte count");
+
+            {
+                std::ofstream f(path_seq_a, std::ios::binary | std::ios::app);
+                const std::vector<uint8_t> appendix(128, 0x5a);
+                f.write((const char *) appendix.data(), appendix.size());
+                CTX_REQUIRE(bool(f), "failed to append trailing appendix bytes");
+            }
+            {
+                std::vector<uint8_t> with_appendix;
+                CTX_REQUIRE(read_file(path_seq_a, with_appendix) && with_appendix.size() == n_saved + 128,
+                        "appendix file size mismatch");
+            }
+
+            llama_memory_seq_rm(mem, 1, -1, -1);
+            if (!decode_tokens(ctx.get(), tok_poison, 1)) {
+                return case_result::fail();
+            }
+            llama_memory_seq_rm(mem, 1, -1, -1);
+
+            llama_tokens tokens_out(tok_s[1].size());
+            size_t n_token_count = 0;
+            const size_t n_loaded = llama_state_seq_load_file(ctx.get(), path_seq_a.c_str(), 1, tokens_out.data(), tokens_out.size(), &n_token_count);
+            CTX_REQUIRE(n_loaded == n_saved, "llama_state_seq_load_file returned wrong payload offset with trailing appendix");
+            CTX_REQUIRE(n_token_count == tok_s[1].size() && tokens_out == tok_s[1], "restored tokens do not match");
+
+            const size_t n_saved_after = llama_state_seq_save_file(ctx.get(), path_seq_b.c_str(), 1, tokens_out.data(), n_token_count);
+            CTX_REQUIRE(n_saved_after == n_saved, "re-saved file size changed after restore");
+
+            std::vector<uint8_t> payload_after;
+            CTX_REQUIRE(read_file(path_seq_b, payload_after) && blobs_equal(payload_before, payload_after),
+                    "file-backed fragmented restore changed sequence state bytes");
+
+            for (llama_seq_id s : { 1, 0, 2 }) {
+                const llama_token next_tok = gen_token(n_vocab, 10 + s, n_tokens);
+                if (!decode_one(ctx.get(), next_tok, n_tokens, s) || !decode_one(ctx_keep.get(), next_tok, n_tokens, s)) {
+                    return case_result::fail();
+                }
+
+                const float * logits      = llama_get_logits(ctx.get());
+                const float * logits_keep = llama_get_logits(ctx_keep.get());
+                CTX_REQUIRE(logits && logits_keep, "missing logits after file restore");
+
+                const logits_diff diff = compare_logits(logits, logits_keep, n_vocab);
+                CTX_REQUIRE(diff.nmse() <= NMSE_THRESHOLD,
+                        "logits differ after file-backed fragmented restore on seq " + std::to_string(s) +
+                            ": nmse " + std::to_string(diff.nmse()));
+            }
+
+            // 2. Full-context file save/load roundtrip
+            CTX_REQUIRE(llama_state_save_file(ctx.get(), path_ctx_a.c_str(), tok_s[0].data(), tok_s[0].size()),
+                    "llama_state_save_file failed");
+            std::vector<uint8_t> ctx_before;
+            CTX_REQUIRE(read_file(path_ctx_a, ctx_before), "failed to read saved context file");
+
+            llama_memory_clear(mem, true);
+
+            llama_tokens ctx_tokens_out(tok_s[0].size());
+            size_t ctx_token_count = 0;
+            CTX_REQUIRE(llama_state_load_file(ctx.get(), path_ctx_a.c_str(), ctx_tokens_out.data(), ctx_tokens_out.size(), &ctx_token_count),
+                    "llama_state_load_file failed");
+            CTX_REQUIRE(ctx_token_count == tok_s[0].size() && ctx_tokens_out == tok_s[0], "full-context restored tokens do not match");
+
+            CTX_REQUIRE(llama_state_save_file(ctx.get(), path_ctx_b.c_str(), ctx_tokens_out.data(), ctx_token_count),
+                    "second llama_state_save_file failed");
+            std::vector<uint8_t> ctx_after;
+            CTX_REQUIRE(read_file(path_ctx_b, ctx_after) && blobs_equal(ctx_before, ctx_after),
+                    "full-context file save/load roundtrip changed state bytes");
+        }
+
+        if (n_tested == 0) {
+            return case_result::skip("no supported FA mode for fragmented file roundtrip");
+        }
+
+        return case_result::pass();
+    }
+};
+
 std::vector<ctx_test_ptr> make_kv_cases() {
     std::vector<ctx_test_ptr> cases;
 
@@ -896,6 +1127,7 @@ std::vector<ctx_test_ptr> make_kv_cases() {
     cases.push_back(std::make_unique<case_state_restore_failure>());
     cases.push_back(std::make_unique<case_state_rotation>());
     cases.push_back(std::make_unique<case_state_restore_fragmented>());
+    cases.push_back(std::make_unique<case_state_file_roundtrip>());
     cases.push_back(std::make_unique<case_noalloc>());
     cases.push_back(std::make_unique<case_comp_padding>());
 

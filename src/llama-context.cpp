@@ -3538,19 +3538,121 @@ private:
     std::vector<read_info> rinfos;
 };
 
+static constexpr size_t LLAMA_IO_FILE_MAX_BATCH_BYTES = 16 * 1024 * 1024;
+static constexpr size_t LLAMA_IO_FILE_MAX_BATCH_ITEMS = 4096;
+
+template <typename TensorPtr>
+struct llama_io_file_batch {
+    std::vector<TensorPtr> tensors;
+    std::vector<size_t>    offsets;
+    std::vector<size_t>    sizes;
+    std::vector<size_t>    data_offsets;
+    size_t                 pending_bytes = 0;
+
+    bool empty() const {
+        return tensors.empty();
+    }
+
+    size_t count() const {
+        return tensors.size();
+    }
+
+    void clear() {
+        tensors.clear();
+        offsets.clear();
+        sizes.clear();
+        data_offsets.clear();
+        pending_bytes = 0;
+    }
+
+    // Try to coalesce an adjacent contiguous slice of the same tensor into the last entry.
+    bool try_coalesce(TensorPtr tensor, size_t offset, size_t size) {
+        if (tensors.empty() || size > LLAMA_IO_FILE_MAX_BATCH_BYTES - pending_bytes) {
+            return false;
+        }
+        const size_t last = tensors.size() - 1;
+        if (tensors[last] == tensor && offset >= offsets[last] && offset - offsets[last] == sizes[last]) {
+            sizes[last]   += size;
+            pending_bytes += size;
+            return true;
+        }
+        return false;
+    }
+
+    bool needs_flush(size_t size) const {
+        return !tensors.empty() &&
+               (size > LLAMA_IO_FILE_MAX_BATCH_BYTES - pending_bytes || tensors.size() >= LLAMA_IO_FILE_MAX_BATCH_ITEMS);
+    }
+
+    void push(TensorPtr tensor, size_t offset, size_t size) {
+        tensors.push_back(tensor);
+        offsets.push_back(offset);
+        sizes.push_back(size);
+        data_offsets.push_back(pending_bytes);
+        pending_bytes += size;
+    }
+};
+
 class llama_io_write_file : public llama_io_write_i {
 public:
     llama_io_write_file(llama_file * f) : file(f) {}
 
     void write(const void * src, size_t size) override {
+        flush();
         file->write_raw(src, size);
         size_written += size;
     }
 
     void write_tensor(ggml_tensor * tensor, size_t offset, size_t size) override {
-        temp_buffer.resize(size);
-        ggml_backend_tensor_get(tensor, temp_buffer.data(), offset, size);
-        write(temp_buffer.data(), temp_buffer.size());
+        if (size == 0) {
+            return;
+        }
+
+        // avoid splitting a single large tensor transfer across chunks
+        if (size >= LLAMA_IO_FILE_MAX_BATCH_BYTES) {
+            flush();
+            temp_buffer.resize(size);
+            ggml_backend_tensor_get(tensor, temp_buffer.data(), offset, size);
+            file->write_raw(temp_buffer.data(), size);
+            size_written += size;
+            return;
+        }
+
+        if (batch.try_coalesce(tensor, offset, size)) {
+            size_written += size;
+            return;
+        }
+
+        if (batch.needs_flush(size)) {
+            flush();
+        }
+
+        batch.push(tensor, offset, size);
+        size_written += size;
+    }
+
+    void flush() override {
+        if (batch.empty()) {
+            return;
+        }
+
+        struct batch_clear_guard {
+            llama_io_file_batch<const ggml_tensor *> & b;
+            ~batch_clear_guard() { b.clear(); }
+        } guard { batch };
+
+        const size_t total = batch.pending_bytes;
+        temp_buffer.resize(total);
+
+        if (batch.count() == 1) {
+            ggml_backend_tensor_get(batch.tensors[0], temp_buffer.data(), batch.offsets[0], batch.sizes[0]);
+        } else {
+            ggml_backend_tensor_get_n(
+                batch.tensors.data(), temp_buffer.data(),
+                batch.offsets.data(), batch.sizes.data(), batch.data_offsets.data(), batch.count());
+        }
+
+        file->write_raw(temp_buffer.data(), total);
     }
 
     size_t n_bytes() override {
@@ -3561,21 +3663,76 @@ private:
     llama_file * file;
     size_t size_written = 0;
     std::vector<uint8_t> temp_buffer;
+    llama_io_file_batch<const ggml_tensor *> batch;
 };
 
 class llama_io_read_file : public llama_io_read_i {
 public:
-    llama_io_read_file(llama_file * f) : file(f) {}
+    llama_io_read_file(llama_file * f) : file(f) {
+        const size_t pos   = file->tell();
+        const size_t fsize = file->size();
+        bytes_remaining = pos <= fsize ? fsize - pos : 0;
+    }
 
     void read(void * dst, size_t size) override {
-        file->read_raw(dst, size);
+        flush();
+        read_exact(dst, size);
         size_read += size;
     }
 
     void read_tensor(ggml_tensor * tensor, size_t offset, size_t size) override {
-        temp_buffer.resize(size);
-        read(temp_buffer.data(), size);
-        ggml_backend_tensor_set(tensor, temp_buffer.data(), offset, size);
+        if (size == 0) {
+            return;
+        }
+
+        // avoid splitting a single large tensor transfer across chunks
+        if (size >= LLAMA_IO_FILE_MAX_BATCH_BYTES) {
+            flush();
+            temp_buffer.resize(size);
+            read_exact(temp_buffer.data(), size);
+            ggml_backend_tensor_set(tensor, temp_buffer.data(), offset, size);
+            size_read += size;
+            return;
+        }
+
+        if (batch.try_coalesce(tensor, offset, size)) {
+            size_read += size;
+            return;
+        }
+
+        if (batch.needs_flush(size)) {
+            flush();
+        }
+
+        batch.push(tensor, offset, size);
+        size_read += size;
+    }
+
+    void flush() override {
+        if (batch.empty()) {
+            return;
+        }
+
+        struct batch_clear_guard {
+            llama_io_file_batch<ggml_tensor *> & b;
+            ~batch_clear_guard() { b.clear(); }
+        } guard { batch };
+
+        const size_t total = batch.pending_bytes;
+        temp_buffer.resize(total);
+        read_exact(temp_buffer.data(), total);
+
+        if (batch.count() == 1) {
+            ggml_backend_tensor_set(batch.tensors[0], temp_buffer.data(), batch.offsets[0], batch.sizes[0]);
+        } else {
+            ggml_backend_tensor_set_n(
+                batch.tensors.data(), temp_buffer.data(),
+                batch.offsets.data(), batch.sizes.data(), batch.data_offsets.data(), batch.count());
+        }
+    }
+
+    void discard() override {
+        batch.clear();
     }
 
     size_t n_bytes() override {
@@ -3583,9 +3740,22 @@ public:
     }
 
 private:
+    void read_exact(void * dst, size_t size) {
+        if (size == 0) {
+            return;
+        }
+        if (size > bytes_remaining) {
+            throw std::runtime_error("unexpectedly reached end of file");
+        }
+        file->read_raw(dst, size);
+        bytes_remaining -= size;
+    }
+
     llama_file * file;
-    size_t size_read = 0;
+    size_t bytes_remaining = 0;
+    size_t size_read       = 0;
     std::vector<uint8_t> temp_buffer;
+    llama_io_file_batch<ggml_tensor *> batch;
 };
 
 class llama_io_write_device : public llama_io_write_i {
@@ -4160,6 +4330,7 @@ size_t llama_context::state_write_data(llama_io_write_i & io) {
         LLAMA_LOG_DEBUG("%s: - writing memory module\n", __func__);
         memory->state_write(io);
     }
+    io.flush();
 
     return io.n_bytes();
 }
@@ -4186,6 +4357,7 @@ size_t llama_context::state_read_data(llama_io_read_i & io) {
 
         memory->state_read(io);
     }
+    io.flush();
 
     return io.n_bytes();
 }
@@ -4194,6 +4366,7 @@ size_t llama_context::state_seq_write_data(llama_io_write_i & io, llama_seq_id s
     if (memory) {
         memory->state_write(io, seq_id, flags);
     }
+    io.flush();
 
     return io.n_bytes();
 }
@@ -4202,6 +4375,7 @@ size_t llama_context::state_seq_read_data(llama_io_read_i & io, llama_seq_id seq
     if (memory) {
         memory->state_read(io, seq_id, flags);
     }
+    io.flush();
 
     return io.n_bytes();
 }

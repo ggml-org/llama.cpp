@@ -942,6 +942,9 @@ void llama_memory_recurrent::state_read(llama_io_read_i & io, llama_seq_id seq_i
 
         res = res && meta_read;
         res = res && state_read_data(io, cell_count);
+        if (res) {
+            io.flush();
+        }
     } catch (...) {
         res = false;
     }

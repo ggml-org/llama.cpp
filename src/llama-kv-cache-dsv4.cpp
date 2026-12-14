@@ -1789,6 +1789,7 @@ void llama_kv_cache_dsv4::state_read(llama_io_read_i & io, llama_seq_id seq_id, 
         csa_state->state_read(io, seq_id, flags);
         hca_state->state_read(io, seq_id, flags);
         lid_state->state_read(io, seq_id, flags);
+        io.flush();
     } catch (...) {
         io.discard();
         kv_raw->state_clear(seq_id, flags);

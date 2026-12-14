@@ -2525,6 +2525,9 @@ const slot_info_vec_t *   sinfos_in) {
                 meta_ok = state_read_meta(io, strm, cell_count, sinfo, seq_id, sinfos_in ? &(*sinfos_in)[s] : nullptr);
                 res = res && meta_ok;
                 res = res && state_read_data(io, strm, cell_count, sinfo);
+                if (res) {
+                    io.flush();
+                }
             }
         } catch (...) {
             res = false;
