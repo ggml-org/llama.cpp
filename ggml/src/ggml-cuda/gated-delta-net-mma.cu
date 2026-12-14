@@ -1,3 +1,7 @@
+#include "common-arch.cuh"
+#include "common-context.cuh"
+#include "common-reduce.cuh"
+#include "common-math.cuh"
 #include "gated-delta-net-mma.cuh"
 #include "mma.cuh"
 

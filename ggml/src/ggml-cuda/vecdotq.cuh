@@ -1,6 +1,7 @@
 #pragma once
 
-#include "common.cuh"
+#include "common-float.cuh"
+#include "common-math.cuh"
 
 #include <cstdint>
 

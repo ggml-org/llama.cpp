@@ -1,3 +1,4 @@
+#include "common-context.cuh"
 #include "pad.cuh"
 
 #include <stdint.h>

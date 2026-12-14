@@ -1,5 +1,9 @@
 #pragma once
 
+#include "common-arch.cuh"
+#include "common-context.cuh"
+#include "common-fastdiv.cuh"
+
 #include "convert.cuh"
 #include "mmq-config.cuh"
 #include "unary.cuh"

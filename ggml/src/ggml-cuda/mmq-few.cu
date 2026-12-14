@@ -1,3 +1,8 @@
+#include "common-arch.cuh"
+#include "common-context.cuh"
+#include "common-launch.cuh"
+#include "common-float.cuh"
+#include "common-math.cuh"
 #include "mmq-few.cuh"
 #include "convert.cuh"
 #include "cp-async.cuh"
