@@ -578,12 +578,10 @@ ggml_tensor * mtmd_graph::build_attn(
     ggml_tensor * cur;
 
     if (flash_attn_type == MTMD_FLASH_ATTN_TYPE_ENABLED) {
-        ggml_tensor * k = k_cur->type == GGML_TYPE_F32
-            ? ggml_permute(ctx0, ggml_cast(ctx0, k_cur, GGML_TYPE_F16), 0, 2, 1, 3)
-            : ggml_cast(ctx0, ggml_permute(ctx0, k_cur, 0, 2, 1, 3), GGML_TYPE_F16);
-        ggml_tensor * v = v_cur->type == GGML_TYPE_F32
-            ? ggml_permute(ctx0, ggml_cast(ctx0, v_cur, GGML_TYPE_F16), 0, 2, 1, 3)
-            : ggml_cast(ctx0, ggml_permute(ctx0, v_cur, 0, 2, 1, 3), GGML_TYPE_F16);
+        ggml_tensor * k = k_cur->type == GGML_TYPE_F16 ? k_cur : ggml_cast(ctx0, k_cur, GGML_TYPE_F16);
+        ggml_tensor * v = v_cur->type == GGML_TYPE_F16 ? v_cur : ggml_cast(ctx0, v_cur, GGML_TYPE_F16);
+        k = ggml_permute(ctx0, k, 0, 2, 1, 3);
+        v = ggml_permute(ctx0, v, 0, 2, 1, 3);
         // mask must be f16 here, use build_inp_attn_mask()
         GGML_ASSERT(!kq_mask || kq_mask->type == GGML_TYPE_F16);
 
