@@ -2286,7 +2286,12 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         ggml_cuda_mul_mat_q_few(ctx, src0, src1, nullptr, dst, scale_fold ? &fusion : nullptr);
         return scale_fold;
     }
-    if (ggml_cuda_should_use_mmq(src0->type, cc, ne11, /*n_experts =*/ 0)) {
+    // cuBLAS has no non-contiguous converter for some types (K-quants), so send a strided src0 of those types to MMQ.
+    // n_experts = 1 asks if MMQ can run at all: without DP4A it is only picked for MoE.
+    const bool cublas_cannot_convert = !ggml_is_contiguously_allocated(src0) &&
+        (ggml_get_to_fp16_nc_cuda(src0->type) == nullptr || ggml_get_to_fp32_nc_cuda(src0->type) == nullptr);
+    if (ggml_cuda_should_use_mmq(src0->type, cc, ne11, /*n_experts =*/ 0) ||
+            (cublas_cannot_convert && ggml_cuda_should_use_mmq(src0->type, cc, ne11, /*n_experts =*/ 1))) {
         ggml_cuda_mul_mat_q(ctx, src0, src1, nullptr, dst, scale_fold ? &fusion : nullptr);
         return scale_fold;
     }
