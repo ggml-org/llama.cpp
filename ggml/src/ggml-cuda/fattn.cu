@@ -376,10 +376,13 @@ bool ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(const int cc, const ggml_
     // Volta runs the sparse gather through its m8n8k4 MMA path, which only exists for >= 32 columns per CTA
     const bool volta_sparse = GGML_CUDA_CC_IS_NVIDIA(cc) && volta_mma_available(cc) && ncols1*ncols2 >= 32;
 
+    // Volta 4x8 with 256-wide heads: on V100 the dense kernels are faster up to 4x the gathered rows, the gather wins from 8x
+    const int64_t gather_factor = volta_sparse && ncols1 == 4 && Q->ne[0] == 256 ? 8 : 2;
+
     return ((GGML_CUDA_CC_IS_NVIDIA(cc) && turing_mma_available(cc)) || volta_sparse || amd_mfma_available(cc)) && dst->src[5] == nullptr &&
         mask != nullptr && n_kv_max > 0 && max_bias == 0.0f && logit_softcap == 0.0f &&
         mask->ne[0] == K->ne[1] && mask->ne[1] >= Q->ne[1] && mask->ne[2] == 1 &&
-        K->ne[1] >= std::max<int64_t>(4096, GGML_CUDA_CC_IS_NVIDIA(cc) ? 2*n_gather : 2LL*n_kv_max);
+        K->ne[1] >= std::max<int64_t>(4096, GGML_CUDA_CC_IS_NVIDIA(cc) ? gather_factor*n_gather : 2LL*n_kv_max);
 #endif // !defined(GGML_USE_MUSA)
 }
 
