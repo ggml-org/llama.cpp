@@ -214,7 +214,7 @@ struct llama_context {
 
     llama_memory_breakdown memory_breakdown() const;
 
-    const llama_moe_cache * get_moe_cache() const { return moe_cache.get(); }
+    llama_moe_cache_borrow_info moe_cache_borrow_info(ggml_backend_dev_t dev) const;
 
     //
     // training
@@ -316,8 +316,7 @@ private:
     };
 
     // create a new backend scheduler with the given parameters, unless the current one can be reused
-    // returns true if a new scheduler was created
-    bool sched_new(const sched_params & params);
+    void sched_new(const sched_params & params);
 
     // reserve a small ubatch graph on a new scheduler, returns the compute buffer size it needs on each device that can lend it to the MoE cache
     std::vector<std::pair<ggml_backend_t, size_t>> moe_cache_borrow_reserve(const llama_memory_context_i * mctx);

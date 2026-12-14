@@ -60,8 +60,9 @@ public:
     // for borrowed layers, the banks of the graph being built, nullptr if it has none
     ggml_tensor * get_experts(const ggml_tensor * w) const;
 
-    // the device whose compute buffer holds the experts of w, nullptr if w is not borrowed
-    ggml_backend_t get_borrow_backend(const ggml_tensor * w) const;
+    // a matmul that reads the cached experts of w runs on the device of the cache
+    // unlike weights, the banks in a compute buffer do not keep the matmul on their device
+    void set_matmul_backend(const llm_graph_context & g, ggml_tensor * mm, const ggml_tensor * w) const;
 
     // the graph of a MoE layer, built by llm_graph_context::build_moe_ffn in two steps:
 
@@ -102,8 +103,8 @@ public:
     // the devices that can lend their compute buffer
     std::vector<ggml_backend_t> borrow_backends() const;
 
-    // move the borrowed layers of the device back to the cache, then borrow up to size bytes of its compute buffer (0 for none)
-    void borrow_set_size(ggml_backend_t backend, size_t size);
+    // borrow up to size bytes of the compute buffer of the device, once per context
+    void borrow(ggml_backend_t backend, size_t size);
 
     // the banks must be filled again, e.g. a graph without them used the compute buffer
     void borrow_invalidate();

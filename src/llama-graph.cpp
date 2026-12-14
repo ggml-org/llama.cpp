@@ -2018,12 +2018,8 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
 
     set_prec_mm_id(res, w);
 
-    // unlike weights, the banks in a compute buffer do not keep the matmul on their device
     if (slots != nullptr && cached) {
-        if (ggml_backend_t backend = moe_cache->get_borrow_backend(w)) {
-            GGML_ASSERT(ggml_backend_supports_op(backend, res));
-            ggml_backend_sched_set_tensor_backend(sched, res, backend);
-        }
+        moe_cache->set_matmul_backend(*this, res, w);
     }
 
     for (const auto & lora : *loras) {

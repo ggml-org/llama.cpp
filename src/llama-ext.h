@@ -117,9 +117,9 @@ LLAMA_API ggml_backend_dev_t llama_model_get_device(const struct llama_model * m
 LLAMA_API llama_memory_breakdown llama_get_memory_breakdown(const struct llama_context * ctx);
 
 // the MoE cache layers that a device keeps in its compute buffer while only small ubatches run
+// Useful for testing purposes.
 struct llama_moe_cache_borrow_info {
     int32_t  n_layers; // 0 if none
-    int32_t  n_slots;
     uint32_t n_tokens; // the ubatches of up to this many tokens keep them
     int64_t  n_fill;   // times they were filled
 };
