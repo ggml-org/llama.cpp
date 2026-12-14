@@ -127,6 +127,8 @@ jobs:
 
       - name: Tests
         id: server_integration_tests
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN_CI }}
         run: |
           cd tools/server/tests
           ./tests.sh
@@ -134,12 +136,16 @@ jobs:
       - name: Slow tests
         id: server_integration_tests_slow
         if: ${{ github.event.schedule || github.event.inputs.slow_tests == 'true' }}
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN_CI }}
         run: |
           cd tools/server/tests
           SLOW_TESTS=1 ./tests.sh
 
       - name: Tests (Backend sampling)
         id: server_integration_tests_backend_sampling
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN_CI }}
         run: |
           cd tools/server/tests
           export LLAMA_ARG_BACKEND_SAMPLING=1
@@ -148,6 +154,8 @@ jobs:
       - name: Slow tests (Backend sampling)
         id: server_integration_tests_slow_backend_sampling
         if: ${{ github.event.schedule || github.event.inputs.slow_tests == 'true' }}
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN_CI }}
         run: |
           cd tools/server/tests
           export LLAMA_ARG_BACKEND_SAMPLING=1
@@ -207,6 +215,8 @@ jobs:
       - name: Tests
         id: server_integration_tests
         shell: bash
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN_CI }}
         run: |
           cd tools/server/tests
           export PYTHONIOENCODING=":replace"
@@ -216,6 +226,8 @@ jobs:
         id: server_integration_tests_slow
         if: ${{ github.event.schedule || github.event.inputs.slow_tests == 'true' }}
         shell: bash
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN_CI }}
         run: |
           cd tools/server/tests
           export SLOW_TESTS="1"
