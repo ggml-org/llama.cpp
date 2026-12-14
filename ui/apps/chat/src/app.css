@@ -65,7 +65,7 @@
 	   the 0.5rem (px-2) between their edges, so the rows read as the panel turned under rather than as
 	   tiles laid on it. See "Nested surfaces" in the README;
 	   tests/client/nested-surfaces.svelte.test.ts holds the rule */
-	--surface-sidebar-radius: 1rem;
+	--surface-sidebar-radius: 1.125rem;
 	--surface-row-radius: calc(var(--surface-sidebar-radius) - 0.5rem);
 
 	/* the chat form card holding one line of text, as it rests on a new chat */
@@ -234,18 +234,7 @@
 		scrollbar-width: none;
 	}
 
-	/* Fade at the top edge of the chat, under the tab bar or a sticky header */
-	.chat-top-fade {
-		background: linear-gradient(
-			to bottom,
-			color-mix(in srgb, var(--surface-page) 100%, transparent) 25%,
-			color-mix(in srgb, var(--surface-page) 80%, transparent) 50%,
-			color-mix(in srgb, var(--surface-page) 40%, transparent) 75%,
-			transparent 100%
-		);
-	}
-
-	/* The same fade at the top of a phone's screen: solid behind the status bar and the row of
+	/* A fade at the top of a phone's screen: solid behind the status bar and the row of
 	   corner controls under it (the menu key, the chat's header), fading out below them, so the
 	   page scrolls away under them instead of into them. It rides on the page as it slides aside
 	   for the sidebar and stays as it is: the rounded frame over the slid page clips it. */
