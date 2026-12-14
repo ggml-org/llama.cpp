@@ -341,6 +341,8 @@ public:
 
     bool can_reuse(const llm_graph_params & params) override;
 
+    bool can_reuse(const llm_graph_params & params, const llama_memory_recurrent_context * cur);
+
     ggml_tensor * s_copy;  // I32 [n_rs]
 
     // views of s_copy, computed once per graph
@@ -350,9 +352,11 @@ public:
 
     // rs_replay: the ubatch first replays the kept pending tokens of the last ubatch (none is a no-op)
     bool          has_rep  = false;
+    bool          write_state = true;
+    ggml_tensor * input_rows = nullptr; // columns for appending the current block to each history
     int64_t       n_conv   = 0;       // conv window columns, the widest conv of the model
     int64_t       n_pend   = 0;       // pending slots per seq
-    ggml_tensor * rep_n    = nullptr; // I32 [n_seqs], kept pending tokens
+    ggml_tensor * rep_n    = nullptr; // I32 [n_seqs], kept pending tokens and optional state update mask
     ggml_tensor * rep_cols = nullptr; // I32 [n_conv, n_seqs], conv history columns of the window after the kept tokens
 
     // views of rep_cols for the delta-net conv and the PLE conv windows, computed once per graph and shared across layers

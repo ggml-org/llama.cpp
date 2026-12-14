@@ -27,7 +27,8 @@ llama_memory_recurrent::llama_memory_recurrent(
                  uint32_t   n_seq_max,
                  uint32_t   n_rs_seq,
                      bool   rs_replay,
-    const layer_filter_cb & filter) : hparams(model.hparams), n_seq_max(n_seq_max), ctxs_bufs(no_alloc) {
+    const layer_filter_cb & filter,
+                 uint32_t   replay_window) : hparams(model.hparams), n_seq_max(n_seq_max), ctxs_bufs(no_alloc) {
     const int32_t n_layer = hparams.n_layer();
 
     head = 0;
@@ -35,9 +36,10 @@ llama_memory_recurrent::llama_memory_recurrent(
     used = 0;
 
     this->n_rs_seq  = n_rs_seq;
-    this->rs_replay = rs_replay && n_rs_seq > 0;
-    if (this->rs_replay && (model.arch == LLM_ARCH_NEMOTRON_H || model.arch == LLM_ARCH_NEMOTRON_H_MOE)) {
-        mamba_capacity = n_rs_seq + 1;
+    mamba_window = replay_window;
+    this->rs_replay = (rs_replay && n_rs_seq > 0) || mamba_window > 0;
+    if (mamba_window || (this->rs_replay && (model.arch == LLM_ARCH_NEMOTRON_H || model.arch == LLM_ARCH_NEMOTRON_H_MOE))) {
+        mamba_capacity = std::max(mamba_window, n_rs_seq + 1);
     }
     rs_idx.assign(n_seq_max, 0);
 
@@ -109,9 +111,9 @@ llama_memory_recurrent::llama_memory_recurrent(
 
         // rs_replay: r is the conv history [channels, d_conv - 1 + n_pend], the window then the pending columns,
         // and spk, spv, spgb hold the gdn k, v, gate and beta of up to n_pend pending tokens
-        const int64_t n_pend   = n_rs_seq + 1;
+        const int64_t n_pend   = std::max(mamba_window, n_rs_seq + 1);
         const int64_t n_ch     = hparams.n_embd_r() / std::max<int64_t>(1, hparams.ssm_d_conv - 1);
-        const int64_t n_embd_r = this->rs_replay ? n_ch*(hparams.ssm_d_conv - 1 + n_pend) : hparams.n_embd_r();
+        const int64_t n_embd_r = this->rs_replay && n_rs_seq > 0 ? n_ch*(hparams.ssm_d_conv - 1 + n_pend) : hparams.n_embd_r();
 
         const uint32_t n_rows = mem_size * (this->rs_replay ? 1 : 1 + n_rs_seq);
         ggml_tensor * r = ggml_new_tensor_2d(ctx, type_r, n_embd_r, n_rows);
@@ -733,7 +735,14 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
         if (rs_replay) {
             // replay what the last ubatch left pending, then keep this ubatch pending if it can be rolled back
             cell.rs_rep  = cell.src >= 0 ? cell.rs_pend : 0;
-            cell.rs_pend = cell.rs_max > 0 ? n_seq_tokens : 0;
+            if (mamba_window && n_seq_tokens <= n_rs_seq + 1) {
+                // A verification block is provisional even on exact fit. Ordinary decode commits a full window.
+                const uint32_t total = cell.rs_rep + n_seq_tokens;
+                cell.rs_pend = n_rs_seq ? (total <= mamba_window ? total : n_seq_tokens)
+                                         : (total <  mamba_window ? total : 0);
+            } else {
+                cell.rs_pend = cell.rs_max > 0 ? n_seq_tokens : 0;
+            }
         }
         cell.seq_id.clear();
         for (int32_t j = 0; j < ubatch.n_seq_id[i]; ++j) {
@@ -1011,7 +1020,7 @@ void llama_memory_recurrent::state_write_data(llama_io_write_i & io, const std::
     const auto write_rows = [&](ggml_tensor * t, uint32_t n_conv) {
         size_t i = 0;
         for (const auto & range : cell_ranges) {
-            if (layout != MAMBA_PREFIX) {
+            if (layout != MAMBA_PREFIX || (n_conv && !n_rs_seq)) {
                 io.write_tensor(t, range.first*t->nb[1], (range.second - range.first)*t->nb[1]);
                 continue;
             }
@@ -1264,7 +1273,7 @@ bool llama_memory_recurrent::state_read_data(llama_io_read_i & io, uint32_t cell
         return false;
     }
     const uint32_t expected = mamba_capacity ? mamba_layout(flags) : 0;
-    if (layout != expected) {
+    if (layout != expected && !(layout == 0 && !n_rs_seq)) {
         LLAMA_LOG_ERROR("%s: incompatible recurrent state layout\n", __func__);
         return false;
     }
@@ -1272,7 +1281,7 @@ bool llama_memory_recurrent::state_read_data(llama_io_read_i & io, uint32_t cell
         for (uint32_t i = head; i < head + cell_count; ++i) {
             uint32_t pending;
             io.read(&pending, sizeof(pending));
-            if (pending > mamba_capacity) {
+            if (pending > mamba_capacity || (!n_rs_seq && pending == mamba_capacity)) {
                 LLAMA_LOG_ERROR("%s: invalid number of pending Mamba rows\n", __func__);
                 return false;
             }
@@ -1280,7 +1289,7 @@ bool llama_memory_recurrent::state_read_data(llama_io_read_i & io, uint32_t cell
         }
     }
     const auto read_rows = [&](ggml_tensor * t, uint32_t n_conv) {
-        if (layout == MAMBA_PREFIX) {
+        if (layout == MAMBA_PREFIX && !(n_conv && !n_rs_seq)) {
             for (uint32_t i = head; i < head + cell_count; ++i) {
                 const size_t bytes = mamba_prefix_bytes(t, mamba_capacity, n_conv, cells[i].rs_pend);
                 if (bytes) {
@@ -1405,7 +1414,8 @@ bool llama_memory_recurrent::state_read_data(llama_io_read_i & io, uint32_t cell
         }
     }
 
-    if (rs_replay) {
+    // A dense save restores the ordinary checkpoint with no pending inputs.
+    if (rs_replay && (!mamba_capacity || layout != 0)) {
         for (uint32_t il = 0; il < n_layer; ++il) {
             for (ggml_tensor * t : { spk_l[il], spv_l[il], spgb_l[il] }) {
                 if (t == nullptr) continue;
@@ -1566,6 +1576,27 @@ ggml_tensor * llama_memory_recurrent_context::get_spv_l(int32_t il) const {
 
 ggml_tensor * llama_memory_recurrent_context::get_spgb_l(int32_t il) const {
     return mem->spgb_l[il];
+}
+
+bool llama_memory_recurrent_context::writes_state(int i) const {
+    if (is_full || !mem->mamba_window) {
+        return true;
+    }
+    const auto & cell = mem->cells[mem->head + i];
+    // A zero count commits the entire batch. Restarting at row zero folds the prior prefix.
+    return cell.rs_pend == 0 || (cell.rs_rep > 0 && cell.rs_pend == get_ubatch().n_seq_tokens);
+}
+
+bool llama_memory_recurrent_context::writes_state() const {
+    if (is_full || !mem->mamba_window) {
+        return true;
+    }
+    for (uint32_t i = 0; i < get_ubatch().n_seqs; ++i) {
+        if (writes_state(i)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 bool llama_memory_recurrent_context::get_rs_replay() const {

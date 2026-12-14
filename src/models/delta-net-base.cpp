@@ -147,7 +147,7 @@ ggml_tensor * llm_graph_context::build_conv_state_replay(
 
     const auto kv_head = mctx_cur->get_head();
 
-    const int64_t n_hist       = n_conv + cparams.n_rs_seq + 1;
+    const int64_t n_hist       = n_conv + inp->n_pend;
     const int64_t n_seqs       = ubatch.n_seqs;
     const int64_t n_seq_tokens = ubatch.n_seq_tokens;
 
@@ -182,6 +182,12 @@ ggml_tensor * llm_graph_context::build_conv_state_replay(
 
     ggml_tensor * conv_input = ggml_cont(ctx0, ggml_transpose(ctx0, cols));
     cb(conv_input, "conv_input", il);
+
+    // Keep the convolution window aligned with the same pending count as the SSM inputs.
+    if (inp->input_rows) {
+        ggml_build_forward_expand(gf, ggml_set_rows(ctx0, hist, cols, inp->input_rows));
+        return conv_input;
+    }
 
     // keep: the new tokens stay pending behind the committed window, else commit the last n_conv columns
     const int64_t n_dst = rs_replay_keep(cparams, n_seq_tokens) ? n_conv + n_seq_tokens : n_conv;

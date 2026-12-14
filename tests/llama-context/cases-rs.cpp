@@ -208,13 +208,14 @@ struct case_mamba_replay : ctx_test {
         opts.n_ctx      = 512;
         opts.n_batch    = 16;
         opts.n_ubatch   = 16;
-        opts.n_seq_max  = 2;
+        opts.n_seq_max  = 3;
         opts.kv_unified = 1;
         opts.n_rs_seq   = n_stage - 1;
         opts.fill       = mr.fill;
 
         common_params params = mr.params;
         params.use_replayssm = true;
+        params.replayssm_buffer_len = 16;
         auto replay = make_ctx(mr.model, params, opts);
         params.use_replayssm = false;
         auto dense = make_ctx(mr.model, params, opts);
@@ -226,11 +227,12 @@ struct case_mamba_replay : ctx_test {
             }
         }
         const auto flags = LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY;
-        const int keep[][2] = { {2, 3}, {4, 4}, {3, 3}, {1, 1} };
+        // In round five, 12 + 4 fits the first slot's window and 13 + 4 flushes the second.
+        const int keep[][2] = { {2, 3}, {4, 4}, {4, 4}, {2, 2}, {1, 3}, {4, 4}, {3, 3}, {1, 1} };
         llama_pos pos[2] = { n_prompt, n_prompt };
         int round = 0;
         for (const auto & prefix : keep) {
-            const int n_verify = round == 2 ? n_stage : 4;
+            const int n_verify = round == 6 ? n_stage : 4;
             for (auto * ctx : { replay.get(), dense.get() }) {
                 common_batch batch(ctx);
                 for (llama_seq_id s = 0; s < 2; ++s) {
@@ -256,6 +258,11 @@ struct case_mamba_replay : ctx_test {
                     }
                 }
             }
+            if (round == 4) {
+                // The first sequence kept its 12 rows. The second folded its 13 before the new block.
+                const auto size = [&](int s) { return llama_state_seq_get_size_ext(replay.get(), s, flags); };
+                CTX_REQUIRE(size(0) > size(1), "exact fit or overflow kept the wrong history");
+            }
             if (round++ == 0) {
                 std::vector<uint8_t> short_prefix, long_prefix;
                 auto * ctx = replay.get();
@@ -265,6 +272,18 @@ struct case_mamba_replay : ctx_test {
                             set_seq_state(ctx, 1, flags, long_prefix), "could not restore the pending prefixes");
             }
         }
+
+        // Move sequence 2 across a freed slot. A new sequence must start with no pending rows.
+        auto * ctx = replay.get();
+        CTX_REQUIRE(decode_gen(ctx, n_vocab, 2, 0, 1), "could not fill the last slot");
+        const size_t fresh = llama_state_seq_get_size_ext(ctx, 2, flags);
+        CTX_REQUIRE(llama_memory_seq_rm(llama_get_memory(ctx), 1, -1, -1), "could not free the middle slot");
+        common_batch batch(ctx);
+        batch.add(gen_token(n_vocab, 0, pos[0]), pos[0], 0, false);
+        batch.add(gen_token(n_vocab, 2, 1), 1, 2, false);
+        CTX_REQUIRE(llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0, "slot move failed");
+        CTX_REQUIRE(decode_gen(ctx, n_vocab, 1, 0, 1) && fresh && llama_state_seq_get_size_ext(ctx, 1, flags) == fresh,
+                    "a reused slot inherited pending rows");
 
         return case_result::pass();
     }

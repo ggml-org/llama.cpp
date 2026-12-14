@@ -5881,7 +5881,7 @@ struct ggml_tensor * ggml_ssm_scan_ext(
     const bool replay = n_rep != NULL;
     GGML_ASSERT((pend_x != NULL) == replay && (pend_dt != NULL) == replay && (pend_B != NULL) == replay);
     GGML_ASSERT((ids == NULL) == replay && (replay || !keep));
-    GGML_ASSERT(K >= 1);
+    GGML_ASSERT(K >= (replay ? 0 : 1));
     GGML_ASSERT(K <= INT32_MAX);
     GGML_ASSERT(ggml_is_contiguous(s));
     GGML_ASSERT(ggml_is_contiguous(dt));
@@ -5916,7 +5916,7 @@ struct ggml_tensor * ggml_ssm_scan_ext(
         if (replay) {
             const int64_t n_pend = pend_x->ne[2];
 
-            GGML_ASSERT(K == 1 && A->ne[0] == 1 && s->ne[3] == n_seqs);
+            GGML_ASSERT(K <= 1 && A->ne[0] == 1 && s->ne[3] == n_seqs);
             GGML_ASSERT(B->ne[1] > 0 && n_head % B->ne[1] == 0);
             GGML_ASSERT(n_pend > 0 && n_pend <= INT32_MAX);
             GGML_ASSERT(n_seq_tokens > 0);
@@ -5927,7 +5927,8 @@ struct ggml_tensor * ggml_ssm_scan_ext(
             GGML_ASSERT(pend_x->ne[0] == head_dim && pend_x->ne[1] == n_head && pend_x->ne[3] == n_seqs);
             GGML_ASSERT(pend_dt->ne[0] == n_head && pend_dt->ne[1] == n_pend && pend_dt->ne[2] == n_seqs && ggml_is_3d(pend_dt));
             GGML_ASSERT(pend_B->ne[0] == d_state && pend_B->ne[1] == B->ne[1] && pend_B->ne[2] == n_pend && pend_B->ne[3] == n_seqs);
-            GGML_ASSERT(n_rep->type == GGML_TYPE_I32 && ggml_is_contiguous(n_rep) && ggml_is_vector(n_rep) && n_rep->ne[0] == n_seqs);
+            GGML_ASSERT(n_rep->type == GGML_TYPE_I32 && ggml_is_contiguous(n_rep) && ggml_is_matrix(n_rep));
+            GGML_ASSERT(n_rep->ne[0] == n_seqs && (n_rep->ne[1] == 1 || n_rep->ne[1] == 2));
         } else {
             GGML_ASSERT(ids->type == GGML_TYPE_I32 && ids->ne[0] == n_seqs && ggml_is_vector(ids));
         }

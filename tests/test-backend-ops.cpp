@@ -6125,15 +6125,19 @@ struct test_ssm_scan_rollback : public test_case {
 // Compare replay against the ordinary scan from each sequence's accepted snapshot.
 struct test_ssm_scan_replay : public test_ssm_scan_rollback {
     const int64_t n_pend = 4;
-    const int32_t counts[2] = { 2, 4 };
+    const int32_t counts[4] = { 2, 4, 0, 1 }; // prefix lengths, then the optional mixed flush mask
+    const bool mixed;
     const bool keep;
     const bool reference;
     ggml_tensor * n_rep;
 
-    test_ssm_scan_replay(bool keep, bool reference)
-        : test_ssm_scan_rollback(GGML_TYPE_F32, 128, 32, 4, 2, keep ? 4 : 1, 2, 1), keep(keep), reference(reference) {}
+    test_ssm_scan_replay(bool keep, bool reference, int64_t K = 1, bool mixed = false)
+        : test_ssm_scan_rollback(GGML_TYPE_F32, 128, 32, 4, 2, keep ? 4 : 1, 2, K), mixed(mixed), keep(keep), reference(reference) {}
 
     std::string vars() override {
+        if (mixed || K == 0) {
+            return VARS_TO_STR4(n_seq_tokens, n_seqs, K, mixed);
+        }
         return VARS_TO_STR8(d_state, head_dim, n_head, n_group, n_seq_tokens, n_seqs, n_pend, keep);
     }
 
@@ -6146,7 +6150,7 @@ struct test_ssm_scan_replay : public test_ssm_scan_rollback {
 
     void initialize_tensors(ggml_context * ctx) override {
         test_ssm_scan_rollback::initialize_tensors(ctx);
-        ggml_backend_tensor_set(n_rep, counts, 0, sizeof(counts));
+        ggml_backend_tensor_set(n_rep, counts, 0, ggml_nbytes(n_rep));
     }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
@@ -6159,9 +6163,9 @@ struct test_ssm_scan_replay : public test_ssm_scan_rollback {
         auto * dt  = ggml_new_tensor_3d(ctx, type, n_head, n_seq_tokens, n_seqs);
         auto * B   = ggml_new_tensor_4d(ctx, type, d_state, n_group, n_seq_tokens, n_seqs);
         auto * C   = ggml_dup_tensor(ctx, B);
-        n_rep = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_seqs);
+        n_rep = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_seqs, mixed ? 2 : 1);
 
-        auto * replay = ggml_ssm_scan_ext(ctx, s, x, dt, A, B, C, nullptr, 1, px, pdt, pB, n_rep, keep);
+        auto * replay = ggml_ssm_scan_ext(ctx, s, x, dt, A, B, C, nullptr, K, px, pdt, pB, n_rep, keep);
         if (!reference) {
             return replay;
         }
@@ -6175,7 +6179,15 @@ struct test_ssm_scan_replay : public test_ssm_scan_rollback {
         auto * state = ggml_concat(ctx, snapshot(0), snapshot(1), 0);
         auto * start = ggml_reshape_4d(ctx, state, d_state, head_dim, n_head, n_seqs);
         auto * scan = ggml_ssm_scan_ext(ctx, start, x, dt, A, B, C, ids, 1, nullptr, nullptr, nullptr, nullptr, false);
-        auto * expected = keep ? ggml_concat(ctx, ggml_view_1d(ctx, scan, ggml_nelements(x), 0), state, 0) : scan;
+        auto * y = ggml_view_1d(ctx, scan, ggml_nelements(x), 0);
+        if (K == 0) {
+            return ggml_sub(ctx, replay, y);
+        }
+        if (mixed) {
+            // Only sequence 1 folds its pending rows. Sequence 0 must retain the original checkpoint.
+            state = ggml_concat(ctx, ggml_view_1d(ctx, s, d_state*head_dim*n_head, 0), snapshot(1), 0);
+        }
+        auto * expected = keep ? ggml_concat(ctx, y, state, 0) : scan;
         return ggml_sub(ctx, replay, expected);
     }
 };
@@ -15304,6 +15316,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_ssm_scan_replay(keep, /*reference=*/false));
         test_cases.emplace_back(new test_ssm_scan_replay(keep, /*reference=*/true));
     }
+    test_cases.emplace_back(new test_ssm_scan_replay(true, true, /*K=*/0));
+    test_cases.emplace_back(new test_ssm_scan_replay(true, true, /*K=*/1, /*mixed=*/true));
 
     // ssm_scan + cache cpy fusion
     test_cases.emplace_back(new test_ssm_scan_cache_fusion(GGML_TYPE_F32, 128, 64, 16, 2, 4, 1, 4));

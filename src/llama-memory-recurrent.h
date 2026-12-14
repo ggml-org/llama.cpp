@@ -26,7 +26,8 @@ public:
                      uint32_t   n_seq_max,
                      uint32_t   n_rs_seq,
                          bool   rs_replay,
-        const layer_filter_cb & filter);
+        const layer_filter_cb & filter,
+                     uint32_t   replay_window = 0);
 
     ~llama_memory_recurrent() = default;
 
@@ -80,6 +81,7 @@ public:
 
     // deferred commit: keep one state plane plus the inputs of the last ubatch, replay the accepted part in the next ubatch
     bool rs_replay = false;
+    uint32_t mamba_window = 0;
     uint32_t mamba_capacity = 0; // pending inputs per sequence
 
     void set_rs_idx(llama_seq_id seq_id, uint32_t idx);
@@ -206,6 +208,8 @@ public:
     int32_t s_copy(int i) const;
 
     bool     get_rs_replay() const;
+    bool     writes_state(int i) const;
+    bool     writes_state() const;
     bool     get_rs_snapshots() const; // rollback keeps per-seq snapshots: the states are never in place
     uint32_t get_rs_rep(int i) const; // pending tokens replayed by ubatch seq i
 

@@ -10383,14 +10383,18 @@ static void ggml_compute_forward_ssm_scan_replay(const ggml_compute_params * par
     const int64_t groups = B->ne[1], inner = width*heads, nt = x->ne[2], capacity = dst->src[6]->ne[2];
     const bool keep = ggml_get_op_params_i32(dst, 1) == 2;
     float * y = (float *) dst->data;
+    float * states = ggml_get_op_params_i32(dst, 0) ? y + ns*nt*inner : nullptr;
     float * scratch = (float *) params->wdata + params->ith*width*state;
 
     for (int64_t i = params->ith; i < ns*heads; i += params->nth) {
         const int64_t seq = i/heads, head = i%heads, group = head/(heads/groups);
         const int64_t n = n_rep[seq];
+        // In a mixed batch the second row marks which sequences advance their checkpoint.
+        const bool update = dst->src[9]->ne[1] == 1 || n_rep[ns + seq];
         GGML_ASSERT(n >= 0 && n <= capacity);
-        const float * current = (const float *) s->data + i*width*state;
-        float * saved = y + ns*nt*inner + i*width*state;
+        const float * initial = (const float *) s->data + i*width*state;
+        const float * current = initial;
+        float * saved = states ? states + i*width*state : nullptr;
 
         // With rollback, save the state after the accepted prefix, before any current inputs.
         for (int64_t j = 0; j < n; ++j) {
@@ -10403,8 +10407,8 @@ static void ggml_compute_forward_ssm_scan_replay(const ggml_compute_params * par
             }
             current = scratch;
         }
-        if (keep) {
-            memcpy(saved, current, width*state*sizeof(float));
+        if (saved && (keep || !update)) {
+            memcpy(saved, update ? current : initial, width*state*sizeof(float));
         }
 
         for (int64_t t = 0; t < nt; ++t) {
@@ -10414,7 +10418,7 @@ static void ggml_compute_forward_ssm_scan_replay(const ggml_compute_params * par
             const float * inputs = (const float *) ((const char *) x->data + seq*x->nb[3] + t*x->nb[2]);
             const float * keys   = (const float *) ((const char *) B->data + seq*B->nb[3] + t*B->nb[2]);
             const float * query  = (const float *) ((const char *) C->data + seq*C->nb[3] + t*C->nb[2]);
-            float * next = !keep && t + 1 == nt ? saved : scratch;
+            float * next = saved && update && !keep && t + 1 == nt ? saved : scratch;
             for (int64_t m = 0; m < width; ++m) {
                 const int64_t channel = head*width + m;
                 y[row*inner + channel] = ggml_ssm_scan_row<true>(params, state, current + m*state, next + m*state,
