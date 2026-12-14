@@ -49,7 +49,7 @@ concurrency:
 
 jobs:
   server:
-    runs-on: hf-jobs-t4-medium
+    runs-on: hf-jobs-cpu-performance
 
     strategy:
       matrix:
