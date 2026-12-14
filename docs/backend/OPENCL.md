@@ -111,7 +111,7 @@ The OpenCL backend has the following CMake options that control the behavior of 
 
 ## Flash Attention in On-Chip Memory
 
-On Adreno A8x and X2 GPUs with `cl_qcom_onchip_global_memory`, flash attention prefill with an F16 KV cache runs in one kernel that keeps its intermediate state in on-chip global memory. This path takes calls with at least 2048 rows (batch size x attention heads). Smaller batches, decode, quantized KV caches, ALiBi and logit softcapping use the other flash attention paths.
+On Adreno A8x and X2 GPUs with `cl_qcom_onchip_global_memory`, flash attention with an F16 KV cache keeps its intermediate state in on-chip global memory. One kernel takes decode and small batches, up to 64 rows (batch size x attention heads) for each KV head. Another one takes larger batches, when there are at least 8 KV heads or 2048 rows. Other batches, quantized KV caches, ALiBi and logit softcapping use the other flash attention paths.
 
 Set `GGML_OPENCL_FA_GMEM=0` to disable it.
 
