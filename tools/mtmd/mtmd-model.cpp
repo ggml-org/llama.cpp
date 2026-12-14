@@ -1444,8 +1444,6 @@ struct mtmd_model_loader {
                         get_f32(KEY_PREPROC_DENSE_MIN_ASPECT,   hparams.preproc_dense_min_aspect, false);
                         get_f32(KEY_PREPROC_DENSE_MAX_ASPECT,   hparams.preproc_dense_max_aspect, false);
 
-                        // text input embedding multiplier, folded into the base stream
-                        get_f32(KEY_PROJ_EMBEDDING_SCALE, hparams.f_embedding_scale, false);
                         hparams.warmup_image_size = hparams.image_size;
                     } break;
                 default:

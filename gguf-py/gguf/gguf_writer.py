@@ -1640,9 +1640,6 @@ class GGUFWriter:
     def add_vision_preproc_dense_max_aspect(self, value: float) -> None:
         self.add_float32(Keys.ClipVision.PREPROC_DENSE_MAX_ASPECT, value)
 
-    def add_vision_embedding_scale(self, value: float) -> None:
-        self.add_float32(Keys.ClipVision.EMBEDDING_SCALE, value)
-
     def add_vision_projector_query_side(self, value: int) -> None:
         self.add_uint32(Keys.ClipVision.Projector.QUERY_SIDE, value)
 

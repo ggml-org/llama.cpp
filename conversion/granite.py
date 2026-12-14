@@ -962,13 +962,6 @@ class GraniteDoclingV2MmprojModel(MmprojModel):
         # mergers; the base stream also starts at vision layer 0
         self.gguf_writer.add_vision_feature_layers(v.get("deepstack_visual_indexes", [8, 16, 24]))
 
-        # the text model multiplies its whole input embedding, image rows included,
-        # by this factor; the projector folds it into the base stream so that the
-        # runtime can keep treating raw embeddings as already-scaled
-        text_config = self.global_config.get("text_config", {})
-        embedding_scale = text_config.get("embedding_multiplier", 1.0)
-        self.gguf_writer.add_vision_embedding_scale(embedding_scale)
-
         # the preprocessor always tiles (`crop_to_patches`) and `mtmd` supports a
         # single tile size, so only square tiles can be converted for now
         p = self.preprocessor_config
@@ -1019,7 +1012,13 @@ class GraniteDoclingV2MmprojModel(MmprojModel):
         return m
 
     def tensor_force_quant(self, name, new_name, bid, n_dims):
-        if new_name in ("v.position_embd.weight", "mm.input_projection.weight", "mm.input_projection_fine.weight"):
+        if new_name in (
+            "v.position_embd.weight",
+            "mm.input_projection.weight",
+            "mm.input_projection_fine.weight",
+            "mm.post_fc_norm.weight",
+            "mm.post_fc_norm.bias",
+        ):
             return gguf.GGMLQuantizationType.F32
         return super().tensor_force_quant(name, new_name, bid, n_dims)
 
@@ -1036,6 +1035,9 @@ class GraniteDoclingV2MmprojModel(MmprojModel):
             return
         new_name = self._connector_map.get(name)
         if new_name is not None:
+            if new_name in ("mm.post_fc_norm.weight", "mm.post_fc_norm.bias"):
+                text_config = self.global_config.get("text_config", {})
+                data_torch = data_torch * text_config.get("embedding_multiplier", 1.0)
             yield (new_name, data_torch)
             return
         yield from super().modify_tensors(data_torch, name, bid)

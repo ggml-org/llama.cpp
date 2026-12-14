@@ -64,7 +64,6 @@
 #define KEY_PREPROC_DENSE_MAX_SCALE "clip.vision.preproc_dense_max_scale"
 #define KEY_PREPROC_DENSE_MIN_ASPECT "clip.vision.preproc_dense_min_aspect"
 #define KEY_PREPROC_DENSE_MAX_ASPECT "clip.vision.preproc_dense_max_aspect"
-#define KEY_PROJ_EMBEDDING_SCALE    "clip.vision.embedding_scale"
 #define KEY_PATCH_SIZE              "clip.vision.patch_size"
 #define KEY_IMAGE_MEAN              "clip.vision.image_mean"
 #define KEY_IMAGE_STD               "clip.vision.image_std"

@@ -482,7 +482,6 @@ class Keys:
         PREPROC_DENSE_MAX_SCALE = "clip.vision.preproc_dense_max_scale"   # granite-docling-v2
         PREPROC_DENSE_MIN_ASPECT = "clip.vision.preproc_dense_min_aspect" # granite-docling-v2
         PREPROC_DENSE_MAX_ASPECT = "clip.vision.preproc_dense_max_aspect" # granite-docling-v2
-        EMBEDDING_SCALE       = "clip.vision.embedding_scale"             # granite-docling-v2
         PATCH_SIZE            = "clip.vision.patch_size"
         EMBEDDING_LENGTH      = "clip.vision.embedding_length"
         FEED_FORWARD_LENGTH   = "clip.vision.feed_forward_length"

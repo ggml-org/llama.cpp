@@ -71,9 +71,6 @@ ggml_cgraph * mtmd_graph_granite_docling_v2::build() {
     base = build_norm(base, model.mm_post_fc_norm_w, model.mm_post_fc_norm_b, NORM_TYPE_NORMAL, proj_eps, -1);
     cb(base, "mmproj_out", -1);
 
-    // Text embedding scaling also applies to image rows; deepstack stays unscaled.
-    base = ggml_scale(ctx0, base, hparams.f_embedding_scale);
-
     // --- Stage 3: deepstack mergers, concatenated on the feature dim ---
     ggml_tensor * merged = base;
     for (size_t i = 0; i < hparams.feature_layers.size(); ++i) {
