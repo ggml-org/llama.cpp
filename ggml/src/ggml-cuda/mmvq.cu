@@ -1281,11 +1281,7 @@ static constexpr int mmvq_prepared_max_cols(ggml_type type, int64_t m, int64_t n
         }
         // K = 2304 is the first Q4_K width above 2048. Prepared MMVQ can still win with only 16 active lanes in the third iteration.
         if (m <= 512 && k <= 2304) {
-            if (m == 512 && k > 2048) {
-                // MMQ wins at 12 and 13 columns, but prepared MMVQ wins again at 19.
-                return (n == 12 || n == 13) ? 0 : 19;
-            }
-            return 23;
+            return m == 512 && k > 2048 ? 11 : 23;
         }
         if (m <= 256 && k <= 4096) {
             return 12;
