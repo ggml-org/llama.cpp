@@ -566,6 +566,24 @@ extern "C" {
                      struct llama_model * model,
             struct llama_context_params   params);
 
+    // Release the MoE expert cache: its device memory comes back while the context, weights and KV stay alive.
+    // Generation continues on the host experts. Call while no graph runs (same contract as llama_decode).
+    // False when there is nothing to do, or when some experts are not in host memory: only the cache reads them.
+    LLAMA_API bool llama_moe_cache_release(struct llama_context * ctx);
+    LLAMA_API bool llama_moe_cache_restore(struct llama_context * ctx);
+
+    // Runtime state of the MoE expert cache (for external schedulers / observability)
+    enum llama_moe_cache_state {
+        LLAMA_MOE_CACHE_STATE_DISABLED = 0, // moe_cache_size == 0, never allocated
+        LLAMA_MOE_CACHE_STATE_ACTIVE   = 1, // cache allocated and serving
+        LLAMA_MOE_CACHE_STATE_RELEASED = 2, // cache configured but currently freed
+    };
+
+    LLAMA_API enum llama_moe_cache_state llama_moe_cache_get_state(const struct llama_context * ctx);
+
+    // Bytes the cache holds on the device (0 when released or disabled). Excludes the pinned host staging buffer.
+    LLAMA_API size_t llama_moe_cache_size(const struct llama_context * ctx);
+
     // Frees all allocated memory
     LLAMA_API void llama_free(struct llama_context * ctx);
 

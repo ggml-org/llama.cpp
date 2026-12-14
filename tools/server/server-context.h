@@ -119,6 +119,8 @@ struct server_routes {
     server_http_context::handler_t post_slots;
     server_http_context::handler_t get_props;
     server_http_context::handler_t post_props;
+    server_http_context::handler_t get_moe_cache;
+    server_http_context::handler_t post_moe_cache;
     server_http_context::handler_t post_infill;
     server_http_context::handler_t post_completions;
     server_http_context::handler_t post_completions_oai;

@@ -35,6 +35,9 @@
 #include <random>
 #include <utility>
 #include <fstream>
+#include <chrono>
+#include <condition_variable>
+#include <mutex>
 
 // fix problem with std::min and std::max
 #if defined(_WIN32)
@@ -1047,6 +1050,51 @@ static bool add_mtmd_chunk(const server_slot & slot, const mtmd_input_chunk * ch
 // server_context_impl (private implementation)
 //
 
+// MoE expert-cache release/restore: the HTTP handler stores the command, the decode thread applies it.
+// The apply point is the top of update_slots(), where no graph runs, so streams keep decoding through it.
+// The state mirrors are written on the decode thread and read by the HTTP threads.
+static std::atomic<int>        g_moe_cache_cmd{0};       // 0 = none, 1 = release, 2 = restore
+static std::atomic<int>        g_moe_cache_state{LLAMA_MOE_CACHE_STATE_DISABLED};
+static std::atomic<size_t>     g_moe_cache_reclaimed{0};  // MiB
+static std::atomic<size_t>     g_moe_cache_configured{0}; // bytes, set when the context is created
+static std::atomic<bool>       g_moe_cache_ok{true}; // result of the last processed transition
+static std::mutex              g_moe_cache_mutex;
+// the cmd slot holds a single command: transitions run one at a time
+static std::mutex              g_moe_cache_transition_mutex;
+static std::condition_variable g_moe_cache_cv;
+static uint64_t                g_moe_cache_seq = 0; // guarded by g_moe_cache_mutex; bumped per applied transition
+
+static json get_moe_cache_json() {
+    const char * state = "disabled";
+    switch (g_moe_cache_state.load()) {
+        case LLAMA_MOE_CACHE_STATE_ACTIVE:   state = "active";   break;
+        case LLAMA_MOE_CACHE_STATE_RELEASED: state = "released"; break;
+        default: break;
+    }
+    return json {
+        { "state",          state },
+        { "configured_mib", g_moe_cache_configured.load() >> 20 },
+        { "reclaimed_mib",  g_moe_cache_reclaimed.load() },
+    };
+}
+
+// hand a transition to the decode thread and wait for it; on timeout the command stays queued.
+// The caller then polls GET /moe-cache for the state.
+static bool moe_cache_transition(server_queue & queue_tasks, int cmd) {
+    std::lock_guard<std::mutex> guard(g_moe_cache_transition_mutex);
+    queue_tasks.wait_until_no_sleep();
+    bool applied;
+    {
+        std::unique_lock<std::mutex> lock(g_moe_cache_mutex);
+        const uint64_t seq = g_moe_cache_seq;
+        g_moe_cache_cmd.store(cmd);
+        // update_slots() runs at least once per second while the queue is awake
+        applied = g_moe_cache_cv.wait_for(lock, std::chrono::seconds(5), [&] { return g_moe_cache_seq != seq; });
+    }
+    queue_tasks.release_inflight();
+    return applied;
+}
+
 struct server_context_impl {
     friend struct server_context;
 
@@ -1183,6 +1231,10 @@ private:
 
         ctx_tgt = nullptr;
         model_tgt = nullptr;
+
+        // the context (and with it the MoE expert cache) is gone: everything is back to the caller
+        g_moe_cache_state.store(g_moe_cache_configured.load() > 0 ? LLAMA_MOE_CACHE_STATE_RELEASED : LLAMA_MOE_CACHE_STATE_DISABLED);
+        g_moe_cache_reclaimed.store(g_moe_cache_configured.load() >> 20);
 
         mtmd_free(mctx);
         mctx = nullptr;
@@ -1365,6 +1417,11 @@ private:
             SRV_ERR("%s", "encoder-decoder models only support one slot (-np 1)\n");
             return false;
         }
+
+        // the observability mirrors start from the real state of the fresh context
+        g_moe_cache_configured.store(params_base.moe_cache_size);
+        g_moe_cache_state.store(llama_moe_cache_get_state(ctx_tgt));
+        g_moe_cache_reclaimed.store(0);
 
         try {
             decision.init(model_tgt);
@@ -3561,6 +3618,22 @@ private:
     }
 
     void update_slots() {
+        // apply a queued transition before anything decodes in this iteration: no graph runs here
+        if (const int cmd = g_moe_cache_cmd.exchange(0)) {
+            if (ctx_tgt) {
+                const bool ok  = cmd == 1 ? llama_moe_cache_release(ctx_tgt) : llama_moe_cache_restore(ctx_tgt);
+                const int  state = llama_moe_cache_get_state(ctx_tgt);
+                g_moe_cache_state.store(state);
+                g_moe_cache_reclaimed.store(state == LLAMA_MOE_CACHE_STATE_RELEASED ? g_moe_cache_configured.load() >> 20 : 0);
+                g_moe_cache_ok.store(ok);
+                SRV_INF("moe_cache: %s (ok=%d)\n", cmd == 1 ? "released" : "restored", (int) ok);
+            }
+            {
+                std::lock_guard<std::mutex> lock(g_moe_cache_mutex);
+                g_moe_cache_seq++;
+            }
+            g_moe_cache_cv.notify_all();
+        }
 #ifdef DEBUG_TIMINGS
         static int64_t t_prev = 0;
         int64_t t_start = ggml_time_us();
@@ -5715,6 +5788,7 @@ static json get_res_props(const server_context_meta & meta, const common_params 
         { "endpoint_slots",              params.endpoint_slots },
         { "endpoint_props",              params.endpoint_props },
         { "endpoint_metrics",            params.endpoint_metrics },
+        { "moe_cache",                   get_moe_cache_json() },
         { "ui",                          params.ui },
         { "ui_settings",                 meta.json_ui_settings },
         { "chat_template",               tmpl_default },
@@ -5939,6 +6013,40 @@ void server_routes::init_routes() {
         // update any props here
 
         res->ok({{ "success", true }});
+        return res;
+    };
+
+    this->get_moe_cache = [this](const server_http_req &) {
+        auto res = create_response(true);
+        res->ok({{ "moe_cache", get_moe_cache_json() }});
+        return res;
+    };
+
+    this->post_moe_cache = [this](const server_http_req & req) {
+        auto res = create_response();
+        if (!params.endpoint_moe_cache) {
+            res->error(format_error_response("This server does not support changing the MoE expert cache. Start it with `--endpoint-moe-cache`", ERROR_TYPE_NOT_SUPPORTED));
+            return res;
+        }
+        json data = json::parse(req.body);
+        const std::string action = data.value("action", "");
+        int cmd = 0;
+        if (action == "release") {
+            cmd = 1;
+        } else if (action == "restore") {
+            cmd = 2;
+        }
+        if (cmd == 0) {
+            res->error(format_error_response("\"action\" must be \"release\" or \"restore\"", ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+        // on timeout the transition stays queued, so report the state as it is
+        const bool applied = moe_cache_transition(queue_tasks, cmd);
+        res->ok({
+            { "applied",   applied },
+            { "ok",        g_moe_cache_ok.load() }, // last processed command; valid once applied is true
+            { "moe_cache", get_moe_cache_json() },
+        });
         return res;
     };
 
