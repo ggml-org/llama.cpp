@@ -140,5 +140,10 @@ ov::AnyMap ggml_openvino_npu_decode_config(const ov::AnyMap & base, const std::s
         decode_config.find("NPUW_UNFOLD_IREQS") == decode_config.end()) {
         decode_config["NPUW_UNFOLD_IREQS"] = "YES";
     }
+    // KEY=VALUE properties for the decode graph only, applied after GGML_OPENVINO_NPU_CONFIG
+    if (device == "NPU") {
+        ggml_openvino_apply_config_overrides(decode_config, ggml_openvino_getenv_str("GGML_OPENVINO_NPU_DECODE_CONFIG"),
+                                             "NPU_DECODE");
+    }
     return decode_config;
 }

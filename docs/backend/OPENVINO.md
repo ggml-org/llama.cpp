@@ -323,6 +323,7 @@ These variables select the device, turn on the compiled model cache, pass plugin
 | `GGML_OPENVINO_DEVICE` | all | String | `CPU` | Target device: `CPU`, `GPU`, `NPU`, or `GPU.0`, `GPU.1` with several GPUs. See [Supported Devices](#supported-devices). |
 | `GGML_OPENVINO_COMPILED_MODEL_CACHE_DIR` | all | String | unset | Directory for the cache of compiled models. See [Compiled model cache](#compiled-model-cache). |
 | `GGML_OPENVINO_NPU_CONFIG` | NPU | String | unset | OpenVINO properties for the NPU plugin. See [Plugin properties](#plugin-properties). |
+| `GGML_OPENVINO_NPU_DECODE_CONFIG` | NPU | String | unset | OpenVINO properties for the NPU decode graph only. See [Plugin properties](#plugin-properties). |
 | `GGML_OPENVINO_GPU_CONFIG` | GPU | String | unset | OpenVINO properties for the GPU plugin. See [Plugin properties](#plugin-properties). |
 | `GGML_OPENVINO_CPU_CONFIG` | CPU | String | unset | OpenVINO properties for the CPU plugin. See [Plugin properties](#plugin-properties). |
 | `GGML_OPENVINO_PROFILING` | all | Integer | `0` | `1` logs execution timing. `2` or higher also turns on OpenVINO and OpenCL profiling. |
@@ -339,6 +340,7 @@ Notes:
 - Format: comma-separated `KEY=VALUE` pairs, for example `GGML_OPENVINO_NPU_CONFIG="NPU_COMPILER_TYPE=PLUGIN,COMPILATION_NUM_THREADS=4"`.
 - Property names and values are those of OpenVINO, for example `YES` and `NO`. They are not the `1` and `0` of the `GGML_OPENVINO_*` variables.
 - The backend applies the variable last, so it overrides the properties that the backend sets.
+- `GGML_OPENVINO_NPU_DECODE_CONFIG` has the same format. The backend applies it to the NPU decode graph only, after `GGML_OPENVINO_NPU_CONFIG`. For example, `GGML_OPENVINO_NPU_DECODE_CONFIG=NPUW_ONLINE_PIPELINE=NONE` compiles the decode graph as one NPUW subgraph and keeps the prefill graph partitioned. It is part of the key of the NPU compiled model cache.
 - Exceptions with `GGML_OPENVINO_COMPILED_MODEL_CACHE_DIR`: the backend removes `CACHE_DIR`. On the CPU and the GPU, it also sets `CACHE_MODE=OPTIMIZE_SPEED`. On the NPU, it also removes `CACHE_MODE` and sets `NPUW_WEIGHTS_BANK`.
 - OpenVINO checks the properties when the model loads. If it rejects one, the load fails and the error names the variable.
 - `NPU_COMPILER_TYPE` selects the NPU compiler. The backend default is `DRIVER`. Qwen3.5 models (`GATED_DELTA_NET` layers) compile with `PLUGIN` unless `NPU_COMPILER_TYPE` is set. Values: [NPU plugin properties](../../ggml/src/ggml-openvino/dev_doc/OpenVINO-ENV-VARS.md#npu-plugin-properties).

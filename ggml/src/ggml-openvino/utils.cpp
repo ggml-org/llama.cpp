@@ -2409,6 +2409,10 @@ static uint64_t static_cache_base_extra(bool weightless_bank, bool kv_only_prefi
                               "GGML_OPENVINO_NPUW_UNFOLD_IREQS", "GGML_OPENVINO_COMPILATION_NUM_THREADS"}) {
         base_extra = ggml_openvino_model_cache_mix_string(base_extra, ggml_openvino_getenv_str(name));
     }
+    // the decode graph differs when set; mixed in only then, so existing cache keys stay the same
+    if (const char * decode_config = ggml_openvino_getenv_str("GGML_OPENVINO_NPU_DECODE_CONFIG")) {
+        base_extra = ggml_openvino_model_cache_mix_string(base_extra, decode_config);
+    }
     // the decode graph differs when on; mixed in only then, so existing cache keys stay the same
     if (ggml_openvino_npu_moe_device_routed_enabled()) {
         base_extra = ggml_openvino_model_cache_mix_string(base_extra, "NPU_MOE_DEVICE_ROUTED");

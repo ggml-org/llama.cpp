@@ -138,6 +138,7 @@ constexpr env_var env_vars[] = {
     {"GGML_OPENVINO_NPUW_UNFOLD_IREQS", env_type::STR},
     {"GGML_OPENVINO_COMPILATION_NUM_THREADS", env_type::STR},
     {"GGML_OPENVINO_NPU_CONFIG", env_type::STR},
+    {"GGML_OPENVINO_NPU_DECODE_CONFIG", env_type::STR},
     {"GGML_OPENVINO_GPU_CONFIG", env_type::STR},
     {"GGML_OPENVINO_CPU_CONFIG", env_type::STR},
     // NPUW dump options require an OpenVINO developer build (NPU_PLUGIN_DEVELOPER_BUILD).
