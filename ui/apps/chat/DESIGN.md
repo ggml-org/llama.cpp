@@ -530,13 +530,9 @@ components:
   switch-track-on-dark:
     backgroundColor: '{colors.fill-info-dark}'
   switch-thumb:
-    backgroundColor: '{colors.surface-lifted}'
+    backgroundColor: '{colors.fg-on-danger}'
     rounded: '{rounded.full}'
     size: '16px'
-  switch-thumb-dark:
-    backgroundColor: '{colors.surface-lifted-dark}'
-  switch-thumb-on:
-    backgroundColor: '{colors.fg-on-danger}'
   copy-feedback:
     backgroundColor: '{colors.surface-page}'
     textColor: '{colors.fg-success}'

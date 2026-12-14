@@ -32,6 +32,33 @@ inline constexpr const char * mul_mat_tiled = ggml_hrx_symbol_mul_mat_tiled;
 // matmul/mul_mat_wmma.loom
 inline constexpr const char * mul_mat_wmma = ggml_hrx_symbol_mul_mat_wmma;
 
+// copy/concat_f32.loom
+inline constexpr const char * concat_f32 = ggml_hrx_symbol_concat_f32;
+
+// copy/concat_f32.loom
+inline constexpr const char * concat_f32_tiled = ggml_hrx_symbol_concat_f32_tiled;
+
+// copy/pad_f32.loom
+inline constexpr const char * pad_f32 = ggml_hrx_symbol_pad_f32;
+
+// elementwise/binary_f32.loom
+inline constexpr const char * binary_f32_rows = ggml_hrx_symbol_binary_f32_rows;
+
+// elementwise/binary_f32.loom
+inline constexpr const char * binary_f32 = ggml_hrx_symbol_binary_f32;
+
+// elementwise/swiglu_f32.loom
+inline constexpr const char * swiglu_f32 = ggml_hrx_symbol_swiglu_f32;
+
+// elementwise/swiglu_f32.loom
+inline constexpr const char * swiglu_f32_rows = ggml_hrx_symbol_swiglu_f32_rows;
+
+// elementwise/unary_f32.loom
+inline constexpr const char * unary_f32 = ggml_hrx_symbol_unary_f32;
+
+// elementwise/unary_f32.loom
+inline constexpr const char * unary_f32_rows = ggml_hrx_symbol_unary_f32_rows;
+
 } // namespace ggml_hrx_kernels
 
 // The target records of each device architecture: @ggml_wave32, @ggml_wave64, @ggml_gfx11 and @ggml_gfx12.

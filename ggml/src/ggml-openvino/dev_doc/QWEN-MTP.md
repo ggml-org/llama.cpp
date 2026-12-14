@@ -122,11 +122,11 @@ The fused GPU computation uses two stages:
 
 ## Plain GDN on PagedGatedDeltaNet
 
-Without replay (`n_rs_seq=0`), a GPU graph runs each `GGML_OP_GATED_DELTA_NET` whose state is one recurrent cache cell per sequence as the existing `ov::op::internal::PagedGatedDeltaNet`, the op that OpenVINO GenAI uses for linear attention:
+Without replay (`n_rs_seq=0`), a dynamic stateless GPU graph that is not split runs each `GGML_OP_GATED_DELTA_NET` whose state is one recurrent cache cell per sequence as the existing `ov::op::internal::PagedGatedDeltaNet`, the op that OpenVINO GenAI uses for linear attention:
 
 - The state table is the cache bank itself, a caller-owned GPU USM `Parameter`. A cell (`[H_v, S_v, S_k]`, `S_k` contiguous) is one row of the table, so no transpose is needed.
 - Sequence `s` reads and writes row `head + s` (`block_indices = [head + s, head + s]`, `cache_interval = 0`). `head` is the runtime input `rs_slot_begin_<state write-back>`. The bank is no longer a model output.
-- Before the inference, `prepare_paged_gdn_banks()` clears the reset cells and, when `s_copy` is not the identity, copies the source cells into cells `head..head + n_rs` on the device. All sources are read before any cell is written, as in GGML.
+- Before the inference, `prepare_paged_gdn_banks()` (`openvino/paged_gdn_fusion.cpp`) clears the reset cells. When `s_copy` is not the identity, it reads the source cells into a host buffer and writes them to cells `head` to `head + n - 1`, where `n` is the length of `s_copy`. All sources are read before any cell is written, as in GGML.
 - The op keeps the table in FP32: f16 conversion is disabled on the node and the table input is precision-sensitive. A converted copy would receive the update instead of the cache.
 - The convolution state keeps the standard-op path: `PagedCausalConv1D` stores `K` columns per channel, the GGML cell `K - 1`.
 
@@ -209,7 +209,7 @@ slot 3 -> row 0 -> private scratch, ignored
 
 - One draft model exists per compatible graph configuration, not one compiled blob for the whole server. One compatible draft graph is shared across active subsets.
 - `graph_key` (the key of each backend context) and the dynamic fingerprint (the blob key) leave out the COMPUTE flags, so all active subsets use one compiled draft model.
-- `compiled_graph_key()` holds the node flags, including COMPUTE. It is the shared in-process key only without a cache directory, and it names the exact disk entry. A change of the active subset hits `graph_key` first.
+- `compiled_graph_key()` holds the node flags, including COMPUTE. It is the shared in-process key without a cache directory, and for a graph that does not match the dynamic entry. Split graphs get no shared key. Its disk-cache form names the exact disk entry. A change of the active subset hits `graph_key` first.
 - The trunk and other graph stages still have their own entries. Genuinely different graph stages and configurations remain separate.
 - Different sampler configurations, recurrent capacities, rollback modes or incompatible KV layouts can require additional models.
 - Graphs with the replay interface get their own cache entries, because the interface replaces the bank Results with `Assign` sinks (an extra `extra_cfg` term in `utils.cpp`).

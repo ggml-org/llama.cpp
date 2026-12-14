@@ -240,12 +240,12 @@ B_TYPEV4 decodeFuncB_v(const in decodeBufB bl, const in uint blockCoords[2], con
 #define DECODEFUNCB , decodeFuncB
 #endif
 
-D_TYPE perElemOpD(const in uint32_t r, const in uint32_t c, const in D_TYPE elem, const in uint32_t ir, const in uint32_t ic)
+D_TYPE perElemOpD(const in uint32_t r, const in uint32_t c, const in D_TYPE elem, const in uint32_t row_base, const in uint32_t store_m, const in uint32_t ic)
 {
-    uint dr = ir * BM + r;
+    uint dr = row_base + r;
     uint dc = ic * BN + c;
 
-    if (dr < p.M && dc < _ne1) {
+    if (dr < store_m && dc < _ne1) {
         uint row_i = c;
         const u16vec4 row_idx = row_ids[row_i];
         data_d[row_idx.y * p.batch_stride_d + row_idx.z * p.stride_d + dr] = elem;
@@ -364,6 +364,11 @@ void main() {
     const uint ir = gl_WorkGroupID.x % blocks_m;
 #endif
 
+    // A partial last tile row would take the slow clamped path, so move it back to end at M.
+    // It then overlaps the previous tile row, so that tile row stops storing where the moved tile row starts.
+    const uint row_base = ((ir + 1) * BM > p.M && p.M >= BM) ? p.M - BM : ir * BM;
+    const uint store_m = ((ir + 1) * BM < p.M && (ir + 2) * BM > p.M) ? p.M - BM : p.M;
+
 #ifdef MUL_MAT_ID
     load_row_ids(row_begin);
 #endif
@@ -443,7 +448,7 @@ void main() {
     // Bounds check B against padded_N, but bounds check D against N.
     tensorLayoutB = setTensorLayoutDimensionNV(tensorLayoutB, p.padded_N, end_k);
 #endif
-    tensorLayoutD = setTensorLayoutDimensionNV(tensorLayoutD, p.N, p.M);
+    tensorLayoutD = setTensorLayoutDimensionNV(tensorLayoutD, p.N, store_m);
     tensorLayoutAClamp = setTensorLayoutDimensionNV(tensorLayoutAClamp, p.M, end_k);
 #ifndef MUL_MAT_ID
     tensorLayoutBClamp = setTensorLayoutDimensionNV(tensorLayoutBClamp, p.padded_N, end_k);
@@ -463,7 +468,7 @@ void main() {
 
     bool fast_path = stream_k;
     if (!stream_k) {
-        fast_path = (ir + 1) * BM <= p.M && (ic + 1) * BN <= p.padded_N && (start_k % START_ALIGN_K) == 0 && (end_k % BK) == 0 &&
+        fast_path = row_base + BM <= p.M && (ic + 1) * BN <= p.padded_N && (start_k % START_ALIGN_K) == 0 && (end_k % BK) == 0 &&
 #if !defined(MULMAT_QUANT) && QUANT_K == 1
                     (stride_a % 8) == 0 &&
 #endif
@@ -485,7 +490,7 @@ void main() {
 
         // fetch scale values for a tile of quants. These will be copied into shared memory.
         // The fetches and stores are pipelined to hide the latency.
-        fetch_scales(ir * BM, pos_a, stride_a, start_k, tid, true);
+        fetch_scales(row_base, pos_a, stride_a, start_k, tid, true);
 
         if (!stream_k && enable_smaller_matrices && ic * BN + BNover4 >= p.N) {
             coopmat<ACC_TYPE, gl_ScopeWorkgroup, BM, BNover4, gl_MatrixUseAccumulator> sum = coopmat<ACC_TYPE, gl_ScopeWorkgroup, BM, BNover4, gl_MatrixUseAccumulator>(0.0);
@@ -493,7 +498,7 @@ void main() {
 
                 store_scales(tid);
                 if (block_k + UNROLL_K < end_k) {
-                    fetch_scales(ir * BM, pos_a, stride_a, block_k + UNROLL_K, tid, true);
+                    fetch_scales(row_base, pos_a, stride_a, block_k + UNROLL_K, tid, true);
                 }
 
                 // Manually partial unroll
@@ -501,7 +506,7 @@ void main() {
                     coopmat<MAT_TYPE, gl_ScopeWorkgroup, BM, BK, gl_MatrixUseA> mat_a;
                     coopmat<MAT_TYPE, gl_ScopeWorkgroup, BK, BNover4, gl_MatrixUseB> mat_b;
 
-                    coopMatLoadTensorNV(mat_a, data_a, pos_a, sliceTensorLayoutNV(tensorLayoutA, ir * BM, BM, block_k, BK) DECODEFUNCA);
+                    coopMatLoadTensorNV(mat_a, data_a, pos_a, sliceTensorLayoutNV(tensorLayoutA, row_base, BM, block_k, BK) DECODEFUNCA);
                     coopMatLoadTensorNV(mat_b, data_b, pos_b, sliceTensorLayoutNV(tensorLayoutB, ic * BN, BNover4, block_k, BK), tensorViewTranspose);
 
                     sum = coopMatMulAdd(mat_a, mat_b, sum);
@@ -516,7 +521,7 @@ void main() {
                 coopmat<MAT_TYPE, gl_ScopeWorkgroup, BM, BK, gl_MatrixUseA> mat_a;
                 coopmat<MAT_TYPE, gl_ScopeWorkgroup, BK, BNover4, gl_MatrixUseB> mat_b;
 
-                coopMatLoadTensorNV(mat_a, data_a, pos_a, sliceTensorLayoutNV(tensorLayoutA, ir * BM, BM, block_k, BK) DECODEFUNCA);
+                coopMatLoadTensorNV(mat_a, data_a, pos_a, sliceTensorLayoutNV(tensorLayoutA, row_base, BM, block_k, BK) DECODEFUNCA);
                 coopMatLoadTensorNV(mat_b, data_b, pos_b, sliceTensorLayoutNV(tensorLayoutB, ic * BN, BNover4, block_k, BK), tensorViewTranspose);
 
                 sum = coopMatMulAdd(mat_a, mat_b, sum);
@@ -528,7 +533,7 @@ void main() {
 
             coopmat<D_TYPE, gl_ScopeWorkgroup, BM, BNover4, gl_MatrixUseAccumulator> mat_d = coopmat<D_TYPE, gl_ScopeWorkgroup, BM, BNover4, gl_MatrixUseAccumulator>(sum);
 
-            coopMatStoreTensorNV(mat_d, data_d, pos_d, sliceTensorLayoutNV(tensorLayoutD, ic * BN, BNover4, ir * BM, BM), tensorViewTranspose);
+            coopMatStoreTensorNV(mat_d, data_d, pos_d, sliceTensorLayoutNV(tensorLayoutD, ic * BN, BNover4, row_base, BM), tensorViewTranspose);
             return;
         } else if (!stream_k && enable_smaller_matrices && ic * BN + BNover2 >= p.N) {
             coopmat<ACC_TYPE, gl_ScopeWorkgroup, BM, BNover2, gl_MatrixUseAccumulator> sum = coopmat<ACC_TYPE, gl_ScopeWorkgroup, BM, BNover2, gl_MatrixUseAccumulator>(0.0);
@@ -536,7 +541,7 @@ void main() {
 
                 store_scales(tid);
                 if (block_k + UNROLL_K < end_k) {
-                    fetch_scales(ir * BM, pos_a, stride_a, block_k + UNROLL_K, tid, true);
+                    fetch_scales(row_base, pos_a, stride_a, block_k + UNROLL_K, tid, true);
                 }
 
                 // Manually partial unroll
@@ -544,7 +549,7 @@ void main() {
                     coopmat<MAT_TYPE, gl_ScopeWorkgroup, BM, BK, gl_MatrixUseA> mat_a;
                     coopmat<MAT_TYPE, gl_ScopeWorkgroup, BK, BNover2, gl_MatrixUseB> mat_b;
 
-                    coopMatLoadTensorNV(mat_a, data_a, pos_a, sliceTensorLayoutNV(tensorLayoutA, ir * BM, BM, block_k, BK) DECODEFUNCA);
+                    coopMatLoadTensorNV(mat_a, data_a, pos_a, sliceTensorLayoutNV(tensorLayoutA, row_base, BM, block_k, BK) DECODEFUNCA);
                     coopMatLoadTensorNV(mat_b, data_b, pos_b, sliceTensorLayoutNV(tensorLayoutB, ic * BN, BNover2, block_k, BK), tensorViewTranspose);
 
                     sum = coopMatMulAdd(mat_a, mat_b, sum);
@@ -559,7 +564,7 @@ void main() {
                 coopmat<MAT_TYPE, gl_ScopeWorkgroup, BM, BK, gl_MatrixUseA> mat_a;
                 coopmat<MAT_TYPE, gl_ScopeWorkgroup, BK, BNover2, gl_MatrixUseB> mat_b;
 
-                coopMatLoadTensorNV(mat_a, data_a, pos_a, sliceTensorLayoutNV(tensorLayoutA, ir * BM, BM, block_k, BK) DECODEFUNCA);
+                coopMatLoadTensorNV(mat_a, data_a, pos_a, sliceTensorLayoutNV(tensorLayoutA, row_base, BM, block_k, BK) DECODEFUNCA);
                 coopMatLoadTensorNV(mat_b, data_b, pos_b, sliceTensorLayoutNV(tensorLayoutB, ic * BN, BNover2, block_k, BK), tensorViewTranspose);
 
                 sum = coopMatMulAdd(mat_a, mat_b, sum);
@@ -571,7 +576,7 @@ void main() {
 
             coopmat<D_TYPE, gl_ScopeWorkgroup, BM, BNover2, gl_MatrixUseAccumulator> mat_d = coopmat<D_TYPE, gl_ScopeWorkgroup, BM, BNover2, gl_MatrixUseAccumulator>(sum);
 
-            coopMatStoreTensorNV(mat_d, data_d, pos_d, sliceTensorLayoutNV(tensorLayoutD, ic * BN, BNover2, ir * BM, BM), tensorViewTranspose);
+            coopMatStoreTensorNV(mat_d, data_d, pos_d, sliceTensorLayoutNV(tensorLayoutD, ic * BN, BNover2, row_base, BM), tensorViewTranspose);
             return;
         } else {
             coopmat<ACC_TYPE, gl_ScopeWorkgroup, BM, BN, gl_MatrixUseAccumulator> sum = coopmat<ACC_TYPE, gl_ScopeWorkgroup, BM, BN, gl_MatrixUseAccumulator>(0.0);
@@ -580,7 +585,7 @@ void main() {
 
                 store_scales(tid);
                 if (block_k + UNROLL_K < end_k) {
-                    fetch_scales(ir * BM, pos_a, stride_a, block_k + UNROLL_K, tid, true);
+                    fetch_scales(row_base, pos_a, stride_a, block_k + UNROLL_K, tid, true);
                 }
 
                 // Manually partial unroll
@@ -588,7 +593,7 @@ void main() {
                     coopmat<MAT_TYPE, gl_ScopeWorkgroup, BM, BK, gl_MatrixUseA> mat_a;
                     coopmat<MAT_TYPE, gl_ScopeWorkgroup, BK, BN, gl_MatrixUseB> mat_b;
 
-                    coopMatLoadTensorNV(mat_a, data_a, pos_a, sliceTensorLayoutNV(tensorLayoutA, ir * BM, BM, block_k, BK) DECODEFUNCA);
+                    coopMatLoadTensorNV(mat_a, data_a, pos_a, sliceTensorLayoutNV(tensorLayoutA, row_base, BM, block_k, BK) DECODEFUNCA);
                     coopMatLoadTensorNV(mat_b, data_b, pos_b, sliceTensorLayoutNV(tensorLayoutB, ic * BN, BN, block_k, BK), tensorViewTranspose);
 
                     sum = coopMatMulAdd(mat_a, mat_b, sum);
@@ -603,7 +608,7 @@ void main() {
                 coopmat<MAT_TYPE, gl_ScopeWorkgroup, BM, BK, gl_MatrixUseA> mat_a;
                 coopmat<MAT_TYPE, gl_ScopeWorkgroup, BK, BN, gl_MatrixUseB> mat_b;
 
-                coopMatLoadTensorNV(mat_a, data_a, pos_a, sliceTensorLayoutNV(tensorLayoutA, ir * BM, BM, block_k, BK) DECODEFUNCA);
+                coopMatLoadTensorNV(mat_a, data_a, pos_a, sliceTensorLayoutNV(tensorLayoutA, row_base, BM, block_k, BK) DECODEFUNCA);
                 coopMatLoadTensorNV(mat_b, data_b, pos_b, sliceTensorLayoutNV(tensorLayoutB, ic * BN, BN, block_k, BK), tensorViewTranspose);
 
                 sum = coopMatMulAdd(mat_a, mat_b, sum);
@@ -622,10 +627,10 @@ void main() {
                     tensorLayoutS = setTensorLayoutStrideNV(tensorLayoutS, BM, 1);
                     coopMatStoreTensorNV(mat_d, data_s, group_idx * BM * BN, tensorLayoutS, tensorViewTranspose);
                 } else {
-                    coopMatStoreTensorNV(mat_d, data_d, pos_d, sliceTensorLayoutNV(tensorLayoutD, ic * BN, BN, ir * BM, BM), tensorViewTranspose);
+                    coopMatStoreTensorNV(mat_d, data_d, pos_d, sliceTensorLayoutNV(tensorLayoutD, ic * BN, BN, row_base, BM), tensorViewTranspose);
                 }
             } else {
-                coopMatStoreTensorNV(mat_d, data_d, pos_d, sliceTensorLayoutNV(tensorLayoutD, ic * BN, BN, ir * BM, BM), tensorViewTranspose);
+                coopMatStoreTensorNV(mat_d, data_d, pos_d, sliceTensorLayoutNV(tensorLayoutD, ic * BN, BN, row_base, BM), tensorViewTranspose);
             }
         }
     } else
@@ -643,7 +648,7 @@ void main() {
 
         uint k_iters = (end_k - start_k + BK - 1) / BK;
 
-        fetch_scales(ir * BM, pos_a, stride_a, start_k, tid, false);
+        fetch_scales(row_base, pos_a, stride_a, start_k, tid, false);
         store_scales(tid);
 
 #ifdef MUL_MAT_ID
@@ -658,14 +663,14 @@ void main() {
                     store_scales(tid);
                 }
                 if (block_k + BK < end_k && ((block_k + BK) % qk) == 0) {
-                    fetch_scales(ir * BM, pos_a, stride_a, block_k + BK, tid, false);
+                    fetch_scales(row_base, pos_a, stride_a, block_k + BK, tid, false);
                 }
 
-                if ((ir + 1) * BM <= p.M && block_k + BK <= end_k) {
+                if (row_base + BM <= p.M && block_k + BK <= end_k) {
                     coopmat<MAT_TYPE, gl_ScopeWorkgroup, BM, BK, gl_MatrixUseA> mat_a;
                     coopmat<MAT_TYPE, gl_ScopeWorkgroup, BK, BNover4, gl_MatrixUseB> mat_b;
 
-                    coopMatLoadTensorNV(mat_a, data_a, pos_a, sliceTensorLayoutNV(tensorLayoutA, ir * BM, BM, block_k, BK) DECODEFUNCA);
+                    coopMatLoadTensorNV(mat_a, data_a, pos_a, sliceTensorLayoutNV(tensorLayoutA, row_base, BM, block_k, BK) DECODEFUNCA);
                     coopMatLoadTensorNV(mat_b, data_b, pos_b, sliceTensorLayoutNV(tensorLayoutB, 0, BNover4, block_k, BK), tensorViewTranspose DECODEFUNCB);
 
                     sum = coopMatMulAdd(mat_a, mat_b, sum);
@@ -673,7 +678,7 @@ void main() {
                     coopmat<MAT_TYPE, gl_ScopeWorkgroup, BM, BK, gl_MatrixUseA> mat_a;
                     coopmat<MAT_TYPE, gl_ScopeWorkgroup, BK, BNover4, gl_MatrixUseB> mat_b;
 
-                    coopMatLoadTensorNV(mat_a, data_a, pos_a, sliceTensorLayoutNV(tensorLayoutAClamp, ir * BM, BM, block_k, BK) DECODEFUNCA);
+                    coopMatLoadTensorNV(mat_a, data_a, pos_a, sliceTensorLayoutNV(tensorLayoutAClamp, row_base, BM, block_k, BK) DECODEFUNCA);
                     coopMatLoadTensorNV(mat_b, data_b, pos_b, sliceTensorLayoutNV(tensorLayoutB, 0, BNover4, block_k, BK), tensorViewTranspose DECODEFUNCB);
 
                     sum = coopMatMulAdd(mat_a, mat_b, sum);
@@ -688,7 +693,7 @@ void main() {
             mat_d = coopmat<D_TYPE, gl_ScopeWorkgroup, BM, BNover4, gl_MatrixUseAccumulator>(sum);
 
             // Call callback to store each element, remapping row through shared memory
-            coopMatPerElementNV(mat_d, mat_d, perElemOpD, ir, ic);
+            coopMatPerElementNV(mat_d, mat_d, perElemOpD, row_base, store_m, ic);
             return;
         }
         if (ic * BN + BNover2 >= _ne1) {
@@ -702,14 +707,14 @@ void main() {
                     store_scales(tid);
                 }
                 if (block_k + BK < end_k && ((block_k + BK) % qk) == 0) {
-                    fetch_scales(ir * BM, pos_a, stride_a, block_k + BK, tid, false);
+                    fetch_scales(row_base, pos_a, stride_a, block_k + BK, tid, false);
                 }
 
-                if ((ir + 1) * BM <= p.M && block_k + BK <= end_k) {
+                if (row_base + BM <= p.M && block_k + BK <= end_k) {
                     coopmat<MAT_TYPE, gl_ScopeWorkgroup, BM, BK, gl_MatrixUseA> mat_a;
                     coopmat<MAT_TYPE, gl_ScopeWorkgroup, BK, BNover2, gl_MatrixUseB> mat_b;
 
-                    coopMatLoadTensorNV(mat_a, data_a, pos_a, sliceTensorLayoutNV(tensorLayoutA, ir * BM, BM, block_k, BK) DECODEFUNCA);
+                    coopMatLoadTensorNV(mat_a, data_a, pos_a, sliceTensorLayoutNV(tensorLayoutA, row_base, BM, block_k, BK) DECODEFUNCA);
                     coopMatLoadTensorNV(mat_b, data_b, pos_b, sliceTensorLayoutNV(tensorLayoutB, 0, BNover2, block_k, BK), tensorViewTranspose DECODEFUNCB);
 
                     sum = coopMatMulAdd(mat_a, mat_b, sum);
@@ -717,7 +722,7 @@ void main() {
                     coopmat<MAT_TYPE, gl_ScopeWorkgroup, BM, BK, gl_MatrixUseA> mat_a;
                     coopmat<MAT_TYPE, gl_ScopeWorkgroup, BK, BNover2, gl_MatrixUseB> mat_b;
 
-                    coopMatLoadTensorNV(mat_a, data_a, pos_a, sliceTensorLayoutNV(tensorLayoutAClamp, ir * BM, BM, block_k, BK) DECODEFUNCA);
+                    coopMatLoadTensorNV(mat_a, data_a, pos_a, sliceTensorLayoutNV(tensorLayoutAClamp, row_base, BM, block_k, BK) DECODEFUNCA);
                     coopMatLoadTensorNV(mat_b, data_b, pos_b, sliceTensorLayoutNV(tensorLayoutB, 0, BNover2, block_k, BK), tensorViewTranspose DECODEFUNCB);
 
                     sum = coopMatMulAdd(mat_a, mat_b, sum);
@@ -732,7 +737,7 @@ void main() {
             mat_d = coopmat<D_TYPE, gl_ScopeWorkgroup, BM, BNover2, gl_MatrixUseAccumulator>(sum);
 
             // Call callback to store each element, remapping row through shared memory
-            coopMatPerElementNV(mat_d, mat_d, perElemOpD, ir, ic);
+            coopMatPerElementNV(mat_d, mat_d, perElemOpD, row_base, store_m, ic);
             return;
         }
 #endif
@@ -746,14 +751,14 @@ void main() {
                 store_scales(tid);
             }
             if (block_k + BK < end_k && ((block_k + BK) % qk) == 0) {
-                fetch_scales(ir * BM, pos_a, stride_a, block_k + BK, tid, false);
+                fetch_scales(row_base, pos_a, stride_a, block_k + BK, tid, false);
             }
 
-            if ((ir + 1) * BM <= p.M && block_k + BK <= end_k) {
+            if (row_base + BM <= p.M && block_k + BK <= end_k) {
                 coopmat<MAT_TYPE, gl_ScopeWorkgroup, BM, BK, gl_MatrixUseA> mat_a;
                 coopmat<MAT_TYPE, gl_ScopeWorkgroup, BK, BN, gl_MatrixUseB> mat_b;
 
-                coopMatLoadTensorNV(mat_a, data_a, pos_a, sliceTensorLayoutNV(tensorLayoutA, ir * BM, BM, block_k, BK) DECODEFUNCA);
+                coopMatLoadTensorNV(mat_a, data_a, pos_a, sliceTensorLayoutNV(tensorLayoutA, row_base, BM, block_k, BK) DECODEFUNCA);
 #ifdef MUL_MAT_ID
                 coopMatLoadTensorNV(mat_b, data_b, pos_b, sliceTensorLayoutNV(tensorLayoutB, 0, BN, block_k, BK), tensorViewTranspose DECODEFUNCB);
 #else
@@ -765,7 +770,7 @@ void main() {
                 coopmat<MAT_TYPE, gl_ScopeWorkgroup, BM, BK, gl_MatrixUseA> mat_a;
                 coopmat<MAT_TYPE, gl_ScopeWorkgroup, BK, BN, gl_MatrixUseB> mat_b;
 
-                coopMatLoadTensorNV(mat_a, data_a, pos_a, sliceTensorLayoutNV(tensorLayoutAClamp, ir * BM, BM, block_k, BK) DECODEFUNCA);
+                coopMatLoadTensorNV(mat_a, data_a, pos_a, sliceTensorLayoutNV(tensorLayoutAClamp, row_base, BM, block_k, BK) DECODEFUNCA);
 #ifdef MUL_MAT_ID
                 coopMatLoadTensorNV(mat_b, data_b, pos_b, sliceTensorLayoutNV(tensorLayoutB, 0, BN, block_k, BK), tensorViewTranspose DECODEFUNCB);
 #else
@@ -785,9 +790,9 @@ void main() {
 
 #ifdef MUL_MAT_ID
         // Call callback to store each element, remapping row through shared memory
-        coopMatPerElementNV(mat_d, mat_d, perElemOpD, ir, ic);
+        coopMatPerElementNV(mat_d, mat_d, perElemOpD, row_base, store_m, ic);
 #else
-        coopMatStoreTensorNV(mat_d, data_d, pos_d, sliceTensorLayoutNV(tensorLayoutD, ic * BN, BN, ir * BM, BM), tensorViewTranspose);
+        coopMatStoreTensorNV(mat_d, data_d, pos_d, sliceTensorLayoutNV(tensorLayoutD, ic * BN, BN, row_base, BM), tensorViewTranspose);
 #endif
     }
 #ifndef MUL_MAT_ID

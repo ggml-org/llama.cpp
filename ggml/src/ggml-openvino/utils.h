@@ -1,3 +1,5 @@
+#pragma once
+
 #include "ggml-decoder.h"
 #include "ggml-impl.h"
 #include "ggml-openvino-extra.h"
@@ -167,6 +169,8 @@ struct ov_static_variant {
     std::shared_ptr<ov::InferRequest> request;
     std::vector<std::string> input_names;
     std::vector<std::string> output_names;
+    // the decode graph of a MoE model with GGML_OPENVINO_NPU_MOE_DEVICE_ROUTED
+    bool device_routed = false;
 };
 
 struct decoder_runtime_ctx {

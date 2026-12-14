@@ -985,6 +985,10 @@ std::unique_ptr<mtmd_graph> mtmd_get_graph_builder(mtmd_subcontext * ctx, const 
             {
                 builder = std::make_unique<mtmd_graph_voxcpm2_spkenc>(ctx, img);
             } break;
+        case PROJECTOR_TYPE_REVERB_SPKENC:
+            {
+                builder = std::make_unique<mtmd_graph_reverb_spkenc>(ctx, img);
+            } break;
         case PROJECTOR_TYPE_POCKETTTS_GEN:
             {
                 const auto gen_process = params ? params->gen_process : MTMD_SUBCTX_GEN_PROCESS_GEN_CODE;
@@ -1082,6 +1086,21 @@ std::unique_ptr<mtmd_graph> mtmd_get_graph_builder(mtmd_subcontext * ctx, const 
                 const float cfg_scale = params && params->cfg_scale > 0.0f ? params->cfg_scale : g::cfg_default;
                 builder = std::make_unique<mtmd_graph_voxcpm2_gen>(ctx, img, gen_process, n_rows, audio_row, n_steps, cfg_scale);
             } break;
+        case PROJECTOR_TYPE_REVERB_GEN:
+            {
+                using g = mtmd_graph_reverb_gen;
+                const auto gen_process = params ? params->gen_process : MTMD_SUBCTX_GEN_PROCESS_LATENT_IN;
+                int n_rows = 1;
+                if (gen_process == MTMD_SUBCTX_GEN_PROCESS_LATENT_OUT && params->feats) {
+                    const size_t n_col = (size_t) ctx->model.reverb.code_head->ne[0];
+                    GGML_ASSERT(!params->feats->empty() && params->feats->size() % n_col == 0);
+                    n_rows = (int) (params->feats->size() / n_col);
+                } else if (params && params->codes) {
+                    GGML_ASSERT(!params->codes->empty() && params->codes->size() % g::n_codebooks == 0);
+                    n_rows = (int) (params->codes->size() / g::n_codebooks);
+                }
+                builder = std::make_unique<mtmd_graph_reverb_gen>(ctx, img, gen_process, n_rows);
+            } break;
         case PROJECTOR_TYPE_YUE2_GEN:
             {
                 const auto gen_process = params ? params->gen_process : MTMD_SUBCTX_GEN_PROCESS_LATENT_IN;
@@ -1170,6 +1189,10 @@ std::unique_ptr<mtmd_graph> mtmd_get_graph_builder(mtmd_subcontext * ctx, const 
         case PROJECTOR_TYPE_PARAKEET:
             {
                 builder = std::make_unique<mtmd_graph_parakeet>(ctx, img);
+            } break;
+        case PROJECTOR_TYPE_COHERE_ASR_V2:
+            {
+                builder = std::make_unique<mtmd_graph_cohere_asr_v2>(ctx, img);
             } break;
         case PROJECTOR_TYPE_NEMOTRON_TRANSCRIBE:
             {
