@@ -113,23 +113,6 @@ class ServerStore {
 		await fetchPromise;
 	}
 
-	private startGrace(): void {
-		if (this.hasHadGrace) return;
-
-		this.hasHadGrace = true;
-		this.isConnecting = true;
-		this.graceTimer = setTimeout(() => this.endGrace(), SERVER_CONNECT_GRACE_MS);
-	}
-
-	private endGrace(): void {
-		if (this.graceTimer) {
-			clearTimeout(this.graceTimer);
-			this.graceTimer = null;
-		}
-
-		this.isConnecting = false;
-	}
-
 	private clearRetryTimer(): void {
 		if (this.retryTimer) {
 			clearTimeout(this.retryTimer);
@@ -146,6 +129,15 @@ class ServerStore {
 		}
 	}
 
+	private endGrace(): void {
+		if (this.graceTimer) {
+			clearTimeout(this.graceTimer);
+			this.graceTimer = null;
+		}
+
+		this.isConnecting = false;
+	}
+
 	private scheduleRetry(): void {
 		if (this.retryTimer) return;
 
@@ -153,6 +145,14 @@ class ServerStore {
 			this.retryTimer = null;
 			this.fetch({ background: true });
 		}, LOADING_RETRY_INTERVAL_MS);
+	}
+
+	private startGrace(): void {
+		if (this.hasHadGrace) return;
+
+		this.hasHadGrace = true;
+		this.isConnecting = true;
+		this.graceTimer = setTimeout(() => this.endGrace(), SERVER_CONNECT_GRACE_MS);
 	}
 }
 
