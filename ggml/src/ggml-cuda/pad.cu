@@ -3,8 +3,7 @@
 #include <stdint.h>
 
 __device__ __forceinline__ int64_t wrap_around(int64_t coord, int64_t size) {
-    // + size ensures negatives are handled properly
-    return (coord + size) % size;
+    return ((coord % size) + size) % size;
 }
 
 static __global__ void pad_f32(const float * src, size_t s00, size_t s01, size_t s02, size_t s03, float * dst,
