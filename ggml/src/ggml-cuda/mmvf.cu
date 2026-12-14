@@ -2,7 +2,6 @@
 #include "common.cuh"
 #include "unary.cuh"
 #include "mmvf.cuh"
-#include "mmf.cuh"
 #include "convert.cuh"
 
 static __device__ __forceinline__ float2 mmvf_load_fp8x2(const ggml_fp8_e4m3_t * x, const int col2) {

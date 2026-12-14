@@ -48,7 +48,7 @@ jobs:
     strategy:
       matrix:
         rocm_version: ['7.2.4']
-    runs-on: ubuntu-22.04
+    runs-on: [self-hosted, Linux, devlab-dispatch]
     container: rocm/dev-ubuntu-22.04:${{ matrix.rocm_version }}
     env:
       HIP_BASELINE_CACHE_PREFIX: hf://buckets/ggml-org/cache/llama.cpp/hip-quality-check-yaml-device-rocm-${{ matrix.rocm_version }}-gfx908

@@ -50,6 +50,7 @@ TEXT_MODEL_MAP: dict[str, str] = {
     "ChatGLMForConditionalGeneration": "chatglm",
     "ChatGLMModel": "chatglm",
     "ChatterboxModel": "chatterbox",
+    "Clef2Model": "clef",
     "ClefModel": "clef",
     "ClefOmniModel": "clef",
     "CloverMoeModelLM": "clover",
@@ -372,6 +373,7 @@ TEXT_MODEL_MAP: dict[str, str] = {
 MMPROJ_MODEL_MAP: dict[str, str] = {
     "AudioFlamingo3ForConditionalGeneration": "ultravox",
     "ChatterboxModel": "chatterbox",
+    "Clef2Model": "clef",
     "ClefModel": "clef",
     "ClefOmniModel": "clef",
     "CogVLMForCausalLM": "cogvlm",
