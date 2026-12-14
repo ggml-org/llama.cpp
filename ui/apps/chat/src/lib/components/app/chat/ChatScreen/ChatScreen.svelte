@@ -383,6 +383,8 @@
 			// moves between the centered and bottom positions with a fade (see moveForm), at
 			// the same height in the page, so the messages never shift
 			'group/chat-form-host pointer-events-none md:sticky fixed mt-auto max-md:z-10',
+			// the opening fade (see useAppOpen) takes the form and the greeting as one
+			'app-open-fade',
 			// a phone holds it in place on screen while the page is slid aside
 			deviceStore.isMobile && 'sidebar-reveal-pin-bottom',
 			// on a phone the expanded form is a sheet: flush with the screen's sides and bottom

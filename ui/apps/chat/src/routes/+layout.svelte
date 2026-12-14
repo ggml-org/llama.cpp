@@ -29,6 +29,7 @@
 		TOOLTIP_DELAY_DURATION
 	} from '#lib/constants/index.ts';
 	import { MimeTypeApplication } from '#lib/enums/index.ts';
+	import { useAppOpen } from '#lib/hooks/use-app-open.svelte.ts';
 	import { useDropImport } from '#lib/hooks/use-drop-import.svelte.ts';
 	import { useKeyboardShortcuts } from '#lib/hooks/use-keyboard-shortcuts.svelte.ts';
 	import { usePwa } from '#lib/hooks/use-pwa.svelte.ts';
@@ -147,6 +148,8 @@
 	}
 
 	const sidebarReveal = useSidebarReveal();
+
+	useAppOpen();
 
 	const isRevealed = $derived(uiStore.isSidebarExpanded || sidebarReveal.dragOffset !== null);
 

@@ -2,7 +2,7 @@
  * deviceStore - Browser environment signals
  *
  * Device capabilities, OS theme and viewport in one class store:
- * deviceStore.isMobile, deviceStore.isApplePlatform / isIOSDevice / isIOSSafari / isWKWebView /
+ * deviceStore.isMobile, deviceStore.isAppWindow, deviceStore.isApplePlatform / isIOSDevice / isIOSSafari / isWKWebView /
  * isMacSafari / isDesktopChromium / isStandalone / isWindowControlsOverlay / supportsWindowControlsOverlay /
  * isDesktopWebApp / titlebarLayout, deviceStore.systemTheme.isDark.
  *
@@ -39,6 +39,8 @@ const UA_PATTERNS = {
 class DeviceStore {
 	/** macOS, iOS or iPadOS, where shortcuts take Cmd instead of Ctrl. */
 	readonly isApplePlatform: boolean = false;
+	/** A native app's web view, such as the Llama app's chat window: WebKit with no browser's 'Safari/' token in its UA. */
+	readonly isAppWindow: boolean = false;
 	/** A Chromium-based browser on a desktop OS, where an install opens in a window of its own. */
 	readonly isDesktopChromium: boolean = false;
 	/** Any iOS/iPadOS device, regardless of which app or browser embeds the page. */
@@ -117,6 +119,10 @@ class DeviceStore {
 			hasSafariToken &&
 			!UA_PATTERNS.NON_SAFARI_DESKTOP.test(ua);
 		this.supportsWindowControlsOverlay = 'windowControlsOverlay' in navigator;
+		// every WebKit page has webkit.messageHandlers, Safari's too; browsers on WebKit (Safari, iOS Chrome) also keep 'Safari/'
+		this.isAppWindow =
+			!!(window as Window & { webkit?: { messageHandlers?: unknown } }).webkit?.messageHandlers &&
+			!UA_PATTERNS.SAFARI.test(ua);
 		this.isDesktopChromium =
 			!this.isIOSDevice && !UA_PATTERNS.ANDROID.test(ua) && UA_PATTERNS.CHROMIUM.test(ua);
 		// navigator.standalone is the legacy iOS-only flag (deprecated but still

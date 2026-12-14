@@ -447,3 +447,30 @@
 		transition: none;
 	}
 }
+
+/* a native app window's opening fade (see use-app-open), as long as APP_OPEN_MS */
+html[data-app-open='waiting'] .app-open-fade {
+	opacity: 0;
+}
+
+/* not clickable while hidden, descendants included (the form is pointer-events-auto); focus stays, for the form's autofocus */
+html[data-app-open='waiting'] .app-open-fade,
+html[data-app-open='waiting'] .app-open-fade * {
+	pointer-events: none;
+}
+
+html[data-app-open='opening'] .app-open-fade {
+	animation: app-open-in 400ms cubic-bezier(0.23, 1, 0.32, 1) both;
+}
+
+@keyframes app-open-in {
+	from {
+		opacity: 0;
+	}
+}
+
+@media (prefers-reduced-motion: reduce) {
+	html[data-app-open='opening'] .app-open-fade {
+		animation: none;
+	}
+}
