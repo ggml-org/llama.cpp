@@ -334,7 +334,7 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         n_embd = 128;
         n_head = 16;
         n_ff   = 192;
-    } else if (arch == LLM_ARCH_NEMOTRON_H || arch == LLM_ARCH_NEMOTRON_H_MOE) {
+    } else if (arch == LLM_ARCH_NEMOTRON_H || arch == LLM_ARCH_NEMOTRON_H_MOE || arch == LLM_ARCH_ERGO) {
         n_layer = 3;
     } else if (arch == LLM_ARCH_METIS16) {
         n_layer = 4; // 2 passes over 2 physical layers, one attention and one Mamba-2
@@ -897,6 +897,8 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
     }
 
     if (arch == LLM_ARCH_ERGO) {
+        ms.add_kv(LLM_KV_EXPERT_COUNT,         std::vector<uint32_t>{0, 8, 12});
+        ms.add_kv(LLM_KV_EXPERT_USED_COUNT,    std::vector<uint32_t>{0, 2, 4});
         ms.add_kv(LLM_KV_EXPERT_WEIGHTS_SCALE, 2.5f);
         ms.add_kv(LLM_KV_EXPERT_WEIGHTS_NORM,  true);
     }
@@ -1418,6 +1420,74 @@ static std::string get_device_label(ggml_backend_dev_t dev) {
     return std::string(desc) + " (" + name + ")";
 }
 
+static bool test_per_layer_expert_validation(const size_t seed, const float stdev) {
+    auto try_load_invalid = [&](const std::function<void(struct gguf_context *)> & mutate) -> bool {
+        gguf_context_ptr gguf_ctx = get_gguf_ctx(LLM_ARCH_ERGO, true);
+        mutate(gguf_ctx.get());
+
+        llama_model_params model_params = llama_model_default_params();
+        model_params.progress_callback = silent_model_load_progress;
+        std::vector<ggml_backend_dev_t> devs = { nullptr };
+        model_params.devices = devs.data();
+        tensor_data_params tensor_params = { seed, stdev, false };
+
+        llama_model_ptr model(llama_model_init_from_user(gguf_ctx.get(), set_tensor_data, &tensor_params, model_params));
+        return model == nullptr;
+    };
+
+    const std::string key_exp_count = llama_arch_kv_name(LLM_ARCH_ERGO, LLM_KV_EXPERT_COUNT);
+    const std::string key_exp_used  = llama_arch_kv_name(LLM_ARCH_ERGO, LLM_KV_EXPERT_USED_COUNT);
+    const std::string key_exp_grp   = llama_arch_kv_name(LLM_ARCH_ERGO, LLM_KV_EXPERT_GROUP_COUNT);
+    const std::string key_grp_used  = llama_arch_kv_name(LLM_ARCH_ERGO, LLM_KV_EXPERT_GROUP_USED_COUNT);
+
+    // 1. negative expert_count in INT32 array
+    if (!try_load_invalid([&](struct gguf_context * ctx) {
+        const std::vector<int32_t> vals = { 0, -1, 12 };
+        gguf_set_arr_data(ctx, key_exp_count.c_str(), GGUF_TYPE_INT32, vals.data(), vals.size());
+    })) {
+        LOG_ERR("%s: negative expert_count was not rejected\n", __func__);
+        return false;
+    }
+
+    // 2. oversized expert_count (> LLAMA_MAX_EXPERTS)
+    if (!try_load_invalid([&](struct gguf_context * ctx) {
+        const std::vector<uint32_t> vals = { 0, 1000000u, 12 };
+        gguf_set_arr_data(ctx, key_exp_count.c_str(), GGUF_TYPE_UINT32, vals.data(), vals.size());
+    })) {
+        LOG_ERR("%s: oversized expert_count was not rejected\n", __func__);
+        return false;
+    }
+
+    // 3. expert_used_count > expert_count on a routed layer
+    if (!try_load_invalid([&](struct gguf_context * ctx) {
+        const std::vector<uint32_t> vals = { 0, 10, 4 };
+        gguf_set_arr_data(ctx, key_exp_used.c_str(), GGUF_TYPE_UINT32, vals.data(), vals.size());
+    })) {
+        LOG_ERR("%s: expert_used_count > expert_count was not rejected\n", __func__);
+        return false;
+    }
+
+    // 4. expert_used_count == 0 on a non-dense routed layer
+    if (!try_load_invalid([&](struct gguf_context * ctx) {
+        const std::vector<uint32_t> vals = { 0, 0, 4 };
+        gguf_set_arr_data(ctx, key_exp_used.c_str(), GGUF_TYPE_UINT32, vals.data(), vals.size());
+    })) {
+        LOG_ERR("%s: expert_used_count == 0 on routed layer was not rejected\n", __func__);
+        return false;
+    }
+
+    // 5. expert_group_count does not divide every routed layer's expert_count (8 divides 8, not 12)
+    if (!try_load_invalid([&](struct gguf_context * ctx) {
+        gguf_set_val_u32(ctx, key_exp_grp.c_str(), 8);
+        gguf_set_val_u32(ctx, key_grp_used.c_str(), 1);
+    })) {
+        LOG_ERR("%s: non-divisible expert_group_count across layers was not rejected\n", __func__);
+        return false;
+    }
+
+    return true;
+}
+
 static int test_backends(const std::string & arch_filter, const size_t seed, const float stdev, const int verbosity, const char * target_backend) {
     struct user_data_t {
         struct {
@@ -1697,6 +1767,14 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                 // log the results for this test case
                 LOG(template_row_res.c_str(), status_nmse.c_str(), nmse_str, status_roundtrip.c_str(), status_mixed.c_str(), mixed_str);
             }
+        }
+    }
+
+    if (arch_filter.empty() || std::regex_search("ergo", std::regex(arch_filter))) {
+        n_tests++;
+        if (!test_per_layer_expert_validation(seed, stdev)) {
+            n_failed++;
+            all_ok = false;
         }
     }
 
