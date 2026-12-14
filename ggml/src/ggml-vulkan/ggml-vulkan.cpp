@@ -1523,7 +1523,7 @@ vk_fa_tuning_params get_fa_tuning_params(const vk_device& device, uint32_t hsk, 
 
 // cm2 only: selects the flash_attn_cm2 SPIR-V built with FA_BIAS_STAGE
 static constexpr uint32_t FA_FLAG_BIAS_STAGE = 256;
-// cm1 only: with split-K, each workgroup takes every k_num-th KV block instead of a contiguous range
+// cm1 and cm2: with split-K, each workgroup takes every k_num-th KV block instead of a contiguous range
 static constexpr uint32_t FA_FLAG_KV_INTERLEAVE = 1024;
 
 vk_fa_pipeline_state get_fa_pipeline_state(const vk_device& device, const vk_fa_tuning_params& params, uint32_t hsk, uint32_t hsv, bool aligned, bool f32acc,
@@ -4439,6 +4439,14 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     const uint32_t top_k_mask_wg = std::min({256u, device->properties.limits.maxComputeWorkGroupInvocations, device->properties.limits.maxComputeWorkGroupSize[0]});
     ggml_vk_create_pipeline(device, device->pipeline_top_k_mask_f16, "top_k_mask_f16", top_k_mask_f16_len, top_k_mask_f16_data, "main", 6, sizeof(vk_op_top_k_mask_push_constants), {1, 1, 1}, {top_k_mask_wg}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_top_k_mask_f32, "top_k_mask_f32", top_k_mask_f32_len, top_k_mask_f32_data, "main", 6, sizeof(vk_op_top_k_mask_push_constants), {1, 1, 1}, {top_k_mask_wg}, 1);
+
+    // The grouped path compacts the picks with subgroup ballots over full subgroups. supports_op keeps every access
+    // in bounds, so robustness is not needed.
+    if (device->subgroup_basic && device->subgroup_ballot && device->subgroup_require_full_support && top_k_mask_wg == vk_top_k_rows_wg) {
+        ggml_vk_create_pipeline(device, device->pipeline_top_k_rows[0], "top_k_rows_i32", top_k_rows_i32_len, top_k_rows_i32_data, "main", 6, sizeof(vk_op_top_k_rows_push_constants), {1, 1, 1}, {vk_top_k_rows_wg, vk_top_k_rows_max_top}, 1, true, true);
+        ggml_vk_create_pipeline(device, device->pipeline_top_k_rows[1], "top_k_rows_f16", top_k_rows_f16_len, top_k_rows_f16_data, "main", 6, sizeof(vk_op_top_k_rows_push_constants), {1, 1, 1}, {vk_top_k_rows_wg, vk_top_k_rows_max_top}, 1, true, true);
+        ggml_vk_create_pipeline(device, device->pipeline_top_k_rows[2], "top_k_rows_f32", top_k_rows_f32_len, top_k_rows_f32_data, "main", 6, sizeof(vk_op_top_k_rows_push_constants), {1, 1, 1}, {vk_top_k_rows_wg, vk_top_k_rows_max_top}, 1, true, true);
+    }
 
     for (auto &s : device->pipeline_solve_tri_f32) {
         const vk_solve_tri_pipeline_state &state = s.first;
@@ -8695,6 +8703,79 @@ void ggml_vk_top_k_mask(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_
         { (uint32_t)dst->ne[1], (uint32_t)dst->ne[2], (uint32_t)dst->ne[3] });
 }
 
+static bool ggml_vk_is_top_k_rows(const ggml_tensor * op) {
+    const char * id = ggml_internal_op_id(op);
+    return id != nullptr && strcmp(id, "ggml_internal_top_k_rows") == 0;
+}
+
+static void ggml_vk_top_k_rows(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_tensor * dst) {
+    const ggml_tensor * top_k  = dst->src[0];
+    const ggml_tensor * score  = dst->src[1];
+    const ggml_tensor * blocks = dst->src[2];
+    const ggml_tensor * extra  = dst->src[3];
+    VK_LOG_DEBUG("ggml_vk_top_k_rows(" << top_k << ", " << score << ", " << blocks << ", " << extra << ", " << dst << ")");
+
+    const uint32_t type_idx = dst->type == GGML_TYPE_I32 ? 0 : dst->type == GGML_TYPE_F16 ? 1 : 2;
+    vk_pipeline pipeline = ctx->device->pipeline_top_k_rows[type_idx];
+    GGML_ASSERT(pipeline != nullptr);
+
+    const uint32_t n_kv    = ggml_get_op_params_i32(dst, GGML_INTERNAL_OP_PARAMS + 0);
+    const uint32_t n_group = ggml_get_op_params_i32(dst, GGML_INTERNAL_OP_PARAMS + 1);
+    const uint32_t n_pick  = blocks ? blocks->ne[1] : score ? score->ne[0] : n_kv;
+    const uint32_t n_grp1  = (top_k->ne[1] + n_group - 1) / n_group;
+    const uint32_t n_groups = n_grp1 * top_k->ne[2] * top_k->ne[3];
+
+    ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
+
+    const vk_subbuffer k_buf = ggml_vk_tensor_subbuffer(ctx, top_k, true);
+    const vk_subbuffer s_buf = score  ? ggml_vk_tensor_subbuffer(ctx, score,  true) : k_buf;
+    const vk_subbuffer b_buf = blocks ? ggml_vk_tensor_subbuffer(ctx, blocks, true) : k_buf;
+    const vk_subbuffer e_buf = extra  ? ggml_vk_tensor_subbuffer(ctx, extra,  true) : k_buf;
+    const vk_subbuffer d_buf = ggml_vk_tensor_subbuffer(ctx, dst, true);
+
+    // the grouped path marks the rows of each pick in a scratch word per pick and group
+    vk_subbuffer r_buf = d_buf;
+    if (n_group > 1) {
+        const size_t scratch_size = sizeof(uint32_t) * n_pick * n_groups;
+        if (ctx->prealloc_size_x < scratch_size) {
+            // The scratch grows with the KV cache, and growing it during a graph waits for the GPU.
+            // A power-of-two size keeps a long prompt from growing it on every ubatch.
+            ctx->prealloc_size_x = size_t(1) << (uint32_t) ceil(log2(double(scratch_size)));
+            ggml_vk_preallocate_buffers(ctx, subctx);
+        }
+        if (ctx->prealloc_x_need_sync) {
+            ggml_vk_sync_buffers(ctx, subctx);
+        }
+        r_buf = { ctx->prealloc_x, 0, scratch_size };
+    }
+
+    vk_op_top_k_rows_push_constants pc = {
+        (uint32_t)dst->ne[0], n_kv, n_group,
+        (uint32_t)top_k->ne[0], n_pick,
+        blocks ? (uint32_t)blocks->ne[0] : 1u, blocks ? 1u : 0u,
+        extra  ? (uint32_t)extra->ne[0]  : 0u,
+        score  ? 1u : 0u,
+        dst->type == GGML_TYPE_F16 ? 0xFC00u : 0xFF800000u,
+        (uint32_t)top_k->ne[1], (uint32_t)top_k->ne[2], n_grp1,
+        ggml_vk_nb_elem(top_k, 1), ggml_vk_nb_elem(top_k, 2), ggml_vk_nb_elem(top_k, 3),
+        score ? ggml_vk_nb_elem(score, 1) : 0u, score ? ggml_vk_nb_elem(score, 2) : 0u, score ? ggml_vk_nb_elem(score, 3) : 0u,
+        extra ? ggml_vk_nb_elem(extra, 1) : 0u, extra ? ggml_vk_nb_elem(extra, 2) : 0u, extra ? ggml_vk_nb_elem(extra, 3) : 0u,
+        ggml_vk_nb_elem(dst, 1), ggml_vk_nb_elem(dst, 2), ggml_vk_nb_elem(dst, 3),
+        0, 0, 0, 0, 0,
+    };
+    init_pushconst_tensor_offsets(ctx, pc, top_k, score, blocks, extra, dst);
+
+    // grouped: one workgroup per group; otherwise one per row and chunk of vk_top_k_rows_wg entries
+    const std::array<uint32_t, 3> elements = n_group > 1 ?
+        std::array<uint32_t, 3>{ n_groups, 1, 1 } :
+        std::array<uint32_t, 3>{ (uint32_t)ggml_nrows(dst), CEIL_DIV((uint32_t)dst->ne[0], vk_top_k_rows_wg), 1 };
+    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { k_buf, s_buf, b_buf, e_buf, d_buf, r_buf }, pc, elements);
+
+    if (n_group > 1) {
+        ctx->prealloc_x_need_sync = true;
+    }
+}
+
 void ggml_vk_mul_mat(ggml_backend_vk_context * ctx, vk_context& subctx, const struct ggml_cgraph * cgraph, int node_idx) {
     ggml_tensor * dst = cgraph->nodes[node_idx];
     ggml_tensor * src0 = dst->src[0];
@@ -9650,9 +9731,14 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
                                  (k->nb[1] != (uint64_t)HSK * ggml_type_size(k->type) ||
                                   v->nb[1] != (uint64_t)HSV * ggml_type_size(v->type)) &&
                                  (HSK % 8) == 0 && (HSV % 8) == 0);
+    // if row lists would read each quantized cache cell 4+ times on average, dequantize the whole cache instead
+    const bool dequant_cache = kv_rows && !rows_compact && k_quant && v_quant &&
+                               (uint64_t)neq3 * std::min<int64_t>(KV, nek1) >= 4 * (uint64_t)nek1 * nek3;
+    // rows per head in the f16 scratch
+    const uint32_t kv_scratch_rows = dequant_cache ? (uint32_t)nek1 : KV;
     const size_t kv_scratch_ts = kv_raw_strided ? ggml_type_size(k->type) : sizeof(ggml_fp16_t);
-    const uint64_t k_nel = (uint64_t)HSK * nek2 * KV * (kv_rows ? neq3 : nek3);
-    const uint64_t v_nel = (uint64_t)HSV * nev2 * KV * (kv_rows ? neq3 : nev3);
+    const uint64_t k_nel = (uint64_t)HSK * nek2 * kv_scratch_rows * (kv_rows && !dequant_cache ? neq3 : nek3);
+    const uint64_t v_nel = (uint64_t)HSV * nev2 * kv_scratch_rows * (kv_rows && !dequant_cache ? neq3 : nev3);
     const uint64_t k_sz = k_nel * kv_scratch_ts;
     const uint64_t v_sz = v_nel * kv_scratch_ts;
     const uint64_t v_scratch_offset = ROUNDUP_POW2(k_sz, ctx->device->properties.limits.minStorageBufferOffsetAlignment);
@@ -9668,7 +9754,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     const uint32_t cm2_min_reuse = KV >= 8192 ? 4096 : 8192;
     // Query reuse must cover the conversion and synchronization cost.
     const bool cm2_dequant_kv = KV >= 4096 && neq1 >= cm2_min_queries && (uint64_t) neq1 * qk_ratio >= cm2_min_reuse;
-    const bool use_dequant_kv = ((k_quant && v_quant) || kv_raw_strided) && neq1 >= 64 &&
+    const bool use_dequant_kv = (dequant_cache || (((k_quant && v_quant) || kv_raw_strided) && neq1 >= 64)) &&
                                 is_dense_kv_cache(k) && is_dense_kv_cache(v) &&
                                 k_nel <= UINT32_MAX && v_nel <= UINT32_MAX &&
                                 k_sz <= ctx->device->properties.limits.maxStorageBufferRange &&
@@ -9679,9 +9765,9 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
                                 // Intel Xe1 regresses, see PR 25494
                                 (ctx->device->vendor_id != VK_VENDOR_ID_INTEL || xe_fa_rows_prefill ||
                                  (ctx->device->coopmat_support && ctx->device->architecture != vk_device_architecture::INTEL_XE1)) &&
-                                (!ctx->device->coopmat2 || cm2_dequant_kv || rows_compact);
-    const bool use_kv_rows = kv_rows && !use_dequant_kv;
-    const bool compact_kv = kv_rows && use_dequant_kv;
+                                (dequant_cache || !ctx->device->coopmat2 || cm2_dequant_kv || rows_compact);
+    const bool use_kv_rows = kv_rows && (!use_dequant_kv || dequant_cache);
+    const bool compact_kv = kv_rows && use_dequant_kv && !dequant_cache;
     // RDNA4 direct flip is slower on the head-major scratch
     const bool compact_cell_major = compact_kv && kv_raw_strided && ctx->device->architecture == vk_device_architecture::AMD_RDNA4;
     const ggml_type k_type_eff = (use_dequant_kv && !kv_raw_strided) ? GGML_TYPE_F16 : k->type;
@@ -9770,6 +9856,13 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
             fold_pays = neq1 > tuning_params.block_rows ||
                         (CEIL_DIV(neq1, fold_tok) * fold_params.block_rows <= neq1 * tuning_params.block_rows && split_blocks >= 16);
             fold_pays = fold_pays && ggml_vk_flash_attn_scalar_shmem_support(ctx->device, fold_params, HSK, HSV, f32acc, k_type_eff, v_type_eff);
+        } else if (tuning_params.path == FA_COOPMAT2) {
+            // A taller tile holds more tokens, so fewer workgroups read each K/V block.
+            // Only take it if it keeps the K/V block width, because wider blocks are slower with few rows.
+            const vk_fa_tuning_params tall_params = get_fa_tuning_params(ctx->device, HSK, HSV, gqa_ratio * neq1, KV, nek2, k_type_eff, v_type_eff, f32acc, qk_ratio, use_kv_rows);
+            if (tall_params.block_cols == tuning_params.block_cols) {
+                fold_params = tall_params;
+            }
         }
         // the mask opt bits are read for row block 0, so it has to hold every token
         if (fold_pays && fold_params.path == tuning_params.path && fold_params.block_rows >= 2 * gqa_ratio && fold_params.block_rows >= neq1) {
@@ -9810,10 +9903,10 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     } else if (use_dequant_kv) {
         k_stride = HSK;
         v_stride = HSV;
-        nbk2_eff = (uint32_t)((uint64_t)HSK * KV * sizeof(ggml_fp16_t));
-        nbk3_eff = (uint32_t)((uint64_t)HSK * KV * nek2 * sizeof(ggml_fp16_t));
-        nbv2_eff = (uint32_t)((uint64_t)HSV * KV * sizeof(ggml_fp16_t));
-        nbv3_eff = (uint32_t)((uint64_t)HSV * KV * nev2 * sizeof(ggml_fp16_t));
+        nbk2_eff = (uint32_t)((uint64_t)HSK * kv_scratch_rows * sizeof(ggml_fp16_t));
+        nbk3_eff = (uint32_t)((uint64_t)HSK * kv_scratch_rows * nek2 * sizeof(ggml_fp16_t));
+        nbv2_eff = (uint32_t)((uint64_t)HSV * kv_scratch_rows * sizeof(ggml_fp16_t));
+        nbv3_eff = (uint32_t)((uint64_t)HSV * kv_scratch_rows * nev2 * sizeof(ggml_fp16_t));
     }
     auto fa_aligned = [&](const vk_fa_tuning_params & tp) {
         // CM2 decoded K/V strides count whole blocks and do not need to be multiples of eight blocks.
@@ -9845,7 +9938,10 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     }
 
     // Only use mask opt when the mask is fairly large. This hasn't been tuned extensively.
-    bool use_mask_opt = mask && !use_sparse && nem1 >= 32 && nem0 * nem1 > 32768 && nem0 >= tuning_params.block_cols * 16
+    // K/V row lists often end in padding that the mask hides, so use it for them even with few rows per list.
+    // With GQA every tile reads the mask opt bits of row block 0, so that block has to hold all query rows.
+    bool use_mask_opt = mask && !use_sparse && (nem1 >= 32 || use_kv_rows) && (gqa_ratio == 1 || neq1 <= tuning_params.block_rows)
+                        && nem0 * nem1 > 32768 && nem0 >= tuning_params.block_cols * 16
                         && (ctx->device->architecture != vk_device_architecture::AMD_GCN || HSK > 256 || HSV > 256);
     vk_fa_pipeline_state fa_pipeline_state = get_fa_pipeline_state(ctx->device, tuning_params, HSK, HSV, aligned, f32acc,
                                                                    mask != nullptr, use_mask_opt, logit_softcap != 0, use_sparse, use_kv_rows, k_type_eff, v_type_eff,
@@ -9857,6 +9953,10 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     }
     // a sliding window leaves most contiguous split-K ranges fully masked, interleaving spreads its blocks over all workgroups
     if (ctx->device->architecture == vk_device_architecture::AMD_RDNA3 && tuning_params.path == FA_COOPMAT1 && !use_sparse) {
+        fa_pipeline_state.flags |= FA_FLAG_KV_INTERLEAVE;
+    }
+    // K/V row lists end in masked padding, which gives contiguous split-K ranges uneven work
+    if (use_kv_rows && use_mask_opt && tuning_params.path == FA_COOPMAT2) {
         fa_pipeline_state.flags |= FA_FLAG_KV_INTERLEAVE;
     }
 
@@ -10127,7 +10227,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
             }
             const uint32_t n_kv_cache = compact_kv ? (uint32_t)nek1 : 0;
             // n_cols = 1 keeps the cache's cell-major layout
-            const uint32_t n_cols = compact_cell_major ? 1 : KV;
+            const uint32_t n_cols = compact_cell_major ? 1 : kv_scratch_rows;
             { const std::vector<uint32_t> pc = { HSK, (uint32_t)nek2, n_cols, n_kv_cache, (uint32_t)k_nel };
               ggml_vk_dispatch_pipeline(ctx, subctx, pack_k, { k_buf, k_dst, indices_buf }, pc, { (uint32_t)k_nel, 1, 1 }); }
             { const std::vector<uint32_t> pc = { HSV, (uint32_t)nev2, n_cols, n_kv_cache, (uint32_t)v_nel };
@@ -15011,6 +15111,12 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
 
         break;
 
+    case GGML_OP_CUSTOM:
+        GGML_ASSERT(ggml_vk_is_top_k_rows(node));
+        ggml_vk_top_k_rows(ctx, compute_ctx, node);
+
+        break;
+
     case GGML_OP_GATED_DELTA_NET:
         ggml_vk_gated_delta_net(ctx, compute_ctx, node);
 
@@ -18419,6 +18525,37 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                     }
                 }
                 return true;
+            }
+        case GGML_OP_CUSTOM:
+            {
+                // Only the internal op ggml_internal_top_k_rows. Its builder checks the types, n_group and the grouped
+                // list size.
+                if (!ggml_vk_is_top_k_rows(op) || device->pipeline_top_k_rows[0] == nullptr) {
+                    return false;
+                }
+                const ggml_tensor * top_k = op->src[0];
+                // contiguous rows everywhere, and contiguous blocks
+                if (!ggml_is_contiguous_rows(op) || !ggml_is_contiguous_rows(top_k) ||
+                    (op->src[1] && !ggml_is_contiguous_rows(op->src[1])) ||
+                    (op->src[2] && !ggml_is_contiguous(op->src[2])) ||
+                    (op->src[3] && !ggml_is_contiguous_rows(op->src[3]))) {
+                    return false;
+                }
+                const int32_t n_group = ggml_get_op_params_i32(op, GGML_INTERNAL_OP_PARAMS + 1);
+                const auto & max_wg = device->properties.limits.maxComputeWorkGroupCount;
+                if (n_group > 1) {
+                    const int64_t n_groups = (top_k->ne[1] + n_group - 1) / n_group * top_k->ne[2] * top_k->ne[3];
+                    return n_groups <= max_wg[0];
+                }
+                const int64_t n_pick  = op->src[2] ? op->src[2]->ne[1] : op->src[1] ? op->src[1]->ne[0] :
+                                        ggml_get_op_params_i32(op, GGML_INTERNAL_OP_PARAMS + 0);
+                const int64_t n_blk   = op->src[2] ? op->src[2]->ne[0] : 1;
+                const int64_t n_extra = op->src[3] ? op->src[3]->ne[0] : 0;
+                // The row's picks are ranked in shared memory, by a 32-bit key of the pick and its index. Each pick
+                // goes to its rank, so the list must hold all of them. The op only guarantees that when n_top <= n_pick.
+                return top_k->ne[0] <= vk_top_k_rows_max_top && (n_pick + 2) * vk_top_k_rows_max_top <= UINT32_MAX &&
+                       op->ne[0] >= top_k->ne[0] * n_blk + n_extra &&
+                       ggml_nrows(op) <= max_wg[0] && CEIL_DIV(op->ne[0], (int64_t)vk_top_k_rows_wg) <= max_wg[1];
             }
         case GGML_OP_TOP_K_MASK:
             {
