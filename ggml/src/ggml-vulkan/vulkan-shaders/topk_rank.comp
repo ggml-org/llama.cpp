@@ -1,0 +1,80 @@
+#version 450
+
+#include "topk_key.glsl"
+
+layout(local_size_x_id = 0) in;
+layout(constant_id = 0) const uint BLOCK_SIZE = 128;
+layout(constant_id = 1) const bool DIRECT = false;
+layout(binding = 0) readonly buffer A { uint src[]; };
+layout(binding = 1) writeonly buffer D { uint dst[]; };
+
+layout(push_constant) uniform parameter {
+    uint ncols;
+    uint k;
+    uint nrows;
+} p;
+
+shared uint keys[BLOCK_SIZE];
+shared uint minimum;
+shared uint last;
+
+void main() {
+    const uint col = gl_LocalInvocationID.x;
+    const uint key = col < p.ncols ? topk_key(src[col]) : 0u;
+
+    // Drop the last occurrence of the minimum so that earlier ties win.
+    if (p.k + 1u == p.ncols) {
+        if (col == 0u) {
+            minimum = 0xffffffffu;
+            last = 0u;
+        }
+        barrier();
+        if (col < p.ncols) {
+            atomicMin(minimum, key);
+        }
+        barrier();
+        if (key == minimum) {
+            atomicMax(last, col);
+        }
+        barrier();
+        if (col < p.k) {
+            dst[col] = col + uint(col >= last);
+        }
+        return;
+    }
+
+    keys[col] = key;
+    barrier();
+    if (col >= p.ncols) {
+        return;
+    }
+
+    if (DIRECT) {
+        // Lower the comparison threshold for earlier columns so they win ties.
+        uint rank = 0u;
+        for (uint i = 0u; i < BLOCK_SIZE; ++i) {
+            rank += uint(keys[i] > key - uint(i < col));
+        }
+        if (rank < p.k) {
+            dst[rank] = col;
+        }
+        return;
+    }
+
+    // Equal keys in earlier chunks win. Only the current chunk needs per-column tie checks.
+    const uint chunk = 32u;
+    const uint first = col / chunk * chunk;
+    uint rank = 0u;
+    for (uint j = 0u; j < BLOCK_SIZE; j += chunk) {
+        const uint threshold = key - uint(j < first);
+        for (uint i = 0u; i < chunk; ++i) {
+            rank += uint(keys[j + i] > threshold);
+        }
+    }
+    for (uint i = 0u; i < chunk; ++i) {
+        rank += uint(i < col - first && keys[first + i] == key);
+    }
+    if (rank < p.k) {
+        dst[rank] = col;
+    }
+}

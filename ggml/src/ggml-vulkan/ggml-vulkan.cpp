@@ -4327,6 +4327,58 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         }
     }
 
+    // The largest select pipeline uses 512 histogram bins, 128 key/index pairs and
+    // one pair of counters per subgroup, well within the 16 KiB shared memory minimum.
+    {
+        const auto & limits = device->properties.limits;
+        const uint32_t sg = device->subgroup_size;
+        const uint32_t limit = std::min({ limits.maxComputeWorkGroupInvocations, limits.maxComputeWorkGroupSize[0],
+                                          sg * device->max_compute_workgroup_subgroups });
+        if (device->subgroup_arithmetic && device->subgroup_require_full_support && device->subgroup_size_control &&
+            sg >= 8 && sg <= 128 && sg >= device->subgroup_min_size && sg <= device->subgroup_max_size && limit >= 128) {
+            const bool intel_uma = device->vendor_id == VK_VENDOR_ID_INTEL && device->uma;
+            ggml_vk_create_pipeline2(device, device->pipeline_topk_short, "topk_short", topk_short_len, topk_short_data,
+                "main", 2, 3*sizeof(uint32_t), {1, 1, 1}, {}, 1, true, true, sg);
+            ggml_vk_create_pipeline2(device, device->pipeline_topk_short8, "topk_short8", topk_short_len, topk_short_data,
+                "main", 2, 3*sizeof(uint32_t), {1, 1, 1}, {1}, 1, true, true, sg);
+            for (uint32_t i = 0; i < 3 && (64u << i) <= limit; ++i) {
+                const uint32_t block = 64u << i;
+                ggml_vk_create_pipeline2(device, device->pipeline_topk_rank[i], "topk_rank_" + std::to_string(block),
+                    topk_rank_len, topk_rank_data, "main", 2, 3*sizeof(uint32_t), {1, 1, 1}, {block, uint32_t(intel_uma)}, 1, true);
+            }
+            const bool nvidia = device->vendor_id == VK_VENDOR_ID_NVIDIA;
+            // Match MODE in topk_select.comp.
+            enum topk_mode : uint32_t { TOPK_ROW, TOPK_REFINE, TOPK_TILE, TOPK_MERGE, TOPK_SPARSE, TOPK_SIGNED, TOPK_WIDE };
+            auto create = [&](vk_pipeline & pipeline, const std::string & name, uint32_t size, topk_mode mode, bool max_only = false) {
+                ggml_vk_create_pipeline2(device, pipeline, name, topk_select_len, topk_select_data, "main", 2,
+                    5*sizeof(uint32_t), {1, 1, 1}, {size, sg, mode, uint32_t(max_only), uint32_t(nvidia)}, 1, true, true, sg);
+            };
+            uint32_t size = 0;
+            for (uint32_t i = 0; i < 3 && (256u << i) <= limit; ++i) {
+                size = 256u << i;
+                create(device->pipeline_topk_select[i], "topk_select_" + std::to_string(size), size, TOPK_ROW);
+            }
+            if (size != 0) {
+                create(device->pipeline_topk_sparse, "topk_sparse", size, intel_uma ? TOPK_SIGNED : TOPK_SPARSE);
+                // Specializing k = 1 removes the histogram and ranking paths from the reduction.
+                if (intel_uma) {
+                    if (size == 1024) {
+                        create(device->pipeline_topk_wide, "topk_wide", size, TOPK_WIDE);
+                    }
+                    create(device->pipeline_topk_max, "topk_max", size, TOPK_ROW, true);
+                    create(device->pipeline_topk_max_tile, "topk_max_tile", 256, TOPK_TILE, true);
+                    create(device->pipeline_topk_max_merge, "topk_max_merge", 128, TOPK_MERGE, true);
+                }
+                create(device->pipeline_topk_refine, "topk_refine", std::min(size, 512u), TOPK_REFINE);
+                for (uint32_t i = 0; i < (size > 256 ? 2u : 1u); ++i) {
+                    const uint32_t block = i == 0 ? 256 : size;
+                    create(device->pipeline_topk_tile[i],  "topk_tile_"  + std::to_string(block), block, TOPK_TILE);
+                    create(device->pipeline_topk_merge[i], "topk_merge_" + std::to_string(block), block, TOPK_MERGE);
+                }
+            }
+        }
+    }
+
     // large-k fallback: one workgroup per row, radix-select instead of a full sort. The QSA
     // variant (spec constant 1) additionally gathers the qwen4 indexer input on the fly.
     {
@@ -5540,6 +5592,7 @@ vk_device ggml_vk_get_device(size_t idx) {
         device->shader_clock = shader_clock_support && shader_clock_features.shaderDeviceClock;
 
         if (device->subgroup_size_control) {
+            device->max_compute_workgroup_subgroups = subgroup_size_control_props.maxComputeWorkgroupSubgroups;
             device->subgroup_min_size = subgroup_size_control_props.minSubgroupSize;
             device->subgroup_max_size = subgroup_size_control_props.maxSubgroupSize;
             device_extensions.push_back("VK_EXT_subgroup_size_control");
@@ -13563,15 +13616,218 @@ void ggml_vk_argsort(ggml_backend_vk_context * ctx, vk_context& subctx, const gg
     }
 }
 
+static constexpr uint32_t topk_tile_width     = 8192;
+static constexpr uint32_t topk_max_candidates = 8192; // 64 KiB of key/index pairs per row
+static constexpr uint32_t topk_sparse_ratio   = 32;
+
+static uint32_t ggml_vk_topk_tiles(const vk_device & device, uint32_t ncols, uint32_t nrows, uint32_t k, bool small_tiles) {
+    // A tile writes k pairs. Consider splitting only if four tiles fit the merge budget.
+    const uint32_t cores = device->shader_core_count ? device->shader_core_count : 32;
+    const uint32_t width = small_tiles ? 1024 : topk_tile_width;
+    const uint32_t limit = k == 1 ? std::min(2 * cores, topk_max_candidates) : topk_max_candidates / k;
+    const uint32_t tiles = std::min(CEIL_DIV(ncols, width), limit);
+    if (tiles < 4 || tiles > device->properties.limits.maxComputeWorkGroupCount[0]) {
+        return 1;
+    }
+
+    // Prefer independent rows when merging would read back most of the input.
+    const uint32_t max_rows = ncols > 4 * topk_tile_width ? 32 : 16;
+    if (nrows > max_rows || (nrows > 4 && k > ncols / topk_sparse_ratio)) {
+        return 1;
+    }
+    // On Intel UMA, independent rows avoid a large merge for inputs up to
+    // 8 MiB. Larger inputs still benefit from parallelizing within each row.
+    constexpr uint32_t max_row_elements = (8u << 20) / sizeof(float);
+    if (device->vendor_id == VK_VENDOR_ID_INTEL && device->uma && nrows >= 16 &&
+        k >= 1024 && ncols <= max_row_elements / nrows) {
+        return 1;
+    }
+    // With no core count, allow a large merge if scratch traffic costs less than a third of an input pass.
+    const uint32_t candidates = tiles * k;
+    const bool enough_rows = nrows >= cores - cores / 4;
+    if (candidates >= topk_max_candidates / 2 && enough_rows &&
+        (device->shader_core_count || 12 * candidates > ncols)) {
+        return 1;
+    }
+    // Near the merge budget, cap the number of tiles instead of switching
+    // straight to one group per row. Masked rows still benefit from a split.
+    if (device->vendor_id == VK_VENDOR_ID_NVIDIA && enough_rows &&
+        candidates >= 3 * topk_max_candidates / 8) {
+        return 3;
+    }
+    return tiles;
+}
+
+static vk_pipeline ggml_vk_topk_row_pipeline(const vk_device & device, uint32_t ncols, uint32_t nrows, uint32_t k) {
+    // Preserve the smaller workgroups used for tall inputs.
+    if (k == 1 && nrows < 128 && device->pipeline_topk_max) {
+        return device->pipeline_topk_max;
+    }
+    // Use a finer first histogram for wide, moderately sparse rows on Intel UMA.
+    if (device->pipeline_topk_wide && nrows >= 16 && k >= 1024 && k <= ncols / 24) {
+        return device->pipeline_topk_wide;
+    }
+    // Keep the sparse probe in a separate pipeline for latency-sensitive rows.
+    if (nrows <= 4 && ncols > 256 && k > 1 && k <= ncols / 64) {
+        return device->pipeline_topk_sparse;
+    }
+
+    const bool many_rows = nrows >= 128 && nrows >= CEIL_DIV(ncols, 256u) && ncols >= topk_tile_width;
+    // On unified memory, prefer shorter per-thread scans unless the selection is very sparse.
+    const uint32_t refine_ratio = device->uma ? 128 : topk_sparse_ratio;
+    if (many_rows && k > 1 && k <= ncols / refine_ratio) {
+        return device->pipeline_topk_refine;
+    }
+
+    if (device->vendor_id == VK_VENDOR_ID_NVIDIA && k > 1 && nrows >= 8) {
+        // A full workgroup can probe these rows with a single key per lane.
+        if (ncols > 512 && ncols <= 1024 && k >= 32 && nrows <= 16) {
+            return device->pipeline_topk_sparse;
+        }
+        // Use an intermediate block size before switching to 256 threads.
+        if (ncols > topk_tile_width / 2 && ncols <= topk_tile_width &&
+            nrows >= 64 && nrows < 128 && device->pipeline_topk_select[1]) {
+            return device->pipeline_topk_select[1];
+        }
+    }
+    // Wider rows need fewer independent rows to fill the smaller workgroups.
+    const bool narrow = ncols <= topk_tile_width / 2;
+    uint32_t block = 2;
+    if (many_rows && k > ncols / topk_sparse_ratio) {
+        block = 1;
+    } else if (ncols <= 256 || (ncols <= topk_tile_width && nrows >= (narrow ? 128u : 64u))) {
+        block = 0;
+    } else if (narrow && nrows >= 16) {
+        block = 1;
+    }
+    while (!device->pipeline_topk_select[block]) {
+        --block;
+    }
+    return device->pipeline_topk_select[block];
+}
+
+static bool ggml_vk_topk_select(ggml_backend_vk_context * ctx, vk_context & subctx, const ggml_tensor * src0, ggml_tensor * dst) {
+    const auto & device = ctx->device;
+    const auto & limits = device->properties.limits;
+    const uint32_t ncols = src0->ne[0];
+    const uint32_t nrows = ggml_nrows(src0);
+    const uint32_t k = dst->ne[0];
+
+    if (!device->pipeline_topk_short) {
+        return false;
+    }
+    // Keep a small number of keys per lane for short rows.
+    const uint32_t sg = device->subgroup_size;
+    const uint32_t keys_per_lane = k == 1 ? 8 : (nrows > 1 ? 4 : 1);
+    vk_pipeline short_pipeline;
+    uint32_t groups = 1;
+    // Tall inputs have enough subgroups to hide the extra reductions.
+    const bool short8 = nrows >= 512 && k > 1 && k <= 8 && ncols > 4 * sg && ncols <= 8 * sg;
+    if (k == ncols || ncols <= keys_per_lane * sg || short8) {
+        short_pipeline = short8 ? device->pipeline_topk_short8 : device->pipeline_topk_short;
+        groups = k == ncols ? CEIL_DIV(ncols * nrows, 128u) : CEIL_DIV(nrows, 128u / sg);
+    } else if (nrows == 1 && k > 1 && ncols <= 256) {
+        // Ranking avoids repeated histogram passes when only one short row is available.
+        short_pipeline = device->pipeline_topk_rank[ncols <= 64 ? 0 : ncols <= 128 ? 1 : 2];
+    }
+    if (short_pipeline) {
+        const std::array<uint32_t, 3> pc { ncols, k, nrows };
+        ggml_pipeline_request_descriptor_sets(ctx, short_pipeline, 1);
+        ggml_vk_dispatch_pipeline(ctx, subctx, short_pipeline, { ggml_vk_tensor_subbuffer(ctx, src0), ggml_vk_tensor_subbuffer(ctx, dst) },
+            pc, { std::min(groups, limits.maxComputeWorkGroupCount[0]), 1, 1 });
+        return true;
+    }
+
+    if (!device->pipeline_topk_select[0]) {
+        return false;
+    }
+
+    const uint32_t y = std::min(nrows, limits.maxComputeWorkGroupCount[1]);
+    const vk_subbuffer src_buf = ggml_vk_tensor_subbuffer(ctx, src0);
+    const vk_subbuffer dst_buf = ggml_vk_tensor_subbuffer(ctx, dst);
+
+    const bool small_tiles = k <= 32 && nrows <= 4 && ncols > 2 * topk_tile_width;
+    const uint32_t tiles = ggml_vk_topk_tiles(device, ncols, nrows, k, small_tiles);
+    // The first ncols % tiles blocks take one extra column. Each block must supply k candidates.
+    const uint32_t width = ncols / tiles;
+    if (tiles > 1 && width >= k) {
+        const size_t bytes = (size_t) nrows * tiles * k * 2 * sizeof(uint32_t);
+        if (ctx->prealloc_x_need_sync) {
+            ggml_vk_sync_buffers(ctx, subctx);
+        }
+        if (ctx->prealloc_size_x < bytes) {
+            ctx->prealloc_size_x = bytes;
+            ggml_vk_preallocate_buffers(ctx, subctx);
+        }
+        const vk_subbuffer scratch = { ctx->prealloc_x, 0, bytes };
+        const std::array<uint32_t, 5> pc { ncols, k, nrows, width, tiles };
+        const uint32_t large = device->pipeline_topk_tile[1] ? 1 : 0;
+        const bool max_only = small_tiles && k == 1 && device->pipeline_topk_max_tile;
+        vk_pipeline & tile  = max_only ? device->pipeline_topk_max_tile : device->pipeline_topk_tile[small_tiles ? 0 : large];
+        vk_pipeline & merge = max_only ? device->pipeline_topk_max_merge : device->pipeline_topk_merge[tiles * k <= 512 ? 0 : large];
+        ggml_pipeline_request_descriptor_sets(ctx, tile, 1);
+        ggml_vk_dispatch_pipeline(ctx, subctx, tile, { src_buf, scratch }, pc, { tiles, y, 1 });
+        ggml_vk_sync_buffers(ctx, subctx);
+        ggml_pipeline_request_descriptor_sets(ctx, merge, 1);
+        ggml_vk_dispatch_pipeline(ctx, subctx, merge, { scratch, dst_buf }, pc, { 1, y, 1 });
+        ctx->prealloc_x_need_sync = true;
+        return true;
+    }
+
+    vk_pipeline pipeline = ggml_vk_topk_row_pipeline(device, ncols, nrows, k);
+    const std::array<uint32_t, 5> pc { ncols, k, nrows, ncols, 1 };
+    ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
+    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { src_buf, dst_buf }, pc, { 1, y, 1 });
+    return true;
+}
+
+static vk_pipeline ggml_vk_topk_tournament_pipeline(const vk_device & device, uint32_t ncols, uint32_t nrows, uint32_t k) {
+    const uint32_t k_bits = (uint32_t) log2f(float(k)) + 1;
+    const uint32_t min_pipeline = std::max(k_bits, device->subgroup_size_log2);
+    if (min_pipeline >= num_topk_pipelines || !device->pipeline_topk_f32[min_pipeline]) {
+        return nullptr;
+    }
+
+    // Finish in a single pass if possible. Otherwise prefer a smaller block.
+    const uint32_t preferred = std::min(num_topk_pipelines - 1, std::max(num_topk_pipelines - 3, k_bits + 1));
+    const uint32_t row_bits = (uint32_t) ceilf(log2f(float(ncols)));
+    uint32_t idx = std::max(min_pipeline, row_bits < num_topk_pipelines ? row_bits : preferred);
+    while (!device->pipeline_topk_f32[idx]) {
+        --idx;
+    }
+    const vk_pipeline & pipeline = device->pipeline_topk_f32[idx];
+    const uint32_t block = pipeline->wg_denoms[0];
+    if (ncols > block) {
+        // Each half of the double buffer needs its own storage buffer descriptor.
+        const auto & limits = device->properties.limits;
+        const uint32_t count = ncols / block * k + std::min(k, ncols % block);
+        const uint64_t bytes = uint64_t(count) * nrows * 2 * sizeof(uint32_t);
+        const uint64_t range = ROUNDUP_POW2(bytes, limits.minStorageBufferOffsetAlignment);
+        if (CEIL_DIV(ncols, block) > limits.maxComputeWorkGroupCount[0] || range > limits.maxStorageBufferRange ||
+            range > std::min(device->max_buffer_size, device->max_memory_allocation_size) / 2) {
+            return nullptr;
+        }
+    }
+    return pipeline;
+}
+
 void ggml_vk_topk(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, ggml_tensor * dst) {
     uint32_t ncols = src0->ne[0];
     uint32_t nrows = ggml_nrows(src0);
     uint32_t k = dst->ne[0];
 
-    // tournament path is faster where it fits; use radix-select only past its k limit
-    const uint32_t k_min_pipeline = std::max((uint32_t) log2f(float(k)) + 1, ctx->device->subgroup_size_log2);
-    if (k_min_pipeline >= num_topk_pipelines || ctx->device->pipeline_topk_f32[k_min_pipeline] == nullptr) {
-        vk_pipeline pipeline = ctx->device->pipeline_topk_radix_f32;
+    const bool needs_64b_indexing = ggml_nbytes(src0) > ctx->device->properties.limits.maxStorageBufferRange;
+    if (!needs_64b_indexing && ggml_vk_topk_select(ctx, subctx, src0, dst)) {
+        return;
+    }
+
+    // Radix needs no intermediate buffer and can address large inputs directly.
+    vk_pipeline pipeline = needs_64b_indexing ? nullptr : ggml_vk_topk_tournament_pipeline(ctx->device, ncols, nrows, k);
+    if (!pipeline) {
+        pipeline = ctx->device->pipeline_topk_radix_f32;
+        if (needs_64b_indexing) {
+            pipeline = ggml_vk_get_64b_indexing_pipeline(ctx, pipeline);
+        }
         GGML_ASSERT(pipeline != nullptr);
 
         if (ctx->prealloc_x_need_sync) {
@@ -13610,41 +13866,8 @@ void ggml_vk_topk(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_
     // Need to do at least one iteration to write out the results.
     bool done_one_iter = false;
     uint32_t dbl_buf_index = 0;
-    size_t dbl_buf_size;
+    size_t dbl_buf_size = 0;
     while (num_elements > k || !done_one_iter) {
-
-        // Prefer going as small as num_topk_pipelines - 3 for perf reasons.
-        // But if K is larger, then we need a larger workgroup
-        uint32_t max_pipeline = num_topk_pipelines - 1;
-        uint32_t preferred_pipeline = std::max(num_topk_pipelines - 3, (uint32_t)log2f(float(k)) + 2);
-        max_pipeline = std::min(preferred_pipeline, max_pipeline);
-        uint32_t min_pipeline = (uint32_t)log2f(float(k)) + 1;
-        // require full subgroup
-        min_pipeline = std::max(min_pipeline, ctx->device->subgroup_size_log2);
-
-        uint32_t pipeline_idx = (uint32_t)ceilf(log2f(float(num_elements)));
-        pipeline_idx = std::min(pipeline_idx, max_pipeline);
-        pipeline_idx = std::max(pipeline_idx, min_pipeline);
-
-        if (num_elements > (1u << pipeline_idx)) {
-            // If we could finish on this loop iteration (i.e. a single workgroup)
-            // then do so. It's better than the overhead of another pass.
-            for (uint32_t i = pipeline_idx; i < num_topk_pipelines; ++i) {
-                if (num_elements <= (1u << i)) {
-                    pipeline_idx = i;
-                    break;
-                }
-            }
-        }
-
-        vk_pipeline pipeline = ctx->device->pipeline_topk_f32[pipeline_idx];
-        // If the device doesn't support a pipeline this large, use smaller
-        while (!pipeline) {
-            pipeline_idx--;
-            GGML_ASSERT(pipeline_idx >= min_pipeline);
-            pipeline = ctx->device->pipeline_topk_f32[pipeline_idx];
-        }
-
         vk_op_topk_push_constants pc2 = pc;
         pc2.ncols_input = num_elements;
 
@@ -13653,10 +13876,10 @@ void ggml_vk_topk(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_
 
         pc2.ncols_output = num_dst_elements;
 
-        if (!done_one_iter) {
+        if (!done_one_iter && num_dst_elements > k) {
             // Reserve space for ivec2 per element, double buffered
             // K per workgroup per row
-            dbl_buf_size = num_dst_elements * nrows * 2 * sizeof(int);
+            dbl_buf_size = size_t(num_dst_elements) * nrows * 2 * sizeof(int);
             dbl_buf_size = ROUNDUP_POW2(dbl_buf_size, ctx->device->properties.limits.minStorageBufferOffsetAlignment);
             const size_t x_sz = dbl_buf_size * 2;
 
@@ -13690,6 +13913,8 @@ void ggml_vk_topk(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_
         dbl_buf_index ^= 1;
         if (num_elements > k) {
             ggml_vk_sync_buffers(ctx, subctx);
+            pipeline = ggml_vk_topk_tournament_pipeline(ctx->device, num_elements, nrows, k);
+            GGML_ASSERT(pipeline);
         }
         done_one_iter = true;
     }
@@ -13720,8 +13945,11 @@ void ggml_vk_topk_qsa(ggml_backend_vk_context * ctx, vk_context& subctx, const g
     vk_pipeline pipeline = ctx->device->pipeline_topk_radix_qsa;
     GGML_ASSERT(pipeline != nullptr);
 
-    // scratch holds the gathered+masked input, materialized once and reused across passes
-    const size_t scratch_size = size_t{ n_kv } * nrows * sizeof(float);
+    // The expanded scores bound the mask, cell map, output and scratch, but not the block scores.
+    const size_t scratch_size = size_t{ n_kv } * nrows * sizeof(uint32_t);
+    if (std::max(ggml_nbytes(scores), scratch_size) > ctx->device->properties.limits.maxStorageBufferRange) {
+        pipeline = ggml_vk_get_64b_indexing_pipeline(ctx, pipeline);
+    }
     if (ctx->prealloc_size_x < scratch_size) {
         ctx->prealloc_size_x = scratch_size;
         ggml_vk_preallocate_buffers(ctx, subctx);
@@ -13736,7 +13964,7 @@ void ggml_vk_topk_qsa(ggml_backend_vk_context * ctx, vk_context& subctx, const g
         std::min(nrows, ctx->device->properties.limits.maxComputeWorkGroupCount[1]),
         1,
     };
-    vk_subbuffer scratch_buf { ctx->prealloc_x, 0, ctx->prealloc_x->size };
+    vk_subbuffer scratch_buf { ctx->prealloc_x, 0, scratch_size };
     ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
     ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
         { ggml_vk_tensor_subbuffer(ctx, scores), ggml_vk_tensor_subbuffer(ctx, top_k),
@@ -16309,7 +16537,8 @@ bool ggml_vk_can_fuse_topk_qsa(ggml_backend_vk_context * ctx, const struct ggml_
         ggml_nelements(mask) != n_kv * n_tps * n_stream ||
         expanded->ne[0] != n_kv || expanded->ne[1] != n_tps || expanded->ne[2] != n_stream ||
         top_k->ne[1] != n_tps || top_k->ne[2] != n_stream || top_k->ne[3] != 1 ||
-        n_blocks <= 0 || n_kv <= 0 || width <= 0 || width > n_kv) {
+        n_blocks <= 0 || n_kv <= 0 || width <= 0 || width > n_kv ||
+        ggml_nelements(scores) > INT32_MAX || ggml_nelements(expanded) > INT32_MAX) {
         return false;
     }
 
@@ -18218,16 +18447,23 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
             }
         case GGML_OP_TOP_K:
             {
-                if (!ggml_is_contiguous(op) || !ggml_is_contiguous(op->src[0])) {
+                const ggml_tensor * src = op->src[0];
+                if (src->type != GGML_TYPE_F32 || op->type != GGML_TYPE_I32 ||
+                    !ggml_is_contiguous(op) || !ggml_is_contiguous(src) ||
+                    op->ne[0] <= 0 || op->ne[0] > src->ne[0] ||
+                    ggml_nelements(src) > INT32_MAX || ggml_nrows(src) != ggml_nrows(op)) {
                     return false;
                 }
-                // large k falls back to radix-select
-                const uint32_t min_pipeline =
-                    std::max((uint32_t) log2f(float(op->ne[0])) + 1, device->subgroup_size_log2);
-                if (min_pipeline < num_topk_pipelines && device->pipeline_topk_f32[min_pipeline]) {
-                    return true;
+                for (const ggml_tensor * t : { src, op }) {
+                    if (t->view_offs % device->properties.limits.minStorageBufferOffsetAlignment != 0) {
+                        return false;
+                    }
                 }
-                return device->pipeline_topk_radix_f32 != nullptr;
+                // A 64-bit pipeline widens byte offsets, but the shader still uses 32-bit array indices.
+                if (ggml_nbytes(src) > device->properties.limits.maxStorageBufferRange) {
+                    return device->shader_64b_indexing && device->pipeline_topk_radix_f32 != nullptr;
+                }
+                return device->pipeline_topk_radix_f32 || ggml_vk_topk_tournament_pipeline(device, src->ne[0], ggml_nrows(src), op->ne[0]);
             }
         case GGML_OP_UPSCALE:
             if (op->op_params[0] & GGML_SCALE_FLAG_ANTIALIAS) {

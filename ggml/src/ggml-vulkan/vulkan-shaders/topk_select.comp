@@ -1,0 +1,510 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+#include "topk_key.glsl"
+
+layout(local_size_x_id = 0) in;
+layout(constant_id = 0) const uint BLOCK_SIZE = 256;
+layout(constant_id = 1) const uint SUBGROUP_SIZE = 32;
+layout(constant_id = 2) const uint MODE = 0;
+layout(constant_id = 3) const bool MAX_ONLY = false;
+layout(constant_id = 4) const bool PREFETCH = false;
+
+const bool REFINE = MODE == 1u;
+const bool TILE   = MODE == 2u;
+const bool MERGE  = MODE == 3u;
+const bool SIGNED_WINDOW = MODE == 5u;
+const bool WIDE = MODE == 6u;
+// A 256-bin window at this shift covers 16 exponents, with six below the sample.
+const uint NEG_SHIFT = 19u;
+const uint NEG_MARGIN = 96u;
+const bool SPARSE = MODE == 4u || SIGNED_WINDOW;
+
+layout(binding = 0) readonly buffer A { uint src[]; };
+layout(binding = 1) writeonly buffer D { uint dst[]; };
+
+layout(push_constant) uniform parameter {
+    uint ncols;
+    uint k;
+    uint nrows;
+    uint tile_width;
+    uint ntiles;
+} p;
+
+const uint GROUPS = BLOCK_SIZE / SUBGROUP_SIZE;
+const uint BINS = 256u;
+const uint PROBE_BINS = REFINE ? 2u * BINS : BINS;
+const uint CAPACITY = 128u;
+// A short cutoff bin costs less to rank in shared memory than another full pass.
+const uint EARLY_LIMIT = 32u;
+shared uint histogram[PROBE_BINS];
+shared uint bucket;
+shared uint above;
+shared uint tied;
+shared uint written;
+shared uint low_bits;
+shared uvec2 candidates[CAPACITY];
+shared uint candidate_count;
+shared uvec2 partial[GROUPS];
+
+uint start;
+uint width;
+uint base;
+uint output_base;
+
+// Store keys and original columns in separate contiguous ranges. The merge scans only keys until emission.
+uint key_at(uint i) {
+    if (MERGE) {
+        return src[base + i];
+    }
+    return topk_key(src[base + i]);
+}
+
+uint column_at(uint i) {
+    return MERGE ? src[p.nrows * p.ntiles * p.k + base + i] : start + i;
+}
+
+void emit(uint slot, uint key, uint column) {
+    if (TILE) {
+        dst[output_base + slot] = key;
+        dst[p.nrows * p.ntiles * p.k + output_base + slot] = column;
+    } else {
+        dst[output_base + slot] = column;
+    }
+}
+
+uvec2 reduce_max(uvec2 item) {
+    const uint best = subgroupMax(item.x);
+    return uvec2(best, subgroupMin(item.x == best ? item.y : 0xffffffffu));
+}
+
+void select_max(uint tid) {
+    uvec2 best = uvec2(0u, 0xffffffffu);
+    for (uint i = tid; i < width; i += BLOCK_SIZE) {
+        const uint key = key_at(i);
+        if (key > best.x || best.y == 0xffffffffu) {
+            best = uvec2(key, i);
+        }
+    }
+    best = reduce_max(best);
+    if (gl_SubgroupInvocationID == 0u) {
+        partial[gl_SubgroupID] = best;
+    }
+    barrier();
+    if (gl_SubgroupID == 0u) {
+        best = uvec2(0u, 0xffffffffu);
+        for (uint i = gl_SubgroupInvocationID; i < GROUPS; i += SUBGROUP_SIZE) {
+            const uvec2 v = partial[i];
+            if (v.x > best.x || (v.x == best.x && v.y < best.y)) {
+                best = v;
+            }
+        }
+        best = reduce_max(best);
+        if (gl_SubgroupInvocationID == 0u) {
+            emit(0u, best.x, column_at(best.y));
+        }
+    }
+}
+
+// One subgroup scans the histogram from high to low.
+void find_bucket(uint need, uint bins) {
+    barrier();
+    if (gl_SubgroupID == 0u) {
+        const uint span = bins / SUBGROUP_SIZE;
+        const uint first = bins - 1u - gl_SubgroupInvocationID * span;
+        uint count = 0u;
+        for (uint i = 0u; i < span; ++i) {
+            count += histogram[first - i];
+        }
+        uint before = subgroupExclusiveAdd(count);
+        if (before < need && before + count >= need) {
+            for (uint i = 0u; i < span; ++i) {
+                const uint n = histogram[first - i];
+                if (before + n >= need) {
+                    bucket = first - i;
+                    above = before;
+                    tied = n;
+                    break;
+                }
+                before += n;
+            }
+        }
+    }
+    barrier();
+}
+
+uvec2 block_prefix(uvec2 count) {
+    const uvec2 local = subgroupExclusiveAdd(count);
+    if (gl_SubgroupInvocationID == SUBGROUP_SIZE - 1u) {
+        partial[gl_SubgroupID] = local + count;
+    }
+    barrier();
+    if (gl_SubgroupID == 0u) {
+        uvec2 sum = uvec2(0u);
+        for (uint i = 0u; i < GROUPS; i += SUBGROUP_SIZE) {
+            const uint j = i + gl_SubgroupInvocationID;
+            const uvec2 v = j < GROUPS ? partial[j] : uvec2(0u);
+            const uvec2 offset = subgroupExclusiveAdd(v);
+            if (j < GROUPS) {
+                partial[j] = sum + offset;
+            }
+            sum += subgroupAdd(v);
+        }
+    }
+    barrier();
+    return local + partial[gl_SubgroupID];
+}
+
+// A merge reads unordered candidates. For a large tie, select the smallest
+// original columns by feeding inverted index bytes to the descending radix scan.
+uint merge_cutoff(uint tid, uint threshold, uint need) {
+    const int first = findMSB(p.ncols - 1u) & ~7;
+    uint prefix = 0u;
+    uint mask = 0u;
+    for (int bit = first; bit >= 0; bit -= 8) {
+        if (tid < BINS) {
+            histogram[tid] = 0u;
+        }
+        barrier();
+        for (uint i = tid; i < width; i += BLOCK_SIZE) {
+            if (key_at(i) == threshold) {
+                const uint key = ~column_at(i);
+                if ((key & mask) == prefix) {
+                    atomicAdd(histogram[(key >> bit) & (BINS - 1u)], 1u);
+                }
+            }
+        }
+        find_bucket(need, BINS);
+        prefix |= bucket << bit;
+        mask |= (BINS - 1u) << bit;
+        need -= above;
+        if (need == tied) {
+            break;
+        }
+    }
+    // Unexamined low bits are ones in the inclusive upper bound.
+    return ~prefix & (0xffffffffu >> (24 - first));
+}
+
+void scatter(uint tid, uint threshold, bool whole, uint need) {
+    uint last = 0xffffffffu;
+    if (MERGE && !whole && need != 0u) {
+        last = merge_cutoff(tid, threshold, need);
+    }
+    for (uint i = tid; i < width; i += BLOCK_SIZE) {
+        const uint key = key_at(i);
+        if (key > threshold || (key == threshold && (whole || (need != 0u && column_at(i) <= last)))) {
+            emit(atomicAdd(written, 1u), key, column_at(i));
+        }
+    }
+}
+
+bool compact(uint tid, uint threshold, uint need, bool probe) {
+    // Contiguous ranges give boundary ties a prefix in column order. A merge
+    // uses this scan only to verify the masked cutoff before checking column IDs.
+    const uint span = (width + BLOCK_SIZE - 1u) / BLOCK_SIZE;
+    const uint begin = tid * span;
+    const uint end = min(begin + span, width);
+    uvec2 count = uvec2(0u);
+    uint hits = 0u;
+    uint ties = 0u;
+    uint bit = 1u;
+    for (uint i = begin; i < end; ++i, bit <<= 1u) {
+        const uint key = key_at(i);
+        const bool gt = key > threshold;
+        const bool eq = key == threshold;
+        hits |= gt ? bit : 0u;
+        ties |= eq ? bit : 0u;
+        count += uvec2(gt, eq);
+    }
+    uvec2 pos = block_prefix(count);
+    if (probe) {
+        if (tid == BLOCK_SIZE - 1u) {
+            written = 0u;
+            above = pos.x + count.x;
+            tied = pos.y + count.y;
+        }
+        barrier();
+        if (above > p.k || above + tied < p.k) {
+            return false;
+        }
+        need = p.k - above;
+        if (MERGE) {
+            scatter(tid, threshold, need == tied, need);
+            return true;
+        }
+    }
+    pos.y += p.k - need;
+    // When each lane's candidates fit in two masks, revisit only the selected entries.
+    if (span <= 32u) {
+        while (hits != 0u) {
+            const uint i = begin + uint(findLSB(hits));
+            emit(pos.x++, key_at(i), column_at(i));
+            hits &= hits - 1u;
+        }
+        while (ties != 0u && pos.y < p.k) {
+            const uint i = begin + uint(findLSB(ties));
+            emit(pos.y++, threshold, column_at(i));
+            ties &= ties - 1u;
+        }
+        return true;
+    }
+    for (uint i = begin; i < end; ++i) {
+        const uint key = key_at(i);
+        if (key > threshold) {
+            emit(pos.x++, key, column_at(i));
+        } else if (key == threshold && pos.y < p.k) {
+            emit(pos.y++, key, column_at(i));
+        }
+    }
+    return true;
+}
+
+// The histogram already gives the exact number of keys in the cutoff bin.
+// Write higher keys directly and refine only the cutoff bin in shared memory.
+void refine(uint tid, uint cutoff_bin, uint shift, uint need) {
+    for (uint i = tid; i < width; i += BLOCK_SIZE) {
+        const uint key = key_at(i);
+        const uint high = key >> shift;
+        if (high > cutoff_bin) {
+            emit(atomicAdd(written, 1u), key, column_at(i));
+        } else if (high == cutoff_bin) {
+            candidates[atomicAdd(candidate_count, 1u)] = uvec2(key, column_at(i));
+        }
+    }
+    barrier();
+
+    // Break ties by column so the order of the atomic insertions does not affect the result.
+    if (tid < tied) {
+        const uvec2 item = candidates[tid];
+        uint rank = 0u;
+        for (uint i = 0u; i < tied; ++i) {
+            const uvec2 other = candidates[i];
+            rank += uint(other.x > item.x || (other.x == item.x && other.y < item.y));
+        }
+        if (rank < need) {
+            emit(p.k - need + rank, item.x, item.y);
+        }
+    }
+}
+
+bool try_masked_cutoff(uint tid) {
+    // If masked entries fill the tail, try -inf as the cutoff. Check both counts
+    // before writing anything, as the row may still contain k finite values.
+    const uint neg_inf = 0x007fffffu;
+    bool probe;
+    if (SPARSE) {
+        // A small k requires almost all columns to be masked.
+        const uint i = gl_SubgroupInvocationID * (width / SUBGROUP_SIZE);
+        probe = subgroupAdd(uint(key_at(i) != neg_inf)) <= SUBGROUP_SIZE / 4u;
+    } else {
+        probe = (key_at(width - 1u) == neg_inf || key_at(0u) == neg_inf) &&
+                (key_at(width / 4u) == neg_inf || key_at(width - 1u - width / 4u) == neg_inf) &&
+                (key_at(width / 3u) == neg_inf || key_at(width / 2u) == neg_inf);
+    }
+    if (probe) {
+        if (compact(tid, neg_inf, 0u, true)) {
+            return true;
+        }
+        barrier();
+    }
+    return false;
+}
+
+uint probe_window(uint tid, out uint initial_shift) {
+    // A narrower window separates nearby maxima for small k.
+    const bool sparse = p.k <= width / 64u;
+    // The merge sees the upper tail of each tile. Estimate the cutoff
+    // density from the original row length.
+    const uint population = MERGE && PREFETCH ? p.ncols : width;
+    initial_shift = WIDE ? 14u :
+                    REFINE ? (sparse ? 14u : 15u) :
+                    MERGE && PREFETCH && p.k <= population / 2048u ? 12u :
+                    p.k <= population / 128u ? 13u :
+                    !TILE && !MERGE && p.k <= width / 48u ? 14u : 16u;
+    // Probe a window of high keys. A miss or a saturated bin restarts at the full radix.
+    if (gl_SubgroupID == 0u) {
+        uint sample_max = 0u;
+        const uint samples = initial_shift < 16u ? 64u : 32u;
+        // Ignore positive infinities only in the sample. They still count in the overflow bin.
+        for (uint i = gl_SubgroupInvocationID; i < samples; i += SUBGROUP_SIZE) {
+            const uint key = key_at(i * (width / samples));
+            sample_max = max(sample_max, SIGNED_WINDOW && key == 0xff800000u ? 0u : key);
+        }
+        sample_max = subgroupMax(sample_max);
+        if (gl_SubgroupInvocationID == 0u) {
+            // For negative scores or infinite outliers the sampled window is often far from the cutoff.
+            const bool probe = sample_max > 0x80000000u && sample_max < 0xff800000u;
+            // Put three quarters of the window below the sample and halve that margin per extra bit of precision.
+            uint margin = 3u * PROBE_BINS / 4u;
+            if (initial_shift < 15u) {
+                margin >>= 15u - initial_shift;
+            } else if (p.k > width / 4u) {
+                // Dense selections put the cutoff farther below the sampled maximum.
+                margin = 15u * PROBE_BINS / 16u;
+            }
+            above = probe ? (sample_max >> initial_shift) - margin : 0u;
+            // Spread negative scores over several exponents and avoid counting masked entries.
+            if (SIGNED_WINDOW && sample_max > 0x007fffffu && sample_max < 0x80000000u) {
+                above = max(sample_max >> NEG_SHIFT, NEG_MARGIN) - NEG_MARGIN;
+            }
+            bucket = 0u;
+            written = 0u;
+            low_bits = 0u;
+            candidate_count = 0u;
+        }
+    }
+    for (uint i = tid; i < PROBE_BINS; i += BLOCK_SIZE) {
+        histogram[i] = 0u;
+    }
+    barrier();
+    const uint anchor = above;
+    // A negative window has a smaller anchor than any positive one (shift <= 16).
+    const bool full_byte = SPARSE && anchor == 0u;
+    if (SIGNED_WINDOW && anchor < (0x80000000u >> NEG_SHIFT)) {
+        initial_shift = NEG_SHIFT;
+    }
+    if (full_byte) {
+        initial_shift = 24u;
+    }
+    if (SPARSE || anchor != 0u) {
+        uint i = tid;
+        // Issue independent loads before the dependent histogram updates.
+        if (WIDE || (PREFETCH && (SPARSE || (TILE && BLOCK_SIZE == 256u)))) {
+            for (; i + 3u * BLOCK_SIZE < width; i += 4u * BLOCK_SIZE) {
+                const uvec4 high = uvec4(key_at(i), key_at(i + BLOCK_SIZE),
+                                        key_at(i + 2u * BLOCK_SIZE), key_at(i + 3u * BLOCK_SIZE)) >> initial_shift;
+                for (uint j = 0u; j < 4u; ++j) {
+                    if (full_byte || high[j] > anchor) {
+                        atomicAdd(histogram[min(high[j] - anchor, PROBE_BINS - 1u)], 1u);
+                    }
+                }
+            }
+        }
+        for (; i < width; i += BLOCK_SIZE) {
+            const uint high = key_at(i) >> initial_shift;
+            if (full_byte || high > anchor) {
+                atomicAdd(histogram[min(high - anchor, PROBE_BINS - 1u)], 1u);
+            }
+        }
+        find_bucket(p.k, PROBE_BINS);
+    }
+    return anchor;
+}
+
+void select_row(uint tid) {
+    if (MAX_ONLY || p.k == 1u) {
+        select_max(tid);
+        return;
+    }
+
+    if (try_masked_cutoff(tid)) {
+        return;
+    }
+
+    uint initial_shift;
+    const uint anchor = probe_window(tid, initial_shift);
+    uint threshold = 0u;
+    uint need = p.k;
+    int shift = 24;
+    bool whole = false;
+    uint prefix = 0u;
+    // Both edge bins are exact when the histogram covers the full byte.
+    const bool full_byte = SPARSE && anchor == 0u;
+    if (full_byte || (bucket != 0u && bucket != PROBE_BINS - 1u)) {
+        threshold = (anchor + bucket) << initial_shift;
+        prefix = 0xffffffffu << initial_shift;
+        need -= above;
+        whole = need == tied;
+        if (!whole && tied <= (REFINE ? CAPACITY : EARLY_LIMIT)) {
+            refine(tid, anchor + bucket, initial_shift, need);
+            return;
+        }
+        // Resume at the next byte containing unresolved bits. Overlapping bits are fixed by prefix.
+        shift = full_byte ? 16 : 8;
+        if (SIGNED_WINDOW && initial_shift == NEG_SHIFT) {
+            shift = 16;
+        }
+    }
+    uint remaining_bits = 0u;
+    for (; shift >= 0 && !whole; shift -= 8) {
+        if (tid < BINS) {
+            histogram[tid] = 0u;
+        }
+        barrier();
+        uint residue = 0u;
+        uint last = BINS;
+        uint count = 0u;
+        for (uint i = tid; i < width; i += BLOCK_SIZE) {
+            const uint key = key_at(i);
+            if ((key & prefix) == threshold) {
+                residue |= key;
+                const uint b = (key >> uint(shift)) & (BINS - 1u);
+                if (b != last) {
+                    if (count != 0u) {
+                        atomicAdd(histogram[last], count);
+                    }
+                    last = b;
+                    count = 0u;
+                }
+                ++count;
+            }
+        }
+        if (count != 0u) {
+            atomicAdd(histogram[last], count);
+        }
+        if (shift == 8) {
+            const uint bits = subgroupOr(residue) & 255u;
+            if (gl_SubgroupInvocationID == 0u && bits != 0u) {
+                atomicOr(low_bits, bits);
+            }
+        }
+        find_bucket(need, BINS);
+        threshold |= bucket << uint(shift);
+        prefix = 0xffffffffu << uint(shift);
+        need -= above;
+        whole = need == tied;
+        if (shift == 8 && low_bits == 0u) {
+            break;
+        }
+        if (shift == 8 && tied <= EARLY_LIMIT && tied < width) {
+            remaining_bits = 8u;
+            break;
+        }
+    }
+
+    if (!whole && tied == width) {
+        // All scores tie. In a merge the first k entries are the first tile's winners.
+        for (uint i = tid; i < p.k; i += BLOCK_SIZE) {
+            emit(i, threshold, column_at(i));
+        }
+        return;
+    }
+    if (!whole && tied <= CAPACITY) {
+        refine(tid, threshold >> remaining_bits, remaining_bits, need);
+        return;
+    }
+    if (!whole && !MERGE) {
+        compact(tid, threshold, need, false);
+        return;
+    }
+
+    scatter(tid, threshold, whole, need);
+}
+
+void main() {
+    const uint tid = gl_SubgroupID * SUBGROUP_SIZE + gl_SubgroupInvocationID;
+    const uint tile = gl_WorkGroupID.x;
+    const uint extra = p.ncols - p.ntiles * p.tile_width;
+    start = tile * p.tile_width + min(tile, extra);
+    width = MERGE ? p.ntiles * p.k : p.tile_width + uint(tile < extra);
+    for (uint row = gl_WorkGroupID.y; row < p.nrows; row += gl_NumWorkGroups.y) {
+        base = MERGE ? row * width : row * p.ncols + start;
+        output_base = (TILE ? row * p.ntiles + tile : row) * p.k;
+        select_row(tid);
+        if (row + gl_NumWorkGroups.y < p.nrows) {
+            barrier();
+        }
+    }
+}

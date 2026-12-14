@@ -7,6 +7,7 @@
 #extension GL_KHR_shader_subgroup_shuffle : enable
 
 #include "types.glsl"
+#include "topk_key.glsl"
 
 layout(constant_id = 0) const int BLOCK_SIZE = 1024;
 layout(constant_id = 1) const int SUBGROUP_SIZE = 32;
@@ -31,7 +32,7 @@ layout (push_constant) uniform parameter {
     uint last_pass;
 } p;
 
-// pairs of (gid, value)
+// Pairs of (original column, sortable key)
 shared ivec2 dst_row[BLOCK_SIZE];
 
 shared int counts[SUBGROUP_SIZE];
@@ -40,39 +41,19 @@ shared uint sh_total;
 shared uint offset_partials[BLOCK_SIZE / SUBGROUP_SIZE];
 shared uint eq_min_partials[BLOCK_SIZE / SUBGROUP_SIZE];
 
-// Map float values to uint such that comparisons still work.
-// Positive values set the high bit, negative values are inverted.
-// +0.0 -> 0x80000000, -0.0 -> 0x7FFFFFFF are in the correct places.
-uint f2ui(float x) {
-    uint y = floatBitsToUint(x);
-    if ((y & 0x80000000) != 0) {
-        y ^= ~0;
-    } else {
-        y |= 0x80000000;
-    }
-    return y;
-}
-
 void topk(const uint row) {
-    const int tid = int(gl_LocalInvocationID.x);
-
-    // initialize indices
-    if (gl_GlobalInvocationID.x < p.ncols_input) {
+    // Use the same logical lane order for the input and the ballot prefix scans.
+    const int tid = int(gl_SubgroupID * SUBGROUP_SIZE + gl_SubgroupInvocationID);
+    const uint col = gl_WorkGroupID.x * BLOCK_SIZE + uint(tid);
+    if (col < p.ncols_input) {
+        const uint offset = row * p.ncols_input + col;
         if (p.first_pass != 0) {
-            const uint row_offset = row * p.ncols_input;
-            // NaN ranks lowest, like -inf, so that every value has a place in
-            // the ordering the search below counts
-            float a = float(data_a[row_offset + gl_GlobalInvocationID.x]);
-            if (isnan(a)) {
-                a = uintBitsToFloat(0xFF800000);
-            }
-            dst_row[tid] = ivec2(gl_GlobalInvocationID.x, floatBitsToInt(a));
+            dst_row[tid] = ivec2(col, topk_key(floatBitsToUint(data_a[offset])));
         } else {
-            const uint row_offset = row * p.ncols_input;
-            dst_row[tid] = data_s[row_offset + gl_GlobalInvocationID.x];
+            dst_row[tid] = data_s[offset];
         }
     } else {
-        dst_row[tid] = ivec2(p.orig_ncols, 0xFF800000); // -inf
+        dst_row[tid] = ivec2(p.orig_ncols, 0);
     }
     barrier();
 
@@ -82,10 +63,7 @@ void topk(const uint row) {
             if (tid < s) {
                 ivec2 a = dst_row[tid];
                 ivec2 b = dst_row[tid + s];
-                // compare as floats: the bit patterns of negative values
-                // order the other way as integers
-                if (a.x >= p.orig_ncols ||
-                    b.x < p.orig_ncols && intBitsToFloat(b.y) > intBitsToFloat(a.y)) {
+                if (uint(b.y) > uint(a.y) || (a.y == b.y && b.x < a.x)) {
                     dst_row[tid] = b;
                 }
             }
@@ -104,7 +82,7 @@ void topk(const uint row) {
         uint mask = ((1 << SUBGROUP_SIZE_LOG2) - 1) << shift;
 
         // The current range, [range_min, range_max). It starts as every value
-        // (+inf maps to 0xFF800000 and NaN was replaced by -inf), so the
+        // (+inf maps to 0xFF800000 and NaNs rank below -inf), so the
         // buckets always hold at least limit values.
         uint range_min = 0;
         uint range_max = 0xFFFFFFFF;
@@ -120,9 +98,8 @@ void topk(const uint row) {
             }
             barrier();
             // Count how many values are in each bucket.
-            if (tid < p.ncols_input) {
-                float y = intBitsToFloat(dst_row[tid].y);
-                uint fy = f2ui(y);
+            if (col < p.ncols_input) {
+                uint fy = uint(dst_row[tid].y);
                 if (fy >= range_min && fy < range_max) {
                     uint bucket = (fy & mask) >> shift;
                     atomicAdd(counts[bucket], 1);
@@ -171,12 +148,11 @@ void topk(const uint row) {
         // We need to compact these values to the start of the dst_row array.
         // Have each subgroup count how many items it'll store, so other
         // subgroups can compute their base offset.
-        // Values strictly greater than range_min must be stored. For values equal
-        // to range_min, there can be ties and it's possible we'll need to store
-        // an arbitrary subset of them.
+        // Each pass preserves the input order within equal keys. The first ties
+        // in the ballot scan therefore have the smallest original columns.
         // If total == p.k, have a fast path where we don't need to handle ties.
         if (total == p.k) {
-            bool top = f2ui(intBitsToFloat(v.y)) >= range_min;
+            bool top = uint(v.y) >= range_min;
             uvec4 b = subgroupBallot(top);
             uint bit_count = subgroupBallotBitCount(b);
             if ((tid % SUBGROUP_SIZE) == 0) {
@@ -197,8 +173,8 @@ void topk(const uint row) {
                 dst_row[out_idx + bit_count_ex] = v;
             }
         } else {
-            bool top = f2ui(intBitsToFloat(v.y)) > range_min;
-            bool eq_min = f2ui(intBitsToFloat(v.y)) == range_min;
+            bool top = uint(v.y) > range_min;
+            bool eq_min = uint(v.y) == range_min;
             uvec4 b_top = subgroupBallot(top);
             uvec4 b_eq_min = subgroupBallot(eq_min);
             uint bit_count_top = subgroupBallotBitCount(b_top);
@@ -238,7 +214,7 @@ void topk(const uint row) {
 
     if (tid < p.k) {
         if (p.last_pass != 0) {
-            if (gl_GlobalInvocationID.x < p.ncols_input) {
+            if (col < p.ncols_input) {
                 const uint row_offset = row * p.k;
                 data_d[row_offset + tid] = dst_row[tid].x;
             }
@@ -255,6 +231,9 @@ void main() {
     uint row = gl_WorkGroupID.y;
     while (row < p.nrows) {
         topk(row);
-        row += gl_WorkGroupSize.y * gl_NumWorkGroups.y;
+        row += gl_NumWorkGroups.y;
+        if (row < p.nrows) {
+            barrier();
+        }
     }
 }

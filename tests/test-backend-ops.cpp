@@ -35,6 +35,7 @@
 #include <fstream>
 #include <memory>
 #include <mutex>
+#include <numeric>
 #include <random>
 #include <regex>
 #include <set>
@@ -9244,6 +9245,64 @@ struct test_argsort : public test_case {
 };
 
 // GGML_OP_TOP_K
+static double top_k_tie_error(const ggml_tensor * tensor, const float * src, int64_t cols, int k,
+                              const float * a, const float * b, size_t n) {
+    const ggml_backend_dev_t dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(tensor->buffer));
+    const ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+    const bool stable = reg && strcmp(ggml_backend_reg_name(reg), "Vulkan") == 0;
+    double diff = 0.0f;
+
+    GGML_ASSERT(n == (size_t)(ggml_nrows(tensor) * k));
+
+    std::vector<int32_t> ia(k);
+    std::vector<int32_t> ib(k);
+    std::vector<float> asrc(k);
+    std::vector<float> bsrc(k);
+    for (int64_t r = 0; r < ggml_nrows(tensor); r++) {
+        // Convert indices for the row back to integer
+        for (int64_t c = 0; c < k; c++) {
+            const float x = a[r * k + c];
+            const float y = b[r * k + c];
+            if (x < 0 || x >= cols || y < 0 || y >= cols || x != std::floor(x) || y != std::floor(y)) {
+                return 1.0;
+            }
+            ia[c] = int32_t(x);
+            ib[c] = int32_t(y);
+        }
+        // The src values for each row should match.
+        for (int64_t c = 0; c < k; c++) {
+            asrc[c] = src[r * cols + ia[c]];
+            bsrc[c] = src[r * cols + ib[c]];
+        }
+        diff += jdst(asrc.data(), bsrc.data(), k);
+        // There should be no duplicate indices
+        std::sort(ia.begin(), ia.end());
+        std::sort(ib.begin(), ib.end());
+        if (std::adjacent_find(ia.begin(), ia.end()) != ia.end() ||
+            std::adjacent_find(ib.begin(), ib.end()) != ib.end()) {
+            return 1.0;
+        }
+
+        // Vulkan selects the lowest columns at the cutoff. The CPU may choose other ties.
+        if (stable) {
+            const float cutoff = *std::min_element(asrc.begin(), asrc.end());
+            const float * row = src + r * cols;
+            const float * next = row;
+            for (int32_t col : ia) {
+                if (row[col] != cutoff) {
+                    continue;
+                }
+                if (std::find(next, row + col, cutoff) != row + col) {
+                    printf("skipped an earlier tie in row %" PRId64 " before column %d ", r, col);
+                    return 1.0;
+                }
+                next = row + col + 1;
+            }
+        }
+    }
+    return diff;
+}
+
 struct test_top_k : public test_case {
     const ggml_type type;
     const std::array<int64_t, 4> ne;
@@ -9307,37 +9366,7 @@ struct test_top_k : public test_case {
 
             ggml_backend_tensor_get(input, src.data(), 0, ggml_nelements(input) * ggml_type_size(type));
 
-            double diff = 0.0f;
-
-            GGML_ASSERT(n == (size_t)(ggml_nrows(input) * k));
-            int64_t cols = input->ne[0];
-            std::vector<int32_t> ia(k);
-            std::vector<int32_t> ib(k);
-            std::vector<float> asrc(k);
-            std::vector<float> bsrc(k);
-            for (int64_t r = 0; r < ggml_nrows(input); r++) {
-                // Convert indices for the row back to integer
-                for (int64_t c = 0; c < k; c++) {
-                    ia[c] = (int32_t)a[r * k + c];
-                    ib[c] = (int32_t)b[r * k + c];
-                }
-                // The src values for each row should match.
-                for (int64_t c = 0; c < k; c++) {
-                    asrc[c] = src[r * cols + ia[c]];
-                    bsrc[c] = src[r * cols + ib[c]];
-                }
-                diff += jdst(asrc.data(), bsrc.data(), k);
-                // There should be no duplicate indices
-                std::sort(ia.begin(), ia.end());
-                std::sort(ib.begin(), ib.end());
-                if (std::adjacent_find(ia.begin(), ia.end()) != ia.end()) {
-                    diff += 1;
-                }
-                if (std::adjacent_find(ib.begin(), ib.end()) != ib.end()) {
-                    diff += 1;
-                }
-            }
-            return diff;
+            return top_k_tie_error(input, src.data(), input->ne[0], k, a, b, n);
         } else {
             std::vector<int32_t> ia(n);
             std::vector<int32_t> ib(n);
@@ -9389,6 +9418,34 @@ struct test_top_k : public test_case {
                 ggml_backend_tensor_set(t, data.data(), r * t->nb[1], t->ne[0] * sizeof(float));
             }
         }
+    }
+};
+
+// Force ties across the cutoff, including winners from the end of the row.
+struct test_top_k_cutoff : public test_top_k {
+    test_top_k_cutoff(int cols, int k, int rows = 4) : test_top_k(GGML_TYPE_F32, {cols, rows, 1, 1}, k, true) {}
+
+    std::string vars() override {
+        return test_top_k::vars() + ",cutoff=1";
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        GGML_UNUSED(ctx);
+        const int64_t cols = ne[0];
+        std::vector<float> data(ne[1] * cols);
+        for (int64_t r = 0; r < ne[1]; ++r) {
+            float * row = data.data() + r * cols;
+            for (int64_t i = 0; i < cols; ++i) {
+                const bool high = r % 4 == 2 ? (i + 1) % (2 * cols / k) == 0 : i >= cols - k / 2;
+                switch (r % 4) {
+                    case 0: row[i] = -1.0f; break;
+                    case 1: row[i] = high ? 1.0f : (i % 3 == 0 ? -1.0f : 0.0f); break;
+                    case 2: row[i] = high ? 1.0f : (i % 2 == 0 ? -0.0f : +0.0f); break;
+                    case 3: row[i] = high ? 1.0f : -INFINITY; break;
+                }
+            }
+        }
+        ggml_backend_tensor_set(input, data.data(), 0, ggml_nbytes(input));
     }
 };
 
@@ -9626,6 +9683,39 @@ struct test_topk_qsa : public test_case {
             diff += std::fabs(a[i] - ia[i]) + std::fabs(b[i] - ib[i]);
         }
         return diff + jdst(ia.data(), ib.data(), n);
+    }
+};
+
+// Exercise both a contiguous cutoff run and ties separated by unmasked cells.
+struct test_topk_qsa_cutoff : public test_topk_qsa {
+    test_topk_qsa_cutoff() : test_topk_qsa(64, 4096, 2, 2, 2051, true) {}
+
+    std::vector<float> scores;
+
+    void initialize_tensors(ggml_context * ctx) override {
+        std::vector<int32_t> cells(n_kv * n_stream);
+        for (int64_t i = 0; i < n_kv * n_stream; ++i) {
+            cells[i] = int32_t((i % n_kv) * n_blocks / n_kv);
+        }
+        std::vector<float> blocks(n_blocks * n_tps * n_stream);
+        std::iota(blocks.begin(), blocks.end(), 1.0f);
+        scores.resize(n_kv * n_tps * n_stream);
+        std::vector<ggml_fp16_t> mask(scores.size());
+        for (int64_t r = 0; r < n_tps * n_stream; ++r) {
+            for (int64_t i = 0; i < n_kv; ++i) {
+                // Row zero cuts through a block of finite scores. Other rows cut through masked cells.
+                const bool keep = r == 0 || (r % 2 == 0 ? i >= n_kv - 512 : (i + r) % 3 == 0);
+                scores[r * n_kv + i] = keep ? blocks[r * n_blocks + cells[i]] : -INFINITY;
+                mask[r * n_kv + i] = ggml_fp32_to_fp16(keep ? 0.0f : -INFINITY);
+            }
+        }
+        ggml_backend_tensor_set(ggml_get_tensor(ctx, "cell_blk"), cells.data(), 0, cells.size() * sizeof(int32_t));
+        ggml_backend_tensor_set(ggml_get_tensor(ctx, "score"), blocks.data(), 0, blocks.size() * sizeof(float));
+        ggml_backend_tensor_set(ggml_get_tensor(ctx, "kq_mask"), mask.data(), 0, mask.size() * sizeof(ggml_fp16_t));
+    }
+
+    double err(const float * a, const float * b, size_t n) override {
+        return top_k_tie_error(out, scores.data(), n_kv, width, a, b, n);
     }
 };
 
@@ -16001,6 +16091,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {n, 2, 1, 3}, k, true));
         }
     }
+    test_cases.emplace_back(new test_top_k_cutoff(31, 1));
+    test_cases.emplace_back(new test_top_k_cutoff(97, 13));
+    test_cases.emplace_back(new test_top_k_cutoff(255, 40, 1));
+    test_cases.emplace_back(new test_top_k_cutoff(255, 254, 1));
+    test_cases.emplace_back(new test_top_k_cutoff(1025, 512));
+    test_cases.emplace_back(new test_top_k_cutoff(8192, 32, 128));
+    test_cases.emplace_back(new test_top_k_cutoff(8192, 2051));
+    test_cases.emplace_back(new test_top_k_cutoff(65537, 1));
+    test_cases.emplace_back(new test_top_k_cutoff(65537, 513));
+    test_cases.emplace_back(new test_top_k_cutoff(2097153, 4, 2));
     for (int k : {1, 10, 40}) {
         test_cases.emplace_back(new test_top_k_inf({4096, 2, 1, 1}, k));
         test_cases.emplace_back(new test_top_k_inf({248320, 1, 1, 1}, k));
@@ -16055,6 +16155,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, { 1100, 33000, 1, 1 }, 16));
 
     // qwen4exp QSA indexer top-k fusion (get_rows + f16 mask + top_k)
+    test_cases.emplace_back(new test_topk_qsa_cutoff());
     test_cases.emplace_back(new test_topk_qsa(512,  2048,  1, 1, 1500));
     test_cases.emplace_back(new test_topk_qsa(512,  2048,  2, 1, 1500));
     test_cases.emplace_back(new test_topk_qsa(256,  2048,  4, 2, 2000));

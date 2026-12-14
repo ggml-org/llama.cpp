@@ -1,0 +1,126 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+#include "topk_key.glsl"
+
+layout(local_size_x = 128) in;
+layout(constant_id = 0) const bool EIGHT_KEYS = false;
+layout(binding = 0) readonly buffer A { uint src[]; };
+layout(binding = 1) writeonly buffer D { uint dst[]; };
+
+layout(push_constant) uniform parameter {
+    uint ncols;
+    uint k;
+    uint nrows;
+} p;
+
+uint load_key(uint row, uint col) {
+    if (col >= p.ncols) {
+        return 0u;
+    }
+    return topk_key(src[row * p.ncols + col]);
+}
+
+uint first_match(uvec4 keys, uvec4 cols, uint best) {
+    return keys.x == best ? cols.x : keys.y == best ? cols.y :
+           keys.z == best ? cols.z : keys.w == best ? cols.w : 0xffffffffu;
+}
+
+void main() {
+    if (p.k == p.ncols) {
+        const uint total = p.ncols * p.nrows;
+        for (uint block = gl_WorkGroupID.x; block <= (total - 1u) / gl_WorkGroupSize.x; block += gl_NumWorkGroups.x) {
+            const uint i = block * gl_WorkGroupSize.x + gl_LocalInvocationID.x;
+            if (i < total) {
+                dst[i] = i % p.ncols;
+            }
+        }
+        return;
+    }
+
+    // Each subgroup owns a short row. Use zero for inactive lanes and one for NaNs.
+    const uint lane = gl_SubgroupInvocationID;
+    for (uint row = gl_WorkGroupID.x * gl_NumSubgroups + gl_SubgroupID; row < p.nrows; row += gl_NumWorkGroups.x * gl_NumSubgroups) {
+        if (!EIGHT_KEYS && (p.k == 1u || p.ncols <= gl_SubgroupSize)) {
+            uint key = 0u;
+            uint index = 0xffffffffu;
+            for (uint col = lane; col < p.ncols; col += gl_SubgroupSize) {
+                const uint candidate = load_key(row, col);
+                if (candidate > key) {
+                    key = candidate;
+                    index = col;
+                }
+            }
+            for (uint i = 0u; i < p.k; ++i) {
+                const uint best = subgroupMax(key);
+                const uint col = subgroupMin(key == best ? index : 0xffffffffu);
+                if (index == col) {
+                    dst[row * p.k + i] = col;
+                    key = 0u;
+                }
+            }
+        } else {
+            // The prefix scan below ranks equal keys by lane, then by vector component.
+            const uvec4 cols = 4u * lane + uvec4(0, 1, 2, 3);
+            uvec4 keys = uvec4(load_key(row, cols.x), load_key(row, cols.y),
+                               load_key(row, cols.z), load_key(row, cols.w));
+            if (!EIGHT_KEYS && p.k > 4u) {
+                // Resolve the cutoff one bit at a time with all keys resident in registers.
+                // Each lane supplies one maximum, so their minimum bounds the top subgroup.
+                const uint local_max = max(max(keys.x, keys.y), max(keys.z, keys.w));
+                const uint lower = p.k <= gl_SubgroupSize ? subgroupMin(local_max) : 0u;
+                const uint upper = subgroupMax(local_max);
+                const uint first = 1u << uint(max(findMSB(upper ^ lower), 0));
+                uint cutoff = lower & ~(first | (first - 1u));
+                for (uint bit = first; bit != 0u; bit >>= 1u) {
+                    const uint probe = cutoff | bit;
+                    const uvec4 hit = uvec4(greaterThanEqual(keys, uvec4(probe)));
+                    const uint count = subgroupAdd(hit.x + hit.y + hit.z + hit.w);
+                    if (count >= p.k) {
+                        cutoff = probe;
+                    }
+                    if (count == p.k) {
+                        break;
+                    }
+                }
+                const uvec4 gt = uvec4(greaterThan(keys, uvec4(cutoff)));
+                const uvec4 eq = uvec4(equal(keys, uvec4(cutoff)));
+                const uint greater = gt.x + gt.y + gt.z + gt.w;
+                uvec2 pos = subgroupExclusiveAdd(uvec2(greater, eq.x + eq.y + eq.z + eq.w));
+                pos.y += subgroupAdd(greater);
+                for (uint i = 0u; i < 4u; ++i) {
+                    if (keys[i] > cutoff) {
+                        dst[row * p.k + pos.x++] = cols[i];
+                    } else if (keys[i] == cutoff && pos.y < p.k) {
+                        dst[row * p.k + pos.y++] = cols[i];
+                    }
+                }
+                continue;
+            }
+            // For small k, keep a second vector in registers instead of building a histogram.
+            const uvec4 next = cols + 4u * gl_SubgroupSize;
+            uvec4 more = uvec4(0u);
+            if (EIGHT_KEYS) {
+                more = uvec4(load_key(row, next.x), load_key(row, next.y),
+                             load_key(row, next.z), load_key(row, next.w));
+            }
+            for (uint i = 0u; i < p.k; ++i) {
+                const uvec4 high = EIGHT_KEYS ? max(keys, more) : keys;
+                const uint best = subgroupMax(max(max(high.x, high.y), max(high.z, high.w)));
+                uint index = first_match(keys, cols, best);
+                if (EIGHT_KEYS) {
+                    index = min(index, first_match(more, next, best));
+                }
+                const uint col = subgroupMin(index);
+                if (index == col) {
+                    dst[row * p.k + i] = col;
+                }
+                keys = mix(keys, uvec4(0), equal(cols, uvec4(col)));
+                if (EIGHT_KEYS) {
+                    more = mix(more, uvec4(0), equal(next, uvec4(col)));
+                }
+            }
+        }
+    }
+}

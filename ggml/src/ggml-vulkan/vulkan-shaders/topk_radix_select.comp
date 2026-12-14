@@ -8,6 +8,7 @@
 #endif
 
 #include "types.glsl"
+#include "topk_key.glsl"
 
 layout(constant_id = 0) const int BLOCK_SIZE = 1024;
 layout(constant_id = 1) const int QSA = 0; // 1: fuse the qwen4 QSA indexer gather + f16 mask
@@ -23,7 +24,7 @@ layout (binding = 0) readonly buffer A  {float     data_a[];};   // input values
 layout (binding = 1) writeonly buffer D {int       data_d[];};   // [k, ...]
 layout (binding = 2) readonly buffer CB {int       cell_blk[];}; // QSA: cell->block map [n_kv, n_stream]
 layout (binding = 3) readonly buffer M  {float16_t mask[];};     // QSA: raw f16 kq_mask [n_kv, n_tps, n_stream]
-layout (binding = 4) buffer S           {float     scratch[];};  // QSA: [nrows, n_kv] gathered inputs
+layout (binding = 4) buffer S           {uint      scratch[];};  // QSA: [nrows, n_kv] sortable keys
 
 layout (push_constant) uniform parameter {
     uint ncols;
@@ -43,22 +44,13 @@ shared uint sh_bucket;
 shared uint sh_above;
 shared uint sh_tied;
 shared uint out_count;
+shared uint first_tie;
+shared uint last_tie;
 #if USE_SUBGROUPS
 shared uint sg_tied[NUM_SUBGROUPS];
 #else
 shared uint tie_scan[2 * BLOCK_SIZE];
 #endif
-
-// order-preserving float -> uint mapping
-uint f2ui(float x) {
-    uint y = floatBitsToUint(x);
-    if ((y & 0x80000000u) != 0u) {
-        y ^= 0xFFFFFFFFu;
-    } else {
-        y |= 0x80000000u;
-    }
-    return y;
-}
 
 // QSA element i of row (t,s): score[cell_blk[i,s], t, s] + mask[i,t,s]
 float gather(uint row, uint i) {
@@ -70,24 +62,34 @@ float gather(uint row, uint i) {
     return a + m;
 }
 
-float load(uint row, uint i, bool first) {
+uint load_key(uint row, uint i, bool first) {
     if (QSA == 0) {
-        return data_a[row * p.ncols + i];
+        return topk_key(floatBitsToUint(data_a[row * p.ncols + i]));
     }
-    // materialize the scattered gather on the first pass and reuse it after; each
-    // invocation only touches its own scratch entries, so no barrier is needed
+    // Each invocation reads only its own scratch entries.
     const uint off = row * p.ncols + i;
     if (first) {
-        const float v = gather(row, i);
+        const uint v = topk_key(floatBitsToUint(gather(row, i)));
         scratch[off] = v;
         return v;
     }
     return scratch[off];
 }
 
+// A compacted tie range can cross invocation boundaries. Read the input
+// directly here to keep scratch private to the invocation that gathered it.
+bool is_tie(uint row, uint i, uint threshold) {
+    const float value = QSA != 0 ? gather(row, i) : data_a[row * p.ncols + i];
+    return topk_key(floatBitsToUint(value)) == threshold;
+}
+
 // one workgroup per row: radix-select the K-th largest, then compact it plus enough ties
 void topk(const uint row) {
+#if USE_SUBGROUPS
+    const uint tid = gl_SubgroupID * SUBGROUP_SIZE + gl_SubgroupInvocationID;
+#else
     const uint tid = gl_LocalInvocationID.x;
+#endif
     const uint ncols = p.ncols;
     const uint row_out = row * p.k;
 
@@ -109,7 +111,7 @@ void topk(const uint row) {
             uint keys[UNROLL];
             [[unroll]] for (uint u = 0; u < UNROLL; ++u) {
                 const uint i = i0 + u * BLOCK_SIZE;
-                keys[u] = f2ui(load(row, min(i, ncols - 1), first));
+                keys[u] = i < ncols ? load_key(row, i, first) : 0u;
             }
             [[unroll]] for (uint u = 0; u < UNROLL; ++u) {
                 const uint key = keys[u];
@@ -190,26 +192,48 @@ void topk(const uint row) {
 
     if (tid == 0) {
         out_count = 0;
+        first_tie = ncols;
+        last_tie = 0u;
     }
     barrier();
 
+    // Keep coalesced reads over the full row. Only the ties straddling the
+    // cutoff need a second pass in column order.
+    uint first = ncols;
+    uint last = 0u;
+    for (uint i = tid; i < ncols; i += BLOCK_SIZE) {
+        const uint key = load_key(row, i, false);
+        if (key > threshold || (all_ties && key == threshold)) {
+            data_d[row_out + atomicAdd(out_count, 1u)] = int(i);
+        } else if (key == threshold) {
+            first = min(first, i);
+            last = i;
+        }
+    }
     if (all_ties) {
-        for (uint i = tid; i < ncols; i += BLOCK_SIZE) {
-            if (f2ui(load(row, i, false)) >= threshold) {
-                data_d[row_out + atomicAdd(out_count, 1u)] = int(i);
-            }
+        return;
+    }
+    if (first < ncols) {
+        atomicMin(first_tie, first);
+        atomicMax(last_tie, last);
+    }
+    barrier();
+
+    const uint length = last_tie - first_tie + 1u;
+    if (length == sh_tied) {
+        // A single run of equal scores can be emitted directly.
+        for (uint i = tid; i < desired; i += BLOCK_SIZE) {
+            data_d[row_out + p.k - desired + i] = int(first_tie + i);
         }
         return;
     }
 
-    // more ties than slots: rank them in invocation order, which does not depend on the scheduling
+    const uint span = (length + BLOCK_SIZE - 1u) / BLOCK_SIZE;
+    const uint begin = first_tie + tid * span;
+    const uint end = min(begin + span, last_tie + 1u);
     uint ct = 0;
-    for (uint i = tid; i < ncols; i += BLOCK_SIZE) {
-        const uint key = f2ui(load(row, i, false));
-        if (key > threshold) {
-            data_d[row_out + atomicAdd(out_count, 1u)] = int(i);
-        }
-        ct += key == threshold ? 1u : 0u;
+    for (uint i = begin; i < end; ++i) {
+        ct += is_tie(row, i, threshold) ? 1u : 0u;
     }
 #if USE_SUBGROUPS
     const uint sg = gl_SubgroupID;
@@ -249,8 +273,8 @@ void topk(const uint row) {
     uint pos = p.k - desired + tie_scan[src + tid] - ct;
 #endif
     const uint pos_end = min(p.k, pos + ct);
-    for (uint i = tid; i < ncols && pos < pos_end; i += BLOCK_SIZE) {
-        if (f2ui(load(row, i, false)) == threshold) {
+    for (uint i = begin; i < end && pos < pos_end; ++i) {
+        if (is_tie(row, i, threshold)) {
             data_d[row_out + pos++] = int(i);
         }
     }
@@ -259,5 +283,8 @@ void topk(const uint row) {
 void main() {
     for (uint row = gl_WorkGroupID.y; row < p.nrows; row += gl_NumWorkGroups.y) {
         topk(row);
+        if (row + gl_NumWorkGroups.y < p.nrows) {
+            barrier();
+        }
     }
 }
