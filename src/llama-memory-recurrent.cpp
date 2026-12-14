@@ -724,6 +724,10 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
                 orig_cell.seq_id.erase(seq_id);
                 empty_cell.seq_id.insert(seq_id); // will be overwritten
                 GGML_ASSERT(!orig_cell.is_empty()); // has at least one remaining seq_id
+            } else if (mamba_replay_window) {
+                // A slot move can leave a cleared row with a valid source and stale counts.
+                empty_cell.rs_pend    = 0;
+                empty_cell.mamba_pend = 0;
             }
             seq_meta.tail = next_empty_cell;
             // find next empty cell

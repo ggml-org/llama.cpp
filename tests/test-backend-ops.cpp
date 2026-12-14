@@ -6143,7 +6143,7 @@ struct test_ssm_scan_replay_verify : public test_ssm_scan_replay_error {
         ggml_tensor * current[] = { x, ggml_softplus(ctx, dt), B };
         for (int i = 0; i < 3; ++i) {
             const int64_t width = history[i]->ne[0]/capacity;
-            auto * rows = ggml_reshape_3d(ctx, ggml_dup(ctx, history[i]), width, capacity, n_seqs);
+            auto * rows = ggml_reshape_3d(ctx, history[i], width, capacity, n_seqs);
             auto * src  = ggml_reshape_3d(ctx, current[i], width, n_seq_tokens, n_seqs);
             history[i] = ggml_reshape_2d(ctx, ggml_set_rows(ctx, rows, src, indices), width*capacity, n_seqs);
         }

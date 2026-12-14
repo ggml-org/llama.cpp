@@ -204,12 +204,13 @@ struct case_mamba_replay : ctx_test {
         constexpr llama_pos n_prompt = 8;
         constexpr llama_pos n_stage  = 5;
         ctx_opts opts;
-        opts.n_ctx     = 512;
-        opts.n_batch   = 16;
-        opts.n_ubatch  = 16;
-        opts.n_seq_max = 2;
-        opts.n_rs_seq  = n_stage - 1;
-        opts.fill      = mr.fill;
+        opts.n_ctx      = 512;
+        opts.n_batch    = 16;
+        opts.n_ubatch   = 16;
+        opts.n_seq_max  = 3;
+        opts.kv_unified = 1;
+        opts.n_rs_seq   = n_stage - 1;
+        opts.fill       = mr.fill;
 
         common_params params = mr.params;
         params.use_replayssm = true;
@@ -272,6 +273,19 @@ struct case_mamba_replay : ctx_test {
                             set_seq_state(ctx, 1, flags, long_prefix), "could not restore the pending prefixes");
             }
         }
+
+        // Move sequence 2 across a freed slot. A new sequence must start with no pending rows.
+        auto * ctx = replay.get();
+        CTX_REQUIRE(decode_gen(ctx, n_vocab, 2, 0, 1), "could not fill the last slot");
+        const size_t fresh = llama_state_seq_get_size_ext(ctx, 2, flags);
+        CTX_REQUIRE(llama_memory_seq_rm(llama_get_memory(ctx), 1, -1, -1), "could not free the middle slot");
+        common_batch batch(ctx);
+        batch.add(gen_token(n_vocab, 0, pos[0]), pos[0], 0, false);
+        batch.add(gen_token(n_vocab, 2, 1), 1, 2, false);
+        CTX_REQUIRE(llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0, "slot move failed");
+        CTX_REQUIRE(decode_gen(ctx, n_vocab, 1, 0, 1) && fresh && llama_state_seq_get_size_ext(ctx, 1, flags) == fresh,
+                    "a reused slot inherited pending rows");
+
         // A silent fallback to dense snapshots would also pass the logit comparison.
         other.reset();
         params.use_replayssm = false;
