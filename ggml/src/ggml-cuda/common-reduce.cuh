@@ -176,18 +176,17 @@ static __device__ __forceinline__ half2 warp_reduce_sum(half2 a) {
     static_assert(width > 0 && (width & (width - 1)) == 0, "width must be a power of two");
     static_assert(stride > 0 && (stride & (stride - 1)) == 0, "stride must be a power of two");
     static_assert(width*stride <= 64, "reduction group exceeds maximum warp size");
-#if defined(GGML_USE_HIP)
-    return warp_reduce_sum_impl<half2, width, result, stride>(a);
-#elif defined(FP16_AVAILABLE)
+#ifdef FP16_AVAILABLE
 #pragma unroll
     for (int offset = width*stride/2; offset >= stride; offset >>= 1) {
         a = __hadd2(a, ggml_cuda_shfl_xor(a, offset, width*stride));
     }
     return a;
+
 #else
     NO_DEVICE_CODE;
     return a;
-#endif
+#endif // FP16_AVAILABLE
 }
 
 template<int width = WARP_SIZE>
