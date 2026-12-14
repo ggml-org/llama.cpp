@@ -1341,9 +1341,9 @@ static vk_fa_tuning_params get_fa_tuning_params_scalar(const vk_device& device, 
         result.shmem_staging = 0;
     }
 
-    // With head sizes above 128, 16 rows per workgroup spill registers on Qualcomm and run about
-    // 40x slower; at large KV a single dispatch can then exceed the Windows GPU timeout.
-    if (device->vendor_id == VK_VENDOR_ID_QUALCOMM && (hsk > 128 || hsv > 128)) {
+    // With head sizes above 128, 16 rows per workgroup spill registers on Qualcomm (about 40x slower) and AMD GCN (about 7x slower).
+    // At large KV a single dispatch can then exceed the Windows GPU timeout.
+    if ((device->vendor_id == VK_VENDOR_ID_QUALCOMM || device->architecture == AMD_GCN) && (hsk > 128 || hsv > 128)) {
         result.block_rows = std::min(result.block_rows, 8u);
     }
 
