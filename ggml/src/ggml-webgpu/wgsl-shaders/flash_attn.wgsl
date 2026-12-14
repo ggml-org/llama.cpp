@@ -74,7 +74,7 @@ fn row_head(row: u32, head_start: u32) -> u32 {
 #endif
 }
 
-fn calc_softmax_term(kv_idx: u32, q_tile_row: u32, slope: f32) -> f32 {
+fn calc_softmax_term(kv_idx: u32, q_tile_row: u32, slope: f32, apply_mask: bool) -> f32 {
     var v = select(FLOAT_MIN,
                    f32(inter_shmem[kv_idx + q_tile_row * KV_TILE]) * params.scale,
                    kv_idx < KV_TILE);
@@ -82,9 +82,10 @@ fn calc_softmax_term(kv_idx: u32, q_tile_row: u32, slope: f32) -> f32 {
     v = params.logit_softcap * tanh(v);
 #endif
 #ifdef MASK
-    let mask_val = select(0.0, f32(mask_shmem[q_tile_row * KV_TILE + kv_idx]), kv_idx < KV_TILE);
-    let mask_term = slope * mask_val;
-    v += mask_term;
+    if (apply_mask) {
+        let mask_val = select(0.0, f32(mask_shmem[q_tile_row * KV_TILE + kv_idx]), kv_idx < KV_TILE);
+        v += slope * mask_val;
+    }
 #endif
     return v;
 }
@@ -179,21 +180,28 @@ fn main(@builtin(workgroup_id) wg_id: vec3<u32>,
 
 #ifdef BLK
       if (local_id.x == 0u) {
-          blk_state = 0u;
+          var state = 0u;
           for (var row = 0u; row < Q_TILE; row++) {
               let q_row = q_row_start + row;
               let mask_head = row_head(q_row, head_idx) % params.mask_ne2;
               let blk_batch = (batch_idx % params.mask_ne3) * params.mask_ne2 + mask_head;
               let blk_idx = (blk_batch * params.blk_nblk1 + row_token(q_row)) * params.blk_nblk0 + kv_tile / KV_TILE;
-              if (blk[params.blk_base + blk_idx] != 0u) {
-                  blk_state = 1u;
+              let row_state = blk[params.blk_base + blk_idx];
+              if (row_state == 1u || (row > 0u && row_state != state)) {
+                  state = 1u;
                   break;
               }
+              state = row_state;
           }
+          blk_state = state;
       }
-      if (workgroupUniformLoad(&blk_state) == 0u) {
+      let tile_state = workgroupUniformLoad(&blk_state);
+      if (tile_state == 0u) {
           continue;
       }
+      let apply_mask = tile_state != 2u;
+#else
+      let apply_mask = true;
 #endif
 
       // clear inter_shmem to ensure zero-initialized accumulators
@@ -282,16 +290,17 @@ fn main(@builtin(workgroup_id) wg_id: vec3<u32>,
 
 
 #ifdef MASK
-      // load mask tile into shared memory for this KV block
-      for (var elem_idx = local_id.x; elem_idx < Q_TILE * KV_TILE; elem_idx += WG_SIZE) {
-          let mask_row = elem_idx / KV_TILE;
-          let mask_col = elem_idx % KV_TILE;
-          let global_q_row = q_row_start + mask_row;
-          let global_k_col = kv_tile + mask_col;
-          let mask_in_bounds = global_q_row < q_row_limit && global_k_col < params.seq_len_kv;
-          let mask_head = row_head(global_q_row, head_idx) % params.mask_ne2;
-          let mask_idx = mask_batch_offset + mask_head * params.stride_mask2 + row_token(global_q_row) * params.seq_len_kv + global_k_col;
-          mask_shmem[elem_idx] = select(0.0, mask[mask_idx], mask_in_bounds);
+      if (apply_mask) {
+          for (var elem_idx = local_id.x; elem_idx < Q_TILE * KV_TILE; elem_idx += WG_SIZE) {
+              let mask_row = elem_idx / KV_TILE;
+              let mask_col = elem_idx % KV_TILE;
+              let global_q_row = q_row_start + mask_row;
+              let global_k_col = kv_tile + mask_col;
+              let mask_in_bounds = global_q_row < q_row_limit && global_k_col < params.seq_len_kv;
+              let mask_head = row_head(global_q_row, head_idx) % params.mask_ne2;
+              let mask_idx = mask_batch_offset + mask_head * params.stride_mask2 + row_token(global_q_row) * params.seq_len_kv + global_k_col;
+              mask_shmem[elem_idx] = select(0.0, mask[mask_idx], mask_in_bounds);
+          }
       }
 #endif
 
@@ -316,7 +325,7 @@ fn main(@builtin(workgroup_id) wg_id: vec3<u32>,
           // pass 1: compute final max across the full KV tile in chunks
           for (var kv_offset = 0u; kv_offset < KV_TILE; kv_offset += subgroup_size) {
               let kv_idx = kv_offset + sg_inv_id;
-              let softmax_term = calc_softmax_term(kv_idx, q_tile_row, slope);
+              let softmax_term = calc_softmax_term(kv_idx, q_tile_row, slope, apply_mask);
               final_max = subgroupMax(max(final_max, softmax_term));
           }
 
@@ -324,7 +333,7 @@ fn main(@builtin(workgroup_id) wg_id: vec3<u32>,
           // pass 2: compute exp sum and write P using final_max
           for (var kv_offset = 0u; kv_offset < KV_TILE; kv_offset += subgroup_size) {
               let kv_idx = kv_offset + sg_inv_id;
-              let softmax_term = calc_softmax_term(kv_idx, q_tile_row, slope);
+              let softmax_term = calc_softmax_term(kv_idx, q_tile_row, slope, apply_mask);
               let cur_p = select(0.0,
                                  exp(softmax_term - final_max),
                                  kv_tile + kv_idx < params.seq_len_kv && kv_idx < KV_TILE);
