@@ -2027,9 +2027,11 @@ static const ggml_tensor * ggml_cuda_convert_glu_skip_target(ggml_backend_cuda_c
             break;
         }
     }
-    if (down == nullptr || down->op != GGML_OP_MUL_MAT || (down->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 ||
-            ggml_get_op_params_i32(down, 1) != GGML_HINT_NONE ||
-            (down->type != GGML_TYPE_F32 && down->type != GGML_TYPE_BF16) || down->ne[2] != 1 || down->ne[3] != 1) {
+    // MUL_MAT_ID: the down projection must use the ids of the gate/up, as graph_optimize checked for the scratch
+    const ggml_tensor * ids = glu->src[1]->op == GGML_OP_MUL_MAT_ID ? glu->src[1]->src[2] : nullptr;
+    if (down == nullptr || down->op != (ids ? GGML_OP_MUL_MAT_ID : GGML_OP_MUL_MAT) || (ids && down->src[2] != ids) ||
+            (down->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || ggml_get_op_params_i32(down, 1) != GGML_HINT_NONE ||
+            (down->type != GGML_TYPE_F32 && down->type != GGML_TYPE_BF16) || (!ids && down->ne[2] != 1) || down->ne[3] != 1) {
         return nullptr;
     }
 
@@ -2454,7 +2456,7 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                 fusion_data.glu_limit  = ggml_get_op_params_f32(glu, 3);
                 fusion_data.prec_src1  = ggml_prec_get_src(up, 1);
 
-                cuda_ctx->convert_glu_skip_for = ids ? nullptr : ggml_cuda_convert_glu_skip_target(cuda_ctx, cgraph, i + 2);
+                cuda_ctx->convert_glu_skip_for = ggml_cuda_convert_glu_skip_target(cuda_ctx, cgraph, i + 2);
                 ggml_cuda_mul_mat_q(*cuda_ctx, src0, src1, ids, glu, &fusion_data);
                 cuda_ctx->convert_glu_skip_for = nullptr;
                 fused_mul_mat_vec = true;
@@ -2819,7 +2821,9 @@ static int ggml_cuda_convert_chain_end(const ggml_cgraph * cgraph, int j) {
     return end;
 }
 
-// GLU producers: the GLU of a fused gate/up MMQ writes the MMQ src1 of the quantized down projection that reads it
+// GLU producers: the GLU of a fused gate/up MMQ writes the MMQ src1 of the quantized down projection that reads it.
+// With MUL_MAT_ID the down projection must use the ids of the gate/up: the MMQ src1 is then in the same compact order
+// (sorted by expert, see mm_ids_helper), so the gate/up writes the column of each token slot where the down reads it.
 static void ggml_cuda_convert_add_scratch_glu(ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params, const int device) {
     const int cc = ggml_cuda_info().devices[device].cc;
 
@@ -2827,6 +2831,7 @@ static void ggml_cuda_convert_add_scratch_glu(ggml_cgraph * cgraph, ggml_backend
         int     first;  // the first of the fused gate/up MUL_MATs, the GLU is first + 2
         int     last;   // the last node that may read the converted rows, -1 if none
         int32_t format; // MMQ src1 format of the readers
+        const ggml_tensor * ids; // MUL_MAT_ID: the ids of the gate/up, nullptr for MUL_MAT
     };
     std::unordered_map<const ggml_tensor *, producer_info> producers;
 
@@ -2847,12 +2852,13 @@ static void ggml_cuda_convert_add_scratch_glu(ggml_cgraph * cgraph, ggml_backend
         const ggml_tensor * up   = glu->src[1];
         const bool adjacent = (gate == cgraph->nodes[i] && up == cgraph->nodes[i + 1]) || (gate == cgraph->nodes[i + 1] && up == cgraph->nodes[i]);
         // only checks that do not depend on the batch size, ggml_cuda_mul_mat_q checks the rest
-        if (!adjacent || up == nullptr || up->op != GGML_OP_MUL_MAT || gate->op != GGML_OP_MUL_MAT ||
-                !ggml_cuda_mul_mat_q_fusion_matches(up, gate, glu, device) ||
-                !ggml_is_contiguous(glu) || glu->ne[0] % MATRIX_ROW_PADDING != 0 || glu->ne[2] != 1 || glu->ne[3] != 1) {
+        if (!adjacent || up == nullptr || (up->op != GGML_OP_MUL_MAT && up->op != GGML_OP_MUL_MAT_ID) || gate->op != up->op ||
+                gate->src[2] != up->src[2] || !ggml_cuda_mul_mat_q_fusion_matches(up, gate, glu, device) ||
+                !ggml_is_contiguous(glu) || glu->ne[0] % MATRIX_ROW_PADDING != 0 || glu->ne[3] != 1 ||
+                (up->op == GGML_OP_MUL_MAT && glu->ne[2] != 1)) {
             continue;
         }
-        producers[glu] = { i, -1, -1 };
+        producers[glu] = { i, -1, -1, up->op == GGML_OP_MUL_MAT_ID ? up->src[2] : nullptr };
     }
 
     if (producers.empty()) {
@@ -2861,11 +2867,12 @@ static void ggml_cuda_convert_add_scratch_glu(ggml_cgraph * cgraph, ggml_backend
 
     for (int j = 0; j < cgraph->n_nodes; ++j) {
         const ggml_tensor * node = cgraph->nodes[j];
-        if (node->op != GGML_OP_MUL_MAT || !ggml_is_contiguous(node->src[1])) {
+        if ((node->op != GGML_OP_MUL_MAT && node->op != GGML_OP_MUL_MAT_ID) || !ggml_is_contiguous(node->src[1])) {
             continue;
         }
         auto it = producers.find(ggml_cuda_convert_producer(node->src[1]));
-        if (it == producers.end() || j <= it->second.first + 2 || it->first->ne[0] != node->src[1]->ne[0]) {
+        if (it == producers.end() || j <= it->second.first + 2 || it->first->ne[0] != node->src[1]->ne[0] ||
+                (node->op == GGML_OP_MUL_MAT_ID ? node->src[2] : nullptr) != it->second.ids) {
             continue;
         }
         const int32_t format = ggml_cuda_mmq_convert_format(node, cc);
@@ -2880,7 +2887,8 @@ static void ggml_cuda_convert_add_scratch_glu(ggml_cgraph * cgraph, ggml_backend
         if (info.last < 0) {
             continue;
         }
-        const size_t nbytes = ggml_cuda_mmq_convert_get_layout(info.format, producer->ne[0], producer->ne[1]).nbytes;
+        // MUL_MAT_ID: a column per token slot (ne1 slots of ne2 tokens), MUL_MAT: ne2 == 1
+        const size_t nbytes = ggml_cuda_mmq_convert_get_layout(info.format, producer->ne[0], producer->ne[1]*producer->ne[2]).nbytes;
         ggml_tensor * scratch = params->add_scratch(params->user_data, nbytes, cgraph->nodes[info.first], cgraph->nodes[info.last]);
         const_cast<ggml_tensor *>(producer)->extra = scratch;
         scratch->extra = const_cast<ggml_tensor *>(producer);

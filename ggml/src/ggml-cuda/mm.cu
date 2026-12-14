@@ -594,6 +594,13 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
         fusion.prec_src1 = ggml_prec_get_src(dst, 1);
     }
 
+    // [TAG_CONVERT_SCRATCH] src1 was only written to the convert scratch, which only the MMQ path reads
+    if (ctx.convert_glu_pending == dst) {
+        ggml_cuda_mul_mat_q(ctx, src0, src1, ids, dst, scale_fold ? &fusion : nullptr);
+        GGML_ASSERT(ctx.convert_glu_pending == nullptr && "the down projection of a GLU with an unwritten dst did not read the convert scratch");
+        return scale_fold;
+    }
+
     // [TAG_MUL_MAT_ID_CUDA_GRAPHS]
     if ((src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16) && (dst->type == GGML_TYPE_F32 || dst->type == GGML_TYPE_BF16)) {
         // up to 24 tokens few-row MMQ is faster than MMQ, on DGX Spark also faster than MMVQ
