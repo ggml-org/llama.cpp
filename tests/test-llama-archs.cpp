@@ -211,7 +211,6 @@ static std::vector<llama_token> get_tokens(const uint32_t n_tokens, const uint32
     return ret;
 }
 
-// MoE archs that are also tested with the experts in host memory
 // a CPU buffer type that is not host memory, e.g. experts read from a file on demand
 // the base cannot be dereferenced, so a read through tensor->data crashes; the data is only accessible with set_tensor/get_tensor
 static constexpr uintptr_t NON_HOST_BASE = 0x1000;
@@ -262,6 +261,7 @@ static ggml_backend_buffer_type_t non_host_buffer_type() {
     return &buft;
 }
 
+// MoE archs that are also tested with the experts in host memory
 static bool host_experts_test(const llm_arch arch) {
     switch (arch) {
         case LLM_ARCH_DEEPSEEK2:
@@ -1498,12 +1498,11 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
         std::vector<ggml_backend_dev_t> devs;
         std::string                     label;
         llama_split_mode                split_mode;
-        bool                            host_experts; // keep the experts in host memory, see host_experts_test
+        const llama_model_tensor_buft_override * experts; // where to keep the experts instead of the devices, see host_experts_test
         size_t                          moe_cache_size;
-        bool                            non_host;     // keep the experts in non_host_buffer_type instead
 
-        device_config(std::vector<ggml_backend_dev_t> devs, std::string name, llama_split_mode split_mode, bool host_experts = false, size_t moe_cache_size = 0, bool non_host = false)
-            : devs(std::move(devs)), label(std::move(name)), split_mode(split_mode), host_experts(host_experts), moe_cache_size(moe_cache_size), non_host(non_host) {}
+        device_config(std::vector<ggml_backend_dev_t> devs, std::string name, llama_split_mode split_mode, const llama_model_tensor_buft_override * experts = nullptr, size_t moe_cache_size = 0)
+            : devs(std::move(devs)), label(std::move(name)), split_mode(split_mode), experts(experts), moe_cache_size(moe_cache_size) {}
     };
 
     const llama_model_tensor_buft_override host_experts_overrides[] = {
@@ -1542,7 +1541,7 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
 
         // the ops that use the experts are offloaded to the first device and the scheduler copies the used experts
         if (!devices_meta.empty()) {
-            dev_configs.emplace_back(devices_meta, "Host experts", LLAMA_SPLIT_MODE_LAYER, true);
+            dev_configs.emplace_back(devices_meta, "Host experts", LLAMA_SPLIT_MODE_LAYER, host_experts_overrides);
             max_device_label_length = std::max(max_device_label_length, dev_configs.back().label.length());
         }
 
@@ -1551,17 +1550,17 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
         if (!devices_meta.empty()) {
             const enum ggml_backend_dev_type type = ggml_backend_dev_type(devices_meta[0]);
             if (type == GGML_BACKEND_DEVICE_TYPE_GPU || type == GGML_BACKEND_DEVICE_TYPE_IGPU) {
-                dev_configs.emplace_back(std::vector<ggml_backend_dev_t>{devices_meta[0]}, "MoE cache", LLAMA_SPLIT_MODE_LAYER, true, 1536*1024);
+                dev_configs.emplace_back(std::vector<ggml_backend_dev_t>{devices_meta[0]}, "MoE cache", LLAMA_SPLIT_MODE_LAYER, host_experts_overrides, 1536*1024);
                 max_device_label_length = std::max(max_device_label_length, dev_configs.back().label.length());
                 // room for all the experts that are used, so after the first tokens every lookup is a hit
-                dev_configs.emplace_back(std::vector<ggml_backend_dev_t>{devices_meta[0]}, "MoE cache, no eviction", LLAMA_SPLIT_MODE_LAYER, true, 4096*1024);
+                dev_configs.emplace_back(std::vector<ggml_backend_dev_t>{devices_meta[0]}, "MoE cache, no eviction", LLAMA_SPLIT_MODE_LAYER, host_experts_overrides, 4096*1024);
                 max_device_label_length = std::max(max_device_label_length, dev_configs.back().label.length());
                 // the cache reads the experts with ggml_backend_tensor_get
-                dev_configs.emplace_back(std::vector<ggml_backend_dev_t>{devices_meta[0]}, "MoE cache, non-host", LLAMA_SPLIT_MODE_LAYER, true, 1536*1024, true);
+                dev_configs.emplace_back(std::vector<ggml_backend_dev_t>{devices_meta[0]}, "MoE cache, non-host", LLAMA_SPLIT_MODE_LAYER, non_host_experts_overrides, 1536*1024);
                 max_device_label_length = std::max(max_device_label_length, dev_configs.back().label.length());
                 // each GPU caches the layers assigned to it, the budget is split between the GPUs
                 if (devices_meta.size() > 1) {
-                    dev_configs.emplace_back(devices_meta, "MoE cache, layer split", LLAMA_SPLIT_MODE_LAYER, true, 1536*1024*devices_meta.size());
+                    dev_configs.emplace_back(devices_meta, "MoE cache, layer split", LLAMA_SPLIT_MODE_LAYER, host_experts_overrides, 1536*1024*devices_meta.size());
                     max_device_label_length = std::max(max_device_label_length, dev_configs.back().label.length());
                 }
             }
@@ -1620,10 +1619,10 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
             std::pair<llama_model_ptr, llama_context_ptr> model_and_ctx_cpu;
             std::vector<float> logits_cpu;
             for (device_config & dc : dev_configs) {
-                if (dc.host_experts && (!moe || !host_experts_test(arch))) {
+                if (dc.experts && (!moe || !host_experts_test(arch))) {
                     continue;
                 }
-                const llama_model_tensor_buft_override * overrides = dc.non_host ? non_host_experts_overrides : dc.host_experts ? host_experts_overrides : nullptr;
+                const llama_model_tensor_buft_override * overrides = dc.experts;
 
                 // print test config first; should anything fail during model loading or inference, at least we know which test case caused it
                 LOG(template_row_cfg.c_str(), llama_arch_name(arch), dc.label.c_str(), config_name.c_str());
