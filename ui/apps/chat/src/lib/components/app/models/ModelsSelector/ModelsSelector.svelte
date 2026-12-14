@@ -310,7 +310,14 @@
 	{/if}
 {/snippet}
 
-{#if ms.loading && ms.options.length === 0 && ms.isMultiModel}
+<!-- a server still starting, before any model is known -->
+{#if serverStore.isConnecting && ms.options.length === 0}
+	<div class="flex items-center gap-2 text-caption text-muted-foreground" role="status">
+		<Loader2 class="size-icon-sm animate-spin" />
+
+		Connecting...
+	</div>
+{:else if ms.loading && ms.options.length === 0 && ms.isMultiModel}
 	<div class="flex items-center gap-2 text-caption text-muted-foreground">
 		<Loader2 class="size-icon-sm animate-spin" />
 

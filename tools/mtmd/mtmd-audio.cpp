@@ -457,7 +457,10 @@ static bool log_mel_spectrogram(
 
     const int64_t effective_n_len = n_samples_in / frame_step;
     if (params.norm_per_feature) {
-        GGML_ASSERT(effective_n_len > 1);
+        if (effective_n_len <= 1) {
+            LOG_ERR("%s: audio too short for per-feature normalization (n=%lld)\n", __func__, (long long) effective_n_len);
+            return false;
+        }
         for (int64_t i = 0; i < out.n_mel; i++) {
             double mean = 0;
             for (int64_t j = 0; j < effective_n_len; ++j) {

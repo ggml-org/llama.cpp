@@ -113,6 +113,8 @@
 #define KEY_GEN_AUDIO_TOP_K          "clip.gen.audio.sampling.top_k"
 #define KEY_GEN_AUDIO_PENALTY_REPEAT "clip.gen.audio.sampling.penalty_repeat"
 #define KEY_GEN_AUDIO_PENALTY_LAST_N "clip.gen.audio.sampling.penalty_last_n"
+#define KEY_GEN_AUDIO_EOS_THRESHOLD  "clip.gen.audio.eos_threshold"
+#define KEY_GEN_AUDIO_FLOW_TIME_RMS_NORM "clip.gen.audio.flow.time_rms_norm"
 #define KEY_AUDIO_SUBSMPL_FACTOR   "clip.audio.subsampling_factor"
 
 // nemotron transcribe
@@ -630,6 +632,8 @@ enum projector_type {
     PROJECTOR_TYPE_YUE2_GEN,
     PROJECTOR_TYPE_VOXCPM2_GEN,
     PROJECTOR_TYPE_VOXCPM2_SPKENC,
+    PROJECTOR_TYPE_REVERB_GEN,
+    PROJECTOR_TYPE_REVERB_SPKENC,
     PROJECTOR_TYPE_MINIMAX_MUSIC3_GEN,
     PROJECTOR_TYPE_FISH_S2_GEN,
     PROJECTOR_TYPE_FISH_S2_SPKENC,
@@ -734,6 +738,8 @@ static std::map<projector_type, std::string> PROJECTOR_TYPE_NAMES = {
     { PROJECTOR_TYPE_YUE2_GEN,          "yue2_gen"},
     { PROJECTOR_TYPE_VOXCPM2_GEN,       "voxcpm2_gen"},
     { PROJECTOR_TYPE_VOXCPM2_SPKENC,    "voxcpm2_spkenc"},
+    { PROJECTOR_TYPE_REVERB_GEN,        "reverb_gen"},
+    { PROJECTOR_TYPE_REVERB_SPKENC,     "reverb_spkenc"},
     { PROJECTOR_TYPE_MINIMAX_MUSIC3_GEN, "minimax_music3_gen"},
     { PROJECTOR_TYPE_FISH_S2_GEN,       "fish_s2_gen"},
     { PROJECTOR_TYPE_FISH_S2_SPKENC,    "fish_s2_spkenc"},

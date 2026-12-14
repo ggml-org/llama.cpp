@@ -347,6 +347,27 @@ static std::string ggml_opencl_fa_kernel_src(ggml_opencl_fa_variant v) {
 #endif
 }
 
+// E17 compilers up to E17.52.10.18 (Adreno 850) crash inside clBuildProgram on a
+// sub-group shuffle in a loop that follows another function in the program.
+// Newer E17 compilers are assumed fixed.
+static bool ggml_opencl_fa_e17_shuffle_loop_crash(const ggml_backend_opencl_context * backend_ctx) {
+    const auto & ver = backend_ctx->adreno_cl_compiler_version;
+    return ver.type == ADRENO_CL_COMPILER_TYPE::E17 &&
+           !ver.newer_than(ADRENO_CL_COMPILER_TYPE::E17, 52, 10, 18);
+}
+
+// Whether to build the cluster-parallel (c8) decode kernels. On the affected E17
+// compilers they are compiled out and dispatch uses q1_vec_mq_split.
+static bool ggml_opencl_fa_use_c8(const ggml_backend_opencl_context * backend_ctx) {
+    return backend_ctx->has_subgroup_shuffle && !ggml_opencl_fa_e17_shuffle_loop_crash(backend_ctx);
+}
+
+// Whether to build the quantized-KV (q8_0/q4_0) split prefill programs. On the
+// affected E17 compilers the non-split quant kernel is used.
+static bool ggml_opencl_fa_use_quant_split(const ggml_backend_opencl_context * backend_ctx) {
+    return !ggml_opencl_fa_e17_shuffle_loop_crash(backend_ctx);
+}
+
 static std::string ggml_opencl_fa_compile_opts(
         ggml_backend_opencl_context * backend_ctx,
         const ggml_opencl_fa_dim * cfg,
@@ -367,6 +388,9 @@ static std::string ggml_opencl_fa_compile_opts(
                           variant == FA_VARIANT_Q4_0_SPLIT;
     if (is_split) {
         opts += " -D N_SPLIT=" + std::to_string(cfg->n_split);
+    }
+    if (!ggml_opencl_fa_use_c8(backend_ctx)) {
+        opts += " -D FA_NO_C8";
     }
     // Shuffle define for the split tile paths AND the cluster-parallel decode
     // kernel (q1_vec_mq_split_c8) in the plain F32_F16 program. Without it the
@@ -836,7 +860,8 @@ static bool ggml_opencl_ensure_fa_variant(ggml_backend_opencl_context * backend_
         return false;
     }
     if ((variant == FA_VARIANT_Q8_0_SPLIT || variant == FA_VARIANT_Q4_0_SPLIT) &&
-        ((dk / 32) % cfg->n_split != 0 || (dv / 4) % cfg->n_split != 0)) {
+        (!ggml_opencl_fa_use_quant_split(backend_ctx) ||
+         (dk / 32) % cfg->n_split != 0 || (dv / 4) % cfg->n_split != 0)) {
         return false;
     }
 
@@ -1091,7 +1116,7 @@ static bool ggml_opencl_ensure_fa_variant(ggml_backend_opencl_context * backend_
             // carry 16 in-flight rows per WG (baseline WG has 4). FA_MQ_ONLY
             // keeps these compiles minimal; skipped when the stock program c8
             // registered (some other device) or shuffles are absent.
-            if (!fa_decode_only && backend_ctx->has_subgroup_shuffle &&
+            if (!fa_decode_only && ggml_opencl_fa_use_c8(backend_ctx) &&
                 backend_ctx->fa.f32_f16_q1_vec_mq_split_c8.count({dk, dv}) == 0) {
                 const std::string opts_c8_ns2 = opts + " -D FA_MQ_ONLY -D MQ_GQA=4 -D MQ_NSG=2 -D MQ_NSG_SPLIT=2" + opts_cl_c_gqa4;
                 cl_program prog_c8 = build_program_from_source_ex(
@@ -1114,7 +1139,7 @@ static bool ggml_opencl_ensure_fa_variant(ggml_backend_opencl_context * backend_
                 }
             }
             // FA_CL_C=32 g8 program for the DK=DV=256 GQA=8
-            if (!fa_decode_only && backend_ctx->has_subgroup_shuffle &&
+            if (!fa_decode_only && ggml_opencl_fa_use_c8(backend_ctx) &&
                 dk == 256 && dv == 256) {
                 const std::string opts_g8_c32 = opts + " -D FA_MQ_ONLY -D MQ_GQA=8 -D MQ_NSG=2 -D MQ_NSG_SPLIT=2 -D FA_CL_C=32";
                 cl_program prog_g8_c32 = build_program_from_source_ex(
@@ -1134,7 +1159,7 @@ static bool ggml_opencl_ensure_fa_variant(ggml_backend_opencl_context * backend_
                     clReleaseProgram(prog_g8_c32);
                 }
             }
-            if (!fa_decode_only && backend_ctx->has_subgroup_shuffle &&
+            if (!fa_decode_only && ggml_opencl_fa_use_c8(backend_ctx) &&
                 backend_ctx->fa.f32_f16_q1_vec_mq_split_g8_c8.count({dk, dv}) == 0) {
                 const std::string opts_g8_c8_ns2 = opts + " -D FA_MQ_ONLY -D MQ_GQA=8 -D MQ_NSG=2 -D MQ_NSG_SPLIT=2 -D FA_CL_C=" + fa_cl_c_g8_val;
                 cl_program prog_g8_c8 = build_program_from_source_ex(
@@ -1237,7 +1262,7 @@ static bool ggml_opencl_ensure_fa_variant(ggml_backend_opencl_context * backend_
                 clReleaseProgram(prog_mq_g8);
             }
             // GQA=4 cluster-parallel program (NSG_SPLIT=2 / WG=128)
-            if (backend_ctx->has_subgroup_shuffle) {
+            if (ggml_opencl_fa_use_c8(backend_ctx)) {
                 auto & m_c8_gqa4 = is_q8 ? backend_ctx->fa.f32_q8_0_q1_vec_mq_split_c8
                                          : backend_ctx->fa.f32_q4_0_q1_vec_mq_split_c8;
                 const std::string name_c8_gqa4 = name_q1 + "_vec_mq_split_c8";
@@ -1261,7 +1286,7 @@ static bool ggml_opencl_ensure_fa_variant(ggml_backend_opencl_context * backend_
                 }
             }
             // Cluster-parallel q4_0 decode kernel
-            if (!is_q8 && backend_ctx->has_subgroup_shuffle) {
+            if (!is_q8 && ggml_opencl_fa_use_c8(backend_ctx)) {
                 const std::string opts_c8 = opts + " -D MQ_GQA=8 -D MQ_NSG=2 -D MQ_NSG_SPLIT=2";
                 cl_program prog_c8 = build_program_from_source_ex(
                     backend_ctx->context, backend_ctx->device, src.c_str(), opts_c8,
@@ -1333,6 +1358,9 @@ static bool ggml_opencl_ensure_fa_quant_split_override(
     if (!is_q8_0 && backend_ctx->fa.f32_q4_0_split.count(dk_dv)) {
         return true;
     }
+    if (!ggml_opencl_fa_use_quant_split(backend_ctx)) {
+        return false;
+    }
 
     const ggml_opencl_fa_variant variant = is_q8_0 ? FA_VARIANT_Q8_0_SPLIT : FA_VARIANT_Q4_0_SPLIT;
     const auto attempt_key = std::make_pair(variant, dk_dv);
@@ -1347,6 +1375,9 @@ static bool ggml_opencl_ensure_fa_quant_split_override(
         shuffle_opts = backend_ctx->has_qcom_subgroup_shuffle
             ? " -D cl_qcom_subgroup_shuffle=1"
             : " -D cl_khr_subgroup_shuffle=1";
+    }
+    if (!ggml_opencl_fa_use_c8(backend_ctx)) {
+        shuffle_opts += " -D FA_NO_C8";
     }
     const ggml_opencl_fa_dim * cfg = nullptr;
     for (const auto & d : g_opencl_fa_dims) {
@@ -1483,10 +1514,32 @@ static bool ggml_cl_flash_attn_reconstruct_aos(
     }
 
     // For views, SoA extra is on view_src (view->extra is pre-SoA).
-    // Noshuffle layout only applies to 2D weights, as determined by `use_adreno_kernels`,
-    // where ne2 == 1 and ne3 == 1 -- these are never FA inputs.
-    // Therefore, we use `restore_block_qk_0` kernels, not `restore_block_qk_0_noshuffle`.
     const ggml_tensor * soa_src = tensor->view_src ? tensor->view_src : tensor;
+
+#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
+    // set_tensor gives 2D tensors (ne2 == ne3 == 1) the weight layout
+    // (transposed q8_0, noshuffle q4_0), and a K/V with a single KV head is 2D.
+    // The restore kernels below read the plain SoA layout, so let get_tensor,
+    // which knows every weight layout, rebuild the AoS bytes.
+    const bool weight_layout = is_q8_0
+        ? enable_adreno_trans_weight(backend_ctx, soa_src)
+        : (use_adreno_kernels(backend_ctx, soa_src) || use_adreno_moe_kernels(backend_ctx, soa_src));
+    if (weight_layout) {
+        std::vector<uint8_t> host(ggml_nbytes(soa_src));
+        ggml_backend_opencl_buffer_get_tensor(soa_src->buffer, soa_src, host.data(), 0, host.size());
+        cl_int err;
+        temp.data = clCreateBuffer(backend_ctx->context, CL_MEM_READ_WRITE | CL_MEM_COPY_HOST_PTR,
+                                   host.size(), host.data(), &err);
+        CL_CHECK(err);
+        out_buf    = temp.data;
+        out_offset = tensor->view_offs;
+        out_nb1    = tensor->nb[1];
+        out_nb2    = tensor->nb[2];
+        out_nb3    = tensor->nb[3];
+        return true;
+    }
+#endif
+
     cl_mem extra_q = NULL;
     cl_mem extra_d = NULL;
     if (is_q8_0) {
@@ -3697,7 +3750,7 @@ void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, const ggm
     const bool mq_decode_kernel = backend_ctx->gpu_family == ADRENO && is_mixed &&
                                   d_head_q == d_head_v && n_head_kv > 0 && n_head % n_head_kv == 0 &&
                                   ((((d_head_q == 64 && mq_gqa == 8) || (d_head_q == 128 && mq_gqa == 4)) &&
-                                    backend_ctx->has_subgroup_shuffle) ||
+                                    ggml_opencl_fa_use_c8(backend_ctx)) ||
                                    ((d_head_q == 256 || d_head_q == 512) && (mq_gqa == 4 || mq_gqa == 8)) ||
                                    mq_decode_x2e);
     const bool mq_decode_shape = mq_decode_kernel && n_q == 1;

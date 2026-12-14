@@ -90,7 +90,7 @@ Weights that are already exactly ternary with an fp16-representable scale per gr
 Combining two groups with different scales into one TQ1_0 block can introduce error.
 Quantizing arbitrary high-precision weights to ternary generally loses accuracy; measure model quality before deployment.
 
-To create a PTQ1_0 GGUF with the quantizer built from this branch:
+To create a `PTQ1_0` GGUF, run the following command.
 
 ```bash
 ./build/bin/llama-quantize --pure input-model-f16.gguf output-model-PTQ1_0.gguf PTQ1_0 8
@@ -103,8 +103,6 @@ The quantizer falls back to Q4_0 when a row does not fit PTQ1_0 but is divisible
 Check the per-tensor types and warnings instead of assuming every tensor in the output uses PTQ1_0.
 
 The existing `TQ1_0` CLI option and tensor ID 34 retain their original meaning.
-This branch retains the published PTQ1_0 tensor ID 143 and block layout; naming and upstream ID allocation remain subject to maintainer agreement.
-A stock runtime without this type will not load these tensors.
 Support for the tensor encoding alone does not add any model-specific graph operations or transforms required by a checkpoint.
 
 ## (Optional) Convert the multimodal components

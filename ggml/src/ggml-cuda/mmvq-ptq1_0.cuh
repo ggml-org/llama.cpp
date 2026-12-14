@@ -33,15 +33,6 @@
 #define PTQ1_0_PT_MAX_COLS     8    // equals MMVQ_MAX_BATCH_SIZE, checked in mmvq.cu
 #define PTQ1_0_PT_SMEM_FLOATS  4096 // 16 KiB target when choosing rows per CTA; the launch may request more for one item
 
-// the PT path is CUDA only; HIP keeps the block_q8_1 layout and the old vec_dot
-static constexpr __host__ __device__ bool ptq1_0_pt_enabled() {
-#if defined(GGML_USE_HIP)
-    return false;
-#else
-    return true;
-#endif
-}
-
 // rows of the weight matrix one thread handles per K block: more rows reuse
 // each activation piece more often, fewer rows keep the register count down
 static constexpr __host__ __device__ int ptq1_0_pt_rows_per_block(const int ncols_dst) {
@@ -472,7 +463,7 @@ static bool mul_mat_vec_ptq1_0_pt_switch(
         const int ncols_x, const int nrows_x, const int ncols_dst,
         const int stride_row_x, const int stride_col_y, const int stride_col_dst,
         const int nchannels_dst, const int nsamples_dst, cudaStream_t stream) {
-    if (!ptq1_0_pt_enabled() || nchannels_dst != 1 || nsamples_dst != 1 || ncols_x % QK_PTQ1_0 != 0 ||
+    if (nchannels_dst != 1 || nsamples_dst != 1 || ncols_x % QK_PTQ1_0 != 0 ||
         ncols_dst < 1 || ncols_dst > PTQ1_0_PT_MAX_COLS) {
         return false;
     }
