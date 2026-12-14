@@ -94,7 +94,8 @@ struct subprocess_handle {
 #ifdef F_SETNOSIGPIPE
             fcntl(fileno(f), F_SETNOSIGPIPE, 1); // macos/bsd send it to the process, so turn it off per fd
 #endif
-            // write in chunks: on Windows a single fwrite of 4 GiB or more fails without writing anything
+#ifdef _WIN32
+            // a single fwrite of 4 GiB or more fails without writing anything, so write in chunks
             const size_t chunk = 16u << 20;
             for (size_t off = 0; off < buf.size(); off += chunk) {
                 const size_t n = std::min(chunk, buf.size() - off);
@@ -102,6 +103,9 @@ struct subprocess_handle {
                     break; // the reader exited early, see above
                 }
             }
+#else
+            fwrite(buf.data(), 1, buf.size(), f);
+#endif
             fclose(f);
             proc.stdin_file = nullptr; // prevent double-close in subprocess_destroy
         });
