@@ -1028,7 +1028,7 @@ static void htp_kparams_solve_hvx_mm(
 
     if (is_tiled) {
         kparams->tile_size         = htp_tensor_get_tile_size(wtype);
-        kparams->aligned_tile_size = htp_tensor_get_tile_padded_size(wtype);
+        kparams->aligned_tile_size = htp_mm_hvx_aligned_tile_size(wtype, (uint32_t) ne10);
 
         const bool k_align = (ne10 % htp_tensor_get_tile_k(wtype) == 0);
 
@@ -1527,7 +1527,7 @@ static bool htp_kparams_solve_mmnx(
         if (opt_mm_select >= 1 && L.total_bytes <= vtcm_budget) {
             kparams->kernel_type       = hvx_ktype;
             kparams->tile_size         = htp_tensor_get_tile_size(wtype);
-            kparams->aligned_tile_size = htp_tensor_get_tile_padded_size(wtype);
+            kparams->aligned_tile_size = htp_mm_hvx_aligned_tile_size(wtype, (uint32_t) ne10);
             kparams->act_row_size      = act_row_size;
             kparams->vtcm_bias_size    = 0;
             kparams->vtcm_scale_size   = (uint32_t) L.scale_bytes;
@@ -6449,6 +6449,8 @@ static bool htp_kparams_solve_mm_node(
         ggml_type           max_raw_wtype      = (ggml_type) w0_eff_type;
         size_t              max_raw_bytes      = is_tiled ? htp_mm_tiled_raw_bytes_per_col_tile(tmp.inputs[0]->type, (uint32_t) act->ne[0])
                                                           : ggml_row_size(tmp.inputs[0]->type, act->ne[0]);
+        size_t              max_hvx_raw_bytes  = is_tiled ? htp_mm_hvx_tiled_raw_bytes_per_col_tile(tmp.inputs[0]->type, (uint32_t) act->ne[0])
+                                                          : max_raw_bytes;
         size_t              max_nb1            = tmp.inputs[0]->nb[1];
         int64_t             fwht_cols          = 0;
         int64_t             no_fwht_cols       = 0;
@@ -6473,11 +6475,14 @@ static bool htp_kparams_solve_mm_node(
             if (wi->ne[1] > w_for_solve->ne[1]) {
                 w_for_solve = wi;
             }
-            const size_t raw_bytes = is_tiled ? htp_mm_tiled_raw_bytes_per_col_tile(wi->type, (uint32_t) act->ne[0])
-                                              : ggml_row_size(wi->type, act->ne[0]);
-            if (raw_bytes > max_raw_bytes) {
-                max_raw_bytes = raw_bytes;
-                max_raw_wtype = (ggml_type) wi_eff_type;
+            const size_t raw_bytes     = is_tiled ? htp_mm_tiled_raw_bytes_per_col_tile(wi->type, (uint32_t) act->ne[0])
+                                                  : ggml_row_size(wi->type, act->ne[0]);
+            const size_t hvx_raw_bytes = is_tiled ? htp_mm_hvx_tiled_raw_bytes_per_col_tile(wi->type, (uint32_t) act->ne[0])
+                                                  : raw_bytes;
+            if (raw_bytes > max_raw_bytes || (raw_bytes == max_raw_bytes && hvx_raw_bytes > max_hvx_raw_bytes)) {
+                max_raw_bytes     = raw_bytes;
+                max_hvx_raw_bytes = hvx_raw_bytes;
+                max_raw_wtype     = (ggml_type) wi_eff_type;
             }
             if (wi->nb[1] > max_nb1) {
                 max_nb1 = wi->nb[1];
