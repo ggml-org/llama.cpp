@@ -232,7 +232,7 @@ static void fattn_dpas_kernel(const fa_dpas_params p, const int nkvh, const int 
         sycl::local_accessor<uint32_t, 1>       sKV(sycl::range<1>(ST ? TK * SW : 1), cgh);
         const sycl::nd_range<3> ndr(sycl::range<3>((size_t) ne03 * p.nqc, nkvh, (size_t) p.nsplit * FA_DPAS_WG),
                                     sycl::range<3>(1, 1, FA_DPAS_WG));
-        auto kern_raw = [=](sycl::nd_item<3> it) {
+        auto kern_raw = [=](sycl::nd_item<3> it) [[sycl::reqd_sub_group_size(16)]] {
                 const int tid   = it.get_local_id(2);
                 const int split = it.get_group(2);
                 const int kvh   = it.get_group(1);
@@ -563,11 +563,9 @@ static void fattn_dpas_kernel(const fa_dpas_params p, const int nkvh, const int 
             auto get(sycl::ext::oneapi::experimental::properties_tag) const {
                 if constexpr (LG) {
                     return sycl::ext::oneapi::experimental::properties{
-                        sycl::ext::intel::experimental::grf_size<256>,
-                        sycl::ext::oneapi::experimental::sub_group_size<16> };
+                        sycl::ext::intel::experimental::grf_size<256>};
                 } else {
-                    return sycl::ext::oneapi::experimental::properties{
-                        sycl::ext::oneapi::experimental::sub_group_size<16> };
+                    return sycl::ext::oneapi::experimental::properties{};
                 }
             }
         };
