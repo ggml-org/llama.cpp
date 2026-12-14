@@ -651,6 +651,7 @@ struct case_tree_verify : ctx_test {
 
         // Keep the eight-row graph live while changing its parent table from a branch to a chain.
         // An ordinary decode of the same second batch supplies the reference for that chain.
+        opts.n_batch = opts.n_ubatch = 16;
         opts.n_seq_max = 1;
         opts.n_rs_seq = 7;
         constexpr int32_t branch[] = { -1, 0, 1, 0, 3, 2, 3, 5 };
