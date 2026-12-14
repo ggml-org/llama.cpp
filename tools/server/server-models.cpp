@@ -2626,6 +2626,14 @@ void server_models_routes::init_routes() {
             return res;
         }
         models.unload(model->name);
+        const std::string wait = req.get_param("wait");
+        if (wait == "1" || wait == "true") {
+            // a new port means another request already started the model again
+            const int port = model->port;
+            models.wait(model->name, [port](const server_model_meta & m) {
+                return !m.is_running() || m.port != port;
+            });
+        }
         res_ok(res, {{"success", true}});
         return res;
     };

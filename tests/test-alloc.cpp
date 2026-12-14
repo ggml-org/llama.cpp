@@ -1191,6 +1191,64 @@ static void test_view_init_after_max_size_split() {
     GGML_ASSERT(view1->view_src == parent);
 }
 
+static void test_sched_grow_graph_size() {
+    dummy_backend backend_0 = dummy_backend_init(SIZE_MAX);
+    dummy_backend backend_1 = dummy_backend_init(SIZE_MAX);
+    ggml_backend_t             backends[2] = { &backend_0.context->backend, &backend_1.context->backend };
+    ggml_backend_buffer_type_t bufts[2]    = { &backend_0.buffer_type,      &backend_1.buffer_type      };
+
+    ggml_backend_sched_ptr sched(ggml_backend_sched_new(backends, bufts, 2, 16, false, false));
+
+    auto [ctx_w, graph_w, ctx_w_ptr] = make_context();
+    ggml_tensor * w = ggml_new_tensor_1d(ctx_w, GGML_TYPE_F32, 16);
+    ggml_backend_buffer_ptr buf_w(ggml_backend_alloc_ctx_tensors_from_buft(ctx_w, bufts[0]));
+
+    ggml_init_params params{};
+    params.mem_size = 360 * ggml_tensor_overhead() + 3 * ggml_graph_overhead();
+    params.no_alloc = true;
+    ggml_context_ptr ctx_ptr(ggml_init(params));
+    ggml_context * ctx = ctx_ptr.get();
+
+    // w is used on the other backend: the split puts a copy of w in the context buffer that the growth frees
+    ggml_tensor * y = ggml_add(ctx, make_input_1d(ctx, 16), w);
+    ggml_cgraph * small = ggml_new_graph(ctx);
+    ggml_build_forward_expand(small, y);
+    ggml_backend_sched_reset(sched.get());
+    ggml_backend_sched_set_tensor_backend(sched.get(), y, backends[1]);
+    GGML_ASSERT(ggml_backend_sched_alloc_graph(sched.get(), small));
+
+    ggml_tensor * x = ggml_add(ctx, make_input_1d(ctx, 16), w);
+    ggml_backend_sched_set_tensor_backend(sched.get(), x, backends[1]);
+    for (int i = 0; i < 40; i++) {
+        x = ggml_scale(ctx, x, 2.0f);
+    }
+    ggml_cgraph * big = ggml_new_graph(ctx);
+    ggml_build_forward_expand(big, x);
+    GGML_ASSERT(big->n_nodes + big->n_leafs > 16);
+
+    // no reset since the previous graph: the copy of w is still in the hash table
+    GGML_ASSERT(ggml_backend_sched_reserve(sched.get(), big));
+
+    x = make_input_1d(ctx, 16);
+    ggml_tensor * assigned = nullptr;
+    for (int i = 0; i < 300; i++) {
+        x = ggml_scale(ctx, x, 2.0f);
+        if (i == 150) {
+            assigned = x;
+        }
+    }
+    ggml_set_output(x);
+    ggml_cgraph * huge = ggml_new_graph(ctx);
+    ggml_build_forward_expand(huge, x);
+    GGML_ASSERT(huge->n_nodes + huge->n_leafs > 4 * (big->n_nodes + big->n_leafs));
+
+    ggml_backend_sched_reset(sched.get());
+    // the last backend is the default one, assign to the other one
+    ggml_backend_sched_set_tensor_backend(sched.get(), assigned, backends[0]);
+    GGML_ASSERT(ggml_backend_sched_alloc_graph(sched.get(), huge));
+    GGML_ASSERT(ggml_backend_sched_get_tensor_backend(sched.get(), assigned) == backends[0]);
+}
+
 static void run(const char * name, void (*f)()) {
     printf("%s ", name);
     fflush(stdout);
@@ -1214,6 +1272,7 @@ int main() {
     run("test_reallocation", test_reallocation);
     run("test_graph_optimize_alloc_dep", test_graph_optimize_alloc_dep);
     run("test_graph_optimize_scratch", test_graph_optimize_scratch);
+    run("test_sched_grow_graph_size", test_sched_grow_graph_size);
     run("test_buft_alloc_buffer_n_single_buffer", test_buft_alloc_buffer_n_single_buffer);
     run("test_buft_alloc_buffer_n_multi_buffer", test_buft_alloc_buffer_n_multi_buffer);
     run("test_buft_alloc_buffer_n_zero_size", test_buft_alloc_buffer_n_zero_size);

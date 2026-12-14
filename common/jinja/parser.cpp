@@ -124,7 +124,7 @@ private:
     statement_ptr parse_jinja_expression() {
         // Consume {{ }} tokens
         expect(token::open_expression, "Expected {{");
-        auto result = parse_expression();
+        auto result = parse_expression_sequence();
         expect(token::close_expression, "Expected }}");
         return result;
     }
@@ -293,16 +293,40 @@ private:
         return mk_stmt<macro_statement>(start_pos, std::move(name), std::move(args), std::move(body));
     }
 
-    statement_ptr parse_expression_sequence(bool primary = false) {
+    bool is_tuple_end() const {
+        return is(token::close_expression) || is(token::close_statement) || is(token::close_paren);
+    }
+
+    statement_ptr parse_expression_sequence(bool primary = false, bool explicit_parentheses = false) {
         size_t start_pos = current;
         statements exprs;
-        exprs.push_back(primary ? parse_primary_expression() : parse_expression());
-        bool is_tuple = is(token::comma);
-        while (is(token::comma)) {
-            ++current; // consume comma
+        bool is_tuple = false;
+
+        while (true) {
+            if (!exprs.empty()) {
+                expect(token::comma, "Expected ,");
+            }
+            if (is_tuple_end()) {
+                break;
+            }
             exprs.push_back(primary ? parse_primary_expression() : parse_expression());
+            if (is(token::comma)) {
+                is_tuple = true;
+            } else {
+                break;
+            }
         }
-        return is_tuple ? mk_stmt<tuple_literal>(start_pos, std::move(exprs)) : std::move(exprs[0]);
+
+        if (!is_tuple) {
+            if (!exprs.empty()) {
+                return std::move(exprs[0]);
+            }
+            if (!explicit_parentheses) {
+                const auto & t = peek();
+                throw parser_exception("Parser Error: Expected expression (Got " + t.value + ")", source, t.pos);
+            }
+        }
+        return mk_stmt<tuple_literal>(start_pos, std::move(exprs));
     }
 
     statement_ptr parse_for_statement(size_t start_pos) {
@@ -616,7 +640,7 @@ private:
             case token::identifier:
                 return mk_stmt<identifier>(start_pos, t.value);
             case token::open_paren: {
-                auto expr = parse_expression_sequence();
+                auto expr = parse_expression_sequence(false, true);
                 expect(token::close_paren, "Expected )");
                 return expr;
             }
