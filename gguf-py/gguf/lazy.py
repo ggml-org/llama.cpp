@@ -277,7 +277,7 @@ class LazyChunkedTensor:
         return LazyChunkedTensor(self._chunks, self.shape, self.dtype, self._qtype, not self._byteswap)
 
     def tofile(self, *args, **kwargs) -> None:
-        from .quants import quantize
+        from .quants import byteswap, quantize
 
         written = 0
         for load_chunk in self._chunks:
@@ -286,7 +286,7 @@ class LazyChunkedTensor:
                 # exact only because chunks split on rows, and blocks never cross one
                 chunk = quantize(chunk, self._qtype)
             if self._byteswap:
-                chunk = chunk.byteswap(inplace=False)
+                chunk = byteswap(chunk, self._qtype)
             chunk.tofile(*args, **kwargs)
             written += chunk.nbytes
             del chunk
