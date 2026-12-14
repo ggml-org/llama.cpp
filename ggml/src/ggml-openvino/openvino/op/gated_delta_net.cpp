@@ -616,8 +616,7 @@ OutputVector translate_paged_gated_delta_net(const NodeContext & context, const 
 }
 
 OutputVector translate_recurrent_gated_delta_net_replay(const NodeContext & context, const OutputVector & banks,
-                                                       recurrent_replay::BankWriteback writeback,
-                                                       const recurrent_replay::ActiveReplayInputs & active) {
+                                                       const recurrent_replay::ActiveReplayInputs & active, bool native) {
     auto q = context.get_input(0), k = context.get_input(1);
     const auto shape = context.get_input_shape(2);
     auto v = process_view_input(context, 2, shape[2].get_length() * shape[3].get_length(), 3);
@@ -646,8 +645,7 @@ OutputVector translate_recurrent_gated_delta_net_replay(const NodeContext & cont
             true);
     };
     return ov::recurrent_replay::build({q, k, v, banks[0], static_heads(3), static_heads(4), banks[1], banks[2],
-                                        banks[3], banks[4], banks[5], banks[6]},
-                                       false, writeback, active);
+                                        banks[3]}, false, active, native);
 }
 
 static OutputVector translate_gated_delta_net_ref(const NodeContext & context) {

@@ -725,7 +725,7 @@ float ggml_openvino_gdn_q_scale() {
 
 bool ggml_openvino_standalone_replay_enabled() {
 #ifdef GGML_OPENVINO_STANDALONE_REPLAY_DEV_OPS
-    return ggml_openvino_getenv_int("GGML_OPENVINO_STANDALONE_REPLAY");
+    return ggml_openvino_getenv_int("GGML_OPENVINO_STANDALONE_REPLAY", 1);
 #else
     return false;
 #endif

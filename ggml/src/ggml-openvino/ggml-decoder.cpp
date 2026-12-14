@@ -1695,8 +1695,15 @@ std::pair<ModelParams, ComputeParams> GgmlOvDecoder::compute_llm_params(ggml_cgr
             } else {
                 GGML_ASSERT(model_params.n_rs_slots == node->view_src->ne[1]);
             }
-            compute_params.cache_rs_reset_len = ggml_nelements(node) / node->view_src->ne[0];
-            compute_params.cache_rs_reset_idx = node->src[0]->view_offs / node->view_src->nb[1];
+            const int reset_len = ggml_nelements(node) / node->view_src->ne[0];
+            const int reset_idx = node->src[0]->view_offs / node->view_src->nb[1];
+            if (compute_params.cache_rs_reset_len >= 0 &&
+                (compute_params.cache_rs_reset_len != reset_len ||
+                 (reset_len > 0 && compute_params.cache_rs_reset_idx != reset_idx))) {
+                compute_params.shared_rs_reset = false;
+            }
+            compute_params.cache_rs_reset_len = reset_len;
+            compute_params.cache_rs_reset_idx = reset_idx;
         }
         if (!is_static && is_rs_cache_read(cgraph, node)) {
             compute_params.rs_read_slots[get_tensor_ov_name(cgraph, node)] =
@@ -1732,6 +1739,14 @@ std::pair<ModelParams, ComputeParams> GgmlOvDecoder::compute_llm_params(ggml_cgr
                 writeback.slot_begin = (int) (dest_view->view_offs / row_bytes);
                 if (is_conv) {
                     writeback.src_begin = (int) (node->src[0]->view_offs / node->src[0]->view_src->nb[0]);
+                    if (dest_view->ne[0] == cache->ne[0] && dest_view->view_offs % row_bytes == 0) {
+                        auto & begin = compute_params.conv_history_slot_begin;
+                        begin = begin == -1 || begin == writeback.slot_begin ? writeback.slot_begin : -2;
+                    }
+                } else if (is_gdn && !is_gdn_rollback && node->src[0]->src[0]->op_params[1] == 0 &&
+                           dest_view->ne[0] == cache->ne[0] && dest_view->view_offs % row_bytes == 0) {
+                    auto & begin = compute_params.gdn_state_slot_begin;
+                    begin = begin == -1 || begin == writeback.slot_begin ? writeback.slot_begin : -2;
                 } else if (is_gdn_rollback) {
                     writeback.src_begin = (int) (node->src[0]->view_offs / node->src[0]->view_src->nb[1]);
                 } else if (is_extra_view) {
@@ -2279,14 +2294,11 @@ void GgmlOvDecoder::add_extra_inputs() {
             m_model_extra_inputs["rs_replay_rows"] = {ov::element::i64, ov::Shape{1, 1, map.size() / 2, 2}, 0, true, {}, -1, ov::PartialShape{1, 1, -1, 2}};
             m_model_extra_inputs["rs_replay_control"] = {ov::element::i64, ov::Shape{1, 1, 1, control.size()}, 0, true, {}, -1, ov::PartialShape{1, 1, 1, -1}};
             m_model_extra_inputs["rs_replay_reset"] = {ov::element::i64, ov::Shape{1, 1, 1, resets.size()}, 0, true, {}, -1, ov::PartialShape{1, 1, 1, -1}};
-            if (ggml_openvino_standalone_replay_enabled()) {
-                // The backend builds the active controls once for all replay layers.
-                m_compute_params.recurrent_controls["rs_replay_counts"].assign(counts, counts + B);
-                m_compute_params.recurrent_controls["rs_replay_keep"] = {control.back()};
-                m_model_extra_inputs["rs_replay_counts"] = {ov::element::i64, ov::Shape{static_cast<size_t>(B)}, 0,
-                                                            true, {}, -1, ov::PartialShape{-1}};
-                m_model_extra_inputs["rs_replay_keep"] = {ov::element::i64, ov::Shape{}, 0, true, {}, -1};
-            }
+            m_compute_params.recurrent_controls["rs_replay_counts"].assign(counts, counts + B);
+            m_compute_params.recurrent_controls["rs_replay_keep"] = {control.back()};
+            m_model_extra_inputs["rs_replay_counts"] = {ov::element::i64, ov::Shape{static_cast<size_t>(B)}, 0,
+                                                        true, {}, -1, ov::PartialShape{-1}};
+            m_model_extra_inputs["rs_replay_keep"] = {ov::element::i64, ov::Shape{}, 0, true, {}, -1};
             break;
         }
     }

@@ -6,23 +6,19 @@
 #include <string_view>
 
 namespace ov::recurrent_replay {
-enum class BankWriteback;
 struct ActiveReplayInputs;
 }
 
 namespace ov::frontend::ggml {
-// Assign variables with this prefix opt a caller-owned remote bank into writable-input fusion.
-inline constexpr std::string_view replay_cache_state_prefix = "__ggml_replay_cache_";
 inline constexpr std::string_view replay_bank_input_prefix = "__ggml_replay_input_";
 inline constexpr std::string_view replay_cache_rows_prefix = "__ggml_replay_rows_";
 inline constexpr std::string_view replay_state_rows_prefix = "__ggml_replay_state_rows_";
 
-bool can_write_replay_bank_rows(const ggml_tensor * bank, const std::string & device);
+bool standalone_replay_op_supported(bool conv);
 
 namespace op {
 OutputVector translate_recurrent_gated_delta_net_replay(const NodeContext & context, const OutputVector & banks,
-                                                       recurrent_replay::BankWriteback writeback,
-                                                       const recurrent_replay::ActiveReplayInputs & active);
+                                                       const recurrent_replay::ActiveReplayInputs & active, bool native);
 }
 
 class RecurrentReplayFusion {
@@ -40,13 +36,11 @@ private:
     struct Group {
         int compute = -1;
         bool conv = false;
-        recurrent_replay::BankWriteback writeback{};
         const ggml_tensor * current = nullptr;
         std::vector<const ggml_tensor *> banks;
         std::set<const ggml_tensor *> consumed;
     };
 
-    std::shared_ptr<GgmlDecoder> m_decoder;
     std::shared_ptr<TensorMap> m_tensors;
     const ggml_cgraph * m_graph = nullptr;
     std::vector<Group> m_groups;

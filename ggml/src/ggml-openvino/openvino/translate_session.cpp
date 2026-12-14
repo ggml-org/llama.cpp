@@ -7,6 +7,7 @@
 #include "input_model.h"
 #include "paged_gdn_fusion.h"
 #include "recurrent_replay_fusion.h"
+#include "recurrent_state_rows.h"
 #include "pass/mark_decompression_convert_constant_folding.h"
 #include "pass/mark_dequantization_subgraph.h"
 #include "pass_registry/pipeline.h"
@@ -23,7 +24,6 @@
 #include <openvino/core/type.hpp>
 #include <openvino/core/type/element_type.hpp>
 #include <openvino/op/add.hpp>
-#include <openvino/op/assign.hpp>
 #include <openvino/op/broadcast.hpp>
 #include <openvino/op/concat.hpp>
 #include <openvino/op/constant.hpp>
@@ -301,6 +301,7 @@ std::shared_ptr<Model> TranslateSession::translate_graph(const frontend::InputMo
 
     RecurrentReplayFusion replay_fusion(ggml_model_decoder, tensor_map);
     PagedGdnFusion paged_gdn(ggml_model_decoder, tensor_map);
+    RecurrentStateRows state_rows(ggml_model_decoder, *tensor_map, params, paged_gdn.inplace_banks());
     auto translate_node = [&](const std::shared_ptr<GgmlDecoder> & decoder, int node_idx) {
         auto operation_type = decoder->get_op_type(node_idx);
         if (operation_type == "GGML_OP_NONE") {
@@ -324,6 +325,9 @@ std::shared_ptr<Model> TranslateSession::translate_graph(const frontend::InputMo
         auto converted_outputs = replay_fusion.translate(node_idx, node_context, params);
         if (converted_outputs.empty()) {
             converted_outputs = paged_gdn.translate(node_idx, node_context);
+        }
+        if (converted_outputs.empty()) {
+            converted_outputs = state_rows.translate(node_idx, node_context);
         }
         if (converted_outputs.empty()) {
             converted_outputs = it->second(node_context);
@@ -387,8 +391,6 @@ std::shared_ptr<Model> TranslateSession::translate_graph(const frontend::InputMo
     }
     ggml_model_decoder->visit_subgraph(node_visitor);
 
-    ov::SinkVector sinks;
-    const auto actual_decoder = std::dynamic_pointer_cast<GgmlOvDecoder>(ggml_model_decoder);
     for (const auto & [name, update] : replay_fusion.updated_banks()) {
         (*tensor_map)[name] = update.value;
     }
@@ -398,18 +400,14 @@ std::shared_ptr<Model> TranslateSession::translate_graph(const frontend::InputMo
         if (paged_gdn.inplace_banks().count(name)) {
             continue;
         }
-        const auto bank = replay_fusion.updated_banks().find(name);
-        if (bank != replay_fusion.updated_banks().end() && bank->second.result_prefix.empty() && actual_decoder &&
-            ggml_openvino_buffer_is_remote(actual_decoder->get_model_outputs().at(name))) {
-            const auto & update = bank->second.value;
-            // Let the Assign input determine the state type. GPU precision conversion can rewrite
-            // declared variable types even when the precision-sensitive input stays in FP32.
-            auto variable = std::make_shared<ov::op::util::Variable>(ov::op::util::VariableInfo{
-                update.get_partial_shape(), element::dynamic, std::string(replay_cache_state_prefix) + name});
-            auto assign = std::make_shared<v6::Assign>(update, variable);
-            sinks.push_back(assign);
+        const auto state = state_rows.updated_banks().find(name);
+        if (state != state_rows.updated_banks().end()) {
+            auto result = std::make_shared<v0::Result>(state->second);
+            result->set_friendly_name(std::string(replay_cache_rows_prefix) + name);
+            results.push_back(result);
             continue;
         }
+        const auto bank = replay_fusion.updated_banks().find(name);
         auto result = std::make_shared<v0::Result>(tensor_map->at(name));
         const auto prefix = bank == replay_fusion.updated_banks().end() ? std::string_view{} : bank->second.result_prefix;
         result->set_friendly_name(std::string(prefix) + name);
@@ -462,7 +460,7 @@ std::shared_ptr<Model> TranslateSession::translate_graph(const frontend::InputMo
             used_params.push_back(param);
         }
     }
-    resulting_model = std::make_shared<Model>(results, sinks, used_params);
+    resulting_model = std::make_shared<Model>(results, used_params);
 
     apply_transformations(resulting_model);
 

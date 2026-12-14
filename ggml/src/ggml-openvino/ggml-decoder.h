@@ -114,6 +114,7 @@ struct ComputeParams {
 
     int cache_rs_reset_idx = -1;
     int cache_rs_reset_len = -1;
+    bool shared_rs_reset = true;
     // SSM/DeltaNet models optionally clear cache_r and cache_s of certain slots in the cgraph
     // 3: [ 18432,     4,     1,     1] RESHAPE              cache_r_l0 (reshaped)
     //    [ 18432,     4,     1,     1]            0: NONE        cache_r_l0
@@ -123,6 +124,9 @@ struct ComputeParams {
     //    [ 18432,     1,     1,     1]            0: VIEW        cache_r_l0 (reshaped) (view)
 
     int s_copy_active_slot_len = -1;
+    // A shared destination for whole-row convolution histories, or -2 if the destinations differ.
+    int64_t conv_history_slot_begin = -1;
+    int64_t gdn_state_slot_begin = -1;
     // SSM/DeltaNet models optionally reorder slots of state cache, to make the active slots contiguous
     // leaf_5 is the inp->s_copy in llama-graph.cpp, eg if there are 8 slots in total and slot 3 and 7
     // are active in the current batch, leaf_5 will be [3, 7, 5, 6, 4]

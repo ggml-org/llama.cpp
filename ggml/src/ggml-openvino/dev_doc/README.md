@@ -7,7 +7,7 @@ This page covers the internals of the OpenVINO backend on CPU, GPU and NPU. It i
 | [docs/backend/OPENVINO.md](../../../../docs/backend/OPENVINO.md) | Quick start, devices, precisions, validated models, user variables, known limitations |
 | [COOKBOOK.md](COOKBOOK.md) | Commands and scripts for each task: build, Docker, devices, cache, memory, MoE, speculative decoding, profiling |
 | [OpenVINO-ENV-VARS.md](OpenVINO-ENV-VARS.md) | Developer variables: debug output, optimization switches, experimental options, memory, plugin properties |
-| [QWEN-MTP.md](QWEN-MTP.md) | Qwen MTP and recurrent replay: buffer ownership, replay graph contract, GPU replay fusion, multi-slot draft sampling |
+| [QWEN-MTP.md](QWEN-MTP.md) | Qwen MTP and recurrent replay: buffer ownership, compact cache transport, standalone GPU replay, multi-slot draft sampling |
 
 Contents:
 
@@ -126,11 +126,12 @@ Backend files, relative to `ggml/src/ggml-openvino/`:
 | `openvino/decoder.h` | `GgmlDecoder`: the decoder interface that the translators read; `GgmlOvDecoder` implements it |
 | `openvino/node_context.h` | `NodeContext`: inputs, outputs and op parameters of one node, for a translator |
 | `openvino/op_table.cpp` | `get_supported_ops()`: GGML op name to translator |
-| `openvino/translate_session.cpp` | `translate_graph()`: model construction, sampling aliases, replay `Assign` sinks; `apply_transformations()` |
-| `openvino/recurrent_replay_fusion.cpp` | `RecurrentReplayFusion`: GGML replay group recognition and standard-op replay translation |
-| `openvino/paged_gdn_fusion.cpp` | `PagedGdnFusion`: plain GDN on `PagedGatedDeltaNet`; `prepare_paged_gdn_banks()`: bank resets and row moves before the inference |
+| `openvino/translate_session.cpp` | Model construction, sampling aliases, and selection of compact cache Results |
+| `openvino/recurrent_replay_fusion.cpp` | GGML replay group recognition and active-row graph translation |
+| `openvino/recurrent_state_rows.cpp` | Active-row translation for ordinary convolution history and GDN state |
+| `openvino/paged_gdn_fusion.cpp` | Plain GDN on `PagedGatedDeltaNet` with direct state-table writes |
 | `openvino/utils.cpp` | Helpers for the translators: view inputs, KQ masks, RoPE sin/cos, compressed row gather |
-| `openvino/op/` | One translator for each GGML op. `recurrent_replay_graph.hpp` emits the replay pattern. |
+| `openvino/op/` | GGML op translators. `recurrent_replay_graph.hpp` builds the standalone and standard replay computation. |
 | `openvino/pass/` | OpenVINO graph passes, for example `keep_cache_results.cpp` for the KV-only prefill |
 | `openvino/pass_registry/pipeline.h` | Pass pipeline order: common passes, device passes, execution passes |
 | `openvino/pass_registry/common.cpp` | Passes for every device, and the execution passes (stateful KV, static shapes) |
@@ -151,15 +152,7 @@ Local copies of internal OpenVINO declarations. The linked OpenVINO runtime prov
 | `openvino/pass/mark_decompression_convert_constant_folding.h` | `<tf>/transformations/fp16_compression/mark_decompression_convert_constant_folding.hpp` |
 | `openvino/rt_info/weightless_caching_attributes.hpp` | `src/core/dev_api/openvino/core/rt_info/weightless_caching_attributes.hpp` |
 
-OpenVINO counterparts of backend code:
-
-| OpenVINO part | Content |
-|---|---|
-| The GPU plugin pass for replay fusion | Structural matching, writable-input validation, source staging; needs a matching GPU plugin build |
-| `RecurrentConvCacheReplayUpdate`, `RecurrentGatedDeltaNetReplayUpdate` | Internal GPU ops of that pass; computation in the `recurrent_cache_replay` kernels |
-| OpenVINO copy of `recurrent_replay_graph.hpp` | Reference replay graph of the GPU plugin pass; keep it in sync with `openvino/op/recurrent_replay_graph.hpp` |
-
-Details: [GPU replay fusion](QWEN-MTP.md#gpu-replay-fusion).
+The optional OpenVINO dev API declares `GatedDeltaNetReplay` and `CausalConv1DReplay` in `openvino/op/replay.hpp`. The backend uses them on GPU when the build and plugin support them. [Standalone GPU replay](QWEN-MTP.md#standalone-gpu-replay)
 
 ## Weight layouts
 
