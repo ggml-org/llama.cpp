@@ -167,7 +167,7 @@ ggml_tensor * llm_build_mamba_base::build_mamba2_layer(llm_graph_input_rs * inp,
     const int64_t n_seqs   = ubatch.n_seqs;
 
     const int64_t n_seq_tokens = ubatch.n_seq_tokens;
-    const int64_t K            = inp->has_rep ? 1 : (int64_t) cparams.n_rs_seq + 1;
+    const int64_t K            = inp->has_rep ? inp->write_state : (int64_t) cparams.n_rs_seq + 1;
 
     GGML_ASSERT(n_seqs != 0);
     GGML_ASSERT(ubatch.equal_seqs());
@@ -201,7 +201,7 @@ ggml_tensor * llm_build_mamba_base::build_mamba2_layer(llm_graph_input_rs * inp,
         // => {d_conv - 1 + n_seq_tokens, d_inner + 2*n_group*d_state, n_seqs}
         ggml_tensor * conv_x;
         const int64_t channels = d_inner + 2*n_group*d_state;
-        if (inp->has_rep) {
+        if (inp->has_rep && cparams.n_rs_seq) {
             conv_x = build_conv_state_replay(inp, conv_states_all, xBC, d_conv - 1, channels, il);
         } else {
             ggml_tensor * conv = build_rs(inp, conv_states_all, hparams.n_embd_r(), n_seqs);
@@ -261,7 +261,7 @@ ggml_tensor * llm_build_mamba_base::build_mamba2_layer(llm_graph_input_rs * inp,
         const int64_t n_pend = inp->n_pend;
         bool keep = false;
         if (inp->has_rep) {
-            keep = n_seq_tokens >= 2 && n_seq_tokens <= n_pend;
+            keep = inp->input_rows ? cparams.n_rs_seq > 0 : n_seq_tokens >= 2 && n_seq_tokens <= cparams.n_rs_seq + 1;
             auto active = [&](ggml_tensor * t) { return build_rs(inp, t, t->ne[0], n_seqs); };
             auto * state = ggml_reshape_4d(ctx0, active(ssm_states_all), d_state, head_dim, n_head, n_seqs);
             px  = ggml_reshape_4d(ctx0, active(mctx_cur->get_spv_l(il)),  head_dim, n_head, n_pend, n_seqs);
@@ -280,15 +280,30 @@ ggml_tensor * llm_build_mamba_base::build_mamba2_layer(llm_graph_input_rs * inp,
         const size_t  y_row_size   = ggml_row_size(y_ssm->type, D);
         const size_t  state_offset = ggml_nelements(x) * ggml_element_size(x);
 
-        ggml_build_forward_expand(
-            gf, ggml_cpy(ctx0,
-                         ggml_view_3d(ctx0, y_ssm, D, n_seqs, n_written,
-                                      y_row_size, y_row_size * n_seqs, state_offset),
-                         ggml_view_3d(ctx0, ssm_states_all, D, n_seqs, n_written,
-                                      ssm_states_all->nb[1], (size_t) mem_size * row_size, kv_head * row_size)));
+        if (K == 0) {
+            ggml_build_forward_expand(gf, y_ssm);
+        } else {
+            ggml_build_forward_expand(
+                gf, ggml_cpy(ctx0,
+                             ggml_view_3d(ctx0, y_ssm, D, n_seqs, n_written,
+                                          y_row_size, y_row_size * n_seqs, state_offset),
+                             ggml_view_3d(ctx0, ssm_states_all, D, n_seqs, n_written,
+                                          ssm_states_all->nb[1], (size_t) mem_size * row_size, kv_head * row_size)));
+        }
 
         // Keep the state copy next to the scan so the backend can fuse them.
-        if (keep) {
+        if (inp->input_rows) {
+            auto * rows = ggml_view_2d(ctx0, inp->input_rows, n_seq_tokens, n_seqs, inp->input_rows->nb[1], 0);
+            auto append = [&](ggml_tensor * value, ggml_tensor * cache) {
+                const int64_t width = value->ne[0]*value->ne[1];
+                auto * src = ggml_view_3d(ctx0, value, width, n_seq_tokens, n_seqs, value->nb[2], value->nb[3], 0);
+                auto * dst = ggml_reshape_3d(ctx0, cache, width, n_pend, n_seqs);
+                ggml_build_forward_expand(gf, ggml_set_rows(ctx0, dst, src, rows));
+            };
+            append(x, px);
+            ggml_build_forward_expand(gf, ggml_set_rows(ctx0, pdt, dt, rows));
+            append(B, pB);
+        } else if (keep) {
             auto store = [&](ggml_tensor * value, ggml_tensor * cache) {
                 auto * dst = ggml_view_4d(ctx0, cache, value->ne[0], value->ne[1], n_seq_tokens, n_seqs,
                                          cache->nb[1], cache->nb[2], cache->nb[3], 0);

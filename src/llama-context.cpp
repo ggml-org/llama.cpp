@@ -380,12 +380,22 @@ llama_context::llama_context(
 
     cparams.n_ubatch = std::min(cparams.n_batch, params.n_ubatch == 0 ? params.n_batch : params.n_ubatch);
 
-    if (params.use_replayssm && cparams.n_rs_seq > 0 && hparams.ssm_n_group > 0 && llm_arch_uses_mamba2(model.arch)) {
-        // split_equal must keep the verification block and its anchor in a single ubatch.
-        if ((uint64_t) cparams.n_rs_seq + 1 >= cparams.n_ubatch) {
-            throw std::runtime_error("Mamba-2 replay requires n_ubatch > n_rs_seq + 1");
+    cparams.ssm_replay_window = 0;
+    if (params.use_replayssm && hparams.ssm_n_group > 0) {
+        const bool mamba2 = llm_arch_uses_mamba2(model.arch);
+        if (params.ssm_replay_window > 32) {
+            throw std::runtime_error("ssm_replay_window must be between 0 and 32");
         }
-        cparams.rs_replay = true;
+        if (mamba2 && cparams.n_rs_seq > 0) {
+            // split_equal must keep the verification block and its anchor in a single ubatch.
+            if ((uint64_t) cparams.n_rs_seq + 1 >= cparams.n_ubatch) {
+                throw std::runtime_error("Mamba-2 replay requires n_ubatch > n_rs_seq + 1");
+            }
+            cparams.rs_replay = true;
+        }
+        if (mamba2) {
+            cparams.ssm_replay_window = params.ssm_replay_window;
+        }
     }
 
     cparams.n_outputs_max = params.n_outputs_max == 0 || llama_model_has_encoder(&model) ? cparams.n_batch : params.n_outputs_max;
@@ -3504,7 +3514,7 @@ uint32_t llama_context::graph_max_nodes() const {
     }
 
     // Three pending tensors per Mamba-2 layer, each with clear, gather and store views.
-    if (cparams.rs_replay && llm_arch_uses_mamba2(model.arch)) {
+    if (cparams.ssm_replay_window || (cparams.rs_replay && llm_arch_uses_mamba2(model.arch))) {
         res += 48u*model.hparams.n_layer_all;
     }
 
@@ -5141,6 +5151,7 @@ llama_context_params llama_context_default_params() {
         /*.swa_full                    =*/ true,
         /*.kv_unified                  =*/ false,
         /*.use_replayssm               =*/ false,
+        /*.ssm_replay_window           =*/ 16,
         /*.sampler                     =*/ nullptr,
         /*.n_sampler                   =*/ 0,
         /*.ctx_other                   =*/ nullptr,

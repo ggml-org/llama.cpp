@@ -2372,7 +2372,10 @@ extern "C" {
             struct ggml_tensor  * sx,
             struct ggml_tensor  * c);
 
-    // Mamba-2 replay: pass all four pending tensors, ids = NULL, K = 1 and s in sequence order.
+    // Mamba-2 replay: pass all four pending tensors, ids = NULL and s in sequence order.
+    // K = 0 returns y alone. K = 1 returns one state per sequence. An optional second column
+    // of n_rep selects which states to update (zero preserves the input state).
+    // With two columns, !keep and multiple input tokens indicate ordinary prefill. All rows must update.
     // Replay n_rep[i] rows per sequence from pend_x, pend_dt and pend_B (same shapes as x, dt and B with n_pend tokens).
     // The output packs y, then the state after replay if keep is true, otherwise the final state.
     // Without replay, pass ids, K snapshots, NULL pending tensors and keep = false.

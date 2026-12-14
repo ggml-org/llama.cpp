@@ -146,6 +146,7 @@ struct ssm_replay_args {
     const float * x;
     const float * dt;
     const float * B;
+    const int32_t * update; // optional per-sequence checkpoint write mask
     int64_t       n_pend;
     bool          keep;
 };
@@ -197,7 +198,7 @@ __global__ void __launch_bounds__(d_state, 1)
     const float * B_warp  = (const float *) ((const char *) src4 + (seq_idx * src4_nb3) + (group_off));
     const float * C_warp  = (const float *) ((const char *) src5 + (seq_idx * src5_nb3) + (group_off));
     float *       y_warp  = dst + (seq_idx * n_tok * n_head * d_head) + warp_idx;
-    float *       s_warp  = (float *) (s_base + seq_idx * src0_nb3 + head_idx * src0_nb2 + head_off * d_state);
+    float *       s_warp  = K == 0 ? nullptr : (float *) (s_base + seq_idx * src0_nb3 + head_idx * src0_nb2 + head_off * d_state);
 
     // strides across n_seq_tokens
     const int stride_x  = src1_nb2 / sizeof(float);
@@ -214,7 +215,16 @@ __global__ void __launch_bounds__(d_state, 1)
         state[j] = s0_warp[WARP_SIZE * j + lane];
     }
 
+    const bool update = K > 0 && (!replay || !rep.update || rep.update[seq_idx]);
     if constexpr (replay) {
+        // If another sequence needs a checkpoint, preserve this row in the returned state.
+        if (!update && s_warp && s_warp != s0_warp) {
+#pragma unroll
+            for (int j = 0; j < c_factor; ++j) {
+                s_warp[WARP_SIZE * j + lane] = state[j];
+            }
+        }
+
         // The state rows are already in sequence order. Replay only the accepted prefix of the previous block.
         const int n_rep = src6[seq_idx];
         if (n_rep < 0 || n_rep > rep.n_pend) {
@@ -233,7 +243,7 @@ __global__ void __launch_bounds__(d_state, 1)
                 state[j] = fmaf(B[WARP_SIZE * j + lane], x_dt, __fmul_rn(state[j], dA));
             }
         }
-        if (rep.keep) {
+        if (update && rep.keep) {
 #pragma unroll
             for (int j = 0; j < c_factor; ++j) {
                 s_warp[WARP_SIZE * j + lane] = state[j];
@@ -275,7 +285,7 @@ __global__ void __launch_bounds__(d_state, 1)
         }
     }
 
-    if (replay && rep.keep) {
+    if (replay && (rep.keep || !update)) {
         return;
     }
 
@@ -695,8 +705,8 @@ static void ssm_scan_ssd_f32_cuda(
         CUDA_CHECK(cudaGetLastError());
     }
 
-    // Step 2: initialize running state from src0[ids[s]]
-    {
+    // Step 2: initialize running state from src0[ids[s]] unless replay already initialized it.
+    if (src6_d) {
         constexpr int BLOCK = 256;
         const int64_t state_size = d_state * head_dim * n_head;
         dim3 grid((state_size + BLOCK - 1) / BLOCK, n_seq);
@@ -858,7 +868,7 @@ static void ggml_cuda_op_ssm_scan_impl(ggml_backend_cuda_context & ctx, ggml_ten
     const int64_t n_t = src1->ne[2];  // number of tokens per sequence
     const int64_t n_s = src1->ne[3];  // number of sequences in the batch
     const int32_t K_param = ggml_get_op_params_i32(dst, 0);
-    const int64_t K = K_param > 0 ? K_param : 1;
+    const int64_t K = replay || K_param > 0 ? K_param : 1;
 
     const int64_t s_off = ggml_nelements(src1) * sizeof(float);
 
@@ -899,13 +909,30 @@ static void ggml_cuda_op_ssm_scan_impl(ggml_backend_cuda_context & ctx, ggml_ten
     GGML_ASSERT(src5->nb[2] <= (size_t)INT_MAX);
     GGML_ASSERT(src5->nb[3] <= (size_t)INT_MAX);
 
+    ssm_replay_args rep = {};
+    if (replay) {
+        rep.x      = (const float *) dst->src[6]->data;
+        rep.dt     = (const float *) dst->src[7]->data;
+        rep.B      = (const float *) dst->src[8]->data;
+        rep.update = src6->ne[1] == 2 ? src6_d + n_s : nullptr;
+        rep.n_pend = dst->src[6]->ne[2];
+        rep.keep   = ggml_get_op_params_i32(dst, 1) == 2;
+    }
+    const auto scan = [&](int64_t n_tokens) {
+        const auto launch = replay ? ssm_scan_f32_cuda<true> : ssm_scan_f32_cuda<false>;
+        launch(src0_d, src1_d, src2_d, src3_d, src4_d, src5_d, src6_d, dst_d,
+               src0->nb[2], src0->nb[3], src1->nb[2], src1->nb[3], src2->nb[1], src2->nb[2],
+               src3->nb[1], src4->nb[2], src4->nb[3], src5->nb[2], src5->nb[3],
+               s_off, nc, nr, nh, ng, n_tokens, n_s, K, cache, rep, stream);
+    };
+
 #if !defined(GGML_USE_HIP)
     // Mamba-2 with scalar A per head: use SSD matmul path for long sequences.
     // Requires NVIDIA Turing+ otherwise fallback to scan.
     const bool is_mamba2 = (src3->nb[1] == sizeof(float));
     const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
     const bool use_ssd = is_mamba2 && n_t > SSM_SSD_MIN_TOKENS
-                      && K == 1 && !replay
+                      && K == 1 && (!replay || (rep.update && !rep.keep))
                       && n_t <= SSM_SSD_MAX_TOKENS
                       && GGML_CUDA_CC_IS_NVIDIA(cc)
                       && cc >= GGML_CUDA_CC_TURING
@@ -918,8 +945,12 @@ static void ggml_cuda_op_ssm_scan_impl(ggml_backend_cuda_context & ctx, ggml_ten
         GGML_ASSERT(src0->nb[1] == nc         * sizeof(float));
         GGML_ASSERT(src0->nb[2] == nc * nr    * sizeof(float));
 
+        if (replay) {
+            // Ordinary prefill commits every sequence. Fold the pending rows into SSD's initial state.
+            scan(0);
+        }
         ssm_scan_ssd_f32_cuda(ctx,
-            src0_d, src1_d, src2_d, src3_d, src4_d, src5_d, src6_d, dst_d,
+            src0_d, src1_d, src2_d, src3_d, src4_d, src5_d, replay ? nullptr : src6_d, dst_d,
             (int64_t)(src0->nb[3] / sizeof(float)),
             (int)(src1->nb[2] / sizeof(float)), (int)(src1->nb[3] / sizeof(float)),
             (int)(src2->nb[1] / sizeof(float)), (int)(src2->nb[2] / sizeof(float)),
@@ -930,19 +961,7 @@ static void ggml_cuda_op_ssm_scan_impl(ggml_backend_cuda_context & ctx, ggml_ten
         return;
     }
 #endif
-    ssm_replay_args rep = {};
-    if (replay) {
-        rep.x      = (const float *) dst->src[6]->data;
-        rep.dt     = (const float *) dst->src[7]->data;
-        rep.B      = (const float *) dst->src[8]->data;
-        rep.n_pend = dst->src[6]->ne[2];
-        rep.keep   = ggml_get_op_params_i32(dst, 1) == 2;
-    }
-    const auto scan = replay ? ssm_scan_f32_cuda<true> : ssm_scan_f32_cuda<false>;
-    scan(src0_d, src1_d, src2_d, src3_d, src4_d, src5_d, src6_d, dst_d,
-         src0->nb[2], src0->nb[3], src1->nb[2], src1->nb[3], src2->nb[1], src2->nb[2],
-         src3->nb[1], src4->nb[2], src4->nb[3], src5->nb[2], src5->nb[3],
-         s_off, nc, nr, nh, ng, n_t, n_s, K, cache, rep, stream);
+    scan(n_t);
 }
 
 void ggml_cuda_op_ssm_scan(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
