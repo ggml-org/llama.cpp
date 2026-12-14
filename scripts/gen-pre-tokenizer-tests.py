@@ -12,12 +12,15 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import random
 import subprocess
 from pathlib import Path
 
 from huggingface_hub import hf_hub_download
 from tokenizers import Tokenizer
+
+logger = logging.getLogger("gen-pre-tokenizer-tests")
 
 # pre-type id, pre-type name, reference model (first BPE model of convert_hf_to_gguf_update.py with this pre-type)
 # not listed: SPM-style pre-types that only split on newlines (gemma4, sarvam-moe, domyn-small, mmbert)
@@ -144,6 +147,7 @@ def main():
     parser.add_argument("--out", default="tests/pre-tokenizer")
     parser.add_argument("--test-unicode", help="path to test-unicode, to mark the lines that llama.cpp does not match yet")
     args = parser.parse_args()
+    logging.basicConfig(level=logging.INFO)
 
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
@@ -159,17 +163,17 @@ def main():
         try:
             tok = Tokenizer.from_file(hf_hub_download(repo, "tokenizer.json"))
         except Exception as e:
-            print(f"skip {pre_name}: cannot load {repo}: {type(e).__name__}")
+            logger.info(f"skip {pre_name}: cannot load {repo}: {type(e).__name__}")
             continue
         cfg = json.dumps(json.loads(tok.to_str()).get("pre_tokenizer"))
         if tok.pre_tokenizer is None or '"Metaspace"' in cfg or '"add_prefix_space": true' in cfg:
-            print(f"skip {pre_name}: no regex pre-tokenizer in {repo}")
+            logger.info(f"skip {pre_name}: no regex pre-tokenizer in {repo}")
             continue
         body = []
         for t in texts:
             lens = splits(tok, t)
             if lens is None:
-                print(f"skip {pre_name}: pre-tokenizer of {repo} drops text")
+                logger.info(f"skip {pre_name}: pre-tokenizer of {repo} drops text")
                 break
             body.append(" ".join(map(str, lens)) + "\n")
         else:
@@ -194,7 +198,7 @@ def main():
         lines = ["# texts (0-based index in texts.txt) where llama.cpp does not match the reference yet, not checked by test-unicode\n"]
         for pre in sorted(bad):
             lines.append(f"{pre} {names[pre]}: {ranges(sorted(bad[pre]))}\n")
-            print(f"{names[pre]}: {len(bad[pre])} known mismatches")
+            logger.info(f"{names[pre]}: {len(bad[pre])} known mismatches")
         known.write_text("".join(lines))
 
 
