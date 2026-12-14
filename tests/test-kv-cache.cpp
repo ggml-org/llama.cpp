@@ -24,6 +24,7 @@ static void init_model(llama_model & model, uint32_t n_layer) {
 
 struct state_io : llama_io_write_i, llama_io_read_i {
     std::vector<uint8_t> bytes;
+    std::vector<uint8_t> tensor_bytes;
     size_t offset = 0;
 
     void write(const void * src, size_t size) override {
@@ -44,6 +45,7 @@ struct state_io : llama_io_write_i, llama_io_read_i {
         const size_t old_size = bytes.size();
         bytes.resize(old_size + size);
         ggml_backend_tensor_get(tensor, bytes.data() + old_size, start, size);
+        tensor_bytes.insert(tensor_bytes.end(), bytes.begin() + old_size, bytes.end());
         offset += size;
     }
 
@@ -57,6 +59,22 @@ struct state_io : llama_io_write_i, llama_io_read_i {
 
     size_t n_bytes() override { return offset; }
 };
+
+static void fill_tensors(llama_kv_cache & kv, uint8_t seed) {
+    ggml_init_params params = { 2 * ggml_tensor_overhead(), nullptr, true };
+    ggml_context_ptr ctx(ggml_init(params));
+    llama_kv_cache::slot_info sinfo;
+    sinfo.s0 = 0;
+    sinfo.s1 = kv.get_n_stream() - 1;
+    for (auto * tensor : { kv.get_k_storage(0), kv.get_v(ctx.get(), 0, kv.get_size(), sinfo) }) {
+        std::vector<uint8_t> data(ggml_nbytes(tensor));
+        for (size_t i = 0; i < data.size(); ++i) {
+            data[i] = seed + i % 251;
+        }
+        ggml_backend_tensor_set(tensor, data.data(), 0, data.size());
+        ++seed;
+    }
+}
 
 static void add_tokens(llama_kv_cache & kv, llama_seq_id seq_id, llama_pos p0, uint32_t n) {
     llama_batch_allocr balloc(1);
@@ -92,11 +110,15 @@ static int test_state_restore() {
                             if (!empty) {
                                 add_tokens(kv, src, 2, 3);
                             }
+                            fill_tensors(kv, 17);
                             state_io saved;
                             kv.state_write(saved, src, flags);
                             kv.clear(true);
+                            fill_tensors(kv, 101);
+                            state_io before[3];
                             for (llama_seq_id seq = 0; seq < 3; ++seq) {
                                 add_tokens(kv, seq, 10 + seq * 5, 4);
+                                kv.state_write(before[seq], seq);
                             }
                             saved.offset = 0;
                             kv.state_read(saved, dst, flags);
@@ -106,6 +128,13 @@ static int test_state_restore() {
                                 const llama_pos lo = replaced ? (empty ? -1 : 2) : 10 + seq * 5;
                                 const llama_pos hi = replaced ? (empty ? -1 : 4) : 13 + seq * 5;
                                 ok = ok && kv.seq_pos_min(seq) == lo && kv.seq_pos_max(seq) == hi;
+                                state_io after;
+                                kv.state_write(after, seq);
+                                if (replaced) {
+                                    ok = ok && after.tensor_bytes == saved.tensor_bytes;
+                                } else {
+                                    ok = ok && after.bytes == before[seq].bytes;
+                                }
                             }
                             ++cases;
                             if (!ok) {
@@ -168,6 +197,44 @@ static int test_state_restore() {
                 rejected = true;
             }
             check(rejected && kv.seq_pos_max(2) == 2, "invalid-header");
+
+            for (int malformed = 0; malformed < 3; ++malformed) {
+                kv.clear(true);
+                fill_tensors(kv, 43);
+                state_io before[3];
+                for (llama_seq_id seq = 0; seq < 3; ++seq) {
+                    add_tokens(kv, seq, 0, 3);
+                    kv.state_write(before[seq], seq);
+                }
+                state_io broken;
+                const uint32_t streams = kv.get_n_stream();
+                const uint32_t zero = 0;
+                const uint32_t oversized = kv.get_size() + 1;
+                broken.write(&streams, sizeof(streams));
+                if (malformed != 0) {
+                    for (uint32_t s = 0; s + 1 < streams; ++s) {
+                        broken.write(&zero, sizeof(zero));
+                    }
+                }
+                if (malformed == 2) {
+                    broken.write(&oversized, sizeof(oversized));
+                }
+                broken.offset = 0;
+                rejected = false;
+                try {
+                    kv.state_read(broken, 2);
+                } catch (const std::runtime_error &) {
+                    rejected = true;
+                }
+                bool ok = rejected;
+                for (llama_seq_id seq = 0; seq < 3; ++seq) {
+                    state_io after;
+                    kv.state_write(after, seq);
+                    // Oversized restores already clear the destination in state_clear().
+                    ok = ok && (malformed == 2 && seq == 2 ? kv.seq_pos_max(seq) == -1 : after.bytes == before[seq].bytes);
+                }
+                check(ok, malformed == 0 ? "truncated-first-stream" : malformed == 1 ? "truncated-last-stream" : "oversized-stream");
+            }
         }
     }
     std::printf("RESTORE_MATRIX cases=%d failures=%d\n", cases, failures);
