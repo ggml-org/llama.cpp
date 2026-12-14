@@ -593,7 +593,7 @@ void launch_mul_mat_vec_f_cuda(
     int64_t niter_best      = (ncols + 2*warp_size - 1) / (2*warp_size);
     int64_t max_block_size  = 256;
     const int cc = ggml_cuda_info().devices[device].cc;
-    
+
     if(cc > GGML_CUDA_CC_OFFSET_AMD && cc < GGML_CUDA_CC_RDNA1) {
         max_block_size = 128;
     }
