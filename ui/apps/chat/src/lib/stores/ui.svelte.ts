@@ -95,6 +95,9 @@ class UiStore {
 	/** The share the share dialog is open for, `null` while closed. */
 	conversationShare = $state<ConversationShareOptions | null>(null);
 
+	/** A `?q=` link's prompt until its conversation shows it, so the page opens on that conversation. */
+	deepLinkPrompt = $state<string | null>(null);
+
 	/** Repo the Discover dialog selects when it opens, set by a model row. */
 	discoverModelFocus = $state<string | null>(null);
 

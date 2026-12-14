@@ -1,10 +1,13 @@
 <script lang="ts">
 	import { ChatScreen, ChatTabs } from '#lib/components/app/index.ts';
-	import { NEW_CHAT_TAB_ID } from '#lib/constants/index.ts';
-	import { deviceStore, settingsStore, tabsStore } from '#lib/stores/index.ts';
+	import { NEW_CHAT_TAB_ID, URL_PARAMS } from '#lib/constants/index.ts';
+	import { deviceStore, settingsStore, tabsStore, uiStore } from '#lib/stores/index.ts';
 	import { page } from '$app/state';
 
 	let { children } = $props();
+
+	// set before ChatScreen starts, so a `?q=` link never draws the new-chat screen first
+	uiStore.deepLinkPrompt = page.url.searchParams.get(URL_PARAMS.QUERY);
 
 	// the new-chat screen is the bare `#/` route (no conversation id)
 	let showCenteredEmpty = $derived(!page.params.id);
