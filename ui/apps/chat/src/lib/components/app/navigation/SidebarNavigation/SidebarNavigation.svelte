@@ -32,9 +32,10 @@
 		SIDEBAR_OVERSTRETCH_PX,
 		SIDEBAR_REVEAL_ACTION_DELAY_MS,
 		SIDEBAR_SETTLE_MS,
-		SIDEBAR_TOGGLE_MS
+		SIDEBAR_TOGGLE_MS,
+		SIDEBAR_TOP_INSET
 	} from '#lib/constants/index.ts';
-	import { SidebarAction } from '#lib/enums/index.ts';
+	import { SidebarAction, TitlebarLayout } from '#lib/enums/index.ts';
 	import { useKeyboardShortcuts } from '#lib/hooks/use-keyboard-shortcuts.svelte.ts';
 	import { useMarqueeSelection } from '#lib/hooks/use-marquee-selection.svelte.ts';
 	import { RouterService } from '#lib/services/router.service.ts';
@@ -77,16 +78,12 @@
 	// on desktop the logo is the sidebar's toggle: a click keeps it always shown, the next
 	// lets it go back to auto-hiding
 	const isLogoToggle = $derived(innerWidth > 768);
-	// a desktop install that can give its title bar to the page: the sidebar sits right under the title bar
-	const isFlushTop = $derived(
-		deviceStore.isDesktopWebApp && deviceStore.supportsWindowControlsOverlay && !isOnMobile
-	);
+	const titlebarLayout = $derived(deviceStore.titlebarLayout);
+	const isNativeOverlay = $derived(titlebarLayout === TitlebarLayout.NATIVE_OVERLAY);
 	// title bar given to the page: a key beside the window buttons toggles the sidebar, in place of the logo
-	const isTitlebarToggleShown = $derived(deviceStore.isWindowControlsOverlay && !isOnMobile);
-	// Chrome paints an opaque box behind its window buttons: the sidebar stays below the strip there
-	const isChromeOverlay = $derived(isTitlebarToggleShown && deviceStore.isDesktopChromium);
-	// elsewhere the toggle shows on hover, as in a macOS sidebar
-	const isToggleOnHover = $derived(isTitlebarToggleShown && !isChromeOverlay);
+	const isTitlebarToggleShown = $derived(
+		isNativeOverlay || titlebarLayout === TitlebarLayout.CHROME_OVERLAY
+	);
 
 	/** Swaps between docked and floating without a transition, on the next frames. */
 	function snapDocked(docked: boolean, then?: () => void) {
@@ -621,16 +618,12 @@
 	<!-- svelte-ignore a11y_no_static_element_interactions -->
 	<aside
 		bind:this={asideEl}
+		style:--sidebar-top={SIDEBAR_TOP_INSET[titlebarLayout]}
 		class={[
 			'fixed md:sticky top-0 left-0 md:left-0 md:ml-2 pt-2 z-0 w-(--sidebar-reveal)',
 			// over the tabs in the title bar (z-25) while it peeks
 			isTitlebarToggleShown ? 'md:z-26' : 'md:z-20',
-			// up under the window buttons, below the strip in Chrome, else a little below the top
-			isChromeOverlay
-				? 'h-dvh md:top-[calc(var(--titlebar-area-height)+0.5rem)] md:mt-[calc(var(--titlebar-area-height)+0.5rem)] md:h-[calc(100dvh-var(--titlebar-area-height)-1.125rem)]'
-				: isFlushTop && !isTitlebarToggleShown
-					? 'h-dvh md:top-1 md:mt-1 md:h-[calc(100dvh-0.875rem)]'
-					: 'h-dvh md:top-2 md:mt-2 md:h-[calc(100dvh-1.125rem)]',
+			'h-dvh md:top-(--sidebar-top) md:mt-(--sidebar-top) md:h-[calc(100dvh-var(--sidebar-top)-0.625rem)]',
 			// phone: it stays put under the page, which slides aside to uncover it
 			isOnMobile && 'bg-(--sidebar-reveal-bg)',
 			// concentric with the footer group inset in it (--surface-sidebar-radius in app.css)
@@ -666,7 +659,7 @@
 		>
 			{#if isTitlebarToggleShown}
 				<!-- the header the window buttons and the toggle sit in -->
-				{#if !isChromeOverlay}
+				{#if isNativeOverlay}
 					<div
 						aria-hidden="true"
 						class="h-[calc(var(--titlebar-area-height)/2+0.75rem)] shrink-0"
@@ -804,7 +797,7 @@
 	<SidebarNavigationTitlebarToggle
 		aside={asideEl}
 		onToggle={toggleExpandedMode}
-		showOnHover={isToggleOnHover}
+		showOnHover={isNativeOverlay}
 	/>
 {/if}
 

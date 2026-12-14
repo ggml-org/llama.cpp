@@ -24,3 +24,23 @@ export function toRgb(color: string): string {
 
 	return `rgb(${r}, ${g}, ${b})`;
 }
+
+const themeColorSelector = (owner: string) => `meta[name="theme-color"][${owner}]`;
+
+/** Keeps the theme-color marked by `owner`, ahead of the app's ones, at the page background. */
+export function syncThemeColor(owner: string): void {
+	let meta = document.head.querySelector<HTMLMetaElement>(themeColorSelector(owner));
+
+	if (!meta) {
+		meta = document.createElement('meta');
+		meta.name = 'theme-color';
+		meta.setAttribute(owner, '');
+		document.head.prepend(meta);
+	}
+
+	meta.content = toRgb(getComputedStyle(document.body).backgroundColor);
+}
+
+export function removeThemeColor(owner: string): void {
+	document.head.querySelector(themeColorSelector(owner))?.remove();
+}

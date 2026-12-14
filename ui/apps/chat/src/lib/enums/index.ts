@@ -102,6 +102,7 @@ export {
 	ScrollCarouselVariant,
 	SidebarAction,
 	SidebarSectionKind,
+	TitlebarLayout,
 	TooltipSide,
 	UrlProtocol
 } from './ui.enums';

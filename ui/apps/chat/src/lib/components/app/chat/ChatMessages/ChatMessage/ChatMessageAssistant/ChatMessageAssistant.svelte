@@ -267,7 +267,7 @@
 				var(--last-user-message-height, 18rem) + var(--chat-form-height, 6rem) +
 					var(--chat-form-bottom-position, 1rem) + var(--chat-form-padding-top, 6rem) +
 					var(--assistant-margin-top, 1rem) + var(--chat-tabs-offset, 0px) +
-					var(--titlebar-area-height, 0px) + var(--sent-message-top-offset)
+					var(--titlebar-area-height) + var(--sent-message-top-offset)
 			);
 		}
 	}

@@ -44,11 +44,13 @@ export const FAVICON_PATHS = {
 	SVG_LIGHT: 'favicon.svg'
 } as const;
 
-/** The theme-color a desktop install keeps in step with the page background, for its title bar. */
-export const DESKTOP_APP_THEME_COLOR_SELECTOR = 'meta[name="theme-color"][data-desktop-app]';
-
-/** On <html> while this page runs a conversation, so a native window hosting it keeps it alive. */
-export const CHAT_RUNNING_ATTRIBUTE = 'data-chat-running';
+/** Theme-colors of the app's own that follow the page background, each marked by its owner. */
+export const THEME_COLOR_OWNERS = {
+	/** A desktop install's, for its title bar. */
+	DESKTOP_APP: 'data-desktop-app',
+	/** The phone sidebar's while it is open, for the browser's bars. */
+	SIDEBAR_REVEAL: 'data-sidebar-reveal'
+} as const;
 
 export const FAVICON_SELECTORS = {
 	ICO_48X48: 'link[rel="icon"][sizes="48x48"]',

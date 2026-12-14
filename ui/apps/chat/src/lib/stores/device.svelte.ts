@@ -4,13 +4,14 @@
  * Device capabilities, OS theme and viewport in one class store:
  * deviceStore.isMobile, deviceStore.isApplePlatform / isIOSDevice / isIOSSafari / isWKWebView /
  * isMacSafari / isDesktopChromium / isStandalone / isWindowControlsOverlay / supportsWindowControlsOverlay /
- * isDesktopWebApp, deviceStore.systemTheme.isDark.
+ * isDesktopWebApp / titlebarLayout, deviceStore.systemTheme.isDark.
  *
  * UA-derived flags are static for the session; isStandalone and systemTheme
  * track live media query changes.
  */
 
 import { DEFAULT_MOBILE_BREAKPOINT, MEDIA_QUERIES } from '#lib/constants/index.ts';
+import { TitlebarLayout } from '#lib/enums/index.ts';
 import { browser } from '$app/env';
 import { MediaQuery } from 'svelte/reactivity';
 
@@ -81,6 +82,18 @@ class DeviceStore {
 	/** A finger is the main pointer, so typing uses the on-screen keyboard. */
 	get isTouch(): boolean {
 		return this.coarsePointer.current;
+	}
+
+	get titlebarLayout(): TitlebarLayout {
+		if (this.isMobile) return TitlebarLayout.NONE;
+
+		if (this.isWindowControlsOverlay) {
+			return this.isDesktopChromium ? TitlebarLayout.CHROME_OVERLAY : TitlebarLayout.NATIVE_OVERLAY;
+		}
+
+		return this.isDesktopWebApp && this.supportsWindowControlsOverlay
+			? TitlebarLayout.BROWSER
+			: TitlebarLayout.NONE;
 	}
 
 	constructor() {

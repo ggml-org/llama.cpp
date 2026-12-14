@@ -23,15 +23,15 @@
 	});
 </script>
 
-<!-- the tab bar's height (pt-3.25 + h-10), so the chat column still fits the viewport; in the
-     title bar strip, only what of it (h-10) the strip can't hold -->
+<!-- the tab bar's height with its padding, so the chat column still fits the viewport; in the
+     title bar strip, only what of the bar the strip can't hold -->
 <div
 	class={[
 		showTabs && 'md:[--chat-tabs-offset:var(--chat-tabs-height)]',
 		showTabs &&
 			(deviceStore.isWindowControlsOverlay
-				? 'md:[--chat-tabs-height:max(0px,calc(2.5rem-var(--titlebar-area-height)))]'
-				: 'md:[--chat-tabs-height:3.3125rem]')
+				? 'md:[--chat-tabs-height:max(0px,calc(var(--chat-tabs-bar-height)-var(--titlebar-area-height)))]'
+				: 'md:[--chat-tabs-height:calc(var(--chat-tabs-padding-top)+var(--chat-tabs-bar-height))]')
 	]}
 >
 	{#if showTabs}

@@ -18,7 +18,6 @@
 		BOX_BORDER,
 		CHAT_FORM_CHROME_FADE_MS,
 		CHAT_RUNNING_ATTRIBUTE,
-		DESKTOP_APP_THEME_COLOR_SELECTOR,
 		FAVICON_PATHS,
 		FAVICON_SELECTORS,
 		HEADERS,
@@ -26,6 +25,7 @@
 		NEW_CHAT_TAB_ID,
 		ROUTES,
 		SETTINGS_KEYS,
+		THEME_COLOR_OWNERS,
 		TOOLTIP_DELAY_DURATION
 	} from '#lib/constants/index.ts';
 	import { MimeTypeApplication } from '#lib/enums/index.ts';
@@ -47,7 +47,7 @@
 		versionStore
 	} from '#lib/stores/index.ts';
 	import { initStores } from '#lib/stores/init.ts';
-	import { hapticTap, toRgb } from '#lib/utils/index.ts';
+	import { hapticTap, syncThemeColor } from '#lib/utils/index.ts';
 	import { goto, syncLinkHistoryMode } from '#lib/utils/navigation.ts';
 	import { serverUrl } from '#lib/utils/server-config.ts';
 	import { browser } from '$app/env';
@@ -249,21 +249,8 @@
 
 		void mode.current;
 
-		let meta = document.head.querySelector<HTMLMetaElement>(DESKTOP_APP_THEME_COLOR_SELECTOR);
-
-		if (!meta) {
-			meta = document.createElement('meta');
-			meta.name = 'theme-color';
-			meta.dataset.desktopApp = '';
-			document.head.prepend(meta);
-		}
-
-		const themeColor = meta;
-
 		// read once the theme class is on the page
-		requestAnimationFrame(() => {
-			themeColor.content = toRgb(getComputedStyle(document.body).backgroundColor);
-		});
+		requestAnimationFrame(() => syncThemeColor(THEME_COLOR_OWNERS.DESKTOP_APP));
 	});
 
 	$effect(() => {

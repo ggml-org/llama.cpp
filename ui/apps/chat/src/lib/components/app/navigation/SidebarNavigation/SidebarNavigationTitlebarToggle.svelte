@@ -70,7 +70,7 @@
 <div
 	bind:this={toggleEl}
 	class={[
-		'titlebar-start fixed z-30 flex items-center transition-opacity duration-150 has-[:focus-visible]:opacity-100',
+		'titlebar-start titlebar-no-drag fixed z-30 flex items-center transition-opacity duration-150 has-[:focus-visible]:opacity-100',
 		!showOnHover || isCornerHovered ? 'opacity-100' : 'opacity-0'
 	]}
 >
