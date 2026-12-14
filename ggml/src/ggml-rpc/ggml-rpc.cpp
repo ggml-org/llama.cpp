@@ -1908,8 +1908,7 @@ bool rpc_server::free_buffer(const rpc_msg_free_buffer_req & request) {
     // since their nodes may hold pointers to the buffer being freed. The client
     // will have to re-serialize its graphs from now on.
     // Erase the entries, so that the cache size stays in step with the client,
-    // which forgets its graph uids too: a stale entry would make the server reach
-    // GRAPH_CACHE_MAX and drop graphs that the client still counts as cached.
+    // which forgets its graph uids too.
     for (auto & sgs : stored_graphs) {
         sgs.clear();
     }
