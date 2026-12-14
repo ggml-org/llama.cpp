@@ -1,6 +1,7 @@
 #pragma once
 
-#include "common.cuh"
+#include "common-arch.cuh"
+#include "common-context.cuh"
 #include "mm.cuh"
 #include "mmid.cuh"
 #include "quantize-types.cuh"

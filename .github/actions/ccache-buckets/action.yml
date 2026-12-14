@@ -26,7 +26,7 @@ runs:
       shell: bash
       run: |
         python3 -m venv .venv-hf
-        .venv-hf/bin/pip install -U huggingface_hub==1.28.0
+        .venv-hf/bin/pip install -U huggingface_hub[hf_xet]==1.28.0
 
     - name: Restore ccache from buckets
       if: ${{ inputs.save != 'true' }}

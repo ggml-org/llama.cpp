@@ -1,3 +1,8 @@
+#include "common-arch.cuh"
+#include "common-context.cuh"
+#include "common-fastdiv.cuh"
+#include "common-float.cuh"
+#include "common-math.cuh"
 #include "convert.cuh"
 #include "dequantize.cuh"
 

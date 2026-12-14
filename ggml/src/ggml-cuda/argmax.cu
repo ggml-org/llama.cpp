@@ -2,7 +2,8 @@
 #include <cstdint>
 
 #include "argmax.cuh"
-#include "common.cuh"
+#include "common-context.cuh"
+#include "common-reduce.cuh"
 #include "sum.cuh"
 
 static __global__ void argmax_f32(const float * __restrict__ x, int32_t * __restrict__ dst, const int64_t ncols) {

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "common-context.cuh"
+
 #include "mm.cuh"
 
 // ids != nullptr: MUL_MAT_ID. dst is the MUL_MAT or MUL_MAT_ID node, it holds the src1 precision requested by the graph.

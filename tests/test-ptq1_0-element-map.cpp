@@ -1,6 +1,6 @@
 // Verifies that the element order of the CUDA PTQ1_0 accessor (ptq1_0_trit in
-// ggml-cuda/common.cuh) matches the CPU codec. The accessor is pure integer logic, so
-// it is checked on the host; keep the copy below in sync with common.cuh.
+// ggml-cuda/ptq1_0.cuh) matches the CPU codec. The accessor is pure integer logic, so
+// it is checked on the host; keep the copy below in sync with ptq1_0.cuh.
 #include "ggml.h"
 
 #include <cstdio>
@@ -11,7 +11,7 @@
 #define QK_PTQ1_0 128
 struct block_ptq1_0 { uint8_t qs[24]; uint8_t qh[2]; uint16_t d; };
 
-// --- copy of ptq1_0_trit from ggml-cuda/common.cuh ---
+// --- copy of ptq1_0_trit from ggml-cuda/ptq1_0.cuh ---
 static int ptq1_0_trit(const block_ptq1_0 * x, const int e) {
     uint8_t b; int n;
     if (e < 80)       { b = x->qs[e & 15];              n = e >> 4; }

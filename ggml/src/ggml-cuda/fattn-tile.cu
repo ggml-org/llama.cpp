@@ -1,4 +1,4 @@
-#include "common.cuh"
+#include "common-context.cuh"
 #include "fattn-tile.cuh"
 
 template <ggml_type type_K, ggml_type type_V>

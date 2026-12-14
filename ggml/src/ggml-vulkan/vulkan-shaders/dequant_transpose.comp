@@ -11,7 +11,7 @@ layout (binding = 0) readonly buffer A_PACKED16 {A_TYPE_PACKED16 data_a_packed16
 #if defined(A_TYPE_PACKED32)
 layout (binding = 0) readonly buffer A_PACKED32 {A_TYPE_PACKED32 data_a_packed32[];};
 #endif
-layout (binding = 1) writeonly buffer D {D_TYPE data_b[];};
+layout (binding = 1) writeonly buffer D {uvec4 data_b[];};
 layout (binding = 2) readonly buffer R {int data_rows[];};
 
 // dequantize4()/get_dm() are the shared per-type callbacks. Include after the
@@ -20,79 +20,63 @@ layout (binding = 2) readonly buffer R {int data_rows[];};
 
 // The f16 scratch cannot represent values outside +/-65504. Clamp first so an
 // out-of-range dequantized value saturates instead of becoming +/-Inf.
-vec4 clamp_f16(vec4 v) {
-    return min(max(v, vec4(-65504.0)), vec4(65504.0));
+uint pack_f16(vec2 v) {
+    return packHalf2x16(clamp(v, vec2(-65504.0), vec2(65504.0)));
 }
 
-// For QUANT_R == 2 a dequantize4() window covers two packed bytes, so its
-// values land at {iqs, iqs + 16, iqs + 1, iqs + 17}; for QUANT_R == 1 they are
-// four consecutive elements. The element index is also its offset from blk_base.
-void store4(uint blk_base, uint iqs, vec4 v) {
-    v = clamp_f16(v);
-#if QUANT_R == 2
-    data_b[blk_base + iqs     ] = D_TYPE(v.x);
-    data_b[blk_base + iqs + 16] = D_TYPE(v.y);
-    data_b[blk_base + iqs +  1] = D_TYPE(v.z);
-    data_b[blk_base + iqs + 17] = D_TYPE(v.w);
-#else
-    data_b[blk_base + iqs + 0] = D_TYPE(v.x);
-    data_b[blk_base + iqs + 1] = D_TYPE(v.y);
-    data_b[blk_base + iqs + 2] = D_TYPE(v.z);
-    data_b[blk_base + iqs + 3] = D_TYPE(v.w);
-#endif
-}
+// Each invocation converts 8 consecutive values of one block and writes them with one 16-byte store,
+// so a subgroup writes contiguous memory.
+const uint VALUES_PER_INVOCATION = 8;
+// must match the pipeline's wg_denoms
+const uint VALUES_PER_WORKGROUP = 4096;
 
 void main() {
 #ifdef NEEDS_INIT_IQ_SHMEM
     init_iq_shmem(gl_WorkGroupSize);
 #endif
 
-    const uint i = gl_WorkGroupID.x * 4 + gl_LocalInvocationID.x / 64;
-
-    const uint tid = gl_LocalInvocationID.x % 64;
-    const uint il  = tid/32;
-    const uint ir  = tid%32;
-    const uint ib = 32*i + ir;
-    if (ib >= p.nel / 32) {
-        return;
-    }
-
     // read [HS, NH, KV, NS], write [HS, KV, NH, NS]
     const uint HS = p.M, NH = p.K, KVn = p.stride_a;
-    const uint e0 = ib * 32;
-    const uint blk_base = (e0 % HS)
-                        + ((e0 / (HS * NH)) % KVn) * HS
-                        + ((e0 / HS) % NH) * (HS * KVn)
-                        + (e0 / (HS * NH * KVn)) * (HS * KVn * NH);
+    const uint blocks_per_row = HS * NH / QUANT_K;
 
-    // Two threads per block, 16 elements each: 8 packed bytes for QUANT_R == 2,
-    // 16 consecutive elements for QUANT_R == 1.
-#if QUANT_R == 2
-    const uint iqs_base = 8*il;
-    const uint iqs_step = 2;
-#else
-    const uint iqs_base = 16*il;
-    const uint iqs_step = 4;
-#endif
-
-    uint a_idx = ib;
-    // A nonzero stride_b is the size of the shared cache for row-list gathers.
-    if (p.stride_b != 0) {
-        const uint blocks_per_row = HS * NH / 32;
-        const uint row = uint(data_rows[ib / blocks_per_row]);
-        if (row >= p.stride_b) {
-            [[unroll]] for (uint k = 0; k < 4; ++k) {
-                store4(blk_base, iqs_base + k*iqs_step, vec4(0.0));
-            }
+    [[unroll]] for (uint pass = 0; pass < VALUES_PER_WORKGROUP / (gl_WorkGroupSize.x * VALUES_PER_INVOCATION); ++pass) {
+        const uint e0 = gl_WorkGroupID.x * VALUES_PER_WORKGROUP + (pass * gl_WorkGroupSize.x + gl_LocalInvocationID.x) * VALUES_PER_INVOCATION;
+        if (e0 >= p.nel) {
             return;
         }
-        a_idx = row * blocks_per_row + ib % blocks_per_row;
-    }
+        const uint b_idx = (e0 % HS)
+                         + ((e0 / (HS * NH)) % KVn) * HS
+                         + ((e0 / HS) % NH) * (HS * KVn)
+                         + (e0 / (HS * NH * KVn)) * (HS * KVn * NH);
 
-    const vec2 dm = get_dm(a_idx, 0);
+        uint ib = e0 / QUANT_K;
+        // A nonzero stride_b is the size of the shared cache for row-list gathers.
+        if (p.stride_b != 0) {
+            const uint row = uint(data_rows[e0 / (HS * NH)]);
+            if (row >= p.stride_b) {
+                data_b[b_idx / VALUES_PER_INVOCATION] = uvec4(0);
+                continue;
+            }
+            ib = row * blocks_per_row + ib % blocks_per_row;
+        }
 
-    [[unroll]] for (uint k = 0; k < 4; ++k) {
-        const uint iqs = iqs_base + k*iqs_step;
-        store4(blk_base, iqs, dequantize4(a_idx, iqs, 0) * dm.x + dm.y);
+        const vec2 dm = get_dm(ib, 0);
+        // position of the first value in its block: 0, 8, 16 or 24
+        const uint j = e0 % QUANT_K;
+        uvec4 packed;
+#if QUANT_R == 2
+        // dequantize4() returns the values {iqs, iqs + 16, iqs + 1, iqs + 17}, so values 0-15 are its .xz pairs and values 16-31 its .yw pairs
+        [[unroll]] for (uint k = 0; k < 4; ++k) {
+            const vec4 v = dequantize4(ib, j % 16 + 2 * k, 0) * dm.x + dm.y;
+            packed[k] = pack_f16(j < 16 ? v.xz : v.yw);
+        }
+#else
+        [[unroll]] for (uint k = 0; k < 2; ++k) {
+            const vec4 v = dequantize4(ib, j + 4 * k, 0) * dm.x + dm.y;
+            packed[2 * k]     = pack_f16(v.xy);
+            packed[2 * k + 1] = pack_f16(v.zw);
+        }
+#endif
+        data_b[b_idx / VALUES_PER_INVOCATION] = packed;
     }
 }

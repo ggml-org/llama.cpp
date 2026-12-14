@@ -1,5 +1,10 @@
+#include "common-arch.cuh"
+#include "common-context.cuh"
+#include "common-fastdiv.cuh"
 #include "conv2d.cuh"
 #include "convert.cuh"
+
+#include <algorithm>
 #include "mma.cuh"
 
 struct conv_params {

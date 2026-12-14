@@ -1,6 +1,9 @@
 #pragma once
 
+#include "common-float.cuh"
+
 #include "mmq-config.cuh"
+#include "ptq1_0.cuh"
 #include "vecdotq.cuh"
 
 // Fused gate/up/GLU: the weight tile alternates chunks of this many up and gate rows, so rows r and r + 8 of an MMA tile (same thread) pair up.

@@ -1,4 +1,5 @@
-#include "common.cuh"
+#include "common-arch.cuh"
+#include "common-context.cuh"
 #include "mmq-config.cuh"
 #include "quantize.cuh"
 #include "mmid.cuh"
