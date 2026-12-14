@@ -640,10 +640,6 @@ Remember to use the "-ngl" parameter
 # ggml_vulkan: 0 = Mali-G77 MC9 (Mali-G77 MC9) | uma: 1 | fp16: 1 | bf16: 0 | warp size: 16 | shared memory: 32768 | int dot: 0 | matrix cores: none
 ```
 
-#### Benchmark data
-
-Please note that this data was measured on the low-speed path (Vulkan 1.1); for details, see [Blog](https://jetsontan.github.io/blog/llamacpp-on-old-vulkan-driver.html).
-
 ### For Mac users:
 
 Generally, follow LunarG's [Getting Started with the MacOS Vulkan SDK](https://vulkan.lunarg.com/doc/sdk/latest/mac/getting_started.html) guide for installation and setup of the Vulkan SDK. There are two options of Vulkan drivers on macOS, both of which implement translation layers to map Vulkan to Metal. They can be hot-swapped by setting the `VK_ICD_FILENAMES` environment variable to point to the respective ICD JSON file.
