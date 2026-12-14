@@ -202,7 +202,7 @@
 
 				{#if hasTemplates && onTemplateSelect}
 					{#if hasResources}
-						<div class="my-1 border-t border-border/30"></div>
+						<div class="my-1 border-t border-divider"></div>
 					{/if}
 
 					<div class="py-0.5 text-label-sm tracking-wide text-muted-foreground/70 uppercase">

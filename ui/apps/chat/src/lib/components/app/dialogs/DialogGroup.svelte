@@ -3,7 +3,6 @@
 	import { Button } from '@ggml-org/llama-ui/ui/button';
 	import { Input } from '@ggml-org/llama-ui/ui/input';
 	import { Label } from '@ggml-org/llama-ui/ui/label';
-	import { FolderPlus, Pencil } from '@lucide/svelte';
 	import { GROUP_NAME_MAX_LENGTH } from '#lib/constants/index.ts';
 	import { groupsStore, uiStore } from '#lib/stores/index.ts';
 	import { untrack } from 'svelte';
@@ -61,15 +60,7 @@
 		}}
 	>
 		<AlertDialog.Header>
-			<AlertDialog.Title class="flex items-center gap-2">
-				{#if group}
-					<Pencil class="h-5 w-5" />
-				{:else}
-					<FolderPlus class="h-5 w-5" />
-				{/if}
-
-				{group ? 'Rename group' : 'New group'}
-			</AlertDialog.Title>
+			<AlertDialog.Title>{group ? 'Rename group' : 'New group'}</AlertDialog.Title>
 
 			<AlertDialog.Description>
 				{group ? 'Choose a new name for this group.' : 'Name a group to sort chats into.'}

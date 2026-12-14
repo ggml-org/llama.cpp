@@ -1068,6 +1068,14 @@ struct mtmd_graph_parakeet : mtmd_graph {
     ggml_cgraph * build() override;
 };
 
+struct mtmd_graph_cohere_asr_v2 : mtmd_graph {
+    // full attention over the clip, longer audio is cut at a quiet point before this length
+    static constexpr int max_chunk_seconds = 35;
+
+    mtmd_graph_cohere_asr_v2(mtmd_subcontext * ctx, const mtmd_image_f32 & img) : mtmd_graph(ctx, img) {}
+    ggml_cgraph * build() override;
+};
+
 struct mtmd_graph_exaone4_5 : mtmd_graph {
     mtmd_graph_exaone4_5(mtmd_subcontext * ctx, const mtmd_image_f32 & img) : mtmd_graph(ctx, img) {}
     ggml_cgraph * build() override;

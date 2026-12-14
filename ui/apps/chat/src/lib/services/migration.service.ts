@@ -26,7 +26,6 @@ import {
 } from '#lib/constants/index.ts';
 import { BooleanString, MessageRole } from '#lib/enums/index.ts';
 import type { McpServerOverride } from '#lib/types/database.js';
-import { withSearchChatsDisabled } from '#lib/utils/search-chats.ts';
 import Dexie from 'dexie';
 
 // Types
@@ -831,38 +830,48 @@ const mcpServerOverridesToToolPolicyMigration: Migration = {
 			);
 	}
 };
-const SEARCH_CHATS_DEFAULT_DISABLED_MIGRATION_ID = 'search-chats-default-disabled-v1';
-const searchChatsDefaultDisabledMigration: Migration = {
-	description: 'Disable the search_chats tool by default, globally and in existing conversations',
-	id: SEARCH_CHATS_DEFAULT_DISABLED_MIGRATION_ID,
+const SEARCH_CHATS_DEFAULT_ENABLED_MIGRATION_ID = 'search-chats-default-enabled-v1';
+/**
+ * search_chats is enabled by default. An earlier migration,
+ * search-chats-default-disabled-v1, had added its key to the global deny-list
+ * and to every conversation, where it cannot be told apart from a choice: the
+ * key is taken out of both once. That also turns the tool back on for anyone
+ * who had switched it off by hand, which is the known cost of the change;
+ * they switch it off again in Tools. A conversation imported from an export
+ * made before this ran keeps the key, and with it the tool off in that chat.
+ */
+const searchChatsDefaultEnabledMigration: Migration = {
+	description: 'Enable the search_chats tool by default, globally and in existing conversations',
+	id: SEARCH_CHATS_DEFAULT_ENABLED_MIGRATION_ID,
 
 	async run(): Promise<void> {
-		// tool policy is a deny-list, so a new tool is enabled everywhere unless its key is added to the defaults and to each conversation
-		let defaults: string[] = [];
+		const withoutSearchChats = (keys: unknown[]) =>
+			keys.filter((key) => key !== SEARCH_CHATS_TOOL_KEY);
 
 		try {
 			const raw = localStorage.getItem(DISABLED_TOOL_KEYS_LOCALSTORAGE_KEY);
-			const parsed: unknown = raw ? JSON.parse(raw) : [];
+			const parsed: unknown = raw ? JSON.parse(raw) : null;
 
-			if (Array.isArray(parsed))
-				defaults = parsed.filter((k): k is string => typeof k === 'string');
+			if (Array.isArray(parsed) && parsed.includes(SEARCH_CHATS_TOOL_KEY)) {
+				localStorage.setItem(
+					DISABLED_TOOL_KEYS_LOCALSTORAGE_KEY,
+					JSON.stringify(withoutSearchChats(parsed))
+				);
+			}
 		} catch {
-			// unreadable defaults are replaced below
+			// unreadable defaults disable nothing, so there is no key to take out
 		}
-
-		localStorage.setItem(
-			DISABLED_TOOL_KEYS_LOCALSTORAGE_KEY,
-			JSON.stringify(withSearchChatsDisabled(defaults))
-		);
 
 		const db = await getDatabaseService();
 		const conversations = await db.getAllConversations();
 
 		for (const conv of conversations) {
-			if (conv.disabledTools?.includes(SEARCH_CHATS_TOOL_KEY)) continue;
+			if (!conv.disabledTools?.includes(SEARCH_CHATS_TOOL_KEY)) continue;
+
+			const disabledTools = withoutSearchChats(conv.disabledTools) as string[];
 
 			await db.updateConversation(conv.id, {
-				disabledTools: withSearchChatsDisabled(conv.disabledTools)
+				disabledTools: disabledTools.length ? disabledTools : undefined
 			});
 		}
 	}
@@ -1002,10 +1011,10 @@ const migrations: Migration[] = [
 	renderKeysMigration,
 	modelOrgNameKeyMigration,
 	mcpServerOverridesToToolPolicyMigration,
-	searchChatsDefaultDisabledMigration,
 	inProgressCollapsedMigration,
 	fullHeightBlocksRenameMigration,
-	retiredSettingsKeysMigration
+	retiredSettingsKeysMigration,
+	searchChatsDefaultEnabledMigration
 ];
 
 export const MigrationService = {

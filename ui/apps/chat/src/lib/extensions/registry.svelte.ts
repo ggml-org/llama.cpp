@@ -73,10 +73,21 @@ class ExtensionRegistry {
 		return this._settled;
 	}
 
-	/** What the active extensions contribute to a point, in activation order. Reactive. */
+	/**
+	 * What the active extensions contribute to a point, in the order they were registered, which
+	 * activating them all at once does not keep. Reactive.
+	 */
 	contributions<P extends ExtensionPoint>(point: P): ExtensionPoints[P][] {
+		// an owner that is not registered comes last
+		const order = (owner: string) => {
+			const index = this.manifests.findIndex((m) => m.id === owner);
+
+			return index === -1 ? this.manifests.length : index;
+		};
+
 		return this._contributions
 			.filter((contribution) => contribution.point === point)
+			.sort((a, b) => order(a.owner) - order(b.owner))
 			.map((contribution) => contribution.value as ExtensionPoints[P]);
 	}
 

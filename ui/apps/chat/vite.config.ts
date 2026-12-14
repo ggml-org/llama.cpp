@@ -29,8 +29,8 @@ const LLAMA_HARNESS_CHAT_ONLY_ENTRY = resolve(
 	__dirname,
 	'src/lib/stores/agentic/harness-chat-only.ts'
 );
-// what a build without sharing to Hugging Face (a build that is not asked for it with
-// VITE_PUBLIC_HUGGING_FACE=true) gets in place of the package's Svelte entry: an account that is
+// what a build without sharing to Hugging Face (one made with
+// VITE_PUBLIC_HUGGING_FACE=false) gets in place of the package's Svelte entry: an account that is
 // never signed in, and components that draw nothing
 const LLAMA_HUGGINGFACE_DISABLED_ENTRY = resolve(
 	__dirname,
@@ -52,14 +52,11 @@ const browserBaseConfig: any = {
 // `npm run build` runs without the env var default to ./dist.
 const outDir = process.env.LLAMA_UI_OUT_DIR ?? './dist';
 
-export default defineConfig(({ command, mode }) => {
+export default defineConfig(({ mode }) => {
 	const env = loadEnv(mode, process.cwd(), 'VITE_PUBLIC_');
 	const SERVER_ORIGIN = env.VITE_PUBLIC_SERVER_ORIGIN || 'http://localhost:9931';
-	// A build has sharing to Hugging Face only when asked for: VITE_PUBLIC_HUGGING_FACE=true. The
-	// dev server, the tests and Storybook have it unless told otherwise (=false).
-	const huggingFace = env.VITE_PUBLIC_HUGGING_FACE
-		? env.VITE_PUBLIC_HUGGING_FACE === 'true'
-		: command === 'serve';
+	// A build has sharing to Hugging Face unless told otherwise: VITE_PUBLIC_HUGGING_FACE=false
+	const huggingFace = env.VITE_PUBLIC_HUGGING_FACE !== 'false';
 	// llama-server takes cross-origin browser requests only from --cors-origins, so the proxy
 	// calls it as its own page: the Host of the server and no Origin. Sec-Fetch-Site still
 	// passes through, so the server keeps refusing requests from other sites.

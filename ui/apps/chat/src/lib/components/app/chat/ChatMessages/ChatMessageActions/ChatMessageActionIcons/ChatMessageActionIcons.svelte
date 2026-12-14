@@ -151,7 +151,6 @@
 	description={messageActions.deletionInfo && messageActions.deletionInfo.totalCount > 1
 		? `This will delete ${messageActions.deletionInfo.totalCount} messages including: ${messageActions.deletionInfo.userMessages} user message${messageActions.deletionInfo.userMessages > 1 ? 's' : ''} and ${messageActions.deletionInfo.assistantMessages} assistant response${messageActions.deletionInfo.assistantMessages > 1 ? 's' : ''}. All messages in this branch and their responses will be permanently removed. This action cannot be undone.`
 		: 'Are you sure you want to delete this message? This action cannot be undone.'}
-	icon={Trash2}
 	onCancel={() => messageActions.setShowDeleteDialog(false)}
 	onConfirm={handleConfirmDelete}
 	open={messageActions.showDeleteDialog}
@@ -163,7 +162,6 @@
 	cancelText="Cancel"
 	confirmText="Fork"
 	description="Create a new conversation branching from this message."
-	icon={GitBranch}
 	onCancel={() => messageActions.setShowForkDialog(false)}
 	onConfirm={handleConfirmFork}
 	open={messageActions.showForkDialog}

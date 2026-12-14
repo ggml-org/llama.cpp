@@ -36,7 +36,7 @@ import {
 	IMAGE_MIME_TO_EXTENSION,
 	MCP_ATTACHMENT_NAME_PREFIX
 } from '#lib/constants/index.ts';
-import { BuiltInTool, ToolPermissionDecision, ToolSource } from '#lib/enums/index.ts';
+import { ToolPermissionDecision } from '#lib/enums/index.ts';
 import {
 	AttachmentType,
 	HarnessEventType,
@@ -47,13 +47,8 @@ import {
 } from '#lib/enums/index.ts';
 import { extensions } from '#lib/extensions/index.ts';
 import { ChatService } from '#lib/services/index.ts';
-import { ReadMediaService } from '#lib/services/read-media.service.ts';
-import { SandboxService } from '#lib/services/sandbox.service.ts';
-import { SearchChatsService } from '#lib/services/search-chats.service.ts';
-import { ToolsService } from '#lib/services/tools.service.ts';
 // direct imports between stores, not via the barrel, to avoid circular deps
 import { AgenticGates } from '#lib/stores/agentic/gates.svelte.ts';
-import { backgroundTasksStore } from '#lib/stores/background-tasks.svelte.ts';
 import { conversationsStore } from '#lib/stores/conversations/index.svelte.ts';
 import { modelsStore } from '#lib/stores/models/index.svelte.ts';
 import { settingsStore } from '#lib/stores/settings/index.svelte.ts';
@@ -79,13 +74,7 @@ import type {
 	ToolExecutionResult
 } from '#lib/types/index.ts';
 import { createAsyncQueue } from '#lib/utils/async-queue.ts';
-import {
-	executeBrowserInfoTool,
-	executeGetDatetimeTool,
-	isAbortError,
-	throwIfAborted,
-	timingsTokens
-} from '#lib/utils/index.ts';
+import { isAbortError, throwIfAborted, timingsTokens } from '#lib/utils/index.ts';
 import { toolResultMediaParts } from '#lib/utils/media-content-parts.ts';
 import { SvelteMap } from 'svelte/reactivity';
 
@@ -215,11 +204,9 @@ class AgenticStore {
 
 	getConfig(settings: SettingsConfigType): AgenticConfig {
 		const maxTurns = Number(settings.agenticMaxTurns) || DEFAULT_AGENTIC_CONFIG.maxTurns;
-		const hasTools =
-			toolsStore.providers.some((provider) => provider.isConfigured()) ||
-			toolsStore.hasServerTools ||
-			toolsStore.browserTools.length > 0 ||
-			toolsStore.customTools.length > 0;
+		const hasTools = toolsStore.providers.some(
+			(provider) => (provider.enabled?.() ?? true) && provider.isConfigured()
+		);
 
 		return {
 			enabled: hasTools && DEFAULT_AGENTIC_CONFIG.enabled,
@@ -420,9 +407,8 @@ class AgenticStore {
 	}
 
 	/**
-	 * Run a tool call where its source runs it: on llama-server, in the
-	 * browser or in the extension that provides the tool. Throws when the
-	 * call fails.
+	 * Run a tool call with the provider that lists it: llama-server's, the
+	 * browser's or an extension's. Throws when the call fails.
 	 */
 	private async dispatchTool(params: {
 		callbacks: AgenticFlowCallbacks;
@@ -432,103 +418,25 @@ class AgenticStore {
 		toolCall: ToolCall;
 	}): Promise<ToolExecutionResult> {
 		const { callbacks, context, conversationId, effectiveModel, toolCall } = params;
-		const { signal } = context;
 		const toolName = toolCall.function.name;
-		const toolSource = toolsStore.getToolSource(toolName);
-
-		if (
-			toolSource === ToolSource.SERVER &&
-			toolName === BuiltInTool.SERVER_EXEC_SHELL_COMMAND &&
-			callbacks.createToolResultMessage &&
-			callbacks.updateToolResultMessage
-		) {
-			const args = this.parseToolArguments(toolCall.function.arguments);
-			const cwd = conversationsStore.activeConversation?.cwd;
-
-			// the first update creates the result message, so the output shows live
-			context.update('');
-
-			let accumulated = '';
-			let isError = false;
-
-			// the command can move to the background from its row while it runs, as a task of
-			// this conversation
-			try {
-				for await (const ev of ToolsService.streamTool(
-					toolName,
-					args,
-					signal,
-					cwd,
-					conversationId
-				)) {
-					if (ev.execId !== undefined) {
-						backgroundTasksStore.attach(conversationId, toolCall.id, ev.execId);
-					}
-
-					if (ev.chunk !== null) {
-						accumulated += ev.chunk;
-						context.update(accumulated);
-					}
-
-					if (ev.done) {
-						if (ev.error) {
-							accumulated = accumulated
-								? `${accumulated}\nError: ${ev.error}`
-								: `Error: ${ev.error}`;
-							context.update(accumulated);
-							isError = true;
-						}
-
-						break;
-					}
-				}
-			} finally {
-				backgroundTasksStore.forget(toolCall.id);
-			}
-
-			return { content: accumulated, isError };
-		}
-
-		if (toolSource === ToolSource.SERVER) {
-			const args = this.parseToolArguments(toolCall.function.arguments);
-			const cwd = conversationsStore.activeConversation?.cwd;
-
-			return ToolsService.executeTool(toolName, args, signal, cwd, conversationId);
-		}
-
-		if (toolSource === ToolSource.BROWSER) {
-			const args = this.parseToolArguments(toolCall.function.arguments);
-
-			if (toolName === BuiltInTool.BROWSER_GET_DATETIME) return executeGetDatetimeTool();
-
-			if (toolName === BuiltInTool.SERVER_GET_INFO) return executeBrowserInfoTool();
-
-			if (toolName === BuiltInTool.BROWSER_SEARCH_CHATS) {
-				return SearchChatsService.executeTool(args, conversationId);
-			}
-
-			if (toolName === BuiltInTool.BROWSER_READ_MEDIA) {
-				return ReadMediaService.executeTool(
-					args,
-					{
-						audio: modelsStore.props.modelSupportsAudio(effectiveModel),
-						vision: modelsStore.props.modelSupportsVision(effectiveModel)
-					},
-					signal,
-					conversationsStore.activeConversation?.cwd
-				);
-			}
-
-			return SandboxService.executeTool(toolName, args, signal);
-		}
-
-		const provider = toolsStore.providers.find((p) => p.source === toolSource);
+		const source = toolsStore.getToolSource(toolName);
+		const provider = source ? toolsStore.providerFor(source) : undefined;
 
 		if (!provider) throw new Error(`Unknown tool: ${toolName}`);
 
+		// live output needs a result message that can change while the tool runs
+		const showsLiveOutput = !!(
+			callbacks.createToolResultMessage && callbacks.updateToolResultMessage
+		);
+
 		return provider.execute(
 			{ arguments: toolCall.function.arguments, id: toolCall.id, name: toolName },
-			signal
+			{
+				conversationId,
+				model: effectiveModel,
+				signal: context.signal,
+				update: showsLiveOutput ? (content) => context.update(content) : undefined
+			}
 		);
 	}
 
@@ -959,16 +867,6 @@ class AgenticStore {
 				return events;
 			}
 		};
-	}
-
-	private parseToolArguments(args: string | Record<string, unknown>): Record<string, unknown> {
-		if (typeof args === 'object') return args;
-
-		const trimmed = args.trim();
-
-		if (trimmed === '') return {};
-
-		return JSON.parse(trimmed) as Record<string, unknown>;
 	}
 
 	/**

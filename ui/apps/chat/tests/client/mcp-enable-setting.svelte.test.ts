@@ -8,6 +8,7 @@ import { mcpStore } from '#lib/extensions/mcp/stores/index.svelte.ts';
 import { policyEnabledServerIds } from '#lib/extensions/mcp/tools.ts';
 import type { HealthCheckState } from '#lib/extensions/mcp/types.ts';
 import { extensions } from '#lib/extensions/registry.svelte.ts';
+import { agentMode } from '#lib/stores/agent-mode.svelte.ts';
 import { settingsStore } from '#lib/stores/settings/index.svelte.ts';
 import { toolsStore } from '#lib/stores/tools.svelte.ts';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -50,6 +51,15 @@ describe('Enable MCP setting', () => {
 		expect(mcpStore.hasEnabledServers()).toBe(true);
 		expect(mcpStore.hasAvailableServers()).toBe(true);
 		expect(policyEnabledServerIds()).toHaveLength(1);
+	});
+
+	it('needs no --agent: the switch alone turns MCP on, on a plain llama-server too', () => {
+		agentMode.serverHasTools = false;
+		settingsStore.updateConfig(SETTINGS_KEYS.ENABLE_MCP, true);
+
+		expect(agentMode.fromServer).toBe(false);
+		expect(mcpStore.isFeatureEnabled).toBe(true);
+		expect(toolsStore.isSourceEnabled(ToolSource.MCP)).toBe(true);
 	});
 
 	it('keeps the server in the list either way, to manage it', () => {

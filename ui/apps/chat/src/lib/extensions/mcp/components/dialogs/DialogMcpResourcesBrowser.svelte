@@ -1,7 +1,8 @@
 <script lang="ts">
+	import { DIVIDER_CLASS } from '@ggml-org/llama-ui/constants';
 	import { Button } from '@ggml-org/llama-ui/ui/button';
 	import * as Dialog from '@ggml-org/llama-ui/ui/dialog';
-	import { Braces, FolderOpen, Loader2, Plus, X } from '@lucide/svelte';
+	import { Braces, Loader2, Plus, X } from '@lucide/svelte';
 	import { ICON_CLASS_DEFAULT, PANEL_CLOSE_MOBILE_CLASS } from '#lib/constants/index.ts';
 	import {
 		McpResourcePreview,
@@ -261,10 +262,8 @@
 		class="max-h-[80vh] md:max-w-4xl! w-full! overflow-hidden p-0"
 		onOpenAutoFocus={(event) => deviceStore.isMobile && event.preventDefault()}
 	>
-		<Dialog.Header class="border-b border-border/30 px-4 py-3" showCloseButton={false}>
+		<Dialog.Header class="border-b {DIVIDER_CLASS} px-4 py-3" showCloseButton={false}>
 			<Dialog.Title class="flex items-center gap-2">
-				<FolderOpen class="size-icon-lg" />
-
 				<span>MCP Resources</span>
 
 				{#if totalCount > 0}
@@ -278,7 +277,7 @@
 
 			<!-- the body is flush with the dialog, so the corner close needs its own inset -->
 			<Dialog.Close
-				class="absolute top-0 right-0 rounded-xs opacity-70 ring-offset-background transition-opacity hover:opacity-100 focus:ring-2 focus:ring-ring focus:ring-offset-2 focus:outline-hidden max-md:top-1 max-md:right-1 {PANEL_CLOSE_MOBILE_CLASS}"
+				class="absolute top-0 right-0 rounded-xs opacity-70 ring-offset-background transition-opacity hover:opacity-100 focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus:outline-hidden max-md:top-1 max-md:right-1 {PANEL_CLOSE_MOBILE_CLASS}"
 			>
 				<X class="size-4" />
 
@@ -287,7 +286,7 @@
 		</Dialog.Header>
 
 		<div class="flex h-125 min-w-0">
-			<div class="w-72 shrink-0 overflow-y-auto border-r border-border/30 p-4">
+			<div class="w-72 shrink-0 overflow-y-auto border-r {DIVIDER_CLASS} p-4">
 				<McpResourcesBrowser
 					expandToUri={preSelectedUri}
 					onSelect={handleResourceSelect}
@@ -378,7 +377,7 @@
 			</div>
 		</div>
 
-		<Dialog.Footer class="border-t border-border/30 px-6 py-4">
+		<Dialog.Footer class="border-t {DIVIDER_CLASS} px-6 py-4">
 			<Button onclick={() => handleOpenChange(false)} variant="outline">Cancel</Button>
 
 			{#if hasTemplateResult}

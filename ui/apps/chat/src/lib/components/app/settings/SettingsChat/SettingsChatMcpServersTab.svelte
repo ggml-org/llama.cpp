@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { ToolSource } from '#lib/enums/index.ts';
 	import { type ExtensionRegistry, extensions } from '#lib/extensions/index.ts';
 	import { toolsStore } from '#lib/stores/index.ts';
 
@@ -16,7 +17,7 @@
 </script>
 
 <div class="flex h-full flex-col gap-6">
-	{#if !(enabled ?? toolsStore.areMcpServersEnabled)}
+	{#if !(enabled ?? toolsStore.isSourceEnabled(ToolSource.MCP))}
 		<p class="text-body-sm text-muted-foreground">
 			MCP is off. Turn on Enable MCP in General to add and use MCP servers.
 		</p>

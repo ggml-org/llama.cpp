@@ -1,4 +1,3 @@
-import { CWD_COMMAND_NAME } from '#lib/constants/index.ts';
 import { ChatFormCommandAction, KeyboardKey } from '#lib/enums/index.ts';
 import type { ComposerCommand, ComposerHandle } from '#lib/extensions/index.ts';
 import type { ChatFormCommand } from '#lib/types/index.ts';
@@ -6,10 +5,12 @@ import {
 	abbreviateHome,
 	type CommandDismissSnapshot,
 	type CommandToken,
+	cwdArgumentAtCaret,
 	findCommandToken,
 	findMentionToken,
 	getChatCommands,
 	isCommandDismissed,
+	isMentionDismissed,
 	locateCwdCommand,
 	type MentionDismissSnapshot,
 	removeCommandToken,
@@ -216,10 +217,8 @@ export function useChatFormPickers(opts: UseChatFormPickersOptions) {
 			// the path as typed when the caret is in the command, not in another `/cwd` the
 			// message names
 			const tracked = currentCwdCommand(value);
-			const located =
-				tracked && command?.name === CWD_COMMAND_NAME && command.start === tracked.start
-					? { query: command.args, start: command.start }
-					: tracked;
+			const typed = tracked ? cwdArgumentAtCaret(value, tracked.start, cursor) : null;
+			const located = tracked && typed !== null ? { query: typed, start: tracked.start } : tracked;
 
 			if (located) {
 				trackCwdCommand(located.start, located.query, value);
@@ -273,10 +272,7 @@ export function useChatFormPickers(opts: UseChatFormPickersOptions) {
 
 		if (token) {
 			// Dismissed token stays literal: don't reopen until it changes.
-			const isDismissedSticky =
-				mentionDismissedSnapshot !== null &&
-				mentionDismissedSnapshot.start === token.start &&
-				mentionDismissedSnapshot.query === token.query;
+			const isDismissedSticky = isMentionDismissed(mentionDismissedSnapshot, token);
 
 			if (!isDismissedSticky) {
 				// Only search once a char follows `@`; a bare `@` is a no-op

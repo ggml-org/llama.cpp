@@ -14,6 +14,7 @@ vi.mock('#lib/utils/cap-img-size.ts', () => ({
 	capImageDataUrlSize: (url: string) => capImage(url)
 }));
 
+import { activateBuiltInTools, BUILT_IN_TOOLS_ID } from '../helpers/built-in-tools';
 import { isContextOverflowError } from '@ggml-org/llama-harness';
 import { COMPACTION } from '#lib/constants/index.ts';
 import {
@@ -28,8 +29,8 @@ import { extensions } from '#lib/extensions/index.ts';
 import { ChatService } from '#lib/services/chat.service.ts';
 import { DatabaseService } from '#lib/services/database.service.ts';
 import { ToolsService } from '#lib/services/tools.service.ts';
+import { agentMode } from '#lib/stores/agent-mode.svelte.ts';
 import { agenticStore } from '#lib/stores/agentic/index.svelte.ts';
-import { agenticMode } from '#lib/stores/agentic-mode.svelte.ts';
 import { chatStore } from '#lib/stores/chat/index.svelte.ts';
 import { modelsStore } from '#lib/stores/models/index.svelte.ts';
 import { permissionsStore } from '#lib/stores/permissions.svelte.ts';
@@ -161,8 +162,11 @@ function runFlow(callbacks: AgenticFlowCallbacks, signal?: AbortSignal) {
 	});
 }
 
-beforeEach(() => {
+beforeEach(async () => {
 	vi.restoreAllMocks();
+	await activateBuiltInTools();
+	// a server that offers its tools, so the browser's tools are on
+	vi.spyOn(agentMode, 'fromServer', 'get').mockReturnValue(true);
 	capImage = async (url) => url;
 	agenticStore.clearSession(CONV_ID);
 	vi.spyOn(console, 'log').mockImplementation(() => {});
@@ -181,7 +185,7 @@ afterEach(async () => {
 
 describe('agentic flow', () => {
 	it('persists multiple tool results on the same branch as the next reply', async () => {
-		vi.spyOn(agenticMode, 'enabled', 'get').mockReturnValue(true);
+		vi.spyOn(agentMode, 'enabled', 'get').mockReturnValue(true);
 		const createBranch = vi
 			.mocked(DatabaseService.createMessageBranch)
 			.mockImplementation(async (msg, parent) => ({
@@ -623,7 +627,8 @@ describe('agentic flow with extensions', () => {
 		expect(await runFlow(callbacks, controller.signal)).toEqual({ handled: true });
 		expect(order).toEqual(['prepare', 'list', 'execute']);
 		expect(execute.mock.calls[0][0]).toEqual({ arguments: '{}', id: 'call_0', name: 'search' });
-		expect(execute.mock.calls[0][1]).toBeInstanceOf(AbortSignal);
+		expect(execute.mock.calls[0][1]).toMatchObject({ conversationId: CONV_ID });
+		expect(execute.mock.calls[0][1].signal).toBeInstanceOf(AbortSignal);
 		expect(requests[1][2]).toMatchObject({ content: 'found it', role: 'tool' });
 		expect(named('onFlowComplete')[0][1]).toMatchObject({
 			agentic: { toolCalls: [{ name: 'search', success: true }] }
@@ -670,7 +675,8 @@ describe('agentic flow with extensions', () => {
 	});
 
 	it('is enabled by a configured provider alone', async () => {
-		vi.spyOn(toolsStore, 'browserTools', 'get').mockReturnValue([]);
+		// without Llama Chat's own tools, which are always configured
+		extensions.deactivate(BUILT_IN_TOOLS_ID);
 
 		const config = () => agenticStore.getConfig({ agenticMaxTurns: 5 } as never);
 

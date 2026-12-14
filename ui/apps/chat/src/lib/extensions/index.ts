@@ -21,6 +21,7 @@ export type {
 	ToolGroupIdentityProps,
 	ToolProvider,
 	ToolProviderCall,
+	ToolProviderContext,
 	ToolProviderEmptyHint,
 	ToolProviderEntry
 } from '#lib/extensions/points/tools.ts';

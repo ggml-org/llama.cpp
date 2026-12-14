@@ -86,6 +86,7 @@ struct mtmd_hparams {
     int32_t image_longest_edge = 0;
     int32_t image_min_pixels = -1;
     int32_t image_max_pixels = -1;
+    int32_t image_input_max_pixels = 0; // a larger input image is first downscaled to this many pixels, 0 = off
     resize_algo image_resize_algo = RESIZE_ALGO_BICUBIC;
     pad_style image_resize_pad = PAD_CEIL; // padding style when resizing
     bool image_round_half_even = false;    // smart_resize rounds .5 to even, like Python round() in the HF processor
@@ -226,6 +227,7 @@ struct mtmd_hparams {
     int32_t mimi_downsample   = 0;      // encoder frame rate / model frame rate
     int32_t mimi_tfm_context  = 0;      // attention window of the mimi transformers, in frames
     int32_t flow_n_step       = 1;      // lsd_decode steps
+    bool    flow_time_rms_norm = false; // phonon: plain RMSNorm at the end of the time embedding
 
     // qwen3tts code2wav
     int32_t wav_tfm_n_layer      = 0;
@@ -413,6 +415,8 @@ struct mtmd_layer {
     ggml_tensor * ff_norm_1_b   = nullptr;
     ggml_tensor * ff_up_1_w     = nullptr;
     ggml_tensor * ff_up_1_b     = nullptr;
+    ggml_tensor * ff_gate_1_w   = nullptr;
+    ggml_tensor * ff_gate_1_b   = nullptr;
     ggml_tensor * ff_down_1_w   = nullptr;
     ggml_tensor * ff_down_1_b   = nullptr;
     ggml_tensor * pos_bias_u    = nullptr;
@@ -1471,6 +1475,7 @@ struct mtmd_model {
     ggml_tensor * gen_out_eos_w   = nullptr;
     ggml_tensor * gen_out_eos_b   = nullptr;
     ggml_tensor * gen_input_lin_w = nullptr; // latent -> backbone embd
+    ggml_tensor * gen_input_lin_b = nullptr; // phonon: constant condition of the audio latent rows
     ggml_tensor * gen_emb_mean    = nullptr;
     ggml_tensor * gen_emb_std     = nullptr;
     ggml_tensor * gen_quant_out_w = nullptr; // latent -> decoder dim
