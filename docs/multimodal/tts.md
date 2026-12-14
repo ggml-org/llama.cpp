@@ -7,6 +7,7 @@ llama.cpp supports audio generation via `libmtmd`. The following tools can be us
 Supported models:
 - [Qwen3-TTS](#qwen3-tts)
 - [Pocket TTS](#pocket-tts)
+- [Phonon](#phonon)
 - [Soprano](#soprano)
 - [LFM3-Audio](#lfm3-audio)
 - [Chatterbox](#chatterbox)
@@ -83,6 +84,31 @@ The [upstream repository](https://huggingface.co/kyutai/pocket-tts) holds one co
 ```sh
 python convert_hf_to_gguf.py path/to/pocket-tts/languages/english --outfile pocket-tts.gguf
 python convert_hf_to_gguf.py path/to/pocket-tts/languages/english --mmproj --outfile mmproj-pocket-tts.gguf
+```
+
+## Phonon
+
+[Phonon](https://huggingface.co/collections/gradium/phonon) from Gradium is built on Pocket TTS and uses the same pipeline. There is no voice encoder, so a voice is selected with `--tts-voice`.
+
+Available params:
+- `--tts-voice` selects one of the voices stored in the mmproj. The converter always stores `default-voice.safetensors` as `default`, and also every `voices/<name>.safetensors` placed in the model directory (e.g. downloaded from [gradium/phonon-voices](https://huggingface.co/gradium/phonon-voices))
+- `--tts-speaker-file` is not supported
+- Note: `lang` is not used, the language is a property of the weights. The text is not normalized (numbers, dates, ...), unlike the official runtime
+
+Example usage:
+
+```sh
+llama-tts -m phonon-31m-en.gguf \
+    -mm mmproj-phonon-31m-en.gguf \
+    -p "Hello from Phonon." \
+    --output out.wav
+```
+
+**Note for GGUF conversion:**
+
+```sh
+python convert_hf_to_gguf.py path/to/phonon-31m-en --outfile phonon-31m-en.gguf
+python convert_hf_to_gguf.py path/to/phonon-31m-en --mmproj --outfile mmproj-phonon-31m-en.gguf
 ```
 
 ## Soprano
@@ -179,6 +205,7 @@ Available params:
 - Voice cloning: `--tts-speaker-file` with the reference clip and `--tts-speaker-text` with its transcript (a transcript without a speaker tag is speaker 0). The clip is encoded by the codec encoder half of `codec.pth` and its codes are put in the prompt as one reference, as the reference does; the clip is truncated to the first 30 s. It needs an mmproj converted with the codec encoder
 - Note: `--top-k` and `--top-p` are not used, frames are sampled with the settings of the reference (main token: temperature 1.0, top-p 0.9, repetition-aware redraw over the last 16 frames; other codes: temperature 1.0, top-k 30, top-p 0.9)
 - Each frame is 2048 samples (about 46 ms), generation stops at the end-of-speech token
+- Streaming emits the first frame on its own, then seven frames at a time and any remaining frames at the end
 - The codebook tower keeps the whole sequence in its KV cache, the prompt and the generated frames are limited to 4096 positions
 
 Example usage:

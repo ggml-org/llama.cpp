@@ -43,7 +43,8 @@ it('reloads both tool results from the same assistant turn', async ({ onTestFini
 		(message) => message.role === MessageRole.TOOL
 	);
 
-	expect(new Set(results.map((message) => message.toolCallId))).toEqual(
-		new Set(['call_a', 'call_b'])
-	);
+	expect(results.map(({ content, toolCallId }) => [toolCallId, content])).toEqual([
+		['call_a', 'first result'],
+		['call_b', 'second result']
+	]);
 });

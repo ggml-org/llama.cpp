@@ -5,7 +5,7 @@
 # ggml-org/ggml-base        : aendk, fairydreaming, ggerganov
 # ggml-org/ggml-cann        : hipudding
 # ggml-org/ggml-cpu         : angt, chaxu01, ggerganov, max-krasnyansky, taronaeo
-# ggml-org/ggml-cuda        : am17an, gaugarg-nv, IMbackK, JohannesGaessler, ORippler, thelittlefireman, ynankani
+# ggml-org/ggml-cuda        : am17an, anujj, gaugarg-nv, IMbackK, JohannesGaessler, ORippler, thelittlefireman, ynankani
 # ggml-org/ggml-et          : marty1885
 # ggml-org/ggml-hexagon     : lhez, max-krasnyansky
 # ggml-org/ggml-hip         : IMbackK, thelittlefireman

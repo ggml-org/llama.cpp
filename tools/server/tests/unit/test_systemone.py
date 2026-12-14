@@ -2,6 +2,8 @@ import pytest
 from utils import *
 from test_vision_api import get_img_url
 
+pytestmark = pytest.mark.reuse_server
+
 server = ServerPreset.tinylaya()
 
 
@@ -135,6 +137,7 @@ def test_systemone_invalid_request(data: dict):
     assert "error" in res.body
 
 
+@pytest.mark.fresh_server
 def test_systemone_shared_prompt(tmp_path):
     global server
     server = ServerPreset.tinyopenjev()
@@ -186,6 +189,7 @@ def test_systemone_shared_prompt(tmp_path):
 
 
 @pytest.mark.parametrize("cache_ram", [None, 100])
+@pytest.mark.fresh_server
 def test_systemone_prompt_cache(cache_ram, tmp_path):
     global server
     server.n_slots = 1
@@ -211,6 +215,7 @@ def test_systemone_prompt_cache(cache_ram, tmp_path):
     assert ("__TEST_TAG_PROMPT_CACHE_RESTORE__" in log) == (cache_ram is not None)
 
 
+@pytest.mark.fresh_server
 def test_systemone_prompt_cache_child_slots(tmp_path):
     global server
     server = ServerPreset.tinyopenjev()
@@ -611,6 +616,17 @@ def test_systemone_clef():
     assert res.status_code == 200
     assert list(res.body["answers"].keys()) == ["q", "angry"]
     assert list(res.body["answers"]["q"]["probabilities"].keys()) == ["a", "b", "c"]
+
+
+def test_systemone_clef_too_many_spans():
+    global server
+    server = ServerPreset.tinydecision("clef")
+    server.start()
+    # a request takes at most 1024 questions and options, a noul question counts 3 (the question and its 2 options)
+    questions = {f"q{i}": TEST_QUESTIONS["angry"] for i in range(342)}
+    res = server.make_request("POST", "/v1/systemone", data={"state": TEST_STATE, "questions": questions})
+    assert res.status_code == 400
+    assert "too many questions and options" in res.body["error"]["message"]
 
 
 @pytest.mark.parametrize("n_images,questions,status", [
