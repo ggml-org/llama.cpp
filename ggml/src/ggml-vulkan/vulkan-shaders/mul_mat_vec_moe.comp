@@ -246,11 +246,15 @@ void main() {
             rows_dot(p.a_offset0 + ib, b_base, part * SG + lane, acc);
         }
     }
+    // MoltenVK/spirv-cross workaround for https://github.com/KhronosGroup/SPIRV-Cross/pull/2730
+    // Avoid the subgroupAdd getting sunk into the 'res' conditional/ternary
+    [[unroll]] for (uint i = 0; i < ROWS; ++i) {
+        acc[i] = subgroupAdd(acc[i]);
+    }
     float res = 0.0;
     [[unroll]] for (uint i = 0; i < ROWS; ++i) {
-        const float r = subgroupAdd(acc[i]);
         if (lane == i) {
-            res = r;
+            res = acc[i];
         }
     }
     // The other subgroups hand their dot products to the first one.
