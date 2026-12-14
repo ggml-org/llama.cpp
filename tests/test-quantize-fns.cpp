@@ -302,6 +302,100 @@ static int test_f8_e4m3(bool verbose) {
     return num_failed;
 }
 
+static int test_mxfp8(bool verbose) {
+    const auto * traits = ggml_get_type_traits(GGML_TYPE_MXFP8);
+    int num_failed = 0;
+
+    // MXFP8 is 32 E4M3 values plus one E8M0 scale byte, not scalar F8_E4M3.
+    const bool traits_failed = traits->blck_size != 32 || traits->type_size != 33 ||
+        !traits->is_quantized || !traits->to_float || !traits->from_float_ref ||
+        ggml_row_size(GGML_TYPE_MXFP8, 64) != 66;
+    num_failed += traits_failed;
+    if (verbose || traits_failed) {
+        printf("mxfp8 type traits:                   %s\n", RESULT_STR[traits_failed]);
+    }
+    if (traits_failed) {
+        return num_failed;
+    }
+
+    // Reject invalid scales and E4M3 NaN encodings in native packed blocks.
+    std::vector<uint8_t> valid(2 * 33, 0);
+    valid[0]  = 127;
+    valid[33] = 128;
+    bool validation_failed = !ggml_validate_row_data(GGML_TYPE_MXFP8, valid.data(), valid.size());
+    valid[0] = 0xff;
+    validation_failed |= ggml_validate_row_data(GGML_TYPE_MXFP8, valid.data(), valid.size());
+    valid[0] = 127;
+    valid[1] = 0x7f;
+    validation_failed |= ggml_validate_row_data(GGML_TYPE_MXFP8, valid.data(), valid.size());
+    valid[1] = 0xff;
+    validation_failed |= ggml_validate_row_data(GGML_TYPE_MXFP8, valid.data(), valid.size());
+    num_failed += validation_failed;
+    if (verbose || validation_failed) {
+        printf("mxfp8 row validation:               %s\n", RESULT_STR[validation_failed]);
+    }
+
+    // Known OCP E4M3 codes, both signs, two different block scales, signed zero.
+    std::vector<uint8_t> packed(4 * 33, 0);
+    packed[ 0] = 127;  // scale = 1
+    packed[ 1] = 0x38; // +1
+    packed[ 2] = 0xb8; // -1
+    packed[ 3] = 0x7e; // +448
+    packed[ 4] = 0xfe; // -448
+    packed[ 5] = 0x80; // -0
+    packed[33] = 128;  // scale = 2
+    packed[34] = 0x38; // +2 after scaling
+    packed[35] = 0xc0; // -4 after scaling
+    packed[66] = 0xff; // reserved E8M0 NaN scale
+    packed[67] = 0x38;
+    packed[99] = 127;
+    packed[100] = 0x7f; // E4M3 NaN code
+
+    std::vector<float> decoded(4 * 32);
+    traits->to_float(packed.data(), decoded.data(), decoded.size());
+    const bool decode_failed = decoded[0] != 1.0f || decoded[1] != -1.0f ||
+        decoded[2] != 448.0f || decoded[3] != -448.0f ||
+        decoded[4] != 0.0f || !std::signbit(decoded[4]) ||
+        decoded[32] != 2.0f || decoded[33] != -4.0f ||
+        !std::isnan(decoded[64]) || !std::isnan(decoded[65]) ||
+        !std::isnan(decoded[96]);
+    num_failed += decode_failed;
+    if (verbose || decode_failed) {
+        printf("mxfp8 known-code decode:             %s\n", RESULT_STR[decode_failed]);
+    }
+
+    // Reference encoder: each 32-value block chooses its own E8M0 scale.
+    std::vector<float> input(3 * 32, 0.0f);
+    input[ 0] = 448.0f;
+    input[ 1] = -448.0f;
+    input[ 2] = 1.0f;
+    input[32] = 896.0f;
+    input[33] = -896.0f;
+    input[34] = 2.0f;
+    std::vector<uint8_t> quantized(3 * 33);
+    traits->from_float_ref(input.data(), quantized.data(), input.size());
+    std::vector<float> roundtrip(input.size());
+    traits->to_float(quantized.data(), roundtrip.data(), roundtrip.size());
+    const bool roundtrip_failed = quantized[0] != 127 || quantized[33] != 128 || quantized[66] != 0 ||
+        quantized[1] != 0x7e || quantized[2] != 0xfe ||
+        quantized[34] != 0x7e || quantized[35] != 0xfe ||
+        !std::equal(input.begin(), input.end(), roundtrip.begin());
+    num_failed += roundtrip_failed;
+    if (verbose || roundtrip_failed) {
+        printf("mxfp8 reference roundtrip:           %s\n", RESULT_STR[roundtrip_failed]);
+    }
+
+    // Exercise ggml_quantize_chunk, also used by backend-op test tensor initialization.
+    std::vector<uint8_t> chunk(quantized.size());
+    const size_t nbytes = ggml_quantize_chunk(GGML_TYPE_MXFP8, input.data(), chunk.data(), 0, 3, 32, nullptr);
+    const bool chunk_failed = nbytes != quantized.size() || chunk != quantized;
+    num_failed += chunk_failed;
+    if (verbose || chunk_failed) {
+        printf("mxfp8 quantize_chunk:                %s\n", RESULT_STR[chunk_failed]);
+    }
+    return num_failed;
+}
+
 static int test_vec_dot_q(bool verbose) {
     int num_failed = 0;
 
@@ -447,6 +541,7 @@ int main(int argc, char * argv[]) {
 
     num_failed += test_vec_dot_f32(verbose);
     num_failed += test_f8_e4m3(verbose);
+    num_failed += test_mxfp8(verbose);
     num_failed += test_vec_dot_q(verbose);
     num_failed += test_quantize_imatrix_degenerate(verbose);
 

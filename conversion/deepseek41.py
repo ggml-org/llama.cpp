@@ -147,6 +147,12 @@ class DeepseekV41Model(DeepseekV4Model):
         # num_hidden_layers lives in text_config, which is merged only after indexing; MTP stages are skipped anyway
         return TextModel.index_tensors(self, remote_hf_model_id=remote_hf_model_id)
 
+    def _has_fp8_source_scale(self, name: str) -> bool:
+        # DeepSeek-V4.1 stores FP8 E8M0 block scales as "<stem>.scale",
+        # not the generic "<stem>.weight_scale[_inv]" spelling.
+        return (name.removesuffix(".weight") + ".scale" in self.model_tensors
+                or super()._has_fp8_source_scale(name))
+
     def set_gguf_parameters(self):
         super().set_gguf_parameters()
         hp = self.hparams
@@ -223,7 +229,7 @@ class DeepseekV41Model(DeepseekV4Model):
         self.gguf_writer.add_tensor(self.format_tensor_name(key, bid), data, raw_dtype=gguf.GGMLQuantizationType.MXFP4)
 
     def _write_engram_tables(self, layer_ids: list[int]) -> None:
-        # official lookup e4m3 * 2^(e8m0 - 127), exact in BF16
+        # Preserve native MXFP8 with --outtype auto; explicit output types dequantize.
         parts, dim = [], None
         for bid in layer_ids:
             wn, sn = f"layers.{bid}.engram.embed.weight", f"layers.{bid}.engram.embed.scale"
@@ -237,6 +243,21 @@ class DeepseekV41Model(DeepseekV4Model):
         assert dim is not None
         name = self.format_tensor_name(gguf.MODEL_TENSOR.PER_LAYER_TOKEN_EMBD)
         n_rows = sum(p[2] for p in parts)
+        if self._preserve_fp8:
+            def blocks() -> Iterable[np.ndarray]:
+                from safetensors import safe_open
+                for wn, sn, rows, wpart, spart in parts:
+                    with safe_open(wpart, framework="pt") as fw, safe_open(spart, framework="pt") as fs:
+                        ws, ss = fw.get_slice(wn), fs.get_slice(sn)
+                        for r0 in range(0, rows, 1 << 18):
+                            q = ws[r0:r0 + (1 << 18)].view(torch.uint8).reshape(-1, 32).numpy()
+                            e = ss[r0:r0 + (1 << 18)].view(torch.uint8).reshape(-1, 1).numpy()
+                            if (e == 0xFF).any() or ((q & 0x7F) == 0x7F).any():
+                                raise ValueError(f"{wn}: NaN E8M0 scale or E4M3 code")
+                            yield np.concatenate((e, q), axis=1)
+            data = cast(np.ndarray, _StreamedBytes((n_rows, dim // 32 * 33), blocks))
+            self.gguf_writer.add_tensor(name, data, raw_dtype=gguf.GGMLQuantizationType.MXFP8)
+            return
 
         def chunks() -> Iterable[np.ndarray]:
             from safetensors import safe_open

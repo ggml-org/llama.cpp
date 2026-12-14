@@ -260,7 +260,9 @@ extern "C" {
         GGML_TYPE_Q1_0    = 41,
         GGML_TYPE_Q2_0    = 42,
         GGML_TYPE_F8_E4M3 = 43,
-        GGML_TYPE_COUNT   = 44,
+        // packed E8M0 scale + 32 E4M3 values (Engram GET_ROWS only).
+        GGML_TYPE_MXFP8   = 44,
+        GGML_TYPE_COUNT   = 45,
     };
 
     // [TAG_GGML_PREC]
