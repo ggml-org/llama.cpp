@@ -1,6 +1,6 @@
 #pragma once
 
-#include "common.cuh"
+#include "common-context.cuh"
 #include "ggml-backend-impl.h"
 
 static inline bool ggml_cuda_tensors_overlap(const ggml_tensor * a, const ggml_tensor * b) {

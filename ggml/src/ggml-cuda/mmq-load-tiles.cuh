@@ -1,5 +1,7 @@
 #pragma once
 
+#include "common-float.cuh"
+
 #include "mmq-config.cuh"
 #include "vecdotq.cuh"
 

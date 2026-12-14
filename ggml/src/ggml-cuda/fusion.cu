@@ -1,3 +1,5 @@
+#include "common-arch.cuh"
+#include "common-context.cuh"
 #include "fusion.cuh"
 #include "graph.cuh"
 #include "binbcast.cuh"
@@ -19,6 +21,7 @@
 #include "topk-moe.cuh"
 #include "unary.cuh"
 
+#include <algorithm>
 #include <cstring>
 #include <initializer_list>
 #include <unordered_map>

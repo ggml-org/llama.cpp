@@ -1,3 +1,7 @@
+#include "common-context.cuh"
+#include "common-launch.cuh"
+#include "common-reduce.cuh"
+#include "common-math.cuh"
 #include "inkling2.cuh"
 #include "fusion.cuh"
 #include "norm.cuh"

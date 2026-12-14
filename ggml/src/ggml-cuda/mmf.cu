@@ -1,3 +1,5 @@
+#include "common-arch.cuh"
+#include "common-context.cuh"
 #include "ggml.h"
 #include "mmf.cuh"
 #include "mmid.cuh"

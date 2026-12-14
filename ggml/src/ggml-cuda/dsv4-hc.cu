@@ -1,4 +1,5 @@
-#include "common.cuh"
+#include "common-context.cuh"
+#include "common-launch.cuh"
 #include "convert.cuh"
 #include "dsv4-hc.cuh"
 
