@@ -63,6 +63,24 @@ if (NOT GGML_SHARED_LIB)
         endif()
     endif()
 
+    if (GGML_KUNLUN)
+        if (KUNLUN_SDK_ROOT)
+            set(_kunlun_sdk_root "${KUNLUN_SDK_ROOT}")
+        elseif (NOT "$ENV{KUNLUN_SDK_ROOT}" STREQUAL "")
+            set(_kunlun_sdk_root "$ENV{KUNLUN_SDK_ROOT}")
+        else()
+            set(_kunlun_sdk_root "@KUNLUN_SDK_ROOT@")
+        endif()
+        set(GGML_KUNLUN_INTERFACE_LINK_LIBRARIES
+            "${_kunlun_sdk_root}/libxpu_blas.so"
+            "${_kunlun_sdk_root}/xre/so/libcudart.so"
+            "${_kunlun_sdk_root}/xre/so/libxpurt.so")
+        if (IS_DIRECTORY "${_kunlun_sdk_root}/xhpc/xblas/dependency_so")
+            set(GGML_KUNLUN_INTERFACE_LINK_OPTIONS "LINKER:-rpath-link,${_kunlun_sdk_root}/xhpc/xblas/dependency_so")
+        endif()
+        unset(_kunlun_sdk_root)
+    endif()
+
     if (GGML_METAL)
         find_library(FOUNDATION_LIBRARY Foundation)
         find_library(METAL_FRAMEWORK    Metal)
