@@ -17700,6 +17700,18 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         }
     }
 
+    // SWEEP (local experiment): MMVF small-K shapes
+    for (int64_t n : {1, 2, 4, 8}) {
+        for (int64_t m : {128, 256, 512, 896, 2048, 4864, 151936}) {
+            for (int64_t k : {896, 1024, 1536, 2048, 3072, 4864}) {
+                if (m == 151936 && k > 2048) {
+                    continue;
+                }
+                test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32, m, n, k, {1, 1}, {1, 1}));
+            }
+        }
+    }
+
     for (int n : {1, 2, 3, 4, 5, 6, 7, 8, 9, 16, 17, 24, 25, 32, 33}) {
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32, 4096, n, 14336, {1, 1}, {1, 1}));
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32, 14336, n, 4096, {1, 1}, {1, 1}));
