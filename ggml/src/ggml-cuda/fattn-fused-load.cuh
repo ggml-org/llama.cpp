@@ -215,8 +215,12 @@ struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, use_cp_as
             const int j = u % nblk;
             const char * const b = stage + i*row_bytes + j*FATTN_MMA_Q4_0_BLOCK_BYTES;
             const half2 dd = __half2half2(*(const half *) b);
-            const uint32_t * const w32 = (const uint32_t *) ((uintptr_t) (b + 2) & ~(uintptr_t) 3);
-            const uint32_t sh = 8u * ((uintptr_t) (b + 2) & 3u);
+            // Parity select == align-down(b+2): the stage base is 4-aligned and the
+            // 18 B blocks alternate b's mod-4 residue with j parity. Deriving the
+            // word base from b keeps the loads in shared space (LDS); a uintptr_t
+            // round-trip forces generic LD.E (credit to sidk30).
+            const uint32_t * const w32 = (const uint32_t *) ((j & 1) ? (b + 2) : b);
+            const uint32_t sh = (j & 1) ? 0u : 16u;
             uint32_t w[5];
 #pragma unroll
             for (int k = 0; k < 4; ++k) w[k] = w32[k];
