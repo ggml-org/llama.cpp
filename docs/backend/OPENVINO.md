@@ -339,7 +339,7 @@ Notes:
 - Format: comma-separated `KEY=VALUE` pairs, for example `GGML_OPENVINO_NPU_CONFIG="NPU_COMPILER_TYPE=PLUGIN,COMPILATION_NUM_THREADS=4"`.
 - Property names and values are those of OpenVINO, for example `YES` and `NO`. They are not the `1` and `0` of the `GGML_OPENVINO_*` variables.
 - The backend applies the variable last, so it overrides the properties that the backend sets.
-- `NPUW_LLM_GENERATE_HINT` in `GGML_OPENVINO_NPU_CONFIG` changes only the NPU decode graph, as in the NPUW LLM pipeline of OpenVINO. `BEST_PERF` compiles the decode graph as one NPUW subgraph (`NPUW_ONLINE_PIPELINE=NONE`). See [NPU decode hint](../../ggml/src/ggml-openvino/dev_doc/COOKBOOK.md#npu-decode-hint).
+- `NPUW_LLM_GENERATE_HINT` in `GGML_OPENVINO_NPU_CONFIG` changes only the NPU decode graph, as in the NPUW LLM pipeline of OpenVINO. `BEST_PERF` compiles the decode graph as one NPUW subgraph (`NPUW_ONLINE_PIPELINE=NONE`), which makes the first compilation longer. See [NPU decode hint](../../ggml/src/ggml-openvino/dev_doc/COOKBOOK.md#npu-decode-hint).
 - Exceptions with `GGML_OPENVINO_COMPILED_MODEL_CACHE_DIR`: the backend removes `CACHE_DIR`. On the CPU and the GPU, it also sets `CACHE_MODE=OPTIMIZE_SPEED`. On the NPU, it also removes `CACHE_MODE` and sets `NPUW_WEIGHTS_BANK`.
 - OpenVINO checks the properties when the model loads. If it rejects one, the load fails and the error names the variable.
 - `NPU_COMPILER_TYPE` selects the NPU compiler. The backend default is `DRIVER`. Qwen3.5 models (`GATED_DELTA_NET` layers) compile with `PLUGIN` unless `NPU_COMPILER_TYPE` is set. Values: [NPU plugin properties](../../ggml/src/ggml-openvino/dev_doc/OpenVINO-ENV-VARS.md#npu-plugin-properties).

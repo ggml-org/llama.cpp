@@ -739,7 +739,8 @@ GGML_OPENVINO_NPU_CONFIG="NPUW_LLM_GENERATE_HINT=BEST_PERF" ./build/ReleaseOV/bi
 Notes:
 
 - The hint has the name of the NPUW LLM pipeline property, which the backend does not use. The backend removes it from the properties and sets the decode graph properties that it selects. It takes `BEST_PERF` only.
-- The first compilation of the decode graph takes longer with the hint.
+- The first compilation takes longer with the hint. The difference grows with `-c`, because the backend compiles one decode graph for each KV window. To compile only once, use the [compiled model cache](#compiled-model-cache).
+- The hint can raise the RAM peak a little. On the tested models, the accuracy against the ggml CPU reference does not get worse. The decode speed gain depends on the model and on `-c`.
 - A property that `GGML_OPENVINO_NPU_CONFIG` sets wins. The decode graph of a MoE model keeps `NPUW_ONLINE_PIPELINE=REP`.
 - `GGML_OPENVINO_NPU_CONFIG`, with the hint, is part of the key of the NPU compiled model cache.
 
