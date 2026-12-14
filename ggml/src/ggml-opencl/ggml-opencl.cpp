@@ -573,7 +573,7 @@ static void ggml_opencl_print_backend_info(ggml_backend_opencl_device_context * 
         backend_ctx->fp16_support ? "true" : "false");
     GGML_LOG_INFO("ggml_opencl: khr dot product support: %s\n",
         backend_ctx->has_integer_dot ? "true" : "false");
-    GGML_LOG_INFO("ggml_opencl: mem base addr align: %u\n",
+    GGML_LOG_INFO("ggml_opencl: mem base addr align: %zu\n",
         backend_ctx->alignment);
     GGML_LOG_INFO("ggml_opencl: global mem size: %zu MB\n",
         backend_ctx->global_mem_size/1024/1024);
@@ -697,12 +697,21 @@ static bool ggml_opencl_is_device_supported(ggml_backend_dev_t dev) {
     clGetDeviceInfo(dev_ctx->device, CL_DEVICE_GLOBAL_MEM_SIZE, sizeof(size_t), &dev_ctx->global_mem_size, NULL);
 
     cl_uint base_align_in_bits = 0;
-    CL_CHECK(clGetDeviceInfo(dev_ctx->device, CL_DEVICE_MEM_BASE_ADDR_ALIGN, sizeof(cl_uint), &base_align_in_bits, NULL));
-    GGML_ASSERT(base_align_in_bits > 0 && base_align_in_bits % 8u == 0);
+    cl_int err = clGetDeviceInfo(dev_ctx->device, CL_DEVICE_MEM_BASE_ADDR_ALIGN, sizeof(cl_uint), &base_align_in_bits, NULL);
+    if (err != CL_SUCCESS || base_align_in_bits == 0 || base_align_in_bits % 8u != 0) {
+        GGML_LOG_WARN("ggml_opencl: invalid device memory base address alignment (err=%d, bits=%u)\n",
+            err, base_align_in_bits);
+        return false;
+    }
     dev_ctx->alignment = base_align_in_bits / 8u;
 
     cl_ulong max_alloc_size = 0;
-    CL_CHECK(clGetDeviceInfo(dev_ctx->device, CL_DEVICE_MAX_MEM_ALLOC_SIZE, sizeof(cl_ulong), &max_alloc_size, NULL));
+    err = clGetDeviceInfo(dev_ctx->device, CL_DEVICE_MAX_MEM_ALLOC_SIZE, sizeof(cl_ulong), &max_alloc_size, NULL);
+    if (err != CL_SUCCESS || max_alloc_size == 0) {
+        GGML_LOG_WARN("ggml_opencl: invalid device max mem alloc size (err=%d, size=%llu)\n",
+            err, (unsigned long long) max_alloc_size);
+        return false;
+    }
     dev_ctx->max_alloc_size = (size_t) std::min<cl_ulong>(max_alloc_size, std::numeric_limits<size_t>::max());
 
     const char * str_opfilter = getenv("GGML_OPENCL_OPFILTER");
@@ -810,7 +819,7 @@ static ggml_backend_opencl_context * ggml_cl_init(ggml_backend_dev_t dev) {
     backend_ctx->has_integer_dot =
         strstr(ext_buffer.data(), "cl_khr_integer_dot_product") != NULL;
 
-    backend_ctx->alignment       = (cl_int) dev_ctx->alignment;
+    backend_ctx->alignment       = dev_ctx->alignment;
     backend_ctx->global_mem_size = dev_ctx->global_mem_size;
     backend_ctx->max_alloc_size  = dev_ctx->max_alloc_size;
     CL_CHECK(clGetDeviceInfo(device, CL_DEVICE_IMAGE_MAX_BUFFER_SIZE, sizeof(size_t), &backend_ctx->image_max_buffer_size, NULL));

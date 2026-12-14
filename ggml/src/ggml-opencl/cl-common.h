@@ -468,7 +468,7 @@ struct ggml_backend_opencl_context {
     GPU_FAMILY gpu_family;
     ADRENO_GPU_GEN adreno_gen;
 
-    cl_int alignment;
+    size_t alignment;
     size_t global_mem_size;
     size_t max_alloc_size;
     cl_ulong local_mem_size;
