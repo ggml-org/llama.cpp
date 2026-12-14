@@ -109,6 +109,12 @@ The OpenCL backend has the following CMake options that control the behavior of 
 | `GGML_OPENCL_USE_ADRENO_BIN_KERNELS`   | `ON`           | Allow using binary kernel lib for Adreno.               |
 | `GGML_OPENCL_ADRENO_BIN_KERNELS_FETCH` | `ON`           | Download the binary kernel lib for Adreno (Windows ARM64). |
 
+## Flash Attention in On-Chip Memory
+
+On Adreno A8x and X2 GPUs with `cl_qcom_onchip_global_memory`, flash attention prefill with an F16 KV cache runs in one kernel that keeps its intermediate state in on-chip global memory. This path takes calls with at least 2048 rows (batch size x attention heads). Smaller batches, decode, quantized KV caches, ALiBi and logit softcapping use the other flash attention paths.
+
+Set `GGML_OPENCL_FA_GMEM=0` to disable it.
+
 ## Decomposed Flash Attention
 
 The P8 path rounds scratch row pitches for P and transposed V up to a multiple of 32 KiB before adding the existing 64-byte padding. This reduces cache conflicts when the KV length exceeds 16384 and the V head size is at most 256. Larger V heads keep the previous layout. The extra scratch space is less than 32 KiB per row at the default granule.
