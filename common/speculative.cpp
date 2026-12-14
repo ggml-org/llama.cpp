@@ -1602,29 +1602,36 @@ public:
             // bonus-anchor drafts read the mask positions only, like DFlash
             const int32_t i_draft_beg = sample_from_anchor ? 0 : 1;
 
-            if (has_markov_context) {
-                // the tokens the graph drew (argmax when greedy) and, when sampled, the distribution q each one was drawn from
+            if (sampled[seq_id]) {
+                // the tokens the graph drew, and the distribution q each one was drawn from
                 const float * draws = llama_get_embeddings_nextn(ctx_dft);
                 GGML_ASSERT(draws && "DSpark draws missing from h_nextn");
                 for (int32_t i = i_draft_beg; i < n_block_tokens; ++i) {
                     const float * row = draws + (size_t) (beg + i) * n_embd_dec;
-                    if (sampled[seq_id]) {
-                        const int32_t n_cand = (int32_t) row[1];
+                    const int32_t n_cand = (int32_t) row[1];
 
-                        auto & q = dp.result_q->emplace_back();
-                        q.reserve(n_cand);
-                        for (int32_t k = 0; k < n_cand; ++k) {
-                            const float p = row[2 + n_cand + k];
-                            q.push_back({ (llama_token) row[2 + k], std::log(p), p });
-                        }
+                    auto & q = dp.result_q->emplace_back();
+                    q.reserve(n_cand);
+                    for (int32_t k = 0; k < n_cand; ++k) {
+                        const float p = row[2 + n_cand + k];
+                        q.push_back({ (llama_token) row[2 + k], std::log(p), p });
                     }
                     result.push_back((llama_token) row[0]);
                 }
                 if (result.size() < (size_t) params.n_min) {
                     result.clear();
-                    if (sampled[seq_id]) {
-                        dp.result_q->clear();
-                    }
+                    dp.result_q->clear();
+                }
+                continue;
+            } else if (has_markov_context) {
+                // greedy drafts: the tokens the graph drew (argmax), read from h_nextn
+                const float * draws = llama_get_embeddings_nextn(ctx_dft);
+                GGML_ASSERT(draws && "DSpark draws missing from h_nextn");
+                for (int32_t i = i_draft_beg; i < n_block_tokens; ++i) {
+                    result.push_back((llama_token) draws[(size_t) (beg + i) * n_embd_dec]);
+                }
+                if (result.size() < (size_t) params.n_min) {
+                    result.clear();
                 }
                 continue;
             }
