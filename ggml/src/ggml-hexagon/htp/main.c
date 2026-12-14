@@ -1536,7 +1536,7 @@ static void htp_main_thread(void * context) {
         } else if (err == AEE_EWOULDBLOCK || err == AEE_EEXPIRED) {
             continue;
         } else {
-            // Do not leave the loop: nothing else reads this session's queue, so the host would wedge on write forever. Seen on v75: dspqueue_peek returns AEE_ENOMORE (0x2f) from its internal signal wait mid-decode. Retry after a short sleep; htp_iface_stop ends the loop via ctx->killed. (Upstream llama.cpp issue #30309.)
+            // Retry: exiting leaves nobody reading this queue (see #30309).
             if (n_err++ < 8 || (n_err % 1000) == 0) {
                 FARF(ERROR, "dspqueue_peek failed: 0x%08x (%u in a row), retrying", (unsigned) err, n_err);
             }
