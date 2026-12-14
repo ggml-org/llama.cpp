@@ -444,7 +444,10 @@ struct ggml_opencl_fa_kernels {
     cl_kernel kernel_mul_mm_q8_kq_p8_dk512 = nullptr;
     // prefill in on-chip global memory, key is (dk, dv, gqa)
     std::map<std::tuple<int, int, int>, cl_kernel> gmem_kernels;
+    // the same for a few query rows, key is (dk, dv, rows per job)
+    std::map<std::tuple<int, int, int>, cl_kernel> gmem_decode_kernels;
     ggml_cl_buffer gmem;
+    cl_mem gmem_counters = nullptr;
     // generic prefill tile dims (f16 / f32 paths)
     std::map<std::pair<int, int>, int>       bm;
     std::map<std::pair<int, int>, int>       bn;
@@ -995,6 +998,10 @@ struct ggml_backend_opencl_context {
                 CL_CHECK(clReleaseMemObject(fa.gmem.buffer));
                 fa.gmem.buffer = nullptr;
                 fa.gmem.size = 0;
+            }
+            if (fa.gmem_counters) {
+                CL_CHECK(clReleaseMemObject(fa.gmem_counters));
+                fa.gmem_counters = nullptr;
             }
 #ifdef GGML_OPENCL_PROFILING
             flush_profiling_batch();
