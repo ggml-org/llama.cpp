@@ -5,12 +5,13 @@
 // MoE GEMM with cl_qcom_kernel_cooperative_matrix, after the dense coopmat GEMM:
 // A is dequantized in f16 and handed to the MMA from registers (no local memory, no barriers in the K loop),
 // K-quant scales are decoded once per 256 K and the accumulator is f16. Arguments and layouts as in the
-// *_f32_ns_coopmat kernels. Build with one of -DT_Q4_0 -DT_Q5_0 -DT_Q4_K -DT_Q5_K -DT_Q6_K -DT_MXFP4.
-// mxfp4 keeps an f32 accumulator (gpt-oss weights reach 2^9, too large for f16 sums).
+// *_f32_ns_coopmat kernels (q8_0: as kernel_gemm_moe_q8_0_f32_ns). Build with one of -DT_Q4_0 -DT_Q5_0 -DT_Q4_K
+// -DT_Q5_K -DT_Q6_K -DT_MXFP4 -DT_Q8_0.
+// mxfp4 keeps an f32 accumulator (gpt-oss weights reach 2^9, too large for f16 sums), q8_0 too (faster there).
 // Keep the kernel alone in the program.
 
 #define NCOL 32
-#if defined(T_MXFP4)
+#if defined(T_MXFP4) || defined(T_Q8_0)
 #define ACC_F32
 #endif
 
@@ -67,6 +68,19 @@ inline half8 nib_to_f16x8(uint v, uint4 hb) {
     t.s3 = (v >> 12) & 0x000F000F;
     t |= hb | (uint4)(0x64006400);
     return as_half8(t);
+}
+
+// 8 signed bytes (k 0..3 in a, 4..7 in b) -> half8 of q + 1152 in the B order (k 0 4 1 5 2 6 3 7):
+// (q ^ 0x80) is q + 128 as a byte, 0x6400 | byte is 1024 + byte
+inline half8 q8_to_f16x8(uint a, uint b) {
+    a ^= 0x80808080;
+    b ^= 0x80808080;
+    uint4 t;
+    t.s0 = ( a        & 0xFF) | ((b & 0x000000FF) << 16);
+    t.s1 = ((a >>  8) & 0xFF) | ((b & 0x0000FF00) <<  8);
+    t.s2 = ((a >> 16) & 0xFF) |  (b & 0x00FF0000);
+    t.s3 =  (a >> 24)         | ((b & 0xFF000000) >>  8);
+    return as_half8(t | (uint4)(0x64006400));
 }
 
 inline uint4 q5_hbits(uint h) {
@@ -221,8 +235,22 @@ inline half8 mxfp4_to_f16x8(uint v, half d) {
         STEP(k0, 0, S.s0, S.s1) STEP(k0, 1, S.s2, S.s3) STEP(k0, 2, S.s4, S.s5) STEP(k0, 3, S.s6, S.s7) \
         STEP(k0, 4, S.s8, S.s9) STEP(k0, 5, S.sa, S.sb) STEP(k0, 6, S.sc, S.sd) STEP(k0, 7, S.se, S.sf) }
 
+#elif defined(T_Q8_0)
+#define KNAME kernel_gemm_moe_q8_0_f32_ns_coopmat2
+// row-major codes [E][M][K] and one scale per 32 K, as read by kernel_gemm_moe_q8_0_f32_ns
+#define A_ARGS __global const char * src0_q, __global const half * src0_d,
+#define BLK 32
+#define SETUP \
+    global const uint * wq = (global const uint *)(src0_q + (ulong)(expert * ne01 + rl) * ne00); \
+    global const half * wd = src0_d + (ulong)(expert * ne01 + rl) * (ne00 / 32);
+#define BLOCK(k0) { \
+        const uint8 q = vload8(0, wq + (k0) / 4); \
+        const half  d = wd[(k0) / 32]; \
+        MMA32((half16)((q8_to_f16x8(q.s0, q.s1) - (half8)(1152.0h)) * d, (q8_to_f16x8(q.s2, q.s3) - (half8)(1152.0h)) * d), \
+              (half16)((q8_to_f16x8(q.s4, q.s5) - (half8)(1152.0h)) * d, (q8_to_f16x8(q.s6, q.s7) - (half8)(1152.0h)) * d), (k0)) }
+
 #else
-#error "one of T_Q4_0 T_Q5_0 T_Q4_K T_Q5_K T_Q6_K T_MXFP4"
+#error "one of T_Q4_0 T_Q5_0 T_Q4_K T_Q5_K T_Q6_K T_MXFP4 T_Q8_0"
 #endif
 
 #define STORE_C(v, idx) { \

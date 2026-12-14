@@ -442,6 +442,7 @@ static void load_cl_kernels_coopmat(ggml_backend_opencl_context * backend_ctx) {
     backend_ctx->mul_mat_id.kernel_gemm_moe_q4_k_f32_ns_coopmat  = nullptr;
     backend_ctx->mul_mat_id.kernel_gemm_moe_q5_k_f32_ns_coopmat  = nullptr;
     backend_ctx->mul_mat_id.kernel_gemm_moe_q6_k_f32_ns_coopmat  = nullptr;
+    backend_ctx->mul_mat_id.kernel_gemm_moe_q8_0_f32_ns_coopmat  = nullptr;
     static const char * moe_coopmat_v2_env = getenv("GGML_OPENCL_MOE_COOPMAT_V2");
     if (moe_coopmat_v2_env == nullptr || atoi(moe_coopmat_v2_env) != 0) {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -458,6 +459,7 @@ static void load_cl_kernels_coopmat(ggml_backend_opencl_context * backend_ctx) {
             { "T_Q5_K",  "kernel_gemm_moe_q5_k_f32_ns_coopmat2",  &backend_ctx->mul_mat_id.kernel_gemm_moe_q5_k_f32_ns_coopmat  },
             { "T_Q6_K",  "kernel_gemm_moe_q6_k_f32_ns_coopmat2",  &backend_ctx->mul_mat_id.kernel_gemm_moe_q6_k_f32_ns_coopmat  },
             { "T_MXFP4", "kernel_gemm_moe_mxfp4_f32_ns_coopmat2", &backend_ctx->mul_mat_id.kernel_gemm_moe_mxfp4_f32_ns_coopmat },
+            { "T_Q8_0",  "kernel_gemm_moe_q8_0_f32_ns_coopmat2",  &backend_ctx->mul_mat_id.kernel_gemm_moe_q8_0_f32_ns_coopmat  },
         };
         for (auto & e : v2) {
             const std::string opts = std::string(" -cl-std=CL3.0 -qcom-ray-tracing-kernel -qcom-disable-promote-pointer-to-texture -D") + e.def;

@@ -906,6 +906,7 @@ struct ggml_opencl_mul_mat_id_kernels {
     cl_kernel kernel_gemm_moe_q4_k_f32_ns_coopmat = nullptr;
     cl_kernel kernel_gemm_moe_q5_k_f32_ns_coopmat = nullptr;
     cl_kernel kernel_gemm_moe_q6_k_f32_ns_coopmat = nullptr;
+    cl_kernel kernel_gemm_moe_q8_0_f32_ns_coopmat = nullptr;
     cl_kernel kernel_moe_histogram;
     cl_kernel kernel_moe_zero_dst;
     cl_kernel kernel_moe_scan;

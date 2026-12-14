@@ -1998,7 +1998,8 @@ void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0, const 
             static const char * moe_gemm_q8_env = getenv("GGML_OPENCL_MOE_GEMM_Q8");
             const bool          moe_gemm_q8     = moe_gemm_q8_env
                 ? (atoi(moe_gemm_q8_env) != 0)
-                : (backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E);
+                : (backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E
+                   || backend_ctx->mul_mat_id.kernel_gemm_moe_q8_0_f32_ns_coopmat != nullptr);
             if (moe_gemm_q8 && use_adreno_moe_kernels(backend_ctx, src0) && ne12 > 1) {
                 cl_int status;
 
@@ -2104,6 +2105,20 @@ void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0, const 
                         clReleaseMemObject(dp_buf_dst_image);
                         return;
                     }
+                }
+
+                // coopmat GEMM (850)
+                if (backend_ctx->mul_mat_id.kernel_gemm_moe_q8_0_f32_ns_coopmat != nullptr) {
+                    unsigned short cp_map_ratio = ne20 / ne11;
+                    GGML_ASSERT(((cp_map_ratio == 1) || (cp_map_ratio == ne20)) && "Map ratio not supported\n");
+                    ggml_cl_moe_gemm_coopmat(backend_ctx, backend_ctx->mul_mat_id.kernel_gemm_moe_q8_0_f32_ns_coopmat,
+                            { extra0_q8_0->q, extra0_q8_0->d },
+                            sub_buf_src1_pre, buf_src2, buf_src2_emap, extrad->data_device, offsetd, (size_t)ne0 * ne1 * ne2, dst,
+                            ne00, ne01, cp_map_ratio, max_post_router_tile, n_tile_size);
+                    clReleaseMemObject(sub_buf_src1_pre);
+                    clReleaseMemObject(buf_src2);
+                    clReleaseMemObject(buf_src2_emap);
+                    return;
                 }
 
                 region.origin = 0;
