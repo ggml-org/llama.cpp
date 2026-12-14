@@ -154,7 +154,7 @@ jobs:
           SLOW_TESTS=1 ./tests.sh
 
   windows:
-    runs-on: windows-2025
+    runs-on: [self-hosted, Windows, ARM64]
 
     cache-mode: write
     permissions:
@@ -172,13 +172,17 @@ jobs:
       - name: ccache
         uses: ggml-org/ccache-action@v1.2.28
         with:
-          key: server-windows-2025-x64
+          key: server-windows-arm64
           evict-old-files: 1d
           save: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' }}
 
+      - name: Install Ninja
+        run: |
+          choco install ninja -y
+
       - name: Install LLVM
         run: |
-          choco install llvm --version=22.1.8
+          choco install llvm --version=22.1.8 -y
           echo "C:\Program Files\LLVM\bin" >> $env:GITHUB_PATH
 
       - name: Build
@@ -186,7 +190,7 @@ jobs:
         shell: cmd
         run: |
           cmake -B build -G "Ninja Multi-Config" ^
-            -DCMAKE_TOOLCHAIN_FILE=cmake/x64-windows-llvm.cmake ^
+            -DCMAKE_TOOLCHAIN_FILE=cmake/arm64-windows-llvm.cmake ^
             -DCMAKE_BUILD_TYPE=Release ^
             -DLLAMA_BUILD_BORINGSSL=ON ^
             -DGGML_SCHED_NO_REALLOC=ON
@@ -197,7 +201,7 @@ jobs:
         id: setup_python
         uses: actions/setup-python@v6
         with:
-          python-version: '3.11'
+          python-version: '3.14'
           pip-install: -r tools/server/tests/requirements.txt
 
       - name: Tests
@@ -222,7 +226,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         with:
-          key: server-windows-2025-x64
+          key: server-windows-arm64
           older: 5m
           min: 1
           dry-run: ${{ github.event_name != 'push' || github.ref != 'refs/heads/master' }}
