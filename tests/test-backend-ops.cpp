@@ -7212,6 +7212,42 @@ struct test_mul_mat_w4a8 : public test_mul_mat {
     }
 };
 
+struct test_mul_mat_prec_src1_f16 : public test_mul_mat {
+    test_mul_mat_prec_src1_f16(ggml_type type_a, int64_t n, bool wide = false)
+        : test_mul_mat(type_a, GGML_TYPE_F32, 64, n, wide ? 1024 : 256, {1, 1}, {1, 1}), wide(wide) {}
+    const bool wide;
+    std::string vars() override {
+        return test_mul_mat::vars() + ",wide=" + std::to_string(wide);
+    }
+    ggml_tensor * build_graph(ggml_context * ctx, ggml_context * ctx_weights) override {
+        ggml_tensor * out = test_mul_mat::build_graph(ctx, ctx_weights);
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->op == GGML_OP_MUL_MAT) {
+                ggml_prec_set_src(t, GGML_PREC_F16, 1);
+                if (wide) {
+                    ggml_prec_set_acc(t, GGML_PREC_F32);
+                }
+            }
+        }
+        return out;
+    }
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (wide && strcmp(t->name, "a") == 0) {
+                init_tensor_uniform(t, 0.9f, 1.0f);
+            } else if (wide && strcmp(t->name, "b") == 0) {
+                init_tensor_uniform(t, 126.0f, 127.0f);
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "MUL_MAT_PREC_SRC1_F16";
+    }
+};
+
 // src1 GGML_PREC_BF16: the implementation may keep src1 in F32 or BF16, but must not convert it down to F16,
 // which cannot hold the src1 values that the BF16 range allows
 struct test_mul_mat_prec_src1_bf16 : public test_mul_mat {
@@ -7541,6 +7577,24 @@ struct test_mul_mat_id_w4a8 : public test_mul_mat_id {
 };
 
 // src1 GGML_PREC_BF16: the implementation may keep src1 in F32 or BF16, but must not convert it down to F16
+struct test_mul_mat_id_prec_src1_f16 : public test_mul_mat_id {
+    test_mul_mat_id_prec_src1_f16(ggml_type type_a, int64_t n)
+        : test_mul_mat_id(type_a, GGML_TYPE_F32, 8, 2, false, 64, n, 256) {}
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * out = test_mul_mat_id::build_graph(ctx);
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->op == GGML_OP_MUL_MAT_ID) {
+                ggml_prec_set_src(t, GGML_PREC_F16, 1);
+            }
+        }
+        return out;
+    }
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "MUL_MAT_ID_PREC_SRC1_F16";
+    }
+};
+
 struct test_mul_mat_id_prec_src1_bf16 : public test_mul_mat_id {
     test_mul_mat_id_prec_src1_bf16(ggml_type type_a = GGML_TYPE_F32,
             int n_mats = 8, int n_used = 2, bool b = false,
@@ -14597,6 +14651,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_mul_mat_hadamard(GGML_TYPE_F32, GGML_TYPE_F16, 4096, 1, 4096));
     test_cases.emplace_back(new test_mul_mat_hadamard(GGML_TYPE_F32, GGML_TYPE_F16, 8192, 1, 8192));
     test_cases.emplace_back(new test_mul_mat_hadamard(GGML_TYPE_F32, GGML_TYPE_F16, 1024, 7, 1024));  // many rows
+
+    // src1 F16: quantized weights must not use Q8 activations.
+    for (ggml_type type_a : {GGML_TYPE_Q8_0, GGML_TYPE_Q4_K, GGML_TYPE_NVFP4}) {
+        for (int64_t n : {1, 8, 32}) {
+            test_cases.emplace_back(new test_mul_mat_prec_src1_f16(type_a, n));
+            test_cases.emplace_back(new test_mul_mat_id_prec_src1_f16(type_a, n));
+        }
+    }
+    test_cases.emplace_back(new test_mul_mat_prec_src1_f16(GGML_TYPE_Q8_0, 8, true));
 
     // src1 precision: few-row paths, aligned tiles, partial tiles (K and output), broadcast batches
     for (ggml_type type_a : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_Q8_0}) {
