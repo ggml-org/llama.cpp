@@ -642,7 +642,8 @@
 			// its corner fades away (and goes inert) until the form collapses
 			'max-md:transition-opacity',
 			isHiddenByChatForm && 'opacity-0',
-			uiStore.isSidebarExpanded && 'is-expanded'
+			uiStore.isSidebarExpanded && 'is-expanded',
+			!isOnMobile && 'app-open-fade'
 		]}
 		inert={isHiddenByChatForm || (isOnMobile && !uiStore.isSidebarExpanded)}
 		onfocusin={peek}

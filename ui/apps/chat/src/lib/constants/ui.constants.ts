@@ -44,8 +44,8 @@ export const OPEN_OVERLAY_SELECTOR = [
  */
 export const SIDEBAR_DRAG_HIGHLIGHT_CLASS = 'bg-foreground/6 ring-1 ring-foreground/15 ring-inset';
 
-/** How long a sidebar chat row takes to slide out of a section, or into one. */
-export const SIDEBAR_ROW_SLIDE_MS = 200;
+/** How long the chats a section's "Show more" reveals take to fade in. */
+export const SIDEBAR_ROW_FADE_MS = 200;
 
 /** Chats a sidebar section shows before its "Show more" row. */
 export const SIDEBAR_SECTION_PREVIEW_COUNT = 6;
@@ -126,7 +126,6 @@ export const FAMILY_ROW_WINDOW = 6;
 export const RECENT_MODEL_LIMIT = 20;
 
 export const ICON_STRIP_TRANSITION_DURATION = 150;
-export const ICON_STRIP_TRANSITION_DELAY_MULTIPLIER = 50;
 
 /** Collapsed desktop sidebar strip width, matching its `md:w-12`. */
 export const SIDEBAR_COLLAPSED_WIDTH = '3rem';
