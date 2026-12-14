@@ -57,6 +57,9 @@ MANAGED_ENV_NAMES = (
     "GGML_OPENCL_ADRENO_XMEM_GEMM",
     "GGML_OPENCL_ADRENO_USE_LARGE_BUFFER",
     "GGML_SCHED_DEBUG",
+    "LLAMA_DISTILLED",
+    "LLAMA_DISTILLED_PATH",
+    "LLAMA_DISTILLED_PROFILE",
     "MTMD_BACKEND_DEVICE",
     "D",
     "DEVICE",
@@ -239,6 +242,12 @@ def main():
     parser.add_argument("--hex-optrace", help="Trace buffer size in number of records (GGML_HEXAGON_OPTRACE)")
     parser.add_argument("--hex-stub-zerofill", help="Zero-fill op outputs in stub mode (1: enabled, 0: disabled for host profiling) (GGML_HEXAGON_STUB_ZEROFILL)")
 
+    # Distilled model plugin parameters
+    parser.add_argument("--distilled", nargs="?", const="1", default=os.environ.get("LLAMA_DISTILLED"), help="Distilled plugin selector: 1/auto, 0/off, or regex against name/spec (LLAMA_DISTILLED)")
+    parser.add_argument("--distilled-path", default=os.environ.get("LLAMA_DISTILLED_PATH"), help="Colon/semicolon-separated search path for distilled plugins (LLAMA_DISTILLED_PATH)")
+    parser.add_argument("--distilled-profile", default=os.environ.get("LLAMA_DISTILLED_PROFILE"), help="Distilled plugin profiling level: 0=off, 1=stage timings, 2=PMU counters, 3=worker trace (LLAMA_DISTILLED_PROFILE)")
+    parser.add_argument("--distilled-trace", nargs="?", const="4096", default=None, help="Enable distilled worker trace (GGML_HEXAGON_PROFILE=3) with optional max trace events per HTP thread (GGML_HEXAGON_OPTRACE)")
+
     # OpenCL specific parameters
     parser.add_argument("--cl-platform", help="Select OpenCL platform name/regex (e.g. Qualified Qualcomm OpenCL platform) (GGML_OPENCL_PLATFORM)")
     parser.add_argument("--cl-device", help="Select OpenCL device name/regex (e.g. Adreno GPU) (GGML_OPENCL_DEVICE)")
@@ -399,6 +408,16 @@ def main():
     set_env("GGML_HEXAGON_STUB_ZEROFILL", args.hex_stub_zerofill)
     set_env("MTMD_BACKEND_DEVICE", args.mtmd_device)
 
+    # Distilled model plugin environment variables
+    set_env("LLAMA_DISTILLED", args.distilled)
+    set_env("LLAMA_DISTILLED_PATH", args.distilled_path)
+    set_env("LLAMA_DISTILLED_PROFILE", args.distilled_profile)
+    if args.distilled_trace is not None:
+        if "GGML_HEXAGON_OPTRACE" not in env_vars:
+            env_vars["GGML_HEXAGON_OPTRACE"] = str(args.distilled_trace)
+        if "GGML_HEXAGON_PROFILE" not in env_vars:
+            env_vars["GGML_HEXAGON_PROFILE"] = "3"
+
     # OpenCL environment variables
     set_env("GGML_OPENCL_PLATFORM", args.cl_platform)
     set_env("GGML_OPENCL_OPFILTER", args.cl_opfilter)
@@ -418,7 +437,7 @@ def main():
 
     # Resolve executable path
     executable = cmd_args[0]
-    known_binaries = ["llama-cli", "llama-bench", "llama-completion", "llama-mtmd-cli", "llama-perplexity", "test-backend-ops", "test-llama-archs"]
+    known_binaries = ["llama-cli", "llama-bench", "llama-completion", "llama-server", "llama-mtmd-cli", "llama-perplexity", "llama-distilled-repack", "test-backend-ops", "test-llama-archs"]
     if executable in known_binaries:
         if target_type in ("android", "linux"):
             resolved_exec = f"./bin/{executable}"
@@ -459,7 +478,7 @@ def main():
                 device_val = "HTP0"
             if device_val:
                 cmd_args += ["-b", device_val]
-    else:
+    elif basename != "llama-distilled-repack":
         has_device = any(arg.startswith("--device") for arg in cmd_args)
         if not has_device:
             if args.devices:
@@ -478,6 +497,8 @@ def main():
         or args.hex_verbose is not None
         or args.hex_profile is not None
         or args.hex_optrace is not None
+        or args.distilled_profile is not None
+        or args.distilled_trace is not None
     )
     if verbose_trigger:
         if basename == "test-llama-archs":
@@ -524,9 +545,9 @@ def main():
 
         env_parts = library_env_parts("./lib")
         if target_type == "linux":
-            env_parts.insert(0, f"HOME={args.home_dir or '/home'}")
+            env_parts.insert(0, f"HOME={shlex.quote(args.home_dir or '/home')}")
         for k, v in env_vars.items():
-            env_parts.append(f"{k}={v}")
+            env_parts.append(f"{k}={shlex.quote(v)}")
         env_str = " ".join(env_parts)
 
         cmd_str = shlex_join(cmd_args)
@@ -546,7 +567,7 @@ def main():
         # Linux remote run via SSH
         env_parts = library_env_parts("./lib")
         for k, v in env_vars.items():
-            env_parts.append(f"{k}={v}")
+            env_parts.append(f"{k}={shlex.quote(v)}")
         env_str = " ".join(env_parts)
 
         cmd_str = shlex_join(cmd_args)
