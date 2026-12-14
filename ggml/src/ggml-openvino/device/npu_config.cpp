@@ -10,6 +10,9 @@
 // The environment does not set the NPU compiler type. Set by ggml_openvino_npu_build_compile_config().
 static bool npu_compiler_type_is_default = false;
 
+// NPUW_LLM_GENERATE_HINT=BEST_PERF in GGML_OPENVINO_NPU_CONFIG. Set by ggml_openvino_npu_build_compile_config().
+static bool npu_decode_best_perf = false;
+
 ov::AnyMap ggml_openvino_npu_build_compile_config(const char * cache_dir) {
     ov::AnyMap compile_config = {
         {"NPU_COMPILER_DYNAMIC_QUANTIZATION", "YES"   },
@@ -56,6 +59,18 @@ ov::AnyMap ggml_openvino_npu_build_compile_config(const char * cache_dir) {
     // Comma-separated KEY=VALUE pairs appended last, so they override anything above.
     // Escape hatch for bisecting plugin options without a rebuild.
     ggml_openvino_apply_config_overrides(compile_config, ggml_openvino_getenv_str("GGML_OPENVINO_NPU_CONFIG"), "NPU");
+    // A property of the NPUW LLM pipeline, which the backend does not use: ggml_openvino_npu_decode_config() sets
+    // the decode graph properties that it selects there.
+    const auto hint = compile_config.find("NPUW_LLM_GENERATE_HINT");
+    npu_decode_best_perf = hint != compile_config.end() && hint->second.as<std::string>() == "BEST_PERF";
+    if (hint != compile_config.end()) {
+        if (!npu_decode_best_perf) {
+            GGML_LOG_WARN(
+                "ggml-openvino: GGML_OPENVINO_NPU_CONFIG: NPUW_LLM_GENERATE_HINT=%s is ignored, use BEST_PERF\n",
+                hint->second.as<std::string>().c_str());
+        }
+        compile_config.erase(hint);
+    }
     npu_compiler_type_is_default = compile_config.find("NPU_COMPILER_TYPE") == compile_config.end();
     if (npu_compiler_type_is_default) {
         compile_config["NPU_COMPILER_TYPE"] = "DRIVER";
@@ -140,10 +155,9 @@ ov::AnyMap ggml_openvino_npu_decode_config(const ov::AnyMap & base, const std::s
         decode_config.find("NPUW_UNFOLD_IREQS") == decode_config.end()) {
         decode_config["NPUW_UNFOLD_IREQS"] = "YES";
     }
-    // KEY=VALUE properties for the decode graph only, applied after GGML_OPENVINO_NPU_CONFIG
-    if (device == "NPU") {
-        ggml_openvino_apply_config_overrides(decode_config, ggml_openvino_getenv_str("GGML_OPENVINO_NPU_DECODE_CONFIG"),
-                                             "NPU_DECODE");
+    // the generate config of the NPUW LLM pipeline for BEST_PERF: the decode graph is one NPUW subgraph
+    if (device == "NPU" && npu_decode_best_perf) {
+        decode_config.insert({"NPUW_ONLINE_PIPELINE", "NONE"});
     }
     return decode_config;
 }

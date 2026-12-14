@@ -2409,10 +2409,6 @@ static uint64_t static_cache_base_extra(bool weightless_bank, bool kv_only_prefi
                               "GGML_OPENVINO_NPUW_UNFOLD_IREQS", "GGML_OPENVINO_COMPILATION_NUM_THREADS"}) {
         base_extra = ggml_openvino_model_cache_mix_string(base_extra, ggml_openvino_getenv_str(name));
     }
-    // the decode graph differs when set; mixed in only then, so existing cache keys stay the same
-    if (const char * decode_config = ggml_openvino_getenv_str("GGML_OPENVINO_NPU_DECODE_CONFIG")) {
-        base_extra = ggml_openvino_model_cache_mix_string(base_extra, decode_config);
-    }
     // the decode graph differs when on; mixed in only then, so existing cache keys stay the same
     if (ggml_openvino_npu_moe_device_routed_enabled()) {
         base_extra = ggml_openvino_model_cache_mix_string(base_extra, "NPU_MOE_DEVICE_ROUTED");
@@ -2517,14 +2513,14 @@ static ov::AnyMap static_variant_config(const static_graph_args & a,
     const bool moe = !a.no_kv_cache && a.device == "NPU" && decoder.has_moe_block();
     // device-routed decode selects its experts in the graph: NPUW isolates none, folds 4 layers into a function (the expert weights are function inputs from the weights bank) and unfolds the calls
     const bool device_routed = moe && !prefill && ggml_openvino_npu_moe_device_routed_enabled();
-    const ov::AnyMap base = moe && !device_routed ? ggml_openvino_npu_moe_config(a.compile_config) : a.compile_config;
-    ov::AnyMap config = prefill ? ggml_openvino_npu_prefill_config(base, decoder) :
-                                  ggml_openvino_npu_decode_config(base, a.device);
+    ov::AnyMap base = moe && !device_routed ? ggml_openvino_npu_moe_config(a.compile_config) : a.compile_config;
     if (device_routed) {
-        config.insert({"NPUW_ONLINE_PIPELINE", "REP"});
-        config.insert({"NPUW_ONLINE_KEEP_BLOCK_SIZE", "4"});
-        config.insert({"NPUW_UNFOLD_IREQS", "YES"});
+        base.insert({"NPUW_ONLINE_PIPELINE", "REP"});
+        base.insert({"NPUW_ONLINE_KEEP_BLOCK_SIZE", "4"});
+        base.insert({"NPUW_UNFOLD_IREQS", "YES"});
     }
+    ov::AnyMap config =
+        prefill ? ggml_openvino_npu_prefill_config(base, decoder) : ggml_openvino_npu_decode_config(base, a.device);
     if (!a.model_cache_dir.empty()) {
         config.erase("CACHE_DIR");
         config.erase("CACHE_MODE");

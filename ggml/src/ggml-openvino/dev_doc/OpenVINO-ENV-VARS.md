@@ -301,10 +301,12 @@ Other properties for `GGML_OPENVINO_NPU_CONFIG`. The backend does not set them, 
 |---|---|---|---|---|
 | `COMPILATION_NUM_THREADS` | Integer | unset | number of CPU cores | Threads of the NPU compiler. Fewer threads lower the RAM peak of a large model compile. |
 | `LOG_LEVEL` | String | unset | `LOG_ERROR` | Log level of the NPU plugin, for example `LOG_INFO`. |
+| `NPUW_LLM_GENERATE_HINT` | String | unset | `FAST_COMPILE` | Properties of the decode graph, as in the NPUW LLM pipeline. `BEST_PERF`: `NPUW_ONLINE_PIPELINE=NONE`. See the notes. |
 | `NPUW_UNFOLD_IREQS` | Boolean | `NO`, see the notes | `NO` | One infer request for each part, also for repeating blocks. |
 
 Notes:
 
+- `NPUW_LLM_GENERATE_HINT`: the backend removes it from the properties and sets the decode graph properties that it selects. The prefill graph does not change. A property that `GGML_OPENVINO_NPU_CONFIG` sets wins. The decode graph of a MoE model keeps its properties (`NPUW_ONLINE_PIPELINE=REP`). The backend takes `BEST_PERF` only and ignores other values with a warning. Without the hint, the decode graph keeps the backend properties.
 - `NPUW_UNFOLD_IREQS`: `YES` on the decode graph with `GGML_OPENVINO_NPU_DECODE_UNFOLD=1`, and on the decode graph of a MoE model with `GGML_OPENVINO_NPU_MOE_DEVICE_ROUTED=1`. `NO` on the other graphs. A value from `GGML_OPENVINO_NPU_CONFIG` wins.
 - All NPU properties: [OpenVINO NPU device](https://docs.openvino.ai/2026/openvino-workflow/running-inference/inference-devices-and-modes/npu-device.html).
 - `NPUW_*` options, with type and default: `src/plugins/intel_npu/src/al/include/intel_npu/config/npuw_option_defs.inc` in the OpenVINO source.

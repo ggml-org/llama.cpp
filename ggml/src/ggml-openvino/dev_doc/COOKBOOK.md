@@ -17,6 +17,7 @@
   - [llama-server](#llama-server)
   - [NPU context and prefill chunk](#npu-context-and-prefill-chunk)
   - [NPU plugin properties](#npu-plugin-properties)
+  - [NPU decode hint](#npu-decode-hint)
   - [Multiple GPUs](#multiple-gpus)
 - [Compiled model cache](#compiled-model-cache)
   - [CPU and GPU](#cpu-and-gpu)
@@ -76,7 +77,7 @@ wget https://huggingface.co/bartowski/Llama-3.2-1B-Instruct-GGUF/resolve/main/Ll
 | File | Hugging Face repository | Recipes |
 |---|---|---|
 | `Llama-3.2-1B-Instruct-Q4_K_M.gguf` | [bartowski/Llama-3.2-1B-Instruct-GGUF][hf-llama32] | most recipes |
-| `google_gemma-4-E2B-it-Q4_K_M.gguf` | [bartowski/google_gemma-4-E2B-it-GGUF][hf-gemma4] | [NPU cache](#npu-gemma-4-e2b-example), [image input](#image-input) |
+| `google_gemma-4-E2B-it-Q4_K_M.gguf` | [bartowski/google_gemma-4-E2B-it-GGUF][hf-gemma4] | [NPU cache](#npu-gemma-4-e2b-example), [image input](#image-input), [NPU decode hint](#npu-decode-hint) |
 | `mmproj-google_gemma-4-E2B-it-f16.gguf` | [bartowski/google_gemma-4-E2B-it-GGUF][hf-gemma4] | [image input](#image-input) |
 | `Qwen3-VL-4B-Instruct-Q4_K_M.gguf`, `mmproj-F16.gguf` | [unsloth/Qwen3-VL-4B-Instruct-GGUF][hf-qwen3vl] | [image input](#image-input) |
 | `Qwen_Qwen3.5-2B-Q4_K_M.gguf` | [bartowski/Qwen_Qwen3.5-2B-GGUF][hf-qwen35] | [accuracy tuning](#accuracy-and-quantization-tuning) |
@@ -711,6 +712,36 @@ Notes:
 
 - The format and the property values: [Plugin properties](../../../../docs/backend/OPENVINO.md#plugin-properties). The properties that the backend sets: [NPU plugin properties](OpenVINO-ENV-VARS.md#npu-plugin-properties).
 - `GGML_OPENVINO_NPU_CONFIG` is part of the key of the NPU compiled model cache. With the cache, a changed value selects another cache entry, and the model compiles again.
+
+### NPU decode hint
+
+Use when: decode on the NPU is too slow, and a longer first load is acceptable.
+
+```bash
+export GGML_OPENVINO_DEVICE=NPU
+# BEST_PERF: compile the decode graph as one NPUW subgraph (NPUW_ONLINE_PIPELINE=NONE)
+# The prefill graph does not change.
+export GGML_OPENVINO_NPU_CONFIG="NPUW_LLM_GENERATE_HINT=BEST_PERF"
+./build/ReleaseOV/bin/llama-cli -m ~/models/google_gemma-4-E2B-it-Q4_K_M.gguf -c 512 -lv 4
+```
+
+Verify: with `-lv 4`, the log shows `GGML OpenVINO: NPU config override NPUW_LLM_GENERATE_HINT=BEST_PERF`.
+
+Compare the decode speed without and with the hint. The `eval time` line gives the decode speed in tokens per second.
+
+```bash
+export GGML_OPENVINO_DEVICE=NPU
+M=~/models/google_gemma-4-E2B-it-Q4_K_M.gguf
+env -u GGML_OPENVINO_NPU_CONFIG ./build/ReleaseOV/bin/llama-completion -m $M -c 512 -n 64 --ignore-eos -no-cnv -p "Hello" -lv 4 2>&1 | grep -E "print: +eval time"
+GGML_OPENVINO_NPU_CONFIG="NPUW_LLM_GENERATE_HINT=BEST_PERF" ./build/ReleaseOV/bin/llama-completion -m $M -c 512 -n 64 --ignore-eos -no-cnv -p "Hello" -lv 4 2>&1 | grep -E "print: +eval time"
+```
+
+Notes:
+
+- The hint has the name of the NPUW LLM pipeline property, which the backend does not use. The backend removes it from the properties and sets the decode graph properties that it selects. It takes `BEST_PERF` only.
+- The first compilation of the decode graph takes longer with the hint.
+- A property that `GGML_OPENVINO_NPU_CONFIG` sets wins. The decode graph of a MoE model keeps `NPUW_ONLINE_PIPELINE=REP`.
+- `GGML_OPENVINO_NPU_CONFIG`, with the hint, is part of the key of the NPU compiled model cache.
 
 ### Multiple GPUs
 
