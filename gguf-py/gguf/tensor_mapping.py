@@ -3597,6 +3597,8 @@ class TensorNameMap:
             ),
         },
     }
+    # clef2 has the qwen4exp trunk
+    arch_block_mappings_cfg[MODEL_ARCH.CLEF2] = arch_block_mappings_cfg[MODEL_ARCH.QWEN4EXP]
 
     mapping: dict[str, tuple[MODEL_TENSOR, str]]
 
