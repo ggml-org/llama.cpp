@@ -587,6 +587,8 @@ static void ggml_opencl_print_backend_info(ggml_backend_opencl_device_context * 
         backend_ctx->global_mem_size/1024/1024);
     GGML_LOG_INFO("ggml_opencl: max mem alloc size: %zu MB\n",
         backend_ctx->max_alloc_size/1024/1024);
+    GGML_LOG_INFO("ggml_opencl: on-chip global mem size: %zu KB\n",
+        backend_ctx->gmem_size/1024);
     GGML_LOG_INFO("ggml_opencl: device max image buffer size (pixels): %zu\n",
         backend_ctx->image_max_buffer_size);
     GGML_LOG_INFO("ggml_opencl: device max image2d size: %zu x %zu\n",
@@ -825,6 +827,11 @@ static ggml_backend_opencl_context * ggml_cl_init(ggml_backend_dev_t dev) {
         GGML_LOG_INFO("ggml_opencl: cl_qcom_kernel_cooperative_matrix %s, coopmat FA %s\n",
             strstr(ext_buffer.data(), "cl_qcom_kernel_cooperative_matrix") ? "present" : "absent",
             backend_ctx->fa_coopmat_possible ? "on" : "off");
+    }
+
+    // on-chip global memory
+    if (strstr(ext_buffer.data(), "cl_qcom_onchip_global_memory") != NULL) {
+        CL_CHECK(clGetDeviceInfo(device, 0x41A4 /* CL_DEVICE_ONCHIP_GLOBAL_MEM_SIZE_QCOM */, sizeof(size_t), &backend_ctx->gmem_size, NULL));
     }
 
     // subgroup shuffle support (N_SPLIT>1 FA kernel)
