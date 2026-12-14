@@ -323,9 +323,6 @@ struct mtmd_graph_lfm3a : mtmd_graph {
 
     mtmd_graph_lfm3a(mtmd_subcontext * ctx, const mtmd_image_f32 & img) : mtmd_graph(ctx, img) {}
     ggml_cgraph * build() override;
-
-    // a clip longer than max_frames is encoded in pieces, the streaming state carried between them
-    static bool encode_pieces(mtmd_subcontext * ctx, mtmd_subctx_encode_params * params);
 };
 
 struct mtmd_graph_granite_speech : mtmd_graph {
@@ -423,6 +420,30 @@ struct mtmd_graph_qwen3a : mtmd_graph {
     // audio tokens from n_frames mel frames: 13 per 100-frame chunk, ceil^3(tail) otherwise.
     // shared with mtmd_model::n_output_tokens so they cannot drift
     static int64_t qwen3a_tokens_for_frames(int64_t n_frames);
+
+  protected:
+    // mel [n_frames, n_mel] -> [n_embd, 13 * n_chunks], the padding of the last chunk is not removed
+    ggml_tensor * build_conv_stem(ggml_tensor * inp);
+    ggml_tensor * build_projector(ggml_tensor * cur);
+};
+
+// Fish Audio Realtime1 thinker: the graph always streams, a zero state encodes a clip from its start
+struct mtmd_graph_fish_rt_a : mtmd_graph_qwen3a {
+    mtmd_graph_fish_rt_a(mtmd_subcontext * ctx, const mtmd_image_f32 & img) : mtmd_graph_qwen3a(ctx, img) {}
+    ggml_cgraph * build() override;
+
+    // 30 s, a multiple of the 100-frame conv chunks so that the pieces of a clip join without a seam
+    static constexpr int max_frames = 3000;
+    static constexpr int chunk_frames = 100;
+
+    // see mel_calibration.json and the frontend config of the thinker
+    static constexpr float   log_floor    = -6.558402478694916f;
+    static constexpr int32_t pad_multiple = 640;
+    // the prompt has <|audio_end|><|audio_start|> between two blocks of 13 rows (1 s of audio)
+    static constexpr int64_t block_rows   = 13;
+
+    // input tokens of a clip: its rows, plus the markers between its blocks
+    static int64_t n_tokens(int64_t n_rows);
 };
 
 struct mtmd_graph_mimo_audio : mtmd_graph {
@@ -1087,6 +1108,9 @@ std::vector<c2w_state_slot> list_lfm3a_gen_state_slots(const mtmd_hparams & hpar
 
 // state slots of the streaming LFM3-Audio encoder (lfm3a)
 std::vector<c2w_state_slot> list_lfm3a_state_slots(const mtmd_hparams & hparams, const mtmd_model & model);
+
+// streaming encoder state of fish_rt_a: base position, then the attention window of each layer
+std::vector<c2w_state_slot> list_fish_rt_a_state_slots(const mtmd_hparams & hparams, const mtmd_model & model);
 
 // state slots of the streaming Gemma 4 audio encoder (gemma4a)
 std::vector<c2w_state_slot> list_gemma4a_state_slots(const mtmd_hparams & hparams, const mtmd_model & model);

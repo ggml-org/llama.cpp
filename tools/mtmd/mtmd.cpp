@@ -1471,6 +1471,13 @@ struct mtmd_context {
                     aud_end = "<|audio_end|>";
                     audio_preproc = std::make_unique<mtmd_audio_preprocessor_qwen3a>(models.a.get());
                 } break;
+            case PROJECTOR_TYPE_FISH_RT_A:
+                {
+                    // see mtmd_fish_rt_encode() for the markers between the blocks
+                    aud_beg = "<|audio_start|>";
+                    aud_end = "<|audio_end|>";
+                    audio_preproc = std::make_unique<mtmd_audio_preprocessor_fish_rt>(models.a.get());
+                } break;
             case PROJECTOR_TYPE_VOXTRAL:
                 {
                     // [BEGIN_AUDIO] ... (embeddings) ...
@@ -2351,6 +2358,9 @@ struct mtmd_tokenizer {
                 mtmd_image_f32 mel_f32 = source->entries[i];
 
                 size_t n_tokens = ctx->ctx_a->model.n_output_tokens(&mel_f32);
+                if (ctx->ctx_a->model.proj_type == PROJECTOR_TYPE_FISH_RT_A) {
+                    n_tokens = mtmd_graph_fish_rt_a::n_tokens(n_tokens);
+                }
 
                 mtmd_image_f32_batch batch_f32;
                 batch_f32.is_audio = true;
@@ -2694,6 +2704,45 @@ static bool mtmd_audio_batch_encode(mtmd_context * ctx, const mtmd_image_f32_bat
     return mtmd_audio_batch_prepare(ctx, batch_f32, source, idx, batch) && ctx->ctx_a->encode_batch(ctx->n_threads, &batch, out_embd);
 }
 
+static bool mtmd_audio_stream_marker_rows(const mtmd_context * ctx, const std::string & text, std::vector<float> & rows);
+
+// fish_rt_a: <|audio_end|><|audio_start|> between two blocks of rows
+static int32_t mtmd_fish_rt_encode(mtmd_context * ctx, const mtmd_audio_tokens * audio_tokens, std::vector<float> & out_embd) {
+    using g = mtmd_graph_fish_rt_a;
+
+    if (!ctx->text_model) {
+        LOG_ERR("%s: this model needs the text model to embed the audio markers\n", __func__);
+        return 1;
+    }
+
+    GGML_ASSERT(audio_tokens->batch_f32.entries.size() == 1);
+    const size_t n_embd = ctx->ctx_a->model.n_mmproj_embd();
+    const int64_t n_rows = ctx->ctx_a->model.n_output_tokens(&audio_tokens->batch_f32.entries[0]);
+    GGML_ASSERT(g::n_tokens(n_rows) == (int64_t) audio_tokens->n_tokens);
+
+    std::vector<float> rows((size_t) n_rows * n_embd);
+    if (!mtmd_audio_batch_encode(ctx, audio_tokens->batch_f32, audio_tokens->source.get(), audio_tokens->source_idx, rows)) {
+        return 1;
+    }
+
+    std::vector<float> sep;
+    if (!mtmd_audio_stream_marker_rows(ctx, ctx->aud_end + ctx->aud_beg, sep) || sep.size() != 2 * n_embd) {
+        LOG_ERR("%s: cannot get the embeddings of the audio markers\n", __func__);
+        return 1;
+    }
+
+    out_embd.clear();
+    out_embd.reserve((size_t) audio_tokens->n_tokens * n_embd);
+    for (int64_t r = 0; r < n_rows; r += g::block_rows) {
+        if (r > 0) {
+            out_embd.insert(out_embd.end(), sep.begin(), sep.end());
+        }
+        const int64_t n = std::min(g::block_rows, n_rows - r);
+        out_embd.insert(out_embd.end(), rows.begin() + r * n_embd, rows.begin() + (r + n) * n_embd);
+    }
+    return 0;
+}
+
 // fish_s2_spkenc: one backbone row per reference frame, the codes go to ctx->gen_ref, see mtmd_gen_state_set_ref()
 static int32_t mtmd_fish_s2_ref_encode(mtmd_context * ctx, const mtmd_audio_tokens * audio_tokens, std::vector<float> & out_embd) {
     mtmd_image_f32_batch batch;
@@ -2830,6 +2879,9 @@ static int32_t mtmd_encode_chunk_impl(mtmd_context * ctx, const mtmd_input_chunk
         }
         if (ctx->ctx_a->model.proj_type == PROJECTOR_TYPE_QWEN3TTS_SPKENC && chunk->tokens_audio->batch_f32.entries.size() == 2) {
             return mtmd_qwen3tts_ref_encode(ctx, chunk->tokens_audio.get(), out_embd);
+        }
+        if (ctx->ctx_a->model.proj_type == PROJECTOR_TYPE_FISH_RT_A) {
+            return mtmd_fish_rt_encode(ctx, chunk->tokens_audio.get(), out_embd);
         }
         // the audio graph writes rows of the audio width; pad to the vision width if wider
         const size_t n_tokens = chunk->tokens_audio->n_tokens;
@@ -5838,6 +5890,16 @@ struct mtmd_audio_stream_lfm3a : mtmd_audio_stream {
     int32_t step_live(llama_token last_token);
 };
 
+// Fish Realtime1 thinker: the rows of a chat turn, the encoder runs on whole 1 s blocks (100 mel frames)
+// the rows go out like mtmd_fish_rt_encode(), with <|audio_end|><|audio_start|> between two blocks
+struct mtmd_audio_stream_fish_rt : mtmd_audio_stream_lfm3a {
+    std::vector<float> sep_rows;
+
+    bool    init(const mtmd_audio_stream_params & params) override;
+    int32_t flush(bool end) override;
+    int32_t step(llama_token last_token) override;
+};
+
 // Moshi family (e.g. Hibiki): full duplex, one row per 80 ms frame of input audio
 // row = embeddings of the input codes (the acoustic ones lag by acoustic_delay frames) + the text token sampled from the previous row
 // the codes the model generates are added by the caller, see the moshi pipeline of mtmd_helper_gen_audio
@@ -5947,7 +6009,8 @@ bool mtmd_support_audio_stream(const mtmd_context * ctx) {
     }
     const projector_type proj = ctx->ctx_a->model.proj_type;
     return proj == PROJECTOR_TYPE_VOXTRAL_RT || proj == PROJECTOR_TYPE_LFM3A || proj == PROJECTOR_TYPE_GEMMA4A ||
-           proj == PROJECTOR_TYPE_HIGGS_AUDIO || proj == PROJECTOR_TYPE_VIBEVOICE_ASR || proj == PROJECTOR_TYPE_MOSHI;
+           proj == PROJECTOR_TYPE_HIGGS_AUDIO || proj == PROJECTOR_TYPE_VIBEVOICE_ASR || proj == PROJECTOR_TYPE_MOSHI ||
+           proj == PROJECTOR_TYPE_FISH_RT_A;
 }
 
 mtmd_audio_stream_params mtmd_audio_stream_params_default(void) {
@@ -5969,6 +6032,7 @@ mtmd_audio_stream * mtmd_audio_stream_init(mtmd_context * ctx, mtmd_audio_stream
     switch (ctx->ctx_a->model.proj_type) {
         case PROJECTOR_TYPE_VOXTRAL_RT: s = std::make_unique<mtmd_audio_stream_voxtral_rt>(); break;
         case PROJECTOR_TYPE_LFM3A:      s = std::make_unique<mtmd_audio_stream_lfm3a>();      break;
+        case PROJECTOR_TYPE_FISH_RT_A:  s = std::make_unique<mtmd_audio_stream_fish_rt>();    break;
         case PROJECTOR_TYPE_GEMMA4A:    s = std::make_unique<mtmd_audio_stream_gemma4a>();    break;
         case PROJECTOR_TYPE_HIGGS_AUDIO:   s = std::make_unique<mtmd_audio_stream_higgs_audio>();   break;
         case PROJECTOR_TYPE_VIBEVOICE_ASR: s = std::make_unique<mtmd_audio_stream_vibevoice_asr>(); break;
@@ -6339,9 +6403,10 @@ static bool mtmd_audio_stream_compute_mel(mtmd_audio_stream_lfm3a * s) {
         LOG_ERR("%s: unable to preprocess audio\n", __func__);
         return false;
     }
+    // fish_rt_a pads the window to 640 samples, the frames after n_new are dropped
     const auto & mel = out.entries[0];
     const auto & data = mel.get_ro_buf();
-    GGML_ASSERT(mel.nx() == n_new && mel.ny() == s->n_mel);
+    GGML_ASSERT(mel.nx() >= n_new && mel.ny() == s->n_mel);
     for (int64_t t = 0; t < n_new; t++) {
         for (int m = 0; m < s->n_mel; m++) {
             s->mel.push_back(data[(size_t) m * mel.nx() + t]);
@@ -6420,6 +6485,96 @@ int32_t mtmd_audio_stream_lfm3a::step(llama_token last_token) {
             out = beg_rows;
         }
         out.insert(out.end(), embd.begin() + embd_off * n_embd, embd.end());
+        embd.clear();
+        embd_off = 0;
+        if (ended && !end_done) {
+            end_done = true;
+            out.insert(out.end(), end_rows.begin(), end_rows.end());
+        }
+    }
+    const int64_t n_out = (int64_t) (out.size() / n_embd);
+    if (n_out == 0) {
+        return ended ? -1 : 0;
+    }
+    n_rows      += n_out;
+    n_rows_done += n_avail; // the markers are not audio rows
+    return (int32_t) n_out;
+}
+
+//
+// Fish Realtime1 thinker
+//
+
+bool mtmd_audio_stream_fish_rt::init(const mtmd_audio_stream_params & params) {
+    using g = mtmd_graph_fish_rt_a;
+    const mtmd_hparams * hparams = &sctx->model.hparams;
+
+    if (params.n_prompt > 0) {
+        LOG_ERR("%s: the Fish Realtime1 thinker takes no prompt\n", __func__);
+        return false;
+    }
+
+    win             = hparams->audio_window_len;
+    frames_per_tok  = g::chunk_frames;
+    samples_per_tok = frames_per_tok * hop;
+
+    const int n_step = (int) ((int64_t) params.step_ms * hparams->audio_sample_rate / 1000 / hop);
+    n_step_mel = MTMD_ALIGN(std::max(n_step, frames_per_tok), frames_per_tok);
+
+    enc_state = sctx->enc_state_init(n_step_mel);
+    if (!enc_state) {
+        return false;
+    }
+
+    if (!mtmd_audio_stream_marker_rows(ctx, ctx->aud_beg, beg_rows) || !mtmd_audio_stream_marker_rows(ctx, ctx->aud_end, end_rows) ||
+            !mtmd_audio_stream_marker_rows(ctx, ctx->aud_end + ctx->aud_beg, sep_rows)) {
+        return false;
+    }
+    if (sep_rows.size() != 2 * (size_t) n_embd) {
+        LOG_ERR("%s: the audio markers are not single tokens\n", __func__);
+        return false;
+    }
+    return true;
+}
+
+// end: pad the tail like mtmd_audio_preprocessor_fish_rt, the last block can be partial
+// otherwise only whole blocks are encoded
+int32_t mtmd_audio_stream_fish_rt::flush(bool end) {
+    using g = mtmd_graph_fish_rt_a;
+    if (end && n_samples > 0) {
+        add_silence((g::pad_multiple - n_samples % g::pad_multiple) % g::pad_multiple);
+    }
+    const int64_t n_frames_avail = n_samples >= win ? (n_samples - win) / hop + 1 : 0;
+    n_rows_flushed = mtmd_graph_qwen3a::qwen3a_tokens_for_frames(end ? n_frames_avail : n_frames_avail / frames_per_tok * frames_per_tok);
+    pending_flush = true;
+    ended = end;
+    return 0;
+}
+
+int32_t mtmd_audio_stream_fish_rt::step(llama_token /*last_token*/) {
+    using g = mtmd_graph_fish_rt_a;
+    const bool flush = pending_flush;
+    pending_flush = false;
+
+    if (!mtmd_audio_stream_compute_mel(this) || !mtmd_audio_stream_encode(this, flush)) {
+        return -2;
+    }
+
+    const int64_t n_avail = (int64_t) (embd.size() / n_embd) - embd_off;
+    out.clear();
+    if (n_avail > 0 || ended) {
+        if (!beg_done) {
+            beg_done = true;
+            out = beg_rows;
+        }
+        for (int64_t i = 0; i < n_avail; i++) {
+            const int64_t r = n_rows_done + i;
+            if (r > 0 && r % g::block_rows == 0) {
+                out.insert(out.end(), sep_rows.begin(), sep_rows.end());
+            }
+            const auto row = embd.begin() + (embd_off + i) * n_embd;
+            out.insert(out.end(), row, row + n_embd);
+        }
         embd.clear();
         embd_off = 0;
         if (ended && !end_done) {

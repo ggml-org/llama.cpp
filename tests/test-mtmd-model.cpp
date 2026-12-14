@@ -1820,6 +1820,7 @@ static bool make_mmproj_g4(projector_type proj, mmproj_writer & w, test_model & 
                 tm.stream = true;
             } break;
         case PROJECTOR_TYPE_QWEN3A:
+        case PROJECTOR_TYPE_FISH_RT_A:
         case PROJECTOR_TYPE_DOTS3NOTE_A:
             {
                 // 3x conv2d stride 2 over (frames, mel): 128 mel -> 16 rows
@@ -1831,8 +1832,14 @@ static bool make_mmproj_g4(projector_type proj, mmproj_writer & w, test_model & 
                     w.tensor(fmt(TN_CONV2D, i, "bias"),   {n_ch});
                 }
                 w.tensor(fmt(TN_CONV_OUT, "weight"), {(n_mel / 8) * n_ch, hp.n_embd});
-                if (proj == PROJECTOR_TYPE_QWEN3A) {
-                    w.tensor(fmt(TN_POS_EMBD, "a"), {hp.n_embd, 64});
+                if (proj == PROJECTOR_TYPE_QWEN3A || proj == PROJECTOR_TYPE_FISH_RT_A) {
+                    if (proj == PROJECTOR_TYPE_QWEN3A) {
+                        w.tensor(fmt(TN_POS_EMBD, "a"), {hp.n_embd, 64});
+                    } else {
+                        // small window, so that the mask cuts inside a clip; 45 s is encoded in 2 pieces
+                        w.kv(KEY_A_ATTN_WINDOW_SIZE, uint32_t(8));
+                        tm.stream = true;
+                    }
                     add_vit(w, "a", hp.n_layer, hp.n_embd, hp.n_ff, {});
                     w.tensor(fmt(TN_MM_AUDIO_MLP, 1, "weight"), {hp.n_embd, hp.n_proj});
                     w.tensor(fmt(TN_MM_AUDIO_MLP, 1, "bias"),   {hp.n_proj});
@@ -4649,7 +4656,7 @@ static llama_model_ptr make_text_model(uint32_t n_embd, bool mrope) {
     }
     gguf_set_val_str(g.get(), "tokenizer.ggml.model", "test");
     // control tokens looked up by name, e.g. by the audio streams
-    const std::vector<std::string> specials = { "<s>", "[STREAMING_PAD]", "<|text_start|>" };
+    const std::vector<std::string> specials = { "<s>", "[STREAMING_PAD]", "<|text_start|>", "<|audio_start|>", "<|audio_end|>" };
     std::vector<std::string> list(n_vocab);
     std::vector<const char *> ptrs(n_vocab);
     std::vector<float> scores(n_vocab, 0.0f);
