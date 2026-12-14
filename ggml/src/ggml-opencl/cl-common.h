@@ -619,6 +619,8 @@ struct ggml_backend_opencl_context {
     ggml_cl_buffer prealloc_src0;
     ggml_cl_buffer prealloc_src1;
     ggml_cl_buffer prealloc_top_k;
+    ggml_cl_buffer prealloc_cumsum;
+    ggml_cl_buffer prealloc_transpose;
 
     // scratch for the decomposed flash attention prefill, sized per query chunk
     ggml_cl_buffer prealloc_fa_vt;
