@@ -1,6 +1,5 @@
 #include "ggml-vulkan-codegen.h"
 #include "ggml-vulkan-common.h"
-#include "ggml-vulkan-shaderc.h"
 #include "ggml-impl.h"
 
 #include <algorithm>
@@ -45,25 +44,6 @@ static bool codegen_verbose() {
 
 static double ms_since(std::chrono::steady_clock::time_point t) {
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count();
-}
-
-struct compiled_variant {
-    std::vector<uint32_t> spirv;
-    std::string error;
-};
-
-static compiled_variant compile_variant(const vk_pipeline & anchor, const std::string & epilogue, size_t n_slots) {
-    compiled_variant result;
-    ggml_vk_compile_shader_variant(anchor->shader_size, anchor->shader_data, epilogue.data(), epilogue.size(), n_slots,
-        [](void * user, const uint32_t * words, size_t count, const char * error) {
-            auto & out = *static_cast<compiled_variant *>(user);
-            if (error) {
-                out.error = error;
-            } else {
-                out.spirv.assign(words, words + count);
-            }
-        }, &result);
-    return result;
 }
 
 //
@@ -1242,7 +1222,7 @@ vk_pipeline ggml_vk_codegen_recompiled_pipeline(vk_device & device, const vk_pip
     if (it != cache.end()) {
         return it->second;
     }
-    auto result = compile_variant(anchor, "", 0);
+    auto result = ggml_vk_compile_variant(anchor->shader_size, anchor->shader_data);
     if (result.spirv.empty()) {
         GGML_LOG_WARN("ggml_vulkan: using the original pipeline for %s: %s\n", anchor->name.c_str(), result.error.c_str());
         cache[std::string()] = nullptr;
@@ -1308,7 +1288,7 @@ static vk_pipeline find_or_compile_pipeline(vk_device & device, const vk_pipelin
     }
 
     const auto t_start = std::chrono::steady_clock::now();
-    auto result = compile_variant(anchor, epilogue, ep.tensors.size());
+    auto result = ggml_vk_compile_variant(anchor->shader_size, anchor->shader_data, epilogue, ep.tensors.size());
     if (result.spirv.empty()) {
         GGML_LOG_WARN("ggml_vulkan: skipping fusion for %s: %s\n", anchor->name.c_str(), result.error.c_str());
         if (codegen_verbose()) {

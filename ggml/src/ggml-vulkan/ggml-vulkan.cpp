@@ -2222,6 +2222,37 @@ static void ggml_vk_conv_halo_cm1_tile(uint32_t bs_k, uint32_t nt, uint32_t fn, 
     }
 }
 
+vk_compiled_shader ggml_vk_compile_variant(size_t size, const char * data, const std::string & epilogue, size_t n_slots) {
+    vk_compiled_shader result;
+    ggml_vk_compile_shader_variant(size, data, epilogue.data(), epilogue.size(), n_slots,
+        [](void * user, const uint32_t * words, size_t count, const char * error) {
+            auto & out = *static_cast<vk_compiled_shader *>(user);
+            if (error) {
+                out.error = error;
+            } else {
+                out.spirv.assign(words, words + count);
+            }
+        }, &result);
+    return result;
+}
+
+// Pipeline specializations and devices share the SPIR-V for an ordinary shader recipe.
+static const vk_compiled_shader & ggml_vk_cached_shader(size_t size, const char * data) {
+    struct entry {
+        std::once_flag once;
+        vk_compiled_shader shader;
+    };
+    static std::mutex mutex;
+    static std::unordered_map<std::string, entry> cache;
+    entry * e;
+    {
+        std::lock_guard<std::mutex> guard(mutex);
+        e = &cache[std::string(data, size)];
+    }
+    std::call_once(e->once, [&] { e->shader = ggml_vk_compile_variant(size, data); });
+    return e->shader;
+}
+
 static constexpr uint32_t matmul_fp16_vector_width = 8;
 
 void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
@@ -5056,13 +5087,11 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     // at the end to flip compile_pending/compiled and notify waiters.
     if (has_claimed_task) {
         auto & task = claimed_task;
-        size_t word_count = 0;
-        const char * error = nullptr;
-        const uint32_t * spirv = ggml_vk_compile_shader(task.shader_size, task.shader_data, &word_count, &error);
-        if (!spirv) {
-            GGML_ABORT("ggml_vulkan: %s", error);
+        const auto & shader = ggml_vk_cached_shader(task.shader_size, task.shader_data);
+        if (shader.spirv.empty()) {
+            GGML_ABORT("ggml_vulkan: %s", shader.error.c_str());
         }
-        ggml_vk_create_pipeline_func(device, task.pipeline, word_count * sizeof(uint32_t), spirv,
+        ggml_vk_create_pipeline_func(device, task.pipeline, shader.spirv.size() * sizeof(uint32_t), shader.spirv.data(),
                                      task.entrypoint, task.parameter_count, task.wg_denoms,
                                      task.specialization_constants, task.disable_robustness,
                                      task.require_full_subgroups, task.required_subgroup_size);

@@ -8,12 +8,8 @@
 
 #include <cstring>
 #include <memory>
-#include <mutex>
 #include <sstream>
 #include <string>
-#include <unordered_map>
-#include <utility>
-#include <vector>
 
 namespace {
 
@@ -53,8 +49,8 @@ private:
     }
 };
 
-std::vector<uint32_t> compile_variant(size_t size, const char * data, std::string & error,
-                                      const char * epilogue = nullptr, size_t epilogue_size = 0, size_t n_slots = 0) {
+shaderc::SpvCompilationResult compile_variant(size_t size, const char * data, std::string & error,
+                                      const char * epilogue, size_t epilogue_size, size_t n_slots) {
     // The generator writes a header line followed by one NAME=VALUE macro per line.
     std::istringstream recipe(std::string(data, size));
     std::string name, filename;
@@ -126,38 +122,18 @@ std::vector<uint32_t> compile_variant(size_t size, const char * data, std::strin
         return {};
     }
 #endif
-    return {result.cbegin(), result.cend()};
+    return result;
 }
 
 } // namespace
 
-const uint32_t * ggml_vk_compile_shader(size_t size, const char * data, size_t * word_count, const char ** error) {
-    // Specializations and devices can share the original module. Device-specific SPIR-V edits use a copy.
-    struct entry {
-        std::once_flag once;
-        std::vector<uint32_t> spirv;
-        std::string error;
-    };
-    static std::mutex mutex;
-    static std::unordered_map<std::string, entry> cache;
-    std::string key(data, size);
-    entry * shader;
-    {
-        std::lock_guard<std::mutex> guard(mutex);
-        shader = &cache[std::move(key)];
-    }
-    std::call_once(shader->once, [&] { shader->spirv = compile_variant(size, data, shader->error); });
-    if (shader->spirv.empty()) {
-        *error = shader->error.c_str();
-        return nullptr;
-    }
-    *word_count = shader->spirv.size();
-    return shader->spirv.data();
-}
-
 void ggml_vk_compile_shader_variant(size_t size, const char * data, const char * epilogue, size_t epilogue_size, size_t n_slots,
                                     void (*receive)(void *, const uint32_t *, size_t, const char *), void * user) {
     std::string error;
-    auto spirv = compile_variant(size, data, error, epilogue, epilogue_size, n_slots);
-    receive(user, spirv.data(), spirv.size(), error.empty() ? nullptr : error.c_str());
+    auto result = compile_variant(size, data, error, epilogue, epilogue_size, n_slots);
+    if (error.empty()) {
+        receive(user, result.cbegin(), result.cend() - result.cbegin(), nullptr);
+    } else {
+        receive(user, nullptr, 0, error.c_str());
+    }
 }
