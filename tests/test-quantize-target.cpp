@@ -1105,7 +1105,7 @@ static void test_unprobed_rule(testing & t, const fixture & f) {
     t.assert_equal("the summary counts the unprobed tensors", (size_t) 1, count_matches(run.log, "measured scores for " + std::to_string(rows.names.size()) + " tensors, 3 not probed, 0 dKL probes with no matching tensor"));
     t.assert_equal("each unprobed tensor is logged", (size_t) 3, count_matches(run.log, "unprobed tensor "));
     t.assert_equal("unprobed tensors keep the types of the existing score", (size_t) 3, n_same);
-    t.assert_equal("unprobed rows are marked", (size_t) 3, count_matches(run.log, " (unprobed)"));
+    t.assert_equal("unprobed rows are marked", (size_t) 3, count_matches(run.log, " (estimated)"));
     t.assert_equal("unprobed rows are not marked as pinned", (size_t) 0, count_matches(run.log, "(pinned)"));
     t.assert_equal("the pin line counts the unprobed tensors", (size_t) 1, count_matches(run.log, "pinning 3 tensors (3 unprobed)"));
 }
@@ -1330,7 +1330,7 @@ static void test_excluded_probe_type(testing & t, const fixture & f) {
         n_q4_0   += score != scores.end() && score->second.type == "q4_0";
         n_hot    += type_bpw(run, name) == 16.0;
         n_warned += count_matches(excluded.log, "--target-exclude excludes q4_0, the probe type of " + name + ", the tensor is not probed");
-        n_marked += mix_row_of(excluded, name).find(" (unprobed)") != std::string::npos;
+        n_marked += mix_row_of(excluded, name).find(" (estimated)") != std::string::npos;
         n_same   += type_name_of(excluded, name) == type_name_of(estimated, name);
         t.log(name + ": " + type_name_of(run, name) + " with nothing excluded; with q4_0 excluded " + type_name_of(excluded, name) + ", without rows " + type_name_of(estimated, name));
     }
@@ -1346,7 +1346,7 @@ static void test_excluded_probe_type(testing & t, const fixture & f) {
     t.assert_equal("the warning names q4_0 and each tensor it leaves unprobed", (size_t) n_layer, n_warned);
     t.assert_equal("the warning names no other tensor", (size_t) n_layer, count_matches(excluded.log, "--target-exclude excludes "));
     t.assert_equal("the rows of the tensors left unprobed are marked", (size_t) n_layer, n_marked);
-    t.assert_equal("no other row is marked unprobed", (size_t) n_layer, count_matches(excluded.log, " (unprobed)"));
+    t.assert_equal("no other row is marked unprobed", (size_t) n_layer, count_matches(excluded.log, " (estimated)"));
     t.assert_equal("the tensors left unprobed keep the types of the existing score with the same exclude", (size_t) n_layer, n_same);
     t.assert_equal("the summary counts every other tensor as measured", (size_t) 1, count_matches(excluded.log, summary));
     t.assert_equal("loaded from the measured checkpoint, an excluded probe type does not stop the run", 0u, loaded.rc);

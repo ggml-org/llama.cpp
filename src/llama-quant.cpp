@@ -2871,7 +2871,7 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
                     ggml_type_name(choice.type),
                     choice.bpw,
                     choice.error,
-                    is_pinned ? (unprobed_pins.count(name) ? " (unprobed)" : " (pinned)") : "");
+                    is_pinned ? (unprobed_pins.count(name) ? " (estimated)" : " (pinned)") : "");
             }
         }
 
