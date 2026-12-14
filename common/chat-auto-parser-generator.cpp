@@ -77,7 +77,11 @@ common_chat_params peg_generator::generate_parser(const common_chat_template &  
                               fmt.name_field.find('.') == std::string::npos;
         if (trigger_marker.empty() && fmt.mode == tool_format::JSON_NATIVE && !fmt.fun_name_is_key &&
             !fmt.tools_array_wrapped && top_level_name) {
-            trigger_pattern = "\\{\\s*\"" + regex_escape(fmt.name_field) + "\"\\s*:";
+            std::string key_pattern = regex_escape(fmt.name_field);
+            if (!fmt.args_field.empty() && fmt.args_field.find('.') == std::string::npos && fmt.args_field != fmt.name_field) {
+                key_pattern = "(?:" + key_pattern + "|" + regex_escape(fmt.args_field) + ")";
+            }
+            trigger_pattern = "\\{\\s*\"" + key_pattern + "\"\\s*:";
         }
     }
 
@@ -247,7 +251,7 @@ common_peg_parser analyze_tools::build_tool_parser_json_native(parser_build_cont
         tool_start = format.per_call_start;
     }
 
-    return ctx.reasoning_parser + p.optional(p.content(p.until(tool_start))) + tools_parser + p.end();
+    return ctx.reasoning_parser + p.optional(p.content(p.until(tool_start))) + tools_parser + p.space() + p.optional(p.content(p.rest())) + p.end();
 }
 
 common_peg_parser analyze_tools::build_func_parser(common_chat_peg_builder & p, const std::string & name,

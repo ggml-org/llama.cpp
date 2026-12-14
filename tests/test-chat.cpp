@@ -2423,6 +2423,40 @@ static void test_lfm2_parser(const std::string & template_path, bool detailed_de
         .run();
 }
 
+static void assert_unconstrained_peg_parse(
+        const std::string & template_path,
+        const std::string & input,
+        const std::vector<common_chat_tool> & tools,
+        const common_chat_msg & expect,
+        bool enable_thinking = true,
+        common_reasoning_format reasoning_format = COMMON_REASONING_FORMAT_NONE) {
+    auto tmpls = read_templates(template_path);
+    common_chat_templates_inputs inputs;
+    inputs.tools = tools;
+    inputs.enable_thinking = enable_thinking;
+    inputs.reasoning_format = reasoning_format;
+    inputs.add_generation_prompt = true;
+    inputs.use_jinja = true;
+    inputs.messages = { message_user };
+
+    auto params = common_chat_templates_apply(tmpls.get(), inputs);
+    common_chat_parser_params pp(params);
+    pp.parser = params.parser;
+
+    if (!input.empty()) {
+        common_chat_parse(common_chat_input(input.substr(0, input.size() - 1)), /*is_partial=*/true, pp);
+    }
+    auto msg = common_chat_parse(common_chat_input(input), /*is_partial=*/false, pp);
+    assert_msg_equals(expect, msg, true);
+
+    common_chat_session session(tmpls.get(), nullptr, inputs, {});
+    if (!input.empty()) {
+        size_t split = input.size() / 2;
+        session.feed(common_chat_input(input.substr(0, split)));
+        assert_msg_equals(expect, session.finish(common_chat_input(input.substr(split))), true);
+    }
+}
+
 static void test_template_output_peg_parsers(bool detailed_debug) {
     LOG_DBG("%s\n", __func__);
 
@@ -3845,6 +3879,23 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             .tools({ special_function_tool })
             .expect(message_assist_call_content)
             .run();
+
+        tst.test(
+               "<tool_call>\n"
+               "{\"arguments\": {\"arg1\": 1}, \"name\": \"special_function\"}\n"
+               "</tool_call>")
+            .tools({ special_function_tool })
+            .expect(message_assist_call)
+            .run();
+
+        assert_unconstrained_peg_parse(
+            "models/templates/NousResearch-Hermes-2-Pro-Llama-3-8B-tool_use.jinja",
+            "<tool_call>\n"
+            "{\"name\": \"special_function\", \"arguments\": {\"arg1\": 1}}\n"
+            "</tool_call>\n"
+            "Let me check that for you.",
+            { special_function_tool },
+            simple_assist_msg("Let me check that for you.", "", "special_function", "{\"arg1\": 1}"));
 
         // Note: Hermes template doesn't support thinking/reasoning natively
         // Note: We only support one tool calling format per template, no alternate formats
@@ -7344,6 +7395,14 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             .expect_reconstruction()
             .expect_rules({ "tool-0" })
             .run();
+        tst.test("[TOOL_CALLS][{\"arguments\": {\"arg1\": 1}, \"id\": \"123456789\", \"name\": \"special_function\"}]")
+            .tools({ special_function_tool })
+            .expect(message_assist_call_id)
+            .run();
+        tst.test("[TOOL_CALLS][{\"arguments\": {\"arg1\": 1}, \"name\": \"special_function\"}]")
+            .tools({ special_function_tool })
+            .expect(message_assist_call)
+            .run();
 
         // Continuation tests
         tst.test("world!\nWhat's up?")
@@ -7543,6 +7602,30 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             .continue_final_message(COMMON_CHAT_CONTINUATION_CONTENT)
             .expect_content("Hello, world!\nWhat's up?")
             .run();
+    }
+
+    // Qwen 3 (non-coder <tool_call> JSON format)
+    {
+        auto tst = peg_tester("models/templates/Qwen-Qwen3-0.6B.jinja", detailed_debug);
+        tst.test(
+               "<tool_call>\n"
+               "{\"arguments\": {\"arg1\": 1}, \"name\": \"special_function\"}\n"
+               "</tool_call>")
+            .enable_thinking(false)
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .tools({ special_function_tool })
+            .expect(message_assist_call)
+            .run();
+        assert_unconstrained_peg_parse(
+            "models/templates/Qwen-Qwen3-0.6B.jinja",
+            "<tool_call>\n"
+            "{\"name\": \"special_function\", \"arguments\": {\"arg1\": 1}}\n"
+            "</tool_call>\n"
+            "Let me check that for you.",
+            { special_function_tool },
+            simple_assist_msg("Let me check that for you.", "", "special_function", "{\"arg1\": 1}"),
+            /*enable_thinking=*/false,
+            COMMON_REASONING_FORMAT_AUTO);
     }
 
     // Reka Edge
@@ -7801,6 +7884,16 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
         // Llama 3.3
         auto tst = peg_tester("models/templates/meta-llama-Llama-3.3-70B-Instruct.jinja", detailed_debug);
         tst.test("Hello, world!\nWhat's up?").tools({ python_tool }).expect(message_assist).expect_reconstruction().run();
+        tst.test("{\"parameters\": {\"arg1\": 1}, \"name\": \"special_function\"}")
+            .tools({ special_function_tool })
+            .expect(message_assist_call)
+            .expect_grammar()
+            .run();
+        assert_unconstrained_peg_parse(
+            "models/templates/meta-llama-Llama-3.3-70B-Instruct.jinja",
+            "{\"name\": \"special_function\", \"parameters\": {\"arg1\": 1}}\nLet me check that for you.",
+            { special_function_tool },
+            simple_assist_msg("Let me check that for you.", "", "special_function", "{\"arg1\": 1}"));
 
         // Continuation tests
         tst.test("world!\nWhat's up?")

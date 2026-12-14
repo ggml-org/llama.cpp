@@ -24,6 +24,7 @@ static void test_prefix_tool_names(testing & t);
 static void test_tagged_peg_parser(testing & t);
 static void test_permute(testing & t);
 static void test_invalid_utf8(testing & t);
+static void test_standard_json_tools_key_order(testing & t);
 
 int main(int argc, char * argv[]) {
     testing t(std::cout);
@@ -44,6 +45,7 @@ int main(int argc, char * argv[]) {
     t.test("tagged peg parser", test_tagged_peg_parser);
     t.test("permute", test_permute);
     t.test("invalid utf8", test_invalid_utf8);
+    t.test("standard json tools key order", test_standard_json_tools_key_order);
 
     return t.summary();
 }
@@ -1102,5 +1104,108 @@ static void test_invalid_utf8(testing & t) {
         mapper.from_ast(ctx.ast, result);
 
         t.assert_equal("content", "a\xEF\xBF\xBD" "b", msg.content);
+    });
+}
+
+static void test_standard_json_tools_key_order(testing & t) {
+    auto tools = create_tools();
+
+    t.test("flat keys arguments before name complete and incremental", [&](testing & t) {
+        auto parser = build_chat_peg_parser([&](common_chat_peg_builder & p) {
+            auto tool_call = p.standard_json_tools("<tool_call>", "</tool_call>", tools, true, false);
+            return p.sequence({ p.content(p.until("<tool_call>")), p.optional(p.space() + tool_call), p.space(), p.end() });
+        });
+
+        std::string input =
+            "<tool_call>"
+            "{\"arguments\": {\"query\": \"peg\", \"max_results\": 5}, \"name\": \"search_knowledge_base\"}"
+            "</tool_call>";
+
+        common_peg_parse_context ctx(input);
+        auto                     result = parser.parse(ctx);
+        t.assert_true("success", result.success());
+
+        common_chat_msg msg;
+        common_chat_peg_mapper(msg).from_ast(ctx.ast, result);
+        t.assert_equal("tool calls count", 1u, msg.tool_calls.size());
+        if (!msg.tool_calls.empty()) {
+            t.assert_equal("tool name", "search_knowledge_base", msg.tool_calls[0].name);
+            t.assert_equal("tool args", "{\"query\": \"peg\", \"max_results\": 5}", msg.tool_calls[0].arguments);
+        }
+
+        std::vector<std::string> tokens = simple_tokenize(input);
+        common_chat_msg prev;
+        for (auto it = tokens.begin(); it != tokens.end(); ++it) {
+            std::string in = std::accumulate(tokens.begin(), it + 1, std::string());
+            common_peg_parse_context inc_ctx(in, (it + 1 < tokens.end()) ? COMMON_PEG_PARSE_FLAG_LENIENT : COMMON_PEG_PARSE_FLAG_NONE);
+            auto inc_result = parser.parse(inc_ctx);
+            t.assert_equal("not fail", false, inc_result.fail());
+
+            common_chat_msg inc_msg;
+            common_chat_peg_mapper(inc_msg).from_ast(inc_ctx.ast, inc_result);
+            auto diffs = common_chat_msg_diff::compute_diffs(prev, inc_msg);
+            prev = inc_msg;
+        }
+        t.assert_equal("final streamed tool calls", 1u, prev.tool_calls.size());
+        if (!prev.tool_calls.empty()) {
+            t.assert_equal("final streamed name", "search_knowledge_base", prev.tool_calls[0].name);
+            t.assert_equal("final streamed args", "{\"query\": \"peg\", \"max_results\": 5}", prev.tool_calls[0].arguments);
+        }
+    });
+
+    t.test("flat keys with optional call id in any order or omitted", [&](testing & t) {
+        auto parser = build_chat_peg_parser([&](common_chat_peg_builder & p) {
+            auto tool_call = p.standard_json_tools(
+                "<tool_call>", "</tool_call>", tools, true, false,
+                "name", "arguments", false, false, "id", "", { "name", "arguments", "id" });
+            return p.sequence({ p.content(p.until("<tool_call>")), p.optional(p.space() + tool_call), p.space(), p.end() });
+        });
+
+        for (const std::string & body : {
+                 std::string("{\"id\": \"c1\", \"arguments\": {\"location\": \"Rome\", \"unit\": \"celsius\"}, \"name\": \"get_current_weather\"}"),
+                 std::string("{\"arguments\": {\"location\": \"Rome\", \"unit\": \"celsius\"}, \"name\": \"get_current_weather\", \"id\": \"c1\"}"),
+                 std::string("{\"arguments\": {\"location\": \"Rome\", \"unit\": \"celsius\"}, \"name\": \"get_current_weather\"}"),
+             }) {
+            common_peg_parse_context ctx("<tool_call>" + body + "</tool_call>");
+            auto                     result = parser.parse(ctx);
+            t.assert_true("success for " + body, result.success());
+
+            common_chat_msg msg;
+            common_chat_peg_mapper(msg).from_ast(ctx.ast, result);
+            t.assert_equal("tool calls count", 1u, msg.tool_calls.size());
+            if (!msg.tool_calls.empty()) {
+                t.assert_equal("tool name", "get_current_weather", msg.tool_calls[0].name);
+                t.assert_equal("tool args", "{\"location\": \"Rome\", \"unit\": \"celsius\"}", msg.tool_calls[0].arguments);
+                if (body.find("\"id\"") != std::string::npos) {
+                    t.assert_equal("tool id", "c1", msg.tool_calls[0].id);
+                }
+            }
+        }
+
+        // Missing required "name" must still be rejected even when optional "id" is present.
+        common_peg_parse_context bad_ctx("<tool_call>{\"id\": \"c1\", \"arguments\": {\"location\": \"Rome\", \"unit\": \"celsius\"}}</tool_call>");
+        t.assert_true("rejects missing required name", parser.parse(bad_ctx).fail());
+    });
+
+    t.test("nested keys arguments before name", [&](testing & t) {
+        auto parser = build_chat_peg_parser([&](common_chat_peg_builder & p) {
+            auto tool_call = p.standard_json_tools(
+                "<tool_call>", "</tool_call>", tools, true, false,
+                "function.name", "function.arguments");
+            return p.sequence({ p.content(p.until("<tool_call>")), p.optional(p.space() + tool_call), p.space(), p.end() });
+        });
+
+        common_peg_parse_context ctx(
+            "<tool_call>{\"function\": {\"arguments\": {\"location\": \"Rome\", \"unit\": \"celsius\"}, \"name\": \"get_current_weather\"}}</tool_call>");
+        auto result = parser.parse(ctx);
+        t.assert_true("success", result.success());
+
+        common_chat_msg msg;
+        common_chat_peg_mapper(msg).from_ast(ctx.ast, result);
+        t.assert_equal("tool calls count", 1u, msg.tool_calls.size());
+        if (!msg.tool_calls.empty()) {
+            t.assert_equal("tool name", "get_current_weather", msg.tool_calls[0].name);
+            t.assert_equal("tool args", "{\"location\": \"Rome\", \"unit\": \"celsius\"}", msg.tool_calls[0].arguments);
+        }
     });
 }

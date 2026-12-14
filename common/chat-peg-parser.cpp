@@ -753,10 +753,13 @@ common_peg_parser common_chat_peg_builder::build_json_tools_nested_keys(
         auto nested_args = literal("\"" + nested_args_field + "\"") + space() + literal(":") + space() +
                           tool_args(schema(json(), "tool-" + std::to_string(i) + "-schema", params));
 
+        auto sep = space() + literal(",") + space();
         auto nested_object = literal("{") + space() +
-                            nested_name + space() + literal(",") + space() +
-                            nested_args +
-                            space() + literal("}");
+                             choice({
+                                 nested_name + sep + nested_args,
+                                 nested_args + sep + nested_name,
+                             }) +
+                             space() + literal("}");
 
         // Format: { id?, "function": {...} }
         auto tool_parser_body = tool_open(literal("{")) + space();
@@ -843,21 +846,27 @@ common_peg_parser common_chat_peg_builder::build_json_tools_flat_keys(
             );
         }
 
-        // Create (parser, key) pairs for all fields, then sort by parameters_order
-        std::vector<std::pair<common_peg_parser, std::string>> parser_pairs;
-        parser_pairs.emplace_back(tool_name_, effective_name_key);
-        parser_pairs.emplace_back(tool_args_, effective_args_key);
+        struct json_field {
+            common_peg_parser parser;
+            std::string       key;
+            bool              required;
+        };
+
+        // Keep canonical parameters_order first so ordered_choice prefers the template layout.
+        std::vector<json_field> fields;
+        fields.push_back({ tool_name_, effective_name_key, true });
+        fields.push_back({ tool_args_, effective_args_key, true });
         if (!call_id_key.empty()) {
-            parser_pairs.emplace_back(optional(id_parser), call_id_key);
+            fields.push_back({ id_parser, call_id_key, false });
         }
         if (!gen_call_id_key.empty()) {
-            parser_pairs.emplace_back(optional(gen_id_parser), gen_call_id_key);
+            fields.push_back({ gen_id_parser, gen_call_id_key, false });
         }
 
-        std::sort(parser_pairs.begin(), parser_pairs.end(),
-            [&parameters_order](const auto & a, const auto & b) {
-                auto pos_a = std::find(parameters_order.begin(), parameters_order.end(), a.second);
-                auto pos_b = std::find(parameters_order.begin(), parameters_order.end(), b.second);
+        std::sort(fields.begin(), fields.end(),
+            [&parameters_order](const json_field & a, const json_field & b) {
+                auto pos_a = std::find(parameters_order.begin(), parameters_order.end(), a.key);
+                auto pos_b = std::find(parameters_order.begin(), parameters_order.end(), b.key);
                 size_t idx_a = (pos_a == parameters_order.end()) ? parameters_order.size() : std::distance(parameters_order.begin(), pos_a);
                 size_t idx_b = (pos_b == parameters_order.end()) ? parameters_order.size() : std::distance(parameters_order.begin(), pos_b);
                 return idx_a < idx_b;
@@ -869,14 +878,52 @@ common_peg_parser common_chat_peg_builder::build_json_tools_flat_keys(
             type_field = optional(literal("\"type\"") + space() + literal(":") + space() +
                                   literal("\"function\"") + space() + literal(",") + space());
         }
-        auto ordered_body = tool_open(literal("{")) + space() + type_field;
-        for (size_t i = 0; i < parser_pairs.size(); i++) {
-            ordered_body = ordered_body + parser_pairs[i].first;
-            if (i < parser_pairs.size() - 1) {
-                ordered_body = ordered_body + space() + literal(",") + space();
+
+        auto sep = space() + literal(",") + space();
+        common_peg_parser fields_body = eps();
+        if (fields.size() == 2) {
+            fields_body = choice({
+                fields[0].parser + sep + fields[1].parser,
+                fields[1].parser + sep + fields[0].parser,
+            });
+        } else {
+            uint32_t required_mask = 0;
+            for (size_t k = 0; k < fields.size(); k++) {
+                if (fields[k].required) {
+                    required_mask |= (1u << k);
+                }
             }
+
+            std::map<uint32_t, common_peg_parser>                rules;
+            std::function<common_peg_parser(uint32_t, bool)>     remaining_of;
+            remaining_of = [&](uint32_t remaining, bool need_comma) -> common_peg_parser {
+                if (remaining == 0) {
+                    return eps();
+                }
+                uint32_t cache_key = (remaining << 1) | (need_comma ? 1u : 0u);
+                auto cached = rules.find(cache_key);
+                if (cached != rules.end()) {
+                    return cached->second;
+                }
+                auto alternatives = choice();
+                for (size_t k = 0; k < fields.size(); k++) {
+                    const uint32_t bit = 1u << k;
+                    if (remaining & bit) {
+                        auto member = need_comma ? (sep + fields[k].parser) : fields[k].parser;
+                        alternatives |= member + remaining_of(remaining & ~bit, true);
+                    }
+                }
+                if ((remaining & required_mask) == 0) {
+                    alternatives = optional(alternatives);
+                }
+                return rules.emplace(
+                    cache_key,
+                    rule("tool-" + std::to_string(i) + "-fields-" + std::to_string(cache_key), alternatives)).first->second;
+            };
+            fields_body = remaining_of((1u << fields.size()) - 1, false);
         }
-        ordered_body = ordered_body + space() + tool_close(literal("}"));
+
+        auto ordered_body = tool_open(literal("{")) + space() + type_field + fields_body + space() + tool_close(literal("}"));
 
         tool_choices |= rule("tool-" + std::to_string(i), tool(ordered_body));
     });
