@@ -388,6 +388,12 @@ static __device__ __forceinline__ T ggml_hip_permlanex16(T x) {
 }
 #endif
 
+#if !defined(GCN) && !defined(CDNA)
+static __device__ __forceinline__ float ggml_hip_permlanex16_bcast_15(float x) {
+    return __uint_as_float(__builtin_amdgcn_permlanex16(0u, __float_as_uint(x), 0xffffffffu, 0xffffffffu, false, false));
+}
+#endif
+
 #if (defined(RDNA3) || defined(RDNA4) || defined(RDNA4_M)) && __has_builtin(__builtin_amdgcn_permlane64)
 #define GGML_HIP_PERMLANE64_AVAILABLE
 

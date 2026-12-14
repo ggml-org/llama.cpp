@@ -241,12 +241,12 @@ static __device__ __forceinline__ T warp_prefix_inclusive_sum(T x) {
         }
 #else
         // Propagate the previous 16-lane row sum to rows 1 and 3.
-        const float sum_16 = __uint_as_float(__builtin_amdgcn_permlanex16(0u, __float_as_uint(x), 0xffffffffu, 0xffffffffu, false, false));
+        const float sum_16 = ggml_hip_permlanex16_bcast_15(x);
         x += ggml_hip_dpp_update<GGML_HIP_DPP_QUAD_PERM_ID, 0xa, false>(sum_16);
 
         if constexpr (width == 64) {
             // Propagate the lower 32-lane sum to rows 2 and 3.
-            const float sum_32 = __int_as_float(__builtin_amdgcn_readlane(__float_as_int(x), 31));
+            const float sum_32 = ggml_hip_readlane<31>(x);
             x += ggml_hip_dpp_update<GGML_HIP_DPP_QUAD_PERM_ID, 0xc, false>(sum_32);
         }
 #endif // defined(GCN) || defined(CDNA)
