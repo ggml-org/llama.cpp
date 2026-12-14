@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   video-demo-label:
-    runs-on: hf-jobs-cpu-upgrade:ubuntu26_04
+    runs-on: ubuntu-slim
     steps:
       - name: Add or remove the video demo label
         env:

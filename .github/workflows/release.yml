@@ -44,7 +44,7 @@ concurrency:
 
 jobs:
   check-release:
-    runs-on: hf-jobs-cpu-upgrade:ubuntu26_04
+    runs-on: ubuntu-slim
 
     permissions:
       contents: write

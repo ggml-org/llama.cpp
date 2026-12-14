@@ -35,7 +35,7 @@ concurrency:
 jobs:
   create_tag:
     name: Create and push git tag
-    runs-on: hf-jobs-cpu-upgrade:ubuntu26_04
+    runs-on: ubuntu-slim
     permissions:
       contents: write
     outputs:
