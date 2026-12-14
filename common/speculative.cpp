@@ -9,6 +9,7 @@
 #include "ngram-map.h"
 #include "ngram-mod.h"
 #include "sampling.h"
+#include "treeflash-head.h"
 
 #include <algorithm>
 #include <cassert>
@@ -78,6 +79,7 @@ const std::map<std::string, common_speculative_type> common_speculative_type_fro
     {"draft-dspark",   COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK},
     {"draft-dflash2",  COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2},
     {"draft-lilicorr", COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR},
+    {"draft-litetree", COMMON_SPECULATIVE_TYPE_DRAFT_TREEFLASH},
     {"ngram-simple",   COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE},
     {"ngram-map-k",    COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K},
     {"ngram-map-k4v",  COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V},
@@ -207,6 +209,8 @@ struct common_speculative_impl {
     virtual void begin(llama_seq_id seq_id, const llama_tokens & prompt) = 0;
 
     virtual bool process(const common_batch & batch) = 0;
+
+    virtual bool commit_tree(llama_seq_id, const std::vector<int32_t> &, llama_token, float) { return false; }
 
     virtual void draft(common_speculative_draft_params_vec & dparams) = 0;
 
@@ -1192,6 +1196,10 @@ public:
     }
 
     bool process(const common_batch & batch_in) override {
+        return inject_features(batch_in, nullptr);
+    }
+
+    bool inject_features(const common_batch & batch_in, const std::vector<int32_t> * selected_rows) {
         if (batch_in.size() <= 0) {
             return true;
         }
@@ -1266,7 +1274,7 @@ public:
                         const int32_t   row        = i_batch_beg[seq_id] + offset + i;
                         const llama_pos p          = batch_in.tokens[row].pos[0];
                         const llama_pos pos_arr[4] = { p, p, p, 0 };
-                        batch_inject.add_embd_row(row, pos_arr, seq_id, false);
+                        batch_inject.add_embd_row(selected_rows ? selected_rows->at(row) : row, pos_arr, seq_id, false);
                     }
 
                     const int32_t rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch_inject.get());
@@ -1289,7 +1297,8 @@ public:
                     }
                     for (int32_t i = 0; i < n_chunk; ++i) {
                         float       * dst = features_buf.data() + (size_t) i * n_embd_enc + k * (size_t) n_embd_tgt;
-                        const float * src = layer + (size_t) (i_batch_beg[seq_id] + offset + i) * n_embd_tgt;
+                        const int32_t row = i_batch_beg[seq_id] + offset + i;
+                        const float * src = layer + (size_t) (selected_rows ? selected_rows->at(row) : row) * n_embd_tgt;
                         std::memcpy(dst, src, (size_t) n_embd_tgt * sizeof(float));
                     }
                 }
@@ -1949,6 +1958,121 @@ public:
                 result.clear();
             }
         }
+    }
+};
+
+struct common_speculative_impl_treeflash final : common_speculative_impl_draft_dflash {
+    using head_t = common_treeflash_head;
+    head_t head;
+    common_treeflash_history history;
+    std::vector<common_treeflash_node> tree;
+    llama_pos root_pos = 0;
+    bool new_request = true;
+
+    common_speculative_impl_treeflash(const common_params_speculative & config, uint32_t n_seq)
+            : common_speculative_impl_draft_dflash(config, n_seq, COMMON_SPECULATIVE_TYPE_DRAFT_TREEFLASH),
+              head(config.draft.ctx_dft) {
+        const auto * vocab = llama_model_get_vocab(llama_get_model(params.ctx_tgt));
+        const int budget = std::min(params.n_max, int(head_t::depth));
+        if (n_seq != 1 || block_size != head_t::nodes || head.vocab_size() != llama_vocab_n_tokens(vocab) ||
+                llama_n_rs_seq(params.ctx_tgt) < uint32_t(budget) ||
+                llama_n_ubatch(params.ctx_tgt) <= uint32_t(budget) || llama_n_ubatch(params.ctx_dft) < head_t::nodes) {
+            throw std::runtime_error("LiteTree requires one slot, a matching eight-row drafter and head, and enough verifier rows for its node budget");
+        }
+        init({
+            /* .n_draft_max      = */ head_t::depth,
+            /* .backend_sampling = */ false,
+            /* .dev_features     = */ true,
+            /* .nextn_masked     = */ false,
+        });
+        if (!llama_set_draft_shortlist(params.ctx_dft, head_t::top_k)) {
+            throw std::runtime_error("LiteTree requires a draft context that can return its candidate shortlist");
+        }
+        LOG_INF("%s: LiteTree enabled (depth %d, %d candidates, %d verifier rows)\n",
+                __func__, head_t::depth, head_t::top_k, budget + 1);
+    }
+
+    ~common_speculative_impl_treeflash() override {
+        llama_set_draft_shortlist(params.ctx_dft, 0);
+    }
+
+    void begin(llama_seq_id seq, const llama_tokens & prompt) override {
+        common_speculative_impl_draft_dflash::begin(seq, prompt);
+        new_request = true;
+        tree.clear();
+    }
+
+    void draft(common_speculative_draft_params_vec & requests) override {
+        auto & req = requests.at(0);
+        if (!req.drafting) {
+            return;
+        }
+        if (!req.tree_parents) {
+            throw std::runtime_error("LiteTree requires tree-aware verification");
+        }
+        req.tree_parents->clear();
+        tree.clear();
+        if (params.n_max == 0 || req.n_max < head_t::depth) {
+            return; // finish short tails using ordinary target decoding
+        }
+        if (new_request) {
+            auto prompt = *req.prompt;
+            prompt.push_back(req.id_last);
+            history.reset(prompt);
+            new_request = false;
+        }
+        root_pos = req.pos0;
+        batch.clear();
+        for (int i = 0; i < head_t::nodes; ++i) {
+            batch.add(i == 0 ? req.id_last : mask_token_id, root_pos + i, 0, true);
+        }
+        if (llama_process(params.ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
+            throw std::runtime_error("LiteTree draft forward failed");
+        }
+        std::array<llama_token, head_t::depth * head_t::top_k> ids;
+        std::array<float, head_t::depth * head_t::top_k> logp;
+        const float * hidden = llama_get_embeddings_nextn(params.ctx_dft);
+        if (!hidden) {
+            throw std::runtime_error("LiteTree draft shortlist and hidden states unavailable");
+        }
+        for (int d = 0; d < head_t::depth; ++d) {
+            const float * row = hidden + 2*d*head_t::top_k;
+            for (int k = 0; k < head_t::top_k; ++k) {
+                ids[d*head_t::top_k+k] = llama_token(row[k]);
+                logp[d*head_t::top_k+k] = row[head_t::top_k+k];
+            }
+        }
+        std::array<float, head_t::depth * head_t::top_k> noise;
+        if (req.tree_hedge) {
+            for (size_t i = 0; i < ids.size(); ++i) {
+                noise[i] = common_tree_gumbel(req.seed, req.tree_sampling_pos + i / head_t::top_k, ids[i]);
+            }
+        }
+        tree = head.propose(req.id_last, ids.data(), logp.data(), hidden + n_embd_dec, history,
+                req.tree_hedge ? noise.data() : nullptr, params.n_max + 1);
+        for (const auto & node : tree) {
+            req.tree_parents->push_back(node.parent);
+            if (node.parent >= 0) {
+                req.result->push_back(node.token);
+            }
+        }
+    }
+
+    bool commit_tree(llama_seq_id seq, const std::vector<int32_t> & path, llama_token bonus, float top_p) override {
+        common_batch accepted(params.ctx_dft);
+        llama_tokens words;
+        for (const int32_t row : path) {
+            const auto & node = tree.at(row);
+            accepted.add(node.token, root_pos + node.depth, seq, false);
+            words.push_back(node.token);
+        }
+        for (size_t row = 0; row < tree.size(); ++row) {
+            const float * logits = llama_get_logits_ith(params.ctx_tgt, int32_t(row));
+            history.observe_logits(tree[row].token, logits, head.vocab_size(), top_p);
+        }
+        words.push_back(bonus);
+        history.commit(words);
+        return inject_features(accepted, &path);
     }
 };
 
@@ -2972,6 +3096,7 @@ std::string common_speculative_type_to_str(common_speculative_type type) {
         case COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK:   return "draft-dspark";
         case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2:  return "draft-dflash2";
         case COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR: return "draft-lilicorr";
+        case COMMON_SPECULATIVE_TYPE_DRAFT_TREEFLASH: return "draft-litetree";
         case COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE:   return "ngram-simple";
         case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K:    return "ngram-map-k";
         case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V:  return "ngram-map-k4v";
@@ -3026,17 +3151,24 @@ std::vector<common_speculative_type> common_speculative_types_from_gguf(const st
 
     const std::string arch = gguf_get_val_str(gguf_ctx.get(), arch_id);
     if (arch != "dflash") {
-        const uint32_t block_count = gguf_get_val_u32(gguf_ctx.get(), gguf_find_key(gguf_ctx.get(), (arch + ".block_count").c_str()));
-
-        if (gguf_find_tensor(gguf_ctx.get(), ("blk." + std::to_string(block_count - 1) + ".nextn.eh_proj.weight").c_str()) >= 0) {
+        const int64_t count_key = gguf_find_key(gguf_ctx.get(), (arch + ".block_count").c_str());
+        if (count_key < 0 || gguf_get_kv_type(gguf_ctx.get(), count_key) != GGUF_TYPE_UINT32) {
+            return {};
+        }
+        const uint32_t block_count = gguf_get_val_u32(gguf_ctx.get(), count_key);
+        if (block_count > 0 && gguf_find_tensor(gguf_ctx.get(), ("blk." + std::to_string(block_count - 1) + ".nextn.eh_proj.weight").c_str()) >= 0) {
             return { COMMON_SPECULATIVE_TYPE_DRAFT_MTP };
         }
 
         return {};
     }
 
-    // draft-dflash runs every DFlash family draft, the head of the loaded draft picks the driver
-    const auto type = COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH;
+    // LiteTree needs recurrent snapshots sized before loading the target. The first split
+    // also identifies an embedded head when its tensors are in a later split.
+    const bool treeflash = gguf_find_key(gguf_ctx.get(), "treeflash.checkpoint_sha256") >= 0 ||
+                           gguf_find_tensor(gguf_ctx.get(), "treeflash.Wh.weight") >= 0;
+    const auto type = treeflash ?
+            COMMON_SPECULATIVE_TYPE_DRAFT_TREEFLASH : COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH;
 
     SPC_INF("auto-detected speculative type '%s' from the draft model metadata\n", common_speculative_type_to_str(type).c_str());
 
@@ -3064,6 +3196,9 @@ int32_t common_speculative_n_max(const common_params_speculative * spec) {
             case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2:
             case COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR:
                 n_max = std::max(n_max, std::max(0, spec->draft.n_max));
+                break;
+            case COMMON_SPECULATIVE_TYPE_DRAFT_TREEFLASH:
+                n_max = std::max(n_max, std::min(spec->draft.n_max, int(common_treeflash_head::depth)));
                 break;
             case COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE:
                 n_max = std::max(n_max, (int32_t) spec->ngram_simple.size_m);
@@ -3237,11 +3372,12 @@ common_params common_base_params_to_speculative(const common_params & params) {
             return t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH  ||
                    t == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK  ||
                    t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2 ||
-                   t == COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR;
+                   t == COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR ||
+                   t == COMMON_SPECULATIVE_TYPE_DRAFT_TREEFLASH;
         });
     if (has_block_draft) {
         // per-seq output positions: DFlash decodes anchor + n_max masks (n_max + 1); DSpark n_max -> +1 covers both
-        const int32_t per_seq = std::max(1, params_spec.n_max + 1);
+        const int32_t per_seq = params.speculative.has_tree() ? common_treeflash_head::nodes : std::max(1, params_spec.n_max + 1);
         result.n_outputs_max = params.n_parallel * per_seq;
         if (params_spec.backend_sampling) {
             result.n_outputs_max_per_seq = per_seq;
@@ -3348,6 +3484,15 @@ common_speculative_output_limits common_speculative_get_output_limits(
 // initialization of the speculative decoding system
 //
 common_speculative * common_speculative_init(common_params_speculative & params, uint32_t n_seq) {
+    if (params.has_tree()) {
+        if (!params.draft.ctx_dft ||
+                llama_model_dflash_variant(llama_get_model(params.draft.ctx_dft)) != LLAMA_DFLASH_VARIANT_TREEFLASH ||
+                params.has_synth() || std::any_of(params.types.begin(), params.types.end(), [](common_speculative_type type) {
+                    return type != COMMON_SPECULATIVE_TYPE_NONE && type != COMMON_SPECULATIVE_TYPE_DRAFT_TREEFLASH;
+                })) {
+            throw std::runtime_error("LiteTree requires a compatible embedded draft model and real tree verification");
+        }
+    }
     // Compute the implementations to use based on the config and their order of preference
     std::vector<common_speculative_config> configs = {}; // list of speculative configs to try
     {
@@ -3356,9 +3501,10 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         // the DFlash family types share the draft context, so one run uses at most one of them
         const uint32_t dflash_configs = enabled_configs & (
                 (1u << COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH)  | (1u << COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK) |
-                (1u << COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2) | (1u << COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR));
+                (1u << COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2) | (1u << COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR) |
+                (1u << COMMON_SPECULATIVE_TYPE_DRAFT_TREEFLASH));
         if (dflash_configs & (dflash_configs - 1)) {
-            throw std::runtime_error("draft-dflash, draft-dflash2, draft-dspark and draft-lilicorr cannot be combined");
+            throw std::runtime_error("DFlash family draft methods cannot be combined");
         }
 
         auto add_config_if_enabled = [&](common_speculative_type type, bool available = true) {
@@ -3368,7 +3514,7 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         };
 
         // when adding a new type - update here the logic above
-        static_assert(COMMON_SPECULATIVE_TYPE_COUNT == 13);
+        static_assert(COMMON_SPECULATIVE_TYPE_COUNT == 14);
 
         // this list here defines the priority of the speculators
         // the one with highest priority are listed first
@@ -3385,6 +3531,7 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK,   params.draft.ctx_dft != nullptr);
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2,  params.draft.ctx_dft != nullptr);
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR, params.draft.ctx_dft != nullptr);
+        add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_TREEFLASH, params.draft.ctx_dft != nullptr);
     }
 
     std::vector<std::unique_ptr<common_speculative_impl>> impls = {};
@@ -3408,13 +3555,15 @@ common_speculative * common_speculative_init(common_params_speculative & params,
             case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH:
             case COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK:
             case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2:
-            case COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR: {
+            case COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR:
+            case COMMON_SPECULATIVE_TYPE_DRAFT_TREEFLASH: {
                 common_speculative_type type_model = COMMON_SPECULATIVE_TYPE_NONE;
                 switch (llama_model_dflash_variant(llama_get_model(config.params.draft.ctx_dft))) {
                     case LLAMA_DFLASH_VARIANT_DFLASH:   type_model = COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH;   break;
                     case LLAMA_DFLASH_VARIANT_DFLASH2:  type_model = COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2;  break;
                     case LLAMA_DFLASH_VARIANT_DSPARK:   type_model = COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK;   break;
                     case LLAMA_DFLASH_VARIANT_LILICORR: type_model = COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR; break;
+                    case LLAMA_DFLASH_VARIANT_TREEFLASH: type_model = COMMON_SPECULATIVE_TYPE_DRAFT_TREEFLASH; break;
                     case LLAMA_DFLASH_VARIANT_NONE:     break;
                 }
                 if (type_model == COMMON_SPECULATIVE_TYPE_NONE) {
@@ -3437,6 +3586,9 @@ common_speculative * common_speculative_init(common_params_speculative & params,
                         break;
                     case COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR:
                         impls.push_back(std::make_unique<common_speculative_impl_draft_lilicorr>(config.params, n_seq));
+                        break;
+                    case COMMON_SPECULATIVE_TYPE_DRAFT_TREEFLASH:
+                        impls.push_back(std::make_unique<common_speculative_impl_treeflash>(config.params, n_seq));
                         break;
                     default:
                         impls.push_back(std::make_unique<common_speculative_impl_draft_dflash>(config.params, n_seq));
@@ -3679,6 +3831,11 @@ void common_speculative_draft(common_speculative * spec) {
             dp.drafting = false;
         }
     }
+}
+
+bool common_speculative_commit_tree(common_speculative * spec, llama_seq_id seq,
+        const std::vector<int32_t> & path, llama_token bonus, float top_p) {
+    return spec->impl_last.at(seq)->commit_tree(seq, path, bonus, top_p);
 }
 
 void common_speculative_accept(common_speculative * spec, llama_seq_id seq_id, uint16_t n_accepted) {

@@ -535,6 +535,91 @@ struct case_clear : ctx_test {
     }
 };
 
+// Verify the second branch, then continue from its committed endpoint.
+struct case_tree_verify : ctx_test {
+    bool uses_fill() const override { return false; } // compares complete decode paths, independently of cache initialization
+    test_group group() const override { return TEST_GROUP_RS; }
+    const char * name() const override { return "tree-verify"; }
+    const char * description() const override { return "compare a branched Nemotron-H tree and its continuation to ordinary decoding"; }
+
+    std::string skip_reason(model_run & mr) const override {
+        char arch[80] = {};
+        llama_model_meta_val_str(mr.model, "general.architecture", arch, sizeof(arch));
+        return std::string(arch) == "nemotron_h" || std::string(arch) == "nemotron_h_moe" ? "" : "requires Nemotron-H";
+    }
+
+    case_result run(model_run & mr) const override {
+        const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(mr.model));
+        constexpr llama_pos root = 5;
+        constexpr int32_t parents[] = { -1, 0, 0, 2, 1 };
+        constexpr int path[] = { 0, 2, 3 };
+        constexpr int causal_order[] = { 0, 2, 3, 1, 4 }; // the two unused tokens follow the accepted path
+        ctx_opts opts;
+        opts.n_ctx = 64;
+        opts.n_batch = opts.n_ubatch = 8;
+        opts.n_seq_max = 2;
+        opts.n_rs_seq = 4;
+        opts.kv_unified = 1;
+
+        // Compare the endpoint and the first ordinary token after it. A second pass changes
+        // the rejected sibling and its child to test that neither affects the committed path.
+        std::vector<float> causal[2], tree[2];
+        for (int changed = 0; changed < 2; ++changed) {
+            for (bool branched : { false, true }) {
+                auto ctx = mr.ctx(opts);
+                CTX_REQUIRE(ctx && decode_gen(ctx.get(), n_vocab, 0, 0, root), "tree prefix decode failed");
+                auto mem = llama_get_memory(ctx.get());
+                if (!branched) {
+                    // Leave holes at KV cells 0, 2, 3 relative to the root so ordinary decoding
+                    // uses the same physical cells and attention reduction order as the tree.
+                    CTX_REQUIRE(decode_gen(ctx.get(), n_vocab, 1, 0, 6), "could not reserve reference KV slots");
+                    for (int i : path) {
+                        CTX_REQUIRE(llama_memory_seq_rm(mem, 1, i, i + 1), "could not release reference KV slot");
+                    }
+                }
+                common_batch batch(ctx.get());
+                for (int i = 0; i < 5; ++i) {
+                    const int node = branched ? i : causal_order[i];
+                    const int offset = changed && (node == 1 || node == 4) ? 10 : 0;
+                    batch.add(gen_token(n_vocab, 0, root + node + offset), root + i, 0, true);
+                }
+                const int rc = branched ? llama_decode_tree(ctx.get(), batch.get(), parents)
+                                        : llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get());
+                CTX_REQUIRE(rc == 0, "tree or causal reference decode failed");
+                const float * endpoint = llama_get_logits_ith(ctx.get(), branched ? 3 : 2);
+                CTX_REQUIRE(endpoint, "missing endpoint logits");
+                auto & out = branched ? tree[changed] : causal[changed];
+                out.assign(endpoint, endpoint + n_vocab);
+                if (branched) {
+                    CTX_REQUIRE(llama_tree_commit(ctx.get(), 3) == 0, "tree commit failed");
+                } else {
+                    CTX_REQUIRE(llama_memory_seq_rm(mem, 0, root + 3, -1), "reference rollback failed");
+                    CTX_REQUIRE(llama_memory_seq_rm(mem, 1, 0, -1), "could not release reference sequence");
+                }
+                CTX_REQUIRE(llama_memory_seq_pos_max(mem, 0) == root + 2, "unexpected committed position");
+                CTX_REQUIRE(decode_one(ctx.get(), gen_token(n_vocab, 0, 20), root + 3), "continuation decode failed");
+                std::vector<float> continuation;
+                CTX_REQUIRE(get_current_logits(ctx.get(), continuation), "missing continuation logits");
+                out.insert(out.end(), continuation.begin(), continuation.end());
+            }
+        }
+        for (size_t offset : { size_t(0), size_t(n_vocab) }) {
+            auto error = [&](const std::vector<float> & first, const std::vector<float> & second) {
+                return compare_logits(first.data() + offset, second.data() + offset, n_vocab).nmse();
+            };
+            // Quantized MoE kernels can also vary with the other rows of an ordinary batch.
+            const double padding = error(causal[0], causal[1]);
+            CTX_REQUIRE(std::isfinite(padding), "non-finite causal reference");
+            CTX_REQUIRE(error(tree[0], tree[1]) <= padding + NMSE_THRESHOLD, "rejected siblings changed the accepted path");
+            for (int changed = 0; changed < 2; ++changed) {
+                CTX_REQUIRE(error(causal[changed], tree[changed]) <= padding + NMSE_THRESHOLD,
+                        "tree logits differ from the ordinary chain at output " + std::to_string(offset / n_vocab));
+            }
+        }
+        return case_result::pass();
+    }
+};
+
 std::vector<ctx_test_ptr> make_rs_cases() {
     std::vector<ctx_test_ptr> cases;
 
@@ -543,6 +628,7 @@ std::vector<ctx_test_ptr> make_rs_cases() {
     cases.push_back(std::make_unique<case_multi_seq_split_replay>());
     cases.push_back(std::make_unique<case_shared_seq_reserve>());
     cases.push_back(std::make_unique<case_clear>());
+    cases.push_back(std::make_unique<case_tree_verify>());
 
     return cases;
 }

@@ -74,7 +74,7 @@ llama-server -m Qwen3-4B.gguf -md Qwen3-4B-DFlash.gguf \
 
 `--spec-draft-n-max` is clamped to the draft model's trained block size.
 
-DFlash2, DSpark and LiliCorr drafts are DFlash backbones with a head on the block, and the head is read from the draft model.
+DFlash2, DSpark, LiliCorr and LiteTree drafts are DFlash backbones with a head on the block, and the head is read from the draft model.
 `draft-dflash` runs each of them with the driver of its head.
 The other spec types must match the head of the draft model: `draft-dspark` needs the Markov head, `draft-dflash2` the candidate selector and `draft-lilicorr` the candidate scorer. On a mismatch, speculative decoding is not initialized.
 Without `--spec-type`, the type is detected from the draft model.
@@ -176,6 +176,18 @@ llama-server -m target.gguf -md LiliCorr.gguf --spec-type draft-lilicorr -fa on 
 See:
 
 - #30506
+
+### LiteTree (`draft-litetree`)
+
+The Bolt LiteTree draft GGUF contains a DFlash backbone and a trained tree head. The draft
+proposes up to seven tokens across alternative continuations. The Nemotron-H target verifies
+them together and keeps the attention and recurrent state for the accepted path.
+
+To use the CPU implementation with one server slot:
+
+```bash
+llama-server -m Bolt.gguf -md Bolt-LiteTree.gguf -ngl 0 -ngld 0 -np 1 -fa on
+```
 
 ### n-gram Cache (`ngram-cache`)
 

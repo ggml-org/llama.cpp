@@ -1642,6 +1642,7 @@ struct llama_model_dflash : public llama_model_base {
         VARIANT_DFLASH2,
         VARIANT_DSPARK,
         VARIANT_LILICORR,
+        VARIANT_TREEFLASH,
     };
 
     enum backbone_type {
@@ -1661,6 +1662,14 @@ struct llama_model_dflash : public llama_model_base {
     void load_tensors_dflash2_conv();
     void load_tensors_dspark(int64_t n_vocab_draft);
     void load_tensors_lilicorr();
+    void load_tensors_litetree();
+    static constexpr int litetree_depth = 7;
+    struct litetree_weights_t {
+        ggml_tensor * value, * parent, * wh, * wm, * mlp0, * mp, * g, * gh, * mk, * b0, * mlp2, * b2;
+    } litetree_weights{};
+    struct {
+        ggml_tensor * token_bias, * rank_bias, * offsets, * scale, * outside, * same, * alpha;
+    } litetree_calibration{};
     void load_tensors_layers_base();
     void load_tensors_layers_dsv4();
     void load_tensors_layers_mistral_large4();
@@ -1708,6 +1717,13 @@ struct llama_model_dflash : public llama_model_base {
 
     struct graph_lilicorr : public graph_base {
         graph_lilicorr(const llm_graph_params & params);
+    };
+
+    struct graph_litetree : public graph_base {
+        graph_litetree(const llm_graph_params & params);
+
+    private:
+        void build_shortlist(ggml_tensor * hidden);
     };
 
     struct graph_dsv4 : public llama_model_deepseek4::graph {
