@@ -1197,6 +1197,110 @@ static void test_responses_time_limit(testing & t) {
     t.assert_true("SSE matching reason", streamed.at("incomplete_details") == response.at("incomplete_details"));
 }
 
+static void test_responses_reasoning_input(testing & t) {
+    auto convert = [](const char * input_json) {
+        return server_chat_convert_responses_to_chatcmpl({
+            {"model", "M"},
+            {"input", json::parse(input_json)},
+        }).at("messages");
+    };
+
+    auto throws_invalid = [&](const char * input_json) {
+        try {
+            convert(input_json);
+        } catch (const std::invalid_argument &) {
+            return true;
+        }
+        return false;
+    };
+
+    t.test("empty_summary_without_content_skipped", [&](testing & t) {
+        const json messages = convert(R"([
+            {"type": "reasoning", "id": "rs_1", "summary": []},
+            {"type": "message", "role": "user", "content": "hi"}
+        ])");
+        t.assert_equal("count", (size_t) 1, messages.size());
+        t.assert_equal("role", std::string("user"), messages.at(0).at("role").get<std::string>());
+    });
+
+    t.test("null_content_with_encrypted_content_skipped", [&](testing & t) {
+        const json messages = convert(R"([
+            {"type": "reasoning", "id": "rs_1", "content": null, "encrypted_content": "enc_payload"},
+            {"type": "message", "role": "user", "content": "hi"}
+        ])");
+        t.assert_equal("count", (size_t) 1, messages.size());
+        t.assert_equal("role", std::string("user"), messages.at(0).at("role").get<std::string>());
+    });
+
+    t.test("null_summary_without_content_skipped", [&](testing & t) {
+        const json messages = convert(R"([
+            {"type": "reasoning", "id": "rs_1", "summary": null},
+            {"role": "user", "content": "hi"}
+        ])");
+        t.assert_equal("count", (size_t) 1, messages.size());
+        t.assert_equal("role", std::string("user"), messages.at(0).at("role").get<std::string>());
+    });
+
+    t.test("summary_text_fallback", [&](testing & t) {
+        const json messages = convert(R"([
+            {"type": "reasoning", "id": "rs_1", "summary": [{"type": "summary_text", "text": "thinking"}]},
+            {"type": "message", "role": "user", "content": "hi"}
+        ])");
+        t.assert_equal("count", (size_t) 2, messages.size());
+        t.assert_equal("assistant role", std::string("assistant"), messages.at(0).at("role").get<std::string>());
+        t.assert_equal("reasoning", std::string("thinking"), messages.at(0).at("reasoning_content").get<std::string>());
+        t.assert_true("empty content", messages.at(0).at("content").empty());
+        t.assert_equal("user role", std::string("user"), messages.at(1).at("role").get<std::string>());
+    });
+
+    t.test("empty_or_null_content_falls_back_to_summary", [&](testing & t) {
+        for (const char * content_val : {"[]", "null"}) {
+            const std::string input = std::string(R"([
+                {"type": "reasoning", "id": "rs_1", "content": )") + content_val + R"(,
+                 "summary": [{"type": "summary_text", "text": "part 1 "}, {"type": "summary_text", "text": "part 2"}]}
+            ])";
+            const json messages = convert(input.c_str());
+            t.assert_equal(std::string("count ") + content_val, (size_t) 1, messages.size());
+            t.assert_equal(std::string("reasoning ") + content_val, std::string("part 1 part 2"), messages.at(0).at("reasoning_content").get<std::string>());
+        }
+    });
+
+    t.test("content_takes_precedence_and_concatenates", [&](testing & t) {
+        const json messages = convert(R"([
+            {"type": "reasoning", "id": "rs_1",
+             "summary": [{"type": "summary_text", "text": "from summary"}],
+             "content": [{"type": "reasoning_text", "text": "from "}, {"type": "reasoning_text", "text": "content"}]}
+        ])");
+        t.assert_equal("count", (size_t) 1, messages.size());
+        t.assert_equal("reasoning", std::string("from content"), messages.at(0).at("reasoning_content").get<std::string>());
+
+        const json null_summary = convert(R"([
+            {"type": "reasoning", "id": "rs_2", "summary": null,
+             "content": [{"type": "reasoning_text", "text": "kept"}]}
+        ])");
+        t.assert_equal("null summary count", (size_t) 1, null_summary.size());
+        t.assert_equal("null summary reasoning", std::string("kept"), null_summary.at(0).at("reasoning_content").get<std::string>());
+    });
+
+    t.test("merges_onto_previous_assistant", [&](testing & t) {
+        const json messages = convert(R"([
+            {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "hi"}]},
+            {"type": "reasoning", "summary": [{"type": "summary_text", "text": "thinking"}]}
+        ])");
+        t.assert_equal("count", (size_t) 1, messages.size());
+        t.assert_equal("reasoning", std::string("thinking"), messages.at(0).at("reasoning_content").get<std::string>());
+        t.assert_equal("text", std::string("hi"), messages.at(0).at("content").at(0).at("text").get<std::string>());
+    });
+
+    t.test("invalid_field_types_rejected", [&](testing & t) {
+        t.assert_true("string content", throws_invalid(R"([{"type": "reasoning", "content": "bad"}])"));
+        t.assert_true("int content", throws_invalid(R"([{"type": "reasoning", "content": 123}])"));
+        t.assert_true("string summary", throws_invalid(R"([{"type": "reasoning", "summary": "bad"}])"));
+        t.assert_true("non-string content text", throws_invalid(R"([{"type": "reasoning", "content": [{"type": "reasoning_text", "text": 123}]}])"));
+        t.assert_true("non-string summary text", throws_invalid(R"([{"type": "reasoning", "summary": [{"type": "summary_text", "text": 123}]}])"));
+    });
+}
+
 int main(int argc, char ** argv) {
     testing t;
 
@@ -1234,6 +1338,7 @@ int main(int argc, char ** argv) {
     t.test("responses_truncated_tool",        [](testing & t) { test_responses_tool_output_items(t, STOP_TYPE_LIMIT_TOKEN, 1); });
     t.test("responses_truncated_item_status", test_responses_truncated_item_status);
     t.test("responses_time_limit",            test_responses_time_limit);
+    t.test("responses_reasoning_input",       test_responses_reasoning_input);
 
     return t.summary();
 }

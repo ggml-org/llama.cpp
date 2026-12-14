@@ -29,6 +29,47 @@ json server_chat_convert_responses_tools(const json & tools) {
     return chatcmpl_tools;
 }
 
+static std::string responses_extract_reasoning_text(const json & item) {
+    if (item.contains("content") && !item.at("content").is_null() && !item.at("content").is_array()) {
+        throw std::invalid_argument("item['content'] is not an array");
+    }
+    if (item.contains("summary") && !item.at("summary").is_null() && !item.at("summary").is_array()) {
+        throw std::invalid_argument("item['summary'] is not an array");
+    }
+
+    std::string reasoning_text;
+    if (item.contains("content") && item.at("content").is_array()) {
+        for (const auto & part : item.at("content")) {
+            if (!part.is_object() || !part.contains("text") || !part.at("text").is_string()) {
+                throw std::invalid_argument("item['content']['text'] is not a string");
+            }
+            reasoning_text += part.at("text").get<std::string>();
+        }
+    }
+
+    if (reasoning_text.empty() && item.contains("summary") && item.at("summary").is_array()) {
+        for (const auto & part : item.at("summary")) {
+            if (!part.is_object()) {
+                throw std::invalid_argument("item['summary'] element is not an object");
+            }
+            if (part.contains("type")) {
+                if (!part.at("type").is_string()) {
+                    throw std::invalid_argument("item['summary']['type'] is not a string");
+                }
+                if (part.at("type") != "summary_text") {
+                    continue;
+                }
+            }
+            if (!part.contains("text") || !part.at("text").is_string()) {
+                throw std::invalid_argument("item['summary']['text'] is not a string");
+            }
+            reasoning_text += part.at("text").get<std::string>();
+        }
+    }
+
+    return reasoning_text;
+}
+
 json server_chat_convert_responses_to_chatcmpl(const json & response_body) {
     if (!response_body.contains("input")) {
         throw std::invalid_argument("'input' is required");
@@ -69,7 +110,8 @@ json server_chat_convert_responses_to_chatcmpl(const json & response_body) {
         for (json item : input_value) {
             bool merge_prev = !chatcmpl_messages.empty() && chatcmpl_messages.back().value("role", "") == "assistant";
 
-            if (exists_and_is_string(item, "content")) {
+            if (exists_and_is_string(item, "content") &&
+                (!exists_and_is_string(item, "type") || item.at("type") != "reasoning")) {
                 // #responses_create-input-input_item_list-input_message-content-text_input
                 // Only "Input message" contains item["content"]::string
                 // After converting item["content"]::string to item["content"]::array,
@@ -254,29 +296,23 @@ json server_chat_convert_responses_to_chatcmpl(const json & response_body) {
                         {"tool_call_id", item.at("call_id")},
                     });
                 }
-            } else if (exists_and_is_array(item, "summary") &&
-                exists_and_is_string(item, "type") &&
+            } else if (exists_and_is_string(item, "type") &&
                 item.at("type") == "reasoning") {
                 // #responses_create-input-input_item_list-item-reasoning
-
-                if (!exists_and_is_array(item, "content")) {
-                    throw std::invalid_argument("item['content'] is not an array");
-                }
-                if (item.at("content").empty()) {
-                    throw std::invalid_argument("item['content'] is empty");
-                }
-                if (!exists_and_is_string(item.at("content")[0], "text")) {
-                    throw std::invalid_argument("item['content']['text'] is not a string");
+                // Skip empty reasoning items (e.g. encrypted_content only or empty summary).
+                const std::string reasoning_text = responses_extract_reasoning_text(item);
+                if (reasoning_text.empty()) {
+                    continue;
                 }
 
                 if (merge_prev) {
                     auto & prev_msg = chatcmpl_messages.back();
-                    prev_msg["reasoning_content"] = item.at("content")[0].at("text");
+                    prev_msg["reasoning_content"] = reasoning_text;
                 } else {
                     chatcmpl_messages.push_back(json {
                         {"role", "assistant"},
                         {"content", json::array()},
-                        {"reasoning_content", item.at("content")[0].at("text")},
+                        {"reasoning_content", reasoning_text},
                     });
                 }
             } else {

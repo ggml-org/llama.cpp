@@ -241,3 +241,38 @@ def test_responses_stream_with_llama_telemetry():
     assert incomplete is not None
     assert "usage" in incomplete["response"]
     assert "timings" in incomplete
+
+
+def test_responses_reasoning_input_items():
+    global server
+    server.start()
+
+    valid_items = [
+        {"type": "reasoning", "id": "rs_empty", "summary": []},
+        {"type": "reasoning", "id": "rs_enc", "content": None, "encrypted_content": "enc_payload"},
+        {"type": "reasoning", "id": "rs_summary", "summary": [{"type": "summary_text", "text": "thinking"}]},
+        {"type": "reasoning", "id": "rs_content", "summary": [], "content": [{"type": "reasoning_text", "text": "thinking"}]},
+    ]
+    for item in valid_items:
+        res = server.make_request("POST", "/v1/responses", data={
+            "model": "gpt-4.1",
+            "input": [
+                item,
+                {"type": "message", "role": "user", "content": "say okay"},
+            ],
+            "max_output_tokens": 8,
+            "extra_params": {"grammar": 'root ::= "okay"'},
+        })
+        assert res.status_code == 200, f"failed for {item}: {res.body}"
+        assert res.body["status"] == "completed"
+        assert res.body["output"][0]["content"][0]["text"] == "okay"
+
+    bad = server.make_request("POST", "/v1/responses", data={
+        "model": "gpt-4.1",
+        "input": [
+            {"type": "reasoning", "id": "rs_bad", "content": 123},
+            {"type": "message", "role": "user", "content": "say okay"},
+        ],
+        "max_output_tokens": 8,
+    })
+    assert bad.status_code == 400
