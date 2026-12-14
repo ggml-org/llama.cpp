@@ -534,6 +534,13 @@ AEEResult htp_iface_start(remote_handle64 handle, uint32_t sess_id, uint64_t dsp
     if (n_hvx > hw_nth - 2) {
         n_hvx = hw_nth - 2;
     }
+#if defined(__HVX_ARCH__) && (__HVX_ARCH__ < 73)
+    // v69 runs every work-queue callback under qurt_hvx_lock. Callbacks that spin on a barrier
+    // can deadlock if workers outnumber the HVX contexts, so never exceed the hardware count.
+    if (hw_nhvx > 0 && n_hvx > hw_nhvx) {
+        n_hvx = hw_nhvx;
+    }
+#endif
 
     uint32_t n_threads = hw_nth;
 
