@@ -1893,8 +1893,14 @@ static bool probe_tensors(llama_context * ctx, const common_params & params, int
     std::pair<double, double> floor_start;
     std::pair<double, double> floor_repeat;
     // measure the unmodified model against its base
-    if (!score(floor_start) || !score(floor_repeat)) { return false; }
+    if (!score(floor_start)) { return false; }
+    if (!std::isfinite(floor_start.first)) {
+        LOG_ERR("%s: the error floor of the unmodified model is %g!\n", __func__, floor_start.first);
+        return false;
+    }
+
     // measure again to determine if the backend is deterministic and fail fast if not
+    if (!score(floor_repeat)) { return false; }
     if (!same_floor(floor_start, floor_repeat)) {
         LOG_ERR("%s: two passes of the unmodified model produced different error floors (%.17g and %.17g); the backend is not deterministic!\n",
             __func__, floor_start.first, floor_repeat.first);
