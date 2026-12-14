@@ -16,14 +16,12 @@ layout (binding = 3) writeonly buffer D {D_TYPE data_d[];};
 layout(local_size_x = 512, local_size_y = 1, local_size_z = 1) in;
 
 layout (push_constant) uniform parameter {
-    uint32_t ne;        // ne0 * ne1
+    uint32_t ne;
     uint32_t ne0;
-    uint32_t ne0_mp;    // fastdiv helper values of ne0
+    uint32_t ne0_mp;
     uint32_t ne0_L;
 } p;
 
-// The dispatch covers the elements in layers of 512 x 512 invocations, so
-// neither dimension of x is bound by the work group count of the device.
 uint32_t get_idx() {
     return gl_GlobalInvocationID.z * 262144 + gl_GlobalInvocationID.y * 512 + gl_GlobalInvocationID.x;
 }

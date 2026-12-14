@@ -14134,8 +14134,6 @@ void ggml_vk_snake_dispatch_fused(ggml_backend_vk_context * ctx, vk_context& sub
     pc.ne0 = static_cast<uint32_t>(x->ne[0]);
     init_fastdiv_values(pc.ne0, pc.ne0_mp, pc.ne0_L);
 
-    // one invocation per element on the grid the row ops use: a dispatch over
-    // (ne0, ne1) would bind each dimension to maxComputeWorkGroupCount
     ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { x_buf, a_buf, inv_b_buf, dst_buf }, pc, ggml_vk_nrows_elements(pc.ne));
 }
 
@@ -16442,15 +16440,13 @@ bool ggml_vk_can_fuse_snake(ggml_backend_vk_context * ctx, const struct ggml_cgr
     if (a->ne[0] != 1 || a->ne[1] != x->ne[1]) {
         return false;
     }
-    // The shader takes the channel of an element as idx / ne0, so x and add
-    // must be 2D and a / inv_b must collapse to [1, C, 1, 1]. Higher dims are
-    // not handled by the shader.
+    // The shader takes the channel of an element as idx / ne0, so x and add must be 2D and a / inv_b must collapse to [1, C, 1, 1].
+    // Higher dims are not handled by the shader.
     if (x->ne[2]     != 1 || x->ne[3]     != 1) return false;
     if (add->ne[2]   != 1 || add->ne[3]   != 1) return false;
     if (a->ne[2]     != 1 || a->ne[3]     != 1) return false;
     if (inv_b->ne[2] != 1 || inv_b->ne[3] != 1) return false;
-    // Shader reads element idx and data_b[i1] / data_c[i1] with i1 = idx / ne0,
-    // so every operand must be contiguous.
+    // Shader reads element idx and data_b[i1] / data_c[i1] with i1 = idx / ne0, so every operand must be contiguous.
     if (!ggml_is_contiguous(x) || !ggml_is_contiguous(add) ||
         !ggml_is_contiguous(a) || !ggml_is_contiguous(inv_b)) {
         return false;
