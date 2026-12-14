@@ -19,7 +19,7 @@ concurrency:
 
 jobs:
   model-naming:
-    runs-on: ubuntu-slim
+    runs-on: hf-jobs-cpu-upgrade:ubuntu26_04
     steps:
       - uses: actions/checkout@v6
       - name: Check model naming conventions

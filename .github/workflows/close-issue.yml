@@ -9,7 +9,7 @@ permissions:
 
 jobs:
   close-issues:
-    runs-on: ubuntu-slim
+    runs-on: hf-jobs-cpu-upgrade:ubuntu26_04
     permissions:
       issues: write
       pull-requests: write
