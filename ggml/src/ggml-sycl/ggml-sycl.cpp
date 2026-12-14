@@ -166,7 +166,7 @@ int g_ggml_sycl_graph_eviction_timeout = 10;
 int g_ggml_sycl_xmx_ptl = 1;
 int g_ggml_sycl_q2_0_fast = 0;
 int g_ggml_sycl_mmid_shared = 1;
-int g_ggml_sycl_mmid_small_batch = -1; // -1: not set, 8 for Q2_0 experts and 0 for the other types
+int g_ggml_sycl_mmid_small_batch = -1; // -1: not set (8 for Q2_0 experts with GGML_SYCL_Q2_0_FAST=1, off otherwise), 0 or 1: off for every type, N >= 2: batches of 2..N tokens for every type
 
 #if GGML_SYCL_DNNL
 // ask oneDNN which matmul it picks for a small f16 problem
@@ -5995,12 +5995,12 @@ static bool ggml_sycl_mul_mat_id_q2_0_shared(ggml_backend_sycl_context & ctx, co
 }
 
 // GGML_SYCL_MMID_SMALL_BATCH=N: MUL_MAT_ID with 2..N tokens (speculative verify) stays on the fused MMVQ kernels.
-// Not set: 8 for Q2_0 experts with GGML_SYCL_Q2_0_FAST=1, 0 otherwise.
+// Not set: 8 for Q2_0 experts with GGML_SYCL_Q2_0_FAST=1, 0 otherwise. Set to 0 or 1: off for every type, as a small batch has at least 2 tokens.
 static int64_t ggml_sycl_mmid_small_batch(ggml_type type) {
     if (g_ggml_sycl_mmid_small_batch >= 0) {
         return g_ggml_sycl_mmid_small_batch;
     }
-    return type == GGML_TYPE_Q2_0 && g_ggml_sycl_q2_0_fast != 0 ? 8 : 0;
+    return (type == GGML_TYPE_Q2_0) && (g_ggml_sycl_q2_0_fast != 0) ? 8 : 0;
 }
 
 // runs the one-token fused path once per token; false (nothing written) when the slices are not eligible
