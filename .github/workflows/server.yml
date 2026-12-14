@@ -188,6 +188,10 @@ jobs:
         run: |
           choco install ninja -y
 
+      - name: Install 7-Zip
+        run: |
+          choco install 7zip -y
+
       - name: Install LLVM
         run: |
           choco install llvm --version=22.1.8 -y
@@ -201,7 +205,8 @@ jobs:
             -DCMAKE_TOOLCHAIN_FILE=cmake/arm64-windows-llvm.cmake ^
             -DCMAKE_BUILD_TYPE=Release ^
             -DLLAMA_BUILD_BORINGSSL=ON ^
-            -DGGML_SCHED_NO_REALLOC=ON
+            -DGGML_SCHED_NO_REALLOC=ON ^
+            -DGGML_OPENMP_FETCH=ON
           set /A NINJA_JOBS=%NUMBER_OF_PROCESSORS%-1
           cmake --build build --config Release -j %NINJA_JOBS% --target llama-server
 
