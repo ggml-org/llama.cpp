@@ -370,20 +370,32 @@ ggml_cgraph * mtmd_graph_deepseekocr::build() {
     cur = ggml_mul_mat(ctx0, model.mm_fc_w, cur);
     cur = ggml_add(ctx0, cur, model.mm_fc_b);
 
+    cur = build_layout(cur, is_overview, n_tiles_per_row, n_rows_batch);
+
+    cb(cur, "dsocr_output", -1);
+
+    ggml_build_forward_expand(gf, cur);
+    return gf;
+}
+
+// global view: one newline per row + trailing view separator
+// tile rows: interleave the tiles of each row, one newline per row
+ggml_tensor * mtmd_graph_deepseekocr::build_layout(ggml_tensor * cur, bool is_overview, int n_tiles_per_row, int n_rows_batch) {
+    const int64_t n_batch_ov = cur->ne[2];
     if (is_overview) {
         // global view: weave one newline per row + trailing view separator
         const auto h     = static_cast<int>(std::sqrt(static_cast<float>(cur->ne[1])));
         const auto w     = h;
         const auto n_dim = cur->ne[0];
 
-        ggml_tensor * imgnl = ggml_repeat_4d(ctx0, model.image_newline, n_dim, 1, h, n_batch);
-        cur = ggml_reshape_4d(ctx0, cur, n_dim, w, h, n_batch);
-        cur = ggml_reshape_3d(ctx0, ggml_concat(ctx0, cur, imgnl, 1), n_dim, (w + 1) * h, n_batch);
-        ggml_tensor * vs = ggml_repeat_4d(ctx0, model.view_seperator, n_dim, 1, n_batch, 1);
+        ggml_tensor * imgnl = ggml_repeat_4d(ctx0, model.image_newline, n_dim, 1, h, n_batch_ov);
+        cur = ggml_reshape_4d(ctx0, cur, n_dim, w, h, n_batch_ov);
+        cur = ggml_reshape_3d(ctx0, ggml_concat(ctx0, cur, imgnl, 1), n_dim, (w + 1) * h, n_batch_ov);
+        ggml_tensor * vs = ggml_repeat_4d(ctx0, model.view_seperator, n_dim, 1, n_batch_ov, 1);
         cur = ggml_concat(ctx0, cur, vs, 1);  // (n_dim, h*(w+1) + 1, n_batch)
     } else {
         // tile row: interleave tiles within each row, add newline per row
-        const int  grid_x = static_cast<int>(std::sqrt(static_cast<float>(clip_n_patches)));
+        const int  grid_x = static_cast<int>(std::sqrt(static_cast<float>(cur->ne[1])));
         const int  grid_y = grid_x;
         const auto n_dim  = cur->ne[0];
 
@@ -408,8 +420,5 @@ ggml_cgraph * mtmd_graph_deepseekocr::build() {
         cur = ggml_reshape_3d(ctx0, cur, n_dim, (grid_x * n_tiles_per_row + 1) * grid_y, n_rows_batch);
     }
 
-    cb(cur, "dsocr_output", -1);
-
-    ggml_build_forward_expand(gf, cur);
-    return gf;
+    return cur;
 }
