@@ -131,7 +131,7 @@ static __device__ __forceinline__ T warp_reduce_sum_impl(T x) {
         if constexpr (has_offset(16)) {
 #if defined(GGML_HIP_PERMLANE_SWAP_AVAILABLE)
             x = ggml_hip_permlane_swap_sum<16>(x);
-#elif defined(RDNA) && defined(GGML_HIP_PERMLANEX16_AVAILABLE)
+#elif defined(GGML_HIP_PERMLANEX16_AVAILABLE)
             x += ggml_hip_permlanex16<ggml_hip_permlane::XOR16>(x);
 #else
             x += ggml_hip_swizzle<GGML_HIP_SWIZZLE_SWAP16>(x);
