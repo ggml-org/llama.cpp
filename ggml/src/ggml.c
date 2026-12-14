@@ -5852,10 +5852,7 @@ struct ggml_tensor * ggml_ssm_conv(
     GGML_ASSERT(sx->ne[1] == d_inner);
     GGML_ASSERT(n_t >= 0);
 
-    // an F16 sx keeps its F32 result
-    const enum ggml_type type = sx->type == GGML_TYPE_F16 ? GGML_TYPE_F32 : sx->type;
-
-    struct ggml_tensor * result = ggml_new_tensor_3d(ctx, type, d_inner, n_t, n_s);
+    struct ggml_tensor * result = ggml_new_tensor_3d(ctx, sx->type, d_inner, n_t, n_s);
 
     result->op     = GGML_OP_SSM_CONV;
     result->src[0] = sx;
