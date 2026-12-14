@@ -46,7 +46,7 @@ enum llama_moe_cache_scale {
 // for small ubatches the device does both within the graph, if it implements the ops and can read the host experts
 class llama_moe_cache {
 public:
-    // backends are all the backends of the context, each GPU gets its own cache of the given size for the layers assigned to it
+    // size is the total cache buffer budget across all devices
     // cpu_share is the share of the misses computed on the CPU instead of uploaded
     // when the mmap'd experts do not fit in the RAM, the uploaded experts are read from the model files with direct I/O instead of through mmap
     llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share);

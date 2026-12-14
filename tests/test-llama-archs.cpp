@@ -312,7 +312,8 @@ struct kv_writer {
     }
 };
 
-static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const uint32_t n_layer_min = 0) {
+static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const uint32_t n_layer_min = 0,
+        bool expert_scales = false) {
     gguf_context_ptr ret(gguf_init_empty());
     kv_writer ms(arch, ret.get());
     const uint32_t n_ctx = 256;
@@ -1011,6 +1012,15 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         ggml_format_name(&t, "convnext.%" PRIu32 ".dw.weight", il);
         gguf_add_tensor(ms.gguf_ctx, &t);
     }
+    if (expert_scales) {
+        ggml_context_ptr ctx(ggml_init({ 3*ggml_tensor_overhead(), nullptr, true }));
+        auto * gate = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, 2);
+        auto * up   = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, n_ff, 2);
+        auto * down = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, 1);
+        gguf_add_tensor(ret.get(), ggml_set_name(gate, "blk.0.ffn_gate_exps.scale"));
+        gguf_add_tensor(ret.get(), ggml_set_name(up,   "blk.0.ffn_up_exps.scale"));
+        gguf_add_tensor(ret.get(), ggml_set_name(down, "blk.0.ffn_down_exps.scale"));
+    }
     return ret;
 }
 
@@ -1020,14 +1030,16 @@ static bool silent_model_load_progress(float /*progress*/, void * /*user_data*/)
 
 static std::string get_tmp_gguf_path() {
     static size_t id = 0;
-    return (std::filesystem::temp_directory_path() / ("test-llama-archs-" + std::to_string(++id) + ".gguf")).string();
+    static const unsigned int proc_id = std::random_device{}();
+    return (std::filesystem::temp_directory_path() / ("test-llama-archs-" + std::to_string(proc_id) + "-" + std::to_string(++id) + ".gguf")).string();
 }
 
 static llama_model_ptr get_model(
         struct gguf_context * gguf_ctx, FILE * file, const size_t seed, const float stdev,
         const std::vector<ggml_backend_dev_t> & devs,
         const llama_split_mode split_mode = LLAMA_SPLIT_MODE_LAYER,
-        const llama_model_tensor_buft_override * tensor_buft_overrides = nullptr, bool pos_invariant = false) {
+        const llama_model_tensor_buft_override * tensor_buft_overrides = nullptr,
+        bool pos_invariant = false, bool no_alloc = false) {
     GGML_ASSERT((gguf_ctx == nullptr) != (file == nullptr));
     llama_model_params model_params = llama_model_default_params();
     model_params.progress_callback = silent_model_load_progress;
@@ -1036,6 +1048,16 @@ static llama_model_ptr get_model(
     model_params.devices = devs_copy.data();
     model_params.split_mode = split_mode;
     model_params.tensor_buft_overrides = tensor_buft_overrides;
+    model_params.no_alloc = no_alloc;
+    std::vector<float> split;
+    if (split_mode == LLAMA_SPLIT_MODE_TENSOR && devs.size() > 1 &&
+            std::all_of(devs.begin(), devs.end(), [&](ggml_backend_dev_t dev) { return dev == devs.front(); })) {
+        split.resize(llama_max_devices());
+        for (size_t i = 0; i < devs.size(); ++i) {
+            split[i] = i + 1;
+        }
+        model_params.tensor_split = split.data();
+    }
 
     tensor_data_params tensor_params = { seed, stdev, pos_invariant };
     llama_model_ptr model(gguf_ctx != nullptr ?
@@ -1047,13 +1069,7 @@ static llama_model_ptr get_model(
     return model;
 }
 
-static std::pair<llama_model_ptr, llama_context_ptr> get_model_and_ctx(
-        struct gguf_context * gguf_ctx, FILE * file, const size_t seed, const float stdev,
-        const std::vector<ggml_backend_dev_t> & devs,
-        const llama_split_mode split_mode = LLAMA_SPLIT_MODE_LAYER, bool encode = false,
-        const llama_model_tensor_buft_override * tensor_buft_overrides = nullptr, const size_t moe_cache_size = 0) {
-    llama_model_ptr model = get_model(gguf_ctx, file, seed, stdev, devs, split_mode, tensor_buft_overrides);
-
+static llama_context_ptr get_ctx(llama_model * model, bool encode, size_t moe_cache_size = 0, float cpu_share = 0.0f) {
     llama_context_params ctx_params = llama_context_default_params();
     ctx_params.n_ctx = 0;
     ctx_params.n_threads = 4;
@@ -1064,13 +1080,25 @@ static std::pair<llama_model_ptr, llama_context_ptr> get_model_and_ctx(
     if (moe_cache_size > 0) {
         // the MoE cache is only used for small ubatches
         ctx_params.moe_cache_size = moe_cache_size;
+        ctx_params.moe_cache_cpu_share = cpu_share;
         ctx_params.n_ubatch = 2;
     }
 
-    llama_context_ptr lctx(llama_init_from_model(model.get(), ctx_params));
+    llama_context_ptr lctx(llama_init_from_model(model, ctx_params));
     if (!lctx) {
         throw std::runtime_error("failed to create llama context");
     }
+    return lctx;
+}
+
+static std::pair<llama_model_ptr, llama_context_ptr> get_model_and_ctx(
+        struct gguf_context * gguf_ctx, FILE * file, const size_t seed, const float stdev,
+        const std::vector<ggml_backend_dev_t> & devs,
+        const llama_split_mode split_mode = LLAMA_SPLIT_MODE_LAYER, bool encode = false,
+        const llama_model_tensor_buft_override * tensor_buft_overrides = nullptr, const size_t moe_cache_size = 0,
+        const float cpu_share = 0.0f, bool no_alloc = false) {
+    llama_model_ptr model = get_model(gguf_ctx, file, seed, stdev, devs, split_mode, tensor_buft_overrides, false, no_alloc);
+    llama_context_ptr lctx = get_ctx(model.get(), encode, moe_cache_size, cpu_share);
     return std::make_pair(std::move(model), std::move(lctx));
 }
 
@@ -1517,6 +1545,9 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
 
     std::vector<device_config> dev_configs;
     size_t max_device_label_length = 4;
+    const bool test_cache_tp = target_backend != nullptr && strcmp(target_backend, "CPU") == 0;
+    ggml_backend_dev_t fallback_dev = nullptr;
+    static bool rejected_cached_matmul = false;
     {
         std::vector<ggml_backend_dev_t> devices_meta;
         {
@@ -1538,6 +1569,30 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
 
         if (target_backend == nullptr) {
             dev_configs.emplace_back(devices_meta, "Meta", LLAMA_SPLIT_MODE_TENSOR);
+        }
+        if (test_cache_tp) {
+            auto * cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+            for (size_t ranks : { 1, 2, 3 }) {
+                dev_configs.emplace_back(std::vector<ggml_backend_dev_t>(ranks, cpu),
+                    "MoE cache TP " + std::to_string(ranks), LLAMA_SPLIT_MODE_TENSOR, host_experts_overrides, 16*1024*1024);
+            }
+            dev_configs.emplace_back(std::vector<ggml_backend_dev_t>{cpu, cpu},
+                "TP non-host experts", LLAMA_SPLIT_MODE_TENSOR, non_host_experts_overrides, 16*1024*1024);
+            dev_configs.emplace_back(std::vector<ggml_backend_dev_t>{cpu, cpu},
+                "TP resident experts", LLAMA_SPLIT_MODE_TENSOR, nullptr, 16*1024*1024);
+            static ggml_backend_device limited = *cpu;
+            limited.iface.supports_op = [](ggml_backend_dev_t, const ggml_tensor * op) {
+                if (op->op == GGML_OP_MUL_MAT_ID && op->src[2]->ne[1] > 1 &&
+                        strncmp(op->src[0]->name, "moe_cache.", 10) == 0) {
+                    rejected_cached_matmul = true;
+                    return false;
+                }
+                return ggml_backend_dev_supports_op(ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU), op);
+            };
+            fallback_dev = &limited;
+            dev_configs.emplace_back(std::vector<ggml_backend_dev_t>{cpu, fallback_dev},
+                "TP cache fallback", LLAMA_SPLIT_MODE_TENSOR, host_experts_overrides, 16*1024*1024);
+            max_device_label_length = std::max(max_device_label_length, dev_configs.back().label.length());
         }
 
         // the ops that use the experts are offloaded to the first device and the scheduler copies the used experts
@@ -1613,14 +1668,21 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
             const std::string config_name = moe ? "MoE" : "Dense";
             // the router picks the same experts for every token (see fill_exp_probs_b) and the layers share the MoE cache:
             // the experts of 3 MoE layers do not fit, so the cache fills and evicts
-            gguf_context_ptr gguf_ctx = get_gguf_ctx(arch, moe, moe && host_experts_test(arch) ? 4 : 0);
+            gguf_context_ptr gguf_ctx = get_gguf_ctx(arch, moe, moe && host_experts_test(arch) ? 4 : 0,
+                test_cache_tp && arch == LLM_ARCH_QWEN3MOE);
             if (arch == LLM_ARCH_BAILINGMOE3) {
                 GGML_ASSERT(gguf_remove_key(gguf_ctx.get(), "bailingmoe3.kda.safe_gate") >= 0);
             }
             std::pair<llama_model_ptr, llama_context_ptr> model_and_ctx_cpu;
             std::vector<float> logits_cpu;
             for (device_config & dc : dev_configs) {
-                if (dc.experts && (!moe || !host_experts_test(arch))) {
+                const bool cache_tp = dc.split_mode == LLAMA_SPLIT_MODE_TENSOR && dc.moe_cache_size > 0;
+                const bool host_cache_tp = cache_tp && dc.experts == host_experts_overrides;
+                const float cpu_share = cache_tp && arch == LLM_ARCH_GEMMA4 ? 0.75f : 0.0f;
+                if (cache_tp && (!moe || (arch != LLM_ARCH_QWEN3MOE && arch != LLM_ARCH_GEMMA4))) {
+                    continue;
+                }
+                if (dc.experts && !cache_tp && (!moe || !host_experts_test(arch))) {
                     continue;
                 }
                 const llama_model_tensor_buft_override * overrides = dc.experts;
@@ -1647,14 +1709,58 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                     }
                     if (dc.split_mode != LLAMA_SPLIT_MODE_TENSOR || llama_arch_supports_sm_tensor(arch)) {
                         test_executed = true;
-                        model_and_ctx_dev = get_model_and_ctx(gguf_ctx.get(), nullptr, seed, stdev, dc.devs, dc.split_mode, encode, overrides, dc.moe_cache_size);
+                        model_and_ctx_dev = get_model_and_ctx(gguf_ctx.get(), nullptr, seed, stdev, dc.devs, dc.split_mode, encode,
+                                overrides, dc.moe_cache_size, cpu_share);
+                        if (host_cache_tp) {
+                            auto meta_size = [](const llama_context * ctx) {
+                                for (const auto & [buft, mb] : llama_get_memory_breakdown(ctx)) {
+                                    auto * dev = ggml_backend_buft_get_device(buft);
+                                    if (dev && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_META) {
+                                        return mb.context;
+                                    }
+                                }
+                                return size_t(0);
+                            };
+                            auto cache_size = [&](const auto & mc) {
+                                const auto uncached = get_ctx(mc.first.get(), encode);
+                                return meta_size(mc.second.get()) - meta_size(uncached.get());
+                            };
+                            const size_t actual = cache_size(model_and_ctx_dev);
+                            const auto projected = get_model_and_ctx(gguf_ctx.get(), nullptr, seed, stdev, dc.devs, dc.split_mode, encode,
+                                overrides, dc.moe_cache_size, cpu_share, true);
+                            const size_t planned = cache_size(projected);
+                            if (!actual || actual != planned || actual > dc.moe_cache_size) {
+                                throw std::runtime_error("MoE cache memory projection differs from allocation");
+                            }
+                            // Only the first Qwen3MoE layer has scales. Both groups must fit at their exact total size.
+                            if (arch == LLM_ARCH_QWEN3MOE) {
+                                const auto exact = get_ctx(projected.first.get(), encode, actual, cpu_share);
+                                if (meta_size(exact.get()) != meta_size(projected.second.get())) {
+                                    throw std::runtime_error("MoE cache cannot fit all banks at their measured size");
+                                }
+                            } else if (arch == LLM_ARCH_GEMMA4 && dc.devs.size() == 3) {
+                                // The 4-layer and 6-layer groups each need two experts, two zero slots and one padding slot.
+                                constexpr size_t group_size = 5*3*256*384*sizeof(float);
+                                const size_t base = meta_size(projected.second.get()) - planned;
+                                for (size_t budget : { group_size, 2*group_size }) {
+                                    const auto tight = get_ctx(projected.first.get(), encode, budget, cpu_share);
+                                    if (meta_size(tight.get()) != base + budget) {
+                                        throw std::runtime_error("MoE cache did not fit one token per split group within the shared budget");
+                                    }
+                                }
+                            }
+                        }
+                        rejected_cached_matmul = false;
                         logits_dev = get_logits(model_and_ctx_dev.first.get(), model_and_ctx_dev.second.get(), tokens, encode);
+                        if (fallback_dev && dc.devs.back() == fallback_dev && !rejected_cached_matmul) {
+                            throw std::runtime_error("tensor-parallel MoE cache fallback was not exercised");
+                        }
                         const double nmse_val = nmse(logits_cpu, logits_dev);
                         snprintf(nmse_str, sizeof(nmse_str), "(%.2e)", nmse_val);
                         status_nmse = "\033[1;32mOK\033[0m";
                         // hrm_text repeats its stacks, which accumulates rounding error
                         const double nmse_max = arch == LLM_ARCH_HRM_TEXT ? 5e-4 : 1e-4;
-                        if (nmse_val > nmse_max) {
+                        if (!(nmse_val <= nmse_max)) {
                             test_ok = false;
                             status_nmse = "\033[1;31mFAIL\033[0m";
                         }
@@ -1678,7 +1784,7 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                                 const double nmse_mixed = nmse(logits_chunks, logits_mixed);
                                 snprintf(mixed_str, sizeof(mixed_str), "(%.2e)", nmse_mixed);
                                 status_mixed = "\033[1;32mOK\033[0m";
-                                if (nmse_mixed > 1e-4) {
+                                if (!(nmse_mixed <= 1e-4)) {
                                     test_ok = false;
                                     status_mixed = "\033[1;31mFAIL\033[0m";
                                 }
@@ -1715,18 +1821,19 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                         }
                     }
 
-                    if (llama_arch_supports_save(arch) && dc.split_mode != LLAMA_SPLIT_MODE_TENSOR) {
+                    const bool reload_tp = host_cache_tp && dc.devs.size() == 2 && dc.devs.back() != fallback_dev;
+                    if (llama_arch_supports_save(arch) && (dc.split_mode != LLAMA_SPLIT_MODE_TENSOR || reload_tp)) {
                         test_executed = true;
                         GGML_ASSERT(model_and_ctx_dev.first && model_and_ctx_dev.second);
-                        // FIXME: when adding a tensor to a gguf_context a copy is made, this changes the pointer which the meta backend
-                        //     in turn uses to map the tensors to their simple equivalents - this is fundamentally incompatible
+                        // Save the CPU weights for the mmap test. The saver copies tensor descriptors, which breaks Meta's pointer lookup.
                         const std::string path = get_tmp_gguf_path();
-                        llama_model_save_to_file(model_and_ctx_dev.first.get(), path.c_str());
+                        llama_model_save_to_file(reload_tp ? model_and_ctx_cpu.first.get() : model_and_ctx_dev.first.get(), path.c_str());
                         FILE * file = fopen(path.c_str(), "rb");
                         GGML_ASSERT(file != nullptr);
 
                         {
-                            auto model_and_ctx_roundtrip = get_model_and_ctx(nullptr, file, seed, stdev, dc.devs, dc.split_mode, encode, overrides, dc.moe_cache_size);
+                            auto model_and_ctx_roundtrip = get_model_and_ctx(nullptr, file, seed, stdev, dc.devs, dc.split_mode, encode,
+                                    overrides, dc.moe_cache_size, cpu_share);
                             const std::vector<float> logits_roundtrip = get_logits(
                                 model_and_ctx_roundtrip.first.get(), model_and_ctx_roundtrip.second.get(), tokens, encode);
                             status_roundtrip = "\033[1;32mOK\033[0m";

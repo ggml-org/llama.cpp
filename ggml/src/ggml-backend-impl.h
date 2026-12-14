@@ -111,6 +111,10 @@ extern "C" {
     GGML_API bool ggml_backend_buffer_is_meta(ggml_backend_buffer_t buf);
     GGML_API bool ggml_backend_buft_is_meta  (ggml_backend_buffer_type_t buft);
 
+    // Add each shard's aligned allocation size for a static tensor.
+    GGML_API bool ggml_backend_meta_buft_add_alloc_sizes(ggml_backend_buffer_type_t buft, const struct ggml_tensor * tensor, size_t * sizes);
+    GGML_API size_t ggml_backend_meta_buffer_get_shard_size(ggml_backend_buffer_t buf, size_t index);
+
     GGML_API size_t         ggml_backend_meta_n_backends    (ggml_backend_t meta_backend);
     GGML_API ggml_backend_t ggml_backend_meta_simple_backend(ggml_backend_t meta_backend, size_t index);
 
