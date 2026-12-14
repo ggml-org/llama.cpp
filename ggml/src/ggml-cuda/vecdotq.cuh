@@ -332,7 +332,7 @@ static __device__ __forceinline__ float vec_dot_mxfp4_q8_1_impl(
     for (int l = 0; l < VDR_MXFP4_Q8_1_MMVQ; ++l) {
         const int2 v = get_int_from_table_16(get_int_b1(bq4->qs, iqs + l), kvalues_mxfp4);
         sumi = ggml_cuda_dp4a(v.x, q8[l + 0], sumi);
-        sumi = ggml_cuda_dp4a(v.bq8_1, q8[l + 4], sumi);
+        sumi = ggml_cuda_dp4a(v.y, q8[l + 4], sumi);
     }
     const float d = (ggml_cuda_e8m0_to_fp32(bq4->e) * 0.5f) * __low2float(bq8_1->ds);
     return d * sumi;
@@ -392,9 +392,9 @@ static __device__ __forceinline__ float vec_dot_nvfp4_q8_1_impl(
         const int32_t i8 = ((is & 1) << 2);
 
         int sumi = ggml_cuda_dp4a(v0.x, get_int_b4(bq8->qs, i8 + 0), 0);
-        sumi     = ggml_cuda_dp4a(v0.bq8_1, get_int_b4(bq8->qs, i8 + 2), sumi);
+        sumi     = ggml_cuda_dp4a(v0.y, get_int_b4(bq8->qs, i8 + 2), sumi);
         sumi     = ggml_cuda_dp4a(v1.x, get_int_b4(bq8->qs, i8 + 1), sumi);
-        sumi     = ggml_cuda_dp4a(v1.bq8_1, get_int_b4(bq8->qs, i8 + 3), sumi);
+        sumi     = ggml_cuda_dp4a(v1.y, get_int_b4(bq8->qs, i8 + 3), sumi);
 
         const float d = ggml_cuda_ue4m3_to_fp32(bq4->d[is]) * __low2float(bq8->ds);
         dot += d * float(sumi);
@@ -1842,7 +1842,7 @@ static __device__ __forceinline__ float vec_dot_iq4_nl_q8_1_impl(
     for (int l = 0; l < vdr; ++l) {
         const int2 v = get_int_from_table_16(get_int_b2(bq4->qs, iqs + l), kvalues_iq4nl);
         sumi = ggml_cuda_dp4a(v.x, q8[l + 0], sumi);
-        sumi = ggml_cuda_dp4a(v.bq8_1, q8[l + 4], sumi);
+        sumi = ggml_cuda_dp4a(v.y, q8[l + 4], sumi);
     }
     return __half2float(bq4->d) * __low2float(bq8_1->ds) * sumi;
 }
