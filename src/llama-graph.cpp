@@ -611,10 +611,33 @@ void llm_graph_input_rs::set_input_rep(const llama_memory_recurrent_context * mc
     }
 }
 
-bool llm_graph_input_rs::can_reuse(const llm_graph_params & params) {
-    const auto * mctx = static_cast<const llama_memory_recurrent_context *>(params.mctx);
+bool llm_graph_input_rs::mamba_flush(int il, uint32_t window, const llama_ubatch & ubatch) const {
+    const auto * count = mctx->get_mamba_replay(il).count;
+    if (count) {
+        // Only ordinary decode uses a count tensor and folds on the last row.
+        // CPU writes finish synchronously. Do not read a device count here.
+        if (!count->data || ggml_backend_buffer_get_type(count->buffer) != ggml_backend_cpu_buffer_type()) {
+            return true;
+        }
+        const auto * h = (const int32_t *) count->data + head;
+        return std::any_of(h, h + ubatch.n_seqs, [window](int32_t n) { return n >= (int32_t) window - 1; });
+    }
+    // Verification folds the accepted history only on overflow. An exact fit stays buffered.
+    for (uint32_t s = 0; s < ubatch.n_seqs; ++s) {
+        const uint32_t h = mctx->get_mamba_rep(s);
+        if (h && h + ubatch.n_seq_tokens > window) {
+            return true;
+        }
+    }
+    return false;
+}
 
-    this->mctx = mctx;
+bool llm_graph_input_rs::can_reuse(const llm_graph_params & params) {
+    return can_reuse(params, static_cast<const llama_memory_recurrent_context *>(params.mctx));
+}
+
+bool llm_graph_input_rs::can_reuse(const llm_graph_params & params, const llama_memory_recurrent_context * cur) {
+    mctx = cur;
 
     bool res = true;
 
@@ -626,7 +649,15 @@ bool llm_graph_input_rs::can_reuse(const llm_graph_params & params) {
     res &= rs_z == mctx->get_rs_z();
     res &= rs_in_place == mctx->get_rs_in_place();
 
-    return res;
+    if (!res) {
+        return false;
+    }
+    for (const auto & [il, copy] : mamba_copies) {
+        if (copy != mamba_flush(il, params.cparams.ssm_replay_window, params.ubatch)) {
+            return false;
+        }
+    }
+    return true;
 }
 
 void llm_graph_input_cross_embd::set_input(const llama_ubatch * ubatch) {
@@ -1347,13 +1378,7 @@ bool llm_graph_input_mem_hybrid::can_reuse(const llm_graph_params & params) {
 
     res &= can_reuse_attn_mask(inp_attn->self_attn_mask, mctx->get_attn(), params.ubatch, params.cparams);
 
-    res &= inp_rs->s_copy->ne[0] == mctx->get_recr()->get_n_rs();
-
-    res &= inp_rs->s_copy_main->ne[0] == params.ubatch.n_seqs;
-
-    res &= inp_rs->head == mctx->get_recr()->get_head();
-    res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();
-    res &= inp_rs->rs_in_place == mctx->get_recr()->get_rs_in_place();
+    res &= inp_rs->can_reuse(params, mctx->get_recr());
 
     return res;
 }
@@ -1395,13 +1420,7 @@ bool llm_graph_input_mem_hybrid_k::can_reuse(const llm_graph_params & params) {
 
     res &= can_reuse_attn_mask(inp_attn->self_attn_mask, mctx->get_attn(), params.ubatch, params.cparams);
 
-    res &= inp_rs->s_copy->ne[0] == mctx->get_recr()->get_n_rs();
-
-    res &= inp_rs->s_copy_main->ne[0] == params.ubatch.n_seqs;
-
-    res &= inp_rs->head == mctx->get_recr()->get_head();
-    res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();
-    res &= inp_rs->rs_in_place == mctx->get_recr()->get_rs_in_place();
+    res &= inp_rs->can_reuse(params, mctx->get_recr());
 
     return res;
 }
@@ -1469,13 +1488,7 @@ bool llm_graph_input_mem_hybrid_iswa::can_reuse(const llm_graph_params & params)
 
     res &= can_reuse_attn_mask(inp_attn->self_attn_mask_swa, attn_ctx->get_swa(), params.ubatch, params.cparams);
 
-    res &= inp_rs->s_copy->ne[0] == mctx->get_recr()->get_n_rs();
-
-    res &= inp_rs->s_copy_main->ne[0] == params.ubatch.n_seqs;
-
-    res &= inp_rs->head == mctx->get_recr()->get_head();
-    res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();
-    res &= inp_rs->rs_in_place == mctx->get_recr()->get_rs_in_place();
+    res &= inp_rs->can_reuse(params, mctx->get_recr());
 
     return res;
 }
@@ -1557,13 +1570,7 @@ bool llm_graph_input_mem_hybrid_iswa_rel::can_reuse(const llm_graph_params & par
     res &= self_rel_pos_swa->ne[0] == attn_ctx->get_swa()->get_n_kv();
     res &= self_rel_pos_swa->ne[1] == params.ubatch.n_tokens;
 
-    res &= inp_rs->s_copy->ne[0] == mctx->get_recr()->get_n_rs();
-
-    res &= inp_rs->s_copy_main->ne[0] == params.ubatch.n_seqs;
-
-    res &= inp_rs->head == mctx->get_recr()->get_head();
-    res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();
-    res &= inp_rs->rs_in_place == mctx->get_recr()->get_rs_in_place();
+    res &= inp_rs->can_reuse(params, mctx->get_recr());
 
     return res;
 }

@@ -329,6 +329,10 @@ public:
     void set_input(const llama_ubatch * ubatch) override;
 
     bool can_reuse(const llm_graph_params & params) override;
+    bool can_reuse(const llm_graph_params & params, const llama_memory_recurrent_context * cur);
+
+    bool mamba_flush(int il, uint32_t window, const llama_ubatch & ubatch) const;
+    std::vector<std::pair<int, bool>> mamba_copies; // layer and copy decision for split checkpoints
 
     ggml_tensor * s_copy;  // I32 [n_rs]
 

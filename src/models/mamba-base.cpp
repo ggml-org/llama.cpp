@@ -158,7 +158,7 @@ ggml_tensor * llm_build_mamba_base::build_mamba2_replay(llm_graph_input_rs * inp
     const uint32_t window = cparams.ssm_replay_window;
 
     auto active = [&](ggml_tensor * cache) { return build_rs(inp, cache, cache->ne[0], n_seqs); };
-    auto * state = ggml_reshape_4d(ctx0, active(mctx->get_s_l(il)), B->ne[0], x->ne[0], x->ne[1], n_seqs);
+    auto * resident = ggml_reshape_4d(ctx0, active(mctx->get_s_l(il)), B->ne[0], x->ne[0], x->ne[1], n_seqs);
     ggml_tensor * features[] = {active(history.x), active(history.dt), active(history.b)};
     ggml_tensor * counts = nullptr;
     if (history.count) {
@@ -177,10 +177,11 @@ ggml_tensor * llm_build_mamba_base::build_mamba2_replay(llm_graph_input_rs * inp
     const bool rollback = inp->mamba_window > 0;
     const int64_t K = rollback ? std::min(n_tok, inp->n_pend) : 1;
     auto * indices = rollback ? inp->feature_dst : n_tok == 1 ? counts : nullptr;
+    auto * dt_sp = indices ? ggml_softplus(ctx0, dt) : nullptr;
     ggml_tensor * staged[3];
     if (indices) {
         const int64_t capacity = window + (rollback ? inp->n_pend : 0);
-        ggml_tensor * current[] = {x, ggml_softplus(ctx0, dt), B};
+        ggml_tensor * current[] = {x, dt_sp, B};
         for (int i = 0; i < 3; ++i) {
             auto * cache = features[i];
             auto * value = current[i];
@@ -193,7 +194,40 @@ ggml_tensor * llm_build_mamba_base::build_mamba2_replay(llm_graph_input_rs * inp
     }
     auto * h = rollback ? inp->rep_n : ggml_reshape_1d(ctx0, counts, n_seqs);
     auto * prior = !rollback && indices ? staged : features;
-    state = ggml_ssm_replay_checkpoint(ctx0, state, A, h, prior[0], prior[1], prior[2], window, n_tok);
+    auto checkpoint = [&](ggml_tensor * s) {
+        return ggml_ssm_replay_checkpoint(ctx0, s, A, h, prior[0], prior[1], prior[2], window, n_tok);
+    };
+    auto * state = checkpoint(resident);
+
+    // The ordinary scan computes softplus and the state update together on the backend of A.
+    // Offloading either separately changes the rounding, even with identical input rows.
+    const auto weights = ggml_backend_buffer_get_type(A->buffer);
+    auto * backend = backend_cpu;
+    for (int i = 0; i < ggml_backend_sched_get_n_backends(sched); ++i) {
+        auto * b = ggml_backend_sched_get_backend(sched, i);
+        if (ggml_backend_supports_buft(b, weights) && ggml_backend_supports_op(b, state)) {
+            backend = b;
+            break;
+        }
+    }
+    if (dt_sp) {
+        ggml_backend_sched_set_tensor_backend(sched, dt_sp, backend);
+    }
+    // A split checkpoint needs a round trip only when the fold writes S.
+    bool stage = !ggml_backend_supports_buft(backend, ggml_backend_buffer_get_type(mctx->get_s_l(il)->buffer));
+    if (stage && indices && inp->rs_in_place) {
+        stage = inp->mamba_flush(il, window, ubatch);
+        inp->mamba_copies.emplace_back(il, stage);
+    }
+    if (stage) {
+        auto * tmp = ggml_dup(ctx0, resident);
+        ggml_backend_sched_set_tensor_backend(sched, tmp, backend);
+        state = checkpoint(tmp);
+        // Prefill already writes the final state back below.
+        if (indices) {
+            ggml_build_forward_expand(gf, ggml_cpy(ctx0, state, resident));
+        }
+    }
     if (rollback && indices) {
         // A flush must read the accepted history before these candidate rows can overwrite it.
         ggml_build_forward_expand(gf, state);
@@ -212,7 +246,7 @@ ggml_tensor * llm_build_mamba_base::build_mamba2_replay(llm_graph_input_rs * inp
     // Match the ordinary prefill dispatch. Slot zero contains the final state.
     auto * out = ggml_ssm_scan(ctx0, state, x, dt, A, B, C, inp->active_ids, K);
     auto * final = ggml_view_1d(ctx0, out, ggml_nelements(state), offset);
-    ggml_build_forward_expand(gf, ggml_cpy(ctx0, final, state));
+    ggml_build_forward_expand(gf, ggml_cpy(ctx0, final, resident));
     if (counts) {
         auto * zeros = ggml_fill(ctx0, ggml_view_1d(ctx0, out, n_seqs, 0), 0);
         ggml_build_forward_expand(gf, ggml_cpy(ctx0, zeros, counts));
