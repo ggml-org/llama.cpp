@@ -20,6 +20,9 @@
 #include "ggml-backend.h"
 #include "ggml-cpp.h"
 
+#define GGML_COMMON_DECL_C
+#include "../ggml/src/ggml-common.h"
+
 #include <algorithm>
 #include <atomic>
 #include <array>
@@ -5825,6 +5828,105 @@ struct test_mul_mat_w4a4 : public test_mul_mat {
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
         return "MUL_MAT_W4A4";
+    }
+};
+
+static void set_scale_min_k4(int j, uint8_t sc, uint8_t m, uint8_t * scales) {
+    if (j < 4) {
+        scales[j]     = (scales[j]     & ~63) | (sc & 63);
+        scales[j + 4] = (scales[j + 4] & ~63) | (m  & 63);
+    } else {
+        scales[j + 4] = (sc & 0xF) | ((m & 0xF) << 4);
+        scales[j - 4] = (scales[j - 4] & 63) | ((sc >> 4) << 6);
+        scales[j]     = (scales[j]     & 63) | ((m  >> 4) << 6);
+    }
+}
+
+struct test_mul_mat_kquant_edge : public test_mul_mat {
+    test_mul_mat_kquant_edge(ggml_type type_a, int64_t m = 16, int64_t n = 4, int64_t k = QK_K)
+        : test_mul_mat(type_a, GGML_TYPE_F32, m, n, k, {1, 1}, {1, 1}) {
+        GGML_ASSERT(type_a == GGML_TYPE_Q4_K || type_a == GGML_TYPE_Q5_K);
+        GGML_ASSERT(k % QK_K == 0);
+    }
+
+    std::string vars() override {
+        return test_mul_mat::vars() + ",kquant_edge=1";
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "a") == 0) {
+                const int64_t n_blocks = ggml_nelements(t) / QK_K;
+                const int64_t blocks_per_row = t->ne[0] / QK_K;
+                std::vector<uint8_t> buf(ggml_nbytes(t), 0);
+
+                auto fill_scales = [&](int64_t r, uint8_t * scales, ggml_half * d, ggml_half * dmin) {
+                    const int64_t regime = r % 4;
+                    if (regime == 0) {
+                        *d    = ggml_fp32_to_fp16(0.25f);
+                        *dmin = ggml_fp32_to_fp16(0.125f);
+                        for (int j = 0; j < 8; j++) {
+                            if (j % 2 == 0) {
+                                set_scale_min_k4(j, 0, 0, scales);
+                            } else {
+                                set_scale_min_k4(j, (uint8_t) (3 + j), (uint8_t) (2 + j), scales);
+                            }
+                        }
+                    } else if (regime == 1) {
+                        *d    = ggml_fp32_to_fp16(0.5f);
+                        *dmin = ggml_fp32_to_fp16(0.25f);
+                        for (int j = 0; j < 8; j++) {
+                            if (j % 2 == 0) {
+                                set_scale_min_k4(j, 0, 20, scales);
+                            } else {
+                                set_scale_min_k4(j, 5, 2, scales);
+                            }
+                        }
+                    } else if (regime == 2) {
+                        // FP16 offset overflow using normal FP16 scale: dm/scale = 81920 > 65504
+                        *d    = ggml_fp32_to_fp16(6.103515625e-5f);
+                        *dmin = ggml_fp32_to_fp16(0.5f);
+                        for (int j = 0; j < 8; j++) {
+                            set_scale_min_k4(j, 1, 10, scales);
+                        }
+                    } else {
+                        *d    = ggml_fp32_to_fp16(0.5f);
+                        *dmin = ggml_fp32_to_fp16(0.0f);
+                        for (int j = 0; j < 8; j++) {
+                            set_scale_min_k4(j, 6, 0, scales);
+                        }
+                    }
+                };
+
+                if (type_a == GGML_TYPE_Q4_K) {
+                    block_q4_K * blocks = (block_q4_K *) buf.data();
+                    for (int64_t b = 0; b < n_blocks; b++) {
+                        for (int l = 0; l < QK_K / 2; l++) {
+                            const uint8_t lo = (uint8_t) ((l * 3 + b) & 0xF);
+                            const uint8_t hi = (uint8_t) ((l * 5 + b + 1) & 0xF);
+                            blocks[b].qs[l] = (uint8_t) (lo | (hi << 4));
+                        }
+                        fill_scales(b / blocks_per_row, blocks[b].scales, &blocks[b].d, &blocks[b].dmin);
+                    }
+                } else {
+                    block_q5_K * blocks = (block_q5_K *) buf.data();
+                    for (int64_t b = 0; b < n_blocks; b++) {
+                        for (int l = 0; l < QK_K / 2; l++) {
+                            const uint8_t lo = (uint8_t) ((l * 3 + b) & 0xF);
+                            const uint8_t hi = (uint8_t) ((l * 5 + b + 1) & 0xF);
+                            blocks[b].qs[l] = (uint8_t) (lo | (hi << 4));
+                        }
+                        for (int l = 0; l < QK_K / 8; l++) {
+                            blocks[b].qh[l] = (uint8_t) ((l * 17 + b) & 0xFF);
+                        }
+                        fill_scales(b / blocks_per_row, blocks[b].scales, &blocks[b].d, &blocks[b].dmin);
+                    }
+                }
+                ggml_backend_tensor_set(t, buf.data(), 0, buf.size());
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
     }
 };
 
@@ -11913,6 +12015,28 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     // sides of that boundary, including an odd row count above it for the row-pair tail.
     for (int64_t m : {6271, 6272, 6273}) {
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32, m, 2, 1024, { 1, 1 }, { 1, 1 }));
+    }
+
+    // Q4_K/Q5_K zero-scale and FP16 offset-overflow edge cases
+    for (ggml_type type_a : { GGML_TYPE_Q4_K, GGML_TYPE_Q5_K }) {
+        for (int n : { 1, 4 }) {
+            test_cases.emplace_back(new test_mul_mat_kquant_edge(type_a, 16, n, QK_K));
+        }
+    }
+
+    // Split boundary (max_elem_size = 65535) and multi-dim batch/broadcast cases for native antiquant types
+    for (ggml_type type_a : { GGML_TYPE_Q4_K, GGML_TYPE_Q5_K }) {
+        for (int64_t m : { 65535, 65536 }) {
+            test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, m, 2, QK_K, { 1, 1 }, { 1, 1 }));
+        }
+    }
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_IQ4_XS, GGML_TYPE_F32, 65536, 2, QK_K, { 1, 1 }, { 1, 1 }));
+    for (int64_t m : { 65535, 65536 }) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_IQ4_NL, GGML_TYPE_F32, m, 2, QK4_NL, { 1, 1 }, { 1, 1 }));
+    }
+    for (ggml_type type_a : { GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_IQ4_XS, GGML_TYPE_IQ4_NL }) {
+        test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 32, 4, QK_K, { 2, 3 }, { 2, 2 }));
+        test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 32, 4, QK_K, { 2, 1 }, { 1, 2 }));
     }
 
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_0, GGML_TYPE_F32, 2880, 32, 2880, {1, 1}, {1, 1}));

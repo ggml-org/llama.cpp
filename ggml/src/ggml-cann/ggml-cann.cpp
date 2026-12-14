@@ -1065,11 +1065,10 @@ static void ggml_backend_cann_transform_back_q8_0(const ggml_tensor * tensor, co
 }
 
 // Q4_K is affine (w = d*sc*q - dmin*m per 32-weight sub-block), so unlike
-// Q4_0/Q8_0 it needs an antiquant OFFSET array in addition to the scale array.
-// Transformed layout, all three regions contiguous:
-//   [ int4 quants: n/2 ][ f16 scale: (n/32)*2 ][ f16 offset: (n/32)*2 ]
-// That is 0.625 bytes/weight vs 0.5625 native, which is why
-// ggml_backend_cann_buffer_type_get_alloc_size needs a Q4_K case.
+// Q4_0/Q8_0 it needs an antiquant OFFSET array in addition to the scale array,
+// plus the 16-byte super-block header for exact transform_back():
+//   [ int4 quants: n/2 ][ f16 scale: (n/32)*2 ][ f16 offset: (n/32)*2 ][ 16B hdr: (n/256)*16 ]
+// Total is 176 bytes per 256 weights (0.6875 bytes/weight vs 0.5625 native).
 #define QK_K_GROUP 32
 
 static size_t ggml_cann_q4_k_quant_bytes(int64_t n_elems) {
@@ -1080,12 +1079,8 @@ static size_t ggml_cann_q4_k_scale_bytes(int64_t n_elems) {
     return (size_t) (n_elems / QK_K_GROUP) * sizeof(uint16_t);
 }
 
-// Bytes of original super-block header (d, dmin, scales[12]) kept per 256
-// weights so that transform_back can restore the block exactly. Without this,
-// d/dmin/scales are unrecoverable from f16 scale+offset alone (only their
-// products are), and ggml_backend_tensor_get would hand out garbage -- which is
-// not academic: ggml_backend_compare_graph_backend seeds the CPU reference by
-// reading tensors back out of the CANN buffer.
+// Original super-block header (d, dmin, scales[12]) kept per 256 weights so
+// transform_back() can restore the block verbatim.
 #define Q4_K_HDR_BYTES 16
 
 static size_t ggml_cann_q4_k_hdr_bytes(int64_t n_elems) {
@@ -1093,8 +1088,7 @@ static size_t ggml_cann_q4_k_hdr_bytes(int64_t n_elems) {
 }
 
 // Unpack the two 6-bit values (scale, min) for sub-block j of a Q4_K
-// super-block. Mirrors get_scale_min_k4() in ggml-quants.c:877 exactly; keep
-// them in sync.
+// super-block. Mirrors get_scale_min_k4() in ggml-quants.c.
 static inline void ggml_cann_q4_k_scale_min(int j, const uint8_t * q, uint8_t * d, uint8_t * m) {
     if (j < 4) {
         *d = q[j] & 63;
@@ -1103,6 +1097,64 @@ static inline void ggml_cann_q4_k_scale_min(int j, const uint8_t * q, uint8_t * 
         *d = (q[j + 4] & 0xF) | ((q[j - 4] >> 6) << 4);
         *m = (q[j + 4] >> 4) | ((q[j - 0] >> 6) << 4);
     }
+}
+
+// Encode a constant weight c as (0 + offset) * scale with both values finite in FP16.
+static inline void ggml_cann_fp16_const_scale_offset(float c, float * out_scale, float * out_offset) {
+    constexpr float k_fp16_max        = 65504.0f;
+    constexpr float k_fp16_min_normal = 6.103515625e-5f;
+
+    if (c == 0.0f) {
+        *out_scale  = 0.0f;
+        *out_offset = 0.0f;
+    } else if (fabsf(c) > k_fp16_max) {
+        *out_scale  = 64.0f;
+        *out_offset = std::clamp(c / 64.0f, -k_fp16_max, k_fp16_max);
+    } else if (fabsf(c) < k_fp16_min_normal) {
+        *out_scale  = 1.0f / 1024.0f;
+        *out_offset = c * 1024.0f;
+    } else {
+        *out_scale  = 1.0f;
+        *out_offset = c;
+    }
+}
+
+// Convert affine sub-block parameters (w = scale * q - dm, q = s + q_bias) into
+// aclnnWeightQuantBatchMatmulV2 parameters: w = (s + offset) * scale.
+static inline void ggml_cann_kquant_subblock_params(
+        float scale, float dm, float q_bias, uint8_t q_zero,
+        uint8_t * q_subblock, float * out_scale, float * out_offset) {
+    constexpr float k_fp16_max = 65504.0f;
+
+    if (scale == 0.0f) {
+        if (dm == 0.0f) {
+            // Keep quants untouched when both scale and min are zero so transform_back stays bit-exact.
+            *out_scale  = 0.0f;
+            *out_offset = 0.0f;
+        } else {
+            for (int l = 0; l < QK_K_GROUP; l++) {
+                q_subblock[l] = q_zero;
+            }
+            ggml_cann_fp16_const_scale_offset(-dm, out_scale, out_offset);
+        }
+        return;
+    }
+
+    const float offset = q_bias - dm / scale;
+    if (!(fabsf(offset) <= k_fp16_max)) {
+        // |dm/scale| > k_fp16_max implies scale*q is at most ~1 FP16 ULP of -dm; fold into sub-block mean.
+        float q_sum = 0.0f;
+        for (int l = 0; l < QK_K_GROUP; l++) {
+            q_sum += (float) q_subblock[l];
+            q_subblock[l] = q_zero;
+        }
+        const float mean_w = scale * (q_sum / (float) QK_K_GROUP) - dm;
+        ggml_cann_fp16_const_scale_offset(mean_w, out_scale, out_offset);
+        return;
+    }
+
+    *out_scale  = std::clamp(scale, -k_fp16_max, k_fp16_max);
+    *out_offset = offset;
 }
 
 /**
@@ -1143,10 +1195,7 @@ static void ggml_backend_cann_transform_q4_k(const ggml_tensor * tensor, const v
         memcpy(hdr_offset + i * Q4_K_HDR_BYTES + 2, &sb->dmin, sizeof(ggml_half));
         memcpy(hdr_offset + i * Q4_K_HDR_BYTES + 4, sb->scales, K_SCALE_SIZE);
 
-        // Unpack quants in sequential weight order. Q4_K packs each 64-weight
-        // half as 32 bytes: low nibbles are weights 0..31, high nibbles are
-        // weights 32..63 (ggml-quants.c:1539-1546). This differs from Q4_0's
-        // 16/16 split, so the loop cannot be copied from the Q4_0 transform.
+        // Unpack 64-weight chunks (low nibbles = 0..31, high nibbles = 32..63).
         {
             const uint8_t * q = sb->qs;
             int             w = 0;
@@ -1166,35 +1215,13 @@ static void ggml_backend_cann_transform_q4_k(const ggml_tensor * tensor, const v
             uint8_t sc, m;
             ggml_cann_q4_k_scale_min(j, sb->scales, &sc, &m);
 
-            float scale = d * (float) sc;
-            float dm    = dmin * (float) m;
+            float out_scale  = 0.0f;
+            float out_offset = 0.0f;
+            ggml_cann_kquant_subblock_params(d * (float) sc, dmin * (float) m, 8.0f, 8,
+                                             q_unsigned + j * QK_K_GROUP, &out_scale, &out_offset);
 
-            // Signed int4 stores s = q - 8, so the target is
-            //   w = d*sc*q - dmin*m = scale*(s + 8) - dm
-            // aclnnWeightQuantBatchMatmulV2 antiquantises as
-            //   w = (weight + antiquantOffset) * antiquantScale
-            // (measured: assuming w = scale*s + offset instead gave NMSE
-            // 1e-2..5e-2 on every q4_K case, which is this formula's error term
-            // (8*scale - dm)*(scale - 1); with the form below it passes).
-            // Hence offset = 8 - dm/scale, which needs the scale==0 guard below.
-            float offset = 8.0f - dm / scale;
-
-            // scale == 0 (sc == 0) means every weight in this sub-block equals
-            // -dm; ggml's quantizer explicitly skips these (ggml-quants.c:1508).
-            // The quants are then free, so pin them to s = 0 and carry the
-            // constant in the offset: (0 + -dm) * 1 == -dm. This also avoids the
-            // division above. The same guard covers an offset that would exceed
-            // f16 range, where dm/scale is too large to represent.
-            if (scale == 0.0f || !(fabsf(offset) < 60000.0f)) {
-                for (int l = 0; l < QK_K_GROUP; l++) {
-                    q_unsigned[j * QK_K_GROUP + l] = 8;  // s = 0
-                }
-                scale  = 1.0f;
-                offset = -dm;
-            }
-
-            scale_offset[i * (QK_K / QK_K_GROUP) + j]  = ggml_fp32_to_fp16(scale);
-            offset_offset[i * (QK_K / QK_K_GROUP) + j] = ggml_fp32_to_fp16(offset);
+            scale_offset[i * (QK_K / QK_K_GROUP) + j]  = ggml_fp32_to_fp16(out_scale);
+            offset_offset[i * (QK_K / QK_K_GROUP) + j] = ggml_fp32_to_fp16(out_offset);
         }
 
         // pack 2 weights per byte, low nibble = even index (same order the
@@ -1214,10 +1241,8 @@ static void ggml_backend_cann_transform_q4_k(const ggml_tensor * tensor, const v
 /**
  * @brief Transform CANN processed data back into quantized Q4_K format.
  *
- * Only needed so get_tensor() on a Q4_K weight round-trips. The scale/min
- * 6-bit packing cannot be recovered exactly from f16 scale+offset, so this
- * reconstructs the quants and leaves the super-block scales as recovered
- * approximations.
+ * Restores d, dmin, and packed 6-bit scales verbatim from the preserved
+ * 16-byte super-block header, and repacks the signed int4 quants.
  *
  * @param tensor Pointer to the tensor information.
  * @param src Pointer to the source buffer containing transformed data.
@@ -1282,8 +1307,8 @@ static size_t ggml_cann_int8_quant_bytes(int64_t n_elems) {
  * @brief Transform quantized Q5_K tensor data for CANN processing.
  *
  * Q5_K is affine per 32-weight sub-block with 5-bit quants:
- *   w = d*sc_j*q - dmin*m_j,  q in 0..31  (ggml-quants.c:1743-1752)
- * Stored as int8 s = q - 16, so with the op's (weight + offset) * scale rule:
+ *   w = d*sc_j*q - dmin*m_j,  q in 0..31
+ * Stored as int8 s = q - 16, so with (weight + offset) * scale:
  *   scale_j = d*sc_j,  offset_j = 16 - (dmin*m_j)/scale_j
  */
 static void ggml_backend_cann_transform_q5_k(const ggml_tensor * tensor, const void * src, void * dst) {
@@ -1334,21 +1359,13 @@ static void ggml_backend_cann_transform_q5_k(const ggml_tensor * tensor, const v
             uint8_t sc, m;
             ggml_cann_q4_k_scale_min(j, sb->scales, &sc, &m);
 
-            float scale  = d * (float) sc;
-            float dm     = dmin * (float) m;
-            float offset = 16.0f - dm / scale;
+            float out_scale  = 0.0f;
+            float out_offset = 0.0f;
+            ggml_cann_kquant_subblock_params(d * (float) sc, dmin * (float) m, 16.0f, 16,
+                                             q_unsigned + j * QK_K_GROUP, &out_scale, &out_offset);
 
-            if (scale == 0.0f || !(fabsf(offset) < 60000.0f)) {
-                // constant sub-block (= -dm); see the Q4_K equivalent
-                for (int l = 0; l < QK_K_GROUP; l++) {
-                    q_unsigned[j * QK_K_GROUP + l] = 16;  // s = 0
-                }
-                scale  = 1.0f;
-                offset = -dm;
-            }
-
-            scale_offset[i * (QK_K / QK_K_GROUP) + j]  = ggml_fp32_to_fp16(scale);
-            offset_offset[i * (QK_K / QK_K_GROUP) + j] = ggml_fp32_to_fp16(offset);
+            scale_offset[i * (QK_K / QK_K_GROUP) + j]  = ggml_fp32_to_fp16(out_scale);
+            offset_offset[i * (QK_K / QK_K_GROUP) + j] = ggml_fp32_to_fp16(out_offset);
         }
 
         for (int l = 0; l < QK_K; l++) {
@@ -1740,9 +1757,9 @@ static bool need_transform(ggml_type type) {
 /**
  * @brief Size of a quantized tensor after ggml_backend_cann_transform().
  *
- * Q4_0 and Q8_0 transform to exactly their native size, which is why the
- * allocator never had to care. Q4_K does not: it gains a second (offset) array,
- * so 0.625 bytes/weight against 0.5625 native. Returns 0 for types that are not
+ * Q4_0 and Q8_0 transform to their native sizes. Q4_K adds an offset array and
+ * 16-byte super-block header, totaling 176 bytes per 256 weights (0.6875
+ * bytes/weight vs 0.5625 native). Returns 0 for types that are not
  * transformed.
  */
 static size_t ggml_cann_transformed_size(ggml_type type, int64_t n_elems) {
@@ -2039,14 +2056,20 @@ static void ggml_backend_cann_buffer_get_tensor(ggml_backend_buffer_t buffer,
     if (!need_transform(tensor->type)) {
         ACL_CHECK(aclrtMemcpy(data, size, (char *) tensor->data + offset, size, ACL_MEMCPY_DEVICE_TO_HOST));
     } else {
-        // The transformed layout can exceed ggml_nbytes (Q4_K keeps extra
-        // scale/offset/header regions past that point), so read back the full
-        // transformed size or transform_back sees uninitialized memory.
-        const size_t xfrm_size = std::max(size, ggml_cann_transformed_size(tensor->type, ggml_nelements(tensor)));
+        // Read the full transformed layout from device so transform_back sees
+        // all trailing scale/offset/header regions even on partial reads.
+        const size_t nbytes    = ggml_nbytes(tensor);
+        const size_t xfrm_size = std::max(nbytes, ggml_cann_transformed_size(tensor->type, ggml_nelements(tensor)));
         void *       transform_buffer = malloc(xfrm_size);
-        ACL_CHECK(aclrtMemcpy(transform_buffer, xfrm_size, (char *) tensor->data + offset, xfrm_size,
-                              ACL_MEMCPY_DEVICE_TO_HOST));
-        ggml_backend_cann_transform_back(tensor, transform_buffer, data);
+        ACL_CHECK(aclrtMemcpy(transform_buffer, xfrm_size, tensor->data, xfrm_size, ACL_MEMCPY_DEVICE_TO_HOST));
+        if (offset == 0 && size == nbytes) {
+            ggml_backend_cann_transform_back(tensor, transform_buffer, data);
+        } else {
+            GGML_ASSERT(offset + size <= nbytes);
+            std::vector<uint8_t> host_buffer(nbytes);
+            ggml_backend_cann_transform_back(tensor, transform_buffer, host_buffer.data());
+            memcpy(data, host_buffer.data() + offset, size);
+        }
         free(transform_buffer);
     }
 }
@@ -2075,8 +2098,12 @@ static bool ggml_backend_cann_buffer_cpy_tensor(ggml_backend_buffer_t buffer,
     ggml_backend_cann_buffer_context * dst_ctx = (ggml_backend_cann_buffer_context *) buffer->context;
 
     size_t memcpy_size = ggml_nbytes(src);
+    if (need_transform(src->type)) {
+        memcpy_size = std::max(memcpy_size, ggml_cann_transformed_size(src->type, ggml_nelements(src)));
+    }
     // Same device.
     if (src_ctx->device == dst_ctx->device) {
+        ggml_cann_set_device(dst_ctx->device);
         ACL_CHECK(aclrtMemcpy((char *) dst->data, memcpy_size, (const char *) src->data, memcpy_size,
                                 ACL_MEMCPY_DEVICE_TO_DEVICE));
         return true;
@@ -2096,6 +2123,7 @@ static bool ggml_backend_cann_buffer_cpy_tensor(ggml_backend_buffer_t buffer,
             return true;
         }
     }
+    return false;
 }
 
 /**
@@ -2827,6 +2855,9 @@ static bool ggml_backend_cann_cpy_tensor_async(ggml_backend_t      backend_src,
     ggml_backend_cann_context * cann_ctx_dst = (ggml_backend_cann_context *) backend_dst->context;
 
     size_t copy_size = ggml_nbytes(dst);
+    if (need_transform(dst->type)) {
+        copy_size = std::max(copy_size, ggml_cann_transformed_size(dst->type, ggml_nelements(dst)));
+    }
     if (copy_size == 0) {
         return true;
     }
@@ -3139,32 +3170,20 @@ static bool ggml_backend_cann_supports_op(ggml_backend_dev_t dev, const ggml_ten
                     case GGML_TYPE_Q6_K:
                     case GGML_TYPE_Q3_K:
                     case GGML_TYPE_IQ3_S:
-        case GGML_TYPE_Q4_1:
-        case GGML_TYPE_Q5_0:
-        case GGML_TYPE_Q5_1:
-        case GGML_TYPE_Q2_K:
-        case GGML_TYPE_IQ1_S:
-        case GGML_TYPE_IQ1_M:
-        case GGML_TYPE_IQ2_XXS:
-        case GGML_TYPE_IQ2_XS:
-        case GGML_TYPE_IQ2_S:
-        case GGML_TYPE_IQ3_XXS:
+                    case GGML_TYPE_Q4_1:
+                    case GGML_TYPE_Q5_0:
+                    case GGML_TYPE_Q5_1:
+                    case GGML_TYPE_Q2_K:
+                    case GGML_TYPE_IQ1_S:
+                    case GGML_TYPE_IQ1_M:
+                    case GGML_TYPE_IQ2_XXS:
+                    case GGML_TYPE_IQ2_XS:
+                    case GGML_TYPE_IQ2_S:
+                    case GGML_TYPE_IQ3_XXS:
 #ifdef ASCEND_310P
                         return false;
 #else
-                        // Per-16-scale and codebook formats cannot use the
-                        // antiquant path (it requires groupSize >= 32), so they are
-                        // dequantised to f16 at upload and use the fp matmul.
-                        // 2D only: that path does not broadcast. Keep this case
-                        // separate from the group below, which has a laxer
-                        // condition.
-                        // ggml_cann_mul_mat_dequant_f16 is strictly 2D and does
-                        // NOT broadcast, so src1 and dst must be 2D as well -
-                        // not just the weight. Checking only the weight let the
-                        // broadcast cases (nr=[2,1] / nr=[1,2]) through, where
-                        // it computed the first batch slice and silently
-                        // returned wrong values for the rest: 12 test-backend-ops
-                        // failures with NMSE ~0.7-3.2.
+                        // Upload-time f16 dequant path uses 2D aclnnMm without batch broadcast.
                         return ggml_is_contiguous(op->src[0]) && ggml_is_contiguous(op->src[1]) &&
                                op->src[0]->ne[0] % ggml_blck_size(op->src[0]->type) == 0 &&
                                op->src[0]->ne[2] == 1 && op->src[0]->ne[3] == 1 &&
@@ -3178,10 +3197,6 @@ static bool ggml_backend_cann_supports_op(ggml_backend_dev_t dev, const ggml_ten
 #ifdef ASCEND_310P
                         return false;
 #else
-                        // Affine/codebook antiquant via aclnnWeightQuantBatchMatmulV2.
-                        // Use the type's own block size, not QK_K: IQ4_NL blocks are
-                        // 32 wide, so hardcoding 256 rejects every IQ4_NL weight in
-                        // models whose row size is not a multiple of 256.
                         return ggml_is_contiguous(op->src[0]) && ggml_is_contiguous(op->src[1]) &&
                                op->src[0]->ne[0] % ggml_blck_size(op->src[0]->type) == 0;
 #endif

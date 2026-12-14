@@ -2243,25 +2243,26 @@ static void ggml_cann_mul_mat_quant(ggml_backend_cann_context & ctx, ggml_tensor
     // Matrix multiplication uses HW dims.
     // HC is regarded as batch.
     // weight need transpose.
-    float weight_elem_size;
-    if (type == GGML_TYPE_Q4_0 || type == GGML_TYPE_Q4_K) {
+    const bool is_int4 = (type == GGML_TYPE_Q4_0 || type == GGML_TYPE_Q4_K);
+    float      weight_elem_size;
+    if (is_int4) {
         weight_elem_size = float(sizeof(uint8_t)) / 2;
     } else if (type == GGML_TYPE_Q8_0 || type == GGML_TYPE_Q5_K || type == GGML_TYPE_IQ4_XS || type == GGML_TYPE_IQ4_NL) {
         weight_elem_size = float(sizeof(uint8_t));
     } else {
-        GGML_ABORT("Only support Q4_0, Q8_0, Q4_K, Q5_K and IQ4_XS MUL_MAT");
+        GGML_ABORT("Only support Q4_0, Q8_0, Q4_K, Q5_K, IQ4_XS and IQ4_NL MUL_MAT");
     }
 
-    // Affine formats carry an antiquant offset array after the scales. Q4_0,
-    // Q8_0 and IQ4_XS are symmetric (IQ4_XS because its codebook values are
-    // stored directly as int8), so they pass nullptr for the offset.
+    // Affine formats carry an antiquant offset array after the scales.
+    // Symmetric types (Q4_0, Q8_0, IQ4_XS, IQ4_NL) pass nullptr for the offset.
     const bool has_antiquant_offset = (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K);
     float  weight_nb[]   = { src0->ne[0] * weight_elem_size, weight_elem_size };
-    size_t weight_stride = src0->ne[1] * src0->ne[0] * weight_elem_size;
+    size_t weight_stride = is_int4 ? ((size_t) src0->ne[1] * ((size_t) src0->ne[0] / 2))
+                                   : ((size_t) src0->ne[1] * (size_t) src0->ne[0]);
     size_t weight_size   = weight_stride * src0->ne[2] * src0->ne[3];
 
     // scale stored at the end of weight. Also need transpose.
-    // Q4_0, Q8_0 and Q4_K all group by 32, so QK8_0 is the right divisor for all.
+    // All native antiquant types here group by 32 (QK8_0).
     size_t scale_elem_size = sizeof(uint16_t);
     size_t scale_nb[]      = { src0->ne[0] / QK8_0 * scale_elem_size, scale_elem_size };
     size_t scale_stride    = src0->ne[1] * src0->ne[0] / QK8_0 * scale_elem_size;
@@ -2305,7 +2306,7 @@ static void ggml_cann_mul_mat_quant(ggml_backend_cann_context & ctx, ggml_tensor
 
     // aclnn
     int64_t              max_elem_size = 65535;
-    int64_t              split_size    = (src0->ne[1] / max_elem_size) + 1;
+    int64_t              split_size    = (src0->ne[1] + max_elem_size - 1) / max_elem_size;
     ggml_cann_pool_alloc workspace_allocator(ctx.pool());
     for (int64_t n1 = 0; n1 < src1->ne[3]; n1++) {
         for (int64_t c1 = 0; c1 < src1->ne[2]; c1++) {
@@ -2373,14 +2374,13 @@ static void ggml_cann_mul_mat_quant(ggml_backend_cann_context & ctx, ggml_tensor
 
             // other splits
             for (int64_t split = 1; split < split_size; split++) {
-                weight_ne_offset += weight_elem_size * weight_ne[0] * weight_ne[1];
+                weight_ne_offset += is_int4 ? (weight_ne[0] * (weight_ne[1] / 2)) : (weight_ne[0] * weight_ne[1]);
                 weight_ne[0] =
                     max_elem_size * (split + 1) > src0->ne[1] ? src0->ne[1] - (max_elem_size * split) : max_elem_size;
                 scale_ne_offset += scale_elem_size * scale_ne[0] * scale_ne[1];
                 scale_ne[0] = weight_ne[0];
                 // Advance by rows: output_buffer is strided [dst->ne[0], dst->ne[1]],
-                // so split k starts at row k*max_elem_size. Advancing by a whole
-                // block is only equivalent when dst->ne[1] == 1.
+                // so split k starts at row k*max_elem_size.
                 output_ne_offset += output_elem_size * output_ne[0];
                 output_ne[0] = weight_ne[0];
 
@@ -2432,16 +2432,12 @@ static void ggml_cann_mul_mat_quant(ggml_backend_cann_context & ctx, ggml_tensor
 
 
 /**
- * @brief Matmul for a tensor whose weights were dequantised to f16 at upload.
+ * @brief Matmul for a tensor whose weights were dequantized to f16 at upload.
  *
- * Used by Q6_K, whose per-16 scales rule out aclnnWeightQuantBatchMatmulV2
- * (see ops/probe_groupsize.cpp). The ggml tensor still reports its quantized
- * type, so tensor->nb describes the BLOCK layout and cannot be used -- the
- * weight tensor is built from explicit f16 strides over the dequantised region
- * that ggml_backend_cann_transform_q6_k wrote at the start of the buffer.
- *
- * Restricted to the 2D case, which is what supports_op allows; LLM weight
- * matmuls are all 2D.
+ * Used for quantized formats that require groupSize < 32 or codebook lookups
+ * unsupported by aclnnWeightQuantBatchMatmulV2. Explicit f16 strides point at
+ * the dequantized prefix written by ggml_backend_cann_transform_dequant_f16.
+ * Restricted to 2D inputs, matching supports_op.
  */
 static void ggml_cann_mul_mat_dequant_f16(ggml_backend_cann_context & ctx, ggml_tensor * dst) {
     ggml_tensor * src0 = dst->src[0];  // weight: f16 payload in a quantized-typed tensor
