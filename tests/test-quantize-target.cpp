@@ -335,7 +335,7 @@ struct probe_scores {
 
 static std::map<std::string, probe_scores> measured_scores(const quant_run & run) {
     std::map<std::string, probe_scores> scores;
-    const std::string tag = "measured score: ";
+    const std::string tag = "score: ";
     for (size_t pos = run.log.find(tag); pos != std::string::npos; pos = run.log.find(tag, pos + 1)) {
         char name[256];
         char type[32];
