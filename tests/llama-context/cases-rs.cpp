@@ -561,6 +561,39 @@ struct case_tree_verify : ctx_test {
         opts.n_rs_seq = 4;
         opts.kv_unified = 1;
 
+        // Match the accepted path's physical KV cells in both ordinary controls.
+        auto reserve_path_slots = [&](llama_context * ctx) {
+            if (!decode_gen(ctx, n_vocab, 1, 0, 6)) {
+                return false;
+            }
+            auto mem = llama_get_memory(ctx);
+            for (int node : path) {
+                if (!llama_memory_seq_rm(mem, 1, node, node + 1)) {
+                    return false;
+                }
+            }
+            return true;
+        };
+
+        // Decode the same path one token at a time to measure ordinary batching variation.
+        std::vector<float> single;
+        {
+            auto ctx = mr.ctx(opts);
+            CTX_REQUIRE(ctx && decode_gen(ctx.get(), n_vocab, 0, 0, root), "single-token prefix decode failed");
+            CTX_REQUIRE(reserve_path_slots(ctx.get()), "could not reserve single-token KV slots");
+            llama_pos pos = root;
+            for (int node : path) {
+                CTX_REQUIRE(decode_one(ctx.get(), gen_token(n_vocab, 0, root + node), pos), "single-token path decode failed");
+                ++pos;
+            }
+            CTX_REQUIRE(get_current_logits(ctx.get(), single), "missing single-token endpoint logits");
+            CTX_REQUIRE(llama_memory_seq_rm(llama_get_memory(ctx.get()), 1, 0, -1), "could not release single-token reference sequence");
+            CTX_REQUIRE(decode_one(ctx.get(), gen_token(n_vocab, 0, 20), pos), "single-token continuation decode failed");
+            std::vector<float> continuation;
+            CTX_REQUIRE(get_current_logits(ctx.get(), continuation), "missing single-token continuation logits");
+            single.insert(single.end(), continuation.begin(), continuation.end());
+        }
+
         // Compare the endpoint and the first ordinary token after it. A second pass changes
         // the rejected sibling and its child to test that neither affects the committed path.
         std::vector<float> causal[2], tree[2];
@@ -570,12 +603,7 @@ struct case_tree_verify : ctx_test {
                 CTX_REQUIRE(ctx && decode_gen(ctx.get(), n_vocab, 0, 0, root), "tree prefix decode failed");
                 auto mem = llama_get_memory(ctx.get());
                 if (!branched) {
-                    // Leave holes at KV cells 0, 2, 3 relative to the root so ordinary decoding
-                    // uses the same physical cells and attention reduction order as the tree.
-                    CTX_REQUIRE(decode_gen(ctx.get(), n_vocab, 1, 0, 6), "could not reserve reference KV slots");
-                    for (int i : path) {
-                        CTX_REQUIRE(llama_memory_seq_rm(mem, 1, i, i + 1), "could not release reference KV slot");
-                    }
+                    CTX_REQUIRE(reserve_path_slots(ctx.get()), "could not reserve causal reference KV slots");
                 }
                 common_batch batch(ctx.get());
                 for (int i = 0; i < 5; ++i) {
@@ -612,8 +640,12 @@ struct case_tree_verify : ctx_test {
             CTX_REQUIRE(std::isfinite(padding), "non-finite causal reference");
             CTX_REQUIRE(error(tree[0], tree[1]) <= padding + NMSE_THRESHOLD, "rejected siblings changed the accepted path");
             for (int changed = 0; changed < 2; ++changed) {
-                CTX_REQUIRE(error(causal[changed], tree[changed]) <= padding + NMSE_THRESHOLD,
-                        "tree logits differ from the ordinary chain at output " + std::to_string(offset / n_vocab));
+                const double batching = error(causal[changed], single);
+                const double observed = error(causal[changed], tree[changed]);
+                const double limit = std::max(padding, batching) + NMSE_THRESHOLD;
+                CTX_REQUIRE(std::isfinite(batching) && observed <= limit,
+                        string_format("tree %s (changed=%d) NMSE %.9g, limit %.9g (ordinary batch/single %.9g, padding %.9g)",
+                                offset == 0 ? "endpoint" : "continuation", changed, observed, limit, batching, padding));
             }
         }
         return case_result::pass();
