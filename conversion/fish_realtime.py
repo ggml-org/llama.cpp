@@ -44,12 +44,6 @@ def _load_fish_realtime_hparams(dir_model: Path) -> dict[str, Any]:
 class FishRealtimeThinkerTextModel(Qwen3_5MoeTextModel):
     model_arch = gguf.MODEL_ARCH.QWEN35MOE
 
-    @classmethod
-    def filter_tensors(cls, item: tuple[str, Callable[[], Tensor]]) -> tuple[str, Callable[[], Tensor]] | None:
-        if item[0].startswith("audio_encoder."):
-            return None
-        return super().filter_tensors(item)
-
 
 @ModelBase.register("FishRealtimeThinkerModel")
 @ModelBase.example("fishaudio/realtime1-mini-thinker")
