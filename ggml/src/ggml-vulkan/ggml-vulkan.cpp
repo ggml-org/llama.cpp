@@ -6743,9 +6743,7 @@ void ggml_vk_instance_init() {
 
         ggml_vk_print_gpu_info(i);
     }
-#ifdef GGML_VULKAN_CODEGEN
     GGML_LOG_DEBUG("ggml_vulkan: codegen: %s (shaderc)\n", ggml_vk_codegen_enabled(nullptr) ? "on" : "off");
-#endif
 
     vk_instance.multi_device = host_buffer_import_count > 1 && vk_instance.device_host_buffer_import[0];
 }
@@ -8591,19 +8589,14 @@ static void ggml_vk_mul_mat_vec_q_f16(ggml_backend_vk_context * ctx, vk_context&
 
     vk_subbuffer d_F0 = d_D;
     vk_subbuffer d_F1 = d_D;
-#ifdef GGML_VULKAN_CODEGEN
     if (ctx->epilogue) {
         GGML_ASSERT(!swap_inputs);
         GGML_ASSERT(ctx->epilogue->anchor_pipeline == dmmv.get());
         dmmv = ctx->epilogue->pipeline;
-    } else
-#endif
-    {
-#ifdef GGML_VULKAN_CODEGEN
+    } else {
         if (vk_pipeline recompiled = ggml_vk_codegen_recompiled_pipeline(ctx->device, dmmv)) {
             dmmv = recompiled;
         }
-#endif
         if (ctx->num_additional_fused_ops > 0) {
             const ggml_tensor * add = cgraph->nodes[node_idx + 1];
             const ggml_tensor * bias = add->src[0] == dst ? add->src[1] : add->src[0];
@@ -9827,12 +9820,10 @@ static void ggml_vk_mul_mat_vec_id_q_f16(ggml_backend_vk_context * ctx, vk_conte
         if (quantize_y) {
             ggml_pipeline_request_descriptor_sets(ctx, to_q8_1, 1);
         }
-#ifdef GGML_VULKAN_CODEGEN
         if (ctx->epilogue) {
             GGML_ASSERT(ctx->epilogue->anchor_pipeline == dmmv.get());
             dmmv = ctx->epilogue->pipeline;
         }
-#endif
         ggml_pipeline_request_descriptor_sets(ctx, dmmv, nei1);
     }
 
@@ -12043,7 +12034,6 @@ static void ggml_vk_op_f32(ggml_backend_vk_context * ctx, vk_context& subctx, co
         GGML_ABORT("fatal error");
     }
 
-#ifdef GGML_VULKAN_CODEGEN
     vk_epilogue * epilogue = ctx->epilogue && ctx->epilogue->anchor == dst ? ctx->epilogue : nullptr;
     if (epilogue) {
         GGML_ASSERT(epilogue->anchor_pipeline == pipeline.get());
@@ -12053,7 +12043,6 @@ static void ggml_vk_op_f32(ggml_backend_vk_context * ctx, vk_context& subctx, co
             pipeline = recompiled;
         }
     }
-#endif
 
     ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
 
@@ -17337,14 +17326,12 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
 
     int last_node = cgraph->n_nodes - 1;
 
-#ifdef GGML_VULKAN_CODEGEN
     if (ggml_vk_codegen_enabled(ctx->device)) {
         if (!ctx->epilogue_cache) {
             ctx->epilogue_cache = std::make_shared<vk_epilogue_cache>();
         }
         ctx->graph_epilogues = &ctx->epilogue_cache->get(cgraph->uid, cgraph->n_nodes);
     }
-#endif
 
     // If the last op in the cgraph isn't backend GPU, the command buffer doesn't get closed properly
     while (last_node > 0 && (ggml_vk_is_empty(cgraph->nodes[last_node]) || ((cgraph->nodes[last_node]->flags & GGML_TENSOR_FLAG_COMPUTE) == 0))) {
@@ -17490,15 +17477,10 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         const char *fusion_string {};
         ctx->epilogue = nullptr;
         if (!ctx->device->disable_fusion) {
-#ifdef GGML_VULKAN_CODEGEN
             // Generated epilogues take precedence over the hand-written fusions they overlap with.
             const bool fused_epilogue = ggml_vk_fuse_epilogue(ctx, cgraph, i);
-#else
-            const bool fused_epilogue = false;
-#endif
             uint32_t num_adds = fused_epilogue ? 0 : ggml_vk_fuse_multi_add(ctx, cgraph, i);
             if (fused_epilogue) {
-#ifdef GGML_VULKAN_CODEGEN
                 const vk_epilogue & epilogue = *ctx->epilogue;
                 fusion_string = (vk_perf_logger_enabled || ctx->device->fusion_stats_enabled.load(std::memory_order_relaxed)) ?
                                 ggml_vk_codegen_name(cgraph->nodes[i], epilogue) : "EPILOGUE";
@@ -17506,7 +17488,6 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 for (const vk_epilogue_branch & branch : epilogue.branches) {
                     ctx->fused_ops_write_mask |= 1u << branch.out_node;
                 }
-#endif
             } else if (num_adds) {
                 ctx->num_additional_fused_ops = num_adds - 1;
                 fusion_string = "MULTI_ADD";
@@ -17902,9 +17883,7 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
     std::vector<ggml_tensor *> new_order;
     std::vector<bool> used(graph->n_nodes, false);
 
-#ifdef GGML_VULKAN_CODEGEN
     const vk_epilogue_planner epilogue_planner(ctx, graph, is_src_of);
-#endif
     std::set<ggml_tensor *> used_node_set;
 
     int first_unused = 0;
@@ -18039,7 +18018,6 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
         // This first pass only grabs "real" (non-view nodes). Second pass grabs view nodes.
         // The goal is to not interleave real and view nodes in a way that breaks fusion.
         const int NUM_TO_CHECK = 20;
-#ifdef GGML_VULKAN_CODEGEN
         // Returns false if the anchor should wait for a later set.
         auto const &place_epilogue = [&](int anchor) {
             const vk_epilogue_planner::result r = epilogue_planner.plan(anchor, { used, current_set, first_unused });
@@ -18056,7 +18034,6 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
             return true;
         };
         place_epilogue(first_unused);
-#endif
         for (int j = first_unused+1; j < std::min(first_unused + NUM_TO_CHECK, graph->n_nodes); ++j) {
             if (used[j]) {
                 continue;
@@ -18108,12 +18085,10 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
             }
             if (ok) {
                 current_set.push_back(j);
-#ifdef GGML_VULKAN_CODEGEN
                 if (!place_epilogue(j)) {
                     current_set.pop_back();
                     continue;
                 }
-#endif
 
                 int rope_idx = j;
 

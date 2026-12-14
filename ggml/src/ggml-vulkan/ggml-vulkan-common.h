@@ -322,7 +322,6 @@ uint32_t ggml_vk_concat_unit_size(ggml_type type);
 bool ggml_vk_concat_supported(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst);
 
 inline void ggml_vk_dispatch_pipeline_impl(ggml_backend_vk_context* ctx, vk_context& subctx, vk_pipeline& pipeline, vk::ArrayProxy<const vk::DescriptorBufferInfo> descriptor_buffer_infos, const void * push_constants, size_t push_constants_size, std::array<uint32_t, 3> elements) {
-#ifdef GGML_VULKAN_CODEGEN
     // The pipeline of a generated epilogue takes the epilogue's buffers and push constants after the anchor's.
     if (ctx->epilogue && pipeline == ctx->epilogue->pipeline) {
         vk_epilogue_dispatch_args & args = ctx->epilogue_args;
@@ -331,7 +330,6 @@ inline void ggml_vk_dispatch_pipeline_impl(ggml_backend_vk_context* ctx, vk_cont
         push_constants = push_constant_data(args.push_constants);
         push_constants_size = push_constant_size(args.push_constants);
     }
-#endif
     const uint32_t wg0 = CEIL_DIV(elements[0], pipeline->wg_denoms[0]);
     const uint32_t wg1 = CEIL_DIV(elements[1], pipeline->wg_denoms[1]);
     const uint32_t wg2 = CEIL_DIV(elements[2], pipeline->wg_denoms[2]);

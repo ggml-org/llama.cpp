@@ -41,6 +41,8 @@ ggml_add_backend_library(ggml-vulkan
                          ggml-vulkan-types.h
                          ggml-vulkan-push-constants.h
                          ggml-vulkan-common.h
+                         ggml-vulkan-codegen.h
+                         ggml-vulkan-codegen.cpp
                          ggml-vulkan-buffers.cpp
                          ggml-vulkan-comm.cpp
                          ggml-vulkan-debug.cpp
@@ -53,11 +55,6 @@ set_target_properties(ggml-vulkan PROPERTIES
 
 target_link_libraries(ggml-vulkan PRIVATE Vulkan::Vulkan)
 target_include_directories(ggml-vulkan PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
-
-if (GGML_VULKAN_CODEGEN)
-    target_sources(ggml-vulkan PRIVATE ggml-vulkan-codegen.cpp ggml-vulkan-codegen.h)
-    target_compile_definitions(ggml-vulkan PRIVATE GGML_VULKAN_CODEGEN)
-endif()
 
 if (GGML_VULKAN_CHECK_RESULTS)
     add_compile_definitions(GGML_VULKAN_CHECK_RESULTS)
