@@ -1342,7 +1342,11 @@ static vk_fa_tuning_params get_fa_tuning_params_scalar(const vk_device& device, 
     // With head sizes above 128, 16 rows per workgroup spill registers on Qualcomm and run about
     // 40x slower; at large KV a single dispatch can then exceed the Windows GPU timeout.
     if (device->vendor_id == VK_VENDOR_ID_QUALCOMM && (hsk > 128 || hsv > 128)) {
-        result.block_rows = std::min(result.block_rows, 8u);
+        // Eight rows can still cause device loss during long prefill on Adreno 830 and 840.
+        const char * name = device->properties.deviceName.data();
+        const bool limit_rows = device->driver_id == vk::DriverId::eQualcommProprietary &&
+                                (strcmp(name, "Adreno (TM) 830") == 0 || strcmp(name, "Adreno (TM) 840") == 0);
+        result.block_rows = std::min(result.block_rows, limit_rows ? 4u : 8u);
     }
 
     // On AMD RDNA, for small head sizes and big batch size the shader uses few registers, so too many subgroups get scheduled
