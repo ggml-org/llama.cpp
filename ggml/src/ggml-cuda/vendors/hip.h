@@ -376,6 +376,8 @@ static __device__ __forceinline__ T ggml_hip_swizzle(T x) {
 }
 
 #if defined(RDNA) && __has_builtin(__builtin_amdgcn_permlanex16)
+#define GGML_HIP_PERMLANEX16_AVAILABLE
+
 template <typename T>
 static __device__ __forceinline__ T ggml_hip_permlanex16(T x) {
     static_assert(sizeof(T) == 4, "Permlane requires 32-bit values");
@@ -387,6 +389,8 @@ static __device__ __forceinline__ T ggml_hip_permlanex16(T x) {
 #endif
 
 #if (defined(RDNA3) || defined(RDNA4) || defined(RDNA4_M)) && __has_builtin(__builtin_amdgcn_permlane64)
+#define GGML_HIP_PERMLANE64_AVAILABLE
+
 template <typename T>
 static __device__ __forceinline__ T ggml_hip_permlane64(T x) {
     static_assert(sizeof(T) == 4, "Permlane requires 32-bit values");
@@ -398,6 +402,8 @@ static __device__ __forceinline__ T ggml_hip_permlane64(T x) {
 #endif
 
 #if defined(CDNA4) && __has_builtin(__builtin_amdgcn_permlane16_swap) && __has_builtin(__builtin_amdgcn_permlane32_swap)
+#define GGML_HIP_PERMLANE_SWAP_AVAILABLE
+
 template <int offset, typename T>
 static __device__ __forceinline__ T ggml_hip_permlane_swap_sum(T x) {
     static_assert(sizeof(T) == 4, "Permlane swap requires 32-bit values");

@@ -194,7 +194,7 @@ static __global__ void quantize_q8_1(
     const int8_t q = amax == 0.0f ? 0 : roundf(xi / d);
 
     constexpr bool use_last = ggml_cuda_get_physical_warp_size() == 64;
-    const int sum = warp_reduce_sum<QK8_1, use_last ? warp_reduce_result::LAST : warp_reduce_result::FIRST>((int) q);
+    const int sum = warp_reduce_sum<QK8_1, use_last ? warp_reduce_result::LAST_LANE : warp_reduce_result::FIRST_LANE>((int) q);
 
     y[ib].qs[iqs] = q;
 
@@ -647,7 +647,7 @@ static __global__ void quantize_mmq_q8_1(
         int sum_q = int(q.x) + int(q.y) + int(q.z) + int(q.w);
 
         // Calculate sums across vals_per_sum/4 threads.
-        sum_q = warp_reduce_sum<vals_per_sum/4, warp_reduce_result::FIRST>(sum_q);
+        sum_q = warp_reduce_sum<vals_per_sum/4, warp_reduce_result::FIRST_LANE>(sum_q);
 
         sum = d * float(sum_q);
     }
@@ -778,7 +778,7 @@ static __device__ __forceinline__ void quantize_mmq_few_store(const float4 xi, i
 
     [[maybe_unused]] float sum = 0.0f;
     if constexpr (ds_layout != MMQ_Q8_1_DS_LAYOUT_D4) {
-        sum = d*warp_reduce_sum<8, warp_reduce_result::FIRST>(q.x + q.y + q.z + q.w);
+        sum = d*warp_reduce_sum<8, warp_reduce_result::FIRST_LANE>(q.x + q.y + q.z + q.w);
     }
 
     const int s = iu / QK8_1; // sub-block
