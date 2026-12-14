@@ -33,7 +33,7 @@ static __global__ void fp8_amax_partials(fp8_abs_src<src_t> src, int64_t ne, flo
     }
 
     __shared__ float shared[WARP_SIZE];
-    amax = block_reduce<block_reduce_method::MAX, 256>(amax, shared);
+    amax = block_reduce<block_reduce_method::MAX, 256, true>(amax, shared);
     if (threadIdx.x == 0) {
         partials[blockIdx.x] = amax;
     }
@@ -46,7 +46,7 @@ static __global__ void fp8_amax_final(const float * partials, int n, float * ama
     }
 
     __shared__ float shared[WARP_SIZE];
-    value = block_reduce<block_reduce_method::MAX, 256>(value, shared);
+    value = block_reduce<block_reduce_method::MAX, 256, true>(value, shared);
     if (threadIdx.x == 0) {
         *amax = value;
     }
