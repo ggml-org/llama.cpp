@@ -377,20 +377,25 @@ static __device__ __forceinline__ T ggml_hip_swizzle(T x) {
 
 #if defined(RDNA) && __has_builtin(__builtin_amdgcn_permlanex16)
 #define GGML_HIP_PERMLANEX16_AVAILABLE
+#endif
 
-template <typename T>
+#if !defined(GCN) && !defined(CDNA)
+enum class ggml_hip_permlane {
+    XOR16,
+    BCAST_15,
+};
+
+template <ggml_hip_permlane mode, typename T>
 static __device__ __forceinline__ T ggml_hip_permlanex16(T x) {
     static_assert(sizeof(T) == 4, "Permlane requires 32-bit values");
     union { T t; unsigned int i; } value;
     value.t = x;
-    value.i = __builtin_amdgcn_permlanex16(value.i, value.i, 0x76543210u, 0xfedcba98u, false, true);
+    if constexpr (mode == ggml_hip_permlane::XOR16) {
+        value.i = __builtin_amdgcn_permlanex16(value.i, value.i, 0x76543210u, 0xfedcba98u, false, true);
+    } else {
+        value.i = __builtin_amdgcn_permlanex16(0u, value.i, 0xffffffffu, 0xffffffffu, false, false);
+    }
     return value.t;
-}
-#endif
-
-#if !defined(GCN) && !defined(CDNA)
-static __device__ __forceinline__ float ggml_hip_permlanex16_bcast_15(float x) {
-    return __uint_as_float(__builtin_amdgcn_permlanex16(0u, __float_as_uint(x), 0xffffffffu, 0xffffffffu, false, false));
 }
 #endif
 

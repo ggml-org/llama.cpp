@@ -132,7 +132,7 @@ static __device__ __forceinline__ T warp_reduce_sum_impl(T x) {
 #if defined(GGML_HIP_PERMLANE_SWAP_AVAILABLE)
             x = ggml_hip_permlane_swap_sum<16>(x);
 #elif defined(GGML_HIP_PERMLANEX16_AVAILABLE)
-            x += ggml_hip_permlanex16(x);
+            x += ggml_hip_permlanex16<ggml_hip_permlane::XOR16>(x);
 #else
             x += ggml_hip_swizzle<GGML_HIP_SWIZZLE_SWAP16>(x);
 #endif
@@ -241,7 +241,7 @@ static __device__ __forceinline__ T warp_prefix_inclusive_sum(T x) {
         }
 #else
         // Propagate the previous 16-lane row sum to rows 1 and 3.
-        const float sum_16 = ggml_hip_permlanex16_bcast_15(x);
+        const float sum_16 = ggml_hip_permlanex16<ggml_hip_permlane::BCAST_15>(x);
         x += ggml_hip_dpp_update<GGML_HIP_DPP_QUAD_PERM_ID, 0xa, false>(sum_16);
 
         if constexpr (width == 64) {
