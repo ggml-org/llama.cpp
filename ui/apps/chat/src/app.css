@@ -17,6 +17,16 @@
 @import '../../../lib/ui/src/lib/styles/theme.css';
 @import './lib/styles/safe-area.css';
 
+/* Llama Chat's text in the system font, as in the apps around it; Llama UI's other apps keep Llama Sans.
+   system-ui is the OS's interface font: San Francisco on macOS, Segoe UI on Windows, the desktop's font
+   on Linux. The names after it are for engines without it, the emoji fonts for emoji */
+@theme inline {
+	--font-sans:
+		system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Ubuntu, Cantarell,
+		'Noto Sans', 'Liberation Sans', 'Helvetica Neue', Arial, sans-serif, 'Apple Color Emoji',
+		'Segoe UI Emoji', 'Noto Color Emoji';
+}
+
 :root {
 	/* the page runs under the status bar and over the home indicator
 	   (viewport-fit=cover); what is pinned to a screen edge keeps clear of them
