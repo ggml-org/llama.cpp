@@ -196,6 +196,13 @@ bool llama_context::litetree_score(const float * hidden, const llama_token * can
         if (!state->sched) {
             return false;
         }
+        // These inputs come from the proposal driver; upload directly to the scorer's device.
+        const auto device = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(w.wh->buffer));
+        if (auto * backend = backend_from_dev(device)) {
+            for (auto * input : {state->hidden, state->candidates, state->parents, state->features, state->historical}) {
+                ggml_backend_sched_set_tensor_backend(state->sched.get(), input, backend);
+            }
+        }
         if (!ggml_backend_sched_alloc_graph(state->sched.get(), state->graph)) {
             return false;
         }

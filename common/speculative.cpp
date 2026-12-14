@@ -1988,12 +1988,15 @@ struct common_speculative_impl_litetree final : common_speculative_impl_draft_df
         if (!llama_set_draft_shortlist(params.ctx_dft, head_t::top_k)) {
             throw std::runtime_error("LiteTree requires a draft context that can return its candidate shortlist");
         }
+        const char * backend_history = std::getenv("LLAMA_LITETREE_BACKEND_HISTORY");
+        llama_set_tree_history(params.ctx_tgt, !backend_history || std::strcmp(backend_history, "0") != 0);
         LOG_INF("%s: LiteTree enabled (depth %d, %d candidates, %d verifier rows)\n",
                 __func__, head_t::depth, head_t::top_k, budget + 1);
     }
 
     ~common_speculative_impl_litetree() override {
         llama_set_draft_shortlist(params.ctx_dft, 0);
+        llama_set_tree_history(params.ctx_tgt, false);
     }
 
     void begin(llama_seq_id seq, const llama_tokens & prompt) override {
@@ -2066,9 +2069,17 @@ struct common_speculative_impl_litetree final : common_speculative_impl_draft_df
             accepted.add(node.token, root_pos + node.depth, seq, false);
             words.push_back(node.token);
         }
-        for (size_t row = 0; row < tree.size(); ++row) {
-            const float * logits = llama_get_logits_ith(params.ctx_tgt, int32_t(row));
-            history.observe_logits(tree[row].token, logits, head.vocab_size(), top_p);
+        const auto * packed = llama_get_tree_history(params.ctx_tgt);
+        const float * fallback = nullptr;
+        for (size_t i = 0; i < tree.size(); ++i) {
+            if (!packed) {
+                history.observe_logits(tree[i].token, llama_get_logits_ith(params.ctx_tgt, int32_t(i)), head.vocab_size(), top_p);
+            } else if (!history.observe_backend(tree[i].token, packed[i], head.vocab_size(), top_p)) {
+                if (!fallback) {
+                    fallback = llama_get_logits(params.ctx_tgt);
+                }
+                history.observe_logits(tree[i].token, fallback + i*head.vocab_size(), head.vocab_size(), top_p);
+            }
         }
         words.push_back(bonus);
         history.commit(words);

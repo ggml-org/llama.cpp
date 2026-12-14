@@ -648,6 +648,46 @@ struct case_tree_verify : ctx_test {
                                 offset == 0 ? "endpoint" : "continuation", changed, observed, limit, batching, padding));
             }
         }
+
+        // Keep the eight-row graph live while changing its parent table from a branch to a chain.
+        // An ordinary decode of the same second batch supplies the reference for that chain.
+        opts.n_seq_max = 1;
+        opts.n_rs_seq = 7;
+        constexpr int32_t branch[] = { -1, 0, 1, 0, 3, 2, 3, 5 };
+        constexpr int32_t chain[]  = { -1, 0, 1, 2, 3, 4, 5, 6 };
+        std::vector<float> reference;
+        for (bool use_tree : { false, true }) {
+            auto ctx = mr.ctx(opts);
+            CTX_REQUIRE(ctx && decode_gen(ctx.get(), n_vocab, 0, 0, root), "full-width prefix decode failed");
+            llama_set_tree_history(ctx.get(), true);
+            common_batch batch(ctx.get());
+            for (int i = 0; i < 8; ++i) {
+                batch.add(gen_token(n_vocab, 0, root + i), root + i, 0, true);
+            }
+            CTX_REQUIRE(llama_decode_tree(ctx.get(), batch.get(), branch) == 0 && llama_tree_commit(ctx.get(), 0) == 0,
+                        "full-width branch decode or commit failed");
+            batch.clear();
+            for (int i = 0; i < 8; ++i) {
+                batch.add(gen_token(n_vocab, 0, root + 1 + i), root + 1 + i, 0, true);
+            }
+            const int reused = llama_perf_context(ctx.get()).n_reused;
+            if (use_tree) {
+                CTX_REQUIRE(llama_decode_tree(ctx.get(), batch.get(), chain) == 0, "full-width tree chain decode failed");
+                CTX_REQUIRE(llama_perf_context(ctx.get()).n_reused == reused + 1, "full-width graph rebuilt for a chain");
+            } else {
+                CTX_REQUIRE(llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0, "full-width ordinary chain decode failed");
+            }
+            const bool expect_rows = use_tree && n_vocab >= 9 && n_vocab <= (1 << 24);
+            CTX_REQUIRE((llama_get_tree_history(ctx.get()) != nullptr) == expect_rows, "unexpected history output");
+            const float * logits = llama_get_logits_ith(ctx.get(), 7);
+            CTX_REQUIRE(logits, "missing full-width endpoint logits");
+            if (use_tree) {
+                CTX_REQUIRE(compare_logits(logits, reference.data(), n_vocab).nmse() <= NMSE_THRESHOLD,
+                            "reused chain logits differ from an ordinary batch");
+            } else {
+                reference.assign(logits, logits + n_vocab);
+            }
+        }
         return case_result::pass();
     }
 };
