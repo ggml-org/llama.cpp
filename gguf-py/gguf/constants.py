@@ -7938,6 +7938,8 @@ class VisionProjectorType:
     YUE2_GEN = "yue2_gen" # audio generation: flow-matching NAR + Oobleck VAE decoder
     VOXCPM2_GEN = "voxcpm2_gen" # audio generation: residual LM + LocDiT flow matching + AudioVAE decoder
     VOXCPM2_SPKENC = "voxcpm2_spkenc" # audio: AudioVAE encoder, reference clip -> latents
+    REVERB_GEN = "reverb_gen" # audio generation: codebook embeddings and heads + Higgs Audio v2 codec decoder
+    REVERB_SPKENC = "reverb_spkenc" # audio: Higgs Audio v2 codec encoder, reference clip -> prompt rows
     MINIMAX_MUSIC3_GEN = "minimax_music3_gen" # audio generation: RVQ depth decoder + flow-matching DiT + DAC decoder
     FISH_S2_GEN = "fish_s2_gen" # audio generation: fast AR code predictor + Fish DAC decoder
     FISH_S2_SPKENC = "fish_s2_spkenc" # audio: Fish DAC encoder + RVQ, reference clip -> prompt rows

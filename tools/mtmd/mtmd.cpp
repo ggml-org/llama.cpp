@@ -1572,6 +1572,10 @@ struct mtmd_context {
                 {
                     audio_preproc = std::make_unique<mtmd_audio_preprocessor_spk_ref>(models.a.get(), mtmd_hparams::voxcpm2_max_spk_seconds);
                 } break;
+            case PROJECTOR_TYPE_REVERB_SPKENC:
+                {
+                    audio_preproc = std::make_unique<mtmd_audio_preprocessor_spk_ref>(models.a.get(), mtmd_graph_reverb_spkenc::max_spk_seconds);
+                } break;
             case PROJECTOR_TYPE_CHATTERBOX_SPKENC:
                 {
                     audio_preproc = std::make_unique<mtmd_audio_preprocessor_chatterbox_ref>(models.a.get(), cbx_is_mtl(*models.a));
@@ -2707,7 +2711,8 @@ static int32_t mtmd_fish_s2_ref_encode(mtmd_context * ctx, const mtmd_audio_toke
     if (!ctx->ctx_a->encode(&params)) {
         return 1;
     }
-    const size_t n_cb = ctx->ctx_a->model.gen_code_embd_w->ne[2];
+    const size_t n_cb = ctx->ctx_a->model.proj_type == PROJECTOR_TYPE_REVERB_SPKENC ? (size_t) mtmd_graph_reverb_gen::n_codebooks
+                                                                                       : (size_t) ctx->ctx_a->model.gen_code_embd_w->ne[2];
     if (codes.size() != (size_t) audio_tokens->n_tokens * n_cb) {
         LOG_ERR("%s: %zu reference codes for %u frames\n", __func__, codes.size(), audio_tokens->n_tokens);
         return 1;
@@ -2820,7 +2825,7 @@ static int32_t mtmd_encode_chunk_impl(mtmd_context * ctx, const mtmd_input_chunk
         if (ctx->ctx_a->model.proj_type == PROJECTOR_TYPE_VOXCPM2_SPKENC) {
             return voxcpm2_ref_encode(ctx, chunk->tokens_audio.get(), out_embd);
         }
-        if (ctx->ctx_a->model.proj_type == PROJECTOR_TYPE_FISH_S2_SPKENC) {
+        if (ctx->ctx_a->model.proj_type == PROJECTOR_TYPE_FISH_S2_SPKENC || ctx->ctx_a->model.proj_type == PROJECTOR_TYPE_REVERB_SPKENC) {
             return mtmd_fish_s2_ref_encode(ctx, chunk->tokens_audio.get(), out_embd);
         }
         if (ctx->ctx_a->model.proj_type == PROJECTOR_TYPE_QWEN3TTS_SPKENC && chunk->tokens_audio->batch_f32.entries.size() == 2) {
@@ -2929,6 +2934,10 @@ mtmd_gen_audio_info mtmd_gen_audio_get_info(const mtmd_context * ctx) {
         case PROJECTOR_TYPE_FISH_S2_GEN:
             info.type = MTMD_GEN_AUDIO_TYPE_FISH_S2;
             info.sample_rate = 44100;
+            break;
+        case PROJECTOR_TYPE_REVERB_GEN:
+            info.type = MTMD_GEN_AUDIO_TYPE_REVERB;
+            info.sample_rate = 24000;
             break;
         case PROJECTOR_TYPE_VOXCPM2_GEN:
             info.type = MTMD_GEN_AUDIO_TYPE_VOXCPM2;
@@ -4121,6 +4130,71 @@ static int32_t mtmd_gen_wav_yue2(mtmd_context * ctx, mtmd_gen_state * state, con
     return 0;
 }
 
+// reverb GEN_CODE: codes -> backbone rows, or hidden states (feats) -> head logits
+// the rows are independent, so they go in pieces of n_rows_max; GEN_WAV is one tile
+static int32_t mtmd_gen_reverb(mtmd_context * ctx, mtmd_gen_state * state, const mtmd_gen_inp * inp, mtmd_gen_out * out) {
+    using g = mtmd_graph_reverb_gen;
+    const size_t n_embd    = (size_t) ctx->ctx_gen_a->model.n_mmproj_embd();
+    const bool   has_codes = inp->codes && inp->n_codes > 0;
+    const bool   has_feats = inp->feats && inp->n_feats > 0;
+    if (has_codes == has_feats || (has_codes && inp->n_codes % g::n_codebooks != 0) || (has_feats && inp->n_feats % n_embd != 0)) {
+        LOG_ERR("%s: reverb needs whole frames of codes, or whole hidden states\n", __func__);
+        return 1;
+    }
+    const bool   is_wav = inp->type == MTMD_GEN_PROCESS_TYPE_GEN_WAV;
+    const size_t n_in   = has_codes ? (size_t) g::n_codebooks : n_embd;
+    const size_t n_rows = (has_codes ? inp->n_codes : inp->n_feats) / n_in;
+    if (is_wav && (!has_codes || n_rows > (size_t) g::n_wav_frames_max)) {
+        LOG_ERR("%s: reverb gen_wav takes at most %d frames of codes per call\n", __func__, g::n_wav_frames_max);
+        return 1;
+    }
+
+    // the batch entry is unused, present to satisfy the encode interface
+    mtmd_image_f32 dummy;
+    dummy.set_size({1, 1}, false, true);
+    dummy.cpy_buf(std::vector<float>(1, 0.0f));
+    mtmd_image_f32_batch batch;
+    batch.is_audio = true;
+    batch.entries.push_back(std::move(dummy));
+
+    std::vector<float> & dst = is_wav ? state->out_audio : state->out_feats;
+    dst.clear();
+    const size_t n_piece = is_wav ? n_rows : (size_t) g::n_rows_max;
+    for (size_t i0 = 0; i0 < n_rows; i0 += n_piece) {
+        const size_t n = std::min(n_piece, n_rows - i0);
+        std::vector<int32_t> codes;
+        std::vector<float>   feats;
+        std::vector<float>   piece_out;
+        if (has_codes) {
+            codes.assign(inp->codes + i0 * n_in, inp->codes + (i0 + n) * n_in);
+        } else {
+            feats.assign(inp->feats + i0 * n_in, inp->feats + (i0 + n) * n_in);
+        }
+        mtmd_subctx_encode_params params;
+        params.imgs        = &batch;
+        params.n_threads   = ctx->n_threads;
+        params.gen_process = is_wav ? MTMD_SUBCTX_GEN_PROCESS_GEN_WAV : has_codes ? MTMD_SUBCTX_GEN_PROCESS_LATENT_IN : MTMD_SUBCTX_GEN_PROCESS_LATENT_OUT;
+        params.codes       = has_codes ? &codes : nullptr;
+        params.feats       = has_feats ? &feats : nullptr;
+        params.out_feats   = is_wav ? nullptr : &piece_out;
+        params.out_audio   = is_wav ? &piece_out : nullptr;
+        params.gen_state   = state->gen_state;
+        if (!ctx->ctx_gen_a->encode(&params)) {
+            LOG_ERR("%s: encode failed (%s)\n", __func__, is_wav ? "codec decoder" : "gen_code");
+            return 1;
+        }
+        dst.insert(dst.end(), piece_out.begin(), piece_out.end());
+    }
+    if (is_wav) {
+        out->audio     = dst.data();
+        out->n_samples = dst.size();
+    } else {
+        out->feats   = dst.data();
+        out->n_feats = dst.size();
+    }
+    return 0;
+}
+
 // voxcpm2 GEN_CODE: the backbone rows go through the residual LM, then code0 >= 0 makes the next frame
 // see VoxCPM2Model._inference(): the prompt rows are read in batches, then each frame is one call
 static int32_t mtmd_gen_code_voxcpm2(mtmd_context * ctx, mtmd_gen_state * state, const mtmd_gen_inp * inp, mtmd_gen_out * out) {
@@ -4460,6 +4534,10 @@ static int32_t mtmd_gen_audio_process_impl(mtmd_context * ctx, mtmd_gen_state * 
 
     if (sctx->model.proj_type == PROJECTOR_TYPE_TINY_VOCA) {
         return mtmd_gen_wav_tiny_voca(ctx, state, inp, out);
+    }
+
+    if (sctx->model.proj_type == PROJECTOR_TYPE_REVERB_GEN) {
+        return mtmd_gen_reverb(ctx, state, inp, out);
     }
 
     if (sctx->model.proj_type == PROJECTOR_TYPE_SOPRANO) {

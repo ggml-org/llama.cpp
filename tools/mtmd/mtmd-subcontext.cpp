@@ -522,6 +522,27 @@ void mtmd_subcontext::warmup_steps() {
                     reserve_step(batch, p);
                 }
             } break;
+        case PROJECTOR_TYPE_REVERB_GEN:
+            {
+                using g = mtmd_graph_reverb_gen;
+                const auto & batch = batch1;
+                const std::vector<int32_t> codes((size_t) g::n_rows_max * g::n_codebooks, 0);
+                const std::vector<float>   feats((size_t) g::n_rows_max * model.reverb.code_head->ne[0]);
+                const std::vector<int32_t> wav_codes((size_t) g::n_wav_frames_max * g::n_codebooks, 0);
+                mtmd_subctx_encode_params p;
+                p.imgs        = &batch;
+                p.gen_process = MTMD_SUBCTX_GEN_PROCESS_LATENT_IN;
+                p.codes       = &codes;
+                reserve_step(batch, p);
+                p.gen_process = MTMD_SUBCTX_GEN_PROCESS_LATENT_OUT;
+                p.codes       = nullptr;
+                p.feats       = &feats;
+                reserve_step(batch, p);
+                p.gen_process = MTMD_SUBCTX_GEN_PROCESS_GEN_WAV;
+                p.codes       = &wav_codes;
+                p.feats       = nullptr;
+                reserve_step(batch, p);
+            } break;
         case PROJECTOR_TYPE_YUE2_GEN:
             {
                 using g = mtmd_graph_yue2_gen;
@@ -2042,6 +2063,23 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
             {
                 set_input_f32("inp_feats", *params->feats);
             } break;
+        case PROJECTOR_TYPE_REVERB_GEN:
+            {
+                using g = mtmd_graph_reverb_gen;
+                if (params->gen_process == MTMD_SUBCTX_GEN_PROCESS_LATENT_OUT) {
+                    set_input_f32("inp_feats", *params->feats);
+                } else {
+                    // frame-major codes -> table rows, only the embd table has a mask row
+                    const bool    embd    = params->gen_process == MTMD_SUBCTX_GEN_PROCESS_LATENT_IN;
+                    const int32_t n_entry = embd ? g::n_codes : g::mask_code;
+                    std::vector<int32_t> ids(params->codes->size());
+                    for (size_t i = 0; i < ids.size(); i++) {
+                        const int32_t c = (int32_t) (i % g::n_codebooks);
+                        ids[i] = c * n_entry + std::clamp<int32_t>((*params->codes)[i], 0, n_entry - 1);
+                    }
+                    set_input_i32("inp_codes", ids);
+                }
+            } break;
         case PROJECTOR_TYPE_VOXCPM2_GEN:
             {
                 auto set_positions = [&](const char * name) {
@@ -2311,6 +2349,7 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
         case PROJECTOR_TYPE_ZONOS3_SPKENC:
         case PROJECTOR_TYPE_FISH_S2_SPKENC:
         case PROJECTOR_TYPE_VOXCPM2_SPKENC:
+        case PROJECTOR_TYPE_REVERB_SPKENC:
             {
                 // do nothing
             } break;
@@ -3138,7 +3177,7 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
         return n_frames;
     };
 
-    if (model.proj_type == PROJECTOR_TYPE_FISH_S2_SPKENC && params->out_codes) {
+    if ((model.proj_type == PROJECTOR_TYPE_FISH_S2_SPKENC || model.proj_type == PROJECTOR_TYPE_REVERB_SPKENC) && params->out_codes) {
         read_ref_codes(*params->out_codes);
         return true;
     }
@@ -3417,7 +3456,7 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
 
         // drop the tail audio that comes from the code-0 rear padding, drama3, fish_s2, yue2 and minimax_music3 have no padding
         if (model.proj_type != PROJECTOR_TYPE_DRAMA3_GEN && model.proj_type != PROJECTOR_TYPE_FISH_S2_GEN && model.proj_type != PROJECTOR_TYPE_YUE2_GEN &&
-                model.proj_type != PROJECTOR_TYPE_MINIMAX_MUSIC3_GEN) {
+                model.proj_type != PROJECTOR_TYPE_MINIMAX_MUSIC3_GEN && model.proj_type != PROJECTOR_TYPE_REVERB_GEN) {
             const int64_t n_codes    = params->codes ? model.gen_code_head_w->ne[2] + 1 : 0;
             const int64_t n_frames_w = hparams.wav_tfm_swa;
             const int64_t n_frames   = params->codes ? (int64_t) params->codes->size() / n_codes : n_frames_w;

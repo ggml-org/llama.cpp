@@ -1145,6 +1145,10 @@ struct mtmd_model_loader {
                     {
                         hparams.audio_sample_rate = 48000;
                     } break;
+                case PROJECTOR_TYPE_REVERB_GEN:
+                    {
+                        hparams.audio_sample_rate = 24000;
+                    } break;
                 case PROJECTOR_TYPE_VOXCPM2_GEN:
                     {
                         hparams.audio_sample_rate = 48000;
@@ -1225,6 +1229,14 @@ struct mtmd_model_loader {
                         // whole patches of the longest reference
                         const int32_t fold = hparams.audio_samples_per_token();
                         hparams.warmup_audio_size = (mtmd_hparams::voxcpm2_max_spk_seconds * hparams.audio_sample_rate + fold - 1) / fold * fold;
+                    } break;
+                case PROJECTOR_TYPE_REVERB_SPKENC:
+                    {
+                        // one backbone row per codec frame
+                        using g = mtmd_graph_reverb_gen;
+                        hparams.audio_sample_rate = 24000;
+                        hparams.audio_patch_sizes = { g::hop };
+                        hparams.warmup_audio_size = mtmd_graph_reverb_spkenc::max_spk_seconds * hparams.audio_sample_rate / g::hop * g::hop;
                     } break;
                 case PROJECTOR_TYPE_FISH_S2_SPKENC:
                     {
@@ -1528,7 +1540,8 @@ struct mtmd_model_loader {
                                        model.proj_type != PROJECTOR_TYPE_POCKETTTS_SPKENC &&
                                        model.proj_type != PROJECTOR_TYPE_MOSHI &&
                                        model.proj_type != PROJECTOR_TYPE_FISH_S2_SPKENC &&
-                                       model.proj_type != PROJECTOR_TYPE_VOXCPM2_SPKENC;
+                                       model.proj_type != PROJECTOR_TYPE_VOXCPM2_SPKENC &&
+                                       model.proj_type != PROJECTOR_TYPE_REVERB_SPKENC;
 
                 // Validate audio hparams loaded from GGUF metadata
                 if (hparams.n_mel_bins <= 0 || (fft_based && hparams.n_mel_bins > 256)) {
@@ -3317,6 +3330,136 @@ struct mtmd_model_loader {
                     v.enc_mu_b = get_tensor(p + ".fc_mu.bias");
                     if (hop * g::n_patch != hparams.audio_samples_per_token() || v.enc_mu_w->ne[2] != g::n_latent) {
                         throw std::runtime_error(mtmd_format("%s: voxcpm2: unexpected AudioVAE encoder layout\n", __func__));
+                    }
+                } break;
+            case PROJECTOR_TYPE_REVERB_GEN:
+                {
+                    using g = mtmd_graph_reverb_gen;
+                    auto & r = model.reverb;
+                    r.code_embd = get_tensor(mtmd_format(TN_A_GEN_CODE_EMBD, "weight"));
+                    r.code_head = get_tensor(mtmd_format(TN_A_GEN_CODE_HEAD, "weight"));
+                    r.rvq_w     = get_tensor("a.gen.rvq.weight");
+                    r.rvq_b     = get_tensor("a.gen.rvq.bias");
+                    load_snake_vae();
+                    model.snake_vae.out_pad = true;
+                    if (r.code_embd->ne[1] != g::n_codes || r.code_embd->ne[2] != g::n_codebooks || !ggml_are_same_shape(r.code_embd, r.code_head) ||
+                            r.rvq_w->ne[1] != (int64_t) g::n_codebooks * g::mask_code || r.rvq_w->ne[0] != model.snake_vae.n_latent() ||
+                            model.snake_vae.ratio() != g::hop || model.snake_vae.out_w->ne[2] != 1) {
+                        throw std::runtime_error(mtmd_format("%s: reverb: unexpected tensor shapes\n", __func__));
+                    }
+
+                    // preset voices: rows, transcript ids and speaking time, the helper reads the last two
+                    for (ggml_tensor * t = ggml_get_first_tensor(ctx_meta.get()); t; t = ggml_get_next_tensor(ctx_meta.get(), t)) {
+                        const std::string name = t->name;
+                        if (name.rfind("voice.", 0) != 0) {
+                            continue;
+                        }
+                        if (t->type != GGML_TYPE_F32 || ggml_n_dims(t) > 2) {
+                            throw std::runtime_error(mtmd_format("%s: invalid voice tensor %s\n", __func__, name.c_str()));
+                        }
+                        const size_t dot = name.find('.', 6);
+                        if (dot != std::string::npos) {
+                            model.cbx_tensors[name] = get_tensor(name);
+                            continue;
+                        }
+                        if (t->ne[0] != r.code_embd->ne[0]) {
+                            throw std::runtime_error(mtmd_format("%s: invalid voice tensor %s\n", __func__, name.c_str()));
+                        }
+                        auto & rows = model.gen_voices[name.substr(6)].rows;
+                        rows.resize(ggml_nelements(t));
+                        fin.seekg(tensor_offset.at(name), std::ios::beg);
+                        if (!fin.read(reinterpret_cast<char *>(rows.data()), ggml_nbytes(t))) {
+                            throw std::runtime_error(mtmd_format("%s: failed to read %s\n", __func__, name.c_str()));
+                        }
+                    }
+                    for (const auto & [voice, v] : model.gen_voices) {
+                        if (!model.cbx_tensors.count("voice." + voice + ".text") || !model.cbx_tensors.count("voice." + voice + ".speech")) {
+                            throw std::runtime_error(mtmd_format("%s: incomplete voice %s\n", __func__, voice.c_str()));
+                        }
+                    }
+                    LOG_INF("%s: %zu predefined voices\n", __func__, model.gen_voices.size());
+                } break;
+            case PROJECTOR_TYPE_REVERB_SPKENC:
+                {
+                    auto & r = model.reverb;
+                    r.code_embd = get_tensor(mtmd_format(TN_A_GEN_CODE_EMBD, "weight"));
+                    auto snake = [&](const std::string & q, ggml_tensor *& alpha, ggml_tensor *& beta) {
+                        alpha = get_tensor(q + ".alpha");
+                        beta  = get_tensor(q + ".beta");
+                    };
+
+                    std::string p = "a.vae.enc";
+                    r.enc_in_w = get_tensor(p + ".conv_in.weight");
+                    r.enc_in_b = get_tensor(p + ".conv_in.bias");
+                    int64_t hop = 1;
+                    for (int b = 0; gguf_find_tensor(ctx_gguf.get(), mtmd_format("%s.blk.%d.down.weight", p.c_str(), b).c_str()) >= 0; b++) {
+                        const std::string q = p + ".blk." + std::to_string(b);
+                        mtmd_reverb::enc_block blk;
+                        for (int ir = 0; ir < 3; ir++) {
+                            const std::string rq = q + ".res." + std::to_string(ir);
+                            mtmd_reverb::res_unit ru;
+                            snake(rq + ".snake1", ru.snake1_alpha, ru.snake1_beta);
+                            ru.conv1_w = get_tensor(rq + ".conv1.weight");
+                            ru.conv1_b = get_tensor(rq + ".conv1.bias");
+                            snake(rq + ".snake2", ru.snake2_alpha, ru.snake2_beta);
+                            ru.conv2_w = get_tensor(rq + ".conv2.weight");
+                            ru.conv2_b = get_tensor(rq + ".conv2.bias");
+                            blk.res.push_back(ru);
+                        }
+                        snake(q + ".snake", blk.snake_alpha, blk.snake_beta);
+                        blk.down_w = get_tensor(q + ".down.weight");
+                        blk.down_b = get_tensor(q + ".down.bias");
+                        hop *= blk.down_w->ne[2] / 2;
+                        r.enc.push_back(std::move(blk));
+                    }
+                    snake(p + ".post_snake", r.enc_post_alpha, r.enc_post_beta);
+                    r.enc_out_w = get_tensor(p + ".conv_out.weight");
+                    r.enc_out_b = get_tensor(p + ".conv_out.bias");
+
+                    // the HuBERT layers are the generic a.blk.*
+                    r.resample_w = get_tensor("a.hub.resample.weight");
+                    for (int i = 0; gguf_find_tensor(ctx_gguf.get(), mtmd_format("a.hub.fe.%d.weight", i).c_str()) >= 0; i++) {
+                        r.fe_w.push_back(get_tensor(mtmd_format("a.hub.fe.%d.weight", i)));
+                    }
+                    r.fe_norm_w  = get_tensor("a.hub.fe.0.norm.weight");
+                    r.fe_norm_b  = get_tensor("a.hub.fe.0.norm.bias");
+                    r.fp_norm_w  = get_tensor("a.hub.fp.norm.weight");
+                    r.fp_norm_b  = get_tensor("a.hub.fp.norm.bias");
+                    r.fp_w       = get_tensor("a.hub.fp.proj.weight");
+                    r.fp_b       = get_tensor("a.hub.fp.proj.bias");
+                    r.pos_conv_w = get_tensor("a.hub.pos_conv.weight");
+                    r.pos_conv_b = get_tensor("a.hub.pos_conv.bias");
+                    r.norm_w     = get_tensor("a.hub.norm.weight");
+                    r.norm_b     = get_tensor("a.hub.norm.bias");
+
+                    r.sem_in_w = get_tensor("a.sem.conv_in.weight");
+                    for (int b = 0; gguf_find_tensor(ctx_gguf.get(), mtmd_format("a.sem.blk.%d.conv.weight", b).c_str()) >= 0; b++) {
+                        mtmd_reverb::sem_block blk;
+                        for (int ir = 0; gguf_find_tensor(ctx_gguf.get(), mtmd_format("a.sem.blk.%d.res.%d.conv1.weight", b, ir).c_str()) >= 0; ir++) {
+                            blk.res.emplace_back(get_tensor(mtmd_format("a.sem.blk.%d.res.%d.conv1.weight", b, ir)),
+                                                 get_tensor(mtmd_format("a.sem.blk.%d.res.%d.conv2.weight", b, ir)));
+                        }
+                        blk.conv_w = get_tensor(mtmd_format("a.sem.blk.%d.conv.weight", b));
+                        blk.conv_b = get_tensor(mtmd_format("a.sem.blk.%d.conv.bias", b));
+                        r.sem.push_back(std::move(blk));
+                    }
+
+                    r.fc_w = get_tensor("a.fc.weight");
+                    r.fc_b = get_tensor("a.fc.bias");
+                    r.rvq.resize(mtmd_graph_reverb_gen::n_codebooks);
+                    for (size_t c = 0; c < r.rvq.size(); c++) {
+                        auto & vq = r.rvq[c];
+                        vq.in_w     = get_tensor(mtmd_format("a.rvq.%zu.in.weight", c));
+                        vq.in_b     = get_tensor(mtmd_format("a.rvq.%zu.in.bias", c));
+                        vq.codebook = get_tensor(mtmd_format("a.rvq.%zu.codebook", c));
+                        vq.out      = get_tensor(mtmd_format("a.rvq.%zu.out", c));
+                    }
+
+                    // the graph hard-codes the HuBERT strides and the frame rate
+                    if (hop != mtmd_graph_reverb_gen::hop || r.fe_w.size() != 7 || r.resample_w->ne[0] != 1 || r.resample_w->ne[1] != 2 ||
+                            model.layers.size() != (size_t) hparams.n_layer || r.pos_conv_w->ne[2] * r.pos_conv_w->ne[0] != hparams.n_embd ||
+                            r.fc_w->ne[0] != r.enc_out_w->ne[1] + hparams.n_embd) {
+                        throw std::runtime_error(mtmd_format("%s: reverb: unexpected codec encoder layout\n", __func__));
                     }
                 } break;
             case PROJECTOR_TYPE_MINIMAX_MUSIC3_GEN:
@@ -5218,12 +5361,14 @@ int mtmd_model::n_output_tokens(const mtmd_image_f32 * img) const {
         case PROJECTOR_TYPE_MINIMAX_MUSIC3_GEN:
         case PROJECTOR_TYPE_FISH_S2_GEN:
         case PROJECTOR_TYPE_VOXCPM2_GEN:
+        case PROJECTOR_TYPE_REVERB_GEN:
             {
                 // one hidden-state vector fed back to the talker per call
                 n_patches = 1;
             } break;
         case PROJECTOR_TYPE_FISH_S2_SPKENC:
         case PROJECTOR_TYPE_VOXCPM2_SPKENC:
+        case PROJECTOR_TYPE_REVERB_SPKENC:
             {
                 // one backbone row per codec frame, the preprocessor pads to whole frames
                 n_patches = (int) (img->nx() / hparams.audio_samples_per_token());
@@ -5437,6 +5582,9 @@ int mtmd_model::n_mmproj_embd() const {
         case PROJECTOR_TYPE_VOXCPM2_SPKENC:
             // the rows come from LocEnc of the gen model, see voxcpm2_ref_encode()
             return hparams.projection_dim;
+        case PROJECTOR_TYPE_REVERB_GEN:
+        case PROJECTOR_TYPE_REVERB_SPKENC:
+            return reverb.code_embd->ne[0];
         case PROJECTOR_TYPE_MINIMAX_MUSIC3_GEN:
             return gen_code_out_embd_w->ne[0];
         case PROJECTOR_TYPE_POCKETTTS_SPKENC:

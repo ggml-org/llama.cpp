@@ -2921,6 +2921,7 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.A_ENC_ATTN_Q: (
+            "semantic_model.encoder.layers.{bid}.attention.q_proj", # reverb (hubert)
             "audio_tower.layers.{bid}.self_attn.q_proj", # ultravox
             "audio_encoder.dots_encoder.speech_encoder.layers.{bid}.self_attn.q_proj", # dots3note
             "conformer.layers.{bid}.self_attn.linear_q", # lfm2
@@ -2934,6 +2935,7 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.A_ENC_ATTN_K: (
+            "semantic_model.encoder.layers.{bid}.attention.k_proj", # reverb (hubert)
             "audio_tower.layers.{bid}.self_attn.k_proj", # ultravox
             "audio_encoder.dots_encoder.speech_encoder.layers.{bid}.self_attn.k_proj", # dots3note
             "conformer.layers.{bid}.self_attn.linear_k", # lfm2
@@ -2947,6 +2949,7 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.A_ENC_ATTN_V: (
+            "semantic_model.encoder.layers.{bid}.attention.v_proj", # reverb (hubert)
             "audio_tower.layers.{bid}.self_attn.v_proj", # ultravox
             "audio_encoder.dots_encoder.speech_encoder.layers.{bid}.self_attn.v_proj", # dots3note
             "conformer.layers.{bid}.self_attn.linear_v", # lfm2
@@ -2993,6 +2996,7 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.A_ENC_INPUT_NORM: (
+            "semantic_model.encoder.layers.{bid}.layer_norm", # reverb (hubert)
             "audio_tower.layers.{bid}.self_attn_layer_norm", # ultravox
             "audio_encoder.dots_encoder.speech_encoder.layers.{bid}.self_attn_layer_norm", # dots3note
             "conformer.layers.{bid}.norm_self_att", # lfm2
@@ -3006,6 +3010,7 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.A_ENC_OUTPUT: (
+            "semantic_model.encoder.layers.{bid}.attention.out_proj", # reverb (hubert)
             "audio_tower.layers.{bid}.self_attn.out_proj", # ultravox
             "audio_tower.layers.{bid}.self_attn.o_proj", # voxtral realtime
             "audio_encoder.dots_encoder.speech_encoder.layers.{bid}.self_attn.out_proj", # dots3note
@@ -3021,6 +3026,7 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.A_ENC_OUTPUT_NORM: (
+            "semantic_model.encoder.layers.{bid}.final_layer_norm", # reverb (hubert)
             "audio_tower.layers.{bid}.final_layer_norm", # ultravox
             "audio_encoder.dots_encoder.speech_encoder.layers.{bid}.final_layer_norm", # dots3note
             "conformer.layers.{bid}.norm_out", # lfm2
@@ -3051,6 +3057,7 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.A_ENC_FFN_UP: (
+            "semantic_model.encoder.layers.{bid}.feed_forward.intermediate_dense", # reverb (hubert)
             "audio_encoder.dots_encoder.speech_encoder.layers.{bid}.fc1_up", # dots3note (split from fc1 in conversion code)
             "audio_tower.layers.{bid}.fc1", # ultravox
             "audio_tower.layers.{bid}.mlp.up_proj", # voxtral realtime
@@ -3073,6 +3080,7 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.A_ENC_FFN_DOWN: (
+            "semantic_model.encoder.layers.{bid}.feed_forward.output_dense", # reverb (hubert)
             "audio_encoder.dots_encoder.speech_encoder.layers.{bid}.fc2", # dots3note
             "audio_tower.layers.{bid}.fc2", # ultravox
             "audio_tower.layers.{bid}.mlp.down_proj", # voxtral realtime

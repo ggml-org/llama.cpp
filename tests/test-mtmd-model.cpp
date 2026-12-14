@@ -3579,8 +3579,9 @@ static llama_model_ptr make_text_model(uint32_t n_embd, bool mrope);
 // snake VAE decoder (a.gen.vae.*), one block per stride
 static void g6_snake_vae(mmproj_writer & w, int64_t n_latent, int64_t n_out, const std::vector<int> & strides) {
     const std::string p = "a.gen.vae";
-    const int64_t ch[5] = { 32, 16, 16, 8, 8 };
+    const int64_t ch[6] = { 32, 16, 16, 8, 8, 8 };
     const int n_blk = (int) strides.size();
+    GGML_ASSERT(n_blk <= 5);
     auto snake = [&](const std::string & q, int64_t c) {
         w.norm(q + ".alpha", c);
         w.norm(q + ".beta", c);
@@ -3604,6 +3605,68 @@ static void g6_snake_vae(mmproj_writer & w, int64_t n_latent, int64_t n_out, con
     }
     snake(p + ".post_snake", ch[n_blk]);
     w.tensor(p + ".conv_out.weight", {7, ch[n_blk], n_out});
+}
+
+// reverb: 8 code tables and heads, one voice, RVQ table, codec decoder (960 samples per frame)
+static void g6_reverb_gen(mmproj_writer & w, const enc_hparams & hp0, bool mixed) {
+    const int64_t n_embd = hp0.n_proj;
+    const int64_t n_lat  = 16;
+    enc_hparams hp = hp0;
+    hp.n_embd  = n_embd;
+    hp.n_layer = 0;
+    add_gen_audio_kv(w, PROJECTOR_TYPE_REVERB_GEN, hp, mixed);
+    w.tensor(fmt(TN_A_GEN_CODE_EMBD, "weight"), {n_embd, 1025, 8});
+    w.tensor(fmt(TN_A_GEN_CODE_HEAD, "weight"), {n_embd, 1025, 8});
+    w.tensor("a.gen.rvq.weight", {n_lat, 8 * 1024});
+    w.tensor("a.gen.rvq.bias", {n_lat});
+    w.tensor("voice.test", {n_embd, 3});
+    w.tensor("voice.test.text", {4}, 1.0f);
+    w.tensor("voice.test.speech", {1}, 3.0f);
+    g6_snake_vae(w, n_lat, 1, {8, 5, 4, 2, 3});
+}
+
+static bool g6_reverb_run(mtmd_context * ctx, std::vector<float> & out) {
+    auto st = g6_gen_state(ctx);
+    if (!st) {
+        return false;
+    }
+    const size_t n_embd = 128;
+    mtmd_gen_out o{};
+    auto run = [&](mtmd_gen_process_type type, const std::vector<int32_t> * codes, const std::vector<float> * feats) {
+        mtmd_gen_inp inp = mtmd_gen_inp_default(ctx);
+        inp.type    = type;
+        inp.codes   = codes ? const_cast<int32_t *>(codes->data()) : nullptr;
+        inp.n_codes = codes ? codes->size() : 0;
+        inp.feats   = feats ? feats->data() : nullptr;
+        inp.n_feats = feats ? feats->size() : 0;
+        o = {};
+        return mtmd_gen_audio_process(ctx, st.get(), &inp, &o) == 0;
+    };
+    // backbone rows of 3 frames, some codes masked (1024)
+    std::vector<int32_t> codes(3 * 8);
+    for (size_t i = 0; i < codes.size(); i++) {
+        codes[i] = i % 5 == 0 ? 1024 : (int32_t) (i * 37 % 1024);
+    }
+    if (!run(MTMD_GEN_PROCESS_TYPE_GEN_CODE, &codes, nullptr) || o.n_feats != 3 * n_embd) {
+        return false;
+    }
+    out.insert(out.end(), o.feats, o.feats + o.n_feats);
+    // head logits of 3 hidden states
+    const std::vector<float> h = g6_normal(3 * n_embd, "reverb.h");
+    if (!run(MTMD_GEN_PROCESS_TYPE_GEN_CODE, nullptr, &h) || o.n_feats != 3 * 8 * 1025) {
+        return false;
+    }
+    out.insert(out.end(), o.feats, o.feats + o.n_feats);
+    // codec decoder: 5 frames
+    std::vector<int32_t> wav_codes(5 * 8);
+    for (size_t i = 0; i < wav_codes.size(); i++) {
+        wav_codes[i] = (int32_t) (i * 101 % 1024);
+    }
+    if (!run(MTMD_GEN_PROCESS_TYPE_GEN_WAV, &wav_codes, nullptr) || o.n_samples != 5 * 960) {
+        return false;
+    }
+    out.insert(out.end(), o.audio, o.audio + o.n_samples);
+    return true;
 }
 
 // backbone keys/values of a few prompt tokens, from a text model with the same KV layout as the stage
@@ -4110,6 +4173,98 @@ static bool make_mmproj_g6(projector_type proj, mmproj_writer & w, test_model & 
                 }
                 w.tensor(p + ".fc_mu.weight", {3, ch[4], 64});
                 w.tensor(p + ".fc_mu.bias", {64});
+                tm.audio = true;
+            } break;
+        case PROJECTOR_TYPE_REVERB_GEN:
+            {
+                g6_reverb_gen(w, hp, false);
+                tm.gen = g6_reverb_run;
+            } break;
+        case PROJECTOR_TYPE_REVERB_SPKENC:
+            {
+                // Higgs Audio v2 codec encoder: DAC encoder, HuBERT (1 layer), semantic encoder, RVQ
+                // convs are taps-major [IC, OC, K]
+                g6_reverb_gen(w, hp, true);
+                enc_hparams ha = hp;
+                ha.n_embd  = 64;
+                ha.n_layer = 1;
+                add_audio_kv(w, proj, ha, 1, true);
+                const int64_t dim = ha.n_embd;
+                auto snake = [&](const std::string & q, int64_t c) {
+                    w.norm(q + ".alpha", c);
+                    w.norm(q + ".beta", c);
+                };
+                const std::string p = "a.vae.enc";
+                const int     strides[5] = { 8, 5, 4, 2, 3 };
+                const int64_t ch[6]      = { 4, 8, 8, 8, 8, 8 };
+                const int64_t n_acoustic = 16;
+                w.tensor(p + ".conv_in.weight", {1, ch[0], 7});
+                w.tensor(p + ".conv_in.bias", {ch[0]});
+                for (int b = 0; b < 5; b++) {
+                    const std::string q = fmt("%s.blk.%d", p.c_str(), b);
+                    for (int r = 0; r < 3; r++) {
+                        const std::string rq = fmt("%s.res.%d", q.c_str(), r);
+                        snake(rq + ".snake1", ch[b]);
+                        w.tensor(rq + ".conv1.weight", {ch[b], ch[b], 7});
+                        w.tensor(rq + ".conv1.bias", {ch[b]});
+                        snake(rq + ".snake2", ch[b]);
+                        w.tensor(rq + ".conv2.weight", {ch[b], ch[b], 1});
+                        w.tensor(rq + ".conv2.bias", {ch[b]});
+                    }
+                    snake(q + ".snake", ch[b]);
+                    w.tensor(q + ".down.weight", {ch[b], ch[b + 1], 2 * strides[b]});
+                    w.tensor(q + ".down.bias", {ch[b + 1]});
+                }
+                snake(p + ".post_snake", ch[5]);
+                w.tensor(p + ".conv_out.weight", {ch[5], n_acoustic, 3});
+                w.tensor(p + ".conv_out.bias", {n_acoustic});
+
+                // HuBERT: the real kernels and strides, a grouped positional conv of 4 groups
+                const int64_t n_fe = 32;
+                const int     fe_k[7] = { 10, 3, 3, 3, 3, 2, 2 };
+                w.tensor("a.hub.resample.weight", {1, 2, 23});
+                for (int i = 0; i < 7; i++) {
+                    w.tensor(fmt("a.hub.fe.%d.weight", i), {i == 0 ? 1 : n_fe, n_fe, fe_k[i]});
+                }
+                w.norm("a.hub.fe.0.norm.weight", n_fe);
+                w.tensor("a.hub.fe.0.norm.bias", {n_fe});
+                w.norm("a.hub.fp.norm.weight", n_fe);
+                w.tensor("a.hub.fp.norm.bias", {n_fe});
+                w.tensor("a.hub.fp.proj.weight", {n_fe, dim});
+                w.tensor("a.hub.fp.proj.bias", {dim});
+                w.tensor("a.hub.pos_conv.weight", {dim / 4, dim / 4, 4, 8});
+                w.tensor("a.hub.pos_conv.bias", {dim});
+                w.norm("a.hub.norm.weight", dim);
+                w.tensor("a.hub.norm.bias", {dim});
+                for (const char * t : { TN_ATTN_Q, TN_ATTN_K, TN_ATTN_V, TN_ATTN_OUTPUT }) {
+                    w.tensor(fmt(t, "a", 0, "weight"), {dim, dim});
+                    w.tensor(fmt(t, "a", 0, "bias"), {dim});
+                }
+                for (const char * t : { TN_LN_1, TN_LN_2 }) {
+                    w.norm(fmt(t, "a", 0, "weight"), dim);
+                    w.tensor(fmt(t, "a", 0, "bias"), {dim});
+                }
+                w.tensor(fmt(TN_FFN_UP, "a", 0, "weight"), {dim, ha.n_ff});
+                w.tensor(fmt(TN_FFN_UP, "a", 0, "bias"), {ha.n_ff});
+                w.tensor(fmt(TN_FFN_DOWN, "a", 0, "weight"), {ha.n_ff, dim});
+                w.tensor(fmt(TN_FFN_DOWN, "a", 0, "bias"), {dim});
+
+                // semantic encoder: one block, one residual unit
+                w.tensor("a.sem.conv_in.weight", {dim, dim, 3});
+                w.tensor("a.sem.blk.0.res.0.conv1.weight", {dim, dim, 3});
+                w.tensor("a.sem.blk.0.res.0.conv2.weight", {dim, dim, 1});
+                w.tensor("a.sem.blk.0.conv.weight", {dim, dim, 3});
+                w.tensor("a.sem.blk.0.conv.bias", {dim});
+
+                const int64_t n_lat = 32;
+                w.tensor("a.fc.weight", {n_acoustic + dim, n_lat});
+                w.tensor("a.fc.bias", {n_lat});
+                for (int c = 0; c < 8; c++) {
+                    w.tensor(fmt("a.rvq.%d.in.weight", c), {n_lat, 8});
+                    w.tensor(fmt("a.rvq.%d.in.bias", c), {8});
+                    w.tensor(fmt("a.rvq.%d.codebook", c), {8, 1024});
+                    w.tensor(fmt("a.rvq.%d.out", c), {n_lat, 1024});
+                }
                 tm.audio = true;
             } break;
         case PROJECTOR_TYPE_YUE2_GEN:
