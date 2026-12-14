@@ -57,54 +57,67 @@ static __device__ __forceinline__ T warp_reduce_sum_impl(T x) {
     static_assert(width*stride <= 64, "reduction group exceeds maximum warp size");
 #if defined(GGML_USE_HIP)
     if constexpr (width*stride <= ggml_cuda_get_physical_warp_size()) {
-        constexpr int offset_first = width*stride/2;
-        if constexpr (stride == 1 && offset_first >= 1) {
-            x += ggml_hip_dpp_update<GGML_HIP_DPP_QUAD_PERM_1032>(x);
-        }
-        if constexpr (stride <= 2 && offset_first >= 2) {
-            x += ggml_hip_dpp_update<GGML_HIP_DPP_QUAD_PERM_2301>(x);
-        }
-        if constexpr (stride == 1 && offset_first >= 4) {
-            x += ggml_hip_dpp_update<GGML_HIP_DPP_ROW_HALF_MIRROR>(x);
-        }
-        if constexpr (stride <= 8 && offset_first >= 8) {
-            x += ggml_hip_dpp_update<GGML_HIP_DPP_ROW_ROR_8>(x);
-        }
-        if constexpr (stride > 1 && stride <= 4 && offset_first >= 4) {
-#if defined(RDNA)
-            x += ggml_hip_dpp_update<GGML_HIP_DPP_ROW_XMASK_4>(x);
-#else
-            if constexpr (offset_first >= 8) {
-                // row_ror:4 is equivalent to XOR4 after the XOR8 reduction.
-                x += ggml_hip_dpp_update<GGML_HIP_DPP_ROW_ROR_4>(x);
-            } else if constexpr (result == warp_reduce_result::FIRST) {
-                x += ggml_hip_dpp_update<GGML_HIP_DPP_ROW_SHL_4>(x);
-            } else if constexpr (result == warp_reduce_result::LAST) {
-                x += ggml_hip_dpp_update<GGML_HIP_DPP_ROW_SHR_4>(x);
-            } else {
-                x += ggml_hip_swizzle<GGML_HIP_SWIZZLE_SWAP4>(x);
+        // The XOR offsets are powers of two from stride to width*stride/2.
+        constexpr auto has_offset = [](int offset) { return stride <= offset && offset < width*stride; };
+
+        if constexpr (stride == 1) {
+            if constexpr (width >= 2) {
+                x += ggml_hip_dpp_update<GGML_HIP_DPP_QUAD_PERM_1032>(x);
             }
-#endif // defined(RDNA)
-        }
+            if constexpr (width >= 4) {
+                x += ggml_hip_dpp_update<GGML_HIP_DPP_QUAD_PERM_2301>(x);
+            }
+            if constexpr (width >= 8) {
+                x += ggml_hip_dpp_update<GGML_HIP_DPP_ROW_HALF_MIRROR>(x);
+            }
+            if constexpr (width >= 16) {
+                x += ggml_hip_dpp_update<GGML_HIP_DPP_ROW_ROR_8>(x);
+            }
+
 #if defined(GCN) || defined(CDNA)
-        if constexpr (width == 64 && stride == 1) {
-            x += ggml_hip_dpp_update<GGML_HIP_DPP_ROW_BCAST_15>(x);
-            x += ggml_hip_dpp_update<GGML_HIP_DPP_ROW_BCAST_31>(x);
-            if constexpr (result == warp_reduce_result::LAST) {
-                return x;
-            } else if constexpr (result == warp_reduce_result::FIRST) {
-                return ggml_hip_dpp_update<GGML_HIP_DPP_WAVE_ROR_1>(x);
-            } else {
-                return ggml_hip_readlane<63>(x);
+            if constexpr (width == 32 && result == warp_reduce_result::LAST) {
+                // The final sum is in lanes 31 and 63.
+                return x + ggml_hip_dpp_update<GGML_HIP_DPP_ROW_BCAST_15>(x);
+            }
+            if constexpr (width == 64) {
+                x += ggml_hip_dpp_update<GGML_HIP_DPP_ROW_BCAST_15>(x);
+                x += ggml_hip_dpp_update<GGML_HIP_DPP_ROW_BCAST_31>(x);
+                if constexpr (result == warp_reduce_result::LAST) {
+                    return x;
+                } else if constexpr (result == warp_reduce_result::FIRST) {
+                    return ggml_hip_dpp_update<GGML_HIP_DPP_WAVE_ROR_1>(x);
+                } else {
+                    return ggml_hip_readlane<63>(x);
+                }
+            }
+#endif // defined(GCN) || defined(CDNA)
+        } else {
+            if constexpr (has_offset(2)) {
+                x += ggml_hip_dpp_update<GGML_HIP_DPP_QUAD_PERM_2301>(x);
+            }
+            if constexpr (has_offset(8)) {
+                x += ggml_hip_dpp_update<GGML_HIP_DPP_ROW_ROR_8>(x);
+            }
+            if constexpr (has_offset(4)) {
+#if defined(RDNA)
+                x += ggml_hip_dpp_update<GGML_HIP_DPP_ROW_XMASK_4>(x);
+#else
+                if constexpr (has_offset(8)) {
+                    // row_ror:4 is equivalent to XOR4 after the XOR8 reduction.
+                    x += ggml_hip_dpp_update<GGML_HIP_DPP_ROW_ROR_4>(x);
+                } else if constexpr (result == warp_reduce_result::FIRST) {
+                    x += ggml_hip_dpp_update<GGML_HIP_DPP_ROW_SHL_4>(x);
+                } else if constexpr (result == warp_reduce_result::LAST) {
+                    x += ggml_hip_dpp_update<GGML_HIP_DPP_ROW_SHR_4>(x);
+                } else {
+                    x += ggml_hip_swizzle<GGML_HIP_SWIZZLE_SWAP4>(x);
+                }
+#endif // defined(RDNA)
             }
         }
-        if constexpr (width == 32 && stride == 1 && result == warp_reduce_result::LAST) {
-            // The final sum is in lanes 31 and 63.
-            return x + ggml_hip_dpp_update<GGML_HIP_DPP_ROW_BCAST_15>(x);
-        }
-#endif // defined(GCN) || defined(CDNA)
+
         // XOR32 before XOR16 allows reuse of the bpermute address VGPR, reducing register pressure.
-        if constexpr (stride <= 32 && offset_first >= 32) {
+        if constexpr (has_offset(32)) {
 #if defined(CDNA4) && __has_builtin(__builtin_amdgcn_permlane16_swap) && __has_builtin(__builtin_amdgcn_permlane32_swap)
             x = ggml_hip_permlane_swap_sum<32>(x);
 #elif defined(GCN) || defined(CDNA)
@@ -115,7 +128,7 @@ static __device__ __forceinline__ T warp_reduce_sum_impl(T x) {
             x += ggml_cuda_shfl_xor(x, 32, width*stride);
 #endif // defined(GCN) || defined(CDNA)
         }
-        if constexpr (stride <= 16 && offset_first >= 16) {
+        if constexpr (has_offset(16)) {
 #if defined(CDNA4) && __has_builtin(__builtin_amdgcn_permlane16_swap) && __has_builtin(__builtin_amdgcn_permlane32_swap)
             x = ggml_hip_permlane_swap_sum<16>(x);
 #elif defined(RDNA) && __has_builtin(__builtin_amdgcn_permlanex16)
