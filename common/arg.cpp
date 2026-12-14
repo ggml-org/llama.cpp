@@ -32,6 +32,8 @@
 
 #define LLAMA_MAX_URL_LENGTH 2084 // Maximum URL Length in Chrome: 2083
 
+static constexpr int32_t MIXED_REPS_MAX = 1000;
+
 using json = common_json;
 using namespace common_arg_utils;
 
@@ -1249,7 +1251,7 @@ bool common_params_to_map(int argc, char ** argv, llama_example ex, std::map<com
             throw std::invalid_argument(string_format("error: invalid argument: %s", arg.c_str()));
         }
         if (!seen_args.insert(arg).second) {
-            const bool skip = (arg == "--spec-type" || arg == "--mixed-step");
+            const bool skip = (arg == "--spec-type");
 
             if (!skip) {
                 LOG_WRN("DEPRECATED: argument '%s' specified multiple times, use comma-separated values instead (only last value will be used)\n", arg.c_str());
@@ -3325,20 +3327,24 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
                     throw std::invalid_argument("mixed step requires positive S,D,P and non-negative O");
                 }
             }
-            if (shape[0] == INT32_MAX) {
-                throw std::invalid_argument("mixed step requires room for one additional prompt sequence");
+            const size_t max_seqs = llama_max_parallel_sequences();
+            if (size_t(shape[0]) >= max_seqs) {
+                throw std::invalid_argument(string_format("--mixed-step allows at most %zu decode sequences (one sequence is reserved for the prompt)", max_seqs - 1));
             }
             params.batched_bench_mixed_steps.push_back({ shape[0], shape[1], shape[2], shape[3] });
         }
     ).set_examples({LLAMA_EXAMPLE_BENCH}));
     add_opt(common_arg(
         {"--mixed-reps"}, "N",
-        "number of timed trials per path for each --mixed-step (default: 5)",
-        [](common_params & params, int value) {
-            if (value < 1) {
-                throw std::invalid_argument("--mixed-reps must be positive");
+        string_format("number of timed trials per path for each --mixed-step (1-%d, default: 5)", MIXED_REPS_MAX),
+        [](common_params & params, const std::string & value) {
+            int32_t reps;
+            const char * end = value.data() + value.size();
+            const auto parsed = std::from_chars(value.data(), end, reps);
+            if (parsed.ec != std::errc{} || parsed.ptr != end || reps < 1 || reps > MIXED_REPS_MAX) {
+                throw std::invalid_argument(string_format("--mixed-reps must be an integer between 1 and %d", MIXED_REPS_MAX));
             }
-            params.batched_bench_mixed_reps = value;
+            params.batched_bench_mixed_reps = reps;
         }
     ).set_examples({LLAMA_EXAMPLE_BENCH}));
     add_opt(common_arg(
