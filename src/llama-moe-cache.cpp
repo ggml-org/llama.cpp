@@ -396,6 +396,11 @@ static bool llama_moe_cache_is_cpu_weight(const ggml_tensor * t) {
     return (dev == nullptr || ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) && !llama_moe_cache_is_cpu_extra_buft(buft);
 }
 
+// the scheduler only reads host weights, so the experts of other CPU buffers can only be read from the cache
+static bool llama_moe_cache_needs_cache(const ggml_tensor * t) {
+    return t != nullptr && llama_moe_cache_is_cpu_weight(t) && !ggml_backend_buffer_is_host(t->buffer);
+}
+
 // memory the page cache of the model files can use: MemAvailable, or less under a cgroup memory limit, 0 if unknown
 static size_t llama_moe_cache_mem_available() {
 #if defined(__linux__)
@@ -1974,10 +1979,15 @@ struct llama_moe_cache::impl {
     }
 
     // experts not in host memory are read into a staging buffer, the upload is synchronous so that the buffer can be reused
+    // in chunks, so that the buffer stays small (on wasm32 the heap does not shrink)
     void read_upload(const ggml_tensor * w, size_t w_offs, ggml_tensor * dst, size_t offs, size_t size) {
-        staging.resize(std::max(staging.size(), size));
-        ggml_backend_tensor_get(w, staging.data(), w_offs, size);
-        ggml_backend_tensor_set(dst, staging.data(), offs, size);
+        static constexpr size_t chunk = 4ull*1024*1024;
+        staging.resize(std::min(size, chunk));
+        for (size_t done = 0; done < size; done += chunk) {
+            const size_t n = std::min(size - done, chunk);
+            ggml_backend_tensor_get(w, staging.data(), w_offs + done, n);
+            ggml_backend_tensor_set(dst, staging.data(), offs + done, n);
+        }
     }
 
     void log_stats() const {
@@ -2006,6 +2016,16 @@ llama_moe_cache::llama_moe_cache(const llama_model & model, bool no_alloc, const
 
 llama_moe_cache::~llama_moe_cache() = default;
 
+bool llama_moe_cache::required(const llama_model & model) {
+    for (const auto & layer : model.layers) {
+        const auto experts = llama_moe_cache_layer_experts(layer);
+        if (std::any_of(experts.begin(), experts.end(), llama_moe_cache_needs_cache)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 ggml_tensor * llama_moe_cache::get_experts(const ggml_tensor * w) const {
     return pimpl->get_experts(w);
 }
@@ -2014,10 +2034,9 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
     const int32_t il = layer.il;
     ggml_context * ctx0 = g.ctx0;
 
-    // the scheduler only reads host experts, so experts in other CPU buffers must be read from the cache
     bool needs_cache = false;
     for (const ggml_tensor * w : { layer.up_exps, layer.gate_exps, layer.down_exps, layer.gate_up_exps }) {
-        needs_cache = needs_cache || (w != nullptr && llama_moe_cache_is_cpu_weight(w) && !ggml_backend_buffer_is_host(w->buffer));
+        needs_cache = needs_cache || llama_moe_cache_needs_cache(w);
     }
     auto skip = [&]() -> llama_moe_cache_lookup {
         if (needs_cache) {
