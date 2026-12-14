@@ -1261,18 +1261,41 @@ static void mul_mat_vec_q_moe_launch(
 }
 
 #if defined(GGML_USE_HIP) && !defined(GGML_CUDA_FORCE_CUBLAS)
-static constexpr int mmvq_prepared_max_cols(ggml_type type, int64_t m, int64_t k) {
+static constexpr int mmvq_prepared_min_cols(ggml_type type, int64_t k) {
+    switch (type) {
+        case GGML_TYPE_IQ4_NL:
+        case GGML_TYPE_MXFP4:
+            return 7;
+        case GGML_TYPE_Q5_1:
+            return k >= 3072 ? 7 : 6;
+        default:
+            return 6;
+    }
+}
+
+// Return zero for unsupported types or shapes where MMQ is preferred.
+static constexpr int mmvq_prepared_max_cols(ggml_type type, int64_t m, int64_t n, int64_t k) {
     if (m > 128) {
         if (type != GGML_TYPE_Q4_K) {
             return 0;
         }
+        // K = 2304 is the first Q4_K width above 2048. Prepared MMVQ can still win with only 16 active lanes in the third iteration.
         if (m <= 512 && k <= 2304) {
-            // At 512 rows, MMQ can win at the upper end of the Q4_K K and N ranges.
-            return m == 512 && k > 2048 ? 19 : 23;
+            if (m == 512 && k > 2048) {
+                // MMQ wins at 12 and 13 columns, but prepared MMVQ wins again at 19.
+                return (n == 12 || n == 13) ? 0 : 19;
+            }
+            return 23;
         }
         if (m <= 256 && k <= 4096) {
             return 12;
         }
+        return 0;
+    }
+
+    // TODO: Check whether enabling Stream-K would make MMQ faster for the two exceptions below.
+    // Q3_K and IQ4_XS do not use Stream-K for the GCN MMQ tile with J = 16.
+    if (m == 128 && n == 16 && k == 8192 && type != GGML_TYPE_Q3_K && type != GGML_TYPE_IQ4_XS) {
         return 0;
     }
 
@@ -1319,7 +1342,7 @@ static void mul_mat_vec_q_switch_ncols_dst(
     if (use_prepared) {
         GGML_ASSERT(!ids && nchannels_x == 1 && nchannels_y == 1 && nchannels_dst == 1 && nsamples_x == 1 && nsamples_dst == 1);
         // For small matrices, a zero column limit means the type is unsupported.
-        if constexpr (mmvq_prepared_max_cols(type, 128, 512) > 0) {
+        if constexpr (mmvq_prepared_max_cols(type, 128, MMVQ_MAX_BATCH_SIZE, 512) > 0) {
             constexpr int tile_cols = MMVQ_PREPARED_TILE_COLS;
             const int warp_size = ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size;
             const dim3 grid(nrows_x, (ncols_dst + tile_cols - 1)/tile_cols);
@@ -1814,8 +1837,8 @@ bool ggml_cuda_should_use_mmvq_prepared(const ggml_tensor * src0, const ggml_ten
     const int64_t m = src0->ne[1];
     const int64_t n = src1->ne[1];
     const int64_t k = src0->ne[0];
-    const int64_t min_cols = src0->type == GGML_TYPE_IQ4_NL ? 7 : 6;
-    const int64_t max_cols = mmvq_prepared_max_cols(src0->type, m, k);
+    const int64_t min_cols = mmvq_prepared_min_cols(src0->type, k);
+    const int64_t max_cols = mmvq_prepared_max_cols(src0->type, m, n, k);
     if (src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 ||
             m < 1 || k < 512 || k > 8192 || n < min_cols || n > max_cols) {
         return false;
