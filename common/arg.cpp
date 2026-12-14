@@ -2767,7 +2767,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         {"--moe-cache-mib"}, "N",
         "GPU cache size in MiB for the MoE experts kept in the CPU. with multiple GPUs, it is split among them like the layers (--tensor-split) (default: 0, disabled)",
         [](common_params & params, int value) {
-            if (value < 0) {
+            if (value < 0 || (size_t) value > SIZE_MAX/1024/1024) {
                 throw std::invalid_argument("invalid value");
             }
             params.moe_cache_size = (size_t) value*1024*1024;
@@ -2777,7 +2777,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         {"--moe-cache-host-mib"}, "N",
         "RAM cache size in MiB for routed MoE experts placed in host memory. on a miss, read the expert from the GGUF file. use with --moe-cache-mib. each context gets a cache of this size, split among GPUs like the layers (default: 0, disabled)",
         [](common_params & params, int value) {
-            if (value < 0) {
+            if (value < 0 || (size_t) value > SIZE_MAX/1024/1024) {
                 throw std::invalid_argument("invalid value");
             }
             params.moe_cache_host_size = (size_t) value*1024*1024;

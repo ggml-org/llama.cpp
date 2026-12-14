@@ -35,8 +35,6 @@ Closer to the limit, the page cache still holds most of the experts used in deco
 - `LLAMA_MOE_CACHE_DIRECT_IO=0` keeps the reads through mmap
 - `LLAMA_MOE_CACHE_DIRECT_IO=1` uses direct I/O for the unpinned experts whatever the model size
 
-On macOS automatic selection is not available; set `LLAMA_MOE_CACHE_DIRECT_IO=1` to use uncached reads.
-
 ## Picking the arguments
 
 Put the script in front of your server command:

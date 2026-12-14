@@ -1508,11 +1508,12 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
         size_t                          moe_cache_size;
         size_t                          moe_cache_host_size;
         bool                            direct_io;
+        bool                            file_ptr;
 
         device_config(std::vector<ggml_backend_dev_t> devs, std::string name, llama_split_mode split_mode, const llama_model_tensor_buft_override * experts = nullptr,
-                size_t moe_cache_size = 0, size_t moe_cache_host_size = 0, bool direct_io = false)
+                size_t moe_cache_size = 0, size_t moe_cache_host_size = 0, bool direct_io = false, bool file_ptr = true)
             : devs(std::move(devs)), label(std::move(name)), split_mode(split_mode), experts(experts),
-              moe_cache_size(moe_cache_size), moe_cache_host_size(moe_cache_host_size), direct_io(direct_io) {}
+              moe_cache_size(moe_cache_size), moe_cache_host_size(moe_cache_host_size), direct_io(direct_io), file_ptr(file_ptr) {}
     };
 
     const llama_model_tensor_buft_override host_experts_overrides[] = {
@@ -1572,7 +1573,9 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                 max_device_label_length = std::max(max_device_label_length, dev_configs.back().label.length());
                 dev_configs.emplace_back(std::vector<ggml_backend_dev_t>{devices_meta[0]}, "MoE host cache", LLAMA_SPLIT_MODE_LAYER, host_experts_overrides, 4*1024*1024, 5*1024*1024);
                 max_device_label_length = std::max(max_device_label_length, dev_configs.back().label.length());
-                dev_configs.emplace_back(std::vector<ggml_backend_dev_t>{devices_meta[0]}, "MoE host cache, direct I/O", LLAMA_SPLIT_MODE_LAYER, host_experts_overrides, 4*1024*1024, 5*1024*1024, true);
+                dev_configs.emplace_back(std::vector<ggml_backend_dev_t>{devices_meta[0]}, "MoE host cache, direct I/O", LLAMA_SPLIT_MODE_LAYER, host_experts_overrides, 4*1024*1024, 5*1024*1024, true, false);
+                max_device_label_length = std::max(max_device_label_length, dev_configs.back().label.length());
+                dev_configs.emplace_back(std::vector<ggml_backend_dev_t>{devices_meta[0]}, "MoE host cache, direct I/O, FILE", LLAMA_SPLIT_MODE_LAYER, host_experts_overrides, 4*1024*1024, 5*1024*1024, true);
                 max_device_label_length = std::max(max_device_label_length, dev_configs.back().label.length());
                 dev_configs.emplace_back(std::vector<ggml_backend_dev_t>{devices_meta[0]}, "MoE host fallback", LLAMA_SPLIT_MODE_LAYER, host_experts_overrides, 4*1024*1024, 1);
                 max_device_label_length = std::max(max_device_label_length, dev_configs.back().label.length());
@@ -1673,7 +1676,7 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                         if (host_cache) {
                             host_cache_path = get_tmp_gguf_path();
                             llama_model_save_to_file(model_and_ctx_cpu.first.get(), host_cache_path.c_str());
-                            if (!dc.direct_io) {
+                            if (dc.file_ptr) {
                                 host_cache_file = fopen(host_cache_path.c_str(), "rb");
                                 GGML_ASSERT(host_cache_file != nullptr);
                             }
@@ -1684,7 +1687,7 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                         }
                         model_and_ctx_dev = get_model_and_ctx(
                             host_cache ? nullptr : gguf_ctx.get(), host_cache_file, seed, stdev, dc.devs, dc.split_mode, encode,
-                            overrides, dc.moe_cache_size, dc.moe_cache_host_size, dc.direct_io ? host_cache_path.c_str() : nullptr);
+                            overrides, dc.moe_cache_size, dc.moe_cache_host_size, dc.file_ptr ? nullptr : host_cache_path.c_str());
                         if (host_cache) {
                             common_set_env("LLAMA_MOE_CACHE_DIRECT_IO", direct_io_old);
                         }

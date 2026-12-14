@@ -698,13 +698,22 @@ struct moe_cache_reader {
 #if defined(__linux__) || defined(_WIN32) || defined(__APPLE__)
         size_t align_max = 1;
         for (const auto & m : model.get_mappings()) {
+            std::unique_ptr<llama_file> f;
+            try {
+#if defined(__APPLE__)
+                f = std::make_unique<llama_file>(m.path.c_str(), "rb", false);
+#else
+                f = std::make_unique<llama_file>(m.path.c_str(), "rb", true);
+#endif
+            } catch (const std::runtime_error & e) {
+                LLAMA_LOG_WARN("%s: cannot open %s for direct I/O: %s; direct I/O is not used for it\n", __func__, m.path.c_str(), e.what());
+                continue;
+            }
 #if defined(__APPLE__)
             // no O_DIRECT: F_NOCACHE skips the page cache, the reads stay page aligned
-            auto f = std::make_unique<llama_file>(m.path.c_str(), "rb", false);
             const size_t align  = (size_t) sysconf(_SC_PAGESIZE);
             const bool   direct = fcntl(f->file_id(), F_NOCACHE, 1) != -1;
 #else
-            auto f = std::make_unique<llama_file>(m.path.c_str(), "rb", true);
             const size_t align  = f->read_alignment();
             const bool   direct = f->has_direct_io();
 #endif
@@ -1207,7 +1216,6 @@ struct llama_moe_cache::impl {
     };
 
     static constexpr int64_t max_batch = 32;
-    static constexpr size_t n_io_threads = 6;
 
     // tokens per ubatch that look up and fill the cache within the graph (see build_lookup)
     static constexpr int64_t max_in_graph = 8;
@@ -1233,6 +1241,7 @@ struct llama_moe_cache::impl {
     std::vector<uint8_t> host_miss;
     std::vector<moe_cache_io_task> io_tasks;
     std::unique_ptr<moe_cache_io_pool> io_pool;
+    size_t n_io_threads;
 
     float    cpu_share = 0.0f;
     uint32_t cpu_share_q = 0; // cpu_share in 1/65536, integer so that a simulator can reproduce the rounding
@@ -1254,8 +1263,8 @@ struct llama_moe_cache::impl {
     // views used by copy_experts
     ggml_context_ptr ctx_views;
 
-    impl(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share) :
-            n_expert_used(model.hparams.n_expert_used_max()), layers(model.layers.size()), cpu_share(std::clamp(cpu_share, 0.0f, 1.0f)) {
+    impl(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share, int32_t n_threads) :
+            n_expert_used(model.hparams.n_expert_used_max()), layers(model.layers.size()), n_io_threads(n_threads > 0 ? (size_t) n_threads : 1), cpu_share(std::clamp(cpu_share, 0.0f, 1.0f)) {
         for (size_t i = 0; i < backends.size(); ++i) {
             const auto dev_type = ggml_backend_dev_type(ggml_backend_get_device(backends[i]));
             if (dev_type == GGML_BACKEND_DEVICE_TYPE_GPU || dev_type == GGML_BACKEND_DEVICE_TYPE_IGPU) {
@@ -2386,8 +2395,8 @@ struct llama_moe_cache::impl {
     }
 };
 
-llama_moe_cache::llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share) :
-    pimpl(new impl(model, no_alloc, backends, bufts, size, cpu_share)) {
+llama_moe_cache::llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share, int32_t n_threads) :
+    pimpl(new impl(model, no_alloc, backends, bufts, size, cpu_share, n_threads)) {
 }
 
 llama_moe_cache::~llama_moe_cache() = default;

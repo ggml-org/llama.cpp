@@ -351,6 +351,14 @@ static void test(void) {
 
         argv = {"binary_name", "-m", "model.gguf", "--moe-cache-host-mib", "-1"};
         assert(false == common_params_parse(argv.size(), list_str_to_char(argv).data(), moe_cache_params, LLAMA_EXAMPLE_COMMON));
+
+#if SIZE_MAX == UINT32_MAX
+        argv = {"binary_name", "-m", "model.gguf", "--moe-cache-mib", "4096"};
+        assert(false == common_params_parse(argv.size(), list_str_to_char(argv).data(), moe_cache_params, LLAMA_EXAMPLE_COMMON));
+
+        argv = {"binary_name", "-m", "model.gguf", "--moe-cache-mib", "64", "--moe-cache-host-mib", "4096"};
+        assert(false == common_params_parse(argv.size(), list_str_to_char(argv).data(), moe_cache_params, LLAMA_EXAMPLE_COMMON));
+#endif
     }
 
     // multi-value args (CSV)
