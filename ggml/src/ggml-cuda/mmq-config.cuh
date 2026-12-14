@@ -343,6 +343,21 @@ static __host__ int ggml_cuda_mmq_get_nbytes_shared_x(const ggml_cuda_mmq_config
     return (txs.qs + txs.dm + txs.sc) * 4;
 }
 
+// [TAG_CONVERT_SCRATCH] fused gate/up/GLU MMQ: also write the GLU output as the MMQ src1 of the down projection that reads it,
+// in the layout of quantize_mmq_q8_1 or quantize_mmq_nvfp4. The I/2 dst rows of a tile are the K values row0 .. row0 + I/2 - 1 of the down projection.
+// NVFP4 can not use the per-column scale of quantize_mmq_nvfp4 (the amax of a whole column of the GLU output, which spans tiles).
+// Each tile uses the power-of-two scale 2^e >= amax/(6*448) of its I/2 values of a column instead, and ggml_cuda_mmq_nvfp4_fixup
+// then rescales the sub-block scales of the column to the largest e of the column, which becomes the per-column scale.
+struct ggml_cuda_mmq_q_out {
+    void   * q         = nullptr; // nullptr: no quantized output; block_q8_1_mmq or block_fp4_mmq
+    int      ds_layout = 0;       // q8_1: mmq_q8_1_ds_layout of the down projection
+    bool     nvfp4     = false;
+    int8_t * exp       = nullptr; // NVFP4: [row tile][column] e of the tile scales
+    int    * exp_max   = nullptr; // NVFP4: [column] largest e of the column (atomicMax, initialized to < -127)
+    int      ncols     = 0;       // columns of the GLU output
+    bool     write_dst = true;    // false: the down projection only reads q, skip the F32/BF16 GLU output
+};
+
 struct mmq_args {
     const char * x; ggml_type type_x; const int * y; const int32_t * ids_dst;
     const ggml_cuda_mm_id_tile_spec * tile_spec; void * dst; ggml_type type_dst; const float * y_scale;
@@ -352,6 +367,7 @@ struct mmq_args {
     int64_t ntj;
     int J_best; // Tile width in ne11(dense)/ne12(MoE) direction to use for optimal performance.
     ggml_cuda_mm_fusion_args_device fusion = {}; // gate != nullptr selects the fused gate/up/GLU path
+    ggml_cuda_mmq_q_out q_out = {}; // fused gate/up/GLU only
 };
 
 static size_t mmq_get_nbytes_shared(const ggml_cuda_mmq_config & config, const int cc) {

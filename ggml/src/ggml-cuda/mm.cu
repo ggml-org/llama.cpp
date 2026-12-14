@@ -436,6 +436,20 @@ static bool ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml
 static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
     GGML_TENSOR_BINARY_OP_LOCALS
 
+    // [TAG_CONVERT_SCRATCH] src1 was only written to the convert scratch, which only the dense MMQ path reads
+    if (ctx.convert_glu_pending == dst) {
+        const bool scale_fold = ggml_get_src_scale(dst, 0) != NULL &&
+            (src0->type == GGML_TYPE_NVFP4 || src0->type == GGML_TYPE_F8_E4M3) && ggml_nelements(ggml_get_src_scale(dst, 0)) == 1;
+        ggml_cuda_mm_fusion_args_host fusion = {};
+        if (scale_fold) {
+            fusion.x_scale   = ggml_get_src_scale(dst, 0);
+            fusion.prec_src1 = ggml_prec_get_src(dst, 1);
+        }
+        ggml_cuda_mul_mat_q(ctx, src0, src1, nullptr, dst, scale_fold ? &fusion : nullptr);
+        GGML_ASSERT(ctx.convert_glu_pending == nullptr && "the down projection of a GLU with an unwritten dst did not read the convert scratch");
+        return scale_fold;
+    }
+
     if (ggml_cuda_op_mul_mat_use_fwht(dst) && ggml_cuda_op_fwht(ctx, src1, dst)) {
         return false;
     }

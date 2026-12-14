@@ -2815,7 +2815,13 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 
                 ggml_cuda_internal_async_join(*cuda_ctx, node);
 
-                int nodes_to_skip = ggml_cuda_fusion_disabled() ? 0 : ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
+                // [TAG_CONVERT_SCRATCH] a down projection that must read the convert scratch is not fused
+                int nodes_to_skip = ggml_cuda_fusion_disabled() || cuda_ctx->convert_glu_pending == node ? 0 : ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
+                if (cuda_ctx->convert_glu_pending != nullptr) {
+                    for (int j = i + 1; j <= i + nodes_to_skip; ++j) {
+                        GGML_ASSERT(cgraph->nodes[j] != cuda_ctx->convert_glu_pending && "a fusion consumed the down projection of a GLU with an unwritten dst");
+                    }
+                }
 
                 // only the first node of a fused group can join
                 for (int j = i + 1; j <= i + nodes_to_skip; ++j) {
@@ -3020,7 +3026,7 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
 
         // the concurrent-stream reordering can move the matmuls past the end of the scratch lifetime
         if (!enable_graph_optimization) {
-            ggml_cuda_convert_add_scratch(cgraph, params);
+            ggml_cuda_convert_add_scratch(cgraph, params, cuda_ctx->device);
         }
     }
 
