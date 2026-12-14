@@ -1,15 +1,20 @@
-// the internal ops of the MoE expert cache on each device that has them, against a reference on the host:
+// MoE cache internal ops and compute buffer borrowing, against a reference on the host
 // ggml_internal_cache_assign, ggml_internal_cache_fill and ggml_internal_cache_book (see ggml-cuda/internal-ops.cu)
 
+#include "common.h"
 #include "ggml.h"
 #include "ggml-backend.h"
 #include "ggml-cpp.h"
+#include "gguf.h"
+#include "llama-cpp.h"
+#include "../src/llama-ext.h"
 
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <random>
@@ -603,6 +608,154 @@ static test_result test_cache(ggml_backend_t backend, ggml_backend_dev_t dev, st
     return ok ? TEST_OK : TEST_FAIL;
 }
 
+static void set_borrow_tensor(ggml_tensor * t, void *) {
+    std::mt19937 gen(std::hash<std::string>{}(t->name));
+    std::normal_distribution<float> dist(0.0f, 0.1f);
+    std::vector<float> data(ggml_nelements(t));
+    // keep the router's top-k the same across backends
+    const bool bias = strstr(t->name, "exp_probs_b") != nullptr;
+    for (size_t i = 0; i < data.size(); ++i) {
+        data[i] = bias ? 2.0f*i : dist(gen);
+    }
+    set_tensor(t, data);
+}
+
+static gguf_context_ptr borrow_model_meta() {
+    // two MoE layers per GPU in a layer split, one stays in the regular cache
+    gguf_context_ptr meta(gguf_init_empty());
+    gguf_set_val_str(meta.get(), "general.architecture",                       "deepseek2");
+    gguf_set_val_str(meta.get(), "tokenizer.ggml.model",                       "none");
+    gguf_set_val_u32(meta.get(), "deepseek2.vocab_size",                       128);
+    gguf_set_val_u32(meta.get(), "deepseek2.context_length",                   256);
+    gguf_set_val_u32(meta.get(), "deepseek2.embedding_length",                 128);
+    gguf_set_val_u32(meta.get(), "deepseek2.feed_forward_length",              192);
+    gguf_set_val_u32(meta.get(), "deepseek2.block_count",                      5);
+    gguf_set_val_u32(meta.get(), "deepseek2.leading_dense_block_count",        1);
+    gguf_set_val_u32(meta.get(), "deepseek2.attention.head_count",             1);
+    gguf_set_val_u32(meta.get(), "deepseek2.attention.q_lora_rank",            512);
+    gguf_set_val_u32(meta.get(), "deepseek2.attention.kv_lora_rank",           512);
+    gguf_set_val_u32(meta.get(), "deepseek2.attention.key_length",             576);
+    gguf_set_val_u32(meta.get(), "deepseek2.attention.value_length",           512);
+    gguf_set_val_u32(meta.get(), "deepseek2.attention.key_length_mla",         192);
+    gguf_set_val_u32(meta.get(), "deepseek2.attention.value_length_mla",       128);
+    gguf_set_val_f32(meta.get(), "deepseek2.attention.layer_norm_rms_epsilon", 1e-5f);
+    gguf_set_val_u32(meta.get(), "deepseek2.rope.dimension_count",             64);
+    gguf_set_val_u32(meta.get(), "deepseek2.expert_feed_forward_length",       192);
+    gguf_set_val_u32(meta.get(), "deepseek2.expert_count",                     64);
+    gguf_set_val_u32(meta.get(), "deepseek2.expert_used_count",                2);
+    gguf_set_val_u32(meta.get(), "deepseek2.expert_shared_count",              1);
+    gguf_set_val_u32(meta.get(), "deepseek2.expert_gating_func",               2);
+    return meta;
+}
+
+static test_result test_borrow(std::vector<ggml_backend_dev_t> devs, std::string & err) {
+    gguf_context_ptr meta = borrow_model_meta();
+    ggml_backend_dev_t cpu[] = { nullptr };
+    llama_model_params mp = llama_model_default_params();
+    mp.devices = cpu;
+    llama_model_ptr model_cpu(llama_model_init_from_user(meta.get(), set_borrow_tensor, nullptr, mp));
+
+    const size_t n_devs = devs.size();
+    const llama_model_tensor_buft_override overrides[] = { llm_ffn_exps_cpu_override(), { nullptr, nullptr } };
+    std::vector<float> tensor_split(llama_max_devices(), 1.0f);
+    devs.push_back(nullptr);
+    mp.devices               = devs.data();
+    mp.split_mode            = LLAMA_SPLIT_MODE_LAYER;
+    mp.tensor_split          = tensor_split.data();
+    mp.tensor_buft_overrides = overrides;
+    llama_model_ptr model(llama_model_init_from_user(meta.get(), set_borrow_tensor, nullptr, mp));
+    if (!model_cpu || !model) {
+        err = "failed to create model";
+        return TEST_FAIL;
+    }
+
+    llama_context_params cp = llama_context_default_params();
+    cp.n_threads       = 4;
+    cp.n_threads_batch = 4;
+    cp.n_ctx           = 256;
+    cp.n_ubatch        = 64;
+    llama_context_ptr ctx_cpu(llama_init_from_model(model_cpu.get(), cp));
+
+    // only the first GPU copies the host experts, so the second needs a larger ubatch to have room
+    cp.n_ubatch       = n_devs == 2 ? 256 : 64;
+    cp.moe_cache_size = (n_devs == 2 ? 2048 : 1536)*1024;
+    llama_context_ptr ctx(llama_init_from_model(model.get(), cp));
+    if (!ctx_cpu || !ctx) {
+        err = "failed to create context";
+        return TEST_FAIL;
+    }
+
+    // 70 splits into 64 + 6 on one GPU, 33 overwrites the banks even when 32 tokens fit
+    const uint32_t chunks[] = { 70, 1, 1, 1, 1, 1, 1, 1, 1, 8, 33, 8, 1 };
+    const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
+    common_batch batch_cpu(ctx_cpu.get());
+    common_batch batch(ctx.get());
+    for (uint32_t n : chunks) {
+        for (uint32_t i = 0; i < n; ++i) {
+            const int pos = batch.size();
+            batch_cpu.add(pos % n_vocab, pos, 0, true);
+            batch.add(pos % n_vocab, pos, 0, true);
+        }
+    }
+    if (llama_process(ctx_cpu.get(), LLAMA_PROCESS_TYPE_DECODE, batch_cpu.get())) {
+        err = "failed to decode reference";
+        return TEST_FAIL;
+    }
+
+    const uint32_t n_small = llama_get_moe_cache_borrow_info(ctx.get(), devs[0]).n_tokens;
+    int pos    = 0;
+    int n_fill = 0;
+    bool kept = false;
+    for (uint32_t n : chunks) {
+        if (llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get_sub_batch(pos, n))) {
+            err = "failed to decode at position " + std::to_string(pos);
+            return TEST_FAIL;
+        }
+        for (uint32_t i = 0; i < n; i += cp.n_ubatch) {
+            const bool small = std::min(cp.n_ubatch, n - i) <= n_small;
+            n_fill += small && !kept;
+            kept = small;
+        }
+        for (size_t i = 0; i < n_devs; ++i) {
+            const auto info = llama_get_moe_cache_borrow_info(ctx.get(), devs[i]);
+            // a custom offload threshold can leave no room for borrowing
+            if (info.n_layers == 0 && getenv("GGML_OP_OFFLOAD_MIN_BATCH")) {
+                return TEST_NOT_SUPPORTED;
+            }
+            if (info.n_layers == 0 || info.n_fill != n_fill) {
+                err = std::string(ggml_backend_dev_name(devs[i])) + " at position " + std::to_string(pos) +
+                    ": borrowed " + std::to_string(info.n_layers) + " layers, expected " + std::to_string(n_fill) + " fills, got " + std::to_string(info.n_fill);
+                return TEST_FAIL;
+            }
+        }
+
+        double error = 0.0;
+        double norm  = 0.0;
+        for (uint32_t i = 0; i < n; ++i) {
+            const float * ref = llama_get_logits_ith(ctx_cpu.get(), pos + i);
+            const float * out = llama_get_logits_ith(ctx.get(), i);
+            if (!ref || !out) {
+                err = "missing logits at position " + std::to_string(pos + i);
+                return TEST_FAIL;
+            }
+            for (int j = 0; j < n_vocab; ++j) {
+                error += (out[j] - ref[j])*(out[j] - ref[j]);
+                norm  += ref[j]*ref[j];
+            }
+        }
+        if (!(error/norm <= 1e-4)) {
+            err = "logits at position " + std::to_string(pos) + ": NMSE " + std::to_string(error/norm);
+            return TEST_FAIL;
+        }
+        pos += n;
+    }
+    if (n_fill < 2) {
+        err = "the borrowed banks were never refilled";
+        return TEST_FAIL;
+    }
+    return TEST_OK;
+}
+
 struct test_case {
     std::string name;
     std::function<test_result(ggml_backend_t, ggml_backend_dev_t, std::string &)> run;
@@ -626,10 +779,25 @@ static test_case cache_case(int n_expert, int n_layer, int n_slots, int n_used, 
     } };
 }
 
+static test_case borrow_case(ggml_backend_dev_t first = nullptr) {
+    const std::string name = first ? std::string("borrow, layer split with ") + ggml_backend_dev_name(first) : "borrow";
+    return { name, [first](ggml_backend_t, ggml_backend_dev_t dev, std::string & err) {
+        return first ? test_borrow({ first, dev }, err) : test_borrow({ dev }, err);
+    } };
+}
+
 int main(void) {
     ggml_backend_load_all();
+    llama_backend_init();
+    if (!getenv("LLAMA_TEST_VERBOSE")) {
+        llama_log_set([](ggml_log_level level, const char * text, void *) {
+            if (level == GGML_LOG_LEVEL_ERROR) {
+                fputs(text, stderr);
+            }
+        }, nullptr);
+    }
 
-    const std::vector<test_case> tests = {
+    const std::vector<test_case> ops = {
         fill_case(GGML_TYPE_F32,  { 10, 3, 12 }, 2, 20, 8),
         fill_case(GGML_TYPE_F32,  { 7, 10, 1 },  1, 5,  4),
         fill_case(GGML_TYPE_F32,  { 3, 5, 9 },   2, 16, 9),
@@ -649,12 +817,25 @@ int main(void) {
 
     int n_ok   = 0;
     int n_fail = 0;
+    ggml_backend_dev_t first_gpu = nullptr;
     for (size_t i = 0; i < ggml_backend_dev_count(); i++) {
         ggml_backend_dev_t dev = ggml_backend_dev_get(i);
         ggml_backend_ptr backend(ggml_backend_dev_init(dev, nullptr));
         if (!backend) {
             printf("%s: failed to init, skipped\n", ggml_backend_dev_name(dev));
             continue;
+        }
+
+        auto tests = ops;
+        const auto type = ggml_backend_dev_type(dev);
+        if ((type == GGML_BACKEND_DEVICE_TYPE_GPU || type == GGML_BACKEND_DEVICE_TYPE_IGPU) &&
+                ggml_backend_buft_get_max_size(ggml_backend_dev_buffer_type(dev)) == SIZE_MAX) {
+            tests.push_back(borrow_case());
+            if (!first_gpu) {
+                first_gpu = dev;
+            } else {
+                tests.push_back(borrow_case(first_gpu));
+            }
         }
 
         printf("%s (%s)\n", ggml_backend_dev_name(dev), ggml_backend_dev_description(dev));
@@ -680,6 +861,7 @@ int main(void) {
         }
     }
 
+    llama_backend_free();
     printf("%d passed, %d failed\n", n_ok, n_fail);
 
     return n_fail == 0 ? 0 : 1;
