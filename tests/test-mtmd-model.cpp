@@ -1836,9 +1836,9 @@ static bool make_mmproj_g4(projector_type proj, mmproj_writer & w, test_model & 
                     if (proj == PROJECTOR_TYPE_QWEN3A) {
                         w.tensor(fmt(TN_POS_EMBD, "a"), {hp.n_embd, 64});
                     } else {
-                        // small window, so that the mask cuts inside a clip; 130 s gives 2 segments
+                        // small window, so that the mask cuts inside a clip; 45 s is encoded in 2 pieces
                         w.kv(KEY_A_ATTN_WINDOW_SIZE, uint32_t(8));
-                        tm.audio_seconds = {1.0f, 30.0f, 130.0f};
+                        tm.stream = true;
                     }
                     add_vit(w, "a", hp.n_layer, hp.n_embd, hp.n_ff, {});
                     w.tensor(fmt(TN_MM_AUDIO_MLP, 1, "weight"), {hp.n_embd, hp.n_proj});

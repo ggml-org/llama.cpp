@@ -707,7 +707,7 @@ bool mtmd_audio_preprocessor_qwen3a::process(const float *                 sampl
 // mtmd_audio_preprocessor_fish_rt
 //
 // Matches LogMelSpectrogram of audio_mel.py (fishaudio/realtime1-mini-atd), used by the thinker:
-//   - the waveform is cut in segments of max_seconds, each one zero-padded to a multiple of 640 samples
+//   - the waveform is zero-padded to a multiple of 640 samples
 //   - center=False STFT, log10 mel, clamped to a fixed floor, then (x + 4) / 4
 //
 
@@ -721,25 +721,19 @@ bool mtmd_audio_preprocessor_fish_rt::process(const float *                 samp
         return false;
     }
 
-    const size_t seg_samples = (size_t) g::max_seconds * hparams.audio_sample_rate;
-    const size_t pad         = g::pad_multiple;
+    std::vector<float> padded((n_samples + g::pad_multiple - 1) / g::pad_multiple * g::pad_multiple, 0.0f);
+    std::copy(samples, samples + n_samples, padded.begin());
 
-    for (size_t off = 0; off < n_samples; off += seg_samples) {
-        const size_t n = std::min(seg_samples, n_samples - off);
-        std::vector<float> padded((n + pad - 1) / pad * pad, 0.0f);
-        std::copy(samples + off, samples + off + n, padded.begin());
-
-        mtmd_audio_mel mel;
-        if (!log_mel_spectrogram(padded.data(), (int) padded.size(), mel_config, shape_only, mel)) {
-            return false;
-        }
-        if (!shape_only) {
-            for (float & v : mel.data) {
-                v = (std::max(v, g::log_floor) + 4.0f) / 4.0f;
-            }
-        }
-        output.push_back(std::move(mel));
+    mtmd_audio_mel mel;
+    if (!log_mel_spectrogram(padded.data(), (int) padded.size(), mel_config, shape_only, mel)) {
+        return false;
     }
+    if (!shape_only) {
+        for (float & v : mel.data) {
+            v = (std::max(v, g::log_floor) + 4.0f) / 4.0f;
+        }
+    }
+    output.push_back(std::move(mel));
     return true;
 }
 
