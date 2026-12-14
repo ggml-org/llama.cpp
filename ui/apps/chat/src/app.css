@@ -17,6 +17,11 @@
 @import '../../../lib/ui/src/lib/styles/theme.css';
 @import './lib/styles/safe-area.css';
 
+/* Llama Chat's text in the system font, as in the apps around it; Llama UI's other apps keep Llama Sans */
+@theme inline {
+	--font-sans: ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif;
+}
+
 :root {
 	/* the page runs under the status bar and over the home indicator
 	   (viewport-fit=cover); what is pinned to a screen edge keeps clear of them
