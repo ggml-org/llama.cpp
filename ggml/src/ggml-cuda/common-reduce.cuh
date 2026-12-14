@@ -117,6 +117,7 @@ static __device__ __forceinline__ T warp_reduce_sum_impl(T x) {
                 }
             }
 #else
+            // XOR32 first can shorten the lifetime of the lane ID VGPR across the XOR16 swizzle.
             if constexpr (width == 64) {
                 x = ggml_hip_sum_xor32(x);
             }
