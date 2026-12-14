@@ -99,10 +99,10 @@ enum mmvq_parameter_table_id {
     MMVQ_PARAMETERS_RDNA1,
     MMVQ_PARAMETERS_RDNA2,
     MMVQ_PARAMETERS_RDNA3_0,
+    MMVQ_PARAMETERS_RDNA3_5, // RDNA3.5 and RDNA4_M: default parameters
     MMVQ_PARAMETERS_RDNA4,
     MMVQ_PARAMETERS_GB10,
-    MMVQ_PARAMETERS_ORIN,
-    MMVQ_PARAMETERS_RDNA3_5, // RDNA3.5 and RDNA4_M: default parameters
+    MMVQ_PARAMETERS_ORIN
 };
 
 static constexpr __device__ mmvq_parameter_table_id get_device_table_id() {
