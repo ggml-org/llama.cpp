@@ -1522,6 +1522,7 @@ static void htp_main_thread(void * context) {
     struct htp_context * ctx = (struct htp_context *) context;
 
     FARF(HIGH, "htp-main-thread: started");
+    unsigned n_err = 0;
 
     while (!atomic_load(&ctx->killed)) {
         uint32_t flags = 0;
@@ -1530,12 +1531,17 @@ static void htp_main_thread(void * context) {
 
         int err = dspqueue_peek(ctx->dsp_queue, &flags, &num_buffers, &message_length, 50000);
         if (err == 0) {
+            n_err = 0;
             process_ops(ctx);
         } else if (err == AEE_EWOULDBLOCK || err == AEE_EEXPIRED) {
             continue;
         } else {
-            FARF(ERROR, "dspqueue_peek failed: 0x%08x", (unsigned) err);
-            break;
+            // Do not leave the loop: nothing else reads this session's queue, so the host would wedge on write forever. Seen on v75: dspqueue_peek returns AEE_ENOMORE (0x2f) from its internal signal wait mid-decode. Retry after a short sleep; htp_iface_stop ends the loop via ctx->killed. (Upstream llama.cpp issue #30309.)
+            if (n_err++ < 8 || (n_err % 1000) == 0) {
+                FARF(ERROR, "dspqueue_peek failed: 0x%08x (%u in a row), retrying", (unsigned) err, n_err);
+            }
+            qurt_sleep(1000);
+            continue;
         }
     }
 
