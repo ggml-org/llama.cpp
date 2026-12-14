@@ -105,7 +105,7 @@ layout(binding = 9) readonly buffer Scale1 { float data_scale1[]; };
 const uint NO_OFFSET = 0xFFFFFFFFu;
 
 // With BIAS, every projection the kernel computes has its biases.
-float bias(const bool up, const int expert, const uint row) {
+float loadbias(const bool up, const int expert, const uint row) {
     if (!BIAS) {
         return 0.0;
     }
@@ -185,7 +185,7 @@ void main() {
         float bias0[MAX_ROWS];
         [[unroll]] for (uint i = 0; i < ROWS; ++i) {
             scale0[i] = expert >= 0 ? wscale(false, expert, r0 + i) : 0.0;
-            bias0[i] = expert >= 0 ? bias(false, expert, r0 + i) : 0.0;
+            bias0[i] = expert >= 0 ? loadbias(false, expert, r0 + i) : 0.0;
         }
         if (expert >= 0) {
             rows_dot(p.a_offset0 + uint(expert) * p.nb02 + r0 * (K / QUANT_K), (tok * p.nb12 + e * p.nb11) / 4, lane, acc);
@@ -233,9 +233,9 @@ void main() {
     float bias0 = 0.0, bias1 = 0.0;
     if (expert >= 0 && first && lane < ROWS) {
         scale0 = wscale(false, expert, r0 + lane);
-        bias0 = bias(false, expert, r0 + lane);
+        bias0 = loadbias(false, expert, r0 + lane);
         scale1 = wscale(true, expert, r0 + lane);
-        bias1 = bias(true, expert, r0 + lane);
+        bias1 = loadbias(true, expert, r0 + lane);
     }
     if (expert >= 0) {
         const uint ib = uint(expert) * p.nb02 + r0 * (K / QUANT_K);
