@@ -11,7 +11,7 @@
 #include "log.h"
 #include "sampling.h"
 #include "speculative.h"
-#include "treeflash-head.h"
+#include "litetree-head.h"
 #include "preset.h"
 
 #include <algorithm>
@@ -366,6 +366,10 @@ common_models_handler common_models_handler_init(const common_params & params, l
                                              params.speculative.types.end(),
                                              COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR) != params.speculative.types.end();
 
+    const bool spec_type_draft_litetree = std::find(params.speculative.types.begin(),
+                                             params.speculative.types.end(),
+                                             COMMON_SPECULATIVE_TYPE_DRAFT_LITETREE) != params.speculative.types.end();
+
     const bool spec_type_draft_eagle3 = std::find(params.speculative.types.begin(),
                                            params.speculative.types.end(),
                                            COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3) != params.speculative.types.end();
@@ -390,7 +394,7 @@ common_models_handler common_models_handler_init(const common_params & params, l
     opts.offline         = params.offline;
     opts.download_mtp    = spec_type_draft_mtp;
     opts.download_eagle3 = spec_type_draft_eagle3;
-    opts.download_dflash = spec_type_draft_dflash || spec_type_draft_dflash2 || spec_type_draft_lilicorr || params.speculative.has_tree();
+    opts.download_dflash = spec_type_draft_dflash || spec_type_draft_dflash2 || spec_type_draft_lilicorr || spec_type_draft_litetree;
     opts.download_dspark = spec_type_draft_dspark;
     opts.download_mmproj = use_mmproj && !params.no_mmproj
                         && params.mmproj.path.empty() && params.mmproj.url.empty();
@@ -735,12 +739,12 @@ void common_models_handler_apply(common_models_handler & handler, common_params 
         const auto detected = common_speculative_types_from_gguf(params.speculative.draft.mparams.path);
         if (automatic && !detected.empty()) {
             types = detected;
-        } else if (dflash != types.end() && detected.size() == 1 && detected.front() == COMMON_SPECULATIVE_TYPE_DRAFT_TREEFLASH) {
-            *dflash = COMMON_SPECULATIVE_TYPE_DRAFT_TREEFLASH;
+        } else if (dflash != types.end() && detected.size() == 1 && detected.front() == COMMON_SPECULATIVE_TYPE_DRAFT_LITETREE) {
+            *dflash = COMMON_SPECULATIVE_TYPE_DRAFT_LITETREE;
         }
     }
     if (params.speculative.has_tree() && !params.speculative.draft.n_max_explicit) {
-        params.speculative.draft.n_max = common_treeflash_head::depth;
+        params.speculative.draft.n_max = common_litetree_head::depth;
     }
 }
 
@@ -4390,7 +4394,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             auto types = common_speculative_types_from_names(types_str);
             params.speculative.types.insert(params.speculative.types.end(), types.begin(), types.end());
             if (params.speculative.has_tree() && !params.speculative.draft.n_max_explicit) {
-                params.speculative.draft.n_max = common_treeflash_head::depth;
+                params.speculative.draft.n_max = common_litetree_head::depth;
             }
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_TYPE"));

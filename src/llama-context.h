@@ -124,7 +124,7 @@ struct llama_context {
     void set_embeddings (bool value);
     void set_embeddings_nextn(bool value, bool masked);
     bool set_draft_shortlist(int32_t top_k);
-    bool treeflash_score(const float * hidden, const llama_token * candidates, const llama_token * parents,
+    bool litetree_score(const float * hidden, const llama_token * candidates, const llama_token * parents,
             const float * features, const float * historical, float * result);
     void set_embeddings_layer_inp(uint32_t lid, bool enable);
     void set_embeddings_layer_inp_dev(bool value);
@@ -464,13 +464,13 @@ private:
 
     // The scorer depends on history features gathered using this round's candidate IDs.
     // Its persistent graph shares the context's backends without evicting the backbone graph.
-    struct treeflash_compute {
+    struct litetree_compute {
         ggml_context_ptr ctx;
         ggml_backend_sched_ptr sched;
         ggml_cgraph * graph;
         ggml_tensor * hidden, * candidates, * parents, * features, * historical, * result;
     };
-    std::unique_ptr<treeflash_compute> treeflash;
+    std::unique_ptr<litetree_compute> litetree;
 
     // Separate arenas give batches with and without outputs distinct CUDA graph cache keys.
     std::array<llm_graph_result_ptr, 2> gf_res_prev;

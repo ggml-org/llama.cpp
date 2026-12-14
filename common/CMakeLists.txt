@@ -111,8 +111,8 @@ add_library(${TARGET}
     sampling.h
     speculative.cpp
     speculative.h
-    treeflash-head.cpp
-    treeflash-head.h
+    litetree-head.cpp
+    litetree-head.h
     subproc.cpp
     subproc.h
     trie.cpp

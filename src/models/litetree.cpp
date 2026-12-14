@@ -29,32 +29,32 @@ void llama_model_dflash::load_tensors_litetree() {
         return t;
     };
     const int64_t n_vocab = vocab.n_tokens();
-    const int64_t rank = extent(LLM_TENSOR_TREEFLASH_EMBEDDING, "value", 0);
-    const int64_t mh   = extent(LLM_TENSOR_TREEFLASH_WM, "weight", 1);
-    const int64_t mlp  = extent(LLM_TENSOR_TREEFLASH_MLP_0, "weight", 1);
+    const int64_t rank = extent(LLM_TENSOR_LITETREE_EMBEDDING, "value", 0);
+    const int64_t mh   = extent(LLM_TENSOR_LITETREE_WM, "weight", 1);
+    const int64_t mlp  = extent(LLM_TENSOR_LITETREE_MLP_0, "weight", 1);
 
     auto & w = litetree_weights;
-    w.value  = load(LLM_TENSOR_TREEFLASH_EMBEDDING, "value",  {rank, n_vocab}, GGML_TYPE_F16);
-    w.parent = load(LLM_TENSOR_TREEFLASH_EMBEDDING, "parent", {rank, n_vocab}, GGML_TYPE_F16);
-    w.wh     = load(LLM_TENSOR_TREEFLASH_WH,    "weight", {hparams.n_embd, rank});
-    w.wm     = load(LLM_TENSOR_TREEFLASH_WM,    "weight", {rank, mh});
-    w.mlp0   = load(LLM_TENSOR_TREEFLASH_MLP_0, "weight", {feature_count + mh, mlp});
-    w.mp     = load(LLM_TENSOR_TREEFLASH_M,     "weight", {rank, rank});
-    w.g      = load(LLM_TENSOR_TREEFLASH_G,      nullptr, {rank, depth});
-    w.gh     = load(LLM_TENSOR_TREEFLASH_GH,     nullptr, {rank, depth});
-    w.mk     = load(LLM_TENSOR_TREEFLASH_MK_IN, "weight", {top_k, mlp});
-    w.b0     = load(LLM_TENSOR_TREEFLASH_MLP_0, "bias",   {mlp});
-    w.mlp2   = load(LLM_TENSOR_TREEFLASH_MLP_2, "weight", {mlp, top_k + 2});
-    w.b2     = load(LLM_TENSOR_TREEFLASH_MLP_2, "bias",   {top_k + 2});
+    w.value  = load(LLM_TENSOR_LITETREE_EMBEDDING, "value",  {rank, n_vocab}, GGML_TYPE_F16);
+    w.parent = load(LLM_TENSOR_LITETREE_EMBEDDING, "parent", {rank, n_vocab}, GGML_TYPE_F16);
+    w.wh     = load(LLM_TENSOR_LITETREE_WH,    "weight", {hparams.n_embd, rank});
+    w.wm     = load(LLM_TENSOR_LITETREE_WM,    "weight", {rank, mh});
+    w.mlp0   = load(LLM_TENSOR_LITETREE_MLP_0, "weight", {feature_count + mh, mlp});
+    w.mp     = load(LLM_TENSOR_LITETREE_M,     "weight", {rank, rank});
+    w.g      = load(LLM_TENSOR_LITETREE_G,      nullptr, {rank, depth});
+    w.gh     = load(LLM_TENSOR_LITETREE_GH,     nullptr, {rank, depth});
+    w.mk     = load(LLM_TENSOR_LITETREE_MK_IN, "weight", {top_k, mlp});
+    w.b0     = load(LLM_TENSOR_LITETREE_MLP_0, "bias",   {mlp});
+    w.mlp2   = load(LLM_TENSOR_LITETREE_MLP_2, "weight", {mlp, top_k + 2});
+    w.b2     = load(LLM_TENSOR_LITETREE_MLP_2, "bias",   {top_k + 2});
 
     auto & cal = litetree_calibration;
-    cal.token_bias = load(LLM_TENSOR_TREEFLASH_EMBEDDING, "bias", {n_vocab});
-    cal.rank_bias  = load(LLM_TENSOR_TREEFLASH_Q, "weight", {2*(top_k + 1), 1});
-    cal.offsets    = load(LLM_TENSOR_TREEFLASH_T,     nullptr, {top_k, slots, depth});
-    cal.scale      = load(LLM_TENSOR_TREEFLASH_LOG_A, nullptr, {depth});
-    cal.outside    = load(LLM_TENSOR_TREEFLASH_BN,    nullptr, {depth});
-    cal.same       = load(LLM_TENSOR_TREEFLASH_EQ,    nullptr, {depth});
-    cal.alpha      = load(LLM_TENSOR_TREEFLASH_ALPHA, nullptr, {depth});
+    cal.token_bias = load(LLM_TENSOR_LITETREE_EMBEDDING, "bias", {n_vocab});
+    cal.rank_bias  = load(LLM_TENSOR_LITETREE_Q, "weight", {2*(top_k + 1), 1});
+    cal.offsets    = load(LLM_TENSOR_LITETREE_T,     nullptr, {top_k, slots, depth});
+    cal.scale      = load(LLM_TENSOR_LITETREE_LOG_A, nullptr, {depth});
+    cal.outside    = load(LLM_TENSOR_LITETREE_BN,    nullptr, {depth});
+    cal.same       = load(LLM_TENSOR_LITETREE_EQ,    nullptr, {depth});
+    cal.alpha      = load(LLM_TENSOR_LITETREE_ALPHA, nullptr, {depth});
 
     load_tensors_dflash2_conv();
 }
@@ -115,9 +115,9 @@ llama_model_dflash::graph_litetree::graph_litetree(const llm_graph_params & para
     build_shortlist(hidden);
 }
 
-bool llama_treeflash_get_calibration(const llama_model * model, float * token_bias, float * rank_bias,
+bool llama_litetree_get_calibration(const llama_model * model, float * token_bias, float * rank_bias,
         float * offsets, float * scale, float * outside, float * same, float * alpha) {
-    if (llama_model_dflash_variant(model) != LLAMA_DFLASH_VARIANT_TREEFLASH ||
+    if (llama_model_dflash_variant(model) != LLAMA_DFLASH_VARIANT_LITETREE ||
             !token_bias || !rank_bias || !offsets || !scale || !outside || !same || !alpha) {
         return false;
     }
@@ -156,9 +156,9 @@ static ggml_tensor * build_scores(ggml_context * ctx, const llama_model_dflash::
     return ggml_concat(ctx, pairs, logits, 0);
 }
 
-bool llama_context::treeflash_score(const float * hidden, const llama_token * candidates, const llama_token * parents,
+bool llama_context::litetree_score(const float * hidden, const llama_token * candidates, const llama_token * parents,
         const float * features, const float * historical, float * result) {
-    if (llama_model_dflash_variant(&model) != LLAMA_DFLASH_VARIANT_TREEFLASH ||
+    if (llama_model_dflash_variant(&model) != LLAMA_DFLASH_VARIANT_LITETREE ||
             !hidden || !candidates || !parents || !features || !historical || !result) {
         return false;
     }
@@ -167,13 +167,13 @@ bool llama_context::treeflash_score(const float * hidden, const llama_token * ca
     if (std::any_of(candidates, candidates + top_k*depth, invalid) || std::any_of(parents, parents + rows, invalid)) {
         return false;
     }
-    if (!treeflash) {
+    if (!litetree) {
         const auto & w = static_cast<const llama_model_dflash &>(model).litetree_weights;
         if (!w.wh || !w.wh->buffer) {
             return false;
         }
         constexpr size_t n_nodes = 128;
-        auto state = std::make_unique<treeflash_compute>();
+        auto state = std::make_unique<litetree_compute>();
         state->ctx.reset(ggml_init({n_nodes*ggml_tensor_overhead() + ggml_graph_overhead_custom(n_nodes, false), nullptr, true}));
         if (!state->ctx) {
             return false;
@@ -199,25 +199,25 @@ bool llama_context::treeflash_score(const float * hidden, const llama_token * ca
         if (!ggml_backend_sched_alloc_graph(state->sched.get(), state->graph)) {
             return false;
         }
-        treeflash = std::move(state);
+        litetree = std::move(state);
     }
     auto upload = [](ggml_tensor * t, const void * data) { ggml_backend_tensor_set(t, data, 0, ggml_nbytes(t)); };
-    upload(treeflash->hidden, hidden);
-    upload(treeflash->candidates, candidates);
-    upload(treeflash->parents, parents);
-    upload(treeflash->features, features);
-    upload(treeflash->historical, historical);
-    if (ggml_backend_sched_graph_compute(treeflash->sched.get(), treeflash->graph) != GGML_STATUS_SUCCESS) {
+    upload(litetree->hidden, hidden);
+    upload(litetree->candidates, candidates);
+    upload(litetree->parents, parents);
+    upload(litetree->features, features);
+    upload(litetree->historical, historical);
+    if (ggml_backend_sched_graph_compute(litetree->sched.get(), litetree->graph) != GGML_STATUS_SUCCESS) {
         return false;
     }
-    ggml_backend_tensor_get(treeflash->result, result, 0, ggml_nbytes(treeflash->result));
+    ggml_backend_tensor_get(litetree->result, result, 0, ggml_nbytes(litetree->result));
     return true;
 }
 
-bool llama_treeflash_score(llama_context * ctx, const float * hidden, const llama_token * candidates,
+bool llama_litetree_score(llama_context * ctx, const float * hidden, const llama_token * candidates,
         const llama_token * parents, const float * features, const float * historical, float * result) {
     try {
-        return ctx && ctx->treeflash_score(hidden, candidates, parents, features, historical, result);
+        return ctx && ctx->litetree_score(hidden, candidates, parents, features, historical, result);
     } catch (const std::exception & e) {
         LLAMA_LOG_ERROR("%s: %s\n", __func__, e.what());
         return false;

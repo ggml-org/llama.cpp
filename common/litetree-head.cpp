@@ -1,4 +1,4 @@
-#include "treeflash-head.h"
+#include "litetree-head.h"
 
 #include "ggml.h"
 
@@ -9,9 +9,9 @@
 #include <stdexcept>
 
 namespace {
-constexpr int D = common_treeflash_head::depth;
-constexpr int K = common_treeflash_head::top_k;
-constexpr int S = common_treeflash_head::slots;
+constexpr int D = common_litetree_head::depth;
+constexpr int K = common_litetree_head::top_k;
+constexpr int S = common_litetree_head::slots;
 constexpr int ROWS = D*S;
 // Current/previous candidate log probabilities, outside mass, depth, parent slot,
 // parent log probability, and parent rank in the current shortlist.
@@ -36,13 +36,13 @@ struct candidate_path {
 
 } // namespace
 
-void common_treeflash_history::reset(const std::vector<llama_token> & prompt) {
+void common_litetree_history::reset(const std::vector<llama_token> & prompt) {
     rows.clear();
     clock = 0;
     commit(prompt);
 }
 
-void common_treeflash_history::commit(const std::vector<llama_token> & tokens) {
+void common_litetree_history::commit(const std::vector<llama_token> & tokens) {
     for (size_t i = 1; i < tokens.size(); ++i) {
         auto & r = rows[tokens[i - 1]];
         size_t slot = 0;
@@ -64,13 +64,13 @@ void common_treeflash_history::commit(const std::vector<llama_token> & tokens) {
     }
 }
 
-void common_treeflash_history::observe(llama_token parent, const llama_token * ids8, const float * probabilities8) {
+void common_litetree_history::observe(llama_token parent, const llama_token * ids8, const float * probabilities8) {
     auto & r = rows[parent];
     std::copy_n(ids8, 8, r.verifier_ids.begin());
     std::copy_n(probabilities8, 8, r.verifier_p.begin());
 }
 
-void common_treeflash_history::observe_logits(llama_token parent, const float * logits, int32_t n_vocab, float top_p) {
+void common_litetree_history::observe_logits(llama_token parent, const float * logits, int32_t n_vocab, float top_p) {
     if (n_vocab < 8) {
         throw std::invalid_argument("LiteTree requires at least eight verifier logits");
     }
@@ -111,7 +111,7 @@ void common_treeflash_history::observe_logits(llama_token parent, const float * 
     observe(parent, ids.data(), weights.data());
 }
 
-void common_treeflash_history::features(llama_token parent, const llama_token * ids, float * out) const {
+void common_litetree_history::features(llama_token parent, const llama_token * ids, float * out) const {
     std::fill_n(out, K, 0.0f);
     auto found = rows.find(parent);
     if (found == rows.end()) {
@@ -143,7 +143,7 @@ void common_treeflash_history::features(llama_token parent, const llama_token * 
     }
 }
 
-common_treeflash_head::common_treeflash_head(llama_context * draft) : draft(draft) {
+common_litetree_head::common_litetree_head(llama_context * draft) : draft(draft) {
     const auto * model = llama_get_model(draft);
     vocab = llama_vocab_n_tokens(llama_model_get_vocab(model));
     token_bias.resize(vocab);
@@ -153,16 +153,16 @@ common_treeflash_head::common_treeflash_head(llama_context * draft) : draft(draf
     outside_bias.resize(D);
     same.resize(D);
     alpha.resize(D);
-    if (!llama_treeflash_get_calibration(model, token_bias.data(), rank_bias.data(), offsets.data(),
+    if (!llama_litetree_get_calibration(model, token_bias.data(), rank_bias.data(), offsets.data(),
                 scale.data(), outside_bias.data(), same.data(), alpha.data())) {
         throw std::runtime_error("could not read embedded LiteTree score calibration");
     }
 }
 
-int32_t common_treeflash_head::vocab_size() const { return vocab; }
+int32_t common_litetree_head::vocab_size() const { return vocab; }
 
-std::vector<common_treeflash_node> common_treeflash_head::propose(llama_token root, const llama_token * ids,
-        const float * logp, const float * hidden, const common_treeflash_history & history, const float * gumbels,
+std::vector<common_litetree_node> common_litetree_head::propose(llama_token root, const llama_token * ids,
+        const float * logp, const float * hidden, const common_litetree_history & history, const float * gumbels,
         int node_budget) {
     GGML_ASSERT(node_budget >= 1 && node_budget <= nodes);
     if (root < 0 || root >= vocab ||
@@ -203,7 +203,7 @@ std::vector<common_treeflash_node> common_treeflash_head::propose(llama_token ro
         }
     }
     std::array<float, (2*K+2)*ROWS> network;
-    if (!llama_treeflash_score(draft, hidden, ids, parents.data(), features.data(), historical.data(), network.data())) {
+    if (!llama_litetree_score(draft, hidden, ids, parents.data(), features.data(), historical.data(), network.data())) {
         throw std::runtime_error("embedded LiteTree head graph execution failed");
     }
     std::array<double, K*ROWS> scores;
@@ -260,7 +260,7 @@ std::vector<common_treeflash_node> common_treeflash_head::propose(llama_token ro
         }
     }
 
-    std::vector<common_treeflash_node> tree{{root, -1, 0}};
+    std::vector<common_litetree_node> tree{{root, -1, 0}};
     tree.reserve(node_budget);
     std::priority_queue<candidate_path> frontier;
     auto offer = [&](int parent, int slot, double prefix_score) {

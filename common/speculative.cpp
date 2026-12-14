@@ -9,7 +9,7 @@
 #include "ngram-map.h"
 #include "ngram-mod.h"
 #include "sampling.h"
-#include "treeflash-head.h"
+#include "litetree-head.h"
 
 #include <algorithm>
 #include <cassert>
@@ -79,7 +79,7 @@ const std::map<std::string, common_speculative_type> common_speculative_type_fro
     {"draft-dspark",   COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK},
     {"draft-dflash2",  COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2},
     {"draft-lilicorr", COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR},
-    {"draft-litetree", COMMON_SPECULATIVE_TYPE_DRAFT_TREEFLASH},
+    {"draft-litetree", COMMON_SPECULATIVE_TYPE_DRAFT_LITETREE},
     {"ngram-simple",   COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE},
     {"ngram-map-k",    COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K},
     {"ngram-map-k4v",  COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V},
@@ -1961,16 +1961,16 @@ public:
     }
 };
 
-struct common_speculative_impl_treeflash final : common_speculative_impl_draft_dflash {
-    using head_t = common_treeflash_head;
+struct common_speculative_impl_litetree final : common_speculative_impl_draft_dflash {
+    using head_t = common_litetree_head;
     head_t head;
-    common_treeflash_history history;
-    std::vector<common_treeflash_node> tree;
+    common_litetree_history history;
+    std::vector<common_litetree_node> tree;
     llama_pos root_pos = 0;
     bool new_request = true;
 
-    common_speculative_impl_treeflash(const common_params_speculative & config, uint32_t n_seq)
-            : common_speculative_impl_draft_dflash(config, n_seq, COMMON_SPECULATIVE_TYPE_DRAFT_TREEFLASH),
+    common_speculative_impl_litetree(const common_params_speculative & config, uint32_t n_seq)
+            : common_speculative_impl_draft_dflash(config, n_seq, COMMON_SPECULATIVE_TYPE_DRAFT_LITETREE),
               head(config.draft.ctx_dft) {
         const auto * vocab = llama_model_get_vocab(llama_get_model(params.ctx_tgt));
         const int budget = std::min(params.n_max, int(head_t::depth));
@@ -1992,7 +1992,7 @@ struct common_speculative_impl_treeflash final : common_speculative_impl_draft_d
                 __func__, head_t::depth, head_t::top_k, budget + 1);
     }
 
-    ~common_speculative_impl_treeflash() override {
+    ~common_speculative_impl_litetree() override {
         llama_set_draft_shortlist(params.ctx_dft, 0);
     }
 
@@ -3096,7 +3096,7 @@ std::string common_speculative_type_to_str(common_speculative_type type) {
         case COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK:   return "draft-dspark";
         case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2:  return "draft-dflash2";
         case COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR: return "draft-lilicorr";
-        case COMMON_SPECULATIVE_TYPE_DRAFT_TREEFLASH: return "draft-litetree";
+        case COMMON_SPECULATIVE_TYPE_DRAFT_LITETREE: return "draft-litetree";
         case COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE:   return "ngram-simple";
         case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K:    return "ngram-map-k";
         case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V:  return "ngram-map-k4v";
@@ -3165,10 +3165,10 @@ std::vector<common_speculative_type> common_speculative_types_from_gguf(const st
 
     // LiteTree needs recurrent snapshots sized before loading the target. The first split
     // also identifies an embedded head when its tensors are in a later split.
-    const bool treeflash = gguf_find_key(gguf_ctx.get(), "treeflash.checkpoint_sha256") >= 0 ||
-                           gguf_find_tensor(gguf_ctx.get(), "treeflash.Wh.weight") >= 0;
-    const auto type = treeflash ?
-            COMMON_SPECULATIVE_TYPE_DRAFT_TREEFLASH : COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH;
+    const bool litetree = gguf_find_key(gguf_ctx.get(), "litetree.checkpoint_sha256") >= 0 ||
+                           gguf_find_tensor(gguf_ctx.get(), "litetree.Wh.weight") >= 0;
+    const auto type = litetree ?
+            COMMON_SPECULATIVE_TYPE_DRAFT_LITETREE : COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH;
 
     SPC_INF("auto-detected speculative type '%s' from the draft model metadata\n", common_speculative_type_to_str(type).c_str());
 
@@ -3197,8 +3197,8 @@ int32_t common_speculative_n_max(const common_params_speculative * spec) {
             case COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR:
                 n_max = std::max(n_max, std::max(0, spec->draft.n_max));
                 break;
-            case COMMON_SPECULATIVE_TYPE_DRAFT_TREEFLASH:
-                n_max = std::max(n_max, std::min(spec->draft.n_max, int(common_treeflash_head::depth)));
+            case COMMON_SPECULATIVE_TYPE_DRAFT_LITETREE:
+                n_max = std::max(n_max, std::min(spec->draft.n_max, int(common_litetree_head::depth)));
                 break;
             case COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE:
                 n_max = std::max(n_max, (int32_t) spec->ngram_simple.size_m);
@@ -3373,11 +3373,11 @@ common_params common_base_params_to_speculative(const common_params & params) {
                    t == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK  ||
                    t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2 ||
                    t == COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR ||
-                   t == COMMON_SPECULATIVE_TYPE_DRAFT_TREEFLASH;
+                   t == COMMON_SPECULATIVE_TYPE_DRAFT_LITETREE;
         });
     if (has_block_draft) {
         // per-seq output positions: DFlash decodes anchor + n_max masks (n_max + 1); DSpark n_max -> +1 covers both
-        const int32_t per_seq = params.speculative.has_tree() ? common_treeflash_head::nodes : std::max(1, params_spec.n_max + 1);
+        const int32_t per_seq = params.speculative.has_tree() ? common_litetree_head::nodes : std::max(1, params_spec.n_max + 1);
         result.n_outputs_max = params.n_parallel * per_seq;
         if (params_spec.backend_sampling) {
             result.n_outputs_max_per_seq = per_seq;
@@ -3486,9 +3486,9 @@ common_speculative_output_limits common_speculative_get_output_limits(
 common_speculative * common_speculative_init(common_params_speculative & params, uint32_t n_seq) {
     if (params.has_tree()) {
         if (!params.draft.ctx_dft ||
-                llama_model_dflash_variant(llama_get_model(params.draft.ctx_dft)) != LLAMA_DFLASH_VARIANT_TREEFLASH ||
+                llama_model_dflash_variant(llama_get_model(params.draft.ctx_dft)) != LLAMA_DFLASH_VARIANT_LITETREE ||
                 params.has_synth() || std::any_of(params.types.begin(), params.types.end(), [](common_speculative_type type) {
-                    return type != COMMON_SPECULATIVE_TYPE_NONE && type != COMMON_SPECULATIVE_TYPE_DRAFT_TREEFLASH;
+                    return type != COMMON_SPECULATIVE_TYPE_NONE && type != COMMON_SPECULATIVE_TYPE_DRAFT_LITETREE;
                 })) {
             throw std::runtime_error("LiteTree requires a compatible embedded draft model and real tree verification");
         }
@@ -3502,7 +3502,7 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         const uint32_t dflash_configs = enabled_configs & (
                 (1u << COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH)  | (1u << COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK) |
                 (1u << COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2) | (1u << COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR) |
-                (1u << COMMON_SPECULATIVE_TYPE_DRAFT_TREEFLASH));
+                (1u << COMMON_SPECULATIVE_TYPE_DRAFT_LITETREE));
         if (dflash_configs & (dflash_configs - 1)) {
             throw std::runtime_error("DFlash family draft methods cannot be combined");
         }
@@ -3531,7 +3531,7 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK,   params.draft.ctx_dft != nullptr);
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2,  params.draft.ctx_dft != nullptr);
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR, params.draft.ctx_dft != nullptr);
-        add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_TREEFLASH, params.draft.ctx_dft != nullptr);
+        add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_LITETREE, params.draft.ctx_dft != nullptr);
     }
 
     std::vector<std::unique_ptr<common_speculative_impl>> impls = {};
@@ -3556,14 +3556,14 @@ common_speculative * common_speculative_init(common_params_speculative & params,
             case COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK:
             case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2:
             case COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR:
-            case COMMON_SPECULATIVE_TYPE_DRAFT_TREEFLASH: {
+            case COMMON_SPECULATIVE_TYPE_DRAFT_LITETREE: {
                 common_speculative_type type_model = COMMON_SPECULATIVE_TYPE_NONE;
                 switch (llama_model_dflash_variant(llama_get_model(config.params.draft.ctx_dft))) {
                     case LLAMA_DFLASH_VARIANT_DFLASH:   type_model = COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH;   break;
                     case LLAMA_DFLASH_VARIANT_DFLASH2:  type_model = COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2;  break;
                     case LLAMA_DFLASH_VARIANT_DSPARK:   type_model = COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK;   break;
                     case LLAMA_DFLASH_VARIANT_LILICORR: type_model = COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR; break;
-                    case LLAMA_DFLASH_VARIANT_TREEFLASH: type_model = COMMON_SPECULATIVE_TYPE_DRAFT_TREEFLASH; break;
+                    case LLAMA_DFLASH_VARIANT_LITETREE: type_model = COMMON_SPECULATIVE_TYPE_DRAFT_LITETREE; break;
                     case LLAMA_DFLASH_VARIANT_NONE:     break;
                 }
                 if (type_model == COMMON_SPECULATIVE_TYPE_NONE) {
@@ -3587,8 +3587,8 @@ common_speculative * common_speculative_init(common_params_speculative & params,
                     case COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR:
                         impls.push_back(std::make_unique<common_speculative_impl_draft_lilicorr>(config.params, n_seq));
                         break;
-                    case COMMON_SPECULATIVE_TYPE_DRAFT_TREEFLASH:
-                        impls.push_back(std::make_unique<common_speculative_impl_treeflash>(config.params, n_seq));
+                    case COMMON_SPECULATIVE_TYPE_DRAFT_LITETREE:
+                        impls.push_back(std::make_unique<common_speculative_impl_litetree>(config.params, n_seq));
                         break;
                     default:
                         impls.push_back(std::make_unique<common_speculative_impl_draft_dflash>(config.params, n_seq));

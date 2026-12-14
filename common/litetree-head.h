@@ -7,14 +7,14 @@
 #include <unordered_map>
 #include <vector>
 
-struct common_treeflash_node {
+struct common_litetree_node {
     llama_token token;
     int32_t parent;
     int32_t depth;
 };
 
 // Request-local features used by the proposal network.
-class common_treeflash_history {
+class common_litetree_history {
 public:
     // Include the pending root after the prompt. commit() takes root, matches, then the bonus.
     void reset(const std::vector<llama_token> & prompt);
@@ -35,17 +35,17 @@ private:
     int64_t clock = 0;
 };
 
-class common_treeflash_head {
+class common_litetree_head {
 public:
     static constexpr int depth = 7, top_k = 20, slots = 21, nodes = 8;
-    explicit common_treeflash_head(llama_context * draft);
+    explicit common_litetree_head(llama_context * draft);
 
     int32_t vocab_size() const;
 
     // ids and logp are [7,20] in descending draft-logit order; logp uses the full vocabulary.
     // hidden is [7,n_embd], the final normalized input to the draft LM head. Optional Gumbels are [7,20].
-    std::vector<common_treeflash_node> propose(llama_token root, const llama_token * ids, const float * logp,
-            const float * hidden, const common_treeflash_history & history, const float * gumbels = nullptr,
+    std::vector<common_litetree_node> propose(llama_token root, const llama_token * ids, const float * logp,
+            const float * hidden, const common_litetree_history & history, const float * gumbels = nullptr,
             int node_budget = nodes);
 
 private:

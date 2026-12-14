@@ -1642,7 +1642,7 @@ struct llama_model_dflash : public llama_model_base {
         VARIANT_DFLASH2,
         VARIANT_DSPARK,
         VARIANT_LILICORR,
-        VARIANT_TREEFLASH,
+        VARIANT_LITETREE,
     };
 
     enum backbone_type {

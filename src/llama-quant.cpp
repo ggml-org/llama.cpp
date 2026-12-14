@@ -423,7 +423,7 @@ static bool tensor_allows_quantization(const llama_model_quantize_params * param
 
     // The embedded LiteTree scorer requires its original F16 tables and F32 weights.
     if (arch == LLM_ARCH_DFLASH) {
-        quantize &= name.rfind("treeflash.", 0) != 0;
+        quantize &= name.rfind("litetree.", 0) != 0;
     }
 
     // do not quantize RWKV's small yet 2D weights
