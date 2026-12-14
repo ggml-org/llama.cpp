@@ -167,7 +167,7 @@
 						? 'pl-1'
 						: 'pl-[max(0.25rem,calc(var(--titlebar-area-x)-1.25rem))]'
 				]
-			: 'top-(--titlebar-area-height) z-10 pl-1 pt-(--chat-tabs-padding-top) chat-top-fade',
+			: 'top-(--titlebar-area-height) z-10 pl-1 pt-(--chat-tabs-padding-top)',
 		uiStore.isSidebarExpanded
 			? CHAT_TABS_MAX_WIDTH.EXPANDED_SIDEBAR
 			: CHAT_TABS_MAX_WIDTH.COLLAPSED_SIDEBAR
