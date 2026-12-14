@@ -982,7 +982,7 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
     }
 };
 
-// Built-in calibration text for the feature-source self-test, about 1100 tokens with the Qwen tokenizer.
+// Built-in calibration text for the feature-source self-test: 879 tokens with the Qwen tokenizer, 27 chunks of 32.
 static const char * DFLASH_SELFTEST_TEXT = R"DFST(Inference engines for large language models spend most of their time in two places. Prefill processes the prompt and fills the key-value cache; decode produces one token at a time and is limited by memory bandwidth rather than arithmetic. Speculative decoding attacks the decode bottleneck: a small draft model proposes several tokens in parallel, and the target model verifies them in a single batched pass. If the draft agrees with the target, several tokens are accepted for the price of one target step. If it does not, the first mismatch is kept and the rest of the block is discarded, so the output stays exactly what the target would have produced.
 
 A draft model needs a compact view of the target's context. One popular design taps the hidden states of a few target layers, projects them into the draft's width, and injects the result into the draft's own key-value cache. The draft never re-reads the text; it reads the target's intermediate representations. This is fast, but it ties the draft to the exact layer whose features it was trained on. Two research teams can pick different features from the same target model, and a draft fed the wrong feature will still run, quietly accepting far fewer tokens.
@@ -1218,13 +1218,6 @@ public:
         backend_chains.clear();
     }
 
-    // Layer-input source for the draft: flag, then card metadata, then self-test (qwen4exp targets only).
-    int32_t fs_source = 0;                // llama_layer_input_source in effect for drafting
-    double  fs_score[2] = { 0.0, 0.0 };   // self-test: accepted draft tokens per block, [mean, attn_mix]
-    double  fs_pos0[2] = { 0.0, 0.0 };    // self-test: share of blocks whose first proposal was accepted
-    int32_t fs_blocks = 0;
-    std::string fs_note;                  // how the source was chosen (logged once)
-
     // greedy proposals of the block decoded last, rows [beg, beg + n_block_tokens); the base takes the logit argmax
     virtual std::vector<llama_token> block_proposals_greedy(int32_t beg, int32_t n_block_tokens) {
         auto * ctx_dft = params.ctx_dft;
@@ -1240,21 +1233,14 @@ public:
         return out;
     }
 
-    void fs_apply(int32_t src, const char * why) {
-        if (src != fs_source) {
-            llama_set_layer_input_source(params.ctx_tgt, (llama_layer_input_source) src);
-        }
-        fs_source = src;
-        fs_note = why;
-    }
-
-    // Teacher-forced self-test: one draft block per C-token chunk, count the accepted prefix.
+    // Teacher-forced measurement of one source: one draft block per 32-token chunk, count the accepted prefix.
     // Decode and injection alternate: the injected rows come from the target's latest batch.
-    bool fs_measure(int32_t src, const std::vector<llama_token> & toks, double & accepted, int32_t & n_blocks, double & pos0) {
+    bool fs_measure(bool attn_mix, const std::vector<llama_token> & toks, double & accepted, int32_t & n_blocks,
+                    double & pos0) {
         auto * ctx_tgt = params.ctx_tgt;
         auto * ctx_dft = params.ctx_dft;
 
-        llama_set_layer_input_source(ctx_tgt, (llama_layer_input_source) src);
+        llama_set_embeddings_layer_inp_attn_mix(ctx_tgt, attn_mix);
 
         common_batch batch_tgt(ctx_tgt);
 
@@ -1304,9 +1290,8 @@ public:
         return true;
     }
 
+    // The layer-input source of the draft: the card's dflash.target.feature_source, else a self-test (qwen4exp only).
     void selftest_feature_source() {
-        fs_apply(LLAMA_LAYER_INPUT_SOURCE_DEFAULT, "default");
-
         // only the plain DFlash and DFlash2 blocks know how to turn their last decode into greedy proposals
         if (type != COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH && type != COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2) {
             return;
@@ -1331,28 +1316,12 @@ public:
             }
         }
 
-        if (params.feature_source == "mean") {
-            fs_apply(LLAMA_LAYER_INPUT_SOURCE_DEFAULT, "flag --spec-draft-feature-source mean");
-            LOG_INF("%s: DFlash feature source for this draft: mean (flag --spec-draft-feature-source mean)\n", __func__);
-            return;
-        }
-        if (params.feature_source == "attn_mix") {
-            fs_apply(LLAMA_LAYER_INPUT_SOURCE_ATTN_MIX, "flag --spec-draft-feature-source attn_mix");
-            LOG_INF("%s: DFlash feature source for this draft: attn_mix (flag --spec-draft-feature-source attn_mix)\n", __func__);
-            return;
-        }
-
         char card[32] = {};
         const int32_t n_card = llama_model_meta_val_str(model_dft, "dflash.target.feature_source", card, sizeof(card));
         if (n_card > 0 && n_card < (int32_t) sizeof(card)) {
-            if (std::strcmp(card, "mean") == 0) {
-                fs_apply(LLAMA_LAYER_INPUT_SOURCE_DEFAULT, "declared by the card: dflash.target.feature_source mean");
-                LOG_INF("%s: DFlash feature source for this draft: mean (declared by the card: dflash.target.feature_source mean)\n", __func__);
-                return;
-            }
-            if (std::strcmp(card, "attn_mix") == 0) {
-                fs_apply(LLAMA_LAYER_INPUT_SOURCE_ATTN_MIX, "declared by the card: dflash.target.feature_source attn_mix");
-                LOG_INF("%s: DFlash feature source for this draft: attn_mix (declared by the card: dflash.target.feature_source attn_mix)\n", __func__);
+            if (std::strcmp(card, "mean") == 0 || std::strcmp(card, "attn_mix") == 0) {
+                LOG_INF("%s: DFlash feature source for this draft: %s (declared by the card)\n", __func__, card);
+                llama_set_embeddings_layer_inp_attn_mix(ctx_tgt, std::strcmp(card, "attn_mix") == 0);
                 return;
             }
         }
@@ -1362,28 +1331,30 @@ public:
         auto * mem_dft = llama_get_memory(ctx_dft);
         for (llama_seq_id s = 0; s < (llama_seq_id) n_seq; ++s) {
             if (llama_memory_seq_pos_max(mem_tgt, s) >= 0 || llama_memory_seq_pos_max(mem_dft, s) >= 0) {
-                LOG_INF("%s: DFlash feature source: default (mean) -- context busy, self-test skipped\n", __func__);
+                LOG_INF("%s: DFlash feature source: mean kept -- context busy, self-test skipped\n", __func__);
                 return;
             }
         }
 
-        // the text must fit both contexts, with room for a block after the last chunk
-        const int32_t room = std::min<int32_t>((int32_t) llama_n_ctx_seq(ctx_tgt), (int32_t) llama_n_ctx_seq(ctx_dft)) - 64;
-        const int32_t n_want = std::max<int32_t>(0, std::min<int32_t>(std::min<int32_t>(1024, (int32_t) llama_n_batch(ctx_tgt)), room));
+        // the text must fit both contexts (at most 1024 tokens), with room for a block after the last chunk
+        const int32_t room = std::max(0, std::min<int32_t>((int32_t) llama_n_ctx_seq(ctx_tgt),
+                                                           (int32_t) llama_n_ctx_seq(ctx_dft))) - 64;
+        const int32_t n_want = std::min({ 1024, (int32_t) llama_n_batch(ctx_tgt), room });
         std::vector<llama_token> toks(n_want);
         const int32_t n_text = (int32_t) std::strlen(DFLASH_SELFTEST_TEXT);   // llama_tokenize takes an explicit length
-        int32_t N = llama_tokenize(llama_model_get_vocab(model_tgt), DFLASH_SELFTEST_TEXT, n_text, toks.data(), n_want, false, false);
+        const llama_vocab * vocab = llama_model_get_vocab(model_tgt);
+        int32_t N = llama_tokenize(vocab, DFLASH_SELFTEST_TEXT, n_text, toks.data(), n_want, false, false);
         if (N < 0) {
             toks.resize(std::min<int32_t>(-N, n_want));
-            N = llama_tokenize(llama_model_get_vocab(model_tgt), DFLASH_SELFTEST_TEXT, n_text, toks.data(), (int32_t) toks.size(), false, false);
+            N = llama_tokenize(vocab, DFLASH_SELFTEST_TEXT, n_text, toks.data(), (int32_t) toks.size(), false, false);
         }
         if (N < 0) {
-            LOG_WRN("%s: DFlash feature source: default (mean) -- the calibration text needs %d tokens, room for %d; self-test skipped\n",
+            LOG_WRN("%s: DFlash feature source: mean kept -- the calibration text needs %d tokens, room for %d\n",
                     __func__, -N, (int32_t) toks.size());
             return;
         }
-        if (N < 128) {
-            LOG_WRN("%s: DFlash feature source: default (mean) -- calibration text tokenized to %d tokens\n", __func__, N);
+        if (N < 128) {   // fewer tokens than this is no calibration
+            LOG_WRN("%s: DFlash feature source: mean kept -- calibration text gave %d tokens\n", __func__, N);
             return;
         }
         toks.resize(N);
@@ -1393,34 +1364,30 @@ public:
         int32_t nb[2] = { 0, 0 };
         bool ok = true;
         for (int32_t src = 0; src < 2 && ok; ++src) {
-            ok = fs_measure(src, toks, acc[src], nb[src], p0[src]);
+            ok = fs_measure(src == 1, toks, acc[src], nb[src], p0[src]);
             llama_memory_seq_rm(mem_tgt, 0, -1, -1);
             llama_memory_seq_rm(mem_dft, 0, -1, -1);
         }
-        if (!ok || nb[0] < 4) {
-            fs_apply(LLAMA_LAYER_INPUT_SOURCE_DEFAULT, "self-test failed: default (mean)");
+        if (!ok || nb[0] < 4) {   // fewer blocks than this is no measurement
+            llama_set_embeddings_layer_inp_attn_mix(ctx_tgt, false);
             return;
         }
 
-        fs_score[0] = acc[0] / nb[0];
-        fs_score[1] = acc[1] / nb[1];
-        fs_pos0[0] = p0[0] / nb[0];
-        fs_pos0[1] = p0[1] / nb[1];
-        fs_blocks  = nb[0];
+        const double score[2] = { acc[0] / nb[0], acc[1] / nb[1] };
+        const double pos0[2]  = { p0[0] / nb[0], p0[1] / nb[1] };
 
-        // the better source wins unless the gap is inside the noise of a few dozen blocks
-        const double lo = std::min(fs_score[0], fs_score[1]);
-        const double hi = std::max(fs_score[0], fs_score[1]);
-        if (hi - lo >= 0.15 && hi - lo >= 0.10 * hi) {
-            fs_apply(fs_score[1] > fs_score[0] ? LLAMA_LAYER_INPUT_SOURCE_ATTN_MIX : LLAMA_LAYER_INPUT_SOURCE_DEFAULT, "self-test");
-        } else {
-            fs_apply(LLAMA_LAYER_INPUT_SOURCE_DEFAULT, "self-test inconclusive: default (mean)");
-        }
+        // the better source wins unless the gap is noise: on every build and target measured, the mixed stream scored
+        // 0.48-0.63 higher for attn_mix-trained drafts; the one mean-trained draft scored 0.07-0.22 higher with it,
+        // so the floor cannot always tell that case apart and the card's own key takes precedence
+        const double lo = std::min(score[0], score[1]);
+        const double hi = std::max(score[0], score[1]);
+        const bool attn_mix = hi - lo >= 0.15 && hi - lo >= 0.10 * hi && score[1] > score[0];
+        llama_set_embeddings_layer_inp_attn_mix(ctx_tgt, attn_mix);
 
         LOG_INF("%s: DFlash feature source for this draft: %s (%s); teacher-forced accepted tokens per block: "
                 "mean %.3f, attn_mix %.3f, %d blocks; position-0 acceptance: mean %.3f, attn_mix %.3f\n",
-                __func__, fs_source == LLAMA_LAYER_INPUT_SOURCE_ATTN_MIX ? "attn_mix" : "mean", fs_note.c_str(),
-                fs_score[0], fs_score[1], fs_blocks, fs_pos0[0], fs_pos0[1]);
+                __func__, attn_mix ? "attn_mix" : "mean", attn_mix ? "self-test" : "self-test inconclusive",
+                score[0], score[1], nb[0], pos0[0], pos0[1]);
     }
 
     void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {

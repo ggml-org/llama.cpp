@@ -2,7 +2,6 @@
 #include "llama-impl.h"
 #include "llama-memory-hybrid-idx.h"
 #include "llama-memory-recurrent.h"
-#include "llama-ext.h"
 
 #include <algorithm>
 #include <cinttypes>
@@ -506,11 +505,12 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
     ggml_build_forward_expand(gf, res_hc);
 
     for (int il = 0; il < n_layer; ++il) {
-        const bool tap_here = (size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il];
-        if (tap_here && cparams.layer_inp_source != LLAMA_LAYER_INPUT_SOURCE_ATTN_MIX) {   // mean: also the fallback
-            res->t_layer_inp[il] = hc_stream_mean(ctx0, res_hc);
-            cb(res->t_layer_inp[il], "layer_inp", il);
-            ggml_build_forward_expand(gf, res->t_layer_inp[il]);
+        if ((size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il]) {
+            if (!cparams.embeddings_layer_inp_attn_mix) {
+                res->t_layer_inp[il] = hc_stream_mean(ctx0, res_hc);
+                cb(res->t_layer_inp[il], "layer_inp", il);
+                ggml_build_forward_expand(gf, res->t_layer_inp[il]);
+            }
         }
 
         if (hparams.is_ple(il)) {
@@ -524,8 +524,8 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
                 model.layers[il].hc_attn_inject,
                 model.layers[il].hc_attn_down_inject,
                 il);
-        if (tap_here && cparams.layer_inp_source == LLAMA_LAYER_INPUT_SOURCE_ATTN_MIX) {
-            // the mixed stream the attention of this layer reads == the state after the previous layer
+        if (cparams.embeddings_layer_inp_attn_mix && (size_t) il < cparams.embeddings_layer_inp.size() &&
+            cparams.embeddings_layer_inp[il]) {
             res->t_layer_inp[il] = attn_mix.cur;
             cb(res->t_layer_inp[il], "layer_inp", il);
             ggml_build_forward_expand(gf, res->t_layer_inp[il]);

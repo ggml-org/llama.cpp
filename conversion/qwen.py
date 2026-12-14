@@ -885,6 +885,14 @@ class Qwen3_5MoeTextModel(_Qwen35MRopeMixin, _LinearAttentionVReorderBase):
     model_arch = gguf.MODEL_ARCH.QWEN35MOE
 
 
+# what a draft config calls the target layer input it was trained on -> the two sources of a hyper-connection target
+# (see docs/speculative.md)
+DFLASH_FEATURE_SOURCES = {
+    "attn_mix": "attn_mix", "mixed": "attn_mix", "post_next_hc_mix": "attn_mix",
+    "mean": "mean", "hc_mean": "mean", "stream_mean": "mean",
+}
+
+
 @ModelBase.register("DFlashDraftModel", "DFlash2DraftModel")
 @ModelBase.example("z-lab/Qwen3.5-9B-DFlash")
 class DFlashModel(Qwen3Model):
@@ -990,6 +998,14 @@ class DFlashModel(Qwen3Model):
                 raise ValueError(f"Inkling2 DFlash2: target_layer_ids {target_layer_ids} must end at the Inkling final norm ({self._target_n_visits})")
             extract_layer_ids = target_layer_ids if self._target_is_inkling2 else [i + 1 for i in target_layer_ids]
             self.gguf_writer.add_target_layers(extract_layer_ids)
+
+        feature_source = dflash_config.get(
+            "feature_source", dflash_config.get("feature_tap_mode", dflash_config.get("qwen4_hc_tap"))
+        )
+        if feature_source is not None:
+            if feature_source not in DFLASH_FEATURE_SOURCES:
+                raise ValueError(f"DFlash: unknown feature_source {feature_source!r}")
+            self.gguf_writer.add_target_feature_source(DFLASH_FEATURE_SOURCES[feature_source])
 
         use_sliding_window = self.hparams.get("use_sliding_window", False) or dflash_config.get("use_swa", False)
         sliding_window = dflash_config.get("swa_window_size") or self.hparams.get("sliding_window")
