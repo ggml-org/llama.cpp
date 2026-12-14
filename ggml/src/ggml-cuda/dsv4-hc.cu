@@ -101,7 +101,8 @@ static __global__ void dsv4_hc_comb_f32(
     }
 }
 
-template <bool gated, typename T>
+// affine: weights = w_scale_out*sigmoid(weights*w_scale_in + w_base) + w_bias_out, the fused MUL -> ADD -> SIGMOID -> SCALE chain
+template <bool gated, bool affine, typename T>
 static __global__ void dsv4_hc_pre(
         const T * x,
         const T * weights,
@@ -117,7 +118,11 @@ static __global__ void dsv4_hc_pre(
         int64_t sw2,
         int64_t sd0,
         int64_t sd1,
-        float   scale) {
+        float   scale,
+        const float * w_scale_in,
+        const float * w_base,
+        float w_scale_out,
+        float w_bias_out) {
     ggml_cuda_pdl_lc();
     const int64_t ir = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     const int64_t nr = n_embd * n_tokens;
@@ -137,6 +142,9 @@ static __global__ void dsv4_hc_pre(
         float wv;
         if constexpr (gated) {
             wv = 1.0f / (1.0f + expf(-ggml_cuda_cast<float>(weights[i0*sw0 + ih*sw1 + it*sw2])));
+        } else if constexpr (affine) {
+            const float v = ggml_cuda_cast<float>(weights[ih*sw0 + it*sw1]) * w_scale_in[0] + w_base[ih];
+            wv = w_scale_out / (1.0f + expf(-v)) + w_bias_out;
         } else {
             wv = ggml_cuda_cast<float>(weights[ih*sw0 + it*sw1]);
         }
@@ -293,9 +301,14 @@ void ggml_cuda_op_dsv4_hc_comb(ggml_backend_cuda_context & ctx, ggml_tensor * ds
 }
 
 template <typename T>
-static void dsv4_hc_pre_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
-    const ggml_tensor * x       = dst->src[0];
-    const ggml_tensor * weights = dst->src[1];
+static void dsv4_hc_pre_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_tensor * weights_scale) {
+    const ggml_tensor * x = dst->src[0];
+
+    // when fused, read the raw weights from before the MUL -> ADD -> SIGMOID -> SCALE chain
+    const bool          affine  = weights_scale != nullptr;
+    const ggml_tensor * add     = affine ? weights_scale->src[0]->src[0] : nullptr;
+    const ggml_tensor * mul     = affine ? add->src[0] : nullptr;
+    const ggml_tensor * weights = affine ? mul->src[0] : dst->src[1];
 
     GGML_ASSERT(x->type == dst->type);
     GGML_ASSERT(weights->type == dst->type);
@@ -317,23 +330,29 @@ static void dsv4_hc_pre_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
     const dim3 grid_dims((nr + block_size - 1) / block_size, 1, 1);
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(grid_dims, block_dims, 0, ctx.stream());
 
-    auto kernel = gated ? dsv4_hc_pre<true, T> : dsv4_hc_pre<false, T>;
+    GGML_ASSERT(!(gated && affine));
+
+    auto kernel = gated ? dsv4_hc_pre<true, false, T> : (affine ? dsv4_hc_pre<false, true, T> : dsv4_hc_pre<false, false, T>);
     ggml_cuda_kernel_launch(kernel, launch_params,
             (const T *) x->data, (const T *) weights->data, (T *) dst->data,
             n_embd, hc, n_tokens,
             nbx0 / sizeof(T), nbx1 / sizeof(T), nbx2 / sizeof(T),
             nbw0 / sizeof(T), nbw1 / sizeof(T), nbw2 / sizeof(T),
             nbd0 / sizeof(T), nbd1 / sizeof(T),
-            scale);
+            scale,
+            affine ? (const float *) mul->src[1]->data : nullptr, affine ? (const float *) add->src[1]->data : nullptr,
+            affine ? ggml_get_op_params_f32(weights_scale, 0) : 1.0f, affine ? ggml_get_op_params_f32(weights_scale, 1) : 0.0f);
 }
 
-void ggml_cuda_op_dsv4_hc_pre(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+void ggml_cuda_op_dsv4_hc_pre(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_tensor * weights_scale) {
+    // the fused weights chain is F32 only
+    GGML_ASSERT(weights_scale == nullptr || dst->type == GGML_TYPE_F32);
     switch (dst->type) {
         case GGML_TYPE_F32:
-            dsv4_hc_pre_cuda<float>(ctx, dst);
+            dsv4_hc_pre_cuda<float>(ctx, dst, weights_scale);
             break;
         case GGML_TYPE_BF16:
-            dsv4_hc_pre_cuda<nv_bfloat16>(ctx, dst);
+            dsv4_hc_pre_cuda<nv_bfloat16>(ctx, dst, nullptr);
             break;
         default:
             GGML_ABORT("unsupported type: %s", ggml_type_name(dst->type));
