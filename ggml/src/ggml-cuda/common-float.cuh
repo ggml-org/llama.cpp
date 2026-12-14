@@ -32,7 +32,8 @@ static __device__ __forceinline__ float ggml_cuda_ue4m3_to_fp32(uint8_t x) {
     const uint32_t bits = x * (x != 0x7F && x != 0xFF); // Convert NaN to 0.0f to match CPU implementation.
     const __nv_fp8_e4m3 xf = *reinterpret_cast<const __nv_fp8_e4m3 *>(&bits);
     return static_cast<float>(xf) / 2;
-#elif defined(GGML_USE_HIP) && defined(CDNA)
+#elif defined(GGML_USE_HIP) && (defined(GCN) || defined(CDNA))
+    // Prefer v_ldexp_f32 over 32-bit literals in VGPRs to preserve occupancy; RDNA uses bit-construct because v_ldexp_f32 is quarter-rate.
     if (x == 0u || x == 0x7Fu) {
         return 0.0f;
     }
@@ -56,6 +57,7 @@ static __host__ __device__ __forceinline__ float ggml_cuda_f8_e4m3_to_fp32(uint8
     xf.__x = x;
     return static_cast<float>(xf);
 #elif defined(__HIP_DEVICE_COMPILE__)
+    // Use v_ldexp_f32 and inline constant -1 (0xFFFFFFFFu quiet NaN) to avoid holding 32-bit literals in VGPRs.
     const uint32_t exp = (x >> 3) & 0xFu;
     const float man = (float) ((x & 7u) | (exp ? 8u : 0u));
     float out = ldexpf(man, max((int) exp - 10, -9));
@@ -65,6 +67,8 @@ static __host__ __device__ __forceinline__ float ggml_cuda_f8_e4m3_to_fp32(uint8
     out_bits = ((x & 0x7Fu) == 0x7Fu) ? 0xFFFFFFFFu : out_bits;
     memcpy(&out, &out_bits, sizeof(float));
     return out;
+#elif !defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__) && !defined(__MUSA_ARCH__)
+    return ggml_f8_e4m3_to_fp32(x);
 #else
     const uint32_t mag = x & 0x7Fu;
     const uint32_t normal_bits = (mag << 20) + (120u << 23);
