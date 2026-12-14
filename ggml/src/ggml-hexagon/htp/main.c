@@ -288,7 +288,7 @@ static void vtcm_acquire(struct htp_context * ctx) {
 #if defined(__HVX_ARCH__) && (__HVX_ARCH__ < 73)
     // TODO: v69 has no cached acquire/release, so VTCM stays held for the whole session lifetime
     // (taken in vtcm_alloc, released only in vtcm_free on session close). The release callback
-    // only sets vtcm_needs_release, so other HTP/QNN sessions cannot reclaim VTCM meanwhile.
+    // ignores requests on v69, so other HTP/QNN sessions cannot reclaim VTCM meanwhile.
     (void) ctx;
     return;
 #else
@@ -323,9 +323,17 @@ static void vtcm_release(struct htp_context * ctx) {
 }
 
 static int vtcm_release_callback(unsigned int rctx, void * state) {
+#if defined(__HVX_ARCH__) && (__HVX_ARCH__ < 73)
+    // v69 keeps VTCM for the whole session and vtcm_release() is a no-op, so nothing would
+    // clear the flag and process_ops() would stop reading the queue. Ignore the request.
+    (void) rctx;
+    (void) state;
+    return 0;
+#else
     struct htp_context * ctx = (struct htp_context *) state;
     atomic_store(&ctx->vtcm_needs_release, true);
     return 0;
+#endif
 }
 
 static unsigned int vtcm_query_size(void) {
