@@ -422,7 +422,7 @@ bool server_http_context::init_listener(const common_params & params) {
     const bool managed_by_router = std::getenv(SERVER_ENV_ROUTER_PORT) != nullptr;
 
     // register server middlewares
-    srv->set_pre_routing_handler([&params, managed_by_router, middleware_validate_api_key, middleware_server_state](const httplib::Request & req, httplib::Response & res) {
+    srv->set_pre_routing_handler([this, &params, managed_by_router, middleware_validate_api_key, middleware_server_state](const httplib::Request & req, httplib::Response & res) {
         if (managed_by_router && (req.has_header("Origin") || req.has_header("Sec-Fetch-Site") || req.has_header("Sec-Fetch-Mode"))) {
             SRV_WRN("rejected browser request on router child: %s %s\n", req.method.c_str(), req.path.c_str());
             res.status = 403;
@@ -463,7 +463,9 @@ bool server_http_context::init_listener(const common_params & params) {
             res.set_content("", "text/html"); // blank response, no data
             return httplib::Server::HandlerResponse::Handled; // skip further processing
         }
-        const bool local_agent = !params.cors_origins_explicit && req.path == params.api_prefix + "/agent/ws";
+        const bool agent = agent_authorized && (req.path == path_prefix + "/agent/ws" || req.path == path_prefix + "/agent/token" ||
+                                               req.path == path_prefix + "/agent/auth" || req.path == path_prefix + "/agent/status");
+        const bool local_agent = agent && (!params.cors_origins_explicit || params.cors_origins == "*");
         if (!request_origin_is_allowed(local_agent ? "localhost" : params.cors_origins, req, frontend_paths.count(req.path) > 0)) {
             SRV_WRN("(CORS) rejected cross-origin request: %s %s, host = '%s', origin = '%s', sec-fetch-site = '%s'\n",
                     req.method.c_str(), req.path.c_str(), req.get_header_value("Host").c_str(),
@@ -484,7 +486,16 @@ bool server_http_context::init_listener(const common_params & params) {
         if (!middleware_server_state(req, res)) {
             return httplib::Server::HandlerResponse::Handled;
         }
-        if (!middleware_validate_api_key(req, res)) {
+        if (agent) {
+            const auto route = req.path.substr(path_prefix.size());
+            if (route == "/agent/ws" || route == "/agent/token") {
+                if (!agent_authorized(req.get_header_value("Authorization"), req.get_header_value("Cookie"))) {
+                    res.status = 401;
+                    res.set_content(R"({"error":{"message":"Agent pairing required"}})", "application/json");
+                    return httplib::Server::HandlerResponse::Handled;
+                }
+            }
+        } else if (!middleware_validate_api_key(req, res)) {
             return httplib::Server::HandlerResponse::Handled;
         }
         return httplib::Server::HandlerResponse::Unhandled;

@@ -1049,12 +1049,19 @@ def test_router_restricted_cors_same_origin_reaches_child():
     assert res.status_code == 403
 
 
-def test_router_child_refuses_browser_requests(tmp_path):
+def test_router_child_refuses_browser_requests(tmp_path, monkeypatch):
     import re
+    from websockets.exceptions import InvalidStatus
+    from websockets.sync.client import connect
+
     global server
     log_path = tmp_path / "router.log"
     server.log_path = str(log_path)
+    server.server_agent = True
+    monkeypatch.setenv("LLAMA_ARG_AGENT", "1")
+    monkeypatch.setenv("LLAMA_ARG_AGENT_KEY", "router-agent-key")
     server.start()
+    assert server.make_request("GET", "/props").body["agent_enabled"]
     model_id = "ggml-org-dev/tinygemma3-GGUF:Q8_0"
     _load_model_and_wait(model_id)
 
@@ -1070,6 +1077,13 @@ def test_router_child_refuses_browser_requests(tmp_path):
 
     # non-browser clients can reach the child directly
     assert requests.get(f"{child_url}/health").status_code == 200
+    assert not requests.get(f"{child_url}/props", timeout=5).json()["agent_enabled"]
+    headers = {"Authorization": "Bearer router-agent-key"}
+    assert requests.get(f"{child_url}/agent/status", headers=headers, timeout=5).status_code == 404
+    assert requests.post(f"{child_url}/agent/token", headers=headers, timeout=5).status_code == 404
+    with pytest.raises(InvalidStatus) as exc:
+        connect(f"ws://127.0.0.1:{match.group(1)}/agent/ws", additional_headers=headers, open_timeout=5, proxy=None)
+    assert exc.value.response.status_code == 404
 
     for headers in [
         {"Origin": "http://evil.com"},

@@ -402,6 +402,13 @@ void server_service::write_lock(const server_http_context & ctx_http, int argc, 
     lock.sock  = sock;
     lock.build = llama_build_info();
     for (int i = 1; i < argc; i++) {
+        if (std::string(argv[i]) == "--agent-key") {
+            ++i;
+            continue;
+        }
+        if (std::string(argv[i]).compare(0, 12, "--agent-key=") == 0) {
+            continue;
+        }
         lock.args.push_back(argv[i]);
     }
     lock.write();

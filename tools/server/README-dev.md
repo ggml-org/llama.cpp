@@ -184,6 +184,8 @@ For detailed instructions, see the [test documentation](./tests/README.md).
 
 `server-agent.cpp` maps each `/agent/ws` connection to a client of `agent_native_sessions`. The router owns the sessions, not its model processes. A single-model server can also own sessions. Both use the server's own chat completions endpoint for inference.
 
+Authenticate `/agent/ws` and `POST /agent/token` with `Authorization: Bearer <agent-key>` or a paired browser cookie. `POST /agent/token` returns `{"token":"..."}`. Put the token in the UI fragment `#agent-pair=<token>`. Remove the fragment immediately and send the raw token once in the body of `POST /agent/auth`. The response sets an HttpOnly, SameSite=Strict cookie scoped to `/agent/` for 30 days. `GET /agent/status` returns `authenticated`, `paired` and a `startup` identifier that changes on restart.
+
 Send one JSON object per text frame. Responses contain the same `id` and either `result` or `error.message`. Notifications have no `id`. For example, use the `result.id` from the first request as `session` in the next two:
 
 ```jsonl

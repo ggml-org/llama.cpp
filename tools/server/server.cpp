@@ -643,6 +643,9 @@ static int server_run_router(common_params & params, int argc, char ** argv, con
         clean_up();
         return 1;
     }
+    if (ctx_http.start_pairing && opts.install_signal_handlers) {
+        ctx_http.start_pairing();
+    }
     ctx_http.is_ready.store(true);
 
     shutdown_handler = [&](int) {
@@ -842,6 +845,9 @@ static int server_run_instance(common_params & params, server_role & role, commo
     }
 
     routes.update_meta(ctx_server);
+    if (ctx_http.start_pairing && opts.install_signal_handlers) {
+        ctx_http.start_pairing();
+    }
     ctx_http.is_ready.store(true);
 
     SRV_INF("%s", "model loaded\n");
@@ -933,6 +939,7 @@ static int server_run(common_params & params, int argc, char ** argv, server_rol
     }
     if (role.is_managed_by_router()) {
         params.server_agent = false;
+        params.agent_key.clear();
     }
     if (!server_agent_prepare(params)) {
         return 1;

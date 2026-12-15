@@ -727,6 +727,7 @@ struct common_params {
     // UI configs
     bool ui = true;
     bool server_agent = true;
+    std::string agent_key;
     std::string agent_resume;
     bool ui_mcp_proxy = false;
     bool ui_mcp_proxy_allow_private_urls = false; // allow the MCP CORS proxy to reach local or private addresses

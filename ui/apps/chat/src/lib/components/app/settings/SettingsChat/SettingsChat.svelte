@@ -1,4 +1,5 @@
 <script lang="ts">
+	import SettingsAgentPairing from './SettingsAgentPairing.svelte';
 	import { DIVIDER_CLASS } from '@ggml-org/llama-ui/constants';
 	import { Button } from '@ggml-org/llama-ui/ui/button';
 	import { ChevronRight, RefreshCw } from '@lucide/svelte';
@@ -33,6 +34,7 @@
 	import { useSettingsForm } from '#lib/hooks/use-settings-form.svelte.ts';
 	import { agentMode } from '#lib/stores/agent-mode.svelte.ts';
 	import { deviceStore, modelsStore, serverStore, settingsStore } from '#lib/stores/index.ts';
+	import { serverSessions } from '#lib/stores/server-sessions.svelte.ts';
 	import { settingsReverts } from '#lib/stores/settings-reverts.svelte.ts';
 	import type { SettingsSection, SettingsSectionTitle } from '#lib/types/index.ts';
 	import { isSettingShownOn, revealSetting } from '#lib/utils/index.ts';
@@ -430,6 +432,10 @@
 		>
 			{#if activeSection.slug === SETTINGS_SECTION_SLUGS.GENERAL}
 				{@render essentials(displayFields)}
+
+				{#if agentMode.server && serverSessions.connected}
+					<SettingsAgentPairing />
+				{/if}
 
 				{#if form.apiKeyRequired}
 					<SettingsChatFields

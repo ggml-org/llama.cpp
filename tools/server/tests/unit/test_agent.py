@@ -1,3 +1,4 @@
+import hmac
 import json
 import sys
 from pathlib import Path
@@ -11,7 +12,8 @@ from utils import ServerPreset
 
 
 @pytest.fixture
-def server(tmp_path):
+def server(tmp_path, monkeypatch):
+    monkeypatch.setenv("LLAMA_ARG_AGENT_KEY", "test-agent-key")
     srv = ServerPreset.router()
     srv.config_dir = str(tmp_path)
     srv.no_ui = True
@@ -21,6 +23,7 @@ def server(tmp_path):
 
 def open_agent(server, **kwargs):
     url = server.make_url("/agent/ws").replace("http://", "ws://", 1)
+    kwargs.setdefault("additional_headers", {"Authorization": "Bearer test-agent-key"})
     return connect(url, open_timeout=5, close_timeout=2, proxy=None, **kwargs)
 
 
@@ -101,15 +104,46 @@ def test_agent_origin(server, tools):
 def test_agent_api_key(server):
     server.api_key = "test-key"
     server.start()
-    with pytest.raises(InvalidStatus) as exc:
-        open_agent(server)
-    assert exc.value.response.status_code == 401
-    with open_agent(server, additional_headers={"Authorization": "Bearer test-key"}) as ws:
+    for headers in [{}, {"Authorization": "Bearer test-key"}]:
+        with pytest.raises(InvalidStatus) as exc:
+            open_agent(server, additional_headers=headers)
+        assert exc.value.response.status_code == 401
+    with open_agent(server) as ws:
         assert call(ws, "list") == []
 
 
-def test_agent_network_bind(server):
+def test_agent_pair(server):
+    server.start()
+    url = server.make_url("/agent/")
+    browser = requests.Session()
+    assert browser.post(url + "token", timeout=5).status_code == 401
+    assert not browser.get(url + "status", timeout=5).json()["authenticated"]
+    token = browser.post(url + "token", headers={"Authorization": "Bearer test-agent-key"}, timeout=5).json()["token"]
+    assert browser.post(url + "auth", data=token, timeout=5).status_code == 200
+    assert requests.post(url + "auth", data=token, timeout=5).status_code == 401
+    assert browser.get(url + "status", timeout=5).json()["authenticated"]
+    assert browser.post(url + "token", headers={"Origin": "https://evil.com"}, timeout=5).status_code == 403
+    second = browser.post(url + "token", timeout=5).json()["token"]
+    assert requests.post(url + "auth", data=second, timeout=5).status_code == 200
+    cookie = next(iter(browser.cookies))
+    assert cookie.path == "/agent/" and cookie.has_nonstandard_attr("HttpOnly")
+    value, signature = cookie.value.rsplit(".", 1)
+    signed = f"{cookie.name}:{cookie.path}:{value}".encode()
+    assert signature == hmac.digest(b"test-agent-key", signed, "sha256").hex()
+    with open_agent(server, additional_headers={"Cookie": f"{cookie.name}={cookie.value}"}) as ws:
+        assert call(ws, "list") == []
+    with pytest.raises(InvalidStatus) as exc:
+        open_agent(server, additional_headers={"Cookie": f"{cookie.name}={cookie.value}0"})
+    assert exc.value.response.status_code == 401
+    server.stop()
+    server.start()
+    assert browser.get(url + "status", timeout=5).json()["authenticated"]
+
+
+def test_agent_network_bind(server, monkeypatch):
+    monkeypatch.delenv("LLAMA_ARG_AGENT_KEY")
     server.server_host = "0.0.0.0"
     server.start()
     props = requests.get(server.make_url("/props", host="127.0.0.1"), timeout=5).json()
-    assert not props["agent_enabled"]
+    assert props["agent_enabled"]
+    assert requests.post(server.make_url("/agent/token", host="127.0.0.1"), timeout=5).status_code == 401

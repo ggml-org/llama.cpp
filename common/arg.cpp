@@ -3523,7 +3523,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_TOOLS_RUNTIME"));
     add_opt(common_arg(
         {"--allow-unauthenticated-tools"},
-        "allow agent sessions, tools and MCP proxy on a non-loopback address without an API key - only for trusted networks (default: disabled)",
+        "allow MCP proxy on a non-loopback address without an API key - only for trusted networks (default: disabled)",
         [](common_params & params) {
             params.server_tools_allow_unauth = true;
         }
@@ -3544,6 +3544,13 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.mcp_servers_json = value;
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_MCP_SERVERS_JSON"));
+    add_opt(common_arg(
+        {"--agent-key"}, "KEY",
+        "key for agent sessions, separate from --api-key (default: generated at startup)",
+        [](common_params & params, const std::string & value) {
+            params.agent_key = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_AGENT_KEY"));
     add_opt(common_arg(
         {"-ag", "--agent"},
         {"-no-ag", "--no-agent"},

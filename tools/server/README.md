@@ -210,9 +210,10 @@ For the full list of features, please refer to [server's changelog](https://gith
 | `--ui-mcp-proxy-allow-private-urls` | allow the MCP CORS proxy to reach local or private addresses (e.g. MCP servers on localhost or LAN) - anyone who can reach the proxy can then reach your local network (default: disabled, only public addresses)<br/>note: only has effect with --ui-mcp-proxy<br/>(env: LLAMA_ARG_UI_MCP_PROXY_ALLOW_PRIVATE_URLS) |
 | `--tools TOOL1,TOOL2,...` | experimental: select built-in tools for the server-side agent (default: all, use "none" to disable built-ins)<br/>available tools: read_file, file_glob_search, grep_search, exec_shell_command, background_task, write_file, edit_file, get_info, get_datetime, search_chat<br/>note: for security reasons, this will limit --cors-origins to localhost by default<br/>(env: LLAMA_ARG_TOOLS) |
 | `--tools-runtime OPTION` | experimental: run tools in a separate runtime environment (default: none, use host environment)<br/>available options:<br/>  'docker:<image>', 'podman:<image>': start a container per active agent session and remove it when the session is unloaded<br/>  'docker-container:<id>', 'podman-container:<id>': use an existing container by ID, won't stop on server exit<br/>  'ssh:<target>': run tools on a remote POSIX host over SSH, key-based auth and a trusted host key are required<br/><br/>(env: LLAMA_ARG_TOOLS_RUNTIME) |
-| `--allow-unauthenticated-tools` | allow agent sessions, tools and MCP proxy on a non-loopback address without an API key - only for trusted networks (default: disabled)<br/>(env: LLAMA_ARG_ALLOW_UNAUTHENTICATED_TOOLS) |
+| `--allow-unauthenticated-tools` | allow MCP proxy on a non-loopback address without an API key - only for trusted networks (default: disabled)<br/>(env: LLAMA_ARG_ALLOW_UNAUTHENTICATED_TOOLS) |
 | `--mcp-servers-config PATH` | experimental: path to JSON file with MCP server definitions (Cursor-compatible format) - do not enable in untrusted environments (default: none)<br/>note: for security reasons, this will limit --cors-origins to localhost by default<br/>(env: LLAMA_ARG_MCP_SERVERS_CONFIG) |
 | `--mcp-servers-json JSON` | experimental: inline JSON with MCP server definitions (Cursor-compatible format) - do not enable in untrusted environments (default: none)<br/>note: for security reasons, this will limit --cors-origins to localhost by default<br/>(env: LLAMA_ARG_MCP_SERVERS_JSON) |
+| `--agent-key KEY` | key for agent sessions, separate from --api-key (default: generated at startup)<br/>(env: LLAMA_ARG_AGENT_KEY) |
 | `-ag, --agent, -no-ag, --no-agent` | enable server-side agent sessions at /agent/ws (default: enabled with all built-in tools)<br/>(env: LLAMA_ARG_AGENT) |
 | `--ui, --webui, --no-ui, --no-webui` | whether to enable Llama Chat, the built-in chat app (default: enabled)<br/>(env: LLAMA_ARG_UI) |
 | `--connect` | (experimental) open a peer-to-peer tunnel for server using llama-connect (default: disabled)<br/>(env: LLAMA_ARG_CONNECT) |
@@ -392,7 +393,11 @@ For more details, please refer to [multimodal documentation](../../docs/multimod
 
 `--agent` enables persistent sessions on the [agent WebSocket](./README-dev.md#agent-sessions) at `/agent/ws`. It is on by default in router and single-model modes. `--no-agent` disables the endpoint. Check `agent_enabled` in `/props` for availability.
 
-Clients share the server's conversation history under the `sessions` directory in the llama.cpp config directory. API keys grant access to the same conversations. On non-loopback addresses, the server disables agent access without an API key unless you pass `--allow-unauthenticated-tools`.
+Paired clients share the server's tools and conversation history under `sessions` in the llama.cpp config directory. Agent authentication is required even on localhost. `--api-key` protects inference and the optional MCP proxy separately.
+
+Open the single-use pairing link in the terminal. It expires after 5 minutes. Until the first pairing, the server prints a new link every 4 minutes. To pair another browser, open Settings > General > Pair another device in a paired browser. Use the link, code or QR code. If all paired browsers are unavailable, restart `llama-server` for a new terminal link.
+
+By default the server generates a random 256-bit agent key at startup. Restarting invalidates browser credentials. To keep them across restarts or connect a remote CLI, set `LLAMA_ARG_AGENT_KEY` or `--agent-key` to a persistent secret. Use HTTPS for remote access.
 
 The agent enables all built-in tools by default. Use `--tools read_file,grep_search` to select tools or `--tools none` to disable all built-ins. `--tools-runtime` selects where they run. The MCP CORS proxy is a separate option (`--ui-mcp-proxy`).
 

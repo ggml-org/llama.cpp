@@ -37,6 +37,7 @@ it('resumes after the last stored record and replaces partial text with the snap
 	vi.useFakeTimers();
 	vi.stubGlobal('window', { location: { href: 'https://example.org/' } });
 	vi.stubGlobal('WebSocket', Socket);
+	vi.stubGlobal('fetch', async () => ({ json: async () => ({ authenticated: true }), ok: true }));
 	const store = new ServerSessions();
 	const meta = {
 		archived: false,
@@ -57,6 +58,8 @@ it('resumes after the last stored record and replaces partial text with the snap
 		timestamp: 1
 	};
 	const connection = store.client.connect();
+
+	await vi.advanceTimersByTimeAsync(0);
 	const socket = Socket.current;
 
 	socket.onopen?.();

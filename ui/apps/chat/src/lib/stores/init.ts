@@ -1,5 +1,6 @@
 // direct imports, not via the barrel, to avoid circular deps
 import { agentMode } from './agent-mode.svelte';
+import { agentPairing } from './agent-pairing.svelte';
 import { conversationsStore } from './conversations/index.svelte';
 import { groupsStore } from './groups.svelte';
 import { serverStore } from './llama-server.svelte';
@@ -38,6 +39,11 @@ export function initStores(): Promise<void> {
 		settingsStore.initialize();
 
 		if (agentMode.enabled) {
+			if (agentPairing.hasCode) {
+				localStorage.setItem(agentMode.key, 'server');
+				await agentPairing.exchange();
+			}
+
 			await serverStore.fetch();
 			agentMode.initialize();
 		}

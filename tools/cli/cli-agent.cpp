@@ -23,9 +23,7 @@ struct connection {
     int id = 0;
 
     explicit connection(const cli_client & client) : ws(agent_url(client.server_base)) {
-        if (!client.api_key.empty()) {
-            ws.set_bearer_token_auth(client.api_key);
-        }
+        ws.set_bearer_token_auth(client.agent_key);
         ws.set_connection_timeout(10);
         auto result = ws.connect();
         if (!result) {
