@@ -76,8 +76,8 @@
 			// Test the API key by making a real request to the server
 			const response = await fetch(serverUrl('/props'), {
 				headers: {
-					[HEADERS.CONTENT_TYPE]: MimeTypeApplication.JSON,
-					[HEADERS.AUTHORIZATION]: `${HEADERS.BEARER}${apiKeyInput.trim()}`
+					[HEADERS.AUTHORIZATION]: `${HEADERS.BEARER}${apiKeyInput.trim()}`,
+					[HEADERS.CONTENT_TYPE]: MimeTypeApplication.JSON
 				}
 			});
 

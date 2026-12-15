@@ -6,7 +6,11 @@ export {
 	INPUT_CLASSES,
 	PANEL_CLOSE_MOBILE_CLASS
 } from '@ggml-org/llama-ui/constants';
-export { MODEL_BADGE_CLASS, MODEL_VARIANT_BADGE_CLASS } from '@ggml-org/llama-ui/models';
+export {
+	MODEL_BADGE_CLASS,
+	MODEL_QUANT_BADGE_CLASS,
+	MODEL_VARIANT_BADGE_CLASS
+} from '@ggml-org/llama-ui/models';
 
 export const CHAT_FORM_POPOVER_MAX_HEIGHT = 'max-h-80';
 

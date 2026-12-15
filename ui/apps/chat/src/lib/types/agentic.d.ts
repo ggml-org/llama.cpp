@@ -149,6 +149,13 @@ export interface AgenticFlowCallbacks {
 	onTimings?: (timings?: ChatMessageTimings, promptProgress?: ChatMessagePromptProgress) => void;
 	/** An agentic turn (LLM + tool execution) completed - intermediate timing update */
 	onTurnComplete?: (intermediateTimings: ChatMessageTimings) => void;
+	/**
+	 * Before each step of the run, with the last request's timings: resolve the messages the step
+	 * sends instead, e.g. once the conversation was compacted, or nothing to send them as they are.
+	 */
+	prepareTurn?: (
+		lastTimings: ChatMessageTimings | undefined
+	) => Promise<ApiChatMessageData[] | undefined>;
 }
 
 /**

@@ -1,6 +1,6 @@
 <script lang="ts">
 	import { Button } from '@ggml-org/llama-ui/ui/button';
-	import { PanelLeftClose, PanelLeftOpen, Search, Settings, SquarePen } from '@lucide/svelte';
+	import { Settings, SquarePen } from '@lucide/svelte';
 	import {
 		ActionIcon,
 		DialogConversationArchive,
@@ -13,14 +13,16 @@
 		DialogMcpServers,
 		DialogSearch,
 		DialogSettingsChat,
-		Logo,
 		ModelsManagerModelDrawer,
 		SettingsSheet,
 		SidebarNavigationActions,
-		SidebarNavigationConversationList
+		SidebarNavigationConversationList,
+		SidebarNavigationHeader,
+		SidebarNavigationTitlebarToggle
 	} from '#lib/components/app/index.ts';
 	import {
 		ROUTES,
+		SETTINGS_SECTION_SLUGS,
 		SIDEBAR_COLLAPSE_WIDTH,
 		SIDEBAR_COLLAPSED_WIDTH,
 		SIDEBAR_CONTENT_FADE_MS,
@@ -30,23 +32,17 @@
 		SIDEBAR_OVERSTRETCH_PX,
 		SIDEBAR_REVEAL_ACTION_DELAY_MS,
 		SIDEBAR_SETTLE_MS,
-		SIDEBAR_TOGGLE_MS
+		SIDEBAR_TOGGLE_MS,
+		SIDEBAR_TOP_INSET
 	} from '#lib/constants/index.ts';
-	import { SidebarAction, TooltipSide } from '#lib/enums/index.ts';
+	import { SidebarAction, TitlebarLayout } from '#lib/enums/index.ts';
 	import { useKeyboardShortcuts } from '#lib/hooks/use-keyboard-shortcuts.svelte.ts';
 	import { useMarqueeSelection } from '#lib/hooks/use-marquee-selection.svelte.ts';
 	import { RouterService } from '#lib/services/router.service.ts';
-	import {
-		chatStore,
-		conversationsStore,
-		deviceStore,
-		settingsStore,
-		uiStore
-	} from '#lib/stores/index.ts';
+	import { chatStore, conversationsStore, deviceStore, uiStore } from '#lib/stores/index.ts';
 	import type { SettingsTarget } from '#lib/types/index.ts';
 	import { buildConversationTree, hapticTap, remToPx } from '#lib/utils/index.ts';
 	import { goto } from '#lib/utils/navigation.ts';
-	import { resolve } from '$app/paths';
 	import { page } from '$app/state';
 	import { tick, untrack } from 'svelte';
 	import { SvelteSet } from 'svelte/reactivity';
@@ -60,7 +56,6 @@
 	});
 
 	let innerWidth = $state(0);
-	let logoHovered = $state(false);
 	/** Set while the collapsed sidebar is revealed by hovering its logo, until the pointer leaves it. */
 	let isPeeking = $state(false);
 	/** Set after the toggle closes the sidebar under the pointer, until the pointer leaves the logo. */
@@ -75,22 +70,20 @@
 	const isHiddenByChatForm = $derived(
 		isOnMobile && uiStore.isComposerExpanded && !uiStore.isSidebarExpanded
 	);
-	const alwaysShowOnDesktop = $derived(settingsStore.config.alwaysShowSidebarOnDesktop as boolean);
 	// the collapsed sidebar shows only its logo until it is peeked at, which fades the rest in
 	const isStripHidden = $derived(!uiStore.isSidebarExpanded && !isOnMobile && !isPeeking);
 	// once settled, the collapsed sidebar keeps its full width, floating over the page,
 	// so a peek only fades it in instead of resizing it
 	const isFloating = $derived(!uiStore.isSidebarExpanded && !isOnMobile && !isDocked);
-	// on desktop the logo doubles as the sidebar toggle, unless the sidebar is pinned open
-	const isLogoToggle = $derived(
-		innerWidth > 768 && (!uiStore.isSidebarExpanded || !alwaysShowOnDesktop)
+	// on desktop the logo is the sidebar's toggle: a click keeps it always shown, the next
+	// lets it go back to auto-hiding
+	const isLogoToggle = $derived(innerWidth > 768);
+	const titlebarLayout = $derived(deviceStore.titlebarLayout);
+	const isNativeOverlay = $derived(titlebarLayout === TitlebarLayout.NATIVE_OVERLAY);
+	// title bar given to the page: a key beside the window buttons toggles the sidebar, in place of the logo
+	const isTitlebarToggleShown = $derived(
+		isNativeOverlay || titlebarLayout === TitlebarLayout.CHROME_OVERLAY
 	);
-
-	$effect(() => {
-		if (alwaysShowOnDesktop && !isOnMobile) {
-			uiStore.isSidebarExpanded = true;
-		}
-	});
 
 	/** Swaps between docked and floating without a transition, on the next frames. */
 	function snapDocked(docked: boolean, then?: () => void) {
@@ -178,6 +171,16 @@
 	let settingsDialogOpen = $state(false);
 	// where the settings open: a setting picked in the search, or their first page
 	let settingsTarget = $state<SettingsTarget | null>(null);
+
+	// a menu's "Manage …" row asks for a section
+	$effect(() => {
+		const slug = uiStore.settingsSectionRequest;
+
+		if (!slug) return;
+
+		uiStore.settingsSectionRequest = null;
+		openSettingsAt({ slug });
+	});
 	// a phone's settings: a sheet over the page, where a desktop or tablet opens the dialog
 	let settingsSheetOpen = $state(false);
 	let renameDraft = $state('');
@@ -577,6 +580,10 @@
 				openDialog(() => uiStore.openModelsManager());
 
 				break;
+			case SidebarAction.MCP_SERVERS:
+				openDialog(() => uiStore.openMcpServers());
+
+				break;
 			// a dialog on a desktop or tablet; on a phone, a sheet
 			case SidebarAction.SETTINGS:
 				openSettingsAt(null);
@@ -587,7 +594,17 @@
 
 	/** Opens the settings on a section and a setting in it, or on their first page. */
 	function openSettingsAt(target: SettingsTarget | null): void {
-		settingsTarget = target;
+		// the MCP servers have a dialog of their own, reached from the sidebar while Enable MCP is
+		// on; while it is off, the settings open on their first page, where its switch is
+		const isMcpServers = target?.slug === SETTINGS_SECTION_SLUGS.EXTENSIONS;
+
+		if (isMcpServers && uiStore.isSidebarActionShown(SidebarAction.MCP_SERVERS)) {
+			openDialog(() => uiStore.openMcpServers());
+
+			return;
+		}
+
+		settingsTarget = isMcpServers ? null : target;
 
 		// the sheet rises over the sidebar, which stays open behind it
 		if (isOnMobile) settingsSheetOpen = true;
@@ -601,9 +618,12 @@
 	<!-- svelte-ignore a11y_no_static_element_interactions -->
 	<aside
 		bind:this={asideEl}
+		style:--sidebar-top={SIDEBAR_TOP_INSET[titlebarLayout]}
 		class={[
-			'fixed md:sticky top-0 left-0 md:top-2 md:left-0 md:ml-2 md:mt-2 pt-2 z-0 md:z-20 w-(--sidebar-reveal)',
-			'h-dvh md:h-[calc(100dvh-1.125rem)]',
+			'fixed md:sticky top-0 left-0 md:left-0 md:ml-2 pt-2 z-0 w-(--sidebar-reveal)',
+			// over the tabs in the title bar (z-25) while it peeks
+			isTitlebarToggleShown ? 'md:z-26' : 'md:z-20',
+			'h-dvh md:top-(--sidebar-top) md:mt-(--sidebar-top) md:h-[calc(100dvh-var(--sidebar-top)-0.625rem)]',
 			// phone: it stays put under the page, which slides aside to uncover it
 			isOnMobile && 'bg-(--sidebar-reveal-bg)',
 			// concentric with the footer group inset in it (--surface-sidebar-radius in app.css)
@@ -622,76 +642,41 @@
 			// its corner fades away (and goes inert) until the form collapses
 			'max-md:transition-opacity',
 			isHiddenByChatForm && 'opacity-0',
-			uiStore.isSidebarExpanded && 'is-expanded'
+			uiStore.isSidebarExpanded && 'is-expanded',
+			!isOnMobile && 'app-open-fade'
 		]}
 		inert={isHiddenByChatForm || (isOnMobile && !uiStore.isSidebarExpanded)}
 		onfocusin={peek}
 		onfocusout={handleAsideFocusOut}
 		onmouseleave={() => (isPeeking = false)}
 	>
-		<!-- phone: inset so the logo lands where the page's menu toggle sits -->
+		<!-- phone: inset so the logo lands where the page's menu toggle sits. Desktop: rows keep the open width while the sidebar slides or is dragged narrower, clipped instead of reflowing -->
 		<div
+			style:--sidebar-min-width={SIDEBAR_MIN_WIDTH}
 			class={[
-				'flex min-h-0 flex-1 flex-col',
+				'flex min-h-0 flex-1 flex-col md:overflow-x-clip md:*:w-[max(var(--sidebar-width),var(--sidebar-min-width))]',
 				isOnMobile && 'sidebar-reveal-content px-2 pt-[calc(var(--corner-control-top)-0.5rem)]'
 			]}
 		>
-			<div class="px-2 flex items-center justify-between">
-				<div
-					class="relative"
-					onmouseenter={() => {
-						logoHovered = true;
-						peek();
-					}}
-					onmouseleave={() => {
-						logoHovered = false;
-						isPeekSuppressed = false;
-					}}
-					role="button"
-					tabindex="0"
-				>
-					<!-- the chat form's add-button key whenever the sidebar shows, open or peeking;
-					     no fill while it is hidden; hover and focus never change the fill -->
-					<ActionIcon
-						ariaLabel={!uiStore.isSidebarExpanded
-							? 'Expand navigation'
-							: isLogoToggle
-								? 'Collapse navigation'
-								: 'Go to start'}
-						class="pointer-events-auto size-10 rounded-full! md:size-9 {isStripHidden
-							? 'bg-transparent! hover:bg-transparent!'
-							: 'matte-key bg-card! hover:bg-card! dark:bg-muted-foreground/15! dark:hover:bg-muted-foreground/15!'}"
-						href={uiStore.isSidebarExpanded && !isLogoToggle ? resolve(ROUTES.START) : undefined}
-						icon={isLogoToggle && logoHovered
-							? uiStore.isSidebarExpanded
-								? PanelLeftClose
-								: PanelLeftOpen
-							: Logo}
-						iconSize="size-4.5 md:size-4"
-						onclick={!uiStore.isSidebarExpanded || isLogoToggle ? toggleExpandedMode : undefined}
-						size="lg"
-						tooltip={!uiStore.isSidebarExpanded
-							? 'Open Sidebar'
-							: isLogoToggle
-								? 'Close Sidebar'
-								: undefined}
-						tooltipSide={TooltipSide.RIGHT}
-					/>
-				</div>
-
-				<!-- a phone reaches search from a round key across from the logo, in place of the
-				     Search row among the sidebar's actions -->
-				{#if isOnMobile}
-					<ActionIcon
-						ariaLabel="Search"
-						class="matte-key size-10 rounded-full! bg-card! hover:bg-card! dark:bg-muted-foreground/15! dark:hover:bg-muted-foreground/15!"
-						icon={Search}
-						iconSize="size-4.5"
-						onclick={() => handleSidebarAction(SidebarAction.SEARCH)}
-						size="lg"
-					/>
+			{#if isTitlebarToggleShown}
+				<!-- the header the window buttons and the toggle sit in -->
+				{#if isNativeOverlay}
+					<div
+						aria-hidden="true"
+						class="h-[calc(var(--titlebar-area-height)/2+0.75rem)] shrink-0"
+					></div>
 				{/if}
-			</div>
+			{:else}
+				<SidebarNavigationHeader
+					{isLogoToggle}
+					{isOnMobile}
+					{isStripHidden}
+					onLogoEnter={peek}
+					onLogoLeave={() => (isPeekSuppressed = false)}
+					onSearch={() => handleSidebarAction(SidebarAction.SEARCH)}
+					onToggle={toggleExpandedMode}
+				/>
+			{/if}
 
 			<!-- the hidden strip's content goes inert, not only invisible: descendants can opt
 			     back into visibility (an open CollapsibleRegion) and pointer events (the inline
@@ -707,7 +692,7 @@
 				<!-- a phone has New chat and Settings pinned under the conversations instead -->
 				{#if !isOnMobile}
 					<SidebarNavigationActions
-						class="px-2 md:my-3"
+						class="px-2 md:mb-3 {isTitlebarToggleShown ? '' : 'md:mt-3'}"
 						onAction={handleSidebarAction}
 						onNavigate={navigateBehind}
 					/>
@@ -807,6 +792,14 @@
 			</div>
 		{/if}
 	</aside>
+{/if}
+
+{#if isTitlebarToggleShown}
+	<SidebarNavigationTitlebarToggle
+		aside={asideEl}
+		onToggle={toggleExpandedMode}
+		showOnHover={isNativeOverlay}
+	/>
 {/if}
 
 <DialogConversationRename

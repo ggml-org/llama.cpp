@@ -64,9 +64,8 @@
 	--toggle-group-key-background-idle: var(--surface-muted);
 	--toggle-group-key-background-idle-hover: var(--surface-emphasis);
 
-	/* switch: on, the track is the info blue and the thumb the white that sits on a filled
-	   colour, in both themes */
-	--switch-thumb-on: var(--fg-on-danger);
+	/* switch: the thumb is white in both states and both themes, so an off switch does not look disabled */
+	--switch-thumb: var(--fg-on-danger);
 
 	/* badges: primary, danger and outline take semantic tokens as they are */
 	--badge-secondary-background: color-mix(in oklch, var(--fg-default) 6%, transparent);

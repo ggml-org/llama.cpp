@@ -6,13 +6,13 @@ import {
 	SHORTCUT_SETTINGS
 } from './keyboard-shortcuts.constants';
 import { ROUTES } from './routes.constants';
+import { UI_DATA_ATTRS as LIB_UI_DATA_ATTRS } from '@ggml-org/llama-ui/constants';
 import Plus from '@lucide/svelte/icons/plus';
 import Search from '@lucide/svelte/icons/search';
 import Settings from '@lucide/svelte/icons/settings';
-import { SidebarAction, ToolSource } from '#lib/enums/index.ts';
+import McpLogo from '#lib/components/app/misc/McpLogo.svelte';
+import { SidebarAction, TitlebarLayout, ToolSource } from '#lib/enums/index.ts';
 import type { DesktopIconStripItem } from '#lib/types/index.ts';
-
-import { UI_DATA_ATTRS as LIB_UI_DATA_ATTRS } from '@ggml-org/llama-ui/constants';
 
 export { COLLAPSIBLE_TRANSITION_MS } from '@ggml-org/llama-ui/constants';
 
@@ -44,8 +44,8 @@ export const OPEN_OVERLAY_SELECTOR = [
  */
 export const SIDEBAR_DRAG_HIGHLIGHT_CLASS = 'bg-foreground/6 ring-1 ring-foreground/15 ring-inset';
 
-/** How long a sidebar chat row takes to slide out of a section, or into one. */
-export const SIDEBAR_ROW_SLIDE_MS = 200;
+/** How long the chats a section's "Show more" reveals take to fade in. */
+export const SIDEBAR_ROW_FADE_MS = 200;
 
 /** Chats a sidebar section shows before its "Show more" row. */
 export const SIDEBAR_SECTION_PREVIEW_COUNT = 6;
@@ -76,9 +76,17 @@ export const UI_DATA_ATTRS = {
 	...LIB_UI_DATA_ATTRS,
 	ACTIVE: 'data-active',
 	ACTIVE_TAB: 'data-active-tab',
+	/** On every item of an attachments list. */
+	ATTACHMENT: 'data-attachment',
 	/** On <html> while the main chat form is expanded (a full-screen sheet on a phone). */
 	CHAT_FORM_SHEET: 'data-chat-form-sheet',
 	CONVERSATION_ROW: 'data-conversation-row',
+	/** On the mention and the attachment being pointed at, while `MENTION_FOCUS` is set. */
+	MENTION_ACTIVE: 'data-mention-active',
+	/** On the chat form's card while a mention or the attachment it added is hovered. */
+	MENTION_FOCUS: 'data-mention-focus',
+	/** The file path of a mention badge, and of the attachment a mention added. */
+	MENTION_PATH: 'data-mention-path',
 	PICKER_INDEX: 'data-picker-index',
 	RESULT_INDEX: 'data-result-index',
 	THUMBNAIL_INDEX: 'data-thumbnail-index'
@@ -87,13 +95,13 @@ export const UI_DATA_ATTRS = {
 export const TOOL_GROUP_LABELS = {
 	[ToolSource.BROWSER]: 'Browser',
 	[ToolSource.CUSTOM]: 'JSON Schema',
-	[ToolSource.SERVER]: 'Server'
+	// the machine llama-server runs on, which may not be the one in front of you
+	[ToolSource.SERVER]: 'Computer'
 } as const;
 
 export const TOOL_SERVER_LABELS = {
 	[ToolSource.BROWSER]: 'Browser Tools',
 	[ToolSource.CUSTOM]: 'Custom Tools',
-	[ToolSource.MCP]: 'MCP Tools',
 	[ToolSource.SERVER]: 'Server Tools'
 } as const;
 
@@ -118,13 +126,28 @@ export const FAMILY_ROW_WINDOW = 6;
 export const RECENT_MODEL_LIMIT = 20;
 
 export const ICON_STRIP_TRANSITION_DURATION = 150;
-export const ICON_STRIP_TRANSITION_DELAY_MULTIPLIER = 50;
 
 /** Collapsed desktop sidebar strip width, matching its `md:w-12`. */
 export const SIDEBAR_COLLAPSED_WIDTH = '3rem';
+/** The settings dialog's width with its menu and without, which other wide dialogs match. */
+export const SETTINGS_DIALOG_MAX_WIDTH = {
+	WITH_MENU: 'md:max-w-236!',
+	WITHOUT_MENU: 'md:max-w-176!'
+} as const;
 /** Bounds the expanded desktop sidebar can be dragged between. */
 export const SIDEBAR_MIN_WIDTH = '18rem';
 export const SIDEBAR_MAX_WIDTH = '32rem';
+/** The desktop sidebar's inset from the top: up under the window buttons in a native window,
+ *  below Chrome's title bar strip, and closer under a browser's own title bar. */
+export const SIDEBAR_TOP_INSET: Record<TitlebarLayout, string> = {
+	[TitlebarLayout.BROWSER]: '0.25rem',
+	[TitlebarLayout.CHROME_OVERLAY]: 'calc(var(--titlebar-area-height) + 0.5rem)',
+	[TitlebarLayout.NATIVE_OVERLAY]: '0.5rem',
+	[TitlebarLayout.NONE]: '0.5rem'
+};
+/** How far past the title bar's sidebar toggle, in px, the pointer still shows it while the
+ *  sidebar is closed: across from it and down below the title bar, around the window buttons. */
+export const TITLEBAR_CORNER_REACH = { x: 24, y: 32 } as const;
 /** Dragging the sidebar edge narrower than this snaps it to the pointer; letting go hides it. */
 export const SIDEBAR_COLLAPSE_WIDTH = '9rem';
 /** How far past its min or max width a drag can stretch the sidebar before it resists fully. */
@@ -164,7 +187,8 @@ export const MAX_HEIGHT_CODE_BLOCK = '22rem';
 
 /**
  * The sidebar's actions, all at its top: a new chat and a search, then the app around the chats -
- * the models and the settings, each waiting behind its own setting.
+ * the models, the MCP servers while Enable MCP is on, and the settings, each waiting behind its
+ * own setting.
  */
 export const SIDEBAR_ACTIONS_ITEMS: DesktopIconStripItem[] = [
 	{
@@ -180,6 +204,11 @@ export const SIDEBAR_ACTIONS_ITEMS: DesktopIconStripItem[] = [
 		icon: MODEL_ICON,
 		keys: SHORTCUT_MODELS,
 		tooltip: 'Models'
+	},
+	{
+		action: SidebarAction.MCP_SERVERS,
+		icon: McpLogo,
+		tooltip: 'MCP'
 	},
 	{
 		action: SidebarAction.SETTINGS,

@@ -2039,6 +2039,132 @@ void ggml_gemm_q4_0_8x8_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const vo
     ggml_gemm_q4_0_8x8_q8_0_generic(n, s, bs, vx, vy, nr, nc);
 }
 
+#if defined(__AVX2__) && defined(__AVXVNNI__) && !defined(__AVX512F__)
+// 12 bytes of one sub block -> 8 scales in the low 64 bits, 8 mins in the high 64 bits (one byte per column)
+static inline __m128i q4_K_8x8_unpack_scales_mins(const uint8_t * src) {
+    static const uint32_t kmask1 = 0x3f3f3f3f;
+    static const uint32_t kmask2 = 0x0f0f0f0f;
+    static const uint32_t kmask3 = 0x03030303;
+
+    uint32_t utmp[4];
+    memcpy(utmp, src, 12);
+    utmp[3] = ((utmp[2] >> 4) & kmask2) | (((utmp[1] >> 6) & kmask3) << 4);
+    const uint32_t uaux = utmp[1] & kmask1;
+    utmp[1] = (utmp[2] & kmask2) | (((utmp[0] >> 6) & kmask3) << 4);
+    utmp[2] = uaux;
+    utmp[0] &= kmask1;
+    return _mm_set_epi32(utmp[3], utmp[2], utmp[1], utmp[0]);
+}
+
+// Output tile of 4*nrp rows x 8 columns. The weights of each 64-k step are unpacked once and reused by all rows.
+// vshufps leaves the columns in order 0,1,4,5,2,3,6,7. This permutation is its own inverse, so perm is used for both the column data and the stores.
+template <int nrp>
+static void gemm_q4_K_8x8_q8_K_avxvnni_tile(const block_q4_Kx8 * GGML_RESTRICT b_ptr, const block_q8_Kx4 * const * a_ptrs, int64_t nb, float * GGML_RESTRICT s, size_t bs) {
+    const __m256i m4b  = _mm256_set1_epi8(0x0F);
+    const __m256i perm = _mm256_setr_epi32(0, 1, 4, 5, 2, 3, 6, 7);
+
+    __m256 acc_rows[4 * nrp];
+    __m256 acc_min_rows[4 * nrp];
+    for (int i = 0; i < 4 * nrp; i++) {
+        acc_rows[i]     = _mm256_setzero_ps();
+        acc_min_rows[i] = _mm256_setzero_ps();
+    }
+
+    for (int64_t b = 0; b < nb; b++) {
+        const __m256 col_scale_f32 = _mm256_permutevar8x32_ps(GGML_F32Cx8_LOAD(b_ptr[b].d), perm);
+        const __m256 col_dmin_f32  = _mm256_permutevar8x32_ps(GGML_F32Cx8_LOAD(b_ptr[b].dmin), perm);
+
+        // Two sub blocks per iteration
+        for (int sb = 0; sb < QK_K / 64; sb++) {
+            // rhs[j][g]: sub block 2*sb+j, k values 4*g..4*g+3 of the 8 columns
+            __m256i rhs[2][8];
+            const uint8_t * qs = b_ptr[b].qs + sb * 256;
+            for (int c = 0; c < 4; c++) {
+                const __m256 rhs_raw_0123 = _mm256_castsi256_ps(_mm256_loadu_si256((const __m256i *) (qs + 64 * c)));
+                const __m256 rhs_raw_4567 = _mm256_castsi256_ps(_mm256_loadu_si256((const __m256i *) (qs + 64 * c + 32)));
+                const __m256i rhs_lo = _mm256_castps_si256(_mm256_shuffle_ps(rhs_raw_0123, rhs_raw_4567, 0x88));
+                const __m256i rhs_hi = _mm256_castps_si256(_mm256_shuffle_ps(rhs_raw_0123, rhs_raw_4567, 0xDD));
+                rhs[0][2 * c]     = _mm256_and_si256(rhs_lo, m4b);
+                rhs[0][2 * c + 1] = _mm256_and_si256(rhs_hi, m4b);
+                rhs[1][2 * c]     = _mm256_and_si256(_mm256_srli_epi16(rhs_lo, 4), m4b);
+                rhs[1][2 * c + 1] = _mm256_and_si256(_mm256_srli_epi16(rhs_hi, 4), m4b);
+            }
+
+            const __m128i mins_and_scales_0 = q4_K_8x8_unpack_scales_mins(b_ptr[b].scales + 24 * sb);
+            const __m128i mins_and_scales_1 = q4_K_8x8_unpack_scales_mins(b_ptr[b].scales + 24 * sb + 12);
+            const __m256i scale_0 = _mm256_permutevar8x32_epi32(_mm256_cvtepu8_epi32(mins_and_scales_0), perm);
+            const __m256i scale_1 = _mm256_permutevar8x32_epi32(_mm256_cvtepu8_epi32(mins_and_scales_1), perm);
+            // Mins of both sub blocks as int16 pairs per column, to multiply with the bsums pairs
+            const __m256i mins_01 = _mm256_permutevar8x32_epi32(_mm256_cvtepu8_epi16(_mm_unpacklo_epi8(_mm_shuffle_epi32(mins_and_scales_0, 78), _mm_shuffle_epi32(mins_and_scales_1, 78))), perm);
+
+            for (int rp = 0; rp < nrp; rp++) {
+                // 4 rows interleaved in chunks of 8 bytes; sub block 2*sb at +0, 2*sb+1 at +128
+                const int8_t * lhs = a_ptrs[rp][b].qs + sb * 256;
+                __m256i iacc_0[4];
+                __m256i iacc_1[4];
+                for (int r = 0; r < 4; r++) {
+                    iacc_0[r] = _mm256_setzero_si256();
+                    iacc_1[r] = _mm256_setzero_si256();
+                }
+                for (int g = 0; g < 8; g++) {
+                    const int8_t * lhs_g = lhs + 32 * (g >> 1) + 4 * (g & 1);
+                    for (int r = 0; r < 4; r++) {
+                        int32_t lhs_0, lhs_1;
+                        memcpy(&lhs_0, lhs_g + 8 * r, 4);
+                        memcpy(&lhs_1, lhs_g + 8 * r + 128, 4);
+                        iacc_0[r] = mul_sum_us8_pairs_acc_int32x8(iacc_0[r], rhs[0][g], _mm256_set1_epi32(lhs_0));
+                        iacc_1[r] = mul_sum_us8_pairs_acc_int32x8(iacc_1[r], rhs[1][g], _mm256_set1_epi32(lhs_1));
+                    }
+                }
+
+                // Per row: q8 sums of sub blocks 2*sb and 2*sb+1 as one int16 pair
+                const __m256i lhs_bsums = _mm256_loadu_si256((const __m256i *) (a_ptrs[rp][b].bsums + 16 * sb));
+                int32_t bsums_01[4];
+                _mm_storeu_si128((__m128i *) bsums_01, _mm_hadd_epi16(_mm256_castsi256_si128(lhs_bsums), _mm256_extractf128_si256(lhs_bsums, 1)));
+
+                for (int r = 0; r < 4; r++) {
+                    const int i = rp * 4 + r;
+                    const __m256 row_scale_f32 = _mm256_set1_ps(a_ptrs[rp][b].d[r]);
+                    const __m256i iacc = _mm256_add_epi32(_mm256_mullo_epi32(iacc_0[r], scale_0), _mm256_mullo_epi32(iacc_1[r], scale_1));
+                    acc_rows[i] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(iacc), _mm256_mul_ps(col_scale_f32, row_scale_f32), acc_rows[i]);
+                    const __m256i iacc_min = _mm256_madd_epi16(_mm256_set1_epi32(bsums_01[r]), mins_01);
+                    acc_min_rows[i] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(iacc_min), _mm256_mul_ps(col_dmin_f32, row_scale_f32), acc_min_rows[i]);
+                }
+            }
+        }
+    }
+
+    for (int i = 0; i < 4 * nrp; i++) {
+        _mm256_storeu_ps(s + i * bs, _mm256_permutevar8x32_ps(_mm256_sub_ps(acc_rows[i], acc_min_rows[i]), perm));
+    }
+}
+
+static void gemm_q4_K_8x8_q8_K_avxvnni(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) {
+    const block_q4_Kx8 * b_ptr_start = (const block_q4_Kx8 *) vx;
+    const block_q8_Kx4 * a_ptr_start = (const block_q8_Kx4 *) vy;
+    const int64_t nb  = n / QK_K;
+    const int64_t anr = nr - nr % 16;
+
+    // 16 rows per tile, then the remaining rows 4 at a time
+    int64_t y = 0;
+    for (; y < anr / 4; y += 4) {
+        const block_q8_Kx4 * a_ptrs[4];
+        for (int i = 0; i < 4; i++) {
+            a_ptrs[i] = a_ptr_start + (y + i) * nb;
+        }
+        for (int64_t x = 0; x < nc / 8; x++) {
+            gemm_q4_K_8x8_q8_K_avxvnni_tile<4>(b_ptr_start + x * nb, a_ptrs, nb, s + y * 4 * bs + x * 8, bs);
+        }
+    }
+    for (; y < nr / 4; y++) {
+        const block_q8_Kx4 * a_ptrs[1] = { a_ptr_start + y * nb };
+        for (int64_t x = 0; x < nc / 8; x++) {
+            gemm_q4_K_8x8_q8_K_avxvnni_tile<1>(b_ptr_start + x * nb, a_ptrs, nb, s + y * 4 * bs + x * 8, bs);
+        }
+    }
+}
+#endif
+
 void ggml_gemm_q4_K_8x8_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) {
     const int qk = QK_K;
     const int nb = n / qk;
@@ -2062,7 +2188,12 @@ void ggml_gemm_q4_K_8x8_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const vo
     UNUSED(ncols_interleaved);
     UNUSED(blocklen);
 
-#if defined(__AVX2__) || defined(__AVX512F__)
+#if defined(__AVX2__) && defined(__AVXVNNI__) && !defined(__AVX512F__)
+    UNUSED(kmask1);
+    UNUSED(kmask2);
+    UNUSED(kmask3);
+    gemm_q4_K_8x8_q8_K_avxvnni(n, s, bs, vx, vy, nr, nc);
+#elif defined(__AVX2__) || defined(__AVX512F__)
     const block_q4_Kx8 * b_ptr_start = (const block_q4_Kx8 * ) vx;
     const block_q8_Kx4 * a_ptr_start = (const block_q8_Kx4 * ) vy;
     int64_t b_nb = n / QK_K;

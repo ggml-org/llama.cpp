@@ -1,6 +1,6 @@
 <script lang="ts">
 	import { Button } from '@ggml-org/llama-ui/ui/button';
-	import { LoaderCircle, SkipForward, Square } from '@lucide/svelte';
+	import { LoaderCircle, SkipForward, Square, X } from '@lucide/svelte';
 	import {
 		ChatFormActionRecord,
 		ChatFormActionsAdd,
@@ -12,6 +12,7 @@
 		CHAT_FORM_CONTROLS_FADE_MS,
 		CHAT_FORM_CONTROLS_GROW_MS,
 		ICON_CLASS_DEFAULT,
+		ICON_STRIP_TRANSITION_DURATION,
 		SET_WORKING_DIRECTORY_LABEL,
 		VOICE_MODE_MESSAGE
 	} from '#lib/constants/index.ts';
@@ -23,12 +24,11 @@
 		contextStatsStore,
 		conversationsStore,
 		deviceStore,
-		settingsStore,
 		toolsStore
 	} from '#lib/stores/index.ts';
 	import { abbreviateWorkingDir } from '#lib/utils/index.ts';
 	import { cubicInOut } from 'svelte/easing';
-	import { fade } from 'svelte/transition';
+	import { fade, slide } from 'svelte/transition';
 
 	interface Props {
 		canSend?: boolean;
@@ -65,8 +65,13 @@
 		onFilesSelect?: (files: File[]) => void;
 		onMicClick?: () => void;
 		onStop?: () => void;
+		/** Leaves system message mode: the button sits at the very left of the row. */
+		onSystemModeExit?: () => void;
 		onSystemPromptClick?: () => void;
+		/** Called as the + menu opens. */
+		onAddMenuOpen?: () => void;
 		onToolsClick?: () => void;
+		onWorkingDirectoryChange?: (directory: string | null) => void;
 		onWorkingDirectoryClick?: () => void;
 	}
 
@@ -80,12 +85,15 @@
 		isSendWaiting = false,
 		isVoiceRefining = false,
 		micWarning = null,
+		onAddMenuOpen,
 		onFilesSelect,
 		onFileUpload,
 		onMicClick,
 		onStop,
+		onSystemModeExit,
 		onSystemPromptClick,
 		onToolsClick,
+		onWorkingDirectoryChange,
 		onWorkingDirectoryClick,
 		showAddButton = true,
 		showModelControls = true,
@@ -93,8 +101,6 @@
 		voice,
 		workingDirectory = null
 	}: Props = $props();
-
-	let currentConfig = $derived(settingsStore.config);
 
 	const formModel = useChatFormModel();
 
@@ -111,16 +117,15 @@
 		return '';
 	});
 
-	// the microphone sits beside the send or stop button: on an empty message when the setting
-	// asks for it (disabled, saying why, when no model can take a recording), and while a reply
-	// streams or the message has text or a recording, so more can be said without clearing it
+	// the microphone sits beside the send or stop button: on an empty message whenever the
+	// server has a model that hears, and while a reply streams or the message has text or a
+	// recording, disabled with its reason when no model can take a recording, so more can be
+	// said without clearing it
 	let showStop = $derived(isLoading && !canSend);
 	let showRecord = $derived.by(() => {
 		if (!voice?.show) return false;
 
-		if (showStop || canSend) return !voice.unavailableReason;
-
-		return currentConfig.autoMicOnEmpty;
+		return showStop || canSend ? !voice.unavailableReason : true;
 	});
 
 	let selectorModelRef: ModelsSelector | undefined = $state(undefined);
@@ -149,6 +154,9 @@
 		get hasVisionModality() {
 			return hasVisionModality;
 		},
+		get onAddMenuOpen() {
+			return onAddMenuOpen;
+		},
 		get onFilesSelect() {
 			return onFilesSelect;
 		},
@@ -161,6 +169,9 @@
 		get onToolsClick() {
 			return onToolsClick;
 		},
+		get onWorkingDirectoryChange() {
+			return onWorkingDirectoryChange;
+		},
 		get onWorkingDirectoryClick() {
 			return onWorkingDirectoryClick;
 		},
@@ -171,6 +182,9 @@
 		},
 		get workingDirectoryLabel() {
 			return this.workingDirectory ?? SET_WORKING_DIRECTORY_LABEL;
+		},
+		get workingDirectoryPath() {
+			return workingDirectory;
 		}
 	});
 </script>
@@ -183,6 +197,26 @@
 		!showAddButton && 'justify-end'
 	]}
 >
+	{#if onSystemModeExit}
+		<!-- slides in beside the + button, which glides over as the room opens up -->
+		<div
+			transition:slide={{ axis: 'x', duration: ICON_STRIP_TRANSITION_DURATION }}
+			class={['flex items-center', inline && 'order-first']}
+		>
+			<Button
+				class="group size-8 rounded-full p-0 max-md:size-9"
+				onclick={onSystemModeExit}
+				title="Leave system message"
+				type="button"
+				variant="secondary"
+			>
+				<span class="sr-only">Leave system message</span>
+
+				<X class={ICON_CLASS_DEFAULT} />
+			</Button>
+		</div>
+	{/if}
+
 	{#if showAddButton}
 		<div class={['flex items-center gap-2', inline ? 'order-first' : 'mr-auto']}>
 			<ChatFormActionsAdd />

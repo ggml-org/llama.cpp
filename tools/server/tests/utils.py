@@ -5,6 +5,8 @@
 
 import subprocess
 import os
+import http.client
+import socket
 import io
 import math
 import struct
@@ -52,6 +54,18 @@ class ServerError(Exception):
     def __init__(self, code, body):
         self.code = code
         self.body = body
+
+
+class _UnixHTTPConnection(http.client.HTTPConnection):
+    def __init__(self, sock_path: str, timeout: float | None = None):
+        super().__init__("localhost", timeout=timeout)
+        self.sock_path = sock_path
+
+    def connect(self):
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(self.timeout)
+        sock.connect(self.sock_path)
+        self.sock = sock
 
 
 class ServerProcess:
@@ -120,6 +134,7 @@ class ServerProcess:
     reasoning: Literal['on', 'off', 'auto'] | None = None
     chat_template: str | None = None
     chat_template_file: str | None = None
+    chat_input_special: bool | None = None
     json_schema: str | None = None
     server_path: str | None = None
     mmproj_url: str | None = None
@@ -143,7 +158,12 @@ class ServerProcess:
     cors_origins: str | None = None
     cors_credentials: bool | None = None
     llama_cache: str | None = None
+    service_sock: str | None = None
+    config_dir: str | None = None  # where the service keeps its lock file
     share_console: bool = False  # Windows: console control events only reach a server on the console of the tests
+    # keep the process running after the test, a later start() with the same config uses it again
+    # set per test by conftest.py from the reuse_server / fresh_server markers
+    reuse: bool = False
 
     # session variables
     process: subprocess.Popen | None = None
@@ -158,6 +178,7 @@ class ServerProcess:
         self.external_server = "DEBUG_EXTERNAL" in os.environ
 
     def start(self, timeout_seconds: int = DEFAULT_HTTP_TIMEOUT) -> None:
+        global shared_server
         env = {
             **os.environ,
             "LLAMA_SERVER_DEBUG_FAKE_TIMING": "1",
@@ -166,6 +187,10 @@ class ServerProcess:
             env["LLAMA_CACHE"] = self.llama_cache
         elif "LLAMA_CACHE" not in os.environ:
             env["LLAMA_CACHE"] = "tmp"
+        if self.config_dir is not None:
+            os.makedirs(self.config_dir, exist_ok=True)
+            env["XDG_CONFIG_HOME"] = os.path.abspath(self.config_dir)
+            env["APPDATA"] = os.path.abspath(self.config_dir)
         if self.external_server:
             print(f"[external_server]: Assuming external server running on {self.server_host}:{self.server_port}")
             return
@@ -208,6 +233,8 @@ class ServerProcess:
             server_args.extend(["--models-memory-margin", self.models_memory_margin])
         if self.models_preset:
             server_args.extend(["--models-preset", self.models_preset])
+        if self.service_sock:
+            server_args.extend(["--service-sock", self.service_sock])
         if self.cors_origins:
             server_args.extend(["--cors-origins", self.cors_origins])
         if self.cors_credentials is not None:
@@ -304,6 +331,8 @@ class ServerProcess:
             server_args.extend(["--chat-template", self.chat_template])
         if self.chat_template_file:
             server_args.extend(["--chat-template-file", self.chat_template_file])
+        if self.chat_input_special is not None:
+            server_args.append("--chat-input-special" if self.chat_input_special else "--no-chat-input-special")
         if self.json_schema:
             server_args.extend(["--json-schema", self.json_schema])
         if self.mmproj_url:
@@ -343,6 +372,16 @@ class ServerProcess:
             env["AIP_HTTP_PORT"] = str(self.server_port)
 
         args = [str(arg) for arg in [server_path, *server_args]]
+
+        # the log file belongs to one test, do not share it
+        reuse = self.reuse and not self.log_path
+        reuse_key = (tuple(args), tuple(sorted((k, v) for k, v in env.items() if k != "PYTEST_CURRENT_TEST")))
+        if reuse and self._adopt_shared_server(reuse_key):
+            print(f"tests: reusing server pid={self.process.pid}")
+            return
+        # all servers of a worker use the same port
+        stop_shared_server()
+
         print(f"tests: starting server with: {' '.join(args)}")
 
         flags = 0
@@ -378,6 +417,9 @@ class ServerProcess:
                 })
                 if response.status_code == 200:
                     self.ready = True
+                    if reuse:
+                        shared_server = SharedServer(reuse_key, self.process)
+                        server_instances.discard(self)
                     return  # server is ready
             except Exception as e:
                 pass
@@ -397,20 +439,31 @@ class ServerProcess:
             return
         if self in server_instances:
             server_instances.remove(self)
+        if shared_server is not None and self.process is shared_server.process:
+            # keep it running for the next test
+            self.process = None
+            return
         if self.process:
-            print(f"Stopping server with pid={self.process.pid}")
-            self.process.terminate()
-            try:
-                self.process.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                print(f"Server pid={self.process.pid} did not terminate in time, killing")
-                self.process.kill()
-                self.process.wait(timeout=5)
-            except Exception as e:
-                print(f"Error waiting for server: {e}")
+            terminate_process(self.process)
             self.process = None
         if hasattr(self, '_log') and self._log != sys.stdout:
             self._log.close()
+
+    def _adopt_shared_server(self, reuse_key: tuple) -> bool:
+        if shared_server is None or shared_server.key != reuse_key or shared_server.process.poll() is not None:
+            return False
+        self.process = shared_server.process
+        try:
+            response = self.make_request("GET", "/health", headers={
+                "Authorization": f"Bearer {self.api_key}" if self.api_key else None
+            }, timeout=5)
+            if response.status_code == 200:
+                self.ready = True
+                return True
+        except Exception:
+            pass
+        self.process = None
+        return False
 
     def make_url(self, path: str, host: str | None = None) -> str:
         if host is None:
@@ -454,6 +507,32 @@ class ServerProcess:
         else:
             result.body = None
         print("Response from server", json.dumps(result.body, indent=2))
+        return result
+
+    def make_sock_request(
+        self,
+        method: str,
+        path: str,
+        data: dict | None = None,
+        timeout: float | None = DEFAULT_REQUEST_TIMEOUT,
+    ) -> ServerResponse:
+        """ a request over the service UNIX socket (--service-sock) """
+        assert self.service_sock is not None
+        conn = _UnixHTTPConnection(self.service_sock, timeout=timeout)
+        body = json.dumps(data).encode() if data is not None else None
+        headers = {"Content-Type": "application/json"} if body is not None else {}
+        conn.request(method, path, body=body, headers=headers)
+        response = conn.getresponse()
+        result = ServerResponse()
+        result.headers = dict(response.getheaders())
+        result.status_code = response.status
+        text = response.read().decode("utf-8")
+        conn.close()
+        try:
+            result.body = json.loads(text)
+        except JSONDecodeError:
+            result.body = text
+        print("Response from service socket", json.dumps(result.body, indent=2))
         return result
 
     def make_stream_request(
@@ -573,6 +652,36 @@ class ServerProcess:
 
 
 server_instances: Set[ServerProcess] = set()
+
+
+class SharedServer:
+    def __init__(self, key: tuple, process: subprocess.Popen):
+        self.key = key
+        self.process = process
+
+
+shared_server: SharedServer | None = None
+
+
+def terminate_process(process: subprocess.Popen) -> None:
+    print(f"Stopping server with pid={process.pid}")
+    process.terminate()
+    try:
+        process.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        print(f"Server pid={process.pid} did not terminate in time, killing")
+        process.kill()
+        process.wait(timeout=5)
+    except Exception as e:
+        print(f"Error waiting for server: {e}")
+
+
+def stop_shared_server() -> None:
+    global shared_server
+    if shared_server is None:
+        return
+    server, shared_server = shared_server, None
+    terminate_process(server.process)
 
 # tiny decision models for the /v1/systemone tests, by decision type, see ServerPreset.tinydecision()
 TINY_DECISION_MODELS = {

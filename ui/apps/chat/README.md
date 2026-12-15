@@ -95,14 +95,16 @@ The app imports the library as `@ggml-org/llama-ui/ui/<name>` and compiles its s
 | Layer          | Lives in                  | What it holds                                                                                             |
 | -------------- | ------------------------- | --------------------------------------------------------------------------------------------------------- |
 | Routes         | `src/routes`              | `/`, `/chat/[id]`, `/models`, `/mcp-servers`, `/settings`, `/search`                                      |
-| App components | `src/lib/components/app`  | Chat, navigation, models, MCP, settings and dialogs, grouped by area                                      |
+| App components | `src/lib/components/app`  | Chat, navigation, models, settings and dialogs, grouped by area                                           |
 | UI components  | `ui/lib/ui`               | shadcn-svelte on bits-ui, from Llama UI                                                                   |
 | Voice          | `ui/lib/voice`            | Microphone capture, transcription and dictation, from Llama Voice (`@ggml-org/llama-voice`)               |
 | Hugging Face   | `ui/lib/huggingface`      | A Hugging Face account: sign-in and sharing conversations as agent traces (`@ggml-org/llama-huggingface`) |
+| MCP client     | `ui/lib/mcp`              | The MCP client: transports, tools, prompts, resources and OAuth sign-in (`@ggml-org/llama-mcp`)           |
 | Hooks          | `src/lib/hooks`           | View logic between components and stores: scroll, drag and drop, pickers, keyboard                        |
 | Stores         | `src/lib/stores`          | Application state as Svelte 5 runes: chat, conversations, the agentic loop, tools, models, settings       |
 | Agentic loop   | `ui/lib/harness`          | Llama Harness: streams a turn, runs the tools the model called, repeats until it answers without one      |
-| Services       | `src/lib/services`        | Stateless I/O: the llama-server API, IndexedDB, MCP, the Hugging Face Hub, the tool sandbox               |
+| Services       | `src/lib/services`        | Stateless I/O: the llama-server API, IndexedDB, the Hugging Face Hub, the tool sandbox                    |
+| Extensions     | `src/lib/extensions`      | Features the app is composed with, its own tools and MCP: what they add to the app's extension points     |
 | Storage + API  | the browser, llama-server | IndexedDB and localStorage; llama-server's `/v1`, `/props`, `/models`, `/tools`, `/slots`                 |
 
 ```mermaid
@@ -115,6 +117,7 @@ flowchart LR
     Services --> DB[("IndexedDB, localStorage")]
     Services --> API["llama-server"]
     Components -. "imports" .-> UI["Llama UI"]
+    Ext["Extensions, such as MCP"] -. "extension points" .-> Stores
     Stores -. "reactive state" .-> Components
 ```
 
@@ -153,9 +156,37 @@ sequenceDiagram
 - **Modalities**: attachments a model cannot read (images for a text-only model, say) are refused before sending, from the model's `/props`.
 - **Storage**: conversations and messages in IndexedDB (Dexie), settings and model preferences in localStorage, server state and Hub details in memory only.
 
+### Extensions (`src/lib/extensions/`)
+
+An extension is a feature the app is composed with. The registry (`registry.svelte.ts`) activates the built-in extensions (`builtin.ts`) at startup, all of them on by default, and holds what they add to each extension point (`points/`): tools, flow hooks, settings actions, slash commands, pickers, pending attachments, and message and attachment renderers. Contributions come in the order `builtin.ts` lists the extensions.
+
+The core never imports an extension's own code; an extension may import the core. ESLint enforces this: a file outside `src/lib/extensions/<id>/` cannot import from that folder.
+
+Llama Chat's own tools are an extension too, `built-in-tools/`, listed first: llama-server's tools, the tools that run in the browser, and the ones written as JSON schema in Custom JSON each come from a provider on the `tools` point, as MCP's do. The tools store gathers what every provider offers and the agentic loop runs a call with the provider that listed it, so neither knows a tool source by name. A provider can be switched off (`enabled`): it then offers nothing, and the app hides what sets it up.
+
+MCP is the built-in extension that adds to every point. Its protocol client is the package `ui/lib/mcp`; everything else is in `src/lib/extensions/mcp/`:
+
+| Part                     | Responsibility                                                                                       |
+| ------------------------ | ---------------------------------------------------------------------------------------------------- |
+| `index.ts` and glue      | The extension: what MCP adds to each extension point (`tools.ts`, `composer.ts`, `settings.ts`, ...) |
+| `stores/` (`mcpStore`)   | MCP host role: multi-server lifecycle, tool routing, server icons; composes `health`, `resources`    |
+| `client.ts`              | The MCP client (`@ggml-org/llama-mcp`) set up for llama-server: CORS proxy, API key, base path       |
+| `oauth/flow.svelte.ts`   | Signing in from a server card: the popup, the callback, sign-out, and its state as runes             |
+| `components/`            | Server cards and forms, resource browser, dialogs, the prompt picker and the chat renderers          |
+| `types.ts`, `enums.ts`   | The extension's own types and enums: health checks, resources as the UI holds them, prompts          |
+| `constants/`, `utils.ts` | Transport labels, recommended servers, resource display, server labels and log levels                |
+
+A server that answers 401 and publishes an OAuth authorization server shows **Sign in** on its card: the browser registers the app with it (dynamic client registration, or the client ID of an app the user registered there by hand), opens the authorization page in a popup, and keeps the tokens per server in localStorage, apart from the settings, so a settings export never carries them. An Authorization header set on the server wins over a sign-in. With **Use llama-server proxy** on, the discovery, registration and token requests go through the proxy too.
+
+The core keeps only what it uses itself: the server settings shape and `parseMcpServerSettings`, the client defaults and CORS proxy constants, settings keys and the stored message formats. Tool types the core runs every tool through (`OpenAIToolDefinition`, `ToolExecutionResult`) are in `types/tools.d.ts`. The protocol's own types, enums and helpers (transport from a URL, icon choice, resource content, token revocation, reconnect backoff) come from `@ggml-org/llama-mcp`, never through the app.
+
+MCP servers come two ways. A remote server (Streamable HTTP, SSE or WebSocket) is one the browser connects to by URL, added in Settings under Manage MCP servers. A local server that runs as a command (stdio) is one llama-server starts from `--mcp-servers-config`, since a page cannot start a process: llama-server lists its tools in `/tools` with the type `mcp` and the server's name in `mcp_server`, and runs them on `POST /tools`. The MCP extension takes those tools over from llama-server's own (`serverToolType` on its tool provider, see `llama-server.ts`), so both kinds show up the same way, one group per server, in the MCP servers list and in the tools menu. Without the MCP extension, they are listed as llama-server's tools.
+
+The Enable MCP setting is the MCP extension's: its tool provider is off while the setting is off, unless llama-server runs MCP servers, which the server chose. It works the same on any llama-server: `--agent` adds llama-server's own tools, not MCP. The core asks only whether the MCP source is on (`toolsStore.isSourceEnabled`), to show the MCP servers menu and settings.
+
 ### Cross-origin isolation
 
-llama-server serves the UI with `Cross-Origin-Embedder-Policy: require-corp` and `Cross-Origin-Opener-Policy: same-origin`, so every cross-origin asset needs the other origin's consent. Hugging Face Hub avatars and metadata are requested in CORS mode, which the Hub allows. MCP server icons and search-result favicons go through llama-server's `/cors-proxy` when it runs with `--ui-mcp-proxy`, and fall back to a bundled icon otherwise.
+llama-server serves the UI with `Cross-Origin-Embedder-Policy: credentialless` and `Cross-Origin-Opener-Policy: same-origin`. Under `credentialless`, a cross-origin image loads without the other origin's consent, as long as it is requested without credentials, so MCP server icons and search-result favicons load straight from their host, and an icon that fails falls back to a bundled one. Hugging Face Hub avatars and metadata are requested in CORS mode, which the Hub allows.
 
 ## Build and embedding
 
@@ -163,11 +194,11 @@ llama-server serves the UI with `Cross-Origin-Embedder-Policy: require-corp` and
 
 llama-server embeds it: when llama-server is built, `scripts/ui-assets.cmake` takes `ui/apps/chat/dist` if it exists, runs `npm run build` if `LLAMA_BUILD_UI` is on, or downloads the release's prebuilt `dist.tar.gz` from Hugging Face, and compiles every file into the binary. The same `dist` is what `npx @ggml-org/llama-chat` serves.
 
-**Plain chat and agent mode.** Llama Chat is a plain chat, a message and its reply with reasoning when the model gives it, unless llama-server offers the agentic features: its built-in tools or its proxy, which `llama-server --agent` turns on together. `llama-server --ui-agent` turns agent mode on with neither: the model gets only the tools that run in the browser, and MCP servers the browser reaches itself. The app reads this from `/props` and `/tools`. With them it adds llama-server's tools, the working folder and the Agent settings. A plain chat still runs the agentic loop for the tools that run in the browser, and for the MCP servers' while Enable MCP is on, with the tools menu and the Tools settings for them. Tool calls in earlier conversations still display.
+**Plain chat and agent mode.** Llama Chat always runs the agentic loop with the tools that run in the browser (the time, a JavaScript sandbox, searching earlier chats): they are on by default. The MCP servers you add are on while Enable MCP is on, on any llama-server: MCP needs no server flag. llama-server adds its own tools (reading, editing and searching files, running commands) when it offers the agent features, its built-in tools or its proxy, which `llama-server --agent` turns on together; the app reads this from `/props` and `/tools`. Its tools are then on too, and the working folder and the Agent settings show. `--ui-agent`, which once made MCP usable without `--agent`, is no longer needed and is ignored. Tool calls in earlier conversations always display.
 
 **Chat-only build.** `VITE_PUBLIC_AGENTIC=false npm run build` builds an app that is a plain chat for every server, and `npm run dev:chat-only` runs the dev server the same way. Llama Harness's loop is left out of its bundle.
 
-**Sharing to Hugging Face.** Sharing a conversation to a Hugging Face dataset, and the sign-in it needs, is in the builds we release: the prebuilt UI llama-server downloads, the llama-server Docker images and the npm package. A build of your own leaves it out unless you ask for it: `npm run build` bundles an app without `@ggml-org/llama-huggingface`, whose sign-in, upload and dialogs are then not in it, and the app offers no sharing; `VITE_PUBLIC_HUGGING_FACE=true npm run build` bundles one with it. The dev server, the tests and Storybook have it. To embed a UI with it that llama-server builds from source (`-DLLAMA_BUILD_UI=ON`), configure with `-DLLAMA_UI_HUGGING_FACE=ON`; it builds again when the option changes, and the default prebuilt UI has the sharing whatever the option. A Docker image takes `--build-arg VITE_PUBLIC_HUGGING_FACE=true`. A `dist/` you put in `ui/apps/chat` is embedded as it is.
+**Sharing to Hugging Face.** The UI can share a conversation to a Hugging Face dataset, but only when a user chooses to: nothing is uploaded on its own, and a share needs the user to sign in to their Hugging Face account and pick the conversation, the dataset and whether it is private. This optional button, and the sign-in it needs, is in every build by default: the builds we release (the prebuilt UI llama-server downloads, the llama-server Docker images and the npm package) and a build of your own. To leave it out, `VITE_PUBLIC_HUGGING_FACE=false npm run build` bundles an app without `@ggml-org/llama-huggingface`, whose sign-in, upload and dialogs are then not in it, and the app offers no sharing. To embed a UI without it that llama-server builds from source (`-DLLAMA_BUILD_UI=ON`), configure with `-DLLAMA_UI_HUGGING_FACE=OFF`; it builds again when the option changes, and the default prebuilt UI has the sharing whatever the option. A Docker image takes `--build-arg VITE_PUBLIC_HUGGING_FACE=false`. A `dist/` you put in `ui/apps/chat` is embedded as it is.
 
 ```text
 ui/apps/chat/
