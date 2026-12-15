@@ -12,11 +12,36 @@
 
 using json = nlohmann::json;
 
-int main(int argc, char ** argv) {
+int main(int argc, char ** argv) try {
+    agent_native_params native;
+    native.tools = {"all"};
+    int count = 1;
+    for (int i = 1; i < argc; ++i) {
+        std::string arg = argv[i];
+        if (arg == "--help" || arg == "-h") {
+            std::cout << "agent-demo: --tools-runtime <docker:image|podman:image|docker-container:id|podman-container:id|ssh:target>\n"
+                      << "            --mcp-servers-config <file> --mcp-servers-json <json>\n";
+        }
+        if (arg == "--tools-runtime" || arg == "--mcp-servers-config" || arg == "--mcp-servers-json") {
+            if (++i == argc) {
+                throw std::invalid_argument("missing value for " + arg);
+            }
+            if (arg == "--tools-runtime") {
+                native.runtime = argv[i];
+            } else if (arg == "--mcp-servers-config") {
+                native.mcp_servers_config = argv[i];
+            } else {
+                native.mcp_servers_json = argv[i];
+            }
+        } else {
+            argv[count++] = argv[i];
+        }
+    }
+    argv[count] = nullptr;
     common_params params;
     params.verbosity = LOG_LEVEL_ERROR;
     common_init();
-    if (!common_params_parse(argc, argv, params, LLAMA_EXAMPLE_CLI)) {
+    if (!common_params_parse(count, argv, params, LLAMA_EXAMPLE_CLI)) {
         return 1;
     }
     if (params.model.path.empty() && params.model.url.empty() &&
@@ -33,9 +58,7 @@ int main(int argc, char ** argv) {
         return 1;
     }
 
-    agent_native_params native;
     native.base_url = server.address();
-    native.tools = {"all"};
     std::unique_ptr<agent_ctx, decltype(&agent_free)> ctx(agent_init(), agent_free);
     agent_native host(ctx.get(), native);
     auto tools = json::parse(host.tools_json());
@@ -124,4 +147,7 @@ int main(int argc, char ** argv) {
         line.clear();
     }
     return 0;
+} catch (const std::exception & e) {
+    std::cerr << e.what() << '\n';
+    return 1;
 }

@@ -15,6 +15,9 @@ struct agent_native_params {
     std::string api_key;
     std::string cwd; // tool paths resolve against it; empty = the process cwd
     std::vector<std::string> tools; // native tool names, {"all"} enables all of them
+    std::string runtime; // empty = local, docker:<image>, podman:<image>, <engine>-container:<id>, ssh:<target>
+    std::string mcp_servers_config;
+    std::string mcp_servers_json;
 };
 
 struct agent_native {
@@ -23,6 +26,9 @@ struct agent_native {
 
     // JSON array for config.tools
     std::string tools_json() const;
+
+    // create a session with its own runtime and MCP processes on the run() thread
+    int32_t new_session(const std::string & config, const std::string & runtime, const std::string & cwd = "");
 
     // replace an idle session's history on the run() thread, before SESS_RUN
     // messages is a serialized OpenAI messages array
