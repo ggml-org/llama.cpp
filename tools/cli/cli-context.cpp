@@ -1,5 +1,6 @@
 #include "cli-context.h"
 #include "cli-agent.h"
+#include "server-agent.h"
 #include "cli-ui.h"
 
 #include "arg.h"
@@ -105,6 +106,16 @@ bool cli_context::init() {
     std::optional<ui::spinner> spinner;
 
     bool use_external_server = !params.server_base.empty();
+    if (params.server_agent) {
+        if (params.agent_key.empty() && use_external_server) {
+            ui::show_error("remote agent sessions require --agent-key or LLAMA_ARG_AGENT_KEY");
+            return false;
+        }
+        if (params.agent_key.empty()) {
+            params.agent_key = server_agent_generate_key();
+        }
+        client.agent_key = params.agent_key;
+    }
     if (use_external_server) {
         if (params.server_agent && (!params.server_tools.empty() || !params.server_tools_runtime.empty() ||
                 !params.mcp_servers_config.empty() || !params.mcp_servers_json.empty())) {

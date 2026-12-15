@@ -1,4 +1,5 @@
 import type { ToolCall } from '@ggml-org/llama-harness';
+import { agentPairing } from '#lib/stores/agent-pairing.svelte.ts';
 import type { DatabaseMessage } from '#lib/types/database.js';
 import { serverUrl } from '#lib/utils/server-config.ts';
 
@@ -76,6 +77,7 @@ export interface SessionListener {
 export class ServerAgent {
 	private active = '';
 	private delay = 500;
+	private generation = 0;
 	private nextId = 0;
 	private pending = new Map<
 		number,
@@ -86,6 +88,7 @@ export class ServerAgent {
 	private ws?: WebSocket;
 
 	close() {
+		this.generation++;
 		clearTimeout(this.retry);
 		const ws = this.ws;
 
@@ -98,6 +101,15 @@ export class ServerAgent {
 
 	async connect() {
 		this.close();
+		const generation = this.generation;
+
+		try {
+			if (!(await agentPairing.check()) || generation !== this.generation) return;
+		} catch {
+			if (generation === this.generation) this.reconnect();
+
+			return;
+		}
 		const url = new URL(serverUrl('/agent/ws'), window.location.href);
 
 		url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
@@ -149,8 +161,7 @@ export class ServerAgent {
 
 				this.close();
 				this.listener.disconnected();
-				this.retry = setTimeout(() => void this.connect().catch(() => {}), this.delay);
-				this.delay = Math.min(this.delay * 2, 10000);
+				this.reconnect();
 			};
 		});
 
@@ -202,5 +213,10 @@ export class ServerAgent {
 			void this.request('unsubscribe', { session: previous }).catch(() => {});
 
 		if (session) await this.request('subscribe', { session, since: 0 });
+	}
+
+	private reconnect() {
+		this.retry = setTimeout(() => void this.connect().catch(() => {}), this.delay);
+		this.delay = Math.min(this.delay * 2, 10000);
 	}
 }

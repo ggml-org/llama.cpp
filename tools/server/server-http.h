@@ -69,6 +69,8 @@ struct server_http_context {
     std::unique_ptr<Impl> pimpl;
 
     std::atomic<bool> is_ready = false;
+    std::function<bool(const std::string &, const std::string &)> agent_authorized;
+    std::function<void()> start_pairing;
 
     // note: the handler should never throw exceptions
     using handler_t = std::function<server_http_res_ptr(const server_http_req & req)>;

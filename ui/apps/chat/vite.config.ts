@@ -169,7 +169,7 @@ export default defineConfig(({ mode }) => {
 				'Cross-Origin-Opener-Policy': 'same-origin'
 			},
 			proxy: {
-				'/agent/ws': toServer(true),
+				'/agent/': toServer(true),
 				'/cors-proxy': toServer(),
 				'/models': toServer(),
 				'/props': toServer(),

@@ -7,6 +7,7 @@
 struct cli_client {
     std::string server_base; // base url, for example "http://127.0.0.1:9931"
     std::string api_key;
+    std::string agent_key;
     std::string last_error;  // set when wait_health() fails
 
     std::string model; // optional, set when the server has multiple models (router mode)
