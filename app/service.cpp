@@ -2,7 +2,9 @@
 #include "server-models.h"
 #include "server-service.h"
 
+#include "arg.h"
 #include "common.h"
+#include "download.h"
 #include "preset.h"
 #include "subproc.h"
 
@@ -96,6 +98,28 @@ static bool has_model_args(const std::vector<std::string> & args, bool with_hf) 
         }
     }
     return false;
+}
+
+// -hf naming a preset repo makes a router with the presets of the repo, as llama-server does
+static bool is_preset_repo(const std::vector<std::string> & args) {
+    auto preset = parse_server_args(args);
+    if (!preset.has_value()) {
+        return false;
+    }
+    common_params params;
+    preset->apply_to_params(params, { "LLAMA_ARG_HF_REPO", "HF_TOKEN", "LLAMA_ARG_OFFLINE" });
+    if (params.model.hf_repo.empty() || !common_download_split_repo_tag(params.model.hf_repo).second.empty()) {
+        return false; // a tag names a model file
+    }
+    if (params.hf_token.empty()) {
+        const char * token = std::getenv("HF_TOKEN");
+        params.hf_token = token != nullptr ? token : "";
+    }
+    try {
+        return common_models_handler_is_preset_repo(common_models_handler_init(params, LLAMA_EXAMPLE_SERVER));
+    } catch (const std::exception &) {
+        return false; // the spawn reports it
+    }
 }
 
 static void set_env(const char * key, const char * value) {
@@ -466,7 +490,7 @@ int llama_serve(int argc, char ** argv) {
     for (int i = 1; i < argc; i++) {
         args.push_back(argv[i]);
     }
-    if (!has_model_args(args, /* with_hf */ true)) {
+    if (!has_model_args(args, /* with_hf */ true) || is_preset_repo(args)) {
         // a router: its children must not go through the service
         set_env("LLAMA_APP_CMD", "serve-child");
         return llama_server(argc, argv);
