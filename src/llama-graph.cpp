@@ -641,7 +641,7 @@ bool llm_graph_input_rs::can_reuse(const llm_graph_params & params, const llama_
     res &= rs_z == mctx->get_rs_z();
     res &= rs_in_place == mctx->get_rs_in_place();
 
-    return res && write_state == mctx->writes_state();
+    return res && has_rep == mctx->get_rs_replay() && (!has_rep || write_state == mctx->writes_state());
 }
 
 void llm_graph_input_cross_embd::set_input(const llama_ubatch * ubatch) {

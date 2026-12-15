@@ -1600,7 +1600,19 @@ bool llama_memory_recurrent_context::writes_state() const {
 }
 
 bool llama_memory_recurrent_context::get_rs_replay() const {
-    return mem->rs_replay;
+    if (is_full || !mem->mamba_window || mem->n_rs_seq) {
+        return mem->rs_replay;
+    }
+    // Ordinary prefill can use the native scan when there is no history to replay or move.
+    if (get_ubatch().n_seq_tokens == 1 || mem->n != get_ubatch().n_seqs) {
+        return true;
+    }
+    for (uint32_t i = 0; i < mem->n; ++i) {
+        if (get_rs_rep(i)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 bool llama_memory_recurrent_context::get_rs_snapshots() const {
