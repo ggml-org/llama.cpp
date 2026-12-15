@@ -481,6 +481,21 @@ static bool grammar_should_apply(struct common_sampler * gsmpl) {
     return true;
 }
 
+size_t common_sampler_prompt_start(const struct common_sampler * gsmpl, size_t n_tokens) {
+    static const auto default_samplers = common_params_sampling{}.samplers;
+    const auto & params = gsmpl->params;
+
+    // Only bound the default CPU chain. Other samplers may need the entire prompt.
+    if (params.samplers != default_samplers || params.mirostat != 0 || params.backend_sampling ||
+            params.dry_multiplier != 0.0f || params.penalty_last_n < 0) {
+        return 0;
+    }
+
+    // Grammar and reasoning budget only accept generated tokens.
+    const size_t n_keep = std::max(gsmpl->prev.capacity, (size_t) params.penalty_last_n);
+    return n_tokens > n_keep ? n_tokens - n_keep : 0;
+}
+
 void common_sampler_accept(struct common_sampler * gsmpl, llama_token token, bool is_generated) {
     if (!gsmpl) {
         return;
