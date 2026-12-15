@@ -4247,19 +4247,12 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_N_UBATCH"));
     add_opt(common_arg(
-        {"--ans"}, "[on|off]",
-        "adaptive node selection",
+        {"--ans-widths"}, "W1,W2,...",
+        "adaptive node selection: the verify widths (draft tokens + 1) it may choose, e.g. 5,8 (default: off)",
         [](common_params & params, const std::string & value) {
-            params.speculative.ans_requested = parse_bool_value(value);
+            params.speculative.ans_widths = string_split<int>(value, ',');
         }
-    ).set_spec().set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_ANS"));
-    add_opt(common_arg(
-        {"--ans-calibration"}, "FNAME",
-        "file carrying calibration data for adaptive node selection",
-        [](common_params & params, const std::string & value) {
-            params.speculative.ans_calibration_path = value;
-        }
-    ).set_spec().set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_ANS_CALIBRATION"));
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_ANS_WIDTHS"));
     add_opt(common_arg(
         {"--spec-synth-len"}, "L",
         "target mean synthetic acceptance length, including the target token (benchmarking only)",

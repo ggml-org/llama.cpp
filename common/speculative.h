@@ -29,6 +29,7 @@ int32_t common_speculative_n_max(const common_params_speculative * spec);
 // return the max number of draft tokens from the initialized implementations
 int32_t common_speculative_n_max(const common_speculative * spec);
 
+// return true if adaptive node selection (ANS) is enabled
 bool common_speculative_has_ans(const common_speculative * spec);
 
 // validate and resolve the unconditional synthetic acceptance rates
@@ -62,9 +63,6 @@ struct common_speculative_draft_params {
     // at the end of the draft() call, all drafting flags will be reset to false
     bool drafting = false;
 
-    // set when ANS scores the draft
-    bool ans_done = false;
-
     // overrides individual configurations (-1 disabled)
     // can be used to constraint the max draft based on the remaining context size
     int32_t n_max = -1;
@@ -78,7 +76,7 @@ struct common_speculative_draft_params {
     // the generated draft from the last _draft() call
     llama_tokens * result;
 
-    // probability of each proposed token, in draft order
+    // probability of each proposed token, in draft order; ANS prunes the draft with it
     std::vector<float> * result_p = nullptr;
 
     // candidate distribution per drafted token; set it to make draft-simple, draft-mtp and draft-dflash2 sample
@@ -101,7 +99,8 @@ bool common_speculative_process(common_speculative * spec, const common_batch & 
 void common_speculative_draft(common_speculative * spec);
 
 // informs the speculative context that n_accepted tokens were accepted by the target model
-void common_speculative_accept(common_speculative * spec, llama_seq_id, uint16_t n_accepted);
+// replay: the verify replayed the accepted tokens after a checkpoint restore, so n_accepted counts one more token
+void common_speculative_accept(common_speculative * spec, llama_seq_id, uint16_t n_accepted, bool replay = false);
 
 // (optional) get/set internal state
 bool common_speculative_get_state(common_speculative * spec, llama_seq_id seq_id, std::vector<uint8_t> & data);
