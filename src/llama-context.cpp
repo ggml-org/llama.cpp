@@ -260,6 +260,37 @@ llama_context::llama_context(
             // used to read the target's layer input device buffer
             cparams.ctx_other = params.ctx_other;
         }
+
+        // draft reads the concatenated target layer features
+        if (params.ctx_other) {
+            const auto & hparams_tgt = llama_get_model(params.ctx_other)->hparams;
+
+            for (const auto id : model.target_layer_ids) {
+                if (id < 0 || (uint32_t) id > hparams_tgt.n_layer()) {
+                    throw std::runtime_error(format("%s target layer id %d is out of range [0, %u]",
+                                                    model.arch_name().c_str(), id, hparams_tgt.n_layer()));
+                }
+            }
+
+            const uint64_t n_embd_inp_enc = (uint64_t) model.target_layer_ids.size() * hparams_tgt.n_embd;
+            if (n_embd_inp_enc != hparams.n_embd_inp_enc()) {
+                throw std::runtime_error(model.arch_name() + " encoder width mismatch: draft " +
+                                         std::to_string(hparams.n_embd_inp_enc()) + " != target " + std::to_string(n_embd_inp_enc));
+            }
+        }
+    }
+
+    // older DFlash GGUFs for M-RoPE targets have no rope sections
+    // NeoX rope == degenerate M-RoPE [n_rot/2, 0, 0, 0], so switch the draft to M-RoPE to follow the target positions
+    if (model.arch == LLM_ARCH_DFLASH && params.ctx_other != nullptr &&
+            params.ctx_other->get_model().hparams.n_pos_per_embd() > 1 &&
+            hparams.rope_type == LLAMA_ROPE_TYPE_NEOX && model.layers[0].rope_freqs == nullptr) {
+        LLAMA_LOG_WARN("%s: DFlash draft has no rope sections but the target uses M-RoPE, using [%u, 0, 0, 0]\n", __func__, hparams.n_rot_full / 2);
+        auto & hparams_mut = const_cast<llama_model &>(model).hparams;
+        hparams_mut.rope_sections = { (int) hparams.n_rot_full / 2, 0, 0, 0 };
+        hparams_mut.rope_type     = llama_model_rope_type(&model);
+        GGML_ASSERT(hparams.rope_type == LLAMA_ROPE_TYPE_MROPE);
+        balloc = std::make_unique<llama_batch_allocr>(hparams.n_pos_per_embd(), llm_arch_supports_mixed_batch(model.arch) && params.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT);
     }
 
     if (cparams.rope_scaling_type == LLAMA_ROPE_SCALING_TYPE_UNSPECIFIED) {
@@ -607,6 +638,8 @@ llama_context::llama_context(
 
         if (cparams.moe_cache_size > 0) {
             moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size, cparams.moe_cache_cpu_share);
+        } else if (llama_moe_cache::required(model)) {
+            throw std::runtime_error("the experts that are not in host memory need a MoE cache (moe_cache_size > 0)");
         }
 
         sched_reserve();
@@ -1866,7 +1899,12 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
         //const auto t_start_us = ggml_time_us();
 
-        gf = model.build_graph(gparams);
+        try {
+            gf = model.build_graph(gparams);
+        } catch (const std::exception & err) {
+            LLAMA_LOG_ERROR("%s: failed to build graph: %s\n", __func__, err.what());
+            gf = nullptr;
+        }
 
         //LLAMA_LOG_INFO("graph build time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
 
@@ -1936,8 +1974,9 @@ int llama_context::encode(const llama_batch_ext & batch_inp) {
         return -1;
     }
 
-    if (llm_graph_pools_spans(cparams) && balloc->get_n_spans() > LLAMA_MAX_POOL_SPANS) {
-        LLAMA_LOG_ERROR("%s: too many spans to pool, n_spans = %u > %d\n", __func__, balloc->get_n_spans(), LLAMA_MAX_POOL_SPANS);
+    const uint32_t n_spans_max = llm_graph_n_spans_max(cparams);
+    if (balloc->get_n_spans() > n_spans_max) {
+        LLAMA_LOG_ERROR("%s: too many spans, n_spans = %u > %u\n", __func__, balloc->get_n_spans(), n_spans_max);
         return -1;
     }
 
@@ -2262,8 +2301,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         return -1;
     }
 
-    if (llm_graph_pools_spans(cparams) && balloc->get_n_spans() > LLAMA_MAX_POOL_SPANS) {
-        LLAMA_LOG_ERROR("%s: too many spans to pool, n_spans = %u > %d\n", __func__, balloc->get_n_spans(), LLAMA_MAX_POOL_SPANS);
+    const uint32_t n_spans_max = llm_graph_n_spans_max(cparams);
+    if (balloc->get_n_spans() > n_spans_max) {
+        LLAMA_LOG_ERROR("%s: too many spans, n_spans = %u > %u\n", __func__, balloc->get_n_spans(), n_spans_max);
         return -1;
     }
 
@@ -4782,6 +4822,10 @@ float * llama_get_embeddings_seq(llama_context * ctx, llama_seq_id seq_id) {
     ctx->synchronize();
 
     return ctx->get_embeddings_seq(seq_id);
+}
+
+uint32_t llama_n_spans_max(const llama_context * ctx) {
+    return llm_graph_n_spans_max(ctx->get_cparams());
 }
 
 float * llama_get_embeddings_pool_span(llama_context * ctx, int32_t span) {

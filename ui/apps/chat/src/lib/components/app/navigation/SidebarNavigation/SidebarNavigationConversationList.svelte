@@ -9,7 +9,6 @@
 	import { FolderPlus, MoreHorizontal, Pin } from '@lucide/svelte';
 	import { ContextMenuActions, DropdownMenuActions } from '#lib/components/app/index.ts';
 	import {
-		SIDEBAR_ROW_SLIDE_MS,
 		SIDEBAR_SECTION_IDS,
 		SIDEBAR_SECTION_PREVIEW_COUNT,
 		SIDEBAR_SHOW_MORE_ROW_CLASS
@@ -25,7 +24,7 @@
 	import type { MenuAction } from '#lib/types/index.ts';
 	import { buildConversationTree } from '#lib/utils/index.ts';
 	import { flip } from 'svelte/animate';
-	import { slide } from 'svelte/transition';
+	import { fade } from 'svelte/transition';
 
 	interface Props {
 		class: string;
@@ -214,9 +213,12 @@
 			{@const isDragged = section.id === sidebarDragStore.sectionId}
 
 			<!-- the dragged section follows the pointer and, let go, glides into its slot;
-			     the others slide aside, the dragged one is already where the pointer is -->
+			     the others slide aside, the dragged one is already where the pointer is.
+			     Sections that come or move otherwise, such as on load, don't slide -->
 			<div
-				animate:flip={{ duration: isDragged ? 0 : SECTION_MOVE_MS }}
+				animate:flip={{
+					duration: sidebarDragStore.sectionId && !isDragged ? SECTION_MOVE_MS : 0
+				}}
 				style:transform={isDragged ? `translateY(${sidebarDragStore.sectionOffset}px)` : undefined}
 				class={[
 					// opaque under its tint, so the sections it passes do not show through
@@ -323,7 +325,7 @@
 				<ul class="flex w-full min-w-0 flex-col md:gap-0.5 {className}">
 					{#each previewOf(SIDEBAR_SECTION_IDS.PINNED, pinnedConversations) as { conversation, depth } (conversation.id)}
 						<li
-							transition:slide={{ duration: SIDEBAR_ROW_SLIDE_MS }}
+							transition:fade={uiStore.sidebarRowTransition(SIDEBAR_SECTION_IDS.PINNED)}
 							class="group/item relative p-0"
 						>
 							{@render conversationItem(conversation, depth)}
@@ -379,7 +381,7 @@
 				<ul class="flex w-full min-w-0 flex-col md:gap-0.5">
 					{#each previewOf(SIDEBAR_SECTION_IDS.RECENT, unpinnedConversations) as { conversation, depth } (conversation.id)}
 						<li
-							transition:slide={{ duration: SIDEBAR_ROW_SLIDE_MS }}
+							transition:fade={uiStore.sidebarRowTransition(SIDEBAR_SECTION_IDS.RECENT)}
 							class="group/item relative p-0"
 						>
 							{@render conversationItem(conversation, depth)}

@@ -33,6 +33,9 @@ struct server_decision_question {
 struct server_decision_context {
     common_decision_type type = COMMON_DECISION_TYPE_NONE;
 
+    // max questions and options in one prompt, see llama_n_spans_max(), set after init()
+    uint32_t n_spans_max = 0;
+
     // read the "<arch>.decision.*" metadata, type stays NONE if the model has none
     void init(const llama_model * model);
 

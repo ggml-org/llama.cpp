@@ -2170,8 +2170,18 @@ class TextModel(ModelBase):
         tokens: list[str] = []
         toktypes: list[int] = []
 
-        from transformers import AutoTokenizer
-        tokenizer = AutoTokenizer.from_pretrained(self.dir_model)
+        import transformers
+
+        tokenizer_class = transformers.AutoTokenizer
+        tokenizer_config = self.dir_model / "tokenizer_config.json"
+        if not hasattr(transformers, "TokenizersBackend") and tokenizer_config.is_file() and (self.dir_model / "tokenizer.json").is_file():
+            with tokenizer_config.open(encoding="utf-8") as f:
+                config = json.load(f)
+            if config.get("tokenizer_class") == "TokenizersBackend" and not config.get("auto_map"):
+                # Transformers 4 uses PreTrainedTokenizerFast for this backend.
+                tokenizer_class = transformers.PreTrainedTokenizerFast
+
+        tokenizer = tokenizer_class.from_pretrained(self.dir_model)
         assert tokenizer is not None
         vocab_size = self.hparams.get("vocab_size", len(tokenizer.vocab))
         assert max(tokenizer.vocab.values()) < vocab_size
@@ -2294,6 +2304,9 @@ class TextModel(ModelBase):
         if chkhsh == "6e040dfe72e4b85855588c53acf4909ac4e98e55bc3a33cd7db499180dc42a78":
             # ref: https://huggingface.co/Aleph-Alpha/Kolibri-1
             res = "qwen2"
+        if chkhsh == "dd29ddb08bd5e061e622ac26801218dec521be7d720b7a10fc7abcb2c42a7221":
+            # ref: https://huggingface.co/software-mansion/Reverb-TTS
+            res = "qwen2"
         if chkhsh == "b3d1dd861f1d4c5c0d2569ce36baf3f90fe8a102db3de50dd71ff860d91be3df":
             # ref: https://huggingface.co/aari1995/German_Semantic_V3
             res = "jina-v2-de"
@@ -2315,6 +2328,9 @@ class TextModel(ModelBase):
         if chkhsh == "1f9825a388f700a6b591722f17d470cbbcf10973ece35d2fd14239a14110ae1a":
             # ref: https://huggingface.co/IFM/K2-Horizon-0.9B
             res = "k2-horizon"
+        if chkhsh == "a39372c92460bbbac950b7bc25ddc61768b9aa10ae4bd07d3336ef66f6b9fd41":
+            # ref: https://huggingface.co/jingyaogong/minimind-3
+            res = "gpt-2"
         if chkhsh == "0ef9807a4087ebef797fc749390439009c3b9eda9ad1a097abbe738f486c01e5":
             # ref: https://huggingface.co/meta-llama/Meta-Llama-3-8B
             res = "llama-bpe"

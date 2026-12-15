@@ -23,7 +23,7 @@ permissions:
 jobs:
   publish:
     name: Publish UI Static Output
-    runs-on: ubuntu-slim
+    runs-on: hf-jobs-cpu-upgrade:ubuntu26_04
 
     env:
       HF_BUCKET_NAME: ${{ vars.HF_BUCKET_UI_STATIC_OUTPUT }}
@@ -44,7 +44,10 @@ jobs:
           mv dist.tar.gz dist.tar.gz.sha256 ui/apps/chat/dist/
 
       - name: Install Hugging Face Hub CLI
-        run: pip install -U huggingface_hub
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+          pip-install: huggingface_hub==2.7.0
 
       - name: Authenticate with Hugging Face
         run: hf auth login --token ${{ secrets.hf_token }}
