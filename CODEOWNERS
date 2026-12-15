@@ -55,6 +55,7 @@
 /ggml/src/ggml-cpu/spacemit/            @alex-spacemit
 /ggml/src/ggml-cuda/                    @ggml-org/ggml-cuda
 /ggml/src/ggml-cuda/vendors/hip.h       @IMbackK
+/ggml/src/ggml-freerknpu/               @allbilly
 /ggml/src/ggml-hexagon/                 @ggml-org/ggml-hexagon
 /ggml/src/ggml-hggc/                    @shizongcaiAlibaba
 /ggml/src/ggml-hip/                     @ggml-org/ggml-hip

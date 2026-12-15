@@ -29,6 +29,7 @@ The following sections describe how to build with different backends and options
 * [Android](#android-1)
 * [OpenVINO](#openvino)
 * [Hexagon](#hexagon)
+* [FreeRKNPU](#freerknpu)
 * [Notes about GPU-accelerated backends](#notes-about-gpu-accelerated-backends)
 
 ## CPU Build
@@ -911,6 +912,17 @@ For build instructions and usage examples, refer to [OPENVINO.md](backend/OPENVI
 ## Hexagon
 
 Check [README.md](./backend/snapdragon/README.md) for target specific build and run info.
+
+## FreeRKNPU
+
+FreeRKNPU offloads `MUL_MAT` with F16 weights to the Rockchip RK3588 and RK3588S NPUs through the external [freerknpu](https://github.com/allbilly/freerknpu) 0.2.0 runtime. Install the runtime and its CMake package, then configure:
+
+```bash
+cmake -B build -DGGML_FREERKNPU=ON -DCMAKE_PREFIX_PATH=/path/to/freerknpu
+cmake --build build --config Release
+```
+
+The backend is disabled by default. It supports the vendor `rknpu` driver and the mainline `rocket` driver, requires F16 weights, and leaves unsupported operations on the CPU. See [FreeRKNPU](./backend/FreeRKNPU.md) for driver selection, testing and current limitations.
 
 ---
 ## Notes about GPU-accelerated backends
