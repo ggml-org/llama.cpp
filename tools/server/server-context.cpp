@@ -1472,6 +1472,12 @@ private:
             }
         }
 
+        // a recurrent state is computed from the cached prompt and a KV shift does not change it, so it does not match the new prompt
+        if ((llama_model_is_recurrent(model_tgt) || llama_model_is_hybrid(model_tgt)) && params_base.n_cache_reuse) {
+            params_base.n_cache_reuse = 0;
+            SRV_WRN("%s\n", "cache_reuse is not supported by recurrent or hybrid memory, it will be disabled");
+        }
+
         if (llama_model_n_swa(model_tgt) == 0) {
             if (params_base.swa_full) {
                 params_base.swa_full = false;
@@ -4149,6 +4155,8 @@ private:
 
                                 const bool can_cache_reuse =
                                     llama_memory_can_shift(llama_get_memory(ctx_tgt)) &&
+                                    !llama_model_is_recurrent(model_tgt) &&
+                                    !llama_model_is_hybrid(model_tgt) &&
                                     !slot.prompt.tokens.has_mtmd;
 
                                 if (!can_cache_reuse && n_cache_reuse > 0) {
