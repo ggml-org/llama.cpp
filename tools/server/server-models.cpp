@@ -2571,6 +2571,9 @@ void server_models_routes::init_routes() {
                 status["exit_code"] = meta.exit_code;
                 status["failed"]    = true;
             }
+            if (meta.evicted) {
+                status["evicted"] = true; // unloaded to make room, the next request starts it again
+            }
 
             json model_info = json {
                 {"id",            meta.name},

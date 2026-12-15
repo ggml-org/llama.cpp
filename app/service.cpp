@@ -14,6 +14,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <string>
 #include <thread>
 #include <vector>
@@ -191,6 +192,10 @@ static int service_start(const std::vector<std::string> & args) {
         return 1;
     }
 
+    // the part of the log written by this start, to explain a failure
+    std::error_code ec;
+    const auto log_offset = std::filesystem::file_size(server_service_log_path(), ec);
+
     std::vector<std::string> cmd = { exe, "service", "run", "--detached" };
     cmd.insert(cmd.end(), args.begin(), args.end());
 
@@ -217,6 +222,16 @@ static int service_start(const std::vector<std::string> & args) {
         }
         if (!proc.alive()) {
             break;
+        }
+    }
+    std::ifstream log(server_service_log_path(), std::ios::binary);
+    log.seekg(ec ? 0 : (std::streamoff) log_offset);
+    for (std::string line; std::getline(log, line);) {
+        const size_t pos = line.find("couldn't bind HTTP server socket");
+        if (pos != std::string::npos) {
+            fprintf(stderr, "error: the service cannot listen (%s), the port may be used by another server, pick another one with --port\n",
+                string_strip(line.substr(pos)).c_str());
+            return 1;
         }
     }
     fprintf(stderr, "error: the service did not start, see %s\n", server_service_log_path().string().c_str());
@@ -394,12 +409,22 @@ static int serve_through_service(const std::vector<std::string> & args) {
         return 1;
     }
 
-    printf("model %s is now managed by the llama service (router mode)\n", name.c_str());
-    printf("listening on http://%s:%d\n", lock->host.c_str(), lock->port);
-    printf("for the legacy behavior, use the llama-server command\n");
-    printf("press Ctrl+C to release the model, %s\n",
-        auto_stop ? "the service stops with the last llama serve" : "the service keeps running ('llama service stop' stops it)");
+    printf("loading model %s in the llama service (router mode)\n", name.c_str());
     fflush(stdout);
+
+    // the status of the model in the router, empty when it is not listed
+    auto model_status = [&]() -> json {
+        try {
+            json data = json::parse(server_service_request(lock->sock, "GET", "/models").body);
+            for (const auto & m : data.at("data")) {
+                if (json_value(m, "id", std::string()) == name) {
+                    return m.at("status");
+                }
+            }
+        } catch (const std::exception &) {
+        }
+        return json();
+    };
 
 #if defined(_WIN32)
     auto console_ctrl_handler = +[](DWORD ctrl_type) -> BOOL {
@@ -425,8 +450,17 @@ static int serve_through_service(const std::vector<std::string> & args) {
         done.store(true);
     });
 
-    while (!done.load()) {
+    bool ready = false;
+    for (int tick = 0; !done.load(); tick++) {
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        if (!ready && tick % 5 == 0 && json_value(model_status(), "value", std::string()) == "loaded") {
+            ready = true;
+            printf("model %s is ready on http://%s:%d\n", name.c_str(), lock->host.c_str(), lock->port);
+            printf("for the legacy behavior, use the llama-server command\n");
+            printf("press Ctrl+C to release the model, %s\n",
+                auto_stop ? "the service stops with the last llama serve" : "the service keeps running ('llama service stop' stops it)");
+            fflush(stdout);
+        }
         if (serve_interrupted.load() > 0) {
             // exiting closes the stream, which ends the lease: the service unloads the model unless another terminal holds it
             fprintf(stderr, "\nreleasing model %s\n", name.c_str());
@@ -438,6 +472,14 @@ static int serve_through_service(const std::vector<std::string> & args) {
 
     if (!stream_error.empty()) {
         fprintf(stderr, "error: %s\n", stream_error.c_str());
+        return 1;
+    }
+    if (json_value(model_status(), "evicted", false)) {
+        fprintf(stderr, "model %s was unloaded to make room for another model, the next request to it starts it again\n", name.c_str());
+        return 0;
+    }
+    if (!ready) {
+        fprintf(stderr, "error: model %s failed to load, see its log above\n", name.c_str());
         return 1;
     }
     fprintf(stderr, "model %s exited\n", name.c_str());
