@@ -1,6 +1,7 @@
 #include "llama-model.h"
 
 #include "llama-arch.h"
+#include "llama-distilled.h"
 #include "llama-ext.h"
 #include "llama-hparams.h"
 #include "llama-impl.h"
@@ -2657,6 +2658,9 @@ bool llama_model::no_host() const {
 
 std::map<ggml_backend_buffer_type_t, size_t> llama_model::memory_breakdown() const {
     std::map<ggml_backend_buffer_type_t, size_t> ret;
+    if (llama_distilled_model_memory_breakdown(*this, ret)) {
+        return ret;
+    }
     for (const auto & [ctx, bufs] : pimpl->ctxs_bufs) {
         if (no_alloc()) {
             GGML_ASSERT(bufs.size() == 1);
@@ -4214,6 +4218,9 @@ int32_t llama_model_n_expert(const struct llama_model * model) {
 }
 
 int32_t llama_model_n_devices(const struct llama_model * model) {
+    if (llama_distilled_model_is_active(*model)) {
+        return 0;
+    }
     return (int32_t)model->devices.size();
 }
 

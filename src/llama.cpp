@@ -5,6 +5,7 @@
 
 #include "llama-chat.h"
 #include "llama-context.h"
+#include "llama-distilled.h"
 #include "llama-mmap.h"
 #include "llama-vocab.h"
 #include "llama-model-loader.h"
@@ -363,6 +364,17 @@ static std::pair<int, llama_model *> llama_model_load(struct gguf_context * meta
         if (params.vocab_only) {
             LLAMA_LOG_INFO("%s: vocab only - skipping tensors\n", __func__);
             return {0, model_ptr.release()};
+        }
+
+        if (llama_distilled_try_load(*model, ml, fname, splits, params)) {
+            return {0, model_ptr.release()};
+        }
+
+        const std::string layout = llama_distilled_read_layout(ml.metadata);
+        if (!layout.empty()) {
+            throw std::runtime_error(format(
+                    "model uses pre-repacked distilled layout '%s'; run with LLAMA_DISTILLED=1 and a matching distilled plugin",
+                    layout.c_str()));
         }
 
         if (!model->load_tensors(ml)) {

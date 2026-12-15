@@ -2,6 +2,7 @@
 
 #include "ggml.h"
 #include "llama-arch.h"
+#include "llama-distilled.h"
 #include "llama-graph.h"
 #include "llama-impl.h"
 #include "llama-batch.h"
@@ -365,25 +366,6 @@ llama_context::llama_context(
     cparams.n_outputs_max_per_seq = params.n_outputs_max_per_seq == 0 ?
             cparams.n_outputs_max : std::min(params.n_outputs_max_per_seq, cparams.n_outputs_max);
 
-    // Initialize backend samplers here so they are part of the sampling graph
-    // before the reserve passes run later in this function. This avoids a later
-    // re-reserve when graph nodes change.
-    if (params.samplers != nullptr && params.n_samplers > 0) {
-        for (size_t i = 0; i < params.n_samplers; ++i) {
-            const auto & config = params.samplers[i];
-
-            if (llama_sampler_chain_get(config.sampler, -1) == nullptr) {
-                throw std::runtime_error("the backend samplers must be of type llama_sampler_chain");
-            }
-
-            if (set_sampler(config.seq_id, config.sampler)) {
-                const int n_samplers = llama_sampler_chain_n(config.sampler);
-
-                LLAMA_LOG_INFO("%s: setting backend sampler for seq_id %d (n = %d)\n", __func__, config.seq_id, n_samplers);
-            }
-        }
-    }
-
     cparams.op_offload     = params.op_offload;
     cparams.kv_unified     = params.kv_unified;
     cparams.kv_quantized   = ggml_is_quantized(params.type_k) || ggml_is_quantized(params.type_v);
@@ -476,6 +458,54 @@ llama_context::llama_context(
     if (cparams.n_ctx_seq > hparams.n_ctx_train) {
         LLAMA_LOG_WARN("%s: n_ctx_seq (%u) > n_ctx_train (%u) -- possible training context overflow\n",
                 __func__, cparams.n_ctx_seq, hparams.n_ctx_train);
+    }
+
+    const bool has_dev_samplers = params.samplers != nullptr && params.n_samplers > 0;
+    if (!hparams.vocab_only && model.distilled) {
+        if (llama_distilled_init_context(
+                    model, cparams, params, has_dev_samplers,
+                    &distilled_iface, &distilled_ctx, memory,
+                    &distilled_type_k, &distilled_type_v)) {
+            try {
+                llama_set_abort_callback(this, params.abort_callback, params.abort_callback_data);
+
+                if (!model.no_alloc()) {
+                    if (output_reserve(cparams.n_seq_max) < cparams.n_seq_max) {
+                        throw std::runtime_error("failed to reserve initial output buffer");
+                    }
+                }
+
+                const int n_vocab = model.vocab.n_tokens();
+                sampling.token_ids_full_vocab.resize(n_vocab);
+                for (int i = 0; i < n_vocab; ++i) {
+                    sampling.token_ids_full_vocab[i] = i;
+                }
+            } catch (...) {
+                memory.reset();
+                llama_distilled_free_context(model, distilled_iface, distilled_ctx);
+                distilled_ctx   = nullptr;
+                distilled_iface = nullptr;
+                throw;
+            }
+            return;
+        }
+    }
+
+    // initialize backend samplers after distilled check so fallback populates dev_output first
+    if (has_dev_samplers) {
+        for (size_t i = 0; i < params.n_samplers; ++i) {
+            const auto & config = params.samplers[i];
+
+            if (llama_sampler_chain_get(config.sampler, -1) == nullptr) {
+                throw std::runtime_error("the backend samplers must be of type llama_sampler_chain");
+            }
+
+            if (set_sampler(config.seq_id, config.sampler)) {
+                const int n_samplers = llama_sampler_chain_n(config.sampler);
+
+                LLAMA_LOG_INFO("%s: setting backend sampler for seq_id %d (n = %d)\n", __func__, config.seq_id, n_samplers);
+            }
+        }
     }
 
     {
@@ -668,6 +698,14 @@ llama_context::~llama_context() {
 
     // the MoE cache reads its counters from the devices
     moe_cache.reset();
+
+    if (distilled_ctx) {
+        memory.reset();
+        llama_distilled_free_context(model, distilled_iface, distilled_ctx);
+        distilled_ctx   = nullptr;
+        distilled_iface = nullptr;
+        return;
+    }
 
     // when training, ggml_opt allocates extra buffers through the scheduler, so the sizes no longer match the expectation
     if (!model.no_alloc() && !opt_ctx) {
@@ -987,11 +1025,13 @@ void llama_context::sched_reserve() {
 }
 
 void llama_context::synchronize() {
-    if (!sched) {
+    if (!sched && !distilled_ctx) {
         return;
     }
 
-    ggml_backend_sched_synchronize(sched.get());
+    if (sched) {
+        ggml_backend_sched_synchronize(sched.get());
+    }
 
     // FIXME: if multiple single tokens are evaluated without a synchronization,
     // the stats will be added to the prompt evaluation stats
@@ -1757,6 +1797,14 @@ bool llama_context::get_causal_attn() const {
 }
 
 bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
+    if (distilled_ctx != nullptr || model.dev_output() == nullptr) {
+        if (sampler) {
+            LLAMA_LOG_WARN("%s: backend sampling not supported on distilled context or without output device\n", __func__);
+        }
+        sampling.samplers.erase(seq_id);
+        return false;
+    }
+
     if (!sampler && sampling.samplers.count(seq_id) == 0) {
         return true;
     }
@@ -1865,6 +1913,10 @@ bool llama_context::set_adapter_cvec(
                 int32_t   il_end) {
     LLAMA_LOG_DEBUG("%s: il_start = %d, il_end = %d\n", __func__, il_start, il_end);
 
+    if (!llama_distilled_can_apply_cvec(model, distilled_ctx)) {
+        return false;
+    }
+
     bool res = cvec->apply(model, data, len, n_embd, il_start, il_end);
 
     sched_need_reserve = true;
@@ -1946,6 +1998,11 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 }
 
 int llama_context::encode(const llama_batch_ext & batch_inp) {
+    if (distilled_ctx) {
+        LLAMA_LOG_ERROR("%s: encode is not supported by active distilled plugin '%s'\n",
+                __func__, distilled_iface ? distilled_iface->name : "unknown");
+        return -1;
+    }
     if (batch_inp.tokens.empty()) {
         LLAMA_LOG_ERROR("%s: n_tokens == 0\n", __func__);
         return -1;
@@ -2328,6 +2385,35 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     embd_seq.clear();
     embd_span.clear();
 
+    if (distilled_ctx) {
+        if (output_reserve(n_outputs_all) < n_outputs_all) {
+            LLAMA_LOG_ERROR("%s: could not reserve space for batch with %d outputs\n", __func__, n_outputs_all);
+            return -2;
+        }
+
+        if (t_compute_start_us == 0) {
+            t_compute_start_us = ggml_time_us();
+        }
+        n_queued_tokens += n_tokens_all;
+        output_swaps.clear();
+        embd_batch_idxs.clear();
+
+        const int rc = llama_distilled_decode(
+                model, cparams, distilled_iface, distilled_ctx,
+                distilled_type_k, distilled_type_v, distilled_guard_mask,
+                batch_inp, *balloc, *cvec, loras && !loras->empty(), has_samplers,
+                abort_callback, abort_callback_data, logits.data);
+        if (rc != 0) {
+            n_queued_tokens    = 0;
+            t_compute_start_us = 0;
+            return rc;
+        }
+
+        finalize_outputs(n_outputs_all);
+        synchronize();
+        return 0;
+    }
+
     if (t_compute_start_us == 0) {
         t_compute_start_us = ggml_time_us();
     }
@@ -2651,6 +2737,15 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         }
     }
 
+    finalize_outputs(n_outputs_all);
+
+    // wait for the computation to finish (automatically done when obtaining the model output)
+    //synchronize();
+
+    return 0;
+}
+
+void llama_context::finalize_outputs(uint32_t n_outputs_all) {
     // set to total number of outputs in the batch, for use in llama_get_logits_ith
     n_outputs = n_outputs_all;
 
@@ -2700,11 +2795,6 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             }
         }
     }
-
-    // wait for the computation to finish (automatically done when obtaining the model output)
-    //synchronize();
-
-    return 0;
 }
 
 //
@@ -2791,10 +2881,12 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
 
         auto * buft = ggml_backend_cpu_buffer_type();
         // try to use the host buffer of the device where the output tensor is allocated for faster transfer to system memory
-        auto * output_dev = model.dev_output();
-        auto * output_dev_host_buft = output_dev ? ggml_backend_dev_host_buffer_type(output_dev) : nullptr;
-        if (output_dev_host_buft) {
-            buft = output_dev_host_buft;
+        if (!distilled_ctx) {
+            auto * output_dev = model.dev_output();
+            auto * output_dev_host_buft = output_dev ? ggml_backend_dev_host_buffer_type(output_dev) : nullptr;
+            if (output_dev_host_buft) {
+                buft = output_dev_host_buft;
+            }
         }
         buf_output.reset(ggml_backend_buft_alloc_buffer(buft, new_size));
         if (buf_output == nullptr) {
@@ -3092,6 +3184,9 @@ static void ubatch_prepare_reserve(
 
 ggml_cgraph * llama_context::graph_reserve(
         uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx, bool split_only, size_t * sizes) {
+    if (distilled_ctx != nullptr) {
+        return nullptr;
+    }
     LLAMA_LOG_DEBUG("%s: reserving a graph for ubatch with n_tokens = %4u, n_seqs = %2u, n_outputs = %4u\n", __func__, n_tokens, n_seqs, n_outputs);
     GGML_ASSERT(n_outputs >= 1);
 
@@ -3393,6 +3488,10 @@ public:
         return size_written;
     }
 
+    bool is_dummy() const override {
+        return true;
+    }
+
 private:
     const bool skip_tensors;
 
@@ -3454,6 +3553,17 @@ public:
 
     size_t n_bytes() override {
         return size_written;
+    }
+
+    uint8_t * reserve(size_t size) override {
+        if (size > buf_size) {
+            throw std::runtime_error("unexpectedly reached end of buffer");
+        }
+        uint8_t * out = ptr;
+        ptr += size;
+        size_written += size;
+        buf_size -= size;
+        return out;
     }
 
 private:
@@ -3710,6 +3820,17 @@ public:
 
     size_t n_bytes() override {
         return size_written;
+    }
+
+    uint8_t * reserve(size_t size) override {
+        if (size > buf_size) {
+            throw std::runtime_error("unexpectedly reached end of buffer");
+        }
+        uint8_t * out = ptr;
+        ptr += size;
+        size_written += size;
+        buf_size -= size;
+        return out;
     }
 
 private:
@@ -4258,6 +4379,13 @@ llama_memory_breakdown llama_context::memory_breakdown() const {
             ret[buft].context += size;
         }
     }
+    size_t distilled_compute_bytes = 0;
+    if (llama_distilled_context_compute_bytes(model, distilled_iface, distilled_ctx, distilled_compute_bytes)) {
+        if (distilled_compute_bytes > 0) {
+            ret[ggml_backend_cpu_buffer_type()].compute += distilled_compute_bytes;
+        }
+        return ret;
+    }
     if (model.no_alloc()) {
         for (size_t i = 0; i < backends.size(); ++i) {
             ggml_backend_t             backend = backends[i].get();
@@ -4295,6 +4423,9 @@ static void llama_set_param(struct ggml_tensor * tensor, llama_opt_param_filter 
 }
 
 void llama_context::opt_init(struct llama_model * model, struct llama_opt_params lopt_params) {
+    if (distilled_ctx) {
+        throw std::runtime_error("training is not supported on an active distilled context");
+    }
     GGML_ASSERT(!opt_ctx);
     model->hparams.n_ctx_train = lopt_params.n_ctx_train > 0 ? lopt_params.n_ctx_train : n_ctx();
     const uint32_t n_batch     = std::min(this->n_batch(),  model->hparams.n_ctx_train);
@@ -4621,7 +4752,7 @@ llama_context * llama_init_from_model(
         return nullptr;
     }
 
-    if (fp8_cache) {
+    if (fp8_cache && !llama_distilled_model_is_active(*model)) {
         for (uint32_t il = 0; il < model->hparams.n_layer_all; ++il) {
             if (!model->hparams.has_kv(il)) {
                 continue;

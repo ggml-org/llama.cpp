@@ -2355,14 +2355,14 @@ llama_batch_ext * common_batch::get_sub_batch(int32_t off, int32_t n) {
     return res;
 }
 
-common_batch common_batch_get_one(llama_context * ctx, const llama_token * tokens, int32_t n_tokens) {
+common_batch common_batch_get_one(llama_context * ctx, const llama_token * tokens, int32_t n_tokens, bool output_last) {
     common_batch batch(ctx);
 
     auto mem = llama_get_memory(ctx);
     llama_pos pos = llama_memory_seq_pos_max(mem, 0) + 1; // -1 + 1 == 0 when the memory is empty
 
     for (int32_t i = 0; i < n_tokens; ++i) {
-        const bool output = i == n_tokens - 1;
+        const bool output = output_last && (i == n_tokens - 1);
         batch.add(tokens[i], pos, 0, output);
         pos++;
     }
@@ -2370,8 +2370,8 @@ common_batch common_batch_get_one(llama_context * ctx, const llama_token * token
     return batch;
 }
 
-common_batch common_batch_get_one(llama_context * ctx, const llama_tokens & tokens) {
-    return common_batch_get_one(ctx, tokens.data(), (int32_t) tokens.size());
+common_batch common_batch_get_one(llama_context * ctx, const llama_tokens & tokens, bool output_last) {
+    return common_batch_get_one(ctx, tokens.data(), (int32_t) tokens.size(), output_last);
 }
 
 bool common_prompt_batch_decode(
@@ -2381,7 +2381,8 @@ bool common_prompt_batch_decode(
                                int & n_past,
                                int   n_batch,
                   std::string_view   state_path,
-                              bool   save_state) {
+                              bool   save_state,
+                              bool   output_last) {
     if (n_new == 0) {
         return true;
     }
@@ -2398,7 +2399,7 @@ bool common_prompt_batch_decode(
         // memory, so we can't just remove the last token from the memory and replay the last token which
         // is the reason for this logic.
         llama_tokens prefix_tokens(all_tokens.begin() + offset, all_tokens.begin() + offset + n_tokens_before_last);
-        common_batch batch_prefix = common_batch_get_one(ctx, prefix_tokens);
+        common_batch batch_prefix = common_batch_get_one(ctx, prefix_tokens, /* output_last = */ false);
         if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch_prefix.get())) {
             COM_ERR("%s", "failed to eval\n");
             return false;
@@ -2409,7 +2410,7 @@ bool common_prompt_batch_decode(
         COM_INF("saved session before last token to %s, n_new = %zu\n", state_path.data(), all_tokens.size());
 
         common_batch batch_last(ctx);
-        batch_last.add(all_tokens.back(), n_past, 0, true);
+        batch_last.add(all_tokens.back(), n_past, 0, output_last);
 
         if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch_last.get())) {
             COM_ERR("%s", "failed to eval last token\n");
@@ -2418,7 +2419,7 @@ bool common_prompt_batch_decode(
         n_past++;
     } else {
         llama_tokens new_tokens(all_tokens.begin() + offset, all_tokens.begin() + offset + n_new);
-        common_batch batch = common_batch_get_one(ctx, new_tokens);
+        common_batch batch = common_batch_get_one(ctx, new_tokens, output_last);
         if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
             COM_ERR("%s", "failed to eval\n");
             return false;

@@ -19,6 +19,8 @@
 struct llama_model;
 class llama_batch_allocr;
 class llama_moe_cache;
+struct llama_distilled_iface;
+struct llama_distilled_context;
 
 class llama_io_read_i;
 class llama_io_write_i;
@@ -213,6 +215,9 @@ struct llama_context {
     void perf_reset();
 
     llama_memory_breakdown memory_breakdown() const;
+
+    const llama_distilled_iface * get_distilled_iface() const { return distilled_iface; }
+    llama_distilled_context *     get_distilled_ctx()   const { return distilled_ctx; }
 
     //
     // training
@@ -502,6 +507,14 @@ private:
 
     // true after the prism.hadamard coverage check passes on a reserved graph
     bool hadamard_verified = false;
+
+    const llama_distilled_iface * distilled_iface  = nullptr;
+    llama_distilled_context *     distilled_ctx    = nullptr;
+    ggml_type                     distilled_type_k = GGML_TYPE_F16;
+    ggml_type                     distilled_type_v = GGML_TYPE_F16;
+    uint32_t                      distilled_guard_mask = UINT32_MAX;
+
+    void finalize_outputs(uint32_t n_outputs_all);
 
     // perf
     mutable int64_t t_start_us  = 0;

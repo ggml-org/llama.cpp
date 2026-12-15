@@ -17,6 +17,13 @@ public:
     // bytes written so far
     virtual size_t n_bytes() = 0;
 
+    virtual bool is_dummy() const { return false; }
+
+    virtual uint8_t * reserve(size_t size) {
+        (void) size;
+        return nullptr;
+    }
+
     void write_string(const std::string & str);
 };
 

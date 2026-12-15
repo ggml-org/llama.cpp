@@ -18,6 +18,7 @@ struct llama_cparams;
 struct llama_ubatch;
 struct llama_model_loader;
 struct llama_model;
+struct llama_distilled_model_state;
 
 // available models
 enum llm_type {
@@ -1020,6 +1021,8 @@ struct llama_model {
     int64_t t_load_us  = 0;
     int64_t t_start_us = 0;
 
+    std::unique_ptr<llama_distilled_model_state> distilled;
+
     explicit llama_model(const llama_model_params & params);
     virtual ~llama_model();
 
@@ -1094,6 +1097,14 @@ struct llama_model {
 
     // optional, runs after the scale pass
     virtual void post_arch_tensors(llama_model_loader &) {}
+
+    void clear_borrowed_params() {
+        params.devices                     = nullptr;
+        params.tensor_buft_overrides       = nullptr;
+        params.progress_callback           = nullptr;
+        params.progress_callback_user_data = nullptr;
+        params.kv_overrides                = nullptr;
+    }
 
 protected:
     llama_model_params params;

@@ -1771,6 +1771,49 @@ extern "C" {
             ggml_opt_epoch_callback   callback_train,
             ggml_opt_epoch_callback   callback_eval);
 
+    //
+    // distilled plugin MTP support
+    //
+
+    enum llama_distilled_mtp_sample_mode {
+        LLAMA_DISTILLED_MTP_SAMPLE_GREEDY = 0,
+        LLAMA_DISTILLED_MTP_SAMPLE_TOPK   = 1,
+    };
+
+    struct llama_distilled_mtp_draft_req {
+        llama_seq_id seq_id;
+        llama_token  last_token;   // token accepted at pos0 - 1 (input to step 0)
+        llama_pos    pos0;         // first draft token position
+        uint32_t     n_draft_max;  // max tokens to draft
+        uint32_t     top_k;        // for TOPK mode (e.g. 10)
+        float        p_min;        // early-stop threshold
+        uint32_t     sample_mode;  // enum llama_distilled_mtp_sample_mode
+        uint64_t     rng_seed;     // seed for stochastic top-k sampling
+        float        temp;         // sampling temperature for TOPK mode (<= 0 uses 1.0)
+    };
+
+    struct llama_distilled_mtp_draft_out {
+        uint32_t      n_drafted;   // <= n_draft_max
+        llama_token * tokens;      // [n_draft_max]
+        float       * probs;       // optional [n_draft_max] top-1 or sampled token prob
+        // optional sparse top-k distribution per draft step for exact rejection sampling
+        uint32_t      topk_stride; // 0 if caller does not need full top-k probs
+        llama_token * topk_tokens; // [n_draft_max * topk_stride]
+        float       * topk_probs;  // [n_draft_max * topk_stride]
+    };
+
+    LLAMA_API bool llama_distilled_has_mtp(const struct llama_context * ctx);
+
+    LLAMA_API int32_t llama_distilled_mtp_draft(
+            struct llama_context                       * ctx,
+            const struct llama_distilled_mtp_draft_req * req,
+            struct llama_distilled_mtp_draft_out       * out);
+
+    LLAMA_API void llama_distilled_mtp_accept(
+            struct llama_context * ctx,
+            llama_seq_id           seq_id,
+            uint32_t               n_accepted);
+
 #ifdef __cplusplus
 }
 #endif

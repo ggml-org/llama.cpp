@@ -1399,7 +1399,7 @@ private:
                     return false;
                 }
 
-                if (ctx_dft == nullptr) {
+                if (ctx_dft == nullptr && (has_draft || !llama_distilled_has_mtp(ctx_tgt))) {
                     SRV_ERR("%s", "failed to create MTP context\n");
                     return false;
                 }
