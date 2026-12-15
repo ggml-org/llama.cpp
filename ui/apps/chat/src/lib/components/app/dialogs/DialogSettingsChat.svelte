@@ -1,7 +1,7 @@
 <script lang="ts">
 	import * as Dialog from '@ggml-org/llama-ui/ui/dialog';
 	import { SettingsChat } from '#lib/components/app/settings/index.ts';
-	import { SETTINGS_KEYS } from '#lib/constants/index.ts';
+	import { SETTINGS_DIALOG_MAX_WIDTH, SETTINGS_KEYS } from '#lib/constants/index.ts';
 	import { deviceStore, settingsStore } from '#lib/stores/index.ts';
 
 	interface Props {
@@ -30,8 +30,8 @@
 		     and the fade have something to happen against -->
 	<Dialog.Content
 		class="md:h-[calc(100vh-4rem)]! md:max-h-240! md:w-[calc(100vw-4rem)]! transition-[max-width] duration-300 ease-out {showMenu
-			? 'md:max-w-236!'
-			: 'md:max-w-176!'}"
+			? SETTINGS_DIALOG_MAX_WIDTH.WITH_MENU
+			: SETTINGS_DIALOG_MAX_WIDTH.WITHOUT_MENU}"
 		onOpenAutoFocus={(event) => {
 			// a phone keeps its keyboard down; a setting picked in the search takes the focus itself
 			if (deviceStore.isMobile || initialKey) event.preventDefault();

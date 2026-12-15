@@ -360,6 +360,7 @@
 	}
 
 	div :global(.cm-placeholder) {
+		user-select: none;
 		color: var(--fg-muted);
 		text-shadow: var(--text-shadow-engraved);
 	}
