@@ -42,7 +42,24 @@ export const OPEN_OVERLAY_SELECTOR = [
  * A sidebar section under a dragged chat, or one being moved: the faint tint
  * of the sidebar's resize handle, edged like the handle while it is dragged.
  */
-export const SIDEBAR_DRAG_HIGHLIGHT_CLASS = 'bg-foreground/6 ring-1 ring-foreground/15 ring-inset';
+export const SIDEBAR_DRAG_HIGHLIGHT_CLASS =
+	'bg-foreground/6 ring-1 ring-foreground/15 ring-inset [--sidebar-section-tint:6%]';
+
+/** The fill of a row of the open sidebar under the pointer: one tint for its actions, conversations and the rows among them. */
+export const SIDEBAR_ROW_HOVER_CLASS = 'hover:bg-foreground/10 hover:shadow-none';
+
+/** The same fill, forced over the hover fill a component sets for itself. */
+export const SIDEBAR_ROW_HOVER_FORCED_CLASS = 'hover:bg-foreground/10! hover:shadow-none!';
+
+/**
+ * A sidebar section whose heading is pointed at, or whose menu is open: a lighter tint than a drag's, with no edge, over the whole section.
+ * `--sidebar-section-tint` hands the tint to the section's sticky "Show more" row, whose surface is opaque.
+ */
+export const SIDEBAR_SECTION_TINT_CLASS = 'md:bg-foreground/3 md:[--sidebar-section-tint:3%]';
+
+/** The same tint while the pointer is on the section's heading. */
+export const SIDEBAR_SECTION_HOVER_CLASS =
+	'md:[@media(hover:hover)]:[&:has(>:first-child:hover)]:bg-foreground/3 md:[@media(hover:hover)]:[&:has(>:first-child:hover)]:[--sidebar-section-tint:3%]';
 
 /** How long the chats a section's "Show more" reveals take to fade in. */
 export const SIDEBAR_ROW_FADE_MS = 200;
@@ -57,6 +74,12 @@ export const SIDEBAR_SECTION_PREVIEW_COUNT = 6;
  * its end for the fade above the pinned keys, which a sticky row stops short of, so
  * there the row sticks into it and its surface fills it to the edge.
  */
+/**
+ * A sidebar list whose rows sit flush, each taller by the gap they had, so the hover fill passes straight to the next row.
+ * The first and last rows give back their half, which keeps every row's text where it was.
+ */
+export const SIDEBAR_FLUSH_ROWS_CLASS = 'md:[&>li:first-child]:-mt-px md:[&>li:last-child]:-mb-px';
+
 export const SIDEBAR_SHOW_MORE_ROW_CLASS =
 	'sidebar-show-more sticky bottom-0 z-10 pb-2 max-md:-bottom-6 max-md:pb-6';
 
@@ -135,7 +158,7 @@ export const SETTINGS_DIALOG_MAX_WIDTH = {
 	WITHOUT_MENU: 'md:max-w-176!'
 } as const;
 /** Bounds the expanded desktop sidebar can be dragged between. */
-export const SIDEBAR_MIN_WIDTH = '18rem';
+export const SIDEBAR_MIN_WIDTH = '20rem';
 export const SIDEBAR_MAX_WIDTH = '32rem';
 /** The desktop sidebar's inset from the top: up under the window buttons in a native window,
  *  below Chrome's title bar strip, and closer under a browser's own title bar. */
@@ -152,6 +175,8 @@ export const TITLEBAR_CORNER_REACH = { x: 24, y: 32 } as const;
 export const SIDEBAR_COLLAPSE_WIDTH = '9rem';
 /** How far past its min or max width a drag can stretch the sidebar before it resists fully. */
 export const SIDEBAR_OVERSTRETCH_PX = 80;
+/** Grace after the pointer leaves the collapsed sidebar, before its keys hide, in case it comes back. */
+export const SIDEBAR_PEEK_GRACE_MS = 300;
 /** Spring-back duration when a drag ends outside the width bounds. */
 export const SIDEBAR_SETTLE_MS = 300;
 /** Duration of the sidebar's open and close slide, matching its `duration-200` transition. */

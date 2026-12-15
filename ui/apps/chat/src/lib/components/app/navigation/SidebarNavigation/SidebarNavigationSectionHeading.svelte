@@ -35,8 +35,9 @@
      shows on hover, and stays while the section is folded so a folded
      section still reads as one -->
 <!-- dragging the title moves the whole section among the others -->
+<!-- its trailing menu ends where a row's does, by the row's own side padding -->
 <div
-	class="group/heading flex h-8 min-w-0 shrink-0 items-center gap-0.5 pr-1 text-body-sm font-semibold text-foreground max-md:h-9 max-md:text-body max-md:font-medium max-md:text-muted-foreground {highlighted
+	class="group/heading flex h-8 min-w-0 shrink-0 items-center gap-0.5 pr-1 md:pr-2 text-body-sm font-semibold text-foreground max-md:h-9 max-md:text-body max-md:font-medium max-md:text-muted-foreground {highlighted
 		? 'text-foreground'
 		: ''} {className}"
 >
