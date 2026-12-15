@@ -227,6 +227,7 @@ struct mtmd_hparams {
     int32_t mimi_downsample   = 0;      // encoder frame rate / model frame rate
     int32_t mimi_tfm_context  = 0;      // attention window of the mimi transformers, in frames
     int32_t flow_n_step       = 1;      // lsd_decode steps
+    bool    flow_time_rms_norm = false; // phonon: plain RMSNorm at the end of the time embedding
 
     // qwen3tts code2wav
     int32_t wav_tfm_n_layer      = 0;
@@ -1049,6 +1050,7 @@ struct mtmd_snake_vae {
     snake         post;
     ggml_tensor * out_w     = nullptr;
     ggml_tensor * out_b     = nullptr; // optional
+    bool out_pad = false; // ConvTranspose1d output_padding = stride % 2 (higgs audio v2)
 
     // output samples per latent frame
     int64_t ratio() const {
@@ -1095,6 +1097,74 @@ struct mtmd_music3 {
     ggml_tensor * proj_out_w = nullptr;
     ggml_tensor * post_w     = nullptr; // k = 1 conv, residual
     std::vector<mtmd_layer> dit;
+};
+
+// reverb gen: code tables and heads, the codec decoder is mtmd_model::snake_vae
+// reverb spkenc: DAC encoder, HuBERT (mtmd_model::layers), semantic encoder, RVQ
+struct mtmd_reverb {
+    ggml_tensor * code_embd = nullptr; // [n_embd, n_codes, n_codebooks]
+    ggml_tensor * code_head = nullptr;
+    ggml_tensor * rvq_w     = nullptr; // codes -> decoder latent, [n_latent, n_codebooks * 1024]
+    ggml_tensor * rvq_b     = nullptr;
+
+    struct res_unit {
+        ggml_tensor * snake1_alpha = nullptr;
+        ggml_tensor * snake1_beta  = nullptr;
+        ggml_tensor * conv1_w      = nullptr;
+        ggml_tensor * conv1_b      = nullptr;
+        ggml_tensor * snake2_alpha = nullptr;
+        ggml_tensor * snake2_beta  = nullptr;
+        ggml_tensor * conv2_w      = nullptr;
+        ggml_tensor * conv2_b      = nullptr;
+    };
+    struct enc_block {
+        std::vector<res_unit> res;
+        ggml_tensor * snake_alpha = nullptr;
+        ggml_tensor * snake_beta  = nullptr;
+        ggml_tensor * down_w      = nullptr; // k = 2 * stride
+        ggml_tensor * down_b      = nullptr;
+    };
+    ggml_tensor * enc_in_w = nullptr;
+    ggml_tensor * enc_in_b = nullptr;
+    std::vector<enc_block> enc;
+    ggml_tensor * enc_post_alpha = nullptr;
+    ggml_tensor * enc_post_beta  = nullptr;
+    ggml_tensor * enc_out_w      = nullptr;
+    ggml_tensor * enc_out_b      = nullptr;
+
+    // HuBERT
+    ggml_tensor * resample_w = nullptr; // 24 kHz -> 16 kHz
+    std::vector<ggml_tensor *> fe_w;    // feature extractor convs
+    ggml_tensor * fe_norm_w  = nullptr; // first conv only, one group per channel
+    ggml_tensor * fe_norm_b  = nullptr;
+    ggml_tensor * fp_norm_w  = nullptr;
+    ggml_tensor * fp_norm_b  = nullptr;
+    ggml_tensor * fp_w       = nullptr;
+    ggml_tensor * fp_b       = nullptr;
+    ggml_tensor * pos_conv_w = nullptr; // grouped, [IC / G, OC / G, G, K]
+    ggml_tensor * pos_conv_b = nullptr;
+    ggml_tensor * norm_w     = nullptr;
+    ggml_tensor * norm_b     = nullptr;
+
+    // semantic encoder, ELU convs without bias
+    struct sem_block {
+        std::vector<std::pair<ggml_tensor *, ggml_tensor *>> res; // conv1 (k = 3), conv2 (k = 1)
+        ggml_tensor * conv_w = nullptr;
+        ggml_tensor * conv_b = nullptr;
+    };
+    ggml_tensor * sem_in_w = nullptr;
+    std::vector<sem_block> sem;
+
+    ggml_tensor * fc_w = nullptr;
+    ggml_tensor * fc_b = nullptr;
+
+    struct vq {
+        ggml_tensor * in_w     = nullptr;
+        ggml_tensor * in_b     = nullptr;
+        ggml_tensor * codebook = nullptr; // [codebook_dim, 1024]
+        ggml_tensor * out      = nullptr; // entry through out_proj, [n_latent, 1024]
+    };
+    std::vector<vq> rvq;
 };
 
 // voxcpm2: LocEnc, LocDiT projections, FSQ, residual LM fusion, stop head and the causal AudioVAE
@@ -1456,7 +1526,8 @@ struct mtmd_model {
     mtmd_yue2 yue2;
     mtmd_voxcpm2 voxcpm2;
     mtmd_music3 music3;
-    mtmd_snake_vae snake_vae; // yue2, minimax_music3
+    mtmd_reverb reverb;
+    mtmd_snake_vae snake_vae; // yue2, minimax_music3, reverb
     mtmd_tiny_voca tiny_voca;
 
     // pocket-tts: SEANet stack, shared by the encoder (speaker path) and the decoder (gen path)
@@ -1474,6 +1545,7 @@ struct mtmd_model {
     ggml_tensor * gen_out_eos_w   = nullptr;
     ggml_tensor * gen_out_eos_b   = nullptr;
     ggml_tensor * gen_input_lin_w = nullptr; // latent -> backbone embd
+    ggml_tensor * gen_input_lin_b = nullptr; // phonon: constant condition of the audio latent rows
     ggml_tensor * gen_emb_mean    = nullptr;
     ggml_tensor * gen_emb_std     = nullptr;
     ggml_tensor * gen_quant_out_w = nullptr; // latent -> decoder dim

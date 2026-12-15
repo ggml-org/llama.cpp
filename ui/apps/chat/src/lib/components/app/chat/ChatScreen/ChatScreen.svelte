@@ -9,8 +9,7 @@
 		ChatScreenDragOverlay,
 		ChatScreenForm,
 		ChatScreenServerError,
-		ChatScreenStreamResumeStatus,
-		ServerLoadingSplash
+		ChatScreenStreamResumeStatus
 	} from '#lib/components/app/index.ts';
 	import {
 		CHAT_FORM_BOTTOM_OFFSET,
@@ -41,6 +40,7 @@
 		settingsStore,
 		uiStore
 	} from '#lib/stores/index.ts';
+	import type { DatabaseMessageExtra } from '#lib/types/index.ts';
 	import { parseFilesToMessageExtras } from '#lib/utils/browser-only.ts';
 	import { disableScrollHandling, onNavigate } from '$app/navigation';
 	import { page } from '$app/state';
@@ -65,8 +65,7 @@
 	let formWrapper: HTMLElement | undefined = $state();
 	let chatScreenForm: ChatScreenForm | undefined = $state();
 	let activeErrorDialog = $derived(chatStore.errorDialogState);
-	let isServerLoading = $derived(serverStore.loading);
-	let hasPropsError = $derived(!!serverStore.error);
+	let hasPropsError = $derived(!!serverStore.error && !serverStore.isConnecting);
 	let isCurrentConversationLoading = $derived(chatStore.isLoading || chatStore.isStreaming());
 	let chatFormBottomPosition = $derived.by(() => {
 		if (!deviceStore.isMobile) return CHAT_FORM_BOTTOM_OFFSET.desktop;
@@ -116,19 +115,27 @@
 		showDeleteDialog = false;
 	}
 
-	async function handleSendMessage(message: string, files?: ChatUploadedFile[]): Promise<boolean> {
+	async function handleSendMessage(
+		message: string,
+		files?: ChatUploadedFile[],
+		attachments?: DatabaseMessageExtra[]
+	): Promise<boolean> {
 		// before the cleared form collapses: it fades into the conversation from the bottom
 		isFormHeldAtBottom = isEmpty && uiStore.isComposerExpanded;
 
 		try {
-			return await sendMessage(message, files);
+			return await sendMessage(message, files, attachments);
 		} finally {
 			// the send failed or was refused: the new chat stays, and so may the centering
 			if (isEmpty) isFormHeldAtBottom = false;
 		}
 	}
 
-	async function sendMessage(message: string, files?: ChatUploadedFile[]): Promise<boolean> {
+	async function sendMessage(
+		message: string,
+		files?: ChatUploadedFile[],
+		attachments: DatabaseMessageExtra[] = []
+	): Promise<boolean> {
 		const plainFiles = files ? $state.snapshot(files) : undefined;
 		const result = plainFiles
 			? await parseFilesToMessageExtras(plainFiles, activeModel.activeModelId ?? undefined)
@@ -159,8 +166,10 @@
 			stick.glideToBottom();
 		}
 
+		const extras = [...attachments, ...(result?.extras ?? [])];
+
 		try {
-			await chatStore.sendMessage(message, result?.extras);
+			await chatStore.sendMessage(message, extras.length > 0 ? extras : undefined);
 		} finally {
 			// the send ended without its message landing (it failed or was aborted)
 			if (sendLanding && landing === sendLanding) {
@@ -316,125 +325,119 @@
 
 <svelte:window onkeydown={handleKeydown} onscroll={() => stick.handleScroll()} />
 
-{#if isServerLoading}
-	<ServerLoadingSplash />
-{:else}
-	<div
-		style:--chat-form-bottom-position={chatFormBottomPosition}
-		style:--chat-form-side-inset={chatFormSideInset}
-		class={[
-			'chat-screen flex grow flex-col min-h-[calc(100dvh-1rem)] md:min-h-[calc(100dvh-var(--chat-tabs-offset,0px))] px-4 md:py-0 pt-(--page-top) pb-48',
-			// a chat's form row reaches the window's bottom (it pads itself, see ChatForm). By where
-			// the form is drawn, not by the route: that changes while the form is still in view
-			isFormCentered ? 'md:pb-4' : 'md:pb-0',
-			// the lifted form's row hangs below it; measured from the sticky form's place at the
-			// bottom, it would make an empty page scroll
-			isFormLifted && 'md:overflow-y-clip'
-		]}
-		ondragenter={dragAndDrop.dragHandlers.dragenter}
-		ondragleave={dragAndDrop.dragHandlers.dragleave}
-		ondragover={dragAndDrop.dragHandlers.dragover}
-		ondrop={dragAndDrop.dragHandlers.drop}
-		role="main"
-	>
-		<!-- a phone pins the gauge to the top right, across from the menu toggle; like the toggle,
+<div
+	style:--chat-form-bottom-position={chatFormBottomPosition}
+	style:--chat-form-side-inset={chatFormSideInset}
+	class={[
+		'chat-screen flex grow flex-col min-h-[calc(100dvh-1rem)] md:min-h-[calc(100dvh-var(--titlebar-area-height)-var(--chat-tabs-offset,0px))] px-4 md:py-0 pt-(--page-top) pb-48',
+		// a chat's form row reaches the window's bottom (it pads itself, see ChatForm). By where
+		// the form is drawn, not by the route: that changes while the form is still in view
+		isFormCentered ? 'md:pb-4' : 'md:pb-0',
+		// the lifted form's row hangs below it; measured from the sticky form's place at the
+		// bottom, it would make an empty page scroll
+		isFormLifted && 'md:overflow-y-clip'
+	]}
+	ondragenter={dragAndDrop.dragHandlers.dragenter}
+	ondragleave={dragAndDrop.dragHandlers.dragleave}
+	ondragover={dragAndDrop.dragHandlers.dragover}
+	ondrop={dragAndDrop.dragHandlers.drop}
+	role="main"
+>
+	<!-- a phone pins the gauge to the top right, across from the menu toggle; like the toggle,
 		     it steps aside while the expanded chat form covers the screen and its collapse key -->
-		{#if deviceStore.isMobile && showContextGauge.current && !uiStore.isComposerExpanded}
-			<div transition:fade={{ duration: CHAT_FORM_CHROME_FADE_MS }}>
-				<ChatFormContextGauge
-					class="sidebar-reveal-pin-top fixed top-(--corner-control-top) right-4 z-20"
-					corner
-				/>
-			</div>
-		{/if}
-
-		<!-- a phone's chat shows its title and working directory between the corner keys; a new
-		     chat has neither yet, and offers the directory in the + menu instead. Like the keys,
-		     it steps aside while the expanded chat form covers the screen -->
-		{#if deviceStore.isMobile && page.params.id && !uiStore.isComposerExpanded}
-			<div transition:fade={{ duration: CHAT_FORM_CHROME_FADE_MS }}>
-				<ChatScreenMobileHeader
-					onWorkingDirectoryClick={() => chatScreenForm?.openWorkingDirectoryPicker()}
-				/>
-			</div>
-		{/if}
-
-		{#if !isEmpty}
-			<ChatMessages
-				messages={conversationsStore.activeMessages}
-				onMessagesReady={handleMessagesReady}
-			/>
-		{/if}
-
-		<!-- the scroll anchor that keeps the page at its bottom, see createStickToBottom -->
-		<div bind:this={stickPin} aria-hidden="true" class="stick-to-bottom-pin"></div>
-
-		<div
-			bind:this={formWrapper}
-			style:--chat-form-resize-ease={isFormLifted ? CHAT_FORM_EASE_OUT : undefined}
-			style:padding-top="var(--chat-form-padding-top)"
-			class={[
-				// moves between the centered and bottom positions with a fade (see moveForm), at
-				// the same height in the page, so the messages never shift
-				'group/chat-form-host pointer-events-none md:sticky fixed mt-auto max-md:z-10',
-				// a phone holds it in place on screen while the page is slid aside
-				deviceStore.isMobile && 'sidebar-reveal-pin-bottom',
-				// on a phone the expanded form is a sheet: flush with the screen's sides and bottom
-				uiStore.isComposerExpanded
-					? 'bottom-0 right-0 left-0'
-					: deviceStore.isStandalone
-						? 'bottom-6 right-4 left-4'
-						: deviceStore.isIOSSafari
-							? 'bottom-2 left-2 right-2'
-							: 'bottom-3 right-2 left-2',
-				// Lifted on a new chat until the resting card's top edge is on the screen's middle,
-				// by its sticky bottom offset and not a translate, which a quick reversal starts a
-				// frame ahead of the card's height
-				isFormLifted && 'md:[--chat-form-drop:calc(50dvh-1rem-var(--chat-form-resting-height))]',
-				isFormLifted && !uiStore.isComposerExpanded
-					? 'md:bottom-[calc(var(--chat-form-drop)+1rem)]'
-					: // the row under the form reaches the bottom and pads itself (see ChatForm)
-						'md:bottom-0',
-				!isFormMoving &&
-					'transition-[left,right,bottom] duration-400 ease-[var(--chat-form-resize-ease,cubic-bezier(0.3,1.12,0.5,1))] max-md:transition-none motion-reduce:transition-none'
-			]}
-			data-chat-form-lifted={isFormLifted || undefined}
-		>
-			<ChatScreenGreeting
-				faded={uiStore.isComposerExpanded}
-				instant={deviceStore.isMobile}
-				isEmpty={isFormLifted}
-			/>
-
-			<ChatScreenServerError />
-
-			{#if page.params.id}
-				<ChatScreenStreamResumeStatus />
-			{/if}
-
-			<div class="pointer-events-none flex flex-col gap-6 items-center w-full">
-				{#if stick.farFromBottom && page.route.id === ROUTES.CHAT && page.params.id}
-					<ChatScreenActionScrollDown onclick={() => stick.scrollToBottom('smooth')} />
-				{/if}
-			</div>
-
-			<ChatScreenForm
-				bind:this={chatScreenForm}
-				bind:uploadedFiles={fileUpload.uploadedFiles}
-				class="pointer-events-auto conversation-chat-form"
-				disabled={hasPropsError || chatStore.isEditing()}
-				isAttaching={fileUpload.isReadingMention}
-				isLoading={isCurrentConversationLoading}
-				onFileMention={fileUpload.handleFileMention}
-				onFileRemove={fileUpload.handleFileRemove}
-				onFileUpload={fileUpload.handleFileUpload}
-				onMessageChange={fileUpload.syncFileMentions}
-				onSend={handleSendMessage}
-				onStop={() => chatStore.stopGeneration()}
+	{#if deviceStore.isMobile && showContextGauge.current && !uiStore.isComposerExpanded}
+		<div transition:fade={{ duration: CHAT_FORM_CHROME_FADE_MS }}>
+			<ChatFormContextGauge
+				class="sidebar-reveal-pin-top fixed top-(--corner-control-top) right-4 z-20"
+				corner
 			/>
 		</div>
+	{/if}
+
+	<!-- a phone's chat shows its title and working directory between the corner keys; a new
+		     chat has neither yet, and offers the directory in the + menu instead. Like the keys,
+		     it steps aside while the expanded chat form covers the screen -->
+	{#if deviceStore.isMobile && page.params.id && !uiStore.isComposerExpanded}
+		<div transition:fade={{ duration: CHAT_FORM_CHROME_FADE_MS }}>
+			<ChatScreenMobileHeader
+				onWorkingDirectoryClick={() => chatScreenForm?.openWorkingDirectoryPicker()}
+			/>
+		</div>
+	{/if}
+
+	{#if !isEmpty}
+		<ChatMessages
+			messages={conversationsStore.activeMessages}
+			onMessagesReady={handleMessagesReady}
+		/>
+	{/if}
+
+	<!-- the scroll anchor that keeps the page at its bottom, see createStickToBottom -->
+	<div bind:this={stickPin} aria-hidden="true" class="stick-to-bottom-pin"></div>
+
+	<div
+		bind:this={formWrapper}
+		style:--chat-form-resize-ease={isFormLifted ? CHAT_FORM_EASE_OUT : undefined}
+		style:padding-top="var(--chat-form-padding-top)"
+		class={[
+			// moves between the centered and bottom positions with a fade (see moveForm), at
+			// the same height in the page, so the messages never shift
+			'group/chat-form-host pointer-events-none md:sticky fixed mt-auto max-md:z-10',
+			// the opening fade (see useAppOpen) takes the form and the greeting as one
+			'app-open-fade',
+			// a phone holds it in place on screen while the page is slid aside
+			deviceStore.isMobile && 'sidebar-reveal-pin-bottom',
+			// on a phone the expanded form is a sheet: flush with the screen's sides and bottom
+			uiStore.isComposerExpanded
+				? 'bottom-0 right-0 left-0'
+				: deviceStore.isStandalone
+					? 'bottom-6 right-4 left-4'
+					: deviceStore.isIOSSafari
+						? 'bottom-2 left-2 right-2'
+						: 'bottom-3 right-2 left-2',
+			// Lifted on a new chat until the resting card's top edge is on the screen's middle,
+			// by its sticky bottom offset and not a translate, which a quick reversal starts a
+			// frame ahead of the card's height
+			isFormLifted && 'md:[--chat-form-drop:calc(50dvh-1rem-var(--chat-form-resting-height))]',
+			isFormLifted && !uiStore.isComposerExpanded
+				? 'md:bottom-[calc(var(--chat-form-drop)+1rem)]'
+				: // the row under the form reaches the bottom and pads itself (see ChatForm)
+					'md:bottom-0',
+			!isFormMoving &&
+				'transition-[left,right,bottom] duration-400 ease-[var(--chat-form-resize-ease,cubic-bezier(0.3,1.12,0.5,1))] max-md:transition-none motion-reduce:transition-none'
+		]}
+		data-chat-form-lifted={isFormLifted || undefined}
+	>
+		<ChatScreenGreeting faded={uiStore.isComposerExpanded} isEmpty={isFormLifted} />
+
+		<ChatScreenServerError />
+
+		{#if page.params.id}
+			<ChatScreenStreamResumeStatus />
+		{/if}
+
+		<div class="pointer-events-none flex flex-col gap-6 items-center w-full">
+			{#if stick.farFromBottom && page.route.id === ROUTES.CHAT && page.params.id}
+				<ChatScreenActionScrollDown onclick={() => stick.scrollToBottom('smooth')} />
+			{/if}
+		</div>
+
+		<ChatScreenForm
+			bind:this={chatScreenForm}
+			bind:uploadedFiles={fileUpload.uploadedFiles}
+			class="pointer-events-auto conversation-chat-form"
+			disabled={hasPropsError || chatStore.isEditing()}
+			isAttaching={fileUpload.isReadingMention}
+			isLoading={isCurrentConversationLoading}
+			onFileMention={fileUpload.handleFileMention}
+			onFileRemove={fileUpload.handleFileRemove}
+			onFileUpload={fileUpload.handleFileUpload}
+			onMessageChange={fileUpload.syncFileMentions}
+			onSend={handleSendMessage}
+			onStop={() => chatStore.stopGeneration()}
+		/>
 	</div>
-{/if}
+</div>
 
 <ChatScreenDialogsAndAlerts
 	{activeErrorDialog}
