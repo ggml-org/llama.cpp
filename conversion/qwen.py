@@ -1002,6 +1002,13 @@ class DFlashModel(Qwen3Model):
         feature_source = dflash_config.get(
             "feature_source", dflash_config.get("feature_tap_mode", dflash_config.get("qwen4_hc_tap"))
         )
+        if feature_source is None and self.target_model_dir is not None:
+            # drafts published for Qwen4Exp targets without a declaration, RadixArk and its derivatives,
+            # were trained on the attention input
+            target_hparams = ModelBase.load_hparams(self.target_model_dir, False)
+            target_cls = ModelBase.from_model_architecture(get_model_architecture(target_hparams, ModelType.TEXT))
+            if target_cls.model_arch == gguf.MODEL_ARCH.QWEN4EXP:
+                feature_source = "attn_mix"
         if feature_source is not None:
             if feature_source not in DFLASH_FEATURE_SOURCES:
                 raise ValueError(f"DFlash: unknown feature_source {feature_source!r}")

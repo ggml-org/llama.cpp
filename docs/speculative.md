@@ -109,7 +109,7 @@ See:
 ### Layer-input source on hyper-connection targets
 
 On `qwen4exp` a drafter can be fed either the mean of the residual streams (the default, what llama.cpp has always used) or the mixed stream the layer's attention reads: a drafter is trained on one of them, and the wrong one costs acceptance.
-The draft selects it with the string key `dflash.target.feature_source` (`mean` or `attn_mix`); the converter writes it from `feature_source`, `feature_tap_mode` or `qwen4_hc_tap` in the draft's `dflash_config`.
+The draft selects it with the string key `dflash.target.feature_source` (`mean` or `attn_mix`); the converter writes it from `feature_source`, `feature_tap_mode` or `qwen4_hc_tap` in the draft's `dflash_config`, and `attn_mix` for a Qwen4Exp target when none of them is present.
 Without the key, a start-up self-test measures both sources on a built-in text and keeps the mean unless one is clearly better; the result is logged as `DFlash feature source for this draft`.
 
 ### DSpark (`draft-dspark`)
