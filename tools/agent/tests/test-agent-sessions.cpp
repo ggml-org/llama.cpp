@@ -46,8 +46,20 @@ int main() {
     std::condition_variable cv;
     bool finish = false;
     inference.Post("/v1/chat/completions", [&](const httplib::Request & req, httplib::Response & res) {
-        auto msgs = json::parse(req.body).at("messages");
-        if (msgs.back().at("content") == "search") {
+        auto body = json::parse(req.body);
+        auto msgs = body.at("messages");
+        if (msgs.back().at("content") == "summarize now") {
+            CHECK(!body.contains("tools") && msgs.size() == 3 && msgs[0]["role"] == "system");
+            res.set_content("data: {\"choices\":[{\"delta\":{\"content\":\"saved summary\"}}]}\n\n", "text/event-stream");
+        } else if (msgs.back().at("content") == "after summary") {
+            CHECK(msgs.size() == 4 && msgs[0]["role"] == "system" && msgs[2]["content"] == "short");
+            CHECK(msgs[1]["content"].get<std::string>().find("saved summary") != std::string::npos);
+            res.set_content("data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\n", "text/event-stream");
+        } else if (msgs.back().at("content").is_string() && msgs.back().at("content").get<std::string>().size() == 1000) {
+            CHECK(body.at("temperature") == 0.3 && !body.contains("tools"));
+            res.set_content("data: {\"choices\":[{\"delta\":{\"content\":\"short\"}}],\"timings\":{\"n_ctx\":1000,\"prompt_n\":800,\"predicted_n\":1}}\n\n", "text/event-stream");
+        } else if (msgs.back().at("content") == "search") {
+            CHECK(body.at("tools").size() == 2 && body.at("top_k") == 8);
             json calls = json::array({
                 {{"index", 0}, {"id", "search"}, {"type", "function"},
                  {"function", {{"name", "search_chat"}, {"arguments", R"({"query":"ANSWER"})"}}}},
@@ -56,7 +68,10 @@ int main() {
             });
             json chunk = {{"choices", {{{"delta", {{"tool_calls", calls}}}, {"finish_reason", "tool_calls"}}}}};
             res.set_content("data: " + chunk.dump() + "\n\n", "text/event-stream");
+        } else if (msgs.back().at("role") == "tool" && msgs.back().at("tool_call_id") == "call1") {
+            res.set_content("data: {\"choices\":[{\"delta\":{\"content\":\"finished\"}}]}\n\n", "text/event-stream");
         } else if (msgs.back().at("role") == "tool") {
+            CHECK(body.at("tools").size() == 2 && body.at("top_k") == 8);
             auto matches = json::parse(msgs.at(msgs.size() - 2).at("content").get<std::string>());
             CHECK(matches.size() == 1 && matches[0]["excerpt"] == "new answer");
             auto time = json::parse(msgs.back().at("content").get<std::string>());
@@ -178,8 +193,40 @@ int main() {
         auto current = reader.call("session.create", {{"title", "answer"}}).at("id");
         reader.call("session.create", {{"system", "answer"}});
         reader.call("session.subscribe", {{"session", current}});
-        reader.call("session.send", {{"session", current}, {"content", "search"}});
+        reader.call("session.send", {{"session", current}, {"content", "search"}, {"tools", {"search_chat", "get_datetime"}}, {"sampling", {{"top_k", 8}}}});
         CHECK(reader.next("done").at("reason") == "complete");
+    }
+    json image = {{"type", "image_url"}, {"image_url", {{"url", "data:image/png;base64,AA=="}}}};
+    std::string compact;
+    {
+        agent_native_sessions sessions(params, dir.string());
+        test_client a{sessions};
+        other = a.call("session.create").at("id");
+        a.call("session.subscribe", {{"session", other}});
+        a.call("session.send", {{"session", other}, {"content", {image}}});
+        auto request = a.next("permission");
+        a.call("session.permission", {{"session", other}, {"id", request.at("id")}, {"option", "reject_always"}});
+        a.next("done");
+        compact = a.call("session.create", {{"system", "test"}, {"compaction_prompt", "summarize now"}}).at("id");
+        a.call("session.subscribe", {{"session", compact}});
+        a.call("session.send", {{"session", compact}, {"content", std::string(1000, 'x')}, {"sampling", {{"temperature", 0.3}}}, {"tools", json::array()}});
+        a.next("done");
+        CHECK(json::parse(std::ifstream(dir / compact / "metadata.json")).at("seq") == 4);
+    }
+    {
+        agent_native_sessions sessions(params, dir.string());
+        test_client a{sessions};
+        a.call("session.subscribe", {{"session", compact}});
+        a.call("session.update", {{"session", compact}, {"auto_compact", false}});
+        a.call("session.send", {{"session", compact}, {"content", "after summary"}});
+        a.next("done");
+        a.call("session.subscribe", {{"session", other}});
+        a.call("session.send", {{"session", other}, {"content", {image}}});
+        a.next("done");
+        CHECK(!fs::exists(dir / "no"));
+        a.call("session.permissions.reset", {{"session", other}});
+        a.call("session.send", {{"session", other}, {"content", {image}}});
+        CHECK(a.next("permission").at("args").at("path") == "no");
     }
     inference.stop();
     listener.join();

@@ -3046,7 +3046,62 @@ struct agent_native::impl {
     }
 
     using history = std::vector<std::shared_ptr<const std::string>>;
-    std::map<int, history> histories;
+    struct context {
+        history messages;
+        std::vector<size_t> starts;
+        size_t prefix = 0;
+        size_t measured = 0;
+        bool pending_user = false;
+
+        void add(const std::string & role, std::string text) {
+            pending_user = role == "user";
+            if (role == "system") {
+                ++prefix;
+            } else if (role != "tool") {
+                starts.push_back(messages.size());
+            }
+            messages.push_back(std::make_shared<const std::string>(std::move(text)));
+            if (role == "assistant") {
+                measured = messages.size();
+            }
+        }
+
+        size_t cut(size_t kept) const {
+            return kept ? starts.at(starts.size() - kept) : messages.size();
+        }
+
+        json stats() const {
+            std::vector<int64_t> steps;
+            int64_t used = 0, extra = 0;
+            for (size_t i = 0; i < messages.size(); ++i) {
+                if (steps.size() < starts.size() && starts[steps.size()] == i) {
+                    steps.push_back(0);
+                }
+                auto tokens = (messages[i]->size() + 3) / 4;
+                used += tokens;
+                if (i >= measured) {
+                    extra += tokens;
+                }
+                if (!steps.empty()) {
+                    steps.back() += tokens;
+                }
+            }
+            return {{"steps", steps}, {"used", used}, {"extra", extra}, {"pending_user", pending_user}};
+        }
+
+        void compact(size_t kept, const std::string & summary) {
+            auto end = cut(kept);
+            messages.erase(messages.begin() + prefix, messages.begin() + end);
+            auto framed = "This conversation was compacted. Summary of the earlier exchange:\n\n" + summary;
+            messages.insert(messages.begin() + prefix, std::make_shared<const std::string>(json{{"role", "user"}, {"content", framed}}.dump_safe()));
+            starts.erase(starts.begin(), starts.end() - kept);
+            for (auto & index : starts) {
+                index = index - end + prefix + 1;
+            }
+            measured = 0;
+        }
+    };
+    std::map<int, context> histories;
 
     void append(const agent_ev_out & out) {
         const auto ev = json::parse(out.json);
@@ -3068,7 +3123,7 @@ struct agent_native::impl {
                 message["tool_calls"] = ev.at("tool_calls");
             }
         }
-        histories[out.sess].push_back(std::make_shared<const std::string>(message.dump_safe()));
+        histories[out.sess].add(message.at("role").get<std::string>(), message.dump_safe());
     }
 
     std::mutex              mu;
@@ -3347,21 +3402,27 @@ std::string agent_native::tools_json() const {
 }
 
 void agent_native::set_history(int32_t sess, std::string messages) {
-    const auto first = messages.find_first_not_of(" \t\r\n");
-    const auto last  = messages.find_last_not_of(" \t\r\n");
-    if (first == std::string::npos || messages[first] != '[' || messages[last] != ']' || !nlohmann::json::accept(messages)) {
+    auto items = nlohmann::json::parse(messages);
+    if (!items.is_array()) {
         throw std::invalid_argument("expected a JSON array of messages");
     }
+    p->histories[sess] = {};
+    for (const auto & message : items) {
+        restore_message(sess, message);
+    }
+}
+
+void agent_native::restore_message(int32_t sess, const nlohmann::json & message) {
     auto & history = p->histories[sess];
-    history.clear();
-    if (messages.find_first_not_of(" \t\r\n", first + 1) != last) {
-        messages[first] = messages[last] = ' ';
-        history.push_back(std::make_shared<const std::string>(std::move(messages)));
+    if (message.contains("compaction_kept")) {
+        history.compact(message.at("compaction_kept"), message.at("content"));
+    } else {
+        history.add(message.at("role"), message.dump());
     }
 }
 
 const std::string & agent_native::last_message(int32_t sess) const {
-    const auto & messages = p->histories.at(sess);
+    const auto & messages = p->histories.at(sess).messages;
     return *messages.at(messages.size() - 1);
 }
 
@@ -3374,8 +3435,30 @@ void agent_native::run(const std::function<void(const agent_ev_out &)> & on_outp
         p->reap();
         while (const agent_ev_out * o = agent_tick(p->ctx)) {
             switch (o->type) {
+                case AGENT_EV_OUT_TYPE_CONTEXT_REQ: {
+                    auto stats = p->histories[o->sess].stats();
+                    p->push_answer(AGENT_EV_INP_TYPE_CONTEXT, o->id, &stats);
+                    break;
+                }
+                case AGENT_EV_OUT_TYPE_COMPACTED: {
+                    auto result = json::parse(o->json);
+                    p->histories[o->sess].compact(result.at("kept").get<size_t>(), result.at("content").get<std::string>());
+                    on_output(*o);
+                    break;
+                }
+                case AGENT_EV_OUT_TYPE_COMPACT_REQ:
                 case AGENT_EV_OUT_TYPE_INF_REQ: {
-                    p->start(o->id, [this, id = o->id, body = std::string(o->json), messages = p->histories[o->sess]](const std::atomic<bool> & stop) mutable {
+                    auto & history = p->histories[o->sess];
+                    auto messages = history.messages;
+                    auto body = std::string(o->json);
+                    if (o->type == AGENT_EV_OUT_TYPE_COMPACT_REQ) {
+                        auto plan = json::parse(body);
+                        messages.resize(history.cut(plan.at("kept").get<size_t>()));
+                        json instruction = {{"role", "user"}, {"content", plan.at("prompt")}};
+                        messages.push_back(std::make_shared<const std::string>(instruction.dump_safe()));
+                        body = json{{"model", plan.at("model")}, {"stream", true}}.dump_safe();
+                    }
+                    p->start(o->id, [this, id = o->id, body = std::move(body), messages = std::move(messages)](const std::atomic<bool> & stop) mutable {
                         p->inference(id, std::move(body), messages, stop);
                     });
                     break;

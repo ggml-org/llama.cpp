@@ -11,7 +11,12 @@ export enum AgentInput {
 	UI_ANSWER = 9,
 	INBOX_ADD = 10,
 	INBOX_CANCEL = 11,
-	INBOX_UPDATE = 12
+	INBOX_UPDATE = 12,
+	PERMISSIONS_RESET = 13,
+	COMPACT_PLAN = 14,
+	COMPACT = 15,
+	CONTEXT = 16,
+	AUTO_COMPACT = 17
 }
 
 export enum AgentOutput {
@@ -20,6 +25,9 @@ export enum AgentOutput {
 	UI_REQ = 2,
 	CLOSE = 3,
 	INPUT_ERROR = 4,
+	COMPACT_PLAN = 5,
+	CONTEXT_REQ = 6,
+	COMPACT_REQ = 7,
 	TURN_START = 16,
 	TURN_END = 17,
 	TEXT = 18,
@@ -38,5 +46,6 @@ export enum AgentOutput {
 	INBOX_DELIVERED = 31,
 	INBOX_CANCELLED = 32,
 	INBOX_UPDATED = 33,
-	FREED = 34
+	FREED = 34,
+	COMPACTED = 35
 }

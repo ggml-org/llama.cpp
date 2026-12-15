@@ -17,6 +17,7 @@ struct cli_agent {
     cli_agent(const cli_client & client, const common_params & params) : client(client), params(params) {}
 
     void reset();
+    void compact(const std::string & option);
     bool resume(std::string selection);
     void send(const common_json & content, std::string & text, std::string & reasoning);
 };

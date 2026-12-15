@@ -452,6 +452,7 @@ int cli_context::run() {
     if (agent) {
         banner += "  /new                start a new agent session\n";
         banner += "  /resume [id|number] continue a saved session\n";
+        banner += "  /compact [on|off]  summarize now or toggle automatic compaction\n";
     } else {
         banner += "  /regen              regenerate the last response\n";
         banner += "  /clear              clear the chat history\n";
@@ -546,6 +547,14 @@ int cli_context::run() {
         // process commands
         if (string_starts_with(buffer, "/exit")) {
             break;
+        } else if (agent && (buffer == "/compact" || string_starts_with(buffer, "/compact "))) {
+            try {
+                agent->compact(string_strip(buffer.substr(8)));
+            } catch (const std::exception & e) {
+                cli_context::interrupted().store(false);
+                ui::show_error(e.what());
+            }
+            continue;
         } else if (agent && (buffer == "/new" || buffer == "/clear" || buffer == "/resume" || string_starts_with(buffer, "/resume "))) {
             try {
                 if (string_starts_with(buffer, "/resume")) {

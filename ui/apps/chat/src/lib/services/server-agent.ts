@@ -3,6 +3,7 @@ import type { DatabaseMessage } from '#lib/types/database.js';
 import { serverUrl } from '#lib/utils/server-config.ts';
 
 export interface SessionMetadata {
+	auto_compact?: boolean;
 	id: string;
 	head: string;
 	title: string;
@@ -20,6 +21,7 @@ export interface SessionRecord {
 	timestamp: number;
 	synthetic: boolean;
 	message: {
+		compaction_kept?: number;
 		role: DatabaseMessage['role'];
 		content?: string | { text?: string; image_url?: { url: string } }[];
 		tool_calls?: ToolCall[];

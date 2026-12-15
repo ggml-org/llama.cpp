@@ -19,6 +19,7 @@ import {
 	SYSTEM_MESSAGE_PLACEHOLDER,
 	TITLE_GENERATION
 } from '#lib/constants/index.ts';
+import { AgentInput, AgentOutput } from '#lib/enums/agent-core.enums.ts';
 import {
 	ErrorDialogType,
 	MessageRole,
@@ -27,6 +28,7 @@ import {
 	StreamConnectionState
 } from '#lib/enums/index.ts';
 import { extensions } from '#lib/extensions/index.ts';
+import { createAgentCore } from '#lib/services/agent-core.ts';
 import { ChatService } from '#lib/services/chat.service.ts';
 import { DatabaseService } from '#lib/services/database.service.ts';
 // direct imports between stores, not via the barrel, to avoid circular deps
@@ -54,10 +56,10 @@ import type {
 	DatabaseMessageExtra,
 	ErrorDialogState
 } from '#lib/types/index.ts';
+import { stepStarts } from '#lib/utils/compaction.ts';
 import {
 	canCompactMessages,
 	compactionCut,
-	compactionThreshold,
 	contextTokensOf,
 	estimateTokens,
 	filterByLeafNodeId,
@@ -69,7 +71,6 @@ import {
 	keptSteps,
 	normalizeModelName,
 	overflowKeptSteps,
-	shouldAutoCompact,
 	sliceAtLastCompaction,
 	timingsTokens,
 	toolActivityOf
@@ -121,6 +122,13 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 		return chatActivityStore;
 	}
 
+	get autoCompactEnabled(): boolean {
+		return (
+			conversationsStore.activeConversation?.autoCompact ??
+			settingsStore.config[SETTINGS_KEYS.AGENTIC_AUTO_COMPACT] === true
+		);
+	}
+
 	/** Processing state, composed here so consumers have a single chat scope. */
 	get processing() {
 		return chatProcessingStore;
@@ -145,7 +153,6 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 			this.abortControllers.delete(convId);
 		}
 	}
-
 	async addMessage(
 		role: MessageRole,
 		content: string,
@@ -270,13 +277,12 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 			this.preEncodeAbortController = null;
 		}
 	}
+
 	/**
 	 * Whether the branch holds a step to summarize before the steps a
 	 * compaction preserves.
 	 */
 	canCompact(messages: DatabaseMessage[]): boolean {
-		if (agentMode.server) return false;
-
 		return canCompactMessages(messages, this.stepsToKeep(sliceAtLastCompaction(messages)));
 	}
 
@@ -289,7 +295,6 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 		this.clearChatStreaming(convId);
 		this.processing.setState(convId, null);
 	}
-
 	clearChatStreaming(convId: string, messageId?: string): void {
 		// session aware: a stale generation must not wipe a newer one's streaming state on the
 		// same conversation, that would drop the frozen stop identity and stop the wrong session
@@ -305,6 +310,7 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 		this.isEditModeActive = false;
 		this.addFilesHandler = null;
 	}
+
 	clearPendingEditMessageId(): void {
 		this.pendingEditMessageId = null;
 	}
@@ -327,6 +333,18 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 		if (this.isChatLoadingInternal(convId) || agenticStore.isRunning(convId)) return false;
 
 		if (!this.canCompact([...conversationsStore.activeMessages])) return false;
+
+		if (agentMode.server) {
+			try {
+				await serverSessions.client.request('compact', { session: convId });
+
+				return true;
+			} catch (error) {
+				this.showErrorDialog({ message: String(error), type: ErrorDialogType.SERVER });
+
+				return false;
+			}
+		}
 
 		this.showErrorDialog(null);
 		this.setChatLoading(convId, true);
@@ -809,7 +827,6 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 
 		if (index !== -1) conversationsStore.updateMessageAtIndex(index, { content });
 	}
-
 	async sendMessage(content: string, extras?: DatabaseMessageExtra[]): Promise<void> {
 		if (!content.trim() && (!extras || extras.length === 0)) return;
 
@@ -1016,6 +1033,7 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 			});
 		}
 	}
+
 	setChatLoading(convId: string, loading: boolean): void {
 		if (loading) {
 			this.activity.markLocal(convId);
@@ -1603,28 +1621,11 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 
 		const messages = [...conversationsStore.activeMessages];
 
-		if (!shouldAutoCompact(contextTokensOf(messages), this.autoCompactThreshold(model))) return;
+		if (!(await this.shouldCompact(contextTokensOf(messages), model))) return;
 
 		if (!this.canCompact(messages)) return;
 
 		await this.compactConversation();
-	}
-
-	/**
-	 * The context, in tokens, at which an agentic conversation is compacted on its own: its budget
-	 * of the window of `model`, the run's, or else the active conversation's, leaving room for a
-	 * response of max_tokens. Null while auto-compact is off or the window is unknown.
-	 */
-	private autoCompactThreshold(model?: string | null): number | null {
-		const config = settingsStore.config;
-
-		if (config[SETTINGS_KEYS.AGENTIC_AUTO_COMPACT] !== true) return null;
-
-		return compactionThreshold(
-			model ? modelsStore.contextSizeOf(model) : modelsStore.activeContextSize,
-			Number(config[SETTINGS_KEYS.AGENTIC_AUTO_COMPACT_BUDGET_PERCENT]),
-			Number(config.max_tokens) || 0
-		);
 	}
 
 	/**
@@ -1634,7 +1635,7 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 	private canRecoverFromOverflow(convId: string, error: unknown): error is ContextOverflowError {
 		return (
 			isContextOverflowError(error) &&
-			this.autoCompactThreshold() !== null &&
+			this.autoCompactEnabled &&
 			conversationsStore.activeConversation?.id === convId &&
 			!this.overflowRetries.has(convId)
 		);
@@ -1657,12 +1658,7 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 
 		if (context === null) return false;
 
-		if (
-			!shouldAutoCompact(
-				context + estimateTokens([{ content, extra: extras }]),
-				this.autoCompactThreshold()
-			)
-		)
+		if (!(await this.shouldCompact(context + estimateTokens([{ content, extra: extras }]))))
 			return false;
 
 		if (!this.canCompact(messages)) return false;
@@ -1695,7 +1691,7 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 		const lastAssistant = messages.findLastIndex((m) => m.role === MessageRole.ASSISTANT);
 		const used = timingsTokens(lastTimings) + estimateTokens(messages.slice(lastAssistant + 1));
 
-		if (!shouldAutoCompact(used, this.autoCompactThreshold(model))) return null;
+		if (!(await this.shouldCompact(used, model))) return null;
 
 		if (!this.canCompact(messages)) return null;
 
@@ -1731,6 +1727,39 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 		);
 
 		return stored ? node : null;
+	}
+
+	private async compactionPlan(
+		steps: number[],
+		used?: number,
+		model?: string | null,
+		overflow = false
+	) {
+		const config = settingsStore.config;
+		const core = await createAgentCore();
+
+		try {
+			core.push(AgentInput.COMPACT_PLAN, {
+				json: {
+					budget: Number(config[SETTINGS_KEYS.AGENTIC_AUTO_COMPACT_BUDGET_PERCENT]) || 0,
+					context: (model ? modelsStore.contextSizeOf(model) : modelsStore.activeContextSize) ?? 0,
+					manual: used === undefined,
+					max_tokens: Number(config.max_tokens) || 0,
+					overflow,
+					preserve: Number(config[SETTINGS_KEYS.COMPACTION_PRESERVED_STEPS]) || 0,
+					prompt: config.compactionPrompt || '',
+					steps,
+					used
+				}
+			});
+			const plan = core.tick();
+
+			if (plan?.type !== AgentOutput.COMPACT_PLAN) throw new Error('Cannot plan compaction');
+
+			return plan.json as { kept: number; prompt: string; due: boolean };
+		} finally {
+			core.free();
+		}
 	}
 
 	private async generateTitleWithLLM(
@@ -1962,6 +1991,12 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 		await this.sendMessage(msg.content, msg.extras);
 	}
 
+	private async shouldCompact(used: number | null, model?: string | null) {
+		if (!this.autoCompactEnabled || used === null) return false;
+
+		return (await this.compactionPlan([], used, model)).due;
+	}
+
 	/**
 	 * The steps a compaction of `view` keeps as written: as many as the settings allow, within the
 	 * model context's share for them.
@@ -2017,26 +2052,36 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 
 			if (idx >= 0) conversationsStore.updateMessageAtIndex(idx, updates);
 		};
+
 		// The steps the compaction keeps are part of the source the caller
 		// handed over; the summarization itself reads only what lies before
 		// them, so the summary describes the steps the model will still see.
-		const preserve = this.stepsToKeep(source);
-		const cut = compactionCut(source, preserve);
-
-		if (cut === null) {
-			await rollback();
-
-			return false;
-		}
-
-		// The node is the row that reports this run's progress, so the turns it
-		// summarizes stay quiet for as long as it runs.
-		this.activity.markCompacting(convId, node.id);
-		// Clearing the stored summary first hands the row over to the pending
-		// state, where it reports the prompt progress instead of the stale text.
-		writeNode({ content: '' });
-
 		try {
+			const starts = stepStarts(source);
+			const plan = await this.compactionPlan(
+				starts.map((start, i) =>
+					estimateTokens(source.slice(start, starts[i + 1] ?? source.length))
+				),
+				undefined,
+				effectiveModel,
+				this.overflowRetries.has(convId)
+			);
+			const preserve = plan.kept;
+			const cut = compactionCut(source, preserve);
+
+			if (cut === null) {
+				await rollback();
+
+				return false;
+			}
+
+			// The node is the row that reports this run's progress, so the turns it
+			// summarizes stay quiet for as long as it runs.
+			this.activity.markCompacting(convId, node.id);
+			// Clearing the stored summary first hands the row over to the pending
+			// state, where it reports the prompt progress instead of the stale text.
+			writeNode({ content: '' });
+
 			// The request is the one the chat sends, its options, tools and
 			// message shaping, cut before the preserved steps: the server
 			// reuses the prefix it cached and only the instruction is new.
@@ -2044,12 +2089,7 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 				await ChatService.normalizeMessagesForApi(source.slice(0, cut), effectiveModel),
 				this.toolPolicy()
 			);
-			const configValue = settingsStore.config;
-			// TODO @ngxson : move compaction and the default prompt to agent-core, keep the prompt override here
-			const compactionPrompt =
-				typeof configValue.compactionPrompt === 'string' && configValue.compactionPrompt.trim()
-					? configValue.compactionPrompt
-					: COMPACTION.DEFAULT_PROMPT;
+			const compactionPrompt = plan.prompt;
 
 			await ChatService.sendMessage(
 				[...request.messages, { content: compactionPrompt, role: MessageRole.USER }],
