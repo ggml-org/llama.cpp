@@ -39,6 +39,9 @@ export class TabsStore {
 	/** False until init() has read the persisted tabs; save() is a no-op before that */
 	private initialized = false;
 
+	/** Whether the route is still on `current`, false once a page without a tab took over */
+	private onTab = false;
+
 	/** Route synced before init, applied once the persisted tabs are loaded */
 	private pendingTarget: string | null = null;
 
@@ -142,6 +145,11 @@ export class TabsStore {
 		}
 	}
 
+	/** The route left the tabs for a page without one, e.g. Settings. Called when the chat layout goes away. */
+	leaveTabs(): void {
+		this.onTab = false;
+	}
+
 	/**
 	 * Add a tab at the end. Without `activate` the tab opens in the
 	 * background, like a middle-click in a browser.
@@ -191,12 +199,14 @@ export class TabsStore {
 			}
 
 			const previous = this.current;
+			const cameFromTab = this.onTab;
 
 			this.current = target;
+			this.onTab = true;
 
 			if (this.openTabs.includes(target)) {
-				// an empty new chat left for a tab already open has nothing to keep
-				if (previous === NEW_CHAT_TAB_ID) this.removeTabs([NEW_CHAT_TAB_ID]);
+				// a new chat left for a tab already open has nothing to keep: its draft is restored with the next one
+				if (cameFromTab && previous === NEW_CHAT_TAB_ID) this.removeTabs([NEW_CHAT_TAB_ID]);
 
 				return;
 			}

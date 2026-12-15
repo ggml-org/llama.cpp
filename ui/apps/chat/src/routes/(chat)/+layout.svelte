@@ -3,6 +3,7 @@
 	import { NEW_CHAT_TAB_ID, URL_PARAMS } from '#lib/constants/index.ts';
 	import { deviceStore, settingsStore, tabsStore, uiStore } from '#lib/stores/index.ts';
 	import { page } from '$app/state';
+	import { onDestroy } from 'svelte';
 
 	let { children } = $props();
 
@@ -24,6 +25,8 @@
 			tabsStore.syncWithRoute(id);
 		}
 	});
+
+	onDestroy(() => tabsStore.leaveTabs());
 </script>
 
 <!-- the tab bar's height with its padding, so the chat column still fits the viewport; in the

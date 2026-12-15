@@ -77,6 +77,16 @@ describe('tabsStore route sync', () => {
 		expect(tabs.openTabs).toEqual(['a', 'b', NEW_CHAT_TAB_ID]);
 	});
 
+	it('keeps the new-chat tab when a page without a tab came in between', () => {
+		const tabs = freshStore(['a', NEW_CHAT_TAB_ID], ['a']);
+
+		tabs.syncWithRoute(NEW_CHAT_TAB_ID);
+		tabs.leaveTabs();
+		tabs.syncWithRoute('a');
+
+		expect(tabs.openTabs).toEqual(['a', NEW_CHAT_TAB_ID]);
+	});
+
 	it('waits for init before applying the route', () => {
 		localStorage.setItem(CONVERSATION_TABS_LOCALSTORAGE_KEY, JSON.stringify(['a', 'b']));
 
