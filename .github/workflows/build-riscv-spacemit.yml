@@ -10,6 +10,7 @@ on:
       '.github/actions/linux-setup-spacemit/**',
       'cmake/riscv64-spacemit-linux-gnu-gcc.cmake',
       'ggml/src/ggml-cpu/CMakeLists.txt',
+      'ggml/src/ggml-cpu/arch/riscv/**',
       'ggml/src/ggml-cpu/cmake/FindSMTIME.cmake',
       'ggml/src/ggml-cpu/spacemit/**'
     ]
@@ -20,13 +21,10 @@ on:
       '.github/workflows/build-riscv-spacemit.yml',
       '.github/actions/linux-setup-spacemit/**',
       'cmake/riscv64-spacemit-linux-gnu-gcc.cmake',
+      'ggml/src/ggml-cpu/arch/riscv/**',
       'ggml/src/ggml-cpu/cmake/FindSMTIME.cmake',
       'ggml/src/ggml-cpu/spacemit/**'
     ]
-
-  # run once every week
-  schedule:
-    - cron: '0 0 * * 0'
 
 cache-mode: none
 permissions:
