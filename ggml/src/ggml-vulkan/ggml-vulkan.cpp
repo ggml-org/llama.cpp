@@ -19449,6 +19449,9 @@ bool ggml_vk_device_is_supported(const vk::PhysicalDevice & vkdev) {
 
 bool ggml_vk_khr_cooperative_matrix_support(const vk::PhysicalDeviceProperties& props, const vk::PhysicalDeviceDriverProperties& driver_props, vk_device_architecture arch) {
     switch (props.vendorID) {
+    case VK_VENDOR_ID_IMAGINATION:
+        // Q4_K, Q5_K and Q6_K matrix products fail CPU comparison. Flash attention also fails pipeline creation.
+        return !ggml_vk_is_powervr_26_1_6967606(props, driver_props.driverID);
     case VK_VENDOR_ID_AMD:
         if (driver_props.driverID == vk::DriverId::eAmdProprietary || driver_props.driverID == vk::DriverId::eAmdOpenSource) {
             // Workaround for AMD proprietary driver reporting support on all GPUs
