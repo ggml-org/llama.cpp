@@ -1,0 +1,953 @@
+#pragma clang diagnostic ignored "-Wgnu-zero-variadic-macro-arguments"
+#pragma clang diagnostic ignored "-Wunused-function"
+
+#define GGML_COMMON_DECL_C
+#include "ggml-common.h"
+
+#include "htp-base.h"
+#include "hvx-ops.h"
+#include "qwen35-npu.h"
+#include "qwen35_htp.h"
+
+#include <AEEStdErr.h>
+#include <HAP_compute_res.h>
+#include <HAP_dcvs.h>
+#include <HAP_farf.h>
+#include <HAP_mem.h>
+#include <HAP_perf.h>
+#include <HAP_power.h>
+#include <dspqueue.h>
+#include <qurt.h>
+#include <qurt_hvx.h>
+#include <qurt_memory.h>
+#include <qurt_thread.h>
+#include <remote.h>
+
+#include <stdatomic.h>
+#include <stdbool.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define Q35_MAX_MMAPS          24u
+#define Q35_MAIN_STACK_SIZE    32768u
+#define Q35_SPMD_STACK_SIZE    16384u
+#define Q35_HMX_QUEUE_CAP      128u
+#define Q35_HMX_QUEUE_STACK    16384u
+#define Q35_POLL_COUNT         100u
+#define Q35_POLL_SLEEP_US      100u
+
+atomic_uint htp_thread_count = 0;
+
+typedef struct {
+    int32_t  fd;
+    uint32_t is_ext;
+    uint32_t writable;
+    uint64_t size;
+    uint64_t va;
+} q35_mmap_entry;
+
+typedef struct __attribute__((aligned(128))) {
+    struct htp_context * ctx;
+    q35_weight_dir       dir_cache __attribute__((aligned(128)));
+    q35_stage_prof       stages[Q35_MAX_STAGES_PER_STEP] __attribute__((aligned(128)));
+    uint64_t             weights_addrs[Q35_MAX_WEIGHT_SLABS];
+    uint64_t             state_addr;
+    uint64_t             state_size;
+    uint64_t             scratch_addr;
+    uint64_t             comm_addr;
+    uint8_t *            io_base;
+    uint32_t             flags;
+    uint32_t             n_npu;
+    uint32_t             rank;
+    q35_state_layout     state_layout;
+    q35_io_layout        io_layout;
+    q35_step_ops         step_ops;
+    const q35_attn_ops * attn_ops;
+    q35_decode_plan      dec_plan;
+    bool                 use_callbacks;
+    atomic_bool          ready;
+    uint32_t             prof_mode;
+    uint32_t             comm_seq;
+    q35_mmap_entry       mmaps[Q35_MAX_MMAPS];
+} q35_htp_session;
+
+typedef struct {
+    q35_htp_session * sess;
+} q35_htp_handle;
+
+static uint64_t q35_map_buffer(int32_t fd, uint64_t size, bool is_ext, bool writable) {
+    if (fd < 0 || size == 0u) {
+        return 0u;
+    }
+
+    if (is_ext) {
+        HAP_mem_req_payload_t payload;
+        memset(&payload, 0, sizeof(payload));
+        payload.request_id = HAP_MEM_MAP;
+        payload.mmap.len   = size;
+        payload.mmap.prot  = HAP_MEM_CACHE_NON_SHARED | HAP_PROT_READ | (writable ? HAP_PROT_WRITE : 0);
+        payload.mmap.flags = HAP_MEM_FLAGS_EXTENDED_MAP;
+        payload.mmap.fd    = fd;
+
+        if (HAP_mem_request(&payload) != 0) {
+            FARF(ERROR, "qwen35-hexagon: extended mmap failed fd=%d size=%llu", (int) fd, (unsigned long long) size);
+            return 0u;
+        }
+        return payload.mmap.dsp_va;
+    }
+
+    if (size > UINT32_MAX) {
+        FARF(ERROR, "qwen35-hexagon: 32-bit mmap size overflow (%llu)", (unsigned long long) size);
+        return 0u;
+    }
+
+    const int prot = HAP_PROT_READ | (writable ? HAP_PROT_WRITE : 0);
+    for (int retry = 0; retry < 2; ++retry) {
+        void * va = HAP_mmap2(NULL, (size_t) size, prot, 0, fd, 0);
+        if (va != (void *) -1 && va != NULL) {
+            return (uint64_t) (uintptr_t) va;
+        }
+    }
+    FARF(ERROR, "qwen35-hexagon: HAP_mmap2 failed fd=%d size=%llu", (int) fd, (unsigned long long) size);
+    return 0u;
+}
+
+static void q35_unmap_entry(q35_mmap_entry * m) {
+    if (!m->size || m->fd < 0) {
+        return;
+    }
+    if (m->is_ext) {
+        HAP_mem_req_payload_t payload;
+        memset(&payload, 0, sizeof(payload));
+        payload.request_id    = HAP_MEM_UNMAP;
+        payload.munmap.dsp_va = m->va;
+        payload.munmap.len    = m->size;
+        HAP_mem_request(&payload);
+    } else {
+        HAP_munmap2((void *) (uintptr_t) m->va, (size_t) m->size);
+    }
+    memset(m, 0, sizeof(*m));
+    m->fd = -1;
+}
+
+static uint64_t q35_resolve_fd(q35_htp_session * sess, int32_t fd, uint64_t size, bool is_ext, bool writable) {
+    if (fd < 0 || size == 0u) {
+        return 0u;
+    }
+    const uint32_t want_ext = is_ext ? 1u : 0u;
+    const uint32_t want_wr  = writable ? 1u : 0u;
+    for (uint32_t i = 0u; i < Q35_MAX_MMAPS; ++i) {
+        if (sess->mmaps[i].fd == fd) {
+            if (sess->mmaps[i].size >= size &&
+                sess->mmaps[i].is_ext == want_ext &&
+                (!want_wr || sess->mmaps[i].writable != 0u)) {
+                return sess->mmaps[i].va;
+            }
+            q35_unmap_entry(&sess->mmaps[i]);
+            break;
+        }
+    }
+    for (uint32_t i = 0u; i < Q35_MAX_MMAPS; ++i) {
+        if (sess->mmaps[i].fd < 0 || sess->mmaps[i].size == 0u) {
+            const uint64_t va = q35_map_buffer(fd, size, is_ext, writable);
+            if (va == 0u) {
+                return 0u;
+            }
+            sess->mmaps[i].fd       = fd;
+            sess->mmaps[i].is_ext   = want_ext;
+            sess->mmaps[i].writable = want_wr;
+            sess->mmaps[i].size     = size;
+            sess->mmaps[i].va       = va;
+            return va;
+        }
+    }
+    return 0u;
+}
+
+static int q35_vtcm_release_cb(unsigned int rctx, void * state) {
+    (void) rctx;
+    struct htp_context * ctx = (struct htp_context *) state;
+    if (ctx) {
+        atomic_store(&ctx->vtcm_needs_release, true);
+    }
+    return 0;
+}
+
+static void q35_vtcm_acquire(struct htp_context * ctx) {
+    if (!atomic_load(&ctx->vtcm_valid)) {
+        const int err = HAP_compute_res_acquire_cached(ctx->vtcm_rctx, 10000000u);
+        if (err != 0) {
+            FARF(ERROR, "qwen35-hexagon: failed to acquire cached VTCM: 0x%08x", (unsigned) err);
+            abort();
+        }
+        atomic_store(&ctx->vtcm_needs_release, false);
+        atomic_store(&ctx->vtcm_valid, true);
+        HAP_compute_res_update_priority(ctx->vtcm_rctx, ctx->thread_prio + 10);
+    }
+}
+
+static void q35_vtcm_release(struct htp_context * ctx) {
+    if (atomic_load(&ctx->vtcm_valid)) {
+        atomic_store(&ctx->vtcm_valid, false);
+        atomic_store(&ctx->vtcm_needs_release, false);
+        HAP_compute_res_release_cached(ctx->vtcm_rctx);
+    }
+}
+
+static bool q35_load_weight_dir(q35_htp_session * sess, uint32_t n_weight_slabs, uint64_t weights_addr) {
+    struct htp_context * ctx = sess->ctx;
+    const size_t dir_sz = hex_align_up(sizeof(q35_weight_dir), 128);
+    dma_queue_push(ctx->dma[0], dma_make_data(ctx->vtcm_base, weights_addr), dir_sz, dir_sz, dir_sz, 1);
+    dma_queue_flush(ctx->dma[0]);
+
+    const HVX_Vector * vsrc = (const HVX_Vector *) ctx->vtcm_base;
+    HVX_Vector *       vdst = (HVX_Vector *) &sess->dir_cache;
+    for (size_t i = 0; i < sizeof(q35_weight_dir) / 128u; ++i) {
+        vdst[i] = vsrc[i];
+    }
+    qurt_hvx_unlock();
+    if (sess->dir_cache.magic != Q35_WEIGHT_DIR_MAGIC || sess->dir_cache.version != Q35_PROTOCOL_VERSION) {
+        FARF(ERROR, "qwen35-hexagon: bad weight directory magic=0x%x ver=%u",
+             (unsigned) sess->dir_cache.magic, (unsigned) sess->dir_cache.version);
+        sess->dir_cache.magic = 0u;
+        return false;
+    }
+
+    const q35_weight_dir * d = &sess->dir_cache;
+    bool ok = (d->tok_embd.slab_idx < n_weight_slabs) &&
+              (d->output_norm.slab_idx < n_weight_slabs) &&
+              (!d->has_lm_head || d->lm_head.slab_idx < n_weight_slabs);
+    for (uint32_t il = 0u; il < Q35_N_LAYER && ok; ++il) {
+        const q35_layer_weights * lw = &d->layers[il];
+        ok = (lw->attn_norm.slab_idx < n_weight_slabs) &&
+             (lw->post_attn_norm.slab_idx < n_weight_slabs) &&
+             (lw->ffn_gate.slab_idx < n_weight_slabs) &&
+             (lw->ffn_up.slab_idx < n_weight_slabs) &&
+             (lw->ffn_down.slab_idx < n_weight_slabs);
+        if (!ok) {
+            break;
+        }
+        if (lw->is_gdn) {
+            ok = (lw->gdn_wqkv.slab_idx < n_weight_slabs) &&
+                 (lw->gdn_wz.slab_idx < n_weight_slabs) &&
+                 (lw->gdn_wbeta.slab_idx < n_weight_slabs) &&
+                 (lw->gdn_walpha.slab_idx < n_weight_slabs) &&
+                 (lw->ssm_conv1d.slab_idx < n_weight_slabs) &&
+                 (lw->ssm_dt_bias.slab_idx < n_weight_slabs) &&
+                 (lw->ssm_a.slab_idx < n_weight_slabs) &&
+                 (lw->ssm_norm.slab_idx < n_weight_slabs) &&
+                 (lw->ssm_out.slab_idx < n_weight_slabs);
+        } else {
+            ok = (lw->attn_wq.slab_idx < n_weight_slabs) &&
+                 (lw->attn_wg.slab_idx < n_weight_slabs) &&
+                 (lw->attn_wk.slab_idx < n_weight_slabs) &&
+                 (lw->attn_wv.slab_idx < n_weight_slabs) &&
+                 (lw->attn_q_norm.slab_idx < n_weight_slabs) &&
+                 (lw->attn_k_norm.slab_idx < n_weight_slabs) &&
+                 (lw->attn_wo.slab_idx < n_weight_slabs);
+        }
+    }
+    if (!ok) {
+        FARF(ERROR, "qwen35-hexagon: weight descriptor slab_idx out of bounds (n_slabs=%u)", (unsigned) n_weight_slabs);
+        sess->dir_cache.magic = 0u;
+        return false;
+    }
+
+    return true;
+}
+
+static void q35_process_one_req(q35_htp_session * sess, const q35_step_req * req) {
+    struct htp_context * ctx = sess->ctx;
+
+    const uint64_t t_start_us = HAP_perf_get_time_us();
+    const uint64_t c_start    = q35_hex_cycles();
+
+    q35_step_rsp rsp;
+    memset(&rsp, 0, sizeof(rsp));
+    rsp.seq_no       = req->seq_no;
+    rsp.cycles_start = c_start;
+
+    uint8_t * io_base = sess->io_base;
+
+    memset(ctx->trace, 0, sizeof(ctx->trace));
+#if DISTILLED_TRACE
+    if (sess->rank == 0u && sess->prof_mode == Q35_PROF_TRACE && sess->io_layout.max_trace_events > 0u) {
+        struct htp_trace_desc * ev_base = (struct htp_trace_desc *) (io_base + sess->io_layout.trace_evt_off);
+        for (uint32_t t = 0u; t < ctx->n_threads && t < Q35_TRACE_MAX_THREADS; ++t) {
+            ctx->trace[t].events     = ev_base + (size_t) t * sess->io_layout.max_trace_events;
+            ctx->trace[t].max_events = sess->io_layout.max_trace_events;
+        }
+    }
+#endif
+
+    if (req->opcode != Q35_CMD_STEP && req->opcode != Q35_CMD_MEM_OP) {
+        rsp.status = Q35_STATUS_BAD_PARAM;
+    }
+
+    if (rsp.status == Q35_STATUS_OK) {
+        const bool needs_hmx = (req->opcode == Q35_CMD_STEP) && (req->n_tokens > 4u) && (ctx->hmx_queue != NULL);
+        if (needs_hmx) {
+            hmx_queue_wakeup(ctx->hmx_queue);
+        }
+
+        q35_step_env env;
+        memset(&env, 0, sizeof(env));
+        env.ctx           = ctx;
+        env.dir           = &sess->dir_cache;
+        env.weights_addrs = sess->weights_addrs;
+        env.state_addr    = sess->state_addr;
+        env.state_size    = sess->state_size;
+        env.scratch_addr  = sess->scratch_addr;
+        env.comm_addr     = sess->comm_addr;
+        env.n_npu         = sess->n_npu;
+        env.rank          = sess->rank;
+        env.comm_seq      = &sess->comm_seq;
+        env.io_base       = io_base;
+        env.state_layout  = &sess->state_layout;
+        env.io            = &sess->io_layout;
+        env.flags         = sess->flags;
+        env.step_ops      = &sess->step_ops;
+        env.attn_ops      = sess->attn_ops;
+        env.dec_plan      = &sess->dec_plan;
+        env.req           = req;
+        const bool allow_prof = (sess->rank == 0u) || (sess->prof_mode == Q35_PROF_BASIC) || (sess->prof_mode == Q35_PROF_PMU);
+        env.prof_mode     = allow_prof ? sess->prof_mode : Q35_PROF_NONE;
+        env.stages        = (env.prof_mode != Q35_PROF_NONE) ? sess->stages : NULL;
+        env.n_stages      = 0u;
+
+        qurt_mem_cache_clean((qurt_addr_t) 0, 0, QURT_MEM_CACHE_FLUSH_INVALIDATE_ALL, QURT_MEM_DCACHE);
+
+        if (req->opcode == Q35_CMD_STEP) {
+            rsp.status = q35_execute_step(&env);
+        } else {
+            rsp.status = q35_execute_mem_op(&env);
+        }
+
+        if (env.prof_mode != Q35_PROF_NONE && env.n_stages > 0u) {
+            const size_t       prof_sz = hex_align_up((size_t) env.n_stages * sizeof(q35_stage_prof), 128);
+            const HVX_Vector * vsrc    = (const HVX_Vector *) sess->stages;
+            HVX_Vector *       vdst    = (HVX_Vector *) ctx->vtcm_base;
+            for (size_t i = 0; i < prof_sz / 128u; ++i) {
+                vdst[i] = vsrc[i];
+            }
+            dma_sync_write(ctx->dma[0], (dma_addr_t) (uintptr_t) (io_base + sess->io_layout.stage_prof_off),
+                           ctx->vtcm_base, (size_t) env.n_stages * sizeof(q35_stage_prof));
+        }
+
+        rsp.n_stages = env.n_stages;
+        if (needs_hmx) {
+            hmx_queue_suspend(ctx->hmx_queue);
+            hmx_queue_flush(ctx->hmx_queue);
+        }
+
+        qurt_mem_cache_clean((qurt_addr_t) 0, 0, QURT_MEM_CACHE_FLUSH_INVALIDATE_ALL, QURT_MEM_DCACHE);
+    }
+
+    rsp.cycles_stop = q35_hex_cycles();
+    rsp.usecs       = HAP_perf_get_time_us() - t_start_us;
+
+#if DISTILLED_TRACE
+    if (sess->rank == 0u && sess->prof_mode == Q35_PROF_TRACE) {
+        for (uint32_t t = 0u; t < ctx->n_threads && t < Q35_TRACE_MAX_THREADS; ++t) {
+            rsp.n_traces[t] = ctx->trace[t].count;
+        }
+    }
+#endif
+
+    const int err = dspqueue_write(ctx->dsp_queue, 0, 0, NULL, sizeof(rsp), (const uint8_t *) &rsp, DSPQUEUE_TIMEOUT_NONE);
+    if (err != 0) {
+        FARF(ERROR, "qwen35-hexagon: dspqueue_write failed: 0x%08x", (unsigned) err);
+    }
+}
+
+static void q35_drain_queue(q35_htp_session * sess) {
+    struct htp_context * ctx = sess->ctx;
+    uint32_t poll_count = Q35_POLL_COUNT;
+
+    q35_vtcm_acquire(ctx);
+
+    while (!atomic_load(&ctx->vtcm_needs_release) && !atomic_load(&ctx->killed)) {
+        q35_step_req req;
+        uint32_t     r_size  = sizeof(req);
+        uint32_t     n_dbufs = 0u;
+        uint32_t     flags   = 0u;
+
+        const int err = dspqueue_read_noblock(ctx->dsp_queue, &flags, 0u, &n_dbufs, NULL, r_size, &r_size, (uint8_t *) &req);
+        if (err == AEE_EWOULDBLOCK) {
+            if (--poll_count) {
+                qurt_sleep(Q35_POLL_SLEEP_US);
+                continue;
+            }
+            break;
+        }
+        if (err != 0) {
+            FARF(ERROR, "qwen35-hexagon: dspqueue_read_noblock failed: 0x%08x", (unsigned) err);
+            break;
+        }
+        if (r_size < sizeof(req)) {
+            FARF(ERROR, "qwen35-hexagon: invalid packet size=%u", (unsigned) r_size);
+            continue;
+        }
+
+        poll_count = Q35_POLL_COUNT;
+        q35_process_one_req(sess, &req);
+    }
+
+    qurt_hvx_unlock();
+    q35_vtcm_release(ctx);
+}
+
+static void q35_pkt_callback(dspqueue_t queue, int error, void * context) {
+    (void) queue;
+    (void) error;
+    q35_htp_handle * h = (q35_htp_handle *) context;
+    if (h && h->sess && atomic_load_explicit(&h->sess->ready, memory_order_acquire) && h->sess->ctx) {
+        q35_drain_queue(h->sess);
+    }
+}
+
+static void q35_err_callback(dspqueue_t queue, int error, void * context) {
+    (void) queue;
+    (void) context;
+    FARF(ERROR, "qwen35-hexagon: dspqueue error callback: 0x%08x", (unsigned) error);
+}
+
+static void q35_main_thread(void * context) {
+    q35_htp_session *    sess = (q35_htp_session *) context;
+    struct htp_context * ctx  = sess->ctx;
+
+    while (!atomic_load(&ctx->killed)) {
+        uint32_t flags = 0u;
+        uint32_t n_buf = 0u;
+        uint32_t m_len = 0u;
+
+        const int err = dspqueue_peek(ctx->dsp_queue, &flags, &n_buf, &m_len, 50000u);
+        if (err == 0) {
+            q35_drain_queue(sess);
+        } else if (err == AEE_EWOULDBLOCK || err == AEE_EEXPIRED) {
+            continue;
+        } else {
+            FARF(ERROR, "qwen35-hexagon: dspqueue_peek failed: 0x%08x", (unsigned) err);
+            break;
+        }
+    }
+}
+
+struct htp_power_profile {
+    boolean  dcvs_enable;
+    uint32_t bus_min_corner;
+    uint32_t bus_max_corner;
+    uint32_t bus_target_corner;
+    uint32_t core_min_corner;
+    uint32_t core_max_corner;
+    uint32_t core_target_corner;
+    boolean  sleep_disable;
+    uint32_t hmx_min_corner;
+    uint32_t hmx_max_corner;
+    uint32_t hmx_target_corner;
+    uint32_t hmx_perf_mode;
+};
+
+#define HTP_POWER_PROFILE_ENTRY(min_c, max_c, hmx_c)  \
+    {                                                 \
+        .dcvs_enable        = TRUE,                   \
+        .bus_min_corner     = (min_c),                \
+        .bus_max_corner     = (max_c),                \
+        .bus_target_corner  = (max_c),                \
+        .core_min_corner    = (min_c),                \
+        .core_max_corner    = (max_c),                \
+        .core_target_corner = (max_c),                \
+        .sleep_disable      = TRUE,                   \
+        .hmx_min_corner     = (hmx_c),                \
+        .hmx_max_corner     = (hmx_c),                \
+        .hmx_target_corner  = (hmx_c),                \
+        .hmx_perf_mode      = HAP_CLK_PERF_HIGH,      \
+    }
+
+static const struct htp_power_profile q35_power_profiles[HTP_POWER_MODE_COUNT] = {
+    [HTP_POWER_MODE_LOW_POWER_SAVER] =
+        HTP_POWER_PROFILE_ENTRY(HAP_DCVS_VCORNER_SVS2, HAP_DCVS_VCORNER_SVS2, HAP_DCVS_EXP_VCORNER_MIN_SVS),
+    [HTP_POWER_MODE_POWER_SAVER] =
+        HTP_POWER_PROFILE_ENTRY(HAP_DCVS_VCORNER_SVS, HAP_DCVS_VCORNER_SVS_PLUS, HAP_DCVS_EXP_VCORNER_SVS),
+    [HTP_POWER_MODE_HIGH_POWER_SAVER] =
+        HTP_POWER_PROFILE_ENTRY(HAP_DCVS_VCORNER_SVS_PLUS, HAP_DCVS_VCORNER_NOM, HAP_DCVS_EXP_VCORNER_SVS_L2),
+    [HTP_POWER_MODE_LOW_BALANCED] =
+        HTP_POWER_PROFILE_ENTRY(HAP_DCVS_VCORNER_NOM, HAP_DCVS_VCORNER_NOM_PLUS, HAP_DCVS_EXP_VCORNER_NOM),
+    [HTP_POWER_MODE_BALANCED] =
+        HTP_POWER_PROFILE_ENTRY(HAP_DCVS_VCORNER_NOM_PLUS, HAP_DCVS_VCORNER_TURBO, HAP_DCVS_EXP_VCORNER_NOM_L1),
+    [HTP_POWER_MODE_HIGH_PERFORMANCE] =
+        HTP_POWER_PROFILE_ENTRY(HAP_DCVS_VCORNER_TURBO, HAP_DCVS_VCORNER_TURBO_PLUS, HAP_DCVS_EXP_VCORNER_TUR_L2),
+    [HTP_POWER_MODE_SUSTAINED_HIGH_PERFORMANCE] =
+        HTP_POWER_PROFILE_ENTRY(HAP_DCVS_VCORNER_NOM_PLUS, HAP_DCVS_VCORNER_TURBO_PLUS, HAP_DCVS_EXP_VCORNER_TUR_L2),
+    [HTP_POWER_MODE_BURST] = {
+        .dcvs_enable        = FALSE,
+        .bus_min_corner     = HAP_DCVS_VCORNER_MAX,
+        .bus_max_corner     = HAP_DCVS_VCORNER_MAX,
+        .bus_target_corner  = HAP_DCVS_VCORNER_MAX,
+        .core_min_corner    = HAP_DCVS_VCORNER_MAX,
+        .core_max_corner    = HAP_DCVS_VCORNER_MAX,
+        .core_target_corner = HAP_DCVS_VCORNER_MAX,
+        .sleep_disable      = TRUE,
+        .hmx_min_corner     = HAP_DCVS_EXP_VCORNER_MAX,
+        .hmx_max_corner     = HAP_DCVS_EXP_VCORNER_MAX,
+        .hmx_target_corner  = HAP_DCVS_EXP_VCORNER_MAX,
+        .hmx_perf_mode      = HAP_CLK_PERF_HIGH,
+    },
+};
+
+#undef HTP_POWER_PROFILE_ENTRY
+
+static int q35_configure_power(void * pwr_ctx, uint32_t power_mode) {
+    if (power_mode >= HTP_POWER_MODE_COUNT) {
+        FARF(ERROR, "qwen35-hexagon: invalid power-mode %u, falling back to burst", (unsigned) power_mode);
+        power_mode = HTP_POWER_MODE_BURST;
+    }
+    const struct htp_power_profile * pwr = &q35_power_profiles[power_mode];
+    FARF(ALWAYS, "qwen35-hexagon: power-mode %u : dcvs-enable %d bus[%u,%u,%u] core[%u,%u,%u] sleep-disable %d hmx[%u,%u,%u]",
+         (unsigned) power_mode, (int) pwr->dcvs_enable,
+         (unsigned) pwr->bus_min_corner, (unsigned) pwr->bus_max_corner, (unsigned) pwr->bus_target_corner,
+         (unsigned) pwr->core_min_corner, (unsigned) pwr->core_max_corner, (unsigned) pwr->core_target_corner,
+         (int) pwr->sleep_disable,
+         (unsigned) pwr->hmx_min_corner, (unsigned) pwr->hmx_max_corner, (unsigned) pwr->hmx_target_corner);
+
+    HAP_power_request_t req;
+    memset(&req, 0, sizeof(req));
+    req.type    = HAP_power_set_apptype;
+    req.apptype = HAP_POWER_COMPUTE_CLIENT_CLASS;
+    int err = HAP_power_set(pwr_ctx, &req);
+    if (err != 0) {
+        return err;
+    }
+
+    memset(&req, 0, sizeof(req));
+    req.type                              = HAP_power_set_DCVS_v3;
+    req.dcvs_v3.set_dcvs_enable           = TRUE;
+    req.dcvs_v3.dcvs_enable               = pwr->dcvs_enable;
+    req.dcvs_v3.set_bus_params            = TRUE;
+    req.dcvs_v3.bus_params.min_corner     = pwr->bus_min_corner;
+    req.dcvs_v3.bus_params.max_corner     = pwr->bus_max_corner;
+    req.dcvs_v3.bus_params.target_corner  = pwr->bus_target_corner;
+    req.dcvs_v3.set_core_params           = TRUE;
+    req.dcvs_v3.core_params.min_corner    = pwr->core_min_corner;
+    req.dcvs_v3.core_params.max_corner    = pwr->core_max_corner;
+    req.dcvs_v3.core_params.target_corner = pwr->core_target_corner;
+    req.dcvs_v3.set_sleep_disable         = TRUE;
+    req.dcvs_v3.sleep_disable             = pwr->sleep_disable;
+#if (__HEXAGON_ARCH__ >= 79)
+    HAP_set_dcvs_v3_protected_bus_corners(&req, 1);
+    if (power_mode >= HTP_POWER_MODE_HIGH_PERFORMANCE) {
+        HAP_set_ddr_perf_mode(&req, 1);
+    }
+#endif
+
+    err = HAP_power_set(pwr_ctx, &req);
+    if (err != 0) {
+        return err;
+    }
+
+    memset(&req, 0, sizeof(req));
+    req.type         = HAP_power_set_HVX;
+    req.hvx.power_up = TRUE;
+    err = HAP_power_set(pwr_ctx, &req);
+    if (err != 0) {
+        return err;
+    }
+
+#if __HVX_ARCH__ >= 75
+    memset(&req, 0, sizeof(req));
+    req.type                 = HAP_power_set_HMX_v2;
+    req.hmx_v2.set_power     = TRUE;
+    req.hmx_v2.power_up      = TRUE;
+    req.hmx_v2.set_clock     = TRUE;
+    req.hmx_v2.min_corner    = pwr->hmx_min_corner;
+    req.hmx_v2.max_corner    = pwr->hmx_max_corner;
+    req.hmx_v2.target_corner = pwr->hmx_target_corner;
+    req.hmx_v2.perf_mode     = pwr->hmx_perf_mode;
+    return HAP_power_set(pwr_ctx, &req);
+#else
+    memset(&req, 0, sizeof(req));
+    req.type         = HAP_power_set_HMX;
+    req.hmx.power_up = TRUE;
+    return HAP_power_set(pwr_ctx, &req);
+#endif
+}
+
+AEEResult qwen35_htp_open(const char * uri, remote_handle64 * handle) {
+    (void) uri;
+    if (!handle) {
+        return AEE_EBADPARM;
+    }
+    q35_htp_handle * h = (q35_htp_handle *) calloc(1, sizeof(*h));
+    if (!h) {
+        return AEE_ENOMEMORY;
+    }
+    *handle = (remote_handle64) (uintptr_t) h;
+    return AEE_SUCCESS;
+}
+
+AEEResult qwen35_htp_close(remote_handle64 handle) {
+    q35_htp_handle * h = (q35_htp_handle *) (uintptr_t) handle;
+    if (!h) {
+        return AEE_EBADPARM;
+    }
+    if (h->sess) {
+        qwen35_htp_stop(handle);
+    }
+    free(h);
+    return AEE_SUCCESS;
+}
+
+AEEResult qwen35_htp_start(
+        remote_handle64       handle,
+        uint32                sess_id,
+        uint64                dsp_queue_id,
+        uint32                power_mode,
+        const unsigned char * cfg_buf,
+        int                   cfg_len) {
+    (void) sess_id;
+
+    q35_htp_handle * h = (q35_htp_handle *) (uintptr_t) handle;
+    if (!h || !cfg_buf || cfg_len != (int) sizeof(q35_session_cfg)) {
+        return AEE_EBADPARM;
+    }
+    if (h->sess) {
+        return AEE_EITEMBUSY;
+    }
+
+    q35_session_cfg cfg;
+    memcpy(&cfg, cfg_buf, sizeof(cfg));
+
+    const bool valid_npu = (cfg.n_npu == 1u || cfg.n_npu == 2u || cfg.n_npu == 4u) && (cfg.rank < cfg.n_npu);
+    if (!valid_npu || cfg.n_weight_slabs < 1u || cfg.n_weight_slabs > Q35_MAX_WEIGHT_SLABS) {
+        return AEE_EBADPARM;
+    }
+
+    q35_htp_session * sess = (q35_htp_session *) memalign(128, sizeof(q35_htp_session));
+    if (!sess) {
+        return AEE_ENOMEMORY;
+    }
+    memset(sess, 0, sizeof(*sess));
+    for (uint32_t i = 0u; i < Q35_MAX_MMAPS; ++i) {
+        sess->mmaps[i].fd = -1;
+    }
+
+    dspqueue_t dsp_queue = NULL;
+    int err = dspqueue_import(dsp_queue_id, NULL, NULL, (void *) h, &dsp_queue);
+    if (err == AEE_EBADPARM) {
+        sess->use_callbacks = true;
+        err = dspqueue_import(dsp_queue_id, q35_pkt_callback, q35_err_callback, (void *) h, &dsp_queue);
+    }
+    if (err != 0) {
+        free(sess);
+        return err;
+    }
+
+    const int      fastrpc_tid  = qurt_thread_get_id();
+    const int      fastrpc_prio = qurt_thread_get_priority(fastrpc_tid);
+    const int      main_prio    = (fastrpc_prio > 11) ? (fastrpc_prio - 10) : 1;
+    const uint32_t n_hvx        = Q35_N_HVX;
+    const uint32_t n_threads    = HTP_MAX_NTHREADS;
+
+    size_t offset = sizeof(struct htp_context);
+
+    size_t offset_main_stack = 0u;
+    size_t size_main_stack   = 0u;
+    if (!sess->use_callbacks) {
+        offset_main_stack = hex_align_up(offset, 4096);
+        size_main_stack   = Q35_MAIN_STACK_SIZE;
+        offset            = offset_main_stack + size_main_stack;
+    }
+
+    const size_t offset_spmd = hex_align_up(offset, q35_spmd_alignof());
+    const size_t size_spmd   = q35_spmd_sizeof(n_hvx, Q35_SPMD_STACK_SIZE);
+    offset                   = offset_spmd + size_spmd;
+
+    const size_t offset_dma = hex_align_up(offset, dma_queue_alignof());
+    size_t       size_dma   = 0u;
+    for (uint32_t i = 0u; i < n_threads; ++i) {
+        size_dma  = hex_align_up(size_dma, dma_queue_alignof());
+        size_dma += dma_queue_sizeof(256);
+    }
+    offset = offset_dma + size_dma;
+
+    const size_t offset_hmx = hex_align_up(offset, hmx_queue_alignof());
+    const size_t size_hmx   = hmx_queue_sizeof(Q35_HMX_QUEUE_CAP, Q35_HMX_QUEUE_STACK);
+    offset                  = offset_hmx + size_hmx;
+
+    const size_t footprint = hex_align_up(offset, 128);
+    void *       block     = memalign(4096, footprint);
+    if (!block) {
+        dspqueue_close(dsp_queue);
+        free(sess);
+        return AEE_ENOMEMORY;
+    }
+    memset(block, 0, footprint);
+
+    struct htp_context * ctx = (struct htp_context *) block;
+    sess->ctx        = ctx;
+    h->sess          = sess;
+    ctx->thread_prio = main_prio;
+    ctx->dsp_queue   = dsp_queue;
+    ctx->n_threads   = n_threads;
+    ctx->n_hvx       = n_hvx;
+    for (uint32_t i = 1u; i <= HTP_MAX_NHVX; ++i) {
+        ctx->n_hvx_divs[i] = init_fastdiv_values(i);
+    }
+
+    unsigned int req_vtcm = (unsigned int) Q35_VTCM_SIZE;
+    {
+        unsigned int            vtcm_avail = 0u;
+        compute_res_vtcm_page_t total_layout;
+        compute_res_vtcm_page_t avail_layout;
+        HAP_compute_res_query_VTCM(0, &req_vtcm, &total_layout, &vtcm_avail, &avail_layout);
+    }
+    compute_res_attr_t res_attr;
+    HAP_compute_res_attr_init(&res_attr);
+    HAP_compute_res_attr_set_serialize(&res_attr, 0);
+    HAP_compute_res_attr_set_cache_mode(&res_attr, 1);
+    HAP_compute_res_attr_set_vtcm_param_v2(&res_attr, req_vtcm, req_vtcm, req_vtcm);
+    HAP_compute_res_attr_set_release_callback(&res_attr, q35_vtcm_release_cb, (void *) ctx);
+    HAP_compute_res_attr_set_hmx_param(&res_attr, 1);
+
+    ctx->vtcm_rctx = HAP_compute_res_acquire(&res_attr, 1000000u);
+    if (!ctx->vtcm_rctx) {
+        qwen35_htp_stop(handle);
+        return AEE_ENOMEMORY;
+    }
+
+    void * vtcm_ptr = NULL;
+    if (HAP_compute_res_attr_get_vtcm_ptr_v2(&res_attr, &vtcm_ptr, &req_vtcm) != 0 ||
+        req_vtcm < 2u * HTP_VTCM_GUARD_SIZE) {
+        qwen35_htp_stop(handle);
+        return AEE_ENOMEMORY;
+    }
+    ctx->vtcm_base = (uint8_t *) vtcm_ptr;
+    ctx->vtcm_size = htp_vtcm_usable_size(req_vtcm);
+    atomic_store(&ctx->vtcm_valid, false);
+    atomic_store(&ctx->vtcm_needs_release, false);
+
+    HAP_setFARFRuntimeLoggingParams(0xffff, NULL, 0);
+
+    err = q35_configure_power((void *) ctx, power_mode);
+    if (err != 0) {
+        qwen35_htp_stop(handle);
+        return err;
+    }
+
+    uint8_t *    dma_ptr    = (uint8_t *) ((uintptr_t) block + offset_dma);
+    const size_t size_dma_q = dma_queue_sizeof(256);
+    for (uint32_t i = 0u; i < n_threads; ++i) {
+        dma_ptr     = (uint8_t *) hex_align_up((uintptr_t) dma_ptr, dma_queue_alignof());
+        ctx->dma[i] = dma_queue_init(dma_ptr, 256, &ctx->trace[i]);
+        dma_ptr    += size_dma_q;
+    }
+
+    ctx->ddr_spad_size = HTP_DDR_SPAD_SIZE;
+    ctx->ddr_spad_base = memalign(128, ctx->ddr_spad_size);
+    if (!ctx->ddr_spad_base) {
+        qwen35_htp_stop(handle);
+        return AEE_ENOMEMORY;
+    }
+
+    htp_thread_reset();
+
+    void * spmd_ptr  = (void *) ((uintptr_t) block + offset_spmd);
+    ctx->spmd        = q35_spmd_init(spmd_ptr, n_hvx, Q35_SPMD_STACK_SIZE, ctx->dma, ctx->trace);
+    if (!ctx->spmd) {
+        qwen35_htp_stop(handle);
+        return AEE_ENOMEMORY;
+    }
+
+    void * hmx_ptr   = (void *) ((uintptr_t) block + offset_hmx);
+    ctx->hmx_queue   = hmx_queue_init(hmx_ptr, Q35_HMX_QUEUE_CAP, Q35_HMX_QUEUE_STACK, ctx->vtcm_rctx, ctx->dma, ctx->trace);
+    ctx->hmx_enabled = (ctx->hmx_queue != NULL);
+
+    // Map all session arenas once before enabling queue draining
+    for (uint32_t s = 0u; s < cfg.n_weight_slabs; ++s) {
+        sess->weights_addrs[s] = q35_resolve_fd(sess, cfg.weights_fd[s], cfg.weights_size[s], cfg.weights_is_ext != 0u, false);
+        if (sess->weights_addrs[s] == 0u) {
+            qwen35_htp_stop(handle);
+            return AEE_ENOMEMORY;
+        }
+    }
+    sess->state_addr   = q35_resolve_fd(sess, cfg.state_fd,   cfg.state_size,   cfg.state_is_ext   != 0u, true);
+    sess->scratch_addr = q35_resolve_fd(sess, cfg.scratch_fd, cfg.scratch_size, cfg.scratch_is_ext != 0u, true);
+    const uint64_t io_va = q35_resolve_fd(sess, cfg.io_fd, cfg.io_size, cfg.io_is_ext != 0u, true);
+    if (sess->state_addr == 0u || sess->scratch_addr == 0u || io_va == 0u || io_va > UINT32_MAX) {
+        qwen35_htp_stop(handle);
+        return AEE_ENOMEMORY;
+    }
+    sess->io_base = (uint8_t *) (uintptr_t) io_va;
+    if (cfg.n_npu > 1u) {
+        if (cfg.comm_is_ext != 0u) {
+            qwen35_htp_stop(handle);
+            return AEE_EBADPARM;
+        }
+        sess->comm_addr = q35_resolve_fd(sess, cfg.comm_fd, cfg.comm_size, false, true);
+        if (sess->comm_addr == 0u || sess->comm_addr > UINT32_MAX) {
+            qwen35_htp_stop(handle);
+            return AEE_ENOMEMORY;
+        }
+    }
+
+    q35_vtcm_acquire(ctx);
+    const bool dir_ok = q35_load_weight_dir(sess, cfg.n_weight_slabs, sess->weights_addrs[0]);
+    q35_vtcm_release(ctx);
+    if (!dir_ok) {
+        qwen35_htp_stop(handle);
+        return AEE_EBADPARM;
+    }
+
+    sess->state_size   = cfg.state_size;
+    sess->flags        = cfg.flags;
+    sess->n_npu        = cfg.n_npu;
+    sess->rank         = cfg.rank;
+    sess->state_layout = cfg.state_layout;
+    sess->io_layout    = cfg.io;
+
+    q35_hmx_init_type_tables();
+    q35_step_init_ops(&sess->step_ops, &sess->dir_cache, sess->weights_addrs, &sess->state_layout, sess->flags);
+    sess->attn_ops = q35_attn_get_ops(sess->step_ops.kv_is_q8);
+    q35_decode_plan_init(&sess->dec_plan, ctx, &sess->dir_cache, sess->weights_addrs, &sess->state_layout);
+
+    atomic_store(&ctx->killed, false);
+    atomic_store_explicit(&sess->ready, true, memory_order_release);
+
+    if (!sess->use_callbacks) {
+        ctx->main_stack = (void *) ((uintptr_t) block + offset_main_stack);
+
+        qurt_thread_attr_t tattr;
+        qurt_thread_attr_init(&tattr);
+        qurt_thread_attr_set_stack_addr(&tattr, ctx->main_stack);
+        qurt_thread_attr_set_stack_size(&tattr, size_main_stack);
+        qurt_thread_attr_set_priority(&tattr, main_prio);
+        qurt_thread_attr_set_name(&tattr, "q35-htp-main");
+
+        if (qurt_thread_create(&ctx->main_thread, &tattr, q35_main_thread, sess) != 0) {
+            qwen35_htp_stop(handle);
+            return AEE_ENOMEMORY;
+        }
+    }
+
+    return AEE_SUCCESS;
+}
+
+AEEResult qwen35_htp_stop(remote_handle64 handle) {
+    q35_htp_handle * h = (q35_htp_handle *) (uintptr_t) handle;
+    if (!h || !h->sess) {
+        return AEE_EBADPARM;
+    }
+    q35_htp_session *    sess = h->sess;
+    atomic_store_explicit(&sess->ready, false, memory_order_release);
+    struct htp_context * ctx  = sess->ctx;
+
+    if (ctx) {
+        atomic_store(&ctx->killed, true);
+        if (ctx->main_thread) {
+            int status = 0;
+            (void) qurt_thread_join(ctx->main_thread, &status);
+            ctx->main_thread = 0;
+        }
+
+        if (ctx->dsp_queue) {
+            dspqueue_close(ctx->dsp_queue);
+            ctx->dsp_queue = NULL;
+        }
+
+        if (ctx->spmd) {
+            q35_spmd_free(ctx->spmd);
+            ctx->spmd = NULL;
+        }
+
+        if (ctx->hmx_queue) {
+            hmx_queue_free(ctx->hmx_queue);
+            ctx->hmx_queue = NULL;
+        }
+        ctx->hmx_enabled = false;
+
+        for (uint32_t i = 0u; i < ctx->n_threads; ++i) {
+            if (ctx->dma[i]) {
+                dma_queue_free(ctx->dma[i]);
+                ctx->dma[i] = NULL;
+            }
+        }
+
+        if (ctx->vtcm_rctx) {
+            HAP_compute_res_release(ctx->vtcm_rctx);
+            ctx->vtcm_rctx = 0;
+            ctx->vtcm_base = NULL;
+        }
+
+#if (__HEXAGON_ARCH__ >= 79)
+        {
+            HAP_power_request_t req;
+            memset(&req, 0, sizeof(req));
+            req.type                    = HAP_power_set_DCVS_v3;
+            req.dcvs_v3.set_dcvs_enable = TRUE;
+            req.dcvs_v3.dcvs_enable     = TRUE;
+            HAP_set_ddr_perf_mode(&req, 0);
+            HAP_power_set((void *) ctx, &req);
+        }
+#endif
+        HAP_power_destroy((void *) ctx);
+
+        if (ctx->ddr_spad_base) {
+            free(ctx->ddr_spad_base);
+            ctx->ddr_spad_base = NULL;
+            ctx->ddr_spad_size = 0u;
+        }
+
+        free(ctx);
+        sess->ctx = NULL;
+    }
+
+    for (uint32_t i = 0u; i < Q35_MAX_MMAPS; ++i) {
+        q35_unmap_entry(&sess->mmaps[i]);
+    }
+
+    free(sess);
+    h->sess = NULL;
+    return AEE_SUCCESS;
+}
+
+AEEResult qwen35_htp_unmap_fd(remote_handle64 handle, int32 fd) {
+    q35_htp_handle * h = (q35_htp_handle *) (uintptr_t) handle;
+    if (!h || !h->sess) {
+        return AEE_EBADPARM;
+    }
+    q35_htp_session * sess = h->sess;
+    for (uint32_t i = 0u; i < Q35_MAX_MMAPS; ++i) {
+        if (fd < 0 || sess->mmaps[i].fd == fd) {
+            q35_unmap_entry(&sess->mmaps[i]);
+        }
+    }
+    return AEE_SUCCESS;
+}
+
+AEEResult qwen35_htp_set_profiler(remote_handle64 handle, uint32 mode, const qwen35_htp_pmu_conf * pmu) {
+    q35_htp_handle * h = (q35_htp_handle *) (uintptr_t) handle;
+    if (!h || !h->sess) {
+        return AEE_EBADPARM;
+    }
+    q35_htp_session * sess = h->sess;
+
+    if (mode == Q35_PROF_PMU && pmu) {
+        uint32_t evtcfg  = 0u;
+        uint32_t evtcfg1 = 0u;
+        uint32_t cfg     = 0u;
+        for (uint32_t i = 0u; i < 4u; ++i) {
+            evtcfg  |= ((pmu->events[i + 0u] & 0xFFu) << (i * 8u));
+            evtcfg1 |= ((pmu->events[i + 4u] & 0xFFu) << (i * 8u));
+        }
+        for (uint32_t i = 0u; i < Q35_PMU_NCNT; ++i) {
+            cfg |= (((pmu->events[i] >> 8) & 0x3u) << (i * 2u));
+        }
+        qurt_pmu_set(QURT_PMUCFG,     cfg);
+        qurt_pmu_set(QURT_PMUEVTCFG,  evtcfg);
+        qurt_pmu_set(QURT_PMUEVTCFG1, evtcfg1);
+        qurt_pmu_enable(1);
+    }
+
+    sess->prof_mode = mode;
+    return AEE_SUCCESS;
+}

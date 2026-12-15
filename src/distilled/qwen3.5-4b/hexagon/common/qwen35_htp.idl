@@ -1,0 +1,20 @@
+// FastRPC IDL interface for Distilled Qwen3.5-4B Hexagon HTP (v81+)
+
+#ifndef QWEN35_HTP_IDL
+#define QWEN35_HTP_IDL
+
+#include "AEEStdDef.idl"
+#include "remote.idl"
+
+struct qwen35_htp_pmu_conf {
+    uint32 events[8];
+};
+
+interface qwen35_htp : remote_handle64 {
+    AEEResult start(in uint32 sess_id, in uint64 dsp_queue_id, in uint32 power_mode, in sequence<octet> cfg);
+    AEEResult stop();
+    AEEResult unmap_fd(in int32 fd);
+    AEEResult set_profiler(in uint32 mode, in qwen35_htp_pmu_conf pmu);
+};
+
+#endif

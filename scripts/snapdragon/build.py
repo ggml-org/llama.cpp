@@ -109,7 +109,10 @@ def main():
     parser.add_argument("--hex-debug", "--hexagon-debug", action="store_true", help="Enable Hexagon HTP debug output (sets GGML_HEXAGON_HTP_DEBUG=ON)")
     parser.add_argument("--stub", "--hex-stub", action="store_true", help="Build Hexagon backend in stub mode (sets GGML_HEXAGON_STUB=ON)")
     parser.add_argument("--hex-only", "--hexagon-only", action="store_true", help="Only build and push ggml-hexagon and libggml-htp libraries")
-    parser.add_argument("--hex-arch", choices=["v73", "v75", "v79", "v81", "v85", "73", "75", "79", "81", "85"], help="Specific Hexagon DSP architecture to build with --hex-only (default: all)")
+    parser.add_argument("--hex-arch", choices=["v73", "v75", "v79", "v81", "v85", "73", "75", "79", "81", "85"], help="Specific Hexagon DSP architecture to build with --hex-only or --distilled-only (default: all)")
+    parser.add_argument("--distilled", action="store_true", help="Build distilled model plugins (sets LLAMA_DISTILLED=ON)")
+    parser.add_argument("--distilled-trace", action="store_true", help="Enable compile-time tracing and PMU profiling in distilled Hexagon plugins (sets LLAMA_DISTILLED=ON and LLAMA_DISTILLED_HEXAGON_TRACE=ON)")
+    parser.add_argument("--distilled-only", action="store_true", help="Only build and push distilled host and NPU libraries")
 
     # Push options
     parser.add_argument("--push", action="store_true", help="Push built package to the target device via ADB or SSH/SCP")
@@ -193,16 +196,52 @@ def main():
     if args.hex_arch:
         hex_arch = args.hex_arch if args.hex_arch.startswith("v") else f"v{args.hex_arch}"
 
+    if args.distilled_trace or args.distilled_only:
+        args.distilled = True
+
+    if args.stub and args.distilled_only:
+        logger.error("Error: --stub cannot be combined with --distilled-only (distilled Hexagon plugins require the Hexagon SDK).")
+        sys.exit(1)
+
+    partial_targets = []
     if args.hex_only:
         if args.stub:
-            hex_targets = ["ggml-hexagon"]
+            partial_targets += ["ggml-hexagon"]
         elif hex_arch:
-            hex_targets = ["ggml-hexagon", f"htp-{hex_arch}"]
+            partial_targets += ["ggml-hexagon", f"htp-{hex_arch}"]
         else:
-            hex_targets = ["ggml-hexagon", "htp-v73", "htp-v75", "htp-v79", "htp-v81", "htp-v85"]
+            partial_targets += ["ggml-hexagon", "htp-v73", "htp-v75", "htp-v79", "htp-v81", "htp-v85"]
+
+    if args.distilled_only:
+        if hex_arch:
+            if hex_arch not in ("v81", "v85"):
+                logger.error(f"Error: distilled Hexagon plugins require v81+, got '{hex_arch}'.")
+                sys.exit(1)
+            partial_targets += [
+                "llama-distilled-qwen35-hexagon", f"distilled-qwen35-htp-{hex_arch}",
+            ]
+        else:
+            partial_targets += [
+                "llama-distilled-qwen35-hexagon", "distilled-qwen35-htp-v81", "distilled-qwen35-htp-v85",
+            ]
+
+    partial_only = args.hex_only or args.distilled_only
 
     hex_debug_arg = f"-DGGML_HEXAGON_HTP_DEBUG={'ON' if args.hex_debug else 'OFF'}"
     hex_stub_arg = f"-DGGML_HEXAGON_STUB={'ON' if args.stub else 'OFF'}"
+    distilled_args = [
+        f"-DLLAMA_DISTILLED={'ON' if args.distilled else 'OFF'}",
+        f"-DLLAMA_DISTILLED_HEXAGON_TRACE={'ON' if args.distilled_trace else 'OFF'}",
+    ]
+    if args.distilled:
+        if args.stub:
+            distilled_args.append("-DLLAMA_DISTILLED_HEXAGON=OFF")
+        else:
+            distilled_args.append("-DLLAMA_DISTILLED_HEXAGON=ON")
+            if hex_arch and hex_arch in ("v81", "v85"):
+                distilled_args.append(f"-DLLAMA_DISTILLED_HEXAGON_ARCHS={hex_arch}")
+            else:
+                distilled_args.append("-DLLAMA_DISTILLED_HEXAGON_ARCHS=v81;v85")
 
     if args.no_docker:
         # Native/local host build
@@ -210,7 +249,7 @@ def main():
         install_prefix = os.path.join(repo_root, install_dir, "llama.cpp")
 
         # Configure
-        configure_cmd = ["cmake", f"--preset={preset}", hex_debug_arg, hex_stub_arg, "-B", build_dir]
+        configure_cmd = ["cmake", f"--preset={preset}", hex_debug_arg, hex_stub_arg] + distilled_args + ["-B", build_dir]
         logger.info(f"+ {' '.join(configure_cmd)}")
         res = subprocess.run(configure_cmd, cwd=repo_root)
         if res.returncode != 0:
@@ -219,8 +258,8 @@ def main():
 
         # Build
         build_cmd = ["cmake", "--build", build_dir]
-        if args.hex_only:
-            build_cmd += ["--target"] + hex_targets
+        if partial_only:
+            build_cmd += ["--target"] + partial_targets
         build_cmd += ["-j", str(jobs)]
         logger.info(f"+ {' '.join(build_cmd)}")
         res = subprocess.run(build_cmd, cwd=repo_root)
@@ -229,7 +268,8 @@ def main():
             sys.exit(res.returncode)
 
         # Install
-        install_cmd = ["cmake", "--install", build_dir, "--prefix", install_prefix]
+        install_src_dir = os.path.join(build_dir, "src", "distilled") if (args.distilled_only and not args.hex_only) else build_dir
+        install_cmd = ["cmake", "--install", install_src_dir, "--prefix", install_prefix]
         logger.info(f"+ {' '.join(install_cmd)}")
         res = subprocess.run(install_cmd, cwd=repo_root)
         if res.returncode != 0:
@@ -243,11 +283,17 @@ def main():
 
         install_prefix_container = f"/workspace/{install_dir}/llama.cpp"
 
-        target_args = f"--target {' '.join(hex_targets)} " if args.hex_only else ""
+        target_args = f"--target {' '.join(partial_targets)} " if partial_only else ""
+        distilled_args_str = " ".join(shlex.quote(x) for x in distilled_args)
+        install_dir_container = (
+            f"/workspace/{build_dir}/src/distilled"
+            if (args.distilled_only and not args.hex_only)
+            else f"/workspace/{build_dir}"
+        )
         build_sh_cmd = (
-            f"cmake --preset {preset} {hex_debug_arg} {hex_stub_arg} -B /workspace/{build_dir} && "
+            f"cmake --preset {preset} {hex_debug_arg} {hex_stub_arg} {distilled_args_str} -B /workspace/{build_dir} && "
             f"cmake --build /workspace/{build_dir} {target_args}-j {jobs} && "
-            f"cmake --install /workspace/{build_dir} --prefix {install_prefix_container}"
+            f"cmake --install {install_dir_container} --prefix {install_prefix_container}"
         )
 
         docker_cmd = [
@@ -296,20 +342,29 @@ def main():
 
         sub_items = [item for item in os.listdir(src_path) if not item.startswith(".")]
 
-        if args.hex_only:
+        partial_libs = []
+        if partial_only:
             lib_dir = os.path.join(src_path, "lib")
-            hex_libs = glob.glob(os.path.join(lib_dir, "libggml-hexagon*"))
-            if not args.stub:
+            if args.hex_only:
+                partial_libs += glob.glob(os.path.join(lib_dir, "libggml-hexagon*"))
+                if not args.stub:
+                    if hex_arch:
+                        partial_libs += glob.glob(os.path.join(lib_dir, f"libggml-htp-{hex_arch}*"))
+                    else:
+                        partial_libs += glob.glob(os.path.join(lib_dir, "libggml-htp*"))
+
+            if args.distilled_only:
+                partial_libs += glob.glob(os.path.join(lib_dir, "libllama-distilled-*"))
                 if hex_arch:
-                    hex_libs += glob.glob(os.path.join(lib_dir, f"libggml-htp-{hex_arch}*"))
+                    partial_libs += glob.glob(os.path.join(lib_dir, f"libdistilled-*-htp-{hex_arch}*"))
                 else:
-                    hex_libs += glob.glob(os.path.join(lib_dir, "libggml-htp*"))
+                    partial_libs += glob.glob(os.path.join(lib_dir, "libdistilled-*-htp*"))
 
             if args.hex_debug:
-                hex_libs += glob.glob(os.path.join(lib_dir, "*.farf"))
+                partial_libs += glob.glob(os.path.join(lib_dir, "*.farf"))
 
-            if not hex_libs:
-                logger.error(f"Error: no hexagon libraries found in {lib_dir} to push.")
+            if not partial_libs:
+                logger.error(f"Error: no matching libraries found in {lib_dir} to push.")
                 sys.exit(1)
 
         if target_transport == "adb":
@@ -320,8 +375,8 @@ def main():
             if target_type == "linux":
                 adb_root(adb_cmd)
 
-            if args.hex_only:
-                logger.info("\nPushing Hexagon libraries to target device via ADB...")
+            if partial_only:
+                logger.info("\nPushing selected libraries to target device via ADB...")
                 target_lib_dir = f"{target_dir}/lib"
                 mkdir_cmd = adb_cmd + ["shell", f"mkdir -p {shlex.quote(target_lib_dir)}"]
                 logger.info(f"+ {' '.join(mkdir_cmd)}")
@@ -333,14 +388,14 @@ def main():
                     rm_farf_cmd = adb_cmd + ["shell", f"rm -f {shlex.quote(target_lib_dir)}/*.farf"]
                     logger.info(f"+ {' '.join(rm_farf_cmd)}")
                     subprocess.run(rm_farf_cmd)
-                for lib in hex_libs:
+                for lib in partial_libs:
                     push_cmd = adb_cmd + ["push", lib, f"{target_lib_dir}/"]
                     logger.info(f"+ {' '.join(push_cmd)}")
                     res = subprocess.run(push_cmd)
                     if res.returncode != 0:
                         logger.error("ADB push failed.")
                         sys.exit(res.returncode)
-                logger.info("Hexagon libraries deployed successfully!")
+                logger.info("Libraries deployed successfully!")
             elif target_type == "linux":
                 logger.info("\nDeploying Linux package to target device via ADB tar...")
                 remote_archive = f"/tmp/llama.cpp-package-{os.getpid()}.tar.gz"
@@ -406,20 +461,20 @@ def main():
                 logger.error("Error: SSH host not specified in target (e.g. use linux:user@host, lnx:user@host, or ubuntu:user@host). Cannot deploy.")
                 sys.exit(1)
 
-            if args.hex_only:
-                logger.info(f"\nDeploying Hexagon libraries to Linux device {ssh_host} via SCP...")
+            if partial_only:
+                logger.info(f"\nDeploying selected libraries to Linux device {ssh_host} via SCP...")
                 target_lib_dir = f"{target_dir}/lib"
                 if not args.hex_debug:
                     rm_farf_cmd = ["ssh", ssh_host, f"rm -f {target_lib_dir}/*.farf"]
                     logger.info(f"+ {' '.join(rm_farf_cmd)}")
                     subprocess.run(rm_farf_cmd)
-                deploy_cmd = ["scp"] + hex_libs + [f"{ssh_host}:{target_lib_dir}/"]
+                deploy_cmd = ["scp"] + partial_libs + [f"{ssh_host}:{target_lib_dir}/"]
                 logger.info(f"+ {' '.join(deploy_cmd)}")
                 res = subprocess.run(deploy_cmd)
                 if res.returncode != 0:
                     logger.error("SCP deploy failed.")
                     sys.exit(res.returncode)
-                logger.info("Hexagon libraries deployed successfully!")
+                logger.info("Libraries deployed successfully!")
             else:
                 # Clean stale package files on remote host
                 if sub_items:
