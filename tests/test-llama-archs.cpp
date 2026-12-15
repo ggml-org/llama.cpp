@@ -421,6 +421,8 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         n_head  = 4;
         n_ff    = 24;
         n_layer = 3;
+    } else if (arch == LLM_ARCH_ZAYA1) {
+        n_vocab = 320; // > 256 to exercise the TiDAR Markov top-k=256 shortlist path
     }
 
     uint32_t n_head_kv = n_head;
@@ -1062,6 +1064,32 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         ggml_format_name(&t, "convnext.%" PRIu32 ".dw.weight", il);
         gguf_add_tensor(ms.gguf_ctx, &t);
     }
+
+    if (arch == LLM_ARCH_ZAYA1) {
+        ms.add_kv(LLM_KV_DFLASH_BLOCK_SIZE, uint32_t(4));
+        ggml_tensor t;
+        memset(&t, 0, sizeof(ggml_tensor));
+        t.type  = GGML_TYPE_F16;
+        t.ne[0] = n_embd;
+        t.ne[1] = n_vocab;
+        t.ne[2] = 1;
+        t.ne[3] = 1;
+        t.nb[0] = ggml_type_size(t.type);
+        t.nb[1] = t.nb[0] * t.ne[0];
+        t.nb[2] = t.nb[1] * t.ne[1];
+        t.nb[3] = t.nb[2];
+        ggml_format_name(&t, "tidar_output.weight");
+        gguf_add_tensor(ms.gguf_ctx, &t);
+
+        t.ne[0] = 16;
+        t.nb[1] = t.nb[0] * t.ne[0];
+        t.nb[2] = t.nb[1] * t.ne[1];
+        t.nb[3] = t.nb[2];
+        ggml_format_name(&t, "markov_w1.weight");
+        gguf_add_tensor(ms.gguf_ctx, &t);
+        ggml_format_name(&t, "markov_w2.weight");
+        gguf_add_tensor(ms.gguf_ctx, &t);
+    }
     return ret;
 }
 
@@ -1312,6 +1340,217 @@ static double check_draft_rollback(llama_model * model, const std::vector<llama_
         if (!llama_memory_seq_rm(llama_get_memory(lctx.get()), 0, pos + 1, -1)) {
             throw std::runtime_error("failed to reject the drafts");
         }
+    }
+
+    return nmse(ref, logits);
+}
+
+// TiDAR self-speculative decoding: single-forward verify/canvas parity across multiple ubatches + llama_tidar_draft (host & dev),
+// mixed SF+prompt batching, and two-forward canvas-scope draft + post-rollback parity
+static double check_tidar(llama_model * model, const std::vector<llama_token> & tokens, const std::vector<float> & logits_ref) {
+    const uint32_t n_vocab    = llama_vocab_n_tokens(llama_model_get_vocab(model));
+    const uint32_t n_embd     = llama_model_n_embd_out(model);
+    const uint32_t n_tokens   = tokens.size();
+    const int32_t  block_size = llama_model_tidar_block_size(model);
+    if (block_size != 4) {
+        throw std::runtime_error("unexpected TiDAR block size");
+    }
+
+    llama_context_params ctx_params = llama_context_default_params();
+    ctx_params.n_ctx           = 0;
+    ctx_params.n_seq_max       = 2;
+    ctx_params.n_threads       = 4;
+    ctx_params.n_threads_batch = 4;
+    // 2 SF sequences of 7 rows each (14 total) span 2 ubatches when n_ubatch == 8
+    ctx_params.n_ubatch        = 8;
+    ctx_params.n_rs_seq        = 2;
+
+    llama_context_ptr lctx(llama_init_from_model(model, ctx_params));
+    if (!lctx) {
+        throw std::runtime_error("failed to create llama context for TiDAR");
+    }
+
+    common_batch batch(lctx.get());
+    llama_set_embeddings_nextn(lctx.get(), true, false);
+
+    // decode shared prefix into seq 0 and seq 1
+    const uint32_t n_pref = n_tokens / 2;
+    batch.clear();
+    for (llama_seq_id s = 0; s < 2; ++s) {
+        for (uint32_t pos = 0; pos < n_pref; ++pos) {
+            batch.add(tokens[pos], pos, s, false);
+        }
+    }
+    if (llama_process(lctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
+        throw std::runtime_error("TiDAR prefix decode failed");
+    }
+
+    std::vector<float> logits;
+    std::vector<float> ref;
+    const llama_token mask_tok = 0;
+
+    // two consecutive multi-ubatch single-forward steps (step 0 on host embd_nextn, step 1 with h_nextn_dev if available)
+    for (int step_idx = 0; step_idx < 2; ++step_idx) {
+        const uint32_t pos = n_pref + (uint32_t) step_idx;
+        if (step_idx == 1) {
+            llama_set_embeddings_nextn_dev(lctx.get(), true);
+        }
+
+        batch.clear();
+        int32_t anchor_row[2] = { -1, -1 };
+        int32_t tail_row[2]   = { -1, -1 };
+        for (llama_seq_id s = 0; s < 2; ++s) {
+            anchor_row[s] = (int32_t) batch.size();
+            batch.add(tokens[pos], pos, s, true);
+            for (int32_t d = 1; d <= 2; ++d) {
+                batch.add((tokens[pos] + d + s) % n_vocab, pos + d, s, true);
+            }
+            for (int32_t c = 0; c < block_size; ++c) {
+                const int32_t r = (int32_t) batch.size();
+                batch.add(mask_tok, pos + 1 + c, s, false);
+                batch.tokens[r].attn_scope = LLAMA_ATTN_SCOPE_SPEC_BIDIR;
+                if (c == 0) {
+                    tail_row[s] = r;
+                }
+            }
+        }
+        if (llama_process(lctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
+            throw std::runtime_error("TiDAR-SF decode failed");
+        }
+
+        for (int s = 0; s < 2; ++s) {
+            const float * logits_ith = llama_get_logits_ith(lctx.get(), anchor_row[s]);
+            logits.insert(logits.end(), logits_ith, logits_ith + n_vocab);
+            ref.insert(ref.end(), logits_ref.begin() + (size_t) pos*n_vocab, logits_ref.begin() + (size_t) (pos + 1)*n_vocab);
+        }
+
+        std::vector<float> h_sf;
+        if (step_idx == 0) {
+            const float * h_all = llama_get_embeddings_nextn(lctx.get());
+            GGML_ASSERT(h_all != nullptr);
+            h_sf.assign(h_all + (size_t) tail_row[0] * n_embd, h_all + (size_t) (tail_row[0] + block_size) * n_embd);
+        }
+
+        // single-seq vs batched 2-seq draft consistency + fluctuating n_steps (3 -> 2)
+        const int32_t     rows_s0[3] = { tail_row[0] + 1, tail_row[0] + 2, tail_row[0] + 3 };
+        const int32_t     rows_s1[3] = { tail_row[1] + 1, tail_row[1] + 2, tail_row[1] + 3 };
+        const int32_t     rows_2[6]  = { rows_s0[0], rows_s0[1], rows_s0[2], rows_s1[0], rows_s1[1], rows_s1[2] };
+        const llama_token prev_2[2]  = { tokens[pos], (llama_token) ((tokens[pos] + 1) % n_vocab) };
+        llama_token       out_s0[3]  = {};
+        llama_token       out_s1[3]  = {};
+        llama_token       out_2[6]   = {};
+        GGML_ASSERT(llama_tidar_draft(lctx.get(), 1, 3, rows_s0, &prev_2[0], out_s0) == 0);
+        GGML_ASSERT(llama_tidar_draft(lctx.get(), 1, 3, rows_s1, &prev_2[1], out_s1) == 0);
+        GGML_ASSERT(llama_tidar_draft(lctx.get(), 2, 3, rows_2,  prev_2,     out_2)  == 0);
+        for (int i = 0; i < 3; ++i) {
+            GGML_ASSERT(out_s0[i] >= 0 && (uint32_t) out_s0[i] < n_vocab);
+            GGML_ASSERT(out_s1[i] >= 0 && (uint32_t) out_s1[i] < n_vocab);
+            GGML_ASSERT(out_2[i]     == out_s0[i]);
+            GGML_ASSERT(out_2[3 + i] == out_s1[i]);
+        }
+        const int32_t rows_2s[4] = { rows_s0[0], rows_s0[1], rows_s1[0], rows_s1[1] };
+        llama_token   out_2s[4]  = {};
+        GGML_ASSERT(llama_tidar_draft(lctx.get(), 2, 2, rows_2s, prev_2, out_2s) == 0);
+        GGML_ASSERT(out_2s[0] == out_s0[0] && out_2s[1] == out_s0[1]);
+        GGML_ASSERT(out_2s[2] == out_s1[0] && out_2s[3] == out_s1[1]);
+
+        for (llama_seq_id s = 0; s < 2; ++s) {
+            if (!llama_memory_seq_rm(llama_get_memory(lctx.get()), s, pos + 1, -1)) {
+                throw std::runtime_error("TiDAR-SF rollback failed");
+            }
+        }
+
+        // verify SF canvas hidden rows match an independent all-canvas pass (standard ssm_conv path) after rollback
+        if (step_idx == 0) {
+            batch.clear();
+            for (int32_t c = 0; c < block_size; ++c) {
+                const int32_t r = (int32_t) batch.size();
+                batch.add(mask_tok, pos + 1 + c, 0, false);
+                batch.tokens[r].attn_scope = LLAMA_ATTN_SCOPE_SPEC_BIDIR;
+            }
+            if (llama_process(lctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
+                throw std::runtime_error("TiDAR canvas reference decode failed");
+            }
+            const float * h_all = llama_get_embeddings_nextn(lctx.get());
+            GGML_ASSERT(h_all != nullptr);
+            std::vector<float> h_ref(h_all, h_all + (size_t) block_size * n_embd);
+            if (nmse(h_ref, h_sf) > 1e-5) {
+                throw std::runtime_error("TiDAR-SF canvas hidden states mismatch reference");
+            }
+            GGML_ASSERT(llama_memory_seq_rm(llama_get_memory(lctx.get()), 0, pos + 1, -1));
+        }
+    }
+
+    // mixed batch: seq 0 runs SF verify+canvas while seq 1 runs unscoped prompt tokens in the same decode call
+    {
+        const uint32_t pos = n_pref + 2;
+        GGML_ASSERT(llama_memory_seq_rm(llama_get_memory(lctx.get()), 1, -1, -1));
+        batch.clear();
+        const int32_t s0_anchor = (int32_t) batch.size();
+        batch.add(tokens[pos], pos, 0, true);
+        batch.add((tokens[pos] + 1) % n_vocab, pos + 1, 0, true);
+        for (int32_t c = 0; c < block_size; ++c) {
+            const int32_t r = (int32_t) batch.size();
+            batch.add(mask_tok, pos + 1 + c, 0, false);
+            batch.tokens[r].attn_scope = LLAMA_ATTN_SCOPE_SPEC_BIDIR;
+        }
+        int32_t s1_last = -1;
+        for (uint32_t p = 0; p <= pos; ++p) {
+            s1_last = (int32_t) batch.size();
+            batch.add(tokens[p], p, 1, p == pos);
+        }
+        if (llama_process(lctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
+            throw std::runtime_error("TiDAR-SF mixed prompt+gen decode failed");
+        }
+        for (int32_t r : { s0_anchor, s1_last }) {
+            const float * logits_ith = llama_get_logits_ith(lctx.get(), r);
+            logits.insert(logits.end(), logits_ith, logits_ith + n_vocab);
+            ref.insert(ref.end(), logits_ref.begin() + (size_t) pos*n_vocab, logits_ref.begin() + (size_t) (pos + 1)*n_vocab);
+        }
+        // roll back the 1 rejected draft token, leaving rs_idx[0] == 1 pending for the TF canvas pass below
+        GGML_ASSERT(llama_memory_seq_rm(llama_get_memory(lctx.get()), 0, pos + 1, -1));
+    }
+
+    // TiDAR two-forward: full block_size SPEC_BIDIR canvas immediately after a recurrent rollback, then verify parity
+    {
+        const uint32_t pos     = n_pref + 3;
+        const int32_t  n_draft = block_size - 2; // 2 drafts from a 4-token full canvas
+
+        batch.clear();
+        const int32_t r0 = (int32_t) batch.size();
+        batch.add(tokens[pos - 1], pos, 0, false);
+        batch.tokens[r0].attn_scope = LLAMA_ATTN_SCOPE_SPEC_BIDIR;
+        int32_t draft_rows[3] = {};
+        for (int32_t i = 0; i < block_size - 1; ++i) {
+            const int32_t r = (int32_t) batch.size();
+            batch.add(mask_tok, pos + 1 + i, 0, false);
+            batch.tokens[r].attn_scope = LLAMA_ATTN_SCOPE_SPEC_BIDIR;
+            if (i < n_draft) {
+                draft_rows[i] = r;
+            }
+        }
+        if (llama_process(lctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
+            throw std::runtime_error("TiDAR-TF draft decode failed");
+        }
+        llama_token tf_drafts[3] = {};
+        const llama_token tf_prev = tokens[pos - 1];
+        GGML_ASSERT(llama_tidar_draft(lctx.get(), 1, n_draft, draft_rows, &tf_prev, tf_drafts) == 0);
+        for (int32_t i = 0; i < n_draft; ++i) {
+            GGML_ASSERT(tf_drafts[i] >= 0 && (uint32_t) tf_drafts[i] < n_vocab);
+        }
+
+        if (!llama_memory_seq_rm(llama_get_memory(lctx.get()), 0, pos, -1)) {
+            throw std::runtime_error("TiDAR-TF canvas eviction failed");
+        }
+
+        batch.clear();
+        batch.add(tokens[pos], pos, 0, true);
+        if (llama_process(lctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
+            throw std::runtime_error("TiDAR-TF post-eviction verify decode failed");
+        }
+        const float * logits_ith = llama_get_logits_ith(lctx.get(), 0);
+        logits.insert(logits.end(), logits_ith, logits_ith + n_vocab);
+        ref.insert(ref.end(), logits_ref.begin() + (size_t) pos*n_vocab, logits_ref.begin() + (size_t) (pos + 1)*n_vocab);
     }
 
     return nmse(ref, logits);
@@ -1796,11 +2035,20 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                         // the k-pool layout is updated in place when drafts are rejected
                         // TODO: the meta backend aborts with n_rs_seq > 0 (view of permuted tensor not implemented)
                         if ((arch == LLM_ARCH_QWEN4EXP || arch == LLM_ARCH_GLM5_NEXT ||
-                                 arch == LLM_ARCH_NEMOCHONK) && dc.split_mode != LLAMA_SPLIT_MODE_TENSOR) {
+                                 arch == LLM_ARCH_NEMOCHONK || arch == LLM_ARCH_ZAYA1) && dc.split_mode != LLAMA_SPLIT_MODE_TENSOR) {
                             const double nmse_rollback = check_draft_rollback(model_and_ctx_dev.first.get(), tokens, logits_dev);
                             if (!(nmse_rollback <= 1e-4)) {
                                 if (test_ok) {
                                     status_nmse = "\033[1;31mFAIL\033[0m (rollback)";
+                                }
+                                test_ok = false;
+                            }
+                        }
+                        if (arch == LLM_ARCH_ZAYA1 && dc.split_mode != LLAMA_SPLIT_MODE_TENSOR) {
+                            const double nmse_tidar = check_tidar(model_and_ctx_dev.first.get(), tokens, logits_dev);
+                            if (!(nmse_tidar <= 1e-4)) {
+                                if (test_ok) {
+                                    status_nmse = "\033[1;31mFAIL\033[0m (tidar)";
                                 }
                                 test_ok = false;
                             }

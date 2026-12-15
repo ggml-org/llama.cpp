@@ -3991,6 +3991,13 @@ bool llama_model_classifier_free_guidance(const struct llama_model * model) {
     return model->hparams.classifier_free_guidance;
 }
 
+int32_t llama_model_tidar_block_size(const struct llama_model * model) {
+    if (model == nullptr || model->tidar_output == nullptr) {
+        return 0;
+    }
+    return (int32_t) model->hparams.dflash_block_size;
+}
+
 uint32_t llama_model_get_tok_embd_rows(const struct llama_model * model, const llama_token * tokens, uint32_t n_tokens, float * out) {
     if (model->vocab.n_tokens() == 0 || model->tok_embd == nullptr || tokens == nullptr || out == nullptr) {
         return 0;

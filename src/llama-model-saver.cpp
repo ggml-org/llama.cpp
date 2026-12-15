@@ -238,6 +238,9 @@ void llama_model_saver::add_kv_from_model() {
     add_kv(LLM_KV_ATTN_LOGIT_SOFTCAPPING,            hparams.f_attn_logit_softcapping);
     add_kv(LLM_KV_ROUTER_LOGIT_SOFTCAPPING,          hparams.f_router_logit_softcapping);
     add_kv(LLM_KV_ROUTER_HIDDEN_SIZE,                hparams.n_router_hidden);
+    if (hparams.dflash_block_size > 0) {
+        add_kv(LLM_KV_DFLASH_BLOCK_SIZE,             hparams.dflash_block_size);
+    }
     add_kv(LLM_KV_FINAL_LOGIT_SOFTCAPPING,           hparams.f_final_logit_softcapping);
     add_kv(LLM_KV_SWIN_NORM,                         hparams.swin_norm);
     add_kv(LLM_KV_RESCALE_EVERY_N_LAYERS,            hparams.rescale_every_n_layers);
@@ -586,6 +589,9 @@ void llama_model_saver::add_tensors_from_model() {
     add_tensor(model->hc_head_up);
     add_tensor(model->res_scale_in);
     add_tensor(model->res_scale_in_b);
+    add_tensor(model->tidar_output);
+    add_tensor(model->dspark_markov_w1);
+    add_tensor(model->dspark_markov_w2);
 
     // looped architectures alias physical tensors across cache slots; save each
     // tensor once. a different tensor with an existing name still asserts below

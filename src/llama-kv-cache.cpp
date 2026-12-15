@@ -1321,6 +1321,10 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & 
 
             cells.pos_set(idx, ubatch.pos[i]);
 
+            if (ubatch.attn_scope && ubatch.attn_scope[i] == LLAMA_ATTN_SCOPE_SPEC_BIDIR) {
+                cells.bidir_set(idx);
+            }
+
             if (ubatch.is_pos_2d() || ubatch.token || hparams.ple_n_heads > 0) {
                 llama_kv_cell_ext ext;
 
@@ -1883,6 +1887,18 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
         seq_first[seq_id]   = std::min(seq_first[seq_id],   i);
     }
 
+    // min position of bidirectional draft canvas tokens in the batch for each sequence
+    llama_pos seq_bidir_pos_min[LLAMA_MAX_SEQ];
+    if (ubatch->attn_scope) {
+        std::fill(seq_bidir_pos_min, seq_bidir_pos_min + LLAMA_MAX_SEQ, INT32_MAX);
+        for (uint32_t i = 0; i < ubatch->n_tokens; ++i) {
+            if (ubatch->attn_scope[i] == LLAMA_ATTN_SCOPE_SPEC_BIDIR) {
+                const llama_seq_id seq_id = ubatch->seq_id[i][0];
+                seq_bidir_pos_min[seq_id] = std::min(seq_bidir_pos_min[seq_id], ubatch->pos[i]);
+            }
+        }
+    }
+
     for (uint32_t s = 0; s < n_stream; ++s) {
         // bookkeeping of the KQ mask cells that could change for other tokens of the same sequence
         std::unordered_map<llama_seq_id, uint32_t>              seq_srct;
@@ -1906,6 +1922,9 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
             // for M-RoPE
             const llama_pos p1_x = is_2d ? ubatch->pos[iq + ubatch->n_tokens*2] : 0;
             const llama_pos p1_y = is_2d ? ubatch->pos[iq + ubatch->n_tokens]   : 0;
+
+            const bool has_bidir = ubatch->attn_scope != nullptr || cells.has_bidir();
+            const bool q_bidir   = ubatch->attn_scope != nullptr && ubatch->attn_scope[iq] == LLAMA_ATTN_SCOPE_SPEC_BIDIR;
 
             const uint64_t idst = n_kv*i;
 
@@ -1937,6 +1956,8 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
             }
 
             for (uint32_t jj = 0; jj < n_kv; ++jj) {
+                bool bidir_canvas = false;
+
                 // column of the mask
                 uint32_t c = jj;
 
@@ -1974,7 +1995,20 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
                     }
                 }
 
-                if (causal) {
+                if (has_bidir && p0 >= seq_pos_min[seq_id]) {
+                    const bool k_bidir = cells.is_bidir(j);
+                    if (q_bidir) {
+                        if (k_bidir) {
+                            bidir_canvas = true;
+                        } else if (p0 >= seq_bidir_pos_min[seq_id]) {
+                            goto skip;
+                        }
+                    } else if (k_bidir) {
+                        goto skip;
+                    }
+                }
+
+                if (causal && !bidir_canvas) {
                     // mask future tokens
                     if (p0 > p1) {
                         goto skip;

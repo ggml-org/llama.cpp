@@ -236,6 +236,9 @@ class TensorNameMap:
         MODEL_TENSOR.RES_SCALE_IN: (
             "model.input_hidden_states",  # zaya1
         ),
+        MODEL_TENSOR.TIDAR_OUTPUT: (
+            "diffusion_output_layer",     # zaya1.5
+        ),
     }
 
     block_mappings_cfg: dict[MODEL_TENSOR, tuple[str, ...]] = {
@@ -1907,10 +1910,12 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.DSPARK_MARKOV_W1: (
+            "diffusion_markov_head.w1",    # zaya1.5
             "model.markov_head.markov_w1", # dspark
         ),
 
         MODEL_TENSOR.DSPARK_MARKOV_W2: (
+            "diffusion_markov_head.w2",    # zaya1.5
             "model.markov_head.markov_w2", # dspark
         ),
 

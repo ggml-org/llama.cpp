@@ -210,8 +210,16 @@ LLAMA_API float * llama_get_embeddings_pool_span(struct llama_context * ctx, int
 // max spans accepted in one ubatch: 64 when pooling, 1024 for decision heads
 LLAMA_API uint32_t llama_n_spans_max(const struct llama_context * ctx);
 
-// entries packed after a shared prefix in one sequence, contexts without memory only
-// 0 (default) is seen by all, scope k > 0 is hidden from other scopes in full attn layers
+// attention scope values for llama_batch_ext_set_attn_scope():
+//   0 : committed prefix / anchor (causal, seen by all)
+//  >0 : isolated causal scopes (e.g. decision options; each sees 0 and its own scope)
+//  <0 : ephemeral bidirectional draft scope
+enum llama_attn_scope {
+    LLAMA_ATTN_SCOPE_DEFAULT    =  0, // committed prefix / anchor (causal, seen by all)
+    LLAMA_ATTN_SCOPE_SPEC_BIDIR = -1, // ephemeral bidirectional draft canvas (sees prefix before canvas and -1; never committed)
+};
+
+// assign an attention scope to token idx of the batch (see enum llama_attn_scope)
 LLAMA_API bool llama_batch_ext_set_attn_scope(struct llama_batch_ext * batch, int32_t idx, int32_t scope);
 
 // Label of option i of a decision model ("<arch>.decision.labels"), nullptr past the last one
@@ -244,3 +252,18 @@ LLAMA_API uint32_t llama_model_n_tokens_delay(const struct llama_model * model);
 
 // each sequence is paired with an unconditional one at n_seq_max / 2 + seq_id, in a unified KV cache
 LLAMA_API bool llama_model_classifier_free_guidance(const struct llama_model * model);
+
+// TiDAR diffusion draft block size; 0 if the model has no TiDAR draft head
+LLAMA_API int32_t llama_model_tidar_block_size(const struct llama_model * model);
+
+// run the TiDAR diffusion + Markov draft head on selected rows of the last decode's h_nextn buffer
+// h_row_idxs: [n_seq * n_steps] row indices (seq s, step i -> h_row_idxs[s * n_steps + i])
+// prev_tokens: [n_seq] conditioning token for step 0 of each sequence
+// draft_out: [n_seq * n_steps] drafted token IDs; returns 0 on success
+LLAMA_API int32_t llama_tidar_draft(
+        struct llama_context * ctx,
+                     int32_t   n_seq,
+                     int32_t   n_steps,
+               const int32_t * h_row_idxs,
+         const llama_token   * prev_tokens,
+               llama_token   * draft_out);

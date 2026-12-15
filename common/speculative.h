@@ -102,6 +102,30 @@ void common_speculative_set_state(common_speculative * spec, llama_seq_id seq_id
 // print statistics about the speculative decoding
 void common_speculative_print_stats(const common_speculative * spec);
 
+// optional tail tokens appended to a target verify batch by post-verify self-speculators (e.g. TiDAR single-forward)
+struct common_speculative_verify_ext {
+    int32_t     tail_scope = 0;
+    int32_t     n_tail     = 0;
+    llama_token tail_token = LLAMA_TOKEN_NULL;
+};
+
+struct common_speculative_post_verify_req {
+    llama_seq_id   seq_id      = 0;
+    int32_t        tail_row    = -1;
+    int32_t        n_accepted  = 0;
+    int32_t        n_draft_max = 0;
+    llama_token    prev_token  = LLAMA_TOKEN_NULL;
+    llama_tokens * result      = nullptr;
+};
+
+// verify-batch tail extension parameters (n_tail == 0 when inactive or n_max <= 0)
+common_speculative_verify_ext common_speculative_get_verify_ext(const common_speculative * spec);
+
+// draft next tokens from post-verify target state
+bool common_speculative_post_verify(
+        common_speculative * spec,
+        const std::vector<common_speculative_post_verify_req> & reqs);
+
 struct common_speculative_deleter {
     void operator()(common_speculative * s) { common_speculative_free(s); }
 };

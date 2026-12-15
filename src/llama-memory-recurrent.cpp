@@ -1,6 +1,7 @@
 #include "llama-memory-recurrent.h"
 
 #include "ggml-backend.h"
+#include "llama-ext.h"
 #include "llama-impl.h"
 #include "llama-io.h"
 #include "llama-batch.h"
@@ -716,22 +717,50 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
     // update the pos of the used seqs
     for (uint32_t s = 0; s < n_seqs; ++s) {
         const uint32_t i = s*n_seq_tokens;
-        const llama_pos last_pos = ubatch.pos[i + n_seq_tokens - 1];
         const int32_t cell_id = s + min;
         auto & cell = cells[cell_id];
 
-        if (ubatch.n_pos == 1 && cell.pos >= 0 && last_pos != cell.pos + (llama_pos) n_seq_tokens) {
+        uint32_t n_eff = n_seq_tokens;
+        if (ubatch.attn_scope) {
+            while (n_eff > 0 && ubatch.attn_scope[i + n_eff - 1] == LLAMA_ATTN_SCOPE_SPEC_BIDIR) {
+                n_eff--;
+            }
+        }
+
+        if (n_eff == 0) {
+            // ephemeral bidirectional draft block: keep cell.pos unchanged and do not advance rollback snapshots
+            cell.rs_max = 0;
+            if (rs_replay) {
+                cell.rs_rep  = cell.src >= 0 ? cell.rs_pend : 0;
+                cell.rs_pend = 0;
+            }
+            cell.seq_id.clear();
+            for (int32_t j = 0; j < ubatch.n_seq_id[i]; ++j) {
+                const llama_seq_id seq_id = ubatch.seq_id[i][j];
+                if (cell.pos >= 0) {
+                    cell.seq_id.insert(seq_id);
+                    cells[seq_id].tail = cell_id;
+                } else {
+                    cells[seq_id].tail = -1;
+                }
+            }
+            continue;
+        }
+
+        const llama_pos last_pos = ubatch.pos[i + n_eff - 1];
+
+        if (ubatch.n_pos == 1 && cell.pos >= 0 && last_pos != cell.pos + (llama_pos) n_eff) {
             // What should happen when the pos backtracks or skips a value?
             // Clearing the state mid-batch would require special-casing which isn't done.
             LLAMA_LOG_WARN("%s: non-consecutive token position %d after %d for sequence %d with %u new tokens\n",
-                __func__, last_pos, cell.pos, ubatch.seq_id[i][0], n_seq_tokens);
+                __func__, last_pos, cell.pos, ubatch.seq_id[i][0], n_eff);
         }
         cell.pos = last_pos;
-        cell.rs_max = n_seq_tokens <= n_rs_seq + 1 ? n_seq_tokens - 1 : 0;
+        cell.rs_max = n_eff <= n_rs_seq + 1 ? std::min<uint32_t>(n_rs_seq, n_eff - 1) : 0;
         if (rs_replay) {
             // replay what the last ubatch left pending, then keep this ubatch pending if it can be rolled back
             cell.rs_rep  = cell.src >= 0 ? cell.rs_pend : 0;
-            cell.rs_pend = cell.rs_max > 0 ? n_seq_tokens : 0;
+            cell.rs_pend = cell.rs_max > 0 ? n_eff : 0;
         }
         cell.seq_id.clear();
         for (int32_t j = 0; j < ubatch.n_seq_id[i]; ++j) {

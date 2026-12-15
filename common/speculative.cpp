@@ -79,6 +79,8 @@ const std::map<std::string, common_speculative_type> common_speculative_type_fro
     {"draft-dspark",   COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK},
     {"draft-dflash2",  COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2},
     {"draft-lilicorr", COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR},
+    {"draft-tidar",    COMMON_SPECULATIVE_TYPE_DRAFT_TIDAR},
+    {"draft-tidar-sf", COMMON_SPECULATIVE_TYPE_DRAFT_TIDAR_SF},
     {"ngram-simple",   COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE},
     {"ngram-map-k",    COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K},
     {"ngram-map-k4v",  COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V},
@@ -216,6 +218,10 @@ struct common_speculative_impl {
     // (optional) serialize/restore per-seq internal state (e.g. eagle3's deferred boundary).
     virtual bool get_state(llama_seq_id /*seq_id*/, std::vector<uint8_t> & /*data*/) const { return false; }
     virtual void set_state(llama_seq_id /*seq_id*/, const std::vector<uint8_t> & /*data*/) {}
+
+    // (optional) verify-batch tail extension and post-verify drafting (e.g. TiDAR single-forward).
+    virtual common_speculative_verify_ext get_verify_ext() const { return {}; }
+    virtual bool post_verify(const std::vector<common_speculative_post_verify_req> & /*reqs*/) { return false; }
 };
 
 struct common_speculative_impl_draft_simple : public common_speculative_impl {
@@ -1979,6 +1985,238 @@ public:
     }
 };
 
+// shared init/teardown for TiDAR self-speculative modes
+struct common_speculative_impl_draft_tidar_base : public common_speculative_impl {
+    common_params_speculative_draft params;
+
+    int32_t     block_size    = 0;
+    llama_token mask_token_id = LLAMA_TOKEN_NULL;
+
+    common_speculative_impl_draft_tidar_base(
+            common_speculative_type type,
+            const common_params_speculative & params,
+            uint32_t n_seq,
+            int32_t min_block_size,
+            bool is_sf)
+        : common_speculative_impl(type, n_seq, params.draft.n_max)
+        , params(params.draft)
+    {
+        auto * ctx_tgt = this->params.ctx_tgt;
+        GGML_ASSERT(ctx_tgt && "TiDAR requires ctx_tgt");
+
+        const llama_model * model_tgt = llama_get_model(ctx_tgt);
+        const llama_vocab * vocab     = llama_model_get_vocab(model_tgt);
+
+        block_size = llama_model_tidar_block_size(model_tgt);
+        if (block_size < min_block_size) {
+            throw std::runtime_error(string_format("%s requires a target model with a TiDAR draft head (block_size >= %d)",
+                    common_speculative_type_to_str(type).c_str(), min_block_size));
+        }
+
+        mask_token_id = llama_vocab_mask(vocab);
+        if (mask_token_id == LLAMA_TOKEN_NULL) {
+            throw std::runtime_error(string_format("%s requires a mask token in the model vocabulary",
+                    common_speculative_type_to_str(type).c_str()));
+        }
+
+        const int32_t n_draft_max = is_sf ? ((block_size - 1) / 2) : (block_size - 1);
+        if (this->params.n_max > n_draft_max || this->params.n_min > n_draft_max) {
+            SPC_WRN("requested draft size (n_max=%d, n_min=%d) exceeds %s limit %d (block_size=%d) - clamping\n",
+                    this->params.n_max, this->params.n_min,
+                    common_speculative_type_to_str(type).c_str(), n_draft_max, block_size);
+            this->params.n_max = std::min(this->params.n_max, n_draft_max);
+            this->params.n_min = std::min(this->params.n_min, n_draft_max);
+        }
+        this->n_max = this->params.n_max;
+
+        SPC_TRC("adding speculative implementation '%s' (block_size=%d, n_max=%d, mask_token_id=%d)\n",
+                common_speculative_type_to_str(type).c_str(), block_size, this->n_max, mask_token_id);
+
+        llama_set_embeddings_nextn(ctx_tgt, true, false);
+        llama_set_embeddings_nextn_dev(ctx_tgt, true);
+    }
+
+    ~common_speculative_impl_draft_tidar_base() override {
+        if (params.ctx_tgt) {
+            llama_set_embeddings_nextn_dev(params.ctx_tgt, false);
+            llama_set_embeddings_nextn(params.ctx_tgt, false, false);
+        }
+    }
+
+    void begin(llama_seq_id /*seq_id*/, const llama_tokens & /*prompt*/) override {}
+    bool process(const common_batch & /*batch*/) override { return true; }
+    void accept(llama_seq_id /*seq_id*/, uint16_t /*n_accepted*/, bool /*is_other*/) override {}
+};
+
+// TiDAR two-forward: runs a bidirectional [id_last, mask x (block_size - 1)] canvas pass, drafts via llama_tidar_draft(), evicts canvas
+struct common_speculative_impl_draft_tidar : public common_speculative_impl_draft_tidar_base {
+    common_batch batch;
+
+    common_speculative_impl_draft_tidar(const common_params_speculative & params, uint32_t n_seq)
+        : common_speculative_impl_draft_tidar_base(
+                COMMON_SPECULATIVE_TYPE_DRAFT_TIDAR, params, n_seq, /* min_block_size = */ 2, /* is_sf = */ false)
+        , batch(this->params.ctx_tgt) {}
+
+    void draft(common_speculative_draft_params_vec & dparams) override {
+        auto * ctx = params.ctx_tgt;
+
+        const uint64_t n_ctx_seq   = llama_n_ctx_seq(ctx);
+        const int32_t  n_batch     = (int32_t) llama_n_batch(ctx);
+        const int32_t  n_ubatch    = (int32_t) llama_n_ubatch(ctx);
+        const int32_t  n_block_tok = std::min(block_size, n_ubatch);
+        const int32_t  n_draft     = std::min(params.n_max, n_block_tok - 1);
+        if (n_draft <= 0 || n_draft < params.n_min) {
+            return;
+        }
+
+        batch.clear();
+        std::vector<llama_seq_id> active_seqs;
+        std::vector<int32_t>      h_row_idxs;
+        std::vector<llama_token>  prev_tokens;
+        active_seqs.reserve(n_seq);
+        h_row_idxs.reserve((size_t) n_seq * n_draft);
+        prev_tokens.reserve(n_seq);
+
+        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+            const auto & dp = dparams[seq_id];
+            if (!dp.drafting || dp.pos0 < 0) {
+                continue;
+            }
+            if (dp.n_max >= 0 && (dp.n_max == 0 || dp.n_max < params.n_min)) {
+                continue;
+            }
+            if ((uint64_t) dp.pos0 + (uint64_t) n_block_tok > n_ctx_seq) {
+                continue;
+            }
+            if (batch.size() + n_block_tok > n_batch) {
+                break;
+            }
+
+            const int32_t beg = batch.size();
+            active_seqs.push_back(seq_id);
+            prev_tokens.push_back(dp.id_last);
+            for (int32_t i = 0; i < n_block_tok; ++i) {
+                const int32_t idx = batch.add(i == 0 ? dp.id_last : mask_token_id, dp.pos0 + i, seq_id, false);
+                batch.tokens[idx].attn_scope = LLAMA_ATTN_SCOPE_SPEC_BIDIR;
+            }
+            for (int32_t i = 1; i <= n_draft; ++i) {
+                h_row_idxs.push_back(beg + i);
+            }
+        }
+
+        if (active_seqs.empty()) {
+            return;
+        }
+
+        const int ret = llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+        if (ret != 0) {
+            SPC_WRN("llama_process returned %d\n", ret);
+            return;
+        }
+
+        std::vector<llama_token> drafted((size_t) active_seqs.size() * n_draft);
+        const int32_t dret = llama_tidar_draft(
+                ctx, (int32_t) active_seqs.size(), n_draft,
+                h_row_idxs.data(), prev_tokens.data(), drafted.data());
+
+        for (size_t k = 0; k < active_seqs.size(); ++k) {
+            const llama_seq_id seq_id = active_seqs[k];
+            auto & dp = dparams[seq_id];
+
+            if (dret == 0) {
+                for (int32_t i = 0; i < n_draft; ++i) {
+                    dp.result->push_back(drafted[k * n_draft + i]);
+                }
+            }
+
+            // evict the ephemeral canvas from the KV cache (recurrent state did not advance)
+            if (!llama_memory_seq_rm(llama_get_memory(ctx), seq_id, dp.pos0, -1)) {
+                SPC_ERR("TiDAR failed to evict draft canvas for seq %d at pos %d\n", seq_id, dp.pos0);
+                dp.result->clear();
+            }
+        }
+    }
+};
+
+// TiDAR single-forward: appends a bidirectional mask canvas to the verify batch and runs the Markov head post-decode
+struct common_speculative_impl_draft_tidar_sf : public common_speculative_impl_draft_tidar_base {
+    bool draft_warned = false;
+
+    common_speculative_impl_draft_tidar_sf(const common_params_speculative & params, uint32_t n_seq)
+        : common_speculative_impl_draft_tidar_base(
+                COMMON_SPECULATIVE_TYPE_DRAFT_TIDAR_SF, params, n_seq, /* min_block_size = */ 3, /* is_sf = */ true) {}
+
+    void draft(common_speculative_draft_params_vec & /*dparams*/) override {
+        if (!draft_warned) {
+            SPC_WRN("%s", "draft-tidar-sf requires a post-verify caller (e.g. llama-server); use draft-tidar here\n");
+            draft_warned = true;
+        }
+    }
+
+    common_speculative_verify_ext get_verify_ext() const override {
+        if (n_max <= 0) {
+            return {};
+        }
+        return {
+            /* .tail_scope = */ LLAMA_ATTN_SCOPE_SPEC_BIDIR,
+            /* .n_tail     = */ block_size,
+            /* .tail_token = */ mask_token_id,
+        };
+    }
+
+    bool post_verify(const std::vector<common_speculative_post_verify_req> & reqs) override {
+        if (reqs.empty() || n_max <= 0) {
+            return false;
+        }
+
+        const size_t n_seq_req = reqs.size();
+        const size_t K         = (size_t) n_max;
+        const int32_t B        = block_size;
+
+        std::vector<int32_t> h_row_idxs(n_seq_req * K);
+        std::vector<llama_token> prev_tokens(n_seq_req);
+        for (size_t s = 0; s < n_seq_req; ++s) {
+            if (reqs[s].tail_row < 0) {
+                return false;
+            }
+            const int32_t n_acc = std::max<int32_t>(0, reqs[s].n_accepted);
+            for (size_t i = 0; i < K; ++i) {
+                const int32_t c_idx = std::min<int32_t>(n_acc + 1 + (int32_t) i, B - 1);
+                h_row_idxs[s * K + i] = reqs[s].tail_row + c_idx;
+            }
+            prev_tokens[s] = reqs[s].prev_token;
+        }
+
+        std::vector<llama_token> draft_out(n_seq_req * K, 0);
+        const int32_t mret = llama_tidar_draft(
+                params.ctx_tgt,
+                (int32_t) n_seq_req,
+                (int32_t) K,
+                h_row_idxs.data(),
+                prev_tokens.data(),
+                draft_out.data());
+        if (mret != 0) {
+            SPC_WRN("draft-tidar-sf llama_tidar_draft failed (ret = %d)\n", mret);
+            return false;
+        }
+
+        for (size_t s = 0; s < n_seq_req; ++s) {
+            llama_tokens * out = reqs[s].result;
+            if (!out) {
+                continue;
+            }
+            out->clear();
+            const int32_t n_keep = std::min<int32_t>(n_max, reqs[s].n_draft_max);
+            if (n_keep <= 0 || n_keep < params.n_min) {
+                continue;
+            }
+            out->assign(draft_out.begin() + s * K, draft_out.begin() + s * K + (size_t) n_keep);
+        }
+
+        return true;
+    }
+};
+
 struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     common_params_speculative_draft params; // reuses the draft-model params slot (ctx_tgt/ctx_dft)
 
@@ -2999,6 +3237,8 @@ std::string common_speculative_type_to_str(common_speculative_type type) {
         case COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK:   return "draft-dspark";
         case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2:  return "draft-dflash2";
         case COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR: return "draft-lilicorr";
+        case COMMON_SPECULATIVE_TYPE_DRAFT_TIDAR:    return "draft-tidar";
+        case COMMON_SPECULATIVE_TYPE_DRAFT_TIDAR_SF: return "draft-tidar-sf";
         case COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE:   return "ngram-simple";
         case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K:    return "ngram-map-k";
         case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V:  return "ngram-map-k4v";
@@ -3090,6 +3330,8 @@ int32_t common_speculative_n_max(const common_params_speculative * spec) {
             case COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK:
             case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2:
             case COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR:
+            case COMMON_SPECULATIVE_TYPE_DRAFT_TIDAR:
+            case COMMON_SPECULATIVE_TYPE_DRAFT_TIDAR_SF:
                 n_max = std::max(n_max, std::max(0, spec->draft.n_max));
                 break;
             case COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE:
@@ -3391,6 +3633,18 @@ common_speculative * common_speculative_init(common_params_speculative & params,
             throw std::runtime_error("draft-dflash, draft-dflash2, draft-dspark and draft-lilicorr cannot be combined");
         }
 
+        // draft-tidar-sf drafts from the target verify batch directly and cannot be chained with other speculators
+        const uint32_t active_configs = enabled_configs & ~(1u << COMMON_SPECULATIVE_TYPE_NONE);
+        if ((enabled_configs & (1u << COMMON_SPECULATIVE_TYPE_DRAFT_TIDAR_SF)) &&
+                (active_configs & (active_configs - 1))) {
+            throw std::runtime_error("draft-tidar-sf cannot be combined with other speculative types");
+        }
+        // draft-tidar and draft-mtp configure embeddings_nextn with incompatible masked/unmasked modes
+        if ((enabled_configs & (1u << COMMON_SPECULATIVE_TYPE_DRAFT_TIDAR)) &&
+                (enabled_configs & (1u << COMMON_SPECULATIVE_TYPE_DRAFT_MTP))) {
+            throw std::runtime_error("draft-tidar and draft-mtp cannot be combined");
+        }
+
         auto add_config_if_enabled = [&](common_speculative_type type, bool available = true) {
             if (available && (enabled_configs & (1u << type))) {
                 configs.emplace_back(type, params);
@@ -3398,7 +3652,7 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         };
 
         // when adding a new type - update here the logic above
-        static_assert(COMMON_SPECULATIVE_TYPE_COUNT == 13);
+        static_assert(COMMON_SPECULATIVE_TYPE_COUNT == 15);
 
         // this list here defines the priority of the speculators
         // the one with highest priority are listed first
@@ -3415,6 +3669,8 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK,   params.draft.ctx_dft != nullptr);
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2,  params.draft.ctx_dft != nullptr);
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR, params.draft.ctx_dft != nullptr);
+        add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_TIDAR,    params.draft.ctx_tgt != nullptr);
+        add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_TIDAR_SF, params.draft.ctx_tgt != nullptr);
     }
 
     std::vector<std::unique_ptr<common_speculative_impl>> impls = {};
@@ -3474,6 +3730,14 @@ common_speculative * common_speculative_init(common_params_speculative & params,
                 }
                 break;
             }
+            case COMMON_SPECULATIVE_TYPE_DRAFT_TIDAR: {
+                impls.push_back(std::make_unique<common_speculative_impl_draft_tidar>(config.params, n_seq));
+                break;
+            }
+            case COMMON_SPECULATIVE_TYPE_DRAFT_TIDAR_SF: {
+                impls.push_back(std::make_unique<common_speculative_impl_draft_tidar_sf>(config.params, n_seq));
+                break;
+            }
             case COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE: {
                 common_ngram_map ngram_map = get_common_ngram_map(config.type, config.params.ngram_simple);
 
@@ -3527,6 +3791,8 @@ common_speculative * common_speculative_init(common_params_speculative & params,
     const bool uses_p_min = std::any_of(impls.begin(), impls.end(), [](const auto & impl) {
         switch (impl->type) {
             case COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK:
+            case COMMON_SPECULATIVE_TYPE_DRAFT_TIDAR:
+            case COMMON_SPECULATIVE_TYPE_DRAFT_TIDAR_SF:
             case COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE:
             case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K:
             case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V:
@@ -3816,4 +4082,55 @@ void common_speculative_print_stats(const common_speculative * spec) {
                 str_stats.c_str(),
                 str_perf.c_str());
     }
+}
+
+common_speculative_verify_ext common_speculative_get_verify_ext(const common_speculative * spec) {
+    if (spec == nullptr) {
+        return {};
+    }
+    for (const auto & impl : spec->impls) {
+        const auto ext = impl->get_verify_ext();
+        if (ext.n_tail > 0) {
+            return ext;
+        }
+    }
+    return {};
+}
+
+bool common_speculative_post_verify(
+        common_speculative * spec,
+        const std::vector<common_speculative_post_verify_req> & reqs) {
+    if (spec == nullptr || reqs.empty()) {
+        return false;
+    }
+
+    for (auto & impl : spec->impls) {
+        if (impl->get_verify_ext().n_tail <= 0) {
+            continue;
+        }
+
+        bool ok = false;
+        {
+            common_time_meas tm(impl->t_draft_us, !impl->gen_perf);
+            ok = impl->post_verify(reqs);
+            impl->n_call_draft++;
+        }
+        if (!ok) {
+            return false;
+        }
+
+        for (const auto & req : reqs) {
+            if (!req.result || req.result->empty()) {
+                continue;
+            }
+            if (req.seq_id >= 0 && req.seq_id < (llama_seq_id) spec->impl_last.size()) {
+                spec->impl_last[req.seq_id] = impl.get();
+            }
+            impl->n_gen_drafts++;
+            impl->n_gen_tokens += req.result->size();
+        }
+        return true;
+    }
+
+    return false;
 }
