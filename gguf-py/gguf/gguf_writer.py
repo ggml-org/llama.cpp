@@ -1547,6 +1547,9 @@ class GGUFWriter:
     def add_decision_max_head_tokens(self, value: int) -> None:
         self.add_uint32(Keys.Decision.MAX_HEAD_TOKENS.format(arch=self.arch), value)
 
+    def add_decision_state_end_token_id(self, value: int) -> None:
+        self.add_uint32(Keys.Decision.STATE_END_TOKEN_ID.format(arch=self.arch), value)
+
     def add_decision_labels(self, labels: Sequence[str]) -> None:
         self.add_array(Keys.Decision.LABELS.format(arch=self.arch), labels)
 

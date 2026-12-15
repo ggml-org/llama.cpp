@@ -26,6 +26,7 @@
 #include <iostream>
 #include <limits>
 #include <memory>
+#include <new>
 #include <openvino/core/any.hpp>
 #include <openvino/core/graph_util.hpp>
 #include <openvino/core/shape.hpp>
@@ -186,7 +187,7 @@ std::optional<ov::Tensor> try_make_kv_4d_tensor(const std::shared_ptr<GgmlOvDeco
     }
     const size_t n_heads_kv = static_cast<size_t>(ggml_decoder->get_n_heads_kv_for_tensor(ggml_tensor));
     const ov::Shape shape{1, static_cast<size_t>(ggml_tensor->ne[1]), n_heads_kv,
-                          static_cast<size_t>(ggml_tensor->ne[0]) / n_heads_kv};
+                          GgmlOvDecoder::get_shape(ggml_tensor).back() / n_heads_kv};
     const auto type = GgmlOvDecoder::get_ov_type(ggml_tensor);
     return ggml_decoder->cached_kv_tensor(ggml_tensor, type, shape, [&]() -> ov::Tensor {
         if (ggml_openvino_buffer_is_remote(ggml_tensor)) {
@@ -452,7 +453,7 @@ static bool compiled_model_matches_graph(const ov::CompiledModel & model,
             // Cache Results use the same head-split layout as their Parameters.
             const auto heads = static_cast<size_t>(decoder.get_n_heads_kv_for_tensor(tensor));
             expected_shape = {1, static_cast<size_t>(tensor->ne[1]), heads,
-                              static_cast<size_t>(tensor->ne[0]) / heads};
+                              GgmlOvDecoder::get_shape(tensor).back() / heads};
         }
         if (port.get_element_type() != GgmlOvDecoder::get_ov_type(graph_it->second) ||
             !port.get_partial_shape().compatible(ov::PartialShape(expected_shape))) {
@@ -2087,6 +2088,19 @@ static std::shared_ptr<ov::Model> convert_static_model(const static_build_args &
     return model;
 }
 
+// The error of a failed compile or infer request creation of a device-routed decode graph
+static std::runtime_error moe_device_routed_error(const char * stage, const std::string & what) {
+    const bool out_of_memory =
+        what.find("OUT_OF_HOST_MEMORY") != std::string::npos || what.find("OUT_OF_DEVICE_MEMORY") != std::string::npos;
+    return std::runtime_error(std::string("GGML_OPENVINO_NPU_MOE_DEVICE_ROUTED: ") + stage +
+                              " of the decode graph failed, " +
+                              (out_of_memory ? "out of NPU shared memory (per-channel weights need less: "
+                                               "GGML_OPENVINO_NPU_REQUANT_POLICY=channel-wise)" :
+                                               "this OpenVINO may not support it") +
+                              ". OpenVINO " + ov::get_openvino_version().buildNumber +
+                              ". Unset GGML_OPENVINO_NPU_MOE_DEVICE_ROUTED to route the experts on the host: " + what);
+}
+
 static void build_static_model(const static_build_args & a,
                                std::shared_ptr<GgmlOvDecoder> decoder,
                                const char * tag,
@@ -2122,6 +2136,16 @@ static void build_static_model(const static_build_args & a,
                         (ggml_time_us() - import_start_time) / 1000.0);
             }
         } catch (const std::exception & e) {
+            // out of memory says nothing about the entry, keep it. core.import_model() rethrows a plugin's std::bad_alloc as an ov::Exception with the same text, so match the text as well as the type.
+            const std::string what = e.what();
+            if (dynamic_cast<const std::bad_alloc *>(&e) != nullptr || what.find("bad_alloc") != std::string::npos ||
+                what.find("bad allocation") != std::string::npos ||
+                what.find("OUT_OF_HOST_MEMORY") != std::string::npos ||
+                what.find("OUT_OF_DEVICE_MEMORY") != std::string::npos) {
+                throw std::runtime_error("weightless-bank cache import ran out of memory for " + std::string(tag) +
+                                         "; kept " + blob_path +
+                                         ": free memory and rerun, or delete it to rebuild it: " + what);
+            }
             std::remove(blob_path.c_str());
             std::remove(manifest_path.c_str());
             throw std::runtime_error("weightless-bank cache import failed for " + std::string(tag) +
@@ -2195,7 +2219,15 @@ static void build_static_model(const static_build_args & a,
             compile_config[ov::enable_weightless.name()] = true;
         }
         ggml_openvino_spill_trim_scope trim_scope;
-        compiled_model = core.compile_model(model, device, compile_config);
+        try {
+            compiled_model = core.compile_model(model, device, compile_config);
+        } catch (const std::exception & e) {
+            if (std::string(tag) != "decode" || !ggml_openvino_npu_moe_device_routed_enabled() ||
+                !decoder->has_moe_block()) {
+                throw;
+            }
+            throw moe_device_routed_error("the NPU compile", e.what());
+        }
     }
     local_compile_end_time = ggml_time_us();
 
@@ -2360,6 +2392,10 @@ static uint64_t static_cache_base_extra(bool weightless_bank, bool kv_only_prefi
                               "GGML_OPENVINO_NPUW_UNFOLD_IREQS", "GGML_OPENVINO_COMPILATION_NUM_THREADS"}) {
         base_extra = ggml_openvino_model_cache_mix_string(base_extra, ggml_openvino_getenv_str(name));
     }
+    // the decode graph differs when on; mixed in only then, so existing cache keys stay the same
+    if (ggml_openvino_npu_moe_device_routed_enabled()) {
+        base_extra = ggml_openvino_model_cache_mix_string(base_extra, "NPU_MOE_DEVICE_ROUTED");
+    }
     return base_extra;
 }
 
@@ -2393,20 +2429,36 @@ static void static_select_weights(const static_graph_args & a, decoder_runtime_c
     e.weights_bank = bank;
 }
 
-// A cached blob is usable if its manifest matches the graph and, for a weightless blob, its weights file is complete
-// and not newer than the blob (a rewritten file invalidates the blobs exported against the former one).
-static bool static_blob_usable(const static_graph_args & a, const decoder_runtime_ctx & e, uint64_t fp) {
+// Why a cached blob cannot be imported, empty if it can: its manifest must match the graph and, for a weightless blob, its weights file must be complete and not newer than the blob (a rewritten file invalidates the blobs exported against the former one).
+static std::string static_blob_unusable_reason(const static_graph_args & a,
+                                               const decoder_runtime_ctx & e,
+                                               uint64_t fp) {
+    if (a.model_cache_dir.empty() || fp == 0) {
+        return "no model cache directory";
+    }
+    const std::string blob_path = ggml_openvino_model_cache_blob_path(a.model_cache_dir, fp);
+    if (!std::ifstream(blob_path, std::ios::binary).is_open()) {
+        return "no blob " + blob_path;
+    }
     if (!static_blob_valid(a.model_cache_dir, fp, a.cgraph)) {
-        return false;
+        return "manifest does not match the graph: " + ggml_openvino_model_cache_manifest_path(a.model_cache_dir, fp);
     }
     if (!a.weightless_bank) {
-        return true;
+        return "";
+    }
+    if (!ggml_openvino_model_cache_weights_valid(e.weights_path)) {
+        return "weights file missing or of the wrong size: " + e.weights_path;
     }
     std::error_code ec1, ec2;
-    const auto blob_time = std::filesystem::last_write_time(
-        std::filesystem::u8path(ggml_openvino_model_cache_blob_path(a.model_cache_dir, fp)), ec1);
+    const auto blob_time = std::filesystem::last_write_time(std::filesystem::u8path(blob_path), ec1);
     const auto weights_time = std::filesystem::last_write_time(std::filesystem::u8path(e.weights_path), ec2);
-    return !ec1 && !ec2 && blob_time >= weights_time && ggml_openvino_model_cache_weights_valid(e.weights_path);
+    if (ec1 || ec2) {
+        return "cannot read the time of " + std::string(ec1 ? blob_path : e.weights_path);
+    }
+    if (blob_time < weights_time) {
+        return "blob older than the weights file " + e.weights_path;
+    }
+    return "";
 }
 
 static static_build_args static_build_args_of(const static_graph_args & a,
@@ -2442,9 +2494,16 @@ static ov::AnyMap static_variant_config(const static_graph_args & a,
     // NPUW properties, so not for cacheless graphs, which compile without NPUW, and not for the static path that
     // GGML_OPENVINO_FORCE_STATIC runs on the CPU or the GPU. The decoder finds the block once, when it is built.
     const bool moe = !a.no_kv_cache && a.device == "NPU" && decoder.has_moe_block();
-    const ov::AnyMap base = moe ? ggml_openvino_npu_moe_config(a.compile_config) : a.compile_config;
+    // device-routed decode selects its experts in the graph: NPUW isolates none, folds 4 layers into a function (the expert weights are function inputs from the weights bank) and unfolds the calls
+    const bool device_routed = moe && !prefill && ggml_openvino_npu_moe_device_routed_enabled();
+    const ov::AnyMap base = moe && !device_routed ? ggml_openvino_npu_moe_config(a.compile_config) : a.compile_config;
     ov::AnyMap config = prefill ? ggml_openvino_npu_prefill_config(base, decoder) :
                                   ggml_openvino_npu_decode_config(base, a.device);
+    if (device_routed) {
+        config.insert({"NPUW_ONLINE_PIPELINE", "REP"});
+        config.insert({"NPUW_ONLINE_KEEP_BLOCK_SIZE", "4"});
+        config.insert({"NPUW_UNFOLD_IREQS", "YES"});
+    }
     if (!a.model_cache_dir.empty()) {
         config.erase("CACHE_DIR");
         config.erase("CACHE_MODE");
@@ -2529,12 +2588,13 @@ static void static_load_variants(const static_graph_args & a,
             continue;
         }
         const uint64_t fp = a.model_cache_dir.empty() ? 0 : static_variant_fp(a, e, k);
-        const bool import = a.weightless_bank && static_blob_usable(a, e, fp);
+        const std::string unusable = a.weightless_bank ? static_blob_unusable_reason(a, e, fp) : "no weightless bank";
+        const bool import = unusable.empty();
         if (!import && a.self_contained_mmap) {
             throw std::runtime_error("GGML_OPENVINO_SELF_CONTAINED_MMAP: no usable cached " +
                                      std::string(k.prefill ? "prefill" : "decode") + " model of KV window " +
-                                     std::to_string(k.attention_size) + " in " + a.model_cache_dir +
-                                     "; run once with GGML_OPENVINO_SELF_CONTAINED_MMAP=0 to build the cache");
+                                     std::to_string(k.attention_size) + " in " + a.model_cache_dir + " (" + unusable +
+                                     "); run once with GGML_OPENVINO_SELF_CONTAINED_MMAP=0 to build the cache");
         }
         if (!import || keep(k)) {
             pending.push_back({k, fp, import, {}});
@@ -2606,6 +2666,8 @@ static void static_load_variants(const static_graph_args & a,
         build_static_model(static_build_args_of(a, e, p.import), p.conv.decoder, tag, std::move(p.conv.model),
                            static_variant_config(a, e, *p.conv.decoder, p.key.prefill), fp, v.model, v.input_names,
                            v.output_names, p.conv.t_conv, t_compile);
+        v.device_routed =
+            !p.key.prefill && ggml_openvino_npu_moe_device_routed_enabled() && p.conv.decoder->has_moe_block();
         GGML_LOG_INFO("ggml-openvino: %s model of KV window %d %s in %.1f ms\n", tag, p.key.attention_size,
                       p.import ? "imported" : "compiled", (ggml_time_us() - t0) / 1000.0);
         p.conv = {};
@@ -2845,7 +2907,14 @@ enum ggml_status ov_graph_compute_static(ggml_cgraph * cgraph, const std::shared
                     }
                 }
             }
-            v.request = std::make_shared<ov::InferRequest>(v.model.create_infer_request());
+            try {
+                v.request = std::make_shared<ov::InferRequest>(v.model.create_infer_request());
+            } catch (const std::exception & e) {
+                if (!v.device_routed) {
+                    throw;
+                }
+                throw moe_device_routed_error("the creation of the infer request", e.what());
+            }
         }
         return v;
     };
@@ -3250,6 +3319,11 @@ enum ggml_status ov_graph_compute(ggml_cgraph * cgraph, ggml_backend_t backend) 
         return GGML_STATUS_FAILED;
     } catch (const std::exception & e) {
         GGML_LOG_ERROR("GGML OpenVINO backend std::exception: %s\n", e.what());
+        // moe_device_routed_error rewraps a plugin error as a std::runtime_error
+        const std::string overrides = ggml_openvino_config_overrides_in_use();
+        if (!overrides.empty()) {
+            GGML_LOG_ERROR("GGML OpenVINO backend: plugin properties from the environment: %s\n", overrides.c_str());
+        }
         if (ggml_openvino_getenv_int("GGML_OPENVINO_PROFILING")) {
             fprintf(stderr, "GGML OpenVINO profiling: std::exception: %s\n", e.what());
         }

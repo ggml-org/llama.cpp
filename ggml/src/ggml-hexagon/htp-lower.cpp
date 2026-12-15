@@ -466,16 +466,27 @@ static void htp_collapse_opnode_tensors(
     }
 
     switch (node.opcode) {
-        case HTP_OP_MUL_MAT:
-            if (htp_matmul_can_collapse(&in_mat[0], &in_mat[1], &out_mat[0])) {
+        case HTP_OP_MUL_MAT: {
+            const auto * kp = node.kparams<htp_mm_kernel_params>();
+            const size_t g_idx = kp->norm_glu_op ? (size_t) kp->norm_w_idx + 1 : 0;
+            if (htp_matmul_can_collapse(&in_mat[0], &in_mat[1], &out_mat[0]) &&
+                (!g_idx || ggml_is_contiguous_2(&in_mat[g_idx]))) {
                 in_mat[1]    = htp_tensor_collapse_rows(&in_mat[1]);
                 out_mat[0]   = htp_tensor_collapse_rows(&out_mat[0]);
                 in_dirty[1]  = true;
                 out_dirty[0] = true;
+                if (g_idx) {
+                    in_mat[g_idx]   = htp_tensor_collapse_rows(&in_mat[g_idx]);
+                    in_dirty[g_idx] = true;
+                }
             }
             break;
-        case HTP_OP_MUL_MAT_ADD:
-            if (htp_matmul_add_can_collapse(&in_mat[0], &in_mat[1], &in_mat[2], &out_mat[0])) {
+        }
+        case HTP_OP_MUL_MAT_ADD: {
+            const auto * kp = node.kparams<htp_mm_kernel_params>();
+            const size_t g_idx = kp->norm_glu_op ? (size_t) kp->norm_w_idx + 1 : 0;
+            if (htp_matmul_add_can_collapse(&in_mat[0], &in_mat[1], &in_mat[2], &out_mat[0]) &&
+                (!g_idx || ggml_is_contiguous_2(&in_mat[g_idx]))) {
                 in_mat[1]    = htp_tensor_collapse_rows(&in_mat[1]);
                 out_mat[0]   = htp_tensor_collapse_rows(&out_mat[0]);
                 in_dirty[1]  = true;
@@ -484,12 +495,19 @@ static void htp_collapse_opnode_tensors(
                     in_mat[2]   = htp_tensor_collapse_rows(&in_mat[2]);
                     in_dirty[2] = true;
                 }
+                if (g_idx) {
+                    in_mat[g_idx]   = htp_tensor_collapse_rows(&in_mat[g_idx]);
+                    in_dirty[g_idx] = true;
+                }
             }
             break;
+        }
         case HTP_OP_MUL_MAT_NX: {
+            const auto * kp = node.kparams<htp_mm_kernel_params>();
+            const size_t g_idx = kp->norm_glu_op ? (size_t) kp->norm_w_idx + 1 : 0;
             const size_t n_w = n_out;
-            bool can_collapse = true;
-            for (size_t i = 0; i < n_w; ++i) {
+            bool can_collapse = !g_idx || ggml_is_contiguous_2(&in_mat[g_idx]);
+            for (size_t i = 0; i < n_w && can_collapse; ++i) {
                 if (!htp_matmul_can_collapse(&in_mat[i], &in_mat[n_w], &out_mat[i])) {
                     can_collapse = false;
                     break;
@@ -502,18 +520,30 @@ static void htp_collapse_opnode_tensors(
                     out_mat[i]   = htp_tensor_collapse_rows(&out_mat[i]);
                     out_dirty[i] = true;
                 }
+                if (g_idx) {
+                    in_mat[g_idx]   = htp_tensor_collapse_rows(&in_mat[g_idx]);
+                    in_dirty[g_idx] = true;
+                }
             }
             break;
         }
-        case HTP_OP_MUL_MAT_NX_GLU:
+        case HTP_OP_MUL_MAT_NX_GLU: {
+            const auto * kp = node.kparams<htp_mm_kernel_params>();
+            const size_t g_idx = kp->norm_glu_op ? (size_t) kp->norm_w_idx + 1 : 0;
             if (htp_matmul_can_collapse(&in_mat[0], &in_mat[2], &out_mat[0]) &&
-                htp_matmul_can_collapse(&in_mat[1], &in_mat[2], &out_mat[0])) {
+                htp_matmul_can_collapse(&in_mat[1], &in_mat[2], &out_mat[0]) &&
+                (!g_idx || ggml_is_contiguous_2(&in_mat[g_idx]))) {
                 in_mat[2]    = htp_tensor_collapse_rows(&in_mat[2]);
                 out_mat[0]   = htp_tensor_collapse_rows(&out_mat[0]);
                 in_dirty[2]  = true;
                 out_dirty[0] = true;
+                if (g_idx) {
+                    in_mat[g_idx]   = htp_tensor_collapse_rows(&in_mat[g_idx]);
+                    in_dirty[g_idx] = true;
+                }
             }
             break;
+        }
         case HTP_OP_UPSCALE:
             if ((in_mat[0].ne[3] > 1 || out_mat[0].ne[3] > 1) &&
                 in_mat[0].ne[2] == out_mat[0].ne[2] && in_mat[0].ne[3] == out_mat[0].ne[3] &&
@@ -596,12 +626,12 @@ void htp_lower_opnode(const struct ggml_hexagon_session * sess, htp_opnode & nod
 
     for (size_t i = 0; i < n_in; ++i) {
         if (node.inputs[i]) {
-            in_dirty[i] = ggml_hexagon_tensor_is_lowered_f16(node.inputs[i]);
+            in_dirty[i] = htp_tensor_is_stored_f16(node.inputs[i]);
             in_mat[i]   = htp_tensor_lower_f16(node.inputs[i]);
         }
     }
     for (size_t i = 0; i < n_out; ++i) {
-        out_dirty[i] = ggml_hexagon_tensor_is_lowered_f16(node.outputs[i]);
+        out_dirty[i] = htp_tensor_is_stored_f16(node.outputs[i]);
         out_mat[i]   = htp_tensor_lower_f16(node.outputs[i]);
     }
 
