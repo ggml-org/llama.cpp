@@ -1738,6 +1738,11 @@ private:
 
         metrics.init();
 
+        // with a unified KV cache, idle slots keep their cells by default and are saved when the cells are needed
+        if (params_base.kv_unified && !params_base.cache_idle_slots_explicit) {
+            params_base.cache_idle_slots = false;
+        }
+
         if (params_base.cache_idle_slots) {
             if (params_base.cache_ram_mib == 0) {
                 SRV_WRN("%s", "--cache-idle-slots requires --cache-ram, disabling\n");
