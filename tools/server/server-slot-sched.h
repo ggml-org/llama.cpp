@@ -123,7 +123,8 @@ struct server_prompt_cache_disk {
     // loads the saved prompt that shares the longest prefix with the tokens
     // n_prefix_min: the saved prompt must share more tokens than this
     // n_tokens_max: longer saved prompts are skipped
-    bool load(const server_tokens & tokens, size_t n_prefix_min, size_t n_tokens_max, server_prompt_cache_state & state);
+    // f_keep_min: fraction of the slot or RAM prompt kept by the best match so far
+    bool load(const server_tokens & tokens, size_t n_prefix_min, size_t n_tokens_max, server_prompt_cache_state & state, float f_keep_min = -1.0f);
 
 private:
     using entry_list = std::list<server_prompt_cache_disk_entry>;
@@ -132,7 +133,7 @@ private:
     void refresh();
 
     // the prompts are compared by their tokens in RAM, no file is read
-    entry_list::iterator find(const server_tokens & tokens, size_t n_prefix_min, size_t n_tokens_max);
+    entry_list::iterator find(const server_tokens & tokens, size_t n_prefix_min, size_t n_tokens_max, float f_keep_min);
 
     bool read(entry_list::iterator it, server_prompt_cache_state & state);
 
@@ -184,7 +185,7 @@ struct server_prompt_cache {
     // the cached state that is a better starting point than `prompt` for `tokens_new`, states.end() if none
     // lcp: the common prefix of that state with `tokens_new`
     // lora_new: the lora config of the new prompt, the states made with another config are skipped
-    std::list<server_prompt_cache_state>::const_iterator find_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, int & lcp) const;
+    std::list<server_prompt_cache_state>::const_iterator find_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, int & lcp, float & f_keep_best) const;
 
     bool has_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new) const;
 
@@ -201,9 +202,6 @@ private:
     void save_to_disk(const server_prompt_cache_state & state);
 
     void pop_oldest();
-
-    // moves the best match from the disk to the RAM if it beats the slot and the states in RAM
-    void load_from_disk(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, int32_t n_ctx_slot);
 };
 
 // what the scheduler needs to know about a slot

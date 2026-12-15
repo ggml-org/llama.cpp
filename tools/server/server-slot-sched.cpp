@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <cstring>
 #include <fstream>
+#include <iterator>
 #include <regex>
 
 //
@@ -461,7 +462,11 @@ bool server_prompt_cache_disk::save(const server_prompt_cache_state & state) {
     return true;
 }
 
-server_prompt_cache_disk::entry_list::iterator server_prompt_cache_disk::find(const server_tokens & tokens, size_t n_prefix_min, size_t n_tokens_max) {
+static bool is_better_match(size_t lcp, float f_keep, size_t lcp_best, float f_keep_best) {
+    return f_keep >= 0.25f && f_keep > f_keep_best && lcp > lcp_best;
+}
+
+server_prompt_cache_disk::entry_list::iterator server_prompt_cache_disk::find(const server_tokens & tokens, size_t n_prefix_min, size_t n_tokens_max, float f_keep_min) {
     auto   it_best       = entries.end();
     size_t n_prefix_best = n_prefix_min;
 
@@ -473,12 +478,7 @@ server_prompt_cache_disk::entry_list::iterator server_prompt_cache_disk::find(co
 
         const size_t n_prefix_cur = tokens.get_common_prefix(it->tokens);
 
-        // don't trash large prompts
-        if (n_prefix_cur < 0.25f * n_cur) {
-            continue;
-        }
-
-        if (n_prefix_cur > n_prefix_best) {
+        if (is_better_match(n_prefix_cur, float(n_prefix_cur) / n_cur, n_prefix_best, f_keep_min)) {
             n_prefix_best = n_prefix_cur;
             it_best       = it;
         }
@@ -487,8 +487,8 @@ server_prompt_cache_disk::entry_list::iterator server_prompt_cache_disk::find(co
     return it_best;
 }
 
-bool server_prompt_cache_disk::load(const server_tokens & tokens, size_t n_prefix_min, size_t n_tokens_max, server_prompt_cache_state & state) {
-    if (find(tokens, n_prefix_min, n_tokens_max) == entries.end()) {
+bool server_prompt_cache_disk::load(const server_tokens & tokens, size_t n_prefix_min, size_t n_tokens_max, server_prompt_cache_state & state, float f_keep_min) {
+    if (find(tokens, n_prefix_min, n_tokens_max, f_keep_min) == entries.end()) {
         std::error_code ec;
         if (fs::last_write_time(dir, ec) == dir_mtime && !ec) {
             return false;
@@ -501,7 +501,7 @@ bool server_prompt_cache_disk::load(const server_tokens & tokens, size_t n_prefi
     }
     refresh();
 
-    const auto it = find(tokens, n_prefix_min, n_tokens_max);
+    const auto it = find(tokens, n_prefix_min, n_tokens_max, f_keep_min);
     if (it == entries.end()) {
         return false;
     }
@@ -770,35 +770,14 @@ void server_prompt_cache::pop_oldest() {
     states.pop_front();
 }
 
-void server_prompt_cache::load_from_disk(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, int32_t n_ctx_slot) {
-    if (lora_should_clear_cache(disk->lora, lora_new)) {
-        return;
-    }
-
-    size_t lcp_best = lora_should_clear_cache(prompt.lora, lora_new) ? 0 : prompt.tokens.get_common_prefix(tokens_new);
-
-    for (const auto & state : states) {
-        if (!lora_should_clear_cache(state.prompt.lora, lora_new)) {
-            lcp_best = std::max(lcp_best, state.prompt.tokens.get_common_prefix(tokens_new));
-        }
-    }
-
-    server_prompt_cache_state state;
-    if (disk->load(tokens_new, lcp_best, n_ctx_slot, state)) {
-        SRV_DBG("%s", "__TEST_TAG_PROMPT_CACHE_DISK_LOAD__\n");
-        state.prompt.lora = disk->lora;
-        states.push_back(std::move(state));
-    }
-}
-
-std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::find_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, int & lcp) const {
+std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::find_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, int & lcp, float & f_keep_best) const {
     // a prompt made with another lora config is cleared before the new one starts, so it counts as empty
     const bool is_empty = prompt.tokens.empty() || lora_should_clear_cache(prompt.lora, lora_new);
 
     lcp = is_empty ? 0 : prompt.tokens.get_common_prefix(tokens_new);
 
-    float f_keep_best = is_empty ? -1.0f : float(lcp) / prompt.tokens.size(); // empty slot: any cache entry wins
-    float f_sim_best  = float(lcp) / tokens_new.size();
+    f_keep_best = is_empty ? -1.0f : float(lcp) / prompt.tokens.size();
+    float f_sim_best = float(lcp) / tokens_new.size();
 
     SRV_TRC(" - looking for better prompt, base f_keep = %.3f, f_sim = %.3f\n", f_keep_best, f_sim_best);
 
@@ -818,12 +797,7 @@ std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::find_b
 
         SRV_TRC("   - prompt with length %7zu, lcp = %7d, f_keep = %.3f, f_sim = %.3f\n", it->prompt.tokens.size(), lcp_cur, f_keep_cur, f_sim_cur);
 
-        // don't trash large prompts
-        if (f_keep_cur < 0.25f) {
-            continue;
-        }
-
-        if (f_keep_best < f_keep_cur && f_sim_best < f_sim_cur) {
+        if (is_better_match(lcp_cur, f_keep_cur, lcp, f_keep_best)) {
             f_keep_best = f_keep_cur;
             f_sim_best  = f_sim_cur;
             lcp         = lcp_cur;
@@ -841,18 +815,25 @@ std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::find_b
 
 bool server_prompt_cache::has_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new) const {
     int lcp = 0;
-
-    return find_better(prompt, tokens_new, lora_new, lcp) != states.cend();
+    float f_keep = -1.0f;
+    return find_better(prompt, tokens_new, lora_new, lcp, f_keep) != states.cend();
 }
 
 bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, int32_t n_ctx_slot) {
-    if (disk) {
-        load_from_disk(prompt, tokens_new, lora_new, n_ctx_slot);
-    }
-
     int lcp_best = 0;
+    float f_keep_best = -1.0f;
+    auto it_found = find_better(prompt, tokens_new, lora_new, lcp_best, f_keep_best);
 
-    const auto it_found = find_better(prompt, tokens_new, lora_new, lcp_best);
+    if (disk && !lora_should_clear_cache(disk->lora, lora_new)) {
+        server_prompt_cache_state state;
+        if (disk->load(tokens_new, lcp_best, n_ctx_slot, state, f_keep_best)) {
+            SRV_DBG("%s", "__TEST_TAG_PROMPT_CACHE_DISK_LOAD__\n");
+            state.prompt.lora = disk->lora;
+            lcp_best = state.prompt.tokens.get_common_prefix(tokens_new);
+            states.push_back(std::move(state));
+            it_found = std::prev(states.cend());
+        }
+    }
 
     // an empty erase gives a mutable iterator to the same entry, its prompt is moved out below
     const auto it_best = states.erase(it_found, it_found);

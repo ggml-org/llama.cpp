@@ -496,6 +496,24 @@ static void test_server_prompt_cache_disk(testing & t) {
     }
 
     {
+        fs::remove_all(dir);
+        fs::create_directories(dir);
+        server_prompt_cache_disk disk(dir.string(), compat, 0, false);
+        const auto request = make_cache_state(101, 3, 1000);
+        auto longer = make_cache_state(101, 1, 1000);
+        while (longer.prompt.tokens.size() < 200) {
+            longer.prompt.tokens.push_back(4);
+        }
+        t.assert_true("save 100/200 match", disk.save(longer));
+        server_prompt_cache_state loaded;
+        t.assert_true("equal fraction, skip read", !disk.load(request.prompt.tokens, 50, 200, loaded, 0.5f));
+        t.assert_equal("no disk reads", (uint64_t) 0, disk.get_stats().n_loads);
+        t.assert_true("save 80/81 match", disk.save(make_cache_state(81, 2, 1000)));
+        t.assert_true("shorter prefix with better fraction", disk.load(request.prompt.tokens, 50, 200, loaded, 0.5f));
+        t.assert_equal("only eligible file loaded", (size_t) 81, loaded.prompt.tokens.size());
+    }
+
+    {
         // two servers with different models share the directory, both started on an empty directory
         fs::remove_all(dir);
         fs::create_directories(dir);
