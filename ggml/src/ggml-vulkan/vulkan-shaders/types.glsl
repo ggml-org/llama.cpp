@@ -355,6 +355,42 @@ uint tq1_0_trit(uint qbyte, uint t) {
 #define DATA_A_QUANT_K
 #endif
 
+#define QUANT_K_PTQ1_0 128
+
+// PTQ1_0: TQ1_0 trit packing with one scale per 128 weights. `qs` holds 5 trits per byte in two
+// chunks (16 bytes then 8 bytes), `qh` 4 trits per byte (2 bytes).
+struct block_ptq1_0
+{
+    uint8_t qs[(QUANT_K_PTQ1_0 - 4 * QUANT_K_PTQ1_0 / 64) / 5];
+    uint8_t qh[QUANT_K_PTQ1_0 / 64];
+    float16_t d;
+};
+
+struct block_ptq1_0_packed32
+{
+    uint32_t qs[(QUANT_K_PTQ1_0 - 4 * QUANT_K_PTQ1_0 / 64) / 5 / 4];
+    uint32_t qh_d; // qh in the low 16 bits, d in the high 16 bits
+};
+
+// Element e in [0,127] -> its packed byte (0..23 qs, 24..25 qh) and digit.
+uint ptq1_0_byte_of(uint e) {
+    return e < 80u  ? (e % 16u)
+         : e < 120u ? 16u + ((e - 80u) % 8u)
+         : 24u + ((e - 120u) % 2u);
+}
+uint ptq1_0_digit_of(uint e) {
+    return e < 80u  ? (e / 16u)
+         : e < 120u ? ((e - 80u) / 8u)
+         : ((e - 120u) / 2u);
+}
+
+#if defined(DATA_A_PTQ1_0)
+#define QUANT_K QUANT_K_PTQ1_0
+#define QUANT_R 1
+#define A_TYPE block_ptq1_0
+#define A_TYPE_PACKED32 block_ptq1_0_packed32
+#endif
+
 #define QUANT_K_TQ2_0 256
 
 // ternary (BitNet): 2-bit codes, w = (q - 1) * d; qs layout matches q2_K's

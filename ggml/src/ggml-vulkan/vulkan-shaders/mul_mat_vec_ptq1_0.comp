@@ -1,0 +1,108 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+
+#include "mul_mat_vec_base.glsl"
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+FLOAT_TYPE temp[NUM_COLS][NUM_ROWS];
+
+// Next base-3 digit of each of the four bytes of a word, as in tq1_0_trit(): with c_0 = byte and
+// c_(t+1) = 3 * c_t mod 256, digit_t = (3 * c_t) >> 8. Bytes 0,2 and 1,3 live in the two 16-bit lanes
+// of w02 and w13; 3 * 255 < 65536, so no carry crosses a lane. Returns the digits of bytes 0..3.
+vec4 ptq1_0_next_digits(inout uint w02, inout uint w13) {
+    const uint m02 = w02 * 3u;
+    const uint m13 = w13 * 3u;
+    w02 = m02 & 0x00FF00FFu;
+    w13 = m13 & 0x00FF00FFu;
+    return vec4(uvec4((m02 >> 8) & 0xFFu, (m13 >> 8) & 0xFFu, m02 >> 24, m13 >> 24));
+}
+
+// The unit of work is one 32-bit word of qs (6 per block). Words 0..3 hold the first chunk: digit t
+// of byte m is element 16*t + m. Words 4,5 hold the second chunk: digit t of byte m is element
+// 80 + 8*t + (m - 16). The four bytes of a word are consecutive elements for every digit, so B is
+// read as vec4 and reused for all rows. Word 5 also handles the two qh bytes: digit t of byte h is
+// element 120 + 2*t + h. With x = trit + 1 in {0, 1, 2}: dot(x - 1, b) = dot(x, b) - sum(b).
+void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
+    uint a_offset, b_offset, d_offset;
+    get_offsets(a_offset, b_offset, d_offset);
+
+    const uint num_blocks_per_row = p.ncols / QUANT_K;
+    const uint tid = gl_LocalInvocationID.x;
+
+    [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+        [[unroll]] for (uint i = 0; i < NUM_ROWS; ++i) {
+            temp[j][i] = FLOAT_TYPE(0);
+        }
+    }
+
+    const uint num_words = num_blocks_per_row * 6u;
+    for (uint u = tid; u < num_words; u += gl_WorkGroupSize.x) {
+        const uint blk = u / 6u;
+        const uint w   = u - blk * 6u;
+        const bool first_chunk = w < 4u;
+        const bool has_qh = w == 5u;
+        const uint y0 = first_chunk ? w  : 16u + w; // vec4 index of digit 0 in the block
+        const uint ys = first_chunk ? 4u : 2u;      // vec4 stride between digits
+
+        [[unroll]] for (uint jcol = 0; jcol < NUM_COLS; ++jcol) {
+            const uint yb = (jcol * p.batch_stride_b + b_offset + blk * QUANT_K) / 4u;
+            const vec4 b0 = vec4(data_b_v4[yb + y0]);
+            const vec4 b1 = vec4(data_b_v4[yb + y0 +      ys]);
+            const vec4 b2 = vec4(data_b_v4[yb + y0 + 2u * ys]);
+            const vec4 b3 = vec4(data_b_v4[yb + y0 + 3u * ys]);
+            const vec4 b4 = vec4(data_b_v4[yb + y0 + 4u * ys]);
+            vec4 bh0 = vec4(0.0);
+            vec4 bh1 = vec4(0.0);
+            if (has_qh) {
+                bh0 = vec4(data_b_v4[yb + 30u]);
+                bh1 = vec4(data_b_v4[yb + 31u]);
+            }
+            const float bsum = dot(b0 + b1 + b2 + b3 + b4 + bh0 + bh1, vec4(1.0));
+
+            [[unroll]] for (uint n = 0; n < NUM_ROWS; ++n) {
+                if (n >= num_rows) {
+                    break;
+                }
+                const uint ib = a_offset + (first_row + n) * num_blocks_per_row + blk;
+
+                const uint qs = data_a_packed32[ib].qs[w];
+                uint w02 = qs & 0x00FF00FFu;
+                uint w13 = (qs >> 8) & 0x00FF00FFu;
+                float acc = dot(ptq1_0_next_digits(w02, w13), b0);
+                acc      += dot(ptq1_0_next_digits(w02, w13), b1);
+                acc      += dot(ptq1_0_next_digits(w02, w13), b2);
+                acc      += dot(ptq1_0_next_digits(w02, w13), b3);
+                acc      += dot(ptq1_0_next_digits(w02, w13), b4);
+
+                const uint qh_d = data_a_packed32[ib].qh_d;
+                if (has_qh) {
+                    uint h0 = qh_d & 0xFFu;
+                    uint h1 = (qh_d >> 8) & 0xFFu;
+                    acc += dot(ptq1_0_next_digits(h0, h1).xy, bh0.xy);
+                    acc += dot(ptq1_0_next_digits(h0, h1).xy, bh0.zw);
+                    acc += dot(ptq1_0_next_digits(h0, h1).xy, bh1.xy);
+                    acc += dot(ptq1_0_next_digits(h0, h1).xy, bh1.zw);
+                }
+
+                const float d = unpackHalf2x16(qh_d).y;
+                temp[jcol][n] += FLOAT_TYPE(d * (acc - bsum));
+            }
+        }
+    }
+
+    reduce_result(temp, d_offset, first_row, num_rows, tid);
+}
+
+void main() {
+    const uint first_row = NUM_ROWS * (gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.z);
+
+    if (first_row + NUM_ROWS <= p.stride_d) {
+        compute_outputs(first_row, NUM_ROWS);
+    } else {
+        if (first_row >= p.stride_d) {
+            return;
+        }
+        compute_outputs(first_row, p.stride_d - first_row);
+    }
+}
