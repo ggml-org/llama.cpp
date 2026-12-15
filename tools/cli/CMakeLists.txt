@@ -3,6 +3,8 @@
 set(TARGET llama-cli-impl)
 
 add_library(${TARGET} cli.cpp
+                      cli-agent.cpp
+                      cli-agent.h
                       cli-client.cpp
                       cli-context.cpp)
 set_target_properties(${TARGET} PROPERTIES WINDOWS_EXPORT_ALL_SYMBOLS ON)
