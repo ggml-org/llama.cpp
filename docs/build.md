@@ -437,6 +437,10 @@ If your GPU is not officially supported you can use the environment variable [`H
 
 On Linux it is possible to use unified memory architecture (UMA) to share main memory between the CPU and integrated GPU by setting environment variable `GGML_CUDA_ENABLE_UNIFIED_MEMORY=1`. However, this hurts performance for non-integrated GPUs (but enables working with integrated GPUs).
 
+For HIP/ROCm on AMD Strix Halo APUs (Ryzen AI Max+ 395 / Radeon 8060S, `gfx1151`), the situation is different and `GGML_CUDA_ENABLE_UNIFIED_MEMORY` is a CUDA-only variable — it has no effect on the HIP backend. These APUs use a Graphics Translation Table (GTT) that already exposes system memory to the GPU as unified memory, so no extra flag is needed: build with `-DGGML_HIP=ON -DGPU_TARGETS=gfx1151` and the allocator picks up the full GTT pool automatically. The usable GTT size is controlled by the BIOS UMA carve-out / kernel `tt` settings; see the [Strix Halo system optimization guide](https://rocm.docs.amd.com/en/latest/how-to/system-optimization/strixhalo.html#configuring-shared-memory-limits-on-linux) for raising it. Because host and device are the same physical memory, leave enough RAM for the OS and page cache when sizing a model — on a 128 GiB system a large model can otherwise push the desktop into swapping.
+
+> Verified on a Ryzen AI Max+ 395 / Radeon 8060S (`gfx1151`, 20 CUs, 121 GiB unified memory, ROCm 10.2 / HIP 7.17.26434): a HIP build with `-DGPU_TARGETS=gfx1151` uses the GTT pool without setting any `*_UNIFIED_MEMORY` variable, and `scaled_dot_product_attention` runs correctly on device.
+
 ## HRX
 
 This provides GPU acceleration on AMD RDNA3, RDNA3.5 and RDNA4 GPUs (gfx1100, gfx1101, gfx1102, gfx1103, gfx1150, gfx1151, gfx1152, gfx1200, gfx1201) through the HRX runtime. The backend is experimental. Kernels are written in Loom and compiled for the GPU at first use, so ROCm is not required.
