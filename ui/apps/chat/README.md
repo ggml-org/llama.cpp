@@ -78,6 +78,15 @@ You need Node.js 20 or later and a llama-server to talk to.
 
 `npm run dev` and `npm run build` compile `agent-core.wasm` with Docker (`emscripten/emsdk:4.0.20`). Start Docker or set `LLAMA_UI_EMCC_BIN=/path/to/bin/em++` to use a local Emscripten installation. The build reuses cached WASM when the inputs are unchanged. Chat-only builds skip this step.
 
+To try the WASI SDK build without Docker, run these commands from `ui/apps/chat` with Node 25 and `tar`:
+
+```sh
+node scripts/build-agent-trynix.ts
+npm run build:app
+```
+
+The script runs the ARM64 Linux compiler in unkernel and uses TryNix to unpack its libraries. It caches the toolchain and compiled modules in `node_modules/.cache/agent/trynix`. Use `build:app` because `npm run build` would rebuild the module with Emscripten. Browser mode with this build needs WebAssembly exception references (`exnref`).
+
 ```bash
 cd ui/apps/chat
 npm ci

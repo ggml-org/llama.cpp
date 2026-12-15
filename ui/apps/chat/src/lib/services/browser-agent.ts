@@ -1,4 +1,4 @@
-import { createAgentCore } from './agent-core.ts';
+import type { AgentCore } from './agent-core.ts';
 import type {
 	HarnessEvent,
 	InferenceClient,
@@ -26,13 +26,13 @@ function totals(previous: Partial<LlmTotals> = {}, current: LlmTimings = {}): Ll
 }
 
 export async function* runBrowserAgent(
+	core: AgentCore,
 	client: InferenceClient,
 	messages: Message[],
 	tools: Tool[],
 	signal: AbortSignal | undefined,
 	options: RunOptions & { approve(call: ToolCall): Promise<boolean> }
 ): AsyncGenerator<HarnessEvent> {
-	const core = await createAgentCore();
 	const inputs = createAsyncQueue<() => void>();
 	const stats: RunTimings = {
 		llm: totals(),
@@ -341,6 +341,5 @@ export async function* runBrowserAgent(
 	} finally {
 		signal?.removeEventListener('abort', cancel);
 		inputs.close();
-		core.free();
 	}
 }

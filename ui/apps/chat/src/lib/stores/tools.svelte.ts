@@ -99,7 +99,7 @@ class ToolsStore {
 
 	/** The tool providers of the active extensions, Llama Chat's own first. */
 	get providers(): ToolProvider[] {
-		if (agentMode.server) return [];
+		if (!agentMode.enabled) return [];
 
 		return extensions.contributions('tools');
 	}
