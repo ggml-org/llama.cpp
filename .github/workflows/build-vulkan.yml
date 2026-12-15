@@ -203,7 +203,7 @@ jobs:
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN_CI }}
         with:
-          key: cpu-windows-2025-${{ matrix.arch }}-vulkan
+          key: vulkan-windows-2025-${{ matrix.arch }}
           folder: llama.cpp
           hf_bucket: ggml-org/cache
 
@@ -228,7 +228,7 @@ jobs:
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN_CACHE_OUTPUT }}
         with:
-          key: cpu-windows-2025-${{ matrix.arch }}-vulkan
+          key: vulkan-windows-2025-${{ matrix.arch }}
           folder: llama.cpp
           evict-old-files: 1d
           hf_bucket: ggml-org/cache
