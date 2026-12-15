@@ -2987,7 +2987,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             // The bf16-dst variants declare an extra weight-scale binding.
             const uint32_t param_count_d = param_count + (type_d == GGML_TYPE_BF16 ? 1u : 0u);
             const auto& shader = type_d == GGML_TYPE_BF16 ? shaders.bf16 : shaders.f32;
-            if (type_d == GGML_TYPE_BF16 && (!device->bf16 || !shader.data)) {
+            if (type_d == GGML_TYPE_BF16 && !shader.data) {
                 continue;
             }
 
@@ -3132,6 +3132,11 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     std::vector<vk_tile_config> tc_mm = {{s_warptile, s_wg_denoms, s_align}, {m_warptile, m_wg_denoms, m_align}, {l_warptile, l_wg_denoms, l_align}};
     std::vector<vk_tile_config> tc_mmq = {{s_warptile_mmq, s_mmq_wg_denoms, s_align}, {m_warptile_mmq, m_mmq_wg_denoms, m_align}, {l_warptile_mmq, l_mmq_wg_denoms, l_align}};
 
+    // N-first improves the GCN prefill sweep for these types.
+    static constexpr std::array<ggml_type, 8> gcn_mmq_n_first_types = {
+        GGML_TYPE_Q4_0, GGML_TYPE_Q4_1, GGML_TYPE_Q5_0, GGML_TYPE_Q5_1, GGML_TYPE_Q8_0, GGML_TYPE_IQ4_NL,
+        GGML_TYPE_Q3_K, GGML_TYPE_Q4_K,
+    };
     auto sg_create_mmq = [&](vk_matmul_pipeline_key key, const std::vector<vk_tile_config>& tc_base,
                              const std::string& name, const vk_matmul_shaders& shaders, uint32_t pc_size, uint32_t pc,
                              uint32_t rsgs = 0) {
@@ -3141,6 +3146,11 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             spec_fn_t mmq_spec = [&](const std::vector<uint32_t>& wt, bool) {
                 std::vector<uint32_t> spec = wt;
                 spec.push_back(ggml_vk_mmq_use_sudot(device) ? 1u : 0u);
+                if (!key.mul_mat_id) {
+                    const bool n_first = device->architecture == AMD_GCN &&
+                        std::find(gcn_mmq_n_first_types.begin(), gcn_mmq_n_first_types.end(), key.type_a) != gcn_mmq_n_first_types.end();
+                    spec.push_back(n_first ? 1u : 0u);
+                }
                 return spec;
             };
             create_mm_pipelines(key, tc, name, shaders, pc_size, pc, mmq_spec, false, rsgs > 0, rsgs, false);
@@ -3577,31 +3587,6 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                 create_mm_pipelines(key, tc, name, shaders, pc_size, pc, qs, false, rsgs > 0, rsgs);
             }
         };
-#if defined(GGML_VULKAN_INTEGER_DOT_GLSLC_SUPPORT)
-        // N-first improves the GCN prefill sweep for these types.
-        static constexpr std::array<ggml_type, 8> gcn_mmq_n_first_types = {
-            GGML_TYPE_Q4_0, GGML_TYPE_Q4_1, GGML_TYPE_Q5_0, GGML_TYPE_Q5_1, GGML_TYPE_Q8_0, GGML_TYPE_IQ4_NL,
-            GGML_TYPE_Q3_K, GGML_TYPE_Q4_K,
-        };
-        auto sg_create_mmq = [&](vk_matmul_pipeline_key key, const std::vector<vk_tile_config>& tc_base,
-                                 const std::string& name, size_t len, const void* data, uint32_t pc_size, uint32_t pc,
-                                 uint32_t rsgs = 0) {
-            auto tc = filter_tc(tc_base, key.type_a, key.mul_mat_id, true);
-            if (!tc.empty()) {
-                spec_fn_t mmq_spec = [&](const std::vector<uint32_t>& wt, bool) {
-                    std::vector<uint32_t> spec = wt;
-                    spec.push_back(ggml_vk_mmq_use_sudot(device) ? 1u : 0u);
-                    if (!key.mul_mat_id) {
-                        const bool n_first = device->architecture == AMD_GCN &&
-                            std::find(gcn_mmq_n_first_types.begin(), gcn_mmq_n_first_types.end(), key.type_a) != gcn_mmq_n_first_types.end();
-                        spec.push_back(n_first ? 1u : 0u);
-                    }
-                    return spec;
-                };
-                create_mm_pipelines(key, tc, name, len, data, pc_size, pc, mmq_spec, false, rsgs > 0, rsgs, false);
-            }
-        };
-#endif
 
         std::vector<vk_tile_config> tc_id = {{s_warptile_id, s_wg_denoms, s_align}, {m_warptile_id, m_wg_denoms, m_align}, {l_warptile_id, l_wg_denoms, l_align}};
         std::vector<vk_tile_config> tc_mmqid = {{s_warptile_mmqid, s_mmq_wg_denoms, s_align}, {m_warptile_mmqid, m_mmq_wg_denoms, m_align}, {l_warptile_mmqid, l_mmq_wg_denoms, l_align}};
@@ -4205,10 +4190,9 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
 
     ggml_vk_create_pipeline(device, device->pipeline_matmul_split_k_reduce, "split_k_reduce", split_k_reduce_len, split_k_reduce_data, "main", 2, sizeof(vk_matmul_reduce_push_constants), {256 * 4, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_matmul_stream_k_fixup, "stream_k_fixup", stream_k_fixup_len, stream_k_fixup_data, "main", 2, sizeof(vk_mat_mat_stream_k_fixup_push_constants), {1, 32, 1}, {}, 1);
-    if (device->bf16) {
-        ggml_vk_create_pipeline(device, device->pipeline_matmul_split_k_reduce_bf16, "split_k_reduce_bf16", split_k_reduce_bf16_len, split_k_reduce_bf16_data, "main", 3, sizeof(vk_matmul_reduce_bf16_push_constants), {256 * 4, 1, 1}, {}, 1);
-        ggml_vk_create_pipeline(device, device->pipeline_matmul_stream_k_fixup_bf16, "stream_k_fixup_bf16", stream_k_fixup_bf16_len, stream_k_fixup_bf16_data, "main", 3, sizeof(vk_mat_mat_stream_k_fixup_push_constants), {1, 32, 1}, {}, 1);
-    }
+    // bf16 stores are software (uint16_t + fp32_to_bf16), no device feature needed
+    ggml_vk_create_pipeline(device, device->pipeline_matmul_split_k_reduce_bf16, "split_k_reduce_bf16", split_k_reduce_bf16_len, split_k_reduce_bf16_data, "main", 3, sizeof(vk_matmul_reduce_bf16_push_constants), {256 * 4, 1, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_matmul_stream_k_fixup_bf16, "stream_k_fixup_bf16", stream_k_fixup_bf16_len, stream_k_fixup_bf16_data, "main", 3, sizeof(vk_mat_mat_stream_k_fixup_push_constants), {1, 32, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_flash_attn_split_k_reduce, "fa_split_k_reduce", fa_split_k_reduce_len, fa_split_k_reduce_data, "main", 3, sizeof(vk_op_flash_attn_split_k_reduce_push_constants), {1, device->subgroup_size, 1}, {device->subgroup_size, 8}, 1, true);
 
 #if defined(VK_KHR_cooperative_matrix)
@@ -7614,7 +7598,7 @@ void ggml_vk_matmul(
             pc.stride_scale = fp8.apply_weight_scale ? fp8.stride_scale : UINT32_MAX;
             pc.a_index_size = fp8.a_index_size;
             ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { a, b_buf, d_buf, fp8.weight_scale, scratch }, pc, elements);
-        } else if (dst_type == GGML_TYPE_BF16) {
+        } else if (dst_type == GGML_TYPE_BF16 && (split_k == 1 || stream_k_groups != 0)) {
             ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { a, b_buf, d_buf, scratch, scale_sb }, pc, elements);
         } else {
             ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { a, b_buf, d_buf, scratch }, pc, elements);
@@ -19835,12 +19819,7 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                 // so it folds in-shader on both the mat-vec and the mat-mat routes
                 if (op->type == GGML_TYPE_BF16) {
                     const ggml_tensor * scale = ggml_get_src_scale(op, 0);
-                    const bool use_mat_vec = op->op == GGML_OP_MUL_MAT ? ggml_vk_use_mul_mat_vec(device, op, false) : ggml_vk_use_mul_mat_vec_id(op);
                     if (scale != nullptr && !ggml_is_contiguous(scale)) {
-                        return false;
-                    }
-                    // the bf16-dst mat-mat pipelines are only created on bf16-capable devices
-                    if (!use_mat_vec && !device->bf16) {
                         return false;
                     }
                 }
