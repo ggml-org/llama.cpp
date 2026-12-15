@@ -40,7 +40,9 @@ public:
                      bool   unified,
                             /* layer filters */
     const layer_filter_cb & filter_attn = nullptr,
-    const layer_filter_cb & filter_recr = nullptr);
+    const layer_filter_cb & filter_recr = nullptr,
+                            /* K/V of the sparse attention layers in a mapped file in this dir */
+               const char * attn_mmap_dir = nullptr);
 
     ~llama_memory_hybrid() = default;
 

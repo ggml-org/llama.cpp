@@ -86,7 +86,8 @@ llama_kv_cache::llama_kv_cache(
     const  layer_reuse_cb & reuse,
     const  layer_share_cb & share,
                const char * name_tag,
-                     bool   is_indexer) :
+                     bool   is_indexer,
+               const char * mmap_dir) :
     model(model), hparams(hparams), v_trans(v_trans),
     n_seq_max(n_seq_max), n_stream(unified ? 1 : n_seq_max), n_swa(n_swa), is_indexer(is_indexer),
     attn_rot_bufs(no_alloc), swa_type(swa_type), ctxs_bufs(no_alloc),
@@ -168,8 +169,8 @@ llama_kv_cache::llama_kv_cache(
 
     const bool is_mla = hparams.is_mla();
 
-    // LLAMA_KV_MMAP_DIR=<dir>: keep the K/V of the QSA layers in a file in <dir>, mapped to host memory
-    const char * file_dir = (no_alloc || other) ? nullptr : getenv("LLAMA_KV_MMAP_DIR");
+    // keep the K/V of the QSA layers in a file in mmap_dir, mapped to host memory
+    const char * file_dir = (no_alloc || other || mmap_dir == nullptr || mmap_dir[0] == '\0') ? nullptr : mmap_dir;
     ggml_context_ptr ctx_file;
 
     for (uint32_t il = 0; il < n_layer; il++) {
@@ -302,7 +303,7 @@ llama_kv_cache::llama_kv_cache(
 
     if (ctx_file) {
 #ifdef _WIN32
-        throw std::runtime_error("LLAMA_KV_MMAP_DIR is not supported on Windows");
+        throw std::runtime_error("kv_mmap_dir is not supported on Windows");
 #else
         const size_t page = 4096;
 
@@ -317,18 +318,18 @@ llama_kv_cache::llama_kv_cache(
         kv_file = std::make_unique<kv_file_map>();
         kv_file->fd = mkstemp(path.data());
         if (kv_file->fd < 0) {
-            throw std::runtime_error("LLAMA_KV_MMAP_DIR: cannot create " + path);
+            throw std::runtime_error("kv_mmap_dir: cannot create " + path);
         }
         unlink(path.c_str());
 
         // sparse file: reads as zeros, uses no disk space until written
         if (ftruncate(kv_file->fd, size) != 0) {
-            throw std::runtime_error("LLAMA_KV_MMAP_DIR: ftruncate failed");
+            throw std::runtime_error("kv_mmap_dir: ftruncate failed");
         }
         kv_file->addr = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, kv_file->fd, 0);
         if (kv_file->addr == MAP_FAILED) {
             kv_file->addr = nullptr;
-            throw std::runtime_error("LLAMA_KV_MMAP_DIR: mmap failed");
+            throw std::runtime_error("kv_mmap_dir: mmap failed");
         }
         kv_file->size = size;
 
