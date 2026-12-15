@@ -248,7 +248,7 @@ void mtmd_subcontext::warmup(const mtmd_image_f32_batch & batch) {
             LOG_WRN("%s: please report this on github as an issue\n", __func__);
             LOG_WRN("%s: *****************************************************************\n", __func__);
             flash_attn_type = MTMD_FLASH_ATTN_TYPE_DISABLED;
-            reserve_compute_meta(batch);
+            info = reserve_compute_meta(batch);
         }
     } else {
         info = reserve_compute_meta(batch);
@@ -279,9 +279,9 @@ void mtmd_subcontext::warmup(const mtmd_image_f32_batch & batch) {
             LOG_WRN("%s:          list of unsupported ops (backend=%s):\n", __func__, ggml_backend_name(backends.backend));
             for (const auto & op : unsupported_ops) {
                 LOG_WRN("%s: %16s: type = %s, ne = [%d %d %d %d]\n", __func__,
-                        ggml_op_name(op.op->op),
-                        ggml_type_name(op.op->type),
-                        op.op->ne[0], op.op->ne[1], op.op->ne[2], op.op->ne[3]);
+                        ggml_op_name(op.op),
+                        ggml_type_name(op.type),
+                        (int) op.ne[0], (int) op.ne[1], (int) op.ne[2], (int) op.ne[3]);
             }
             LOG_WRN("%s: flash attention is %s\n", __func__,
                 (flash_attn_type == MTMD_FLASH_ATTN_TYPE_ENABLED) ? "enabled" : "disabled");
@@ -608,7 +608,7 @@ mtmd_subcontext::support_info_graph mtmd_subcontext::reserve_compute_meta(const 
     // check op support
     for (int i = 0; i < ggml_graph_n_nodes(gf); i++) {
         ggml_tensor * node = ggml_graph_node(gf, i);
-        res.ops.push_back({node, true});
+        res.ops.push_back({node->op, node->type, {node->ne[0], node->ne[1], node->ne[2], node->ne[3]}, true});
         if (!ggml_backend_supports_op(backends.backend, node)) {
             res.ops.back().is_accel = false;
             if (node->op == GGML_OP_FLASH_ATTN_EXT) {

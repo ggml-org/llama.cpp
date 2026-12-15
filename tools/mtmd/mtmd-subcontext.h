@@ -226,8 +226,11 @@ struct mtmd_subcontext {
     mtmd_subctx_gen_state * gen_state_init(uint32_t seed);
 
 private:
+    // a copy of the node, as later graph builds reuse the memory of its tensor
     struct support_info_op {
-        ggml_tensor * op;
+        ggml_op   op;
+        ggml_type type;
+        int64_t   ne[GGML_MAX_DIMS];
 
         // true if the op runs on the accelerated backend
         bool is_accel = true;
