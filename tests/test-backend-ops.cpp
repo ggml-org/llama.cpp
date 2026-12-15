@@ -15238,7 +15238,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32, 1003, 1, 192, {1, 1}, {1, 1}, {0, 1, 2, 3}, 256));
     // the same with the fused bias written in place (x_bias == dst)
     test_cases.emplace_back(new test_mul_mat_add(GGML_TYPE_BF16, 1000, 1, 256, MUL_MAT_ADD_RES_INPLACE));
-    
+
     // F16 and BF16 matrices with small K up to 1536 and batch size 1
     for (ggml_type type_a : {GGML_TYPE_F16, GGML_TYPE_BF16}) {
         for (int k : {896, 1000, 1024, 1536}) {
