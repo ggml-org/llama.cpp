@@ -9,6 +9,7 @@ constant short   FC_mul_mm_ne12         [[function_constant(FC_MUL_MM + 2)]];
 constant short   FC_mul_mm_ne13         [[function_constant(FC_MUL_MM + 3)]];
 constant short   FC_mul_mm_r2           [[function_constant(FC_MUL_MM + 4)]];
 constant short   FC_mul_mm_r3           [[function_constant(FC_MUL_MM + 5)]];
+constant short   FC_mul_mm_a_head       [[function_constant(FC_MUL_MM + 6)]];
 constant int32_t FC_mul_mm_id_map0_ne02 [[function_constant(FC_MUL_MM + 7)]];
 
 // each block_q contains 16*nl weights
@@ -219,11 +220,14 @@ kernel void kernel_mul_mm_tensor_direct(
     const int strideA = args.nb01 / sizeof(SA);
     const int strideB = args.nb11 / sizeof(T1);
 
-    auto tA = tensor((device SA *)(srcA + offset0 + (uint64_t) ra * args.nb01),
-                     dextents<int32_t, 2>(K, tileM), array<int, 2>({1, strideA}));
+    device SA * ptrA = (device SA *)(srcA + offset0 + (uint64_t) ra * args.nb01);
+    device T1 * ptrB = (device T1 *)(srcB + args.nb12*i12 + args.nb13*i13 + (uint64_t) rb * args.nb11);
 
-    auto tB = tensor((device T1 *)(srcB + args.nb12*i12 + args.nb13*i13 + (uint64_t) rb * args.nb11),
-                     dextents<int32_t, 2>(K, tileN), array<int, 2>({1, strideB}));
+    // the first a_head columns bring the rows of src0 to a 64-byte boundary
+    const int kh = FC_mul_mm_a_head;
+
+    auto tA = tensor(ptrA + kh, dextents<int32_t, 2>(K - kh, tileM), array<int, 2>({1, strideA}));
+    auto tB = tensor(ptrB + kh, dextents<int32_t, 2>(K - kh, tileN), array<int, 2>({1, strideB}));
 
     // note: K is dynamic_extent, the op reads it from the operand extents
     mpp::tensor_ops::matmul2d<
@@ -233,6 +237,12 @@ kernel void kernel_mul_mm_tensor_direct(
         execution_simdgroups<N_MM_SIMD_GROUP_X * N_MM_SIMD_GROUP_Y>> mm;
 
     auto cT = mm.get_destination_cooperative_tensor<decltype(tB), decltype(tA), float>();
+
+    if (kh > 0) {
+        auto tAh = tensor(ptrA, dextents<int32_t, 2>(kh, tileM), array<int, 2>({1, strideA}));
+        auto tBh = tensor(ptrB, dextents<int32_t, 2>(kh, tileN), array<int, 2>({1, strideB}));
+        mm.run(tBh, tAh, cT);
+    }
 
     mm.run(tB, tA, cT);
 

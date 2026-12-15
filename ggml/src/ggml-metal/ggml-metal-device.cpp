@@ -1019,11 +1019,19 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm(ggml_meta
         (tsrc0 == GGML_TYPE_F16 || (tsrc0 == GGML_TYPE_BF16 && props_dev->has_bfloat)) &&
         (op->src[0]->nb[1] % 16 == 0) && ((uintptr_t) op->src[0]->data % 16 == 0);
 
+    // rows at 32 mod 64 bytes, as in mmap'd GGUF files, are slow: run the first 16 columns separately and the rest
+    // from a 64-byte boundary, unless the operands are large, where the unaligned rows are faster (M5 Pro)
+    const bool a_head_ok = direct &&
+        ((uintptr_t) op->src[0]->data % 64 == 32) && op->src[0]->ne[0] > 16 &&
+        (op->src[0]->nb[1] % 64 == 0) && (op->src[0]->nb[2] % 64 == 0) && (op->src[0]->nb[3] % 64 == 0) &&
+        ggml_nbytes(op->src[0]) + ggml_nbytes(op->src[1]) + ggml_nbytes(op) <= 48u*1024*1024;
+    const int16_t a_head = a_head_ok ? 16 : 0;
+
     const char * infix = direct ? "_tensor_direct" : (use_tensor ? "_tensor" : "");
     const char * suffix = prec_f32 ? "_prec_f32" : (prec_bf16 ? "_prec_bf16" : "");
     snprintf(base, 256, "kernel_mul_mm%s_%s_%s%s", infix, ggml_type_name(tsrc0), ggml_type_name(tsrc1), suffix);
-    snprintf(name, 256, "%s_bci=%d_bco=%d_ne12=%d_ne13=%d_r2=%d_r3=%d",
-             base, bc_inp, bc_out, ne12, ne13, r2, r3);
+    snprintf(name, 256, "%s_bci=%d_bco=%d_ne12=%d_ne13=%d_r2=%d_r3=%d_ah=%d",
+             base, bc_inp, bc_out, ne12, ne13, r2, r3, a_head);
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
     if (!res.pipeline) {
@@ -1035,6 +1043,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm(ggml_meta
         ggml_metal_cv_set_int16(cv, ne13,  FC_MUL_MM + 3);
         ggml_metal_cv_set_int16(cv, r2,    FC_MUL_MM + 4);
         ggml_metal_cv_set_int16(cv, r3,    FC_MUL_MM + 5);
+        ggml_metal_cv_set_int16(cv, a_head, FC_MUL_MM + 6);
 
         res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
 
