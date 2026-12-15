@@ -89,6 +89,13 @@ static inline void decode_q_Kx8_6bit_scales_sve(const uint8_t * scales_in, int8_
 #endif
 
 #if defined(__aarch64__) && defined(__ARM_NEON) && (defined(__ARM_FEATURE_DOTPROD) || defined(__ARM_FEATURE_MATMUL_INT8))
+// Vector form of GGML_CPU_E8M0_TO_FP32_HALF, x holds one E8M0 value per lane
+static inline float32x4_t ggml_e8m0_to_fp32_half_x4(uint32x4_t x) {
+    const uint32x4_t normal   = vshlq_n_u32(vsubq_u32(x, vdupq_n_u32(1)), 23);
+    const uint32x4_t denormal = vshlq_u32(vdupq_n_u32(0x00200000), vreinterpretq_s32_u32(x));
+    return vreinterpretq_f32_u32(vbslq_u32(vcltq_u32(x, vdupq_n_u32(2)), denormal, normal));
+}
+
 #define B1(c,s,n)  0x ## n ## c ,  0x ## n ## s
 #define B2(c,s,n) B1(c,s,n ## c), B1(c,s,n ## s)
 #define B3(c,s,n) B2(c,s,n ## c), B2(c,s,n ## s)
@@ -771,12 +778,7 @@ void ggml_gemv_mxfp4_4x4_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const v
             sumi = vdotq_laneq_s32(sumi, b_3_hi, a_1, 3);
 
             float32x4_t a_d = vcvt_f32_f16(vld1_dup_f16((const float16_t *)&a_ptr[l].d));
-            float32x4_t b_d = {
-                GGML_CPU_E8M0_TO_FP32_HALF(b_ptr[l].e[0]),
-                GGML_CPU_E8M0_TO_FP32_HALF(b_ptr[l].e[1]),
-                GGML_CPU_E8M0_TO_FP32_HALF(b_ptr[l].e[2]),
-                GGML_CPU_E8M0_TO_FP32_HALF(b_ptr[l].e[3]),
-            };
+            float32x4_t b_d = ggml_e8m0_to_fp32_half_x4(vmovl_u16(vget_low_u16(vmovl_u8(vld1_u8(b_ptr[l].e)))));
             float32x4_t d = a_d * b_d;
 
             sumf = vmlaq_f32(sumf, d, vcvtq_f32_s32(sumi));
@@ -4348,12 +4350,7 @@ void ggml_gemm_mxfp4_4x4_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const v
 
             for (int l = 0; l < nb; l++) {
                 float32x4_t a_d = vcvt_f32_f16(vld1_f16((const float16_t *)a_ptr[l].d));
-                float32x4_t b_d = {
-                    GGML_CPU_E8M0_TO_FP32_HALF(b_ptr[l].e[0]),
-                    GGML_CPU_E8M0_TO_FP32_HALF(b_ptr[l].e[1]),
-                    GGML_CPU_E8M0_TO_FP32_HALF(b_ptr[l].e[2]),
-                    GGML_CPU_E8M0_TO_FP32_HALF(b_ptr[l].e[3]),
-                };
+                float32x4_t b_d = ggml_e8m0_to_fp32_half_x4(vmovl_u16(vget_low_u16(vmovl_u8(vld1_u8(b_ptr[l].e)))));
 
                 int32x4_t sumi_0 = vdupq_n_s32(0);
                 int32x4_t sumi_1 = vdupq_n_s32(0);
