@@ -85,7 +85,9 @@ struct session {
         bool steer;
         bool synthetic;
         json message;
+        json overrides;
     };
+    json overrides = json::object();
     std::deque<inbox_item> inbox;
     bool wake = false;
     int                       turn = 0;
@@ -341,8 +343,30 @@ void session::change_inbox(agent_ev_inp_type type, int item_id, json body) {
         throw std::invalid_argument("invalid inbox delivery");
     }
     bool synthetic = body.value("synthetic", false);
+    json options = json::object();
+    if (body.contains("sampling")) {
+        options = body.at("sampling");
+        if (!options.is_object() || options.contains("messages") || options.contains("tools")) {
+            throw std::invalid_argument("invalid sampling options");
+        }
+    }
+    if (body.contains("tools")) {
+        const auto & names = body.at("tools");
+        if (!names.is_array()) {
+            throw std::invalid_argument("expected tool names");
+        }
+        options["tools"] = json::array();
+        for (const auto & def : tools) {
+            if (std::find(names.begin(), names.end(), def.at("function").at("name")) != names.end()) {
+                options["tools"].push_back(def);
+            }
+        }
+        if (options["tools"].size() != names.size()) {
+            throw std::invalid_argument("unknown or duplicate tool");
+        }
+    }
     emit({{"type", "inbox_added"}, {"message", message}, {"delivery", delivery}, {"synthetic", synthetic}}, item_id);
-    inbox.push_back({item_id, delivery == "steer", synthetic, std::move(message)});
+    inbox.push_back({item_id, delivery == "steer", synthetic, std::move(message), std::move(options)});
     wake = true;
 }
 
@@ -353,11 +377,15 @@ bool session::deliver(bool idle) {
             ++it;
             continue;
         }
+        if (idle && !delivered && !it->synthetic) {
+            overrides = std::move(it->overrides);
+        }
         emit({{"type", "inbox_delivered"}, {"message", std::move(it->message)}}, it->id);
         it = inbox.erase(it);
         delivered = true;
     }
     if (idle && !delivered && !inbox.empty()) {
+        overrides = std::move(inbox.front().overrides);
         emit({{"type", "inbox_delivered"}, {"message", std::move(inbox.front().message)}}, inbox.front().id);
         inbox.pop_front();
         delivered = true;
@@ -425,11 +453,16 @@ void session::next_turn() {
     out = turn_output();
 
     json body = params;
+    body.update(overrides);
     body["stream"]   = true;
     if (!model.empty()) {
         body["model"] = model;
     }
-    if (!tools.empty()) {
+    if (overrides.contains("tools")) {
+        if (body.at("tools").empty()) {
+            body.erase("tools");
+        }
+    } else if (!tools.empty()) {
         body["tools"] = tools;
     }
     state = sess_state::STREAMING;
@@ -577,7 +610,10 @@ void session::next_call() {
     emit({{"type", "tool_call"}, {"tool_call", tc.to_json()}});
 
     auto t = tool_writes.find(tc.name);
-    if (t == tool_writes.end()) {
+    if (t == tool_writes.end() || (overrides.contains("tools") &&
+            std::none_of(overrides.at("tools").begin(), overrides.at("tools").end(), [&](const json & def) {
+                return def.at("function").at("name") == tc.name;
+            }))) {
         finish_call({"Error: Unknown tool: " + tc.name, true});
         return;
     }
@@ -791,6 +827,7 @@ void ctx::handle(in_msg msg) {
                 out_error("SESS_RUN takes no payload");
                 return;
             }
+            s.overrides = json::object();
             s.start();
             break;
         case AGENT_EV_INP_TYPE_SESS_CANCEL:
