@@ -946,8 +946,8 @@ class DFlashModel(Qwen3Model):
 
     def get_vocab_base_pre(self, tokenizer) -> str:
         if self._target_is_qwen4:
-            from .qwen4exp import Qwen4ExpTextModel
-            return Qwen4ExpTextModel.get_vocab_base_pre(self, tokenizer)
+            from .qwen4exp import _get_qwen4_vocab_base_pre
+            return _get_qwen4_vocab_base_pre(self, tokenizer)
         return super().get_vocab_base_pre(tokenizer)
 
     def set_gguf_parameters(self):
