@@ -322,6 +322,7 @@ static void test_server_prompt_cache_disk(testing & t) {
         t.assert_equal("oldest removed", (size_t) 2, disk.get_entries().size());
         t.assert_true("oldest file removed", !fs::exists(dir / oldest));
         t.assert_true("too large", !disk.save(make_cache_state(n_tok, 5, 5000)));
+        t.assert_equal("quota skips", (uint64_t) 1, disk.get_stats().n_skips_quota);
     }
 
     {
@@ -344,6 +345,45 @@ static void test_server_prompt_cache_disk(testing & t) {
     }
 
     t.assert_true("other file is kept", fs::exists(dir / "notes.cache"));
+
+    {
+        server_prompt_cache_disk disk(dir.string(), compat, 0, false);
+        t.assert_true("save before corrupting header", disk.save(state));
+        const fs::path path = dir / disk.get_entries().front().name;
+#ifndef _WIN32
+        const auto perms = fs::status(path).permissions();
+        fs::permissions(path, fs::perms::none);
+        if (!std::ifstream(path)) {
+            server_prompt_cache_disk unreadable(dir.string(), compat, 0, false);
+            t.assert_equal("unreadable file counts towards quota", disk.size(), unreadable.size());
+            server_prompt_cache_state loaded;
+            t.assert_true("unreadable file not loaded", !disk.load(tokens, 0, 100000, loaded));
+            t.assert_true("unreadable file kept", fs::exists(path));
+        }
+        fs::permissions(path, perms);
+#endif
+        {
+            std::fstream file(path, std::ios::binary | std::ios::in | std::ios::out);
+            const uint64_t sizes[] = { UINT64_MAX, state.data.main.size() + state.data.drft.size() + 1 };
+            const std::streamoff offset_main_size = 2 * sizeof(uint32_t) + 3 * sizeof(uint64_t);
+            file.seekp(offset_main_size);
+            file.write((const char *) sizes, sizeof(sizes));
+        }
+        server_prompt_cache_disk scanned(dir.string(), compat, 0, false);
+        t.assert_true("wrapped header sizes rejected during scan", scanned.get_entries().empty());
+
+        t.assert_true("save before corrupting checkpoint", scanned.save(state));
+        {
+            std::fstream file(path, std::ios::binary | std::ios::in | std::ios::out);
+            const uint64_t size_tgt = 0;
+            const std::streamoff payload = state.prompt.checkpoints.front()->size();
+            file.seekp(-payload - 3 * (std::streamoff) sizeof(uint64_t), std::ios::end);
+            file.write((const char *) &size_tgt, sizeof(size_tgt));
+        }
+        server_prompt_cache_state loaded;
+        t.assert_true("unused checkpoint bytes rejected", !scanned.load(tokens, 0, 100000, loaded));
+        t.assert_true("invalid checkpoint removed", !fs::exists(path));
+    }
 
     {
         // the checkpoints of the last task and the last one of the system prompt are kept
@@ -378,6 +418,11 @@ static void test_server_prompt_cache_disk(testing & t) {
 
         disk.min_tokens = n_tok + 1;
         t.assert_true("min tokens, not saved", !disk.save(make_cache_state(n_tok, 9, 1000)));
+        t.assert_equal("short prompt skips", (uint64_t) 1, disk.get_stats().n_skips_min_tokens);
+        disk.lora.emplace_back();
+        t.assert_true("different lora, not saved", !disk.save(state));
+        t.assert_equal("lora skips", (uint64_t) 1, disk.get_stats().n_skips_lora);
+        t.assert_equal("only one skip reason", (uint64_t) 1, disk.get_stats().n_skips_min_tokens);
     }
 
     {

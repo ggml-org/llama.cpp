@@ -160,6 +160,20 @@ def test_cache_disk_ram_eviction():
     assert get_metric("loads_total") == 0
 
 
+def test_cache_disk_skip_metrics():
+    server.cache_ram = 2
+    server.n_ctx = 2048
+    server.cache_disk_min_tokens = 2048
+    server.start()
+    process_prompt(PROMPT_A * 9)
+    process_prompt(PROMPT_B * 9)
+    process_prompt(PROMPT_A)
+    assert get_metric('skips_total{reason="min_tokens"}') > 0
+    assert get_metric('skips_total{reason="quota"}') == 0
+    assert get_metric('skips_total{reason="lora"}') == 0
+    assert len(cache_files()) == 0
+
+
 def test_cache_disk_broken_file():
     server.start()
     process_prompt(PROMPT_A)

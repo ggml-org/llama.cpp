@@ -97,7 +97,7 @@ struct server_prompt_cache_disk_entry {
     size_t size = 0; // in bytes
     std::filesystem::file_time_type t_used;
 
-    // empty for the files of another compat id, such files only count in the size limit
+    // empty for unreadable files and other compat ids, these still count towards the size limit
     server_tokens tokens;
 };
 
@@ -116,6 +116,9 @@ struct server_prompt_cache_disk {
     // shorter prompts are not saved
     int32_t min_tokens = 0;
 
+    // the lora config at startup, the disk only holds the states made with it
+    std::vector<common_adapter_lora_info> lora;
+
     // removes the saved prompts that are a prefix of this one, then the oldest files if over the limit
     bool save(const server_prompt_cache_state & state);
 
@@ -133,7 +136,6 @@ private:
     // the prompts are compared by their tokens in RAM, no file is read
     entry_list::iterator find(const server_tokens & tokens, size_t n_prefix_min, size_t n_tokens_max);
 
-    // a file that cannot be read is removed
     bool read(entry_list::iterator it, server_prompt_cache_state & state);
 
     entry_list::iterator remove(entry_list::iterator it);
@@ -167,9 +169,6 @@ struct server_prompt_cache {
 
     // optional, the states that are dropped from the RAM are saved there
     std::unique_ptr<server_prompt_cache_disk> disk;
-
-    // the lora config at startup, the disk only holds the states made with it
-    std::vector<common_adapter_lora_info> lora_disk;
 
     // in bytes, 0 = no limit
     size_t limit_size = 0;
