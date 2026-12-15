@@ -5919,6 +5919,9 @@ struct ggml_tensor * ggml_ssm_scan_ext(
             GGML_ASSERT(K == 1 && A->ne[0] == 1 && s->ne[3] == n_seqs);
             GGML_ASSERT(B->ne[1] > 0 && n_head % B->ne[1] == 0);
             GGML_ASSERT(n_pend > 0 && n_pend <= INT32_MAX);
+            GGML_ASSERT(n_seq_tokens > 0);
+            GGML_ASSERT(s->type == GGML_TYPE_F32 && x->type == GGML_TYPE_F32 && dt->type == GGML_TYPE_F32);
+            GGML_ASSERT(A->type == GGML_TYPE_F32 && B->type == GGML_TYPE_F32 && C->type == GGML_TYPE_F32);
             GGML_ASSERT(pend_x->type == GGML_TYPE_F32 && pend_dt->type == GGML_TYPE_F32 && pend_B->type == GGML_TYPE_F32);
             GGML_ASSERT(ggml_is_contiguous(pend_x) && ggml_is_contiguous(pend_dt) && ggml_is_contiguous(pend_B));
             GGML_ASSERT(pend_x->ne[0] == head_dim && pend_x->ne[1] == n_head && pend_x->ne[3] == n_seqs);

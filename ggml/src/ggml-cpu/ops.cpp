@@ -10383,40 +10383,44 @@ static void ggml_compute_forward_ssm_scan_replay(const ggml_compute_params * par
     const int64_t groups = B->ne[1], inner = width*heads, nt = x->ne[2], capacity = dst->src[6]->ne[2];
     const bool keep = ggml_get_op_params_i32(dst, 1) == 2;
     float * y = (float *) dst->data;
-    float * column = (float *) params->wdata + params->ith*state;
+    float * scratch = (float *) params->wdata + params->ith*width*state;
 
     for (int64_t i = params->ith; i < ns*heads; i += params->nth) {
         const int64_t seq = i/heads, head = i%heads, group = head/(heads/groups);
         const int64_t n = n_rep[seq];
         GGML_ASSERT(n >= 0 && n <= capacity);
-        for (int64_t m = 0; m < width; ++m) {
-            const int64_t channel = head*width + m;
-            const float * current = (const float *) s->data + (i*width + m)*state;
-            float * saved = y + ns*nt*inner + (i*width + m)*state;
+        const float * current = (const float *) s->data + i*width*state;
+        float * saved = y + ns*nt*inner + i*width*state;
 
-            // With rollback, save the state after the accepted prefix, before any current inputs.
-            for (int64_t j = 0; j < n; ++j) {
-                const int64_t row = seq*capacity + j;
-                const float step = ggml_compute_softplus_f32(pd[row*heads + head]);
-                ggml_ssm_scan_row<false>(params, state, current, column, pB + (row*groups + group)*state,
-                                         nullptr, expf(step*A[head]), px[row*inner + channel]*step);
-                current = column;
+        // With rollback, save the state after the accepted prefix, before any current inputs.
+        for (int64_t j = 0; j < n; ++j) {
+            const int64_t row = seq*capacity + j;
+            const float step = ggml_compute_softplus_f32(pd[row*heads + head]);
+            const float dA = expf(step*A[head]);
+            for (int64_t m = 0; m < width; ++m) {
+                ggml_ssm_scan_row<false>(params, state, current + m*state, scratch + m*state, pB + (row*groups + group)*state,
+                                         nullptr, dA, px[row*inner + head*width + m]*step);
             }
-            if (keep) {
-                memcpy(saved, current, state*sizeof(float));
-            }
+            current = scratch;
+        }
+        if (keep) {
+            memcpy(saved, current, width*state*sizeof(float));
+        }
 
-            for (int64_t t = 0; t < nt; ++t) {
-                const int64_t row = seq*nt + t;
-                const float step = ggml_compute_softplus_f32(dt[row*heads + head]);
-                const float * inputs = (const float *) ((const char *) x->data + seq*x->nb[3] + t*x->nb[2]);
-                const float * keys   = (const float *) ((const char *) B->data + seq*B->nb[3] + t*B->nb[2]);
-                const float * query  = (const float *) ((const char *) C->data + seq*C->nb[3] + t*C->nb[2]);
-                float * next = !keep && t + 1 == nt ? saved : column;
-                y[row*inner + channel] = ggml_ssm_scan_row<true>(params, state, current, next, keys + group*state,
-                                                                 query + group*state, expf(step*A[head]), inputs[channel]*step);
-                current = next;
+        for (int64_t t = 0; t < nt; ++t) {
+            const int64_t row = seq*nt + t;
+            const float step = ggml_compute_softplus_f32(dt[row*heads + head]);
+            const float dA = expf(step*A[head]);
+            const float * inputs = (const float *) ((const char *) x->data + seq*x->nb[3] + t*x->nb[2]);
+            const float * keys   = (const float *) ((const char *) B->data + seq*B->nb[3] + t*B->nb[2]);
+            const float * query  = (const float *) ((const char *) C->data + seq*C->nb[3] + t*C->nb[2]);
+            float * next = !keep && t + 1 == nt ? saved : scratch;
+            for (int64_t m = 0; m < width; ++m) {
+                const int64_t channel = head*width + m;
+                y[row*inner + channel] = ggml_ssm_scan_row<true>(params, state, current + m*state, next + m*state,
+                                                                 keys + group*state, query + group*state, dA, inputs[channel]*step);
             }
+            current = next;
         }
     }
 }
