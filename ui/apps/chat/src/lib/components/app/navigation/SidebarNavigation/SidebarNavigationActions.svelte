@@ -96,7 +96,7 @@
 		aria-label={rail ? item.tooltip : undefined}
 		class="transition-[scale] backdrop-blur-none! {KEY_GAP_REACH_CLASS} {rail
 			? `size-9 rounded-full ${KEY_HOVER_FILL_CLASS}`
-			: `${SIDEBAR_ROW_HOVER_CLASS} w-full min-w-9 justify-between px-2 md:h-9 hover:[&>kbd]:opacity-100 rounded-(--surface-row-radius) max-md:h-12 max-md:rounded-2xl max-md:px-3 max-md:text-body`} {isActive
+			: `${SIDEBAR_ROW_HOVER_CLASS} w-full min-w-9 justify-between px-2 md:h-9.5 hover:[&>kbd]:opacity-100 rounded-(--surface-row-radius) max-md:h-12 max-md:rounded-2xl max-md:px-3 max-md:text-body`} {isActive
 			? 'selected-row-surface text-accent-foreground'
 			: ''}"
 		href={item.route}
@@ -127,8 +127,8 @@
 	</Button>
 {/snippet}
 
-<!-- rows and the rail's round keys keep a slight gap, which each one's reach covers, so the hover fill still passes straight to the next one; both are spaced alike, which keeps each icon in one place -->
-<div class="{className} flex flex-col md:gap-1 md:py-0.5">
+<!-- rows and the rail's round keys keep a slight gap, which each one's reach covers, so the hover fill still passes straight to the next one; a row is a little taller than a key and its gap that much smaller, which keeps each icon in one place -->
+<div class="{className} flex flex-col {rail ? 'md:gap-1 md:py-0.5' : 'md:gap-0.5 md:py-px'}">
 	{#each actions as item (item.tooltip)}
 		<div>
 			{#if rail}
