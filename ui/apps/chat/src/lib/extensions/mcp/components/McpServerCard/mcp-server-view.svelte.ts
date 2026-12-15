@@ -119,7 +119,7 @@ export function useMcpServerView(getServer: () => MCPServerSettingsEntry) {
 			});
 
 			if (url) {
-				const saved = { ...server, url, useProxy };
+				const saved = { ...server, headers: headers || undefined, url, useProxy };
 
 				setTimeout(() => mcpStore.runHealthCheck(saved), RECONNECT_AFTER_SAVE_MS);
 			}
