@@ -150,7 +150,7 @@ private:
     entry_list entries;
 
     std::string lock_path;
-    bool scanned = false;
+    std::filesystem::file_time_type dir_mtime = std::filesystem::file_time_type::min();
 
     server_prompt_cache_disk_stats stats;
 };

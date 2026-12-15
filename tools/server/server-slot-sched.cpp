@@ -247,7 +247,7 @@ void server_prompt_cache_disk::refresh() {
     entries.sort([](const auto & a, const auto & b) {
         return a.t_used < b.t_used;
     });
-    scanned = true;
+    dir_mtime = fs::last_write_time(dir, ec);
 }
 
 size_t server_prompt_cache_disk::size() const {
@@ -450,6 +450,7 @@ bool server_prompt_cache_disk::save(const server_prompt_cache_state & state) {
     }
 
     entries.push_back(std::move(entry));
+    dir_mtime = fs::last_write_time(dir, ec);
 
     stats.n_saves++;
     stats.size_saved += size_file;
@@ -487,9 +488,11 @@ server_prompt_cache_disk::entry_list::iterator server_prompt_cache_disk::find(co
 }
 
 bool server_prompt_cache_disk::load(const server_tokens & tokens, size_t n_prefix_min, size_t n_tokens_max, server_prompt_cache_state & state) {
-    // the lock is taken only if the files that are known so far have a match
-    if (scanned && find(tokens, n_prefix_min, n_tokens_max) == entries.end()) {
-        return false;
+    if (find(tokens, n_prefix_min, n_tokens_max) == entries.end()) {
+        std::error_code ec;
+        if (fs::last_write_time(dir, ec) == dir_mtime && !ec) {
+            return false;
+        }
     }
 
     common_file_lock lock(lock_path);

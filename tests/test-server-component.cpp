@@ -9,6 +9,7 @@
 #include "../tools/server/server-task.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -479,6 +480,19 @@ static void test_server_prompt_cache_disk(testing & t) {
         t.assert_true("retry initial scan", restarted.load(tokens, 0, 100000, loaded));
         t.assert_true("cleanup after lock recovery", !fs::exists(tmp));
         t.assert_true("save after lock recovery", disk.save(make_cache_state(n_tok, 2, 1000)));
+    }
+
+    {
+        fs::remove_all(dir);
+        fs::create_directories(dir);
+        server_prompt_cache_disk writer(dir.string(), compat, 0, false);
+        fs::last_write_time(dir, fs::file_time_type::clock::now() - std::chrono::hours(1));
+        server_prompt_cache_disk reader(dir.string(), compat, 0, false);
+        server_prompt_cache_state loaded;
+        t.assert_true("shared, initial miss", !reader.load(tokens, 0, 100000, loaded));
+        t.assert_true("shared, write after miss", writer.save(state));
+        t.assert_true("shared, discover new file", reader.load(tokens, 0, 100000, loaded));
+        t.assert_true("shared, new state", loaded.data.main == state.data.main);
     }
 
     {
