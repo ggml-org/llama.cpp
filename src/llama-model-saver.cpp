@@ -353,6 +353,61 @@ void llama_model_saver::add_kv_from_model() {
     add_kv(LLM_KV_HASH_LAYER_COUNT,                     hparams.dsv4_hash_layer_count);
     add_kv(LLM_KV_HYPER_CONNECTION_LOW_RANK,             hparams.hc_low_rank);
 
+    // dspark draft metadata and the trunk keys the loaders read back
+    if (model->arch == LLM_ARCH_DFLASH) {
+        add_kv(LLM_KV_TARGET_LAYERS, model->target_layer_ids);
+        if (hparams.dflash_block_size) {
+            add_kv(LLM_KV_DFLASH_BLOCK_SIZE, hparams.dflash_block_size);
+        }
+        if (hparams.dflash_conv_kernel_size) {
+            add_kv(LLM_KV_DFLASH_CONV_KERNEL_SIZE, hparams.dflash_conv_kernel_size);
+        }
+        if (hparams.dflash_conv_group_size) {
+            add_kv(LLM_KV_DFLASH_CONV_GROUP_SIZE, hparams.dflash_conv_group_size);
+        }
+        if (hparams.dflash_selector_rank) {
+            add_kv(LLM_KV_DFLASH_SELECTOR_RANK, hparams.dflash_selector_rank);
+        }
+        if (hparams.dflash_selector_top_k) {
+            add_kv(LLM_KV_DFLASH_SELECTOR_TOP_K, hparams.dflash_selector_top_k);
+        }
+        if (hparams.dflash_softcap_post) {
+            add_kv(LLM_KV_DFLASH_SELECTOR_SOFTCAP_AFTER_CORRECTION, hparams.dflash_softcap_post);
+        }
+        if (hparams.dspark_f_rnn) {
+            add_kv(LLM_KV_DFLASH_HAS_MARKOV_CONTEXT, hparams.dspark_f_rnn);
+        }
+        if (hparams.dsv4_hc_single_pass) {
+            // the loader adds one position to the window for single-pass drafts, store the base value
+            add_kv(LLM_KV_HYPER_CONNECTION_SINGLE_PASS, hparams.dsv4_hc_single_pass);
+            add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW, hparams.n_swa - 1);
+        }
+        bool stage_ernie = false;
+        // sample_from_anchor and has_confidence_head are read as raw GGUF strings and missing keys
+        // default to true, so only forward them when the source model carried them
+        for (const enum llm_kv key : { LLM_KV_DFLASH_SAMPLE_FROM_ANCHOR, LLM_KV_DFLASH_HAS_CONFIDENCE_HEAD }) {
+            const auto it = model->gguf_kv.find(llm_kv(key));
+            if (it != model->gguf_kv.end()) {
+                add_kv(key, it->second == "true");
+            }
+        }
+        const auto it_variant = model->gguf_kv.find(llm_kv(LLM_KV_DFLASH_STAGE_VARIANT));
+        if (it_variant != model->gguf_kv.end()) {
+            add_kv(LLM_KV_DFLASH_STAGE_VARIANT, it_variant->second.c_str());
+            stage_ernie = it_variant->second == "ernie5_5";
+        }
+        if (stage_ernie) {
+            add_kv(LLM_KV_LOGIT_MULTIMAX, std::vector<float>(hparams.ernie_multimax.begin(), hparams.ernie_multimax.end()));
+        }
+    } else if (model->arch == LLM_ARCH_ERNIE5_5) {
+        add_kv(LLM_KV_LOGIT_MULTIMAX, std::vector<float>(hparams.ernie_multimax.begin(), hparams.ernie_multimax.end()));
+        add_kv(LLM_KV_TARGET_LAYERS, model->target_layer_ids);
+        // the loader reads the MLA sizes from these keys but keeps them out of the impl fields used
+        // above, so rewrite them from the stored trunk dimensions
+        add_kv(LLM_KV_ATTENTION_KEY_LENGTH_MLA,   hparams.n_rot() + hparams.ernie_mla_qk_nope);
+        add_kv(LLM_KV_ATTENTION_VALUE_LENGTH_MLA, hparams.ernie_mla_v);
+    }
+
     if (model->arch == LLM_ARCH_DEEPSEEK41) {
         std::vector<uint32_t> kv_src;
         std::vector<uint32_t> idx_src;
