@@ -31,6 +31,8 @@ export default defineConfig({
     },
   },
   plugins: lazyPlugins(() => [
+    // Storybook's content pages are Markdown with Svelte in them (.svx), as in ui/apps/chat
+    mdsvex({ smart_punctuation: true }),
     tailwindcss(),
     sveltekit({
       compilerOptions: {
@@ -58,9 +60,8 @@ export default defineConfig({
         "@ggml-org/llama-ui/styles/*": "src/lib/styles/*",
         "@ggml-org/llama-ui": "src/lib/index.ts",
       },
-      // Storybook's content pages are Markdown with Svelte in them (.svx), as in ui/apps/chat
       extensions: [".svelte", ".svx"],
-      preprocess: [vitePreprocess(), mdsvex()],
+      preprocess: [vitePreprocess()],
     }),
   ]),
   test: {

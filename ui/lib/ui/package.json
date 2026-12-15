@@ -98,7 +98,7 @@
 		"@types/node": "24.19.2",
 		"@vitest/browser-playwright": "5.0.5",
 		"@vitest/coverage-v8": "5.0.5",
-		"mdsvex": "0.12.7",
+		"mdsvex": "1.2.0",
 		"mode-watcher": "1.1.0",
 		"playwright": "1.64.1",
 		"publint": "0.3.25",

@@ -87,6 +87,7 @@
 		"@lezer/highlight": "1.2.5",
 		"@lucide/svelte": "1.46.0",
 		"@mdsvex/parse": "1.2.0",
+		"@mdsvex/plugin-diagram": "0.1.1",
 		"@modelcontextprotocol/client": "2.4.0",
 		"@modelcontextprotocol/node": "2.1.2",
 		"@modelcontextprotocol/server": "2.4.0",
