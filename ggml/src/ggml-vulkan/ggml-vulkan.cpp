@@ -984,10 +984,24 @@ static vk_command_buffer* ggml_vk_create_cmd_buffer(vk_device& device, vk_comman
     return &p.cmd_buffers[p.cmd_buffers.size()-1];
 }
 
+static bool ggml_vk_is_powervr_26_1_6967606(const vk::PhysicalDeviceProperties& props, vk::DriverId driver_id) {
+    return driver_id == vk::DriverId::eImaginationProprietary && props.deviceID == 0x70061042 && props.driverVersion == 6967606;
+}
+
+static void ggml_vk_submit_fence(vk_queue * queue, vk::Fence fence) {
+    // On PowerVR CXTP, a zero-submit fence can leave a read on the transfer queue one dispatch behind.
+    const auto device = queue->handle->device.lock();
+    if (device && ggml_vk_is_powervr_26_1_6967606(device->properties, device->driver_id)) {
+        queue->handle->submit({ vk::SubmitInfo{} }, fence);
+    } else {
+        queue->handle->submit({}, fence);
+    }
+}
+
 void ggml_vk_submit(vk_context& ctx, vk::Fence fence) {
     if (ctx->seqs.empty()) {
         if (fence) {
-            ctx->p->q->handle->submit({}, fence);
+            ggml_vk_submit_fence(ctx->p->q, fence);
         }
         return;
     }
@@ -16306,7 +16320,7 @@ void ggml_vk_synchronize(ggml_backend_vk_context * ctx) {
             ctx->device->compute_queue->handle->submit({ si }, ctx->fence);
             ctx->transfer_semaphore_last_submitted = ctx->transfer_semaphore.value;
         } else {
-            ctx->device->compute_queue->handle->submit({}, ctx->fence);
+            ggml_vk_submit_fence(ctx->device->compute_queue.get(), ctx->fence);
         }
         if (!ctx->device->serialize_submissions) {
             ggml_vk_wait_for_fence(ctx);
