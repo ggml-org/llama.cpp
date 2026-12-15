@@ -42,10 +42,13 @@ def test_agent_default(server):
     assert props["agent_enabled"] and not props["cors_proxy_enabled"]
     assert requests.get(server.make_url("/tools"), timeout=5).status_code == 404
     with open_agent(server) as a, open_agent(server) as b:
+        preview = call(a, "tools")
+        assert call(a, "list") == []
         sid = call(a, "create", system="hello")["id"]
         update = json.loads(b.recv(timeout=5))
         assert update["method"] == "session.updated" and update["params"]["id"] == sid
-        assert {t["definition"]["function"]["name"] for t in call(a, "tools", session=sid)} == {
+        assert preview == call(a, "tools", session=sid)
+        assert {t["definition"]["function"]["name"] for t in preview} == {
             "read_file", "file_glob_search", "grep_search", "exec_shell_command",
             "background_task", "write_file", "edit_file", "get_info", "get_datetime", "search_chat",
         }
@@ -61,6 +64,7 @@ def test_agent_no_tools(server):
     server.server_tools = "none"
     server.start()
     with open_agent(server) as ws:
+        assert call(ws, "tools") == []
         sid = call(ws, "create")["id"]
         assert call(ws, "tools", session=sid) == []
 
@@ -72,8 +76,11 @@ def test_agent_tools(server):
     server.mcp_servers_json = json.dumps({"mcpServers": {"demo": {"command": sys.executable, "args": [str(fixture)]}}})
     server.start()
     with open_agent(server) as ws:
+        preview = call(ws, "tools")
+        assert call(ws, "list") == []
         sid = call(ws, "create")["id"]
         tools = call(ws, "tools", session=sid)
+        assert tools == preview
         names = {t["definition"]["function"]["name"] for t in tools}
         assert names == {"read_file", "demo_echo", "demo_add", "demo_fail_once"}
 

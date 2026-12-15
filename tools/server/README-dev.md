@@ -207,7 +207,7 @@ Send one JSON object per text frame. Responses contain the same `id` and either 
 {"id":3,"method":"session.send","params":{"session":"...","content":"Hello"}}
 ```
 
-All methods except `session.list` and `session.create` take a `session` ID in `params`.
+All methods except `session.list` and `session.create` take a `session` ID in `params`. The ID is optional for `session.tools`.
 
 | Method | Parameters and behavior |
 |---|---|
@@ -217,7 +217,7 @@ All methods except `session.list` and `session.create` take a `session` ID in `p
 | `session.delete` | Delete an idle conversation and its files. |
 | `session.subscribe` | Replay messages after `since` (default `0`), then send a snapshot and live events. |
 | `session.unsubscribe` | Stop receiving events for this session on this connection. The run continues. |
-| `session.tools` | List the configured tool definitions. |
+| `session.tools` | List the session's tool definitions. Omit `session` to discover the configured tools, including stdio MCP tools, without creating a conversation. |
 | `session.send` | Send `content` (a string or an array of message parts). Returns `item`, the inbox ID. Optional `delivery`, `sampling` and `tools` are described below. |
 | `session.inbox.update` | Change a pending `item`'s `delivery` to `steer` or `queue`. |
 | `session.inbox.cancel` | Remove a pending `item` before delivery. |

@@ -314,6 +314,7 @@ static bool server_setup_features(
     }
 
     if (params.server_agent) {
+        SRV_INF("%s", "agent mode enabled (use --no-agent to disable)\n");
         server_agent_register(ctx_http, params);
         if (!params.server_tools.empty()) {
             warn_names.push_back("server tools (experimental)");

@@ -1386,8 +1386,6 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         params.sampling.temp = 0.2; // lower temp by default for better quality
     } else if (ex == LLAMA_EXAMPLE_SERVER) {
         params.n_parallel = -1;     // auto by default
-    } else if (ex == LLAMA_EXAMPLE_CLI) {
-        params.server_agent = false;
     } else if (ex == LLAMA_EXAMPLE_TOKENIZE) {
         params.parse_special = true; // parse special tokens by default, like the old tokenize tool
     } else if (ex == LLAMA_EXAMPLE_TTS) {
@@ -3551,7 +3549,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     add_opt(common_arg(
         {"-ag", "--agent"},
         {"-no-ag", "--no-agent"},
-        ex == LLAMA_EXAMPLE_CLI ? "use server-side agent sessions over /agent/ws (default: disabled)" :
+        ex == LLAMA_EXAMPLE_CLI ? "use server-side agent sessions over /agent/ws (default: enabled)" :
                                  "enable server-side agent sessions at /agent/ws (default: enabled with all built-in tools)",
         [](common_params & params, bool value) {
             params.server_agent = value;

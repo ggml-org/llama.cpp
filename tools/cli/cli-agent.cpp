@@ -152,12 +152,7 @@ struct connection {
 
     void join(cli_agent & agent, const std::string & session, uint64_t since) {
         if (since == 0) {
-            auto tools = request("tools", {{"session", session}});
-            std::vector<std::string> names;
-            for (const auto & tool : tools) {
-                names.push_back(tool.at("definition").at("function").value("name", ""));
-            }
-            ui::show_info("Session: " + session + "\navailable tools: " + (names.empty() ? "none" : string_join(names, ", ")));
+            ui::show_info("Session: " + session);
         }
         request("subscribe", {{"session", session}, {"since", since}});
         std::map<std::string, std::pair<std::string, std::string>> history;
@@ -205,6 +200,15 @@ struct connection {
     }
 };
 
+}
+
+std::string cli_agent::available_tools() const {
+    auto tools = connection(client).request("tools");
+    std::vector<std::string> names;
+    for (const auto & tool : tools) {
+        names.push_back(tool.at("definition").at("function").value("name", ""));
+    }
+    return names.empty() ? "none" : string_join(names, ", ");
 }
 
 void cli_agent::reset() {

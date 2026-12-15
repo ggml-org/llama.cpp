@@ -2,12 +2,13 @@
 
 ## Usage
 
-Use `--agent` for persistent conversations. Run a local model or connect to a running llama-server:
+`llama-cli` starts in agent mode by default. It lists the available tools before the first prompt. A new conversation is saved only when you send a message. Use `--no-agent` for plain chat.
 
 ```sh
-llama-cli -m model.gguf --agent --tools read_file,grep_search
-llama-cli -m model.gguf --agent --resume <id>
-llama-cli --server-base http://127.0.0.1:8080 --agent --agent-key "$LLAMA_ARG_AGENT_KEY"
+llama-cli -m model.gguf --tools read_file,grep_search
+llama-cli -m model.gguf --resume <id>
+llama-cli --server-base http://127.0.0.1:8080 --agent-key "$LLAMA_ARG_AGENT_KEY"
+llama-cli -m model.gguf --no-agent
 ```
 
 | Command | What it does |
@@ -21,7 +22,7 @@ Local `--agent` sessions enable all built-in tools by default. Use `--tools none
 
 When prompted with `Allow this call? [y/N/always/never]`, enter `y` to allow one call or press Enter to reject it. `always` and `never` apply to that tool in this conversation, including after you resume it.
 
-The CLI uses `/agent/ws` in both modes. The server stores conversations under `sessions` in its llama.cpp config directory. The embedded server shares its agent key with the CLI in memory. With `--server-base`, configure tools and MCP on the server and set the same `LLAMA_ARG_AGENT_KEY` or `--agent-key` on both sides. Supply `--api-key` separately if the server requires it.
+Agent mode uses `/agent/ws` with both embedded and remote servers. The server stores conversations under `sessions` in its llama.cpp config directory. The embedded server shares its agent key with the CLI in memory. With `--server-base`, configure tools and MCP on the server and set the same `LLAMA_ARG_AGENT_KEY` or `--agent-key` on both sides. Supply `--api-key` separately if the server requires it.
 
 Exiting the CLI stops its embedded server. With `--server-base`, disconnecting leaves the run on the server. You can [pair Llama Chat](../agent/README.md#authentication) with the same server and follow the conversation there.
 
@@ -200,7 +201,7 @@ Exiting the CLI stops its embedded server. With `--server-base`, disconnecting l
 | `--mcp-servers-config PATH` | experimental: path to JSON file with MCP server definitions (Cursor-compatible format) - do not enable in untrusted environments (default: none)<br/>(env: LLAMA_ARG_MCP_SERVERS_CONFIG) |
 | `--mcp-servers-json JSON` | experimental: inline JSON with MCP server definitions (Cursor-compatible format) - do not enable in untrusted environments (default: none)<br/>(env: LLAMA_ARG_MCP_SERVERS_JSON) |
 | `--agent-key KEY` | key for agent sessions, separate from --api-key (default: generated at startup)<br/>(env: LLAMA_ARG_AGENT_KEY) |
-| `-ag, --agent, -no-ag, --no-agent` | use server-side agent sessions over /agent/ws (default: disabled)<br/>(env: LLAMA_ARG_AGENT) |
+| `-ag, --agent, -no-ag, --no-agent` | use server-side agent sessions over /agent/ws (default: enabled)<br/>(env: LLAMA_ARG_AGENT) |
 | `--resume ID` | resume an existing agent session by ID (requires --agent) |
 | `--api-key KEY` | API key to use for authentication, multiple keys can be provided as a comma-separated list (default: none)<br/>(env: LLAMA_API_KEY) |
 | `--chat-template-kwargs STRING` | sets additional params for the json template parser, must be a valid json object string, e.g. '{"key1":"value1","key2":"value2"}'<br/>(env: LLAMA_ARG_CHAT_TEMPLATE_KWARGS) |

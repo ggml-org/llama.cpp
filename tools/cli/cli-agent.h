@@ -16,6 +16,7 @@ struct cli_agent {
 
     cli_agent(const cli_client & client, const common_params & params) : client(client), params(params) {}
 
+    std::string available_tools() const;
     void reset();
     void compact(const std::string & option);
     bool resume(std::string selection);
