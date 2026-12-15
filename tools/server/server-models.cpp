@@ -303,6 +303,46 @@ static const char * ROUTER_RESERVED_ARGS[] = {
     "LLAMA_ARG_SERVICE_SOCK",
 };
 
+// the options of the router listener: a child gets them but does not use them, the router serves these features
+static const char * ROUTER_LISTENER_ARGS[] = {
+    "LLAMA_ARG_HOST",
+    "LLAMA_ARG_PORT",
+    "LLAMA_ARG_API_PREFIX",
+    "LLAMA_ARG_THREADS_HTTP",
+    "LLAMA_ARG_TIMEOUT",
+    "LLAMA_ARG_AGENT",
+    "LLAMA_ARG_TOOLS",
+    "LLAMA_ARG_TOOLS_RUNTIME",
+    "LLAMA_ARG_ALLOW_UNAUTHENTICATED_TOOLS",
+    "LLAMA_ARG_CORS_ORIGINS",
+    "LLAMA_ARG_CORS_HEADERS",
+    "LLAMA_ARG_CORS_METHODS",
+    "LLAMA_ARG_CORS_CREDENTIALS",
+    "LLAMA_ARG_UI",
+    "LLAMA_ARG_UI_AGENT",
+    "LLAMA_ARG_UI_CONFIG",
+    "LLAMA_ARG_UI_CONFIG_FILE",
+    "LLAMA_ARG_UI_MCP_PROXY",
+    "LLAMA_ARG_UI_MCP_PROXY_ALLOW_PRIVATE_URLS",
+};
+
+bool server_models_is_router_option(const std::string & env) {
+    if (env == "LLAMA_ARG_SERVICE_SOCK") {
+        return false; // picked by the service itself
+    }
+    for (const char * key : ROUTER_RESERVED_ARGS) {
+        if (env == key) {
+            return true;
+        }
+    }
+    for (const char * key : ROUTER_LISTENER_ARGS) {
+        if (env == key) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static void unset_reserved_args(common_preset & preset, bool unset_model_args) {
     for (const char * key : ROUTER_RESERVED_ARGS) {
         preset.unset_option(key);
@@ -1456,7 +1496,7 @@ std::map<std::string, std::string> server_models_spawn_env() {
     return out;
 }
 
-std::string server_models::spawn(const spawn_options & opts) {
+std::string server_models::spawn(const spawn_options & opts, bool * attached) {
     // parse the args the way the child will
     std::vector<std::string> args = { "llama-server" };
     args.insert(args.end(), opts.args.begin(), opts.args.end());
@@ -1535,6 +1575,12 @@ std::string server_models::spawn(const spawn_options & opts) {
     };
     auto it = mapping.find(name);
     if (it != mapping.end() && busy(it->second.meta)) {
+        if (opts.attach && it->second.meta.is_spawned()) {
+            if (attached != nullptr) {
+                *attached = true;
+            }
+            return name;
+        }
         if (!opts.replace) {
             throw std::invalid_argument("model '" + name + "' is already running");
         }

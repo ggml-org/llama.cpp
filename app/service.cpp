@@ -49,20 +49,42 @@ static bool has_arg(const std::vector<std::string> & args, const std::string & n
     return false;
 }
 
-// with_hf = false leaves -hf to the server, as a preset repo makes a router
-static bool has_model_args(const std::vector<std::string> & args, bool with_hf) {
+// the server options of args, nullopt when they do not parse
+static std::optional<common_preset> parse_server_args(const std::vector<std::string> & args) {
     std::vector<std::string> argv_s = { "llama-server" };
     argv_s.insert(argv_s.end(), args.begin(), args.end());
     std::vector<char *> argv;
     for (auto & a : argv_s) {
         argv.push_back(a.data());
     }
-    common_preset preset;
     try {
-        preset = common_preset_context(LLAMA_EXAMPLE_SERVER).load_from_args((int) argv.size(), argv.data());
+        return common_preset_context(LLAMA_EXAMPLE_SERVER).load_from_args((int) argv.size(), argv.data());
     } catch (const std::exception &) {
+        return std::nullopt;
+    }
+}
+
+// the options of args that configure the router (address, auth, tools, UI, models list) rather than a model
+static common_preset router_options(const std::vector<std::string> & args) {
+    common_preset out;
+    auto preset = parse_server_args(args);
+    if (preset.has_value()) {
+        for (const auto & [opt, value] : preset->options) {
+            if (opt.env != nullptr && server_models_is_router_option(opt.env)) {
+                out.options[opt] = value;
+            }
+        }
+    }
+    return out;
+}
+
+// with_hf = false leaves -hf to the server, as a preset repo makes a router
+static bool has_model_args(const std::vector<std::string> & args, bool with_hf) {
+    auto parsed = parse_server_args(args);
+    if (!parsed.has_value()) {
         return false; // the server reports the bad args
     }
+    const common_preset & preset = *parsed;
     std::vector<const char *> keys = { "LLAMA_ARG_MODEL", "LLAMA_ARG_MODEL_URL", "LLAMA_ARG_DOCKER_REPO" };
     if (with_hf) {
         keys.push_back("LLAMA_ARG_HF_REPO");
@@ -290,9 +312,13 @@ static void serve_signal_handler(int) {
 }
 
 static int serve_through_service(const std::vector<std::string> & args) {
+    // the router options go to the service, they apply to every model it runs
+    const common_preset wanted = router_options(args);
     if (!server_service_running()) {
         printf("no llama service is running, starting one\n");
-        if (service_start({}) != 0) {
+        // a service started here stops with the last 'llama serve', see server_service_leases
+        set_env("LLAMA_SERVICE_AUTO", "1");
+        if (service_start(wanted.to_args()) != 0) {
             return 1;
         }
     }
@@ -302,13 +328,61 @@ static int serve_through_service(const std::vector<std::string> & args) {
         return 1;
     }
 
+    json status;
+    try {
+        status = json::parse(server_service_request(lock->sock, "GET", "/service/status").body);
+    } catch (const std::exception &) {
+        // the checks below are skipped
+    }
+    const bool auto_stop = json_value(status, "auto_stop", false);
+
+    // a running service keeps its router options: refuse rather than serve somewhere else than asked
+    const common_preset current = router_options(lock->args);
+    std::vector<std::string> differ;
+    for (const auto & [opt, value] : wanted.options) {
+        auto it = current.options.find(opt);
+        if (it == current.options.end() || it->second != value) {
+            differ.push_back(opt.args.back());
+        }
+    }
+    if (!differ.empty()) {
+        fprintf(stderr, "error: the running llama service uses other values for %s, they apply to every model it runs\n", string_join(differ, ", ").c_str());
+        if (auto_stop) {
+            fprintf(stderr, "it was started by another llama serve and stops with it; for a separate server, use the llama-server command\n");
+        } else {
+            auto full = parse_server_args(lock->args).value_or(common_preset());
+            full.merge(wanted);
+            full.unset_option("LLAMA_ARG_SERVICE_SOCK");
+            fprintf(stderr, "to change them: llama service restart %s\n", string_join(full.to_args(), " ").c_str());
+        }
+        return 1;
+    }
+
+    // after an update, the service still runs the binary it started with
+    const std::string svc_exe = json_value(status, "exe", std::string());
+    if (!svc_exe.empty()) {
+        std::string own_exe;
+        try {
+            own_exe = get_server_exec_path().string();
+        } catch (const std::exception &) {
+        }
+        const char * hint = auto_stop ? "it restarts once no llama serve uses it" : "run 'llama service restart' to use the new one";
+        if (!own_exe.empty() && own_exe != svc_exe) {
+            fprintf(stderr, "warning: the llama service runs another llama binary (%s), %s\n", svc_exe.c_str(), hint);
+        } else if (server_service_file_time(svc_exe) != json_value(status, "exe_time", (int64_t) 0)) {
+            fprintf(stderr, "warning: the llama binary changed since the llama service started, %s\n", hint);
+        }
+    }
+
     std::error_code ec;
     json body = {
         {"args", args},
         {"cwd",  std::filesystem::current_path(ec).string()},
         {"env",  server_models_spawn_env()},
+        {"attach", true},
     };
     std::string name;
+    bool attached = false;
     try {
         auto res = server_service_request(lock->sock, "POST", "/service/spawn", body.dump());
         json data = json::parse(res.body);
@@ -317,16 +391,25 @@ static int serve_through_service(const std::vector<std::string> & args) {
             fprintf(stderr, "error: %s\n", msg.c_str());
             return 1;
         }
-        name = data.at("model").get<std::string>();
+        name     = data.at("model").get<std::string>();
+        attached = json_value(data, "attached", false);
     } catch (const std::exception & e) {
         fprintf(stderr, "error: %s\n", e.what());
         return 1;
     }
 
-    printf("model %s is now managed by the llama service (router mode)\n", name.c_str());
+    if (attached) {
+        printf("model %s is already running, attaching to it (its arguments are kept)\n", name.c_str());
+    } else {
+        printf("model %s is now managed by the llama service (router mode)\n", name.c_str());
+    }
     printf("listening on http://%s:%d\n", lock->host.c_str(), lock->port);
     printf("for the legacy behavior, use the llama-server command\n");
-    printf("press Ctrl+C to unload the model\n");
+    if (auto_stop) {
+        printf("press Ctrl+C to release the model, the service stops with the last llama serve\n");
+    } else {
+        printf("press Ctrl+C to release the model, the service keeps running ('llama service stop' stops it)\n");
+    }
     fflush(stdout);
 
 #if defined(_WIN32)
@@ -339,34 +422,33 @@ static int serve_through_service(const std::vector<std::string> & args) {
     std::signal(SIGTERM, serve_signal_handler);
 #endif
 
-    // the log stream ends when the model exits
+    // the log stream ends when the model exits; while it is open, it holds the model (lease=1)
     std::atomic<bool> done{false};
     std::string stream_error;
+    server_service_stream_stop stream_stop;
     std::thread th([&]() {
         try {
-            server_service_stream(lock->sock, "/service/logs", {{"model", name}, {"follow", "1"}}, [](const char * data, size_t len) {
+            server_service_stream(lock->sock, "/service/logs", {{"model", name}, {"follow", "1"}, {"lease", "1"}}, [](const char * data, size_t len) {
                 fwrite(data, 1, len, stderr);
-            });
+            }, &stream_stop);
         } catch (const std::exception & e) {
             stream_error = e.what();
         }
         done.store(true);
     });
 
-    bool unloading = false;
+    // closing the stream ends the lease: the service unloads the model when no other terminal holds it
+    bool releasing = false;
     while (!done.load()) {
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
-        if (serve_interrupted.load() > 0 && !unloading) {
-            unloading = true;
-            fprintf(stderr, "\nunloading model %s\n", name.c_str());
-            try {
-                server_service_request(lock->sock, "POST", "/models/unload?wait=1", json{{"model", name}}.dump());
-            } catch (const std::exception & e) {
-                fprintf(stderr, "error: %s, press Ctrl+C again to exit\n", e.what());
-            }
+        if (serve_interrupted.load() > 0 && !releasing) {
+            releasing = true;
+            fprintf(stderr, "\nreleasing model %s\n", name.c_str());
+            stream_stop.stop();
         }
     }
     th.join();
+    const bool unloading = releasing;
 
     if (!stream_error.empty()) {
         fprintf(stderr, "error: %s\n", stream_error.c_str());
