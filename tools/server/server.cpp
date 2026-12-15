@@ -17,7 +17,9 @@
 #include <algorithm>
 #include <atomic>
 #include <clocale>
+#include <cstdlib>
 #include <exception>
+#include <filesystem>
 #include <mutex>
 #include <signal.h>
 #include <thread> // for std::thread::hardware_concurrency
@@ -56,6 +58,7 @@ static void signal_handler(int signal) {
 struct server_run_opts {
     bool install_signal_handlers = true; // off when embedded in llama-cli, which handles them itself
     bool resolve_model           = true; // download / resolve -hf and docker models; off when the caller did it already
+    std::vector<std::string> spawn_args;  // router only: a model to spawn at startup, see server_run()
 };
 
 // satisfies -Wmissing-declarations (used by llama command)
@@ -697,6 +700,14 @@ static int server_run_router(common_params & params, int argc, char ** argv, con
 
     try {
         models_routes->models.load_startup_models();
+        if (!opts.spawn_args.empty()) {
+            server_models::spawn_options spawn_opts;
+            spawn_opts.args = opts.spawn_args;
+            std::error_code ec;
+            spawn_opts.cwd = std::filesystem::current_path(ec).string();
+            const std::string name = models_routes->models.spawn(spawn_opts);
+            SRV_INF("spawned model name=%s, the other models stay available through the router\n", name.c_str());
+        }
     } catch (const std::exception & e) {
         SRV_ERR("failed to load models on startup: %s\n", e.what());
         ctx_http.stop();
@@ -967,7 +978,17 @@ static int server_run(common_params & params, int argc, char ** argv, server_rol
         }
     }
 
-    const server_role_type role_type = server_role_detect(params, role);
+    server_role_type role_type = server_role_detect(params, role);
+
+    // 'llama serve' with a model runs a router that spawns it at startup, so the UI can still download and switch models
+    server_run_opts run_opts = opts;
+    const char * app_cmd = std::getenv("LLAMA_APP_CMD");
+    if (role_type == SERVER_ROLE_INSTANCE && !role.is_managed_by_router() && app_cmd != nullptr && std::string(app_cmd) == "serve") {
+        run_opts.spawn_args.assign(argv + 1, argv + argc);
+        params.model  = {};
+        params.mmproj = {};
+        role_type     = SERVER_ROLE_ROUTER;
+    }
 
     // only an instance loads a model; the others must not touch the GPU, so skip the
     // device enumeration for them and the CUDA primary context stays uncreated
@@ -980,8 +1001,8 @@ static int server_run(common_params & params, int argc, char ** argv, server_rol
     switch (role_type) {
         case SERVER_ROLE_DOWNLOAD: return server_run_download(params, role);
         case SERVER_ROLE_MEASURE:  return server_run_measure(params, role, models_handler);
-        case SERVER_ROLE_ROUTER:   return server_run_router(params, argc, argv, opts);
-        case SERVER_ROLE_INSTANCE: return server_run_instance(params, role, models_handler, opts);
+        case SERVER_ROLE_ROUTER:   return server_run_router(params, argc, argv, run_opts);
+        case SERVER_ROLE_INSTANCE: return server_run_instance(params, role, models_handler, run_opts);
     }
 
     GGML_ABORT("invalid server role");
