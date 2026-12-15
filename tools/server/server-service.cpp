@@ -138,34 +138,9 @@ server_service_response server_service_request(const std::string & sock, const s
     return { res->status, res->body };
 }
 
-void server_service_stream_stop::stop() {
-    std::lock_guard<std::mutex> lk(mutex);
-    stopped = true;
-    if (fn) {
-        fn();
-    }
-}
-
 void server_service_stream(const std::string & sock, const std::string & path, const std::map<std::string, std::string> & params,
-                           const std::function<void(const char *, size_t)> & on_data, server_service_stream_stop * stop) {
+                           const std::function<void(const char *, size_t)> & on_data) {
     httplib::Client cli(sock);
-    if (stop != nullptr) {
-        std::lock_guard<std::mutex> lk(stop->mutex);
-        if (stop->stopped) {
-            return;
-        }
-        stop->fn = [&cli]() { cli.stop(); };
-    }
-    struct stop_reset {
-        server_service_stream_stop * stop;
-        ~stop_reset() {
-            if (stop != nullptr) {
-                std::lock_guard<std::mutex> lk(stop->mutex);
-                stop->fn = nullptr;
-            }
-        }
-    } reset{stop};
-
     cli.set_address_family(AF_UNIX);
     cli.set_connection_timeout(2, 0);
     // a followed stream is quiet while the model idles
@@ -186,24 +161,12 @@ void server_service_stream(const std::string & sock, const std::string & path, c
             }
             return true;
         });
-    if (stop != nullptr) {
-        std::lock_guard<std::mutex> lk(stop->mutex);
-        if (stop->stopped) {
-            return;
-        }
-    }
     if (!res) {
         throw std::runtime_error("cannot reach the service at " + sock + ": " + httplib::to_string(res.error()));
     }
     if (status != 200) {
         throw std::runtime_error("status " + std::to_string(status) + ": " + error_body);
     }
-}
-
-int64_t server_service_file_time(const std::string & path) {
-    std::error_code ec;
-    const auto t = std::filesystem::last_write_time(std::filesystem::u8path(path), ec);
-    return ec ? 0 : (int64_t) t.time_since_epoch().count();
 }
 
 //
@@ -227,7 +190,6 @@ static void server_service_lease_end(const std::shared_ptr<server_service_leases
         last_of_model = --leases->per_model[name] == 0;
         if (last_of_model) {
             leases->per_model.erase(name);
-            leases->releasing.insert(name);
         }
         last = --leases->total == 0;
     }
@@ -244,8 +206,6 @@ static void server_service_lease_end(const std::shared_ptr<server_service_leases
                 models.unload(name);
                 models.wait(name, [&](const server_model_meta & m) { return !active(m) || m.port != port; });
             }
-            std::lock_guard<std::mutex> lk(leases->mutex);
-            leases->releasing.erase(name);
         }
         if (!last || !auto_stop) {
             return;
@@ -286,14 +246,6 @@ bool server_service::init(const common_params & params,
 
     const char * auto_env = std::getenv("LLAMA_SERVICE_AUTO");
     auto_stop = auto_env != nullptr && std::string(auto_env) == "1";
-
-    // the binary as it was when the service started, so 'llama serve' can tell that an update replaced it
-    try {
-        exe      = get_server_exec_path().string();
-        exe_time = server_service_file_time(exe);
-    } catch (const std::exception &) {
-        // the status reports no binary
-    }
 
     // httplib reports a socket path that does not fit in sockaddr_un as a failed bind
     if (sock.size() > sizeof(sockaddr_un::sun_path)) {
@@ -341,8 +293,6 @@ bool server_service::init(const common_params & params,
             {"build",   std::string(llama_build_info())},
             {"running", running},
             {"auto_stop", auto_stop},
-            {"exe",       exe},
-            {"exe_time",  exe_time},
         });
         return res;
     };
@@ -369,7 +319,6 @@ bool server_service::init(const common_params & params,
         opts.cwd     = json_value(body, "cwd",     std::string());
         opts.name    = json_value(body, "name",    std::string());
         opts.replace = json_value(body, "replace", false);
-        opts.attach  = json_value(body, "attach",  false);
         if (body.contains("env")) {
             for (const auto & [key, value] : body.at("env").items()) {
                 if (!value.is_string()) {
@@ -379,25 +328,8 @@ bool server_service::init(const common_params & params,
             }
         }
 
-        bool attached = false;
-        std::string name = models.spawn(opts, &attached);
-        if (attached) {
-            bool releasing = false;
-            {
-                std::lock_guard<std::mutex> lk(leases->mutex);
-                releasing = leases->releasing.count(name) > 0;
-            }
-            if (releasing) {
-                // its last terminal just left: start it again once it is gone
-                models.wait(name, [](const server_model_meta & m) {
-                    return !m.is_running() && m.status != SERVER_MODEL_STATUS_DOWNLOADING;
-                });
-                opts.attach = false;
-                attached    = false;
-                name        = models.spawn(opts);
-            }
-        }
-        res_ok(res, {{"model", name}, {"attached", attached}});
+        std::string name = models.spawn(opts);
+        res_ok(res, {{"model", name}});
         return res;
     };
 

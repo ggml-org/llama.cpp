@@ -1496,7 +1496,7 @@ std::map<std::string, std::string> server_models_spawn_env() {
     return out;
 }
 
-std::string server_models::spawn(const spawn_options & opts, bool * attached) {
+std::string server_models::spawn(const spawn_options & opts) {
     // parse the args the way the child will
     std::vector<std::string> args = { "llama-server" };
     args.insert(args.end(), opts.args.begin(), opts.args.end());
@@ -1575,12 +1575,6 @@ std::string server_models::spawn(const spawn_options & opts, bool * attached) {
     };
     auto it = mapping.find(name);
     if (it != mapping.end() && busy(it->second.meta)) {
-        if (opts.attach && it->second.meta.is_spawned()) {
-            if (attached != nullptr) {
-                *attached = true;
-            }
-            return name;
-        }
         if (!opts.replace) {
             throw std::invalid_argument("model '" + name + "' is already running");
         }

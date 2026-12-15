@@ -329,10 +329,7 @@ int llama_service(int argc, char ** argv) {
 static std::atomic<int> serve_interrupted{0};
 
 static void serve_signal_handler(int) {
-    // the second Ctrl+C does not wait for the unload
-    if (serve_interrupted.fetch_add(1) > 0) {
-        std::_Exit(130);
-    }
+    serve_interrupted.store(1);
 }
 
 static int serve_through_service(const std::vector<std::string> & args) {
@@ -370,32 +367,10 @@ static int serve_through_service(const std::vector<std::string> & args) {
         }
     }
     if (!differ.empty()) {
-        fprintf(stderr, "error: the running llama service uses other values for %s, they apply to every model it runs\n", string_join(differ, ", ").c_str());
-        if (auto_stop) {
-            fprintf(stderr, "it was started by another llama serve and stops with it; for a separate server, use the llama-server command\n");
-        } else {
-            auto full = parse_server_args(lock->args).value_or(common_preset());
-            full.merge(wanted);
-            full.unset_option("LLAMA_ARG_SERVICE_SOCK");
-            fprintf(stderr, "to change them: llama service restart %s\n", string_join(full.to_args(), " ").c_str());
-        }
+        fprintf(stderr, "error: the running llama service uses other values for %s, they apply to every model it runs; %s\n",
+            string_join(differ, ", ").c_str(),
+            auto_stop ? "it stops with the llama serve that started it" : "restart it with 'llama service restart' and these options");
         return 1;
-    }
-
-    // after an update, the service still runs the binary it started with
-    const std::string svc_exe = json_value(status, "exe", std::string());
-    if (!svc_exe.empty()) {
-        std::string own_exe;
-        try {
-            own_exe = get_server_exec_path().string();
-        } catch (const std::exception &) {
-        }
-        const char * hint = auto_stop ? "it restarts once no llama serve uses it" : "run 'llama service restart' to use the new one";
-        if (!own_exe.empty() && own_exe != svc_exe) {
-            fprintf(stderr, "warning: the llama service runs another llama binary (%s), %s\n", svc_exe.c_str(), hint);
-        } else if (server_service_file_time(svc_exe) != json_value(status, "exe_time", (int64_t) 0)) {
-            fprintf(stderr, "warning: the llama binary changed since the llama service started, %s\n", hint);
-        }
     }
 
     std::error_code ec;
@@ -403,10 +378,8 @@ static int serve_through_service(const std::vector<std::string> & args) {
         {"args", args},
         {"cwd",  std::filesystem::current_path(ec).string()},
         {"env",  server_models_spawn_env()},
-        {"attach", true},
     };
     std::string name;
-    bool attached = false;
     try {
         auto res = server_service_request(lock->sock, "POST", "/service/spawn", body.dump());
         json data = json::parse(res.body);
@@ -415,25 +388,17 @@ static int serve_through_service(const std::vector<std::string> & args) {
             fprintf(stderr, "error: %s\n", msg.c_str());
             return 1;
         }
-        name     = data.at("model").get<std::string>();
-        attached = json_value(data, "attached", false);
+        name = data.at("model").get<std::string>();
     } catch (const std::exception & e) {
         fprintf(stderr, "error: %s\n", e.what());
         return 1;
     }
 
-    if (attached) {
-        printf("model %s is already running, attaching to it (its arguments are kept)\n", name.c_str());
-    } else {
-        printf("model %s is now managed by the llama service (router mode)\n", name.c_str());
-    }
+    printf("model %s is now managed by the llama service (router mode)\n", name.c_str());
     printf("listening on http://%s:%d\n", lock->host.c_str(), lock->port);
     printf("for the legacy behavior, use the llama-server command\n");
-    if (auto_stop) {
-        printf("press Ctrl+C to release the model, the service stops with the last llama serve\n");
-    } else {
-        printf("press Ctrl+C to release the model, the service keeps running ('llama service stop' stops it)\n");
-    }
+    printf("press Ctrl+C to release the model, %s\n",
+        auto_stop ? "the service stops with the last llama serve" : "the service keeps running ('llama service stop' stops it)");
     fflush(stdout);
 
 #if defined(_WIN32)
@@ -446,43 +411,37 @@ static int serve_through_service(const std::vector<std::string> & args) {
     std::signal(SIGTERM, serve_signal_handler);
 #endif
 
-    // the log stream ends when the model exits; while it is open, it holds the model (lease=1)
+    // the log stream holds the model (lease=1) and ends when the model exits
     std::atomic<bool> done{false};
     std::string stream_error;
-    server_service_stream_stop stream_stop;
     std::thread th([&]() {
         try {
             server_service_stream(lock->sock, "/service/logs", {{"model", name}, {"follow", "1"}, {"lease", "1"}}, [](const char * data, size_t len) {
                 fwrite(data, 1, len, stderr);
-            }, &stream_stop);
+            });
         } catch (const std::exception & e) {
             stream_error = e.what();
         }
         done.store(true);
     });
 
-    // closing the stream ends the lease: the service unloads the model when no other terminal holds it
-    bool releasing = false;
     while (!done.load()) {
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
-        if (serve_interrupted.load() > 0 && !releasing) {
-            releasing = true;
+        if (serve_interrupted.load() > 0) {
+            // exiting closes the stream, which ends the lease: the service unloads the model unless another terminal holds it
             fprintf(stderr, "\nreleasing model %s\n", name.c_str());
-            stream_stop.stop();
+            fflush(stderr);
+            std::_Exit(0);
         }
     }
     th.join();
-    const bool unloading = releasing;
 
     if (!stream_error.empty()) {
         fprintf(stderr, "error: %s\n", stream_error.c_str());
         return 1;
     }
-    if (!unloading) {
-        fprintf(stderr, "model %s exited\n", name.c_str());
-        return 1;
-    }
-    return 0;
+    fprintf(stderr, "model %s exited\n", name.c_str());
+    return 1;
 }
 
 int llama_serve(int argc, char ** argv) {

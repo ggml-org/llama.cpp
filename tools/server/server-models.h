@@ -429,13 +429,11 @@ public:
         std::map<std::string, std::string> env; // only the variables of the arg table are forwarded
         std::string                        name;  // defaults to the model name derived from the args
         bool                               replace = false; // unload a running model of the same name first
-        bool                               attach  = false; // a running model of the same name is returned as is
     };
 
     // register the model and start it; returns its name
     // throws std::invalid_argument on a bad request, std::runtime_error when it cannot start (thread-safe)
-    // attached is set when the model was already running and opts.attach is set
-    std::string spawn(const spawn_options & opts, bool * attached = nullptr);
+    std::string spawn(const spawn_options & opts);
 
     // the output of a model, nullptr when nothing was spawned under this name yet (thread-safe)
     std::shared_ptr<server_log_ring> get_log_ring(const std::string & name);
