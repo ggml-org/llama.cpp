@@ -18,13 +18,52 @@ const eventBytes = 6 * Uint32Array.BYTES_PER_ELEMENT;
 
 let loading: Promise<AgentExports> | undefined;
 
+function supportsExceptionReferences() {
+	// (module (type (func (param exnref))))
+	return WebAssembly.validate(Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0, 1, 5, 1, 96, 1, 105, 0));
+}
+
+function wasi(memory: () => WebAssembly.Memory) {
+	const badFileDescriptor = () => 8;
+
+	return {
+		environ_get: () => 0,
+		environ_sizes_get(count: number, size: number) {
+			const view = new DataView(memory().buffer);
+
+			view.setUint32(count, 0, true);
+			view.setUint32(size, 0, true);
+
+			return 0;
+		},
+		fd_close: badFileDescriptor,
+		fd_seek: badFileDescriptor,
+		fd_write: badFileDescriptor,
+		poll_oneoff: () => 52,
+		proc_exit(code: number) {
+			throw new Error(`agent-core.wasm exited with code ${code}`);
+		}
+	};
+}
+
 async function load() {
+	const supportsExnref = supportsExceptionReferences();
 	const response = await fetch(withBase('/agent-core.wasm'));
 
 	if (!response.ok) throw new Error(`Loading agent-core.wasm failed: ${response.status}`);
 
-	const { instance } = await WebAssembly.instantiate(await response.arrayBuffer(), {
-		env: { emscripten_notify_memory_growth() {} }
+	const bytes = await response.arrayBuffer();
+
+	// older emscripten builds can still run without exnref
+	if (!supportsExnref && !WebAssembly.validate(bytes)) {
+		throw new Error(
+			'Browser agent requires WebAssembly exception references (exnref). Update your browser or use server mode.'
+		);
+	}
+
+	const { instance } = await WebAssembly.instantiate(bytes, {
+		env: { emscripten_notify_memory_growth() {} },
+		wasi_snapshot_preview1: wasi(() => wasm.memory)
 	});
 	const wasm = instance.exports as AgentExports;
 
@@ -32,6 +71,8 @@ async function load() {
 
 	return wasm;
 }
+
+export type AgentCore = Awaited<ReturnType<typeof createAgentCore>>;
 
 export async function createAgentCore() {
 	loading ??= load().catch((error) => {

@@ -28,7 +28,6 @@ import {
 	StreamConnectionState
 } from '#lib/enums/index.ts';
 import { extensions } from '#lib/extensions/index.ts';
-import { createAgentCore } from '#lib/services/agent-core.ts';
 import { ChatService } from '#lib/services/chat.service.ts';
 import { DatabaseService } from '#lib/services/database.service.ts';
 // direct imports between stores, not via the barrel, to avoid circular deps
@@ -123,6 +122,8 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 	}
 
 	get autoCompactEnabled(): boolean {
+		if (!agentMode.enabled && !agentMode.server) return false;
+
 		return (
 			conversationsStore.activeConversation?.autoCompact ??
 			settingsStore.config[SETTINGS_KEYS.AGENTIC_AUTO_COMPACT] === true
@@ -1737,7 +1738,9 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 		overflow = false
 	) {
 		const config = settingsStore.config;
-		const core = await createAgentCore();
+		const core = await agentMode.createBrowserCore();
+
+		if (!core) return null;
 
 		try {
 			core.push(AgentInput.COMPACT_PLAN, {
@@ -1995,7 +1998,7 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 	private async shouldCompact(used: number | null, model?: string | null) {
 		if (!this.autoCompactEnabled || used === null) return false;
 
-		return (await this.compactionPlan([], used, model)).due;
+		return (await this.compactionPlan([], used, model))?.due ?? false;
 	}
 
 	/**
@@ -2067,6 +2070,13 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 				effectiveModel,
 				this.overflowRetries.has(convId)
 			);
+
+			if (!plan) {
+				await rollback();
+
+				return false;
+			}
+
 			const preserve = plan.kept;
 			const cut = compactionCut(source, preserve);
 

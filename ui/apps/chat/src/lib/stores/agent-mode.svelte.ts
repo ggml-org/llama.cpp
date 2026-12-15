@@ -1,9 +1,12 @@
 import { AGENT_ENABLED } from '#lib/constants/app.constants.ts';
+import { createAgentCore } from '#lib/services/agent-core.ts';
 import { serverStore } from '#lib/stores/llama-server.svelte.ts';
 import { serverUrl } from '#lib/utils/server-config.ts';
+import { toast } from 'svelte-sonner';
 
 class AgentMode {
 	server = $state(false);
+	private browserFailed = $state(false);
 
 	get available() {
 		return AGENT_ENABLED && serverStore.props?.agent_enabled === true;
@@ -11,7 +14,7 @@ class AgentMode {
 
 	/** The agentic loop runs. The model gets tools only with `fromServer` or Enable MCP. */
 	get enabled(): boolean {
-		return AGENT_ENABLED && !this.server;
+		return AGENT_ENABLED && !this.server && !this.browserFailed;
 	}
 
 	/** llama-server offers its tools or its proxy: the interface shows tools, MCP and their settings. */
@@ -26,6 +29,24 @@ class AgentMode {
 	/** True once the server has said what it offers, so a page can act on `fromServer` being false. */
 	get settled(): boolean {
 		return !AGENT_ENABLED || serverStore.props !== null;
+	}
+
+	async createBrowserCore() {
+		if (!this.enabled) return null;
+
+		try {
+			return await createAgentCore();
+		} catch (error) {
+			if (!this.browserFailed) {
+				this.browserFailed = true;
+				console.error('Failed to load the browser agent:', error);
+				toast.error('Browser agent unavailable. You can still chat without tools.', {
+					description: error instanceof Error ? error.message : String(error)
+				});
+			}
+
+			return null;
+		}
 	}
 
 	initialize() {

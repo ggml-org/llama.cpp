@@ -1,0 +1,220 @@
+import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { zstdDecompressSync } from 'node:zlib';
+
+const app = resolve(import.meta.dirname, '..');
+const root = resolve(process.env.LLAMA_UI_SOURCE_ROOT || resolve(app, '../../..'));
+const cache = resolve(app, 'node_modules/.cache/agent/trynix');
+const revision = '670604710d4e2d3f4079dd11782e31437542da50';
+const sdk = 'wasi-sdk-35.0-arm64-linux';
+const libraries = [
+	{
+		name: '89n0gcl1yjp37ycca45rn50h7lms5p6f-glibc-2.40-66',
+		sha256: '8254079c181222c7fa778c64d439eb8b53bdfc01c15b13744cae71b7e7ffd846',
+		url: 'nar/0inqzzkvfwdf9is16ny107ybslwbxcwx8r4cfzxcf8hj32f0fm42.nar.xz'
+	},
+	{
+		name: '4wdz42ns29ys6fm1xak68bnp51nxhd2s-zlib-1.3.1',
+		sha256: '1d488ddc2761573f6e95fc6e2d9d69f9b0519be3f461182e1c91b71738458491',
+		url: 'nar/14c48lw1gdwi3hp1hqglwfdm3c7rd6fjsvpwjmp3ymv14zf8sj0x.nar.xz'
+	},
+	{
+		name: 'qipd93x9gjyiygqk673rd2ssnf8y7jj0-gcc-14.3.0-lib',
+		sha256: 'a02f3ab6979c91ae371681aae6eaf33903a67ae665a2a67b49e177dab7269f94',
+		url: 'nar/154z4svxlxz195xsd8k5wrxac0rrygmfdal12qvsx4cwjyv3lbx0.nar.xz'
+	},
+	{
+		name: 'mk63jqhphcmx73sb4bd17aqf9kmk7hh5-ncurses-6.5',
+		sha256: '1585df9fae1ea4f18027f0959a180ceec7325e0593203b52a5dbc0855aa2b2ba',
+		url: 'nar/1fmjl9d8bh6vlm93n84k0mg35izf1hc9m5gh4y0g390ymsgxz18m.nar.xz'
+	},
+	{
+		name: '7yd21750d8mfw2ycsp2fiifa4l4wsscp-xgcc-14.3.0-libgcc',
+		sha256: '48cacc283478b8a18e2e8fa33d28b680271340d29f229da6796a632abe455c1f',
+		url: 'nar/08gdnwlldww3x2b8g7ikz81kl4zbvhy2z5qn7ynxjf78yn7bm59b.nar.zst'
+	},
+	{
+		name: 'gs54dhln35mxlj7h2wybxl5dv8pisk7w-zstd-1.5.7',
+		sha256: '42771d9297a2304b68722e8a00b3085e78939820124174d20365d7d2893d04e8',
+		url: 'nar/1s047n4x5mv50g978h8j42c96y2y12rh12iff9l4nc52jy91sxs2.nar.xz'
+	}
+];
+const inputs = [
+	'tools/agent/agent-core.cpp',
+	'tools/agent/agent-core.h',
+	'vendor/nlohmann/json.hpp'
+];
+
+function save(path: string, data: Uint8Array | string) {
+	const tmp = `${path}.${process.pid}`;
+
+	writeFileSync(tmp, data);
+	renameSync(tmp, path);
+}
+
+async function download(url: string) {
+	console.log('Fetching', url);
+	const response = await fetch(url, { signal: AbortSignal.timeout(120000) });
+
+	if (!response.ok) throw new Error(`${url}: ${response.status}`);
+
+	return Buffer.from(await response.arrayBuffer());
+}
+
+async function unpack(name: string, url: string, sha512: string) {
+	const dir = resolve(cache, name);
+
+	if (existsSync(dir)) return;
+
+	const bytes = await download(url);
+
+	if (createHash('sha512').update(bytes).digest('base64') !== sha512)
+		throw new Error(`Invalid ${name} archive`);
+
+	const tmp = `${dir}.${process.pid}`;
+
+	mkdirSync(tmp);
+	try {
+		execFileSync('tar', ['-xzf', '-', '--strip-components=1'], {
+			cwd: tmp,
+			input: bytes,
+			timeout: 30000
+		});
+		renameSync(tmp, dir);
+	} finally {
+		rmSync(tmp, { force: true, recursive: true });
+	}
+}
+
+async function build() {
+	if (!('Suspending' in WebAssembly)) throw new Error('Use Node with --experimental-wasm-jspi');
+
+	const kernel = 'unkernel-0.3.0-261211-8c60aa6';
+	const xz = 'xz-decompress-0.2.3';
+
+	await Promise.all([
+		unpack(
+			sdk,
+			`https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-35/${sdk}.tar.gz`,
+			'/EqS1nuWxpYMxXZYrQZ10611uTPJK5V0eIWkRGkzlCQhn4RIeiqHftKJCyGrZJkXNMIJuKnqOyO/XlzAKckGyQ=='
+		),
+		unpack(
+			revision,
+			`https://codeload.github.com/fzakaria/trynix/tar.gz/${revision}`,
+			'RV/H6gLVamsaUNsi4H1oEwoQeG5LuJhZBHSl2WF6Ltv5SGg0SZUiHHhsadj+6QSzmm9NVbD2+J2OapeIMWh2jA=='
+		),
+		unpack(
+			kernel,
+			`https://registry.npmjs.org/unkernel/-/${kernel}.tgz`,
+			'jT9F0JIsmmdXmi2217tgIWDaE5HtquEUkrlj8mhFLBdKhTqlXebkZUqVgoavG6YUThvKMOQB9dnZreEOrpn+8g=='
+		),
+		unpack(
+			xz,
+			`https://registry.npmjs.org/xz-decompress/-/${xz}.tgz`,
+			'O8v6HG8T0PrKBcpyWA13GkSYWFvncwzuzcLx5A7++l3HsE3atmoetXjIxrZ/JV/nbvSZ7WS4+3XvREZuVn+rEA=='
+		)
+	]);
+	const load = (path: string) => import(pathToFileURL(resolve(cache, path)).href);
+	const trynix = (name: string) => load(`${revision}/site/js/${name}.js`);
+	const { createKernel, MemoryFs, nodeFs } = await load(`${kernel}/dist/node.mjs`);
+	const {
+		default: { XzReadableStream }
+	} = await load(`${xz}/dist/package/xz-decompress.js`);
+	const { parseNar } = await trynix('nar');
+	const { memoryFsCalls } = await trynix('share');
+	const { writeEntries } = await trynix('store');
+	const files = new MemoryFs();
+	const fs = memoryFsCalls(files);
+
+	await Promise.all(
+		libraries.map(async ({ name, sha256, url }) => {
+			const path = resolve(cache, `${name}.nar`);
+			const bytes = existsSync(path)
+				? readFileSync(path)
+				: await download(`https://cache.nixos.org/${url}`);
+
+			if (createHash('sha256').update(bytes).digest('hex') !== sha256)
+				throw new Error(`Invalid NAR: ${name}`);
+
+			if (!existsSync(path)) save(path, bytes);
+
+			const nar = url.endsWith('.zst')
+				? zstdDecompressSync(bytes)
+				: new Uint8Array(
+						await new Response(new XzReadableStream(new Response(bytes).body)).arrayBuffer()
+					);
+
+			writeEntries(fs, `/share/nix/store/${name}`, parseNar(nar));
+		})
+	);
+	const vm = await createKernel({ memoryMiB: 2048 });
+
+	try {
+		await vm.mount('/share', files, { readOnly: true });
+		await vm.mount('/sdk', nodeFs(resolve(cache, sdk)), { readOnly: true });
+		const work = new MemoryFs();
+
+		for (const file of inputs) work.writeFile(file, readFileSync(resolve(root, file)));
+		await vm.mount('/src', work);
+		const libs = libraries.map(({ name }) => `/nix/store/${name}/lib`);
+		const command = `
+   ln -s /share/nix /nix
+   mkdir -p /lib
+   ln -s ${libs[0]}/ld-linux-aarch64.so.1 /lib/ld-linux-aarch64.so.1
+   export LD_LIBRARY_PATH=${libs.join(':')}
+   cd /src
+   /sdk/bin/clang++ -std=c++17 -Oz -DNDEBUG -Ivendor -mexec-model=reactor \\
+     -fwasm-exceptions -mllvm -wasm-use-legacy-eh=false -lunwind \\
+     -Wl,--strip-all,--initial-memory=67108864,--threads=1 \\
+     -Wl,--export=malloc,--export=free,--export=agent_init,--export=agent_tick,--export=agent_push,--export=agent_free \\
+     tools/agent/agent-core.cpp -o agent-core.wasm
+ `;
+		const job = await vm.spawn('/bin/sh', ['-ec', command], { pty: false });
+
+		async function pipe(stream: AsyncIterable<Uint8Array>, out: NodeJS.WriteStream) {
+			for await (const chunk of stream) out.write(chunk);
+		}
+
+		await Promise.all([
+			job.ended,
+			pipe(job.stdout, process.stdout),
+			pipe(job.stderr, process.stderr)
+		]);
+
+		if (job.exitCode !== 0) throw new Error(`Build failed: ${job.exitCode}`);
+
+		return work.readFile('agent-core.wasm');
+	} finally {
+		vm.stop();
+	}
+}
+
+mkdirSync(cache, { recursive: true });
+const hash = createHash('sha256').update(readFileSync(import.meta.filename));
+
+for (const file of inputs) hash.update(readFileSync(resolve(root, file)));
+const artifact = resolve(cache, `${hash.digest('hex')}.wasm`);
+const wasm = existsSync(artifact) ? readFileSync(artifact) : await build();
+const module = new WebAssembly.Module(wasm);
+const exports = new Set(WebAssembly.Module.exports(module).map(({ name }) => name));
+
+for (const name of [
+	'memory',
+	'_initialize',
+	'malloc',
+	'free',
+	'agent_init',
+	'agent_free',
+	'agent_push',
+	'agent_tick'
+]) {
+	if (!exports.has(name)) throw new Error(`Missing agent-core.wasm export: ${name}`);
+}
+
+if (!existsSync(artifact)) save(artifact, wasm);
+
+save(resolve(app, 'static/agent-core.wasm'), wasm);
+console.log(`Built agent-core.wasm (${wasm.length} bytes)`);
