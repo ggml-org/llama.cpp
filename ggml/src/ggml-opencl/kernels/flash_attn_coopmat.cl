@@ -15,6 +15,7 @@
 // k,v  f16 [DK, n_kv, n_head_kv]      element (k, j, h) at k + j*nbk1 + h*nbk2
 // mask f16 [n_kv, n_q]                element (j, i)    at mask + i*nbm1
 // dst  f32 [DV, n_head, n_q]          element (d, h, i) at dst + ((i*n_head + h)*DV + d)*4
+// sinks f32 [n_head] (has_sinks): one extra logit per head in the softmax sum, with no value.
 // n_kv must be a multiple of 64 (llama pads the KV to 256).
 
 #ifndef DK
@@ -101,7 +102,8 @@ kernel void kernel_fa_coopmat(
         global       float * part_o,
         global       float * part_ml,
         int n_q, int n_kv, int n_head, int n_head_kv, float scale,
-        int F_arg, int kv_per_split
+        int F_arg, int kv_per_split,
+        global const char * sinks, ulong offs, int has_sinks
 ) {
     const int F = F_arg;
     q    += offq;
@@ -266,6 +268,12 @@ kernel void kernel_fa_coopmat(
         global float * out;
         if (n_split == 1) {
             il  = l > 0.0f ? 1.0f / l : 0.0f;
+            if (has_sinks && l > 0.0f) {
+                const float sk = ((global const float *)(sinks + offs))[h];
+                const float mm = fmax(m, sk);
+                const float c  = exp(m - mm);
+                il = c / (l * c + exp(sk - mm));
+            }
             out = dst + ((ulong)i * n_head + h) * DV;
         } else {
             const ulong pr = ((ulong)split * n_head + h) * n_q + i;
@@ -285,7 +293,8 @@ kernel void kernel_fa_coopmat_reduce(
         global const float * part_ml,
         global       char  * dst_base,
         ulong                offd,
-        int n_q, int n_head, int n_split
+        int n_q, int n_head, int n_split,
+        global const char * sinks, ulong offs, int has_sinks
 ) {
     global float * dst = (global float *)(dst_base + offd);
     const int d = get_global_id(0);
@@ -297,6 +306,14 @@ kernel void kernel_fa_coopmat_reduce(
         M = fmax(M, part_ml[(((ulong)s * n_head + h) * n_q + i) * 2]);
     }
     float L = 0.0f, O = 0.0f;
+    if (has_sinks) {
+        const float sk = ((global const float *)(sinks + offs))[h];
+        if (M > -32768.0f) {
+            const float mm = fmax(M, sk);
+            L = exp(sk - mm);
+            M = mm;
+        }
+    }
     for (int s = 0; s < n_split; s++) {
         const ulong pr = ((ulong)s * n_head + h) * n_q + i;
         const float w  = exp(part_ml[pr * 2] - M);

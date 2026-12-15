@@ -3715,7 +3715,12 @@ bool ggml_cl_fa_coopmat_can_use(const ggml_backend_opencl_context * backend_ctx,
     const ggml_tensor * k    = op->src[1];
     const ggml_tensor * v    = op->src[2];
     const ggml_tensor * mask = op->src[3];
-    if (op->src[4] != nullptr || op->src[5] != nullptr || ggml_flash_attn_ext_has_bias(op) || mask == nullptr) {
+    const ggml_tensor * sinks = op->src[4];
+    if (op->src[5] != nullptr || ggml_flash_attn_ext_has_bias(op) || mask == nullptr) {
+        return false;
+    }
+    if (sinks != nullptr && (sinks->type != GGML_TYPE_F32 || sinks->ne[0] != op->src[0]->ne[2] ||
+                             !ggml_is_contiguous(sinks))) {
         return false;
     }
     if (q->type != GGML_TYPE_F32 || k->type != GGML_TYPE_F16 || v->type != GGML_TYPE_F16 ||
@@ -3775,6 +3780,12 @@ static void ggml_cl_fa_coopmat_run(ggml_backend_t backend, ggml_tensor * dst) {
     auto * ev = (ggml_tensor_extra_cl *) v->extra;
     auto * em = (ggml_tensor_extra_cl *) mask->extra;
     auto * ed = (ggml_tensor_extra_cl *) dst->extra;
+    const ggml_tensor * sinks = dst->src[4];
+    auto * es = sinks ? (ggml_tensor_extra_cl *) sinks->extra : nullptr;
+    // without sinks the mask buffer is passed as a placeholder
+    cl_mem   buf_s     = es ? es->data_device : em->data_device;
+    cl_ulong offs      = es ? es->offset + sinks->view_offs : 0;
+    cl_int   has_sinks = es ? 1 : 0;
 
     // base buffers + byte offsets: no per-call sub-buffers (host cost matters at decode)
     cl_ulong offq = eq->offset + q->view_offs;
@@ -3832,6 +3843,9 @@ static void ggml_cl_fa_coopmat_run(ggml_backend_t backend, ggml_tensor * dst) {
     CL_CHECK(clSetKernelArg(kn, a++, sizeof(float),    &scale));
     CL_CHECK(clSetKernelArg(kn, a++, sizeof(int),      &F));
     CL_CHECK(clSetKernelArg(kn, a++, sizeof(int),      &kv_per_split));
+    CL_CHECK(clSetKernelArg(kn, a++, sizeof(cl_mem),   &buf_s));
+    CL_CHECK(clSetKernelArg(kn, a++, sizeof(cl_ulong), &offs));
+    CL_CHECK(clSetKernelArg(kn, a++, sizeof(cl_int),   &has_sinks));
 
     size_t lws[3] = { 64, 1, 1 };
     size_t gws[3] = { (size_t) n_rowwg * 64 * dv_waves, (size_t) (F == 1 ? n_head : n_head_kv), (size_t) n_split };
@@ -3847,6 +3861,9 @@ static void ggml_cl_fa_coopmat_run(ggml_backend_t backend, ggml_tensor * dst) {
         CL_CHECK(clSetKernelArg(kr, a++, sizeof(int),    &n_q));
         CL_CHECK(clSetKernelArg(kr, a++, sizeof(int),    &n_head));
         CL_CHECK(clSetKernelArg(kr, a++, sizeof(int),    &n_split));
+        CL_CHECK(clSetKernelArg(kr, a++, sizeof(cl_mem), &buf_s));
+        CL_CHECK(clSetKernelArg(kr, a++, sizeof(cl_ulong), &offs));
+        CL_CHECK(clSetKernelArg(kr, a++, sizeof(cl_int), &has_sinks));
         size_t rgws[3] = { (size_t) hd, (size_t) n_head, (size_t) n_q };
         size_t rlws[3] = { 64, 1, 1 };
         backend_ctx->enqueue_ndrange_kernel(kr, 3, rgws, rlws, dst);
