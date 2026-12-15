@@ -1065,19 +1065,31 @@ struct mtmd_model_loader {
                         get_u32(KEY_V_SPATIAL_FACTOR, hparams.vision_spatial_factor);
                         get_u32(KEY_V_RESIDUAL_BLOCK_COUNT, hparams.vision_residual_block_count);
                         get_arr_int(KEY_V_CHANNEL_MULTIPLIERS, hparams.vision_channel_multipliers, true);
-                        get_arr_int(KEY_V_ATTENTION_LEVELS, hparams.vision_attention_levels, true);
+                        get_arr_int(KEY_V_ATTENTION_LEVELS, hparams.vision_attention_levels, false);
                         const size_t n_stages = hparams.vision_channel_multipliers.size();
                         if (n_stages == 0 || n_stages > 31 ||
                             hparams.vision_spatial_factor != (int64_t(1) << (n_stages - 1)) ||
                             hparams.patch_size != hparams.vision_spatial_factor ||
                             hparams.image_size <= 0 || hparams.image_size % hparams.vision_spatial_factor != 0 ||
                             hparams.image_min_pixels <= 0 || hparams.image_max_pixels < hparams.image_min_pixels ||
+                            hparams.image_max_pixels < int64_t(hparams.patch_size) * hparams.patch_size ||
                             hparams.vision_residual_block_count <= 0 ||
                             int64_t(hparams.vision_residual_block_count) > gguf_get_n_tensors(ctx_gguf.get()) / 12 / int64_t(n_stages) ||
                             hparams.codebook_size <= 0 || hparams.codebook_dim <= 0 || hparams.token_offset < 0 ||
                             int64_t(hparams.token_offset) + hparams.codebook_size > INT32_MAX ||
                             hparams.n_embd <= 0 || hparams.n_embd % 32 != 0) {
                             throw std::runtime_error("invalid Apertus vision metadata");
+                        }
+                        const int max_tokens = INT32_MAX / (hparams.patch_size * hparams.patch_size);
+                        if (hparams.custom_image_min_tokens > max_tokens || hparams.custom_image_max_tokens > max_tokens) {
+                            throw std::runtime_error("Apertus image token limit exceeds the supported pixel range");
+                        }
+                        hparams.set_limit_image_tokens();
+                        // A single user limit takes precedence over the opposite GGUF limit.
+                        if (hparams.custom_image_min_tokens <= 0) {
+                            hparams.image_min_pixels = std::min(hparams.image_min_pixels, hparams.image_max_pixels);
+                        } else if (hparams.custom_image_max_tokens <= 0) {
+                            hparams.image_max_pixels = std::max(hparams.image_min_pixels, hparams.image_max_pixels);
                         }
                         for (int32_t multiplier : hparams.vision_channel_multipliers) {
                             if (multiplier <= 0 || int64_t(multiplier) * hparams.n_embd > INT32_MAX) {
@@ -4636,6 +4648,10 @@ struct mtmd_model_loader {
                             hparams.vision_attention_levels.begin(),
                             hparams.vision_attention_levels.end(),
                             (int32_t) stage_id) != hparams.vision_attention_levels.end();
+                        const std::string attn_key = mtmd_format("v.encoder.down.%d.attn.0.q.weight", (int) stage_id);
+                        if (!has_attention && gguf_find_tensor(ctx_gguf.get(), attn_key.c_str()) >= 0) {
+                            throw std::runtime_error("Apertus vision attention weights missing from attention levels");
+                        }
                         if (has_attention) {
                             stage.attentions.resize(hparams.vision_residual_block_count);
                             for (int block_id = 0; block_id < hparams.vision_residual_block_count; ++block_id) {

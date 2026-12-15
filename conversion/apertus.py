@@ -108,7 +108,8 @@ class Apertus1p5MmprojModel(MmprojModel):
         assert self.hparams_audio is not None
         audio = self.hparams_audio
         vision = self.hparams_vision
-        image_size = self.preprocessor_config.get("size", self.preprocessor_config)
+        # Apertus1p5ImageProcessor ignores the legacy top-level pixel limits.
+        image_size = self.preprocessor_config.get("size", {"min_pixels": 128 * 128, "max_pixels": 1400 * 1400})
         if not isinstance(image_size, dict) or "min_pixels" not in image_size or "max_pixels" not in image_size:
             raise ValueError("Apertus image processor must specify both min_pixels and max_pixels")
         spatial_factor = 2 ** (len(vision["channel_multiplier"]) - 1)

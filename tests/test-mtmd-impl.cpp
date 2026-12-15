@@ -155,10 +155,18 @@ MAKE_TEST(test_apertus_image_preprocessor) {
     const auto narrow = mtmd_apertus_image_calc_size({1600, 8}, 16, 16384, 1960000);
     t.assert_equal(1824, narrow.width);
     t.assert_equal(16, narrow.height);
+    // Rounding up to the minimum must not exceed the requested maximum.
+    const auto tight = mtmd_apertus_image_calc_size({17, 16}, 16, 512, 512);
+    t.assert_equal(32, tight.width);
+    t.assert_equal(16, tight.height);
+    const auto tall = mtmd_apertus_image_calc_size({16, 3200}, 16, 256, 512);
+    t.assert_equal(16, tall.width);
+    t.assert_equal(32, tall.height);
     for (const auto & args : std::vector<std::tuple<mtmd_image_size, int, int, int>> {
         {{0, 10}, 16, 65536, 1960000}, {{10, -1}, 16, 65536, 1960000},
         {{10, 10}, 0, 65536, 1960000}, {{10, 10}, 16, 0, 1960000},
         {{10, 10}, 16, 65536, 1},
+        {{10, 10}, 16, 1, 255},
         {{1, std::numeric_limits<int>::max()}, 16, 1, std::numeric_limits<int>::max()},
     }) {
         bool rejected = false;

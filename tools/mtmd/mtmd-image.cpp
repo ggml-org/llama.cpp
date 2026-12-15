@@ -1012,7 +1012,7 @@ mtmd_image_preproc_out mtmd_image_preprocessor_glm5v::preprocess(const mtmd_imag
 
 mtmd_image_size mtmd_apertus_image_calc_size(mtmd_image_size original_size, int spatial_factor, int min_pixels, int max_pixels) {
     if (original_size.width <= 0 || original_size.height <= 0 || spatial_factor <= 0 ||
-        min_pixels <= 0 || max_pixels < min_pixels) {
+        min_pixels <= 0 || max_pixels < min_pixels || max_pixels < int64_t(spatial_factor) * spatial_factor) {
         throw std::runtime_error("invalid Apertus image dimensions or pixel limits");
     }
     const double height = original_size.height;
@@ -1030,6 +1030,13 @@ mtmd_image_size mtmd_apertus_image_calc_size(mtmd_image_size original_size, int 
         const double beta = std::sqrt(min_pixels / (height * width));
         h_bar = std::ceil(height * beta / spatial_factor) * spatial_factor;
         w_bar = std::ceil(width * beta / spatial_factor) * spatial_factor;
+    }
+    // Rounding up to the minimum can exceed a tight token budget.
+    if (h_bar * w_bar > max_pixels) {
+        double & shorter = height > width ? w_bar : h_bar;
+        double & longer  = height > width ? h_bar : w_bar;
+        shorter = std::min(shorter, std::floor(std::sqrt(max_pixels) / spatial_factor) * spatial_factor);
+        longer  = std::min(longer, std::floor(max_pixels / shorter / spatial_factor) * spatial_factor);
     }
     if (h_bar <= 0 || w_bar <= 0 || h_bar > std::numeric_limits<int>::max() ||
         w_bar > std::numeric_limits<int>::max()) {
