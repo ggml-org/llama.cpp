@@ -173,9 +173,10 @@ export class TabsStore {
 
 	/**
 	 * Sync the tab strip with the route. Called from the chat layout on every
-	 * navigation. A target already open activates its tab; otherwise the tab
-	 * of the previous route now shows it, and only a navigation from a page
-	 * without a tab adds one.
+	 * navigation. A target already open activates its tab, and closes the
+	 * new-chat tab it was reached from; otherwise the tab of the previous
+	 * route now shows it, and only a navigation from a page without a tab
+	 * adds one.
 	 * @param target - Conversation id or `NEW_CHAT_TAB_ID`
 	 */
 	syncWithRoute(target: string): void {
@@ -193,7 +194,12 @@ export class TabsStore {
 
 			this.current = target;
 
-			if (this.openTabs.includes(target)) return;
+			if (this.openTabs.includes(target)) {
+				// an empty new chat left for a tab already open has nothing to keep
+				if (previous === NEW_CHAT_TAB_ID) this.removeTabs([NEW_CHAT_TAB_ID]);
+
+				return;
+			}
 
 			const idx = previous ? this.openTabs.indexOf(previous) : -1;
 
