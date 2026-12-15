@@ -74,7 +74,7 @@ enum agent_ev_out_type {
     AGENT_EV_OUT_TYPE_MESSAGE         = 24, // sess; json {"content", "reasoning", "tool_calls", "final"}: the assistant message of a turn
     AGENT_EV_OUT_TYPE_TOOL_CALL       = 25, // sess; json {"tool_call"}: a tool starts
     AGENT_EV_OUT_TYPE_TOOL_UPDATE     = 26, // sess; json {"tool_call"}, raw: output so far
-    AGENT_EV_OUT_TYPE_TOOL_RESULT     = 27, // sess; json {"tool_call", "result": {"content", "is_error"}, "skipped", "duration_ms"}
+    AGENT_EV_OUT_TYPE_TOOL_RESULT     = 27, // sess; json {"tool_call", "result": {"content", "is_error"}, "skipped"}
     AGENT_EV_OUT_TYPE_DONE            = 28, // sess; json {"reason"}: complete, length, turn_limit, interrupted, aborted. Last event of a run
     AGENT_EV_OUT_TYPE_ERROR           = 29, // sess; json {"message", "code"}; code "context_overflow" if the request did not fit. Last event of a run
     AGENT_EV_OUT_TYPE_INBOX_ADDED     = 30, // sess, id; json: message, delivery, synthetic

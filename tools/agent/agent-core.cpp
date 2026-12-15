@@ -4,7 +4,6 @@
 
 #include <algorithm>
 #include <atomic>
-#include <chrono>
 #include <cstdint>
 #include <deque>
 #include <iterator>
@@ -93,7 +92,6 @@ struct session {
     int                       turn = 0;
     turn_output               out;
     size_t                    call_idx = 0;
-    int64_t                   call_t0  = 0;
     json                      call_args;
     std::string               tool_output;
 
@@ -189,11 +187,6 @@ static int index_of(const char * const (&names)[N], const std::string & name) {
         }
     }
     return -1;
-}
-
-static int64_t now_ms() {
-    using namespace std::chrono;
-    return duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count();
 }
 
 static std::string error_text(const json & err) {
@@ -560,7 +553,6 @@ void session::next_call() {
 
     const tool_call & tc = out.calls[call_idx];
     emit({{"type", "tool_call"}, {"tool_call", tc.to_json()}});
-    call_t0 = now_ms();
 
     auto t = tool_writes.find(tc.name);
     if (t == tool_writes.end()) {
@@ -607,7 +599,6 @@ void session::finish_call(const tool_result & res) {
         {"tool_call", tc.to_json()},
         {"result", {{"content", res.content}, {"is_error", res.is_error}}},
         {"skipped", false},
-        {"duration_ms", now_ms() - call_t0},
     });
     call_idx++;
     next_call();

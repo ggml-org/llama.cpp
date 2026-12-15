@@ -39,14 +39,13 @@ if (EMSCRIPTEN)
     add_executable(agent-core-wasm agent-core.cpp)
     target_include_directories(agent-core-wasm PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${AGENT_VENDOR_DIR})
     target_compile_features(agent-core-wasm PRIVATE cxx_std_17)
-    target_compile_options(agent-core-wasm PRIVATE -fwasm-exceptions -Oz)
-    target_link_options(agent-core-wasm PRIVATE
-        -fwasm-exceptions -Oz
-        -sMODULARIZE=1 -sEXPORT_ES6=1 -sENVIRONMENT=web,worker,node
-        -sALLOW_MEMORY_GROWTH=1
-        "-sEXPORTED_FUNCTIONS=['_agent_init','_agent_free','_agent_push','_agent_tick','_malloc','_free']"
-        "-sEXPORTED_RUNTIME_METHODS=['HEAP32','HEAPU8','UTF8ToString','stringToNewUTF8']")
-    set_target_properties(agent-core-wasm PROPERTIES OUTPUT_NAME agent-core SUFFIX ".mjs")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS wasm.rsp)
+    file(STRINGS wasm.rsp wasm_flags)
+    set(wasm_compile_flags ${wasm_flags})
+    list(FILTER wasm_compile_flags EXCLUDE REGEX "^(-s[A-Z]|--no-entry)")
+    target_compile_options(agent-core-wasm PRIVATE ${wasm_compile_flags})
+    target_link_options(agent-core-wasm PRIVATE ${wasm_flags})
+    set_target_properties(agent-core-wasm PROPERTIES OUTPUT_NAME agent-core SUFFIX ".wasm")
 else()
     find_package(Threads REQUIRED)
 

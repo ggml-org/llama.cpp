@@ -1,0 +1,11 @@
+-std=c++17
+-DNDEBUG
+-Oz
+-flto
+-fwasm-exceptions
+--no-entry
+-sSTANDALONE_WASM
+-sMALLOC=emmalloc
+-sINITIAL_MEMORY=64MB
+-sALLOW_MEMORY_GROWTH
+-sEXPORTED_FUNCTIONS=_agent_init,_agent_free,_agent_push,_agent_tick,_malloc,_free

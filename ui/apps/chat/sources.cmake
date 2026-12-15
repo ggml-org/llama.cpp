@@ -21,6 +21,11 @@ set(UI_SOURCE_FILES
     vite.config.ts
     tsconfig.json
     scripts/llama-ui.js
+    scripts/build-agent.mjs
+    ../../../tools/agent/agent-core.cpp
+    ../../../tools/agent/agent-core.h
+    ../../../tools/agent/wasm.rsp
+    ../../../vendor/nlohmann/json.hpp
     scripts/vite-plugin-llama-ui.ts
     ../../lib/ui/package.json
     scripts/vite-plugin-llama-cpp-build.ts
