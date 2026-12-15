@@ -101,6 +101,32 @@ static bool has_model_args(const std::vector<std::string> & args, bool with_hf) 
     return false;
 }
 
+// a model given only by env (LLAMA_ARG_HF_REPO=... llama serve) takes the same path as on the command line
+static std::vector<std::string> with_env_model(std::vector<std::string> args) {
+    auto preset = parse_server_args(args);
+    if (!preset.has_value()) {
+        return args;
+    }
+    common_preset_context ctx(LLAMA_EXAMPLE_SERVER);
+    common_preset from_env;
+    for (const char * key : { "LLAMA_ARG_MODEL", "LLAMA_ARG_MODEL_URL", "LLAMA_ARG_HF_REPO", "LLAMA_ARG_DOCKER_REPO" }) {
+        std::string val;
+        const char * env = std::getenv(key);
+        if (env != nullptr && env[0] != '\0' && !preset->get_option(key, val)) {
+            from_env.set_option(ctx, key, env);
+        }
+        // the args carry it now, a service started from this process must not see a model
+#if defined(_WIN32)
+        _putenv_s(key, "");
+#else
+        unsetenv(key);
+#endif
+    }
+    const auto extra = from_env.to_args();
+    args.insert(args.end(), extra.begin(), extra.end());
+    return args;
+}
+
 // -hf naming a preset repo makes a router with the presets of the repo, as llama-server does
 static bool is_preset_repo(const std::vector<std::string> & args) {
     auto preset = parse_server_args(args);
@@ -412,18 +438,43 @@ static int serve_through_service(const std::vector<std::string> & args) {
     printf("loading model %s in the llama service (router mode)\n", name.c_str());
     fflush(stdout);
 
-    // the status of the model in the router, empty when it is not listed
-    auto model_status = [&]() -> json {
+    // the entry of the model in the router, empty when it is not listed
+    auto model_entry = [&]() -> json {
         try {
             json data = json::parse(server_service_request(lock->sock, "GET", "/models").body);
             for (const auto & m : data.at("data")) {
                 if (json_value(m, "id", std::string()) == name) {
-                    return m.at("status");
+                    return m;
                 }
             }
         } catch (const std::exception &) {
         }
         return json();
+    };
+
+    // the download progress the router gets from the model, on one line in a terminal and every 10% otherwise
+    const bool tty = common_is_tty(stdout);
+    int last_percent = -1;
+    auto print_progress = [&](const json & entry) {
+        if (!entry.contains("progress")) {
+            return;
+        }
+        size_t done  = 0;
+        size_t total = 0;
+        for (const auto & [url, p] : entry.at("progress").items()) {
+            done  += json_value(p, "done",  (size_t) 0);
+            total += json_value(p, "total", (size_t) 0);
+        }
+        if (total == 0) {
+            return;
+        }
+        const int percent = (int) (100 * done / total);
+        if (percent == last_percent || (!tty && percent / 10 == last_percent / 10 && percent != 100)) {
+            return;
+        }
+        last_percent = percent;
+        printf("%sdownloading: %3d%% (%zu / %zu MB)%s", tty ? "\r" : "", percent, done >> 20, total >> 20, tty && percent < 100 ? "" : "\n");
+        fflush(stdout);
     };
 
 #if defined(_WIN32)
@@ -453,7 +504,12 @@ static int serve_through_service(const std::vector<std::string> & args) {
     bool ready = false;
     for (int tick = 0; !done.load(); tick++) {
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
-        if (!ready && tick % 5 == 0 && json_value(model_status(), "value", std::string()) == "loaded") {
+        json entry = (!ready && tick % 5 == 0) ? model_entry() : json();
+        print_progress(entry);
+        if (json_value(json_value(entry, "status", json()), "value", std::string()) == "loaded") {
+            if (tty && last_percent >= 0 && last_percent < 100) {
+                printf("\n");
+            }
             ready = true;
             printf("model %s is ready on http://%s:%d\n", name.c_str(), lock->host.c_str(), lock->port);
             printf("for the legacy behavior, use the llama-server command\n");
@@ -474,7 +530,7 @@ static int serve_through_service(const std::vector<std::string> & args) {
         fprintf(stderr, "error: %s\n", stream_error.c_str());
         return 1;
     }
-    if (json_value(model_status(), "evicted", false)) {
+    if (json_value(json_value(model_entry(), "status", json()), "evicted", false)) {
         fprintf(stderr, "model %s was unloaded to make room for another model, the next request to it starts it again\n", name.c_str());
         return 0;
     }
@@ -491,10 +547,17 @@ int llama_serve(int argc, char ** argv) {
     for (int i = 1; i < argc; i++) {
         args.push_back(argv[i]);
     }
+    args = with_env_model(args);
     if (!has_model_args(args, /* with_hf */ true) || is_preset_repo(args)) {
         // a router: its children must not go through the service
         set_env("LLAMA_APP_CMD", "serve-child");
-        return llama_server(argc, argv);
+        std::vector<std::string> argv_s = { argv[0] };
+        argv_s.insert(argv_s.end(), args.begin(), args.end()); // with the model moved from env
+        std::vector<char *> argv_p;
+        for (auto & a : argv_s) {
+            argv_p.push_back(a.data());
+        }
+        return llama_server((int) argv_p.size(), argv_p.data());
     }
     return serve_through_service(args);
 }
