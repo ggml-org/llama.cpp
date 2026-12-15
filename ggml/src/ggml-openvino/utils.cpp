@@ -351,9 +351,6 @@ static std::string dynamic_graph_signature(const ggml_cgraph * graph,
     append_string(graph_id.first_node_name);
     append_string(graph_id.last_node_name);
     for (const auto & name : graph_id.input_srcs) {
-        if (std::getenv("GGML_OPENVINO_TEST_REUSE_REPLAY_BLOB") && name.rfind("replay_shape_", 0) == 0) {
-            continue;
-        }
         append_string(name);
     }
     append(params.n_rs_slots);
