@@ -13,8 +13,7 @@ JSON_VERSION    = "v3.12.0"
 WUFFS_COMMIT = "c55c7ceba7ef6560f7f6154be7db1c3a181e1321"
 
 # Wuffs modules used by mtmd, other modules are removed from the vendored file
-# webp, tga, pnm are left out on purpose: they are not worth the extra size
-# webp still works via the ffmpeg fallback (MTMD_VIDEO), tga and pnm are rarely used as model input
+# webp is left out on purpose: it is not worth the extra size, and webp still works via the ffmpeg fallback (MTMD_VIDEO)
 WUFFS_MODULES = [
     "BASE",
     "ADLER32",
@@ -24,7 +23,9 @@ WUFFS_MODULES = [
     "GIF",
     "JPEG",
     "LZW",
+    "NETPBM",
     "PNG",
+    "TARGA",
     "ZLIB",
 ]
 

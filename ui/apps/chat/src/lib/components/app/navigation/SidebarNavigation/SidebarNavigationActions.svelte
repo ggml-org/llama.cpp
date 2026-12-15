@@ -1,12 +1,7 @@
 <script lang="ts">
 	import { Button } from '@ggml-org/llama-ui/ui/button';
 	import { KeyboardShortcutInfo } from '#lib/components/app/index.ts';
-	import {
-		ICON_CLASS_DEFAULT,
-		ICON_STRIP_TRANSITION_DELAY_MULTIPLIER,
-		ICON_STRIP_TRANSITION_DURATION,
-		SIDEBAR_ACTIONS_ITEMS
-	} from '#lib/constants/index.ts';
+	import { ICON_CLASS_DEFAULT, SIDEBAR_ACTIONS_ITEMS } from '#lib/constants/index.ts';
 	import { SidebarAction } from '#lib/enums/index.ts';
 	import { deviceStore, uiStore } from '#lib/stores/index.ts';
 	import type { DesktopIconStripItem } from '#lib/types/index.ts';
@@ -14,9 +9,6 @@
 	import { goto } from '#lib/utils/navigation.ts';
 	import { page } from '$app/state';
 	import type { Component } from 'svelte';
-	import { onMount } from 'svelte';
-	import { circIn } from 'svelte/easing';
-	import { fade } from 'svelte/transition';
 
 	interface Props {
 		class: string;
@@ -40,17 +32,6 @@
 					(item.action !== SidebarAction.MANAGE_MODELS && item.action !== SidebarAction.SEARCH))
 		)
 	);
-	let initialized = $state(false);
-	let showIcons = $state(false);
-
-	onMount(() => {
-		showIcons = true;
-
-		setTimeout(() => {
-			initialized = true;
-		}, ICON_STRIP_TRANSITION_DELAY_MULTIPLIER * actions.length);
-	});
-
 	/** Click handler of one icon strip item: a sidebar action or a route. */
 	function itemClickHandler(item: DesktopIconStripItem): (() => void) | undefined {
 		const { action, route } = item;
@@ -89,48 +70,35 @@
 
 <!-- a phone sizes its rows for a thumb, flush one under the other like a list's -->
 <div class="{className} flex flex-col md:gap-1">
-	{#each actions as item, i (item.tooltip)}
+	{#each actions as item (item.tooltip)}
 		{@const isActive = isItemActive(item)}
 		{@const itemOnClick = itemClickHandler(item)}
-		{@const itemTransition = {
-			delay: !initialized ? i * ICON_STRIP_TRANSITION_DELAY_MULTIPLIER : 0,
-			duration: ICON_STRIP_TRANSITION_DURATION,
-			easing: circIn
-		}}
 
-		{#if showIcons}
-			<div transition:fade={itemTransition}>
-				<Button
-					class="w-full min-w-9 justify-between px-2 backdrop-blur-none! hover:[&>kbd]:opacity-100 rounded-(--surface-row-radius) max-md:h-12 max-md:rounded-2xl max-md:px-3 max-md:text-body {isActive
-						? 'selected-row-surface text-accent-foreground'
-						: ''}"
-					href={item.route}
-					onclick={() => {
-						// a phone confirms the tap by feel, as a native list does
-						if (deviceStore.isMobile) hapticTap();
+		<div>
+			<Button
+				class="w-full min-w-9 justify-between px-2 md:h-control-lg backdrop-blur-none! hover:[&>kbd]:opacity-100 rounded-(--surface-row-radius) max-md:h-12 max-md:rounded-2xl max-md:px-3 max-md:text-body {isActive
+					? 'selected-row-surface text-accent-foreground'
+					: ''}"
+				href={item.route}
+				onclick={() => {
+					// a phone confirms the tap by feel, as a native list does
+					if (deviceStore.isMobile) hapticTap();
 
-						itemOnClick?.();
-					}}
-					size="default"
-					variant="ghost"
-				>
-					<span class="flex min-w-0 items-center gap-2 px-0.5 max-md:gap-3.5">
-						{@render itemIcon(item.icon)}
+					itemOnClick?.();
+				}}
+				size="default"
+				variant="ghost"
+			>
+				<span class="flex min-w-0 items-center gap-2 px-0.5 max-md:gap-3.5">
+					{@render itemIcon(item.icon)}
 
-						{#if showIcons}
-							<span
-								in:fade={itemTransition}
-								out:fade={itemTransition}
-								class="min-w-0 truncate opacity-(--sidebar-fade)">{item.tooltip}</span
-							>
-						{/if}
-					</span>
+					<span class="min-w-0 truncate opacity-(--sidebar-fade)">{item.tooltip}</span>
+				</span>
 
-					{#if item.keys}
-						<KeyboardShortcutInfo keys={item.keys} />
-					{/if}
-				</Button>
-			</div>
-		{/if}
+				{#if item.keys}
+					<KeyboardShortcutInfo keys={item.keys} />
+				{/if}
+			</Button>
+		</div>
 	{/each}
 </div>

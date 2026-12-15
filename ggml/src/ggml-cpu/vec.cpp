@@ -88,13 +88,11 @@ void ggml_vec_dot_f32(int n, float * GGML_RESTRICT s, size_t bs, const float * G
         int vl = __riscv_vsetvlmax_e32m8();
         vfloat32m1_t vs = __riscv_vfmv_v_f_f32m1(0.0f, 1);
         vfloat32m8_t vsum;
-        vfloat32m8_t ax;
-        vfloat32m8_t ay;
-        vsum = __riscv_vfmv_v_f_f32m8_tu(vsum, 0.0f, vl);
+        vsum = __riscv_vfmv_v_f_f32m8(0.0f, vl);
         for (int i = 0; i < n; i += vl) {
             vl = __riscv_vsetvl_e32m8(n - i);
-            ax = __riscv_vle32_v_f32m8_tu(ax, &x[i], vl);
-            ay = __riscv_vle32_v_f32m8_tu(ay, &y[i], vl);
+            vfloat32m8_t ax = __riscv_vle32_v_f32m8(&x[i], vl);
+            vfloat32m8_t ay = __riscv_vle32_v_f32m8(&y[i], vl);
             vsum = __riscv_vfmacc_vv_f32m8_tu(vsum, ax, ay, vl);
         }
         vl = __riscv_vsetvlmax_e32m8();
@@ -323,13 +321,11 @@ void ggml_vec_dot_f16(int n, float * GGML_RESTRICT s, size_t bs, ggml_fp16_t * G
             int vl = __riscv_vsetvlmax_e32m2();
             vfloat32m1_t vs = __riscv_vfmv_v_f_f32m1(0.0f, 1);
             vfloat32m2_t vsum;
-            vfloat16m1_t ax;
-            vfloat16m1_t ay;
             vsum = __riscv_vreinterpret_v_u32m2_f32m2(__riscv_vmv_v_x_u32m2(0, vl));
             for (int i = 0; i < n; i += vl) {
                 vl = __riscv_vsetvl_e16m1(n - i);
-                ax = __riscv_vle16_v_f16m1_tu(ax, (const _Float16 *)&x[i], vl);
-                ay = __riscv_vle16_v_f16m1_tu(ay, (const _Float16 *)&y[i], vl);
+                vfloat16m1_t ax = __riscv_vle16_v_f16m1((const ggml_riscv_f16_t *)&x[i], vl);
+                vfloat16m1_t ay = __riscv_vle16_v_f16m1((const ggml_riscv_f16_t *)&y[i], vl);
                 vsum = __riscv_vfwmacc_vv_f32m2_tu(vsum, ax, ay, vl);
             }
             vl = __riscv_vsetvlmax_e32m1();
@@ -427,7 +423,7 @@ void ggml_vec_dot_f16_f32(int n, float * GGML_RESTRICT s, size_t bs, const ggml_
     vfloat32m4_t vsum = __riscv_vfmv_v_f_f32m4(0.0f, vlmax);
     for (size_t vl; i < n; i += (int) vl) {
         vl = __riscv_vsetvl_e16m2(n - i);
-        const vfloat16m2_t vx16 = __riscv_vle16_v_f16m2((const _Float16 *) (x + i), vl);
+        const vfloat16m2_t vx16 = __riscv_vle16_v_f16m2((const ggml_riscv_f16_t *) (x + i), vl);
         const vfloat32m4_t vx32 = __riscv_vfwcvt_f_f_v_f32m4(vx16, vl);
         const vfloat32m4_t vy32 = __riscv_vle32_v_f32m4(y + i, vl);
         vsum = __riscv_vfmacc_vv_f32m4_tu(vsum, vx32, vy32, vl);

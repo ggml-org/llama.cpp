@@ -1,4 +1,4 @@
-#include "ggml-cuda/common.cuh"
+#include "ggml-cuda/common-context.cuh"
 #include "roll.cuh"
 
 static __forceinline__ __device__ int64_t wrap_index(const int64_t idx, const int64_t ne) {

@@ -6,6 +6,7 @@
 #include "../tools/server/server-queue.h"
 #include "../tools/server/server-schema.h"
 #include "../tools/server/server-slot-sched.h"
+#include "../tools/server/server-task.h"
 
 #include <algorithm>
 #include <cmath>
@@ -1082,6 +1083,120 @@ static void test_pcm_f32_to_s16(testing & t) {
     t.assert_true ("empty",          pcm_f32_to_s16(nullptr, 0).empty());
 }
 
+static void test_responses_tool_output_items(testing & t, stop_type stop, size_t expected_arguments_done) {
+    server_task_result_cmpl_final result{};
+    result.oaicompat_msg.role              = "assistant";
+    result.oaicompat_msg.reasoning_content = "Choose the tools.";
+    result.oaicompat_msg.content           = "Checking.";
+    const char * clock_args = stop == STOP_TYPE_LIMIT_TOKEN ? "{\"zone\":" : "{}";
+    result.oaicompat_msg.tool_calls = {
+        {"weather", "{\"city\":\"Paris\"}", "weather_id"},
+        {"clock",   clock_args,             "clock_id"},
+    };
+    result.stop = stop;
+
+    const json events = result.to_json_oaicompat_resp_stream();
+    const json & terminal = events.at(events.size() - 1);
+    const char * terminal_type = stop == STOP_TYPE_LIMIT_TOKEN ? "response.incomplete" : "response.completed";
+    t.assert_true("response ends last", terminal.at("event") == terminal_type);
+    const json & output = terminal.at("data").at("response").at("output");
+
+    size_t count = 0;
+    size_t arguments_done = 0;
+    for (size_t i = 0; i < events.size(); ++i) {
+        const auto & event = events[i];
+        if (event.at("event") == "response.function_call_arguments.done") {
+            ++arguments_done;
+        }
+        if (event.at("event") != "response.output_item.done") {
+            continue;
+        }
+        const json & data = event.at("data");
+        const json & item = data.at("item");
+        if (item.at("type") != "function_call") {
+            continue;
+        }
+        const auto & call = result.oaicompat_msg.tool_calls.at(count);
+        const size_t index = 2 + count; // Reasoning and text already occupy two output slots.
+        // The index is in the whole response, not just the list of tool calls.
+        t.assert_equal("index", index, data.at("output_index").get<size_t>());
+        // Associate each call with its own item and argument payload, in call order.
+        t.assert_true("item id", item.at("id") == "fc_" + call.id);
+        t.assert_true("arguments", item.at("arguments") == call.arguments);
+        // The event and terminal response must describe the same item at that index.
+        t.assert_true("same final item", item == output.at(index));
+        const bool call_completed = count < expected_arguments_done;
+        t.assert_true("tool item status", item.at("status") == (call_completed ? "completed" : "incomplete"));
+        const bool has_arguments_done = i > 0 && events.at(i - 1).at("event") == "response.function_call_arguments.done";
+        if (call_completed && t.assert_true("arguments done before item done", has_arguments_done)) {
+            const auto & args = events.at(i - 1).at("data");
+            t.assert_true("arguments event type", args.at("type") == "response.function_call_arguments.done");
+            t.assert_true("arguments item id", args.at("item_id") == item.at("id"));
+            t.assert_true("arguments output index", args.at("output_index") == data.at("output_index"));
+            t.assert_true("final arguments", args.at("arguments") == call.arguments);
+        }
+        ++count;
+    }
+    // A truncated call still has an output item, but no arguments.done event.
+    t.assert_equal("one done event per tool call", result.oaicompat_msg.tool_calls.size(), count);
+    t.assert_equal("one arguments done per completed call", expected_arguments_done, arguments_done);
+}
+
+static void test_responses_truncated_item_status(testing & t) {
+    for (const std::string last_type : {"reasoning", "message", "function_call"}) {
+        t.test(last_type, [&](testing & t) {
+            server_task_result_cmpl_final result{};
+            result.stop = STOP_TYPE_LIMIT_TOKEN;
+            result.oaicompat_msg.role = "assistant";
+            if (last_type == "reasoning" || last_type == "function_call") {
+                result.oaicompat_msg.reasoning_content = "Thinking.";
+            }
+            if (last_type != "reasoning") {
+                result.oaicompat_msg.content = "Checking.";
+            }
+            if (last_type == "function_call") {
+                result.oaicompat_msg.tool_calls = {{"clock", "{\"zone\":", "clock_id"}};
+            }
+
+            const auto response = result.to_json_oaicompat_resp();
+            const auto events = result.to_json_oaicompat_resp_stream();
+            const auto & terminal = events.back();
+            const auto & output = response.at("output");
+            const auto & streamed = terminal.at("data").at("response").at("output");
+            const std::vector<std::string> types = last_type == "function_call"
+                ? std::vector<std::string>{"reasoning", "message", "function_call"}
+                : std::vector<std::string>{last_type};
+            t.assert_true("JSON incomplete", response.at("status") == "incomplete");
+            t.assert_true("SSE incomplete", terminal.at("event") == "response.incomplete");
+            t.assert_equal("JSON item count", types.size(), output.size());
+            t.assert_equal("SSE item count", types.size(), streamed.size());
+            for (size_t i = 0; i < types.size(); ++i) {
+                const char * status = i + 1 == types.size() ? "incomplete" : "completed";
+                t.assert_true("JSON item type", output.at(i).at("type") == types[i]);
+                t.assert_true("SSE item type", streamed.at(i).at("type") == types[i]);
+                t.assert_true("JSON item status", output.at(i).at("status") == status);
+                t.assert_true("SSE item status", streamed.at(i).at("status") == status);
+            }
+        });
+    }
+}
+
+static void test_responses_time_limit(testing & t) {
+    server_task_result_cmpl_final result{};
+    result.stop = STOP_TYPE_LIMIT_TIME;
+
+    // Verify the wire mapping without depending on a real-time deadline during generation.
+    const auto   response = result.to_json_oaicompat_resp();
+    const auto   events   = result.to_json_oaicompat_resp_stream();
+    const auto & terminal = events.back();
+    const auto & streamed = terminal.at("data").at("response");
+    t.assert_true("JSON incomplete", response.at("status") == "incomplete");
+    t.assert_true("JSON time limit", response.at("incomplete_details").at("reason") == "time_limit");
+    t.assert_true("SSE incomplete event", terminal.at("event") == "response.incomplete");
+    t.assert_true("SSE matching status", streamed.at("status") == response.at("status"));
+    t.assert_true("SSE matching reason", streamed.at("incomplete_details") == response.at("incomplete_details"));
+}
+
 int main(int argc, char ** argv) {
     testing t;
 
@@ -1094,27 +1209,31 @@ int main(int argc, char ** argv) {
         t.set_filter(argv[1]);
     }
 
-    t.test("server_tokens", test_server_tokens);
-    t.test("utf8",          test_utf8);
-    t.test("sse",           test_sse);
-    t.test("json_helpers",  test_json_helpers);
-    t.test("lora_helpers",  test_lora_helpers);
-    t.test("server_prompt_reuse", test_server_prompt_reuse);
-    t.test("server_pipe",   test_server_pipe);
-    t.test("server_response_terminate", test_server_response_terminate);
-    t.test("decision_escape", test_decision_escape);
-    t.test("rerank_template", test_rerank_template);
-    t.test("decision_class_scores", test_decision_class_scores);
-    t.test("decision_ocr_jev_validation", test_decision_ocr_jev_validation);
-    t.test("decision_media_fields", test_decision_media_fields);
-    t.test("decision_depth",  test_decision_depth);
-    t.test("decision_media_order", test_decision_media_order);
-    t.test("glob_match",      test_glob_match);
-    t.test("dry_sequence_breakers", test_dry_sequence_breakers);
-    t.test("stop_strings",    test_stop_strings);
-    t.test("speech_convert",  test_speech_convert);
-    t.test("anthropic_text_content", test_anthropic_text_content);
-    t.test("pcm_f32_to_s16",  test_pcm_f32_to_s16);
+    t.test("server_tokens",                   test_server_tokens);
+    t.test("utf8",                            test_utf8);
+    t.test("sse",                             test_sse);
+    t.test("json_helpers",                    test_json_helpers);
+    t.test("lora_helpers",                    test_lora_helpers);
+    t.test("server_prompt_reuse",             test_server_prompt_reuse);
+    t.test("server_pipe",                     test_server_pipe);
+    t.test("server_response_terminate",       test_server_response_terminate);
+    t.test("decision_escape",                 test_decision_escape);
+    t.test("rerank_template",                 test_rerank_template);
+    t.test("decision_class_scores",           test_decision_class_scores);
+    t.test("decision_ocr_jev_validation",     test_decision_ocr_jev_validation);
+    t.test("decision_media_fields",           test_decision_media_fields);
+    t.test("decision_depth",                  test_decision_depth);
+    t.test("decision_media_order",            test_decision_media_order);
+    t.test("glob_match",                      test_glob_match);
+    t.test("dry_sequence_breakers",           test_dry_sequence_breakers);
+    t.test("stop_strings",                    test_stop_strings);
+    t.test("speech_convert",                  test_speech_convert);
+    t.test("anthropic_text_content",          test_anthropic_text_content);
+    t.test("pcm_f32_to_s16",                  test_pcm_f32_to_s16);
+    t.test("responses_tool_output_items",     [](testing & t) { test_responses_tool_output_items(t, STOP_TYPE_EOS, 2); });
+    t.test("responses_truncated_tool",        [](testing & t) { test_responses_tool_output_items(t, STOP_TYPE_LIMIT_TOKEN, 1); });
+    t.test("responses_truncated_item_status", test_responses_truncated_item_status);
+    t.test("responses_time_limit",            test_responses_time_limit);
 
     return t.summary();
 }

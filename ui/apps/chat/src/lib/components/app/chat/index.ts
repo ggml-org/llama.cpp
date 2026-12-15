@@ -585,6 +585,11 @@ export { default as ChatTabs } from './ChatTabs/ChatTabs.svelte';
  * Shows drop zone indicator to guide users where to release files.
  * Integrated with ChatScreen's drag-drop file upload handling.
  */
+/**
+ * A `?q=` link's prompt drawn as sent, with the sent message's layout and action icons, until the sent message and its reply replace it, so nothing moves then.
+ */
+export { default as ChatScreenDeepLinkPrompt } from './ChatScreen/ChatScreenDeepLinkPrompt.svelte';
+
 export { default as ChatScreenDragOverlay } from './ChatScreen/ChatScreenDragOverlay.svelte';
 
 /**

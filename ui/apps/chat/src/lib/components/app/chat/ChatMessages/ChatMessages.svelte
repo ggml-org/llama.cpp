@@ -264,7 +264,7 @@
 					class="mx-auto mt-8 w-full max-w-3xl"
 					content={pendingContent}
 					extras={agenticStore.getPendingSteeringMessageExtras(convId)}
-					onDelete={() => agenticStore.clearSteeringMessage(convId)}
+					onCancel={() => chatStore.returnQueuedMessages(convId)}
 					onEdit={(newContent, extras) =>
 						agenticStore.injectSteeringMessage(convId, newContent, extras)}
 					onSendImmediately={() => chatStore.abortCurrentFlow(convId)}
@@ -279,7 +279,7 @@
 					class="mx-auto mt-8 w-full max-w-3xl"
 					content={pendingContent}
 					extras={chatStore.getPendingMessageExtras(convId)}
-					onDelete={() => chatStore.clearPendingMessage(convId)}
+					onCancel={() => chatStore.returnQueuedMessages(convId)}
 					onEdit={(newContent, extras) =>
 						chatStore.injectPendingMessage(convId, newContent, extras)}
 					onSendImmediately={() => chatStore.abortCurrentFlow(convId)}

@@ -83,6 +83,7 @@ add_library(mtmd
             models/ling3vl.cpp
             models/mimovl.cpp
             models/qwen3a.cpp
+            models/fish-rt-a.cpp
             models/mimo-audio.cpp
             models/qwen3tts-spkenc.cpp
             models/qwen3tts-gen.cpp
@@ -93,6 +94,7 @@ add_library(mtmd
             models/yue2-gen.cpp
             models/voxcpm2-gen.cpp
             models/voxcpm2-spkenc.cpp
+            models/reverb.cpp
             models/snake-vae.cpp
             models/music3-gen.cpp
             models/zonos3-spkenc.cpp
