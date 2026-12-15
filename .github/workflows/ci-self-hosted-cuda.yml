@@ -203,8 +203,10 @@ jobs:
           GG_BUILD_NINJA: "1"
           GG_PYTHON: python
           # MSVC on ARM requires GGML_NATIVE=ON (and GGML_CPU_ALL_VARIANTS is x64-only)
+          # CTK >= 13.5 bundles CCCL >= 3.5, so the empty GGML_CUDA_CCCL_VERSION skips the CCCL download (as in the release job)
           GG_CMAKE_EXTRA: >-
             -DCMAKE_TOOLCHAIN_FILE=cmake/arm64-windows-msvc-cuda-native.cmake
+            -DGGML_CUDA_CCCL_VERSION=
             -DGGML_BACKEND_DL=ON
             -DGGML_NATIVE=ON
             -DLLAMA_BUILD_BORINGSSL=ON
