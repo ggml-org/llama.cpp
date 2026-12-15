@@ -23,6 +23,7 @@ import { STORAGE_APP_NAME } from '#lib/constants/storage.constants.ts';
 import { ToolSource } from '#lib/enums/index.ts';
 import { settingsStore } from '#lib/stores/settings/index.svelte.ts';
 import { toolsStore } from '#lib/stores/tools.svelte.ts';
+import type { MCPServerSettingsEntry } from '#lib/types/index.ts';
 import { withBase } from '#lib/utils/base-path.ts';
 import { parseMcpServerSettings } from '#lib/utils/index.ts';
 import { toast } from 'svelte-sonner';
@@ -43,24 +44,29 @@ export const huggingFace = new HfAccount({
  * used while that server is added and on, and MCP is on.
  */
 export function isHuggingFaceHubOn(): boolean {
-	return toolsStore.isSourceEnabled(ToolSource.MCP) && hasHubServerOn();
+	return (
+		toolsStore.isSourceEnabled(ToolSource.MCP) && savedHubServers().some((server) => server.enabled)
+	);
+}
+
+/** Whether the Hub's MCP server is among the saved MCP servers, on or not. */
+export function hasHuggingFaceHubServer(): boolean {
+	return savedHubServers().length > 0;
 }
 
 // asked for every model avatar: the saved servers are parsed once per change
 let hubServerSettings: unknown;
-let hubServerOn = false;
+let hubServers: MCPServerSettingsEntry[] = [];
 
-function hasHubServerOn(): boolean {
+function savedHubServers(): MCPServerSettingsEntry[] {
 	const raw = settingsStore.config[SETTINGS_KEYS.MCP_SERVERS];
 
 	if (raw !== hubServerSettings) {
 		hubServerSettings = raw;
-		hubServerOn = parseMcpServerSettings(raw).some(
-			(server) => server.enabled && isHuggingFaceMcpUrl(server.url)
-		);
+		hubServers = parseMcpServerSettings(raw).filter((server) => isHuggingFaceMcpUrl(server.url));
 	}
 
-	return hubServerOn;
+	return hubServers;
 }
 
 const { CLOSE_WINDOW, FAILED, SIGNED_IN } = HUGGING_FACE_SIGN_IN_TEXT;

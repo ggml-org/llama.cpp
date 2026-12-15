@@ -49,9 +49,7 @@ export const MCP_SERVER_CARD_TEXT = {
 	BROWSE_RESOURCES: 'Browse',
 	CONNECTED: 'Connected',
 	CONNECTED_IN: 'Connected in',
-	CONNECTING: 'Connecting…',
-	CONNECTION: 'Connection',
-	CONNECTION_LOG: 'Connection log',
+	CONNECTING: 'Connecting...',
 	CONNECTION_TYPE: 'Connection type',
 	DETAILS: 'Details',
 	EDIT: 'Edit',
@@ -78,14 +76,13 @@ export const MCP_SERVER_CARD_TEXT = {
 	TOOL_COUNT: (count: number) => `${count} ${count === 1 ? 'tool' : 'tools'}`,
 	TOOLS: 'Tools',
 	TOOLS_HINT: 'What the model can call through this server',
-	WHAT_IT_OFFERS: 'What it offers',
 	YES: 'Yes'
 } as const;
 
-/** The lamp beside an MCP server's status: off, waiting (connecting or sign-in), failed, connected. */
 /** Between a server's status and each count of what it offers, e.g. "Connected · 3 tools". */
 export const MCP_STATUS_SEPARATOR = ' · ';
 
+/** The lamp beside an MCP server's status: waiting (connecting or sign-in), failed, connected. */
 export const MCP_STATUS_LAMP_CLASS = {
 	CONNECTED: 'status-lamp orb-success',
 	FAILED: 'status-lamp orb-danger',
@@ -129,5 +126,9 @@ export const MCP_TOKEN_TEXT = {
 export const MCP_TOKEN_VISIBLE_CHARS = 4;
 
 /** A connection error that means the credentials were refused, whatever the server's wording. */
-export const MCP_AUTH_REJECTED_PATTERN =
-	/\b401\b|unauthori[sz]ed|invalid[_ ]token|needs credentials/i;
+const MCP_AUTH_REJECTED_PATTERN = /\b401\b|unauthori[sz]ed|invalid[_ ]token|needs credentials/i;
+
+/** Whether a connection error means the credentials were refused. */
+export function isMcpAuthRejected(errorMessage: string | undefined): boolean {
+	return !!errorMessage && MCP_AUTH_REJECTED_PATTERN.test(errorMessage);
+}

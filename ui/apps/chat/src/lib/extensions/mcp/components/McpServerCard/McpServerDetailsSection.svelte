@@ -7,7 +7,8 @@
 		icon: Component;
 		title: string;
 		hint: string;
-		children: Snippet;
+		/** The section's rows; a section with a title row alone has none. */
+		children?: Snippet;
 		/** Drawn at the end of the title row, such as a switch for all of the section. */
 		trailing?: Snippet;
 	}
@@ -30,5 +31,5 @@
 		{@render trailing?.()}
 	</header>
 
-	{@render children()}
+	{@render children?.()}
 </section>

@@ -21,9 +21,6 @@
 
 	let { connected, server }: Props = $props();
 
-	const POPUP_NAME = 'llama-mcp-sign-in';
-	const POPUP_FEATURES = 'popup,width=520,height=720';
-
 	let target = $derived({ id: server.id, url: server.url, useProxy: server.useProxy });
 	let signedIn = $derived(mcpOAuthFlow.isSignedIn(target));
 	let signingIn = $derived(mcpOAuthFlow.isSigningIn(server.id));
@@ -50,10 +47,7 @@
 	});
 
 	function signIn() {
-		// the popup opens in the click itself: a browser blocks one opened after an await
-		const popup = window.open('', POPUP_NAME, POPUP_FEATURES);
-
-		void mcpOAuthFlow.signIn(target, popup);
+		mcpOAuthFlow.signInWithPopup(target);
 	}
 
 	function useClientAndSignIn(event: SubmitEvent) {

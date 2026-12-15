@@ -1,9 +1,5 @@
 <script lang="ts">
-	import {
-		type HfShareScope,
-		type HfTraceFile,
-		isHuggingFaceMcpUrl
-	} from '@ggml-org/llama-huggingface';
+	import type { HfShareScope, HfTraceFile } from '@ggml-org/llama-huggingface';
 	import { HfLogo, HfShareDialog } from '@ggml-org/llama-huggingface/svelte';
 	import { Button } from '@ggml-org/llama-ui/ui/button';
 	import { Check, Loader2, Plus } from '@lucide/svelte';
@@ -18,6 +14,7 @@
 	} from '#lib/constants/index.ts';
 	import { ConversationShareScope } from '#lib/enums/index.ts';
 	import { ConversationTransferService } from '#lib/services/conversation-transfer.service.ts';
+	import { hasHuggingFaceHubServer } from '#lib/stores/huggingface.svelte.ts';
 	import { conversationsStore, huggingFace, settingsStore, uiStore } from '#lib/stores/index.ts';
 	import {
 		buildConversationTrace,
@@ -55,11 +52,7 @@
 
 	// one sign-in for sharing and the Hub's MCP server: made here on its own, or with the server
 	// added in the same click
-	let hasHubServer = $derived(
-		parseMcpServerSettings(settingsStore.config[SETTINGS_KEYS.MCP_SERVERS]).some((server) =>
-			isHuggingFaceMcpUrl(server.url)
-		)
-	);
+	let hasHubServer = $derived(hasHuggingFaceHubServer());
 
 	/**
 	 * Adds the Hugging Face MCP server and signs in, in the one click: the server and sharing use

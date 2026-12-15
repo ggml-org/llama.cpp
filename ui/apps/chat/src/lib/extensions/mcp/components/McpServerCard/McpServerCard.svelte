@@ -13,7 +13,7 @@
 	import McpServerCardToken from '#lib/extensions/mcp/components/McpServerCard/McpServerCardToken.svelte';
 	import McpServerTransportBadge from '#lib/extensions/mcp/components/McpServerTransportBadge.svelte';
 	import {
-		MCP_AUTH_REJECTED_PATTERN,
+		isMcpAuthRejected,
 		MCP_SERVER_CARD_SURFACE_CLASS,
 		MCP_TRANSPORT_ICONS,
 		MCP_TRANSPORT_LABELS
@@ -34,9 +34,7 @@
 	const view = useMcpServerView(() => server);
 
 	// a refused or missing token has its own row, which says what to do instead of the raw error
-	let isTokenRefusal = $derived(
-		!!view.errorMessage && MCP_AUTH_REJECTED_PATTERN.test(view.errorMessage)
-	);
+	let isTokenRefusal = $derived(isMcpAuthRejected(view.errorMessage));
 	let showDeleteDialog = $state(false);
 </script>
 

@@ -1,42 +1,28 @@
 <script lang="ts">
 	import { MetadataChip, MetadataChips } from '@ggml-org/llama-ui/app/metadata';
 	import { Button } from '@ggml-org/llama-ui/ui/button';
-	import * as Collapsible from '@ggml-org/llama-ui/ui/collapsible';
-	import { Switch } from '@ggml-org/llama-ui/ui/switch';
-	import {
-		ChevronDown,
-		ChevronLeft,
-		Database,
-		MessageSquare,
-		Pencil,
-		PencilRuler,
-		RefreshCw,
-		Trash2
-	} from '@lucide/svelte';
+	import { Database, Pencil, RefreshCw, Trash2 } from '@lucide/svelte';
 	import {
 		McpConnectionLogs,
 		McpServerCardDeleteDialog,
 		McpServerCardEditForm,
 		McpServerIdentity
 	} from '#lib/extensions/mcp/components/index.ts';
+	import McpServerBackButton from '#lib/extensions/mcp/components/McpServerBackButton.svelte';
 	import { useMcpServerView } from '#lib/extensions/mcp/components/McpServerCard/mcp-server-view.svelte.ts';
 	import McpServerCardHuggingFace from '#lib/extensions/mcp/components/McpServerCard/McpServerCardHuggingFace.svelte';
 	import McpServerCardSignIn from '#lib/extensions/mcp/components/McpServerCard/McpServerCardSignIn.svelte';
 	import McpServerCardToken from '#lib/extensions/mcp/components/McpServerCard/McpServerCardToken.svelte';
 	import McpServerDetailsSection from '#lib/extensions/mcp/components/McpServerCard/McpServerDetailsSection.svelte';
+	import McpServerPromptsSection from '#lib/extensions/mcp/components/McpServerPromptsSection.svelte';
+	import McpServerToolsSection from '#lib/extensions/mcp/components/McpServerToolsSection.svelte';
 	import {
 		MCP_SERVER_CARD_TEXT as TEXT,
 		MCP_TRANSPORT_LABELS
 	} from '#lib/extensions/mcp/constants/index.ts';
-	import { mcpStore } from '#lib/extensions/mcp/stores/index.svelte.ts';
-	import type { MCPPromptInfo } from '#lib/extensions/mcp/types.ts';
-	import { useToolsPanel } from '#lib/hooks/use-tools-panel.svelte.ts';
 	import { toolsStore } from '#lib/stores/index.ts';
 	import type { MCPServerSettingsEntry } from '#lib/types/index.ts';
-	import { onMount, type Snippet, tick } from 'svelte';
-
-	/** How many of a server's prompts the details list; the rest are in the chat's / menu. */
-	const PROMPTS_SHOWN = 5;
+	import { onMount, tick } from 'svelte';
 
 	interface Props {
 		server: MCPServerSettingsEntry;
@@ -54,41 +40,11 @@
 	const view = useMcpServerView(() => server);
 
 	// the server's tools as the tool policy knows them, so its switches are the + menu's
-	const toolsPanel = useToolsPanel();
 	let toolGroup = $derived(toolsStore.toolGroups.find((group) => group.serverId === server.id));
-	let toolEntries = $derived(
-		new Map((toolGroup?.tools ?? []).map((entry) => [entry.definition.function.name, entry]))
-	);
 
 	let isEditing = $state(false);
 	let showDeleteDialog = $state(false);
 	let editFormRef: McpServerCardEditForm | null = $state(null);
-
-	// the server's prompts, asked for once it is connected and says it has some
-	let prompts = $state<MCPPromptInfo[]>([]);
-	let shownPrompts = $derived(prompts.slice(0, PROMPTS_SHOWN));
-
-	$effect(() => {
-		const id = server.id;
-		const offersPrompts = view.isConnected && !!view.capabilities?.server.prompts;
-
-		prompts = [];
-
-		if (!offersPrompts) return;
-
-		let cancelled = false;
-
-		void mcpStore
-			.getServerPrompts(id)
-			.then((list) => {
-				if (!cancelled) prompts = list;
-			})
-			.catch(() => {});
-
-		return () => {
-			cancelled = true;
-		};
-	});
 
 	/** One line of what is known of the connection; a fact with no value is left out. */
 	interface ConnectionFact {
@@ -134,33 +90,9 @@
 	});
 </script>
 
-<!-- a section of the details, in the frame every server's details share -->
-{#snippet section(
-	Icon: typeof PencilRuler,
-	title: string,
-	hint: string,
-	body: Snippet,
-	trailing?: Snippet
-)}
-	<McpServerDetailsSection {hint} icon={Icon} {title} {trailing}>
-		{@render body()}
-	</McpServerDetailsSection>
-{/snippet}
-
 <!-- one server, a level below the list: everything its card leaves out -->
 <div class="flex flex-col gap-6 pb-4">
-	<!-- in the place of the list's heading, and kept in view while the details scroll: the
-	     blur keeps it readable over what scrolls under -->
-	<Button
-		class="sticky top-0 z-10 -mb-2 self-start backdrop-blur-md"
-		onclick={onBack}
-		size="sm"
-		variant="tertiary"
-	>
-		<ChevronLeft />
-
-		{TEXT.BACK}
-	</Button>
+	<McpServerBackButton class="-mb-2" onclick={onBack} />
 
 	<div class="flex flex-col gap-4 p-2">
 		<header class="flex items-start justify-between gap-3">
@@ -225,138 +157,11 @@
 		/>
 	{:else}
 		{#if view.tools.length > 0}
-			{#snippet toolsBody()}
-				<!-- a long list scrolls inside its section, not the page -->
-				<ul
-					class="flex max-h-80 flex-col divide-y divide-border/50 overflow-y-auto px-4 pb-1 dark:divide-border/35"
-				>
-					{#each view.tools as tool (tool.name)}
-						{@const entry = toolEntries.get(tool.name)}
-
-						<li class="flex items-start gap-3 py-2.5">
-							<span class="flex min-w-0 flex-1 flex-col gap-0.5">
-								<span class="font-mono text-caption">{tool.name}</span>
-
-								{#if tool.description}
-									<span class="line-clamp-3 text-caption text-muted-foreground">
-										{tool.description}
-									</span>
-								{/if}
-							</span>
-
-							<!-- the same switch the + menu and the Tools panel use for this tool -->
-							{#if entry}
-								<Switch
-									bind:checked={
-										() => toolsPanel.isToolEnabled(entry), () => toolsPanel.toggleTool(entry)
-									}
-									aria-label="Use {tool.name}"
-									class="mt-0.5 shrink-0"
-									disabled={toolsPanel.isToolParentDisabled(entry)}
-								/>
-							{/if}
-						</li>
-					{/each}
-				</ul>
-			{/snippet}
-
-			{#snippet toolsAll()}
-				{#if toolGroup}
-					<Switch
-						bind:checked={
-							() => toolsPanel.isGroupChecked(toolGroup),
-							() => toolsPanel.toggleGroupByKey(toolGroup.key)
-						}
-						aria-label="{TEXT.TOOLS}: {view.displayName}"
-						disabled={toolsPanel.isGroupDisabled(toolGroup)}
-					/>
-				{/if}
-			{/snippet}
-
-			{@render section(
-				PencilRuler,
-				toolGroup
-					? `${TEXT.TOOLS} · ${toolsPanel.getEnabledToolCount(toolGroup)}/${view.tools.length}`
-					: `${TEXT.TOOLS} · ${view.tools.length}`,
-				TEXT.TOOLS_HINT,
-				toolsBody,
-				toolsAll
-			)}
+			<McpServerToolsSection serverName={view.displayName} {toolGroup} tools={view.tools} />
 		{/if}
 
 		{#if view.capabilities?.server.prompts}
-			{#snippet promptsBody()}
-				<div class="flex flex-col divide-y divide-border/50 px-4 pb-1 dark:divide-border/35">
-					{#each shownPrompts as prompt (prompt.name)}
-						<Collapsible.Root>
-							<Collapsible.Trigger
-								class="group/prompt flex w-full cursor-pointer items-center gap-2 py-2.5 text-left"
-							>
-								<span class="flex min-w-0 flex-1 flex-col gap-0.5">
-									<span class="truncate font-mono text-caption">{prompt.name}</span>
-
-									{#if prompt.title && prompt.title !== prompt.name}
-										<span class="truncate text-caption text-muted-foreground">
-											{prompt.title}
-										</span>
-									{/if}
-								</span>
-
-								<ChevronDown
-									class="size-icon-sm shrink-0 text-muted-foreground transition-transform duration-200 ease-out-quint group-data-[state=open]/prompt:rotate-180"
-								/>
-							</Collapsible.Trigger>
-
-							<Collapsible.Content>
-								<div class="flex flex-col gap-2 pb-3 text-caption">
-									{#if prompt.description}
-										<p class="text-muted-foreground">{prompt.description}</p>
-									{/if}
-
-									{#if prompt.arguments?.length}
-										<div class="flex flex-col gap-1">
-											<span class="text-label-sm">{TEXT.PROMPT_ARGUMENTS}</span>
-
-											<ul class="flex flex-col gap-1">
-												{#each prompt.arguments as argument (argument.name)}
-													<li class="flex flex-wrap items-baseline gap-x-1.5">
-														<span class="font-mono">{argument.name}</span>
-
-														{#if argument.required}
-															<span class="text-fg-warning">{TEXT.PROMPT_REQUIRED}</span>
-														{/if}
-
-														{#if argument.description}
-															<span class="text-muted-foreground">{argument.description}</span>
-														{/if}
-													</li>
-												{/each}
-											</ul>
-										</div>
-									{/if}
-
-									{#if !prompt.description && !prompt.arguments?.length}
-										<p class="text-muted-foreground">{TEXT.PROMPT_NO_DETAILS}</p>
-									{/if}
-								</div>
-							</Collapsible.Content>
-						</Collapsible.Root>
-					{/each}
-
-					{#if prompts.length > PROMPTS_SHOWN}
-						<p class="py-2.5 text-caption text-muted-foreground">
-							{TEXT.PROMPTS_MORE(prompts.length - PROMPTS_SHOWN)}
-						</p>
-					{/if}
-				</div>
-			{/snippet}
-
-			{@render section(
-				MessageSquare,
-				prompts.length ? `${TEXT.PROMPTS} · ${prompts.length}` : TEXT.PROMPTS,
-				TEXT.PROMPTS_HINT,
-				promptsBody
-			)}
+			<McpServerPromptsSection isConnected={view.isConnected} serverId={server.id} />
 		{/if}
 
 		{#if view.capabilities?.server.resources}
@@ -368,9 +173,12 @@
 				{/if}
 			{/snippet}
 
-			{#snippet noBody()}{/snippet}
-
-			{@render section(Database, TEXT.RESOURCES, TEXT.RESOURCES_HINT, noBody, resourcesBrowse)}
+			<McpServerDetailsSection
+				hint={TEXT.RESOURCES_HINT}
+				icon={Database}
+				title={TEXT.RESOURCES}
+				trailing={resourcesBrowse}
+			/>
 		{/if}
 
 		{#if view.instructions}

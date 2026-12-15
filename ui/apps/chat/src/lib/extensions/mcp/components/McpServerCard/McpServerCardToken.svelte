@@ -4,7 +4,7 @@
 	import { bearerTokenOf } from '#lib/extensions/mcp/bearer-token.ts';
 	import McpServerCardSignInRow from '#lib/extensions/mcp/components/McpServerCard/McpServerCardSignInRow.svelte';
 	import {
-		MCP_AUTH_REJECTED_PATTERN,
+		isMcpAuthRejected,
 		MCP_TOKEN_TEXT as TEXT,
 		MCP_TOKEN_VISIBLE_CHARS
 	} from '#lib/extensions/mcp/constants/index.ts';
@@ -24,7 +24,7 @@
 
 	let token = $derived(bearerTokenOf(server.headers));
 
-	let isRejected = $derived(!!errorMessage && MCP_AUTH_REJECTED_PATTERN.test(errorMessage));
+	let isRejected = $derived(isMcpAuthRejected(errorMessage));
 </script>
 
 <!-- a bearer token's state, in the same row as an OAuth sign-in: in use, refused, or needed -->

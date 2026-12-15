@@ -19,10 +19,6 @@
 
 	let { server }: Props = $props();
 
-	/** The sign-in pops up in its own window, named so a second click reuses it. */
-	const POPUP_NAME = 'llama-huggingface-sign-in';
-	const POPUP_FEATURES = 'popup,width=520,height=720';
-
 	// the Hub's MCP server is signed in with the Hugging Face account, once that account is set up
 	// a server given its own bearer token uses that, not the account: the token row says so
 	let applies = $derived(
@@ -50,11 +46,8 @@
 	});
 
 	function signIn() {
-		// the popup opens in the click itself: a browser blocks one opened after an await
-		const popup = window.open('', POPUP_NAME, POPUP_FEATURES);
-
 		reconnectWhenSignedIn = true;
-		void huggingFace.signInWithHuggingFace(popup);
+		huggingFace.signInWithHuggingFacePopup();
 	}
 
 	function cancelSignIn() {

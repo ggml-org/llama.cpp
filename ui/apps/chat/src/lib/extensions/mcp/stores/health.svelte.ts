@@ -94,7 +94,6 @@ export class MCPHealthCheckManager {
 				);
 
 				this.setState(server.id, {
-					...(await this.countOffers(existingConnection)),
 					capabilities,
 					connectionTimeMs: existingConnection.connectionTimeMs,
 					instructions: existingConnection.instructions,
@@ -109,6 +108,7 @@ export class MCPHealthCheckManager {
 					})),
 					transportType: existingConnection.transportType
 				});
+				void this.addOfferCounts(server.id, existingConnection);
 
 				return;
 			} catch (error) {
@@ -180,7 +180,6 @@ export class MCPHealthCheckManager {
 			);
 
 			this.setState(server.id, {
-				...(await this.countOffers(connection)),
 				capabilities,
 				connectionTimeMs: connection.connectionTimeMs,
 				instructions: connection.instructions,
@@ -194,7 +193,10 @@ export class MCPHealthCheckManager {
 
 			if (promoteToActive && server.enabled) {
 				this.host.promoteHealthCheckToConnection(server.id, connection);
+				void this.addOfferCounts(server.id, connection);
 			} else {
+				// counted before the connection closes
+				await this.addOfferCounts(server.id, connection);
 				await MCPService.disconnect(connection);
 			}
 		} catch (error) {
@@ -237,6 +239,20 @@ export class MCPHealthCheckManager {
 			const batch = serversToCheck.slice(i, i + BATCH_SIZE);
 
 			await Promise.allSettled(batch.map((server) => this.run(server, promoteToActive)));
+		}
+	}
+
+	/**
+	 * Adds the counts to a connected server's state once they are listed, so a long list does not
+	 * keep the server shown as connecting.
+	 */
+	private async addOfferCounts(serverId: string, connection: MCPConnection): Promise<void> {
+		const counts = await this.countOffers(connection);
+		const current = this._checks[serverId];
+
+		// a later check may have replaced the state
+		if (current?.status === HealthCheckStatus.SUCCESS) {
+			this.setState(serverId, { ...current, ...counts });
 		}
 	}
 

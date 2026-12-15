@@ -81,9 +81,6 @@ export const SETTINGS_SECTION_TITLES = {
 	VOICE: SETTINGS_SECTIONS.VOICE.title
 } as const;
 
-/** The action that opens the MCP servers, under the Enable MCP setting. */
-export const MANAGE_MCP_SERVERS_LABEL = 'Manage MCP servers';
-
 export const SETTINGS_REGISTRY: SettingsSectionEntry[] = [
 	// General
 	{
@@ -123,13 +120,6 @@ export const SETTINGS_REGISTRY: SettingsSectionEntry[] = [
 				help: 'Adds Models to the sidebar, to load and configure models.',
 				key: SETTINGS_KEYS.SHOW_MODELS_MANAGER,
 				label: 'Enable Models Manager',
-				type: SettingsFieldType.CHECKBOX
-			},
-			{
-				defaultValue: false,
-				help: 'Fetch model details (avatars, context length, chat template) from the Hugging Face Hub API, and with the models manager on, let the search find models on the Hub to view and download.',
-				key: SETTINGS_KEYS.USE_HUGGING_FACE_HUB,
-				label: 'Use the Hugging Face Hub API',
 				type: SettingsFieldType.CHECKBOX
 			},
 			{

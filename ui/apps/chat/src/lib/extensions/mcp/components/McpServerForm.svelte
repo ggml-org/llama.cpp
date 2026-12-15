@@ -7,6 +7,7 @@
 	import { UrlProtocol } from '#lib/enums/index.ts';
 	import { REDACTED_HEADERS } from '#lib/extensions/mcp/client.ts';
 	import { MCP_SERVER_URL_PLACEHOLDER } from '#lib/extensions/mcp/constants/index.ts';
+	import { McpAuthMode } from '#lib/extensions/mcp/enums.ts';
 	import { mcpStore } from '#lib/extensions/mcp/stores/index.svelte.ts';
 	import type { KeyValuePair } from '#lib/types/index.ts';
 	import { parseHeadersToArray, serializeHeaders } from '#lib/utils/index.ts';
@@ -42,9 +43,9 @@
 		 */
 		required?: boolean;
 		/** The authentication in use: OAuth, or a bearer token once one is typed. */
-		authMode?: 'oauth' | 'bearer';
+		authMode?: McpAuthMode;
 		/** Set where both ways to sign in are offered in one box: told which one a typed token makes it. */
-		onAuthModeChange?: (mode: 'oauth' | 'bearer') => void;
+		onAuthModeChange?: (mode: McpAuthMode) => void;
 		/**
 		 * Whether the server is signed in to at all. Only read with `onAuthModeChange`: off hides
 		 * the sign-in box, on shows it.
@@ -257,7 +258,9 @@
 								oninput={(e) => {
 									updateBearerToken(e.currentTarget.value);
 									// a typed token is the sign-in; emptied, the OAuth one is again
-									onAuthModeChange?.(e.currentTarget.value.trim() ? 'bearer' : 'oauth');
+									onAuthModeChange?.(
+										e.currentTarget.value.trim() ? McpAuthMode.BEARER : McpAuthMode.OAUTH
+									);
 								}}
 								placeholder="Paste token here"
 								type="password"
@@ -275,7 +278,7 @@
 			{/if}
 		</div>
 	{:else}
-		{#if authMode !== 'oauth'}
+		{#if authMode !== McpAuthMode.OAUTH}
 			<label class="flex items-center gap-2 cursor-pointer select-none">
 				<Switch
 					checked={showAuthorization}

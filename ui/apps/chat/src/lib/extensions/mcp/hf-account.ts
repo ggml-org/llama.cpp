@@ -7,35 +7,15 @@
  */
 
 import { errorMessage, isHuggingFaceMcpUrl } from '@ggml-org/llama-huggingface';
-import { HUGGING_FACE_ENABLED, HUGGING_FACE_MCP_SCOPE } from '#lib/constants/index.ts';
-import { bearerTokenOf } from '#lib/extensions/mcp/bearer-token.ts';
+import { HEADERS, HUGGING_FACE_ENABLED, HUGGING_FACE_MCP_SCOPE } from '#lib/constants/index.ts';
+import { bearerTokenOf, hasAuthorizationHeader } from '#lib/extensions/mcp/bearer-token.ts';
 import { huggingFace } from '#lib/stores/index.ts';
 import { toast } from 'svelte-sonner';
-
-const AUTHORIZATION_HEADER = 'authorization';
-const BEARER_PREFIX = 'Bearer ';
 
 /** What a server needs to say, to be given the account's token. */
 export interface HuggingFaceAccountServer {
 	headers?: string;
 	url: string;
-}
-
-/** Whether the server's own headers already carry an Authorization, which the account never replaces. */
-function hasOwnAuthorization(headers: string | undefined): boolean {
-	if (!headers?.trim()) return false;
-
-	try {
-		const parsed: unknown = JSON.parse(headers);
-
-		return (
-			typeof parsed === 'object' &&
-			parsed !== null &&
-			Object.keys(parsed).some((key) => key.toLowerCase() === AUTHORIZATION_HEADER)
-		);
-	} catch {
-		return false;
-	}
 }
 
 /**
@@ -48,9 +28,9 @@ export function huggingFaceAccountHeaders(
 ): Record<string, string> | undefined {
 	if (!token) return undefined;
 
-	if (!isHuggingFaceMcpUrl(server.url) || hasOwnAuthorization(server.headers)) return undefined;
+	if (!isHuggingFaceMcpUrl(server.url) || hasAuthorizationHeader(server.headers)) return undefined;
 
-	return { Authorization: `${BEARER_PREFIX}${token}` };
+	return { [HEADERS.AUTHORIZATION]: `${HEADERS.BEARER}${token}` };
 }
 
 /** The account's header for a server, with the token held now. */

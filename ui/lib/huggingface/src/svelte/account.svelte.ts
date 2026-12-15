@@ -137,8 +137,10 @@ export class HfAccount {
 	 * was not granted the scope a share needs.
 	 */
 	get isReadOnly(): boolean {
+		if (!this.user) return false;
+
 		return (
-			this.user?.tokenRole === HfTokenRole.READ ||
+			this.user.tokenRole === HfTokenRole.READ ||
 			(!!this.#shareScope && !this.grants(this.#shareScope))
 		);
 	}

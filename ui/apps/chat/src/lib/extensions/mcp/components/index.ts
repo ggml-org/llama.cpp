@@ -160,14 +160,11 @@ export { default as McpServerForm } from './McpServerForm.svelte';
  */
 export { default as McpServerCard } from './McpServerCard/McpServerCard.svelte';
 
-/** Server card header with favicon, name, version badge, and enable toggle. */
+/** Server card header: the name and status, which open the details, and the card's actions. */
 export { default as McpServerCardHeader } from './McpServerCard/McpServerCardHeader.svelte';
 
-/** Action buttons row: edit, refresh, delete. */
+/** The card's actions menu: edit, reconnect, remove. */
 export { default as McpServerCardActions } from './McpServerCard/McpServerCardActions.svelte';
-
-/** Collapsible tools list showing available server tools with descriptions. */
-export { default as McpServerCardToolsList } from './McpServerCard/McpServerCardToolsList.svelte';
 
 /** Inline edit form for server URL and custom headers. */
 export { default as McpServerCardEditForm } from './McpServerCard/McpServerCardEditForm.svelte';
@@ -207,14 +204,6 @@ export { default as McpServerCardCompact } from './McpServerCard/McpServerCardCo
  * ```
  */
 export { default as McpServerIdentity } from './McpServerIdentity.svelte';
-
-/**
- * **McpServerInfo** - Server instructions display
- *
- * Collapsible panel showing server-provided instructions.
- * Displays guidance text from the MCP server for users.
- */
-export { default as McpServerInfo } from './McpServerInfo.svelte';
 
 /**
  * **McpResourcesBrowser** - MCP resources tree browser

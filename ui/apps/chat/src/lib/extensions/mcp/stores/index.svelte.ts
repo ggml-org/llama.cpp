@@ -25,7 +25,7 @@ import { SETTINGS_KEYS } from '#lib/constants/index.ts';
 import { CACHE, DEFAULT_MCP_CONFIG, MCP_SERVER_ID_PREFIX } from '#lib/constants/index.ts';
 import { ColorMode, ServerToolType } from '#lib/enums/index.ts';
 import { bearerTokenOf } from '#lib/extensions/mcp/bearer-token.ts';
-import { mcpOAuthStorage, MCPService, reconnectWithBackoff } from '#lib/extensions/mcp/client.ts';
+import { MCPService, reconnectWithBackoff } from '#lib/extensions/mcp/client.ts';
 import { HealthCheckStatus } from '#lib/extensions/mcp/enums.ts';
 import {
 	currentHuggingFaceAccountHeaders,
@@ -319,11 +319,9 @@ class MCPStore implements McpHealthHost {
 			}
 		}
 
-		// a server set to use the Hugging Face account is signed in with its token, unless it was
-		// given a token of its own, which wins
-		const accountHeaders = bearerTokenOf(entry.headers)
-			? null
-			: currentHuggingFaceAccountHeaders(entry);
+		// the Hub's MCP server is signed in with the Hugging Face account's token, unless it was
+		// given an Authorization of its own, which wins
+		const accountHeaders = currentHuggingFaceAccountHeaders(entry);
 
 		if (accountHeaders) headers = { ...headers, ...accountHeaders };
 
@@ -1055,10 +1053,7 @@ class MCPStore implements McpHealthHost {
 
 		// its tokens go too: revoked where the authorization server allows it, then forgotten
 		if (removed) {
-			void mcpOAuthFlow
-				.signOut({ id, url: removed.url, useProxy: removed.useProxy })
-				.catch((error) => console.warn(`[MCPStore] Could not sign out of ${id}:`, error))
-				.finally(() => mcpOAuthStorage.remove(id));
+			void mcpOAuthFlow.forget({ id, url: removed.url, useProxy: removed.useProxy });
 
 			// a Hugging Face sign-in made with the server's own token goes with it
 			const isLastHubServer =
@@ -1199,6 +1194,7 @@ class MCPStore implements McpHealthHost {
 
 	updateServer(id: string, updates: Partial<MCPServerSettingsEntry>): void {
 		const servers = this.getServers();
+		const previous = servers.find((server) => server.id === id);
 
 		settingsStore.updateConfig(
 			SETTINGS_KEYS.MCP_SERVERS,
@@ -1209,8 +1205,12 @@ class MCPStore implements McpHealthHost {
 
 		const updated = this.getServers().find((server) => server.id === id);
 
-		// a token put on the Hub's MCP server is the Hugging Face account's too
-		if (updated && updates.headers !== undefined) signInHuggingFaceAccountWithToken(updated);
+		if (!previous || !updated || !('headers' in updates)) return;
+
+		// the Hub's MCP server's token is the Hugging Face account's too: a changed one replaces it,
+		// a removed one signs the account out
+		if (bearerTokenOf(updated.headers)) signInHuggingFaceAccountWithToken(updated);
+		else signOutHuggingFaceAccountOf(previous);
 	}
 
 	/**
