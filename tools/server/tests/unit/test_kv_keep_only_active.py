@@ -55,6 +55,7 @@ LONG_PROMPT = (
 # idle slot cleared on launch should restore from cache-ram
 def test_clear_and_restore():
     global server
+    server.cache_idle_slots = True
     server.start()
     log = LogReader(server.log_path)
 
@@ -117,6 +118,7 @@ def test_clear_and_restore():
 ])
 def test_restore_under_cache_pressure(n_slots, n_ctx, cache_ram, n_tokens_a, n_tokens_b):
     global server
+    server.cache_idle_slots = True
     server.n_slots = n_slots
     server.n_ctx = n_ctx
     server.cache_ram = cache_ram
@@ -147,9 +149,11 @@ def test_restore_under_cache_pressure(n_slots, n_ctx, cache_ram, n_tokens_a, n_t
         assert res.body["timings"]["prompt_n"] <= len(prompt) - n_cached
 
 
-def test_disabled_with_flag():
+# with a unified KV cache, idle slots are not cached by default or with --no-cache-idle-slots
+@pytest.mark.parametrize("cache_idle_slots", [None, False])
+def test_disabled_with_flag(cache_idle_slots):
     global server
-    server.no_cache_idle_slots = True
+    server.cache_idle_slots = cache_idle_slots
     server.start()
 
     res = server.make_request("POST", "/completion", data={
@@ -190,7 +194,7 @@ def cache_n(prompt, id_slot):
 @pytest.mark.parametrize("cache_ram", [100, 0])
 def test_purge_saves_idle_slot(cache_ram):
     global server
-    server.no_cache_idle_slots = True  # idle slots keep their cells
+    server.cache_idle_slots = False  # idle slots keep their cells
     server.cache_ram = cache_ram
     server.start()
     log = LogReader(server.log_path)
@@ -209,7 +213,7 @@ def test_purge_saves_idle_slot(cache_ram):
 # with --no-cache-idle-slots, a restore that does not fit frees idle slots, each saved first, and is retried
 def test_restore_retry_frees_idle_slots():
     global server
-    server.no_cache_idle_slots = True
+    server.cache_idle_slots = False
     server.start()
 
     cache_n([100] * 300, 0)  # A on slot 0

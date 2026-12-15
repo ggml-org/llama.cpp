@@ -50,6 +50,7 @@ def test_rerank_skips_prompt_cache(kv_unified, tmp_path):
     server.n_slots = 2
     server.cache_ram = 100
     server.kv_unified = kv_unified
+    server.cache_idle_slots = True
     server.debug = True
     server.log_path = str(tmp_path / "server.log")
     server.start()
