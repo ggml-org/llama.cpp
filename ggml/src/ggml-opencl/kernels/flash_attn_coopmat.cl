@@ -3,6 +3,8 @@
 
 // Fused flash attention (Adreno 850) with cl_qcom_kernel_cooperative_matrix, DK = DV = 64, 128, 256 or 512
 // (-DDK=..; 128 when not given). O is DVW/64 accumulators of 64x64 per wave.
+// -DDR=80 / 96 / 112 (with DK = 128, f16 K/V): the head size is DR, on the DK = 128 tile. Q.K stops at DR;
+// the last 64-wide O accumulator starts at column DR - 64, overlapping the first, so V reads stay in the row.
 // One wave = 64 rows; lane r owns one (query token, head) row, so the online softmax is per lane.
 //
 //   F == 1 (prefill): dim 1 = head h, rows = 64 consecutive query tokens of that head.
@@ -29,6 +31,14 @@
 #if DK != 64 && DK != 128 && DK != 256 && DK != 512
 #error "flash_attn_coopmat: DK = DV = 64, 128, 256 or 512"
 #endif
+#ifndef DR
+#define DR DK
+#endif
+#if DR != DK && (DK != 128 || DR % 16 != 0 || DR < 64 || DR > 128)
+#error "flash_attn_coopmat: DR = 80, 96 or 112 needs DK = 128"
+#endif
+// first column of 64-wide O accumulator n
+#define VCOL(n) min(64 * (n), DR - 64)
 
 // DV split: NDV waves per 64 rows, each owning DVW of the output dims (dim 0 group NDV*w + part);
 // each computes the full S. FA_DV_SPLIT (DV = 256 prefill) uses 128; DV = 512 always splits.
@@ -126,7 +136,7 @@ inline half16 deq_half(global const char * p, int hf) {
 #else
 #define V_TILE(c)
 #define PV_LOAD_B(n, a, c) \
-            mat_b_t b##n = qcom_coop_mat_load(vr + (ulong)(c) * 16 * ldv + 64 * (n), CLK_COOPERATIVE_MATRIX_LAYOUT_ROW_MAJOR_QCOM, ldv);
+            mat_b_t b##n = qcom_coop_mat_load(vr + (ulong)(c) * 16 * ldv + VCOL(n), CLK_COOPERATIVE_MATRIX_LAYOUT_ROW_MAJOR_QCOM, ldv);
 #endif
 #define PV_FMA(n, a, c) \
             o##n = qcom_coop_mat_mulAdd(a, b##n, o##n, CLK_COOPERATIVE_MATRIX_OPERAND_NONE_QCOM);
@@ -140,10 +150,10 @@ inline half16 deq_half(global const char * p, int hf) {
             o##n = __builtin_astype(u.v, mat_c_t);
 #define O_STORE(n, x, y) \
         u.v = __builtin_astype(o##n, half4096); \
-        vstore16(convert_float16(u.s.h0) * il, 0, out + 64 * (n) +  0); \
-        vstore16(convert_float16(u.s.h1) * il, 0, out + 64 * (n) + 16); \
-        vstore16(convert_float16(u.s.h2) * il, 0, out + 64 * (n) + 32); \
-        vstore16(convert_float16(u.s.h3) * il, 0, out + 64 * (n) + 48);
+        vstore16(convert_float16(u.s.h0) * il, 0, out + VCOL(n) +  0); \
+        vstore16(convert_float16(u.s.h1) * il, 0, out + VCOL(n) + 16); \
+        vstore16(convert_float16(u.s.h2) * il, 0, out + VCOL(n) + 32); \
+        vstore16(convert_float16(u.s.h3) * il, 0, out + VCOL(n) + 48);
 
 inline float16 load_mask16(global const half * p) {
     ushort16 b = vload16(0, (global const ushort *) p);
@@ -200,7 +210,7 @@ kernel void kernel_fa_coopmat(
 #else
     // Q (pre-scaled, f16) in local memory, row = lane: keeping it as 8 A operands in registers spills
     local half q_lds[64 * Q_LD];
-    for (int kk = 0; kk < DK / 16; kk++) {
+    for (int kk = 0; kk < DR / 16; kk++) {
         vstore16(convert_half16(vload16(0, qr + kk * 16) * scale), 0, q_lds + Q_AT(lane, kk));
     }
     barrier(CLK_LOCAL_MEM_FENCE);
@@ -242,7 +252,7 @@ kernel void kernel_fa_coopmat(
             s = qcom_coop_mat_mulAdd(__builtin_astype(qk.v, mat_a_t), __builtin_astype(kv.v, mat_b_t), s, CLK_COOPERATIVE_MATRIX_OPERAND_NONE_QCOM);
         }
 #else
-        for (int kk = 0; kk < DK / 16; kk++) {
+        for (int kk = 0; kk < DR / 16; kk++) {
             a_row_t qk;
             qk.h = Q_A16(kk);
             mat_a_t a = __builtin_astype(qk.v, mat_a_t);
@@ -362,10 +372,10 @@ kernel void kernel_fa_coopmat(
                 const float c  = exp(m - mm);
                 il = c / (l * c + exp(sk - mm));
             }
-            out = dst + ((ulong)i * n_head + h) * DV;
+            out = dst + ((ulong)i * n_head + h) * DR;
         } else {
             const ulong pr = ((ulong)split * n_head + h) * n_q + i;
-            out = part_o + pr * DV;
+            out = part_o + pr * DR;
             part_ml[pr * 2 + 0] = m;
             part_ml[pr * 2 + 1] = l;
         }
@@ -406,7 +416,7 @@ kernel void kernel_fa_coopmat_reduce(
         const ulong pr = ((ulong)s * n_head + h) * n_q + i;
         const float w  = exp(part_ml[pr * 2] - M);
         L += w * part_ml[pr * 2 + 1];
-        O += w * part_o[pr * DV + d];
+        O += w * part_o[pr * DR + d];
     }
-    dst[((ulong)i * n_head + h) * DV + d] = L > 0.0f ? O / L : 0.0f;
+    dst[((ulong)i * n_head + h) * DR + d] = L > 0.0f ? O / L : 0.0f;
 }

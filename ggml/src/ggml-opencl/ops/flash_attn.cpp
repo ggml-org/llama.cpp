@@ -3697,10 +3697,20 @@ static bool ggml_cl_flash_attn_decompose_dispatch(
     return true;
 }
 
-// Fused coopmat flash attention (cl_qcom_kernel_cooperative_matrix, Adreno 850): DK = DV = 64, 128, 256 or 512,
-// f32 Q, f16 / q8_0 / q4_0 K and V (same type), f16 mask, no ALiBi / softcap, KV length a multiple of 64.
+// Fused coopmat flash attention (cl_qcom_kernel_cooperative_matrix, Adreno 850): DK = DV = 64, 128, 256 or 512
+// (80, 96, 112 with f16 K/V), f32 Q, f16 / q8_0 / q4_0 K and V (same type), f16 mask, no ALiBi / softcap,
+// KV length a multiple of 64.
 static int ggml_cl_fa_coopmat_hd_idx(int64_t d) {
-    return d == 64 ? 0 : d == 128 ? 1 : d == 256 ? 2 : d == 512 ? 3 : -1;
+    switch (d) {
+        case 64:  return 0;
+        case 128: return 1;
+        case 256: return 2;
+        case 512: return 3;
+        case 80:  return 4;
+        case 96:  return 5;
+        case 112: return 6;
+        default:  return -1;
+    }
 }
 
 static int ggml_cl_fa_coopmat_kv_idx(ggml_type t) {
@@ -3712,7 +3722,7 @@ bool ggml_cl_fa_coopmat_can_use(const ggml_backend_opencl_context * backend_ctx,
     const int ti = ggml_cl_fa_coopmat_kv_idx(op->src[1]->type);
     // kernels are built lazily (first buffer allocation), after supports_op is first asked:
     // gate on the device capability; ggml_cl_fa_coopmat_run checks that the kernel did build
-    if (!backend_ctx || !backend_ctx->fa_coopmat_possible || hi < 0 || ti < 0 ||
+    if (!backend_ctx || !backend_ctx->fa_coopmat_possible || hi < 0 || ti < 0 || (hi > 3 && ti != 0) ||
         (backend_ctx->kernels_loaded && backend_ctx->fa.fa_coopmat[ti][hi].plain == nullptr)) {
         return false;
     }
@@ -3885,7 +3895,7 @@ static void ggml_cl_fa_coopmat_run(ggml_backend_t backend, ggml_tensor * dst) {
         CL_CHECK(clSetKernelArg(kr, a++, sizeof(cl_ulong), &offs));
         CL_CHECK(clSetKernelArg(kr, a++, sizeof(cl_int), &has_sinks));
         size_t rgws[3] = { (size_t) hd, (size_t) n_head, (size_t) n_q };
-        size_t rlws[3] = { 64, 1, 1 };
+        size_t rlws[3] = { (size_t) (hd % 64 == 0 ? 64 : 16), 1, 1 };
         backend_ctx->enqueue_ndrange_kernel(kr, 3, rgws, rlws, dst);
     }
 }

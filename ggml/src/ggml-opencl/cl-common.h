@@ -341,6 +341,7 @@ struct ggml_opencl_fa_kernels {
     cl_uint compute_units = 0;
     // fused coopmat flash attention (Adreno 850), built in load_cl_kernels_coopmat
     // fused coopmat FA, one set per K/V type (f16, q8_0, q4_0) and head size DK = DV = 64, 128, 256, 512
+    // (+ 80, 96, 112 for f16)
     // (indices ggml_cl_fa_coopmat_kv_idx, ggml_cl_fa_coopmat_hd_idx)
     struct fa_coopmat_kernels {
         cl_kernel plain   = nullptr;
@@ -348,7 +349,7 @@ struct ggml_opencl_fa_kernels {
         cl_kernel reduce  = nullptr;
         cl_kernel prefill = nullptr;   // DV = 256 prefill: O dims split over two waves (FA_DV_SPLIT)
         int       ndv     = 1;         // waves per 64 rows of plain / sb (DV = 512 splits O over them)
-    } fa_coopmat[3][4];
+    } fa_coopmat[3][7];
     ggml_cl_buffer prealloc_fa_cm_part_o;
     ggml_cl_buffer prealloc_fa_cm_part_ml;
     // kv-head-coalesced vec decode
