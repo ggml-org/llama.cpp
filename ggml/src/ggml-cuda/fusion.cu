@@ -2412,20 +2412,16 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
             continue;
         }
 
-        // the fused kernels read an F32 bias (x_bias); MMVQ and MMVF also read a BF16 residual of a BF16 result (x_res)
+        // the fused kernels read an F32 bias; MMVQ and MMVF also read a BF16 bias (e.g. the residual) of a BF16 result
         // the kernels read the bias from memory, so the bias cannot be the matmul result
-        const bool is_x_res = bias_tensor->type == GGML_TYPE_BF16 && bias_op == GGML_OP_ADD &&
+        const bool bias_bf16 = bias_tensor->type == GGML_TYPE_BF16 && bias_op == GGML_OP_ADD &&
             mm_node->type == GGML_TYPE_BF16 && bias_node->type == GGML_TYPE_BF16;
-        if ((bias_tensor->type != GGML_TYPE_F32 && !is_x_res) || bias_tensor == mm_node) {
+        if ((bias_tensor->type != GGML_TYPE_F32 && !bias_bf16) || bias_tensor == mm_node) {
             continue;
         }
 
         ggml_cuda_mm_fusion_args_host fusion_data{};
-        if (is_x_res) {
-            fusion_data.x_res  = bias_tensor;
-        } else {
-            fusion_data.x_bias = bias_tensor;
-        }
+        fusion_data.x_bias = bias_tensor;
 
         // MMVF reads all of src1 while it writes the result
         if (ggml_cuda_should_fuse_mul_mat_vec_f(mm_node) && !ggml_cuda_tensors_overlap(bias_node, src1)) {

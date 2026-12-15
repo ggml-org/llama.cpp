@@ -3,8 +3,7 @@
 #include "common-context.cuh"
 
 struct ggml_cuda_mm_fusion_args_host {
-    const ggml_tensor * x_bias = nullptr;
-    const ggml_tensor * x_res = nullptr; // MMVQ and MMVF without ids: a residual with the type and layout of dst (F32 ones are x_bias)
+    const ggml_tensor * x_bias = nullptr; // F32, or BF16 for a BF16 result in MMVQ and MMVF without ids (e.g. the residual)
     const ggml_tensor * gate = nullptr;
     const ggml_tensor * gate_bias = nullptr;
     const ggml_tensor * x_scale = nullptr;
@@ -29,7 +28,7 @@ struct ggml_cuda_mm_fusion_args_device {
     const void * shared_gate = nullptr;
     void * shared_dst = nullptr; // of the type of dst
     uint32_t shared_stride_col_dst = 0;
-    const void * x_res = nullptr; // of the type of dst
+    ggml_type x_bias_type = GGML_TYPE_F32;
 };
 
 void ggml_cuda_op_mul_mat(ggml_backend_cuda_context & ctx, ggml_tensor * dst);

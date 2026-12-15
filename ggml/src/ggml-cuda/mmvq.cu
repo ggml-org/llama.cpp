@@ -832,7 +832,6 @@ static __global__ void mul_mat_vec_q(
 
     bool use_gate = false;
     bool use_bias = false;
-    bool use_res = false;
     bool use_gate_bias = false;
     bool use_scale = false;
     bool use_gate_scale = false;
@@ -847,7 +846,6 @@ static __global__ void mul_mat_vec_q(
     if constexpr (has_fusion) {
         use_gate      = fusion.gate      != nullptr;
         use_bias      = fusion.x_bias    != nullptr;
-        use_res       = fusion.x_res     != nullptr;
         use_gate_bias = fusion.gate_bias != nullptr && use_gate;
         vgate         = shared_expert ? fusion.shared_gate : fusion.gate;
         x_bias        = (const float *) fusion.x_bias;
@@ -874,10 +872,19 @@ static __global__ void mul_mat_vec_q(
         if (threadIdx.x < rows_per_cuda_block && threadIdx.y == 0 &&
             (rows_per_cuda_block == 1 || uint32_t(row0 + threadIdx.x) < stride_col_dst)) {
             if (use_bias) {
-                x_bias = x_bias + sample_dst * stride_sample_dst + channel_bias * stride_channel_dst + row0;
+                // an F32 bias, or a BF16 one of a BF16 result
+                if (fusion.x_bias_type == GGML_TYPE_BF16) {
+                    const nv_bfloat16 * x_bias_bf16 = (const nv_bfloat16 *) fusion.x_bias + sample_dst * stride_sample_dst + channel_bias * stride_channel_dst + row0;
 #pragma unroll
-                for (int j = 0; j < ncols_dst; ++j) {
-                    x_biases[j] = x_bias[j * stride_col_dst + threadIdx.x];
+                    for (int j = 0; j < ncols_dst; ++j) {
+                        x_biases[j] = ggml_cuda_cast<float>(x_bias_bf16[j * stride_col_dst + threadIdx.x]);
+                    }
+                } else {
+                    x_bias = x_bias + sample_dst * stride_sample_dst + channel_bias * stride_channel_dst + row0;
+#pragma unroll
+                    for (int j = 0; j < ncols_dst; ++j) {
+                        x_biases[j] = x_bias[j * stride_col_dst + threadIdx.x];
+                    }
                 }
             }
             if (use_gate_bias) {
@@ -1003,12 +1010,6 @@ static __global__ void mul_mat_vec_q(
                             result *= x_scales;
                         }
                         result += x_biases[j];
-                        if constexpr (!std::is_same_v<dst_t, float>) {
-                            if (use_res) {
-                                // x_res has the type and the layout of dst (F32 residuals are passed as x_bias)
-                                result += ggml_cuda_cast<float>(((const dst_t *) fusion.x_res + offset_dst)[j*stride_col_dst + i]);
-                            }
-                        }
                         if (use_gate) {
                             float gate_value = tmp_gate[j][i];
                             if constexpr (type == GGML_TYPE_NVFP4) {
@@ -1051,7 +1052,7 @@ static __global__ void mul_mat_vec_q(
     }
 
     if constexpr (!has_fusion) {
-        GGML_UNUSED_VARS(use_gate, use_bias, use_res, use_gate_bias, use_scale, use_gate_scale, active_glu, glu_limit, gate_bias, x_bias, x_scale, gate_scale, tmp_gate);
+        GGML_UNUSED_VARS(use_gate, use_bias, use_gate_bias, use_scale, use_gate_scale, active_glu, glu_limit, gate_bias, x_bias, x_scale, gate_scale, tmp_gate);
     }
     if constexpr (type != GGML_TYPE_NVFP4) {
         GGML_UNUSED_VARS(use_scale, use_gate_scale, x_scale, gate_scale, x_scales, gate_scales);
@@ -1249,7 +1250,7 @@ static void mul_mat_vec_q_switch_fusion(
         const dim3 & block_nums, const dim3 & block_dims, const int nbytes_shared,
         const uint32_t ids_stride, cudaStream_t stream) {
 
-    const bool has_fusion = fusion.gate != nullptr || fusion.x_bias != nullptr || fusion.x_res != nullptr || fusion.gate_bias != nullptr ||
+    const bool has_fusion = fusion.gate != nullptr || fusion.x_bias != nullptr || fusion.gate_bias != nullptr ||
                             fusion.x_scale != nullptr || fusion.gate_scale != nullptr;
     if constexpr (c_ncols_dst == 1) {
         if (has_fusion) {
@@ -1714,15 +1715,13 @@ void ggml_cuda_mul_mat_vec_q(
         }
 
         if (fusion->x_bias) {
-            GGML_ASSERT(fusion->x_bias->type == GGML_TYPE_F32);
+            // F32, or BF16 for a BF16 result without ids and gate (e.g. the residual of MUL_MAT + ADD)
+            GGML_ASSERT(fusion->x_bias->type == GGML_TYPE_F32 ||
+                (fusion->x_bias->type == GGML_TYPE_BF16 && dst->type == GGML_TYPE_BF16 && !ids && !fusion->gate));
             GGML_ASSERT(fusion->x_bias->ne[0] == dst->ne[0]);
             GGML_ASSERT(!ids || fusion->x_bias->ne[1] == src0->ne[2]);
-            fusion_local.x_bias = fusion->x_bias->data;
-        }
-        if (fusion->x_res) {
-            // the residual of MUL_MAT + ADD, read with the type and the layout of dst (F32 residuals are passed as x_bias)
-            GGML_ASSERT(dst->type != GGML_TYPE_F32 && !ids && !fusion->x_bias && !fusion->gate && ggml_are_same_layout(fusion->x_res, dst));
-            fusion_local.x_res = fusion->x_res->data;
+            fusion_local.x_bias      = fusion->x_bias->data;
+            fusion_local.x_bias_type = fusion->x_bias->type;
         }
         if (fusion->gate) {
             GGML_ASSERT(fusion->gate->type == src0->type && ggml_are_same_stride(fusion->gate, src0));
