@@ -82,11 +82,6 @@ static void tiled_run_microtile_scalar(const tiled_tile_src0 & src0, const tiled
 
 #if defined(__AVX512VNNI__) && defined(__AVX512VL__) && defined(__AVX512DQ__)
 
-// broadcast 4 bytes straight from memory: MSVC lowers _mm512_set1_epi32(*p) through a GPR
-static inline __m512i tiled_bcast32(const void * p) {
-    return _mm512_broadcastd_epi32(_mm_loadu_si32(p));
-}
-
 // VNNI microkernel
 // 8x16 band pass: 8 src0 rows (i0, i0+8) x 16 src1 cols (j0, j0+16)
 // Math: s1_acc += scales_s*raw_s, s2_acc += mins_s*bsums_s per subblock; the row result
@@ -157,7 +152,8 @@ static void tiled_run_micro_vnni_8x16(const tiled_tile_src0 & src0, const tiled_
             const int kg = kg0 + g;
             const __m512i codes = _mm512_load_si512((const __m512i *) (cbase + g * qk_stride));
             for (int t = 0; t < NUM_ROWS; t++) {
-                const __m512i u4b = tiled_bcast32(&src0.q[(i0 + t) * qk_stride + qk_off + kg * 4]);
+                // broadcast from memory: MSVC lowers _mm512_set1_epi32(*p) through a GPR
+                const __m512i u4b = _mm512_broadcastd_epi32(_mm_loadu_si32(&src0.q[(i0 + t) * qk_stride + qk_off + kg * 4]));
                 acc16[t] = _mm512_dpbusd_epi32(acc16[t], u4b, codes);
             }
         }
@@ -170,7 +166,7 @@ static void tiled_run_micro_vnni_8x16(const tiled_tile_src0 & src0, const tiled_
                 rawi = _mm512_sub_epi32(rawi, bias32);
             }
             s1_acc[t] = _mm512_add_epi32(s1_acc[t],
-                _mm512_mullo_epi32(rawi, tiled_bcast32(&src0.scales[ar * nb_stride + nb_off + s])));
+                _mm512_mullo_epi32(rawi, _mm512_broadcastd_epi32(_mm_loadu_si32(&src0.scales[ar * nb_stride + nb_off + s]))));
         }
     }
 
