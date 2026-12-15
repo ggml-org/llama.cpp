@@ -2093,12 +2093,12 @@ struct llama_moe_cache::impl {
         }
     }
 
-    // the devices that cache layers, if their compute buffer has no size limit
+    // the devices that cache host experts, if their compute buffer has no size limit
     // with a limit, all chunks are reallocated when one grows, and some backends give all buffers the same address, so borrow_prepare would not see that the banks are lost
     std::vector<ggml_backend_t> borrow_backends() const {
         std::vector<ggml_backend_t> res;
         for (size_t id = 0; id < devices.size(); ++id) {
-            if (std::none_of(groups.begin(), groups.end(), [&](const group & g) { return g.id == (int32_t) id && g.n_slots > 0; })) {
+            if (std::none_of(groups.begin(), groups.end(), [&](const group & g) { return g.id == (int32_t) id && g.host && g.n_slots > 0; })) {
                 continue;
             }
             if (ggml_backend_buft_get_max_size(devices[id].buft) != SIZE_MAX) {
@@ -2154,10 +2154,11 @@ struct llama_moe_cache::impl {
                 return std::any_of(layers[il].experts.begin(), layers[il].experts.end(), [&](const ggml_tensor * w) { return bindings.at(w).il != il; });
             });
         };
+        // experts outside host memory need the regular cache for every ubatch
         int32_t igs = -1;
         for (size_t ig = 0; ig < groups.size(); ++ig) {
             const group & g = groups[ig];
-            if (g.id == id && g.n_slots > 0 && g.layers.size() > 1 && !shared(g) && (igs < 0 || g.host_bytes > groups[igs].host_bytes)) {
+            if (g.id == id && g.host && g.n_slots > 0 && g.layers.size() > 1 && !shared(g) && (igs < 0 || g.host_bytes > groups[igs].host_bytes)) {
                 igs = (int32_t) ig;
             }
         }
@@ -2244,11 +2245,15 @@ struct llama_moe_cache::impl {
         borrow_create(id, size);
     }
 
+    bool borrow_active() const {
+        return std::any_of(devices.begin(), devices.end(), [](const device & d) { return d.borrow.ig >= 0; });
+    }
+
     // the banks are the first leafs of the graphs of small ubatches, so the graph allocator puts them at the start of the compute buffer
     // as outputs they are not overwritten within a graph, so they keep the experts from one small graph to the next
     void build_borrow(const llm_graph_context & g, bool decoder) {
         borrow_build = nullptr;
-        if (std::none_of(devices.begin(), devices.end(), [](const device & d) { return d.borrow.ig >= 0; })) {
+        if (!borrow_active()) {
             return;
         }
         auto inp = std::make_unique<borrow_input>(this);
@@ -2594,6 +2599,10 @@ void llama_moe_cache::borrow(ggml_backend_t backend, size_t size) {
     pimpl->borrow(backend, size);
 }
 
+bool llama_moe_cache::borrow_active() const {
+    return pimpl->borrow_active();
+}
+
 void llama_moe_cache::borrow_invalidate() {
     for (auto & d : pimpl->devices) {
         d.borrow.buf = nullptr;
@@ -2604,8 +2613,8 @@ void llama_moe_cache::build_borrow(const llm_graph_context & g, bool decoder) co
     pimpl->build_borrow(g, decoder);
 }
 
-llama_moe_cache_borrow_info llama_moe_cache::borrow_info(ggml_backend_dev_t dev) const {
-    llama_moe_cache_borrow_info res = {};
+llama_test_moe_cache_borrow_info llama_moe_cache::borrow_info(ggml_backend_dev_t dev) const {
+    llama_test_moe_cache_borrow_info res = {};
     res.n_tokens = pimpl->borrow_n_tokens;
     for (const auto & d : pimpl->devices) {
         if (ggml_backend_get_device(d.backend) != dev) {

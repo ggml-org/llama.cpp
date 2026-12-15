@@ -118,13 +118,13 @@ LLAMA_API llama_memory_breakdown llama_get_memory_breakdown(const struct llama_c
 
 // the MoE cache layers that a device keeps in its compute buffer while only small ubatches run
 // Useful for testing purposes.
-struct llama_moe_cache_borrow_info {
+struct llama_test_moe_cache_borrow_info {
     int32_t  n_layers; // 0 if none
     uint32_t n_tokens; // the ubatches of up to this many tokens keep them
     int64_t  n_fill;   // times they were filled
 };
 
-LLAMA_API llama_moe_cache_borrow_info llama_get_moe_cache_borrow_info(const struct llama_context * ctx, ggml_backend_dev_t dev);
+LLAMA_API llama_test_moe_cache_borrow_info llama_test_get_moe_cache_borrow_info(const struct llama_context * ctx, ggml_backend_dev_t dev);
 
 LLAMA_API std::vector<ggml_tensor *> llama_memory_get_tensors(const llama_memory_t mem);
 

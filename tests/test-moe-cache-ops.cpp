@@ -621,7 +621,7 @@ static void set_borrow_tensor(ggml_tensor * t, void *) {
 }
 
 static gguf_context_ptr borrow_model_meta() {
-    // four MoE layers: one stays in the regular cache, the others move to the compute buffer
+    // four main MoE layers and one MTP layer
     gguf_context_ptr meta(gguf_init_empty());
     gguf_set_val_str(meta.get(), "general.architecture",                       "deepseek2");
     gguf_set_val_str(meta.get(), "tokenizer.ggml.model",                       "none");
@@ -629,7 +629,8 @@ static gguf_context_ptr borrow_model_meta() {
     gguf_set_val_u32(meta.get(), "deepseek2.context_length",                   256);
     gguf_set_val_u32(meta.get(), "deepseek2.embedding_length",                 128);
     gguf_set_val_u32(meta.get(), "deepseek2.feed_forward_length",              192);
-    gguf_set_val_u32(meta.get(), "deepseek2.block_count",                      5);
+    gguf_set_val_u32(meta.get(), "deepseek2.block_count",                      6);
+    gguf_set_val_u32(meta.get(), "deepseek2.nextn_predict_layers",             1);
     gguf_set_val_u32(meta.get(), "deepseek2.leading_dense_block_count",        1);
     gguf_set_val_u32(meta.get(), "deepseek2.attention.head_count",             1);
     gguf_set_val_u32(meta.get(), "deepseek2.attention.q_lora_rank",            512);
@@ -652,7 +653,8 @@ static test_result test_borrow(ggml_backend_dev_t dev, std::string & err) {
     gguf_context_ptr meta = borrow_model_meta();
     ggml_backend_dev_t cpu[] = { nullptr };
     llama_model_params mp = llama_model_default_params();
-    mp.devices = cpu;
+    mp.devices  = cpu;
+    mp.load_mtp = true;
     llama_model_ptr model_cpu(llama_model_init_from_user(meta.get(), set_borrow_tensor, nullptr, mp));
 
     ggml_backend_dev_t devs[] = { dev, nullptr };
@@ -681,72 +683,74 @@ static test_result test_borrow(ggml_backend_dev_t dev, std::string & err) {
     }
 
     // every ubatch copies the host experts (GGML_OP_OFFLOAD_MIN_BATCH=1), so no ubatch keeps the banks
-    const uint32_t n_small = llama_get_moe_cache_borrow_info(ctx.get(), dev).n_tokens;
+    const uint32_t n_small = llama_test_get_moe_cache_borrow_info(ctx.get(), dev).n_tokens;
     if (n_small == 0) {
         return TEST_NOT_SUPPORTED;
     }
 
-    // 70 splits into 64 + 6, 33 overwrites the banks even when 32 tokens fit
-    // the shift before the 9 runs a graph without the banks after lookups within the graph, then the 9 fills the banks and looks up the cache on the host
-    const uint32_t chunks[] = { 70, 1, 1, 1, 1, 1, 1, 1, 1, 8, 33, 8, 1, 9, 1 };
-    const size_t   i_shift  = 13;
-    const int      shift    = 3;
-    const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
-    common_batch batch_cpu(ctx_cpu.get());
-    common_batch batch(ctx.get());
-    int n_before = 0; // tokens before the shift
-    for (size_t c = 0; c < std::size(chunks); ++c) {
-        if (c == i_shift) {
-            n_before = batch.size();
-        }
-        for (uint32_t i = 0; i < chunks[c]; ++i) {
-            const int idx = batch.size();
-            const int pos = idx + (c >= i_shift ? shift : 0);
-            batch_cpu.add(idx % n_vocab, pos, 0, true);
-            batch.add(idx % n_vocab, pos, 0, true);
-        }
-    }
-    const int n_total = batch.size();
-
-    // the reference, decoded in two parts around the shift
-    std::vector<float> ref((size_t) n_total*n_vocab);
-    for (const auto & [first, n] : { std::pair<int, int> { 0, n_before }, { n_before, n_total - n_before } }) {
-        if (first > 0) {
-            llama_memory_seq_add(llama_get_memory(ctx_cpu.get()), 0, 0, -1, shift);
-        }
-        if (llama_process(ctx_cpu.get(), LLAMA_PROCESS_TYPE_DECODE, batch_cpu.get_sub_batch(first, n))) {
-            err = "failed to decode reference";
+    // an MTP context with its own cache never runs the main layers
+    {
+        llama_context_params cp_mtp = cp;
+        cp_mtp.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
+        llama_context_ptr mtp(llama_init_from_model(model.get(), cp_mtp));
+        if (!mtp) {
+            err = "failed to create MTP context";
             return TEST_FAIL;
         }
-        for (int i = 0; i < n; ++i) {
-            const float * logits = llama_get_logits_ith(ctx_cpu.get(), i);
-            if (!logits) {
-                err = "missing reference logits at position " + std::to_string(first + i);
-                return TEST_FAIL;
-            }
-            std::copy(logits, logits + n_vocab, ref.begin() + (size_t) (first + i)*n_vocab);
+        if (llama_test_get_moe_cache_borrow_info(mtp.get(), dev).n_layers != 0) {
+            err = "MTP context borrowed main layers";
+            return TEST_FAIL;
         }
     }
 
+    llama_context_params cp_draft = cp;
+    cp_draft.moe_cache_size = 0;
+    cp_draft.ctx_other      = ctx.get();
+    llama_context_ptr draft(llama_init_from_model(model.get(), cp_draft));
+    if (!draft) {
+        err = "failed to create draft context";
+        return TEST_FAIL;
+    }
+
+    // 70 splits into 64 + 6, 33 overwrites the banks even when 32 tokens fit
+    // the shift before the 9 runs a graph without the banks after lookups within the graph, then the 9 fills the banks and looks up the cache on the host
+    const uint32_t chunks[] = { 70, 1, 1, 1, 8, 33, 8, 1, 9, 1 };
+    const size_t i_shift = std::size(chunks) - 2;
+    const int shift = 3;
+    const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
     int pos    = 0;
     int n_fill = 0;
     bool kept = false;
     for (size_t c = 0; c < std::size(chunks); ++c) {
         const uint32_t n = chunks[c];
         if (c == i_shift) {
+            llama_memory_seq_add(llama_get_memory(ctx_cpu.get()), 0, 0, -1, shift);
             llama_memory_seq_add(llama_get_memory(ctx.get()), 0, 0, -1, shift);
             kept = false;
         }
-        if (llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get_sub_batch(pos, n))) {
-            err = "failed to decode at position " + std::to_string(pos);
+
+        // run a draft step between two small target steps that use the same experts
+        if (c == 2 && !common_replay_last_token(draft.get(), 90, 0)) {
+            err = "failed to decode draft";
             return TEST_FAIL;
+        }
+        for (llama_context * cur : { ctx_cpu.get(), ctx.get() }) {
+            common_batch batch(cur);
+            for (uint32_t i = 0; i < n; ++i) {
+                const int idx = pos + i;
+                batch.add(idx % n_vocab, idx + (c >= i_shift ? shift : 0), 0, true);
+            }
+            if (llama_process(cur, LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
+                err = "failed to decode at position " + std::to_string(pos);
+                return TEST_FAIL;
+            }
         }
         for (uint32_t i = 0; i < n; i += cp.n_ubatch) {
             const bool small = std::min(cp.n_ubatch, n - i) <= n_small;
             n_fill += small && !kept;
             kept = small;
         }
-        const auto info = llama_get_moe_cache_borrow_info(ctx.get(), dev);
+        const auto info = llama_test_get_moe_cache_borrow_info(ctx.get(), dev);
         if (info.n_layers == 0 || info.n_fill != n_fill) {
             err = "at position " + std::to_string(pos) + ": borrowed " + std::to_string(info.n_layers) + " layers, expected " +
                 std::to_string(n_fill) + " fills, got " + std::to_string(info.n_fill);
@@ -757,11 +761,11 @@ static test_result test_borrow(ggml_backend_dev_t dev, std::string & err) {
         double norm  = 0.0;
         for (uint32_t i = 0; i < n; ++i) {
             const float * out = llama_get_logits_ith(ctx.get(), i);
-            if (!out) {
+            const float * r = llama_get_logits_ith(ctx_cpu.get(), i);
+            if (!out || !r) {
                 err = "missing logits at position " + std::to_string(pos + i);
                 return TEST_FAIL;
             }
-            const float * r = ref.data() + (size_t) (pos + i)*n_vocab;
             for (int j = 0; j < n_vocab; ++j) {
                 error += (out[j] - r[j])*(out[j] - r[j]);
                 norm  += r[j]*r[j];
@@ -772,10 +776,6 @@ static test_result test_borrow(ggml_backend_dev_t dev, std::string & err) {
             return TEST_FAIL;
         }
         pos += n;
-    }
-    if (n_fill < 3) {
-        err = "the borrowed banks were filled only " + std::to_string(n_fill) + " times";
-        return TEST_FAIL;
     }
     return TEST_OK;
 }

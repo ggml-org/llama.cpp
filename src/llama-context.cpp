@@ -901,6 +901,12 @@ llama_context * llama_context::sched_shared_parent() const {
         return nullptr;
     }
 
+    // a draft graph can overwrite the experts that the parent keeps between decode steps
+    if (parent->moe_cache && parent->moe_cache->borrow_active()) {
+        LLAMA_LOG_INFO("%s: the MoE cache uses the parent compute buffers, not sharing them\n", __func__);
+        return nullptr;
+    }
+
     {
         const char * env = getenv("LLAMA_SHARE_COMPUTE_BUFFERS");
         if (env && atoi(env) == 0) {
@@ -995,9 +1001,9 @@ void llama_context::sched_reserve() {
     resolve_fused_ops(mctx.get(), n_seqs);
 
     // the MoE cache borrows the part of the compute buffer that only the large ubatches use
-    // without memory, decode() runs only encoder graphs, which do not keep the banks
+    // only the main decoder uses the borrowed layers
     std::vector<std::pair<ggml_backend_t, size_t>> borrow_need;
-    if (sched_created && moe_cache && memory && !model.no_alloc() && !cparams.training) {
+    if (sched_created && !sched_child && moe_cache && memory && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && !model.no_alloc() && !cparams.training) {
         borrow_need = moe_cache_borrow_reserve(mctx.get());
     }
 
@@ -4429,8 +4435,8 @@ llama_memory_breakdown llama_context::memory_breakdown() const {
     return ret;
 }
 
-llama_moe_cache_borrow_info llama_context::moe_cache_borrow_info(ggml_backend_dev_t dev) const {
-    return moe_cache ? moe_cache->borrow_info(dev) : llama_moe_cache_borrow_info{};
+llama_test_moe_cache_borrow_info llama_context::moe_cache_borrow_info(ggml_backend_dev_t dev) const {
+    return moe_cache ? moe_cache->borrow_info(dev) : llama_test_moe_cache_borrow_info{};
 }
 
 //
@@ -5453,7 +5459,7 @@ llama_memory_breakdown llama_get_memory_breakdown(const struct llama_context * c
     return ctx->memory_breakdown();
 }
 
-llama_moe_cache_borrow_info llama_get_moe_cache_borrow_info(const struct llama_context * ctx, ggml_backend_dev_t dev) {
+llama_test_moe_cache_borrow_info llama_test_get_moe_cache_borrow_info(const struct llama_context * ctx, ggml_backend_dev_t dev) {
     return ctx->moe_cache_borrow_info(dev);
 }
 
