@@ -2343,6 +2343,45 @@ static int test_init_from_user_tensor_set(const size_t seed, const float stdev) 
         rc = 1;
     }
 
+    // 3. partial header (all blk.1.* removed): optional tensors of the unlisted layer are skipped,
+    //    required ones are still created, so the model stays structurally complete
+    gguf_context_ptr partial(gguf_init_empty());
+    gguf_set_kv(partial.get(), src.get());
+    std::set<std::string> partial_listed;
+    for (int64_t i = 0; i < gguf_get_n_tensors(src.get()); i++) {
+        const char * name = gguf_get_tensor_name(src.get(), i);
+        if (strncmp(name, "blk.1.", 6) == 0) {
+            continue;
+        }
+        gguf_add_tensor(partial.get(), ggml_get_tensor(ggml_ctx, name));
+        partial_listed.insert(name);
+    }
+    std::vector<std::string> created_partial;
+    if (!create(partial.get(), created_partial)) {
+        LOG_ERR("%s: model creation with a partial header failed\n", __func__);
+        rc = 1;
+    } else {
+        const std::set<std::string> created_partial_set(created_partial.begin(), created_partial.end());
+        for (const auto & n : partial_listed) {
+            if (!created_partial_set.count(n)) {
+                LOG_ERR("missing tensor: %s\n", n.c_str());
+                rc = 1;
+            }
+        }
+        // optional tensors of the unlisted layer must be skipped: .bias and k/v scale
+        for (const auto & n : created_partial_set) {
+            const bool is_optional = n.find(".bias") != std::string::npos || n.find("scale") != std::string::npos;
+            if (strncmp(n.c_str(), "blk.1.", 6) == 0 && is_optional) {
+                LOG_ERR("optional tensor of the unlisted layer was created: %s\n", n.c_str());
+                rc = 1;
+            }
+        }
+        if (!created_partial_set.count("blk.1.attn_q.weight")) {
+            LOG_ERR("required tensor of the unlisted layer was skipped: blk.1.attn_q.weight\n");
+            rc = 1;
+        }
+    }
+
     ggml_free(ggml_ctx);
     LOG("%s\n", rc == 0 ? "init-from-user tensor set: OK" : "init-from-user tensor set: FAIL");
     return rc;
