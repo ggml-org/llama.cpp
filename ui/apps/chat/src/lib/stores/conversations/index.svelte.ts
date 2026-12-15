@@ -38,6 +38,7 @@ import { toast } from 'svelte-sonner';
 class ConversationsStore implements ConversationsPreferencesHost {
 	/** Whether the store has been initialized */
 	isInitialized = $state(false);
+	switchingMode = $state(false);
 	/** Per-chat options (MCP overrides, reasoning effort, cwd), composed here. */
 	private _preferences = new ConversationPreferences(this);
 	/**
@@ -821,27 +822,30 @@ class ConversationsStore implements ConversationsPreferencesHost {
 	}
 
 	async selectMode(server: boolean) {
-		if (server === agentMode.server) return;
+		if (this.switchingMode || server === agentMode.server) return;
 
-		await this.openNewChat();
-
-		if (agentMode.server) {
-			serverSessions.client.close();
-			serverSessions.list([]);
-			serverSessions.disconnected();
-		}
-
-		if (!server) await MigrationService.runAllMigrations();
-
-		agentMode.select(server);
-
-		if (!agentMode.server) void groupsStore.initialize();
-
+		this.switchingMode = true;
 		try {
+			await this.openNewChat();
+
+			if (agentMode.server) {
+				serverSessions.client.close();
+				serverSessions.list([]);
+				serverSessions.disconnected();
+			}
+
+			if (!server) await MigrationService.runAllMigrations();
+
+			agentMode.select(server);
+
+			if (!agentMode.server) void groupsStore.initialize();
+
 			await this.loadConversations();
 			tabsStore.init(this.conversations.map((c) => c.id));
 		} catch (error) {
 			toast.error(String(error));
+		} finally {
+			this.switchingMode = false;
 		}
 	}
 

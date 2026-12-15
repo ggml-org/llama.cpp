@@ -77,7 +77,7 @@ export enum BuiltInTool {
 	BROWSER_GET_DATETIME = 'get_datetime',
 	BROWSER_READ_MEDIA = 'read_media',
 	BROWSER_RUN_JAVASCRIPT = 'run_javascript',
-	BROWSER_SEARCH_CHATS = 'search_chats',
+	BROWSER_SEARCH_CHATS = 'search_chat',
 	SERVER_BACKGROUND_TASK = 'background_task',
 	SERVER_EDIT_FILE = 'edit_file',
 	SERVER_EXEC_SHELL_COMMAND = 'exec_shell_command',

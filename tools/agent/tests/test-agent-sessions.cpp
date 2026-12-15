@@ -47,7 +47,22 @@ int main() {
     bool finish = false;
     inference.Post("/v1/chat/completions", [&](const httplib::Request & req, httplib::Response & res) {
         auto msgs = json::parse(req.body).at("messages");
-        if (msgs.back().at("content").is_array()) {
+        if (msgs.back().at("content") == "search") {
+            json calls = json::array({
+                {{"index", 0}, {"id", "search"}, {"type", "function"},
+                 {"function", {{"name", "search_chat"}, {"arguments", R"({"query":"ANSWER"})"}}}},
+                {{"index", 1}, {"id", "clock"}, {"type", "function"},
+                 {"function", {{"name", "get_datetime"}, {"arguments", "{}"}}}},
+            });
+            json chunk = {{"choices", {{{"delta", {{"tool_calls", calls}}}, {"finish_reason", "tool_calls"}}}}};
+            res.set_content("data: " + chunk.dump() + "\n\n", "text/event-stream");
+        } else if (msgs.back().at("role") == "tool") {
+            auto matches = json::parse(msgs.at(msgs.size() - 2).at("content").get<std::string>());
+            CHECK(matches.size() == 1 && matches[0]["excerpt"] == "new answer");
+            auto time = json::parse(msgs.back().at("content").get<std::string>());
+            CHECK(time.at("timezone") == "UTC" && time.at("result").get<std::string>().back() == 'Z');
+            res.set_content("data: {\"choices\":[{\"delta\":{\"content\":\"found\"}}]}\n\n", "text/event-stream");
+        } else if (msgs.back().at("content").is_array()) {
             CHECK(msgs.back()["content"][0]["image_url"]["url"] == "data:image/png;base64,AA==");
             json tool = {{"index", 0}, {"id", "call1"}, {"type", "function"},
                          {"function", {{"name", "write_file"}, {"arguments", R"({"path":"no","content":"test"})"}}}};
@@ -78,7 +93,7 @@ int main() {
     inference.wait_until_ready();
     agent_native_params params;
     params.base_url = "http://127.0.0.1:" + std::to_string(port);
-    params.tools = {"write_file"};
+    params.tools = {"write_file", "search_chat", "get_datetime"};
     params.cwd = dir.string();
     std::string id;
     std::string parent;
@@ -159,6 +174,12 @@ int main() {
         CHECK(records.size() == 3 && records[0]["seq"] == 3 && records[1]["seq"] == 4);
         CHECK(records[0]["parent"] == parent && records[1]["parent"] == parent);
         CHECK(records[2]["message"]["content"] == "new answer");
+        test_client reader{sessions};
+        auto current = reader.call("session.create", {{"title", "answer"}}).at("id");
+        reader.call("session.create", {{"system", "answer"}});
+        reader.call("session.subscribe", {{"session", current}});
+        reader.call("session.send", {{"session", current}, {"content", "search"}});
+        CHECK(reader.next("done").at("reason") == "complete");
     }
     inference.stop();
     listener.join();

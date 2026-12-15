@@ -962,20 +962,6 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
         params.kv_overrides.back().key[0] = 0;
     }
 
-    if (ctx_arg.ex == LLAMA_EXAMPLE_CLI && params.server_agent && params.server_base.empty()) {
-        if (params.server_tools.empty()) {
-            params.server_tools = {"all"};
-        } else if (params.server_tools.size() == 1 && params.server_tools.front() == "none") {
-            params.server_tools.clear();
-        }
-    }
-
-    const bool mcp_enabled = !params.mcp_servers_config.empty() || !params.mcp_servers_json.empty();
-    if (((params.server_agent && (!params.server_tools.empty() || mcp_enabled)) || params.ui_mcp_proxy) && !params.cors_origins_explicit) {
-        LOG_WRN("server tools, MCP servers or MCP proxy are enabled, using localhost as default CORS origin (change via --cors-origins)\n");
-        params.cors_origins = "localhost";
-    }
-
     // pad tensor_buft_overrides for llama_params_fit:
     const size_t ntbo = llama_max_tensor_buft_overrides();
     while (params.tensor_buft_overrides.size() < ntbo) {
@@ -3517,9 +3503,8 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         {"--tools"}, "TOOL1,TOOL2,...",
         ex == LLAMA_EXAMPLE_CLI ?
         "select built-in tools for local --agent sessions (default: all, use \"none\" to disable built-ins)" :
-        "experimental: enable built-in tools for the server-side agent (default: no tools)\n"
-        "specify \"all\" to enable all tools\n"
-        "available tools: read_file, file_glob_search, grep_search, exec_shell_command, background_task, write_file, edit_file, get_info\n"
+        "experimental: select built-in tools for the server-side agent (default: all, use \"none\" to disable built-ins)\n"
+        "available tools: read_file, file_glob_search, grep_search, exec_shell_command, background_task, write_file, edit_file, get_info, get_datetime, search_chat\n"
         "note: for security reasons, this will limit --cors-origins to localhost by default",
         [](common_params & params, const std::string & value) {
             params.server_tools = parse_csv_row(value);
@@ -3563,7 +3548,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         {"-ag", "--agent"},
         {"-no-ag", "--no-agent"},
         ex == LLAMA_EXAMPLE_CLI ? "use server-side agent sessions over /agent/ws (default: disabled)" :
-                                 "enable server-side agent sessions at /agent/ws (default: enabled, tools and MCP proxy are opt-in)",
+                                 "enable server-side agent sessions at /agent/ws (default: enabled with all built-in tools)",
         [](common_params & params, bool value) {
             params.server_agent = value;
         }

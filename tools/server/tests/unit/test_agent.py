@@ -42,13 +42,24 @@ def test_agent_default(server):
         sid = call(a, "create", system="hello")["id"]
         update = json.loads(b.recv(timeout=5))
         assert update["method"] == "session.updated" and update["params"]["id"] == sid
-        assert call(a, "tools", session=sid) == []
+        assert {t["definition"]["function"]["name"] for t in call(a, "tools", session=sid)} == {
+            "read_file", "file_glob_search", "grep_search", "exec_shell_command",
+            "background_task", "write_file", "edit_file", "get_info", "get_datetime", "search_chat",
+        }
         call(b, "subscribe", session=sid)
         msg = json.loads(b.recv(timeout=5))["params"]
         assert msg["type"] == "message" and msg["data"]["message"]["content"] == "hello"
         assert json.loads(b.recv(timeout=5))["params"]["type"] == "snapshot"
     with open_agent(server) as c:
         assert call(c, "list")[0]["id"] == sid
+
+
+def test_agent_no_tools(server):
+    server.server_tools = "none"
+    server.start()
+    with open_agent(server) as ws:
+        sid = call(ws, "create")["id"]
+        assert call(ws, "tools", session=sid) == []
 
 
 def test_agent_tools(server):

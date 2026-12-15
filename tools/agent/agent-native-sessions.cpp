@@ -2,6 +2,7 @@
 #include "file-lock.h"
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <condition_variable>
 #include <deque>
@@ -97,15 +98,18 @@ struct conversation {
     }
 
     // Keep only offsets and parent links while selecting a branch.
-    std::string history(const std::string & head, std::vector<std::string> & pending) const {
+    std::vector<std::streampos> branch_offsets(std::ifstream & in, const std::string & head,
+                                               const std::function<bool()> & stop = {}) const {
         struct node {
             std::string parent;
             std::streampos offset;
         };
         std::map<std::string, node> nodes;
-        std::ifstream in(log(), std::ios::binary);
         std::string line;
         for (uint64_t i = 0; i < meta.at("seq").get<uint64_t>(); ++i) {
+            if (stop && stop()) {
+                return {};
+            }
             auto offset = in.tellg();
             if (!std::getline(in, line)) {
                 throw std::runtime_error("incomplete session history");
@@ -122,6 +126,13 @@ struct conversation {
             branch.push_back(it->second.offset);
             id = it->second.parent;
         }
+        return branch;
+    }
+
+    std::string history(const std::string & head, std::vector<std::string> & pending) const {
+        std::ifstream in(log(), std::ios::binary);
+        const auto branch = branch_offsets(in, head);
+        std::string line;
         std::string messages = "[";
         for (auto it = branch.rbegin(); it != branch.rend(); ++it) {
             in.seekg(*it);
@@ -145,6 +156,56 @@ struct conversation {
             messages += message.dump();
         }
         return messages + "]";
+    }
+
+    json search(const std::string & query, const std::function<bool()> & stop) const {
+        auto match = [&](const std::string & text) {
+            auto it = std::search(text.begin(), text.end(), query.begin(), query.end(), [](unsigned char a, unsigned char b) {
+                return std::tolower(a) == std::tolower(b);
+            });
+            return it == text.end() ? std::string::npos : size_t(it - text.begin());
+        };
+        const auto & title = meta.at("title").get_ref<const std::string &>();
+        json result = {{"conv_id", meta.at("id")}, {"title", title.substr(0, 160)}, {"updated", meta.at("updated")}};
+        if (query.empty()) {
+            return result;
+        }
+        std::ifstream in(log(), std::ios::binary);
+        if (!in) {
+            return nullptr;
+        }
+        for (auto offset : branch_offsets(in, meta.at("head"), stop)) {
+            if (stop()) {
+                return nullptr;
+            }
+            in.seekg(offset);
+            std::string line;
+            std::getline(in, line);
+            auto record = json::parse(line);
+            const auto & message = record.at("message");
+            const auto & role = message.at("role");
+            if (record.at("synthetic") || (role != "user" && role != "assistant")) {
+                continue;
+            }
+            const auto & content = message.at("content");
+            std::string text;
+            if (content.is_string()) {
+                text = content.get<std::string>();
+            } else if (content.is_array()) {
+                for (const auto & part : content) {
+                    if (part.value("type", "") == "text") {
+                        text += part.at("text").get<std::string>();
+                    }
+                }
+            }
+            auto pos = match(text);
+            if (pos != std::string::npos) {
+                result["role"] = role;
+                result["excerpt"] = text.substr(pos > 100 ? pos - 100 : 0, 500);
+                return result;
+            }
+        }
+        return match(title) == std::string::npos ? json(nullptr) : result;
     }
 
     void recover() {
@@ -289,6 +350,32 @@ struct agent_native_sessions::impl {
             }
             s.recover();
         }
+    }
+
+    std::string search_chat(const std::string & current, const std::string & query, const std::function<bool()> & stop) {
+        std::vector<conversation> chats;
+        {
+            std::lock_guard<std::mutex> guard(mu);
+            for (const auto & pair : sessions) {
+                if (pair.first != current) {
+                    chats.push_back(pair.second);
+                }
+            }
+        }
+        std::sort(chats.begin(), chats.end(), [](const conversation & a, const conversation & b) {
+            return a.meta.at("updated") > b.meta.at("updated");
+        });
+        json results = json::array();
+        for (const auto & chat : chats) {
+            if (stop() || results.size() == 10) {
+                break;
+            }
+            auto found = chat.search(query, stop);
+            if (!found.is_null()) {
+                results.push_back(std::move(found));
+            }
+        }
+        return results.dump(-1, ' ', false, json::error_handler_t::replace);
     }
 
     void shutdown() {
@@ -615,7 +702,11 @@ json agent_native_sessions::request(client & peer, const std::string & method, c
             s.loading = true;
             guard.unlock();
             try {
-                auto live = std::make_unique<live_session>(p->params, s);
+                auto params = p->params;
+                params.search_chat = [this, id](const std::string & query, const std::function<bool()> & stop) {
+                    return p->search_chat(id, query, stop);
+                };
+                auto live = std::make_unique<live_session>(params, s);
                 guard.lock();
                 if (p->stopping || peer.closed) {
                     throw std::runtime_error("session client disconnected");

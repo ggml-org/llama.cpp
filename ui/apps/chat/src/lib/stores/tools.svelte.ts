@@ -10,6 +10,7 @@
 import {
 	DISABLED_TOOL_CATEGORIES_LOCALSTORAGE_KEY,
 	DISABLED_TOOL_KEYS_LOCALSTORAGE_KEY,
+	SEARCH_CHATS_TOOL_KEY,
 	TOOL_GROUP_LABELS
 } from '#lib/constants/index.ts';
 import { BuiltInTool, ServerToolType, ToolSource } from '#lib/enums/index.ts';
@@ -239,6 +240,9 @@ class ToolsStore {
 	 * are persisted, so the format must not change.
 	 */
 	getToolKey(source: ToolSource, name: string, groupId?: string): string {
+		if (source === ToolSource.BROWSER && name === BuiltInTool.BROWSER_SEARCH_CHATS && !groupId)
+			return SEARCH_CHATS_TOOL_KEY;
+
 		return groupId ? `${source}-${groupId}:${name}` : `${source}:${name}`;
 	}
 
