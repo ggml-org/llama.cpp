@@ -2121,13 +2121,15 @@ static bool ggml_vk_intel_alchemist(const vk_device& device) {
     return device->vendor_id == VK_VENDOR_ID_INTEL && device->architecture == INTEL_XE1 && id >= 0x5690 && id <= 0x56C2;
 }
 
-static bool ggml_vk_amd_large_tile_supported(const vk_device& device, ggml_type type = GGML_TYPE_COUNT) {
+static bool ggml_vk_amd_large_tile_supported(const vk_device& device, ggml_type type = GGML_TYPE_COUNT, bool is_int = false) {
     if (device->architecture == AMD_GCN) {
         if (device->driver_id != vk::DriverId::eMesaRadv) {
             return false;
         }
         // Select types by net prefill gain on RADV/Vega 20.
         switch (type) {
+            case GGML_TYPE_IQ2_S:
+                return is_int;
             case GGML_TYPE_COUNT: // Shader setup has no source type.
             case GGML_TYPE_IQ1_S:
             case GGML_TYPE_IQ1_M:
@@ -5899,7 +5901,8 @@ vk_device ggml_vk_get_device(size_t idx) {
             switch (device->vendor_id) {
 #ifndef GGML_VULKAN_RUN_TESTS
             case VK_VENDOR_ID_AMD:
-                device->mul_mat_l[i]    = ggml_vk_amd_large_tile_supported(device, (ggml_type) i);
+                device->mul_mat_l[i]     = ggml_vk_amd_large_tile_supported(device, (ggml_type) i, false);
+                device->mul_mat_l_int[i] = ggml_vk_amd_large_tile_supported(device, (ggml_type) i, true);
                 device->mul_mat_m[i]    = true;
                 device->mul_mat_s[i]    = true;
                 device->mul_mat_id_l[i] = false;
@@ -5911,6 +5914,7 @@ vk_device ggml_vk_get_device(size_t idx) {
                 // We only want to use l_warptile if coopmat is available
                 const bool use_l_warptile = (i == GGML_TYPE_BF16) ? (device->coopmat_bf16_support && device->coopmat_support) : device->coopmat_support;
                 device->mul_mat_l[i] = use_l_warptile;
+                device->mul_mat_l_int[i] = use_l_warptile;
                 device->mul_mat_id_l[i] = use_l_warptile;
                 device->mul_mat_m[i] = true;
                 device->mul_mat_s[i] = true;
@@ -5920,6 +5924,7 @@ vk_device ggml_vk_get_device(size_t idx) {
             }
             case VK_VENDOR_ID_APPLE:
                 device->mul_mat_l[i] = false;
+                device->mul_mat_l_int[i] = false;
                 device->mul_mat_m[i] = true;
                 device->mul_mat_s[i] = false;
                 device->mul_mat_id_l[i] = false;
@@ -5928,6 +5933,7 @@ vk_device ggml_vk_get_device(size_t idx) {
                 break;
             case VK_VENDOR_ID_QUALCOMM:
                 device->mul_mat_l[i] = false;
+                device->mul_mat_l_int[i] = false;
                 device->mul_mat_m[i] = true;
                 device->mul_mat_s[i] = !device->coopmat_support;
                 device->mul_mat_id_l[i] = false;
@@ -5936,6 +5942,7 @@ vk_device ggml_vk_get_device(size_t idx) {
                 break;
             case VK_VENDOR_ID_SAMSUNG:
                 device->mul_mat_l[i] = false;
+                device->mul_mat_l_int[i] = false;
                 device->mul_mat_m[i] = true;
                 device->mul_mat_s[i] = true;
                 device->mul_mat_id_l[i] = false;
@@ -5945,6 +5952,7 @@ vk_device ggml_vk_get_device(size_t idx) {
 #endif
             default:
                 device->mul_mat_l[i] = true;
+                device->mul_mat_l_int[i] = true;
                 device->mul_mat_m[i] = true;
                 device->mul_mat_s[i] = true;
                 device->mul_mat_id_l[i] = true;
@@ -5958,6 +5966,7 @@ vk_device ggml_vk_get_device(size_t idx) {
             // Check for Honeykrisp driver and force same configuration as the VK_VENDOR_ID_APPLE case.
             if (device->driver_id == vk::DriverId::eMesaHoneykrisp) {
                 device->mul_mat_l[i] = false;
+                device->mul_mat_l_int[i] = false;
                 device->mul_mat_m[i] = true;
                 device->mul_mat_s[i] = false;
                 device->mul_mat_id_l[i] = false;
@@ -5966,7 +5975,6 @@ vk_device ggml_vk_get_device(size_t idx) {
             }
 #endif
 
-            device->mul_mat_l_int[i]    = device->mul_mat_l[i];
             device->mul_mat_m_int[i]    = device->mul_mat_m[i];
             device->mul_mat_s_int[i]    = device->mul_mat_s[i];
             device->mul_mat_id_l_int[i] = device->mul_mat_id_l[i];
