@@ -76,7 +76,7 @@ LLAMA_API bool llama_quant_tensor_allows_quantization(
         const ggml_tensor * tensor);
 
 // The type that target_bpw_type() uses for this tensor
-LLAMA_API ggml_type llama_quant_compatible_type(const ggml_tensor * tensor, ggml_type type);
+LLAMA_API ggml_type llama_quant_can_quantize_to(const ggml_tensor * tensor, ggml_type type);
 
 // Compute quantization type assignments for a list of tensors.
 // All tensors should be quantizable (use llama_quant_tensor_allows_quantization to filter).

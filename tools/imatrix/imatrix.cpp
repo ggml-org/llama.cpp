@@ -1988,7 +1988,7 @@ static bool probe_tensors(llama_context * ctx, const common_params & params, int
                 continue;
             }
 
-            const ggml_type type = llama_quant_compatible_type(mt, GGML_TYPE_Q2_K);
+            const ggml_type type = llama_quant_can_quantize_to(mt, GGML_TYPE_Q2_K);
             if (type == GGML_TYPE_F16) {
                 LOG_INF("%s: skipping %s, its rows fit no quantized type\n", __func__, name.c_str());
                 continue;

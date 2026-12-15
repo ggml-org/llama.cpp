@@ -4034,7 +4034,7 @@ bool llama_quant_tensor_allows_quantization(const quantize_state_impl * qs, cons
     return tensor_allows_quantization(qs->params, qs->model.arch, tensor);
 }
 
-ggml_type llama_quant_compatible_type(const ggml_tensor * tensor, ggml_type type) {
+ggml_type llama_quant_can_quantize_to(const ggml_tensor * tensor, ggml_type type) {
     return compatible_type_for(tensor, type);
 }
 
