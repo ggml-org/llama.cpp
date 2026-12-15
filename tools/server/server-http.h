@@ -76,8 +76,8 @@ struct server_http_context {
 
     // websocket connection, see ws()
     struct ws_conn {
-        // blocking read, returns 1 for a text message, 2 for a binary message, 0 when the connection is closed
-        virtual int  read(std::string & msg) = 0;
+        // 1 for text, 2 for binary, 0 on close, -1 on timeout
+        virtual int  read(std::string & msg, int timeout_ms = 0) = 0;
         // thread-safe, can be called while another thread is in read()
         virtual bool send(const std::string & msg) = 0;
         virtual bool send_binary(const std::string & msg) = 0;

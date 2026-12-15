@@ -51,12 +51,13 @@ else()
     find_package(Threads REQUIRED)
 
     add_library(agent-native STATIC agent-native.cpp agent-native-mcp.cpp agent-native-sessions.cpp)
+    set_target_properties(agent-core agent-native PROPERTIES POSITION_INDEPENDENT_CODE ON)
     target_link_libraries(agent-native PUBLIC agent-core Threads::Threads cpp-httplib PRIVATE llama-common)
 
     if (CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
         add_executable(agent-demo agent-demo.cpp)
         target_include_directories(agent-demo PRIVATE ../cli)
-        target_link_libraries(agent-demo PRIVATE agent-native llama-server-impl)
+        target_link_libraries(agent-demo PRIVATE llama-server-impl agent-native)
     endif()
 
     if (LLAMA_SUBPROCESS)
