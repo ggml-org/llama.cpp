@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstring>
 #include <random>
+#include <tuple>
 #include <utility>
 
 
@@ -2002,6 +2003,25 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
     for (int64_t nr2 : {8, 16, 32}) {
         test_cases.emplace_back(new test_out_prod(GGML_TYPE_F32, GGML_TYPE_F32,
                                                   256, 16, 16, {1, 1}, {nr2, 1}));
+    }
+
+
+    // iq4_nl mat-vec: m > 8192 takes the small-workgroup path on Intel, and m = 9218
+    // leaves a short last row group (m % 4 != 0). n spans the 2x-unroll, B-hoist, and unhoisted paths.
+    // Only f32 activations are checked: the CPU reference does not support
+    // iq4_nl weights with f16 src1.
+    for (int64_t m : {9216, 9218}) {
+        for (int64_t n : {1, 5, 8}) {
+            test_cases.emplace_back(new test_mul_mat(GGML_TYPE_IQ4_NL, GGML_TYPE_F32, m, n, 2560, {1, 1}, {1, 1}));
+        }
+    }
+
+    // Small shapes: exercise the tail (no full 2x iteration) and the b_slice hoist
+    // boundary (NUM_COLS <= 5) with a column count that is not a multiple of 4.
+    for (const auto & c : std::vector<std::tuple<int64_t, int64_t, int64_t>>{
+            {64, 1, 96}, {64, 2, 96}, {64, 2, 224}, {64, 5, 224}}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_IQ4_NL, GGML_TYPE_F32,
+            std::get<0>(c), std::get<1>(c), std::get<2>(c), {1, 1}, {1, 1}));
     }
 }
 #ifdef _MSC_VER
