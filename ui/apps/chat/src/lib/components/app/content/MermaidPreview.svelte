@@ -1,6 +1,7 @@
 <script lang="ts">
 	import MermaidPreviewControls from './MermaidPreviewControls.svelte';
-	import { SVG } from '#lib/constants/index.ts';
+	import { SVG } from '@ggml-org/llama-ui/markdown';
+	import { mountSvgShadow } from '@ggml-org/llama-ui/markdown';
 	import {
 		DIAGRAM_ZOOM_FACTOR,
 		type DiagramView,
@@ -9,7 +10,6 @@
 		zoomAt,
 		zoomAtCenter
 	} from '#lib/utils/diagram-viewport.ts';
-	import { mountSvgShadow } from '#lib/utils/svg-shadow.ts';
 	import { SvelteMap } from 'svelte/reactivity';
 
 	interface Props {

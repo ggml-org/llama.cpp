@@ -54,6 +54,10 @@
 			"types": "./dist/components/models/index.d.ts",
 			"svelte": "./dist/components/models/index.js"
 		},
+		"./markdown": {
+			"types": "./dist/markdown/index.d.ts",
+			"svelte": "./dist/markdown/index.js"
+		},
 		"./voice": {
 			"types": "./dist/components/voice/index.d.ts",
 			"svelte": "./dist/components/voice/index.js"
@@ -73,7 +77,7 @@
 		"build": "vp build && npm run prepack",
 		"preview": "vp preview",
 		"prepare": "svelte-kit sync || echo ''",
-		"prepack": "svelte-kit sync && svelte-package && publint",
+		"prepack": "svelte-kit sync && svelte-package && node scripts/rewrite-lib-imports.mjs && publint",
 		"check": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json",
 		"check:watch": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json --watch",
 		"test:unit": "vp test",
@@ -98,7 +102,6 @@
 		"@types/node": "24.19.2",
 		"@vitest/browser-playwright": "5.0.5",
 		"@vitest/coverage-v8": "5.0.5",
-		"mdsvex": "1.2.0",
 		"mode-watcher": "1.1.0",
 		"playwright": "1.64.1",
 		"publint": "0.3.25",
@@ -128,8 +131,19 @@
 		"@lucide/svelte": "1.46.0",
 		"bits-ui": "2.18.1",
 		"clsx": "2.1.1",
+		"@mdsvex/parse": "1.2.0",
+		"@types/hast": "3.0.5",
+		"dompurify": "3.4.17",
+		"hast-util-from-html-isomorphic": "2.0.0",
 		"highlight.js": "11.11.1",
 		"lowlight": "3.3.0",
+		"mdsvex": "1.2.0",
+		"pele": "1.13.0",
+		"rehype-katex": "7.0.1",
+		"rehype-stringify": "10.0.1",
+		"unified": "11.0.5",
+		"unist-util-visit": "5.1.0",
+		"unist-util-visit-parents": "6.1.0",
 		"@ggml-org/llama-brand": "0.1.0",
 		"tailwind-merge": "3.7.0",
 		"tailwind-variants": "3.3.1",
