@@ -27,6 +27,9 @@ set(GGML_HRX_KERNEL_LIBS
     motifs/wmma.loom
     motifs/get_rows.loom
     motifs/float.loom
+    motifs/kq.loom
+    motifs/q6_k.loom
+    motifs/q8_0.loom
 )
 
 # The device architectures. Each one gets a .loomb file of its target records. The names must match the loom_target values in ggml-hrx-arch.cpp.

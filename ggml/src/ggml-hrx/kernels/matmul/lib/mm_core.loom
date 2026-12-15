@@ -1,5 +1,5 @@
-// Weight types: 0 = F32, 1 = F16, 2 = Q4_0, 3 = BF16.
-// Weight units are 16-bit halves for Q4_0. Other types use elements.
+// Weight types: 0 = F32, 1 = F16, 2 = Q4_0, 3 = BF16, 4 = Q8_0, 5 = Q5_K, 6 = Q6_K, 7 = Q4_K.
+// Weight units are 32-bit words for Q4_K and Q5_K, and 16-bit halves for Q4_0, Q8_0 and Q6_K. Other types use elements.
 
 template.decl @ggml.weight.element(%wtype: index, %weight: buffer, %w_span: index, %index: index) -> (f32)
 
