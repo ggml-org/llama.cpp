@@ -25,18 +25,27 @@ runs:
     - name: Install Hugging Face Hub CLI
       shell: bash
       run: |
-        python3 -m venv .venv-hf
-        .venv-hf/bin/pip install -U huggingface_hub[hf_xet]==1.28.0
+        # python3 is not available on Windows (or is a Store stub or another program), so check that it runs Python
+        if [ "$(python3 -c 'print(42)' 2> /dev/null)" = "42" ]; then PY=python3; else PY=python; fi
+        $PY -m venv .venv-hf
+        source .venv-hf/bin/activate 2> /dev/null || source .venv-hf/Scripts/activate
+        python -m pip install -U huggingface_hub[hf_xet]==1.28.0
 
     - name: Restore ccache from buckets
       if: ${{ inputs.save != 'true' }}
       shell: bash
       run: |
         set +e -uo pipefail
-        source .venv-hf/bin/activate
-        CCACHE_DIR=$(ccache -k cache_dir)
+        source .venv-hf/bin/activate 2> /dev/null || source .venv-hf/Scripts/activate
+        CCACHE_DIR=$(ccache -k cache_dir | tr -d '\r')
+        # Windows: convert C:\... to a path usable by bash and tar
+        if command -v cygpath &> /dev/null; then CCACHE_DIR=$(cygpath -u "$CCACHE_DIR"); fi
         if [[ -d "$CCACHE_DIR" ]]; then
-            CACHE_PATH=$(hf buckets list "hf://buckets/${{ inputs.hf_bucket }}/${{ inputs.folder }}" --json | jq -r '[.[] | select(.type == "file") | select(.path | startswith("${{ inputs.folder }}/${{ inputs.key }}") and endswith(".tar.gz"))] | sort_by(.path) | last | .path // ""')
+            if command -v jq &> /dev/null; then
+                CACHE_PATH=$(hf buckets list "hf://buckets/${{ inputs.hf_bucket }}/${{ inputs.folder }}" --json | jq -r '[.[] | select(.type == "file") | select(.path | startswith("${{ inputs.folder }}/${{ inputs.key }}") and endswith(".tar.gz"))] | sort_by(.path) | last | .path // ""')
+            else
+                CACHE_PATH=$(hf buckets list "hf://buckets/${{ inputs.hf_bucket }}/${{ inputs.folder }}" --json | python -c 'import json, sys; c = sorted(x["path"] for x in json.load(sys.stdin) if x.get("type") == "file" and x["path"].startswith(sys.argv[1]) and x["path"].endswith(".tar.gz")); print(c[-1] if c else "")' "${{ inputs.folder }}/${{ inputs.key }}" | tr -d '\r')
+            fi
             if [[ -n "$CACHE_PATH" ]]; then
                 echo "Restoring ccache from '$CACHE_PATH'."
                 hf buckets cp "hf://buckets/${{ inputs.hf_bucket }}/$CACHE_PATH" ccache_bucket.tar.gz
@@ -60,8 +69,10 @@ runs:
       run: |
         if [[ -n "$HF_TOKEN" ]]; then
             set +e -uo pipefail
-            source .venv-hf/bin/activate
-            CCACHE_DIR=$(ccache -k cache_dir)
+            source .venv-hf/bin/activate 2> /dev/null || source .venv-hf/Scripts/activate
+            CCACHE_DIR=$(ccache -k cache_dir | tr -d '\r')
+            # Windows: convert C:\... to a path usable by bash and tar
+            if command -v cygpath &> /dev/null; then CCACHE_DIR=$(cygpath -u "$CCACHE_DIR"); fi
             if [[ -d "$CCACHE_DIR" ]]; then
                 ccache -s
                 if [[ -n "${{ inputs.evict-old-files }}" ]]; then

@@ -2,5 +2,7 @@
 --extra-index-url https://download.pytorch.org/whl/cpu
 
 ## Embedding Gemma requires PyTorch 2.6.0 or later, bumped to 2.11.0 for compatibility
-torch==2.11.0; python_version < "3.15"
+# Windows ARM64 has no torch 2.11.0 wheel
+torch==2.11.0; python_version < "3.15" and (sys_platform != "win32" or platform_machine != "ARM64")
+torch==2.12.0; python_version < "3.15" and sys_platform == "win32" and platform_machine == "ARM64"
 torch==2.15.0; python_version >= "3.15"
