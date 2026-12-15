@@ -2591,15 +2591,16 @@ void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0, const 
                                          : (backend_ctx->adreno_dp4a_moe(backend_ctx->mul_mat_id.kernel_gemm_moe_q4_k_f32_ns_coopmat));
                     // dot prod has to be available
                     use_moe_dp4a = backend_ctx->has_integer_dot && use_moe_dp4a;
-                    // The two-rows-per-lane dp4a build runs where it applies, then the bin kernel. The
-                    // prebuilt q4_K dp4a GEMM loses to the two-rows-per-lane build on the X2-90, so it
-                    // is opt-in: GGML_OPENCL_MOE_Q4K_DP4A_BIN=1.
+                    // The two-rows-per-lane dp4a build runs where it applies (128 | ne01), else the prebuilt
+                    // q4_K dp4a GEMM, else the bin kernel. The prebuilt dp4a GEMM loses to the two-rows-per-lane
+                    // build on the X2-90; GGML_OPENCL_MOE_Q4K_DP4A_BIN=1 takes it for every shape.
                     static const bool q4k_dp4a_bin_env = []{
                         const char * e = getenv("GGML_OPENCL_MOE_Q4K_DP4A_BIN");
                         return e != nullptr && atoi(e) != 0;
                     }();
-                    const bool q4k_dp4a_bin_ok = q4k_dp4a_bin_env && backend_ctx->mul_mat_id.kernel_gemm_moe_q4_k_q8_1_dp4a_bin != nullptr;
-                    const bool q4k_rb2_ok = !q4k_dp4a_bin_ok && backend_ctx->mul_mat_id.kernel_gemm_moe_q4_k_q8_1_dp4a_rb2 != nullptr && (ne01 % 128) == 0;
+                    const bool q4k_rb2_fits    = backend_ctx->mul_mat_id.kernel_gemm_moe_q4_k_q8_1_dp4a_rb2 != nullptr && (ne01 % 128) == 0;
+                    const bool q4k_dp4a_bin_ok = (q4k_dp4a_bin_env || !q4k_rb2_fits) && backend_ctx->mul_mat_id.kernel_gemm_moe_q4_k_q8_1_dp4a_bin != nullptr;
+                    const bool q4k_rb2_ok      = !q4k_dp4a_bin_ok && q4k_rb2_fits;
                     if (q4k_moe_dp4a_env == nullptr && !q4k_dp4a_bin_ok) {
                         use_moe_dp4a = use_moe_dp4a && (backend_ctx->mul_mat_id.kernel_gemm_moe_q4_k_f32_ns_bin == nullptr || q4k_rb2_ok);
                     }
