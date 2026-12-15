@@ -2,6 +2,7 @@
 #include "common.h"
 
 #include <cmath>
+#include <limits>
 #include <map>
 #include <stdexcept>
 #include <string>
@@ -40,8 +41,9 @@ class common_chat_schema_builder {
             return def;
         }
         const common_json & value = schema.at(key);
-        if (!value.is_number_integer() || value.get<int>() < 0) {
-            fail(path, key + " must be a non-negative integer");
+        // Negative integers also exceed INT_MAX when converted to uint64_t.
+        if (!value.is_number_integer() || value.get<uint64_t>() > std::numeric_limits<int>::max()) {
+            fail(path, key + " must be a non-negative integer no greater than " + std::to_string(std::numeric_limits<int>::max()));
         }
         return value.get<int>();
     }

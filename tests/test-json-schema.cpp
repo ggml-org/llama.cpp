@@ -115,6 +115,11 @@ static void test_string(testing & t) {
         t.assert_equal("max_length", 8, s.max_length);
     });
 
+    t.test("largest supported length", [](testing & t) {
+        auto doc = parse(R"({"maxLength": 2147483647})");
+        t.assert_equal("max_length", 2147483647, root<common_chat_schema_string>(t, doc).max_length);
+    });
+
     t.test("formats", [](testing & t) {
         auto expect = [&](const char * format, common_chat_schema::string_format expected) {
             auto doc = parse(std::string(R"({"type": "string", "format": ")") + format + "\"}");
@@ -486,6 +491,13 @@ static void test_errors(testing & t) {
         assert_error(t, R"({"oneOf": []})", "#/oneOf: must not be empty");
         assert_error(t, R"({"anyOf": {}})", "#/anyOf: must be an array of schemas");
         assert_error(t, R"({"anyOf": [{"type": "string"}, {"items": {"type": "x"}}]})", "#/anyOf/1/items: unrecognized type x");
+    });
+
+    t.test("counts outside the int range", [](testing & t) {
+        assert_error(t, R"({"minLength": -4294967296})", "#: minLength must be a non-negative integer");
+        assert_error(t, R"({"maxLength": 4294967298})", "#: maxLength must be a non-negative integer");
+        assert_error(t, R"({"type": "array", "minItems": 4294967296})", "#: minItems must be a non-negative integer");
+        assert_error(t, R"({"items": {"type": "array", "maxItems": 9223372036854775809}})", "#/items: maxItems must be a non-negative integer");
     });
 
     t.test("keywords", [](testing & t) {
