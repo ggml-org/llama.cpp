@@ -140,12 +140,14 @@ def test_service_spawn_with_args():
     args = item["status"]["args"]
     assert args[args.index("--ctx-size") + 1] == "256"
 
-    # a request without a model is refused, even with one model running
-    res = server.make_request("POST", "/v1/chat/completions", data={
-        "max_tokens": 8,
-        "messages": [{"role": "user", "content": "hello"}],
-    })
-    assert res.status_code == 400
+    # with one spawned model running, a request without a model or with a placeholder name reaches it
+    for data in ({}, {"model": "gpt-4o"}):
+        res = server.make_request("POST", "/v1/chat/completions", data={
+            **data,
+            "max_tokens": 8,
+            "messages": [{"role": "user", "content": "hello"}],
+        })
+        assert res.status_code == 200
 
     # the alias routes to it
     res = server.make_request("POST", "/v1/chat/completions", data={
@@ -351,18 +353,20 @@ def test_llama_serve_through_service():
             line = proc.stdout.readline()
             assert line, f"llama serve ended early: {out}"
             out += line
-        assert "managed by the llama service" in out
+        assert "loading model" in out
+        assert "is ready on" in out
 
         server.service_sock = os.path.join(config_dir, "llama.cpp", "service.sock")
         assert _wait_for_status(MODEL, {"loaded"}) == "loaded"
         assert _model(MODEL)["source"] == "spawned"
 
-        # Ctrl+C unloads the model, the service keeps running
+        # Ctrl+C releases the model, and a service started by llama serve stops with its last terminal
         proc.send_signal(signal.SIGINT)
         assert proc.wait(timeout=30) == 0
-        assert _model(MODEL)["status"]["value"] == "unloaded"
-        res = server.make_sock_request("GET", "/service/status")
-        assert res.status_code == 200
+        deadline = time.time() + 30
+        while subprocess.run([llama, "service", "status"], env=env, stdout=subprocess.DEVNULL).returncode == 0:
+            assert time.time() < deadline, "the service did not stop with its last terminal"
+            time.sleep(0.2)
     finally:
         if proc.poll() is None:
             proc.kill()

@@ -2354,12 +2354,33 @@ static void res_err(std::unique_ptr<server_http_res> & res, const json & error_d
     res->data = safe_json_to_str({{ "error", error_data }});
 }
 
+// the model started by 'llama serve' when it is the only one running, so that a client sending no name or a
+// placeholder (gpt-4o, default) reaches it as with a single-model server
+static std::optional<server_model_meta> router_only_spawned(server_models & models) {
+    std::optional<server_model_meta> only;
+    for (const auto & meta : models.get_all_meta()) {
+        if (meta.is_spawned() && meta.is_running()) {
+            if (only.has_value()) {
+                return std::nullopt;
+            }
+            only = meta;
+        }
+    }
+    return only;
+}
+
 static bool router_validate_model(std::string & name, server_models & models, bool models_autoload, std::unique_ptr<server_http_res> & res) {
-    if (name.empty()) {
+    auto meta = name.empty() ? std::nullopt : models.get_meta(name);
+    if (!meta.has_value()) {
+        meta = router_only_spawned(models);
+        if (meta.has_value()) {
+            SRV_DBG("model '%s' not found, using the only spawned model '%s'\n", name.c_str(), meta->name.c_str());
+        }
+    }
+    if (name.empty() && !meta.has_value()) {
         res_err(res, format_error_response("model name is missing from the request", ERROR_TYPE_INVALID_REQUEST));
         return false;
     }
-    auto meta = models.get_meta(name);
     if (!meta.has_value()) {
         res_err(res, format_error_response(string_format("model '%s' not found", name.c_str()), ERROR_TYPE_INVALID_REQUEST));
         return false;
