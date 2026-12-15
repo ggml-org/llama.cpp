@@ -274,7 +274,7 @@ f16vec4 dequantFuncTQ1_0_v(const in decodeBufTQ1_0 bl, const in uint blockCoords
     return v;
 }
 
-layout(buffer_reference, std430, buffer_reference_align = 2) buffer decodeBufPTQ1_0 {
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer decodeBufPTQ1_0 {
    readonly block_ptq1_0 block;
 };
 
