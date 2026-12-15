@@ -1,0 +1,133 @@
+#version 450
+
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+
+#include "mul_mat_vec_base.glsl"
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+FLOAT_TYPE temp[NUM_COLS][NUM_ROWS];
+
+// One invocation owns 8 elements (two vec4 of B) for every NUM_COLS.
+// Fixing TPB=4 avoids the duplicated A reads and the extra per-block scale FMA
+// of the TPB=8 path, at the cost of a larger per-thread B slice.
+const uint TPB = 4;
+
+FLOAT_TYPE iq4nl(uint q) {
+    return FLOAT_TYPE(kvalues_iq4nl[q]);
+}
+
+// Block layout: d (fp16) followed by qs[16]. Byte j carries element j in its low
+// nibble and element j+16 in its high nibble. The block is 18 bytes, so qs is only
+// 2-byte aligned. With TPB=4, invocation itid owns the 4 bytes
+// qs[4*itid .. 4*itid+3]: low nibbles are elements 4*itid..4*itid+3, high
+// nibbles are elements 16+4*itid..16+4*itid+3. The 8-bit view keeps every
+// load naturally aligned to the 2-byte block alignment.
+void calc_superblock(const uint a_offset, const uint b_offset, const uint itid, const uint i,
+                     const uint num_blocks_per_row, const uint first_row, const uint num_rows) {
+    const uint y_idx = i * QUANT_K;
+
+    uint ibi = a_offset + first_row * num_blocks_per_row + i;
+    // Hoist the B slice out of the row loop for small NUM_COLS: the same
+    // 2*NUM_COLS vec4 of B are reused for every row, so load them once.
+    // NUM_COLS is a specialization constant, so this branch folds per pipeline.
+    vec4 b_slice[2 * NUM_COLS];
+    if (NUM_COLS <= 5) {
+        [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+            const uint b4 = (j*p.batch_stride_b + b_offset + y_idx) / 4 + itid;
+            b_slice[2 * j]     = vec4(data_b_v4[b4]);
+            b_slice[2 * j + 1] = vec4(data_b_v4[b4 + 4]);
+        }
+    }
+    [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+        const float d = float(data_a[ibi].d);
+        const uint qb = 4 * itid;
+        // qs is packed into w0/w1 and sum[] is kept per column on purpose: removing either
+        // changed VGPR allocation under ACO (RDNA3, Mesa 26.1.6) and moved a regression
+        // between n=4 and n=5. Re-measure on RDNA before simplifying.
+        const uint w0 = uint(data_a[ibi].qs[qb    ]) | (uint(data_a[ibi].qs[qb + 1]) << 8);
+        const uint w1 = uint(data_a[ibi].qs[qb + 2]) | (uint(data_a[ibi].qs[qb + 3]) << 8);
+
+        FLOAT_TYPE sum[NUM_COLS];
+        [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+            sum[j] = FLOAT_TYPE(0);
+        }
+
+        [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+            const vec4 q = vec4(iq4nl(w0 & 0xF),
+                                iq4nl((w0 >> 8) & 0xF),
+                                iq4nl(w1 & 0xF),
+                                iq4nl((w1 >> 8) & 0xF));
+            // Same invocation also owns the high nibbles, 16 elements further on.
+            const vec4 qh = vec4(iq4nl((w0 >> 4) & 0xF),
+                                 iq4nl((w0 >> 12) & 0xF),
+                                 iq4nl((w1 >> 4) & 0xF),
+                                 iq4nl((w1 >> 12) & 0xF));
+            if (NUM_COLS <= 5) {
+                sum[j] += dot(b_slice[2 * j], q);
+                sum[j] += dot(b_slice[2 * j + 1], qh);
+            } else {
+                const uint b4 = (j*p.batch_stride_b + b_offset + y_idx) / 4 + itid;
+                sum[j] += dot(vec4(data_b_v4[b4]), q);
+                sum[j] += dot(vec4(data_b_v4[b4 + 4]), qh);
+            }
+        }
+
+        // One scaled fma per block and row, as in mul_mat_vec_iq4_xs.comp.
+        [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+            temp[j][n] = fma(FLOAT_TYPE(d), sum[j], temp[j][n]);
+        }
+
+        ibi += num_blocks_per_row;
+    }
+}
+
+void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
+    uint a_offset, b_offset, d_offset;
+
+    get_offsets(a_offset, b_offset, d_offset);
+
+    const uint num_blocks_per_row = p.ncols / QUANT_K;
+    const uint blocks_per_wg = BLOCK_SIZE / TPB;
+    const uint tid = gl_LocalInvocationID.x;
+    const uint itid = tid % TPB;
+    const uint ix = tid / TPB;
+
+    [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+        [[unroll]] for (uint i = 0; i < NUM_ROWS; ++i) {
+            temp[j][i] = FLOAT_TYPE(0);
+        }
+    }
+
+    // Two blocks per iteration (more memory-level parallelism) only for small
+    // NUM_COLS, where the extra live B slice stays cheap. NUM_COLS is a
+    // specialization constant, so the compiler folds this branch per pipeline.
+    uint i = ix;
+    if (NUM_COLS <= 2) {
+        for (; i + blocks_per_wg < num_blocks_per_row; i += 2 * blocks_per_wg) {
+            calc_superblock(a_offset, b_offset, itid, i, num_blocks_per_row, first_row, num_rows);
+            calc_superblock(a_offset, b_offset, itid, i + blocks_per_wg, num_blocks_per_row, first_row, num_rows);
+        }
+    }
+    for (; i < num_blocks_per_row; i += blocks_per_wg) {
+        calc_superblock(a_offset, b_offset, itid, i, num_blocks_per_row, first_row, num_rows);
+    }
+
+    reduce_result(temp, d_offset, first_row, num_rows, tid);
+}
+
+void main() {
+    const uint first_row = NUM_ROWS * (gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.z);
+
+    init_iq_shmem(gl_WorkGroupSize);
+
+    // do NUM_ROWS at a time, unless there aren't enough remaining rows
+    if (first_row + NUM_ROWS <= p.stride_d) {
+        compute_outputs(first_row, NUM_ROWS);
+    } else {
+        if (first_row >= p.stride_d) {
+            return;
+        }
+        compute_outputs(first_row, p.stride_d - first_row);
+    }
+}
