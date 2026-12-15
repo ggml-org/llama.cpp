@@ -2820,6 +2820,52 @@ static __attribute__((noinline)) void gdn_hvx_phase1b(
 
     const HVX_Vector v_zero_f16  = Q6_V_vzero();
     const HVX_Vector v_one_f16   = hvx_vec_splat_f16(1.0f);
+#if defined(__HVX_ARCH__) && (__HVX_ARCH__ < 73)
+
+    // Cumulative gate in FP32. Rounding gamma to FP16 before the subtraction (|gamma| up to ~64*20)
+    // gives an absolute error of 0.25..0.5 in gamma_t - gamma_s, i.e. up to 28%..65% error in
+    // exp(gamma_t - gamma_s) for tokens with a weak gate. Subtract in FP32, convert the (clamped,
+    // log2-scaled) difference to FP16 only for the exp2.
+    const HVX_Vector v_zero_f32  = Q6_V_vzero();
+    const HVX_Vector v_neg20_f32 = hvx_vec_splat_f32(-20.0f);
+    const HVX_Vector v_log2e_f32 = hvx_vec_splat_f32(1.4426950408889634f);
+    const HVX_Vector v_g0        = hvx_vmem(head->g_f32 + 0);
+    const HVX_Vector v_g1        = hvx_vmem(head->g_f32 + 32);
+    const HVX_Vector v_gam0      = hvx_prefix_scan_f32(v_g0, Q6_V_vzero());
+    const HVX_Vector v_gam1      = hvx_prefix_scan_f32(v_g1, hvx_splat_last_f32(v_gam0));
+
+    uint32_t gamma_f32[64] __attribute__((aligned(128)));
+    hvx_vmem(gamma_f32 + 0)  = v_gam0;
+    hvx_vmem(gamma_f32 + 32) = v_gam1;
+
+    HVX_Vector * restrict p_decay_a = (HVX_Vector *) head->decay_a;
+
+    p_decay_a[0] = Q6_V_vand_QV(Q6_Q_vsetq2_R(2), v_one_f16);
+
+    #pragma nounroll
+    for (uint32_t t = 1u; t < 64u; ++t) {
+        const HVX_Vector v_gt = Q6_V_vsplat_R(gamma_f32[t]);
+        const HVX_Vector d0   = hvx_clamp_neg20_0(hvx_vec_sub_f32_f32(v_gt, v_gam0), v_zero_f32, v_neg20_f32);
+        const HVX_Vector d1   = hvx_clamp_neg20_0(hvx_vec_sub_f32_f32(v_gt, v_gam1), v_zero_f32, v_neg20_f32);
+        const HVX_Vector diff_log2e = hvx_vec_f32_to_f16(
+            Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(d0, v_log2e_f32)),
+            Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(d1, v_log2e_f32)));
+
+        const HVX_Vector v_exp = hvx_vec_exp2_neg_f16(diff_log2e);
+
+        const HVX_VectorPred mask_lt = Q6_Q_vsetq2_R(2u * t);
+        if (t < 63u) {
+            const HVX_VectorPred mask_le   = Q6_Q_vsetq2_R(2u * (t + 1u));
+            const HVX_VectorPred mask_diag = Q6_Q_and_QQn(mask_le, mask_lt);
+            p_decay_a[t] = Q6_V_vmux_QVV(mask_diag, v_one_f16, Q6_V_vand_QV(mask_lt, v_exp));
+        } else {
+            const HVX_Vector     v_m       = Q6_V_vand_QV(mask_lt, v_exp);
+            const HVX_VectorPred mask_le_t = Q6_Q_vcmp_eq_VhVh(v_zero_f16, v_zero_f16);
+            const HVX_VectorPred mask_diag = Q6_Q_and_QQn(mask_le_t, mask_lt);
+            p_decay_a[63] = Q6_V_vmux_QVV(mask_diag, v_one_f16, v_m);
+        }
+    }
+#else
     const HVX_Vector v_log2e_f16 = hvx_vec_splat_f16(1.4426950408889634f);
     const HVX_Vector v_neg20_l2e = hvx_vec_splat_f16(-28.853900817779268f);
     const HVX_Vector v_gamma     = hvx_vmem(head->gamma);
@@ -2861,6 +2907,7 @@ static __attribute__((noinline)) void gdn_hvx_phase1b(
 
         p_decay_a[63] = Q6_V_vmux_QVV(mask_diag, v_one_f16, v_m);
     }
+#endif
 }
 
 static __attribute__((noinline)) void gdn_hvx_phase2(
