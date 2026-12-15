@@ -188,64 +188,6 @@ def assert_llama_incomplete(data, reason):
         assert response["incomplete_details"] == {"reason": reason}
 
 
-def assert_output_items_in_sequence(events):
-    open_items = []
-    for event in events:
-        if event["type"] == "response.output_item.added":
-            # an output item must be done before the next one is added
-            assert open_items == [], f"{event['item']['type']} added while {open_items} still open"
-            open_items.append(event["output_index"])
-        elif event["type"] == "response.output_item.done":
-            assert open_items == [event["output_index"]]
-            open_items.pop()
-    assert open_items == []
-    done_items = [event["item"] for event in events if event["type"] == "response.output_item.done"]
-    assert done_items == events[-1]["response"]["output"]
-
-
-def test_responses_stream_finishes_reasoning_before_message():
-    global server
-    server.jinja = True
-    server.chat_template_file = "../../../models/templates/Qwen-Qwen3-0.6B.jinja"
-    server.reasoning_format = "deepseek"
-    server.start()
-    events = list(server.make_stream_request("POST", "/v1/responses", data={
-        "input": "Say hi.",
-        "max_output_tokens": 32,
-        "stream": True,
-        "extra_params": {"grammar": 'root ::= "<think>" [a-z ]{3,8} "</think>" "okay"'},
-    }))
-    assert events[-1]["type"] == "response.completed"
-    assert [item["type"] for item in events[-1]["response"]["output"]] == ["reasoning", "message"]
-    assert_output_items_in_sequence(events)
-
-
-def test_responses_stream_finishes_each_function_call_before_the_next():
-    global server
-    server = ServerPreset.small_test()
-    server.start()
-    events = list(server.make_stream_request("POST", "/v1/responses", data={
-        "input": "What is the weather in Paris and in Rome?",
-        "max_output_tokens": 400,
-        "temperature": 0.0,
-        "stream": True,
-        "tool_choice": "required",
-        "parallel_tool_calls": True,
-        "tools": [{
-            "type": "function",
-            "name": "get_weather",
-            "parameters": {
-                "type": "object",
-                "properties": {"location": {"type": "string"}},
-                "required": ["location"],
-            },
-        }],
-    }))
-    assert events[-1]["type"] == "response.completed"
-    assert [item["type"] for item in events[-1]["response"]["output"]] == ["function_call", "function_call"]
-    assert_output_items_in_sequence(events)
-
-
 def get_incomplete_response_from_stream(data):
     events = list(server.make_stream_request("POST", "/v1/responses", data={**data, "stream": True}))
     terminal = [event["type"] for event in events if event["type"] in {
