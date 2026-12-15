@@ -2044,6 +2044,66 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                 (op->src[2] == NULL || op->src[2]->type == GGML_TYPE_F32) &&
                 (op->src[3] == NULL || op->src[3]->type == GGML_TYPE_I32) &&
                 (op->src[4] == NULL || op->src[4]->type == GGML_TYPE_I32);
+        case GGML_OP_CUSTOM:
+            {
+                const char * id = ggml_internal_op_id(op);
+                if (id == NULL || strcmp(id, "ggml_internal_top_k_rows") != 0) {
+                    return false;
+                }
+                const struct ggml_tensor * top_k  = op->src[0];
+                const struct ggml_tensor * score  = op->src[1];
+                const struct ggml_tensor * blocks = op->src[2];
+                const struct ggml_tensor * extra  = op->src[3];
+
+                if (!has_simdgroup_reduction ||
+                    top_k == NULL || top_k->type != GGML_TYPE_I32 ||
+                    (score  != NULL && score->type  != GGML_TYPE_F32) ||
+                    (blocks != NULL && blocks->type != GGML_TYPE_I32) ||
+                    (extra  != NULL && extra->type  != GGML_TYPE_I32) ||
+                    (op->type != GGML_TYPE_I32 && op->type != GGML_TYPE_F16 && op->type != GGML_TYPE_F32)) {
+                    return false;
+                }
+
+                const size_t ts = ggml_type_size(op->type);
+                if (op->nb[0] != ts || op->nb[1] % ts != 0 || op->nb[2] % ts != 0 || op->nb[3] % ts != 0) {
+                    return false;
+                }
+
+                const int32_t n_kv    = ggml_get_op_params_i32(op, GGML_INTERNAL_OP_PARAMS + 0);
+                const int32_t n_group = ggml_get_op_params_i32(op, GGML_INTERNAL_OP_PARAMS + 1);
+                if (n_kv <= 0 || n_group < 1 || n_group > 32 ||
+                    (n_group > 1 && dev->props.max_theadgroup_memory_size < 2048)) {
+                    return false;
+                }
+
+                if (top_k->ne[0] < 0 || top_k->ne[1] < 0 || top_k->ne[2] < 0 || top_k->ne[3] < 0 ||
+                    op->ne[0] < 0 || op->ne[0] > INT32_MAX ||
+                    top_k->ne[0] > INT32_MAX || top_k->ne[1] > INT32_MAX ||
+                    top_k->ne[2] > INT32_MAX || top_k->ne[3] > INT32_MAX) {
+                    return false;
+                }
+
+                const int64_t n_grp1 = (top_k->ne[1] + n_group - 1) / n_group;
+                const int64_t ne1_expected = op->type == GGML_TYPE_I32 ? n_grp1 : n_grp1 * n_group;
+                if (op->ne[1] != ne1_expected || op->ne[2] != top_k->ne[2] || op->ne[3] != top_k->ne[3]) {
+                    return false;
+                }
+
+                if ((score  != NULL && (score->ne[1] != top_k->ne[1] || score->ne[2] != top_k->ne[2] || score->ne[3] != top_k->ne[3])) ||
+                    (blocks != NULL && (blocks->ne[0] <= 0 || blocks->ne[0] > INT32_MAX || blocks->ne[2] != 1 || blocks->ne[3] != 1 || (score != NULL && blocks->ne[1] != score->ne[0]))) ||
+                    (extra  != NULL && (extra->ne[0] < 0 || extra->ne[0] > INT32_MAX || extra->ne[1] != top_k->ne[1] || extra->ne[2] != top_k->ne[2] || extra->ne[3] != top_k->ne[3]))) {
+                    return false;
+                }
+
+                const int64_t n_blk   = blocks ? blocks->ne[0] : 1;
+                const int64_t n_extra = extra  ? extra->ne[0]  : 0;
+                if (n_group == 1 && op->ne[0] < top_k->ne[0] * n_blk + n_extra) {
+                    return false;
+                }
+
+                const int64_t n_pick = blocks ? blocks->ne[1] : score ? score->ne[0] : n_kv;
+                return n_pick >= 0 && n_pick <= INT32_MAX;
+            }
         case GGML_OP_SSM_SCAN:
             return has_simdgroup_reduction;
         case GGML_OP_SSM_CONV:
