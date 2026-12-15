@@ -8021,10 +8021,10 @@ static void ggml_vk_cpy_to_strided(
     ggml_vk_sync_buffers(ctx, subctx);
 }
 
-vk_pipeline ggml_vk_get_quantize_pipeline(ggml_backend_vk_context * ctx, ggml_type type) {
+vk_pipeline ggml_vk_get_quantize_pipeline(ggml_backend_vk_context * ctx, ggml_type type, ggml_type src_type) {
     switch(type) {
         case GGML_TYPE_Q8_1:
-            return ctx->device->pipeline_quantize_q8_1_x4;
+            return src_type == GGML_TYPE_BF16 ? ctx->device->pipeline_quantize_q8_1_bf16_x4 : ctx->device->pipeline_quantize_q8_1_x4;
         default:
             std::cerr << "Missing quantize pipeline for type: " << ggml_type_name(type) << std::endl;
             GGML_ABORT("fatal error");
@@ -8034,8 +8034,7 @@ vk_pipeline ggml_vk_get_quantize_pipeline(ggml_backend_vk_context * ctx, ggml_ty
 void ggml_vk_quantize_q8_1(ggml_backend_vk_context * ctx, vk_context& subctx, const vk_subbuffer & in, const vk_subbuffer & out, uint32_t ne, ggml_type src_type) {
     VK_LOG_DEBUG("ggml_vk_quantize_q8_1(" << "buffer in size=" << in.buffer->size << ", buffer out size=" << out.buffer->size << ", " << ne << ")");
 
-    vk_pipeline pipeline = src_type == GGML_TYPE_BF16 ? ctx->device->pipeline_quantize_q8_1_bf16_x4
-                                                      : ctx->device->pipeline_quantize_q8_1_x4;
+    vk_pipeline pipeline = ggml_vk_get_quantize_pipeline(ctx, GGML_TYPE_Q8_1, src_type);
     GGML_ASSERT(pipeline != nullptr);
 
     const uint32_t num_blocks = CEIL_DIV(ne, pipeline->wg_denoms[0]);
@@ -8191,6 +8190,20 @@ static vk_pipeline ggml_vk_get_64b_indexing_pipeline(ggml_backend_vk_context * c
     return pipeline;
 }
 
+static bool ggml_vk_can_use_mmq(const vk_device & device, const ggml_tensor * dst) {
+    const ggml_tensor * src1 = dst->src[1];
+    const bool mul_mat_id = dst->op == GGML_OP_MUL_MAT_ID;
+    const bool bf16 = src1->type == GGML_TYPE_BF16;
+    if (!(device->integer_dot_product || (!mul_mat_id && device->coopmat_int_support)) ||
+        (src1->type != GGML_TYPE_F32 && !bf16) || !ggml_is_contiguous(src1) ||
+        (src1->ne[0] * src1->ne[1]) % (bf16 ? 8 : 4) != 0 || !ggml_vk_src1_prec_allows_q8(dst)) {
+        return false;
+    }
+
+    const auto it = device->pipeline_matmul.find({dst->src[0]->type, GGML_TYPE_Q8_1, mul_mat_id, false, false, dst->type});
+    return it != device->pipeline_matmul.end() && !it->second.empty();
+}
+
 // perf-heuristic for choosing mul_mat b type, based on shader availability
 static ggml_type ggml_vk_mul_mat_b_type(
         ggml_backend_vk_context * ctx, ggml_type src0_type, const ggml_tensor * src1,
@@ -8260,8 +8273,7 @@ static bool ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
 
     const bool disable_split_k = split_m;
     const bool is_coopmat = ctx->device->coopmat_support || ctx->device->coopmat2;
-    const bool can_quantize_y = (ctx->device->integer_dot_product || ctx->device->coopmat_int_support) &&
-                                src1->type == GGML_TYPE_F32 && ggml_is_contiguous(src1) && (ne11 * ne10) % 4 == 0 && ggml_vk_src1_prec_allows_q8(dst);
+    const bool can_quantize_y = ggml_vk_can_use_mmq(ctx->device, dst);
     const ggml_tensor * weight_scale = ggml_get_src_scale(dst, 0);
     const ggml_tensor * input_scale = ggml_get_src_scale(dst, 1);
     const auto & limits = ctx->device->properties.limits;
@@ -8393,7 +8405,7 @@ static bool ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
 
     vk_pipeline to_fp16_vk_0 = nullptr;
     vk_pipeline to_fp16_vk_1 = nullptr;
-    vk_pipeline to_quant = quantize_y_fp8 ? to_fp8 : quantize_y ? ggml_vk_get_quantize_pipeline(ctx, GGML_TYPE_Q8_1) : nullptr;
+    vk_pipeline to_quant = quantize_y_fp8 ? to_fp8 : quantize_y ? ggml_vk_get_quantize_pipeline(ctx, GGML_TYPE_Q8_1, src1->type) : nullptr;
 
     if (x_non_contig && qx_needs_dequant) {
         to_fp16_vk_0 = ggml_vk_get_cpy_pipeline(ctx, src0, nullptr, f16_type);
@@ -8521,7 +8533,7 @@ static bool ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
                 ctx->prealloc_y_last_input_scale = input_scale;
                 ctx->prealloc_y_last_ids = nullptr;
             } else {
-                ggml_vk_quantize_q8_1(ctx, subctx, ggml_vk_subbuffer(ctx, d_Qy, qy_buf_offset), ggml_vk_subbuffer(ctx, d_Y, 0), y_ne);
+                ggml_vk_quantize_q8_1(ctx, subctx, ggml_vk_subbuffer(ctx, d_Qy, qy_buf_offset), ggml_vk_subbuffer(ctx, d_Y, 0), y_ne, src1->type);
             }
             ctx->prealloc_y_last_pipeline_used = to_quant.get();
             ctx->prealloc_y_last_tensor_used = src1;
@@ -8768,7 +8780,7 @@ static void ggml_vk_mul_mat_vec_q_f16(ggml_backend_vk_context * ctx, vk_context&
 
     vk_pipeline to_q8_1 = nullptr;
     if (quantize_y) {
-        to_q8_1 = src1->type == GGML_TYPE_BF16 ? ctx->device->pipeline_quantize_q8_1_bf16_x4 : ggml_vk_get_quantize_pipeline(ctx, GGML_TYPE_Q8_1);
+        to_q8_1 = ggml_vk_get_quantize_pipeline(ctx, GGML_TYPE_Q8_1, src1->type);
         GGML_ASSERT(to_q8_1 != nullptr);
     }
 
@@ -9721,8 +9733,7 @@ static bool ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
         (y_decode_vector_uses_prealloc || get_misalign_bytes(ctx, src1) % (4 * ggml_type_size(src1->type)) == 0);
     // Stage B only when decode-vector is available and direct B reads would be misaligned.
     const bool y_decode_vector_staging = y_decode_vector_supported && !y_decode_vector_aligned;
-    const bool can_quantize_y = ctx->device->integer_dot_product && src1->type == GGML_TYPE_F32 &&
-                                ggml_is_contiguous(src1) && (ne11 * ne10) % 4 == 0 && ggml_vk_src1_prec_allows_q8(dst);
+    const bool can_quantize_y = ggml_vk_can_use_mmq(ctx->device, dst);
     // Intel coopmat1 matrix cores prefer f16 activations for quantized weights
     const bool prefer_f16_b = ctx->device->coopmat_support && !ctx->device->coopmat2 &&
                               ctx->device->vendor_id == VK_VENDOR_ID_INTEL &&
@@ -9792,7 +9803,7 @@ static bool ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
 
     vk_pipeline to_fp16_vk_0 = nullptr;
     vk_pipeline to_fp16_vk_1 = nullptr;
-    vk_pipeline to_quant = quantize_y_fp8 ? to_fp8 : quantize_y ? ggml_vk_get_quantize_pipeline(ctx, GGML_TYPE_Q8_1) : nullptr;
+    vk_pipeline to_quant = quantize_y_fp8 ? to_fp8 : quantize_y ? ggml_vk_get_quantize_pipeline(ctx, GGML_TYPE_Q8_1, src1->type) : nullptr;
 
     auto make_y_staged_dst = [&]() {
         ggml_tensor y_staged_dst = *src1;
@@ -9978,7 +9989,7 @@ static bool ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
                 ctx->prealloc_y_last_input_scale = input_scale;
                 ctx->prealloc_y_last_ids = quantize_ids;
             } else {
-                ggml_vk_quantize_q8_1(ctx, subctx, ggml_vk_subbuffer(ctx, d_Qy, qy_buf_offset), ggml_vk_subbuffer(ctx, d_Y, 0), y_ne);
+                ggml_vk_quantize_q8_1(ctx, subctx, ggml_vk_subbuffer(ctx, d_Qy, qy_buf_offset), ggml_vk_subbuffer(ctx, d_Y, 0), y_ne, src1->type);
             }
             ctx->prealloc_y_last_pipeline_used = to_quant.get();
             ctx->prealloc_y_last_tensor_used = src1;
@@ -10539,7 +10550,7 @@ static void ggml_vk_mul_mat_vec_id_q_f16(ggml_backend_vk_context * ctx, vk_conte
 
     vk_pipeline to_q8_1 = nullptr;
     if (quantize_y) {
-        to_q8_1 = src1->type == GGML_TYPE_BF16 ? ctx->device->pipeline_quantize_q8_1_bf16_x4 : ggml_vk_get_quantize_pipeline(ctx, GGML_TYPE_Q8_1);
+        to_q8_1 = ggml_vk_get_quantize_pipeline(ctx, GGML_TYPE_Q8_1, src1->type);
         GGML_ASSERT(to_q8_1 != nullptr);
     }
 
@@ -19833,8 +19844,8 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                     // So don't support this combination for now.
                     return false;
                 }
-                if (op->src[1]->type == GGML_TYPE_BF16 && op->op == GGML_OP_MUL_MAT_ID &&
-                    src0_type != GGML_TYPE_BF16 && (src0_type != GGML_TYPE_F8_E4M3 || ggml_vk_use_mul_mat_vec_id(op))) {
+                if (op->src[1]->type == GGML_TYPE_BF16 && op->src[0]->type != GGML_TYPE_BF16 &&
+                    op->op == GGML_OP_MUL_MAT_ID && !ggml_vk_use_mul_mat_vec_id(op) && !ggml_vk_can_use_mmq(device, op) && !ggml_vk_get_fp8_quantization(device, op).pipeline) {
                     return false;
                 }
 
