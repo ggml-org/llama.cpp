@@ -140,14 +140,12 @@ def test_service_spawn_with_args():
     args = item["status"]["args"]
     assert args[args.index("--ctx-size") + 1] == "256"
 
-    # with one spawned model running, a request without a model or with a placeholder name reaches it
-    for data in ({}, {"model": "gpt-4o"}):
-        res = server.make_request("POST", "/v1/chat/completions", data={
-            **data,
-            "max_tokens": 8,
-            "messages": [{"role": "user", "content": "hello"}],
-        })
-        assert res.status_code == 200
+    # a request without a model is refused, even with one model running
+    res = server.make_request("POST", "/v1/chat/completions", data={
+        "max_tokens": 8,
+        "messages": [{"role": "user", "content": "hello"}],
+    })
+    assert res.status_code == 400
 
     # the alias routes to it
     res = server.make_request("POST", "/v1/chat/completions", data={
