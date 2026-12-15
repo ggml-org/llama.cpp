@@ -576,6 +576,119 @@ struct test_rms_norm_mul_add : public test_case {
     }
 };
 
+// GGML_OP_RMS_NORM + GGML_OP_MUL + GGML_OP_MUL(GGML_OP_UNARY) (gated norm of the gated delta net output)
+struct test_rms_norm_gate : public test_case {
+    const ggml_unary_op op;
+    const ggml_type type;
+    const std::array<int64_t, 4> ne;
+    const bool swap;          // the gate is the first MUL operand
+    const std::string layout; // "packed", "view": gate as a strided view, "reuse": the norm output is read again (no fusion)
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "RMS_NORM_GATE";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    std::string vars() override {
+        return "op=" + std::string(ggml_unary_op_name(op)) + "," + VARS_TO_STR4(type, ne, swap, layout);
+    }
+
+    test_rms_norm_gate(ggml_unary_op op = GGML_UNARY_OP_SIGMOID, ggml_type type = GGML_TYPE_F32,
+            std::array<int64_t, 4> ne = {128, 16, 5, 1}, bool swap = false, std::string layout = "packed")
+        : op(op), type(type), ne(ne), swap(swap), layout(std::move(layout)) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * x = ggml_new_tensor(ctx, type, 4, ne.data());
+        ggml_set_name(x, "x");
+        ggml_tensor * w = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, ne[0]);
+        ggml_set_name(w, "w");
+
+        ggml_tensor * z = nullptr;
+        if (layout == "view") {
+            // the gate rows of a wider tensor, as z in qwen3next
+            std::array<int64_t, 4> ne_z = ne;
+            ne_z[0] *= 3;
+            ggml_tensor * base = ggml_new_tensor(ctx, type, 4, ne_z.data());
+            ggml_set_name(base, "z_base");
+            z = ggml_view_4d(ctx, base, ne[0], ne[1], ne[2], ne[3], base->nb[1], base->nb[2], base->nb[3], ne[0]*base->nb[0]);
+        } else {
+            z = ggml_new_tensor(ctx, type, 4, ne.data());
+        }
+        ggml_set_name(z, "z");
+
+        ggml_tensor * norm = ggml_mul(ctx, ggml_rms_norm(ctx, x, 1e-6f), w);
+        ggml_tensor * gate = ggml_unary(ctx, z, op);
+        ggml_tensor * out  = swap ? ggml_mul(ctx, gate, norm) : ggml_mul(ctx, norm, gate);
+        if (layout == "reuse") {
+            out = ggml_add(ctx, out, norm);
+        }
+        ggml_set_name(out, "out");
+
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            init_tensor_uniform(t, -5.f, 5.f);
+        }
+    }
+
+    double max_nmse_err() override {
+        // fused ops round to BF16 once, the CPU rounds after each op
+        return type == GGML_TYPE_BF16 ? 1e-4 : 1e-7;
+    }
+};
+
+// GGML_OP_CONT + GGML_OP_UNARY + GGML_OP_MUL (attention output gate read from a strided view)
+struct test_cont_unary_mul : public test_case {
+    const ggml_unary_op op;
+    const ggml_type type;
+    const std::array<int64_t, 3> ne; // head size, heads, tokens
+    const bool swap;                 // the gate is the first MUL operand
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "CONT_UNARY_MUL";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    std::string vars() override {
+        return "op=" + std::string(ggml_unary_op_name(op)) + "," + VARS_TO_STR3(type, ne, swap);
+    }
+
+    test_cont_unary_mul(ggml_unary_op op = GGML_UNARY_OP_SIGMOID, ggml_type type = GGML_TYPE_F32,
+            std::array<int64_t, 3> ne = {128, 4, 7}, bool swap = false)
+        : op(op), type(type), ne(ne), swap(swap) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        // q and gate interleaved per head, as Qcur_full in qwen3next
+        ggml_tensor * qg = ggml_new_tensor_3d(ctx, type, 2*ne[0], ne[1], ne[2]);
+        ggml_set_name(qg, "qg");
+        ggml_tensor * a = ggml_new_tensor_2d(ctx, type, ne[0]*ne[1], ne[2]);
+        ggml_set_name(a, "a");
+
+        ggml_tensor * gate = ggml_view_3d(ctx, qg, ne[0], ne[1], ne[2], qg->nb[1], qg->nb[2], ne[0]*qg->nb[0]);
+        gate = ggml_cont_2d(ctx, gate, ne[0]*ne[1], ne[2]);
+        gate = ggml_unary(ctx, gate, op);
+
+        ggml_tensor * out = swap ? ggml_mul(ctx, gate, a) : ggml_mul(ctx, a, gate);
+        ggml_set_name(out, "out");
+
+        return out;
+    }
+
+    double max_nmse_err() override {
+        switch (type) {
+            case GGML_TYPE_F16:  return 5e-5;
+            case GGML_TYPE_BF16: return 1e-4;
+            default:             return 1e-7;
+        }
+    }
+};
+
 // GGML_OP_ADD + GGML_OP_ADD (fused residual chain)
 struct test_add_add : public test_case {
     const ggml_type type;
@@ -3985,6 +4098,29 @@ struct test_l2_norm_batch : public test_case {
 #endif
 
 void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases) {
+
+    // fused gated norm and attention output gate
+    for (ggml_unary_op op : { GGML_UNARY_OP_SILU, GGML_UNARY_OP_SIGMOID }) {
+        for (ggml_type type : { GGML_TYPE_F32, GGML_TYPE_BF16 }) {
+            for (bool swap : { false, true }) {
+                test_cases.emplace_back(new test_rms_norm_gate(op, type, { 128, 16, 5, 1 }, swap));
+                test_cases.emplace_back(new test_rms_norm_gate(op, type, { 128, 16, 5, 1 }, swap, "view"));
+            }
+            test_cases.emplace_back(new test_rms_norm_gate(op, type, { 64, 3, 4, 2 }, false, "view"));
+            test_cases.emplace_back(new test_rms_norm_gate(op, type, { 1024, 4, 3, 1 }));
+            test_cases.emplace_back(new test_rms_norm_gate(op, type, { 130, 5, 3, 1 }, false, "view")); // not the vec path
+            test_cases.emplace_back(new test_rms_norm_gate(op, type, { 128, 16, 5, 1 }, false, "reuse")); // must not fuse
+        }
+    }
+    for (ggml_unary_op op : { GGML_UNARY_OP_SILU, GGML_UNARY_OP_SIGMOID, GGML_UNARY_OP_SOFTPLUS }) {
+        for (ggml_type type : { GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16 }) {
+            for (bool swap : { false, true }) {
+                test_cases.emplace_back(new test_cont_unary_mul(op, type, { 128, 4, 7 }, swap));
+            }
+            test_cases.emplace_back(new test_cont_unary_mul(op, type, { 256, 16, 33 }));
+            test_cases.emplace_back(new test_cont_unary_mul(op, type, { 5, 3, 2 }));
+        }
+    }
 
     // fused relu + sqr (squared ReLU)
     for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_F32}) {
