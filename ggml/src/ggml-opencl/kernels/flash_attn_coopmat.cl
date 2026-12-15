@@ -18,6 +18,8 @@
 // mask f16 [n_kv, n_q]                element (j, i)    at mask + i*nbm1
 // dst  f32 [DV, n_head, n_q]          element (d, h, i) at dst + ((i*n_head + h)*DV + d)*4
 // sinks f32 [n_head] (has_sinks): one extra logit per head in the softmax sum, with no value.
+// softcap != 0: S = softcap * tanh(S) (Q is pre-scaled by scale / softcap). ALiBi (max_bias > 0): the mask is
+// scaled by the head's slope (m0, m1, n_head_log2 as on the CPU); -inf entries stay fully masked.
 // n_kv must be a multiple of 64 (llama pads the KV to 256).
 //
 // FA_KV_Q8_0 / FA_KV_Q4_0: K and V are blocks of 32 (strides still in bytes). K is dequantized into
@@ -155,10 +157,10 @@ inline half16 deq_half(global const char * p, int hf) {
         vstore16(convert_float16(u.s.h2) * il, 0, out + VCOL(n) + 32); \
         vstore16(convert_float16(u.s.h3) * il, 0, out + VCOL(n) + 48);
 
-inline float16 load_mask16(global const half * p) {
-    ushort16 b = vload16(0, (global const ushort *) p);
-    b = select(b, (ushort16)(0xFBFF), b == (ushort16)(0xFC00));
-    return convert_float16(as_half16(b));
+// mask * slope (ALiBi; slope 1 otherwise) for 16 scores; -inf entries become -65504
+inline float16 load_mask16(global const half * p, float slope) {
+    const ushort16 b = vload16(0, (global const ushort *) p);
+    return select(convert_float16(as_half16(b)) * slope, (float16)(-65504.0f), convert_int16(b == (ushort16)(0xFC00)));
 }
 
 kernel void kernel_fa_coopmat(
@@ -171,7 +173,8 @@ kernel void kernel_fa_coopmat(
         global       float * part_ml,
         int n_q, int n_kv, int n_head, int n_head_kv, float scale,
         int F_arg, int kv_per_split,
-        global const char * sinks, ulong offs, int has_sinks
+        global const char * sinks, ulong offs, int has_sinks,
+        float softcap, float max_bias, float m0, float m1, int n_head_log2
 ) {
     const int F = F_arg;
     q    += offq;
@@ -201,6 +204,7 @@ kernel void kernel_fa_coopmat(
     const int  i      = get_group_id(0) * T + lane / F;
 #endif
     const bool valid  = lane < T * F && i < n_q;
+    const float slope = max_bias > 0.0f ? (h < n_head_log2 ? pown(m0, h + 1) : pown(m1, 2 * (h - n_head_log2) + 1)) : 1.0f;
     const int  ic     = min(i, n_q - 1);
 
     global const float * qr = (global const float *)(q + (ulong)ic * nbq1 + (ulong)h * nbq2);
@@ -263,13 +267,19 @@ kernel void kernel_fa_coopmat(
 
         c_row_t us;
         us.v = __builtin_astype(s, half4096);
+        if (softcap != 0.0f) {
+            us.s.h0 = convert_half16(softcap * tanh(convert_float16(us.s.h0)));
+            us.s.h1 = convert_half16(softcap * tanh(convert_float16(us.s.h1)));
+            us.s.h2 = convert_half16(softcap * tanh(convert_float16(us.s.h2)));
+            us.s.h3 = convert_half16(softcap * tanh(convert_float16(us.s.h3)));
+        }
 
 #ifndef FA_STREAM_P
         // prefill build: all 64 probabilities at once, then the four P.V updates
-        float16 s0 = convert_float16(us.s.h0) + load_mask16(mr + j0 +  0);
-        float16 s1 = convert_float16(us.s.h1) + load_mask16(mr + j0 + 16);
-        float16 s2 = convert_float16(us.s.h2) + load_mask16(mr + j0 + 32);
-        float16 s3 = convert_float16(us.s.h3) + load_mask16(mr + j0 + 48);
+        float16 s0 = convert_float16(us.s.h0) + load_mask16(mr + j0 +  0, slope);
+        float16 s1 = convert_float16(us.s.h1) + load_mask16(mr + j0 + 16, slope);
+        float16 s2 = convert_float16(us.s.h2) + load_mask16(mr + j0 + 32, slope);
+        float16 s3 = convert_float16(us.s.h3) + load_mask16(mr + j0 + 48, slope);
 
         float16 mx = fmax(fmax(s0, s1), fmax(s2, s3));
         float8  m8 = fmax(mx.lo, mx.hi);
@@ -318,10 +328,10 @@ kernel void kernel_fa_coopmat(
 #else
         // small-batch build: row max first, then one 16-column chunk of P at a time straight into
         // its P.V update, which keeps fewer f32 temporaries live
-        float16 mx = fmax(fmax(convert_float16(us.s.h0) + load_mask16(mr + j0 +  0),
-                               convert_float16(us.s.h1) + load_mask16(mr + j0 + 16)),
-                          fmax(convert_float16(us.s.h2) + load_mask16(mr + j0 + 32),
-                               convert_float16(us.s.h3) + load_mask16(mr + j0 + 48)));
+        float16 mx = fmax(fmax(convert_float16(us.s.h0) + load_mask16(mr + j0 +  0, slope),
+                               convert_float16(us.s.h1) + load_mask16(mr + j0 + 16, slope)),
+                          fmax(convert_float16(us.s.h2) + load_mask16(mr + j0 + 32, slope),
+                               convert_float16(us.s.h3) + load_mask16(mr + j0 + 48, slope)));
         float8  m8 = fmax(mx.lo, mx.hi);
         float4  m4 = fmax(m8.lo, m8.hi);
         float2  m2 = fmax(m4.lo, m4.hi);
@@ -341,7 +351,7 @@ kernel void kernel_fa_coopmat(
 #endif
         float lsum = 0.0f;
 #define PV_CHUNK(hc, c) { \
-            const float16 p = exp(convert_float16(hc) + load_mask16(mr + j0 + (c) * 16) - mnew); \
+            const float16 p = exp(convert_float16(hc) + load_mask16(mr + j0 + (c) * 16, slope) - mnew); \
             const float8 p8 = p.lo + p.hi; const float4 p4 = p8.lo + p8.hi; const float2 p2 = p4.lo + p4.hi; \
             lsum += p2.x + p2.y; \
             a_row_t pa; \

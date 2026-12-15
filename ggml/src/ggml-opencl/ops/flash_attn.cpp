@@ -3698,7 +3698,7 @@ static bool ggml_cl_flash_attn_decompose_dispatch(
 }
 
 // Fused coopmat flash attention (cl_qcom_kernel_cooperative_matrix, Adreno 850): DK = DV = 64, 128, 256 or 512
-// (80, 96, 112 with f16 K/V), f32 Q, f16 / q8_0 / q4_0 K and V (same type), f16 mask, no ALiBi / softcap,
+// (80, 96, 112 with f16 K/V), f32 Q, f16 / q8_0 / q4_0 K and V (same type), f16 mask, logit softcap, ALiBi,
 // KV length a multiple of 64.
 static int ggml_cl_fa_coopmat_hd_idx(int64_t d) {
     switch (d) {
@@ -3747,12 +3747,8 @@ bool ggml_cl_fa_coopmat_can_use(const ggml_backend_opencl_context * backend_ctx,
     }
     // K/V rows are read 2 bytes at a time (f16 values, or q8_0 / q4_0 blocks)
     const size_t kv_ts = ggml_type_size(k->type);
-    float max_bias, softcap;
-    memcpy(&max_bias, (const float *) op->op_params + 1, sizeof(float));
-    memcpy(&softcap,  (const float *) op->op_params + 2, sizeof(float));
     const int64_t n_head = q->ne[2], n_head_kv = k->ne[2];
     return k->ne[0] == q->ne[0] && v->ne[0] == q->ne[0] &&
-           max_bias == 0.0f && softcap == 0.0f &&
            k->ne[1] % 64 == 0 && v->ne[1] == k->ne[1] && mask->ne[0] >= k->ne[1] && mask->ne[1] >= q->ne[1] &&
            q->ne[3] == 1 && k->ne[3] == 1 && v->ne[3] == 1 && mask->ne[2] == 1 && mask->ne[3] == 1 &&
            n_head_kv > 0 && n_head % n_head_kv == 0 && n_head / n_head_kv <= 64 && v->ne[2] == n_head_kv &&
@@ -3781,8 +3777,16 @@ static void ggml_cl_fa_coopmat_run(ggml_backend_t backend, ggml_tensor * dst) {
     const int n_head    = q->ne[2];
     const int n_head_kv = k->ne[2];
     const int G         = n_head / n_head_kv;
-    float scale;
-    memcpy(&scale, (const float *) dst->op_params + 0, sizeof(float));
+    float scale, max_bias, softcap;
+    memcpy(&scale,    (const float *) dst->op_params + 0, sizeof(float));
+    memcpy(&max_bias, (const float *) dst->op_params + 1, sizeof(float));
+    memcpy(&softcap,  (const float *) dst->op_params + 2, sizeof(float));
+    if (softcap != 0.0f) {
+        scale /= softcap;
+    }
+    const int   n_head_log2 = 1 << (int) floorf(log2f((float) n_head));
+    const float m0 = powf(2.0f, -(max_bias       ) / n_head_log2);
+    const float m1 = powf(2.0f, -(max_bias / 2.0f) / n_head_log2);
 
     // small batches (decode, spec verify): fold the G query heads sharing a kv head into one wave,
     // and split the KV across waves when there are too few of them to fill the GPU
@@ -3876,6 +3880,11 @@ static void ggml_cl_fa_coopmat_run(ggml_backend_t backend, ggml_tensor * dst) {
     CL_CHECK(clSetKernelArg(kn, a++, sizeof(cl_mem),   &buf_s));
     CL_CHECK(clSetKernelArg(kn, a++, sizeof(cl_ulong), &offs));
     CL_CHECK(clSetKernelArg(kn, a++, sizeof(cl_int),   &has_sinks));
+    CL_CHECK(clSetKernelArg(kn, a++, sizeof(float),    &softcap));
+    CL_CHECK(clSetKernelArg(kn, a++, sizeof(float),    &max_bias));
+    CL_CHECK(clSetKernelArg(kn, a++, sizeof(float),    &m0));
+    CL_CHECK(clSetKernelArg(kn, a++, sizeof(float),    &m1));
+    CL_CHECK(clSetKernelArg(kn, a++, sizeof(int),      &n_head_log2));
 
     size_t lws[3] = { 64, 1, 1 };
     size_t gws[3] = { (size_t) n_rowwg * 64 * dv_waves, (size_t) (F == 1 ? n_head : n_head_kv), (size_t) n_split };
