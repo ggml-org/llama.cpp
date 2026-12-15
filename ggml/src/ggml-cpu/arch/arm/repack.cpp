@@ -169,6 +169,13 @@ static inline int32x4_t ggml_hsum_4x_s32(const int32x4_t * acc) {
     return vpaddq_s32(vpaddq_s32(acc[0], acc[1]), vpaddq_s32(acc[2], acc[3]));
 }
 
+// Fetch a whole block into the cache, one 64-byte line at a time
+template <typename T> static inline void ggml_prefetch_block(const T * p) {
+    for (size_t i = 0; i < sizeof(T); i += 64) {
+        __builtin_prefetch((const char *) p + i);
+    }
+}
+
 // Weights of 2 columns of repacked q6_K as -32..31, 2 x 8 per column: w[0], w[1] from the low nibbles of ql,
 // w[2], w[3] from the high nibbles. After the shift qh holds the top 2 bits of the former at bit 0, of the latter at bit 4.
 static inline void ggml_q6_Kx8_unpack_2x(const uint8_t * ql, const uint8_t * qh, int8x16_t qh_shift, int8x16_t * w) {
@@ -2719,9 +2726,7 @@ void ggml_gemv_q6_K_8x8_q8_K(int                        n,
 
         for (int b = 0; b < nb; b++) {
             // ql and qh of a block are read as two interleaved streams: fetch the next block ahead of time
-            for (size_t i = 0; i < sizeof(block_q6_Kx8); i += 64) {
-                __builtin_prefetch((const char *) (b_ptr + b + 1) + i);
-            }
+            ggml_prefetch_block(b_ptr + b + 1);
 
             // 2 lanes per column
             int32x4_t acc[4] = { vdupq_n_s32(0), vdupq_n_s32(0), vdupq_n_s32(0), vdupq_n_s32(0) };
@@ -6680,9 +6685,7 @@ void ggml_gemm_q6_K_8x8_q8_K(int                        n,
             }
 
             for (int b = 0; b < nb; b++) {
-                for (size_t i = 0; i < sizeof(block_q6_Kx8); i += 64) {
-                    __builtin_prefetch((const char *) (b_ptr + b + 1) + i);
-                }
+                ggml_prefetch_block(b_ptr + b + 1);
 
                 // 4 columns at a time, so that the int32 accumulators of the 4 rows stay in registers
                 for (int h = 0; h < 2; h++) {
