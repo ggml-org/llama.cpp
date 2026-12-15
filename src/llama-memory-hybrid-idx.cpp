@@ -499,7 +499,8 @@ llama_memory_hybrid_idx_context::llama_memory_hybrid_idx_context(llama_memory_hy
         GGML_ASSERT(n_pool_max <= UINT32_MAX - 64);
         st.n_pool_real = std::max(st.n_pool_real, uint32_t(n_pool_max));
         st.n_pool_ub   = st.n_pool_real;
-        st.n_new   = st.n_pool_real;
+        // pooling is chunked, so reserving every pool as new would only inflate the compute buffer
+        st.n_new   = std::min(st.n_pool_real, llama_memory_hybrid_idx::kpool_chunk);
         st.n_new_g = std::max(st.n_new, 1u);
         kpool_st = std::make_unique<kpool_state>(std::move(st));
         i_kpool  = 0;

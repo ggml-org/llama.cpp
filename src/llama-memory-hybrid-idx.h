@@ -100,6 +100,9 @@ public:
 
     static constexpr llama_pos POS_CLEAN = std::numeric_limits<llama_pos>::max();
 
+    // pooling chunk size in pools; bounds the raw-key staging however many pools are new
+    static constexpr uint32_t kpool_chunk = 4096;
+
     static stale_pos_t stale_pos_clean() {
         stale_pos_t res;
         res.fill(POS_CLEAN);
