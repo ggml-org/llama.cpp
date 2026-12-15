@@ -337,7 +337,8 @@ describe('MarkdownEditor', () => {
 	it('selects text in a rendered block on a drag and opens it on a click', async () => {
 		const screen = render(MarkdownEditor, { value: 'Some rendered text' });
 		const editor = editorIn(screen.container);
-		const paragraph = () => screen.container.querySelector('.cm-md-block p');
+		// the rendered paragraph has a dir attribute, the plain text shown before it does not
+		const paragraph = () => screen.container.querySelector('.cm-md-block p[dir]');
 
 		await vi.waitFor(() => expect(paragraph()?.textContent).toBe('Some rendered text'));
 

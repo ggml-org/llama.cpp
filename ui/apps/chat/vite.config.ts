@@ -84,6 +84,8 @@ export default defineConfig(({ mode }) => {
 
 		plugins: [
 			llamaUiPlugin(),
+			// .svx pages (Storybook's prose) compile at build time; chat Markdown is parsed at runtime in MarkdownContent
+			mdsvex({ smart_punctuation: true }),
 			tailwindcss(),
 			sveltekit({
 				adapter: adapter({
@@ -98,11 +100,7 @@ export default defineConfig(({ mode }) => {
 				paths: { relative: true },
 				// Consult https://svelte.dev/docs/kit/integrations
 				// for more information about preprocessors
-				// mdsvex is for content pages we write ourselves (e.g. release notes reachable from the
-				// chat app): .svx files compiled to components at build time. No page uses it yet.
-				// It can't render chat input or messages, which are typed at runtime and go through
-				// the remark/rehype pipeline in MarkdownContent instead.
-				preprocess: [vitePreprocess(), mdsvex()],
+				preprocess: [vitePreprocess()],
 				router: { type: 'hash' },
 				// registered by usePwa() so the update prompt can drive it
 				serviceWorker: { register: false }

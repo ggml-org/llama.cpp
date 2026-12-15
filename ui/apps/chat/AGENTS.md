@@ -12,15 +12,16 @@ These add to the repository's [AGENTS.md](../../../AGENTS.md) for work in `ui/ap
 
 ## Content is Markdown, custom pieces are Svelte: .svx
 
-Anything that is mostly content (a doc, an overview, a showcase or a Storybook page with prose) is written in Markdown, and whatever Markdown cannot express (a live example, a diagram, a real component) is a Svelte component placed in it. Together that is a `.svx` page, compiled by [mdsvex](https://mdsvex.pngwk.com).
+Anything that is mostly content (a doc, an overview, a showcase or a Storybook page with prose) is written in Markdown, and whatever Markdown cannot express (a live example, a diagram, a real component) is a Svelte component placed in it. Together that is a `.svx` page, compiled by [mdsvex](https://mdsvex.com).
 
 - Write the prose as plain Markdown, so it reads well as source, for people and for agents alike.
 - Put each custom piece in its own `.svelte` file and import it in the page's `<script>`. Keep logic and styles out of the `.svx` file.
 - Frame the page with a Svelte component that sets its typography, and show it in Storybook as a fullscreen story, as `introduction/Introduction.stories.svelte` does. Storybook's MDX is rendered with React and cannot hold Svelte components, so use MDX only for pages that are Markdown alone, such as Design guidelines.
 - Do not add another Markdown-to-HTML pipeline. Content goes through mdsvex; user and assistant messages go through `MarkdownContent`.
 
-### mdsvex versions
+### mdsvex
 
-- `ui/apps/chat` is on mdsvex `0.12.7`, which only Storybook's `.svx` pages use. llama-brand's Storybook pages, the logo showcase and the type specimen among them, are on `1.0.0-next.3`.
-- mdsvex 1.0 is the direction. Move `ui/apps/chat` to it, pinned to an exact `next` version, while it only serves Storybook pages; write new `.svx` pages so they work on both.
-- Messages: 1.0's `@mdsvex/render` can render a document as it streams in (`@mdsvex/render/stream`) and as Svelte (`Node.svelte`). The plan is to swap the unified/remark/rehype pipeline inside `MarkdownContent` for it, keeping `MarkdownContent`'s API, so chat messages, the live-preview Markdown editor and the Notebook (which all render through `MarkdownContent`) switch together. Check parity first: GFM, math, Mermaid, the safe-HTML config, file-mention badges and the code-block actions, plus bundle size and streaming performance.
+- `ui/apps/chat` is on mdsvex `1.2.0`, a Vite plugin in `vite.config.ts` (not a Svelte preprocessor) for the `.svx` pages. `ui/lib/ui` is on `0.12`, as a preprocessor, and llama-brand's Storybook pages are on `1.0.0-next.3`.
+- The pages are written in [Penguin-Flavoured Markdown](https://github.com/pngwn/MDsveX/blob/main/PFM.md), not GFM: `*strong*` and `_emphasis_`, ATX headings, fenced code only, and `{` is a Svelte expression unless escaped. `npx @mdsvex/migrate <file>` converts GFM. `smart_punctuation` is on, as 0.x had it.
+- Chat Markdown (`MarkdownContent`, and the Markdown editor's rendered blocks) is parsed at runtime by mdsvex's `HtmlStream`, in `MarkdownContent/mdsvex/`. There is no remark in the app. The order is: `gfmToPfm` (model output is GFM, the parser reads PFM), `MdsvexBlocks` (only new text goes to the parser, which returns HTML per block), DOMPurify, then the rehype passes in `markdown-processor.ts`.
+- The parser has no GFM mode and no sanitizer. A syntax it would read differently from GFM is fixed in `gfmToPfm` when the parser would lose text (`{`, `^`, `~`, `:name[`, `<`, `$math$`, `~~~` fences, setext headings, `[1][2]`), and in a rehype pass when the tree only needs a change (`gfm-emphasis`, `soft-breaks`, `autolink-literals`). Add a case to `tests/unit/markdown-render.test.ts` with each fix. Still different from GFM: indented code blocks and `[label]` shortcut reference links.

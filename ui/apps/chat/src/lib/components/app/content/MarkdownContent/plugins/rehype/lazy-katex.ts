@@ -1,7 +1,7 @@
 /**
  * Rehype plugin that renders math with rehype-katex, loading KaTeX only when a message has math.
  *
- * remark-math marks math as elements with a `language-math`, `math-inline` or `math-display`
+ * The parser (MdsvexBlocks) marks math as elements with a `language-math`, `math-inline` or `math-display`
  * class; a tree without one is left alone, so a chat without math never downloads KaTeX.
  */
 

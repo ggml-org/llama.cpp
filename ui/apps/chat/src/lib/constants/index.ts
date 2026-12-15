@@ -38,7 +38,6 @@ export * from './http.constants';
 export * from './key-value-pairs.constants';
 export * from './keyboard-shortcuts.constants';
 export * from './latex-protection.constants';
-export * from './literal-html.constants';
 export * from './markdown.constants';
 export * from './mermaid-blocks.constants';
 export * from './svg-blocks.constants';

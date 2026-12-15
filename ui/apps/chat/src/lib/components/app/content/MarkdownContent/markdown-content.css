@@ -5,10 +5,6 @@
 	overflow-wrap: break-word;
 }
 
-.markdown-content :global(.markdown-block--unstable) {
-	display: contents;
-}
-
 /* Streaming code block uses .code-block-wrapper styles */
 .markdown-content :global(.streaming-code-block .streaming-code-pre) {
 	background: transparent;

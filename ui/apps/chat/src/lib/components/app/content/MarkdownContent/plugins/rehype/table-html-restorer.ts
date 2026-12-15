@@ -2,8 +2,8 @@
  * Rehype plugin to restore limited HTML elements inside Markdown table cells.
  *
  * ## Problem
- * The remark/rehype pipeline neutralizes inline HTML as literal text
- * (remarkLiteralHtml) so that XML/HTML snippets in LLM responses display
+ * The Markdown pipeline shows inline HTML as literal text
+ * (gfmToPfm escapes it) so that XML/HTML snippets in LLM responses display
  * as-is instead of being rendered. This causes <br> and <ul> markup in
  * table cells to show as plain text.
  *

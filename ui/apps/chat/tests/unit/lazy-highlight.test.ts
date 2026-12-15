@@ -1,3 +1,4 @@
+import { MdsvexBlocks } from '#lib/components/app/content/MarkdownContent/mdsvex/mdsvex-blocks.ts';
 import { rehypeLazyHighlight } from '#lib/components/app/content/MarkdownContent/plugins/rehype/lazy-highlight.ts';
 import {
 	highlightCode,
@@ -6,9 +7,9 @@ import {
 	resolveHighlightLanguage
 } from '#lib/utils/code.ts';
 import type { Root } from 'hast';
+import { fromHtmlIsomorphic } from 'hast-util-from-html-isomorphic';
 import rehypeStringify from 'rehype-stringify';
-import { remark } from 'remark';
-import remarkRehype from 'remark-rehype';
+import { unified } from 'unified';
 import { describe, expect, it } from 'vitest';
 
 // one file, so these run in order against one fresh loader: nothing has loaded when it starts
@@ -69,20 +70,32 @@ async function waitForHighlight(highlight: () => string): Promise<string> {
 	return highlight();
 }
 
-const processor = remark()
-	.use(remarkRehype)
+const processor = unified()
 	.use(rehypeLazyHighlight, { aliases: { xml: ['svelte'] } })
 	.use(rehypeStringify);
 
+function parse(markdown: string): Root {
+	const blocks = new MdsvexBlocks();
+
+	blocks.update(markdown);
+
+	const html = blocks
+		.finish()
+		.map((block) => block.html)
+		.join('');
+
+	return fromHtmlIsomorphic(html, { fragment: true });
+}
+
 async function render(markdown: string): Promise<string> {
-	return processor.stringify((await processor.run(processor.parse(markdown))) as Root);
+	return processor.stringify((await processor.run(parse(markdown))) as Root);
 }
 
 describe('rehypeLazyHighlight', () => {
 	it('leaves a message without a code block as it is, in the same pass', () => {
-		const tree = processor.runSync(processor.parse('Just *text* and `code`')) as Root;
+		const tree = processor.runSync(parse('Just text and `code`')) as Root;
 
-		expect(processor.stringify(tree)).toBe('<p>Just <em>text</em> and <code>code</code></p>');
+		expect(processor.stringify(tree)).toBe('<p>Just text and <code>code</code></p>');
 	});
 
 	it('loads a block language, then highlights it in the same pass', async () => {
@@ -92,7 +105,7 @@ describe('rehypeLazyHighlight', () => {
 		expect(first).toContain('<code class="hljs language-rust">');
 		expect(first).toContain('hljs-keyword');
 
-		const second = processor.stringify(processor.runSync(processor.parse(markdown)) as Root);
+		const second = processor.stringify(processor.runSync(parse(markdown)) as Root);
 
 		expect(second).toBe(first);
 	});
@@ -110,8 +123,8 @@ describe('rehypeLazyHighlight', () => {
 
 	it('leaves unknown languages, no-highlight and blocks without a language plain', async () => {
 		expect(await render('```not-a-language\nx = 1\n```')).toBe(
-			'<pre><code class="hljs language-not-a-language">x = 1\n</code></pre>'
+			'<pre><code class="hljs language-not-a-language">x = 1</code></pre>'
 		);
-		expect(await render('```\nx = 1\n```')).toBe('<pre><code>x = 1\n</code></pre>');
+		expect(await render('```\nx = 1\n```')).toBe('<pre><code>x = 1</code></pre>');
 	});
 });

@@ -6,15 +6,12 @@
 		renderSvgDiagrams,
 		toggleDiagramSource
 	} from './markdown-diagrams';
-	import { getMarkdownProcessor, type MarkdownProcessor } from './markdown-processor';
-	import {
-		getCodeInfoFromTarget,
-		getHastNodeId,
-		getMdastNodeHash,
-		isAppendMode
-	} from './markdown-utils';
+	import { getHtmlBlockProcessor } from './markdown-processor';
+	import { getCodeInfoFromTarget } from './markdown-utils';
 	import MarkdownSurface from './MarkdownSurface.svelte';
-	import { SAFE_HTML_CONFIG } from './safe-html-config';
+	import { type HtmlBlock, MdsvexBlocks } from './mdsvex/mdsvex-blocks';
+	import { renderParsedBlock } from './mdsvex/render-markdown';
+	import { Skeleton } from '@ggml-org/llama-ui/ui/skeleton';
 	import {
 		ActionIconCopyToClipboard,
 		CodeBlockActions,
@@ -49,11 +46,8 @@
 	} from '#lib/utils/index.ts';
 	import { sanitizeSvg } from '#lib/utils/sanitize-svg.ts';
 	import { mountSvgShadow } from '#lib/utils/svg-shadow.ts';
-	import DOMPurify from 'dompurify';
-	import type { Root as HastRoot, RootContent as HastRootContent } from 'hast';
-	import type { Root as MdastRoot } from 'mdast';
 	import { mode } from 'mode-watcher';
-	import { onDestroy, tick } from 'svelte';
+	import { onDestroy } from 'svelte';
 	import { SvelteMap } from 'svelte/reactivity';
 
 	interface Props {
@@ -68,7 +62,6 @@
 	interface MarkdownBlock {
 		id: string;
 		html: string;
-		contentHash?: string;
 	}
 
 	let {
@@ -81,8 +74,22 @@
 
 	let containerRef = $state<HTMLDivElement>();
 	let renderedBlocks = $state<MarkdownBlock[]>([]);
-	let unstableBlockHtml = $state('');
+	let fallbackHtml = $state('');
 	let incompleteCodeBlock = $state<IncompleteCodeBlock | null>(null);
+	let mathPending = $state(false);
+	// a short formula closes before its placeholder would be seen
+	let mathSkeletonVisible = $state(false);
+
+	$effect(() => {
+		if (!mathPending) return;
+
+		const timer = setTimeout(() => (mathSkeletonVisible = true), MATH_SKELETON_DELAY_MS);
+
+		return () => {
+			clearTimeout(timer);
+			mathSkeletonVisible = false;
+		};
+	});
 	const streamingSvgCode = $derived.by(() => {
 		const block = incompleteCodeBlock;
 
@@ -131,12 +138,40 @@
 	let pendingMarkdown: string | null = null;
 	let isProcessing = false;
 
-	// Per-instance transform cache, avoids re-transforming stable blocks during streaming
+	// Per-instance cache of each parsed block's final HTML, so a block that did not change is not transformed again
 	// Garbage collected when component is destroyed (on conversation change)
-	const CACHE_KEY_PLAIN = 'plain';
-	const CACHE_KEY_ALLOW_HTML = 'allow-html';
 	const transformCache = new SvelteMap<string, string>();
 	let previousContent = '';
+
+	const BLOCK_ID_PREFIX = 'block';
+	// with no new text for this long, the parser closes what it kept open
+	const FINISH_DELAY_MS = 300;
+	const MATH_SKELETON_DELAY_MS = 1000;
+	let parsedBlocks: MdsvexBlocks | null = null;
+	let parsedBlocksKey = '';
+	let finishTimer: ReturnType<typeof setTimeout> | undefined;
+
+	/**
+	 * Runs each block the parser wrote through the sanitizer and the passes.
+	 * A block whose HTML did not change comes from the cache.
+	 */
+	async function transformBlocks(blocks: readonly HtmlBlock[]): Promise<MarkdownBlock[]> {
+		const processor = getHtmlBlockProcessor({ attachments, disableMath });
+		const nextBlocks: MarkdownBlock[] = [];
+
+		for (const block of blocks) {
+			let html = transformCache.get(block.html);
+
+			if (html === undefined) {
+				html = await renderParsedBlock(block.html, processor);
+				transformCache.set(block.html, html);
+			}
+
+			nextBlocks.push({ html, id: `${BLOCK_ID_PREFIX}-${block.idx}` });
+		}
+
+		return nextBlocks;
+	}
 
 	/**
 	 * Removes click event listeners from copy and preview buttons.
@@ -155,46 +190,6 @@
 		for (const button of previewButtons) {
 			button.removeEventListener('click', handlePreviewClick);
 		}
-	}
-
-	/**
-	 * Transforms a single MDAST node to HTML string with caching.
-
-	/**
-	 * Transforms a single MDAST node to HTML string with caching.
-	 * Runs the full remark/rehype plugin pipeline (GFM, math, syntax highlighting, etc.)
-	 * on an isolated single-node tree, then stringifies the resulting HAST to HTML.
-	 * Results are cached by node position hash for streaming performance.
-	 * @param processorInstance - The remark/rehype processor instance
-	 * @param node - The MDAST node to transform
-	 * @param index - Node index for hash fallback
-	 * @returns Object containing the HTML string and cache hash
-	 */
-	async function transformMdastNode(
-		processorInstance: MarkdownProcessor,
-		node: unknown,
-		index: number
-	): Promise<{ html: string; hash: string }> {
-		const hash = getMdastNodeHash(node, index);
-		// the rendered HTML also depends on allowHtml (sanitized raw vs escaped),
-		// so the cache is keyed per mode
-		const cacheKey = `${allowHtml ? CACHE_KEY_ALLOW_HTML : CACHE_KEY_PLAIN}:${hash}`;
-		const cached = transformCache.get(cacheKey);
-
-		if (cached) {
-			return { hash, html: cached };
-		}
-
-		const singleNodeRoot = { children: [node], type: 'root' };
-		const transformedRoot = (await processorInstance.run(singleNodeRoot as MdastRoot)) as HastRoot;
-		const html = processorInstance.stringify(transformedRoot);
-		const safeHtml = allowHtml
-			? (DOMPurify.sanitize(html, SAFE_HTML_CONFIG) as unknown as string)
-			: html;
-
-		transformCache.set(cacheKey, safeHtml);
-
-		return { hash, html: safeHtml };
 	}
 
 	/**
@@ -266,10 +261,10 @@
 	}
 
 	/**
-	 * Processes markdown content into stable and unstable HTML blocks.
-	 * Uses incremental rendering: stable blocks are cached, unstable block is re-rendered.
-	 * Incomplete code blocks are rendered using SyntaxHighlightedCode to maintain interactivity.
-	 * @param markdown - The raw markdown string to process
+	 * Draws the Markdown as one HTML block per top-level node. The parser takes only the text
+	 * that is new, and only blocks whose HTML changed are transformed again.
+	 * A code block still being written is drawn apart, so it stays interactive.
+	 * @param rawMarkdown - The raw markdown string to process
 	 */
 	async function processMarkdown(rawMarkdown: string) {
 		// Text glued to a closing code fence is not a fence to the parser -
@@ -281,128 +276,43 @@
 			return;
 		}
 
+		clearTimeout(finishTimer);
+
 		if (!markdown) {
 			renderedBlocks = [];
-			unstableBlockHtml = '';
 			incompleteCodeBlock = null;
+			mathPending = false;
 			previousContent = '';
 
 			return;
 		}
 
-		// Check for incomplete code block at the end of content
 		const incompleteBlock = detectIncompleteCodeBlock(markdown);
+		const source = incompleteBlock ? markdown.slice(0, incompleteBlock.openingIndex) : markdown;
+		const key = `${allowHtml}:${disableMath}`;
 
-		if (incompleteBlock) {
-			// Process only the prefix (content before the incomplete code block)
-			const prefixMarkdown = markdown.slice(0, incompleteBlock.openingIndex);
-
-			if (prefixMarkdown.trim()) {
-				const normalizedPrefix = preprocessLaTeX(prefixMarkdown);
-				const processorInstance = getMarkdownProcessor({ allowHtml, attachments, disableMath });
-				const ast = processorInstance.parse(normalizedPrefix) as MdastRoot;
-				const mdastChildren = (ast as { children?: unknown[] }).children ?? [];
-				const nextBlocks: MarkdownBlock[] = [];
-				// Check if we're in append mode for cache reuse
-				const appendMode = isAppendMode(prefixMarkdown, previousContent);
-				const previousBlockCount = appendMode ? renderedBlocks.length : 0;
-
-				// All prefix blocks are now stable since code block is separate
-				for (let index = 0; index < mdastChildren.length; index++) {
-					const child = mdastChildren[index];
-
-					// In append mode, reuse previous blocks if unchanged
-					if (appendMode && index < previousBlockCount) {
-						const prevBlock = renderedBlocks[index];
-						const currentHash = getMdastNodeHash(child, index);
-
-						if (prevBlock?.contentHash === currentHash) {
-							nextBlocks.push(prevBlock);
-
-							continue;
-						}
-					}
-
-					// Transform this block (with caching)
-					const { hash, html } = await transformMdastNode(processorInstance, child, index);
-					const id = getHastNodeId(
-						{ position: (child as { position?: unknown }).position } as HastRootContent,
-						index
-					);
-
-					nextBlocks.push({ contentHash: hash, html, id });
-				}
-
-				renderedBlocks = nextBlocks;
-			} else {
-				renderedBlocks = [];
-			}
-
-			previousContent = prefixMarkdown;
-			unstableBlockHtml = '';
-			incompleteCodeBlock = incompleteBlock;
-
-			return;
+		if (!parsedBlocks || parsedBlocksKey !== key) {
+			parsedBlocks?.destroy();
+			parsedBlocks = new MdsvexBlocks({ allowHtml, disableMath });
+			parsedBlocksKey = key;
 		}
 
-		// No incomplete code block - use standard processing
-		incompleteCodeBlock = null;
+		const blocks = source.trim() ? parsedBlocks.update(preprocessLaTeX(source)) : [];
 
-		const normalized = preprocessLaTeX(markdown);
-		const processorInstance = getMarkdownProcessor({ allowHtml, attachments, disableMath });
-		const ast = processorInstance.parse(normalized) as MdastRoot;
-		const mdastChildren = (ast as { children?: unknown[] }).children ?? [];
-		const stableCount = Math.max(mdastChildren.length - 1, 0);
-		const nextBlocks: MarkdownBlock[] = [];
-		// Check if we're in append mode for cache reuse
-		const appendMode = isAppendMode(markdown, previousContent);
-		const previousBlockCount = appendMode ? renderedBlocks.length : 0;
-
-		for (let index = 0; index < stableCount; index++) {
-			const child = mdastChildren[index];
-
-			// In append mode, reuse previous blocks if unchanged
-			if (appendMode && index < previousBlockCount) {
-				const prevBlock = renderedBlocks[index];
-				const currentHash = getMdastNodeHash(child, index);
-
-				if (prevBlock?.contentHash === currentHash) {
-					nextBlocks.push(prevBlock);
-
-					continue;
-				}
-			}
-
-			// Transform this block (with caching)
-			const { hash, html } = await transformMdastNode(processorInstance, child, index);
-			const id = getHastNodeId(
-				{ position: (child as { position?: unknown }).position } as HastRootContent,
-				index
-			);
-
-			nextBlocks.push({ contentHash: hash, html, id });
-		}
-
-		let unstableHtml = '';
-
-		if (mdastChildren.length > stableCount) {
-			const unstableChild = mdastChildren[stableCount];
-			const singleNodeRoot = { children: [unstableChild], type: 'root' };
-			const transformedRoot = (await processorInstance.run(
-				singleNodeRoot as MdastRoot
-			)) as HastRoot;
-
-			unstableHtml = processorInstance.stringify(transformedRoot);
-
-			if (allowHtml) {
-				unstableHtml = DOMPurify.sanitize(unstableHtml, SAFE_HTML_CONFIG) as unknown as string;
-			}
-		}
-
-		renderedBlocks = nextBlocks;
+		renderedBlocks = await transformBlocks(blocks);
+		mathPending = source.trim() ? parsedBlocks.mathPending : false;
+		fallbackHtml = '';
+		incompleteCodeBlock = incompleteBlock;
 		previousContent = markdown;
-		await tick(); // Force DOM sync before updating unstable HTML block
-		unstableBlockHtml = unstableHtml;
+
+		if (!source.trim()) return;
+
+		finishTimer = setTimeout(async () => {
+			if (isProcessing || !parsedBlocks) return;
+
+			renderedBlocks = await transformBlocks(parsedBlocks.finish());
+			mathPending = false;
+		}, FINISH_DELAY_MS);
 	}
 
 	/**
@@ -616,7 +526,7 @@
 		} catch (error) {
 			console.error('Failed to process markdown:', error);
 			renderedBlocks = [];
-			unstableBlockHtml = markdown.replace(/\n/g, '<br>');
+			fallbackHtml = markdown.replace(/\n/g, '<br>');
 		} finally {
 			isProcessing = false;
 		}
@@ -635,9 +545,9 @@
 
 	$effect(() => {
 		const hasRenderedBlocks = renderedBlocks.length > 0;
-		const hasUnstableBlock = Boolean(unstableBlockHtml);
+		const hasFallback = Boolean(fallbackHtml);
 
-		if ((hasRenderedBlocks || hasUnstableBlock) && containerRef) {
+		if ((hasRenderedBlocks || hasFallback) && containerRef) {
 			setupCodeBlockActions();
 			setupImageErrorHandlers();
 			renderMermaidDiagrams(containerRef);
@@ -654,6 +564,8 @@
 	});
 
 	onDestroy(() => {
+		clearTimeout(finishTimer);
+		parsedBlocks?.destroy();
 		cleanupEventListeners();
 	});
 </script>
@@ -671,13 +583,16 @@
 		</div>
 	{/each}
 
-	{#if unstableBlockHtml}
-		<div
-			class="markdown-block markdown-block--unstable"
-			{...{ [MARKDOWN_DATA_ATTRS.BLOCK_ID]: 'unstable' }}
-		>
+	{#if fallbackHtml}
+		<div class="markdown-block">
 			<!-- eslint-disable-next-line no-at-html-tags -->
-			{@html unstableBlockHtml}
+			{@html fallbackHtml}
+		</div>
+	{/if}
+
+	{#if mathSkeletonVisible}
+		<div aria-hidden="true" class="markdown-block my-4 flex justify-center" data-math-pending>
+			<Skeleton class="h-10 w-2/5" />
 		</div>
 	{/if}
 

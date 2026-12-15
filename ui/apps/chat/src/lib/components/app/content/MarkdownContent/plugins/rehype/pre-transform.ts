@@ -86,7 +86,8 @@ export function createPreTransform(
 					children: [{ type: 'text', value: text } as Text],
 					// Keep the highlighted code element so the block can offer a source
 					// view that matches the app code blocks without re highlighting.
-					data: { sourceCode: codeElement } satisfies DiagramPreData,
+					// the cast: hast-util-from-parse5 types a parsed element's data with a position this one has not
+					data: { sourceCode: codeElement } satisfies DiagramPreData as Element['data'],
 					properties: {
 						className: [targetClass]
 					},

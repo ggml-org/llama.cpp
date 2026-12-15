@@ -136,3 +136,14 @@ export const SAFE_HTML_CONFIG = {
 		'annotation'
 	]
 };
+
+/**
+ * For a block the mdsvex parser wrote, sanitized before the passes add the app's own controls:
+ * the same allow list plus what the parser itself writes for GFM (task boxes, strikethrough,
+ * footnotes) and the marker rehypeGfmEmphasis reads.
+ */
+export const PARSED_BLOCK_HTML_CONFIG = {
+	...SAFE_HTML_CONFIG,
+	ADD_ATTR: ['data-md', 'checked', 'disabled', 'translate'],
+	ADD_TAGS: ['input', 'del', 'section']
+};

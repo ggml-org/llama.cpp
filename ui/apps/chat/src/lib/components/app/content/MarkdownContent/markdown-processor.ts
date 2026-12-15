@@ -1,79 +1,47 @@
-// Shared remark/rehype pipeline factory for MarkdownContent.
+// The passes MarkdownContent runs over each block of HTML the mdsvex parser wrote.
 //
-// The frozen plugin chain is expensive to build ( ~15 plugin instances ),
-// and MarkdownContent used to rebuild it on every processMarkdown call:
-// once per block at mount, and again on every coalesced chunk while
-// streaming. Pipelines without attachments are shared process-wide per
-// math flag; attachment-bearing pipelines are cached by the attachments
-// array identity, which changes whenever extras are updated.
+// The frozen plugin chain is expensive to build, so processors without attachments are shared
+// process-wide per math flag; ones with attachments are cached by the attachments array identity.
 
+import { rehypeAutolinkLiterals } from './plugins/rehype/autolink-literals';
 import { rehypeEnhanceCodeBlocks } from './plugins/rehype/enhance-code-blocks';
 import { rehypeEnhanceLinks } from './plugins/rehype/enhance-links';
 import { rehypeEnhanceMermaidBlocks } from './plugins/rehype/enhance-mermaid-blocks';
 import { rehypeEnhanceSvgBlocks } from './plugins/rehype/enhance-svg-blocks';
 import { rehypeEnhanceTables } from './plugins/rehype/enhance-tables';
 import { rehypeFileBadge } from './plugins/rehype/file-badge';
+import { rehypeGfmEmphasis } from './plugins/rehype/gfm-emphasis';
 import { rehypeLazyHighlight } from './plugins/rehype/lazy-highlight';
 import { rehypeLazyKatex } from './plugins/rehype/lazy-katex';
 import { rehypeMermaidPre } from './plugins/rehype/mermaid-pre';
 import { rehypeRtlSupport } from './plugins/rehype/rehype-rtl-support';
 import { rehypeResolveAttachmentImages } from './plugins/rehype/resolve-attachment-images';
+import { rehypeSoftBreaks } from './plugins/rehype/soft-breaks';
 import { rehypeSvgPre } from './plugins/rehype/svg-pre';
 import { rehypeRestoreTableHtml } from './plugins/rehype/table-html-restorer';
-import { remarkLiteralHtml } from './plugins/remark/literal-html';
 import { FileTypeText } from '#lib/enums/files.enums.ts';
 import type { DatabaseMessageExtra } from '#lib/types/database.js';
-import type { Root as HastRoot } from 'hast';
-import type { Root as MdastRoot } from 'mdast';
+import { fromHtmlIsomorphic } from 'hast-util-from-html-isomorphic';
 import rehypeStringify from 'rehype-stringify';
-import { remark } from 'remark';
-import remarkBreaks from 'remark-breaks';
-import remarkGfm from 'remark-gfm';
-import remarkMath from 'remark-math';
-import remarkRehype from 'remark-rehype';
-
-export interface MarkdownProcessor {
-	parse(markdown: string): MdastRoot;
-	run(tree: MdastRoot): Promise<HastRoot>;
-	stringify(tree: HastRoot): string;
-}
+import { unified } from 'unified';
 
 export interface MarkdownProcessorOptions {
 	attachments?: DatabaseMessageExtra[];
 	disableMath?: boolean;
-	/** Render raw HTML found in the markdown instead of escaping it. */
+	/** Keep raw HTML found in the Markdown (sanitized) instead of showing it as text. */
 	allowHtml?: boolean;
 }
 
-const sharedPipelines = new Map<string, MarkdownProcessor>();
-const attachmentPipelines = new WeakMap<object, Map<string, MarkdownProcessor>>();
-
-function buildPipeline({
-	allowHtml = false,
-	attachments,
-	disableMath = false
-}: MarkdownProcessorOptions): MarkdownProcessor {
-	// eslint-disable-next-line @typescript-eslint/no-explicit-any
-	let proc: any = remark().use(remarkGfm); // GitHub Flavored Markdown
-
-	if (!disableMath) {
-		proc = proc.use(remarkMath); // Parse $inline$ and $$block$$ math
-	}
-
-	proc = proc.use(remarkBreaks); // Convert line breaks to <br>
-
-	if (!allowHtml) {
-		// Treat raw HTML as literal text with preserved indentation
-		proc = proc.use(remarkLiteralHtml);
-	}
-
-	proc = proc.use(remarkRehype, allowHtml ? { allowDangerousHtml: true } : undefined);
+// The passes that add the app's rendering to the parsed HTML, and the serializer
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function useEnhancers(processor: any, { attachments, disableMath }: MarkdownProcessorOptions) {
+	let proc = processor;
 
 	if (!disableMath) {
 		proc = proc.use(rehypeLazyKatex); // Render math using KaTeX, loaded on the first message with math
 	}
 
-	const pipeline = proc
+	return proc
 		.use(rehypeLazyHighlight, {
 			aliases: { [FileTypeText.XML]: [FileTypeText.SVELTE, FileTypeText.VUE] }
 		}) // Add syntax highlighting, loading highlight.js with the first message that has a code block
@@ -89,38 +57,45 @@ function buildPipeline({
 		.use(rehypeResolveAttachmentImages, { attachments })
 		.use(rehypeRtlSupport) // Add bidirectional text support
 		.use(rehypeStringify, { allowDangerousHtml: true }); // Convert to HTML string
-
-	return pipeline as MarkdownProcessor;
 }
 
-export function getMarkdownProcessor(options: MarkdownProcessorOptions): MarkdownProcessor {
+export interface HtmlBlockProcessor {
+	/** The final HTML of one block of HTML the mdsvex parser wrote. */
+	render(html: string): Promise<string>;
+}
+
+const htmlProcessors = new Map<boolean, HtmlBlockProcessor>();
+const attachmentHtmlProcessors = new WeakMap<object, Map<boolean, HtmlBlockProcessor>>();
+
+function buildHtmlProcessor(options: MarkdownProcessorOptions): HtmlBlockProcessor {
+	const proc = unified().use(rehypeGfmEmphasis).use(rehypeSoftBreaks).use(rehypeAutolinkLiterals);
+	const pipeline = useEnhancers(proc, options);
+
+	return {
+		async render(html) {
+			const tree = fromHtmlIsomorphic(html, { fragment: true });
+
+			return pipeline.stringify(await pipeline.run(tree));
+		}
+	};
+}
+
+/** The processor for blocks from MdsvexBlocks: it parses nothing, the HTML is already there. */
+export function getHtmlBlockProcessor(options: MarkdownProcessorOptions): HtmlBlockProcessor {
+	const disableMath = Boolean(options.disableMath);
+
+	let processors = htmlProcessors;
+
 	if (options.attachments && options.attachments.length > 0) {
-		let byOptions = attachmentPipelines.get(options.attachments);
-
-		if (!byOptions) {
-			byOptions = new Map<string, MarkdownProcessor>();
-			attachmentPipelines.set(options.attachments, byOptions);
-		}
-
-		const key = `${Boolean(options.disableMath)}:${Boolean(options.allowHtml)}`;
-
-		let cached = byOptions.get(key);
-
-		if (!cached) {
-			cached = buildPipeline(options);
-			byOptions.set(key, cached);
-		}
-
-		return cached;
+		processors = attachmentHtmlProcessors.get(options.attachments) ?? new Map();
+		attachmentHtmlProcessors.set(options.attachments, processors);
 	}
 
-	const key = `${Boolean(options.disableMath)}:${Boolean(options.allowHtml)}`;
-
-	let cached = sharedPipelines.get(key);
+	let cached = processors.get(disableMath);
 
 	if (!cached) {
-		cached = buildPipeline(options);
-		sharedPipelines.set(key, cached);
+		cached = buildHtmlProcessor(options);
+		processors.set(disableMath, cached);
 	}
 
 	return cached;
