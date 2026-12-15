@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -2762,6 +2763,64 @@ private:
 static constexpr size_t NATIVE_TOOL_GET_INFO_MAX_OUTPUT = 4096;
 static constexpr int    NATIVE_TOOL_GET_INFO_TIMEOUT    = 5; // seconds
 
+struct native_tool_get_datetime : native_tool {
+    native_tool_get_datetime() {
+        name = "get_datetime";
+        display_name = "Get Date and Time";
+    }
+
+    json get_definition() const override {
+        return {{"type", "function"}, {"function", {
+            {"name", name},
+            {"description", "Get the current date and time in UTC."},
+            {"parameters", {{"type", "object"}, {"properties", json::object()}}},
+        }}};
+    }
+
+    json invoke(json, stream *, const std::function<bool()> &) const override {
+        const auto now = std::time(nullptr);
+        std::tm utc = {};
+#ifdef _WIN32
+        const bool ok = gmtime_s(&utc, &now) == 0;
+#else
+        const bool ok = gmtime_r(&now, &utc) != nullptr;
+#endif
+        char result[32];
+        if (!ok || !std::strftime(result, sizeof(result), "%Y-%m-%dT%H:%M:%SZ", &utc)) {
+            return {{"error", "cannot read current time"}};
+        }
+        return {{"result", result}, {"timezone", "UTC"}};
+    }
+};
+
+struct native_tool_search_chat : native_tool {
+    decltype(agent_native_params::search_chat) search;
+
+    explicit native_tool_search_chat(const agent_native_params & params) : search(params.search_chat) {
+        name = "search_chat";
+        display_name = "Search Chats";
+    }
+
+    json get_definition() const override {
+        return {{"type", "function"}, {"function", {
+            {"name", name},
+            {"description", "Search other saved chats on this server. Return the 10 most recent matching chats with excerpts from the visible branch."},
+            {"parameters", {
+                {"type", "object"},
+                {"properties", {{"query", {{"type", "string"}, {"description", "Text to find in titles or messages. Omit to list recent chats."}}}}},
+            }},
+        }}};
+    }
+
+    json invoke(json args, stream *, const std::function<bool()> & stop) const override {
+        auto query = args.contains("query") ? args.at("query").get<std::string>() : std::string();
+        if (query.size() > 256) {
+            return {{"error", "query exceeds 256 bytes"}};
+        }
+        return {{"plain_text_response", search(query, stop)}};
+    }
+};
+
 struct native_tool_get_info : native_tool {
     native_tool_get_info() {
         name = "get_info";
@@ -2901,17 +2960,21 @@ struct tool_environment {
             config.args.assign(argv.begin() + 1, argv.end());
             config.cwd.clear();
         });
-        setup(params.tools, mcp);
+        setup(params, mcp);
     }
 
-    void setup(const std::vector<std::string> & enabled_tools, agent_mcp & mcp_mgr) {
+    void setup(const agent_native_params & params, agent_mcp & mcp_mgr) {
+        const auto & enabled_tools = params.tools;
         if (!enabled_tools.empty()) {
-            if (!common_subproc::is_supported()) {
-                throw std::runtime_error("subprocess is not enabled on this build");
-            }
-
             std::unordered_set<std::string> enabled_set(enabled_tools.begin(), enabled_tools.end());
-            auto all_tools = build_tools(&jobs);
+            std::vector<std::unique_ptr<native_tool>> all_tools;
+            if (common_subproc::is_supported()) {
+                all_tools = build_tools(&jobs);
+            }
+            all_tools.push_back(std::make_unique<native_tool_get_datetime>());
+            if (params.search_chat) {
+                all_tools.push_back(std::make_unique<native_tool_search_chat>(params));
+            }
 
             // collect all known tool names for validation
             std::vector<std::string> known_names;

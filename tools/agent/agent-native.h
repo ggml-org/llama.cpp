@@ -19,6 +19,7 @@ struct agent_native_params {
     std::string runtime; // empty = local, docker:<image>, podman:<image>, <engine>-container:<id>, ssh:<target>
     std::string mcp_servers_config;
     std::string mcp_servers_json;
+    std::function<std::string(const std::string &, const std::function<bool()> &)> search_chat;
 };
 
 struct agent_native {

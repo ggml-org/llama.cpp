@@ -1,9 +1,3 @@
-// A chat-only build (VITE_PUBLIC_AGENTIC=false) offers no tools, no MCP and no
-// agentic settings. A full build gives the model the tools that run in the
-// browser with Enable MCP on or for a server that offers its own tools, and
-// shows tools and their settings only for such a server. The flag is read when the constants load, so each case loads
-// them fresh.
-
 // loaded once up front, so the first case's fresh load is not the cold one
 import '#lib/constants/index.ts';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -79,35 +73,40 @@ describe('chat-only build', { timeout: 30_000 }, () => {
 });
 
 describe('agent mode', { timeout: 30_000 }, () => {
-	it('gives the browser tools only with Enable MCP on or a server that offers its tools', async () => {
+	it('offers the three browser tools independently of MCP and none in server mode', async () => {
 		vi.resetModules();
 
 		const { agentMode } = await import('#lib/stores/agent-mode.svelte.ts');
 		const { SETTINGS_KEYS } = await import('#lib/constants/index.ts');
-		const { ToolSource } = await import('#lib/enums/index.ts');
 		const { settingsStore } = await import('#lib/stores/settings/index.svelte.ts');
 		const { toolsStore } = await import('#lib/stores/tools.svelte.ts');
 		const { activateBuiltInTools } = await import('../helpers/built-in-tools');
-		const hasBrowserTools = () =>
-			toolsStore.allTools.some((tool) => tool.source === ToolSource.BROWSER);
+		const names = () =>
+			toolsStore
+				.getEnabledToolsForLLM()
+				.map((tool) => tool.function.name)
+				.sort();
+		const defaults = ['get_datetime', 'run_javascript', 'search_chat'];
 
 		await activateBuiltInTools();
 
 		expect(agentMode.enabled).toBe(true);
 		expect(agentMode.fromServer).toBe(false);
 		expect(settingsStore.config[SETTINGS_KEYS.ENABLE_MCP]).toBe(false);
-		expect(hasBrowserTools()).toBe(false);
+		expect(names()).toEqual(defaults);
 
 		settingsStore.config[SETTINGS_KEYS.ENABLE_MCP] = true;
 
-		expect(hasBrowserTools()).toBe(true);
+		expect(names()).toEqual(defaults);
 
 		settingsStore.config[SETTINGS_KEYS.ENABLE_MCP] = false;
 		const { serverStore } = await import('#lib/stores/llama-server.svelte.ts');
 
 		serverStore.props = { agent_enabled: true } as typeof serverStore.props;
 
-		expect(hasBrowserTools()).toBe(true);
+		expect(names()).toEqual(defaults);
+		agentMode.server = true;
+		expect(names()).toEqual([]);
 	});
 
 	it('shows the tools only for a server that offers its tools or its proxy', async () => {

@@ -9,13 +9,17 @@
 #include <mutex>
 
 bool server_agent_prepare(common_params & params) {
+    const bool default_tools = params.server_tools.empty();
+    if (params.server_tools.size() == 1 && params.server_tools.front() == "none") {
+        params.server_tools.clear();
+    }
+    const bool mcp_enabled = !params.mcp_servers_config.empty() || !params.mcp_servers_json.empty();
     const bool local = !params.server_connect && std::all_of(params.hostnames.begin(), params.hostnames.end(), [](const std::string & host) {
         return string_ends_with(host, ".sock") || host == "localhost" || host == "::1" || host == "[::1]" ||
                (string_starts_with(host, "127.") && host.find_first_not_of("0123456789.") == std::string::npos);
     });
     if (!local && params.api_keys.empty() && !params.server_tools_allow_unauth) {
-        if (params.ui_mcp_proxy || (params.server_agent && (!params.server_tools.empty() ||
-                !params.mcp_servers_config.empty() || !params.mcp_servers_json.empty()))) {
+        if (params.ui_mcp_proxy || (params.server_agent && (!params.server_tools.empty() || mcp_enabled))) {
             SRV_ERR("%s", "server tools, MCP servers or MCP proxy require --api-key on a non-loopback address, or --allow-unauthenticated-tools on a trusted network\n");
             return false;
         }
@@ -23,6 +27,13 @@ bool server_agent_prepare(common_params & params) {
             SRV_WRN("%s", "disabling agent sessions on a non-loopback address without an API key\n");
             params.server_agent = false;
         }
+    }
+    if (params.server_agent && default_tools) {
+        params.server_tools = {"all"};
+    }
+    if (((params.server_agent && (!params.server_tools.empty() || mcp_enabled)) || params.ui_mcp_proxy) && !params.cors_origins_explicit) {
+        SRV_WRN("%s", "server tools, MCP servers or MCP proxy are enabled, using localhost as default CORS origin (change via --cors-origins)\n");
+        params.cors_origins = "localhost";
     }
     return true;
 }
