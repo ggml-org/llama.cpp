@@ -1,4 +1,5 @@
 #include "build-info.h"
+#include "server-service.h"
 
 #include "llama.h"
 
@@ -32,10 +33,16 @@ static int llama_update(int argc, char ** argv) {
 
 #ifdef LLAMA_INSTALL_BUILD
 #if defined(_WIN32)
-    return system("powershell -NoProfile -ExecutionPolicy Bypass -Command \"irm https://llama.app/install.ps1 | iex\"");
+    const int rc = system("powershell -NoProfile -ExecutionPolicy Bypass -Command \"irm https://llama.app/install.ps1 | iex\"");
 #else
-    return system("curl -fsSL https://llama.app/install.sh | sh");
+    const int rc = system("curl -fsSL https://llama.app/install.sh | sh");
 #endif
+    // a running service keeps the binary it started with
+    if (rc == 0 && server_service_running()) {
+        auto lock = server_service_lock::read();
+        printf("warning: the llama service (pid %d) still runs the previous version, restart it with 'llama service restart'\n", lock.has_value() ? lock->pid : 0);
+    }
+    return rc;
 #else
     printf("Updates are available only when installed from https://llama.app\n");
     return 1;
