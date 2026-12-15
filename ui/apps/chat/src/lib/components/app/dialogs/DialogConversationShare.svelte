@@ -53,8 +53,8 @@
 	// where the browser has no crypto.randomUUID (a plain http origin)
 	const HUB_SERVER_FALLBACK_ID = `${MCP_SERVER_ID_PREFIX}-${HUGGING_FACE_MCP_SERVER.name}`;
 
-	// the account is the Hugging Face MCP server's: signing in is adding that server, or signing
-	// in on the one already there
+	// one sign-in for sharing and the Hub's MCP server: made here on its own, or with the server
+	// added in the same click
 	let hasHubServer = $derived(
 		parseMcpServerSettings(settingsStore.config[SETTINGS_KEYS.MCP_SERVERS]).some((server) =>
 			isHuggingFaceMcpUrl(server.url)
@@ -62,8 +62,8 @@
 	);
 
 	/**
-	 * Adds the Hugging Face MCP server and signs in to it, in the one click. The dialog stays:
-	 * once signed in, it is the share form.
+	 * Adds the Hugging Face MCP server and signs in, in the one click: the server and sharing use
+	 * the same sign-in. The dialog stays: once signed in, it is the share form.
 	 */
 	function addHubServerAndSignIn() {
 		const servers = parseMcpServerSettings(settingsStore.config[SETTINGS_KEYS.MCP_SERVERS]);
@@ -144,43 +144,43 @@
 {/snippet}
 
 {#snippet signIn()}
-	{#if hasHubServer}
-		<div class="flex flex-col gap-3">
-			<p class="text-body-sm text-muted-foreground">{TEXT.MANAGE_HINT}</p>
+	<div class="flex flex-col gap-4">
+		<p class="text-body-sm text-muted-foreground">
+			{hasHubServer ? TEXT.MANAGE_HINT : TEXT.SIGN_IN_HINT}
+		</p>
 
-			<div class="grid gap-2 sm:grid-cols-2">
-				<Button
-					disabled={huggingFace.isSigningInWithHf}
-					onclick={() => huggingFace.signInWithHuggingFacePopup()}
-				>
-					{#if huggingFace.isSigningInWithHf}
-						<Loader2 class="animate-spin" />
-					{:else}
-						<HfLogo />
-					{/if}
+		<div class={['grid gap-2', hasHubServer && 'sm:grid-cols-2']}>
+			<Button
+				disabled={huggingFace.isSigningInWithHf}
+				onclick={() => huggingFace.signInWithHuggingFacePopup()}
+			>
+				{#if huggingFace.isSigningInWithHf}
+					<Loader2 class="animate-spin" />
+				{:else}
+					<HfLogo />
+				{/if}
 
-					{TEXT.SIGN_IN}
-				</Button>
+				{TEXT.SIGN_IN}
+			</Button>
 
+			{#if hasHubServer}
 				<Button onclick={openMcpServers} variant="outline">{TEXT.MANAGE}</Button>
-			</div>
-
-			{#if huggingFace.isSigningInWithHf}
-				<p class="text-caption text-muted-foreground">
-					{TEXT.SIGN_IN_PENDING}
-					<button class="underline" onclick={() => huggingFace.cancelSignInWithHf()} type="button">
-						{TEXT.SIGN_IN_CANCEL}
-					</button>
-				</p>
-			{:else if huggingFace.oauthError}
-				<p class="text-caption text-destructive">{huggingFace.oauthError}</p>
 			{/if}
 		</div>
-	{:else}
-		<!-- the server to add, as its card will look, and what it brings -->
-		<div class="flex flex-col gap-4">
-			<p class="text-body-sm text-muted-foreground">{TEXT.CONNECT_HINT}</p>
 
+		{#if huggingFace.isSigningInWithHf}
+			<p class="text-caption text-muted-foreground">
+				{TEXT.SIGN_IN_PENDING}
+				<button class="underline" onclick={() => huggingFace.cancelSignInWithHf()} type="button">
+					{TEXT.SIGN_IN_CANCEL}
+				</button>
+			</p>
+		{:else if huggingFace.oauthError}
+			<p class="text-caption text-destructive">{huggingFace.oauthError}</p>
+		{/if}
+
+		<!-- before the first sign-in: the server that would share it, as its card will look -->
+		{#if !hasHubServer && !huggingFace.user}
 			<div class="flex flex-col gap-5 rounded-2xl border border-border/60 bg-muted/40 p-5">
 				<div class="flex items-center gap-3">
 					<img alt="" class="size-9 shrink-0 rounded-lg" src={HUGGING_FACE_MCP_SERVER.iconUrl} />
@@ -188,7 +188,7 @@
 					<div class="flex min-w-0 flex-col gap-0.5">
 						<span class="text-label">{HUGGING_FACE_MCP_SERVER.name}</span>
 
-						<p class="text-caption text-muted-foreground">{HUGGING_FACE_MCP_SERVER.description}</p>
+						<p class="text-caption text-muted-foreground">{TEXT.CONNECT_HINT}</p>
 					</div>
 				</div>
 
@@ -202,14 +202,18 @@
 					{/each}
 				</ul>
 
-				<Button onclick={addHubServerAndSignIn}>
+				<Button
+					disabled={huggingFace.isSigningInWithHf}
+					onclick={addHubServerAndSignIn}
+					variant="outline"
+				>
 					<Plus />
 
 					{TEXT.CONNECT}
 				</Button>
 			</div>
-		</div>
-	{/if}
+		{/if}
+	</div>
 {/snippet}
 
 {#if HUGGING_FACE_ENABLED}

@@ -31,7 +31,7 @@ import {
 	currentHuggingFaceAccountHeaders,
 	refreshHuggingFaceAccount,
 	signInHuggingFaceAccountWithToken,
-	signOutHuggingFaceAccount
+	signOutHuggingFaceAccountOf
 } from '#lib/extensions/mcp/hf-account.ts';
 import { mcpOAuthFlow } from '#lib/extensions/mcp/oauth/flow.svelte.ts';
 // direct imports between stores, not via the barrel, to avoid circular deps
@@ -1060,12 +1060,12 @@ class MCPStore implements McpHealthHost {
 				.catch((error) => console.warn(`[MCPStore] Could not sign out of ${id}:`, error))
 				.finally(() => mcpOAuthStorage.remove(id));
 
-			// the last Hub MCP server takes the Hugging Face sign-in with it
+			// a Hugging Face sign-in made with the server's own token goes with it
 			const isLastHubServer =
 				isHuggingFaceMcpUrl(removed.url) &&
 				!servers.some((s) => s.id !== id && isHuggingFaceMcpUrl(s.url));
 
-			if (isLastHubServer) signOutHuggingFaceAccount();
+			if (isLastHubServer) signOutHuggingFaceAccountOf(removed);
 		}
 
 		settingsStore.updateConfig(

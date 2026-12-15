@@ -1,9 +1,9 @@
 /**
  * The Hugging Face account as a way to sign in to the Hub's MCP server.
  *
- * Signing in with Hugging Face is what lets the Hub's MCP server act for the user: once signed
- * in, the server takes the account's token as a Bearer header and answers for that user, with
- * no switch to turn on. Only the Hub's own MCP endpoint ever gets the token.
+ * The app has one Hugging Face sign-in, for sharing and the Hub alike, made with or without the
+ * Hub's MCP server. Once signed in, that server takes the account's token as a Bearer header and
+ * answers for the user, with no switch to turn on. Only the Hub's own MCP endpoint gets the token.
  */
 
 import { errorMessage, isHuggingFaceMcpUrl } from '@ggml-org/llama-huggingface';
@@ -86,12 +86,16 @@ export function signInHuggingFaceAccountWithToken(server: HuggingFaceAccountServ
 	void huggingFace.signIn(token).catch((error) => toast.error(errorMessage(error)));
 }
 
-/** Signs the Hugging Face account out, forgetting its tokens: the Hub's MCP server was removed. */
-export function signOutHuggingFaceAccount(): void {
-	// signed out even when the account was never looked up: stored tokens go either way
-	if (!HUGGING_FACE_ENABLED) return;
+/**
+ * Signs the Hugging Face account out when the removed Hub MCP server's own token is what signed
+ * it in. A sign-in with Hugging Face stays: sharing and the Hub use it without the server too.
+ */
+export function signOutHuggingFaceAccountOf(server: HuggingFaceAccountServer): void {
+	if (!HUGGING_FACE_ENABLED || !isHuggingFaceMcpUrl(server.url)) return;
 
-	huggingFace.signOut();
+	const token = bearerTokenOf(server.headers);
+
+	if (token && token === huggingFace.accessToken) huggingFace.signOut();
 }
 
 /** Whether the account is signed in and its token lets the Hub's MCP server act for it. */

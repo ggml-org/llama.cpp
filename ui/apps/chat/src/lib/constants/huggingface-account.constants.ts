@@ -48,24 +48,24 @@ export const HUGGING_FACE_MCP_SERVER = {
 export const CONVERSATION_SHARE_TEXT = {
 	commitMessage: (name: string) => `Add trace: ${name}`,
 	CONNECT: 'Add Hugging Face MCP server',
-	/** What adding the Hugging Face MCP server makes possible, under its card in the share dialog. */
+	/** What the Hugging Face MCP server adds to the sign-in, on its card in the share dialog. */
 	CONNECT_BENEFITS: [
-		'Share conversations to a dataset as agent traces',
 		'Search models, datasets, Spaces and docs from a chat',
 		'See model details and avatars, and discover models on the Hub'
 	],
-	CONNECT_HINT: 'Sharing uses the Hugging Face MCP server. Add it and sign in to share.',
+	CONNECT_HINT: 'Add it to use the same sign-in in your chats.',
 	CONVERSATION_NOT_FOUND: 'Conversation not found.',
 	LINK_COPIED: 'Link copied',
 	MANAGE: 'Open MCP servers',
 	MANAGE_HINT:
-		"Sharing uses your Hugging Face MCP server's sign-in. Sign in, or give the server an access token that can write.",
+		'Your Hugging Face MCP server uses the same sign-in. Sign in, or give the server an access token that can write.',
 	messageCount: (count: number) => (count === 1 ? '1 message' : `${count} messages`),
 	SCOPE_ALL: 'Whole conversation',
 	SCOPE_UP_TO_MESSAGE: 'Up to this message',
 	SHARED: 'Conversation shared to Hugging Face',
 	SIGN_IN: 'Sign in with Hugging Face',
 	SIGN_IN_CANCEL: 'Cancel',
+	SIGN_IN_HINT: 'Sign in with Hugging Face to share.',
 	SIGN_IN_PENDING: 'Finish signing in on the Hugging Face page.',
 	subject: (name: string) => `"${name}"`,
 	SUBJECT_FALLBACK: 'this conversation'

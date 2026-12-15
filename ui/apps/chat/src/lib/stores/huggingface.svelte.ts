@@ -2,8 +2,8 @@
  * huggingFace - the Hugging Face account Llama Chat is signed in with
  *
  * The account, its sign-in and the upload of a trace live in @ggml-org/llama-huggingface;
- * this file says who the app is. Sharing a conversation is what asks for the sign-in, so it
- * starts in the share dialog, and Settings > General shows the account once there is one.
+ * this file says who the app is. One sign-in serves sharing and the Hub's MCP server: it starts
+ * in the share dialog or on that server's card, and either shows the account once there is one.
  */
 
 import { isHuggingFaceMcpUrl } from '@ggml-org/llama-huggingface';
