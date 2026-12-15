@@ -277,6 +277,10 @@ namespace GGUFMeta {
     template<typename T>
     typename std::enable_if<std::is_integral<T>::value, bool>::type
     llama_model_loader::get_arr_n(const std::string & key, T & result, bool required) {
+        if (kv_overrides.find(key) != kv_overrides.end()) {
+            throw std::runtime_error(format("overriding array metadata is not supported: %s", key.c_str()));
+        }
+
         const int kid = gguf_find_key(metadata, key.c_str());
 
         if (kid < 0) {
@@ -306,6 +310,12 @@ namespace GGUFMeta {
 
     template<typename T>
     bool llama_model_loader::get_arr(const std::string & key, std::vector<T> & result, bool required) {
+        // --override-kv has no array encoding; ignoring it silently (the old behaviour) means a
+        // user believes a value changed when it did not. Fail loudly instead.
+        if (kv_overrides.find(key) != kv_overrides.end()) {
+            throw std::runtime_error(format("overriding array metadata is not supported: %s", key.c_str()));
+        }
+
         const gguf_context * ctx = metadata;
         const int kid = gguf_find_key(ctx, key.c_str());
 
