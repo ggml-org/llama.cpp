@@ -1,6 +1,7 @@
 *
 !*.*
 !snapshots/
+!pre-tokenizer/
 !fusion/
 !llama-context/
 *.o

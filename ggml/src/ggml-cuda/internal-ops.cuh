@@ -1,4 +1,4 @@
-#include "common.cuh"
+#include "common-context.cuh"
 
 #include <vector>
 

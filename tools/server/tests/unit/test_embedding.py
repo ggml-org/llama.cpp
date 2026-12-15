@@ -4,6 +4,8 @@ import pytest
 from openai import OpenAI
 from utils import *
 
+pytestmark = pytest.mark.reuse_server
+
 server = ServerPreset.bert_bge_small()
 
 EPSILON = 1e-3

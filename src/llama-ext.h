@@ -116,6 +116,16 @@ LLAMA_API ggml_backend_dev_t llama_model_get_device(const struct llama_model * m
 
 LLAMA_API llama_memory_breakdown llama_get_memory_breakdown(const struct llama_context * ctx);
 
+// the MoE cache layers that a device keeps in its compute buffer while only small ubatches run
+// Useful for testing purposes.
+struct llama_test_moe_cache_borrow_info {
+    int32_t  n_layers; // 0 if none
+    uint32_t n_tokens; // the ubatches of up to this many tokens keep them
+    int64_t  n_fill;   // times they were filled
+};
+
+LLAMA_API llama_test_moe_cache_borrow_info llama_test_get_moe_cache_borrow_info(const struct llama_context * ctx, ggml_backend_dev_t dev);
+
 LLAMA_API std::vector<ggml_tensor *> llama_memory_get_tensors(const llama_memory_t mem);
 
 // the backend buffers that a state write of this memory would touch - empty caches report none
@@ -149,6 +159,9 @@ LLAMA_API bool llama_batch_ext_set_pool_span_type(struct llama_batch_ext * batch
 // result of a span of the last batch, nullptr if none
 // n_embd_out pooled values, or 1 score for an option span of a decision head
 LLAMA_API float * llama_get_embeddings_pool_span(struct llama_context * ctx, int32_t span);
+
+// max spans accepted in one ubatch: 64 when pooling, 1024 for decision heads
+LLAMA_API uint32_t llama_n_spans_max(const struct llama_context * ctx);
 
 // entries packed after a shared prefix in one sequence, contexts without memory only
 // 0 (default) is seen by all, scope k > 0 is hidden from other scopes in full attn layers

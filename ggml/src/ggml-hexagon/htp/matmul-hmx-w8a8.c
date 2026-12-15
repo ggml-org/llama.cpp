@@ -38,6 +38,98 @@ static void hmx_w8a8_rescale_weight_worker(const htp_thread_t * th, unsigned int
     htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_W_DEQUANT, i);
 }
 
+static void hmx_w8a8_rescale_weight_split_worker(const htp_thread_t * th, unsigned int n, unsigned int i, void * data) {
+    (void) n;
+    int_weight_rescale_state_t * state = (int_weight_rescale_state_t *) data;
+    struct htp_thread_trace * tr = th->trace;
+    htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_W_DEQUANT, i);
+
+    const uint32_t tiles_base = state->n_units_base;
+    const uint32_t tiles_rem  = state->n_units_rem;
+    const uint32_t t_start    = i * tiles_base + (i < tiles_rem ? i : tiles_rem);
+    const uint32_t t_end      = t_start + tiles_base + (i < tiles_rem ? 1u : 0u);
+
+    uint32_t p_cnt = 0u;
+    if (t_start < t_end) {
+        const uint32_t                    n_col_tiles       = state->n_col_tiles;
+        const uint32_t                    n_col_paired      = n_col_tiles & ~1u;
+        const uint32_t                    n_k_tiles         = state->n_k_tiles;
+        const uint32_t                    n_groups          = state->n_groups;
+        const uint32_t                    tail_tiles        = state->tail_tiles;
+        const uint32_t                    aligned_tile_size = state->aligned_tile_size;
+        const uint32_t                    raw_shift         = state->raw_shift;
+        const int_rescale_superblock_fn_t rescale_2k_fn     = state->rescale_2k_fn;
+        const int_rescale_superblock_fn_t tail_fn           = (tail_tiles == HTP_MM_HMX_W8A8_KGROUP_TILES)
+                                                            ? rescale_2k_fn
+                                                            : state->rescale_tail_fn;
+        const int_rescale_subblock_fn_t   range_fn          = state->rescale_range_fn;
+
+        uint32_t u = 0u;
+        for (uint32_t ct = 0u; ct < n_col_tiles; ++ct) {
+            const uint32_t ct_base = ct * n_k_tiles;
+            if (ct_base + n_k_tiles <= t_start) {
+                u += n_groups;
+                continue;
+            }
+            if (ct_base >= t_end) {
+                break;
+            }
+            for (uint32_t g = 0u; g < n_groups; ++g, ++u) {
+                const bool     is_full_group  = (g + 1u < n_groups);
+                const uint32_t tiles_in_group = is_full_group ? HTP_MM_HMX_W8A8_KGROUP_TILES : tail_tiles;
+                const uint32_t kt_group_base  = g * HTP_MM_HMX_W8A8_KGROUP_TILES;
+                const uint32_t u_lo           = ct_base + kt_group_base;
+                const uint32_t u_hi           = u_lo + tiles_in_group;
+                if (u_hi <= t_start) {
+                    continue;
+                }
+                if (u_lo >= t_end) {
+                    break;
+                }
+
+                const uint32_t  kt_lo    = (t_start > u_lo) ? (t_start - u_lo) : 0u;
+                const uint32_t  kt_hi    = (t_end < u_hi) ? (t_end - u_lo) : tiles_in_group;
+                const uint8_t * src_base = state->src_raw + ((size_t) u_lo >> raw_shift) * aligned_tile_size;
+                uint8_t *       dst_wt;
+                size_t          dst_tile_stride;
+                if (ct < n_col_paired) {
+                    dst_wt          = state->dst_wt_base
+                                    + ((size_t) (ct & ~1u) * n_k_tiles + (size_t) kt_group_base * 2u + (ct & 1u)) * HTP_MM_HMX_WEIGHT_B_TILE_SIZE;
+                    dst_tile_stride = 2u * HTP_MM_HMX_WEIGHT_B_TILE_SIZE;
+                } else {
+                    dst_wt          = state->dst_wt_base + (size_t) u_lo * HTP_MM_HMX_WEIGHT_B_TILE_SIZE;
+                    dst_tile_stride = HTP_MM_HMX_WEIGHT_B_TILE_SIZE;
+                }
+                float *      dst_scales = state->dst_scales_base + (size_t) u * 32u;
+                HVX_Vector * bias_out   = (HVX_Vector *) (state->dst_bias_base + (size_t) u * (2u * HTP_MM_HMX_BIAS_BANK_SIZE));
+
+                if (kt_lo == 0u && kt_hi == tiles_in_group) {
+                    const int_rescale_superblock_fn_t fn = is_full_group ? rescale_2k_fn : tail_fn;
+                    fn(src_base, dst_wt, dst_scales, bias_out, tiles_in_group, dst_tile_stride);
+                    if (state->w_scale) {
+                        HVX_Vector v_ws = hvx_vmem(state->w_scale + (size_t) ct * state->w_scale_ct_stride);
+                        *(HVX_Vector *) dst_scales = hvx_vec_mul_f32_f32(*(const HVX_Vector *) dst_scales, v_ws);
+                    }
+                } else {
+                    // Contiguous range [t_start, t_end) splits at most 2 units (start and end boundaries).
+                    assert(p_cnt < 2u);
+                    int_weight_rescale_worker_partials_t * wp = &state->partials[i];
+                    range_fn(src_base, dst_wt, dst_tile_stride, tiles_in_group, kt_lo, kt_hi,
+                             &wp->max_sf[p_cnt], &wp->sum_w[p_cnt], &wp->l1_w[p_cnt]);
+                    wp->dst_scales[p_cnt] = dst_scales;
+                    wp->bias_out[p_cnt]   = bias_out;
+                    wp->unit_idx[p_cnt]   = u;
+                    wp->ct[p_cnt]         = ct;
+                    p_cnt++;
+                }
+            }
+        }
+    }
+    state->partials[i].count = p_cnt;
+
+    htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_W_DEQUANT, i);
+}
+
 typedef struct {
     void *                        vtcm_weight_buf;
     size_t                        weight_bias_offset;
@@ -72,7 +164,9 @@ static void hmx_w8a8_rescale_weight_chunk(
 
     const bool use_fwht = (((const struct htp_mm_kernel_params *) octx->kernel_params)->flags & HTP_MM_FLAG_FWHT) != 0;
     int_weight_rescale_state_t state;
-    resolve_int_weight_rescale_fns(p->weight_type, use_fwht, &state.rescale_2k_fn, &state.rescale_tail_fn);
+    resolve_int_weight_rescale_fns(p->weight_type, use_fwht,
+                                   &state.rescale_2k_fn, &state.rescale_tail_fn,
+                                   &state.rescale_range_fn, &state.scale_mul);
     state.dst_wt_base       = (uint8_t *) p->vtcm_weight_buf;
     state.dst_bias_base     = (uint8_t *) p->vtcm_weight_buf + p->weight_bias_offset;
     state.dst_scales_base   = p->dst_scales;
@@ -91,149 +185,110 @@ static void hmx_w8a8_rescale_weight_chunk(
     state.n_units_rem       = n_units_rem;
     state.n_tasks           = n_tasks;
     state.n_groups_div      = *p->n_groups_div;
-    state.n_groups_m1_div   = (p->n_groups > 1u) ? init_fastdiv_values(p->n_groups - 1u) : (struct fastdiv_values){0, 0};
 
+    // Split across K tiles when whole-superblock assignment leaves HVX workers idle or imbalanced.
+    const uint32_t total_tiles = n_col_tiles * n_k_tiles;
+    const bool     imbalanced  = (n_tot_units < n_hvx) ||
+                                 (n_units_rem != 0u) ||
+                                 (p->n_groups > 1u && tail_tiles < HTP_MM_HMX_W8A8_KGROUP_TILES &&
+                                  (n_col_tiles != fastdiv(n_col_tiles, &octx->n_hvx_div) * n_hvx));
+    if (state.rescale_range_fn != NULL && n_hvx > 1u && imbalanced && n_k_tiles >= 16u && total_tiles > 1u) {
+        const uint32_t n_split_tasks = hex_smin(total_tiles, n_hvx);
+        const size_t   spad_mark     = octx->ddr_spad_used;
+        int_weight_rescale_worker_partials_t * partials = (int_weight_rescale_worker_partials_t *)
+            htp_ddr_spad_alloc(octx, n_split_tasks * sizeof(int_weight_rescale_worker_partials_t));
+        if (partials != NULL) {
+            const uint32_t tiles_base = (n_split_tasks == n_hvx) ? fastdiv(total_tiles, &octx->n_hvx_div) : 1u;
+            const uint32_t tiles_rem  = total_tiles - tiles_base * n_split_tasks;
+            state.n_units_base = tiles_base;
+            state.n_units_rem  = tiles_rem;
+            state.n_tasks      = n_split_tasks;
+            state.partials     = partials;
+            work_queue_run(octx->ctx->hvx_queue, hmx_w8a8_rescale_weight_split_worker, &state, (int) n_split_tasks);
+
+            // Merge boundary partials (adjacent by unit_idx because worker tile ranges are contiguous).
+            uint32_t     cur_u      = UINT32_MAX;
+            uint32_t     cur_ct     = 0u;
+            HVX_Vector   acc_max    = Q6_V_vzero();
+            HVX_Vector   acc_sum    = Q6_V_vzero();
+            HVX_Vector   acc_l1     = Q6_V_vzero();
+            float *      cur_scales = NULL;
+            HVX_Vector * cur_bias   = NULL;
+            for (uint32_t wi = 0u; wi < n_split_tasks; ++wi) {
+                const int_weight_rescale_worker_partials_t * wp  = &partials[wi];
+                const uint32_t                               cnt = wp->count;
+                for (uint32_t s = 0u; s < cnt; ++s) {
+                    if (wp->unit_idx[s] != cur_u) {
+                        if (cur_u != UINT32_MAX) {
+                            hmx_w8a8_emit_scales_and_bias(acc_max, state.scale_mul, acc_sum, acc_l1, cur_scales, cur_bias);
+                            if (state.w_scale) {
+                                HVX_Vector v_ws = hvx_vmem(state.w_scale + (size_t) cur_ct * state.w_scale_ct_stride);
+                                *(HVX_Vector *) cur_scales = hvx_vec_mul_f32_f32(*(const HVX_Vector *) cur_scales, v_ws);
+                            }
+                        }
+                        cur_u      = wp->unit_idx[s];
+                        cur_ct     = wp->ct[s];
+                        acc_max    = wp->max_sf[s];
+                        acc_sum    = wp->sum_w[s];
+                        acc_l1     = wp->l1_w[s];
+                        cur_scales = wp->dst_scales[s];
+                        cur_bias   = wp->bias_out[s];
+                    } else {
+                        acc_sum = Q6_Vw_vadd_VwVw(acc_sum, wp->sum_w[s]);
+                        acc_l1  = Q6_Vw_vadd_VwVw(acc_l1,  wp->l1_w[s]);
+                    }
+                }
+            }
+            if (cur_u != UINT32_MAX) {
+                hmx_w8a8_emit_scales_and_bias(acc_max, state.scale_mul, acc_sum, acc_l1, cur_scales, cur_bias);
+                if (state.w_scale) {
+                    HVX_Vector v_ws = hvx_vmem(state.w_scale + (size_t) cur_ct * state.w_scale_ct_stride);
+                    *(HVX_Vector *) cur_scales = hvx_vec_mul_f32_f32(*(const HVX_Vector *) cur_scales, v_ws);
+                }
+            }
+            htp_ddr_spad_restore(octx, spad_mark);
+            return;
+        }
+    }
+
+    state.n_groups_m1_div = (p->n_groups > 1u && tail_tiles < HTP_MM_HMX_W8A8_KGROUP_TILES && n_tot_units > n_tasks)
+                          ? init_fastdiv_values(p->n_groups - 1u)
+                          : (struct fastdiv_values){0, 0};
     work_queue_run(octx->ctx->hvx_queue, hmx_w8a8_rescale_weight_worker, &state, (int) state.n_tasks);
 }
 
-typedef void (*hmx_w8a8_act_transfer_fn_t)(
-        dma_queue * dma_q,
-        uint8_t * restrict vtcm_act_dst,
-        float * restrict vtcm_act_scales,
-        dma_addr_t act_dma_addr,
-        uint32_t row_start,
-        uint32_t row_end,
-        uint32_t n_rows,
-        uint32_t mc_pad,
-        uint32_t k_block,
-        uint32_t k_stride,
-        uint32_t k_valid,
-        uint32_t n_groups,
-        uint8_t * act_spad,
-        size_t scratch_bytes_per_hvx,
-        bool use_fwht,
-        const float * vtcm_norm,
-        float norm_eps,
-        struct htp_thread_trace * tr);
-
 typedef struct {
-    hmx_w8a8_act_transfer_fn_t transfer_fn;
-    uint8_t *                  vtcm_act_dst;
-    float *                    vtcm_act_scales;
-    dma_addr_t                 act_dma_addr;
-    float *                    vtcm_f32_act;
-    const float *              vtcm_norm;
-    float                      norm_eps;
-    uint32_t                   n_tasks;
-    uint32_t                   n_rows;
-    uint32_t                   mc_pad;
-    uint32_t                   n_rows_per_task;
-    uint32_t                   k_block;
-    uint32_t                   k_stride;
-    uint32_t                   k_valid;
-    uint32_t                   n_groups;
-    size_t                     vtcm_f32_act_bytes_per_hvx;
-    bool                       use_fwht;
-} hmx_w8a8_act_state_t;
+    uint8_t * vtcm_act_dst;
+    float *   vtcm_act_scales;
+    uint32_t  mc_pad;
+    uint32_t  n_k_tiles;
+    uint32_t  n_groups;
+    uint32_t  k_valid;
+    bool      use_fwht;
+} hmx_w8a8_pack_ctx_t;
 
-#define DEFINE_HMX_W8A8_TRANSFER_ACT(SFX, ACT_T)                                                               \
-static void hmx_w8a8_transfer_act_##SFX(                                                                       \
-        dma_queue * dma_q,                                                                                     \
-        uint8_t * restrict vtcm_act_dst,                                                                       \
-        float * restrict vtcm_act_scales,                                                                      \
-        dma_addr_t act_dma_addr,                                                                               \
-        uint32_t row_start,                                                                                    \
-        uint32_t row_end,                                                                                      \
-        uint32_t n_rows,                                                                                       \
-        uint32_t mc_pad,                                                                                       \
-        uint32_t k_block,                                                                                      \
-        uint32_t k_stride,                                                                                     \
-        uint32_t k_valid,                                                                                      \
-        uint32_t n_groups,                                                                                     \
-        uint8_t * act_spad,                                                                                    \
-        size_t scratch_bytes_per_hvx,                                                                          \
-        bool use_fwht,                                                                                         \
-        const float * vtcm_norm,                                                                               \
-        float norm_eps,                                                                                        \
-        struct htp_thread_trace * tr) {                                                                        \
-    const uint32_t step_rows     = 4u;                                                                         \
-    const size_t   row_bytes     = (size_t) k_block * sizeof(ACT_T);                                           \
-    const size_t   src_row_bytes = (size_t) k_stride * sizeof(ACT_T);                                          \
-    const size_t   width_bytes   = (size_t) k_valid * sizeof(ACT_T);                                           \
-    const bool     double_buf    = (scratch_bytes_per_hvx >= 2 * step_rows * row_bytes);                       \
-    const uint32_t n_k_tiles     = k_block >> 5;                                                               \
-    if (double_buf) {                                                                                          \
-        if (row_start < row_end && row_start < n_rows) {                                                       \
-            uint32_t nrows_to_fetch = hex_smin(n_rows - row_start, step_rows);                                 \
-            dma_queue_push(dma_q, dma_make_data(act_spad, act_dma_addr + (size_t) row_start * src_row_bytes),  \
-                           row_bytes, src_row_bytes, width_bytes, nrows_to_fetch);                             \
-        }                                                                                                      \
-        if (row_start + step_rows < row_end && row_start + step_rows < n_rows) {                               \
-            uint32_t next_r = row_start + step_rows;                                                           \
-            uint32_t nrows_to_fetch = hex_smin(n_rows - next_r, step_rows);                                    \
-            uint8_t * next_buf = act_spad + step_rows * row_bytes;                                             \
-            dma_queue_push(dma_q, dma_make_data(next_buf, act_dma_addr + (size_t) next_r * src_row_bytes),     \
-                           row_bytes, src_row_bytes, width_bytes, nrows_to_fetch);                             \
-        }                                                                                                      \
-    }                                                                                                          \
-    for (uint32_t r = row_start; r < row_end; r += step_rows) {                                                \
-        uint8_t * curr_buf = act_spad;                                                                         \
-        if (r < n_rows) {                                                                                      \
-            if (double_buf) {                                                                                  \
-                curr_buf = (uint8_t *) dma_queue_pop(dma_q).dst;                                               \
-            } else {                                                                                           \
-                uint32_t nrows_to_fetch = hex_smin(n_rows - r, step_rows);                                     \
-                dma_queue_push(dma_q, dma_make_data(act_spad, act_dma_addr + (size_t) r * src_row_bytes),      \
-                               row_bytes, src_row_bytes, width_bytes, nrows_to_fetch);                         \
-                curr_buf = (uint8_t *) dma_queue_pop(dma_q).dst;                                               \
-            }                                                                                                  \
-        }                                                                                                      \
-        const uint32_t valid_rows = (r < n_rows) ? hex_smin(n_rows - r, step_rows) : 0u;                       \
-        htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_A_QUANT, r);                                               \
-        if (vtcm_norm != NULL && valid_rows > 0) {                                                             \
-            hvx_rms_norm_mul_rows_##SFX(curr_buf, row_bytes, valid_rows, k_valid, vtcm_norm, norm_eps);        \
-        }                                                                                                      \
-        quantize_act_step_rows_##SFX##_w8a8(                                                                   \
-            vtcm_act_dst, vtcm_act_scales, curr_buf, row_bytes,                                                \
-            r, valid_rows, mc_pad, n_k_tiles, n_groups, k_valid, use_fwht);                                    \
-        htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_A_QUANT, r);                                                \
-        if (double_buf) {                                                                                      \
-            uint32_t next_r = r + 2 * step_rows;                                                               \
-            if (next_r < row_end && next_r < n_rows) {                                                         \
-                uint32_t nrows_to_fetch = hex_smin(n_rows - next_r, step_rows);                                \
-                dma_queue_push(dma_q, dma_make_data(curr_buf, act_dma_addr + (size_t) next_r * src_row_bytes), \
-                               row_bytes, src_row_bytes, width_bytes, nrows_to_fetch);                         \
-            }                                                                                                  \
-        }                                                                                                      \
-    }                                                                                                          \
+static void pack_stage_w8a8_f16(
+        const void * pack_ctx,
+        uint8_t *    act_buf,
+        size_t       act_row_bytes,
+        uint32_t     r,
+        uint32_t     valid_rows) {
+    const hmx_w8a8_pack_ctx_t * c = (const hmx_w8a8_pack_ctx_t *) pack_ctx;
+    quantize_act_step_rows_f16_w8a8(
+        c->vtcm_act_dst, c->vtcm_act_scales, act_buf, act_row_bytes,
+        r, valid_rows, c->mc_pad, c->n_k_tiles, c->n_groups, c->k_valid, c->use_fwht);
 }
 
-DEFINE_HMX_W8A8_TRANSFER_ACT(f16, __fp16)
-DEFINE_HMX_W8A8_TRANSFER_ACT(f32, float)
-
-static inline hmx_w8a8_act_transfer_fn_t resolve_hmx_w8a8_act_transfer_fn(uint32_t act_elem_size) {
-    return (act_elem_size == sizeof(__fp16)) ? hmx_w8a8_transfer_act_f16
-                                             : hmx_w8a8_transfer_act_f32;
-}
-
-static void hmx_w8a8_transfer_act_worker(const htp_thread_t * th, unsigned int n, unsigned int i, void * data) {
-    hmx_w8a8_act_state_t * st = (hmx_w8a8_act_state_t *) data;
-    struct htp_thread_trace * tr = th->trace;
-
-    for (unsigned int task_id = i; task_id < st->n_tasks; task_id += n) {
-        uint32_t row_start = task_id * st->n_rows_per_task;
-        if (row_start >= st->mc_pad) {
-            break;
-        }
-        uint32_t row_end   = hex_smin(row_start + st->n_rows_per_task, st->mc_pad);
-        uint8_t * act_spad = (uint8_t *) st->vtcm_f32_act + i * st->vtcm_f32_act_bytes_per_hvx;
-        st->transfer_fn(
-            th->dma_q, st->vtcm_act_dst, st->vtcm_act_scales, st->act_dma_addr,
-            row_start, row_end, st->n_rows, st->mc_pad,
-            st->k_block, st->k_stride, st->k_valid, st->n_groups,
-            act_spad, st->vtcm_f32_act_bytes_per_hvx, st->use_fwht,
-            st->vtcm_norm, st->norm_eps, tr);
-    }
+static void pack_stage_w8a8_f32(
+        const void * pack_ctx,
+        uint8_t *    act_buf,
+        size_t       act_row_bytes,
+        uint32_t     r,
+        uint32_t     valid_rows) {
+    const hmx_w8a8_pack_ctx_t * c = (const hmx_w8a8_pack_ctx_t *) pack_ctx;
+    quantize_act_step_rows_f32_w8a8(
+        c->vtcm_act_dst, c->vtcm_act_scales, act_buf, act_row_bytes,
+        r, valid_rows, c->mc_pad, c->n_k_tiles, c->n_groups, c->k_valid, c->use_fwht);
 }
 
 typedef struct {
@@ -241,6 +296,8 @@ typedef struct {
     uint8_t *                     vtcm_act_dst;
     float *                       vtcm_act_scales;
     dma_addr_t                    act_dma_addr;
+    dma_addr_t                    aux_dma_addr;
+    const htp_mm_act_preop_t *    preop;
     int                           n_rows;
     int                           k_block;
     int                           k_stride;
@@ -252,8 +309,6 @@ typedef struct {
     size_t                        vtcm_f32_act_bytes;
     uint32_t                      act_elem_size;
     bool                          use_fwht;
-    const float *                 vtcm_norm;
-    float                         norm_eps;
 } hmx_w8a8_act_params_t;
 
 static void hmx_w8a8_transfer_act(const hmx_w8a8_act_params_t * p) {
@@ -266,26 +321,53 @@ static void hmx_w8a8_transfer_act(const hmx_w8a8_act_params_t * p) {
     uint32_t       rows_per_task  = (p->n_hvx <= 1) ? mc_pad : fastdiv(mc_pad + (uint32_t) p->n_hvx - 1, p->act_hvx_div);
     rows_per_task                 = hex_align_up(rows_per_task, 4u);
 
-    hmx_w8a8_act_state_t state;
-    state.transfer_fn                = resolve_hmx_w8a8_act_transfer_fn(resolved_esize);
-    state.vtcm_act_dst               = p->vtcm_act_dst;
-    state.vtcm_act_scales            = p->vtcm_act_scales;
-    state.act_dma_addr               = p->act_dma_addr;
-    state.vtcm_f32_act               = p->vtcm_f32_act;
-    state.vtcm_norm                  = p->vtcm_norm;
-    state.norm_eps                   = p->norm_eps;
-    state.n_rows                     = (uint32_t) p->n_rows;
-    state.mc_pad                     = mc_pad;
-    state.n_rows_per_task            = rows_per_task;
-    state.n_tasks                    = (uint32_t) hex_smin(p->n_hvx, (int) (mc_pad >> 2));
-    state.k_block                    = (uint32_t) p->k_block;
-    state.k_stride                   = (uint32_t) p->k_stride;
-    state.k_valid                    = (uint32_t) p->k_valid;
-    state.n_groups                   = (uint32_t) p->n_groups;
-    state.vtcm_f32_act_bytes_per_hvx = hex_align_down(fastdiv(p->vtcm_f32_act_bytes, p->act_hvx_div), 128);
-    state.use_fwht                   = p->use_fwht;
+    const hmx_w8a8_pack_ctx_t pack_ctx = {
+        .vtcm_act_dst    = p->vtcm_act_dst,
+        .vtcm_act_scales = p->vtcm_act_scales,
+        .mc_pad          = mc_pad,
+        .n_k_tiles       = (uint32_t) p->k_block >> 5,
+        .n_groups        = (uint32_t) p->n_groups,
+        .k_valid         = (uint32_t) p->k_valid,
+        .use_fwht        = p->use_fwht,
+    };
 
-    work_queue_run(p->ctx->hvx_queue, hmx_w8a8_transfer_act_worker, &state, (int) state.n_tasks);
+    const htp_mm_act_preop_t * pre = p->preop;
+    htp_act_pipe_t pipe = {
+        .streams = {
+            {
+                .src_addr       = p->act_dma_addr,
+                .src_row_bytes  = (size_t) p->k_stride * resolved_esize,
+                .vtcm_row_bytes = (size_t) p->k_block * resolved_esize,
+                .width_bytes    = (size_t) p->k_valid * resolved_esize,
+            },
+        },
+        .n_streams       = 1u,
+        .n_rows          = (uint32_t) p->n_rows,
+        .n_rows_padded   = mc_pad,
+        .step_rows       = 4u,
+        .k_valid         = (uint32_t) p->k_valid,
+        .n_tasks         = (uint32_t) hex_smin(p->n_hvx, (int) (mc_pad >> 2)),
+        .rows_per_task   = rows_per_task,
+        .vtcm_scratch    = (uint8_t *) p->vtcm_f32_act,
+        .scratch_per_hvx = hex_align_down(fastdiv(p->vtcm_f32_act_bytes, p->act_hvx_div), 128),
+        .pre_fn          = pre ? pre->pre_fn : NULL,
+        .pre_ctx         = pre,
+        .pack_fn         = (resolved_esize == sizeof(__fp16)) ? pack_stage_w8a8_f16 : pack_stage_w8a8_f32,
+        .pack_ctx        = &pack_ctx,
+        .trace_evt       = HTP_TRACE_EVT_HVX_A_QUANT,
+    };
+
+    if (pre && pre->aux_elem_size != 0u) {
+        pipe.streams[1] = (htp_act_stream_t) {
+            .src_addr       = p->aux_dma_addr,
+            .src_row_bytes  = pre->aux_row_bytes,
+            .vtcm_row_bytes = (size_t) p->k_block * pre->aux_elem_size,
+            .width_bytes    = (size_t) p->k_valid * pre->aux_elem_size,
+        };
+        pipe.n_streams = 2u;
+    }
+
+    work_queue_run(p->ctx->hvx_queue, htp_act_pipe_worker, &pipe, (int) pipe.n_tasks);
 }
 
 typedef struct {
@@ -725,6 +807,7 @@ static __attribute__((noinline)) void hmx_w8a8_mm_2d_pipe(hmx_w8a8_mm_2d_rt_t * 
         }
 
         rt->act_p.act_dma_addr = act_dma_addr + (size_t) mr * act_stride * act_elem_size;
+        rt->act_p.aux_dma_addr = htp_mm_act_preop_aux_addr(rt->act_p.preop, mr);
         rt->act_p.n_rows       = (int) n_rows;
         hmx_w8a8_transfer_act(&rt->act_p);
 
@@ -941,6 +1024,7 @@ static __attribute__((noinline)) void hmx_w8a8_mm_2d_seq(hmx_w8a8_mm_2d_rt_t * r
         }
 
         rt->act_p.act_dma_addr = act_dma_addr + (size_t) mr * act_stride * act_elem_size;
+        rt->act_p.aux_dma_addr = htp_mm_act_preop_aux_addr(rt->act_p.preop, mr);
         rt->act_p.n_rows       = (int) n_rows;
         hmx_w8a8_transfer_act(&rt->act_p);
 
@@ -1048,8 +1132,8 @@ int hmx_w8a8_mm_2d(
     const size_t m_chunk_n_rows = m_chunk;
     const size_t n_chunk_n_cols = n_chunk;
 
-    const struct htp_tensor * norm_w = (kparams->norm_w_idx != 0) ? octx->src[kparams->norm_w_idx] : NULL;
-    const size_t vtcm_norm_bytes     = norm_w ? htp_mm_fused_norm_vtcm_bytes((uint32_t) k) : 0;
+    htp_mm_act_preop_t pre;
+    htp_mm_act_preop_init(&pre, octx, kparams, act_elem_size, (uint32_t) k, (uint32_t) k_valid, p->m_start);
 
     const bool   has_bias          = (bias_bytes > 0 && bias_addr != 0);
     const bool   has_2d_bias       = (pipeline && !has_bias && bias_addr != 0);
@@ -1061,7 +1145,7 @@ int hmx_w8a8_mm_2d(
     struct htp_mm_hmx_vtcm_layout L;
     htp_mm_hmx_vtcm_layout_build_ex_scaled(&L, kernel_type, weight_type, k,
                                            m_chunk_n_rows, n_chunk_n_cols, 1, pipeline, act_hvx, aligned_tile_size, bias_bytes,
-                                           vtcm_scale_bytes, res_in_elem_size, res_out_elem_size, vtcm_norm_bytes);
+                                           vtcm_scale_bytes, res_in_elem_size, res_out_elem_size, pre.vtcm_norm_bytes);
 
     if (L.total_bytes > vtcm_budget) {
         FARF(ERROR, "hmx-w8a8-mm-2d: VTCM overflow: used %zu budget %zu, m %d k %d n %d mc %zu nc %zu",
@@ -1108,10 +1192,7 @@ int hmx_w8a8_mm_2d(
     if (has_scale) {
         htp_mm_load_scale(weight_dma, vtcm_scale, scale_addr, scale_bytes, !scale_per_channel);
     }
-    float * vtcm_norm = VTCM_LAYOUT_PTR_OPTIONAL(float, base, L.off_norm, norm_w != NULL);
-    if (norm_w) {
-        htp_mm_load_norm(weight_dma, vtcm_norm, vtcm_f32_act, norm_w, (uint32_t) k_valid, act_elem_size == sizeof(__fp16));
-    }
+    htp_mm_act_preop_load(&pre, weight_dma, VTCM_LAYOUT_PTR_OPTIONAL(float, base, L.off_norm, pre.norm_w != NULL), vtcm_f32_act);
     const uint32_t scale_ct_stride = scale_per_channel ? 32u : 0u;
 
     FARF(HIGH, "hmx-w8a8-mm-2d: ktype %d m %d k %d n %d wtype %d mc %zu nc %zu vtcm %zu/%zu",
@@ -1139,8 +1220,7 @@ int hmx_w8a8_mm_2d(
             .vtcm_f32_act_bytes = L.act_f32_bytes,
             .act_elem_size      = act_elem_size,
             .use_fwht           = (kparams->flags & HTP_MM_FLAG_FWHT) != 0,
-            .vtcm_norm          = vtcm_norm,
-            .norm_eps           = kparams->norm_eps,
+            .preop              = &pre,
         },
         .rescale_p = {
             .weight_bias_offset = L.weight_bias_offset,
@@ -1315,6 +1395,7 @@ static __attribute__((noinline)) void hmx_w8a8_mm_nx_glu_2d_pipe(hmx_w8a8_mm_nx_
         }
 
         rt->act_p.act_dma_addr = rt->act_dma_addr + (size_t) mr * rt->act_stride * rt->act_elem_size;
+        rt->act_p.aux_dma_addr = htp_mm_act_preop_aux_addr(rt->act_p.preop, mr);
         rt->act_p.n_rows       = (int) n_rows;
         hmx_w8a8_transfer_act(&rt->act_p);
 
@@ -1502,6 +1583,7 @@ static __attribute__((noinline)) void hmx_w8a8_mm_nx_glu_2d_seq(hmx_w8a8_mm_nx_g
         const size_t n_row_tiles = hmx_ceil_div(n_rows, 64u);
 
         rt->act_p.act_dma_addr = rt->act_dma_addr + (size_t) mr * rt->act_stride * rt->act_elem_size;
+        rt->act_p.aux_dma_addr = htp_mm_act_preop_aux_addr(rt->act_p.preop, mr);
         rt->act_p.n_rows       = (int) n_rows;
         hmx_w8a8_transfer_act(&rt->act_p);
 
@@ -1602,13 +1684,13 @@ int hmx_w8a8_mm_nx_glu_2d(struct htp_ops_context * octx, const struct htp_mm_ker
     const int    act_hvx                      = kparams->n_act_hvx;
     const struct fastdiv_values * act_hvx_div = &kparams->div_n_act_hvx;
 
-    const struct htp_tensor * norm_w = (kparams->norm_w_idx != 0) ? octx->src[kparams->norm_w_idx] : NULL;
-    const size_t vtcm_norm_bytes     = norm_w ? htp_mm_fused_norm_vtcm_bytes((uint32_t) k) : 0;
+    htp_mm_act_preop_t pre;
+    htp_mm_act_preop_init(&pre, octx, kparams, act_elem_size, (uint32_t) k, (uint32_t) k_valid, 0u);
 
     struct htp_mm_hmx_vtcm_layout L;
     htp_mm_hmx_vtcm_layout_build_glu(&L, kernel_type, weight_type, k,
                                      m_chunk_n_rows, n_chunk_n_cols, pipeline, act_hvx, aligned_tile_size,
-                                     dst_elem_size, (size_t) kparams->vtcm_scale_size, vtcm_norm_bytes);
+                                     dst_elem_size, (size_t) kparams->vtcm_scale_size, pre.vtcm_norm_bytes);
     if (L.total_bytes > vtcm_budget) {
         FARF(ERROR, "hmx-w8a8-mm-nx-glu: VTCM overflow: used %zu budget %zu, m %d k %d n %zu mc %d nc %d",
              L.total_bytes, vtcm_budget, m, k, n, m_chunk_n_rows, n_chunk_n_cols);
@@ -1666,10 +1748,7 @@ int hmx_w8a8_mm_nx_glu_2d(struct htp_ops_context * octx, const struct htp_mm_ker
     if (s_up) {
         htp_mm_load_scale(octx->ctx->dma[0], vtcm_scale_up, s_up->data, up_scale_bytes, !up_per_ch);
     }
-    float * vtcm_norm = VTCM_LAYOUT_PTR_OPTIONAL(float, base, L.off_norm, norm_w != NULL);
-    if (norm_w) {
-        htp_mm_load_norm(octx->ctx->dma[0], vtcm_norm, vtcm_f32_act, norm_w, (uint32_t) k_valid, act_elem_size == sizeof(__fp16));
-    }
+    htp_mm_act_preop_load(&pre, octx->ctx->dma[0], VTCM_LAYOUT_PTR_OPTIONAL(float, base, L.off_norm, pre.norm_w != NULL), vtcm_f32_act);
 
     if (L.lut_bytes > 0) {
         iq2xxs_lut_copy(base + L.off_lut);
@@ -1718,8 +1797,7 @@ int hmx_w8a8_mm_nx_glu_2d(struct htp_ops_context * octx, const struct htp_mm_ker
             .vtcm_f32_act_bytes = L.act_f32_bytes,
             .act_elem_size      = act_elem_size,
             .use_fwht           = (kparams->flags & HTP_MM_FLAG_FWHT) != 0,
-            .vtcm_norm          = vtcm_norm,
-            .norm_eps           = kparams->norm_eps,
+            .preop              = &pre,
         },
         .rescale_p = {
             .weight_bias_offset = L.weight_bias_offset,
@@ -1840,6 +1918,7 @@ static __attribute__((noinline)) void hmx_w8a8_mm_nx_2d_pipe(hmx_w8a8_mm_nx_2d_r
         }
 
         rt->act_p.act_dma_addr = rt->act_dma_addr + (size_t) mr * rt->act_stride * rt->act_elem_size;
+        rt->act_p.aux_dma_addr = htp_mm_act_preop_aux_addr(rt->act_p.preop, mr);
         rt->act_p.n_rows       = (int) n_rows;
         hmx_w8a8_transfer_act(&rt->act_p);
 
@@ -2031,6 +2110,7 @@ static __attribute__((noinline)) void hmx_w8a8_mm_nx_2d_seq(hmx_w8a8_mm_nx_2d_rt
         const size_t n_rows = hex_smin(mr_end - mr, m_chunk_n_rows);
 
         rt->act_p.act_dma_addr = rt->act_dma_addr + (size_t) mr * rt->act_stride * rt->act_elem_size;
+        rt->act_p.aux_dma_addr = htp_mm_act_preop_aux_addr(rt->act_p.preop, mr);
         rt->act_p.n_rows       = (int) n_rows;
         hmx_w8a8_transfer_act(&rt->act_p);
 
@@ -2168,13 +2248,13 @@ int hmx_w8a8_mm_nx_2d(struct htp_ops_context * octx, const struct htp_mm_kernel_
         }
     }
 
-    const struct htp_tensor * norm_w = (kparams->norm_w_idx != 0) ? octx->src[kparams->norm_w_idx] : NULL;
-    const size_t vtcm_norm_bytes     = norm_w ? htp_mm_fused_norm_vtcm_bytes((uint32_t) k) : 0;
+    htp_mm_act_preop_t pre;
+    htp_mm_act_preop_init(&pre, octx, kparams, act_elem_size, (uint32_t) k, (uint32_t) k_valid, 0u);
 
     struct htp_mm_hmx_vtcm_layout L;
     htp_mm_hmx_vtcm_layout_build_ex_scaled(&L, kernel_type, vtcm_wtype, k,
                                            m_chunk_n_rows, n_chunk_n_cols, 1, pipeline, act_hvx, aligned_tile_size, 0,
-                                           (size_t) kparams->vtcm_scale_size, 0, max_dst_elem_size, vtcm_norm_bytes);
+                                           (size_t) kparams->vtcm_scale_size, 0, max_dst_elem_size, pre.vtcm_norm_bytes);
 
     if (L.total_bytes > vtcm_budget) {
         FARF(ERROR, "hmx-w8a8-mm-nx-2d: VTCM overflow: used %zu budget %zu, m %d k %d mc %d nc %d",
@@ -2203,10 +2283,7 @@ int hmx_w8a8_mm_nx_2d(struct htp_ops_context * octx, const struct htp_mm_kernel_
         VTCM_LAYOUT_PTR_OPTIONAL(void, base, L.off_res_out[1], pipeline),
     };
     float   * vtcm_scale      = VTCM_LAYOUT_PTR_OPTIONAL(float, base, L.off_scale, kparams->scale_mask != 0);
-    float   * vtcm_norm       = VTCM_LAYOUT_PTR_OPTIONAL(float, base, L.off_norm, norm_w != NULL);
-    if (norm_w) {
-        htp_mm_load_norm(octx->ctx->dma[0], vtcm_norm, vtcm_f32_act, norm_w, (uint32_t) k_valid, act_elem_size == sizeof(__fp16));
-    }
+    htp_mm_act_preop_load(&pre, octx->ctx->dma[0], VTCM_LAYOUT_PTR_OPTIONAL(float, base, L.off_norm, pre.norm_w != NULL), vtcm_f32_act);
 
     if (L.lut_bytes > 0) {
         iq2xxs_lut_copy(base + L.off_lut);
@@ -2247,8 +2324,7 @@ int hmx_w8a8_mm_nx_2d(struct htp_ops_context * octx, const struct htp_mm_kernel_
             .vtcm_f32_act_bytes = L.act_f32_bytes,
             .act_elem_size      = act_elem_size,
             .use_fwht           = (kparams->flags & HTP_MM_FLAG_FWHT) != 0,
-            .vtcm_norm          = vtcm_norm,
-            .norm_eps           = kparams->norm_eps,
+            .preop              = &pre,
         },
         .rescale_p = {
             .weight_bias_offset = L.weight_bias_offset,

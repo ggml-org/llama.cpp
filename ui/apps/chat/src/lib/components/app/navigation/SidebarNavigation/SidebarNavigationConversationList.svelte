@@ -9,7 +9,7 @@
 	import { FolderPlus, MoreHorizontal, Pin } from '@lucide/svelte';
 	import { ContextMenuActions, DropdownMenuActions } from '#lib/components/app/index.ts';
 	import {
-		SIDEBAR_ROW_SLIDE_MS,
+		SIDEBAR_FLUSH_ROWS_CLASS,
 		SIDEBAR_SECTION_IDS,
 		SIDEBAR_SECTION_PREVIEW_COUNT,
 		SIDEBAR_SHOW_MORE_ROW_CLASS
@@ -25,7 +25,7 @@
 	import type { MenuAction } from '#lib/types/index.ts';
 	import { buildConversationTree } from '#lib/utils/index.ts';
 	import { flip } from 'svelte/animate';
-	import { slide } from 'svelte/transition';
+	import { fade } from 'svelte/transition';
 
 	interface Props {
 		class: string;
@@ -208,17 +208,22 @@
 <!-- rows and headings open their own menus; anywhere else, down to the empty
      space under the last section, offers the same actions as the Recent heading -->
 <ContextMenuActions bind:open={listMenuOpen} actions={recentActions} disabled={isSelectionMode}>
-	<!-- a phone spaces its sections a little wider than the rows inside them -->
-	<div class="flex flex-1 flex-col gap-7 md:gap-4">
+	<!-- a phone spaces its sections a little wider than the rows inside them; on a wider screen the sections touch, the space between them being their own padding, so the pointer is always over one -->
+	<div class="flex flex-1 flex-col gap-7 md:gap-0">
 		{#each sections as section (section.id)}
 			{@const isDragged = section.id === sidebarDragStore.sectionId}
 
 			<!-- the dragged section follows the pointer and, let go, glides into its slot;
-			     the others slide aside, the dragged one is already where the pointer is -->
+			     the others slide aside, the dragged one is already where the pointer is.
+			     Sections that come or move otherwise, such as on load, don't slide -->
 			<div
-				animate:flip={{ duration: isDragged ? 0 : SECTION_MOVE_MS }}
+				animate:flip={{
+					duration: sidebarDragStore.sectionId && !isDragged ? SECTION_MOVE_MS : 0
+				}}
 				style:transform={isDragged ? `translateY(${sidebarDragStore.sectionOffset}px)` : undefined}
 				class={[
+					// inset like the rows, which then reach the sides of the section's surface
+					'md:mx-2',
 					// opaque under its tint, so the sections it passes do not show through
 					isDragged && 'sidebar-drag-surface relative z-20 rounded-lg',
 					isDragged &&
@@ -320,10 +325,10 @@
 
 		<Collapsible.Root open={uiStore.isSidebarSectionOpen(SIDEBAR_SECTION_IDS.PINNED)}
 			><Collapsible.Content>
-				<ul class="flex w-full min-w-0 flex-col md:gap-0.5 {className}">
+				<ul class="flex w-full min-w-0 flex-col {SIDEBAR_FLUSH_ROWS_CLASS} {className}">
 					{#each previewOf(SIDEBAR_SECTION_IDS.PINNED, pinnedConversations) as { conversation, depth } (conversation.id)}
 						<li
-							transition:slide={{ duration: SIDEBAR_ROW_SLIDE_MS }}
+							transition:fade={uiStore.sidebarRowTransition(SIDEBAR_SECTION_IDS.PINNED)}
 							class="group/item relative p-0"
 						>
 							{@render conversationItem(conversation, depth)}
@@ -340,6 +345,7 @@
 {#snippet recentSection()}
 	<SidebarNavigationDropZone
 		class="flex flex-col whitespace-nowrap {className}"
+		highlighted={recentMenuOpen || recentDropdownOpen}
 		holds={(convId) => isUngrouped(convId)}
 		onDrop={handleDropRecent}
 		sectionId={SIDEBAR_SECTION_IDS.RECENT}
@@ -376,10 +382,15 @@
 
 		<Collapsible.Root open={uiStore.isSidebarSectionOpen(SIDEBAR_SECTION_IDS.RECENT)}
 			><Collapsible.Content>
-				<ul class="flex w-full min-w-0 flex-col md:gap-0.5">
+				<!-- the empty note is no row, so it keeps its own height -->
+				<ul
+					class="flex w-full min-w-0 flex-col {conversations.length
+						? SIDEBAR_FLUSH_ROWS_CLASS
+						: ''}"
+				>
 					{#each previewOf(SIDEBAR_SECTION_IDS.RECENT, unpinnedConversations) as { conversation, depth } (conversation.id)}
 						<li
-							transition:slide={{ duration: SIDEBAR_ROW_SLIDE_MS }}
+							transition:fade={uiStore.sidebarRowTransition(SIDEBAR_SECTION_IDS.RECENT)}
 							class="group/item relative p-0"
 						>
 							{@render conversationItem(conversation, depth)}

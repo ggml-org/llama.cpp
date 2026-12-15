@@ -8,6 +8,7 @@
 
 struct llama_model;
 struct llm_graph_context;
+struct llama_test_moe_cache_borrow_info;
 
 // the experts of a MoE layer, as llm_graph_context::build_moe_ffn passes them to the MoE cache
 struct llama_moe_cache_layer {
@@ -41,7 +42,7 @@ enum llama_moe_cache_scale {
     LLAMA_MOE_CACHE_SCALE_COUNT,
 };
 
-// keeps recently and repeatedly used experts of host-resident MoE layers in a device buffer
+// keeps recently and repeatedly used experts of MoE layers in CPU memory (host or other CPU buffers) in a device buffer
 // each layer has a slot map in host memory: when the scheduler copies it to the device, the copy callback uploads the missing experts
 // for small ubatches the device does both within the graph, if it implements the ops and can read the host experts
 class llama_moe_cache {
@@ -52,8 +53,16 @@ public:
     llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share);
     ~llama_moe_cache();
 
+    // true if some experts are in a CPU buffer that is not host memory: they can only be read from the cache
+    static bool required(const llama_model & model);
+
     // the experts of w in the cache, nullptr if w is not cached
+    // for borrowed layers, the banks of the graph being built, nullptr if it has none
     ggml_tensor * get_experts(const ggml_tensor * w) const;
+
+    // a matmul that reads the cached experts of w runs on the device of the cache
+    // unlike weights, the banks in a compute buffer do not keep the matmul on their device
+    void set_matmul_backend(const llm_graph_context & g, ggml_tensor * mm, const ggml_tensor * w) const;
 
     // the graph of a MoE layer, built by llm_graph_context::build_moe_ffn in two steps:
 
@@ -84,6 +93,27 @@ public:
     void flush_uploads(ggml_backend_t backend);
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
+
+    // borrowing: each device caches its last layers in the part of its compute buffer that only the large ubatches use
+    // the graphs of small ubatches have the banks as their first tensors, the large ubatches overwrite them
+
+    // the largest ubatch that copies no host experts to a device, 0 if none
+    uint32_t borrow_n_tokens() const;
+
+    // the devices that can lend their compute buffer
+    std::vector<ggml_backend_t> borrow_backends() const;
+
+    // borrow up to size bytes of the compute buffer of the device, once per context
+    void borrow(ggml_backend_t backend, size_t size);
+    bool borrow_active() const;
+
+    // the banks must be filled again, e.g. a graph without them used the compute buffer
+    void borrow_invalidate();
+
+    // add the banks to the graph of a small ubatch (decoder: not an encoder graph)
+    void build_borrow(const llm_graph_context & g, bool decoder) const;
+
+    llama_test_moe_cache_borrow_info borrow_info(ggml_backend_dev_t dev) const;
 
 private:
     struct impl;
