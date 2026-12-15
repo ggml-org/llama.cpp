@@ -357,8 +357,7 @@ uint tq1_0_trit(uint qbyte, uint t) {
 
 #define QUANT_K_PTQ1_0 128
 
-// PTQ1_0: TQ1_0 trit packing with one scale per 128 weights. `qs` holds 5 trits per byte in two
-// chunks (16 bytes then 8 bytes), `qh` 4 trits per byte (2 bytes).
+// PTQ1_0: TQ1_0 trit packing, one scale per 128 weights; qs = 5 trits per byte (16 + 8 bytes), qh = 4 trits per byte (2 bytes)
 struct block_ptq1_0
 {
     uint8_t qs[(QUANT_K_PTQ1_0 - 4 * QUANT_K_PTQ1_0 / 64) / 5];

@@ -506,14 +506,11 @@ void block_a_to_shmem(block_a_prefetch blk, uint buf_ib, uint ks, uint loadr, bo
 
 #elif defined(DATA_A_PTQ1_0)
 
-// PTQ1_0: TQ1_0 trit packing over 128 weights, one fp16 scale. Weights 0..79 are digit e / 16 of qs[0..15],
-// 80..119 digit (e - 80) / 8 of qs[16..23], 120..127 digit (e - 120) / 2 of qh[0..1] (qh0, qh1 alternate).
-// The 8 weights of a thread (a K sub-block of 32 is 4 threads) share one region and digit, so they are two
-// 32-bit words and a SWAR decode to int8 trits {-1, 0, 1}.
+// PTQ1_0: weights 0..79 are digit e / 16 of qs[0..15], 80..119 digit (e - 80) / 8 of qs[16..23], 120..127 digit (e - 120) / 2 of qh[0..1]
+// the 8 weights of a thread share one region and digit: two 32-bit words and a SWAR decode to int8 trits
 
-// Four base-3 digits t (multiplier m = 3^t) of the four bytes of w, as packed int8 trits digit - 1.
-// Same integers as the reference ((b * 3^t) & 255) * 3 >> 8: bytes 0,2 and 1,3 are processed as two 16-bit
-// fields (255 * 81 < 65536 and 255 * 3 < 65536, so no carry crosses a field).
+// digit t (m = 3^t) of the four bytes of w as int8 trits (digit - 1); bytes 0,2 and 1,3 use two 16-bit fields
+// no carry crosses a field: 255 * 81 < 65536
 uint32_t ptq1_0_trits4(const uint w, const uint m) {
     uint lo = ((w & 0x00FF00FFu) * m) & 0x00FF00FFu;
     uint hi = (((w >> 8) & 0x00FF00FFu) * m) & 0x00FF00FFu;
@@ -527,10 +524,8 @@ uint ptq1_0_pow3(const uint t) {
     return t == 0u ? 1u : (t == 1u ? 3u : (t == 2u ? 9u : (t == 3u ? 27u : 81u)));
 }
 
-// Group load: one prefetch covers the whole block (4 K sub-blocks of 32) and every word is read once per thread:
-// thread loadr keeps qs words 2 (loadr & 1) and 2 (loadr & 1) + 1 (sub-blocks 0, 1 and, for loadr < 2, 2),
-// qs words 4, 5 (sub-block 2 for loadr >= 2, sub-block 3 for loadr < 3) and the qh/scale word (loadr = 3,
-// sub-block 3). STORE_BLOCK_TO_LDS decodes the BK_STEP sub-blocks of each iteration.
+// group load covers the whole block, each word is read once per thread
+// loadr keeps qs words 2*(loadr & 1) and +1, qs words 4 and 5, and for loadr = 3 the qh/scale word
 struct block_a_prefetch {
     uint32_t w[5];   // wa0, wa1, wb0, wb1, qh_d
     float d;

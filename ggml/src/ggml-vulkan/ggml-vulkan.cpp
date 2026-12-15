@@ -7935,7 +7935,7 @@ static bool ggml_vk_should_use_mmvq(const vk_device& device, uint32_t m, uint32_
         return false;
     }
 
-    // PTQ1_0: for a single column MMVQ is slower than the dequant mat-vec (measured on gfx1151).
+    // PTQ1_0: MMVQ is slower than the dequant mat-vec for one column (measured on gfx1151)
     if (src0_type == GGML_TYPE_PTQ1_0 && n == 1) {
         return false;
     }

@@ -17,8 +17,8 @@ void store_a(uint m, uint k_pair, FLOAT_TYPEV2 value) {
     buf_a[a_shmem_index(m, k_pair)] = value;
 }
 
-// base-3 digit (0..2) of each of the four bytes of w at multiplier m = 3^t, as the reference ((b * m) & 255) * 3 >> 8:
-// bytes 0,2 and 1,3 are processed as two 16-bit fields (255 * 81 < 65536, so no carry crosses a field)
+// digit of each byte of w at m = 3^t: ((b * m) & 255) * 3 >> 8
+// bytes 0,2 and 1,3 use two 16-bit fields; no carry crosses a field (255 * 81 < 65536)
 uint ptq1_0_digits4(const uint w, const uint m) {
     uint lo = ((w & 0x00FF00FFu) * m) & 0x00FF00FFu;
     uint hi = (((w >> 8) & 0x00FF00FFu) * m) & 0x00FF00FFu;
@@ -699,11 +699,8 @@ void load_a_to_shmem(const uint pos_a, const uint row, const uint col, const uin
         const uint k_pair = row * mm_load_vec_a() / 2;
         store_a(col, k_pair, FLOAT_TYPEV2(v.xy));
     } else if (MmTypeA == GGML_TYPE_PTQ1_0) {
-        // 8 consecutive weights per thread. They share one packed region and one base-3 digit, so the whole group
-        // is two 32-bit loads and a SWAR multiply-shift over four bytes at a time (bytes 0,2 and 1,3 as two 16-bit
-        // fields, 255 * 81 < 65536): weights 0..79 are digit e / 16 of qs[0..15], 80..119 digit (e - 80) / 8 of
-        // qs[16..23], 120..127 digit (e - 120) / 2 of qh[0..1] (bytes qh0, qh1 alternate, two digits per word).
-        // Same values as the per-weight decode: d * (digit - 1) in float, then the conversion to FLOAT_TYPE.
+        // 8 weights per thread share one region and digit: two 32-bit loads and a SWAR decode
+        // weights 0..79: digit e / 16 of qs[0..15]; 80..119: digit (e - 80) / 8 of qs[16..23]; 120..127: digit (e - 120) / 2 of qh[0..1]
         const uint idx = pos_a + col * p.stride_a / mm_load_vec_a() + row;
 
         const uint ib = idx / 16u;

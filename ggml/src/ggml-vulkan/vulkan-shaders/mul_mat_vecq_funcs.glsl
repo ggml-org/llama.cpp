@@ -687,9 +687,8 @@ FLOAT_TYPE get_dm(uint ib) {
     return FLOAT_TYPE(unpackHalf2x16(data_a_packed32[ib / 4].qh_d).y);
 }
 
-// Base-3 digit t of each byte of w, as int8x4 in {0, 1, 2}: c = byte * 3^t mod 256, digit = (3 * c) >> 8.
-// Bytes 0,2 and 1,3 are processed in the two 16-bit lanes of a word: 255 * 81 * 3 < 65536, so no carry
-// crosses a lane, and the digit lands in bits 8..9 of its lane.
+// digit t of each byte of w as int8x4: c = byte * 3^t mod 256, digit = (3 * c) >> 8
+// bytes 0,2 and 1,3 use two 16-bit lanes; no carry crosses a lane (255 * 81 * 3 < 65536)
 int32_t ptq1_0_digits(const uint w, const uint pow3) {
     const uint c02 = ((w & 0x00FF00FFu) * pow3) & 0x00FF00FFu;
     const uint c13 = (((w >> 8) & 0x00FF00FFu) * pow3) & 0x00FF00FFu;
@@ -705,16 +704,14 @@ struct a_tile {
     FLOAT_TYPE dm;
 };
 
-// iqs selects elements 16*i .. 16*i + 15 of the PTQ1_0 block, i in 0..7. Elements 0..79 are digit i of
-// qs[0..15] (16*t + m). Elements 80..119 are digit t of qs[16..23] (80 + 8*t + m - 16). Elements 120..127
-// are digit t of qh[h] (120 + 2*t + h). Word and digit are selected arithmetically, so neighbouring
-// threads (different i) do not diverge.
+// iqs selects elements 16*i..16*i+15: 0..79 = digit i of qs[0..15], 80..119 = digit t of qs[16..23] (80 + 8*t + m - 16)
+// 120..127 = digit t of qh[h] (120 + 2*t + h)
 a_tile load_a_tile(const uint ib_a, const uint iqs) {
     const uint ib = ib_a / 4;
     const uint i = 2 * (ib_a % 4) + iqs;
     const bool c0 = i < 5;
 
-    // qh bytes h0, h1 laid out as (h0, h1, 3*h0, 3*h1) mod 256: digits (0, 0, 1, 1) with 3^0, (2, 2, 3, 3) with 3^2
+    // qh bytes h0, h1 as (h0, h1, 3*h0, 3*h1) mod 256: digits (0, 0, 1, 1) at 3^0, (2, 2, 3, 3) at 3^2
     const uint qh = data_a_packed32[ib].qh_d & 0xFFFFu;
     const uint qhw = qh | ((((qh & 0xFFu) * 3u) & 0xFFu) << 16) | ((((qh >> 8) * 3u) & 0xFFu) << 24);
 
