@@ -17,9 +17,9 @@ ARG NODE_VERSION=24
 
 FROM --platform=$BUILDPLATFORM docker.io/emscripten/emsdk:4.0.20 AS agent
 WORKDIR /src
-COPY tools/agent/agent-core.* tools/agent/wasm.rsp tools/agent/
+COPY tools/agent/ tools/agent/
 COPY vendor/nlohmann/json.hpp vendor/nlohmann/
-RUN em++ @tools/agent/wasm.rsp -Ivendor tools/agent/agent-core.cpp -o agent-core.wasm
+RUN sh tools/agent/build-wasm.sh
 
 FROM docker.io/node:$NODE_VERSION AS web
 

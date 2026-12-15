@@ -11,7 +11,9 @@ const compiler = process.env.LLAMA_UI_EMCC_BIN;
 const image = 'emscripten/emsdk:4.0.20';
 const cache = resolve(app, 'node_modules/.cache/agent');
 const output = resolve(app, 'static/agent-core.wasm');
+const script = 'tools/agent/build-wasm.sh';
 const inputs = [
+	script,
 	'tools/agent/agent-core.cpp',
 	'tools/agent/agent-core.h',
 	'tools/agent/wasm.rsp',
@@ -30,13 +32,12 @@ function build() {
 
 	mkdirSync(cache, { recursive: true });
 	const tmp = `agent-${process.pid}.wasm`;
-	const args = ['@tools/agent/wasm.rsp', '-Ivendor', inputs[0], '-o'];
 	const options = { cwd: root, stdio: 'inherit', timeout: 300000 };
 
 	let result;
 
 	if (compiler) {
-		result = spawnSync(compiler, [...args, resolve(cache, tmp)], options);
+		result = spawnSync('sh', [script, resolve(cache, tmp)], options);
 	} else {
 		const docker = spawnSync('docker', ['info', '--format', '{{.ServerVersion}}'], {
 			killSignal: 'SIGKILL',
@@ -66,8 +67,8 @@ Either:
 				'-w',
 				'/src',
 				image,
-				'em++',
-				...args,
+				'sh',
+				script,
 				`/out/${tmp}`
 			],
 			options

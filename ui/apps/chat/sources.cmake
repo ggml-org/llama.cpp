@@ -24,6 +24,7 @@ set(UI_SOURCE_FILES
     scripts/build-agent.mjs
     ../../../tools/agent/agent-core.cpp
     ../../../tools/agent/agent-core.h
+    ../../../tools/agent/build-wasm.sh
     ../../../tools/agent/wasm.rsp
     ../../../vendor/nlohmann/json.hpp
     scripts/vite-plugin-llama-ui.ts
