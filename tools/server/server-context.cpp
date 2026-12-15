@@ -1677,7 +1677,7 @@ private:
                 SRV_WRN("%s", "--cache-disk is experimental, its behavior and file format can change in the future\n");
 
                 prompt_cache->disk = std::make_unique<server_prompt_cache_disk>(
-                        params_base.cache_disk_path, server_prompt_cache_disk_compat(params_base), limit_size, mctx != nullptr);
+                        params_base.cache_disk_path, server_prompt_cache_disk_compat(params_base, ctx_dft != nullptr), limit_size, mctx != nullptr);
                 prompt_cache->disk->min_tokens = params_base.cache_disk_min_tokens;
                 prompt_cache->disk->lora       = params_base.lora_adapters;
             }

@@ -603,7 +603,7 @@ static void compat_add_file(std::string & buf, const std::string & path) {
     compat_add(buf, (int64_t)  (path.empty() ? 0 : fs::last_write_time(path, ec).time_since_epoch().count()));
 }
 
-std::string server_prompt_cache_disk_compat(const common_params & params) {
+std::string server_prompt_cache_disk_compat(const common_params & params, bool has_draft_ctx) {
     std::string buf;
 
     compat_add(buf, (uint32_t) LLAMA_STATE_SEQ_VERSION);
@@ -611,6 +611,14 @@ std::string server_prompt_cache_disk_compat(const common_params & params) {
     compat_add_file(buf, params.model.path);
     compat_add_file(buf, params.mmproj.path);
     compat_add_file(buf, params.speculative.draft.mparams.path);
+    compat_add(buf, (uint8_t) has_draft_ctx);
+    if (has_draft_ctx) {
+        compat_add(buf, (int32_t) params.speculative.draft.cache_type_k);
+        compat_add(buf, (int32_t) params.speculative.draft.cache_type_v);
+        for (const auto type : params.speculative.types) {
+            compat_add(buf, (int32_t) type);
+        }
+    }
 
     for (const auto & lora : params.lora_adapters) {
         compat_add_file(buf, lora.path);
@@ -855,6 +863,13 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
     if (it_best != states.end()) {
         const int64_t t_start = ggml_time_us();
 
+        const bool has_draft_state = !it_best->data.drft.empty();
+        if (has_draft_state != (ctx_dft != nullptr)) {
+            SRV_WRN("%s", "cached prompt does not match the draft context, skipping\n");
+            states.erase(it_best);
+            return true;
+        }
+
         {
             const auto & data = it_best->data.main;
 
@@ -870,9 +885,7 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
         {
             const auto & data = it_best->data.drft;
 
-            if (!data.empty()) {
-                GGML_ASSERT(ctx_dft);
-
+            if (ctx_dft) {
                 const size_t size = data.size();
                 const size_t n = llama_state_seq_set_data_ext(ctx_dft, data.data(), size, id_slot, 0);
                 if (n != size) {

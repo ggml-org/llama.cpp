@@ -157,7 +157,7 @@ private:
 };
 
 // id of everything that makes a saved state unusable when it changes
-std::string server_prompt_cache_disk_compat(const common_params & params);
+std::string server_prompt_cache_disk_compat(const common_params & params, bool has_draft_ctx);
 
 struct server_prompt_cache {
     server_prompt_cache(int32_t limit_size_mib, size_t limit_tokens) {

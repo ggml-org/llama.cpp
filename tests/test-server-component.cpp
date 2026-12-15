@@ -249,6 +249,17 @@ static void test_server_prompt_cache_disk(testing & t) {
     const auto &      tokens   = state.prompt.tokens;
 
     {
+        common_params params;
+        const auto plain = server_prompt_cache_disk_compat(params, false);
+        params.speculative.types = { COMMON_SPECULATIVE_TYPE_DRAFT_MTP };
+        const auto mtp = server_prompt_cache_disk_compat(params, true);
+        t.assert_true("MTP without a separate draft model", mtp != plain);
+        t.assert_true("MTP disabled at runtime", server_prompt_cache_disk_compat(params, false) != mtp);
+        params.speculative.draft.cache_type_k = GGML_TYPE_Q8_0;
+        t.assert_true("different draft KV type", server_prompt_cache_disk_compat(params, true) != mtp);
+    }
+
+    {
         server_prompt_cache_disk disk(dir.string(), compat, 0, false);
         t.assert_equal("empty dir", (size_t) 0, disk.get_entries().size());
         t.assert_true("save", disk.save(state));
