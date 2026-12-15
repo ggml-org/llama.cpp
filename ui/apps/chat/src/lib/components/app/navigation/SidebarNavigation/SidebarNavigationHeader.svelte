@@ -1,7 +1,12 @@
 <script lang="ts">
 	import { PanelLeftClose, PanelLeftOpen, Search } from '@lucide/svelte';
 	import { ActionIcon, Logo } from '#lib/components/app/index.ts';
-	import { KEY_HOVER_FILL_CLASS, ROUTES } from '#lib/constants/index.ts';
+	import {
+		KEY_GAP_REACH_CLASS,
+		KEY_HOVER_FILL_CLASS,
+		ROUTES,
+		SIDEBAR_ROW_HOVER_FORCED_CLASS
+	} from '#lib/constants/index.ts';
 	import { TooltipSide } from '#lib/enums/index.ts';
 	import { uiStore } from '#lib/stores/index.ts';
 	import { resolve } from '$app/paths';
@@ -10,13 +15,11 @@
 		/** On desktop the logo toggles the sidebar; on a phone it leads to the start page. */
 		isLogoToggle: boolean;
 		isOnMobile: boolean;
-		/** The pointer came onto the logo, to peek the collapsed sidebar. */
-		onLogoEnter: () => void;
 		onSearch: () => void;
 		onToggle: () => void;
 	}
 
-	let { isLogoToggle, isOnMobile, onLogoEnter, onSearch, onToggle }: Props = $props();
+	let { isLogoToggle, isOnMobile, onSearch, onToggle }: Props = $props();
 
 	let logoHovered = $state(false);
 </script>
@@ -24,22 +27,23 @@
 <div class="px-2 flex items-center justify-between">
 	<div
 		class="relative"
-		onmouseenter={() => {
-			logoHovered = true;
-			onLogoEnter();
-		}}
+		onmouseenter={() => (logoHovered = true)}
 		onmouseleave={() => (logoHovered = false)}
 		role="button"
 		tabindex="0"
 	>
-		<!-- the logo alone marks the toggle: no fill at rest, hover brings the usual key fill -->
+		<!-- desktop: the logo alone marks the toggle, with no fill at rest; on hover it fills like the rows under it in the open sidebar, and like the rail's keys in the collapsed one. A phone has no hover, so its key keeps the fill -->
 		<ActionIcon
 			ariaLabel={!uiStore.isSidebarExpanded
 				? 'Expand navigation'
 				: isLogoToggle
 					? 'Collapse navigation'
 					: 'Go to start'}
-			class="pointer-events-auto size-10 rounded-full! md:size-9 {KEY_HOVER_FILL_CLASS}"
+			class="pointer-events-auto size-10 rounded-full! transition-[scale] md:size-9 {KEY_GAP_REACH_CLASS} {isOnMobile
+				? 'matte-key bg-card! hover:bg-card! dark:bg-muted-foreground/15! dark:hover:bg-muted-foreground/15!'
+				: uiStore.isSidebarExpanded
+					? SIDEBAR_ROW_HOVER_FORCED_CLASS
+					: KEY_HOVER_FILL_CLASS}"
 			href={uiStore.isSidebarExpanded && !isLogoToggle ? resolve(ROUTES.START) : undefined}
 			icon={isLogoToggle && logoHovered
 				? uiStore.isSidebarExpanded

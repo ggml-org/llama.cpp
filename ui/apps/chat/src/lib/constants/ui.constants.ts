@@ -44,6 +44,16 @@ export const OPEN_OVERLAY_SELECTOR = [
  */
 export const SIDEBAR_DRAG_HIGHLIGHT_CLASS = 'bg-foreground/6 ring-1 ring-foreground/15 ring-inset';
 
+/** The fill of a row of the open sidebar under the pointer: one tint for its actions, conversations and the rows among them. */
+export const SIDEBAR_ROW_HOVER_CLASS = 'hover:bg-foreground/10 hover:shadow-none';
+
+/** The same fill, forced over the hover fill a component sets for itself. */
+export const SIDEBAR_ROW_HOVER_FORCED_CLASS = 'hover:bg-foreground/10! hover:shadow-none!';
+
+/** A sidebar section whose heading is pointed at: a lighter tint than a drag's, with no edge, over the whole section. */
+export const SIDEBAR_SECTION_HOVER_CLASS =
+	'md:[@media(hover:hover)]:[&:has(>:first-child:hover)]:bg-foreground/3';
+
 /** How long the chats a section's "Show more" reveals take to fade in. */
 export const SIDEBAR_ROW_FADE_MS = 200;
 
@@ -57,6 +67,12 @@ export const SIDEBAR_SECTION_PREVIEW_COUNT = 6;
  * its end for the fade above the pinned keys, which a sticky row stops short of, so
  * there the row sticks into it and its surface fills it to the edge.
  */
+/**
+ * A sidebar list whose rows sit flush, each taller by the gap they had, so the hover fill passes straight to the next row.
+ * The first and last rows give back their half, which keeps every row's text where it was.
+ */
+export const SIDEBAR_FLUSH_ROWS_CLASS = 'md:[&>li:first-child]:-mt-px md:[&>li:last-child]:-mb-px';
+
 export const SIDEBAR_SHOW_MORE_ROW_CLASS =
 	'sidebar-show-more sticky bottom-0 z-10 pb-2 max-md:-bottom-6 max-md:pb-6';
 

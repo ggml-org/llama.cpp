@@ -1,5 +1,8 @@
 <script lang="ts">
-	import { SIDEBAR_DRAG_HIGHLIGHT_CLASS } from '#lib/constants/index.ts';
+	import {
+		SIDEBAR_DRAG_HIGHLIGHT_CLASS,
+		SIDEBAR_SECTION_HOVER_CLASS
+	} from '#lib/constants/index.ts';
 	import { sidebarDragStore } from '#lib/stores/index.ts';
 	import type { Snippet } from 'svelte';
 	import type { ClassValue } from 'svelte/elements';
@@ -23,12 +26,22 @@
 	let isOver = $derived(sidebarDragStore.targetSectionId === sectionId);
 	// the section being moved follows the pointer, marked like a section a chat is dragged over
 	let isLifted = $derived(sidebarDragStore.sectionId === sectionId);
+	let isDragging = $derived(
+		sidebarDragStore.convId !== null ||
+			sidebarDragStore.sectionId !== null ||
+			sidebarDragStore.settling
+	);
 </script>
 
 <div
 	class={[
-		'rounded-lg transition-[background-color,box-shadow] duration-200 ease-out motion-reduce:transition-none',
+		// as much padding above and below as its rows have at their sides
+		'rounded-lg md:py-2',
 		className,
+		// a drag's highlight eases; the tint under a pointed-at heading follows the pointer at once
+		isDragging
+			? 'transition-[background-color,box-shadow] duration-200 ease-out motion-reduce:transition-none'
+			: SIDEBAR_SECTION_HOVER_CLASS,
 		(isOver || isLifted) && SIDEBAR_DRAG_HIGHLIGHT_CLASS
 	]}
 	data-sidebar-section={sectionId}

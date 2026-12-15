@@ -4,8 +4,10 @@
 	import { KeyboardShortcutInfo } from '#lib/components/app/index.ts';
 	import {
 		ICON_CLASS_DEFAULT,
+		KEY_GAP_REACH_CLASS,
 		KEY_HOVER_FILL_CLASS,
-		SIDEBAR_ACTIONS_ITEMS
+		SIDEBAR_ACTIONS_ITEMS,
+		SIDEBAR_ROW_HOVER_CLASS
 	} from '#lib/constants/index.ts';
 	import { SidebarAction, TooltipSide } from '#lib/enums/index.ts';
 	import { deviceStore, uiStore } from '#lib/stores/index.ts';
@@ -25,6 +27,9 @@
 		/** Follows a route item, so a phone can open its page behind the sidebar and then close it. */
 		onNavigate?: (go: () => Promise<unknown>) => void;
 	}
+
+	/** What a tooltip hands its trigger: attributes and handlers, the click handler among them. */
+	type TriggerProps = Record<string, unknown> & { onclick?: (event: MouseEvent) => void };
 
 	let {
 		class: className,
@@ -81,61 +86,66 @@
 	<IconComponent class="{ICON_CLASS_DEFAULT} max-md:size-5.5" />
 {/snippet}
 
-<!-- a phone sizes its rows for a thumb, flush one under the other like a list's -->
-<div class="{className} flex flex-col md:gap-1">
+<!-- one action: a row in the open sidebar, a round key on the rail, where it is the tooltip's trigger -->
+{#snippet actionButton(item: DesktopIconStripItem, triggerProps: TriggerProps = {})}
+	{@const isActive = isItemActive(item)}
+	{@const itemOnClick = itemClickHandler(item)}
+
+	<Button
+		{...triggerProps}
+		aria-label={rail ? item.tooltip : undefined}
+		class="transition-[scale] backdrop-blur-none! {KEY_GAP_REACH_CLASS} {rail
+			? `size-9 rounded-full ${KEY_HOVER_FILL_CLASS}`
+			: `${SIDEBAR_ROW_HOVER_CLASS} w-full min-w-9 justify-between px-2 md:h-9 hover:[&>kbd]:opacity-100 rounded-(--surface-row-radius) max-md:h-12 max-md:rounded-2xl max-md:px-3 max-md:text-body`} {isActive
+			? 'selected-row-surface text-accent-foreground'
+			: ''}"
+		href={item.route}
+		onclick={(event: MouseEvent) => {
+			triggerProps.onclick?.(event);
+
+			// a phone confirms the tap by feel, as a native list does
+			if (deviceStore.isMobile) hapticTap();
+
+			itemOnClick?.();
+		}}
+		size={rail ? 'icon' : 'default'}
+		variant="ghost"
+	>
+		{#if rail}
+			{@render itemIcon(item.icon)}
+		{:else}
+			<span class="flex min-w-0 items-center gap-2 px-0.5 max-md:gap-3.5">
+				{@render itemIcon(item.icon)}
+
+				<span class="min-w-0 truncate opacity-(--sidebar-fade)">{item.tooltip}</span>
+			</span>
+
+			{#if item.keys}
+				<KeyboardShortcutInfo keys={item.keys} />
+			{/if}
+		{/if}
+	</Button>
+{/snippet}
+
+<!-- rows and the rail's round keys keep a slight gap, which each one's reach covers, so the hover fill still passes straight to the next one; both are spaced alike, which keeps each icon in one place -->
+<div class="{className} flex flex-col md:gap-1 md:py-0.5">
 	{#each actions as item (item.tooltip)}
-		{@const isActive = isItemActive(item)}
-		{@const itemOnClick = itemClickHandler(item)}
-
 		<div>
-			<!-- width stays out of the transition: the row and the rail key differ in width, and
-			     animating it would slide the icon between the two -->
-			<Button
-				aria-label={rail ? item.tooltip : undefined}
-				class="w-full min-w-9 justify-between px-2 md:h-control-lg backdrop-blur-none! hover:[&>kbd]:opacity-100 rounded-(--surface-row-radius) max-md:h-12 max-md:rounded-2xl max-md:px-3 max-md:text-body transition-[color,background-color,border-color,box-shadow,opacity]! {rail
-					? 'hover:bg-transparent! hover:shadow-none!'
-					: ''} {isActive ? 'selected-row-surface text-accent-foreground' : ''}"
-				href={item.route}
-				onclick={() => {
-					// a phone confirms the tap by feel, as a native list does
-					if (deviceStore.isMobile) hapticTap();
+			{#if rail}
+				<Tooltip.Root>
+					<Tooltip.Trigger>
+						{#snippet child({ props })}
+							{@render actionButton(item, props)}
+						{/snippet}
+					</Tooltip.Trigger>
 
-					itemOnClick?.();
-				}}
-				size="default"
-				variant="ghost"
-			>
-				<span class="flex min-w-0 items-center {rail ? '' : 'gap-2 px-0.5 max-md:gap-3.5'}">
-					{#if rail}
-						<!-- the tooltip hangs off the icon, not the row; the spacer pulls it over
-						     the row's padding, to where the logo key sits -->
-						<Tooltip.Root>
-							<Tooltip.Trigger>
-								{#snippet child({ props })}
-									<span
-										{...props}
-										class="-ml-2 flex size-9 shrink-0 items-center justify-center rounded-full transition-[background-color,box-shadow] {KEY_HOVER_FILL_CLASS} hover:shadow-(--button-shadow)!"
-									>
-										{@render itemIcon(item.icon)}
-									</span>
-								{/snippet}
-							</Tooltip.Trigger>
-
-							<Tooltip.Content side={TooltipSide.RIGHT}>
-								<p>{item.tooltip}</p>
-							</Tooltip.Content>
-						</Tooltip.Root>
-					{:else}
-						{@render itemIcon(item.icon)}
-
-						<span class="min-w-0 truncate opacity-(--sidebar-fade)">{item.tooltip}</span>
-					{/if}
-				</span>
-
-				{#if !rail && item.keys}
-					<KeyboardShortcutInfo keys={item.keys} />
-				{/if}
-			</Button>
+					<Tooltip.Content side={TooltipSide.RIGHT}>
+						<p>{item.tooltip}</p>
+					</Tooltip.Content>
+				</Tooltip.Root>
+			{:else}
+				{@render actionButton(item)}
+			{/if}
 		</div>
 	{/each}
 </div>
