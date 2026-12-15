@@ -373,6 +373,7 @@ Notes:
 
 - The files hold the prompt tokens as they are, so anyone who can read the directory can read the prompts.
 - While a large state is written or read, the other requests wait.
+- A new file needs enough free space for the whole state. The cache can temporarily exceed `--cache-disk-max-size` by one file because the server removes old files only after the new file is in place.
 - Several servers can share the directory, for example the models of a router, and `--cache-disk-max-size` then applies to all of them together. They take turns: while one reads or writes a file, the others wait.
 - In router mode, a model that is unloaded has `stop-timeout` seconds to save its prompts.
 - With `--metrics`, see the `llamacpp:prompt_cache_disk_*` metrics in [`/metrics`](#get-metrics-prometheus-compatible-metrics-exporter).

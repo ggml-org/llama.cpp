@@ -377,28 +377,11 @@ bool server_prompt_cache_disk::save(const server_prompt_cache_state & state) {
     server_cache_disk_lock guard(lock);
     refresh();
 
-    for (auto it = entries.begin(); it != entries.end();) {
+    for (auto it = entries.begin(); it != entries.end(); ++it) {
         if (it->name == name) {
             SRV_TRC(" - prompt is already on disk, '%s'\n", name.c_str());
             touch(it);
             return true;
-        }
-
-        const size_t n_cur = it->tokens.size();
-        if (0 < n_cur && n_cur < tokens.size() && tokens.get_common_prefix(it->tokens) == n_cur) {
-            SRV_TRC(" - removing obsolete prompt with length %zu from disk, '%s'\n", n_cur, it->name.c_str());
-            it = remove(it);
-        } else {
-            ++it;
-        }
-    }
-
-    if (limit_size > 0) {
-        while (!entries.empty() && size() > limit_size - size_file) {
-            SRV_TRC(" - making room on disk, removing oldest file '%s' (size = %.3f MiB)\n",
-                    entries.front().name.c_str(), entries.front().size / (1024.0 * 1024.0));
-            remove(entries.begin());
-            stats.n_evictions++;
         }
     }
 
@@ -431,10 +414,9 @@ bool server_prompt_cache_disk::save(const server_prompt_cache_state & state) {
             write_bytes(out, ckpt->data_spec.data(), ckpt->data_spec.size());
         }
 
-        out.flush();
+        out.close();
         if (!out.good()) {
             SRV_ERR("failed to write '%s'\n", path_tmp.string().c_str());
-            out.close();
             fs::remove(path_tmp, ec);
             return false;
         }
@@ -457,6 +439,25 @@ bool server_prompt_cache_disk::save(const server_prompt_cache_state & state) {
     llama_tokens packed(tokens_data.size() / sizeof(llama_token));
     memcpy(packed.data(), tokens_data.data(), tokens_data.size());
     entry.tokens = server_tokens::deserialize(packed, has_mtmd);
+
+    for (auto it = entries.begin(); it != entries.end();) {
+        const size_t n_cur = it->tokens.size();
+        if (0 < n_cur && n_cur < tokens.size() && tokens.get_common_prefix(it->tokens) == n_cur) {
+            SRV_TRC(" - removing obsolete prompt with length %zu from disk, '%s'\n", n_cur, it->name.c_str());
+            it = remove(it);
+        } else {
+            ++it;
+        }
+    }
+
+    if (limit_size > 0) {
+        while (!entries.empty() && size() > limit_size - size_file) {
+            SRV_TRC(" - making room on disk, removing oldest file '%s' (size = %.3f MiB)\n",
+                    entries.front().name.c_str(), entries.front().size / (1024.0 * 1024.0));
+            remove(entries.begin());
+            stats.n_evictions++;
+        }
+    }
 
     entries.push_back(std::move(entry));
 

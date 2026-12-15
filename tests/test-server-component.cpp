@@ -437,6 +437,27 @@ static void test_server_prompt_cache_disk(testing & t) {
     }
 
     {
+        fs::remove_all(dir);
+        fs::create_directories(dir);
+        server_prompt_cache_disk disk(dir.string(), compat, 4000, false);
+        auto longer = make_cache_state(n_tok, 1, 2000);
+        longer.prompt.tokens.push_back(3);
+        t.assert_true("save replacement", disk.save(longer));
+        const auto path = dir / disk.get_entries().front().name;
+        fs::remove(path);
+        fs::create_directory(path);
+
+        t.assert_true("save prefix", disk.save(state));
+        t.assert_true("save unrelated prompt", disk.save(make_cache_state(n_tok, 2, 1000)));
+        const auto prefix = dir / disk.get_entries().front().name;
+        const auto other  = dir / disk.get_entries().back().name;
+        t.assert_true("rename failed", !disk.save(longer));
+        t.assert_true("prefix kept", fs::is_regular_file(prefix));
+        t.assert_true("unrelated prompt kept", fs::is_regular_file(other));
+        t.assert_equal("no eviction on failure", (uint64_t) 0, disk.get_stats().n_evictions);
+    }
+
+    {
         // two servers with different models share the directory, both started on an empty directory
         fs::remove_all(dir);
         fs::create_directories(dir);
