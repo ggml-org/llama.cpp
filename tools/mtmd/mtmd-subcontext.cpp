@@ -792,6 +792,7 @@ static std::vector<c2w_state_slot> list_gen_state_slots(const mtmd_hparams & hpa
 static std::vector<c2w_state_slot> list_enc_state_slots(const mtmd_hparams & hparams, const mtmd_model & model) {
     switch (model.proj_type) {
         case PROJECTOR_TYPE_LFM3A:   return list_lfm3a_state_slots(hparams, model);
+        case PROJECTOR_TYPE_FISH_RT_A: return list_fish_rt_a_state_slots(hparams, model);
         case PROJECTOR_TYPE_GEMMA4A: return list_gemma4a_state_slots(hparams, model);
         case PROJECTOR_TYPE_VIBEVOICE_ASR: return list_vibevoice_asr_state_slots(hparams, model);
         case PROJECTOR_TYPE_MOSHI:   return list_moshi_state_slots(hparams, model);
@@ -842,10 +843,63 @@ mtmd_subctx_gen_state * mtmd_subcontext::gen_state_init(uint32_t seed) {
     return st.release();
 }
 
+bool mtmd_subcontext::encode_audio_pieces(mtmd_subctx_encode_params * params, int64_t max_frames) {
+    GGML_ASSERT(params->imgs->entries.size() == 1 && params->out_embd != nullptr);
+    const mtmd_image_f32 & clip = params->imgs->entries[0];
+    const auto &  buf      = clip.get_ro_buf();
+    const int64_t n_frames = clip.nx();
+    const int64_t n_mel    = clip.ny();
+    const int64_t n_embd   = model.n_mmproj_embd();
+    GGML_ASSERT((int64_t) buf.size() == n_frames * n_mel);
+
+    auto & out = *params->out_embd;
+    GGML_ASSERT(out.size() == (size_t) n_embd * model.n_output_tokens(&clip));
+
+    // without a stream, a zero state encodes the clip from its start
+    std::unique_ptr<mtmd_subctx_enc_state> own;
+    mtmd_subctx_enc_state * st = params->enc_state;
+    if (st == nullptr) {
+        own.reset(enc_state_init(0));
+        if (!own) {
+            return false;
+        }
+        st = own.get();
+    }
+
+    size_t n_out = 0;
+    for (int64_t off = 0; off < n_frames; off += max_frames) {
+        const int64_t n_cur = std::min<int64_t>(max_frames, n_frames - off);
+
+        std::vector<float> data((size_t) n_cur * n_mel);
+        for (int64_t r = 0; r < n_mel; r++) {
+            std::copy_n(buf.data() + r * n_frames + off, n_cur, data.data() + r * n_cur);
+        }
+        mtmd_image_f32_batch batch;
+        batch.is_audio = true;
+        batch.entries.emplace_back();
+        batch.entries[0].set_size({(int) n_cur, (int) n_mel}, false, true);
+        batch.entries[0].cpy_buf(data);
+
+        std::vector<float> embd((size_t) n_embd * model.n_output_tokens(&batch.entries[0]));
+        mtmd_subctx_encode_params pp = *params;
+        pp.imgs      = &batch;
+        pp.out_embd  = &embd;
+        pp.enc_state = st;
+        if (!encode(&pp)) {
+            return false;
+        }
+        GGML_ASSERT(n_out + embd.size() <= out.size());
+        std::copy(embd.begin(), embd.end(), out.begin() + n_out);
+        n_out += embd.size();
+    }
+    GGML_ASSERT(n_out == out.size());
+    return true;
+}
+
 mtmd_subctx_enc_state * mtmd_subcontext::enc_state_init(int32_t n_frames_max) {
     const auto & hparams = model.hparams;
     if (model.proj_type == PROJECTOR_TYPE_LFM3A || model.proj_type == PROJECTOR_TYPE_GEMMA4A || model.proj_type == PROJECTOR_TYPE_VIBEVOICE_ASR ||
-            model.proj_type == PROJECTOR_TYPE_MOSHI) {
+            model.proj_type == PROJECTOR_TYPE_MOSHI || model.proj_type == PROJECTOR_TYPE_FISH_RT_A) {
         // see list_enc_state_slots()
         const auto slots = list_enc_state_slots(hparams, model);
         auto st = std::make_unique<mtmd_subctx_enc_state>();
@@ -1071,7 +1125,10 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
         return encode_kokoro(params);
     }
     if (model.proj_type == PROJECTOR_TYPE_LFM3A && imgs.entries[0].nx() > mtmd_graph_lfm3a::max_frames) {
-        return mtmd_graph_lfm3a::encode_pieces(this, params);
+        return encode_audio_pieces(params, mtmd_graph_lfm3a::max_frames);
+    }
+    if (model.proj_type == PROJECTOR_TYPE_FISH_RT_A && imgs.entries[0].nx() > mtmd_graph_fish_rt_a::max_frames) {
+        return encode_audio_pieces(params, mtmd_graph_fish_rt_a::max_frames);
     }
 
     if (params->gen_process == MTMD_SUBCTX_GEN_PROCESS_GEN_WAV) {
@@ -2867,6 +2924,7 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
                 }
             } break;
         case PROJECTOR_TYPE_LFM3A:
+        case PROJECTOR_TYPE_FISH_RT_A:
             {
                 GGML_ASSERT(imgs.entries.size() == 1);
                 const int n_pos = model.n_output_tokens(&imgs.entries.front());
@@ -3467,7 +3525,7 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
         }
     }
     if (params->enc_state != nullptr && (model.proj_type == PROJECTOR_TYPE_LFM3A || model.proj_type == PROJECTOR_TYPE_GEMMA4A || model.proj_type == PROJECTOR_TYPE_VIBEVOICE_ASR ||
-                                         model.proj_type == PROJECTOR_TYPE_MOSHI)) {
+                                         model.proj_type == PROJECTOR_TYPE_MOSHI || model.proj_type == PROJECTOR_TYPE_FISH_RT_A)) {
         const auto & slots = params->enc_state->slots;
         size_t i = 0;
         for (const auto & slot : list_enc_state_slots(hparams, model)) {

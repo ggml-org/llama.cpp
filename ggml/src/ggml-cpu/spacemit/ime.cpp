@@ -337,7 +337,7 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS> class tensor_
         const int64_t row_stride_a        = a_k_blks * block_stride_a;
         const int64_t gemm_workspace_size = GGML_PAD(gemm_m * row_stride_a, alignof(int64_t));
 
-        if (ith == 0 && params->wsize < gemm_workspace_size) {
+        if (ith == 0 && params->wsize < static_cast<size_t>(gemm_workspace_size)) {
             GGML_ABORT("wsize less than gemm_workspace_size");
         }
 
@@ -355,7 +355,7 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS> class tensor_
         const int64_t per_mb_rows_wsize = row_align * row_stride_a;
         const int64_t per_nb_cols_wsize = NB_COLS * row_stride_b;
 
-        const int64_t barrier_idx = static_cast<int64_t>(ith / 2);
+        const size_t barrier_idx = static_cast<size_t>(ith / 2);
 
         GGML_ASSERT(global_spine_env_info.init_barrier != nullptr);
         GGML_ASSERT(barrier_idx < spine_init_barrier_count);
@@ -649,7 +649,7 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS> class tensor_
         auto *          quant_a_buffer = reinterpret_cast<uint8_t *>(ws_ptr);
 
         if (ne11 == 1) {
-            for (int64_t ii = ith; ii < ne12 * a_k_blks; ii += nth) {
+            for (int64_t ii = ith; ii < ne12 * static_cast<int64_t>(a_k_blks); ii += nth) {
                 int64_t i12       = ii / a_k_blks;
                 int64_t ak_blk_id = ii % a_k_blks;
                 quantize_a_row_i8(a_blk_len, (float *) ((char *) src1->data + i12 * nb12) + ak_blk_id * a_blk_len,
@@ -709,7 +709,7 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS> class tensor_
             valid_act_count[0] = valid_act_count_t;
         }
 
-        const int64_t barrier_idx = static_cast<int64_t>(ith / 2);
+        const size_t barrier_idx = static_cast<size_t>(ith / 2);
 
         GGML_ASSERT(global_spine_env_info.init_barrier != nullptr);
         GGML_ASSERT(barrier_idx < spine_init_barrier_count);
@@ -959,10 +959,10 @@ class tensor_traits_common : public tensor_traits_base {
                     const int64_t DV      = op->src[2]->ne[0];  // DV
 
                     // Tiled flash attention scratch (tile sizes defined in common.h)
-                    // Per-thread: Q_q + KQ + mask + VKQ32 + V32 + K_f32 + padding
+                    // Per-thread: Q_q + KQ + mask + VKQ32 + V32 + K_f32 + k_tmp + padding
                     size_t prefill = sizeof(float) *
                                      (GGML_FA_TILE_Q * DK + 2 * GGML_FA_TILE_Q * GGML_FA_TILE_KV + GGML_FA_TILE_Q * DV +
-                                      GGML_FA_TILE_KV * DV + GGML_FA_TILE_KV * DK) *
+                                      GGML_FA_TILE_KV * DV + GGML_FA_TILE_KV * DK + DK) *
                                      n_tasks;
 
                     // Decode path: n_kv_chunks = n_tasks (one chunk per thread)

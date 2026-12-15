@@ -160,14 +160,11 @@ export { default as McpServerForm } from './McpServerForm.svelte';
  */
 export { default as McpServerCard } from './McpServerCard/McpServerCard.svelte';
 
-/** Server card header with favicon, name, version badge, and enable toggle. */
+/** Server card header: the name and status, which open the details, and the card's actions. */
 export { default as McpServerCardHeader } from './McpServerCard/McpServerCardHeader.svelte';
 
-/** Action buttons row: edit, refresh, delete. */
+/** The card's actions menu: edit, reconnect, remove. */
 export { default as McpServerCardActions } from './McpServerCard/McpServerCardActions.svelte';
-
-/** Collapsible tools list showing available server tools with descriptions. */
-export { default as McpServerCardToolsList } from './McpServerCard/McpServerCardToolsList.svelte';
 
 /** Inline edit form for server URL and custom headers. */
 export { default as McpServerCardEditForm } from './McpServerCard/McpServerCardEditForm.svelte';
@@ -182,7 +179,7 @@ export { default as McpServerCardSkeleton } from './McpServerCardSkeleton.svelte
  * **McpServerCardCompact** - Condensed MCP server card
  *
  * Static card for picker-style UIs (e.g. recommended MCP servers in the
- * Add New Server dialog). Shows an optional favicon, the server name, and
+ * Add MCP server dialog). Shows an optional favicon, the server name, and
  * a short description. Performs no network requests - safe to render
  * without contacting any upstream server until the user explicitly adds
  * the server.
@@ -207,14 +204,6 @@ export { default as McpServerCardCompact } from './McpServerCard/McpServerCardCo
  * ```
  */
 export { default as McpServerIdentity } from './McpServerIdentity.svelte';
-
-/**
- * **McpServerInfo** - Server instructions display
- *
- * Collapsible panel showing server-provided instructions.
- * Displays guidance text from the MCP server for users.
- */
-export { default as McpServerInfo } from './McpServerInfo.svelte';
 
 /**
  * **McpResourcesBrowser** - MCP resources tree browser
@@ -375,12 +364,12 @@ export { default as ChatMessageMcpPromptContent } from './chat/ChatMessageMcpPro
  */
 
 /**
- * **DialogMcpServerAddNew** - Add new MCP server dialog
+ * **McpServerAdd** - Add an MCP server
  *
- * Modal dialog for adding a new MCP server with URL and optional headers.
- * Validates URL format and integrates with mcpStore and conversationsStore.
+ * The form for a new MCP server, with the recommended ones, shown inside the MCP servers
+ * list in the place of the list, as a server's details are.
  */
-export { default as DialogMcpServerAddNew } from './dialogs/DialogMcpServerAddNew.svelte';
+export { default as McpServerAdd } from './McpServerAdd.svelte';
 
 /**
  * **DialogMcpResourcesBrowser** - MCP resources browser dialog

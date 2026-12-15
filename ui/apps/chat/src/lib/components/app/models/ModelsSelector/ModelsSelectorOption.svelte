@@ -184,7 +184,7 @@
 		aria-selected={isSelected || isHighlighted}
 		class={[
 			// a menu item's corner, as the reasoning row under the list has: one rounding for the lot
-			'group relative flex w-full items-center gap-2 rounded-md px-2 text-left text-body-sm transition focus:outline-none',
+			'group relative flex w-full items-center gap-2 rounded-md px-2 text-left text-body-sm focus:outline-none',
 			// a file hanging under its model keeps a shorter line than a row standing on its own
 			standalone ? 'py-2' : 'py-1',
 			'cursor-pointer',

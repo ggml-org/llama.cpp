@@ -49,7 +49,7 @@
 	/* where a phone page's title starts: a row below the corner controls */
 	--page-top: calc(var(--corner-control-top) + 3.75rem);
 	/* expanded desktop sidebar width, overridden once the user drags its edge */
-	--sidebar-width: 18rem;
+	--sidebar-width: 20rem;
 	/* phone sidebar width, which the page slides aside to reveal */
 	--sidebar-reveal: min(80dvw, 20rem);
 	/* the desktop sidebar's muted/60 over the page, made opaque so the slid page's corners can match it */
@@ -297,7 +297,12 @@
 	   panel's translucent muted tint, and a fade above it, like the one under
 	   the tab bar, so the rows scrolling beneath end softly */
 	.sidebar-show-more {
-		--sidebar-surface: color-mix(in oklab, var(--surface-muted) 60%, var(--surface-page));
+		/* tinted with its section, which sets --sidebar-section-tint while it is pointed at or dragged over */
+		--sidebar-surface: color-mix(
+			in oklab,
+			var(--fg-default) var(--sidebar-section-tint, 0%),
+			color-mix(in oklab, var(--surface-muted) 60%, var(--surface-page))
+		);
 		background: var(--sidebar-surface);
 
 		&::before {

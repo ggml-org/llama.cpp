@@ -12,6 +12,7 @@
 		FORK_TREE_DEPTH_PADDING,
 		ICON_CLASS_DEFAULT,
 		ROW_LONG_PRESS_MS,
+		SIDEBAR_ROW_HOVER_CLASS,
 		UI_DATA_ATTRS
 	} from '#lib/constants/index.ts';
 	import { useLongPress } from '#lib/hooks/use-long-press.svelte.ts';
@@ -206,7 +207,9 @@
 			bind:this={rowElement}
 			style:--row-hold-ms="{ROW_LONG_PRESS_MS}ms"
 			class={[
-				'group flex min-h-9 w-full cursor-pointer items-center justify-between space-x-3 rounded-lg px-2 py-1.5 text-left select-none [-webkit-touch-callout:none] transition-[background-color,color,scale] hover:bg-foreground/10 hover:text-foreground max-md:min-h-12 max-md:rounded-2xl max-md:px-3.5 max-md:py-3 md:min-h-8 md:py-1',
+				// the highlight follows the pointer at once, however fast it moves: only a held row eases
+				'group flex min-h-9 w-full cursor-pointer items-center justify-between space-x-3 rounded-lg px-2 py-1.5 text-left select-none [-webkit-touch-callout:none] transition-[scale] hover:text-foreground max-md:min-h-12 max-md:rounded-2xl max-md:px-3.5 max-md:py-3 md:min-h-8.5 md:py-1.25',
+				SIDEBAR_ROW_HOVER_CLASS,
 				isLanding && 'invisible',
 				isActive ? 'selected-row-surface text-accent-foreground' : 'text-foreground/75',
 				contextMenuOpen && 'bg-foreground/10',
