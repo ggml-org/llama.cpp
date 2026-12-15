@@ -69,9 +69,7 @@ RecurrentReplayFusion::RecurrentReplayFusion(const std::shared_ptr<GgmlDecoder> 
                                              const std::shared_ptr<TensorMap> & tensors) :
     m_tensors(tensors) {
     auto actual = std::dynamic_pointer_cast<GgmlOvDecoder>(decoder);
-    if (!actual || actual->m_naive || decoder->is_static() || decoder->is_stateful() || decoder->is_splited_model() ||
-        !ggml_openvino_is_gpu() || ggml_openvino_getenv_int("GGML_OPENVINO_DISABLE_FUSED_RECURRENCE") ||
-        !tensors->count("rs_replay_rows")) {
+    if (!actual || !actual->get_compute_params().replay) {
         return;
     }
     m_graph = actual->get_cgraph();

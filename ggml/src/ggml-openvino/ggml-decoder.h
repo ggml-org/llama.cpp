@@ -158,7 +158,12 @@ struct ComputeParams {
     std::map<std::string, RsWriteback> rs_writebacks;
     std::map<std::string, int64_t> sampling_rows;
     std::map<std::string, int64_t> gdn_attention_rows;
-    std::map<std::string, std::vector<int64_t>> recurrent_controls;
+    struct ReplayBatch {
+        std::vector<int64_t> row_pairs;
+        std::vector<int64_t> reset_rows;
+        std::vector<int64_t> counts;
+    };
+    std::optional<ReplayBatch> replay;
     // GGML layout metadata that cannot be recovered after flattening a vision grid.
     std::map<std::string, std::vector<int64_t>> vision_shapes;
     std::map<std::string, std::vector<float>> vision_projections;

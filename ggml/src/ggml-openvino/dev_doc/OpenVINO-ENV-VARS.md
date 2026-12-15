@@ -126,7 +126,6 @@ These variables turn off graph transformations and output bindings.
 |---|---|---|---|---|
 | `GGML_OPENVINO_DISABLE_SHAPE_FROM_MASK` | CPU, GPU | Boolean | `0` | `1` passes the sequence count and the attended KV length as separate inputs. |
 | `GGML_OPENVINO_DISABLE_ELTWISE_RANK_ALIGN` | GPU | Boolean | `0` | By default the operands of an element-wise op get the same rank. `1` turns this off. |
-| `GGML_OPENVINO_DISABLE_FUSED_RECURRENCE` | GPU | Boolean | `0` | `1` disables compact recurrent translation and GPU replay support. |
 | `GGML_OPENVINO_STANDALONE_REPLAY` | GPU | Boolean | `1` | Use [standalone replay](QWEN-MTP.md#standalone-gpu-replay) where available. `0` uses the standard calculation with the same compact cache interface. |
 | `GGML_OPENVINO_DISABLE_PAGED_GDN` | GPU | Boolean | `0` | `1` keeps a plain `GATED_DELTA_NET` on the `GatedDeltaNet` op instead of `PagedGatedDeltaNet`. See the notes. |
 | `GGML_OPENVINO_DISABLE_REMOTE_OUTPUTS` | GPU | Boolean | `0` | `1` stops the direct binding of output tensors in GPU buffers to the infer request. |

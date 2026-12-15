@@ -56,7 +56,7 @@ bool add_bank_reader(PagedGdnGroup & group, const ggml_cgraph * graph, int j) {
 
 bool paged_gdn_enabled(const GgmlOvDecoder & decoder) {
     return !decoder.m_naive && !decoder.is_static() && !decoder.is_stateful() && !decoder.is_splited_model() &&
-           ggml_openvino_paged_gdn_enabled() && !decoder.get_model_extra_inputs().count("rs_replay_rows");
+           ggml_openvino_paged_gdn_enabled() && !decoder.get_compute_params().replay;
 }
 
 std::vector<PagedGdnGroup> find_paged_gdn_groups(const ggml_cgraph * graph) {

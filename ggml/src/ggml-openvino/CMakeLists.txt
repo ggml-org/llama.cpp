@@ -17,7 +17,7 @@ ggml_add_backend_library(ggml-openvino
 
 target_link_libraries(ggml-openvino PRIVATE openvino::runtime openvino::threading OpenCL::OpenCL)
 
-set(GGML_OPENVINO_REPLAY_DEV_HEADERS "" CACHE PATH "Optional OpenVINO core dev API directory for the replay experiment")
+set(GGML_OPENVINO_REPLAY_DEV_HEADERS "" CACHE PATH "Optional OpenVINO core dev API directory for standalone recurrent replay")
 if (GGML_OPENVINO_REPLAY_DEV_HEADERS)
     target_include_directories(ggml-openvino PRIVATE "${GGML_OPENVINO_REPLAY_DEV_HEADERS}")
     target_compile_definitions(ggml-openvino PRIVATE GGML_OPENVINO_STANDALONE_REPLAY_DEV_OPS)

@@ -813,9 +813,8 @@ Settings between the first run and cache-only runs:
 - Keep every `GGML_OPENVINO_*` variable as in the first run, set or unset, except the four below. Many variables are part of the cache key: a different value selects another cache entry, and cache-only mode then fails. Which variables are in the key: [Cache key](README.md#cache-key).
 - These four can differ:
   - `GGML_OPENVINO_COMPILE_MEM_SPILL` and `GGML_OPENVINO_COMPILE_MEM_SPILL_DIR`: optional in the first run, ignored in cache-only mode.
-  - `GGML_OPENVINO_DISABLE_REMOTE_OUTPUTS`: it changes only the output bindings.
+  - `GGML_OPENVINO_DISABLE_REMOTE_OUTPUTS`: changes output bindings and selects host staging for compact recurrent rows.
   - `GGML_OPENVINO_KV_SLICE`: a runtime binding option. The same dynamic compiled graph accepts both KV tensor sizes. See [KV cache binding](README.md#kv-cache-binding).
-- Qwen MTP models: `GGML_OPENVINO_DISABLE_FUSED_RECURRENCE=1` makes the backend reject the replay cache stores. The graph is then split, and cache-only mode does not support split graphs.
 
 Notes:
 

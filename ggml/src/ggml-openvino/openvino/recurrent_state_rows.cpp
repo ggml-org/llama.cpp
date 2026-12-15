@@ -32,9 +32,8 @@ bool reads_bank(const ggml_tensor * node, const ggml_tensor * bank) {
 int64_t compact_recurrent_slot_begin(const GgmlOvDecoder & decoder) {
     const auto & compute = decoder.get_compute_params();
     if (decoder.m_naive || decoder.is_static() || decoder.is_stateful() || decoder.is_splited_model() ||
-        !ggml_openvino_is_gpu() || ggml_openvino_getenv_int("GGML_OPENVINO_DISABLE_FUSED_RECURRENCE") ||
-        decoder.get_model_params().has_rs_rollback ||
-        decoder.get_model_extra_inputs().count("rs_replay_rows") || !decoder.get_model_inputs().count("rs_active_rows") ||
+        !ggml_openvino_is_gpu() || decoder.get_model_params().has_rs_rollback ||
+        compute.replay || !decoder.get_model_inputs().count("rs_active_rows") ||
         compute.s_copy_active_slot_len <= 0 ||
         (compute.conv_history_slot_begin >= 0 && compute.gdn_state_slot_begin >= 0 &&
          compute.conv_history_slot_begin != compute.gdn_state_slot_begin)) {

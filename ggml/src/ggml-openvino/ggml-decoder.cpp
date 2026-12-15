@@ -2233,9 +2233,8 @@ void GgmlOvDecoder::add_extra_inputs() {
             create_1d_input("rs_window_count_" + node_name, writeback.window_count);
         }
     }
-    m_compute_params.recurrent_controls.clear();
-    if (!m_naive && !m_is_static && !m_is_stateful && !m_model_is_splitted && ggml_openvino_is_gpu() &&
-        !ggml_openvino_getenv_int("GGML_OPENVINO_DISABLE_FUSED_RECURRENCE")) {
+    m_compute_params.replay.reset();
+    if (!m_naive && !m_is_static && !m_is_stateful && !m_model_is_splitted && ggml_openvino_is_gpu()) {
         for (int i = 0; i < m_cgraph->n_nodes; ++i) {
             const auto gdn = m_cgraph->nodes[i];
             if (gdn->op != GGML_OP_GATED_DELTA_NET || gdn->op_params[1] <= 0) continue;
@@ -2259,7 +2258,12 @@ void GgmlOvDecoder::add_extra_inputs() {
             if (!rows || rows->op != GGML_OP_GET_ROWS) continue;
             rows = rows->src[1];
             while (rows && rows->op == GGML_OP_VIEW) rows = rows->src[0];
-            if (!rows || rows->type != GGML_TYPE_I32 || !rows->data || !gdn->src[9]->data) continue;
+            const auto * replay_counts = gdn->src[9];
+            if (B <= 0 || !rows || rows->type != GGML_TYPE_I32 || !rows->data || !ggml_is_contiguous(rows) ||
+                ggml_nelements(rows) < B || !replay_counts || replay_counts->type != GGML_TYPE_I32 ||
+                !replay_counts->data || !ggml_is_contiguous(replay_counts) || ggml_nelements(replay_counts) != B) {
+                continue;
+            }
             const ggml_tensor * root = gdn->src[5];
             while (root && (root->op == GGML_OP_VIEW || root->op == GGML_OP_RESHAPE || root->op == GGML_OP_GET_ROWS)) root = root->src[0];
             int64_t head = -1, reset_begin = 0, reset_count = 0;
@@ -2274,31 +2278,24 @@ void GgmlOvDecoder::add_extra_inputs() {
                 }
             }
             if (head < 0) continue;
-            auto & map = m_compute_params.recurrent_controls["rs_replay_rows"];
-            auto & control = m_compute_params.recurrent_controls["rs_replay_control"];
-            auto & resets = m_compute_params.recurrent_controls["rs_replay_reset"];
-            map.clear(); control.clear(); resets.clear();
+            auto & replay = m_compute_params.replay.emplace();
             const auto * copy = static_cast<const int32_t *>(rows->data);
             const auto n_rows = ggml_nelements(rows);
             for (int64_t j = 0; j < n_rows; ++j) {
                 const auto dst = head + j;
                 if (j < B || dst != copy[j]) {
-                    map.push_back(dst);
-                    map.push_back(copy[j]);
+                    replay.row_pairs.push_back(dst);
+                    replay.row_pairs.push_back(copy[j]);
                 }
             }
-            const auto * counts = static_cast<const int32_t *>(gdn->src[9]->data);
-            for (int64_t j = 0; j < B; ++j) control.push_back(counts[j]);
-            control.push_back(gdn->op_params[2]);
-            for (int64_t j = 0; j < reset_count; ++j) resets.push_back(reset_begin + j);
-            m_model_extra_inputs["rs_replay_rows"] = {ov::element::i64, ov::Shape{1, 1, map.size() / 2, 2}, 0, true, {}, -1, ov::PartialShape{1, 1, -1, 2}};
-            m_model_extra_inputs["rs_replay_control"] = {ov::element::i64, ov::Shape{1, 1, 1, control.size()}, 0, true, {}, -1, ov::PartialShape{1, 1, 1, -1}};
-            m_model_extra_inputs["rs_replay_reset"] = {ov::element::i64, ov::Shape{1, 1, 1, resets.size()}, 0, true, {}, -1, ov::PartialShape{1, 1, 1, -1}};
-            m_compute_params.recurrent_controls["rs_replay_counts"].assign(counts, counts + B);
-            m_compute_params.recurrent_controls["rs_replay_keep"] = {control.back()};
-            m_model_extra_inputs["rs_replay_counts"] = {ov::element::i64, ov::Shape{static_cast<size_t>(B)}, 0,
-                                                        true, {}, -1, ov::PartialShape{-1}};
-            m_model_extra_inputs["rs_replay_keep"] = {ov::element::i64, ov::Shape{}, 0, true, {}, -1};
+            for (int64_t j = 0; j < reset_count; ++j) {
+                replay.reset_rows.push_back(reset_begin + j);
+            }
+            const auto * counts = static_cast<const int32_t *>(replay_counts->data);
+            replay.counts.assign(counts, counts + B);
+            m_model_extra_inputs["rs_replay_counts"] = {ov::element::i64, ov::Shape{replay.counts.size()}, 0,
+                                                      true, {}, -1, ov::PartialShape{-1}};
+            m_model_extra_inputs["rs_replay_keep"] = {ov::element::i64, ov::Shape{}, gdn->op_params[2], true, {}, -1};
             break;
         }
     }

@@ -2672,8 +2672,7 @@ static bool tensor_view_fits_src_buffer(const ggml_tensor * tensor) {
 }
 
 static bool supports_replay_cache_banks() {
-    return ggml_openvino_is_gpu() && !ggml_openvino_is_static() && !is_stateful_enabled() &&
-           !ggml_openvino_getenv_int("GGML_OPENVINO_DISABLE_FUSED_RECURRENCE");
+    return ggml_openvino_is_gpu() && !ggml_openvino_is_static() && !is_stateful_enabled();
 }
 
 static bool is_replay_input_store(const ggml_tensor * op) {
@@ -2684,7 +2683,7 @@ static bool is_replay_input_store(const ggml_tensor * op) {
     }
     const auto dst = op->src[1];
     const auto base = dst->src[0];
-    // Pending prefixes keep the full bank row stride; the complete replay fusion owns this store.
+    // Pending prefixes keep the bank row stride. The compact replay group handles this store.
     return base && base->op == GGML_OP_RESHAPE && base->src[0] == op->view_src &&
            dst->ne[0] <= base->ne[0] && dst->ne[1] == base->ne[1] && dst->ne[2] <= base->ne[2] &&
            dst->nb[0] == base->nb[0] && dst->nb[1] == base->nb[1] && dst->nb[2] == base->nb[2] && dst->nb[3] == base->nb[3];

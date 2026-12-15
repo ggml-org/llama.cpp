@@ -430,13 +430,12 @@ static bool is_compact_bank_input(const std::string & name) {
 }
 
 static size_t compact_bank_row_count(const GgmlOvDecoder & decoder) {
-    const auto & extra = decoder.get_model_extra_inputs();
-    const auto replay = extra.find("rs_replay_control");
-    if (replay != extra.end() && replay->second.shape.back() > 1) {
-        return replay->second.shape.back() - 1;
+    const auto & params = decoder.get_compute_params();
+    if (params.replay) {
+        return params.replay->counts.size();
     }
     if (ov::frontend::ggml::compact_recurrent_slot_begin(decoder) >= 0) {
-        return decoder.get_compute_params().s_copy_active_slot_len;
+        return params.s_copy_active_slot_len;
     }
     return 0;
 }
@@ -856,9 +855,8 @@ ov::Tensor get_ov_input_tensor(const std::shared_ptr<GgmlOvDecoder> & ggml_decod
             for (const auto & row : ggml_decoder->get_compute_params().sampling_rows) {
                 *data++ = row.second;
             }
-        } else if (param_name.compare(0, 10, "rs_replay_") == 0) {
-            const auto & controls = ggml_decoder->get_compute_params();
-            const auto & values = controls.recurrent_controls.at(param_name);
+        } else if (param_name == "rs_replay_counts") {
+            const auto & values = ggml_decoder->get_compute_params().replay.value().counts;
             std::copy(values.begin(), values.end(), input_tensor.data<int64_t>());
         } else {
             if (extra_input->second.type == ov::element::i64) {
@@ -1548,11 +1546,9 @@ RecurrentRowPlan make_ordinary_recurrent_row_plan(const GgmlOvDecoder & decoder,
 
 RecurrentRowPlan make_compact_bank_row_plan(const GgmlOvDecoder & decoder) {
     const auto & params = decoder.get_compute_params();
-    const auto & controls = params.recurrent_controls;
-    if (controls.count("rs_replay_rows")) {
-        const size_t active = compact_bank_row_count(decoder);
-        OPENVINO_ASSERT(active > 0, "Missing active replay rows");
-        return {controls.at("rs_replay_rows"), active, controls.at("rs_replay_reset")};
+    if (params.replay) {
+        const auto & replay = *params.replay;
+        return {replay.row_pairs, replay.counts.size(), replay.reset_rows};
     }
     return make_ordinary_recurrent_row_plan(decoder, ov::frontend::ggml::compact_recurrent_slot_begin(decoder),
                                            params.s_copy_active_slot_len);
@@ -1945,12 +1941,11 @@ enum ggml_status ov_graph_compute_dynamic(ggml_cgraph * cgraph, const std::share
             if (!model_cache_dir.empty() && !model_is_splitted) {
                 uint64_t extra_cfg =
                     ggml_openvino_model_cache_extra_cfg(r_ctx->stateful, stateful_recurrent);
-                if (ggml_decoder->get_model_extra_inputs().count("rs_replay_rows")) {
+                if (ggml_decoder->get_compute_params().replay) {
                     const int native_ops = ov::frontend::ggml::standalone_replay_op_supported(false) +
                                            2 * ov::frontend::ggml::standalone_replay_op_supported(true);
-                    // Keep the existing key for the two native ops. Standard and mixed graphs use new keys.
-                    extra_cfg = extra_cfg * 131 + (native_ops == 3 ? 8 : 9 + native_ops);
-                    extra_cfg = extra_cfg * 131 + ggml_openvino_getenv_int("GGML_OPENVINO_DISABLE_REMOTE_OUTPUTS");
+                    // Identify compact replay and the standalone ops actually used.
+                    extra_cfg = extra_cfg * 131 + 8 + native_ops;
                 } else if (ov::frontend::ggml::compact_recurrent_slot_begin(*ggml_decoder) >= 0) {
                     extra_cfg = extra_cfg * 131 + 2;
                 }
@@ -2502,7 +2497,7 @@ enum ggml_status ov_graph_compute_dynamic(ggml_cgraph * cgraph, const std::share
             GGML_LOG_INFO("    - Tensor binding time: %.3f ms \n", (prepare_start - bind_start) / 1000.0);
             GGML_LOG_INFO("    - Recurrent preparation time: %.3f ms \n", (ov_raw_infer_start - prepare_start) / 1000.0);
             GGML_LOG_INFO("    - OV raw infer time: %.3f ms \n", (ov_raw_infer_end - ov_raw_infer_start) / 1000.0);
-            GGML_LOG_INFO("    - Replay writeback time: %.3f ms \n", (infer_end_time - ov_raw_infer_end) / 1000.0);
+            GGML_LOG_INFO("    - Recurrent host writeback time: %.3f ms \n", (infer_end_time - ov_raw_infer_end) / 1000.0);
         }
     }
 

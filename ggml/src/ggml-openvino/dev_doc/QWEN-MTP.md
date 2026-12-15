@@ -170,7 +170,7 @@ slot 3 -> row 0 -> private scratch, ignored
 - `compiled_graph_key()` holds the node flags, including COMPUTE. It is the shared in-process key without a cache directory, and for a graph that does not match the dynamic entry. Split graphs get no shared key. Its disk-cache form names the exact disk entry. A change of the active subset hits `graph_key` first.
 - The trunk and other graph stages still have their own entries. Genuinely different graph stages and configurations remain separate.
 - Different sampler configurations, recurrent capacities, rollback modes or incompatible KV layouts can require additional models.
-- The cache key distinguishes standalone and standard computation. Both use active-row Results. The legacy full-bank blobs require regeneration.
+- The replay cache key distinguishes which standalone ops the graph uses. Prepare blobs with the current backend and the runtime used for inference.
 - Cache-only mode still requires initial preparation: prepare compatible blobs once, then use cache-only mode. A change of the active subset needs no extra preparation.
 - The first import and runtime preparation still have a cost.
 - Cache internals: [Compiled model cache](README.md#compiled-model-cache).
