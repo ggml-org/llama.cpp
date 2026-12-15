@@ -982,7 +982,6 @@ int llama_server(int argc, char ** argv) {
 }
 
 int llama_server(common_params & params, int argc, char ** argv) {
-    params.server_agent = false;
     // embedded in llama-cli: it handles the signals, and the model is resolved already
     server_run_opts opts;
     opts.install_signal_handlers = false;

@@ -10,14 +10,16 @@
 #include <string_view>
 
 // TODO?: Make this reusable, enums, docs
-static const std::array<std::string_view, 8> cmds = {
+static const std::array<std::string_view, 10> cmds = {
     "/audio ",
     "/clear",
     "/exit",
     "/glob ",
     "/image ",
+    "/new",
     "/read ",
     "/regen",
+    "/resume",
     "/video ",
 };
 
@@ -134,7 +136,13 @@ namespace ui {
         console::init(params.simple_io, params.use_color);
         atexit([]() { console::cleanup(); });
 
-        console::set_completion_callback(auto_completion_callback);
+        console::set_completion_callback([agent = params.server_agent](std::string_view line, size_t pos) {
+            auto matches = auto_completion_callback(line, pos);
+            matches.erase(std::remove_if(matches.begin(), matches.end(), [agent](const auto & m) {
+                return agent ? m.first == "/regen" : (m.first == "/new" || m.first == "/resume");
+            }), matches.end());
+            return matches;
+        });
     }
 
     struct spinner {

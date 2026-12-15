@@ -54,12 +54,6 @@ else()
     set_target_properties(agent-core agent-native PROPERTIES POSITION_INDEPENDENT_CODE ON)
     target_link_libraries(agent-native PUBLIC agent-core Threads::Threads cpp-httplib PRIVATE llama-common)
 
-    if (CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
-        add_executable(agent-demo agent-demo.cpp)
-        target_include_directories(agent-demo PRIVATE ../cli)
-        target_link_libraries(agent-demo PRIVATE llama-server-impl agent-native)
-    endif()
-
     if (LLAMA_SUBPROCESS)
         add_executable(test-agent-native tests/test-agent-native.cpp)
         target_link_libraries(test-agent-native PRIVATE agent-native)
