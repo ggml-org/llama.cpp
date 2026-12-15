@@ -158,7 +158,7 @@ export const SETTINGS_DIALOG_MAX_WIDTH = {
 	WITHOUT_MENU: 'md:max-w-176!'
 } as const;
 /** Bounds the expanded desktop sidebar can be dragged between. */
-export const SIDEBAR_MIN_WIDTH = '18rem';
+export const SIDEBAR_MIN_WIDTH = '20rem';
 export const SIDEBAR_MAX_WIDTH = '32rem';
 /** The desktop sidebar's inset from the top: up under the window buttons in a native window,
  *  below Chrome's title bar strip, and closer under a browser's own title bar. */
