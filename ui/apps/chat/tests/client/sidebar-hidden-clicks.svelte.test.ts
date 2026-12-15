@@ -1,8 +1,8 @@
-// A hidden desktop sidebar keeps its full width in the layout, floated under the page's
-// left edge, so whatever it still lets the pointer hit there steals the page's clicks
-// (#31971). Hiding it by inherited `visibility` alone is not enough: an open section's
-// CollapsibleRegion sets `visibility: visible` again, and bits-ui's context-menu triggers
-// put `pointer-events: auto` inline on the rows.
+// A hidden desktop sidebar keeps its width in the layout, under the page's left edge, so
+// whatever it still lets the pointer hit there steals the page's clicks (#31971). Hiding it
+// by inherited `visibility` alone is not enough: an open section's CollapsibleRegion sets
+// `visibility: visible` again, and bits-ui's context-menu triggers put `pointer-events: auto`
+// inline on the rows.
 
 import '../../src/app.css';
 import SidebarNavigationHarness from './components/SidebarNavigationHarness.svelte';
@@ -54,12 +54,8 @@ describe('hidden sidebar', () => {
 			return el;
 		});
 
-		// an open section is what used to bring the rows back to the pointer
-		await vi.waitFor(() =>
-			expect(aside.querySelector('.collapsible-region-content')).not.toBeNull()
-		);
 		// its width settles over a transition; the strip's area is what counts
-		await vi.waitFor(() => expect(aside.getBoundingClientRect().width).toBeGreaterThan(48));
+		await vi.waitFor(() => expect(aside.getBoundingClientRect().width).toBeLessThanOrEqual(48));
 
 		expect(hitTargetsInSidebar(aside).map((el) => el.outerHTML.slice(0, 120))).toEqual([]);
 	});

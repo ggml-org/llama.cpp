@@ -152,6 +152,8 @@ export const TITLEBAR_CORNER_REACH = { x: 24, y: 32 } as const;
 export const SIDEBAR_COLLAPSE_WIDTH = '9rem';
 /** How far past its min or max width a drag can stretch the sidebar before it resists fully. */
 export const SIDEBAR_OVERSTRETCH_PX = 80;
+/** Grace after the pointer leaves the collapsed sidebar, before its keys hide, in case it comes back. */
+export const SIDEBAR_PEEK_GRACE_MS = 300;
 /** Spring-back duration when a drag ends outside the width bounds. */
 export const SIDEBAR_SETTLE_MS = 300;
 /** Duration of the sidebar's open and close slide, matching its `duration-200` transition. */

@@ -30,6 +30,7 @@
 		SIDEBAR_MAX_WIDTH,
 		SIDEBAR_MIN_WIDTH,
 		SIDEBAR_OVERSTRETCH_PX,
+		SIDEBAR_PEEK_GRACE_MS,
 		SIDEBAR_REVEAL_ACTION_DELAY_MS,
 		SIDEBAR_SETTLE_MS,
 		SIDEBAR_TOGGLE_MS,
@@ -58,13 +59,12 @@
 	let innerWidth = $state(0);
 	/** Set while the collapsed sidebar is revealed by hovering its logo, until the pointer leaves it. */
 	let isPeeking = $state(false);
-	/** Set after the toggle closes the sidebar under the pointer, until the pointer leaves the logo. */
-	let isPeekSuppressed = $state(false);
 	/** Keeps the collapsed sidebar in its strip-width slot while it slides closed or before it slides open. */
 	let isDocked = $state(false);
 	/** Drops the transitions for the frame the sidebar swaps between docked and floating, out of sight. */
 	let isSnapping = $state(false);
 	let dockTimeout: ReturnType<typeof setTimeout> | undefined;
+	let peekTimeout: ReturnType<typeof setTimeout> | undefined;
 
 	const isOnMobile = $derived(deviceStore.isMobile);
 	const isHiddenByChatForm = $derived(
@@ -84,6 +84,11 @@
 	const isTitlebarToggleShown = $derived(
 		isNativeOverlay || titlebarLayout === TitlebarLayout.CHROME_OVERLAY
 	);
+	// a peek over the collapsed sidebar shows the actions as bare keys on the strip, in place
+	// of the full sidebar
+	const isCollapsedRail = $derived(
+		!isOnMobile && !isTitlebarToggleShown && !uiStore.isSidebarExpanded
+	);
 
 	/** Swaps between docked and floating without a transition, on the next frames. */
 	function snapDocked(docked: boolean, then?: () => void) {
@@ -100,6 +105,7 @@
 
 	function toggleExpandedMode() {
 		clearTimeout(dockTimeout);
+		clearTimeout(peekTimeout);
 
 		if (isOnMobile) {
 			uiStore.isSidebarExpanded = !uiStore.isSidebarExpanded;
@@ -108,9 +114,8 @@
 		}
 
 		if (uiStore.isSidebarExpanded) {
-			// slide closed at strip width, kept hidden under the pointer, then float once out of sight
-			isPeeking = false;
-			isPeekSuppressed = true;
+			// slide closed at strip width, then float; the pointer rests on the logo, so the keys
+			// stay under it until the pointer leaves
 			isDocked = true;
 			uiStore.isSidebarExpanded = false;
 			dockTimeout = setTimeout(() => snapDocked(false), SIDEBAR_TOGGLE_MS);
@@ -134,9 +139,14 @@
 	}
 
 	function peek() {
-		if (!isPeekSuppressed) {
-			isPeeking = true;
-		}
+		clearTimeout(peekTimeout);
+		isPeeking = true;
+	}
+
+	/** The pointer left the collapsed sidebar: its keys hide after a grace period, in case it comes back. */
+	function unpeek() {
+		clearTimeout(peekTimeout);
+		peekTimeout = setTimeout(() => (isPeeking = false), SIDEBAR_PEEK_GRACE_MS);
 	}
 
 	function handleAsideFocusOut(event: FocusEvent) {
@@ -633,10 +643,14 @@
 			'md:transition-[width,padding,margin,background-color,box-shadow,backdrop-filter] md:duration-200 md:ease-out',
 			(uiStore.isSidebarResizing || isSnapping) && 'md:duration-0',
 			isSettling && 'md:duration-300 md:ease-[cubic-bezier(0.34,1.56,0.64,1)]',
-			isDocked && !uiStore.isSidebarExpanded ? 'md:w-12' : 'md:w-(--sidebar-width)',
-			(uiStore.isSidebarExpanded || (isFloating && isPeeking)) &&
+			// the rail keeps the strip's width, as does the sidebar while it docks closed
+			isCollapsedRail || (isDocked && !uiStore.isSidebarExpanded)
+				? 'md:w-12'
+				: 'md:w-(--sidebar-width)',
+			// no surface under the rail's keys; only their hover fills show
+			(uiStore.isSidebarExpanded || (!isCollapsedRail && isFloating && isPeeking)) &&
 				'md:sidebar-surface max-md:shadow-(--elevation-surface)',
-			isFloating && 'md:-mr-[calc(var(--sidebar-width)-3rem)]',
+			isFloating && !isCollapsedRail && 'md:-mr-[calc(var(--sidebar-width)-3rem)]',
 			isStripHidden && 'md:pointer-events-none',
 			// on a phone the expanded chat form fills the screen, so the logo button over
 			// its corner fades away (and goes inert) until the form collapses
@@ -648,7 +662,7 @@
 		inert={isHiddenByChatForm || (isOnMobile && !uiStore.isSidebarExpanded)}
 		onfocusin={peek}
 		onfocusout={handleAsideFocusOut}
-		onmouseleave={() => (isPeeking = false)}
+		onmouseleave={unpeek}
 	>
 		<!-- phone: inset so the logo lands where the page's menu toggle sits. Desktop: rows keep the open width while the sidebar slides or is dragged narrower, clipped instead of reflowing -->
 		<div
@@ -670,9 +684,7 @@
 				<SidebarNavigationHeader
 					{isLogoToggle}
 					{isOnMobile}
-					{isStripHidden}
 					onLogoEnter={peek}
-					onLogoLeave={() => (isPeekSuppressed = false)}
 					onSearch={() => handleSidebarAction(SidebarAction.SEARCH)}
 					onToggle={toggleExpandedMode}
 				/>
@@ -685,50 +697,54 @@
 				in:fade={{ duration: SIDEBAR_CONTENT_FADE_MS }}
 				out:fade={{ duration: SIDEBAR_CONTENT_FADE_MS }}
 				class="flex min-h-0 flex-1 flex-col gap-7 max-md:mt-6 md:gap-1 md:transition-opacity md:duration-150 md:ease-out {isStripHidden
-					? 'md:opacity-0 md:invisible'
+					? 'md:opacity-0'
 					: ''}"
 				inert={isStripHidden}
 			>
 				<!-- a phone has New chat and Settings pinned under the conversations instead -->
 				{#if !isOnMobile}
 					<SidebarNavigationActions
-						class="px-2 md:mb-3 {isTitlebarToggleShown ? '' : 'md:mt-3'}"
+						class="px-2 md:mb-3 {isTitlebarToggleShown ? '' : 'md:mt-1'}"
 						onAction={handleSidebarAction}
 						onNavigate={navigateBehind}
+						rail={isCollapsedRail}
 					/>
 				{/if}
 
-				<!-- on a phone only the conversations scroll, fading out above the pinned keys -->
-				<div
-					class="flex min-h-0 flex-1 flex-col overflow-y-auto opacity-(--sidebar-fade) max-md:pb-6 max-md:mask-[linear-gradient(to_bottom,black_calc(100%-1.5rem),transparent)]"
-				>
-					<SidebarNavigationConversationList
-						{allSelectedArePinned}
-						allVisibleSelected={visibleSelectionStats.visibleCount > 0 &&
-							visibleSelectionStats.selectedVisibleCount === visibleSelectionStats.visibleCount}
-						class="px-2"
-						conversations={conversationsStore.conversations}
-						{currentChatId}
-						{isSelectionMode}
-						onBulkArchive={handleBulkArchive}
-						onBulkDelete={handleBulkDelete}
-						onBulkExport={handleBulkExport}
-						onBulkPinToggle={handleBulkPinToggle}
-						onCloseSelection={exitSelectionMode}
-						onEnterSelectionMode={enterSelectionMode}
-						onRowMouseDown={handleRowMouseDown}
-						onSelect={selectConversation}
-						onSelectAllToggle={toggleSelectAllVisible}
-						onSelectionClick={handleSelectionClick}
-						onStop={handleStopGeneration}
-						onToggleSelect={toggleSelected}
-						{pinStateIsMixed}
-						{selectedIds}
-						someVisibleSelected={visibleSelectionStats.selectedVisibleCount > 0 &&
-							visibleSelectionStats.selectedVisibleCount < visibleSelectionStats.visibleCount}
-						visibleCount={visibleSelectionStats.visibleCount}
-					/>
-				</div>
+				<!-- the rail shows its keys alone; the conversations come with the open sidebar -->
+				{#if !isCollapsedRail}
+					<!-- on a phone only the conversations scroll, fading out above the pinned keys -->
+					<div
+						class="flex min-h-0 flex-1 flex-col overflow-y-auto opacity-(--sidebar-fade) max-md:pb-6 max-md:mask-[linear-gradient(to_bottom,black_calc(100%-1.5rem),transparent)]"
+					>
+						<SidebarNavigationConversationList
+							{allSelectedArePinned}
+							allVisibleSelected={visibleSelectionStats.visibleCount > 0 &&
+								visibleSelectionStats.selectedVisibleCount === visibleSelectionStats.visibleCount}
+							class="px-2"
+							conversations={conversationsStore.conversations}
+							{currentChatId}
+							{isSelectionMode}
+							onBulkArchive={handleBulkArchive}
+							onBulkDelete={handleBulkDelete}
+							onBulkExport={handleBulkExport}
+							onBulkPinToggle={handleBulkPinToggle}
+							onCloseSelection={exitSelectionMode}
+							onEnterSelectionMode={enterSelectionMode}
+							onRowMouseDown={handleRowMouseDown}
+							onSelect={selectConversation}
+							onSelectAllToggle={toggleSelectAllVisible}
+							onSelectionClick={handleSelectionClick}
+							onStop={handleStopGeneration}
+							onToggleSelect={toggleSelected}
+							{pinStateIsMixed}
+							{selectedIds}
+							someVisibleSelected={visibleSelectionStats.selectedVisibleCount > 0 &&
+								visibleSelectionStats.selectedVisibleCount < visibleSelectionStats.visibleCount}
+							visibleCount={visibleSelectionStats.visibleCount}
+						/>
+					</div>
+				{/if}
 
 				<!-- a phone keeps its own keys pinned under the conversations: Settings to the left
 				     corner, New chat to the right; on a wider screen those actions sit at the top of the
