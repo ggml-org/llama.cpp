@@ -13,7 +13,6 @@
 import {
 	ContextOverflowError,
 	type ContextOverflowInfo,
-	createHarness,
 	type InferenceClient,
 	type InferenceEvent,
 	type Message,
@@ -41,11 +40,15 @@ import {
 	ToolCallType
 } from '#lib/enums/index.ts';
 import { extensions } from '#lib/extensions/index.ts';
+import { runBrowserAgent } from '#lib/services/browser-agent.ts';
 import { ChatService } from '#lib/services/index.ts';
+import { agentMode } from '#lib/stores/agent-mode.svelte.ts';
 // direct imports between stores, not via the barrel, to avoid circular deps
 import { AgenticGates } from '#lib/stores/agentic/gates.svelte.ts';
+import { chatActivityStore } from '#lib/stores/chat/activity.svelte.ts';
 import { conversationsStore } from '#lib/stores/conversations/index.svelte.ts';
 import { modelsStore } from '#lib/stores/models/index.svelte.ts';
+import { serverSessions } from '#lib/stores/server-sessions.svelte.ts';
 import { settingsStore } from '#lib/stores/settings/index.svelte.ts';
 import { toolsStore } from '#lib/stores/tools.svelte.ts';
 import type {
@@ -210,6 +213,9 @@ class AgenticStore {
 	}
 
 	getExecutingToolCallId(conversationId: string): string | null {
+		if (agentMode.server)
+			return serverSessions.active?.id === conversationId ? serverSessions.toolId : null;
+
 		return this.sessions.get(conversationId)?.executingToolCallId ?? null;
 	}
 
@@ -232,6 +238,14 @@ class AgenticStore {
 	}
 
 	getPendingPermissionRequest(conversationId: string): PendingPermissionRequest | null {
+		if (agentMode.server) {
+			const call = serverSessions.permission?.tool_call;
+
+			return call && serverSessions.active?.id === conversationId
+				? { serverLabel: 'Server', toolCallId: call.id, toolName: call.function.name }
+				: null;
+		}
+
 		return this.gates.getPendingPermissionRequest(conversationId);
 	}
 
@@ -285,6 +299,8 @@ class AgenticStore {
 	}
 
 	isRunning(conversationId: string): boolean {
+		if (agentMode.server) return chatActivityStore.isLocal(conversationId);
+
 		return this.sessions.get(conversationId)?.isRunning ?? false;
 	}
 
@@ -311,6 +327,19 @@ class AgenticStore {
 	}
 
 	resolvePermission(conversationId: string, decision: ToolPermissionDecision): void {
+		if (agentMode.server) {
+			if (serverSessions.active?.id === conversationId)
+				void serverSessions.answer(
+					decision === ToolPermissionDecision.DENY
+						? 'reject_once'
+						: decision === ToolPermissionDecision.ALWAYS
+							? 'allow_always'
+							: 'allow_once'
+				);
+
+			return;
+		}
+
 		this.gates.resolvePermission(conversationId, decision);
 	}
 
@@ -467,7 +496,6 @@ class AgenticStore {
 		// the task's wall time, waits included, is stamped on every timings the run reports
 		const startedAt = this.sessions.get(conversationId)?.startedAt ?? Date.now();
 		const effectiveModel = options.model || modelsStore.models[0]?.model || '';
-		const harness = createHarness(this.inferenceClient(options, conversationId));
 		const harnessTools: Tool[] = tools.map((definition) => ({
 			definition,
 			execute: (toolCall, context) =>
@@ -479,24 +507,42 @@ class AgenticStore {
 		// what the last request read and wrote, to measure the context before the next one
 		let lastTimings: ChatMessageTimings | undefined;
 
-		const events = harness.run(toAgenticMessages(messages) as Message[], harnessTools, signal, {
-			interrupted: () => this.gates.hasPendingSteeringMessage(conversationId),
-			maxTurns: agenticConfig.maxTurns,
-			onTurnLimit: async () => {
-				// Turn limit reached - ask user whether to continue
-				const shouldContinue = await this.gates.requestContinue(conversationId, signal);
+		const events = runBrowserAgent(
+			this.inferenceClient(options, conversationId),
+			toAgenticMessages(messages) as Message[],
+			harnessTools,
+			signal,
+			{
+				approve: async (call) => {
+					const name = call.function.name;
+					const decision = await this.gates.requestPermission(
+						conversationId,
+						name,
+						toolsStore.getToolServerLabel(name),
+						call.id,
+						signal
+					);
 
-				// Yield to allow Svelte to flush the UI update
-				await new Promise((r) => setTimeout(r, 0));
+					return decision !== ToolPermissionDecision.DENY;
+				},
+				interrupted: () => this.gates.hasPendingSteeringMessage(conversationId),
+				maxTurns: agenticConfig.maxTurns,
+				onTurnLimit: async () => {
+					// Turn limit reached - ask user whether to continue
+					const shouldContinue = await this.gates.requestContinue(conversationId, signal);
 
-				return shouldContinue;
-			},
-			prepareTurn: async () => {
-				const prepared = await prepareTurn?.(lastTimings);
+					// Yield to allow Svelte to flush the UI update
+					await new Promise((r) => setTimeout(r, 0));
 
-				return prepared && (toAgenticMessages(prepared) as Message[]);
+					return shouldContinue;
+				},
+				prepareTurn: async () => {
+					const prepared = await prepareTurn?.(lastTimings);
+
+					return prepared && (toAgenticMessages(prepared) as Message[]);
+				}
 			}
-		});
+		);
 
 		let totalToolCallCount = 0;
 		let lastStreamingToolCallName = '';
@@ -674,16 +720,6 @@ class AgenticStore {
 		toolCall: ToolCall;
 	}): Promise<ToolResult> {
 		const { callbacks, context, conversationId, effectiveModel, toolCall } = params;
-		const toolName = toolCall.function.name;
-		const serverLabel = toolsStore.getToolServerLabel(toolName);
-		// Ask for permission before executing the tool
-		const permission = await this.gates.requestPermission(
-			conversationId,
-			toolName,
-			serverLabel,
-			toolCall.id,
-			context.signal
-		);
 
 		// Yield to allow Svelte to flush the UI update (hide permission dialog)
 		await new Promise((r) => setTimeout(r, 0));
@@ -700,16 +736,13 @@ class AgenticStore {
 		this.updateSession(conversationId, { executingToolCallId: toolCall.id });
 
 		try {
-			execution =
-				permission === ToolPermissionDecision.DENY
-					? { content: 'Tool execution was denied by the user.', isError: true }
-					: await this.dispatchTool({
-							callbacks,
-							context,
-							conversationId,
-							effectiveModel,
-							toolCall
-						});
+			execution = await this.dispatchTool({
+				callbacks,
+				context,
+				conversationId,
+				effectiveModel,
+				toolCall
+			});
 		} catch (error) {
 			if (isAbortError(error)) throw error;
 
@@ -884,26 +917,9 @@ class AgenticStore {
 		return cleanups;
 	}
 
-	/**
-	 * The tools a flow under this policy offers the model, none when agentic
-	 * is off. Server tools are fetched first: a disabled /tools endpoint stays
-	 * disabled for the life of the server, so the tools panel is the only
-	 * place that probes it again. The providers get their tools ready next,
-	 * and the collection filters by the policy, so switching policies never
-	 * makes a provider start over; a caller without a policy falls back to
-	 * the global defaults.
-	 */
 	private async toolsFor(toolPolicy?: AgenticToolPolicy): Promise<OpenAIToolDefinition[]> {
 		// a message sent right after the app opened still gets the extensions' tools and flow hooks
 		await extensions.settled;
-
-		if (
-			!toolsStore.hasServerTools &&
-			!toolsStore.loading &&
-			!toolsStore.isToolsEndpointUnreachable
-		) {
-			await toolsStore.fetchServerTools();
-		}
 
 		if (!this.getConfig(settingsStore.config).enabled) return [];
 

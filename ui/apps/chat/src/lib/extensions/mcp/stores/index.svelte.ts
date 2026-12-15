@@ -53,6 +53,7 @@ import type {
 	MCPToolCall
 } from '#lib/extensions/mcp/types.ts';
 import { getMcpServerFaviconFallback, getMcpServerLabel } from '#lib/extensions/mcp/utils.ts';
+import { agentMode } from '#lib/stores/agent-mode.svelte.ts';
 import { serverStore, settingsStore, toolsStore } from '#lib/stores/index.ts';
 import type { DatabaseMessageExtraMcpResource } from '#lib/types/database.js';
 import type {
@@ -112,6 +113,8 @@ class MCPStore implements McpHealthHost {
 	 * server chose them. While not, none is connected and a chat has no MCP server's tools.
 	 */
 	get isFeatureEnabled(): boolean {
+		if (!agentMode.enabled) return false;
+
 		return this.serverRunsMcp || settingsStore.config[SETTINGS_KEYS.ENABLE_MCP] !== false;
 	}
 
@@ -843,6 +846,8 @@ class MCPStore implements McpHealthHost {
 	}
 
 	getServers(): MCPServerSettingsEntry[] {
+		if (!agentMode.enabled) return [];
+
 		const raw = settingsStore.config.mcpServers;
 
 		// cache the parse: the config string rarely changes and getServers is
@@ -1223,6 +1228,8 @@ class MCPStore implements McpHealthHost {
 	 * Builds MCP client configuration from settings.
 	 */
 	private buildMcpClientConfig(cfg: SettingsConfigType): MCPClientConfig | undefined {
+		if (!agentMode.enabled) return undefined;
+
 		if (cfg[SETTINGS_KEYS.ENABLE_MCP] === false && !this.serverRunsMcp) return undefined;
 
 		const rawServers = parseMcpServerSettings(cfg.mcpServers);

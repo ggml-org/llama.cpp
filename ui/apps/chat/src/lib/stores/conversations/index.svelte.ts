@@ -12,12 +12,15 @@ import { ConversationTransferService } from '#lib/services/conversation-transfer
 import { DatabaseService } from '#lib/services/database.service.ts';
 import { MigrationService } from '#lib/services/migration.service.ts';
 import { RouterService } from '#lib/services/router.service.ts';
+import { agentMode } from '#lib/stores/agent-mode.svelte.ts';
 // direct imports between stores, not via the barrel, to avoid circular deps
 import { draftMessagesStore } from '#lib/stores/chat/drafts.svelte.ts';
 import {
 	ConversationPreferences,
 	type ConversationsPreferencesHost
 } from '#lib/stores/conversations/preferences.svelte.ts';
+import { groupsStore } from '#lib/stores/groups.svelte.ts';
+import { serverSessions } from '#lib/stores/server-sessions.svelte.ts';
 import { settingsStore } from '#lib/stores/settings/index.svelte.ts';
 import { tabsStore } from '#lib/stores/tabs.svelte.ts';
 import {
@@ -33,21 +36,10 @@ import { SvelteSet } from 'svelte/reactivity';
 import { toast } from 'svelte-sonner';
 
 class ConversationsStore implements ConversationsPreferencesHost {
-	/** Currently active conversation */
-	activeConversation = $state<DatabaseConversation | null>(null);
-
-	/** Messages in the active conversation (filtered by currNode path) */
-	activeMessages = $state<DatabaseMessage[]>([]);
-
-	/** List of all conversations */
-	conversations = $state<DatabaseConversation[]>([]);
-
 	/** Whether the store has been initialized */
 	isInitialized = $state(false);
-
 	/** Per-chat options (MCP overrides, reasoning effort, cwd), composed here. */
 	private _preferences = new ConversationPreferences(this);
-
 	/**
 	 * Listeners notified with the ids of conversations that were deleted.
 	 * Lets dependent stores (e.g. agenticStore) drop per-conversation state
@@ -57,14 +49,12 @@ class ConversationsStore implements ConversationsPreferencesHost {
 
 	/** In-flight init run; shared by concurrent callers, reset on failure to allow retry */
 	private initPromise: Promise<void> | null = null;
-
 	/**
 	 * Messages loadConversation just read, handed off once so the chat
 	 * screen can reuse them for sibling info instead of re-fetching the
 	 * whole conversation a second time.
 	 */
 	private lastLoadedMessages: { convId: string; messages: DatabaseMessage[] } | null = null;
-
 	/**
 	 * Memo of the last findMessageIndex() lookup. Streaming calls it once per
 	 * chunk for the same message, so a validated cache hit keeps that O(1)
@@ -72,8 +62,39 @@ class ConversationsStore implements ConversationsPreferencesHost {
 	 */
 	private lastMessageIndex: { id: string; index: number } | null = null;
 
+	/** Currently active conversation */
+	private localConversation = $state<DatabaseConversation | null>(null);
+	/** List of all conversations */
+	private localConversations = $state<DatabaseConversation[]>([]);
+	/** Messages in the active conversation (filtered by currNode path) */
+	private localMessages = $state<DatabaseMessage[]>([]);
+
+	get activeConversation() {
+		return agentMode.server ? serverSessions.active : this.localConversation;
+	}
+
+	get activeMessages() {
+		return agentMode.server ? serverSessions.messages : this.localMessages;
+	}
+
+	get conversations() {
+		return agentMode.server ? serverSessions.conversations : this.localConversations;
+	}
+
 	get preferences() {
 		return this._preferences;
+	}
+
+	set activeConversation(value: DatabaseConversation | null) {
+		this.localConversation = value;
+	}
+
+	set activeMessages(value: DatabaseMessage[]) {
+		this.localMessages = value;
+	}
+
+	set conversations(value: DatabaseConversation[]) {
+		this.localConversations = value;
 	}
 
 	/**
@@ -147,6 +168,12 @@ class ConversationsStore implements ConversationsPreferencesHost {
 	 * @param convIds - Conversation IDs to delete
 	 */
 	async bulkDeleteConversations(convIds: string[]): Promise<void> {
+		if (agentMode.server) {
+			for (const id of convIds) await this.deleteConversation(id);
+
+			return;
+		}
+
 		if (convIds.length === 0) return;
 
 		try {
@@ -234,6 +261,12 @@ class ConversationsStore implements ConversationsPreferencesHost {
 	 * @param archived - True to file them away, false to bring them back
 	 */
 	async bulkSetConversationsArchived(convIds: string[], archived: boolean): Promise<void> {
+		if (agentMode.server) {
+			for (const id of convIds) await this.setConversationArchived(id, archived);
+
+			return;
+		}
+
 		if (convIds.length === 0) return;
 
 		const ids = [...new Set(convIds.flatMap((id) => collectForkFamily(this.conversations, id)))];
@@ -267,6 +300,8 @@ class ConversationsStore implements ConversationsPreferencesHost {
 	 * @param convIds - Conversation IDs to toggle
 	 */
 	async bulkToggleConversationPin(convIds: string[]): Promise<void> {
+		if (agentMode.server) return;
+
 		if (convIds.length === 0) return;
 
 		try {
@@ -295,6 +330,10 @@ class ConversationsStore implements ConversationsPreferencesHost {
 	 * Clears the active conversation and messages.
 	 */
 	clearActiveConversation(): void {
+		if (agentMode.server) {
+			serverSessions.clear();
+		}
+
 		this.activeConversation = null;
 		this.activeMessages = [];
 		// reload defaults so new chats inherit persisted state
@@ -320,9 +359,25 @@ class ConversationsStore implements ConversationsPreferencesHost {
 	 */
 	async createConversation(
 		name?: string,
-		draft?: { message: string; files: ChatUploadedFile[] }
+		draft?: { message: string; files: ChatUploadedFile[] },
+		config?: { model: string; system: string }
 	): Promise<string> {
 		const conversationName = name || `Chat ${new Date().toLocaleString()}`;
+
+		if (agentMode.server) {
+			const id = await serverSessions.create(
+				conversationName,
+				config?.model ?? '',
+				config?.system ?? ''
+			);
+
+			if (draft) draftMessagesStore.saveDraftMessage(id, draft.message, draft.files);
+
+			await goto(RouterService.chat(id));
+
+			return id;
+		}
+
 		// The tool policy is seeded from the current defaults: edits made inside
 		// the conversation afterwards live on its row and do not flow back into
 		// the defaults. Working directory picked on the new-chat screen gets
@@ -360,6 +415,8 @@ class ConversationsStore implements ConversationsPreferencesHost {
 	 * Deletes all conversations and their messages
 	 */
 	async deleteAll(): Promise<void> {
+		if (agentMode.server) return this.bulkDeleteConversations(this.conversations.map((c) => c.id));
+
 		try {
 			const allConversations = await DatabaseService.getAllConversations();
 			const allIds = allConversations.map((c) => c.id);
@@ -385,6 +442,20 @@ class ConversationsStore implements ConversationsPreferencesHost {
 	 * @param convId - The conversation ID to delete
 	 */
 	async deleteConversation(convId: string, options?: { deleteWithForks?: boolean }): Promise<void> {
+		if (agentMode.server) {
+			try {
+				const active = this.activeConversation?.id === convId;
+
+				await serverSessions.client.request('delete', { session: convId });
+
+				if (active) await this.openNewChat();
+			} catch (error) {
+				toast.error(String(error));
+			}
+
+			return;
+		}
+
 		try {
 			await DatabaseService.deleteConversation(convId, options);
 
@@ -498,7 +569,7 @@ class ConversationsStore implements ConversationsPreferencesHost {
 		messageId: string,
 		options: { name: string; includeAttachments: boolean }
 	): Promise<string | null> {
-		if (!this.activeConversation) return null;
+		if (agentMode.server || !this.activeConversation) return null;
 
 		try {
 			const newConv = await DatabaseService.forkConversation(
@@ -528,6 +599,8 @@ class ConversationsStore implements ConversationsPreferencesHost {
 	 * @returns Array of messages
 	 */
 	async getConversationMessages(convId: string): Promise<DatabaseMessage[]> {
+		if (agentMode.server) return serverSessions.history(convId);
+
 		return await DatabaseService.getConversationMessages(convId);
 	}
 
@@ -537,6 +610,8 @@ class ConversationsStore implements ConversationsPreferencesHost {
 	 * @returns List of conversations with messages, ordered by the input IDs
 	 */
 	async getConversationsForExport(convIds: string[]): Promise<ExportedConversation[]> {
+		if (agentMode.server) throw new Error('Export is only available for browser conversations.');
+
 		const [fetched, groups] = await Promise.all([
 			DatabaseService.getConversationsWithMessages(convIds),
 			DatabaseService.getAllGroups()
@@ -561,6 +636,8 @@ class ConversationsStore implements ConversationsPreferencesHost {
 	async importConversationsData(
 		data: ExportedConversations
 	): Promise<{ imported: DatabaseConversation[]; skipped: DatabaseConversation[] }> {
+		if (agentMode.server) throw new Error('Switch to Browser to import conversations.');
+
 		const result = await DatabaseService.importConversations(Array.isArray(data) ? data : [data]);
 
 		await this.loadConversations();
@@ -580,7 +657,6 @@ class ConversationsStore implements ConversationsPreferencesHost {
 
 		this.initPromise = (async () => {
 			try {
-				await MigrationService.runAllMigrations();
 				await this.loadConversations();
 				this.isInitialized = true;
 			} catch (error) {
@@ -599,6 +675,8 @@ class ConversationsStore implements ConversationsPreferencesHost {
 	 */
 	async loadConversation(convId: string): Promise<boolean> {
 		try {
+			if (agentMode.server) return await serverSessions.select(convId);
+
 			const conversation = await DatabaseService.getConversation(convId);
 
 			if (!conversation) {
@@ -631,6 +709,8 @@ class ConversationsStore implements ConversationsPreferencesHost {
 	 * Loads all conversations from the database
 	 */
 	async loadConversations(): Promise<void> {
+		if (agentMode.server) return serverSessions.client.connect();
+
 		const conversations = await DatabaseService.getAllConversations();
 
 		this.conversations = conversations;
@@ -642,6 +722,15 @@ class ConversationsStore implements ConversationsPreferencesHost {
 	 */
 	async navigateToSibling(siblingId: string): Promise<void> {
 		if (!this.activeConversation) return;
+
+		if (agentMode.server) {
+			const session = this.activeConversation.id;
+			const head = findLeafNode(serverSessions.history(session), siblingId);
+
+			await serverSessions.client.request('update', { head, session });
+
+			return;
+		}
 
 		const allMessages = await DatabaseService.getConversationMessages(this.activeConversation.id);
 		const rootMessage = allMessages.find((m) => m.type === 'root' && m.parent === null);
@@ -702,6 +791,8 @@ class ConversationsStore implements ConversationsPreferencesHost {
 	async refreshActiveMessages(): Promise<void> {
 		if (!this.activeConversation) return;
 
+		if (agentMode.server) return;
+
 		const allMessages = await DatabaseService.getConversationMessages(this.activeConversation.id);
 
 		if (allMessages.length === 0) {
@@ -729,6 +820,31 @@ class ConversationsStore implements ConversationsPreferencesHost {
 		return undefined;
 	}
 
+	async selectMode(server: boolean) {
+		if (server === agentMode.server) return;
+
+		await this.openNewChat();
+
+		if (agentMode.server) {
+			serverSessions.client.close();
+			serverSessions.list([]);
+			serverSessions.disconnected();
+		}
+
+		if (!server) await MigrationService.runAllMigrations();
+
+		agentMode.select(server);
+
+		if (!agentMode.server) void groupsStore.initialize();
+
+		try {
+			await this.loadConversations();
+			tabsStore.init(this.conversations.map((c) => c.id));
+		} catch (error) {
+			toast.error(String(error));
+		}
+	}
+
 	/**
 	 * Files a conversation away out of the sidebar's sections, or brings it back, with its
 	 * whole fork family so a family never splits across the archive. Archiving keeps the
@@ -739,6 +855,9 @@ class ConversationsStore implements ConversationsPreferencesHost {
 	 * @param archived - True to archive, false to restore
 	 */
 	async setConversationArchived(convId: string, archived: boolean): Promise<void> {
+		if (agentMode.server)
+			return serverSessions.client.request('update', { archived, session: convId });
+
 		const ids = collectForkFamily(this.conversations, convId);
 
 		try {
@@ -760,6 +879,8 @@ class ConversationsStore implements ConversationsPreferencesHost {
 	 * @param groupId - Target group, null to take the conversations out of their group
 	 */
 	async setConversationGroup(convId: string, groupId: string | null): Promise<void> {
+		if (agentMode.server) return;
+
 		const ids = new Set(collectForkFamily(this.conversations, convId));
 
 		try {
@@ -794,6 +915,8 @@ class ConversationsStore implements ConversationsPreferencesHost {
 	 * @returns The new pinned status
 	 */
 	async toggleConversationPin(convId: string): Promise<boolean> {
+		if (agentMode.server) return false;
+
 		try {
 			const newPinnedState = await DatabaseService.toggleConversationPin(convId);
 
@@ -816,6 +939,9 @@ class ConversationsStore implements ConversationsPreferencesHost {
 	 * @param name - The new name for the conversation
 	 */
 	async updateConversationName(convId: string, name: string): Promise<void> {
+		if (agentMode.server)
+			return serverSessions.client.request('update', { session: convId, title: name });
+
 		try {
 			await DatabaseService.updateConversation(convId, { name });
 
@@ -833,6 +959,8 @@ class ConversationsStore implements ConversationsPreferencesHost {
 	 * @param convId - Conversation that produced the activity, defaults to the active one
 	 */
 	updateConversationTimestamp(convId?: string): void {
+		if (agentMode.server) return;
+
 		const targetId = convId ?? this.activeConversation?.id;
 
 		if (!targetId) return;
@@ -861,6 +989,8 @@ class ConversationsStore implements ConversationsPreferencesHost {
 	 * @param nodeId - The new current node ID
 	 */
 	async updateCurrentNode(nodeId: string): Promise<void> {
+		if (agentMode.server) return;
+
 		const conversationId = this.activeConversation?.id;
 
 		if (!conversationId) return;

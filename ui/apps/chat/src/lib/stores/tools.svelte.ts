@@ -1,28 +1,23 @@
 /**
  * toolsStore - Tool registry and enablement
  *
- * Owns llama-server's tool listing (with working-directory resolution) and
- * per-tool enablement, and gathers the tools every provider of the `tools`
+ * Owns per-tool enablement, and gathers the tools every provider of the `tools`
  * extension point offers into one tool set for the LLM and the tools UI.
  * Llama Chat's own tools come through that point too, so the store knows no
  * provider by name. Consumed by the agentic loop and the chat flows.
  */
 
-import { AGENT_ENABLED } from '#lib/constants/app.constants.ts';
 import {
 	DISABLED_TOOL_CATEGORIES_LOCALSTORAGE_KEY,
 	DISABLED_TOOL_KEYS_LOCALSTORAGE_KEY,
-	HOME_TILDE,
-	HTTP_STATUS,
 	TOOL_GROUP_LABELS
 } from '#lib/constants/index.ts';
-import { BuiltInTool, GlobSearchType, ServerToolType, ToolSource } from '#lib/enums/index.ts';
+import { BuiltInTool, ServerToolType, ToolSource } from '#lib/enums/index.ts';
 import {
 	extensions,
 	type ToolGroupIdentityProps,
 	type ToolProvider
 } from '#lib/extensions/index.ts';
-import { ToolsService } from '#lib/services/tools.service.ts';
 import { agentMode } from '#lib/stores/agent-mode.svelte.ts';
 import type {
 	OpenAIToolDefinition,
@@ -30,7 +25,6 @@ import type {
 	ToolEntry,
 	ToolGroup
 } from '#lib/types/index.ts';
-import { ApiError } from '#lib/utils/index.ts';
 import { browser } from '$app/env';
 import type { Component } from 'svelte';
 import { SvelteMap, SvelteSet } from 'svelte/reactivity';
@@ -42,14 +36,10 @@ class ToolsStore {
 	// the per-conversation policy lives on the conversation row
 	private _disabledToolCategories = $state(new SvelteSet<ToolSource>());
 	private _disabledTools = $state(new SvelteSet<string>());
-	private _error = $state<string | null>(null);
-	private _loading = $state(false);
 	private _serverHome = $state<string | null | undefined>(undefined);
-	private _serverHomeRequest: Promise<string | null> | null = null;
 	// every tool of the `/tools` listing, the ones an extension lists in place of the core included
 	private _serverToolInfos = $state<ServerToolInfo[]>([]);
 	private _serverTools = $state<OpenAIToolDefinition[]>([]);
-	private _toolsEndpointUnreachable = $state(false);
 	// server tools that resolve their paths against the working directory,
 	// as declared by the server in its `/tools` listing
 	private cwdAwareTools = $state(new SvelteSet<string>());
@@ -101,25 +91,15 @@ class ToolsStore {
 		return this.providers.filter((provider) => provider.enabled?.() ?? true);
 	}
 
-	get error(): string | null {
-		return this._error;
-	}
-
 	/** Whether llama-server lists any tool, also one an extension lists in place of the core */
 	get hasServerTools(): boolean {
 		return this._serverTools.length > 0;
 	}
 
-	get isToolsEndpointUnreachable(): boolean {
-		return this._toolsEndpointUnreachable;
-	}
-
-	get loading(): boolean {
-		return this._loading;
-	}
-
 	/** The tool providers of the active extensions, Llama Chat's own first. */
 	get providers(): ToolProvider[] {
+		if (agentMode.server) return [];
+
 		return extensions.contributions('tools');
 	}
 
@@ -174,41 +154,6 @@ class ToolsStore {
 		for (const key of keys) this._disabledTools.delete(key);
 
 		this.persistDisabledTools();
-	}
-
-	async fetchServerTools(): Promise<void> {
-		if (!AGENT_ENABLED || this._loading) return;
-
-		this._loading = true;
-		this._error = null;
-		this._toolsEndpointUnreachable = false;
-
-		try {
-			const toolInfos = await ToolsService.list();
-
-			this._serverToolInfos = toolInfos;
-			this._serverTools = toolInfos.map((info) => info.definition);
-			agentMode.serverHasTools = toolInfos.length > 0;
-			this.cwdAwareTools = new SvelteSet(
-				toolInfos.filter((info) => info.uses_cwd).map((info) => info.tool)
-			);
-		} catch (err) {
-			this._error = err instanceof Error ? err.message : String(err);
-
-			// 403 or 404 from /tools: the server runs without its tools, so it is not asked again
-			if (
-				err instanceof ApiError &&
-				(err.status === HTTP_STATUS.FORBIDDEN || err.status === HTTP_STATUS.NOT_FOUND)
-			) {
-				this._toolsEndpointUnreachable = true;
-				console.info('[ToolsStore] Server tools are disabled on the server');
-			} else {
-				console.error('[ToolsStore] Failed to fetch server tools:', err);
-			}
-		} finally {
-			this._loading = false;
-			agentMode.serverToolsKnown = true;
-		}
 	}
 
 	/**
@@ -383,8 +328,6 @@ class ToolsStore {
 		} catch (err) {
 			console.error('[ToolsStore] Failed to load disabled tool categories from localStorage:', err);
 		}
-
-		this.fetchServerTools();
 	}
 
 	isCategoryEnabled(source: ToolSource): boolean {
@@ -419,26 +362,6 @@ class ToolsStore {
 	/** The provider of a source, the one that lists and runs its tools */
 	providerFor(source: ToolSource): ToolProvider | undefined {
 		return this.providers.find((provider) => provider.source === source);
-	}
-
-	/**
-	 * Absolute home directory on the server, resolved once per session via
-	 * file_glob_search's `base` field (the server expands `~`). Anchors the
-	 * directory picker's search scope and the `~` abbreviation of cwd
-	 * displays. Returns null when tools are unavailable.
-	 */
-	resolveServerHome(): Promise<string | null> {
-		if (this._serverHome !== undefined) return Promise.resolve(this._serverHome);
-
-		// without the server's tools there is none to ask
-		if (!agentMode.fromServer) return Promise.resolve(null);
-
-		// callers at the same time (a send, the pickers) share one request
-		this._serverHomeRequest ??= this.requestServerHome().finally(() => {
-			this._serverHomeRequest = null;
-		});
-
-		return this._serverHomeRequest;
 	}
 
 	/** llama-server's tools of one `/tools` type, for the provider that takes them over */
@@ -535,25 +458,6 @@ class ToolsStore {
 		} catch {
 			// ignore storage errors
 		}
-	}
-
-	private async requestServerHome(): Promise<string | null> {
-		try {
-			const res = await ToolsService.executeToolRaw(BuiltInTool.SERVER_FILE_GLOB_SEARCH, {
-				limit: 1,
-				max_depth: 1,
-				path: HOME_TILDE,
-				type: GlobSearchType.DIR
-			});
-
-			this._serverHome = typeof res.base === 'string' ? res.base : null;
-		} catch {
-			// searches still work via a literal `~`, only `~` abbreviation degrades. Left
-			// unresolved, so the next caller asks again instead of keeping the failure
-			return null;
-		}
-
-		return this._serverHome;
 	}
 }
 
