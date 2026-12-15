@@ -234,6 +234,7 @@ On the CPU and the NPU, the backend keeps the raw 17-byte blocks, and `MUL_MAT_I
 - The backend writes the blob and the manifest to temporary files, then renames the blob first and the manifest last. So an interrupted export is not a cache hit.
 - Changing only the dynamic token or KV sizes does not require a new entry.
 - Exception: a model with one KV head whose first graph has one token. That graph gets its own entry, and a longer prompt converts it again.
+- Per-key gates in Gated Delta Net (GDN) have partial support. Kimi Linear uses these gates, and dynamic batching is not fully enabled. When the OpenVINO device lacks native per-key gate support, the reference `Loop` supports one state snapshot in the GGML layout and fixes `B` (the active sequence count) during graph conversion. A different `B` needs a separate compiled graph and triggers recompilation on a cache miss.
 - MTP draft graphs: a change of the active slot subset reuses the same compiled draft model. See [Compiled models and the cache](QWEN-MTP.md#compiled-models-and-the-cache).
 
 ### Cache key
