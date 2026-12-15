@@ -268,7 +268,8 @@ struct live_session {
 
     live_session(const agent_native_params & params, const conversation & conv) : host(ctx.get(), params) {
         tools = json::parse(host.tools_json());
-        json cfg = {{"model", conv.meta.at("model")}, {"ask_permission", true}, {"tools", tools}};
+        json cfg = {{"model", conv.meta.at("model")}, {"ask_permission", true}, {"tools", tools},
+                    {"permissions", conv.meta.value("permissions", json::object())}};
         auto body = json{{"config", cfg}}.dump();
         id = host.push({AGENT_EV_INP_TYPE_SESS_NEW, 0, 0, body.c_str(), nullptr, 0});
         std::vector<std::string> pending;
@@ -683,6 +684,16 @@ json agent_native_sessions::request(client & peer, const std::string & method, c
         p->changed(s);
         return s.meta;
     }
+    if (method == "session.permissions.reset") {
+        s.meta.erase("permissions");
+        s.save();
+        if (s.live) {
+            s.live->push(AGENT_EV_INP_TYPE_PERMISSIONS_RESET);
+            p->cv.notify_all();
+        }
+        p->changed(s);
+        return {};
+    }
     if (method == "session.send") {
         if (params.contains("sampling")) {
             static const std::set<std::string> keys = {
@@ -781,7 +792,12 @@ json agent_native_sessions::request(client & peer, const std::string & method, c
         if (option != "allow_once" && option != "allow_always" && option != "reject_once" && option != "reject_always") {
             throw std::invalid_argument("invalid permission option");
         }
-        // TODO @ngxson : persist allow_always and reject_always per conversation and restore them when loading it
+        if (option == "allow_always" || option == "reject_always") {
+            auto name = live.permission.at("tool_call").at("function").at("name").get<std::string>();
+            s.meta["permissions"][name] = option == "allow_always";
+            s.save();
+            p->changed(s);
+        }
         live.push(AGENT_EV_INP_TYPE_UI_ANSWER, live.permission_request, {{"outcome", "selected"}, {"option_id", option}});
         live.permission = nullptr;
         p->broadcast(event(id, "permission_answered", {{"id", re}, {"option", option}}), id);
