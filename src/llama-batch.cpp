@@ -678,6 +678,10 @@ llama_pos llama_batch_allocr::seq_pos_max(llama_seq_id seq_id) const {
     return seq_pos[seq_id].empty() ? -1 : *seq_pos[seq_id].rbegin();
 }
 
+void llama_batch_allocr::split_set_one_seq(bool value) {
+    one_seq = value;
+}
+
 void llama_batch_allocr::split_reset() {
     out_ids.clear();
 
@@ -758,7 +762,7 @@ llama_ubatch llama_batch_allocr::split_equal(uint32_t n_ubatch, bool sequential,
 
             last_seq_id = batch.seq_id[i][0];
 
-            if (cur_seq_set.size() > n_ubatch) {
+            if (one_seq || cur_seq_set.size() > n_ubatch) {
                 break;
             }
         }
@@ -936,6 +940,7 @@ llama_ubatch llama_batch_allocr::split_seq(uint32_t n_ubatch) {
 
 void llama_batch_allocr::clear() {
     n_outputs = 0;
+    one_seq   = false;
 
     batch = {};
 

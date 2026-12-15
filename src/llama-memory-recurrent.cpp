@@ -924,6 +924,53 @@ void llama_memory_recurrent::state_write(llama_io_write_i & io, llama_seq_id seq
     state_write_data(io, cell_ranges_data);
 }
 
+bool llama_memory_recurrent::state_write_snapshot(llama_io_write_i & io, llama_seq_id seq_id, llama_pos pos, uint32_t n_pend,
+        const std::vector<ggml_tensor *> * r, const std::vector<ggml_tensor *> * s,
+        const std::vector<ggml_tensor *> * p) const {
+    if (seq_id < 0 || (uint32_t) seq_id >= size || (r == nullptr) != (s == nullptr) || (r == nullptr) != (p == nullptr)) {
+        return false;
+    }
+
+    const int32_t i = cells[seq_id].tail;
+    if (i < 0 || !cells[i].has_seq_id(seq_id) || cells[i].seq_id.size() != 1) {
+        return false;
+    }
+
+    const auto & cell = cells[i];
+
+    // the live state can only drop pending tokens
+    if (r == nullptr && (n_pend > cell.rs_pend || (n_pend > 0 && !rs_replay))) {
+        return false;
+    }
+    if (r != nullptr && n_pend != 0) {
+        return false;
+    }
+
+    for (uint32_t il = 0; il < hparams.n_layer(); ++il) {
+        if (r_l[il] != nullptr && r && ((*r)[il] == nullptr || (*s)[il] == nullptr || (p_l[il] != nullptr && (*p)[il] == nullptr))) {
+            return false;
+        }
+    }
+
+    const uint32_t rs_idx_cur = n_rs_seq != 0 ? rs_idx[seq_id] : 0;
+    const uint32_t cell_id    = rs_idx_cur * size + (cell.src >= 0 ? cell.src : i);
+
+    const uint32_t cell_count = 1;
+    io.write(&cell_count, sizeof(cell_count));
+
+    // same as state_write_meta()
+    const uint32_t n_seq_id = 0;
+    io.write(&pos,      sizeof(pos));
+    io.write(&n_seq_id, sizeof(n_seq_id));
+    if (rs_replay) {
+        io.write(&n_pend, sizeof(n_pend));
+    }
+
+    state_write_data(io, { { cell_id, cell_id + 1 } }, r, s, p);
+
+    return true;
+}
+
 void llama_memory_recurrent::state_read(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
     GGML_UNUSED(flags);
 
@@ -978,9 +1025,13 @@ void llama_memory_recurrent::state_write_meta(llama_io_write_i & io, const std::
     }
 }
 
-void llama_memory_recurrent::state_write_data(llama_io_write_i & io, const std::vector<std::pair<uint32_t, uint32_t>> & cell_ranges) const {
+void llama_memory_recurrent::state_write_data(llama_io_write_i & io, const std::vector<std::pair<uint32_t, uint32_t>> & cell_ranges,
+        const std::vector<ggml_tensor *> * r_src, const std::vector<ggml_tensor *> * s_src,
+        const std::vector<ggml_tensor *> * p_src) const {
     const uint32_t s_trans = 0;
     const uint32_t n_layer = hparams.n_layer();
+
+    GGML_ASSERT((!r_src && !s_src && !p_src) || (cell_ranges.size() == 1 && cell_ranges[0].second == cell_ranges[0].first + 1));
 
     io.write(&s_trans, sizeof(s_trans));
     io.write(&n_layer, sizeof(n_layer));
@@ -1004,6 +1055,10 @@ void llama_memory_recurrent::state_write_data(llama_io_write_i & io, const std::
         for (const auto & range : cell_ranges) {
             const size_t range_size = range.second - range.first;
             const size_t buf_size = range_size * r_size_row;
+            if (r_src) {
+                io.write_tensor((*r_src)[il], 0, buf_size);
+                continue;
+            }
             io.write_tensor(r_l[il], range.first * r_size_row, buf_size);
         }
 
@@ -1014,6 +1069,10 @@ void llama_memory_recurrent::state_write_data(llama_io_write_i & io, const std::
 
             for (const auto & range : cell_ranges) {
                 const size_t range_size = range.second - range.first;
+                if (p_src) {
+                    io.write_tensor((*p_src)[il], 0, range_size * p_size_row);
+                    continue;
+                }
                 io.write_tensor(p_l[il], range.first * p_size_row, range_size * p_size_row);
             }
         }
@@ -1037,6 +1096,10 @@ void llama_memory_recurrent::state_write_data(llama_io_write_i & io, const std::
             for (const auto & range : cell_ranges) {
                 const size_t range_size = range.second - range.first;
                 const size_t buf_size = range_size * s_size_row;
+                if (s_src) {
+                    io.write_tensor((*s_src)[il], 0, buf_size);
+                    continue;
+                }
                 io.write_tensor(s_l[il], range.first * s_size_row, buf_size);
             }
         }

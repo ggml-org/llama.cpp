@@ -21,6 +21,7 @@ class llama_batch_allocr;
 class llama_moe_cache;
 
 class llama_io_read_i;
+class llama_memory_recurrent;
 class llama_io_write_i;
 
 // "memory" as in abstract memory for the context
@@ -181,6 +182,10 @@ struct llama_context {
     size_t state_seq_get_data(llama_seq_id seq_id,       uint8_t * dst, size_t size, llama_state_seq_flags flags);
     size_t state_seq_set_data(llama_seq_id seq_id, const uint8_t * src, size_t size, llama_state_seq_flags flags);
 
+    // in-pass snapshots, see llama_state_seq_snapshot_add [TAG_RECURRENT_SNAPSHOTS]
+    bool   state_seq_snapshot_add     (llama_seq_id seq_id, llama_pos pos);
+    size_t state_seq_snapshot_get_data(llama_seq_id seq_id, llama_pos pos, uint8_t * dst, size_t size);
+
     bool state_load_file(
             const char * filepath,
            llama_token * tokens_out,
@@ -281,7 +286,8 @@ public:
     llm_graph_result * get_gf_res_reserve() const;
 
     // returns the result of ggml_backend_sched_graph_compute_async execution
-    ggml_status graph_compute(ggml_cgraph * gf, bool batched);
+    // sched_compute: the scheduler that allocated gf (default: the main scheduler)
+    ggml_status graph_compute(ggml_cgraph * gf, bool batched, ggml_backend_sched_t sched_compute = nullptr);
 
     // reserve a graph with a dummy ubatch of the specified size
     ggml_cgraph * graph_reserve(
@@ -290,15 +296,28 @@ public:
     bool set_sampler(llama_seq_id seq_id, llama_sampler * sampler);
 
 private:
-    llm_graph_result * get_gf_res_prev();
+    // process_ubatch() after the memory context is applied
+    llm_graph_result * process_ubatch_graph(
+                const llama_ubatch & ubatch,
+                    llm_graph_type   gtype,
+            llama_memory_context_i * mctx,
+                       ggml_status & ret);
 
+    llm_graph_result * get_gf_res_prev();
+    llm_graph_result * get_gf_res_snap();
+
+    // created on first use, nullptr if the main scheduler must be used
+    ggml_backend_sched_t get_sched_snap();
+
+    // sched_graph: the scheduler the graph is built for (default: the main scheduler)
     llm_graph_params graph_params(
                         llm_graph_result * res,
                       const llama_ubatch & ubatch,
             const llama_memory_context_i * mctx,
-                          llm_graph_type   gtype) const;
+                          llm_graph_type   gtype,
+                    ggml_backend_sched_t   sched_graph = nullptr) const;
 
-    llm_graph_cb graph_get_cb() const;
+    llm_graph_cb graph_get_cb(ggml_backend_sched_t sched_graph) const;
 
     // parameters defining the backend scheduler instance
     struct sched_params {
@@ -409,6 +428,12 @@ private:
 
     ggml_backend_sched_ptr sched;
 
+    // scheduler for the ubatches with in-pass snapshots, so that their graphs do not change the allocation of the main scheduler
+    ggml_backend_sched_ptr sched_snap;
+
+    // scheduler of the last ubatch, it holds the output tensors
+    ggml_backend_sched_t sched_last = nullptr;
+
     sched_params sched_params_cur;
 
     bool sched_need_reserve = true;
@@ -462,6 +487,9 @@ private:
 
     llm_graph_result * gf_res_prev_active = nullptr;
 
+    // graph result for sched_snap, never reused
+    llm_graph_result_ptr gf_res_snap;
+
     // host buffer for the model output (logits and embeddings)
     ggml_backend_buffer_ptr buf_output;
 
@@ -494,6 +522,51 @@ private:
 
     // keep copies of the per-sequence memory on the device
     std::map<llama_seq_id, llama_memory_buffers> mem_storage;
+
+    // in-pass snapshots of recurrent states [TAG_RECURRENT_SNAPSHOTS]
+    struct rs_snapshot {
+        llama_seq_id seq_id;
+        llama_pos    pos;
+
+        int32_t  storage = -1;    // index in rs_snap_storages, -1: none
+        int32_t  n_pend  = -1;    // >= 0: taken from the live state, with its first n_pend pending tokens
+        bool     taken   = false; // taken by the last decode
+    };
+
+    struct rs_snap_storage {
+        std::vector<ggml_context_ptr>        ctxs;
+        std::vector<ggml_backend_buffer_ptr> bufs;
+
+        std::vector<ggml_tensor *> r; // per layer
+        std::vector<ggml_tensor *> s;
+        std::vector<ggml_tensor *> p;
+    };
+
+    std::vector<rs_snapshot>     rs_snaps;
+    std::vector<rs_snap_storage> rs_snap_storages;
+
+    // max number of storages, each has the size of the recurrent state of one sequence
+    static constexpr size_t rs_snap_storages_max = 8;
+
+    // the snapshots taken by the graph of the current ubatch
+    std::vector<llm_graph_rs_snapshot> rs_snaps_cur;
+
+    // the recurrent memory when the context can take snapshots, else nullptr
+    llama_memory_recurrent * rs_snap_memory() const;
+
+    // index of a free storage, -1 if it cannot be allocated
+    int32_t rs_snap_storage_get();
+
+    // set rs_snaps_cur and mark the snapshots that the ubatch takes
+    void rs_snaps_prepare(const llama_ubatch & ubatch);
+
+    // after a failed snapshot graph of ubatch: drop its snapshots and stop taking new ones
+    void rs_snaps_disable(const llama_ubatch & ubatch, const char * reason);
+
+    bool rs_snaps_off = false;
+
+    // the model graph does not write every snapshot row
+    bool rs_snaps_unsupported = false;
 
     bool has_evaluated_once = false;
 

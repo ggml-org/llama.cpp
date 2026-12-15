@@ -7,7 +7,7 @@
 
 #include "common.h"
 
-#include "../../src/llama-ext.h" // llama_arch_from_string
+#include "../../src/llama-ext.h" // llama_arch_from_string, llama_state_seq_snapshot_*
 
 #include <algorithm>
 #include <cmath>
@@ -187,6 +187,171 @@ struct case_multi_seq_split_replay : ctx_test {
 };
 
 // save a rolled-back single-seq state, restore it into a fresh and into a dirty context, and
+// in-pass snapshots (llama_state_seq_snapshot_add): several snapshots per ubatch and per sequence, at the end of a
+// ubatch, from the live state of a ubatch that keeps its tokens pending, and the requests that are not taken. Each
+// snapshot is restored into a context that decoded the whole prompt, and the next token is compared against a reference
+// context that decoded the prompt up to the snapshot.
+struct case_snapshot : ctx_test {
+    test_group group() const override { return TEST_GROUP_RS; }
+
+    const char * name() const override { return "snapshot"; }
+
+    const char * description() const override {
+        return "in-pass snapshots restore like a batch split at their position";
+    }
+
+    case_result run(model_run & mr) const override {
+        const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(mr.model));
+
+        constexpr uint32_t  n_seqs   = 2;
+        constexpr uint32_t  n_ubatch = 16;
+        constexpr llama_pos n_prompt = 48;
+
+        // the same flags as the server checkpoints
+        constexpr uint32_t flags = LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY;
+
+        // random dummy models can drift up to ~1.7e-5 between ubatch splits, see the replay case
+        constexpr float nmse_eps = 1e-4f;
+
+        // n_rs_seq = 0, and n_rs_seq = 4 for the archs that replay the pending tokens
+        const uint32_t cfg_n_rs_seq[] = { 0, 4 };
+
+        bool any = false;
+
+        for (const uint32_t n_rs_seq : cfg_n_rs_seq) {
+            const auto make = [&]() {
+                ctx_opts opts;
+                opts.n_ctx     = 256;
+                opts.n_batch   = 128;
+                opts.n_ubatch  = n_ubatch;
+                opts.n_seq_max = n_seqs;
+                opts.n_rs_seq  = n_rs_seq;
+                return mr.ctx(opts);
+            };
+
+            llama_context_ptr ctx = make();
+            if (!ctx) {
+                return case_result::fail();
+            }
+
+            if (!mr.is_recurrent()) {
+                CTX_REQUIRE(!llama_state_seq_snapshot_add(ctx.get(), 0, 4), "a model without recurrent state took a snapshot request");
+                return case_result::skip("no recurrent state");
+            }
+
+            if (n_rs_seq > 0 && llama_n_rs_seq(ctx.get()) == 0) {
+                continue;
+            }
+
+            // seq 0: two in one ubatch, one at the end of a ubatch, one in the next ubatch, one at the end of the prompt
+            // the request past the prompt is not taken
+            const std::vector<std::pair<llama_seq_id, llama_pos>> snaps = {
+                { 0, 5 }, { 0, 9 }, { 0, 16 }, { 0, 30 }, { 0, n_prompt }, { 1, 7 }, { 1, 33 },
+            };
+            const llama_pos pos_untaken = n_prompt + 12;
+
+            if (!llama_state_seq_snapshot_add(ctx.get(), 0, snaps[0].second)) {
+                TLOG_INF("%s: n_rs_seq = %u: in-pass snapshots are not supported\n", __func__, n_rs_seq);
+                continue;
+            }
+
+            for (const auto & [seq_id, pos] : snaps) {
+                CTX_REQUIRE(llama_state_seq_snapshot_add(ctx.get(), seq_id, pos), "snapshot request refused at pos " + std::to_string(pos));
+            }
+            CTX_REQUIRE(llama_state_seq_snapshot_add(ctx.get(), 0, pos_untaken), "snapshot request refused past the prompt");
+
+            // both sequences in one batch
+            {
+                common_batch batch(ctx.get());
+                for (uint32_t s = 0; s < n_seqs; ++s) {
+                    for (llama_pos pos = 0; pos < n_prompt; ++pos) {
+                        batch.add(gen_token(n_vocab, (llama_seq_id) s, pos), pos, (llama_seq_id) s, false);
+                    }
+                }
+                CTX_REQUIRE(llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0, "the prompt decode failed");
+            }
+
+            const auto get_snapshot = [&](llama_seq_id seq_id, llama_pos pos, std::vector<uint8_t> & data) {
+                const size_t size = llama_state_seq_snapshot_get_size(ctx.get(), seq_id, pos);
+                data.resize(size);
+                return size > 0 && llama_state_seq_snapshot_get_data(ctx.get(), data.data(), size, seq_id, pos) == size;
+            };
+
+            // a model graph that does not take the snapshots drops them, and later requests are refused
+            if (llama_state_seq_snapshot_get_size(ctx.get(), snaps[0].first, snaps[0].second) == 0) {
+                CTX_REQUIRE(!llama_state_seq_snapshot_add(ctx.get(), 0, n_prompt + 2), "snapshot request accepted after the model graph dropped them");
+                TLOG_INF("%s: n_rs_seq = %u: the model graph does not take in-pass snapshots\n", __func__, n_rs_seq);
+                continue;
+            }
+            any = true;
+
+            llama_context_ptr ctx_dst = make();
+            llama_context_ptr ctx_ref = make();
+            if (!ctx_dst || !ctx_ref) {
+                return case_result::fail();
+            }
+
+            // restore into a context that decoded [0, n_dst), drop the tokens from pos and compare the token at pos
+            //   against a reference that decoded [0, pos)
+            const auto check = [&](llama_seq_id seq_id, llama_pos pos, llama_pos n_dst, const std::vector<uint8_t> & data) {
+                bool ok = seq_rm(ctx_dst.get(), seq_id) && seq_rm(ctx_ref.get(), seq_id);
+
+                ok = ok && decode_gen(ctx_dst.get(), n_vocab, seq_id, 0, n_dst);
+                ok = ok && set_seq_state(ctx_dst.get(), seq_id, flags, data);
+                ok = ok && llama_memory_seq_rm(llama_get_memory(ctx_dst.get()), seq_id, pos, -1);
+                ok = ok && decode_gen(ctx_ref.get(), n_vocab, seq_id, 0, pos);
+
+                const llama_token tok = gen_token(n_vocab, seq_id, pos);
+                ok = ok && decode_one(ctx_dst.get(), tok, pos, seq_id) && decode_one(ctx_ref.get(), tok, pos, seq_id);
+                if (!ok) {
+                    TLOG_ERR("%s: restoring the snapshot of seq %d at pos %d failed\n", __func__, seq_id, pos);
+                    return false;
+                }
+
+                const logits_diff diff = compare_logits(llama_get_logits_ith(ctx_dst.get(), 0), llama_get_logits_ith(ctx_ref.get(), 0), n_vocab);
+                if (diff.nmse() > nmse_eps) {
+                    TLOG_ERR("%s: seq %d pos %d: logits mismatch (max diff %g, nmse %g)\n", __func__, seq_id, pos, (double) diff.diff_max, diff.nmse());
+                    return false;
+                }
+
+                return true;
+            };
+
+            std::vector<std::vector<uint8_t>> data(snaps.size());
+            for (size_t i = 0; i < snaps.size(); ++i) {
+                CTX_REQUIRE(get_snapshot(snaps[i].first, snaps[i].second, data[i]),
+                        "missing snapshot of seq " + std::to_string(snaps[i].first) + " at pos " + std::to_string(snaps[i].second));
+            }
+            CTX_REQUIRE(llama_state_seq_snapshot_get_size(ctx.get(), 0, pos_untaken) == 0, "a snapshot past the prompt was taken");
+
+            for (size_t i = 0; i < snaps.size(); ++i) {
+                CTX_REQUIRE(check(snaps[i].first, snaps[i].second, n_prompt, data[i]), "the restored snapshot does not match");
+            }
+
+            // a short ubatch: with n_rs_seq > 0 it keeps its tokens pending and the snapshot comes from the live state
+            const llama_pos pos_live = n_prompt + 3;
+            CTX_REQUIRE(llama_state_seq_snapshot_add(ctx.get(), 0, pos_live), "snapshot request refused for a short ubatch");
+            CTX_REQUIRE(decode_gen(ctx.get(), n_vocab, 0, n_prompt, n_prompt + 4), "the short decode failed");
+
+            std::vector<uint8_t> data_live;
+            CTX_REQUIRE(get_snapshot(0, pos_live, data_live), "missing snapshot of the short ubatch");
+            CTX_REQUIRE(check(0, pos_live, n_prompt + 4, data_live), "the restored snapshot of the short ubatch does not match");
+
+            // the next decode drops the snapshots of the previous one
+            CTX_REQUIRE(decode_gen(ctx.get(), n_vocab, 0, n_prompt + 4, n_prompt + 5), "the next decode failed");
+            CTX_REQUIRE(llama_state_seq_snapshot_get_size(ctx.get(), 0, pos_live) == 0, "a snapshot survived the next decode");
+
+            TLOG_INF("%s: n_rs_seq = %u: %zu snapshots matched\n", __func__, n_rs_seq, snaps.size() + 1);
+        }
+
+        if (!any) {
+            return case_result::skip("in-pass snapshots are not supported by this model");
+        }
+
+        return case_result::pass();
+    }
+};
+
 // verify exact logit matches on replay
 struct case_rollback : ctx_test {
     test_group group() const override { return TEST_GROUP_RS; }
@@ -543,6 +708,7 @@ std::vector<ctx_test_ptr> make_rs_cases() {
     cases.push_back(std::make_unique<case_multi_seq_split_replay>());
     cases.push_back(std::make_unique<case_shared_seq_reserve>());
     cases.push_back(std::make_unique<case_clear>());
+    cases.push_back(std::make_unique<case_snapshot>());
 
     return cases;
 }
