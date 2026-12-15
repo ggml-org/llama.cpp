@@ -417,7 +417,7 @@ static void load_cl_kernels_coopmat(ggml_backend_opencl_context * backend_ctx) {
         }
     }
 
-    // flash_attn_coopmat (fused FA, DK = DV = 64, 128, 256; f16, q8_0 or q4_0 K/V); GGML_OPENCL_FA_COOPMAT=0 skips it.
+    // flash_attn_coopmat (fused FA, DK = DV = 64, 128, 256, 512; f16, q8_0 or q4_0 K/V); GGML_OPENCL_FA_COOPMAT=0 skips it.
     // The softmax is exp-bound, -cl-fast-relaxed-math is 1.6x at the same error.
     if (const char * e = getenv("GGML_OPENCL_FA_COOPMAT"); !(e && e[0] == '0')) {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -428,10 +428,13 @@ static void load_cl_kernels_coopmat(ggml_backend_opencl_context * backend_ctx) {
         const std::string kernel_src = read_file("flash_attn_coopmat.cl");
 #endif
         static const char * kv_defs[3] = { "", " -DFA_KV_Q8_0", " -DFA_KV_Q4_0" };
-        for (int i = 0; i < 9; i++) {
-            const int ti = i / 3, hi = i % 3;
+        for (int i = 0; i < 12; i++) {
+            const int ti = i / 4, hi = i % 4;
             const int hd = 64 << hi;
             auto & fk = backend_ctx->fa.fa_coopmat[ti][hi];
+            if (ti == 0 && hd == 512) {
+                continue; // f16 DK 512 goes to the generic kernels
+            }
             const std::string hd_opts = opts + " -cl-fast-relaxed-math -DDK=" + std::to_string(hd) + kv_defs[ti];
             auto build = [&](const char * defs, cl_kernel * kn, cl_kernel * kr) {
                 cl_program prog = build_program_from_source(backend_ctx, kernel_src.c_str(), hd_opts + defs, false);
@@ -450,6 +453,7 @@ static void load_cl_kernels_coopmat(ggml_backend_opencl_context * backend_ctx) {
             if (hd == 256) {
                 build(" -DFA_DV_SPLIT", &fk.prefill, nullptr);
             }
+            fk.ndv = hd == 512 ? 4 : 1;
         }
     }
 

@@ -1,8 +1,8 @@
 #pragma OPENCL EXTENSION cl_khr_fp16 : enable
 #pragma OPENCL EXTENSION cl_qcom_kernel_cooperative_matrix : enable
 
-// Fused flash attention (Adreno 850) with cl_qcom_kernel_cooperative_matrix, DK = DV = 64, 128 or 256
-// (-DDK=..; 128 when not given). O is DV/64 accumulators of 64x64.
+// Fused flash attention (Adreno 850) with cl_qcom_kernel_cooperative_matrix, DK = DV = 64, 128, 256 or 512
+// (-DDK=..; 128 when not given). O is DVW/64 accumulators of 64x64 per wave.
 // One wave = 64 rows; lane r owns one (query token, head) row, so the online softmax is per lane.
 //
 //   F == 1 (prefill): dim 1 = head h, rows = 64 consecutive query tokens of that head.
@@ -26,17 +26,18 @@
 #define DK 128
 #endif
 #define DV DK
-#if DK != 64 && DK != 128 && DK != 256
-#error "flash_attn_coopmat: DK = DV = 64, 128 or 256"
+#if DK != 64 && DK != 128 && DK != 256 && DK != 512
+#error "flash_attn_coopmat: DK = DV = 64, 128, 256 or 512"
 #endif
 
-// FA_DV_SPLIT (DV = 256): two waves per 64 rows, each owning 128 of the output dims (dim 0 group
-// 2*w + half); both compute the full S. Two accumulators per wave instead of four.
-#ifdef FA_DV_SPLIT
+// DV split: NDV waves per 64 rows, each owning DVW of the output dims (dim 0 group NDV*w + part);
+// each computes the full S. FA_DV_SPLIT (DV = 256 prefill) uses 128; DV = 512 always splits.
+#if defined(FA_DV_SPLIT) || DK == 512
 #define DVW 128
 #else
 #define DVW DV
 #endif
+#define NDV (DV / DVW)
 
 // M(n, x, y) once per 64-wide output accumulator o<n> of this wave
 #if DVW == 64
@@ -182,9 +183,9 @@ kernel void kernel_fa_coopmat(
         hk = get_group_id(1);
         h  = hk * F + lane % F;
     }
-#ifdef FA_DV_SPLIT
-    const int  dv0    = (get_group_id(0) & 1) * DVW;
-    const int  i      = (get_group_id(0) >> 1) * T + lane / F;
+#if NDV > 1
+    const int  dv0    = (get_group_id(0) % NDV) * DVW;
+    const int  i      = (get_group_id(0) / NDV) * T + lane / F;
 #else
     const int  dv0    = 0;
     const int  i      = get_group_id(0) * T + lane / F;
@@ -193,8 +194,8 @@ kernel void kernel_fa_coopmat(
     const int  ic     = min(i, n_q - 1);
 
     global const float * qr = (global const float *)(q + (ulong)ic * nbq1 + (ulong)h * nbq2);
-#if defined(FA_KV_QUANT) && DK == 256
-    // the 32 KB Q tile leaves no room for the V tile: read Q from global memory for every KV block
+#if DK == 512 || (defined(FA_KV_QUANT) && DK == 256)
+    // the Q tile does not fit (64 KB at DK 512; at 256 it leaves no room for the V tile): read Q from global memory for every KV block
 #define Q_A16(kk) convert_half16(vload16(0, qr + (kk) * 16) * scale)
 #else
     // Q (pre-scaled, f16) in local memory, row = lane: keeping it as 8 A operands in registers spills

@@ -3697,10 +3697,10 @@ static bool ggml_cl_flash_attn_decompose_dispatch(
     return true;
 }
 
-// Fused coopmat flash attention (cl_qcom_kernel_cooperative_matrix, Adreno 850): DK = DV = 64, 128 or 256,
+// Fused coopmat flash attention (cl_qcom_kernel_cooperative_matrix, Adreno 850): DK = DV = 64, 128, 256 or 512,
 // f32 Q, f16 / q8_0 / q4_0 K and V (same type), f16 mask, no ALiBi / softcap, KV length a multiple of 64.
 static int ggml_cl_fa_coopmat_hd_idx(int64_t d) {
-    return d == 64 ? 0 : d == 128 ? 1 : d == 256 ? 2 : -1;
+    return d == 64 ? 0 : d == 128 ? 1 : d == 256 ? 2 : d == 512 ? 3 : -1;
 }
 
 static int ggml_cl_fa_coopmat_kv_idx(ggml_type t) {
@@ -3721,6 +3721,10 @@ bool ggml_cl_fa_coopmat_can_use(const ggml_backend_opencl_context * backend_ctx,
     const ggml_tensor * v    = op->src[2];
     const ggml_tensor * mask = op->src[3];
     const ggml_tensor * sinks = op->src[4];
+    // f16 K/V: the generic kernels are faster at DK 512 and for DK 256 decode (gemma-4 E4B on the 850)
+    if (k->type == GGML_TYPE_F16 && (q->ne[0] == 512 || (q->ne[0] == 256 && q->ne[1] < 64))) {
+        return false;
+    }
     if (op->src[5] != nullptr || ggml_flash_attn_ext_has_bias(op) || mask == nullptr) {
         return false;
     }
@@ -3775,7 +3779,7 @@ static void ggml_cl_fa_coopmat_run(ggml_backend_t backend, ggml_tensor * dst) {
     const int F       = (n_q < 64 && G > 1) ? G : 1;
     const int T       = 64 / F;
     const int n_rowwg = (n_q + T - 1) / T;
-    const int n_waves = n_rowwg * (F == 1 ? n_head : n_head_kv);
+    const int n_waves = n_rowwg * (F == 1 ? n_head : n_head_kv) * fk.ndv;
     int n_split = 1;
     if (n_waves < 48) {
         n_split = std::max(1, std::min(4, n_kv / 256));
@@ -3827,7 +3831,7 @@ static void ggml_cl_fa_coopmat_run(ggml_backend_t backend, ggml_tensor * dst) {
         const char * e = getenv("GGML_OPENCL_FA_COOPMAT_256_SPLIT");
         return !(e && e[0] == '0');
     }();
-    int dv_waves = 1;
+    int dv_waves = fk.ndv;
     if (F == 1 && fk.prefill && split256) {
         kn = fk.prefill;
         dv_waves = 2;
