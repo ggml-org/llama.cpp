@@ -429,7 +429,7 @@ extern "C" {
                           // ref: https://github.com/ggml-org/llama.cpp/pull/14363
 
         bool use_replayssm;         // replay Mamba-2 inputs [EXPERIMENTAL]
-        uint16_t ssm_replay_window; // 0 = rollback only, 1..32 = also buffer inputs across rounds
+        uint8_t ssm_replay_window;  // 0 = rollback only, 1..32 = also buffer inputs across rounds
 
         // [EXPERIMENTAL]
         // backend sampler chain configuration (make sure the caller keeps the sampler chains alive)
