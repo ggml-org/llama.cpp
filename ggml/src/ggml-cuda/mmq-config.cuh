@@ -350,7 +350,6 @@ struct mmq_args {
     int64_t ntj;
     int J_best; // Tile width in ne11(dense)/ne12(MoE) direction to use for optimal performance.
     ggml_cuda_mm_fusion_args_device fusion = {}; // gate != nullptr selects the fused gate/up/GLU path
-    const ggml_cuda_mm_id_tile_spec * tile_spec_expert_major = nullptr; // optional, see ggml_cuda_launch_mm_ids_helper
 };
 
 static size_t mmq_get_nbytes_shared(const ggml_cuda_mmq_config & config, const int cc) {
@@ -370,8 +369,7 @@ static constexpr __host__ __device__ bool ggml_cuda_mmq_kq_pipe_type(const ggml_
     return type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_IQ4_XS;
 }
 
-// Upper limit (exclusive) of the mean tokens per expert for the pipelined kernel: above it the kernel and its wider
-// tiles are no faster than mul_mat_q (test-backend-ops sweep of 8-256 experts).
+// Upper limit (exclusive) of the mean tokens per expert: above it the pipelined kernel is no faster than mul_mat_q.
 static constexpr __host__ int ggml_cuda_mmq_kq_pipe_ncols_max(const ggml_type type) {
     return type == GGML_TYPE_Q5_K ? 32 : 48;
 }
@@ -391,7 +389,6 @@ static constexpr __host__ __device__ int ggml_cuda_mmq_kq_pipe_stage_nbytes(cons
     return GGML_CUDA_MMQ_KQ_PIPE_I*ggml_cuda_mmq_kq_pipe_row_nbytes(type) + 2*J*(int) sizeof(block_q8_1_mmq);
 }
 
-// The regular (unpacked) weight tile, as mmq_get_nbytes_shared for the MMA layout.
 static constexpr __host__ __device__ int ggml_cuda_mmq_kq_pipe_tile_x_nbytes(const ggml_type type, const int J) {
     return GGML_CUDA_MMQ_KQ_PIPE_I*ggml_cuda_mmq_get_sram_stride(ggml_cuda_mmq_get_config_ampere(type, J, false).sram_layout)*4;
 }
@@ -409,7 +406,6 @@ static __host__ bool ggml_cuda_mmq_kq_pipe_cc(const int cc) {
         arch >= GGML_CUDA_CC_BLACKWELL && arch < GGML_CUDA_CC_RUBIN;
 }
 
-// Whether the pipelined MoE kernel runs this type and J on this device.
 static __host__ bool ggml_cuda_mmq_kq_pipe_config(const ggml_type type, const int J, const int cc, const size_t smpbo) {
     return ggml_cuda_mmq_kq_pipe_type(type) && ggml_cuda_mmq_kq_pipe_cc(cc) && J % 8 == 0 && J <= 128 &&
         ggml_cuda_mmq_get_type(type, J, false, cc, GGML_PREC_Q8) != GGML_TYPE_COUNT &&

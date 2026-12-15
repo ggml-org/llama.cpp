@@ -1930,6 +1930,7 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
     // efficiency, skipped slots), else mul_mat_q (strided experts, rows not a multiple of 128).
     for (ggml_type type : {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_IQ4_XS}) {
         test_cases.emplace_back(new test_mul_mat_id(type, GGML_TYPE_F32, 16, 8, false, 1536, 48, 512));
+        test_cases.emplace_back(new test_mul_mat_id_compute_type(GGML_TYPE_BF16, type, GGML_TYPE_BF16, 16, 8, false, 1536, 48, 512));
         test_cases.emplace_back(new test_mul_mat_id(type, GGML_TYPE_F32, 16, 8, false, 1536, 48, 512, 0, false, true));
         test_cases.emplace_back(new test_mul_mat_id_skip_all(type, GGML_TYPE_F32, 16, 8, false, 256, 48, 512));
         test_cases.emplace_back(new test_mul_mat_id(type, GGML_TYPE_F32, 16, 8, false, 256, 48, 512, 384));
