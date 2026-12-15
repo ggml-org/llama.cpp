@@ -941,6 +941,12 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
         // TODO @ngxson : maybe show a list of available models in CLI in this case
         bool can_skip_model = params.usage || params.completion || !params.server_base.empty();
         if (!can_skip_model && params.model.path.empty()) {
+            if (!params.model.hf_repo.empty()) {
+                throw std::invalid_argument(string_format(
+                    params.offline ? "error: model '%s' not found in cache and --offline is set\n"
+                                   : "error: failed to resolve model '%s' from Hugging Face or the cache\n",
+                    params.model.hf_repo.c_str()));
+            }
             throw std::invalid_argument("error: --model or -hf is required\n");
         }
     }

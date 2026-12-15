@@ -145,7 +145,7 @@ static bool server_prepare_params(common_params & params, server_role_type role_
         }
 
         // TODO @ngxson : fix this after the refactoring of the mtmd_encode interface, so the slots can run in parallel
-        if (params.n_parallel != 1 && common_get_gguf_info(params.model.path).is_enc_dec) {
+        if (params.n_parallel != 1 && !params.model.path.empty() && common_get_gguf_info(params.model.path).is_enc_dec) {
             SRV_WRN("%s", "encoder-decoder model, using n_parallel = 1\n");
             params.n_parallel = 1;
         }
@@ -840,6 +840,12 @@ static int server_run_instance(common_params & params, server_role & role, commo
         };
         try {
             common_models_handler_apply(models_handler, params, &dl);
+            if (params.model.path.empty() && !params.model.hf_repo.empty()) {
+                throw std::runtime_error(string_format(
+                    params.offline ? "model '%s' not found in cache and --offline is set"
+                                   : "failed to resolve model '%s' from Hugging Face or the cache",
+                    params.model.hf_repo.c_str()));
+            }
             if (!progress.empty()) {
                 if (managed) {
                     // the router ends the download feed, the instance keeps loading the model
