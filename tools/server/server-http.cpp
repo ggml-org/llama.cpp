@@ -22,6 +22,7 @@
 
 class server_http_context::Impl {
 public:
+    std::atomic<bool> stopping{false};
     std::vector<std::unique_ptr<httplib::Server>> servers;
     std::vector<std::string> hosts;
     std::vector<std::thread> threads; // one thread per listener
@@ -462,7 +463,8 @@ bool server_http_context::init_listener(const common_params & params) {
             res.set_content("", "text/html"); // blank response, no data
             return httplib::Server::HandlerResponse::Handled; // skip further processing
         }
-        if (!request_origin_is_allowed(params.cors_origins, req, frontend_paths.count(req.path) > 0)) {
+        const bool local_agent = !params.cors_origins_explicit && req.path == params.api_prefix + "/agent/ws";
+        if (!request_origin_is_allowed(local_agent ? "localhost" : params.cors_origins, req, frontend_paths.count(req.path) > 0)) {
             SRV_WRN("(CORS) rejected cross-origin request: %s %s, host = '%s', origin = '%s', sec-fetch-site = '%s'\n",
                     req.method.c_str(), req.path.c_str(), req.get_header_value("Host").c_str(),
                     req.get_header_value("Origin").c_str(), req.get_header_value("Sec-Fetch-Site").c_str());
@@ -688,6 +690,7 @@ bool server_http_context::start() {
 }
 
 void server_http_context::stop() const {
+    pimpl->stopping = true;
     for (const auto & srv : pimpl->servers) {
         if (srv) {
             srv->stop();
@@ -889,13 +892,17 @@ void server_http_context::post(const std::string & path, const server_http_conte
 void server_http_context::ws(const std::string & path, const server_http_context::ws_handler_t & handler) const {
     const std::string full_path = path_prefix + path;
 
-    auto callback = [handler](const httplib::Request & req, httplib::ws::WebSocket & sock) {
+    auto callback = [this, handler](const httplib::Request & req, httplib::ws::WebSocket & sock) {
         struct conn_impl : server_http_context::ws_conn {
             httplib::ws::WebSocket & sock;
             std::mutex mutex_send;
             conn_impl(httplib::ws::WebSocket & sock) : sock(sock) {}
-            int read(std::string & msg) override {
+            int read(std::string & msg, int timeout_ms) override {
+                if (timeout_ms > 0) {
+                    sock.set_read_timeout(std::chrono::milliseconds(timeout_ms));
+                }
                 switch (sock.read(msg)) {
+                    case httplib::ws::Timeout: return -1;
                     case httplib::ws::Text:   return 1;
                     case httplib::ws::Binary: return 2;
                     default:                  return 0;
@@ -917,8 +924,8 @@ void server_http_context::ws(const std::string & path, const server_http_context
             }
         };
         conn_impl conn(sock);
-        const std::function<bool()> should_stop = [&sock]() {
-            return !sock.is_open();
+        const std::function<bool()> should_stop = [this, &sock]() {
+            return pimpl->stopping || !sock.is_open();
         };
         server_http_req request{
             get_params(req),

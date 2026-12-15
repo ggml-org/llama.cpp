@@ -3096,7 +3096,10 @@ struct agent_native::impl {
         while (!prefix.empty() && prefix.back() == '/') {
             prefix.pop_back();
         }
-        httplib::Client cli(base.substr(0, slash));
+        httplib::Client cli(params.inference_socket.empty() ? base.substr(0, slash) : params.inference_socket);
+        if (!params.inference_socket.empty()) {
+            cli.set_address_family(AF_UNIX);
+        }
         cli.set_read_timeout(600);
 
         httplib::Request req;

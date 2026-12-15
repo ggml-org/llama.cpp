@@ -21,10 +21,6 @@ add_library(${TARGET} STATIC
     server-realtime.h
     server-stream.cpp
     server-stream.h
-    server-tools.cpp
-    server-tools.h
-    server-mcp.cpp
-    server-mcp.h
     server-schema.cpp
     server-schema.h
     server-slot-sched.cpp
@@ -46,6 +42,8 @@ set(TARGET llama-server-impl)
 
 add_library(${TARGET}
     server.cpp
+    server-agent.cpp
+    server-agent.h
     server-connect.cpp
     server-connect.h
     server-http.cpp
@@ -61,6 +59,7 @@ set_target_properties(${TARGET} PROPERTIES WINDOWS_EXPORT_ALL_SYMBOLS ON)
 
 target_include_directories(${TARGET} PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_include_directories(${TARGET} PRIVATE ../mtmd ${PROJECT_SOURCE_DIR})
+target_link_libraries(${TARGET} PRIVATE agent-native)
 target_link_libraries(${TARGET} PUBLIC server-context llama-ui cpp-httplib ${CMAKE_THREAD_LIBS_INIT})
 
 add_dependencies(${TARGET} llama-ui-assets)

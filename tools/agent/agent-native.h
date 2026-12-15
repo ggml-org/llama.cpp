@@ -12,6 +12,7 @@
 
 struct agent_native_params {
     std::string base_url = "http://127.0.0.1:8080"; // OpenAI-compatible server, e.g. llama-server
+    std::string inference_socket;
     std::string api_key;
     std::string cwd; // tool paths resolve against it; empty = the process cwd
     std::vector<std::string> tools; // native tool names, {"all"} enables all of them

@@ -266,24 +266,6 @@ def test_cors_cross_site_navigation_to_ui_allowed():
     assert requests.get(server.make_url("/props"), headers=nav).status_code == 403
 
 
-def test_tools_drive_by_exec_is_blocked():
-    global server
-    server.api_key = None
-    server.server_tools = "exec_shell_command" # implies --cors-origins localhost
-    server.start()
-    body = '{"tool": "exec_shell_command", "params": {"command": "echo csrf-guard-test"}}'
-    res = _raw_post("/tools", body, {"Origin": "http://evil.com"})
-    assert res.status_code == 403
-    assert "csrf-guard-test" not in res.text
-
-    res = _raw_post("/tools", body, {"Origin": "http://localhost:5173"})
-    assert res.status_code == 403
-
-    res = _raw_post("/tools", body, {"Origin": f"http://127.0.0.1:{server.server_port}"})
-    assert res.status_code == 200
-    assert "csrf-guard-test" in res.text
-
-
 @pytest.mark.parametrize("server_host,api_key,allow_unauth,should_start", [
     ("127.0.0.1", None, False, True),
     ("0.0.0.0", None, False, False),

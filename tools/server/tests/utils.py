@@ -155,6 +155,7 @@ class ServerProcess:
     allow_unauthenticated_tools: bool = False
     backend_sampling: bool = False
     gcp_compat: bool = False
+    server_agent: bool | None = None
     server_tools: str | None = None
     server_tools_runtime: str | None = None
     mcp_servers_config: str | None = None
@@ -367,6 +368,8 @@ class ServerProcess:
             server_args.append("--media-allow-private-urls")
         if self.allow_unauthenticated_tools:
             server_args.append("--allow-unauthenticated-tools")
+        if self.server_agent is not None:
+            server_args.append("--agent" if self.server_agent else "--no-agent")
         if self.server_tools:
             server_args.extend(["--tools", self.server_tools])
         if self.server_tools_runtime:
