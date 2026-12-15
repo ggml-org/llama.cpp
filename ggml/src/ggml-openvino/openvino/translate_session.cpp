@@ -6,11 +6,11 @@
 #include "ggml-openvino/openvino/utils.h"
 #include "input_model.h"
 #include "paged_gdn_fusion.h"
-#include "recurrent_replay_fusion.h"
-#include "recurrent_state_rows.h"
 #include "pass/mark_decompression_convert_constant_folding.h"
 #include "pass/mark_dequantization_subgraph.h"
 #include "pass_registry/pipeline.h"
+#include "recurrent_replay_fusion.h"
+#include "recurrent_state_rows.h"
 #include "rt_info/weightless_caching_attributes.hpp"
 
 #include <algorithm>
@@ -346,21 +346,7 @@ std::shared_ptr<Model> TranslateSession::translate_graph(const frontend::InputMo
         return converted_outputs;
     };
 
-    // To handle cases like this
-    // 3: [ 18432,     1,     1,     1] RESHAPE              cache_r_l0 (reshaped)#3
-    //     [ 18432,     1,     1,     1]            0: NONE        cache_r_l0
-    // 4: [     0,     1,     1,     1] VIEW                 cache_r_l0 (reshaped) (view)#4
-    //     [ 18432,     1,     1,     1]            0: RESHAPE     cache_r_l0 (reshaped)#3
-    // 5: [     0,     1,     1,     1] SCALE                cache_r_l0 (reshaped) (view) (view)#5
-    //     [     0,     1,     1,     1]            0: VIEW        cache_r_l0 (reshaped) (view)#4
-    // 6: [     1,     1,     1,     1] VIEW                  (view)#6
-    //     [     1,     1,     1,     1]            0: NONE        leaf_5
-    // 7: [ 18432,     1,     1,     1] GET_ROWS             conv_states-0#7
-    //     [ 18432,     1,     1,     1]            0: RESHAPE     cache_r_l0 (reshaped)#3
-    //     [     1,     1,     1,     1]            1: VIEW         (view)#6
-    // The scale is in-place which modifies cache_r_l0 (reshaped)#3
-    // The translation of scale overwrites cache_r in the tensor_map,
-    // but we also need to overwrite the old cache_r_l0 (reshaped)#3
+    // An in-place write replaces the base tensor map entry. Rebuild earlier aliases so later readers see the update.
     auto refresh_inplace_aliases = [&](const std::shared_ptr<GgmlDecoder> & decoder, int inplace_node_idx,
                                        const std::string & view_src_name) {
         for (int node_idx = 0; node_idx < inplace_node_idx; node_idx++) {
@@ -409,7 +395,8 @@ std::shared_ptr<Model> TranslateSession::translate_graph(const frontend::InputMo
         }
         const auto bank = replay_fusion.updated_banks().find(name);
         auto result = std::make_shared<v0::Result>(tensor_map->at(name));
-        const auto prefix = bank == replay_fusion.updated_banks().end() ? std::string_view{} : bank->second.result_prefix;
+        const auto prefix =
+            bank == replay_fusion.updated_banks().end() ? std::string_view{} : bank->second.result_prefix;
         result->set_friendly_name(std::string(prefix) + name);
         results.push_back(result);
     }

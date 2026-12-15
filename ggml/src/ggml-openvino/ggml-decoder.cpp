@@ -2293,8 +2293,8 @@ void GgmlOvDecoder::add_extra_inputs() {
             }
             const auto * counts = static_cast<const int32_t *>(replay_counts->data);
             replay.counts.assign(counts, counts + B);
-            m_model_extra_inputs["rs_replay_counts"] = {ov::element::i64, ov::Shape{replay.counts.size()}, 0,
-                                                      true, {}, -1, ov::PartialShape{-1}};
+            m_model_extra_inputs["rs_replay_counts"] = {
+                ov::element::i64, ov::Shape{replay.counts.size()}, 0, true, {}, -1, ov::PartialShape{-1}};
             m_model_extra_inputs["rs_replay_keep"] = {ov::element::i64, ov::Shape{}, gdn->op_params[2], true, {}, -1};
             break;
         }

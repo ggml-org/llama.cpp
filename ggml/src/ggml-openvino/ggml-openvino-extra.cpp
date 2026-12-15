@@ -722,14 +722,6 @@ float ggml_openvino_gdn_q_scale() {
     return scale;
 }
 
-bool ggml_openvino_standalone_replay_enabled() {
-#ifdef GGML_OPENVINO_STANDALONE_REPLAY_DEV_OPS
-    return ggml_openvino_getenv_int("GGML_OPENVINO_STANDALONE_REPLAY", 1);
-#else
-    return false;
-#endif
-}
-
 bool ggml_openvino_reduce_compile_mem_enabled() {
     return ggml_openvino_getenv_int("GGML_OPENVINO_REDUCE_COMPILE_MEM",
                                     ggml_openvino_getenv_int("GGML_OPENVINO_MEMORY_OPTIMIZE")) != 0;

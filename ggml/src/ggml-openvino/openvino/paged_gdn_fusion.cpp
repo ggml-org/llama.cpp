@@ -126,20 +126,22 @@ std::vector<PagedGdnGroup> find_paged_gdn_groups(const ggml_cgraph * graph) {
     return found;
 }
 
-PagedGdnBanks get_paged_gdn_banks(const GgmlOvDecoder & decoder, const std::vector<std::string> & inputs,
-                                 const std::vector<std::string> & outputs) {
+PagedGdnBanks get_paged_gdn_banks(const GgmlOvDecoder & decoder,
+                                  const std::vector<std::string> & inputs,
+                                  const std::vector<std::string> & outputs) {
     PagedGdnBanks banks;
     if (!paged_gdn_enabled(decoder)) {
         return banks;
     }
     const auto * graph = decoder.get_cgraph();
     const auto & params = decoder.get_compute_params();
-    const auto * map = decoder.get_model_inputs().count("rs_active_rows") ?
-        decoder.get_input_ggml_tensor("rs_active_rows") : nullptr;
+    const auto * map =
+        decoder.get_model_inputs().count("rs_active_rows") ? decoder.get_input_ggml_tensor("rs_active_rows") : nullptr;
     banks.shared_row_map = map && map->type == GGML_TYPE_I32 && map->buffer &&
-        ggml_backend_buffer_is_host(map->buffer) && params.gdn_state_slot_begin >= 0 &&
-        params.shared_rs_reset && params.cache_rs_reset_len >= 0 && ggml_openvino_get_cl_queue(decoder.device) &&
-        ggml_openvino_get_clEnqueueMemcpyINTEL() && ggml_openvino_get_clEnqueueMemFillINTEL();
+                           ggml_backend_buffer_is_host(map->buffer) && params.gdn_state_slot_begin >= 0 &&
+                           params.shared_rs_reset && params.cache_rs_reset_len >= 0 &&
+                           ggml_openvino_get_cl_queue(decoder.device) && ggml_openvino_get_clEnqueueMemcpyINTEL() &&
+                           ggml_openvino_get_clEnqueueMemFillINTEL();
     for (const auto & group : find_paged_gdn_groups(graph)) {
         const auto name = GgmlOvDecoder::get_tensor_name(graph, group.bank);
         // Only prepare banks whose compiled model performs the write in place.
@@ -151,8 +153,8 @@ PagedGdnBanks get_paged_gdn_banks(const GgmlOvDecoder & decoder, const std::vect
         if (banks.shared_row_map) {
             const auto row = group.bank->nb[1];
             const auto head = graph->nodes[group.write]->view_offs / row;
-            banks.shared_row_map = group.copy == map && group.reset &&
-                head == static_cast<size_t>(params.gdn_state_slot_begin) &&
+            banks.shared_row_map =
+                group.copy == map && group.reset && head == static_cast<size_t>(params.gdn_state_slot_begin) &&
                 ggml_nbytes(group.reset) == params.cache_rs_reset_len * row &&
                 (params.cache_rs_reset_len == 0 || group.reset->view_offs == params.cache_rs_reset_idx * row);
         }

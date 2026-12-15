@@ -27,8 +27,9 @@ struct PagedGdnBanks {
     bool shared_row_map = false;
 };
 
-PagedGdnBanks get_paged_gdn_banks(const GgmlOvDecoder & decoder, const std::vector<std::string> & inputs,
-                                 const std::vector<std::string> & outputs);
+PagedGdnBanks get_paged_gdn_banks(const GgmlOvDecoder & decoder,
+                                  const std::vector<std::string> & inputs,
+                                  const std::vector<std::string> & outputs);
 void prepare_paged_gdn_banks(const GgmlOvDecoder & decoder, const std::vector<std::string> & banks);
 
 class PagedGdnFusion {

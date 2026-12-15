@@ -1,12 +1,12 @@
 #include "gated_delta_net.hpp"
 
 #include "../node_context.h"
-#include "recurrent_replay_graph.hpp"
-#include "../recurrent_replay_fusion.h"
 #include "../op_table.h"
+#include "../recurrent_replay_fusion.h"
 #include "../utils.h"
 #include "ggml-openvino/ggml-openvino-extra.h"
 #include "paged_gated_delta_net.hpp"
+#include "recurrent_replay_graph.hpp"
 
 #include <cmath>
 #include <cstdint>
@@ -408,6 +408,27 @@ static OutputVector translate_gdn_snapshots(const Output<Node> & q,
     return {attention, states};
 }
 
+static Output<Node> get_gdn_value_input(const NodeContext & context) {
+    const int value_port = 2;
+    if (context.get_view_input_size(value_port) == 0) {
+        return context.get_input(value_port);
+    }
+    const auto shape = context.get_input_shape(value_port);
+    const auto heads = shape[2].get_length();
+    const auto width = shape[3].get_length();
+    const auto strides = context.get_view_input_stride(value_port, 0);
+    if (strides.size() != 4 || strides[2] != static_cast<size_t>(width) * strides[3]) {
+        return process_view_input_new(context, value_port);
+    }
+
+    // Slice the packed convolution features and restore the head dimensions.
+    const auto packed = process_view_input(context, value_port, heads * width, 3);
+    const auto squeezed =
+        std::make_shared<ov::op::v0::Squeeze>(packed, ov::op::v0::Constant::create(ov::element::i64, {1}, {0}));
+    const auto pattern = ov::op::v0::Constant::create(ov::element::i64, {4}, std::vector<int64_t>{0, 0, heads, width});
+    return std::make_shared<ov::op::v1::Reshape>(squeezed, pattern, true);
+}
+
 static OutputVector translate_gated_delta_net_impl(const NodeContext & context, const PagedGdnRows * paged) {
     FRONT_END_OP_CONVERSION_CHECK(context.get_output_op_params()[1] == 0,
                                   "GATED_DELTA_NET replay requires a complete recurrent cache group");
@@ -431,19 +452,9 @@ static OutputVector translate_gated_delta_net_impl(const NodeContext & context, 
     const int64_t H_k = q_shape[2];
     const int64_t snapshot_count = context.get_output_op_params()[0];
 
-    // v is usually a VIEW of the fused qkv conv output, [S_v, H_v, T, B] over [conv_dim, T, B], with the heads packed
-    // in each row: a Slice of that row plus the Reshape below. Any other view layout, e.g. heads padded to a wider
-    // row, goes through the generic view resolution, which already returns [B, T, H_v, S_v].
-    const bool v_is_view = context.get_view_input_size(2) > 0;
-    bool v_packed_heads = true;
-    if (v_is_view) {
-        const auto v_stride = context.get_view_input_stride(2, 0);  // OV order: v_stride[3] = nb[0], v_stride[2] = nb[1]
-        v_packed_heads = v_stride.size() == 4 && v_stride[2] == (size_t) S_v * v_stride[3];
-    }
-
     auto q = context.get_input(0);
     auto k = context.get_input(1);
-    auto v = v_packed_heads ? process_view_input(context, 2, H_v * S_v, 3) : process_view_input_new(context, 2);
+    auto v = get_gdn_value_input(context);
     auto g = context.get_input(3);
     auto beta = context.get_input(4);
     auto state = context.get_input(5);
@@ -470,15 +481,6 @@ static OutputVector translate_gated_delta_net_impl(const NodeContext & context, 
         auto repeats = ov::op::v0::Constant::create(ov::element::i64, {4}, std::vector<int64_t>{1, 1, repeat, 1});
         q = std::make_shared<ov::op::v0::Tile>(q, repeats);
         k = std::make_shared<ov::op::v0::Tile>(k, repeats);
-    }
-
-    if (v_is_view && v_packed_heads) {
-        // Same as l2_norm case 1
-        v = std::make_shared<ov::op::v0::Squeeze>(v, ov::op::v0::Constant::create(ov::element::i64, {1}, {0}));
-        auto v_shape = context.get_input_shape(2).to_shape();
-        std::vector<int64_t> reshape_pattern = {0, 0, (int64_t) v_shape[2], (int64_t) v_shape[3]};
-        v = std::make_shared<ov::op::v1::Reshape>(
-            v, ov::op::v0::Constant::create(ov::element::i64, {4}, reshape_pattern), true);
     }
 
     // ggml state layout (OV notation): [B, H_v, value_dim, key_dim]
@@ -615,17 +617,13 @@ OutputVector translate_paged_gated_delta_net(const NodeContext & context, const 
     return translate_gated_delta_net_impl(context, &rows);
 }
 
-OutputVector translate_recurrent_gated_delta_net_replay(const NodeContext & context, const OutputVector & banks,
-                                                       const recurrent_replay::ActiveReplayInputs & active, bool native) {
-    auto q = context.get_input(0), k = context.get_input(1);
-    const auto shape = context.get_input_shape(2);
-    auto v = process_view_input(context, 2, shape[2].get_length() * shape[3].get_length(), 3);
-    if (context.get_view_input_size(2)) {
-        v = std::make_shared<ov::op::v0::Squeeze>(v, ov::op::v0::Constant::create(ov::element::i64, {1}, {0}));
-        v = std::make_shared<ov::op::v1::Reshape>(v, ov::op::v0::Constant::create(ov::element::i64, {4},
-            std::vector<int64_t>{0, 0, shape[2].get_length(), shape[3].get_length()}), true);
-    }
-    // The replay runs on the GPU only, so q is never pre-scaled (NPU)
+OutputVector translate_recurrent_gated_delta_net_replay(const NodeContext & context,
+                                                        const OutputVector & banks,
+                                                        const recurrent_replay::ActiveReplayInputs & active,
+                                                        bool native) {
+    auto q = context.get_input(0);
+    auto k = context.get_input(1);
+    const auto v = get_gdn_value_input(context);
     Output<Node> raw_q, raw_k;
     float q_eps, k_eps;
     if (match_gdn_l2_norm(q, raw_q, q_eps) && match_gdn_l2_norm(k, raw_k, k_eps)) {
@@ -644,8 +642,8 @@ OutputVector translate_recurrent_gated_delta_net_replay(const NodeContext & cont
                 std::vector<int64_t>{0, 0, ggml_shape[2].get_length(), ggml_shape[3].get_length()}),
             true);
     };
-    return ov::recurrent_replay::build({q, k, v, banks[0], static_heads(3), static_heads(4), banks[1], banks[2],
-                                        banks[3]}, false, active, native);
+    return ov::recurrent_replay::build_gdn(
+        {q, k, v, static_heads(3), static_heads(4), banks[0], banks[1], banks[2], banks[3]}, active, native);
 }
 
 static OutputVector translate_gated_delta_net_ref(const NodeContext & context) {

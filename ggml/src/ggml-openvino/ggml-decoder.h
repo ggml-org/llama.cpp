@@ -114,37 +114,14 @@ struct ComputeParams {
 
     int cache_rs_reset_idx = -1;
     int cache_rs_reset_len = -1;
+    // A single row plan can reset multiple banks when their reset ranges agree.
     bool shared_rs_reset = true;
-    // SSM/DeltaNet models optionally clear cache_r and cache_s of certain slots in the cgraph
-    // 3: [ 18432,     4,     1,     1] RESHAPE              cache_r_l0 (reshaped)
-    //    [ 18432,     4,     1,     1]            0: NONE        cache_r_l0
-    // 4: [ 18432,     1,     1,     1] VIEW                 cache_r_l0 (reshaped) (view)
-    //    [ 18432,     4,     1,     1]            0: RESHAPE     cache_r_l0 (reshaped)
-    // 5: [ 18432,     1,     1,     1] SCALE                cache_r_l0 (reshaped) (view) (view)
-    //    [ 18432,     1,     1,     1]            0: VIEW        cache_r_l0 (reshaped) (view)
 
+    // The s_copy map lists the active rows first.
     int s_copy_active_slot_len = -1;
-    // A shared destination for whole-row convolution histories, or -2 if the destinations differ.
+    // First slot for each kind of writeback. -2 means its banks use different destinations.
     int64_t conv_history_slot_begin = -1;
     int64_t gdn_state_slot_begin = -1;
-    // SSM/DeltaNet models optionally reorder slots of state cache, to make the active slots contiguous
-    // leaf_5 is the inp->s_copy in llama-graph.cpp, eg if there are 8 slots in total and slot 3 and 7
-    // are active in the current batch, leaf_5 will be [3, 7, 5, 6, 4]
-    //  6: [     2,     1,     1,     1] VIEW                  (view)
-    //      [     2,     1,     1,     1]            0: NONE        leaf_5
-    //  7: [ 18432,     2,     1,     1] GET_ROWS             conv_states-0
-    //      [ 18432,     4,     1,     1]            0: RESHAPE     cache_r_l0 (reshaped)
-    //      [     2,     1,     1,     1]            1: VIEW         (view)
-    //  8: [     0,     1,     1,     1] VIEW                  (view)
-    //      [     2,     1,     1,     1]            0: NONE        leaf_5
-    //  9: [ 18432,     0,     1,     1] GET_ROWS             node_9
-    //      [ 18432,     4,     1,     1]            0: RESHAPE     cache_r_l0 (reshaped)
-    //      [     0,     1,     1,     1]            1: VIEW         (view)
-    // 10: [ 18432,     0,     1,     1] VIEW                 cache_r_l0 (view)
-    //      [ 18432,     4,     1,     1]            0: NONE        cache_r_l0
-    // 11: [ 18432,     0,     1,     1] CPY                  cache_r_l0 (view) (copy of )
-    //      [ 18432,     0,     1,     1]            0: GET_ROWS    node_9
-    //      [ 18432,     0,     1,     1]            1: VIEW        cache_r_l0 (view)
 
     // Runtime writeback offsets are refreshed per batch. Convolution SET_ROWS also supplies overlapping window counts and snapshot plane strides.
     struct RsWriteback {
@@ -158,11 +135,13 @@ struct ComputeParams {
     std::map<std::string, RsWriteback> rs_writebacks;
     std::map<std::string, int64_t> sampling_rows;
     std::map<std::string, int64_t> gdn_attention_rows;
+
     struct ReplayBatch {
         std::vector<int64_t> row_pairs;
         std::vector<int64_t> reset_rows;
         std::vector<int64_t> counts;
     };
+
     std::optional<ReplayBatch> replay;
     // GGML layout metadata that cannot be recovered after flattening a vision grid.
     std::map<std::string, std::vector<int64_t>> vision_shapes;

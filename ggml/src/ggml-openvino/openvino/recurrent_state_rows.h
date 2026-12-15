@@ -10,9 +10,12 @@ int64_t compact_recurrent_slot_begin(const GgmlOvDecoder & decoder);
 
 class RecurrentStateRows {
 public:
-    RecurrentStateRows(const std::shared_ptr<GgmlDecoder> & decoder, const TensorMap & tensors, ParameterVector & params,
+    RecurrentStateRows(const std::shared_ptr<GgmlDecoder> & decoder,
+                       const TensorMap & tensors,
+                       ParameterVector & params,
                        const std::set<std::string> & paged_banks);
     OutputVector translate(int index, const NodeContext & context);
+
     const std::map<std::string, Output<Node>> & updated_banks() const { return m_updated_banks; }
 
 private:
@@ -26,6 +29,7 @@ private:
         int64_t width;
         int64_t features;
     };
+
     const TensorMap & m_tensors;
     std::vector<Group> m_groups;
     std::map<int, size_t> m_nodes;

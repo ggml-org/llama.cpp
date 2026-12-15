@@ -4,14 +4,13 @@
 #include "ggml-impl.h"
 #include "recurrent_replay_fusion.h"
 
+#include <algorithm>
+#include <cstring>
+#include <limits>
 #include <openvino/op/constant.hpp>
 #include <openvino/op/parameter.hpp>
 #include <openvino/op/reshape.hpp>
 #include <openvino/op/slice.hpp>
-
-#include <algorithm>
-#include <cstring>
-#include <limits>
 #include <set>
 
 namespace ov::frontend::ggml {
@@ -32,9 +31,8 @@ bool reads_bank(const ggml_tensor * node, const ggml_tensor * bank) {
 int64_t compact_recurrent_slot_begin(const GgmlOvDecoder & decoder) {
     const auto & compute = decoder.get_compute_params();
     if (decoder.m_naive || decoder.is_static() || decoder.is_stateful() || decoder.is_splited_model() ||
-        !ggml_openvino_is_gpu() || decoder.get_model_params().has_rs_rollback ||
-        compute.replay || !decoder.get_model_inputs().count("rs_active_rows") ||
-        compute.s_copy_active_slot_len <= 0 ||
+        !ggml_openvino_is_gpu() || decoder.get_model_params().has_rs_rollback || compute.replay ||
+        !decoder.get_model_inputs().count("rs_active_rows") || compute.s_copy_active_slot_len <= 0 ||
         (compute.conv_history_slot_begin >= 0 && compute.gdn_state_slot_begin >= 0 &&
          compute.conv_history_slot_begin != compute.gdn_state_slot_begin)) {
         return -1;
@@ -46,8 +44,11 @@ int64_t compact_recurrent_slot_begin(const GgmlOvDecoder & decoder) {
     return std::max(compute.conv_history_slot_begin, compute.gdn_state_slot_begin);
 }
 
-RecurrentStateRows::RecurrentStateRows(const std::shared_ptr<GgmlDecoder> & decoder, const TensorMap & tensors,
-                                       ParameterVector & params, const std::set<std::string> & paged_banks) : m_tensors(tensors) {
+RecurrentStateRows::RecurrentStateRows(const std::shared_ptr<GgmlDecoder> & decoder,
+                                       const TensorMap & tensors,
+                                       ParameterVector & params,
+                                       const std::set<std::string> & paged_banks) :
+    m_tensors(tensors) {
     const auto actual = std::dynamic_pointer_cast<GgmlOvDecoder>(decoder);
     const auto head = actual ? compact_recurrent_slot_begin(*actual) : -1;
     if (head < 0) {
@@ -60,7 +61,8 @@ RecurrentStateRows::RecurrentStateRows(const std::shared_ptr<GgmlDecoder> & deco
     for (int i = 0; i < graph->n_nodes; ++i) {
         const auto * op = graph->nodes[i];
         const bool gdn = op->op == GGML_OP_GATED_DELTA_NET && op->op_params[0] == 1 && op->op_params[1] == 0;
-        const bool conv = op->op == GGML_OP_SSM_CONV && op->src[0]->op == GGML_OP_CONCAT && op->src[0]->op_params[0] == 0;
+        const bool conv =
+            op->op == GGML_OP_SSM_CONV && op->src[0]->op == GGML_OP_CONCAT && op->src[0]->op_params[0] == 0;
         if (!conv && !gdn) {
             continue;
         }
@@ -76,9 +78,11 @@ RecurrentStateRows::RecurrentStateRows(const std::shared_ptr<GgmlDecoder> & deco
             !ggml_is_contiguous(bank) ||
             (conv && (reads_bank(concat->src[1], bank) || width <= 0 || history->ne[0] != width ||
                       history->ne[1] * width != bank->ne[0])) ||
-            (gdn && (!ggml_is_contiguous(history) || history->ne[3] != read->ne[1] ||
-                     std::any_of(op->src, op->src + 5, [bank](const ggml_tensor * src) { return reads_bank(src, bank); }))) ||
-            read->ne[1] != compute.s_copy_active_slot_len || read->view_offs / bank->nb[1] != static_cast<size_t>(head)) {
+            (gdn &&
+             (!ggml_is_contiguous(history) || history->ne[3] != read->ne[1] ||
+              std::any_of(op->src, op->src + 5, [bank](const ggml_tensor * src) { return reads_bank(src, bank); }))) ||
+            read->ne[1] != compute.s_copy_active_slot_len ||
+            read->view_offs / bank->nb[1] != static_cast<size_t>(head)) {
             continue;
         }
         const auto name = GgmlOvDecoder::get_tensor_name(graph, bank);
@@ -107,9 +111,10 @@ RecurrentStateRows::RecurrentStateRows(const std::shared_ptr<GgmlDecoder> & deco
             if (GgmlOvDecoder::is_recurrent_cache_reset(node) && node->view_src == bank) {
                 float value;
                 std::memcpy(&value, node->op_params, sizeof(value));
-                complete = !reset && read_index < 0 && value == 0 &&
-                           (compute.cache_rs_reset_len == 0 || node->view_offs == compute.cache_rs_reset_idx * bank->nb[1]) &&
-                           ggml_nbytes(node) == compute.cache_rs_reset_len * bank->nb[1];
+                complete =
+                    !reset && read_index < 0 && value == 0 &&
+                    (compute.cache_rs_reset_len == 0 || node->view_offs == compute.cache_rs_reset_idx * bank->nb[1]) &&
+                    ggml_nbytes(node) == compute.cache_rs_reset_len * bank->nb[1];
                 reset = true;
                 copies.push_back(j);
             } else if (GgmlOvDecoder::is_rs_cache_gather(node) && node->src[1]->src[0] == row_map) {
@@ -126,8 +131,8 @@ RecurrentStateRows::RecurrentStateRows(const std::shared_ptr<GgmlDecoder> & deco
                                dst->ne[0] == bank->ne[0] && dst->nb[1] == bank->nb[1] &&
                                dst->view_offs == read->view_offs && dst->ne[1] == read->ne[1];
                     if (conv_write) {
-                        complete &= src->ne[0] == width && src->ne[1] == history->ne[1] &&
-                                    src->ne[2] == read->ne[1] && src->view_offs == (concat->ne[0] - width) * concat->nb[0];
+                        complete &= src->ne[0] == width && src->ne[1] == history->ne[1] && src->ne[2] == read->ne[1] &&
+                                    src->view_offs == (concat->ne[0] - width) * concat->nb[0];
                     } else {
                         complete &= ggml_are_same_shape(src, history) && ggml_is_contiguous(src) &&
                                     src->view_offs == ggml_nbytes(op) - ggml_nbytes(history);
@@ -140,8 +145,8 @@ RecurrentStateRows::RecurrentStateRows(const std::shared_ptr<GgmlDecoder> & deco
                                ggml_nbytes(src) == ggml_nbytes(dst);
                     if (complete && dst->ne[1] > 0) {
                         const size_t offset = src == from ? 0 : src->view_offs;
-                        complete = offset == moved_rows * bank->nb[1] &&
-                                   dst->view_offs == (head + moved_rows) * bank->nb[1];
+                        complete =
+                            offset == moved_rows * bank->nb[1] && dst->view_offs == (head + moved_rows) * bank->nb[1];
                         moved_rows += dst->ne[1];
                     }
                 }
@@ -185,11 +190,13 @@ OutputVector RecurrentStateRows::translate(int index, const NodeContext & contex
         auto vector = [](const std::vector<int64_t> & values) {
             return Constant::create(element::i64, {values.size()}, values);
         };
-        const Output<Node> state = group.concat_name.empty() ? context.get_input(0) :
-            std::make_shared<ov::op::v8::Slice>(m_tensors.at(group.concat_name), vector({-group.width}),
-                vector({std::numeric_limits<int64_t>::max()}), vector({1}), vector({3}));
-        m_updated_banks[group.bank_name] = std::make_shared<ov::op::v1::Reshape>(
-            state, vector({1, 1, -1, group.features}), false);
+        const Output<Node> state = group.concat_name.empty() ?
+                                       context.get_input(0) :
+                                       std::make_shared<ov::op::v8::Slice>(
+                                           m_tensors.at(group.concat_name), vector({-group.width}),
+                                           vector({std::numeric_limits<int64_t>::max()}), vector({1}), vector({3}));
+        m_updated_banks[group.bank_name] =
+            std::make_shared<ov::op::v1::Reshape>(state, vector({1, 1, -1, group.features}), false);
     }
     return OutputVector(context.get_output_names().size(), group.bank);
 }

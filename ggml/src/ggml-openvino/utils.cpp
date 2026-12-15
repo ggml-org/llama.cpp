@@ -11,8 +11,8 @@
 #include "openvino/frontend.h"
 #include "openvino/input_model.h"
 #include "openvino/paged_gdn_fusion.h"
-#include "openvino/recurrent_state_rows.h"
 #include "openvino/recurrent_replay_fusion.h"
+#include "openvino/recurrent_state_rows.h"
 
 #include <algorithm>
 #include <atomic>
@@ -461,8 +461,7 @@ static bool compiled_model_matches_graph(const ov::CompiledModel & model,
             const auto * bank = decoder.get_input_ggml_tensor(name);
             auto shape = GgmlOvDecoder::get_shape(bank);
             shape[2] = active;
-            if (!GgmlOvDecoder::is_recurrent_cache(bank) ||
-                !ggml_is_contiguous(bank) ||
+            if (!GgmlOvDecoder::is_recurrent_cache(bank) || !ggml_is_contiguous(bank) ||
                 port.get_element_type() != GgmlOvDecoder::get_ov_type(bank) ||
                 !port.get_partial_shape().compatible(ov::PartialShape(shape))) {
                 return false;
@@ -498,9 +497,7 @@ static bool compiled_model_matches_graph(const ov::CompiledModel & model,
         auto expected_shape = GgmlOvDecoder::get_shape(tensor);
         if (!prefix.empty()) {
             const size_t active = compact_bank_row_count(decoder);
-            if (active == 0 ||
-                !GgmlOvDecoder::is_recurrent_cache(tensor) ||
-                !ggml_is_contiguous(tensor)) {
+            if (active == 0 || !GgmlOvDecoder::is_recurrent_cache(tensor) || !ggml_is_contiguous(tensor)) {
                 return false;
             }
             expected_shape[2] = active;
@@ -1399,6 +1396,7 @@ struct RecurrentRowPlan {
         size_t destination;
         size_t count;
     };
+
     static constexpr size_t scratch_row = std::numeric_limits<size_t>::max();
     std::vector<Span> sources;
     std::vector<Span> moves;
@@ -1522,7 +1520,8 @@ private:
 RecurrentRowPlan make_ordinary_recurrent_row_plan(const GgmlOvDecoder & decoder, int64_t head, int64_t active) {
     const auto & params = decoder.get_compute_params();
     const auto * row_map = decoder.get_input_ggml_tensor("rs_active_rows");
-    OPENVINO_ASSERT(row_map->type == GGML_TYPE_I32 && ggml_is_contiguous(row_map), "Invalid recurrent row map type or layout");
+    OPENVINO_ASSERT(row_map->type == GGML_TYPE_I32 && ggml_is_contiguous(row_map),
+                    "Invalid recurrent row map type or layout");
     const auto * copy = static_cast<const int32_t *>(row_map->data);
     const auto count = ggml_nelements(row_map);
     OPENVINO_ASSERT(copy && head >= 0 && active >= 0 && active <= count, "Invalid recurrent row map");
@@ -1551,7 +1550,7 @@ RecurrentRowPlan make_compact_bank_row_plan(const GgmlOvDecoder & decoder) {
         return {replay.row_pairs, replay.counts.size(), replay.reset_rows};
     }
     return make_ordinary_recurrent_row_plan(decoder, ov::frontend::ggml::compact_recurrent_slot_begin(decoder),
-                                           params.s_copy_active_slot_len);
+                                            params.s_copy_active_slot_len);
 }
 
 struct RecurrentRowInput {
@@ -1565,11 +1564,14 @@ bool can_bind_remote_recurrent_rows(const ggml_tensor * bank, const std::string 
            ggml_openvino_get_clEnqueueMemcpyINTEL() && ggml_openvino_get_clEnqueueMemFillINTEL();
 }
 
-ov::Tensor bind_recurrent_bank_rows(const GgmlOvDecoder & decoder, GgmlOvDecoder::ov_port_binding & binding,
-                                    const ggml_tensor * bank, const RecurrentRowPlan & plan, bool remote,
+ov::Tensor bind_recurrent_bank_rows(const GgmlOvDecoder & decoder,
+                                    GgmlOvDecoder::ov_port_binding & binding,
+                                    const ggml_tensor * bank,
+                                    const RecurrentRowPlan & plan,
+                                    bool remote,
                                     std::optional<size_t> first) {
-    OPENVINO_ASSERT(bank->data && bank->type == GGML_TYPE_F32 &&
-                        ggml_is_contiguous(bank) && plan.required_slots <= static_cast<size_t>(bank->ne[1]),
+    OPENVINO_ASSERT(bank->data && bank->type == GGML_TYPE_F32 && ggml_is_contiguous(bank) &&
+                        plan.required_slots <= static_cast<size_t>(bank->ne[1]),
                     "Invalid GGML bank for replay: ", bank->name);
     auto shape = GgmlOvDecoder::get_shape(bank);
     shape[2] = plan.count;
@@ -1590,7 +1592,8 @@ ov::Tensor bind_recurrent_bank_rows(const GgmlOvDecoder & decoder, GgmlOvDecoder
 }
 
 void prepare_host_recurrent_rows(const std::vector<std::pair<ggml_tensor *, ov::Tensor>> & outputs,
-                                 const std::vector<RecurrentRowInput> & inputs, const RecurrentRowPlan & plan) {
+                                 const std::vector<RecurrentRowInput> & inputs,
+                                 const RecurrentRowPlan & plan) {
     for (const auto & [bank, tensor] : outputs) {
         for (const auto row : plan.resets) {
             ggml_backend_tensor_memset(bank, 0, row * bank->nb[1], bank->nb[1]);
@@ -1598,8 +1601,8 @@ void prepare_host_recurrent_rows(const std::vector<std::pair<ggml_tensor *, ov::
     }
     for (const auto & [staged, bank] : inputs) {
         for (const auto & span : plan.sources) {
-            ggml_backend_tensor_get(bank, staged + span.destination * bank->nb[1],
-                                    span.source * bank->nb[1], span.count * bank->nb[1]);
+            ggml_backend_tensor_get(bank, staged + span.destination * bank->nb[1], span.source * bank->nb[1],
+                                    span.count * bank->nb[1]);
         }
     }
     std::vector<char> staging, cycle;
@@ -1628,8 +1631,10 @@ void check_recurrent_enqueue(cl_command_queue queue, cl_int status) {
     }
 }
 
-char * recurrent_move_scratch(GgmlOvDecoder & decoder, const std::vector<const ggml_tensor *> & banks,
-                              const RecurrentRowPlan & plan, const char * key) {
+char * recurrent_move_scratch(GgmlOvDecoder & decoder,
+                              const std::vector<const ggml_tensor *> & banks,
+                              const RecurrentRowPlan & plan,
+                              const char * key) {
     if (!plan.saves_cycle_row) {
         return nullptr;
     }
@@ -1646,8 +1651,11 @@ char * recurrent_move_scratch(GgmlOvDecoder & decoder, const std::vector<const g
     return static_cast<char *>(tensor.get());
 }
 
-void prepare_recurrent_bank_rows(const std::vector<const ggml_tensor *> & banks, const std::vector<RecurrentRowInput> & inputs,
-                                 const RecurrentRowPlan & plan, char * move_scratch, const std::string & device) {
+void prepare_recurrent_bank_rows(const std::vector<const ggml_tensor *> & banks,
+                                 const std::vector<RecurrentRowInput> & inputs,
+                                 const RecurrentRowPlan & plan,
+                                 char * move_scratch,
+                                 const std::string & device) {
     if (plan.resets.empty() && inputs.empty() && plan.moves.empty()) {
         return;
     }
@@ -1661,7 +1669,8 @@ void prepare_recurrent_bank_rows(const std::vector<const ggml_tensor *> & banks,
             auto * data = static_cast<char *>(bank->data);
             const size_t bytes = bank->nb[1];
             for (const auto row : plan.resets) {
-                check_recurrent_enqueue(queue, fill(queue, data + row * bytes, &zero, sizeof(zero), bytes, 0, nullptr, nullptr));
+                check_recurrent_enqueue(
+                    queue, fill(queue, data + row * bytes, &zero, sizeof(zero), bytes, 0, nullptr, nullptr));
             }
         }
     }
@@ -1669,8 +1678,8 @@ void prepare_recurrent_bank_rows(const std::vector<const ggml_tensor *> & banks,
         const auto * source = static_cast<const char *>(bank->data);
         const size_t bytes = bank->nb[1];
         for (const auto & span : plan.sources) {
-            check_recurrent_enqueue(queue, copy(queue, CL_FALSE, staged + span.destination * bytes, source + span.source * bytes,
-                                             span.count * bytes, 0, nullptr, nullptr));
+            check_recurrent_enqueue(queue, copy(queue, CL_FALSE, staged + span.destination * bytes,
+                                                source + span.source * bytes, span.count * bytes, 0, nullptr, nullptr));
         }
     }
     if (!plan.moves.empty()) {
@@ -1678,9 +1687,12 @@ void prepare_recurrent_bank_rows(const std::vector<const ggml_tensor *> & banks,
             auto * data = static_cast<char *>(bank->data);
             const size_t bytes = bank->nb[1];
             for (const auto & move : plan.moves) {
-                auto * source = move.source == RecurrentRowPlan::scratch_row ? move_scratch : data + move.source * bytes;
-                auto * target = move.destination == RecurrentRowPlan::scratch_row ? move_scratch : data + move.destination * bytes;
-                check_recurrent_enqueue(queue, copy(queue, CL_FALSE, target, source, move.count * bytes, 0, nullptr, nullptr));
+                auto * source =
+                    move.source == RecurrentRowPlan::scratch_row ? move_scratch : data + move.source * bytes;
+                auto * target =
+                    move.destination == RecurrentRowPlan::scratch_row ? move_scratch : data + move.destination * bytes;
+                check_recurrent_enqueue(queue,
+                                        copy(queue, CL_FALSE, target, source, move.count * bytes, 0, nullptr, nullptr));
             }
         }
     }
@@ -2186,7 +2198,8 @@ enum ggml_status ov_graph_compute_dynamic(ggml_cgraph * cgraph, const std::share
                 shared_model = compiled_model;
             }  // end non-imported (compile) path
 
-            entry->paged_gdn_banks = ov::frontend::ggml::get_paged_gdn_banks(*ggml_decoder, ov_input_names, ov_output_names);
+            entry->paged_gdn_banks =
+                ov::frontend::ggml::get_paged_gdn_banks(*ggml_decoder, ov_input_names, ov_output_names);
             entry->ptr = ggml_decoder;
             entry->shared_key = shared_key;
             if (!shared_key.empty() && shared_it == shared_cache->graphs.end()) {
@@ -2328,7 +2341,8 @@ enum ggml_status ov_graph_compute_dynamic(ggml_cgraph * cgraph, const std::share
             const auto prefix = get_compact_bank_output_prefix(name);
             const bool compact_rows = !prefix.empty();
             const auto & model_outputs = ggml_decoder->get_model_outputs();
-            auto model_output_it = prefix.empty() ? model_outputs.find(name) : model_outputs.find(name.substr(prefix.size()));
+            auto model_output_it =
+                prefix.empty() ? model_outputs.find(name) : model_outputs.find(name.substr(prefix.size()));
             if (model_output_it == model_outputs.end()) {
                 OPENVINO_ASSERT(prefix.empty(), "Missing GGML replay bank for ", name);
                 continue;
@@ -2346,7 +2360,8 @@ enum ggml_status ov_graph_compute_dynamic(ggml_cgraph * cgraph, const std::share
                 }
                 OPENVINO_ASSERT(!inactive, "Missing storage for replay bank ", name);
                 const bool remote = can_bind_remote_recurrent_rows(ggml_tensor, device);
-                output_tensor = bind_recurrent_bank_rows(*ggml_decoder, binding, ggml_tensor, plan, remote, plan.destination);
+                output_tensor =
+                    bind_recurrent_bank_rows(*ggml_decoder, binding, ggml_tensor, plan, remote, plan.destination);
                 if (remote) {
                     compact_banks.push_back(ggml_tensor);
                 } else {
@@ -2424,23 +2439,28 @@ enum ggml_status ov_graph_compute_dynamic(ggml_cgraph * cgraph, const std::share
                 ov::frontend::ggml::prepare_paged_gdn_banks(*ggml_decoder, paged.names);
             }
         }
-        auto * paged_scratch = paged_row_plan ?
-            recurrent_move_scratch(*ggml_decoder, paged_banks, *paged_row_plan, "__ggml_paged_gdn_move_scratch") : nullptr;
-        auto * compact_scratch = compact_row_plan && !compact_banks.empty() ?
-            recurrent_move_scratch(*ggml_decoder, compact_banks, *compact_row_plan, "__ggml_replay_move_scratch") : nullptr;
+        auto * paged_scratch = paged_row_plan ? recurrent_move_scratch(*ggml_decoder, paged_banks, *paged_row_plan,
+                                                                       "__ggml_paged_gdn_move_scratch") :
+                                                nullptr;
+        auto * compact_scratch =
+            compact_row_plan && !compact_banks.empty() ?
+                recurrent_move_scratch(*ggml_decoder, compact_banks, *compact_row_plan, "__ggml_replay_move_scratch") :
+                nullptr;
         // The shared in-order queue applies resets, input copies and row moves before inference.
         if (paged_row_plan) {
             prepare_recurrent_bank_rows(paged_banks, {}, *paged_row_plan, paged_scratch, device);
         }
         if (compact_row_plan && !compact_banks.empty()) {
-            prepare_recurrent_bank_rows(compact_banks, compact_staged_inputs, *compact_row_plan, compact_scratch, device);
+            prepare_recurrent_bank_rows(compact_banks, compact_staged_inputs, *compact_row_plan, compact_scratch,
+                                        device);
         }
         const auto ov_raw_infer_start = ggml_time_us();
         try {
             infer_request->infer();
         } catch (const std::exception & e) {
-            if (paged_row_plan || (!compact_banks.empty() && (!compact_row_plan->resets.empty() || !compact_staged_inputs.empty() ||
-                                                       !compact_row_plan->moves.empty()))) {
+            if (paged_row_plan ||
+                (!compact_banks.empty() && (!compact_row_plan->resets.empty() || !compact_staged_inputs.empty() ||
+                                            !compact_row_plan->moves.empty()))) {
                 clFinish(ggml_openvino_get_cl_queue(device));
             }
             if (ggml_openvino_getenv_int("GGML_OPENVINO_DIAG_GRAPH_IO")) {
@@ -2460,8 +2480,7 @@ enum ggml_status ov_graph_compute_dynamic(ggml_cgraph * cgraph, const std::share
         for (const auto & [bank, updated] : compact_host_outputs) {
             const size_t expected = compact_row_plan->count * bank->nb[1];
             OPENVINO_ASSERT(updated.get_byte_size() == expected, "Invalid compact output size for ", bank->name);
-            ggml_backend_tensor_set(bank, updated.data(), compact_row_plan->destination * bank->nb[1],
-                                    expected);
+            ggml_backend_tensor_set(bank, updated.data(), compact_row_plan->destination * bank->nb[1], expected);
         }
         infer_end_time = ggml_time_us();
         for (const auto & out : staged_outputs) {
@@ -2495,9 +2514,11 @@ enum ggml_status ov_graph_compute_dynamic(ggml_cgraph * cgraph, const std::share
             }
             GGML_LOG_INFO("  - Graph inference time: %.3f ms \n", (infer_end_time - compile_end_time) / 1000.0);
             GGML_LOG_INFO("    - Tensor binding time: %.3f ms \n", (prepare_start - bind_start) / 1000.0);
-            GGML_LOG_INFO("    - Recurrent preparation time: %.3f ms \n", (ov_raw_infer_start - prepare_start) / 1000.0);
+            GGML_LOG_INFO("    - Recurrent preparation time: %.3f ms \n",
+                          (ov_raw_infer_start - prepare_start) / 1000.0);
             GGML_LOG_INFO("    - OV raw infer time: %.3f ms \n", (ov_raw_infer_end - ov_raw_infer_start) / 1000.0);
-            GGML_LOG_INFO("    - Recurrent host writeback time: %.3f ms \n", (infer_end_time - ov_raw_infer_end) / 1000.0);
+            GGML_LOG_INFO("    - Recurrent host writeback time: %.3f ms \n",
+                          (infer_end_time - ov_raw_infer_end) / 1000.0);
         }
     }
 

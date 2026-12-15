@@ -6,11 +6,10 @@
 #include "op_table.h"
 #include "utils.h"
 
+#include <array>
 #include <openvino/op/constant.hpp>
 #include <openvino/op/parameter.hpp>
 #include <openvino/op/reshape.hpp>
-
-#include <array>
 
 namespace ov::frontend::ggml {
 namespace {
@@ -24,7 +23,7 @@ const ggml_tensor * cache_root(const ggml_tensor * node) {
 
 bool standalone_replay_op_supported(bool conv) {
 #ifdef GGML_OPENVINO_STANDALONE_REPLAY_DEV_OPS
-    if (!ggml_openvino_standalone_replay_enabled()) {
+    if (!ggml_openvino_getenv_int("GGML_OPENVINO_STANDALONE_REPLAY", 1)) {
         return false;
     }
     static const auto supported = [] {
@@ -38,15 +37,17 @@ bool standalone_replay_op_supported(bool conv) {
             const auto f32 = element::f32;
             std::shared_ptr<Node> node;
             if (convolution) {
-                node = std::make_shared<ov::op::internal::CausalConv1DReplay>(OutputVector{
-                    param(f32, {1, -1, -1, 128}), param(f32, {1, 1, 128, 4}), param(f32, {1, -1, 6, 128}),
-                    param(element::i64, {-1}), param(element::boolean, {})});
+                node = std::make_shared<ov::op::internal::CausalConv1DReplay>(
+                    OutputVector{param(f32, {1, -1, -1, 128}), param(f32, {1, 1, 128, 4}), param(f32, {1, -1, 6, 128}),
+                                 param(element::i64, {-1}), param(element::boolean, {})});
             } else {
-                node = std::make_shared<ov::op::internal::GatedDeltaNetReplay>(OutputVector{
-                    param(f32, {-1, -1, 1, 128}), param(f32, {-1, -1, 1, 128}), param(f32, {-1, -1, 2, 128}),
-                    param(f32, {-1, 2, 128, 128}), param(f32, {-1, -1, 2, 1}), param(f32, {-1, -1, 2, 1}),
-                    param(f32, {-1, 3, 1, 128}), param(f32, {-1, 3, 2, 128}), param(f32, {-1, 3, 2, 1}),
-                    param(f32, {-1, 3, 2, 1}), param(element::i64, {-1}), param(element::boolean, {})}, false);
+                node = std::make_shared<ov::op::internal::GatedDeltaNetReplay>(
+                    OutputVector{param(f32, {-1, -1, 1, 128}), param(f32, {-1, -1, 1, 128}),
+                                 param(f32, {-1, -1, 2, 128}), param(f32, {-1, 2, 128, 128}),
+                                 param(f32, {-1, -1, 2, 1}), param(f32, {-1, -1, 2, 1}), param(f32, {-1, 3, 1, 128}),
+                                 param(f32, {-1, 3, 2, 128}), param(f32, {-1, 3, 2, 1}), param(f32, {-1, 3, 2, 1}),
+                                 param(element::i64, {-1}), param(element::boolean, {})},
+                    false);
             }
             auto model = std::make_shared<Model>(node->outputs(), parameters);
             try {
@@ -244,26 +245,27 @@ OutputVector RecurrentReplayFusion::translate(int index, const NodeContext & con
         FRONT_END_OP_CONVERSION_CHECK(ov::is_type<v0::Parameter>(source),
                                       "Replay banks require writable Parameter storage");
         const auto name = std::string(replay_bank_input_prefix) + GgmlOvDecoder::get_tensor_name(m_graph, bank);
-        auto active_bank = std::make_shared<v0::Parameter>(input.get_element_type(), PartialShape{1, 1, -1, bank->ne[0]});
+        auto active_bank =
+            std::make_shared<v0::Parameter>(input.get_element_type(), PartialShape{1, 1, -1, bank->ne[0]});
         active_bank->set_friendly_name(name);
         active_bank->output(0).get_tensor().set_names({name});
         params.push_back(active_bank);
         banks.push_back(active_bank);
     }
     const recurrent_replay::ActiveReplayInputs active{context.get_input("rs_replay_counts"),
-                                                     context.get_input("rs_replay_keep")};
+                                                      context.get_input("rs_replay_keep")};
     if (group.conv) {
         auto x = bank_input(group.current);
         const auto history = m_graph->nodes[index]->src[1]->ne[0] - 1;
         auto pattern =
             v0::Constant::create(element::i64, Shape{4}, std::vector<int64_t>{1, 1, group.current->ne[0], history + 1});
         auto weights = std::make_shared<v1::Reshape>(context.get_input(1), pattern, false);
-        auto replay = ov::recurrent_replay::build({banks[0], x, weights}, true, active, native);
-        m_updated_banks[GgmlOvDecoder::get_tensor_name(m_graph, group.banks[0])] = {replay[1], replay_cache_rows_prefix};
+        auto replay = ov::recurrent_replay::build_conv(banks[0], x, weights, active, native);
+        m_updated_banks[GgmlOvDecoder::get_tensor_name(m_graph, group.banks[0])] = {replay[1],
+                                                                                    replay_cache_rows_prefix};
         return {replay[0]};
     }
-    auto outputs = op::translate_recurrent_gated_delta_net_replay(
-        context, banks, active, native);
+    auto outputs = op::translate_recurrent_gated_delta_net_replay(context, banks, active, native);
     for (size_t i = 0; i < group.banks.size(); ++i) {
         const auto prefix = i == 0 && native ? replay_state_rows_prefix : replay_cache_rows_prefix;
         m_updated_banks[GgmlOvDecoder::get_tensor_name(m_graph, group.banks[i])] = {outputs[i + 1], prefix};
