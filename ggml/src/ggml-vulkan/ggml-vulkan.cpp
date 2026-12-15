@@ -4327,8 +4327,8 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         }
     }
 
-    // The largest select pipeline uses 512 histogram bins, 128 key/index pairs and
-    // one pair of counters per subgroup, well within the 16 KiB shared memory minimum.
+    // The largest select pipeline fits in 16 KiB of shared memory.
+    // The prefix scans require full subgroups of the requested size.
     {
         const auto & limits = device->properties.limits;
         const uint32_t sg = device->subgroup_size;
@@ -13616,9 +13616,17 @@ void ggml_vk_argsort(ggml_backend_vk_context * ctx, vk_context& subctx, const gg
     }
 }
 
-static constexpr uint32_t topk_tile_width     = 8192;
-static constexpr uint32_t topk_max_candidates = 8192; // 64 KiB of key/index pairs per row
-static constexpr uint32_t topk_sparse_ratio   = 32;
+static constexpr uint32_t topk_tile_width       = 8192;
+static constexpr uint32_t topk_max_candidates   = 8192; // 64 KiB of key/index pairs per row
+static constexpr uint32_t topk_sparse_ratio     = 32;
+static constexpr uint32_t topk_tall_rows        = 128;
+static constexpr uint32_t topk_uma_refine_ratio = 128;
+
+// Intel UMA shares the row and k cutoffs for skipping the merge and using a finer histogram.
+static constexpr uint32_t topk_intel_min_rows        = 16;
+static constexpr uint32_t topk_intel_min_k           = 1024;
+static constexpr uint32_t topk_intel_max_input_elems = (8u << 20) / sizeof(float);
+static constexpr uint32_t topk_intel_wide_ratio      = 24;
 
 static uint32_t ggml_vk_topk_tiles(const vk_device & device, uint32_t ncols, uint32_t nrows, uint32_t k, bool small_tiles) {
     // A tile writes k pairs. Consider splitting only if four tiles fit the merge budget.
@@ -13635,36 +13643,36 @@ static uint32_t ggml_vk_topk_tiles(const vk_device & device, uint32_t ncols, uin
     if (nrows > max_rows || (nrows > 4 && k > ncols / topk_sparse_ratio)) {
         return 1;
     }
-    // On Intel UMA, independent rows avoid a large merge for inputs up to
-    // 8 MiB. Larger inputs still benefit from parallelizing within each row.
-    constexpr uint32_t max_row_elements = (8u << 20) / sizeof(float);
-    if (device->vendor_id == VK_VENDOR_ID_INTEL && device->uma && nrows >= 16 &&
-        k >= 1024 && ncols <= max_row_elements / nrows) {
+
+    // On Arc 140T, skipping the merge helped up to 8 MiB. Larger inputs still benefit from tiling.
+    if (device->vendor_id == VK_VENDOR_ID_INTEL && device->uma && nrows >= topk_intel_min_rows &&
+        k >= topk_intel_min_k && ncols <= topk_intel_max_input_elems / nrows) {
         return 1;
     }
-    // With no core count, allow a large merge if scratch traffic costs less than a third of an input pass.
+
+    // Without a core count, allow a large merge if scratch traffic is at most a third of an input pass.
     const uint32_t candidates = tiles * k;
     const bool enough_rows = nrows >= cores - cores / 4;
     if (candidates >= topk_max_candidates / 2 && enough_rows &&
         (device->shader_core_count || 12 * candidates > ncols)) {
         return 1;
     }
-    // Near the merge budget, cap the number of tiles instead of switching
-    // straight to one group per row. Masked rows still benefit from a split.
-    if (device->vendor_id == VK_VENDOR_ID_NVIDIA && enough_rows &&
-        candidates >= 3 * topk_max_candidates / 8) {
+
+    // On NVIDIA, keep some parallelism for masked rows while limiting merge traffic.
+    constexpr uint32_t nvidia_merge_threshold = 3 * topk_max_candidates / 8;
+    if (device->vendor_id == VK_VENDOR_ID_NVIDIA && enough_rows && candidates >= nvidia_merge_threshold) {
         return 3;
     }
     return tiles;
 }
 
 static vk_pipeline ggml_vk_topk_row_pipeline(const vk_device & device, uint32_t ncols, uint32_t nrows, uint32_t k) {
-    // Preserve the smaller workgroups used for tall inputs.
-    if (k == 1 && nrows < 128 && device->pipeline_topk_max) {
+    // Only Intel UMA registers the max and wide variants. Tall inputs can use smaller workgroups.
+    if (k == 1 && nrows < topk_tall_rows && device->pipeline_topk_max) {
         return device->pipeline_topk_max;
     }
-    // Use a finer first histogram for wide, moderately sparse rows on Intel UMA.
-    if (device->pipeline_topk_wide && nrows >= 16 && k >= 1024 && k <= ncols / 24) {
+    if (device->pipeline_topk_wide && nrows >= topk_intel_min_rows &&
+        k >= topk_intel_min_k && k <= ncols / topk_intel_wide_ratio) {
         return device->pipeline_topk_wide;
     }
     // Keep the sparse probe in a separate pipeline for latency-sensitive rows.
@@ -13672,21 +13680,24 @@ static vk_pipeline ggml_vk_topk_row_pipeline(const vk_device & device, uint32_t 
         return device->pipeline_topk_sparse;
     }
 
-    const bool many_rows = nrows >= 128 && nrows >= CEIL_DIV(ncols, 256u) && ncols >= topk_tile_width;
-    // On unified memory, prefer shorter per-thread scans unless the selection is very sparse.
-    const uint32_t refine_ratio = device->uma ? 128 : topk_sparse_ratio;
+    // On UMA, reserve the larger refinement histogram for sparser selections.
+    const bool many_rows = nrows >= topk_tall_rows && nrows >= CEIL_DIV(ncols, 256u) && ncols >= topk_tile_width;
+    const uint32_t refine_ratio = device->uma ? topk_uma_refine_ratio : topk_sparse_ratio;
     if (many_rows && k > 1 && k <= ncols / refine_ratio) {
         return device->pipeline_topk_refine;
     }
 
-    if (device->vendor_id == VK_VENDOR_ID_NVIDIA && k > 1 && nrows >= 8) {
-        // A full workgroup can probe these rows with a single key per lane.
-        if (ncols > 512 && ncols <= 1024 && k >= 32 && nrows <= 16) {
+    constexpr uint32_t nvidia_probe_min_rows = 8;
+    constexpr uint32_t nvidia_probe_max_rows = 16;
+    constexpr uint32_t nvidia_probe_min_k    = 32;
+    if (device->vendor_id == VK_VENDOR_ID_NVIDIA && k > 1 && nrows >= nvidia_probe_min_rows) {
+        // A 1024-thread workgroup can probe these rows with one key per lane.
+        if (ncols > 512 && ncols <= 1024 && k >= nvidia_probe_min_k && nrows <= nvidia_probe_max_rows) {
             return device->pipeline_topk_sparse;
         }
-        // Use an intermediate block size before switching to 256 threads.
+        // Delay the switch from 512 to 256 threads for the wider rows.
         if (ncols > topk_tile_width / 2 && ncols <= topk_tile_width &&
-            nrows >= 64 && nrows < 128 && device->pipeline_topk_select[1]) {
+            nrows >= 64 && nrows < topk_tall_rows && device->pipeline_topk_select[1]) {
             return device->pipeline_topk_select[1];
         }
     }
@@ -13695,7 +13706,7 @@ static vk_pipeline ggml_vk_topk_row_pipeline(const vk_device & device, uint32_t 
     uint32_t block = 2;
     if (many_rows && k > ncols / topk_sparse_ratio) {
         block = 1;
-    } else if (ncols <= 256 || (ncols <= topk_tile_width && nrows >= (narrow ? 128u : 64u))) {
+    } else if (ncols <= 256 || (ncols <= topk_tile_width && nrows >= (narrow ? topk_tall_rows : 64u))) {
         block = 0;
     } else if (narrow && nrows >= 16) {
         block = 1;
