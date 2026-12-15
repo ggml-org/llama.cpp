@@ -12,6 +12,8 @@ layout(constant_id = 0) const int BLOCK_SIZE = 1024;
 layout(constant_id = 1) const int SUBGROUP_SIZE = 32;
 layout(constant_id = 2) const int SUBGROUP_SIZE_LOG2 = 5;
 layout(constant_id = 3) const int VALUES_PER_THREAD = 1;
+// Size of dst_row. It holds the k results, and one value per invocation for k == 1.
+layout(constant_id = 4) const int DST_VALUES = 1024;
 
 layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
 
@@ -38,7 +40,7 @@ const int NUM_SUBGROUPS = BLOCK_SIZE / SUBGROUP_SIZE;
 const int NUM_PARTIALS = BLOCK_VALUES / SUBGROUP_SIZE;
 
 // pairs of (gid, value)
-shared ivec2 dst_row[BLOCK_VALUES];
+shared ivec2 dst_row[DST_VALUES];
 
 shared int counts[SUBGROUP_SIZE];
 shared int sh_min_idx;
@@ -79,7 +81,8 @@ void scan_partials(const int n) {
 void topk(const uint row) {
     const int tid = int(gl_LocalInvocationID.x);
 
-    // initialize indices
+    // This invocation's values as pairs of (gid, value), kept in registers.
+    ivec2 v[VALUES_PER_THREAD];
     [[unroll]] for (int j = 0; j < VALUES_PER_THREAD; ++j) {
         const int idx = tid + j * BLOCK_SIZE;
         const uint gid = gl_WorkGroupID.x * BLOCK_VALUES + idx;
@@ -92,31 +95,35 @@ void topk(const uint row) {
                 if (isnan(a)) {
                     a = uintBitsToFloat(0xFF800000);
                 }
-                dst_row[idx] = ivec2(gid, floatBitsToInt(a));
+                v[j] = ivec2(gid, floatBitsToInt(a));
             } else {
                 const uint row_offset = row * p.ncols_input;
-                dst_row[idx] = data_s[row_offset + gid];
+                v[j] = data_s[row_offset + gid];
             }
         } else {
-            dst_row[idx] = ivec2(p.orig_ncols, 0xFF800000); // -inf
+            v[j] = ivec2(p.orig_ncols, 0xFF800000); // -inf
         }
     }
-    barrier();
 
     if (p.k == 1) {
-        // Fast path for single output - just do a max reduction
-        [[unroll]] for (int s = BLOCK_VALUES / 2; s >= 1; s /= 2) {
-            [[unroll]] for (int j = 0; j < VALUES_PER_THREAD; ++j) {
-                const int idx = tid + j * BLOCK_SIZE;
-                if (idx < s) {
-                    ivec2 a = dst_row[idx];
-                    ivec2 b = dst_row[idx + s];
-                    // compare as floats: the bit patterns of negative values
-                    // order the other way as integers
-                    if (a.x >= p.orig_ncols ||
-                        b.x < p.orig_ncols && intBitsToFloat(b.y) > intBitsToFloat(a.y)) {
-                        dst_row[idx] = b;
-                    }
+        // Fast path for single output: each invocation takes the max of its own values, then a max reduction over the invocations.
+        // Compare as floats: the bit patterns of negative values order the other way as integers.
+        ivec2 best = v[0];
+        [[unroll]] for (int j = 1; j < VALUES_PER_THREAD; ++j) {
+            if (best.x >= p.orig_ncols ||
+                v[j].x < p.orig_ncols && intBitsToFloat(v[j].y) > intBitsToFloat(best.y)) {
+                best = v[j];
+            }
+        }
+        dst_row[tid] = best;
+        barrier();
+        [[unroll]] for (int s = BLOCK_SIZE / 2; s >= 1; s /= 2) {
+            if (tid < s) {
+                ivec2 a = dst_row[tid];
+                ivec2 b = dst_row[tid + s];
+                if (a.x >= p.orig_ncols ||
+                    b.x < p.orig_ncols && intBitsToFloat(b.y) > intBitsToFloat(a.y)) {
+                    dst_row[tid] = b;
                 }
             }
             barrier();
@@ -129,12 +136,9 @@ void topk(const uint row) {
         // largest value is in the middle of one of thee ranges then repeat
         // and split again.
 
-        // This invocation's values and their remapped keys, kept in registers
-        // for the search and the compaction.
-        ivec2 v[VALUES_PER_THREAD];
+        // The remapped keys of this invocation's values, kept in registers for the search and the compaction.
         uint fy[VALUES_PER_THREAD];
         [[unroll]] for (int j = 0; j < VALUES_PER_THREAD; ++j) {
-            v[j] = dst_row[tid + j * BLOCK_SIZE];
             fy[j] = f2ui(intBitsToFloat(v[j].y));
         }
 
