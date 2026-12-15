@@ -181,48 +181,26 @@ struct server_service_lease {
     }
 };
 
-static void server_service_lease_end(const std::shared_ptr<server_service_leases> & leases, server_models & models,
-                                     const std::string & name, bool auto_stop, const std::function<void()> & stop_server) {
-    bool last_of_model = false;
-    bool last          = false;
+static void server_service_lease_end(const std::shared_ptr<server_service_leases> & leases, server_models & models, const std::string & name) {
     {
         std::lock_guard<std::mutex> lk(leases->mutex);
-        last_of_model = --leases->per_model[name] == 0;
-        if (last_of_model) {
-            leases->per_model.erase(name);
+        if (--leases->per_model[name] > 0) {
+            return; // another terminal still holds it
         }
-        last = --leases->total == 0;
+        leases->per_model.erase(name);
     }
     // unloading waits for the child, so it runs off the HTTP thread
-    std::thread([leases, &models, name, last_of_model, last, auto_stop, stop_server]() {
+    std::thread([&models, name]() {
         auto active = [](const server_model_meta & m) {
             return m.is_running() || m.status == SERVER_MODEL_STATUS_DOWNLOADING;
         };
-        if (last_of_model) {
-            auto meta = models.get_meta(name);
-            if (meta.has_value() && active(*meta)) {
-                SRV_INF("no terminal holds model name=%s anymore, unloading it\n", name.c_str());
-                const int port = meta->port;
-                models.unload(name);
-                models.wait(name, [&](const server_model_meta & m) { return !active(m) || m.port != port; });
-            }
+        auto meta = models.get_meta(name);
+        if (meta.has_value() && active(*meta)) {
+            SRV_INF("no terminal holds model name=%s anymore, unloading it\n", name.c_str());
+            const int port = meta->port;
+            models.unload(name);
+            models.wait(name, [&](const server_model_meta & m) { return !active(m) || m.port != port; });
         }
-        if (!last || !auto_stop) {
-            return;
-        }
-        {
-            std::lock_guard<std::mutex> lk(leases->mutex);
-            if (leases->total > 0 || leases->spawning > 0) {
-                return; // a terminal came back meanwhile
-            }
-        }
-        for (const auto & m : models.get_all_meta()) {
-            if (m.is_spawned() && active(m)) {
-                return; // spawned by a terminal that did not follow its logs yet
-            }
-        }
-        SRV_INF("%s", "no terminal is left, stopping the service started by llama serve\n");
-        stop_server();
     }).detach();
 }
 
@@ -243,9 +221,6 @@ bool server_service::init(const common_params & params,
                           std::function<void()> stop_server) {
     sock = params.service_sock;
     host = params.hostnames.empty() ? "" : params.hostnames[0];
-
-    const char * auto_env = std::getenv("LLAMA_SERVICE_AUTO");
-    auto_stop = auto_env != nullptr && std::string(auto_env) == "1";
 
     // httplib reports a socket path that does not fit in sockaddr_un as a failed bind
     if (sock.size() > sizeof(sockaddr_un::sun_path)) {
@@ -277,7 +252,7 @@ bool server_service::init(const common_params & params,
 
     server_models & models = models_routes.models;
 
-    this->get_status = [this, &models, &models_routes](const server_http_req &) {
+    this->get_status = [&models, &models_routes](const server_http_req &) {
         auto res = std::make_unique<server_http_res>();
         json running = json::array();
         for (const auto & meta : models.get_all_meta()) {
@@ -292,26 +267,12 @@ bool server_service::init(const common_params & params,
             {"sock",    models_routes.params.service_sock},
             {"build",   std::string(llama_build_info())},
             {"running", running},
-            {"auto_stop", auto_stop},
         });
         return res;
     };
 
-    this->post_spawn = [this, &models](const server_http_req & req) {
+    this->post_spawn = [&models](const server_http_req & req) {
         auto res = std::make_unique<server_http_res>();
-
-        // keeps a service started by 'llama serve' up until the terminal follows the model, see server_service_lease_end()
-        struct spawning_guard {
-            std::shared_ptr<server_service_leases> leases;
-            explicit spawning_guard(std::shared_ptr<server_service_leases> l) : leases(std::move(l)) {
-                std::lock_guard<std::mutex> lk(leases->mutex);
-                leases->spawning++;
-            }
-            ~spawning_guard() {
-                std::lock_guard<std::mutex> lk(leases->mutex);
-                leases->spawning--;
-            }
-        } guard(leases);
         json body = json::parse(req.body);
 
         server_models::spawn_options opts;
@@ -344,7 +305,7 @@ bool server_service::init(const common_params & params,
         return res;
     };
 
-    this->get_logs = [this, &models, &models_routes, stop_server](const server_http_req & req) {
+    this->get_logs = [this, &models, &models_routes](const server_http_req & req) {
         auto res = std::make_unique<server_http_res>();
         std::string name = req.get_param("model");
         if (name.empty()) {
@@ -370,11 +331,10 @@ bool server_service::init(const common_params & params,
             {
                 std::lock_guard<std::mutex> lk(leases->mutex);
                 leases->per_model[model_name]++;
-                leases->total++;
             }
             held = std::make_shared<server_service_lease>();
-            held->on_end = [leases = leases, &models, model_name, auto_stop = auto_stop, stop_server]() {
-                server_service_lease_end(leases, models, model_name, auto_stop, stop_server);
+            held->on_end = [leases = leases, &models, model_name]() {
+                server_service_lease_end(leases, models, model_name);
             };
         }
 

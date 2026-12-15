@@ -360,13 +360,12 @@ def test_llama_serve_through_service():
         assert _wait_for_status(MODEL, {"loaded"}) == "loaded"
         assert _model(MODEL)["source"] == "spawned"
 
-        # Ctrl+C releases the model, and a service started by llama serve stops with its last terminal
+        # Ctrl+C releases the model, the service keeps running
         proc.send_signal(signal.SIGINT)
         assert proc.wait(timeout=30) == 0
-        deadline = time.time() + 30
-        while subprocess.run([llama, "service", "status"], env=env, stdout=subprocess.DEVNULL).returncode == 0:
-            assert time.time() < deadline, "the service did not stop with its last terminal"
-            time.sleep(0.2)
+        assert _wait_for_status(MODEL, {"unloaded"}) == "unloaded"
+        res = server.make_sock_request("GET", "/service/status")
+        assert res.status_code == 200
     finally:
         if proc.poll() is None:
             proc.kill()

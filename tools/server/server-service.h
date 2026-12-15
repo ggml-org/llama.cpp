@@ -61,12 +61,10 @@ void server_service_stream(const std::string & sock, const std::string & path, c
                            const std::function<void(const char *, size_t)> & on_data);
 
 // a terminal holds a lease on its model while it follows the logs with lease=1: the model is unloaded
-// when its last lease ends, and a service started by 'llama serve' stops when no lease is left
+// when its last lease ends, the service keeps running
 struct server_service_leases {
     std::mutex                 mutex;
     std::map<std::string, int> per_model;
-    int                        total    = 0;
-    int                        spawning = 0; // spawn requests in flight, their terminal takes its lease next
 };
 
 // the socket listener of a router, see server_run_router()
@@ -94,7 +92,6 @@ private:
     std::optional<server_http_context> ctx;
 
     std::shared_ptr<server_service_leases> leases = std::make_shared<server_service_leases>();
-    bool auto_stop = false; // started by 'llama serve', see server_service_leases
 
     server_http_context::handler_t get_status;
     server_http_context::handler_t post_spawn;

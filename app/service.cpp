@@ -378,8 +378,6 @@ static int serve_through_service(const std::vector<std::string> & args) {
     const common_preset wanted = router_options(args);
     if (!server_service_running()) {
         printf("no llama service is running, starting one\n");
-        // a service started here stops with the last 'llama serve', see server_service_leases
-        set_env("LLAMA_SERVICE_AUTO", "1");
         if (service_start(wanted.to_args()) != 0) {
             return 1;
         }
@@ -389,14 +387,6 @@ static int serve_through_service(const std::vector<std::string> & args) {
         fprintf(stderr, "error: cannot read %s\n", server_service_lock_path().string().c_str());
         return 1;
     }
-
-    json status;
-    try {
-        status = json::parse(server_service_request(lock->sock, "GET", "/service/status").body);
-    } catch (const std::exception &) {
-        // the checks below are skipped
-    }
-    const bool auto_stop = json_value(status, "auto_stop", false);
 
     // a running service keeps its router options: refuse rather than serve somewhere else than asked
     const common_preset current = router_options(lock->args);
@@ -408,9 +398,8 @@ static int serve_through_service(const std::vector<std::string> & args) {
         }
     }
     if (!differ.empty()) {
-        fprintf(stderr, "error: the running llama service uses other values for %s, they apply to every model it runs; %s\n",
-            string_join(differ, ", ").c_str(),
-            auto_stop ? "it stops with the llama serve that started it" : "restart it with 'llama service restart' and these options");
+        fprintf(stderr, "error: the running llama service uses other values for %s, they apply to every model it runs; restart it with 'llama service restart' and these options\n",
+            string_join(differ, ", ").c_str());
         return 1;
     }
 
@@ -513,8 +502,7 @@ static int serve_through_service(const std::vector<std::string> & args) {
             ready = true;
             printf("model %s is ready on http://%s:%d\n", name.c_str(), lock->host.c_str(), lock->port);
             printf("for the legacy behavior, use the llama-server command\n");
-            printf("press Ctrl+C to release the model, %s\n",
-                auto_stop ? "the service stops with the last llama serve" : "the service keeps running ('llama service stop' stops it)");
+            printf("press Ctrl+C to release the model, the service keeps running ('llama service stop' stops it)\n");
             fflush(stdout);
         }
         if (serve_interrupted.load() > 0) {
