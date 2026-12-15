@@ -10,6 +10,9 @@
 #include <functional>
 #include <map>
 #include <string>
+#ifndef __EMSCRIPTEN__
+#include <thread>
+#endif
 #include <vector>
 
 using json = nlohmann::ordered_json;
@@ -538,7 +541,38 @@ static void test_two_sessions() {
     agent_free(c);
 }
 
+#ifndef __EMSCRIPTEN__
+static void test_producers() {
+    auto c = agent_init();
+    std::vector<std::thread> producers;
+    constexpr int count = 500;
+    for (int i = 0; i < 4; ++i) {
+        producers.emplace_back([=] {
+            for (int j = 0; j < count; ++j) {
+                auto id = push_msg(c, AGENT_EV_INP_TYPE_SESS_NEW, 0, 0, NO_JSON);
+                push_msg(c, AGENT_EV_INP_TYPE_SESS_FREE, id, 0, NO_JSON);
+            }
+        });
+    }
+    int freed = 0;
+    while (freed < 4 * count) {
+        if (auto out = agent_tick(c)) {
+            CHECK(out->type == AGENT_EV_OUT_TYPE_SESS_FREED);
+            ++freed;
+        }
+    }
+    for (auto & thread : producers) {
+        thread.join();
+    }
+    CHECK(!agent_tick(c));
+    agent_free(c);
+}
+#endif
+
 int main() {
+#ifndef __EMSCRIPTEN__
+    test_producers();
+#endif
     test_text_only();
     test_tool_call();
     test_edit_permission();

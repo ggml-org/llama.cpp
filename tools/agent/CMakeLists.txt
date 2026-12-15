@@ -48,6 +48,7 @@ if (EMSCRIPTEN)
     set_target_properties(agent-core-wasm PROPERTIES OUTPUT_NAME agent-core SUFFIX ".wasm")
 else()
     find_package(Threads REQUIRED)
+    target_link_libraries(test-agent-core PRIVATE Threads::Threads)
 
     add_library(agent-native STATIC agent-native.cpp agent-native-mcp.cpp agent-native-sessions.cpp)
     set_target_properties(agent-core agent-native PROPERTIES POSITION_INDEPENDENT_CODE ON)
