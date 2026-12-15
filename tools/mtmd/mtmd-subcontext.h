@@ -236,10 +236,17 @@ private:
         bool is_accel = true;
     };
 
+    struct support_info_tensor {
+        ggml_type type;
+        int64_t   ne[GGML_MAX_DIMS];
+        size_t    nb[GGML_MAX_DIMS];
+    };
+
     struct support_info_graph {
         // whether the backend supports flash attention
         bool fattn = true;
-        ggml_tensor * fattn_op = nullptr; // for debugging
+        // copies of the unsupported flash attention node and its q, k, v, for debugging
+        std::vector<support_info_tensor> fattn_op;
 
         std::vector<support_info_op> ops;
     };

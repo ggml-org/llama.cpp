@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <cfloat>
+#include <cinttypes>
 #include <climits>
 #include <limits>
 #include <cmath>
@@ -230,21 +231,18 @@ void mtmd_subcontext::warmup(const mtmd_image_f32_batch & batch) {
         // try to enable flash attention to see if it's supported
         flash_attn_type = MTMD_FLASH_ATTN_TYPE_ENABLED;
         info = reserve_compute_meta(batch);
-        if (!info.fattn && info.fattn_op) {
-            auto op = info.fattn_op;
+        if (!info.fattn && !info.fattn_op.empty()) {
             LOG_WRN("%s: *****************************************************************\n", __func__);
             LOG_WRN("%s: WARNING: flash attention not supported by %s, memory usage will increase\n", __func__, ggml_backend_name(backends.backend));
             LOG_WRN("%s: op params: \n", __func__);
-            static auto print_shape = [](const char * fn, const char * name, ggml_tensor * t) {
-                LOG_WRN("%s:   %s: type = %s, ne = [%d %d %d %d], nb = [%d %d %d %d]\n", fn,
-                        name, ggml_type_name(t->type),
-                        t->ne[0], t->ne[1], t->ne[2], t->ne[3],
-                        t->nb[0], t->nb[1], t->nb[2], t->nb[3]);
-            };
-            print_shape(__func__, " dst", op);
-            print_shape(__func__, "src0", op->src[0]);
-            print_shape(__func__, "src1", op->src[1]);
-            print_shape(__func__, "src2", op->src[2]);
+            static const char * names[] = { " dst", "src0", "src1", "src2" };
+            for (size_t i = 0; i < info.fattn_op.size(); i++) {
+                const auto & t = info.fattn_op[i];
+                LOG_WRN("%s:   %s: type = %s, ne = [%" PRId64 " %" PRId64 " %" PRId64 " %" PRId64 "], nb = [%zu %zu %zu %zu]\n", __func__,
+                        names[i], ggml_type_name(t.type),
+                        t.ne[0], t.ne[1], t.ne[2], t.ne[3],
+                        t.nb[0], t.nb[1], t.nb[2], t.nb[3]);
+            }
             LOG_WRN("%s: please report this on github as an issue\n", __func__);
             LOG_WRN("%s: *****************************************************************\n", __func__);
             flash_attn_type = MTMD_FLASH_ATTN_TYPE_DISABLED;
@@ -278,10 +276,10 @@ void mtmd_subcontext::warmup(const mtmd_image_f32_batch & batch) {
             LOG_WRN("%s:          the performance will be suboptimal                      \n", __func__);
             LOG_WRN("%s:          list of unsupported ops (backend=%s):\n", __func__, ggml_backend_name(backends.backend));
             for (const auto & op : unsupported_ops) {
-                LOG_WRN("%s: %16s: type = %s, ne = [%d %d %d %d]\n", __func__,
+                LOG_WRN("%s: %16s: type = %s, ne = [%" PRId64 " %" PRId64 " %" PRId64 " %" PRId64 "]\n", __func__,
                         ggml_op_name(op.op),
                         ggml_type_name(op.type),
-                        (int) op.ne[0], (int) op.ne[1], (int) op.ne[2], (int) op.ne[3]);
+                        op.ne[0], op.ne[1], op.ne[2], op.ne[3]);
             }
             LOG_WRN("%s: flash attention is %s\n", __func__,
                 (flash_attn_type == MTMD_FLASH_ATTN_TYPE_ENABLED) ? "enabled" : "disabled");
@@ -601,7 +599,7 @@ mtmd_subcontext::support_info_graph mtmd_subcontext::reserve_compute_meta(const 
 
     support_info_graph res {
         /*.fattn    = */ true,
-        /*.fattn_op = */ nullptr,
+        /*.fattn_op = */ {},
         /*.ops      = */ {},
     };
 
@@ -612,8 +610,11 @@ mtmd_subcontext::support_info_graph mtmd_subcontext::reserve_compute_meta(const 
         if (!ggml_backend_supports_op(backends.backend, node)) {
             res.ops.back().is_accel = false;
             if (node->op == GGML_OP_FLASH_ATTN_EXT) {
-                res.fattn    = false;
-                res.fattn_op = node;
+                res.fattn = false;
+                res.fattn_op.clear();
+                for (const ggml_tensor * t : { node, node->src[0], node->src[1], node->src[2] }) {
+                    res.fattn_op.push_back({t->type, {t->ne[0], t->ne[1], t->ne[2], t->ne[3]}, {t->nb[0], t->nb[1], t->nb[2], t->nb[3]}});
+                }
             }
         }
     }
