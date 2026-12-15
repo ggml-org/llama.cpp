@@ -100,7 +100,7 @@ struct subprocess_handle {
             for (size_t off = 0; off < buf.size(); off += chunk) {
                 const size_t n = std::min(chunk, buf.size() - off);
                 if (fwrite(buf.data() + off, 1, n, f) != n) {
-                    break; // the reader exited early, see above
+                    break; // broken pipe: the child exited or stop() closed hStdInput
                 }
             }
 #else
