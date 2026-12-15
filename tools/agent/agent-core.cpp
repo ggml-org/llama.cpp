@@ -149,6 +149,7 @@ struct request {
 };
 
 struct ctx {
+    // TODO @ngxson : make the inbox non-blocking so agent_tick never waits for agent_push
     std::mutex         mu;
     std::deque<in_msg> inbox; // guarded by mu
     std::atomic<int>   next_id{1};
