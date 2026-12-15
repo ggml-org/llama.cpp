@@ -4184,7 +4184,7 @@ catch (sycl::exception const &exc) {
   std::exit(1);
 }
 
-static void k_compute_batched_ptrs(const sycl::half * src0_as_f16, const sycl::half * src1_as_f16, void * dst,
+static void k_compute_batched_ptrs(const void * src0_data, const void * src1_data, void * dst,
                                    const void ** ptrs_src, void ** ptrs_dst, int64_t ne12, int64_t ne13, int64_t ne23,
                                    size_t nb02, size_t nb03, size_t nb12, size_t nb13, size_t nbd2, size_t nbd3,
                                    int64_t r2, int64_t r3, const sycl::nd_item<3> & item_ct1) {
@@ -4198,8 +4198,8 @@ static void k_compute_batched_ptrs(const sycl::half * src0_as_f16, const sycl::h
     const int64_t i03 = i13 / r3;
     const int64_t i02 = i12 / r2;
 
-    const uint8_t * src0_bytes = reinterpret_cast<const uint8_t *>(src0_as_f16);
-    const uint8_t * src1_bytes = reinterpret_cast<const uint8_t *>(src1_as_f16);
+    const uint8_t * src0_bytes = static_cast<const uint8_t *>(src0_data);
+    const uint8_t * src1_bytes = static_cast<const uint8_t *>(src1_data);
     uint8_t *       dst_bytes  = static_cast<uint8_t *>(dst);
 
     ptrs_src[0 * ne23 + i12 + i13 * ne12] = src0_bytes + i02 * nb02 + i03 * nb03;
@@ -4207,12 +4207,17 @@ static void k_compute_batched_ptrs(const sycl::half * src0_as_f16, const sycl::h
     ptrs_dst[0 * ne23 + i12 + i13 * ne12] = dst_bytes + i12 * nbd2 + i13 * nbd3;
 }
 
+template <typename scalar_t = sycl::half>
 static void ggml_sycl_mul_mat_batched_sycl(ggml_backend_sycl_context & ctx, const ggml_tensor * src0,
                                            const ggml_tensor * src1, ggml_tensor * dst) try {
+    constexpr bool is_f16 = std::is_same_v<scalar_t, sycl::half>;
+    constexpr ggml_type input_type = is_f16 ? GGML_TYPE_F16 : GGML_TYPE_BF16;
+    constexpr dpct::library_data_t mkl_input_type = is_f16 ? dpct::library_data_t::real_half :
+                                                                          dpct::library_data_t::real_bfloat16;
     GGML_ASSERT(!ggml_is_transposed(src0));
     GGML_ASSERT(!ggml_is_transposed(src1));
     GGML_ASSERT(!ggml_backend_buffer_is_sycl_split(src0->buffer));
-    GGML_ASSERT(src0->type == GGML_TYPE_F16);
+    GGML_ASSERT(src0->type == input_type);
     GGML_ASSERT(dst->type == GGML_TYPE_F32);
 
     GGML_TENSOR_BINARY_OP_LOCALS
@@ -4224,12 +4229,14 @@ static void ggml_sycl_mul_mat_batched_sycl(ggml_backend_sycl_context & ctx, cons
     SYCL_CHECK(ggml_sycl_set_device(ctx.device));
     queue_ptr queue = ctx.stream();
 
-    dpct::has_capability_or_fail(queue->get_device(), { sycl::aspect::fp16 });
+    if constexpr (is_f16) {
+        dpct::has_capability_or_fail(queue->get_device(), { sycl::aspect::fp16 });
+    }
 
-    const sycl::half * src0_f16 = static_cast<const sycl::half *>(src0->data);
+    const scalar_t * src0_data = static_cast<const scalar_t *>(src0->data);
     float *            dst_ddf  = static_cast<float *>(dst->data);
 
-    const sycl::half * src1_f16       = static_cast<const sycl::half *>(src1->data);
+    const scalar_t * src1_data       = static_cast<const scalar_t *>(src1->data);
 #if GGML_SYCL_DNNL
     const size_t       type_size_src0 = ggml_type_size(src0->type);
 #endif
@@ -4242,12 +4249,12 @@ static void ggml_sycl_mul_mat_batched_sycl(ggml_backend_sycl_context & ctx, cons
     int64_t                          s11 = nb11 / type_size_src1;
     int64_t                          s12 = nb12 / type_size_src1;
     int64_t                          s13 = nb13 / type_size_src1;
-    ggml_sycl_pool_alloc<sycl::half> src1_f16_alloc(ctx.pool());
+    ggml_sycl_pool_alloc<scalar_t> src1_alloc(ctx.pool());
 
-    // convert src1 to fp16
-    if (src1->type != GGML_TYPE_F16) {
-        scope_op_debug_print    scope_dbg_print(__func__, "/to_fp16_nc_sycl", dst, /*num_src=*/2,
-                                                " : converting src1 to fp16");
+    if (src1->type != input_type) {
+        scope_op_debug_print scope_dbg_print(__func__, is_f16 ? "/to_fp16_sycl" : "/to_bf16_sycl", dst,
+                                             /*num_src=*/2, is_f16 ? " : converting src1 to fp16" :
+                                                                    " : converting src1 to bf16");
 
 #if GGML_SYCL_DNNL
         // iterate tensor dims and find the slowest moving dim and stride
@@ -4270,30 +4277,50 @@ static void ggml_sycl_mul_mat_batched_sycl(ggml_backend_sycl_context & ctx, cons
 
         }
         // oneDNN handles strided data and does not need overhead of ggml_get_to_fp16_nc_sycl
-        const int64_t ne_src1 = src1->nb[last_str] * src1->ne[last_dim] / type_size_src1;
-        src1_f16_alloc.alloc(ne_src1);
-        const to_fp16_sycl_t to_fp16_sycl = ggml_get_to_fp16_sycl(src1->type, dst);
-        GGML_ASSERT(to_fp16_sycl != nullptr);
-        to_fp16_sycl(src1_f16, src1_f16_alloc.get(), ne_src1, queue);
+        const int64_t ne_src1 = is_f16 ? src1->nb[last_str] * src1->ne[last_dim] / type_size_src1 :
+                        ggml_nbytes(src1) / type_size_src1;
+        src1_alloc.alloc(ne_src1);
+        if constexpr (is_f16) {
+            const to_fp16_sycl_t to_fp16_sycl = ggml_get_to_fp16_sycl(src1->type, dst);
+            GGML_ASSERT(to_fp16_sycl != nullptr);
+            to_fp16_sycl(src1_data, src1_alloc.get(), ne_src1, queue);
+        }
+    #ifdef GGML_SYCL_HAS_BF16
+        else {
+            const to_bf16_sycl_t to_bf16_sycl = ggml_get_to_bf16_sycl(src1->type, dst);
+            GGML_ASSERT(to_bf16_sycl != nullptr);
+            to_bf16_sycl(src1_data, src1_alloc.get(), ne_src1, queue);
+        }
+    #endif
         // same element layout as src1, so s11, s12, s13 still apply (also for oneMKL when oneDNN is disabled at runtime)
-        src1_f16 = src1_f16_alloc.get();
+        src1_data = src1_alloc.get();
 # else
+        if constexpr (is_f16) {
         const int64_t ne_src1 = ggml_nelements(src1);
-        src1_f16_alloc.alloc(ne_src1);
+        src1_alloc.alloc(ne_src1);
         const to_fp16_nc_sycl_t to_fp16_nc_sycl = ggml_get_to_fp16_nc_sycl(src1->type);
         GGML_ASSERT(to_fp16_nc_sycl != nullptr);
-        to_fp16_nc_sycl(src1_f16, src1_f16_alloc.get(), ne10, ne11, ne12, ne13, s11, s12, s13, queue);
+        to_fp16_nc_sycl(src1_data, src1_alloc.get(), ne10, ne11, ne12, ne13, s11, s12, s13, queue);
 
-        src1_f16 = src1_f16_alloc.get();
+        src1_data = src1_alloc.get();
         s11      = ne10;
         s12      = ne11 * s11;
         s13      = ne12 * s12;
 
         is_src1_cont_2 = true;
+        }
+    #ifdef GGML_SYCL_HAS_BF16
+        else {
+            const int64_t ne_src1 = ggml_nbytes(src1) / type_size_src1;
+            src1_alloc.alloc(ne_src1);
+            const to_bf16_sycl_t to_bf16_sycl = ggml_get_to_bf16_sycl(src1->type, dst);
+            GGML_ASSERT(to_bf16_sycl != nullptr);
+            to_bf16_sycl(src1_data, src1_alloc.get(), ne_src1, queue);
+            src1_data = src1_alloc.get();
+        }
+    #endif
 #endif
     }
-
-    ggml_sycl_pool_alloc<sycl::half> dst_f16(ctx.pool());
 
     dpct::library_data_t mkl_compute_type = dpct::library_data_t::real_float;
     dpct::library_data_t mkl_data_type    = dpct::library_data_t::real_float;
@@ -4328,11 +4355,11 @@ static void ggml_sycl_mul_mat_batched_sycl(ggml_backend_sycl_context & ctx, cons
             int64_t str_b2 = nb12 / type_size_src1;
 
             auto launch_gemm_for_batches =
-                [&ctx, queue](const sycl::half * src0, const sycl::half * src1, float * dst, int64_t a0, int64_t a1,
+                [&ctx, queue](const scalar_t * src0, const scalar_t * src1, float * dst, int64_t a0, int64_t a1,
                               int64_t batcha, int64_t /*b0*/, int64_t b1, int64_t batchb, int64_t sa0, int64_t sa1,
                               int64_t sa2, int64_t sb0, int64_t sb1, int64_t sb2, int64_t /*sd2*/) {
-                    DnnlGemmWrapper::gemm(ctx, a1, b1, a0, src0, DnnlGemmWrapper::to_dt<sycl::half>(), sa0, sa1, sa2,
-                                          src1, DnnlGemmWrapper::to_dt<sycl::half>(), sb0, sb1, sb2, dst,
+                    DnnlGemmWrapper::gemm(ctx, a1, b1, a0, src0, DnnlGemmWrapper::to_dt<scalar_t>(), sa0, sa1, sa2,
+                                          src1, DnnlGemmWrapper::to_dt<scalar_t>(), sb0, sb1, sb2, dst,
                                           DnnlGemmWrapper::to_dt<float>(), queue, batcha, batchb);
                 };
 
@@ -4344,7 +4371,7 @@ static void ggml_sycl_mul_mat_batched_sycl(ggml_backend_sycl_context & ctx, cons
                 // A batch is considered contiguous if the dimension 2 is not strided
                 int64_t batches0 = ne02 * ne03;
                 int64_t batches1 = ne12 * ne13;
-                launch_gemm_for_batches(src0_f16, src1_f16, dst_ddf, ne00, ne01, batches0,
+                launch_gemm_for_batches(src0_data, src1_data, dst_ddf, ne00, ne01, batches0,
                         ne10, ne11, batches1, str_a0, str_a1, str_a2, str_b0, str_b1,
                         str_b2, nb2 / sizeof(float));
             } else if (cont_batches_dim3_a && cont_batches_dim3_b) {
@@ -4353,19 +4380,19 @@ static void ggml_sycl_mul_mat_batched_sycl(ggml_backend_sycl_context & ctx, cons
                 int64_t batches1 = ne12 * ne13;
                 int64_t str_a3 = nb03 / type_size_src0;
                 int64_t str_b3 = nb13 / type_size_src1;
-                launch_gemm_for_batches(src0_f16, src1_f16, dst_ddf, ne00, ne01, batches0,
+                launch_gemm_for_batches(src0_data, src1_data, dst_ddf, ne00, ne01, batches0,
                         ne10, ne11, batches1, str_a0, str_a1, str_a3, str_b0, str_b1,
                         str_b3, nb2 / sizeof(float));
             } else {
                 for (int64_t b_a = 0; b_a < ne03; b_a++) {
-                    const sycl::half *src0_f16_shifted
-                            = src0_f16 + (nb03 * b_a / type_size_src0);
-                    const sycl::half *src1_f16_shifted
-                            = src1_f16 + (nb13 * b_a / type_size_src1);
+                        const scalar_t * src0_shifted
+                            = src0_data + (nb03 * b_a / type_size_src0);
+                        const scalar_t * src1_shifted
+                            = src1_data + (nb13 * b_a / type_size_src1);
                     float *dst_shifted = dst_ddf + (nb3 * b_a / sizeof(float));
                     int64_t batches0 = ne02;
                     int64_t batches1 = ne12;
-                    launch_gemm_for_batches(src0_f16_shifted, src1_f16_shifted, dst_shifted,
+                    launch_gemm_for_batches(src0_shifted, src1_shifted, dst_shifted,
                             ne00, ne01, batches0, ne10, ne11, batches1, str_a0, str_a1,
                             str_a2, str_b0, str_b1, str_b2, nb2 / sizeof(float));
                 }
@@ -4383,8 +4410,8 @@ static void ggml_sycl_mul_mat_batched_sycl(ggml_backend_sycl_context & ctx, cons
             // there is no broadcast and src0, src1 are contiguous across dims 2, 3
             SYCL_CHECK(CHECK_TRY_ERROR(dpct::gemm_batch(*queue, oneapi::mkl::transpose::trans,
                                                         oneapi::mkl::transpose::nontrans, ne01, ne11, ne10, alpha,
-                                                        src0_f16, dpct::library_data_t::real_half, nb01 / nb00, sma,
-                                                        src1_f16, dpct::library_data_t::real_half, s11, smb, beta, dst_ddf,
+                                                        src0_data, mkl_input_type, nb01 / nb00, sma,
+                                                        src1_data, mkl_input_type, s11, smb, beta, dst_ddf,
                                                         mkl_data_type, ne0, ne1 * ne0, ne12 * ne13, mkl_compute_type)));
         } else {
             const int ne23 = ne12 * ne13;
@@ -4397,18 +4424,18 @@ static void ggml_sycl_mul_mat_batched_sycl(ggml_backend_sycl_context & ctx, cons
             queue->submit([&](sycl::handler & cgh) {
                 const void ** ptrs_src_get = ptrs_src.get();
                 void **       ptrs_dst_get = ptrs_dst.get();
-                size_t        nb12_scaled  = src1->type == GGML_TYPE_F16 ? nb12 : s12 * sizeof(sycl::half);
-                size_t        nb13_scaled  = src1->type == GGML_TYPE_F16 ? nb13 : s13 * sizeof(sycl::half);
+                size_t        nb12_scaled  = s12 * sizeof(scalar_t);
+                size_t        nb13_scaled  = s13 * sizeof(scalar_t);
                 cgh.parallel_for(sycl::nd_range<3>(block_dims, block_dims), [=](sycl::nd_item<3> item_ct1) {
-                    k_compute_batched_ptrs(src0_f16, src1_f16, dst_ddf, ptrs_src_get, ptrs_dst_get, ne12, ne13, ne23, nb02,
+                    k_compute_batched_ptrs(src0_data, src1_data, dst_ddf, ptrs_src_get, ptrs_dst_get, ne12, ne13, ne23, nb02,
                                            nb03, nb12_scaled, nb13_scaled, nbd2, nbd3, r2, r3, item_ct1);
                 });
             });
 
             SYCL_CHECK(CHECK_TRY_ERROR(dpct::gemm_batch(
                 *queue, oneapi::mkl::transpose::trans, oneapi::mkl::transpose::nontrans, ne01, ne11, ne10, alpha,
-                (const void **) (ptrs_src.get() + 0 * ne23), dpct::library_data_t::real_half, nb01 / nb00,
-                (const void **) (ptrs_src.get() + 1 * ne23), dpct::library_data_t::real_half, s11, beta,
+                (const void **) (ptrs_src.get() + 0 * ne23), mkl_input_type, nb01 / nb00,
+                (const void **) (ptrs_src.get() + 1 * ne23), mkl_input_type, s11, beta,
                 (void **) (ptrs_dst.get() + 0 * ne23), mkl_data_type, ne0, ne23, mkl_compute_type, matrix_info.get())));
         }
     }
@@ -5410,7 +5437,15 @@ static void ggml_sycl_mul_mat(ggml_backend_sycl_context & ctx, const ggml_tensor
     } else if (!split && src0->type == GGML_TYPE_F16 && !ggml_is_transposed(src0) && !ggml_is_transposed(src1) && src1->ne[2] * src1->ne[3] > 1) {
         // KQ + KQV multi-batch
         ggml_sycl_mul_mat_batched_sycl(ctx, src0, src1, dst);
-    } else if (use_dequantize_mul_mat_vec) {
+    }
+#if defined(GGML_SYCL_HAS_BF16)
+    else if (!split && src0->type == GGML_TYPE_BF16 && !ggml_is_transposed(src0) &&
+             !ggml_is_transposed(src1) && src1->ne[2] * src1->ne[3] > 1
+             ) {
+        ggml_sycl_mul_mat_batched_sycl<sycl::ext::oneapi::bfloat16>(ctx, src0, src1, dst);
+    }
+#endif
+    else if (use_dequantize_mul_mat_vec) {
         opt_for_reorder(&ctx, src0, src1, dst, mul_mat_algo::DMMV);
         ggml_sycl_op_mul_mat<no_quantize_q8_1>(ctx, src0, src1, dst, ggml_sycl_op_dequantize_mul_mat_vec);
     } else if (use_mul_mat_vec_q) {
@@ -7211,6 +7246,13 @@ static bool mul_mat_uses_onednn(int device, ggml_tensor * dst) {
 
     ggml_tensor * src0 = dst->src[0];
     ggml_tensor * src1 = dst->src[1];
+
+#if defined(GGML_SYCL_HAS_BF16) && (GGML_SYCL_DNNL)
+    if (!ggml_backend_buffer_is_sycl_split(src0->buffer) && src0->type == GGML_TYPE_BF16 &&
+        !ggml_is_transposed(src0) && !ggml_is_transposed(src1) && src1->ne[2] * src1->ne[3] > 1) {
+        return ggml_sycl_dnnl_has_optimized_gemm(device);
+    }
+#endif
 
     // the branch order below follows the dispatch in ggml_sycl_mul_mat(); the F16 branches end in
     // a vector kernel or the batched oneMKL path, neither of which uses oneDNN
