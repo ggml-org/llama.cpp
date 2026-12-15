@@ -10,6 +10,7 @@ layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 layout (binding = 0) readonly buffer S4 {vec4 data_s4[];};
 #ifdef DATA_D_BF16
 layout (binding = 1) writeonly buffer D4 {u16vec4 data_d4[];};
+layout (binding = 2) readonly buffer SCALE {float data_scale[];};
 #else
 layout (binding = 1) buffer D4 {vec4 data_d4[];};
 #endif
@@ -31,6 +32,8 @@ layout (push_constant) uniform parameter {
     uint large_group_work_mp;
     uint div_Ls0;
     uint div_Ls1;
+    // bf16-dst only: weight scale, scale_ne0 == 0: no scale
+    uint scale_ne0;
 } p;
 
 const uint RESOLVE_ROWS = 32;
@@ -91,6 +94,17 @@ void main() {
             result += data_s4[(previous_group * p.BM * p.BN + elem_idx) / 4];
         }
 #ifdef DATA_D_BF16
+        if (p.scale_ne0 != 0) {
+            const uint i0 = ir * p.BM + row_base + (stripe_elem & (RESOLVE_ROWS - 1));
+            if (p.scale_ne0 == 1) {
+                result *= data_scale[0];
+            } else {
+                result.x *= data_scale[i0];
+                result.y *= data_scale[i0 + 1];
+                result.z *= data_scale[i0 + 2];
+                result.w *= data_scale[i0 + 3];
+            }
+        }
         data_d4[dst_idx / 4] = u16vec4(FLOAT_TO_D(result.x), FLOAT_TO_D(result.y), FLOAT_TO_D(result.z), FLOAT_TO_D(result.w));
 #else
         data_d4[dst_idx / 4] = result;

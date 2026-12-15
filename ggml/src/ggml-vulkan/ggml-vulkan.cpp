@@ -2984,6 +2984,8 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             ++param_count;
         }
         for (const ggml_type type_d : { GGML_TYPE_F32, GGML_TYPE_BF16 }) {
+            // The bf16-dst variants declare an extra weight-scale binding.
+            const uint32_t param_count_d = param_count + (type_d == GGML_TYPE_BF16 ? 1u : 0u);
             const auto& shader = type_d == GGML_TYPE_BF16 ? shaders.bf16 : shaders.f32;
             if (type_d == GGML_TYPE_BF16 && (!device->bf16 || !shader.data)) {
                 continue;
@@ -3027,7 +3029,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                 if (!key.stream_k) {
                     ggml_vk_create_pipeline(device, vec[i].unaligned,
                         vec[i].unaligned->name.empty() ? (shader_name + "_" + std::to_string(i)).c_str() : vec[i].unaligned->name.c_str(),
-                        shader.len, shader.data, "main", param_count, push_constant_size,
+                        shader.len, shader.data, "main", param_count_d, push_constant_size,
                         tc.wg_denoms, spec_fn(tc.warptile, false), 1,
                         disable_robustness, rfs, rsgs);
                 }
@@ -3043,7 +3045,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                     const std::string name = shader_name + (key.stream_k ? "_stream_k_" : "_aligned_") + std::to_string(i);
                     ggml_vk_create_pipeline(device, vec[i].aligned,
                         vec[i].aligned->name.empty() ? name.c_str() : vec[i].aligned->name.c_str(),
-                        shader.len, shader.data, "main", param_count, push_constant_size,
+                        shader.len, shader.data, "main", param_count_d, push_constant_size,
                         tc.wg_denoms, spec, tc.align,
                         disable_robustness, rfs, rsgs);
                 }
@@ -3053,7 +3055,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                     const std::string name = shader_name + "_aligned_k_tail_" + std::to_string(i);
                     ggml_vk_create_pipeline(device, vec[i].aligned_k_tail,
                         vec[i].aligned_k_tail->name.empty() ? name.c_str() : vec[i].aligned_k_tail->name.c_str(),
-                        shader.len, shader.data, "main", param_count, push_constant_size,
+                        shader.len, shader.data, "main", param_count_d, push_constant_size,
                         tc.wg_denoms, spec, matmul_fp16_vector_width,
                         disable_robustness, rfs, rsgs);
                 }
@@ -4201,11 +4203,11 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     ggml_vk_create_pipeline(device, device->pipeline_get_rows_f32[GGML_TYPE_F8_E4M3],   "get_rows_f8_e4m3_f32",   get_rows_f8_e4m3_f32_len,   get_rows_f8_e4m3_f32_data,   "main", 3, sizeof(vk_op_binary_push_constants), { 512, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_get_rows_back_f32, "get_rows_back_f32", get_rows_back_f32_len, get_rows_back_f32_data, "main", 3, sizeof(vk_op_binary_push_constants), {256, 1, 1}, {}, 1, true);
 
-    ggml_vk_create_pipeline(device, device->pipeline_matmul_split_k_reduce, "split_k_reduce", split_k_reduce_len, split_k_reduce_data, "main", 2, 2 * sizeof(uint32_t), {256 * 4, 1, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_matmul_split_k_reduce, "split_k_reduce", split_k_reduce_len, split_k_reduce_data, "main", 2, sizeof(vk_matmul_reduce_push_constants), {256 * 4, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_matmul_stream_k_fixup, "stream_k_fixup", stream_k_fixup_len, stream_k_fixup_data, "main", 2, sizeof(vk_mat_mat_stream_k_fixup_push_constants), {1, 32, 1}, {}, 1);
     if (device->bf16) {
-        ggml_vk_create_pipeline(device, device->pipeline_matmul_split_k_reduce_bf16, "split_k_reduce_bf16", split_k_reduce_bf16_len, split_k_reduce_bf16_data, "main", 2, 2 * sizeof(uint32_t), {256 * 4, 1, 1}, {}, 1);
-        ggml_vk_create_pipeline(device, device->pipeline_matmul_stream_k_fixup_bf16, "stream_k_fixup_bf16", stream_k_fixup_bf16_len, stream_k_fixup_bf16_data, "main", 2, sizeof(vk_mat_mat_stream_k_fixup_push_constants), {1, 32, 1}, {}, 1);
+        ggml_vk_create_pipeline(device, device->pipeline_matmul_split_k_reduce_bf16, "split_k_reduce_bf16", split_k_reduce_bf16_len, split_k_reduce_bf16_data, "main", 3, sizeof(vk_matmul_reduce_bf16_push_constants), {256 * 4, 1, 1}, {}, 1);
+        ggml_vk_create_pipeline(device, device->pipeline_matmul_stream_k_fixup_bf16, "stream_k_fixup_bf16", stream_k_fixup_bf16_len, stream_k_fixup_bf16_data, "main", 3, sizeof(vk_mat_mat_stream_k_fixup_push_constants), {1, 32, 1}, {}, 1);
     }
     ggml_vk_create_pipeline(device, device->pipeline_flash_attn_split_k_reduce, "fa_split_k_reduce", fa_split_k_reduce_len, fa_split_k_reduce_data, "main", 3, sizeof(vk_op_flash_attn_split_k_reduce_push_constants), {1, device->subgroup_size, 1}, {device->subgroup_size, 8}, 1, true);
 
@@ -7577,14 +7579,33 @@ static uint32_t ggml_vk_guess_stream_k_groups(
     return stream_k_groups;
 }
 
+static vk_matmul_scale ggml_vk_matmul_scale_info(ggml_backend_vk_context * ctx, const ggml_tensor * dst, const ggml_tensor * scale) {
+    vk_matmul_scale s;
+    if (scale == nullptr) {
+        return s;
+    }
+    GGML_ASSERT(scale->type == GGML_TYPE_F32 && ggml_is_contiguous(scale));
+    if (dst->op == GGML_OP_MUL_MAT_ID) {
+        const bool per_channel_expert = scale->ne[0] == dst->ne[0] && scale->ne[1] == dst->src[0]->ne[2];
+        // scalar, per-expert or per-channel-per-expert; a scalar scale keeps
+        // per_expert = 0 and ne0 = 1, the shader then reads data_scale[0]
+        GGML_ASSERT(ggml_nelements(scale) == 1 || per_channel_expert || ggml_nelements(scale) == dst->src[0]->ne[2]);
+        s.per_expert = per_channel_expert ? 2u : (ggml_nelements(scale) == 1 ? 0u : 1u);
+    }
+    s.ne0 = (uint32_t)scale->ne[0];
+    s.sb  = ggml_vk_tensor_subbuffer(ctx, scale);
+    return s;
+}
+
 void ggml_vk_matmul(
         ggml_backend_vk_context * ctx, vk_context& subctx, vk_pipeline& pipeline,
         vk_subbuffer&& a, vk_subbuffer&& b, vk_subbuffer&& d, vk_subbuffer&& split_k_buffer,
         uint32_t m, uint32_t n, uint32_t k, uint32_t stride_a, uint32_t stride_b, uint32_t stride_d,
         uint32_t batch_stride_a, uint32_t batch_stride_b, uint32_t batch_stride_d,
         uint32_t split_k, uint32_t stream_k_groups, uint32_t batch, uint32_t ne02, uint32_t ne12, uint32_t broadcast2, uint32_t broadcast3,
-        uint32_t padded_n, uint64_t b_col_bytes, uint64_t d_col_bytes, ggml_type dst_type, const vk_matmul_fp8_args & fp8) {
+        uint32_t padded_n, uint64_t b_col_bytes, uint64_t d_col_bytes, ggml_type dst_type, const vk_matmul_scale & scale, const vk_matmul_fp8_args & fp8) {
         VK_LOG_DEBUG("ggml_vk_matmul(a: (" << a.buffer->buffer << ", " << a.offset << ", " << a.size << "), b: (" << b.buffer->buffer << ", " << b.offset << ", " << b.size << "), d: (" << d.buffer->buffer << ", " << d.offset << ", " << d.size << "), split_k: (" << (split_k_buffer.buffer != nullptr ? split_k_buffer.buffer->buffer : VK_NULL_HANDLE) << ", " << split_k_buffer.offset << ", " << split_k_buffer.size << "), m: " << m << ", n: " << n << ", k: " << k << ", stride_a: " << stride_a << ", stride_b: " << stride_b << ", stride_d: " << stride_d << ", batch_stride_a: " << batch_stride_a << ", batch_stride_b: " << batch_stride_b << ", batch_stride_d: " << batch_stride_d << ", split_k: " << split_k << ", batch: " << batch << ", ne02: " << ne02 << ", ne12: " << ne12 << ", broadcast2: " << broadcast2 << ", broadcast3: " << broadcast3 << ", padded_n: " << padded_n << ")");
+    const vk_subbuffer scale_sb = scale.ne0 != 0 ? scale.sb : d;
     auto dispatch = [&](const vk_subbuffer & b_buf, const vk_subbuffer & d_buf, const vk_subbuffer & scratch,
                         vk_mat_mat_push_constants & pc, const std::array<uint32_t, 3> & elements) {
         if (fp8.weight_scale.buffer) {
@@ -7593,6 +7614,8 @@ void ggml_vk_matmul(
             pc.stride_scale = fp8.apply_weight_scale ? fp8.stride_scale : UINT32_MAX;
             pc.a_index_size = fp8.a_index_size;
             ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { a, b_buf, d_buf, fp8.weight_scale, scratch }, pc, elements);
+        } else if (dst_type == GGML_TYPE_BF16) {
+            ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { a, b_buf, d_buf, scratch, scale_sb }, pc, elements);
         } else {
             ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { a, b_buf, d_buf, scratch }, pc, elements);
         }
@@ -7617,7 +7640,7 @@ void ggml_vk_matmul(
         const uint32_t groups_with_extra_unit = total_work_units % stream_k_groups;
 
         vk_mat_mat_push_constants pc1 = {
-            m, n, k, stride_a, stride_b, stride_d, batch_stride_a, batch_stride_b, batch_stride_d, 0, batch, k, ne02, ne12, broadcast2, broadcast3, padded_n,
+            m, n, k, stride_a, stride_b, stride_d, batch_stride_a, batch_stride_b, batch_stride_d, 0, batch, k, ne02, ne12, broadcast2, broadcast3, scale.per_expert, scale.ne0, padded_n,
             k_units_per_tile, work_units_per_group, groups_with_extra_unit,
             0, 0, 0, 0, 0, 0, 0, 0
         };
@@ -7628,11 +7651,14 @@ void ggml_vk_matmul(
 
         vk_mat_mat_stream_k_fixup_push_constants pc2 = {
             m, n, bm, bn, k_units_per_tile, blocks_m, blocks_n, work_units_per_group, groups_with_extra_unit,
-            0, 0, 0, 0, 0, 0, 0
+            0, 0, 0, 0, 0, 0, 0, scale.ne0
         };
         init_pushconst_fastdiv(pc2);
-
-        ggml_vk_dispatch_pipeline(ctx, subctx, fixup_pipeline, { split_k_buffer, d }, pc2, { stream_k_groups, bm, 1 });
+        if (dst_type == GGML_TYPE_BF16) {
+            ggml_vk_dispatch_pipeline(ctx, subctx, fixup_pipeline, { split_k_buffer, d, scale_sb }, pc2, { stream_k_groups, bm, 1 });
+        } else {
+            ggml_vk_dispatch_pipeline(ctx, subctx, fixup_pipeline, { split_k_buffer, d }, pc2, { stream_k_groups, bm, 1 });
+        }
         ctx->prealloc_split_k_need_sync = true;
         return;
     }
@@ -7660,7 +7686,7 @@ void ggml_vk_matmul(
                 uint32_t groups_z = std::min(batch - base_work_group_z, ctx->device->properties.limits.maxComputeWorkGroupCount[2]);
 
                 vk_mat_mat_push_constants pc = {
-                    m, n_chunk, k, stride_a, stride_b, stride_d, batch_stride_a, batch_stride_b, batch_stride_d, base_work_group_z, batch, k, ne02, ne12, broadcast2, broadcast3, uint32_t(padded_n - n_base),
+                    m, n_chunk, k, stride_a, stride_b, stride_d, batch_stride_a, batch_stride_b, batch_stride_d, base_work_group_z, batch, k, ne02, ne12, broadcast2, broadcast3, scale.per_expert, scale.ne0, uint32_t(padded_n - n_base),
                     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
                 };
                 init_pushconst_fastdiv(pc);
@@ -7688,7 +7714,7 @@ void ggml_vk_matmul(
         uint32_t groups_z = std::min(batch - base_work_group_z, ctx->device->properties.limits.maxComputeWorkGroupCount[2]);
 
         vk_mat_mat_push_constants pc1 = {
-            m, n, k, stride_a, stride_b, stride_d, batch_stride_a, batch_stride_b, batch_stride_d, base_work_group_z, batch, k_split, ne02, ne12, broadcast2, broadcast3, padded_n,
+            m, n, k, stride_a, stride_b, stride_d, batch_stride_a, batch_stride_b, batch_stride_d, base_work_group_z, batch, k_split, ne02, ne12, broadcast2, broadcast3, scale.per_expert, scale.ne0, padded_n,
             0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
         };
         init_pushconst_fastdiv(pc1);
@@ -7697,11 +7723,18 @@ void ggml_vk_matmul(
         base_work_group_z += groups_z;
     }
     ggml_vk_sync_buffers(ctx, subctx);
-    const std::array<uint32_t, 2> pc2 = { (uint32_t)(m * n * batch), split_k };
     // partial sums are f32 in the scratch buffer; the reduce rounds to bf16 once
-    vk_pipeline reduce_pipeline = dst_type == GGML_TYPE_BF16 ? ctx->device->pipeline_matmul_split_k_reduce_bf16 : ctx->device->pipeline_matmul_split_k_reduce;
-    ggml_pipeline_request_descriptor_sets(ctx, reduce_pipeline, 1);
-    ggml_vk_dispatch_pipeline(ctx, subctx, reduce_pipeline, { split_k_buffer, d }, pc2, { m * n * batch, 1, 1 });
+    if (dst_type == GGML_TYPE_BF16) {
+        vk_pipeline reduce_pipeline = ctx->device->pipeline_matmul_split_k_reduce_bf16;
+        ggml_pipeline_request_descriptor_sets(ctx, reduce_pipeline, 1);
+        const vk_matmul_reduce_bf16_push_constants pc2 = { (uint32_t)(m * n * batch), split_k, scale.ne0 };
+        ggml_vk_dispatch_pipeline(ctx, subctx, reduce_pipeline, { split_k_buffer, d, scale_sb }, pc2, { m * n * batch, 1, 1 });
+    } else {
+        vk_pipeline reduce_pipeline = ctx->device->pipeline_matmul_split_k_reduce;
+        ggml_pipeline_request_descriptor_sets(ctx, reduce_pipeline, 1);
+        const std::array<uint32_t, 2> pc2 = { (uint32_t)(m * n * batch), split_k };
+        ggml_vk_dispatch_pipeline(ctx, subctx, reduce_pipeline, { split_k_buffer, d }, pc2, { m * n * batch, 1, 1 });
+    }
     ctx->prealloc_split_k_need_sync = true;
 }
 
@@ -7800,16 +7833,24 @@ static void ggml_vk_matmul_id(
         uint32_t m, uint32_t n, uint32_t k, uint32_t stride_a, uint32_t stride_b, uint32_t stride_d,
         uint32_t batch_stride_a, uint32_t batch_stride_b, uint32_t batch_stride_d,
         uint32_t n_as, uint32_t nei0, uint32_t nei1, uint32_t nbi1, uint32_t ne11,
-        uint32_t row_ids_offset, uint32_t max_tiles, const vk_matmul_fp8_args & fp8) {
+        uint32_t row_ids_offset, uint32_t max_tiles,
+        ggml_type dst_type, const vk_matmul_scale & scale, const vk_matmul_fp8_args & fp8) {
     VK_LOG_DEBUG("ggml_vk_matmul_id(a: (" << a.buffer->buffer << ", " << a.offset << ", " << a.size << "), b: (" << b.buffer->buffer << ", " << b.offset << ", " << b.size << "), d: (" << d.buffer->buffer << ", " << d.offset << ", " << d.size << "), ids: (" << ids.buffer->buffer << ", " << ids.offset << ", " << ids.size << "), expert_count: (" << expert_count_buf.buffer->buffer << ", " << expert_count_buf.offset << ", " << expert_count_buf.size << "), " <<
         "m: " << m << ", n: " << n << ", k: " << k << ", stride_a: " << stride_a << ", stride_b: " << stride_b << ", stride_d: " << stride_d << ", " <<
         "batch_stride_a: " << batch_stride_a << ", batch_stride_b: " << batch_stride_b << ", batch_stride_d: " << batch_stride_d << ", " <<
         "n_as: " << n_as << ", nei0: " << nei0 << ", nei1: " << nei1 << ", nbi1: " << nbi1 << ", ne11: " << ne11 << ")");
     const vk_mat_mat_id_push_constants pc = { m, n, k, stride_a, stride_b, stride_d, batch_stride_a, batch_stride_b, batch_stride_d,
-                                              nei0, nei1, nbi1, ne11, n_as, row_ids_offset, fp8.stride_a_k, fp8.stride_scale, fp8.stride_scale_expert, fp8.a_index_size };
+                                              nei0, nei1, nbi1, ne11, n_as, row_ids_offset,
+                                              scale.per_expert, scale.ne0, fp8.stride_a_k, fp8.stride_scale, fp8.stride_scale_expert, fp8.a_index_size };
     const uint32_t tiles_y = std::min(max_tiles, ctx->device->properties.limits.maxComputeWorkGroupCount[1]);
     const std::array<uint32_t, 3> elements = { m, tiles_y * pipeline->wg_denoms[1], uint32_t(CEIL_DIV(max_tiles, tiles_y)) };
-    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { a, b, d, fp8.weight_scale.buffer ? fp8.weight_scale : ids, expert_count_buf }, pc, elements);
+    // the bf16-dst ID pipelines carry one extra weight-scale descriptor, see ggml_vk_matmul
+    const vk_subbuffer scale_sb = scale.ne0 != 0 ? scale.sb : d;
+    if (dst_type == GGML_TYPE_BF16) {
+        ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { a, b, d, ids, expert_count_buf, scale_sb }, pc, elements);
+    } else {
+        ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { a, b, d, fp8.weight_scale.buffer ? fp8.weight_scale : ids, expert_count_buf }, pc, elements);
+    }
 }
 
 bool ggml_vk_dim01_contiguous(const ggml_tensor * tensor) {
@@ -8577,6 +8618,10 @@ static bool ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
     }
 
     // compute
+    vk_matmul_scale scale_info;
+    if (dst->type == GGML_TYPE_BF16) {
+        scale_info = ggml_vk_matmul_scale_info(ctx, dst, dst->src[2]);
+    }
     ggml_vk_matmul(
         ctx, subctx, pipeline,
         { d_X, x_buf_offset, x_range }, { d_Y, y_buf_offset, y_range },
@@ -8584,7 +8629,7 @@ static bool ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
         ne01, ne11, ne10,
         quantize_y_fp8 ? src0->nb[1] / fp8_a_index_size : ne10, stride_y, stride_d, stride_batch_x, stride_batch_y, stride_batch_d,
         split_k, stream_k_groups, ne12*ne13, ne02, ne12, r2, r3, padded_n,
-        b_col_bytes, (uint64_t)dst->nb[1], dst->type, fp8
+        b_col_bytes, (uint64_t)dst->nb[1], dst->type, scale_info, fp8
     );  // NOLINT
 
     // Apply the scales after combining the partial sums.
@@ -9660,7 +9705,9 @@ void ggml_vk_mul_mat(ggml_backend_vk_context * ctx, vk_context& subctx, const st
             break;
     }
 
-    if (dst->src[2] != nullptr && !folded) {
+    // bf16 dst: the mat-vec routes fold the weight scale in-shader,
+    // the mat-mat routes fold it into the bf16 store
+    if (dst->src[2] != nullptr && !folded && dst->type != GGML_TYPE_BF16) {
         ggml_vk_mul_mat_scale(ctx, subctx, dst);
     }
 }
@@ -10029,13 +10076,18 @@ static bool ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
     }
 
     // compute
+    vk_matmul_scale scale_info;
+    if (dst->type == GGML_TYPE_BF16) {
+        scale_info = ggml_vk_matmul_scale_info(ctx, dst, dst->src[3]);
+    }
     ggml_vk_matmul_id(
         ctx, subctx, pipeline,
         { d_X, x_buf_offset, x_range }, { d_Y, y_buf_offset, y_range },
         { d_D, d_buf_offset, d_sz }, d_ids, expert_count_buf,
         ne01, ne21, ne10, quantize_y_fp8 ? src0->nb[1] / fp8_a_index_size : ne10, stride_b_y, ne01,
         stride_batch_x, stride_batch_y, ne20*ne21,
-        n_as, nei0, nei1, nbi1 / ggml_type_size(ids->type), quantize_y_fp8 ? fp8_cols : ne11, row_ids_offset, max_tiles, fp8
+        n_as, nei0, nei1, nbi1 / ggml_type_size(ids->type), quantize_y_fp8 ? fp8_cols : ne11, row_ids_offset, max_tiles,
+        dst->type, scale_info, fp8
     );  // NOLINT
 
     if (qx_needs_dequant) {
@@ -10758,7 +10810,7 @@ void ggml_vk_mul_mat_id(ggml_backend_vk_context * ctx, vk_context& subctx, const
         folded = ggml_vk_mul_mat_id_q_f16(ctx, subctx, src0, src1, src2, dst);
     }
 
-    if (dst->src[3] != nullptr && !folded) {
+    if (dst->src[3] != nullptr && !folded && dst->type != GGML_TYPE_BF16) {
         ggml_vk_mul_mat_scale(ctx, subctx, dst);
     }
 }
@@ -19782,17 +19834,16 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                 if (ggml_prec_get_src(op, 1) == GGML_PREC_BF16 || ggml_prec_get_src(op, 1) == GGML_PREC_F32) {
                     return false;
                 }
-                // BF16 dst: the mat-vec routes fold the weight scale in-shader,
-                // the mat-mat routes write the activation directly
+                // BF16 dst: the weight scale is applied before the single F32->BF16 rounding,
+                // so it folds in-shader on both the mat-vec and the mat-mat routes
                 if (op->type == GGML_TYPE_BF16) {
                     const ggml_tensor * scale = ggml_get_src_scale(op, 0);
                     const bool use_mat_vec = op->op == GGML_OP_MUL_MAT ? ggml_vk_use_mul_mat_vec(device, op, false) : ggml_vk_use_mul_mat_vec_id(op);
-                    if (!use_mat_vec) {
-                        if (!device->bf16 || scale != nullptr) {
-                            return false;
-                        }
-                    } else if (scale != nullptr && !ggml_is_contiguous(scale)) {
-                        // the weight scale is applied before the single F32->BF16 rounding, so it must fold in-shader
+                    if (scale != nullptr && !ggml_is_contiguous(scale)) {
+                        return false;
+                    }
+                    // the bf16-dst mat-mat pipelines are only created on bf16-capable devices
+                    if (!use_mat_vec && !device->bf16) {
                         return false;
                     }
                 }

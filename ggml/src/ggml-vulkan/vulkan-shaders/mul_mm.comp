@@ -129,10 +129,16 @@ layout (binding = 2) writeonly buffer D {D_TYPE data_d[];};
 layout (binding = 3) writeonly buffer S {float data_s[];};
 #endif
 
-
 #ifdef MUL_MAT_ID
 layout (binding = 3) readonly buffer IDS {int data_ids[];};
 layout (binding = 4) readonly buffer RowMap {uint data_row_map[];};
+#if defined(DATA_D_BF16)
+layout (binding = 5) readonly buffer SCALE {float data_scale[];};
+#endif
+#else
+#if defined(DATA_D_BF16)
+layout (binding = 4) readonly buffer SCALE {float data_scale[];};
+#endif
 #endif
 
 layout (push_constant) uniform parameter
@@ -155,6 +161,8 @@ layout (push_constant) uniform parameter
     uint ne11;
     uint n_experts;
     uint row_ids_offset;
+    uint scale_per_expert;
+    uint scale_ne0;
 #else
     uint base_work_group_z;
     uint num_batches;
@@ -163,6 +171,10 @@ layout (push_constant) uniform parameter
     uint ne12;
     uint broadcast2;
     uint broadcast3;
+    // weight scale for the bf16-dst variants, see mul_weight_scale.glsl;
+    // scale_ne0 == 0: no scale, 1: scalar, else per-channel
+    uint scale_per_expert;
+    uint scale_ne0;
     uint padded_N;
     uint k_units_per_tile;
     uint work_units_per_group;
@@ -214,6 +226,8 @@ const bool APPLY_SLM_A_RESHAPE = false;
 layout(constant_id = 15) const bool stream_k = false;
 #endif
 #define SHMEM_STRIDE (BK / 2 + SHMEM_STRIDE_PAD)
+
+#include "mul_weight_scale.glsl"
 
 shared FLOAT_TYPEV2 buf_a[BM * SHMEM_STRIDE];
 shared FLOAT_TYPEV2 buf_b[BN * SHMEM_STRIDE];
@@ -528,7 +542,7 @@ void main() {
                 const u16vec2 row_idx = row_ids[row_i - ic * BN];
 
                 if (dr + cm_row * TM + store_r < p.M) {
-                    data_d[row_idx.y * p.batch_stride_d + row_idx.x * p.stride_d + dr + cm_row * TM + store_r] = FLOAT_TO_D(float(coopmat_stage[warp_i * TM * TN + (col + store_c) * TM + store_r]));
+                    data_d[row_idx.y * p.batch_stride_d + row_idx.x * p.stride_d + dr + cm_row * TM + store_r] = FLOAT_TO_D(apply_weight_scale(float(coopmat_stage[warp_i * TM * TN + (col + store_c) * TM + store_r]), dr + cm_row * TM + store_r, expert_idx));
                 }
             }
             barrier();
@@ -552,7 +566,7 @@ void main() {
 
                     controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
                     [[unroll]] for (uint col = 0; col < TN; col += storestride) {
-                        data_d[offsets + (dc + cm_col * TN + col + store_c) * p.stride_d + dr + cm_row * TM + store_r] = FLOAT_TO_D(float(coopmat_stage[warp_i * TM * TN + (col + store_c) * TM + store_r]));
+                        data_d[offsets + (dc + cm_col * TN + col + store_c) * p.stride_d + dr + cm_row * TM + store_r] = FLOAT_TO_D(apply_weight_scale(float(coopmat_stage[warp_i * TM * TN + (col + store_c) * TM + store_r]), dr + cm_row * TM + store_r, 0));
                     }
                     controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
 #endif
@@ -571,7 +585,7 @@ void main() {
 
                     controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
                     [[unroll]] for (uint col = 0; col < TN; col += storestride) {
-                        data_d[offsets + (dc + cm_col * TN + col + store_c) * p.stride_d + dr + cm_row * TM + store_r] = FLOAT_TO_D(float(coopmat_stage[warp_i * TM * TN + (col + store_c) * TM + store_r]));
+                        data_d[offsets + (dc + cm_col * TN + col + store_c) * p.stride_d + dr + cm_row * TM + store_r] = FLOAT_TO_D(apply_weight_scale(float(coopmat_stage[warp_i * TM * TN + (col + store_c) * TM + store_r]), dr + cm_row * TM + store_r, 0));
                     }
                     controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
                 } else if (dr + cm_row * TM < p.M && dc + cm_col * TN < p.N) {
@@ -581,7 +595,7 @@ void main() {
                     controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
                     [[unroll]] for (uint col = 0; col < TN; col += storestride) {
                         if (dr + cm_row * TM + store_r < p.M && dc + cm_col * TN + col + store_c < p.N) {
-                            data_d[offsets + (dc + cm_col * TN + col + store_c) * p.stride_d + dr + cm_row * TM + store_r] = FLOAT_TO_D(float(coopmat_stage[warp_i * TM * TN + (col + store_c) * TM + store_r]));
+                            data_d[offsets + (dc + cm_col * TN + col + store_c) * p.stride_d + dr + cm_row * TM + store_r] = FLOAT_TO_D(apply_weight_scale(float(coopmat_stage[warp_i * TM * TN + (col + store_c) * TM + store_r]), dr + cm_row * TM + store_r, 0));
                         }
                     }
                     controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
@@ -607,10 +621,10 @@ void main() {
                     const uint sums_idx = (wsic * TN + cc) * WMITER * (TM / 2) + wsir * (TM / 2) + cr;
 #ifdef MUL_MAT_ID
                     if (dr_warp + 2 * cr < p.M) {
-                        data_d[row_idx.y * p.batch_stride_d + row_idx.x * p.stride_d + dr_warp + 2 * cr] = FLOAT_TO_D(float(sums[sums_idx].x));
+                        data_d[row_idx.y * p.batch_stride_d + row_idx.x * p.stride_d + dr_warp + 2 * cr] = FLOAT_TO_D(apply_weight_scale(float(sums[sums_idx].x), dr_warp + 2 * cr, expert_idx));
                     }
                     if (dr_warp + 2 * cr + 1 < p.M) {
-                        data_d[row_idx.y * p.batch_stride_d + row_idx.x * p.stride_d + dr_warp + 2 * cr + 1] = FLOAT_TO_D(float(sums[sums_idx].y));
+                        data_d[row_idx.y * p.batch_stride_d + row_idx.x * p.stride_d + dr_warp + 2 * cr + 1] = FLOAT_TO_D(apply_weight_scale(float(sums[sums_idx].y), dr_warp + 2 * cr + 1, expert_idx));
                     }
 #else
                     if (stream_k) {
@@ -619,15 +633,15 @@ void main() {
                             data_s[scratch_offset] = float(sums[sums_idx].x);
                             data_s[scratch_offset + 1] = float(sums[sums_idx].y);
                         } else {
-                            data_d[offsets + (dc_warp + cc) * p.stride_d + dr_warp + 2 * cr] = FLOAT_TO_D(float(sums[sums_idx].x));
-                            data_d[offsets + (dc_warp + cc) * p.stride_d + dr_warp + 2 * cr + 1] = FLOAT_TO_D(float(sums[sums_idx].y));
+                            data_d[offsets + (dc_warp + cc) * p.stride_d + dr_warp + 2 * cr] = FLOAT_TO_D(apply_weight_scale(float(sums[sums_idx].x), dr_warp + 2 * cr, 0));
+                            data_d[offsets + (dc_warp + cc) * p.stride_d + dr_warp + 2 * cr + 1] = FLOAT_TO_D(apply_weight_scale(float(sums[sums_idx].y), dr_warp + 2 * cr + 1, 0));
                         }
                     } else {
                         if (dr_warp + 2 * cr < p.M && dc_warp + cc < p.N) {
-                            data_d[offsets + (dc_warp + cc) * p.stride_d + dr_warp + 2 * cr] = FLOAT_TO_D(float(sums[sums_idx].x));
+                            data_d[offsets + (dc_warp + cc) * p.stride_d + dr_warp + 2 * cr] = FLOAT_TO_D(apply_weight_scale(float(sums[sums_idx].x), dr_warp + 2 * cr, 0));
                         }
                         if (dr_warp + 2 * cr + 1 < p.M && dc_warp + cc < p.N) {
-                            data_d[offsets + (dc_warp + cc) * p.stride_d + dr_warp + 2 * cr + 1] = FLOAT_TO_D(float(sums[sums_idx].y));
+                            data_d[offsets + (dc_warp + cc) * p.stride_d + dr_warp + 2 * cr + 1] = FLOAT_TO_D(apply_weight_scale(float(sums[sums_idx].y), dr_warp + 2 * cr + 1, 0));
                         }
                     }
 #endif // MUL_MAT_ID

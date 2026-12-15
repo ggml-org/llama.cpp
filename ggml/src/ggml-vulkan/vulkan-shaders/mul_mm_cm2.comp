@@ -90,6 +90,8 @@ layout (push_constant) uniform parameter
     uint ne11;
     uint n_experts;
     uint row_ids_offset;
+    uint scale_per_expert;
+    uint scale_ne0;
 #ifdef DATA_B_F8_E4M3
     uint stride_a_k;
     uint stride_scale;
@@ -104,6 +106,15 @@ layout (push_constant) uniform parameter
     uint ne12;
     uint broadcast2;
     uint broadcast3;
+    // weight scale for the bf16-dst variants, see mul_weight_scale.glsl;
+    // scale_ne0 == 0: no scale, 1: scalar, else per-channel
+#ifdef DATA_B_F8_E4M3
+    uint stride_a_k;
+    uint stride_a_3;
+#else
+    uint scale_per_expert;
+    uint scale_ne0;
+#endif
     // N dimension for the B matrix can be >= p.N
     uint padded_N;
     uint k_units_per_tile;
@@ -118,8 +129,6 @@ layout (push_constant) uniform parameter
     uint div_Ls0;
     uint div_Ls1;
 #ifdef DATA_B_F8_E4M3
-    uint stride_a_k;
-    uint stride_a_3;
     uint stride_scale;
     uint a_index_size;
 #endif
@@ -152,6 +161,21 @@ layout (binding = 4) writeonly buffer S { float data_s[]; };
 layout (binding = 3) writeonly buffer S {float data_s[];};
 #endif
 #endif
+
+#if defined(DATA_D_BF16) && !defined(MUL_MAT_ID)
+layout (binding = 4) readonly buffer SCALE {float data_scale[];};
+#endif
+#if defined(DATA_D_BF16) && defined(MUL_MAT_ID)
+layout (binding = 5) readonly buffer SCALE {float data_scale[];};
+#endif
+
+#if defined(DATA_D_BF16)
+#if defined(MUL_MAT_ID)
+// Expert of the current tile, read by apply_weight_scale in the per-element store
+uint scale_expert_idx;
+#endif
+#endif
+#include "mul_weight_scale.glsl"
 
 #if defined(MUL_MAT_ID) && defined(GGML_VULKAN_COOPMAT2_DECODE_VECTOR)
 layout (binding = 1) readonly buffer B4 {B_TYPEV4 data_b_v4[];};
@@ -292,7 +316,7 @@ float perElemOpD(const in uint32_t r, const in uint32_t c, const in float elem, 
     if (dr < store_m && dc < _ne1) {
         uint row_i = c;
         const u16vec4 row_idx = row_ids[row_i];
-        data_d[row_idx.y * p.batch_stride_d + row_idx.z * p.stride_d + dr] = FLOAT_TO_D(elem);
+        data_d[row_idx.y * p.batch_stride_d + row_idx.z * p.stride_d + dr] = FLOAT_TO_D(apply_weight_scale(elem, dr, scale_expert_idx));
     }
     return elem;
 }
@@ -353,7 +377,7 @@ float perElemOpDst(const in uint32_t r, const in uint32_t c, const in float elem
     const uint dc = ic * BN + c;
 
     if (dr < store_m && dc < p.N) {
-        data_d[pos_d + dc * p.stride_d + dr] = FLOAT_TO_D(elem);
+        data_d[pos_d + dc * p.stride_d + dr] = FLOAT_TO_D(apply_weight_scale(elem, dr, 0));
     }
     return elem;
 }
@@ -371,6 +395,9 @@ void main() {
         return;
     }
     const uint expert_idx = data_row_map[1 + 2 * tile_idx];
+#if defined(DATA_D_BF16)
+    scale_expert_idx = expert_idx;
+#endif
     const uint row_begin = tile_idx * BN;
     _ne1 = data_row_map[2 + 2 * tile_idx];
     const uint ic = 0;
