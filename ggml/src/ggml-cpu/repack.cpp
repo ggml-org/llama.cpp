@@ -4634,15 +4634,29 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
         GGML_ASSERT(src1_ptr + src1_col_stride * nrows <= (const char *) params->wdata + params->wsize);
 
         // If there are more than three rows in src1, use gemm; otherwise, use gemv.
-        if (nrows > 3) {
+        const int64_t full_rows = nrows - (nrows % 4);
+        const int64_t rem       = nrows % 4;
+        if (full_rows > 0) {
             gemm<BLOC_TYPE, INTER_SIZE, NB_COLS, PARAM_TYPE>(ne00, (float *) (dst_ptr) + src0_start, nb1 / nb0,
                                                              src0_ptr + src0_start * nb01, src1_ptr,
-                                                             nrows - (nrows % 4), ncols);
+                                                             full_rows, ncols);
         }
-        for (int iter = nrows - (nrows % 4); iter < nrows; iter++) {
-            gemv<BLOC_TYPE, INTER_SIZE, NB_COLS, PARAM_TYPE>(ne00, (float *) (dst_ptr + (iter * nb1)) + src0_start,
+        if (rem >= 2) {
+            // Pad 2 or 3 remainder rows to a 4-row gemm tile so weights are streamed from DRAM once instead of 2-3x.
+            std::vector<char>  pad_src1(static_cast<size_t>(4) * src1_col_stride, 0);
+            std::vector<float> pad_dst(static_cast<size_t>(4) * ncols, 0.0f);
+            std::memcpy(pad_src1.data(), src1_ptr + full_rows * src1_col_stride, static_cast<size_t>(rem) * src1_col_stride);
+            gemm<BLOC_TYPE, INTER_SIZE, NB_COLS, PARAM_TYPE>(ne00, pad_dst.data(), ncols,
+                                                             src0_ptr + src0_start * nb01, pad_src1.data(),
+                                                             4, ncols);
+            for (int64_t r = 0; r < rem; ++r) {
+                float * out_row = (float *) (dst_ptr + ((full_rows + r) * nb1)) + src0_start;
+                std::memcpy(out_row, pad_dst.data() + r * ncols, static_cast<size_t>(ncols) * sizeof(float));
+            }
+        } else if (rem == 1) {
+            gemv<BLOC_TYPE, INTER_SIZE, NB_COLS, PARAM_TYPE>(ne00, (float *) (dst_ptr + (full_rows * nb1)) + src0_start,
                                                              ne01, src0_ptr + src0_start * nb01,
-                                                             src1_ptr + (src1_col_stride * iter), 1 /* nrows */, ncols);
+                                                             src1_ptr + (src1_col_stride * full_rows), 1 /* nrows */, ncols);
         }
     }
 
