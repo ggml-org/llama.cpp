@@ -712,6 +712,7 @@ static inline void hmx_fa_w8a8_gemm_run(
         uint32_t n_col_tiles,
         uint32_t n_dot_tiles) {
 #if defined(__HVX_ARCH__) && (__HVX_ARCH__ < 73)
+    // Unreachable: the host caps FA_SELECT to 2 below v73, so W8A8 FA is never scheduled here.
     (void) act_tiles; (void) wt_tiles; (void) wt_bias; (void) out_tiles;
     (void) n_row_tiles_64; (void) n_col_tiles; (void) n_dot_tiles;
     return;
