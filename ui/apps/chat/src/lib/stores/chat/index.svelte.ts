@@ -2045,6 +2045,7 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 				this.toolPolicy()
 			);
 			const configValue = settingsStore.config;
+			// TODO @ngxson : move compaction and the default prompt to agent-core, keep the prompt override here
 			const compactionPrompt =
 				typeof configValue.compactionPrompt === 'string' && configValue.compactionPrompt.trim()
 					? configValue.compactionPrompt

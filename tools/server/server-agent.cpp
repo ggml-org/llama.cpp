@@ -106,6 +106,7 @@ struct server_agent {
 }
 
 void server_agent_register(server_http_context & http, const common_params & params) {
+    // TODO @ngxson : let `llama pair` request a fresh pairing token over a private Unix socket
     auto agent = std::make_shared<server_agent>();
     http.ws("/agent/ws", [agent, &http, &params](const server_http_req & req, server_http_context::ws_conn & conn) {
         try {

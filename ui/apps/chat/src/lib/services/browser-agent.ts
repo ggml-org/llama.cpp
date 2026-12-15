@@ -53,6 +53,7 @@ export async function* runBrowserAgent(
 
 	const timings = () => (stats.toolCallsCount ? { ...last, agentic: stats } : last);
 	const cancel = () => inputs.push(() => core.push(Input.CANCEL, { sess }));
+	// TODO @ngxson : send steering messages to the core inbox instead of interrupting the run
 	const interrupt = () => {
 		if (options.interrupted?.()) core.push(Input.INTERRUPT, { sess });
 	};

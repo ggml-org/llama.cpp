@@ -645,6 +645,7 @@ json agent_native_sessions::request(client & peer, const std::string & method, c
         throw std::runtime_error("session is changing state");
     }
     if (method == "session.delete" || method == "session.update") {
+        // TODO @ngxson : allow cwd changes on idle sessions without resetting tool permissions
         auto meta = s.meta;
         for (auto key : {"title", "model", "head"}) {
             if (params.contains(key)) {
@@ -681,6 +682,7 @@ json agent_native_sessions::request(client & peer, const std::string & method, c
         return s.meta;
     }
     if (method == "session.send") {
+        // TODO @ngxson : accept sampling overrides and a subset of the configured tools per request
         auto delivery = params.value("delivery", "steer");
         const auto & content = params.at("content");
         if ((!content.is_string() && !content.is_array()) || (delivery != "queue" && delivery != "steer")) {
@@ -746,6 +748,7 @@ json agent_native_sessions::request(client & peer, const std::string & method, c
         if (option != "allow_once" && option != "allow_always" && option != "reject_once" && option != "reject_always") {
             throw std::invalid_argument("invalid permission option");
         }
+        // TODO @ngxson : persist allow_always and reject_always per conversation and restore them when loading it
         live.push(AGENT_EV_INP_TYPE_UI_ANSWER, live.permission_request, {{"outcome", "selected"}, {"option_id", option}});
         live.permission = nullptr;
         p->broadcast(event(id, "permission_answered", {{"id", re}, {"option", option}}), id);
