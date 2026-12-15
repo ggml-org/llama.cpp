@@ -23,6 +23,15 @@ runs:
   using: "composite"
   steps:
     - name: Install Hugging Face Hub CLI
+      if: ${{ inputs.save != 'true' }}
+      shell: bash
+      run: |
+        python3 -m venv .venv-hf
+        .venv-hf/bin/pip install -U huggingface_hub==1.28.0
+
+    # Xet is required for upload, but is not automatically installed unless there's a wheel
+    - name: Install Hugging Face Hub CLI (force Xet)
+      if: ${{ inputs.save == 'true' }}
       shell: bash
       run: |
         python3 -m venv .venv-hf
