@@ -4821,8 +4821,7 @@ int mtmd_model::n_output_tokens_x(const mtmd_image_f32 * img) const {
         case PROJECTOR_TYPE_LFM3VL:
             return (img->nx() / params.patch_size) / 2;
         case PROJECTOR_TYPE_GRANITE_DOCLING_V2:
-            return (img->nx() / params.patch_size) /
-                (img->use_fine_route ? params.n_merge_fine : params.n_merge);
+            return (img->nx() / params.patch_size) / params.n_merge;
         case PROJECTOR_TYPE_HY_V4_FLASH:
             return (img->nx() / params.patch_size) / params.n_merge + 1; // +1 for newline
         case PROJECTOR_TYPE_STEP3VL:
@@ -4861,8 +4860,7 @@ int mtmd_model::n_output_tokens_y(const mtmd_image_f32 * img) const {
         case PROJECTOR_TYPE_LFM3VL:
             return (img->ny() / params.patch_size) / 2;
         case PROJECTOR_TYPE_GRANITE_DOCLING_V2:
-            return (img->ny() / params.patch_size) /
-                (img->use_fine_route ? params.n_merge_fine : params.n_merge);
+            return (img->ny() / params.patch_size) / params.n_merge;
         case PROJECTOR_TYPE_HY_V4_FLASH:
             return (img->ny() / params.patch_size) / params.n_merge;
         case PROJECTOR_TYPE_STEP3VL:
@@ -4993,10 +4991,9 @@ int mtmd_model::n_output_tokens(const mtmd_image_f32 * img) const {
             } break;
         case PROJECTOR_TYPE_GRANITE_DOCLING_V2:
             {
-                // fixed-size tiles; the connector pixel-shuffles by the route's scale factor (coarse 4x4, fine 2x2 for the 500M checkpoint)
-                const int sf = img->use_fine_route ? params.n_merge_fine : params.n_merge;
-                GGML_ASSERT(sf > 0);
-                n_patches /= sf * sf;
+                // fixed-size tiles; the connector pixel-shuffles by n_merge
+                GGML_ASSERT(params.n_merge > 0);
+                n_patches /= params.n_merge * params.n_merge;
             } break;
         case PROJECTOR_TYPE_GEMMA3NV:
             {

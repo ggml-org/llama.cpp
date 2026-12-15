@@ -1,12 +1,14 @@
 #include "models.h"
 
+#include <string>
+
 /*
  * Granite Docling V2 vision graph, three stages:
  *   1. SigLIP-style ViT tower (LN, tanh-GELU FFN, learned pos).
  *   2. Connector: ln_in -> pixel shuffle -> projection -> 2D sinusoidal pos -> ln_mid -> exact-GELU MLP -> ln_out.
  *   3. One deepstack merger per tapped encoder layer: pixel shuffle -> LN -> linear_1 -> exact-GELU -> linear_2.
  *
- * The connector has a coarse and a fine variant. Fine halves the pixel shuffle factor of coarse and emits four times as many tokens. Both variants share ln_in, ln_mid, mlp_fc2 and ln_out; only the projection and the deepstack mergers differ.
+ * Models may include fine connector tensors, but this graph uses the coarse path.
  *
  * Every output row is [base | ds_0 | ds_1 | ...]: the base stream followed by the deepstack streams on the feature dim.
  *
@@ -21,13 +23,7 @@ ggml_cgraph * mtmd_graph_granite_docling_v2::build() {
     GGML_ASSERT(model.mm_input_proj_w != nullptr);
     GGML_ASSERT(hparams.n_merge > 1);
 
-    const bool fine = img.use_fine_route;
-    if (fine) {
-        GGML_ASSERT(hparams.n_merge_fine > 0);
-        GGML_ASSERT(model.mm_input_proj_fine_w != nullptr);
-    }
-    const int sf = fine ? hparams.n_merge_fine : hparams.n_merge;
-    GGML_ASSERT(sf > 0);
+    const int sf = hparams.n_merge;
 
     // HF uses the nn.LayerNorm default (1e-5) for every connector norm, while the vision tower uses the config layer_norm_eps carried by hparams.eps
     const float proj_eps = 1e-5f;
@@ -35,28 +31,36 @@ ggml_cgraph * mtmd_graph_granite_docling_v2::build() {
     // --- Stage 1: ViT, collecting the full output of every tapped layer ---
     std::vector<ggml_tensor *> taps(hparams.feature_layers.size(), nullptr);
     build_vit_opts opts;
-    opts.callback_layer_out_after_ffn = [&](ggml_tensor * cur, int il) {
-        for (size_t i = 0; i < hparams.feature_layers.size(); ++i) {
-            if (hparams.feature_layers[i] == il) {
-                taps[i] = cur;
-                cb(taps[i], "tap", il);
-            }
-        }
-    };
 
     ggml_tensor * inp = build_inp();
     ggml_tensor * cur = build_vit(inp, n_patches, NORM_TYPE_NORMAL, FFN_GELU,
                                   model.position_embeddings, nullptr, opts);
+
+    for (size_t i = 0; i < hparams.feature_layers.size(); ++i) {
+        const int il = hparams.feature_layers[i];
+        const std::string layer_suffix = "-" + std::to_string(il);
+        const std::string scaled_name = "layer_out_scaled" + layer_suffix;
+        taps[i] = ggml_get_tensor(ctx0, scaled_name.c_str());
+        if (taps[i] == nullptr) {
+            const std::string unscaled_name = "layer_out" + layer_suffix;
+            taps[i] = ggml_get_tensor(ctx0, unscaled_name.c_str());
+        }
+        GGML_ASSERT(taps[i] != nullptr);
+    }
+
+    for (size_t i = 0; i < hparams.feature_layers.size(); ++i) {
+        const int il = hparams.feature_layers[i];
+        cb(taps[i], "tap", il);
+    }
     cb(cur, "vit_out", -1);
 
     ggml_tensor * base = ggml_reshape_2d(ctx0, cur, n_embd, n_patches);
 
-    // --- Stage 2: connector path (coarse or fine) ---
-    ggml_tensor * proj_w = fine ? model.mm_input_proj_fine_w : model.mm_input_proj_w;
+    // --- Stage 2: coarse connector path ---
 
     base = build_norm(base, model.mm_input_norm_w, model.mm_input_norm_b, NORM_TYPE_NORMAL, proj_eps, -1);
     base = build_patch_merge_permute(base, sf);
-    base = build_mm(proj_w, base);
+    base = build_mm(model.mm_input_proj_w, base);
 
     // fixed 2D sinusoidal position embedding of the merged token grid, filled on the host in mtmd_subcontext::encode()
     ggml_tensor * pos_embd = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, base->ne[0], base->ne[1]);
@@ -77,18 +81,15 @@ ggml_cgraph * mtmd_graph_granite_docling_v2::build() {
         const int il = hparams.feature_layers[i];
         GGML_ASSERT(taps[i] != nullptr);
         const auto & layer = model.layers[il];
-        GGML_ASSERT(fine ? layer.has_deepstack_fine() : layer.has_deepstack());
+        GGML_ASSERT(layer.has_deepstack());
 
         ggml_tensor * ds = build_patch_merge_permute(taps[i], sf);
-        ds = build_norm(ds,
-                        fine ? layer.deepstack_fine_norm_w : layer.deepstack_norm_w,
-                        fine ? layer.deepstack_fine_norm_b : layer.deepstack_norm_b,
-                        NORM_TYPE_NORMAL, proj_eps, il);
-        ds = build_mm(fine ? layer.deepstack_fine_fc1_w : layer.deepstack_fc1_w, ds);
-        ds = ggml_add(ctx0, ds, fine ? layer.deepstack_fine_fc1_b : layer.deepstack_fc1_b);
+        ds = build_norm(ds, layer.deepstack_norm_w, layer.deepstack_norm_b, NORM_TYPE_NORMAL, proj_eps, il);
+        ds = build_mm(layer.deepstack_fc1_w, ds);
+        ds = ggml_add(ctx0, ds, layer.deepstack_fc1_b);
         ds = ggml_gelu_erf(ctx0, ds);
-        ds = build_mm(fine ? layer.deepstack_fine_fc2_w : layer.deepstack_fc2_w, ds);
-        ds = ggml_add(ctx0, ds, fine ? layer.deepstack_fine_fc2_b : layer.deepstack_fc2_b);
+        ds = build_mm(layer.deepstack_fc2_w, ds);
+        ds = ggml_add(ctx0, ds, layer.deepstack_fc2_b);
         cb(ds, "deepstack_out", il);
 
         merged = ggml_concat(ctx0, merged, ds, 0);

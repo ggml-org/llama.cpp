@@ -899,9 +899,6 @@ struct mtmd_image_f32 {
     int32_t audio_n_ctx = 0;
     // separators appended after the image tokens
     mtmd_suffix_type suffix_type = MTMD_SUFFIX_NONE;
-    // granite-docling-v2: use the fine connector path (4x tokens per tile)
-    bool use_fine_route = false;
-
     // tile grid of the image group this entry belongs to
     // llava-next "anyres" (Granite4 Vision): the whole grid is encoded and assembled in a single graph
     // MiniCPM-V 4.7: set on the overview entry, the decoder positions of all tiles are derived from it
