@@ -26,7 +26,6 @@ Note: For security reasons, features that require reading or writing external fi
 Out-of-scope features:
 
 - Backend:
-    - Features that require a loop of external API calls, e.g. server-side agentic loop. This is because external API calls in C++ are costly to maintain. Any complex third-party logic should be implemented outside of server code.
     - Features that expose the internal state of the model to the API, example: getting the intermediate activation from API. This is because llama.cpp doesn't support a stable API for doing this, and relying on `eval_callback` can make it complicated to maintain as this API is not intended to be used in multi-sequence setup.
     - Model-specific features. All API calls and features must remain model-agnostic.
 - Frontend:
@@ -182,9 +181,23 @@ For detailed instructions, see the [test documentation](./tests/README.md).
 
 ### Agent sessions
 
-`server-agent.cpp` maps each `/agent/ws` connection to a client of `agent_native_sessions`. The router owns the sessions, not its model processes. A single-model server can also own sessions. Both use the server's own chat completions endpoint for inference.
+See [tools/agent](../agent/README.md) for the architecture, why we share the loop between native code and WASM, and [how pairing works](../agent/README.md#authentication).
 
-Authenticate `/agent/ws` and `POST /agent/token` with `Authorization: Bearer <agent-key>` or a paired browser cookie. `POST /agent/token` returns `{"token":"..."}`. Put the token in the UI fragment `#agent-pair=<token>`. Remove the fragment immediately and send the raw token once in the body of `POST /agent/auth`. The response sets an HttpOnly, SameSite=Strict cookie scoped to `/agent/` for 30 days. `GET /agent/status` returns `authenticated`, `paired` and a `startup` identifier that changes on restart.
+[server-agent.cpp](server-agent.cpp) maps each `/agent/ws` connection to a client of [agent_native_sessions](../agent/agent-native-sessions.h). In router mode, only the router registers the agent routes. Loading or unloading a model doesn't affect the lifetime of a conversation. A standalone single-model server owns its sessions directly. Both use their own chat completions endpoint for inference.
+
+#### Authentication
+
+`/agent/ws` and `POST /agent/token` require `Authorization: Bearer <agent-key>` or a paired browser cookie. The inference API key doesn't grant agent access.
+
+| Request | What it does |
+|---|---|
+| `GET /agent/status` | Returns `authenticated` for the browser cookie, `paired` for the server and a `startup` ID that changes on restart. |
+| `POST /agent/token` | Returns `{"token":"..."}` for pairing another browser. The token works once and expires in 5 minutes. |
+| `POST /agent/auth` | Exchanges the raw token in the request body for a 30-day `HttpOnly`, `SameSite=Strict` cookie scoped to `/agent/`. |
+
+Put the token in the UI URL fragment `#agent-pair=<token>`. The UI removes the fragment before it exchanges the token. Don't put the agent key in the URL.
+
+#### WebSocket protocol
 
 Send one JSON object per text frame. Responses contain the same `id` and either `result` or `error.message`. Notifications have no `id`. For example, use the `result.id` from the first request as `session` in the next two:
 
@@ -194,15 +207,48 @@ Send one JSON object per text frame. Responses contain the same `id` and either 
 {"id":3,"method":"session.send","params":{"session":"...","content":"Hello"}}
 ```
 
-`session.list` returns the conversation list. All clients receive `session.updated` and `session.deleted`. Subscribers also receive `session.event` with `params.session`, `params.type` and `params.data`. On reconnect, subscribe with the last message `seq` as `since`. The server replays newer messages, then sends a snapshot with pending permissions, inbox items and partial output, followed by live events.
+All methods except `session.list` and `session.create` take a `session` ID in `params`.
 
-`session.tools` lists the session's tool definitions. Answer a `permission` event with `session.permission` and `{"session":"...","id":"...","option":"allow_once"}`. Use `session.cancel` to stop a run. Closing the socket only disconnects the client.
+| Method | Parameters and behavior |
+|---|---|
+| `session.list` | Returns conversation metadata, including the current `head` and latest `seq`. |
+| `session.create` | Optional `title`, `model`, `system`, `auto_compact` and `compaction_prompt`. Returns the new conversation's metadata. |
+| `session.update` | Change `title`, `archived` or `auto_compact`. Changing the `model`, branch `head` or `compaction_prompt` requires an idle session. |
+| `session.delete` | Delete an idle conversation and its files. |
+| `session.subscribe` | Replay messages after `since` (default `0`), then send a snapshot and live events. |
+| `session.unsubscribe` | Stop receiving events for this session on this connection. The run continues. |
+| `session.tools` | List the configured tool definitions. |
+| `session.send` | Send `content` (a string or an array of message parts). Returns `item`, the inbox ID. Optional `delivery`, `sampling` and `tools` are described below. |
+| `session.inbox.update` | Change a pending `item`'s `delivery` to `steer` or `queue`. |
+| `session.inbox.cancel` | Remove a pending `item` before delivery. |
+| `session.cancel` | Stop the current run. Closing the socket only disconnects the client. |
+| `session.permission` | Answer a pending permission request with its `id` and an `option`. |
+| `session.permissions.reset` | Clear all remembered tool decisions for this conversation. |
+| `session.compact` | Summarize an idle conversation. |
 
-`session.send` accepts optional `sampling` and `tools`, for example `{"session":"...","content":"Check this","sampling":{"temperature":0.2,"top_k":20},"tools":["read_file"]}`. Omit `tools` for all configured tools, or send `[]` for none. These settings apply to the whole run, including tool calls. Steering inherits the running request's settings. A queued request gets its own settings.
+#### Events and reconnects
 
-`allow_always` and `reject_always` persist per conversation and tool. Use `session.permissions.reset` with `{"session":"..."}` to clear both.
+All clients receive `session.updated` and `session.deleted`. Subscribers also receive `session.event` with `params.session`, `params.type` and `params.data`.
 
-`session.create` and `session.update` accept `auto_compact` (default true) and `compaction_prompt` (empty uses the core prompt). `session.compact` summarizes an idle session. The summary is a synthetic message with `compaction_kept`, the number of recent steps retained after it. The original messages stay in history. In `llama-cli --agent`, use `/compact`, `/compact on` or `/compact off`.
+On reconnect, pass the `seq` of the last `message` you stored as `since`. Don't use the latest `seq` from `session.list`: it may include messages you haven't received yet. After replay, the `snapshot` contains `metadata`, pending `inbox` items, `partial` output and the outstanding `permission` request, if any. Replace the old partial output with the snapshot before applying live deltas.
+
+#### Sending messages
+
+```json
+{"id":4,"method":"session.send","params":{"session":"...","content":"Check CMakeLists.txt","delivery":"queue","sampling":{"temperature":0.2,"top_k":20},"tools":["read_file"]}}
+```
+
+`steer` (default) adds a message to the current run before the next inference, after any tool results. It inherits the current run's settings. `queue` starts a separate run with its own settings. The sampling parameters and tool selection apply to every inference in that run. Omit `tools` for all configured tools, or send `[]` for none. Unknown or duplicate tool names are rejected.
+
+For a `permission` event, copy `params.data.id` into `params.id` of the reply. The outer `id` still identifies the WebSocket request:
+
+```json
+{"id":5,"method":"session.permission","params":{"session":"...","id":"...","option":"allow_once"}}
+```
+
+Use `allow_once` or `reject_once` for one call. `allow_always` and `reject_always` persist per conversation and tool across server restarts.
+
+Automatic compaction is on by default. An empty `compaction_prompt` selects the core's default prompt. The summary is a synthetic message with `compaction_kept`, the number of recent steps retained after it. The original messages stay in history.
 
 ### Router mode: how child <--> router communicates
 

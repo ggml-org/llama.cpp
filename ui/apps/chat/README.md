@@ -9,6 +9,7 @@ It works with a llama-server in either mode: **MODEL** (one model) or **ROUTER**
 - [Run it with npx](#run-it-with-npx)
 - [Self-hosting](#self-hosting)
 - [Features](#features)
+- [Browser and server modes](#browser-and-server-modes)
 - [Development](#development)
 - [Architecture](#architecture)
 - [Build and embedding](#build-and-embedding)
@@ -35,7 +36,7 @@ npx llama-chat build                                     # write the static app 
 
 The bare command is the documented form; `start` is accepted as an alias for it. `build` takes `--out <dir>` (default `./llama-chat`) and `--force`, which lets it write into a folder that is not empty.
 
-How it works: the CLI only serves the files of `dist`, with llama-server's headers for the UI (`index.html` cross-origin isolated, the PWA files revalidated, hashed assets cached for good), and forwards nothing. The browser talks to the llama-server named with `--server` directly, so llama-server's own rules apply: start it with `--cors-origins http://127.0.0.1:3000` (the address you open) when it restricts origins, as it does with tools or MCP enabled, and with `--api-key` when it is reachable from the LAN. An `http://` page like this one can reach a plain `http://` llama-server on the LAN, which an `https://` page cannot.
+The CLI serves the files in `dist` with llama-server's UI headers and forwards nothing. The browser talks directly to the llama-server named with `--server`. For server-side agent sessions, explicitly allow the UI's origin, e.g. `--cors-origins http://127.0.0.1:3000`. Use the same hostname and scheme for the UI and server so the browser sends the pairing cookie. See [CORS](../../../tools/server/README.md#cors).
 
 ## Self-hosting
 
@@ -51,12 +52,25 @@ The app reaches the llama-server on its own origin by default (llama-server serv
 
 ## Features
 
-- **Chat** - streaming replies, reasoning blocks, branching by edit or regenerate, tabs, search, import and export
+- **Chat** - streaming replies, reasoning blocks and tabs. Browser conversations also support branching by edit or regenerate, search, import and export.
 - **Attachments** - images, PDFs (as text or as pages for vision models), audio and text files, by drag and drop or paste
 - **Rendering** - Markdown (GFM), code highlighting, KaTeX math and Mermaid diagrams
 - **Models** - in ROUTER mode, a selector and a models manager: load and unload, downloads, Discover from the Hugging Face Hub, favorites and hidden models
-- **Tools** - built-in browser tools, llama-server's tools and MCP servers, each behind a permission prompt
+- **Tools** - browser tools or native server tools, depending on the selected mode
 - **Everywhere** - light and dark themes, phone layouts, installable as a PWA, keyboard shortcuts (`Ctrl/Cmd+K` search, `Shift+Ctrl/Cmd+O` new chat, `Ctrl/Cmd+B` sidebar, `Esc` stop the reply)
+
+## Browser and server modes
+
+The switch in the sidebar selects where the agent runs and which conversations you see. If `/props` reports `agent_enabled: true`, Llama Chat defaults to **Server** and remembers your choice for that server URL. Otherwise it hides the switch and uses **Browser**. Switching modes doesn't copy or migrate conversations.
+
+| | Browser | Server |
+|---|---|---|
+| History | IndexedDB in this browser | Shared by clients of the same llama-server |
+| Default tools | `get_datetime`, `search_chat`, `run_javascript` | All native tools unless restricted with `--tools` |
+| Additional tools | Custom tools and browser MCP extensions | Stdio MCP servers configured on llama-server |
+| Closing the tab | Stops the run | The run continues on the server |
+
+To pair the first browser, open the link printed by `llama-server` or paste the code into Llama Chat. For another device, open **Settings > General > Pair another device** in a paired browser. You can also continue in browser mode without pairing. See [agent authentication](../../../tools/agent/README.md#authentication).
 
 ## Development
 
@@ -70,7 +84,7 @@ npm ci
 npm run dev     # the app on http://localhost:5173, Storybook on http://localhost:6006
 ```
 
-The dev server forwards the API (`/v1`, `/props`, `/models`, `/tools`, `/slots`, `/cors-proxy`) to llama-server on `http://localhost:9931`, or to `VITE_PUBLIC_SERVER_ORIGIN` when it is set.
+The dev server forwards the API (`/v1`, `/props`, `/models`, `/agent/` including `/agent/ws`, `/slots`, `/cors-proxy`) to llama-server on `http://localhost:9931`, or to `VITE_PUBLIC_SERVER_ORIGIN` when it is set.
 
 | Command               | What it does                                                    |
 | --------------------- | --------------------------------------------------------------- |
@@ -91,7 +105,7 @@ Locally the browser tests run in your installed Google Chrome; CI uses Playwrigh
 Llama Chat is the first app on Llama UI, and the reference for the line between library and app: **Llama UI draws and handles interaction, the app decides what happens.**
 
 - **In Llama UI:** components, design tokens, fonts and surfaces, and the logic inside them (keyboard navigation, validation as you type, formatting a file size). Components take data in and report what the user did out.
-- **In Llama Chat:** talking to llama-server, storing conversations, the agentic loop and its tool permissions, MCP servers, managing models, settings.
+- **In Llama Chat:** selecting the agent mode, talking to llama-server, storing browser conversations, prompting for tool permissions, managing browser MCP connections, models and settings.
 
 The app imports the library as `@ggml-org/llama-ui/ui/<name>` and compiles its sources in its own build, with no install of the library (see `scripts/vite-plugin-llama-ui.ts`). Data flows one way, through these layers:
 
@@ -105,10 +119,11 @@ The app imports the library as `@ggml-org/llama-ui/ui/<name>` and compiles its s
 | MCP client     | `ui/lib/mcp`              | The MCP client: transports, tools, prompts, resources and OAuth sign-in (`@ggml-org/llama-mcp`)           |
 | Hooks          | `src/lib/hooks`           | View logic between components and stores: scroll, drag and drop, pickers, keyboard                        |
 | Stores         | `src/lib/stores`          | Application state as Svelte 5 runes: chat, conversations, the agentic loop, tools, models, settings       |
-| Agentic loop   | `ui/lib/harness`          | Llama Harness: streams a turn, runs the tools the model called, repeats until it answers without one      |
-| Services       | `src/lib/services`        | Stateless I/O: the llama-server API, IndexedDB, the Hugging Face Hub, the tool sandbox                    |
+| Agent loop     | `tools/agent`             | The same C++ state machine compiled to WASM in the browser or native code in llama-server                |
+| Harness helpers | `ui/lib/harness`         | Trace formatting, tool activity summaries, streaming helpers and shared types                            |
+| Services       | `src/lib/services`        | Browser and server agent clients, the llama-server API, IndexedDB, the Hugging Face Hub, the tool sandbox |
 | Extensions     | `src/lib/extensions`      | Features the app is composed with, its own tools and MCP: what they add to the app's extension points     |
-| Storage + API  | the browser, llama-server | IndexedDB and localStorage; llama-server's `/v1`, `/props`, `/models`, `/tools`, `/slots`                 |
+| Storage + API  | the browser, llama-server | IndexedDB and localStorage; llama-server's `/v1`, `/props`, `/models`, `/agent/ws`, `/slots`             |
 
 ```mermaid
 flowchart LR
@@ -117,8 +132,9 @@ flowchart LR
     Components --> Stores
     Hooks --> Stores
     Stores --> Services
-    Services --> DB[("IndexedDB, localStorage")]
-    Services --> API["llama-server"]
+    Services --> DB[("Browser chats in IndexedDB, local preferences")]
+    Services -->|HTTP| API["llama-server"]
+    Services <-->|/agent/ws| Sessions["Server conversations"]
     Components -. "imports" .-> UI["Llama UI"]
     Ext["Extensions, such as MCP"] -. "extension points" .-> Stores
     Stores -. "reactive state" .-> Components
@@ -126,38 +142,20 @@ flowchart LR
 
 ### Sending a message
 
-```mermaid
-sequenceDiagram
-    participant User
-    participant Stores
-    participant DB as IndexedDB
-    participant API as llama-server
+In **Browser** mode, [browser-agent.ts](src/lib/services/browser-agent.ts) drives [agent-core.wasm](src/lib/services/agent-core.ts). The browser attaches the conversation history to `/v1/chat/completions`, reads the SSE stream and runs tools through their providers. The app saves the messages in IndexedDB.
 
-    Note over Stores,API: on start
-    Stores->>API: GET /props, then the model list
-    User->>Stores: send a message
-    opt ROUTER mode, model not loaded
-        Stores->>API: POST /models/load, then poll GET /models
-    end
-    Stores->>DB: save the user message
-    Stores->>API: POST /v1/chat/completions (stream)
-    loop streaming
-        API-->>Stores: SSE chunks, shown as they arrive
-    end
-    opt the model called tools
-        Stores->>Stores: run them (after permission), send the results, stream again
-    end
-    Stores->>DB: save the assistant message
-```
+In **Server** mode, [server-agent.ts](src/lib/services/server-agent.ts) sends `session.send` over one WebSocket per tab. The server handles inference, tools and persistence. [server-sessions.svelte.ts](src/lib/stores/server-sessions.svelte.ts) applies conversation updates and events for the active session. On reconnect, the client asks for messages after its last `seq` and receives a snapshot of the current run.
+
+See [the agent architecture](../../../tools/agent/README.md) and [the WebSocket protocol](../../../tools/server/README-dev.md#agent-sessions).
 
 ### Patterns worth knowing
 
-- **Stores** hold state as Svelte 5 runes (`$state`, `$derived`); larger ones live in folders and compose focused sub-stores. **Services** are stateless and do all I/O.
+- **Stores** hold state as Svelte 5 runes (`$state`, `$derived`); larger ones live in folders and compose focused sub-stores. **Services** handle I/O.
 - **Per-conversation state**: streaming, loading and abort controllers are kept per conversation, so several chats can stream at once.
 - **Messages form a tree**: each message knows its parent and children, and a conversation points at the branch tip it shows, so editing or regenerating branches without losing history.
 - **Server role**: one codebase serves MODEL and ROUTER mode; `serverStore` reads the role from `/props`, and ROUTER-only UI shows only there.
 - **Modalities**: attachments a model cannot read (images for a text-only model, say) are refused before sending, from the model's `/props`.
-- **Storage**: conversations and messages in IndexedDB (Dexie), settings and model preferences in localStorage, server state and Hub details in memory only.
+- **Storage**: server conversations bypass IndexedDB. Settings and model preferences stay in localStorage in both modes.
 
 ### Extensions (`src/lib/extensions/`)
 
@@ -165,7 +163,7 @@ An extension is a feature the app is composed with. The registry (`registry.svel
 
 The core never imports an extension's own code; an extension may import the core. ESLint enforces this: a file outside `src/lib/extensions/<id>/` cannot import from that folder.
 
-Llama Chat's own tools are an extension too, `built-in-tools/`, listed first: llama-server's tools, the tools that run in the browser, and the ones written as JSON schema in Custom JSON each come from a provider on the `tools` point, as MCP's do. The tools store gathers what every provider offers and the agentic loop runs a call with the provider that listed it, so neither knows a tool source by name. A provider can be switched off (`enabled`): it then offers nothing, and the app hides what sets it up.
+In browser mode, `built-in-tools/` registers providers for browser tools and Custom JSON tools. The MCP extension registers its own provider. The tools store collects the enabled providers' definitions and routes each call to the provider that listed it. Server mode doesn't advertise or execute any of these tools.
 
 MCP is the built-in extension that adds to every point. Its protocol client is the package `ui/lib/mcp`; everything else is in `src/lib/extensions/mcp/`:
 
@@ -183,9 +181,9 @@ A server that answers 401 and publishes an OAuth authorization server shows **Si
 
 The core keeps only what it uses itself: the server settings shape and `parseMcpServerSettings`, the client defaults and CORS proxy constants, settings keys and the stored message formats. Tool types the core runs every tool through (`OpenAIToolDefinition`, `ToolExecutionResult`) are in `types/tools.d.ts`. The protocol's own types, enums and helpers (transport from a URL, icon choice, resource content, token revocation, reconnect backoff) come from `@ggml-org/llama-mcp`, never through the app.
 
-MCP servers come two ways. A remote server (Streamable HTTP, SSE or WebSocket) is one the browser connects to by URL, added in Settings under Manage MCP servers. A local server that runs as a command (stdio) is one llama-server starts from `--mcp-servers-config`, since a page cannot start a process: llama-server lists its tools in `/tools` with the type `mcp` and the server's name in `mcp_server`, and runs them on `POST /tools`. The MCP extension takes those tools over from llama-server's own (`serverToolType` on its tool provider, see `llama-server.ts`), so both kinds show up the same way, one group per server, in the MCP servers list and in the tools menu. Without the MCP extension, they are listed as llama-server's tools.
+In browser mode, turn on **Enable MCP** and add a URL under **Manage MCP servers**. The browser connects via Streamable HTTP, SSE or WebSocket. The optional `--ui-mcp-proxy` helps when a remote MCP server doesn't send CORS headers. It is independent of `--agent`.
 
-The Enable MCP setting is the MCP extension's: its tool provider is off while the setting is off, unless llama-server runs MCP servers, which the server chose. It works the same on any llama-server: `--agent` adds llama-server's own tools, not MCP. The core asks only whether the MCP source is on (`toolsStore.isSourceEnabled`), to show the MCP servers menu and settings.
+In server mode, configure [stdio MCP servers](../../../tools/server/README.md#mcp-servers) with `--mcp-servers-config` or `--mcp-servers-json`. The native host starts the processes and lists their tools alongside the built-ins via `session.tools`. The browser's MCP settings don't apply.
 
 ### Cross-origin isolation
 
@@ -197,9 +195,7 @@ llama-server serves the UI with `Cross-Origin-Embedder-Policy: credentialless` a
 
 llama-server embeds it: when llama-server is built, `scripts/ui-assets.cmake` takes `ui/apps/chat/dist` if it exists, runs `npm run build` if `LLAMA_BUILD_UI` is on, or downloads the release's prebuilt `dist.tar.gz` from Hugging Face, and compiles every file into the binary. The same `dist` is what `npx @ggml-org/llama-chat` serves.
 
-**Plain chat and agent mode.** Llama Chat always runs the agentic loop with the tools that run in the browser (the time, a JavaScript sandbox, searching earlier chats): they are on by default. The MCP servers you add are on while Enable MCP is on, on any llama-server: MCP needs no server flag. llama-server adds its own tools (reading, editing and searching files, running commands) when it offers the agent features, its built-in tools or its proxy, which `llama-server --agent` turns on together; the app reads this from `/props` and `/tools`. Its tools are then on too, and the working folder and the Agent settings show. `--ui-agent`, which once made MCP usable without `--agent`, is no longer needed and is ignored. Tool calls in earlier conversations always display.
-
-**Chat-only build.** `VITE_PUBLIC_AGENTIC=false npm run build` builds an app that is a plain chat for every server, and `npm run dev:chat-only` runs the dev server the same way. Llama Harness's loop is left out of its bundle.
+**Chat-only build.** `VITE_PUBLIC_AGENTIC=false npm run build` builds plain chat without the WASM module or the mode switch. `npm run dev:chat-only` runs the dev server the same way. This differs from `llama-server --no-agent`, which still lets the standard UI run the agent in the browser.
 
 **Sharing to Hugging Face.** The UI can share a conversation to a Hugging Face dataset, but only when a user chooses to: nothing is uploaded on its own, and a share needs the user to sign in to their Hugging Face account and pick the conversation, the dataset and whether it is private. This optional button, and the sign-in it needs, is in every build by default: the builds we release (the prebuilt UI llama-server downloads, the llama-server Docker images and the npm package) and a build of your own. To leave it out, `VITE_PUBLIC_HUGGING_FACE=false npm run build` bundles an app without `@ggml-org/llama-huggingface`, whose sign-in, upload and dialogs are then not in it, and the app offers no sharing. To embed a UI without it that llama-server builds from source (`-DLLAMA_BUILD_UI=ON`), configure with `-DLLAMA_UI_HUGGING_FACE=OFF`; it builds again when the option changes, and the default prebuilt UI has the sharing whatever the option. A Docker image takes `--build-arg VITE_PUBLIC_HUGGING_FACE=false`. A `dist/` you put in `ui/apps/chat` is embedded as it is.
 
