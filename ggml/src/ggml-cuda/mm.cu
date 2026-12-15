@@ -1,6 +1,9 @@
 #include "common-arch.cuh"
 #include "common-context.cuh"
 #include "mm.cuh"
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#    include "mmid-f32.cuh"
+#endif
 #include "convert.cuh"
 #include "fp8.cuh"
 #include "fusion.cuh"
@@ -527,6 +530,11 @@ bool ggml_cuda_mul_mat_id_needs_sync(const ggml_tensor * dst, const int cc) {
     const ggml_tensor * src1 = dst->src[1];
     const int warp_size = ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size;
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (ggml_cuda_mul_mat_id_f32_supported(dst, cc)) {
+        return false;
+    }
+#endif
     if ((src1->type != GGML_TYPE_F32 && src1->type != GGML_TYPE_BF16) || (dst->type != GGML_TYPE_F32 && dst->type != GGML_TYPE_BF16)) {
         return true;
     }
@@ -569,6 +577,13 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
 
     const int cc        = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
     const int warp_size = ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size;
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (ggml_cuda_mul_mat_id_f32_supported(dst, cc)) {
+        ggml_cuda_mul_mat_id_f32(ctx, dst);
+        return false;
+    }
+#endif
 
     // mmvq and mmq can fold the per-expert weight scale (src[3]) into their epilogue for NVFP4
     const bool scale_fold = ggml_get_src_scale(dst, 0) != NULL &&
