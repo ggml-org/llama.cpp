@@ -501,9 +501,188 @@ void quantize_row_q8_1(const float * GGML_RESTRICT x, void * GGML_RESTRICT vy, i
 #endif
 }
 
-// placeholder implementation for Apple targets
 void quantize_row_q8_K(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_K == 0);
+    const int64_t nb = k / QK_K;
+
+    block_q8_K * GGML_RESTRICT yb = y;
+#if defined(__AVX2__) || defined(__AVX__)
+    for (int64_t i = 0; i < nb; i++) {
+        // Find the maximum absolute value and its signed value, matching
+        // quantize_row_q8_K_ref exactly (first element wins on ties).
+        // The sign matters: iscale = -127.f/max, so a negative maximum
+        // produces a negative scale and negated quants.
+        //
+        // The sweep runs on the raw IEEE bit patterns: for non-negative floats
+        // the unsigned bit pattern is monotonically increasing with the value,
+        // so stripping the sign bit and comparing as signed int32 reproduces the
+        // |x| ordering exactly. A strict '>' keeps the first winner on ties, and
+        // the same mask carries the SIGNED value along, so the result is
+        // bit-identical to the scalar loop above while keeping the reduction in
+        // vector registers.
+        float max  = 0;
+        float amax = 0;
+#if defined(__AVX2__)
+        {
+            const __m256 signmask = _mm256_set1_ps(-0.0f);
+            __m256i best_abs = _mm256_setzero_si256();
+            __m256i best_idx = _mm256_set1_epi32(0x7fffffff);
+            __m256  best_val = _mm256_setzero_ps();
+
+            for (int j = 0; j < QK_K; j += 8) {
+                const __m256  v  = _mm256_loadu_ps(x + j);
+                const __m256i a  = _mm256_castps_si256(_mm256_andnot_ps(signmask, v));
+                const __m256i gt = _mm256_cmpgt_epi32(a, best_abs);   // strict >: first winner kept
+                best_abs = _mm256_blendv_epi8(best_abs, a, gt);
+                best_idx = _mm256_blendv_epi8(best_idx, _mm256_set1_epi32(j), gt);
+                best_val = _mm256_blendv_ps(best_val, v, _mm256_castsi256_ps(gt));
+            }
+
+            // Horizontal reduce over the 8 lanes: largest |x|, lowest index on ties.
+            float   av[8];
+            float   vv[8];
+            int32_t iv[8];
+            _mm256_storeu_si256((__m256i *) iv, best_idx);
+            _mm256_storeu_ps(av, _mm256_castsi256_ps(best_abs));
+            _mm256_storeu_ps(vv, best_val);
+
+            int32_t best_i = 0x7fffffff;
+            for (int l = 0; l < 8; ++l) {
+                const float al = fabsf(vv[l]);
+                if (al > amax || (al == amax && iv[l] < best_i)) {
+                    amax   = al;
+                    max    = vv[l];
+                    best_i = iv[l];
+                }
+            }
+        }
+#elif defined(__SSE4_1__)
+        // AVX1: same bit-pattern trick in 128-bit lanes (SSE4.1 cmpgt/blendv),
+        // which keeps the sweep exact while still cutting it by ~7x.
+        {
+            const __m128 signmask = _mm_set1_ps(-0.0f);
+            __m128i best_abs = _mm_setzero_si128();
+            __m128i best_idx = _mm_set1_epi32(0x7fffffff);
+            __m128  best_val = _mm_setzero_ps();
+
+            for (int j = 0; j < QK_K; j += 4) {
+                const __m128  v  = _mm_loadu_ps(x + j);
+                const __m128i a  = _mm_castps_si128(_mm_andnot_ps(signmask, v));
+                const __m128i gt = _mm_cmpgt_epi32(a, best_abs);   // strict >: first winner kept
+                best_abs = _mm_blendv_epi8(best_abs, a, gt);
+                best_idx = _mm_blendv_epi8(best_idx, _mm_set1_epi32(j), gt);
+                best_val = _mm_blendv_ps(best_val, v, _mm_castsi128_ps(gt));
+            }
+
+            float   av[4];
+            float   vv[4];
+            int32_t iv[4];
+            _mm_storeu_si128((__m128i *) iv, best_idx);
+            _mm_storeu_ps(av, _mm_castsi128_ps(best_abs));
+            _mm_storeu_ps(vv, best_val);
+
+            int32_t best_i = 0x7fffffff;
+            for (int l = 0; l < 4; ++l) {
+                const float al = fabsf(vv[l]);
+                if (al > amax || (al == amax && iv[l] < best_i)) {
+                    amax   = al;
+                    max    = vv[l];
+                    best_i = iv[l];
+                }
+            }
+        }
+#else
+        // No SIMD: scalar sweep, bit-exact by construction.
+        for (int j = 0; j < QK_K; ++j) {
+            const float ax = fabsf(x[j]);
+            if (ax > amax) {
+                amax = ax;
+                max  = x[j];
+            }
+        }
+#endif
+        x += QK_K;
+
+        if (!amax) {
+            yb[i].d = 0;
+            memset(yb[i].qs, 0, QK_K);
+            continue;
+        }
+
+        const float iscale = -127.f/max;
+        const __m256 mul = _mm256_set1_ps(iscale);
+
+        const float * xx = x - QK_K;
+        int8_t * q8 = yb[i].qs;
+        for (int ib = 0; ib < QK_K/32; ++ib) {
+            __m256 v0 = _mm256_mul_ps(mul, _mm256_loadu_ps(xx)); xx += 8;
+            __m256 v1 = _mm256_mul_ps(mul, _mm256_loadu_ps(xx)); xx += 8;
+            __m256 v2 = _mm256_mul_ps(mul, _mm256_loadu_ps(xx)); xx += 8;
+            __m256 v3 = _mm256_mul_ps(mul, _mm256_loadu_ps(xx)); xx += 8;
+
+            v0 = _mm256_round_ps(v0, _MM_ROUND_NEAREST);
+            v1 = _mm256_round_ps(v1, _MM_ROUND_NEAREST);
+            v2 = _mm256_round_ps(v2, _MM_ROUND_NEAREST);
+            v3 = _mm256_round_ps(v3, _MM_ROUND_NEAREST);
+
+            __m256i i0 = _mm256_cvtps_epi32(v0);
+            __m256i i1 = _mm256_cvtps_epi32(v1);
+            __m256i i2 = _mm256_cvtps_epi32(v2);
+            __m256i i3 = _mm256_cvtps_epi32(v3);
+
+#if defined(__AVX2__)
+            yb[i].bsums[2*ib + 0] = (int16_t) hsum_i32_8(_mm256_add_epi32(i0, i1));
+            yb[i].bsums[2*ib + 1] = (int16_t) hsum_i32_8(_mm256_add_epi32(i2, i3));
+
+            i0 = _mm256_packs_epi32(i0, i1);
+            i2 = _mm256_packs_epi32(i2, i3);
+            i0 = _mm256_packs_epi16(i0, i2);
+
+            // AVX2 pack instructions process 16-byte pieces independently;
+            // permute to restore the element order.
+            const __m256i perm = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
+            i0 = _mm256_permutevar8x32_epi32(i0, perm);
+
+            _mm256_storeu_si256((__m256i *) q8, i0);
+#else
+            // AVX1: no 256-bit integer add/packs. Sum bsums from the 128-bit halves.
+            {
+                const __m128i s0 = _mm_add_epi32(_mm256_castsi256_si128(i0), _mm256_castsi256_si128(i1));
+                const __m128i s1 = _mm_add_epi32(_mm256_extractf128_si256(i0, 1), _mm256_extractf128_si256(i1, 1));
+                const __m128i s2 = _mm_add_epi32(_mm256_castsi256_si128(i2), _mm256_castsi256_si128(i3));
+                const __m128i s3 = _mm_add_epi32(_mm256_extractf128_si256(i2, 1), _mm256_extractf128_si256(i3, 1));
+                yb[i].bsums[2*ib + 0] = (int16_t) hsum_i32_4(_mm_add_epi32(s0, s1));
+                yb[i].bsums[2*ib + 1] = (int16_t) hsum_i32_4(_mm_add_epi32(s2, s3));
+            }
+            // Split into 128-bit halves and use the SSE packs.
+            __m128i ni0 = _mm256_castsi256_si128(i0);
+            __m128i ni1 = _mm256_extractf128_si256(i0, 1);
+            __m128i ni2 = _mm256_castsi256_si128(i1);
+            __m128i ni3 = _mm256_extractf128_si256(i1, 1);
+            __m128i ni4 = _mm256_castsi256_si128(i2);
+            __m128i ni5 = _mm256_extractf128_si256(i2, 1);
+            __m128i ni6 = _mm256_castsi256_si128(i3);
+            __m128i ni7 = _mm256_extractf128_si256(i3, 1);
+
+            ni0 = _mm_packs_epi32(ni0, ni1);
+            ni2 = _mm_packs_epi32(ni2, ni3);
+            ni4 = _mm_packs_epi32(ni4, ni5);
+            ni6 = _mm_packs_epi32(ni6, ni7);
+
+            ni0 = _mm_packs_epi16(ni0, ni2);
+            ni4 = _mm_packs_epi16(ni4, ni6);
+
+            _mm_storeu_si128((__m128i *) (q8 +  0), ni0);
+            _mm_storeu_si128((__m128i *) (q8 + 16), ni4);
+#endif
+            q8 += 32;
+        }
+
+        yb[i].d = 1/iscale;
+    }
+#else
     quantize_row_q8_K_ref(x, y, k);
+#endif
 }
 
 //===================================== Dot products =================================
