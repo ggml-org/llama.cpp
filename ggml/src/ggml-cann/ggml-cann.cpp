@@ -25,6 +25,7 @@
 #include "ggml-backend-impl.h"
 #include "ggml-cann/aclnn_ops.h"
 #include "ggml-cann/common.h"
+#include "ggml-cann/kernels/gdn.h"
 #include "ggml-impl.h"
 #include "ggml.h"
 
@@ -2011,6 +2012,11 @@ static bool ggml_cann_compute_forward(ggml_backend_cann_context & ctx, struct gg
         case GGML_OP_GATED_LINEAR_ATTN:
             ggml_cann_gated_linear_attn(ctx, dst);
             break;
+#ifdef GGML_CANN_CUSTOM_KERNELS
+        case GGML_OP_GATED_DELTA_NET:
+            ggml_cann_gated_delta_net(ctx, dst);
+            break;
+#endif
         case GGML_OP_SSM_CONV:
             ggml_cann_ssm_conv(ctx, dst);
             break;
@@ -2665,6 +2671,107 @@ static bool ggml_backend_cann_supports_op(ggml_backend_dev_t dev, const ggml_ten
         case GGML_OP_COUNT_EQUAL:
         case GGML_OP_GATED_LINEAR_ATTN:
             return true;
+        case GGML_OP_GATED_DELTA_NET:
+            {
+#ifdef GGML_CANN_CUSTOM_KERNELS
+                const ggml_tensor * q     = op->src[0];
+                const ggml_tensor * k     = op->src[1];
+                const ggml_tensor * v     = op->src[2];
+                const ggml_tensor * g     = op->src[3];
+                const ggml_tensor * beta  = op->src[4];
+                const ggml_tensor * state = op->src[5];
+
+                if (op->type != GGML_TYPE_F32) {
+                    return false;
+                }
+                if (q == nullptr || k == nullptr || v == nullptr || g == nullptr || beta == nullptr ||
+                    state == nullptr) {
+                    return false;
+                }
+                const ggml_tensor * srcs[6] = { q, k, v, g, beta, state };
+                for (int i = 0; i < 6; ++i) {
+                    if (srcs[i]->type != GGML_TYPE_F32) {
+                        return false;
+                    }
+                }
+                if (!ggml_is_contiguous_rows(q) || !ggml_is_contiguous_rows(k) ||
+                    !ggml_is_contiguous_rows(v)) {
+                    return false;
+                }
+                if (!ggml_is_contiguous(g) || !ggml_is_contiguous(beta) || !ggml_is_contiguous(state)) {
+                    return false;
+                }
+
+                const int64_t s = v->ne[0];
+                if (s < 8 || s > 128 || s % 8 != 0) {
+                    return false;
+                }
+                if (q->ne[0] != s || k->ne[0] != s) {
+                    return false;
+                }
+                // the kernel indexes q and k with hk from q and loops the tokens of v, so neither may be broadcast
+                if (q->ne[3] != v->ne[3] || k->ne[3] != v->ne[3] || q->ne[2] != v->ne[2] || k->ne[2] != v->ne[2]) {
+                    return false;
+                }
+                if (q->ne[1] == 0 || k->ne[1] != q->ne[1] || v->ne[1] % q->ne[1] != 0) {
+                    return false;
+                }
+                if (g->ne[0] != 1 && g->ne[0] != s) {
+                    return false;
+                }
+                if (beta->ne[0] != 1) {
+                    return false;
+                }
+                // the kernel walks g and beta with the head/token/seq indices of v, and the state as [s, s, h, n_seqs]
+                if (g->ne[1] != v->ne[1] || g->ne[2] != v->ne[2] || g->ne[3] != v->ne[3] ||
+                    beta->ne[1] != v->ne[1] || beta->ne[2] != v->ne[2] || beta->ne[3] != v->ne[3]) {
+                    return false;
+                }
+                if (state->ne[0] != s || state->ne[1] != s || state->ne[2] != v->ne[1] || state->ne[3] != v->ne[3]) {
+                    return false;
+                }
+                if (ggml_get_op_params_i32(op, 0) < 1) {
+                    return false;
+                }
+
+                // replay of pending tokens
+                if (op->src[6] != nullptr) {
+                    if (op->src[7] == nullptr || op->src[8] == nullptr || op->src[9] == nullptr) {
+                        return false;
+                    }
+                    if (op->src[6]->type != GGML_TYPE_F32 || op->src[7]->type != GGML_TYPE_F32 ||
+                        op->src[8]->type != GGML_TYPE_F32 || op->src[9]->type != GGML_TYPE_I32) {
+                        return false;
+                    }
+                    if (!ggml_is_contiguous(op->src[9])) {
+                        return false;
+                    }
+                    const ggml_tensor * pk  = op->src[6];
+                    const ggml_tensor * pv  = op->src[7];
+                    const ggml_tensor * pgb = op->src[8];
+                    const int64_t       n_pend = ggml_get_op_params_i32(op, 1);
+                    if (n_pend < 0 || op->src[9]->ne[0] < v->ne[3]) {
+                        return false;
+                    }
+                    if (pk->nb[0] != sizeof(float) || pv->nb[0] != sizeof(float) || pgb->nb[0] != sizeof(float)) {
+                        return false;
+                    }
+                    if (pk->ne[1] != q->ne[1] || pk->ne[2] < n_pend || pk->ne[3] != v->ne[3]) {
+                        return false;
+                    }
+                    if (pv->ne[1] != v->ne[1] || pv->ne[2] < n_pend || pv->ne[3] != v->ne[3]) {
+                        return false;
+                    }
+                    if (pgb->ne[0] != g->ne[0] || pgb->ne[1] != v->ne[1] || pgb->ne[2] < 2 * n_pend ||
+                        pgb->ne[3] != v->ne[3]) {
+                        return false;
+                    }
+                }
+                return true;
+#else
+                return false;
+#endif
+            }
         case GGML_OP_OUT_PROD:
             {
 #ifdef ASCEND_310P

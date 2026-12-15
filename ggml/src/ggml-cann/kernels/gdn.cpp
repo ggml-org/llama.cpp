@@ -1,0 +1,145 @@
+/*
+ * Copyright (c) 2023-2026 The ggml authors
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to
+ * deal in the Software without restriction, including without limitation the
+ * rights to use, copy, modify, merge, publish, distribute, sublicense, and/or
+ * sell copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in
+ * all copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+ * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
+ * IN THE SOFTWARE.
+ */
+
+#include "common.h"
+
+#include "gdn.h"
+
+#if defined(GGML_CANN_CUSTOM_KERNELS) && (defined(ASCEND_910B) || defined(ASCEND_310P))
+
+#include "cann_utils.h"
+#include "kernels/gdn_kernel.h"
+
+#include <cmath>
+#include <cstring>
+
+// AscendC launch stub: block count, reserved slot, stream, then the kernel arguments. The parameter block is passed as scalars so gcc-built host code can call it.
+extern "C" uint32_t gdn_kernel(uint32_t numBlocks, uint32_t reserved, aclrtStream stream,
+        void * q, void * k, void * v, void * g, void * beta, void * state,
+        void * pend_k, void * pend_v, void * pend_gb, void * n_rep, void * dst,
+        uint64_t p0, uint64_t p1, uint64_t p2, uint64_t p3, uint64_t p4, uint64_t p5,
+        uint64_t p6, uint64_t p7, uint64_t p8, uint64_t p9, uint64_t p10, uint64_t p11,
+        uint64_t p12, uint64_t p13, uint64_t p14, uint64_t p15, uint64_t p16, uint64_t p17);
+
+void ggml_cann_gated_delta_net(ggml_backend_cann_context & ctx, ggml_tensor * dst) {
+    const ggml_tensor * q     = dst->src[0];
+    const ggml_tensor * k     = dst->src[1];
+    const ggml_tensor * v     = dst->src[2];
+    const ggml_tensor * g     = dst->src[3];
+    const ggml_tensor * beta  = dst->src[4];
+    const ggml_tensor * state = dst->src[5];
+
+    const ggml_tensor * pend_k  = dst->src[6];
+    const ggml_tensor * pend_v  = dst->src[7];
+    const ggml_tensor * pend_gb = dst->src[8];
+    const ggml_tensor * n_rep   = dst->src[9];
+
+    GGML_ASSERT(q->type == GGML_TYPE_F32 && k->type == GGML_TYPE_F32 && v->type == GGML_TYPE_F32);
+    GGML_ASSERT(g->type == GGML_TYPE_F32 && beta->type == GGML_TYPE_F32 && state->type == GGML_TYPE_F32);
+    GGML_ASSERT(dst->type == GGML_TYPE_F32);
+
+    const int64_t s = v->ne[0];
+
+    gdn_kernel_params p = {};
+
+    p.s        = (uint32_t) s;
+    p.h        = (uint32_t) v->ne[1];
+    p.hk       = (uint32_t) q->ne[1];
+    p.n_tokens = (uint32_t) v->ne[2];
+    p.n_seqs   = (uint32_t) v->ne[3];
+    p.g0       = (uint32_t) g->ne[0];
+    p.k_snap   = (uint32_t) ggml_get_op_params_i32(dst, 0);
+    const int32_t n_pend = pend_k != nullptr ? ggml_get_op_params_i32(dst, 1) : 0;
+    p.n_pend   = n_pend > 0 ? (uint32_t) n_pend : 0;
+    p.keep     = (pend_k != nullptr && ggml_get_op_params_i32(dst, 2) != 0) ? 1 : 0;
+    p.scale    = 1.0f / sqrtf((float) s);
+
+    // The recurrence is independent per state row, so a pair's rows can be split over more blocks when there are fewer pairs than vector cores.
+    // row_split divides s / 8, which keeps every block's row count a multiple of 8 elements (one 32-byte block).
+    const uint32_t pairs = p.h * p.n_seqs;
+    p.row_split = 1;
+    const int32_t cores = ggml_cann_core_count(ctx.device, ACL_DEV_ATTR_VECTOR_CORE_NUM, 1);
+    // Splitting duplicates the small row loads, so it only pays off with enough per-token work; decode (one token) is dominated by the state copy and runs better unsplit.
+    const uint32_t n_tokens_total = p.n_tokens + p.n_pend;
+    if (n_tokens_total >= 8 && pairs > 0 && pairs < (uint32_t) cores) {
+        const uint32_t max_split = (uint32_t) s / 8;
+        // keep all blocks in a single scheduling wave
+        const uint32_t want      = (uint32_t) cores / pairs;
+        for (uint32_t d = 1; d <= want && d <= max_split; ++d) {
+            if (max_split % d == 0) {
+                p.row_split = d;
+            }
+        }
+    }
+
+    p.q_s1 = ggml_cann_stride(q, 1, sizeof(float));
+    p.q_s2 = ggml_cann_stride(q, 2, sizeof(float));
+    p.q_s3 = ggml_cann_stride(q, 3, sizeof(float));
+    p.k_s1 = ggml_cann_stride(k, 1, sizeof(float));
+    p.k_s2 = ggml_cann_stride(k, 2, sizeof(float));
+    p.k_s3 = ggml_cann_stride(k, 3, sizeof(float));
+    p.v_s1 = ggml_cann_stride(v, 1, sizeof(float));
+    p.v_s2 = ggml_cann_stride(v, 2, sizeof(float));
+    p.v_s3 = ggml_cann_stride(v, 3, sizeof(float));
+    p.g_s1 = ggml_cann_stride(g, 1, sizeof(float));
+    p.g_s2 = ggml_cann_stride(g, 2, sizeof(float));
+    p.g_s3 = ggml_cann_stride(g, 3, sizeof(float));
+    p.b_s1 = ggml_cann_stride(beta, 1, sizeof(float));
+    p.b_s2 = ggml_cann_stride(beta, 2, sizeof(float));
+    p.b_s3 = ggml_cann_stride(beta, 3, sizeof(float));
+    p.s_s3 = ggml_cann_stride(state, 3, sizeof(float));
+
+    if (pend_k != nullptr) {
+        p.pk_s1 = ggml_cann_stride(pend_k, 1, sizeof(float));
+        p.pk_s2 = ggml_cann_stride(pend_k, 2, sizeof(float));
+        p.pk_s3 = ggml_cann_stride(pend_k, 3, sizeof(float));
+        p.pv_s1 = ggml_cann_stride(pend_v, 1, sizeof(float));
+        p.pv_s2 = ggml_cann_stride(pend_v, 2, sizeof(float));
+        p.pv_s3 = ggml_cann_stride(pend_v, 3, sizeof(float));
+        p.gb_s1 = ggml_cann_stride(pend_gb, 1, sizeof(float));
+        p.gb_s2 = ggml_cann_stride(pend_gb, 2, sizeof(float));
+        p.gb_s3 = ggml_cann_stride(pend_gb, 3, sizeof(float));
+    }
+
+    const uint32_t n_blocks = p.h * p.n_seqs * p.row_split;
+
+    uint64_t words[GDN_KERNEL_PARAM_WORDS] = {};
+    memcpy(words, &p, sizeof(p));
+
+    const uint32_t ret = gdn_kernel(
+            n_blocks, 0, ctx.stream(),
+            q->data, k->data, v->data, g->data, beta->data, state->data,
+            pend_k  != nullptr ? pend_k->data  : nullptr,
+            pend_v  != nullptr ? pend_v->data  : nullptr,
+            pend_gb != nullptr ? pend_gb->data : nullptr,
+            n_rep   != nullptr ? n_rep->data   : nullptr,
+            dst->data,
+            words[0], words[1], words[2], words[3], words[4], words[5],
+            words[6], words[7], words[8], words[9], words[10], words[11],
+            words[12], words[13], words[14], words[15], words[16], words[17]);
+
+    if (ret != 0) {
+        GGML_ABORT("CANN: failed to launch gdn_kernel, ret = %u", ret);
+    }
+}
+
+#endif // ASCEND_910B || ASCEND_310P
