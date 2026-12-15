@@ -119,6 +119,13 @@ if (NOT GGML_SHARED_LIB AND GGML_VULKAN AND NOT GGML_BACKEND_DL)
     endif()
 endif()
 
+# Resolve FreeRKNPU after GGML_INCLUDE_DIR and GGML_LIB_DIR are set.
+# find_dependency() overwrites PACKAGE_PREFIX_DIR with the FreeRKNPU prefix.
+if (NOT GGML_SHARED_LIB AND GGML_FREERKNPU)
+    find_dependency(freerknpu 0.2.0 EXACT CONFIG)
+    set(GGML_FREERKNPU_INTERFACE_LINK_LIBRARIES $<LINK_ONLY:freerknpu::freerknpu>)
+endif()
+
 if (NOT GGML_SHARED_LIB AND GGML_CPU_KLEIDIAI)
     unset(KLEIDIAI_LIBRARY CACHE)
     unset(KLEIDIAI_LIBRARY)

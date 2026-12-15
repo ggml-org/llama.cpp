@@ -1,0 +1,108 @@
+# llama.cpp for FreeRKNPU
+
+> [!NOTE]
+> FreeRKNPU converts F32 activations to F16 before submission. Small magnitudes may round to zero, and F32 output does not guarantee F32 accumulation. Operations requesting explicit activation or accumulator precision remain on the CPU.
+
+## Background
+
+FreeRKNPU is a llama.cpp backend targeting Rockchip RK3588 and RK3588S NPUs through the external open-source [freerknpu](https://github.com/allbilly/freerknpu) runtime, with no proprietary RKNN SDK or runtime required. It shares host memory with the CPU and schedules unsupported operations on the CPU automatically.
+
+## Software & Hardware Support
+
+| Hardware                | Status    | Verified                                                       |
+| ----------------------- | --------- | -------------------------------------------------------------- |
+| Rockchip RK3588/RK3588S | Supported | Orange Pi 5, vendor `rknpu` (`6.1.99-rockchip-rk3588`)         |
+| Rockchip RK3588/RK3588S | Supported | Orange Pi 5, mainline `rocket` (`6.18.67-current-rockchip64`)* |
+
+\* Mainline `rocket` requires Linux 6.18 or newer; the current `0.2.0` revision is verified on vendor `rknpu` and unit-tested against the `rocket` ABI.
+
+If the runtime cannot open a supported NPU device, GGML registers no FreeRKNPU device.
+
+## Supported Data Types and Operations
+
+FreeRKNPU offloads unscaled, default-precision 2D contiguous `MUL_MAT` (check [../ops.md](../ops.md) and [../ops/FreeRKNPU.csv](../ops/FreeRKNPU.csv)).
+
+| Operation | Activations | Weights     | Output      | Shapes                         |
+| --------- | ----------- | ----------- | ----------- | ------------------------------ |
+| `MUL_MAT` | F32 `[M,K]` | F16 `[N,K]` | F32 `[M,N]` | `M=1..512`, `N>=1`, `K=1..4096` |
+
+Hardware tiling (`N > 4096`) and alignment padding are handled transparently inside `libfreerknpu`. Weights residing in a `FreeRKNPU` buffer are lazily prepared once with `freerknpu_weight_prepare` on first use and invalidated automatically on `set_tensor`, `clear`, `reset`, and `free_buffer`.
+
+## CMake Options
+
+| CMake Option     | Default Value | Description                       |
+| ---------------- | ------------- | --------------------------------- |
+| `GGML_FREERKNPU` | `OFF`         | Compile llama.cpp with FreeRKNPU  |
+
+## Environment Variables
+
+| Environment Variable | Default Value | Description                                                                                 |
+| -------------------- | ------------- | ------------------------------------------------------------------------------------------- |
+| `FREERKNPU_DRIVER`   | `auto`        | Driver selection: `auto` (`rknpu` then `rocket`), `rknpu`, `rknpu-exclusive`, or `rocket`   |
+
+## Performance Tunables
+
+| Option / Tool            | Default | Description                                                                          |
+| ------------------------ | ------- | ------------------------------------------------------------------------------------ |
+| `--flash-attn` / `-fa`   | `auto`  | Pass `-fa on` (or `-fa 1` in `llama-bench`) when using `-dev FreeRKNPU -ngl 99`      |
+| `taskset -c 4-7`         | —       | Pin threads to the four Cortex-A76 cores on RK3588 to avoid Cortex-A55 decode jitter |
+
+With `-dev FreeRKNPU -ngl 99`, `llama.cpp` turns `-fa auto` off because `FLASH_ATTN_EXT` runs on the CPU rather than on `FreeRKNPU`. Passing `-fa on` (or omitting `-dev FreeRKNPU -ngl 99` so `FreeRKNPU` acts as an `ACCEL` device with `-ngl 0`) keeps Flash Attention enabled for significantly faster prefill.
+
+## 1. Install FreeRKNPU Runtime
+
+The backend requires `freerknpu` 0.2.0 (`EXACT`). On Debian or Ubuntu, install the DRM headers first:
+
+```sh
+sudo apt-get update && sudo apt-get install -y libdrm-dev
+```
+
+Build and install [freerknpu](https://github.com/allbilly/freerknpu):
+
+```sh
+git clone --branch v0.2.0 --depth 1 https://github.com/allbilly/freerknpu
+cmake -S freerknpu -B freerknpu/build -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$HOME/.local"
+cmake --build freerknpu/build -j "$(nproc)"
+cmake --install freerknpu/build
+```
+
+Verify hardware access (`0` passes, `77` means the driver is unavailable):
+
+```sh
+freerknpu/build/test-matmul rknpu
+```
+
+## 2. Build llama.cpp
+
+```sh
+cmake -B build -DCMAKE_BUILD_TYPE=Release \
+    -DGGML_FREERKNPU=ON \
+    -DCMAKE_PREFIX_PATH="$HOME/.local"
+cmake --build build --config Release -j "$(nproc)"
+```
+
+For dynamically loaded backends, add `-DGGML_BACKEND_DL=ON -DBUILD_SHARED_LIBS=ON`. If `libfreerknpu.so` is installed outside the default loader path, add its `lib` directory to `LD_LIBRARY_PATH`.
+
+## 3. Run and Verify
+
+Run the `MUL_MAT` backend ops suite:
+
+```sh
+build/bin/test-backend-ops test -b FreeRKNPU -o MUL_MAT
+```
+
+A passing run prints `Backend FreeRKNPU: OK`.
+
+Benchmark an F16 model on the A76 cores:
+
+```sh
+taskset -c 4-7 build/bin/llama-bench -m SmolLM2-135M-Instruct-F16.gguf \
+    -p 512 -n 128 -r 3 -t 4 -dev FreeRKNPU -ngl 99 -fa 1
+```
+
+## Limitations
+
+- Only F16 weights are offloaded (`Q8_0` and other quantized models fall back to the CPU).
+- Nonfinite activations, activation magnitudes above 65504, or runtime errors fail graph execution without retrying on the CPU.
+- `GGML_BACKEND_BUFFER_USAGE_COMPUTE` buffers and plain CPU buffers are not weight-cached and fall back to unprepared `freerknpu_matmul`.
+- `FREERKNPU_DRIVER=rknpu-exclusive` holds an exclusive lock on the vendor NPU device, preventing a second process from opening it concurrently.
