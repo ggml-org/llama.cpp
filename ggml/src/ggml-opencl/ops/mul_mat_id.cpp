@@ -832,6 +832,10 @@ void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0, const 
     cl_ulong offset2 = extra2->offset + src2->view_offs;
     cl_ulong offsetd = extrad->offset + dst->view_offs;
 
+    // The MoE GEMV wraps the ids in a sub-buffer, which needs a base-aligned offset;
+    // an unaligned ids view takes the GEMM instead.
+    const bool ids_aligned = offset2 % backend_ctx->alignment == 0;
+
     GGML_UNUSED(offset0);
 
 #ifdef GGML_OPENCL_SOA_Q
@@ -937,7 +941,7 @@ void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0, const 
                 size_t local_size[3] = {64, 2, 1};
                 size_t global_size[3] = {64, 2, 1};
 
-                if (use_adreno_moe_gemv_small_batch(backend_ctx, ne12, ne20, ne02, 16)) { // for gemv
+                if (ids_aligned && use_adreno_moe_gemv_small_batch(backend_ctx, ne12, ne20, ne02, 16)) { // for gemv
                     kernel = backend_ctx->mul_mat_id.kernel_gemv_moe_q4_0_f32_ns;
 
                     cl_mem src1_sub_buffer, buf_src1_image, buf_src2;
@@ -1289,7 +1293,7 @@ void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0, const 
                 size_t local_size[3] = {64, 2, 1};
                 size_t global_size[3] = {64, 2, 1};
 
-                if (use_adreno_moe_gemv_small_batch(backend_ctx, ne12, ne20, ne02, 16)) { // for gemv
+                if (ids_aligned && use_adreno_moe_gemv_small_batch(backend_ctx, ne12, ne20, ne02, 16)) { // for gemv
                     kernel = backend_ctx->mul_mat_id.kernel_gemv_moe_q4_1_f32_ns;
 
                     cl_mem src1_sub_buffer, buf_src1_image, buf_src2;
@@ -1599,7 +1603,7 @@ void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0, const 
                 size_t local_size[3] = {64, 2, 1};
                 size_t global_size[3] = {64, 2, 1};
 
-                if (use_adreno_moe_gemv_small_batch(backend_ctx, ne12, ne20, ne02, 16)) { // for gemv
+                if (ids_aligned && use_adreno_moe_gemv_small_batch(backend_ctx, ne12, ne20, ne02, 16)) { // for gemv
                     kernel = backend_ctx->mul_mat_id.kernel_gemv_moe_q5_0_f32_ns;
 
                     cl_mem src1_sub_buffer, buf_src1_image, buf_src2;
@@ -1891,7 +1895,7 @@ void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0, const 
                 size_t local_size[3] = {64, 2, 1};
                 size_t global_size[3] = {64, 2, 1};
 
-                if (use_adreno_moe_gemv_small_batch(backend_ctx, ne12, ne20, ne02, 16)) { // for gemv
+                if (ids_aligned && use_adreno_moe_gemv_small_batch(backend_ctx, ne12, ne20, ne02, 16)) { // for gemv
                     kernel = backend_ctx->mul_mat_id.kernel_gemv_moe_q5_1_f32_ns;
 
                     cl_mem src1_sub_buffer, buf_src1_image, buf_src2;
@@ -2496,7 +2500,7 @@ void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0, const 
                 size_t local_size[3] = {64, 2, 1};
                 size_t global_size[3] = {64, 2, 1};
 
-                if (use_adreno_moe_gemv_small_batch(backend_ctx, ne12, ne20, ne02, 16)) { // for gemv
+                if (ids_aligned && use_adreno_moe_gemv_small_batch(backend_ctx, ne12, ne20, ne02, 16)) { // for gemv
                     kernel = backend_ctx->mul_mat_id.kernel_gemv_moe_q4_k_f32_ns;
 
                     // Weight-as-texture MoE decode GEMV
@@ -2829,7 +2833,7 @@ void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0, const 
                 size_t local_size[3] = {64, 2, 1};
                 size_t global_size[3] = {64, 2, 1};
 
-                if (use_adreno_moe_gemv_small_batch(backend_ctx, ne12, ne20, ne02, 16)) { // for gemv
+                if (ids_aligned && use_adreno_moe_gemv_small_batch(backend_ctx, ne12, ne20, ne02, 16)) { // for gemv
                     kernel = backend_ctx->mul_mat_id.kernel_gemv_moe_q5_k_f32_ns;
 
                     cl_mem src1_sub_buffer, buf_src1_image, buf_src2;
@@ -3125,7 +3129,7 @@ void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0, const 
                 size_t local_size[3] = {64, 2, 1};
                 size_t global_size[3] = {64, 2, 1};
 
-                if (use_adreno_moe_gemv_small_batch(backend_ctx, ne12, ne20, ne02, 16)) { // for gemv
+                if (ids_aligned && use_adreno_moe_gemv_small_batch(backend_ctx, ne12, ne20, ne02, 16)) { // for gemv
                     kernel = backend_ctx->mul_mat_id.kernel_gemv_moe_q6_k_f32_ns;
 
                     cl_mem src1_sub_buffer, buf_src1_image, buf_src2;
@@ -3421,7 +3425,7 @@ void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0, const 
                 size_t local_size[3] = {64, 2, 1};
                 size_t global_size[3] = {64, 2, 1};
 
-                if (use_adreno_moe_gemv_small_batch(backend_ctx, ne12, ne20, ne02, 16)) { // for gemv
+                if (ids_aligned && use_adreno_moe_gemv_small_batch(backend_ctx, ne12, ne20, ne02, 16)) { // for gemv
                     kernel = backend_ctx->mul_mat_id.kernel_gemv_moe_mxfp4_f32_ns;
 
                     // Weight-as-texture MoE decode GEMV (see q4_K _wimg)
