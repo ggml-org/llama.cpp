@@ -25,15 +25,16 @@ runs:
     - name: Install Hugging Face Hub CLI
       shell: bash
       run: |
-        python3 -m venv .venv-hf
-        .venv-hf/bin/pip install -U huggingface_hub[hf_xet]==1.28.0
+        python3 -m venv .venv-hf 2> /dev/null || py -3 -m venv .venv-hf
+        source .venv-hf/bin/activate 2> /dev/null || source .venv-hf/Scripts/activate
+        pip install -U huggingface_hub[hf_xet]==1.28.0
 
     - name: Restore ccache from buckets
       if: ${{ inputs.save != 'true' }}
       shell: bash
       run: |
         set +e -uo pipefail
-        source .venv-hf/bin/activate
+        source .venv-hf/bin/activate 2> /dev/null || source .venv-hf/Scripts/activate
         CCACHE_DIR=$(ccache -k cache_dir)
         if [[ -d "$CCACHE_DIR" ]]; then
             CACHE_PATH=$(hf buckets list "hf://buckets/${{ inputs.hf_bucket }}/${{ inputs.folder }}" --json | jq -r '[.[] | select(.type == "file") | select(.path | startswith("${{ inputs.folder }}/${{ inputs.key }}") and endswith(".tar.gz"))] | sort_by(.path) | last | .path // ""')
@@ -60,7 +61,7 @@ runs:
       run: |
         if [[ -n "$HF_TOKEN" ]]; then
             set +e -uo pipefail
-            source .venv-hf/bin/activate
+            source .venv-hf/bin/activate 2> /dev/null || source .venv-hf/Scripts/activate
             CCACHE_DIR=$(ccache -k cache_dir)
             if [[ -d "$CCACHE_DIR" ]]; then
                 ccache -s
@@ -84,7 +85,7 @@ runs:
       run: |
         if [[ -n "$HF_TOKEN" ]]; then
             set +e -uo pipefail
-            source .venv-hf/bin/activate
+            source .venv-hf/bin/activate 2> /dev/null || source .venv-hf/Scripts/activate
             CACHE_FILES=$(hf buckets list "hf://buckets/${{ inputs.hf_bucket }}/${{ inputs.folder }}" --json | jq -r '[.[] | select(.type == "file") | select((.uploaded_at | .[:19]+"Z" | fromdateiso8601) < (now - 5 * 60)) | select(.path | startswith("${{ inputs.folder }}/${{ inputs.key }}") and endswith(".tar.gz"))] | sort_by(.path)[:-1] | .[] | [.path // ""] | @tsv')
             if [[ -n "$CACHE_FILES" ]]; then
                 echo "Removing old ccache files..."
