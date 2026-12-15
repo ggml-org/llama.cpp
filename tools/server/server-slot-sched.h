@@ -3,8 +3,6 @@
 #include "server-common.h"
 #include "server-task.h"
 
-#include "file-lock.h"
-
 #include <filesystem>
 #include <list>
 #include <memory>
@@ -151,7 +149,8 @@ private:
     // oldest first
     entry_list entries;
 
-    common_file_lock lock;
+    std::string lock_path;
+    bool scanned = false;
 
     server_prompt_cache_disk_stats stats;
 };

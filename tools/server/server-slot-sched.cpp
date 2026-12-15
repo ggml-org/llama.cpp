@@ -1,6 +1,7 @@
 #include "server-slot-sched.h"
 
 #include "common.h"
+#include "file-lock.h"
 #include "hash/hash.h"
 #include "llama.h"
 #include "log.h"
@@ -74,24 +75,6 @@ static const char * FILE_EXT_TMP = ".tmp";
 // of any compat id, other files in the directory are left alone
 static const std::regex re_file_name("[0-9a-f]{16}-[0-9a-f]{32}\\.cache");
 static const std::regex re_file_name_tmp("[0-9a-f]{16}-[0-9a-f]{32}\\.cache\\.tmp");
-
-// TODO: the lock is held for a whole operation, the reads and writes of the large files included
-//       this is simple and correct, but the servers that share the directory wait for each other
-struct server_cache_disk_lock {
-    common_file_lock & lock;
-
-    server_cache_disk_lock(common_file_lock & lock) : lock(lock) {
-        static bool warned = false;
-        if (!lock.acquire() && !warned) {
-            warned = true;
-            SRV_WRN("%s", "failed to lock the disk prompt cache directory, do not share it with another server\n");
-        }
-    }
-
-    ~server_cache_disk_lock() {
-        lock.close();
-    }
-};
 
 struct server_cache_disk_header {
     uint32_t magic   = 0x48434143; // "CACH"
@@ -185,8 +168,11 @@ static server_cache_disk_header read_header(std::ifstream & in, const std::strin
 }
 
 server_prompt_cache_disk::server_prompt_cache_disk(const std::string & dir, const std::string & compat, size_t limit_size, bool has_mtmd)
-        : dir(dir), compat(compat), limit_size(limit_size), has_mtmd(has_mtmd), lock((this->dir / ".lock").string()) {
-    server_cache_disk_lock guard(lock);
+        : dir(dir), compat(compat), limit_size(limit_size), has_mtmd(has_mtmd), lock_path((this->dir / ".lock").string()) {
+    common_file_lock lock(lock_path);
+    if (!lock.acquire()) {
+        return;
+    }
     refresh();
 
     const size_t n_usable = std::count_if(entries.begin(), entries.end(), [](const auto & entry) {
@@ -261,6 +247,7 @@ void server_prompt_cache_disk::refresh() {
     entries.sort([](const auto & a, const auto & b) {
         return a.t_used < b.t_used;
     });
+    scanned = true;
 }
 
 size_t server_prompt_cache_disk::size() const {
@@ -374,7 +361,10 @@ bool server_prompt_cache_disk::save(const server_prompt_cache_state & state) {
         return false;
     }
 
-    server_cache_disk_lock guard(lock);
+    common_file_lock lock(lock_path);
+    if (!lock.acquire()) {
+        return false;
+    }
     refresh();
 
     for (auto it = entries.begin(); it != entries.end(); ++it) {
@@ -498,11 +488,14 @@ server_prompt_cache_disk::entry_list::iterator server_prompt_cache_disk::find(co
 
 bool server_prompt_cache_disk::load(const server_tokens & tokens, size_t n_prefix_min, size_t n_tokens_max, server_prompt_cache_state & state) {
     // the lock is taken only if the files that are known so far have a match
-    if (find(tokens, n_prefix_min, n_tokens_max) == entries.end()) {
+    if (scanned && find(tokens, n_prefix_min, n_tokens_max) == entries.end()) {
         return false;
     }
 
-    server_cache_disk_lock guard(lock);
+    common_file_lock lock(lock_path);
+    if (!lock.acquire()) {
+        return false;
+    }
     refresh();
 
     const auto it = find(tokens, n_prefix_min, n_tokens_max);

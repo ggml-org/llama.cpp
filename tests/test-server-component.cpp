@@ -458,6 +458,30 @@ static void test_server_prompt_cache_disk(testing & t) {
     }
 
     {
+        fs::remove_all(dir);
+        fs::create_directories(dir);
+        server_prompt_cache_disk disk(dir.string(), compat, 0, false);
+        t.assert_true("save before lock failure", disk.save(state));
+        const auto tmp = dir / (disk.get_entries().front().name + ".tmp");
+        std::ofstream(tmp) << "partial";
+        const auto lock = dir / ".lock";
+        fs::remove(lock);
+        fs::create_directory(lock);
+
+        server_prompt_cache_disk restarted(dir.string(), compat, 0, false);
+        t.assert_true("no unlocked scan", restarted.get_entries().empty());
+        server_prompt_cache_state loaded;
+        t.assert_true("no unlocked load", !disk.load(tokens, 0, 100000, loaded));
+        t.assert_true("no unlocked save", !disk.save(make_cache_state(n_tok, 2, 1000)));
+        t.assert_true("no unlocked cleanup", fs::exists(tmp));
+
+        fs::remove(lock);
+        t.assert_true("retry initial scan", restarted.load(tokens, 0, 100000, loaded));
+        t.assert_true("cleanup after lock recovery", !fs::exists(tmp));
+        t.assert_true("save after lock recovery", disk.save(make_cache_state(n_tok, 2, 1000)));
+    }
+
+    {
         // two servers with different models share the directory, both started on an empty directory
         fs::remove_all(dir);
         fs::create_directories(dir);
