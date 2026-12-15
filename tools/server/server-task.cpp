@@ -639,6 +639,98 @@ json server_task_result_cmpl_final::to_json_oaicompat_resp() {
     return res;
 }
 
+static json responses_reasoning_item(const std::string & id, const std::string & text, bool incomplete) {
+    return json {
+        {"id",      id},
+        {"summary", json::array()},
+        {"type",    "reasoning"},
+        {"content", json::array({ json {
+            {"text", text},
+            {"type", "reasoning_text"},
+        }})},
+        {"encrypted_content", ""},
+        {"status",            incomplete ? "incomplete" : "completed"},
+    };
+}
+
+static json responses_message_item(const std::string & id, const std::string & text, bool incomplete) {
+    const json content_part = {
+        {"type",        "output_text"},
+        {"annotations", json::array()},
+        {"logprobs",    json::array()},
+        {"text",        text}
+    };
+    return json {
+        {"type",    "message"},
+        {"status",  incomplete ? "incomplete" : "completed"},
+        {"id",      id},
+        {"content", json::array({content_part})},
+        {"role",    "assistant"}
+    };
+}
+
+static json responses_function_call_item(const common_chat_tool_call & tool_call, bool incomplete) {
+    return json {
+        {"id",        "fc_" + tool_call.id},
+        {"type",      "function_call"},
+        {"status",    incomplete ? "incomplete" : "completed"},
+        {"arguments", tool_call.arguments},
+        {"call_id",   "call_" + tool_call.id},
+        {"name",      tool_call.name}
+    };
+}
+
+static void responses_push_item_done(std::vector<json> & events, const json & item, size_t output_index) {
+    events.push_back(json {
+        {"event", "response.output_item.done"},
+        {"data", json {
+            {"type", "response.output_item.done"},
+            {"output_index", output_index},
+            {"item", item}
+        }}
+    });
+}
+
+static void responses_push_message_done(std::vector<json> & events, const json & item, size_t output_index) {
+    const json & content_part = item.at("content").at(0);
+    events.push_back(json {
+        {"event", "response.output_text.done"},
+        {"data", json {
+            {"type",    "response.output_text.done"},
+            {"item_id", item.at("id")},
+            {"output_index", output_index},
+            {"content_index", 0},
+            {"text",    content_part.at("text")}
+        }}
+    });
+    events.push_back(json {
+        {"event", "response.content_part.done"},
+        {"data", json {
+            {"type",    "response.content_part.done"},
+            {"item_id", item.at("id")},
+            {"output_index", output_index},
+            {"content_index", 0},
+            {"part",    content_part}
+        }}
+    });
+    responses_push_item_done(events, item, output_index);
+}
+
+static void responses_push_function_call_done(std::vector<json> & events, const json & item, size_t output_index) {
+    if (item.at("status") != "incomplete") {
+        events.push_back(json {
+            {"event", "response.function_call_arguments.done"},
+            {"data", json {
+                {"type",         "response.function_call_arguments.done"},
+                {"item_id",      item.at("id")},
+                {"output_index", output_index},
+                {"arguments",    item.at("arguments")},
+            }}
+        });
+    }
+    responses_push_item_done(events, item, output_index);
+}
+
 json server_task_result_cmpl_final::to_json_oaicompat_resp_stream() {
     const auto termination = responses_termination_for(stop);
     const bool message_incomplete   = termination.incomplete && oaicompat_msg.tool_calls.empty();
@@ -648,112 +740,33 @@ json server_task_result_cmpl_final::to_json_oaicompat_resp_stream() {
     std::vector<json> output;
     size_t output_index = 0;
 
+    // items finished by a partial result already had their done events sent
     if (oaicompat_msg.reasoning_content != "") {
         const size_t item_output_index = output_index++;
-        const json output_item = json {
-            {"id",      oai_resp_reasoning_id},
-            {"summary", json::array()},
-            {"type",    "reasoning"},
-            {"content", json::array({ json {
-                {"text", oaicompat_msg.reasoning_content},
-                {"type", "reasoning_text"},
-            }})},
-            {"encrypted_content", ""},
-            {"status",            reasoning_incomplete ? "incomplete" : "completed"},
-        };
-
-        server_sent_events.push_back(json {
-            {"event", "response.output_item.done"},
-            {"data", json {
-                {"type", "response.output_item.done"},
-                {"output_index", item_output_index},
-                {"item", output_item}
-            }}
-        });
+        const json output_item = responses_reasoning_item(oai_resp_reasoning_id, oaicompat_msg.reasoning_content, reasoning_incomplete);
+        if (!oai_resp_reasoning_done) {
+            responses_push_item_done(server_sent_events, output_item, item_output_index);
+        }
         output.push_back(output_item);
     }
 
     if (oaicompat_msg.content != "") {
         const size_t item_output_index = output_index++;
-        server_sent_events.push_back(json {
-            {"event", "response.output_text.done"},
-            {"data", json {
-                {"type",    "response.output_text.done"},
-                {"item_id", oai_resp_message_id},
-                {"output_index", item_output_index},
-                {"content_index", 0},
-                {"text",    oaicompat_msg.content}
-            }}
-        });
-
-        const json content_part = {
-            {"type",        "output_text"},
-            {"annotations", json::array()},
-            {"logprobs",    json::array()},
-            {"text",        oaicompat_msg.content}
-        };
-
-        server_sent_events.push_back(json {
-            {"event", "response.content_part.done"},
-            {"data", json {
-                {"type",    "response.content_part.done"},
-                {"item_id", oai_resp_message_id},
-                {"output_index", item_output_index},
-                {"content_index", 0},
-                {"part",    content_part}
-            }}
-        });
-        const json output_item = {
-            {"type",    "message"},
-            {"status",  message_incomplete ? "incomplete" : "completed"},
-            {"id",      oai_resp_message_id},
-            {"content", json::array({content_part})},
-            {"role",    "assistant"}
-        };
-
-        server_sent_events.push_back(json {
-            {"event", "response.output_item.done"},
-            {"data", json {
-                {"type", "response.output_item.done"},
-                {"output_index", item_output_index},
-                {"item", output_item}
-            }}
-        });
+        const json output_item = responses_message_item(oai_resp_message_id, oaicompat_msg.content, message_incomplete);
+        if (!oai_resp_message_done) {
+            responses_push_message_done(server_sent_events, output_item, item_output_index);
+        }
         output.push_back(output_item);
     }
 
     const auto & tool_calls = oaicompat_msg.tool_calls;
     for (size_t i = 0; i < tool_calls.size(); ++i) {
-        const auto & tool_call = tool_calls[i];
         const bool call_incomplete = responses_tool_call_incomplete(stop, i, tool_calls.size());
         const size_t item_output_index = output_index++;
-        const json output_item = {
-            {"id",        "fc_" + tool_call.id},
-            {"type",      "function_call"},
-            {"status",    call_incomplete ? "incomplete" : "completed"},
-            {"arguments", tool_call.arguments},
-            {"call_id",   "call_" + tool_call.id},
-            {"name",      tool_call.name}
-        };
-        if (!call_incomplete) {
-            server_sent_events.push_back(json {
-                {"event", "response.function_call_arguments.done"},
-                {"data", json {
-                    {"type",         "response.function_call_arguments.done"},
-                    {"item_id",      output_item.at("id")},
-                    {"output_index", item_output_index},
-                    {"arguments",    tool_call.arguments},
-                }}
-            });
+        const json output_item = responses_function_call_item(tool_calls[i], call_incomplete);
+        if (i >= oai_resp_fc_done) {
+            responses_push_function_call_done(server_sent_events, output_item, item_output_index);
         }
-        server_sent_events.push_back(json {
-            {"event", "response.output_item.done"},
-            {"data", json {
-                {"type", "response.output_item.done"},
-                {"output_index", item_output_index},
-                {"item", output_item}
-            }}
-        });
         output.push_back(output_item);
     }
 
@@ -1086,6 +1099,10 @@ void server_task_result_cmpl_partial::update(task_result_state & state) {
     oai_resp_message_id    = state.oai_resp_message_id;
     oai_resp_fc_id         = state.oai_resp_fc_id;
 
+    oai_resp_reasoning_done = state.oai_resp_reasoning_done;
+    oai_resp_message_done   = state.oai_resp_message_done;
+    oai_resp_fc_done        = state.oai_resp_fc_done;
+
     // track if the accumulated message has any reasoning content
     anthropic_has_reasoning = !state.chat_msg.reasoning_content.empty();
 
@@ -1094,9 +1111,27 @@ void server_task_result_cmpl_partial::update(task_result_state & state) {
     }
 
     // Pre-compute state updates based on diffs (for next chunk)
+    bool oai_resp_item_finished = false;
     for (const common_chat_msg_diff & diff : oaicompat_msg_diffs) {
         if (!diff.reasoning_content_delta.empty() && !state.thinking_block_started) {
             state.thinking_block_started = true;
+        }
+        if (res_type == TASK_RESPONSE_TYPE_OAI_RESP) {
+            // mirrors to_json_oaicompat_resp(): an output item is done once the next one is added
+            const bool adds_message = !diff.content_delta.empty() && !state.text_block_started;
+            const bool adds_call    = !diff.tool_call_delta.name.empty();
+            if ((adds_message || adds_call) && state.thinking_block_started && !state.oai_resp_reasoning_done) {
+                state.oai_resp_reasoning_done = true;
+                oai_resp_item_finished = true;
+            }
+            if (adds_call && (state.text_block_started || adds_message) && !state.oai_resp_message_done) {
+                state.oai_resp_message_done = true;
+                oai_resp_item_finished = true;
+            }
+            if (adds_call && diff.tool_call_index > state.oai_resp_fc_done) {
+                state.oai_resp_fc_done = diff.tool_call_index;
+                oai_resp_item_finished = true;
+            }
         }
         if (!diff.content_delta.empty() && !state.text_block_started) {
             state.text_block_started = true;
@@ -1107,6 +1142,9 @@ void server_task_result_cmpl_partial::update(task_result_state & state) {
         if (!diff.tool_call_delta.name.empty()) {
             state.oai_resp_fc_id = diff.tool_call_delta.id;
         }
+    }
+    if (oai_resp_item_finished) {
+        oai_resp_msg = state.chat_msg;
     }
 }
 
@@ -1290,6 +1328,26 @@ json server_task_result_cmpl_partial::to_json_oaicompat_resp() {
         });
     }
 
+    const size_t message_output_index = anthropic_has_reasoning ? 1 : 0;
+    auto finish_reasoning = [&]() {
+        if (thinking_block_started && !oai_resp_reasoning_done) {
+            responses_push_item_done(events, responses_reasoning_item(oai_resp_reasoning_id, oai_resp_msg.reasoning_content, false), 0);
+            oai_resp_reasoning_done = true;
+        }
+    };
+    auto finish_message = [&]() {
+        if (text_block_started && !oai_resp_message_done) {
+            responses_push_message_done(events, responses_message_item(oai_resp_message_id, oai_resp_msg.content, false), message_output_index);
+            oai_resp_message_done = true;
+        }
+    };
+    auto finish_calls_before = [&](size_t tool_call_index) {
+        for (; oai_resp_fc_done < tool_call_index && oai_resp_fc_done < oai_resp_msg.tool_calls.size(); ++oai_resp_fc_done) {
+            const size_t output_index = message_output_index + (text_block_started ? 1 : 0) + oai_resp_fc_done;
+            responses_push_function_call_done(events, responses_function_call_item(oai_resp_msg.tool_calls[oai_resp_fc_done], false), output_index);
+        }
+    };
+
     for (const common_chat_msg_diff & diff : oaicompat_msg_diffs) {
         if (!diff.reasoning_content_delta.empty()) {
             if (!thinking_block_started) {
@@ -1324,6 +1382,7 @@ json server_task_result_cmpl_partial::to_json_oaicompat_resp() {
 
         if (!diff.content_delta.empty()) {
             if (!text_block_started) {
+                finish_reasoning();
                 events.push_back(json {
                     {"event", "response.output_item.added"},
                     {"data", json {
@@ -1366,6 +1425,9 @@ json server_task_result_cmpl_partial::to_json_oaicompat_resp() {
         }
 
         if (!diff.tool_call_delta.name.empty()) {
+            finish_reasoning();
+            finish_message();
+            finish_calls_before(diff.tool_call_index);
             events.push_back(json {
                 {"event", "response.output_item.added"},
                 {"data", json {
