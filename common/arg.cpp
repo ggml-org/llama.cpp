@@ -3504,8 +3504,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         ex == LLAMA_EXAMPLE_CLI ?
         "select built-in tools for local --agent sessions (default: all, use \"none\" to disable built-ins)" :
         "experimental: select built-in tools for the server-side agent (default: all, use \"none\" to disable built-ins)\n"
-        "available tools: read_file, file_glob_search, grep_search, exec_shell_command, background_task, write_file, edit_file, get_info, get_datetime, search_chat\n"
-        "note: for security reasons, this will limit --cors-origins to localhost by default",
+        "available tools: read_file, file_glob_search, grep_search, exec_shell_command, background_task, write_file, edit_file, get_info, get_datetime, search_chat",
         [](common_params & params, const std::string & value) {
             params.server_tools = parse_csv_row(value);
         }
@@ -3530,16 +3529,14 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_ALLOW_UNAUTHENTICATED_TOOLS"));
     add_opt(common_arg(
         {"--mcp-servers-config"}, "PATH",
-        "experimental: path to JSON file with MCP server definitions (Cursor-compatible format) - do not enable in untrusted environments (default: none)\n"
-        "note: for security reasons, this will limit --cors-origins to localhost by default",
+        "experimental: path to JSON file with MCP server definitions (Cursor-compatible format) - do not enable in untrusted environments (default: none)",
         [](common_params & params, const std::string & value) {
             params.mcp_servers_config = value;
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_MCP_SERVERS_CONFIG"));
     add_opt(common_arg(
         {"--mcp-servers-json"}, "JSON",
-        "experimental: inline JSON with MCP server definitions (Cursor-compatible format) - do not enable in untrusted environments (default: none)\n"
-        "note: for security reasons, this will limit --cors-origins to localhost by default",
+        "experimental: inline JSON with MCP server definitions (Cursor-compatible format) - do not enable in untrusted environments (default: none)",
         [](common_params & params, const std::string & value) {
             params.mcp_servers_json = value;
         }

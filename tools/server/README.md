@@ -208,11 +208,11 @@ For the full list of features, please refer to [server's changelog](https://gith
 | `--ui-config-file, --webui-config-file PATH` | JSON file that provides default UI settings (overrides UI defaults)<br/>(env: LLAMA_ARG_UI_CONFIG_FILE) |
 | `--ui-mcp-proxy, --webui-mcp-proxy, --no-ui-mcp-proxy, --no-webui-mcp-proxy` | experimental: whether to enable MCP CORS proxy, for Llama Chat to reach public MCP servers without CORS headers; local and private addresses are refused unless --ui-mcp-proxy-allow-private-urls is set - do not enable in untrusted environments (default: disabled)<br/>note: for security reasons, this will limit --cors-origins to localhost by default<br/>(env: LLAMA_ARG_UI_MCP_PROXY) |
 | `--ui-mcp-proxy-allow-private-urls` | allow the MCP CORS proxy to reach local or private addresses (e.g. MCP servers on localhost or LAN) - anyone who can reach the proxy can then reach your local network (default: disabled, only public addresses)<br/>note: only has effect with --ui-mcp-proxy<br/>(env: LLAMA_ARG_UI_MCP_PROXY_ALLOW_PRIVATE_URLS) |
-| `--tools TOOL1,TOOL2,...` | experimental: select built-in tools for the server-side agent (default: all, use "none" to disable built-ins)<br/>available tools: read_file, file_glob_search, grep_search, exec_shell_command, background_task, write_file, edit_file, get_info, get_datetime, search_chat<br/>note: for security reasons, this will limit --cors-origins to localhost by default<br/>(env: LLAMA_ARG_TOOLS) |
+| `--tools TOOL1,TOOL2,...` | experimental: select built-in tools for the server-side agent (default: all, use "none" to disable built-ins)<br/>available tools: read_file, file_glob_search, grep_search, exec_shell_command, background_task, write_file, edit_file, get_info, get_datetime, search_chat<br/>(env: LLAMA_ARG_TOOLS) |
 | `--tools-runtime OPTION` | experimental: run tools in a separate runtime environment (default: none, use host environment)<br/>available options:<br/>  'docker:<image>', 'podman:<image>': start a container per active agent session and remove it when the session is unloaded<br/>  'docker-container:<id>', 'podman-container:<id>': use an existing container by ID, won't stop on server exit<br/>  'ssh:<target>': run tools on a remote POSIX host over SSH, key-based auth and a trusted host key are required<br/><br/>(env: LLAMA_ARG_TOOLS_RUNTIME) |
 | `--allow-unauthenticated-tools` | allow MCP proxy on a non-loopback address without an API key - only for trusted networks (default: disabled)<br/>(env: LLAMA_ARG_ALLOW_UNAUTHENTICATED_TOOLS) |
-| `--mcp-servers-config PATH` | experimental: path to JSON file with MCP server definitions (Cursor-compatible format) - do not enable in untrusted environments (default: none)<br/>note: for security reasons, this will limit --cors-origins to localhost by default<br/>(env: LLAMA_ARG_MCP_SERVERS_CONFIG) |
-| `--mcp-servers-json JSON` | experimental: inline JSON with MCP server definitions (Cursor-compatible format) - do not enable in untrusted environments (default: none)<br/>note: for security reasons, this will limit --cors-origins to localhost by default<br/>(env: LLAMA_ARG_MCP_SERVERS_JSON) |
+| `--mcp-servers-config PATH` | experimental: path to JSON file with MCP server definitions (Cursor-compatible format) - do not enable in untrusted environments (default: none)<br/>(env: LLAMA_ARG_MCP_SERVERS_CONFIG) |
+| `--mcp-servers-json JSON` | experimental: inline JSON with MCP server definitions (Cursor-compatible format) - do not enable in untrusted environments (default: none)<br/>(env: LLAMA_ARG_MCP_SERVERS_JSON) |
 | `--agent-key KEY` | key for agent sessions, separate from --api-key (default: generated at startup)<br/>(env: LLAMA_ARG_AGENT_KEY) |
 | `-ag, --agent, -no-ag, --no-agent` | enable server-side agent sessions at /agent/ws (default: enabled with all built-in tools)<br/>(env: LLAMA_ARG_AGENT) |
 | `--ui, --webui, --no-ui, --no-webui` | whether to enable Llama Chat, the built-in chat app (default: enabled)<br/>(env: LLAMA_ARG_UI) |
@@ -391,7 +391,9 @@ For more details, please refer to [multimodal documentation](../../docs/multimod
 
 ### Server-side agent
 
-`--agent` enables persistent sessions on the [agent WebSocket](./README-dev.md#agent-sessions) at `/agent/ws`. It is on by default in router and single-model modes. `--no-agent` disables the endpoint. Check `agent_enabled` in `/props` for availability.
+`--agent` enables persistent sessions on the [agent WebSocket](./README-dev.md#agent-sessions) at `/agent/ws`. It is on by default for standalone servers and routers. In router mode, only the router runs the agent. Its model instances never expose agent endpoints. Use `--no-agent` to disable server-side sessions. Clients can check `agent_enabled` in `/props`.
+
+See [the agent architecture](../agent/README.md) for the differences between browser and server mode.
 
 Paired clients share the server's tools and conversation history under `sessions` in the llama.cpp config directory. Agent authentication is required even on localhost. `--api-key` protects inference and the optional MCP proxy separately.
 
@@ -431,7 +433,7 @@ The same JSON can be passed inline with `--mcp-servers-json`. Each entry under `
 
 The agent discovers MCP tools when it loads a session. `session.tools` lists them as `<server>_<tool>` alongside the built-in tools. A name colliding with an already registered tool is skipped. MCP servers can be the only tools available.
 
-The child process runs with the same privileges as the server, so only declare commands you trust. As with `--tools`, `--cors-origins` then defaults to `localhost`.
+By default the child process runs with the same privileges as the server, so only declare commands you trust.
 
 Note: `--ui-mcp-proxy` is unrelated, it only lets Llama Chat reach public MCP servers that do not send CORS headers. By default it refuses local and private addresses (loopback, LAN, link-local); either connect to those from Llama Chat directly (the MCP server must send CORS headers), or add `--ui-mcp-proxy-allow-private-urls`.
 
@@ -441,7 +443,9 @@ Any server written against the [MCP specification](https://modelcontextprotocol.
 
 By default the server reflects any `Origin` header back with credentials allowed. This matches the old, always-on `*` behavior and is fine as long as the server only exposes stateless, read-only endpoints.
 
-The agent WebSocket accepts only same-origin browser connections by default. Enabling agent tools, MCP servers or the MCP proxy also sets `--cors-origins` to `localhost` for the rest of the server. Pass `--cors-origins` explicitly to override these defaults.
+The `/agent/` endpoints, including the WebSocket, accept only same-origin browser requests by default, even with `--cors-origins '*'`. To allow a separately hosted UI, list its origin explicitly. Browser pairing also requires the browser to send the `SameSite=Strict` cookie.
+
+Enabling `--ui-mcp-proxy` changes the default `--cors-origins` to `localhost` for the rest of the server. Configuring native tools or stdio MCP servers does not.
 
 Recommended `--cors-origins` setting, depending on where the server runs:
 

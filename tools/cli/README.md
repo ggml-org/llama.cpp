@@ -10,11 +10,20 @@ llama-cli -m model.gguf --agent --resume <id>
 llama-cli --server-base http://127.0.0.1:8080 --agent --agent-key "$LLAMA_ARG_AGENT_KEY"
 ```
 
-`/new` starts a fresh conversation on the next message. `/resume` lists saved sessions, most recent first. Use `/resume 2` or `/resume <id>` to select one directly.
+| Command | What it does |
+|---|---|
+| `/new` | Start a fresh conversation on the next message. The previous one stays on disk. |
+| `/resume` | List saved conversations, most recent first. Use `/resume 2` or `/resume <id>` to select one directly. |
+| `/compact` | Summarize the current conversation and keep recent steps in context. The original messages stay in history. |
+| `/compact on` or `/compact off` | Enable or disable automatic compaction for this conversation. It is on by default. |
 
 Local `--agent` sessions enable all built-in tools by default. Use `--tools none` to disable them or `--tools read_file,grep_search` to select a subset.
 
+When prompted with `Allow this call? [y/N/always/never]`, enter `y` to allow one call or press Enter to reject it. `always` and `never` apply to that tool in this conversation, including after you resume it.
+
 The CLI uses `/agent/ws` in both modes. The server stores conversations under `sessions` in its llama.cpp config directory. The embedded server shares its agent key with the CLI in memory. With `--server-base`, configure tools and MCP on the server and set the same `LLAMA_ARG_AGENT_KEY` or `--agent-key` on both sides. Supply `--api-key` separately if the server requires it.
+
+Exiting the CLI stops its embedded server. With `--server-base`, disconnecting leaves the run on the server. You can [pair Llama Chat](../agent/README.md#authentication) with the same server and follow the conversation there.
 
 <!-- HELP_START -->
 
@@ -188,8 +197,8 @@ The CLI uses `/agent/ws` in both modes. The server stores conversations under `s
 | `-o, --output, --output-file FNAME` | output file (default: '') |
 | `--tools TOOL1,TOOL2,...` | select built-in tools for local --agent sessions (default: all, use "none" to disable built-ins)<br/>(env: LLAMA_ARG_TOOLS) |
 | `--tools-runtime OPTION` | experimental: run tools in a separate runtime environment (default: none, use host environment)<br/>available options:<br/>  'docker:<image>', 'podman:<image>': start a container per active agent session and remove it when the session is unloaded<br/>  'docker-container:<id>', 'podman-container:<id>': use an existing container by ID, won't stop on server exit<br/>  'ssh:<target>': run tools on a remote POSIX host over SSH, key-based auth and a trusted host key are required<br/><br/>(env: LLAMA_ARG_TOOLS_RUNTIME) |
-| `--mcp-servers-config PATH` | experimental: path to JSON file with MCP server definitions (Cursor-compatible format) - do not enable in untrusted environments (default: none)<br/>note: for security reasons, this will limit --cors-origins to localhost by default<br/>(env: LLAMA_ARG_MCP_SERVERS_CONFIG) |
-| `--mcp-servers-json JSON` | experimental: inline JSON with MCP server definitions (Cursor-compatible format) - do not enable in untrusted environments (default: none)<br/>note: for security reasons, this will limit --cors-origins to localhost by default<br/>(env: LLAMA_ARG_MCP_SERVERS_JSON) |
+| `--mcp-servers-config PATH` | experimental: path to JSON file with MCP server definitions (Cursor-compatible format) - do not enable in untrusted environments (default: none)<br/>(env: LLAMA_ARG_MCP_SERVERS_CONFIG) |
+| `--mcp-servers-json JSON` | experimental: inline JSON with MCP server definitions (Cursor-compatible format) - do not enable in untrusted environments (default: none)<br/>(env: LLAMA_ARG_MCP_SERVERS_JSON) |
 | `--agent-key KEY` | key for agent sessions, separate from --api-key (default: generated at startup)<br/>(env: LLAMA_ARG_AGENT_KEY) |
 | `-ag, --agent, -no-ag, --no-agent` | use server-side agent sessions over /agent/ws (default: disabled)<br/>(env: LLAMA_ARG_AGENT) |
 | `--resume ID` | resume an existing agent session by ID (requires --agent) |
