@@ -550,6 +550,8 @@ void ggml_gemv_q4_0_4x8_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const vo
         const block_q8_0 * a_ptr = (const block_q8_0 *) vy;
         float32x4_t acc = vdupq_n_f32(0);
         for (int b = 0; b < nb; b++) {
+            ggml_prefetch_block(b_ptr + 16); // about 1 KiB ahead
+
             int16x8_t sum[4] = { vdupq_n_s16(0), vdupq_n_s16(0), vdupq_n_s16(0), vdupq_n_s16(0) };
 
             for (int k = 0; k < 2; k++) {
@@ -2974,6 +2976,8 @@ void ggml_gemv_q8_0_4x8_q8_0(int                        n,
         const block_q8_0 * a_ptr = (const block_q8_0 *) vy;
         float32x4_t        acc   = vdupq_n_f32(0);
         for (int b = 0; b < nb; b++) {
+            ggml_prefetch_block(b_ptr + 8); // about 1 KiB ahead
+
             int32x4_t sum[4] = { vdupq_n_s32(0), vdupq_n_s32(0), vdupq_n_s32(0), vdupq_n_s32(0) };
 
             for (int k = 0; k < 4; k += 2) {
