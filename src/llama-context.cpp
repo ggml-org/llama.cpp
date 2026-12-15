@@ -860,11 +860,50 @@ void llama_context::sched_new(const sched_params & params) {
     sched_params_cur = params;
 }
 
+std::vector<std::pair<ggml_backend_t, size_t>> llama_context::moe_cache_borrow_reserve(const llama_memory_context_i * mctx) {
+    std::vector<std::pair<ggml_backend_t, size_t>> res;
+
+    const std::vector<ggml_backend_t> backends = moe_cache->borrow_backends();
+    if (backends.empty()) {
+        return res;
+    }
+
+    // a decode step (one token per sequence) must be a small ubatch
+    const uint32_t n_tokens = moe_cache->borrow_n_tokens();
+    if (n_tokens == 0) {
+        LLAMA_LOG_INFO("%s: the MoE cache does not use the compute buffer: every ubatch copies the host experts to the device\n", __func__);
+        return res;
+    }
+    if (std::min(cparams.n_ctx, cparams.n_ubatch) <= n_tokens || cparams.n_seq_max > n_tokens) {
+        LLAMA_LOG_INFO("%s: the MoE cache does not use the compute buffer: needs n_ubatch > %u and n_seq_max <= %u\n", __func__, n_tokens, n_tokens);
+        return res;
+    }
+
+    // the buffers of the new scheduler are still empty, so this reserve gives the size that the small ubatches need
+    // a ubatch of all the sequences works with a unified KV cache and with a stream per sequence, the size grows about linearly with its tokens
+    const uint32_t n_seqs     = cparams.n_seq_max;
+    const uint32_t n_measured = n_tokens/n_seqs*n_seqs;
+    if (!graph_reserve(n_measured, n_seqs, std::min(n_measured, cparams.n_outputs_max), mctx)) {
+        LLAMA_LOG_WARN("%s: the MoE cache does not use the compute buffer: failed to reserve a small ubatch graph\n", __func__);
+        return res;
+    }
+    for (ggml_backend_t backend : backends) {
+        res.emplace_back(backend, (size_t) ((uint64_t) ggml_backend_sched_get_buffer_size(sched.get(), backend)*n_tokens/n_measured));
+    }
+    return res;
+}
+
 // a context with a parent (the target of a draft context: MTP, DFlash, Eagle3, a draft model) never computes at the same
 // time as it, so it can allocate its graphs in the compute buffers of the parent
 llama_context * llama_context::sched_shared_parent() const {
     llama_context * parent = ctx_parent;
     if (parent == nullptr) {
+        return nullptr;
+    }
+
+    // a draft graph can overwrite the experts that the parent keeps between decode steps
+    if (parent->moe_cache && parent->moe_cache->borrow_active()) {
+        LLAMA_LOG_INFO("%s: the MoE cache uses the parent compute buffers, not sharing them\n", __func__);
         return nullptr;
     }
 
@@ -936,6 +975,9 @@ void llama_context::sched_reserve() {
         res->reset();
     }
 
+    // with the MoE cache only the first reserve creates the scheduler (no pipeline parallelism), the later ones reuse it
+    const bool sched_created = !sched;
+
     sched_new({
         /*.max_nodes  =*/ max_nodes,
         /*.parallel   =*/ cparams.pipeline_parallel,
@@ -957,6 +999,13 @@ void llama_context::sched_reserve() {
     LLAMA_LOG_DEBUG("%s: worst-case: n_tokens = %d, n_seqs = %d, n_outputs = %d\n", __func__, n_tokens, n_seqs, n_outputs);
 
     resolve_fused_ops(mctx.get(), n_seqs);
+
+    // the MoE cache borrows the part of the compute buffer that only the large ubatches use
+    // only the main decoder uses the borrowed layers
+    std::vector<std::pair<ggml_backend_t, size_t>> borrow_need;
+    if (sched_created && !sched_child && moe_cache && memory && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && !model.no_alloc() && !cparams.training) {
+        borrow_need = moe_cache_borrow_reserve(mctx.get());
+    }
 
     // reserve worst-case graph
     int n_splits_pp        = -1;
@@ -997,6 +1046,15 @@ void llama_context::sched_reserve() {
         n_input_tensors_pp = this->n_input_tensors;
 
         graph_has_logits = get_gf_res_reserve()->get_logits() != nullptr;
+    }
+
+    // the margin covers the small graphs that need more than the measured one, and the alignment and padding of the banks
+    for (const auto & [backend, need] : borrow_need) {
+        const size_t have   = ggml_backend_sched_get_buffer_size(sched.get(), backend);
+        const size_t margin = need/4;
+        LLAMA_LOG_INFO("%s: %s compute buffer = %.2f MiB, the small ubatches need %.2f MiB + %.2f MiB margin\n", __func__,
+                ggml_backend_name(backend), have/1024.0/1024.0, need/1024.0/1024.0, margin/1024.0/1024.0);
+        moe_cache->borrow(backend, have > need + margin ? have - need - margin : 0);
     }
 
     // reserve with tg (token generation) graph to get the number of splits and nodes
@@ -1183,6 +1241,11 @@ bool llama_context::memory_update(bool optimize) {
             res->reset();
         }
         gf_res_prev_active = nullptr;
+
+        // the memory update graphs use the compute buffer without the MoE cache banks
+        if (moe_cache) {
+            moe_cache->borrow_invalidate();
+        }
 
         if (!mctx->apply()) {
             LLAMA_LOG_ERROR("%s: failed to apply memory update\n", __func__);
@@ -2005,6 +2068,10 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
         if (!ggml_backend_sched_alloc_graph(sched.get(), gf)) {
             LLAMA_LOG_ERROR("%s: failed to allocate graph\n", __func__);
+            // a failed allocation can free the compute buffer, and a new one at the same address does not hold the MoE cache banks
+            if (moe_cache) {
+                moe_cache->borrow_invalidate();
+            }
             ret = GGML_STATUS_ALLOC_FAILED;
             return nullptr;
         }
@@ -3245,6 +3312,10 @@ ggml_cgraph * llama_context::graph_reserve(
     } else if (!ggml_backend_sched_reserve(sched.get(), gf)) {
         GGML_ASSERT(!sizes);
         LLAMA_LOG_ERROR("%s: failed to allocate compute buffers\n", __func__);
+        // a failed reserve can free the compute buffer, and a new one at the same address does not hold the MoE cache banks
+        if (moe_cache) {
+            moe_cache->borrow_invalidate();
+        }
         return nullptr;
     }
 
@@ -4364,6 +4435,10 @@ llama_memory_breakdown llama_context::memory_breakdown() const {
     return ret;
 }
 
+llama_test_moe_cache_borrow_info llama_context::moe_cache_borrow_info(ggml_backend_dev_t dev) const {
+    return moe_cache ? moe_cache->borrow_info(dev) : llama_test_moe_cache_borrow_info{};
+}
+
 //
 // training
 //
@@ -5382,6 +5457,10 @@ int32_t llama_process(llama_context * ctx, llama_process_type type, llama_batch_
 
 llama_memory_breakdown llama_get_memory_breakdown(const struct llama_context * ctx) {
     return ctx->memory_breakdown();
+}
+
+llama_test_moe_cache_borrow_info llama_test_get_moe_cache_borrow_info(const struct llama_context * ctx, ggml_backend_dev_t dev) {
+    return ctx->moe_cache_borrow_info(dev);
 }
 
 llama_context * llama_get_ctx_other(struct llama_context * ctx) {
