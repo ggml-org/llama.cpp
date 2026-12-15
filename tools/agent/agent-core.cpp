@@ -9,7 +9,6 @@
 #include <iterator>
 #include <map>
 #include <memory>
-#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -122,6 +121,7 @@ struct session {
 
 // a pushed message, copied
 struct in_msg {
+    in_msg * next = nullptr;
     agent_ev_inp_type type;
     int         sess = 0;
     int         re   = 0;
@@ -149,10 +149,31 @@ struct request {
 };
 
 struct ctx {
-    // TODO @ngxson : make the inbox non-blocking so agent_tick never waits for agent_push
-    std::mutex         mu;
-    std::deque<in_msg> inbox; // guarded by mu
+    std::atomic<in_msg *> inbox{nullptr};
+    in_msg * ready = nullptr;
     std::atomic<int>   next_id{1};
+
+    ~ctx() {
+        while (auto msg = pop()) {}
+    }
+
+    std::unique_ptr<in_msg> pop() {
+        if (!ready) {
+            // only the consumer walks the detached batch, in FIFO order
+            auto head = inbox.exchange(nullptr, std::memory_order_acquire);
+            while (head) {
+                auto next = head->next;
+                head->next = ready;
+                ready = head;
+                head = next;
+            }
+        }
+        std::unique_ptr<in_msg> msg(ready);
+        if (msg) {
+            ready = msg->next;
+        }
+        return msg;
+    }
 
     std::deque<out_msg>                     outbox;
     out_msg                                 last;
@@ -835,35 +856,30 @@ int32_t agent_push(agent_ctx * c, const agent_ev_inp * inp) {
         ret  = c->next_id++;
         m.re = ret;
     }
-    std::lock_guard<std::mutex> lock(c->mu);
-    c->inbox.push_back(std::move(m));
+    auto node = new agent::in_msg(std::move(m));
+    node->next = c->inbox.load(std::memory_order_relaxed);
+    while (!c->inbox.compare_exchange_weak(node->next, node, std::memory_order_release, std::memory_order_relaxed)) {}
     return ret;
 }
 
 const agent_ev_out * agent_tick(agent_ctx * c) {
     while (c->outbox.empty()) {
-        agent::in_msg msg;
-        {
-            std::unique_lock<std::mutex> lock(c->mu);
-            if (c->inbox.empty()) {
-                lock.unlock();
-                for (auto & entry : c->sessions) {
-                    auto & s = *entry.second;
-                    if (!s.running() && s.wake && s.deliver(true)) {
-                        s.start();
-                        break;
-                    }
+        auto msg = c->pop();
+        if (!msg) {
+            for (auto & entry : c->sessions) {
+                auto & s = *entry.second;
+                if (!s.running() && s.wake && s.deliver(true)) {
+                    s.start();
+                    break;
                 }
-                if (c->outbox.empty()) {
-                    return nullptr;
-                }
-                break;
             }
-            msg = std::move(c->inbox.front());
-            c->inbox.pop_front();
+            if (c->outbox.empty()) {
+                return nullptr;
+            }
+            break;
         }
         try {
-            c->handle(std::move(msg));
+            c->handle(std::move(*msg));
         } catch (const std::exception & e) {
             c->out_error(std::string("invalid message: ") + e.what());
         }
