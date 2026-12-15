@@ -355,6 +355,14 @@ struct agent_native_sessions::impl {
         }
     }
 
+    agent_native_params session_params(const std::string & id) {
+        auto config = params;
+        config.search_chat = [this, id](const std::string & query, const std::function<bool()> & stop) {
+            return search_chat(id, query, stop);
+        };
+        return config;
+    }
+
     std::string search_chat(const std::string & current, const std::string & query, const std::function<bool()> & stop) {
         std::vector<conversation> chats;
         {
@@ -592,6 +600,16 @@ json agent_native_sessions::request(client & peer, const std::string & method, c
         std::sort(list.begin(), list.end(), [](const json & a, const json & b) { return a.at("updated") > b.at("updated"); });
         return list;
     }
+    if (method == "session.tools" && !params.contains("session")) {
+        auto config = p->session_params("");
+        guard.unlock();
+        if (config.mcp_servers_config.empty() && config.mcp_servers_json.empty()) {
+            config.runtime.clear();
+        }
+        std::unique_ptr<agent_ctx, decltype(&agent_free)> ctx(agent_init(), agent_free);
+        agent_native host(ctx.get(), std::move(config));
+        return json::parse(host.tools_json());
+    }
     if (method == "session.create") {
         auto id = make_id();
         conversation conv;
@@ -753,11 +771,7 @@ json agent_native_sessions::request(client & peer, const std::string & method, c
             s.loading = true;
             guard.unlock();
             try {
-                auto params = p->params;
-                params.search_chat = [this, id](const std::string & query, const std::function<bool()> & stop) {
-                    return p->search_chat(id, query, stop);
-                };
-                auto live = std::make_unique<live_session>(params, s);
+                auto live = std::make_unique<live_session>(p->session_params(id), s);
                 guard.lock();
                 if (p->stopping || peer.closed) {
                     throw std::runtime_error("session client disconnected");

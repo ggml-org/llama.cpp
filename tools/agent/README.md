@@ -11,7 +11,7 @@ In Llama Chat, we use the same C++17 code for the agent loop (`agent-core`) in t
 
 If `/props` returns `agent_enabled: true`, Llama Chat defaults to server mode. You can switch between the two modes in the sidebar. Each has its own list of conversations. We don't copy conversations from one to the other.
 
-`llama-cli --agent` always uses server mode, even when the CLI starts its own `llama-server`.
+`llama-cli` defaults to server-side agent sessions, even when the CLI starts its own `llama-server`. Use `--no-agent` for plain chat.
 
 ## Overall architecture
 

@@ -108,7 +108,7 @@ bool cli_context::init() {
     bool use_external_server = !params.server_base.empty();
     if (params.server_agent) {
         if (params.agent_key.empty() && use_external_server) {
-            ui::show_error("remote agent sessions require --agent-key or LLAMA_ARG_AGENT_KEY");
+            ui::show_error("remote agent sessions require --agent-key or LLAMA_ARG_AGENT_KEY", "use --no-agent for plain chat");
             return false;
         }
         if (params.agent_key.empty()) {
@@ -454,6 +454,17 @@ int cli_context::run() {
         banner += "ftype      : " + model_ftype + "\n";
     }
     banner += "modalities : " + modalities + "\n";
+    if (agent) {
+        banner += "agent mode : enabled (use --no-agent to disable)\n";
+        try {
+            banner += "tools      : " + agent->available_tools() + "\n";
+        } catch (const std::exception & e) {
+            ui::show_error(e.what(), "use --no-agent for plain chat");
+            return 1;
+        }
+    } else {
+        banner += "agent mode : disabled\n";
+    }
     if (!params.system_prompt.empty()) {
         banner += "using custom system prompt\n";
     }
