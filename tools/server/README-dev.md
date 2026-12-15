@@ -196,6 +196,12 @@ Send one JSON object per text frame. Responses contain the same `id` and either 
 
 `session.tools` lists the session's tool definitions. Answer a `permission` event with `session.permission` and `{"session":"...","id":"...","option":"allow_once"}`. Use `session.cancel` to stop a run. Closing the socket only disconnects the client.
 
+`session.send` accepts optional `sampling` and `tools`, for example `{"session":"...","content":"Check this","sampling":{"temperature":0.2,"top_k":20},"tools":["read_file"]}`. Omit `tools` for all configured tools, or send `[]` for none. These settings apply to the whole run, including tool calls. Steering inherits the running request's settings. A queued request gets its own settings.
+
+`allow_always` and `reject_always` persist per conversation and tool. Use `session.permissions.reset` with `{"session":"..."}` to clear both.
+
+`session.create` and `session.update` accept `auto_compact` (default true) and `compaction_prompt` (empty uses the core prompt). `session.compact` summarizes an idle session. The summary is a synthetic message with `compaction_kept`, the number of recent steps retained after it. The original messages stay in history. In `llama-cli --agent`, use `/compact`, `/compact on` or `/compact off`.
+
 ### Router mode: how child <--> router communicates
 
 Upon spawning a new child process using `subprocess`, both child and router listen to the stdout/stderr (combined)

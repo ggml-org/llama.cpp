@@ -59,6 +59,8 @@ enum class sess_state {
     STREAMING,  // waiting for the model (inf request)
     PERMISSION, // waiting for the user (ui request)
     TOOL,       // waiting for the host to finish the tool
+    CONTEXT,
+    COMPACTING,
 };
 
 struct session {
@@ -70,6 +72,12 @@ struct session {
     json        params = json::object();
     int         max_turns      = 0; // 0 = no limit
     bool        ask_permission = false;
+    json        compaction;
+    json        plan;
+    std::string after_compact;
+    bool        retried = false;
+    int64_t     context_size = 0;
+    int64_t     used = 0;
     json        tools = json::array();
     std::map<std::string, bool> tool_writes;
 
@@ -108,6 +116,10 @@ struct session {
 
     // steps of the loop
     void next_turn();
+    void infer();
+    void check_context(const std::string & action);
+    void compact(json stats);
+    void resume();
     void on_chunk(const json & chunk);
     void end_turn(const json & error);
     void next_call();
@@ -199,9 +211,9 @@ static const char * DENIED_TOOL_RESULT        = "Error: the user denied this too
 static const char * const EVENT_TYPES[] = {
     "turn_start", "turn_end", "text", "reasoning", "tool_call_delta", "timings", "model",
     "completion_id", "message", "tool_call", "tool_update", "tool_result", "done", "error",
-    "inbox_added", "inbox_delivered", "inbox_cancelled", "inbox_updated", "sess_freed",
+    "inbox_added", "inbox_delivered", "inbox_cancelled", "inbox_updated", "sess_freed", "compacted",
 };
-static_assert(std::size(EVENT_TYPES) == AGENT_EV_OUT_TYPE_SESS_FREED - AGENT_EV_OUT_TYPE_TURN_START + 1, "EVENT_TYPES must follow agent_ev_out_type");
+static_assert(std::size(EVENT_TYPES) == AGENT_EV_OUT_TYPE_COMPACTED - AGENT_EV_OUT_TYPE_TURN_START + 1, "EVENT_TYPES must follow agent_ev_out_type");
 
 template <size_t N>
 static int index_of(const char * const (&names)[N], const std::string & name) {
@@ -434,8 +446,105 @@ void session::fail_run(const std::string & message, const char * code) {
     emit(ev);
 }
 
+static json compact_plan(const json & stats) {
+    static const char * prompt = R"(Summarize this conversation so it can continue seamlessly in a fresh context, for the assistant that will resume it. If it opens with an earlier summary, carry over everything in it that still holds. Use these sections, leaving out any that would be empty:
+
+## Goal
+## Constraints and preferences
+## Progress
+### Done
+### In progress
+### Blocked
+## Key decisions
+## Next steps
+## Critical context
+
+Say what was learned from the files that matter and what changed in them. Be brief and concrete. Return ONLY the summary.)";
+    const int64_t window = stats.value("context", 0);
+    const int64_t limit = stats.value("max_tokens", 0);
+    const int budget = stats.value("budget", 80);
+    int64_t threshold = window * budget / 100;
+    if (limit > 0 && limit < window) {
+        threshold = std::min(threshold, window - limit);
+    }
+    const auto & steps = stats.at("steps");
+    const bool overflow = stats.value("overflow", false);
+    const int max_keep = overflow ? std::min(1, stats.value("preserve", 10)) : stats.value("preserve", 10);
+    int64_t tokens = 0;
+    int kept = 0;
+    for (auto it = steps.rbegin(); it != steps.rend() && kept < max_keep; ++it) {
+        tokens += it->get<int>();
+        if (window > 0 && tokens > window / 5) {
+            break;
+        }
+        ++kept;
+    }
+    if (overflow && kept && steps.size() == 1) {
+        kept = 0;
+    }
+    if (stats.value("pending_user", false)) {
+        kept = std::max(kept, 1);
+    }
+    auto instruction = stats.value("prompt", "");
+    bool due = overflow || stats.value("manual", false) ||
+               (window > 0 && budget > 0 && stats.value("used", int64_t(0)) >= threshold);
+    return {{"kept", kept}, {"threshold", threshold}, {"due", due}, {"compact", due && steps.size() > size_t(kept)},
+            {"prompt", instruction.find_first_not_of(" \n\r\t") == std::string::npos ? prompt : instruction}};
+}
+
+void session::check_context(const std::string & action) {
+    after_compact = action;
+    if (action != "manual" && (compaction.is_null() || !compaction.value("enabled", true))) {
+        resume();
+        return;
+    }
+    state = sess_state::CONTEXT;
+    send(AGENT_EV_OUT_TYPE_CONTEXT_REQ, json::object());
+}
+
+void session::compact(json stats) {
+    stats.update(compaction);
+    stats["context"] = context_size;
+    stats["max_tokens"] = overrides.value("max_tokens", params.value("max_tokens", 0));
+    stats["manual"] = after_compact == "manual";
+    stats["overflow"] = after_compact == "retry";
+    if (used > 0) {
+        stats["used"] = used + stats.value("extra", int64_t(0));
+    }
+    plan = compact_plan(stats);
+    if (!plan.at("compact").get<bool>()) {
+        if (after_compact == "manual" || after_compact == "retry") {
+            fail_run("No earlier steps to compact");
+        } else {
+            resume();
+        }
+        return;
+    }
+    state = sess_state::COMPACTING;
+    out = turn_output();
+    plan["model"] = model;
+    send(AGENT_EV_OUT_TYPE_COMPACT_REQ, plan);
+}
+
+void session::resume() {
+    if (after_compact == "infer" || after_compact == "retry") {
+        infer();
+    } else {
+        state = sess_state::IDLE;
+        emit({{"type", "done"}, {"reason", after_compact == "manual" ? "compacted" : after_compact}});
+    }
+}
+
 void session::fail_stream(const json & err) {
     bool overflow = err.is_object() && err.value("type", "") == EXCEED_CONTEXT_SIZE_ERROR;
+    if (overflow && state == sess_state::STREAMING && !retried && !compaction.is_null() && compaction.value("enabled", true)) {
+        if (pending) {
+            c->close(pending);
+        }
+        retried = true;
+        check_context("retry");
+        return;
+    }
     fail_run(error_text(err), overflow ? "context_overflow" : nullptr);
 }
 
@@ -450,6 +559,11 @@ void session::next_turn() {
     }
     turn++;
     emit({{"type", "turn_start"}, {"turn", turn}});
+    retried = false;
+    check_context("infer");
+}
+
+void session::infer() {
     out = turn_output();
 
     json body = params;
@@ -473,6 +587,24 @@ void session::on_chunk(const json & chunk) {
     if (chunk.contains("error")) {
         fail_stream(chunk["error"]);
         return;
+    }
+    if (state == sess_state::COMPACTING) {
+        if (chunk.contains("choices") && !chunk.at("choices").empty()) {
+            const auto & choice = chunk.at("choices").at(0);
+            const auto & delta = choice.at("delta");
+            if (delta.contains("content") && delta.at("content").is_string()) {
+                out.content += delta.at("content").get<std::string>();
+            }
+            if (choice.value("finish_reason", json()) == "length" || delta.contains("tool_calls")) {
+                fail_run("Incomplete compaction summary");
+            }
+        }
+        return;
+    }
+    if (chunk.contains("timings") && chunk.at("timings").is_object()) {
+        const auto & timings = chunk.at("timings");
+        context_size = timings.value("n_ctx", context_size);
+        used = timings.value("prompt_n", int64_t(0)) + timings.value("cache_n", int64_t(0)) + timings.value("predicted_n", int64_t(0));
     }
     if (chunk.contains("id") && chunk["id"].is_string() && chunk["id"] != out.completion_id) {
         out.completion_id = chunk["id"];
@@ -550,6 +682,16 @@ void session::end_turn(const json & error) {
         fail_stream(error);
         return;
     }
+    if (state == sess_state::COMPACTING) {
+        if (out.content.find_first_not_of(" \t\r\n") == std::string::npos) {
+            fail_run("Empty compaction summary");
+            return;
+        }
+        emit({{"type", "compacted"}, {"content", out.content}, {"kept", plan.at("kept")}});
+        used = 0;
+        resume();
+        return;
+    }
     for (size_t i = 0; i < out.calls.size(); i++) {
         if (out.calls[i].id.empty()) {
             out.calls[i].id = "tool_" + std::to_string(i);
@@ -568,8 +710,7 @@ void session::end_turn(const json & error) {
     bool cut = out.finish_reason == "length";
     if (out.calls.empty() || cut) {
         emit(message_event(true, false));
-        state = sess_state::IDLE;
-        emit({{"type", "done"}, {"reason", cut ? "length" : "complete"}});
+        check_context(cut ? "length" : "complete");
         return;
     }
 
@@ -665,6 +806,10 @@ void session::finish_call(const tool_result & res) {
 // an answer to the open request
 void session::on_answer(agent_ev_inp_type type, json item) {
     switch (type) {
+        case AGENT_EV_INP_TYPE_CONTEXT:
+            pending = 0;
+            compact(std::move(item));
+            break;
         case AGENT_EV_INP_TYPE_INF_CHUNK:
             on_chunk(item);
             break;
@@ -714,6 +859,8 @@ void ctx::new_session(int id, const json & cfg) {
     s->max_turns      = cfg.value("max_turns", 0);
     s->ask_permission = cfg.value("ask_permission", false);
     s->remembered = cfg.value("permissions", std::map<std::string, bool>{});
+    s->compaction = cfg.value("compaction", json());
+    s->context_size = cfg.value("context", 0);
 
     if (s->params.contains("messages") || cfg.contains("messages")) {
         throw std::invalid_argument("the host must attach messages to INF_REQ");
@@ -749,7 +896,10 @@ void ctx::answer(in_msg msg) {
     auto kind = msg.type <= AGENT_EV_INP_TYPE_INF_END  ? AGENT_EV_OUT_TYPE_INF_REQ
               : msg.type <= AGENT_EV_INP_TYPE_TOOL_END ? AGENT_EV_OUT_TYPE_TOOL_REQ
                                                        : AGENT_EV_OUT_TYPE_UI_REQ;
-    if (kind != r.kind) {
+    if (msg.type == AGENT_EV_INP_TYPE_CONTEXT) {
+        kind = AGENT_EV_OUT_TYPE_CONTEXT_REQ;
+    }
+    if (kind != r.kind && !(kind == AGENT_EV_OUT_TYPE_INF_REQ && r.kind == AGENT_EV_OUT_TYPE_COMPACT_REQ)) {
         out_error("answer to request " + std::to_string(msg.re) + " is of the wrong kind");
         return;
     }
@@ -765,7 +915,8 @@ void ctx::answer(in_msg msg) {
         return;
     }
 
-    bool last = msg.type == AGENT_EV_INP_TYPE_INF_END || msg.type == AGENT_EV_INP_TYPE_TOOL_END || msg.type == AGENT_EV_INP_TYPE_UI_ANSWER;
+    bool last = msg.type == AGENT_EV_INP_TYPE_INF_END || msg.type == AGENT_EV_INP_TYPE_TOOL_END ||
+                msg.type == AGENT_EV_INP_TYPE_UI_ANSWER || msg.type == AGENT_EV_INP_TYPE_CONTEXT;
     if (last) {
         requests.erase(it); // ended by itself, no close
     }
@@ -798,11 +949,19 @@ void ctx::answer(in_msg msg) {
 }
 
 void ctx::handle(in_msg msg) {
-    if (msg.type >= AGENT_EV_INP_TYPE_INF_CHUNK && msg.type <= AGENT_EV_INP_TYPE_UI_ANSWER) {
+    if ((msg.type >= AGENT_EV_INP_TYPE_INF_CHUNK && msg.type <= AGENT_EV_INP_TYPE_UI_ANSWER) || msg.type == AGENT_EV_INP_TYPE_CONTEXT) {
         answer(std::move(msg));
         return;
     }
     json body = msg.has_json ? json::parse(msg.json) : json();
+    if (msg.type == AGENT_EV_INP_TYPE_COMPACT_PLAN) {
+        out_msg result{};
+        result.type = AGENT_EV_OUT_TYPE_COMPACT_PLAN;
+        result.has_json = true;
+        result.json = compact_plan(body).dump();
+        out(std::move(result));
+        return;
+    }
     if (msg.type == AGENT_EV_INP_TYPE_SESS_NEW) {
         if (body.contains("messages")) {
             out_error("SESS_NEW no longer accepts messages; attach them to INF_REQ");
@@ -833,6 +992,16 @@ void ctx::handle(in_msg msg) {
             break;
         case AGENT_EV_INP_TYPE_PERMISSIONS_RESET:
             s.remembered.clear();
+            break;
+        case AGENT_EV_INP_TYPE_AUTO_COMPACT:
+            s.compaction["enabled"] = body.at("enabled").get<bool>();
+            break;
+        case AGENT_EV_INP_TYPE_COMPACT:
+            if (s.running() || s.compaction.is_null()) {
+                out_error("cannot compact this session");
+                return;
+            }
+            s.check_context("manual");
             break;
         case AGENT_EV_INP_TYPE_SESS_CANCEL:
             s.cancel();
@@ -874,7 +1043,7 @@ void agent_free(agent_ctx * c) {
 }
 
 int32_t agent_push(agent_ctx * c, const agent_ev_inp * inp) {
-    if (!c || !inp || inp->type < AGENT_EV_INP_TYPE_SESS_NEW || inp->type > AGENT_EV_INP_TYPE_PERMISSIONS_RESET) {
+    if (!c || !inp || inp->type < AGENT_EV_INP_TYPE_SESS_NEW || inp->type > AGENT_EV_INP_TYPE_AUTO_COMPACT) {
         return -1;
     }
     agent::in_msg m;

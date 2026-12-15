@@ -129,16 +129,17 @@ struct conversation {
         return branch;
     }
 
-    std::string history(const std::string & head, std::vector<std::string> & pending) const {
+    void history(const std::string & head, std::vector<std::string> & pending, agent_native * host = nullptr, int sess = 0) const {
         std::ifstream in(log(), std::ios::binary);
         const auto branch = branch_offsets(in, head);
         std::string line;
-        std::string messages = "[";
         for (auto it = branch.rbegin(); it != branch.rend(); ++it) {
             in.seekg(*it);
             std::getline(in, line);
             auto item = json::parse(line);
-            attachments(item, false);
+            if (host) {
+                attachments(item, false);
+            }
             auto & message = item.at("message");
             if (message.contains("tool_calls")) {
                 for (const auto & call : message.at("tool_calls")) {
@@ -150,12 +151,10 @@ struct conversation {
                     pending.erase(pos);
                 }
             }
-            if (messages.size() > 1) {
-                messages += ',';
+            if (host) {
+                host->restore_message(sess, message);
             }
-            messages += message.dump();
         }
-        return messages + "]";
     }
 
     json search(const std::string & query, const std::function<bool()> & stop) const {
@@ -269,15 +268,16 @@ struct live_session {
     live_session(const agent_native_params & params, const conversation & conv) : host(ctx.get(), params) {
         tools = json::parse(host.tools_json());
         json cfg = {{"model", conv.meta.at("model")}, {"ask_permission", true}, {"tools", tools},
+                    {"context", conv.meta.value("context", 0)},
+                    {"compaction", {{"enabled", conv.meta.value("auto_compact", true)}, {"prompt", conv.meta.value("compaction_prompt", "")}}},
                     {"permissions", conv.meta.value("permissions", json::object())}};
         auto body = json{{"config", cfg}}.dump();
         id = host.push({AGENT_EV_INP_TYPE_SESS_NEW, 0, 0, body.c_str(), nullptr, 0});
         std::vector<std::string> pending;
-        auto history = conv.history(conv.meta.at("head"), pending);
+        conv.history(conv.meta.at("head"), pending, &host, id);
         if (!pending.empty()) {
             throw std::invalid_argument("branch ends inside a tool call");
         }
-        host.set_history(id, std::move(history));
     }
 
     int push(agent_ev_inp_type type, int re = 0, const json & body = nullptr) {
@@ -433,6 +433,17 @@ struct agent_native_sessions::impl {
         }
         auto send = [&](const char * name) { broadcast(event(id, name, data), id); };
         switch (out.type) {
+            case AGENT_EV_OUT_TYPE_TIMINGS:
+                if (data.contains("timings") && data.at("timings").value("n_ctx", 0) > 0) {
+                    s.meta["context"] = data.at("timings").at("n_ctx");
+                }
+                break;
+            case AGENT_EV_OUT_TYPE_COMPACTED:
+                live.partial.clear();
+                data = s.append({{"role", "user"}, {"content", data.at("content")}, {"compaction_kept", data.at("kept")}}, true);
+                send("message");
+                changed(s);
+                break;
             case AGENT_EV_OUT_TYPE_INBOX_ADDED:
             case AGENT_EV_OUT_TYPE_INBOX_UPDATED:
                 data["id"] = out.id;
@@ -587,6 +598,7 @@ json agent_native_sessions::request(client & peer, const std::string & method, c
         conv.dir = p->root / id;
         auto system = params.value("system", "");
         conv.meta = {{"version", 1}, {"id", id}, {"head", ""}, {"seq", 0}, {"bytes", 0}, {"updated", now_ms()},
+                     {"auto_compact", params.value("auto_compact", true)}, {"compaction_prompt", params.value("compaction_prompt", "")},
                      {"title", params.value("title", "New chat")}, {"model", params.value("model", "")},
                      {"runtime", p->params.runtime}, {"archived", false}, {"status", "idle"}};
         if (!fs::create_directory(conv.dir)) {
@@ -650,13 +662,18 @@ json agent_native_sessions::request(client & peer, const std::string & method, c
     if (method == "session.delete" || method == "session.update") {
         // TODO @ngxson : allow cwd changes on idle sessions without resetting tool permissions
         auto meta = s.meta;
-        for (auto key : {"title", "model", "head"}) {
+        for (auto key : {"title", "model", "head", "compaction_prompt"}) {
             if (params.contains(key)) {
                 meta[key] = params.at(key).get<std::string>();
             }
         }
         meta["archived"] = params.value("archived", meta.at("archived").get<bool>());
-        if (method == "session.delete" || meta.at("head") != s.meta.at("head") || meta.at("model") != s.meta.at("model")) {
+        meta["auto_compact"] = params.value("auto_compact", meta.value("auto_compact", true));
+        if (meta.at("model") != s.meta.at("model")) {
+            meta.erase("context");
+        }
+        if (method == "session.delete" || meta.at("head") != s.meta.at("head") || meta.at("model") != s.meta.at("model") ||
+                meta.value("compaction_prompt", "") != s.meta.value("compaction_prompt", "")) {
             if (s.live) {
                 if (s.live->busy || s.live->wake || !s.live->permission.is_null() || !s.live->inbox.empty()) {
                     throw std::runtime_error("session is active");
@@ -681,6 +698,10 @@ json agent_native_sessions::request(client & peer, const std::string & method, c
         meta["updated"] = now_ms();
         s.meta = std::move(meta);
         s.save();
+        if (s.live && params.contains("auto_compact")) {
+            s.live->push(AGENT_EV_INP_TYPE_AUTO_COMPACT, 0, {{"enabled", s.meta.at("auto_compact")}});
+            p->cv.notify_all();
+        }
         p->changed(s);
         return s.meta;
     }
@@ -724,7 +745,7 @@ json agent_native_sessions::request(client & peer, const std::string & method, c
             }
         }
     }
-    if (method == "session.send" || method == "session.tools") {
+    if (method == "session.send" || method == "session.tools" || method == "session.compact") {
         if (!s.live) {
             if (s.meta.at("runtime") != p->params.runtime) {
                 throw std::runtime_error("session runtime differs from the configured runtime");
@@ -755,6 +776,17 @@ json agent_native_sessions::request(client & peer, const std::string & method, c
         }
         if (method == "session.tools") {
             return s.live->tools;
+        }
+        if (method == "session.compact") {
+            if (s.live->busy || s.live->wake || !s.live->permission.is_null() || !s.live->inbox.empty()) {
+                throw std::invalid_argument("session is busy");
+            }
+            s.meta["status"] = "running";
+            s.save();
+            p->changed(s);
+            s.live->push(AGENT_EV_INP_TYPE_COMPACT);
+            p->cv.notify_all();
+            return {};
         }
         json body = {{"message", {{"role", "user"}, {"content", params.at("content")}}}, {"delivery", params.value("delivery", "steer")}};
         if (params.contains("sampling")) {

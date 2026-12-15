@@ -849,6 +849,23 @@ class ConversationsStore implements ConversationsPreferencesHost {
 		}
 	}
 
+	async setAutoCompact(enabled: boolean) {
+		const id = this.activeConversation?.id;
+
+		if (!id) return;
+
+		try {
+			if (agentMode.server) {
+				await serverSessions.client.request('update', { auto_compact: enabled, session: id });
+			} else {
+				await DatabaseService.updateConversation(id, { autoCompact: enabled });
+				this.applyConversationUpdate(id, { autoCompact: enabled });
+			}
+		} catch (error) {
+			toast.error(String(error));
+		}
+	}
+
 	/**
 	 * Files a conversation away out of the sidebar's sections, or brings it back, with its
 	 * whole fork family so a family never splits across the archive. Archiving keeps the

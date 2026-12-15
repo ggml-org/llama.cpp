@@ -52,6 +52,10 @@ enum agent_ev_inp_type {
     AGENT_EV_INP_TYPE_INBOX_CANCEL   = 11, // sess, re: pending item id
     AGENT_EV_INP_TYPE_INBOX_UPDATE   = 12, // sess, re: pending item id; json: {"delivery": "steer" or "queue"}
     AGENT_EV_INP_TYPE_PERMISSIONS_RESET = 13,
+    AGENT_EV_INP_TYPE_COMPACT_PLAN = 14,
+    AGENT_EV_INP_TYPE_COMPACT = 15,
+    AGENT_EV_INP_TYPE_CONTEXT = 16,
+    AGENT_EV_INP_TYPE_AUTO_COMPACT = 17,
 };
 
 // core -> host (agent_tick)
@@ -62,6 +66,9 @@ enum agent_ev_out_type {
     AGENT_EV_OUT_TYPE_UI_REQ    = 2, // sess, id; json: {"prompt": "permission", "tool_call", "args", "options": [{"id", "kind"}]}
     AGENT_EV_OUT_TYPE_CLOSE     = 3, // sess, id. The core does not need request id anymore: stop it, do not answer it
     AGENT_EV_OUT_TYPE_INP_ERROR = 4, // json: {"message"}. A pushed input the core could not use
+    AGENT_EV_OUT_TYPE_COMPACT_PLAN = 5,
+    AGENT_EV_OUT_TYPE_CONTEXT_REQ = 6,
+    AGENT_EV_OUT_TYPE_COMPACT_REQ = 7,
 
     // session events: no answer; all values >= AGENT_EV_OUT_TYPE_TURN_START
     AGENT_EV_OUT_TYPE_TURN_START      = 16, // sess; json {"turn"}
@@ -83,6 +90,7 @@ enum agent_ev_out_type {
     AGENT_EV_OUT_TYPE_INBOX_CANCELLED = 32, // sess, id; removed before delivery
     AGENT_EV_OUT_TYPE_INBOX_UPDATED   = 33, // sess, id; json: delivery, synthetic
     AGENT_EV_OUT_TYPE_SESS_FREED      = 34, // sess; the host can release its history
+    AGENT_EV_OUT_TYPE_COMPACTED       = 35,
 };
 
 struct agent_ev_inp {

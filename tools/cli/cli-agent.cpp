@@ -170,7 +170,7 @@ struct connection {
                 const auto & msg = data.at("message");
                 std::string line;
                 if (msg.at("role") == "user" || msg.at("role") == "assistant") {
-                    line = msg.at("role") == "user" ? "> " : "";
+                    line = msg.contains("compaction_kept") ? "Summary: " : msg.at("role") == "user" ? "> " : "";
                     const auto & content = msg.at("content");
                     if (content.is_string()) {
                         line += content.get<std::string>();
@@ -213,6 +213,25 @@ void cli_agent::reset() {
     session.clear();
     seq = 0;
     ui::show_info("New session");
+}
+
+void cli_agent::compact(const std::string & option) {
+    if (session.empty()) {
+        throw std::runtime_error("No active session");
+    }
+    connection conn(client);
+    if (option == "on" || option == "off") {
+        conn.request("update", {{"session", session}, {"auto_compact", option == "on"}});
+        ui::show_info("Automatic compaction: " + option);
+    } else if (option.empty()) {
+        conn.join(*this, session, seq);
+        conn.request("compact", {{"session", session}});
+        std::string text, reasoning;
+        conn.stream(*this, text, reasoning);
+        ui::show_info("Conversation compacted");
+    } else {
+        throw std::runtime_error("Usage: /compact [on|off]");
+    }
 }
 
 bool cli_agent::resume(std::string selection) {

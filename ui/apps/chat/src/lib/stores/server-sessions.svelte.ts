@@ -15,6 +15,7 @@ import { toast } from 'svelte-sonner';
 function conversation(meta: SessionMetadata): DatabaseConversation {
 	return {
 		archived: meta.archived,
+		autoCompact: meta.auto_compact ?? true,
 		currNode: meta.head || null,
 		id: meta.id,
 		lastModified: meta.updated,
@@ -38,6 +39,7 @@ function message(session: string, record: SessionRecord, model: string): Databas
 		),
 		id: record.id,
 		isSynthetic: record.synthetic,
+		kept: item.compaction_kept,
 		model: item.role === MessageRole.ASSISTANT ? model : undefined,
 		parent: record.parent || null,
 		reasoningContent: item.reasoning_content,
@@ -45,7 +47,12 @@ function message(session: string, record: SessionRecord, model: string): Databas
 		timestamp: record.timestamp,
 		toolCallId: item.tool_call_id,
 		toolCalls: item.tool_calls ? JSON.stringify(item.tool_calls) : undefined,
-		type: item.role === MessageRole.SYSTEM ? MessageType.SYSTEM : MessageType.TEXT
+		type:
+			item.compaction_kept !== undefined
+				? MessageType.COMPACTION
+				: item.role === MessageRole.SYSTEM
+					? MessageType.SYSTEM
+					: MessageType.TEXT
 	};
 }
 

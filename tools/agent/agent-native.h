@@ -4,6 +4,7 @@
 // (in a browser, the JS host does the same with fetch() and an in-memory fs)
 
 #include "agent-core.h"
+#include <nlohmann/json_fwd.hpp>
 
 #include <functional>
 #include <memory>
@@ -35,6 +36,7 @@ struct agent_native {
     // replace an idle session's history on the run() thread, before SESS_RUN
     // messages is a serialized OpenAI messages array
     void set_history(int32_t sess, std::string messages);
+    void restore_message(int32_t sess, const nlohmann::json & message);
     const std::string & last_message(int32_t sess) const;
 
     // agent_push, then wake up run(); can be called from any thread
