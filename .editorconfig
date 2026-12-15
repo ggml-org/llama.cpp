@@ -35,6 +35,9 @@ indent_size = unset
 [examples/llama.swiftui/llama.swiftui.xcodeproj/*]
 indent_style = tab
 
+[tests/pre-tokenizer/texts.txt]
+trim_trailing_whitespace = unset
+
 [tools/cvector-generator/*.txt]
 trim_trailing_whitespace = unset
 insert_final_newline = unset
