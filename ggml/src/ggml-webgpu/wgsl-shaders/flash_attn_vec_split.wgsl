@@ -83,8 +83,9 @@ fn main(@builtin(workgroup_id) wg_id: vec3<u32>,
     let dst2_stride = HEAD_DIM_V * params.n_heads;
     let dst3_stride = dst2_stride * params.seq_len_q;
 
-    let iwg = wg_id.x % params.nwg;
-    let base_wg_id = wg_id.x / params.nwg;
+    let wg_idx = wg_id.y * wg_per_head * params.nwg + wg_id.x;
+    let iwg = wg_idx % params.nwg;
+    let base_wg_id = wg_idx / params.nwg;
 
     // batch index
     let batch_idx = base_wg_id / wg_per_batch;
