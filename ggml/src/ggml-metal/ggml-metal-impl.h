@@ -106,6 +106,15 @@
 #define N_R0_IQ4_XS 2
 #define N_SG_IQ4_XS 2
 
+// rows per simdgroup of the MUL_MAT_ID mat-vec kernels for k-quant experts: expert rows are short, so more rows a
+// simdgroup reuse each activation load more. q4_K and q6_K take 4 rows only for rows of up to 1024 inputs (the "_r4"
+// kernels); for longer rows the plain row counts are as fast or faster (M3 Ultra)
+#define N_R0_ID_Q4_K   4
+#define N_R0_ID_Q5_K   4
+#define N_R0_ID_Q6_K   4
+#define N_R0_ID_IQ4_XS 4
+#define N_R0_ID_SHORT_MAX 1024
+
 #define N_R0_TQ2_0 4
 #define N_SG_TQ2_0 2
 
