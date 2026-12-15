@@ -5,6 +5,12 @@ ARG APP_REVISION=N/A
 
 ARG NODE_VERSION=24
 
+FROM --platform=$BUILDPLATFORM docker.io/emscripten/emsdk:4.0.20 AS agent
+WORKDIR /src
+COPY tools/agent/agent-core.* tools/agent/wasm.rsp tools/agent/
+COPY vendor/nlohmann/json.hpp vendor/nlohmann/
+RUN em++ @tools/agent/wasm.rsp -Ivendor tools/agent/agent-core.cpp -o agent-core.wasm
+
 FROM docker.io/node:$NODE_VERSION AS web
 
 ARG APP_VERSION
@@ -25,7 +31,8 @@ COPY ui/lib/voice/src/ /app/ui/lib/voice/src/
 COPY ui/lib/harness/src/ /app/ui/lib/harness/src/
 COPY ui/lib/huggingface/src/ /app/ui/lib/huggingface/src/
 COPY ui/lib/mcp/src/ /app/ui/lib/mcp/src/
-RUN LLAMA_BUILD_NUMBER="$APP_VERSION" npm run build
+COPY --from=agent /src/agent-core.wasm static/
+RUN LLAMA_BUILD_NUMBER="$APP_VERSION" npm run build:app
 
 FROM docker.io/ubuntu:$UBUNTU_VERSION AS build
 

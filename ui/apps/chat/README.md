@@ -62,6 +62,8 @@ The app reaches the llama-server on its own origin by default (llama-server serv
 
 You need Node.js 20 or later and a llama-server to talk to.
 
+`npm run dev` and `npm run build` compile `agent-core.wasm` with Docker (`emscripten/emsdk:4.0.20`). Start Docker or set `LLAMA_UI_EMCC_BIN=/path/to/bin/em++` to use a local Emscripten installation. The build reuses cached WASM when the inputs are unchanged. Chat-only builds skip this step.
+
 ```bash
 cd ui/apps/chat
 npm ci
@@ -73,6 +75,7 @@ The dev server forwards the API (`/v1`, `/props`, `/models`, `/tools`, `/slots`,
 | Command               | What it does                                                    |
 | --------------------- | --------------------------------------------------------------- |
 | `npm run build`       | The production build, in `dist/`                                |
+| `npm run build:agent` | Build only `static/agent-core.wasm`                             |
 | `npm run check`       | Type checking with svelte-check                                 |
 | `npm run lint`        | Prettier and ESLint; `npm run format` fixes what they can       |
 | `npm run test:unit`   | Unit tests (Vitest, `tests/unit`)                               |
