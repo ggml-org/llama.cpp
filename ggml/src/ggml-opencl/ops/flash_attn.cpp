@@ -3698,17 +3698,22 @@ static bool ggml_cl_flash_attn_decompose_dispatch(
 }
 
 // Fused coopmat flash attention (cl_qcom_kernel_cooperative_matrix, Adreno 850): DK = DV = 64, 128 or 256,
-// f32 Q, f16 K/V, f16 mask, no sinks / ALiBi / softcap, KV length a multiple of 64.
+// f32 Q, f16 / q8_0 / q4_0 K and V (same type), f16 mask, no ALiBi / softcap, KV length a multiple of 64.
 static int ggml_cl_fa_coopmat_hd_idx(int64_t d) {
     return d == 64 ? 0 : d == 128 ? 1 : d == 256 ? 2 : -1;
 }
 
+static int ggml_cl_fa_coopmat_kv_idx(ggml_type t) {
+    return t == GGML_TYPE_F16 ? 0 : t == GGML_TYPE_Q8_0 ? 1 : t == GGML_TYPE_Q4_0 ? 2 : -1;
+}
+
 bool ggml_cl_fa_coopmat_can_use(const ggml_backend_opencl_context * backend_ctx, const ggml_tensor * op) {
     const int hi = ggml_cl_fa_coopmat_hd_idx(op->src[0]->ne[0]);
+    const int ti = ggml_cl_fa_coopmat_kv_idx(op->src[1]->type);
     // kernels are built lazily (first buffer allocation), after supports_op is first asked:
     // gate on the device capability; ggml_cl_fa_coopmat_run checks that the kernel did build
-    if (!backend_ctx || !backend_ctx->fa_coopmat_possible || hi < 0 ||
-        (backend_ctx->kernels_loaded && backend_ctx->fa.fa_coopmat[hi].plain == nullptr)) {
+    if (!backend_ctx || !backend_ctx->fa_coopmat_possible || hi < 0 || ti < 0 ||
+        (backend_ctx->kernels_loaded && backend_ctx->fa.fa_coopmat[ti][hi].plain == nullptr)) {
         return false;
     }
     const ggml_tensor * q    = op->src[0];
@@ -3723,10 +3728,11 @@ bool ggml_cl_fa_coopmat_can_use(const ggml_backend_opencl_context * backend_ctx,
                              !ggml_is_contiguous(sinks))) {
         return false;
     }
-    if (q->type != GGML_TYPE_F32 || k->type != GGML_TYPE_F16 || v->type != GGML_TYPE_F16 ||
-        mask->type != GGML_TYPE_F16 || op->type != GGML_TYPE_F32) {
+    if (q->type != GGML_TYPE_F32 || v->type != k->type || mask->type != GGML_TYPE_F16 || op->type != GGML_TYPE_F32) {
         return false;
     }
+    // K/V rows are read 2 bytes at a time (f16 values, or q8_0 / q4_0 blocks)
+    const size_t kv_ts = ggml_type_size(k->type);
     float max_bias, softcap;
     memcpy(&max_bias, (const float *) op->op_params + 1, sizeof(float));
     memcpy(&softcap,  (const float *) op->op_params + 2, sizeof(float));
@@ -3736,8 +3742,9 @@ bool ggml_cl_fa_coopmat_can_use(const ggml_backend_opencl_context * backend_ctx,
            k->ne[1] % 64 == 0 && v->ne[1] == k->ne[1] && mask->ne[0] >= k->ne[1] && mask->ne[1] >= q->ne[1] &&
            q->ne[3] == 1 && k->ne[3] == 1 && v->ne[3] == 1 && mask->ne[2] == 1 && mask->ne[3] == 1 &&
            n_head_kv > 0 && n_head % n_head_kv == 0 && n_head / n_head_kv <= 64 && v->ne[2] == n_head_kv &&
-           q->nb[0] == sizeof(float) && k->nb[0] == sizeof(ggml_fp16_t) && v->nb[0] == sizeof(ggml_fp16_t) &&
+           q->nb[0] == sizeof(float) && k->nb[0] == kv_ts && v->nb[0] == kv_ts &&
            mask->nb[0] == sizeof(ggml_fp16_t) && (k->nb[1] % 2) == 0 && (v->nb[1] % 2) == 0 &&
+           (k->nb[2] % 2) == 0 && (v->nb[2] % 2) == 0 && (k->view_offs % 2) == 0 && (v->view_offs % 2) == 0 &&
            ggml_is_contiguous(op);
 }
 
@@ -3749,7 +3756,7 @@ static void ggml_cl_fa_coopmat_run(ggml_backend_t backend, ggml_tensor * dst) {
     const ggml_tensor * mask = dst->src[3];
 
     const int hd = q->ne[0];
-    const auto & fk = backend_ctx->fa.fa_coopmat[ggml_cl_fa_coopmat_hd_idx(hd)];
+    const auto & fk = backend_ctx->fa.fa_coopmat[ggml_cl_fa_coopmat_kv_idx(k->type)][ggml_cl_fa_coopmat_hd_idx(hd)];
     if (fk.plain == nullptr) {
         GGML_ABORT("ggml_opencl: FLASH_ATTN_EXT was accepted for the coopmat kernel but it failed to build; "
                    "set GGML_OPENCL_FA_COOPMAT=0");
@@ -3803,6 +3810,15 @@ static void ggml_cl_fa_coopmat_run(ggml_backend_t backend, ggml_tensor * dst) {
     cl_ulong nbv1 = v->nb[1], nbv2 = v->nb[2];
     cl_ulong nbm1 = mask->nb[1];
 
+    // q8_0 / q4_0 K/V that set_tensor stored as SoA (not the KV cache, which set_rows keeps AoS): read an AoS copy
+    cl_mem buf_k = ek->data_device;
+    cl_mem buf_v = ev->data_device;
+    ggml_cl_flash_attn_temp_buffer temp_k_aos;
+    ggml_cl_flash_attn_temp_buffer temp_v_aos;
+    cl_ulong nb3_unused;
+    ggml_cl_flash_attn_reconstruct_aos(backend_ctx, k, temp_k_aos, buf_k, offk, nbk1, nbk2, nb3_unused);
+    ggml_cl_flash_attn_reconstruct_aos(backend_ctx, v, temp_v_aos, buf_v, offv, nbv1, nbv2, nb3_unused);
+
     cl_kernel kn = (F > 1 && fk.sb) ? fk.sb : fk.plain;
     // DV = 256 prefill: splitting O over two waves (each recomputing S, 1.5x the QK work) halves the
     // accumulators. pp512 @ d4096 on the 850: gemma-3-4b 855 -> 963, Qwen3.5-4B 560 -> 593,
@@ -3821,11 +3837,11 @@ static void ggml_cl_fa_coopmat_run(ggml_backend_t backend, ggml_tensor * dst) {
     CL_CHECK(clSetKernelArg(kn, a++, sizeof(cl_ulong), &offq));
     CL_CHECK(clSetKernelArg(kn, a++, sizeof(cl_ulong), &nbq1));
     CL_CHECK(clSetKernelArg(kn, a++, sizeof(cl_ulong), &nbq2));
-    CL_CHECK(clSetKernelArg(kn, a++, sizeof(cl_mem),   &ek->data_device));
+    CL_CHECK(clSetKernelArg(kn, a++, sizeof(cl_mem),   &buf_k));
     CL_CHECK(clSetKernelArg(kn, a++, sizeof(cl_ulong), &offk));
     CL_CHECK(clSetKernelArg(kn, a++, sizeof(cl_ulong), &nbk1));
     CL_CHECK(clSetKernelArg(kn, a++, sizeof(cl_ulong), &nbk2));
-    CL_CHECK(clSetKernelArg(kn, a++, sizeof(cl_mem),   &ev->data_device));
+    CL_CHECK(clSetKernelArg(kn, a++, sizeof(cl_mem),   &buf_v));
     CL_CHECK(clSetKernelArg(kn, a++, sizeof(cl_ulong), &offv));
     CL_CHECK(clSetKernelArg(kn, a++, sizeof(cl_ulong), &nbv1));
     CL_CHECK(clSetKernelArg(kn, a++, sizeof(cl_ulong), &nbv2));

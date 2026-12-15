@@ -17,6 +17,10 @@
 // dst  f32 [DV, n_head, n_q]          element (d, h, i) at dst + ((i*n_head + h)*DV + d)*4
 // sinks f32 [n_head] (has_sinks): one extra logit per head in the softmax sum, with no value.
 // n_kv must be a multiple of 64 (llama pads the KV to 256).
+//
+// FA_KV_Q8_0 / FA_KV_Q4_0: K and V are blocks of 32 (strides still in bytes). K is dequantized into
+// registers (a B operand built from registers is read as lane = column, element = row: lane = KV row,
+// 16 dims each); V is dequantized 16 rows at a time into a local tile and loaded from there.
 
 #ifndef DK
 #define DK 128
@@ -68,12 +72,65 @@ typedef union { half4096 v; struct { half16 h0, h1, h2, h3; } s; } c_row_t;
 #define Q_AT(r, kk) ((r) * Q_LD + (kk) * 16)
 #endif
 
+#if defined(FA_KV_Q8_0) || defined(FA_KV_Q4_0)
+#define FA_KV_QUANT
+#endif
+
+#if defined(FA_KV_Q8_0)
+#define KV_BLK 34
+// the 32 values of the block at p (2-byte aligned): first 16 in *lo, last 16 in *hi
+inline void deq_blk(global const char * p, half16 * lo, half16 * hi) {
+    global const ushort * u = (global const ushort *) p;
+    const half d = as_half(u[0]);
+    const ushort16 q = vload16(0, u + 1);
+    *lo = convert_half16(as_char16(q.lo)) * d;
+    *hi = convert_half16(as_char16(q.hi)) * d;
+}
+// values 16*hf .. 16*hf + 15 of the block at p
+inline half16 deq_half(global const char * p, int hf) {
+    global const ushort * u = (global const ushort *) p;
+    const half d = as_half(u[0]);
+    return convert_half16(as_char16(vload8(0, u + 1 + 8 * hf))) * d;
+}
+#elif defined(FA_KV_Q4_0)
+#define KV_BLK 18
+inline void deq_blk(global const char * p, half16 * lo, half16 * hi) {
+    global const ushort * u = (global const ushort *) p;
+    const half d = as_half(u[0]);
+    const uchar16 q = as_uchar16(vload8(0, u + 1));
+    *lo = (convert_half16(q & (uchar16)(15)) - (half)8) * d;
+    *hi = (convert_half16(q >> (uchar16)(4)) - (half)8) * d;
+}
+inline half16 deq_half(global const char * p, int hf) {
+    global const ushort * u = (global const ushort *) p;
+    const half d = as_half(u[0]);
+    const uchar16 q = as_uchar16(vload8(0, u + 1));
+    return (convert_half16(hf ? q >> (uchar16)(4) : q & (uchar16)(15)) - (half)8) * d;
+}
+#endif
+
+#ifdef FA_KV_QUANT
+// V tile: 16 KV rows x DVW dims, two buffers so one barrier per 16 rows is enough
+#define VT_LD DVW
+// dequantize V rows j0 + 16*c .. + 15 into vt[c & 1]: DVW units of 16 values, unit u = row * DVW/16 + col16
+#define V_TILE(c) { \
+            for (int u = lane; u < DVW; u += 64) { \
+                const int vr_ = u / (DVW / 16), c16 = u % (DVW / 16); \
+                global const char * src = vbq + (ulong)(j0 + (c) * 16 + vr_) * nbv1 + (c16 >> 1) * KV_BLK; \
+                vstore16(deq_half(src, c16 & 1), 0, vt[(c) & 1] + vr_ * VT_LD + c16 * 16); \
+            } \
+            barrier(CLK_LOCAL_MEM_FENCE); }
+#define PV_LOAD_B(n, a, c) \
+            mat_b_t b##n = qcom_coop_mat_load(vt[(c) & 1] + 64 * (n), CLK_COOPERATIVE_MATRIX_LAYOUT_ROW_MAJOR_QCOM, VT_LD);
+#else
+#define V_TILE(c)
 #define PV_LOAD_B(n, a, c) \
             mat_b_t b##n = qcom_coop_mat_load(vr + (ulong)(c) * 16 * ldv + 64 * (n), CLK_COOPERATIVE_MATRIX_LAYOUT_ROW_MAJOR_QCOM, ldv);
+#endif
 #define PV_FMA(n, a, c) \
             o##n = qcom_coop_mat_mulAdd(a, b##n, o##n, CLK_COOPERATIVE_MATRIX_OPERAND_NONE_QCOM);
 // a chunk's B loads first, then its mulAdds
-#define PV_LOAD_MULADD(a, c) { ACC_EACH(PV_LOAD_B, a, c) ACC_EACH(PV_FMA, a, c) }
+#define PV_LOAD_MULADD(a, c) { V_TILE(c) ACC_EACH(PV_LOAD_B, a, c) ACC_EACH(PV_FMA, a, c) }
 
 #define O_INIT(n, x, y)  mat_c_t o##n = qcom_coop_mat_init(0.0);
 #define O_SCALE(n, x, y) \
@@ -136,6 +193,10 @@ kernel void kernel_fa_coopmat(
     const int  ic     = min(i, n_q - 1);
 
     global const float * qr = (global const float *)(q + (ulong)ic * nbq1 + (ulong)h * nbq2);
+#if defined(FA_KV_QUANT) && DK == 256
+    // the 32 KB Q tile leaves no room for the V tile: read Q from global memory for every KV block
+#define Q_A16(kk) convert_half16(vload16(0, qr + (kk) * 16) * scale)
+#else
     // Q (pre-scaled, f16) in local memory, row = lane: keeping it as 8 A operands in registers spills
     local half q_lds[64 * Q_LD];
     for (int kk = 0; kk < DK / 16; kk++) {
@@ -143,11 +204,18 @@ kernel void kernel_fa_coopmat(
     }
     barrier(CLK_LOCAL_MEM_FENCE);
 #define Q_A16(kk) vload16(0, q_lds + Q_AT(lane, kk))
+#endif
 
+#ifdef FA_KV_QUANT
+    global const char * kbq = k + (ulong)hk * nbk2;
+    global const char * vbq = v + (ulong)hk * nbv2 + (dv0 / 32) * KV_BLK;
+    local half vt[2][16 * VT_LD];
+#else
     global const half * kb = (global const half *)(k + (ulong)hk * nbk2);
     global const half * vb = (global const half *)(v + (ulong)hk * nbv2) + dv0;
     const int ldk = (int)(nbk1 / 2);
     const int ldv = (int)(nbv1 / 2);
+#endif
     global const half * mr = (global const half *)(mask + (ulong)ic * nbm1);
 
     ACC_EACH(O_INIT, _, _)
@@ -159,6 +227,20 @@ kernel void kernel_fa_coopmat(
 
     for (int j0 = j_beg; j0 < j_end; j0 += 64) {
         mat_c_t s = qcom_coop_mat_init(0.0);
+#ifdef FA_KV_QUANT
+        global const char * kr = kbq + (ulong)(j0 + lane) * nbk1;
+        for (int kb = 0; kb < DK / 32; kb++) {
+            a_row_t qk, kv;
+            half16 k0, k1;
+            deq_blk(kr + kb * KV_BLK, &k0, &k1);
+            qk.h = Q_A16(2 * kb);
+            kv.h = k0;
+            s = qcom_coop_mat_mulAdd(__builtin_astype(qk.v, mat_a_t), __builtin_astype(kv.v, mat_b_t), s, CLK_COOPERATIVE_MATRIX_OPERAND_NONE_QCOM);
+            qk.h = Q_A16(2 * kb + 1);
+            kv.h = k1;
+            s = qcom_coop_mat_mulAdd(__builtin_astype(qk.v, mat_a_t), __builtin_astype(kv.v, mat_b_t), s, CLK_COOPERATIVE_MATRIX_OPERAND_NONE_QCOM);
+        }
+#else
         for (int kk = 0; kk < DK / 16; kk++) {
             a_row_t qk;
             qk.h = Q_A16(kk);
@@ -166,6 +248,7 @@ kernel void kernel_fa_coopmat(
             mat_b_t b = qcom_coop_mat_load(kb + (ulong)j0 * ldk + kk * 16, CLK_COOPERATIVE_MATRIX_LAYOUT_COLUMN_MAJOR_QCOM, ldk);
             s = qcom_coop_mat_mulAdd(a, b, s, CLK_COOPERATIVE_MATRIX_OPERAND_NONE_QCOM);
         }
+#endif
 
         c_row_t us;
         us.v = __builtin_astype(s, half4096);
@@ -212,7 +295,9 @@ kernel void kernel_fa_coopmat(
         mat_a_t a2 = __builtin_astype(pa2.v, mat_a_t);
         mat_a_t a3 = __builtin_astype(pa3.v, mat_a_t);
 
+#ifndef FA_KV_QUANT
         global const half * vr = vb + (ulong)j0 * ldv;
+#endif
 #define PV(a, c) { PV_LOAD_MULADD(a, c) }
         PV(a0, 0)
         PV(a1, 1)
@@ -240,7 +325,9 @@ kernel void kernel_fa_coopmat(
         }
 
         // P = exp(S - m) one chunk at a time, straight into its P.V update
+#ifndef FA_KV_QUANT
         global const half * vr = vb + (ulong)j0 * ldv;
+#endif
         float lsum = 0.0f;
 #define PV_CHUNK(hc, c) { \
             const float16 p = exp(convert_float16(hc) + load_mask16(mr + j0 + (c) * 16) - mnew); \
