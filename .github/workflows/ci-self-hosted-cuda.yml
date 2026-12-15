@@ -93,6 +93,162 @@ jobs:
           hf_bucket: ggml-org/cache
           save: true
 
+  # Disabled for now: Windows x64 counterpart of gpu-cuda
+  # gpu-cuda-windows:
+  #   runs-on: [self-hosted, Windows, X64]
+  #   timeout-minutes: 180
+  #
+  #   steps:
+  #     - name: Clone
+  #       id: checkout
+  #       uses: actions/checkout@v6
+  #
+  #     - name: ccache
+  #       uses: ggml-org/ccache-action@v1.2.24
+  #       with:
+  #         restore: false
+  #         save: false
+  #
+  #     - name: ccache-buckets-restore
+  #       uses: ./.github/actions/ccache-buckets
+  #       with:
+  #         key: self-hosted-gpu-cuda-windows-x64
+  #         folder: llama.cpp
+  #         hf_bucket: ggml-org/cache
+  #
+  #     - name: Test
+  #       id: ggml-ci
+  #       shell: cmd
+  #       env:
+  #         # MSVC warnings are not fatal in the release build either
+  #         LLAMA_FATAL_WARNINGS: "OFF"
+  #         GG_BUILD_CUDA: "1"
+  #         GG_BUILD_NO_DEBUG: "1"
+  #         GG_BUILD_NINJA: "1"
+  #         GG_PYTHON: python
+  #         GG_CMAKE_EXTRA: >-
+  #           -DGGML_BACKEND_DL=ON
+  #           -DGGML_NATIVE=OFF
+  #           -DGGML_CPU_ALL_VARIANTS=ON
+  #           -DLLAMA_BUILD_BORINGSSL=ON
+  #       run: |
+  #         nvidia-smi
+  #         for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath`) do set "VSINSTALL=%%i"
+  #         call "%VSINSTALL%\VC\Auxiliary\Build\vcvarsall.bat" x64
+  #         "C:\Program Files\Git\bin\bash.exe" ./ci/run.sh "%RUNNER_TEMP%/results/llama.cpp" "%RUNNER_TOOL_CACHE%/ggml-ci-mnt/llama.cpp"
+  #
+  #     - name: ccache-stats
+  #       if: ${{ always() }}
+  #       shell: cmd
+  #       run: ccache -s
+  #
+  #     - name: ccache-buckets-save
+  #       if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' }}
+  #       uses: ./.github/actions/ccache-buckets
+  #       env:
+  #         HF_TOKEN: ${{ secrets.HF_TOKEN_CACHE_OUTPUT }}
+  #       with:
+  #         key: self-hosted-gpu-cuda-windows-x64
+  #         folder: llama.cpp
+  #         evict-old-files: 1d
+  #         hf_bucket: ggml-org/cache
+  #         save: true
+  #
+  #     # ggml loads backends at runtime (GGML_BACKEND_DL=ON): if ggml-cuda.dll or one of its
+  #     # dependencies is missing, the load fails silently and the tests pass on the CPU only.
+  #     - name: Check that the CUDA backend was tested
+  #       shell: cmd
+  #       run: |
+  #         findstr /r /c:"Backend [0-9]*/[0-9]*: CUDA" "%RUNNER_TEMP%\results\llama.cpp\test_backend_ops.log"
+  #         if errorlevel 1 (
+  #           echo ::error::test-backend-ops did not run on a CUDA device - the CUDA backend failed to load
+  #           exit /b 1
+  #         )
+  #         findstr /c:"CUDA0" "%RUNNER_TEMP%\results\llama.cpp\embd_bge_small-tg-f16.log"
+  #         if errorlevel 1 (
+  #           echo ::error::llama-embedding did not use a CUDA device - the CUDA backend failed to load
+  #           exit /b 1
+  #         )
+
+  # Native Windows ARM64 counterpart.
+  gpu-cuda-windows-arm64:
+    runs-on: [self-hosted, Windows, n1x]
+    timeout-minutes: 180
+
+    steps:
+      - name: Clone
+        id: checkout
+        uses: actions/checkout@v6
+
+      - name: ccache
+        uses: ggml-org/ccache-action@v1.2.24
+        with:
+          restore: false
+          save: false
+
+      - name: ccache-buckets-restore
+        uses: ./.github/actions/ccache-buckets
+        with:
+          key: self-hosted-gpu-cuda-windows-arm64
+          folder: llama.cpp
+          hf_bucket: ggml-org/cache
+
+      - name: Test
+        id: ggml-ci
+        shell: cmd
+        env:
+          LLAMA_FATAL_WARNINGS: "OFF"
+          GG_BUILD_CUDA: "1"
+          GG_BUILD_NO_DEBUG: "1"
+          GG_BUILD_NINJA: "1"
+          GG_PYTHON: python
+          # MSVC on ARM requires GGML_NATIVE=ON (and GGML_CPU_ALL_VARIANTS is x64-only)
+          GG_CMAKE_EXTRA: >-
+            -DCMAKE_TOOLCHAIN_FILE=cmake/arm64-windows-msvc-cuda-native.cmake
+            -DGGML_BACKEND_DL=ON
+            -DGGML_NATIVE=ON
+            -DLLAMA_BUILD_BORINGSSL=ON
+        run: |
+          nvidia-smi
+          for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath`) do set "VSINSTALL=%%i"
+          call "%VSINSTALL%\VC\Auxiliary\Build\vcvarsall.bat" arm64
+          set "CUDACXX=%CUDA_PATH%\bin\nvcc.exe"
+          set "PATH=%CUDA_PATH%\bin\arm64;%CUDA_PATH%\bin;%PATH%"
+          "C:\Program Files\Git\bin\bash.exe" ./ci/run.sh "%RUNNER_TEMP%/results/llama.cpp" "%RUNNER_TOOL_CACHE%/ggml-ci-mnt/llama.cpp"
+
+      - name: ccache-stats
+        if: ${{ always() }}
+        shell: cmd
+        run: ccache -s
+
+      - name: ccache-buckets-save
+        if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' }}
+        uses: ./.github/actions/ccache-buckets
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN_CACHE_OUTPUT }}
+        with:
+          key: self-hosted-gpu-cuda-windows-arm64
+          folder: llama.cpp
+          evict-old-files: 1d
+          hf_bucket: ggml-org/cache
+          save: true
+
+      # ggml loads backends at runtime (GGML_BACKEND_DL=ON): if ggml-cuda.dll or one of its
+      # dependencies is missing, the load fails silently and the tests pass on the CPU only.
+      - name: Check that the CUDA backend was tested
+        shell: cmd
+        run: |
+          findstr /r /c:"Backend [0-9]*/[0-9]*: CUDA" "%RUNNER_TEMP%\results\llama.cpp\test_backend_ops.log"
+          if errorlevel 1 (
+            echo ::error::test-backend-ops did not run on a CUDA device - the CUDA backend failed to load
+            exit /b 1
+          )
+          findstr /c:"CUDA0" "%RUNNER_TEMP%\results\llama.cpp\embd_bge_small-tg-f16.log"
+          if errorlevel 1 (
+            echo ::error::llama-embedding did not use a CUDA device - the CUDA backend failed to load
+            exit /b 1
+          )
+
   gpu-rocm:
     strategy:
       fail-fast: false

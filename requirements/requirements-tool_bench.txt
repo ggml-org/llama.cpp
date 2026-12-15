@@ -1,7 +1,8 @@
 pytest~=8.3.3
 matplotlib~=3.10.0; python_version < "3.11"
 matplotlib~=3.11.2; python_version >= "3.11"
-numpy~=2.2.6; python_version < "3.14"
+numpy~=2.2.6; python_version < "3.14" and (sys_platform != "win32" or platform_machine != "ARM64")
+numpy~=2.3.5; python_version >= "3.11" and python_version < "3.14" and sys_platform == "win32" and platform_machine == "ARM64"
 numpy~=2.5.4; python_version >= "3.14"
 openai~=2.14.0
 pandas~=2.3.3; python_version < "3.11"

@@ -58,6 +58,9 @@ sd=`dirname $0`
 cd $sd/../
 SRC=`pwd`
 
+# Python interpreter (override on platforms where python3 is not available, e.g. GG_PYTHON=python on Windows)
+GG_PYTHON=${GG_PYTHON:-python3}
+
 CMAKE_EXTRA="-DLLAMA_FATAL_WARNINGS=${LLAMA_FATAL_WARNINGS:-ON} -DLLAMA_OPENSSL=OFF -DGGML_SCHED_NO_REALLOC=ON"
 CTEST_EXTRA=""
 
@@ -190,7 +193,28 @@ if [ ! -z ${GG_BUILD_OPENVINO} ]; then
     CTEST_EXTRA="-E test-llama-archs|test-llama-context|test-fp8-kv"
 fi
 
+# Extra CMake flags, appended last so that they override the defaults above
+if [ ! -z "${GG_CMAKE_EXTRA}" ]; then
+    CMAKE_EXTRA="${CMAKE_EXTRA} ${GG_CMAKE_EXTRA}"
+fi
+
 ## helpers
+
+# Git for Windows does not ship bc: minimal replacement handling the "<a> < <b>" and "<a> > <b>" expressions used below
+if ! command -v bc &> /dev/null; then
+    function bc {
+        awk 'NF == 3 && $2 == ">" { print ($1 + 0 > $3 + 0) ? 1 : 0 } NF == 3 && $2 == "<" { print ($1 + 0 < $3 + 0) ? 1 : 0 }'
+    }
+fi
+
+# extract a zip archive: gg_unzip <archive> <dir>, uses unzip if available, otherwise python (Git for Windows does not ship unzip)
+function gg_unzip {
+    if command -v unzip &> /dev/null; then
+        unzip -o "$1" -d "$2"
+    else
+        ${GG_PYTHON} -m zipfile -e "$1" "$2"
+    fi
+}
 
 # download a file unless already cached in $MNT
 function gg_wget {
@@ -334,7 +358,7 @@ function gg_run_ctest_with_model_debug {
     cd build-ci-debug
     set -e
 
-    (LLAMACPP_TEST_MODELFILE="$model" time ctest -C Debug --output-on-failure -L model ${CTEST_EXTRA}) 2>&1 | tee -a $OUT/${ci}-ctest.log
+    (export LLAMACPP_TEST_MODELFILE="$model"; time ctest -C Debug --output-on-failure -L model ${CTEST_EXTRA}) 2>&1 | tee -a $OUT/${ci}-ctest.log
 
     set +e
     cd ..
@@ -347,7 +371,7 @@ function gg_run_ctest_with_model_release {
     cd build-ci-release
     set -e
 
-    (LLAMACPP_TEST_MODELFILE="$model" time ctest -C Release --output-on-failure -L model ${CTEST_EXTRA}) 2>&1 | tee -a $OUT/${ci}-ctest.log
+    (export LLAMACPP_TEST_MODELFILE="$model"; time ctest -C Release --output-on-failure -L model ${CTEST_EXTRA}) 2>&1 | tee -a $OUT/${ci}-ctest.log
 
     # test memory leaks
     #if [[ ! -z ${GG_BUILD_METAL} ]]; then
@@ -375,7 +399,7 @@ function gg_run_qwen3_0_6b {
 
     rm -rf $OUT/scratch/qwen3-0.6B $OUT/scratch/wikitext
     mkdir -p $OUT/scratch/qwen3-0.6B
-    unzip -o models-mnt/wikitext/wikitext-2-raw-v1.zip -d $OUT/scratch/wikitext/
+    gg_unzip models-mnt/wikitext/wikitext-2-raw-v1.zip $OUT/scratch/wikitext/
 
     path_models="../models-mnt/qwen3/0.6B"
     path_local="$OUT/scratch/qwen3-0.6B"
@@ -388,8 +412,8 @@ function gg_run_qwen3_0_6b {
     (cmake -G "${CMAKE_GENERATOR}" -DCMAKE_BUILD_TYPE=Release ${CMAKE_EXTRA} .. ) 2>&1 | tee -a $OUT/${ci}-cmake.log
     (time cmake --build . --config Release -j$(nproc)) 2>&1 | tee -a $OUT/${ci}-make.log
 
-    python3 ../convert_hf_to_gguf.py ${path_models} --outfile ${path_local}/ggml-model-f16.gguf  --outtype f16
-    python3 ../convert_hf_to_gguf.py ${path_models} --outfile ${path_local}/ggml-model-bf16.gguf --outtype bf16
+    ${GG_PYTHON} ../convert_hf_to_gguf.py ${path_models} --outfile ${path_local}/ggml-model-f16.gguf  --outtype f16
+    ${GG_PYTHON} ../convert_hf_to_gguf.py ${path_models} --outfile ${path_local}/ggml-model-bf16.gguf --outtype bf16
 
     model_f16="${path_local}/ggml-model-f16.gguf"
     model_bf16="${path_local}/ggml-model-bf16.gguf"
@@ -491,7 +515,7 @@ function gg_run_embd_bge_small {
     (cmake -G "${CMAKE_GENERATOR}" -DCMAKE_BUILD_TYPE=Release ${CMAKE_EXTRA} .. ) 2>&1 | tee -a $OUT/${ci}-cmake.log
     (time cmake --build . --config Release -j$(nproc)) 2>&1 | tee -a $OUT/${ci}-make.log
 
-    python3 ../convert_hf_to_gguf.py ${path_models} --outfile ${path_local}/ggml-model-f16.gguf
+    ${GG_PYTHON} ../convert_hf_to_gguf.py ${path_models} --outfile ${path_local}/ggml-model-f16.gguf
 
     model_f16="${path_local}/ggml-model-f16.gguf"
     model_q8_0="${path_local}/ggml-model-q8_0.gguf"
@@ -531,7 +555,7 @@ function gg_run_rerank_tiny {
     (cmake -G "${CMAKE_GENERATOR}" -DCMAKE_BUILD_TYPE=Release ${CMAKE_EXTRA} .. ) 2>&1 | tee -a $OUT/${ci}-cmake.log
     (time cmake --build . --config Release -j$(nproc)) 2>&1 | tee -a $OUT/${ci}-make.log
 
-    python3 ../convert_hf_to_gguf.py ${path_models} --outfile ${path_local}/ggml-model-f16.gguf
+    ${GG_PYTHON} ../convert_hf_to_gguf.py ${path_models} --outfile ${path_local}/ggml-model-f16.gguf
 
     model_f16="${path_local}/ggml-model-f16.gguf"
 
@@ -589,17 +613,17 @@ function gg_check_build_requirements {
         exit 1
     fi
 
-    if ! command -v python3 &> /dev/null; then
-        echo 'python3 not found, please install'
+    if ! command -v ${GG_PYTHON} &> /dev/null; then
+        echo "${GG_PYTHON} not found, please install"
         exit 1
     fi
 
-    if ! command -v pip3 &> /dev/null; then
-        echo 'pip3 not found, please install'
+    if ! ${GG_PYTHON} -m pip --version &> /dev/null; then
+        echo 'pip not found, please install'
         exit 1
     fi
 
-    if ! python3 -m ensurepip --help &> /dev/null; then
+    if ! ${GG_PYTHON} -m ensurepip --help &> /dev/null; then
         echo 'ensurepip not found, please install python3-venv package'
         exit 1
     fi
@@ -619,8 +643,7 @@ function gg_check_build_requirements {
     fi
 
     if ! command -v unzip &> /dev/null; then
-        echo 'unzip not found, please install'
-        exit 1
+        echo 'unzip not found, falling back to python -m zipfile'
     fi
 }
 
@@ -665,17 +688,29 @@ export LLAMA_ARG_LOG_TIMESTAMPS=1
 
 if [ -z ${GG_BUILD_LOW_PERF} ]; then
     # Create symlink: ./llama.cpp/models-mnt -> $MNT/models
+    # Git for Windows: remove a junction without touching its target
+    if command -v cygpath &> /dev/null; then cmd //c rmdir "$(cygpath -w ${SRC}/models-mnt)" &> /dev/null; fi
     rm -rf ${SRC}/models-mnt
     mnt_models=${MNT}/models
     mkdir -p ${mnt_models}
     ln -sfn ${mnt_models} ${SRC}/models-mnt
+    # Git for Windows: ln makes a plain copy, use a junction so that downloads land in $MNT
+    if [ ! -L ${SRC}/models-mnt ] && command -v cygpath &> /dev/null; then
+        rm -rf ${SRC}/models-mnt
+        cmd //c mklink //J "$(cygpath -w ${SRC}/models-mnt)" "$(cygpath -w ${mnt_models})" > /dev/null
+    fi
 
     # Create a fresh python3 venv and enter it
-    if ! python3 -m venv "$OUT/venv"; then
+    if ! ${GG_PYTHON} -m venv "$OUT/venv"; then
         echo "Error: Failed to create Python virtual environment at $OUT/venv."
         exit 1
     fi
-    source "$OUT/venv/bin/activate"
+    if [ -f "$OUT/venv/bin/activate" ]; then
+        source "$OUT/venv/bin/activate"
+    else
+        # Windows venv layout
+        source "$OUT/venv/Scripts/activate"
+    fi
 
     pip install -r ${SRC}/requirements.txt --disable-pip-version-check
     pip install --editable gguf-py --disable-pip-version-check
@@ -683,7 +718,9 @@ fi
 
 ret=0
 
-test $ret -eq 0 && gg_run ctest_debug
+if [ -z ${GG_BUILD_NO_DEBUG} ]; then
+    test $ret -eq 0 && gg_run ctest_debug
+fi
 test $ret -eq 0 && gg_run ctest_release
 
 test $ret -eq 0 && gg_run test_backend_ops
@@ -700,7 +737,9 @@ if [ -z ${GG_BUILD_LOW_PERF} ]; then
 
     test $ret -eq 0 && gg_run qwen3_0_6b
 
-    test $ret -eq 0 && gg_run ctest_with_model_debug
+    if [ -z ${GG_BUILD_NO_DEBUG} ]; then
+        test $ret -eq 0 && gg_run ctest_with_model_debug
+    fi
     test $ret -eq 0 && gg_run ctest_with_model_release
 fi
 

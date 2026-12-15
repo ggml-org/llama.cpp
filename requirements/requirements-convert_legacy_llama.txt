@@ -1,4 +1,5 @@
-numpy~=2.2.6; python_version < "3.14"
+numpy~=2.2.6; python_version < "3.14" and (sys_platform != "win32" or platform_machine != "ARM64")
+numpy~=2.3.5; python_version >= "3.11" and python_version < "3.14" and sys_platform == "win32" and platform_machine == "ARM64"
 numpy~=2.5.4; python_version >= "3.14"
 sentencepiece>=0.1.98,<0.3.0
 
