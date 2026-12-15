@@ -26,7 +26,7 @@ FreeRKNPU offloads unscaled, default-precision 2D contiguous `MUL_MAT` (check [.
 | --------- | ----------- | ----------- | ----------- | ------------------------------ |
 | `MUL_MAT` | F32 `[M,K]` | F16 `[N,K]` | F32 `[M,N]` | `M=1..512`, `N>=1`, `K=1..4096` |
 
-Hardware tiling (`N > 4096`) and alignment padding are handled transparently inside `libfreerknpu`. Weights residing in a `FreeRKNPU` buffer are lazily prepared once with `freerknpu_weight_prepare` on first use and invalidated automatically on `set_tensor`, `clear`, `reset`, and `free_buffer`.
+`libfreerknpu` handles tiling (`N > 4096`) and alignment padding. FreeRKNPU prepares weights on first use in buffers marked `GGML_BACKEND_BUFFER_USAGE_WEIGHTS`. On Linux, read-only model mappings can reuse prepared weights directly. Keep the file and mapping permissions unchanged for the lifetime of the buffer.
 
 ## CMake Options
 
@@ -104,5 +104,5 @@ taskset -c 4-7 build/bin/llama-bench -m SmolLM2-135M-Instruct-F16.gguf \
 
 - Only F16 weights are offloaded (`Q8_0` and other quantized models fall back to the CPU).
 - Nonfinite activations, activation magnitudes above 65504, or runtime errors fail graph execution without retrying on the CPU.
-- `GGML_BACKEND_BUFFER_USAGE_COMPUTE` buffers and plain CPU buffers are not weight-cached and fall back to unprepared `freerknpu_matmul`.
+- If the backend cannot verify a read-only file mapping, it keeps an extra F16 copy and compares it before reuse to detect host writes. Other buffer types and usages use `freerknpu_matmul` without caching.
 - `FREERKNPU_DRIVER=rknpu-exclusive` holds an exclusive lock on the vendor NPU device, preventing a second process from opening it concurrently.
