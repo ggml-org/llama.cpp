@@ -1680,6 +1680,7 @@ bool llm_arch_supports_act_bf16(const llm_arch & arch) {
         case LLM_ARCH_LLAMA:
         case LLM_ARCH_QWEN35:
         case LLM_ARCH_QWEN35MOE:
+        case LLM_ARCH_QWEN4EXP:
             return true;
         default:
             return false;

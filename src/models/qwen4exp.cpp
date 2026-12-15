@@ -7,6 +7,25 @@
 #include <cinttypes>
 #include <cstring>
 
+// BF16 activations: the hc residual, the hc mixers and the blocks run in the activation type, while the gated delta net (up to its output projection), the QSA selection and PLE run in F32
+// sets the type of the matmul results for a part of the graph
+struct qwen4exp_compute_type {
+    ggml_context * ctx;
+    ggml_type      prev;
+
+    qwen4exp_compute_type(ggml_context * ctx, ggml_type type) : ctx(ctx), prev(ggml_get_compute_type(ctx)) {
+        ggml_set_compute_type(ctx, type);
+    }
+    ~qwen4exp_compute_type() {
+        ggml_set_compute_type(ctx, prev);
+    }
+};
+
+// the hc ops take one type for all their activation inputs
+static ggml_tensor * qwen4exp_to_type(ggml_context * ctx, ggml_tensor * x, ggml_type type) {
+    return x->type == type ? x : ggml_cast(ctx, x, type);
+}
+
 // bad metadata must be catchable: GGML_ASSERT aborts the whole process
 static void qwen4exp_require_nonzero(const llama_model_loader & ml, llm_kv kid, uint32_t value) {
     if (value == 0) {
@@ -411,6 +430,9 @@ llama_model_qwen4exp::graph::build_hc_mix(
     const int64_t hc_dim = hc * n_embd;
     const int64_t nt     = x->ne[2];
 
+    // the mixer writes the type of the streams: F32 once get_rows has cropped the BF16 residual
+    qwen4exp_compute_type ct(ctx0, x->type);
+
     // grouped RMSNorm: reduce over one stream, then scale all streams with the [n_embd, hc] gamma
     // the converter folded each gamma to (1 + w)
     ggml_tensor * xn = ggml_rms_norm(ctx0, x, hparams.f_norm_rms_eps);
@@ -435,7 +457,8 @@ llama_model_qwen4exp::graph::build_hc_mix(
         lo = ggml_scale(ctx0, build_lora_mm(w_down, xn), 1.0f / (float) hc);
     }
     lo = ggml_silu(ctx0, lo);
-    ggml_tensor * gate = build_lora_mm(w_up, lo);
+    // F16 and F32 weights write F32 also with BF16 streams
+    ggml_tensor * gate = qwen4exp_to_type(ctx0, build_lora_mm(w_up, lo), x->type);
     cb(gate, "hc_gate", il);
 
     ggml_tensor * mixed = nullptr;
@@ -478,6 +501,10 @@ ggml_tensor * llama_model_qwen4exp::graph::build_hc_combine(
         int           il) {
     const int64_t hc = hparams.dsv4_hc_mult;
     const int64_t nt = residual->ne[2];
+
+    // the block output and the scatter weights take the type of the residual
+    block_out = qwen4exp_to_type(ctx0, block_out, residual->type);
+    inject    = qwen4exp_to_type(ctx0, inject,    residual->type);
 
     // 2*sigmoid centres the scatter weights on 1, so a zero injection is a plain residual add
     ggml_tensor * w = ggml_sigmoid(ctx0, inject);
@@ -1040,6 +1067,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
 
     GGML_ASSERT(hparams.dsv4_compress_ratios[il] == kpool);
 
+    // the indexer keys, scores and selection are F32: the top-k block choice is discrete
+    qwen4exp_compute_type ct(ctx0, GGML_TYPE_F32);
+
     // cache rows store raw key | pooled key: pooling precedes norm and rotation, so the raw key gets neither
     ggml_tensor * k_raw = build_lora_mm(model.layers[il].index_k_proj, cur);
     cb(k_raw, "indexer_k_raw", il);
@@ -1246,6 +1276,11 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
         int64_t                   n_sel,
         float                     kq_scale,
         int                       il) {
+    // the attention reads Q as F32, as in build_attn
+    if (q_cur->type == GGML_TYPE_BF16) {
+        q_cur = ggml_cast(ctx0, q_cur, GGML_TYPE_F32);
+    }
+
     // rotate q/k/v before they reach a quantized cache, as the dense path does. the indexer
     // has already scored with its own query in build_qsa_sel, so the selection is unaffected.
     if (inp->self_k_rot[il]) {
@@ -1402,7 +1437,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
     ggml_tensor * gate_sigmoid = ggml_sigmoid(ctx0, gate);
     cb(gate_sigmoid, "gate_sigmoid", il);
 
-    cur = ggml_mul(ctx0, cur, gate_sigmoid);
+    // the BF16 gate goes first, the attention output is F32
+    cur = gate_sigmoid->type == GGML_TYPE_BF16 ? ggml_mul(ctx0, gate_sigmoid, cur) : ggml_mul(ctx0, cur, gate_sigmoid);
     cur = ggml_reshape_2d(ctx0, cur, n_embd_head * n_head, n_tokens);
     cb(cur, "attn_gated", il);
 
@@ -1431,6 +1467,10 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
     GGML_ASSERT(!inp || ubatch.equal_seqs());
     GGML_ASSERT(ubatch.n_tokens == n_seq_tokens * n_seqs);
     GGML_ASSERT(head_v_dim * num_v_heads == d_inner);
+
+    // the gated delta net runs in F32, only its output projection writes the activation type
+    const ggml_type act_type = ggml_get_compute_type(ctx0);
+    ggml_set_compute_type(ctx0, GGML_TYPE_F32);
 
     auto qkvz = build_qkvz(cur, n_seq_tokens, n_seqs, il);
     ggml_tensor * qkv_mixed = qkvz.first;
@@ -1549,6 +1589,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
     ggml_tensor * final_output = ggml_reshape_2d(ctx0, attn_out_norm, head_v_dim * num_v_heads, n_seq_tokens * n_seqs);
     cb(final_output, "final_output", il);
 
+    ggml_set_compute_type(ctx0, act_type);
+
     cur = build_lora_mm(model.layers[il].ssm_out, final_output);
     cb(cur, "linear_attn_out", il);
 
@@ -1602,7 +1644,10 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
         ffn_shexp = ggml_mul(ctx0, ffn_shexp, shared_gate);
         cb(ffn_shexp, "ffn_shexp_gated", il);
 
-        cur = ggml_add(ctx0, moe_out, ffn_shexp);
+        // float experts (the BF16 MTP layer of NVFP4 files) write F32, also with BF16 activations
+        // CUDA adds BF16 + F32 but not F32 + BF16, so the BF16 operand goes first
+        cur = moe_out->type == GGML_TYPE_F32 && ffn_shexp->type == GGML_TYPE_BF16 ?
+            ggml_add(ctx0, ffn_shexp, moe_out) : ggml_add(ctx0, moe_out, ffn_shexp);
         cb(cur, "ffn_out", il);
     } else {
         cur = moe_out;
@@ -1796,6 +1841,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_ple(
     const int64_t hc      = hparams.dsv4_hc_mult;
     const int64_t hc_dim  = hc * n_embd;
 
+    // PLE runs in F32 (SUM_ROWS, the conv state and the conv take F32), only its residual add reads the stream type
+    qwen4exp_compute_type ct(ctx0, GGML_TYPE_F32);
+
     ggml_tensor * key   = build_lora_mm(model.layers[il].ple_key,   emb);
     ggml_tensor * value = build_lora_mm(model.layers[il].ple_value, emb);
 
@@ -1806,7 +1854,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_ple(
     };
 
     key = grouped_norm(key, model.layers[il].ple_norm_key);
-    ggml_tensor * query = grouped_norm(hidden, model.layers[il].ple_norm_query);
+    ggml_tensor * query = grouped_norm(qwen4exp_to_type(ctx0, hidden, GGML_TYPE_F32), model.layers[il].ple_norm_query);
 
     // per-stream dot product, then a signed square root before the sigmoid
     ggml_tensor * s = ggml_sum_rows(ctx0, ggml_mul(ctx0, key, query));
