@@ -65,7 +65,7 @@
 		"demo:record": "playwright test --config=demo/playwright.config.ts",
 		"demo:traces": "node demo/cli.ts traces",
 		"test:client": "vitest --project=client",
-		"test:unit": "vitest --project=unit",
+		"test:unit": "npm run build:agent && vitest --project=unit",
 		"test:unit:pwa": "vitest --project=unit --run tests/unit/pwa.spec.ts",
 		"test:pwa": "npm run test:unit:pwa && npm run test:e2e:pwa",
 		"test:ui": "vitest --project=ui",

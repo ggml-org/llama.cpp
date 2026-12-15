@@ -1106,13 +1106,24 @@ export const MigrationService = {
 	 * Run all pending migrations (non-destructive - preserves legacy data)
 	 * Should be called once at app initialization
 	 */
-	async runAllMigrations(): Promise<void> {
+	async runAllMigrations({ settingsOnly = false } = {}): Promise<void> {
 		const state = getMigrationState();
 
 		if (import.meta.env.DEV && import.meta.env.VITE_DEBUG)
 			console.log('[Migration] Starting migration run, state:', state);
 
 		for (const migration of migrations) {
+			if (
+				settingsOnly &&
+				[
+					idxdbMigration,
+					legacyMessageMigration,
+					mcpServerOverridesToToolPolicyMigration,
+					searchChatsDefaultEnabledMigration
+				].includes(migration)
+			)
+				continue;
+
 			if (isMigrationCompleted(migration.id)) {
 				if (import.meta.env.DEV && import.meta.env.VITE_DEBUG)
 					console.log(`[Migration] ${migration.id}: already completed, skipping`);

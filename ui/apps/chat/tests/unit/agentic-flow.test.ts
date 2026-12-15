@@ -1,6 +1,7 @@
 // The agentic flow end to end, with the server and the tools mocked: what the
 // model is sent each turn, and the order the flow's callbacks fire in.
 
+import { readFileSync } from 'node:fs';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('#lib/services/database.service.ts', () => ({
@@ -163,6 +164,7 @@ function runFlow(callbacks: AgenticFlowCallbacks, signal?: AbortSignal) {
 }
 
 beforeEach(async () => {
+	vi.stubGlobal('fetch', async () => new Response(readFileSync('static/agent-core.wasm')));
 	vi.restoreAllMocks();
 	await activateBuiltInTools();
 	// a server that offers its tools, so the browser's tools are on
@@ -173,13 +175,13 @@ beforeEach(async () => {
 	vi.spyOn(ChatService, 'normalizeMessagesForApi').mockImplementation(
 		async (messages) => messages as ApiChatMessageData[]
 	);
-	vi.spyOn(toolsStore, 'fetchServerTools').mockResolvedValue();
 	vi.spyOn(toolsStore, 'getToolServerLabel').mockReturnValue('Browser');
 	vi.spyOn(toolsStore, 'getPermissionKey').mockReturnValue('tool-key');
 	vi.spyOn(permissionsStore, 'hasTool').mockReturnValue(true);
 });
 
 afterEach(async () => {
+	vi.unstubAllGlobals();
 	for (const id of activeExtensionIds.splice(0)) extensions.deactivate(id);
 });
 
@@ -311,10 +313,10 @@ describe('agentic flow', () => {
 
 		expect(named('createToolResultMessage')[0].slice(1)).toEqual([
 			'call_0',
-			'Tool execution was denied by the user.',
+			'Error: the user denied this tool call',
 			undefined
 		]);
-		expect(requests[1][2]).toMatchObject({ content: 'Tool execution was denied by the user.' });
+		expect(requests[1][2]).toMatchObject({ content: 'Error: the user denied this tool call' });
 		expect(named('onFlowComplete')[0][1]).toMatchObject({
 			agentic: { toolCalls: [{ success: false }] }
 		});

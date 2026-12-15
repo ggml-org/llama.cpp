@@ -40,6 +40,7 @@ import { type ChatStreamHost, ChatStreamManager } from '#lib/stores/chat/streams
 import { conversationsStore } from '#lib/stores/conversations/index.svelte.ts';
 import { serverStore } from '#lib/stores/llama-server.svelte.ts';
 import { modelsStore } from '#lib/stores/models/index.svelte.ts';
+import { serverSessions } from '#lib/stores/server-sessions.svelte.ts';
 import { settingsStore } from '#lib/stores/settings/index.svelte.ts';
 import { toolsStore } from '#lib/stores/tools.svelte.ts';
 import type { AgenticToolPolicy } from '#lib/types/agentic.js';
@@ -193,6 +194,8 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 		return message;
 	}
 	async addSystemPrompt(draft?: { message: string; files: ChatUploadedFile[] }): Promise<void> {
+		if (agentMode.server) return;
+
 		let activeConv = conversationsStore.activeConversation;
 
 		if (!activeConv) {
@@ -272,6 +275,8 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 	 * compaction preserves.
 	 */
 	canCompact(messages: DatabaseMessage[]): boolean {
+		if (agentMode.server) return false;
+
 		return canCompactMessages(messages, this.stepsToKeep(sliceAtLastCompaction(messages)));
 	}
 
@@ -347,6 +352,8 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 	}
 
 	async continueAssistantMessage(messageId: string): Promise<void> {
+		if (agentMode.server) return;
+
 		return this.flows.continueAssistantMessage(messageId);
 	}
 
@@ -371,6 +378,8 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 	}
 
 	async deleteMessage(messageId: string): Promise<void> {
+		if (agentMode.server) return;
+
 		return this.flows.deleteMessage(messageId);
 	}
 
@@ -379,6 +388,8 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 	 * remote-running snapshot) live in ChatStreamManager.
 	 */
 	async discoverActiveStream(convId: string): Promise<void> {
+		if (agentMode.server) return;
+
 		return this.streams.discoverActiveStream(convId);
 	}
 
@@ -391,6 +402,8 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 		newContent: string,
 		shouldBranch: boolean
 	): Promise<void> {
+		if (agentMode.server) return;
+
 		return this.flows.editAssistantMessage(messageId, newContent, shouldBranch);
 	}
 
@@ -399,6 +412,8 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 		newContent: string,
 		newExtras?: DatabaseMessageExtra[]
 	): Promise<void> {
+		if (agentMode.server) return;
+
 		return this.flows.editMessageWithBranching(messageId, newContent, newExtras);
 	}
 
@@ -407,6 +422,8 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 		newContent: string,
 		newExtras?: DatabaseMessageExtra[]
 	): Promise<void> {
+		if (agentMode.server) return;
+
 		return this.flows.editUserMessagePreserveResponses(messageId, newContent, newExtras);
 	}
 
@@ -596,6 +613,8 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 
 	/** True while the active conversation has a live streaming pipe. */
 	isStreaming(): boolean {
+		if (agentMode.server) return this.isLoading;
+
 		return this.chatStreamingStates.has(conversationsStore.activeConversation?.id ?? '');
 	}
 
@@ -607,9 +626,7 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 	 * tool messages without a preceding tool call.
 	 */
 	async recordCwdChange(cwd: string | null): Promise<void> {
-		const content = cwd
-			? formatCwdMessage(cwd, await toolsStore.resolveServerHome())
-			: CWD_CLEARED_TEXT;
+		const content = cwd ? formatCwdMessage(cwd, toolsStore.serverHome) : CWD_CLEARED_TEXT;
 		// Reuse the trailing cwd row when it is already the last message, so
 		// repeated picks update it in place instead of stacking another row.
 		const last = conversationsStore.activeMessages[conversationsStore.activeMessages.length - 1];
@@ -668,10 +685,14 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 	}
 
 	async regenerateMessage(messageId: string): Promise<void> {
+		if (agentMode.server) return;
+
 		return this.flows.regenerateMessage(messageId);
 	}
 
 	async regenerateMessageWithBranching(messageId: string, modelOverride?: string): Promise<void> {
+		if (agentMode.server) return;
+
 		return this.flows.regenerateMessageWithBranching(messageId, modelOverride);
 	}
 
@@ -691,6 +712,8 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 	}
 
 	async removeSystemPromptPlaceholder(messageId: string): Promise<boolean> {
+		if (agentMode.server) return false;
+
 		const activeConv = conversationsStore.activeConversation;
 
 		if (!activeConv) return false;
@@ -792,6 +815,72 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 
 		const activeConv = conversationsStore.activeConversation;
 
+		if (agentMode.server) {
+			this.showErrorDialog(null);
+			try {
+				const model = modelsStore.selectedModelName ?? '';
+				const system = (
+					this.pendingSystemMessage ??
+					settingsStore.config.systemMessage?.toString() ??
+					''
+				).trim();
+				const input = await ChatService.convertDbMessageToApiChatMessageData(
+					{
+						children: [],
+						content,
+						convId: activeConv?.id ?? '',
+						extra: extras,
+						id: '',
+						parent: null,
+						role: MessageRole.USER,
+						timestamp: Date.now(),
+						type: MessageType.TEXT
+					},
+					{
+						audioInput: modelsStore.props.modelSupportsAudio(model),
+						visionInput: modelsStore.props.modelSupportsVision(model)
+					}
+				);
+
+				if (!agentMode.server) return;
+
+				const session =
+					activeConv?.id ??
+					(await conversationsStore.createConversation(
+						generateConversationTitle(content, true),
+						undefined,
+						{ model, system }
+					));
+
+				if (!activeConv) this.pendingSystemMessage = null;
+
+				if (activeConv?.archived) await conversationsStore.setConversationArchived(session, false);
+
+				if (
+					activeConv &&
+					serverStore.isRouterMode &&
+					model &&
+					model !== serverSessions.model &&
+					!this.isLoading
+				) {
+					await serverSessions.client.request('update', { model, session });
+				}
+
+				await serverSessions.client.request('send', {
+					content: input.content,
+					delivery: 'steer',
+					session
+				});
+			} catch (error) {
+				this.showErrorDialog({
+					message: error instanceof Error ? error.message : String(error),
+					type: ErrorDialogType.SERVER
+				});
+			}
+
+			return;
+		}
+
 		// writing in a filed-away chat brings it back to the sidebar, with or without its tab
 		if (activeConv?.archived)
 			await conversationsStore.setConversationArchived(activeConv.id, false);
@@ -868,7 +957,7 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 				if (currentConv.cwd) {
 					const cwdMessage = await this.addMessage(
 						MessageRole.USER,
-						formatCwdMessage(currentConv.cwd, await toolsStore.resolveServerHome()),
+						formatCwdMessage(currentConv.cwd, toolsStore.serverHome),
 						MessageType.TEXT,
 						sysOrRootId,
 						undefined,
@@ -972,6 +1061,8 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 	}
 
 	async stopGenerationForChat(convId: string): Promise<void> {
+		if (agentMode.server) return serverSessions.client.request('cancel', { session: convId });
+
 		// before the first await: the flow winding down must find no queued message to send
 		this.returnQueuedMessages(convId);
 		await this.savePartialResponseIfNeeded(convId);
@@ -1471,6 +1562,8 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 	}
 
 	async syncRemoteRunningStreams(): Promise<void> {
+		if (agentMode.server) return;
+
 		return this.streams.syncRemoteRunningStreams();
 	}
 
@@ -1479,6 +1572,8 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 	 * ChatMessageFlows; these delegate so consumers keep a single entry point.
 	 */
 	async updateMessage(messageId: string, newContent: string): Promise<void> {
+		if (agentMode.server) return;
+
 		return this.flows.updateMessage(messageId, newContent);
 	}
 
@@ -2011,7 +2106,7 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 				kept: preserve,
 				toolActivity: toolActivityOf(source.slice(0, cut), {
 					cwd: conversationsStore.activeConversation?.cwd,
-					home: await toolsStore.resolveServerHome()
+					home: toolsStore.serverHome
 				})
 			};
 

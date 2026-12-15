@@ -169,12 +169,12 @@ export default defineConfig(({ mode }) => {
 				'Cross-Origin-Opener-Policy': 'same-origin'
 			},
 			proxy: {
+				'/agent/ws': toServer(true),
 				'/cors-proxy': toServer(),
 				'/models': toServer(),
 				'/props': toServer(),
 				'/slots': toServer(),
 				'/tokenize': toServer(),
-				'/tools': toServer(),
 				// ws: realtime transcription (/v1/realtime) is a WebSocket
 				'/v1': toServer(true)
 			}

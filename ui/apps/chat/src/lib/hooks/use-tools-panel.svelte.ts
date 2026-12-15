@@ -1,4 +1,4 @@
-import { CLI_FLAGS, TOOL_SOURCE_ENVIRONMENT } from '#lib/constants/index.ts';
+import { TOOL_SOURCE_ENVIRONMENT } from '#lib/constants/index.ts';
 import { ToolEnvironment, ToolSource } from '#lib/enums/index.ts';
 import type { ToolProviderEmptyHint } from '#lib/extensions/index.ts';
 import { conversationsStore, toolsStore } from '#lib/stores/index.ts';
@@ -86,22 +86,9 @@ export function useToolsPanel(): UseToolsPanelReturn {
 		};
 	});
 	const noToolsInfoMessage = $derived.by(() => {
-		if (toolsStore.loading) return null;
-
 		if (groups.length > 0) return null;
 
-		const message = [
-			`To enable Server Tools you need to run llama-server with ${CLI_FLAGS.TOOLS} all or ${CLI_FLAGS.TOOLS} <name> flag.`,
-			...providerHints.map((hint) => hint.sentence)
-		].join(' ');
-
-		// Tools endpoint unreachable (403 or 404): server started without tools
-		if (toolsStore.isToolsEndpointUnreachable) return message;
-
-		// Other errors — return null so UI shows "Failed to load tools"
-		if (toolsStore.error) return null;
-
-		return message;
+		return providerHints.map((hint) => hint.sentence).join(' ') || 'No browser tools available.';
 	});
 
 	function isGroupChecked(group: ToolGroup): boolean {
@@ -167,14 +154,6 @@ export function useToolsPanel(): UseToolsPanelReturn {
 	}
 
 	function handleOpen(): void {
-		if (
-			!toolsStore.hasServerTools &&
-			!toolsStore.loading &&
-			!toolsStore.isToolsEndpointUnreachable
-		) {
-			toolsStore.fetchServerTools();
-		}
-
 		for (const provider of toolsStore.providers) void provider.refresh?.();
 	}
 

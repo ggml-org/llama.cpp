@@ -66,9 +66,11 @@ describe('chat-only build', { timeout: 30_000 }, () => {
 
 		const { agentMode } = await import('#lib/stores/agent-mode.svelte.ts');
 		const { toolsStore } = await import('#lib/stores/tools.svelte.ts');
-
 		// even for a server that offers its tools
-		agentMode.serverHasTools = true;
+		const { serverStore } = await import('#lib/stores/llama-server.svelte.ts');
+
+		serverStore.props = { agent_enabled: true } as typeof serverStore.props;
+		expect(agentMode.available).toBe(false);
 
 		expect(agentMode.enabled).toBe(false);
 		expect(toolsStore.allTools).toEqual([]);
@@ -101,7 +103,9 @@ describe('agent mode', { timeout: 30_000 }, () => {
 		expect(hasBrowserTools()).toBe(true);
 
 		settingsStore.config[SETTINGS_KEYS.ENABLE_MCP] = false;
-		agentMode.serverHasTools = true;
+		const { serverStore } = await import('#lib/stores/llama-server.svelte.ts');
+
+		serverStore.props = { agent_enabled: true } as typeof serverStore.props;
 
 		expect(hasBrowserTools()).toBe(true);
 	});
@@ -114,11 +118,10 @@ describe('agent mode', { timeout: 30_000 }, () => {
 
 		expect(agentMode.fromServer).toBe(false);
 
-		agentMode.serverHasTools = true;
+		serverStore.props = { agent_enabled: true } as typeof serverStore.props;
 
 		expect(agentMode.fromServer).toBe(true);
 
-		agentMode.serverHasTools = false;
 		serverStore.props = { cors_proxy_enabled: true } as typeof serverStore.props;
 
 		expect(agentMode.fromServer).toBe(true);
