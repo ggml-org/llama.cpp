@@ -1806,6 +1806,10 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
             test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 3000, 2304, nb, 16, type_KV));
         }
     }
+    // partial query block (nb % 8 != 0) and partial KV tail with multi-slice kv_rows
+    for (ggml_type type_KV : {GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_Q4_0}) {
+        test_cases.emplace_back(new test_flash_attn_ext_kv_rows(128, 4, 2, 1000, 257, 13, 3, type_KV));
+    }
 
     // flash attention with an indexed bias (Inkling 2 relative-position bias)
     for (bool kv_rows : {false, true}) {
