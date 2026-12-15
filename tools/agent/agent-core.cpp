@@ -713,6 +713,7 @@ void ctx::new_session(int id, const json & cfg) {
     s->params         = cfg.value("params", json::object());
     s->max_turns      = cfg.value("max_turns", 0);
     s->ask_permission = cfg.value("ask_permission", false);
+    s->remembered = cfg.value("permissions", std::map<std::string, bool>{});
 
     if (s->params.contains("messages") || cfg.contains("messages")) {
         throw std::invalid_argument("the host must attach messages to INF_REQ");
@@ -830,6 +831,9 @@ void ctx::handle(in_msg msg) {
             s.overrides = json::object();
             s.start();
             break;
+        case AGENT_EV_INP_TYPE_PERMISSIONS_RESET:
+            s.remembered.clear();
+            break;
         case AGENT_EV_INP_TYPE_SESS_CANCEL:
             s.cancel();
             break;
@@ -870,7 +874,7 @@ void agent_free(agent_ctx * c) {
 }
 
 int32_t agent_push(agent_ctx * c, const agent_ev_inp * inp) {
-    if (!c || !inp || inp->type < AGENT_EV_INP_TYPE_SESS_NEW || inp->type > AGENT_EV_INP_TYPE_INBOX_UPDATE) {
+    if (!c || !inp || inp->type < AGENT_EV_INP_TYPE_SESS_NEW || inp->type > AGENT_EV_INP_TYPE_PERMISSIONS_RESET) {
         return -1;
     }
     agent::in_msg m;

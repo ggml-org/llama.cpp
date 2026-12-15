@@ -94,9 +94,11 @@ struct connection {
     }
 
     void permission(const std::string & session, const json & data) {
-        auto answer = string_strip(ui::user_turn().read_input(false, "Allow this call? [y/N] "));
+        auto answer = string_strip(ui::user_turn().read_input(false, "Allow this call? [y/N/always/never] "));
+        auto option = answer == "always" ? "allow_always" : answer == "never" ? "reject_always" :
+                      answer == "y" ? "allow_once" : "reject_once";
         request("permission", {{"session", session}, {"id", data.at("id")},
-                               {"option", answer == "y" ? "allow_once" : "reject_once"}});
+                               {"option", option}});
     }
 
     void stream(cli_agent & agent, std::string & text, std::string & reasoning, const json * snapshot = nullptr) {

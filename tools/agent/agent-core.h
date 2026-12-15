@@ -51,6 +51,7 @@ enum agent_ev_inp_type {
     AGENT_EV_INP_TYPE_INBOX_ADD      = 10, // sess; json: {"message": OpenAI user message, "delivery": "steer" (default) or "queue", "synthetic": false}
     AGENT_EV_INP_TYPE_INBOX_CANCEL   = 11, // sess, re: pending item id
     AGENT_EV_INP_TYPE_INBOX_UPDATE   = 12, // sess, re: pending item id; json: {"delivery": "steer" or "queue"}
+    AGENT_EV_INP_TYPE_PERMISSIONS_RESET = 13,
 };
 
 // core -> host (agent_tick)
