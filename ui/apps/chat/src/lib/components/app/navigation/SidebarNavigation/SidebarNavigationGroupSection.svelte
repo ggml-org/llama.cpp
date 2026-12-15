@@ -92,6 +92,7 @@
      and a chat dropped anywhere on it joins the group -->
 <SidebarNavigationDropZone
 	class="flex min-w-0 flex-col gap-4 md:gap-0"
+	highlighted={contextMenuOpen || dropdownOpen}
 	holds={(convId) => items.some(({ conversation }) => conversation.id === convId)}
 	onDrop={handleDrop}
 	{sectionId}

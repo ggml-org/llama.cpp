@@ -29,8 +29,7 @@
 		class="relative"
 		onmouseenter={() => (logoHovered = true)}
 		onmouseleave={() => (logoHovered = false)}
-		role="button"
-		tabindex="0"
+		role="presentation"
 	>
 		<!-- desktop: the logo alone marks the toggle, with no fill at rest; on hover it fills like the rows under it in the open sidebar, and like the rail's keys in the collapsed one. A phone has no hover, so its key keeps the fill -->
 		<ActionIcon

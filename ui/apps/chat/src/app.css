@@ -297,7 +297,12 @@
 	   panel's translucent muted tint, and a fade above it, like the one under
 	   the tab bar, so the rows scrolling beneath end softly */
 	.sidebar-show-more {
-		--sidebar-surface: color-mix(in oklab, var(--surface-muted) 60%, var(--surface-page));
+		/* tinted with its section, which sets --sidebar-section-tint while it is pointed at or dragged over */
+		--sidebar-surface: color-mix(
+			in oklab,
+			var(--fg-default) var(--sidebar-section-tint, 0%),
+			color-mix(in oklab, var(--surface-muted) 60%, var(--surface-page))
+		);
 		background: var(--sidebar-surface);
 
 		&::before {

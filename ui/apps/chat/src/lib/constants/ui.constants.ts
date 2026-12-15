@@ -42,7 +42,8 @@ export const OPEN_OVERLAY_SELECTOR = [
  * A sidebar section under a dragged chat, or one being moved: the faint tint
  * of the sidebar's resize handle, edged like the handle while it is dragged.
  */
-export const SIDEBAR_DRAG_HIGHLIGHT_CLASS = 'bg-foreground/6 ring-1 ring-foreground/15 ring-inset';
+export const SIDEBAR_DRAG_HIGHLIGHT_CLASS =
+	'bg-foreground/6 ring-1 ring-foreground/15 ring-inset [--sidebar-section-tint:6%]';
 
 /** The fill of a row of the open sidebar under the pointer: one tint for its actions, conversations and the rows among them. */
 export const SIDEBAR_ROW_HOVER_CLASS = 'hover:bg-foreground/10 hover:shadow-none';
@@ -50,9 +51,15 @@ export const SIDEBAR_ROW_HOVER_CLASS = 'hover:bg-foreground/10 hover:shadow-none
 /** The same fill, forced over the hover fill a component sets for itself. */
 export const SIDEBAR_ROW_HOVER_FORCED_CLASS = 'hover:bg-foreground/10! hover:shadow-none!';
 
-/** A sidebar section whose heading is pointed at: a lighter tint than a drag's, with no edge, over the whole section. */
+/**
+ * A sidebar section whose heading is pointed at, or whose menu is open: a lighter tint than a drag's, with no edge, over the whole section.
+ * `--sidebar-section-tint` hands the tint to the section's sticky "Show more" row, whose surface is opaque.
+ */
+export const SIDEBAR_SECTION_TINT_CLASS = 'md:bg-foreground/3 md:[--sidebar-section-tint:3%]';
+
+/** The same tint while the pointer is on the section's heading. */
 export const SIDEBAR_SECTION_HOVER_CLASS =
-	'md:[@media(hover:hover)]:[&:has(>:first-child:hover)]:bg-foreground/3';
+	'md:[@media(hover:hover)]:[&:has(>:first-child:hover)]:bg-foreground/3 md:[@media(hover:hover)]:[&:has(>:first-child:hover)]:[--sidebar-section-tint:3%]';
 
 /** How long the chats a section's "Show more" reveals take to fade in. */
 export const SIDEBAR_ROW_FADE_MS = 200;

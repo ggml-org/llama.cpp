@@ -345,6 +345,7 @@
 {#snippet recentSection()}
 	<SidebarNavigationDropZone
 		class="flex flex-col whitespace-nowrap {className}"
+		highlighted={recentMenuOpen || recentDropdownOpen}
 		holds={(convId) => isUngrouped(convId)}
 		onDrop={handleDropRecent}
 		sectionId={SIDEBAR_SECTION_IDS.RECENT}
