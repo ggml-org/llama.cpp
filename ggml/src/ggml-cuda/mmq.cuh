@@ -456,9 +456,9 @@ static __device__ __forceinline__ void ggml_cuda_mmq_write_back(
 
 // ---------------------------------------------------------------------------------------------
 
-// MoE x q8_1 for Q4_K, Q5_K and IQ4_XS on sm_12x (GB10, RTX PRO 6000, RTX 50): a persistent grid (one block per SM)
-// streams the K steps of 256 values of its tiles (raw weight blocks + q8_1 columns) through a cp.async ring, so the loads
-// overlap the MMAs. Each stage uses the type's load_tiles and vec_dot, so the result is bitwise equal to mul_mat_q.
+// MoE x q8_1 for Q4_K, Q5_K and IQ4_XS on sm_12x: a persistent grid (one block per SM) streams the K steps of 256 values
+// of its tiles (raw weight blocks + q8_1 columns) through a cp.async ring, so the loads overlap the MMAs.
+// Each stage uses the type's load_tiles and vec_dot, so the result is bitwise equal to mul_mat_q.
 #if defined(TURING_MMA_AVAILABLE) && defined(CP_ASYNC_AVAILABLE) && __CUDA_ARCH__ >= GGML_CUDA_CC_BLACKWELL && __CUDA_ARCH__ < GGML_CUDA_CC_RUBIN
 #define GGML_CUDA_MMQ_KQ_PIPE_AVAILABLE
 #endif // defined(TURING_MMA_AVAILABLE) && defined(CP_ASYNC_AVAILABLE) && __CUDA_ARCH__ >= GGML_CUDA_CC_BLACKWELL && __CUDA_ARCH__ < GGML_CUDA_CC_RUBIN
@@ -497,9 +497,7 @@ static __device__ __forceinline__ void ggml_cuda_mmq_kq_pipe_load(
 }
 
 // has_fusion: x and x_gate are the up and gate weights. Tile u is row tile u % nti of the (u / nti)-th non-empty entry
-// of tile_spec, block b runs the tiles b, b + gridDim.x, ... With the expert-major tile_spec neighbouring blocks share
-// the expert's weights in L2. The weight rows of a tile are prefetched into L2 in one piece (the stages read one block
-// of every row at a time, which streams DRAM slower).
+// of tile_spec, block b runs the tiles b, b + gridDim.x, ... so neighbouring blocks share the expert's weights in L2.
 template <ggml_type type, int J, bool has_fusion>
 __launch_bounds__(256, 1)
 static __global__ void mul_mat_q_kq_pipe_moe(
@@ -622,7 +620,8 @@ static __global__ void mul_mat_q_kq_pipe_moe(
             if (tid < J && col_low + tid < col_high) {
                 cp_async_ca_4(smem_ids + 4*(p_q*J + tid), ids_dst + col_low + tid);
             }
-            // The weight rows of the tile are contiguous (I_dst rows of x, and of x_gate).
+            // The I_dst weight rows of x (and x_gate) are contiguous, one L2 prefetch of them streams DRAM faster
+            // than the stages, which read one block of every row at a time.
             if (tid == 0 || (has_fusion && tid == WARP_SIZE)) {
                 const char * xp = has_fusion && tid == WARP_SIZE ? x_gate : x;
                 cp_async_bulk_prefetch_l2(xp + (int64_t) offset_x*ROW_B, I_dst*stride_row_x*(uint32_t) ROW_B);
@@ -1290,7 +1289,7 @@ static bool ggml_cuda_mmq_moe_pipe_launch(const mmq_args & args, const int cc, c
     } else {
         constexpr int I_dst  = has_fusion ? GGML_CUDA_MMQ_KQ_PIPE_I/2 : GGML_CUDA_MMQ_KQ_PIPE_I;
         constexpr int nbytes = ggml_cuda_mmq_kq_pipe_nbytes_shared(type, J);
-        if (!args.ids_dst || !args.tile_spec_expert_major || args.nchannels_y*args.nsamples_y != 1 ||
+        if (!args.ids_dst || args.nchannels_y*args.nsamples_y != 1 ||
                 (uintptr_t) args.y % 16 != 0 ||
                 !ggml_cuda_mmq_moe_pipe_ok(type, J, has_fusion, args.x, args.fusion.gate, args.nrows_x, args.ncols_x,
                     args.ncols_dst, args.nchannels_x, cc, nsm, smpbo)) {
@@ -1301,7 +1300,7 @@ static bool ggml_cuda_mmq_moe_pipe_launch(const mmq_args & args, const int cc, c
         CUDA_SET_SHARED_MEMORY_LIMIT((mul_mat_q_kq_pipe_moe<type, J, has_fusion>), nbytes);
         const int nblocks = std::min<int64_t>(ntiles, nsm);
         mul_mat_q_kq_pipe_moe<type, J, has_fusion><<<nblocks, dim3(WARP_SIZE, 8, 1), nbytes, stream>>>
-            (args.x, (const char *) args.fusion.gate, args.y, args.ids_dst, args.tile_spec_expert_major, args.dst, args.type_dst,
+            (args.x, (const char *) args.fusion.gate, args.y, args.ids_dst, args.tile_spec, args.dst, args.type_dst,
              args.fusion.glu_op, args.fusion.glu_limit, (int) (args.ncols_x/256), (int) args.stride_row_x,
              (int) args.stride_channel_x, (int) args.ncols_y, (int) args.nrows_dst, init_fastdiv_values(nti), (int) args.ntj);
         return true;
