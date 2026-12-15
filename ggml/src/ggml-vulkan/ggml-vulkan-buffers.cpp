@@ -279,13 +279,13 @@ static size_t ggml_vk_host_allocation_find(const void * ptr) {
     return SIZE_MAX;
 }
 
-void * ggml_vk_host_malloc(size_t dev_idx, size_t size, bool importable) {
+void * ggml_vk_host_malloc(size_t size, size_t dev_idx) {
     VK_LOG_MEMORY("ggml_vk_host_malloc(" << size << ")");
 
     ggml_vk_instance_init();
 
-    if (importable) {
-        const size_t align = std::max<size_t>(vk_instance.shared_host_alignment, TENSOR_ALIGNMENT);
+    if (dev_idx == SIZE_MAX) {
+        const size_t align = std::max<size_t>(vk_instance.host_import_alignment, TENSOR_ALIGNMENT);
         if (size > SIZE_MAX - (align - 1)) {
             return nullptr;
         }
