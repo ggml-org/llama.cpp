@@ -15,6 +15,7 @@ set(GGML_HRX_KERNEL_SOURCES
     rows/get_rows_f32.loom
     rows/get_rows_q4_k.loom
     softmax/soft_max_f32.loom
+    matmul/x_f16.loom
 )
 
 set(GGML_HRX_KERNEL_LIBS
@@ -25,6 +26,7 @@ set(GGML_HRX_KERNEL_LIBS
     matmul/lib/mm_wmma.loom
     motifs/wmma.loom
     motifs/reduce.loom
+    motifs/float.loom
 )
 
 # The device architectures. Each one gets a .loomb file of its target records. The names must match the loom_target values in ggml-hrx-arch.cpp.

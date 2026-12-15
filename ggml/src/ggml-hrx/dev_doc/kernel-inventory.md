@@ -8,7 +8,7 @@
 | `GGML_OP_CONCAT` | [`ggml_concat_f32`](../kernels/copy/concat_f32.loom#L9), [`ggml_concat_f32_tiled`](../kernels/copy/concat_f32.loom#L159) |
 | `GGML_OP_RMS_NORM` | [`ggml_rms_norm_f32`](../kernels/norm/rms_norm_f32.loom#L193), [`ggml_rms_norm_f32_rows`](../kernels/norm/rms_norm_f32.loom#L68), [`ggml_rms_norm_f32_wg`](../kernels/norm/rms_norm_f32.loom#L283) |
 | `GGML_OP_L2_NORM` | [`ggml_l2_norm_f32`](../kernels/norm/l2_norm_f32.loom#L5) |
-| `GGML_OP_MUL_MAT` | [`ggml_mul_mat_vec_xs`](../kernels/matmul/mul_mat.loom#L118), [`ggml_mul_mat_tiled`](../kernels/matmul/mul_mat.loom#L353), [`ggml_mul_mat_wmma`](../kernels/matmul/mul_mat_wmma.loom#L18) |
+| `GGML_OP_MUL_MAT` | [`ggml_mul_mat_vec_xs`](../kernels/matmul/mul_mat.loom#L258), [`ggml_mul_mat_tiled`](../kernels/matmul/mul_mat.loom#L495), [`ggml_mul_mat_wmma`](../kernels/matmul/mul_mat_wmma.loom#L26), [`ggml_mul_mat_vec`](../kernels/matmul/mul_mat.loom#L68), [`ggml_mul_mat_wmma128`](../kernels/matmul/mul_mat_wmma.loom#L136), [`ggml_mul_mat_wmma256c`](../kernels/matmul/mul_mat_wmma.loom#L254), [`ggml_mul_mat_x_f16`](../kernels/matmul/x_f16.loom#L8) |
 | `GGML_OP_SCALE` | [`ggml_unary_f32`](../kernels/elementwise/unary_f32.loom#L72), [`ggml_unary_f32_rows`](../kernels/elementwise/unary_f32.loom#L148) |
 | `GGML_OP_GET_ROWS` | [`ggml_get_rows_q4_k`](../kernels/rows/get_rows_q4_k.loom#L9), [`ggml_get_rows_f32_stream`](../kernels/rows/get_rows_f32.loom#L169), [`ggml_get_rows_f32_rows`](../kernels/rows/get_rows_f32.loom#L84), [`ggml_get_rows_f32`](../kernels/rows/get_rows_f32.loom#L8) |
 | `GGML_OP_SET_ROWS` | [`ggml_set_rows_f32`](../kernels/rows/set_rows_f32.loom#L9) |
