@@ -32,9 +32,14 @@ struct server_prompt {
     // TODO: slot files do not store it
     std::vector<common_adapter_lora_info> lora;
 
+    // tokens before the first user message (the system prompt), -1 if not known
+    // the disk cache keeps a checkpoint there, other prompts with the same system prompt can use it
+    int32_t n_system = -1;
+
     void clear() {
         tokens.clear();
         checkpoints.clear();
+        n_system = -1;
     }
 
     int n_tokens() const {
@@ -46,6 +51,7 @@ struct server_prompt {
             tokens.clone(),
             checkpoints,
             lora,
+            n_system,
         };
     }
 
@@ -106,6 +112,9 @@ struct server_prompt_cache_disk {
     size_t size() const;
 
     server_prompt_cache_disk_stats get_stats() const;
+
+    // shorter prompts are not saved
+    int32_t min_tokens = 0;
 
     // removes the saved prompts that are a prefix of this one, then the oldest files if over the limit
     bool save(const server_prompt_cache_state & state);

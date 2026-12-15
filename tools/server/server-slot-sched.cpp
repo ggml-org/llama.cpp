@@ -6,6 +6,7 @@
 #include "log.h"
 
 #include <algorithm>
+#include <cstdint>
 #include <cstring>
 #include <fstream>
 #include <regex>
@@ -270,10 +271,45 @@ void server_prompt_cache_disk::touch(entry_list::iterator it) {
     entries.splice(entries.end(), entries, it);
 }
 
+// a file keeps the checkpoints of the last task, so the last message can be edited or generated again
+// and the last checkpoint of the system prompt, so other prompts with the same system prompt can use it
+static std::vector<std::shared_ptr<const common_prompt_checkpoint>> select_checkpoints(const server_prompt & prompt) {
+    std::vector<std::shared_ptr<const common_prompt_checkpoint>> res;
+    if (prompt.checkpoints.empty()) {
+        return res;
+    }
+
+    // not created by a task, e.g. loaded from a file: nothing is known about them
+    const int id_task = prompt.checkpoints.back()->id_task;
+    if (id_task == -1) {
+        return { prompt.checkpoints.begin(), prompt.checkpoints.end() };
+    }
+
+    std::shared_ptr<const common_prompt_checkpoint> ckpt_system;
+    for (const auto & ckpt : prompt.checkpoints) {
+        if (ckpt->id_task != id_task && ckpt->n_tokens <= prompt.n_system) {
+            ckpt_system = ckpt;
+        }
+    }
+    if (ckpt_system) {
+        res.push_back(ckpt_system);
+    }
+
+    for (const auto & ckpt : prompt.checkpoints) {
+        if (ckpt->id_task == id_task) {
+            res.push_back(ckpt);
+        }
+    }
+
+    return res;
+}
+
 bool server_prompt_cache_disk::save(const server_prompt_cache_state & state) {
     const auto & tokens = state.prompt.tokens;
 
-    if (tokens.empty() || state.data.main.empty()) {
+    const auto checkpoints = select_checkpoints(state.prompt);
+
+    if (tokens.empty() || tokens.size() < (size_t) min_tokens || state.data.main.empty()) {
         return false;
     }
 
@@ -289,12 +325,12 @@ bool server_prompt_cache_disk::save(const server_prompt_cache_state & state) {
 
     server_cache_disk_header header;
     header.n_tokens      = tokens.size();
-    header.n_checkpoints = state.prompt.checkpoints.size();
+    header.n_checkpoints = checkpoints.size();
     header.size_tokens   = tokens_data.size();
     header.size_main     = state.data.main.size();
     header.size_drft     = state.data.drft.size();
 
-    for (const auto & ckpt : state.prompt.checkpoints) {
+    for (const auto & ckpt : checkpoints) {
         header.size_checkpoints += sizeof(server_cache_disk_checkpoint) + ckpt->data_tgt.size() + ckpt->data_dft.size() + ckpt->data_spec.size();
     }
 
@@ -348,7 +384,7 @@ bool server_prompt_cache_disk::save(const server_prompt_cache_state & state) {
         write_bytes(out, state.data.main.data(), state.data.main.size());
         write_bytes(out, state.data.drft.data(), state.data.drft.size());
 
-        for (const auto & ckpt : state.prompt.checkpoints) {
+        for (const auto & ckpt : checkpoints) {
             server_cache_disk_checkpoint ckpt_header;
             ckpt_header.n_tokens  = ckpt->n_tokens;
             ckpt_header.pos_min   = ckpt->pos_min;
@@ -664,6 +700,7 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
             /*.tokens      =*/ prompt.tokens.clone(),
             /*.checkpoints =*/ prompt.checkpoints,
             /*.lora        =*/ prompt.lora,
+            /*.n_system    =*/ prompt.n_system,
         },
         /*.data   =*/ {
             /*.main =*/ std::move(state_data_tgt),

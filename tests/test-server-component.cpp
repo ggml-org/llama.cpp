@@ -345,6 +345,41 @@ static void test_server_prompt_cache_disk(testing & t) {
     t.assert_true("other file is kept", fs::exists(dir / "notes.cache"));
 
     {
+        // the checkpoints of the last task and the last one of the system prompt are kept
+        fs::remove_all(dir);
+        fs::create_directories(dir);
+
+        auto st = make_cache_state(n_tok, 1, 1000);
+        st.prompt.checkpoints.clear();
+        st.prompt.n_system = 25;
+        const std::vector<std::pair<int64_t, int>> ckpts = { {10, 1}, {20, 1}, {60, 2}, {70, 2}, {90, 3}, {100, 4}, {130, 4} };
+        for (const auto & [n, id_task] : ckpts) {
+            auto ckpt = std::make_shared<common_prompt_checkpoint>();
+            ckpt->n_tokens = n;
+            ckpt->id_task  = id_task;
+            ckpt->pos_min  = 0;
+            ckpt->pos_max  = (llama_pos) n;
+            ckpt->data_tgt = { 1 };
+            st.prompt.checkpoints.push_back(std::move(ckpt));
+        }
+
+        server_prompt_cache_disk disk(dir.string(), compat, 0, false);
+        t.assert_true("thin, save", disk.save(st));
+
+        server_prompt_cache_state loaded;
+        t.assert_true("thin, load", disk.load(st.prompt.tokens, 0, 100000, loaded));
+
+        std::vector<int64_t> n_tokens;
+        for (const auto & ckpt : loaded.prompt.checkpoints) {
+            n_tokens.push_back(ckpt->n_tokens);
+        }
+        t.assert_true("thin, kept", n_tokens == std::vector<int64_t>({ 20, 100, 130 }));
+
+        disk.min_tokens = n_tok + 1;
+        t.assert_true("min tokens, not saved", !disk.save(make_cache_state(n_tok, 9, 1000)));
+    }
+
+    {
         // two servers with different models share the directory, both started on an empty directory
         fs::remove_all(dir);
         fs::create_directories(dir);

@@ -56,6 +56,7 @@ def create_server_preset(preset):
     server.debug = True
     server.server_metrics = True
     server.cache_disk = cache_dir
+    server.cache_disk_min_tokens = 0
     fd, server.log_path = tempfile.mkstemp(suffix=".log")
     os.close(fd)
 
@@ -107,6 +108,14 @@ def test_cache_disk_partial_match():
 
     server.stop()
     assert len(cache_files()) == 2
+
+
+def test_cache_disk_min_tokens():
+    server.cache_disk_min_tokens = len(PROMPT_A) + 1
+    server.start()
+    process_prompt(PROMPT_A)
+    server.stop()
+    assert len(cache_files()) == 0
 
 
 def test_cache_disk_no_match():
@@ -174,6 +183,7 @@ def test_cache_disk_shared_dir():
     other.n_slots = 1
     other.n_ctx = 512
     other.cache_disk = cache_dir
+    other.cache_disk_min_tokens = 0
 
     server.start()
     other.start()

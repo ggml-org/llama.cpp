@@ -671,6 +671,7 @@ struct common_params {
     bool    cache_ram_explicit  = false; // set by --cache-ram, decision models disable the cache otherwise
     std::string cache_disk_path;             // directory of the disk prompt cache, empty = disabled
     int32_t cache_disk_max_size_mib = -1;       // -1 = no limit
+    int32_t cache_disk_min_tokens = 1024;          // shorter prompts are not saved to disk
 
     // llama-connect params
     bool        server_connect      = false;
