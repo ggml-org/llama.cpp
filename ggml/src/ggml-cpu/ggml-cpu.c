@@ -536,6 +536,10 @@ struct ggml_compute_state {
 static inline void ggml_thread_cpu_relax(void) {
     __asm__ volatile("yield" ::: "memory");
 }
+#elif defined(__k1om__)
+static inline void ggml_thread_cpu_relax(void) {
+    __asm__ __volatile__ ("delay\t%0" :: "r"(256) : "memory"); // KNC has no pause: stall this hardware thread ~256 cycles
+}
 #elif defined(__x86_64__)
 static inline void ggml_thread_cpu_relax(void) {
     _mm_pause();
@@ -695,6 +699,9 @@ void ggml_numa_init(enum ggml_numa_strategy numa_flag) {
     // old glibc doesn't have a wrapper for this call. Fall back on direct syscall
 #   if !defined(SYS_getcpu) && defined(SYS_get_cpu)
 #       define SYS_getcpu SYS_get_cpu // some older glibc versions use this name
+#   endif
+#   if !defined(SYS_getcpu) && defined(__k1om__)
+#       define SYS_getcpu 309 // the x86_64 number; the k1om sysroot headers lack it
 #   endif
     getcpu_ret = syscall(SYS_getcpu, &current_cpu, &g_state.numa.current_node);
 #endif

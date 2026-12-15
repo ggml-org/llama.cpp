@@ -91,6 +91,9 @@ uint64_t ggml_graph_next_uid(void) {
 #include <sys/wait.h>
 #if defined(__linux__)
 #include <sys/prctl.h>
+#ifndef PR_SET_PTRACER
+#define PR_SET_PTRACER 0x59616d61 /* Linux >= 3.4 (Yama); the k1om kernel 2.6.38 just returns EINVAL. */
+#endif
 #endif
 
 #if defined(__ANDROID__)
