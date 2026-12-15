@@ -264,9 +264,11 @@ struct live_session {
     json permission;
     int permission_request = 0;
     std::map<int, json> inbox;
+    json tools;
 
     live_session(const agent_native_params & params, const conversation & conv) : host(ctx.get(), params) {
-        json cfg = {{"model", conv.meta.at("model")}, {"ask_permission", true}, {"tools", json::parse(host.tools_json())}};
+        tools = json::parse(host.tools_json());
+        json cfg = {{"model", conv.meta.at("model")}, {"ask_permission", true}, {"tools", tools}};
         auto body = json{{"config", cfg}}.dump();
         id = host.push({AGENT_EV_INP_TYPE_SESS_NEW, 0, 0, body.c_str(), nullptr, 0});
         std::vector<std::string> pending;
@@ -682,7 +684,22 @@ json agent_native_sessions::request(client & peer, const std::string & method, c
         return s.meta;
     }
     if (method == "session.send") {
-        // TODO @ngxson : accept sampling overrides and a subset of the configured tools per request
+        if (params.contains("sampling")) {
+            static const std::set<std::string> keys = {
+                "temperature", "top_k", "top_p", "min_p", "typ_p", "seed", "max_tokens", "repeat_last_n",
+                "repeat_penalty", "presence_penalty", "frequency_penalty", "dynatemp_range", "dynatemp_exponent",
+                "xtc_probability", "xtc_threshold", "dry_multiplier", "dry_base", "dry_allowed_length", "dry_penalty_last_n",
+            };
+            const auto & sampling = params.at("sampling");
+            if (!sampling.is_object()) {
+                throw std::invalid_argument("expected sampling parameters");
+            }
+            for (const auto & item : sampling.items()) {
+                if (!keys.count(item.key()) || !item.value().is_number()) {
+                    throw std::invalid_argument("invalid sampling parameter: " + item.key());
+                }
+            }
+        }
         auto delivery = params.value("delivery", "steer");
         const auto & content = params.at("content");
         if ((!content.is_string() && !content.is_array()) || (delivery != "queue" && delivery != "steer")) {
@@ -726,10 +743,26 @@ json agent_native_sessions::request(client & peer, const std::string & method, c
             s.loading = false;
         }
         if (method == "session.tools") {
-            return json::parse(s.live->host.tools_json());
+            return s.live->tools;
         }
-        auto item = s.live->push(AGENT_EV_INP_TYPE_INBOX_ADD, 0,
-                                {{"message", {{"role", "user"}, {"content", params.at("content")}}}, {"delivery", params.value("delivery", "steer")}});
+        json body = {{"message", {{"role", "user"}, {"content", params.at("content")}}}, {"delivery", params.value("delivery", "steer")}};
+        if (params.contains("sampling")) {
+            body["sampling"] = params.at("sampling");
+        }
+        if (params.contains("tools")) {
+            auto names = params.at("tools").get<std::vector<std::string>>();
+            std::set<std::string> available;
+            for (const auto & tool : s.live->tools) {
+                available.insert(tool.at("definition").at("function").at("name"));
+            }
+            for (const auto & name : names) {
+                if (!available.erase(name)) {
+                    throw std::invalid_argument("unknown or duplicate tool: " + name);
+                }
+            }
+            body["tools"] = names;
+        }
+        auto item = s.live->push(AGENT_EV_INP_TYPE_INBOX_ADD, 0, body);
         p->cv.notify_all();
         return {{"item", item}};
     }

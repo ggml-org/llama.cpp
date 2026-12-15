@@ -541,6 +541,25 @@ static void test_two_sessions() {
     agent_free(c);
 }
 
+static void test_request_options() {
+    fake_host h(CFG_TOOLS);
+    h.sess = push_msg(h.c, AGENT_EV_INP_TYPE_SESS_NEW, 0, 0, {{"config", h.cfg}});
+    h.push(AGENT_EV_INP_TYPE_INBOX_ADD, 0, {
+        {"message", {{"role", "user"}, {"content", "first"}}}, {"tools", {"read_file"}}, {"sampling", {{"temperature", 0.25}}},
+    });
+    h.add("second", "queue");
+    h.responses.push_back({tool_call_delta(0, "c1", "write_file", R"({"path":"x","content":"bad"})")});
+    h.responses.push_back({delta({{"content", "done"}}, "stop")});
+    h.responses.push_back({delta({{"content", "next"}}, "stop")});
+    h.drive();
+    CHECK(h.requests.size() == 3 && h.tool_reqs.empty());
+    for (int i = 0; i < 2; ++i) {
+        CHECK(h.requests[i]["temperature"] == 0.25 && h.requests[i]["tools"].size() == 1);
+    }
+    CHECK(h.requests[2]["tools"].size() == CFG_TOOLS.at("tools").size());
+    CHECK(h.requests[2] != h.requests[1] && h.requests[2]["temperature"] != 0.25);
+}
+
 #ifndef __EMSCRIPTEN__
 static void test_producers() {
     auto c = agent_init();
@@ -573,6 +592,7 @@ int main() {
 #ifndef __EMSCRIPTEN__
     test_producers();
 #endif
+    test_request_options();
     test_text_only();
     test_tool_call();
     test_edit_permission();
