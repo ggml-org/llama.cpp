@@ -33,6 +33,7 @@ struct agent_native {
     // replace an idle session's history on the run() thread, before SESS_RUN
     // messages is a serialized OpenAI messages array
     void set_history(int32_t sess, std::string messages);
+    const std::string & last_message(int32_t sess) const;
 
     // agent_push, then wake up run(); can be called from any thread
     int32_t push(const agent_ev_inp & inp);

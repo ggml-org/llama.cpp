@@ -3294,6 +3294,11 @@ void agent_native::set_history(int32_t sess, std::string messages) {
     }
 }
 
+const std::string & agent_native::last_message(int32_t sess) const {
+    const auto & messages = p->histories.at(sess);
+    return *messages.at(messages.size() - 1);
+}
+
 int32_t agent_native::push(const agent_ev_inp & inp) {
     return p->push(inp);
 }
