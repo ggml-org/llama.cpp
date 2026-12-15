@@ -59,6 +59,7 @@ jobs:
                          -DGGML_CPU_REPACK=OFF \
                          -DLLAMA_BUILD_TOOLS=ON \
                          -DLLAMA_BUILD_TESTS=OFF \
+                         -DLLAMA_FATAL_WARNINGS=ON \
                          -DGGML_CPU_RISCV64_SPACEMIT=ON \
                          -DGGML_RVV=ON \
                          -DGGML_RV_ZVFH=ON \
