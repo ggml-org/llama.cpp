@@ -352,7 +352,7 @@ public:
 
     // rs_replay: the ubatch first replays the kept pending tokens of the last ubatch (none is a no-op)
     bool          has_rep  = false;
-    bool          write_state = true;
+    bool          state_output = true;
     ggml_tensor * input_rows = nullptr; // columns for appending the current block to each history
     int64_t       n_conv   = 0;       // conv window columns, the widest conv of the model
     int64_t       n_pend   = 0;       // pending slots per seq

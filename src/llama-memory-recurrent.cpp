@@ -155,7 +155,9 @@ llama_memory_recurrent::llama_memory_recurrent(
     }
 
     // allocate the tensors and initialize the buffers to avoid NaNs in the padding
+    mamba_on_device = mamba_window && offload;
     for (auto & [buft, ctx] : ctx_map) {
+        mamba_on_device = mamba_on_device && !ggml_backend_buft_is_host(buft);
         ggml_backend_buffer_t buf = ctxs_bufs.emplace(std::move(ctx), buft, "rs cache");
 
         LLAMA_LOG_INFO("%s: %10s RS buffer size = %8.2f MiB\n", __func__, ggml_backend_buffer_name(buf), ggml_backend_buffer_get_size(buf)/1024.0/1024.0);
@@ -1587,8 +1589,10 @@ bool llama_memory_recurrent_context::writes_state(int i) const {
     return cell.rs_pend == 0 || (cell.rs_rep > 0 && cell.rs_pend == get_ubatch().n_seq_tokens);
 }
 
-bool llama_memory_recurrent_context::writes_state() const {
-    if (is_full || !mem->mamba_window) {
+bool llama_memory_recurrent_context::needs_state_output() const {
+    // With one sequence the GPU can fuse the copy and skip the store using the per-sequence mask.
+    // Keep the same graph across flushes instead of rebuilding it when the window fills.
+    if (is_full || !mem->mamba_window || (mem->mamba_on_device && get_ubatch().n_seqs == 1)) {
         return true;
     }
     for (uint32_t i = 0; i < get_ubatch().n_seqs; ++i) {

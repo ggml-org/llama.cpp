@@ -167,7 +167,7 @@ ggml_tensor * llm_build_mamba_base::build_mamba2_layer(llm_graph_input_rs * inp,
     const int64_t n_seqs   = ubatch.n_seqs;
 
     const int64_t n_seq_tokens = ubatch.n_seq_tokens;
-    const int64_t K            = inp->has_rep ? inp->write_state : (int64_t) cparams.n_rs_seq + 1;
+    const int64_t K            = inp->has_rep ? inp->state_output : (int64_t) cparams.n_rs_seq + 1;
 
     GGML_ASSERT(n_seqs != 0);
     GGML_ASSERT(ubatch.equal_seqs());

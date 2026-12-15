@@ -641,7 +641,7 @@ bool llm_graph_input_rs::can_reuse(const llm_graph_params & params, const llama_
     res &= rs_z == mctx->get_rs_z();
     res &= rs_in_place == mctx->get_rs_in_place();
 
-    return res && has_rep == mctx->get_rs_replay() && (!has_rep || write_state == mctx->writes_state());
+    return res && has_rep == mctx->get_rs_replay() && (!has_rep || state_output == mctx->needs_state_output());
 }
 
 void llm_graph_input_cross_embd::set_input(const llama_ubatch * ubatch) {
@@ -4319,7 +4319,7 @@ static std::unique_ptr<llm_graph_input_rs> build_rs_inp_impl(
 
         inp->n_conv = std::max(n_conv_r, n_conv_p);
         inp->n_pend = std::max<uint32_t>(cparams.ssm_replay_window, cparams.n_rs_seq + 1);
-        inp->write_state = mctx_cur->writes_state();
+        inp->state_output = mctx_cur->needs_state_output();
 
         inp->rep_cols = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, inp->n_conv, n_seqs);
         ggml_set_input(inp->rep_cols);
