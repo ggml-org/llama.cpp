@@ -1373,6 +1373,7 @@ struct llama_moe_cache::impl {
             for (int32_t i = 0; i < k; ++i) {
                 group & p = parts.emplace_back();
                 p.id  = g.id;
+                p.host = g.host;
                 p.ref = g.ref;
                 p.scale_rows = g.scale_rows;
                 const int32_t l0 = layer_bounds(i);
