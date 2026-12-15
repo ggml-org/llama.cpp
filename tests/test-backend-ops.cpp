@@ -16875,6 +16875,20 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             true, 16, 8, b, false, true, false));
     }
 
+    // single-column small-K cases with non-multiple-of-4 rows (dense and MoE, F32 and BF16 dst)
+    for (ggml_type type : {GGML_TYPE_Q4_0, GGML_TYPE_Q4_K, GGML_TYPE_IQ4_XS}) {
+        for (int64_t k : {512, 1024, 1792}) {
+            test_cases.emplace_back(new test_mul_mat_fusion(type, GGML_GLU_OP_SWIGLU, 1, 29, k,
+                false, 1, 1, false, false, true, false, {1, 1}));
+            for (bool with_bias : {false, true}) {
+                test_cases.emplace_back(new test_mul_mat_fusion(type, GGML_GLU_OP_SWIGLU, 1, 29, k,
+                    true, 4, 2, false, with_bias, true, false, {1, 1}));
+            }
+        }
+        test_cases.emplace_back(new test_mul_mat_fusion(type, GGML_GLU_OP_SWIGLU, 1, 29, 512,
+            true, 4, 2, false, false, true, false, {1, 1}, false, GGML_TYPE_F32, GGML_TYPE_BF16));
+    }
+
     // Gate and up on the SYCL XMX kernels: rows long enough for 2D block loads, a last tile of 8 rows, and
     // columns on both sides of the 8 and 16 column tiles
     for (ggml_type type : {GGML_TYPE_Q2_K, GGML_TYPE_Q3_K, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K,
