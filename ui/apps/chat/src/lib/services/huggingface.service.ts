@@ -75,7 +75,7 @@ import {
 	YESTERDAY_LABEL
 } from '#lib/constants/index.ts';
 import { MODEL_ID, type ModelSidecar } from '#lib/constants/index.ts';
-import { HfEntryType, HfModelSort, SidecarForm } from '#lib/enums/index.ts';
+import { FileMentionEntryType, HfModelSort, SidecarForm } from '#lib/enums/index.ts';
 import { settingsStore } from '#lib/stores/settings/index.svelte.ts';
 import type {
 	HfCatalogEntry,
@@ -721,7 +721,7 @@ export class HuggingFaceService {
 
 				const data = (await response.json()) as HfModelSibling[];
 
-				files.push(...data.filter((f) => f.type !== HfEntryType.DIRECTORY));
+				files.push(...data.filter((f) => f.type !== FileMentionEntryType.DIRECTORY));
 
 				url = HuggingFaceService.parseNextPageUrl(response.headers.get(HF_LINK_HEADER));
 			}

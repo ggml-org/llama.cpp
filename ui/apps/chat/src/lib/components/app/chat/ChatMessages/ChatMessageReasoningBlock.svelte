@@ -1,6 +1,6 @@
 <script lang="ts">
 	import { CollapsibleContentBlock, MarkdownContent } from '#lib/components/app/index.ts';
-	import { REASONING_SCROLL_AT_BOTTOM_THRESHOLD_PX } from '#lib/constants/index.ts';
+	import { REASONING_SCROLL_AT_BOTTOM_THRESHOLD_PX, SETTINGS_KEYS } from '#lib/constants/index.ts';
 	import { AgenticSectionType } from '#lib/enums/index.ts';
 	import { settingsStore } from '#lib/stores/index.ts';
 	import type { AgenticSection, DatabaseMessageExtra } from '#lib/types/index.ts';
@@ -22,6 +22,10 @@
 		open,
 		section
 	}: Props = $props();
+
+	const fullHeightBlocks = $derived(
+		Boolean(settingsStore.config[SETTINGS_KEYS.FULL_HEIGHT_BLOCKS])
+	);
 
 	const currentConfig = settingsStore.config;
 
@@ -133,7 +137,7 @@
 >
 	<div
 		bind:this={scrollEl}
-		class={['reasoning-content', isPending && 'is-streaming']}
+		class={['reasoning-content', !fullHeightBlocks && 'is-clamped']}
 		onscroll={handleScrollEvent}
 	>
 		{#if currentConfig.renderThinkingAsMarkdown}
@@ -149,7 +153,7 @@
 </CollapsibleContentBlock>
 
 <style>
-	.reasoning-content.is-streaming {
+	.reasoning-content.is-clamped {
 		/* page zoom shrinks the viewport, keep the box inside it */
 		max-height: min(28rem, 50dvh);
 		overflow-y: auto;

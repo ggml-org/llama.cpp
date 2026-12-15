@@ -1,4 +1,5 @@
-#include "common.cuh"
+#include "common-context.cuh"
+#include "mm.cuh"
 
 #define MMVQ_MAX_BATCH_SIZE 8 // Max. batch size for which to use MMVQ kernels.
 

@@ -120,7 +120,7 @@ struct vk_mat_vec_id_push_constants {
     uint32_t nei0;
     uint32_t ne11;
     uint32_t expert_i1;
-    uint32_t nbi1;
+    uint32_t ids_row_offset;
 };
 
 struct vk_flash_attn_push_constants {
@@ -132,7 +132,7 @@ struct vk_flash_attn_push_constants {
     uint32_t ne3;
 
     uint32_t neq2;
-    uint32_t neq3;
+    uint32_t n_kv_cache;
     uint32_t nek2;
     uint32_t nek3;
     uint32_t nev2;
@@ -281,6 +281,32 @@ struct vk_op_top_k_mask_push_constants {
     uint32_t nbd1; uint32_t nbd2; uint32_t nbd3;
 
     uint32_t m_offset;
+    uint32_t k_offset;
+    uint32_t s_offset;
+    uint32_t b_offset;
+    uint32_t e_offset;
+    uint32_t d_offset;
+};
+
+struct vk_op_top_k_rows_push_constants {
+    uint32_t n_res;
+    uint32_t n_kv;
+    uint32_t n_group;
+    uint32_t n_top;
+    uint32_t n_pick;
+    uint32_t n_blk;
+    uint32_t has_blocks;
+    uint32_t n_extra;
+    uint32_t has_score;
+    uint32_t ninf;
+
+    uint32_t ne1; uint32_t ne2; uint32_t n_grp1;
+
+    uint32_t nbk1; uint32_t nbk2; uint32_t nbk3;
+    uint32_t nbs1; uint32_t nbs2; uint32_t nbs3;
+    uint32_t nbe1; uint32_t nbe2; uint32_t nbe3;
+    uint32_t nbd1; uint32_t nbd2; uint32_t nbd3;
+
     uint32_t k_offset;
     uint32_t s_offset;
     uint32_t b_offset;
@@ -543,6 +569,7 @@ struct vk_op_topk_moe_push_constants {
     uint32_t n_expert_used;
     float clamp_min;
     float clamp_max;
+    float norm_bias;
     uint32_t gating_func;
     uint32_t has_bias;
     uint32_t with_norm;
@@ -587,6 +614,8 @@ struct vk_op_rope_push_constants {
     uint32_t nb13;
     uint32_t a_offset;
     uint32_t d_offset;
+    uint32_t pos_offset;
+    uint32_t ff_offset;
 };
 
 static_assert(sizeof(vk_op_rope_push_constants) <= 128, "sizeof(vk_op_rope_push_constants) must be <= 128");
@@ -614,7 +643,14 @@ struct vk_op_soft_max_push_constants {
     uint32_t n_head_log2;
     uint32_t nrows_x;
     uint32_t has_sinks;
+    uint32_t ne0_1mp, ne0_1L;
+    uint32_t ne0_12mp, ne0_12L;
 };
+
+template <> inline void init_pushconst_fastdiv(vk_op_soft_max_push_constants &p) {
+    init_fastdiv_values(p.ne01*p.ne02, p.ne0_12mp, p.ne0_12L);
+    init_fastdiv_values(p.ne01,        p.ne0_1mp,  p.ne0_1L);
+}
 
 struct vk_op_argsort_push_constants {
     uint32_t ncols;
@@ -817,6 +853,7 @@ struct vk_op_ssm_scan_push_constants {
     uint32_t nb02, nb03, nb12, nb13;
     uint32_t nb21, nb22, nb31;
     uint32_t nb42, nb43, nb52, nb53;
+    uint32_t off0, off1, off2, off3, off4, off5, off6; // bytes from each source's binding to its data
     uint32_t s_off;
     uint32_t n_head, d_head, n_group, n_tok;
     uint32_t n_seq, K;
@@ -1097,6 +1134,14 @@ template <> inline void init_pushconst_tensor_offsets(ggml_backend_vk_context * 
     p.d_offset = get_misalign_bytes(ctx, dst) / ggml_type_size(dst->type);
 }
 
+template <> inline void init_pushconst_tensor_offsets(ggml_backend_vk_context * ctx, vk_op_top_k_rows_push_constants &p, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * src2, const ggml_tensor * src3, ggml_tensor * dst) {
+    p.k_offset = get_misalign_bytes(ctx, src0) / ggml_type_size(src0->type);
+    p.s_offset = src1 ? get_misalign_bytes(ctx, src1) / ggml_type_size(src1->type) : 0;
+    p.b_offset = src2 ? get_misalign_bytes(ctx, src2) / ggml_type_size(src2->type) : 0;
+    p.e_offset = src3 ? get_misalign_bytes(ctx, src3) / ggml_type_size(src3->type) : 0;
+    p.d_offset = get_misalign_bytes(ctx, dst) / ggml_type_size(dst->type);
+}
+
 template <typename T> size_t push_constant_size(const T &t) {
     static_assert(std::is_class<T>::value, "T must be a struct/class");
     GGML_UNUSED(t);
@@ -1243,11 +1288,11 @@ template <> inline void init_pushconst_tensor_offsets(ggml_backend_vk_context * 
 }
 
 template <> inline void init_pushconst_tensor_offsets(ggml_backend_vk_context * ctx, vk_op_rope_push_constants &p, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * src2, const ggml_tensor * src3, ggml_tensor * dst) {
-    p.a_offset = get_misalign_bytes(ctx, src0) / ggml_type_size(src0->type);
-    p.d_offset = get_misalign_bytes(ctx, dst)  / ggml_type_size(dst->type);
+    p.a_offset = src0 ? get_misalign_bytes(ctx, src0) / ggml_type_size(src0->type) : 0;
+    p.d_offset = get_misalign_bytes(ctx, dst) / ggml_type_size(dst->type);
+    p.pos_offset = get_misalign_bytes(ctx, src1) / ggml_type_size(src1->type);
+    p.ff_offset = src2 ? get_misalign_bytes(ctx, src2) / ggml_type_size(src2->type) : 0;
 
-    GGML_UNUSED(src1);
-    GGML_UNUSED(src2);
     GGML_UNUSED(src3);
 }
 

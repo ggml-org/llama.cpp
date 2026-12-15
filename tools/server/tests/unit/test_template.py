@@ -13,6 +13,8 @@ import datetime
 from utils import *
 from typing import Literal
 
+pytestmark = pytest.mark.reuse_server
+
 server: ServerProcess
 
 @pytest.fixture(autouse=True)

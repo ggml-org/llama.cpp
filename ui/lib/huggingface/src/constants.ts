@@ -82,7 +82,7 @@ export const HF_REPO_ID_SEPARATOR = '/';
 export const HF_REPO_ID_REGEX = /^[\w.-]+\/[\w.-]+$/;
 
 /** Datasets listed to pick from. */
-export const HF_DATASETS_LIST_LIMIT = 100;
+const HF_DATASETS_LIST_LIMIT = 100;
 /** Query of the dataset list: an account's datasets, most recently changed first. */
 export const HF_DATASETS_LIST_QUERY = {
 	direction: '-1',

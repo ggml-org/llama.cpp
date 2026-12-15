@@ -9,7 +9,6 @@
 	import { FolderPlus, MoreHorizontal, Pin } from '@lucide/svelte';
 	import { ContextMenuActions, DropdownMenuActions } from '#lib/components/app/index.ts';
 	import {
-		SIDEBAR_ROW_SLIDE_MS,
 		SIDEBAR_SECTION_IDS,
 		SIDEBAR_SECTION_PREVIEW_COUNT,
 		SIDEBAR_SHOW_MORE_ROW_CLASS
@@ -25,7 +24,7 @@
 	import type { MenuAction } from '#lib/types/index.ts';
 	import { buildConversationTree } from '#lib/utils/index.ts';
 	import { flip } from 'svelte/animate';
-	import { slide } from 'svelte/transition';
+	import { fade } from 'svelte/transition';
 
 	interface Props {
 		class: string;
@@ -45,6 +44,7 @@
 		allSelectedArePinned: boolean;
 		pinStateIsMixed: boolean;
 		onSelectAllToggle: () => void;
+		onBulkArchive: () => void;
 		onBulkPinToggle: () => void;
 		onBulkExport: () => void;
 		onBulkDelete: () => void;
@@ -58,6 +58,7 @@
 		conversations,
 		currentChatId,
 		isSelectionMode = false,
+		onBulkArchive,
 		onBulkDelete,
 		onBulkExport,
 		onBulkPinToggle,
@@ -92,30 +93,33 @@
 
 	// Every group is a section of its own, between Pinned and Recent. A pinned
 	// chat stays in Pinned; any other chat in a group shows in its section only,
-	// with its forks nested under it as in Recent.
+	// with its forks nested under it as in Recent. None of them show a filed-away
+	// chat: the search dialog is where those are found.
 	let groupSections = $derived(
 		groupsStore.groups.map((group) => ({
 			group,
 			items: conversationTree.filter(
-				({ conversation }) => conversation.groupId === group.id && !conversation.pinned
+				({ conversation }) =>
+					conversation.groupId === group.id && !conversation.pinned && !conversation.archived
 			)
 		}))
 	);
 
 	let pinnedConversations = $derived(
-		conversationTree.filter(({ conversation }) => conversation.pinned)
+		conversationTree.filter(({ conversation }) => conversation.pinned && !conversation.archived)
 	);
 
 	let unpinnedConversations = $derived(
 		conversationTree.filter(
-			({ conversation }) => !conversation.pinned && !groupsStore.groupIdOf(conversation)
+			({ conversation }) =>
+				!conversation.pinned && !conversation.archived && !groupsStore.groupIdOf(conversation)
 		)
 	);
 
 	/** How long the other sections take to slide aside for a moved one. */
 	const SECTION_MOVE_MS = 200;
 
-	// Pinned, the groups, then Recent by default; dragging a heading reorders them
+	// Pinned, the groups, then Recent; dragging a heading reorders them
 	let savedSections = $derived(
 		uiStore.orderSidebarSections([
 			...(pinnedConversations.length > 0
@@ -156,26 +160,37 @@
 		return conversationsStore.conversations.find((item) => item.id === convId);
 	}
 
+	// a chat pinned but filed away is not in Pinned, so Pinned can still take it back
 	function isPinned(convId: string): boolean {
-		return Boolean(findConversation(convId)?.pinned);
+		const conversation = findConversation(convId);
+
+		return Boolean(conversation?.pinned && !conversation.archived);
 	}
 
-	// the chats Ungrouped shows: neither pinned nor in a group that is still there
+	// the chats Ungrouped shows: not pinned, not archived, not in a group that is still there
 	function isUngrouped(convId: string): boolean {
 		const conversation = findConversation(convId);
 
-		return Boolean(conversation && !conversation.pinned && !groupsStore.groupIdOf(conversation));
+		return Boolean(
+			conversation &&
+			!conversation.pinned &&
+			!conversation.archived &&
+			!groupsStore.groupIdOf(conversation)
+		);
 	}
 
-	/** Dropping on Pinned pins the chat, wherever it came from. */
+	/** Dropping on Pinned brings the chat back and pins it, wherever it came from. */
 	async function handleDropPinned(convId: string) {
 		const conversation = conversationsStore.conversations.find((item) => item.id === convId);
 
-		if (conversation && !conversation.pinned)
-			await conversationsStore.toggleConversationPin(convId);
+		if (!conversation) return;
+
+		if (conversation.archived) await conversationsStore.setConversationArchived(convId, false);
+
+		if (!conversation.pinned) await conversationsStore.toggleConversationPin(convId);
 	}
 
-	/** Dropping on Recent unpins the chat and takes it out of its group. */
+	/** Dropping on Recent unpins the chat, takes it out of its group and back from the archive. */
 	async function handleDropRecent(convId: string) {
 		const conversation = conversationsStore.conversations.find((item) => item.id === convId);
 
@@ -184,6 +199,8 @@
 		if (conversation.pinned) await conversationsStore.toggleConversationPin(convId);
 
 		if (conversation.groupId) await conversationsStore.setConversationGroup(convId, null);
+
+		if (conversation.archived) await conversationsStore.setConversationArchived(convId, false);
 	}
 </script>
 
@@ -196,9 +213,12 @@
 			{@const isDragged = section.id === sidebarDragStore.sectionId}
 
 			<!-- the dragged section follows the pointer and, let go, glides into its slot;
-			     the others slide aside, the dragged one is already where the pointer is -->
+			     the others slide aside, the dragged one is already where the pointer is.
+			     Sections that come or move otherwise, such as on load, don't slide -->
 			<div
-				animate:flip={{ duration: isDragged ? 0 : SECTION_MOVE_MS }}
+				animate:flip={{
+					duration: sidebarDragStore.sectionId && !isDragged ? SECTION_MOVE_MS : 0
+				}}
 				style:transform={isDragged ? `translateY(${sidebarDragStore.sectionOffset}px)` : undefined}
 				class={[
 					// opaque under its tint, so the sections it passes do not show through
@@ -228,6 +248,7 @@
 			<SidebarNavigationSelectionBar
 				{allVisibleSelected}
 				class="sticky top-0 z-10 m-2 mt-0"
+				{onBulkArchive}
 				{onBulkDelete}
 				{onBulkExport}
 				{onBulkPinToggle}
@@ -258,6 +279,7 @@
 {#snippet conversationItem(conversation: DatabaseConversation, depth = 0)}
 	<SidebarNavigationConversationItem
 		conversation={{
+			archived: conversation.archived,
 			currNode: conversation.currNode,
 			forkedFromConversationId: conversation.forkedFromConversationId,
 			groupId: conversation.groupId,
@@ -303,7 +325,7 @@
 				<ul class="flex w-full min-w-0 flex-col md:gap-0.5 {className}">
 					{#each previewOf(SIDEBAR_SECTION_IDS.PINNED, pinnedConversations) as { conversation, depth } (conversation.id)}
 						<li
-							transition:slide={{ duration: SIDEBAR_ROW_SLIDE_MS }}
+							transition:fade={uiStore.sidebarRowTransition(SIDEBAR_SECTION_IDS.PINNED)}
 							class="group/item relative p-0"
 						>
 							{@render conversationItem(conversation, depth)}
@@ -359,7 +381,7 @@
 				<ul class="flex w-full min-w-0 flex-col md:gap-0.5">
 					{#each previewOf(SIDEBAR_SECTION_IDS.RECENT, unpinnedConversations) as { conversation, depth } (conversation.id)}
 						<li
-							transition:slide={{ duration: SIDEBAR_ROW_SLIDE_MS }}
+							transition:fade={uiStore.sidebarRowTransition(SIDEBAR_SECTION_IDS.RECENT)}
 							class="group/item relative p-0"
 						>
 							{@render conversationItem(conversation, depth)}

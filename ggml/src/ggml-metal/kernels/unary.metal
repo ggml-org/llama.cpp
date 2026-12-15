@@ -40,6 +40,22 @@ inline T ggml_metal_log1p(T x) {
     return select(r, x, tiny);
 }
 
+// exp(x) - 1, accurate as x -> 0
+template <typename T>
+inline T ggml_metal_expm1(T x) {
+    T p = T(1.0f / 40320.0f);
+    p = p * x + T(1.0f / 5040.0f);
+    p = p * x + T(1.0f / 720.0f);
+    p = p * x + T(1.0f / 120.0f);
+    p = p * x + T(1.0f / 24.0f);
+    p = p * x + T(1.0f / 6.0f);
+    p = p * x + T(1.0f / 2.0f);
+    p = p * x + T(1.0f);
+    const T s = x * p;
+    const T e = precise::exp(x) - T(1.0f);
+    return select(e, s, fabs(x) <= T(0.5f));
+}
+
 template <typename T0, typename T, typename TC>
 kernel void kernel_unary_impl(
         constant ggml_metal_kargs_unary & args,
@@ -153,7 +169,7 @@ kernel void kernel_unary_impl(
         }
 
         if (FC_OP == OP_UNARY_NUM_ELU) {
-            dst_ptr[i0] = ggml_metal_unary_cast<T>(elu_approx(x));
+            dst_ptr[i0] = ggml_metal_unary_cast<T>(select(ggml_metal_expm1(x), x, x > TC(0.0f)));
         }
 
         if (FC_OP == OP_UNARY_NUM_NEG) {
@@ -189,8 +205,7 @@ kernel void kernel_unary_impl(
         }
 
         if (FC_OP == OP_UNARY_NUM_EXPM1) {
-            // TODO: precise implementation
-            dst_ptr[i0] = ggml_metal_unary_cast<T>(exp(x) - 1);
+            dst_ptr[i0] = ggml_metal_unary_cast<T>(ggml_metal_expm1(x));
         }
 
         if (FC_OP == OP_UNARY_NUM_FLOOR) {
@@ -214,7 +229,7 @@ kernel void kernel_unary_impl(
             const TC gate    = TC(xi > TC(0.0f));
             const TC clamped = fmin(xi, TC(args.val));
             const TC y_pos   = TC(args.scale) * xi * xi + TC(args.bias) * xi;
-            const TC y_neg   = (exp(clamped) - TC(1.0f) - xi) * TC(args.slope) + TC(args.bias) * xi;
+            const TC y_neg   = (ggml_metal_expm1(clamped) - xi) * TC(args.slope) + TC(args.bias) * xi;
             dst_ptr[i0] = ggml_metal_unary_cast<T>(gate * y_pos + (TC(1.0f) - gate) * y_neg);
         }
     }

@@ -1,7 +1,7 @@
 <script lang="ts">
 	import * as Dialog from '@ggml-org/llama-ui/ui/dialog';
-	import { McpLogo } from '#lib/components/app/index.ts';
-	import { SettingsMcpServers } from '#lib/components/app/settings/index.ts';
+	import { SettingsChatMcpServersTab } from '#lib/components/app/settings/index.ts';
+	import { SETTINGS_DIALOG_MAX_WIDTH } from '#lib/constants/index.ts';
 	import { deviceStore } from '#lib/stores/index.ts';
 
 	interface Props {
@@ -18,18 +18,19 @@
 </script>
 
 <Dialog.Root onOpenChange={handleOpenChange} {open}>
+	<!-- as wide as the settings without their menu -->
 	<Dialog.Content
-		class="md:h-[calc(100vh-4rem)]! md:max-h-240! md:w-[calc(100vw-4rem)]! md:max-w-360! flex flex-col p-4"
+		class="md:h-[calc(100vh-4rem)]! md:max-h-240! md:w-[calc(100vw-4rem)]! {SETTINGS_DIALOG_MAX_WIDTH.WITHOUT_MENU}"
 		onOpenAutoFocus={(event) => deviceStore.isMobile && event.preventDefault()}
+		variant="panel"
 	>
-		<Dialog.Header>
-			<Dialog.Title class="flex items-center gap-2">
-				<McpLogo class="size-5" />
-
-				<span>MCP Servers</span>
-			</Dialog.Title>
+		<Dialog.Header variant="bar">
+			<Dialog.Title>MCP Servers</Dialog.Title>
 		</Dialog.Header>
 
-		<SettingsMcpServers class="mt-4" />
+		<!-- the pages extensions contribute, the MCP servers among them -->
+		<Dialog.Body>
+			<SettingsChatMcpServersTab />
+		</Dialog.Body>
 	</Dialog.Content>
 </Dialog.Root>
