@@ -38,7 +38,15 @@ layout (push_constant) uniform parameter
     uint broadcast2;
     uint broadcast3;
 #endif
+
+#ifdef EPILOGUE
+    // element offsets into the tensors a generated epilogue reads and writes (see store_hook.glsl)
+    uint epilogue_offs[EPILOGUE_NUM_SLOTS];
+#endif
 } p;
+
+#define STORE_DEFAULT(idx, v) data_d[idx] = D_TYPE(v)
+#include "store_hook.glsl"
 
 #ifdef MUL_MAT_ID
 uint expert_id;
@@ -103,6 +111,46 @@ layout (constant_id = 2) const uint NUM_COLS = 1;
         (acc) *= FLOAT_TYPE(data_fuse0[WEIGHT_SCALE_INDEX(row)]); \
     }
 
+// Applies the fused ops to the result for column j and row first_row + n, and stores it.
+void store_output(const uint j, const uint n, const uint d_offset, const uint first_row, FLOAT_TYPE value) {
+    APPLY_WEIGHT_SCALE(value, first_row + n);
+#ifdef MUL_MAT_ID
+    if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_BIAS0) != 0) {
+        value += FLOAT_TYPE(data_fuse0[expert_id*p.stride_d + first_row + n]);
+    }
+    if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_SCALE0) != 0) {
+        const uint expert_i0 = gl_GlobalInvocationID.y;
+        value *= FLOAT_TYPE(data_fuse0[expert_i0]);
+    }
+    if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_SCALE1) != 0) {
+        const uint expert_i0 = gl_GlobalInvocationID.y;
+        value *= FLOAT_TYPE(data_fuse1[expert_i0]);
+    }
+    if (expert_skip) {
+        value = FLOAT_TYPE(0);
+    }
+#else
+    if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_BIAS0) != 0) {
+        value += FLOAT_TYPE(data_fuse0[j*p.batch_stride_d + d_offset + first_row + n]);
+    }
+    if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_BIAS1) != 0) {
+        value += FLOAT_TYPE(data_fuse1[j*p.batch_stride_d + d_offset + first_row + n]);
+    }
+#endif
+    store_result(j*p.batch_stride_d + d_offset + first_row + n, value);
+}
+
+// The reductions below spread the NUM_COLS x NUM_ROWS results over the invocations: result e is
+// column e / NUM_ROWS, row e % NUM_ROWS, and invocation e % BLOCK_SIZE stores it. A generated
+// epilogue loads its own operands, and this way those loads run in parallel.
+const uint NUM_RESULTS = NUM_COLS * NUM_ROWS;
+
+// The loops over results start at 0 rather than at tid, so their trip count is a constant and they
+// can unroll. The bounds check folds away when NUM_RESULTS is a multiple of BLOCK_SIZE.
+bool result_in_range(const uint e) {
+    return NUM_RESULTS % BLOCK_SIZE == 0 || e < NUM_RESULTS;
+}
+
 #ifdef USE_SUBGROUP_ADD_NO_SHMEM
 void reduce_result(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const in uint32_t d_offset, const in uint32_t first_row, const in uint32_t num_rows, const in uint32_t tid) {
     [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
@@ -111,35 +159,22 @@ void reduce_result(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const in uint32_t 
         }
     }
 
-    if (tid == 0) {
-        [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
-            [[unroll]] for (uint n = 0; n < num_rows; ++n) {
-                APPLY_WEIGHT_SCALE(temp[j][n], first_row + n);
-#ifdef MUL_MAT_ID
-                if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_BIAS0) != 0) {
-                    temp[j][n] += FLOAT_TYPE(data_fuse0[expert_id*p.stride_d + first_row + n]);
+    // The workgroup is one full subgroup in this mode, so every invocation has all the sums.
+    [[unroll]] for (uint e0 = 0; e0 < NUM_RESULTS; e0 += BLOCK_SIZE) {
+        const uint e = e0 + tid;
+        const uint j = e / NUM_ROWS;
+        const uint n = e % NUM_ROWS;
+        if (result_in_range(e) && n < num_rows) {
+            // Select the sum with constant indices, because a dynamic index can move temp to memory.
+            FLOAT_TYPE value = FLOAT_TYPE(0);
+            [[unroll]] for (uint jj = 0; jj < NUM_COLS; ++jj) {
+                [[unroll]] for (uint nn = 0; nn < NUM_ROWS; ++nn) {
+                    if (jj * NUM_ROWS + nn == e) {
+                        value = temp[jj][nn];
+                    }
                 }
-                if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_SCALE0) != 0) {
-                    const uint expert_i0 = gl_GlobalInvocationID.y;
-                    temp[j][n] *= FLOAT_TYPE(data_fuse0[expert_i0]);
-                }
-                if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_SCALE1) != 0) {
-                    const uint expert_i0 = gl_GlobalInvocationID.y;
-                    temp[j][n] *= FLOAT_TYPE(data_fuse1[expert_i0]);
-                }
-                if (expert_skip) {
-                    temp[j][n] = FLOAT_TYPE(0);
-                }
-#else
-                if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_BIAS0) != 0) {
-                    temp[j][n] += FLOAT_TYPE(data_fuse0[j*p.batch_stride_d + d_offset + first_row + n]);
-                }
-                if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_BIAS1) != 0) {
-                    temp[j][n] += FLOAT_TYPE(data_fuse1[j*p.batch_stride_d + d_offset + first_row + n]);
-                }
-#endif
-                data_d[j*p.batch_stride_d + d_offset + first_row + n] = D_TYPE(temp[j][n]);
             }
+            store_output(j, n, d_offset, first_row, value);
         }
     }
 }
@@ -166,39 +201,16 @@ void reduce_result(FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const in uint32_t d_offs
         }
     }
     barrier();
-    if (tid == 0) {
-        [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
-            [[unroll]] for (uint n = 0; n < num_rows; ++n) {
-                temp[j][n] = FLOAT_TYPE(0);
-                [[unroll]] for (uint s = 0; s < gl_NumSubgroups; ++s) {
-                    temp[j][n] += tmpsh[j][n][s];
-                }
-                APPLY_WEIGHT_SCALE(temp[j][n], first_row + n);
-#ifdef MUL_MAT_ID
-                if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_BIAS0) != 0) {
-                    temp[j][n] += FLOAT_TYPE(data_fuse0[expert_id*p.stride_d + first_row + n]);
-                }
-                if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_SCALE0) != 0) {
-                    const uint expert_i0 = gl_GlobalInvocationID.y;
-                    temp[j][n] *= FLOAT_TYPE(data_fuse0[expert_i0]);
-                }
-                if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_SCALE1) != 0) {
-                    const uint expert_i0 = gl_GlobalInvocationID.y;
-                    temp[j][n] *= FLOAT_TYPE(data_fuse1[expert_i0]);
-                }
-                if (expert_skip) {
-                    temp[j][n] = FLOAT_TYPE(0);
-                }
-#else
-                if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_BIAS0) != 0) {
-                    temp[j][n] += FLOAT_TYPE(data_fuse0[j*p.batch_stride_d + d_offset + first_row + n]);
-                }
-                if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_BIAS1) != 0) {
-                    temp[j][n] += FLOAT_TYPE(data_fuse1[j*p.batch_stride_d + d_offset + first_row + n]);
-                }
-#endif
-                data_d[j*p.batch_stride_d + d_offset + first_row + n] = D_TYPE(temp[j][n]);
+    [[unroll]] for (uint e0 = 0; e0 < NUM_RESULTS; e0 += BLOCK_SIZE) {
+        const uint e = e0 + tid;
+        const uint j = e / NUM_ROWS;
+        const uint n = e % NUM_ROWS;
+        if (result_in_range(e) && n < num_rows) {
+            FLOAT_TYPE value = FLOAT_TYPE(0);
+            [[unroll]] for (uint s = 0; s < gl_NumSubgroups; ++s) {
+                value += tmpsh[j][n][s];
             }
+            store_output(j, n, d_offset, first_row, value);
         }
     }
 #else
@@ -219,35 +231,12 @@ void reduce_result(FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const in uint32_t d_offs
         }
         barrier();
     }
-    if (tid == 0) {
-        [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
-            [[unroll]] for (uint n = 0; n < num_rows; ++n) {
-                APPLY_WEIGHT_SCALE(tmpsh[j][n][0], first_row + n);
-#ifdef MUL_MAT_ID
-                if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_BIAS0) != 0) {
-                    tmpsh[j][n][0] += FLOAT_TYPE(data_fuse0[expert_id*p.stride_d + first_row + n]);
-                }
-                if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_SCALE0) != 0) {
-                    const uint expert_i0 = gl_GlobalInvocationID.y;
-                    tmpsh[j][n][0] *= FLOAT_TYPE(data_fuse0[expert_i0]);
-                }
-                if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_SCALE1) != 0) {
-                    const uint expert_i0 = gl_GlobalInvocationID.y;
-                    tmpsh[j][n][0] *= FLOAT_TYPE(data_fuse1[expert_i0]);
-                }
-                if (expert_skip) {
-                    tmpsh[j][n][0] = FLOAT_TYPE(0);
-                }
-#else
-                if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_BIAS0) != 0) {
-                    tmpsh[j][n][0] += FLOAT_TYPE(data_fuse0[j*p.batch_stride_d + d_offset + first_row + n]);
-                }
-                if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_BIAS1) != 0) {
-                    tmpsh[j][n][0] += FLOAT_TYPE(data_fuse1[j*p.batch_stride_d + d_offset + first_row + n]);
-                }
-#endif
-                data_d[j*p.batch_stride_d + d_offset + first_row + n] = D_TYPE(tmpsh[j][n][0]);
-            }
+    [[unroll]] for (uint e0 = 0; e0 < NUM_RESULTS; e0 += BLOCK_SIZE) {
+        const uint e = e0 + tid;
+        const uint j = e / NUM_ROWS;
+        const uint n = e % NUM_ROWS;
+        if (result_in_range(e) && n < num_rows) {
+            store_output(j, n, d_offset, first_row, tmpsh[j][n][0]);
         }
     }
 #endif
