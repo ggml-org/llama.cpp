@@ -724,8 +724,7 @@ struct llama_mmap::impl {
                     strerror(errno));
         }
 #ifndef MADV_POPULATE_READ
-        // without MADV_POPULATE_READ (libc headers older than Linux 5.14), prefault the whole file as before
-        // MAP_POPULATE would fault in the lazy ranges too
+        // without MADV_POPULATE_READ (libc headers older than Linux 5.14), prefault the files that have no lazy ranges
         if (prefetch && lazy_ranges.empty()) { flags |= MAP_POPULATE; }
 #endif
 #endif
@@ -762,7 +761,7 @@ struct llama_mmap::impl {
         mapped_fragments.emplace_back(0, file->size());
     }
 
-    // widen [beg, end) to whole pages, clamped to the file; false if empty
+    // clamp [beg, end) to the file and widen it to whole pages; false if empty
     bool page_align(size_t & beg, size_t & end) const {
         end = std::min(end, size);
         if (beg >= end) {
@@ -1192,7 +1191,7 @@ void llama_prefetch(llama_memory_ranges mr) {
 #endif
 }
 
-// memory
+// llama_mem_available
 
 size_t llama_mem_available() {
 #if defined(__linux__)

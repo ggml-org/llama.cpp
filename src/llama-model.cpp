@@ -1875,7 +1875,7 @@ static void populate_host_mapped_ranges(const llama_model_loader & ml,
 
     const size_t mem_available = llama_mem_available();
     size_t       populated     = 0;
-    // keep a 10% margin: a load at 98% of available memory evicted the populated pages before use
+    // keep a 10% margin: at 98% of available memory, the populated pages are evicted before they are used, as tested
     if (size <= 0.9 * mem_available) {
         for (const auto & [idx, range] : ranges) {
             if (ml.mappings.at(idx)->populate(range.first, range.last)) {
@@ -2121,7 +2121,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                         throw std::runtime_error(format("unable to allocate %s buffer", ggml_backend_buft_name(buft)));
                     }
                     bufs.emplace_back(buf);
-                    // mlock will fault the pages in
+                    // with mlock, load_all_data faults the pages in
                     if (ml.use_mmap && !use_mlock && !ctx_key.lazy && ggml_backend_buffer_is_host(buf)) {
                         host_mapped_ranges.emplace_back(idx, range);
                     }
