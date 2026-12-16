@@ -1533,15 +1533,19 @@ static void htp_main_thread(void * context) {
         if (err == 0) {
             n_err = 0;
             process_ops(ctx);
-        } else if (err == AEE_EWOULDBLOCK || err == AEE_EEXPIRED) {
+        } else if (err == AEE_EWOULDBLOCK || err == AEE_EEXPIRED || err == QURT_ETIMEDOUT) {
             continue;
         } else {
-            // Retry: exiting leaves nobody reading this queue (see #30309).
-            if (n_err++ < 8 || (n_err % 1000) == 0) {
+            ++n_err;
+            if (err == AEE_EBADSTATE || err == AEE_EBADITEM || err == AEE_EBADPARM || n_err > 1000) {
+                FARF(ERROR, "dspqueue_peek failed: 0x%08x (%u in a row), exiting", (unsigned) err, n_err);
+                break;
+            }
+            // Retry transient dspqueue_peek errors so the host queue stays drained
+            if (n_err <= 8 || (n_err % 100) == 0) {
                 FARF(ERROR, "dspqueue_peek failed: 0x%08x (%u in a row), retrying", (unsigned) err, n_err);
             }
             qurt_sleep(1000);
-            continue;
         }
     }
 
