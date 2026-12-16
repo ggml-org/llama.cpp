@@ -1214,13 +1214,6 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
     constexpr bool Q_in_reg        = ggml_cuda_fattn_mma_get_Q_in_reg      (DKQ, DV, ncols);
     constexpr int  nstages         = ggml_cuda_fattn_mma_get_nstages       (DKQ, DV, ncols1, ncols2, use_sparse);
 
-    // FIXME this is causing performance regressions on AMD/V100.
-#ifdef TURING_MMA_AVAILABLE
-    constexpr bool KV_indirection = true;
-#else
-    constexpr bool KV_indirection = use_sparse;
-#endif // TURING_MMA_AVAILABLE
-
     constexpr int DKQp = GGML_PAD(DKQ, 16);
     constexpr int DVp  = GGML_PAD(DV, 16);
 
@@ -1366,6 +1359,12 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
         constexpr bool use_cp_async = true;
         constexpr bool oob_check    = false;
         constexpr int  k_VKQ_sup    = nbatch_fa;
+        // FIXME this is causing performance regressions on AMD/V100.
+#ifdef TURING_MMA_AVAILABLE
+        constexpr bool KV_indirection = true;
+#else
+        constexpr bool KV_indirection = use_sparse;
+#endif // TURING_MMA_AVAILABLE
         if (ncols2 > 1 || mask_h) {
             flash_attn_ext_f16_load_mask<ncols1, nwarps, nbatch_fa, use_cp_async, oob_check, use_sparse>
                 (mask_h, tile_mask, stride_mask, kb0*nbatch_fa, k_VKQ_sup, jt*ncols1, ne01, nullptr);
