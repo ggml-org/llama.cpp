@@ -5,6 +5,7 @@
 // (-DDK=..; 128 when not given). O is DVW/64 accumulators of 64x64 per wave.
 // -DDR=80 / 96 / 112 (with DK = 128, f16 K/V): the head size is DR, on the DK = 128 tile. Q.K stops at DR;
 // the last 64-wide O accumulator starts at column DR - 64, overlapping the first, so V reads stay in the row.
+// -DDVO=..: V head size below the K head size (f16 K/V): 96/64, 192/128, 320/256, 576/512 (MLA).
 // One wave = 64 rows; lane r owns one (query token, head) row, so the online softmax is per lane.
 //
 //   F == 1 (prefill): dim 1 = head h, rows = 64 consecutive query tokens of that head.
@@ -29,9 +30,8 @@
 #ifndef DK
 #define DK 128
 #endif
-#define DV DK
-#if DK != 64 && DK != 128 && DK != 256 && DK != 512
-#error "flash_attn_coopmat: DK = DV = 64, 128, 256 or 512"
+#if DK != 64 && DK != 128 && DK != 192 && DK != 256 && DK != 320 && DK != 512 && DK != 576
+#error "flash_attn_coopmat: DK = 64, 128, 192, 256, 320, 512 or 576"
 #endif
 #ifndef DR
 #define DR DK
@@ -39,17 +39,30 @@
 #if DR != DK && (DK != 128 || DR % 16 != 0 || DR < 64 || DR > 128)
 #error "flash_attn_coopmat: DR = 80, 96 or 112 needs DK = 128"
 #endif
+// output (V) head size; DV = its accumulator width, a multiple of 64
+#ifndef DVO
+#define DVO DR
+#endif
+#if DVO % 16 != 0 || DVO < 64 || DVO > DR
+#error "flash_attn_coopmat: DVO must be a multiple of 16, 64 .. DR"
+#endif
+#define DV (((DVO) + 63) / 64 * 64)
 // first column of 64-wide O accumulator n
-#define VCOL(n) min(64 * (n), DR - 64)
+#define VCOL(n) min(64 * (n), DVO - 64)
 
 // DV split: NDV waves per 64 rows, each owning DVW of the output dims (dim 0 group NDV*w + part);
-// each computes the full S. FA_DV_SPLIT (DV = 256 prefill) uses 128; DV = 512 always splits.
-#if defined(FA_DV_SPLIT) || DK == 512
+// each computes the full S (FA_SHARED_S below shares it). FA_DV_SPLIT (DV = 256 prefill) uses 128; DV = 512 always splits.
+#if defined(FA_DV_SPLIT) || DV == 512
 #define DVW 128
 #else
 #define DVW DV
 #endif
 #define NDV (DV / DVW)
+// FA_SHARED_S (NDV > 1): the NDV waves of one work group take the same rows; each computes Q.K over 1/NDV of
+// the head and the partial S tiles are summed through local memory, instead of every wave doing all of Q.K
+#if defined(FA_SHARED_S) && (NDV == 1 || (DR / 16) % NDV != 0)
+#error "flash_attn_coopmat: FA_SHARED_S needs NDV > 1 dividing DR / 16"
+#endif
 
 // M(n, x, y) once per 64-wide output accumulator o<n> of this wave
 #if DVW == 64
@@ -183,7 +196,7 @@ kernel void kernel_fa_coopmat(
     mask += offm;
     global float * dst = (global float *)(dst_base + offd);
 
-    const int lane   = get_local_id(0);
+    const int lane   = get_local_id(0) % 64;
     const int split  = get_group_id(2);
     const int n_split = get_num_groups(2);
     const int T      = 64 / F;                       // query tokens per wave
@@ -196,7 +209,14 @@ kernel void kernel_fa_coopmat(
         hk = get_group_id(1);
         h  = hk * F + lane % F;
     }
-#if NDV > 1
+#if defined(FA_SHARED_S)
+    const int  wv     = get_local_id(0) / 64;
+    const int  dv0    = wv * DVW;
+    const int  i      = get_group_id(0) * T + lane / F;
+    local half s_lds[NDV * 64 * 64];
+    // 16-half chunk c of a row, rotated by lane to spread the rows over the banks
+#define S_AT(w, c) ((((w) * 64 + lane) * 64) + ((((c) + lane) & 3) * 16))
+#elif NDV > 1
     const int  dv0    = (get_group_id(0) % NDV) * DVW;
     const int  i      = (get_group_id(0) / NDV) * T + lane / F;
 #else
@@ -208,8 +228,8 @@ kernel void kernel_fa_coopmat(
     const int  ic     = min(i, n_q - 1);
 
     global const float * qr = (global const float *)(q + (ulong)ic * nbq1 + (ulong)h * nbq2);
-#if DK == 512 || (defined(FA_KV_QUANT) && DK == 256)
-    // the Q tile does not fit (64 KB at DK 512; at 256 it leaves no room for the V tile): read Q from global memory for every KV block
+#if DK >= 320 || (defined(FA_KV_QUANT) && DK == 256)
+    // the Q tile does not fit (40 KB and up from DK 320; at 256 it leaves no room for the V tile): read Q from global memory for every KV block
 #define Q_A16(kk) convert_half16(vload16(0, qr + (kk) * 16) * scale)
 #else
     // Q (pre-scaled, f16) in local memory, row = lane: keeping it as 8 A operands in registers spills
@@ -256,7 +276,11 @@ kernel void kernel_fa_coopmat(
             s = qcom_coop_mat_mulAdd(__builtin_astype(qk.v, mat_a_t), __builtin_astype(kv.v, mat_b_t), s, CLK_COOPERATIVE_MATRIX_OPERAND_NONE_QCOM);
         }
 #else
+#ifdef FA_SHARED_S
+        for (int kk = wv * (DR / 16 / NDV); kk < (wv + 1) * (DR / 16 / NDV); kk++) {
+#else
         for (int kk = 0; kk < DR / 16; kk++) {
+#endif
             a_row_t qk;
             qk.h = Q_A16(kk);
             mat_a_t a = __builtin_astype(qk.v, mat_a_t);
@@ -267,6 +291,25 @@ kernel void kernel_fa_coopmat(
 
         c_row_t us;
         us.v = __builtin_astype(s, half4096);
+#ifdef FA_SHARED_S
+        // sum the NDV partial tiles, in the same order in every wave
+        vstore16(us.s.h0, 0, s_lds + S_AT(wv, 0));
+        vstore16(us.s.h1, 0, s_lds + S_AT(wv, 1));
+        vstore16(us.s.h2, 0, s_lds + S_AT(wv, 2));
+        vstore16(us.s.h3, 0, s_lds + S_AT(wv, 3));
+        barrier(CLK_LOCAL_MEM_FENCE);
+        us.s.h0 = vload16(0, s_lds + S_AT(0, 0));
+        us.s.h1 = vload16(0, s_lds + S_AT(0, 1));
+        us.s.h2 = vload16(0, s_lds + S_AT(0, 2));
+        us.s.h3 = vload16(0, s_lds + S_AT(0, 3));
+        for (int w = 1; w < NDV; w++) {
+            us.s.h0 += vload16(0, s_lds + S_AT(w, 0));
+            us.s.h1 += vload16(0, s_lds + S_AT(w, 1));
+            us.s.h2 += vload16(0, s_lds + S_AT(w, 2));
+            us.s.h3 += vload16(0, s_lds + S_AT(w, 3));
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+#endif
         if (softcap != 0.0f) {
             us.s.h0 = convert_half16(softcap * tanh(convert_float16(us.s.h0)));
             us.s.h1 = convert_half16(softcap * tanh(convert_float16(us.s.h1)));
@@ -382,10 +425,10 @@ kernel void kernel_fa_coopmat(
                 const float c  = exp(m - mm);
                 il = c / (l * c + exp(sk - mm));
             }
-            out = dst + ((ulong)i * n_head + h) * DR;
+            out = dst + ((ulong)i * n_head + h) * DVO;
         } else {
             const ulong pr = ((ulong)split * n_head + h) * n_q + i;
-            out = part_o + pr * DR;
+            out = part_o + pr * DVO;
             part_ml[pr * 2 + 0] = m;
             part_ml[pr * 2 + 1] = l;
         }
@@ -426,7 +469,7 @@ kernel void kernel_fa_coopmat_reduce(
         const ulong pr = ((ulong)s * n_head + h) * n_q + i;
         const float w  = exp(part_ml[pr * 2] - M);
         L += w * part_ml[pr * 2 + 1];
-        O += w * part_o[pr * DR + d];
+        O += w * part_o[pr * DVO + d];
     }
-    dst[((ulong)i * n_head + h) * DR + d] = L > 0.0f ? O / L : 0.0f;
+    dst[((ulong)i * n_head + h) * DVO + d] = L > 0.0f ? O / L : 0.0f;
 }
