@@ -944,3 +944,33 @@ def test_prompt_cache_used_when_slot_holds_a_shorter_prefix():
     n_reuse, n_cached = completion_cached(PROMPT_LONG, id_slot=1)
     assert n_cached == n_cold - n_reuse
     assert n_reuse < n_cold - n_short
+
+
+# one slot, a cache that holds one state: saving the slot state must not remove the cached state that is restored next
+@pytest.mark.fresh_server
+def test_prompt_cache_save_keeps_the_state_to_restore():
+    global server
+    server.n_slots = 1
+    server.n_ctx = 2048
+    server.cache_ram = 1
+    server.override_kv = "llama.context_length=int:2048"
+    server.start()
+
+    res = server.make_request("POST", "/tokenize", data={"content": "Hello world"})
+    assert res.status_code == 200
+    tokens = res.body["tokens"]
+    prompt_a = [tokens[0]] * 1000
+    prompt_b = [tokens[-1]] * 1000
+
+    def cache_n(prompt):
+        res = server.make_request("POST", "/completion", data={
+            "prompt": prompt,
+            "n_predict": 1,
+            "cache_prompt": True,
+        })
+        assert res.status_code == 200
+        return res.body["timings"]["cache_n"]
+
+    cache_n(prompt_a)
+    cache_n(prompt_b)
+    assert cache_n(prompt_a + [tokens[0]] * 10) >= len(prompt_a)
