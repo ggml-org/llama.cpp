@@ -179,6 +179,15 @@ def parse_args() -> argparse.Namespace:
         ),
     )
 
+    parser.add_argument(
+        "--dflash-feature-tap", type=str, choices=["hc_mean", "attn_mix"], default=None,
+        help=(
+            "the target hidden state a DFlash draft was trained on, for checkpoints without "
+            "dflash_config.feature_tap_mode: hc_mean (the layer input, default) or attn_mix (the attention input, "
+            "e.g. RadixArk/Qwen4-35B-A3B-Dflash2)"
+        ),
+    )
+
     args = parser.parse_args()
     if not args.print_supported_models and args.model is None:
         parser.error("the following arguments are required: model")
@@ -301,6 +310,12 @@ def main() -> None:
             else:
                 from conversion.deepseek import DeepseekV4DSparkModel
                 model_class = DeepseekV4DSparkModel
+
+        if args.dflash_feature_tap is not None:
+            if not hasattr(model_class, "feature_tap_mode"):
+                logger.error("--dflash-feature-tap is only supported for DFlash drafts, not %s", model_architecture)
+                sys.exit(1)
+            model_class.feature_tap_mode = args.dflash_feature_tap
 
         if args.mtp or args.no_mtp:
             if not model_class.supports_mtp_export:

@@ -894,6 +894,7 @@ class Qwen3_5MoeTextModel(_Qwen35MRopeMixin, _LinearAttentionVReorderBase):
 @ModelBase.example("z-lab/Qwen3.5-9B-DFlash")
 class DFlashModel(Qwen3Model):
     model_arch = gguf.MODEL_ARCH.DFLASH
+    feature_tap_mode: str | None = None  # --dflash-feature-tap, overrides dflash_config.feature_tap_mode
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -1007,10 +1008,8 @@ class DFlashModel(Qwen3Model):
             self.gguf_writer.add_target_layers(extract_layer_ids)
 
         # which target hidden state the draft was trained on: the layer input (default) or the attention input.
-        # Qwen4 drafts without the field come from SGLang/vLLM, which tap the attention input
-        tap_mode = dflash_config.get("feature_tap_mode")
-        if tap_mode is None and self._target_is_qwen4:
-            tap_mode = "attn_mix"
+        # Not every checkpoint records it (RadixArk's Qwen4-35B-A3B draft taps attn_mix but does not say so)
+        tap_mode = self.feature_tap_mode or dflash_config.get("feature_tap_mode")
         if tap_mode is not None:
             taps = {"hc_mean": "layer_input", "attn_mix": "attn_input"}
             if tap_mode not in taps:
