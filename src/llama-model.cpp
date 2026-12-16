@@ -1815,6 +1815,11 @@ void llama_model_base::load_hparams(llama_model_loader & ml) {
     // per-arch hparams
     load_arch_hparams(ml);
 
+    // 0 is a valid rms eps (norm unused / plain LayerNorm), otherwise it must be plausible
+    if (hparams.f_norm_rms_eps != 0.0f && !(hparams.f_norm_rms_eps > 1e-12f && hparams.f_norm_rms_eps < 1.0f)) {
+        throw std::runtime_error(format("%s: implausible attention.layer_norm_rms_epsilon = %g (expected 0 (unused) or 1e-12 < eps < 1.0; the file is corrupt or the metadata lies)", __func__, hparams.f_norm_rms_eps));
+    }
+
     pimpl->n_bytes = ml.n_bytes;
 
     pimpl->desc_str = arch_name() + " " + type_name() + " " + ml.ftype_name();
