@@ -18,7 +18,7 @@ PROMPT_B = [300 + i for i in range(200)]
 
 
 def read_log() -> str:
-    with open(server.log_path) as f:
+    with open(server.log_path, encoding="utf-8") as f:
         return f.read()
 
 
