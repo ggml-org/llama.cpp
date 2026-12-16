@@ -358,8 +358,14 @@ static bool ggml_opencl_fa_e17_shuffle_loop_crash(const ggml_backend_opencl_cont
 
 // Whether to build the cluster-parallel (c8) decode kernels. On the affected E17
 // compilers they are compiled out and dispatch uses q1_vec_mq_split.
+// A7X with E031 older than E031.41 (seen on E031.38.11.14) gives wrong results with c8.
 static bool ggml_opencl_fa_use_c8(const ggml_backend_opencl_context * backend_ctx) {
-    return backend_ctx->has_subgroup_shuffle && !ggml_opencl_fa_e17_shuffle_loop_crash(backend_ctx);
+    const auto & ver = backend_ctx->adreno_cl_compiler_version;
+    const bool a7x_old_e031 = backend_ctx->adreno_gen == ADRENO_GPU_GEN::A7X &&
+                              ver.type == ADRENO_CL_COMPILER_TYPE::E031 &&
+                              !ver.newer_than_or_same(ADRENO_CL_COMPILER_TYPE::E031, 41, 0, 0);
+    return backend_ctx->has_subgroup_shuffle && !ggml_opencl_fa_e17_shuffle_loop_crash(backend_ctx) &&
+           !a7x_old_e031;
 }
 
 // Whether to build the quantized-KV (q8_0/q4_0) split prefill programs. On the
@@ -4268,7 +4274,9 @@ void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, const ggm
             fd_mq_wg   = 64;
         }
     }
-    if (fd_k_split == NULL &&
+    // A7X: q1_vec is faster than q1_split at all measured n_kv, so do not switch to q1_split.
+    const bool fd_keep_q1_vec = use_q1_vec && backend_ctx->adreno_gen == ADRENO_GPU_GEN::A7X;
+    if (fd_k_split == NULL && !fd_keep_q1_vec &&
         n_q >= 1 && n_q <= fd_max_n_q && n_kv >= FD_MIN_N_KV && !is_causal &&
         d_head_q <= FD_MAX_DK &&
         backend_ctx->fa.f32_merge.count(dk_dv) > 0) {
