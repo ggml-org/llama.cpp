@@ -726,15 +726,35 @@ def test_checkpoint_reuse(preset, tmp_path):
     server.n_ctx = 4096
     server.n_slots = 1
     server.n_ubatch = 32 # end-of-prompt checkpoints at n - 36 and n - 4
-    server.n_ctx_checkpoints = 3
+    server.jinja = True
+    server.chat_template = "chatml" # has user message delimiters, so a checkpoint is created at the start of the last user message
+    # the last user message is ~120 tokens: a checkpoint at its start is within min-step of the one at n - 4 but not of the
+    # one at n - 36, so creating the one at n - 4 thins it unless it is protected
+    server.checkpoint_min_step = 100
     server.temperature = 0.0
     server.debug = True
     server.log_path = str(tmp_path / "server.log")
     server.start()
 
-    def report_tokens(n_items):
+    def report(n_items, start=0):
         words = ["budget", "hiring", "roadmap", "risk", "vendor", "launch", "audit", "review"]
-        return tokenize(server, " ".join(f"Item {i}: the {words[i % 8]} report was filed on day {i % 7} by team {i % 5}." for i in range(n_items)))
+        return " ".join(f"Item {i}: the {words[i % 8]} report was filed on day {i % 7} by team {i % 5}." for i in range(start, start + n_items))
+
+    def report_tokens(n_items):
+        return tokenize(server, report(n_items))
+
+    def chat(last):
+        res = server.make_request("POST", "/chat/completions", data={
+            "messages": [
+                {"role": "user", "content": report(20)},
+                {"role": "assistant", "content": "Noted."},
+                {"role": "user", "content": last},
+            ],
+            "max_tokens": 1,
+            "cache_prompt": True,
+        })
+        assert res.status_code == 200
+        return res.body["timings"]["cache_n"]
 
     def completion(prompt, cache_prompt=True, n_cache_reuse=0):
         res = server.make_request("POST", "/completion", data={
@@ -750,16 +770,13 @@ def test_checkpoint_reuse(preset, tmp_path):
     def top_logprobs(body):
         return [(p["id"], p["logprob"]) for p in body["completion_probabilities"][0]["top_logprobs"]]
 
-    tokens = report_tokens(32)
-    prefix, tail = tokens[:-16], tokens[-16:]
-
-    completion(tokens[:-100]) # an earlier checkpoint, so thinning has one to keep before n - 36
-    completion(tokens)
-    # same prefix, different tail of the same length: goes back to the checkpoint at n - 36 and reuses it, then fills
-    # the list when creating the one at n - 4
-    n_restored = completion(prefix + tail[::-1])["timings"]["prompt_n"]
+    chat(report(5, 100))
+    # a different last user message: goes back to the checkpoint at its start and reuses it, then creates the ones at
+    # n - 36 and n - 4
+    n_restored = chat(report(5, 200))
+    assert n_restored > 0
     # the reused checkpoint survived thinning
-    assert completion(prefix + tail[1:] + tail[:1])["timings"]["prompt_n"] == n_restored
+    assert chat(report(5, 300)) == n_restored
 
     # cache reuse shifts the tail of the cached prompt over a deleted chunk - the checkpoints there were created from
     # the deleted tokens and must not be restored
