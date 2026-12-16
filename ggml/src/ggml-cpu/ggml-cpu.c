@@ -1267,22 +1267,44 @@ static void ggml_compute_forward_mul_mat_one_chunk(
 #if defined(__k1om__)
     // KNC, Q5_K with a 2D src1 converted to Q8_K: tiles of 2 rows x 4 columns, so each pair of weight rows
     // is unpacked once per 4 columns instead of once per 2. A last pair of columns is done with the 2x2 kernel.
+    // The 8 bit values of each 4 columns are first copied once into an aligned per-thread buffer, so the
+    // 2x4a kernel multiplies straight from memory, for every pair of weight rows of this chunk.
     if (type == GGML_TYPE_Q5_K && num_rows_per_vec_dot == 2 && ne12 == 1 && ne13 == 1 &&
         src1->type != vec_dot_type && dst->type == GGML_TYPE_F32) {
         void ggml_vec_dot_q5_K_q8_K_2x4(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by);
+        void ggml_vec_dot_q5_K_q8_K_2x4a(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, const void * GGML_RESTRICT yq);
+        void ggml_knc_pack_q8_K_qs_4(const void * vy, size_t by, int nb, void * yq);
+        static __thread uint8_t * knc_yq      = NULL;   // per thread, grown when needed, never freed
+        static __thread size_t    knc_yq_size = 0;
+        const int    nbk     = (int) (ne00 / ggml_blck_size(vec_dot_type));
+        const size_t yq_need = (size_t) nbk * 1024;      // 4 columns x 256 values per block
+        if (yq_need > knc_yq_size) {
+            void * p = NULL;
+            if (posix_memalign(&p, 64, yq_need) == 0) {
+                free(knc_yq);
+                knc_yq      = (uint8_t *) p;
+                knc_yq_size = yq_need;
+            }
+        }
+        const bool use_yq = knc_yq != NULL && knc_yq_size >= yq_need;
         float tmp4[16*4];   // column c of the pair i at tmp4[16*c + 2*i + r], as ggml_deinterleave_f32 reads it
         const int64_t dcol = nb1/nb0;
         for (int64_t iir1 = ir1_start; iir1 < ir1_end; iir1 += blck_1) {
             const int64_t ir1_e = MIN(iir1 + blck_1, ir1_end);
-            for (int64_t iir0 = ir0_start; iir0 < ir0_end_split; iir0 += blck_0_split) {
-                const int64_t n = MIN(iir0 + blck_0_split, ir0_end_split) - iir0;
-                for (int64_t ir1 = iir1; ir1 < ir1_e; ) {
-                    const int64_t ncol     = (ir1 + 4 <= ir1_e) ? 4 : 2;
-                    const char *  src1_col = (const char *) wdata + ir1*row_size;
-                    float *       dst0     = (float *) ((char *) dst->data + ir1*nb1) + iir0;
+            for (int64_t ir1 = iir1; ir1 < ir1_e; ) {
+                const int64_t ncol     = (ir1 + 4 <= ir1_e) ? 4 : 2;
+                const char *  src1_col = (const char *) wdata + ir1*row_size;
+                if (ncol == 4 && use_yq) {
+                    ggml_knc_pack_q8_K_qs_4(src1_col, row_size, nbk, knc_yq);
+                }
+                for (int64_t iir0 = ir0_start; iir0 < ir0_end_split; iir0 += blck_0_split) {
+                    const int64_t n    = MIN(iir0 + blck_0_split, ir0_end_split) - iir0;
+                    float *       dst0 = (float *) ((char *) dst->data + ir1*nb1) + iir0;
                     for (int64_t ir0 = iir0; ir0 < iir0 + n; ++ir0) {
                         const char * x = (const char *) src0->data + ir0*nb01;
-                        if (ncol == 4) {
+                        if (ncol == 4 && use_yq) {
+                            ggml_vec_dot_q5_K_q8_K_2x4a(ne00, &tmp4[(ir0 - iir0)*2], 16, x, nb01*nr0_split, src1_col, row_size, knc_yq);
+                        } else if (ncol == 4) {
                             ggml_vec_dot_q5_K_q8_K_2x4(ne00, &tmp4[(ir0 - iir0)*2], 16, x, nb01*nr0_split, src1_col, row_size);
                         } else {
                             vec_dot(ne00, &tmp4[(ir0 - iir0)*2], 16, x, nb01*nr0_split, src1_col, row_size, 2);
@@ -1292,8 +1314,8 @@ static void ggml_compute_forward_mul_mat_one_chunk(
                     if (ncol == 4) {
                         ggml_deinterleave_f32(dst0 + 2*dcol, dst0 + 2*dcol + nr0_split, tmp4 + 32, n, dcol, 2);
                     }
-                    ir1 += ncol;
                 }
+                ir1 += ncol;
             }
         }
         return;
