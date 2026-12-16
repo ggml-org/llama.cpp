@@ -12,9 +12,9 @@ FreeRKNPU is a llama.cpp backend targeting Rockchip RK3588 and RK3588S NPUs thro
 | Hardware                | Status    | Verified                                                       |
 | ----------------------- | --------- | -------------------------------------------------------------- |
 | Rockchip RK3588/RK3588S | Supported | Orange Pi 5, vendor `rknpu` (`6.1.99-rockchip-rk3588`)         |
-| Rockchip RK3588/RK3588S | Supported | Orange Pi 5, mainline `rocket` (`6.18.67-current-rockchip64`)* |
+| Rockchip RK3588/RK3588S | Supported | Orange Pi 5, mainline `rocket` (`6.18.67-current-rockchip64`) |
 
-\* Mainline `rocket` requires Linux 6.18 or newer; the current `0.2.0` revision is verified on vendor `rknpu` and unit-tested against the `rocket` ABI.
+Mainline `rocket` requires Linux 6.18 or newer. [Hardware CI for the v0.2.0 runtime](https://github.com/allbilly/freerknpu/actions/runs/49738268582) passed the llama.cpp integration tests on both drivers with [adapter revision 38c0618d8](https://github.com/allbilly/llama.cpp/commit/38c0618d879630ad105f0eb792e9e114df7a89d7).
 
 If the runtime cannot open a supported NPU device, GGML registers no FreeRKNPU device.
 
@@ -24,7 +24,7 @@ FreeRKNPU offloads unscaled, default-precision 2D contiguous `MUL_MAT` (check [.
 
 | Operation | Activations | Weights     | Output      | Shapes                         |
 | --------- | ----------- | ----------- | ----------- | ------------------------------ |
-| `MUL_MAT` | F32 `[M,K]` | F16 `[N,K]` | F32 `[M,N]` | `M=1..512`, `N>=1`, `K=1..4096` |
+| `MUL_MAT` | F32 `[M,K]` | F16 `[N,K]` | F32 `[M,N]` | `M=1..512`, `N=1..UINT32_MAX`, `K=1..4096` |
 
 `libfreerknpu` handles tiling (`N > 4096`) and alignment padding. FreeRKNPU prepares weights on first use in buffers marked `GGML_BACKEND_BUFFER_USAGE_WEIGHTS`. On Linux, read-only model mappings can reuse prepared weights directly. Keep the file and mapping permissions unchanged for the lifetime of the buffer.
 
@@ -66,7 +66,7 @@ cmake --build freerknpu/build -j "$(nproc)"
 cmake --install freerknpu/build
 ```
 
-Verify hardware access (`0` passes, `77` means the driver is unavailable):
+Verify hardware access (`0` passes, `77` means the driver is unavailable). Replace `rknpu` with `rocket` on mainline Linux:
 
 ```sh
 freerknpu/build/test-matmul rknpu
@@ -92,6 +92,13 @@ build/bin/test-backend-ops test -b FreeRKNPU -o MUL_MAT
 ```
 
 A passing run prints `Backend FreeRKNPU: OK`.
+
+To regenerate the support table, query only `MUL_MAT`. Support mode checks the output node of each test. For composite operations such as `CONV_1D_DW`, a final reshape can pass even though the backend cannot run the convolution.
+
+```sh
+build/bin/test-backend-ops support -b FreeRKNPU -o MUL_MAT --output csv > docs/ops/FreeRKNPU.csv
+./scripts/create_ops_docs.py
+```
 
 Benchmark an F16 model on the A76 cores:
 
