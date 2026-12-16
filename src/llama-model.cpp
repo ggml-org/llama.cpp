@@ -2025,13 +2025,13 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     load_prec_policy(ml);
 
     // simple heuristic to disable prefetch when it is (probably) not helpful
-    // if the model is larger than host RAM, then the first shards may be evicted before they are uploaded,
+    // if the model (without the lazy tensors, which are never prefetched) is larger than host RAM, then the first shards may be evicted before they are uploaded,
     // defeating the purpose of prefetching in the first place
     bool prefetch = true;
-    if (ml.use_mmap && !use_mlock && !ml.lazy.any() && act_gpu_layers > 0) {
+    if (ml.use_mmap && !use_mlock && act_gpu_layers > 0) {
         size_t free, total;
         ggml_backend_dev_memory(cpu_dev, &free, &total);
-        prefetch = total == 0 || ml.n_bytes <= total;
+        prefetch = total == 0 || ml.n_bytes - ml.lazy.n_bytes() <= total;
     }
     ml.init_mappings(prefetch, use_mlock ? &pimpl->mlock_mmaps : nullptr);
     pimpl->mappings.reserve(ml.mappings.size());
