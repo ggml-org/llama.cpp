@@ -20,7 +20,6 @@ import Code from '@lucide/svelte/icons/code';
 import Database from '@lucide/svelte/icons/database';
 import MessageSquare from '@lucide/svelte/icons/message-square';
 import Mic from '@lucide/svelte/icons/mic';
-import SquarePen from '@lucide/svelte/icons/square-pen';
 import { SettingsFieldType } from '#lib/enums/settings.enums.ts';
 import type {
 	SettingsFieldConfig,
@@ -89,18 +88,11 @@ const OTHER_GROUP_TITLE = 'Other';
 const SETTINGS_ADVANCED_LAYOUT: SettingsLayoutSection[] = [
 	{
 		groups: [
+			{ keys: [SETTINGS_KEYS.CONVERSATION_TABS], title: 'Conversations' },
 			{
 				keys: [SETTINGS_KEYS.PDF_AS_IMAGE, SETTINGS_KEYS.PDF_DPI],
 				title: 'Attachments'
-			}
-		],
-		icon: SquarePen,
-		slug: SETTINGS_SECTION_SLUGS.COMPOSER,
-		title: SETTINGS_SECTION_TITLES.COMPOSER
-	},
-	{
-		groups: [
-			{ keys: [SETTINGS_KEYS.CONVERSATION_TABS], title: 'Conversations' },
+			},
 			{
 				keys: [
 					SETTINGS_KEYS.RENDER_USER_CONTENT_AS_MARKDOWN,
@@ -124,8 +116,8 @@ const SETTINGS_ADVANCED_LAYOUT: SettingsLayoutSection[] = [
 			}
 		],
 		icon: MessageSquare,
-		slug: SETTINGS_SECTION_SLUGS.MESSAGES,
-		title: SETTINGS_SECTION_TITLES.MESSAGES
+		slug: SETTINGS_SECTION_SLUGS.CHAT,
+		title: SETTINGS_SECTION_TITLES.CHAT
 	},
 	{
 		groups: [
