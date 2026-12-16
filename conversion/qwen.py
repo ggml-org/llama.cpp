@@ -901,7 +901,10 @@ class DFlashModel(Qwen3Model):
         self._target_is_qwen4 = False
         if self.target_model_dir is not None:
             target_hparams = ModelBase.load_hparams(self.target_model_dir, False)
-            self._target_is_inkling2 = get_model_architecture(target_hparams, ModelType.TEXT).startswith("Inkling2")
+            target_arch = get_model_architecture(target_hparams, ModelType.TEXT)
+            from . import get_model_class
+            self._target_is_qwen4 = get_model_class(target_arch).model_arch == gguf.MODEL_ARCH.QWEN4EXP
+            self._target_is_inkling2 = target_arch.startswith("Inkling2")
             if self._target_is_inkling2:
                 # the target GGUF keeps only the tokenizer rows of the padded vocab
                 target_hparams = {**target_hparams, **target_hparams.get("text_config", {})}
@@ -933,7 +936,6 @@ class DFlashModel(Qwen3Model):
         if target_cls is not type(self):
             if target_arch == "NemotronHForCausalLM":
                 setattr(self, "is_moe", "num_experts_per_tok" in target_hparams)
-            self._target_is_qwen4 = target_cls.model_arch == gguf.MODEL_ARCH.QWEN4EXP
             target_cls.set_vocab(self)  # ty: ignore[missing-attribute]
         else:
             super().set_vocab()
@@ -1003,6 +1005,17 @@ class DFlashModel(Qwen3Model):
                 raise ValueError(f"Inkling2 DFlash2: target_layer_ids {target_layer_ids} must end at the Inkling final norm ({self._target_n_visits})")
             extract_layer_ids = target_layer_ids if self._target_is_inkling2 else [i + 1 for i in target_layer_ids]
             self.gguf_writer.add_target_layers(extract_layer_ids)
+
+        # which target hidden state the draft was trained on: the layer input (default) or the attention input.
+        # Qwen4 drafts without the field come from SGLang/vLLM, which tap the attention input
+        tap_mode = dflash_config.get("feature_tap_mode")
+        if tap_mode is None and self._target_is_qwen4:
+            tap_mode = "attn_mix"
+        if tap_mode is not None:
+            taps = {"hc_mean": "layer_input", "attn_mix": "attn_input"}
+            if tap_mode not in taps:
+                raise ValueError(f"DFlash: unknown feature_tap_mode {tap_mode!r}")
+            self.gguf_writer.add_target_feature_tap(taps[tap_mode])
 
         use_sliding_window = self.hparams.get("use_sliding_window", False) or dflash_config.get("use_swa", False)
         sliding_window = dflash_config.get("swa_window_size") or self.hparams.get("sliding_window")

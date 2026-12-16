@@ -217,9 +217,10 @@ llama_context::llama_context(
     cparams.no_perf                 = params.no_perf;
 
     // +1: id n_layer() taps the output of the last layer ("input" of the head)
-    cparams.embeddings_layer_inp.resize(hparams.n_layer() + 1, LLAMA_LAYER_INPUT_NONE);
-    cparams.embeddings_layer_inp_dev = false;
-    cparams.embeddings_nextn_dev     = false;
+    cparams.embeddings_layer_inp.resize(hparams.n_layer() + 1, false);
+    cparams.embeddings_layer_inp_dev  = false;
+    cparams.embeddings_layer_inp_attn = false;
+    cparams.embeddings_nextn_dev      = false;
     cparams.ctx_state_src            = nullptr;
     embd_layer_inp.resize(hparams.n_layer() + 1);
 
@@ -1641,12 +1642,12 @@ void llama_context::set_embeddings_nextn(bool value, bool masked) {
     }
 }
 
-void llama_context::set_embeddings_layer_inp(uint32_t lid, llama_layer_input source) {
-    LLAMA_LOG_DEBUG("%s: lid = %u, source = %d\n", __func__, lid, source);
+void llama_context::set_embeddings_layer_inp(uint32_t lid, bool enable) {
+    LLAMA_LOG_DEBUG("%s: lid = %d, enable = %d\n", __func__, lid, enable);
 
     GGML_ASSERT(lid <= model.hparams.n_layer());
 
-    cparams.embeddings_layer_inp[lid] = source;
+    cparams.embeddings_layer_inp[lid] = enable;
 
     // note: without this reserve, the draft acceptance drops to zero. not sure why - this is unexpected
     sched_need_reserve = true;
@@ -1654,6 +1655,23 @@ void llama_context::set_embeddings_layer_inp(uint32_t lid, llama_layer_input sou
     if (cparams.embeddings_layer_inp_dev) {
         layer_inp_dev_alloc();
     }
+}
+
+bool llama_context::set_embeddings_layer_inp_attn(bool value) {
+    LLAMA_LOG_DEBUG("%s: value = %d\n", __func__, value);
+
+    // only the hyper-connection graphs have an attention input that differs from the layer input
+    if (value && model.arch != LLM_ARCH_QWEN4EXP) {
+        return false;
+    }
+
+    if (cparams.embeddings_layer_inp_attn != value) {
+        sched_need_reserve = true;
+    }
+
+    cparams.embeddings_layer_inp_attn = value;
+
+    return true;
 }
 
 void llama_context::set_embeddings_layer_inp_dev(bool value) {
@@ -1713,8 +1731,8 @@ void llama_context::layer_inp_dev_alloc() {
     }
 
     int64_t n_layer_inp = 0;
-    for (const auto source : cparams.embeddings_layer_inp) {
-        n_layer_inp += source != LLAMA_LAYER_INPUT_NONE;
+    for (bool enabled : cparams.embeddings_layer_inp) {
+        n_layer_inp += enabled ? 1 : 0;
     }
     if (n_layer_inp == 0) {
         return;
@@ -2902,8 +2920,8 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
         embd_nextn.size = (size_t) n_embd_out * n_batch;
     }
 
-    for (const auto source : cparams.embeddings_layer_inp) {
-        if (source != LLAMA_LAYER_INPUT_NONE && !cparams.embeddings_layer_inp_dev) {
+    for (bool enabled : cparams.embeddings_layer_inp) {
+        if (enabled && !cparams.embeddings_layer_inp_dev) {
             embd_layer_inp_float_count += (size_t) n_embd * n_batch;
         }
     }
@@ -2975,7 +2993,7 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
     offset += embd_nextn.size * sizeof(float);
 
     for (uint32_t il = 0; il < embd_layer_inp.size(); ++il) {
-        if (cparams.embeddings_layer_inp[il] != LLAMA_LAYER_INPUT_NONE && !cparams.embeddings_layer_inp_dev) {
+        if (cparams.embeddings_layer_inp[il] && !cparams.embeddings_layer_inp_dev) {
             embd_layer_inp[il] = buffer_view<float>{(float *) (base + offset), (size_t) n_embd * n_batch};
             offset += embd_layer_inp[il].size * sizeof(float);
         } else {
@@ -3035,7 +3053,7 @@ bool llama_context::extract_layer_inputs(const llm_graph_result * res, size_t to
         return extracted;
     }
     for (uint32_t il = 0; il < cparams.embeddings_layer_inp.size(); ++il) {
-        if (cparams.embeddings_layer_inp[il] == LLAMA_LAYER_INPUT_NONE) {
+        if (!cparams.embeddings_layer_inp[il]) {
             continue;
         }
         if (!embd_layer_inp[il].has_data()) {
@@ -5082,6 +5100,10 @@ bool llama_set_ctx_state_src(llama_context * ctx, llama_context * ctx_src) {
     return ctx->set_ctx_state_src(ctx_src);
 }
 
+bool llama_set_embeddings_layer_inp_attn(llama_context * ctx, bool value) {
+    return ctx->set_embeddings_layer_inp_attn(value);
+}
+
 void llama_set_embeddings_layer_inp_dev(llama_context * ctx, bool value) {
     ctx->set_embeddings_layer_inp_dev(value);
 }
@@ -5091,27 +5113,7 @@ bool llama_supports_embd_row(const llama_context * ctx) {
 }
 
 void llama_set_embeddings_layer_inp(llama_context * ctx, uint32_t lid, bool value) {
-    ctx->set_embeddings_layer_inp(lid, value ? LLAMA_LAYER_INPUT_DEFAULT : LLAMA_LAYER_INPUT_NONE);
-}
-
-void llama_set_dflash_layer_inputs(llama_context * ctx, const llama_model * draft, llama_layer_input source) {
-    const auto & target = ctx->get_model();
-    const bool is_qwen4 = target.arch == LLM_ARCH_QWEN4EXP;
-    if (source == LLAMA_LAYER_INPUT_ATTN_MIX && !is_qwen4) {
-        throw std::runtime_error("DFlash attn_mix capture requires a Qwen4Exp target");
-    }
-
-    const uint32_t n_layer = target.hparams.n_layer();
-    for (const int32_t lid : draft->target_layer_ids) {
-        // Qwen4 exposes block inputs only. Other targets can also expose the input to the head.
-        if (lid < 0 || (uint32_t) lid > n_layer || (is_qwen4 && (uint32_t) lid == n_layer)) {
-            throw std::runtime_error(format("unsupported DFlash target layer %d for %s (%u blocks)",
-                        lid, target.arch_name().c_str(), n_layer));
-        }
-    }
-    for (const int32_t lid : draft->target_layer_ids) {
-        ctx->set_embeddings_layer_inp((uint32_t) lid, source);
-    }
+    ctx->set_embeddings_layer_inp(lid, value);
 }
 
 void llama_set_nextn_layer_offset(llama_context * ctx, int32_t offset) {
