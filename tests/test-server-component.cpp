@@ -251,13 +251,13 @@ static void test_server_prompt_cache_disk(testing & t) {
 
     {
         common_params params;
-        const auto plain = server_prompt_cache_disk_compat(params, false);
+        const auto plain = server_prompt_cache_disk_compat(params, 1, std::nullopt);
+        t.assert_true("different target layout", server_prompt_cache_disk_compat(params, 2, std::nullopt) != plain);
         params.speculative.types = { COMMON_SPECULATIVE_TYPE_DRAFT_MTP };
-        const auto mtp = server_prompt_cache_disk_compat(params, true);
+        const auto mtp = server_prompt_cache_disk_compat(params, 1, 2);
         t.assert_true("MTP without a separate draft model", mtp != plain);
-        t.assert_true("MTP disabled at runtime", server_prompt_cache_disk_compat(params, false) != mtp);
-        params.speculative.draft.cache_type_k = GGML_TYPE_Q8_0;
-        t.assert_true("different draft KV type", server_prompt_cache_disk_compat(params, true) != mtp);
+        t.assert_true("MTP disabled at runtime", server_prompt_cache_disk_compat(params, 1, std::nullopt) != mtp);
+        t.assert_true("different draft layout", server_prompt_cache_disk_compat(params, 1, 3) != mtp);
     }
 
     {

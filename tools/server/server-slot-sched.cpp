@@ -600,18 +600,17 @@ static void compat_add_file(std::string & buf, const std::string & path) {
     compat_add(buf, (int64_t)  (path.empty() ? 0 : fs::last_write_time(path, ec).time_since_epoch().count()));
 }
 
-std::string server_prompt_cache_disk_compat(const common_params & params, bool has_draft_ctx) {
+std::string server_prompt_cache_disk_compat(const common_params & params, uint64_t id_tgt, std::optional<uint64_t> id_dft) {
     std::string buf;
 
-    compat_add(buf, (uint32_t) LLAMA_STATE_SEQ_VERSION);
-
+    compat_add(buf, id_tgt);
     compat_add_file(buf, params.model.path);
     compat_add_file(buf, params.mmproj.path);
     compat_add_file(buf, params.speculative.draft.mparams.path);
-    compat_add(buf, (uint8_t) has_draft_ctx);
-    if (has_draft_ctx) {
-        compat_add(buf, (int32_t) params.speculative.draft.cache_type_k);
-        compat_add(buf, (int32_t) params.speculative.draft.cache_type_v);
+    compat_add(buf, (uint8_t) id_dft.has_value());
+    if (id_dft) {
+        compat_add(buf, *id_dft);
+        compat_add(buf, (uint64_t) params.speculative.types.size());
         for (const auto type : params.speculative.types) {
             compat_add(buf, (int32_t) type);
         }
@@ -629,18 +628,7 @@ std::string server_prompt_cache_disk_compat(const common_params & params, bool h
     compat_add(buf, params.control_vector_layer_start);
     compat_add(buf, params.control_vector_layer_end);
 
-    compat_add(buf, (int32_t) params.cache_type_k);
-    compat_add(buf, (int32_t) params.cache_type_v);
     compat_add(buf, (uint8_t) params.swa_full);
-
-    compat_add(buf, params.rope_freq_base);
-    compat_add(buf, params.rope_freq_scale);
-    compat_add(buf, (int32_t) params.rope_scaling_type);
-    compat_add(buf, params.yarn_ext_factor);
-    compat_add(buf, params.yarn_attn_factor);
-    compat_add(buf, params.yarn_beta_fast);
-    compat_add(buf, params.yarn_beta_slow);
-    compat_add(buf, params.yarn_orig_ctx);
 
     return hash_sha256_hex(buf.data(), buf.size()).substr(0, 16);
 }
