@@ -343,6 +343,14 @@ struct test_flash_attn_ext : public test_case {
         return 5e-4;
     }
 
+    double max_nmse_err(ggml_backend_t backend) override {
+        // Q and P may be converted to FP8 (Vulkan fp8 flash attention)
+        if (type_K == GGML_TYPE_F8_E4M3 && type_V == GGML_TYPE_F8_E4M3 && backend_has_feature(backend, "NATIVE_FP8")) {
+            return 5e-3;
+        }
+        return max_nmse_err();
+    }
+
     uint64_t op_flops(ggml_tensor * t) override {
         GGML_UNUSED(t);
         // Just counting matmul costs:

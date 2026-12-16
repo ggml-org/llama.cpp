@@ -11290,7 +11290,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
             if (fa_fp8_pv && !disable_flip &&
                 ctx->device->driver_id != vk::DriverId::eAmdProprietary &&
                 ctx->device->coopmat_fp8_k == 16 && flip_params.subgroup_size == 64 &&
-                ((HSK <= 256 && HSV <= 256) || (HSK == 512 && HSV == 512)) && (KV % flip_params.block_cols) == 0 &&
+                HSK <= 576 && HSV <= 512 && (KV % flip_params.block_cols) == 0 &&
                 (nbq2 % 16) == 0 && (nbq3 % 16) == 0 &&
                 ggml_vk_flash_attn_coopmat_shmem_support(ctx->device, flip_params, HSK, HSV, f32acc,
                                                           GGML_TYPE_F8_E4M3, GGML_TYPE_F8_E4M3)) {
