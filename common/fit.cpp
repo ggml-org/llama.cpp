@@ -86,7 +86,7 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
     std::vector<llama_device_memory_data> ret(nd + 1);
     ret.back().model_lazy = llama_model_lazy_size(model);
     for (size_t i = 0; i < nd; i++) {
-        ret[i].moe_borrow_n_tokens = llama_moe_cache_borrow_n_tokens(model, llama_model_get_device(model, i));
+        ret[i].moe_borrow_n_tokens = llama_model_moe_cache_borrow_n_tokens(model, llama_model_get_device(model, i));
     }
 
     llama_memory_breakdown memory_breakdown = llama_get_memory_breakdown(ctx);

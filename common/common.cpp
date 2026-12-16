@@ -1484,7 +1484,7 @@ void common_moe_cache_fit(common_params & params) {
         cuda = cuda && strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)), "CUDA") == 0;
         igpu = igpu || ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_IGPU;
     }
-    const int64_t ram_avail = (int64_t) llama_mem_available();
+    const int64_t ram_avail = (int64_t) llama_get_memory_available();
     const int64_t ram_need  = host_model + (int64_t) (m.mem.back().context + m.mem.back().compute);
     std::string line_load = string_format("%s, kept as given", llama_load_mode_name(params.load_mode));
     if (!keep.load_mode) {

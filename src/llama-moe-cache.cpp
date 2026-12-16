@@ -3206,10 +3206,10 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_moe_cache::memory_breakdown()
     return res;
 }
 
-size_t llama_mem_available() {
+size_t llama_get_memory_available() {
     return llama_moe_cache_mem_available();
 }
 
-uint32_t llama_moe_cache_borrow_n_tokens(const llama_model * model, ggml_backend_dev_t dev) {
+uint32_t llama_model_moe_cache_borrow_n_tokens(const llama_model * model, ggml_backend_dev_t dev) {
     return llama_moe_cache::borrow_n_tokens(*model, dev);
 }
