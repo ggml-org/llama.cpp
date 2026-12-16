@@ -4936,7 +4936,23 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
 #undef CREATE_CONVS
 
         std::vector<uint32_t> conv3d_spec_constants = { conv2d_WG_SIZE, conv2d_BS.K, conv2d_BS.CRS, conv2d_BS.NPQ, conv2d_TS_K, conv2d_SHMEM_PAD };
+        // coopmat conv3d: accumulate in fp32 when possible, fp16 sums lose precision over long CRS reductions
+        bool conv3d_acc32 = false;
+        uint32_t conv3d_csh_store = conv2d_csh_store;
+        if (device->coopmat2) {
+            conv3d_acc32 = true;
+            conv3d_csh_store = 0;
+        } else if (conv2d_use_cm1 && device->coopmat_support_16x16x16_f32acc) {
+            const uint32_t req = (conv2d_BS.K * (conv2d_BS.CRS + conv2d_SHMEM_PAD) + conv2d_BS.CRS * (conv2d_BS.NPQ + conv2d_SHMEM_PAD)) * 2u +
+                                 conv2d_BS.K * conv2d_BS.NPQ * 4u;
+            conv3d_acc32 = req <= device->properties.limits.maxComputeSharedMemorySize;
+        }
 #define CREATE_CONV3D(type_suffix, shader_suffix) \
+        CREATE_CONV3D_SPV(type_suffix, conv3d##type_suffix##shader_suffix##_len, conv3d##type_suffix##shader_suffix##_data)
+#define CREATE_CONV3D_ACC(type_suffix, shader_suffix) \
+        CREATE_CONV3D_SPV(type_suffix, (conv3d_acc32 ? conv3d##type_suffix##shader_suffix##_acc32_len : conv3d##type_suffix##shader_suffix##_len), \
+                                       (conv3d_acc32 ? conv3d##type_suffix##shader_suffix##_acc32_data : conv3d##type_suffix##shader_suffix##_data))
+#define CREATE_CONV3D_SPV(type_suffix, spv_len, spv_data) \
         for (auto &c : device->pipeline_conv3d##type_suffix[s]) { \
             const vk_conv3d_pipeline_state &state = c.first; \
             std::vector<uint32_t> spec_constants_cpy = conv3d_spec_constants; \
@@ -4953,23 +4969,23 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             spec_constants_cpy.push_back(state.KH); \
             spec_constants_cpy.push_back(state.KD); \
             spec_constants_cpy.push_back(state.aligned); \
-            spec_constants_cpy.push_back(conv2d_csh_store); \
+            spec_constants_cpy.push_back(conv3d_csh_store); \
             spec_constants_cpy.push_back(conv2d_WM); \
             spec_constants_cpy.push_back(conv2d_WN); \
             spec_constants_cpy.push_back(state.split_k); \
             ggml_vk_create_pipeline( \
                 device, c.second, "conv3d" #type_suffix, \
-                conv3d##type_suffix##shader_suffix##_len, conv3d##type_suffix##shader_suffix##_data, "main", 3, \
+                spv_len, spv_data, "main", 3, \
                 sizeof(vk_op_conv3d_push_constants), wg_denoms, spec_constants_cpy, 1, true, conv2d_required_subgroup_size != 0, conv2d_required_subgroup_size); \
         }
         if (device->coopmat2) {
-            CREATE_CONV3D(_f32, _cm2)
-            CREATE_CONV3D(_f16_f32, _cm2)
+            CREATE_CONV3D_ACC(_f32, _cm2)
+            CREATE_CONV3D_ACC(_f16_f32, _cm2)
         } else
 #if defined(VK_KHR_cooperative_matrix)
         if (conv2d_use_cm1) {
-            CREATE_CONV3D(_f32, _cm1)
-            CREATE_CONV3D(_f16_f32, _cm1)
+            CREATE_CONV3D_ACC(_f32, _cm1)
+            CREATE_CONV3D_ACC(_f16_f32, _cm1)
         } else
 #endif
         if (conv2d_UNROLL) {
@@ -4980,6 +4996,8 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             CREATE_CONV3D(_f16_f32, )
         }
 #undef CREATE_CONV3D
+#undef CREATE_CONV3D_ACC
+#undef CREATE_CONV3D_SPV
     }
 
 #if defined(VK_KHR_cooperative_matrix)
