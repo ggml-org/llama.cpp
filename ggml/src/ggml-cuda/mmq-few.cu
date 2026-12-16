@@ -35,6 +35,7 @@ static constexpr __host__ __device__ int mmq_few_unit_size_of() {
 // src0 bytes per 256 values, 0 for the types without a few-row decoder.
 static constexpr __host__ __device__ int mmq_few_unit_size(const ggml_type type) {
     switch (type) {
+        case GGML_TYPE_Q4_0:    return mmq_few_unit_size_of<GGML_TYPE_Q4_0>();
         case GGML_TYPE_Q8_0:    return mmq_few_unit_size_of<GGML_TYPE_Q8_0>();
         case GGML_TYPE_Q3_K:    return mmq_few_unit_size_of<GGML_TYPE_Q3_K>();
         case GGML_TYPE_Q4_K:    return mmq_few_unit_size_of<GGML_TYPE_Q4_K>();
@@ -92,6 +93,7 @@ static constexpr __host__ __device__ int mmq_few_nbytes_shared(const ggml_type t
 }
 
 // With Q6_K and Q8_0 two CUDA blocks with 32-row tiles would not fit into an SM.
+// Q4_0 has few src0 bytes per unit and is up to 30% slower with 32-row tiles (H100).
 static constexpr __host__ __device__ bool mmq_few_tall_supported(const ggml_type type) {
     return type == GGML_TYPE_Q3_K || type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K ||
            type == GGML_TYPE_IQ3_S || type == GGML_TYPE_IQ4_NL || type == GGML_TYPE_IQ4_XS || type == GGML_TYPE_NVFP4;
@@ -458,7 +460,7 @@ static __device__ __forceinline__ void mmq_few_vec_dot_iq4_xs(const char * const
     mmq_few_add_scaled(sum, d, sum_d);
 }
 
-// Q8_0 and IQ4_NL have a block with its own scale per 32 values.
+// Q4_0, Q8_0 and IQ4_NL have a block with its own scale per 32 values.
 template <ggml_type type, int ncg>
 static __device__ __forceinline__ void mmq_few_vec_dot_q8_0_iq4_nl(const char * const (&x)[2], const mmq_few_y_frag (&yf)[ncg], float (&sum)[ncg][4]) {
     const int t = threadIdx.x % 4;
@@ -470,7 +472,13 @@ static __device__ __forceinline__ void mmq_few_vec_dot_q8_0_iq4_nl(const char * 
         float d[2];
 #pragma unroll
         for (int r = 0; r < 2; ++r) {
-            if constexpr (type == GGML_TYPE_Q8_0) {
+            if constexpr (type == GGML_TYPE_Q4_0) {
+                const block_q4_0 * bx = (const block_q4_0 *) x[r] + s;
+                const int q = get_int_b2(bx->qs, t);
+                lo[r] = __vsub4((q >> 0) & 0x0F0F0F0F, 0x08080808);
+                hi[r] = __vsub4((q >> 4) & 0x0F0F0F0F, 0x08080808);
+                d[r]  = __half2float(bx->d);
+            } else if constexpr (type == GGML_TYPE_Q8_0) {
                 const block_q8_0 * bx = (const block_q8_0 *) x[r] + s;
                 lo[r] = get_int_b2(bx->qs,      t);
                 hi[r] = get_int_b2(bx->qs + 16, t);
@@ -665,7 +673,7 @@ static __device__ __forceinline__ void mmq_few_vec_dot_f8(const char * const (&x
 
 template <ggml_type type, int ncg>
 static __device__ __forceinline__ void mmq_few_vec_dot(const char * const (&x)[2], const mmq_few_y_frag (&yf)[ncg], float (&sum)[ncg][4]) {
-    if constexpr (type == GGML_TYPE_Q8_0 || type == GGML_TYPE_IQ4_NL) {
+    if constexpr (type == GGML_TYPE_Q4_0 || type == GGML_TYPE_Q8_0 || type == GGML_TYPE_IQ4_NL) {
         mmq_few_vec_dot_q8_0_iq4_nl<type, ncg>(x, yf, sum);
     } else if constexpr (type == GGML_TYPE_Q3_K) {
         mmq_few_vec_dot_q3_K<ncg>(x, yf, sum);
@@ -1582,6 +1590,9 @@ void ggml_cuda_mul_mat_q_few(ggml_backend_cuda_context & ctx, const ggml_tensor 
     }
 
     switch (src0->type) {
+        case GGML_TYPE_Q4_0:
+            launch_mul_mat_q_few_switch_ncg<GGML_TYPE_Q4_0>(src0, src1, dst, src1_q.get(), nullptr, x_scale_d, pairs.get(), npairs_max, ncg, stream);
+            break;
         case GGML_TYPE_Q8_0:
             launch_mul_mat_q_few_switch_ncg<GGML_TYPE_Q8_0>(src0, src1, dst, src1_q.get(), nullptr, x_scale_d, pairs.get(), npairs_max, ncg, stream);
             break;
@@ -1665,12 +1676,13 @@ static int ggml_cuda_mmq_few_min_ncols(const ggml_type type, const int cc, const
         return 0;
     }
     if (cc == GGML_CUDA_CC_GB10) { // tuned on DGX Spark GB10, also for MUL_MAT_ID
-        return type == GGML_TYPE_IQ4_XS || type == GGML_TYPE_IQ4_NL ? 8 : 2;
+        return type == GGML_TYPE_Q4_0 || type == GGML_TYPE_IQ4_XS || type == GGML_TYPE_IQ4_NL ? 8 : 2;
     }
     if (has_ids) { // after MMVQ, which is faster up to its max. batch size
         return get_mmvq_mmid_max_batch(type, cc) + 1;
     }
     switch (type) { // all GPUs except DGX Spark, tuned on RTX 5090
+        case GGML_TYPE_Q4_0:   return 5; // tuned on H100 PCIe
         case GGML_TYPE_Q3_K:   return 3;
         case GGML_TYPE_Q5_K:   return 3;
         case GGML_TYPE_Q4_K:   return 4;
