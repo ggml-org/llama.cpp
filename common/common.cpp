@@ -1233,6 +1233,11 @@ common_gguf_info common_get_gguf_info(const std::string & fname) {
         info.n_ctx_train = gguf_get_val_u32(gguf_ctx.get(), ctx_id);
     }
 
+    const int64_t tmpl_id = gguf_find_key(gguf_ctx.get(), "tokenizer.chat_template");
+    if (tmpl_id >= 0 && gguf_get_kv_type(gguf_ctx.get(), tmpl_id) == GGUF_TYPE_STRING) {
+        info.chat_template = gguf_get_val_str(gguf_ctx.get(), tmpl_id);
+    }
+
     return info;
 }
 
