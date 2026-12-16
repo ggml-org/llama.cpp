@@ -457,10 +457,7 @@ void ggml_vec_dot_f16_f32(int n, float * GGML_RESTRICT s, size_t bs, const ggml_
         acc0 = vec_madd(vec_extract_fp32_from_shorth(x0), vec_xl(0, y + i),     acc0);
         acc1 = vec_madd(vec_extract_fp32_from_shortl(x0), vec_xl(0, y + i + 4), acc1);
     }
-    vector float acc = vec_add(vec_add(acc0, acc1), vec_add(acc2, acc3));
-    acc = vec_add(acc, vec_sld(acc, acc, 8));
-    acc = vec_add(acc, vec_sld(acc, acc, 4));
-    sumf = vec_extract(acc, 0);
+    GGML_F32x4_REDUCE_4(sumf, acc0, acc1, acc2, acc3);
 #elif defined(GGML_SIMD)
     // convert chunks of x to F32 and reuse the F32 SIMD dot
     // TODO: convert F16 to F32 in-register and fuse the dot (needs a new SIMD macro); also avoid the per-chunk call overhead for tiny k
