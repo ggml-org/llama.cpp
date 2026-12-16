@@ -241,6 +241,11 @@
 			out:fade={{ duration: CHAT_FORM_CONTROLS_FADE_MS, easing: cubicInOut }}
 			class="flex items-center gap-0.5 md:mr-2 md:gap-1.5"
 		>
+			<!-- a phone shows the gauge pinned to the chat screen's top right instead -->
+			{#if (showContextGauge.current || contextStatsStore.activeModelId) && !deviceStore.isMobile}
+				<ChatFormContextGauge />
+			{/if}
+
 			{#if showModelSelector}
 				<!-- the reasoning effort sits in the model picker, under the models -->
 				<ModelsSelector
@@ -250,11 +255,6 @@
 					showReasoning
 					useGlobalSelection
 				/>
-			{/if}
-
-			<!-- a phone shows the gauge pinned to the chat screen's top right instead -->
-			{#if (showContextGauge.current || contextStatsStore.activeModelId) && !deviceStore.isMobile}
-				<ChatFormContextGauge />
 			{/if}
 		</div>
 	{/if}
