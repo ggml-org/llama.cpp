@@ -4464,6 +4464,8 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     SET_ROWS(0, f32, _i64)
     SET_ROWS(1, f16, _i32)
     SET_ROWS(1, f16, _i64)
+    SET_ROWS(2, bf16, _i32)
+    SET_ROWS(2, bf16, _i64)
 #undef SET_ROWS
 
 
@@ -12303,10 +12305,10 @@ vk_pipeline ggml_vk_op_get_pipeline(ggml_backend_vk_context * ctx, const ggml_te
         return ggml_vk_get_cpy_pipeline(ctx, src0, dst, dst->type);
     case GGML_OP_SET_ROWS:
         {
-            if (src0->type != GGML_TYPE_F32 && src0->type != GGML_TYPE_F16) {
+            if (src0->type != GGML_TYPE_F32 && src0->type != GGML_TYPE_F16 && src0->type != GGML_TYPE_BF16) {
                 return nullptr;
             }
-            const int src_idx = src0->type == GGML_TYPE_F16;
+            const int src_idx = src0->type == GGML_TYPE_F32 ? 0 : (src0->type == GGML_TYPE_F16 ? 1 : 2);
             if (src1->type == GGML_TYPE_I64) {
                 return ctx->device->pipeline_set_rows_i64[src_idx][dst->type];
             } else if (src1->type == GGML_TYPE_I32) {
@@ -20012,7 +20014,7 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
             return op->type == GGML_TYPE_F32 && op->src[0]->type == GGML_TYPE_F32;
         case GGML_OP_SET_ROWS:
             {
-                if ((op->src[0]->type != GGML_TYPE_F32 && op->src[0]->type != GGML_TYPE_F16) ||
+                if ((op->src[0]->type != GGML_TYPE_F32 && op->src[0]->type != GGML_TYPE_F16 && op->src[0]->type != GGML_TYPE_BF16) ||
                     (op->src[1]->type != GGML_TYPE_I32 && op->src[1]->type != GGML_TYPE_I64)) {
                     return false;
                 }
