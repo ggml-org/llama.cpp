@@ -473,3 +473,135 @@ kernel void kernel_fa_coopmat_reduce(
     }
     dst[((ulong)i * n_head + h) * DVO + d] = L > 0.0f ? O / L : 0.0f;
 }
+
+#if !defined(FA_KV_QUANT) && DK <= 128 && !defined(FA_STREAM_P) && !defined(FA_DV_SPLIT) && !defined(FA_SHARED_S)
+#pragma OPENCL EXTENSION cl_khr_subgroups : enable
+// Single-token decode without the matrix unit: one 64-lane wave per (kv head, KV split) serves the G <= VEC_G
+// query heads of that kv head. Q.K: lane = KV row of the 64-row tile. P.V: lanes = 4 row groups x 16 lanes of
+// 8 output dims; the row groups are summed through local memory at the end. Same arguments and partial layout
+// as kernel_fa_coopmat (F_arg = G), so kernel_fa_coopmat_reduce combines the splits. VEC_G 8 spills registers.
+#define VEC_G 4
+#define VEC_EACH(M) M(0) M(1) M(2) M(3)
+kernel void kernel_fa_vec_dec(
+        global const char * q,    ulong offq, ulong nbq1, ulong nbq2,
+        global const char * k,    ulong offk, ulong nbk1, ulong nbk2,
+        global const char * v,    ulong offv, ulong nbv1, ulong nbv2,
+        global const char * mask, ulong offm, ulong nbm1,
+        global       char * dst_base, ulong offd,
+        global       float * part_o,
+        global       float * part_ml,
+        int n_q, int n_kv, int n_head, int n_head_kv, float scale,
+        int G, int kv_per_split,
+        global const char * sinks, ulong offs, int has_sinks,
+        float softcap, float max_bias, float m0, float m1, int n_head_log2
+) {
+    q    += offq;
+    k    += offk;
+    v    += offv;
+    mask += offm;
+    global float * dst = (global float *)(dst_base + offd);
+
+    const int lane    = get_local_id(0);
+    const int hk      = get_group_id(1);
+    const int split   = get_group_id(2);
+    const int n_split = get_num_groups(2);
+    const int rg      = lane / 16;          // P.V row group
+    const int c8      = (lane % 16) * 8;    // P.V first output dim
+
+    local float q_lds[VEC_G * DR];
+    local float p_lds[VEC_G * 64];
+    local float o_lds[4 * VEC_G * 128];
+
+    for (int x = lane; x < G * DR; x += 64) {
+        const int g = x / DR, d = x % DR;
+        q_lds[x] = ((global const float *)(q + (ulong)(hk * G + g) * nbq2))[d] * scale;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+#define VEC_DECL(g) \
+    float vm##g = NEG_BIG, vl##g = 0.0f; \
+    float8 vo##g = (float8)(0.0f); \
+    const float slope##g = max_bias > 0.0f ? (hk * G + g < n_head_log2 ? pown(m0, hk * G + g + 1) : pown(m1, 2 * (hk * G + g - n_head_log2) + 1)) : 1.0f;
+    VEC_EACH(VEC_DECL)
+
+    global const char * kb = k + (ulong)hk * nbk2;
+    global const char * vb = v + (ulong)hk * nbv2;
+    global const half * mr = (global const half *) mask;
+
+    const int j_beg = split * kv_per_split;
+    const int j_end = min(n_kv, j_beg + kv_per_split);
+
+    for (int j0 = j_beg; j0 < j_end; j0 += 64) {
+        const int j = j0 + lane;
+        // Q.K for this lane's row, all G heads at once
+#define VEC_S_DECL(g) float s##g = 0.0f;
+        VEC_EACH(VEC_S_DECL)
+        global const half * kr = (global const half *)(kb + (ulong)j * nbk1);
+        for (int d = 0; d < DR; d += 8) {
+            const float8 kv8 = convert_float8(vload8(0, kr + d));
+#define VEC_QK(g) if (g < G) { s##g += dot(kv8.lo, vload4(0, q_lds + g * DR + d)) + dot(kv8.hi, vload4(1, q_lds + g * DR + d)); }
+            VEC_EACH(VEC_QK)
+        }
+        const ushort mb = ((global const ushort *) mr)[j];
+        const float  mv = mb == 0xFC00 ? -65504.0f : (float) as_half(mb);
+
+#define VEC_SOFTMAX(g) \
+        if (g < G) { \
+            float s = s##g; \
+            if (softcap != 0.0f) { s = softcap * tanh(s); } \
+            s += mb == 0xFC00 ? -65504.0f : mv * slope##g; \
+            const float mnew  = fmax(vm##g, sub_group_reduce_max(s)); \
+            const float alpha = exp(vm##g - mnew); \
+            const float p     = exp(s - mnew); \
+            vl##g = vl##g * alpha + sub_group_reduce_add(p); \
+            vm##g = mnew; \
+            vo##g *= alpha; \
+            p_lds[g * 64 + lane] = p; \
+        }
+        VEC_EACH(VEC_SOFTMAX)
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        // P.V: this lane's 8 dims over its 16 rows
+        if (c8 < DVO) {
+            global const char * vr = vb + (ulong)(j0 + rg * 16) * nbv1 + c8 * 2;
+            for (int r = 0; r < 16; r++) {
+                const float8 vv = convert_float8(vload8(0, (global const half *)(vr + (ulong)r * nbv1)));
+                const int pr = rg * 16 + r;
+#define VEC_PV(g) if (g < G) { vo##g += p_lds[g * 64 + pr] * vv; }
+                VEC_EACH(VEC_PV)
+            }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+
+    // sum the 4 row groups
+#define VEC_O_PUT(g) if (g < G && c8 < DVO) { vstore8(vo##g, 0, o_lds + (rg * VEC_G + g) * 128 + c8); }
+    VEC_EACH(VEC_O_PUT)
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (rg != 0 || c8 >= DVO) {
+        return;
+    }
+#define VEC_O_OUT(g) \
+    if (g < G) { \
+        float8 o = vload8(0, o_lds + g * 128 + c8) + vload8(0, o_lds + (VEC_G + g) * 128 + c8) + \
+                   vload8(0, o_lds + (2 * VEC_G + g) * 128 + c8) + vload8(0, o_lds + (3 * VEC_G + g) * 128 + c8); \
+        const int h = hk * G + g; \
+        float l = vm##g < -32768.0f ? 0.0f : vl##g; \
+        if (n_split == 1) { \
+            float il = l > 0.0f ? 1.0f / l : 0.0f; \
+            if (has_sinks && l > 0.0f) { \
+                const float sk = ((global const float *)(sinks + offs))[h]; \
+                const float mm = fmax(vm##g, sk); \
+                const float cc = exp(vm##g - mm); \
+                il = cc / (l * cc + exp(sk - mm)); \
+            } \
+            vstore8(o * il, 0, dst + (ulong)h * DVO + c8); \
+        } else { \
+            const ulong pr = (ulong)split * n_head + h; \
+            vstore8(o, 0, part_o + pr * DVO + c8); \
+            if (c8 == 0) { part_ml[pr * 2 + 0] = vm##g; part_ml[pr * 2 + 1] = l; } \
+        } \
+    }
+    VEC_EACH(VEC_O_OUT)
+}
+#endif
