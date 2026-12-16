@@ -1,0 +1,13 @@
+# CMake toolchain for the Xeon Phi (KNC, k1om) with our GCC 9.5.
+set(CMAKE_SYSTEM_NAME Linux)
+set(CMAKE_SYSTEM_PROCESSOR k1om)
+set(K1OM_PREFIX /Inference/gcc-9.5-k1om/bin/k1om-mpss-linux-)
+set(CMAKE_C_COMPILER   ${K1OM_PREFIX}gcc)
+set(CMAKE_CXX_COMPILER ${K1OM_PREFIX}g++)
+set(CMAKE_SYSROOT /opt/mpss/3.8.6/sysroots/k1om-mpss-linux)
+set(CMAKE_C_FLAGS_INIT   "-march=knc -mtune=knc -DWUFFS_CONFIG__AVOID_CPU_ARCH")
+set(CMAKE_CXX_FLAGS_INIT "-march=knc -mtune=knc")
+set(CMAKE_FIND_ROOT_PATH_MODE_PROGRAM NEVER)
+set(CMAKE_FIND_ROOT_PATH_MODE_LIBRARY ONLY)
+set(CMAKE_FIND_ROOT_PATH_MODE_INCLUDE ONLY)
+set(CMAKE_FIND_ROOT_PATH_MODE_PACKAGE ONLY)
