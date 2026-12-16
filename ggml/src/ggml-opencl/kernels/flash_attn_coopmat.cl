@@ -474,14 +474,28 @@ kernel void kernel_fa_coopmat_reduce(
     dst[((ulong)i * n_head + h) * DVO + d] = L > 0.0f ? O / L : 0.0f;
 }
 
-#if !defined(FA_KV_QUANT) && DK <= 128 && !defined(FA_STREAM_P) && !defined(FA_DV_SPLIT) && !defined(FA_SHARED_S)
+#if DK <= 128 && !defined(FA_STREAM_P) && !defined(FA_DV_SPLIT) && !defined(FA_SHARED_S)
 #pragma OPENCL EXTENSION cl_khr_subgroups : enable
-// Single-token decode without the matrix unit: one 64-lane wave per (kv head, KV split) serves the G <= VEC_G
-// query heads of that kv head. Q.K: lane = KV row of the 64-row tile. P.V: lanes = 4 row groups x 16 lanes of
-// 8 output dims; the row groups are summed through local memory at the end. Same arguments and partial layout
-// as kernel_fa_coopmat (F_arg = G), so kernel_fa_coopmat_reduce combines the splits. VEC_G 8 spills registers.
+// Single-token decode without the matrix unit (f16, q8_0 or q4_0 K/V): one 64-lane wave per (kv head, KV split)
+// serves the G <= VEC_G query heads of that kv head. Q.K: lane = KV row of the 64-row tile. P.V: lanes = 4 row
+// groups x 16 lanes of 8 output dims; the row groups are summed through local memory at the end. Same arguments
+// and partial layout as kernel_fa_coopmat (F_arg = G), so kernel_fa_coopmat_reduce combines the splits. VEC_G 8
+// spills registers.
 #define VEC_G 4
 #define VEC_EACH(M) M(0) M(1) M(2) M(3)
+// values d .. d + 7 (d % 8 == 0) of the K or V row at p, as f32
+#if defined(FA_KV_Q8_0)
+#define VEC_KV8(p, d) (convert_float8(as_char8(vload4(0, (global const ushort *)((p) + ((d) / 32) * KV_BLK) + 1 + ((d) % 32) / 2))) * \
+                       (float) as_half(*(global const ushort *)((p) + ((d) / 32) * KV_BLK)))
+#elif defined(FA_KV_Q4_0)
+inline float8 vec_q4_8(global const char * b, int o) {
+    const uchar8 q = as_uchar8(vload4(0, (global const ushort *) b + 1 + (o % 16) / 2));
+    return (convert_float8(o >= 16 ? q >> (uchar8)(4) : q & (uchar8)(15)) - 8.0f) * (float) as_half(*(global const ushort *) b);
+}
+#define VEC_KV8(p, d) vec_q4_8((p) + ((d) / 32) * KV_BLK, (d) % 32)
+#else
+#define VEC_KV8(p, d) convert_float8(vload8(0, (global const half *)(p) + (d)))
+#endif
 kernel void kernel_fa_vec_dec(
         global const char * q,    ulong offq, ulong nbq1, ulong nbq2,
         global const char * k,    ulong offk, ulong nbk1, ulong nbk2,
@@ -536,9 +550,9 @@ kernel void kernel_fa_vec_dec(
         // Q.K for this lane's row, all G heads at once
 #define VEC_S_DECL(g) float s##g = 0.0f;
         VEC_EACH(VEC_S_DECL)
-        global const half * kr = (global const half *)(kb + (ulong)j * nbk1);
+        global const char * kr = kb + (ulong)j * nbk1;
         for (int d = 0; d < DR; d += 8) {
-            const float8 kv8 = convert_float8(vload8(0, kr + d));
+            const float8 kv8 = VEC_KV8(kr, d);
 #define VEC_QK(g) if (g < G) { s##g += dot(kv8.lo, vload4(0, q_lds + g * DR + d)) + dot(kv8.hi, vload4(1, q_lds + g * DR + d)); }
             VEC_EACH(VEC_QK)
         }
@@ -563,9 +577,9 @@ kernel void kernel_fa_vec_dec(
 
         // P.V: this lane's 8 dims over its 16 rows
         if (c8 < DVO) {
-            global const char * vr = vb + (ulong)(j0 + rg * 16) * nbv1 + c8 * 2;
+            global const char * vr = vb + (ulong)(j0 + rg * 16) * nbv1;
             for (int r = 0; r < 16; r++) {
-                const float8 vv = convert_float8(vload8(0, (global const half *)(vr + (ulong)r * nbv1)));
+                const float8 vv = VEC_KV8(vr + (ulong)r * nbv1, c8);
                 const int pr = rg * 16 + r;
 #define VEC_PV(g) if (g < G) { vo##g += p_lds[g * 64 + pr] * vv; }
                 VEC_EACH(VEC_PV)
