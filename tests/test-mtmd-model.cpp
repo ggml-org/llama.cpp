@@ -618,7 +618,9 @@ static bool make_mmproj_g1(projector_type proj, mmproj_writer & w, test_model & 
                 }
                 tm.vision = true;
                 if (proj != PROJECTOR_TYPE_KIMIVL) {
-                    tm.todo = "REALLOC: kimik25 preprocessor scales with floor(w/ps), then aligns up, 4000x4000 gives one merged row/col more than the warmup (k25 65x65 vs 64x64, k31 47x47 vs 46x46)";
+                    // wide and tall images with the most tokens after the align up: 248x18 for k25, 247x10 for k31
+                    const std::pair<int, int> worst = is_k31 ? std::make_pair(7209, 265) : std::make_pair(7083, 489);
+                    tm.image_sizes = {{32, 32}, {4000, 4000}, {4000, 300}, {300, 4000}, {1999, 1501}, worst, {worst.second, worst.first}};
                 }
             } break;
         case PROJECTOR_TYPE_DOTS_OCR:
@@ -1301,7 +1303,6 @@ static bool make_mmproj_g2(projector_type proj, mmproj_writer & w, test_model & 
                 }
                 tm.n_embd_out = n_blocks * hp.n_proj;
                 tm.vision = true;
-                tm.todo = "REALLOC: warmup reserves one 128x128 tile, the anyres image stacks overview + up to 4 grid tiles in one graph (1.88 MiB vs 0.28 MiB on CPU)";
             } break;
         default:
             return false;
@@ -1559,7 +1560,6 @@ static bool make_mmproj_g3(projector_type proj, mmproj_writer & w, test_model & 
                 w.tensor(TN_IMAGE_NEWLINE,   {hp.n_proj});
                 w.tensor(TN_IMAGE_SEPERATOR, {hp.n_proj});
                 tm.vision = true;
-                tm.todo   = "REALLOC: warmup reserves the 1024x1024 global view, a fused row of 9 640px tiles (4000x300 input, 640x5760) grows the SAM graph";
             } break;
         case PROJECTOR_TYPE_DEEPSEEKOCR2:
             {

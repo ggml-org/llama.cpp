@@ -824,8 +824,7 @@ mtmd_image_preproc_out mtmd_image_preprocessor_dyn_size::preprocess(const mtmd_i
 
 mtmd_image_preproc_out mtmd_image_preprocessor_kimik25::preprocess(const mtmd_image_u8 & img) const {
     GGML_ASSERT(hparams.image_max_pixels > 0);
-    // patch_limit_on_one_side from the preprocessor config, same for K2.5 and K3.1
-    const int     side_limit     = 512;
+    const int     side_limit     = hparams.kimik25_side_limit;
     const int     ps             = hparams.patch_size;
     const int64_t in_patch_limit = hparams.image_max_pixels / (ps * ps);
     const int     width          = img.get_size().width;
