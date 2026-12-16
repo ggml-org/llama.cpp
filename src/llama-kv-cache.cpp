@@ -427,6 +427,10 @@ void llama_kv_cache::clear(bool data) {
         v_heads[s] = 0;
     }
 
+    sc_info.ssrc.clear();
+    sc_info.sdst.clear();
+    cc_info.clear();
+
     if (data) {
         for (auto & [_, buf] : ctxs_bufs) {
             ggml_backend_buffer_clear(buf.get(), 0);
@@ -619,8 +623,10 @@ void llama_kv_cache::seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, ll
     GGML_ASSERT(seq_id >= 0 && (size_t) seq_id < seq_to_stream.size());
     GGML_ASSERT(hparams.n_pos_per_embd() == 1 && "seq_add() is only supported for n_pos_per_embd() == 1");
 
-    auto & cells = v_cells[seq_to_stream[seq_id]];
-    auto & head  = v_heads[seq_to_stream[seq_id]];
+    const uint32_t s = seq_to_stream[seq_id];
+
+    auto & cells = v_cells[s];
+    auto & head  = v_heads[s];
 
     if (shift == 0) {
         return;
@@ -641,17 +647,75 @@ void llama_kv_cache::seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, ll
         return;
     }
 
+    // Collect matching cells up front so newly allocated CoW cells are not shifted twice.
+    std::vector<uint32_t> target_cells;
+    uint32_t n_cow = 0;
+
     for (uint32_t i = 0; i < cells.size(); ++i) {
         if (!cells.pos_in(i, p0, p1)) {
             continue;
         }
 
         if (cells.seq_has(i, seq_id)) {
+            target_cells.push_back(i);
+            if (cells.seq_count(i) > 1 && cells.pos_get(i) + shift >= 0) {
+                ++n_cow;
+            }
+        }
+    }
+
+    if (n_cow > 0) {
+        const uint32_t n_free = cells.size() - cells.get_used();
+        if (n_cow > n_free) {
+            LLAMA_LOG_ERROR("%s: failed to split %u shared KV cells for seq %d (%u free cells available)\n",
+                    __func__, n_cow, seq_id, n_free);
+            return;
+        }
+    }
+
+    uint32_t free_cur = 0;
+
+    for (const uint32_t i : target_cells) {
+        if (cells.seq_count(i) == 1) {
             if (cells.pos_add(i, shift)) {
                 if (new_head == cells.size()) {
                     new_head = i;
                 }
             }
+        } else if (cells.pos_get(i) + shift < 0) {
+            // Shifting this sequence below 0 simply detaches it from the shared cell,
+            // leaving all other sequences sharing cell i untouched.
+            cells.seq_rm(i, seq_id);
+        } else {
+            // Copy-on-write: split shared cell into a private cell for seq_id so
+            // shifting seq_id does not mutate other sequences sharing cell i.
+            while (!cells.is_empty(free_cur)) {
+                ++free_cur;
+            }
+            const uint32_t dst = free_cur++;
+
+            llama_pos pos   = cells.pos_get(i);
+            llama_pos delta = cells.get_shift(i);
+            llama_kv_cell_ext ext = cells.ext_get(i);
+
+            if (delta != 0) {
+                pos -= delta;
+                assert(pos >= 0);
+            }
+
+            cells.pos_set(dst, pos);
+            cells.seq_add(dst, seq_id);
+
+            if (delta != 0) {
+                cells.pos_add(dst, delta);
+            }
+
+            cells.ext_set(dst, ext);
+            cells.pos_add(dst, shift);
+
+            cells.seq_rm(i, seq_id);
+
+            cc_info.copies.push_back({ s, i, dst });
         }
     }
 
@@ -669,7 +733,9 @@ void llama_kv_cache::seq_div(llama_seq_id seq_id, llama_pos p0, llama_pos p1, in
     GGML_ASSERT(seq_id >= 0 && (size_t) seq_id < seq_to_stream.size());
     GGML_ASSERT(hparams.n_pos_per_embd() == 1 && "seq_div() is only supported for n_pos_per_embd() == 1");
 
-    auto & cells = v_cells[seq_to_stream[seq_id]];
+    const uint32_t s = seq_to_stream[seq_id];
+
+    auto & cells = v_cells[s];
 
     if (d == 1) {
         return;
@@ -688,13 +754,64 @@ void llama_kv_cache::seq_div(llama_seq_id seq_id, llama_pos p0, llama_pos p1, in
         return;
     }
 
+    std::vector<uint32_t> target_cells;
+    uint32_t n_cow = 0;
+
     for (uint32_t i = 0; i < cells.size(); ++i) {
         if (!cells.pos_in(i, p0, p1)) {
             continue;
         }
 
         if (cells.seq_has(i, seq_id)) {
+            target_cells.push_back(i);
+            if (cells.seq_count(i) > 1) {
+                ++n_cow;
+            }
+        }
+    }
+
+    if (n_cow > 0) {
+        const uint32_t n_free = cells.size() - cells.get_used();
+        if (n_cow > n_free) {
+            LLAMA_LOG_ERROR("%s: failed to split %u shared KV cells for seq %d (%u free cells available)\n",
+                    __func__, n_cow, seq_id, n_free);
+            return;
+        }
+    }
+
+    uint32_t free_cur = 0;
+
+    for (const uint32_t i : target_cells) {
+        if (cells.seq_count(i) == 1) {
             cells.pos_div(i, d);
+        } else {
+            while (!cells.is_empty(free_cur)) {
+                ++free_cur;
+            }
+            const uint32_t dst = free_cur++;
+
+            llama_pos pos   = cells.pos_get(i);
+            llama_pos delta = cells.get_shift(i);
+            llama_kv_cell_ext ext = cells.ext_get(i);
+
+            if (delta != 0) {
+                pos -= delta;
+                assert(pos >= 0);
+            }
+
+            cells.pos_set(dst, pos);
+            cells.seq_add(dst, seq_id);
+
+            if (delta != 0) {
+                cells.pos_add(dst, delta);
+            }
+
+            cells.ext_set(dst, ext);
+            cells.pos_div(dst, d);
+
+            cells.seq_rm(i, seq_id);
+
+            cc_info.copies.push_back({ s, i, dst });
         }
     }
 }
@@ -779,7 +896,7 @@ llama_memory_context_ptr llama_kv_cache::init_update(llama_context * lctx, bool 
 
     bool do_shift = get_has_shift();
 
-    return std::make_unique<llama_kv_cache_context>(this, lctx, do_shift, std::move(sc_info));
+    return std::make_unique<llama_kv_cache_context>(this, lctx, do_shift, std::move(sc_info), std::move(cc_info));
 }
 
 llama_kv_cache::slot_info_vec_t llama_kv_cache::prepare(const std::vector<llama_ubatch> & ubatches) {
@@ -848,7 +965,7 @@ llama_kv_cache::slot_info_vec_t llama_kv_cache::prepare(const std::vector<llama_
     return res;
 }
 
-bool llama_kv_cache::update(llama_context * lctx, bool do_shift, const stream_copy_info & sc_info) {
+bool llama_kv_cache::update(llama_context * lctx, bool do_shift, const stream_copy_info & sc_info, const cell_copy_info & cc_info) {
     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
     if (other) {
         return true;
@@ -856,7 +973,7 @@ bool llama_kv_cache::update(llama_context * lctx, bool do_shift, const stream_co
 
     bool updated = false;
 
-    auto * sched = lctx->get_sched();
+    auto * sched = lctx ? lctx->get_sched() : nullptr;
 
     if (!sc_info.empty()) {
         assert(n_stream > 1 && "stream copy should never happen with a single stream");
@@ -886,6 +1003,62 @@ bool llama_kv_cache::update(llama_context * lctx, bool do_shift, const stream_co
                 }
             }
         }
+    }
+
+    if (!cc_info.empty()) {
+        if (lctx) {
+            llama_synchronize(lctx);
+        }
+
+        std::vector<uint8_t> tmp;
+
+        for (const auto & cp : cc_info.copies) {
+            assert(cp.strm < n_stream);
+            assert(cp.src < v_cells[cp.strm].size());
+            assert(cp.dst < v_cells[cp.strm].size());
+            assert(cp.src != cp.dst);
+
+            for (const auto & layer : layers) {
+                const uint32_t il = layer.il;
+
+                auto * k = layer.k_stream[cp.strm];
+                if (k && k->buffer) {
+                    const size_t k_size_row = ggml_row_size(k->type, hparams.n_embd_k_gqa(il));
+                    if (tmp.size() < k_size_row) {
+                        tmp.resize(k_size_row);
+                    }
+                    ggml_backend_tensor_get(k, tmp.data(), cp.src * k_size_row, k_size_row);
+                    ggml_backend_tensor_set(k, tmp.data(), cp.dst * k_size_row, k_size_row);
+                }
+
+                auto * v = layer.v_stream[cp.strm];
+                if (v && v->buffer) {
+                    const uint32_t n_embd_v_gqa = hparams.n_embd_v_gqa(il);
+                    if (!v_trans) {
+                        const size_t v_size_row = ggml_row_size(v->type, n_embd_v_gqa);
+                        if (tmp.size() < v_size_row) {
+                            tmp.resize(v_size_row);
+                        }
+                        ggml_backend_tensor_get(v, tmp.data(), cp.src * v_size_row, v_size_row);
+                        ggml_backend_tensor_set(v, tmp.data(), cp.dst * v_size_row, v_size_row);
+                    } else {
+                        const uint32_t kv_size = v_cells[cp.strm].size();
+                        const size_t v_size_el = ggml_type_size(v->type);
+                        if (tmp.size() < v_size_el) {
+                            tmp.resize(v_size_el);
+                        }
+                        for (uint32_t j = 0; j < n_embd_v_gqa; ++j) {
+                            const size_t src_off = (cp.src + j * kv_size) * v_size_el;
+                            const size_t dst_off = (cp.dst + j * kv_size) * v_size_el;
+                            ggml_backend_tensor_get(v, tmp.data(), src_off, v_size_el);
+                            ggml_backend_tensor_set(v, tmp.data(), dst_off, v_size_el);
+                        }
+                    }
+                }
+            }
+        }
+
+        updated = true;
     }
 
     if (do_shift) {
@@ -3160,7 +3333,8 @@ llama_kv_cache_context::llama_kv_cache_context(
         llama_kv_cache * kv,
         llama_context * lctx,
         bool do_shift,
-        stream_copy_info sc_info) : status(LLAMA_MEMORY_STATUS_SUCCESS), kv(kv), lctx(lctx), do_shift(do_shift), sc_info(std::move(sc_info)) {
+        stream_copy_info sc_info,
+        cell_copy_info cc_info) : status(LLAMA_MEMORY_STATUS_SUCCESS), kv(kv), lctx(lctx), do_shift(do_shift), sc_info(std::move(sc_info)), cc_info(std::move(cc_info)) {
     if (!do_shift && this->sc_info.empty()) {
         status = LLAMA_MEMORY_STATUS_NO_UPDATE;
     }
@@ -3189,7 +3363,7 @@ bool llama_kv_cache_context::apply() {
 
     // no ubatches -> this is a KV cache update
     if (ubatches.empty()) {
-        kv->update(lctx, do_shift, sc_info);
+        kv->update(lctx, do_shift, sc_info, cc_info);
 
         return true;
     }

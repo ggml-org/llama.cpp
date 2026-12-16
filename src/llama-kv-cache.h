@@ -29,6 +29,24 @@ public:
         std::vector<uint32_t> sdst;
     };
 
+    struct cell_copy_info {
+        struct copy {
+            uint32_t strm;
+            uint32_t src;
+            uint32_t dst;
+        };
+
+        bool empty() const {
+            return copies.empty();
+        }
+
+        void clear() {
+            copies.clear();
+        }
+
+        std::vector<copy> copies;
+    };
+
     // for each ubatch, create a slot_info that contains information about where the ubatch should be inserted in the
     //   KV cells. for example, cell indices for each token, such that: token[i] -> goes to cells[idxs[i]]
     struct slot_info {
@@ -222,7 +240,7 @@ public:
     // return empty vector on failure
     slot_info_vec_t prepare(const std::vector<llama_ubatch> & ubatches);
 
-    bool update(llama_context * lctx, bool do_shift, const stream_copy_info & sc_info);
+    bool update(llama_context * lctx, bool do_shift, const stream_copy_info & sc_info, const cell_copy_info & cc_info = {});
 
     // find a slot of kv cells that can hold the ubatch
     // if cont == true, then the slot must be continuous
@@ -349,6 +367,9 @@ private:
     // pending stream copies that will be applied during the next update
     stream_copy_info sc_info;
 
+    // pending intra-stream cell copies (copy-on-write splits) applied during the next update
+    cell_copy_info cc_info;
+
     std::vector<kv_layer> layers;
 
     // model layer id -> KV cache layer id
@@ -392,6 +413,7 @@ public:
     // some shorthands
     using slot_info_vec_t  = llama_kv_cache::slot_info_vec_t;
     using stream_copy_info = llama_kv_cache::stream_copy_info;
+    using cell_copy_info   = llama_kv_cache::cell_copy_info;
 
     // used for errors
     llama_kv_cache_context(llama_memory_status status);
@@ -405,7 +427,8 @@ public:
             llama_kv_cache * kv,
             llama_context * lctx,
             bool do_shift,
-            stream_copy_info sc_info);
+            stream_copy_info sc_info,
+            cell_copy_info cc_info);
 
     // used to create a batch processing context from a batch
     llama_kv_cache_context(
@@ -486,6 +509,7 @@ private:
     bool do_shift = false;
 
     stream_copy_info sc_info;
+    cell_copy_info   cc_info;
 
     //
     // batch processing context
