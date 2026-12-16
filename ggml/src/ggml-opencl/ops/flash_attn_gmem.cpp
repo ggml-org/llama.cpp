@@ -8,15 +8,19 @@
 // Flash attention with all intermediate state in on-chip global memory (cl_qcom_onchip_global_memory).
 // One kernel takes the large batches of F16 KV, another one the small batches and decode. ggml_cl_flash_attn runs the other paths for all that they decline.
 
-// Rows (query x head in the KV group) and subgroups per workgroup, see flash_attn_gmem.cl
+// Rows (query x head in the KV group), subgroups and keys per tile of a workgroup, see flash_attn_gmem.cl
 static constexpr int FA_GMEM_ROWS = 256;
 static constexpr int FA_GMEM_NSG  = 8;
+static constexpr int FA_GMEM_KEYS = 256;
+
+// most workgroups that share the keys of a job
+static constexpr int FA_GMEM_MAX_SPLIT = 16;
 
 // A workgroup shares the work on K and V between its rows. With few KV heads and fewer rows than this the other paths are faster.
-static constexpr int64_t FA_GMEM_MIN_ROWS = 8*FA_GMEM_ROWS;
+static constexpr int64_t FA_GMEM_MIN_ROWS = 4*FA_GMEM_ROWS;
 
-// Decode kernel, see flash_attn_gmem_decode.cl: rows of a KV head that it takes, children of a merge node, number of counters
-static constexpr int FA_GMEM_DECODE_MAX_ROWS = 64;
+// Decode kernel, see flash_attn_gmem_decode.cl: rows of a KV head that it takes (twice as many with few KV heads), children of a merge node, number of counters
+static constexpr int FA_GMEM_DECODE_MAX_ROWS = 32;
 static constexpr int FA_GMEM_DECODE_KIDS     = 8;
 static constexpr int FA_GMEM_DECODE_COUNTERS = 1 << 16;
 
@@ -244,13 +248,37 @@ static int ggml_cl_fa_gmem_set_args(ggml_backend_opencl_context * backend_ctx, c
     return i;
 }
 
-static void ggml_cl_fa_gmem_run(ggml_backend_opencl_context * backend_ctx, cl_kernel kernel, cl_mem k_img, cl_mem v_img, int slots, ggml_tensor * dst) {
+// Jobs of the prefill kernel: a KV head x a block of FA_GMEM_ROWS rows
+static int ggml_cl_fa_gmem_jobs(const ggml_tensor * q, const ggml_tensor * k) {
+    return k->ne[2]*CEIL_DIV(q->ne[1]*(q->ne[2]/k->ne[2]), FA_GMEM_ROWS);
+}
+
+// Workgroups that share the keys of a job. A dispatch runs one workgroup per shader core at a time, and a split costs about one tile of keys more.
+static int ggml_cl_fa_gmem_n_split(const ggml_backend_opencl_context * backend_ctx, int jobs, int n_kv, int slots) {
+    const int cu    = MAX(1, (int) backend_ctx->fa.compute_units);
+    const int tiles = CEIL_DIV(n_kv, FA_GMEM_KEYS);
+    int best = 1;
+    int64_t best_cost = INT64_MAX;
+    for (int n = 1; n <= MIN(MIN(FA_GMEM_MAX_SPLIT, slots), tiles); ++n) {
+        const int per = CEIL_DIV(tiles, n);
+        if (CEIL_DIV(tiles, per) != n) {
+            continue;
+        }
+        const int64_t cost = CEIL_DIV((int64_t) jobs*n, cu)*(per + 1);
+        if (cost < best_cost) {
+            best      = n;
+            best_cost = cost;
+        }
+    }
+    return best;
+}
+
+static void ggml_cl_fa_gmem_run(ggml_backend_opencl_context * backend_ctx, cl_kernel kernel, cl_mem k_img, cl_mem v_img, int slots, int n_split, ggml_tensor * dst) {
     const ggml_tensor * q = dst->src[0];
     const ggml_tensor * k = dst->src[1];
 
     const int   n_q       = q->ne[1];
     const int   n_kv      = k->ne[1];
-    const int   n_head    = q->ne[2];
     const int   n_head_kv = k->ne[2];
     const float scale     = ggml_get_op_params_f32(dst, 0);
     const int   has_mask  = dst->src[3] != nullptr;
@@ -258,20 +286,23 @@ static void ggml_cl_fa_gmem_run(ggml_backend_opencl_context * backend_ctx, cl_ke
 
     int i = ggml_cl_fa_gmem_set_args(backend_ctx, kernel, k_img, v_img, dst);
     const int arg_job0 = i++;
+    CL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_mem),   &backend_ctx->fa.gmem_counters));
     CL_CHECK(clSetKernelArg(kernel, i++, sizeof(int),      &n_q));
     CL_CHECK(clSetKernelArg(kernel, i++, sizeof(int),      &n_kv));
     CL_CHECK(clSetKernelArg(kernel, i++, sizeof(int),      &n_head_kv));
+    CL_CHECK(clSetKernelArg(kernel, i++, sizeof(int),      &n_split));
     CL_CHECK(clSetKernelArg(kernel, i++, sizeof(float),    &scale));
     CL_CHECK(clSetKernelArg(kernel, i++, sizeof(int),      &has_mask));
     CL_CHECK(clSetKernelArg(kernel, i++, sizeof(int),      &has_sinks));
 
-    // Each workgroup of a dispatch has its own slot. Whole rounds of 16 workgroups keep all shader cores of X2E busy.
-    const int jobs = n_head_kv*CEIL_DIV(n_q*(n_head/n_head_kv), FA_GMEM_ROWS);
-    const int step = slots >= 16 ? slots/16*16 : slots;
-    for (int job0 = 0; job0 < jobs; job0 += step) {
+    // Each workgroup of a dispatch has its own slot, and the splits of a job run in the same dispatch.
+    // Whole rounds of 16 workgroups keep all shader cores of X2E busy.
+    const int groups = n_split*ggml_cl_fa_gmem_jobs(q, k);
+    const int step = MAX(1, (slots >= 16 ? slots/16*16 : slots)/n_split)*n_split;
+    for (int job0 = 0; job0 < groups; job0 += step) {
         CL_CHECK(clSetKernelArg(kernel, arg_job0, sizeof(int), &job0));
         size_t lws[] = { FA_GMEM_NSG*64 };
-        size_t gws[] = { (size_t) MIN(step, jobs - job0)*lws[0] };
+        size_t gws[] = { (size_t) MIN(step, groups - job0)*lws[0] };
         backend_ctx->enqueue_ndrange_kernel(kernel, 1, gws, lws, dst);
     }
 }
@@ -343,7 +374,7 @@ static void ggml_cl_fa_gmem_run_decode(ggml_backend_opencl_context * backend_ctx
     backend_ctx->enqueue_ndrange_kernel(kernel, 1, gws, lws, dst);
 }
 
-// The counters of the merge tree start at 0, and each call leaves them at 0.
+// The counters that find the last job of a merge start at 0, and each call leaves them at 0.
 static bool ggml_cl_fa_gmem_alloc_counters(ggml_backend_opencl_context * backend_ctx) {
     if (backend_ctx->fa.gmem_counters == nullptr) {
         std::vector<cl_uint> zeros(FA_GMEM_DECODE_COUNTERS, 0);
@@ -388,11 +419,16 @@ bool ggml_cl_flash_attn_gmem(ggml_backend_t backend, const ggml_tensor * q, cons
         return false;
     }
 
+    // With few KV heads the prefill kernel has few jobs, and the splits of a job get short. The decode kernel then takes twice as many rows.
+    const bool    few_heads   = k->ne[2] < 8;
+    const int64_t decode_rows = few_heads ? 2*FA_GMEM_DECODE_MAX_ROWS : FA_GMEM_DECODE_MAX_ROWS;
+
     ggml_cl_fa_gmem_decode_plan plan = {};
-    int slots = 0;
-    const bool use_decode = decode != nullptr && rows_kv <= FA_GMEM_DECODE_MAX_ROWS && ggml_cl_fa_gmem_plan_decode(backend_ctx, q, k, v, plan);
+    int slots   = 0;
+    int n_split = 1;
+    const bool use_decode = decode != nullptr && rows_kv <= decode_rows && ggml_cl_fa_gmem_plan_decode(backend_ctx, q, k, v, plan);
     if (!use_decode) {
-        if (prefill == nullptr || (k->ne[2] < 8 && q->ne[1]*q->ne[2] < FA_GMEM_MIN_ROWS) || rows_kv <= FA_GMEM_DECODE_MAX_ROWS || k->ne[1] % 32 != 0) {
+        if (prefill == nullptr || (few_heads && q->ne[1]*q->ne[2] < FA_GMEM_MIN_ROWS) || rows_kv <= decode_rows || k->ne[1] % 32 != 0) {
             return false;
         }
         // the decomposed path is faster here
@@ -403,8 +439,9 @@ bool ggml_cl_flash_attn_gmem(ggml_backend_t backend, const ggml_tensor * q, cons
         if (slots == 0) {
             return false;
         }
+        n_split = ggml_cl_fa_gmem_n_split(backend_ctx, ggml_cl_fa_gmem_jobs(q, k), k->ne[1], slots);
     }
-    if (!ggml_cl_fa_gmem_alloc_scratch(backend_ctx) || (use_decode && !ggml_cl_fa_gmem_alloc_counters(backend_ctx))) {
+    if (!ggml_cl_fa_gmem_alloc_scratch(backend_ctx) || ((use_decode || n_split > 1) && !ggml_cl_fa_gmem_alloc_counters(backend_ctx))) {
         return false;
     }
 
@@ -415,7 +452,7 @@ bool ggml_cl_flash_attn_gmem(ggml_backend_t backend, const ggml_tensor * q, cons
     if (ok && use_decode) {
         ggml_cl_fa_gmem_run_decode(backend_ctx, decode, k_img, v_img, plan, dst);
     } else if (ok) {
-        ggml_cl_fa_gmem_run(backend_ctx, prefill, k_img, v_img, slots, dst);
+        ggml_cl_fa_gmem_run(backend_ctx, prefill, k_img, v_img, slots, n_split, dst);
     }
     for (cl_mem mem : { k_img, k_sub, v_img, v_sub }) {
         if (mem != nullptr) {

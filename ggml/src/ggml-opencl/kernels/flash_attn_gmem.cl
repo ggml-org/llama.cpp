@@ -9,6 +9,10 @@
 //   softmax: for each block of 32 keys, uint8 P and the block maximum and sum
 //   state:   new row maximum and sum, and the weight of each block
 //   PV:      a subgroup owns 256 rows x 8 columns, a lane owns 4 rows; the V words come from other lanes by shuffle
+//
+// With few workgroups, the host splits the keys of each block of rows between n_split workgroups of the same dispatch.
+// Each split leaves its row maximum, row sum and sum of P*V in its slot. The last split to finish merges them and writes the output.
+// A counter in device memory finds the last split, because atomics on on-chip global memory are not defined.
 
 #pragma OPENCL EXTENSION cl_khr_fp16 : enable
 #pragma OPENCL EXTENSION cl_khr_subgroups : enable
@@ -92,12 +96,19 @@ kernel void kernel_flash_attn_gmem(
         global const char * sinks, ulong off_sinks,
         global char * dst, ulong off_dst, ulong dst_nb1, ulong dst_nb2,
         global uint * scratch, int job0,    // the groups of one dispatch have a slot each
-        int n_q, int n_kv, int n_head_kv, float scale, int has_mask, int has_sinks
+        global atomic_uint * done,          // a counter for each job of a dispatch, 0 before and after
+        int n_q, int n_kv, int n_head_kv, int n_split, float scale, int has_mask, int has_sinks
 ) {
     const int job   = get_group_id(0);
-    const int hk0   = (job0 + job) % n_head_kv;
-    const int row00 = (job0 + job) / n_head_kv*ROWS;
+    const int split = (job0 + job) % n_split;
+    const int hk0   = (job0 + job) / n_split % n_head_kv;
+    const int row00 = (job0 + job) / n_split / n_head_kv*ROWS;
     const int nrow  = n_q*GQA;
+
+    // keys of this split, whole tiles
+    const int per  = ((n_kv + KEYS - 1)/KEYS + n_split - 1)/n_split*KEYS;
+    const int key0 = split*per;
+    const int key1 = min(n_kv, key0 + per);
 
     q    += off_q;
     dst  += off_dst;
@@ -189,7 +200,7 @@ kernel void kernel_flash_attn_gmem(
         }
     }
 
-    for (int t = 0; t < n_kv; t += KEYS) {
+    for (int t = key0; t < key1; t += KEYS) {
         // scan: 4 keys per lane, bit j is set when any query sees key j
         {
             STEP_VARS(0);
@@ -466,26 +477,69 @@ kernel void kernel_flash_attn_gmem(
         FENCE();
     }
 
+    if (n_split > 1) {
+        const int t = n_kv;
+        STEP_VARS(9);
+        work_group_barrier(CLK_GLOBAL_MEM_FENCE, memory_scope_device);
+        if (get_local_id(0) == 0) {
+            global atomic_uint * count = done + job/n_split;
+            const uint seen = atomic_fetch_add_explicit(count, 1, memory_order_acq_rel, memory_scope_device);
+            if (seen == n_split - 1) {
+                atomic_store_explicit(count, 0, memory_order_relaxed, memory_scope_device);
+            }
+            s[VIS] = seen;
+        }
+        work_group_barrier(CLK_GLOBAL_MEM_FENCE, memory_scope_device);
+        if (s[VIS] != n_split - 1) {
+            return;
+        }
+    }
+
+    // merge the splits, exponents are relative to the largest row maximum
     {
         const int t = n_kv;
         STEP_VARS(9);
+        global const float * first = (global const float *)(scratch + (size_t) (job - split + zero)*SLOT);
         #pragma unroll 1
-        for (int c = sg; c < PARTS*VB; c += NSG) {
+        for (int c = sg; c < PARTS*VB && row0 + c/VB*PR < nrow; c += NSG) {
             const int cb   = c % VB;
             const int part = c / VB;
-            global const float4 * from = (global const float4 *)(sf + ACC) + c*8*SG + id;
-            const float16 x0 = (float16)(from[0*SG], from[1*SG], from[2*SG], from[3*SG]);
-            const float16 x1 = (float16)(from[4*SG], from[5*SG], from[6*SG], from[7*SG]);
+            float4 m = NEG;
+            #pragma unroll 1
+            for (int i = 0; i < n_split; ++i) {
+                m = max(m, vload4(part*SG + id, first + (size_t) i*SLOT + ST));
+            }
+            float4 z = 0.0f;
+            float4 x[8];
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                x[j] = 0.0f;
+            }
+            #pragma unroll 1
+            for (int i = 0; i < n_split; ++i) {
+                global const float * o = first + (size_t) i*SLOT;
+                const float4 w = native_exp(vload4(part*SG + id, o + ST) - m);
+                z += w*vload4((PARTS + part)*SG + id, o + ST);
+                global const float4 * from = (global const float4 *)(o + ACC) + c*8*SG + id;
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    x[j] += from[j*SG]*w;
+                }
+            }
+            const float16 x0 = (float16)(x[0], x[1], x[2], x[3]);
+            const float16 x1 = (float16)(x[4], x[5], x[6], x[7]);
             const float8 a[RL] = {
                 (float8)(x0.s048c, x1.s048c), (float8)(x0.s159d, x1.s159d), (float8)(x0.s26ae, x1.s26ae), (float8)(x0.s37bf, x1.s37bf),
             };
+            const float ms[RL] = { m.x, m.y, m.z, m.w };
+            const float zs[RL] = { z.x, z.y, z.z, z.w };
             #pragma unroll
             for (int i = 0; i < RL; ++i) {
                 const int row = row0 + part*PR + id*RL + i;
                 if (row < nrow) {
                     const int h = hk*GQA + row%GQA;
-                    const float m0 = sf[ST + part*PR + id*RL + i];
-                    float f = sf[ST + (PARTS + part)*PR + id*RL + i];
+                    const float m0 = ms[i];
+                    float f = zs[i];
                     float g = 1.0f;
                     if (has_sinks) {
                         const float sink = ((global const float *)(sinks + off_sinks))[h];
