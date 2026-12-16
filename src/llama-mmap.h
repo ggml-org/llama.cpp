@@ -57,7 +57,7 @@ struct llama_mmap {
     size_t size() const;
     void * addr() const;
 
-    // fault in [first, last) now and wait for the reads (Linux 5.14+, no-op elsewhere or with NUMA); false if not done
+    // fault in [first, last) now and wait for the reads; false if not done: before Linux 5.14, on other platforms, with NUMA
     bool populate(size_t first, size_t last);
 
     void unmap_fragment(size_t first, size_t last);

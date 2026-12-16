@@ -723,6 +723,11 @@ struct llama_mmap::impl {
             LLAMA_LOG_WARN("warning: posix_fadvise(.., POSIX_FADV_SEQUENTIAL) failed: %s\n",
                     strerror(errno));
         }
+#ifndef MADV_POPULATE_READ
+        // without MADV_POPULATE_READ (libc headers older than Linux 5.14), prefault the whole file as before
+        // MAP_POPULATE would fault in the lazy ranges too
+        if (prefetch && lazy_ranges.empty()) { flags |= MAP_POPULATE; }
+#endif
 #endif
         addr = mmap(NULL, file->size(), PROT_READ, flags, fd, 0);
         if (addr == MAP_FAILED) {
@@ -1200,7 +1205,7 @@ size_t llama_mem_available() {
         while (f >> key >> kib) {
             std::getline(f, unit);
             if (key == "MemAvailable:") {
-                avail = kib*1024;
+                avail = kib * 1024;
                 break;
             }
         }
@@ -1254,7 +1259,7 @@ size_t llama_mem_available() {
         return 0;
     }
     const size_t pages = (size_t) vm.free_count + vm.speculative_count + vm.external_page_count + vm.purgeable_count;
-    return pages*(size_t) sysconf(_SC_PAGESIZE);
+    return pages * (size_t) sysconf(_SC_PAGESIZE);
 #elif defined(_WIN32)
     MEMORYSTATUSEX st;
     st.dwLength = sizeof(st);

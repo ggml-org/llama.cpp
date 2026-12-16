@@ -254,12 +254,17 @@ static void check_mmap_populate(testing & t, const std::filesystem::path & path)
     // written pages are dirty until written back, and POSIX_FADV_DONTNEED keeps dirty pages
     fdatasync(file.file_id());
     posix_fadvise(file.file_id(), 0, 0, POSIX_FADV_DONTNEED);
+    const size_t page_size = sysconf(_SC_PAGESIZE);
+    const size_t n_pages   = (test_file_size + page_size - 1) / page_size;
+    if (resident_pages(mapping.addr(), test_file_size) == n_pages) {
+        t.skip("the test file stays in the page cache on this file system (tmpfs?)");
+        return;
+    }
     if (!mapping.populate(0, (size_t) -1)) {
         t.skip("MADV_POPULATE_READ is unavailable (kernel older than 5.14)");
         return;
     }
-    const size_t page_size = sysconf(_SC_PAGESIZE);
-    t.assert_equal("all pages resident", (test_file_size + page_size - 1) / page_size, resident_pages(mapping.addr(), test_file_size));
+    t.assert_equal("all pages resident", n_pages, resident_pages(mapping.addr(), test_file_size));
 #else
     t.assert_true("no populate", !mapping.populate(0, test_file_size));
 #endif
