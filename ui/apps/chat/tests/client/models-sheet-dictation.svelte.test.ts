@@ -1,15 +1,18 @@
 // Guards the phone model sheet's held-row menu: a model that hears offers to transcribe
-// dictation, as the desktop row's microphone does, and a model that cannot hear does not.
+// dictation, as the desktop row's microphone does, and a model that cannot hear does not. The
+// link loads the model when the conversation's own model cannot hear; unlinking the chosen one
+// gives its memory back, which the menu asks about first.
 
 import ModelsSelectorSheetWrapper from './components/ModelsSelectorSheetWrapper.svelte';
 import {
 	MODELS_SHEET_TEXT,
 	SETTINGS_KEYS,
 	VOICE_DICTATION_MODEL_LABEL,
+	VOICE_DICTATION_UNLINK_TEXT,
 	VOICE_TRANSCRIPTION_MODEL_AUTO
 } from '#lib/constants/index.ts';
 import { ServerRole, VoiceModelRole } from '#lib/enums/index.ts';
-import { serverStore, settingsStore, voiceStore } from '#lib/stores/index.ts';
+import { modelsStore, serverStore, settingsStore, voiceStore } from '#lib/stores/index.ts';
 import type { ModelItem } from '#lib/utils/index.ts';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { page } from 'vitest/browser';
@@ -62,7 +65,16 @@ function renderSheet() {
 	});
 }
 
-it('offers a model that hears for dictation, and picks it', async () => {
+it('offers a model that hears for dictation, picks it, and loads it', async () => {
+	// the conversation's own model cannot hear, so a dictation model is what its microphone needs
+	vi.spyOn(voiceStore, 'hasAudio').mockReturnValue(false);
+
+	const loaded: string[] = [];
+
+	vi.spyOn(modelsStore.status, 'load').mockImplementation(async (model) => {
+		loaded.push(model);
+	});
+
 	const screen = renderSheet();
 	const row = screen.getByRole('button', { name: /Voxtral/ });
 
@@ -75,6 +87,42 @@ it('offers a model that hears for dictation, and picks it', async () => {
 	await use.click();
 
 	expect(settingsStore.config[SETTINGS_KEYS.VOICE_TRANSCRIPTION_MODEL]).toBe(HEARS);
+	expect(loaded).toEqual([HEARS]);
+});
+
+it('asks before unlinking a loaded dictation model, and unloads it', async () => {
+	settingsStore.config = {
+		...settingsStore.config,
+		[SETTINGS_KEYS.VOICE_TRANSCRIPTION_MODEL]: HEARS
+	};
+	vi.spyOn(voiceStore, 'hasAudio').mockReturnValue(false);
+	vi.spyOn(voiceStore, 'isDictationModel').mockImplementation((model) => model === HEARS);
+	vi.spyOn(modelsStore, 'isModelLoaded').mockReturnValue(true);
+
+	const unloaded: string[] = [];
+
+	vi.spyOn(modelsStore.status, 'unload').mockImplementation(async (model) => {
+		unloaded.push(model);
+	});
+
+	const screen = renderSheet();
+	const row = screen.getByRole('button', { name: /Voxtral/ });
+
+	await expect.element(row).toBeVisible();
+	await hold(row.element() as HTMLElement);
+	// unlinking is what the menu offers; the confirm says what it frees
+	await page.getByRole('menuitem', { name: VOICE_DICTATION_MODEL_LABEL.unlink }).click();
+
+	await expect.poll(() => document.body.textContent).toContain(VOICE_DICTATION_UNLINK_TEXT.TITLE);
+	expect(settingsStore.config[SETTINGS_KEYS.VOICE_TRANSCRIPTION_MODEL]).toBe(HEARS);
+	expect(unloaded).toEqual([]);
+
+	await page.getByRole('button', { name: VOICE_DICTATION_UNLINK_TEXT.CONFIRM }).click();
+
+	expect(settingsStore.config[SETTINGS_KEYS.VOICE_TRANSCRIPTION_MODEL]).toBe(
+		VOICE_TRANSCRIPTION_MODEL_AUTO
+	);
+	expect(unloaded).toEqual([HEARS]);
 });
 
 it('does not offer a model that cannot hear', async () => {
@@ -102,7 +150,7 @@ it('hands the chosen model back to Automatic', async () => {
 
 	await expect.element(row).toBeVisible();
 	await hold(row.element() as HTMLElement);
-	await page.getByRole('menuitem', { name: VOICE_DICTATION_MODEL_LABEL.pickAutomatically }).click();
+	await page.getByRole('menuitem', { name: VOICE_DICTATION_MODEL_LABEL.unlink }).click();
 
 	expect(settingsStore.config[SETTINGS_KEYS.VOICE_TRANSCRIPTION_MODEL]).toBe(
 		VOICE_TRANSCRIPTION_MODEL_AUTO

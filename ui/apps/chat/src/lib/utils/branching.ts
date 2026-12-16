@@ -83,6 +83,10 @@ export function filterByLeafNodeId(
 		currentNode = nodeMap.get(currentNode.parent);
 	}
 
+	// root first, so messages of the same timestamp (results of parallel tool calls) keep their
+	// order through the stable sort below
+	result.reverse();
+
 	// Sort: system messages first, then by timestamp
 	result.sort((a, b) => {
 		if (a.role === MessageRole.SYSTEM && b.role !== MessageRole.SYSTEM) return -1;

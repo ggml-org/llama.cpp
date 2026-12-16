@@ -119,32 +119,60 @@ LLAMA_API ggml_backend_dev_t llama_model_get_device(const struct llama_model * m
 
 LLAMA_API llama_memory_breakdown llama_get_memory_breakdown(const struct llama_context * ctx);
 
+// the MoE cache layers that a device keeps in its compute buffer while only small ubatches run
+// Useful for testing purposes.
+struct llama_test_moe_cache_borrow_info {
+    int32_t  n_layers; // 0 if none
+    uint32_t n_tokens; // the ubatches of up to this many tokens keep them
+    int64_t  n_fill;   // times they were filled
+};
+
+LLAMA_API llama_test_moe_cache_borrow_info llama_test_get_moe_cache_borrow_info(const struct llama_context * ctx, ggml_backend_dev_t dev);
+
 LLAMA_API std::vector<ggml_tensor *> llama_memory_get_tensors(const llama_memory_t mem);
 
 // the backend buffers that a state write of this memory would touch - empty caches report none
 LLAMA_API std::vector<ggml_backend_buffer_t> llama_memory_get_buffers(const llama_memory_t mem);
 
+// sequence state layout and RoPE settings, independent of the tokens in the context
+// callers must also check the model weights and adapters
+LLAMA_API uint64_t llama_state_seq_compat_id(const llama_context * ctx);
+
 // Turn the KV cache attention rotation on or off for the contexts created from this model.
 // Useful for testing purposes.
 LLAMA_API void llama_model_set_attn_rot(struct llama_model * model, bool value);
 
-// Marks the entries that a decision head (clef, vllm-decision2) reads, the default is 0
-// See https://github.com/ggml-org/llama.cpp/pull/29831 for details
-// A run of entries with the same value is one span, spans must be separated by entries with value 0
-// An option belongs to the last question before it
-enum llama_decision_order {
-    LLAMA_DECISION_ORDER_NONE            = 0, // not read by the head
-    LLAMA_DECISION_ORDER_QUESTION_NOUL   = 1, // text of a question
-    LLAMA_DECISION_ORDER_QUESTION_CHOICE = 2,
-    LLAMA_DECISION_ORDER_QUESTION_SCORE  = 3,
-    LLAMA_DECISION_ORDER_OPTION          = 4, // text of an option
-};
-// The embeddings output has one value per entry: row i is the score of option i
-LLAMA_API bool llama_batch_ext_set_decision_order(struct llama_batch_ext * batch, int32_t idx, enum llama_decision_order order);
+// span id of an entry, 0 (default) = no span
+// a span is one run of entries in one sequence, a batch with spans must fit in one ubatch
+// with mean, cls or last pooling, each span is pooled instead of each sequence
+// note: spans cannot overlap
+// to pool overlapping or disjoint ranges, cut them into spans, then join the results:
+//   mean       = sum(n_tokens(span) * mean(span)) / sum(n_tokens(span)), before normalization
+//   cls / last = result of the first / last span
+LLAMA_API bool llama_batch_ext_set_pool_span(struct llama_batch_ext * batch, int32_t idx, int32_t span);
 
-// Questions packed after a shared state in one sequence, contexts without memory only
-// 0 (default) is the state, k > 0 the k-th question; full attention layers hide other questions from a question
-LLAMA_API bool llama_batch_ext_set_decision_group(struct llama_batch_ext * batch, int32_t idx, int32_t group);
+// role of a span, read by a decision head (clef, vllm-decision2)
+// See https://github.com/ggml-org/llama.cpp/pull/29831 for details
+// An option belongs to the last question before it
+enum llama_pool_span_type {
+    LLAMA_POOL_SPAN_TYPE_DEFAULT                  = 0, // pooled with the context pooling type
+    LLAMA_POOL_SPAN_TYPE_DECISION_QUESTION_NOUL   = 1, // text of a question
+    LLAMA_POOL_SPAN_TYPE_DECISION_QUESTION_CHOICE = 2,
+    LLAMA_POOL_SPAN_TYPE_DECISION_QUESTION_SCORE  = 3,
+    LLAMA_POOL_SPAN_TYPE_DECISION_OPTION          = 4, // text of an option
+};
+LLAMA_API bool llama_batch_ext_set_pool_span_type(struct llama_batch_ext * batch, int32_t span, enum llama_pool_span_type type);
+
+// result of a span of the last batch, nullptr if none
+// n_embd_out pooled values, or 1 score for an option span of a decision head
+LLAMA_API float * llama_get_embeddings_pool_span(struct llama_context * ctx, int32_t span);
+
+// max spans accepted in one ubatch: 64 when pooling, 1024 for decision heads
+LLAMA_API uint32_t llama_n_spans_max(const struct llama_context * ctx);
+
+// entries packed after a shared prefix in one sequence, contexts without memory only
+// 0 (default) is seen by all, scope k > 0 is hidden from other scopes in full attn layers
+LLAMA_API bool llama_batch_ext_set_attn_scope(struct llama_batch_ext * batch, int32_t idx, int32_t scope);
 
 // Label of option i of a decision model ("<arch>.decision.labels"), nullptr past the last one
 LLAMA_API const char * llama_model_decision_label(const struct llama_model * model, uint32_t i);

@@ -81,18 +81,23 @@ class TestDoryConversion(unittest.TestCase):
             "backbone.layers.1.mixer.suv_up": torch.ones(256),
             "lm_head.logit_scale": torch.ones(32),
         }
+
+        def scale_types(path, ftype):
+            # Release the mapped input before Windows removes the temporary directory.
+            model = self.make_model(path, config(), ftype, tensors)
+            model.prepare_tensors()
+            return {name: info.dtype for name, info in model.gguf_writer.tensors[0].items()}
+
         for ftype, dtype in ((gguf.LlamaFileType.MOSTLY_BF16, gguf.GGMLQuantizationType.BF16),
                              (gguf.LlamaFileType.MOSTLY_F16, gguf.GGMLQuantizationType.F16),
                              (gguf.LlamaFileType.ALL_F32, gguf.GGMLQuantizationType.F32),
                              (gguf.LlamaFileType.MOSTLY_Q8_0, gguf.GGMLQuantizationType.F32)):
             with self.subTest(ftype=ftype), tempfile.TemporaryDirectory() as directory:
-                model = self.make_model(Path(directory), config(), ftype, tensors)
-                model.prepare_tensors()
-                stored = model.gguf_writer.tensors[0]
+                stored = scale_types(Path(directory), ftype)
                 self.assertEqual(set(stored), {"blk.0.residual_alpha.weight", "blk.0.attn_qk_scale.weight",
                                                "blk.0.attn_gate_scale.weight", "blk.1.ffn_gate_scale.weight",
                                                "blk.1.ffn_up_scale.weight", "output_scale.weight"})
-                self.assertTrue(all(info.dtype == dtype for info in stored.values()))
+                self.assertTrue(all(actual == dtype for actual in stored.values()))
 
 
 if __name__ == "__main__":

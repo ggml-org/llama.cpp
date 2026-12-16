@@ -473,7 +473,8 @@ static ggml_type fallback_type_for(const ggml_type target_type) {
         case GGML_TYPE_Q2_K:
         case GGML_TYPE_Q3_K:
         case GGML_TYPE_TQ1_0:
-        case GGML_TYPE_TQ2_0:  return GGML_TYPE_Q4_0;
+        case GGML_TYPE_TQ2_0:
+        case GGML_TYPE_PTQ1_0: return GGML_TYPE_Q4_0;
         case GGML_TYPE_Q4_K:   return GGML_TYPE_Q5_0;
         case GGML_TYPE_Q5_K:   return GGML_TYPE_Q5_1;
         case GGML_TYPE_Q6_K:   return GGML_TYPE_Q8_0;
@@ -528,7 +529,13 @@ static ggml_type llama_tensor_get_type_impl(quantize_state_impl & qs, ggml_type 
         if (n_expert > 1) {
             // Experts may not be consecutive and simply dividing i_ffn_down by n_expert does not work,
             // so we need to parse the tensor name
-            if (sscanf(tname, "blk.%d.", &i_layer) != 1) { throw std::runtime_error(format("Failed to determine layer for tensor %s", tname)); }
+            if (sscanf(tname, "blk.%d.", &i_layer) != 1) {
+                // the blocks of a decision head use their own numbering, block N is treated like backbone layer N
+                if (sscanf(tname, "dec.blk.%d.", &i_layer) == 1) {
+                    return std::make_pair(i_layer, n_layer);
+                }
+                throw std::runtime_error(format("Failed to determine layer for tensor %s", tname));
+            }
             if (i_layer < 0 || i_layer >= n_layer) { throw std::runtime_error(format("Bad layer %d for tensor %s. Must be in [0, %d)", i_layer, tname, n_layer)); }
         }
 
@@ -612,7 +619,8 @@ static ggml_type llama_tensor_get_type_impl(quantize_state_impl & qs, ggml_type 
             else if (ftype == LLAMA_FTYPE_MOSTLY_IQ3_XXS) {
                 new_type = GGML_TYPE_IQ3_S;
             }
-            else if (ftype == LLAMA_FTYPE_MOSTLY_TQ1_0 || ftype == LLAMA_FTYPE_MOSTLY_TQ2_0 || ftype == LLAMA_FTYPE_MOSTLY_Q2_0) {
+            else if (ftype == LLAMA_FTYPE_MOSTLY_TQ1_0 || ftype == LLAMA_FTYPE_MOSTLY_TQ2_0 || ftype == LLAMA_FTYPE_MOSTLY_Q2_0 ||
+                     ftype == LLAMA_FTYPE_MOSTLY_PTQ1_0) {
                 new_type = GGML_TYPE_Q4_K;
             }
         }
@@ -3177,6 +3185,7 @@ ggml_type llama_ftype_get_default_type(const llama_ftype ftype) {
         // Ternary quants
         case LLAMA_FTYPE_MOSTLY_TQ1_0:   return GGML_TYPE_TQ1_0;
         case LLAMA_FTYPE_MOSTLY_TQ2_0:   return GGML_TYPE_TQ2_0;
+        case LLAMA_FTYPE_MOSTLY_PTQ1_0:  return GGML_TYPE_PTQ1_0;
         // Lattice and Non-linear quants
         case LLAMA_FTYPE_MOSTLY_IQ2_XXS: return GGML_TYPE_IQ2_XXS;
         case LLAMA_FTYPE_MOSTLY_IQ2_XS:  return GGML_TYPE_IQ2_XS;

@@ -14,6 +14,9 @@ ExtraQuantType ggml_openvino_get_npu_requant_type() {
     if (policy == "channel-wise") {
         return ExtraQuantType::Q4_0_C;
     }
+    if (policy == "int8") {
+        return ExtraQuantType::Q8_0_C;
+    }
     GGML_ABORT("Unknown GGML_OPENVINO_NPU_REQUANT_POLICY: %s", policy.c_str());
 }
 
@@ -48,7 +51,23 @@ std::optional<ExtraQuantType> ggml_openvino_npu_token_embd_requant_type(const gg
     return type;
 }
 
+bool ggml_openvino_npu_keeps_q8_0() {
+    return ggml_openvino_getenv_str("GGML_OPENVINO_NPU_REQUANT_POLICY") == nullptr ||
+           ggml_openvino_get_npu_requant_type() == ExtraQuantType::Q8_0_C;
+}
+
 std::optional<ExtraQuantType> ggml_openvino_npu_weight_requant_type(const ggml_tensor * tensor) {
+    // The NPU compiler rejects a per-channel quantized weight with fewer than 16 output channels ("Number of scales
+    // '16' in per-axis quantized type do not match the quantized dimension size '2'"). Such weights are small
+    // classifier heads (a reranker's cls.output), so keep them in f16.
+    if (tensor->ne[1] < 16) {
+        return ExtraQuantType::F16;
+    }
+    // Q8_0 weights keep 8 bits (channel-wise) unless a 4-bit policy is set: at 4 bits, embedding models lose the
+    // accuracy their Q8_0 files are chosen for.
+    if (tensor->type == GGML_TYPE_Q8_0 && ggml_openvino_npu_keeps_q8_0()) {
+        return ExtraQuantType::Q8_0_C;
+    }
     const ExtraQuantType type = ggml_openvino_get_npu_requant_type();
     // a group must fit within a row
     if (type == ExtraQuantType::Q4_0_128 && tensor->ne[0] % 128 != 0) {

@@ -556,8 +556,23 @@ value for_statement::execute_impl(context & ctx) const {
         iterable_val = mk_val<value_array>();
     }
 
-    if (!is_val<value_array>(iterable_val) && !is_val<value_object>(iterable_val)) {
+    if (!is_val<value_array>(iterable_val) && !is_val<value_object>(iterable_val) && !is_val<value_string>(iterable_val)) {
         throw std::runtime_error("Expected iterable or object type in for loop: got " + iterable_val->type());
+    }
+
+    if (is_val<value_string>(iterable_val)) {
+        // FIXME: byte-based iteration splits UTF-8 codepoints in multibyte strings
+        // iterable_val is rebound below, so hold an explicit reference to the source
+        const value str_owner = iterable_val;
+        const auto * str_val = cast_val<value_string>(str_owner);
+        std::vector<value> chars;
+        chars.reserve(str_val->val_str.length());
+        for (size_t i = 0; i < str_val->val_str.length(); ++i) {
+            if (auto byte = str_val->val_str.byte_at(i)) {
+                chars.push_back(mk_val<value_string>(std::string(1, *byte)));
+            }
+        }
+        iterable_val = mk_val<value_array>(std::move(chars));
     }
 
     std::vector<value> items;
@@ -970,6 +985,7 @@ value member_expression::execute_impl(context & ctx) const {
                     val = arr->as_array().at(static_cast<size_t>(index));
                 }
             } else { // value_string
+                // FIXME: byte-based indexing splits UTF-8 codepoints in multibyte strings
                 const auto * str = cast_val<value_string>(object);
                 const auto len = str->val_str.length();
                 if (index < 0) {

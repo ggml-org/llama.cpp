@@ -1213,7 +1213,7 @@ bool is_path_within_base(const std::string &resolved_path,
 FileStat::FileStat(const std::string &path) {
 #if defined(_WIN32)
   auto wpath = u8string_to_wstring(path.c_str());
-  ret_ = _wstat(wpath.c_str(), &st_);
+  ret_ = _wstat64(wpath.c_str(), &st_);
 #else
   ret_ = stat(path.c_str(), &st_);
 #endif
@@ -3638,6 +3638,8 @@ bool gzip_decompressor::decompress(const char *data, size_t data_length,
                                           Callback callback) {
   assert(is_valid_);
 
+  if (state_ == State::Ignoring) { return true; }
+
   auto ret = Z_OK;
 
   do {
@@ -3656,6 +3658,37 @@ bool gzip_decompressor::decompress(const char *data, size_t data_length,
       strm_.avail_out = static_cast<uInt>(buff.size());
       strm_.next_out = reinterpret_cast<Bytef *>(buff.data());
 
+      if (state_ != State::Inflating) {
+        static const Bytef id[] = {0x1f, 0x8b};
+        auto i = state_ == State::MemberEnded ? 0 : 1;
+        if (*strm_.next_in != id[i]) {
+          state_ = State::Ignoring;
+          return true;
+        }
+        strm_.next_in++;
+        strm_.avail_in--;
+        if (i == 0) {
+          state_ = State::SawId1;
+          continue;
+        }
+
+        // The ID bytes may have come split across calls, so feed them from id
+        inflateReset(&strm_);
+        auto next_in = strm_.next_in;
+        auto avail_in = strm_.avail_in;
+        strm_.next_in = const_cast<Bytef *>(id);
+        strm_.avail_in = sizeof(id);
+        ret = inflate(&strm_, Z_NO_FLUSH);
+        strm_.next_in = next_in;
+        strm_.avail_in = avail_in;
+        state_ = State::Inflating;
+        if (ret != Z_OK) {
+          inflateEnd(&strm_);
+          return false;
+        }
+        continue;
+      }
+
       ret = inflate(&strm_, Z_NO_FLUSH);
 
       assert(ret != Z_STREAM_ERROR);
@@ -3667,6 +3700,11 @@ bool gzip_decompressor::decompress(const char *data, size_t data_length,
 
       if (!callback(buff.data(), buff.size() - strm_.avail_out)) {
         return false;
+      }
+
+      if (ret == Z_STREAM_END) {
+        state_ = State::MemberEnded;
+        ret = Z_OK;
       }
     }
 
@@ -3979,7 +4017,8 @@ void erase_invalid_fields(Headers &headers) {
   }
 }
 
-bool read_headers(Stream &strm, Headers &headers) {
+bool read_headers(Stream &strm, Headers &headers,
+                         size_t max_field_length) {
   const auto bufsiz = 2048;
   char buf[bufsiz];
   stream_line_reader line_reader(strm, buf, bufsiz);
@@ -4004,7 +4043,7 @@ bool read_headers(Stream &strm, Headers &headers) {
 #endif
     }
 
-    if (line_reader.size() > CPPHTTPLIB_HEADER_MAX_LENGTH) { return false; }
+    if (line_reader.size() > max_field_length) { return false; }
 
     // Check header count limit
     if (header_count >= CPPHTTPLIB_HEADER_MAX_COUNT) { return false; }
@@ -4089,7 +4128,7 @@ bool read_response_head(Stream &strm, int &status, Headers &headers) {
   if (!parse_status_line(line_reader.ptr(), version, status, reason)) {
     return true;
   }
-  return read_headers(strm, headers);
+  return read_headers(strm, headers, CPPHTTPLIB_RESPONSE_HEADER_MAX_LENGTH);
 }
 
 bool
@@ -5264,14 +5303,17 @@ public:
 
               it = params.find("filename*");
               if (it != params.end()) {
-                // RFC 5987: only UTF-8 encoding is allowed
+                // RFC 8187: UTF-8'[language]'value-chars
                 const auto &val = it->second;
-                constexpr const char utf8_prefix[] = "UTF-8''";
+                constexpr const char utf8_prefix[] = "UTF-8'";
                 constexpr size_t prefix_len = str_len(utf8_prefix);
-                if (val.size() > prefix_len &&
-                    start_with_case_ignore(val, utf8_prefix)) {
+                const auto value_pos = start_with_case_ignore(val, utf8_prefix)
+                                           ? val.find('\'', prefix_len)
+                                           : std::string::npos;
+                if (value_pos != std::string::npos &&
+                    value_pos + 1 < val.size()) {
                   file_.filename = decode_path_component(
-                      val.substr(prefix_len)); // override...
+                      val.substr(value_pos + 1)); // override...
                 } else {
                   is_valid_ = false;
                   return false;
@@ -5749,7 +5791,7 @@ bool range_error(Request &req, Response &res) {
     ssize_t content_len = static_cast<ssize_t>(
         res.content_length_ ? res.content_length_ : res.body.size());
 
-    std::vector<std::pair<ssize_t, ssize_t>> processed_ranges;
+    Ranges satisfiable_ranges;
     size_t overwrapping_count = 0;
 
     // NOTE: The following Range check is based on '14.2. Range' in RFC 9110
@@ -5762,7 +5804,9 @@ bool range_error(Request &req, Response &res) {
       return true;
     }
 
-    for (auto &r : req.ranges) {
+    satisfiable_ranges.reserve(req.ranges.size());
+
+    for (auto r : req.ranges) {
       auto &first_pos = r.first;
       auto &last_pos = r.second;
 
@@ -5791,24 +5835,27 @@ bool range_error(Request &req, Response &res) {
         last_pos = content_len - 1;
       }
 
-      // Range must be within content length
+      // Skip an unsatisfiable range (RFC 9110 14.1.1)
       if (!(0 <= first_pos && first_pos <= last_pos &&
             last_pos <= content_len - 1)) {
-        return true;
+        continue;
       }
 
       // Request must not have more than two overlapping ranges
-      for (const auto &processed_range : processed_ranges) {
-        if (!(last_pos < processed_range.first ||
-              first_pos > processed_range.second)) {
+      for (const auto &prev : satisfiable_ranges) {
+        if (!(last_pos < prev.first || first_pos > prev.second)) {
           overwrapping_count++;
           if (overwrapping_count > 2) { return true; }
           break; // Only count once per range
         }
       }
 
-      processed_ranges.emplace_back(first_pos, last_pos);
+      satisfiable_ranges.push_back(r);
     }
+
+    // 416 only when no range is satisfiable (RFC 9110 15.5.17)
+    if (satisfiable_ranges.empty()) { return true; }
+    req.ranges = std::move(satisfiable_ranges);
 
     // After validation, coalesce overlapping ranges as per RFC 9110
     coalesce_ranges(req.ranges, static_cast<size_t>(content_len));
@@ -10391,9 +10438,9 @@ bool Server::check_if_range(Request &req, const std::string &etag,
         // Weak ETags are not valid for If-Range (RFC 9110 Section 13.1.5)
         return false;
       } else {
-        // HTTP-date comparison
+        // HTTP-date must exactly match Last-Modified (RFC 9110 Section 13.1.5)
         auto t = detail::parse_http_date(val);
-        return (t != static_cast<time_t>(-1) && mtime <= t);
+        return (t != static_cast<time_t>(-1) && mtime == t);
       }
     };
 
@@ -10798,8 +10845,9 @@ void Server::apply_ranges(const Request &req, Response &res,
                    "multipart/byteranges; boundary=" + boundary);
   }
 
-  auto type =
-      compress_ ? detail::encoding_type(req, res) : detail::EncodingType::None;
+  auto type = compress_ && !detail::is_partial_content(req, res)
+                  ? detail::encoding_type(req, res)
+                  : detail::EncodingType::None;
 
   if (res.body.empty()) {
     if (res.content_length_ > 0 && req.ranges.size() == 1 &&
@@ -10971,7 +11019,7 @@ Server::process_request(Stream &strm, const std::string &remote_addr,
   }
 
   // Request headers
-  if (!detail::read_headers(strm, req.headers)) {
+  if (!detail::read_headers(strm, req.headers, CPPHTTPLIB_HEADER_MAX_LENGTH)) {
     connection_closed = true;
     res.status = StatusCode::BadRequest_400;
     output_error_log(Error::InvalidHeaders, &req);
@@ -11775,7 +11823,10 @@ bool ClientImpl::read_response_line(Stream &strm, const Request &req,
       return false;
     }
     Headers interim_headers;
-    if (!detail::read_headers(strm, interim_headers)) { return false; }
+    if (!detail::read_headers(strm, interim_headers,
+                              CPPHTTPLIB_RESPONSE_HEADER_MAX_LENGTH)) {
+      return false;
+    }
     if (!line_reader.getline()) { return false; } // next response line
 
     if (!detail::parse_status_line(line_reader.ptr(), res.version, res.status,
@@ -12065,7 +12116,8 @@ ClientImpl::StreamHandle ClientImpl::open_stream_(Request &req) {
   }
 
   if (!read_response_line(strm, req, *handle.response) ||
-      !detail::read_headers(strm, handle.response->headers)) {
+      !detail::read_headers(strm, handle.response->headers,
+                            CPPHTTPLIB_RESPONSE_HEADER_MAX_LENGTH)) {
     handle.error = Error::Read;
     handle.response.reset();
     return handle;
@@ -12156,6 +12208,14 @@ ssize_t ClientImpl::StreamHandle::read_with_decompression(char *buf,
   constexpr size_t kDecompressionBufferSize = 8192;
   char compressed_buf[kDecompressionBufferSize];
 
+  auto limit = body_reader_.payload_max_length;
+  auto counted = decompressed_bytes_read_;
+  if (limit == 0) {
+    // The stream is unbounded, but one read holds all it inflates at once
+    limit = CPPHTTPLIB_PAYLOAD_MAX_LENGTH;
+    counted = 0;
+  }
+
   while (true) {
     auto n = detail::read_body_content(stream_, body_reader_, compressed_buf,
                                        sizeof(compressed_buf));
@@ -12167,10 +12227,7 @@ ssize_t ClientImpl::StreamHandle::read_with_decompression(char *buf,
         compressed_buf, static_cast<size_t>(n),
         [&](const char *data, size_t data_len) {
           decompress_buffer_.append(data, data_len);
-          auto limit = body_reader_.payload_max_length;
-          exceeded =
-              limit > 0 &&
-              decompressed_bytes_read_ + decompress_buffer_.size() > limit;
+          exceeded = limit > 0 && counted + decompress_buffer_.size() > limit;
           return !exceeded;
         });
 
@@ -12480,10 +12537,12 @@ bool ClientImpl::redirect(Request &req, Response &res, Error &error) {
 
   auto path = std::move(next_path) + next_query;
 
-  // A Unix socket client sends "Host: localhost", so a Location naming
-  // localhost names this client too.
-  auto is_same_host = next_host == host_ ||
-                      (address_family_ == AF_UNIX && next_host == "localhost");
+  // Host names are case-insensitive (RFC 3986 3.2.2). A Unix socket client
+  // sends "Host: localhost", so a Location naming localhost names this client
+  // too.
+  auto is_same_host = detail::case_ignore::equal(next_host, host_) ||
+                      (address_family_ == AF_UNIX &&
+                       detail::case_ignore::equal(next_host, "localhost"));
 
   // Same host redirect - use current client
   if (next_scheme == scheme && is_same_host && next_port == port_) {
@@ -13099,7 +13158,8 @@ bool ClientImpl::process_request(Stream &strm, Request &req,
   // When using Expect: 100-continue, don't auto-skip `100 Continue` response
   if ((!status_line_read &&
        !read_response_line(strm, req, res, !expect_100_continue)) ||
-      !detail::read_headers(strm, res.headers)) {
+      !detail::read_headers(strm, res.headers,
+                            CPPHTTPLIB_RESPONSE_HEADER_MAX_LENGTH)) {
     if (write_request_success) { error = Error::Read; }
     return false;
   }
@@ -13116,7 +13176,8 @@ bool ClientImpl::process_request(Stream &strm, Request &req,
       res.headers.clear();
       res.body.clear();
       if (!read_response_line(strm, req, res) ||
-          !detail::read_headers(strm, res.headers)) {
+          !detail::read_headers(strm, res.headers,
+                                CPPHTTPLIB_RESPONSE_HEADER_MAX_LENGTH)) {
         error = Error::Read;
         return false;
       }

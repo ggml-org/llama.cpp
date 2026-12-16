@@ -674,8 +674,8 @@ static void flash_attn_ext_f16_one_chunk_inner_vlen1024_vf16_mrow(float **      
     char *       kv_tile_buffer       = (char *) (qv_buffer + QLEN * DK);
 
     {
-        vfloat16m2_t VKQ16_v = __riscv_vfmv_v_f_f16m2(0.0f, DV);
-        for (int64_t i = 0; i < QLEN; ++i) {
+        vfloat16m2_t VKQ16_v = __riscv_vfmv_v_f_f16m2(static_cast<_Float16>(0.0f), DV);
+        for (size_t i = 0; i < QLEN; ++i) {
             __riscv_vse16_v_f16m2(kq16_buffer + i * DV, VKQ16_v, DV);
             vfloat16m2_t Q_q_v = __riscv_vfncvt_f_f_w_f16m2(__riscv_vle32_v_f32m4(pq[i], DK), DK);
             __riscv_vse16_v_f16m2(qv_buffer + i * DK, Q_q_v, DK);
@@ -766,7 +766,7 @@ static void flash_attn_ext_f16_one_chunk_inner_vlen1024_vf16_mrow(float **      
                     __riscv_vse32_v_f32m2(kq_tile_buffer + 1 * ic_tile_step, qk_acc1, qk_vl);
                 }
 
-                for (int i = 0; i < QLEN; ++i) {
+                for (size_t i = 0; i < QLEN; ++i) {
                     float *     row_ptr = kq_tile_buffer + i * ic_tile_step;
                     const float tile_max =
                         rvv_softcap_add_max_inplace_f32(row_ptr, mv_tile_pack, ic_step, logit_softcap);
@@ -845,7 +845,7 @@ static void flash_attn_ext_f16_one_chunk_inner_vlen1024_vf16_mrow(float **      
                 continue;
             }
 
-            for (int i = 0; i < QLEN; ++i) {
+            for (size_t i = 0; i < QLEN; ++i) {
                 vfloat16m2_t Q_q_v    = __riscv_vle16_v_f16m2(qv_buffer + i * DK, DK);
                 vfloat32m4_t qk_acc_v = __riscv_vfwmul_vv_f32m4(k_data_v, Q_q_v, DK);
                 float        s        = reduce_sum_f32m4_vlen1024(qk_acc_v, DK);
@@ -867,19 +867,19 @@ static void flash_attn_ext_f16_one_chunk_inner_vlen1024_vf16_mrow(float **      
                     ms   = expf(Mold - M[i]);
 
                     // V = V*expf(Mold - M)
-                    VKQ16_v = __riscv_vfmul_vf_f16m2(VKQ16_v, ms, DV);
+                    VKQ16_v = __riscv_vfmul_vf_f16m2(VKQ16_v, static_cast<_Float16>(ms), DV);
                 } else {
                     // no new maximum, ms == 1.0f, vs != 1.0f
                     vs = expf(s - M[i]);
                 }
-                VKQ16_v = __riscv_vfmacc_vf_f16m2(VKQ16_v, vs, v_data_v, DV);
+                VKQ16_v = __riscv_vfmacc_vf_f16m2(VKQ16_v, static_cast<_Float16>(vs), v_data_v, DV);
                 __riscv_vse16_v_f16m2(kq16_buffer + i * DV, VKQ16_v, DV);
                 S[i] = S[i] * ms + vs;  // scale and increment sum with partial sum
             }
         }
     }
 
-    for (int i = 0; i < QLEN; ++i) {
+    for (size_t i = 0; i < QLEN; ++i) {
         vfloat16m2_t VKQ16_v = __riscv_vle16_v_f16m2(kq16_buffer + i * DV, DV);
         vfloat32m4_t VKQ32_v = __riscv_vfwcvt_f_f_v_f32m4(VKQ16_v, DV);
 
@@ -929,7 +929,7 @@ static void flash_attn_ext_f16_one_chunk_inner_vlen1024_vf16_m1(const float *   
     float S = 0.0f;       // sum
     float M = -INFINITY;  // maximum KQ value
 
-    vfloat16m2_t VKQ16_v = __riscv_vfmv_v_f_f16m2(0.0f, DV);
+    vfloat16m2_t VKQ16_v = __riscv_vfmv_v_f_f16m2(static_cast<_Float16>(0.0f), DV);
 
     vfloat16m2_t Q_q_v = __riscv_vfncvt_f_f_w_f16m2(__riscv_vle32_v_f32m4(pq, DK), DK);
 
@@ -969,13 +969,13 @@ static void flash_attn_ext_f16_one_chunk_inner_vlen1024_vf16_m1(const float *   
             ms = expf(Mold - M);
 
             // V = V*expf(Mold - M)
-            VKQ16_v = __riscv_vfmul_vf_f16m2(VKQ16_v, ms, DV);
+            VKQ16_v = __riscv_vfmul_vf_f16m2(VKQ16_v, static_cast<_Float16>(ms), DV);
         } else {
             // no new maximum, ms == 1.0f, vs != 1.0f
             vs = expf(s - M);
         }
 
-        VKQ16_v = __riscv_vfmacc_vf_f16m2(VKQ16_v, vs, v_data_v, DV);
+        VKQ16_v = __riscv_vfmacc_vf_f16m2(VKQ16_v, static_cast<_Float16>(vs), v_data_v, DV);
 
         S = S * ms + vs;  // scale and increment sum with partial sum
     }
@@ -1141,7 +1141,6 @@ void forward_flash_attn_ext_f16_one_chunk_vlen1024_vf16(const ggml_compute_param
 
     const int64_t DK = nek0;
     const int64_t DV = nev0;
-    const int64_t N  = neq1;
 
     GGML_ASSERT(flash_attn_ext_supported_shape_vlen1024_vf16(DK, DV));
 
@@ -1154,9 +1153,12 @@ void forward_flash_attn_ext_f16_one_chunk_vlen1024_vf16(const ggml_compute_param
 
     // parallelize by q rows using ggml_vec_dot_f32
 
-    float scale         = *((float *) dst->op_params + 0);
-    float max_bias      = *((float *) dst->op_params + 1);
-    float logit_softcap = *((float *) dst->op_params + 2);
+    float scale         = 0.0f;
+    float max_bias      = 0.0f;
+    float logit_softcap = 0.0f;
+    memcpy(&scale, &dst->op_params[0], sizeof(float));
+    memcpy(&max_bias, &dst->op_params[1], sizeof(float));
+    memcpy(&logit_softcap, &dst->op_params[2], sizeof(float));
 
     if (logit_softcap != 0) {
         scale /= logit_softcap;
@@ -1168,9 +1170,8 @@ void forward_flash_attn_ext_f16_one_chunk_vlen1024_vf16(const ggml_compute_param
     const float m0 = powf(2.0f, -(max_bias) / n_head_log2);
     const float m1 = powf(2.0f, -(max_bias / 2.0f) / n_head_log2);
 
-    const int KV_row_size = DK * sizeof(_Float16) + DV * sizeof(_Float16);
+    const size_t KV_row_size = DK * sizeof(_Float16) + DV * sizeof(_Float16);
 
-    int ith     = params->ith;
     int ir_step = 1;
     for (int ir = ir0; ir < ir1; ir += ir_step) {
         // q indices
@@ -1640,7 +1641,8 @@ void forward_rms_norm_f32(ggml_compute_params * params, ggml_tensor * op) {
 
     GGML_TENSOR_UNARY_OP_LOCALS
 
-    float epsilon = *((float *) dst->op_params);
+    float epsilon = 0.0f;
+    memcpy(&epsilon, dst->op_params, sizeof(float));
 
     GGML_ASSERT(epsilon > 0.0f);
 
@@ -1770,7 +1772,7 @@ void quantize_a_nrow_i8_hp_ref(size_t blk_len, const float * a_ptr, size_t count
 
         _Float16 * scale_avg_ptr =
             reinterpret_cast<_Float16 *>(quant_a_ptr + a_nrow_block_stride - sizeof(_Float16) * MB_ROWS);
-        scale_avg_ptr[0] = scale_avg;
+        scale_avg_ptr[0] = static_cast<_Float16>(scale_avg);
 
         for (size_t kk = 0; kk < subblk_count; kk++) {
             uint8_t *  a_subblk_base = quant_a_ptr + kk * a_subblk_stride;
@@ -1800,7 +1802,7 @@ template <size_t MB_ROWS>
 void quantize_a_nrow_i8k_ref(size_t blk_len, const float * a_ptr, size_t count_k, uint8_t * quant_a_ptr) {
     int64_t a_blk_stride        = q8k_blk_size(256);
     int64_t a_nrow_block_stride = a_blk_stride * MB_ROWS;
-    int64_t a_sum_size          = 256 / 16;
+    size_t  a_sum_size          = 256 / 16;
 
     for (size_t k = 0; k < count_k; k += blk_len, quant_a_ptr += a_nrow_block_stride) {
         float *   scale_a_ptr = reinterpret_cast<float *>(quant_a_ptr);
@@ -1809,13 +1811,11 @@ void quantize_a_nrow_i8k_ref(size_t blk_len, const float * a_ptr, size_t count_k
             reinterpret_cast<int8_t *>(quant_a_ptr + sizeof(float) * MB_ROWS + sizeof(int16_t) * a_sum_size * MB_ROWS);
 
         for (size_t row = 0; row < MB_ROWS; row++) {
-            float max_a     = 0.0f;
             float max_abs_a = 0.0f;
             for (size_t bk = 0; bk < blk_len; bk++) {
                 float ax = std::abs(a_ptr[row * count_k + k + bk]);
                 if (ax > max_abs_a) {
                     max_abs_a = ax;
-                    max_a     = a_ptr[row * count_k + k + bk];
                 }
             }
 
@@ -2540,7 +2540,8 @@ void forward_norm_f32(ggml_compute_params * params, ggml_tensor * op) {
 
     GGML_TENSOR_UNARY_OP_LOCALS
 
-    float epsilon = *((float *) dst->op_params);
+    float epsilon = 0.0f;
+    memcpy(&epsilon, dst->op_params, sizeof(float));
 
     GGML_ASSERT(epsilon > 0.0f);
 
@@ -2917,7 +2918,7 @@ template <typename T> void forward_sum_rows(const ggml_compute_params * params, 
             GGML_ABORT("fatal error");
         }
 
-        dst_row[0] = row_sum;
+        dst_row[0] = static_cast<T>(row_sum);
     }
 }
 
