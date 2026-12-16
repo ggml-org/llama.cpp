@@ -44,7 +44,7 @@ concurrency:
 
 jobs:
   check-release:
-    runs-on: ubuntu-slim
+    runs-on: ubuntu-latest
 
     permissions:
       contents: write

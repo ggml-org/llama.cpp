@@ -1,3 +1,4 @@
+#include "common-context.cuh"
 #include "moe-weighted-reduction.cuh"
 #include "convert.cuh"
 

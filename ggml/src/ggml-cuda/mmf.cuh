@@ -1,5 +1,9 @@
 #pragma once
 
+#include "common-arch.cuh"
+#include "common-context.cuh"
+#include "common-fastdiv.cuh"
+
 #include "mm.cuh"
 #include "mma.cuh"
 #include "mmid.cuh"

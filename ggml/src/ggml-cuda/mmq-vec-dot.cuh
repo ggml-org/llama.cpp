@@ -1,5 +1,7 @@
 #pragma once
 
+#include "common-math.cuh"
+
 #include "mmq-config.cuh"
 #include "vecdotq.cuh"
 #include "mma.cuh"

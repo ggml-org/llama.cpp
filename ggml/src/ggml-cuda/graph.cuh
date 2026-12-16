@@ -2,7 +2,7 @@
 
 // CUDA graph capture and concurrent stream state, only needed by ggml-cuda.cu and fusion.cu
 
-#include "common.cuh"
+#include "common-context.cuh"
 
 #include <algorithm>
 #include <unordered_map>

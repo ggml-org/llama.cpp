@@ -1,3 +1,5 @@
+#include "common-arch.cuh"
+#include "common-context.cuh"
 #include "mm.cuh"
 #include "convert.cuh"
 #include "fp8.cuh"

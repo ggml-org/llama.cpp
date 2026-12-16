@@ -1,6 +1,10 @@
 #pragma once
 
-#include "common.cuh"
+#include "common-arch.cuh"
+#include "common-context.cuh"
+#include "common-launch.cuh"
+#include "common-fastdiv.cuh"
+#include "common-math.cuh"
 #include "convert.cuh"
 #include "cp-async.cuh"
 #include "mma.cuh"

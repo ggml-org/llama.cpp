@@ -2,9 +2,13 @@
 
 ## Table of contents
 
-- [Kernel files](#kernel-files) covers how the build converts Loom files to `.loomb` files and how the ops refer to the kernels.
+- [Adding a kernel](#adding-a-kernel) covers how to find an existing kernel to extend.
 - [Kernel routing](#kernel-routing) covers where to select an implementation and how to keep its Loom launch geometry and device code in agreement.
 - [Adding a quantization format](#adding-a-quantization-format) explains how a format-specific Loom kernel reuses scales and packed weights across packets.
+
+## Adding a kernel
+
+Before adding a Loom kernel, try extending or improving an existing kernel for the new workload first. Existing kernels can be found in the [generated kernel inventory](kernel-inventory.md) or [registry](../kernels.h).
 
 ## Kernel routing
 

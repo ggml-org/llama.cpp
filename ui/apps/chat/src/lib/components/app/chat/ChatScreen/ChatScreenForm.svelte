@@ -3,7 +3,7 @@
 	import { SYSTEM_MESSAGE_PLACEHOLDER } from '#lib/constants/index.ts';
 	import { MessageRole } from '#lib/enums/index.ts';
 	import { useDraftMessages } from '#lib/hooks/use-draft-messages.svelte.ts';
-	import { chatStore, conversationsStore, deviceStore } from '#lib/stores/index.ts';
+	import { chatStore, conversationsStore, deviceStore, serverStore } from '#lib/stores/index.ts';
 	import type { DatabaseMessageExtra } from '#lib/types/index.ts';
 	import { hapticTap, shouldTypeToFocus } from '#lib/utils/index.ts';
 	import { afterNavigate } from '$app/navigation';
@@ -127,7 +127,9 @@
 		if (
 			(!message.trim() && uploadedFiles.length === 0 && attachments.length === 0) ||
 			disabled ||
-			hasLoadingAttachments
+			hasLoadingAttachments ||
+			// typing is fine while the server connects, sending waits for it
+			serverStore.isConnecting
 		)
 			return;
 
