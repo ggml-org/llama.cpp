@@ -61,10 +61,11 @@ static bool ggml_cl_fa_gmem_supports(const ggml_backend_opencl_context * backend
     if (q->type != GGML_TYPE_F32 || k->type != GGML_TYPE_F16 || v->type != GGML_TYPE_F16 || dst->type != GGML_TYPE_F32) {
         return false;
     }
-    if (q->ne[3] != 1 || k->ne[2] == 0 || q->ne[2] % k->ne[2] != 0) {
+    // each stream of Q has its own stream of K and V, and of the mask unless there is one mask for all
+    if (k->ne[2] == 0 || q->ne[2] % k->ne[2] != 0 || k->ne[3] != q->ne[3] || v->ne[3] != q->ne[3]) {
         return false;
     }
-    if (mask != nullptr && (mask->type != GGML_TYPE_F16 || mask->ne[2] != 1 || mask->ne[3] != 1)) {
+    if (mask != nullptr && (mask->type != GGML_TYPE_F16 || mask->ne[2] != 1 || (mask->ne[3] != 1 && mask->ne[3] != q->ne[3]))) {
         return false;
     }
     const float max_bias = ggml_get_op_params_f32(dst, 1);
@@ -75,7 +76,7 @@ static bool ggml_cl_fa_gmem_supports(const ggml_backend_opencl_context * backend
 // The kernels read Q as float4 or smaller, and K and V as half4 texels.
 static bool ggml_cl_fa_gmem_layout_ok(const ggml_tensor * q, const ggml_tensor * k, const ggml_tensor * v, const ggml_tensor * mask) {
     const auto * extra_q = (const ggml_tensor_extra_cl *) q->extra;
-    if (q->nb[0] != sizeof(float) || (extra_q->offset + q->view_offs) % 16 != 0 || q->nb[1] % 16 != 0 || q->nb[2] % 16 != 0) {
+    if (q->nb[0] != sizeof(float) || (extra_q->offset + q->view_offs) % 16 != 0 || q->nb[1] % 16 != 0 || q->nb[2] % 16 != 0 || q->nb[3] % 16 != 0) {
         return false;
     }
     for (const ggml_tensor * t : { k, v }) {
@@ -172,10 +173,11 @@ static bool ggml_cl_fa_gmem_alloc_scratch(ggml_backend_opencl_context * backend_
     return true;
 }
 
-// half4 texels over the whole K or V tensor
-static bool ggml_cl_fa_gmem_create_image(ggml_backend_opencl_context * backend_ctx, const ggml_tensor * t, cl_mem & sub, cl_mem & img) {
+// half4 texels over stream s of the K or V tensor
+static bool ggml_cl_fa_gmem_create_image(ggml_backend_opencl_context * backend_ctx, const ggml_tensor * t, int64_t s, cl_mem & sub, cl_mem & img) {
     const auto * extra = (const ggml_tensor_extra_cl *) t->extra;
-    cl_buffer_region region = { (size_t) (extra->offset + t->view_offs), ggml_nbytes(t) };
+    const size_t size = t->ne[0]*t->nb[0] + (t->ne[1] - 1)*t->nb[1] + (t->ne[2] - 1)*t->nb[2];
+    cl_buffer_region region = { (size_t) (extra->offset + t->view_offs + s*t->nb[3]), size };
     const size_t width = region.size/8;
     if (width > backend_ctx->image_max_buffer_size || width > INT_MAX) {
         return false;
@@ -199,8 +201,8 @@ static bool ggml_cl_fa_gmem_create_image(ggml_backend_opencl_context * backend_c
     return true;
 }
 
-// The kernels start with the same arguments. Returns the index of the next one.
-static int ggml_cl_fa_gmem_set_args(ggml_backend_opencl_context * backend_ctx, cl_kernel kernel, cl_mem k_img, cl_mem v_img, const ggml_tensor * dst) {
+// The kernels start with the same arguments, for stream s. Returns the index of the next one.
+static int ggml_cl_fa_gmem_set_args(ggml_backend_opencl_context * backend_ctx, cl_kernel kernel, cl_mem k_img, cl_mem v_img, int64_t s, const ggml_tensor * dst) {
     const ggml_tensor * q     = dst->src[0];
     const ggml_tensor * k     = dst->src[1];
     const ggml_tensor * v     = dst->src[2];
@@ -213,10 +215,10 @@ static int ggml_cl_fa_gmem_set_args(ggml_backend_opencl_context * backend_ctx, c
     const auto * extra_s = (const ggml_tensor_extra_cl *) (sinks ? sinks->extra : q->extra);
     const auto * extra_d = (const ggml_tensor_extra_cl *) dst->extra;
 
-    const cl_ulong off_q = extra_q->offset + q->view_offs;
-    const cl_ulong off_m = mask  ? extra_m->offset + mask->view_offs  : 0;
+    const cl_ulong off_q = extra_q->offset + q->view_offs + s*q->nb[3];
+    const cl_ulong off_m = mask  ? extra_m->offset + mask->view_offs + (mask->ne[3] > 1 ? s*mask->nb[3] : 0) : 0;
     const cl_ulong off_s = sinks ? extra_s->offset + sinks->view_offs : 0;
-    const cl_ulong off_d = extra_d->offset + dst->view_offs;
+    const cl_ulong off_d = extra_d->offset + dst->view_offs + s*dst->nb[3];
     const cl_ulong nb1_m = mask ? mask->nb[1] : 0;
 
     const int k_nb1 = k->nb[1]/8;
@@ -273,7 +275,7 @@ static int ggml_cl_fa_gmem_n_split(const ggml_backend_opencl_context * backend_c
     return best;
 }
 
-static void ggml_cl_fa_gmem_run(ggml_backend_opencl_context * backend_ctx, cl_kernel kernel, cl_mem k_img, cl_mem v_img, int slots, int n_split, ggml_tensor * dst) {
+static void ggml_cl_fa_gmem_run(ggml_backend_opencl_context * backend_ctx, cl_kernel kernel, cl_mem k_img, cl_mem v_img, int64_t s, int slots, int n_split, ggml_tensor * dst) {
     const ggml_tensor * q = dst->src[0];
     const ggml_tensor * k = dst->src[1];
 
@@ -284,7 +286,7 @@ static void ggml_cl_fa_gmem_run(ggml_backend_opencl_context * backend_ctx, cl_ke
     const int   has_mask  = dst->src[3] != nullptr;
     const int   has_sinks = dst->src[4] != nullptr;
 
-    int i = ggml_cl_fa_gmem_set_args(backend_ctx, kernel, k_img, v_img, dst);
+    int i = ggml_cl_fa_gmem_set_args(backend_ctx, kernel, k_img, v_img, s, dst);
     const int arg_job0 = i++;
     CL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_mem),   &backend_ctx->fa.gmem_counters));
     CL_CHECK(clSetKernelArg(kernel, i++, sizeof(int),      &n_q));
@@ -343,7 +345,7 @@ static bool ggml_cl_fa_gmem_plan_decode(const ggml_backend_opencl_context * back
     return false;
 }
 
-static void ggml_cl_fa_gmem_run_decode(ggml_backend_opencl_context * backend_ctx, cl_kernel kernel, cl_mem k_img, cl_mem v_img, const ggml_cl_fa_gmem_decode_plan & plan, ggml_tensor * dst) {
+static void ggml_cl_fa_gmem_run_decode(ggml_backend_opencl_context * backend_ctx, cl_kernel kernel, cl_mem k_img, cl_mem v_img, int64_t s, const ggml_cl_fa_gmem_decode_plan & plan, ggml_tensor * dst) {
     const ggml_tensor * q = dst->src[0];
     const ggml_tensor * k = dst->src[1];
 
@@ -355,7 +357,7 @@ static void ggml_cl_fa_gmem_run_decode(ggml_backend_opencl_context * backend_ctx
     const int   has_mask  = dst->src[3] != nullptr;
     const int   has_sinks = dst->src[4] != nullptr;
 
-    int i = ggml_cl_fa_gmem_set_args(backend_ctx, kernel, k_img, v_img, dst);
+    int i = ggml_cl_fa_gmem_set_args(backend_ctx, kernel, k_img, v_img, s, dst);
     CL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_mem), &backend_ctx->fa.gmem_counters));
     CL_CHECK(clSetKernelArg(kernel, i++, sizeof(int),    &n_q));
     CL_CHECK(clSetKernelArg(kernel, i++, sizeof(int),    &n_kv));
@@ -445,16 +447,22 @@ bool ggml_cl_flash_attn_gmem(ggml_backend_t backend, const ggml_tensor * q, cons
         return false;
     }
 
-    cl_mem k_sub = nullptr, k_img = nullptr;
-    cl_mem v_sub = nullptr, v_img = nullptr;
-    const bool ok = ggml_cl_fa_gmem_create_image(backend_ctx, k, k_sub, k_img) &&
-                    ggml_cl_fa_gmem_create_image(backend_ctx, v, v_sub, v_img);
-    if (ok && use_decode) {
-        ggml_cl_fa_gmem_run_decode(backend_ctx, decode, k_img, v_img, plan, dst);
-    } else if (ok) {
-        ggml_cl_fa_gmem_run(backend_ctx, prefill, k_img, v_img, slots, n_split, dst);
+    // K image, K buffer, V image, V buffer of each stream. All are made before the first dispatch, so that a failure leaves dst to the other paths.
+    std::vector<cl_mem> mems(4*q->ne[3], nullptr);
+    bool ok = true;
+    for (int64_t s = 0; ok && s < q->ne[3]; ++s) {
+        ok = ggml_cl_fa_gmem_create_image(backend_ctx, k, s, mems[4*s + 1], mems[4*s + 0]) &&
+             ggml_cl_fa_gmem_create_image(backend_ctx, v, s, mems[4*s + 3], mems[4*s + 2]);
     }
-    for (cl_mem mem : { k_img, k_sub, v_img, v_sub }) {
+    // one stream after the other, as each dispatch uses all of the scratch and the counters
+    for (int64_t s = 0; ok && s < q->ne[3]; ++s) {
+        if (use_decode) {
+            ggml_cl_fa_gmem_run_decode(backend_ctx, decode, mems[4*s + 0], mems[4*s + 2], s, plan, dst);
+        } else {
+            ggml_cl_fa_gmem_run(backend_ctx, prefill, mems[4*s + 0], mems[4*s + 2], s, slots, n_split, dst);
+        }
+    }
+    for (cl_mem mem : mems) {
         if (mem != nullptr) {
             CL_CHECK(clReleaseMemObject(mem));
         }
