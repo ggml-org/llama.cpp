@@ -64,6 +64,9 @@ void llama_model_limite::load_arch_tensors(llama_model_loader &) {
 
         layer.ffn_gate = create_tensor(tn(LLM_TENSOR_FFN_GATE, "weight", i), {n_embd, n_ff}, 0);
         layer.ffn_down = create_tensor(tn(LLM_TENSOR_FFN_DOWN, "weight", i), {n_ff, n_embd}, 0);
+        if (layer.ffn_down->type == GGML_TYPE_F16) {
+            prec_policy.set_acc(layer.ffn_down, GGML_PREC_F32);
+        }
         layer.ffn_up   = create_tensor(tn(LLM_TENSOR_FFN_UP,   "weight", i), {n_embd, n_ff}, 0);
 
         if (n_taps > 0 && hparams.mudd_tap_idx[i*n_taps] >= 0) {
