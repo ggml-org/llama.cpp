@@ -109,16 +109,17 @@ export const SETTINGS_REGISTRY: SettingsSectionEntry[] = [
 			},
 			{
 				defaultValue: false,
-				help: 'Adds Models to the sidebar, to load and configure models.',
-				key: SETTINGS_KEYS.SHOW_MODELS_MANAGER,
-				label: 'Enable Models Manager',
+				help: 'Let the model call tools in chats: your MCP servers, and the tools that run in the browser (current time, JavaScript sandbox, search chats).',
+				isEssential: true,
+				key: SETTINGS_KEYS.ENABLE_MCP,
+				label: 'Enable MCP and browser tools',
 				type: SettingsFieldType.CHECKBOX
 			},
 			{
 				defaultValue: false,
-				help: 'Fetch model details (avatars, context length, chat template) from the Hugging Face Hub API, and with the models manager on, let the search find models on the Hub to view and download.',
-				key: SETTINGS_KEYS.USE_HUGGING_FACE_HUB,
-				label: 'Use the Hugging Face Hub API',
+				help: 'Adds Models to the sidebar, to load and configure models.',
+				key: SETTINGS_KEYS.SHOW_MODELS_MANAGER,
+				label: 'Enable Models Manager',
 				type: SettingsFieldType.CHECKBOX
 			},
 			{
@@ -533,14 +534,6 @@ export const SETTINGS_REGISTRY: SettingsSectionEntry[] = [
 		settings: [
 			{
 				defaultValue: false,
-				help: 'Use your MCP servers in chats.',
-				isEssential: true,
-				key: SETTINGS_KEYS.ENABLE_MCP,
-				label: 'Enable MCP',
-				type: SettingsFieldType.CHECKBOX
-			},
-			{
-				defaultValue: false,
 				help: 'Summarize an agentic conversation once it reaches the budget below: before a message goes out, between the steps of a run, and when a run ends. A run that overflows the model context is compacted and runs again once.',
 				key: SETTINGS_KEYS.AGENTIC_AUTO_COMPACT,
 				label: 'Compact automatically',
@@ -588,7 +581,7 @@ export const SETTINGS_REGISTRY: SettingsSectionEntry[] = [
 		slug: SETTINGS_SECTION_SLUGS.AGENTIC,
 		title: SETTINGS_SECTION_TITLES.AGENTIC
 	},
-	// MCP: the servers, listed while Enable MCP is on
+	// MCP: the servers come from the extension registry, not from settings
 	{
 		icon: McpLogo,
 		settings: [],
@@ -970,27 +963,26 @@ export const SETTINGS_ESSENTIAL_FIELDS: SettingsFieldConfig[] = FIRST_LEVEL_FIEL
 ).sort((a, b) => ESSENTIAL_TYPE_ORDER.indexOf(a.type) - ESSENTIAL_TYPE_ORDER.indexOf(b.type));
 
 /**
- * The sections to show: without the agent features there are no server tools and no agent to
- * set up, which are in Tools and Agent. MCP shows while Enable MCP is on, for a plain chat too.
+ * The sections to show. Tools lists what the model can call, the tools that run in the browser
+ * at least, so only a chat-only build is without it. Agentic sets up what llama-server offers
+ * (MCP, the loop's limits), so it waits for a server that offers it. MCP is the MCP servers'
+ * page, there while Enable MCP is on and the build has them.
  */
 export function settingsChatSections(
-	agentic: boolean,
+	serverOffersTools: boolean,
 	mcpServersEnabled = true,
 	showAdvanced = true
 ): SettingsSection[] {
 	return SETTINGS_CHAT_SECTIONS.filter((section) => {
 		if (!showAdvanced && !ESSENTIAL_SECTION_SLUGS.includes(section.slug)) return false;
 
+		if (section.slug === SETTINGS_SECTION_SLUGS.TOOLS) return AGENT_ENABLED;
+
 		if (section.slug === SETTINGS_SECTION_SLUGS.EXTENSIONS) {
 			return AGENT_ENABLED && mcpServersEnabled;
 		}
 
-		if (
-			section.slug === SETTINGS_SECTION_SLUGS.TOOLS ||
-			section.slug === SETTINGS_SECTION_SLUGS.AGENTIC
-		) {
-			return agentic;
-		}
+		if (section.slug === SETTINGS_SECTION_SLUGS.AGENTIC) return AGENT_ENABLED && serverOffersTools;
 
 		return true;
 	});

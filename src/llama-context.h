@@ -214,6 +214,8 @@ struct llama_context {
 
     llama_memory_breakdown memory_breakdown() const;
 
+    llama_test_moe_cache_borrow_info moe_cache_borrow_info(ggml_backend_dev_t dev) const;
+
     //
     // training
     //
@@ -306,16 +308,24 @@ private:
         bool   parallel   = false;
         bool   op_offload = false;
 
-        // a scheduler can serve any graph of up to max_nodes nodes
+        // a scheduler grows to fit larger graphs, max_nodes only sizes a new one
         bool can_reuse(const sched_params & other) const {
             return parallel   == other.parallel
-                && op_offload == other.op_offload
-                && max_nodes  <= other.max_nodes;
+                && op_offload == other.op_offload;
         }
     };
 
     // create a new backend scheduler with the given parameters, unless the current one can be reused
     void sched_new(const sched_params & params);
+
+    // reserve a small ubatch graph on a new scheduler, returns the compute buffer size it needs on each device that can lend it to the MoE cache
+    std::vector<std::pair<ggml_backend_t, size_t>> moe_cache_borrow_reserve(const llama_memory_context_i * mctx);
+
+    // ctx_parent if the scheduler can allocate its graphs in the compute buffers of the parent, see ggml_backend_sched_new_child
+    llama_context * sched_shared_parent() const;
+
+    // wait until the parent and the other children, which share the compute buffers, are done with them
+    void sched_sync_family();
 
     // ggml_backend_sched copy callback, copies only the experts used by MUL_MAT_ID and updates the MoE cache
     static bool sched_copy_experts(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph, void * user_data);
@@ -409,6 +419,15 @@ private:
     std::vector<swap_info> output_swaps;
 
     ggml_backend_sched_ptr sched;
+
+    // the context passed as llama_context_params::ctx_other, e.g. the target of a draft context, it must outlive this context
+    llama_context * ctx_parent = nullptr;
+
+    // the scheduler is a child of the scheduler of ctx_parent and allocates its graphs in the compute buffers of the parent
+    bool sched_child = false;
+
+    // the contexts whose scheduler is a child of the scheduler of this context
+    std::vector<llama_context *> ctx_children;
 
     sched_params sched_params_cur;
 

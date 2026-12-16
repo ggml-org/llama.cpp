@@ -165,6 +165,8 @@ function runFlow(callbacks: AgenticFlowCallbacks, signal?: AbortSignal) {
 beforeEach(async () => {
 	vi.restoreAllMocks();
 	await activateBuiltInTools();
+	// a server that offers its tools, so the browser's tools are on
+	vi.spyOn(agentMode, 'fromServer', 'get').mockReturnValue(true);
 	capImage = async (url) => url;
 	agenticStore.clearSession(CONV_ID);
 	vi.spyOn(console, 'log').mockImplementation(() => {});

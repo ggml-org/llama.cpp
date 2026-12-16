@@ -23,8 +23,7 @@
 		SettingsChatFieldsInset,
 		SettingsChatImportExportTab,
 		SettingsChatMcpServersTab,
-		SettingsChatVoiceTab,
-		SettingsHuggingFaceAccount
+		SettingsChatVoiceTab
 	} from '#lib/components/app/settings/index.ts';
 	import {
 		AGENT_ENABLED,
@@ -450,8 +449,6 @@
 		onConfigChange={commit}
 		title={SETTINGS_SHEET_TEXT.MODELS}
 	/>
-
-	<SettingsHuggingFaceAccount inset />
 
 	{@render sectionRows(dataSections)}
 

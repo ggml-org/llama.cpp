@@ -51,6 +51,9 @@ struct server_decision_params {
 struct server_decision_context {
     common_decision_type type = COMMON_DECISION_TYPE_NONE;
 
+    // max questions and options in one prompt, see llama_n_spans_max(), set after init()
+    uint32_t n_spans_max = 0;
+
     // read the "<arch>.decision.*" metadata, type stays NONE if the model has none
     void init(const llama_model * model);
 
@@ -174,6 +177,7 @@ private:
     std::map<size_t, std::vector<float>> score_bias; // added to the scores of a score question, by number of levels
     std::map<std::string, std::vector<std::pair<double, double>>> calibration; // (raw, calibrated) knots of a typed answer, by name
     size_t n_options_max   = 0;
+    size_t max_input_tokens = 0; // Nemotron decision read limit
     bool   noul_true_first = false; // noul options are [true, false] instead of [false, true]
     bool   noul_criteria_order = false; // noul options are in the order of the criteria keys, if given
     bool   choice_sorted   = false; // choice options are in the order of their keys
@@ -227,6 +231,7 @@ private:
     void init_quoted_spellings(uint32_t attrs, size_t min_size);
     // LFM3_D1: a zero-width space after the first character of each special token text (d1 prompt.py: plain)
     std::string d1_break(const std::string & text) const;
+    void fill_task_nemotron(const json & state, const server_decision_question & question, server_task & task) const;
     void fill_task_laya(llama_tokens & tokens, const server_decision_question & question, server_task & task) const;
     void fill_task_d1omni(
             const json & state,
