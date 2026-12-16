@@ -712,6 +712,8 @@ TINY_DECISION_MODELS = {
     "vllm-decision2":          "ggml-org-dev/tiny-Decision-2.0-Kai-0.6B-for-testing-GGUF:Q4_0",
     "granite-switch":          "ggml-org-dev/tiny-granite-switch-4.1-8b-for-testing-GGUF:Q4_0",
     "clef":                    "ggml-org-dev/tiny-clef-for-testing-GGUF:Q4_0",
+    "clef-omni":               "ggml-org-dev/tiny-clef-omni-for-testing-GGUF:Q4_0",
+    "nemotron-decision":       "ggml-org-dev/tiny-nemotron-decision-for-testing-GGUF:Q4_0",
     "openbmb-minicpm-ocr-jev": "ggml-org-dev/tiny-MiniCPM-OCR-Jev-for-testing-GGUF:Q4_0",
 }
 

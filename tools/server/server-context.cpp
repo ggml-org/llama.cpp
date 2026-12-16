@@ -4133,7 +4133,7 @@ private:
                                                "input (%d tokens) is too large to process. increase the physical batch "
                                                "size (current batch size: %d)",
                                                slot.task->n_tokens(), n_ubatch),
-                                           slot.task->type == SERVER_TASK_TYPE_DECISION ? ERROR_TYPE_INVALID_REQUEST : ERROR_TYPE_SERVER);
+                                           ERROR_TYPE_INVALID_REQUEST);
                                 slot.release();
                                 return;
                             }
