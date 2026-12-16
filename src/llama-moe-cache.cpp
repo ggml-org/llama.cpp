@@ -1256,9 +1256,11 @@ struct llama_moe_cache::impl {
         };
 
         const char * env_disable_probe = getenv("LLAMA_MOE_CACHE_DISABLE_MEMORY_PROBE_ALLOC");
+        const bool disable_probe  = env_disable_probe != nullptr && atoi(env_disable_probe) != 0;
+
         ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
         ggml_backend_reg_t reg = dev != nullptr ? ggml_backend_dev_backend_reg(dev) : nullptr;
-        if (reg == nullptr || (env_disable_probe != nullptr && atoi(env_disable_probe) == 1) || ggml_backend_reg_name(reg) != std::string("Vulkan")) {
+        if (reg == nullptr || disable_probe || ggml_backend_reg_name(reg) != std::string("Vulkan")) {
             alloc_limit[buft] = { max_size, SIZE_MAX };
             return max_size;
         }
