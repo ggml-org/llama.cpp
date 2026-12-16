@@ -327,6 +327,17 @@ struct mtmd_hparams {
         warmup_image_size = static_cast<int>(std::ceil(std::sqrt(n_tokens))) * patch_size * merge;
     }
 
+    // llava-uhd: max pixels of a slice (or of the overview) with an area of slice_size^2 before its edges are rounded to align_size
+    // the worst case is a short edge of 1.5*align_size, rounded up to 2*align_size
+    static int uhd_max_pixels(int slice_size, int align_size) {
+        return slice_size * slice_size / 3 * 4 + align_size * align_size;
+    }
+
+    void set_warmup_uhd(int align_size) {
+        const double side = std::sqrt((double) uhd_max_pixels(image_size, align_size));
+        warmup_image_size = static_cast<int>(std::ceil(side / align_size)) * align_size;
+    }
+
     // sam vit deepseek-ocr
     std::vector<int32_t> global_attn_indices() const {
         return {  2,  5,  8, 11 };

@@ -906,6 +906,8 @@ static bool make_mmproj_g2(projector_type proj, mmproj_writer & w, test_model & 
                 g2_add_tower(w, hp, patch_size, n_patches, true, {});
                 w.tensor(fmt(TN_MM_PROJECTOR, "weight"), {n_merge * n_merge * hp.n_embd, hp.n_proj});
                 tm.vision = true;
+                // a very thin strip is rejected by the preprocessor
+                tm.image_sizes = {{32, 32}, {4000, 4000}, {4000, 300}, {300, 4000}, {1999, 1501}};
             } break;
         case PROJECTOR_TYPE_COHERE2V:
             {
@@ -1441,7 +1443,7 @@ static bool make_mmproj_g3(projector_type proj, mmproj_writer & w, test_model & 
                 // no transformer: im2col + norm + linear on 48x48 patches (16 x pooling 3), pos tables, norm
                 const uint32_t patch_size = 16;
                 const int64_t  p          = patch_size * 3;
-                const int64_t  pos_size   = 256;
+                const int64_t  pos_size   = 1120; // max image tokens
                 hp.n_head  = 0;
                 hp.n_ff    = 0;
                 hp.n_layer = 0;
@@ -4713,6 +4715,8 @@ static std::vector<test_input> make_inputs(const test_model & tm) {
         std::vector<std::pair<int, int>> sizes = tm.image_sizes;
         if (sizes.empty()) {
             sizes = {{32, 32}, {4000, 4000}, {4000, 300}, {300, 4000}, {1999, 1501}};
+            // thin strips: the short edge rounds up, so they can need more tokens than a square
+            sizes.insert(sizes.end(), {{12557, 279}, {279, 12557}, {16000, 8}, {8, 16000}});
         }
         for (const auto & [nx, ny] : sizes) {
             add_image(nx, ny);

@@ -323,6 +323,7 @@ struct mtmd_model_loader {
                         if (hparams.minicpmv_version == 0) {
                             hparams.minicpmv_version = 2; // default to 2 if not set
                         }
+                        hparams.set_warmup_uhd(hparams.patch_size * std::max(1, hparams.n_merge));
                     } break;
                 case PROJECTOR_TYPE_MINICPMV4_6:
                 case PROJECTOR_TYPE_MINICPMV4_7:
@@ -337,6 +338,9 @@ struct mtmd_model_loader {
                         // no padding: the reference stretches the refined image to the target size
                         hparams.image_pad_ov = PAD_NONE;
                         hparams.image_pad_rf = PAD_NONE;
+
+                        // same align as get_slice_align() of the preprocessor
+                        hparams.set_warmup_uhd(hparams.patch_size * (model.proj_type == PROJECTOR_TYPE_MINICPM_OCR_1_0 ? hparams.n_merge : 4));
 
                         // borrow wa_layer_indexes for vit_merger insertion point
                         std::vector<int> wa_layer_indexes_vec;
