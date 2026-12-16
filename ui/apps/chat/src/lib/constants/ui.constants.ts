@@ -64,8 +64,11 @@ export const SIDEBAR_SECTION_HOVER_CLASS =
 /** How long the chats a section's "Show more" reveals take to fade in. */
 export const SIDEBAR_ROW_FADE_MS = 200;
 
-/** Chats a sidebar section shows before its "Show more" row. */
+/** Chats a sidebar section shows before its "Show more" row. Recent shows more where the sidebar has room. */
 export const SIDEBAR_SECTION_PREVIEW_COUNT = 6;
+
+/** The element the sidebar's conversations scroll in. */
+export const SIDEBAR_LIST_SCROLLER_ATTRIBUTE = 'data-sidebar-list-scroller';
 
 /**
  * The "Show less" row of an opened section stays at the bottom of the sidebar
