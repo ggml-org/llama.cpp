@@ -66,9 +66,9 @@
 	play={async ({ userEvent }) => {
 		await userEvent.type(
 			await screen.findByPlaceholderText(SETTINGS_SEARCH_TEXT.PLACEHOLDER),
-			'temperature'
+			'model names'
 		);
-		await screen.findByText('Temperature');
+		await screen.findByText('Model names');
 	}}
 />
 
