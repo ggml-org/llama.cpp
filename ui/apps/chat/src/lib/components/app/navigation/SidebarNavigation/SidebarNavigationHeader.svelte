@@ -21,10 +21,15 @@
 
 	let { isLogoToggle, isOnMobile, onSearch, onToggle }: Props = $props();
 
+	// the logo mark is drawn a size down; the toggle's icon takes the size of the icons under it
+	const LOGO_SIZE_CLASS = 'size-4.5 md:size-3.5';
+	const TOGGLE_ICON_SIZE_CLASS = 'size-4.5 md:size-icon-md';
+
 	let logoHovered = $state(false);
+	let showsToggleIcon = $derived(isLogoToggle && logoHovered);
 </script>
 
-<div class="px-2 flex items-center justify-between">
+<div class="px-2 md:px-(--sidebar-key-inset) flex items-center justify-between">
 	<div
 		class="relative"
 		onmouseenter={() => (logoHovered = true)}
@@ -44,12 +49,8 @@
 					? SIDEBAR_ROW_HOVER_FORCED_CLASS
 					: KEY_HOVER_FILL_CLASS}"
 			href={uiStore.isSidebarExpanded && !isLogoToggle ? resolve(ROUTES.START) : undefined}
-			icon={isLogoToggle && logoHovered
-				? uiStore.isSidebarExpanded
-					? PanelLeftClose
-					: PanelLeftOpen
-				: Logo}
-			iconSize="size-4.5 md:size-3.5"
+			icon={showsToggleIcon ? (uiStore.isSidebarExpanded ? PanelLeftClose : PanelLeftOpen) : Logo}
+			iconSize={showsToggleIcon ? TOGGLE_ICON_SIZE_CLASS : LOGO_SIZE_CLASS}
 			onclick={!uiStore.isSidebarExpanded || isLogoToggle ? onToggle : undefined}
 			size="lg"
 			tooltip={!uiStore.isSidebarExpanded

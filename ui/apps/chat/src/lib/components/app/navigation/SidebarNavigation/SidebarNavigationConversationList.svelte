@@ -6,10 +6,11 @@
 	import SidebarNavigationSelectionBar from './SidebarNavigationSelectionBar.svelte';
 	import SidebarNavigationShowMore from './SidebarNavigationShowMore.svelte';
 	import * as Collapsible from '@ggml-org/llama-ui/ui/collapsible';
-	import { FolderPlus, MoreHorizontal, Pin } from '@lucide/svelte';
+	import { FolderPlus, MoreHorizontal } from '@lucide/svelte';
 	import { ContextMenuActions, DropdownMenuActions } from '#lib/components/app/index.ts';
 	import {
 		SIDEBAR_FLUSH_ROWS_CLASS,
+		SIDEBAR_SECTION_RADIUS_CLASS,
 		SIDEBAR_SECTION_IDS,
 		SIDEBAR_SECTION_PREVIEW_COUNT,
 		SIDEBAR_SHOW_MORE_ROW_CLASS
@@ -208,8 +209,10 @@
 <!-- rows and headings open their own menus; anywhere else, down to the empty
      space under the last section, offers the same actions as the Recent heading -->
 <ContextMenuActions bind:open={listMenuOpen} actions={recentActions} disabled={isSelectionMode}>
-	<!-- a phone spaces its sections a little wider than the rows inside them; on a wider screen the sections touch, the space between them being their own padding, so the pointer is always over one -->
-	<div class="flex flex-1 flex-col gap-7 md:gap-0">
+	<!-- a phone spaces its sections a little wider than the rows inside them; on a wider screen one slight gap keeps their surfaces apart, and the first one off the sidebar's actions -->
+	<div
+		class="flex flex-1 flex-col gap-7 md:gap-(--sidebar-section-gap) md:pt-(--sidebar-section-gap)"
+	>
 		{#each sections as section (section.id)}
 			{@const isDragged = section.id === sidebarDragStore.sectionId}
 
@@ -222,10 +225,10 @@
 				}}
 				style:transform={isDragged ? `translateY(${sidebarDragStore.sectionOffset}px)` : undefined}
 				class={[
-					// inset like the rows, which then reach the sides of the section's surface
-					'md:mx-2',
+					// inset less than the sidebar's actions by the section's own padding, which keeps its rows in line with them
+					'md:mx-[calc(var(--sidebar-padding)-var(--sidebar-section-padding))]',
 					// opaque under its tint, so the sections it passes do not show through
-					isDragged && 'sidebar-drag-surface relative z-20 rounded-lg',
+					isDragged && ['sidebar-drag-surface relative z-20', SIDEBAR_SECTION_RADIUS_CLASS],
 					isDragged &&
 						sidebarDragStore.settling &&
 						'transition-transform duration-200 ease-out-quint'
@@ -310,12 +313,12 @@
 		holds={(convId) => isPinned(convId)}
 		onDrop={handleDropPinned}
 		sectionId={SIDEBAR_SECTION_IDS.PINNED}
+		tinted
 	>
 		{#snippet heading()}
 			<div class="whitespace-nowrap {className}">
 				<SidebarNavigationSectionHeading
 					dragId={SIDEBAR_SECTION_IDS.PINNED}
-					icon={Pin}
 					label="Pinned"
 					onToggle={() => uiStore.toggleSidebarSection(SIDEBAR_SECTION_IDS.PINNED)}
 					open={uiStore.isSidebarSectionOpen(SIDEBAR_SECTION_IDS.PINNED)}
