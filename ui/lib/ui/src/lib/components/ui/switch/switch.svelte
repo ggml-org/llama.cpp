@@ -136,12 +136,12 @@
 	<SwitchPrimitive.Thumb
 		bind:ref={thumbRef}
 		class={cn(
-			'pointer-events-none block h-3.25 w-4.75 group-data-[size=md]/switch:h-4 group-data-[size=md]/switch:w-5.75 group-data-[size=lg]/switch:h-5 group-data-[size=lg]/switch:w-7.5 rounded-full bg-(--surface-lifted) shadow-(--elevation-control) ring-0 transition-transform data-[state=checked]:translate-x-3 group-data-[size=md]/switch:data-[state=checked]:translate-x-3.75 group-data-[size=lg]/switch:data-[state=checked]:translate-x-4.5 data-[state=checked]:bg-(--switch-thumb-on) data-[state=unchecked]:translate-x-0',
+			'pointer-events-none block h-3.25 w-4.75 group-data-[size=md]/switch:h-4 group-data-[size=md]/switch:w-5.75 group-data-[size=lg]/switch:h-5 group-data-[size=lg]/switch:w-7.5 rounded-full bg-(--switch-thumb) shadow-(--elevation-control) ring-0 transition-transform data-[state=checked]:translate-x-3 group-data-[size=md]/switch:data-[state=checked]:translate-x-3.75 group-data-[size=lg]/switch:data-[state=checked]:translate-x-4.5 data-[state=unchecked]:translate-x-0',
 			dragOffset !== null && 'transition-none'
 		)}
 		data-slot="switch-thumb"
 		style={dragOffset === null || dragProgress === null
 			? undefined
-			: `translate: ${dragOffset}px 0; transform: none; background-color: color-mix(in oklab, var(--switch-thumb-on) ${dragProgress}%, var(--surface-lifted));`}
+			: `translate: ${dragOffset}px 0; transform: none;`}
 	/>
 </SwitchPrimitive.Root>

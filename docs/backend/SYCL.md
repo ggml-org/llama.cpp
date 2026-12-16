@@ -483,7 +483,7 @@ Note, the package includes the SYCL running time and all depended dll files, no 
 
 1. Install Visual Studio
 
-If you already have a recent version of Microsoft Visual Studio, you can skip this step. Otherwise, please refer to the official download page for [Microsoft Visual Studio](https://visualstudio.microsoft.com/).
+If you already have a recent version of Microsoft Visual Studio, you can skip this step. Otherwise, please refer to the official download page for [Microsoft Visual Studio](https://visualstudio.microsoft.com/downloads/). During installation, select the **Desktop development with C++** workload (required for `cl.exe` and Windows build tools).
 
 2. Install Intel® oneAPI Toolkit
 
@@ -535,11 +535,9 @@ Output (example):
 [ext_oneapi_level_zero:gpu:0] Intel(R) Level-Zero, Intel(R) Iris(R) Xe Graphics 1.3 [1.3.28044]
 ```
 
-3. Install build tools
-
-a. Download & install cmake for Windows: https://cmake.org/download/ (CMake can also be installed from Visual Studio Installer)
-b. The new Visual Studio will install Ninja as default. (If not, please install it manually: https://ninja-build.org/)
-
+3. Install build tools:\
+   a. Download & install cmake for Windows: https://cmake.org/download/ (CMake can also be installed from Visual Studio Installer)\
+   b. The new Visual Studio will install Ninja as default. (If not, please install it manually: https://ninja-build.org/)
 
 #### II. Build llama.cpp
 
@@ -553,32 +551,41 @@ Choose one of following methods to build from source code.
 # Uses FP32, consider using FP16 for better performance in most cases
 .\examples\sycl\win-build-sycl.bat
 ```
-
 ##### Option 2: CMake
 
-On the oneAPI command line window, step into the llama.cpp main directory and run the following:
+On the oneAPI command line window, step into the `llama.cpp` main directory and run one of the following methods:
+
+#### Method A: Standard CMake commands
 
 ```
+# Initialize the Intel oneAPI environment variables (required for icx and SYCL libraries)
 @call "C:\Program Files (x86)\Intel\oneAPI\setvars.bat" intel64 --force
 
+# Configure the build (choose Option 1 OR Option 2):
 # Option 1: Use FP16 (recommended for better performance in most cases)
 cmake -B build -G "Ninja" -DGGML_SYCL=ON -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=icx -DCMAKE_BUILD_TYPE=Release -DGGML_SYCL_F16=ON
 
 # Option 2: Or FP32
 cmake -B build -G "Ninja" -DGGML_SYCL=ON -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=icx -DCMAKE_BUILD_TYPE=Release
 
+# Build all binaries in Release mode
 cmake --build build --config Release -j
 ```
 
-Or, use CMake presets to build:
+#### Method B: CMake presets (alternative shortcut)
 
-```sh
+You can also use the predefined presets in CMakePresets.json to configure and build llama-completion:
+
+```
+# Release build with FP16 enabled
 cmake -DGGML_SYCL_F16=ON --preset x64-windows-sycl-release
 cmake --build build-x64-windows-sycl-release -j --target llama-completion
 
+# Release build with default FP32
 cmake --preset x64-windows-sycl-release
 cmake --build build-x64-windows-sycl-release -j --target llama-completion
 
+# Debug build
 cmake --preset x64-windows-sycl-debug
 cmake --build build-x64-windows-sycl-debug -j --target llama-completion
 ```
@@ -708,19 +715,15 @@ found 2 SYCL devices:
 
 Choose one of following methods to run.
 
-1. Script
-
+1. Script (replace `PATH\MODEL_FILE` with the path to your downloaded `.gguf` model file)
 - Run test:
-
-```
-examples\sycl\win-test.bat
-```
-
+  ```
+  examples\sycl\win-test.bat
+  ```
 - Run llama-server:
-
-```
-examples\sycl\win-start-svr.bat -m PATH\MODEL_FILE
-```
+  ```
+  examples\sycl\win-start-svr.bat -m PATH\MODEL_FILE
+  ```
 
 2. Command line
 
@@ -849,7 +852,7 @@ User can use the device management in [docs/multi-gpu.md](https://github.com/ggm
 | ZES_ENABLE_SYSMAN | 0 (default) or 1 | Support to get free memory of GPU by sycl::aspect::ext_intel_free_memory.<br>Recommended to use when --split-mode = layer |
 | UR_L0_ENABLE_RELAXED_ALLOCATION_LIMITS | 0 (default) or 1 | Allow SYCL/Unified Runtime Level Zero device allocations larger than 4 GiB. llama.cpp's direct Level Zero allocation path requests the relaxed maximum-size limit itself when GGML_SYCL_USE_LEVEL_ZERO_API=1. |
 | GGML_SYCL_USM_SYSTEM | 0 (default) or 1 | Enable experimental support for [USM system allocations](https://github.khronos.org/SYCL_Reference/iface/usm_basic_concept.html#system-allocations) for large GPU buffers. This requires enough host memory for model weights and caches, an Intel Xe2+ GPU such as BMG or newer and supported on Linux only, with CONFIG_DRM_XE_GPUSVM enabled. |
-| GGML_SYCL_BMG_VRAM_CHECK | 1 (default) or 0 | Workaround for BMG (Arc B-series) GPUs, where the Level Zero driver accepts device allocations beyond VRAM and moves the overflow to system RAM, which can exhaust host memory when a model does not fit (e.g. `-ngl 999`, see https://github.com/intel/compute-runtime/issues/1047). When enabled, a model or split buffer that does not fit in the device's free memory is refused and the model load fails with an error. Set to 0 to disable. |
+| GGML_SYCL_VRAM_CHECK | 1 (default) or 0 | Workaround for BMG (Arc B-series) and PVC (Data Center GPU Max) GPUs, where the Level Zero driver accepts device allocations beyond VRAM and the overflow goes to system RAM with no error. Inference then runs many times slower, and host memory can be exhausted when a model does not fit (e.g. `-ngl 999`, see https://github.com/intel/compute-runtime/issues/1047). When enabled, a model or split buffer that does not fit in the device's free memory is refused and the model load fails with an error. On a multi-tile PVC card each tile is checked on its own. Set to 0 to disable. The former name `GGML_SYCL_BMG_VRAM_CHECK` is still honored when `GGML_SYCL_VRAM_CHECK` is not set. |
 
 1. <a id="sycl-graph-footnote"></a>SYCL Graph support (`GGML_SYCL_ENABLE_GRAPH=1`) is limited to single-GPU workloads and may also depend on the model architecture and kernels in use.
    Performance depends on how often a recorded graph can be reused, which will vary by workload.

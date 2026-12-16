@@ -14,7 +14,7 @@
 	let { header, isActive, onSectionChange, sections }: Props = $props();
 
 	const ITEM_CLASS =
-		'flex w-full cursor-pointer items-center gap-2 rounded-md px-3 py-1.5 text-left text-body-sm transition-colors';
+		'flex w-full cursor-pointer items-center gap-2 rounded-md px-3 py-1.5 text-left text-body-sm';
 </script>
 
 <div class="sticky top-4 hidden flex-col gap-3 md:flex">
