@@ -9,7 +9,7 @@
 #ifdef USE_CUB
 #include <cub/cub.cuh>
 using namespace cub;
-#elif defined(GGML_USE_HIP) && defined(__has_include)
+#elif defined(GGML_USE_HIP)
 #if __has_include(<hipcub/block/block_scan.hpp>) && __has_include(<rocprim/block/block_scan.hpp>)
 #include <hipcub/block/block_scan.hpp>
 #define USE_HIPCUB
