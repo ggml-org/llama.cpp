@@ -235,7 +235,7 @@
 				easing: cubicInOut
 			}}
 			out:fade={{ duration: CHAT_FORM_CONTROLS_FADE_MS, easing: cubicInOut }}
-			class="flex items-center gap-0.5 md:gap-2"
+			class="flex items-center gap-0.5 md:gap-1.5"
 		>
 			<!-- a phone shows the gauge pinned to the chat screen's top right instead -->
 			{#if (showContextGauge.current || contextStatsStore.activeModelId) && !deviceStore.isMobile}
