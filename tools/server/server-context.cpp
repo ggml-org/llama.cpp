@@ -904,17 +904,17 @@ struct server_slot {
 
     // the other slot continues from the first n_tokens tokens, no data is copied: the cells are shared
     // only for a unified KV cache, see can_share_prompt
-    void copy_prefix_to(server_slot & other, int32_t n_tokens) {
-        other.prompt_clear();
+    void copy_prefix_to(server_slot & other, int32_t n_tokens, bool exact) {
+        mem.seq_rm(other.id, -1, -1);
 
-        // the checkpoints past n_tokens are erased when the other slot starts
-        other.prompt = prompt.clone();
-        other.prompt.tokens.keep_first(n_tokens);
+        other.prompt.tokens = prompt.tokens.clone();
+        other.prompt.checkpoints = prompt.checkpoints;
 
-        if (n_tokens == prompt.n_tokens()) {
-            // the only copy that all the memory types support
+        if (exact || n_tokens == prompt.n_tokens()) {
+            // the receiving slot restores the checkpoint before trimming the KV
             mem.seq_cp(id, other.id, -1, -1);
         } else {
+            other.prompt.tokens.keep_first(n_tokens);
             mem.seq_cp(id, other.id, 0, other.prompt.tokens.pos_next());
         }
 
@@ -2003,7 +2003,7 @@ private:
         }
 
         // the cached tokens are kept only if the adapters do not change
-        const int32_t n_have = are_lora_equal(slot.lora, task_loras) ? slot.prompt.tokens.get_common_prefix(task.tokens) : 0;
+        const int32_t n_have = are_lora_equal(slot.lora, task_loras) ? slot.prompt.get_shareable_prefix(task.tokens, share_prompt_exact) : 0;
 
         return slot_sched.select_donor(infos, task, slot.id, n_have);
     }
@@ -2028,9 +2028,10 @@ private:
                 && (donor.state == SLOT_STATE_WAIT_OTHER || donor.state == SLOT_STATE_STARTED || donor.state == SLOT_STATE_PROCESSING_PROMPT);
 
             // even if the donor was stopped or took another task, what it has may still be of use
-            const int32_t n_donor = are_lora_equal(donor.lora, slot.lora) ? donor.prompt.tokens.get_common_prefix(slot.task->tokens) : 0;
+            const int32_t n_donor = are_lora_equal(donor.lora, slot.lora) ? donor.prompt.get_shareable_prefix(slot.task->tokens, share_prompt_exact) : 0;
 
-            if (is_pending && n_donor < slot.n_tokens_donor) {
+            const bool past_split = donor.state == SLOT_STATE_PROCESSING_PROMPT && donor.prompt.n_tokens() > slot.n_tokens_donor;
+            if (is_pending && n_donor < slot.n_tokens_donor && !past_split) {
                 // the nearest split first, the donor goes on to the next one after the copy
                 if (share_prompt_exact && (donor.n_tokens_split == -1 || donor.n_tokens_split > slot.n_tokens_donor)) {
                     donor.n_tokens_split = slot.n_tokens_donor;
@@ -2038,16 +2039,13 @@ private:
                 continue;
             }
 
-            const int32_t n_have = slot.prompt.tokens.get_common_prefix(slot.task->tokens);
+            const int32_t n_have = slot.prompt.get_shareable_prefix(slot.task->tokens, share_prompt_exact);
 
-            // without a partial copy, the donor must have nothing but the shared tokens
-            const bool can_copy = !share_prompt_exact || n_donor == donor.prompt.n_tokens();
-
-            if (can_copy && n_donor > n_have) {
+            if (n_donor > n_have) {
                 SLT_INF(slot, "copying the first %d tokens of the prompt from slot %d (n_have = %d, n_wait = %d)\n", n_donor, donor.id, n_have, slot.n_tokens_donor);
                 SLT_DBG(slot, "%s", "__TEST_TAG_SHARE_PROMPT__\n");
 
-                donor.copy_prefix_to(slot, n_donor);
+                donor.copy_prefix_to(slot, n_donor, share_prompt_exact);
             } else {
                 SLT_WRN(slot, "nothing to copy from slot %d (n_donor = %d, n_have = %d, n_wait = %d)\n", donor.id, n_donor, n_have, slot.n_tokens_donor);
             }

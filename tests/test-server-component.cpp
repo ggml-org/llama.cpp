@@ -678,7 +678,17 @@ static void test_server_slot_sched_donor(testing & t) {
         t.assert_equal("exact: at the end of the shared tokens", 0, sched.select_donor({ info }, task, 3, 0).id_slot);
 
         info.n_task_done = 501;
+        const auto past = make_slot(500, 900, 2000, 501);
+        info.prompt = &past->prompt;
         t.assert_equal("exact: past the shared tokens", -1, sched.select_donor({ info }, task, 3, 0).id_slot);
+
+        auto ckpt = std::make_shared<common_prompt_checkpoint>();
+        ckpt->pos_min = ckpt->pos_max = 249;
+        ckpt->n_tokens = 250;
+        past->prompt.checkpoints.push_back(ckpt);
+        t.assert_equal("exact: reuse checkpoint", 250, sched.select_donor({ info }, task, 3, 0).n_tokens);
+        t.assert_equal("exact: checkpoint saves too little", -1, sched.select_donor({ info }, task, 3, 200).id_slot);
+        t.assert_equal("exact: shorter prefix reuses more", 1, sched.select_donor({ info, make_info(1, *s1) }, task, 3, 0).id_slot);
     }
 
     {
