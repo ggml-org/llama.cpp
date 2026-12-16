@@ -35,12 +35,14 @@
 // AscendC launch stub: block count, reserved slot, stream, then the kernel arguments. The parameter block is passed as scalars so gcc-built host code can call it.
 extern "C" uint32_t gdn_kernel(uint32_t numBlocks, uint32_t reserved, aclrtStream stream,
         void * q, void * k, void * v, void * g, void * beta, void * state,
-        void * pend_k, void * pend_v, void * pend_gb, void * n_rep, void * dst,
+        void * pend_k, void * pend_v, void * pend_gb, void * n_rep, void * dst, void * state_out,
         uint64_t p0, uint64_t p1, uint64_t p2, uint64_t p3, uint64_t p4, uint64_t p5,
         uint64_t p6, uint64_t p7, uint64_t p8, uint64_t p9, uint64_t p10, uint64_t p11,
-        uint64_t p12, uint64_t p13, uint64_t p14, uint64_t p15, uint64_t p16, uint64_t p17);
+        uint64_t p12, uint64_t p13, uint64_t p14, uint64_t p15, uint64_t p16, uint64_t p17,
+        uint64_t p18);
 
-void ggml_cann_gated_delta_net(ggml_backend_cann_context & ctx, ggml_tensor * dst) {
+void ggml_cann_gated_delta_net_fused(ggml_backend_cann_context & ctx, ggml_tensor * dst,
+        void * state_out, int64_t slot_stride) {
     const ggml_tensor * q     = dst->src[0];
     const ggml_tensor * k     = dst->src[1];
     const ggml_tensor * v     = dst->src[2];
@@ -72,6 +74,8 @@ void ggml_cann_gated_delta_net(ggml_backend_cann_context & ctx, ggml_tensor * ds
     p.n_pend   = n_pend > 0 ? (uint32_t) n_pend : 0;
     p.keep     = (pend_k != nullptr && ggml_get_op_params_i32(dst, 2) != 0) ? 1 : 0;
     p.scale    = 1.0f / sqrtf((float) s);
+    GGML_ASSERT(slot_stride >= 0 && slot_stride <= (int64_t) UINT32_MAX);
+    p.dst_slot_stride = (uint32_t) slot_stride;
 
     // The recurrence is independent per state row, so the rows of a pair can be split over more blocks when there are fewer pairs than vector cores. row_split divides s / 8, so each block keeps a multiple of 8 rows.
     const uint32_t pairs = p.h * p.n_seqs;
@@ -131,14 +135,19 @@ void ggml_cann_gated_delta_net(ggml_backend_cann_context & ctx, ggml_tensor * ds
             pend_v  != nullptr ? pend_v->data  : nullptr,
             pend_gb != nullptr ? pend_gb->data : nullptr,
             n_rep   != nullptr ? n_rep->data   : nullptr,
-            dst->data,
+            dst->data, state_out,
             words[0], words[1], words[2], words[3], words[4], words[5],
             words[6], words[7], words[8], words[9], words[10], words[11],
-            words[12], words[13], words[14], words[15], words[16], words[17]);
+            words[12], words[13], words[14], words[15], words[16], words[17],
+            words[18]);
 
     if (ret != 0) {
         GGML_ABORT("CANN: failed to launch gdn_kernel, ret = %u", ret);
     }
+}
+
+void ggml_cann_gated_delta_net(ggml_backend_cann_context & ctx, ggml_tensor * dst) {
+    ggml_cann_gated_delta_net_fused(ctx, dst, nullptr, 0);
 }
 
 #endif // ASCEND_910B || ASCEND_310P

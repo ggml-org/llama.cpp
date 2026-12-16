@@ -51,9 +51,12 @@ struct gdn_kernel_params {
     uint32_t gb_s1, gb_s2, gb_s3;
 
     float scale;
+    // distance between two state snapshot slots of the recurrent-state cache; only used when the kernel writes the cache directly
+    uint32_t dst_slot_stride;
+    uint32_t reserved;
 };
 
-#define GDN_KERNEL_PARAM_WORDS 18
+#define GDN_KERNEL_PARAM_WORDS 19
 
 #if defined(__cplusplus)
 static_assert(sizeof(gdn_kernel_params) == GDN_KERNEL_PARAM_WORDS * sizeof(uint64_t),

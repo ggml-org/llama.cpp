@@ -53,7 +53,7 @@ public:
     __aicore__ inline KernelGdn() = default;
 
     __aicore__ inline void Init(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR g, GM_ADDR beta, GM_ADDR state,
-            GM_ADDR pend_k, GM_ADDR pend_v, GM_ADDR pend_gb, GM_ADDR n_rep, GM_ADDR dst,
+            GM_ADDR pend_k, GM_ADDR pend_v, GM_ADDR pend_gb, GM_ADDR n_rep, GM_ADDR dst, GM_ADDR state_out,
             const gdn_kernel_params & p) {
         params = p;
 
@@ -68,6 +68,11 @@ public:
         gb_gm.SetGlobalBuffer((__gm__ float *) pend_gb);
         n_rep_gm.SetGlobalBuffer((__gm__ int32_t *) n_rep);
         dst_gm.SetGlobalBuffer((__gm__ float *) dst);
+        // a non-null state cache makes the kernel write the recurrent state there instead of the gdn output snapshot tail
+        fused_state = state_out != nullptr;
+        if (fused_state) {
+            state_out_gm.SetGlobalBuffer((__gm__ float *) state_out);
+        }
 
         const uint32_t s = params.s;
         row_split   = params.row_split > 0 ? params.row_split : 1;
@@ -183,7 +188,11 @@ private:
 
     __aicore__ inline void WriteState(uint32_t offset) {
         PipeBarrier<PIPE_ALL>();
-        DataCopy(dst_gm[offset], state_buf.Get<float>(), rows_per * params.s);
+        if (fused_state) {
+            DataCopy(state_out_gm[offset], state_buf.Get<float>(), rows_per * params.s);
+        } else {
+            DataCopy(dst_gm[offset], state_buf.Get<float>(), rows_per * params.s);
+        }
         PipeBarrier<PIPE_ALL>();
     }
 
@@ -197,9 +206,10 @@ private:
         DataCopy(state_buf.Get<float>(), state_gm[state_in_off], rows_per * s);
         PipeBarrier<PIPE_ALL>();
 
+        // fused: the state goes to the recurrent-state cache, so the gdn output snapshot tail is not written
         const uint32_t attn_elems   = s * params.h * params.n_tokens * params.n_seqs;
-        const uint32_t slot_stride  = s * s * params.h * params.n_seqs;
-        const uint32_t state_out    = attn_elems + (seq * params.h + head) * s * s + row0 * s;
+        const uint32_t slot_stride  = fused_state ? params.dst_slot_stride : s * s * params.h * params.n_seqs;
+        const uint32_t state_out    = (fused_state ? 0u : attn_elems) + (seq * params.h + head) * s * s + row0 * s;
 
         bool state_written = false;
         if (params.n_pend > 0) {
@@ -431,8 +441,10 @@ private:
     GlobalTensor<float> gb_gm;
     GlobalTensor<int32_t> n_rep_gm;
     GlobalTensor<float> dst_gm;
+    GlobalTensor<float> state_out_gm;
 
     gdn_kernel_params params;
+    bool fused_state = false;
 
     uint32_t row_split  = 1;
     uint32_t rows_per   = 0;
@@ -443,10 +455,11 @@ private:
 
 extern "C" __global__ __aicore__ void gdn_kernel(
         GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR g, GM_ADDR beta, GM_ADDR state,
-        GM_ADDR pend_k, GM_ADDR pend_v, GM_ADDR pend_gb, GM_ADDR n_rep, GM_ADDR dst,
+        GM_ADDR pend_k, GM_ADDR pend_v, GM_ADDR pend_gb, GM_ADDR n_rep, GM_ADDR dst, GM_ADDR state_out,
         uint64_t p0, uint64_t p1, uint64_t p2, uint64_t p3, uint64_t p4, uint64_t p5,
         uint64_t p6, uint64_t p7, uint64_t p8, uint64_t p9, uint64_t p10, uint64_t p11,
-        uint64_t p12, uint64_t p13, uint64_t p14, uint64_t p15, uint64_t p16, uint64_t p17) {
+        uint64_t p12, uint64_t p13, uint64_t p14, uint64_t p15, uint64_t p16, uint64_t p17,
+        uint64_t p18) {
 #if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 2002)
     // 310P only accepts the combined AI Core task type
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AICORE);
@@ -455,12 +468,12 @@ extern "C" __global__ __aicore__ void gdn_kernel(
 #endif
 
     const uint64_t words[GDN_KERNEL_PARAM_WORDS] = {
-        p0, p1, p2, p3, p4, p5, p6, p7, p8, p9, p10, p11, p12, p13, p14, p15, p16, p17
+        p0, p1, p2, p3, p4, p5, p6, p7, p8, p9, p10, p11, p12, p13, p14, p15, p16, p17, p18
     };
     gdn_kernel_params params;
     __builtin_memcpy(&params, words, sizeof(params));
 
     KernelGdn op;
-    op.Init(q, k, v, g, beta, state, pend_k, pend_v, pend_gb, n_rep, dst, params);
+    op.Init(q, k, v, g, beta, state, pend_k, pend_v, pend_gb, n_rep, dst, state_out, params);
     op.Process();
 }
