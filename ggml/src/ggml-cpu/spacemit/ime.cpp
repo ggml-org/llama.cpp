@@ -970,7 +970,10 @@ class tensor_traits_common : public tensor_traits_base {
                     size_t n_chunks = n_tasks;
                     size_t decode   = sizeof(float) * (neq2 * n_chunks * (2 + DV) + n_tasks * (DK + 2 * DV));
 
-                    size = MAX(prefill, decode);
+                    // Split-KV decode: partial results + per-thread scratch when there is no TCM
+                    size_t split_kv = spacemit_kernels::rvv::flash_attn_ext_f16_split_kv_work_size(op, n_tasks);
+
+                    size = MAX(MAX(prefill, decode), split_kv);
                 }
                 return true;
             default:
@@ -1217,6 +1220,16 @@ class tensor_traits_common : public tensor_traits_base {
 #else
         const bool use_tiled_ime2 = false;
 #endif
+
+        // decode with grouped query heads: share the K/V reads of a KV head
+        const int64_t n_kv_chunks =
+            use_tiled ? 0 : spacemit_kernels::rvv::flash_attn_ext_f16_split_kv_chunks(dst, nth);
+        if (n_kv_chunks > 0) {
+            spacemit_kernels::rvv::forward_flash_attn_ext_f16_split_kv_vlen1024_vf16(
+                params, dst, n_kv_chunks, ggml::cpu::riscv64_spacemit::tls_context.tcm_buffer,
+                ggml::cpu::riscv64_spacemit::tls_context.tcm_buffer_size);
+            return;
+        }
 
         // 4x chunks per thread
         // int     nth_scaled = nth * 4;

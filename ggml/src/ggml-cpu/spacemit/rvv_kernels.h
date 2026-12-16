@@ -88,6 +88,17 @@ void forward_flash_attn_ext_f16_one_chunk_vlen1024_vf16(const ggml_compute_param
                                                         void *                      tcm_buffer,
                                                         size_t                      tcm_buffer_size);
 
+// split-KV decode for grouped query heads: number of KV chunks per KV head, 0 if it does not apply
+int64_t flash_attn_ext_f16_split_kv_chunks(const ggml_tensor * dst, int nth);
+
+size_t flash_attn_ext_f16_split_kv_work_size(const ggml_tensor * dst, int nth);
+
+void forward_flash_attn_ext_f16_split_kv_vlen1024_vf16(const ggml_compute_params * params,
+                                                       ggml_tensor *               dst,
+                                                       int64_t                     n_chunks,
+                                                       void *                      tcm_buffer,
+                                                       size_t                      tcm_buffer_size);
+
 void forward_flash_attn_ext_f16_tiled_vlen1024_vf16(const ggml_compute_params * params,
                                                     ggml_tensor *               dst,
                                                     int                         ir0,
