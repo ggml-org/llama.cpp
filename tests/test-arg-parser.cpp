@@ -290,6 +290,21 @@ static void test(void) {
     assert(params.n_predict == 6789);
     assert(params.n_batch == 9090);
 
+    {
+        common_params pin_params;
+        assert(pin_params.cache_pin_ram_mib == 0);
+
+        argv = {"binary_name", "--cache-pin-ram", "4096"};
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), pin_params, LLAMA_EXAMPLE_SERVER));
+        assert(pin_params.cache_pin_ram_mib == 4096);
+
+        argv = {"binary_name", "--cache-pin-ram", "-5"};
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), pin_params, LLAMA_EXAMPLE_SERVER));
+        assert(pin_params.cache_pin_ram_mib == 0);
+
+        common_state_pool_init(0);
+    }
+
     // --draft cannot be used outside llama-speculative
     argv = {"binary_name", "--spec-draft-n-max", "123"};
     assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_SPECULATIVE));

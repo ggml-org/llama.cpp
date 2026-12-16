@@ -55,8 +55,26 @@ static __global__ void ggml_cuda_batch_copy_kernel(const ggml_cuda_batch_copy_de
 struct ggml_cuda_batch_copy_mapping {
     void * host = nullptr;
     unsigned char * device = nullptr;
+    bool registered = false;
 
     ggml_cuda_batch_copy_mapping(void * host, size_t size) {
+        {
+            cudaPointerAttributes first_attr = {};
+            cudaPointerAttributes last_attr  = {};
+            const bool ok_first = cudaPointerGetAttributes(&first_attr, host) == cudaSuccess;
+            const bool ok_last  = cudaPointerGetAttributes(&last_attr, (const char *) host + size - 1) == cudaSuccess;
+            if (!ok_first || !ok_last) {
+                (void) cudaGetLastError();
+            } else if (first_attr.type == cudaMemoryTypeHost && last_attr.type == cudaMemoryTypeHost &&
+                       first_attr.devicePointer != nullptr && last_attr.devicePointer != nullptr &&
+                       (const char *) last_attr.devicePointer - (const char *) first_attr.devicePointer ==
+                       (const char *) host + size - 1 - (const char *) host) {
+                this->host   = host;
+                this->device = (unsigned char *) first_attr.devicePointer;
+                return;
+            }
+        }
+
         const cudaError_t err = cudaHostRegister(host, size, cudaHostRegisterMapped | cudaHostRegisterPortable);
         if (err != cudaSuccess) {
             (void) cudaGetLastError();
@@ -65,6 +83,7 @@ struct ggml_cuda_batch_copy_mapping {
             return;
         }
         this->host = host;
+        this->registered = true;
         if (cudaHostGetDevicePointer((void **) &device, host, 0) != cudaSuccess) {
             (void) cudaGetLastError();
             device = nullptr;
@@ -76,7 +95,7 @@ struct ggml_cuda_batch_copy_mapping {
     ggml_cuda_batch_copy_mapping & operator=(const ggml_cuda_batch_copy_mapping &) = delete;
 
     ~ggml_cuda_batch_copy_mapping() {
-        if (host) {
+        if (registered) {
             // Release only the registration acquired by this object.
             CUDA_CHECK(cudaHostUnregister(host));
         }
