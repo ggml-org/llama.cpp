@@ -128,10 +128,6 @@
 
 		return showStop || canSend ? !voice.unavailableReason : true;
 	});
-	// an empty message with a microphone that can record has nothing to send: the microphone alone
-	let showSubmit = $derived(
-		canSend || isSendWaiting || !showRecord || Boolean(voice?.unavailableReason)
-	);
 
 	let selectorModelRef: ModelsSelector | undefined = $state(undefined);
 
@@ -324,7 +320,7 @@
 				class="size-icon-md fill-muted-foreground stroke-muted-foreground group-hover:fill-destructive group-hover:stroke-destructive hover:fill-destructive hover:stroke-destructive"
 			/>
 		</Button>
-	{:else if showSubmit}
+	{:else}
 		<ChatFormActionSubmit
 			canSend={canSend && (showModelSelector ? hasModelSelected && isSelectedModelInCache : true)}
 			{disabled}

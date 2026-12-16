@@ -2,7 +2,7 @@
 	import { Button } from '@ggml-org/llama-ui/ui/button';
 	import * as HoverCard from '@ggml-org/llama-ui/ui/hover-card';
 	import * as Tooltip from '@ggml-org/llama-ui/ui/tooltip';
-	import { Mic, MicOff, Square } from '@lucide/svelte';
+	import { Mic, MicOff } from '@lucide/svelte';
 	import {
 		ICON_CLASS_DEFAULT,
 		VOICE_MODE_MESSAGE,
@@ -157,7 +157,7 @@
 {#snippet micButton()}
 	<Button
 		class="group size-8 max-md:size-9 rounded-full p-0 {isRecording
-			? 'matte-orb orb-danger text-white! hover:bg-transparent'
+			? 'matte-orb orb-info text-white! hover:bg-transparent'
 			: showWarning
 				? 'bg-surface-warning text-fg-warning hover:bg-surface-warning'
 				: ''}"
@@ -187,7 +187,8 @@
 		>
 
 		{#if isRecording}
-			<Square class="{ICON_CLASS_DEFAULT} fill-white" />
+			<!-- lit, not a stop square: stop is for a streaming reply -->
+			<Mic class={ICON_CLASS_DEFAULT} />
 		{:else if showWarning}
 			<MicOff class={ICON_CLASS_DEFAULT} />
 		{:else if secondary}
