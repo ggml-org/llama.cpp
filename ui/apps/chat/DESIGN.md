@@ -914,7 +914,7 @@ lists; 16 to 32px (`lg` to `2xl`) separate sections. Controls are 32, 36 or 40px
 pair, and icons use the `size-icon-*` roles. Inside buttons, toggles and menu items an icon is
 16px (`size-icon-md`) unless a smaller control calls for less. The chat column is centred with
 a generous bottom offset so the floating chat form never covers the last message. The desktop
-sidebar is 18rem wide by default, can be resized, and collapses to a 3rem strip.
+sidebar is 20rem wide by default, can be resized, and collapses to a 3rem strip.
 
 ### Safe areas
 

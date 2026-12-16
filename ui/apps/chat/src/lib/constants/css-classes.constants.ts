@@ -72,6 +72,13 @@ export const ICON_CLASS_SM = 'size-icon-sm';
 /** Extra-small Tailwind size class for inline icons. */
 export const ICON_CLASS_XS = 'size-icon-xs';
 
+/** The hover fill of a bare key, the sidebar's logo and rail keys: the card colour, by day and night. */
+export const KEY_HOVER_FILL_CLASS = 'hover:bg-card! dark:hover:bg-muted-foreground/15!';
+
+/** Lets a sidebar key answer the pointer over half the gap above and below it too, so keys stacked with that gap leave no dead strip between them. */
+export const KEY_GAP_REACH_CLASS =
+	'relative md:after:absolute md:after:inset-x-0 md:after:-inset-y-0.5';
+
 /**
  * The model selector's trigger, a ghost button under the chat form: no fill and no blur at rest,
  * so it shows exactly the colour behind it.
