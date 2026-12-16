@@ -2170,8 +2170,22 @@ class TextModel(ModelBase):
         tokens: list[str] = []
         toktypes: list[int] = []
 
-        from transformers import AutoTokenizer
-        tokenizer = AutoTokenizer.from_pretrained(self.dir_model)
+        from transformers import AutoTokenizer, PreTrainedTokenizerFast
+
+        try:
+            tokenizer = AutoTokenizer.from_pretrained(self.dir_model)
+        except ValueError as exc:
+            if "Tokenizer class TokenizersBackend does not exist" not in str(exc):
+                raise
+            tokenizer_config = self.dir_model / "tokenizer_config.json"
+            if not tokenizer_config.is_file() or not (self.dir_model / "tokenizer.json").is_file():
+                raise ValueError(f"TokenizersBackend fallback requires tokenizer_config.json and tokenizer.json in {self.dir_model}") from exc
+            with tokenizer_config.open(encoding="utf-8") as f:
+                config = json.load(f)
+            if config.get("tokenizer_class") != "TokenizersBackend" or config.get("auto_map"):
+                raise ValueError(f"TokenizersBackend fallback requires tokenizer_class=TokenizersBackend and no auto_map in {tokenizer_config}") from exc
+            # Transformers 4 uses PreTrainedTokenizerFast for this backend.
+            tokenizer = PreTrainedTokenizerFast.from_pretrained(self.dir_model)
         assert tokenizer is not None
         vocab_size = self.hparams.get("vocab_size", len(tokenizer.vocab))
         assert max(tokenizer.vocab.values()) < vocab_size

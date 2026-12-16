@@ -898,6 +898,7 @@ class DFlashModel(Qwen3Model):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self._target_is_inkling2 = False
+        self._target_is_qwen4 = False
         if self.target_model_dir is not None:
             target_hparams = ModelBase.load_hparams(self.target_model_dir, False)
             self._target_is_inkling2 = get_model_architecture(target_hparams, ModelType.TEXT).startswith("Inkling2")
@@ -932,6 +933,7 @@ class DFlashModel(Qwen3Model):
         if target_cls is not type(self):
             if target_arch == "NemotronHForCausalLM":
                 setattr(self, "is_moe", "num_experts_per_tok" in target_hparams)
+            self._target_is_qwen4 = target_cls.model_arch == gguf.MODEL_ARCH.QWEN4EXP
             target_cls.set_vocab(self)  # ty: ignore[missing-attribute]
         else:
             super().set_vocab()
@@ -941,6 +943,12 @@ class DFlashModel(Qwen3Model):
         mask_token_id = self.hparams.get("dflash_config", {}).get("mask_token_id")
         if mask_token_id is not None:
             self.gguf_writer.add_mask_token_id(mask_token_id)
+
+    def get_vocab_base_pre(self, tokenizer) -> str:
+        if self._target_is_qwen4:
+            from .qwen4exp import _get_qwen4_vocab_base_pre
+            return _get_qwen4_vocab_base_pre(self, tokenizer)
+        return super().get_vocab_base_pre(tokenizer)
 
     def set_gguf_parameters(self):
         super().set_gguf_parameters()
