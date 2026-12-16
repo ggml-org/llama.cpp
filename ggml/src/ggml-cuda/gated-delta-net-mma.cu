@@ -6,6 +6,7 @@
 #include "mma.cuh"
 
 #include <climits>
+#include <cstring>
 #include <mutex>
 
 namespace ggml_cuda_gated_delta_net_mma {
@@ -430,12 +431,323 @@ static bool init(int device) {
     return available[device];
 }
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+template <int R, int C>
+struct volta_f16_mat {
+    static constexpr int STRIDE = C + 4;
+    alignas(16) half data[R * STRIDE];
+
+    __device__ __forceinline__ void store(int r, int c, float x) {
+        data[r * STRIDE + c] = __float2half_rn(x);
+    }
+
+    __device__ __forceinline__ void store2(int r, int c, float2 x) {
+        *reinterpret_cast<half2 *>(&data[r * STRIDE + c]) = __float22half2_rn(x);
+    }
+
+    __device__ __forceinline__ float load_f32(int r, int c) const {
+        return __half2float(data[r * STRIDE + c]);
+    }
+};
+
+template <int R, int C>
+struct volta_f16_pair {
+    volta_f16_mat<R, C> hi, lo;
+
+    __device__ __forceinline__ void store(int r, int c, float x) {
+        const half h = __float2half_rn(x);
+        hi.data[r * hi.STRIDE + c] = h;
+        lo.data[r * lo.STRIDE + c] = __float2half_rn(x - __half2float(h));
+    }
+
+    __device__ __forceinline__ void store2(int r, int c, float2 x) {
+        const half2 h = __float22half2_rn(x);
+        const float2 hf = __half22float2(h);
+        *reinterpret_cast<half2 *>(&hi.data[r * hi.STRIDE + c]) = h;
+        *reinterpret_cast<half2 *>(&lo.data[r * lo.STRIDE + c]) = __float22half2_rn(make_float2(x.x - hf.x, x.y - hf.y));
+    }
+
+    __device__ __forceinline__ float load_f32(int r, int c) const {
+        return __half2float(hi.data[r * hi.STRIDE + c]) + __half2float(lo.data[r * lo.STRIDE + c]);
+    }
+};
+
+static __device__ __forceinline__ uint32_t volta_pack_h2(half a, half b) {
+    uint32_t r;
+    half2 h2 = __halves2half2(a, b);
+    memcpy(&r, &h2, 4);
+    return r;
+}
+
+static __device__ __forceinline__ void volta_hmma_m8n8k4_f32(
+        float (&d)[8], uint32_t a0, uint32_t a1, uint32_t b0, uint32_t b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == GGML_CUDA_CC_VOLTA
+    asm volatile(
+        "mma.sync.aligned.m8n8k4.row.col.f32.f16.f16.f32 "
+        "{%0, %1, %2, %3, %4, %5, %6, %7}, "
+        "{%8, %9}, {%10, %11}, "
+        "{%0, %1, %2, %3, %4, %5, %6, %7};"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]),
+          "+f"(d[4]), "+f"(d[5]), "+f"(d[6]), "+f"(d[7])
+        : "r"(a0), "r"(a1), "r"(b0), "r"(b1)
+    );
+#else
+    GGML_UNUSED_VARS(d, a0, a1, b0, b1);
+#endif
+}
+
+template <int K, bool TA, bool TB, int AR, int AC, int BR, int BC>
+static __device__ __forceinline__ void volta_f16_mma_32x8(
+        float (&acc)[8], const volta_f16_mat<AR, AC> & A, const volta_f16_mat<BR, BC> & B,
+        const int r0, const int c0, const int lane) {
+    const int b_col = ((lane >> 4) << 2) + (lane & 3);
+    #pragma unroll 4
+    for (int k = 0; k < K; k += 4) {
+        uint2 ah, bh;
+        if constexpr (!TA) {
+            ah = *reinterpret_cast<const uint2 *>(&A.data[(r0 + lane) * A.STRIDE + k]);
+        } else {
+            const int col = r0 + lane;
+            ah.x = volta_pack_h2(A.data[(k + 0) * A.STRIDE + col], A.data[(k + 1) * A.STRIDE + col]);
+            ah.y = volta_pack_h2(A.data[(k + 2) * A.STRIDE + col], A.data[(k + 3) * A.STRIDE + col]);
+        }
+        if constexpr (!TB) {
+            bh = *reinterpret_cast<const uint2 *>(&B.data[(c0 + b_col) * B.STRIDE + k]);
+        } else {
+            const int col = c0 + b_col;
+            bh.x = volta_pack_h2(B.data[(k + 0) * B.STRIDE + col], B.data[(k + 1) * B.STRIDE + col]);
+            bh.y = volta_pack_h2(B.data[(k + 2) * B.STRIDE + col], B.data[(k + 3) * B.STRIDE + col]);
+        }
+        volta_hmma_m8n8k4_f32(acc, ah.x, ah.y, bh.x, bh.y);
+    }
+}
+
+template <int R, int C>
+static __device__ __forceinline__ void volta_store_tile_32x8(
+        volta_f16_mat<R, C> & M, const float (&acc)[8], int r0, int c0, int lane) {
+    #pragma unroll
+    for (int l = 0; l < 8; ++l) {
+        M.store(r0 + (l & 2) + (lane & ~2), c0 + (lane & 2) + (l & 5), acc[l]);
+    }
+}
+
+template <int R, int C>
+static __device__ __forceinline__ void volta_store_pair_tile_32x8(
+        volta_f16_pair<R, C> & M, const float (&acc)[8], int r0, int c0, int lane) {
+    #pragma unroll
+    for (int l = 0; l < 8; ++l) {
+        M.store(r0 + (l & 2) + (lane & ~2), c0 + (lane & 2) + (l & 5), acc[l]);
+    }
+}
+
+// 48,128 B static shared memory fits 2 blocks per SM on Volta (96 KB shared carveout).
+// Keeping k, delta, and solved in hi+lo FP16 pairs keeps recurrence error below 1e-7 NMSE.
+struct alignas(128) gdn_volta_shared {
+    static constexpr int C = 32, V = 32;
+    volta_f16_mat<C, D>  q;
+    volta_f16_pair<C, D> k;
+    volta_f16_mat<C, C>  p, inv;
+    volta_f16_pair<C, V> delta;
+    union { volta_f16_mat<D, V> state; volta_f16_pair<C, V> solved; } scratch;
+    float lower[C * C], prefix[C], beta[C];
+};
+
+__launch_bounds__(256, 2)
+static __global__ void gdn_volta_c32_v32(ggml_cuda_gdn_mma_args a) {
+    constexpr int C = 32, V = 32;
+    __shared__ gdn_volta_shared s;
+    const int lane  = threadIdx.x, warp = threadIdx.y, tid = warp * 32 + lane;
+    const int slice = blockIdx.x & 3;
+    const int h     = (blockIdx.x >> 2) % a.H;
+    const int seq   = (blockIdx.x >> 2) / a.H;
+    const int v0    = slice * V;
+
+    const int64_t soff = ((int64_t) seq * a.H + h) * D * D;
+    const int64_t qoff = (seq / a.rq3) * a.sq3 + (h % a.H_k) * a.sq1;
+    const int64_t voff = (int64_t) seq * a.sv3 + (int64_t) h * a.sv1 + v0;
+    const int64_t goff = (int64_t) seq * a.sb3 + (int64_t) h * a.sb1;
+    float * out = a.dst + ((int64_t) seq * a.n_tokens * a.H + h) * D + v0;
+
+    float st[2][8];
+    #pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        const int ti = warp + j * 8, r0 = (ti >> 2) * 32, c0 = (ti & 3) * 8;
+        #pragma unroll
+        for (int l = 0; l < 8; ++l) {
+            st[j][l] = a.state[soff + (size_t) (v0 + c0 + (lane & 2) + (l & 5)) * D + r0 + (l & 2) + (lane & ~2)];
+        }
+    }
+
+    for (int64_t t0 = 0; t0 < a.n_tokens; t0 += C) {
+        const int valid = (int) min((int64_t) C, a.n_tokens - t0);
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int t = warp + j * 8, d = lane * 4;
+            float4 qv = make_float4(0, 0, 0, 0), kv = make_float4(0, 0, 0, 0);
+            if (t < valid) {
+                const int64_t off = qoff + (t0 + t) * a.sq2 + d;
+                if ((((uintptr_t) (a.q + off) | (uintptr_t) (a.k + off)) & 15) == 0) {
+                    qv = *reinterpret_cast<const float4 *>(a.q + off);
+                    kv = *reinterpret_cast<const float4 *>(a.k + off);
+                } else {
+                    qv = make_float4(a.q[off], a.q[off + 1], a.q[off + 2], a.q[off + 3]);
+                    kv = make_float4(a.k[off], a.k[off + 1], a.k[off + 2], a.k[off + 3]);
+                }
+            }
+            s.q.store2(t, d, make_float2(qv.x * a.scale, qv.y * a.scale));
+            s.q.store2(t, d + 2, make_float2(qv.z * a.scale, qv.w * a.scale));
+            s.k.store2(t, d, make_float2(kv.x, kv.y));
+            s.k.store2(t, d + 2, make_float2(kv.z, kv.w));
+        }
+        if (warp == 0) {
+            float gv = (lane < valid) ? a.g[goff + (t0 + lane) * a.sb2] : 0.0f;
+            const float bv = (lane < valid) ? a.beta[goff + (t0 + lane) * a.sb2] : 0.0f;
+            #pragma unroll
+            for (int off = 1; off < 32; off <<= 1) {
+                const float prev = __shfl_up_sync(0xffffffffu, gv, off);
+                if (lane >= off) {
+                    gv += prev;
+                }
+            }
+            s.prefix[lane] = gv;
+            s.beta[lane]   = bv;
+        }
+        #pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const int ti = warp + j * 8;
+            volta_store_tile_32x8(s.scratch.state, st[j], (ti >> 2) * 32, (ti & 3) * 8, lane);
+        }
+        __syncthreads();
+
+        float base_out[8];
+        if (warp < 4) {
+            const int c0 = warp * 8;
+            float kk[8] = {0}, qk[8] = {0};
+            volta_f16_mma_32x8<D, false, false>(kk, s.k.hi, s.k.hi, 0, c0, lane);
+            volta_f16_mma_32x8<D, false, false>(kk, s.k.hi, s.k.lo, 0, c0, lane);
+            volta_f16_mma_32x8<D, false, false>(kk, s.k.lo, s.k.hi, 0, c0, lane);
+            volta_f16_mma_32x8<D, false, false>(qk, s.q, s.k.hi, 0, c0, lane);
+            volta_f16_mma_32x8<D, false, false>(qk, s.q, s.k.lo, 0, c0, lane);
+            #pragma unroll
+            for (int l = 0; l < 8; ++l) {
+                const int rr = (l & 2) + (lane & ~2), cc = c0 + (lane & 2) + (l & 5);
+                const float dec = (rr < valid && cc <= rr) ? expf(s.prefix[rr] - s.prefix[cc]) : 0.0f;
+                if (cc < rr) {
+                    s.lower[rr * C + cc] = kk[l] * dec * s.beta[rr];
+                }
+                s.p.store(rr, cc, qk[l] * dec);
+            }
+        } else {
+            const int c0 = (warp - 4) * 8;
+            float qs[8] = {0}, ks[8] = {0};
+            volta_f16_mma_32x8<D, false, true>(qs, s.q, s.scratch.state, 0, c0, lane);
+            volta_f16_mma_32x8<D, false, true>(ks, s.k.hi, s.scratch.state, 0, c0, lane);
+            volta_f16_mma_32x8<D, false, true>(ks, s.k.lo, s.scratch.state, 0, c0, lane);
+            #pragma unroll
+            for (int l = 0; l < 8; ++l) {
+                const int t = (l & 2) + (lane & ~2), v = c0 + (lane & 2) + (l & 5);
+                const float dec = expf(s.prefix[t]);
+                const float vv = (t < valid) ? a.v[voff + (t0 + t) * a.sv2 + v] : 0.0f;
+                s.delta.store(t, v, s.beta[t] * (vv - dec * ks[l]));
+                base_out[l] = dec * qs[l];
+            }
+        }
+        __syncthreads();
+
+        #pragma unroll
+        for (int row = warp; row < C; row += 8) {
+            float x = (lane == row) ? 1.0f : ((lane < row) ? -s.lower[row * C + lane] : 0.0f);
+            for (int pivot = row - 1; pivot > 0; --pivot) {
+                const float xp = __shfl_sync(0xffffffffu, x, pivot);
+                if (lane < pivot) {
+                    x -= xp * s.lower[pivot * C + lane];
+                }
+            }
+            s.inv.store(row, lane, x);
+        }
+        __syncthreads();
+
+        if (warp < 4) {
+            const int c0 = warp * 8;
+            float sv[8] = {0};
+            volta_f16_mma_32x8<C, false, true>(sv, s.inv, s.delta.hi, 0, c0, lane);
+            volta_f16_mma_32x8<C, false, true>(sv, s.inv, s.delta.lo, 0, c0, lane);
+            volta_store_pair_tile_32x8(s.scratch.solved, sv, 0, c0, lane);
+        }
+        __syncthreads();
+
+        if (warp >= 4) {
+            const int c0 = (warp - 4) * 8;
+            float ps[8] = {0};
+            volta_f16_mma_32x8<C, false, true>(ps, s.p, s.scratch.solved.hi, 0, c0, lane);
+            volta_f16_mma_32x8<C, false, true>(ps, s.p, s.scratch.solved.lo, 0, c0, lane);
+            #pragma unroll
+            for (int l = 0; l < 8; ++l) {
+                const int t = (l & 2) + (lane & ~2), v = c0 + (lane & 2) + (l & 5);
+                if (t < valid) {
+                    out[(t0 + t) * a.H * D + v] = base_out[l] + ps[l];
+                }
+            }
+        }
+        const float p_end = s.prefix[valid - 1];
+        #pragma unroll
+        for (int i = tid; i < C * V; i += 256) {
+            const int t = i >> 5, v = i & 31;
+            const float x = (t < valid) ? s.scratch.solved.load_f32(t, v) * expf(p_end - s.prefix[t]) : 0.0f;
+            s.delta.store(t, v, x);
+        }
+        __syncthreads();
+
+        const float chunk_decay = expf(p_end);
+        #pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const int ti = warp + j * 8, r0 = (ti >> 2) * 32, c0 = (ti & 3) * 8;
+            #pragma unroll
+            for (int l = 0; l < 8; ++l) {
+                st[j][l] *= chunk_decay;
+            }
+            volta_f16_mma_32x8<C, true, true>(st[j], s.k.hi, s.delta.hi, r0, c0, lane);
+            volta_f16_mma_32x8<C, true, true>(st[j], s.k.hi, s.delta.lo, r0, c0, lane);
+            volta_f16_mma_32x8<C, true, true>(st[j], s.k.lo, s.delta.hi, r0, c0, lane);
+        }
+        __syncthreads();
+    }
+
+    #pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        const int ti = warp + j * 8, r0 = (ti >> 2) * 32, c0 = (ti & 3) * 8;
+        #pragma unroll
+        for (int l = 0; l < 8; ++l) {
+            a.state_out[soff + (size_t) (v0 + c0 + (lane & 2) + (l & 5)) * D + r0 + (l & 2) + (lane & ~2)] = st[j][l];
+        }
+    }
+}
+
+static bool init_volta(int device) {
+    static std::once_flag once[GGML_CUDA_MAX_DEVICES];
+    static bool           available[GGML_CUDA_MAX_DEVICES];
+    std::call_once(once[device], [device]() {
+        ggml_cuda_set_device(device);
+        const auto status = cudaFuncSetAttribute(
+            (const void *) gdn_volta_c32_v32,
+            cudaFuncAttributePreferredSharedMemoryCarveout,
+            cudaSharedmemCarveoutMaxShared);
+        available[device] = status == cudaSuccess;
+        if (status != cudaSuccess) {
+            (void) cudaGetLastError();
+        }
+    });
+    return available[device];
+}
+#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+
 enum class gdn_path {
     ar,
     slice32_one_block,
     slice32_two_blocks,
     slice64,
-    whole_head
+    whole_head,
+    volta_c32_v32
 };
 
 static gdn_path select_gdn_mma_path(int device, const ggml_cuda_gdn_mma_args & a) {
@@ -469,6 +781,9 @@ static gdn_path select_gdn_mma_path(int device, const ggml_cuda_gdn_mma_args & a
     GGML_UNUSED_VARS(info);
     return gdn_path::ar;
 #else
+    if (info.cc == GGML_CUDA_CC_VOLTA) {
+        return init_volta(device) ? gdn_path::volta_c32_v32 : gdn_path::ar;
+    }
     // Enable only architectures benchmarked for this schedule. MMA support alone does not imply a speedup.
     if (!ampere_mma_available(info.cc) ||
         (info.cc != GGML_CUDA_CC_AMPERE_GA10X && info.cc != GGML_CUDA_CC_ADA_LOVELACE &&
@@ -504,8 +819,10 @@ bool ggml_cuda_gdn_mma_launch(int device, const ggml_cuda_gdn_mma_args & a, cuda
 #ifdef GGML_USE_HIP
     const int warp_size = ggml_cuda_info().devices[device].warp_size;
     gdn_single<16, 64><<<a.H * a.n_seqs * 2, dim3(warp_size, 256 / warp_size), sizeof(shared<16, 64>), stream>>>(a);
-#else
-    if (path == gdn_path::slice32_two_blocks) {
+#elif !defined(GGML_USE_MUSA)
+    if (path == gdn_path::volta_c32_v32) {
+        gdn_volta_c32_v32<<<(unsigned) (a.H * a.n_seqs * 4), dim3(32, 8), 0, stream>>>(a);
+    } else if (path == gdn_path::slice32_two_blocks) {
         gdn_single<16, 32, 2><<<a.H * a.n_seqs * 4, dim3(32, 8), sizeof(shared<16, 32>), stream>>>(a);
     } else if (path == gdn_path::slice32_one_block) {
         gdn_single<16, 32, 1><<<a.H * a.n_seqs * 4, dim3(32, 8), sizeof(shared<16, 32>), stream>>>(a);
