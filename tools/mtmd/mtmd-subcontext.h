@@ -13,6 +13,7 @@
 #include <memory>
 #include <random>
 #include <functional>
+#include <optional>
 #include <vector>
 
 // !!! Internal header, to be used by mtmd only !!!
@@ -253,7 +254,8 @@ private:
     bool encode_audio_pieces(mtmd_subctx_encode_params * params, int64_t max_frames);
 
     // only initialize backend buffers, but do not allocate them yet
-    support_info_graph reserve_compute_meta(const mtmd_image_f32_batch & batch);
+    // returns nullopt when the compute buffers could not be allocated (eg. not enough memory)
+    std::optional<support_info_graph> reserve_compute_meta(const mtmd_image_f32_batch & batch);
 
     // reserve the worst-case graph of every step the model can run, besides the one of get_dummy_batch()
     // each step is reserved with reserve_step(), so that no encode() needs a bigger compute buffer than the warmup
