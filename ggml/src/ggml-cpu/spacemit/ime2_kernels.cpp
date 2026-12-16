@@ -955,14 +955,14 @@ void gemm_kernel_i8mxfp4_mrow_ref(size_t          blk_len,
     }
 }
 
-void gemm_kernel_i8i2k_m1(size_t          blk_len,
-                          const uint8_t * quant_a_ptr,
-                          const uint8_t * quant_b_data,
-                          float *         c_ptr,
-                          size_t          count_m,
-                          size_t          count_n,
-                          size_t          k_blks,
-                          size_t          ldc) {
+static void gemm_kernel_i8i2k_m1(size_t          blk_len,
+                                 const uint8_t * quant_a_ptr,
+                                 const uint8_t * quant_b_data,
+                                 float *         c_ptr,
+                                 size_t          count_m,
+                                 size_t          count_n,
+                                 size_t          k_blks,
+                                 size_t          ldc) {
     constexpr size_t NB_COLS = 32;
     using blk_type           = nrow_block_q2_k<NB_COLS>;
 
@@ -1175,20 +1175,20 @@ void gemm_kernel_i8i2k_m1(size_t          blk_len,
     }
 }
 
-void gemm_kernel_i8i2k_m4(size_t          blk_len,
-                          const uint8_t * quant_a_ptr,
-                          const uint8_t * quant_b_data,
-                          float *         c_ptr,
-                          size_t          count_m,
-                          size_t          count_n,
-                          size_t          k_blks,
-                          size_t          ldc) {
+static void gemm_kernel_i8i2k_m4(size_t          blk_len,
+                                 const uint8_t * quant_a_ptr,
+                                 const uint8_t * quant_b_data,
+                                 float *         c_ptr,
+                                 size_t          count_m,
+                                 size_t          count_n,
+                                 size_t          k_blks,
+                                 size_t          ldc) {
     constexpr size_t NB_COLS = 32;
     using blk_type           = nrow_block_q2_k<NB_COLS>;
 
     int64_t  b_ncol_block_stride = sizeof(blk_type) * k_blks;
-    _Float16 scale               = 0.0625f;
-    _Float16 scale_1             = 16.0f;
+    _Float16 scale               = static_cast<_Float16>(0.0625f);
+    _Float16 scale_1             = static_cast<_Float16>(16.0f);
 
     for (size_t ni = 0; ni < count_n; ni += NB_COLS) {
         uint8_t * b_data = (uint8_t *) quant_b_data + (ni / NB_COLS) * b_ncol_block_stride;
@@ -1416,21 +1416,19 @@ void gemm_kernel_i8i2k_m4(size_t          blk_len,
     }
 }
 
-void gemm_kernel_i8i3k_m1(size_t          blk_len,
-                          const uint8_t * quant_a_ptr,
-                          const uint8_t * quant_b_data,
-                          float *         c_ptr,
-                          size_t          count_m,
-                          size_t          count_n,
-                          size_t          k_blks,
-                          size_t          ldc) {
+static void gemm_kernel_i8i3k_m1(size_t          blk_len,
+                                 const uint8_t * quant_a_ptr,
+                                 const uint8_t * quant_b_data,
+                                 float *         c_ptr,
+                                 size_t          count_m,
+                                 size_t          count_n,
+                                 size_t          k_blks,
+                                 size_t          ldc) {
     constexpr size_t NB_COLS = 32;  //only support 32 in ASM
     using blk_type           = nrow_block_q3_k<NB_COLS>;
 
     const blk_type * b_base = reinterpret_cast<const blk_type *>(quant_b_data);
 
-    int64_t a_blk_stride        = q8k_blk_size(256);
-    int64_t a_nrow_block_stride = a_blk_stride;
     int64_t b_ncol_block_stride = sizeof(blk_type);
 
     // Constants used by q3_k scaling in HP branch:
@@ -2028,14 +2026,14 @@ void gemm_kernel_i8i3k_m1(size_t          blk_len,
     }
 }
 
-void gemm_kernel_i8i3k_m4(size_t          blk_len,
-                          const uint8_t * quant_a_ptr,
-                          const uint8_t * quant_b_data,
-                          float *         c_ptr,
-                          size_t          count_m,
-                          size_t          count_n,
-                          size_t          k_blks,
-                          size_t          ldc) {
+static void gemm_kernel_i8i3k_m4(size_t          blk_len,
+                                 const uint8_t * quant_a_ptr,
+                                 const uint8_t * quant_b_data,
+                                 float *         c_ptr,
+                                 size_t          count_m,
+                                 size_t          count_n,
+                                 size_t          k_blks,
+                                 size_t          ldc) {
     using blk_type           = nrow_block_q3_k<32>;
     constexpr size_t NB_COLS = 32;  //only support 32 in ASM
 
@@ -2427,15 +2425,15 @@ void gemm_kernel_i8i3k_m4(size_t          blk_len,
     }
 }
 
-void gemm_kernel_i8i4_m1(size_t          blk_len,
-                         const uint8_t * quant_a_ptr,
-                         const uint8_t * quant_b_data,
-                         const uint8_t * quant_b_zp,
-                         float *         c_ptr,
-                         size_t          count_m,
-                         size_t          count_n,
-                         size_t          k_blks,
-                         size_t          ldc) {
+static void gemm_kernel_i8i4_m1(size_t          blk_len,
+                                const uint8_t * quant_a_ptr,
+                                const uint8_t * quant_b_data,
+                                const uint8_t * quant_b_zp,
+                                float *         c_ptr,
+                                size_t          count_m,
+                                size_t          count_n,
+                                size_t          k_blks,
+                                size_t          ldc) {
     if (quant_b_zp == NULL) {
         for (size_t n = 0; n < count_n; n += 32) {
             size_t    nblks         = (count_n - n) > 32 ? 32 : count_n - n;
@@ -2880,15 +2878,15 @@ void gemm_kernel_i8i4_m1(size_t          blk_len,
     }
 }
 
-void gemm_kernel_i8i4_hp_m1(size_t          blk_len,
-                            const uint8_t * quant_a_ptr,
-                            const uint8_t * quant_b_data,
-                            const uint8_t * quant_b_zp,
-                            float *         c_ptr,
-                            size_t          count_m,
-                            size_t          count_n,
-                            size_t          k_blks,
-                            size_t          ldc) {
+static void gemm_kernel_i8i4_hp_m1(size_t          blk_len,
+                                   const uint8_t * quant_a_ptr,
+                                   const uint8_t * quant_b_data,
+                                   const uint8_t * quant_b_zp,
+                                   float *         c_ptr,
+                                   size_t          count_m,
+                                   size_t          count_n,
+                                   size_t          k_blks,
+                                   size_t          ldc) {
     constexpr size_t NB_COLS                = 32;
     constexpr size_t k_subblks_per_superblk = 8;
 
@@ -2999,7 +2997,7 @@ void gemm_kernel_i8i4_hp_m1(size_t          blk_len,
                   "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31", "fa0", "fa1", "ft0", "ft1");
         }
     } else {
-        const _Float16 hp_scale_0125 = 0.125;
+        const _Float16 hp_scale_0125 = static_cast<_Float16>(0.125f);
         for (size_t ni = 0; ni < count_n; ni += 32) {
             const size_t nb_real = std::min<size_t>(NB_COLS, count_n - ni);
             if (nb_real != NB_COLS) {
@@ -3103,15 +3101,15 @@ void gemm_kernel_i8i4_hp_m1(size_t          blk_len,
     }
 }
 
-void gemm_kernel_i8i4_m4(size_t          blk_len,
-                         const uint8_t * quant_a_ptr,
-                         const uint8_t * quant_b_data,
-                         const uint8_t * quant_b_zp,
-                         float *         c_ptr,
-                         size_t          count_m,
-                         size_t          count_n,
-                         size_t          k_blks,
-                         size_t          ldc) {
+static void gemm_kernel_i8i4_m4(size_t          blk_len,
+                                const uint8_t * quant_a_ptr,
+                                const uint8_t * quant_b_data,
+                                const uint8_t * quant_b_zp,
+                                float *         c_ptr,
+                                size_t          count_m,
+                                size_t          count_n,
+                                size_t          k_blks,
+                                size_t          ldc) {
     int64_t b_data_stride =
         k_blks * (sizeof(ggml_fp16_t) + 16 * sizeof(int8_t) + (quant_b_zp != NULL ? sizeof(int8_t) : 0));
     if (quant_b_zp == NULL) {
@@ -3456,18 +3454,17 @@ void gemm_kernel_i8i4_m4(size_t          blk_len,
     }
 }
 
-void gemm_kernel_i8i4_hp_m4(size_t          blk_len,
-                            const uint8_t * quant_a_ptr,
-                            const uint8_t * quant_b_data,
-                            const uint8_t * quant_b_zp,
-                            float *         c_ptr,
-                            size_t          count_m,
-                            size_t          count_n,
-                            size_t          k_blks,
-                            size_t          ldc) {
+static void gemm_kernel_i8i4_hp_m4(size_t          blk_len,
+                                   const uint8_t * quant_a_ptr,
+                                   const uint8_t * quant_b_data,
+                                   const uint8_t * quant_b_zp,
+                                   float *         c_ptr,
+                                   size_t          count_m,
+                                   size_t          count_n,
+                                   size_t          k_blks,
+                                   size_t          ldc) {
     constexpr size_t NB_COLS                = 32;
     constexpr size_t K_SUBBLKS_PER_SUPERBLK = 8;
-    constexpr size_t K_SUBBLK_LEN           = 32;
 
     struct block_q4_0x32_layout {
         _Float16 d[NB_COLS];
@@ -3485,9 +3482,7 @@ void gemm_kernel_i8i4_hp_m4(size_t          blk_len,
 
     const size_t b_superblk_stride = sizeof(block_q4_0x32_layout) * K_SUBBLKS_PER_SUPERBLK +
                                      (quant_b_zp ? NB_COLS * K_SUBBLKS_PER_SUPERBLK * sizeof(uint8_t) : 0);
-    const size_t b_tile_stride       = k_blks * b_superblk_stride;
-    const size_t a_nrow_block_stride = q8_hp_blk_size(blk_len, true, true) * 4;
-    const size_t a_subblk_stride     = q8_hp_blk_size(K_SUBBLK_LEN, false, false) * 4;
+    const size_t b_tile_stride = k_blks * b_superblk_stride;
 
     if (quant_b_zp != nullptr) {
         for (size_t ni = 0; ni < count_n; ni += NB_COLS) {
@@ -3839,26 +3834,20 @@ void gemm_kernel_i8i4_hp_m4(size_t          blk_len,
     }
 }
 
-void gemm_kernel_i8mxfp4_m1(size_t          blk_len,
-                            const uint8_t * quant_a_ptr,
-                            const uint8_t * quant_b_data,
-                            const uint8_t * quant_b_zp,
-                            float *         c_ptr,
-                            size_t          count_m,
-                            size_t          count_n,
-                            size_t          k_blks,
-                            size_t          ldc) {
-    constexpr size_t NB_COLS = 32;
-    constexpr size_t K_TILE  = 32;
-    using blk_type           = nrow_block_mxfp4<NB_COLS>;
+static void gemm_kernel_i8mxfp4_m1(size_t          blk_len,
+                                   const uint8_t * quant_a_ptr,
+                                   const uint8_t * quant_b_data,
+                                   const uint8_t * quant_b_zp,
+                                   float *         c_ptr,
+                                   size_t          count_m,
+                                   size_t          count_n,
+                                   size_t          k_blks,
+                                   size_t          ldc) {
+    constexpr size_t K_TILE = 32;
 
     GGML_ASSERT(blk_len == K_TILE);
     GGML_ASSERT(count_m >= 1);
     GGML_UNUSED(quant_b_zp);
-
-    const size_t a_blk_stride  = q8_blk_size(blk_len, true);
-    const size_t b_blk_stride  = sizeof(blk_type);
-    const size_t b_tile_stride = k_blks * b_blk_stride;
 
     if (quant_b_zp == NULL) {
         for (size_t n = 0; n < count_n; n += 32) {
@@ -4028,15 +4017,15 @@ void gemm_kernel_i8mxfp4_m1(size_t          blk_len,
     }
 }
 
-void gemm_kernel_i8mxfp4_m4(size_t          blk_len,
-                            const uint8_t * quant_a_ptr,
-                            const uint8_t * quant_b_data,
-                            const uint8_t * quant_b_zp,
-                            float *         c_ptr,
-                            size_t          count_m,
-                            size_t          count_n,
-                            size_t          k_blks,
-                            size_t          ldc) {
+static void gemm_kernel_i8mxfp4_m4(size_t          blk_len,
+                                   const uint8_t * quant_a_ptr,
+                                   const uint8_t * quant_b_data,
+                                   const uint8_t * quant_b_zp,
+                                   float *         c_ptr,
+                                   size_t          count_m,
+                                   size_t          count_n,
+                                   size_t          k_blks,
+                                   size_t          ldc) {
     constexpr size_t NB_COLS = 32;
     constexpr size_t K_TILE  = 32;
     using blk_type           = nrow_block_mxfp4<NB_COLS>;
@@ -4045,7 +4034,6 @@ void gemm_kernel_i8mxfp4_m4(size_t          blk_len,
     GGML_ASSERT(count_m >= 4);
     GGML_UNUSED(quant_b_zp);
 
-    const size_t a_blk_stride  = q8_blk_size(blk_len, true);
     const size_t b_blk_stride  = sizeof(blk_type);
     const size_t b_tile_stride = k_blks * b_blk_stride;
 
@@ -4188,15 +4176,15 @@ void gemm_kernel_i8mxfp4_m4(size_t          blk_len,
     }
 }
 
-void gemm_kernel_i8i5_m1(size_t          blk_len,
-                         const uint8_t * quant_a_ptr,
-                         const uint8_t * quant_b_data,
-                         const uint8_t * quant_b_zp,
-                         float *         c_ptr,
-                         size_t          count_m,
-                         size_t          count_n,
-                         size_t          k_blks,
-                         size_t          ldc) {
+static void gemm_kernel_i8i5_m1(size_t          blk_len,
+                                const uint8_t * quant_a_ptr,
+                                const uint8_t * quant_b_data,
+                                const uint8_t * quant_b_zp,
+                                float *         c_ptr,
+                                size_t          count_m,
+                                size_t          count_n,
+                                size_t          k_blks,
+                                size_t          ldc) {
     // =========================================================================
     // i8i5: 8-bit activation × 5-bit weight (4-bit low + 1-bit high mask)
     //
@@ -4560,15 +4548,15 @@ void gemm_kernel_i8i5_m1(size_t          blk_len,
     }
 }
 
-void gemm_kernel_i8i5_m4(size_t          blk_len,
-                         const uint8_t * quant_a_ptr,
-                         const uint8_t * quant_b_data,
-                         const uint8_t * quant_b_zp,
-                         float *         c_ptr,
-                         size_t          count_m,
-                         size_t          count_n,
-                         size_t          k_blks,
-                         size_t          ldc) {
+static void gemm_kernel_i8i5_m4(size_t          blk_len,
+                                const uint8_t * quant_a_ptr,
+                                const uint8_t * quant_b_data,
+                                const uint8_t * quant_b_zp,
+                                float *         c_ptr,
+                                size_t          count_m,
+                                size_t          count_n,
+                                size_t          k_blks,
+                                size_t          ldc) {
     constexpr size_t NB_COLS = 32;
 
     GGML_UNUSED(count_m);
@@ -4869,15 +4857,15 @@ void gemm_kernel_i8i5_m4(size_t          blk_len,
     }
 }
 
-void gemm_kernel_i8i8_m1(size_t          blk_len,
-                         const uint8_t * quant_a_ptr,
-                         const uint8_t * quant_b_data,
-                         const uint8_t * quant_b_zp,
-                         float *         c_ptr,
-                         size_t          count_m,
-                         size_t          count_n,
-                         size_t          k_blks,
-                         size_t          ldc) {
+static void gemm_kernel_i8i8_m1(size_t          blk_len,
+                                const uint8_t * quant_a_ptr,
+                                const uint8_t * quant_b_data,
+                                const uint8_t * quant_b_zp,
+                                float *         c_ptr,
+                                size_t          count_m,
+                                size_t          count_n,
+                                size_t          k_blks,
+                                size_t          ldc) {
     for (size_t n = 0; n < count_n; n += 32) {
         size_t    nblks         = (count_n - n) > 32 ? 32 : count_n - n;
         uint8_t * QuantBDataPtr = (uint8_t *) quant_b_data +      //
@@ -4990,15 +4978,15 @@ void gemm_kernel_i8i8_m1(size_t          blk_len,
     }
 }
 
-void gemm_kernel_i8i8_m4(size_t          blk_len,
-                         const uint8_t * quant_a_ptr,
-                         const uint8_t * quant_b_data,
-                         const uint8_t * quant_b_zp,
-                         float *         c_ptr,
-                         size_t          count_m,
-                         size_t          count_n,
-                         size_t          k_blks,
-                         size_t          ldc) {
+static void gemm_kernel_i8i8_m4(size_t          blk_len,
+                                const uint8_t * quant_a_ptr,
+                                const uint8_t * quant_b_data,
+                                const uint8_t * quant_b_zp,
+                                float *         c_ptr,
+                                size_t          count_m,
+                                size_t          count_n,
+                                size_t          k_blks,
+                                size_t          ldc) {
     int64_t b_data_stride = k_blks * sizeof(ggml_fp16_t) + k_blks * blk_len;
     for (size_t ni = 0; ni < count_n; ni += 32) {
         uint8_t * b_data = (uint8_t *) quant_b_data + ni * b_data_stride;
@@ -5102,15 +5090,15 @@ void gemm_kernel_i8i8_m4(size_t          blk_len,
     }
 }
 
-void moe_m2_gemm_kernel_i8i4_impl(size_t           blk_len,
-                                  const uint8_t ** quant_a_ptr,
-                                  const uint8_t *  quant_b_data,
-                                  const uint8_t *  quant_b_zp,
-                                  float **         c_ptr,
-                                  size_t           count_m,
-                                  size_t           count_n,
-                                  size_t           k_blks,
-                                  size_t           ldc) {
+static void moe_m2_gemm_kernel_i8i4_impl(size_t           blk_len,
+                                         const uint8_t ** quant_a_ptr,
+                                         const uint8_t *  quant_b_data,
+                                         const uint8_t *  quant_b_zp,
+                                         float **         c_ptr,
+                                         size_t           count_m,
+                                         size_t           count_n,
+                                         size_t           k_blks,
+                                         size_t           ldc) {
 #if 0
     moe_gemm_kernel_i8i4_mrow_ref<2, 32>(blk_len, quant_a_ptr, quant_b_data, quant_b_zp, c_ptr, count_m, count_n, k_blks,
                                      ldc);
@@ -5343,15 +5331,15 @@ void moe_m2_gemm_kernel_i8i4_impl(size_t           blk_len,
 #endif
 }
 
-void moe_m2_gemm_kernel_i8i5_impl(size_t           blk_len,
-                                  const uint8_t ** quant_a_ptr,
-                                  const uint8_t *  quant_b_data,
-                                  const uint8_t *  quant_b_zp,
-                                  float **         c_ptr,
-                                  size_t           count_m,
-                                  size_t           count_n,
-                                  size_t           k_blks,
-                                  size_t           ldc) {
+static void moe_m2_gemm_kernel_i8i5_impl(size_t           blk_len,
+                                         const uint8_t ** quant_a_ptr,
+                                         const uint8_t *  quant_b_data,
+                                         const uint8_t *  quant_b_zp,
+                                         float **         c_ptr,
+                                         size_t           count_m,
+                                         size_t           count_n,
+                                         size_t           k_blks,
+                                         size_t           ldc) {
     constexpr size_t NB_COLS          = 32;
     constexpr size_t B_Q50_BLK_STRIDE = sizeof(nrow_block_q5_0<NB_COLS>);
     constexpr size_t B_Q51_BLK_STRIDE = sizeof(nrow_block_q5_1<NB_COLS>);

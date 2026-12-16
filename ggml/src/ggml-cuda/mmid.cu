@@ -74,9 +74,8 @@ constexpr int n_unroll = 4; // Manually unroll this many loop iterations for bet
 // Helper function for mul_mat_id, converts ids to a more convenient format and zeroes the dst rows of the skipped slots.
 // ids_src1 describes how to permute the flattened column indices of src1 in order to get a compact src1 tensor sorted by expert.
 // ids_dst describes the same mapping but for the dst tensor.
-// The first (n_tokens*n_expert_used + J - 1) / tile_width elements of tile_spec contain the specication for
-//   matrix multiplication tiles at token positions which are exactly divided by tile_width.
-// Additionally the following n_expert elements of tile_spec may contain additional tiles that fall between these seams.
+// tile_spec has (n_tokens*n_expert_used + tile_width - 1) / tile_width + n_experts matrix multiplication tiles in column order,
+//   so the tiles of each expert are next to each other. The tiles of the skipped slots (id -1) are empty and come first.
 template <int n_expert_used_template, ggml_type type_dst>
 __launch_bounds__(ggml_cuda_get_physical_warp_size(), 1)
 static __global__ void mm_ids_helper(
@@ -249,7 +248,7 @@ static __global__ void mm_ids_helper(
     // The while loop covers all tiles at the seams containing the column with % tile_width == 0.
     // The tiles of the skipped slots are empty, no matrix multiplication is done for them.
     while (col_high > fastdiv(col_low + tile_width.z - 1, tile_width) * tile_width.z) {
-        tile_spec[fastdiv(col_low + tile_width.z - 1, tile_width)]
+        tile_spec[fastdiv(col_low + tile_width.z - 1, tile_width) + max(expert, 0)]
             = {expert, col_low, expert < 0 ? col_low : col_high, /*padding =*/ 0};
 
         col_low  = col_high;
@@ -261,7 +260,7 @@ static __global__ void mm_ids_helper(
     }
 
     // Finally, at most one extra tile_spec between the seams per expert.
-    tile_spec[fastdiv(n_tokens*n_expert_used + tile_width.z - 1, tile_width) + expert]
+    tile_spec[fastdiv(nex_prev + n_dumped + tile_width.z - 1, tile_width) + expert]
         = {expert, col_low, col_high, /*padding =*/ 0};
 }
 
