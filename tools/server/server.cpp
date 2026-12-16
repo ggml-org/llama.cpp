@@ -145,7 +145,9 @@ static bool server_prepare_params(common_params & params, server_role_type role_
         }
 
         // TODO @ngxson : fix this after the refactoring of the mtmd_encode interface, so the slots can run in parallel
-        if (params.n_parallel != 1 && common_get_gguf_info(params.model.path).is_enc_dec) {
+        // TODO: handle the -hf case: model.path is empty until the model is downloaded, so enc-dec models
+        //       from the hub are only caught after loading, in server_context_impl::load_model()
+        if (!params.model.path.empty() && params.n_parallel != 1 && common_get_gguf_info(params.model.path).is_enc_dec) {
             SRV_WRN("%s", "encoder-decoder model, using n_parallel = 1\n");
             params.n_parallel = 1;
         }
