@@ -13,7 +13,7 @@
      section's heading: "Show more" opens the
      whole section, "Show less" closes it back to its first rows -->
 <button
-	class="flex min-h-9 w-full cursor-pointer items-center rounded-lg px-2 py-1.5 text-left text-body-sm font-normal text-muted-foreground max-md:min-h-12 max-md:rounded-2xl max-md:px-3.5 max-md:text-body md:min-h-8.5 md:py-1.25 transition-colors hover:text-foreground {SIDEBAR_ROW_HOVER_CLASS}"
+	class="flex min-h-9 w-full cursor-pointer items-center rounded-lg px-2 py-1.5 text-left text-body-sm font-normal text-muted-foreground max-md:min-h-12 max-md:rounded-2xl max-md:px-3.5 max-md:text-body md:min-h-8 md:px-(--sidebar-row-padding) transition-colors hover:text-foreground {SIDEBAR_ROW_HOVER_CLASS}"
 	onclick={onToggle}
 	type="button"
 >

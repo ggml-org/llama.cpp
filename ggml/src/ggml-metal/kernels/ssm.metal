@@ -3,7 +3,7 @@
 constant bool FC_ssm_conv_silu [[function_constant(FC_SSM_CONV + 1)]];
 constant int  FC_ssm_conv_nc    [[function_constant(FC_SSM_CONV + 2)]];
 
-// ref: ggml.c:ggml_compute_forward_ssm_conv_f32
+// ref: ggml-cpu/ops.cpp:ggml_compute_forward_ssm_conv
 kernel void kernel_ssm_conv_f32_f32(
         constant ggml_metal_kargs_ssm_conv & args,
         device const  void * src0,
