@@ -45,6 +45,23 @@ def test_reasoning_effort_rejected_by_template():
     assert res.status_code == 200, res.body
 
 
+def test_props_list_reasoning_effort_options():
+    global server
+    server.jinja = True
+    server.chat_template_file = '../../../models/templates/IFM-K2-Horizon.jinja'
+    server.start()
+
+    res = server.make_request("GET", "/props")
+    assert res.status_code == 200
+    caps = res.body["chat_template_caps"]
+    # the server always accepts "none" and "off", so a client building an effort menu from /props needs them next to the template levels
+    assert caps["reasoning_effort_options"][:2] == ["none", "off"]
+    for level in caps["reasoning_effort_levels"]:
+        assert level in caps["reasoning_effort_options"]
+    for level in caps["reasoning_effort_rejected"]:
+        assert level not in caps["reasoning_effort_options"]
+
+
 @pytest.mark.parametrize("kwargs,expected_effort", [
     ({"reasoning_effort": "off"}, "off"),
     ({"reasoning_effort": "low"}, "low"),
