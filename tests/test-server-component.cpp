@@ -537,6 +537,7 @@ static void test_server_prompt_cache_disk(testing & t) {
         t.assert_true("shared, save a", disk_a.save(make_cache_state(n_tok, 1, 1000)));
         t.assert_true("shared, save a again", disk_a.save(make_cache_state(n_tok, 2, 1000)));
         const std::string oldest = disk_a.get_entries().front().name;
+        fs::last_write_time(dir / oldest, fs::file_time_type::clock::now() - std::chrono::hours(1));
 
         // b sees the files of a and removes the oldest one to stay under its limit
         t.assert_true("shared, save b", disk_b.save(make_cache_state(n_tok, 3, 1000)));
