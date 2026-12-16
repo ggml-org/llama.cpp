@@ -157,11 +157,13 @@
 				// Release preparation before streaming so the user can compose the next draft.
 				pendingFiles = undefined;
 
-				if (disabled ||
+				if (
+					disabled ||
 					hasLoadingAttachments ||
 					serverStore.isConnecting ||
 					isSystemMode ||
-					chatId !== originalChatId)
+					chatId !== originalChatId
+				)
 					return false;
 
 				if (result?.failedFiles.length) {

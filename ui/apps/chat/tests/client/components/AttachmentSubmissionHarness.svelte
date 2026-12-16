@@ -31,7 +31,7 @@
 		<ChatMessageUserPending
 			content={props.content}
 			extras={props.extras}
-			onDelete={() => {}}
+			onCancel={() => {}}
 			onEdit={props.onEdit}
 			onSendImmediately={() => {}}
 		/>

@@ -139,8 +139,6 @@
 					activeModel.activeModelId ?? undefined
 				)
 			: undefined;
-
-		// Capture the expanded composer before an accepted send clears it.
 		const holdAtBottom = isEmpty && uiStore.isComposerExpanded;
 
 		if (!accept(result)) return false;
